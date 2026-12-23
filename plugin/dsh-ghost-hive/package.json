@@ -1,6 +1,6 @@
 {
   "name": "dsh-ghost-hive",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "type": "module",
   "description": "Single-repository and Home Repo multi-repository Ghost Hive spaces with Web space settings, manual workspace binding, read-only issue ownership resolution, and batched multi-repository iteration planning with owner handoff, in-flight scope adjustment, external change review, and local replanning of taken-over issues.",
