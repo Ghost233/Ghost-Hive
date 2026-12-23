@@ -1,0 +1,1300 @@
+import fs from 'node:fs'
+import path from 'node:path'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
+import { parseIssueReference, analyzeUserInstruction, analyzeScopeAdjustment, readCurrentTurnUserText, readGitHubIssue, readIssueCloseEvents, IssueIntakeError } from './github-issue.js'
+import { allSpaceRepos, repositoryKey } from './multi-repo.js'
+import { evaluateArtifactSet, dependencyBlockersOf } from './artifact-dependency.js'
+import { countEffectiveUnlockables } from './ready-queue.js'
+import { isGithubUnavailable, reconcileOutcome } from './offline.js'
+import { classifyTarget, deriveLedgerCloseReceipt, buildReview, summaryOf } from './external-change.js'
+import { dependencyClosure, dependencyKeysOf, hasFreshDelivery, mergeReplanBlocks, refreshedPatch, replanBlockReason, requirementDigestOf, revisionOf, staleDeliveryIds, substantiveTargets } from './replan.js'
+
+const execFileAsync = promisify(execFile)
+const MAX_EXPANDED_ISSUES = 50
+const MAX_EXPANSION_DEPTH = 10
+const MAX_IGNORED_REFERENCES = 20
+
+function canonicalOrResolved(dir) {
+  try { return fs.realpathSync(dir) } catch { return path.resolve(dir) }
+}
+
+export function assertMainSessionHeader(agent) {
+  const header = agent?.session?.header
+  if (!agent || !header || header.parentSession || header.origin === 'subagent' || (header.delegationDepth ?? 0) > 0) {
+    throw new IssueIntakeError('MAIN_SESSION_REQUIRED', '请在原生主会话中操作，子代理或侧会话不能正式接管或开工。')
+  }
+}
+
+/** Every (space, bound repo) whose native workspace contains the calling session, restricted to its cwd. */
+export function findCallerRepos({ listSpaces, workspaceRegistry, agent }) {
+  assertMainSessionHeader(agent)
+  const sessionId = agent.session.id
+  const cwd = agent.session.header.cwd ? canonicalOrResolved(agent.session.header.cwd) : null
+  const callers = []
+  for (const space of listSpaces()) {
+    for (const repo of allSpaceRepos(space)) {
+      const ws = workspaceRegistry?.get?.(repo.workspaceId)
+      if (!ws) continue
+      if (canonicalOrResolved(ws.path) !== canonicalOrResolved(repo.workspacePath)) continue
+      if (!ws.sessionIds?.includes(sessionId)) continue
+      if (cwd && cwd !== canonicalOrResolved(repo.workspacePath)) continue
+      callers.push({ space, repo })
+    }
+  }
+  return callers
+}
+
+/** Spaces (deduplicated) whose bound repo native workspace contains the calling session; kept for the single-repo research delivery route (#39). */
+export function findCallerSpaces({ listSpaces, workspaceRegistry, agent }) {
+  const seen = new Set()
+  const spaces = []
+  for (const { space } of findCallerRepos({ listSpaces, workspaceRegistry, agent })) {
+    if (seen.has(space.id)) continue
+    seen.add(space.id)
+    spaces.push(space)
+  }
+  return spaces
+}
+
+export function repoMatchesReference(repo, ref) {
+  const remote = repo?.remote
+  return Boolean(remote) && remote.host === ref.host
+    && remote.owner?.toLowerCase() === ref.owner.toLowerCase()
+    && remote.repo?.toLowerCase() === ref.repo.toLowerCase()
+}
+
+export function assertSpaceMainSession(intakeStore, space, sessionId) {
+  const existingMain = intakeStore.listTakeovers().find(record => record.spaceId === space.id && record.mainSessionId)?.mainSessionId
+  if (existingMain && existingMain !== sessionId) {
+    throw new IssueIntakeError('MAIN_SESSION_MISMATCH', `空间「${space.name}」的总管主会话已记录为 ${existingMain}，请在该主会话中操作，避免从另一普通会话改认主会话。`)
+  }
+}
+
+const ROLE_LABELS = { 'space-manager': ['空间总管', 'space-manager'], 'repo-owner': ['仓库负责人', 'repo-owner'], execution: ['执行', 'execution'], review: ['独立审查', 'review'], arbitration: ['技术裁定', 'arbitration'] }
+const ROLE_ID_BY_TOKEN = Object.fromEntries(Object.entries(ROLE_LABELS).flatMap(([id, labels]) => labels.map(label => [label.toLowerCase(), id])))
+const SCOPE_GLOBAL = ['全局', '所有仓库', '全部仓库']
+const SCOPE_LOCAL = ['本仓', '本仓库', '该仓', '该仓库', '这个仓', '这个仓库']
+
+/** Documented parse format: each clause is one word: action, role, target, provider/model, [effort]. */
+function clausesOf(raw) {
+  return String(raw ?? '').split(/[，。；;,.!？?\n]+/).map(clause => clause.trim()).filter(Boolean)
+}
+
+function tokensOf(clause) {
+  return clause.split(/[\s、·]+/).map(token => token.trim()).filter(Boolean)
+}
+
+function parseScopeWord(tokens) {
+  if (tokens.some(token => SCOPE_GLOBAL.includes(token))) return 'global'
+  if (tokens.some(token => SCOPE_LOCAL.includes(token))) return 'this-repository'
+  return null
+}
+
+function findRoleToken(tokens, roles) {
+  const found = roles.filter(id => tokens.some(token => ROLE_LABELS[id].includes(token.toLowerCase())))
+  return found.length === 1 ? found[0] : null
+}
+
+/** One direct action clause must name exactly one role, one target and one complete route. */
+function parseSetClause(clause, request) {
+  if (!/模型\s+\S+\/\S+|model/i.test(clause)) return null
+  if (/而非|而不是|不要|别|勿|放弃跟随|\b(?:instead of|not|never|give up)\b/i.test(clause)) return { error: '同一条指令出现多个模型或否定项；请只写唯一要设置的值。' }
+  const tokens = tokensOf(clause)
+  if (parseScopeWord(tokens) === 'global') return { error: '范围子句必须独立成一句；全局范围写「范围 全局」。' }
+  const role = findRoleToken(tokens, Object.keys(ROLE_LABELS))
+  if (role === null) return null
+  const roleTokens = ROLE_LABELS[role].map(label => label.toLowerCase())
+  const routeTokens = tokens.filter(token => token.includes('/'))
+  if (routeTokens.length !== 1) return { error: '该子句必须包含唯一完整模型 provider/model。' }
+  const route = routeTokens[0].replace(/\.$/, '')
+  if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(route)) return { error: '模型标识必须是不含斜杠段的完整 provider/model。' }
+  const [provider, model] = route.split('/', 2)
+  const filler = /^(把|将|请|的|模型|推理|强度|设为|设置为|改为|改成|调整到|调整到|调整到|为|设定|切换成|换成|指定为)$/i
+  const effortCandidates = tokens.filter(token => token !== route && !roleTokens.includes(token.toLowerCase()) && !filler.test(token) && !SCOPE_LOCAL.includes(token))
+  if (effortCandidates.length > 1) return { error: '该子句出现多个候选值；只保留一个模型和一个可选强度。' }
+  const effort = effortCandidates.length === 1 ? effortCandidates[0].toLowerCase() : null
+  return { role, scopeWord: parseScopeWord(tokens), provider, model, effort, raw: clause }
+}
+function parseRoleClause(clause) {
+  const tokens = tokensOf(clause)
+  if (tokens.length !== 2 || tokens[0].toLowerCase() !== '角色') return null
+  const id = ROLE_ID_BY_TOKEN[tokens[1].toLowerCase()] ?? null
+  return id === null ? null : { role: id, raw: clause }
+}
+
+function parseModelClause(clause) {
+  const tokens = tokensOf(clause)
+  if (tokens.length !== 2 || tokens[0].toLowerCase() !== '模型') return null
+  const route = tokens[1].replace(/\.$/, '')
+  if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(route)) return null
+  const [provider, model] = route.split('/', 2)
+  return { provider, model, raw: clause }
+}
+
+function parseEffortClause(clause) {
+  const tokens = tokensOf(clause)
+  if (tokens.length !== 2 || tokens[0].toLowerCase() !== '强度') return null
+  return { effort: tokens[1].toLowerCase(), raw: clause }
+}
+
+function parseFollowClause(clause, request) {
+  if (!/跟随全局|恢复默认|改回全局|用全局|放弃跟随|\b(?:follow|restore)\b/i.test(clause)) return null
+  if (/放弃跟随/.test(clause)) return { error: '要恢复跟随请直接写「范围 本仓 · 跟随全局」；「放弃跟随」不是有效动作。' }
+  const tokens = tokensOf(clause)
+  const role = findRoleToken(tokens, Object.keys(ROLE_LABELS))
+  if (role === null) return { error: '该子句未指明唯一角色。' }
+  return { role, follow: true, raw: clause }
+}
+
+function parseScopeClause(clause) {
+  const tokens = tokensOf(clause)
+  if (tokens.length !== 2 || tokens[0].toLowerCase() !== '范围') return null
+  const scopeWord = parseScopeWord(tokens)
+  return scopeWord === null ? null : { scope: scopeWord, raw: clause }
+}
+
+/**
+ * Parse the documented command format and compare it against the actual call.
+ * Format (one line, four or five clauses):
+ *   角色 执行 · 范围 全局 · 模型 mock/model-a · 强度 low
+ *   角色 执行 · 范围 本仓 · 模型 mock/model-a
+ *   角色 执行 · 范围 本仓 · 跟随全局
+ */
+/**
+ * Require a native main Session that is a registered member of the target
+ * space's workspace (or of some bound space for a global change). Model
+ * configuration is workspace-scoped state, not a permission grant.
+ */
+export function assertModelConfigurationAuthority({ listSpaces, workspaceRegistry, agent, spaceId = null }) {
+  const callers = findCallerRepos({ listSpaces, workspaceRegistry, agent })
+  const verified = []
+  for (const caller of callers) {
+    if (!verified.some(entry => entry.space.id === caller.space.id && repositoryKey(entry.repo) === repositoryKey(caller.repo))) verified.push(caller)
+  }
+  if (spaceId !== null) {
+    const target = verified.find(entry => entry.space.id === spaceId)
+    if (!target) throw new IssueIntakeError('WORKSPACE_MISMATCH', `当前主会话不属于空间 ${spaceId} 的已登记原生工作区，不能修改该仓库的独立模型配置。`)
+    return target
+  }
+  if (verified.length === 0) throw new IssueIntakeError('WORKSPACE_MISMATCH', '当前主会话不属于任何已绑定 Hive 空间的原始工作区，不能修改全局模型配置。')
+  return verified[0]
+}
+
+/**
+ * Space manager authority for controlling an already-taken-over issue from the
+ * native session: the caller must be a native main session inside the intake's
+ * bound space workspace AND the space's recorded manager main session.
+ */
+export function assertSpaceManagerSession({ listSpaces, workspaceRegistry, intakeStore, agent, existing }) {
+  if (!existing?.spaceId) throw new IssueIntakeError('ISSUE_NOT_TAKEN_OVER', '该工单尚未被 Hive 接管，没有登记总管。')
+  const callerRepos = findCallerRepos({ listSpaces, workspaceRegistry, agent })
+  const caller = callerRepos.find(entry => entry.space.id === existing.spaceId)
+  if (!caller) {
+    throw new IssueIntakeError('SPACE_ACCESS_DENIED', `当前会话不属于接管来源空间 ${existing.spaceId}，拒绝跨空间控制工单。`)
+  }
+  assertSpaceMainSession(intakeStore, caller.space, agent.session.id)
+  if (!existing.mainSessionId || existing.mainSessionId !== agent.session.id) {
+    throw new IssueIntakeError('MAIN_SESSION_MISMATCH', `当前会话不是该工单登记的接管总管主会话（${existing.mainSessionId ?? '未记录'}），拒绝通过普通会话代为控制。`)
+  }
+  return caller
+}
+
+export function analyzeModelConfigurationIntent(text, request = {}) {
+  const raw = typeof text === 'string' ? text : ''
+  const reject = reason => ({ allowed: false, reason })
+  if (raw.trim() === '') return reject('当前回合没有找到真实用户指令，不能修改模型配置。')
+  if (/[？?]/.test(raw)) return reject('询问或讨论不会修改模型配置；如需修改请发送明确指令。')
+  // Documented one-line format separates clauses with ' · '; also split sentence punctuation.
+  const withoutMarker = raw.split(/\s*TOOL-CALL\s+/i)[0]
+  const clauses = withoutMarker.split(/\s*·\s*/).map(part => part.trim()).filter(Boolean)
+  const userClauses = clauses
+  const setClauses = userClauses.map(clause => parseSetClause(clause, request)).filter(Boolean)
+  const followClauses = userClauses.map(clause => parseFollowClause(clause, request)).filter(Boolean)
+  const scopeClauses = userClauses.map(parseScopeClause).filter(Boolean)
+  const effortClauses = userClauses.map(parseEffortClause).filter(Boolean)
+  const modelClauses = userClauses.map(parseModelClause).filter(Boolean)
+  const roleClauses = userClauses.map(parseRoleClause).filter(Boolean)
+  if (setClauses.some(clause => clause.error)) return reject(setClauses.find(clause => clause.error).error)
+  if (scopeClauses.length > 1) return reject('指令中出现多个范围；一次只授权一个范围。')
+  if (effortClauses.length > 1) return reject('指令中出现多个强度；一次只授权一个强度。')
+  if (modelClauses.length > 1) return reject('指令中出现多个模型；一次只授权一个模型。')
+  if (roleClauses.length > 1) return reject('指令中出现多个角色；一次只授权一个角色。')
+  if (setClauses.length > 1 || followClauses.length > 1) return reject('指令中出现多个模型动作；一次只授权一个动作。')
+  const action = setClauses.length === 1 ? { kind: 'set', ...setClauses[0] } : followClauses.length === 1 ? { kind: 'follow', role: followClauses[0].role ?? request.role } : (scopeClauses.length === 1 ? { kind: 'set', role: roleClauses.length === 1 ? roleClauses[0].role : undefined, provider: modelClauses.length === 1 ? modelClauses[0].provider : undefined, model: modelClauses.length === 1 ? modelClauses[0].model : undefined, effort: null } : null)
+  if (action === null) return reject('缺少模型设置或跟随动作；请使用记录格式，例如「角色 执行 · 范围 全局 · 模型 mock/model-a · 强度 low」。')
+  const scope = scopeClauses.length === 1 ? scopeClauses[0].scope : (action.scopeWord ?? null)
+  if (scope === null) return reject('缺少明确范围；请写「范围 全局」或「范围 本仓」。')
+  if (action.kind === 'set' && (action.provider === undefined || action.model === undefined)) return reject('该指令缺少模型子句；请写「模型 provider/model」。')
+  if (action.role === undefined) return reject('该指令缺少角色子句；请写「角色 执行」。')
+  if (action.role !== request.role) return reject(`指令角色 ${action.role} 与本次调用角色 ${request.role} 不一致。`)
+  if (request.followGlobal === true) {
+    if (action.kind === 'set') return reject('本次是恢复跟随操作，指令必须写「跟随全局」。')
+  } else {
+    if (action.kind !== 'set') return reject('本次是设置模型，指令必须包含唯一模型与可选强度。')
+    if (action.provider !== request.provider || action.model !== request.model) return reject(`指令模型 ${action.provider}/${action.model} 与本次调用不一致。`)
+    const effort = effortClauses.length === 1 ? effortClauses[0].effort : (setClauses.length === 1 && setClauses[0].effort !== undefined && setClauses[0].effort !== null ? setClauses[0].effort : null)
+    if (effort !== (typeof request.reasoningEffort === 'string' && request.reasoningEffort !== '' ? request.reasoningEffort.toLowerCase() : null)) return reject(`指令推理强度 ${effort ?? '（省略）'} 与本次调用不一致；省略强度请调用时不传。`)
+  }
+  if (scope === 'global' && (request.spaceId ?? null) !== null) return reject('全局措辞不能用于修改指定仓库；请写「范围 本仓」。')
+  if (scope !== 'global' && (request.spaceId ?? null) === null) return reject('指令指向仓库，但本次调用是全局配置；请写「范围 全局」。')
+  if (scope === 'this-repository' && request.boundRepositories?.length !== 1) return reject('「本仓」只在唯一已绑定仓库时可用；多仓请写仓库名。')
+  return { allowed: true, scope, action: action.kind }
+}
+
+/**
+ * Require a native main Session that is a registered member of the target
+ * space's workspace (or of some bound space for a global change). Model
+ * configuration is workspace-scoped state, not a permission grant.
+ */
+export function evaluateStartConditions(repo, issue) {
+  const accountVerified = repo?.account?.status === 'verified'
+  const devBranchReady = Boolean(repo?.devBranch?.name)
+  const issueOpen = issue.state === 'OPEN'
+  const blockers = []
+  if (!accountVerified) blockers.push('GitHub 账号尚未通过只读认证实时核实')
+  if (!devBranchReady) blockers.push('未确认已有开发分支')
+  if (!issueOpen) blockers.push('工单已关闭')
+  return {
+    checks: { workspaceBound: Boolean(repo), accountVerified, devBranchReady, issueOpen },
+    readyToStart: blockers.length === 0,
+    requiresSecondApproval: false,
+    externalSkillsRequired: false,
+    dispatchState: 'not-dispatched',
+    blockers,
+  }
+}
+
+function repoForKey(space, key) {
+  return allSpaceRepos(space).find(repo => repositoryKey(repo) === key) ?? null
+}
+
+function mainSessionClaim(space, repo) {
+  const coordinationRepo = space.homeRepoMode ? space.homeRepo : space.repo
+  return Boolean(coordinationRepo) && coordinationRepo.workspaceId === repo.workspaceId
+}
+
+function ownerIdentity(repo) {
+  return repo?.owner ? { id: repo.owner.id, displayName: repo.owner.displayName ?? repo.owner.repoName ?? repo.owner.id } : null
+}
+
+function dependencyInfo(issue) {
+  const dependencies = []
+  const missing = []
+  for (const dependency of issue?.blockedBy ?? []) {
+    if (dependency.key) dependencies.push(dependency.key)
+    else missing.push('前置节点 #' + (dependency.number ?? '?') + ' 缺少完整仓库身份，需核实')
+  }
+  if (issue?.blockedByTruncated || (issue?.blockedByTotal ?? 0) > (issue?.blockedBy?.length ?? 0)) {
+    missing.push('前置工单列表不完整（只返回 ' + (issue.blockedBy?.length ?? 0) + '/' + (issue.blockedByTotal ?? '?') + '），其余不可见，需核实')
+  }
+  return { dependencies, missing }
+}
+
+function applyDependencyReadiness(readiness, dependency) {
+  if (dependency.blockers.length === 0) return readiness
+  readiness.readyToStart = false
+  for (const blocker of dependency.blockers) readiness.blockers.push(blocker)
+  return readiness
+}
+
+function identifyDependency(issue, node) {
+  // gh returns the issue without the ref identity it was linked by; keep the full blockedBy key.
+  return {
+    ...issue,
+    key: node.key,
+    repoKey: node.repoKey ?? issue.repoKey ?? null,
+    number: issue.number ?? node.number ?? null,
+    title: issue.title ?? node.title ?? null,
+    state: issue.state ?? node.state ?? null,
+    url: issue.url ?? node.url ?? null,
+  }
+}
+
+async function readDependency({ node, repo, readIssue, env, ghPath, exec, cache, abortOnUnavailable = false }) {
+  if (!repo) return { issue: node, repoMissing: true }
+  let dependencyIssue
+  if (cache?.has(node.key)) dependencyIssue = cache.get(node.key)
+  else {
+    try {
+      dependencyIssue = await readIssue({ exec, repoPath: repo.workspacePath, originUrl: repo.remote?.url ?? null, ref: node, env, ghPath })
+      if (dependencyIssue) cache?.set(node.key, dependencyIssue)
+    } catch (error) {
+      // A progress re-check must not rewrite the saved plan when GitHub is simply
+      // unreachable: propagate the wait instead of recording a guessed unknown.
+      if (abortOnUnavailable && isGithubUnavailable(error)) throw error
+      return { issue: node, repoPath: repo.workspacePath, readError: error?.message ?? String(error) }
+    }
+  }
+  if (!dependencyIssue) return { issue: node, repoPath: repo.workspacePath, readError: '只读查询未返回工单数据' }
+  return { issue: identifyDependency(dependencyIssue, node), repoPath: repo.workspacePath }
+}
+
+/**
+ * Read the given blockedBy nodes and evaluate artifact release.
+ * A cached read is shared between parent expansion, takeover and progress re-checks.
+ */
+async function evaluateDependencyNodes({ space, nodes, requirements, readIssue, env, ghPath, exec, cache, abortOnUnavailable = false, identityByKey = null }) {
+  const entries = []
+  for (const node of nodes ?? []) {
+    if (!node?.key) continue
+    entries.push(await readDependency({ node, repo: repoForKey(space, node.repoKey), readIssue, env, ghPath, exec, cache, abortOnUnavailable }))
+  }
+  const artifactResult = evaluateArtifactSet({ dependencies: entries, requirements: requirements ?? [], identityByKey })
+  for (const entry of entries.filter(item => item.readError)) {
+    artifactResult.details.unshift({
+      key: entry.issue.key, repoKey: entry.issue.repoKey ?? null, number: entry.issue.number ?? null,
+      title: entry.issue.title ?? null, state: entry.issue.state ?? null, url: entry.issue.url ?? null,
+      status: 'unknown', requirements: [], artifacts: [],
+      blockers: ['前置 ' + (entry.issue.repoKey ?? '归属不明') + (entry.issue.number ? '#' + entry.issue.number : '') + ' 只读读取失败：' + entry.readError],
+    })
+  }
+  return artifactResult
+}
+
+async function evaluateIssueDependencies({ space, issue, readIssue, env, ghPath, exec, cache, identityByKey = null }) {
+  const info = dependencyInfo(issue)
+  const artifactResult = await evaluateDependencyNodes({
+    space, nodes: issue?.blockedBy ?? [], requirements: issue?.artifactRequirements ?? [], readIssue, env, ghPath, exec, cache, identityByKey,
+  })
+  return {
+    dependencies: info.dependencies,
+    dependenciesMissing: info.missing,
+    details: artifactResult.details,
+    blockers: [...info.missing, ...dependencyBlockersOf(artifactResult)],
+  }
+}
+
+function planItemForKey(plan, key) {
+  return plan?.items?.find(item => item.key === key) ?? null
+}
+
+function planItemFromIssue({ targetRef, issue, repo }) {
+  const deps = dependencyInfo(issue)
+  const readiness = evaluateStartConditions(repo, issue)
+  if (deps.dependencies.length > 0 || deps.missing.length > 0) {
+    readiness.blockers.push('存在前置工单，待产物核对后再开工（T17）')
+    readiness.readyToStart = false
+  }
+  return {
+    key: targetRef.key,
+    repoKey: targetRef.repoKey,
+    owner: targetRef.owner,
+    repo: targetRef.repo,
+    number: targetRef.number,
+    relation: 'user-appended',
+    title: issue.title,
+    state: issue.state,
+    url: issue.url,
+    ownerIdentity: ownerIdentity(repo),
+    role: 'child',
+    included: true,
+    readiness,
+    missing: [...readiness.blockers, ...deps.missing],
+    reason: null,
+    dependencies: deps.dependencies,
+    dependenciesMissing: deps.missing,
+    executableScope: readiness.readyToStart ? 'ready' : 'takeover-blocked',
+    requirementRevision: 1,
+    requirementDigest: null,
+  }
+}
+
+async function readTargetIssue({ ref, space, readIssue, env, ghPath, exec }) {
+  const repo = repoForKey(space, ref.repoKey)
+  if (!repo) throw new IssueIntakeError('REPO_NOT_BOUND', `当前空间未绑定 ${ref.owner}/${ref.repo}，无法调整该工单。`)
+  const issue = await readIssue({ exec, repoPath: repo.workspacePath, originUrl: repo.remote?.url ?? null, ref, env, ghPath })
+  if (issue.state === 'CLOSED') throw new IssueIntakeError('ISSUE_CLOSED', `${ref.key} 已关闭，不能纳入在途迭代。`)
+  return { repo, issue }
+}
+
+const RELATION_PRIORITY = { native: 0, 'task-list': 1, 'child-keyword': 2 }
+
+/** Breadth-first expansion of explicitly related sub-issues, bounded by depth and item count. */
+async function expandIssueTree({ space, rootRef, rootIssue, readIssue, env, ghPath, exec, cache }) {
+  const items = []
+  const ignored = []
+  const issuesByKey = new Map([[rootRef.key, rootIssue]])
+  const seen = new Set([rootRef.key])
+  const queue = [{ ref: rootRef, issue: rootIssue, depth: 0 }]
+  let truncated = false
+  while (queue.length > 0) {
+    const { ref, issue, depth } = queue.shift()
+    const candidates = new Map()
+    const add = (candidate, relation) => {
+      if (!candidate) return
+      const key = candidate.key ?? 'unresolved#' + (candidate.number ?? 'unknown')
+      if (key === ref.key || seen.has(key)) return
+      const existing = candidates.get(key)
+      if (!existing || (RELATION_PRIORITY[relation] ?? 9) < (RELATION_PRIORITY[existing.relation] ?? 9)) {
+        candidates.set(key, { ...candidate, key, relation })
+      }
+    }
+    for (const sub of issue.subIssues ?? []) add(sub, 'native')
+    for (const child of issue.related?.explicit ?? []) add(child, child.relation)
+    for (const plain of issue.related?.plain ?? []) {
+      if (plain.key === ref.key || seen.has(plain.key)) continue
+      ignored.push({ parentKey: ref.key, key: plain.key, repoKey: plain.repoKey, number: plain.number })
+    }
+    if (issue.subIssuesTruncated || (issue.subIssuesTotal ?? 0) > (issue.subIssues?.length ?? 0)) {
+      items.push({
+        key: 'truncated:' + ref.key + ':subIssues', repoKey: ref.repoKey, owner: ref.owner, repo: ref.repo, number: null,
+        relation: 'native', title: null, state: null, ownerIdentity: ownerIdentity(repoForKey(space, ref.repoKey)),
+        readiness: null, missing: ['原生子单列表不完整（只返回 ' + (issue.subIssues?.length ?? 0) + '/' + (issue.subIssuesTotal ?? '?') + '），其余不可见，需核实'],
+        reason: '关联列表截断', role: 'gap', included: false,
+      })
+    }
+    for (const candidate of candidates.values()) {
+      seen.add(candidate.key)
+      if (items.length >= MAX_EXPANDED_ISSUES) { truncated = true; break }
+      if (!candidate.repoKey) {
+        items.push({
+          key: candidate.key, repoKey: null, owner: null, repo: null, number: candidate.number ?? null,
+          relation: candidate.relation, title: candidate.title ?? null, state: candidate.state ?? null,
+          ownerIdentity: null, readiness: null, missing: [candidate.missing ?? 'GitHub 节点缺少完整仓库身份'],
+          reason: '归属不明，需核实', role: 'gap', included: false,
+        })
+        continue
+      }
+      const repo = repoForKey(space, candidate.repoKey)
+      const base = {
+        key: candidate.key,
+        repoKey: candidate.repoKey,
+        owner: candidate.owner,
+        repo: candidate.repo,
+        number: candidate.number,
+        relation: candidate.relation,
+        title: candidate.title ?? null,
+        state: candidate.state ?? null,
+        url: candidate.url ?? `https://${candidate.repoKey}/issues/${candidate.number}`,
+        ownerIdentity: ownerIdentity(repo),
+        readiness: null,
+        missing: [],
+        reason: null,
+      }
+      if (!repo) {
+        items.push({ ...base, role: 'gap', included: false, missing: ['目标仓未绑定到当前空间，无法核对负责人、账号与工单正文'], reason: '仓库未绑定，需核实归属' })
+        continue
+      }
+      let childIssue
+      try {
+        childIssue = await readIssue({
+          exec, repoPath: repo.workspacePath, originUrl: repo.remote?.url ?? null,
+          ref: candidate, env, ghPath,
+        })
+      } catch (error) {
+        items.push({ ...base, role: 'gap', included: false, missing: [`只读读取工单失败：${error?.message ?? error}`], reason: '读取失败，需核实' })
+        continue
+      }
+      issuesByKey.set(candidate.key, childIssue)
+      cache?.set(candidate.key, childIssue)
+      const normalized = { ...base, title: childIssue.title, state: childIssue.state, url: childIssue.url }
+      if (childIssue.state === 'CLOSED') {
+        items.push({ ...normalized, role: 'evidence', included: false, reason: '已关闭，作为证据，不派发' })
+        continue
+      }
+      const deps = await evaluateIssueDependencies({ space, issue: childIssue, readIssue, env, ghPath, exec, cache })
+      const baseReadiness = evaluateStartConditions(repo, childIssue)
+      const baseBlockers = [...baseReadiness.blockers]
+      const readiness = applyDependencyReadiness(baseReadiness, deps)
+      const item = {
+        ...normalized, role: 'child', included: true, readiness,
+        missing: [...readiness.blockers],
+        dependencies: deps.dependencies, dependenciesMissing: deps.dependenciesMissing,
+        dependencyDetails: deps.details, dependencyBlockers: deps.blockers,
+        artifactRequirements: childIssue.artifactRequirements ?? [], baseBlockers,
+      }
+      if (depth + 1 < MAX_EXPANSION_DEPTH) {
+        queue.push({ ref: candidate, issue: childIssue, depth: depth + 1 })
+      } else if ((childIssue.subIssues ?? []).length > 0 || (childIssue.related?.explicit ?? []).length > 0) {
+        item.missing.push('达到展开深度上限，后续子单未展开')
+      }
+      items.push(item)
+    }
+  }
+  return { items, ignored, issuesByKey, truncated }
+}
+
+function executableScopeOf(item) {
+  if (!item.included) {
+    if (item.role === 'evidence') return 'evidence'
+    if (item.role === 'gap') return 'unresolved'
+    return 'not-selected'
+  }
+  return item.readiness?.readyToStart ? 'ready' : 'takeover-blocked'
+}
+
+function buildPlan({ rootRef, rootIssue, rootRepo, expansion, scope, rootDependency, previousQueue = new Map(), now = new Date().toISOString() }) {
+  const rootBaseReadiness = evaluateStartConditions(rootRepo, rootIssue)
+  const rootBaseBlockers = [...rootBaseReadiness.blockers]
+  const rootReadiness = applyDependencyReadiness(rootBaseReadiness, rootDependency)
+  const items = [{
+    key: rootRef.key, repoKey: rootRef.repoKey, owner: rootRef.owner, repo: rootRef.repo, number: rootRef.number,
+    relation: 'root', title: rootIssue.title, state: rootIssue.state, url: rootIssue.url,
+    ownerIdentity: ownerIdentity(rootRepo), role: 'root', included: true, readiness: rootReadiness,
+    missing: [...rootReadiness.blockers], reason: null,
+    dependencies: rootDependency.dependencies, dependenciesMissing: rootDependency.dependenciesMissing,
+    dependencyDetails: rootDependency.details, dependencyBlockers: rootDependency.blockers,
+    artifactRequirements: rootIssue.artifactRequirements ?? [], baseBlockers: rootBaseBlockers,
+  }, ...expansion.items]
+  const only = new Set(scope.references.map(ref => ref.key))
+  const excluded = new Set(scope.excluded.map(ref => ref.key))
+  for (const item of items) {
+    if (item.role === 'root') continue
+    if (item.role === 'evidence' || item.role === 'gap') { item.included = false; continue }
+    let included = true
+    let reason = item.reason
+    if (scope.mode === 'only') {
+      included = only.has(item.key)
+      if (!included) reason = '用户限定子集外，未纳入本轮'
+    }
+    if (included && excluded.has(item.key)) { included = false; reason = '用户明确排除，未纳入本轮' }
+    item.included = included
+    item.reason = reason
+  }
+  if (scope.mode === 'only') {
+    for (const ref of scope.references) {
+      if (items.some(item => item.key === ref.key)) continue
+      items.push({
+        key: ref.key, repoKey: ref.repoKey, owner: ref.owner, repo: ref.repo, number: ref.number,
+        relation: 'user-selected', title: null, state: null, url: ref.url, ownerIdentity: null,
+        role: 'gap', included: false, readiness: null,
+        missing: ['用户指定项不在明确关联子单中，请核实归属与完整仓库'], reason: '指定项未展开',
+      })
+    }
+  }
+  for (const item of items) {
+    if (!item.key) continue
+    item.iterationKey = rootRef.key
+    if (!Number.isSafeInteger(item.requirementRevision)) item.requirementRevision = 1
+    if (item.requirementDigest === undefined) item.requirementDigest = null
+  }
+  const unlockCounts = countEffectiveUnlockables(items.filter(item => item.included))
+  for (const item of items) {
+    item.executableScope = executableScopeOf(item)
+    const previous = previousQueue.get(item.key) ?? null
+    const ready = item.executableScope === 'ready'
+    item.queue = {
+      manualPriority: previous?.manualPriority ?? 0,
+      unlockCount: unlockCounts.get(item.key) ?? 0,
+      // Resume is a trusted upstream marker; start intent is never folded into it.
+      resume: previous?.resume === true,
+      ready,
+      readyAt: ready ? (previous?.readyAt ?? now) : null,
+    }
+  }
+  const ignored = []
+  const seenIgnored = new Set()
+  for (const entry of expansion.ignored) {
+    if (items.some(item => item.key === entry.key) || seenIgnored.has(entry.key)) continue
+    seenIgnored.add(entry.key)
+    ignored.push(entry)
+  }
+  return {
+    version: 1,
+    generatedAt: new Date().toISOString(),
+    scope: { mode: scope.mode, selected: scope.references.map(ref => ref.key), excluded: scope.excluded.map(ref => ref.key) },
+    items,
+    ignored: ignored.slice(0, MAX_IGNORED_REFERENCES),
+    ignoredTotal: ignored.length,
+    truncated: expansion.truncated,
+  }
+}
+
+function refFromDependencyKey(key) {
+  const match = /^github\.com\/([^/]+)\/([^#]+)#(\d+)$/.exec(String(key ?? ''))
+  if (!match) return null
+  const owner = match[1]
+  const repo = match[2]
+  const number = Number(match[3])
+  return { host: 'github.com', owner, repo, number, repoKey: 'github.com/' + owner + '/' + repo, key: 'github.com/' + owner + '/' + repo + '#' + number, url: 'https://github.com/' + owner + '/' + repo + '/issues/' + number }
+}
+
+/**
+ * Re-check artifact availability for an already taken-over plan.
+ * Reuses the saved scope, dependency keys and requirement snapshot; it never expands the
+ * takeover, changes inclusion, or touches start intent.
+ */
+export async function refreshPlanDependencies({ space, plan, readIssue = readGitHubIssue, env = process.env, ghPath = 'gh', exec = execFileAsync, cache = new Map(), now = new Date(), only = null, updates = null, identityByKey = null, abortOnUnavailable = false }) {
+  const next = structuredClone(plan)
+  const summary = { checked: 0, ready: 0, waiting: 0, unknown: 0 }
+  const nowIso = now instanceof Date ? now.toISOString() : String(now)
+  const touched = only ? new Set(only) : null
+  for (const item of next.items) {
+    if (updates && Object.prototype.hasOwnProperty.call(updates, item.key)) {
+      const update = updates[item.key]
+      if (Array.isArray(update.dependencies)) item.dependencies = [...update.dependencies]
+      if (Array.isArray(update.dependenciesMissing)) item.dependenciesMissing = [...update.dependenciesMissing]
+      if (Array.isArray(update.artifactRequirements)) item.artifactRequirements = structuredClone(update.artifactRequirements)
+    }
+  }
+  for (const item of next.items) {
+    if (!item.included) continue
+    if (touched && !touched.has(item.key)) continue
+    const hasDependencies = (item.dependencies?.length ?? 0) > 0 || (item.dependenciesMissing?.length ?? 0) > 0
+    if (!hasDependencies) continue
+    summary.checked += 1
+    const nodes = (item.dependencies ?? []).map(refFromDependencyKey).filter(Boolean)
+    const artifactResult = await evaluateDependencyNodes({
+      space, nodes, requirements: item.artifactRequirements ?? [], readIssue, env, ghPath, exec, cache, abortOnUnavailable, identityByKey,
+    })
+    const previous = item.dependencyBlockers ?? []
+    const base = item.baseBlockers ?? (item.readiness?.blockers ?? []).filter(blocker => !previous.includes(blocker))
+    const blockers = [...(item.dependenciesMissing ?? []), ...dependencyBlockersOf(artifactResult)]
+    item.baseBlockers = [...base]
+    item.dependencyBlockers = blockers
+    item.dependencyDetails = artifactResult.details
+    item.readiness = { ...(item.readiness ?? {}), blockers: [...base, ...blockers], readyToStart: base.length === 0 && blockers.length === 0 }
+    item.missing = [...item.readiness.blockers]
+    item.executableScope = executableScopeOf(item)
+    if (item.executableScope === 'ready') summary.ready += 1
+    else if (artifactResult.details.some(detail => detail.status === 'unknown')) summary.unknown += 1
+    else summary.waiting += 1
+  }
+  const unlockCounts = countEffectiveUnlockables(next.items.filter(item => item.included))
+  for (const item of next.items) {
+    if (!item.included) continue
+    if (touched && !touched.has(item.key)) continue
+    const previousQueue = item.queue ?? {}
+    const ready = item.executableScope === 'ready'
+    item.queue = {
+      manualPriority: previousQueue.manualPriority ?? 0,
+      unlockCount: unlockCounts.get(item.key) ?? 0,
+      resume: previousQueue.resume === true,
+      ready,
+      readyAt: ready ? (previousQueue.ready === true && previousQueue.readyAt ? previousQueue.readyAt : nowIso) : null,
+    }
+  }
+  return { plan: next, summary }
+}
+
+function refOfPlanItem(item) {
+  if (!item?.repoKey || !item?.owner || !item?.repo || !Number.isSafeInteger(item?.number)) return null
+  return {
+    host: item.host ?? 'github.com', owner: item.owner, repo: item.repo, number: item.number,
+    repoKey: item.repoKey, key: item.key, url: item.url ?? `https://${item.repoKey}/issues/${item.number}`,
+  }
+}
+
+/**
+ * Local replan after a trusted requirement change (T25).
+ *
+ * Only plan items that the change can affect are re-evaluated: the changed items
+ * plus the included items that depend on them inside the SAME iteration plan.
+ * Inclusion is never changed, so newly discovered issues cannot enter scope here.
+ * In-flight receipts of an older requirement revision are superseded, and a
+ * dependent stays blocked until the upstream really produces a fresh round.
+ */
+export async function replanIteration({
+  space, rootRef, intakeStore, executionStore = null, sessionId,
+  claimMainSession = false, review = null, directKeys = [], reason = null,
+  readIssue = readGitHubIssue, env = process.env, ghPath = 'gh', exec = execFileAsync, cache = new Map(), now = new Date(),
+}) {
+  const rootRecord = intakeStore.getTakeover(rootRef)
+  if (!rootRecord?.plan) return { found: false, changed: false, reason: 'iteration plan missing' }
+  const iterationKey = rootRef.key
+  const plan = rootRecord.plan
+  const byKey = new Map(plan.items.filter(item => item?.key).map(item => [item.key, item]))
+  const seeds = new Map()
+  for (const target of substantiveTargets(review)) {
+    const item = byKey.get(target.key)
+    if (!item || !item.included || item.cancelled === true) continue
+    seeds.set(target.key, { reason: target.reason, decision: target.decision })
+  }
+  for (const key of directKeys) {
+    const item = byKey.get(key)
+    if (!item) continue
+    if (!seeds.has(key)) seeds.set(key, { reason: reason ?? '迭代范围已变更', decision: null })
+  }
+  const blockedKeys = plan.items.filter(item => (item.replanBlocked?.length ?? 0) > 0).map(item => item.key)
+  if (seeds.size === 0 && blockedKeys.length === 0) return { found: true, changed: false, unchanged: plan.items.map(item => item.key) }
+
+  const closure = dependencyClosure(plan, [...seeds.keys(), ...blockedKeys])
+  const closureSet = new Set(closure)
+  const nowIso = now instanceof Date ? now.toISOString() : String(now)
+  // Only the directly changed issues are re-read; dependents keep their saved relations.
+  const updates = {}
+  const freshIssues = new Map()
+  for (const key of seeds.keys()) {
+    const item = byKey.get(key)
+    if (!item?.included || item.cancelled === true) continue
+    const repo = repoForKey(space, item.repoKey)
+    const ref = refOfPlanItem(item)
+    if (!repo || !ref) continue
+    try {
+      const issue = await readIssue({ exec, repoPath: repo.workspacePath, originUrl: repo.remote?.url ?? null, ref, env, ghPath })
+      freshIssues.set(key, issue)
+      const info = dependencyInfo(issue)
+      updates[key] = {
+        dependencies: [...new Set((issue.blockedBy ?? []).map(node => node?.key).filter(Boolean))],
+        dependenciesMissing: info.missing,
+        artifactRequirements: issue.artifactRequirements ?? [],
+      }
+    } catch (error) {
+      // A failed read keeps the saved requirement snapshot; the invalidation below still holds the item.
+      seeds.get(key).readError = error?.message ?? String(error)
+    }
+  }
+
+  // The new revisions exist before re-evaluation, so an artifact produced for an
+  // older revision can never verify the new one.
+  const directRevisions = new Map()
+  for (const key of seeds.keys()) {
+    const item = byKey.get(key)
+    if (item) directRevisions.set(key, revisionOf(item) + 1)
+  }
+  const identityByKey = {}
+  for (const item of plan.items) {
+    if (!item?.key) continue
+    const revision = directRevisions.get(item.key) ?? revisionOf(item)
+    if (revision > 1) identityByKey[item.key] = { iterationKey: item.iterationKey ?? iterationKey, requirementRevision: revision }
+  }
+  const { plan: refreshedPlan } = await refreshPlanDependencies({ space, plan, only: closure, updates, readIssue, env, ghPath, exec, cache, now, identityByKey })
+  const refreshedByKey = new Map(refreshedPlan.items.filter(item => item?.key).map(item => [item.key, item]))
+
+  const entries = []
+  const direct = []
+  const dependents = []
+  const unchanged = plan.items.filter(item => !closureSet.has(item.key)).map(item => item.key)
+  for (const [key, seed] of seeds) {
+    const before = byKey.get(key)
+    const after = refreshedByKey.get(key)
+    if (!before || !after) continue
+    const revision = directRevisions.get(key)
+    direct.push({ key, revision })
+    entries.push({
+      key,
+      requirementRevision: revision,
+      requirementDigest: requirementDigestOf({ item: after, issue: freshIssues.get(key) ?? null }),
+      invalidated: { at: nowIso, revision, reason: seed.reason, reviewFingerprint: review?.fingerprint ?? null },
+      patch: refreshedPatch(after),
+    })
+  }
+
+  // Each still-unverified upstream stays as its own block entry. A first verified
+  // upstream never clears a second one, and inherited blocks keep a transitive
+  // chain waiting. Missing execution or artifact evidence counts as unverified.
+  const roundVerified = (item, upstreamKey, requiredRevision) => {
+    const upstreamItem = byKey.get(upstreamKey)
+    const execution = executionStore && upstreamItem ? executionStore.getByIssue(upstreamItem.repoKey, upstreamItem.number) : null
+    const fresh = hasFreshDelivery({ execution, iterationKey, revision: requiredRevision })
+    const detail = (item.dependencyDetails ?? []).find(entry => entry.key === upstreamKey)
+    const artifactOk = Boolean(detail) && detail.status === 'ready' && (detail.artifacts ?? []).length > 0
+      && detail.artifacts.every(artifact => artifact.digestVerified === true && artifact.iterationVerified === true && artifact.revisionVerified === true)
+    return fresh && artifactOk
+  }
+  const blockedByKey = new Map()
+  for (const key of closure) {
+    if (directRevisions.has(key)) { blockedByKey.set(key, []); continue }
+    const item = refreshedByKey.get(key)
+    if (!item || !item.included) continue
+    const candidates = []
+    for (const dependencyKey of dependencyKeysOf(item)) {
+      if (directRevisions.has(dependencyKey)) {
+        const requiredRevision = directRevisions.get(dependencyKey)
+        if (!roundVerified(item, dependencyKey, requiredRevision)) {
+          candidates.push({ upstreamKey: dependencyKey, requiredRevision, via: dependencyKey, reason: replanBlockReason({ upstreamKey: dependencyKey, requiredRevision }), at: nowIso })
+        }
+      }
+      for (const inherited of blockedByKey.get(dependencyKey) ?? []) candidates.push({ ...inherited, via: dependencyKey })
+    }
+    // Keep a saved block until its own evidence verifies; a first upstream with a
+    // result never erases a second one, and an unreadable path stays conservative.
+    for (const prior of item.replanBlocked ?? []) {
+      if (!prior?.via || !dependencyKeysOf(item).has(prior.via)) continue
+      if (prior.via === prior.upstreamKey) {
+        if (!roundVerified(item, prior.upstreamKey, prior.requiredRevision)) candidates.push({ ...prior })
+      } else {
+        const viaBlocks = blockedByKey.get(prior.via)
+        if (viaBlocks === undefined || viaBlocks.some(entry => entry.upstreamKey === prior.upstreamKey)) candidates.push({ ...prior })
+      }
+    }
+    const kept = mergeReplanBlocks(candidates)
+    blockedByKey.set(key, kept)
+    if (kept.length > 0) {
+      dependents.push(key)
+      const reasons = kept.map(entry => entry.reason)
+      entries.push({
+        key,
+        replanBlocked: kept,
+        patch: {
+          ...refreshedPatch(item),
+          executableScope: 'takeover-blocked',
+          readiness: { ...(item.readiness ?? {}), readyToStart: false, blockers: [...new Set([...(item.readiness?.blockers ?? []), ...reasons])] },
+          missing: [...new Set([...(item.missing ?? []), ...reasons])],
+          queue: { ...(item.queue ?? {}), ready: false, readyAt: null },
+        },
+      })
+    } else if ((item.replanBlocked?.length ?? 0) > 0) {
+      entries.push({ key, replanBlocked: null, patch: refreshedPatch(item) })
+    }
+  }
+  const supersededDeliveries = []
+  if (executionStore) {
+    for (const entry of direct) {
+      const item = byKey.get(entry.key)
+      if (!item?.repoKey || !Number.isSafeInteger(item.number)) continue
+      const execution = executionStore.getByIssue(item.repoKey, item.number)
+      if (staleDeliveryIds({ execution, iterationKey, belowRevision: entry.revision }).length === 0) continue
+      const result = executionStore.supersedeDeliveries({ repoKey: item.repoKey, number: item.number, iterationKey, belowRevision: entry.revision, reason: '要求已变更：旧回合结果不放行' })
+      supersededDeliveries.push(...result.superseded)
+    }
+  }
+  const applied = intakeStore.applyReplan({
+    space, rootRef, sessionId, claimMainSession,
+    reviewFingerprint: review?.fingerprint ?? null,
+    decision: review?.decision ?? null,
+    items: entries,
+    summary: { direct: direct.map(entry => entry.key), dependents, supersededDeliveries, unchanged },
+  })
+  return { found: true, changed: entries.length > 0, ...applied, supersededDeliveries, direct: direct.map(entry => entry.key), dependents, unchanged }
+}
+
+export async function executeTakeover({
+  listSpaces,
+  workspaceRegistry,
+  intakeStore,
+  agent,
+  reference,
+  readIssue = readGitHubIssue,
+  env = process.env,
+  ghPath = 'gh',
+  exec = execFileAsync,
+}) {
+  const ref = parseIssueReference(reference)
+  const userText = await readCurrentTurnUserText(agent)
+  const instruction = analyzeUserInstruction(userText)
+  const targetMatches = instruction.references.length === 1 && instruction.references[0].key === ref.key
+  if (instruction.kind !== 'takeover' || !targetMatches) {
+    throw new IssueIntakeError('EXPLICIT_INTENT_REQUIRED', clarifyIntent(instruction, ref))
+  }
+  const callerRepos = findCallerRepos({ listSpaces, workspaceRegistry, agent })
+  if (callerRepos.length === 0) {
+    throw new IssueIntakeError('WORKSPACE_MISMATCH', '当前会话不是任何已绑定空间的已登记原生工作区成员。')
+  }
+  const caller = callerRepos.find(entry => repoMatchesReference(entry.repo, ref))
+  if (!caller) {
+    throw new IssueIntakeError('REPO_NOT_BOUND', `当前会话所在空间未绑定 ${ref.owner}/${ref.repo}；不能接管未绑定仓库的工单。`)
+  }
+  const { space, repo: rootRepo } = caller
+  const sessionId = agent.session.id
+  // Only the coordination repo (or the sole repo of a single-repo space) owns the space main session.
+  // A business-repo session may take its own target issue but must never register itself as space main.
+  const claimMainSession = mainSessionClaim(space, rootRepo)
+  if (claimMainSession) assertSpaceMainSession(intakeStore, space, sessionId)
+  const model = agent.model?.current?.() ?? null
+  let issue
+  try {
+    issue = await readIssue({
+      exec,
+      repoPath: rootRepo.workspacePath,
+      originUrl: rootRepo.remote?.url ?? null,
+      ref,
+      env,
+      ghPath,
+    })
+  } catch (error) {
+    // An unreachable GitHub is a wait, not a partial takeover: nothing is written.
+    if (isGithubUnavailable(error)) {
+      throw new IssueIntakeError('GITHUB_UNAVAILABLE', `GitHub 暂不可达：${ref.owner}/${ref.repo}#${ref.number} 未接管、未写入任何记录。已授权且上下文完整的存量任务可继续本地修改、测试、审查与提交；新接管等待重连。`)
+    }
+    throw error
+  }
+  if (issue.state === 'CLOSED') {
+    throw new IssueIntakeError('ISSUE_CLOSED', `${ref.owner}/${ref.repo}#${ref.number} 已关闭，不能作为待开工工单接管；如需继续请重开或新建关联单。`)
+  }
+  const scope = instruction.scope ?? { mode: 'all', references: [], excluded: [] }
+  const existingIntakes = intakeStore.listTakeovers()
+  const previousQueue = new Map()
+  for (const record of existingIntakes) {
+    const key = record.repoKey + '#' + record.number
+    if (record.queue) previousQueue.set(key, record.queue)
+    for (const item of record.plan?.items ?? []) if (item.queue) previousQueue.set(item.key, item.queue)
+  }
+  const dependencyCache = new Map()
+  const rootDependency = await evaluateIssueDependencies({ space, issue, readIssue, env, ghPath, exec, cache: dependencyCache })
+  const expansion = scope.mode === 'parent-only'
+    ? { items: [], ignored: [], issuesByKey: new Map(), truncated: false }
+    : await expandIssueTree({ space, rootRef: ref, rootIssue: issue, readIssue, env, ghPath, exec, cache: dependencyCache })
+  const plan = buildPlan({ rootRef: ref, rootIssue: issue, rootRepo, expansion, scope, rootDependency, previousQueue })
+  const hasPlan = plan.items.some(item => item.role !== 'root') || plan.ignored.length > 0 || plan.scope.mode !== 'all' || plan.truncated
+    || rootDependency.dependencies.length > 0 || rootDependency.dependenciesMissing.length > 0
+  const stillBound = findCallerRepos({ listSpaces, workspaceRegistry, agent }).some(entry =>
+    entry.space.id === space.id && entry.repo.workspaceId === rootRepo.workspaceId && repoMatchesReference(entry.repo, ref),
+  )
+  if (!stillBound) throw new IssueIntakeError('WORKSPACE_MISMATCH', '核对期间原工作区绑定已失效，请重新确认。')
+  if (!hasPlan) {
+    const readiness = applyDependencyReadiness(evaluateStartConditions(rootRepo, issue), rootDependency)
+    const existing = intakeStore.getTakeover(ref)
+    const result = intakeStore.takeOver({
+      space, ref, issue, sessionId, model, startRequested: instruction.startRequested, claimMainSession,
+      queue: {
+        ready: readiness.readyToStart,
+        blockers: readiness.blockers,
+        manualPriority: existing?.queue?.manualPriority ?? 0,
+        resume: existing?.queue?.resume === true,
+        unlockCount: existing?.queue?.unlockCount ?? 0,
+      },
+    })
+    return { ...result, ...readiness, dependencies: rootDependency.dependencies, dependencyDetails: rootDependency.details, ref }
+  }
+  const included = plan.items.filter(item => item.included).map(item => ({
+    item,
+    ref: {
+      host: 'github.com', owner: item.owner, repo: item.repo, number: item.number,
+      repoKey: item.repoKey, key: item.key, url: item.url,
+    },
+    issue: item.role === 'root' ? issue : expansion.issuesByKey.get(item.key),
+  }))
+  const result = intakeStore.takeOverPlan({
+    space, rootRef: ref, rootIssue: issue, plan, included, sessionId, model,
+    startRequested: instruction.startRequested, claimMainSession,
+  })
+  const rootItem = plan.items.find(item => item.role === 'root')
+  return {
+    ...result,
+    checks: rootItem.readiness.checks,
+    readyToStart: rootItem.readiness.readyToStart,
+    requiresSecondApproval: false,
+    externalSkillsRequired: false,
+    dispatchState: 'not-dispatched',
+    blockers: rootItem.missing,
+    dependencies: rootDependency.dependencies,
+    dependencyDetails: rootDependency.details,
+    ref,
+  }
+}
+
+export async function executeProgressQuery({
+  listSpaces,
+  workspaceRegistry,
+  intakeStore,
+  executionStore = null,
+  agent,
+  reference,
+  readIssue = readGitHubIssue,
+  offline = null,
+  env = process.env,
+  ghPath = 'gh',
+  exec = execFileAsync,
+}) {
+  const ref = parseIssueReference(reference)
+  const existing = intakeStore.getTakeover(ref)
+  if (!existing) return { found: false, ref }
+  const callerRepos = findCallerRepos({ listSpaces, workspaceRegistry, agent })
+  const caller = callerRepos.find(entry => entry.space.id === existing.spaceId)
+  if (!caller) {
+    throw new IssueIntakeError('SPACE_ACCESS_DENIED', `当前会话不属于接管 ${ref.owner}/${ref.repo}#${ref.number} 的来源空间，拒绝跨空间查询或追加流水。`)
+  }
+  // The explicit offline-reconcile command takes the same read-only path for
+  // every plan shape: dependency re-check never runs before the saved episode
+  // has been reconciled.
+  const offlineResult = await runOfflineReconcile({ offline, agent, ref, intake: existing })
+  if (offlineResult) return offlineResult
+  // Best-effort live refresh of the issue lifecycle state through the existing read-only
+  // entry; a failed read never blocks the read-only query itself.
+  const readLiveIssueSnapshot = async () => {
+    try {
+      return await readIssue({
+        exec, repoPath: caller.repo.workspacePath, originUrl: caller.repo.remote?.url ?? null, ref, env, ghPath,
+      })
+    } catch {
+      return null
+    }
+  }
+  const hasDependencies = existing.plan?.items.some(item => item.included
+    && ((item.dependencies?.length ?? 0) > 0 || (item.dependenciesMissing?.length ?? 0) > 0))
+  if (!hasDependencies) {
+    const issueSnapshot = await readLiveIssueSnapshot()
+    const result = intakeStore.recordProgressQuery({ ref, sessionId: agent.session.id, issueSnapshot })
+    return { ...result, ref, issueState: result.record?.issueState ?? null }
+  }
+  // Re-check availability only. The saved scope, inclusion and start intent are never changed.
+  const issueSnapshot = await readLiveIssueSnapshot()
+  let plan
+  let summary
+  try {
+    ({ plan, summary } = await refreshPlanDependencies({ space: caller.space, plan: existing.plan, readIssue, env, ghPath, exec, abortOnUnavailable: true }))
+  } catch (error) {
+    // Offline is a wait: keep the saved plan untouched instead of guessing availability.
+    if (isGithubUnavailable(error)) {
+      return { found: true, record: existing, ref, waitingRemote: true, reason: 'GitHub 暂不可达：保留已保存进度，未更新依赖可用性；等待重连后只读核对。' }
+    }
+    throw error
+  }
+  // The lifecycle snapshot rides in the same plan transaction: one progress-query activity,
+  // the same monotonic updatedAt guard, never a blind overwrite or a second ledger entry.
+  const result = intakeStore.refreshPlan({ ref, sessionId: agent.session.id, plan, summary, issueSnapshot })
+  // A late round of an older requirement never clears a dependent; only a fresh one does.
+  const reconciled = await replanIteration({ space: caller.space, rootRef: ref, intakeStore, executionStore, sessionId: agent.session.id, review: null, directKeys: [], readIssue, env, ghPath, exec })
+  return { ...result, ref, issueState: result.record?.issueState ?? null, recheck: summary, replan: reconciled.changed ? { direct: reconciled.direct, dependents: reconciled.dependents, supersededDeliveries: reconciled.supersededDeliveries } : null }
+}
+
+/**
+ * Adjust the in-flight scope of one taken-over iteration (append, modify, cancel)
+ * strictly from the current user turn's explicit command. Model arguments, issue
+ * bodies, discussion and conditional wording never authorize a change.
+ */
+export async function executeScopeAdjustment({
+  listSpaces,
+  workspaceRegistry,
+  intakeStore,
+  executionStore = null,
+  agent,
+  reference,
+  readIssue = readGitHubIssue,
+  env = process.env,
+  ghPath = 'gh',
+  exec = execFileAsync,
+}) {
+  const ref = parseIssueReference(reference)
+  const userText = await readCurrentTurnUserText(agent)
+  const instruction = analyzeScopeAdjustment(userText, ref)
+  if (instruction.kind !== 'adjustment') {
+    throw new IssueIntakeError('EXPLICIT_ADJUSTMENT_REQUIRED', clarifyAdjustment(instruction, ref))
+  }
+  const callerRepos = findCallerRepos({ listSpaces, workspaceRegistry, agent })
+  if (callerRepos.length === 0) {
+    throw new IssueIntakeError('WORKSPACE_MISMATCH', '当前会话不是任何已绑定空间的已登记原生工作区成员。')
+  }
+  const rootRecord = intakeStore.getTakeover(ref)
+  if (!rootRecord) {
+    throw new IssueIntakeError('ITERATION_NOT_FOUND', `工单 ${ref.owner}/${ref.repo}#${ref.number} 尚未被 Hive 接管，无法调整在途范围。`)
+  }
+  if (!rootRecord.plan) {
+    throw new IssueIntakeError('ITERATION_PLAN_MISSING', `工单 ${ref.owner}/${ref.repo}#${ref.number} 不是带执行计划的迭代主单，无法调整在途范围。`)
+  }
+  const caller = callerRepos.find(entry => entry.space.id === rootRecord.spaceId)
+  if (!caller) {
+    throw new IssueIntakeError('SPACE_ACCESS_DENIED', `当前会话不属于迭代 ${ref.key} 的来源空间，拒绝跨空间调整。`)
+  }
+  const { space } = caller
+  const sessionId = agent.session.id
+  const claimMainSession = mainSessionClaim(space, caller.repo)
+  if (claimMainSession) assertSpaceMainSession(intakeStore, space, sessionId)
+  if (!claimMainSession && !rootRecord.mainSessionId) {
+    throw new IssueIntakeError('MAIN_SESSION_REQUIRED', '请在该迭代的总管主会话中调整在途范围。')
+  }
+  const model = agent.model?.current?.() ?? null
+  const changes = []
+  for (const operation of instruction.operations) {
+    if (operation.action === 'append') {
+      for (const target of operation.refs) {
+        const { repo, issue } = await readTargetIssue({ ref: target, space, readIssue, env, ghPath, exec })
+        changes.push({ action: 'append', ref: target, issue, repo, owner: ownerIdentity(repo), item: planItemFromIssue({ targetRef: target, issue, repo }) })
+      }
+    } else if (operation.action === 'cancel') {
+      for (const target of operation.refs) {
+        const item = planItemForKey(rootRecord.plan, target.key)
+        if (!item || !item.included) throw new IssueIntakeError('TARGET_NOT_IN_SCOPE', `${target.key} 不在当前迭代的执行清单中，无法取消。`)
+        changes.push({ action: 'cancel', ref: target, owner: item.ownerIdentity ?? null })
+      }
+    } else {
+      for (const pair of operation.pairs) {
+        const fromItem = planItemForKey(rootRecord.plan, pair.from.key)
+        if (!fromItem || !fromItem.included) throw new IssueIntakeError('TARGET_NOT_IN_SCOPE', `${pair.from.key} 不在当前迭代的执行清单中，无法修改。`)
+        const toItem = planItemForKey(rootRecord.plan, pair.to.key)
+        if (toItem?.included) throw new IssueIntakeError('TARGET_ALREADY_IN_SCOPE', `${pair.to.key} 已在当前迭代中，无需替换。`)
+        const { repo, issue } = await readTargetIssue({ ref: pair.to, space, readIssue, env, ghPath, exec })
+        changes.push({ action: 'modify', from: pair.from, to: pair.to, issue, repo, owner: ownerIdentity(repo), item: planItemFromIssue({ targetRef: pair.to, issue, repo }) })
+      }
+    }
+  }
+  const result = intakeStore.adjustScope({ space, rootRef: ref, changes, sessionId, model, claimMainSession })
+  const directKeys = []
+  for (const change of changes) {
+    if (change.action === 'modify') directKeys.push(change.from.key, change.to.key)
+    else directKeys.push(change.ref.key)
+  }
+  // An adjustment that changed nothing (repeated append, rejected replacement) must not replan.
+  const changed = result.adjustments.some(adjustment => adjustment.changed === true)
+  const replan = changed ? await replanIteration({
+    space, rootRef: ref, intakeStore, executionStore, sessionId, claimMainSession,
+    directKeys, reason: '迭代范围已调整', readIssue, env, ghPath, exec,
+  }) : null
+  return { ...result, ref, space: { id: space.id, name: space.name }, replan: replan?.changed ? { direct: replan.direct, dependents: replan.dependents, supersededDeliveries: replan.supersededDeliveries } : null }
+}
+
+function clarifyAdjustment(instruction, ref) {
+  const format = `「${ref.owner}/${ref.repo}#${ref.number} 追加 #N」/「… 取消 #N」/「… 修改 #N 为 #M」`
+  if (instruction.kind === 'discussion') return `当前消息是在讨论是否调整在途范围；如需正式调整请发送明确指令 ${format}。`
+  if (instruction.kind === 'scope-error') return `调整指令无法完整解析：${instruction.scopeError}。请使用 ${format}。`
+  if (instruction.reason) return `当前消息未形成明确、直接的范围调整指令（${instruction.reason}）；请使用 ${format}。`
+  return `当前消息未形成明确、直接的范围调整指令；请使用 ${format}。`
+}
+
+function recordRef(record) {
+  return {
+    host: record.host,
+    owner: record.owner,
+    repo: record.repo,
+    number: record.number,
+    repoKey: record.repoKey,
+    key: `${record.repoKey}#${record.number}`,
+    url: record.url,
+  }
+}
+
+function planRecords(record, intakeStore) {
+  const all = intakeStore.listTakeovers()
+  const byKey = new Map(all.map(item => [item.repoKey + '#' + item.number, item]))
+  const out = new Map([[record.repoKey + '#' + record.number, record]])
+  for (const item of record.plan?.items ?? []) {
+    if (!item.included || !item.key || item.role === 'root') continue
+    const found = byKey.get(item.key)
+    if (found) out.set(item.key, found)
+  }
+  return [...out.values()]
+}
+
+function observedOf(current, close) {
+  return {
+    title: current.title ?? null,
+    body: current.body ?? current.bodyExcerpt ?? '',
+    state: current.state ?? null,
+    labels: current.labels ?? [],
+    parent: current.parent?.key ?? null,
+    relations: [
+      ...(current.subIssues ?? []).map(item => item.key ?? 'unresolved#' + (item.number ?? '?')),
+      ...(current.related?.explicit ?? []).map(item => item.key ?? 'unresolved#' + (item.number ?? '?')),
+    ].sort(),
+    dependencies: [
+      ...(current.blockedBy ?? []).map(item => item.key ?? 'unresolved#' + (item.number ?? '?')),
+    ].sort(),
+    dependenciesTruncated: Boolean(current.blockedByTruncated) || (current.blockedByTotal ?? 0) > (current.blockedBy ?? []).length,
+    close: close ? { actor: close.actor, eventId: close.eventId, eventAt: close.eventAt, closedAt: close.closedAt, source: close.source } : null,
+  }
+}
+
+/**
+ * Re-read already-taken-over issues and classify external changes. Ordinary clarifications are
+ * referenced; substantive changes wait for confirmation; unverified closes pause only the affected
+ * issue. Never writes to GitHub and never adds newly discovered sub-issues to the execution plan.
+ */
+export async function executeExternalChangeCheck({
+  listSpaces,
+  workspaceRegistry,
+  intakeStore,
+  executionStore = null,
+  agent,
+  reference,
+  readIssue = readGitHubIssue,
+  readCloseEvents = readIssueCloseEvents,
+  integrationSettleStore = null,
+  integrationMergeStore = null,
+  env = process.env,
+  ghPath = 'gh',
+  exec = execFileAsync,
+}) {
+  const ref = parseIssueReference(reference)
+  const existing = intakeStore.getTakeover(ref)
+  if (!existing) return { found: false, ref }
+  const callerRepos = findCallerRepos({ listSpaces, workspaceRegistry, agent })
+  if (!callerRepos.some(entry => entry.space.id === existing.spaceId)) {
+    throw new IssueIntakeError('SPACE_ACCESS_DENIED', `当前会话不属于接管 ${ref.owner}/${ref.repo}#${ref.number} 的来源空间，拒绝跨空间核对。`)
+  }
+  const space = listSpaces().find(item => item.id === existing.spaceId)
+  if (!space) throw new IssueIntakeError('SPACE_NOT_FOUND', '接管记录所属空间已不存在，无法核对。')
+  const repos = allSpaceRepos(space)
+  const targets = []
+  for (const record of planRecords(existing, intakeStore)) {
+    const targetRef = recordRef(record)
+    const repo = repos.find(item => repositoryKey(item) === record.repoKey)
+    if (!repo) {
+      targets.push({
+        key: targetRef.key, title: record.title, state: null, baseline: 'missing', decision: 'wait-for-confirmation',
+        items: [{ kind: 'unverifiable', severity: 'confirm', summary: `目标仓 ${record.repoKey} 未绑定到当前空间，无法只读核对` }],
+        close: null, hiveCloseAcknowledged: false,
+        observed: { error: 'repo-not-bound' },
+      })
+      continue
+    }
+    let current
+    try {
+      current = await readIssue({
+        exec, repoPath: repo.workspacePath, originUrl: repo.remote?.url ?? null,
+        ref: targetRef, env, ghPath,
+      })
+    } catch (error) {
+      targets.push({
+        key: targetRef.key, title: record.title, state: null, baseline: 'missing', decision: 'wait-for-confirmation',
+        items: [{ kind: 'unverifiable', severity: 'confirm', summary: `只读读取工单失败：${error?.message ?? error}` }],
+        close: null, hiveCloseAcknowledged: false,
+        observed: { error: 'read-failed' },
+      })
+      continue
+    }
+    const baselineState = record.baseline?.state ?? record.issueState ?? 'OPEN'
+    let events = null
+    let eventsError = null
+    if (current.state === 'CLOSED' && baselineState !== 'CLOSED') {
+      try {
+        events = await readCloseEvents({ exec, repoPath: repo.workspacePath, originUrl: repo.remote?.url ?? null, ref: targetRef, env, ghPath })
+      } catch (error) {
+        eventsError = error?.message ?? String(error)
+      }
+    }
+    const accountLogin = repo.account?.status === 'verified' ? repo.account.login : null
+    const target = classifyTarget({ record, current, events, eventsError, accountLogin, closeReceipt: deriveLedgerCloseReceipt({ record, integrationSettleStore, integrationMergeStore }) })
+    target.observed = observedOf(current, target.close)
+    targets.push(target)
+  }
+  const provisional = buildReview({ requestedKey: ref.key, targets })
+  if (existing.externalReview?.fingerprint === provisional.fingerprint) {
+    return { found: true, unchanged: true, ref, record: existing, review: existing.externalReview }
+  }
+  const review = { ...provisional, summary: summaryOf(provisional) }
+  const holds = targets
+    .filter(target => target.decision !== 'continue')
+    .map(target => ({
+      key: target.key,
+      code: target.decision === 'pause-verify' ? 'close-or-source-verify' : 'external-change-confirm',
+      reason: target.items.filter(item => item.severity !== 'info').map(item => item.summary).slice(0, 3).join('；') || '外部变更待确认',
+    }))
+  const result = intakeStore.recordExternalReview({ ref, sessionId: agent.session.id, review, holds })
+  // Replan only the targets whose requirement really changed; typo/supplement stays reusable.
+  const replanned = await replanIteration({
+    space, rootRef: ref, intakeStore, executionStore, sessionId: agent.session.id, review,
+    readIssue, env, ghPath, exec,
+  })
+  return {
+    ...result, ref, review, unchanged: false,
+    replan: replanned.changed ? { direct: replanned.direct, dependents: replanned.dependents, supersededDeliveries: replanned.supersededDeliveries } : null,
+  }
+}
+
+/**
+ * Narrow full-match for the explicit offline-reconcile command. Anything else
+ * (including the takeover verb) keeps the ordinary progress behavior, so the
+ * reconnect wording never doubles as a takeover/re-dispatch authorization.
+ */
+export function matchOfflineReconcileCommand(text, issueKey) {
+  const match = /^(?:请[ \t]*)?核对[ \t]*(\S+?)[ \t]*的?[ \t]*离线(?:现场|记录|登记|工作|状态|情况)[。！!]?$/u.exec(String(text ?? '').trim())
+  if (!match) return false
+  try { return parseIssueReference(match[1]).key === issueKey } catch { return false }
+}
+
+/** 显式离线核对（当前回合明确指令）：只读核对需求、绑定、提交与回执，不自动推进。 */
+async function runOfflineReconcile({ offline, agent, ref, intake }) {
+  if (typeof offline?.reconnect !== 'function') return null
+  const text = await readCurrentTurnUserText(agent)
+  if (!matchOfflineReconcileCommand(text, intake.repoKey + '#' + intake.number)) return null
+  const report = await offline.reconnect(intake.repoKey, intake.number)
+  if (!report || report.state === 'none') return null
+  const outcome = report.outcome ?? reconcileOutcome(report)
+  return { found: true, record: intake, ref, offlineReconcile: outcome, report: { state: report.state, notes: report.notes ?? [] } }
+}
+
+function clarifyIntent(instruction, ref) {
+  const format = '「接管 owner/repo#编号」或「接管 owner/repo#编号 并开工」（英文：take over owner/repo#N [and start]）'
+  if (instruction.kind === 'discussion') {
+    return `当前消息是在讨论或询问是否接管，可先讨论；如需正式接管请发送明确指令 ${format}。`
+  }
+  if (instruction.kind === 'scope-error') {
+    return '限定短语无法完整解析：' + instruction.scopeError + '。请写明完整工单列表，例如「接管 owner/repo#编号，只处理 #12 #13」或「…，排除 #14」；未列出时不会默认纳入全部子单。'
+  }
+  if (instruction.kind === 'ambiguous') {
+    return `单张接管只接受一个完整工单引用，请使用明确格式 ${format}。`
+  }
+  return `当前消息未形成明确、单一的直接接管指令（转述、条件接管、含糊或前后冲突均不授权）；请使用明确格式 ${format}。`
+}

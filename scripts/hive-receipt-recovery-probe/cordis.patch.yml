@@ -1,0 +1,5 @@
+# T56 (#77) receipt-recovery probe: Host-only row, configured only by a temporary --patch overlay.
+- insert:
+    - id: hive-receipt-recovery-probe
+      name: '@local/hive-receipt-recovery-probe'
+      config: {}

@@ -1,0 +1,270 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { execFileSync } from 'node:child_process'
+import { pathToFileURL } from 'node:url'
+import { registerHooks } from 'node:module'
+import { openHiveStore } from '../plugin/dsh-ghost-hive/lib/store.js'
+import { createDecisionService } from '../plugin/dsh-ghost-hive/lib/decisions.js'
+
+// The worktree intentionally has no node_modules install; resolve DSH peer packages
+// against the installed Host exactly as the profile-linked plugin does at runtime.
+const RESOURCES = process.env.DSH_STATION_RESOURCES ?? '/Applications/Ghost DSH Station.app/Contents/Resources'
+const hostAnchor = pathToFileURL(path.join(RESOURCES, 'node_modules/@deepseek-ai/dsh/package.json')).href
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier.startsWith('@deepseek-ai/')) {
+      try { return nextResolve(specifier, context) } catch {
+        return nextResolve(specifier, { ...context, parentURL: hostAnchor })
+      }
+    }
+    return nextResolve(specifier, context)
+  },
+})
+const { HiveRemoteService, listWorkspaceBranches } = await import('../plugin/dsh-ghost-hive/lib/service.js')
+const { remoteMethods } = await import('@deepseek-ai/dsh-typert-protocol')
+
+function makeGitRepo(dir, branch = 'dev') {
+  fs.mkdirSync(dir, { recursive: true })
+  execFileSync('git', ['-C', dir, 'init', '-b', 'main'])
+  execFileSync('git', ['-C', dir, 'config', 'user.name', 'Fixture'])
+  execFileSync('git', ['-C', dir, 'config', 'user.email', 'fixture@example.invalid'])
+  fs.writeFileSync(path.join(dir, 'README.md'), '# fixture\n')
+  execFileSync('git', ['-C', dir, 'add', 'README.md'])
+  execFileSync('git', ['-C', dir, 'commit', '-m', 'fixture'])
+  execFileSync('git', ['-C', dir, 'remote', 'add', 'origin', 'https://github.com/acme-org/demo.git'])
+  execFileSync('git', ['-C', dir, 'update-ref', `refs/remotes/origin/${branch}`, 'HEAD'])
+  execFileSync('git', ['-C', dir, 'branch', branch])
+}
+
+function harness() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-hive-service-'))
+  const store = openHiveStore(path.join(root, 'spaces.json'))
+  const repoDir = path.join(root, 'repo')
+  makeGitRepo(repoDir)
+  const registry = { list: () => [{ id: 'ws-1', title: 'Demo', path: repoDir }] }
+  const ctx = { store, registry }
+  return { root, store, ctx, repoDir, call: (method, ...args) => HiveRemoteService.prototype[method].call(ctx, ...args) }
+}
+
+test('HiveRemoteService exposes valid plain-JS Remote markers for Gateway source-mode discovery', () => {
+  const markers = remoteMethods(Object.create(HiveRemoteService.prototype))
+  assert.deepEqual(markers.map(m => m.method), ['snapshot', 'inspectWorkspace', 'branches', 'createSpace', 'updateSpace', 'enableHomeRepo', 'bindWorkspace', 'updateRepository', 'board', 'capacity', 'setCapacityDefault', 'setCapacityOverride', 'setCapacityPaused', 'stopIssue', 'continueIssue', 'taskDetail', 'adjustTaskPriority', 'inbox', 'handoff', 'inboxDecide', 'inboxMarkRead', 'onboarding', 'completeOnboarding', 'skipOnboarding', 'capabilities', 'markInboxRead'])
+  for (const marker of markers) assert.equal(marker.invocation.kind, 'direct')
+})
+
+test('handoff of an unclaimed business issue targets only the registered coordinating workspace manager', () => {
+  const space = {
+    id: 'space-multi', name: '多仓空间', homeRepoMode: true,
+    homeRepo: { workspaceId: 'ws-home' },
+    businessRepos: [{ workspaceId: 'ws-service', remote: { host: 'github.com', owner: 'acme-org', repo: 'service' } }],
+  }
+  const records = [{ spaceId: space.id, mainSessionId: 'manager' }]
+  const home = { id: 'ws-home', sessionIds: ['manager', 'former-manager'] }
+  const business = { id: 'ws-service', sessionIds: ['owner'] }
+  const ctx = {
+    store: { getSpace: id => id === space.id ? space : null },
+    intakeStore: { listTakeovers: () => records },
+    registry: { list: () => [home, business] },
+  }
+  const resolve = () => HiveRemoteService.prototype.handoff.call(ctx, space.id, 'acme-org/service#19')
+  assert.equal(resolve().managerSessionId, 'manager')
+  records.push({ spaceId: space.id, mainSessionId: 'former-manager' })
+  assert.throws(resolve, /无法确认唯一/)
+  records.pop()
+  home.sessionIds = []
+  business.sessionIds.push('manager')
+  assert.throws(resolve, /绑定工作区成员/)
+})
+
+test('snapshot and inspectWorkspace report registered workspaces and branch lists without scanning', async () => {
+  const { root, ctx, call } = harness()
+  try {
+    const initial = call('snapshot')
+    assert.deepEqual(initial.spaces, [])
+    assert.equal(initial.workspaces.length, 1)
+    assert.equal(initial.workspaces[0].binding, null)
+    const facts = await call('inspectWorkspace', 'ws-1')
+    assert.equal(facts.remote.owner, 'acme-org')
+    assert.ok(facts.branches.some(b => b.name === 'dev' && b.source === 'local'))
+    assert.ok(facts.branches.some(b => b.name === 'origin/dev' && b.source === 'remote'))
+    await assert.rejects(call('inspectWorkspace', 'unregistered'), /未找到原生 DSH 工作区/)
+  } finally { fs.rmSync(root, { recursive: true, force: true }) }
+})
+
+test('Remote bind, duplicate binding rejection and display/devBranch updates preserve owner and skip gh re-auth', async () => {
+  const { root, store, call } = harness()
+  try {
+    const { space } = await call('createSpace', 'Demo Space', false, 'rocket', '#0d9488')
+    const { space: bound } = await call('bindWorkspace', space.id, 'ws-1', 'origin/dev', '自定义显示名')
+    assert.equal(bound.repo.displayName, '自定义显示名')
+    assert.equal(bound.repo.devBranch.name, 'origin/dev')
+    const ownerBefore = bound.repo.owner.id
+    await assert.rejects(call('bindWorkspace', space.id, 'ws-1', 'dev', 'again'), /单仓空间不允许重复绑定/)
+    await assert.rejects(call('createSpace', '   ', false), /空间名称不能为空/)
+
+    const updated = await call('updateRepository', space.id, 'ws-1', '新显示名', 'dev')
+    assert.equal(updated.repository.displayName, '新显示名')
+    assert.equal(updated.repository.devBranch.name, 'dev')
+    assert.equal(updated.repository.owner.id, ownerBefore)
+    assert.equal(updated.repository.account.status, 'unknown')
+    assert.equal(store.getSpace(space.id).icon, 'rocket')
+  } finally { fs.rmSync(root, { recursive: true, force: true }) }
+})
+
+test('an invalid display name aborts the Remote binding before persistence, and a valid retry binds once', async () => {
+  const { root, store, call } = harness()
+  try {
+    const { space } = await call('createSpace', 'Atomic Remote', false)
+    await assert.rejects(call('bindWorkspace', space.id, 'ws-1', 'origin/dev', '   '), /仓库显示名不能为空/)
+    assert.equal(store.getSpace(space.id).repo, null)
+    const retried = await call('bindWorkspace', space.id, 'ws-1', 'origin/dev', '合法重试')
+    assert.equal(retried.repository.displayName, '合法重试')
+    assert.equal(retried.repository.owner.sessionId, null)
+    assert.equal(store.listSpaces().length, 1)
+  } finally { fs.rmSync(root, { recursive: true, force: true }) }
+})
+
+test('listWorkspaceBranches filters symbolic HEAD refs', async () => {
+  const { root, repoDir } = harness()
+  try {
+    execFileSync('git', ['-C', repoDir, 'symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/dev'])
+    const branches = await listWorkspaceBranches(repoDir)
+    assert.equal(branches.some(b => b.name.endsWith('/HEAD')), false)
+  } finally { fs.rmSync(root, { recursive: true, force: true }) }
+})
+
+test('board is a read-only derivation over intake and execution stores with honest unknowns', async () => {
+  const { root, ctx, call } = harness()
+  try {
+    // Rows live in the default visible space set: the fixture space must exist.
+    const space = ctx.store.createSpace({ name: 'X 空间' })
+    const intakes = [{
+      id: 'intake-1', spaceId: space.id, spaceName: 'X 空间', repoKey: 'github.com/acme-org/service-alpha',
+      host: 'github.com', owner: 'acme-org', repo: 'service-alpha', number: 18,
+      url: 'https://github.com/acme-org/service-alpha/issues/18', title: '看板行', issueState: 'OPEN',
+      takeover: { state: 'taken-over', takenOverAt: '2026-12-22T01:00:00.000Z', sessionId: 's-main', model: { model: 'mock-echo' } },
+      startIntent: { requested: false, requestedAt: null, sessionId: null, model: null },
+      activity: [{ type: 'takeover', at: '2026-12-22T01:00:00.000Z', sessionId: 's-main' }],
+    }]
+    const executions = []
+    const intakeStore = { listTakeovers: () => structuredClone(intakes) }
+    const executionStore = { list: () => structuredClone(executions) }
+    const ctxWithStores = { ...ctx, intakeStore, executionStore }
+    const board = HiveRemoteService.prototype.board.call(ctxWithStores)
+    assert.equal(board.rows.length, 1)
+    assert.equal(board.rows[0].status, 'taken-over')
+    assert.equal(board.rows[0].actionable, true)
+    assert.equal(board.rows[0].progress, null)
+    assert.equal(board.rows[0].model, null)
+    assert.equal(board.rows[0].iteration, null)
+    assert.equal(board.metrics.occupancy.source, 'seats')
+    assert.equal(board.metrics.supervision, 'unavailable')
+    assert.equal(board.metrics.activeMembers.live, false)
+  } finally { fs.rmSync(root, { recursive: true, force: true }) }
+})
+
+test('taskDetail derives one managed issue read-only, lists native children of the current execution session and refuses unknown full keys', async () => {
+  const { root, ctx, call } = harness()
+  try {
+    const intakes = [{
+      id: 'intake-1', spaceId: 'space-x', spaceName: 'X 空间', repoKey: 'github.com/acme-org/service-alpha',
+      host: 'github.com', owner: 'acme-org', repo: 'service-alpha', number: 18,
+      url: 'https://github.com/acme-org/service-alpha/issues/18', title: '详情单', issueState: 'OPEN',
+      labels: [], bodyExcerpt: '正文摘录', bodyTruncated: false,
+      mainSessionId: 's-main', parentKey: null,
+      takeover: { state: 'taken-over', takenOverAt: '2026-12-22T01:00:00.000Z', sessionId: 's-main', model: { model: 'mock-echo' } },
+      startIntent: { requested: false, requestedAt: null, sessionId: null, model: null },
+      queue: { ready: false, readyAt: null, blockers: [], manualPriority: 0, unlockCount: 0, resume: false },
+      activity: [{ type: 'takeover', at: '2026-12-22T01:00:00.000Z', sessionId: 's-main' }],
+    }]
+    const executions = [{
+      id: 'ex-1', spaceId: 'space-x', repoKey: 'github.com/acme-org/service-alpha', number: 18, issueKey: 'github.com/acme-org/service-alpha#18',
+      status: 'active', sessionId: 's-exec', branch: 'hive/18-work', worktreePath: '/tmp/wt/18', baseCommit: null,
+      sessions: [{ sessionId: 's-exec', openedAt: '2026-12-22T02:00:00.000Z', reason: 'initial', replaces: null, workspaceId: 'ws-exec' }],
+      seats: [], deliveries: [],
+    }]
+    const intakeStore = { listTakeovers: () => structuredClone(intakes) }
+    const executionStore = { list: () => structuredClone(executions) }
+    const sessionController = { list: async () => ({ items: [
+      { sessionId: 's-exec', parentSessionId: null, running: true, origin: null },
+      { sessionId: 's-child', parentSessionId: 's-exec', running: true, origin: 'side' },
+      { sessionId: 's-other-child', parentSessionId: 's-other', running: true, origin: 'side' },
+    ] }) }
+    const ctxWithStores = { ...ctx, intakeStore, executionStore, ctx: { get: name => (name === 'sessionController' ? sessionController : undefined) } }
+    const detail = await HiveRemoteService.prototype.taskDetail.call(ctxWithStores, 'github.com/acme-org/service-alpha', 18)
+    assert.equal(detail.key, 'github.com/acme-org/service-alpha#18')
+    assert.equal(detail.requirement.excerpt, '正文摘录')
+    assert.deepEqual(detail.delivery, { pr: null, tests: null, review: null })
+    assert.equal(detail.workspace.branch, 'hive/18-work')
+    const child = detail.collaborators.entries.find(entry => entry.sessionId === 's-child')
+    assert.equal(child.role, 'native-child')
+    assert.equal(child.running, true)
+    // 只取当前执行会话的属下：别的父会话下的子会话不混入。
+    assert.equal(detail.collaborators.entries.some(entry => entry.sessionId === 's-other-child'), false)
+    assert.equal(detail.collaborators.entries[0].sessionId, 's-main')
+    await assert.rejects(
+      HiveRemoteService.prototype.taskDetail.call(ctxWithStores, 'github.com/acme-org/service-alpha', 99),
+      /尚未被 Hive 接管/,
+    )
+  } finally { fs.rmSync(root, { recursive: true, force: true }) }
+})
+test('inboxDecide records only the addressed item, and read never approves or expires into a decision', () => {
+  const { root, call } = harness()
+  try {
+    const spaces = [
+      { id: 'space-a', name: 'A 空间', homeRepoMode: false, repo: { workspaceId: 'ws-a' } },
+      { id: 'space-b', name: 'B 空间', homeRepoMode: false, repo: { workspaceId: 'ws-b' } },
+    ]
+    const intake = (spaceId, spaceName, repoKey, mainSessionId) => ({
+      id: 'intake-' + spaceId, spaceId, spaceName, repoKey, number: 18,
+      host: 'github.com', owner: 'acme-org', repo: repoKey.split('/').pop(),
+      url: 'https://github.com/acme-org/' + repoKey.split('/').pop() + '/issues/18', title: '同号 ' + spaceId,
+      issueState: 'OPEN', mainSessionId,
+      takeover: { state: 'taken-over', takenOverAt: '2026-12-22T01:00:00.000Z', sessionId: mainSessionId, model: null },
+      startIntent: { requested: true, requestedAt: '2026-12-22T02:00:00.000Z', sessionId: mainSessionId, model: null },
+      activity: [
+        { type: 'takeover', at: '2026-12-22T01:00:00.000Z', sessionId: mainSessionId },
+        { type: 'start-requested', at: '2026-12-22T02:00:00.000Z', sessionId: mainSessionId },
+      ],
+    })
+    const intakes = [
+      intake('space-a', 'A 空间', 'github.com/acme-org/service-alpha', 'manager-a'),
+      intake('space-b', 'B 空间', 'github.com/acme-org/service-beta', 'manager-b'),
+    ]
+    const workspaces = [
+      { id: 'ws-a', sessionIds: ['manager-a'] },
+      { id: 'ws-b', sessionIds: ['manager-b'] },
+    ]
+    const decisions = createDecisionService({ stateDir: path.join(root, 'hive-state') })
+    const ctx = {
+      store: { listSpaces: () => spaces, getSpace: id => spaces.find(space => space.id === id) ?? null },
+      registry: { list: () => workspaces },
+      intakeStore: { listTakeovers: () => structuredClone(intakes) },
+      executionStore: { list: () => [] },
+      decisions,
+    }
+    const before = HiveRemoteService.prototype.inbox.call(ctx)
+    const alpha = before.events.find(event => event.spaceId === 'space-a' && event.type === 'start-requested')
+    const beta = before.events.find(event => event.spaceId === 'space-b' && event.type === 'start-requested')
+    assert.ok(alpha && beta)
+    assert.equal(alpha.issueKey, 'github.com/acme-org/service-alpha#18')
+    assert.equal(beta.issueKey, 'github.com/acme-org/service-beta#18')
+    assert.equal(alpha.manager.sessionId, 'manager-a')
+    assert.equal(beta.manager.sessionId, 'manager-b')
+    // 同名同号不同空间：决定只落在被点的那一项。
+    HiveRemoteService.prototype.inboxDecide.call(ctx, alpha.id, { kind: 'agree' })
+    const after = HiveRemoteService.prototype.inbox.call(ctx)
+    assert.equal(after.events.find(event => event.id === alpha.id).decision.kind, 'agree')
+    assert.equal(after.events.find(event => event.id === beta.id).decision, null)
+    // 已读只写阅读标记：不批准，也没有任何超时把它变成决定。
+    const read = HiveRemoteService.prototype.inboxMarkRead.call(ctx, beta.id)
+    assert.equal(read.approved, false)
+    assert.equal(decisions.decisionFor(beta.id), null)
+    assert.equal(decisions.readFor(beta.id).id, beta.id)
+    assert.equal(after.decisionSummary.pending >= 1, true)
+    assert.throws(() => HiveRemoteService.prototype.inboxDecide.call(ctx, 'missing-event', { kind: 'agree' }), /没有该事项/)
+  } finally { fs.rmSync(root, { recursive: true, force: true }) }
+})

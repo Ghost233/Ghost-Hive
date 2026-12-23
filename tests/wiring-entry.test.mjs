@@ -1,0 +1,85 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { apply } from '../plugin/dsh-ghost-hive/index.js'
+
+// Boots the real plugin entry against a minimal host context so every tool is
+// validated by the real defineTool contract, and returns the registered tools.
+function boot() {
+  const captured = []
+  const noop = () => {}
+  const stubs = {
+    tools: { register: def => captured.push(def) },
+    logger: { info: noop, warn: noop, error: noop, debug: noop },
+    workspaceRegistry: {},
+    sessionController: {},
+    sessions: {},
+    agents: {},
+    permissionPresets: {},
+    llm: {},
+    jobs: {},
+    subagents: {},
+    commands: { register: noop },
+    userQuestions: {},
+  }
+  const ctx = {
+    get: name => stubs[name],
+    on: noop,
+    emit: noop,
+    effect: noop,
+    reflect: { provide: noop },
+    tools: stubs.tools,
+    commands: stubs.commands,
+    userQuestions: stubs.userQuestions,
+    inject: (_deps, callback) => callback(ctx),
+  }
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hive-entry-'))
+  apply(ctx, { stateDir })
+  const tool = name => captured.find(item => item.name === name)
+  const sizes = () => Object.fromEntries(fs.readdirSync(stateDir).filter(file => fs.statSync(path.join(stateDir, file)).isFile()).map(file => [file, fs.statSync(path.join(stateDir, file)).size]))
+  return { captured, tool, stateDir, sizes }
+}
+
+const WIRED = [
+  'hive_start_issue_review', 'hive_submit_review_round', 'hive_request_review_fix', 'hive_resubmit_review',
+  'hive_start_adjudication', 'hive_submit_adjudication', 'hive_request_direct_final_pr', 'hive_create_execution_pr',
+  'hive_approve_final_merge', 'hive_merge_approved_final',
+  'hive_merge_execution_pr', 'hive_settle_integration_merge', 'hive_decide_merge_conflict', 'hive_resolve_merge_conflict',
+  'hive_register_joint', 'hive_record_joint_evidence', 'hive_declare_no_joint', 'hive_execute_downstream_rework',
+  'hive_complete_incremental_repair',
+  'hive_assemble_final_candidate', 'hive_approve_main_delivery', 'hive_deliver_main_delivery', 'hive_settle_main_issue',
+  'hive_deliver_research', 'hive_preview_main_cleanup', 'hive_decide_merge_conflict',
+]
+
+test('正式入口在真实 defineTool 契约下加载并登记全部工具', () => {
+  const { captured } = boot()
+  const names = captured.map(item => item.name)
+  assert.equal(new Set(names).size, names.length, '工具名不得重复')
+  for (const name of WIRED) assert.ok(names.includes(name), `缺少工具 ${name}`)
+})
+
+test('每个工具都有可调用的形态与说明', () => {
+  const { captured } = boot()
+  for (const item of captured) {
+    assert.match(item.name, /^hive_[a-z0-9_]+$/)
+    assert.equal(typeof item.description, 'string')
+    assert.ok(item.description.length > 0)
+    assert.equal(typeof item.execute, 'function')
+    assert.equal(typeof item.parameters, 'object')
+    assert.equal(typeof item.output, 'object')
+  }
+})
+
+test('未知编号的操作失败关闭且不写状态', async () => {
+  const { tool, sizes } = boot()
+  const before = sizes()
+  const exec = { agent: { id: 'session-probe' } }
+  await assert.rejects(tool('hive_submit_review_round').execute({ reviewId: 'review-missing', axes: {}, findings: [], tests: [] }, exec))
+  await assert.rejects(tool('hive_request_review_fix').execute({ reviewId: 'review-missing', deliveryId: 'fix-missing' }, exec))
+  await assert.rejects(tool('hive_decide_merge_conflict').execute({ conflictId: 'conflict-missing', decision: 'user-decision', note: 'n' }, exec))
+  await assert.rejects(tool('hive_complete_incremental_repair').execute({ main: 'acme/example#1', id: 'rework-missing', evidence: [{ id: 'ev-1' }] }, exec))
+  await assert.rejects(tool('hive_record_joint_evidence').execute({ main: 'acme/example#1', jointId: 'J1', repo: 'github.com/acme/example', command: 'true', exitCode: 0, commit: 'a'.repeat(40), exchangeRef: 'exchange-missing' }, exec))
+  assert.deepEqual(sizes(), before, '失败的操作不得写入任何状态文件')
+})

@@ -1,0 +1,19 @@
+{
+  "name": "@local/hive-details-probe",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Isolated Ghost Hive T43a probe: forks one real native side child session under a given execution session and reads the raw session list, so the task detail's native-member derivation is verified against genuine parentSessionId ownership.",
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "engines": {
+    "dsh": "^0.3.0-rc.4"
+  }
+}

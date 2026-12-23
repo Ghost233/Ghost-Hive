@@ -1,0 +1,4 @@
+- insert:
+    - id: hive-exit-copy-b-probe
+      name: '@local/hive-exit-copy-b-probe'
+      config: {}

@@ -1,0 +1,19 @@
+{
+  "name": "@local/hive-board-control-probe",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Isolated Ghost Hive T43c probe: drives the production dsh-ghost-hive entry (same store instances and capacity service) so the task-board stop/continue controls are verified against genuinely running execution sessions.",
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "engines": {
+    "dsh": "^0.3.0-rc.4"
+  }
+}

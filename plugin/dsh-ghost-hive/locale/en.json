@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Ghost Hive spaces",
+    "description": "Create single-repository or explicit Home Repo multi-repository spaces, bind existing DSH workspaces with remote, GitHub account, and branch inspection, and manage issue scope, iteration planning and delivery approval. Each repository owner has one native session, created on first use, with queued consultations, deduplication and per-source replies. Configure the owner’s name, avatar, duties and supplemental prompt in the Web spaces page. Uninstalling preserves local Hive data. Use /hive-clear-data to remove it after confirmation."
+  }
+}

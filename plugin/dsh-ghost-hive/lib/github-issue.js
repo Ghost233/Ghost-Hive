@@ -1,0 +1,588 @@
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
+import { resolveGitHubCommandEnv, sanitizeRemoteUrl } from './inspect.js'
+import { parseArtifactMetadata, dependencyContentDigest } from './artifact-dependency.js'
+import { classifyGithubFailure } from './offline.js'
+
+const execFileAsync = promisify(execFile)
+const ISSUE_JSON_FIELDS = 'number,title,body,state,labels,url,author,updatedAt,closedAt,subIssues,parent,blockedBy'
+const MAX_BODY_EXCERPT = 2000
+const REF_PATTERN = /https:\/\/github\.com\/([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))\/([A-Za-z0-9_.-]+)\/issues\/(\d+)(?!\d)|(?<![A-Za-z0-9_./-])([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))\/([A-Za-z0-9_.-]+)#(\d+)(?!\d)/g
+const REF_SRC = '(?:https://github\\.com/([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))\\/([A-Za-z0-9_.-]+)\\/issues\\/(\\d+)(?!\\d)|([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))\\/([A-Za-z0-9_.-]+)#(\\d+)(?!\\d))'
+const ZH_COMMAND_RE = new RegExp(`^(?:(?:请|麻烦|帮我|请帮我)\\s*)?(?:(?:再\\s*接管\\s*一次|再次接管)|(?:(?:立即|现在|直接|正式)\\s*)?接管)\\s*${REF_SRC}(?:\\s*(?:并|同时|然后|立即|直接|马上)\\s*(开工|开始执行|开始开发|启动执行))?$`)
+const EN_COMMAND_RE = new RegExp(`^(?:please\\s+)?(?:take\\s+over|takeover)\\s+${REF_SRC}(?:\\s+and\\s+(start|execute))?$`, 'i')
+
+export class IssueIntakeError extends Error {
+  constructor(code, message) {
+    super(message)
+    this.name = 'IssueIntakeError'
+    this.code = code
+  }
+}
+
+function normalizeNumber(value) {
+  const text = String(value ?? '').trim()
+  if (!/^\d+$/.test(text)) return null
+  const number = Number(text)
+  return Number.isSafeInteger(number) && number > 0 ? number : null
+}
+
+function makeRef(owner, repo, number) {
+  const lowerOwner = owner.toLowerCase()
+  const lowerRepo = repo.toLowerCase()
+  const repoKey = `github.com/${lowerOwner}/${lowerRepo}`
+  return {
+    host: 'github.com',
+    owner: lowerOwner,
+    repo: lowerRepo,
+    number,
+    repoKey,
+    key: `${repoKey}#${number}`,
+    url: `https://${repoKey}/issues/${number}`,
+  }
+}
+
+/** Parse a full GitHub issue reference: owner/repo#N or https://github.com/owner/repo/issues/N. */
+export function parseIssueReference(reference) {
+  const raw = typeof reference === 'string' ? reference.trim() : ''
+  const fail = () => { throw new IssueIntakeError('INVALID_ISSUE_REFERENCE', `需要完整 GitHub 工单引用（owner/repo#编号 或 https://github.com/owner/repo/issues/编号）：${raw || '空引用'}`) }
+  if (!raw) fail()
+
+  if (/^https?:\/\//i.test(raw)) {
+    let url
+    try { url = new URL(raw) } catch { fail() }
+    if (url.protocol !== 'https:' || url.hostname.toLowerCase() !== 'github.com' || url.port || url.username || url.password) fail()
+    const match = /^\/([^/]+)\/([^/]+)\/issues\/(\d+)\/?$/.exec(url.pathname)
+    if (!match) fail()
+    const number = normalizeNumber(match[3])
+    if (!number || match[1].startsWith('.') || match[2].startsWith('.')) fail()
+    return makeRef(match[1], match[2], number)
+  }
+  const match = /^([^/\s#]+)\/([^/\s#]+)#(\d+)$/.exec(raw)
+  if (!match) fail()
+  const number = normalizeNumber(match[3])
+  if (!number || match[1].startsWith('.') || match[2].startsWith('.')) fail()
+  return makeRef(match[1], match[2], number)
+}
+
+/** Extract every full issue reference (owner/repo#N or github.com URL) from free text. */
+export function extractReferences(text) {
+  const refs = []
+  const seen = new Set()
+  for (const match of text.matchAll(REF_PATTERN)) {
+    const number = normalizeNumber(match[3] ?? match[6])
+    if (!number) continue
+    const ref = makeRef(match[1] ?? match[4], match[2] ?? match[5], number)
+    if (!seen.has(ref.key)) { seen.add(ref.key); refs.push(ref) }
+  }
+  return refs
+}
+
+const ANY_REF_RE = new RegExp(
+  'https://github\\.com/([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))\\/([A-Za-z0-9_.-]+)\\/issues\\/(\\d+)(?!\\d)'
+  + '|(?<![A-Za-z0-9_./-])([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))\\/([A-Za-z0-9_.-]+)#(\\d+)(?!\\d)'
+  + '|(?<![A-Za-z0-9_./#-])#(\\d+)(?!\\d)',
+  'g',
+)
+const TASK_LIST_LINE_RE = /^\s*[-*]\s+\[[ xX]\]\s+(.*)$/
+const CHILD_KEYWORD_RE = /(?:子单|子工单|子任务|子\s*issue|sub-?issues?|child(?:\s+issue)?s?)\s*[:：]?/i
+const SCOPE_ONLY_RE = new RegExp('(?:^|[\\s。！？!?；;，,])(?:只|仅|限定|only)\\s*(?:接管|处理|纳入|选择|做)?\\s*[:：]?\\s*', 'i')
+const SCOPE_EXCLUDE_RE = /(?:不处理|不纳入|排除|跳过|除了|除外|exclude|skip|except)\s*[:：]?\s*/i
+const PARENT_ONLY_RE = /只接管主单|仅主单|只主单|不展开子单|不接管子单|parent\s+only|root\s+only/i
+const TAKEOVER_VERB_RE = /接管|\b(?:take\s*over|takeover)\b/i
+const ADJUST_ACTION_RE = /^(追加|增加|加入|纳入|增补|取消|移除|移出|撤下|撤销|修改|替换|换成|改为|add|append|cancel|remove|drop|replace|modify)(?![A-Za-z])/i
+const ADJUST_PREFIX_RE = /^(?:调整|变更|更新)\s*[：:，,]?\s*/i
+const ADJUST_TO_RE = /^\s*(?:为|成|换成|替换为|改为|->|→)\s*/
+const ADJUST_CONDITIONAL_RE = /如果|假如|要是|若|等到|等待|等测试|等审核|等确认|等完成|以后|之后|稍后|晚点|暂缓|暂时不|先别|先不|不要|别\s*(?:追加|取消|修改|移除)|maybe|\bif\b|\bunless\b|\blater\b|\bafter\b|\bonce\b|\buntil\b/i
+const CONDITIONAL_START_RE = /等|待|以后|之后|稍后|晚点|才能|如果|若|暂缓|\b(?:later|after|once|until|if)\b/i
+const NEGATED_START_RE = /(?:不要|别|勿|先别|暂不|先不|不|未|尚未|无需|不用)\s*(?:开工|开始执行|开始开发|启动执行|启动|执行)|只接管不开工|\b(?:do not|don't|not|never)\s+(?:start|execute)\b/i
+const START_RE = /开工|开始执行|开始开发|启动执行|立即执行|\b(?:start|execute)\b/i
+
+function refsInText(text, baseRef) {
+  const refs = []
+  const seen = new Set()
+  ANY_REF_RE.lastIndex = 0
+  for (const match of String(text ?? '').matchAll(ANY_REF_RE)) {
+    const number = normalizeNumber(match[3] ?? match[6] ?? match[7])
+    if (!number) continue
+    const ref = makeRef(match[1] ?? match[4] ?? baseRef.owner, match[2] ?? match[5] ?? baseRef.repo, number)
+    if (ref.key === baseRef.key || seen.has(ref.key)) continue
+    seen.add(ref.key)
+    refs.push(ref)
+  }
+  return refs
+}
+
+const FENCE_RE = new RegExp('^\\s*(`{3,}|~{3,})')
+
+function leadingRef(text, baseRef) {
+  const trimmed = String(text ?? '').replace(/^[\s:：]+/, '')
+  ANY_REF_RE.lastIndex = 0
+  const match = ANY_REF_RE.exec(trimmed)
+  if (!match || match.index !== 0) return { ref: null, rest: trimmed }
+  const number = normalizeNumber(match[3] ?? match[6] ?? match[7])
+  if (!number) return { ref: null, rest: trimmed }
+  const ref = makeRef(match[1] ?? match[4] ?? baseRef.owner, match[2] ?? match[5] ?? baseRef.repo, number)
+  return { ref: ref.key === baseRef.key ? null : ref, rest: trimmed.slice(match[0].length) }
+}
+
+function takeRefList(text, baseRef) {
+  let rest = String(text ?? '')
+  const refs = []
+  const seen = new Set()
+  while (true) {
+    rest = rest.replace(/^[\s,，、;；:：和及与]+/, '')
+    ANY_REF_RE.lastIndex = 0
+    const match = ANY_REF_RE.exec(rest)
+    if (!match || match.index !== 0) break
+    const number = normalizeNumber(match[3] ?? match[6] ?? match[7])
+    if (!number) break
+    const ref = makeRef(match[1] ?? match[4] ?? baseRef.owner, match[2] ?? match[5] ?? baseRef.repo, number)
+    if (ref.key !== baseRef.key && !seen.has(ref.key)) { seen.add(ref.key); refs.push(ref) }
+    rest = rest.slice(match[0].length)
+  }
+  return { refs, rest }
+}
+
+/**
+ * Split references found in an issue body into explicit child relations and ordinary mentions.
+ * Only a task-list item whose own content starts with an issue reference, or a line that explicitly
+ * names sub-issues, counts as a child relation. Fenced code blocks and prose mentions never dispatch.
+ */
+export function extractRelatedIssueReferences(body, baseRef) {
+  const explicit = new Map()
+  const plain = new Map()
+  const addPlain = refs => { for (const ref of refs) if (!plain.has(ref.key)) plain.set(ref.key, ref) }
+  let fence = null
+  for (const line of String(body ?? '').split(/\r?\n/)) {
+    const fenceMatch = FENCE_RE.exec(line)
+    if (fenceMatch) {
+      const marker = fenceMatch[1][0]
+      if (!fence) fence = marker
+      else if (fence === marker) fence = null
+      continue
+    }
+    if (fence) continue
+    const task = TASK_LIST_LINE_RE.exec(line)
+    if (task) {
+      const { ref, rest } = leadingRef(task[1], baseRef)
+      if (ref) {
+        if (!explicit.has(ref.key)) explicit.set(ref.key, { ...ref, relation: 'task-list' })
+        addPlain(refsInText(rest, baseRef))
+      } else {
+        addPlain(refsInText(task[1], baseRef))
+      }
+      continue
+    }
+    const keyword = CHILD_KEYWORD_RE.exec(line)
+    if (keyword) {
+      const { refs, rest } = takeRefList(line.slice(keyword.index + keyword[0].length), baseRef)
+      if (refs.length > 0) {
+        for (const ref of refs) if (!explicit.has(ref.key)) explicit.set(ref.key, { ...ref, relation: 'child-keyword' })
+        addPlain(refsInText(rest, baseRef))
+        continue
+      }
+    }
+    addPlain(refsInText(line, baseRef))
+  }
+  for (const key of explicit.keys()) plain.delete(key)
+  return { explicit: [...explicit.values()], plain: [...plain.values()] }
+}
+/** True only when every start-related clause is an immediate, non-negated, non-conditional start. */
+export function hasImmediateStartIntent(text) {
+  const clauses = String(text ?? '').split(/[。！？!?\n，；,;]+/).map(item => item.trim()).filter(Boolean)
+  const startClauses = clauses.filter(clause => START_RE.test(clause))
+  return startClauses.length > 0 && startClauses.every(isImmediateStart)
+}
+
+function isImmediateStart(clause) {
+  return START_RE.test(clause) && !CONDITIONAL_START_RE.test(clause) && !NEGATED_START_RE.test(clause)
+}
+
+function refFromMatch(match) {
+  const number = normalizeNumber(match[3] ?? match[6])
+  if (!number) return null
+  return makeRef(match[1] ?? match[4], match[2] ?? match[5], number)
+}
+
+function matchDirectCommand(clause) {
+  const trimmed = clause.trim()
+  for (const re of [ZH_COMMAND_RE, EN_COMMAND_RE]) {
+    const match = re.exec(trimmed)
+    if (match) return { ref: refFromMatch(match) }
+  }
+  return null
+}
+
+/**
+ * Authorize only an explicit, direct single-issue command at the start of the message:
+ *   接管 owner/repo#N [并开工]  |  请接管 https://github.com/owner/repo/issues/N
+ *   take over owner/repo#N [and start]
+ * Reported speech, conditional takeover, questions, multiple targets, or conflicting later clauses
+ * never grant takeover or start authorization. Conditional/deferred start after a direct takeover
+ * records takeover only.
+ */
+function parseScope(text, rootRef) {
+  let rest = String(text ?? '')
+  let onlyRefs = null
+  let excludedRefs = null
+  let parentOnly = false
+  while (rest.length > 0) {
+    const candidates = []
+    const parent = PARENT_ONLY_RE.exec(rest)
+    if (parent) candidates.push({ type: 'parent', index: parent.index, length: parent[0].length })
+    const only = SCOPE_ONLY_RE.exec(rest)
+    if (only) candidates.push({ type: 'only', index: only.index, length: only[0].length })
+    const exclude = SCOPE_EXCLUDE_RE.exec(rest)
+    if (exclude) candidates.push({ type: 'exclude', index: exclude.index, length: exclude[0].length })
+    if (candidates.length === 0) break
+    candidates.sort((a, b) => a.index - b.index || b.length - a.length)
+    const next = candidates[0]
+    if (TAKEOVER_VERB_RE.test(rest.slice(0, next.index))) return { conflict: true }
+    rest = rest.slice(next.index + next.length)
+    if (next.type === 'parent') {
+      if (parentOnly) return { error: '重复的主单限定' }
+      parentOnly = true
+      continue
+    }
+    const parsed = takeRefList(rest, rootRef)
+    if (parsed.refs.length === 0) {
+      return { error: next.type === 'only' ? '「只处理/仅」后缺少可解析的完整工单列表' : '「排除」后缺少可解析的完整工单列表' }
+    }
+    if (/^[\s,，、;；]*(?:#|[A-Za-z0-9-]+\/[A-Za-z0-9_.-]+#)/.test(parsed.rest)) {
+      return { error: '限定列表中存在损坏或无法解析的工单引用（需完整 owner/repo#N 或 #N）' }
+    }
+    if (next.type === 'only') {
+      if (onlyRefs) return { error: '出现多个「只处理/仅」限定' }
+      onlyRefs = parsed.refs
+    } else {
+      if (excludedRefs) return { error: '出现多个「排除」限定' }
+      excludedRefs = parsed.refs
+    }
+    rest = parsed.rest
+  }
+  if (TAKEOVER_VERB_RE.test(rest)) return { conflict: true }
+  if (parentOnly && (onlyRefs || excludedRefs)) return { error: '「只接管主单」不能与子单列表同时使用' }
+  if (parentOnly) return { scope: { mode: 'parent-only', references: [], excluded: [] } }
+  if (onlyRefs) return { scope: { mode: 'only', references: onlyRefs, excluded: excludedRefs ?? [] } }
+  if (excludedRefs) return { scope: { mode: 'exclude', references: [], excluded: excludedRefs } }
+  return { scope: { mode: 'all', references: [], excluded: [] } }
+}
+
+function adjustActionOf(word) {
+  const value = String(word ?? '').toLowerCase()
+  if (/^(追加|增加|加入|纳入|增补|add|append)$/.test(value)) return 'append'
+  if (/^(取消|移除|移出|撤下|撤销|cancel|remove|drop)$/.test(value)) return 'cancel'
+  return 'modify'
+}
+
+/**
+ * Authorize an explicit in-flight scope adjustment for one iteration root:
+ *   <root owner/repo#N> 追加 #12 [#13] | 取消 #12 | 修改 #12 为 #14
+ * Only a direct user command grants append/modify/cancel. Questions, conditions, negation,
+ * reported speech, issue bodies and model-supplied arguments never authorize a change.
+ */
+export function analyzeScopeAdjustment(text, rootRef) {
+  const raw = typeof text === 'string' ? text.trim() : ''
+  const base = { kind: 'not-direct', operations: [], references: [] }
+  if (!raw) return base
+  if (/[？?]/.test(raw)) return { kind: 'discussion', operations: [], references: [] }
+  if (TAKEOVER_VERB_RE.test(raw)) return { ...base, reason: '这是接管指令，不是调整在途范围' }
+  if (ADJUST_CONDITIONAL_RE.test(raw)) return { ...base, reason: '条件、否定或转述语句不授权调整在途范围' }
+  let rest = raw.replace(/^(?:请|麻烦|帮我|请帮我)\s*/, '').replace(ADJUST_PREFIX_RE, '')
+  ANY_REF_RE.lastIndex = 0
+  const rootMatch = ANY_REF_RE.exec(rest)
+  if (!rootMatch || rootMatch.index !== 0) return { ...base, reason: `调整指令必须以迭代主单完整引用开头：${rootRef.key}` }
+  let parsedRoot
+  try { parsedRoot = parseIssueReference(rootMatch[0]) } catch { return { ...base, reason: '迭代主单必须使用完整 owner/repo#编号 或完整 GitHub 链接' } }
+  if (parsedRoot.key !== rootRef.key) return { ...base, reason: `调整指令指向 ${parsedRoot.key}，与本次调用的迭代主单 ${rootRef.key} 不一致` }
+  rest = rest.slice(rootMatch[0].length).replace(/^[\s：:，,；;。、]+/, '')
+  const operations = []
+  const targets = []
+  const error = scopeError => ({ kind: 'scope-error', operations, references: targets, scopeError })
+  while (rest.length > 0) {
+    const actionMatch = ADJUST_ACTION_RE.exec(rest)
+    if (!actionMatch) return error(`无法识别调整动作或存在多余内容：${rest.slice(0, 40)}`)
+    const action = adjustActionOf(actionMatch[1])
+    rest = rest.slice(actionMatch[0].length)
+    if (action === 'modify') {
+      const fromParsed = takeRefList(rest, rootRef)
+      if (fromParsed.refs.length !== 1) return error('一次修改只接受一个原工单，格式：修改 A 为 B')
+      rest = fromParsed.rest
+      const toMatch = ADJUST_TO_RE.exec(rest)
+      if (!toMatch) return error('修改需要写明替换后的工单，格式：修改 A 为 B')
+      rest = rest.slice(toMatch[0].length)
+      const toParsed = takeRefList(rest, rootRef)
+      if (toParsed.refs.length !== 1) return error('修改需要且只需要一个替换后的工单，格式：修改 A 为 B')
+      rest = toParsed.rest
+      const pair = { from: fromParsed.refs[0], to: toParsed.refs[0] }
+      if (pair.from.key === pair.to.key) return error('修改前后的工单相同，没有可执行的变更')
+      operations.push({ action, pairs: [pair] })
+      targets.push(pair.from, pair.to)
+    } else {
+      const parsed = takeRefList(rest, rootRef)
+      if (parsed.refs.length === 0) return error(`「${actionMatch[1]}」后缺少可解析的完整工单列表`)
+      rest = parsed.rest
+      operations.push({ action, refs: parsed.refs })
+      targets.push(...parsed.refs)
+    }
+    rest = rest.replace(/^[\s：:，,；;。、]+/, '')
+  }
+  if (operations.length === 0) return { ...base, reason: '没有可执行的调整动作' }
+  const counts = new Map()
+  for (const ref of targets) {
+    if (ref.key === rootRef.key) return error('不能把迭代主单本身作为调整对象')
+    counts.set(ref.key, (counts.get(ref.key) ?? 0) + 1)
+  }
+  const duplicate = [...counts].find(([, count]) => count > 1)
+  if (duplicate) return error(`同一工单在一次调整中出现多次：${duplicate[0]}`)
+  return { kind: 'adjustment', root: rootRef, operations }
+}
+
+export function analyzeUserInstruction(text) {
+  const raw = typeof text === 'string' ? text : ''
+  // A question mark makes the message an inquiry, never an authorization.
+  if (/[？?]/.test(raw)) return { kind: 'discussion', references: [], startRequested: false }
+  const sentences = raw.split(/[。！？!?\n]+/).map(s => s.trim()).filter(Boolean)
+  const firstClauses = (sentences[0] ?? '').split(/[，；,;]+/).map(c => c.trim()).filter(Boolean)
+  const command = matchDirectCommand(firstClauses[0] ?? '')
+
+  if (!command) {
+    const first = firstClauses[0] ?? ''
+    if (/讨论|要不要|是否应该/.test(first)) return { kind: 'discussion', references: [], startRequested: false }
+    const refs = extractReferences(first)
+    return { kind: refs.length > 1 ? 'ambiguous' : 'not-direct', references: refs, startRequested: false }
+  }
+
+  // A limiting phrase must parse completely; a missing, damaged or ambiguous list never falls back to "all".
+  const remainder = [
+    ...firstClauses.slice(1),
+    ...sentences.slice(1),
+  ].join('，')
+  const parsedScope = parseScope(remainder, command.ref)
+  if (parsedScope.conflict) return { kind: 'conflict', references: [command.ref], startRequested: false }
+  if (parsedScope.error) return { kind: 'scope-error', references: [command.ref], startRequested: false, scopeError: parsedScope.error }
+  const scope = parsedScope.scope
+
+  // Start is authorized only when every start-related clause in the message is an immediate
+  // start command: one negated, conditional, or deferred clause keeps takeover only.
+  const allClauses = sentences.flatMap(s => s.split(/[，；,;]+/)).map(c => c.trim()).filter(Boolean)
+  const startClauses = allClauses.filter(c => START_RE.test(c))
+  const startRequested = startClauses.length > 0 && startClauses.every(isImmediateStart)
+  return { kind: 'takeover', references: [command.ref], startRequested, scope }
+}
+
+/**
+ * Narrow recovery-authorization parser (T23). Only the CURRENT turn's real user
+ * words count. A question, discussion, reported speech or any negated clause
+ * never authorizes recovery. The action ceiling comes from the user's own
+ * words: 恢复/检查现场 => inspect; an explicit 重投/补投 clause => redispatch;
+ * an explicit 另开/新开会话 clause => reopen. The tool argument can lower the
+ * action but never raise it. Exactly one full reference must appear and it must
+ * equal the reference passed to the tool — the user can never be re-pointed at
+ * another issue by parameters.
+ */
+// T58b / #81: a diagnostics retry draft may pin the exact failure identity it
+// was generated for (kind|code|deliveryId + the trusted projection fingerprint)
+// in a bounded trailing clause. It reuses existing failure identifiers only —
+// no paths, session ids or credentials ever appear. The clause is optional and
+// strictly additive: user words WITHOUT it parse exactly as before.
+const DIAGNOSTIC_BASIS_PATTERN = /[（(]\s*诊断错误依据\s+([a-z-]+)\|([A-Z_]+)(?:\|([A-Za-z0-9._-]+))?\s+指纹\s+([0-9a-f]{16})\s*[）)]$/
+
+export function analyzeRecoveryInstruction(text, ref) {
+  const raw = typeof text === 'string' ? text.trim() : ''
+  if (/[？?]/.test(raw) || /(吗|呢)\s*$/.test(raw.trim())) return { kind: 'discussion', reason: '提问不构成恢复授权', action: 'inspect', references: [] }
+  if (/(他说|她说|他们说|请问|你觉得|你认为|建议要不要|要不要|是否应该|是否可以|听说)/.test(raw)) {
+    return { kind: 'discussion', reason: '转述/征询不构成恢复授权', action: 'inspect', references: [] }
+  }
+  if (/(?:不要|别|不用|不必|先别|暂不|拒绝|取消).{0,8}(?:恢复|重投|补投|另开|新开|核查|检查)/.test(raw)) {
+    return { kind: 'negated', reason: '指令包含否定子句', action: 'inspect', references: [] }
+  }
+  const references = extractReferences(raw)
+  if (references.length !== 1) {
+    return { kind: references.length === 0 ? 'not-direct' : 'ambiguous', reason: references.length === 0 ? '指令中没有完整工单引用' : '指令包含多张工单，恢复必须一次只针对一张', action: 'inspect', references }
+  }
+  if (references[0].key !== ref.key) {
+    return { kind: 'mismatch', reason: '指令中的工单与参数不一致：' + references[0].key + ' ≠ ' + ref.key, action: 'inspect', references }
+  }
+  // 提取（并摘除）可选的诊断错误身份限定；带限定的指令只允许明确重投，
+  // 由恢复入口在工单锁内复验，失配绝不退级为无限定自动重投。
+  let errorBasis = null
+  let commandSource = raw.replace(/[。！!.]$/, '')
+  const basisMatch = DIAGNOSTIC_BASIS_PATTERN.exec(commandSource)
+  if (basisMatch) {
+    errorBasis = { kind: basisMatch[1], code: basisMatch[2], deliveryId: basisMatch[3] ?? null, fingerprint: basisMatch[4] }
+    commandSource = commandSource.slice(0, basisMatch.index).trim()
+  }
+  const command = commandSource.replace(REF_PATTERN, '@issue')
+  const base = /^(?:请帮我|请|麻烦|帮我)?\s*(?:恢复|核查|检查|核对)\s*@issue(?:\s*(?:的\s*)?(?:派单|现场))?(?:\s*(?:并|，|,)\s*(.+))?$/.exec(command)
+  const nextAction = base?.[1] ?? ''
+  const redispatch = /^(?:明确\s*)?(?:重投|重新投递|补投|再发一次)$/
+  const reopen = /^(?:原会话\s*)?(?:另开|新开|换个)\s*(?:执行)?会话(?:\s*继续)?$/
+  let action = null
+  if ((base && nextAction === '') || /^(?:please\s+)?(?:recover|inspect)\s+@issue$/i.test(command)) action = 'inspect'
+  else if (redispatch.test(nextAction) || /^(?:请\s*)?(?:重投|重新投递|补投)\s*@issue$|^@issue\s*重投$|^(?:please\s+)?redispatch\s+@issue$/i.test(command)) action = 'redispatch'
+  else if (reopen.test(nextAction) || /^(?:请\s*)?(?:为\s*)?@issue\s*(?:另开|新开)\s*(?:执行)?会话$|^(?:please\s+)?reopen\s+@issue$/i.test(command)) action = 'reopen'
+  if (action === null) return { kind: 'not-direct', reason: '需要完整、无附加条件的单工单恢复命令', action: 'inspect', references }
+  if (errorBasis && action !== 'redispatch') {
+    return { kind: 'not-direct', reason: '诊断错误限定只与明确重投一起使用；请重新下达明确指令', action: 'inspect', references }
+  }
+  return { kind: 'recovery', reason: null, action, references, errorBasis }
+}
+/** Read the latest real user message belonging to the current turn only (never across an earlier turn boundary). */
+export async function readCurrentTurnUserText(agent, { requireOpen = false } = {}) {
+  const events = await agent?.session?.readEvents?.() ?? []
+  for (let index = events.length - 1; index >= 0; index--) {
+    const event = events[index]
+    if (requireOpen && event.type === 'turn/end') return ''
+    if (event.type === 'turn/start') return ''
+    if (event.type === 'user/message') {
+      const message = event.data
+      if (message?.role === 'user' && message?.source?.kind === 'user') {
+        return (message.content ?? []).filter(block => block?.type === 'text').map(block => block.text).join('\n')
+      }
+    }
+  }
+  return ''
+}
+
+function normalizeLinkedIssue(node) {
+  if (!node || typeof node !== 'object') return null
+  const number = normalizeNumber(node.number)
+  let ref = null
+  if (typeof node.url === 'string') {
+    try { ref = parseIssueReference(node.url) } catch { ref = null }
+  }
+  const title = typeof node.title === 'string' && node.title.trim() ? node.title.trim() : null
+  const state = node.state === 'CLOSED' ? 'CLOSED' : node.state === 'OPEN' ? 'OPEN' : null
+  if (!ref) {
+    // Never assume the base repository from a bare number: an incomplete gh node is a gap.
+    return number ? { number, key: null, repoKey: null, owner: null, repo: null, url: null, title, state, missing: 'GitHub 节点缺少完整仓库身份' } : null
+  }
+  return { ...ref, title, state }
+}
+
+function linkedCollection(value) {
+  const nodes = Array.isArray(value?.nodes) ? value.nodes : []
+  const items = nodes.map(normalizeLinkedIssue).filter(Boolean)
+  const totalCount = Number.isSafeInteger(value?.totalCount) && value.totalCount >= 0 ? value.totalCount : items.length
+  return { items, totalCount, truncated: totalCount > items.length }
+}
+/** Read one GitHub issue through the host-trusted gh CLI with sanitized credentials and redacted errors. */
+export async function readGitHubIssue({ exec = execFileAsync, repoPath, originUrl = null, ref, env = process.env, ghPath = 'gh' }) {
+  const { env: cleanEnv, route, helperConfigured } = await resolveGitHubCommandEnv({ exec, repoPath, host: ref.host, originUrl, env })
+  if (helperConfigured && !route) {
+    throw new IssueIntakeError('AUTH_ROUTE_UNSUPPORTED', '现有凭据路由不受支持，未回退到进程环境账号，无法只读查询工单。')
+  }
+  let response
+  try {
+    response = await exec(ghPath, ['issue', 'view', String(ref.number), '--repo', `${ref.host}/${ref.owner}/${ref.repo}`, '--json', ISSUE_JSON_FIELDS], {
+      env: cleanEnv,
+      timeout: 10_000,
+      maxBuffer: 256 * 1024,
+    })
+  } catch (error) {
+    const failure = classifyGithubFailure(error)
+    const code = typeof error?.code === 'number' ? `（gh 退出码 ${error.code}）` : ''
+    const wrapped = new IssueIntakeError('ISSUE_READ_FAILED', failure === 'unavailable'
+      ? `GitHub 暂不可达（只读查询失败${code}）；已授权且上下文完整的本地工作可继续，新接管与远端操作等待重连。`
+      : `只读查询 GitHub 工单失败${code}；请检查宿主 gh 只读登录状态与仓库权限。`)
+    wrapped.githubState = failure
+    wrapped.remoteUnavailable = failure === 'unavailable'
+    throw wrapped
+  }
+  if (response?.code) throw new IssueIntakeError('ISSUE_READ_FAILED', `只读查询 GitHub 工单失败（gh 退出码 ${response.code}）。`)
+  let parsed
+  try { parsed = JSON.parse(String(response.stdout ?? '')) } catch {
+    throw new IssueIntakeError('ISSUE_READ_INVALID', '只读查询返回的工单数据不是有效 JSON。')
+  }
+  if (!parsed || parsed.number !== ref.number || typeof parsed.title !== 'string' || !parsed.title.trim() || !['OPEN', 'CLOSED'].includes(parsed.state)) {
+    throw new IssueIntakeError('ISSUE_READ_INVALID', '只读查询返回的工单编号、标题或状态与请求不一致。')
+  }
+  let canonicalUrl = ref.url
+  if (typeof parsed.url === 'string' && parsed.url.trim()) {
+    let candidate
+    try {
+      candidate = parseIssueReference(parsed.url)
+    } catch {
+      throw new IssueIntakeError('ISSUE_READ_INVALID', '只读查询返回的工单链接无效或与目标工单不一致。')
+    }
+    if (candidate.repoKey !== ref.repoKey || candidate.number !== ref.number) {
+      throw new IssueIntakeError('ISSUE_READ_INVALID', '只读查询返回的工单链接与目标完整仓或编号不一致。')
+    }
+    canonicalUrl = sanitizeRemoteUrl(parsed.url)
+  }
+  const body = typeof parsed.body === 'string' ? parsed.body : ''
+  const artifactMetadata = parseArtifactMetadata(body)
+  const contentDigest = dependencyContentDigest({ title: parsed.title, body })
+  const labels = Array.isArray(parsed.labels) ? parsed.labels.map(item => typeof item === 'string' ? item : item?.name).filter(name => typeof name === 'string' && name.length > 0) : []
+  const subIssues = linkedCollection(parsed.subIssues)
+  const blockedBy = linkedCollection(parsed.blockedBy)
+  return {
+    number: parsed.number,
+    title: parsed.title.trim(),
+    body,
+    bodyExcerpt: body.length > MAX_BODY_EXCERPT ? `${body.slice(0, MAX_BODY_EXCERPT - 1)}…` : body,
+    bodyTruncated: body.length > MAX_BODY_EXCERPT,
+    state: parsed.state,
+    labels,
+    url: canonicalUrl,
+    author: typeof parsed.author?.login === 'string' ? parsed.author.login : null,
+    updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : null,
+    closedAt: typeof parsed.closedAt === 'string' ? parsed.closedAt : null,
+    subIssues: subIssues.items,
+    subIssuesTotal: subIssues.totalCount,
+    subIssuesTruncated: subIssues.truncated,
+    blockedBy: blockedBy.items,
+    blockedByTotal: blockedBy.totalCount,
+    blockedByTruncated: blockedBy.truncated,
+    parent: normalizeLinkedIssue(parsed.parent),
+    related: extractRelatedIssueReferences(body, ref),
+    artifactDeclarations: artifactMetadata.declarations,
+    artifactRequirements: artifactMetadata.requirements,
+    contentDigest,
+  }
+}
+
+/** Preserve opaque numeric IDs exactly; JSON.parse would round integers above 2^53. */
+function parseEventJson(text) {
+  const preserved = String(text ?? '').replace(/\"id\"(\s*):(\s*)(-?\d+)/g, '"id"$1:$2"$3"')
+  return JSON.parse(preserved)
+}
+
+/** Read only the close/reopen event actors of one issue through the host-trusted gh CLI. */
+export async function readIssueCloseEvents({ exec = execFileAsync, repoPath, originUrl = null, ref, env = process.env, ghPath = 'gh' }) {
+  const { env: cleanEnv, route, helperConfigured } = await resolveGitHubCommandEnv({ exec, repoPath, host: ref.host, originUrl, env })
+  if (helperConfigured && !route) {
+    throw new IssueIntakeError('AUTH_ROUTE_UNSUPPORTED', '现有凭据路由不受支持，未回退到进程环境账号，无法只读查询关单事件。')
+  }
+  const endpoint = `repos/${ref.owner}/${ref.repo}/issues/${ref.number}/events`
+  let response
+  try {
+    response = await exec(ghPath, ['api', '--hostname', ref.host, endpoint, '--paginate', '--slurp'], {
+      env: cleanEnv,
+      timeout: 10_000,
+      maxBuffer: 1024 * 1024,
+    })
+  } catch (error) {
+    const code = typeof error?.code === 'number' ? `（gh 退出码 ${error.code}）` : ''
+    throw new IssueIntakeError('ISSUE_EVENTS_READ_FAILED', `只读查询工单关单事件失败${code}；请检查宿主 gh 只读登录状态与仓库权限。`)
+  }
+  if (response?.code) throw new IssueIntakeError('ISSUE_EVENTS_READ_FAILED', `只读查询工单关单事件失败（gh 退出码 ${response.code}）。`)
+  let parsed
+  try { parsed = parseEventJson(response.stdout) } catch {
+    throw new IssueIntakeError('ISSUE_EVENTS_READ_INVALID', '只读查询返回的关单事件不是有效 JSON。')
+  }
+  const pages = Array.isArray(parsed) ? parsed : []
+  const events = (pages.every(Array.isArray) ? pages.flat() : pages)
+    .filter(event => event && typeof event === 'object' && typeof event.event === 'string')
+    .map(event => ({
+      // Keep the native event ID as an opaque string: GitHub IDs are integers that can exceed
+      // Number.MAX_SAFE_INTEGER, so never do arithmetic on them.
+      id: event.id === undefined || event.id === null ? null : String(event.id),
+      event: event.event,
+      actorLogin: typeof event.actor?.login === 'string' ? event.actor.login : null,
+      createdAt: typeof event.created_at === 'string' ? event.created_at : null,
+    }))
+  return events
+}

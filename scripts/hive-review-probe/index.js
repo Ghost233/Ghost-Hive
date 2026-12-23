@@ -1,0 +1,713 @@
+// Ghost Hive T30/T31 review probe Host plugin (DSH 0.3.0-rc.4).
+//
+// The probe owns only a loopback control server and fixture tools. Sessions,
+// workspaces, turns, tool calls and persistence are real native DSH services.
+import fs from 'node:fs'
+import http from 'node:http'
+import path from 'node:path'
+import { randomUUID } from 'node:crypto'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
+import { defineTool } from '@deepseek-ai/dsh-tools'
+import { dispatchIssueExecution, syncExecution, readSessionEvents } from '../../plugin/dsh-ghost-hive/lib/execution.js'
+import { openExecutionStore } from '../../plugin/dsh-ghost-hive/lib/execution-store.js'
+import { openWorktreeStore } from '../../plugin/dsh-ghost-hive/lib/worktree-store.js'
+import { openReviewStore } from '../../plugin/dsh-ghost-hive/lib/review-store.js'
+import { startIndependentReview, submitReviewRound, requestExecutorFix, resubmitForReview } from '../../plugin/dsh-ghost-hive/lib/review.js'
+import { openAdjudicationStore } from '../../plugin/dsh-ghost-hive/lib/adjudicate-store.js'
+import { startAdjudication, submitAdjudication } from '../../plugin/dsh-ghost-hive/lib/adjudicate.js'
+
+export const name = 'hive-review-probe'
+export const inject = ['tools', 'sessionController', 'workspaceRegistry', 'sessions']
+
+const execFileAsync = promisify(execFile)
+const MAX_BODY_BYTES = 128 * 1024
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
+const TEST_COMMAND = 'node --test tests/feature.test.mjs'
+
+function sendJson(res, status, value) {
+  const body = JSON.stringify(value, null, 2) + '\n'
+  res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'content-length': Buffer.byteLength(body) })
+  res.end(body)
+}
+
+function readJsonBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = []
+    let size = 0
+    req.on('data', chunk => {
+      size += chunk.length
+      if (size > MAX_BODY_BYTES) { reject(new Error('request body too large')); req.destroy(); return }
+      chunks.push(chunk)
+    })
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8').trim()
+      if (raw === '') { resolve({}); return }
+      try { resolve(JSON.parse(raw)) } catch (error) { reject(new Error(`invalid JSON: ${error.message}`)) }
+    })
+    req.on('error', reject)
+  })
+}
+
+function compact(value, limit = 300) {
+  const text = String(value ?? '')
+  return text.length > limit ? `${text.slice(0, limit)}…(+${text.length - limit})` : text
+}
+
+function textOfContent(content) {
+  if (typeof content === 'string') return content
+  if (!Array.isArray(content)) return ''
+  return content.map(part => typeof part === 'string' ? part : (part?.type === 'text' ? part.text : '')).join('')
+}
+
+function parseMaybeJson(text) {
+  try { return JSON.parse(text) } catch { return null }
+}
+
+// Turn-unique task token: the deterministic stub keys its scenario off the
+// LAST token in the session history, so earlier instructions never hijack
+// a later turn.
+function tagTask(token, instruction) {
+  return `[HIVE-PROBE-TASK ${token}]\n${instruction}`
+}
+
+export function apply(ctx, config) {
+  for (const key of ['stateDir', 'workspacePath', 'spaceId', 'slotId']) {
+    if (typeof config?.[key] !== 'string' || config[key] === '') throw new Error(`hive-review-probe: config.${key} is required`)
+  }
+  const stateDir = config.stateDir
+  const workspacePath = fs.realpathSync(config.workspacePath)
+  const issueNumber = Number.isSafeInteger(config.issueNumber) ? config.issueNumber : 36
+  const secondIssueNumber = Number.isSafeInteger(config.secondIssueNumber) ? config.secondIssueNumber : null
+  const issueTitle = typeof config.issueTitle === 'string' ? config.issueTitle : 'Independent review and fix re-review'
+  const owner = typeof config.owner === 'string' ? config.owner : 'acme-org'
+  const repo = typeof config.repo === 'string' ? config.repo : 'service'
+  const remoteUrl = typeof config.remoteUrl === 'string' ? config.remoteUrl : `https://github.com/${owner}/${repo}.git`
+  fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 })
+  const executionStore = openExecutionStore(path.join(stateDir, 'executions.json'))
+  const worktreeStore = openWorktreeStore(path.join(stateDir, 'worktrees.json'))
+  const reviewStore = openReviewStore(path.join(stateDir, 'reviews.json'))
+  const adjudicationStore = openAdjudicationStore(path.join(stateDir, 'adjudications.json'))
+
+  const space = {
+    id: config.spaceId,
+    name: 'Hive Review Probe Space',
+    homeRepoMode: false,
+    repo: {
+      workspaceId: 'ws-review-probe',
+      workspaceTitle: 'review probe checkout',
+      workspacePath,
+      repoName: repo,
+      displayName: repo,
+      remote: { name: 'origin', url: remoteUrl, host: 'github.com', owner, repo },
+      account: { status: 'verified', login: 'probe', host: 'github.com' },
+      devBranch: { name: 'dev', source: 'local', ref: 'refs/heads/dev' },
+      owner: { id: 'owner-probe', role: 'repo-owner', displayName: 'Probe Owner', sessionId: null },
+    },
+  }
+  const scenarioState = { reviewer2: null, adjudicator2: null, ownerSession: null, coordinatorSession: null, round: 0 }
+
+  function intakeFor(number) {
+    return {
+      id: `intake-probe-${number}`,
+      spaceId: space.id,
+      spaceName: space.name,
+      // 总管主会话：真实隔离 Host 上指向 probe 创建的协调人原生会话。
+      mainSessionId: scenarioState.coordinatorSession ? scenarioState.coordinatorSession.sessionId : 'session-main-probe',
+      repoKey: `github.com/${owner}/${repo}`,
+      host: 'github.com', owner, repo, number,
+      url: `https://github.com/${owner}/${repo}/issues/${number}`,
+      title: issueTitle,
+      issueState: 'OPEN',
+      takeover: { state: 'taken-over', takenOverAt: new Date().toISOString(), sessionId: 'session-main-probe', model: null },
+      startIntent: { requested: true, requestedAt: new Date().toISOString(), sessionId: 'session-main-probe', model: null },
+      activity: [],
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    }
+  }
+  const intake = intakeFor(issueNumber)
+
+  const log = []
+  const note = entry => { log.push({ at: new Date().toISOString(), ...entry }); if (log.length > 800) log.shift() }
+  const activeReviews = new Map()
+  const activeAdjudications = new Map()
+  let fixSlot = 0
+
+  async function gitIn(cwd, args) {
+    const { stdout } = await execFileAsync('git', ['-C', cwd, ...args], { maxBuffer: 8 * 1024 * 1024 })
+    return stdout.trim()
+  }
+
+  function issueNumberOf(value) {
+    return Number.isSafeInteger(value) ? value : issueNumber
+  }
+
+  function worktreeOf(value) {
+    const number = issueNumberOf(value?.issue)
+    const record = executionStore.getByIssue(intake.repoKey, number)
+    if (!record?.worktreePath) throw new Error(`execution worktree is not prepared for issue ${number}`)
+    return record.worktreePath
+  }
+
+  async function collectNativeRuns(sessionId) {
+    const events = await readSessionEvents(ctx.sessionController, sessionId, AbortSignal.timeout(30_000))
+    const calls = new Map()
+    const runs = []
+    for (const event of events) {
+      if (event.type === 'tool/call') {
+        calls.set(event.data.callId, { name: event.data.name, args: parseMaybeJson(event.data.arguments) })
+      } else if (event.type === 'tool/result') {
+        const call = calls.get(event.data.message?.toolCallId)
+        if (!call || call.name !== 'hive_probe_run_command') continue
+        const value = parseMaybeJson(textOfContent(event.data.message.content))
+          // Only real command executions count; Git commit actions never do.
+        if (value && value.source === 'command' && typeof value.command === 'string' && Number.isInteger(value.exitCode) && value.cwd && value.head) {
+          runs.push({ sessionId, seq: event.seq, command: value.command, exitCode: value.exitCode, cwd: value.cwd, head: value.head, headBefore: value.headBefore, statusBefore: value.statusBefore })
+        }
+      }
+    }
+    return runs
+  }
+
+  async function waitDeliverySettled(deliveryId, number = issueNumber, timeoutMs = 180_000) {
+    const deadline = Date.now() + timeoutMs
+    while (Date.now() < deadline) {
+      const record = executionStore.getByIssue(intake.repoKey, number)
+      const delivery = record?.deliveries.find(item => item.id === deliveryId)
+      if (delivery && (delivery.status === 'observed' || delivery.status === 'rejected' || delivery.status === 'unknown')) {
+        if (delivery.status !== 'observed' || record.seats.at(-1)?.status === 'released') return record
+      }
+      await syncExecution({
+        executionStore, executionId: record.id, sessionController: ctx.sessionController,
+        agents: ctx.get('agents'), subagents: ctx.get('subagents'), jobs: ctx.get('jobs'),
+      }).catch(error => note({ kind: 'sync-error', error: compact(error?.message ?? error, 800) }))
+      await sleep(500)
+    }
+    throw new Error(`timeout waiting for delivery ${deliveryId} to settle`)
+  }
+
+  async function waitTurnEnd(sessionId, afterSeq, timeoutMs = 240_000) {
+    const deadline = Date.now() + timeoutMs
+    while (Date.now() < deadline) {
+      const events = await readSessionEvents(ctx.sessionController, sessionId, AbortSignal.timeout(30_000))
+      const end = events.findLast(event => event.type === 'turn/end' && event.seq > afterSeq)
+      const state = await ctx.sessionController.state({ sessionId }, AbortSignal.timeout(20_000))
+      if (end && state.running === false) return { endSeq: end.seq, events }
+      await sleep(300)
+    }
+    throw new Error(`timeout waiting for turn end in ${sessionId}`)
+  }
+
+  async function lastSeq(sessionId) {
+    const events = await readSessionEvents(ctx.sessionController, sessionId, AbortSignal.timeout(30_000))
+    return events.at(-1)?.seq ?? 0
+  }
+
+  // ---- Test-only tools available to the real Agent loop ----
+  ctx.tools.register(defineTool({
+    name: 'hive_probe_run_command',
+    description: 'Test probe: run one shell command in the issue worktree and report the real exit code, cwd and HEAD.',
+    parameters: {
+      command: { type: 'string', required: true, description: 'Shell command to run in the issue worktree' },
+      issue: { type: 'number', description: 'Issue number (defaults to the configured primary issue)' },
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true, properties: { command: { type: 'string', required: true }, exitCode: { type: 'number', required: true } } },
+      render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
+    },
+    async execute(args) {
+      const cwd = worktreeOf(args)
+      const headBefore = await gitIn(cwd, ['rev-parse', 'HEAD'])
+      const statusBefore = await gitIn(cwd, ['status', '--porcelain=v1', '--untracked-files=all'])
+      let exitCode = 0
+      let output = ''
+      try {
+        const result = await execFileAsync('/bin/sh', ['-c', args.command], { cwd, timeout: 120_000, maxBuffer: 8 * 1024 * 1024 })
+        output = `${result.stdout}${result.stderr}`
+      } catch (error) {
+        exitCode = typeof error.code === 'number' ? error.code : 1
+        output = `${error.stdout ?? ''}${error.stderr ?? ''}${error.message ?? ''}`
+      }
+      const headAfter = await gitIn(cwd, ['rev-parse', 'HEAD'])
+      const statusAfter = await gitIn(cwd, ['status', '--porcelain=v1', '--untracked-files=all'])
+      const value = { source: 'command', command: args.command, exitCode, cwd: fs.realpathSync(cwd), head: headAfter, headBefore, headAfter, headStable: headBefore === headAfter, statusBefore, statusAfter, outputTail: compact(output, 2000) }
+      note({ kind: 'run-command', ...value })
+      return value
+    },
+  }))
+
+  const CANDIDATE_FILES = {
+    'feature.js': 'export const value = 1\nexport const limit = 10\nexport function onFailure() { throw new Error("lost scene") }\n',
+    'tests/feature.test.mjs': [
+      "import test from 'node:test'",
+      "import assert from 'node:assert/strict'",
+      "import { value, onFailure } from '../feature.js'",
+      "test('value exists', () => { value })",
+      "test('failure keeps scene', () => { assert.equal(onFailure(), null) })",
+      '',
+    ].join('\n'),
+  }
+  const FIXED_FILES = {
+    'feature.js': 'export const value = 1\nexport function onFailure() { return null }\n',
+    'tests/feature.test.mjs': [
+      "import test from 'node:test'",
+      "import assert from 'node:assert/strict'",
+      "import * as feature from '../feature.js'",
+      "test('no invented limit', () => { assert.equal('limit' in feature, false) })",
+      "test('failure keeps scene', () => { assert.equal(feature.onFailure(), null) })",
+      '',
+    ].join('\n'),
+  }
+
+  async function writeFiles(files, value) {
+    const cwd = worktreeOf(value)
+    for (const [name, content] of Object.entries(files)) {
+      fs.mkdirSync(path.dirname(path.join(cwd, name)), { recursive: true })
+      fs.writeFileSync(path.join(cwd, name), content)
+    }
+    await gitIn(cwd, ['add', ...Object.keys(files)])
+    return cwd
+  }
+
+  ctx.tools.register(defineTool({
+    name: 'hive_probe_apply_candidate',
+    description: 'Test probe: commit the prepared first candidate (over-restrictive, missing requirement, invalid test, regression).',
+    parameters: { issue: { type: 'number', description: 'Issue number (defaults to the configured primary issue)' } },
+    output: {
+      schema: { type: 'object', additionalProperties: true, properties: { commit: { type: 'string', required: true } } },
+      render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
+    },
+    async execute(args) {
+      const cwd = await writeFiles(CANDIDATE_FILES, args)
+      await gitIn(cwd, ['commit', '-m', `feat: first candidate with invented limit for issue ${issueNumberOf(args.issue)}`])
+      const commit = await gitIn(cwd, ['rev-parse', 'HEAD'])
+      note({ kind: 'apply-candidate', commit })
+      return { commit, files: Object.keys(CANDIDATE_FILES) }
+    },
+  }))
+
+  ctx.tools.register(defineTool({
+    name: 'hive_probe_apply_fix',
+    description: 'Test probe: commit the prepared fix for the reviewed findings.',
+    parameters: { issue: { type: 'number', description: 'Issue number (defaults to the configured primary issue)' } },
+    output: {
+      schema: { type: 'object', additionalProperties: true, properties: { commit: { type: 'string', required: true } } },
+      render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
+    },
+    async execute(args) {
+      const cwd = await writeFiles(FIXED_FILES, args)
+      await gitIn(cwd, ['commit', '-m', 'fix: remove invented limit and keep failure scene'])
+      const commit = await gitIn(cwd, ['rev-parse', 'HEAD'])
+      note({ kind: 'apply-fix', commit })
+      return { commit, files: Object.keys(FIXED_FILES) }
+    },
+  }))
+
+  ctx.tools.register(defineTool({
+    name: 'hive_probe_apply_broken_fix',
+    description: 'Test probe: commit another still-failing fix attempt (marker file keeps every commit new).',
+    parameters: { issue: { type: 'number', description: 'Issue number (defaults to the configured primary issue)' } },
+    output: {
+      schema: { type: 'object', additionalProperties: true, properties: { commit: { type: 'string', required: true } } },
+      render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
+    },
+    async execute(args) {
+      const cwd = await writeFiles({ ...CANDIDATE_FILES, 'fix-round.txt': `still failing ${Date.now()}\n` }, args)
+      await gitIn(cwd, ['commit', '-m', 'fix: still incomplete'])
+      const commit = await gitIn(cwd, ['rev-parse', 'HEAD'])
+      note({ kind: 'apply-broken-fix', commit })
+      return { commit, files: ['feature.js', 'tests/feature.test.mjs', 'fix-round.txt'] }
+    },
+  }))
+
+  function activeReview(value) {
+    const number = issueNumberOf(value?.issue)
+    const reviewId = activeReviews.get(number)
+    if (!reviewId) throw new Error(`no active review for issue ${number}`)
+    return { number, record: reviewStore.getById(reviewId) }
+  }
+
+  ctx.tools.register(defineTool({
+    name: 'hive_review_submit',
+    description: 'Test probe: submit one independent review round with axes, findings and test commands; exit codes come from native runs.',
+    parameters: {
+      issue: { type: 'number', description: 'Issue number (defaults to the configured primary issue)' },
+      axes: { type: 'object', required: true, additionalProperties: true, description: 'Six review axes' },
+      findings: { type: 'array', items: { type: 'object', additionalProperties: true, properties: { category: { type: 'string' }, summary: { type: 'string' }, evidence: { type: 'string' }, location: { type: 'string' } } }, description: 'Review findings' },
+      tests: { type: 'array', items: { type: 'object', additionalProperties: true, properties: { command: { type: 'string' }, summary: { type: 'string' } } }, description: 'Test commands to match against native runs' },
+      skills: { type: 'array', items: { type: 'string' }, description: 'Optional external skills' },
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true, properties: { verdict: { type: 'string', required: true } } },
+      render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
+    },
+    async execute(args) {
+      const { record } = activeReview(args)
+      const runs = (await collectNativeRuns(record.executorSessionId)).filter(run => run.head === record.currentCandidate.commit)
+      const result = await submitReviewRound({
+        reviewStore, reviewId: record.id, reviewerSessionId: record.reviewer.sessionId,
+        axes: args.axes, findings: args.findings ?? [], tests: args.tests ?? [], nativeTestRuns: runs, skills: args.skills ?? [],
+      })
+      note({ kind: 'review-submit', review: record.id, round: result.round.round, verdict: result.round.verdict, status: result.record.status })
+      return {
+        round: result.round.round, verdict: result.round.verdict, release: result.release, status: result.record.status,
+        mergeAuthorized: result.mergeAuthorized, loopStopped: result.loopStopped,
+        tests: result.round.tests, nativeRuns: runs.map(run => ({ seq: run.seq, command: run.command, exitCode: run.exitCode, head: run.head })),
+      }
+    },
+  }))
+
+  ctx.tools.register(defineTool({
+    name: 'hive_review_request_fix',
+    description: 'Test probe: deliver the review fix to the original executor through the real dispatch path and wait for settlement.',
+    parameters: {
+      issue: { type: 'number', description: 'Issue number (defaults to the configured primary issue)' },
+      deliveryId: { type: 'string', required: true, description: 'Stable delivery key' },
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true, properties: { resent: { type: 'boolean', required: true } } },
+      render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
+    },
+    async execute(args) {
+      const { number, record } = activeReview(args)
+      const target = intakeFor(number)
+      const deliver = async ({ deliveryId, instruction }) => {
+        fixSlot += 1
+        const slot = { slotId: `slot-fix-${fixSlot}`, status: 'granted', spaceId: space.id, issueKey: `${target.repoKey}#${target.number}` }
+        await dispatchIssueExecution({
+          space, intake: target, slot, worktreeStore, executionStore, sessionController: ctx.sessionController,
+          workspaceRegistry: ctx.workspaceRegistry, agents: ctx.get('agents'), subagents: ctx.get('subagents'), jobs: ctx.get('jobs'),
+          deliveryId, instruction: tagTask(deliveryId, instruction), env: process.env,
+        })
+        const settled = await waitDeliverySettled(deliveryId, number)
+        const delivery = settled.deliveries.find(item => item.id === deliveryId)
+        note({ kind: 'fix-delivery', deliveryId, sessionId: settled.sessionId, status: delivery?.status, endKind: delivery?.endKind })
+        return { sessionId: settled.sessionId, outcome: delivery?.status, detail: delivery?.error ?? null }
+      }
+      const result = await requestExecutorFix({ reviewStore, reviewId: record.id, deliveryId: args.deliveryId, deliver })
+      return { resent: result.resent, fixRequest: result.fixRequest, executorSessionId: record.executorSessionId }
+    },
+  }))
+
+  ctx.tools.register(defineTool({
+    name: 'hive_review_resubmit',
+    description: 'Test probe: accept the executor commit as the next review candidate.',
+    parameters: { issue: { type: 'number', description: 'Issue number (defaults to the configured primary issue)' } },
+    output: {
+      schema: { type: 'object', additionalProperties: true, properties: { round: { type: 'number', required: true } } },
+      render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
+    },
+    async execute(args) {
+      const { record } = activeReview(args)
+      const result = await resubmitForReview({ reviewStore, reviewId: record.id })
+      note({ kind: 'review-resubmit', round: result.round, candidate: result.candidateCommit })
+      return { round: result.round, candidateCommit: result.candidateCommit }
+    },
+  }))
+
+  ctx.tools.register(defineTool({
+    name: 'hive_adjudication_submit',
+    description: 'Test probe: conclude one independent adjudication; a missed fix returns to the original executor through the real dispatch path.',
+    parameters: {
+      issue: { type: 'number', description: 'Issue number (defaults to the configured primary issue)' },
+      conclusion: { type: 'string', required: true, description: 'misjudged | missed-fix | infeasible | ambiguous | undecidable' },
+      deliveryId: { type: 'string', description: 'Stable return-delivery key (missed-fix only)' },
+      items: { type: 'array', required: true, items: { type: 'object', additionalProperties: true, properties: { round: { type: 'number' }, findingId: { type: 'string' }, summary: { type: 'string' }, basis: { type: 'string' } } }, description: 'Evidence items checked against the review ledger' },
+      evidence: { type: 'string', required: true, description: 'Overall adjudication evidence' },
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true, properties: { status: { type: 'string', required: true } } },
+      render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
+    },
+    async execute(args) {
+      const number = issueNumberOf(args.issue)
+      const adjudicationId = activeAdjudications.get(number)
+      if (!adjudicationId) throw new Error(`no active adjudication for issue ${number}`)
+      const target = intakeFor(number)
+      const deliver = async ({ deliveryId, instruction }) => {
+        fixSlot += 1
+        const slot = { slotId: `slot-return-${fixSlot}`, status: 'granted', spaceId: space.id, issueKey: `${target.repoKey}#${target.number}` }
+        await dispatchIssueExecution({
+          space, intake: target, slot, worktreeStore, executionStore, sessionController: ctx.sessionController,
+          workspaceRegistry: ctx.workspaceRegistry, agents: ctx.get('agents'), subagents: ctx.get('subagents'), jobs: ctx.get('jobs'),
+          deliveryId, instruction: tagTask(deliveryId, instruction), env: process.env,
+        })
+        const settled = await waitDeliverySettled(deliveryId, number)
+        const delivery = settled.deliveries.find(item => item.id === deliveryId)
+        note({ kind: 'return-delivery', deliveryId, sessionId: settled.sessionId, status: delivery?.status, endKind: delivery?.endKind })
+        return { sessionId: settled.sessionId, outcome: delivery?.status, detail: delivery?.error ?? null }
+      }
+      // 正式内部交接：投递到已登记目标原生会话，并以该会话事件流中的
+      // 交接消息作为原生回执；无回执则保留待交。
+      const handoffDeliver = async ({ sessionId, instruction }) => {
+        const before = await lastSeq(sessionId)
+        await ctx.sessionController.prompt({
+          requestId: `handoff-${randomUUID()}`,
+          sessionId,
+          mode: 'queue',
+          content: [{ type: 'text', text: tagTask('handoff', instruction) }],
+        }, AbortSignal.timeout(30_000))
+        // 回执以目标会话事件流中可见交接消息为准；事件落盘有短暂延迟，轮询核对。
+        const deadline = Date.now() + 10_000
+        let seen = false
+        while (Date.now() < deadline) {
+          const events = await readSessionEvents(ctx.sessionController, sessionId, AbortSignal.timeout(30_000))
+          seen = events.some(event => event.type === 'user/message' && event.seq > before && /HIVE-ADJUDICATION-HANDOFF/.test(textOfContent(event.data.content)))
+          if (seen) break
+          await sleep(250)
+        }
+        note({ kind: 'handoff-delivery', adjudicationId, sessionId, seen })
+        return { sessionId, outcome: seen ? 'accepted' : 'unknown' }
+      }
+      const result = await submitAdjudication({
+        space, intake: target, adjudicationStore, reviewStore, adjudicationId,
+        adjudicatorSessionId: adjudicationStore.getById(adjudicationId).adjudicator.sessionId,
+        conclusion: args.conclusion, items: args.items, evidence: args.evidence, deliveryId: args.deliveryId, deliver, handoffDeliver,
+      })
+      note({ kind: 'adjudication-submit', adjudicationId, conclusion: result.record.conclusion, status: result.record.status })
+      return {
+        status: result.record.status, conclusion: result.record.conclusion, delivery: result.record.delivery, routedTo: result.record.routedTo,
+        handoff: result.record.handoff,
+        releaseAuthorized: result.releaseAuthorized, mergeAuthorized: result.mergeAuthorized,
+        reviewStatus: result.review.status, reviewRounds: result.review.rounds.length,
+      }
+    },
+  }))
+
+  async function dispatch(body) {
+    return dispatchFor(issueNumber, {
+      deliveryId: typeof body.deliveryId === 'string' ? body.deliveryId : undefined,
+      instruction: typeof body.instruction === 'string' ? body.instruction : '',
+      slotId: typeof body.slotId === 'string' && body.slotId !== '' ? body.slotId : config.slotId,
+      openNewSession: body.openNewSession === 'user-requested' ? 'user-requested' : null,
+      postCreate: typeof body.postCreate === 'string' ? body.postCreate : undefined,
+    })
+  }
+
+  async function dispatchFor(number, { deliveryId, instruction, slotId, openNewSession = null, postCreate }) {
+    const target = intakeFor(number)
+    const slot = { slotId, status: 'granted', spaceId: space.id, issueKey: `${target.repoKey}#${target.number}` }
+    const record = await dispatchIssueExecution({
+      space, intake: target, slot, worktreeStore, executionStore,
+      sessionController: ctx.sessionController,
+      workspaceRegistry: ctx.workspaceRegistry,
+      agents: ctx.get('agents'), subagents: ctx.get('subagents'), jobs: ctx.get('jobs'),
+      deliveryId,
+      instruction,
+      openNewSession,
+      postCreate,
+      env: process.env,
+    })
+    const settled = await waitDeliverySettled(deliveryId ?? record.dispatchId, number)
+    note({ kind: 'dispatch', number, deliveryId: deliveryId ?? null, sessionId: settled.sessionId, seat: settled.seats.at(-1)?.status })
+    return settled
+  }
+
+  async function startReviewScenario() {
+    const execution = executionStore.getByIssue(intake.repoKey, intake.number)
+    if (!execution?.sessionId) throw new Error('executor session missing; dispatch first')
+    if (execution.seats.at(-1)?.status !== 'released') throw new Error('executor seat is not released')
+    const workspace = ctx.workspaceRegistry.list().find(item => item.path === execution.worktreePath)
+    if (!workspace) throw new Error('executor workspace is missing')
+
+    const side = await ctx.sessionController.fork({ sessionId: execution.sessionId, origin: 'side' })
+    let negative = null
+    try {
+      await startIndependentReview({
+        space, intake, executionStore, reviewStore, sessionController: ctx.sessionController,
+        executionId: execution.id, reviewer: { sessionId: side.sessionId },
+        requirements: { source: intake.url, title: intake.title, body: '不得添加需求未要求的上限；失败时必须保留现场；必须覆盖既有导出；测试必须真实断言。' },
+      })
+      negative = { accepted: true }
+    } catch (error) {
+      negative = { accepted: false, code: error.code, message: String(error.message) }
+    }
+
+    const reviewer = await ctx.sessionController.create({ workspaceId: workspace.id })
+    const started = await startIndependentReview({
+      space, intake, executionStore, reviewStore, sessionController: ctx.sessionController,
+      executionId: execution.id, reviewer: { sessionId: reviewer.sessionId },
+      requirements: { source: intake.url, title: intake.title, body: '不得添加需求未要求的上限；失败时必须保留现场；必须覆盖既有导出；测试必须真实断言。' },
+    })
+    activeReviews.set(issueNumber, started.record.id)
+    const before = await lastSeq(reviewer.sessionId)
+    await ctx.sessionController.prompt({
+      requestId: `reviewer-task-${randomUUID()}`,
+      sessionId: reviewer.sessionId,
+      mode: 'queue',
+      content: [{ type: 'text', text: `REVIEWER-TASK ${intake.repoKey}#${intake.number}：独立核对候选 1 的需求、证据、规范与回归，发现问题交原执行者修复，再复审候选 2。` }],
+    }, AbortSignal.timeout(30_000))
+    const reviewerTurn = await waitTurnEnd(reviewer.sessionId, before)
+    const final = reviewStore.getById(activeReviews.get(issueNumber))
+    const rows = (await ctx.sessionController.list({}, AbortSignal.timeout(20_000))).items.map(item => ({ sessionId: item.sessionId, parentSessionId: item.parentSessionId ?? null, origin: item.origin ?? null, cwd: item.cwd ?? null }))
+    return {
+      reviewerSessionId: reviewer.sessionId,
+      sideSessionId: side.sessionId,
+      negativeLineageStart: negative,
+      started: { reviewId: started.record.id, candidate: started.candidate, independence: started.independence },
+      final,
+      rows,
+      reviewerTurn: { endSeq: reviewerTurn.endSeq, events: reviewerTurn.events.map(event => ({ seq: event.seq, type: event.type, name: event.data?.name ?? null })) },
+      executorEvents: (await readSessionEvents(ctx.sessionController, execution.sessionId, AbortSignal.timeout(30_000))).map(event => ({ seq: event.seq, type: event.type, name: event.data?.name ?? null, text: event.type === 'user/message' ? compact(textOfContent(event.data.content), 400) : undefined })),
+      executorSessionId: execution.sessionId,
+      log: [...log],
+    }
+  }
+
+  // T31: run one stopped review to adjudication-required, then adjudicate it
+  // with a fresh native adjudicator session whose lineage the Host can check.
+  // reviewRound counts the stopped reviews on this issue: each new one needs a
+  // fresh candidate (the review store refuses to reopen the same scene).
+  async function adjudicationScenario({ conclusion, reviewRound, issue }) {
+    const number = issueNumberOf(issue)
+    const target = intakeFor(number)
+    if (reviewRound === 1) {
+      await dispatchFor(number, { deliveryId: `delivery-${number}-1`, slotId: `slot-${number}-1`, instruction: tagTask(`candidate-${number}`, 'CANDIDATE-BROKEN：实现工单需求并运行测试。') })
+    } else {
+      // 新候选：该工单原执行会话提交一次新的（仍失败的）修复尝试。
+      await dispatchFor(number, { deliveryId: `refresh-${number}-${reviewRound}`, slotId: `slot-refresh-${number}-${reviewRound}`, instruction: tagTask(`refresh-${number}-${reviewRound}`, 'CANDIDATE-REFRESH：提交一次新的修复尝试并运行测试。') })
+    }
+    const execution = executionStore.getByIssue(target.repoKey, number)
+    if (!execution?.sessionId) throw new Error('executor session missing; dispatch first')
+    if (execution.seats.at(-1)?.status !== 'released') throw new Error('executor seat is not released')
+    const workspace = ctx.workspaceRegistry.list().find(item => item.path === execution.worktreePath)
+    if (!workspace) throw new Error('executor workspace is missing')
+
+    // 已登记交接目标：仓库负责人会话与总管主会话（同空间真实原生会话）。
+    if (!scenarioState.ownerSession) {
+      scenarioState.ownerSession = await ctx.sessionController.create({ workspaceId: workspace.id })
+      space.repo.owner = { ...space.repo.owner, sessionId: scenarioState.ownerSession.sessionId }
+    }
+    if (!scenarioState.coordinatorSession) scenarioState.coordinatorSession = await ctx.sessionController.create({ workspaceId: workspace.id })
+
+    if (!scenarioState.reviewer2) scenarioState.reviewer2 = await ctx.sessionController.create({ workspaceId: workspace.id })
+    const reviewer2 = scenarioState.reviewer2
+    const started = await startIndependentReview({
+      space, intake: target, executionStore, reviewStore, adjudicationStore, sessionController: ctx.sessionController,
+      executionId: execution.id, reviewer: { sessionId: reviewer2.sessionId },
+      requirements: { source: target.url, title: target.title, body: '不得添加需求未要求的上限；失败时必须保留现场；必须覆盖既有导出；测试必须真实断言。' },
+    })
+    activeReviews.set(number, started.record.id)
+    const before = await lastSeq(reviewer2.sessionId)
+    await ctx.sessionController.prompt({
+      requestId: `reviewer-loop-${randomUUID()}`,
+      sessionId: reviewer2.sessionId,
+      mode: 'queue',
+      content: [{ type: 'text', text: tagTask(`reviewer-loop-${number}-${reviewRound}`, `REVIEWER-LOOP-TASK LOOP-SET:${reviewRound} ${target.repoKey}#${number}：对该工单候选执行独立审查；每次未通过都交原执行者修复并复审，直到循环停止。`) }],
+    }, AbortSignal.timeout(30_000))
+    await waitTurnEnd(reviewer2.sessionId, before, 420_000)
+    const reviewFinal = reviewStore.getById(started.record.id)
+    if (reviewFinal.status !== 'adjudication-required') throw new Error(`expected adjudication-required, got ${reviewFinal.status}`)
+
+    let negativesAdjudicator = null
+    if (!scenarioState.adjudicator2) {
+      const sideExec = await ctx.sessionController.fork({ sessionId: execution.sessionId, origin: 'side' })
+      const sideRev = await ctx.sessionController.fork({ sessionId: reviewer2.sessionId, origin: 'side' })
+      negativesAdjudicator = {}
+      for (const [label, who] of [['executor-fork', sideExec.sessionId], ['reviewer-fork', sideRev.sessionId]]) {
+        try {
+          await startAdjudication({ space, intake: target, executionStore, reviewStore, adjudicationStore, sessionController: ctx.sessionController, reviewId: started.record.id, adjudicator: { sessionId: who } })
+          negativesAdjudicator[label] = 'accepted'
+        } catch (error) {
+          negativesAdjudicator[label] = error.code
+        }
+      }
+      scenarioState.adjudicator2 = await ctx.sessionController.create({ workspaceId: workspace.id })
+    }
+    const adjudicator2 = scenarioState.adjudicator2
+    const opened = await startAdjudication({
+      space, intake: target, executionStore, reviewStore, adjudicationStore, sessionController: ctx.sessionController,
+      reviewId: started.record.id, adjudicator: { sessionId: adjudicator2.sessionId },
+    })
+    activeAdjudications.set(number, opened.record.id)
+    const beforeAdj = await lastSeq(adjudicator2.sessionId)
+    await ctx.sessionController.prompt({
+      requestId: `adjudicator-task-${randomUUID()}`,
+      sessionId: adjudicator2.sessionId,
+      mode: 'queue',
+      content: [{ type: 'text', text: tagTask(`adjudicate-${number}-${conclusion}`, `ADJUDICATOR-TASK ADJUDICATE:${conclusion} ${target.repoKey}#${number}：初审与三轮修复复审均未通过，循环已停止；请对照审查台账与原生测试证据做出独立裁定。`) }],
+    }, AbortSignal.timeout(30_000))
+    await waitTurnEnd(adjudicator2.sessionId, beforeAdj, 240_000)
+    const final = adjudicationStore.getById(opened.record.id)
+    const rows = (await ctx.sessionController.list({}, AbortSignal.timeout(20_000))).items.map(item => ({ sessionId: item.sessionId, parentSessionId: item.parentSessionId ?? null, origin: item.origin ?? null, cwd: item.cwd ?? null }))
+    return {
+      issueKey: `${target.repoKey}#${number}`,
+      executorSessionId: execution.sessionId,
+      reviewerSessionId: reviewer2.sessionId,
+      adjudicatorSessionId: adjudicator2.sessionId,
+      ownerSessionId: scenarioState.ownerSession.sessionId,
+      coordinatorSessionId: scenarioState.coordinatorSession.sessionId,
+      negativesAdjudicator,
+      independence: opened.independence,
+      review: reviewStore.getById(started.record.id),
+      adjudication: final,
+      rows,
+      adjudicatorEvents: (await readSessionEvents(ctx.sessionController, adjudicator2.sessionId, AbortSignal.timeout(30_000))).map(event => ({ seq: event.seq, type: event.type, name: event.data?.name ?? null })),
+      executorEvents: (await readSessionEvents(ctx.sessionController, execution.sessionId, AbortSignal.timeout(30_000))).map(event => ({ seq: event.seq, type: event.type, name: event.data?.name ?? null, text: event.type === 'user/message' ? compact(textOfContent(event.data.content), 400) : undefined })),
+      log: [...log],
+    }
+  }
+
+  const controlToken = typeof config.controlToken === 'string' && config.controlToken !== '' ? config.controlToken : randomUUID()
+  const server = http.createServer(async (req, res) => {
+    try {
+      if (req.headers['x-hive-probe-token'] !== controlToken) { sendJson(res, 401, { error: 'unauthorized' }); return }
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+      if (req.method === 'GET' && url.pathname === '/status') {
+        const record = executionStore.getByIssue(intake.repoKey, intake.number) ?? null
+        const rows = await ctx.sessionController.list({}, AbortSignal.timeout(20_000))
+        sendJson(res, 200, {
+          ok: true, pid: process.pid, dshHome: process.env.DSH_HOME ?? null, workspacePath, issueKey: `${intake.repoKey}#${intake.number}`,
+          record, rows: rows.items.map(item => ({ sessionId: item.sessionId, parentSessionId: item.parentSessionId ?? null, origin: item.origin ?? null, cwd: item.cwd ?? null, running: item.running })),
+          reviews: reviewStore.list(), adjudications: adjudicationStore.list(), log: [...log],
+        })
+        return
+      }
+      if (req.method === 'GET' && url.pathname === '/events') {
+        const sessionId = url.searchParams.get('sessionId') ?? ''
+        sendJson(res, 200, await readSessionEvents(ctx.sessionController, sessionId, AbortSignal.timeout(30_000)))
+        return
+      }
+      if (req.method === 'POST' && url.pathname === '/dispatch') { sendJson(res, 200, await dispatch(await readJsonBody(req))); return }
+      if (req.method === 'POST' && url.pathname === '/review/start') { sendJson(res, 200, await startReviewScenario()); return }
+      if (req.method === 'POST' && url.pathname === '/review/repeat-fix') {
+        const record = reviewStore.getById(activeReviews.get(issueNumber))
+        const settledRound = record.rounds.find(round => round.fixRequest)
+        let deliverCalled = false
+        const result = await requestExecutorFix({
+          reviewStore, reviewId: record.id, deliveryId: settledRound.fixRequest.deliveryId,
+          deliver: async () => { deliverCalled = true; throw new Error('a settled delivery must not be sent again') },
+        })
+        sendJson(res, 200, { resent: result.resent, deliverCalled, fixRequest: result.fixRequest })
+        return
+      }
+      if (req.method === 'POST' && url.pathname === '/adjudication/run') { sendJson(res, 200, await adjudicationScenario({ conclusion: 'misjudged', reviewRound: 1, issue: issueNumber })); return }
+      if (req.method === 'POST' && url.pathname === '/adjudication/return-fix') { sendJson(res, 200, await adjudicationScenario({ conclusion: 'missed-fix', reviewRound: 2, issue: issueNumber })); return }
+      if (req.method === 'POST' && url.pathname === '/adjudication/infeasible') { sendJson(res, 200, await adjudicationScenario({ conclusion: 'infeasible', reviewRound: 3, issue: issueNumber })); return }
+      if (req.method === 'POST' && url.pathname === '/adjudication/ambiguous') {
+        // 需求歧义必须使用独立已登记合成工单：同工单上 escalated 不再允许重新开审。
+        if (secondIssueNumber === null) { sendJson(res, 500, { error: 'secondIssueNumber is required for the isolated ambiguous scenario' }); return }
+        sendJson(res, 200, await adjudicationScenario({ conclusion: 'ambiguous', reviewRound: 1, issue: secondIssueNumber }))
+        return
+      }
+      sendJson(res, 404, { error: 'not found' })
+    } catch (error) {
+      ctx.logger.warn(`hive-review-probe: ${error?.stack ?? error}`)
+      if (!res.headersSent) sendJson(res, 500, { error: String(error?.message ?? error) })
+      else res.end()
+    }
+  })
+
+  ctx.effect(() => {
+    server.listen(0, '127.0.0.1')
+    const onListening = () => {
+      const address = server.address()
+      const info = { pid: process.pid, port: address.port, token: controlToken, startedAt: new Date().toISOString() }
+      fs.writeFileSync(path.join(stateDir, 'control.json'), JSON.stringify(info, null, 2) + '\n', { mode: 0o600 })
+      ctx.logger.info(`hive-review-probe: control server listening on 127.0.0.1:${address.port}`)
+    }
+    server.on('listening', onListening)
+    return () => { server.off('listening', onListening); server.close() }
+  })
+}
