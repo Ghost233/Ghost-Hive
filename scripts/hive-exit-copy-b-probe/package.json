@@ -1,0 +1,19 @@
+{
+  "name": "@local/hive-exit-copy-b-probe",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Isolated Ghost Hive #89 Copy B probe: drives real Host commands, userQuestions and production stores without a browser.",
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "engines": {
+    "dsh": "^0.3.0-rc.4"
+  }
+}

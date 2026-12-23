@@ -1,0 +1,867 @@
+import fs from 'node:fs'
+import path from 'node:path'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
+import { Remote, RemoteError, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
+import { allSpaceRepos, repositoryKey } from './multi-repo.js'
+import { inspectRepository, validateDevBranch } from './inspect.js'
+import { SPACE_COLORS, SPACE_ICONS } from './store.js'
+import { boardQueueOf, buildBoardSnapshot, BOARD_SUPERVISION_UNAVAILABLE } from './board.js'
+import { stopManagedIssue, continueManagedIssue } from './board-control.js'
+import { readModelCatalog } from './model-settings.js'
+import { buildTaskDetail } from './task-detail.js'
+import { buildInboxSnapshot, buildDeliveryInbox } from './inbox.js'
+import { buildCapabilityDiagnostics, checkSupervisionModel } from './capabilities.js'
+import { summarizeMaterial } from './timeline.js'
+import { parseIssueReference } from './github-issue.js'
+import { assessMemoryScope } from './memory.js'
+
+const execFileAsync = promisify(execFile)
+const SERVICE_KEY = 'hiveRemote'
+export const HIVE_REMOTE_NAMESPACE = 'hive'
+let hiveServiceInstance = null
+/** The live plugin service for trusted in-profile fixtures (never model-visible). */
+export function getHiveService() { return hiveServiceInstance }
+
+/**
+ * Live native running status and resolved model for the given session ids. Returns
+ * a Map, or null when the agent registry is unavailable this run; a session that is
+ * not registered simply stays absent from the map (unknown, never fabricated).
+ */
+function liveSessionStates(ctx, sessionIds) {
+  try {
+    const agents = typeof ctx?.get === 'function' ? ctx.get('agents') : ctx?.agents
+    if (!agents || typeof agents.get !== 'function' || typeof agents.list !== 'function') return null
+    const states = new Map()
+    for (const sessionId of new Set(sessionIds.filter(id => typeof id === 'string' && id !== ''))) {
+      const agent = agents.get(sessionId)
+      if (!agent) continue
+      let model = null
+      try { model = agent.model?.current?.()?.model ?? null } catch { model = null }
+      states.set(sessionId, { status: agent.status ?? null, model })
+    }
+    return states
+  } catch {
+    return null
+  }
+}
+
+/**
+ * List existing local and remote-tracking branches of an already-registered
+ * workspace without scanning directories, fetching remotes or switching branches.
+ */
+export async function listWorkspaceBranches(repoPath, { exec = execFileAsync } = {}) {
+  const { stdout } = await exec('git', ['-C', repoPath, 'for-each-ref', '--format=%(refname)%09%(refname:short)', 'refs/heads', 'refs/remotes'], { timeout: 10_000, maxBuffer: 256 * 1024 })
+  const branches = []
+  for (const line of String(stdout ?? '').split('\n')) {
+    const [ref, short] = line.split('\t')
+    if (!ref || !short || ref.endsWith('/HEAD')) continue
+    if (ref.startsWith('refs/heads/')) branches.push({ name: short, source: 'local', ref })
+    else if (ref.startsWith('refs/remotes/')) {
+      const rest = ref.slice('refs/remotes/'.length)
+      const slash = rest.indexOf('/')
+      if (slash > 0 && slash < rest.length - 1) branches.push({ name: rest, source: 'remote', ref, remote: rest.slice(0, slash) })
+    }
+  }
+  return branches.sort((a, b) => (a.source === b.source ? a.name.localeCompare(b.name) : a.source === 'local' ? -1 : 1))
+}
+
+function toRemoteError(error) {
+  if (error instanceof RemoteError) return error
+  const raw = typeof error?.code === 'string' && error.code ? error.code.toLowerCase() : 'operation-failed'
+  const code = `hive/${raw.replace(/[^a-z0-9_/-]/g, '-')}`
+  return new RemoteError(code, error instanceof Error ? error.message : String(error), {})
+}
+
+function resolveSpaceManager(space, intakes, workspaces) {
+  const claims = new Set(intakes.filter(record => record.spaceId === space?.id)
+    .map(record => record.mainSessionId).filter(id => typeof id === 'string' && id.trim() !== ''))
+  if (claims.size !== 1) return { claimCount: claims.size, sessionId: null }
+  const [id] = claims
+  const primary = space.homeRepoMode ? space.homeRepo : space.repo
+  const workspace = primary?.workspaceId ? workspaces.find(item => item.id === primary.workspaceId) : null
+  const matches = Array.isArray(workspace?.sessionIds) && workspace.sessionIds.includes(id)
+  return { claimCount: 1, sessionId: matches ? id : null }
+}
+
+/**
+ * Shared inbox projection for the read endpoint and the decision endpoints.
+ * Everything is derived from the same durable stores; decisions only decorate
+ * the matching event and never rewrite it.
+ */
+// Default visible spaces only (store.listSpaces already excludes archived and
+// removed spaces). The projection — events, timelines, pending rows, decisions —
+// never shows archived/removed spaces, while every record stays on disk and the
+// per-key task detail path keeps resolving them. Read ONCE per request and reuse
+// for rows, manager mapping and metrics. Real store errors propagate to the
+// service's unified Remote error handling; only legacy test doubles without a
+// listSpaces API fall back to the unfiltered view.
+function visibleSpacesOf(service) {
+  const list = service.store?.listSpaces
+  if (typeof list !== 'function') return null
+  return list.call(service.store)
+}
+
+function buildInboxView(service, allIntakes = service.intakeStore?.listTakeovers?.() ?? [], visibleSpaces = visibleSpacesOf(service)) {
+  const allExecutions = typeof service.executionStore?.list === 'function' ? service.executionStore.list() : []
+  const visibleSpaceIds = visibleSpaces === null ? null : new Set(visibleSpaces.map(space => space.id))
+  const intakes = visibleSpaceIds === null ? allIntakes : allIntakes.filter(record => visibleSpaceIds.has(record.spaceId))
+  const executions = visibleSpaceIds === null ? allExecutions : allExecutions.filter(record => visibleSpaceIds.has(record.spaceId))
+  let reminderLedger = null
+  try { reminderLedger = typeof service.reminders?.ledger === 'function' ? service.reminders.ledger() : null } catch { reminderLedger = null }
+  let alertLedger = null
+  try { alertLedger = typeof service.reminders?.timelineAlerts === 'function' ? service.reminders.timelineAlerts() : null } catch { alertLedger = null }
+  const readLedger = typeof service.inboxReads?.list === 'function' ? service.inboxReads.list() : null
+  // T60c：监督事件与 #86 的收件箱投影共用同一事件流，不另开第二套来源。
+  const allSupervision = typeof service.supervisionEntries === 'function' ? service.supervisionEntries() ?? [] : []
+  const visibleIssueKeys = new Set(intakes.map(record => record.repoKey + '#' + record.number))
+  const supervisionEntries = visibleSpaceIds === null ? allSupervision : allSupervision.filter(entry => visibleIssueKeys.has(entry.issueKey))
+  let capacitySnapshot = null
+  try { capacitySnapshot = typeof service.capacityService?.backfill?.snapshot === 'function' ? service.capacityService.backfill.snapshot() : null } catch { capacitySnapshot = null }
+  // 与看板/#55 相同的可信总管规则：同一空间唯一已登记主会话，且仍在所属工作区。
+  const managerBySpace = new Map()
+  try {
+    const workspaces = service.registry.list()
+    for (const space of visibleSpaces ?? []) {
+      const manager = resolveSpaceManager(space, intakes, workspaces)
+      if (manager.claimCount === 1 && manager.sessionId) managerBySpace.set(space.id, { sessionId: manager.sessionId })
+    }
+  } catch { /* no trusted manager this run: inbox events simply carry manager: null */ }
+  return buildInboxSnapshot({
+    intakes,
+    executions,
+    supervisionEntries: supervisionEntries ?? [],
+    reminderLedger,
+    readLedger,
+    alertLedger,
+    decisions: service.decisions,
+    managerBySpace,
+    capacitySnapshot,
+  })
+}
+
+function resolveRegisteredWorkspace(registry, workspaceId) {
+  const id = typeof workspaceId === 'string' ? workspaceId.trim() : ''
+  const workspace = registry.list().find(item => item.id === id)
+  if (!workspace) throw new Error(`未找到原生 DSH 工作区：${id || '(空)'}`)
+  return workspace
+}
+
+async function inspectWorkspaceForBinding(workspace, devBranch, signal) {
+  signal?.throwIfAborted()
+  const [gitFacts, branch, branches] = await Promise.all([
+    inspectRepository(workspace.path),
+    validateDevBranch(workspace.path, devBranch),
+    listWorkspaceBranches(workspace.path),
+  ])
+  signal?.throwIfAborted()
+  if (gitFacts.gitRoot !== fs.realpathSync(workspace.path)) {
+    throw new Error(`工作区必须位于 Git 仓库根目录：${gitFacts.gitRoot}`)
+  }
+  return { ...gitFacts, branches, devBranch: branch }
+}
+
+/**
+ * Authenticated Web Remote facade over the same HiveStore used by the agent tools.
+ * Plain-JS SRC markers let the installed DSH API Gateway expose hive/* endpoints
+ * without a generated Typert build step.
+ */
+function supervisionInfoOf(service) {
+  if (typeof service?.supervision?.status === 'function') return service.supervision.status()
+  return { status: BOARD_SUPERVISION_UNAVAILABLE, label: '未接入', reason: 'no-production-service', detail: '生产监督服务未接入' }
+}
+export class HiveRemoteService extends TypertRemoteService {
+  static inject = ['workspaceRegistry']
+
+  constructor(ctx, { store, workspaceRegistry, intakeStore = null, executionStore = null, capacityService = null, onboardingStore = null, modelSettings = null, supervisionConfig = null, reminders = null, supervisionEntries = null, supervision = null, inboxReads = null, decisions = null, candidateStore = null, mainSettleStore = null, executionPrStore = null, reviewStore = null, mergeStore = null, memoryDiagnosticsSource = null }) {
+    super(ctx, SERVICE_KEY, { namespace: HIVE_REMOTE_NAMESPACE })
+    this.ctx = ctx
+    this.store = store
+    this.registry = workspaceRegistry
+    this.intakeStore = intakeStore
+    this.executionStore = executionStore
+    this.capacityService = capacityService
+    this.onboardingStore = onboardingStore
+    this.modelSettings = modelSettings
+    this.reminders = reminders
+    this.decisions = decisions
+    this.candidateStore = candidateStore
+    this.mainSettleStore = mainSettleStore
+    this.executionPrStore = executionPrStore
+    this.reviewStore = reviewStore
+    this.mergeStore = mergeStore
+    this.supervisionConfig = supervisionConfig
+    this.supervisionEntries = supervisionEntries
+    this.supervision = supervision
+    this.inboxReads = inboxReads
+    this.memoryDiagnosticsSource = memoryDiagnosticsSource
+    hiveServiceInstance = this
+  }
+
+  /** Read persisted spaces plus registered native workspaces and their binding status. Never runs Git or gh. */
+  snapshot() {
+    try {
+      const spaces = this.store.listSpaces()
+      const bindings = new Map()
+      for (const space of spaces) {
+        for (const repo of allSpaceRepos(space)) {
+          bindings.set(repo.workspaceId, {
+            spaceId: space.id,
+            spaceName: space.name,
+            displayName: repo.displayName ?? repo.repoName,
+            repositoryKey: repositoryKey(repo),
+            role: space.homeRepoMode ? (repo.workspaceId === space.homeRepo?.workspaceId ? 'coordination' : 'business') : 'single',
+          })
+        }
+      }
+      const workspaces = this.registry.list().map(workspace => ({
+        id: workspace.id,
+        title: workspace.title,
+        path: workspace.path,
+        binding: bindings.get(workspace.id) ?? null,
+      }))
+      return { spaces, workspaces, options: { icons: [...SPACE_ICONS], colors: [...SPACE_COLORS] } }
+    } catch (error) { throw toRemoteError(error) }
+  }
+
+  /**
+   * Read-only task board (T42a). Derives everything from connected evidence —
+   * intake takeovers, execution seat records, the shared ready queue and the live
+   * capacity entry. No board persistence, no GitHub calls, no model calls; when a
+   * evidence source is absent the corresponding field reports unknown.
+   */
+  board() {
+    try {
+      const allIntakes = typeof this.intakeStore?.listTakeovers === 'function' ? this.intakeStore.listTakeovers() : []
+      const allExecutions = typeof this.executionStore?.list === 'function' ? this.executionStore.list() : []
+      // Archived/removed spaces leave the default board (rows, queue, metrics),
+      // but their on-disk records and their really-held global seats stay: a
+      // hidden space is never treated as released capacity.
+      const visibleSpaces = visibleSpacesOf(this)
+      const visibleSpaceIds = visibleSpaces === null ? null : new Set(visibleSpaces.map(space => space.id))
+      const intakes = visibleSpaceIds === null ? allIntakes : allIntakes.filter(record => visibleSpaceIds.has(record.spaceId))
+      const executions = visibleSpaceIds === null ? allExecutions : allExecutions.filter(record => visibleSpaceIds.has(record.spaceId))
+      let capacitySnapshot = null
+      try { capacitySnapshot = typeof this.capacityService?.backfill?.snapshot === 'function' ? this.capacityService.backfill.snapshot() : null } catch { capacitySnapshot = null }
+      // Native running state and registered model: presence in agents.list() only
+      // proves registration this run, so the board also reads each agent's live
+      // status (idle agents are not active members) and its resolved model route.
+      let sessionStates = null
+      try {
+        const agents = typeof this.ctx?.get === 'function' ? this.ctx.get('agents') : this.ctx?.agents
+        if (agents && typeof agents.get === 'function' && typeof agents.list === 'function') {
+          sessionStates = new Map()
+          const seen = new Set()
+          for (const record of executions) {
+            for (const entry of [...(record.sessions ?? []), ...(record.sessionId ? [{ sessionId: record.sessionId }] : [])]) {
+              if (typeof entry?.sessionId !== 'string' || seen.has(entry.sessionId)) continue
+              seen.add(entry.sessionId)
+              const agent = agents.get(entry.sessionId)
+              if (!agent) continue
+              let model = null
+              try { model = agent.model?.current?.()?.model ?? null } catch { model = null }
+              sessionStates.set(entry.sessionId, { status: agent.status ?? null, model })
+            }
+          }
+        }
+      } catch { sessionStates = null }
+      const snapshot = buildBoardSnapshot({
+        spaces: visibleSpaces ?? (typeof this.store?.listSpaces === 'function' ? this.store.listSpaces() : []),
+        intakes,
+        executions,
+        capacitySnapshot,
+        sessionStates,
+        supervisionStatus: supervisionInfoOf(this),
+        seatExecutions: allExecutions,
+      })
+      // T43b: a claimed manager session only stays a hand-off target while it is
+      // still a member of the space's bound native workspace (#19/#49 registry).
+      // A vanished or detached session fails closed to "no trusted target": the
+      // board never offers a jump that would write nowhere.
+      try {
+        const workspaces = this.registry.list()
+        const managers = new Map(this.store.listSpaces().map(space => [space.id, resolveSpaceManager(space, intakes, workspaces).sessionId]))
+        for (const row of snapshot.rows) {
+          if (!row.manager) continue
+          if (managers.get(row.spaceId) !== row.manager.sessionId) {
+            row.manager = null
+            row.managerUnavailable = true
+          }
+        }
+      } catch {
+        for (const row of snapshot.rows) { row.manager = null; row.managerUnavailable = true }
+      }
+      return snapshot
+    } catch (error) { throw toRemoteError(error) }
+  }
+
+  /**
+   * Read-only T43b hand-off resolution for an UNCLAIMED issue reference. Never
+   * takes over, never creates an issue/intake/session, never calls a model: it
+   * only validates space + full reference + bound repository, then reuses the
+   * space's already-claimed manager main session (verified against the native
+   * workspace registry) so the Web client can append an unsent draft there.
+   */
+  handoff(spaceId, reference) {
+    try {
+      const spaceIdText = String(spaceId ?? '').trim()
+      const space = this.store.getSpace(spaceIdText)
+      if (!space) { const error = new Error(`空间不存在或未选择：${spaceIdText || '(空)'}`); error.code = 'space-not-found'; throw error }
+      const ref = parseIssueReference(reference)
+      const repo = allSpaceRepos(space).find(item => repositoryKey(item) === ref.repoKey)
+      if (!repo) { const error = new Error(`目标仓 ${ref.repoKey} 未绑定到空间「${space.name}」；跨空间仓库不能转交。`); error.code = 'repo-not-bound'; throw error }
+      const intakes = typeof this.intakeStore?.listTakeovers === 'function' ? this.intakeStore.listTakeovers() : []
+      const manager = resolveSpaceManager(space, intakes, this.registry.list())
+      if (manager.claimCount === 0) {
+        const error = new Error(`空间「${space.name}」尚无已接管记录，无法确认总管会话。`); error.code = 'no-trusted-manager'; throw error
+      }
+      if (manager.claimCount > 1) {
+        const error = new Error(`空间「${space.name}」无法确认唯一的总管会话。`); error.code = 'no-trusted-manager'; throw error
+      }
+      if (!manager.sessionId) {
+        const error = new Error(`空间「${space.name}」已登记的总管会话已不在绑定工作区成员中。`); error.code = 'manager-unavailable'; throw error
+      }
+      return { ok: true, spaceId: space.id, spaceName: space.name, repoKey: ref.repoKey, number: ref.number, url: ref.url, managerSessionId: manager.sessionId }
+    } catch (error) { throw toRemoteError(error) }
+  }
+
+  /**
+   * Read-only inbox (T45). Derives the shared event stream from the same durable
+   * evidence as the board and the detail (saved managed-task events + native
+   * receipts); the five filters read this one array, default order is reverse
+   * chronological, and major/action events carry 原预期/变化/行动/证据 plus their
+   * proactive-reminder delivery state. Never persists, never calls GitHub or a model.
+   */
+  inbox() {
+    try {
+      const spaces = visibleSpacesOf(this)
+      const intakes = typeof this.intakeStore?.listTakeovers === 'function' ? this.intakeStore.listTakeovers() : []
+      const mainSummaries = typeof this.mainSettleStore?.getSummary === 'function'
+        ? intakes.filter(item => item && !item.parentKey).map(item => {
+            try { return this.mainSettleStore.getSummary({ spaceId: item.spaceId, mainKey: item.repoKey, mainNumber: item.number }) } catch { return undefined }
+          }).filter(Boolean)
+        : []
+      const delivery = buildDeliveryInbox({
+        spaces: spaces ?? [],
+        intakes,
+        candidates: typeof this.candidateStore?.list === 'function' ? this.candidateStore.list() : [],
+        deliveries: typeof this.mainSettleStore?.list === 'function' ? this.mainSettleStore.list() : [],
+        mainSummaries,
+      })
+      return { ...buildInboxView(this, intakes, spaces), delivery, supervision: supervisionInfoOf(this) }
+    } catch (error) { throw toRemoteError(error) }
+  }
+
+  /**
+   * Record that a reader SAW one issue timeline at its current material
+   * revision (T46a / Q78). This is a read receipt only: it never approves,
+   * authorizes or settles anything, and it never touches the event history
+   * (so reading cannot renew its retention). A later material change gets a
+   * different revision and therefore becomes unread again.
+   *
+   * Compatibility (#62): the per-item inboxMarkRead below only bookmarks one
+   * event for the decision UI; this versioned receipt stays the source of
+   * truth for material unread/re-alert. Neither entry point approves anything.
+   */
+  markInboxRead(repoKey, number, revision, eventIds) {
+    try {
+      const key = typeof repoKey === 'string' ? repoKey.trim() : ''
+      const issueNumber = Number(number)
+      if (key === '' || !Number.isSafeInteger(issueNumber) || issueNumber <= 0) throw new Error('请提供完整仓库键 repoKey 与正整数工单编号。')
+      if (typeof revision !== 'string') throw new Error('请提供你实际看到的物料版本 revision。')
+      if (!Array.isArray(eventIds) || eventIds.length === 0 || eventIds.some(id => typeof id !== 'string' || id === '')) throw new Error('请提供你实际看到的事件 id 列表 eventIds。')
+      if (new Set(eventIds).size !== eventIds.length) throw new Error('已读回执的事件 id 不得重复。')
+      if (!this.inboxReads || typeof this.inboxReads.markRead !== 'function') throw new Error('收件箱已读回执存储不可用。')
+      const issueKey = key + '#' + issueNumber
+      const current = this.inbox()
+      const timeline = (current.timelines ?? []).find(item => item.issueKey === issueKey)
+      if (!timeline) throw new Error('工单 ' + issueKey + ' 没有可标记的收件箱时间线。')
+      const known = new Set(timeline.entries.map(entry => entry.id))
+      const unknown = eventIds.filter(id => !known.has(id))
+      if (unknown.length > 0) throw new Error('已读回执包含当前时间线不存在的事件（' + unknown.join(', ') + '），已拒绝；请刷新后再读。')
+      // 服务端只用提交的事件重算版本：版本必须与事件自洽，不能凭客户端文案声明。
+      const seenIds = new Set(eventIds)
+      const seenMaterial = summarizeMaterial(timeline.entries.filter(entry => seenIds.has(entry.id)))
+      if (seenMaterial.revision !== revision) throw new Error('已读回执的版本与提交的事件不一致，已拒绝；请刷新后再读。')
+      // 旧页面可能停在新材料到达之前：只记录它真正看过的版本，新材料保持未读。
+      const stale = revision !== (timeline.material?.revision ?? '')
+      const prior = this.inboxReads.get(issueKey)
+      const readIds = new Set([...(prior?.eventIds ?? []).filter(id => known.has(id)), ...eventIds])
+      const readMaterial = summarizeMaterial(timeline.entries.filter(entry => readIds.has(entry.id)))
+      const receipt = this.inboxReads.markRead({ issueKey, revision: readMaterial.revision, eventIds: [...readIds], material: readMaterial })
+      const next = this.inbox()
+      return {
+        receipt,
+        timeline: (next.timelines ?? []).find(item => item.issueKey === issueKey) ?? null,
+        stale,
+        // 读取只是读取：这里没有任何业务批准。
+        approvalGranted: false,
+      }
+    } catch (error) { throw toRemoteError(error) }
+  }
+
+  /**
+   * Record one business decision (agree/reject/choose/supplement) for exactly one
+   * inbox item, identified by its stable event id. The item must currently exist
+   * in this inbox, so a decision can never leak to another issue, space or event.
+   * This never grants DSH permissions, never changes capacity and never executes
+   * the chosen action; later stages read the recorded decision.
+   */
+  inboxDecide(eventId, input) {
+    try {
+      if (!this.decisions) throw new Error('决策记录服务未启用。')
+      const snapshot = buildInboxView(this)
+      // 同一可信事件 id 先查当前历史事件，再查仍未决的当前待办行（过期历史不
+      // 再可达，两处呈现共享同一决定/已读）。id 内含完整仓库键，跨仓不串。
+      const event = snapshot.events.find(item => item.id === eventId)
+        ?? (snapshot.pending ?? []).find(item => item.id === eventId)
+        ?? null
+      if (!event) throw new Error('收件箱中没有该事项（可能已过期或不属于当前空间）。')
+      if (!event.decisionEligible) throw new Error('该事项不提供收件箱业务决定；请打开来源会话或工单处理。')
+      const payload = input !== null && typeof input === 'object' ? input : {}
+      return this.decisions.decide(event, payload)
+    } catch (error) { throw toRemoteError(error) }
+  }
+
+  /**
+   * Mark one inbox item read. Read is display bookkeeping only: it never
+   * approves, rejects, resumes or changes requirements, and no timeout turns it
+   * into a decision later (Q79).
+   */
+  inboxMarkRead(eventId) {
+    try {
+      if (!this.decisions) throw new Error('决策记录服务未启用。')
+      const snapshot = buildInboxView(this)
+      const event = snapshot.events.find(item => item.id === eventId)
+        ?? (snapshot.pending ?? []).find(item => item.id === eventId)
+        ?? null
+      if (!event) throw new Error('收件箱中没有该事项（可能已过期或不属于当前空间）。')
+      return this.decisions.markRead(event)
+    } catch (error) { throw toRemoteError(error) }
+  }
+
+  /**
+   * Read-only task detail (T43a). Derives one managed issue's detail from the same
+   * durable evidence as the board: intake record (requirement excerpt, saved plan,
+   * activity flow), execution record (branch, worktree, session lineage) and the
+   * live native agent registry. PR/tests/review stay 未接入 in this version. The
+   * full repoKey#number identity keeps same-number issues across repositories apart.
+   * Never persists, never calls GitHub or a model.
+   */
+  async taskDetail(repoKey, number, signal) {
+    try {
+      const key = typeof repoKey === 'string' ? repoKey.trim() : ''
+      const issueNumber = Number(number)
+      if (key === '' || !Number.isSafeInteger(issueNumber) || issueNumber <= 0) {
+        throw new Error('请提供完整仓库键 repoKey 与正整数工单编号。')
+      }
+      const intakes = typeof this.intakeStore?.listTakeovers === 'function' ? this.intakeStore.listTakeovers() : []
+      const record = intakes.find(item => item.repoKey === key && item.number === issueNumber)
+      if (!record) throw new Error(`工单 ${key}#${issueNumber} 尚未被 Hive 接管，没有可呈现的详情。`)
+      const executions = typeof this.executionStore?.list === 'function' ? this.executionStore.list() : []
+      const issueKey = `${key}#${issueNumber}`
+      const execution = executions.find(item => item.issueKey === issueKey) ?? null
+      // Native members under the CURRENT execution session only: the verified
+      // sessionController.list parentSessionId ownership. Failures and absent
+      // controllers degrade to no children, never to invented members.
+      const nativeChildren = []
+      if (execution && typeof execution.sessionId === 'string') {
+        try {
+          const sessionController = typeof this.ctx?.get === 'function' ? this.ctx.get('sessionController') : this.ctx?.sessionController
+          if (sessionController && typeof sessionController.list === 'function') {
+            const listed = await sessionController.list({}, signal ?? AbortSignal.timeout(10_000))
+            for (const row of (Array.isArray(listed?.items) ? listed.items : [])) {
+              if (row?.parentSessionId !== execution.sessionId || typeof row?.sessionId !== 'string') continue
+              nativeChildren.push({ sessionId: row.sessionId, running: row.running ?? null, origin: row.origin ?? null })
+            }
+          }
+        } catch { /* native list unavailable: no children claimed */ }
+      }
+      // Resolve live native state for every session the detail can point at:
+      // manager main session, execution lineage, native children, parent and
+      // child main sessions.
+      const sessionIds = [record.mainSessionId, record.takeover?.sessionId]
+      if (execution) {
+        sessionIds.push(execution.sessionId)
+        for (const entry of execution.sessions ?? []) sessionIds.push(entry?.sessionId)
+      }
+      for (const child of nativeChildren) sessionIds.push(child.sessionId)
+      for (const other of intakes) {
+        if (other.parentKey !== issueKey && `${other.repoKey}#${other.number}` !== (record.parentKey ?? '')) continue
+        sessionIds.push(other.mainSessionId, other.takeover?.sessionId)
+      }
+      const sessionStates = liveSessionStates(this.ctx, sessionIds)
+      const { queueByKey } = boardQueueOf(intakes, executions)
+      const queueEntry = queueByKey.get(issueKey) ?? null
+      return buildTaskDetail({
+        spaces: this.store.listSpaces(),
+        record,
+        intakes,
+        executions,
+        sessionStates,
+        nativeChildren,
+        queueEntry,
+        executionPrs: typeof this.executionPrStore?.list === 'function' ? this.executionPrStore.list() : [],
+        reviews: typeof this.reviewStore?.list === 'function' ? this.reviewStore.list() : [],
+        integrationMerges: typeof this.mergeStore?.list === 'function' ? this.mergeStore.list() : [],
+        finalCandidates: typeof this.candidateStore?.list === 'function' ? this.candidateStore.list() : [],
+        mainDeliveries: typeof this.mainSettleStore?.list === 'function' ? this.mainSettleStore.list() : [],
+      })
+    } catch (error) { throw toRemoteError(error) }
+  }
+
+  nativeServices() {
+    const get = name => (typeof this.ctx?.get === 'function' ? this.ctx.get(name) : this.ctx?.[name])
+    return { sessionController: get('sessionController'), agents: get('agents'), subagents: get('subagents'), jobs: get('jobs') }
+  }
+
+  /**
+   * T43c native stop from the task board: cancels the managed session's active
+   * turn and syncs once, so the effect — manual gate latch, queued-instruction
+   * withdrawal, evidence-based seat release — is identical to the native stop
+   * inside the session. Refuses issues without a managed execution record.
+   */
+  async stopIssue(repoKey, number, signal) {
+    try {
+      signal?.throwIfAborted()
+      return await stopManagedIssue({ executionStore: this.executionStore, intakeStore: this.intakeStore, ...this.nativeServices(), repoKey, number, signal })
+    } catch (error) { throw toRemoteError(error) }
+  }
+
+  /**
+   * T43c explicit continue from the task board: delivers exactly one genuine
+   * native user message 「继续」 to the managed session; a duplicate click while
+   * one is queued or running is a no-op. The lift is folded by the standard
+   * manual-gate sync and re-arms exactly one verified resume round.
+   */
+  async continueIssue(repoKey, number, signal) {
+    try {
+      signal?.throwIfAborted()
+      return await continueManagedIssue({
+        executionStore: this.executionStore,
+        intakeStore: this.intakeStore,
+        ...this.nativeServices(),
+        repoKey, number, signal,
+        afterSettled: async () => {
+          try { await this.capacityService?.syncIssue?.(String(repoKey), Number(number)) } catch { /* the settle listener or a later sync owns the lift */ }
+        },
+      })
+    } catch (error) { throw toRemoteError(error) }
+  }
+
+  /**
+   * Adjust the manual priority of one taken-over issue (T44a). The full repository key
+   * plus number is the unique identity, so same-number issues in other repositories are
+   * never affected. The change is persisted into the shared intake ledger and only
+   * influences ordering through the existing deterministic criteria; it never grants
+   * start authorization, creates sessions or starts tasks, and a dependency-blocked
+   * task stays out of the queue regardless of priority.
+   */
+  async adjustTaskPriority(repoKey, number, priority) {
+    try {
+      const key = typeof repoKey === 'string' ? repoKey.trim() : ''
+      const issueNumber = Number(number)
+      if (key === '' || !Number.isSafeInteger(issueNumber) || issueNumber <= 0) {
+        throw new Error('请提供完整仓库键 repoKey 与正整数工单编号。')
+      }
+      if (typeof this.intakeStore?.setManualPriority !== 'function') throw new Error('接管台账不可用，无法调整人工优先级。')
+      const result = this.intakeStore.setManualPriority({ repoKey: key, number: issueNumber, priority, sessionId: null, model: null })
+      return { record: result.record, previousPriority: result.previous, manualPriority: result.manualPriority }
+    } catch (error) { throw toRemoteError(error) }
+  }
+
+  /** Read-only Git remote, account and branch inspection for one registered workspace. */
+  async inspectWorkspace(workspaceId, signal) {
+    try {
+      signal?.throwIfAborted()
+      const workspace = resolveRegisteredWorkspace(this.registry, workspaceId)
+      const [gitFacts, branches] = await Promise.all([
+        inspectRepository(workspace.path),
+        listWorkspaceBranches(workspace.path),
+      ])
+      signal?.throwIfAborted()
+      if (gitFacts.gitRoot !== fs.realpathSync(workspace.path)) {
+        throw new Error(`工作区必须位于 Git 仓库根目录：${gitFacts.gitRoot}`)
+      }
+      return { ...gitFacts, branches }
+    } catch (error) { throw toRemoteError(error) }
+  }
+
+  /** List existing local and remote-tracking branches of one registered workspace. Runs git only, never gh. */
+  async branches(workspaceId) {
+    try {
+      const workspace = resolveRegisteredWorkspace(this.registry, workspaceId)
+      return { branches: await listWorkspaceBranches(workspace.path) }
+    } catch (error) { throw toRemoteError(error) }
+  }
+
+  async createSpace(name, homeRepoMode, icon, color) {
+    try {
+      return { space: this.store.createSpace({ name, homeRepoMode: homeRepoMode ?? false, icon, color }) }
+    } catch (error) { throw toRemoteError(error) }
+  }
+
+  async updateSpace(spaceId, name, icon, color) {
+    try {
+      return { space: this.store.updateSpace({ spaceId, name, icon, color }) }
+    } catch (error) { throw toRemoteError(error) }
+  }
+
+  async enableHomeRepo(spaceId, workspaceId, devBranch, signal) {
+    try {
+      const spaceIdText = String(spaceId ?? '').trim()
+      const space = this.store.getSpace(spaceIdText)
+      if (!space) throw new Error(`空间不存在：${spaceIdText}`)
+      if (space.repo && !workspaceId) return { space: this.store.enableHomeRepo({ spaceId: spaceIdText }) }
+      const workspace = resolveRegisteredWorkspace(this.registry, workspaceId)
+      this.store.assertHomeRepoBindable({ spaceId: spaceIdText, workspace })
+      const repoFacts = await inspectWorkspaceForBinding(workspace, devBranch, signal)
+      return { space: this.store.enableHomeRepo({ spaceId: spaceIdText, workspace, repoFacts }) }
+    } catch (error) { throw toRemoteError(error) }
+  }
+
+  async bindWorkspace(spaceId, workspaceId, devBranch, displayName, signal) {
+    try {
+      const workspace = resolveRegisteredWorkspace(this.registry, workspaceId)
+      const spaceIdText = String(spaceId ?? '').trim()
+      this.store.assertBindable({ spaceId: spaceIdText, workspace })
+      const repoFacts = await inspectWorkspaceForBinding(workspace, devBranch, signal)
+      // The display name is validated inside the same store commit: an invalid name
+      // leaves the space unbound instead of failing after a persisted binding.
+      const space = this.store.bindWorkspace({
+        spaceId: spaceIdText,
+        workspace,
+        repoFacts,
+        ...(displayName === undefined || displayName === null ? {} : { displayName: String(displayName) }),
+      })
+      return { space, repository: allSpaceRepos(space).find(repo => repo.workspaceId === workspace.id) ?? null }
+    } catch (error) { throw toRemoteError(error) }
+  }
+
+  /** Update display name and/or development branch without re-authenticating or changing owner/remote/workspace. */
+  async updateRepository(spaceId, workspaceId, displayName, devBranch, signal) {
+    try {
+      const spaceIdText = String(spaceId ?? '').trim()
+      const space = this.store.getSpace(spaceIdText)
+      if (!space) throw new Error(`空间不存在：${spaceIdText}`)
+      const current = allSpaceRepos(space).find(repo => repo.workspaceId === workspaceId)
+      if (!current) throw new Error(`空间「${space.name}」未绑定工作区 ${workspaceId}。`)
+      let branchFacts
+      if (typeof devBranch === 'string' && devBranch.trim() !== '' && devBranch.trim() !== current.devBranch?.name) {
+        signal?.throwIfAborted()
+        branchFacts = await validateDevBranch(current.workspacePath, devBranch.trim())
+      }
+      return this.store.updateRepository({
+        spaceId: spaceIdText,
+        workspaceId,
+        ...(displayName === undefined || displayName === null ? {} : { displayName }),
+        ...(branchFacts ? { devBranch: branchFacts } : {}),
+      })
+    } catch (error) { throw toRemoteError(error) }
+  }
+  /**
+   * First-run wizard state (T53a). Read-only composition over existing stores:
+   * spaces, effective role models and supervision availability. Never runs Git
+   * or gh, never scans directories and never starts sessions or takeovers.
+   */
+  async onboarding() {
+    try {
+      const state = this.onboardingStore?.get ? this.onboardingStore.get() : { version: 1, status: 'pending', completedAt: null, skippedAt: null }
+      let models = null
+      let catalog = null
+      if (this.modelSettings) {
+        // Catalog absence only means role defaults cannot be displayed; stored
+        // global/repository values still show. Read-only, like hive_list_models.
+        const llm = typeof this.ctx?.get === 'function' ? this.ctx.get('llm') : this.ctx?.llm
+        try { catalog = await readModelCatalog(llm) } catch { catalog = null }
+        models = this.modelSettings.describe({ catalog: catalog ?? [] })
+      }
+      return {
+        state,
+        models,
+        catalog,
+        supervision: supervisionInfoOf(this),
+        spaces: this.store.listSpaces(),
+      }
+    } catch (error) { throw toRemoteError(error) }
+  }
+
+  /**
+   * Read-only capability degradation diagnostics for Settings (T53b). Inspects live
+   * GitHub read-only auth per bound repo, workspace registration/path presence,
+   * execution model catalog membership, external skills service and a bounded
+   * supervision model probe. Memory diagnostics read ONLY cached attempt facts
+   * (adapter lastStatus, consult memoryOverview/ledger records) and local .openviking
+   * config: never call statusForSpace/recall (account provisioning or search probes)
+   * and never call a model for memory. Never mutates stores or blocks unrelated actions.
+   */
+  async capabilities() {
+    try {
+      const spaces = this.store.listSpaces()
+      const registeredWorkspaces = this.registry.list()
+      const llm = typeof this.ctx?.get === 'function' ? this.ctx.get('llm') : this.ctx?.llm
+      const skillsService = typeof this.ctx?.get === 'function' ? this.ctx.get('skills') : this.ctx?.skills
+      let skillCount = null
+      if (skillsService && typeof skillsService.list === 'function') {
+        try { const skills = await skillsService.list({ signal: AbortSignal.timeout(5000) }); skillCount = Array.isArray(skills) ? skills.length : null } catch { skillCount = null }
+      }
+      let catalog = null
+      try { catalog = await readModelCatalog(llm) } catch { catalog = null }
+      const boundRepos = spaces.flatMap(space => allSpaceRepos(space).map(repo => ({ space, repo })))
+      const githubEntries = await Promise.all(boundRepos.map(async ({ space, repo }) => {
+        const base = { spaceId: space.id, spaceName: space.name, repoKey: repositoryKey(repo), workspaceId: repo.workspaceId }
+        if (!fs.existsSync(repo.workspacePath)) return { ...base, status: 'unknown', detail: `工作区目录不存在（${repo.workspacePath}），未执行只读认证检查` }
+        try {
+          const facts = await inspectRepository(repo.workspacePath)
+          const account = facts.account ?? {}
+          return { ...base, status: account.status === 'verified' ? 'ok' : 'unavailable', login: account.login ?? null, detail: account.reason ?? `账号状态：${account.status ?? '未知'}` }
+        } catch (error) {
+          return { ...base, status: 'unavailable', login: null, detail: String(error?.message ?? error) }
+        }
+      }))
+      const workspaceEntries = boundRepos.map(({ space, repo }) => {
+        const ws = registeredWorkspaces.find(item => item.id === repo.workspaceId)
+        const pathExists = fs.existsSync(repo.workspacePath)
+        const gitMarker = pathExists && fs.existsSync(path.join(repo.workspacePath, '.git'))
+        const ok = Boolean(ws) && pathExists && gitMarker
+        const problems = [!ws ? '未在原生工作区注册表找到该 workspaceId' : null, !pathExists ? '绑定目录不存在' : (!gitMarker ? '目录缺少 .git 标记' : null)].filter(Boolean)
+        return {
+          spaceId: space.id, spaceName: space.name, repoKey: repositoryKey(repo), workspaceId: repo.workspaceId,
+          status: ok ? 'ok' : 'unavailable', registered: Boolean(ws), pathExists,
+          detail: ok ? `工作区已登记且目录可用（${repo.workspacePath}）` : problems.join('；'),
+        }
+      })
+      const modelEntries = boundRepos.map(({ space, repo }) => {
+        const resolved = this.modelSettings?.resolveRole
+          ? this.modelSettings.resolveRole({ role: 'execution', spaceId: space.id, repoKey: repositoryKey(repo), catalog: catalog ?? [] })
+          : { selection: null, source: 'unavailable' }
+        const sel = resolved.selection
+        const base = { spaceId: space.id, spaceName: space.name, repoKey: repositoryKey(repo) }
+        if (catalog === null) return { ...base, status: 'unknown', selection: sel, detail: '无法读取宿主模型目录，未核对执行模型。' }
+        if (catalog.length === 0) return { ...base, status: 'unavailable', selection: sel, detail: '宿主模型目录为空。' }
+        if (!sel) return { ...base, status: 'unknown', selection: null, detail: '执行角色跟随宿主默认模型，未核对该默认模型。' }
+        const found = catalog.some(item => item.provider === sel.provider && item.id === sel.model)
+        return {
+          ...base, status: found ? 'ok' : 'unavailable', selection: sel,
+          detail: found ? `${sel.provider}/${sel.model} 在宿主可用模型目录中（来源 ${resolved.source}）` : `模型 ${sel.provider}/${sel.model} 不在当前宿主可用目录中（来源 ${resolved.source}）`,
+        }
+      })
+      let supervision
+      if (this.supervisionConfig?.enabled === false) {
+        supervision = { state: 'disabled', detail: '监督开关已显式关闭（enabled=false）' }
+      } else if (this.supervisionConfig?.provider && this.supervisionConfig?.model) {
+        const { provider, model, timeoutMs } = this.supervisionConfig
+        const probe = await checkSupervisionModel(llm, { provider, model, timeoutMs })
+        supervision = probe.ok
+          ? { state: 'ok', detail: `监督模型 ${provider}/${model} 实时流式探测成功（返回示例：${probe.sample}）` }
+          : { state: 'unavailable', detail: `监督模型 ${provider}/${model} 探测失败：${probe.error}` }
+      } else {
+        supervision = { state: 'unavailable', detail: '未配置监督模型 provider/model（监督未接入或尚未配置）' }
+      }
+      const memory = collectMemoryCapabilityInputs(this.memoryDiagnosticsSource ?? null, this.ctx, spaces)
+      return buildCapabilityDiagnostics({
+        checkedAt: new Date().toISOString(),
+        externalSkills: { available: Boolean(skillsService), skillCount },
+        githubAuth: githubEntries,
+        executionModel: modelEntries,
+        workspace: workspaceEntries,
+        supervision,
+        memory,
+      })
+    } catch (error) { throw toRemoteError(error) }
+  }
+
+  /** Mark the first-run wizard completed; the board becomes the default landing tab. */
+  completeOnboarding() {
+    try {
+      if (!this.onboardingStore?.complete) throw new Error('dsh-ghost-hive: onboarding store unavailable')
+      return { state: this.onboardingStore.complete() }
+    } catch (error) { throw toRemoteError(error) }
+  }
+
+  /** Skip the wizard; the board opens immediately and the wizard stays resumable. */
+  skipOnboarding() {
+    try {
+      if (!this.onboardingStore?.skip) throw new Error('dsh-ghost-hive: onboarding store unavailable')
+      return { state: this.onboardingStore.skip() }
+    } catch (error) { throw toRemoteError(error) }
+  }
+  /**
+   * Capacity controls (T44b / #58), driven from the kanban settings page. The
+   * persistent default survives restarts; the temporary override and the pause
+   * flag are per-run controls. Pause only stops NEW dispatch/backfill — held
+   * seats keep running — and resume backfills strictly below the cap.
+   */
+  capacity() {
+    try {
+      if (!this.capacityService || typeof this.capacityService.settings !== 'function') throw new Error('容量控制入口未接入。')
+      return { settings: this.capacityService.settings() }
+    } catch (error) { throw toRemoteError(error) }
+  }
+
+  async setCapacityDefault(value, signal) {
+    try {
+      signal?.throwIfAborted()
+      if (!this.capacityService || typeof this.capacityService.setDefaultCapacity !== 'function') throw new Error('容量控制入口未接入。')
+      return { settings: await this.capacityService.setDefaultCapacity(value) }
+    } catch (error) { throw toRemoteError(error) }
+  }
+
+  async setCapacityOverride(value, signal) {
+    try {
+      signal?.throwIfAborted()
+      if (!this.capacityService || typeof this.capacityService.setOverrideCapacity !== 'function') throw new Error('容量控制入口未接入。')
+      return { settings: await this.capacityService.setOverrideCapacity(value ?? null) }
+    } catch (error) { throw toRemoteError(error) }
+  }
+
+  async setCapacityPaused(paused, signal) {
+    try {
+      signal?.throwIfAborted()
+      if (!this.capacityService || typeof this.capacityService.pause !== 'function') throw new Error('容量控制入口未接入。')
+      const settings = paused === true ? this.capacityService.pause() : await this.capacityService.resume()
+      return { settings }
+    } catch (error) { throw toRemoteError(error) }
+  }
+}
+
+function collectMemoryCapabilityInputs(source, ctx, spaces) {
+  const adapter = source?.adapter ?? null
+  const adapterConfigured = adapter ? adapter.configured === true : false
+  let lastStatus = {}
+  try { lastStatus = (adapter ? adapter.lastStatus : {}) ?? {} } catch { lastStatus = {} }
+  let overview = { spaces: {}, ledgerMemory: {} }
+  try { if (typeof source?.overview === 'function') overview = source.overview() ?? overview } catch { overview = { spaces: {}, ledgerMemory: {} } }
+  let memoryService = null
+  try { memoryService = typeof source?.serviceProvider === 'function' ? source.serviceProvider() : (typeof ctx?.get === 'function' ? ctx.get('openvikingMemory') : null) } catch { memoryService = null }
+  const entries = spaces.map(space => {
+    const repo = space.repo ?? space.homeRepo ?? allSpaceRepos(space)[0] ?? null
+    const workspacePath = repo?.workspacePath ?? path.join(path.sep, '__hive_unbound_space_memory__')
+    const assessment = assessMemoryScope({ workspacePath, memoryService, adapterScope: undefined })
+    return {
+      spaceId: space.id,
+      spaceName: space.name,
+      repoKey: repo ? repositoryKey(repo) : null,
+      workspaceId: repo?.workspaceId ?? null,
+      assessment,
+      lastStatus: lastStatus[space.id] ?? null,
+      inMemory: overview.spaces?.[space.id] ?? null,
+      ledger: overview.ledgerMemory?.[space.id] ?? null,
+    }
+  })
+  return { adapterConfigured, pluginPresent: Boolean(memoryService), spaces: entries }
+}
+
+const REMOTE_EXPORTS = ['snapshot', 'inspectWorkspace', 'branches', 'createSpace', 'updateSpace', 'enableHomeRepo', 'bindWorkspace', 'updateRepository', 'board', 'capacity', 'setCapacityDefault', 'setCapacityOverride', 'setCapacityPaused', 'stopIssue', 'continueIssue', 'taskDetail', 'adjustTaskPriority', 'inbox', 'handoff', 'inboxDecide', 'inboxMarkRead', 'onboarding', 'completeOnboarding', 'skipOnboarding', 'capabilities', 'markInboxRead']
+for (const method of REMOTE_EXPORTS) {
+  Remote({ name: method })(HiveRemoteService.prototype[method], {
+    name: method,
+    private: false,
+    static: false,
+    addInitializer(initializer) { initializer.call(Object.create(HiveRemoteService.prototype)) },
+  })
+}
+
+export function registerHiveRemote(ctx, { store, workspaceRegistry, intakeStore = null, executionStore = null, capacityService = null, onboardingStore = null, modelSettings = null, supervisionConfig = null, reminders = null, supervisionEntries = null, supervision = null, inboxReads = null, decisions = null, candidateStore = null, mainSettleStore = null, executionPrStore = null, reviewStore = null, mergeStore = null, memoryDiagnosticsSource = null }) {
+  return new HiveRemoteService(ctx, { store, workspaceRegistry, intakeStore, executionStore, capacityService, onboardingStore, modelSettings, supervisionConfig, reminders, supervisionEntries, supervision, inboxReads, decisions, candidateStore, mainSettleStore, executionPrStore, reviewStore, mergeStore, memoryDiagnosticsSource })
+}

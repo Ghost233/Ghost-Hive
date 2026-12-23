@@ -1,0 +1,22 @@
+{
+  "name": "@local/hive-review-probe",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Isolated Ghost Hive T30 probe: drives a real DSH Host review session, lineage check, fix delivery and re-review.",
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "engines": {
+    "dsh": "^0.3.0-rc.4"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/dsh-tools": "0.3.0-rc.4"
+  }
+}

@@ -1,0 +1,315 @@
+// Production supervision loop for Ghost-Hive (T50a).
+//
+// It owns the same persisted ledger as the T49 supervisor, watches managed
+// intake/execution records, and runs a check only when a real trigger or the
+// five-minute fallback has new evidence. Timers exist only while a managed
+// task exists and are cancellable on dispose. A confirmed stall may stop
+// automatic advance while the native session and its seat remain intact.
+import path from 'node:path'
+import { openSupervisorStore, superviseIssue, fallbackTargets, stopAutomaticAdvance, reviewIsActive, analyzeStallConfirmation, noGainRepeats, summarizeSupervisionStatus, FALLBACK_INTERVAL_MS } from './supervisor.js'
+import { noticeMessage } from './reminders.js'
+import { readCurrentTurnUserText } from './github-issue.js'
+
+const DEFAULT_DEBOUNCE_MS = 400
+
+/**
+ * Unified production supervision model configuration (T60c).
+ * Both shapes are accepted: flat supervisor* fields and config.supervision.*.
+ * Conflict priority: an explicitly present flat field (!== undefined) always
+ * wins over its config.supervision counterpart; nested fields fill the rest.
+ */
+export function resolveSupervisionConfig(config = {}) {
+  const nested = config && typeof config.supervision === 'object' && config.supervision !== null ? config.supervision : {}
+  const pick = (flat, nest) => flat !== undefined ? flat : nest
+  const str = value => typeof value === 'string' ? value : ''
+  const timeoutRaw = pick(config?.supervisorTimeoutMs, nested.timeoutMs)
+  const fallbackRaw = pick(config?.supervisorFallbackMs, nested.fallbackIntervalMs)
+  return {
+    enabled: pick(config?.supervisorEnabled, nested.enabled) !== false,
+    provider: str(pick(config?.supervisorProvider, nested.provider)),
+    model: str(pick(config?.supervisorModel, nested.model)),
+    timeoutMs: Number.isSafeInteger(timeoutRaw) && timeoutRaw > 0 ? timeoutRaw : undefined,
+    fallbackIntervalMs: Number.isSafeInteger(fallbackRaw) && fallbackRaw > 0 ? fallbackRaw : undefined,
+  }
+}
+
+export function createSupervisionService({
+  stateDir,
+  intakeStore = null,
+  executionStore = null,
+  worktreeStore = null,
+  reviewStore = null,
+  nativeServices = null,
+  spaces = null,
+  reminders = null,
+  config = {},
+  llm = null,
+  readEvents = null,
+  now = Date.now,
+  timers = { setTimeout, clearTimeout },
+  debounceMs = DEFAULT_DEBOUNCE_MS,
+  logger = null,
+} = {}) {
+  if (typeof stateDir !== 'string' || stateDir === '') throw new Error('dsh-ghost-hive: supervision needs a state directory')
+  const store = openSupervisorStore(path.join(stateDir, 'supervision.json'))
+  const settings = {
+    enabled: config.enabled !== false,
+    provider: typeof config.provider === 'string' ? config.provider : '',
+    model: typeof config.model === 'string' ? config.model : '',
+    timeoutMs: Number.isSafeInteger(config.timeoutMs) && config.timeoutMs > 0 ? config.timeoutMs : undefined,
+    fallbackIntervalMs: Number.isSafeInteger(config.fallbackIntervalMs) && config.fallbackIntervalMs > 0 ? config.fallbackIntervalMs : FALLBACK_INTERVAL_MS,
+  }
+  const selection = () => ({ provider: settings.provider, model: settings.model })
+  // Active global close: settle open offline interruptions once at startup so reminders never alert for a user-closed state.
+  if (settings.enabled === false) store.closeOpenInterruptions()
+  let fallbackTimer = null
+  let debounceTimer = null
+  let chain = Promise.resolve()
+  let disposed = false
+  let lastSummary = null
+
+  const native = () => (typeof nativeServices === 'function' ? nativeServices() : nativeServices) ?? {}
+
+  async function resolveAgent(sessionId) {
+    const services = native()
+    const agents = services.agents
+    if (agents && typeof agents.get === 'function') {
+      const live = agents.get(sessionId)
+      if (live !== undefined && live !== null) return live
+    }
+    const controller = services.sessionController
+    if (controller && typeof controller.resolveAgent === 'function') {
+      const found = await controller.resolveAgent(sessionId)
+      if (found !== null && typeof found === 'object' && 'error' in found) throw found.error
+      if (found?.agent !== undefined) return found.agent
+    }
+    return null
+  }
+
+  // Non-waking native correction: Agent.inject only, never sessionController.prompt.
+  async function deliverStallCorrection(task, message) {
+    const at = new Date(now()).toISOString()
+    const sessionId = task.record?.sessionId ?? task.record?.sessions?.at(-1)?.sessionId ?? null
+    if (!sessionId) return { status: 'unavailable', error: 'no managed execution session', at }
+    try {
+      const agent = await resolveAgent(sessionId)
+      if (!agent || typeof agent.inject !== 'function') return { status: 'unavailable', error: 'managed session has no live agent', sessionId, at }
+      if (typeof agent.status === 'string' && agent.status !== 'idle') return { status: 'pending', error: 'agent is mid-turn; correction deferred', sessionId, at }
+      const { repoKey, number, issueKey } = task.record
+      if (reviewIsActive(reviewStore?.getLatestByIssue?.(repoKey, number)) || executionStore.getByIssue(repoKey, number)?.sessionId !== sessionId) {
+        return { status: 'pending', error: 'correction awaits a current execution session outside independent review', sessionId, at }
+      }
+      store.markCorrectionDelivery(issueKey, { status: 'sending', sessionId, at })
+      agent.inject(noticeMessage([{ type: 'text', text: message }], { kind: 'hive-stall-correction', form: 'notice', summary: '无收益重复纠偏' }))
+      return { status: 'delivered', sessionId, at }
+    } catch (error) {
+      return { status: 'unavailable', error: String(error?.message ?? error).slice(0, 500), sessionId, at }
+    }
+  }
+
+  // The confirmer must be a real native owner/independent session whose CURRENT
+  // user turn explicitly authorizes the stop. Model text and old samples never do.
+  async function verifyStallConfirmer({ issueKey, by, userInstruction, executorSessionId }) {
+    const services = native()
+    const controller = services.sessionController
+    if (!controller || typeof controller.list !== 'function') throw new Error('dsh-ghost-hive: native session list unavailable; confirmer cannot be verified.')
+    const listed = await controller.list({}, AbortSignal.timeout(30_000))
+    const rows = Array.isArray(listed?.items) ? listed.items : []
+    const byId = new Map(rows.map(row => [row.sessionId, row]))
+    if (!byId.has(by)) throw new Error('dsh-ghost-hive: confirmer session ' + by + ' is not in the native session list.')
+    if (by === executorSessionId) throw new Error('dsh-ghost-hive: the executor cannot confirm its own stall.')
+    const lineageOf = start => {
+      const seen = new Set()
+      let cursor = start
+      while (cursor && !seen.has(cursor) && seen.size < 64) {
+        seen.add(cursor)
+        const parent = byId.get(cursor)?.parentSessionId ?? null
+        if (parent !== null && !byId.has(parent)) throw new Error('dsh-ghost-hive: lineage incomplete at ' + parent + '.')
+        cursor = parent
+      }
+      return seen
+    }
+    if (executorSessionId) {
+      if (lineageOf(by).has(executorSessionId)) throw new Error('dsh-ghost-hive: confirmer is in the executor lineage.')
+      if (lineageOf(executorSessionId).has(by)) throw new Error('dsh-ghost-hive: confirmer is an ancestor of the executor.')
+    }
+    const intake = intakeStore.listTakeovers().find(item => item.repoKey + '#' + item.number === issueKey) ?? null
+    if (!intake) throw new Error('dsh-ghost-hive: no managed intake for ' + issueKey + '.')
+    const ownerSessionId = typeof intake.mainSessionId === 'string' && intake.mainSessionId !== '' ? intake.mainSessionId : null
+    const isOwner = ownerSessionId !== null && by === ownerSessionId
+    const registry = services.workspaceRegistry
+    const space = spaces?.getSpace?.(intake.spaceId) ?? null
+    const primary = space ? (space.homeRepoMode ? space.homeRepo : space.repo) : null
+    const workspace = primary?.workspaceId ? registry?.list?.().find(item => item.id === primary.workspaceId) : null
+    if (!isOwner || !workspace?.sessionIds?.includes(by)) {
+      throw new Error('dsh-ghost-hive: 当前确认者必须是仍绑定在协调工作区的已登记总管。')
+    }
+    const agent = await resolveAgent(by)
+    const currentText = await readCurrentTurnUserText(agent, { requireOpen: true })
+    const instruction = typeof userInstruction === 'string' ? userInstruction.trim() : ''
+    if (instruction === '' || currentText.trim() !== instruction) throw new Error('dsh-ghost-hive: the instruction is not the current real user turn of ' + by + '.')
+    const decision = analyzeStallConfirmation(currentText, issueKey)
+    if (!decision.authorized) throw new Error('dsh-ghost-hive: user instruction is not an explicit stop confirmation (' + decision.reason + ').')
+    return { by, role: 'owner' }
+  }
+
+  const listTasks = () => {
+    const intakes = typeof intakeStore?.listTakeovers === 'function' ? intakeStore.listTakeovers() : []
+    const executions = typeof executionStore?.list === 'function' ? executionStore.list() : []
+    const byKey = new Map(executions.map(record => [String(record.issueKey), record]))
+    return intakes
+      .map(intake => ({ intake, record: byKey.get(intake.repoKey + '#' + intake.number) ?? null }))
+      .filter(task => task.record !== null)
+  }
+
+  function armFallback() {
+    if (disposed || fallbackTimer !== null) return
+    if (listTasks().length === 0) return
+    fallbackTimer = timers.setTimeout(() => {
+      fallbackTimer = null
+      runScan('fallback').finally(armFallback)
+    }, settings.fallbackIntervalMs)
+    fallbackTimer?.unref?.()
+  }
+  function disarmFallback() {
+    if (fallbackTimer === null) return
+    timers.clearTimeout(fallbackTimer)
+    fallbackTimer = null
+  }
+
+  async function performScan(origin, options = {}) {
+    if (disposed) return { origin, managed: 0, due: 0, checked: [], skipped: 'disposed' }
+    const managed = Array.isArray(options.tasks) ? options.tasks : listTasks()
+    if (managed.length === 0) {
+      disarmFallback()
+      return { origin, managed: 0, due: 0, checked: [], skipped: 'no-managed-tasks' }
+    }
+    const entries = new Map(store.list().map(entry => [entry.issueKey, entry]))
+    const tasks = []
+    for (const { record, intake } of managed) {
+      let events = []
+      if (typeof readEvents === 'function' && typeof record.sessionId === 'string' && record.sessionId !== '') {
+        try { events = await readEvents(record.sessionId) } catch { events = [] }
+      }
+      const review = reviewStore?.getLatestByIssue?.(record.repoKey, record.number) ?? null
+      tasks.push({ record, intake, entry: entries.get(record.issueKey) ?? null, events, review })
+    }
+    const nowMs = Number.isSafeInteger(options.now) ? options.now : now()
+    const selected = fallbackTargets({ tasks, now: nowMs, intervalMs: origin === 'fallback' ? settings.fallbackIntervalMs : 0 })
+    const checked = []
+    for (const target of selected.targets) {
+      const task = tasks.find(item => item.record.issueKey === target.issueKey)
+      if (!task) continue
+      const spaceId = task.intake?.spaceId ?? task.record.spaceId
+      const managedIssueKeys = typeof spaceId === 'string' && spaceId !== ''
+        ? managed.filter(item => (item.intake?.spaceId ?? item.record.spaceId) === spaceId).map(item => item.record.issueKey)
+        : []
+      const tests = worktreeStore?.getByIssue?.(task.intake?.repoKey, task.intake?.number)?.initialization
+        ? [{ name: 'worktree-initialization', outcome: worktreeStore.getByIssue(task.intake.repoKey, task.intake.number).initialization.status }]
+        : []
+      const result = await superviseIssue({
+        record: task.record, intake: task.intake, config: settings, store,
+        llm: typeof llm === 'function' ? llm() : llm, supervisionSelection: selection(), events: task.events, tests, managedIssueKeys,
+        review: task.review,
+        now: () => new Date(nowMs).toISOString(),
+      })
+      const item = {
+        issueKey: task.record.issueKey,
+        status: result.status,
+        triggers: result.triggers ?? [],
+        findings: (result.findings ?? []).map(finding => finding.kind),
+        suggestions: (result.suggestions ?? []).map(suggestion => suggestion.kind + ':' + suggestion.status),
+        alerts: (result.alerts ?? []).map(alert => alert.id),
+        interruption: result.interruption?.status ?? null,
+        stall: result.stall ? { stage: result.stall.stage, rounds: result.stall.rounds, reviewActive: result.stall.reviewActive } : null,
+      }
+      // Only a confirmed stall outside an independent review stops automatic
+      // re-send. The running session and turn are never cancelled.
+      if (result.stall?.stopped === true && result.stall.reviewActive !== true && task.record?.id
+        && !reviewIsActive(reviewStore?.getLatestByIssue?.(task.record.repoKey, task.record.number))) {
+        try {
+          const latest = executionStore.getById(task.record.id) ?? task.record
+          if (latest.sessionId !== task.record.sessionId || latest.deliveries.at(-1)?.id !== task.record.deliveries.at(-1)?.id) continue
+          item.autoAdvanceStop = stopAutomaticAdvance({ executionStore, record: latest, at: result.checkedAt ?? new Date(nowMs).toISOString(), by: result.stall.analysis?.by ?? 'independent-analysis' })
+          if (item.autoAdvanceStop?.stopped) store.markAutoAdvanceStopped(task.record.issueKey, { at: result.checkedAt ?? new Date(nowMs).toISOString(), executionId: item.autoAdvanceStop.executionId })
+        } catch (error) { logger?.warn?.('dsh-ghost-hive stall stop: ' + (error?.stack ?? error)) }
+      }
+      const savedCorrection = store.get(task.record.issueKey)?.stall?.correction ?? null
+      const correctionPending = savedCorrection !== null && (savedCorrection.delivery == null || savedCorrection.delivery.status === 'pending')
+      if (result.status !== 'disabled' && correctionPending && result.stall?.reviewActive !== true) {
+        const delivery = await deliverStallCorrection(task, savedCorrection.message)
+        item.correctionDelivery = delivery
+        try { store.markCorrectionDelivery(task.record.issueKey, delivery) } catch (error) { logger?.warn?.('dsh-ghost-hive stall correction: ' + (error?.stack ?? error)) }
+      }
+      checked.push(item)
+    }
+    lastSummary = { origin, at: new Date(nowMs).toISOString(), managed: managed.length, due: selected.due, checked, skipped: selected.skipped }
+    if (checked.length > 0 && reminders !== null && typeof reminders.scan === 'function') {
+      try { await reminders.scan() } catch (error) { logger?.warn?.('dsh-ghost-hive supervision reminder: ' + (error?.stack ?? error)) }
+    }
+    armFallback()
+    return lastSummary
+  }
+
+  function runScan(origin = 'manual', options) {
+    chain = chain.then(() => performScan(origin, options), () => performScan(origin, options))
+    return chain
+  }
+
+  // Coalesce store changes: one debounced event scan, one fallback timer, and
+  // nothing scheduled at all while no managed task exists.
+  function noteChange() {
+    if (disposed) return
+    if (listTasks().length === 0) { disarmFallback(); return }
+    armFallback()
+    if (debounceTimer !== null) return
+    debounceTimer = timers.setTimeout(() => { debounceTimer = null; runScan('events') }, debounceMs)
+    debounceTimer?.unref?.()
+  }
+
+  function dispose() {
+    disposed = true
+    disarmFallback()
+    if (debounceTimer !== null) { timers.clearTimeout(debounceTimer); debounceTimer = null }
+  }
+
+  return {
+    store,
+    settings,
+    selection,
+    scan: (origin, options) => runScan(origin ?? 'manual', options),
+    /** The registered manager confirms the reviewed stall in the current user turn. */
+    confirmStall: async ({ issueKey, verdict, by, evidence, userInstruction, at, executorSessionId = null }) => {
+      const split = issueKey.lastIndexOf('#')
+      const repoKey = split > 0 ? issueKey.slice(0, split) : ''
+      const number = split > 0 ? Number(issueKey.slice(split + 1)) : NaN
+      const review = split > 0 ? reviewStore?.getLatestByIssue?.(repoKey, number) ?? null : null
+      if (reviewIsActive(review)) throw new Error('dsh-ghost-hive: an active independent review owns this issue; supervision only reports.')
+      const execution = Number.isSafeInteger(number) ? executionStore?.getByIssue?.(repoKey, number) ?? null : null
+      const executor = execution?.sessionId ?? null
+      if (executorSessionId && executorSessionId !== executor) throw new Error('dsh-ghost-hive: execution session does not match the current registration.')
+      await verifyStallConfirmer({ issueKey, by, userInstruction, executorSessionId: executor })
+      const latest = executionStore.getByIssue(repoKey, number)
+      const stall = store.get(issueKey)?.stall
+      if (reviewIsActive(reviewStore?.getLatestByIssue?.(repoKey, number))) throw new Error('dsh-ghost-hive: an active independent review owns this issue; supervision only reports.')
+      const repeat = noGainRepeats({ record: latest })
+      if (!executor || !latest || latest.sessionId !== executor || latest.deliveries.at(-1)?.id !== execution.deliveries.at(-1)?.id
+        || repeat.firstDeliveryId !== stall?.repeatKey || repeat.rounds !== stall?.rounds || !['analyze', 'await-confirmation'].includes(stall?.stage)) {
+        throw new Error('dsh-ghost-hive: 当前停滞证据已变化或尚未进入独立分析，请重新核对。')
+      }
+      return store.confirmStallAnalysis(issueKey, { verdict, by, evidence, at: at ?? new Date(now()).toISOString(), executorSessionId: executor })
+    },
+    noteChange,
+    dispose,
+    summary: () => lastSummary,
+    entries: () => store.list(),
+    // Read-only current status for board, global entry, inbox and onboarding: never polls a model or creates reminders.
+    status: () => {
+      const managedKeys = listTasks().map(task => task.record.issueKey)
+      return summarizeSupervisionStatus({ hasService: true, enabled: settings.enabled, provider: settings.provider, model: settings.model, entries: store.list(), managedIssueKeys: managedKeys })
+    },
+    fallbackScheduled: () => fallbackTimer !== null,
+  }
+}
+
+export default createSupervisionService

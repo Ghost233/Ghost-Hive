@@ -1,0 +1,19 @@
+{
+  "name": "@local/hive-board-probe",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Isolated Ghost Hive T42a probe: drives one real execution session through the production capacity tick over the shared stores, so the task board can be verified against a genuinely running and then settled execution.",
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "engines": {
+    "dsh": "^0.3.0-rc.4"
+  }
+}

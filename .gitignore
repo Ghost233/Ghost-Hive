@@ -1,0 +1,5 @@
+/docs/evidence/
+/docs/evidence-*/
+*.tgz
+node_modules/
+/.ghswitch

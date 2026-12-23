@@ -1,0 +1,4 @@
+- insert:
+    - id: hive-manual-probe
+      name: '@local/hive-manual-probe'
+      config: {}

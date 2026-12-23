@@ -1,0 +1,618 @@
+// Internal single-Host capacity service (T20b). Deliberately NOT a registered,
+// model-visible Tool: it is built by the production plugin's apply() and also
+// directly by trusted Host fixtures, via this factory. No background daemon, no
+// auto-resume on restart, and only explicitly-authorized ready orders dispatch.
+//
+// Settle-driven backfill lives here, not in test probes: only sessions the trusted
+// capacity entry started THIS run are subscribed, so nothing is woken on
+// init/restart. When the native barrier provably releases a held seat, exactly one
+// waiting order is backfilled.
+import { execFileSync } from 'node:child_process'
+import { dispatchIssueExecution, syncExecution, readSessionEvents } from './execution.js'
+import { openCapacityBackfill } from './scheduler.js'
+import { openCapacitySettings } from './capacity-settings.js'
+import { heldFromExecutions } from './capacity.js'
+import { spaceLifecycleOf } from './lifecycle.js'
+import { planResume, resumeDispatchMetadata, planManualGate, summarizeUserTurns, boardContinueAutomaticIds } from './resume-guidance.js'
+import { readGitHubIssue } from './github-issue.js'
+import { beginOfflineWork, reconcileReconnect, reconcileOutcome, readWorktreeFacts, receiptsFromExecution, isGithubUnavailable } from './offline.js'
+
+/**
+ * T44b pre-prompt capacity gate (reuses the accepted #22/T26 beforePrompt
+ * contract): the scheduler reserves seats synchronously, but every
+ * preparation step afterwards crosses awaits (evidence read, worktree
+ * preparation, session recovery). This gate re-checks the LATEST pause and
+ * effective limit immediately before the native prompt write. A round paused
+ * or shrunk out of its seat after reserving is cancelled there:
+ * dispatchIssueExecution releases exactly this round's held seat (never an
+ * already-accepted session's) and the prompt is never written.
+ */
+export function createCapacityGate({ settings, executionStore }) {
+  return async function capacityGate(record) {
+    if (settings.paused()) {
+      return { proceed: false, reason: 'paused-after-reserve', evidence: { paused: true, seatId: record?.seats?.at(-1)?.id ?? null } }
+    }
+    const limit = settings.effectiveCapacity()
+    const held = heldFromExecutions(executionStore.list()).length
+    if (held > limit) {
+      return { proceed: false, reason: 'capacity-reduced-after-reserve', evidence: { held, limit, seatId: record?.seats?.at(-1)?.id ?? null } }
+    }
+    return { proceed: true }
+  }
+}
+
+/**
+ * Compose the #22 beforePrompt chain for one dispatch round. The manual gate
+ * (resume rounds only) runs FIRST because its freshest-log read crosses
+ * awaits; the T44b capacity gate runs LAST so a pause or shrink landing
+ * during that async read still stops the write with the newest capacity
+ * state. A manual veto short-circuits; the capacity verdict always reflects
+ * the latest settings. Without a settings store the manual behavior is
+ * unchanged (#56) and regular dispatch keeps its plain pre-prompt checks.
+ */
+export function composeCapacityBeforePrompt({ capacityGate, manualBeforePrompt }) {
+  if (typeof capacityGate !== 'function') return manualBeforePrompt ?? null
+  return async function capacityAwareBeforePrompt(freshRecord) {
+    if (typeof manualBeforePrompt === 'function') {
+      const verdict = await manualBeforePrompt(freshRecord)
+      if (verdict && verdict.proceed === false) return verdict
+    }
+    return capacityGate(freshRecord)
+  }
+}
+
+/**
+ * Build the capacity backfill + internal service.
+ *
+ * @param ctx Cordis context (uses ctx.get/ctx.on lazily; no inject required).
+ * @param deps.nativeServices () => { sessionController, agents, subagents, jobs }
+ * @param deps.store openHiveStore (for the default resolver's persisted bindings).
+ * @param deps.executionStore shared execution seat store.
+ * @param deps.worktreeStore worktree registrations for the default dispatcher.
+ * @param deps.modelForRole optional ({ role, spaceId, repoKey }) => resolveRole result;
+ *               production wiring passes the plugin model-settings store so capacity
+ *               dispatch applies the same role defaults as tool-driven dispatch.
+ * @param config capacity, capacityIntakeStore, capacityResolveSpace,
+ * @param config capacity, capacitySettings (opened settings store) or
+ *               capacitySettingsPath (persisted default capacity JSON),
+ *               capacityIntakeStore, capacityResolveSpace,
+ *               capacityDispatchOverride, capacityExecutionStore.
+ */
+export function createCapacityService(ctx, deps, config = {}) {
+  const getSvc = name => (typeof ctx.get === 'function' ? ctx.get(name) : ctx[name])
+  const hasNative = typeof ctx.get === 'function' && Boolean(ctx.get('sessionController') && ctx.get('agents') && ctx.get('subagents'))
+
+  // Capacity settings (T44b): one persistent default plus a per-run temporary
+  // override and pause flag. Without a settings store the backfill keeps its
+  // plain configured limit and the control entry points stay unavailable.
+  const settings = config.capacitySettings ?? (typeof config.capacitySettingsPath === 'string' && config.capacitySettingsPath.trim() !== ''
+    ? openCapacitySettings({ filePath: config.capacitySettingsPath, capacity: config.capacity })
+    : null)
+
+  // Default production resolver: rebuild a full, really-bound space for one intake
+  // record from the persisted space + repository tables. prepareIssueWorktree needs
+  // the real repo binding (workspacePath/remote/devBranch); on no-space or repo
+  // mismatch it throws, and the backfill's per-item cleanup skips and frees only
+  // that item. A caller may still override via config.capacityResolveSpace.
+  const defaultResolveSpace = (record) => {
+    const { allSpaceRepos, repositoryKey } = deps.multiRepo
+    const space = deps.store.getSpace(record.spaceId)
+    if (!space) throw new Error(`空间不存在：${record.spaceId}`)
+    const repo = allSpaceRepos(space).find(candidate => repositoryKey(candidate) === record.repoKey)
+    if (!repo) throw new Error(`空间「${space.name}」未绑定工单仓库 ${record.repoKey}。`)
+    return { ...space, repo }
+  }
+
+  const nativeServices = deps.nativeServices ?? (() => ({ sessionController: ctx.get('sessionController'), agents: ctx.get('agents'), subagents: ctx.get('subagents'), jobs: ctx.get('jobs') }))
+  const executionStore = config.capacityExecutionStore ?? deps.executionStore
+  const capacityGate = settings ? createCapacityGate({ settings, executionStore }) : null
+  const intakeStore = config.capacityIntakeStore ?? deps.intakeStore
+  const offlineStore = config.offlineStore ?? deps.offlineStore ?? null
+  const readIssue = typeof config.capacityReadIssue === 'function' ? config.capacityReadIssue : readGitHubIssue
+  // T57a disable gate: one closed gate stops dispatch, resume, settle sync and
+  // supervision without touching the native sessions already running.
+  const lifecycleGate = config?.lifecycleGate ?? null
+  const gateOpen = () => lifecycleGate === null || typeof lifecycleGate.canAct !== 'function' || lifecycleGate.canAct()
+  const block = action => { try { lifecycleGate?.recordBlocked?.(action) } catch { /* evidence trail only */ } }
+
+  // T21 resume-from-evidence (deterministic, model-free, supervision-off identical):
+  // the sync screener re-examines every settled round inside reserve(); before any
+  // resume prompt is dispatched, the default dispatcher re-verifies against the
+  // CURRENT registered scope, the live native session and freshly read evidence,
+  // and builds the prompt + stable key from that fresh decision. Blocked reads
+  // wait (skip) instead of falling back to stale snapshots that could mask a
+  // closed/changed issue. The prompt only ever goes back to the ORIGINAL session;
+  // an unrecoverable original session is never replaced here (that is #27).
+  function headCommitOf(worktreePath) {
+    if (typeof worktreePath !== 'string' || worktreePath === '') return null
+    try {
+      const head = execFileSync('git', ['-C', worktreePath, 'rev-parse', 'HEAD'], { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] }).trim()
+      return head === '' ? null : head
+    } catch { return null }
+  }
+  const resumeScreenEvidenceOf = typeof config.capacityResumeScreenEvidence === 'function' ? config.capacityResumeScreenEvidence : () => null
+  function screenResume(entry, intakeRecord, executionRecord) {
+    return planResume({
+      record: executionRecord,
+      intake: intakeRecord,
+      evidence: resumeScreenEvidenceOf(entry, intakeRecord, executionRecord) ?? { headCommit: headCommitOf(executionRecord.worktreePath) },
+    })
+  }
+
+  // Default fresh-evidence reader for the resume final verify. It only returns
+  // when the evidence is complete and unambiguous: the native session state is
+  // readable and the issue re-read succeeds with a full body. Any failure throws
+  // so the caller waits instead of guessing from a stale snapshot.
+  async function defaultResumeEvidence(space, intake, record) {
+    const evidence = { headCommit: headCommitOf(record.worktreePath) }
+    const n = nativeServices()
+    if (!record.sessionId || !n.sessionController || typeof n.sessionController.state !== 'function') {
+      throw new Error('原生会话状态不可读，续做等待')
+    }
+    const state = await n.sessionController.state({ sessionId: record.sessionId }, AbortSignal.timeout(5000))
+    if (Array.isArray(state?.pendingInput) && state.pendingInput.length > 0) evidence.pendingInput = state.pendingInput
+    const repo = space?.repo ?? space?.homeRepo ?? null
+    const issue = await readIssue({
+      repoPath: repo?.workspacePath ?? record.worktreePath,
+      originUrl: repo?.remote?.url ?? null,
+      ref: { host: intake.host, owner: intake.owner, repo: intake.repo, number: intake.number, repoKey: intake.repoKey, url: intake.url, key: intake.repoKey + '#' + intake.number },
+      env: process.env,
+    })
+    if (issue.bodyTruncated === true) throw new Error('工单正文读取不完整，续做等待')
+    evidence.issueState = issue.state
+    evidence.body = issue.bodyExcerpt
+    return evidence
+  }
+  const resumeEvidenceOf = typeof config.capacityResumeEvidence === 'function' ? config.capacityResumeEvidence : defaultResumeEvidence
+
+  function skipResume(state, reason) {
+    const error = new Error('resume-screen-changed:' + state + (reason ? '：' + reason : ''))
+    error.code = 'RESUME_SKIP'
+    return error
+  }
+
+  // T54a: reconnect facts shared by the auto-resume gate and the manual entry.
+  // Strictly read-only: bound repo identity, requirement digest, local commits
+  // and saved receipts; never resends, never auto-advances.
+  async function reconnectEpisode(episode) {
+    const intake = intakeStore.listTakeovers().find(item => item.repoKey === episode.repoKey && item.number === episode.number) ?? null
+    const execution = executionStore.getByIssue(episode.repoKey, episode.number)
+    let remote
+    try {
+      const space = intake ? defaultResolveSpace(intake) : null
+      const bound = space?.repo ?? space?.homeRepo ?? null
+      const [host, owner, repoName] = episode.repoKey.split('/')
+      const issue = await readIssue({
+        repoPath: bound?.workspacePath ?? execution?.worktreePath,
+        originUrl: bound?.remote?.url ?? null,
+        ref: { host, owner, repo: repoName, number: episode.number, repoKey: episode.repoKey, url: episode.url ?? `https://${episode.repoKey}/issues/${episode.number}`, key: episode.issueKey },
+        env: process.env,
+      })
+      remote = { available: true, issue }
+    } catch (error) {
+      if (!isGithubUnavailable(error)) throw error
+      remote = { available: false, error: String(error?.message ?? error) }
+    }
+    const local = execution?.worktreePath ? await readWorktreeFacts({ worktreePath: execution.worktreePath }) : { available: false }
+    const report = reconcileReconnect({ episode, remote, local, intake, receipts: receiptsFromExecution(execution) })
+    offlineStore.recordReconnect(episode.id, report)
+    return { ...report, outcome: reconcileOutcome(report) }
+  }
+
+  // T54a: an unreachable GitHub is a wait, never a failure that discards local
+  // work. Only an already-authorized, context-complete task is registered; the
+  // episode keeps the saved requirement, authorization, worktree and receipts
+  // for a later read-only reconnect reconciliation (never auto-advanced).
+  async function recordOfflineEpisode({ intake, error }) {
+    if (!offlineStore || !intake) return null
+    const execution = executionStore.getByIssue(intake.repoKey, intake.number)
+    if (!execution) return null
+    let worktree = null
+    if (execution.worktreePath) {
+      worktree = await readWorktreeFacts({ worktreePath: execution.worktreePath }).catch(() => null)
+    }
+    try {
+      return beginOfflineWork({
+        store: offlineStore,
+        intake,
+        execution,
+        worktree,
+        receipts: receiptsFromExecution(execution),
+        reason: 'github-unavailable: ' + String(error?.message ?? error).slice(0, 200),
+      })
+    } catch { return null }
+  }
+
+  // Pre-dispatch invariants for a resume round: the original session must be
+  // natively recoverable and still bound to the recorded worktree. Any failure
+  // skips this round (the reservation is freed by the caller's per-item cleanup);
+  // notably a missing session NEVER falls through to dispatchIssueExecution's
+  // 'unrecoverable' new-session path — explicit user recovery belongs to #27.
+  async function assertOriginalSessionRecoverable(record) {
+    const n = nativeServices()
+    if (!record.sessionId || !n.sessionController) throw skipResume('session-unrecoverable', '原执行会话不可找回，不另开新会话，等待用户恢复（#27）')
+    let state = null
+    try {
+      state = await n.sessionController.state({ sessionId: record.sessionId }, AbortSignal.timeout(5000))
+    } catch (error) {
+      throw skipResume('session-unrecoverable', '原执行会话状态不可读：' + String(error?.message ?? error).slice(0, 200))
+    }
+    if (state?.running) throw skipResume('session-active', '原执行会话仍在运行')
+    const listed = await n.sessionController.list({}, AbortSignal.timeout(5000))
+    const row = (listed?.items ?? []).find(item => item.sessionId === record.sessionId)
+    if (!row) throw skipResume('session-unrecoverable', '原生列表找不到原执行会话')
+    if (row.cwd !== undefined && row.cwd !== record.worktreePath) throw skipResume('workspace-mismatch', '会话工作目录与登记工作树不一致')
+  }
+
+  async function dispatchDefault({ entry, space, intake, slot, deliveryId, resume, instruction }) {
+    if (resume && !gateOpen()) throw skipResume('hive-disabled', 'Hive 已停用，等待人工继续')
+    const n = nativeServices()
+    let decision = null
+    if (resume) {
+      const record = executionStore.getByIssue(intake.repoKey, intake.number)
+      if (!record) throw skipResume('missing', '执行登记不存在')
+      if (record.seats.at(-1)?.status !== 'released') throw skipResume('seat-reacquired', '席位已被重新占用，跳过本轮续做')
+      if (intake?.queue?.hold) throw skipResume('revoked-or-held', '工单已暂缓或范围已撤销：' + String(intake.queue.hold))
+      await assertOriginalSessionRecoverable(record)
+      // T22 最终复核：投递前用最新原生日志重算人工门。门闩（人工停止/连续
+      // 只读提问）在准备期间落下时取消本轮续做；读取受阻同样等待，绝不凭
+      // 旧门状态投递。
+      const freshEvents = await readSessionEvents(n.sessionController, record.sessionId, AbortSignal.timeout(5000)).catch(() => null)
+      if (freshEvents === null) throw skipResume('evidence-unreadable', '投递前原生日志不可读，人工门无法复核，等待')
+      const freshGate = planManualGate({ gate: record.manualGate ?? null, turns: summarizeUserTurns(freshEvents, record.deliveries.map(delivery => delivery.id), { extraAutomaticIds: boardContinueAutomaticIds(record) }) })
+      if (freshGate.changed && freshGate.gate) executionStore.update(record.id, next => { next.manualGate = freshGate.gate })
+      if ((freshGate.gate ?? record.manualGate)?.active === true) throw skipResume('manual-held', '人工停止/只读提问门闩保持中，取消本轮续做')
+
+      // Offline gate: after an offline episode, a live evidence read alone is
+      // not enough to trust GitHub again. Reconcile the saved requirement,
+      // authorization, commits and receipts first; any change or unknown keeps
+      // this round waiting. Local work itself is never interrupted.
+      const episode = offlineStore?.getByIssue(intake.repoKey, intake.number) ?? null
+      if (episode && episode.state !== 'reconciled-ready') {
+        const outcome = (await reconnectEpisode(episode)).outcome
+        if (outcome.blocked) {
+          throw skipResume(outcome.state === 'offline' ? 'offline' : 'reconnect-pending', outcome.note)
+        }
+      }
+      let evidence = null
+      try {
+        evidence = await resumeEvidenceOf(space, intake, record)
+      } catch (error) {
+        if (error?.code === 'RESUME_SKIP') throw error
+        if (isGithubUnavailable(error)) await recordOfflineEpisode({ intake, error })
+        throw skipResume('evidence-unreadable', '复核证据读取受阻，不知道则等待：' + String(error?.message ?? error).slice(0, 200))
+      }
+     // The prompt, stable key and fingerprint all come from the FRESH decision.
+      const currentIntake = intakeStore.listTakeovers().find(item => item.spaceId === intake.spaceId
+        && item.repoKey === intake.repoKey && item.number === intake.number)
+      if (!currentIntake || currentIntake.startIntent?.requested !== true || currentIntake.issueState === 'CLOSED'
+        || currentIntake.scope?.state === 'cancelled' || currentIntake.hold?.active === true || currentIntake.queue?.hold) {
+        throw skipResume('revoked-or-held', '复核期间工单已撤销、关闭、暂缓或失去开工授权')
+      }
+      intake = currentIntake
+      decision = planResume({ record, intake, evidence })
+      if (decision.action !== 'resume') throw skipResume(decision.state, decision.reason)
+      deliveryId = decision.deliveryId
+      instruction = decision.instruction
+      // 最终异步读取后再检查已保存授权与停止：登记或范围在复核期间被更改
+      // （席位被占、会话变更、暂缓/撤销）时绝不投递指令。
+      const recheck = executionStore.getByIssue(intake.repoKey, intake.number)
+      if (!recheck || recheck.seats.at(-1)?.status !== 'released' || recheck.sessionId !== record.sessionId) {
+        throw skipResume('round-invalidated', '复核期间执行登记被更改，取消本轮续做')
+      }
+   }
+    // T22 投递前最后一道竞争闸（在 #25 每工单锁内、原生 prompt 写入前执行）：
+    // 用最新原生日志重算人工门，并识别进行中的实时人工回合；门闩落下或
+    // 用户正在驾驶时取消本轮——本调度占有的席位随即释放，已运行的原生
+    // 会话不被抢停。
+    const manualBeforePrompt = resume ? async (freshRecord) => {
+      if (!freshRecord) return { proceed: false, reason: '执行登记缺失' }
+      const latest = nativeServices()
+      const events = await readSessionEvents(latest.sessionController, freshRecord.sessionId, AbortSignal.timeout(5000)).catch(() => null)
+      if (events === null) return { proceed: false, reason: '投递前原生日志不可读，保持等待' }
+      const turns = summarizeUserTurns(events, freshRecord.deliveries.map(delivery => delivery.id), { includeOpen: true, extraAutomaticIds: boardContinueAutomaticIds(freshRecord) })
+      const plan = planManualGate({ gate: freshRecord.manualGate ?? null, turns })
+      if (plan.changed && plan.gate) executionStore.update(freshRecord.id, next => { next.manualGate = plan.gate })
+      const gate = plan.gate ?? freshRecord.manualGate
+      if (gate?.active === true) return { proceed: false, reason: '人工门闩在复核期间落下：' + (gate.reason ?? 'stopped'), evidence: { manualGate: gate } }
+      const openUserTurn = turns.find(turn => turn.endKind === null && turn.kind === 'user' && turn.userSeq !== null && !turn.hive)
+      if (openUserTurn) return { proceed: false, reason: '实时人工回合进行中，不抢占', evidence: { openTurnSeq: openUserTurn.seq } }
+      return { proceed: true }
+    } : null
+    // T44b: the SAME capacity gate guards regular and resume dispatch on the
+    // #22 beforePrompt chain (see composeCapacityBeforePrompt): manual first,
+    // capacity last, so the newest capacity state always wins the write. A
+    // veto releases only this round's undelivered seat (idempotent
+    // releaseSeat) and never preempts an already-accepted native session.
+    const beforePrompt = composeCapacityBeforePrompt({ capacityGate, manualBeforePrompt })
+    const record = await dispatchIssueExecution({
+      space, intake, slot, intakeStore, worktreeStore: deps.worktreeStore, iterationStore: deps.iterationStore ?? null, executionStore,
+      requirement: entry?.iterationKey ? { iterationKey: entry.iterationKey, revision: Number.isSafeInteger(entry.requirementRevision) ? entry.requirementRevision : 1 } : null,
+      sessionController: n.sessionController, workspaceRegistry: getSvc('workspaceRegistry'),
+      agents: n.agents, subagents: n.subagents, jobs: n.jobs ?? null,
+      deliveryId, instruction: instruction ?? '', env: process.env,
+      // 自动续做只认原会话：#22 的每工单锁内会继续核对，丢失或变更不另开。
+      originalSessionId: resume ? executionStore.getByIssue(intake.repoKey, intake.number)?.sessionId ?? null : null,
+      modelForRole: typeof deps.modelForRole === 'function'
+        ? ({ role }) => deps.modelForRole({ role, spaceId: intake.spaceId ?? null, repoKey: intake.repoKey ?? null })
+        : null,
+      beforePrompt,
+      // Production role-model resolution comes from the same model-settings store the
+      // hive_list_models / hive_configure_model tools expose; failures must fail the
+      // dispatch (seat held) instead of silently keeping the Host default.
+    })
+    if (resume && decision) {
+      const current = executionStore.getByIssue(intake.repoKey, intake.number)
+      const delivery = current?.deliveries.find(item => item.id === deliveryId)
+      if (current && delivery && (delivery.status === 'accepted' || delivery.status === 'observed')) {
+        executionStore.update(current.id, next => {
+          next.resume = resumeDispatchMetadata({
+            classification: decision,
+            deliveryId,
+            attempts: Number.isSafeInteger(current.resume?.attempts) ? current.resume.attempts : 0,
+          })
+        })
+      }
+    }
+    return record
+  }
+
+  // Q95 provider verification: cross-task shared-source gating only aggregates
+  // provider identities that the Host's CURRENT binding proves to be one
+  // configured route (one subscription). Without the llm service the verifier
+  // fails closed and no cross-task aggregation happens.
+  const providerVerifier = typeof config.capacityProviderVerifier === 'function'
+    ? config.capacityProviderVerifier
+    : (providerId) => {
+        try {
+          const llm = getSvc('llm')
+          if (!llm || typeof llm.listProviders !== 'function') return false
+          return llm.listProviders().some(entry => entry?.id === providerId)
+        } catch {
+          return false
+        }
+      }
+  const capacityBackfill = (hasNative || typeof config.capacityDispatchOverride === 'function') ? openCapacityBackfill({
+    intakeStore,
+    executionStore,
+    capacity: Number.isSafeInteger(config.capacity) ? config.capacity : 10,
+    paused: settings ? settings.paused() : false,
+    resolveSpace: typeof config.capacityResolveSpace === 'function' ? config.capacityResolveSpace : defaultResolveSpace,
+    // A space without any record keeps legacy queue semantics; an existing
+    // paused/archived record holds its entries, and a removed (unbound) space is
+    // explicitly marked as history and never scheduled again.
+    spaceLifecycle: typeof config.capacitySpaceLifecycle === 'function'
+      ? config.capacitySpaceLifecycle
+      : (typeof deps.store?.getSpace === 'function'
+        ? (spaceId => {
+            const space = deps.store.getSpace(spaceId)
+            if (space) return spaceLifecycleOf(space)
+            return typeof deps.store.isRemovedSpace === 'function' && deps.store.isRemovedSpace(spaceId) ? 'unbound' : null
+          })
+        : () => null),
+    resumeOf: typeof config.capacityResumeOverride === 'function' ? config.capacityResumeOverride : screenResume,
+    dispatch: typeof config.capacityDispatchOverride === 'function' ? config.capacityDispatchOverride : dispatchDefault,
+    verifiedProviders: providerVerifier,
+  }) : null
+  if (!capacityBackfill) return { capacityBackfill: null, capacityService: null }
+
+  if (settings) capacityBackfill.setCapacity(settings.configuredCapacity())
+
+  // Settings -> backfill wiring. Boot only moves the limit/pause markers and
+  // never dispatches (no auto-resume on restart); control changes may tick.
+  function pushSettingsToBackfill() {
+    capacityBackfill.setCapacity(settings.configuredCapacity())
+    capacityBackfill.setPaused(settings.paused())
+  }
+  function settingsSnapshot(extra = {}) {
+    const snap = capacityBackfill.snapshot()
+    return { ...settings.snapshot(), occupied: snap.occupied, free: snap.free, reservations: snap.reservations, inFlight: snap.inFlight, ...extra }
+  }
+
+  const managedSessions = new Set()
+  let listenerInstalled = false
+  let syncing = false
+  let disposed = false
+  const retryTimers = new Set()
+  // Reserve+launch synchronously and register every session this run starts, so a
+  // settle-triggered backfill also manages the sessions it just dispatched (the
+  // chain keeps going). Used by both the public entry points and the settle path.
+  function runTick() {
+    if (!gateOpen()) {
+      block('capacity-tick')
+      const current = capacityBackfill.snapshot()
+      // A closed lifecycle gate still explains each ready issue read-only, and the
+      // gate itself stays a first-class reason: one keyless entry alone hid why
+      // nothing was dispatched (manual stop, blocked round, missing authorization).
+      // preview() writes no reservation and dispatches nothing.
+      let perIssue = []
+      try { perIssue = capacityBackfill.preview().skipped } catch { perIssue = [] }
+      const skipped = [{ reason: 'hive-disabled' }, ...perIssue]
+      return { capacity: current.capacity, occupied: current.occupied, free: current.free, granted: [], skipped, pending: [] }
+    }
+    const { pending, ...summary } = capacityBackfill.start()
+    noteStarted(pending)
+    return { ...summary, pending }
+  }
+  async function syncManagedIssue(repoKey, issueNumber) {
+    if (!gateOpen()) { block('capacity-sync'); return { released: false, lifted: false, blocked: true } }
+    const record = executionStore.getByIssue(repoKey, issueNumber)
+    if (!record) return { released: false }
+    const n = nativeServices()
+    const synced = await syncExecution({
+      executionStore, executionId: record.id, sessionController: n.sessionController,
+      agents: n.agents, subagents: n.subagents, jobs: n.jobs,
+    })
+    const released = record.seats.at(-1)?.status === 'held' && synced?.seats?.at(-1)?.status === 'released'
+    // T22: a manual-gate lift (explicit user continue consumed) re-arms exactly
+    // one resume attempt even when no seat transition happened this sync.
+    const gateBefore = record.manualGate ?? null
+    const gateAfter = executionStore.getByIssue(repoKey, issueNumber)?.manualGate ?? null
+    const horizonOf = gate => Number.isSafeInteger(gate?.untilSeq) ? gate.untilSeq : -1
+    const lifted = gateAfter !== null && gateAfter.active !== true
+      && (gateBefore?.active === true || horizonOf(gateAfter) > horizonOf(gateBefore))
+    if (!released && !lifted) return { released: false, lifted: false }
+    const after = runTick()
+    const results = await Promise.all(after.pending)
+    return { released, lifted, granted: after.granted ?? [], occupied: after.occupied ?? null, results }
+  }
+  const sessionManaged = sessionId => typeof sessionId === 'string' && managedSessions.has(sessionId)
+  function isManagedRecord(record) {
+    return (record.sessions ?? []).some(entry => sessionManaged(entry.sessionId))
+  }
+  // Sync every managed record (not just the one that fired) so the native barrier,
+  // which settles slightly after turn/end, is reliably observed. A short delayed
+  // retry catches the join after the last event of a round without any daemon.
+  function syncAllManaged() {
+    if (syncing) return
+    syncing = true
+    ;(async () => {
+      try {
+        for (const record of executionStore.list()) {
+          if (record.sessionId && isManagedRecord(record)) await syncManagedIssue(record.repoKey, record.number)
+        }
+      } finally {
+        syncing = false
+      }
+    })().catch(() => {})
+  }
+  function settleManaged(sessionId) {
+    if (disposed || !gateOpen()) { if (!gateOpen()) block('capacity-settle'); return }
+    if (!sessionManaged(sessionId)) return
+    syncAllManaged()
+    const timer = setTimeout(() => { retryTimers.delete(timer); if (!disposed && !syncing) syncAllManaged() }, 400)
+    retryTimers.add(timer)
+    timer.unref?.()
+  }
+  function installSettleListener() {
+    if (listenerInstalled || !hasNative || typeof ctx.on !== 'function') return
+    listenerInstalled = true
+    try { getSvc('logger')?.info?.(`dsh-ghost-hive: capacity settle listener installed for ${managedSessions.size} managed session(s)`) } catch { /* logger optional */ }
+    // Settle-relevant activity for managed sessions: session events, agent status,
+    // subagent-tree joins and api-session running transitions all feed the same
+    // native-barrier sync. Only sessions started this run are ever subscribed.
+    ctx.on('session/event', session => settleManaged(session?.id))
+    ctx.on('agent/status', payload => settleManaged(payload?.agent?.id))
+    ctx.on('subagent/end', info => { settleManaged(info?.parentSessionId); settleManaged(info?.id) })
+    ctx.on('api-session/status', sessionId => settleManaged(sessionId))
+  }
+  function noteStarted(pending) {
+    for (const promise of pending) {
+      promise.then(item => {
+        if (!item?.ok || typeof item.sessionId !== 'string') return
+        // A fast round may already have settled before dispatch returns its session ID.
+        if (item.seat === 'released') {
+          runTick()
+          return
+        }
+        managedSessions.add(item.sessionId)
+        if (hasNative) settleManaged(item.sessionId)
+      }).catch(() => {})
+    }
+  }
+  const capacityService = {
+    backfill: capacityBackfill,
+    start() {
+      return runTick()
+    },
+    async tick() {
+      const { pending, ...summary } = runTick()
+      const results = await Promise.all(pending)
+      return { ...summary, results }
+    },
+    async syncIssue(repoKey, issueNumber) {
+      const outcome = await syncManagedIssue(repoKey, issueNumber)
+      if (outcome.released) {
+        const record = executionStore.getByIssue(repoKey, issueNumber)
+        if (record?.sessionId) managedSessions.add(record.sessionId)
+      }
+      return outcome
+    },
+    // Exposed for tests/observability: which native sessions this run is managing.
+    managedSessions,
+    // T44b capacity controls (settings store wired only in the production
+    // entry). Raising the available limit or resuming fills empty seats on the
+    // spot; lowering, pausing or clearing an override never dispatches and
+    // never interrupts the seats already held.
+    settings() {
+      if (!settings) return null
+      // Waiting/backfill evidence for the settings page (Q72): a dry plan
+      // over the shared authorized ready queue — no reservations, no dispatch.
+      let queue = null
+      try { queue = capacityBackfill.preview() } catch { queue = null }
+      return settingsSnapshot({ queue })
+    },
+    async setDefaultCapacity(value) {
+      if (!settings) throw new Error('容量设置未接入。')
+      const before = settings.configuredCapacity()
+      settings.setDefaultCapacity(value)
+      pushSettingsToBackfill()
+      const after = settings.configuredCapacity()
+      if (!settings.paused() && after > before) {
+        const { pending, ...summary } = runTick()
+        const results = await Promise.all(pending)
+        return settingsSnapshot({ granted: summary.granted, results })
+      }
+      return settingsSnapshot()
+    },
+    async setOverrideCapacity(value) {
+      if (!settings) throw new Error('容量设置未接入。')
+      const before = settings.configuredCapacity()
+      settings.setOverrideCapacity(value)
+      pushSettingsToBackfill()
+      const after = settings.configuredCapacity()
+      if (!settings.paused() && after > before) {
+        const { pending, ...summary } = runTick()
+        const results = await Promise.all(pending)
+        return settingsSnapshot({ granted: summary.granted, results })
+      }
+      return settingsSnapshot()
+    },
+    pause() {
+      if (!settings) throw new Error('容量设置未接入。')
+      settings.setPaused(true)
+      pushSettingsToBackfill()
+      return settingsSnapshot()
+    },
+    async resume() {
+      if (!settings) throw new Error('容量设置未接入。')
+      // Idempotent: a stale button click or duplicate request must not run a
+      // new tick while the entry is already active.
+      if (!settings.paused()) return settingsSnapshot()
+      settings.setPaused(false)
+      pushSettingsToBackfill()
+      // Resume backfills immediately, but only up to the configured limit:
+      // planCapacity grants nothing while occupancy is at or above the cap.
+      const { pending, ...summary } = runTick()
+      const results = await Promise.all(pending)
+      return settingsSnapshot({ granted: summary.granted, results })
+    },
+  }
+  // Install the settle listener eagerly so no session that starts settling in the
+  // same tick is missed; it only ever acts on managedSessions (this run), so on
+  // restart with an empty set nothing fires and no old task is woken.
+  installSettleListener()
+
+  // T54a manual reconnect entry (internal, no model-visible tool): read-only
+  // reconciliation against the saved requirement, authorization, commits and
+  // receipts. It never resends a succeeded action and never advances on its own.
+  capacityService.offline = offlineStore ? {
+    store: offlineStore,
+    status(repoKey, number) { return offlineStore.getByIssue(repoKey, number) },
+    async reconnect(repoKey, number) {
+      const episode = offlineStore.getByIssue(repoKey, number)
+      if (!episode) return { state: 'none', reason: '没有该工单的离线登记。' }
+      return reconnectEpisode(episode)
+    },
+  } : null
+  // Cancel the delayed settle retry with the plugin fiber so a disable cannot
+  // leave a timer that dispatches after disposal.
+  if (ctx && typeof ctx.effect === 'function') {
+    ctx.effect(() => () => {
+      disposed = true
+      for (const timer of retryTimers) clearTimeout(timer)
+      retryTimers.clear()
+    }, 'dsh-ghost-hive.capacity-settle-timer')
+  }
+  return { capacityBackfill, capacityService }
+}

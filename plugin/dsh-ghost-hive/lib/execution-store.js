@@ -1,0 +1,352 @@
+import fs from 'node:fs'
+import path from 'node:path'
+import { randomUUID } from 'node:crypto'
+import { HISTORY_RETENTION_MS, isHistoryExpired } from './retention.js'
+
+export class ExecutionStoreError extends Error {
+  constructor(code, message) {
+    super(message)
+    this.name = 'ExecutionStoreError'
+    this.code = code
+  }
+}
+
+const EXECUTION_STATUS = new Set(['preparing', 'prepared', 'dispatched', 'active', 'waiting-input', 'waiting-verification', 'settled', 'failed'])
+const SEAT_STATUS = new Set(['held', 'released'])
+const SESSION_REASON = new Set(['initial', 'user-requested', 'unrecoverable'])
+const DELIVERY_STATUS = new Set(['requested', 'accepted', 'observed', 'rejected', 'unknown'])
+
+function invalid(reason) {
+  throw new Error(`dsh-ghost-hive: invalid execution store (${reason})`)
+}
+
+function isNonEmptyString(value) {
+  return typeof value === 'string' && value.trim() !== ''
+}
+
+function slotResources(slot) {
+  if (slot?.resources === undefined) return []
+  if (!Array.isArray(slot.resources) || slot.resources.some(item => !isNonEmptyString(item))) {
+    throw new ExecutionStoreError('SLOT_INVALID', '名额凭据的独占资源必须是字符串数组。')
+  }
+  return [...new Set(slot.resources)]
+}
+
+function validateSeat(seat, index) {
+  if (!seat || typeof seat !== 'object') invalid(`seat ${index} missing`)
+  if (!isNonEmptyString(seat.id)) invalid(`seat ${index} id`)
+  if (!isNonEmptyString(seat.slotId)) invalid(`seat ${index} slot id`)
+  if (!SEAT_STATUS.has(seat.status)) invalid(`seat ${index} status`)
+  if (!isNonEmptyString(seat.acquiredAt)) invalid(`seat ${index} acquiredAt`)
+  if (seat.deliveryId !== null && !isNonEmptyString(seat.deliveryId)) invalid(`seat ${index} delivery id`)
+  if (seat.resources !== undefined && (!Array.isArray(seat.resources) || seat.resources.some(item => !isNonEmptyString(item)))) invalid(`seat ${index} resources`)
+  if (seat.status === 'released') {
+    if (!isNonEmptyString(seat.releasedAt)) invalid(`seat ${index} releasedAt`)
+    if (!isNonEmptyString(seat.releaseReason)) invalid(`seat ${index} release reason`)
+    if (seat.releaseCount !== 1) invalid(`seat ${index} release count`)
+  } else if (seat.releasedAt !== null || seat.releaseCount !== 0) {
+    invalid(`seat ${index} unreleased fields`)
+  }
+}
+
+function validateDocument(document) {
+  if (!document || document.version !== 1 || !Array.isArray(document.executions)) invalid('unsupported format')
+  const ids = new Set()
+  const issueKeys = new Set()
+  const dispatchIds = new Set()
+  const sessionIds = new Set()
+  for (const record of document.executions) {
+    if (!record || !isNonEmptyString(record.id) || ids.has(record.id)) invalid('missing or duplicate id')
+    if (!isNonEmptyString(record.spaceId)) invalid('missing space id')
+    if (!isNonEmptyString(record.repoKey)) invalid('missing repo key')
+    if (!Number.isSafeInteger(record.number) || record.number <= 0) invalid('invalid issue number')
+    const issueKey = `${record.repoKey}#${record.number}`
+    if (record.issueKey !== issueKey) invalid('issue key mismatch')
+    if (!isNonEmptyString(record.dispatchId) || dispatchIds.has(record.dispatchId)) invalid('missing or duplicate dispatch id')
+    if (!EXECUTION_STATUS.has(record.status)) invalid('invalid status')
+    if (!Array.isArray(record.seats) || record.seats.length === 0) invalid('missing seats')
+    record.seats.forEach(validateSeat)
+    const held = record.seats.filter(seat => seat.status === 'held')
+    if (held.length > 1 || (held.length === 1 && record.seats.at(-1) !== held[0])) invalid('invalid held seat position')
+    if (!Array.isArray(record.sessions)) invalid('missing sessions')
+    if (record.sessionId !== null) {
+      if (record.sessions.length === 0) invalid('session without lineage')
+      const first = record.sessions[0]
+      const last = record.sessions.at(-1)
+      if (first.sessionId !== record.originalSessionId) invalid('original session mismatch')
+      if (last.sessionId !== record.sessionId) invalid('current session mismatch')
+      for (let index = 0; index < record.sessions.length; index += 1) {
+        const entry = record.sessions[index]
+        if (!isNonEmptyString(entry.sessionId)) invalid('missing lineage session')
+        if (index === 0) {
+          if (entry.replaces !== null) invalid('initial lineage replacement')
+        } else if (entry.replaces !== record.sessions[index - 1].sessionId) {
+          invalid('broken lineage chain')
+        }
+        if (!SESSION_REASON.has(entry.reason)) invalid('invalid lineage reason')
+        if (sessionIds.has(entry.sessionId)) invalid('duplicate session ownership')
+        sessionIds.add(entry.sessionId)
+      }
+    } else if (record.sessions.length !== 0) {
+      invalid('lineage without current session')
+    }
+    if (record.autoResendBlocked !== undefined && record.autoResendBlocked !== null && typeof record.autoResendBlocked !== 'boolean') invalid('invalid auto resend block')
+    if (record.resume !== undefined && record.resume !== null) {
+      const resume = record.resume
+      if (typeof resume !== 'object' || typeof resume.fingerprint !== 'string' || resume.fingerprint === ''
+        || !Number.isSafeInteger(resume.attempts) || resume.attempts < 0
+        || !isNonEmptyString(resume.deliveryId) || !isNonEmptyString(resume.at)
+        || !Number.isSafeInteger(resume.checkedCount) || resume.checkedCount < 0) invalid('invalid resume guidance record')
+    }
+    const deliveryIds = new Set()
+    for (const delivery of record.deliveries) {
+      if (!delivery || !isNonEmptyString(delivery.id) || deliveryIds.has(delivery.id)) invalid('missing or duplicate delivery id')
+      if (!DELIVERY_STATUS.has(delivery.status)) invalid('invalid delivery status')
+      if (delivery.iteration !== undefined && delivery.iteration !== null) {
+        if (typeof delivery.iteration.iterationKey !== 'string' || !Number.isSafeInteger(delivery.iteration.revision) || delivery.iteration.revision < 1) invalid('invalid delivery iteration')
+      }
+      if (delivery.superseded !== undefined) {
+        if (!delivery.superseded || typeof delivery.superseded.at !== 'string'
+          || !Number.isSafeInteger(delivery.superseded.byRevision) || typeof delivery.superseded.reason !== 'string') invalid('invalid superseded delivery')
+      }
+      deliveryIds.add(delivery.id)
+    }
+    if (!record.compaction || !Number.isSafeInteger(record.compaction.count) || record.compaction.count < 0) invalid('invalid compaction record')
+    if (record.testRuns !== undefined && (!Array.isArray(record.testRuns) || record.testRuns.some(run =>
+      !run || !isNonEmptyString(run.rootCallId) || !Number.isSafeInteger(run.callSeq) || run.callSeq < 0
+      || !isNonEmptyString(run.sessionId) || !isNonEmptyString(run.cwd) || !isNonEmptyString(run.branch)
+      || !/^[0-9a-f]{64}$/.test(run.commandDigest) || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(run.head)
+      || !Number.isInteger(run.exitCode) || run.exitCode < 0 || run.exitCode > 255))) invalid('invalid native test record')
+    ids.add(record.id)
+    issueKeys.add(issueKey)
+    dispatchIds.add(record.dispatchId)
+  }
+  return document
+}
+
+export function openExecutionStore(filePath) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 })
+  let document
+  if (fs.existsSync(filePath)) {
+    document = validateDocument(JSON.parse(fs.readFileSync(filePath, 'utf8')))
+  } else {
+    document = { version: 1, executions: [] }
+    persist(document)
+  }
+
+  function persist(next) {
+    const temp = `${filePath}.${process.pid}.tmp`
+    fs.writeFileSync(temp, JSON.stringify(next, null, 2) + '\n', { mode: 0o600 })
+    fs.renameSync(temp, filePath)
+  }
+
+  function commit(next) {
+    validateDocument(next)
+    persist(next)
+    document = next
+  }
+
+  function find(repoKey, number) {
+    return document.executions.find(item => item.repoKey === repoKey && item.number === number)
+  }
+
+  return {
+    list() {
+      return structuredClone(document.executions)
+    },
+    getByIssue(repoKey, number) {
+      const record = find(repoKey, number)
+      return record ? structuredClone(record) : undefined
+    },
+    getById(id) {
+      const record = document.executions.find(item => item.id === id)
+      return record ? structuredClone(record) : undefined
+    },
+    getBySession(sessionId) {
+      const record = document.executions.find(item => item.sessionId === sessionId)
+      return record ? structuredClone(record) : undefined
+    },
+    recordTestRun({ executionId, spaceId, sessionId, rootCallId, callSeq, commandDigest, cwd, head, branch, exitCode }) {
+      const next = structuredClone(document)
+      const record = next.executions.find(item => item.id === executionId)
+      if (!record || record.spaceId !== spaceId || record.sessionId !== sessionId || record.branch !== branch) return
+      const runs = record.testRuns ?? []
+      record.testRuns = [...runs.slice(-49), { sessionId, rootCallId, callSeq, commandDigest, cwd, head, branch, exitCode }]
+      commit(next)
+    },
+    /**
+     * Register one execution identity per issue and hold one seat for the granted
+     * upstream slot. A retry with the same slot reuses the held seat; a later round
+     * appends a new seat instead of rewriting the released one.
+     */
+    acquireSeat({ space, intake, slot }) {
+      if (!slot || slot.status !== 'granted' || !isNonEmptyString(slot.slotId)) {
+        throw new ExecutionStoreError('SLOT_REQUIRED', '未取得正式任务名额，不登记执行会话。')
+      }
+      const issueKey = `${intake.repoKey}#${intake.number}`
+      const resources = slotResources(slot)
+      if (slot.issueKey !== issueKey || slot.spaceId !== space.id) {
+        throw new ExecutionStoreError('SLOT_MISMATCH', `名额凭据 ${slot.slotId} 不属于 ${issueKey}（空间 ${space.id}）。`)
+      }
+      const existing = find(intake.repoKey, intake.number)
+      const now = new Date().toISOString()
+      if (existing) {
+        if (existing.spaceId !== space.id) {
+          throw new ExecutionStoreError('EXECUTION_OWNERSHIP_CONFLICT', `工单 ${issueKey} 已登记给空间 ${existing.spaceId}，拒绝覆盖。`)
+        }
+        const current = existing.seats.at(-1)
+        if (current.status === 'held') {
+          if (current.slotId !== slot.slotId) {
+            throw new ExecutionStoreError('SEAT_CONFLICT', `工单 ${issueKey} 已持有名额 ${current.slotId}，不能再占用 ${slot.slotId}。`)
+          }
+          return { record: structuredClone(existing), created: false, seat: structuredClone(current) }
+        }
+        const next = structuredClone(document)
+        const target = next.executions.find(item => item.id === existing.id)
+        const seat = { id: `seat-${randomUUID()}`, slotId: slot.slotId, resources, status: 'held', deliveryId: null, acquiredAt: now, releasedAt: null, releaseReason: null, releaseCount: 0, duplicateReleaseAttempts: 0, evidence: null }
+        target.seats.push(seat)
+        target.updatedAt = now
+        commit(next)
+        return { record: structuredClone(target), created: false, seat: structuredClone(seat) }
+      }
+      const seat = { id: `seat-${randomUUID()}`, slotId: slot.slotId, resources, status: 'held', deliveryId: null, acquiredAt: now, releasedAt: null, releaseReason: null, releaseCount: 0, duplicateReleaseAttempts: 0, evidence: null }
+      const record = {
+        id: `execution-${randomUUID()}`,
+        spaceId: space.id,
+        spaceName: space.name,
+        repoKey: intake.repoKey,
+        host: intake.host,
+        owner: intake.owner,
+        repo: intake.repo,
+        number: intake.number,
+        issueKey,
+        dispatchId: `hive-dispatch-${intake.number}-${randomUUID()}`,
+        worktreeId: null,
+        worktreePath: null,
+        branch: null,
+        baseCommit: null,
+        sessionId: null,
+        originalSessionId: null,
+        sessions: [],
+        seats: [seat],
+        deliveries: [],
+        compaction: { count: 0, lastSummarySeq: null, lastEndSeq: null, lastAt: null, lastError: null },
+        autoResendBlocked: false,
+        resume: null,
+        status: 'preparing',
+        attempts: 0,
+        lastError: null,
+        createdAt: now,
+        updatedAt: now,
+      }
+      const next = structuredClone(document)
+      next.executions.push(record)
+      commit(next)
+      return { record: structuredClone(record), created: true, seat: structuredClone(seat) }
+    },
+    /** Idempotently release the latest held seat; repeated attempts are counted and ignored. */
+    releaseSeat(id, { reason, evidence = null }) {
+      const existing = document.executions.find(item => item.id === id)
+      if (!existing) throw new ExecutionStoreError('EXECUTION_NOT_FOUND', `执行登记不存在：${id}`)
+      const current = existing.seats.at(-1)
+      if (!current) throw new ExecutionStoreError('SEAT_NOT_FOUND', `执行登记 ${id} 没有名额记录。`)
+      if (current.status === 'released') {
+        const next = structuredClone(document)
+        const target = next.executions.find(item => item.id === id)
+        target.seats.at(-1).duplicateReleaseAttempts += 1
+        target.updatedAt = new Date().toISOString()
+        commit(next)
+        return { released: false, seat: structuredClone(target.seats.at(-1)), record: structuredClone(target) }
+      }
+      if (!isNonEmptyString(reason)) throw new ExecutionStoreError('RELEASE_REASON_REQUIRED', '释放名额必须记录原因。')
+      const now = new Date().toISOString()
+      const next = structuredClone(document)
+      const target = next.executions.find(item => item.id === id)
+      const seat = target.seats.at(-1)
+      seat.status = 'released'
+      seat.releasedAt = now
+      seat.releaseReason = reason
+      seat.releaseCount = 1
+      seat.evidence = evidence
+      target.updatedAt = now
+      commit(next)
+      return { released: true, seat: structuredClone(seat), record: structuredClone(target) }
+    },
+    /** Apply one controlled transition to an existing registration. Identity and lineage are preserved by callers. */
+    update(id, mutate) {
+      const index = document.executions.findIndex(item => item.id === id)
+      if (index < 0) throw new ExecutionStoreError('EXECUTION_NOT_FOUND', `执行登记不存在：${id}`)
+      const next = structuredClone(document)
+      mutate(next.executions[index])
+      next.executions[index].updatedAt = new Date().toISOString()
+      commit(next)
+      return structuredClone(next.executions[index])
+    },
+    /**
+     * Mark the deliveries of ONE iteration that predate a requirement revision as
+     * stale. Deliveries of another iteration sharing the issue stay untouched.
+     */
+    supersedeDeliveries({ repoKey, number, iterationKey, belowRevision, reason, at = new Date().toISOString() }) {
+      const existing = find(repoKey, number)
+      if (!existing) return { record: null, superseded: [] }
+      const next = structuredClone(document)
+      const target = next.executions.find(item => item.id === existing.id)
+      const superseded = []
+      for (const delivery of target.deliveries) {
+        if (delivery.superseded) continue
+        if (delivery.iteration?.iterationKey !== iterationKey) continue
+        if ((delivery.iteration?.revision ?? 0) >= belowRevision) continue
+        delivery.superseded = { at, byRevision: belowRevision, reason: String(reason ?? '要求已变更') }
+        superseded.push(delivery.id)
+      }
+      if (superseded.length === 0) return { record: structuredClone(existing), superseded }
+      target.updatedAt = at
+      commit(next)
+      return { record: structuredClone(target), superseded }
+    },
+    /**
+     * Explicit human-confirmed clear (/hive-clear-data): reset in-memory and
+     * persisted execution/seat/delivery records atomically.
+     */
+    clearAll() {
+      commit({ version: 1, executions: [] })
+    },
+    /**
+     * Physically drop expired history while preserving replay-relevant state:
+     *  - the latest seat is always kept (held = pending work; released = its
+     *    settle proof and the anti-resume marker the scheduler reads);
+     *  - a delivery bound to a kept seat is kept (full request key, current
+     *    round attribution);
+     *  - unknown/rejected deliveries are kept (unknown-write de-duplication and
+     *    the manual latch they impose);
+     *  - in-flight deliveries without a native end are kept.
+     * Only older settled flow is removed. No status, session lineage or issue
+     * evidence changes, so nothing is auto-closed, authorized or resumed.
+     */
+    pruneHistory({ nowMs = Date.now(), retentionMs = HISTORY_RETENTION_MS } = {}) {
+      const next = structuredClone(document)
+      let seats = 0
+      let deliveries = 0
+      for (const record of next.executions) {
+        const latestSeat = record.seats.at(-1) ?? null
+        record.seats = record.seats.filter(seat => {
+          if (seat === latestSeat || seat.status === 'held') return true
+          if (!isHistoryExpired(seat.releasedAt ?? seat.acquiredAt, nowMs, retentionMs)) return true
+          seats += 1
+          return false
+        })
+        const bound = new Set(record.seats.map(seat => seat.deliveryId).filter(id => typeof id === 'string' && id !== ''))
+        record.deliveries = record.deliveries.filter(delivery => {
+          if (bound.has(delivery.id)) return true
+          if (delivery.status === 'unknown' || delivery.status === 'rejected') return true
+          if (delivery.endSeq === null) return true
+          if (!isHistoryExpired(delivery.acceptedAt ?? delivery.requestedAt, nowMs, retentionMs)) return true
+          deliveries += 1
+          return false
+        })
+      }
+      if (seats > 0 || deliveries > 0) commit(next)
+      return { seats, deliveries }
+    },
+  }
+}

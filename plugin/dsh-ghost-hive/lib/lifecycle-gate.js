@@ -1,0 +1,427 @@
+// Persisted disable window and manual-resume gate for Ghost Hive (T57a / #78).
+//
+// Disabling the Hive bundle disposes this plugin: native DSH keeps running the
+// turns it already started, but nothing Hive-owned may dispatch, resume,
+// supervise, recover, merge, close or clean up afterwards. This module records
+// the window on dispose, then on the next activation reconciles the real native
+// state, Git artifacts and (when readable) the remote version before a human
+// explicitly resumes.
+//
+// It never starts work itself: `canAct()` is the one gate every automatic
+// entry point consults, and it stays closed from the moment of disable until
+// `manualResume()` is called with a CURRENT-turn human instruction bound to
+// the window that was actually reconciled.
+import fs from 'node:fs'
+import path from 'node:path'
+
+export class LifecycleError extends Error {
+  constructor(code, message) {
+    super(message)
+    this.name = 'LifecycleError'
+    this.code = code
+  }
+}
+
+const VERSION = 1
+const PHASES = new Set(['active', 'disabled', 'awaiting-manual-resume'])
+
+function nowIso() { return new Date().toISOString() }
+function isNonEmptyString(value) { return typeof value === 'string' && value !== '' }
+function clone(value) { return value === undefined ? undefined : structuredClone(value) }
+
+function emptyState() {
+  return {
+    version: VERSION,
+    phase: 'active',
+    generation: 0,
+    disabledAt: null,
+    reenabledAt: null,
+    window: null,
+    reconciliations: [],
+    manualResume: null,
+    blocked: {},
+    history: [],
+  }
+}
+
+function validate(state) {
+  if (state === null || typeof state !== 'object' || Array.isArray(state)) throw new LifecycleError('CORRUPT', '生命周期登记必须是对象')
+  if (state.version !== VERSION) throw new LifecycleError('CORRUPT', '不支持的生命周期登记版本：' + String(state.version))
+  if (!PHASES.has(state.phase)) throw new LifecycleError('CORRUPT', '未知生命周期阶段：' + String(state.phase))
+  if (!Number.isSafeInteger(state.generation) || state.generation < 0) throw new LifecycleError('CORRUPT', '生命周期代数无效')
+  if (!Array.isArray(state.reconciliations)) throw new LifecycleError('CORRUPT', '核对记录必须是数组')
+  if (state.phase !== 'active' && (state.window === null || typeof state.window !== 'object')) throw new LifecycleError('CORRUPT', '停用期间缺少现场登记')
+  if (state.window !== null && !Array.isArray(state.window.inFlight)) throw new LifecycleError('CORRUPT', '在途清单必须是数组')
+  return state
+}
+
+function readState(filePath) {
+  if (!fs.existsSync(filePath)) return emptyState()
+  let parsed
+  try { parsed = JSON.parse(fs.readFileSync(filePath, 'utf8')) } catch (error) { throw new LifecycleError('CORRUPT', '生命周期登记无法解析：' + String(error?.message ?? error)) }
+  return validate(parsed)
+}
+
+function mtimeOf(filePath) { try { return fs.statSync(filePath).mtimeMs } catch { return null } }
+
+/**
+ * Open (or create) the persisted lifecycle record. The same file may be opened
+ * by more than one plugin instance (Hive and a probe during a bundle toggle), so
+ * every read refreshes from disk when the file changed underneath.
+ * @param filePath Absolute path of lifecycle.json under the Hive state directory.
+ */
+export function openLifecycleGate(filePath, { now = nowIso } = {}) {
+  if (!isNonEmptyString(filePath)) throw new LifecycleError('PATH_REQUIRED', '生命周期登记需要文件路径')
+  let state = readState(filePath)
+  let lastMtime = mtimeOf(filePath)
+
+  function refresh() {
+    const current = mtimeOf(filePath)
+    if (current !== null && current !== lastMtime) { state = readState(filePath); lastMtime = current }
+  }
+  function persist() {
+    fs.mkdirSync(path.dirname(filePath), { recursive: true })
+    const temp = filePath + '.' + process.pid + '.tmp'
+    fs.writeFileSync(temp, JSON.stringify(state, null, 2) + '\n', { mode: 0o600 })
+    fs.renameSync(temp, filePath)
+    lastMtime = mtimeOf(filePath)
+  }
+
+  return {
+    filePath,
+    snapshot() { refresh(); return clone(state) },
+    /** The single gate every automatic entry point consults. */
+    canAct() { refresh(); return state.phase === 'active' },
+    phase() { refresh(); return state.phase },
+    /** Count a refused automatic action for the evidence trail. */
+    recordBlocked(action) {
+      refresh()
+      const key = isNonEmptyString(action) ? action : 'unknown'
+      state.blocked[key] = (state.blocked[key] ?? 0) + 1
+      persist()
+      return state.blocked[key]
+    },
+    /**
+     * Record the disable window. Called from the dispose effect with a
+     * synchronous snapshot; idempotent while already disabled so a second
+     * cleanup cannot overwrite the original in-flight picture.
+     */
+    beginDisable({ reason = 'plugin-disposed', inFlight = [], settings = null } = {}) {
+      refresh()
+      if (state.phase !== 'active') return clone(state)
+      state.generation += 1
+      state.phase = 'disabled'
+      state.disabledAt = now()
+      state.reenabledAt = null
+      state.manualResume = null
+      state.window = { reason, disabledAt: state.disabledAt, inFlight: clone(inFlight), settings: clone(settings) }
+      state.history.push({ generation: state.generation, event: 'disabled', at: state.disabledAt, reason, inFlight: inFlight.length })
+      persist()
+      return clone(state)
+    },
+    /** Record reconciliation results; never opens the gate. */
+    recordReconciliation({ report, settings = null, generation } = {}) {
+      refresh()
+      if (generation !== undefined && state.generation !== generation) throw new LifecycleError('WINDOW_CHANGED', '停用窗口已变化，请重新核对。')
+      if (state.phase === 'active') throw new LifecycleError('NOT_DISABLED', '没有停用窗口可核对')
+      const at = now()
+      state.phase = 'awaiting-manual-resume'
+      state.reenabledAt = at
+      state.reconciliations.push({ at, settings: clone(settings), ...clone(report) })
+      state.history.push({ generation: state.generation, event: 'reconciled', at, entries: report?.entries?.length ?? 0 })
+      persist()
+      return clone(state)
+    },
+    /** Explicit human resume. Refuses before a reconciliation exists. */
+    manualResume({ note = null } = {}) {
+      refresh()
+      if (state.phase === 'active') return clone(state)
+      if (state.phase !== 'awaiting-manual-resume' || state.reconciliations.length === 0) {
+        throw new LifecycleError('RECONCILE_REQUIRED', '重新启用前必须先核对停用期间的现场与成果')
+      }
+      const at = now()
+      state.phase = 'active'
+      state.manualResume = { at, note: note === null ? null : String(note).slice(0, 500), generation: state.generation }
+      state.history.push({ generation: state.generation, event: 'manual-resume', at })
+      persist()
+      return clone(state)
+    },
+
+    /**
+     * Discard the previous window and receipts while retaining a closed gate.
+     * Start a fresh, empty window so earlier reconciliation and authorization
+     * cannot be replayed against the cleared registry.
+     */
+    clearHistory() {
+      refresh()
+      const wasClosed = state.phase !== 'active'
+      const generation = state.generation + 1
+      state = { ...emptyState(), generation }
+      if (wasClosed) {
+        state.phase = 'disabled'
+        state.disabledAt = now()
+        state.window = { reason: 'data-cleared', disabledAt: state.disabledAt, inFlight: [], settings: null }
+      }
+      persist()
+      return clone(state)
+    },
+  }
+}
+
+/** Bounded digest of the persisted Hive tables, used to spot binding changes across a disable window. */
+export function settingsDigest({ store, intakeStore, executionStore } = {}) {
+  const ids = (list, pick) => (typeof list === 'function' ? list() : []).map(pick).filter(Boolean).sort()
+  const spaceIds = ids(() => store?.listSpaces?.() ?? [], space => space?.id)
+  const intakeKeys = ids(() => intakeStore?.listTakeovers?.() ?? [], record => record?.repoKey && record?.number ? record.repoKey + '#' + record.number : null)
+  const executionKeys = ids(() => executionStore?.list?.() ?? [], record => record?.issueKey)
+  return { spaceIds, intakeKeys, executionKeys }
+}
+
+/** Differences between two settings digests (added/removed entries per table). */
+export function diffSettings(before, after) {
+  const diff = {}
+  for (const key of ['spaceIds', 'intakeKeys', 'executionKeys']) {
+    const a = new Set(before?.[key] ?? [])
+    const b = new Set(after?.[key] ?? [])
+    diff[key] = { added: [...b].filter(item => !a.has(item)), removed: [...a].filter(item => !b.has(item)) }
+  }
+  return diff
+}
+
+function deliveriesOf(record) {
+  return (record?.deliveries ?? []).map(delivery => ({ id: delivery?.id ?? null, status: delivery?.status ?? null, endKind: delivery?.endKind ?? null }))
+}
+
+/**
+ * Synchronously describe work that is still in flight at disable time.
+ * `headCommit(worktreePath)` and `remoteBaseline(worktreePath)` are injected so
+ * the module stays free of Git; a null baseline is later reported as unverified,
+ * never as zero changes.
+ */
+export function describeInFlight({ executionStore, intakeStore, headCommit = () => null, remoteBaseline = null } = {}) {
+  const intakes = typeof intakeStore?.listTakeovers === 'function' ? intakeStore.listTakeovers() : []
+  const records = typeof executionStore?.list === 'function' ? executionStore.list() : []
+  const entries = []
+  for (const record of records) {
+    const seat = record?.seats?.at(-1) ?? null
+    const deliveries = deliveriesOf(record)
+    const openDeliveries = deliveries.filter(delivery => ['pending', 'accepted', 'unknown'].includes(delivery.status))
+    if (seat?.status !== 'held' && openDeliveries.length === 0) continue
+    const intake = intakes.find(item => item?.repoKey === record.repoKey && item?.number === record.number) ?? null
+    let remoteTracking = null
+    if (remoteBaseline !== null && record.worktreePath) {
+      try { remoteTracking = remoteBaseline(record, record.worktreePath) } catch (error) { remoteTracking = { refs: null, error: String(error?.message ?? error).slice(0, 300) } }
+    }
+    entries.push({
+      issueKey: record.issueKey ?? null,
+      spaceId: record.spaceId ?? null,
+      title: intake?.title ?? record.title ?? null,
+      sessionId: record.sessionId ?? null,
+      worktreePath: record.worktreePath ?? null,
+      branch: record.branch ?? null,
+      headCommit: record.worktreePath ? headCommit(record.worktreePath) : null,
+      remoteTracking,
+      seat: seat === null ? null : { slotId: seat.slotId ?? null, status: seat.status ?? null },
+      deliveries,
+      intake: intake === null ? null : { issueState: intake.issueState ?? null, startRequested: intake.startIntent?.requested === true, queueHold: intake.queue?.hold ?? null, hold: intake.hold?.active === true },
+    })
+  }
+  return entries
+}
+
+/** Normalize local remote-tracking and ls-remote ref names to one comparable form. */
+export function normalizeRemoteRefs(refs) {
+  const out = {}
+  for (const [ref, sha] of Object.entries(refs ?? {})) {
+    const key = String(ref).replace(/^refs\/remotes\/[^/]+\//, 'heads/').replace(/^refs\//, '')
+    out[key] = sha
+  }
+  return out
+}
+
+/**
+ * Select the ONE tracking ref that corresponds to the bound branch. Other
+ * branches and HEAD are context only and are never diffed. A missing or
+ * ambiguous mapping is unknown, not a deletion.
+ */
+export function selectRemoteBaseline(remoteTracking) {
+  const refs = remoteTracking?.refs ?? null
+  if (refs === null) return { known: false, reason: remoteTracking?.error ?? 'no-baseline', ref: null, sha: null }
+  const branch = typeof remoteTracking?.branch === 'string' && remoteTracking.branch !== '' ? remoteTracking.branch : null
+  if (branch === null) return { known: false, reason: 'no-bound-branch', ref: null, sha: null }
+  const remoteName = typeof remoteTracking?.remote === 'string' && remoteTracking.remote !== '' ? remoteTracking.remote : null
+  let candidates = Object.entries(refs).filter(([ref]) => ref.startsWith('refs/remotes/') && ref.endsWith('/' + branch))
+  if (remoteName !== null) candidates = candidates.filter(([ref]) => ref.startsWith('refs/remotes/' + remoteName + '/'))
+  if (candidates.length === 0) return { known: false, reason: 'no-tracking-ref', ref: null, sha: null }
+  const shas = new Set(candidates.map(([, sha]) => sha))
+  if (shas.size > 1) return { known: false, reason: 'ambiguous-tracking-ref', ref: null, sha: null }
+  return { known: true, reason: null, ref: 'heads/' + branch, sha: candidates[0][1] }
+}
+
+/**
+ * Compare the recorded baseline with one read of the SAME bound remote branch.
+ * Unreadable, missing-baseline, ambiguous mapping or a changed binding is
+ * reported as unverified - never as unchanged, stopped or deleted.
+ */
+export function compareRemoteVersion({ baseline, read } = {}) {
+  const selected = selectRemoteBaseline(baseline)
+  const base = { baselineKnown: selected.known, ref: selected.ref, before: selected.sha, after: null, changed: [], bindingChanged: false, reason: selected.reason, error: null, url: baseline?.url ?? null }
+  if (read?.error) return { ...base, status: 'unverified', error: read.error }
+  if (!selected.known) return { ...base, status: 'unverified' }
+  if (baseline?.url && read?.url && baseline.url !== read.url) return { ...base, status: 'unverified', bindingChanged: true, reason: 'bound-remote-changed' }
+  if (baseline?.branch && read?.branch && baseline.branch !== read.branch) return { ...base, status: 'unverified', bindingChanged: true, reason: 'bound-branch-changed' }
+  const after = normalizeRemoteRefs(read?.refs)[selected.ref] ?? null
+  const changed = selected.sha === after ? [] : [{ ref: selected.ref, before: selected.sha, after }]
+  return { ...base, status: changed.length > 0 ? 'changed' : 'unchanged', after, changed, url: read?.url ?? baseline?.url ?? null }
+}
+
+/** Compare two remote ref maps; added and removed refs both count as change. */
+export function diffRemoteRefs(before, after) {
+  const a = before ?? {}
+  const b = after ?? {}
+  const keys = new Set([...Object.keys(a), ...Object.keys(b)])
+  return [...keys].filter(key => a[key] !== b[key]).sort().map(ref => ({ ref, before: a[ref] ?? null, after: b[ref] ?? null }))
+}
+
+const GLOBAL_CONTINUE = [
+  /^\s*(?:请)?(?:继续|恢复)\s*(?:Hive|蜂巢|调度|派单)(?:的)?\s*(?:运行|调度|工作|派单)?\s*[!！。.~～]*\s*$/i,
+  /^\s*(?:hive|ghost hive)\s*[:：,]?\s*(?:resume|continue|re-?enable)\s*[!！。.~～]*\s*$/i,
+  /^\s*(?:resume|continue|re-?enable)\s+(?:the\s+)?(?:hive|ghost hive)\s*[!！。.~～]*\s*$/i,
+]
+
+/**
+ * Narrow parser for a GLOBAL Hive continue. Only a direct, current-turn human
+ * command counts: questions, reported speech, conditions and negations never
+ * authorize. It says nothing about per-issue recovery, which keeps #27's own
+ * single-issue authorization.
+ */
+export function analyzeGlobalContinueInstruction(text) {
+  const raw = typeof text === 'string' ? text.trim() : ''
+  if (raw === '') return { kind: 'not-direct', reason: '当回合没有真实用户消息' }
+  if (/[？?]/.test(raw) || /(吗|呢)\s*$/.test(raw)) return { kind: 'discussion', reason: '提问不构成继续授权' }
+  if (/(他说|她说|他们说|请问|你觉得|你认为|建议|要不要|是否应该|是否可以|听说|如果|假如|假设)/.test(raw)) return { kind: 'discussion', reason: '转述、征询或条件不构成继续授权' }
+  if (/(?:不要|别|不用|不必|先别|暂不|拒绝|取消|不继续|不恢复)/.test(raw)) return { kind: 'negated', reason: '指令包含否定子句' }
+  if (!GLOBAL_CONTINUE.some(pattern => pattern.test(raw))) return { kind: 'not-direct', reason: '需要明确的 Hive 全局继续指令（例如「继续 Hive 调度」或「resume hive」）' }
+  return { kind: 'continue' }
+}
+
+/**
+ * The identity contract for a GLOBAL action: a main session (never a subagent)
+ * that is already recorded as a space manager. A dedicated operations account
+ * or entry would be a different contract; this branch has none, so the minimal
+ * native implementation is the registered main session.
+ */
+export function authorizeGlobalOperator({ agent, intakeStore, assertMainSession = null }) {
+  if (typeof assertMainSession === 'function') assertMainSession(agent)
+  const sessionId = agent?.session?.id
+  if (!isNonEmptyString(sessionId)) throw new LifecycleError('MAIN_SESSION_REQUIRED', '请在原生主会话中操作。')
+  const mainIds = new Set((intakeStore?.listTakeovers?.() ?? []).map(record => record?.mainSessionId).filter(Boolean))
+  if (!mainIds.has(sessionId)) throw new LifecycleError('MAIN_SESSION_REQUIRED', 'Hive 全局继续指令只能从已登记的总管主会话下达。')
+  return { sessionId }
+}
+
+/**
+ * Bind a parsed continue to the window that is currently awaiting a human.
+ * The returned verdict carries the generation and disable time; resuming later
+ * re-checks them so an authorization can never apply to a different window.
+ */
+export function bindResumeAuthorization({ lifecycle, userText }) {
+  const verdict = analyzeGlobalContinueInstruction(userText)
+  if (verdict.kind !== 'continue') return verdict
+  const current = lifecycle.snapshot()
+  if (current.phase === 'active') return { kind: 'not-disabled', reason: 'Hive 未处于停用/待继续状态' }
+  if (current.phase !== 'awaiting-manual-resume' || (current.reconciliations ?? []).length === 0) return { kind: 'reconcile-required', reason: '先核对停用期间的现场与成果' }
+  return { kind: 'continue', generation: current.generation, disabledAt: current.disabledAt }
+}
+
+/** Re-check window binding, then open the gate. Refuses stale or forged verdicts. */
+export function manualResumeWithAuthorization({ lifecycle, verdict, note = null }) {
+  if (verdict?.kind !== 'continue') throw new LifecycleError('AUTHORIZATION_REQUIRED', '需要当回合明确的 Hive 全局继续指令')
+  const current = lifecycle.snapshot()
+  if (current.phase !== 'awaiting-manual-resume') throw new LifecycleError('NOT_AWAITING', '当前不处于待人工继续状态')
+  if (current.generation !== verdict.generation || current.disabledAt !== verdict.disabledAt) throw new LifecycleError('WINDOW_CHANGED', '停用窗口在授权后已变化，请重新核对并重新下达继续指令')
+  return lifecycle.manualResume({ note })
+}
+
+/**
+ * Reconcile the disable window against the current world. Read-only: it reads
+ * the persisted ledger, native session state, Git facts and (when injected)
+ * the real remote version, and returns a report for `recordReconciliation`.
+ * Unreadable or missing-baseline evidence is reported as unverified, never as
+ * 'stopped' or 'zero changes'.
+ */
+export async function reconcileDisableWindow({ window, executionStore, intakeStore, nativeState = null, headCommit = () => null, countCommits = () => null, remoteState = null, issueState = null, settings = null, now = nowIso } = {}) {
+  if (window === null || typeof window !== 'object') throw new LifecycleError('NOT_DISABLED', '没有停用窗口可核对')
+  const intakes = typeof intakeStore?.listTakeovers === 'function' ? intakeStore.listTakeovers() : []
+  const entries = []
+  for (const before of window.inFlight ?? []) {
+    const [repoKey, numberText] = String(before.issueKey ?? '').split('#')
+    const number = Number.parseInt(numberText, 10)
+    const record = isNonEmptyString(repoKey) && Number.isSafeInteger(number) && typeof executionStore?.getByIssue === 'function' ? executionStore.getByIssue(repoKey, number) : null
+    const intake = intakes.find(item => item?.repoKey === record?.repoKey && item?.number === record?.number) ?? null
+    let session = null
+    if (nativeState !== null && before.sessionId) {
+      try { session = await nativeState(before.sessionId) } catch (error) { session = { error: String(error?.message ?? error).slice(0, 300) } }
+    }
+    const headAfter = record?.worktreePath ? headCommit(record.worktreePath) : null
+    const newCommits = before.headCommit && headAfter && before.headCommit !== headAfter ? countCommits(before.headCommit, headAfter, record?.worktreePath) : 0
+    const deliveriesAfter = deliveriesOf(record)
+    const newDeliveries = deliveriesAfter.filter(delivery => !before.deliveries.some(old => old.id === delivery.id))
+    let issue = { state: intake?.issueState ?? null, source: 'intake-store', status: intake?.issueState ? 'persisted' : 'unverified', error: null }
+    if (issueState !== null) {
+      try {
+        const read = await issueState({ entry: before, record, intake })
+        issue = read?.state ? { state: read.state, source: read.source ?? 'remote', status: 'verified', error: null } : { state: null, source: read?.source ?? 'remote', status: 'unverified', error: read?.error ?? '未返回工单状态' }
+      } catch (error) { issue = { state: null, source: 'remote', status: 'unverified', error: String(error?.message ?? error).slice(0, 300) } }
+    }
+    let remote = { status: remoteState === null ? 'not-checked' : 'unverified', baselineKnown: false, ref: null, before: null, after: null, changed: [], bindingChanged: false, reason: null, error: before.remoteTracking?.error ?? null, url: null }
+    if (remoteState !== null) {
+      try {
+        const read = await remoteState({ entry: before, record, baseline: before.remoteTracking ?? null })
+        remote = compareRemoteVersion({ baseline: before.remoteTracking ?? null, read })
+      } catch (error) { remote = { ...remote, status: 'unverified', error: String(error?.message ?? error).slice(0, 300) } }
+    }
+    // Tri-state, never a failed read rendered as "stopped".
+    const nativeStatus = session === null || session === undefined || session.error
+      ? 'unverified'
+      : session.running === true
+        ? 'running'
+        : session.listed === false
+          ? 'unverified'
+          : session.listed === true ? 'idle' : 'unverified'
+    entries.push({
+      issueKey: before.issueKey,
+      sessionId: before.sessionId,
+      listed: session?.listed ?? null,
+      nativeRunning: nativeStatus === 'running' ? true : nativeStatus === 'idle' ? false : null,
+      nativeStatus,
+      nativePendingInput: session?.pendingInput ?? null,
+      sessionError: session?.error ?? null,
+      seatBefore: before.seat?.status ?? null,
+      seatAfter: record?.seats?.at(-1)?.status ?? null,
+      headBefore: before.headCommit,
+      headAfter,
+      newCommits,
+      newDeliveries,
+      issueStateBefore: before.intake?.issueState ?? null,
+      issueStateAfter: issue.state,
+      issueStateStatus: issue.status,
+      issueStateSource: issue.source,
+      issueStateError: issue.error,
+      remote,
+      startRequested: intake?.startIntent?.requested === true,
+      queueHold: intake?.queue?.hold ?? null,
+      decision: nativeStatus === 'running' ? 'observe_inflight_no_restart' : nativeStatus === 'idle' ? 'await_manual_resume' : 'unverified_keep_closed',
+    })
+  }
+  const changedArtifacts = entries.filter(entry => entry.newCommits > 0 || entry.newDeliveries.length > 0 || entry.remote.status === 'changed' || (entry.issueStateBefore !== null && entry.issueStateAfter !== null && entry.issueStateBefore !== entry.issueStateAfter)).map(entry => entry.issueKey)
+  const unverified = entries.filter(entry => entry.issueStateStatus === 'unverified' || entry.remote.status === 'unverified').map(entry => entry.issueKey)
+  return {
+    at: now(),
+    entries,
+    changedArtifacts,
+    unverified,
+    stillRunning: entries.filter(entry => entry.nativeRunning).map(entry => entry.issueKey),
+    settings,
+  }
+}

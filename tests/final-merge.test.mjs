@@ -1,0 +1,1139 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
+import { openExecutionStore } from '../plugin/dsh-ghost-hive/lib/execution-store.js'
+import { openIntakeStore } from '../plugin/dsh-ghost-hive/lib/intake-store.js'
+import { openReviewStore, REVIEW_AXES } from '../plugin/dsh-ghost-hive/lib/review-store.js'
+import { openReleaseStore } from '../plugin/dsh-ghost-hive/lib/release-store.js'
+import { openFinalMergeStore } from '../plugin/dsh-ghost-hive/lib/final-merge-store.js'
+import { startIndependentReview, submitReviewRound } from '../plugin/dsh-ghost-hive/lib/review.js'
+import { requestFinalPr } from '../plugin/dsh-ghost-hive/lib/release.js'
+import { approveFinalMerge, approveFinalMergeFromNative, mergeApprovedFinal, finalMergeGate, parseApprovalInstruction, parseApprovalFields, readNativeApprovalTurn } from '../plugin/dsh-ghost-hive/lib/final-merge.js'
+
+const execFileAsync = promisify(execFile)
+const BRANCH = 'issue/38-release'
+const TARGET = 'main'
+const ORIGIN_URL = 'https://github.com/acme-org/service.git'
+
+async function git(cwd, args) {
+  const { stdout } = await execFileAsync('git', ['-C', cwd, ...args], { maxBuffer: 8 * 1024 * 1024 })
+  return stdout.trim()
+}
+
+/** Route Git fetch to the fixture's local bare remote while preserving FETCH_HEAD and the tracking ref. */
+function localFetchExec(localRemote, env) {
+  return async (file, args, options) => {
+    if (file !== 'git' || !args.includes('fetch')) return execFileAsync(file, args, { ...options, env })
+    const fetchIndex = args.indexOf('fetch')
+    const remote = args[fetchIndex + 2]
+    const refspec = args[fetchIndex + 3]
+    const cwd = args[args.indexOf('-C') + 1]
+    const result = await execFileAsync(file, [...args.slice(0, fetchIndex), 'fetch', '--no-tags', localRemote, refspec], { ...options, env })
+    const branch = refspec.startsWith('refs/heads/') ? refspec.slice('refs/heads/'.length).split(':')[0] : refspec
+    const head = (await execFileAsync('git', ['-C', cwd, 'rev-parse', 'FETCH_HEAD'], { env })).stdout.trim()
+    await execFileAsync('git', ['-C', cwd, 'update-ref', 'refs/remotes/' + remote + '/' + branch, head], { env })
+    return result
+  }
+}
+
+function makeSpace(workspacePath, overrides = {}) {
+  return {
+    id: 'space-1',
+    name: 'Alpha 单仓空间',
+    homeRepoMode: false,
+    repo: {
+      workspaceId: 'ws-1',
+      workspacePath,
+      remote: { name: 'origin', url: ORIGIN_URL, host: 'github.com', owner: 'acme-org', repo: 'service' },
+      account: { status: 'verified', login: 'alice', host: 'github.com' },
+      devBranch: { name: TARGET, source: 'local', ref: 'refs/heads/' + TARGET, remote: null },
+      owner: { id: 'owner-1', role: 'repo-owner', displayName: 'service 仓库负责人', sessionId: null },
+    },
+    ...overrides,
+  }
+}
+
+function makeIntake(overrides = {}) {
+  return {
+    id: 'intake-1',
+    spaceId: 'space-1',
+    spaceName: 'Alpha 单仓空间',
+    mainSessionId: 'session-main-1',
+    repoKey: 'github.com/acme-org/service',
+    host: 'github.com',
+    owner: 'acme-org',
+    repo: 'service',
+    repoName: 'service',
+    number: 38,
+    url: 'https://github.com/acme-org/service/issues/38',
+    title: 'T37 deliver approved final candidate',
+    labels: ['hive', 'release'],
+    takeover: { state: 'taken-over', takenOverAt: '2026-12-21T10:00:00.000Z', sessionId: 'session-main-1', model: null },
+    startIntent: { requested: true, requestedAt: '2026-12-21T10:00:01.000Z', sessionId: 'session-main-1', model: null },
+    activity: [],
+    ...overrides,
+  }
+}
+
+function completedAxes() {
+  return Object.fromEntries(REVIEW_AXES.map(key => [key, { checked: true, evidence: key + ' 已对照原需求与候选提交核对。' }]))
+}
+
+async function commitFile(worktree, name, content, message) {
+  fs.writeFileSync(path.join(worktree, name), content)
+  await git(worktree, ['add', name])
+  await git(worktree, ['commit', '-m', message])
+  return git(worktree, ['rev-parse', 'HEAD'])
+}
+
+function prSnapshot(entry) {
+  return {
+    number: entry.number,
+    url: entry.url,
+    state: entry.merged ? 'closed' : 'open',
+    merged: Boolean(entry.merged),
+    mergeCommitSha: entry.mergeCommitSha ?? null,
+    mergeable: entry.mergeableNull ? null : (entry.merged ? true : (entry.mergeable ?? true)),
+    base: { owner: 'acme-org', repo: 'service' },
+    baseRefName: entry.baseRefName,
+    head: { owner: 'acme-org', repo: 'service' },
+    headRefName: entry.headRefName,
+    headSha: entry.headSha,
+  }
+}
+/**
+ * Contract-shaped single-repo adapter. The merge performs a real
+ * --no-ff merge of the pinned PR head into the bare remote's target branch,
+ * so every confirmation must prove the merge commit's parents.
+ */
+function makeAdapter({ remote, registry, issues, login = 'alice', protection = {}, checks = [], failMerge = null, lagParents = false, mergeAdvancesTarget = false, failClose = null, lagCloseRead = false, failIssueReadOnce = false, closeAt = null, closeAppliesThenThrows = false, eventsOverride = null, eventsReadThrows = false, eventTimeMismatch = false, issueEvents = null, mergeableNull = false, onFirstStateRead = null, omit = [] } = {}) {
+  const calls = { authenticate: [], readPr: [], readProtection: [], readCheckConclusions: [], readMergeParents: [], merge: [], closeIssue: [], readIssue: [], readIssueEvents: [], readIntegrationState: [] }
+  const localEvents = issueEvents ?? []
+  let laggedCloseRead = false
+  const adapter = {
+    calls,
+    async authenticate() { calls.authenticate.push({ login }); return { login } },
+    async readPr(request) {
+      calls.readPr.push(request)
+      const found = registry.find(item => item.number === request.number) ?? null
+      if (found && mergeableNull) return { ...prSnapshot(found), mergeable: null }
+      return found ? prSnapshot(found) : null
+    },
+    async readProtection(request) {
+      calls.readProtection.push(request)
+      if (protection instanceof Error) throw protection
+      return protection
+    },
+    async readCheckConclusions(request) { calls.readCheckConclusions.push(request); return checks },
+    async readMergeParents(request) {
+      calls.readMergeParents.push(request)
+      if (lagParents && calls.readMergeParents.length === 1) throw new Error('fixture: parents read lag')
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-hive-parents-'))
+      try {
+        await execFileAsync('git', ['init', '--quiet', dir])
+        await execFileAsync('git', ['-C', dir, 'fetch', '--quiet', remote, 'refs/heads/' + TARGET])
+        const commit = request.sha ?? 'FETCH_HEAD'
+        const stdout = (await execFileAsync('git', ['-C', dir, 'rev-parse', commit + '^1', commit + '^2'])).stdout.trim()
+        return { parents: stdout.split('\n').map(item => item.trim()).filter(Boolean) }
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true })
+      }
+    },
+    async merge(request) {
+      calls.merge.push(request)
+      if (failMerge) throw failMerge
+      const pr = registry.find(item => item.number === request.number)
+      if (!pr || pr.headSha !== request.candidateCommit || pr.merged) {
+        throw Object.assign(new Error('fixture: merge sha rejected'), { code: 'MERGE_REJECTED' })
+      }
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-hive-merge-'))
+      try {
+        await execFileAsync('git', ['clone', remote, dir], { maxBuffer: 8 * 1024 * 1024 })
+        await git(dir, ['config', 'user.email', 'hive@example.test'])
+        await git(dir, ['config', 'user.name', 'Hive Test'])
+        if (mergeAdvancesTarget) {
+          // 模拟核对与实际合入之间正式目标被外部推进：REST 合的是新 tip，回执父节点与登记基准不一致。
+          fs.writeFileSync(path.join(dir, 'raced.txt'), 'raced\n')
+          await git(dir, ['add', '.'])
+          await git(dir, ['commit', '-m', 'chore: raced advance'])
+          await git(dir, ['push', 'origin', TARGET])
+        }
+        try {
+          await execFileAsync('git', ['-C', dir, 'merge', '--no-ff', '--no-edit', request.candidateCommit], { maxBuffer: 8 * 1024 * 1024 })
+        } catch (error) {
+          throw Object.assign(new Error('fixture: 合入冲突 ' + (error?.stderr ?? '')), { code: 'MERGE_CONFLICT' })
+        }
+        await git(dir, ['push', 'origin', TARGET])
+        const mergeCommit = await git(dir, ['rev-parse', 'HEAD'])
+        pr.merged = true
+        pr.mergeCommitSha = mergeCommit
+        return { merged: true, sha: mergeCommit }
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true })
+      }
+    },
+    async closeIssue(request) {
+      calls.closeIssue.push(request)
+      if (failClose) throw failClose
+      const issue = issues.get(request.number) ?? { number: request.number, state: 'open', title: 'T37 deliver approved final candidate', url: 'https://github.com/acme-org/service/issues/38' }
+      const closedAt = closeAt ?? new Date().toISOString()
+      issue.state = 'closed'
+      issue.closedAt = closedAt
+      issues.set(request.number, issue)
+      localEvents.push({ id: 'evt-' + localEvents.length, event: 'closed', actor: login, at: closedAt })
+      if (closeAppliesThenThrows) throw Object.assign(new Error('fixture: 关单写入已生效但响应丢失'), { code: 'CLOSE_UNKNOWN' })
+      // 真实 #42 createGhIntegrationSettleAdapter.closeIssue 返回形状：无 closedBy。
+      return { number: issue.number, state: issue.state, closedAt }
+    },
+    async readIssue(request) {
+      calls.readIssue.push(request)
+      if (failIssueReadOnce && calls.readIssue.length === 1) throw new Error('fixture: issue read failed')
+      if (lagCloseRead && calls.closeIssue.length > 0 && !laggedCloseRead) { laggedCloseRead = true; return { number: request.number, state: 'open', title: 'T37 deliver approved final candidate', url: 'https://github.com/acme-org/service/issues/38' } }
+      const found = issues.get(request.number)
+      return found ? { ...found } : { number: request.number, state: 'open', title: 'T37 deliver approved final candidate', url: 'https://github.com/acme-org/service/issues/38' }
+    },
+    async readIssueEvents(request) {
+      calls.readIssueEvents.push(request)
+      if (eventsReadThrows) throw new Error('fixture: events read failed')
+      if (eventsOverride) return eventsOverride
+      if (eventTimeMismatch) return localEvents.map(entry => ({ ...entry, at: new Date(Date.parse(entry.at) + 10000).toISOString() }))
+      return localEvents.map(entry => ({ ...entry }))
+    },
+    // #42 readIntegrationState 语义的本地实现（真实裸仓）：包含性、恰好双亲、
+    // 真实受影响路径与留存核对；onFirstStateRead 可在首次核对前改写正式分支
+    // （rewrite=分支改写，revert=部分撤销）。
+    async readIntegrationState(request) {
+      calls.readIntegrationState ??= []
+      calls.readIntegrationState.push(request)
+      if (lagParents && calls.readIntegrationState.length === 1) throw new Error('fixture: integration state read lag')
+      if (onFirstStateRead === 'rewrite') {
+        onFirstStateRead = null
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-hive-rewrite-'))
+        try {
+          await execFileAsync('git', ['clone', remote, dir], { maxBuffer: 8 * 1024 * 1024 })
+          await git(dir, ['config', 'user.email', 'hive@example.test'])
+          await git(dir, ['config', 'user.name', 'Hive Test'])
+          await execFileAsync('git', ['-C', dir, 'reset', '--hard', request.baseTip], { maxBuffer: 8 * 1024 * 1024 })
+          await execFileAsync('git', ['-C', dir, 'push', '-f', 'origin', request.branch], { maxBuffer: 8 * 1024 * 1024 })
+        } finally {
+          fs.rmSync(dir, { recursive: true, force: true })
+        }
+      } else if (onFirstStateRead === 'revert') {
+        onFirstStateRead = null
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-hive-partial-revert-'))
+        try {
+          await execFileAsync('git', ['clone', remote, dir], { maxBuffer: 8 * 1024 * 1024 })
+          await git(dir, ['config', 'user.email', 'hive@example.test'])
+          await git(dir, ['config', 'user.name', 'Hive Test'])
+          await git(dir, ['rm', 'feature.js'])
+          await git(dir, ['commit', '-m', 'chore: partial revert of candidate change'])
+          await git(dir, ['push', 'origin', request.branch], { maxBuffer: 8 * 1024 * 1024 })
+        } finally {
+          fs.rmSync(dir, { recursive: true, force: true })
+        }
+      }
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-hive-state-'))
+      try {
+        await execFileAsync('git', ['init', '--quiet', dir])
+        await execFileAsync('git', ['-C', dir, 'fetch', '--quiet', remote, 'refs/heads/' + request.branch], { maxBuffer: 8 * 1024 * 1024 })
+        const tip = (await execFileAsync('git', ['-C', dir, 'rev-parse', 'FETCH_HEAD'])).stdout.trim()
+        const present = await execFileAsync('git', ['-C', dir, 'cat-file', '-e', request.mergeCommit]).then(() => true, error => error?.code === 1 ? false : Promise.reject(error))
+        if (!present) return { tip, containsMerge: false, parents: [], affectedPaths: [], revertedPaths: [], modifiedPaths: [] }
+        const containsMerge = await execFileAsync('git', ['-C', dir, 'merge-base', '--is-ancestor', request.mergeCommit, 'FETCH_HEAD']).then(() => true, error => error?.code === 1 ? false : Promise.reject(error))
+        const parentsText = (await execFileAsync('git', ['-C', dir, 'rev-parse', request.mergeCommit + '^1', request.mergeCommit + '^2'], { maxBuffer: 64 * 1024 })).stdout.trim()
+        const parents = parentsText.split('\n').map(item => item.trim()).filter(Boolean)
+        const nameStatus = (await execFileAsync('git', ['-C', dir, 'diff', '-r', '-M', '--name-status', '-z', request.mergeCommit + '^1', request.mergeCommit], { maxBuffer: 64 * 1024 })).stdout
+        const tokens = nameStatus.split('\0').filter(token => token !== '')
+        const affectedPaths = []
+        for (let i = 0; i < tokens.length; i += 1) {
+          const status = tokens[i]
+          if (status.startsWith('R') || status.startsWith('C')) { affectedPaths.push({ path: tokens[i + 2], prevPath: tokens[i + 1], status: status.startsWith('R') ? 'renamed' : 'copied' }); i += 2 }
+          else affectedPaths.push({ path: tokens[i + 1], prevPath: null, status: status === 'A' ? 'added' : status === 'D' ? 'deleted' : 'modified' }), i += 1
+        }
+        const revertedPaths = []
+        const modifiedPaths = []
+        for (const entry of affectedPaths) {
+          const drifted = await execFileAsync('git', ['-C', dir, 'diff', '--quiet', request.mergeCommit, 'FETCH_HEAD', '--', entry.path]).then(() => false, error => error?.code === 1 ? true : Promise.reject(error))
+          if (!drifted) continue
+          const backToBase = await execFileAsync('git', ['-C', dir, 'diff', '--quiet', request.mergeCommit + '^1', 'FETCH_HEAD', '--', entry.path]).then(() => true, error => error?.code === 1 ? false : Promise.reject(error))
+          if (backToBase) { revertedPaths.push(entry) } else { modifiedPaths.push(entry) }
+        }
+        return { tip, containsMerge, parents, affectedPaths, revertedPaths, modifiedPaths }
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true })
+      }
+    },
+  }
+  for (const name of omit) delete adapter[name]
+  return adapter
+}
+
+async function makeScene(t, { adapterOptions = {} } = {}) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-hive-final-merge-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const remote = path.join(root, 'remote.git')
+  await execFileAsync('git', ['init', '--bare', '-b', 'main', remote], { maxBuffer: 8 * 1024 * 1024 })
+  const repo = path.join(root, 'checkout')
+  fs.mkdirSync(repo)
+  await git(repo, ['init', '-b', 'main'])
+  await git(repo, ['config', 'user.email', 'hive@example.test'])
+  await git(repo, ['config', 'user.name', 'Hive Test'])
+  await commitFile(repo, 'README.md', '# final-merge fixture\n', 'initial')
+  await git(repo, ['remote', 'add', 'origin', remote])
+  await git(repo, ['push', 'origin', 'main'])
+  await git(repo, ['checkout', '-b', 'dev'])
+  await commitFile(repo, 'dev.txt', 'dev base\n', 'dev base')
+  await git(repo, ['push', 'origin', 'dev'])
+  const worktree = path.join(root, 'worktree')
+  await git(repo, ['worktree', 'add', '-b', BRANCH, worktree, 'dev'])
+  const base = await git(worktree, ['rev-parse', 'HEAD'])
+  await git(repo, ['remote', 'set-url', 'origin', ORIGIN_URL])
+  const env = { ...process.env, GIT_CONFIG_NOSYSTEM: '1' }
+  const sceneExec = localFetchExec(remote, env)
+
+  const space = makeSpace(repo)
+  const intake = makeIntake()
+  const intakeStore = openIntakeStore(path.join(root, 'state', 'intakes.json'))
+  intakeStore.takeOver({
+    space,
+    ref: { repoKey: intake.repoKey, host: intake.host, owner: intake.owner, repo: intake.repo, number: intake.number },
+    issue: { url: intake.url, title: intake.title, state: 'OPEN', labels: intake.labels, bodyExcerpt: '', bodyTruncated: false, updatedAt: null },
+    sessionId: 'session-main-1',
+    startRequested: true,
+  })
+
+  const executionStore = openExecutionStore(path.join(root, 'state', 'executions.json'))
+  const acquired = executionStore.acquireSeat({ space, intake, slot: { slotId: 'slot-1', status: 'granted', spaceId: space.id, issueKey: intake.repoKey + '#' + intake.number } })
+  const executionId = acquired.record.id
+  executionStore.update(executionId, next => {
+    next.worktreeId = 'worktree-1'
+    next.worktreePath = worktree
+    next.branch = BRANCH
+    next.baseCommit = base
+    next.status = 'settled'
+    next.sessionId = 'session-executor'
+    next.originalSessionId = 'session-executor'
+    next.sessions = [{ sessionId: 'session-executor', openedAt: '2026-12-21T10:01:00.000Z', reason: 'initial', replaces: null, verifiedAt: '2026-12-21T10:01:01.000Z', workspaceId: 'ws-1' }]
+  })
+  executionStore.releaseSeat(executionId, { reason: 'settled:latest-root-turn-ended' })
+
+  const reviewStore = openReviewStore(path.join(root, 'state', 'reviews.json'))
+  const sessionController = {
+    async list() {
+      return { items: [
+        { sessionId: 'session-executor', parentSessionId: undefined },
+        { sessionId: 'session-reviewer', parentSessionId: undefined },
+      ] }
+    },
+  }
+  const requirements = {
+    source: intake.url,
+    title: intake.title,
+    body: '用户明确批准后向指定正式分支交付精确候选，核对实际结果后关单；批准后候选移动拒绝夹带，目标新增冲突暂停并需重新批准。',
+  }
+  const releaseStore = openReleaseStore(path.join(root, 'state', 'releases.json'))
+  const finalMergeStore = openFinalMergeStore(path.join(root, 'state', 'final-merges.json'))
+  const registry = []
+  const issues = new Map([[intake.number, { number: intake.number, state: 'open', title: intake.title, url: intake.url }]])
+  const issueEvents = []
+
+  let seq = 200
+  const scene = {
+    root, remote, repo, worktree, base, space, intake, intakeStore, executionId, executionStore, reviewStore, releaseStore, finalMergeStore, sessionController, requirements, registry, issues, env, sceneExec,
+    async head() { return git(worktree, ['rev-parse', 'HEAD']) },
+    async remoteTargetHead() { return git(remote, ['rev-parse', TARGET]) },
+    async nativeRun(extra = {}) {
+      seq += 1
+      const head = await this.head()
+      return { sessionId: 'session-executor', seq, command: 'node --test', exitCode: 0, cwd: fs.realpathSync(worktree), head, headBefore: head, statusBefore: '', ...extra }
+    },
+    async passReviewAt(extra = {}) {
+      const started = await startIndependentReview({
+        space, intake, executionStore, reviewStore, sessionController, executionId,
+        reviewer: { sessionId: 'session-reviewer' }, requirements,
+      })
+      const tests = extra.tests ?? [{ command: 'node --test' }]
+      const runs = 'nativeTestRuns' in extra ? extra.nativeTestRuns : [await this.nativeRun({ command: tests[0].command })]
+      const result = await submitReviewRound({
+        reviewStore, reviewId: started.record.id, reviewerSessionId: 'session-reviewer',
+        axes: completedAxes(), findings: extra.findings ?? [], tests, nativeTestRuns: runs, skills: extra.skills ?? ['simplify-design'],
+      })
+      assert.equal(result.round.verdict, 'pass', 'fixture 审查轮次应通过')
+      assert.equal(result.record.status, 'passed')
+      return result.record
+    },
+    adapterFor(options = {}) { return makeAdapter({ remote, registry, issues, issueEvents, ...adapterOptions, ...options }) },
+    async deliverFinalPr(adapter) {
+      const delivery = makePrAdapter({ remote, registry })
+      const result = await requestFinalPr({
+        space, intake, intakeStore, executionStore, reviewStore, releaseStore,
+        deliveryAdapter: delivery, targetBranch: TARGET, evidenceGate: null, exec: sceneExec,
+      })
+      assert.equal(result.record.status, 'created', 'fixture 最终 PR 应先确认创建')
+      return result.record
+    },
+    approveText(candidate) { return '批准合入 repo=github.com/acme-org/service target=main candidate=' + candidate },
+    async approve(adapter, extra = {}) {
+      const candidate = extra.candidate ?? await this.head()
+      const userTurn = extra.userTurn === null ? undefined : (extra.userTurn ?? {
+        sessionId: extra.sessionId ?? 'session-main-1',
+        seq: extra.seq ?? 900,
+        at: '2026-12-22T04:00:00.000Z',
+        text: extra.text ?? this.approveText(candidate),
+      })
+      return approveFinalMerge({
+        space, intake, intakeStore, executionStore, reviewStore, releaseStore, finalMergeStore,
+        mergeAdapter: adapter,
+        userTurn,
+        evidenceGate: extra.evidenceGate ?? null,
+        exec: sceneExec,
+        ...extra.overrides,
+      })
+    },
+    async merge(adapter, extra = {}) {
+      return mergeApprovedFinal({
+        space, intake, intakeStore, executionStore, reviewStore, releaseStore, finalMergeStore,
+        mergeAdapter: adapter,
+        issueAdapter: extra.issueAdapter ?? adapter,
+        targetBranch: extra.targetBranch ?? TARGET,
+        evidenceGate: extra.evidenceGate ?? null,
+        exec: sceneExec,
+        ...extra.overrides,
+      })
+    },
+    async advanceTarget(file, content, message) {
+      const other = path.join(this.root, 'other-' + Math.random().toString(36).slice(2, 8))
+      await execFileAsync('git', ['clone', this.remote, other], { maxBuffer: 8 * 1024 * 1024 })
+      await git(other, ['config', 'user.email', 'hive@example.test'])
+      await git(other, ['config', 'user.name', 'Hive Test'])
+      await commitFile(other, file, content, message)
+      await git(other, ['push', 'origin', 'main'])
+      const head = await git(other, ['rev-parse', 'HEAD'])
+      fs.rmSync(other, { recursive: true, force: true })
+      return head
+    },
+  }
+  return scene
+}
+/** Adapter for the #38 final-PR delivery path (separate from the merge contract). */
+function makePrAdapter({ remote, registry }) {
+  const calls = { create: [], read: [], find: [], pushHead: [] }
+  return {
+    calls,
+    async create(request) {
+      calls.create.push(request)
+      await git(request.worktreePath, ['push', remote, request.candidateCommit + ':refs/heads/' + request.head])
+      const number = 100 + registry.length + 1
+      const entry = { number, url: 'https://github.com/acme-org/service/pull/' + number, headRefName: request.head, headSha: request.candidateCommit, baseRefName: request.base, state: 'open', merged: false }
+      registry.push(entry)
+      return { number, url: entry.url }
+    },
+    async read(request) {
+      calls.read.push(request)
+      const found = registry.find(item => item.number === request.number) ?? null
+      return found ? prSnapshot(found) : null
+    },
+    async find(request) {
+      calls.find.push(request)
+      return registry.filter(item => item.headRefName === request.head && item.baseRefName === request.base).map(prSnapshot)
+    },
+    async pushHead(request) {
+      calls.pushHead.push(request)
+      await git(request.worktreePath, ['push', remote, request.candidateCommit + ':refs/heads/' + request.head])
+      for (const item of registry) {
+        if (item.headRefName === request.head) { item.headSha = request.candidateCommit; item.merged = false; item.mergeCommitSha = null }
+      }
+    },
+  }
+}
+test('FM-1 明确批准绑定精确候选与正式目标（原生用户回合 + 已核实账号）；重复批准幂等复用', async t => {
+  const scene = await makeScene(t)
+  const candidate = await commitFile(scene.worktree, 'feature.js', 'export const ok = true\n', 'feat: candidate')
+  await scene.passReviewAt()
+  const release = await scene.deliverFinalPr()
+  const adapter = scene.adapterFor()
+  const first = await scene.approve(adapter)
+  assert.equal(first.record.status, 'approved')
+  assert.equal(first.record.approval.candidateCommit, candidate)
+  assert.equal(first.record.approval.targetBranch, TARGET)
+  assert.equal(first.record.releaseId, release.id)
+  assert.equal(first.record.approval.approvedBy, 'alice')
+  assert.equal(first.record.approval.source.sessionId, 'session-main-1')
+  assert.equal(first.record.approval.source.seq, 900)
+  assert.equal(first.record.mergeAuthorized, false)
+  assert.equal(first.record.target.head, await scene.remoteTargetHead())
+  const again = await scene.approve(adapter)
+  assert.equal(again.reused, true)
+  assert.equal(again.record.id, first.record.id)
+  assert.equal(scene.finalMergeStore.list().filter(item => item.status === 'approved').length, 1)
+  assert.equal(finalMergeGate(first.record).allowed, false)
+})
+
+test('FM-2 检查全部通过但没有用户明确批准：拒绝合入（APPROVAL_REQUIRED）', async t => {
+  const scene = await makeScene(t)
+  await commitFile(scene.worktree, 'feature.js', 'export const ok = true\n', 'feat: candidate')
+  await scene.passReviewAt()
+  await scene.deliverFinalPr()
+  const adapter = scene.adapterFor()
+  await assert.rejects(scene.merge(adapter), error => error.code === 'APPROVAL_REQUIRED')
+  assert.equal(adapter.calls.merge.length, 0)
+  assert.equal(adapter.calls.closeIssue.length, 0)
+})
+
+test('FM-3 目标分支指令不明确：拒绝（TARGET_BRANCH_AMBIGUOUS）', async t => {
+  const scene = await makeScene(t)
+  await commitFile(scene.worktree, 'feature.js', 'export const ok = true\n', 'feat: candidate')
+  await scene.passReviewAt()
+  await scene.deliverFinalPr()
+  await assert.rejects(scene.merge(scene.adapterFor(), { targetBranch: 'dev' }), error => error.code === 'TARGET_BRANCH_AMBIGUOUS')
+  const approved = await scene.approve(scene.adapterFor())
+  assert.equal(approved.record.status, 'approved')
+  await assert.rejects(scene.merge(scene.adapterFor(), { targetBranch: 'dev' }), error => error.code === 'TARGET_BRANCH_AMBIGUOUS')
+})
+
+test('FM-4 批准后按精确候选合入正式分支（合并提交父节点证明），读回核实后关闭唯一工单', async t => {
+  const scene = await makeScene(t)
+  const candidate = await commitFile(scene.worktree, 'feature.js', 'export const ok = true\n', 'feat: candidate')
+  await scene.passReviewAt()
+  await scene.deliverFinalPr()
+  const targetBefore = await scene.remoteTargetHead()
+  const adapter = scene.adapterFor()
+  await scene.approve(adapter)
+  const result = await scene.merge(adapter)
+  assert.equal(result.merged, true)
+  assert.equal(result.closed, true)
+  assert.equal(result.held, false)
+  assert.equal(result.record.status, 'closed')
+  assert.equal(result.record.merge.headBefore, targetBefore)
+  assert.equal(result.record.mergeAuthorized, false)
+  const mergeCommit = result.record.merge.headAfter
+  assert.notEqual(mergeCommit, candidate, '应产生双父合并提交而非直接落在候选上')
+  assert.equal(await scene.remoteTargetHead(), mergeCommit)
+  await git(scene.repo, ['fetch', scene.remote, 'refs/heads/main:refs/remotes/origin/main'])
+  const parents = (await execFileAsync('git', ['-C', scene.repo, 'rev-parse', mergeCommit + '^1', mergeCommit + '^2'])).stdout.trim().split('\n')
+  assert.equal(parents[0], targetBefore)
+  assert.equal(parents[1], candidate)
+  assert.equal(scene.issues.get(38).state, 'closed')
+  assert.equal(adapter.calls.merge.length, 1)
+  assert.equal(adapter.calls.closeIssue.length, 1)
+  assert.ok(adapter.calls.authenticate.length >= 2)
+  assert.equal(adapter.calls.readProtection.length, 1)
+  assert.equal(adapter.calls.readCheckConclusions.length, 0)
+  assert.equal(finalMergeGate(result.record).allowed, false)
+  assert.equal(scene.finalMergeStore.getActiveByIssue(scene.intake.repoKey, 38), undefined)
+})
+
+test('FM-5 批准 A 后源头前进为 B：拒绝合入，不夹带新候选', async t => {
+  const scene = await makeScene(t)
+  const candidateA = await commitFile(scene.worktree, 'feature.js', 'export const ok = true\n', 'feat: candidate A')
+  await scene.passReviewAt()
+  await scene.deliverFinalPr()
+  const adapter = scene.adapterFor()
+  await scene.approve(adapter)
+  const candidateB = await commitFile(scene.worktree, 'feature.js', 'export const ok = 2\n', 'feat: sneaky B')
+  await assert.rejects(scene.merge(adapter), error => error.code === 'CANDIDATE_MOVED_SINCE_APPROVAL')
+  assert.equal(adapter.calls.merge.length, 0)
+  const active = scene.finalMergeStore.getActiveByIssue(scene.intake.repoKey, 38)
+  assert.equal(active.approval.candidateCommit, candidateA)
+  void candidateB
+})
+
+test('FM-6 受审候选不变但正式目标新增冲突：暂停合入（TARGET_CONFLICT），远端未被改写', async t => {
+  const scene = await makeScene(t)
+  await commitFile(scene.worktree, 'feature.js', 'export const ok = true\n', 'feat: candidate')
+  await scene.passReviewAt()
+  await scene.deliverFinalPr()
+  const adapter = scene.adapterFor()
+  await scene.approve(adapter)
+  const advanced = await scene.advanceTarget('feature.js', 'export const ok = "other"\n', 'feat: conflicting advance')
+  const result = await scene.merge(adapter)
+  assert.equal(result.held, true)
+  assert.equal(result.reason, 'TARGET_CONFLICT')
+  assert.equal(result.record.status, 'approved')
+  assert.equal(result.record.target.head, advanced)
+  assert.equal(await scene.remoteTargetHead(), advanced)
+  assert.equal(adapter.calls.merge.length, 0)
+  assert.equal(adapter.calls.closeIssue.length, 0)
+})
+
+test('FM-7 冲突解决产生候选 B：旧批准拒 B；更新证据并重新批准后 B 完成交付', async t => {
+  const scene = await makeScene(t)
+  const candidateA = await commitFile(scene.worktree, 'feature.js', 'export const ok = true\n', 'feat: candidate A')
+  await scene.passReviewAt()
+  await scene.deliverFinalPr()
+  const adapter = scene.adapterFor()
+  await scene.approve(adapter, { seq: 901 })
+  await scene.advanceTarget('feature.js', 'export const ok = "other"\n', 'feat: conflicting advance')
+  const held = await scene.merge(adapter)
+  assert.equal(held.reason, 'TARGET_CONFLICT')
+  await execFileAsync('git', ['-C', scene.worktree, 'fetch', scene.remote, 'refs/heads/main:refs/remotes/origin/main'])
+  try { await execFileAsync('git', ['-C', scene.worktree, 'merge', 'origin/main']) } catch { /* 冲突退出码 1 属预期 */ }
+  fs.writeFileSync(path.join(scene.worktree, 'feature.js'), 'export const ok = "resolved"\n')
+  await git(scene.worktree, ['add', '.'])
+  await git(scene.worktree, ['commit', '-m', 'fix: resolve target conflict'])
+  const candidateB = await scene.head()
+  assert.notEqual(candidateB, candidateA)
+  await assert.rejects(scene.merge(adapter), error => error.code === 'CANDIDATE_MOVED_SINCE_APPROVAL')
+  await scene.passReviewAt()
+  const delivery = makePrAdapter({ remote: scene.remote, registry: scene.registry })
+  const updated = await requestFinalPr({
+    space: scene.space, intake: scene.intake, intakeStore: scene.intakeStore, executionStore: scene.executionStore,
+    reviewStore: scene.reviewStore, releaseStore: scene.releaseStore,
+    deliveryAdapter: delivery, targetBranch: TARGET, evidenceGate: null, exec: scene.sceneExec,
+  })
+  assert.equal(updated.updated, true)
+  const release = scene.releaseStore.getActiveByIssue(scene.intake.repoKey, 38)
+  assert.equal(updated.record.pullRequest.number, release.pullRequest.number)
+  const approvedB = await scene.approve(adapter, { seq: 902 })
+  assert.equal(approvedB.record.approval.candidateCommit, candidateB)
+  assert.equal(approvedB.superseded, true)
+  const result = await scene.merge(adapter)
+  assert.equal(result.merged, true)
+  assert.equal(result.closed, true)
+  assert.equal(scene.issues.get(38).state, 'closed')
+  const all = scene.finalMergeStore.list()
+  assert.equal(all.filter(item => item.status === 'closed').length, 1)
+  assert.equal(all.filter(item => item.status === 'superseded').length, 1)
+  assert.equal(all.find(item => item.status === 'superseded').approval.candidateCommit, candidateA)
+})
+
+test('FM-8 单仓普通分支无需必需检查即可合入', async t => {
+  const scene = await makeScene(t)
+  await commitFile(scene.worktree, 'feature.js', 'export const ok = true\n', 'feat: candidate')
+  await scene.passReviewAt()
+  await scene.deliverFinalPr()
+  const adapter = scene.adapterFor()
+  const readPr = adapter.readPr.bind(adapter)
+  adapter.readPr = async request => {
+    const pr = await readPr(request)
+    return { ...pr, base: { owner: 'Acme-Org', repo: 'Service' }, head: { owner: 'Acme-Org', repo: 'Service' } }
+  }
+  await scene.approve(adapter)
+  const result = await scene.merge(adapter)
+  assert.equal(result.merged, true)
+  assert.equal(result.closed, true)
+  assert.equal(adapter.calls.merge.length, 1)
+  const repeated = await scene.merge(adapter)
+  assert.equal(repeated.closed, true)
+  assert.equal(adapter.calls.merge.length, 1)
+  assert.equal(adapter.calls.closeIssue.length, 1)
+})
+
+test('FM-9 合入递交未知失败：封条保留，之后只读恢复，绝不重复写', async t => {
+  const scene = await makeScene(t)
+  await commitFile(scene.worktree, 'feature.js', 'export const ok = true\n', 'feat: candidate')
+  await scene.passReviewAt()
+  await scene.deliverFinalPr()
+  const failing = scene.adapterFor({ failMerge: Object.assign(new Error('fixture: timeout'), { code: 'MERGE_UNKNOWN' }) })
+  await scene.approve(failing)
+  const result = await scene.merge(failing)
+  assert.equal(result.held, true)
+  assert.equal(result.reason, 'MERGE_UNKNOWN')
+  assert.equal(result.record.status, 'approved')
+  assert.equal(result.record.receipts.at(-1).state, 'pending')
+  assert.notEqual(result.record.pendingWrite, null, '未知窗口封条必须保留')
+  assert.equal(result.record.mergeAuthorized, false)
+  const retry = await scene.merge(failing)
+  assert.equal(retry.held, true)
+  assert.equal(retry.reason, 'MERGE_UNCONFIRMED')
+  assert.equal(failing.calls.merge.length, 1, '封条存在时绝不再次合入写')
+})
+
+test('FM-10 核对与合入之间目标被外部推进：父节点证明未过，保持待核实，不重写远端', async t => {
+  const scene = await makeScene(t)
+  await commitFile(scene.worktree, 'feature.js', 'export const ok = true\n', 'feat: candidate')
+  await scene.passReviewAt()
+  await scene.deliverFinalPr()
+  const adapter = scene.adapterFor({ mergeAdvancesTarget: true })
+  await scene.approve(adapter)
+  const result = await scene.merge(adapter)
+  assert.equal(result.held, true)
+  assert.equal(result.reason, 'MERGE_PARENTS_MISMATCH')
+  assert.equal(result.record.status, 'approved')
+  assert.equal(result.record.receipts.at(-1).state, 'unmatched')
+  assert.notEqual(result.record.pendingWrite, null)
+  assert.equal(adapter.calls.merge.length, 1)
+  assert.equal(adapter.calls.closeIssue.length, 0)
+  assert.equal(scene.issues.get(38).state, 'open')
+  // 恢复路径同样只读：父节点仍对不上登记基准，继续待核实，零重复写。
+  const retry = await scene.merge(adapter)
+  assert.equal(retry.held, true)
+  assert.equal(retry.reason, 'MERGE_PARENTS_MISMATCH')
+  assert.equal(adapter.calls.merge.length, 1)
+})
+
+test('FM-11 关单读回滞后：写入已落地、第一次读回不可见，只读恢复确认，零重复关单', async t => {
+  const scene = await makeScene(t)
+  await commitFile(scene.worktree, 'feature.js', 'export const ok = true\n', 'feat: candidate')
+  await scene.passReviewAt()
+  await scene.deliverFinalPr()
+  const adapter = scene.adapterFor({ lagCloseRead: true })
+  await scene.approve(adapter)
+  const first = await scene.merge(adapter)
+  assert.equal(first.merged, true)
+  assert.equal(first.closed, false)
+  assert.equal(first.held, true)
+  assert.equal(first.reason, 'CLOSE_UNCONFIRMED')
+  assert.equal(first.record.status, 'merged')
+  assert.notEqual(first.record.pendingWrite, null, '关单未知窗口封条保留')
+  assert.equal(scene.issues.get(38).state, 'closed', '关单写入其实已落地')
+  const second = await scene.merge(adapter)
+  assert.equal(second.record.status, 'closed')
+  assert.equal(second.closed, true)
+  assert.equal(adapter.calls.closeIssue.length, 1, '零重复关单')
+  const replay = await scene.merge(adapter)
+  assert.equal(replay.reused, true)
+  assert.deepEqual(replay.record, second.record)
+  assert.equal(adapter.calls.merge.length, 1)
+  assert.equal(adapter.calls.closeIssue.length, 1)
+})
+
+test('FM-12 批准来源与格式：缺回合/错会话/否定/只说批准/文本 SHA 与实际不符，全部零登记', async t => {
+  const scene = await makeScene(t)
+  const candidateA = await commitFile(scene.worktree, 'feature.js', 'export const ok = true\n', 'feat: candidate A')
+  await scene.passReviewAt()
+  await scene.deliverFinalPr()
+  const adapter = scene.adapterFor()
+  await assert.rejects(scene.approve(adapter, { userTurn: null }), error => error.code === 'APPROVAL_SOURCE_REQUIRED')
+  await assert.rejects(scene.approve(adapter, { sessionId: 'session-other' }), error => error.code === 'APPROVAL_SOURCE_SESSION_MISMATCH')
+  await assert.rejects(scene.approve(adapter, { text: '先别批准合入 repo=github.com/acme-org/service target=main candidate=' + candidateA }), error => error.code === 'APPROVAL_NEGATED')
+  await assert.rejects(scene.approve(adapter, { text: '批准' }), error => error.code === 'APPROVAL_FORMAT_INVALID')
+  await assert.rejects(scene.approve(adapter, { text: '批准合入 repo=github.com/acme-org/service target=main candidate=' + '0'.repeat(40) }), error => error.code === 'APPROVAL_CANDIDATE_MISMATCH')
+  await assert.rejects(scene.approve(adapter, { text: '批准合入 repo=github.com/other/repo target=main candidate=' + candidateA }), error => error.code === 'APPROVAL_REPO_MISMATCH')
+  await assert.rejects(scene.approve(adapter, { text: '批准合入 repo=github.com/acme-org/service target=dev candidate=' + candidateA }), error => error.code === 'APPROVAL_TARGET_MISMATCH')
+  const candidateB = await commitFile(scene.worktree, 'feature.js', 'export const ok = 2\n', 'feat: moved B')
+  await assert.rejects(scene.approve(adapter, { candidate: candidateA }), error => error.code === 'APPROVAL_CANDIDATE_MISMATCH')
+  assert.equal(scene.finalMergeStore.list().length, 0, '全部反例零登记')
+  assert.equal(adapter.calls.merge.length, 0)
+  void candidateB
+})
+
+test('FM-13 账号绑定：未核实账号或当前账号与批准登记不一致时拒绝', async t => {
+  const scene = await makeScene(t)
+  const candidate = await commitFile(scene.worktree, 'feature.js', 'export const ok = true\n', 'feat: candidate')
+  await scene.passReviewAt()
+  await scene.deliverFinalPr()
+  const baseSpace = makeSpace(scene.repo)
+  const unverifiedSpace = makeSpace(scene.repo, { repo: { ...baseSpace.repo, account: { status: 'unverified', login: null, host: 'github.com' } } })
+  const turn = { sessionId: 'session-main-1', seq: 1, at: '2026-12-22T04:00:00.000Z', text: scene.approveText(candidate) }
+  await assert.rejects(approveFinalMerge({
+    space: unverifiedSpace, intake: scene.intake, intakeStore: scene.intakeStore, executionStore: scene.executionStore,
+    reviewStore: scene.reviewStore, releaseStore: scene.releaseStore, finalMergeStore: scene.finalMergeStore,
+    mergeAdapter: scene.adapterFor(), userTurn: turn, exec: scene.sceneExec,
+  }), error => error.code === 'ACCOUNT_UNVERIFIED')
+  const badLogin = scene.adapterFor({ login: 'mallory' })
+  await assert.rejects(scene.approve(badLogin, { userTurn: turn }), error => error.code === 'ACCOUNT_MISMATCH')
+  const adapter = scene.adapterFor()
+  const approved = await scene.approve(adapter)
+  assert.equal(approved.record.approval.approvedBy, 'alice')
+  const drifted = scene.adapterFor({ login: 'alice-wrong' })
+  await assert.rejects(scene.merge(drifted), error => error.code === 'ACCOUNT_MISMATCH')
+  assert.equal(drifted.calls.merge.length, 0)
+})
+
+test('FM-14 缺合入适配器必需方法：整个交付拒绝', async t => {
+  const scene = await makeScene(t)
+  await commitFile(scene.worktree, 'feature.js', 'export const ok = true\n', 'feat: candidate')
+  await scene.passReviewAt()
+  await scene.deliverFinalPr()
+  const incomplete = scene.adapterFor({ omit: ['merge'] })
+  await assert.rejects(scene.approve(incomplete), error => error.code === 'MERGE_ADAPTER_REQUIRED')
+  assert.equal(scene.finalMergeStore.list().length, 0)
+})
+
+test('FM-15 人工同账号提前关单：不算 Hive 回执，零关单写、保持待核实', async t => {
+  const scene = await makeScene(t)
+  await commitFile(scene.worktree, 'feature.js', 'export const ok = true\n', 'feat: candidate')
+  await scene.passReviewAt()
+  await scene.deliverFinalPr()
+  const adapter = scene.adapterFor({ failIssueReadOnce: true })
+  await scene.approve(adapter)
+  const first = await scene.merge(adapter)
+  assert.equal(first.record.status, 'merged')
+  assert.equal(first.reason, 'ISSUE_UNREADABLE')
+  assert.equal(first.record.pendingWrite, null, '关单前读失败不进入写窗口')
+  // 窗口期间人工（同账号）关闭了工单。
+  scene.issues.get(38).state = 'closed'
+  const result = await scene.merge(adapter)
+  assert.equal(result.held, true)
+  assert.equal(result.reason, 'ISSUE_CLOSED_SOURCE_UNVERIFIED')
+  assert.equal(adapter.calls.closeIssue.length, 0, '人工关单不算 Hive 回执，零关单写')
+  assert.equal(scene.finalMergeStore.getActiveByIssue(scene.intake.repoKey, 38).status, 'merged')
+})
+
+test('FM-16 合入已落地但第一次父节点读回不可见：只读恢复确认，合入写零重复', async t => {
+  const scene = await makeScene(t)
+  await commitFile(scene.worktree, 'feature.js', 'export const ok = true\n', 'feat: candidate')
+  await scene.passReviewAt()
+  await scene.deliverFinalPr()
+  const adapter = scene.adapterFor({ lagParents: true })
+  await scene.approve(adapter)
+  const first = await scene.merge(adapter)
+  assert.equal(first.held, true)
+  assert.equal(first.reason, 'INTEGRATION_STATE_UNREADABLE')
+  assert.equal(first.record.status, 'approved')
+  assert.equal(adapter.calls.merge.length, 1, '合入写恰好一次')
+  assert.notEqual(first.record.pendingWrite, null)
+  const second = await scene.merge(adapter)
+  assert.equal(second.record.status, 'merged', '只读恢复确认合入')
+  assert.equal(adapter.calls.merge.length, 1, '恢复零重复合入写')
+  const third = await scene.merge(adapter)
+  assert.equal(third.record.status, 'closed')
+})
+
+test('FM-17 目标在合入后外部前进：合并提交须含于正式目标且父节点正确才确认', async t => {
+  const scene = await makeScene(t)
+  await commitFile(scene.worktree, 'feature.js', 'export const ok = true\n', 'feat: candidate')
+  await scene.passReviewAt()
+  await scene.deliverFinalPr()
+  const adapter = scene.adapterFor({ lagParents: true })
+  await scene.approve(adapter)
+  const first = await scene.merge(adapter)
+  assert.equal(first.reason, 'INTEGRATION_STATE_UNREADABLE')
+  const mergeCommit = await scene.remoteTargetHead()
+  await scene.advanceTarget('after.txt', 'after\n', 'docs: after merge advance')
+  const second = await scene.merge(adapter)
+  assert.equal(second.record.status, 'merged', '目标前进后仍须证明合并提交包含于正式目标')
+  assert.equal(second.record.merge.headAfter, mergeCommit)
+  assert.notEqual(await scene.remoteTargetHead(), mergeCommit)
+})
+
+test('FM-18 登记持久化非法形态全部拒绝加载', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-hive-fmstore-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const file = path.join(root, 'final-merges.json')
+  const base = {
+    version: 1,
+    merges: [{
+      id: 'final-merge-1',
+      spaceId: 'space-1',
+      issueKey: 'github.com/acme-org/service#38',
+      repoKey: 'github.com/acme-org/service',
+      number: 38,
+      releaseId: 'release-1',
+      approval: {
+        candidateCommit: 'a'.repeat(40), targetBranch: 'main', approvedBy: 'alice', approvedAt: '2026-12-21T00:00:00.000Z', instruction: '批准合入',
+        source: { kind: 'native-user-turn', sessionId: 'session-main-1', seq: 1, at: '2026-12-21T00:00:00.000Z' },
+      },
+      target: { branch: 'main', head: 'b'.repeat(40), verifiedAt: '2026-12-21T00:00:00.000Z' },
+      status: 'approved',
+      merge: null,
+      close: null,
+      closeAttempt: null,
+      receipts: [],
+      holdReason: null,
+      pendingWrite: null,
+      mergeAuthorized: false,
+      createdAt: '2026-12-21T00:00:00.000Z',
+      updatedAt: '2026-12-21T00:00:00.000Z',
+      supersededBy: null,
+    }],
+  }
+  for (const mutate of [
+    doc => { doc.merges[0].mergeAuthorized = true },
+    doc => { doc.merges[0].status = 'closed' },
+    doc => { doc.merges[0].approval.candidateCommit = 'not-a-sha' },
+    doc => { doc.merges[0].approval.source = null },
+    doc => { doc.merges[0].receipts = [{ state: 'confirmed', phase: 'merge', prNumber: 1, prUrl: 'u', head: 'c'.repeat(40), base: 'b'.repeat(40), receivedAt: '2026-12-21T00:00:00.000Z', detail: null }] },
+    doc => { doc.merges[0].pendingWrite = { phase: 'merge', candidateCommit: 'd'.repeat(40), base: 'b'.repeat(40), prNumber: 1, at: '2026-12-21T00:00:00.000Z', watermark: null } },
+    doc => { doc.merges[0].close = { at: '2026-12-21T00:00:00.000Z' } },
+    doc => { doc.merges[0].closeAttempt = { number: 39, state: 'closed', closedAt: '2026-12-21T00:00:00.000Z', closedBy: 'alice', responseAt: '2026-12-21T00:00:00.000Z' } },
+  ]) {
+    const doc = structuredClone(base)
+    mutate(doc)
+    fs.writeFileSync(file, JSON.stringify(doc))
+    assert.throws(() => openFinalMergeStore(file), /invalid final-merge store/, '非法形态应拒绝加载')
+  }
+})
+
+test('FM-19 解析器单测：格式、否定与字段', async t => {
+  const repoKey = 'github.com/acme-org/service'
+  const sha = 'a'.repeat(40)
+  assert.deepEqual(parseApprovalInstruction('批准合入 repo=' + repoKey + ' target=main candidate=' + sha, { repoKey, targetBranch: 'main' }), { candidateCommit: sha })
+  assert.throws(() => parseApprovalInstruction('批准 repo=' + repoKey + ' target=main candidate=' + sha, { repoKey, targetBranch: 'main' }), error => error.code === 'APPROVAL_FORMAT_INVALID')
+  assert.throws(() => parseApprovalInstruction('暂不批准合入 repo=' + repoKey + ' target=main candidate=' + sha, { repoKey, targetBranch: 'main' }), error => error.code === 'APPROVAL_NEGATED')
+  assert.throws(() => parseApprovalInstruction('批准合入 repo=github.com/a/b target=main candidate=' + sha, { repoKey, targetBranch: 'main' }), error => error.code === 'APPROVAL_REPO_MISMATCH')
+  assert.throws(() => parseApprovalInstruction('批准合入 repo=' + repoKey + ' target=dev candidate=' + sha, { repoKey, targetBranch: 'main' }), error => error.code === 'APPROVAL_TARGET_MISMATCH')
+  assert.throws(() => parseApprovalInstruction('批准合入 repo=' + repoKey + ' target=main candidate=abc123', { repoKey, targetBranch: 'main' }), error => error.code === 'APPROVAL_FORMAT_INVALID')
+})
+
+test('FM-20 关单响应完全丢失且同账号人工已关闭：只报远端已关闭来源待核实，零重发不假装系统已关', async t => {
+  const scene = await makeScene(t)
+  await commitFile(scene.worktree, 'feature.js', 'export const ok = true\n', 'feat: candidate')
+  await scene.passReviewAt()
+  await scene.deliverFinalPr()
+  const adapter = scene.adapterFor({ closeAppliesThenThrows: true, closeAt: '2026-12-22T05:00:00.000Z' })
+  await scene.approve(adapter)
+  const first = await scene.merge(adapter)
+  assert.equal(first.merged, true)
+  assert.equal(first.closed, false)
+  assert.equal(first.reason, 'CLOSE_UNKNOWN')
+  assert.equal(first.record.status, 'merged')
+  assert.equal(first.record.closeAttempt, null, '响应丢失时没有本次操作的归因回执')
+  assert.notEqual(first.record.pendingWrite, null, '关单封条保留')
+  assert.equal(scene.issues.get(38).state, 'closed', '同账号人工/外部已把工单关闭')
+  const second = await scene.merge(adapter)
+  assert.equal(second.closed, false)
+  assert.equal(second.reason, 'ISSUE_CLOSED_SOURCE_UNVERIFIED')
+  assert.equal(second.record.status, 'merged')
+  assert.match(second.record.holdReason.detail, /远端已关闭，来源待核实/)
+  const third = await scene.merge(adapter)
+  assert.equal(third.reason, 'ISSUE_CLOSED_SOURCE_UNVERIFIED')
+  assert.equal(adapter.calls.closeIssue.length, 1, '零重发关单')
+})
+
+test('FM-21 关单成功响应保留但首次读回滞后：回执持久保存并只读恢复确认；事件不匹配则来源待核实', async t => {
+  const scene = await makeScene(t)
+  await commitFile(scene.worktree, 'feature.js', 'export const ok = true\n', 'feat: candidate')
+  await scene.passReviewAt()
+  await scene.deliverFinalPr()
+  const adapter = scene.adapterFor({ lagCloseRead: true, closeAt: '2026-12-22T05:10:00.000Z' })
+  await scene.approve(adapter)
+  const first = await scene.merge(adapter)
+  assert.equal(first.merged, true)
+  assert.equal(first.closed, false)
+  assert.equal(first.reason, 'CLOSE_UNCONFIRMED')
+  assert.deepEqual({ number: first.record.closeAttempt.number, closedAt: first.record.closeAttempt.closedAt }, { number: 38, closedAt: '2026-12-22T05:10:00.000Z' })
+  const second = await scene.merge(adapter)
+  assert.equal(second.closed, true)
+  assert.equal(second.record.status, 'closed')
+  assert.equal(adapter.calls.closeIssue.length, 1, '零重复关单')
+  assert.ok(second.record.receipts.at(-1).detail.includes('稳定关闭事件 id=evt-0'))
+  assert.equal(second.record.mergeAuthorized, false)
+})
+
+test('FM-22 关单事件时间不匹配（同账号不同时间）或事件不可读：不算本次归因', async t => {
+  const scene = await makeScene(t)
+  await commitFile(scene.worktree, 'feature.js', 'export const ok = true\n', 'feat: candidate')
+  await scene.passReviewAt()
+  await scene.deliverFinalPr()
+  const mismatch = scene.adapterFor({ eventTimeMismatch: true, closeAt: '2026-12-22T05:20:00.000Z' })
+  await scene.approve(mismatch)
+  const first = await scene.merge(mismatch)
+  assert.equal(first.closed, false)
+  assert.equal(first.reason, 'ISSUE_CLOSED_SOURCE_UNVERIFIED')
+  assert.equal(first.record.status, 'merged')
+  assert.equal(mismatch.calls.closeIssue.length, 1)
+  const again = await scene.merge(mismatch)
+  assert.equal(again.reason, 'ISSUE_CLOSED_SOURCE_UNVERIFIED')
+  assert.equal(mismatch.calls.closeIssue.length, 1, '归因不符时零重发')
+  // 事件读取暂时不可用：水位预读失败即不写入（关单写零次）。
+  const scene2 = await makeScene(t)
+  await commitFile(scene2.worktree, 'feature.js', 'export const ok = true\n', 'feat: candidate')
+  await scene2.passReviewAt()
+  await scene2.deliverFinalPr()
+  const evThrows = scene2.adapterFor({ eventsReadThrows: true })
+  await scene2.approve(evThrows)
+  const pendingEv = await scene2.merge(evThrows)
+  assert.equal(pendingEv.closed, false)
+  assert.equal(pendingEv.reason, 'ISSUE_EVENTS_UNREADABLE')
+  assert.equal(pendingEv.record.pendingWrite, null, '水位不可读时不落写封条')
+  assert.equal(evThrows.calls.closeIssue.length, 0, '水位不可读时零关单写')
+  // 事件读取恢复（同一 fixtures）：首次关单写成功并完成归因确认，全程恰好一次写。
+  const recovered = scene2.adapterFor()
+  const done = await scene2.merge(recovered)
+  assert.equal(done.closed, true)
+  assert.equal(recovered.calls.closeIssue.length, 1)
+})
+
+test('FM-23 批准文本精确锚定：64 位 SHA 整串、不得截断为 40 位、尾随命令/转述/引用/问句皆非授权', async t => {
+  const repoKey = 'github.com/acme-org/service'
+  const sha40 = 'a'.repeat(40)
+  const sha64 = 'b'.repeat(64)
+  assert.deepEqual(parseApprovalFields('批准合入 repo=' + repoKey + ' target=main candidate=' + sha64), { repo: repoKey, target: 'main', candidateCommit: sha64 })
+  const parsed = parseApprovalInstruction('  批准合入 repo=' + repoKey + ' target=main candidate=' + sha64 + '  ', { repoKey, targetBranch: 'main' })
+  assert.equal(parsed.candidateCommit, sha64, '64 位 SHA 必须整串保留，不能只取前 40 位')
+  assert.throws(() => parseApprovalFields('批准合入 repo=' + repoKey + ' target=main candidate=' + sha64 + 'x'), error => error.code === 'APPROVAL_FORMAT_INVALID')
+  assert.throws(() => parseApprovalFields('批准合入 repo=' + repoKey + ' target=main candidate=' + sha40 + ' 并关闭 #38'), error => error.code === 'APPROVAL_FORMAT_INVALID')
+  assert.throws(() => parseApprovalFields('批准合入 repo=' + repoKey + ' target=main candidate=' + sha40 + ' target=dev'), error => error.code === 'APPROVAL_FORMAT_INVALID')
+  assert.throws(() => parseApprovalFields('用户说「批准合入 repo=' + repoKey + ' target=main candidate=' + sha40 + '」'), error => error.code === 'APPROVAL_FORMAT_INVALID')
+  assert.throws(() => parseApprovalFields('转述：批准合入 repo=' + repoKey + ' target=main candidate=' + sha40), error => error.code === 'APPROVAL_FORMAT_INVALID')
+  assert.throws(() => parseApprovalFields('批准合入 repo=' + repoKey + ' target=main candidate=' + sha40 + '？'), error => error.code === 'APPROVAL_FORMAT_INVALID')
+})
+
+function makeNativeAgent({ sessionId = 'session-main-1', cwd, events, header = {} } = {}) {
+  return { session: { id: sessionId, header: { cwd, ...header }, readEvents: async () => events } }
+}
+function nativeEvents(text, { seq = 40, time = 1797869364687 } = {}) {
+  return [
+    { type: 'turn/start', seq: 39, time: time - 10, data: {} },
+    { type: 'user/message', seq, time, data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text }] } },
+    { type: 'user/message', seq: seq + 1, time: time + 1, data: { role: 'user', source: { kind: 'runtime-context' }, content: [{ type: 'text', text: 'Current working directory: ...' }] } },
+    { type: 'user/message', seq: seq + 2, time: time + 2, data: { role: 'user', source: { kind: 'skill-catalog' }, content: [{ type: 'text', text: 'catalog' }] } },
+  ]
+}
+
+test('FM-24 原生事件读取：只认当前轮次真实用户消息；模型自拟/旧轮次/无事件皆不可批准', async t => {
+  const canonical = '批准合入 repo=github.com/acme-org/service target=main candidate=' + 'a'.repeat(40)
+  const ok = await readNativeApprovalTurn(makeNativeAgent({ cwd: '/tmp/x', events: nativeEvents(canonical) }))
+  assert.deepEqual({ sessionId: ok.sessionId, seq: ok.seq, text: ok.text }, { sessionId: 'session-main-1', seq: 40, text: canonical })
+  assert.equal(ok.at, new Date(1797869364687).toISOString())
+  // 旧轮次：turn/end 先于任何用户消息被读到 → 拒绝
+  const oldTurn = [
+    { type: 'turn/start', seq: 1, time: 1000, data: {} },
+    { type: 'user/message', seq: 2, time: 1001, data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: canonical }] } },
+    { type: 'assistant/message', seq: 3, time: 1002, data: { content: [{ type: 'text', text: 'done' }] } },
+    { type: 'turn/end', seq: 4, time: 1003, data: {} },
+    { type: 'turn/start', seq: 5, time: 1004, data: {} },
+  ];
+  await assert.rejects(readNativeApprovalTurn(makeNativeAgent({ cwd: '/tmp/x', events: oldTurn })), error => error.code === 'APPROVAL_SOURCE_REQUIRED')
+  // 模型自拟文本（assistant）不进入当前用户回合读取；无用户消息即拒绝
+  const modelOnly = [
+    { type: 'turn/start', seq: 10, time: 2000, data: {} },
+    { type: 'assistant/message', seq: 11, time: 2001, data: { role: 'assistant', source: { kind: 'model' }, content: [{ type: 'text', text: canonical }] } },
+  ];
+  await assert.rejects(readNativeApprovalTurn(makeNativeAgent({ cwd: '/tmp/x', events: modelOnly })), error => error.code === 'APPROVAL_SOURCE_REQUIRED')
+  // 用户只说了别的：读回的是用户原话，不是被模型注入的批准文本
+  const chatty = await readNativeApprovalTurn(makeNativeAgent({ cwd: '/tmp/x', events: nativeEvents('帮我看看现在交付到哪了') }))
+  assert.equal(chatty.text, '帮我看看现在交付到哪了')
+  assert.throws(() => parseApprovalFields(chatty.text), error => error.code === 'APPROVAL_FORMAT_INVALID')
+  await assert.rejects(readNativeApprovalTurn({ session: { id: 's', readEvents: async () => null } }), error => error.code === 'APPROVAL_SOURCE_REQUIRED')
+})
+
+test('FM-25 原生入口：真实事件流 + 原生工作区成员 + 接管台账主会话才登记；非授权会话零登记', async t => {
+  const scene = await makeScene(t)
+  const candidate = await commitFile(scene.worktree, 'feature.js', 'export const ok = true\n', 'feat: candidate')
+  await scene.passReviewAt()
+  await scene.deliverFinalPr()
+  const canonical = '批准合入 repo=github.com/acme-org/service target=main candidate=' + candidate
+  const listSpaces = () => [scene.space]
+  const registry = sessionIds => ({ get: id => id === 'ws-1' ? { path: scene.repo, sessionIds } : null })
+  const native = (agent, overrides = {}) => approveFinalMergeFromNative({
+    agent, listSpaces, workspaceRegistry: registry(['session-main-1']), intakeStore: scene.intakeStore,
+    executionStore: scene.executionStore, reviewStore: scene.reviewStore, releaseStore: scene.releaseStore, finalMergeStore: scene.finalMergeStore,
+    mergeAdapter: scene.adapterFor(), evidenceGate: null, exec: scene.sceneExec, ...overrides,
+  })
+  // 非工作区成员：拒绝
+  await assert.rejects(native(makeNativeAgent({ cwd: scene.repo, events: nativeEvents(canonical) }), { workspaceRegistry: registry([]) }), error => error.code === 'WORKSPACE_MISMATCH')
+  // 子代理/侧会话 header：拒绝
+  await assert.rejects(native(makeNativeAgent({ cwd: scene.repo, events: nativeEvents(canonical), header: { origin: 'subagent' } })), error => error.code === 'MAIN_SESSION_REQUIRED')
+  // 同一工作区但不是登记的空间主会话：拒绝
+  await assert.rejects(native(makeNativeAgent({ sessionId: 'session-intruder', cwd: scene.repo, events: nativeEvents(canonical) }), { workspaceRegistry: registry(['session-main-1', 'session-intruder']) }), error => error.code === 'MAIN_SESSION_MISMATCH')
+  // 模型自拟/旧轮次：零登记
+  await assert.rejects(native(makeNativeAgent({ cwd: scene.repo, events: [{ type: 'turn/start', seq: 1, time: 1000, data: {} }, { type: 'assistant/message', seq: 2, time: 1001, data: { content: [{ type: 'text', text: canonical }] } }] })), error => error.code === 'APPROVAL_SOURCE_REQUIRED')
+  await assert.rejects(native(makeNativeAgent({ cwd: scene.repo, events: nativeEvents('先别批准合入 repo=github.com/acme-org/service target=main candidate=' + candidate) })), error => error.code === 'APPROVAL_NEGATED')
+  assert.equal(scene.finalMergeStore.list().length, 0, '全部非授权反例零登记')
+  // 正向：真实事件形状 + 登记主会话 + 成员工作区 → 唯一登记，来源绑定事件 seq/time
+  const result = await native(makeNativeAgent({ cwd: scene.repo, events: nativeEvents(canonical, { seq: 55, time: 1797869999000 }) }))
+  assert.equal(result.record.status, 'approved')
+  assert.equal(result.record.approval.candidateCommit, candidate)
+  assert.deepEqual({ sessionId: result.record.approval.source.sessionId, seq: result.record.approval.source.seq, at: result.record.approval.source.at }, { sessionId: 'session-main-1', seq: 55, at: new Date(1797869999000).toISOString() })
+  assert.equal(result.record.approval.approvedBy, 'alice')
+})
+
+test('FM-26 已合入后正式分支被改写：首次关单前复核拒绝（INTEGRATION_STATE_DRIFTED），零关单写', async t => {
+  const scene = await makeScene(t)
+  await commitFile(scene.worktree, 'feature.js', 'export const ok = true\n', 'feat: candidate')
+  await scene.passReviewAt()
+  await scene.deliverFinalPr()
+  const blocker = scene.adapterFor({ eventsReadThrows: true })
+  await scene.approve(blocker)
+  const merged = await scene.merge(blocker)
+  assert.equal(merged.record.status, 'merged')
+  assert.equal(blocker.calls.closeIssue.length, 0)
+  const rewritten = scene.adapterFor({ onFirstStateRead: 'rewrite' })
+  const drifted = await scene.merge(rewritten)
+  assert.equal(drifted.held, true)
+  assert.equal(drifted.reason, 'INTEGRATION_STATE_DRIFTED')
+  assert.equal(drifted.record.status, 'merged')
+  assert.equal(rewritten.calls.closeIssue.length, 0, '分支改写后首次关单不得写')
+  const again = await scene.merge(rewritten)
+  assert.equal(again.reason, 'INTEGRATION_STATE_DRIFTED')
+  assert.equal(rewritten.calls.closeIssue.length, 0)
+})
+
+test('FM-27 已合入后候选改动被部分撤销：关单前复核拒绝（INTEGRATION_REVERTED），零关单写', async t => {
+  const scene = await makeScene(t)
+  await commitFile(scene.worktree, 'feature.js', 'export const ok = true\n', 'feat: candidate')
+  await scene.passReviewAt()
+  await scene.deliverFinalPr()
+  const blocker = scene.adapterFor({ eventsReadThrows: true })
+  await scene.approve(blocker)
+  const merged = await scene.merge(blocker)
+  assert.equal(merged.record.status, 'merged')
+  const reverted = scene.adapterFor({ onFirstStateRead: 'revert' })
+  const drifted = await scene.merge(reverted)
+  assert.equal(drifted.reason, 'INTEGRATION_STATE_DRIFTED')
+  assert.equal(drifted.record.holdReason.code, 'INTEGRATION_STATE_DRIFTED')
+  assert.match(drifted.record.holdReason.detail, /INTEGRATION_REVERTED/)
+  assert.equal(reverted.calls.closeIssue.length, 0)
+})
+
+test('FM-29 同一 SHA 的另一份最终 PR 登记不能沿用旧批准', async t => {
+  const scene = await makeScene(t)
+  await commitFile(scene.worktree, 'feature.js', 'export const ok = true\n', 'feat: candidate')
+  await scene.passReviewAt()
+  const delivered = await scene.deliverFinalPr()
+  const adapter = scene.adapterFor()
+  await scene.approve(adapter)
+  const swapped = { ...delivered, id: 'different-final-release', pullRequest: { ...delivered.pullRequest, number: delivered.pullRequest.number + 1 } }
+  const releaseStore = { ...scene.releaseStore, getActiveByIssue: () => swapped }
+  await assert.rejects(scene.merge(adapter, { overrides: { releaseStore } }), error => error.code === 'RELEASE_CANDIDATE_MISMATCH')
+  assert.equal(adapter.calls.readPr.length, 0)
+  assert.equal(adapter.calls.merge.length, 0)
+  assert.equal(adapter.calls.closeIssue.length, 0)
+})
+
+test('FM-28 PR mergeable 未知（null）必须明确 true 才写：未知零写', async t => {
+  const scene = await makeScene(t)
+  await commitFile(scene.worktree, 'feature.js', 'export const ok = true\n', 'feat: candidate')
+  await scene.passReviewAt()
+  await scene.deliverFinalPr()
+  const unknown = scene.adapterFor({ mergeableNull: true })
+  await scene.approve(unknown)
+  const held = await scene.merge(unknown)
+  assert.equal(held.held, true)
+  assert.equal(held.reason, 'PR_STATE_UNKNOWN')
+  assert.equal(unknown.calls.merge.length, 0, 'mergeable 未知零写')
+  const clear = scene.adapterFor()
+  const result = await scene.merge(clear)
+  assert.equal(result.merged, true)
+  assert.equal(result.closed, true)
+})
+
+test('FM-30 必需检查失败或规则不可读时零写，通过后才合入', async t => {
+  const scene = await makeScene(t)
+  await commitFile(scene.worktree, 'feature.js', 'export const ok = true\n', 'feat: candidate')
+  await scene.passReviewAt()
+  await scene.deliverFinalPr()
+  const protection = { required_status_checks: { strict: false, contexts: ['ci'] } }
+  const unreadable = scene.adapterFor({ protection: new Error('fixture: rules unavailable') })
+  await scene.approve(unreadable)
+  assert.equal((await scene.merge(unreadable)).reason, 'PROTECTION_UNPROVED')
+  assert.equal(unreadable.calls.merge.length, 0)
+  const failing = scene.adapterFor({ protection, checks: [{ name: 'ci', conclusion: 'failure' }] })
+  assert.equal((await scene.merge(failing)).reason, 'PROTECTION_CHECK_UNSATISFIED')
+  assert.equal(failing.calls.merge.length, 0)
+  assert.equal(failing.calls.closeIssue.length, 0)
+  const passing = scene.adapterFor({ protection, checks: [{ name: 'ci', conclusion: 'success' }] })
+  assert.equal((await scene.merge(passing)).closed, true)
+  assert.equal(passing.calls.merge.length, 1)
+})
+
+test('FM-31 重开、后续人工关单或候选前进时不会复用历史关单回执', async t => {
+  const scene = await makeScene(t)
+  await commitFile(scene.worktree, 'feature.js', 'export const ok = true\n', 'feat: candidate')
+  await scene.passReviewAt()
+  await scene.deliverFinalPr()
+  const events = []
+  const adapter = scene.adapterFor({ issueEvents: events })
+  await scene.approve(adapter)
+  const { record } = await scene.merge(adapter)
+  assert.equal((await scene.merge(adapter)).reused, true)
+  const issue = scene.issues.get(scene.intake.number)
+  scene.issues.set(scene.intake.number, { ...issue, state: 'open' })
+  await assert.rejects(scene.merge(adapter), { code: 'APPROVAL_REQUIRED' })
+  scene.issues.set(scene.intake.number, issue)
+  events.push({ id: '999999', event: 'closed', actor: 'alice', at: new Date().toISOString() })
+  await assert.rejects(scene.merge(adapter), { code: 'APPROVAL_REQUIRED' })
+  events.pop()
+  await commitFile(scene.worktree, 'feature.js', 'export const ok = false\n', 'feat: rework candidate')
+  await assert.rejects(scene.merge(adapter), { code: 'APPROVAL_REQUIRED' })
+  assert.equal(scene.finalMergeStore.list().at(-1).id, record.id)
+  assert.equal(adapter.calls.merge.length, 1)
+  assert.equal(adapter.calls.closeIssue.length, 1)
+})

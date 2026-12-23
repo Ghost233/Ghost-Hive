@@ -1,0 +1,6 @@
+# Ghost Hive recheck probe bundle: one Host-only row. The isolated launcher supplies
+# its config through a temporary --patch overlay; nothing is installed into ~/.dsh.
+- insert:
+    - id: hive-recheck-probe
+      name: '@local/hive-recheck-probe'
+      config: {}
