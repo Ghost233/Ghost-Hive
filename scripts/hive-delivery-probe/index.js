@@ -1,6 +1,7 @@
 // Loopback control bridge for the single-repository development acceptance.
 // Creates native sessions, sends fixture user turns and reads persisted results.
 import fs from 'node:fs'
+import { workspaceDirectory } from '../../plugin/dsh-ghost-hive/lib/workspace.js'
 import http from 'node:http'
 import path from 'node:path'
 import crypto from 'node:crypto'
@@ -81,19 +82,28 @@ export function apply(ctx, config) {
       const url = new URL(req.url ?? '/', 'http://127.0.0.1')
       if (req.method === 'GET' && url.pathname === '/status') {
         const rows = (await ctx.sessionController.list({}, AbortSignal.timeout(20_000))).items.map(item => ({ sessionId: item.sessionId, parentSessionId: item.parentSessionId ?? null, origin: item.origin ?? null, cwd: item.cwd ?? null }))
-        const workspaces = ctx.workspaceRegistry.list().map(item => ({ id: item.id, path: item.path, sessionIds: item.sessionIds ?? [] }))
+        const workspaces = ctx.workspaceRegistry.list().map(item => ({
+          id: item.id, path: workspaceDirectory(ctx.workspaceRegistry, item), sessionIds: item.sessionIds ?? [],
+          directoryCount: item.defaultEnvironmentId === undefined ? 1 : ctx.workspaceRegistry.environments.get(item.defaultEnvironmentId).resources.length,
+        }))
         sendJson(res, 200, { ok: true, sessions: rows, workspaces, ...snapshot() })
         return
       }
       if (req.method === 'POST' && url.pathname === '/arm') {
         // 登记绑定工作区并创建真实原生主会话（真实 workspace/session 服务）；空间由原生工具在回合中创建绑定。
         const ws = await ctx.workspaceRegistry.create(workspacePath, 'delivery probe checkout')
+        if (ws.defaultEnvironmentId !== undefined) {
+          const extra = fs.mkdtempSync(path.join(stateDir, 'extra-root-'))
+          await ctx.workspaceRegistry.environments.setResources(ws.defaultEnvironmentId, [
+            { kind: 'dir', path: workspacePath }, { kind: 'dir', path: extra },
+          ])
+        }
         const session = await ctx.sessionController.create({ workspaceId: ws.id })
         sendJson(res, 200, { ok: true, mainSessionId: session.sessionId, workspaceId: ws.id })
         return
       }
       if (req.method === 'POST' && url.pathname === '/reviewer') {
-        const workspace = ctx.workspaceRegistry.list().find(item => fs.realpathSync(item.path) === workspacePath)
+        const workspace = ctx.workspaceRegistry.list().find(item => workspaceDirectory(ctx.workspaceRegistry, item) === workspacePath)
         if (!workspace) throw new Error('review workspace is not registered')
         const reviewer = await ctx.sessionController.create({ workspaceId: workspace.id })
         sendJson(res, 200, { sessionId: reviewer.sessionId })

@@ -302,6 +302,33 @@ test('creates the execution session as a member of the worktree workspace', asyn
   assert.equal(deps.sessionController.calls.created[0].workspaceId, workspace.id)
 })
 
+test('alpha: a task reuses its exact workspace across duplicate directories and refuses environment drift', async t => {
+  const registry = makeWorkspaceRegistry()
+  const deps = makeDeps(t, { workspaceRegistry: registry })
+  const dir = fs.realpathSync(deps.worktreePath)
+  const workspace = await registry.create(dir, 'task')
+  workspace.defaultEnvironmentId = 'env'
+  delete workspace.path
+  const resources = [{ kind: 'dir', path: dir }]
+  registry.environments = { mainDirectory: () => resources[0].path, get: () => ({ resources }) }
+  const create = deps.sessionController.create.bind(deps.sessionController)
+  deps.sessionController.create = args => create({ ...args, cwd: dir })
+  const record = await deps.dispatch()
+  assert.equal(record.sessions.at(-1).workspaceId, workspace.id)
+  assert.equal(registry.items.length, 1)
+  registry.items.unshift({ ...workspace, id: 'other', sessionIds: [] })
+  assert.equal((await deps.dispatch({ deliveryId: 'delivery-2', slot: deps.slotFor('slot-2') })).sessionId, record.sessionId)
+  const beforePrompt = () => { resources.push({ kind: 'dir', path: '/unrelated' }) }
+  const retry = { deliveryId: 'delivery-3', slot: deps.slotFor('slot-3') }
+  await assert.rejects(deps.dispatch({ ...retry, beforePrompt }), /执行工作区/)
+  await assert.rejects(deps.dispatch(retry), /执行工作区/)
+  assert.equal(deps.sessionController.calls.created.length, 1)
+  assert.equal(deps.sessionController.calls.prompted.length, 2)
+  resources.pop()
+  assert.equal((await deps.dispatch(retry)).sessionId, record.sessionId)
+  assert.equal(deps.sessionController.calls.prompted.length, 3)
+})
+
 test('a workspace that cannot account the session fails the dispatch instead of pretending membership', async (t) => {
   const badRegistry = makeWorkspaceRegistry()
   const original = badRegistry.create.bind(badRegistry)
