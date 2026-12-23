@@ -363,6 +363,10 @@ window.__ModuleLoader__.load({
         saveSpace: '保存空间信息',
         saving: '保存中…',
         savedSpace: '空间信息已保存。',
+        removeSpace: '删除项目空间', confirmRemove: '确认删除', removedSpace: '已删除项目空间', deletingSpace: '删除中…',
+        removeHint: '此操作不可撤销。仅删除 Hive 空间及其绑定，保留仓库、工作树、分支、会话和工单记录。',
+        swarm: '工单蜂巢', freeze: '暂停动画', playMotion: '播放动画', swarmHint: '选择蜂格查看工单',
+        swarmEmpty: '暂无匹配工单',
         savedRepo: '仓库配置已保存，仓库归属与凭据未变更。',
         modeSingle: '单仓',
         modeHome: 'Home Repo 多仓',
@@ -821,6 +825,10 @@ window.__ModuleLoader__.load({
         saveSpace: 'Save space settings',
         saving: 'Saving…',
         savedSpace: 'Space settings saved.',
+        removeSpace: 'Delete space', confirmRemove: 'Confirm deletion', removedSpace: 'Deleted space', deletingSpace: 'Deleting…',
+        removeHint: 'This permanently removes the Hive space and its bindings. Repositories, worktrees, branches, sessions and issue history are kept.',
+        swarm: 'Issue hive', freeze: 'Pause motion', playMotion: 'Play motion', swarmHint: 'Select a cell to inspect an issue',
+        swarmEmpty: 'No matching issues',
         savedRepo: 'Repository settings saved; ownership and credentials were not changed.',
         modeSingle: 'Single repo',
         modeHome: 'Home Repo multi-repo',
@@ -1312,6 +1320,35 @@ window.__ModuleLoader__.load({
       return 'single'
     }
 
+    const SWARM_CSS = `
+.hive-page .hive-remove { color:var(--dsw-alias-state-danger-primary,#db465c); border-color:currentColor }
+.hive-page .hive-confirm { color:inherit;background:var(--dsw-alias-bg-layer-1);border:1px solid var(--dsw-alias-border-l2);border-radius:16px;width:min(390px,85vw);padding:22px;overflow-wrap:anywhere;line-height:1.6 }
+.hive-confirm::backdrop { background:#10182866 }
+.hive-page .hive-confirm [role=alert] { color:var(--dsw-alias-state-danger-primary,#db465c) }
+.hive-page .hive-swarm { padding:14px 18px;min-width:0;container-type:inline-size;background-image:radial-gradient(color-mix(in srgb,currentColor 9%,transparent) 1px,transparent 1px);background-size:16px 16px }
+.hive-swarm header,.hive-swarm footer {display:flex;align-items:center;gap:10px;flex-wrap:wrap;font-size:13px;overflow-wrap:anywhere}
+.hive-swarm header strong {font-size:15px;margin-right:auto}
+.hive-swarm footer { min-height:24px;color:var(--dsw-alias-label-secondary);gap:6px }
+.hive-cells { isolation:isolate;display:grid;grid-auto-flow:column;grid-template-rows:repeat(2,80px);grid-auto-columns:74px;overflow:auto;padding:16px 30px 54px 16px;scroll-snap-type:x proximity }
+.hive-cell { position:relative;display:grid;place-content:center;justify-items:center;gap:2px;box-sizing:border-box;cursor:pointer;border:0;background:none;font:inherit;font-size:13px;color:inherit;width:88px;height:76px;scroll-snap-align:start;outline-offset:-4px }
+.hive-cell:nth-child(4n+3),.hive-cell:nth-child(4n+4) {top:40px}
+.hive-cell:before,.hive-cell:after {content:"";position:absolute;inset:0;clip-path:polygon(0 50%,25% 0,75% 0,100% 50%,75% 100%,25% 100%);background:var(--honey);z-index:-2}
+.hive-cell:after {inset:1.5px;z-index:-1;background:color-mix(in srgb,var(--honey) 12%,var(--dsw-alias-bg-layer-1))}
+.hive-cell:hover:after,.hive-cell:focus-visible:after {inset:3px;background:color-mix(in srgb,var(--honey) 26%,var(--dsw-alias-bg-layer-1))}
+.hive-cell small {font-size:12px;max-width:72px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.hive-cell b {max-width:70px;overflow:hidden;text-overflow:ellipsis}
+.hive-bee {position:absolute;z-index:2;left:0;top:0;offset-path:path("M 22 0 C 50 -7 69 2 80 23 S 83 61 66 76 Q 44 83 22 76 Q -10 46 6 27 T 22 0 Z");offset-rotate:0deg;pointer-events:none}
+@media(prefers-reduced-motion:no-preference){
+.hive-bee {animation:hive-flight 4.6s ease-in-out infinite;animation-delay:var(--lag)}
+.hive-bee g {transform-origin:12px 10px;animation:hive-wing .16s ease-in-out infinite alternate}
+.hive-cell {transition:transform .2s cubic-bezier(.2,.85,.28,1.6)}
+.hive-cell:is(:hover,:focus-visible){transform:translateY(-3px);z-index:1}
+.hive-swarm[data-still=true] .hive-bee,.hive-swarm[data-still=true] .hive-bee g {animation-play-state:paused}
+@keyframes hive-flight {to{offset-distance:100%}}
+@keyframes hive-wing {to{transform:scaleY(.52)}}
+}
+    `
+
     const INBOX_TIMELINE_CSS = `
       .hive-timeline-list { display: flex; flex-direction: column; gap: 12px; }
       .hive-timeline { background: var(--dsw-alias-bg-layer-1); border: 1px solid var(--dsw-alias-border-l2); border-left: 3px solid var(--dsw-alias-border-l2); border-radius: 12px; padding: 12px 14px; display: flex; flex-direction: column; gap: 9px; min-width: 0; }
@@ -1594,6 +1631,26 @@ window.__ModuleLoader__.load({
             h('button', { type: 'button', className: 'hive-btn', onClick: () => { setEditing(false); setDisplayName(repo.displayName ?? repo.repoName); setDevBranch(repo.devBranch?.name ?? ''); setError(null) } }, t('cancel')))) : error ? h('p', { className: 'hive-error', role: 'alert' }, error) : null)
     }
 
+    function DeleteSpace({ t, space, busy, onDelete }) {
+      const dialog = useRef(null)
+      const [error, setError] = useState('')
+      const confirm = async () => {
+        setError('')
+        try { await onDelete() } catch (err) { setError(err.message) }
+      }
+      return h('section', { className: 'hive-card hive-card-head' },
+        h('p', { className: 'hive-card-desc' }, t('removeHint')),
+        h('button', { type: 'button', className: 'hive-btn hive-remove', disabled: busy, onClick: () => { setError(''); dialog.current.showModal() } }, t('removeSpace')),
+        h('dialog', { ref: dialog, className: 'hive-confirm', 'aria-label': t('removeSpace'), onCancel: e => { if (busy) e.preventDefault() } },
+          h('h2', { className: 'hive-card-title' }, t('removeSpace'), ' · ', space.name),
+          h('p', null, t('removeHint')),
+          h('small', null, space.id),
+          error ? h('p', { role: 'alert' }, error) : null,
+          h('div', { className: 'hive-actions', style: { marginTop: 18 } },
+            h('button', { type: 'button', className: 'hive-btn', disabled: busy, onClick: () => dialog.current.close() }, t('cancel')),
+            h('button', { type: 'button', className: 'hive-btn hive-remove', disabled: busy, onClick: confirm }, busy ? t('deletingSpace') : t('confirmRemove')))))
+    }
+
     function SpaceDetail({ t, space, snapshot, callRemote, refresh, notify, openSession, startConsult }) {
       const [busy, setBusy] = useState(false)
       const [adding, setAdding] = useState(false)
@@ -1631,7 +1688,15 @@ window.__ModuleLoader__.load({
           key: repo.workspaceId, t, space, repo, busy, callRemote, openSession, startConsult,
           onSave: args => run('updateRepository', args, t('savedRepo')),
         })),
-        adding ? h(BindWorkspaceForm, { t, space, workspaces: snapshot.workspaces, mode: 'business', callRemote, onBound: async (m, a) => { await run(m, a, t('savedRepo')); setAdding(false) }, onCancel: () => setAdding(false) }) : null)
+        adding ? h(BindWorkspaceForm, { t, space, workspaces: snapshot.workspaces, mode: 'business', callRemote, onBound: async (m, a) => { await run(m, a, t('savedRepo')); setAdding(false) }, onCancel: () => setAdding(false) }) : null,
+        h(DeleteSpace, { t, space, busy, onDelete: async () => {
+          setBusy(true)
+          try {
+            await callRemote('deleteSpace', { spaceId: space.id, confirmedName: space.name, updatedAt: space.updatedAt })
+            notify(`${t('removedSpace')} · ${space.name}`)
+            await refresh()
+          } finally { setBusy(false) }
+        } }))
     }
 
     function SpacesPage({ t, callRemote, openSession, startConsult }) {
@@ -2106,7 +2171,32 @@ window.__ModuleLoader__.load({
             detail ? section('flow', t('secFlow'), flowBody) : null)))
     }
 
-    function BoardPage({ t, callRemote, openSession, startConsult, discuss, handoffUnclaimed }) {
+    function IssueHive({ t, rows, onOpen }) {
+      const [still, setStill] = useState(false)
+      const [hover, setHover] = useState(null)
+      const selected = rows.find(row => row.key === hover) ?? rows[0]
+      const colors = { running: '#0db395', queued: '#6094fe', blocked: '#ed526b', 'waiting-input': '#eea018', 'waiting-verification': '#a181f2', settled: '#78bda9' }
+      const label = row => t(STATUS_META[row.status]?.label ?? 'stPending')
+      return h('section', { className: 'hive-panel hive-swarm', 'data-still': still, 'aria-label': t('swarm') },
+        h('header', null, h('strong', null, t('swarm'), ' · ', rows.length),
+          h('span', null, t('swarmHint')),
+          h('button', { type: 'button', className: 'hive-btn', onClick: () => setStill(!still) }, still ? t('playMotion') : t('freeze'))),
+        h('div', { className: 'hive-cells' }, rows.map((row, index) => {
+          const text = `${row.repoKey} #${row.number} · ${label(row)} · ${row.title}`
+          return h('button', { key: row.key, type: 'button', className: 'hive-cell', title: text, 'aria-label': text,
+            style: { '--honey': colors[row.status] ?? '#94a3b8', '--lag': `${-(index % 11) * .41}s` },
+            onFocus: () => setHover(row.key), onMouseEnter: () => setHover(row.key), onClick: () => onOpen(row.key) },
+            h('b', null, `#${row.number}`), h('small', null, label(row)),
+            row.status === 'running' ? h('svg', { className: 'hive-bee', width: 26, height: 22, viewBox: '0 0 26 22', 'aria-hidden': true, stroke: '#443221', strokeWidth: 1.5 },
+              h('g', { fill: '#e7f6ff' }, h('ellipse', { cx: 9, cy: 6, rx: 4, ry: 5 }), h('ellipse', { cx: 16, cy: 6, rx: 4, ry: 5 })),
+              h('ellipse', { cx: 13, cy: 14, rx: 10, ry: 6, fill: '#ffc440' }),
+              h('path', { d: 'M9 9Q7 14 9 19M14 8Q12 14 14 20', fill: 'none', strokeWidth: 2.5 }),
+              h('circle', { cx: 19, cy: 13, r: 1 })) : null)
+        })),
+        h('footer', null, selected ? `${selected.repoKey} #${selected.number} · ${label(selected)} · ${selected.title}` : t('swarmEmpty')))
+    }
+
+    function BoardPage({ t, callRemote, openSession, startConsult, discuss, statusStore, handoffUnclaimed }) {
       const persistedUi = useMemo(readBoardUi, [])
       const [board, setBoard] = useState(null)
       const [error, setError] = useState(null)
@@ -2161,6 +2251,7 @@ window.__ModuleLoader__.load({
         }
       }, [busyAction, callRemote, load, t])
       useEffect(() => { let cancelled = false; callRemote('board', {}).then(next => { if (!cancelled) setBoard(next) }, err => { if (!cancelled) setError(err.message) }); return () => { cancelled = true } }, [callRemote])
+      useEffect(() => statusStore?.subscribe(() => { setBoard(statusStore.snapshot()); setError(null) }), [statusStore])
       // Persist the board view (tab-scoped) so returning from a native session
       // restores the exact filters, drawer selection and section expansion.
       useEffect(() => {
@@ -2298,6 +2389,7 @@ window.__ModuleLoader__.load({
               h('input', { id: 'hive-filter-actionable', type: 'checkbox', checked: actionableOnly, onChange: e => setActionableOnly(e.target.checked) }),
               h('label', { className: 'hive-label', htmlFor: 'hive-filter-actionable' }, t('onlyActionable'))))) : null,
         !board && !error ? h('div', { className: 'hive-panel hive-empty', role: 'status' }, t('loadingBoard')) : null,
+        board && rows.length > 0 ? h(IssueHive, { t, rows, onOpen: key => { setDrawerKey(key); setDrawerOpen(true) } }) : null,
         board && rows.length === 0 ? h('div', { className: 'hive-panel hive-empty' },
           h('p', { style: { margin: '0 0 6px', fontWeight: 600, color: 'var(--dsw-alias-label-primary)' } }, t('emptyBoard')),
           h('p', { style: { margin: 0 } }, t('emptyBoardHint'))) : null,
@@ -3066,7 +3158,7 @@ window.__ModuleLoader__.load({
 
     const HIVE_TABS = [['board', 'navBoard'], ['inbox', 'navInbox'], ['spaces', 'navSpaces'], ['settings', 'navSettings']]
 
-    function HivePanel({ t, callRemote, openSession, startConsult, discuss, handoffUnclaimed, prepareDraft, entryClicks }) {
+    function HivePanel({ t, callRemote, openSession, startConsult, discuss, statusStore, handoffUnclaimed, prepareDraft, entryClicks }) {
       const [tab, setTab] = useState('board')
       // undefined = loading, null = failed (board opens), object = onboarding payload.
       const [onboarding, setOnboarding] = useState(undefined)
@@ -3127,7 +3219,7 @@ window.__ModuleLoader__.load({
         setTab('board')
       }
       return h('div', { className: 'hive-page' },
-        h('style', null, PANEL_SCOPED_CSS + INBOX_TIMELINE_CSS),
+        h('style', null, PANEL_SCOPED_CSS + INBOX_TIMELINE_CSS + SWARM_CSS),
         h('div', { className: 'hive-shell' },
           onboarding === undefined
             ? h('div', { className: 'hive-card' }, h('p', { className: 'hive-card-desc', style: { margin: 0 } }, t('wizLoading')))
@@ -3144,7 +3236,7 @@ window.__ModuleLoader__.load({
                       onClick: () => setTab(id),
                     }, t(key), id === 'inbox' && inboxBadge ? h('span', { className: 'hive-tab-badge' }, String(inboxBadge)) : null))),
                   h('div', { role: 'tabpanel', id: `hive-panel-${tab}`, 'aria-labelledby': `hive-tab-${tab}` },
-                    tab === 'board' ? h(BoardPage, { t, callRemote, openSession, startConsult, discuss, handoffUnclaimed })
+                    tab === 'board' ? h(BoardPage, { t, callRemote, openSession, startConsult, discuss, statusStore, handoffUnclaimed })
                       : tab === 'inbox' ? h(InboxPage, { t, callRemote, locateTask, openSession, discuss, prepareDraft })
                       : tab === 'spaces' ? h(SpacesPage, { t, callRemote, openSession, startConsult })
                       : h(SettingsPage, { t, callRemote })),
@@ -3312,7 +3404,7 @@ window.__ModuleLoader__.load({
           ctx.effect(() => ctx.on('connection/reset', () => statusStore.kick()), 'ghost-hive: refresh on reconnect')
         }
         ctx.effect(() => ctx.slots.inject('main', () => ctx.slots.register({
-          name: 'main', key: PANEL_ID, locale: NS, inject: () => ({ t, callRemote, openSession, startConsult, discuss: discussWithManager, handoffUnclaimed, prepareDraft, entryClicks }),
+          name: 'main', key: PANEL_ID, locale: NS, inject: () => ({ t, callRemote, openSession, startConsult, discuss: discussWithManager, statusStore, handoffUnclaimed, prepareDraft, entryClicks }),
         }, HivePanel)), 'ghost-hive: main panel')
         ctx.effect(() => ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
           name: 'sidebar.panellist', id: PANEL_ID, order: 20, label: () => t('panel'), locale: NS,
