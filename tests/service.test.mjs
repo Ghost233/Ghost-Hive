@@ -51,8 +51,34 @@ function harness() {
 
 test('HiveRemoteService exposes valid plain-JS Remote markers for Gateway source-mode discovery', () => {
   const markers = remoteMethods(Object.create(HiveRemoteService.prototype))
-  assert.deepEqual(markers.map(m => m.method), ['snapshot', 'inspectWorkspace', 'branches', 'createSpace', 'updateSpace', 'enableHomeRepo', 'bindWorkspace', 'updateRepository', 'board', 'capacity', 'setCapacityDefault', 'setCapacityOverride', 'setCapacityPaused', 'stopIssue', 'continueIssue', 'taskDetail', 'adjustTaskPriority', 'inbox', 'handoff', 'inboxDecide', 'inboxMarkRead', 'onboarding', 'completeOnboarding', 'skipOnboarding', 'capabilities', 'markInboxRead'])
+  assert.deepEqual(markers.map(m => m.method), ['snapshot', 'inspectWorkspace', 'branches', 'createSpace', 'updateSpace', 'deleteSpace', 'enableHomeRepo', 'bindWorkspace', 'updateRepository', 'board', 'capacity', 'setCapacityDefault', 'setCapacityOverride', 'setCapacityPaused', 'stopIssue', 'continueIssue', 'taskDetail', 'adjustTaskPriority', 'inbox', 'handoff', 'inboxDecide', 'inboxMarkRead', 'onboarding', 'completeOnboarding', 'skipOnboarding', 'capabilities', 'markInboxRead'])
   for (const marker of markers) assert.equal(marker.invocation.kind, 'direct')
+})
+
+test('Web deletion checks confirmation and in-flight work, then removes only the selected space', async t => {
+  const { root, store, ctx, call } = harness()
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const a = store.createSpace({ name: 'Alpha' })
+  const b = store.createSpace({ name: 'Beta', homeRepoMode: true })
+  const ticket = { spaceId: a.id, repoKey: 'org/app', number: 7, startIntent: { requested: true } }
+  ctx.intakeStore = { listTakeovers: () => [ticket] }
+  ctx.executionStore = { getByIssue: () => null }
+  const remove = () => call('deleteSpace', a.id, a.name, a.updatedAt)
+  await assert.rejects(remove(), /org\/app#7/)
+  ticket.issueState = 'CLOSED'
+  ctx.executionStore.getByIssue = () => ({ spaceId: a.id, seats: [{ status: 'held' }] })
+  await assert.rejects(remove(), /org\/app#7/)
+  ctx.executionStore.getByIssue = () => null
+  await assert.rejects(call('deleteSpace', a.id, b.name, a.updatedAt))
+  await assert.rejects(call('deleteSpace', a.id, a.name, 'stale'))
+  assert.deepEqual(store.getSpace(a.id), a)
+  await remove()
+  await assert.rejects(remove())
+  assert.equal(store.isRemovedSpace(a.id), true)
+  assert.deepEqual(store.listSpaces(), [b])
+  await call('deleteSpace', b.id, b.name, b.updatedAt)
+  assert.deepEqual(store.listSpaces(), [])
+  assert.equal(ctx.intakeStore.listTakeovers()[0], ticket)
 })
 
 test('handoff of an unclaimed business issue targets only the registered coordinating workspace manager', () => {

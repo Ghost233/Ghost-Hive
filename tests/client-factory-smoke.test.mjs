@@ -22,7 +22,7 @@ function loadClientFactory() {
   let code = fs.readFileSync(clientPath, 'utf8')
   const anchor = "    return {\n      inject: ['slots', 'layout', 'connection', 'locale'],"
   assert.ok(code.includes(anchor), 'factory return anchor present')
-  code = code.replace(anchor, '    window.__testCapture({ TaskDetailDrawer, HivePanel })\n' + anchor)
+  code = code.replace(anchor, '    window.__testCapture({ TaskDetailDrawer, HivePanel, IssueHive })\n' + anchor)
   vm.runInNewContext(code, sandbox, { filename: clientPath })
   assert.ok(registration && registration.id === 'dsh-ghost-hive' && typeof registration.factory === 'function', 'ModuleLoader.load registered dsh-ghost-hive factory')
 
@@ -81,6 +81,22 @@ function allStrings(node, out = []) {
   }
   return out
 }
+
+test('honeycomb follows filtered issues, animates only running rows and opens by full key', () => {
+  const { IssueHive, runWithStates } = loadClientFactory()
+  const rows = ['running', 'blocked'].map((status, i) => ({ key: `org/r${i}#1`, repoKey: `org/r${i}`, number: 1, status, title: status }))
+  let opened
+  const render = (items, still) => runWithStates([still], () => IssueHive({ t: k => k, rows: items, onOpen: key => { opened = key } }))
+  const view = render(rows, true)
+  assert.equal(view.props['data-still'], true)
+  const cells = view.children[1].children
+  assert.equal(cells.length, 2)
+  assert.deepEqual(cells.map(cell => cell.children.some(child => child.type === 'svg')), [true, false])
+  cells[1].props.onClick()
+  assert.equal(opened, 'org/r1#1')
+  assert.equal(render(rows.slice(1), false).children[1].children.length, 1)
+  assert.ok(allStrings(render([], false)).includes('swarmEmpty'))
+})
 
 test('client.js passes node --check, registers factory, applies slots and renders drawer delivery evidence without Chrome', () => {
   const { TaskDetailDrawer, HivePanel, runWithStates } = loadClientFactory()

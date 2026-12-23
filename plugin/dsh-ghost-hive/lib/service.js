@@ -1,4 +1,5 @@
 import fs from 'node:fs'
+import { listInFlightIssues } from './lifecycle.js'
 import { bindingWorkspace, workspaceDirectory, verifyBindingSnapshot } from './workspace.js'
 import path from 'node:path'
 import { execFile } from 'node:child_process'
@@ -602,6 +603,21 @@ export class HiveRemoteService extends TypertRemoteService {
     } catch (error) { throw toRemoteError(error) }
   }
 
+  async deleteSpace(spaceId, confirmedName, updatedAt) {
+    try {
+      const space = this.store.getSpace(spaceId)
+      if (!space || !confirmedName || space.name !== confirmedName || space.updatedAt !== updatedAt) {
+        throw new Error('空间已变更或不存在，请刷新后重新确认。')
+      }
+      const inFlight = listInFlightIssues({ intakeStore: this.intakeStore, executionStore: this.executionStore, spaceId })
+      if (inFlight.length) {
+        throw new Error(`仍有在途工单 ${inFlight.map(item => item.key).join('、')}。请先完成工单，或在主会话中明确工单去向后解除绑定。`)
+      }
+      this.store.removeSpace({ spaceId })
+      return { spaceId }
+    } catch (error) { throw toRemoteError(error) }
+  }
+
   async updateSpace(spaceId, name, icon, color) {
     try {
       return { space: this.store.updateSpace({ spaceId, name, icon, color }) }
@@ -856,7 +872,7 @@ function collectMemoryCapabilityInputs(source, ctx, spaces) {
   return { adapterConfigured, pluginPresent: Boolean(memoryService), spaces: entries }
 }
 
-const REMOTE_EXPORTS = ['snapshot', 'inspectWorkspace', 'branches', 'createSpace', 'updateSpace', 'enableHomeRepo', 'bindWorkspace', 'updateRepository', 'board', 'capacity', 'setCapacityDefault', 'setCapacityOverride', 'setCapacityPaused', 'stopIssue', 'continueIssue', 'taskDetail', 'adjustTaskPriority', 'inbox', 'handoff', 'inboxDecide', 'inboxMarkRead', 'onboarding', 'completeOnboarding', 'skipOnboarding', 'capabilities', 'markInboxRead']
+const REMOTE_EXPORTS = ['snapshot', 'inspectWorkspace', 'branches', 'createSpace', 'updateSpace', 'deleteSpace', 'enableHomeRepo', 'bindWorkspace', 'updateRepository', 'board', 'capacity', 'setCapacityDefault', 'setCapacityOverride', 'setCapacityPaused', 'stopIssue', 'continueIssue', 'taskDetail', 'adjustTaskPriority', 'inbox', 'handoff', 'inboxDecide', 'inboxMarkRead', 'onboarding', 'completeOnboarding', 'skipOnboarding', 'capabilities', 'markInboxRead']
 for (const method of REMOTE_EXPORTS) {
   Remote({ name: method })(HiveRemoteService.prototype[method], {
     name: method,
