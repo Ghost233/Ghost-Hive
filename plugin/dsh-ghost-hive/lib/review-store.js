@@ -1,0 +1,578 @@
+import fs from 'node:fs'
+import path from 'node:path'
+import { randomUUID } from 'node:crypto'
+
+export class ReviewStoreError extends Error {
+  constructor(code, message) {
+    super(message)
+    this.name = 'ReviewStoreError'
+    this.code = code
+  }
+}
+
+/** The axes an independent review must account for before it may pass. */
+export const REVIEW_AXES = Object.freeze([
+  'requirements',
+  'scope',
+  'acceptance-evidence',
+  'standards',
+  'duplicate-implementation',
+  'regression',
+])
+
+export const FINDING_CATEGORIES = Object.freeze([
+  'requirement-omission',
+  'over-restriction',
+  'invalid-test',
+  'regression',
+  'spec-deviation',
+  'duplicate-implementation',
+  'standards',
+  'other',
+])
+
+/**
+ * Q54–Q56: the initial review is separate from the repair-and-re-review loop.
+ * After a failed initial review the executor gets at most three repair rounds,
+ * each followed by a re-review; the third failed re-review stops the loop.
+ */
+export const MAX_REPAIR_ROUNDS = 3
+export const MAX_REVIEW_ROUNDS = 1 + MAX_REPAIR_ROUNDS
+
+const REVIEW_STATUS = new Set(['in-review', 'fix-requested', 'passed', 'adjudication-required'])
+const FIX_OUTCOMES = new Set(['accepted', 'observed', 'rejected', 'unknown', 'error'])
+const ACCEPTED_FIX = new Set(['accepted', 'observed'])
+export const MANUAL_CHANGE_KINDS = Object.freeze(['uncommitted', 'committed', 'conflict', 'remote', 'resolved'])
+export const MANUAL_CHANGE_EFFECTS = Object.freeze(['preserved-pending', 'rebound', 'round-advance', 'reverification-pending', 'paused', 'resolved'])
+
+function invalid(reason) {
+  throw new Error(`dsh-ghost-hive: invalid review store (${reason})`)
+}
+
+function isNonEmptyString(value) {
+  return typeof value === 'string' && value.trim() !== ''
+}
+
+function isCommit(value) {
+  return typeof value === 'string' && /^[0-9a-f]{7,64}$/i.test(value)
+}
+
+function validateAxes(axes) {
+  if (!axes || typeof axes !== 'object' || Array.isArray(axes)) invalid('axes')
+  for (const key of REVIEW_AXES) {
+    const axis = axes[key]
+    if (!axis || typeof axis !== 'object') invalid(`axis ${key}`)
+    if (typeof axis.checked !== 'boolean') invalid(`axis ${key} checked`)
+    if (axis.checked && !isNonEmptyString(axis.evidence)) invalid(`axis ${key} evidence`)
+  }
+}
+
+function validateFindings(findings) {
+  if (!Array.isArray(findings)) invalid('findings')
+  const ids = new Set()
+  for (const finding of findings) {
+    if (!finding || !isNonEmptyString(finding.id) || ids.has(finding.id)) invalid('finding id')
+    if (!FINDING_CATEGORIES.includes(finding.category)) invalid('finding category')
+    if (!isNonEmptyString(finding.summary)) invalid('finding summary')
+    if (!isNonEmptyString(finding.evidence)) invalid('finding evidence')
+    if (finding.location !== null && typeof finding.location !== 'string') invalid('finding location')
+    ids.add(finding.id)
+  }
+}
+
+function validateTests(tests) {
+  if (!Array.isArray(tests)) invalid('tests')
+  for (const entry of tests) {
+    if (!entry || !isNonEmptyString(entry.command)) invalid('test command')
+    if (!Number.isSafeInteger(entry.exitCode) || entry.exitCode < 0 || entry.exitCode > 255) invalid('test exit code')
+    if (entry.summary !== null && typeof entry.summary !== 'string') invalid('test summary')
+    const native = entry.native
+    if (!native || !isNonEmptyString(native.sessionId) || !Number.isSafeInteger(native.seq) || native.seq <= 0 || !isCommit(native.head) || !isNonEmptyString(native.cwd)) invalid('test native evidence')
+  }
+}
+
+function validateRound(round, index) {
+  const number = index + 1
+  if (!round || round.round !== number) invalid('round sequence')
+  if (!isCommit(round.candidateCommit)) invalid('round candidate commit')
+  if (!isNonEmptyString(round.reviewedAt)) invalid('round reviewedAt')
+  if (!isNonEmptyString(round.reviewerSessionId)) invalid('round reviewer')
+  if (!Array.isArray(round.changedFiles)) invalid('round changed files')
+  validateAxes(round.axes)
+  validateFindings(round.findings)
+  validateTests(round.tests)
+  if (!Array.isArray(round.skills)) invalid('round skills')
+  if (round.verdict !== 'pass' && round.verdict !== 'fail') invalid('round verdict')
+  if (round.verdict === 'pass') {
+    if (round.findings.length > 0) invalid('pass with findings')
+    if (round.tests.length === 0) invalid('pass without tests')
+    if (round.tests.some(entry => entry.exitCode !== 0)) invalid('pass with failing tests')
+    if (REVIEW_AXES.some(key => round.axes[key].checked !== true)) invalid('pass with unchecked axis')
+  }
+  if (!Array.isArray(round.fixAttempts)) invalid('fix attempts')
+  const keys = new Set()
+  let acceptedIndex = -1
+  round.fixAttempts.forEach((attempt, attemptIndex) => {
+    if (!attempt || !isNonEmptyString(attempt.at) || !isNonEmptyString(attempt.deliveryId) || !FIX_OUTCOMES.has(attempt.outcome)) invalid('fix attempt')
+    if (!isNonEmptyString(attempt.sessionId)) invalid('fix attempt session')
+    if (attempt.detail !== null && typeof attempt.detail !== 'string') invalid('fix attempt detail')
+    keys.add(attempt.deliveryId)
+    if (ACCEPTED_FIX.has(attempt.outcome)) {
+      if (acceptedIndex >= 0) invalid('duplicate accepted fix')
+      acceptedIndex = attemptIndex
+    }
+  })
+  if (keys.size > 1) invalid('fix delivery key changed within a round')
+  if (acceptedIndex >= 0 && acceptedIndex !== round.fixAttempts.length - 1) invalid('fix attempt after acceptance')
+  if (round.fixRequest !== null) {
+    const fix = round.fixRequest
+    if (!isNonEmptyString(fix.at) || !isNonEmptyString(fix.deliveryId) || !isNonEmptyString(fix.sessionId) || !ACCEPTED_FIX.has(fix.status)) invalid('fix request')
+    const last = round.fixAttempts.at(-1)
+    if (!last || last.deliveryId !== fix.deliveryId || last.outcome !== fix.status || last.sessionId !== fix.sessionId) invalid('fix request without accepted attempt')
+  } else if (acceptedIndex >= 0) {
+    invalid('accepted fix without request')
+  }
+}
+
+function validateManualChange(entry) {
+  if (!entry || typeof entry !== 'object') invalid('manual change entry')
+  if (!isNonEmptyString(entry.id)) invalid('manual change id')
+  if (!isNonEmptyString(entry.at)) invalid('manual change at')
+  if (!MANUAL_CHANGE_KINDS.includes(entry.kind)) invalid('manual change kind')
+  if (!MANUAL_CHANGE_EFFECTS.includes(entry.effect)) invalid('manual change effect')
+  if (entry.fromCommit !== null && !isCommit(entry.fromCommit)) invalid('manual change from commit')
+  if (entry.toCommit !== null && !isCommit(entry.toCommit)) invalid('manual change to commit')
+  if (!isNonEmptyString(entry.branch)) invalid('manual change branch')
+  if (!Array.isArray(entry.files) || entry.files.some(item => typeof item !== 'string')) invalid('manual change files')
+  if (typeof entry.baseIntact !== 'boolean') invalid('manual change base intact')
+  if (entry.upstream !== null) {
+    const upstream = entry.upstream
+    if (!upstream || !isNonEmptyString(upstream.ref) || !Number.isSafeInteger(upstream.ahead) || upstream.ahead < 0 || !Number.isSafeInteger(upstream.behind) || upstream.behind < 0) invalid('manual change upstream')
+    if (upstream.remoteHead !== null && !isCommit(upstream.remoteHead)) invalid('manual change upstream remote head')
+    if (typeof upstream.remoteChecked !== 'boolean' || typeof upstream.remoteMoved !== 'boolean') invalid('manual change upstream flags')
+  }
+  if (entry.scope !== null) {
+    const scope = entry.scope
+    if (!scope || !Array.isArray(scope.staleTests) || !Array.isArray(scope.touchedFindings) || !Array.isArray(scope.untouchedFindings)) invalid('manual change scope')
+  }
+  if (!Array.isArray(entry.conflicts) || entry.conflicts.some(item => typeof item !== 'string')) invalid('manual change conflicts')
+  if (typeof entry.note !== 'string') invalid('manual change note')
+  if (entry.notification !== undefined && entry.notification !== null) {
+    const notification = entry.notification
+    if (!notification || !['pending', 'delivered', 'failed'].includes(notification.state) || !isNonEmptyString(notification.at)) invalid('manual change notification')
+    if (notification.detail !== null && typeof notification.detail !== 'string') invalid('manual change notification detail')
+  }
+}
+
+function validateDocument(document) {
+  if (!document || document.version !== 1 || !Array.isArray(document.reviews)) invalid('unsupported format')
+  const ids = new Set()
+  for (const record of document.reviews) {
+    if (!record || !isNonEmptyString(record.id) || ids.has(record.id)) invalid('missing or duplicate id')
+    if (!isNonEmptyString(record.spaceId)) invalid('missing space id')
+    if (!isNonEmptyString(record.issueKey)) invalid('missing issue key')
+    if (!isNonEmptyString(record.repoKey) || !Number.isSafeInteger(record.number) || record.number <= 0) invalid('invalid issue identity')
+    if (record.issueKey !== `${record.repoKey}#${record.number}`) invalid('issue key mismatch')
+    if (!isNonEmptyString(record.executionId)) invalid('missing execution id')
+    if (!isNonEmptyString(record.executorSessionId)) invalid('missing executor session')
+    if (!isNonEmptyString(record.worktreePath) || !isNonEmptyString(record.branch) || !isCommit(record.baseCommit)) invalid('missing candidate scene')
+    if (!record.requirements || !isNonEmptyString(record.requirements.source) || !isNonEmptyString(record.requirements.title) || !isNonEmptyString(record.requirements.body)) invalid('requirements')
+    if (!record.reviewer || !isNonEmptyString(record.reviewer.sessionId)) invalid('reviewer')
+    if (record.reviewer.sessionId === record.executorSessionId) invalid('reviewer equals executor')
+    if (record.briefings !== undefined) {
+      if (!Array.isArray(record.briefings)) invalid('review briefings')
+      for (const briefing of record.briefings) {
+        if (!isCommit(briefing?.commit) || !Number.isSafeInteger(briefing.round)
+          || !isNonEmptyString(briefing.deliveryId) || !FIX_OUTCOMES.has(briefing.outcome)
+          || briefing.sessionId !== record.reviewer.sessionId || !isNonEmptyString(briefing.at)) invalid('review briefing receipt')
+      }
+    }
+    if (!REVIEW_STATUS.has(record.status)) invalid('status')
+    if (record.mergeAuthorized !== false) invalid('merge authority must never be granted by review')
+    if (!Array.isArray(record.rounds) || record.rounds.length > MAX_REVIEW_ROUNDS) invalid('rounds')
+    if (record.manualChanges !== undefined) {
+      if (!Array.isArray(record.manualChanges)) invalid('manual changes')
+      record.manualChanges.forEach(validateManualChange)
+    }
+    if (record.reverification !== undefined && record.reverification !== null) {
+      const pending = record.reverification
+      if (!pending || !isNonEmptyString(pending.at) || !isNonEmptyString(pending.manualChangeId)) invalid('reverification')
+      if (!['committed', 'uncommitted', 'remote'].includes(pending.kind)) invalid('reverification kind')
+      if (pending.scope !== null && (!pending.scope || !Array.isArray(pending.scope.staleTests) || !Array.isArray(pending.scope.touchedFindings) || !Array.isArray(pending.scope.untouchedFindings))) invalid('reverification scope')
+      if (typeof pending.note !== 'string') invalid('reverification note')
+    }
+    record.rounds.forEach(validateRound)
+    for (const round of record.rounds) {
+      if (round.reviewerSessionId !== record.reviewer.sessionId) invalid('round reviewer mismatch')
+      if (round.fixAttempts.some(attempt => attempt.sessionId !== record.executorSessionId)) invalid('fix attempt outside the original executor')
+      if (round.fixRequest && round.fixRequest.sessionId !== record.executorSessionId) invalid('fix request outside the original executor')
+      if (round.tests.some(entry => entry.native.sessionId !== record.executorSessionId || entry.native.cwd !== record.worktreePath)) invalid('test evidence outside the candidate scene')
+    }
+    for (let index = 1; index < record.rounds.length; index += 1) {
+      if (record.rounds[index - 1].verdict === 'pass') invalid('round after pass')
+      if (record.rounds[index].candidateCommit === record.rounds[index - 1].candidateCommit) invalid('unchanged candidate across rounds')
+    }
+    const last = record.rounds.at(-1) ?? null
+    if (!record.currentCandidate || !isCommit(record.currentCandidate.commit) || !isNonEmptyString(record.currentCandidate.submittedAt)) invalid('current candidate')
+    if (!Number.isSafeInteger(record.currentCandidate.round) || record.currentCandidate.round < 1 || record.currentCandidate.round > MAX_REVIEW_ROUNDS) invalid('current candidate round')
+    if (record.status === 'in-review') {
+      if (record.currentCandidate.round !== record.rounds.length + 1) invalid('in-review candidate round')
+      if (last && last.verdict === 'pass') invalid('in-review after pass')
+    } else {
+      if (last === null) invalid('terminal or fix status without a round')
+      if (record.currentCandidate.round !== record.rounds.length) invalid('reviewed candidate round')
+    }
+    if (record.status === 'passed' && last?.verdict !== 'pass') invalid('passed without a passing round')
+    if (record.status === 'fix-requested' && (last.verdict !== 'fail' || record.rounds.length >= MAX_REVIEW_ROUNDS)) invalid('fix requested in the wrong round')
+    if (record.status === 'adjudication-required' && (last.verdict !== 'fail' || record.rounds.length < MAX_REVIEW_ROUNDS)) invalid('adjudication before the third repair round failed')
+    ids.add(record.id)
+  }
+  return document
+}
+
+function normalizeAxes(axes) {
+  const result = {}
+  for (const key of REVIEW_AXES) {
+    const axis = axes?.[key]
+    result[key] = { checked: axis?.checked === true, evidence: typeof axis?.evidence === 'string' ? axis.evidence : '' }
+  }
+  return result
+}
+
+function normalizeFindings(findings, round) {
+  if (!Array.isArray(findings)) throw new ReviewStoreError('INVALID_FINDINGS', 'findings 必须是数组。')
+  return findings.map((finding, index) => {
+    if (!finding || !FINDING_CATEGORIES.includes(finding.category)) {
+      throw new ReviewStoreError('INVALID_FINDING', `第 ${index + 1} 条问题缺少有效类别（${FINDING_CATEGORIES.join('/')}）。`)
+    }
+    if (!isNonEmptyString(finding.summary)) throw new ReviewStoreError('INVALID_FINDING', `第 ${index + 1} 条问题缺少摘要。`)
+    if (!isNonEmptyString(finding.evidence)) throw new ReviewStoreError('INVALID_FINDING', `第 ${index + 1} 条问题缺少证据。`)
+    return {
+      id: isNonEmptyString(finding.id) ? finding.id : `finding-${round}-${index + 1}`,
+      category: finding.category,
+      summary: finding.summary.trim(),
+      evidence: finding.evidence.trim(),
+      location: typeof finding.location === 'string' && finding.location.trim() !== '' ? finding.location.trim() : null,
+    }
+  })
+}
+
+function normalizeTests(tests) {
+  if (!Array.isArray(tests)) throw new ReviewStoreError('INVALID_TESTS', 'tests 必须是数组。')
+  return tests.map((entry, index) => {
+    if (!entry || !isNonEmptyString(entry.command)) throw new ReviewStoreError('INVALID_TEST', `第 ${index + 1} 条测试缺少命令。`)
+    if (!Number.isSafeInteger(entry.exitCode) || entry.exitCode < 0 || entry.exitCode > 255) {
+      throw new ReviewStoreError('INVALID_TEST', `第 ${index + 1} 条测试缺少已核对的原生退出码。`)
+    }
+    if (!entry.native || !isNonEmptyString(entry.native.sessionId) || !Number.isSafeInteger(entry.native.seq) || !isCommit(entry.native.head) || !isNonEmptyString(entry.native.cwd)) {
+      throw new ReviewStoreError('INVALID_TEST', `第 ${index + 1} 条测试缺少原生会话（sessionId/seq/head/cwd）证据。`)
+    }
+    return {
+      command: entry.command.trim(),
+      exitCode: entry.exitCode,
+      summary: typeof entry.summary === 'string' ? entry.summary : null,
+      native: { sessionId: entry.native.sessionId, seq: entry.native.seq, head: entry.native.head, cwd: entry.native.cwd },
+    }
+  })
+}
+
+export function openReviewStore(filePath) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 })
+  let document
+  if (fs.existsSync(filePath)) {
+    document = validateDocument(JSON.parse(fs.readFileSync(filePath, 'utf8')))
+  } else {
+    document = { version: 1, reviews: [] }
+    persist(document)
+  }
+
+  function persist(next) {
+    const temp = `${filePath}.${process.pid}.tmp`
+    fs.writeFileSync(temp, JSON.stringify(next, null, 2) + '\n', { mode: 0o600 })
+    fs.renameSync(temp, filePath)
+  }
+
+  function commit(next) {
+    validateDocument(next)
+    persist(next)
+    document = next
+  }
+
+  function byId(id) {
+    const record = document.reviews.find(item => item.id === id)
+    if (!record) throw new ReviewStoreError('REVIEW_NOT_FOUND', `审查登记不存在：${id}`)
+    return record
+  }
+
+  return {
+    list() {
+      return structuredClone(document.reviews)
+    },
+    getById(id) {
+      const record = document.reviews.find(item => item.id === id)
+      return record ? structuredClone(record) : undefined
+    },
+    getByExecution(executionId) {
+      const matches = document.reviews.filter(item => item.executionId === executionId)
+      return matches.length === 0 ? undefined : structuredClone(matches.at(-1))
+    },
+    getLatestByIssue(repoKey, number) {
+      const matches = document.reviews.filter(item => item.repoKey === repoKey && item.number === number)
+      return matches.length === 0 ? undefined : structuredClone(matches.at(-1))
+    },
+    /**
+     * Register one independent review scene before any round is judged. A
+     * stopped (adjudication-required) review blocks a fresh start on the same
+     * scene: reopening the very same candidate is always refused, and reopening
+     * with a different candidate needs a terminal adjudication first. Existing
+     * rounds and failing-test history stay untouched.
+     */
+    start(input) {
+      const { space, intake, executionId, executorSessionId, worktreePath, branch, baseCommit, requirements, reviewer, candidateCommit, getAdjudicationByReview } = input
+      if (!isNonEmptyString(executorSessionId)) throw new ReviewStoreError('EXECUTOR_REQUIRED', '缺少原执行会话，不能建立独立审查。')
+      if (!reviewer || !isNonEmptyString(reviewer.sessionId)) throw new ReviewStoreError('REVIEWER_REQUIRED', '缺少独立审查者会话。')
+      if (reviewer.sessionId === executorSessionId) throw new ReviewStoreError('REVIEWER_NOT_INDEPENDENT', '审查者不能是原执行会话。')
+      if (!requirements || !isNonEmptyString(requirements.source) || !isNonEmptyString(requirements.title) || !isNonEmptyString(requirements.body)) {
+        throw new ReviewStoreError('REQUIREMENTS_REQUIRED', '独立审查必须携带原始需求（来源、标题与正文），不能只凭摘要放行。')
+      }
+      if (!isCommit(candidateCommit)) throw new ReviewStoreError('CANDIDATE_REQUIRED', '缺少待审候选提交。')
+      const existing = document.reviews.find(item => item.executionId === executionId && (item.status === 'in-review' || item.status === 'fix-requested'))
+      if (existing) throw new ReviewStoreError('REVIEW_ALREADY_ACTIVE', `执行 ${executionId} 已有进行中的审查 ${existing.id}（${existing.status}）。`)
+      const active = document.reviews.find(item => item.issueKey === `${intake.repoKey}#${intake.number}` && (item.status === 'in-review' || item.status === 'fix-requested'))
+      if (active) throw new ReviewStoreError('REVIEW_ALREADY_ACTIVE', `工单 ${active.issueKey} 已有进行中的审查 ${active.id}。`)
+      const stopped = [...document.reviews].reverse().find(item => item.issueKey === `${intake.repoKey}#${intake.number}` && item.status === 'adjudication-required')
+      if (stopped) {
+        if (stopped.currentCandidate.commit === candidateCommit) {
+          throw new ReviewStoreError('REVIEW_SCENE_REOPEN_BLOCKED', `工单 ${stopped.issueKey} 已有停止在候选 ${candidateCommit} 的审查 ${stopped.id}；同一现场不得换会话重新开审，既有轮次与失败测试历史保留。`)
+        }
+        const adjudication = typeof getAdjudicationByReview === 'function' ? getAdjudicationByReview(stopped.id) : undefined
+        const decided = adjudication && ['concluded', 'returned'].includes(adjudication.status)
+        if (!decided) {
+          throw new ReviewStoreError('REVIEW_ADJUDICATION_PENDING', `工单 ${stopped.issueKey} 的停止审查 ${stopped.id} 尚无终局裁定${adjudication ? `（裁定 ${adjudication.status}）` : '（未开裁）'}；完成裁定或由用户决定后才能重新开审。`)
+        }
+      }
+      const now = new Date().toISOString()
+      const record = {
+        id: `review-${randomUUID()}`,
+        spaceId: space.id,
+        issueKey: `${intake.repoKey}#${intake.number}`,
+        repoKey: intake.repoKey,
+        number: intake.number,
+        executionId,
+        executorSessionId,
+        worktreePath,
+        branch,
+        baseCommit,
+        requirements: { source: requirements.source, title: requirements.title, body: requirements.body },
+        reviewer: { sessionId: reviewer.sessionId, agentId: reviewer.agentId ?? null, model: reviewer.model ?? null },
+        status: 'in-review',
+        currentCandidate: { commit: candidateCommit, round: 1, submittedAt: now },
+        rounds: [],
+        manualChanges: [],
+        reverification: null,
+        mergeAuthorized: false,
+        createdAt: now,
+        updatedAt: now,
+      }
+      const next = structuredClone(document)
+      next.reviews.push(record)
+      commit(next)
+      return structuredClone(record)
+    },
+    recordBriefing(id, { commit: candidateCommit, round, deliveryId, sessionId, outcome, detail }) {
+      const existing = byId(id)
+      if (existing.currentCandidate.commit !== candidateCommit || existing.currentCandidate.round !== round) {
+        throw new ReviewStoreError('BRIEFING_CANDIDATE_CHANGED', '审查候选已变化，不能登记旧简报回执。')
+      }
+      const next = structuredClone(document)
+      const target = next.reviews.find(item => item.id === id)
+      const at = new Date().toISOString()
+      const receipt = { commit: candidateCommit, round, deliveryId, sessionId, outcome, detail, at }
+      target.briefings = [...(target.briefings ?? []).filter(item => item.deliveryId !== deliveryId), receipt]
+      target.updatedAt = at
+      commit(next)
+      return structuredClone(receipt)
+    },
+    /**
+     * Judge one round from the evidence the reviewer supplies. A pass needs every
+     * axis accounted for, no findings, and at least one native test run that
+     * really exited 0; the third failed repair re-review stops the loop.
+     */
+    submitRound(id, { reviewerSessionId, axes, findings, tests, skills = [], changedFiles = [] }) {
+      const existing = byId(id)
+      if (existing.status !== 'in-review') throw new ReviewStoreError('REVIEW_NOT_IN_REVIEW', `审查 ${id} 当前状态为 ${existing.status}，不能提交新一轮。`)
+      if (reviewerSessionId !== existing.reviewer.sessionId) throw new ReviewStoreError('REVIEWER_MISMATCH', `本轮审查者 ${reviewerSessionId} 不是登记的独立审查者 ${existing.reviewer.sessionId}。`)
+      const roundNumber = existing.rounds.length + 1
+      if (roundNumber > MAX_REVIEW_ROUNDS) throw new ReviewStoreError('REVIEW_ROUNDS_EXHAUSTED', '已用完初审与三轮修复复审，循环已停止。')
+      const normalizedAxes = normalizeAxes(axes)
+      const missing = REVIEW_AXES.filter(key => normalizedAxes[key].checked !== true)
+      if (missing.length > 0) throw new ReviewStoreError('REVIEW_AXES_INCOMPLETE', `本轮审查未覆盖必需轴：${missing.join(', ')}。`)
+      const normalizedFindings = normalizeFindings(findings, roundNumber)
+      const normalizedTests = normalizeTests(tests)
+      if (!Array.isArray(skills) || skills.some(item => typeof item !== 'string')) throw new ReviewStoreError('INVALID_SKILLS', 'skills 必须是字符串数组（外部技能可选）。')
+      const verdict = normalizedFindings.length === 0 && normalizedTests.length > 0 && normalizedTests.every(entry => entry.exitCode === 0) ? 'pass' : 'fail'
+      const now = new Date().toISOString()
+      const next = structuredClone(document)
+      const target = next.reviews.find(item => item.id === id)
+      const round = {
+        round: roundNumber,
+        candidateCommit: existing.currentCandidate.commit,
+        changedFiles: [...changedFiles],
+        reviewedAt: now,
+        reviewerSessionId,
+        axes: normalizedAxes,
+        findings: normalizedFindings,
+        tests: normalizedTests,
+        skills: [...skills],
+        verdict,
+        fixAttempts: [],
+        fixRequest: null,
+      }
+      target.rounds.push(round)
+      target.currentCandidate.round = roundNumber
+      target.status = verdict === 'pass' ? 'passed' : (roundNumber >= MAX_REVIEW_ROUNDS ? 'adjudication-required' : 'fix-requested')
+      target.updatedAt = now
+      commit(next)
+      const saved = structuredClone(target)
+      return {
+        record: saved,
+        round: structuredClone(round),
+        release: verdict === 'pass',
+        mergeAuthorized: false,
+        loopStopped: saved.status === 'adjudication-required',
+      }
+    },
+    /**
+     * Record one native delivery outcome for the current repair round. Only an
+     * accepted/observed receipt settles the request; unknown, rejected or error
+     * attempts stay as evidence and never enable re-review.
+     */
+    recordFixAttempt(id, { deliveryId, sessionId, outcome, detail = null }) {
+      const existing = byId(id)
+      const round = existing.rounds.at(-1)
+      if (!round) throw new ReviewStoreError('REVIEW_ROUND_MISSING', '没有可记录的修复轮次。')
+      if (round.fixRequest !== null) throw new ReviewStoreError('FIX_ALREADY_ACCEPTED', `本轮修复已按 ${round.fixRequest.deliveryId} 交付；同一稳定键不再重送。`)
+      if (sessionId !== existing.executorSessionId) throw new ReviewStoreError('FIX_NOT_TO_EXECUTOR', `修复只能交回原执行会话 ${existing.executorSessionId}，实际 ${sessionId}。`)
+      if (!isNonEmptyString(deliveryId)) throw new ReviewStoreError('DELIVERY_REQUIRED', '缺少修复投递的稳定键。')
+      if (!FIX_OUTCOMES.has(outcome)) throw new ReviewStoreError('INVALID_FIX_OUTCOME', `未知的修复投递结果：${outcome}`)
+      const prior = round.fixAttempts.at(-1)
+      if (prior && prior.deliveryId !== deliveryId) throw new ReviewStoreError('FIX_DELIVERY_KEY_MISMATCH', `本轮已使用稳定键 ${prior.deliveryId}，不能改用 ${deliveryId}。`)
+      const now = new Date().toISOString()
+      const next = structuredClone(document)
+      const target = next.reviews.find(item => item.id === id).rounds.at(-1)
+      target.fixAttempts.push({ at: now, deliveryId, sessionId, outcome, detail })
+      if (ACCEPTED_FIX.has(outcome)) target.fixRequest = { at: now, deliveryId, sessionId, status: outcome }
+      next.reviews.find(item => item.id === id).updatedAt = now
+      commit(next)
+      return structuredClone(next.reviews.find(item => item.id === id))
+    },
+    /**
+     * Append one manual-change observation to a review record. The entry stays
+     * as explainable evidence: pauses, preserved uncommitted work, candidate
+     * rebinds and their re-verification scope all remain inspectable.
+     */
+    recordManualChange(id, entry) {
+      const existing = byId(id)
+      const now = new Date().toISOString()
+      const normalized = {
+        id: isNonEmptyString(entry?.id) ? entry.id : `manual-${randomUUID()}`,
+        at: now,
+        kind: entry.kind,
+        effect: entry.effect,
+        fromCommit: entry.fromCommit ?? null,
+        toCommit: entry.toCommit ?? null,
+        branch: typeof entry.branch === 'string' && entry.branch.trim() !== '' ? entry.branch.trim() : existing.branch,
+        files: Array.isArray(entry.files) ? entry.files.filter(item => typeof item === 'string') : [],
+        baseIntact: entry.baseIntact === true,
+        upstream: entry.upstream ?? null,
+        scope: entry.scope ?? null,
+        conflicts: Array.isArray(entry.conflicts) ? entry.conflicts.filter(item => typeof item === 'string') : [],
+        notification: entry.notification ?? null,
+        note: typeof entry.note === 'string' ? entry.note : '',
+      }
+      if (!MANUAL_CHANGE_KINDS.includes(normalized.kind)) throw new ReviewStoreError('INVALID_MANUAL_CHANGE', `未知的人工变更类别：${normalized.kind}`)
+      if (!MANUAL_CHANGE_EFFECTS.includes(normalized.effect)) throw new ReviewStoreError('INVALID_MANUAL_CHANGE', `未知的人工变更处置：${normalized.effect}`)
+      const next = structuredClone(document)
+      const target = next.reviews.find(item => item.id === id)
+      if (!Array.isArray(target.manualChanges)) target.manualChanges = []
+      target.manualChanges.push(normalized)
+      target.updatedAt = now
+      commit(next)
+      return structuredClone(target)
+    },
+    /**
+     * Rebind the in-review candidate to an acknowledged manual advance. Prior
+     * rounds stay as history; the re-verification scope travels in the matching
+     * manualChanges entry instead of rewriting old evidence.
+     */
+    rebindCandidate(id, { candidateCommit }) {
+      const existing = byId(id)
+      if (existing.status !== 'in-review') throw new ReviewStoreError('REVIEW_NOT_IN_REVIEW', `审查 ${id} 当前状态为 ${existing.status}，不能重绑定候选。`)
+      if (!isCommit(candidateCommit)) throw new ReviewStoreError('CANDIDATE_REQUIRED', '缺少重绑定后的候选提交。')
+      if (candidateCommit === existing.currentCandidate.commit) throw new ReviewStoreError('CANDIDATE_UNCHANGED', '候选提交未变化，无需重绑定。')
+      const acknowledged = (existing.manualChanges ?? []).some(entry => entry.kind === 'committed' && entry.effect === 'rebound' && entry.toCommit === candidateCommit)
+      if (!acknowledged) throw new ReviewStoreError('MANUAL_CHANGE_UNACKNOWLEDGED', `候选 ${candidateCommit} 尚未经人工变更确认登记，不能重绑定。`)
+      const now = new Date().toISOString()
+      const next = structuredClone(document)
+      const target = next.reviews.find(item => item.id === id)
+      target.currentCandidate = { commit: candidateCommit, round: target.rounds.length + 1, submittedAt: now }
+      target.updatedAt = now
+      commit(next)
+      return structuredClone(target)
+    },
+    /** Accept a fixed candidate for the next review round; never reuses the previous commit. */
+    /**
+     * Mark a passed review's candidate as pending reverification after a saved
+     * scene change. The old rounds and Git history stay untouched; no new round
+     * starts and nothing re-passes automatically.
+     */
+    markReverification(id, { manualChangeId, kind, scope = null, note = '' }) {
+      const existing = byId(id)
+      if (existing.status !== 'passed') throw new ReviewStoreError('REVIEW_NOT_PASSED', `审查 ${id} 当前状态为 ${existing.status}，只有已通过的审查才能标记待复验。`)
+      if (!isNonEmptyString(manualChangeId)) throw new ReviewStoreError('INVALID_REVERIFICATION', '缺少待复验标记对应的人工变更记录。')
+      if (!['committed', 'uncommitted', 'remote'].includes(kind)) throw new ReviewStoreError('INVALID_REVERIFICATION', `未知的待复验类别：${kind}`)
+      const linked = (existing.manualChanges ?? []).some(entry => entry.id === manualChangeId)
+      if (!linked) throw new ReviewStoreError('INVALID_REVERIFICATION', `人工变更记录 ${manualChangeId} 不属于审查 ${id}。`)
+      const now = new Date().toISOString()
+      const next = structuredClone(document)
+      const target = next.reviews.find(item => item.id === id)
+      target.reverification = { at: now, manualChangeId, kind, scope, note }
+      target.updatedAt = now
+      commit(next)
+      return structuredClone(target)
+    },
+    /** Clear the pending-reverification marker once the scene matches the record again. */
+    clearReverification(id, { manualChangeId } = {}) {
+      const existing = byId(id)
+      if (!existing.reverification) throw new ReviewStoreError('REVERIFICATION_NOT_PENDING', `审查 ${id} 没有待复验标记。`)
+      if (manualChangeId !== undefined && existing.reverification.manualChangeId !== manualChangeId) {
+        throw new ReviewStoreError('REVERIFICATION_MISMATCH', `待复验标记属于 ${existing.reverification.manualChangeId}，与 ${manualChangeId} 不一致。`)
+      }
+      const now = new Date().toISOString()
+      const next = structuredClone(document)
+      const target = next.reviews.find(item => item.id === id)
+      target.reverification = null
+      target.updatedAt = now
+      commit(next)
+      return structuredClone(target)
+    },
+    /** Accept a fixed candidate for the next review round; never reuses the previous commit. */
+    beginNextRound(id, { candidateCommit }) {
+      const existing = byId(id)
+      if (existing.status !== 'fix-requested') throw new ReviewStoreError('REVIEW_NOT_AWAITING_FIX', `审查 ${id} 当前状态为 ${existing.status}，不能开始下一轮。`)
+      const last = existing.rounds.at(-1)
+      if (!last?.fixRequest) throw new ReviewStoreError('FIX_NOT_DELIVERED', '修复请求尚未被原生回执确认为已接受，不能复审。')
+      if (existing.rounds.length >= MAX_REVIEW_ROUNDS) throw new ReviewStoreError('REVIEW_ROUNDS_EXHAUSTED', '已用完初审与三轮修复复审，循环已停止。')
+      if (!isCommit(candidateCommit)) throw new ReviewStoreError('CANDIDATE_REQUIRED', '缺少新的候选提交。')
+      if (candidateCommit === last.candidateCommit) throw new ReviewStoreError('CANDIDATE_UNCHANGED', '候选提交未变化；修复必须产生新的提交。')
+      const now = new Date().toISOString()
+      const next = structuredClone(document)
+      const target = next.reviews.find(item => item.id === id)
+      target.status = 'in-review'
+      target.currentCandidate = { commit: candidateCommit, round: target.rounds.length + 1, submittedAt: now }
+      target.updatedAt = now
+      commit(next)
+      return structuredClone(target)
+    },
+  }
+}

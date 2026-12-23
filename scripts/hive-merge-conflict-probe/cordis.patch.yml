@@ -1,0 +1,5 @@
+# Ghost Hive merge-conflict probe bundle: one Host-only row; config comes from the launcher overlay.
+- insert:
+    - id: hive-merge-conflict-probe
+      name: '@local/hive-merge-conflict-probe'
+      config: {}

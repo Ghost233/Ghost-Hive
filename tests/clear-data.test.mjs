@@ -1,0 +1,307 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import crypto from 'node:crypto'
+import { openHiveStore } from '../plugin/dsh-ghost-hive/lib/store.js'
+import { createClearDataHandler, CONFIRM_CLEAR_LABEL, CANCEL_CLEAR_LABEL } from '../plugin/dsh-ghost-hive/lib/clear-data.js'
+import { openIntakeStore } from '../plugin/dsh-ghost-hive/lib/intake-store.js'
+import { openExecutionStore } from '../plugin/dsh-ghost-hive/lib/execution-store.js'
+import { openWorktreeStore } from '../plugin/dsh-ghost-hive/lib/worktree-store.js'
+import { openLifecycleGate } from '../plugin/dsh-ghost-hive/lib/lifecycle-gate.js'
+import { createReminderService } from '../plugin/dsh-ghost-hive/lib/reminders.js'
+import { createConsultService } from '../plugin/dsh-ghost-hive/lib/consult.js'
+
+function setup() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-hive-clear-'))
+  const stateDir = path.join(root, 'hive-state')
+  const externalDir = path.join(root, 'external-memory')
+  fs.mkdirSync(externalDir, { recursive: true })
+  fs.writeFileSync(path.join(externalDir, 'note.md'), 'keep external memory')
+  fs.mkdirSync(path.join(stateDir, 'cache'), { recursive: true })
+  fs.writeFileSync(path.join(stateDir, 'cache', 'other-app.json'), '{"keep":true}')
+  const cacheDir = path.join(stateDir, 'hive-cache')
+  fs.mkdirSync(cacheDir, { recursive: true })
+  fs.writeFileSync(path.join(cacheDir, '.dsh-ghost-hive-owner.json'), JSON.stringify({ owner: 'dsh-ghost-hive' }) + '\n')
+  fs.writeFileSync(path.join(cacheDir, 'summary.json'), '{}')
+  const store = openHiveStore(path.join(stateDir, 'spaces.json'))
+  const space = store.createSpace({ name: 'Alpha' })
+  const answer = { value: undefined }
+  const calls = []
+  const userQuestions = {
+    ask: async request => {
+      calls.push(request)
+      if (answer.value instanceof Error) throw answer.value
+      return { answers: [{ id: request.questions[0].id, selected: answer.value ? [answer.value] : [] }] }
+    },
+  }
+  const handler = createClearDataHandler({ store, stateDir, userQuestions })
+  return { root, stateDir, externalDir, store, space, answer, calls, userQuestions, handler }
+}
+
+test('/hive-clear-data rejects paths or extra arguments without asking or clearing', async () => {
+  const env = setup()
+  for (const rawInput of [' /tmp/other', ' --force', ' confirm']) {
+    const result = await env.handler({ rawInput, agent: { id: 'agent-1' }, signal: new AbortController().signal })
+    assert.equal(result.kind, 'error')
+    assert.match(result.text, /不支持路径或参数/)
+  }
+  assert.equal(env.calls.length, 0)
+  assert.equal(env.store.listSpaces().length, 1)
+  fs.rmSync(env.root, { recursive: true, force: true })
+})
+
+test('/hive-clear-data only clears Hive data and cache after exact human confirmation', async () => {
+  const env = setup()
+  for (const choice of [undefined, CANCEL_CLEAR_LABEL, '确认', '随便删']) {
+    env.answer.value = choice
+    const result = await env.handler({ rawInput: '', agent: { id: 'agent-1' }, signal: new AbortController().signal })
+    assert.equal(result.kind, 'success')
+    assert.match(result.text, /已取消清除/)
+    assert.equal(env.store.listSpaces().length, 1)
+    assert.equal(fs.existsSync(path.join(env.stateDir, 'hive-cache', 'summary.json')), true)
+  }
+  const cancelled = new Error('cancelled')
+  cancelled.code = 'ASK_CANCELLED'
+  env.answer.value = cancelled
+  const dismissed = await env.handler({ rawInput: '', agent: { id: 'agent-1' }, signal: new AbortController().signal })
+  assert.equal(dismissed.kind, 'success')
+  assert.match(dismissed.text, /已取消清除/)
+
+  env.answer.value = CONFIRM_CLEAR_LABEL
+  const confirmed = await env.handler({ rawInput: '', agent: { id: 'agent-1' }, signal: new AbortController().signal })
+  assert.equal(confirmed.kind, 'success')
+  assert.match(confirmed.text, /已清除 Hive 本机数据/)
+  assert.deepEqual(env.store.listSpaces(), [])
+  assert.equal(fs.existsSync(path.join(env.stateDir, 'hive-cache')), false)
+  assert.equal(fs.existsSync(path.join(env.stateDir, 'spaces.json')), true)
+  assert.equal(fs.readFileSync(path.join(env.externalDir, 'note.md'), 'utf8'), 'keep external memory')
+  assert.equal(env.calls[0].questions[0].detail.includes('DSH 原生会话'), true)
+  fs.rmSync(env.root, { recursive: true, force: true })
+})
+test('cancelling or aborting at day 31 never writes to disk even when history crossed 30 days', async () => {
+  const env = setup()
+  let clock = Date.now()
+  const file = path.join(env.stateDir, 'spaces.json')
+  const doc = JSON.parse(fs.readFileSync(file, 'utf8'))
+  fs.writeFileSync(file, JSON.stringify({ ...doc, history: [{ id: 'evt-29d', kind: 'progress', createdAt: new Date(clock - 29 * 86400000).toISOString() }] }, null, 2) + '\n')
+  const store = openHiveStore(file, { now: () => new Date(clock) })
+  clock += 2 * 86400000
+  const handler = createClearDataHandler({ store, stateDir: env.stateDir, userQuestions: env.userQuestions })
+  const before = crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex')
+
+  env.answer.value = CANCEL_CLEAR_LABEL
+  await handler({ rawInput: '', agent: { id: 'agent-1' }, signal: new AbortController().signal })
+  const aborted = new Error('aborted'); aborted.code = 'ASK_ABORTED'
+  env.answer.value = aborted
+  await handler({ rawInput: '', agent: { id: 'agent-1' }, signal: new AbortController().signal })
+  env.answer.value = undefined
+  await handler({ rawInput: '', agent: { id: 'agent-1' }, signal: new AbortController().signal })
+
+  assert.equal(crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex'), before)
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).history.length, 1)
+  fs.rmSync(env.root, { recursive: true, force: true })
+})
+
+test('explicit clear only removes a verifiably Hive-owned cache directory', async () => {
+  // Unowned hive-cache directory is preserved.
+  const unowned = setup()
+  fs.rmSync(path.join(unowned.stateDir, 'hive-cache'), { recursive: true })
+  fs.mkdirSync(path.join(unowned.stateDir, 'hive-cache'))
+  fs.writeFileSync(path.join(unowned.stateDir, 'hive-cache', 'other.json'), '{}')
+  unowned.answer.value = CONFIRM_CLEAR_LABEL
+  const unownedResult = await unowned.handler({ rawInput: '', agent: { id: 'agent-1' }, signal: new AbortController().signal })
+  assert.equal(unownedResult.kind, 'success')
+  assert.equal(fs.existsSync(path.join(unowned.stateDir, 'hive-cache', 'other.json')), true)
+  assert.equal(fs.existsSync(path.join(unowned.stateDir, 'cache', 'other-app.json')), true)
+  assert.deepEqual(unowned.store.listSpaces(), [])
+  fs.rmSync(unowned.root, { recursive: true, force: true })
+
+  // Symlinked cache root pointing to external memory is never followed or removed.
+  const linked = setup()
+  fs.rmSync(path.join(linked.stateDir, 'hive-cache'), { recursive: true })
+  fs.symlinkSync(linked.externalDir, path.join(linked.stateDir, 'hive-cache'))
+  linked.answer.value = CONFIRM_CLEAR_LABEL
+  await linked.handler({ rawInput: '', agent: { id: 'agent-1' }, signal: new AbortController().signal })
+  assert.equal(fs.lstatSync(path.join(linked.stateDir, 'hive-cache')).isSymbolicLink(), true)
+  assert.equal(fs.readFileSync(path.join(linked.externalDir, 'note.md'), 'utf8'), 'keep external memory')
+  fs.rmSync(linked.root, { recursive: true, force: true })
+})
+
+test('cache deletion failure leaves the Hive store intact and can be safely retried', async () => {
+  const env = setup()
+  let fail = true
+  const store = env.store
+  const handler = createClearDataHandler({
+    store,
+    stateDir: env.stateDir,
+    userQuestions: env.userQuestions,
+    rmSync: (target, opts) => {
+      if (fail) { const err = new Error('EACCES: permission denied'); err.code = 'EACCES'; throw err }
+      return fs.rmSync(target, opts)
+    },
+  })
+  env.answer.value = CONFIRM_CLEAR_LABEL
+  const failed = await handler({ rawInput: '', agent: { id: 'agent-1' }, signal: new AbortController().signal })
+  assert.equal(failed.kind, 'error')
+  assert.match(failed.text, /缓存清除失败/)
+  assert.equal(store.listSpaces().length, 1)
+
+  fail = false
+  const retried = await handler({ rawInput: '', agent: { id: 'agent-1' }, signal: new AbortController().signal })
+  assert.equal(retried.kind, 'success')
+  assert.equal(store.listSpaces().length, 0)
+  assert.equal(fs.existsSync(path.join(env.stateDir, 'hive-cache')), false)
+  fs.rmSync(env.root, { recursive: true, force: true })
+})
+test('a symlinked ownership marker never authorizes deleting ordinary files', async () => {
+  const env = setup()
+  const cacheDir = path.join(env.stateDir, 'hive-cache')
+  fs.writeFileSync(path.join(cacheDir, 'keep.txt'), 'keep')
+  const other = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-hive-other-'))
+  fs.writeFileSync(path.join(other, '.dsh-ghost-hive-owner.json'), JSON.stringify({ owner: 'dsh-ghost-hive' }) + '\n')
+  fs.rmSync(path.join(cacheDir, '.dsh-ghost-hive-owner.json'))
+  fs.symlinkSync(path.join(other, '.dsh-ghost-hive-owner.json'), path.join(cacheDir, '.dsh-ghost-hive-owner.json'))
+  env.answer.value = CONFIRM_CLEAR_LABEL
+  const result = await env.handler({ rawInput: '', agent: { id: 'agent-1' }, signal: new AbortController().signal })
+  assert.equal(result.kind, 'success')
+  assert.equal(fs.readFileSync(path.join(cacheDir, 'keep.txt'), 'utf8'), 'keep')
+  assert.equal(fs.lstatSync(path.join(cacheDir, '.dsh-ghost-hive-owner.json')).isSymbolicLink(), true)
+  assert.equal(fs.existsSync(path.join(other, '.dsh-ghost-hive-owner.json')), true)
+  fs.rmSync(env.root, { recursive: true, force: true })
+  fs.rmSync(other, { recursive: true, force: true })
+})
+
+test('an existing unmarked cache directory is never auto-claimed by a clear', async () => {
+  const env = setup()
+  const cacheDir = path.join(env.stateDir, 'hive-cache')
+  fs.rmSync(cacheDir, { recursive: true })
+  fs.mkdirSync(cacheDir)
+  fs.writeFileSync(path.join(cacheDir, 'keep.txt'), 'keep')
+  env.answer.value = CONFIRM_CLEAR_LABEL
+  const result = await env.handler({ rawInput: '', agent: { id: 'agent-1' }, signal: new AbortController().signal })
+  assert.equal(result.kind, 'success')
+  assert.equal(fs.readFileSync(path.join(cacheDir, 'keep.txt'), 'utf8'), 'keep')
+  assert.equal(fs.existsSync(path.join(cacheDir, '.dsh-ghost-hive-owner.json')), false)
+  fs.rmSync(env.root, { recursive: true, force: true })
+})
+
+
+function deferred() {
+  let resolve, reject
+  const promise = new Promise((res, rej) => { resolve = res; reject = rej })
+  return { promise, resolve, reject }
+}
+
+test('confirmed clear resets every connected Hive store in memory and on disk without touching external paths', async () => {
+  const env = setup()
+  const stateDir = env.stateDir
+  const intakeStore = openIntakeStore(path.join(stateDir, 'intakes.json'))
+  const executionStore = openExecutionStore(path.join(stateDir, 'executions.json'))
+  const worktreeStore = openWorktreeStore(path.join(stateDir, 'worktrees.json'))
+  const reminders = createReminderService({ ctx: { get: () => null }, stateDir, intakeStore, executionStore })
+  const consult = createConsultService({ ctx: { on: () => {}, logger: { warn() {} } }, store: env.store, stateDir })
+  const lifecycle = openLifecycleGate(path.join(stateDir, 'lifecycle.json'))
+  const beforeClear = lifecycle.beginDisable({ reason: 'fixture-disable', inFlight: [{ issueKey: 'acme/service#1' }], settings: { spaceIds: ['old-space'] } })
+  lifecycle.recordReconciliation({ report: { entries: [{ issueKey: 'acme/service#1' }] } })
+  lifecycle.recordBlocked('dispatch')
+  // External worktree-like directory must survive even though a worktree row existed.
+  const externalWorktree = path.join(env.root, 'external-worktree')
+  fs.mkdirSync(externalWorktree)
+  fs.writeFileSync(path.join(externalWorktree, 'code.txt'), 'keep worktree')
+
+  const handler = createClearDataHandler({
+    store: env.store, intakeStore, executionStore, worktreeStore, reminders, consult, lifecycle, stateDir,
+    userQuestions: env.userQuestions,
+  })
+  env.answer.value = CONFIRM_CLEAR_LABEL
+  const result = await handler({ rawInput: '', agent: { id: 'a1' }, signal: new AbortController().signal })
+  assert.equal(result.kind, 'success')
+  assert.deepEqual(intakeStore.listTakeovers(), [])
+  assert.deepEqual(executionStore.list(), [])
+  assert.deepEqual(worktreeStore.list(), [])
+  assert.equal(reminders.ledger().size, 0)
+  assert.equal(lifecycle.snapshot().history.length, 0)
+  // Closed gate is NOT auto-resumed by clear.
+  assert.equal(lifecycle.canAct(), false)
+  assert.equal(lifecycle.phase(), 'disabled')
+  const clearedLifecycle = lifecycle.snapshot()
+  assert.deepEqual(clearedLifecycle.window.inFlight, [])
+  assert.equal(clearedLifecycle.window.settings, null)
+  assert.deepEqual(clearedLifecycle.reconciliations, [])
+  assert.equal(clearedLifecycle.manualResume, null)
+  assert.throws(() => lifecycle.recordReconciliation({ report: { entries: [] }, generation: beforeClear.generation }), { code: 'WINDOW_CHANGED' })
+  assert.equal(fs.existsSync(path.join(stateDir, 'hive-cache')), false)
+  assert.equal(JSON.parse(fs.readFileSync(path.join(stateDir, 'intakes.json'), 'utf8')).intakes.length, 0)
+  assert.equal(JSON.parse(fs.readFileSync(path.join(stateDir, 'executions.json'), 'utf8')).executions.length, 0)
+  assert.equal(JSON.parse(fs.readFileSync(path.join(stateDir, 'worktrees.json'), 'utf8')).worktrees.length, 0)
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(stateDir, 'consults.json'), 'utf8')).consults, {})
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(stateDir, 'reminders.json'), 'utf8')).reminders, {})
+  assert.equal(fs.readFileSync(path.join(externalWorktree, 'code.txt'), 'utf8'), 'keep worktree')
+  assert.equal(JSON.parse(fs.readFileSync(path.join(stateDir, 'cache', 'other-app.json'), 'utf8')).keep, true)
+  // Manual resume contract still intact after clear while disabled.
+  lifecycle.recordReconciliation({ report: { entries: [] }, settings: null })
+  lifecycle.manualResume({ note: 'human' })
+  assert.equal(lifecycle.canAct(), true)
+  reminders.dispose()
+  fs.rmSync(env.root, { recursive: true, force: true })
+})
+
+test('in-flight reminder scan parked before clear cannot write old rows back after clear', async () => {
+  const env = setup()
+  const stateDir = env.stateDir
+  const intakeStore = openIntakeStore(path.join(stateDir, 'intakes.json'))
+  const executionStore = openExecutionStore(path.join(stateDir, 'executions.json'))
+  const remindersFile = path.join(stateDir, 'reminders.json')
+  fs.writeFileSync(remindersFile, JSON.stringify({
+    version: 1,
+    reminders: { 'evt-1': { id: 'evt-1', eventId: 'evt-1', issueKey: 'acme/service#1', spaceId: env.space.id, status: 'sending', sessionId: 'sess-1', attempts: 1 } },
+  }) + '\n')
+  const parked = deferred()
+  const ctx = { get: name => name === 'sessionController' ? { events: () => parked.promise } : null }
+  const reminders = createReminderService({ ctx, stateDir, intakeStore, executionStore })
+  const scanPromise = reminders.scan()
+  // Park runScan inside nativeNoticeExists, then clear before resolving it.
+  await new Promise(r => setImmediate(r))
+  reminders.clearAll()
+  parked.resolve({ records: [{ event: { type: 'agent/inbox/spliced', data: { inserted: [{ source: { kind: 'hive-reminder' }, content: [{ type: 'text', text: '[HIVE-REMINDER] {"reminderId":"evt-1"}' }] }] } } }] })
+  await scanPromise
+  assert.equal(reminders.ledger().size, 0)
+  assert.deepEqual(JSON.parse(fs.readFileSync(remindersFile, 'utf8')).reminders, {})
+  reminders.dispose()
+  fs.rmSync(env.root, { recursive: true, force: true })
+})
+
+test('in-flight consult delivery and queued work cannot resurrect consults or routing after clear', async () => {
+  const env = setup()
+  const stateDir = env.stateDir
+  const space = { ...env.space, repo: { workspaceId: 'ws-1', displayName: 'svc', repoName: 'svc', owner: { id: 'own-1', sessionId: 'owner-sess-1' } } }
+  const store = { getSpace: id => (id === space.id ? space : undefined), listSpaces: () => [space] }
+  const parked = deferred()
+  let sessionHandler = null
+  const ctx = {
+    on: (name, fn) => { if (name === 'session/event') sessionHandler = fn },
+    logger: { warn() {} },
+    workspaceRegistry: { list: () => [{ id: 'ws-1', sessionIds: ['caller-sess-1'] }], get: () => ({ id: 'ws-1', sessionIds: ['caller-sess-1'] }) },
+    sessionController: { prompt: () => parked.promise },
+  }
+  const consult = createConsultService({ ctx, store, stateDir })
+  const pending = consult.submitConsultation({ spaceId: space.id, fromSessionId: 'caller-sess-1', question: '边界调查' })
+  await new Promise(r => setImmediate(r))
+  const queuedBeforeClear = consult.retryReply({ spaceId: space.id, replyId: 'nonexistent' })
+  consult.clearAll()
+  parked.resolve({ accepted: true })
+  const result = await pending
+  assert.equal(result.cleared, true)
+  await queuedBeforeClear.catch(() => {})
+  // Old owner session reply after clear must not be recorded as orphan reply either.
+  if (sessionHandler) sessionHandler({ id: 'owner-sess-1' }, { type: 'assistant/message', seq: 1, data: { message: { content: [{ type: 'text', text: 'HIVE-REPLY {"consultId":"old"}' }] } } })
+  await new Promise(r => setTimeout(r, 30))
+  const onDisk = JSON.parse(fs.readFileSync(path.join(stateDir, 'consults.json'), 'utf8'))
+  assert.deepEqual(onDisk.consults, {})
+  assert.deepEqual(onDisk.replies, {})
+  assert.deepEqual(onDisk.notices, {})
+  assert.deepEqual(onDisk.orphanReplies, [])
+  fs.rmSync(env.root, { recursive: true, force: true })
+})

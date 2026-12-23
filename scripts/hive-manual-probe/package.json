@@ -1,0 +1,19 @@
+{
+  "name": "@local/hive-manual-probe",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Isolated Ghost Hive T22 probe: drives the real production capacity service manual-stop / read-only-question / explicit-continue / stale-withdrawal / manual-overage path on a real DSH Host.",
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "engines": {
+    "dsh": "^0.3.0-rc.4"
+  }
+}

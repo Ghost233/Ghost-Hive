@@ -1,0 +1,5 @@
+# T61a (#88) joint probe: Host-only row, configured only by a temporary --patch overlay.
+- insert:
+    - id: hive-service-receipt-probe
+      name: '@local/hive-service-receipt-probe'
+      config: {}

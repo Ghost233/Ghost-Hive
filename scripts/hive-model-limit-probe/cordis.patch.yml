@@ -1,0 +1,4 @@
+- insert:
+    - id: hive-model-limit-probe
+      name: '@local/hive-model-limit-probe'
+      config: {}

@@ -1,0 +1,4 @@
+- insert:
+    - id: hive-recover-probe
+      name: '@local/hive-recover-probe'
+      config: {}

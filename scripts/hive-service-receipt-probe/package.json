@@ -1,0 +1,19 @@
+{
+  "name": "@local/hive-service-receipt-probe",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Isolated Ghost Hive T61a (#88) joint probe: production diagnostics recheck/retryPlan, native turns, model-limit and offline gates.",
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "engines": {
+    "dsh": "^0.3.0-rc.4"
+  }
+}

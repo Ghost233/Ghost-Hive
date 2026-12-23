@@ -1,0 +1,915 @@
+import fs from 'node:fs'
+import path from 'node:path'
+import { randomUUID } from 'node:crypto'
+import { baselineFromIssue, receiptHasEvidence, sameBaselineContent } from './external-change.js'
+import { HISTORY_RETENTION_MS, isHistoryExpired } from './retention.js'
+
+// Activity ids are the stable part of an event id (`repoKey#number/activity/<id>`).
+// Legacy entries were addressed by array index, so the first cleanup persists that
+// pre-prune index before deleting anything; new entries use a namespace that can
+// never collide with an old numeric value, even after deletions.
+const newActivityId = () => 'e-' + randomUUID()
+function appendActivity(record, entry) {
+  record.activity.push({ ...entry, id: typeof entry.id === 'string' && entry.id !== '' ? entry.id : newActivityId() })
+}
+
+export class IntakeStoreError extends Error {
+  constructor(code, message) {
+    super(message)
+    this.name = 'IntakeStoreError'
+    this.code = code
+  }
+}
+
+const DECISIONS = new Set(['continue', 'wait-for-confirmation', 'pause-verify'])
+
+function validateBaseline(baseline) {
+  if (!baseline || baseline.version !== 1 || typeof baseline.capturedAt !== 'string'
+    || typeof baseline.title !== 'string' || typeof baseline.body !== 'string'
+    || typeof baseline.bodyTruncated !== 'boolean' || !['OPEN', 'CLOSED'].includes(baseline.state)
+    || !Array.isArray(baseline.labels) || !baseline.labels.every(label => typeof label === 'string')
+    || !Array.isArray(baseline.subIssues) || !baseline.subIssues.every(item => item && typeof item.key === 'string')) {
+    throw new Error('dsh-ghost-hive: invalid intake baseline')
+  }
+  if (baseline.blockedBy !== undefined) {
+    const blocked = baseline.blockedBy
+    if (!blocked || !Array.isArray(blocked.known) || !blocked.known.every(key => typeof key === 'string')
+      || typeof blocked.unresolved !== 'number' || typeof blocked.truncated !== 'boolean') {
+      throw new Error('dsh-ghost-hive: invalid intake baseline dependencies')
+    }
+  }
+}
+
+function validateExternalReview(review) {
+  if (!review || review.version !== 1 || typeof review.checkedAt !== 'string'
+    || typeof review.requestedKey !== 'string' || !DECISIONS.has(review.decision)
+    || typeof review.fingerprint !== 'string' || !Array.isArray(review.targets) || !Array.isArray(review.items)) {
+    throw new Error('dsh-ghost-hive: invalid external review')
+  }
+}
+
+function validateHold(hold) {
+  if (!hold || typeof hold.active !== 'boolean' || typeof hold.code !== 'string'
+    || typeof hold.reason !== 'string' || typeof hold.at !== 'string') {
+    throw new Error('dsh-ghost-hive: invalid intake hold')
+  }
+}
+
+function validateCloseReceipt(receipt) {
+  if (!receipt || receipt.source !== 'hive' || typeof receipt.issueKey !== 'string'
+    || typeof receipt.eventId !== 'string' || receipt.eventId.trim() === ''
+    || typeof receipt.actorLogin !== 'string' || typeof receipt.closedAt !== 'string') {
+    throw new Error('dsh-ghost-hive: invalid close receipt')
+  }
+  if (!receiptHasEvidence(receipt)) throw new Error('dsh-ghost-hive: close receipt requires saved evidence')
+}
+
+function validatePlanItemReplan(item) {
+  if (item.iterationKey !== undefined && typeof item.iterationKey !== 'string') throw new Error('dsh-ghost-hive: invalid plan iteration key')
+  if (item.requirementRevision !== undefined && (!Number.isSafeInteger(item.requirementRevision) || item.requirementRevision < 1)) throw new Error('dsh-ghost-hive: invalid plan requirement revision')
+  if (item.requirementDigest !== undefined && item.requirementDigest !== null && typeof item.requirementDigest !== 'string') throw new Error('dsh-ghost-hive: invalid plan requirement digest')
+  if (item.invalidated !== undefined) {
+    const entry = item.invalidated
+    if (!entry || typeof entry.at !== 'string' || !Number.isSafeInteger(entry.revision) || typeof entry.reason !== 'string') throw new Error('dsh-ghost-hive: invalid plan invalidation')
+  }
+  if (item.replanBlocked !== undefined) {
+    if (!Array.isArray(item.replanBlocked)) throw new Error('dsh-ghost-hive: invalid plan replan block list')
+    for (const entry of item.replanBlocked) {
+      if (!entry || typeof entry.upstreamKey !== 'string' || !Number.isSafeInteger(entry.requiredRevision) || typeof entry.reason !== 'string') throw new Error('dsh-ghost-hive: invalid plan replan block')
+    }
+  }
+}
+
+function validateReplans(replans) {
+  if (!Array.isArray(replans)) throw new Error('dsh-ghost-hive: invalid intake replans')
+  for (const entry of replans) {
+    if (!entry || typeof entry.id !== 'string' || typeof entry.at !== 'string' || typeof entry.sessionId !== 'string'
+      || !Array.isArray(entry.direct) || !Array.isArray(entry.dependents)) throw new Error('dsh-ghost-hive: invalid intake replan entry')
+  }
+}
+
+/**
+ * Refresh one intake record's issue lifecycle from a live read-only snapshot.
+ * The updatedAt guard is monotonic: an older or failed read never rolls the
+ * known state back, and an unchanged state adds no activity entry.
+ */
+function applyIssueSnapshot(target, issueSnapshot, { now, sessionId }) {
+  if (!target || !issueSnapshot) return false
+  const observedAt = Date.parse(issueSnapshot.updatedAt)
+  const previousAt = Date.parse(target.issueUpdatedAt)
+  if ((issueSnapshot.state !== 'OPEN' && issueSnapshot.state !== 'CLOSED')
+    || !Number.isFinite(observedAt) || (Number.isFinite(previousAt) && observedAt <= previousAt)) return false
+  target.issueUpdatedAt = issueSnapshot.updatedAt
+  if (target.issueState === issueSnapshot.state) return false
+  target.issueState = issueSnapshot.state
+  target.activity.push({ type: 'issue-state-refreshed', at: now, sessionId, state: issueSnapshot.state })
+  return true
+}
+
+function validateDocument(document) {
+  if (!document || document.version !== 1 || !Array.isArray(document.intakes)) {
+    throw new Error('dsh-ghost-hive: unsupported intake store format')
+  }
+  const keys = new Set()
+  const ids = new Set()
+  for (const record of document.intakes) {
+    if (!record || typeof record.id !== 'string' || ids.has(record.id)
+      || typeof record.spaceId !== 'string' || typeof record.repoKey !== 'string'
+      || !Number.isSafeInteger(record.number) || record.number <= 0
+      || typeof record.url !== 'string' || typeof record.title !== 'string'
+      || !record.takeover || record.takeover.state !== 'taken-over'
+      || !record.startIntent || typeof record.startIntent.requested !== 'boolean'
+      || !Array.isArray(record.activity)) {
+      throw new Error('dsh-ghost-hive: invalid intake record')
+    }
+    if (record.parentKey !== undefined && record.parentKey !== null && typeof record.parentKey !== 'string') {
+      throw new Error('dsh-ghost-hive: invalid intake parent key')
+    }
+    if (record.plan !== undefined && (!record.plan || record.plan.version !== 1 || !Array.isArray(record.plan.items))) {
+      throw new Error('dsh-ghost-hive: invalid intake plan')
+    }
+    if (record.adjustments !== undefined) {
+      if (!Array.isArray(record.adjustments)) throw new Error('dsh-ghost-hive: invalid intake adjustments')
+      for (const adjustment of record.adjustments) {
+        if (!adjustment || typeof adjustment.id !== 'string' || typeof adjustment.at !== 'string'
+          || typeof adjustment.action !== 'string' || !Array.isArray(adjustment.targets)) {
+          throw new Error('dsh-ghost-hive: invalid intake adjustment entry')
+        }
+      }
+    }
+    if (record.scope !== undefined && (!record.scope || !['active', 'cancelled'].includes(record.scope.state))) {
+      throw new Error('dsh-ghost-hive: invalid intake scope state')
+    }
+    if (record.plan) {
+      for (const item of record.plan.items) {
+        if (item && item.scopeHistory !== undefined && !Array.isArray(item.scopeHistory)) {
+          throw new Error('dsh-ghost-hive: invalid intake plan scope history')
+        }
+        if (item) validatePlanItemReplan(item)
+      }
+    }
+    if (record.baseline !== undefined) validateBaseline(record.baseline)
+    if (record.externalReview !== undefined) validateExternalReview(record.externalReview)
+    if (record.hold !== undefined) validateHold(record.hold)
+    if (record.closeReceipt !== undefined) validateCloseReceipt(record.closeReceipt)
+    if (record.replans !== undefined) validateReplans(record.replans)
+    for (const entry of record.activity) {
+      if (entry?.id !== undefined && (typeof entry.id !== 'string' || entry.id === '')) {
+        throw new Error('dsh-ghost-hive: invalid intake activity id')
+      }
+    }
+    const key = `${record.repoKey}#${record.number}`
+    if (keys.has(key)) throw new Error('dsh-ghost-hive: duplicate issue intake')
+    ids.add(record.id)
+    keys.add(key)
+    if (record.researchDeliveries !== undefined) {
+      if (!Array.isArray(record.researchDeliveries)) throw new Error('dsh-ghost-hive: invalid research deliveries')
+      const digests = new Set()
+      for (const delivery of record.researchDeliveries) {
+        if (!delivery || typeof delivery.id !== 'string' || typeof delivery.digest !== 'string'
+          || !/^[0-9a-f]{64}$/.test(delivery.digest) || typeof delivery.deliveredAt !== 'string'
+          || typeof delivery.sessionId !== 'string' || typeof delivery.markdown !== 'string'
+          || !Array.isArray(delivery.findings) || !Array.isArray(delivery.pendingDecisions)
+          || !['not-posted', 'posted', 'unverified'].includes(delivery.remote?.state)
+          || (delivery.remote?.state === 'posted' && typeof delivery.remote.commentUrl !== 'string')
+          || (delivery.remote?.state === 'unverified' && (typeof delivery.remote.reason !== 'string' || typeof delivery.remote.attemptedAt !== 'string'))) {
+          throw new Error('dsh-ghost-hive: invalid research delivery')
+        }
+        if (digests.has(delivery.digest)) throw new Error('dsh-ghost-hive: duplicate research delivery')
+        digests.add(delivery.digest)
+      }
+    }
+  }
+  return document
+}
+
+export function openIntakeStore(filePath) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 })
+  let document
+  if (fs.existsSync(filePath)) {
+    document = validateDocument(JSON.parse(fs.readFileSync(filePath, 'utf8')))
+  } else {
+    document = { version: 1, intakes: [] }
+    persist(document)
+  }
+
+  function persist(next) {
+    const temp = `${filePath}.${process.pid}.tmp`
+    fs.writeFileSync(temp, JSON.stringify(next, null, 2) + '\n', { mode: 0o600 })
+    fs.renameSync(temp, filePath)
+  }
+
+  function commit(next) {
+    validateDocument(next)
+    persist(next)
+    document = next
+  }
+
+  function find(repoKey, number) {
+    return document.intakes.find(item => item.repoKey === repoKey && item.number === number)
+  }
+
+  function queueSnapshot(queue, previous, now) {
+    if (!queue) return previous ?? null
+    const ready = queue.ready === true
+    const manualPriority = previous?.manualPriority
+      ?? (typeof queue.manualPriority === 'number' && Number.isFinite(queue.manualPriority) ? queue.manualPriority : 0)
+    const unlockCount = typeof queue.unlockCount === 'number' && Number.isFinite(queue.unlockCount)
+      ? queue.unlockCount
+      : (previous?.unlockCount ?? 0)
+    return {
+      ready,
+      readyAt: ready ? (previous?.ready === true && previous.readyAt ? previous.readyAt : now) : null,
+      blockers: [...(queue.blockers ?? [])],
+      manualPriority,
+      unlockCount,
+      resume: Boolean(queue.resume || previous?.resume),
+    }
+  }
+
+  function findIn(documentValue, ref) {
+    return documentValue.intakes.find(item => item.repoKey === ref.repoKey && item.number === ref.number) ?? null
+  }
+
+  function findPlanItem(root, key) {
+    return root.plan?.items?.find(item => item.key === key) ?? null
+  }
+
+  /** Iteration roots whose current plan still authorizes this issue. */
+  function iterationRootsIncluding(documentValue, spaceId, issueKey) {
+    const roots = []
+    for (const record of documentValue.intakes) {
+      if (record.spaceId !== spaceId || !record.plan) continue
+      if (record.plan.items.some(item => item.key === issueKey && item.included && item.cancelled !== true)) {
+        roots.push(record.repoKey + '#' + record.number)
+      }
+    }
+    return roots
+  }
+
+  /** Keep adjustment-owned plan state when a repeated takeover rebuilds the plan from GitHub. */
+  function mergePlan(previous, incoming) {
+    if (!previous || previous.version !== 1 || !Array.isArray(previous.items)) return structuredClone(incoming)
+    const merged = structuredClone(incoming)
+    const indexByKey = new Map(merged.items.map((item, index) => [item.key, index]))
+    for (const oldItem of previous.items) {
+      if (!oldItem?.key) continue
+      const index = indexByKey.get(oldItem.key)
+      if (index === undefined) {
+        if (oldItem.cancelled || (oldItem.scopeHistory?.length ?? 0) > 0) merged.items.push(structuredClone(oldItem))
+        continue
+      }
+      const fresh = merged.items[index]
+      if (oldItem.cancelled) {
+        merged.items[index] = {
+          ...fresh,
+          included: false,
+          cancelled: true,
+          cancelReason: oldItem.cancelReason ?? '用户取消当前迭代范围',
+          ...(oldItem.replacementKey ? { replacementKey: oldItem.replacementKey } : {}),
+          scopeHistory: structuredClone(oldItem.scopeHistory ?? []),
+          executableScope: 'cancelled',
+        }
+      } else if (oldItem.included && fresh.role === 'child' && (oldItem.scopeHistory?.length ?? 0) > 0) {
+        merged.items[index] = { ...fresh, included: true, scopeHistory: structuredClone(oldItem.scopeHistory), relation: oldItem.relation }
+      }
+      // Keep local replan state across a repeated takeover of the same iteration;
+      // iterationKey always follows the rebuilding root. A changed requirement is
+      // not absorbed here: the baseline merge elsewhere refuses it.
+      for (const field of ['requirementRevision', 'requirementDigest', 'invalidated', 'replanBlocked']) {
+        if (oldItem[field] !== undefined) merged.items[index][field] = structuredClone(oldItem[field])
+      }
+    }
+    return merged
+  }
+
+  function ensureActiveRecord(next, { space, ref, issue, sessionId, model, rootKey, adjustmentId, now }) {
+    let record = findIn(next, ref)
+    if (record && record.spaceId !== space.id) {
+      throw new IntakeStoreError('SPACE_OWNERSHIP_CONFLICT', `工单 ${ref.owner}/${ref.repo}#${ref.number} 已由空间「${record.spaceName}」接管。`)
+    }
+    if (!record) {
+      const created = upsert(next, { space, ref, issue, sessionId, model, startRequested: false, parentKey: rootKey, role: 'child', claimMainSession: false })
+      record = next.intakes.find(item => item.id === created.record.id)
+    }
+    // parentKey is the first owning iteration and is never reassigned by a later adjustment.
+    const ownedBy = record.parentKey && record.parentKey !== rootKey ? record.parentKey : null
+    if (record.scope?.state !== 'active') {
+      record.scope = { state: 'active', activatedAt: now, adjustmentId, ...(ownedBy ? { sharedWith: ownedBy } : {}) }
+    }
+    record.activity.push({ type: 'scope-appended', at: now, sessionId, adjustmentId, issueKey: ref.key, iterationKey: rootKey, ...(ownedBy ? { sharedWith: ownedBy } : {}) })
+    record.updatedAt = now
+    return record
+  }
+
+  function cancelRecord(next, { ref, sessionId, adjustmentId, reason, replacementKey, now, rootKey }) {
+    const record = findIn(next, ref)
+    if (!record) return { record: null, outcome: 'missing', activeRoots: [] }
+    const activeRoots = iterationRootsIncluding(next, record.spaceId, ref.key)
+    // Another iteration still authorizes this ticket: leave its record and scope byte-identical.
+    if (activeRoots.length > 0) return { record, outcome: 'deferred', activeRoots }
+    record.scope = {
+      state: 'cancelled',
+      cancelledAt: now,
+      adjustmentId,
+      reason,
+      ...(replacementKey ? { replacementKey } : {}),
+      ...(record.parentKey && record.parentKey !== rootKey ? { ownedBy: record.parentKey } : {}),
+    }
+    record.activity.push({ type: 'scope-cancelled', at: now, sessionId, adjustmentId, reason, iterationKey: rootKey, ...(replacementKey ? { replacementKey } : {}) })
+    record.updatedAt = now
+    return { record, outcome: 'cancelled', activeRoots: [] }
+  }
+
+  function appendPlanItem(root, change, { adjustmentId, now, sessionId }) {
+    const item = findPlanItem(root, change.ref.key)
+    if (item) {
+      if (item.included && item.cancelled !== true) return { changed: false, item }
+      item.scopeHistory = [...(item.scopeHistory ?? []), { at: now, action: 'append', sessionId, adjustmentId, includedBefore: Boolean(item.included), cancelledBefore: Boolean(item.cancelled) }]
+      const relation = item.relation
+      const revision = item.requirementRevision
+      const digest = item.requirementDigest
+      Object.assign(item, structuredClone(change.item))
+      item.requirementRevision = Number.isSafeInteger(revision) ? revision : 1
+      item.requirementDigest = digest ?? null
+      item.relation = relation ?? change.item.relation
+      item.included = true
+      item.cancelled = false
+      delete item.cancelReason
+      delete item.replacementKey
+      item.reason = null
+      item.executableScope = item.readiness?.readyToStart ? 'ready' : 'takeover-blocked'
+      return { changed: true, item }
+    }
+    const created = {
+      ...structuredClone(change.item),
+      iterationKey: root.repoKey + '#' + root.number,
+      requirementRevision: Number.isSafeInteger(change.item.requirementRevision) ? change.item.requirementRevision : 1,
+      scopeHistory: [{ at: now, action: 'append', sessionId, adjustmentId, includedBefore: false, cancelledBefore: false }],
+    }
+    root.plan.items.push(created)
+    return { changed: true, item: created }
+  }
+
+  function cancelPlanItem(root, { ref, adjustmentId, now, sessionId, reason, replacementKey }) {
+    const item = findPlanItem(root, ref.key)
+    if (!item || !item.included) throw new IntakeStoreError('TARGET_NOT_IN_SCOPE', `${ref.key} 不在当前迭代的执行清单中，无法取消。`)
+    item.scopeHistory = [...(item.scopeHistory ?? []), { at: now, action: 'cancel', sessionId, adjustmentId, includedBefore: true, reason, ...(replacementKey ? { replacementKey } : {}) }]
+    item.included = false
+    item.cancelled = true
+    item.cancelReason = reason
+    if (replacementKey) item.replacementKey = replacementKey
+    item.executableScope = 'cancelled'
+    return item
+  }
+
+  function appendAdjustment(root, { action, adjustmentId, now, sessionId, targets, change, extra = {}, notification }) {
+    const adjustment = {
+      id: adjustmentId,
+      at: now,
+      sessionId,
+      action,
+      targets,
+      change,
+      ...extra,
+      notification: { intent: notification, delivered: false, deliveryTask: 'T59b/#83' },
+    }
+    root.adjustments = [...(root.adjustments ?? []), adjustment]
+    root.activity.push({ type: 'scope-adjustment', at: now, sessionId, adjustmentId, action, targets: targets.map(target => target.key) })
+    return adjustment
+  }
+
+  /** Upsert one intake into a cloned document. Commit-time main-session invariant applies to every record. */
+  function upsert(next, { space, ref, issue, sessionId, model = null, startRequested = false, parentKey = null, role = 'root', plan = null, queue = null, claimMainSession = true }) {
+    const recordedMain = next.intakes.find(record => record.spaceId === space.id && record.mainSessionId)?.mainSessionId
+    if (claimMainSession && recordedMain && recordedMain !== sessionId) {
+      throw new IntakeStoreError('MAIN_SESSION_MISMATCH', `空间「${space.name}」的总管主会话已记录为 ${recordedMain}，请在该主会话中操作，避免从另一普通会话改认主会话。`)
+    }
+    const existing = next.intakes.find(item => item.repoKey === ref.repoKey && item.number === ref.number)
+    const now = new Date().toISOString()
+    if (existing) {
+      if (existing.spaceId !== space.id) {
+        throw new IntakeStoreError('SPACE_OWNERSHIP_CONFLICT', `工单 ${ref.owner}/${ref.repo}#${ref.number} 已由空间「${existing.spaceName}」接管。`)
+      }
+      let startRecorded = false
+      if (startRequested && !existing.startIntent.requested) {
+        existing.startIntent = { requested: true, requestedAt: now, sessionId, model }
+        appendActivity(existing, { type: 'start-requested', at: now, sessionId, model })
+        existing.updatedAt = now
+        startRecorded = true
+      }
+      if (parentKey && !existing.parentKey) existing.parentKey = parentKey
+      const freshBaseline = baselineFromIssue(issue)
+      // A repeat takeover refreshes a matching baseline (or fills a legacy one), but never absorbs an
+      // external change: a differing read keeps the old baseline so the next check must classify it.
+      if (!existing.baseline || sameBaselineContent(existing.baseline, freshBaseline)) existing.baseline = freshBaseline
+      if (claimMainSession && !existing.mainSessionId) existing.mainSessionId = sessionId
+      const observedAt = Date.parse(issue.updatedAt)
+      const previousObservation = Date.parse(existing.issueUpdatedAt)
+      if (Number.isFinite(observedAt) && (!Number.isFinite(previousObservation) || observedAt >= previousObservation)) {
+        existing.issueState = issue.state
+        existing.issueUpdatedAt = issue.updatedAt
+        existing.issueClosedAt = issue.state === 'CLOSED' ? issue.closedAt ?? null : null
+      }
+      if (plan) existing.plan = mergePlan(existing.plan, plan)
+      if (queue) existing.queue = queueSnapshot(queue, existing.queue ?? null, now)
+      return { record: structuredClone(existing), created: false, startRecorded }
+    }
+
+    const snapshot = queueSnapshot(queue, null, now)
+    const record = {
+      id: `intake-${randomUUID()}`,
+      spaceId: space.id,
+      spaceName: space.name,
+      mainSessionId: claimMainSession ? sessionId : (recordedMain ?? null),
+      repoKey: ref.repoKey,
+      host: ref.host,
+      owner: ref.owner,
+      repo: ref.repo,
+      number: ref.number,
+      url: issue.url,
+      title: issue.title,
+      issueState: issue.state,
+      labels: issue.labels,
+      bodyExcerpt: issue.bodyExcerpt,
+      bodyTruncated: issue.bodyTruncated,
+      issueUpdatedAt: issue.updatedAt,
+      issueClosedAt: issue.state === 'CLOSED' ? issue.closedAt ?? null : null,
+      baseline: baselineFromIssue(issue),
+      parentKey: parentKey ?? null,
+      role,
+      ...(plan ? { plan: structuredClone(plan) } : {}),
+      ...(snapshot ? { queue: snapshot } : {}),
+      takeover: { state: 'taken-over', takenOverAt: now, sessionId, model },
+      startIntent: startRequested
+        ? { requested: true, requestedAt: now, sessionId, model }
+        : { requested: false, requestedAt: null, sessionId: null, model: null },
+      activity: [
+        { type: 'takeover', at: now, sessionId, model, id: newActivityId() },
+        ...(startRequested ? [{ type: 'start-requested', at: now, sessionId, model, id: newActivityId() }] : []),
+      ],
+      createdAt: now,
+      updatedAt: now,
+    }
+    next.intakes.push(record)
+    return { record: structuredClone(record), created: true, startRecorded: Boolean(startRequested) }
+  }
+
+  return {
+    listTakeovers() {
+      return structuredClone(document.intakes)
+    },
+    getTakeover(ref) {
+      const record = find(ref.repoKey, ref.number)
+      return record ? structuredClone(record) : undefined
+    },
+    takeOver({ space, ref, issue, sessionId, model = null, startRequested = false, queue = null, claimMainSession = true }) {
+      // Synchronous commit-time invariant: once a space's main session is recorded, no other
+      // session can overwrite it even when two readIssue calls raced before reaching the store.
+      const next = structuredClone(document)
+      const result = upsert(next, { space, ref, issue, sessionId, model, startRequested, queue, claimMainSession })
+      commit(next)
+      return result
+    },
+    takeOverPlan({ space, rootRef, rootIssue, plan, included, sessionId, model = null, startRequested = false, claimMainSession = true }) {
+      const next = structuredClone(document)
+      const root = upsert(next, { space, ref: rootRef, issue: rootIssue, sessionId, model, startRequested, role: 'root', plan, queue: plan.items?.find(item => item.key === rootRef.key)?.queue ?? null, claimMainSession })
+      const storedRoot = next.intakes.find(item => item.id === root.record.id)
+      const records = [root]
+      for (const entry of included) {
+        if (entry.item.role === 'root') continue
+        const current = findPlanItem(storedRoot, entry.ref.key)
+        if (current && (current.cancelled || current.included === false)) continue
+        // Start intent is recorded separately from readiness: an authorized child waiting on a
+        // dependency must not need a second explicit start later.
+        records.push(upsert(next, {
+          space, ref: entry.ref, issue: entry.issue, sessionId, model,
+          startRequested, role: 'child', parentKey: rootRef.key,
+          queue: entry.item?.queue ?? null, claimMainSession,
+        }))
+      }
+      commit(next)
+      return {
+        record: root.record,
+        created: root.created,
+        startRecorded: root.startRecorded,
+        records: records.map(result => result.record),
+        includedKeys: records.map(result => result.record.repoKey + '#' + result.record.number),
+        plan: structuredClone(storedRoot.plan),
+      }
+    },
+    refreshPlan({ ref, sessionId, plan, summary, issueSnapshot = null }) {
+      const existing = find(ref.repoKey, ref.number)
+      if (!existing) return { found: false }
+      const now = new Date().toISOString()
+      const next = structuredClone(document)
+      const target = next.intakes.find(item => item.id === existing.id)
+      target.plan = structuredClone(plan)
+      appendActivity(target, { type: 'progress-query', at: now, sessionId, recheck: summary })
+      applyIssueSnapshot(target, issueSnapshot, { now, sessionId })
+      target.updatedAt = now
+      commit(next)
+      return { found: true, record: structuredClone(target) }
+    },
+    recordExternalReview({ ref, sessionId, review, holds = [] }) {
+      const existing = find(ref.repoKey, ref.number)
+      if (!existing) return { found: false, heldKeys: [] }
+      const now = new Date().toISOString()
+      const next = structuredClone(document)
+      const target = next.intakes.find(item => item.id === existing.id)
+      target.externalReview = structuredClone(review)
+      target.activity.push({
+        type: 'external-change-check',
+        at: now,
+        sessionId,
+        decision: review.decision,
+        summary: review.summary ?? null,
+        itemCount: review.items.length,
+      })
+      target.updatedAt = now
+      const heldKeys = []
+      for (const hold of holds) {
+        const record = next.intakes.find(item => item.repoKey + '#' + item.number === hold.key)
+        if (!record) continue
+        record.hold = {
+          active: true,
+          code: hold.code,
+          reason: hold.reason,
+          at: now,
+          sessionId,
+          reviewFingerprint: review.fingerprint,
+        }
+        record.updatedAt = now
+        heldKeys.push(hold.key)
+      }
+      commit(next)
+      return { found: true, record: structuredClone(target), heldKeys }
+    },
+    recordProgressQuery({ ref, sessionId, issueSnapshot = null }) {
+      const existing = find(ref.repoKey, ref.number)
+      if (!existing) return { found: false }
+      const now = new Date().toISOString()
+      const next = structuredClone(document)
+      const target = next.intakes.find(item => item.id === existing.id)
+      appendActivity(target, { type: 'progress-query', at: now, sessionId })
+      applyIssueSnapshot(target, issueSnapshot, { now, sessionId })
+      target.updatedAt = now
+      commit(next)
+      return { found: true, record: structuredClone(target) }
+    },
+    /**
+     * Explicit human-confirmed clear (/hive-clear-data): reset in-memory and
+     * persisted intake records atomically. Native sessions and Git are untouched.
+     */
+    clearAll() {
+      commit({ version: 1, intakes: [] })
+    },
+    /**
+     * Physically drop activity entries older than the history horizon. Activity
+     * is history only: takeover/start intent, plan, queue and main-session state
+     * live in their own fields and are never touched, so pending work is kept
+     * and no task is closed, authorized or resumed. Each entry expires from its
+     * own `at`; later progress queries do not extend earlier entries.
+     */
+    pruneHistory({ nowMs = Date.now(), retentionMs = HISTORY_RETENTION_MS } = {}) {
+      const next = structuredClone(document)
+      let removed = 0
+      for (const record of next.intakes) {
+        // Persist the pre-prune identity of legacy entries in the SAME atomic save
+        // as the deletion, so a kept event never changes id after an older entry goes.
+        record.activity.forEach((entry, index) => {
+          if (entry && typeof entry === 'object' && (typeof entry.id !== 'string' || entry.id === '')) entry.id = String(index)
+        })
+        const kept = record.activity.filter(entry => !isHistoryExpired(entry?.at, nowMs, retentionMs))
+        removed += record.activity.length - kept.length
+        record.activity = kept
+      }
+      if (removed > 0) commit(next)
+      return { removed }
+    },
+
+    /** Append-only lifecycle note used when a space is unbound: the ticket itself is preserved. */
+    recordSpaceUnbound({ ref, spaceName, disposition, at = null }) {
+      const existing = find(ref.repoKey, ref.number)
+      if (!existing) return { found: false }
+      const now = at ?? new Date().toISOString()
+      // Idempotent under retry: an identical latest note is not duplicated.
+      const last = existing.activity.at(-1)
+      if (last?.type === 'space-unbound' && last?.spaceName === spaceName && last?.disposition === disposition) {
+        return { found: true, record: structuredClone(existing) }
+      }
+      const next = structuredClone(document)
+      const target = next.intakes.find(item => item.id === existing.id)
+      target.activity.push({ type: 'space-unbound', at: now, spaceName, disposition })
+      target.updatedAt = now
+      commit(next)
+      return { found: true, record: structuredClone(target) }
+    },
+    /**
+     * Adjust the manual priority of exactly one taken-over issue, addressed by its full
+     * repository key and number (same-number issues in other repositories are separate
+     * records and never change). Only the persisted ledger field and the activity log
+     * of THIS record are written. The adjustment never grants start intent, never
+     * touches readiness/dependency state and never creates sessions: a task whose
+     * dependencies are unmet stays out of the ready queue no matter how high the
+     * priority, and ordering itself is still derived by ready-queue.js.
+     */
+    setManualPriority({ repoKey, number, priority, sessionId, model = null }) {
+      if (typeof repoKey !== 'string' || repoKey.trim() === '' || !Number.isSafeInteger(number) || number <= 0) {
+        throw new IntakeStoreError('INVALID_ISSUE_REF', '必须提供完整仓库键 repoKey 与正整数工单编号。')
+      }
+      if (typeof priority !== 'number' || !Number.isFinite(priority)) {
+        throw new IntakeStoreError('INVALID_PRIORITY', '人工优先级必须是有限数字。')
+      }
+      const existing = find(repoKey.trim(), number)
+      if (!existing) {
+        throw new IntakeStoreError('INTAKE_NOT_FOUND', '工单 ' + repoKey.trim() + '#' + number + ' 尚未被 Hive 接管，无法调整人工优先级。')
+      }
+      const previous = typeof existing.queue?.manualPriority === 'number' && Number.isFinite(existing.queue.manualPriority)
+        ? existing.queue.manualPriority
+        : 0
+      const now = new Date().toISOString()
+      const next = structuredClone(document)
+      const target = next.intakes.find(item => item.id === existing.id)
+      target.queue = target.queue ?? { ready: false, readyAt: null, blockers: [], manualPriority: 0, unlockCount: 0, resume: false }
+      target.queue.manualPriority = priority
+      target.activity.push({ type: 'priority-adjusted', at: now, sessionId, model, from: previous, to: priority })
+      target.updatedAt = now
+      commit(next)
+      return { record: structuredClone(target), previous, manualPriority: priority }
+    },
+    /**
+     * Apply explicit append/modify/cancel changes to one iteration in a single atomic commit.
+     * Cancellation only changes the named scope: the intake record, its takeover, start intent,
+     * plan and activity stay on disk, marked cancelled instead of deleted.
+     */
+    adjustScope({ space, rootRef, changes, sessionId, model = null, claimMainSession = true }) {
+      const next = structuredClone(document)
+      const root = findIn(next, rootRef)
+      if (!root) throw new IntakeStoreError('ITERATION_NOT_FOUND', `工单 ${rootRef.owner}/${rootRef.repo}#${rootRef.number} 尚未被 Hive 接管。`)
+      if (root.spaceId !== space.id) throw new IntakeStoreError('SPACE_OWNERSHIP_CONFLICT', `工单 ${rootRef.key} 属于空间「${root.spaceName}」，不能从空间「${space.name}」调整。`)
+      if (!root.plan) throw new IntakeStoreError('ITERATION_PLAN_MISSING', `工单 ${rootRef.key} 没有执行计划，无法调整在途范围。`)
+      const recordedMain = next.intakes.find(record => record.spaceId === space.id && record.mainSessionId)?.mainSessionId
+      if (recordedMain && recordedMain !== sessionId) {
+        throw new IntakeStoreError('MAIN_SESSION_MISMATCH', `空间「${space.name}」的总管主会话已记录为 ${recordedMain}，请在该主会话中操作，避免从另一普通会话改认主会话。`)
+      }
+      if (!recordedMain) {
+        if (!claimMainSession) throw new IntakeStoreError('MAIN_SESSION_REQUIRED', '请在该迭代的总管主会话中调整在途范围。')
+        root.mainSessionId = sessionId
+      }
+      const now = new Date().toISOString()
+      const adjustments = []
+      for (const change of changes) {
+        const adjustmentId = `adjust-${randomUUID()}`
+        if (change.action === 'append') {
+          const applied = appendPlanItem(root, change, { adjustmentId, now, sessionId })
+          if (!applied.changed) {
+            adjustments.push({
+              id: null, action: 'append', changed: false,
+              target: { key: change.ref.key, repoKey: change.ref.repoKey, number: change.ref.number, title: change.item.title },
+              message: '已在当前迭代范围内，未重复追加或询问。',
+            })
+            continue
+          }
+          const record = ensureActiveRecord(next, { space, ref: change.ref, issue: change.issue, sessionId, model, rootKey: rootRef.key, adjustmentId, now })
+          const targets = [{ key: change.ref.key, repoKey: change.ref.repoKey, number: change.ref.number, title: change.item.title, ownerIdentity: change.owner }]
+          const adjustment = appendAdjustment(root, {
+            action: 'append', adjustmentId, now, sessionId, targets,
+            change: '追加到在途执行清单',
+            notification: change.owner ? [{ ownerId: change.owner.id, ownerName: change.owner.displayName, repoKey: change.ref.repoKey, reason: '工单已追加到当前迭代，需纳入执行与交付' }] : [],
+          })
+          adjustments.push({ ...structuredClone(adjustment), changed: true, recordId: record.id })
+        } else if (change.action === 'cancel') {
+          const item = cancelPlanItem(root, { ref: change.ref, adjustmentId, now, sessionId, reason: '用户取消当前迭代范围' })
+          const recordResult = cancelRecord(next, { ref: change.ref, sessionId, adjustmentId, reason: '用户取消当前迭代范围', now, rootKey: rootRef.key })
+          const targets = [{ key: change.ref.key, repoKey: change.ref.repoKey, number: change.ref.number, title: item.title, ownerIdentity: item.ownerIdentity ?? change.owner ?? null }]
+          const adjustment = appendAdjustment(root, {
+            action: 'cancel', adjustmentId, now, sessionId, targets,
+            change: '从在途执行清单取消；原接管记录与已完成成果保留',
+            notification: targets[0].ownerIdentity ? [{ ownerId: targets[0].ownerIdentity.id, ownerName: targets[0].ownerIdentity.displayName, repoKey: change.ref.repoKey, reason: '工单已从当前迭代取消，停止后续派发但保留原记录' }] : [],
+          })
+          adjustment.recordPreserved = Boolean(recordResult.record)
+          adjustment.recordOutcome = recordResult.outcome
+          adjustment.stillActiveIn = recordResult.activeRoots
+          adjustments.push({
+            ...structuredClone(adjustment), changed: true,
+            recordId: recordResult.record?.id ?? null,
+          })
+        } else {
+          // Re-check inside the commit: a concurrent adjustment may have included the target after our pre-read.
+          const toItem = findPlanItem(root, change.to.key)
+          if (toItem?.included && toItem.cancelled !== true) {
+            throw new IntakeStoreError('TARGET_ALREADY_IN_SCOPE', `${change.to.key} 已在当前迭代中，替换已取消，未做任何写入。`)
+          }
+          const fromItem = cancelPlanItem(root, { ref: change.from, adjustmentId, now, sessionId, reason: `已由 ${change.to.key} 替换`, replacementKey: change.to.key })
+          const fromRecord = cancelRecord(next, { ref: change.from, sessionId, adjustmentId, reason: `已由 ${change.to.key} 替换`, replacementKey: change.to.key, now, rootKey: rootRef.key })
+          appendPlanItem(root, { action: 'append', ref: change.to, item: change.item, owner: change.owner }, { adjustmentId, now, sessionId })
+          const record = ensureActiveRecord(next, { space, ref: change.to, issue: change.issue, sessionId, model, rootKey: rootRef.key, adjustmentId, now })
+          const targets = [
+            { key: change.from.key, repoKey: change.from.repoKey, number: change.from.number, title: fromItem.title, ownerIdentity: fromItem.ownerIdentity ?? null },
+            { key: change.to.key, repoKey: change.to.repoKey, number: change.to.number, title: change.item.title, ownerIdentity: change.owner },
+          ]
+          const intent = targets.filter(target => target.ownerIdentity).map(target => ({ ownerId: target.ownerIdentity.id, ownerName: target.ownerIdentity.displayName, repoKey: target.repoKey, reason: '迭代范围已替换，原工单停止派发并保留记录，新工单纳入执行' }))
+          const adjustment = appendAdjustment(root, {
+            action: 'modify', adjustmentId, now, sessionId, targets,
+            change: `替换 ${change.from.key} → ${change.to.key}`,
+            extra: { from: targets[0].key, to: targets[1].key },
+            notification: intent,
+          })
+          adjustment.replacedRecordOutcome = fromRecord.outcome
+          adjustment.replacedStillActiveIn = fromRecord.activeRoots
+          adjustments.push({
+            ...structuredClone(adjustment), changed: true,
+            recordId: record.id,
+            replacedRecordId: fromRecord.record?.id ?? null,
+          })
+        }
+        root.updatedAt = now
+      }
+      commit(next)
+      return { root: structuredClone(root), adjustments }
+    },
+    /**
+     * Persist one local replan. Only existing plan items may be patched, so a
+     * requirement change can never add scope; items outside the patch stay byte-identical.
+     */
+    applyReplan({ space, rootRef, sessionId, claimMainSession = false, reviewFingerprint = null, decision = null, items = [], summary = {} }) {
+      const next = structuredClone(document)
+      const root = findIn(next, rootRef)
+      if (!root) throw new IntakeStoreError('ITERATION_NOT_FOUND', `工单 ${rootRef.owner}/${rootRef.repo}#${rootRef.number} 尚未被 Hive 接管。`)
+      if (root.spaceId !== space.id) throw new IntakeStoreError('SPACE_OWNERSHIP_CONFLICT', `工单 ${rootRef.key} 属于空间「${root.spaceName}」，不能从空间「${space.name}」重排。`)
+      if (!root.plan) throw new IntakeStoreError('ITERATION_PLAN_MISSING', `工单 ${rootRef.key} 没有执行计划，无法局部重排。`)
+      const recordedMain = next.intakes.find(record => record.spaceId === space.id && record.mainSessionId)?.mainSessionId
+      if (claimMainSession && recordedMain && recordedMain !== sessionId) {
+        throw new IntakeStoreError('MAIN_SESSION_MISMATCH', `空间「${space.name}」的总管主会话已记录为 ${recordedMain}，请在该主会话中操作，避免从另一普通会话改认主会话。`)
+      }
+      const now = new Date().toISOString()
+      const seen = new Set()
+      for (const entry of items) {
+        if (!entry || typeof entry.key !== 'string' || seen.has(entry.key)) throw new IntakeStoreError('REPLAN_TARGET_INVALID', '重排目标必须是唯一的完整工单标识。')
+        seen.add(entry.key)
+        const item = findPlanItem(root, entry.key)
+        if (!item) throw new IntakeStoreError('REPLAN_TARGET_NOT_IN_PLAN', `${entry.key} 不属于迭代 ${rootRef.key} 的计划；重排不得新增范围。`)
+        if (entry.requirementRevision !== undefined) item.requirementRevision = entry.requirementRevision
+        if (entry.requirementDigest !== undefined) item.requirementDigest = entry.requirementDigest
+        if (entry.invalidated !== undefined) item.invalidated = structuredClone(entry.invalidated)
+        if (entry.replanBlocked === null) delete item.replanBlocked
+        else if (entry.replanBlocked !== undefined) item.replanBlocked = structuredClone(entry.replanBlocked)
+        if (entry.patch) Object.assign(item, structuredClone(entry.patch))
+      }
+      const replan = {
+        id: `replan-${randomUUID()}`,
+        at: now,
+        sessionId,
+        reviewFingerprint,
+        decision,
+        direct: [...new Set(summary.direct ?? [])],
+        dependents: [...new Set(summary.dependents ?? [])],
+        supersededDeliveries: [...new Set(summary.supersededDeliveries ?? [])],
+        unchanged: [...new Set(summary.unchanged ?? [])],
+      }
+      root.replans = [...(root.replans ?? []), replan]
+      root.activity.push({ type: 'replan', at: now, sessionId, direct: replan.direct, dependents: replan.dependents, supersededDeliveries: replan.supersededDeliveries })
+      root.updatedAt = now
+      commit(next)
+      return { root: structuredClone(root), replan: structuredClone(replan) }
+    },
+    /** Record a native-verified scope notification delivery for an affected owner only (T59b/#83). */
+    recordScopeNotificationDelivery({ rootRef, adjustmentId, delivery, now = new Date().toISOString() }) {
+      if (!delivery || typeof delivery.repoKey !== 'string' || !delivery.repoKey
+        || typeof delivery.sessionId !== 'string' || !delivery.sessionId
+        || typeof delivery.exchangeId !== 'string' || !delivery.exchangeId
+        || typeof delivery.requestId !== 'string' || !delivery.requestId) {
+        throw new IntakeStoreError('INVALID_NOTIFY_DELIVERY', '通知送达回执缺少负责人仓键、会话、交流或请求标识。')
+      }
+      const next = structuredClone(document)
+      const root = next.intakes.find(item => item.repoKey === rootRef?.repoKey && item.number === rootRef?.number)
+      if (!root) throw new IntakeStoreError('ITERATION_NOT_FOUND', '接管迭代根记录不存在，不能登记范围通知送达。')
+      const adjustment = (root.adjustments ?? []).find(item => item.id === adjustmentId)
+      if (!adjustment || !adjustment.notification || !Array.isArray(adjustment.notification.intent)) {
+        throw new IntakeStoreError('ADJUSTMENT_NOT_FOUND', `调整记录 ${adjustmentId} 不存在或未登记通知意图。`)
+      }
+      const notification = adjustment.notification
+      const intent = notification.intent.find(item => item.repoKey === delivery.repoKey && (item.ownerId == null || item.ownerId === (delivery.ownerId ?? null)))
+      if (!intent) throw new IntakeStoreError('NOTIFY_TARGET_NOT_AFFECTED', `仓 ${delivery.repoKey} 不在调整 ${adjustmentId} 的受影响负责人意图中，拒绝标记送达。`)
+      const deliveries = (Array.isArray(notification.deliveries) ? notification.deliveries : []).filter(item => item.repoKey !== delivery.repoKey && item.exchangeId !== delivery.exchangeId)
+      const entry = {
+        repoKey: delivery.repoKey,
+        ownerId: delivery.ownerId ?? intent.ownerId ?? null,
+        sessionId: delivery.sessionId,
+        exchangeId: delivery.exchangeId,
+        requestId: delivery.requestId,
+        deliveredAt: typeof delivery.deliveredAt === 'string' && delivery.deliveredAt ? delivery.deliveredAt : now,
+        verifiedBy: 'native-session-request',
+      }
+      deliveries.push(entry)
+      const requiredRepoKeys = [...new Set(notification.intent.map(item => item.repoKey))]
+      const covered = requiredRepoKeys.every(key => deliveries.some(item => item.repoKey === key))
+      notification.deliveries = deliveries
+      notification.delivered = covered
+      notification.deliveredAt = covered ? now : null
+      root.updatedAt = now
+      commit(next)
+      return { adjustment: structuredClone(adjustment), delivered: notification.delivered }
+    },
+
+    /** Append one bounded trace entry to an already taken-over ticket; never creates a ticket. */
+    recordActivity({ repoKey, number, type, sessionId, detail = null }) {
+      const existing = find(repoKey, number)
+      if (!existing) return { found: false }
+      const now = new Date().toISOString()
+      const next = structuredClone(document)
+      const target = next.intakes.find(item => item.id === existing.id)
+      target.activity.push({ type: String(type).slice(0, 120), at: now, sessionId: sessionId ?? null, detail: detail === null ? null : structuredClone(detail) })
+      target.updatedAt = now
+      commit(next)
+      return { found: true, record: structuredClone(target) }
+    },
+    recordResearchDelivery({ ref, sessionId, model = null, delivery }) {
+      const existing = find(ref.repoKey, ref.number)
+      if (!existing) {
+        throw new IntakeStoreError('NOT_TAKEN_OVER', `工单 ${ref.owner}/${ref.repo}#${ref.number} 尚未被 Hive 接管，不能交付调研。`)
+      }
+      if (existing.mainSessionId !== sessionId) {
+        throw new IntakeStoreError('MAIN_SESSION_MISMATCH', `工单 ${ref.owner}/${ref.repo}#${ref.number} 的总管主会话已记录为 ${existing.mainSessionId}，请在该主会话中交付。`)
+      }
+      const duplicate = (existing.researchDeliveries ?? []).find(item => item.digest === delivery.digest)
+      if (duplicate) {
+        return { found: true, created: false, record: structuredClone(existing), delivery: structuredClone(duplicate) }
+      }
+      const now = new Date().toISOString()
+      const entry = {
+        id: `research-${randomUUID()}`,
+        digest: delivery.digest,
+        deliveredAt: now,
+        sessionId,
+        model,
+        summary: delivery.report.summary,
+        findings: structuredClone(delivery.findings),
+        pendingDecisions: structuredClone(delivery.report.pendingDecisions),
+        markdown: delivery.markdown,
+        remote: {
+          state: 'not-posted',
+          reason: '本切片不写 GitHub；仅保存本地交付记录与可发布正文，真实评论未核验。',
+        },
+      }
+      const next = structuredClone(document)
+      const target = next.intakes.find(item => item.id === existing.id)
+      if (!target.researchDeliveries) target.researchDeliveries = []
+      target.researchDeliveries.push(entry)
+      target.activity.push({ type: 'research-delivery', at: now, sessionId, model, deliveryId: entry.id, digest: entry.digest, remote: { state: 'not-posted' } })
+      target.updatedAt = now
+      commit(next)
+      return { found: true, created: true, record: structuredClone(target), delivery: structuredClone(entry) }
+    },
+    recordResearchDeliveryReceipt({ ref, digest, sessionId, commentUrl, commentId = null }) {
+      if (typeof commentUrl !== 'string' || commentUrl === '') {
+        throw new IntakeStoreError('INVALID_RECEIPT', '发布回执缺少可复查的评论链接，不能标记为已发布。')
+      }
+      const existing = find(ref.repoKey, ref.number)
+      if (!existing) throw new IntakeStoreError('NOT_TAKEN_OVER', `工单 ${ref.owner}/${ref.repo}#${ref.number} 尚未被 Hive 接管。`)
+      if (existing.mainSessionId !== sessionId) {
+        throw new IntakeStoreError('MAIN_SESSION_MISMATCH', `工单 ${ref.owner}/${ref.repo}#${ref.number} 的总管主会话已记录为 ${existing.mainSessionId}。`)
+      }
+      const recorded = (existing.researchDeliveries ?? []).find(item => item.digest === digest)
+      if (!recorded) throw new IntakeStoreError('DELIVERY_NOT_FOUND', '未找到对应的本地调研交付记录。')
+      if (recorded.remote.state === 'posted') {
+        return { found: true, updated: false, record: structuredClone(existing), delivery: structuredClone(recorded) }
+      }
+      const now = new Date().toISOString()
+      const next = structuredClone(document)
+      const target = next.intakes.find(item => item.id === existing.id)
+      const entry = target.researchDeliveries.find(item => item.digest === digest)
+      entry.remote = { state: 'posted', commentUrl, commentId, verifiedAt: now }
+      target.activity.push({ type: 'research-published', at: now, sessionId, deliveryId: entry.id, digest, commentUrl })
+      target.updatedAt = now
+      commit(next)
+      return { found: true, updated: true, record: structuredClone(target), delivery: structuredClone(entry) }
+    },
+    getResearchDelivery(ref, digest) {
+      const existing = find(ref.repoKey, ref.number)
+      const delivery = (existing?.researchDeliveries ?? []).find(item => item.digest === digest)
+      return delivery ? structuredClone(delivery) : undefined
+    },
+    markResearchDeliveryUnverified({ ref, digest, sessionId, reason, attemptedCommentUrl = null }) {
+      const existing = find(ref.repoKey, ref.number)
+      if (!existing) throw new IntakeStoreError('NOT_TAKEN_OVER', `工单 ${ref.owner}/${ref.repo}#${ref.number} 尚未被 Hive 接管。`)
+      if (existing.mainSessionId !== sessionId) throw new IntakeStoreError('MAIN_SESSION_MISMATCH', '只能由记录的总管主会话标记发布状态。')
+      const recorded = (existing.researchDeliveries ?? []).find(item => item.digest === digest)
+      if (!recorded) throw new IntakeStoreError('DELIVERY_NOT_FOUND', '未找到对应的本地调研交付记录。')
+      if (recorded.remote.state === 'posted') {
+        return { found: true, updated: false, record: structuredClone(existing), delivery: structuredClone(recorded) }
+      }
+      const now = new Date().toISOString()
+      const alreadyUnverified = recorded.remote.state === 'unverified'
+      const next = structuredClone(document)
+      const target = next.intakes.find(item => item.id === existing.id)
+      const entry = target.researchDeliveries.find(item => item.digest === digest)
+      entry.remote = { state: 'unverified', reason, attemptedAt: now, attemptedCommentUrl }
+      if (!alreadyUnverified) target.activity.push({ type: 'research-publish-unverified', at: now, sessionId, deliveryId: entry.id, digest, reason })
+      target.updatedAt = now
+      commit(next)
+      return { found: true, updated: true, record: structuredClone(target), delivery: structuredClone(entry) }
+    },
+  }
+}

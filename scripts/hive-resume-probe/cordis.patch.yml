@@ -1,0 +1,4 @@
+- insert:
+    - id: hive-resume-probe
+      name: '@local/hive-resume-probe'
+      config: {}

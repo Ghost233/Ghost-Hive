@@ -1,0 +1,3392 @@
+// Ghost Hive unified web client: sidebar/main panel (spaces, board, inbox) + diagnostics settings section.
+// Each surface binds its own locale namespace and scopes its own stylesheet so neither clobbers the other.
+window.__ModuleLoader__.load({
+  id: 'dsh-ghost-hive',
+  factory(require) {
+    const React = require('react')
+    const h = React.createElement
+    const { useCallback, useEffect, useId, useMemo, useRef, useState } = React
+    const PANEL_ID = 'ghost-hive'
+    const NS = 'ghost-hive'
+    const DIAG_NS = 'ghost-hive-diagnostics'
+
+    const PANEL_SCOPED_CSS = ".hive-page { box-sizing: border-box; height: 100%; overflow: auto; background: var(--dsw-alias-bg-base); color: var(--dsw-alias-label-primary); font-family: inherit; padding: calc(var(--dsh-frame-top-clearance, 0px) + 20px) 28px 32px; }\n.hive-page .hive-page *, .hive-page .hive-page *::before, .hive-page .hive-page *::after { box-sizing: border-box; }\n.hive-page .hive-shell { max-width: 1120px; margin: 0 auto; display: flex; flex-direction: column; gap: 18px; }\n.hive-page .hive-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; flex-wrap: wrap; }\n.hive-page .hive-title { margin: 0; font-size: 22px; line-height: 1.3; font-weight: 700; letter-spacing: -0.01em; }\n.hive-page .hive-subtitle { margin: 5px 0 0; font-size: 13px; line-height: 1.55; color: var(--dsw-alias-label-secondary); max-width: 760px; }\n.hive-page .hive-layout { display: grid; grid-template-columns: 260px minmax(0, 1fr); gap: 18px; align-items: start; }\n.hive-page .hive-panel { background: var(--dsw-alias-bg-layer-1); border: 1px solid var(--dsw-alias-border-l2); border-radius: 12px; }\n.hive-page .hive-list-panel { padding: 10px; display: flex; flex-direction: column; gap: 6px; position: sticky; top: 12px; }\n.hive-page .hive-space-item { appearance: none; text-align: left; width: 100%; display: flex; align-items: center; gap: 10px; padding: 10px; border: 1px solid transparent; border-radius: 9px; background: transparent; color: var(--dsw-alias-label-primary); cursor: pointer; font: inherit; }\n.hive-page .hive-space-item:hover { background: var(--dsw-alias-interactive-bg-hover); }\n.hive-page .hive-space-item[aria-current='true'] { background: var(--dsw-alias-button-primary-dimmed); border-color: var(--dsw-alias-border-selected); }\n.hive-page .hive-swatch { flex: 0 0 auto; width: 34px; height: 34px; border-radius: 9px; display: inline-flex; align-items: center; justify-content: center; color: #fff; box-shadow: inset 0 0 0 1px rgba(0,0,0,0.12); }\n.hive-page .hive-space-item-text { min-width: 0; display: flex; flex-direction: column; gap: 3px; }\n.hive-page .hive-space-item-name { font-size: 13.5px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n.hive-page .hive-space-item-meta { font-size: 11.5px; color: var(--dsw-alias-label-secondary); }\n.hive-page .hive-detail { display: flex; flex-direction: column; gap: 16px; min-width: 0; }\n.hive-page .hive-card { background: var(--dsw-alias-bg-layer-1); border: 1px solid var(--dsw-alias-border-l2); border-radius: 12px; padding: 18px 20px; display: flex; flex-direction: column; gap: 14px; }\n.hive-page .hive-card-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap; }\n.hive-page .hive-card-title { margin: 0; font-size: 15.5px; font-weight: 700; line-height: 1.35; }\n.hive-page .hive-card-desc { margin: 3px 0 0; font-size: 12.5px; line-height: 1.5; color: var(--dsw-alias-label-secondary); }\n.hive-page .hive-form { display: flex; flex-direction: column; gap: 14px; }\n.hive-page .hive-grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }\n.hive-page .hive-field { display: flex; flex-direction: column; gap: 6px; min-width: 0; }\n.hive-page .hive-label { font-size: 12.5px; font-weight: 600; color: var(--dsw-alias-label-primary); }\n.hive-page .hive-hint { font-size: 12px; line-height: 1.5; color: var(--dsw-alias-label-secondary); }\n.hive-page .hive-input, .hive-page .hive-select { font: inherit; font-size: 13.5px; min-height: 38px; padding: 7px 11px; border-radius: 8px; border: 1px solid var(--dsw-alias-border-l3); background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-primary); width: 100%; }\n.hive-page .hive-input:focus-visible, .hive-page .hive-select:focus-visible, .hive-page .hive-btn:focus-visible, .hive-page .hive-choice:focus-visible { outline: 2px solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary)); outline-offset: 2px; }\n.hive-page .hive-input:user-invalid, .hive-page .hive-select:user-invalid { border-color: var(--dsw-alias-state-error-primary); background: var(--dsw-alias-interactive-bg-hover-danger); }\n.hive-page .hive-btn { appearance: none; font: inherit; font-size: 13px; font-weight: 600; min-height: 36px; padding: 7px 14px; border-radius: 8px; border: 1px solid var(--dsw-alias-border-l3); background: var(--dsw-alias-button-elevated-fill); color: var(--dsw-alias-label-primary); cursor: pointer; display: inline-flex; align-items: center; justify-content: center; gap: 7px; }\n.hive-page .hive-btn:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover-solid); }\n.hive-page .hive-btn-primary { background: var(--dsw-alias-button-primary-fill); color: var(--dsw-alias-label-primary-inverted); border-color: transparent; }\n.hive-page .hive-btn-primary:hover:not(:disabled) { background: var(--dsw-alias-button-primary-hover); }\n.hive-page .hive-btn:disabled { opacity: 0.55; cursor: not-allowed; }\n.hive-page .hive-choice-row { display: flex; flex-wrap: wrap; gap: 8px; }\n.hive-page .hive-choice { width: 38px; height: 38px; border-radius: 9px; border: 1px solid var(--dsw-alias-border-l2); background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-secondary); cursor: pointer; display: inline-flex; align-items: center; justify-content: center; padding: 0; }\n.hive-page .hive-choice[aria-checked='true'] { border: 2px solid var(--dsw-alias-state-business-primary); background: var(--dsw-alias-button-primary-dimmed); color: var(--dsw-alias-state-business-primary); }\n.hive-page .hive-color-choice { background: var(--hive-swatch); }\n.hive-page .hive-color-choice[aria-checked='true'] { border: 2px solid var(--dsw-alias-label-primary); box-shadow: inset 0 0 0 2px #fff; }\n.hive-page .hive-badge { display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; font-weight: 600; line-height: 1.3; padding: 3px 8px; border-radius: 999px; border: 1px solid transparent; white-space: nowrap; }\n.hive-page .hive-badge-ok { background: var(--dsw-alias-state-success-tertiary); color: var(--dsw-alias-state-success-primary); }\n.hive-page .hive-badge-warn { background: var(--dsw-alias-state-warn-tertiary); color: var(--dsw-alias-state-warn-label); }\n.hive-page .hive-badge-info { background: var(--dsw-alias-button-primary-dimmed); color: var(--dsw-alias-state-business-primary); }\n.hive-page .hive-badge-muted { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-secondary); border-color: var(--dsw-alias-border-l2); }\n.hive-page .hive-dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }\n.hive-page .hive-facts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 18px; padding: 12px 14px; background: var(--dsw-alias-bg-layer-2); border: 1px solid var(--dsw-alias-border-l1); border-radius: 9px; }\n.hive-page .hive-fact { display: flex; flex-direction: column; gap: 3px; min-width: 0; }\n.hive-page .hive-fact-k { font-size: 11.5px; color: var(--dsw-alias-label-tertiary); }\n.hive-page .hive-fact-v { font-size: 13px; line-height: 1.45; color: var(--dsw-alias-label-primary); overflow-wrap: anywhere; }\n.hive-page .hive-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }\n.hive-page .hive-repo-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }\n.hive-page .hive-repo-name { font-size: 15px; font-weight: 700; margin: 0; }\n.hive-page .hive-owner-box { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 11px 14px; border-radius: 9px; border: 1px solid var(--dsw-alias-border-l2); background: var(--dsw-alias-settings-card-fill); }\n.hive-page .hive-owner-actions { display: flex; align-items: center; justify-content: flex-end; gap: 10px; flex-wrap: wrap; }\n.hive-page .hive-owner-actions .hive-hint { max-width: 340px; text-align: right; }\n.hive-page .hive-error { margin: 0; padding: 9px 12px; border-radius: 8px; font-size: 12.5px; line-height: 1.5; background: var(--dsw-alias-interactive-bg-hover-danger); color: var(--dsw-alias-state-error-primary); border: 1px solid var(--dsw-alias-state-error-secondary); }\n.hive-page .hive-notice { margin: 0; padding: 9px 12px; border-radius: 8px; font-size: 12.5px; line-height: 1.5; background: var(--dsw-alias-state-success-tertiary); color: var(--dsw-alias-state-success-primary); }\n.hive-page .hive-empty { padding: 36px 24px; text-align: center; color: var(--dsw-alias-label-secondary); font-size: 13.5px; line-height: 1.6; }\n.hive-page .hive-check-row { display: flex; align-items: center; gap: 9px; }\n.hive-page .hive-check-row input { width: 16px; height: 16px; margin: 0; accent-color: var(--dsw-alias-brand-primary); }\n.hive-page .hive-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }\n.hive-page .hive-visually-hidden { position: absolute !important; clip-path: inset(50%) !important; overflow: hidden !important; width: 1px !important; height: 1px !important; margin: -1px !important; padding: 0 !important; border: 0 !important; white-space: nowrap !important; }\n.hive-page .hive-tabs { display: flex; gap: 2px; border-bottom: 1px solid var(--dsw-alias-border-l2); overflow-x: auto; flex: none; }\n.hive-page .hive-tab { appearance: none; position: relative; font: inherit; font-size: 13.5px; font-weight: 600; padding: 9px 14px 10px; border: 0; background: transparent; color: var(--dsw-alias-label-secondary); cursor: pointer; white-space: nowrap; }\n.hive-page .hive-tab:hover { color: var(--dsw-alias-label-primary); }\n.hive-page .hive-tab[aria-selected='true'] { color: var(--dsw-alias-state-business-primary); }\n.hive-page .hive-tab[aria-selected='true']::after { content: ''; position: absolute; inset: auto 10px 0; border-block-end: 2.5px solid var(--dsw-alias-state-business-primary); border-radius: 2px; }\n.hive-page .hive-tab:focus-visible { outline: 2px solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary)); outline-offset: -2px; }\n.hive-page .hive-metrics { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 10px; }\n.hive-page .hive-metric { background: var(--dsw-alias-bg-layer-1); border: 1px solid var(--dsw-alias-border-l2); border-radius: 10px; padding: 10px 12px; display: flex; flex-direction: column; gap: 3px; min-width: 0; }\n.hive-page .hive-metric-k { font-size: 11.5px; color: var(--dsw-alias-label-tertiary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }\n.hive-page .hive-metric-v { font-size: 19px; font-weight: 700; line-height: 1.25; }\n.hive-page .hive-metric-s { font-size: 11px; color: var(--dsw-alias-label-tertiary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }\n.hive-page .hive-filters { display: flex; flex-wrap: wrap; gap: 10px 14px; align-items: flex-end; }\n.hive-page .hive-filter { display: flex; flex-direction: column; gap: 4px; min-width: 140px; }\n.hive-page .hive-filter .hive-select { min-height: 34px; font-size: 13px; }\n.hive-page .hive-filter-check { display: flex; align-items: center; gap: 8px; padding-bottom: 7px; }\n.hive-page .hive-filter-check input { width: 16px; height: 16px; margin: 0; accent-color: var(--dsw-alias-brand-primary); }\n.hive-page .hive-table-wrap { overflow: auto; max-inline-size: 100%; border: 1px solid var(--dsw-alias-border-l2); border-radius: 12px; background: var(--dsw-alias-bg-layer-1); container-type: inline-size; }\n.hive-page .hive-table { width: 100%; border-collapse: separate; border-spacing: 0; font-size: 12.5px; }\n.hive-page .hive-table thead th { position: sticky; inset-block-start: 0; z-index: 1; text-align: left; font-size: 11.5px; font-weight: 600; color: var(--dsw-alias-label-tertiary); background: var(--dsw-alias-bg-layer-1); padding: 9px 12px; border-bottom: 1px solid var(--dsw-alias-border-l2); white-space: nowrap; }\n.hive-page .hive-table td { padding: 9px 12px; border-bottom: 1px solid var(--dsw-alias-border-l1); vertical-align: top; }\n.hive-page .hive-table tbody tr:last-child td { border-bottom: 0; }\n.hive-page .hive-table tbody tr.hive-actionable td:first-child { box-shadow: inset 3px 0 0 var(--dsw-alias-state-warn-primary, var(--dsw-alias-state-warn-label)); }\n.hive-page .hive-group-row th { text-align: left; font-size: 12px; font-weight: 700; color: var(--dsw-alias-label-primary); background: var(--dsw-alias-bg-layer-2); padding: 7px 12px; border-bottom: 1px solid var(--dsw-alias-border-l2); }\n.hive-page .hive-group-sub th { font-weight: 600; color: var(--dsw-alias-label-secondary); padding-left: 26px; }\n.hive-page .hive-rowlink { appearance: none; border: 0; padding: 0; margin: 0; background: none; font: inherit; color: inherit; text-align: left; cursor: pointer; }\n.hive-page .hive-rowlink:hover .hive-cell-title { color: var(--dsw-alias-state-business-primary); text-decoration: underline; }\n.hive-page .hive-rowlink:focus-visible { outline: 2px solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary)); outline-offset: 2px; border-radius: 4px; }\n.hive-page .hive-drawer-dialog { position: fixed; inset: 0; margin: 0; padding: 0; border: 0; width: auto; max-width: none; height: auto; max-height: none; background: transparent; color: var(--dsw-alias-label-primary); }\n.hive-page .hive-drawer-dialog::backdrop { background: color-mix(in srgb, var(--dsw-alias-bg-base) 62%, transparent); }\n.hive-page .hive-drawer { margin-left: auto; width: min(460px, 94vw); height: 100%; background: var(--dsw-alias-bg-base); border-left: 1px solid var(--dsw-alias-border-l2); box-shadow: -16px 0 40px rgba(0,0,0,0.18); display: flex; flex-direction: column; }\n.hive-page .hive-drawer-head { padding: 14px 16px 12px; border-bottom: 1px solid var(--dsw-alias-border-l2); display: flex; flex-direction: column; gap: 10px; flex: none; }\n.hive-page .hive-drawer-title-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }\n.hive-page .hive-drawer-title { margin: 0; font-size: 15.5px; font-weight: 700; line-height: 1.35; overflow-wrap: anywhere; }\n.hive-page .hive-drawer-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }\n.hive-page .hive-drawer-body { overflow: auto; padding: 14px 16px 44px; display: flex; flex-direction: column; gap: 12px; }\n.hive-page .hive-sec { background: var(--dsw-alias-bg-layer-1); border: 1px solid var(--dsw-alias-border-l2); border-radius: 10px; padding: 10px 12px; }\n.hive-page .hive-sec > summary { cursor: pointer; font-size: 13px; font-weight: 600; color: var(--dsw-alias-label-primary); }\n.hive-page .hive-sec > summary:focus-visible { outline: 2px solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary)); outline-offset: 2px; border-radius: 4px; }\n.hive-page .hive-sec-body { margin-top: 8px; display: flex; flex-direction: column; gap: 8px; font-size: 12.5px; line-height: 1.5; }\n.hive-page .hive-member-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 7px 9px; border: 1px solid var(--dsw-alias-border-l1); border-radius: 8px; background: var(--dsw-alias-bg-layer-2); }\n.hive-page .hive-member-row .hive-btn { min-height: 28px; padding: 3px 10px; font-size: 12px; margin-left: auto; }\n.hive-page .hive-flow-row { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }\n.hive-page .hive-flow-time { font-size: 11.5px; color: var(--dsw-alias-label-tertiary); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }\n.hive-page .hive-inbox-filters { display: flex; flex-wrap: wrap; gap: 8px; }\n.hive-page .hive-filter-tab { appearance: none; font: inherit; font-size: 13px; font-weight: 600; padding: 7px 12px; border-radius: 999px; border: 1px solid var(--dsw-alias-border-l3); background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-secondary); cursor: pointer; display: inline-flex; gap: 7px; align-items: center; }\n.hive-page .hive-filter-tab:hover { color: var(--dsw-alias-label-primary); background: var(--dsw-alias-interactive-bg-hover); }\n.hive-page .hive-filter-tab[aria-pressed='true'] { background: var(--dsw-alias-button-primary-dimmed); border-color: var(--dsw-alias-border-selected); color: var(--dsw-alias-state-business-primary); }\n.hive-page .hive-filter-tab:focus-visible { outline: 2px solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary)); outline-offset: 2px; }\n.hive-page .hive-filter-tab .hive-count { font-size: 11.5px; font-weight: 700; background: var(--dsw-alias-interactive-bg-hover); border-radius: 999px; padding: 1px 7px; color: var(--dsw-alias-label-secondary); }\n.hive-page .hive-filter-tab[aria-pressed='true'] .hive-count { background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-state-business-primary); }\n.hive-page .hive-event-list { display: flex; flex-direction: column; gap: 10px; }\n.hive-page .hive-event { background: var(--dsw-alias-bg-layer-1); border: 1px solid var(--dsw-alias-border-l2); border-radius: 10px; padding: 12px 14px; display: flex; flex-direction: column; gap: 9px; min-width: 0; }\n.hive-page .hive-event-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }\n.hive-page .hive-event-title { font-weight: 600; font-size: 13.5px; min-width: 0; overflow-wrap: anywhere; }\n.hive-page .hive-event-meta { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; font-size: 12px; color: var(--dsw-alias-label-secondary); }\n.hive-page .hive-event-body { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }\n.hive-page .hive-event-fact { background: var(--dsw-alias-bg-layer-2); border: 1px solid var(--dsw-alias-border-l1); border-radius: 8px; padding: 8px 10px; display: flex; flex-direction: column; gap: 4px; min-width: 0; }\n.hive-page .hive-event-fact-k { font-size: 11px; font-weight: 600; color: var(--dsw-alias-label-tertiary); }\n.hive-page .hive-event-fact-v { font-size: 12.5px; line-height: 1.5; color: var(--dsw-alias-label-primary); overflow-wrap: anywhere; }\n.hive-page .hive-tab-badge { display: inline-flex; align-items: center; justify-content: center; min-width: 17px; height: 17px; padding: 0 5px; margin-left: 6px; border-radius: 999px; background: var(--dsw-alias-state-error-primary); color: #fff; font-size: 10.5px; font-weight: 700; line-height: 1; vertical-align: 2px; }\n@media (max-width: 900px) {\n.hive-page .hive-event-body { grid-template-columns: 1fr; }\n}\n.hive-page .hive-cell-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; }\n.hive-page .hive-cell-title { font-weight: 600; color: var(--dsw-alias-label-primary); overflow-wrap: anywhere; }\n.hive-page .hive-cell-sub { font-size: 11.5px; color: var(--dsw-alias-label-tertiary); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; overflow-wrap: anywhere; }\n.hive-page .hive-cell-text { line-height: 1.45; }\n.hive-page .hive-cell-muted { color: var(--dsw-alias-label-secondary); }\n.hive-page .hive-badge-danger { background: var(--dsw-alias-interactive-bg-hover-danger); color: var(--dsw-alias-state-error-primary); }\n@container (width < 760px) {\n.hive-page .hive-table thead { display: none; }\n.hive-page .hive-table, .hive-page .hive-table tbody, .hive-page .hive-table tr, .hive-page .hive-table td { display: block; width: 100%; }\n.hive-page .hive-table td { border-bottom: 0; padding: 3px 12px; }\n.hive-page .hive-table td::before { content: attr(data-label); display: block; font-size: 10.5px; font-weight: 600; color: var(--dsw-alias-label-tertiary); margin-bottom: 2px; }\n.hive-page .hive-table td.hive-cell-skip-label::before { content: none; }\n.hive-page .hive-table tr.hive-issue-row { border-bottom: 1px solid var(--dsw-alias-border-l2); padding: 8px 0; }\n}\n@media (max-width: 1100px) {\n.hive-page .hive-metrics { grid-template-columns: repeat(3, minmax(0, 1fr)); }\n}\n@media (max-width: 900px) {\n.hive-page .hive-layout { grid-template-columns: 1fr; }\n.hive-page .hive-list-panel { position: static; }\n.hive-page .hive-grid-2, .hive-page .hive-facts { grid-template-columns: 1fr; }\n}\n@media (max-width: 600px) {\n.hive-page { padding-inline: 16px; }\n.hive-page .hive-card { padding: 15px; }\n}\n.hive-page .hive-btn-sm { min-height: 28px; padding: 3px 10px; font-size: 12px; border-radius: 6px; }\n.hive-page .hive-btn-danger { background: var(--dsw-alias-state-danger-primary, #d92d20); color: var(--dsw-alias-label-primary-inverted, #fff); border-color: transparent; }\n.hive-page .hive-btn-danger:hover:not(:disabled) { filter: brightness(0.92); }\n.hive-page .hive-cell-actions { white-space: nowrap; }\n.hive-page .hive-cell-actions .hive-btn + .hive-btn { margin-left: 6px; }\n.hive-page .hive-action-status { min-height: 18px; margin: -4px 0 8px; font-size: 12px; }\n.hive-page .hive-warn-box { margin: 0; padding: 9px 12px; border-radius: 8px; font-size: 12.5px; line-height: 1.5; background: var(--dsw-alias-state-warn-tertiary); color: var(--dsw-alias-state-warn-label); border: 1px solid var(--dsw-alias-state-warn-secondary, var(--dsw-alias-border-l2)); }\n.hive-page .hive-handoff-card { gap: 10px; padding: 14px 16px; }\n.hive-page .hive-handoff-head { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }\n.hive-page .hive-handoff-form { display: flex; flex-wrap: wrap; gap: 10px 14px; align-items: flex-end; }\n.hive-page .hive-decision { border: 1px solid var(--dsw-alias-border-l2); border-radius: 8px; padding: 9px 10px; background: var(--dsw-alias-bg-layer-2); display: flex; flex-direction: column; gap: 7px; min-width: 0; }\n.hive-page .hive-decision-head { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }\n.hive-page .hive-decision-actions { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }\n.hive-page .hive-decision-actions .hive-input { min-width: 220px; flex: 1; }\n.hive-page .hive-decision-actions .hive-select { min-width: 130px; }\n.hive-page .hive-decision-actions .hive-btn:disabled { opacity: .55; cursor: not-allowed; }\n.hive-page .hive-row-action { appearance: none; font: inherit; font-size: 12px; font-weight: 600; padding: 0; margin-top: 4px; border: 0; background: transparent; color: var(--dsw-alias-state-business-primary); cursor: pointer; display: inline-flex; align-self: flex-start; }\n.hive-page .hive-row-action:hover { text-decoration: underline; }\n.hive-page .hive-wizard-steps { display: flex; gap: 6px; margin: 0 0 18px; padding: 0; list-style: none; flex-wrap: wrap; }\n.hive-page .hive-wizard-step { padding: 3px 10px; border-radius: 999px; border: 1px solid var(--dsw-alias-border-l2, var(--dsw-alias-border-l1)); color: var(--dsw-alias-label-secondary); font-size: 12px; }\n.hive-page .hive-wizard-step[aria-current] { color: var(--dsw-alias-label-primary); border-color: var(--dsw-alias-state-info-primary, var(--dsw-alias-border-l2)); }\n.hive-page .hive-wizard-actions { display: flex; gap: 8px; margin-top: 14px; flex-wrap: wrap; }\n.hive-page .hive-wizard-nav { display: flex; justify-content: space-between; gap: 8px; margin-top: 18px; flex-wrap: wrap; }\n.hive-page .hive-banner { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 14px; margin-bottom: 14px; border: 1px solid var(--dsw-alias-border-l2, var(--dsw-alias-border-l1)); border-radius: 10px; background: var(--dsw-alias-bg-l2, transparent); flex-wrap: wrap; }\n.hive-page .hive-shell { position: relative; }\n.hive-page .hive-wizard-overlay { position: absolute; inset: 0; z-index: 5; overflow: auto; background: var(--dsw-alias-bg-base); padding-top: 4px; }\n.hive-page .hive-wizard-chip { position: absolute; top: 8px; right: 0; z-index: 6; }\n"
+
+    const { DiagnosticsSection, DIAG_DICTS, createSnapshotStore } = (() => {
+      const DIAG_SCOPED_CSS = ".hive-diagnostics {display:flex;flex-direction:column;gap:16px;padding:8px 0 24px;color:var(--dsw-alias-label-primary);font-size:13px;line-height:1.55}\n.hive-diagnostics .hive-diagnostics h2 {font-size:16px;font-weight:600;margin:0}\n.hive-diagnostics .hive-diagnostics h3 {font-size:13px;font-weight:600;margin:0}\n.hive-diagnostics .hive-diagnostics p {margin:0}\n.hive-diagnostics .hive-head {display:flex;justify-content:space-between;gap:16px;align-items:flex-start;flex-wrap:wrap}\n.hive-diagnostics .hive-sub {color:var(--dsw-alias-label-secondary);margin-top:4px!important;max-width:64ch}\n.hive-diagnostics .hive-actions {display:flex;gap:8px;flex-wrap:wrap}\n.hive-diagnostics .hive-btn {font:inherit;color:var(--dsw-alias-label-primary);background:var(--dsw-alias-bg-layer-1);border:1px solid var(--dsw-alias-border-l1);border-radius:10px;padding:6px 12px;cursor:pointer;box-shadow:2px 2px 0 color-mix(in srgb,var(--dsw-alias-border-l1) 70%,transparent)}\n.hive-diagnostics .hive-btn:hover {background:var(--dsw-alias-interactive-bg-hover)}\n.hive-diagnostics .hive-btn:disabled {opacity:.55;cursor:default;box-shadow:none}\n.hive-diagnostics .hive-btn:focus-visible {outline:2px solid #38bdf8;outline-offset:2px}\n.hive-diagnostics .hive-btn-primary {background:color-mix(in srgb,#38bdf8 20%,var(--dsw-alias-bg-layer-1));border-color:#38bdf8;box-shadow:2px 2px 0 color-mix(in srgb,#38bdf8 35%,transparent)}\n.hive-diagnostics .hive-summary {display:flex;gap:8px;flex-wrap:wrap;align-items:center}\n.hive-diagnostics .hive-summary-label {color:var(--dsw-alias-label-secondary)}\n.hive-diagnostics .hive-chip {border:1px solid var(--dsw-alias-border-l1);border-radius:999px;padding:2px 10px;background:var(--dsw-alias-bg-layer-1);font-variant-numeric:tabular-nums}\n.hive-diagnostics .hive-chip-ok {border-color:color-mix(in srgb,#10b981 55%,var(--dsw-alias-border-l1))}\n.hive-diagnostics .hive-chip-degraded {border-color:color-mix(in srgb,#f59e0b 55%,var(--dsw-alias-border-l1))}\n.hive-diagnostics .hive-chip-unavailable {border-color:color-mix(in srgb,#ef4444 55%,var(--dsw-alias-border-l1))}\n.hive-diagnostics .hive-chip-unknown {border-color:color-mix(in srgb,#8b5cf6 55%,var(--dsw-alias-border-l1))}\n.hive-diagnostics .hive-grid {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,230px),1fr));gap:12px}\n.hive-diagnostics .hive-card {background:var(--dsw-alias-bg-layer-1);border:1px solid var(--dsw-alias-border-l1);border-left:4px solid var(--hive-tone,#8b5cf6);border-radius:12px;padding:12px 14px;display:flex;flex-direction:column;gap:8px;box-shadow:3px 3px 0 color-mix(in srgb,var(--dsw-alias-border-l1) 65%,transparent)}\n.hive-diagnostics .hive-card-ok {--hive-tone:#10b981}\n.hive-diagnostics .hive-card-degraded {--hive-tone:#f59e0b}\n.hive-diagnostics .hive-card-unavailable {--hive-tone:#ef4444}\n.hive-diagnostics .hive-card-unknown {--hive-tone:#8b5cf6}\n.hive-diagnostics .hive-card-head {display:flex;align-items:center;gap:8px}\n.hive-diagnostics .hive-dot {width:9px;height:9px;border-radius:50%;background:var(--hive-tone,#8b5cf6);flex:none}\n.hive-diagnostics .hive-card-status {margin-left:auto;color:var(--dsw-alias-label-secondary);font-size:12px}\n.hive-diagnostics .hive-value {font-size:24px;font-weight:600;line-height:1.1;font-variant-numeric:tabular-nums}\n.hive-diagnostics .hive-value small {font-size:12px;font-weight:400;color:var(--dsw-alias-label-secondary);margin-left:4px}\n.hive-diagnostics .hive-meta {color:var(--dsw-alias-label-secondary);font-size:12px}\n.hive-diagnostics .hive-impact {font-size:12px;border-top:1px dashed var(--dsw-alias-border-l1);padding-top:8px}\n.hive-diagnostics .hive-panel {border:1px solid var(--dsw-alias-border-l1);border-radius:12px;background:var(--dsw-alias-bg-layer-1);padding:12px 14px;display:flex;flex-direction:column;gap:8px}\n.hive-diagnostics .hive-panel-head {display:flex;align-items:center;gap:8px;justify-content:space-between}\n.hive-diagnostics .hive-list {list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:6px}\n.hive-diagnostics .hive-list li {display:flex;gap:8px;align-items:baseline;flex-wrap:wrap}\n.hive-diagnostics .hive-time {color:var(--dsw-alias-label-secondary);font-variant-numeric:tabular-nums;font-size:12px}\n.hive-diagnostics .hive-source {font-weight:600}\n.hive-diagnostics .hive-message {overflow-wrap:anywhere}\n.hive-diagnostics .hive-log {max-height:240px;overflow:auto;font-size:12px}\n.hive-diagnostics .hive-error-text {color:#ef4444}\n.hive-diagnostics .hive-error-impact {color:var(--dsw-alias-label-secondary);font-size:12px}\n.hive-diagnostics .hive-empty {color:var(--dsw-alias-label-secondary)}\n.hive-diagnostics .hive-copy-preview {width:100%;box-sizing:border-box;resize:vertical;min-height:112px;font:12px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--dsw-alias-label-primary);background:var(--dsw-alias-bg-base);border:1px solid var(--dsw-alias-border-l1);border-radius:10px;padding:10px}\n.hive-diagnostics .hive-notice {font-size:12px}\n.hive-diagnostics .hive-notice-ok {color:#10b981}\n.hive-diagnostics .hive-notice-error {color:#ef4444}\n.hive-diagnostics .hive-btn-sm {padding:2px 10px;font-size:12px;border-radius:8px}\n.hive-diagnostics .hive-outcome {width:100%;box-sizing:border-box;border-left:3px solid var(--dsw-alias-border-l1);padding:6px 10px;display:flex;flex-direction:column;gap:4px;background:var(--dsw-alias-bg-base);border-radius:8px}\n.hive-diagnostics .hive-outcome-head {font-weight:600;margin:0}\n.hive-diagnostics .hive-outcome p {margin:0}\n.hive-diagnostics .hive-deliveries {list-style:none;margin:0;padding:0;display:flex;flex-wrap:wrap;gap:4px 12px;font-size:12px;color:var(--dsw-alias-label-secondary);font-variant-numeric:tabular-nums}"
+      const DIAG_DICTS = {
+        zh: {
+          section: 'Ghost Hive 诊断',
+          title: 'Ghost Hive 诊断',
+          subtitle: '只读汇总调度、原生会话、远端、监督、工作树与待恢复记录；复制内容已脱敏。',
+          refresh: '刷新',
+          copy: '复制脱敏诊断',
+          copied: '已复制脱敏诊断。',
+          copyFailed: '复制失败。',
+          copyFailedHint: '浏览器可能未授权剪贴板；可展开下方预览手动选择文本。',
+          copyUnavailable: '当前页面不支持剪贴板复制，请手动选择下方文本。',
+          loading: '正在读取现有记录…',
+          refreshing: '正在刷新…',
+          retry: '重试',
+          loadFailed: '读取诊断失败。',
+          loadFailedHint: 'Host 连接或诊断入口暂不可用；可稍后重试，其他设置不受影响。',
+          summary: '总体',
+          statusOk: '正常',
+          statusDegraded: '降级',
+          statusUnavailable: '不可用',
+          statusUnknown: '未知',
+          unknownValue: '未知',
+          impact: '影响',
+          suggestion: '建议',
+          source: '来源',
+          errors: '最近错误',
+          noErrors: '没有记录到错误。',
+          errorsIncomplete: '部分来源不可读，空列表不等于没有错误。',
+          logs: '诊断日志',
+          showLogs: '查看诊断日志',
+          hideLogs: '收起诊断日志',
+          noLogs: '暂无可读日志。',
+          copyPreview: '脱敏复制内容预览',
+          generatedAt: '生成时间',
+          hint: '数据来自现有持久化记录与原生会话服务；不启动服务、不建会话、不调用模型。',
+          recheck: '重查',
+          rechecking: '正在核对…',
+          retry: '重试',
+          retrying: '正在重试…',
+          resultLabel: '核对结果',
+          recordLine: '登记',
+          seatLabel: '席位',
+          outcomeSucceeded: '已完成，无需重发。',
+          outcomeUnclear: '结果仍不明，保持等待，不会自动重发。',
+          outcomeRetryable: '该错误可安全重试（只影响此工单）。',
+          outcomeStale: '该错误已不是当前显示的版本，请刷新诊断后重试。',
+          outcomeHandoff: '已生成恢复指令并追加到总管会话草稿（未发送）。',
+          outcomeBlocked: '已被拦截，原因保持可核对。',
+          outcomeRecheckOnly: '该错误只支持只读核对。',
+          outcomeNotApplicable: '该错误没有关联的已登记工单。',
+          actionFailed: '操作失败，请稍后重试。',
+          retryDraft: '重试草稿',
+          draftApplied: '草稿已追加到总管会话（保留已有文字与附件，未自动发送）。发送后由恢复入口在同一工单内复验并执行。',
+          draftFailed: '草稿未追加：',
+          draftPending: '定位总管会话超时，草稿可能已落地：请打开该空间总管会话核对后再决定是否重试，未确认前请勿重复点击。',
+          receiptsLabel: '回执核对',
+          promptLabel: '恢复指令',
+        },
+        en: {
+          section: 'Ghost Hive diagnostics',
+          title: 'Ghost Hive diagnostics',
+          subtitle: 'Read-only summary of scheduler, native sessions, remote, supervision, worktrees and pending recovery; copied text is redacted.',
+          refresh: 'Refresh',
+          copy: 'Copy redacted diagnostics',
+          copied: 'Redacted diagnostics copied.',
+          copyFailed: 'Copy failed.',
+          copyFailedHint: 'The browser may not have granted clipboard access; expand the preview and select the text manually.',
+          copyUnavailable: 'Clipboard copy is unavailable here; select the text below instead.',
+          loading: 'Reading existing records…',
+          refreshing: 'Refreshing…',
+          retry: 'Retry',
+          loadFailed: 'Reading diagnostics failed.',
+          loadFailedHint: 'The Host connection or the diagnostics entry is temporarily unavailable; retry later, other settings are unaffected.',
+          summary: 'Overall',
+          statusOk: 'OK',
+          statusDegraded: 'Degraded',
+          statusUnavailable: 'Unavailable',
+          statusUnknown: 'Unknown',
+          unknownValue: 'Unknown',
+          impact: 'Impact',
+          suggestion: 'Suggestion',
+          source: 'Source',
+          errors: 'Recent errors',
+          noErrors: 'No errors recorded.',
+          errorsIncomplete: 'Some sources are unreadable; an empty list does not prove there are no errors.',
+          logs: 'Diagnostic log',
+          showLogs: 'View diagnostic log',
+          hideLogs: 'Hide diagnostic log',
+          noLogs: 'No readable log.',
+          copyPreview: 'Redacted copy preview',
+          generatedAt: 'Generated at',
+          hint: 'Data comes from existing persisted records and the native session service; no service is started, no session is created and no model is called.',
+          recheck: 'Recheck',
+          rechecking: 'Checking…',
+          retry: 'Retry',
+          retrying: 'Retrying…',
+          resultLabel: 'Result',
+          recordLine: 'Ledger',
+          seatLabel: 'seat',
+          outcomeSucceeded: 'Already done; nothing is re-sent.',
+          outcomeUnclear: 'Still unclear; stays waiting and is never re-sent automatically.',
+          outcomeRetryable: 'This error can be safely retried (affects only this issue).',
+          outcomeStale: 'This error is no longer the displayed version; refresh diagnostics and retry.',
+          outcomeHandoff: 'A recovery instruction was appended to the manager session draft (unsent).',
+          outcomeBlocked: 'Blocked; the reason stays reviewable.',
+          outcomeRecheckOnly: 'This error supports read-only recheck only.',
+          outcomeNotApplicable: 'This error has no linked registered issue.',
+          actionFailed: 'The action failed; retry later.',
+          retryDraft: 'Retry draft',
+          draftApplied: 'Draft appended to the manager session (existing text and attachments kept, never auto-sent). Once sent, the recovery entry re-verifies and executes it within the same issue.',
+          draftFailed: 'Draft not appended: ',
+          draftPending: 'Locating the manager session timed out; the draft may have landed. Open the space manager session to verify before retrying — do not click again until confirmed.',
+          receiptsLabel: 'Receipt check',
+          promptLabel: 'Recovery instruction',
+        },
+      }
+
+      const STATUS_LABEL_KEY = { ok: 'statusOk', degraded: 'statusDegraded', unavailable: 'statusUnavailable', unknown: 'statusUnknown' }
+
+
+      function formatTime(value) {
+        if (!value) return ''
+        const date = new Date(value)
+        return Number.isNaN(date.getTime()) ? String(value) : date.toLocaleString()
+      }
+
+      function createSnapshotStore(callRemote) {
+        let value = { phase: 'idle', snapshot: null, error: null }
+        const listeners = new Set()
+        const emit = () => { for (const listener of [...listeners]) listener() }
+        const set = next => { value = { ...value, ...next }; emit() }
+        const store = {
+          getSnapshot: () => value,
+          subscribe: listener => { listeners.add(listener); return () => { listeners.delete(listener) } },
+        }
+        const refresh = async () => {
+          set({ phase: value.snapshot ? 'refreshing' : 'loading', error: null })
+          try {
+            const snapshot = await callRemote('diagnostics', {})
+            set({ phase: 'ready', snapshot, error: null })
+          } catch (error) {
+            set({ phase: 'error', error: String(error?.message ?? error) })
+          }
+        }
+        return { store, refresh }
+      }
+
+      function StatusChip({ status, t }) {
+        return h('span', { className: 'hive-chip hive-chip-' + status }, t(STATUS_LABEL_KEY[status] ?? 'statusUnknown'))
+      }
+
+      function CapabilityCard({ item, t }) {
+        return h('article', { className: 'hive-card hive-card-' + item.status },
+          h('div', { className: 'hive-card-head' },
+            h('span', { className: 'hive-dot', 'aria-hidden': 'true' }),
+            h('h3', null, item.label),
+            h('span', { className: 'hive-card-status' }, t(STATUS_LABEL_KEY[item.status] ?? 'statusUnknown'))),
+          h('div', { className: 'hive-value' }, item.value === null || item.value === undefined ? t('unknownValue') : item.value, item.unit && item.value !== null && item.value !== undefined ? h('small', null, item.unit) : null),
+          h('p', { className: 'hive-meta' }, item.summary),
+          item.impact ? h('p', { className: 'hive-impact' }, t('impact') + '：' + item.impact) : null,
+          item.suggestion ? h('p', { className: 'hive-meta' }, t('suggestion') + '：' + item.suggestion) : null,
+          item.source?.message ? h('p', { className: 'hive-meta' }, t('source') + '：' + item.source.message) : null)
+      }
+
+      const OUTCOME_LABEL_KEY = {
+        succeeded: 'outcomeSucceeded',
+        unclear: 'outcomeUnclear',
+        retryable: 'outcomeRetryable',
+        'stale-version': 'outcomeStale',
+        handoff: 'outcomeHandoff',
+        blocked: 'outcomeBlocked',
+        'recheck-only': 'outcomeRecheckOnly',
+        'not-applicable': 'outcomeNotApplicable',
+        error: 'actionFailed',
+      }
+
+      // T58b / #81: one already-redacted recheck/handoff outcome for a single
+      // error entry. The Host projection is the only data source; session ids
+      // and paths never appear here. A retry NEVER dispatches from this page:
+      // the retryable outcome only leads to a manager-draft handoff whose real
+      // execution happens in the user's own manager turn via the recovery entry.
+      function ErrorOutcome({ outcome, t, onRetry, retryPending, retryLabel }) {
+        if (!outcome) return null
+        const labelKey = OUTCOME_LABEL_KEY[outcome.outcome] ?? 'actionFailed'
+        return h('div', { className: 'hive-outcome' },
+          h('p', { className: 'hive-outcome-head' }, t('resultLabel') + '：' + t(labelKey)),
+          outcome.summary ? h('p', { className: 'hive-meta' }, outcome.summary) : null,
+          outcome.reason ? h('p', { className: 'hive-meta' }, outcome.reason) : null,
+          outcome.record ? h('p', { className: 'hive-meta' },
+            t('recordLine') + '：' + (outcome.record.issueKey ?? '—') + ' · ' + (outcome.record.status ?? '?') + ' · ' + t('seatLabel') + ' ' + (outcome.record.seat ?? '—')) : null,
+          outcome.record?.deliveries?.length
+            ? h('ul', { className: 'hive-deliveries' }, ...outcome.record.deliveries.map(delivery => h('li', { key: delivery.id },
+                delivery.id + '：' + (delivery.status ?? '?') + (delivery.endKind ? ' / ' + delivery.endKind : '')))) : null,
+          outcome.receipts?.length
+            ? h('ul', { className: 'hive-deliveries' }, ...outcome.receipts.map(receipt => h('li', { key: receipt.id },
+                t('receiptsLabel') + ' ' + receipt.id + '：' + (receipt.landed ? '已落地' : '未落地') + (receipt.inQueue ? '（在队列）' : receipt.inLog ? '（在日志）' : '')))) : null,
+          outcome.outcome === 'handoff'
+            ? h(React.Fragment, null,
+                outcome.draft?.ok
+                  ? h('p', { className: 'hive-notice hive-notice-ok' }, t('draftApplied'))
+                  : outcome.draft?.pending
+                    ? h('p', { className: 'hive-notice' }, t('draftPending'))
+                    : outcome.draft
+                      ? h('p', { className: 'hive-notice hive-notice-error' }, t('draftFailed') + (outcome.draft.message ?? ''))
+                      : null,
+                outcome.prompt ? h('p', { className: 'hive-meta' }, t('promptLabel') + '：' + outcome.prompt) : null)
+            : null,
+          outcome.outcome === 'retryable'
+            ? h('button', { type: 'button', className: 'hive-btn hive-btn-primary hive-btn-sm', onClick: onRetry, disabled: retryPending },
+                retryPending ? t('retrying') : (retryLabel ?? t('retry')))
+            : null)
+      }
+
+      function DiagnosticsSection({ t, useDiagnostics, refresh, copy, recheck, retryPlan, appendDraft }) {
+        const view = useDiagnostics(value => value)
+        const [copyResult, setCopyResult] = useState(null)
+        const [logsOpen, setLogsOpen] = useState(false)
+        const [outcomes, setOutcomes] = useState({})
+        const [pending, setPending] = useState(null)
+        useEffect(() => { refresh() }, [refresh])
+        const snapshot = view.snapshot
+        const busy = view.phase === 'loading' || view.phase === 'refreshing'
+        const summary = snapshot?.summary
+        const onCopy = async () => {
+          if (!snapshot?.copyText) return
+          try { await copy(snapshot.copyText); setCopyResult({ ok: true }) } catch { setCopyResult({ ok: false }) }
+        }
+        // 重查先核实：只读核对（含版本绑定，页面看到的失败身份必须与当前
+        // 可信投影完全一致）。安全重试只在核对判定可重试后出现，且从不从此页
+        // 投递：点击后只把恢复指令追加到空间总管会话的未发送草稿，真人发送后
+        // 由恢复入口（#27）在同一工单锁内复验并执行。
+        const runRecheck = async entry => {
+          if (!entry?.key || pending) return
+          setPending('recheck:' + entry.key)
+          try {
+            const outcome = await recheck(entry.key, entry.fingerprint ?? null, entry.target?.deliveryId ?? null)
+            setOutcomes(previous => ({ ...previous, [entry.key]: outcome }))
+          } catch (error) {
+            setOutcomes(previous => ({ ...previous, [entry.key]: { outcome: 'error', reason: t('actionFailed') } }))
+          } finally {
+            setPending(null)
+            refresh()
+          }
+        }
+        const runRetry = async entry => {
+          if (!entry?.key || pending) return
+          setPending('retry:' + entry.key)
+          try {
+            const plan = await retryPlan(entry.key, entry.fingerprint ?? null, entry.target?.deliveryId ?? null)
+            if (plan.outcome === 'handoff' && typeof plan.managerSessionId === 'string' && plan.managerSessionId !== '' && typeof plan.prompt === 'string' && plan.prompt !== '') {
+              const receipt = await appendDraft(plan.managerSessionId, plan.prompt)
+              setOutcomes(previous => ({ ...previous, [entry.key]: { ...plan, draft: receipt } }))
+            } else {
+              setOutcomes(previous => ({ ...previous, [entry.key]: plan }))
+            }
+          } catch (error) {
+            setOutcomes(previous => ({ ...previous, [entry.key]: { outcome: 'error', reason: t('actionFailed') } }))
+          } finally {
+            setPending(null)
+            refresh()
+          }
+        }
+        const chips = summary ? ['ok', 'degraded', 'unavailable', 'unknown'].filter(status => summary[status] > 0) : []
+        return h('div', { className: 'hive-diagnostics' },
+          h('style', null, DIAG_SCOPED_CSS),
+          h('header', { className: 'hive-head' },
+            h('div', null,
+              h('h2', null, t('title')),
+              h('p', { className: 'hive-sub' }, t('subtitle'))),
+            h('div', { className: 'hive-actions' },
+              h('button', { type: 'button', className: 'hive-btn', onClick: () => refresh(), disabled: busy }, busy ? t('refreshing') : t('refresh')),
+              h('button', { type: 'button', className: 'hive-btn hive-btn-primary', onClick: onCopy, disabled: !snapshot?.copyText }, t('copy')))),
+          copyResult ? h('p', { className: 'hive-notice ' + (copyResult.ok ? 'hive-notice-ok' : 'hive-notice-error'), role: 'status' },
+            copyResult.ok ? t('copied') : t('copyFailed') + ' ' + t('copyFailedHint')) : null,
+          view.error ? h('div', { className: 'hive-panel' },
+            h('p', { className: 'hive-error-text', role: 'alert' }, t('loadFailed') + ' ' + t('loadFailedHint')),
+            h('div', null, h('button', { type: 'button', className: 'hive-btn', onClick: () => refresh() }, t('retry')))) : null,
+          !snapshot && !view.error ? h('p', { className: 'hive-empty', role: 'status' }, busy ? t('loading') : '…') : null,
+          snapshot ? h(React.Fragment, null,
+            h('div', { className: 'hive-summary' },
+              h('span', { className: 'hive-summary-label' }, t('summary')),
+              h(StatusChip, { status: summary.status, t }),
+              ...chips.map(status => h('span', { key: status, className: 'hive-chip hive-chip-' + status }, t(STATUS_LABEL_KEY[status]) + ' ' + summary[status]))),
+            h('div', { className: 'hive-grid' }, ...snapshot.capabilities.map(item => h(CapabilityCard, { key: item.id, item, t }))),
+            h('section', { className: 'hive-panel', 'aria-label': t('errors') },
+              h('div', { className: 'hive-panel-head' }, h('h3', null, t('errors') + (snapshot.recentErrors.length ? '（' + snapshot.recentErrors.length + '）' : ''))),
+              snapshot.recentErrors.length === 0
+                ? h('p', { className: 'hive-empty' }, t('noErrors'), summary.unknown > 0 || summary.unavailable > 0 ? ' ' + t('errorsIncomplete') : '')
+                : h('ul', { className: 'hive-list' }, ...snapshot.recentErrors.map((entry, index) => {
+                    const entryKey = entry.key ?? null
+                    const recheckPending = pending === 'recheck:' + entryKey
+                    const retryPending = pending === 'retry:' + entryKey
+                    return h('li', { key: entryKey ?? index },
+                      h('span', { className: 'hive-time' }, formatTime(entry.at)),
+                      h('span', { className: 'hive-source' }, entry.source + (entry.code ? ' · ' + entry.code : '')),
+                      h('span', { className: 'hive-message' }, entry.message),
+                      h('span', { className: 'hive-error-impact' }, t('impact') + '：' + entry.impact),
+                      entry.action?.recheck && entryKey
+                        ? h('button', {
+                            type: 'button', className: 'hive-btn hive-btn-sm',
+                            onClick: () => runRecheck(entry),
+                            disabled: pending !== null,
+                          }, recheckPending ? t('rechecking') : t('recheck'))
+                        : null,
+                      entryKey ? h(ErrorOutcome, {
+                        outcome: outcomes[entryKey],
+                        t,
+                        onRetry: () => runRetry(entry),
+                        retryPending,
+                        retryLabel: t('retryDraft'),
+                      }) : null)
+                  }))) ,
+            h('section', { className: 'hive-panel', 'aria-label': t('logs') },
+              h('div', { className: 'hive-panel-head' },
+                h('h3', null, t('logs')),
+                h('button', { type: 'button', className: 'hive-btn', 'aria-expanded': logsOpen, onClick: () => setLogsOpen(open => !open) }, logsOpen ? t('hideLogs') : t('showLogs'))),
+              logsOpen
+                ? (snapshot.log.length === 0
+                    ? h('p', { className: 'hive-empty' }, t('noLogs'))
+                    : h('ol', { className: 'hive-list hive-log' }, ...snapshot.log.map((entry, index) => h('li', { key: index },
+                        h('span', { className: 'hive-time' }, formatTime(entry.at)),
+                        h('span', { className: 'hive-source' }, entry.source),
+                        h('span', { className: 'hive-message' }, entry.message)))))
+                : null),
+            h('details', { className: 'hive-panel' },
+              h('summary', null, t('copyPreview')),
+              h('textarea', { className: 'hive-copy-preview', readOnly: true, value: snapshot.copyText, rows: 8, 'aria-label': t('copyPreview') })),
+            h('p', { className: 'hive-meta' }, t('hint') + ' · ' + t('generatedAt') + '：' + formatTime(snapshot.generatedAt))) : null)
+      }
+
+      return { DiagnosticsSection, DIAG_DICTS, createSnapshotStore }
+    })()
+
+    const PANEL_DICTS = {
+      zh: {
+        panel: '项目空间',
+        title: '项目空间',
+        subtitle: '配置空间外观、协调工作区、仓库显示名与开发分支。所有绑定均使用已有原生工作区，不收集凭据。',
+        newSpace: '新建空间',
+        emptySpaces: '尚无 Hive 项目空间。点击「新建空间」开始配置。',
+        emptyDetail: '选择左侧空间查看或编辑配置，或新建一个空间。',
+        spaceInfo: '空间信息',
+        spaceName: '空间名称',
+        spaceIcon: '空间图标',
+        spaceColor: '空间颜色',
+        customColor: '自定义颜色（#RRGGBB）',
+        saveSpace: '保存空间信息',
+        saving: '保存中…',
+        savedSpace: '空间信息已保存。',
+        savedRepo: '仓库配置已保存，仓库归属与凭据未变更。',
+        modeSingle: '单仓',
+        modeHome: 'Home Repo 多仓',
+        unbound: '未绑定',
+        coordination: '协调工作区',
+        coordinationHint: '指定协调工作区后才能绑定业务仓库；主单归属协调仓。',
+        enableHome: '启用 Home Repo 多仓模式',
+        promoteHome: '将当前仓库升级为协调仓',
+        businessRepos: '业务仓库',
+        repositories: '仓库列表',
+        addRepo: '绑定业务工作区',
+        bindWorkspace: '绑定工作区',
+        workspace: '原生工作区',
+        chooseWorkspace: '请选择已登记的原生工作区',
+        noWorkspace: '暂无可用工作区，请先在左侧栏「添加工作区」登记目录。',
+        boundTo: '已绑定到',
+        displayName: '仓库显示名',
+        devBranch: '开发分支',
+        chooseBranch: '选择已有分支',
+        branchPlaceholder: '例如 dev 或 origin/dev',
+        branchHint: '仅记录已有本地或远端跟踪分支，不切换主检出、不创建分支。',
+        inspectFailed: '工作区预检失败',
+        loadingBranches: '读取远端、账号与分支…',
+        remote: '远端',
+        account: '账号',
+        currentBranch: '主检出分支',
+        workspacePath: '工作区路径',
+        owner: '负责人',
+        verified: '已核实',
+        unverified: '配置值未验证',
+        unknown: '未知',
+        noRemote: '未配置 origin',
+        editRepo: '编辑仓库配置',
+        saveRepo: '保存仓库配置',
+        cancel: '取消',
+        createTitle: '新建项目空间',
+        createSubmit: '创建空间',
+        created: '空间已创建。',
+        consult: '咨询负责人',
+        consultOpensSession: '打开负责人原生会话',
+        consultDraftHint: '在仓库工作区打开新会话并预填 hive_consult_owner 指令，不会自动发送',
+        retry: '重试',
+        loadFailed: '加载项目空间失败',
+        repoBoundCount: '个仓库',
+        roleCoord: '协调仓',
+        roleBusiness: '业务仓',
+        roleSingle: '单仓',
+        navBoard: '任务看板',
+        navInbox: '收件箱',
+        navSpaces: '项目空间',
+        navSettings: '设置',
+        boardSubtitle: '默认展示全部空间的受管工单，按空间、迭代、仓库、工单展开；普通 DSH 会话不计入。所有数字均来自已接入证据，无证据时如实显示未知，不推算百分比。',
+        refresh: '刷新',
+        loadingBoard: '读取任务看板…',
+        emptyBoard: '尚无受管工单',
+        emptyBoardHint: '在绑定工作区的主会话中用完整引用接管 GitHub Issue（例如「接管 owner/repo#18」）后，工单会出现在这里；普通 DSH 会话不会列入。',
+        mOccupancy: '正式占用',
+        mActive: '活跃成员',
+        mQueued: '排队',
+        mPending: '待处理',
+        mDoneToday: '今日完成',
+        mSupervision: '监督',
+        notAssigned: '未分配',
+        supervisionUnavailable: '未接入',
+        supDisabled: '主动关闭',
+        supWaiting: '待首查',
+        supOffline: '意外离线',
+        supOnline: '正常',
+        supRecovered: '已恢复',
+        trailSupervision: '监督',
+        supCurrentLabel: '监督当前状态',
+        occupancySeatsOnly: '按已登记席位计数，容量上限未知',
+        filterSpace: '空间',
+        filterIteration: '迭代（主单）',
+        groupRepo: '仓库',
+        filterRepo: '仓库',
+        filterStatus: '状态',
+        filterAll: '全部',
+        onlyActionable: '只看待办',
+        colIssue: '工单',
+        colStatus: '状态',
+        colWork: '当前工作',
+        colProgress: '计划进度',
+        colModel: '模型',
+        colMembers: '成员',
+        colRuntime: '运行时间',
+        colLatest: '最近进展',
+        progressReady: '项计划就绪',
+        progressItems: '项计划纳入',
+        progressUnknown: '未知（无验收清单）',
+        membersActive: '活跃 / 共',
+        membersLivenessUnknown: '活性未知',
+        membersOnly: '共',
+        stTakenOver: '已接管',
+        stPending: '待就绪',
+        stQueued: '就绪排队',
+        stRunning: '执行中',
+        stWaitingInput: '待答复',
+        stWaitingVerification: '待验证',
+        stSettled: '本轮完成',
+        stBlocked: '受阻',
+        stClosed: '已关闭',
+        workTakenOver: '等待开工授权',
+        workPending: '等待就绪（条件未满足）',
+        workQueued: '就绪，等待名额派发',
+        workHeld: '已暂缓，等待条件满足',
+        workQueuedRank: '队列第',
+        workRunning: '执行中',
+        workWaitingInput: '等待用户答复',
+        workWaitingVerification: '等待验证',
+        workSettled: '本轮已交付',
+        workBlocked: '需人工处理',
+        workClosed: '工单已关闭',
+        latestTakeover: '已接管',
+        latestStartRequested: '要求开工',
+        latestProgressQuery: '进度查询',
+        latestUnknown: '动态',
+        actionableBadge: '待办',
+        inboxTitle: '收件箱',
+        inboxSubtitle: '同一问题归入一条时间线；重复报告与普通进展不重复提醒，已读后只有实质变化才重新提醒。已读回执只记录看到的事件版本，不代表批准。全部动态、重要变化、交付、系统读同一历史事件流（默认时间倒序）；待我处理另含当前未决任务的实时投影。事件来自已保存的受管任务记录与原生回执，收件箱自身不做持久化；超过 30 天的历史自动消失，当前任务状态不受影响。',
+        fAll: '全部动态',
+        fAction: '待我处理',
+        pendingNow: '当前待办',
+        fMajor: '重要变化',
+        fDelivery: '交付',
+        fSystem: '系统',
+        loadingInbox: '读取收件箱…',
+        emptyInbox: '暂无动态',
+        emptyInboxHint: '接管 GitHub 工单、派发执行或产生原生回执后，事件会按时间倒序出现在这里。',
+        locateTask: '定位任务',
+        notifyTitle: '原生提醒',
+        notifyHint: '重大变化与待办事件通过宿主原生非唤醒通知送达空间总管主会话；首次提醒在事件保存后立即发出，不等额外复核。',
+        notifyDelivered: '已送达',
+        notifyPending: '待送达',
+        notifyUnavailable: '失联',
+        notifyUnsupported: '未支持',
+        reminderHistory: '提醒历史',
+        reminderEmpty: '暂无提醒记录',
+        colExpectation: '原预期',
+        colChange: '变化',
+        colAction: '行动',
+        colEvidence: '证据',
+        evidenceNone: '无已登记证据',
+        reminderDelivered: '提醒已送达',
+        reminderPending: '提醒待送达',
+        reminderUnverified: '提醒待核实',
+        colSource: '来源会话',
+        reminderUnavailable: '提醒失联',
+        reminderUnsupported: '宿主未支持',
+        inboxError: '加载收件箱失败',
+        deliveryAuthTitle: '交付授权',
+        deliveryAuthHint: '只读汇总各仓最终交付候选：目标仓、正式分支、同号 PR 与完整受审 SHA。准备草稿不会发送，也不会授权或合入；已读、讨论或批准其他仓都不构成本仓授权。',
+        deliveryRepo: '目标仓',
+        deliveryTarget: '正式目标',
+        deliveryPr: '最终 PR',
+        deliveryReviewed: '受审版本',
+        deliveryApproved: '已批准版本',
+        deliveryDelivered: '实际合入版本',
+        deliveryMain: '主单',
+        deliveryMainOpen: '主单开放',
+        deliveryMainClosed: '主单已关闭',
+        deliveryPrepareApproval: '准备批准草稿',
+        deliveryPrepareDelivery: '准备交付草稿',
+        deliveryOpenSession: '打开总管会话',
+        deliveryCopy: '复制指令',
+        deliveryCopied: '已复制',
+        deliveryCopyFailed: '复制失败，请手动选择文本',
+        deliveryDraftApplied: '已追加到总管待发送草稿并定位；不自动发言、不覆盖旧内容。若草稿已有旧文字或附件，请核对后单独发送该精确命令才构成原生用户授权。',
+        deliveryDraftPending: '定位总管会话超时，草稿可能已追加：请先打开总管会话核对，确认前不要重复点击。',
+        deliveryDraftPreserved: '草稿未被追加（已有内容被保留）：未发送、未授权。',
+        deliveryDraftBlocked: '草稿追加被宿主阻止：未发送、未授权。',
+        deliveryDraftUnavailable: '宿主未提供待发送草稿追加能力；可手动复制指令。',
+        deliveryNoSession: '无法确认主单的总管原生会话：未打开、未写入。',
+        deliverySendHint: '草稿不会自动发送；批准指令必须是整条消息的唯一内容（草稿原有其他文字时请先清理）。',
+        deliveryStatusAwaiting: '待授权',
+        deliveryStatusApproved: '已授权，待交付',
+        deliveryStatusDelivered: '已交付',
+        deliveryStatusMismatch: '候选已变化，旧批准失效',
+        deliveryStatusHeld: '暂缓',
+        deliveryStatusIncomplete: '候选不完整',
+        deliveryStatusMissing: '无候选',
+        deliveryStatusUnverified: '范围待核实',
+        timelineUnread: '未读',
+        timelineRead: '已读',
+        timelineNeverRead: '尚未读过',
+        timelineReadAt: '已读于',
+        timelineEvents: '事件',
+        timelineHistory: '经过',
+        markRead: '标为已读',
+        markingRead: '标记中…',
+        markReadError: '标记已读失败',
+        materialUnread: '有未读重要变化',
+        readHint: '已读只记录你看过的事件版本，不代表批准或授权；再次出现实质变化会重新标为未读。',
+        resolutionTitle: '处理结果',
+        reAlerted: '再次提醒',
+        reasonFirst: '首次重要变化',
+        reasonImpact: '影响升级',
+        reasonPending: '转为待决',
+        reasonAuthorization: '授权变化',
+        reasonConclusion: '结论改变',
+        reasonMaterial: '实质变化',
+        latestSeatHeld: '正式名额',
+        latestSeatReleased: '席位归还',
+        latestIssueClosed: '工单关闭',
+        latestDeliveryAccepted: '回执受理',
+        latestDeliveryObserved: '回合送达',
+        latestDeliveryRejected: '回执拒绝',
+        latestDeliveryUnknown: '回执未知',
+        latestAutoResendBlocked: '补发受阻',
+        latestReleaseDuplicate: '重复释放忽略',
+        settingsTitle: '设置',
+        settingsSubtitle: '全局容量与补位控制。所有 Hive 空间共用一个席位池；临时调整只在本轮运行中生效，默认值持久保存；暂停只拦新派发，不打断在跑任务。',
+        capacitySection: '容量与补位',
+        capacityState: '当前状态',
+        capacityDefaultLabel: '默认容量',
+        capacityOverrideLabel: '临时容量',
+        capacityNoOverride: '无（跟随默认）',
+        capacityEffectiveLabel: '当前生效',
+        capacityGrantableLabel: '可授予席位',
+        capacityGrantablePaused: '0（已暂停，恢复前不可派发）',
+        capacityConfiguredFree: '配置空位',
+        capacityReadyNow: '就绪可派发',
+        capacityWaitingSeats: '候补（等待名额）',
+        capacityPausedLabel: '补位状态',
+        capacityRunning: '运行中',
+        capacityPausedBadge: '已暂停',
+        capacityOccupied: '已占席位',
+        capacityFree: '空位',
+        capacityPresetLabel: '容量选择',
+        capacityPresetCustom: '自定义…',
+        capacityCustomLabel: '自定义容量（0–10000 的整数）',
+        applyOverride: '应用为临时调整',
+        setDefault: '设为默认值',
+        clearOverride: '清除临时调整',
+        pauseBackfill: '暂停补位',
+        resumeBackfill: '恢复补位',
+        capacitySaved: '容量设置已生效。',
+        capacityPausedSaved: '已暂停新任务派发与补位；在跑任务保持占用席位。',
+        capacityResumedSaved: '已恢复补位，只按上限补空位。',
+        capacityOverrideCleared: '已清除临时调整，恢复默认容量。',
+        capacityLoadFailed: '读取容量设置失败',
+        supervisionPending: '监督配置尚未接入，将在后续版本提供。',
+        mOccupancyPaused: '已暂停补位',
+        settingsCapTitle: '外部能力状态与局部降级',
+        settingsCapHint: '只读检查外部技能、GitHub 授权、执行模型、工作区、监督与外部记忆；逐项给出影响范围与修复办法。记忆诊断只读取已有尝试事实，不开通账户、不请求模型、不主动召回，检查本身不会阻断任何功能。',
+        capRefresh: '重新检查',
+        capLoading: '正在检查外部能力…',
+        capImpact: '影响范围',
+        capRemedy: '修复办法',
+        capUnaffected: '不受影响',
+        capSpaces: '分空间对照',
+        capDetail: '检查依据',
+        capOverallOk: '外部能力检查均正常',
+        capOverallDegraded: '存在降级或不可用能力（未受影响功能继续可用）',
+        capStatusOk: '正常',
+        capStatusDegraded: '部分降级',
+        capStatusUnavailable: '不可用',
+        capStatusDisabled: '已关闭（不阻断）',
+        capStatusUnknown: '未知',
+        boardError: '加载任务看板失败',
+        seatUnit: '席',
+        durHour: '小时',
+        durMin: '分',
+        qDispatchable: '可派发',
+        qUnauthorized: '待授权',
+        qHeld: '暂缓',
+        wizTitle: '首次设置',
+        wizStep: '步骤',
+        wizStepWelcome: '欢迎',
+        wizStepModels: '模型与推理强度',
+        wizStepSupervision: '监督',
+        wizStepSpaces: '空间与 Home Repo',
+        wizStepFinish: '完成',
+        wizWelcomeTitle: '复用现有配置，确认后即可到达看板',
+        wizWelcomeBody: '向导只确认宿主已有的模型、监督与空间绑定，不扫描目录、不要求给节点命名，也不会接管工单或启动开发。任何一步都可以跳过，稍后在对应页面补做。',
+        wizModelsTitle: '确认各角色的有效模型与推理强度',
+        wizModelsBody: '以下值来自现有 Hive 模型配置与宿主模型目录；此处仅确认。需要修改时，在会话中使用 hive_configure_model。',
+        wizRole: '角色',
+        wizModel: '模型',
+        wizEffort: '推理强度',
+        wizSource: '来源',
+        wizSourceGlobal: '全局默认',
+        wizSourceRepository: '仓库独立',
+        wizSourceRoleDefault: '角色默认',
+        wizSourceHostDefault: '宿主默认',
+        wizNoSelection: '（未选择）',
+        wizCatalogUnavailable: '模型目录暂不可用，仅显示已保存的配置值。',
+        wizSupervisionTitle: '确认监督状态',
+        wizSupervisionBody: '监督尚未接入生产看板；接入后按工单开关。此处仅确认现状，不做修改。',
+        wizSupervisionStatus: '状态',
+        wizSupervisionUnavailable: '未接入',
+        wizSpacesTitle: '确认空间与 Home Repo 绑定',
+        wizSpacesBody: '以下绑定来自现有项目空间配置，不扫描目录。需要新建空间或绑定工作区时，点「前往项目空间页」手动完成；这不算跳过，绑定后点「继续首次设置」回到本向导原步骤。',
+        wizSpacesNone: '尚无已绑定空间。可稍后在项目空间页创建单仓空间或 Home Repo 多仓空间，并手动绑定已有原生工作区。',
+        wizGoSpaces: '前往项目空间页',
+        wizFinishTitle: '完成首次设置',
+        wizFinishBody: '确认以上内容后即可进入任务看板；跳过也可以，之后可随时从看板继续本向导。',
+        wizComplete: '完成并进入看板',
+        wizSkip: '跳过，稍后再补',
+        wizBack: '上一步',
+        wizNext: '下一步',
+        wizResumeBanner: '首次设置尚未完成，可随时继续。',
+        wizResume: '继续首次设置',
+        wizClose: '返回看板',
+        wizLoading: '正在读取首次设置状态…',
+        wizLoadFailed: '读取首次设置状态失败，已进入看板。',
+        wizActionFailed: '操作失败，请稍后重试。',
+        trailOccupancy: '占用',
+        trailPending: '待处理',
+        trailTitle: 'Ghost Hive 全局状态（点击打开任务看板）',
+        detailView: '查看详情',
+        detailTitle: '工单详情',
+        secRequirement: '需求',
+        secChecklist: '验收清单',
+        secPlan: '执行计划',
+        secAcceptance: '验收',
+        secBlockers: '阻塞',
+        secWorkspace: '分支与工作树',
+        secDelivery: '交付入口',
+        secCollaborators: '协作者',
+        secRelations: '关联工单',
+        secFlow: '流水',
+        secQueue: '排队优先级',
+        queuePriorityLabel: '人工优先级',
+        queueReadyLabel: '就绪状态',
+        queueReady: '已就绪',
+        queueNotReady: '未就绪',
+        queueRankLabel: '队列名次',
+        queueReasonLabel: '排序原因',
+        queueDispatchable: '可派发',
+        queueWaitingAuthorization: '待授权',
+        queueHeld: '暂缓',
+        queueNotQueued: '未进入就绪队列',
+        queueNotQueuedHint: '依赖未满足或尚未就绪的工单不参与排序；提优不会绕过阻塞，也不会授予开工或启动任务。',
+        priorityInputLabel: '新优先级',
+        priorityApply: '应用调整',
+        priorityApplying: '调整中…',
+        priorityApplied: '已调整人工优先级，看板与队列已按原排序条件更新。',
+        priorityFailed: '调整失败',
+        priorityInvalid: '请输入有限数字作为人工优先级。',
+        prLabel: 'PR',
+        testsLabel: '测试',
+        reviewLabel: '审查',
+        excerptTruncated: '（接管时正文已截断）',
+        noExcerpt: '未登记正文摘录',
+        checklistEmpty: '正文未登记验收清单',
+        checklistTruncated: '（接管时正文已截断，清单可能不完整）',
+        planUnknown: '未知（未展开执行计划）',
+        blockersNone: '无已知阻塞',
+        blockersUnknown: '未知（无阻塞证据）',
+        kindHold: '暂停',
+        kindGap: '缺口',
+        kindDependency: '依赖',
+        kindBlocker: '登记阻塞',
+        branchLabel: '分支',
+        worktreeLabel: '工作树',
+        baseCommitLabel: '基准提交',
+        workspaceNotDispatched: '未登记（尚未派发执行）',
+        roleManager: '总管主会话',
+        roleExecution: '执行会话',
+        roleParent: '父单会话',
+        roleChild: '子单会话',
+        nativeChild: '执行子会话',
+        statusRunning: '运行中',
+        statusIdle: '空闲',
+        statusUnknown: '活性未知',
+        currentBadge: '当前',
+        openSessionLabel: '打开会话',
+        openIssue: '打开原始 Issue',
+        closeDetail: '关闭详情 · 返回看板',
+        flowFilter: '事件',
+        flowRecheck: '依赖复核',
+        scopeReady: '可开工',
+        scopeBlocked: '待满足',
+        scopeEvidence: '证据（不派发）',
+        scopeGap: '缺口待核实',
+        scopeNotSelected: '未纳入本轮',
+        parentNone: '无父单',
+        childrenNone: '无登记子单',
+        relationOpen: '查看该单详情',
+        labelsLabel: '标签',
+        noLabels: '无',
+        deliveryHint: 'PR、测试与审查尚未接入。',
+        deliveryHintConnected: '以下为本轮已登记的审查、真实测试与交付证据；主检出与正式分支以远端核验为准。',
+        integrationLabel: '集成合入',
+        finalPrLabel: '最终 PR',
+        mainDeliveryLabel: '分仓交付',
+        livenessHint: '活性来自本轮原生登记会话；未登记的历史会话显示为活性未知。',
+        detailLoadFailed: '加载工单详情失败',
+        handoffDiscuss: '与总管讨论',
+        handoffHint: '将完整工单引用追加到本空间总管会话的待发送草稿（保留已有文字与附件，不自动发送）',
+        handoffFailed: '追加到总管草稿失败',
+        handoffNoTarget: '无法确认空间「{space}」的总管会话：未跳转、未写入任何会话。',
+        handoffPromptLead: '请评估以下看板事项（确认范围后由你发送）：',
+        handoffPromptItem: '事项',
+        handoffPromptLink: '链接',
+        handoffPromptUnclaimedNote: '（该工单尚未接管，仅供讨论，未执行任何接管）',
+        handoffUnclaimedTitle: '未接管单转交',
+        handoffUnclaimedHint: '选择已有空间并输入完整工单引用（owner/repo#编号 或 GitHub URL）。目标仓必须已绑定该空间；仅把引用追加到该空间总管的待发送草稿，不接管、不建单、不执行、不另开会话、不自动发送。',
+        handoffUnclaimedSpace: '目标空间',
+        handoffUnclaimedSpacePlaceholder: '选择空间',
+        handoffUnclaimedRef: '工单引用',
+        handoffUnclaimedRefPlaceholder: 'owner/repo#编号 或 https://github.com/owner/repo/issues/编号',
+        handoffUnclaimedSubmit: '转交草稿',
+        handoffUnclaimedSpaceRequired: '请先选择目标空间；未选择空间不发起转交。',
+        handoffPending: '定位总管会话超时，草稿可能已落地：请打开该空间总管会话核对后再决定是否重试，未确认前请勿重复点击。',
+        decisionTitle: '业务决定',
+        decisionPending: '待决定',
+        decisionDecided: '已决定',
+        decisionAgree: '同意',
+        decisionReject: '拒绝',
+        decisionChoose: '选定方案',
+        decisionChoosePlaceholder: '选择方案',
+        decisionSupplement: '补充意见',
+        decisionSupplementPlaceholder: '补充意见（只记录，不自动发送）',
+        decisionRecord: '记录意见',
+        decisionAgreeBadge: '已同意',
+        decisionRejectBadge: '已拒绝',
+        decisionChooseBadge: '已选方案',
+        decisionSupplementBadge: '已补充意见',
+        decisionRead: '标为已读',
+        decisionReadBadge: '已读 · 不代表批准',
+        decisionWaitingFull: '等待中：正式名额已满（{occupied}/{capacity}），不自动扩容。',
+        decisionNoTimeout: '不答复不会超时批准，也不会改变要求。',
+        decisionHint: '决定只作用于本条事项；不授予 DSH 工具权限，系统权限审批仍在 DSH 原生流程中完成。',
+        decisionDiscuss: '与总管讨论（仅草稿）',
+        decisionDiscussUnavailable: '无法确认本空间的可信总管会话：未跳转、未写入。',
+        decisionOpenSession: '打开来源会话',
+        decisionOpenIssue: '打开原始工单',
+        decisionFailed: '记录决定失败',
+        decisionDiscussFailed: '追加总管草稿失败',
+        decisionHistory: '历史',
+        colActions: '操作',
+        actionStop: '停止',
+        actionContinue: '继续',
+        actionBusy: '处理中…',
+        actionStopped: '已发送原生停止，门闩将按原生日志落栓。',
+        actionContinued: '已发送明确继续；仅恢复一次。',
+        actionDuplicate: '继续请求已存在，未重复发送。',
+        actionNotDone: '未执行',
+        actionStopQuiescencePending: '；回合真实停稳仍待原生证据核实',
+        actionFailed: '看板操作失败',
+      },
+      en: {
+        panel: 'Spaces',
+        title: 'Project spaces',
+        subtitle: 'Configure space appearance, coordination workspace, repository display names, and development branches. Uses registered DSH workspaces only and never collects credentials.',
+        newSpace: 'New space',
+        emptySpaces: 'No Hive spaces yet. Select New space to get started.',
+        emptyDetail: 'Select a space on the left to view or edit its configuration, or create a new space.',
+        spaceInfo: 'Space settings',
+        spaceName: 'Space name',
+        spaceIcon: 'Space icon',
+        spaceColor: 'Space color',
+        customColor: 'Custom color (#RRGGBB)',
+        saveSpace: 'Save space settings',
+        saving: 'Saving…',
+        savedSpace: 'Space settings saved.',
+        savedRepo: 'Repository settings saved; ownership and credentials were not changed.',
+        modeSingle: 'Single repo',
+        modeHome: 'Home Repo multi-repo',
+        unbound: 'Unbound',
+        coordination: 'Coordination workspace',
+        coordinationHint: 'Designate a coordination workspace before binding business repositories; main issues belong to it.',
+        enableHome: 'Enable Home Repo multi-repo mode',
+        promoteHome: 'Promote current repository as coordination repo',
+        businessRepos: 'Business repositories',
+        repositories: 'Repositories',
+        addRepo: 'Bind business workspace',
+        bindWorkspace: 'Bind workspace',
+        workspace: 'Native workspace',
+        chooseWorkspace: 'Choose a registered native workspace',
+        noWorkspace: 'No workspaces available. Add a workspace directory from the left sidebar first.',
+        boundTo: 'Bound to',
+        displayName: 'Repository display name',
+        devBranch: 'Development branch',
+        chooseBranch: 'Choose an existing branch',
+        branchPlaceholder: 'e.g. dev or origin/dev',
+        branchHint: 'Records an existing local or remote-tracking branch only; never switches the checkout or creates branches.',
+        inspectFailed: 'Workspace inspection failed',
+        loadingBranches: 'Inspecting remote, account, and branches…',
+        remote: 'Remote',
+        account: 'Account',
+        currentBranch: 'Checked-out branch',
+        workspacePath: 'Workspace path',
+        owner: 'Owner',
+        verified: 'Verified',
+        unverified: 'Configured, unverified',
+        unknown: 'Unknown',
+        noRemote: 'No origin configured',
+        editRepo: 'Edit repository',
+        saveRepo: 'Save repository settings',
+        cancel: 'Cancel',
+        createTitle: 'Create project space',
+        createSubmit: 'Create space',
+        created: 'Space created.',
+        consult: 'Consult owner',
+        consultOpensSession: 'Opens the owner native session',
+        consultDraftHint: 'Opens a new session in the repository workspace with an unsent hive_consult_owner draft',
+        retry: 'Retry',
+        loadFailed: 'Failed to load project spaces',
+        repoBoundCount: 'repositories',
+        roleCoord: 'Coordination',
+        roleBusiness: 'Business',
+        roleSingle: 'Single',
+        navBoard: 'Board',
+        navInbox: 'Inbox',
+        navSpaces: 'Spaces',
+        navSettings: 'Settings',
+        boardSubtitle: 'Shows managed issues from all spaces by space, iteration, repository and issue. Ordinary DSH sessions never appear. Every number comes from connected evidence; when there is no evidence the board says unknown instead of inventing a percentage.',
+        refresh: 'Refresh',
+        loadingBoard: 'Loading the task board…',
+        emptyBoard: 'No managed issues yet',
+        emptyBoardHint: 'Take over a GitHub issue by full reference in the main session of a bound workspace (e.g. "take over owner/repo#18") and it appears here; ordinary DSH sessions are never listed.',
+        mOccupancy: 'Formal seats',
+        mActive: 'Active members',
+        mQueued: 'Queued',
+        mPending: 'Pending',
+        mDoneToday: 'Done today',
+        mSupervision: 'Supervision',
+        notAssigned: 'Unassigned',
+        supervisionUnavailable: 'Not connected',
+        supDisabled: 'Off',
+        supWaiting: 'Waiting 1st check',
+        supOffline: 'Offline',
+        supOnline: 'Healthy',
+        supRecovered: 'Recovered',
+        trailSupervision: 'Sup',
+        supCurrentLabel: 'Supervision',
+        occupancySeatsOnly: 'Counted from registered seats; capacity limit unknown',
+        filterSpace: 'Space',
+        filterIteration: 'Iteration (root issue)',
+        groupRepo: 'Repository',
+        filterRepo: 'Repository',
+        filterStatus: 'Status',
+        filterAll: 'All',
+        onlyActionable: 'Actionable only',
+        colIssue: 'Issue',
+        colStatus: 'Status',
+        colWork: 'Current work',
+        colProgress: 'Plan progress',
+        colModel: 'Model',
+        colMembers: 'Members',
+        colRuntime: 'Runtime',
+        colLatest: 'Latest progress',
+        progressReady: ' planned ready',
+        progressItems: ' planned included',
+        progressUnknown: 'Unknown (no acceptance list)',
+        membersActive: 'active / ',
+        membersLivenessUnknown: 'liveness unknown',
+        membersOnly: 'total ',
+        stTakenOver: 'Taken over',
+        stPending: 'Pending ready',
+        stQueued: 'Queued',
+        stRunning: 'Running',
+        stWaitingInput: 'Awaiting answer',
+        stWaitingVerification: 'Awaiting verification',
+        stSettled: 'Round delivered',
+        stBlocked: 'Blocked',
+        stClosed: 'Closed',
+        workTakenOver: 'Awaiting start authorization',
+        workPending: 'Waiting to become ready',
+        workQueued: 'Ready, waiting for a seat',
+        workHeld: 'Held until its conditions clear',
+        workQueuedRank: 'queue #',
+        workRunning: 'Executing',
+        workWaitingInput: 'Waiting for the user',
+        workWaitingVerification: 'Waiting for verification',
+        workSettled: 'Round delivered',
+        workBlocked: 'Needs human action',
+        workClosed: 'Issue closed',
+        latestTakeover: 'Taken over',
+        latestStartRequested: 'Start requested',
+        latestProgressQuery: 'Progress queried',
+        latestUnknown: 'Activity',
+        actionableBadge: 'To do',
+        inboxTitle: 'Inbox',
+        inboxSubtitle: 'One timeline per issue. Duplicate reports and ordinary progress never re-alert; after reading, only a material change does. A read receipt records the event versions you saw and is never an approval. All activity, major, delivery and system read one shared history stream, newest first; Needs you also includes a live projection of currently unresolved tasks. Every event comes from saved managed-task records and native receipts; the inbox itself never persists; history older than 30 days disappears while current task state is unaffected.',
+        fAll: 'All',
+        fAction: 'Needs you',
+        pendingNow: 'Current to-do',
+        fMajor: 'Major changes',
+        fDelivery: 'Deliveries',
+        fSystem: 'System',
+        loadingInbox: 'Loading the inbox…',
+        emptyInbox: 'No activity yet',
+        emptyInboxHint: 'Take over a GitHub issue, dispatch execution or produce a native receipt and its events appear here, newest first.',
+        locateTask: 'Locate task',
+        notifyTitle: 'Native reminders',
+        notifyHint: 'Major changes and pending-action events reach the space manager main session via the host-native non-waking notice channel; the first alert fires as soon as the event is saved, without waiting for an extra review.',
+        notifyDelivered: 'Delivered',
+        notifyPending: 'Pending',
+        notifyUnavailable: 'Unreachable',
+        notifyUnsupported: 'Unsupported',
+        reminderHistory: 'Reminder history',
+        reminderEmpty: 'No reminders yet',
+        colExpectation: 'Expected',
+        colChange: 'Changed',
+        colAction: 'Action',
+        colEvidence: 'Evidence',
+        evidenceNone: 'No recorded evidence',
+        reminderDelivered: 'Reminder delivered',
+        reminderPending: 'Reminder pending',
+        reminderUnverified: 'Reminder unverified',
+        colSource: 'Source session',
+        reminderUnavailable: 'Reminder unreachable',
+        reminderUnsupported: 'Host unsupported',
+        inboxError: 'Failed to load the inbox',
+        deliveryAuthTitle: 'Delivery authorization',
+        deliveryAuthHint: 'Read-only summary of each repository final delivery candidate: target repository, official branch, same-number PR and full reviewed SHA. Preparing a draft never sends, authorizes or merges; reading, discussing or approving another repository never authorizes this one.',
+        deliveryRepo: 'Target repository',
+        deliveryTarget: 'Official target',
+        deliveryPr: 'Final PR',
+        deliveryReviewed: 'Reviewed version',
+        deliveryApproved: 'Approved version',
+        deliveryDelivered: 'Actually merged version',
+        deliveryMain: 'Main issue',
+        deliveryMainOpen: 'Main issue open',
+        deliveryMainClosed: 'Main issue closed',
+        deliveryPrepareApproval: 'Prepare approval draft',
+        deliveryPrepareDelivery: 'Prepare delivery draft',
+        deliveryOpenSession: 'Open manager session',
+        deliveryCopy: 'Copy instruction',
+        deliveryCopied: 'Copied',
+        deliveryCopyFailed: 'Copy failed; select the text manually',
+        deliveryDraftApplied: 'Appended to the manager unsent draft and located; never auto-sent and never overwrites existing content. If the draft already has text or attachments, review and send the exact command alone to authorize.',
+        deliveryDraftPending: 'Locating the manager session timed out; the draft may have landed. Open the manager session to verify before retrying.',
+        deliveryDraftPreserved: 'Draft was not appended (existing content preserved): nothing sent, nothing authorized.',
+        deliveryDraftBlocked: 'The host blocked the draft append: nothing sent, nothing authorized.',
+        deliveryDraftUnavailable: 'The host offers no unsent-draft append capability; copy the instruction manually.',
+        deliveryNoSession: 'Cannot confirm the main issue manager native session: nothing opened, nothing written.',
+        deliverySendHint: 'The draft is never sent automatically; the approval instruction must be the whole message (clear any pre-existing draft text first).',
+        deliveryStatusAwaiting: 'Awaiting authorization',
+        deliveryStatusApproved: 'Authorized, awaiting delivery',
+        deliveryStatusDelivered: 'Delivered',
+        deliveryStatusMismatch: 'Candidate moved; old approval invalid',
+        deliveryStatusHeld: 'Held',
+        deliveryStatusIncomplete: 'Candidate incomplete',
+        deliveryStatusMissing: 'No candidate',
+        deliveryStatusUnverified: 'Scope unverified',
+        timelineUnread: 'Unread',
+        timelineRead: 'Read',
+        timelineNeverRead: 'Never read',
+        timelineReadAt: 'Read at',
+        timelineEvents: 'events',
+        timelineHistory: 'History',
+        markRead: 'Mark as read',
+        markingRead: 'Marking…',
+        markReadError: 'Failed to mark as read',
+        materialUnread: 'Unread material change',
+        readHint: 'Reading only records which event versions you saw; it is not approval or authorization. A later material change becomes unread again.',
+        resolutionTitle: 'Handling result',
+        reAlerted: 'Re-alerted',
+        reasonFirst: 'First material change',
+        reasonImpact: 'Impact escalated',
+        reasonPending: 'Moved to pending decision',
+        reasonAuthorization: 'Authorization changed',
+        reasonConclusion: 'Conclusion changed',
+        reasonMaterial: 'Material change',
+        latestSeatHeld: 'Formal seat',
+        latestSeatReleased: 'Seat released',
+        latestIssueClosed: 'Issue closed',
+        latestDeliveryAccepted: 'Receipt accepted',
+        latestDeliveryObserved: 'Round delivered',
+        latestDeliveryRejected: 'Receipt rejected',
+        latestDeliveryUnknown: 'Receipt unknown',
+        latestAutoResendBlocked: 'Auto re-send blocked',
+        latestReleaseDuplicate: 'Duplicate release ignored',
+        settingsTitle: 'Settings',
+        settingsSubtitle: 'Global capacity and backfill controls. Every Hive space shares one seat pool; a temporary adjustment lasts only for this run while the default persists; pause blocks new dispatch only and never interrupts running work.',
+        capacitySection: 'Capacity & backfill',
+        capacityState: 'Current state',
+        capacityDefaultLabel: 'Default capacity',
+        capacityOverrideLabel: 'Temporary capacity',
+        capacityNoOverride: 'None (follows default)',
+        capacityEffectiveLabel: 'Effective now',
+        capacityGrantableLabel: 'Grantable seats',
+        capacityGrantablePaused: '0 (paused; nothing dispatches until resumed)',
+        capacityConfiguredFree: 'Configured free seats',
+        capacityReadyNow: 'Ready to dispatch',
+        capacityWaitingSeats: 'Waiting for a seat',
+        capacityPausedLabel: 'Backfill status',
+        capacityRunning: 'Running',
+        capacityPausedBadge: 'Paused',
+        capacityOccupied: 'Occupied seats',
+        capacityFree: 'Free seats',
+        capacityPresetLabel: 'Capacity choice',
+        capacityPresetCustom: 'Custom…',
+        capacityCustomLabel: 'Custom capacity (integer 0–10000)',
+        applyOverride: 'Apply as temporary',
+        setDefault: 'Set as default',
+        clearOverride: 'Clear temporary',
+        pauseBackfill: 'Pause backfill',
+        resumeBackfill: 'Resume backfill',
+        capacitySaved: 'Capacity settings applied.',
+        capacityPausedSaved: 'New dispatch and backfill paused; running tasks keep their seats.',
+        capacityResumedSaved: 'Backfill resumed, filling only up to the limit.',
+        capacityOverrideCleared: 'Temporary adjustment cleared; back to the default capacity.',
+        capacityLoadFailed: 'Failed to load capacity settings',
+        supervisionPending: 'Supervision configuration is not connected yet and arrives in a later version.',
+        mOccupancyPaused: 'Backfill paused',
+        settingsCapTitle: 'External capabilities and partial degradation',
+        settingsCapHint: 'Read-only checks of external skills, GitHub auth, execution model, workspaces, supervision and external memory, each with impact scope and remedy. Memory diagnostics only read recorded attempt facts (no account provisioning, model calls or recall) and checking never blocks features.',
+        capRefresh: 'Recheck',
+        capLoading: 'Checking external capabilities…',
+        capImpact: 'Impact scope',
+        capRemedy: 'How to fix',
+        capUnaffected: 'Unaffected',
+        capSpaces: 'Per-space comparison',
+        capDetail: 'Evidence',
+        capOverallOk: 'All checked capabilities healthy',
+        capOverallDegraded: 'Some capabilities are degraded or unavailable (unaffected features keep working)',
+        capStatusOk: 'Healthy',
+        capStatusDegraded: 'Partially degraded',
+        capStatusUnavailable: 'Unavailable',
+        capStatusDisabled: 'Disabled (non-blocking)',
+        capStatusUnknown: 'Unknown',
+        boardError: 'Failed to load the task board',
+        seatUnit: 'seats',
+        durHour: 'h',
+        durMin: 'm',
+        qDispatchable: 'Dispatchable',
+        qUnauthorized: 'Awaiting authorization',
+        qHeld: 'Held',
+        wizTitle: 'First-time setup',
+        wizStep: 'Step',
+        wizStepWelcome: 'Welcome',
+        wizStepModels: 'Models & reasoning effort',
+        wizStepSupervision: 'Supervision',
+        wizStepSpaces: 'Spaces & Home Repo',
+        wizStepFinish: 'Finish',
+        wizWelcomeTitle: 'Reuse existing configuration and reach the board after confirming',
+        wizWelcomeBody: 'This wizard only confirms the Host models, supervision and space bindings that already exist. It never scans directories, never asks you to name nodes, and never takes over issues or starts development. Every step can be skipped and completed later on its own page.',
+        wizModelsTitle: 'Confirm the effective model and reasoning effort of each role',
+        wizModelsBody: 'Values come from the existing Hive model configuration and the Host model catalog; this step only confirms them. To change them, use hive_configure_model in a session.',
+        wizRole: 'Role',
+        wizModel: 'Model',
+        wizEffort: 'Reasoning effort',
+        wizSource: 'Source',
+        wizSourceGlobal: 'Global default',
+        wizSourceRepository: 'Repository override',
+        wizSourceRoleDefault: 'Role default',
+        wizSourceHostDefault: 'Host default',
+        wizNoSelection: '(none)',
+        wizCatalogUnavailable: 'The model catalog is unavailable; only saved values are shown.',
+        wizSupervisionTitle: 'Confirm supervision status',
+        wizSupervisionBody: 'Supervision is not wired into the production board yet; it switches per issue once connected. This step only confirms the status.',
+        wizSupervisionStatus: 'Status',
+        wizSupervisionUnavailable: 'Not connected',
+        wizSpacesTitle: 'Confirm space and Home Repo bindings',
+        wizSpacesBody: 'Bindings come from the existing project spaces; nothing is scanned. Use Open Project spaces to create or bind manually; that is not a skip — afterwards choose Continue first-time setup to return to this step.',
+        wizSpacesNone: 'No bound spaces yet. Create a single-repo or Home Repo space on the Project spaces page later and bind an existing registered workspace.',
+        wizGoSpaces: 'Open Project spaces',
+        wizFinishTitle: 'Finish first-time setup',
+        wizFinishBody: 'Confirm the items above to enter the task board; skipping is fine too — you can resume this wizard from the board at any time.',
+        wizComplete: 'Finish and open the board',
+        wizSkip: 'Skip and finish later',
+        wizBack: 'Back',
+        wizNext: 'Next',
+        wizResumeBanner: 'First-time setup is unfinished; you can continue anytime.',
+        wizResume: 'Continue first-time setup',
+        wizClose: 'Back to the board',
+        wizLoading: 'Reading first-time setup state…',
+        wizLoadFailed: 'Failed to read the first-time setup state; opened the board.',
+        wizActionFailed: 'The action failed; please retry in a moment.',
+        trailOccupancy: 'Seats',
+        trailPending: 'Pending',
+        trailTitle: 'Ghost Hive global status (opens the task board)',
+        detailView: 'View details',
+        detailTitle: 'Issue detail',
+        secRequirement: 'Requirement',
+        secChecklist: 'Acceptance list',
+        secPlan: 'Execution plan',
+        secAcceptance: 'Acceptance',
+        secBlockers: 'Blockers',
+        secWorkspace: 'Branch & worktree',
+        secDelivery: 'Delivery entries',
+        secCollaborators: 'Collaborators',
+        secRelations: 'Related issues',
+        secFlow: 'Activity flow',
+        secQueue: 'Queue priority',
+        queuePriorityLabel: 'Manual priority',
+        queueReadyLabel: 'Readiness',
+        queueReady: 'Ready',
+        queueNotReady: 'Not ready',
+        queueRankLabel: 'Queue rank',
+        queueReasonLabel: 'Ordering reason',
+        queueDispatchable: 'Dispatchable',
+        queueWaitingAuthorization: 'Awaiting authorization',
+        queueHeld: 'Held',
+        queueNotQueued: 'Not in the ready queue',
+        queueNotQueuedHint: 'Issues with unmet dependencies or pending readiness never join the ordering; raising priority does not bypass blockers, grant start authorization or start tasks.',
+        priorityInputLabel: 'New priority',
+        priorityApply: 'Apply',
+        priorityApplying: 'Applying…',
+        priorityApplied: 'Manual priority adjusted; the board and queue now follow the same ordering criteria.',
+        priorityFailed: 'Adjustment failed',
+        priorityInvalid: 'Enter a finite number as the manual priority.',
+        prLabel: 'PR',
+        testsLabel: 'Tests',
+        reviewLabel: 'Review',
+        excerptTruncated: '(body truncated at takeover)',
+        noExcerpt: 'No body excerpt recorded',
+        checklistEmpty: 'No checklist recorded in the body',
+        checklistTruncated: '(body truncated at takeover; the list may be incomplete)',
+        planUnknown: 'Unknown (no execution plan)',
+        blockersNone: 'No known blockers',
+        blockersUnknown: 'Unknown (no blocker evidence)',
+        kindHold: 'Hold',
+        kindGap: 'Gap',
+        kindDependency: 'Dependency',
+        kindBlocker: 'Recorded blocker',
+        branchLabel: 'Branch',
+        worktreeLabel: 'Worktree',
+        baseCommitLabel: 'Base commit',
+        workspaceNotDispatched: 'Not recorded (no execution dispatched yet)',
+        roleManager: 'Manager main session',
+        roleExecution: 'Execution session',
+        roleParent: 'Parent issue session',
+        roleChild: 'Child issue session',
+        nativeChild: 'Execution child session',
+        statusRunning: 'Running',
+        statusIdle: 'Idle',
+        statusUnknown: 'Liveness unknown',
+        currentBadge: 'Current',
+        openSessionLabel: 'Open session',
+        openIssue: 'Open original Issue',
+        closeDetail: 'Close detail · back to board',
+        flowFilter: 'Event',
+        flowRecheck: 'Dependency recheck',
+        scopeReady: 'Ready',
+        scopeBlocked: 'Waiting',
+        scopeEvidence: 'Evidence (not dispatched)',
+        scopeGap: 'Gap to verify',
+        scopeNotSelected: 'Not included this round',
+        parentNone: 'No parent issue',
+        childrenNone: 'No registered child issues',
+        relationOpen: 'View this issue',
+        labelsLabel: 'Labels',
+        noLabels: 'None',
+        deliveryHint: 'PR, tests and review are not connected yet.',
+        deliveryHintConnected: 'Recorded review, real test runs and delivery evidence for this iteration.',
+        integrationLabel: 'Integration merge',
+        finalPrLabel: 'Final delivery PR',
+        mainDeliveryLabel: 'Repo delivery',
+        livenessHint: 'Liveness comes from native sessions registered this run; historical sessions render as liveness unknown.',
+        detailLoadFailed: 'Failed to load the issue detail',
+        handoffDiscuss: 'Discuss with manager',
+        handoffHint: 'Appends the full issue reference to the space manager session draft (keeps existing text and attachments, never sends)',
+        handoffFailed: 'Failed to append to the manager draft',
+        handoffNoTarget: 'Cannot confirm a manager session for space "{space}": nothing was opened and nothing was written.',
+        handoffPromptLead: 'Please review this board item (send it yourself once the scope looks right):',
+        handoffPromptItem: 'Item',
+        handoffPromptLink: 'Link',
+        handoffPromptUnclaimedNote: '(not taken over yet; for discussion only — no takeover was executed)',
+        handoffUnclaimedTitle: 'Hand off an unclaimed issue',
+        handoffUnclaimedHint: 'Pick an existing space and enter a full issue reference (owner/repo#N or GitHub URL). The target repository must be bound to that space; only the reference is appended to the space manager unsent draft — no takeover, no issue creation, no execution, no new session, no auto-send.',
+        handoffUnclaimedSpace: 'Target space',
+        handoffUnclaimedSpacePlaceholder: 'Choose a space',
+        handoffUnclaimedRef: 'Issue reference',
+        handoffUnclaimedRefPlaceholder: 'owner/repo#N or https://github.com/owner/repo/issues/N',
+        handoffUnclaimedSubmit: 'Hand off draft',
+        handoffUnclaimedSpaceRequired: 'Choose a target space first; nothing is handed off without one.',
+        handoffPending: 'Locating the manager session timed out; the draft may have landed. Open the space manager session to verify before retrying — do not click again until confirmed.',
+        decisionTitle: 'Business decision',
+        decisionPending: 'Pending',
+        decisionDecided: 'Decided',
+        decisionAgree: 'Agree',
+        decisionReject: 'Reject',
+        decisionChoose: 'Choose option',
+        decisionChoosePlaceholder: 'Choose an option',
+        decisionSupplement: 'Add an opinion',
+        decisionSupplementPlaceholder: 'Opinion (recorded only, never auto-sent)',
+        decisionRecord: 'Record opinion',
+        decisionAgreeBadge: 'Agreed',
+        decisionRejectBadge: 'Rejected',
+        decisionChooseBadge: 'Option chosen',
+        decisionSupplementBadge: 'Opinion added',
+        decisionRead: 'Mark read',
+        decisionReadBadge: 'Read · not an approval',
+        decisionWaitingFull: 'Waiting: all formal seats are occupied ({occupied}/{capacity}); capacity is not expanded automatically.',
+        decisionNoTimeout: 'No reply never expires into an approval and never changes the requirement.',
+        decisionHint: 'A decision applies only to this item; it grants no DSH tool permission, and system permission approvals stay in the native DSH flow.',
+        decisionDiscuss: 'Discuss with manager (draft only)',
+        decisionDiscussUnavailable: 'No trusted manager session for this space: nothing was opened or written.',
+        decisionOpenSession: 'Open source session',
+        decisionOpenIssue: 'Open original issue',
+        decisionFailed: 'Failed to record the decision',
+        decisionDiscussFailed: 'Failed to append the manager draft',
+        decisionHistory: 'History',
+        colActions: 'Actions',
+        actionStop: 'Stop',
+        actionContinue: 'Resume',
+        actionBusy: 'Working…',
+        actionStopped: 'Native stop sent; the manual gate latches from the native log.',
+        actionContinued: 'Explicit continue sent; it resumes exactly once.',
+        actionDuplicate: 'A continue request already exists; nothing was sent again.',
+        actionNotDone: 'Not executed',
+        actionStopQuiescencePending: '; actual round settling is still awaiting native evidence',
+        actionFailed: 'Board action failed',
+      },
+    }
+
+    const ICON_PATHS = {
+      hive: ['M12 2 21 7v10l-9 5-9-5V7l9-5Z', 'M8 9.5h8M8 14.5h8M12 7v10'],
+      package: ['M21 8 12 3 3 8v8l9 5 9-5V8Z', 'm3 8 9 5 9-5M12 13v8'],
+      layers: ['m12 3 9 5-9 5-9-5 9-5Z', 'm3 13 9 5 9-5'],
+      rocket: ['M5 15c-1.5 1.5-2 5-2 5s3.5-.5 5-2M14 4c3-2 6-1 6-1s1 3-1 6l-7 7-5-5 7-7Z', 'M9 11H4l5-5M13 15v5l5-5'],
+      wrench: ['M14.5 6.5a4 4 0 0 0-5 5L3 18l3 3 6.5-6.5a4 4 0 0 0 5-5l-2.5 2.5-2.5-2.5 2.5-2.5Z'],
+      book: ['M4 4.5A2.5 2.5 0 0 1 6.5 2H20v17H6.5A2.5 2.5 0 0 0 4 21.5v-17ZM4 19.5A2.5 2.5 0 0 1 6.5 17H20'],
+    }
+
+    function Glyph({ name, size = 18 }) {
+      const paths = ICON_PATHS[name] ?? ICON_PATHS.hive
+      return h('svg', { width: size, height: size, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 1.7, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true },
+        ...paths.map((d, i) => h('path', { key: i, d })))
+    }
+
+    function HiveMark({ size = 20 }) {
+      return h('svg', { width: size, height: size, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 1.8, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true },
+        h('path', { d: 'M12 2.5 20 7v10l-8 4.5L4 17V7l8-4.5Z' }),
+        h('path', { d: 'm8.5 9.5 3.5 2 3.5-2M12 11.5v5M8.5 14.5l3.5-2 3.5 2' }))
+    }
+
+    function AccountBadge({ account, t }) {
+      if (!account) return h('span', { className: 'hive-badge hive-badge-muted' }, t('unknown'))
+      if (account.status === 'verified') {
+        return h('span', { className: 'hive-badge hive-badge-ok', title: account.reason ?? '' },
+          h('span', { className: 'hive-dot', 'aria-hidden': true }), `${t('verified')} ${account.login}`)
+      }
+      if (account.status === 'unverified') {
+        return h('span', { className: 'hive-badge hive-badge-warn', title: account.reason ?? '' },
+          h('span', { className: 'hive-dot', 'aria-hidden': true }), `${t('unverified')} ${account.configuredLogin ?? ''}`.trim())
+      }
+      return h('span', { className: 'hive-badge hive-badge-muted', title: account.reason ?? '' },
+        h('span', { className: 'hive-dot', 'aria-hidden': true }), t('unknown'))
+    }
+
+    function repoListOf(space) {
+      if (!space) return []
+      if (space.homeRepoMode) return [space.homeRepo, ...(space.businessRepos ?? [])].filter(Boolean)
+      return space.repo ? [space.repo] : []
+    }
+
+    function repoRole(space, repo) {
+      if (space.homeRepoMode) return repo.workspaceId === space.homeRepo?.workspaceId ? 'coord' : 'business'
+      return 'single'
+    }
+
+    const INBOX_TIMELINE_CSS = `
+      .hive-timeline-list { display: flex; flex-direction: column; gap: 12px; }
+      .hive-timeline { background: var(--dsw-alias-bg-layer-1); border: 1px solid var(--dsw-alias-border-l2); border-left: 3px solid var(--dsw-alias-border-l2); border-radius: 12px; padding: 12px 14px; display: flex; flex-direction: column; gap: 9px; min-width: 0; }
+      .hive-timeline[data-hive-unread="true"] { border-left-color: var(--dsw-alias-state-warn-primary, #d97706); }
+      .hive-timeline-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+      .hive-timeline-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+      .hive-timeline-meta { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12px; color: var(--dsw-alias-label-secondary); }
+      .hive-resolution { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; background: var(--dsw-alias-bg-layer-2); border: 1px solid var(--dsw-alias-border-l1); border-radius: 8px; padding: 8px 10px; font-size: 12.5px; }
+    `
+
+    const SIDEBAR_STATUS_CSS = `
+      .hive-trail { display: inline-flex; align-items: center; gap: 5px; min-width: 0; }
+      .hive-trail-chip { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; font-weight: 600; line-height: 1.2; padding: 2px 7px; border-radius: 999px; background: var(--dsw-alias-button-primary-dimmed); color: var(--dsw-alias-state-business-primary); white-space: nowrap; }
+      .hive-trail-chip-pending { background: var(--dsw-alias-state-warn-tertiary); color: var(--dsw-alias-state-warn-label); }
+      .hive-trail-mini { display: inline-flex; align-items: center; justify-content: center; min-width: 16px; height: 14px; padding: 0 3px; border-radius: 7px; background: var(--dsw-alias-state-business-primary); color: var(--dsw-alias-label-primary-inverted); font-size: 9px; font-weight: 700; line-height: 1; white-space: nowrap; }
+    `
+
+    function useUserInvalid(formRef) {
+      useEffect(() => {
+        const form = formRef.current
+        if (!form || !form.addEventListener) return
+        const sync = (event) => {
+          const el = event.target
+          if (!el.matches?.('input, select, textarea')) return
+          const invalid = el.matches(':user-invalid')
+          el.setAttribute('aria-invalid', invalid ? 'true' : 'false')
+        }
+        const onInvalid = (event) => { event.target.setAttribute('aria-invalid', 'true') }
+        const onInput = (event) => {
+          const el = event.target
+          if (el.matches?.('input, select, textarea') && el.validity.valid) el.setAttribute('aria-invalid', 'false')
+        }
+        form.addEventListener('blur', sync, true)
+        form.addEventListener('change', sync, true)
+        form.addEventListener('invalid', onInvalid, true)
+        form.addEventListener('input', onInput, true)
+        return () => {
+          form.removeEventListener('blur', sync, true)
+          form.removeEventListener('change', sync, true)
+          form.removeEventListener('invalid', onInvalid, true)
+          form.removeEventListener('input', onInput, true)
+        }
+      }, [formRef])
+    }
+
+    function SpaceAppearanceFields({ t, icons, colors, name, setName, icon, setIcon, color, setColor, nameId, iconId, colorId }) {
+      const colorListId = useId()
+      const customValid = /^#[0-9a-fA-F]{6}$/.test(color)
+      return h(React.Fragment, null,
+        h('div', { className: 'hive-field' },
+          h('label', { className: 'hive-label', htmlFor: nameId }, t('spaceName')),
+          h('input', { id: nameId, name: 'spaceName', className: 'hive-input', value: name, onChange: e => setName(e.target.value), required: true, maxLength: 80, autoComplete: 'off' })),
+        h('fieldset', { className: 'hive-field', style: { border: 0, margin: 0, padding: 0 } },
+          h('legend', { className: 'hive-label', id: iconId, style: { padding: 0, marginBottom: 6 } }, t('spaceIcon')),
+          h('div', { className: 'hive-choice-row', role: 'radiogroup', 'aria-labelledby': iconId },
+            icons.map(key => h('button', {
+              key, type: 'button', role: 'radio', 'aria-checked': icon === key, 'aria-label': key,
+              className: 'hive-choice', onClick: () => setIcon(key),
+            }, h(Glyph, { name: key, size: 18 }))))),
+        h('div', { className: 'hive-field' },
+          h('span', { className: 'hive-label', id: colorId }, t('spaceColor')),
+          h('div', { className: 'hive-choice-row', role: 'radiogroup', 'aria-labelledby': colorId },
+            colors.map(value => h('button', {
+              key: value, type: 'button', role: 'radio', 'aria-checked': color.toLowerCase() === value.toLowerCase(),
+              'aria-label': value, className: 'hive-choice hive-color-choice', style: { '--hive-swatch': value },
+              onClick: () => setColor(value),
+            }))),
+          h('label', { className: 'hive-visually-hidden', htmlFor: colorListId }, t('customColor')),
+          h('input', { id: colorListId, name: 'spaceColor', className: 'hive-input', style: { maxWidth: 180 }, value: color, onChange: e => setColor(e.target.value), required: true, pattern: '^#[0-9a-fA-F]{6}$', placeholder: '#4176e6', autoComplete: 'off', spellCheck: false, 'aria-invalid': customValid ? 'false' : undefined })))
+    }
+
+    function CreateSpaceForm({ t, options, onSubmit, onCancel, busy }) {
+      const [name, setName] = useState('')
+      const [icon, setIcon] = useState(options.icons[0] ?? 'hive')
+      const [color, setColor] = useState(options.colors[0] ?? '#4176e6')
+      const [homeRepoMode, setHomeRepoMode] = useState(false)
+      const [error, setError] = useState(null)
+      const formRef = useRef(null)
+      const headingId = useId()
+      const nameId = useId()
+      const iconId = useId()
+      const colorId = useId()
+      const modeId = useId()
+      useUserInvalid(formRef)
+      const submit = async (event) => {
+        event.preventDefault()
+        if (!event.currentTarget.checkValidity()) { event.currentTarget.reportValidity(); return }
+        setError(null)
+        try { await onSubmit({ name: name.trim(), homeRepoMode, icon, color }) } catch (err) { setError(err.message) }
+      }
+      return h('section', { className: 'hive-card', 'aria-labelledby': headingId },
+        h('div', { className: 'hive-card-head' },
+          h('h2', { className: 'hive-card-title', id: headingId }, t('createTitle')),
+          h('button', { type: 'button', className: 'hive-btn', onClick: onCancel }, t('cancel'))),
+        h('form', { ref: formRef, className: 'hive-form', onSubmit: submit, 'aria-labelledby': headingId, noValidate: false },
+          h(SpaceAppearanceFields, { t, icons: options.icons, colors: options.colors, name, setName, icon, setIcon, color, setColor, nameId, iconId, colorId }),
+          h('div', { className: 'hive-field' },
+            h('div', { className: 'hive-check-row' }, h('input', { id: modeId, name: 'homeRepoMode', type: 'checkbox', checked: homeRepoMode, onChange: e => setHomeRepoMode(e.target.checked) }), h('label', { className: 'hive-label', htmlFor: modeId }, t('enableHome')))),
+          error ? h('p', { className: 'hive-error', role: 'alert' }, error) : null,
+          h('div', null, h('button', { type: 'submit', className: 'hive-btn hive-btn-primary', disabled: busy }, busy ? t('saving') : t('createSubmit')))))
+    }
+
+    function SpaceInfoForm({ t, space, options, onSave, busy }) {
+      const [name, setName] = useState(space.name)
+      const [icon, setIcon] = useState(space.icon ?? 'hive')
+      const [color, setColor] = useState(space.color ?? '#4176e6')
+      const [error, setError] = useState(null)
+      const formRef = useRef(null)
+      const headingId = useId()
+      const nameId = useId()
+      const iconId = useId()
+      const colorId = useId()
+      useUserInvalid(formRef)
+      const submit = async (event) => {
+        event.preventDefault()
+        if (!event.currentTarget.checkValidity()) { event.currentTarget.reportValidity(); return }
+        setError(null)
+        try { await onSave({ spaceId: space.id, name: name.trim(), icon, color }) } catch (err) { setError(err.message) }
+      }
+      return h('section', { className: 'hive-card', 'aria-labelledby': headingId },
+        h('h2', { className: 'hive-card-title', id: headingId }, t('spaceInfo')),
+        h('form', { ref: formRef, className: 'hive-form', onSubmit: submit, 'aria-labelledby': headingId },
+          h(SpaceAppearanceFields, { t, icons: options.icons, colors: options.colors, name, setName, icon, setIcon, color, setColor, nameId, iconId, colorId }),
+          error ? h('p', { className: 'hive-error', role: 'alert' }, error) : null,
+          h('div', null, h('button', { type: 'submit', className: 'hive-btn hive-btn-primary', disabled: busy }, busy ? t('saving') : t('saveSpace')))))
+    }
+
+    function BranchSelect({ t, branches, value, onChange, id, required = true }) {
+      const listId = useId()
+      return h(React.Fragment, null,
+        h('input', { id, name: 'devBranch', className: 'hive-input', list: branches.length ? listId : undefined, value, onChange: e => onChange(e.target.value), required, maxLength: 200, placeholder: t('branchPlaceholder'), autoComplete: 'off', autoCapitalize: 'none', spellCheck: false }),
+        branches.length ? h('datalist', { id: listId }, branches.map(b => h('option', { key: b.ref, value: b.name }, `${b.name} (${b.source === 'local' ? 'local' : b.ref})`))) : null)
+    }
+
+    function BindWorkspaceForm({ t, space, workspaces, mode, onBound, onCancel, callRemote }) {
+      const [workspaceId, setWorkspaceId] = useState('')
+      const [displayName, setDisplayName] = useState('')
+      const [devBranch, setDevBranch] = useState('')
+      const [inspection, setInspection] = useState(null)
+      const [inspecting, setInspecting] = useState(false)
+      const [busy, setBusy] = useState(false)
+      const [error, setError] = useState(null)
+      const formRef = useRef(null)
+      const headingId = useId()
+      const wsId = useId()
+      const dnId = useId()
+      const brId = useId()
+      const brHintId = useId()
+      useUserInvalid(formRef)
+      const candidates = workspaces.filter(ws => !ws.binding || (mode === 'coordination' && space.repo && ws.binding.spaceId === space.id && ws.binding.role === 'single'))
+      const isPromote = Boolean(mode === 'coordination' && space.repo && workspaceId === space.repo.workspaceId)
+      const pick = async (event) => {
+        const id = event.target.value
+        setWorkspaceId(id)
+        setInspection(null)
+        setDevBranch('')
+        setDisplayName('')
+        setError(null)
+        if (!id) return
+        const ws = workspaces.find(item => item.id === id)
+        if (ws && !ws.binding) setDisplayName(ws.title)
+        setInspecting(true)
+        try {
+          const facts = await callRemote('inspectWorkspace', { workspaceId: id })
+          setInspection(facts)
+          if (ws?.binding?.displayName) setDisplayName(ws.binding.displayName)
+          else if (facts.repoName) setDisplayName(facts.repoName)
+          const names = facts.branches.map(b => b.name)
+          const preferred = facts.currentBranch && names.includes(facts.currentBranch) ? facts.currentBranch : names.includes('dev') ? 'dev' : names.find(n => n.endsWith('/dev')) ?? names[0] ?? ''
+          setDevBranch(preferred)
+        } catch (err) { setError(err.message) } finally { setInspecting(false) }
+      }
+      const submit = async (event) => {
+        event.preventDefault()
+        if (!event.currentTarget.checkValidity()) { event.currentTarget.reportValidity(); return }
+        setBusy(true)
+        setError(null)
+        try {
+          if (mode === 'coordination') await onBound('enableHomeRepo', { spaceId: space.id, workspaceId, devBranch })
+          else await onBound('bindWorkspace', { spaceId: space.id, workspaceId, devBranch, displayName: displayName.trim() })
+        } catch (err) { setError(err.message); setBusy(false) }
+      }
+      return h('section', { className: 'hive-card', 'aria-labelledby': headingId },
+        h('div', { className: 'hive-card-head' },
+          h('div', null,
+            h('h2', { className: 'hive-card-title', id: headingId }, mode === 'coordination' ? t('coordination') : space.homeRepoMode ? t('addRepo') : t('bindWorkspace')),
+            mode === 'coordination' ? h('p', { className: 'hive-card-desc' }, t('coordinationHint')) : null),
+          onCancel ? h('button', { type: 'button', className: 'hive-btn', onClick: onCancel }, t('cancel')) : null),
+        candidates.length === 0 ? h('p', { className: 'hive-empty' }, t('noWorkspace')) : h('form', { ref: formRef, className: 'hive-form', onSubmit: submit, 'aria-labelledby': headingId },
+          h('div', { className: 'hive-field' },
+            h('label', { className: 'hive-label', htmlFor: wsId }, t('workspace')),
+            h('select', { id: wsId, name: 'workspaceId', className: 'hive-select', value: workspaceId, onChange: pick, required: true },
+              h('option', { value: '' }, t('chooseWorkspace')),
+              candidates.map(ws => h('option', { key: ws.id, value: ws.id }, ws.binding ? `${ws.title} — ${t('boundTo')}「${ws.binding.spaceName}」` : `${ws.title} (${ws.path})`)))),
+          workspaces.filter(ws => ws.binding && ws.binding.spaceId !== space.id).length > 0 ? h('p', { className: 'hive-hint' },
+            workspaces.filter(ws => ws.binding && ws.binding.spaceId !== space.id).map(ws => `${ws.title}：${t('boundTo')}「${ws.binding.spaceName}」`).join('；')) : null,
+          inspecting ? h('p', { className: 'hive-hint', role: 'status' }, t('loadingBranches')) : null,
+          inspection ? h('div', { className: 'hive-facts' },
+            h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, t('remote')), h('span', { className: 'hive-fact-v hive-mono' }, inspection.remote ? `${inspection.remote.owner ?? ''}/${inspection.remote.repo ?? ''} · ${inspection.remote.url}` : t('noRemote'))),
+            h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, t('account')), h('div', null, h(AccountBadge, { account: inspection.account, t }))),
+            h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, t('currentBranch')), h('span', { className: 'hive-fact-v hive-mono' }, inspection.currentBranch ?? '—'))) : null,
+          mode !== 'coordination' ? h('div', { className: 'hive-field' },
+            h('label', { className: 'hive-label', htmlFor: dnId }, t('displayName')),
+            h('input', { id: dnId, name: 'displayName', className: 'hive-input', value: displayName, onChange: e => setDisplayName(e.target.value), required: true, maxLength: 80, autoComplete: 'off' })) : null,
+          !isPromote ? h('div', { className: 'hive-field' },
+            h('label', { className: 'hive-label', htmlFor: brId }, t('devBranch')),
+            h(BranchSelect, { t, id: brId, branches: inspection?.branches ?? [], value: devBranch, onChange: setDevBranch }),
+            h('span', { className: 'hive-hint', id: brHintId }, t('branchHint'))) : null,
+          error ? h('p', { className: 'hive-error', role: 'alert' }, error) : null,
+          h('div', null, h('button', { type: 'submit', className: 'hive-btn hive-btn-primary', disabled: busy || inspecting || !workspaceId }, busy ? t('saving') : mode === 'coordination' ? t('coordination') : t('bindWorkspace')))))
+    }
+
+    function RepoCard({ t, space, repo, callRemote, onSave, busy, openSession, startConsult }) {
+      const role = repoRole(space, repo)
+      const [editing, setEditing] = useState(false)
+      const [displayName, setDisplayName] = useState(repo.displayName ?? repo.repoName)
+      const [devBranch, setDevBranch] = useState(repo.devBranch?.name ?? '')
+      const [branches, setBranches] = useState([])
+      const [loadingBranches, setLoadingBranches] = useState(false)
+      const [error, setError] = useState(null)
+      const headingId = useId()
+      const dnId = useId()
+      const brId = useId()
+      const openEditor = async () => {
+        setEditing(true)
+        setError(null)
+        if (branches.length === 0 && !loadingBranches) {
+          setLoadingBranches(true)
+          try { const facts = await callRemote('branches', { workspaceId: repo.workspaceId }); setBranches(facts.branches) }
+          catch (err) { setError(err.message) }
+          finally { setLoadingBranches(false) }
+        }
+      }
+      const submit = async (event) => {
+        event.preventDefault()
+        if (!event.currentTarget.checkValidity()) { event.currentTarget.reportValidity(); return }
+        setError(null)
+        try { await onSave({ spaceId: space.id, workspaceId: repo.workspaceId, displayName: displayName.trim(), devBranch: devBranch.trim() }); setEditing(false) }
+        catch (err) { setError(err.message) }
+      }
+      const roleLabel = role === 'coord' ? t('roleCoord') : role === 'business' ? t('roleBusiness') : t('roleSingle')
+      return h('section', { className: 'hive-card', 'aria-labelledby': headingId, 'data-hive-repo': repo.workspaceId },
+        h('div', { className: 'hive-card-head' },
+          h('div', { className: 'hive-repo-head' },
+            h('h3', { className: 'hive-repo-name', id: headingId }, repo.displayName ?? repo.repoName),
+            h('span', { className: 'hive-badge ' + (role === 'coord' ? 'hive-badge-info' : 'hive-badge-muted') }, roleLabel),
+            h(AccountBadge, { account: repo.account, t })),
+          !editing ? h('button', { type: 'button', className: 'hive-btn', onClick: openEditor }, t('editRepo')) : null),
+        h('div', { className: 'hive-facts' },
+          h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, t('remote')), h('span', { className: 'hive-fact-v hive-mono' }, repo.remote ? `${repo.remote.owner ?? ''}/${repo.remote.repo ?? ''} · ${repo.remote.url}` : t('noRemote'))),
+          h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, t('devBranch')), h('span', { className: 'hive-fact-v hive-mono' }, repo.devBranch ? `${repo.devBranch.name} (${repo.devBranch.source === 'remote' ? 'remote' : 'local'})` : '—')),
+          h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, t('workspace')), h('span', { className: 'hive-fact-v' }, repo.workspaceTitle)),
+          h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, t('workspacePath')), h('span', { className: 'hive-fact-v hive-mono' }, repo.workspacePath))),
+        h('div', { className: 'hive-owner-box' },
+          h('div', { style: { display: 'flex', flexDirection: 'column', gap: 3, minWidth: 0 } },
+            h('span', { className: 'hive-fact-k' }, t('owner')),
+            h('span', { className: 'hive-fact-v' }, repo.owner.displayName, ' ', h('span', { className: 'hive-mono', style: { color: 'var(--dsw-alias-label-tertiary)' } }, repo.owner.id))),
+          h('div', { className: 'hive-owner-actions' },
+            h('button', {
+              type: 'button',
+              className: 'hive-btn hive-btn-primary',
+              onClick: () => repo.owner.sessionId
+                ? openSession?.(repo.owner.sessionId)
+                : startConsult?.(repo.workspaceId, repo.displayName ?? repo.repoName),
+            }, t('consult')),
+            h('span', { className: 'hive-hint' }, repo.owner.sessionId ? t('consultOpensSession') : t('consultDraftHint')))),
+        editing ? h('form', { className: 'hive-form', onSubmit: submit, 'aria-labelledby': headingId },
+          h('div', { className: 'hive-grid-2' },
+            h('div', { className: 'hive-field' },
+              h('label', { className: 'hive-label', htmlFor: dnId }, t('displayName')),
+              h('input', { id: dnId, name: 'displayName', className: 'hive-input', value: displayName, onChange: e => setDisplayName(e.target.value), required: true, maxLength: 80, autoComplete: 'off' })),
+            h('div', { className: 'hive-field' },
+              h('label', { className: 'hive-label', htmlFor: brId }, t('devBranch')),
+              h(BranchSelect, { t, id: brId, branches, value: devBranch, onChange: setDevBranch }),
+              loadingBranches ? h('span', { className: 'hive-hint', role: 'status' }, t('loadingBranches')) : null)),
+          h('p', { className: 'hive-hint' }, t('branchHint')),
+          error ? h('p', { className: 'hive-error', role: 'alert' }, error) : null,
+          h('div', { className: 'hive-actions' },
+            h('button', { type: 'submit', className: 'hive-btn hive-btn-primary', disabled: busy }, busy ? t('saving') : t('saveRepo')),
+            h('button', { type: 'button', className: 'hive-btn', onClick: () => { setEditing(false); setDisplayName(repo.displayName ?? repo.repoName); setDevBranch(repo.devBranch?.name ?? ''); setError(null) } }, t('cancel')))) : error ? h('p', { className: 'hive-error', role: 'alert' }, error) : null)
+    }
+
+    function SpaceDetail({ t, space, snapshot, callRemote, refresh, notify, openSession, startConsult }) {
+      const [busy, setBusy] = useState(false)
+      const [adding, setAdding] = useState(false)
+      const [notice, setNotice] = useState(null)
+      const repos = repoListOf(space)
+      const run = async (method, args, message) => {
+        setBusy(true)
+        try {
+          const value = await callRemote(method, args)
+          await refresh()
+          setNotice(message)
+          return value
+        } finally { setBusy(false) }
+      }
+      return h('div', { className: 'hive-detail' },
+        notice ? h('p', { className: 'hive-notice', role: 'status' }, notice) : null,
+        h(SpaceInfoForm, { key: space.id, t, space, options: snapshot.options, busy, onSave: args => run('updateSpace', args, t('savedSpace')) }),
+        space.homeRepoMode && !space.homeRepo
+          ? h(BindWorkspaceForm, { key: space.id + ':coord', t, space, workspaces: snapshot.workspaces, mode: 'coordination', callRemote, onBound: (m, a) => run(m, a, t('savedSpace')) })
+          : null,
+        !space.homeRepoMode && !space.repo
+          ? h(BindWorkspaceForm, { key: space.id + ':single', t, space, workspaces: snapshot.workspaces, mode: 'single', callRemote, onBound: (m, a) => run(m, a, t('savedRepo')) })
+          : null,
+        !space.homeRepoMode && space.repo
+          ? h('section', { className: 'hive-card' },
+              h('div', { className: 'hive-card-head' },
+                h('div', null, h('h2', { className: 'hive-card-title' }, t('enableHome')), h('p', { className: 'hive-card-desc' }, t('coordinationHint'))),
+                h('button', { type: 'button', className: 'hive-btn', disabled: busy, onClick: () => run('enableHomeRepo', { spaceId: space.id }, t('savedSpace')) }, t('promoteHome')))) : null,
+        h('div', { className: 'hive-card-head' },
+          h('div', null,
+            h('h2', { className: 'hive-card-title' }, `${t('repositories')} (${repos.length})`),
+            space.homeRepoMode ? h('p', { className: 'hive-card-desc' }, `${t('roleCoord')} ${space.homeRepo ? 1 : 0} · ${t('roleBusiness')} ${space.businessRepos.length}`) : null),
+          space.homeRepoMode && space.homeRepo && !adding ? h('button', { type: 'button', className: 'hive-btn hive-btn-primary', onClick: () => setAdding(true) }, t('addRepo')) : null),
+        repos.length === 0 ? h('div', { className: 'hive-panel hive-empty' }, t('unbound')) : repos.map(repo => h(RepoCard, {
+          key: repo.workspaceId, t, space, repo, busy, callRemote, openSession, startConsult,
+          onSave: args => run('updateRepository', args, t('savedRepo')),
+        })),
+        adding ? h(BindWorkspaceForm, { t, space, workspaces: snapshot.workspaces, mode: 'business', callRemote, onBound: async (m, a) => { await run(m, a, t('savedRepo')); setAdding(false) }, onCancel: () => setAdding(false) }) : null)
+    }
+
+    function SpacesPage({ t, callRemote, openSession, startConsult }) {
+      const [snapshot, setSnapshot] = useState(null)
+      const [selectedId, setSelectedId] = useState(null)
+      const [creating, setCreating] = useState(false)
+      const [busy, setBusy] = useState(false)
+      const [error, setError] = useState(null)
+      const [notice, setNotice] = useState(null)
+      const refresh = useCallback(async () => {
+        const next = await callRemote('snapshot', {})
+        setSnapshot(next)
+        setSelectedId(prev => (prev && next.spaces.some(s => s.id === prev)) ? prev : (next.spaces[0]?.id ?? null))
+      }, [callRemote])
+      useEffect(() => {
+        let cancelled = false
+        callRemote('snapshot', {}).then(next => {
+          if (cancelled) return
+          setSnapshot(next)
+          setSelectedId(prev => (prev && next.spaces.some(s => s.id === prev)) ? prev : (next.spaces[0]?.id ?? null))
+        }, err => { if (!cancelled) setError(err.message) })
+        return () => { cancelled = true }
+      }, [callRemote])
+      const selected = snapshot?.spaces.find(s => s.id === selectedId)
+      return h('div', { className: 'hive-shell' },
+          h('header', { className: 'hive-header' },
+            h('div', null, h('h1', { className: 'hive-title' }, t('title')), h('p', { className: 'hive-subtitle' }, t('subtitle'))),
+            h('button', { type: 'button', className: 'hive-btn hive-btn-primary', onClick: () => { setCreating(true); setNotice(null) } }, t('newSpace'))),
+          notice ? h('p', { className: 'hive-notice', role: 'status' }, notice) : null,
+          error ? h('div', { className: 'hive-card' }, h('p', { className: 'hive-error', role: 'alert' }, `${t('loadFailed')}：${error}`), h('div', null, h('button', { type: 'button', className: 'hive-btn', onClick: () => { setError(null); refresh().catch(e => setError(e.message)) } }, t('retry')))) : null,
+          !snapshot && !error ? h('div', { className: 'hive-panel hive-empty', role: 'status' }, '…') : null,
+          snapshot ? h('div', { className: 'hive-layout' },
+            h('nav', { className: 'hive-panel hive-list-panel', 'aria-label': t('title') },
+              snapshot.spaces.length === 0 ? h('p', { className: 'hive-empty' }, t('emptySpaces')) : snapshot.spaces.map(space => {
+                const count = repoListOf(space).length
+                return h('button', { key: space.id, type: 'button', className: 'hive-space-item', 'aria-current': space.id === selectedId ? 'true' : undefined, onClick: () => { setSelectedId(space.id); setCreating(false); setNotice(null) } },
+                  h('span', { className: 'hive-swatch', style: { background: space.color ?? '#4176e6' } }, h(Glyph, { name: space.icon ?? 'hive', size: 18 })),
+                  h('span', { className: 'hive-space-item-text' },
+                    h('span', { className: 'hive-space-item-name' }, space.name),
+                    h('span', { className: 'hive-space-item-meta' }, `${space.homeRepoMode ? t('modeHome') : t('modeSingle')} · ${count} ${t('repoBoundCount')}`)))
+              })),
+            creating ? h(CreateSpaceForm, {
+              t, options: snapshot.options, busy,
+              onCancel: () => setCreating(false),
+              onSubmit: async args => {
+                setBusy(true)
+                try {
+                  const { space } = await callRemote('createSpace', args)
+                  await refresh()
+                  setSelectedId(space.id)
+                  setCreating(false)
+                  setNotice(t('created'))
+                } finally { setBusy(false) }
+              },
+            }) : selected ? h(SpaceDetail, { key: selected.id, t, space: selected, snapshot, callRemote, refresh, notify: setNotice, openSession, startConsult }) : h('div', { className: 'hive-panel hive-empty' }, t('emptyDetail'))
+            ) : null)
+    }
+
+    const STATUS_META = {
+      'taken-over': { label: 'stTakenOver', tone: 'warn' },
+      'pending': { label: 'stPending', tone: 'muted' },
+      'queued': { label: 'stQueued', tone: 'info' },
+      'running': { label: 'stRunning', tone: 'ok' },
+      'waiting-input': { label: 'stWaitingInput', tone: 'warn' },
+      'waiting-verification': { label: 'stWaitingVerification', tone: 'info' },
+      'settled': { label: 'stSettled', tone: 'ok' },
+      'blocked': { label: 'stBlocked', tone: 'danger' },
+      'closed': { label: 'stClosed', tone: 'muted' },
+    }
+    const TONE_CLASS = { ok: 'hive-badge-ok', warn: 'hive-badge-warn', info: 'hive-badge-info', muted: 'hive-badge-muted', danger: 'hive-badge-danger' }
+    const LATEST_LABEL = {
+      takeover: 'latestTakeover', 'start-requested': 'latestStartRequested', 'progress-query': 'latestProgressQuery',
+      // 席位预留不等于实际派发：卡片正文按回执状态区分，标签不自称已派发。
+      'seat-held': 'latestSeatHeld', 'seat-released': 'latestSeatReleased', 'issue-closed': 'latestIssueClosed',
+      'delivery-accepted': 'latestDeliveryAccepted', 'delivery-observed': 'latestDeliveryObserved',
+      'delivery-rejected': 'latestDeliveryRejected', 'delivery-unknown': 'latestDeliveryUnknown',
+      'auto-resend-blocked': 'latestAutoResendBlocked', 'release-duplicate': 'latestReleaseDuplicate',
+    }
+
+    function formatDuration(ms, t) {
+      if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0) return null
+      const totalMinutes = Math.floor(ms / 60000)
+      const hours = Math.floor(totalMinutes / 60)
+      const minutes = totalMinutes % 60
+      if (hours <= 0) return `${minutes}${t('durMin')}`
+      return `${hours}${t('durHour')}${minutes > 0 ? ` ${minutes}${t('durMin')}` : ''}`
+    }
+
+    function formatTime(iso) {
+      const time = Date.parse(iso)
+      if (!Number.isFinite(time)) return null
+      return new Date(time).toLocaleString()
+    }
+
+    function workTextOf(row, t) {
+      const work = row.currentWork ?? {}
+      switch (work.code) {
+        case 'taken-over': return t('workTakenOver')
+        case 'pending': return t('workPending')
+        case 'queued': return work.rank != null ? `${t('workQueued')}（${t('workQueuedRank')}${work.rank}）` : t('workQueued')
+        case 'held': return work.reason ? `${t('workHeld')}：${work.reason}` : t('workHeld')
+        case 'running': return work.branch ? `${t('workRunning')} · ${work.branch}` : t('workRunning')
+        case 'waiting-input': return t('workWaitingInput')
+        case 'waiting-verification': return t('workWaitingVerification')
+        case 'settled': return t('workSettled')
+        case 'blocked': return t('workBlocked')
+        case 'closed': return t('workClosed')
+        default: return t('unknown')
+      }
+    }
+
+    function statusBadgeOf(row, t) {
+      const meta = STATUS_META[row.status] ?? { label: 'stPending', tone: 'muted' }
+      return h('span', { className: `hive-badge ${TONE_CLASS[meta.tone]}` }, t(meta.label))
+    }
+
+    function supervisionLabelOf(info, t) {
+      const status = typeof info === 'string' ? info : info?.status
+      if (status === 'disabled') return t('supDisabled')
+      if (status === 'waiting') return t('supWaiting')
+      if (status === 'offline') return t('supOffline')
+      if (status === 'online') return info?.recovered ? t('supRecovered') : t('supOnline')
+      return t('supervisionUnavailable')
+    }
+    // T43b hand-off draft (Q8、70): a full issue reference appended to the space
+    // manager's unsent draft. Never a send, never a takeover, never a prompt
+    // without the complete repository key + number identity.
+    function withTimeout(promise, ms, message) {
+      let timer
+      const timeout = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(message)), ms) })
+      return Promise.race([Promise.resolve(promise).finally(() => clearTimeout(timer)), timeout])
+    }
+
+    function handoffPromptOf(row, t) {
+      return [
+        t('handoffPromptLead'),
+        `- ${t('handoffPromptItem')}：${row.repoKey}#${row.number}「${row.title}」`,
+        `- ${t('handoffPromptLink')}：${row.url}`,
+      ].join('\n')
+    }
+
+    function BoardMetrics({ t, metrics, supervision = null }) {
+      const occupancy = metrics.occupancy ?? {}
+      const members = metrics.activeMembers ?? {}
+      const queue = metrics.queue ?? {}
+      const queuedTotal = (queue.dispatchable ?? 0) + (queue.waitingAuthorization ?? 0) + (queue.held ?? 0)
+      const items = [
+        {
+          key: 'occupancy',
+          label: t('mOccupancy'),
+          value: typeof occupancy.occupied === 'number' ? occupancy.occupied : t('unknown'),
+          sub: occupancy.paused ? t('mOccupancyPaused') : occupancy.capacity != null ? `${occupancy.capacity} ${t('seatUnit')}` : t('occupancySeatsOnly'),
+        },
+        {
+          key: 'active',
+          label: t('mActive'),
+          value: members.active != null ? members.active : t('unknown'),
+          sub: `${t('membersOnly')}${members.total ?? 0}`,
+        },
+        {
+          key: 'queued',
+          label: t('mQueued'),
+          value: queuedTotal,
+          sub: `${t('qDispatchable')} ${queue.dispatchable ?? 0} · ${t('qUnauthorized')} ${queue.waitingAuthorization ?? 0} · ${t('qHeld')} ${queue.held ?? 0}`,
+        },
+        {
+          key: 'pending',
+          label: t('mPending'),
+          value: metrics.pending ?? 0,
+          sub: t('onlyActionable'),
+        },
+        {
+          key: 'done',
+          label: t('mDoneToday'),
+          value: metrics.completedToday ?? t('unknown'),
+          sub: null,
+        },
+        {
+          key: 'supervision',
+          label: t('mSupervision'),
+          value: supervisionLabelOf(supervision ?? metrics.supervision, t),
+          sub: null,
+        },
+      ]
+      return h('div', { className: 'hive-metrics' }, items.map(item => h('div', { key: item.key, className: 'hive-metric', ...(item.key === 'supervision' ? { 'data-supervision': (supervision?.status ?? metrics.supervision ?? 'unavailable') } : {}) },
+        h('span', { className: 'hive-metric-k' }, item.label),
+        h('span', { className: 'hive-metric-v' }, String(item.value)),
+        item.sub ? h('span', { className: 'hive-metric-s' }, item.sub) : null)))
+    }
+
+    // Board UI state survives native navigation (opening a session) and panel
+    // remounts inside this browser tab only: filters, the detail drawer's open
+    // sections, the selected issue and the list scroll position are restored so
+    // 定位原生会话后返回 keeps the exact board view. Nothing is written to any
+    // host store; sessionStorage is tab-scoped UI convenience.
+    const BOARD_UI_KEY = 'ghost-hive/board-ui/v1'
+    function readBoardUi() {
+      try { const raw = sessionStorage.getItem(BOARD_UI_KEY); return raw ? JSON.parse(raw) : null } catch { return null }
+    }
+    function writeBoardUi(patch) {
+      try { sessionStorage.setItem(BOARD_UI_KEY, JSON.stringify({ ...(readBoardUi() ?? {}), ...patch })) } catch { /* storage unavailable: keep state in memory only */ }
+    }
+
+    const ROLE_LABEL = { manager: 'roleManager', execution: 'roleExecution', 'native-child': 'nativeChild', parent: 'roleParent', child: 'roleChild' }
+    const QUEUE_PARTITION_LABEL = { dispatchable: 'queueDispatchable', waitingAuthorization: 'queueWaitingAuthorization', held: 'queueHeld' }
+
+    const SCOPE_META = {
+      ready: { label: 'scopeReady', tone: 'ok' },
+      'takeover-blocked': { label: 'scopeBlocked', tone: 'warn' },
+      evidence: { label: 'scopeEvidence', tone: 'muted' },
+      unresolved: { label: 'scopeGap', tone: 'danger' },
+      'not-selected': { label: 'scopeNotSelected', tone: 'muted' },
+    }
+
+    function detailRefOf(issueKey) {
+      const hash = String(issueKey ?? '').lastIndexOf('#')
+      if (hash <= 0) return null
+      return { repoKey: issueKey.slice(0, hash), number: Number(issueKey.slice(hash + 1)) }
+    }
+
+    function memberStatusBadge(entry, t) {
+      if (entry.status === 'running') return h('span', { className: 'hive-badge hive-badge-ok' }, t('statusRunning'))
+      if (entry.status === 'idle') return h('span', { className: 'hive-badge hive-badge-muted' }, t('statusIdle'))
+      return h('span', { className: 'hive-badge hive-badge-muted' }, t('statusUnknown'))
+    }
+
+    function TaskDetailDrawer({ t, callRemote, openSession, startConsult, issueKey, row, open, closedSections, onToggleSection, onClose, onOpenIssue, onChanged }) {
+      const dialogRef = useRef(null)
+      const [detail, setDetail] = useState(null)
+      const [error, setError] = useState(null)
+      const [flowFilter, setFlowFilter] = useState('')
+      const [priorityDraft, setPriorityDraft] = useState('')
+      const [priorityBusy, setPriorityBusy] = useState(false)
+      const [priorityMessage, setPriorityMessage] = useState(null)
+      const [refreshKey, setRefreshKey] = useState(0)
+      const lastTargetRef = useRef(null)
+      // Native <dialog>: showModal gives focus trapping, Escape-to-cancel, backdrop
+      // and automatic focus restore to the invoking row button; the 'close' event
+      // (Escape or programmatic close) syncs React state.
+      useEffect(() => {
+        const dialog = dialogRef.current
+        if (!dialog) return
+        if (open && !dialog.open) dialog.showModal()
+        else if (!open && dialog.open) dialog.close()
+      }, [open])
+      const handleDialogClose = () => { if (open) onClose() }
+      const handleDialogMouseDown = (event) => { if (event.target === event.currentTarget) onClose() }
+      // Refetch every time the drawer opens (or the issue changes): evidence such
+      // as native child sessions may have appeared since the last visit.
+      useEffect(() => {
+        const ref = detailRefOf(issueKey)
+        if (!ref || !open) return undefined
+        let cancelled = false
+        setDetail(null)
+        setError(null)
+        // Clear the priority feedback only when the target issue (or reopening) changes,
+        // not on the post-adjustment refresh, so the user keeps the confirmation.
+        const targetId = String(issueKey) + ':' + String(open)
+        if (lastTargetRef.current !== targetId) {
+          lastTargetRef.current = targetId
+          setPriorityMessage(null)
+        }
+        callRemote('taskDetail', { repoKey: ref.repoKey, number: ref.number }).then(
+          next => {
+            if (cancelled) return
+            setDetail(next)
+            setPriorityDraft(String(next?.queue?.manualPriority ?? 0))
+          },
+          err => { if (!cancelled) setError(err?.message ?? String(err)) },
+        )
+        return () => { cancelled = true }
+      }, [issueKey, open, callRemote, refreshKey])
+      const section = (id, title, body) => h('details', {
+        className: 'hive-sec',
+        open: !closedSections.has(id),
+        onToggle: event => onToggleSection(id, event.currentTarget.open),
+      }, h('summary', null, title), h('div', { className: 'hive-sec-body' }, body))
+      const consult = detail?.consult ?? null
+      const consultAction = consult && (consult.ownerSessionId || consult.workspaceId)
+        ? h('button', {
+            type: 'button', className: 'hive-btn',
+            onClick: () => (consult.ownerSessionId ? openSession?.(consult.ownerSessionId) : startConsult?.(consult.workspaceId, consult.displayName)),
+          }, t('consult'))
+        : null
+      const applyPriority = async () => {
+        const ref = detailRefOf(issueKey)
+        const value = Number(priorityDraft)
+        if (!ref || priorityDraft.trim() === '' || !Number.isFinite(value)) {
+          setPriorityMessage(t('priorityInvalid'))
+          return
+        }
+        setPriorityBusy(true)
+        setPriorityMessage(null)
+        try {
+          await callRemote('adjustTaskPriority', { repoKey: ref.repoKey, number: ref.number, priority: value })
+          setPriorityMessage(t('priorityApplied'))
+          setRefreshKey(previous => previous + 1)
+          onChanged?.()
+        } catch (err) {
+          setPriorityMessage(`${t('priorityFailed')}：${err?.message ?? String(err)}`)
+        } finally {
+          setPriorityBusy(false)
+        }
+      }
+      const queue = detail?.queue ?? null
+      const queuePartitionLabel = queue?.partition ? t(QUEUE_PARTITION_LABEL[queue.partition] ?? 'queueDispatchable') : null
+      const queueBody = !detail
+        ? null
+        : h(React.Fragment, null,
+            h('div', { className: 'hive-facts' },
+              h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, t('queuePriorityLabel')), h('span', { className: 'hive-fact-v' }, String(queue?.manualPriority ?? 0))),
+              h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, t('queueReadyLabel')), h('span', { className: 'hive-fact-v' }, queue?.ready ? t('queueReady') : t('queueNotReady'))),
+              queue?.rank != null
+                ? h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, t('queueRankLabel')), h('span', { className: 'hive-fact-v' }, `${queue.rank}（${queuePartitionLabel ?? '—'}）`))
+                : null,
+              queue?.reason?.text
+                ? h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, t('queueReasonLabel')), h('span', { className: 'hive-fact-v' }, queue.reason.text))
+                : null),
+            queue?.rank == null
+              ? h('p', { className: 'hive-hint', style: { margin: 0 } }, queue?.dispatchReason ? `${t('queueNotQueued')}：${queue.dispatchReason}` : t('queueNotQueuedHint'))
+              : null,
+            h('div', { className: 'hive-filter', style: { minWidth: 0, marginTop: 8, alignItems: 'center' } },
+              h('label', { className: 'hive-label', htmlFor: 'hive-priority-input' }, t('priorityInputLabel')),
+              h('input', { id: 'hive-priority-input', className: 'hive-input', style: { maxWidth: 160 }, type: 'number', step: 'any', value: priorityDraft, disabled: priorityBusy, onChange: event => setPriorityDraft(event.target.value) }),
+              h('button', { type: 'button', className: 'hive-btn', disabled: priorityBusy, onClick: applyPriority }, priorityBusy ? t('priorityApplying') : t('priorityApply'))),
+            priorityMessage ? h('p', { className: 'hive-hint', role: 'status', style: { margin: '4px 0 0' } }, priorityMessage) : null)
+      const requirementBody = !detail ? null : detail.requirement
+        ? h(React.Fragment, null,
+            h('span', { className: 'hive-cell-text', style: { whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' } }, detail.requirement.excerpt),
+            detail.requirement.truncated ? h('span', { className: 'hive-cell-muted' }, t('excerptTruncated')) : null)
+        : h('span', { className: 'hive-cell-muted' }, t('noExcerpt'))
+      const checklistBody = !detail ? null : !detail.checklist
+        ? h('span', { className: 'hive-cell-muted' }, t('checklistEmpty'))
+        : h(React.Fragment, null,
+            detail.checklist.items.map((item, index) => h('div', { key: index, className: 'hive-check-row' },
+              h('input', { type: 'checkbox', checked: item.checked, disabled: true, readOnly: true, 'aria-label': item.text }),
+              h('span', { className: 'hive-cell-text' }, item.text))),
+            detail.checklist.truncated ? h('span', { className: 'hive-cell-muted' }, t('checklistTruncated')) : null)
+      const planBody = !detail ? null : !detail.plan
+        ? h('span', { className: 'hive-cell-muted' }, t('planUnknown'))
+        : detail.plan.items.map((item, index) => {
+            const scopeKey = item.executableScope ?? (item.role === 'evidence' ? 'evidence' : 'not-selected')
+            const meta = SCOPE_META[scopeKey] ?? SCOPE_META.unresolved
+            return h('div', { key: item.key ?? index, className: 'hive-member-row' },
+              h('span', { className: `hive-badge ${TONE_CLASS[meta.tone]}` }, t(meta.label)),
+              h('span', { className: 'hive-cell-text' }, item.number != null ? `#${item.number} ` : '', item.title ?? item.key ?? ''),
+              item.reason ? h('span', { className: 'hive-cell-muted' }, item.reason) : null,
+              item.blockers.length > 0 ? h('span', { className: 'hive-cell-muted' }, item.blockers.join('；')) : null)
+          })
+      const KIND_META = { hold: { label: 'kindHold', tone: 'warn' }, gap: { label: 'kindGap', tone: 'danger' }, dependency: { label: 'kindDependency', tone: 'info' }, blocker: { label: 'kindBlocker', tone: 'muted' } }
+      const blockersBody = !detail ? null : !detail.blockers.hasEvidence
+        ? h('span', { className: 'hive-cell-muted' }, t('blockersUnknown'))
+        : detail.blockers.items.length === 0
+          ? h('span', { className: 'hive-cell-text' }, t('blockersNone'))
+          : detail.blockers.items.map((blocker, index) => {
+              const meta = KIND_META[blocker.kind] ?? KIND_META.blocker
+              return h('div', { key: index, className: 'hive-member-row' },
+                h('span', { className: `hive-badge ${TONE_CLASS[meta.tone]}` }, t(meta.label)),
+                h('span', { className: 'hive-cell-text' }, blocker.text))
+            })
+      const workspaceBody = !detail ? null : !detail.workspace
+        ? h('span', { className: 'hive-cell-muted' }, t('workspaceNotDispatched'))
+        : h('div', { className: 'hive-facts' },
+            h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, t('branchLabel')), h('span', { className: 'hive-fact-v hive-mono' }, detail.workspace.branch ?? '—')),
+            h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, t('worktreeLabel')), h('span', { className: 'hive-fact-v hive-mono' }, detail.workspace.worktreePath ?? '—')),
+            detail.workspace.baseCommit
+              ? h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, t('baseCommitLabel')), h('span', { className: 'hive-fact-v hive-mono' }, detail.workspace.baseCommit))
+              : null)
+      const deliveryBaseRows = !detail ? [] : [
+        ['prLabel', detail.delivery?.pr],
+        ['testsLabel', detail.delivery?.tests],
+        ['reviewLabel', detail.delivery?.review],
+      ].map(([label, value]) => h('div', { key: label, className: 'hive-member-row' },
+        h('span', { className: 'hive-cell-text' }, t(label)),
+        h('span', { className: 'hive-badge hive-badge-muted' }, value == null ? t('supervisionUnavailable') : String(value))))
+      const finalPrEvidence = detail?.deliveryEvidence?.finalPr ?? null
+      const mainDeliveryEvidence = detail?.deliveryEvidence?.mainDelivery ?? null
+      const deliveryEvidenceRows = !detail?.deliveryEvidence ? [] : [
+        ['integrationLabel', detail.deliveryEvidence.integration?.mergeCommit ?? null],
+        ['finalPrLabel', finalPrEvidence?.number ? '#' + finalPrEvidence.number + ' · ' + finalPrEvidence.status + ' · ' + String(finalPrEvidence.headCommit ?? '').slice(0, 12) : null],
+        ['mainDeliveryLabel', mainDeliveryEvidence ? mainDeliveryEvidence.status + ' · ' + String(mainDeliveryEvidence.headAfter ?? mainDeliveryEvidence.approvedCandidateCommit ?? '').slice(0, 12) : null],
+      ]
+        .filter(([, value]) => value != null)
+        .map(([label, value]) => h('div', { key: label, className: 'hive-member-row' },
+          h('span', { className: 'hive-cell-text' }, t(label)),
+          h('span', { className: 'hive-badge hive-badge-info' }, String(value))))
+      const deliveryHintText = detail?.delivery?.review ? t('deliveryHintConnected') : t('deliveryHint')
+      const deliveryBody = !detail ? null : h(React.Fragment, null,
+        deliveryBaseRows,
+        deliveryEvidenceRows,
+        h('p', { className: 'hive-hint', style: { margin: 0 } }, deliveryHintText))
+      const collab = detail?.collaborators ?? null
+      const collabBody = !detail ? null : h(React.Fragment, null,
+        collab && !collab.live ? h('p', { className: 'hive-hint', style: { margin: 0 } }, t('livenessHint')) : null,
+        !collab || collab.entries.length === 0
+          ? h('span', { className: 'hive-cell-muted' }, '—')
+          : collab.entries.map(entry => h('div', { key: entry.sessionId, className: 'hive-member-row' },
+              ...(entry.roles ?? [entry.role]).map(role => h('span', { key: role, className: `hive-badge ${role === 'execution' || role === 'native-child' ? 'hive-badge-ok' : 'hive-badge-info'}` }, t(ROLE_LABEL[role] ?? 'roleExecution'))),
+              entry.current === true ? h('span', { className: 'hive-badge hive-badge-warn' }, t('currentBadge')) : null,
+              h('span', { className: 'hive-cell-sub' }, entry.sessionId.slice(0, 8)),
+              entry.issueKey ? h('span', { className: 'hive-cell-sub' }, entry.issueKey) : null,
+              memberStatusBadge(entry, t),
+              entry.model ? h('span', { className: 'hive-mono' }, entry.model) : null,
+              entry.openedAt ? h('span', { className: 'hive-flow-time' }, formatTime(entry.openedAt) ?? entry.openedAt) : null,
+              h('button', {
+                type: 'button', className: 'hive-btn',
+                'aria-label': `${t('openSessionLabel')} ${entry.sessionId}`,
+                onClick: () => openSession?.(entry.sessionId),
+              }, t('openSessionLabel')))))
+      const relationRow = relation => h('div', { key: relation.key, className: 'hive-member-row' },
+        h('span', { className: 'hive-cell-text' }, `#${relation.number} ${relation.title ?? ''}`),
+        h('span', { className: 'hive-cell-sub' }, relation.key),
+        h('button', { type: 'button', className: 'hive-btn', onClick: () => onOpenIssue(relation.key) }, t('relationOpen')))
+      const relationsBody = !detail ? null : h(React.Fragment, null,
+        detail.parent
+          ? h('div', { className: 'hive-member-row' },
+              h('span', { className: 'hive-badge hive-badge-info' }, t('parentLabel')),
+              h('span', { className: 'hive-cell-text' }, `#${detail.parent.number} ${detail.parent.title ?? ''}`),
+              h('span', { className: 'hive-cell-sub' }, detail.parent.key),
+              h('button', { type: 'button', className: 'hive-btn', onClick: () => onOpenIssue(detail.parent.key) }, t('relationOpen')))
+          : h('span', { className: 'hive-cell-muted' }, t('parentNone')),
+        detail.children.length === 0 ? h('span', { className: 'hive-cell-muted' }, t('childrenNone')) : detail.children.map(relationRow))
+      const flowEntries = detail ? [...detail.flow].reverse().filter(entry => !flowFilter || entry.type === flowFilter) : []
+      const flowBody = !detail ? null : h(React.Fragment, null,
+        h('div', { className: 'hive-filter', style: { minWidth: 0 } },
+          h('label', { className: 'hive-label', htmlFor: 'hive-flow-filter' }, t('flowFilter')),
+          h('select', { id: 'hive-flow-filter', className: 'hive-select', value: flowFilter, onChange: event => setFlowFilter(event.target.value) },
+            h('option', { value: '' }, t('filterAll')),
+            [...new Set(detail.flow.map(entry => entry.type))].map(type => h('option', { key: type, value: type }, t(LATEST_LABEL[type] ?? 'latestUnknown'))))),
+        flowEntries.length === 0
+          ? h('span', { className: 'hive-cell-muted' }, '—')
+          : flowEntries.map((entry, index) => h('div', { key: entry.id ?? `${entry.at}:${index}`, className: 'hive-flow-row', 'data-hive-flow': entry.id ?? null },
+              h('span', { className: 'hive-badge hive-badge-info' }, t(LATEST_LABEL[entry.type] ?? 'latestUnknown')),
+              h('span', { className: 'hive-flow-time' }, formatTime(entry.at) ?? entry.at),
+              entry.sessionId ? h('span', { className: 'hive-cell-sub' }, entry.sessionId.slice(0, 8)) : null,
+              entry.recheck
+                ? h('span', { className: 'hive-cell-muted' },
+                    `${t('flowRecheck')} · ${entry.recheck.checked ?? '?'} / ${entry.recheck.ready ?? '?'} / ${entry.recheck.waiting ?? '?'} / ${entry.recheck.unknown ?? '?'}`)
+                : null)))
+      return h('dialog', {
+        ref: dialogRef,
+        className: 'hive-drawer-dialog',
+        'aria-label': t('detailTitle'),
+        onClose: handleDialogClose,
+        onMouseDown: handleDialogMouseDown,
+      },
+        h('div', { className: 'hive-drawer' },
+          h('div', { className: 'hive-drawer-head' },
+            h('div', { className: 'hive-drawer-title-row' },
+              h('div', { style: { display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 } },
+                h('h2', { className: 'hive-drawer-title' }, detail ? `#${detail.number} ${detail.title}` : row ? `#${row.number} ${row.title}` : '…'),
+                h('span', { className: 'hive-cell-sub' }, issueKey),
+                detail ? h('span', { className: 'hive-cell-sub' }, `${t('labelsLabel')}：${detail.labels.length > 0 ? detail.labels.join(', ') : t('noLabels')}`) : null),
+              h('button', { type: 'button', className: 'hive-btn', onClick: onClose }, t('closeDetail'))),
+            row ? h('div', { className: 'hive-drawer-actions' }, statusBadgeOf(row, t)) : null,
+            error ? h('p', { className: 'hive-error', role: 'alert' }, `${t('detailLoadFailed')}：${error}`) : null,
+            h('div', { className: 'hive-drawer-actions' },
+              detail?.url ? h('a', { className: 'hive-btn hive-btn-primary', href: detail.url, target: '_blank', rel: 'noreferrer' }, t('openIssue')) : null,
+              consultAction),
+            consult && consultAction ? h('span', { className: 'hive-hint' }, consult.ownerSessionId ? t('consultOpensSession') : t('consultDraftHint')) : null),
+          h('div', { className: 'hive-drawer-body' },
+            !detail && !error ? h('div', { className: 'hive-panel hive-empty', role: 'status' }, '…') : null,
+            detail ? section('requirement', t('secRequirement'), requirementBody) : null,
+            detail ? section('checklist', t('secChecklist'), checklistBody) : null,
+            detail ? section('queue', t('secQueue'), queueBody) : null,
+            detail ? section('plan', t('secPlan'), planBody) : null,
+            detail ? section('blockers', t('secBlockers'), blockersBody) : null,
+            detail ? section('workspace', t('secWorkspace'), workspaceBody) : null,
+            detail ? section('delivery', t('secDelivery'), deliveryBody) : null,
+            detail ? section('collaborators', t('secCollaborators'), collabBody) : null,
+            detail ? section('relations', t('secRelations'), relationsBody) : null,
+            detail ? section('flow', t('secFlow'), flowBody) : null)))
+    }
+
+    function BoardPage({ t, callRemote, openSession, startConsult, discuss, handoffUnclaimed }) {
+      const persistedUi = useMemo(readBoardUi, [])
+      const [board, setBoard] = useState(null)
+      const [error, setError] = useState(null)
+      const [loading, setLoading] = useState(false)
+      const [filterSpace, setFilterSpace] = useState(persistedUi?.filterSpace ?? '')
+      const [filterIteration, setFilterIteration] = useState(persistedUi?.filterIteration ?? '')
+      const [filterRepo, setFilterRepo] = useState(persistedUi?.filterRepo ?? '')
+      const [filterStatus, setFilterStatus] = useState(persistedUi?.filterStatus ?? '')
+      const [actionableOnly, setActionableOnly] = useState(persistedUi?.actionableOnly === true)
+      const [drawerKey, setDrawerKey] = useState(persistedUi?.drawer?.key ?? null)
+      const [drawerOpen, setDrawerOpen] = useState(persistedUi?.drawer?.open === true)
+      const [closedSections, setClosedSections] = useState(() => new Set(Array.isArray(persistedUi?.closedSections) ? persistedUi.closedSections : []))
+      const scrollRestoredRef = useRef(false)
+      const [notice, setNotice] = useState(null)
+      const [unclaimedSpace, setUnclaimedSpace] = useState('')
+      const [unclaimedRef, setUnclaimedRef] = useState('')
+      const [unclaimedBusy, setUnclaimedBusy] = useState(false)
+      // T43c per-row native stop/continue: one action in flight at a time, the
+      // matching button is disabled while busy, and a duplicate click can
+      // never send twice (the server re-checks the native queue and log).
+      const [busyAction, setBusyAction] = useState(null)
+      const [actionNotice, setActionNotice] = useState(null)
+      const [actionError, setActionError] = useState(null)
+      const load = useCallback(async () => {
+        setLoading(true)
+        try { setBoard(await callRemote('board', {})); setError(null) }
+        catch (err) { setError(err.message) }
+        finally { setLoading(false) }
+      }, [callRemote])
+      const runAction = useCallback(async (method, row, noticeKey) => {
+        if (busyAction !== null) return
+        const busyKey = method + ':' + row.key
+        setBusyAction(busyKey)
+        setActionError(null)
+        try {
+          const result = await callRemote(method, { repoKey: row.repoKey, number: row.number })
+          // Honest feedback: a refused / unverifiable / rejected action shows the
+          // server's exact reason; a recorded stop whose real quiescence is
+          // still pending says so; only a real effect claims the done-notice.
+          if (result?.continued === false || result?.stopped === false) {
+            setActionNotice(t('actionNotDone') + (result?.reason ? '：' + result.reason : ''))
+          } else if (result?.stopped === true && result?.quiescence && result.quiescence !== 'settled') {
+            setActionNotice(t(noticeKey) + t('actionStopQuiescencePending') + (result?.quiescenceNote ? '（' + result.quiescenceNote + '）' : ''))
+          } else {
+            setActionNotice(t(result?.duplicate === true ? 'actionDuplicate' : noticeKey))
+          }
+          await load()
+        } catch (err) {
+          setActionError(err.message)
+        } finally {
+          setBusyAction(current => (current === busyKey ? null : current))
+        }
+      }, [busyAction, callRemote, load, t])
+      useEffect(() => { let cancelled = false; callRemote('board', {}).then(next => { if (!cancelled) setBoard(next) }, err => { if (!cancelled) setError(err.message) }); return () => { cancelled = true } }, [callRemote])
+      // Persist the board view (tab-scoped) so returning from a native session
+      // restores the exact filters, drawer selection and section expansion.
+      useEffect(() => {
+        writeBoardUi({
+          filterSpace, filterIteration, filterRepo, filterStatus, actionableOnly,
+          drawer: { key: drawerKey, open: drawerOpen },
+          closedSections: [...closedSections],
+        })
+      }, [filterSpace, filterIteration, filterRepo, filterStatus, actionableOnly, drawerKey, drawerOpen, closedSections])
+      const toggleSection = useCallback((id, open) => {
+        setClosedSections(previous => {
+          const next = new Set(previous)
+          if (open) next.delete(id)
+          else next.add(id)
+          return next
+        })
+      }, [])
+      // Track the page scroller and keep its position across panel remounts.
+      useEffect(() => {
+        if (typeof document === 'undefined') return undefined
+        const page = document.querySelector('.hive-page')
+        if (!page) return undefined
+        const save = () => writeBoardUi({ scrollTop: page.scrollTop })
+        page.addEventListener('scroll', save, { passive: true })
+        return () => page.removeEventListener('scroll', save)
+      }, [])
+      useEffect(() => {
+        if (!board || scrollRestoredRef.current) return
+        scrollRestoredRef.current = true
+        const page = document.querySelector('.hive-page')
+        const target = Number(readBoardUi()?.scrollTop ?? 0)
+        if (page && Number.isFinite(target) && target > 0) page.scrollTop = target
+      }, [board])
+      const rows = useMemo(() => {
+        const list = board?.rows ?? []
+        return list.filter(row => {
+          if (filterSpace && row.spaceId !== filterSpace) return false
+          if (filterIteration === 'unassigned' && row.iteration !== null) return false
+          if (filterIteration && filterIteration !== 'unassigned' && row.iteration !== filterIteration) return false
+          if (filterRepo && row.repoKey !== filterRepo) return false
+          if (filterStatus && row.status !== filterStatus) return false
+          if (actionableOnly && !row.actionable) return false
+          return true
+        })
+      }, [board, filterSpace, filterIteration, filterRepo, filterStatus, actionableOnly])
+      const onDiscuss = async (row) => {
+        setNotice(null)
+        const result = await discuss(row)
+        // Only failures/pending surface here: a successful hand-off jumps to the
+        // manager session, where the appended draft itself is the visible receipt.
+        if (result && (result.ok === false || result.pending === true)) setNotice({ text: result.message, tone: result.pending === true ? 'warn' : 'error' })
+      }
+      const onUnclaimed = async () => {
+        setNotice(null)
+        setUnclaimedBusy(true)
+        try {
+          const result = await handoffUnclaimed(unclaimedSpace, unclaimedRef)
+          if (result && (result.ok === false || result.pending === true)) setNotice({ text: result.message, tone: result.pending === true ? 'warn' : 'error' })
+        } finally { setUnclaimedBusy(false) }
+      }
+      const spaces = board?.spaces ?? []
+      const repoKeys = [...new Set((board?.rows ?? []).map(row => row.repoKey))]
+      const statuses = [...new Set((board?.rows ?? []).map(row => row.status))]
+      const groups = useMemo(() => {
+        const ordered = []
+        for (const row of rows) {
+          let space = ordered.find(item => item.spaceId === row.spaceId)
+          if (!space) { space = { spaceId: row.spaceId, spaceName: row.spaceName, iterations: [] }; ordered.push(space) }
+          const iterationKey = row.iteration ?? ''
+          let iteration = space.iterations.find(item => item.key === iterationKey)
+          if (!iteration) { iteration = { key: iterationKey, repos: [] }; space.iterations.push(iteration) }
+          let repo = iteration.repos.find(item => item.repoKey === row.repoKey)
+          if (!repo) { repo = { repoKey: row.repoKey, rows: [] }; iteration.repos.push(repo) }
+          repo.rows.push(row)
+        }
+        return ordered
+      }, [rows])
+      return h('div', { className: 'hive-shell' },
+        h('header', { className: 'hive-header' },
+          h('div', null, h('h1', { className: 'hive-title' }, t('navBoard')), h('p', { className: 'hive-subtitle' }, t('boardSubtitle'))),
+          h('button', { type: 'button', className: 'hive-btn', onClick: () => load(), disabled: loading }, loading ? t('loadingBoard') : t('refresh'))),
+        actionError || actionNotice ? h('div', { className: 'hive-action-status', 'aria-live': 'polite' },
+          actionError ? h('span', { className: 'hive-error', role: 'alert' }, `${t('actionFailed')}：${actionError}`) : h('span', { className: 'hive-cell-muted' }, actionNotice)) : null,
+        error ? h('div', { className: 'hive-card' }, h('p', { className: 'hive-error', role: 'alert' }, `${t('boardError')}：${error}`), h('div', null, h('button', { type: 'button', className: 'hive-btn', onClick: () => load() }, t('retry')))) : null,
+        notice ? h('p', { className: notice.tone === 'warn' ? 'hive-warn-box' : 'hive-error', role: 'alert' }, notice.text) : null,
+        board ? h('div', { className: 'hive-card hive-handoff-card' },
+          h('div', { className: 'hive-handoff-head' },
+            h('span', { className: 'hive-label' }, t('handoffUnclaimedTitle')),
+            h('span', { className: 'hive-hint', style: { margin: 0 } }, t('handoffUnclaimedHint'))),
+          h('div', { className: 'hive-handoff-form' },
+            h('div', { className: 'hive-filter', style: { minWidth: 180 } },
+              h('label', { className: 'hive-label', htmlFor: 'hive-handoff-space' }, t('handoffUnclaimedSpace')),
+              h('select', {
+                id: 'hive-handoff-space', className: 'hive-select', value: unclaimedSpace,
+                onChange: e => setUnclaimedSpace(e.target.value),
+              },
+                h('option', { value: '' }, t('handoffUnclaimedSpacePlaceholder')),
+                (board?.spaces ?? []).map(space => h('option', { key: space.id, value: space.id }, space.name)))),
+            h('div', { className: 'hive-filter', style: { minWidth: 320, flex: 1 } },
+              h('label', { className: 'hive-label', htmlFor: 'hive-handoff-ref' }, t('handoffUnclaimedRef')),
+              h('input', {
+                id: 'hive-handoff-ref', className: 'hive-input', value: unclaimedRef,
+                placeholder: t('handoffUnclaimedRefPlaceholder'),
+                onChange: e => setUnclaimedRef(e.target.value),
+              })),
+            h('button', {
+              type: 'button', className: 'hive-btn', disabled: unclaimedBusy || !unclaimedRef.trim(),
+              onClick: () => onUnclaimed(),
+            }, unclaimedBusy ? t('saving') : t('handoffUnclaimedSubmit')))) : null,
+        board ? h(BoardMetrics, { t, metrics: board.metrics, supervision: board.supervision ?? null }) : null,
+        board ? h('div', { className: 'hive-card' },
+          h('div', { className: 'hive-filters' },
+            h('div', { className: 'hive-filter' },
+              h('label', { className: 'hive-label', htmlFor: 'hive-filter-space' }, t('filterSpace')),
+              h('select', { id: 'hive-filter-space', className: 'hive-select', value: filterSpace, onChange: e => setFilterSpace(e.target.value) },
+                h('option', { value: '' }, t('filterAll')),
+                spaces.map(space => h('option', { key: space.id, value: space.id }, space.name)))),
+            h('div', { className: 'hive-filter' },
+              h('label', { className: 'hive-label', htmlFor: 'hive-filter-iteration' }, t('filterIteration')),
+              h('select', { id: 'hive-filter-iteration', className: 'hive-select', value: filterIteration, onChange: e => setFilterIteration(e.target.value) },
+                h('option', { value: '' }, t('filterAll')),
+                h('option', { value: 'unassigned' }, t('notAssigned')),
+                [...new Set((board?.rows ?? []).map(row => row.iteration).filter(Boolean))].map(key => h('option', { key, value: key }, key)))),
+            h('div', { className: 'hive-filter' },
+              h('label', { className: 'hive-label', htmlFor: 'hive-filter-repo' }, t('filterRepo')),
+              h('select', { id: 'hive-filter-repo', className: 'hive-select', value: filterRepo, onChange: e => setFilterRepo(e.target.value) },
+                h('option', { value: '' }, t('filterAll')),
+                repoKeys.map(key => h('option', { key, value: key }, key)))),
+            h('div', { className: 'hive-filter' },
+              h('label', { className: 'hive-label', htmlFor: 'hive-filter-status' }, t('filterStatus')),
+              h('select', { id: 'hive-filter-status', className: 'hive-select', value: filterStatus, onChange: e => setFilterStatus(e.target.value) },
+                h('option', { value: '' }, t('filterAll')),
+                statuses.map(status => { const meta = STATUS_META[status] ?? { label: 'stPending' }; return h('option', { key: status, value: status }, t(meta.label)) }))),
+            h('div', { className: 'hive-filter-check' },
+              h('input', { id: 'hive-filter-actionable', type: 'checkbox', checked: actionableOnly, onChange: e => setActionableOnly(e.target.checked) }),
+              h('label', { className: 'hive-label', htmlFor: 'hive-filter-actionable' }, t('onlyActionable'))))) : null,
+        !board && !error ? h('div', { className: 'hive-panel hive-empty', role: 'status' }, t('loadingBoard')) : null,
+        board && rows.length === 0 ? h('div', { className: 'hive-panel hive-empty' },
+          h('p', { style: { margin: '0 0 6px', fontWeight: 600, color: 'var(--dsw-alias-label-primary)' } }, t('emptyBoard')),
+          h('p', { style: { margin: 0 } }, t('emptyBoardHint'))) : null,
+        board && rows.length > 0 ? h('div', { className: 'hive-table-wrap', role: 'region', 'aria-label': t('navBoard'), tabIndex: 0 },
+          h('table', { className: 'hive-table' },
+            h('thead', null, h('tr', null,
+              h('th', { scope: 'col' }, t('colIssue')),
+              h('th', { scope: 'col' }, t('colStatus')),
+              h('th', { scope: 'col' }, t('colWork')),
+              h('th', { scope: 'col' }, t('colProgress')),
+              h('th', { scope: 'col' }, t('colModel')),
+              h('th', { scope: 'col' }, t('colMembers')),
+              h('th', { scope: 'col' }, t('colRuntime')),
+              h('th', { scope: 'col' }, t('colLatest')),
+              h('th', { scope: 'col' }, t('colActions')))),
+                        h('tbody', null, groups.flatMap(group => [
+              h('tr', { key: `space:${group.spaceId}`, className: 'hive-group-row' }, h('th', { colSpan: 9, scope: 'rowgroup' }, `${t('filterSpace')} · ${group.spaceName ?? group.spaceId}`)),
+              ...group.iterations.flatMap(iteration => [
+                h('tr', { key: `iter:${group.spaceId}:${iteration.key || 'none'}`, className: 'hive-group-row hive-group-sub' }, h('th', { colSpan: 9, scope: 'rowgroup' }, `${t('filterIteration')} · ${iteration.key === '' ? t('notAssigned') : iteration.key}`)),
+                ...iteration.repos.flatMap(repo => [
+                  h('tr', { key: `repo:${group.spaceId}:${iteration.key || 'none'}:${repo.repoKey}`, className: 'hive-group-row hive-group-sub' }, h('th', { colSpan: 9, scope: 'rowgroup' }, `${t('groupRepo')} · ${repo.repoKey}`)),
+                  ...repo.rows.map(row => h('tr', { key: row.key, className: row.actionable ? 'hive-actionable hive-issue-row' : 'hive-issue-row' },
+                h('td', { 'data-label': t('colIssue'), className: 'hive-cell-skip-label' },
+                  h('div', { className: 'hive-cell-main' },
+                    h('button', {
+                      type: 'button',
+                      className: 'hive-rowlink',
+                      'aria-label': `${t('detailView')} #${row.number} ${row.title}`,
+                      onClick: () => { setDrawerKey(row.key); setDrawerOpen(true) },
+                    }, h('span', { className: 'hive-cell-title' }, `#${row.number} ${row.title}`)),
+                    h('span', { className: 'hive-cell-sub' }, row.repoKey),
+                    h('button', {
+                      type: 'button',
+                      className: 'hive-row-action',
+                      title: t('handoffHint'),
+                      onClick: () => onDiscuss(row),
+                    }, t('handoffDiscuss')))),
+                h('td', { 'data-label': t('colStatus') }, statusBadgeOf(row, t), row.actionable ? h('span', { className: 'hive-badge hive-badge-warn', style: { marginLeft: 6 } }, t('actionableBadge')) : null),
+                h('td', { 'data-label': t('colWork'), className: 'hive-cell-text' }, workTextOf(row, t)),
+                h('td', { 'data-label': t('colProgress') }, row.progress
+                  ? h('div', { className: 'hive-cell-main' }, h('span', { className: 'hive-cell-text' }, `${row.progress.ready}/${row.progress.included}`), h('span', { className: 'hive-cell-sub' }, `${t('progressReady')} / ${t('progressItems')}`))
+                  : h('span', { className: 'hive-cell-muted' }, t('progressUnknown'))),
+                h('td', { 'data-label': t('colModel') }, row.model ? h('span', { className: 'hive-mono' }, row.model) : h('span', { className: 'hive-cell-muted' }, t('unknown'))),
+                h('td', { 'data-label': t('colMembers') }, row.members?.live
+                  ? h('span', { className: 'hive-cell-text' }, `${row.members.active} ${t('membersActive')}${row.members.total}`)
+                  : h('span', { className: 'hive-cell-text' }, `${t('membersOnly')}${row.members?.total ?? 0}（${t('membersLivenessUnknown')}）`)),
+                h('td', { 'data-label': t('colRuntime') }, row.runtime ? h('span', { className: 'hive-cell-text' }, formatDuration(row.runtime.ms, t)) : h('span', { className: 'hive-cell-muted' }, '—')),
+                h('td', { 'data-label': t('colLatest') }, row.latestProgress
+                  ? h('div', { className: 'hive-cell-main' }, h('span', { className: 'hive-cell-text' }, t(LATEST_LABEL[row.latestProgress.type] ?? 'latestUnknown')), h('span', { className: 'hive-cell-sub' }, formatTime(row.latestProgress.at) ?? row.latestProgress.at))
+                  : h('span', { className: 'hive-cell-muted' }, '—')),
+                h('td', { 'data-label': t('colActions'), className: 'hive-cell-actions' },
+                  row.sessionId && (row.seat === 'held' || row.boardContinue?.status === 'requested' || row.boardContinue?.status === 'delivered')
+                    ? h('button', {
+                      type: 'button', className: 'hive-btn hive-btn-sm hive-btn-danger',
+                      disabled: busyAction === 'stopIssue:' + row.key,
+                      onClick: () => runAction('stopIssue', row, 'actionStopped'),
+                    }, busyAction === 'stopIssue:' + row.key ? t('actionBusy') : t('actionStop'))
+                    : null,
+                  row.manualGate?.active === true
+                    ? h('button', {
+                      type: 'button', className: 'hive-btn hive-btn-sm',
+                      disabled: busyAction === 'continueIssue:' + row.key,
+                      onClick: () => runAction('continueIssue', row, 'actionContinued'),
+                    }, busyAction === 'continueIssue:' + row.key ? t('actionBusy') : t('actionContinue'))
+                    : null,
+                  (!row.sessionId || (row.seat !== 'held' && row.boardContinue?.status !== 'requested' && row.boardContinue?.status !== 'delivered')) && row.manualGate?.active !== true
+                    ? h('span', { className: 'hive-cell-muted' }, '—')
+                    : null))),
+                ]),
+              ]),
+            ])))) : null,
+        drawerKey ? h(TaskDetailDrawer, {
+          t, callRemote, openSession, startConsult,
+          issueKey: drawerKey,
+          row: (board?.rows ?? []).find(item => item.key === drawerKey) ?? null,
+          open: drawerOpen,
+          closedSections,
+          onToggleSection: toggleSection,
+          onClose: () => setDrawerOpen(false),
+          onOpenIssue: key => { setDrawerKey(key); setDrawerOpen(true) },
+          onChanged: () => load(),
+        }) : null)
+    }
+
+    function CapabilitiesPage({ t, callRemote }) {
+      const [data, setData] = useState(null)
+      const [error, setError] = useState(null)
+      const [loading, setLoading] = useState(false)
+      const load = useCallback(async () => {
+        setLoading(true)
+        try {
+          const next = await callRemote('capabilities', {})
+          setData(next)
+          setError(null)
+        } catch (err) {
+          setError(err?.message ?? String(err))
+        } finally {
+          setLoading(false)
+        }
+      }, [callRemote])
+      useEffect(() => {
+        let live = true
+        callRemote('capabilities', {}).then(next => { if (live) setData(next) }, err => { if (live) setError(err?.message ?? String(err)) })
+        return () => { live = false }
+      }, [callRemote])
+      const statusLabel = status => t({ ok: 'capStatusOk', degraded: 'capStatusDegraded', unavailable: 'capStatusUnavailable', disabled: 'capStatusDisabled' }[status] ?? 'capStatusUnknown')
+      const badgeClass = status => status === 'ok' ? 'hive-badge hive-badge-ok' : status === 'unavailable' ? 'hive-badge hive-badge-danger' : status === 'disabled' || status === 'unknown' ? 'hive-badge hive-badge-muted' : 'hive-badge hive-badge-warn'
+      const renderSpaceEntry = (itemId, entry) => {
+        const key = `${itemId}-${entry.spaceId}-${entry.repoKey ?? ''}`
+        const rowStyle = { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginTop: 4 }
+        return h('div', { key, style: rowStyle },
+          h('span', { className: badgeClass(entry.status) }, statusLabel(entry.status)),
+          h('span', { className: 'hive-cell-title' }, entry.spaceName),
+          entry.repoKey ? h('span', { className: 'hive-mono' }, entry.repoKey) : null,
+          entry.stateLabel ? h('span', { className: 'hive-cell-sub' }, entry.stateLabel) : null,
+          h('span', { className: 'hive-cell-sub' }, entry.detail),
+          entry.remedy ? h('div', { className: 'hive-cell-sub' }, t('capRemedy') + '：' + entry.remedy) : null)
+      }
+      const renderCapability = item => {
+        const children = [
+          h('div', { className: 'hive-card-head', key: 'head' },
+            h('h3', { className: 'hive-card-title' }, item.label),
+            h('span', { className: badgeClass(item.status) }, statusLabel(item.status))),
+        ]
+        const facts = []
+        facts.push(h('div', { key: 'impact' }, h('strong', { className: 'hive-fact-k' }, t('capImpact') + '：'), h('span', { className: 'hive-cell-text' }, item.impact)))
+        facts.push(h('div', { key: 'remedy' }, h('strong', { className: 'hive-fact-k' }, t('capRemedy') + '：'), h('span', { className: 'hive-cell-text' }, item.remedy)))
+        if (item.affectedActions?.length) facts.push(h('div', { key: 'affected', className: 'hive-cell-sub' }, t('capImpact') + '：' + item.affectedActions.join('；')))
+        if (item.unaffectedActions?.length) facts.push(h('div', { key: 'unaffected', className: 'hive-cell-sub' }, t('capUnaffected') + '：' + item.unaffectedActions.join('；')))
+        if (item.spaces?.length) {
+          const rows = [h('div', { key: 'spaces-title', className: 'hive-cell-sub' }, t('capSpaces'))]
+          item.spaces.forEach(entry => rows.push(renderSpaceEntry(item.id, entry)))
+          facts.push(h('div', { key: 'spaces', className: 'hive-facts' }, rows))
+        }
+        facts.push(h('div', { key: 'detail', className: 'hive-cell-sub' }, t('capDetail') + '：' + item.detail))
+        children.push(h('div', { key: 'body', style: { display: 'flex', flexDirection: 'column', gap: 8, marginTop: 8 } }, facts))
+        return h('div', { className: 'hive-card', key: item.id, 'data-capability-id': item.id, 'data-capability-status': item.status }, children)
+      }
+      const cards = (data?.capabilities ?? []).map(item => renderCapability(item))
+      return h('div', { className: 'hive-shell', style: { display: 'flex', flexDirection: 'column', gap: 12 } },
+        h('div', { className: 'hive-card' },
+          h('div', { className: 'hive-card-head' },
+            h('h2', { className: 'hive-card-title' }, t('settingsCapTitle')),
+            h('button', { type: 'button', className: 'hive-btn hive-btn-primary', onClick: () => { void load() }, disabled: loading }, loading ? t('capLoading') : t('capRefresh'))),
+          h('p', { className: 'hive-card-desc' }, t('settingsCapHint')),
+          data ? h('div', { className: badgeClass(data.overall === 'ok' ? 'ok' : 'degraded') }, data.overall === 'ok' ? t('capOverallOk') : t('capOverallDegraded')) : null,
+          data?.summary ? h('p', { className: 'hive-card-desc' }, data.summary) : null,
+          data?.checkedAt ? h('p', { className: 'hive-cell-sub' }, data.checkedAt) : null,
+          error ? h('div', { className: 'hive-error', role: 'alert' }, error) : null,
+          !data && !error ? h('p', { className: 'hive-card-desc', role: 'status' }, t('capLoading')) : null,
+        ...cards)
+      )
+    }
+
+    const INBOX_FILTERS = [['all', 'fAll'], ['action', 'fAction'], ['major', 'fMajor'], ['delivery', 'fDelivery'], ['system', 'fSystem']]
+    const LANE_TONE = { activity: 'muted', action: 'danger', major: 'warn', delivery: 'ok', system: 'muted' }
+    const LANE_LABEL = { activity: 'fAll', action: 'fAction', major: 'fMajor', delivery: 'fDelivery', system: 'fSystem' }
+    const REASON_LABEL = { 'first-material': 'reasonFirst', 'impact-escalated': 'reasonImpact', 'pending-decision': 'reasonPending', 'authorization-changed': 'reasonAuthorization', 'conclusion-changed': 'reasonConclusion', 'material-changed': 'reasonMaterial' }
+
+    function reminderBadgeOf(reminder, t) {
+      if (!reminder) return h('span', { className: 'hive-badge hive-badge-muted' }, t('reminderPending'))
+      if (reminder.status === 'delivered') return h('span', { className: 'hive-badge hive-badge-ok', title: reminder.firstAlertAt ?? '' }, t('reminderDelivered'))
+      if (reminder.status === 'unsupported') return h('span', { className: 'hive-badge hive-badge-warn', title: reminder.error ?? '' }, t('reminderUnsupported'))
+      if (reminder.status === 'unavailable') return h('span', { className: 'hive-badge hive-badge-danger', title: reminder.error ?? '' }, t('reminderUnavailable'))
+      if (reminder.status === 'unverified') return h('span', { className: 'hive-badge hive-badge-warn', title: reminder.error ?? '' }, t('reminderUnverified'))
+      return h('span', { className: 'hive-badge hive-badge-muted' }, t('reminderPending'))
+    }
+
+    function decisionBadgeOf(decision, t) {
+      if (!decision) return h('span', { className: 'hive-badge hive-badge-muted' }, t('decisionPending'))
+      const meta = {
+        agree: ['decisionAgreeBadge', 'ok'],
+        reject: ['decisionRejectBadge', 'danger'],
+        choose: ['decisionChooseBadge', 'info'],
+        supplement: ['decisionSupplementBadge', 'warn'],
+      }[decision.kind] ?? ['decisionPending', 'muted']
+      const option = decision.option ? ' · ' + decision.option : ''
+      return h('span', { className: `hive-badge ${TONE_CLASS[meta[1]]}` }, t(meta[0]) + option)
+    }
+
+    function InboxEventRow({ t, event, onLocate, onDecide, onRead, onDiscuss, onOpenSession, busy }) {
+      const [note, setNote] = useState('')
+      const [choice, setChoice] = useState(event.options?.[0]?.key ?? '')
+      const major = event.major ?? null
+      const facts = major
+        ? [
+            ['colExpectation', major.expectation],
+            ['colChange', major.change],
+            ['colAction', major.action],
+          ].map(([key, value]) => h('div', { key, className: 'hive-event-fact' },
+            h('span', { className: 'hive-event-fact-k' }, t(key)),
+            h('span', { className: 'hive-event-fact-v' }, value ?? '—')))
+        : []
+      if (major) {
+        facts.push(h('div', { key: 'colEvidence', className: 'hive-event-fact' },
+          h('span', { className: 'hive-event-fact-k' }, t('colEvidence')),
+          h('span', { className: 'hive-event-fact-v' }, (Array.isArray(major.evidence) && major.evidence.length > 0) ? major.evidence.join('；') : t('evidenceNone'))))
+        if (event.sessionId) {
+          facts.push(h('div', { key: 'colSource', className: 'hive-event-fact' },
+            h('span', { className: 'hive-event-fact-k' }, t('colSource')),
+            h('span', { className: 'hive-event-fact-v hive-mono' }, event.sessionId)))
+        }
+      }
+      const decision = event.decision ?? null
+      const options = Array.isArray(event.options) ? event.options : []
+      const disabled = busy === event.id
+      // 业务决定只绑定本事项的稳定事件 id；控件里没有扩容，也没有 DSH 权限审批。
+      const decisionBox = event.decisionEligible ? h('div', { className: 'hive-decision', 'data-hive-decision': event.id },
+        h('div', { className: 'hive-decision-head' },
+          h('span', { className: 'hive-label' }, t('decisionTitle')),
+          decisionBadgeOf(decision, t),
+          event.read ? h('span', { className: 'hive-badge hive-badge-muted' }, t('decisionReadBadge')) : null,
+          event.waiting ? h('span', { className: 'hive-badge hive-badge-warn' }, t('decisionWaitingFull').replace('{occupied}', String(event.waiting.occupied ?? '?')).replace('{capacity}', String(event.waiting.capacity ?? '?'))) : null),
+        h('div', { className: 'hive-decision-actions' },
+          h('button', { type: 'button', className: 'hive-btn', disabled, onClick: () => onDecide(event, { kind: 'agree' }) }, t('decisionAgree')),
+          h('button', { type: 'button', className: 'hive-btn', disabled, onClick: () => onDecide(event, { kind: 'reject' }) }, t('decisionReject')),
+          options.length > 0 ? h('select', { className: 'hive-select', value: choice, 'aria-label': t('decisionChoosePlaceholder'), onChange: e => setChoice(e.target.value) },
+            options.map(option => h('option', { key: option.key, value: option.key }, option.label))) : null,
+          options.length > 0 ? h('button', { type: 'button', className: 'hive-btn', disabled, onClick: () => onDecide(event, { kind: 'choose', option: choice }) }, t('decisionChoose')) : null,
+          h('button', { type: 'button', className: 'hive-btn', disabled, onClick: () => onRead(event) }, t('decisionRead'))),
+        h('div', { className: 'hive-decision-actions' },
+          h('input', { className: 'hive-input', value: note, placeholder: t('decisionSupplementPlaceholder'), 'aria-label': t('decisionSupplement'), onChange: e => setNote(e.target.value) }),
+          h('button', { type: 'button', className: 'hive-btn', disabled: disabled || note.trim() === '', onClick: async () => { if (await onDecide(event, { kind: 'supplement', note })) setNote('') } }, t('decisionRecord'))),
+        decision?.note ? h('p', { className: 'hive-hint', style: { margin: 0 } }, `${t('decisionSupplement')}：${decision.note}`) : null,
+        decision?.history?.length > 1 ? h('details', { className: 'hive-sec' },
+          h('summary', null, `${t('decisionHistory')} (${decision.history.length})`),
+          h('div', { className: 'hive-sec-body' }, decision.history.map((entry, index) => h('div', { key: index, className: 'hive-member-row' },
+            h('span', { className: 'hive-badge hive-badge-info' }, t({ agree: 'decisionAgreeBadge', reject: 'decisionRejectBadge', choose: 'decisionChooseBadge', supplement: 'decisionSupplementBadge' }[entry.kind] ?? 'decisionPending')),
+            h('span', { className: 'hive-flow-time' }, formatTime(entry.at) ?? entry.at ?? '—'),
+            entry.option ? h('span', { className: 'hive-cell-sub' }, entry.option) : null,
+            entry.note ? h('span', { className: 'hive-cell-text' }, entry.note) : null)))) : null,
+        h('p', { className: 'hive-hint', style: { margin: 0 } }, t('decisionHint')),
+        h('p', { className: 'hive-hint', style: { margin: 0 } }, t('decisionNoTimeout'))) : null
+      const locationBox = h('div', { className: 'hive-decision-actions' },
+        event.sessionId ? h('button', { type: 'button', className: 'hive-btn', disabled, onClick: () => onOpenSession(event.sessionId) }, t('decisionOpenSession')) : null,
+        event.url ? h('a', { className: 'hive-btn', href: event.url, target: '_blank', rel: 'noreferrer' }, t('decisionOpenIssue')) : null,
+        h('button', { type: 'button', className: 'hive-btn', disabled, onClick: () => onDiscuss(event) }, t('decisionDiscuss')),
+        event.manager?.sessionId ? null : h('span', { className: 'hive-hint', style: { margin: 0 } }, t('decisionDiscussUnavailable')))
+      // data-hive-current 保留：待办投影行（current=true）与 e2e 定位都依赖它。
+      return h('article', { className: 'hive-event', 'data-hive-event': event.id, 'data-hive-at': event.at ?? '', 'data-hive-lane': event.lane, 'data-hive-current': event.current === true ? 'true' : undefined },
+        h('div', { className: 'hive-event-head' },
+          h('span', { className: `hive-badge ${TONE_CLASS[LANE_TONE[event.lane] ?? 'muted']}` }, t(LANE_LABEL[event.lane] ?? event.lane)),
+          h('span', { className: 'hive-badge hive-badge-info' }, t(LATEST_LABEL[event.type] ?? 'latestUnknown')),
+          event.current === true ? h('span', { className: 'hive-badge hive-badge-warn' }, t('pendingNow')) : reminderBadgeOf(event.reminder, t),
+          h('span', { className: 'hive-cell-title hive-event-title' }, `#${event.number} ${event.title ?? ''}`),
+          h('button', { type: 'button', className: 'hive-btn', style: { marginLeft: 'auto' }, onClick: () => onLocate(event.issueKey) }, t('locateTask'))),
+        h('div', { className: 'hive-event-meta' },
+          h('span', { className: 'hive-flow-time' }, formatTime(event.at) ?? event.at ?? '—'),
+          h('span', { className: 'hive-cell-sub' }, event.issueKey),
+          event.spaceName ? h('span', null, `· ${event.spaceName}`) : null),
+        facts.length > 0 ? h('div', { className: 'hive-event-body' }, facts) : null,
+        decisionBox,
+        locationBox)
+    }
+
+    const DELIVERY_STATUS = {
+      'awaiting-approval': ['deliveryStatusAwaiting', 'warn'],
+      'approved': ['deliveryStatusApproved', 'info'],
+      'delivered': ['deliveryStatusDelivered', 'ok'],
+      'candidate-mismatch': ['deliveryStatusMismatch', 'danger'],
+      'held': ['deliveryStatusHeld', 'warn'],
+      'candidate-incomplete': ['deliveryStatusIncomplete', 'warn'],
+      'candidate-stale': ['deliveryStatusIncomplete', 'warn'],
+      'missing-candidate': ['deliveryStatusMissing', 'muted'],
+      'plan-unverified': ['deliveryStatusUnverified', 'muted'],
+    }
+    function DeliveryVersion({ value }) {
+      if (!value) return h('span', { className: 'hive-cell-muted' }, '—')
+      return h('span', { className: 'hive-mono', title: value, style: { overflowWrap: 'anywhere' } }, value)
+    }
+    // T47b delivery authorization entry: READ-ONLY facts plus an action that only
+    // prepares an UNSENT manager draft. Nothing here approves or merges; the exact
+    // command becomes authorization only when the user sends that native turn.
+    function DeliveryItem({ t, item, notice, copied, onPrepare, onOpen, onCopy }) {
+      const [labelKey, tone] = DELIVERY_STATUS[item.status] ?? ['deliveryStatusUnverified', 'muted']
+      const facts = [
+        ['deliveryMain', item.mainIssueKey + (item.mainTitle ? ' ' + item.mainTitle : ''), item.mainState === 'OPEN' ? t('deliveryMainOpen') : t('deliveryMainClosed')],
+        ['deliveryRepo', item.repoKey ?? '—', null],
+        ['deliveryTarget', item.targetBranch ?? '—', null],
+        ['deliveryPr', item.pr ? '#' + item.pr.number : '—', item.pr?.url ?? null],
+      ]
+      const versions = [['deliveryReviewed', item.reviewedVersion], ['deliveryApproved', item.approvedVersion], ['deliveryDelivered', item.deliveredVersion]]
+      return h('article', { className: 'hive-event', 'data-hive-delivery': item.id, 'data-hive-delivery-status': item.status },
+        h('div', { className: 'hive-event-head' },
+          h('span', { className: 'hive-badge ' + TONE_CLASS[tone] }, t(labelKey)),
+          h('span', { className: 'hive-cell-title hive-event-title' }, item.mainIssueKey + ' · ' + (item.repoKey ?? t('deliveryStatusUnverified'))),
+          h('span', { className: 'hive-badge hive-badge-muted' }, item.spaceName ?? item.spaceId)),
+        h('div', { className: 'hive-event-body' },
+          facts.map(([key, value, sub]) => h('div', { key, className: 'hive-event-fact' },
+            h('span', { className: 'hive-event-fact-k' }, t(key)),
+            h('span', { className: 'hive-event-fact-v' }, value ?? '—'),
+            sub ? h('span', { className: 'hive-cell-sub', style: { marginLeft: 8 } }, sub) : null)),
+          versions.map(([key, value]) => h('div', { key, className: 'hive-event-fact' },
+            h('span', { className: 'hive-event-fact-k' }, t(key)),
+            h('span', { className: 'hive-event-fact-v' }, h(DeliveryVersion, { value }))))),
+        item.detail ? h('p', { className: 'hive-hint', style: { margin: 0 } }, item.detail) : null,
+        item.approvalCommand ? h('div', { className: 'hive-mono', style: { overflowWrap: 'anywhere', padding: '6px 8px', borderRadius: 6, background: 'var(--dsw-alias-bg-layer-1)' } }, item.approvalCommand) : null,
+        h('div', { className: 'hive-actions' },
+          item.canApprove ? h('button', { type: 'button', className: 'hive-btn', onClick: () => onPrepare(item, 'approval') }, t('deliveryPrepareApproval')) : null,
+          item.canDeliver ? h('button', { type: 'button', className: 'hive-btn', onClick: () => onPrepare(item, 'delivery') }, t('deliveryPrepareDelivery')) : null,
+          item.sessionId ? h('button', { type: 'button', className: 'hive-btn', onClick: () => onOpen(item.sessionId) }, t('deliveryOpenSession')) : null,
+          item.approvalCommand ? h('button', { type: 'button', className: 'hive-btn', onClick: () => onCopy(item) }, copied ? t('deliveryCopied') : t('deliveryCopy')) : null),
+        h('p', { className: 'hive-hint', style: { margin: 0 } }, t('deliverySendHint')),
+        notice ? h('p', { className: notice.tone === 'warn' ? 'hive-warn-box' : 'hive-error', role: 'alert' }, notice.message) : null)
+    }
+
+    function TimelineCard({ t, timeline, entries, onLocate, onMarkRead, readBusy, onDecide, onRead, onDiscuss, onOpenSession, busy }) {
+      const [open, setOpen] = useState(Boolean(timeline.materialUnread))
+      // 新变化到达时展开该时间线；已读后不强制收起用户手动展开的内容。
+      useEffect(() => { if (timeline.materialUnread) setOpen(true) }, [timeline.materialUnread])
+      const reason = timeline.changeReason ? t(REASON_LABEL[timeline.changeReason] ?? 'reasonMaterial') : null
+      const unread = timeline.materialUnread || (timeline.unread && timeline.read === null)
+      return h('section', { className: 'hive-timeline', 'data-hive-timeline': timeline.issueKey, 'data-hive-latest-at': timeline.latestAt ?? '', 'data-hive-unread': timeline.materialUnread ? 'true' : 'false' },
+        h('div', { className: 'hive-timeline-head' },
+          h('div', { className: 'hive-timeline-title' },
+            h('span', { className: `hive-badge ${unread ? 'hive-badge-warn' : 'hive-badge-muted'}` }, unread ? t('timelineUnread') : t('timelineRead')),
+            h('strong', { className: 'hive-event-title' }, `#${timeline.number ?? ''} ${timeline.title ?? ''}`),
+            h('span', { className: 'hive-cell-sub' }, timeline.issueKey),
+            timeline.spaceName ? h('span', { className: 'hive-cell-sub' }, `· ${timeline.spaceName}`) : null),
+          h('div', { className: 'hive-actions' },
+            h('button', { type: 'button', className: 'hive-btn', onClick: () => onLocate(timeline.issueKey) }, t('locateTask')),
+            h('button', { type: 'button', className: 'hive-btn hive-btn-primary', disabled: Boolean(readBusy) || !timeline.unread, onClick: () => onMarkRead(timeline) }, readBusy ? t('markingRead') : t('markRead')))),
+        h('div', { className: 'hive-timeline-meta' },
+          h('span', null, `${t('timelineEvents')} ${timeline.entries.length}`),
+          timeline.read
+            ? h('span', null, `${t('timelineReadAt')} ${formatTime(timeline.read.readAt) ?? timeline.read.readAt ?? '—'}`)
+            : h('span', null, t('timelineNeverRead')),
+          timeline.materialUnread ? h('span', { className: 'hive-badge hive-badge-warn' }, t('materialUnread')) : null,
+          reason ? h('span', { className: 'hive-badge hive-badge-warn' }, reason) : null,
+          (timeline.alert?.alertCount ?? 0) > 1 ? h('span', { className: 'hive-badge hive-badge-info' }, `${t('reAlerted')} ${timeline.alert.alertCount}`) : null),
+        timeline.resolution ? h('div', { className: 'hive-resolution' },
+          h('span', { className: 'hive-badge hive-badge-ok' }, t('resolutionTitle')),
+          h('span', null, timeline.resolution.outcome),
+          ...(timeline.resolution.evidence ?? []).map(item => h('span', { key: item, className: 'hive-cell-sub' }, item))) : null,
+        h('p', { className: 'hive-hint', style: { margin: 0 } }, t('readHint')),
+        h('details', { className: 'hive-sec', open, onToggle: event => setOpen(event.currentTarget.open) },
+          h('summary', null, `${t('timelineHistory')} (${entries.length})`),
+          h('div', { className: 'hive-sec-body' },
+            h('div', { className: 'hive-event-list' }, entries.map(event => h(InboxEventRow, { key: event.id, t, event, onLocate, onDecide, onRead, onDiscuss, onOpenSession, busy }))))))
+    }
+
+    function InboxPage({ t, callRemote, locateTask, openSession, discuss, prepareDraft }) {
+      const [inbox, setInbox] = useState(null)
+      const [error, setError] = useState(null)
+      const [loading, setLoading] = useState(false)
+      const [filter, setFilter] = useState('all')
+      const [busy, setBusy] = useState(null)
+      const [notice, setNotice] = useState(null)
+      const [draftNotices, setDraftNotices] = useState({})
+      const [copiedId, setCopiedId] = useState(null)
+      const load = useCallback(async () => {
+        setLoading(true)
+        try { setInbox(await callRemote('inbox', {})); setError(null) }
+        catch (err) { setError(err.message) }
+        finally { setLoading(false) }
+      }, [callRemote])
+      useEffect(() => {
+        let cancelled = false
+        callRemote('inbox', {}).then(next => { if (!cancelled) setInbox(next) }, err => { if (!cancelled) setError(err.message) })
+        return () => { cancelled = true }
+      }, [callRemote])
+      const [readBusy, setReadBusy] = useState(null)
+      const refresh = async () => { setInbox(await callRemote('inbox', {})) }
+      // 决定只提交本事项的稳定事件 id；返回后重读同一事件流，不推测其他事项。
+      const decide = async (event, input) => {
+        setBusy(event.id); setNotice(null)
+        try {
+          const result = await callRemote('inboxDecide', { eventId: event.id, input })
+          await refresh()
+          setNotice({ tone: 'ok', text: `${t('decisionDecided')}：${event.issueKey}${result?.duplicate ? '（重复，未改写）' : ''}` })
+          return true
+        } catch (err) { setNotice({ tone: 'error', text: `${t('decisionFailed')}：${err.message}` }); return false }
+        finally { setBusy(null) }
+      }
+      // 单事项已读只写阅读标记：不批准、不恢复、不改要求，也没有超时把它变成决定；
+      // 版本化的整线已读回执仍走 markInboxRead（见 markTimelineRead），两套入口并存。
+      const markItemRead = async (event) => {
+        setBusy(event.id); setNotice(null)
+        try { await callRemote('inboxMarkRead', { eventId: event.id }); await refresh(); setNotice({ tone: 'ok', text: `${t('decisionReadBadge')}：${event.issueKey}` }) }
+        catch (err) { setNotice({ tone: 'error', text: `${t('decisionFailed')}：${err.message}` }) }
+        finally { setBusy(null) }
+      }
+      // 讨论复用 #55：只把带完整引用的模板追加到可信总管会话的待发送草稿。
+      const discussEvent = async (event) => {
+        setBusy(event.id); setNotice(null)
+        try {
+          const result = await discuss(event)
+          if (result?.pending) setNotice({ tone: 'warn', text: result.message })
+          else if (result && result.ok === false) setNotice({ tone: 'error', text: result.message })
+          else setNotice({ tone: 'ok', text: `${t('decisionDiscuss')}：${event.issueKey}` })
+        } finally { setBusy(null) }
+      }
+      const timelines = useMemo(() => {
+        const list = inbox?.timelines ?? []
+        // 五种筛选仍读同一事件流：过滤只决定每条时间线里显示哪些经过，
+        // 时间线本身按最新事件倒序，内部经过按时间正序。待我处理另含由当前
+        // 未决任务状态投影的 pending 行（已过期历史的可行动事项不随之消失，
+        // 也从不携带提醒、不参与重发），排在近期行动经过之前。
+        if (filter === 'action') {
+          const action = list
+            .map(timeline => ({ timeline, entries: timeline.entries.filter(event => event.lane === 'action') }))
+            .filter(item => item.entries.length > 0)
+          return [...(inbox?.pending ?? []).map(event => ({ event })), ...action]
+        }
+        if (filter === 'all') return list.map(timeline => ({ timeline, entries: timeline.entries }))
+        return list
+          .map(timeline => ({ timeline, entries: timeline.entries.filter(event => event.lane === filter) }))
+          .filter(item => item.entries.length > 0)
+      }, [inbox, filter])
+      const markRead = useCallback(async timeline => {
+        setReadBusy(timeline.issueKey)
+        try {
+          // 只提交这张卡片实际展示的物料版本与事件；服务端核对后再写入。
+          await callRemote('markInboxRead', { repoKey: timeline.repoKey, number: timeline.number, revision: timeline.material?.revision ?? '', eventIds: timeline.entries.map(entry => entry.id) })
+          setInbox(await callRemote('inbox', {}))
+          setError(null)
+        } catch (err) { setError(err.message) }
+        finally { setReadBusy(null) }
+      }, [callRemote])
+      const summary = inbox?.reminderSummary ?? null
+      const onPrepare = async (item, mode) => {
+        const result = await prepareDraft(item, mode)
+        setDraftNotices(previous => ({ ...previous, [item.id]: result }))
+      }
+      const onCopy = async (item) => {
+        try {
+          await navigator.clipboard.writeText(item.approvalCommand)
+          setCopiedId(item.id)
+          setTimeout(() => setCopiedId(current => (current === item.id ? null : current)), 2000)
+        } catch {
+          setDraftNotices(previous => ({ ...previous, [item.id]: { tone: 'error', message: t('deliveryCopyFailed') } }))
+        }
+      }
+      const needsAttention = summary ? (summary.pending ?? 0) + (summary.unverified ?? 0) + (summary.unavailable ?? 0) + (summary.unsupported ?? 0) : 0
+      return h('div', { className: 'hive-shell' },
+        h('header', { className: 'hive-header' },
+          h('div', null, h('h1', { className: 'hive-title' }, t('inboxTitle')), h('p', { className: 'hive-subtitle' }, t('inboxSubtitle'))),
+          h('button', { type: 'button', className: 'hive-btn', onClick: () => load(), disabled: loading }, loading ? t('loadingInbox') : t('refresh'))),
+        error ? h('div', { className: 'hive-card' }, h('p', { className: 'hive-error', role: 'alert' }, `${t('inboxError')}：${error}`), h('div', null, h('button', { type: 'button', className: 'hive-btn', onClick: () => load() }, t('retry')))) : null,
+        notice ? h('p', { className: notice.tone === 'warn' ? 'hive-warn-box' : notice.tone === 'error' ? 'hive-error' : 'hive-hint', role: 'status' }, notice.text) : null,
+        inbox?.decisionSummary ? h('p', { className: 'hive-hint', style: { margin: 0 } }, `${t('decisionTitle')}：${t('decisionPending')} ${inbox.decisionSummary.pending ?? 0} · ${t('decisionDecided')} ${inbox.decisionSummary.decided ?? 0}`) : null,
+        summary ? h('section', { className: 'hive-card', 'aria-label': t('notifyTitle') },
+          h('div', { className: 'hive-card-head' },
+            h('h2', { className: 'hive-card-title' }, t('notifyTitle')),
+            h('div', { className: 'hive-actions' },
+              h('span', { className: 'hive-badge hive-badge-ok' }, `${t('notifyDelivered')} ${summary.delivered ?? 0}`),
+              h('span', { className: 'hive-badge hive-badge-muted' }, `${t('notifyPending')} ${summary.pending ?? 0}`),
+              summary.unavailable > 0 ? h('span', { className: 'hive-badge hive-badge-danger' }, `${t('notifyUnavailable')} ${summary.unavailable}`) : null,
+              summary.unsupported > 0 ? h('span', { className: 'hive-badge hive-badge-warn' }, `${t('notifyUnsupported')} ${summary.unsupported}`) : null)),
+          h('p', { className: 'hive-hint', style: { margin: 0 } }, t('notifyHint')),
+          h('details', { className: 'hive-sec' },
+            h('summary', null, `${t('reminderHistory')} (${inbox.reminders.length})`),
+            h('div', { className: 'hive-sec-body' },
+              inbox.reminders.length === 0 ? h('span', { className: 'hive-cell-muted' }, t('reminderEmpty')) : inbox.reminders.map(entry => h('div', { key: entry.eventId, className: 'hive-member-row' },
+                h('span', { className: 'hive-badge hive-badge-info' }, t(LATEST_LABEL[entry.type] ?? 'latestUnknown')),
+                h('span', { className: 'hive-cell-text' }, `#${entry.number ?? String(entry.issueKey).split('#').pop()} ${entry.title ?? ''}`),
+                h('span', { className: 'hive-cell-sub' }, entry.issueKey),
+                h('span', { className: 'hive-flow-time' }, formatTime(entry.at) ?? entry.at ?? '—'),
+                reminderBadgeOf(entry.reminder, t)))))) : null,
+        inbox?.supervision ? h('p', { className: 'hive-hint', 'data-supervision': inbox.supervision.status, style: { margin: '0 0 6px' } }, `${t('supCurrentLabel')}：${supervisionLabelOf(inbox.supervision, t)}${inbox.supervision.detail ? ' · ' + inbox.supervision.detail : ''}`) : null,
+        inbox?.delivery && inbox.delivery.items.length > 0 ? h('section', { className: 'hive-card', 'aria-label': t('deliveryAuthTitle') },
+          h('div', { className: 'hive-card-head' },
+            h('h2', { className: 'hive-card-title' }, t('deliveryAuthTitle')),
+            h('div', { className: 'hive-actions' },
+              h('span', { className: 'hive-badge hive-badge-warn' }, t('deliveryStatusAwaiting') + ' ' + inbox.delivery.counts.awaiting),
+              h('span', { className: 'hive-badge hive-badge-info' }, t('deliveryStatusApproved') + ' ' + inbox.delivery.counts.approved),
+              h('span', { className: 'hive-badge hive-badge-ok' }, t('deliveryStatusDelivered') + ' ' + inbox.delivery.counts.delivered))),
+          h('p', { className: 'hive-hint', style: { margin: 0 } }, t('deliveryAuthHint')),
+          h('div', { className: 'hive-event-list' }, inbox.delivery.items.map(item => h(DeliveryItem, {
+            key: item.id, t, item, copied: copiedId === item.id,
+            notice: draftNotices[item.id] ?? null,
+            onPrepare, onOpen: openSession, onCopy,
+          })))) : null,
+        inbox ? h('div', { className: 'hive-inbox-filters', role: 'group', 'aria-label': t('inboxTitle') },
+          INBOX_FILTERS.map(([id, labelKey]) => h('button', {
+            key: id, type: 'button', id: `hive-filter-${id}`, className: 'hive-filter-tab', 'aria-pressed': filter === id,
+            onClick: () => setFilter(id),
+          }, t(labelKey), h('span', { className: 'hive-count' }, String(inbox.filters[id === 'all' ? 'all' : id] ?? 0))))) : null,
+        !inbox && !error ? h('div', { className: 'hive-panel hive-empty', role: 'status' }, t('loadingInbox')) : null,
+        inbox && timelines.length === 0 ? h('div', { className: 'hive-panel hive-empty' },
+          h('p', { style: { margin: '0 0 6px', fontWeight: 600, color: 'var(--dsw-alias-label-primary)' } }, t('emptyInbox')),
+          h('p', { style: { margin: 0 } }, t('emptyInboxHint'))) : null,
+        inbox && timelines.length > 0 ? h('div', { className: 'hive-timeline-list' },
+          h('p', { className: 'hive-hint', style: { margin: 0 } }, `${t('filterAll')}：${timelines.reduce((sum, item) => sum + (item.entries ? item.entries.length : 1), 0)} · ${timelines.length} ${t('timelineEvents')}`),
+          timelines.map(item => item.event
+            ? h(InboxEventRow, { key: 'pending:' + item.event.id, t, event: item.event, onLocate: locateTask, onDecide: decide, onRead: markItemRead, onDiscuss: discussEvent, onOpenSession: openSession, busy })
+            : h(TimelineCard, { key: item.timeline.issueKey, t, timeline: item.timeline, entries: item.entries, onLocate: locateTask, onMarkRead: markRead, readBusy: readBusy === item.timeline.issueKey, onDecide: decide, onRead: markItemRead, onDiscuss: discussEvent, onOpenSession: openSession, busy }))) : null,
+        needsAttention > 0 ? h('span', { className: 'hive-visually-hidden', role: 'status' }, `${t('notifyPending')} ${needsAttention}`) : null)
+    }
+
+    const CAPACITY_PRESETS = [5, 10, 15, 20]
+
+    // T44b capacity controls: 5/10/15/20 presets or a custom value, applied as a
+    // per-run temporary override or persisted as the default, plus a pause that
+    // only blocks new dispatch/backfill. All effects go through the production
+    // capacity entry; the page re-reads the authoritative snapshot after each
+    // action so every displayed number comes from the server.
+    function SettingsPage({ t, callRemote }) {
+      const [state, setState] = useState(null)
+      const [error, setError] = useState(null)
+      const [notice, setNotice] = useState(null)
+      const [busy, setBusy] = useState(false)
+      const [choice, setChoice] = useState('10')
+      const [custom, setCustom] = useState('')
+      const load = useCallback(async () => {
+        try { const result = await callRemote('capacity', {}); setState(result?.settings ?? null); setError(null) }
+        catch (err) { setError(err.message) }
+      }, [callRemote])
+      useEffect(() => {
+        let cancelled = false
+        callRemote('capacity', {}).then(result => { if (!cancelled) setState(result?.settings ?? null) }, err => { if (!cancelled) setError(err.message) })
+        return () => { cancelled = true }
+      }, [callRemote])
+      const chosenValue = () => {
+        if (choice === 'custom') {
+          const parsed = Number(custom)
+          return Number.isSafeInteger(parsed) ? parsed : null
+        }
+        return Number(choice)
+      }
+      const run = async (method, args, okNotice) => {
+        setBusy(true)
+        try {
+          const result = await callRemote(method, args)
+          setState(result?.settings ?? null)
+          setNotice(okNotice)
+          setError(null)
+        } catch (err) {
+          setError(err.message)
+          setNotice(null)
+        } finally {
+          setBusy(false)
+        }
+      }
+      const invalidCustom = choice === 'custom' && chosenValue() === null
+      return h('div', { className: 'hive-shell' },
+        h('header', { className: 'hive-header' },
+          h('div', null, h('h1', { className: 'hive-title' }, t('navSettings')), h('p', { className: 'hive-subtitle' }, t('settingsSubtitle'))),
+          h('button', { type: 'button', className: 'hive-btn', onClick: () => load(), disabled: busy }, t('refresh'))),
+        error ? h('div', { className: 'hive-card' },
+          h('p', { className: 'hive-error', role: 'alert' }, `${t('capacityLoadFailed')}：${error}`),
+          h('div', null, h('button', { type: 'button', className: 'hive-btn', onClick: () => load() }, t('retry')))) : null,
+        !state && !error ? h('div', { className: 'hive-panel hive-empty', role: 'status' }, t('loadingBoard')) : null,
+        state ? h('div', { className: 'hive-card' },
+          h('h2', { className: 'hive-card-title' }, t('capacitySection')),
+          h('div', { className: 'hive-facts' },
+            h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, t('capacityDefaultLabel')), h('span', { className: 'hive-fact-v' }, `${state.defaultCapacity} ${t('seatUnit')}`)),
+            h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, t('capacityOverrideLabel')), h('span', { className: 'hive-fact-v' }, state.overrideCapacity != null ? `${state.overrideCapacity} ${t('seatUnit')}` : t('capacityNoOverride'))),
+            h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, t('capacityGrantableLabel')), h('span', { className: 'hive-fact-v' }, state.paused ? t('capacityGrantablePaused') : `${state.free} ${t('seatUnit')}`)),
+            h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, t('capacityConfiguredFree')), h('span', { className: 'hive-fact-v' }, `${Math.max(0, (state.configuredCapacity ?? 0) - (state.occupied ?? 0))} ${t('seatUnit')}`)),
+            h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, t('capacityPausedLabel')),
+              h('span', { className: 'hive-fact-v' }, state.paused ? h('span', { className: 'hive-badge hive-badge-warn' }, t('capacityPausedBadge')) : t('capacityRunning'))),
+            h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, t('capacityOccupied')), h('span', { className: 'hive-fact-v' }, typeof state.occupied === 'number' ? String(state.occupied) : t('unknown'))),
+            h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, t('capacityFree')), h('span', { className: 'hive-fact-v' }, typeof state.free === 'number' ? String(state.free) : t('unknown'))),
+            state.queue ? h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, t('capacityWaitingSeats')), h('span', { className: 'hive-fact-v' }, `${state.queue.waitingForCapacity ?? 0} ${t('seatUnit')} · ${t('capacityReadyNow')} ${state.queue.ready ?? 0}`)) : null),
+          h('div', { className: 'hive-form', style: { marginTop: 14 } },
+            h('div', { className: 'hive-field' },
+              h('label', { className: 'hive-label', htmlFor: 'hive-capacity-choice' }, t('capacityPresetLabel')),
+              h('select', { id: 'hive-capacity-choice', className: 'hive-select', value: choice, onChange: e => setChoice(e.target.value) },
+                CAPACITY_PRESETS.map(preset => h('option', { key: preset, value: String(preset) }, `${preset} ${t('seatUnit')}`)),
+                h('option', { value: 'custom' }, t('capacityPresetCustom')))),
+            choice === 'custom' ? h('div', { className: 'hive-field' },
+              h('label', { className: 'hive-label', htmlFor: 'hive-capacity-custom' }, t('capacityCustomLabel')),
+              h('input', { id: 'hive-capacity-custom', className: 'hive-input', inputMode: 'numeric', value: custom, onChange: e => setCustom(e.target.value), required: true, autoComplete: 'off' })) : null,
+            h('div', { className: 'hive-owner-actions', style: { marginTop: 4 } },
+              h('button', { type: 'button', className: 'hive-btn hive-btn-primary', disabled: busy || invalidCustom, onClick: () => run('setCapacityOverride', { value: chosenValue() }, t('capacitySaved')) }, t('applyOverride')),
+              h('button', { type: 'button', className: 'hive-btn', disabled: busy || invalidCustom, onClick: () => run('setCapacityDefault', { value: chosenValue() }, t('capacitySaved')) }, t('setDefault')),
+              h('button', { type: 'button', className: 'hive-btn', disabled: busy || state.overrideCapacity == null, onClick: () => run('setCapacityOverride', { value: null }, t('capacityOverrideCleared')) }, t('clearOverride')),
+              h('button', {
+                type: 'button', className: 'hive-btn', disabled: busy,
+                onClick: () => run('setCapacityPaused', { paused: !state.paused }, state.paused ? t('capacityResumedSaved') : t('capacityPausedSaved')),
+              }, state.paused ? t('resumeBackfill') : t('pauseBackfill')))),
+          notice ? h('p', { className: 'hive-notice', role: 'status', style: { margin: '10px 0 0' } }, notice) : null) : null,
+        h(CapabilitiesPage, { t, callRemote }))
+    }
+
+    const ONBOARDING_STEPS = ['wizStepWelcome', 'wizStepModels', 'wizStepSupervision', 'wizStepSpaces', 'wizStepFinish']
+
+    function formatSelectionOf(selection) {
+      if (!selection?.provider || !selection?.model) return null
+      return `${selection.provider}/${selection.model}`
+    }
+
+    /**
+     * Skippable first-run wizard (T53a). Confirms existing Host models, supervision
+     * status and space bindings; binding itself stays on the Project spaces page.
+     * Never scans directories and never asks for node names.
+     */
+    function OnboardingWizard({ t, payload, busy, error, step, setStep, onComplete, onSkip, onGoSpaces, onClose }) {
+      const models = payload?.models ?? null
+      const roles = models?.roles ?? []
+      const sourceKey = { global: 'wizSourceGlobal', repository: 'wizSourceRepository', 'role-default': 'wizSourceRoleDefault', 'host-default': 'wizSourceHostDefault' }
+      const lastStep = ONBOARDING_STEPS.length - 1
+      const spaces = payload?.spaces ?? []
+      return h('div', { className: 'hive-card', style: { maxWidth: 760 } },
+        h('h2', { className: 'hive-card-title' }, t('wizTitle')),
+        h('ol', { className: 'hive-wizard-steps' },
+          ONBOARDING_STEPS.map((key, index) => h('li', {
+            key, className: 'hive-wizard-step',
+            ...(index === step ? { 'aria-current': 'step' } : {}),
+          }, `${t('wizStep')} ${index + 1} · ${t(key)}`))),
+        step === 0 ? h(React.Fragment, null,
+          h('h3', { style: { margin: '4px 0 8px' } }, t('wizWelcomeTitle')),
+          h('p', { className: 'hive-card-desc', style: { margin: 0 } }, t('wizWelcomeBody')))
+        : step === 1 ? h(React.Fragment, null,
+          h('h3', { style: { margin: '4px 0 8px' } }, t('wizModelsTitle')),
+          h('p', { className: 'hive-card-desc', style: { margin: '0 0 8px' } }, t('wizModelsBody')),
+          models && payload?.catalog === null ? h('p', { className: 'hive-card-desc', style: { margin: '0 0 8px' } }, t('wizCatalogUnavailable')) : null,
+          h('table', { className: 'hive-table' },
+            h('thead', null, h('tr', null,
+              h('th', null, t('wizRole')), h('th', null, t('wizModel')), h('th', null, t('wizEffort')), h('th', null, t('wizSource')))),
+            h('tbody', null, roles.map(role => h('tr', { key: role.role },
+              h('td', null, role.label ?? role.role),
+              h('td', null, formatSelectionOf(role.selection) ?? t('wizNoSelection')),
+              h('td', null, role.selection?.reasoningEffort ?? '—'),
+              h('td', null, t(sourceKey[role.source] ?? 'wizSourceHostDefault')))))))
+        : step === 2 ? h(React.Fragment, null,
+          h('h3', { style: { margin: '4px 0 8px' } }, t('wizSupervisionTitle')),
+          h('p', { className: 'hive-card-desc', style: { margin: '0 0 8px' } }, t('wizSupervisionBody')),
+          h('div', { className: 'hive-facts' },
+            h('div', { className: 'hive-fact' },
+              h('span', { className: 'hive-fact-k' }, t('wizSupervisionStatus')),
+              h('span', { className: 'hive-fact-v' }, supervisionLabelOf(payload?.supervision, t)))))
+        : step === 3 ? h(React.Fragment, null,
+          h('h3', { style: { margin: '4px 0 8px' } }, t('wizSpacesTitle')),
+          h('p', { className: 'hive-card-desc', style: { margin: '0 0 8px' } }, t('wizSpacesBody')),
+          spaces.length === 0
+            ? h('p', { className: 'hive-card-desc', style: { margin: 0 } }, t('wizSpacesNone'))
+            : h('ul', { style: { margin: '8px 0 0', paddingLeft: 18 } },
+                spaces.map(space => h('li', { key: space.id, style: { margin: '4px 0' } },
+                  `${space.name} · ${repoListOf(space).length} ${t('repoBoundCount')}`))),
+          h('div', { className: 'hive-wizard-actions' },
+            h('button', { type: 'button', className: 'hive-btn', onClick: onGoSpaces }, t('wizGoSpaces'))))
+        : h(React.Fragment, null,
+          h('h3', { style: { margin: '4px 0 8px' } }, t('wizFinishTitle')),
+          h('p', { className: 'hive-card-desc', style: { margin: 0 } }, t('wizFinishBody'))),
+        error ? h('p', { className: 'hive-error', style: { margin: '12px 0 0' }, role: 'alert' }, error) : null,
+        h('div', { className: 'hive-wizard-nav' },
+          h('div', { style: { display: 'flex', gap: 8 } },
+            step > 0 ? h('button', { type: 'button', className: 'hive-btn', onClick: () => setStep(step - 1) }, t('wizBack')) : null,
+            step < lastStep ? h('button', { type: 'button', className: 'hive-btn hive-btn-primary', onClick: () => setStep(step + 1) }, t('wizNext')) : null),
+          h('div', { style: { display: 'flex', gap: 8 } },
+            onClose ? h('button', { type: 'button', className: 'hive-btn', disabled: busy, onClick: onClose }, t('wizClose')) : null,
+            step === lastStep ? h('button', { type: 'button', className: 'hive-btn hive-btn-primary', disabled: busy, onClick: onComplete }, t('wizComplete')) : null,
+            h('button', { type: 'button', className: 'hive-btn', disabled: busy, onClick: onSkip }, t('wizSkip')))))
+    }
+
+    // T42b global-status entry: one shared background read of the SAME read-only
+    // hive/board snapshot the task board renders, so the sidebar entry and the
+    // board top always use one caliber (board.metrics, null/unknown semantics
+    // included) and no value is re-interpreted. The poll keeps running while
+    // the Web app is open — closing the board page never stops it; background
+    // tabs follow the browser's throttled timer cadence, and the entry catches
+    // up immediately when the window regains visibility. Read-only: no state
+    // write, no daemon process.
+    const ENTRY_POLL_MS = 30_000
+
+    // One serialized, cancellable refresh loop. A refresh in flight never starts
+    // a second one; a failed refresh keeps the last good snapshot AND its time,
+    // so a stale entry is distinguishable from a fresh one. Wake-ups: the owned
+    // interval, window visibility, focus, and the connection reset event (a
+    // reconnected wire repulls immediately). Everything registered here is
+    // released by stop().
+    function createStatusStore({ callBoard }) {
+      let board = null
+      let lastGoodAt = 0
+      let inFlight = false
+      let started = false
+      let releases = []
+      const listeners = new Set()
+      const emit = () => { for (const listener of [...listeners]) listener() }
+      const refresh = async () => {
+        if (inFlight) return
+        inFlight = true
+        try {
+          const next = await callBoard()
+          board = next
+          lastGoodAt = Date.now()
+          emit()
+        } catch { /* keep the last good snapshot and its timestamp */ } finally {
+          inFlight = false
+        }
+      }
+      const tick = () => { void refresh() }
+      const staleTick = () => { if (!document.hidden && Date.now() - lastGoodAt > ENTRY_POLL_MS * 1.5) tick() }
+      return {
+        start() {
+          if (started) return
+          started = true
+          tick()
+          // The owned interval lives in this component's lifecycle, not in a
+          // host-managed timer seat, so nothing outside can silently clear it;
+          // stop() clears it on unmount.
+          const interval = window.setInterval(tick, ENTRY_POLL_MS)
+          const onVisible = () => { if (!document.hidden) tick() }
+          document.addEventListener('visibilitychange', onVisible)
+          window.addEventListener('focus', staleTick)
+          window.addEventListener('pointerdown', staleTick, { passive: true })
+          window.addEventListener('keydown', staleTick, { passive: true })
+          releases = [
+            () => window.clearInterval(interval),
+            () => document.removeEventListener('visibilitychange', onVisible),
+            () => window.removeEventListener('focus', staleTick),
+            () => window.removeEventListener('pointerdown', staleTick),
+            () => window.removeEventListener('keydown', staleTick),
+          ]
+        },
+        stop() { for (const release of releases) release(); releases = []; started = false },
+        kick() { if (started) tick() },
+        subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener) },
+        snapshot() { return board },
+      }
+    }
+
+    // The sidebar row is shell-owned and exposes no per-entry action event (only
+    // analytics trackEntryClick), so the entry listens for clicks on its host row
+    // button — a disposable DOM listener with cleanup — and publishes here. Only
+    // clicking THIS entry lands on the board tab; generic panel re-activation
+    // never touches tab/filter/scroll state.
+    function createEntryClickBus() {
+      const listeners = new Set()
+      return {
+        emit: () => { for (const fn of [...listeners]) fn() },
+        subscribe: fn => { listeners.add(fn); return () => listeners.delete(fn) },
+      }
+    }
+
+    function HiveStatusTrailing({ t, wide, statusStore, entryClicks }) {
+      const [, bump] = useState(0)
+      const hostRef = useRef(null)
+      // Arm the background poll from the always-mounted sidebar component: the
+      // trailing row lives for the whole Web session, and the returned cleanup
+      // releases the interval and listeners on unmount.
+      useEffect(() => { statusStore.start(); return () => statusStore.stop() }, [statusStore])
+      useEffect(() => statusStore.subscribe(() => bump(n => n + 1)), [statusStore])
+      useEffect(() => {
+        const row = hostRef.current?.closest?.('button')
+        if (!row) return undefined
+        const onClick = () => entryClicks.emit()
+        row.addEventListener('click', onClick)
+        return () => row.removeEventListener('click', onClick)
+      }, [entryClicks])
+      const snapshot = statusStore.snapshot()
+      const metrics = snapshot?.metrics ?? null
+      // The host span always renders so the row-click listener stays attached
+      // even before the first snapshot arrives.
+      if (!metrics) return h('span', { ref: hostRef, className: 'hive-trail', 'aria-hidden': true })
+      const supInfo = snapshot?.supervision ?? null
+      const supStatus = supInfo?.status ?? (typeof metrics.supervision === 'string' ? metrics.supervision : 'unavailable')
+      const supLabel = supervisionLabelOf(supInfo ?? metrics.supervision, t)
+      const trailTitle = `${t('trailTitle')} · ${t('supCurrentLabel')}：${supLabel}`
+      const text = value => (typeof value === 'number' ? String(value) : t('unknown'))
+      const occupied = metrics.occupancy?.occupied
+      const pending = metrics.pending
+      if (!wide) {
+        return h('span', { ref: hostRef, className: 'hive-trail', title: trailTitle, 'data-supervision': supStatus },
+          h('style', null, SIDEBAR_STATUS_CSS),
+          h('span', { className: 'hive-trail-mini' }, `${text(occupied)}·${text(pending)}`))
+      }
+      return h('span', { ref: hostRef, className: 'hive-trail', title: trailTitle, 'data-supervision': supStatus },
+        h('style', null, SIDEBAR_STATUS_CSS),
+        h('span', { className: 'hive-trail-chip' }, `${t('trailOccupancy')} ${text(occupied)}`),
+        h('span', { className: 'hive-trail-chip hive-trail-chip-pending' }, `${t('trailPending')} ${text(pending)}`),
+        h('span', { className: 'hive-trail-chip hive-trail-chip-supervision' }, `${t('trailSupervision')} ${supLabel}`))
+    }
+
+    const HIVE_TABS = [['board', 'navBoard'], ['inbox', 'navInbox'], ['spaces', 'navSpaces'], ['settings', 'navSettings']]
+
+    function HivePanel({ t, callRemote, openSession, startConsult, discuss, handoffUnclaimed, prepareDraft, entryClicks }) {
+      const [tab, setTab] = useState('board')
+      // undefined = loading, null = failed (board opens), object = onboarding payload.
+      const [onboarding, setOnboarding] = useState(undefined)
+      const [wizardResume, setWizardResume] = useState(false)
+      const [wizardBusy, setWizardBusy] = useState(false)
+      const [wizardError, setWizardError] = useState(null)
+      const [wizardStep, setWizardStep] = useState(0)
+      // Going to Project spaces only to bind is NOT a skip: the wizard keeps its
+      // pending state and original step, and collapses into a chip until the user
+      // chooses "Continue first-time setup".
+      const [wizardMinimized, setWizardMinimized] = useState(false)
+      useEffect(() => {
+        let live = true
+        callRemote('onboarding', {}).then(value => { if (live) setOnboarding(value) }).catch(() => { if (live) setOnboarding(null) })
+        return () => { live = false }
+      }, [callRemote])
+      const refreshOnboarding = () => callRemote('onboarding', {}).then(value => setOnboarding(value)).catch(() => setOnboarding(null))
+      const finishOnboarding = complete => async () => {
+        setWizardBusy(true)
+        setWizardError(null)
+        try { await callRemote(complete ? 'completeOnboarding' : 'skipOnboarding', {}) } catch (error) { setWizardBusy(false); setWizardError(error?.message ?? t('wizActionFailed')); return }
+        setWizardBusy(false)
+        setWizardResume(false)
+        setWizardMinimized(false)
+        await refreshOnboarding()
+      }
+      const goSpaces = () => {
+        setWizardError(null)
+        setWizardMinimized(true)
+        setTab('spaces')
+      }
+      const restoreWizard = async () => {
+        setWizardError(null)
+        await refreshOnboarding()
+        setWizardMinimized(false)
+      }
+      const wizardPending = onboarding?.state?.status === 'pending'
+      const wizardVisible = wizardPending || wizardResume
+      // Clicking the sidebar global-status entry always lands on the task board;
+      // every other return path keeps the current tab, filters and scroll.
+      useEffect(() => entryClicks.subscribe(() => setTab('board')), [entryClicks])
+      // 收件箱角标：重大/待办事件里提醒尚未送达的数量，随标签切换刷新一次。
+      const [inboxBadge, setInboxBadge] = useState(null)
+      useEffect(() => {
+        let cancelled = false
+        callRemote('inbox', {}).then(snap => {
+          if (cancelled) return
+          // 角标 = 未读的重要变化时间线数（含已读后再次变化的），不是提醒投递故障数。
+          setInboxBadge(snap?.unread?.timelines ?? 0)
+        }, () => { if (!cancelled) setInboxBadge(null) })
+        return () => { cancelled = true }
+      }, [callRemote, tab])
+      // 点击事件定位任务：复用 #54 的详情抽屉与原生定位，不开第二套任务视图。
+      // 看板页挂载时从 tab 级 UI 状态恢复抽屉，直接跳到同一完整仓工单的详情。
+      const locateTask = (issueKey) => {
+        if (typeof issueKey !== 'string' || issueKey === '') return
+        writeBoardUi({ drawer: { key: issueKey, open: true } })
+        setTab('board')
+      }
+      return h('div', { className: 'hive-page' },
+        h('style', null, PANEL_SCOPED_CSS + INBOX_TIMELINE_CSS),
+        h('div', { className: 'hive-shell' },
+          onboarding === undefined
+            ? h('div', { className: 'hive-card' }, h('p', { className: 'hive-card-desc', style: { margin: 0 } }, t('wizLoading')))
+            : h(React.Fragment, null,
+                  onboarding?.state?.status === 'skipped'
+                    ? h('div', { className: 'hive-banner' },
+                        h('span', null, t('wizResumeBanner')),
+                        h('button', { type: 'button', className: 'hive-btn', onClick: () => setWizardResume(true) }, t('wizResume')))
+                    : null,
+                  h('div', { className: 'hive-tabs', role: 'tablist', 'aria-label': t('title') },
+                    HIVE_TABS.map(([id, key]) => h('button', {
+                      key: id, type: 'button', role: 'tab', id: `hive-tab-${id}`,
+                      className: 'hive-tab', 'aria-selected': tab === id, 'aria-controls': `hive-panel-${id}`,
+                      onClick: () => setTab(id),
+                    }, t(key), id === 'inbox' && inboxBadge ? h('span', { className: 'hive-tab-badge' }, String(inboxBadge)) : null))),
+                  h('div', { role: 'tabpanel', id: `hive-panel-${tab}`, 'aria-labelledby': `hive-tab-${tab}` },
+                    tab === 'board' ? h(BoardPage, { t, callRemote, openSession, startConsult, discuss, handoffUnclaimed })
+                      : tab === 'inbox' ? h(InboxPage, { t, callRemote, locateTask, openSession, discuss, prepareDraft })
+                      : tab === 'spaces' ? h(SpacesPage, { t, callRemote, openSession, startConsult })
+                      : h(SettingsPage, { t, callRemote })),
+                  wizardVisible && wizardMinimized
+                    ? h('div', { className: 'hive-wizard-chip' },
+                        h('button', { type: 'button', className: 'hive-btn hive-btn-primary', onClick: restoreWizard }, t('wizResume')))
+                    : null,
+                  wizardVisible && !wizardMinimized
+                    ? h('div', { className: 'hive-wizard-overlay' },
+                        h(OnboardingWizard, {
+                          t, payload: onboarding, busy: wizardBusy, error: wizardError,
+                          step: wizardStep, setStep: setWizardStep,
+                          onComplete: finishOnboarding(true), onSkip: finishOnboarding(false),
+                          onGoSpaces: goSpaces,
+                          onClose: wizardResume ? () => setWizardResume(false) : null,
+                        }))
+                    : null)))
+    }
+
+    return {
+      inject: ['slots', 'layout', 'connection', 'locale'],
+      apply(ctx) {
+        ctx.effect(() => ctx.locale.register(NS, PANEL_DICTS), 'ghost-hive: panel dictionaries')
+        ctx.effect(() => ctx.locale.register(DIAG_NS, DIAG_DICTS), 'ghost-hive: diagnostics dictionaries')
+        const t = ctx.locale.bind(NS)
+        const tDiag = ctx.locale.bind(DIAG_NS)
+        const callRemote = async (method, args) => {
+          const result = await ctx.connection.rpc.call('/api', 'hive/' + method, { args })
+          if (!result?.ok) {
+            const err = new Error(result?.error?.message ?? 'hive/' + method + ' failed')
+            err.code = result?.error?.code
+            throw err
+          }
+          return result.value
+        }
+        const openSession = (sessionId) => {
+          const nav = ctx.get('uiWorkspace')
+          if (nav?.openSession) nav.openSession(sessionId)
+        }
+        const startConsult = (workspaceId, repoName) => {
+          const nav = ctx.get('uiWorkspace')
+          if (!nav?.startSession) return
+          nav.startSession(workspaceId, {
+            prompt: `请使用 hive_consult_owner 咨询「${repoName}」仓库负责人（repository: "${workspaceId}"）：<在此填写问题>`,
+            clearPreviousDraft: false,
+          })
+        }
+        // T43b board hand-off (Q8、70): append the full issue reference to the owning
+        // space manager's UNSENT native draft, then jump to that session only.
+        // Never takes over, never executes, never writes any other session; the
+        // existing draft text and attachments are kept (whenDraftExists: 'append').
+        // The draft is applied before the navigation jump so a failure keeps the
+        // user on the board with a real, visible receipt.
+        //
+        // Receipt discipline: only the exact 'applied' result proves the draft
+        // landed; 'preserved'/'blocked' prove it did NOT. A locate timeout is
+        // reported as PENDING (may have landed) instead of a false "unwritten",
+        // so the user verifies before any retry and no duplicate append happens.
+        const appendManagerDraft = async (target, prompt) => {
+          if (typeof target !== 'string' || target.trim() === '') {
+            return { ok: false, message: t('handoffNoTarget').replace('{space}', '') }
+          }
+          const sessions = ctx.get('sessions')
+          const conversation = ctx.get('conversation')
+          if (!sessions || typeof sessions.using !== 'function'
+            || !conversation?.input || typeof conversation.input.requestDraftInitialization !== 'function') {
+            return { ok: false, message: `${t('handoffFailed')}：native draft append is unavailable` }
+          }
+          let result
+          try {
+            await withTimeout(sessions.using(target, { source: 'ghost-hive-handoff' }, (reference) => {
+              result = conversation.input.requestDraftInitialization(reference.binding, {
+                prompt,
+                // Append after any existing text; existing attachments stay untouched.
+                whenDraftExists: 'append',
+              })
+            }), 15_000, 'handoff-timeout')
+          } catch (error) {
+            if (String(error?.message ?? error) === 'handoff-timeout') {
+              return { pending: true, message: t('handoffPending') }
+            }
+            return { ok: false, message: `${t('handoffFailed')}：${error?.message ?? error}` }
+          }
+          if (result !== 'applied') {
+            // 'preserved'/'blocked' are exact receipts too: the draft was NOT appended.
+            return { ok: false, message: `${t('handoffFailed')}：draft not appended (${String(result)})` }
+          }
+          const nav = ctx.get('uiWorkspace')
+          if (nav?.openSession) nav.openSession(target)
+          return { ok: true }
+        }
+        const discussWithManager = async (row) => {
+          if (!row?.manager?.sessionId) {
+            return { ok: false, message: t('handoffNoTarget').replace('{space}', row?.spaceName ?? row?.spaceId ?? '') }
+          }
+          let plan
+          try {
+            plan = await callRemote('handoff', { spaceId: row.spaceId, reference: row.url })
+          } catch {
+            return { ok: false, message: t('handoffNoTarget').replace('{space}', row.spaceName ?? row.spaceId) }
+          }
+          if (plan.managerSessionId !== row.manager.sessionId) {
+            return { ok: false, message: t('handoffNoTarget').replace('{space}', row.spaceName ?? row.spaceId) }
+          }
+          return appendManagerDraft(plan.managerSessionId, handoffPromptOf(row, t))
+        }
+        // Unclaimed-issue hand-off (Q8): explicit space choice + full reference,
+        // validated read-only by the hive/handoff Remote endpoint (bound-repo
+        // check + trusted claimed manager + live workspace membership). Only the
+        // draft append happens client-side; nothing is taken over or created.
+        const handoffUnclaimed = async (spaceId, reference) => {
+          if (typeof spaceId !== 'string' || spaceId.trim() === '') {
+            return { ok: false, message: t('handoffUnclaimedSpaceRequired') }
+          }
+          let plan
+          try {
+            plan = await callRemote('handoff', { spaceId: spaceId.trim(), reference: String(reference ?? '').trim() })
+          } catch (error) {
+            return { ok: false, message: error?.message ?? String(error) }
+          }
+          const prompt = [
+            t('handoffPromptLead'),
+            `- ${t('handoffPromptItem')}：${plan.repoKey}#${plan.number}${t('handoffPromptUnclaimedNote')}`,
+            `- ${t('handoffPromptLink')}：${plan.url}`,
+          ].join('\n')
+          return appendManagerDraft(plan.managerSessionId, prompt)
+        }
+        const prepareDraft = async (item, mode) => {
+          const target = item?.sessionId
+          if (typeof target !== 'string' || target.trim() === '') return { tone: 'error', message: t('deliveryNoSession') }
+          const prompt = mode === 'delivery' ? item?.deliverHint : item?.approvalCommand
+          if (typeof prompt !== 'string' || prompt.trim() === '') return { tone: 'error', message: t('deliveryDraftUnavailable') }
+          const sessions = ctx.get('sessions')
+          const conversation = ctx.get('conversation')
+          if (!sessions || typeof sessions.using !== 'function'
+            || !conversation?.input || typeof conversation.input.requestDraftInitialization !== 'function') {
+            return { tone: 'error', message: t('deliveryDraftUnavailable') }
+          }
+          let result
+          try {
+            await withTimeout(sessions.using(target, { source: 'ghost-hive-delivery-approval' }, (reference) => {
+              result = conversation.input.requestDraftInitialization(reference.binding, {
+                prompt,
+                // Append after any existing text; existing attachments stay untouched.
+                whenDraftExists: 'append',
+              })
+            }), 15_000, 'delivery-draft-timeout')
+          } catch (error) {
+            if (String(error?.message ?? error) === 'delivery-draft-timeout') return { tone: 'warn', message: t('deliveryDraftPending') }
+            return { tone: 'error', message: t('deliveryDraftBlocked') + '：' + (error?.message ?? error) }
+          }
+          if (result !== 'applied') {
+            return { tone: 'error', message: (result === 'preserved' ? t('deliveryDraftPreserved') : t('deliveryDraftBlocked')) + ' (' + String(result) + ')' }
+          }
+          ctx.get('uiWorkspace')?.openSession?.(target)
+          return { tone: 'ok', message: t('deliveryDraftApplied') }
+        }
+        const entryClicks = createEntryClickBus()
+        const statusStore = createStatusStore({
+          callBoard: () => callRemote('board', {}),
+        })
+        ctx.effect(() => () => statusStore.stop(), 'ghost-hive: status store lifecycle')
+        // A reconnected wire repulls immediately (official connection event).
+        if (typeof ctx.on === 'function') {
+          ctx.effect(() => ctx.on('connection/reset', () => statusStore.kick()), 'ghost-hive: refresh on reconnect')
+        }
+        ctx.effect(() => ctx.slots.inject('main', () => ctx.slots.register({
+          name: 'main', key: PANEL_ID, locale: NS, inject: () => ({ t, callRemote, openSession, startConsult, discuss: discussWithManager, handoffUnclaimed, prepareDraft, entryClicks }),
+        }, HivePanel)), 'ghost-hive: main panel')
+        ctx.effect(() => ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
+          name: 'sidebar.panellist', id: PANEL_ID, order: 20, label: () => t('panel'), locale: NS,
+        }, () => h(HiveMark, { size: 20 }))), 'ghost-hive: sidebar entry')
+        ctx.effect(() => ctx.slots.inject('sidebar.panellist.trailing', () => ctx.slots.register({
+          name: 'sidebar.panellist.trailing', id: PANEL_ID, locale: NS,
+          inject: () => ({ t, statusStore, entryClicks }),
+        }, HiveStatusTrailing)), 'ghost-hive: sidebar status entry')
+
+        {
+          const t = tDiag
+          const { store, refresh } = createSnapshotStore(callRemote)
+          const copy = async text => {
+            if (navigator.clipboard?.writeText) return navigator.clipboard.writeText(text)
+            const area = document.createElement('textarea')
+            area.value = text
+            area.setAttribute('readonly', '')
+            area.style.position = 'fixed'
+            area.style.opacity = '0'
+            document.body.appendChild(area)
+            area.select()
+            const ok = document.execCommand('copy')
+            area.remove()
+            if (!ok) throw new Error(t('copyUnavailable'))
+          }
+          // T58b retry hand-off draft (#55 discipline): append the pre-filled #27
+          // recovery instruction to the space manager session's UNSENT draft.
+          // Never a send, never a dispatch; existing draft text and attachments
+          // stay untouched (whenDraftExists: 'append'). Only the exact 'applied'
+          // receipt proves the draft landed; a locate timeout reports PENDING so
+          // the user verifies before any repeat click.
+          const withTimeout = (promise, ms, message) => {
+            let timer
+            const timeout = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(message)), ms) })
+            return Promise.race([Promise.resolve(promise).finally(() => clearTimeout(timer)), timeout])
+          }
+          const appendDraft = async (target, prompt) => {
+            if (typeof target !== 'string' || target.trim() === '') return { ok: false, message: t('draftFailed') }
+            const sessions = ctx.get('sessions')
+            const conversation = ctx.get('conversation')
+            if (!sessions || typeof sessions.using !== 'function'
+              || !conversation?.input || typeof conversation.input.requestDraftInitialization !== 'function') {
+              return { ok: false, message: t('draftFailed') + 'native draft append is unavailable' }
+            }
+            let result
+            try {
+              await withTimeout(sessions.using(target, { source: 'ghost-hive-recheck-retry' }, (reference) => {
+                result = conversation.input.requestDraftInitialization(reference.binding, {
+                  prompt,
+                  whenDraftExists: 'append',
+                })
+              }), 15_000, 'recheck-handoff-timeout')
+            } catch (error) {
+              if (String(error?.message ?? error) === 'recheck-handoff-timeout') return { pending: true }
+              return { ok: false, message: t('draftFailed') + String(error?.message ?? error).slice(0, 200) }
+            }
+            if (result !== 'applied') {
+              return { ok: false, message: t('draftFailed') + 'draft not appended (' + String(result) + ')' }
+            }
+            // 停留在诊断页展示回执；由用户自行打开总管会话审阅并发送草稿。
+            return { ok: true }
+          }
+          ctx.effect(() => ctx.slots.inject('settings.section', () => ctx.slots.register({
+            name: 'settings.section', id: 'ghost-hive', order: 60, label: () => t('section'), locale: DIAG_NS,
+            inject: () => ({
+              t,
+              hooks: { diagnostics: store },
+              refresh, copy, appendDraft,
+              recheck: (key, fingerprint, deliveryId) => callRemote('recheck', { key, fingerprint, deliveryId }),
+              retryPlan: (key, fingerprint, deliveryId) => callRemote('retryPlan', { key, fingerprint, deliveryId }),
+            }),
+          }, DiagnosticsSection)), 'ghost-hive: diagnostics settings section')
+        }
+      },
+    }
+  },
+})

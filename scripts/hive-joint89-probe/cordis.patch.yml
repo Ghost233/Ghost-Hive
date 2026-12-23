@@ -1,0 +1,4 @@
+- insert:
+    - id: hive-joint89-probe
+      name: '@local/hive-joint89-probe'
+      config: {}

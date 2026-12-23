@@ -1,0 +1,829 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
+import { openIntegrationMergeStore } from '../plugin/dsh-ghost-hive/lib/integration-merge-store.js'
+import { mergeExecutionPr, IntegrationMergeError, protectedMergeTargetGate, integrationMergeGate } from '../plugin/dsh-ghost-hive/lib/integration-merge.js'
+import { createGhIntegrationMergeAdapter } from '../plugin/dsh-ghost-hive/lib/integration-merge-adapter.js'
+import { reviewEvidenceGate } from '../plugin/dsh-ghost-hive/lib/review.js'
+import { openIterationStore } from '../plugin/dsh-ghost-hive/lib/iteration-store.js'
+import { openWorktreeStore } from '../plugin/dsh-ghost-hive/lib/worktree-store.js'
+import { openExecutionStore } from '../plugin/dsh-ghost-hive/lib/execution-store.js'
+import { openReviewStore, REVIEW_AXES } from '../plugin/dsh-ghost-hive/lib/review-store.js'
+import { openExecutionPrStore } from '../plugin/dsh-ghost-hive/lib/execution-pr-store.js'
+import { openDownstreamReworkStore } from '../plugin/dsh-ghost-hive/lib/downstream-rework-store.js'
+import { ensureIterationBranch, prepareIssueWorktree } from '../plugin/dsh-ghost-hive/lib/worktree.js'
+
+const execFileAsync = promisify(execFile)
+
+test('an explicitly unprotected branch does not need plan-gated rule endpoints', async () => {
+  const branch = 'iteration/test'
+  const branchEndpoint = 'repos/acme-org/service/branches/iteration%2Ftest'
+  const calls = []
+  const adapter = createGhIntegrationMergeAdapter({
+    exec: async (file, args) => {
+      if (file === 'git') return { stdout: '!env GH_CONFIG_DIR=/tmp/hive-test-gh gh auth git-credential\n' }
+      calls.push(args.at(-1))
+      if (args.at(-1) === branchEndpoint) return { stdout: JSON.stringify({ name: branch, protected: false }) }
+      throw new Error('Upgrade to GitHub Pro or make this repository public to enable this feature. (HTTP 403)')
+    },
+  })
+  const request = { worktreePath: '/tmp', host: 'github.com', owner: 'acme-org', repo: 'service', branch }
+  assert.deepEqual(await adapter.readProtection(request), {})
+  assert.deepEqual(calls, [branchEndpoint])
+})
+
+async function git(cwd, args, options = {}) {
+  return execFileAsync('git', ['-C', cwd, ...args], { maxBuffer: 8 * 1024 * 1024, ...options })
+}
+
+/** Route Git fetch to the fixture's local bare remote while preserving real FETCH_HEAD and tracking refs. */
+function localFetchExec(localRemote, env) {
+  return async (file, args, options) => {
+    if (file !== 'git' || !args.includes('fetch')) return execFileAsync(file, args, { ...options, env })
+    const fetchIndex = args.indexOf('fetch')
+    const remote = args[fetchIndex + 2]
+    const branch = args[fetchIndex + 3]
+    const cwd = args[args.indexOf('-C') + 1]
+    const result = await execFileAsync(file, [...args.slice(0, fetchIndex), 'fetch', '--no-tags', localRemote, branch], { ...options, env })
+    const head = (await execFileAsync('git', ['-C', cwd, 'rev-parse', 'FETCH_HEAD'], { env })).stdout.trim()
+    await execFileAsync('git', ['-C', cwd, 'update-ref', `refs/remotes/${remote}/${branch}`, head], { env })
+    return result
+  }
+}
+
+async function initFixture() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-hive-merge-'))
+  const remote = path.join(root, 'remote.git')
+  const seed = path.join(root, 'seed')
+  const checkout = path.join(root, 'checkout')
+  await execFileAsync('git', ['init', '--bare', remote])
+  fs.mkdirSync(seed)
+  await git(seed, ['init', '-b', 'main'])
+  await git(seed, ['config', 'user.email', 'hive@example.test'])
+  await git(seed, ['config', 'user.name', 'Hive Test'])
+  fs.writeFileSync(path.join(seed, '.gitignore'), '.worktree/\n')
+  fs.writeFileSync(path.join(seed, 'README.md'), '# fixture\n')
+  await git(seed, ['add', '.'])
+  await git(seed, ['commit', '-m', 'initial'])
+  await git(seed, ['remote', 'add', 'origin', remote])
+  await git(seed, ['push', 'origin', 'main'])
+  await git(seed, ['checkout', '-b', 'dev'])
+  fs.writeFileSync(path.join(seed, 'dev.txt'), 'dev base\n')
+  await git(seed, ['add', '.'])
+  await git(seed, ['commit', '-m', 'dev base'])
+  await git(seed, ['push', 'origin', 'dev'])
+  await execFileAsync('git', ['clone', remote, checkout])
+  await git(checkout, ['remote', 'set-url', 'origin', 'https://github.com/acme-org/service.git'])
+  await git(checkout, ['config', 'user.email', 'hive@example.test'])
+  await git(checkout, ['config', 'user.name', 'Hive Test'])
+  return { root, remote, checkout: fs.realpathSync(checkout) }
+}
+
+function cleanup(t, ...fixtures) {
+  t.after(() => { for (const fixture of fixtures) fs.rmSync(fixture.root, { recursive: true, force: true }) })
+}
+
+function makeSpace(checkout, id = 'space-1') {
+  return {
+    id,
+    name: 'Alpha 单仓空间',
+    homeRepoMode: false,
+    repo: {
+      workspaceId: `ws-${id}`,
+      workspaceTitle: 'checkout',
+      workspacePath: checkout,
+      repoName: 'service',
+      displayName: 'service',
+      remote: { name: 'origin', url: 'https://github.com/acme-org/service.git', host: 'github.com', owner: 'acme-org', repo: 'service' },
+      account: { status: 'verified', login: 'alice', host: 'github.com' },
+      devBranch: { name: 'dev', source: 'remote', ref: 'refs/remotes/origin/dev', remote: 'origin' },
+      owner: { id: 'owner-1', role: 'repo-owner', displayName: 'service 仓库负责人', sessionId: null },
+    },
+  }
+}
+
+function makeIntake({ number = 21, title = '执行并合并' } = {}) {
+  return {
+    id: `intake-github.com/acme-org/service-${number}`,
+    spaceId: 'space-1',
+    spaceName: 'Alpha 单仓空间',
+    mainSessionId: 'session-main-1',
+    repoKey: 'github.com/acme-org/service',
+    host: 'github.com',
+    owner: 'acme-org',
+    repo: 'service',
+    number,
+    url: `https://github.com/acme-org/service/issues/${number}`,
+    title,
+    issueState: 'OPEN',
+    parentKey: 'github.com/acme-org/service#14',
+    takeover: { state: 'taken-over', takenOverAt: '2026-12-21T10:00:00.000Z', sessionId: 'session-main-1', model: null },
+    startIntent: { requested: true, requestedAt: '2026-12-21T10:00:01.000Z', sessionId: 'session-main-1', model: null },
+    activity: [],
+    createdAt: '2026-12-21T10:00:00.000Z',
+    updatedAt: '2026-12-21T10:00:01.000Z',
+  }
+}
+
+function completedAxes() {
+  return Object.fromEntries(REVIEW_AXES.map(key => [key, { checked: true, evidence: `${key}: 对照原工单与候选提交逐项核对。` }]))
+}
+
+/** Register one fully verified execution PR record directly (delivery itself is #40's covered path). */
+function seedCreatedPrRecord({ prStore, space, intake, execution, review, iteration, worktreePath, branch, candidateCommit, number }) {
+  const { record } = prStore.register({
+    spaceId: space.id,
+    issueKey: `${intake.repoKey}#${intake.number}`,
+    repoKey: intake.repoKey,
+    host: intake.host,
+    owner: intake.owner,
+    repo: intake.repo,
+    number: intake.number,
+    executionId: execution.id,
+    reviewId: review.id,
+    iterationId: iteration.id,
+    worktreePath,
+    branch,
+    baseBranch: iteration.branch,
+    candidateCommit,
+    title: `${intake.title} (${intake.repo}#${intake.number})`,
+    body: 'fixture body',
+  })
+  return prStore.update(record.id, next => {
+    next.status = 'created'
+    next.pr = { number, url: `https://github.com/acme-org/service/pull/${number}` }
+    next.verification = {
+      number,
+      url: `https://github.com/acme-org/service/pull/${number}`,
+      baseRepo: 'acme-org/service',
+      baseRefName: iteration.branch,
+      headRepo: 'acme-org/service',
+      headRefName: branch,
+      headSha: candidateCommit,
+      readAt: new Date().toISOString(),
+    }
+  })
+}
+
+let mergeCounter = 0
+const nextMergeSha = () => (++mergeCounter).toString(16).padStart(40, '0')
+
+/**
+ * Stateful fake merge adapter simulating one remote. Adapters of the same
+ * repository share one `remote` ({ tip, prs }); the tip moves only when a
+ * merge lands, and each PR number remembers its own merge commit.
+ */
+function makeMergeAdapter({ iteration, branch, candidateCommit, events, label = 'A', login = 'alice', overrides = {}, remote = null }) {
+  const prNumber = overrides.prNumber ?? 77
+  const prUrl = `https://github.com/acme-org/service/pull/${prNumber}`
+  const shared = remote ?? { tip: iteration.integrationCommit, prs: new Map() }
+  const calls = { authenticate: 0, readPr: 0, readProtection: 0, readCheckConclusions: 0, inspectIntegrationTip: 0, trialMerge: 0, readMergeParents: 0, merge: 0 }
+  const defaultProtection = {
+    required_status_checks: { contexts: [], strict: false },
+    required_pull_request_reviews: null,
+    required_signatures: null,
+    required_linear_history: false,
+    required_conversation_resolution: false,
+    enforce_admins: false,
+    restrictions: null,
+  }
+  const mark = name => { if (events) events.push(`${label}:${name}`) }
+  const ownSnapshot = () => ({
+    number: prNumber,
+    url: prUrl,
+    state: 'open',
+    merged: false,
+    mergeCommitSha: null,
+    mergeable: true,
+    base: { owner: 'acme-org', repo: 'service' },
+    baseRefName: iteration.branch,
+    head: { owner: 'acme-org', repo: 'service' },
+    headRefName: branch,
+    headSha: candidateCommit,
+  })
+  const adapter = {
+    async authenticate() { calls.authenticate += 1; mark('auth'); if (overrides.authError) throw overrides.authError; return { login } },
+    async readPr() {
+      calls.readPr += 1; mark('readPr')
+      const own = ownSnapshot()
+      const landed = shared.prs.get(prNumber)
+      if (overrides.readPr) return overrides.readPr(own)
+      return landed ? { ...own, state: 'closed', merged: true, mergeCommitSha: landed } : own
+    },
+    async readProtection() {
+      calls.readProtection += 1; mark('readProtection')
+      if (overrides.protectionError) throw overrides.protectionError
+      if (overrides.protection) return overrides.protection
+      if (overrides.protectionAfterFirst && calls.readProtection > 1) return overrides.protectionAfterFirst
+      return defaultProtection
+    },
+    async readCheckConclusions() { calls.readCheckConclusions += 1; mark('readChecks'); return overrides.conclusions ?? [] },
+    async readMergeParents() {
+      calls.readMergeParents += 1; mark('readMergeParents')
+      if (overrides.readMergeParents) return overrides.readMergeParents()
+      // The base is the tip as it was when the merge landed (this adapter's own merge() records it).
+      return { parents: [shared.lastMergeBase ?? iteration.integrationCommit, candidateCommit] }
+    },
+    async inspectIntegrationTip() { calls.inspectIntegrationTip += 1; mark('inspectTip'); return { exists: true, sha: shared.tip } },
+    async trialMerge() { calls.trialMerge += 1; mark('trialMerge'); if (overrides.trialConflict) return { ok: false, conflict: true, tip: null, stdout: '', stderr: 'CONFLICT (content)' }; return { ok: true, conflict: false, tip: shared.tip, stdout: '', stderr: '' } },
+    async merge() {
+      calls.merge += 1; mark('merge')
+      if (overrides.beforeMerge) await overrides.beforeMerge()
+      if (overrides.mergeError) throw overrides.mergeError
+      const sha = nextMergeSha()
+      shared.lastMergeBase = shared.tip
+      shared.prs.set(prNumber, sha)
+      shared.tip = sha
+      return { merged: true, sha }
+    },
+  }
+  return { adapter, calls, shared, ownSnapshot }
+}
+
+async function setupReviewedExecution(t, { number = 21, file = 'feature.js', content = 'export const feature = true\n', passReview = true } = {}) {
+  const fixture = await initFixture()
+  cleanup(t, fixture)
+  const stateDir = path.join(fixture.root, 'state')
+  fs.mkdirSync(stateDir, { recursive: true })
+  const env = { PATH: process.env.PATH, HOME: fixture.root, GIT_CONFIG_NOSYSTEM: '1' }
+  const exec = localFetchExec(fixture.remote, env)
+  const space = makeSpace(fixture.checkout)
+  const intake = makeIntake({ number })
+  const slot = { slotId: `slot-${number}`, status: 'granted', spaceId: space.id, issueKey: `${intake.repoKey}#${intake.number}` }
+  const iterationStore = openIterationStore(path.join(stateDir, 'iterations.json'))
+  const worktreeStore = openWorktreeStore(path.join(stateDir, 'worktrees.json'))
+  const executionStore = openExecutionStore(path.join(stateDir, 'executions.json'))
+  const reviewStore = openReviewStore(path.join(stateDir, 'reviews.json'))
+  const prStore = openExecutionPrStore(path.join(stateDir, 'execution-prs.json'))
+  const mergeStore = openIntegrationMergeStore(path.join(stateDir, 'merges.json'))
+  const ensured = await ensureIterationBranch({ space, intake, store: iterationStore, exec, env })
+  const iteration = ensured.record
+  const prepared = await prepareIssueWorktree({ space, intake, slot, store: worktreeStore, iterationStore, exec, env })
+  const worktreePath = prepared.record.path
+  fs.writeFileSync(path.join(worktreePath, file), content)
+  await git(worktreePath, ['add', '.'])
+  await git(worktreePath, ['commit', '-m', `feat: change for ${number}`])
+  const candidateCommit = (await git(worktreePath, ['rev-parse', 'HEAD'])).stdout.trim()
+  const acquired = executionStore.acquireSeat({ space, intake, slot })
+  executionStore.update(acquired.record.id, next => {
+    next.worktreePath = worktreePath
+    next.branch = prepared.record.branch
+    next.baseCommit = prepared.record.baseCommit
+    next.status = 'settled'
+  })
+  const review = reviewStore.start({
+    space, intake,
+    executionId: acquired.record.id,
+    executorSessionId: `session-executor-${number}`,
+    worktreePath,
+    branch: prepared.record.branch,
+    baseCommit: prepared.record.baseCommit,
+    requirements: { source: intake.url, title: intake.title, body: '工单正文：实现、审查、递交 PR 并合入集成分支。' },
+    reviewer: { sessionId: `session-reviewer-${number}`, agentId: 'reviewer', model: null },
+    candidateCommit,
+  })
+  if (passReview) {
+    reviewStore.submitRound(review.id, {
+      reviewerSessionId: `session-reviewer-${number}`,
+      axes: completedAxes(),
+      findings: [],
+      skills: [],
+      changedFiles: [file],
+      tests: [{ command: 'node --version', exitCode: 0, summary: 'fixture evidence', native: { sessionId: `session-executor-${number}`, seq: 1, head: candidateCommit, cwd: worktreePath } }],
+    })
+  }
+  const execution = executionStore.getByIssue(intake.repoKey, intake.number)
+  const prRecord = seedCreatedPrRecord({ prStore, space, intake, execution, review: reviewStore.getByExecution(execution.id), iteration, worktreePath, branch: prepared.record.branch, candidateCommit, number: 700 + number })
+  return {
+    fixture, stateDir, space, intake, slot, iterationStore, worktreeStore, executionStore, reviewStore, prStore,
+    mergeStore, iteration, prepared, worktreePath, candidateCommit, execution, prRecord, git, exec, env,
+  }
+}
+
+/** Prepare a second issue of the same repository/iteration (must happen before any merge moved the pinned tip). */
+async function prepareSecondIssue(scene, { number, file, content, title, testCommand = 'node --version' }) {
+  const intake = makeIntake({ number, title })
+  const slot = { slotId: `slot-${number}`, status: 'granted', spaceId: scene.space.id, issueKey: `${intake.repoKey}#${intake.number}` }
+  const prepared = await prepareIssueWorktree({ space: scene.space, intake, slot, store: scene.worktreeStore, iterationStore: scene.iterationStore, exec: scene.exec, env: scene.env })
+  const worktreePath = prepared.record.path
+  fs.writeFileSync(path.join(worktreePath, file), content)
+  await scene.git(worktreePath, ['add', '.'])
+  await scene.git(worktreePath, ['commit', '-m', `feat: change for ${number}`])
+  const candidateCommit = (await scene.git(worktreePath, ['rev-parse', 'HEAD'])).stdout.trim()
+  const acquired = scene.executionStore.acquireSeat({ space: scene.space, intake, slot })
+  scene.executionStore.update(acquired.record.id, next => {
+    next.worktreePath = worktreePath
+    next.branch = prepared.record.branch
+    next.baseCommit = prepared.record.baseCommit
+    next.status = 'settled'
+  })
+  const review = scene.reviewStore.start({
+    space: scene.space, intake, executionId: acquired.record.id, executorSessionId: `session-executor-${number}`,
+    worktreePath, branch: prepared.record.branch, baseCommit: prepared.record.baseCommit,
+    requirements: { source: intake.url, title: intake.title, body: 'body' },
+    reviewer: { sessionId: `session-reviewer-${number}`, agentId: 'reviewer', model: null },
+    candidateCommit,
+  })
+  scene.reviewStore.submitRound(review.id, {
+    reviewerSessionId: `session-reviewer-${number}`, axes: completedAxes(), findings: [], skills: [], changedFiles: [file],
+    tests: [{ command: testCommand, exitCode: 0, summary: 'evidence', native: { sessionId: `session-executor-${number}`, seq: number, head: candidateCommit, cwd: worktreePath } }],
+  })
+  const execution = scene.executionStore.getByIssue(intake.repoKey, intake.number)
+  const prRecord = seedCreatedPrRecord({ prStore: scene.prStore, space: scene.space, intake, execution, review: scene.reviewStore.getByExecution(execution.id), iteration: scene.iteration, worktreePath, branch: prepared.record.branch, candidateCommit, number: 700 + number })
+  return { intake, slot, prepared, worktreePath, candidateCommit, execution, prRecord, review: scene.reviewStore.getByExecution(execution.id) }
+}
+
+function mergeArgs(scene, overrides = {}) {
+  return {
+    space: scene.space, intake: scene.intake, executionStore: scene.executionStore, reviewStore: scene.reviewStore,
+    iterationStore: scene.iterationStore, prStore: scene.prStore, mergeStore: scene.mergeStore,
+    mergeAdapter: overrides.mergeAdapter, exec: scene.exec, env: scene.env,
+    ...overrides,
+  }
+}
+
+async function rejectsWith(promise, code) {
+  await assert.rejects(promise, error => error?.code === code)
+}
+
+test('merge store round-trips pending and merged records and rejects invalid documents', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-hive-merge-store-'))
+  try {
+    const file = path.join(root, 'merges.json')
+    const store = openIntegrationMergeStore(file)
+    const input = {
+      spaceId: 'space-1', issueKey: 'github.com/acme-org/service#21', repoKey: 'github.com/acme-org/service',
+      host: 'github.com', owner: 'acme-org', repo: 'service', number: 21,
+      executionId: 'execution-1', reviewId: 'review-1', iterationId: 'iteration-1', executionPrId: 'execution-pr-1',
+      worktreePath: path.join(root, 'wt'), branch: 'hive/work/21', baseBranch: 'dev-service-14',
+      candidateCommit: 'a'.repeat(40), pr: { number: 77, url: 'https://github.com/acme-org/service/pull/77' },
+    }
+    const { record, created } = store.register(input)
+    assert.equal(created, true)
+    assert.equal(store.register(input).created, false)
+    store.update(record.id, next => {
+      next.expectedBaseTip = 'b'.repeat(40)
+      next.expectedChecks = { rerun: [], reused: [{ command: 'node --version', source: 'review-round-1', reason: 'no overlap' }], affectedBy: [], affectedFiles: ['feature.js'] }
+    })
+    const merged = store.update(record.id, next => {
+      next.status = 'merged'
+      next.merge = { commit: 'c'.repeat(40), baseTipBefore: 'b'.repeat(40), baseTipAfter: 'c'.repeat(40), method: 'merge', mergedAt: new Date().toISOString(), readBackAt: new Date().toISOString() }
+      next.checks = next.expectedChecks
+      next.prMerge = null
+    })
+    assert.equal(merged.status, 'merged')
+    const reloaded = openIntegrationMergeStore(file)
+    assert.equal(reloaded.list().length, 1)
+    assert.equal(reloaded.lastMergedByIteration('iteration-1').merge.commit, 'c'.repeat(40))
+    assert.equal(reloaded.lastMergedByIteration('iteration-other'), null)
+    assert.throws(() => reloaded.remove(record.id), error => error?.code === 'MERGE_NOT_PENDING')
+    // A pending record carrying a merge snapshot is invalid on load.
+    fs.writeFileSync(file, JSON.stringify({
+      version: 1,
+      merges: [{ ...merged, id: 'bad-1', executionPrId: 'execution-pr-2', status: 'pending-verification', merge: { commit: 'c'.repeat(40) }, checks: null }],
+    }))
+    assert.throws(() => openIntegrationMergeStore(file), /pending record must not carry a merge snapshot/)
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('target gate refuses formal branches and non-active iterations', () => {
+  const repoBinding = { devBranch: { name: 'dev', ref: 'refs/remotes/origin/dev' } }
+  assert.equal(protectedMergeTargetGate({ iteration: { branch: 'main', status: 'active' }, repoBinding }).allowed, false)
+  assert.equal(protectedMergeTargetGate({ iteration: { branch: 'dev', status: 'active' }, repoBinding }).allowed, false)
+  assert.equal(protectedMergeTargetGate({ iteration: { branch: 'dev-service-14', status: 'preparing' }, repoBinding }).allowed, false)
+  const ok = protectedMergeTargetGate({ iteration: { branch: 'dev-service-14', status: 'active' }, repoBinding })
+  assert.equal(ok.allowed, true)
+  assert.match(ok.reason, /迭代集成分支/)
+})
+
+test('merges a verified candidate into the iteration branch and pins the new tip', async t => {
+  const scene = await setupReviewedExecution(t)
+  const { adapter, calls, shared } = makeMergeAdapter({ iteration: scene.iteration, branch: scene.prepared.record.branch, candidateCommit: scene.candidateCommit, overrides: { prNumber: scene.prRecord.pr.number } })
+  const result = await mergeExecutionPr(mergeArgs(scene, { mergeAdapter: adapter }))
+  assert.equal(result.merged, true)
+  assert.equal(result.record.status, 'merged')
+  assert.equal(result.record.merge.baseTipBefore, scene.iteration.integrationCommit)
+  assert.equal(result.record.merge.baseTipAfter, result.record.merge.commit)
+  assert.equal(result.record.merge.baseTipAfter, shared.tip)
+  assert.equal(calls.merge, 1)
+  assert.equal(result.reverify.rerun.length, 0)
+  assert.equal(result.reverify.reused.length, 1)
+  assert.match(result.reverify.reused[0].reason, /无文件重叠/)
+  const iteration = scene.iterationStore.getById(scene.iteration.id)
+  assert.equal(iteration.integrationCommit, result.record.merge.commit)
+  const gate = integrationMergeGate(result.record)
+  assert.equal(gate.integrated, true)
+  assert.equal(gate.formalMergeAuthorized, false)
+  assert.equal(gate.allowed, false)
+  const again = await mergeExecutionPr(mergeArgs(scene, { mergeAdapter: adapter }))
+  assert.equal(again.merged, false)
+  assert.equal(again.settled, true)
+  assert.equal(calls.merge, 1)
+})
+
+test('re-runs recorded verification only on file overlap with an earlier merged candidate', async t => {
+  const scene = await setupReviewedExecution(t, { number: 21, file: 'shared.js', content: 'export const a = 1\n' })
+  const second = await prepareSecondIssue(scene, { number: 22, title: '第二工单', file: 'shared.js', content: 'export const a = 1\nexport const b = 2\n' })
+  const events = []
+  const { adapter: adapter1, shared } = makeMergeAdapter({ iteration: scene.iteration, branch: scene.prepared.record.branch, candidateCommit: scene.candidateCommit, events, label: 'A', overrides: { prNumber: scene.prRecord.pr.number } })
+  const first = await mergeExecutionPr(mergeArgs(scene, { mergeAdapter: adapter1 }))
+  assert.equal(first.merged, true)
+
+  const { adapter: adapter2, calls: calls2 } = makeMergeAdapter({
+    iteration: scene.iteration, branch: second.prepared.record.branch, candidateCommit: second.candidateCommit, events, label: 'B', remote: shared, overrides: { prNumber: second.prRecord.pr.number },
+  })
+  const merged2 = await mergeExecutionPr(mergeArgs({ ...scene, intake: second.intake }, { mergeAdapter: adapter2 }))
+  assert.equal(merged2.merged, true)
+  // The second merge verified against the ACTUAL tip left by the first merge.
+  assert.equal(merged2.reverify.baseTipBefore, first.record.merge.commit)
+  assert.equal(merged2.reverify.rerun.length, 1)
+  assert.equal(merged2.reverify.reused.length, 0)
+  assert.equal(merged2.reverify.affectedBy.length, 1)
+  // affectedBy names the EARLIER merged candidate whose files overlap this one.
+  assert.equal(merged2.reverify.affectedBy[0].issueKey, `${scene.intake.repoKey}#21`)
+  assert.deepEqual(merged2.reverify.affectedBy[0].overlap, ['shared.js'])
+  assert.equal(calls2.trialMerge, 1)
+  assert.equal(events.includes('B:trialMerge'), true)
+  const iteration = scene.iterationStore.getById(scene.iteration.id)
+  assert.equal(iteration.integrationCommit, merged2.record.merge.commit)
+})
+
+test('serializes two merges of one integration branch; an independent repository merges in parallel', async t => {
+  const scene1 = await setupReviewedExecution(t, { number: 21, file: 'one.js', content: 'export const one = 1\n' })
+  const second = await prepareSecondIssue(scene1, { number: 22, title: '串行第二单', file: 'two.js', content: 'export const two = 2\n' })
+
+  // Independent second repository with its own integration branch.
+  const fixture2 = await initFixture()
+  cleanup(t, fixture2)
+  const stateDir2 = path.join(fixture2.root, 'state')
+  fs.mkdirSync(stateDir2, { recursive: true })
+  const env2 = { PATH: process.env.PATH, HOME: fixture2.root, GIT_CONFIG_NOSYSTEM: '1' }
+  const exec2 = localFetchExec(fixture2.remote, env2)
+  const space2 = makeSpace(fixture2.checkout, 'space-2')
+  const iterationStore2 = openIterationStore(path.join(stateDir2, 'iterations.json'))
+  const worktreeStore2 = openWorktreeStore(path.join(stateDir2, 'worktrees.json'))
+  const executionStore2 = openExecutionStore(path.join(stateDir2, 'executions.json'))
+  const reviewStore2 = openReviewStore(path.join(stateDir2, 'reviews.json'))
+  const prStore2 = openExecutionPrStore(path.join(stateDir2, 'execution-prs.json'))
+  const mergeStore2 = openIntegrationMergeStore(path.join(stateDir2, 'merges.json'))
+  const intake2 = { ...makeIntake({ number: 31, title: '第二仓并行单' }), spaceId: space2.id, spaceName: space2.name }
+  const slot2 = { slotId: 'slot-31', status: 'granted', spaceId: space2.id, issueKey: `${intake2.repoKey}#${intake2.number}` }
+  const ensured2 = await ensureIterationBranch({ space: space2, intake: intake2, store: iterationStore2, exec: exec2, env: env2 })
+  const iteration2 = ensured2.record
+  const prepared2 = await prepareIssueWorktree({ space: space2, intake: intake2, slot: slot2, store: worktreeStore2, iterationStore: iterationStore2, exec: exec2, env: env2 })
+  fs.writeFileSync(path.join(prepared2.record.path, 'parallel.js'), 'export const p = 1\n')
+  await git(prepared2.record.path, ['add', '.'])
+  await git(prepared2.record.path, ['commit', '-m', 'feat: parallel'])
+  const candidate2 = (await git(prepared2.record.path, ['rev-parse', 'HEAD'])).stdout.trim()
+  const acquired2 = executionStore2.acquireSeat({ space: space2, intake: intake2, slot: slot2 })
+  executionStore2.update(acquired2.record.id, next => {
+    next.worktreePath = prepared2.record.path
+    next.branch = prepared2.record.branch
+    next.baseCommit = prepared2.record.baseCommit
+    next.status = 'settled'
+  })
+  const review2 = reviewStore2.start({
+    space: space2, intake: intake2, executionId: acquired2.record.id, executorSessionId: 'session-executor-2',
+    worktreePath: prepared2.record.path, branch: prepared2.record.branch, baseCommit: prepared2.record.baseCommit,
+    requirements: { source: intake2.url, title: intake2.title, body: 'body' },
+    reviewer: { sessionId: 'session-reviewer-2', agentId: 'reviewer', model: null },
+    candidateCommit: candidate2,
+  })
+  reviewStore2.submitRound(review2.id, {
+    reviewerSessionId: 'session-reviewer-2', axes: completedAxes(), findings: [], skills: [], changedFiles: ['parallel.js'],
+    tests: [{ command: 'node --version', exitCode: 0, summary: 'evidence', native: { sessionId: 'session-executor-2', seq: 4, head: candidate2, cwd: prepared2.record.path } }],
+  })
+  const execution2 = executionStore2.getByIssue(intake2.repoKey, intake2.number)
+  const prRecord2 = seedCreatedPrRecord({ prStore: prStore2, space: space2, intake: intake2, execution: execution2, review: reviewStore2.getByExecution(execution2.id), iteration: iteration2, worktreePath: prepared2.record.path, branch: prepared2.record.branch, candidateCommit: candidate2, number: 731 })
+
+  const events = []
+  let releaseSecond
+  const gateSecond = new Promise(resolve => { releaseSecond = resolve })
+  const { adapter: adapter1, shared: shared1 } = makeMergeAdapter({
+    iteration: scene1.iteration, branch: scene1.prepared.record.branch, candidateCommit: scene1.candidateCommit, events, label: 'A',
+    overrides: { prNumber: scene1.prRecord.pr.number, beforeMerge: async () => { events.push('A:merge-entered'); releaseSecond() } },
+  })
+  const { adapter: adapterB } = makeMergeAdapter({
+    iteration: scene1.iteration, branch: second.prepared.record.branch, candidateCommit: second.candidateCommit, events, label: 'B', remote: shared1,
+    overrides: { prNumber: second.prRecord.pr.number },
+  })
+  const { adapter: adapter2 } = makeMergeAdapter({
+    iteration: iteration2, branch: prepared2.record.branch, candidateCommit: candidate2, events, label: 'C',
+    overrides: { prNumber: prRecord2.pr.number },
+  })
+
+  const firstPromise = mergeExecutionPr(mergeArgs(scene1, { mergeAdapter: adapter1 }))
+  await gateSecond // the first merge is in flight; the second same-branch merge must queue
+  const secondPromise = mergeExecutionPr(mergeArgs({ ...scene1, intake: second.intake }, { mergeAdapter: adapterB }))
+  const parallelPromise = mergeExecutionPr({
+    space: space2, intake: intake2, executionStore: executionStore2, reviewStore: reviewStore2, iterationStore: iterationStore2,
+    prStore: prStore2, mergeStore: mergeStore2, mergeAdapter: adapter2, exec: exec2, env: env2,
+  })
+
+  const [first, mergedB, parallel] = await Promise.all([firstPromise, secondPromise, parallelPromise])
+  assert.equal(first.merged, true)
+  assert.equal(mergedB.merged, true)
+  assert.equal(parallel.merged, true)
+  assert.equal(mergedB.reverify.baseTipBefore, first.record.merge.commit)
+  // Serialization proof on one branch: every event of the first merge precedes the second merge's first event.
+  const firstMergeIndex = events.indexOf('A:merge-entered')
+  const secondStart = events.indexOf('B:auth')
+  assert.notEqual(firstMergeIndex, -1)
+  assert.notEqual(secondStart, -1)
+  assert.ok(secondStart > firstMergeIndex)
+  assert.equal(scene1.mergeStore.list().length, 2)
+  assert.equal(mergeStore2.list().length, 1)
+})
+
+test('refuses with zero merge attempts on every verification axis mismatch', async t => {
+  const run = async (overrideFn, code) => {
+    const scene = await setupReviewedExecution(t)
+    const made = makeMergeAdapter({ iteration: scene.iteration, branch: scene.prepared.record.branch, candidateCommit: scene.candidateCommit, overrides: { prNumber: scene.prRecord.pr.number } })
+    const adapter = overrideFn(made)
+    await rejectsWith(mergeExecutionPr(mergeArgs(scene, { mergeAdapter: adapter })), code)
+    assert.equal(scene.mergeStore.list().length, 0)
+    return scene
+  }
+
+  // Evidence gap: no created PR record for the candidate.
+  {
+    const scene = await setupReviewedExecution(t)
+    scene.prStore = openExecutionPrStore(path.join(scene.stateDir, 'empty-prs.json'))
+    const { adapter } = makeMergeAdapter({ iteration: scene.iteration, branch: scene.prepared.record.branch, candidateCommit: scene.candidateCommit, overrides: { prNumber: scene.prRecord.pr.number } })
+    await rejectsWith(mergeExecutionPr(mergeArgs(scene, { mergeAdapter: adapter })), 'EVIDENCE_GAP')
+  }
+  // Review not passed.
+  {
+    const scene = await setupReviewedExecution(t, { passReview: false })
+    const { adapter } = makeMergeAdapter({ iteration: scene.iteration, branch: scene.prepared.record.branch, candidateCommit: scene.candidateCommit, overrides: { prNumber: scene.prRecord.pr.number } })
+    await rejectsWith(mergeExecutionPr(mergeArgs(scene, { mergeAdapter: adapter })), 'REVIEW_NOT_PASSED')
+  }
+  // Account mismatch and unverified account.
+  await run(made => { made.adapter.authenticate = async () => ({ login: 'mallory' }); return made.adapter }, 'ACCOUNT_MISMATCH')
+  {
+    const scene = await setupReviewedExecution(t)
+    scene.space.repo.account = { status: 'unverified', login: 'alice', host: 'github.com' }
+    const { adapter } = makeMergeAdapter({ iteration: scene.iteration, branch: scene.prepared.record.branch, candidateCommit: scene.candidateCommit, overrides: { prNumber: scene.prRecord.pr.number } })
+    await rejectsWith(mergeExecutionPr(mergeArgs(scene, { mergeAdapter: adapter })), 'ACCOUNT_UNVERIFIED')
+  }
+  // Target mismatch: fresh PR base is the formal branch.
+  await run(made => { made.adapter.readPr = async () => ({ ...made.ownSnapshot(), baseRefName: 'main' }); return made.adapter }, 'TARGET_MISMATCH')
+  // Candidate mismatch: remote head moved off the reviewed commit.
+  await run(made => { made.adapter.readPr = async () => ({ ...made.ownSnapshot(), headSha: 'd'.repeat(40) }); return made.adapter }, 'CANDIDATE_MISMATCH')
+  // PR not open.
+  await run(made => { made.adapter.readPr = async () => ({ ...made.ownSnapshot(), state: 'closed' }); return made.adapter }, 'PR_NOT_OPEN')
+  // Integration tip diverged from the pinned baseline.
+  await run(made => { made.shared.tip = 'e'.repeat(40); return made.adapter }, 'ITERATION_TIP_DIVERGED')
+  // Remote reports a conflict.
+  await run(made => { made.adapter.readPr = async () => ({ ...made.ownSnapshot(), mergeable: false }); return made.adapter }, 'CONFLICT_SUSPECTED')
+  // Protection requires approval (Hive never self-approves).
+  await run(made => { made.adapter.readProtection = async () => ({ required_status_checks: { contexts: [], strict: false }, required_pull_request_reviews: { dismissal_restrictions: {} } }); return made.adapter }, 'PROTECTION_REQUIRES_APPROVAL')
+  // Protection required check not satisfied.
+  await run(made => { made.adapter.readProtection = async () => ({ required_status_checks: { contexts: ['unit-tests'], strict: false }, required_pull_request_reviews: null }); return made.adapter }, 'PROTECTION_CHECK_UNSATISFIED')
+  // Protection unreadable (5xx evidence gap).
+  await run(made => { made.adapter.readProtection = async () => { const e = new Error('gh: HTTP 500'); e.code = 'PROTECTION_UNREADABLE'; throw e }; return made.adapter }, 'PROTECTION_UNREADABLE')
+  // Protection 404 cannot prove "unprotected": read rights / rule completeness unknown.
+  await run(made => { made.adapter.readProtection = async () => { const e = new Error('gh: Not Found (HTTP 404)'); e.code = 'PROTECTION_UNREADABLE'; throw e }; return made.adapter }, 'PROTECTION_UNREADABLE')
+  // Unknown protection rule stays disposition-pending.
+  await run(made => { made.adapter.readProtection = async () => ({ required_status_checks: { contexts: [], strict: false }, future_unknown_rule: { enabled: true } }); return made.adapter }, 'PROTECTION_RULE_UNSUPPORTED')
+  // Known but unsatisfiable-by-Hive rules refuse.
+  await run(made => { made.adapter.readProtection = async () => ({ required_status_checks: { contexts: [], strict: false }, required_signatures: { enabled: true } }); return made.adapter }, 'PROTECTION_RULE_UNSUPPORTED')
+  await run(made => { made.adapter.readProtection = async () => ({ required_status_checks: { contexts: [], strict: true } }); return made.adapter }, 'PROTECTION_RULE_UNSUPPORTED')
+  // mergeable=null is pending verification, never pass.
+  await run(made => { made.adapter.readPr = async () => ({ ...made.ownSnapshot(), mergeable: null }); return made.adapter }, 'MERGEABLE_UNKNOWN')
+  // Protection state changes between the first read and the pre-merge re-check.
+  await run(made => { made.adapter.readProtection = async () => { const calls = ++made.adapter.__rc; return calls > 1 ? { required_status_checks: { contexts: ['unit-tests'], strict: false } } : { required_status_checks: { contexts: [], strict: false } } }; made.adapter.__rc = 0; return made.adapter }, 'PRECHECK_STATE_CHANGED')
+  // Formal branch target refused outright.
+  {
+    const scene = await setupReviewedExecution(t)
+    scene.iterationStore.update(scene.iteration.id, next => { next.branch = 'main' })
+    scene.prStore.update(scene.prRecord.id, next => { next.baseBranch = 'main'; next.verification.baseRefName = 'main' })
+    const iteration = scene.iterationStore.getById(scene.iteration.id)
+    const { adapter } = makeMergeAdapter({ iteration, branch: scene.prepared.record.branch, candidateCommit: scene.candidateCommit, overrides: { prNumber: scene.prRecord.pr.number } })
+    await rejectsWith(mergeExecutionPr(mergeArgs(scene, { mergeAdapter: adapter })), 'FORMAL_BRANCH_REFUSED')
+  }
+  // Local scene drift: candidate moved and dirty worktree.
+  {
+    const scene = await setupReviewedExecution(t)
+    fs.writeFileSync(path.join(scene.worktreePath, 'extra.js'), 'x\n')
+    await git(scene.worktreePath, ['add', '.'])
+    await git(scene.worktreePath, ['commit', '-m', 'chore: drift'])
+    const { adapter } = makeMergeAdapter({ iteration: scene.iteration, branch: scene.prepared.record.branch, candidateCommit: scene.candidateCommit, overrides: { prNumber: scene.prRecord.pr.number } })
+    await rejectsWith(mergeExecutionPr(mergeArgs(scene, { mergeAdapter: adapter })), 'CANDIDATE_MISMATCH')
+  }
+  {
+    const scene = await setupReviewedExecution(t)
+    fs.writeFileSync(path.join(scene.worktreePath, 'dirty.js'), 'dirty\n')
+    const { adapter } = makeMergeAdapter({ iteration: scene.iteration, branch: scene.prepared.record.branch, candidateCommit: scene.candidateCommit, overrides: { prNumber: scene.prRecord.pr.number } })
+    await rejectsWith(mergeExecutionPr(mergeArgs(scene, { mergeAdapter: adapter })), 'WORKTREE_DIRTY')
+  }
+})
+
+test('conflict and failing rerun on impact refuse without merging', async t => {
+  const scene1 = await setupReviewedExecution(t, { number: 21, file: 'shared.js', content: 'export const a = 1\n' })
+  const second = await prepareSecondIssue(scene1, { number: 22, title: '冲突单', file: 'shared.js', content: 'export const a = 999\n', testCommand: 'exit 3' })
+  const { adapter: adapter1, shared } = makeMergeAdapter({ iteration: scene1.iteration, branch: scene1.prepared.record.branch, candidateCommit: scene1.candidateCommit, overrides: { prNumber: scene1.prRecord.pr.number } })
+  const first = await mergeExecutionPr(mergeArgs(scene1, { mergeAdapter: adapter1 }))
+  assert.equal(first.merged, true)
+
+  // Real conflict on the actual integration tip.
+  {
+    const { adapter, calls } = makeMergeAdapter({
+      iteration: scene1.iteration, branch: second.prepared.record.branch, candidateCommit: second.candidateCommit, remote: shared,
+      overrides: { prNumber: second.prRecord.pr.number, trialConflict: true },
+    })
+    await rejectsWith(mergeExecutionPr(mergeArgs({ ...scene1, intake: second.intake }, { mergeAdapter: adapter })), 'CONFLICT_REFUSED')
+    assert.equal(calls.merge, 0)
+  }
+  // Impact rerun failing on the actual integration tip (the recorded command exits non-zero).
+  {
+    const { adapter, calls } = makeMergeAdapter({ iteration: scene1.iteration, branch: second.prepared.record.branch, candidateCommit: second.candidateCommit, remote: shared, overrides: { prNumber: second.prRecord.pr.number } })
+    await rejectsWith(mergeExecutionPr(mergeArgs({ ...scene1, intake: second.intake }, { mergeAdapter: adapter })), 'CHECK_RERUN_FAILED')
+    assert.equal(calls.merge, 0)
+  }
+  assert.equal(scene1.mergeStore.list().length, 1)
+})
+
+test('an uncertain merge stays pending; recovery is read-only only and proves parentage', async t => {
+  const scene = await setupReviewedExecution(t)
+  // First attempt: the merge reply is lost (the remote may or may not have moved).
+  const error = new Error('gh api timeout'); error.code = 'MERGE_UNKNOWN'; error.phase = 'merge'
+  const { adapter: adapter1, shared } = makeMergeAdapter({ iteration: scene.iteration, branch: scene.prepared.record.branch, candidateCommit: scene.candidateCommit, overrides: { prNumber: scene.prRecord.pr.number, mergeError: error } })
+  await rejectsWith(mergeExecutionPr(mergeArgs(scene, { mergeAdapter: adapter1 })), 'MERGE_UNVERIFIED')
+  const pending = scene.mergeStore.list()
+  assert.equal(pending.length, 1)
+  assert.equal(pending[0].status, 'pending-verification')
+  assert.equal(pending[0].lastWritePhase, 'merge')
+
+  // Retry while the remote still sits at the baseline: a momentarily equal tip does NOT prove
+  // the merge missed — no second write ever happens.
+  const { adapter: adapter2, calls: calls2 } = makeMergeAdapter({ iteration: scene.iteration, branch: scene.prepared.record.branch, candidateCommit: scene.candidateCommit, remote: shared, overrides: { prNumber: scene.prRecord.pr.number } })
+  await rejectsWith(mergeExecutionPr(mergeArgs(scene, { mergeAdapter: adapter2 })), 'MERGE_UNVERIFIED')
+  assert.equal(calls2.merge, 0)
+
+  // The merge actually landed without a receipt: full read-only proof (PR merged + tip +
+  // parentage = re-verified base + reviewed candidate) settles it without a second write.
+  const mergeSha = nextMergeSha()
+  shared.tip = mergeSha
+  shared.prs.set(scene.prRecord.pr.number, mergeSha)
+  const { adapter: adapter3, calls: calls3 } = makeMergeAdapter({ iteration: scene.iteration, branch: scene.prepared.record.branch, candidateCommit: scene.candidateCommit, remote: shared, overrides: { prNumber: scene.prRecord.pr.number } })
+  const recovered = await mergeExecutionPr(mergeArgs(scene, { mergeAdapter: adapter3 }))
+  assert.equal(recovered.merged, true)
+  assert.equal(recovered.record.status, 'merged')
+  assert.equal(calls3.merge, 0)
+  assert.equal(recovered.record.merge.commit, mergeSha)
+
+  // Wrong parentage (someone else's merge commit on the tip) never settles.
+  const scene2 = await setupReviewedExecution(t, { number: 23, file: 'other.js', content: 'export const o = 1\n' })
+  const error2 = new Error('lost process'); error2.code = 'MERGE_UNKNOWN'; error2.phase = 'merge'
+  const { adapter: adapter4, shared: shared2 } = makeMergeAdapter({ iteration: scene2.iteration, branch: scene2.prepared.record.branch, candidateCommit: scene2.candidateCommit, overrides: { prNumber: scene2.prRecord.pr.number, mergeError: error2 } })
+  await rejectsWith(mergeExecutionPr(mergeArgs(scene2, { mergeAdapter: adapter4 })), 'MERGE_UNVERIFIED')
+  const foreignSha = nextMergeSha()
+  shared2.tip = foreignSha
+  shared2.prs.set(scene2.prRecord.pr.number, foreignSha)
+  const { adapter: adapter5, calls: calls5 } = makeMergeAdapter({ iteration: scene2.iteration, branch: scene2.prepared.record.branch, candidateCommit: scene2.candidateCommit, remote: shared2, overrides: { prNumber: scene2.prRecord.pr.number, readMergeParents: () => ({ parents: [nextMergeSha(), nextMergeSha()] }) } })
+  await rejectsWith(mergeExecutionPr(mergeArgs(scene2, { mergeAdapter: adapter5 })), 'MERGE_UNVERIFIED')
+  assert.equal(calls5.merge, 0)
+  assert.equal(scene2.mergeStore.list()[0].status, 'pending-verification')
+})
+
+test('a stored merge receipt settles through read-only verification without a second merge', async t => {
+  const scene = await setupReviewedExecution(t)
+  const { adapter, calls, shared } = makeMergeAdapter({ iteration: scene.iteration, branch: scene.prepared.record.branch, candidateCommit: scene.candidateCommit, overrides: { prNumber: scene.prRecord.pr.number } })
+  // Simulate a process that died right after receiving the merge receipt.
+  const mergeSha = nextMergeSha()
+  shared.tip = mergeSha
+  shared.prs.set(scene.prRecord.pr.number, mergeSha)
+  const { record } = scene.mergeStore.register({
+    spaceId: scene.space.id, issueKey: `${scene.intake.repoKey}#${scene.intake.number}`, repoKey: scene.intake.repoKey,
+    host: scene.intake.host, owner: scene.intake.owner, repo: scene.intake.repo, number: scene.intake.number,
+    executionId: scene.execution.id, reviewId: scene.reviewStore.getByExecution(scene.execution.id).id,
+    iterationId: scene.iteration.id, executionPrId: scene.prRecord.id, worktreePath: scene.worktreePath,
+    branch: scene.prepared.record.branch, baseBranch: scene.iteration.branch, candidateCommit: scene.candidateCommit,
+    pr: { number: scene.prRecord.pr.number, url: scene.prRecord.pr.url },
+  })
+  scene.mergeStore.update(record.id, next => {
+    next.expectedBaseTip = scene.iteration.integrationCommit
+    next.expectedChecks = { rerun: [], reused: [{ command: 'node --version', source: 'review-round-1', reason: 'no overlap' }], affectedBy: [], affectedFiles: ['feature.js'] }
+    next.prMerge = { merged: true, sha: mergeSha }
+  })
+  const settled = await mergeExecutionPr(mergeArgs(scene, { mergeAdapter: adapter }))
+  assert.equal(settled.merged, true)
+  assert.equal(settled.settled, true)
+  assert.equal(calls.merge, 0)
+  assert.equal(scene.mergeStore.list()[0].status, 'merged')
+  assert.equal(scene.iterationStore.getById(scene.iteration.id).integrationCommit, mergeSha)
+})
+
+test('an injected read-only evidence gate (#76 shape) is consulted with the exact candidate SHA', async t => {
+  // Exact SHA passes through to the merge.
+  {
+    const scene = await setupReviewedExecution(t)
+    const { adapter } = makeMergeAdapter({ iteration: scene.iteration, branch: scene.prepared.record.branch, candidateCommit: scene.candidateCommit, overrides: { prNumber: scene.prRecord.pr.number } })
+    let seen = null
+    const evidenceGate = (record, { candidate }) => { seen = candidate; return { usable: true } }
+    const result = await mergeExecutionPr(mergeArgs(scene, { mergeAdapter: adapter, evidenceGate }))
+    assert.equal(result.merged, true)
+    assert.equal(seen, scene.candidateCommit)
+  }
+  // A different SHA is refused by the gate.
+  {
+    const scene = await setupReviewedExecution(t)
+    const { adapter } = makeMergeAdapter({ iteration: scene.iteration, branch: scene.prepared.record.branch, candidateCommit: scene.candidateCommit, overrides: { prNumber: scene.prRecord.pr.number } })
+    const evidenceGate = () => ({ usable: false, reason: '候选与审查证据绑定候选不一致' })
+    await rejectsWith(mergeExecutionPr(mergeArgs(scene, { mergeAdapter: adapter, evidenceGate })), 'REVIEW_EVIDENCE_GATE')
+    assert.equal(scene.mergeStore.list().length, 0)
+  }
+  // localReadOnlyAllowed is a local read hint, never a remote merge authorization.
+  {
+    const scene = await setupReviewedExecution(t)
+    const { adapter } = makeMergeAdapter({ iteration: scene.iteration, branch: scene.prepared.record.branch, candidateCommit: scene.candidateCommit, overrides: { prNumber: scene.prRecord.pr.number } })
+    const evidenceGate = () => ({ usable: false, localReadOnlyAllowed: true, reason: '远端-only 待复验' })
+    await rejectsWith(mergeExecutionPr(mergeArgs(scene, { mergeAdapter: adapter, evidenceGate })), 'REVIEW_EVIDENCE_GATE')
+    assert.equal(scene.mergeStore.list().length, 0)
+  }
+})
+
+test('the persistent downstream-rework gate blocks a stale merged result before any merge write', async t => {
+  {
+    const scene = await setupReviewedExecution(t)
+    const { adapter, calls } = makeMergeAdapter({ iteration: scene.iteration, branch: scene.prepared.record.branch, candidateCommit: scene.candidateCommit, overrides: { prNumber: scene.prRecord.pr.number } })
+    const reworkStore = openDownstreamReworkStore(path.join(scene.stateDir, 'rework.json'))
+    reworkStore.register({
+      originKey: scene.intake.parentKey ?? scene.intake.url, originRevision: 2, downstreamKey: scene.intake.repoKey + '#' + scene.intake.number,
+      spaceId: scene.space.id, cause: 'missed-verification', decision: 'reopen-original', status: 'pending-reopen',
+      invalidatedEvidence: [{ id: 'stale-merged-result' }], preservedEvidence: [], replacementEvidence: [],
+    })
+    await rejectsWith(mergeExecutionPr(mergeArgs(scene, { mergeAdapter: adapter, reworkStore })), 'DOWNSTREAM_REWORK_GATE')
+    assert.equal(scene.mergeStore.list().length, 0)
+    assert.equal(calls.merge, 0)
+  }
+  {
+    const scene = await setupReviewedExecution(t)
+    const { adapter, calls } = makeMergeAdapter({ iteration: scene.iteration, branch: scene.prepared.record.branch, candidateCommit: scene.candidateCommit, overrides: { prNumber: scene.prRecord.pr.number } })
+    const reworkStore = openDownstreamReworkStore(path.join(scene.stateDir, 'rework.json'))
+    const { record } = reworkStore.register({
+      originKey: scene.intake.parentKey ?? scene.intake.url, originRevision: 2, downstreamKey: scene.intake.repoKey + '#' + scene.intake.number,
+      spaceId: scene.space.id, cause: 'missed-verification', decision: 'reopen-original', status: 'pending-reopen',
+      invalidatedEvidence: [{ id: 'stale-merged-result' }], preservedEvidence: [], replacementEvidence: [],
+    })
+    reworkStore.update(record.id, next => {
+      next.status = 'repaired'
+      next.replacementEvidence = [{ id: 'fresh-result', supersedes: 'stale-merged-result', requirementRevision: 2 }]
+    })
+    const result = await mergeExecutionPr(mergeArgs(scene, { mergeAdapter: adapter, reworkStore }))
+    assert.equal(result.merged, true)
+    assert.equal(calls.merge, 1)
+  }
+})
+
+test('the real #76 reviewEvidenceGate drives joint positive and negative merge cases', async t => {
+  // Positive: passed review, no drift — the gate allows the merge through.
+  {
+    const scene = await setupReviewedExecution(t)
+    const { adapter, calls } = makeMergeAdapter({ iteration: scene.iteration, branch: scene.prepared.record.branch, candidateCommit: scene.candidateCommit, overrides: { prNumber: scene.prRecord.pr.number } })
+    const result = await mergeExecutionPr(mergeArgs(scene, { mergeAdapter: adapter, evidenceGate: reviewEvidenceGate }))
+    assert.equal(result.merged, true)
+    assert.equal(calls.merge, 1)
+  }
+  // Negative: an official markReverification (built via recordManualChange) blocks the merge.
+  {
+    const scene = await setupReviewedExecution(t)
+    const review = scene.reviewStore.getByExecution(scene.execution.id)
+    scene.reviewStore.recordManualChange(review.id, { id: 'manual-uncommitted-1', kind: 'uncommitted', effect: 'reverification-pending', files: ['feature.js'] })
+    scene.reviewStore.markReverification(review.id, { manualChangeId: 'manual-uncommitted-1', kind: 'uncommitted' })
+    const { adapter } = makeMergeAdapter({ iteration: scene.iteration, branch: scene.prepared.record.branch, candidateCommit: scene.candidateCommit, overrides: { prNumber: scene.prRecord.pr.number } })
+    // The module's own defensive check fires first (no gate injection needed).
+    await rejectsWith(mergeExecutionPr(mergeArgs(scene, { mergeAdapter: adapter, evidenceGate: reviewEvidenceGate })), 'REVIEW_REVERIFICATION_PENDING')
+    const { adapter: adapter2 } = makeMergeAdapter({ iteration: scene.iteration, branch: scene.prepared.record.branch, candidateCommit: scene.candidateCommit, overrides: { prNumber: scene.prRecord.pr.number } })
+    await rejectsWith(mergeExecutionPr(mergeArgs(scene, { mergeAdapter: adapter2 })), 'REVIEW_REVERIFICATION_PENDING')
+    assert.equal(scene.mergeStore.list().length, 0)
+  }
+  // Negative: a paused manual change (conflict) passes the module's own checks but the real
+  // #76 gate refuses — proving the joint wiring point.
+  {
+    const scene = await setupReviewedExecution(t)
+    const review = scene.reviewStore.getByExecution(scene.execution.id)
+    scene.reviewStore.recordManualChange(review.id, { id: 'manual-pause-1', kind: 'conflict', effect: 'paused', note: '执行分支被 reset 回退' })
+    assert.equal(scene.reviewStore.getByExecution(scene.execution.id).reverification, null)
+    const { adapter } = makeMergeAdapter({ iteration: scene.iteration, branch: scene.prepared.record.branch, candidateCommit: scene.candidateCommit, overrides: { prNumber: scene.prRecord.pr.number } })
+    await rejectsWith(mergeExecutionPr(mergeArgs(scene, { mergeAdapter: adapter, evidenceGate: reviewEvidenceGate })), 'REVIEW_EVIDENCE_GATE')
+    assert.equal(scene.mergeStore.list().length, 0)
+  }
+})
+
+test('a reverification mark built with the official store API refuses the merge', async t => {
+  const scene = await setupReviewedExecution(t)
+  const review = scene.reviewStore.getByExecution(scene.execution.id)
+  scene.reviewStore.recordManualChange(review.id, { id: 'manual-rc-1', kind: 'committed', effect: 'reverification-pending', files: ['feature.js'], fromCommit: scene.candidateCommit, toCommit: scene.candidateCommit })
+  scene.reviewStore.markReverification(review.id, { manualChangeId: 'manual-rc-1', kind: 'committed', note: '通过后登记外提交' })
+  const { adapter } = makeMergeAdapter({ iteration: scene.iteration, branch: scene.prepared.record.branch, candidateCommit: scene.candidateCommit, overrides: { prNumber: scene.prRecord.pr.number } })
+  await rejectsWith(mergeExecutionPr(mergeArgs(scene, { mergeAdapter: adapter })), 'REVIEW_REVERIFICATION_PENDING')
+  assert.equal(scene.mergeStore.list().length, 0)
+})

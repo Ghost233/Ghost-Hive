@@ -1,0 +1,7 @@
+# Ghost Hive T43c board-control probe bundle: Host-only control plane.
+# The isolated check launcher supplies stateDir (control file), workspacePath
+# (fixture checkout for real git evidence commits) and the control token.
+- insert:
+    - id: hive-board-control-probe
+      name: '@local/hive-board-control-probe'
+      config: {}

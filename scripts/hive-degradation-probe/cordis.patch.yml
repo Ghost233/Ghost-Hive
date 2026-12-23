@@ -1,0 +1,5 @@
+# Ghost Hive T53b degradation probe bundle: loaded only via temporary --patch overlay.
+- insert:
+    - id: hive-degradation-probe
+      name: '@local/hive-degradation-probe'
+      config: {}
