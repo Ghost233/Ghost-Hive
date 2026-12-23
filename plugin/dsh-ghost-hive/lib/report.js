@@ -9,6 +9,7 @@
 // selection. A failure keeps the statistics, reports the exact notice and can
 // be retried; this module never falls back to another model.
 import fs from 'node:fs'
+import { workspaceDirectory } from './workspace.js'
 import path from 'node:path'
 import { deriveIssueEvents, laneOfType, majorFactsOf } from './events.js'
 import { allSpaceRepos } from './multi-repo.js'
@@ -80,8 +81,9 @@ export function authorizeReportCaller({ spaceId, agent, spaces = [], workspaceRe
   }
   for (const repo of allSpaceRepos(space)) {
     const workspace = workspaceRegistry?.get?.(repo.workspaceId)
-    if (!workspace) continue
-    if (cwd === null || canonicalPath(workspace.path) !== cwd) continue
+    const directory = workspaceDirectory(workspaceRegistry, workspace)
+    if (!directory || cwd === null || canonicalPath(directory) !== cwd) continue
+    if (repo.workspacePath && canonicalPath(repo.workspacePath) !== cwd) continue
     if (!Array.isArray(workspace.sessionIds) || !workspace.sessionIds.includes(sessionId)) continue
     return { space, via: 'workspace', sessionId, workspaceId: workspace.id, issueKey: null }
   }

@@ -16,6 +16,7 @@
 //   never implements a memory store of its own.
 
 import fs from 'node:fs'
+import { matchesBinding } from './workspace.js'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { allSpaceRepos, resolveRepository, repositoryKey } from './multi-repo.js'
@@ -108,7 +109,7 @@ export function assertSourceWorkspace(ctx, space, fromSessionId) {
   if (!primary) throw new ConsultError('SPACE_NOT_BOUND', `空间「${space.name}」尚未绑定工作区。`)
   const sourceWorkspace = ctx.workspaceRegistry.list().find(item => Array.isArray(item.sessionIds) && item.sessionIds.includes(fromSessionId))
   if (!sourceWorkspace) throw new ConsultError('UNKNOWN_SOURCE_WORKSPACE', `发起会话未登记在任何原生工作区：${fromSessionId}`)
-  if (sourceWorkspace.id !== primary.workspaceId) {
+  if (!matchesBinding(ctx.workspaceRegistry, sourceWorkspace, primary)) {
     throw new ConsultError('SOURCE_WORKSPACE_MISMATCH', `发起会话所属工作区 ${sourceWorkspace.id} 与空间绑定的 ${primary.workspaceId} 不一致；跨空间/跨仓授权尚未启用。`)
   }
   return sourceWorkspace
@@ -421,7 +422,7 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
     }
     const sourceWorkspace = ctx.workspaceRegistry.list().find(item => Array.isArray(item.sessionIds) && item.sessionIds.includes(fromSessionId))
     if (!sourceWorkspace) throw new ConsultError('UNKNOWN_SOURCE_WORKSPACE', `发起会话未登记在任何原生工作区：${fromSessionId}`)
-    if (sourceWorkspace.id !== repo.workspaceId) {
+    if (!matchesBinding(ctx.workspaceRegistry, sourceWorkspace, repo)) {
       throw new ConsultError('SOURCE_WORKSPACE_MISMATCH', `发起会话所属工作区 ${sourceWorkspace.id} 与目标仓库工作区 ${repo.workspaceId} 不一致；跨空间/跨仓授权尚未启用。`)
     }
   }
@@ -444,8 +445,11 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
 
   async function ensureOwnerSessionLocked(space, repo, opEpoch = epoch) {
     const spaceId = space.id
+    const workspace = ctx.workspaceRegistry.get(repo.workspaceId)
+    if (!matchesBinding(ctx.workspaceRegistry, workspace, repo)) throw new ConsultError('SOURCE_WORKSPACE_MISMATCH', '负责人工作区已变更，请核对仓库绑定。')
     const existing = repo.owner.sessionId
     if (existing !== null) {
+      if (!workspace.sessionIds?.includes(existing)) throw new ConsultError('OWNER_SESSION_UNAVAILABLE', '负责人会话已不属于绑定工作区，请先核对。')
       ownerSessions.set(existing, spaceId)
       const memory = await memoryDecision(space, existing, repo, opEpoch)
       await applyOwnerCharter(space, repo, existing, { strict: false, memory, opEpoch })
@@ -477,6 +481,10 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
   }
 
   async function deliverConsultLocked(record, opEpoch = epoch) {
+    const owner = currentOwnerRepo(record.ownerSessionId)
+    if (!owner || owner.owner.id !== record.ownerId || owner.workspaceId !== record.repositoryWorkspaceId) {
+      throw new ConsultError('OWNER_SESSION_UNAVAILABLE', '负责人工作区或会话归属已变更，拒绝投递。')
+    }
     record.attempts = (record.attempts ?? 0) + 1
     try {
       const res = await ctx.sessionController.prompt(
@@ -576,7 +584,9 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
     // Coordinator handoffs (#33) reply to the calling coordination workspace, not the consulted repo's.
     const consultRecord = ledger.consults[reply.consultId]
     const targetWorkspaceId = consultRecord?.targetWorkspaceId ?? reply.repositoryWorkspaceId ?? consultRecord?.repositoryWorkspaceId ?? space?.repo?.workspaceId
-    const stillMember = targetWorkspaceId !== undefined && ctx.workspaceRegistry.get(targetWorkspaceId)?.sessionIds?.includes(reply.toSessionId)
+    const targetRepo = space && allSpaceRepos(space).find(item => item.workspaceId === targetWorkspaceId)
+    const target = targetRepo && ctx.workspaceRegistry.get(targetWorkspaceId)
+    const stillMember = matchesBinding(ctx.workspaceRegistry, target, targetRepo) && target.sessionIds?.includes(reply.toSessionId)
     if (!stillMember || reply.toSessionId === reply.fromSessionId) {
       reply.routed = false
       reply.status = 'route-forbidden'
@@ -681,7 +691,7 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
     const repo = repos.find(item => byKey && repositoryKey(item) === byKey) ?? repos.find(item => item.owner?.sessionId === sessionId)
     if (!repo || repo.owner?.sessionId !== sessionId) return null
     const workspace = ctx.workspaceRegistry.get(repo.workspaceId)
-    return workspace?.sessionIds?.includes(sessionId) ? repo : null
+    return matchesBinding(ctx.workspaceRegistry, workspace, repo) && workspace.sessionIds?.includes(sessionId) ? repo : null
   }
   function currentOwnerSpace(sessionId) {
     return currentOwnerRepo(sessionId) ? store.getSpace(ownerSpaceBySession.get(sessionId)) : null

@@ -120,6 +120,22 @@ function setup() {
   return { root, store, spaceId: space.id, executionStore, intakeStore, execA, execB, calls, events, agents, workspaceMembers, emit, service, replyText, stateDir, ctx }
 }
 
+test('alpha: expanded executor environment cannot receive a peer prompt', async t => {
+  const f = setup()
+  t.after(() => fs.rmSync(f.root, { recursive: true, force: true }))
+  const registry = f.ctx.workspaceRegistry
+  const get = registry.get.bind(registry)
+  const primary = get('ws-wt-35').path
+  const resources = [{ kind: 'dir', path: primary }, { kind: 'dir', path: f.execA.worktreePath }]
+  registry.get = id => id === 'ws-wt-35' ? { ...get(id), path: undefined, defaultEnvironmentId: 'target' } : get(id)
+  registry.environments = { mainDirectory: () => primary, get: () => ({ resources }) }
+  const input = { spaceId: f.spaceId, fromSessionId: 'session-exec-a', target: 'session-exec-b', kind: 'integration', message: 'verify' }
+  await assert.rejects(f.service.submitExchange(input), { code: 'TARGET_SESSION_UNAVAILABLE' })
+  assert.equal(f.calls.some(item => item.type === 'prompt'), false)
+  resources.pop()
+  assert.equal((await f.service.submitExchange(input)).delivered, true)
+})
+
 test('executor exchanges version and integration evidence directly with another executor; the reply routes back to the origin session', async () => {
   const f = setup()
   try {

@@ -1,4 +1,5 @@
 import fs from 'node:fs'
+import { bindingWorkspace, workspaceDirectory, verifyBindingSnapshot } from './workspace.js'
 import path from 'node:path'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
@@ -144,7 +145,7 @@ function resolveRegisteredWorkspace(registry, workspaceId) {
   const id = typeof workspaceId === 'string' ? workspaceId.trim() : ''
   const workspace = registry.list().find(item => item.id === id)
   if (!workspace) throw new Error(`未找到原生 DSH 工作区：${id || '(空)'}`)
-  return workspace
+  return bindingWorkspace(registry, workspace)
 }
 
 async function inspectWorkspaceForBinding(workspace, devBranch, signal) {
@@ -217,7 +218,7 @@ export class HiveRemoteService extends TypertRemoteService {
       const workspaces = this.registry.list().map(workspace => ({
         id: workspace.id,
         title: workspace.title,
-        path: workspace.path,
+        path: workspaceDirectory(this.registry, workspace) ?? '',
         binding: bindings.get(workspace.id) ?? null,
       }))
       return { spaces, workspaces, options: { icons: [...SPACE_ICONS], colors: [...SPACE_COLORS] } }
@@ -616,6 +617,7 @@ export class HiveRemoteService extends TypertRemoteService {
       const workspace = resolveRegisteredWorkspace(this.registry, workspaceId)
       this.store.assertHomeRepoBindable({ spaceId: spaceIdText, workspace })
       const repoFacts = await inspectWorkspaceForBinding(workspace, devBranch, signal)
+      verifyBindingSnapshot(this.registry, workspace)
       return { space: this.store.enableHomeRepo({ spaceId: spaceIdText, workspace, repoFacts }) }
     } catch (error) { throw toRemoteError(error) }
   }
@@ -626,6 +628,7 @@ export class HiveRemoteService extends TypertRemoteService {
       const spaceIdText = String(spaceId ?? '').trim()
       this.store.assertBindable({ spaceId: spaceIdText, workspace })
       const repoFacts = await inspectWorkspaceForBinding(workspace, devBranch, signal)
+      verifyBindingSnapshot(this.registry, workspace)
       // The display name is validated inside the same store commit: an invalid name
       // leaves the space unbound instead of failing after a persisted binding.
       const space = this.store.bindWorkspace({
@@ -651,6 +654,7 @@ export class HiveRemoteService extends TypertRemoteService {
         signal?.throwIfAborted()
         branchFacts = await validateDevBranch(current.workspacePath, devBranch.trim())
       }
+      verifyBindingSnapshot(this.registry, { id: workspaceId, path: current.workspacePath })
       return this.store.updateRepository({
         spaceId: spaceIdText,
         workspaceId,

@@ -94,6 +94,36 @@ test('snapshot and inspectWorkspace report registered workspaces and branch list
   } finally { fs.rmSync(root, { recursive: true, force: true }) }
 })
 
+test('environment workspace binds only its primary, keeps the ID and refuses a moved or unreadable environment', async t => {
+  const { root, call, ctx, repoDir, store } = harness()
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const entries = ['one', 'two'].map(id => ({ id, title: 'Demo', defaultEnvironmentId: id, sessionIds: [] }))
+  const primary = fs.realpathSync(repoDir)
+  const other = path.join(root, 'extra')
+  makeGitRepo(other)
+  const dirs = new Map([['one', primary], ['two', primary]])
+  ctx.registry.list = () => entries
+  ctx.registry.environments = {
+    mainDirectory(id) {
+      if (!dirs.has(id)) throw new Error('unavailable')
+      return dirs.get(id)
+    },
+    get(id) { return { resources: [dirs.get(id), other].map(path => ({ kind: 'dir', path })) } },
+  }
+  const { space } = await call('createSpace', 'Demo', false)
+  const { repository } = await call('bindWorkspace', space.id, 'two', 'dev', 'Selected')
+  assert.equal(repository.workspaceId, 'two')
+  assert.equal(repository.workspacePath, primary)
+  assert.equal(call('snapshot').workspaces[0].binding, null)
+  dirs.set('two', other)
+  await assert.rejects(call('updateRepository', space.id, 'two', 'Drifted', 'dev'), /主目录已变更/)
+  dirs.delete('two')
+  entries[1].path = primary // stale field must not override an unavailable environment
+  assert.equal(call('snapshot').workspaces[1].path, '')
+  await assert.rejects(call('inspectWorkspace', 'two'), /主目录/)
+  assert.equal(store.getSpace(space.id).repo.displayName, 'Selected')
+})
+
 test('Remote bind, duplicate binding rejection and display/devBranch updates preserve owner and skip gh re-auth', async () => {
   const { root, store, call } = harness()
   try {
