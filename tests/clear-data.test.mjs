@@ -276,14 +276,15 @@ test('in-flight reminder scan parked before clear cannot write old rows back aft
 test('in-flight consult delivery and queued work cannot resurrect consults or routing after clear', async () => {
   const env = setup()
   const stateDir = env.stateDir
-  const space = { ...env.space, repo: { workspaceId: 'ws-1', displayName: 'svc', repoName: 'svc', owner: { id: 'own-1', sessionId: 'owner-sess-1' } } }
+  const workspace = { id: 'ws-1', path: env.root, sessionIds: ['caller-sess-1', 'owner-sess-1'] }
+  const space = { ...env.space, repo: { workspaceId: workspace.id, workspacePath: workspace.path, displayName: 'svc', repoName: 'svc', owner: { id: 'own-1', sessionId: 'owner-sess-1' } } }
   const store = { getSpace: id => (id === space.id ? space : undefined), listSpaces: () => [space] }
   const parked = deferred()
   let sessionHandler = null
   const ctx = {
     on: (name, fn) => { if (name === 'session/event') sessionHandler = fn },
     logger: { warn() {} },
-    workspaceRegistry: { list: () => [{ id: 'ws-1', sessionIds: ['caller-sess-1'] }], get: () => ({ id: 'ws-1', sessionIds: ['caller-sess-1'] }) },
+    workspaceRegistry: { list: () => [workspace], get: id => id === workspace.id ? workspace : undefined },
     sessionController: { prompt: () => parked.promise },
   }
   const consult = createConsultService({ ctx, store, stateDir })
