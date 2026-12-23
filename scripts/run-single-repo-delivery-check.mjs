@@ -476,6 +476,13 @@ async function main() {
 
     const status = await api(control, 'GET', '/status')
     record('status-final.json', status)
+    const managerWorkspace = status.workspaces.find(item => item.id === armed.workspaceId)
+    const executorWorkspace = status.workspaces.find(item => item.sessionIds.includes(execution.sessionId))
+    check('H17a', '管理工作区只绑定主仓，执行工作区只含工单工作树', 'manager primary and isolated execution',
+      { managerWorkspace, executorWorkspace },
+      bound.workspacePath === fs.realpathSync(scene.checkout) && managerWorkspace?.path === bound.workspacePath
+      && managerWorkspace.directoryCount === (cliVersion.includes('0.4.0-alpha.1') ? 2 : 1)
+      && executorWorkspace?.directoryCount === 1 && executorWorkspace.path === fs.realpathSync(execution.worktreePath))
     const issue39Final = ghFinal.issues[String(RESEARCH_ISSUE)]
     check('H17', '跨项隔离：全程唯一最终 PR、调研单已关且只有一条评论、合入只动代码单、两单同空间同主会话', 'cross-item isolation',
       { prs: ghFinal.prs.length, issue39State: issue39Final?.state, issue39Comments: issue39Final?.comments?.length, issue46State: ghFinal.issues[String(CODE_ISSUE)]?.state, merges: status.merges.map(item => ({ id: item.id, status: item.status })), intakes: status.intakes.map(item => ({ number: item.number, deliveries: item.researchDeliveries?.length ?? 0, mainSessionId: item.mainSessionId })) },

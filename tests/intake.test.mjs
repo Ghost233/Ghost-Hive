@@ -5,7 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { parseIssueReference, analyzeUserInstruction, readGitHubIssue, extractRelatedIssueReferences, IssueIntakeError } from '../plugin/dsh-ghost-hive/lib/github-issue.js'
 import { openIntakeStore } from '../plugin/dsh-ghost-hive/lib/intake-store.js'
-import { executeTakeover, executeProgressQuery } from '../plugin/dsh-ghost-hive/lib/intake.js'
+import { executeTakeover, executeProgressQuery, findCallerRepos } from '../plugin/dsh-ghost-hive/lib/intake.js'
 
 function tempDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-hive-intake-test-'))
@@ -64,6 +64,22 @@ function fakeAgent({ text = '', parentSession = undefined, model = { provider: '
     model: { current: () => model },
   }
 }
+
+test('alpha: working directory and exact membership are both required after a workspace migration', () => {
+  const space = boundSpace()
+  const ws = { id: space.repo.workspaceId, title: 'Demo', defaultEnvironmentId: 'env', sessionIds: ['session-main-1'] }
+  let directory = space.repo.workspacePath
+  const workspaceRegistry = { get: () => ws, environments: { mainDirectory: () => directory } }
+  const resolve = cwd => findCallerRepos({ listSpaces: () => [space], workspaceRegistry, agent: fakeAgent({ cwd }) })
+  assert.equal(resolve(directory).length, 1)
+  assert.equal(resolve('/repo/extra').length, 0)
+  assert.equal(resolve(null).length, 0)
+  directory = '/repo/extra'
+  assert.equal(resolve(directory).length, 0)
+  directory = space.repo.workspacePath
+  ws.sessionIds = []
+  assert.equal(resolve(directory).length, 0)
+})
 
 function openIssue(overrides = {}) {
   return {

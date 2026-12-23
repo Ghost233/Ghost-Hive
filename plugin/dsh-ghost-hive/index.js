@@ -1,4 +1,5 @@
 import fs from 'node:fs'
+import { bindingWorkspace, workspaceDirectory, matchesBinding, verifyBindingSnapshot } from './lib/workspace.js'
 import path from 'node:path'
 import { execFile, execFileSync } from 'node:child_process'
 import { promisify } from 'node:util'
@@ -255,13 +256,13 @@ function resolveWorkspace(registry, args) {
   if (hasId) {
     const workspace = workspaces.find(item => item.id === args.workspaceId.trim())
     if (!workspace) throw new Error(`未找到原生 DSH 工作区：${args.workspaceId}`)
-    return workspace
+    return bindingWorkspace(registry, workspace)
   }
   let canonical
   try { canonical = fs.realpathSync(args.workspacePath.trim()) } catch { throw new Error(`工作区路径不存在：${args.workspacePath}`) }
-  const matches = workspaces.filter(item => item.path === canonical)
+  const matches = workspaces.filter(item => workspaceDirectory(registry, item) === canonical)
   if (matches.length !== 1) throw new Error(matches.length === 0 ? `该路径尚未登记为原生 DSH 工作区：${canonical}` : `该路径对应多个历史工作区记录，请改用 workspaceId：${canonical}`)
-  return matches[0]
+  return bindingWorkspace(registry, matches[0])
 }
 async function inspectWorkspaceRepo(workspace, devBranch, signal) {
   signal?.throwIfAborted()
@@ -913,6 +914,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       if (promoteExisting) return { space: store.enableHomeRepo({ spaceId }) }
       if (typeof args.devBranch !== 'string' || args.devBranch.trim() === '') throw new Error('指定新的协调工作区时必须提供已有开发分支 devBranch。')
       const repoFacts = await inspectWorkspaceRepo(workspace, args.devBranch, exec?.signal)
+      verifyBindingSnapshot(svc('workspaceRegistry'), workspace)
       return { space: store.enableHomeRepo({ spaceId, workspace, repoFacts }) }
     },
   }))
@@ -935,6 +937,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       // Refuse workspace-level duplicate/second-repo bindings before any Git or read-only auth check runs.
       store.assertBindable({ spaceId, workspace })
       const repoFacts = await inspectWorkspaceRepo(workspace, args.devBranch, exec?.signal)
+      verifyBindingSnapshot(svc('workspaceRegistry'), workspace)
       return { space: store.bindWorkspace({ spaceId, workspace, repoFacts }) }
     },
   }))
@@ -1633,8 +1636,9 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         if (managerIds.size === 1 && managerIds.has(sessionId) && matchingCallers.some(caller => caller.repo.workspaceId === primary?.workspaceId)) return
         if (sessionId === current.sessionId && current.worktreePath) {
           const canonical = fs.realpathSync(current.worktreePath)
-          const workspace = registry.list().find(item => item.path === canonical)
-          if (workspace?.sessionIds?.includes(sessionId)) return
+          const workspace = registry.list().find(item => item.sessionIds?.includes(sessionId))
+          if (workspace && workspaceDirectory(registry, workspace) === canonical
+            && (!current.sessions?.at(-1)?.workspaceId || current.sessions.at(-1).workspaceId === workspace.id)) return
         }
         throw new Error('当前会话无权恢复 ' + ref.key + '：请在本空间已登记的总管主会话或该工单当前执行会话下达指令。')
       }
@@ -2013,8 +2017,8 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     const binding = store.listSpaces().flatMap(space => allSpaceRepos(space)).find(repo => repositoryKey(repo) === repoKey)
     if (!binding) throw new Error(`仓库 ${repoKey} 未绑定到任何 Hive 空间，无法确定 GitHub 凭据路由。`)
     const workspace = ctx.workspaceRegistry.list().find(item => item.id === binding.workspaceId)
-    if (!workspace?.path) throw new Error(`仓库 ${repoKey} 的本地工作区不可用，无法确定 GitHub 凭据路由。`)
-    const { env: cleanEnv, route, helperConfigured } = await resolveGitHubCommandEnv({ exec: execFileAsync, repoPath: workspace.path, host: binding.remote?.host ?? 'github.com', originUrl: null, env: process.env })
+    if (!matchesBinding(ctx.workspaceRegistry, workspace, binding)) throw new Error(`仓库 ${repoKey} 的本地工作区不可用，无法确定 GitHub 凭据路由。`)
+    const { env: cleanEnv, route, helperConfigured } = await resolveGitHubCommandEnv({ exec: execFileAsync, repoPath: binding.workspacePath, host: binding.remote?.host ?? 'github.com', originUrl: null, env: process.env })
     if (helperConfigured && !route) throw new Error('现有凭据路由不受支持，未回退到进程环境账号。')
     return cleanEnv
   }

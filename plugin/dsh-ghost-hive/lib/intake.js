@@ -1,4 +1,5 @@
 import fs from 'node:fs'
+import { workspaceDirectory } from './workspace.js'
 import path from 'node:path'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
@@ -35,8 +36,9 @@ export function findCallerRepos({ listSpaces, workspaceRegistry, agent }) {
   for (const space of listSpaces()) {
     for (const repo of allSpaceRepos(space)) {
       const ws = workspaceRegistry?.get?.(repo.workspaceId)
-      if (!ws) continue
-      if (canonicalOrResolved(ws.path) !== canonicalOrResolved(repo.workspacePath)) continue
+      const directory = workspaceDirectory(workspaceRegistry, ws)
+      if (!directory || canonicalOrResolved(directory) !== canonicalOrResolved(repo.workspacePath)) continue
+      if (ws.defaultEnvironmentId !== undefined && !cwd) continue
       if (!ws.sessionIds?.includes(sessionId)) continue
       if (cwd && cwd !== canonicalOrResolved(repo.workspacePath)) continue
       callers.push({ space, repo })

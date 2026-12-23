@@ -13,6 +13,7 @@
 //   preset, seat or checkout, so a sender cannot expand the receiver's scope.
 
 import fs from 'node:fs'
+import { matchesBinding, workspaceDirectory, assertExecutionWorkspace } from './workspace.js'
 import path from 'node:path'
 import { randomUUID, createHash } from 'node:crypto'
 import { allSpaceRepos, repositoryKey, resolveRepository } from './multi-repo.js'
@@ -142,14 +143,27 @@ export function createExchangeService({ ctx, store, stateDir, executionStore, in
     return executionStore.list().filter(record => record.spaceId === space.id)
   }
 
+  function belongsToSpace(space, workspace, sessionId) {
+    const execution = allExecutions(space).find(record => record.sessionId === sessionId)
+    if (!execution) {
+      const repos = allSpaceRepos(space)
+      const owner = repos.find(repo => repo.owner?.sessionId === sessionId)
+      return (owner ? [owner] : repos).some(repo => matchesBinding(ctx.workspaceRegistry, workspace, repo))
+    }
+    const expectedId = execution.sessions?.at(-1)?.workspaceId
+    if (!execution.worktreePath || (expectedId && workspace.id !== expectedId)) return false
+    try {
+      assertExecutionWorkspace(ctx.workspaceRegistry, workspace, execution.worktreePath)
+      return true
+    } catch { return false }
+  }
+
   /** A session is authorized when it belongs to a bound repo workspace or an executor worktree of THIS space. */
   function sessionWorkspace(space, sessionId) {
     if (!sessionId) throw new ExchangeError('INVALID_SOURCE', '缺少原生调用会话身份，无法确认来源工作区。')
     const workspace = ctx.workspaceRegistry.list().find(item => Array.isArray(item.sessionIds) && item.sessionIds.includes(sessionId))
     if (!workspace) throw new ExchangeError('UNKNOWN_SOURCE_WORKSPACE', `发起会话未登记在任何原生工作区：${sessionId}`)
-    const repoWorkspace = allSpaceRepos(space).some(repo => repo.workspaceId === workspace.id)
-    const executorWorkspace = allExecutions(space).some(record => record.sessionId === sessionId && record.worktreePath && path.resolve(record.worktreePath) === path.resolve(workspace.path))
-    if (!repoWorkspace && !executorWorkspace) {
+    if (!belongsToSpace(space, workspace, sessionId)) {
       throw new ExchangeError('SOURCE_WORKSPACE_MISMATCH', `发起会话所属工作区 ${workspace.id} 不属于空间「${space.name}」。`)
     }
     return workspace
@@ -185,12 +199,11 @@ export function createExchangeService({ ctx, store, stateDir, executionStore, in
     if (!sessionId) throw new ExchangeError('TARGET_SESSION_UNAVAILABLE', `${label}会话未登记。`)
     const workspace = ctx.workspaceRegistry.list().find(item => Array.isArray(item.sessionIds) && item.sessionIds.includes(sessionId))
     if (!workspace) throw new ExchangeError('TARGET_SESSION_UNAVAILABLE', `${label}会话 ${sessionId} 未登记在任何原生工作区；记录可能已过期，拒绝投递。`)
-    if (worktreePath && path.resolve(workspace.path) !== path.resolve(worktreePath)) {
-      throw new ExchangeError('TARGET_SESSION_UNAVAILABLE', `${label}会话所在工作区 ${workspace.path} 与登记工作树 ${worktreePath} 不一致；拒绝投递。`)
+    const directory = workspaceDirectory(ctx.workspaceRegistry, workspace)
+    if (worktreePath && (!directory || path.resolve(directory) !== path.resolve(worktreePath))) {
+      throw new ExchangeError('TARGET_SESSION_UNAVAILABLE', `${label}会话所在工作区与登记工作树 ${worktreePath} 不一致；拒绝投递。`)
     }
-    const belongs = allSpaceRepos(space).some(repo => repo.workspaceId === workspace.id)
-      || allExecutions(space).some(record => record.sessionId === sessionId && record.worktreePath && path.resolve(record.worktreePath) === path.resolve(workspace.path))
-    if (!belongs) throw new ExchangeError('TARGET_SESSION_UNAVAILABLE', `${label}会话 ${sessionId} 当前不属于空间「${space.name}」的绑定工作区；拒绝投递。`)
+    if (!belongsToSpace(space, workspace, sessionId)) throw new ExchangeError('TARGET_SESSION_UNAVAILABLE', `${label}会话 ${sessionId} 当前不属于空间「${space.name}」的绑定工作区；拒绝投递。`)
     return workspace
   }
 
@@ -338,7 +351,7 @@ export function createExchangeService({ ctx, store, stateDir, executionStore, in
     for (const item of matches) {
       if (!coordinationWorkspaceId) break
       const workspace = ctx.workspaceRegistry.get(coordinationWorkspaceId)
-      if (workspace && Array.isArray(workspace.sessionIds) && workspace.sessionIds.includes(item.mainSessionId)) {
+      if (matchesBinding(ctx.workspaceRegistry, workspace, space.homeRepoMode ? space.homeRepo : space.repo) && workspace.sessionIds.includes(item.mainSessionId)) {
         return { sessionId: item.mainSessionId, role: 'space-manager' }
       }
     }
@@ -349,8 +362,7 @@ export function createExchangeService({ ctx, store, stateDir, executionStore, in
     if (!sessionId) return false
     const workspace = ctx.workspaceRegistry.list().find(item => Array.isArray(item.sessionIds) && item.sessionIds.includes(sessionId))
     if (!workspace) return false
-    return allSpaceRepos(space).some(repo => repo.workspaceId === workspace.id)
-      || allExecutions(space).some(record => record.sessionId === sessionId && record.worktreePath && path.resolve(record.worktreePath) === path.resolve(workspace.path))
+    return belongsToSpace(space, workspace, sessionId)
   }
 
   async function escalateLocked(exchange, reason, detail = {}) {
@@ -646,7 +658,8 @@ export function createExchangeService({ ctx, store, stateDir, executionStore, in
     if (adjustment.notification.deliveries?.some(item => item.exchangeId === exchange.exchangeId)) return true
     const repo = allSpaceRepos(spaceById(exchange.spaceId)).find(item => repositoryKey(item) === exchange.targetRepoKey)
     if (!repo?.owner || repo.owner.sessionId !== exchange.targetSessionId || repo.owner.id !== exchange.targetOwnerId) return false
-    if (!ctx.workspaceRegistry.get(repo.workspaceId)?.sessionIds?.includes(exchange.targetSessionId)) return false
+    const workspace = ctx.workspaceRegistry.get(repo.workspaceId)
+    if (!matchesBinding(ctx.workspaceRegistry, workspace, repo) || !workspace.sessionIds?.includes(exchange.targetSessionId)) return false
     intakeStore.recordScopeNotificationDelivery({
       rootRef, adjustmentId,
       delivery: { repoKey: exchange.targetRepoKey, ownerId: exchange.targetOwnerId, sessionId: exchange.targetSessionId, exchangeId: exchange.exchangeId, requestId: exchange.requestId },

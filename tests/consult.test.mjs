@@ -6,9 +6,7 @@ import path from 'node:path'
 import { openHiveStore } from '../plugin/dsh-ghost-hive/lib/store.js'
 import { createConsultService, ConsultError } from '../plugin/dsh-ghost-hive/lib/consult.js'
 
-function memoryWorkspace({ peerId, peerScope } = {}) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-hive-consult-mem-'))
-  const workspace = path.join(root, 'ws')
+function memoryWorkspace(workspace, { peerId, peerScope } = {}) {
   fs.mkdirSync(workspace, { recursive: true })
   if (peerId !== undefined) {
     fs.mkdirSync(path.join(workspace, '.openviking'), { recursive: true })
@@ -539,12 +537,8 @@ test('owner memory decision follows the workspace memory scope and is auditable 
 
     // A workspace that declares peer.id + actor is still not trusted: the repo can
     // rewrite these files, and the user root is shared. Memory stays off.
-    const scoped = memoryWorkspace({ peerId: 'hive-space-alpha', peerScope: 'actor' })
+    memoryWorkspace(store.getSpace(spaceId).repo.workspacePath, { peerId: 'hive-space-alpha', peerScope: 'actor' })
     const plugin = policyStub()
-    const rebound = JSON.parse(fs.readFileSync(path.join(root, 'spaces.json'), 'utf8'))
-    const alphaRecord = rebound.spaces.find(s => s.id === spaceId)
-    alphaRecord.repo.workspacePath = scoped
-    fs.writeFileSync(path.join(root, 'spaces.json'), JSON.stringify(rebound, null, 2) + '\n')
     const store2 = openHiveStore(path.join(root, 'spaces.json'))
     const service2 = createConsultService({ ctx, store: store2, stateDir, memoryServiceProvider: () => plugin })
     await service2.submitConsultation({ spaceId, consultId: 'consult-mem-s', question: '隔离场景', fromSessionId: 'session-asker-a' })
