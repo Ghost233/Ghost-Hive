@@ -51,8 +51,42 @@ function harness() {
 
 test('HiveRemoteService exposes valid plain-JS Remote markers for Gateway source-mode discovery', () => {
   const markers = remoteMethods(Object.create(HiveRemoteService.prototype))
-  assert.deepEqual(markers.map(m => m.method), ['snapshot', 'inspectWorkspace', 'branches', 'createSpace', 'updateSpace', 'deleteSpace', 'enableHomeRepo', 'bindWorkspace', 'updateRepository', 'board', 'capacity', 'setCapacityDefault', 'setCapacityOverride', 'setCapacityPaused', 'stopIssue', 'continueIssue', 'taskDetail', 'adjustTaskPriority', 'inbox', 'handoff', 'inboxDecide', 'inboxMarkRead', 'onboarding', 'completeOnboarding', 'skipOnboarding', 'capabilities', 'markInboxRead'])
+  assert.deepEqual(markers.map(m => m.method), ['snapshot', 'inspectWorkspace', 'branches', 'createSpace', 'updateSpace', 'managerChat', 'deleteSpace', 'enableHomeRepo', 'bindWorkspace', 'updateRepository', 'board', 'capacity', 'setCapacityDefault', 'setCapacityOverride', 'setCapacityPaused', 'stopIssue', 'continueIssue', 'taskDetail', 'adjustTaskPriority', 'inbox', 'handoff', 'inboxDecide', 'inboxMarkRead', 'onboarding', 'completeOnboarding', 'skipOnboarding', 'capabilities', 'markInboxRead'])
   for (const marker of markers) assert.equal(marker.invocation.kind, 'direct')
+})
+
+test('manager chat creates once on coordination workspace and honors prior claims and membership', async () => {
+  const home = { id: 'home', path: '/home', sessionIds: [] }
+  const space = { id: 's', name: 'Demo', homeRepoMode: true, homeRepo: { workspaceId: 'home', workspacePath: '/home' } }
+  const records = []
+  let creates = 0, notices = 0
+  const ctx = {
+    store: { getSpace: () => space, setManagerSession: ({ sessionId }) => { space.managerSessionId = sessionId } },
+    intakeStore: { listTakeovers: () => records },
+    registry: { list: () => [home] },
+    ctx: { sessionController: {
+      async create({ workspaceId }) { assert.equal(workspaceId, home.id); creates++; home.sessionIds.push('chat'); return { sessionId: 'chat' } },
+      async rename({ title }) { assert.match(title, /Demo/) },
+      async resolveAgent() { return { agent: { inject(message) { assert.equal(message.source.form, 'notice'); notices++ } } } },
+    } },
+  }
+  const open = () => HiveRemoteService.prototype.managerChat.call(ctx, space.id)
+  records.push({ spaceId: 's', mainSessionId: 'prior' })
+  home.sessionIds.push('prior')
+  assert.equal((await open()).sessionId, 'prior')
+  records.pop()
+  const pair = await Promise.all([open(), open()])
+  assert.deepEqual(pair.map(x => x.sessionId), ['chat', 'chat'])
+  assert.equal((await open()).sessionId, 'chat')
+  records.push({ spaceId: 's', mainSessionId: 'prior' })
+  await assert.rejects(open(), /冲突/)
+  records.pop()
+  home.sessionIds = []
+  await assert.rejects(open(), /离开/)
+  home.path = '/elsewhere'
+  await assert.rejects(open(), /绑定/)
+  assert.equal(creates, 1)
+  assert.equal(notices, 1)
 })
 
 test('Web deletion checks confirmation and in-flight work, then removes only the selected space', async t => {

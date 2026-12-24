@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import { listInFlightIssues } from './lifecycle.js'
-import { bindingWorkspace, workspaceDirectory, verifyBindingSnapshot } from './workspace.js'
+import { randomUUID } from 'node:crypto'
+import { matchesBinding, bindingWorkspace, workspaceDirectory, verifyBindingSnapshot } from './workspace.js'
 import path from 'node:path'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
@@ -78,6 +79,7 @@ function toRemoteError(error) {
 function resolveSpaceManager(space, intakes, workspaces) {
   const claims = new Set(intakes.filter(record => record.spaceId === space?.id)
     .map(record => record.mainSessionId).filter(id => typeof id === 'string' && id.trim() !== ''))
+  if (space?.managerSessionId) claims.add(space.managerSessionId)
   if (claims.size !== 1) return { claimCount: claims.size, sessionId: null }
   const [id] = claims
   const primary = space.homeRepoMode ? space.homeRepo : space.repo
@@ -204,6 +206,13 @@ export class HiveRemoteService extends TypertRemoteService {
   snapshot() {
     try {
       const spaces = this.store.listSpaces()
+      const records = this.intakeStore?.listTakeovers?.() ?? []
+      const native = this.registry.list()
+      for (const space of spaces) {
+        const { sessionId } = resolveSpaceManager(space, records, native)
+        const info = sessionId && liveSessionStates(this.ctx, [sessionId])?.get(sessionId)
+        space.managerChat = { sessionId, model: info?.model, status: info?.status }
+      }
       const bindings = new Map()
       for (const space of spaces) {
         for (const repo of allSpaceRepos(space)) {
@@ -603,6 +612,48 @@ export class HiveRemoteService extends TypertRemoteService {
     } catch (error) { throw toRemoteError(error) }
   }
 
+  async managerChat(spaceId) {
+    this.managerOpens ??= new Map()
+    if (this.managerOpens.has(spaceId)) return this.managerOpens.get(spaceId)
+    const open = async () => {
+      const current = () => {
+        const space = this.store.getSpace(spaceId)
+        const repo = space?.homeRepoMode ? space.homeRepo : space?.repo
+        const workspaces = this.registry.list()
+        const workspace = workspaces.find(item => item.id === repo?.workspaceId)
+        if (!matchesBinding(this.registry, workspace, repo)) throw new Error('请先核对并绑定主管工作区。')
+        const manager = resolveSpaceManager(space, this.intakeStore.listTakeovers(), workspaces)
+        if (manager.claimCount && !manager.sessionId) throw new Error('主管会话冲突或已离开工作区，请核对原会话。')
+        return { space, repo, workspace, sessionId: manager.sessionId }
+      }
+      const initial = current()
+      if (initial.sessionId) return { sessionId: initial.sessionId }
+      const { space, repo } = initial
+      const workspaceId = repo.workspaceId
+      const controller = this.ctx.sessionController
+      const catalog = this.modelSettings ? await readModelCatalog(this.ctx.llm) : []
+      const model = this.modelSettings?.resolveRole({ role: 'space-manager', spaceId, repoKey: repositoryKey(repo), catalog }).selection
+      const before = current()
+      if (before.sessionId) return { sessionId: before.sessionId }
+      if (before.repo.workspaceId !== workspaceId) throw new Error('主管工作区已变更，请重试。')
+      const { sessionId } = await controller.create({ workspaceId })
+      await controller.rename({ sessionId, title: `${space.name} · 项目主管` })
+      const { agent } = await controller.resolveAgent(sessionId)
+      if (!agent) throw new Error('无法打开项目主管会话。')
+      if (model) agent.model.select(model)
+      const latest = current()
+      if (latest.sessionId) return { sessionId: latest.sessionId }
+      if (latest.repo.workspaceId !== workspaceId || !latest.workspace.sessionIds?.includes(sessionId)) throw new Error('主管会话不在目标工作区。')
+      const text = `你是 Ghost Hive 项目主管，空间 ID ${spaceId}。用 hive_list_spaces 核对当前绑定，按需用 hive_consult_owner 咨询仓库负责人。可以先讨论需求和规划，无需工单。只有用户明确指定工单并要求接管或开工时才执行对应操作。`
+      agent.inject({ id: randomUUID(), role: 'user', content: [{ type: 'text', text }], source: { kind: 'hive-status', form: 'notice', summary: 'Hive 项目主管职责' } })
+      this.store.setManagerSession({ spaceId, sessionId })
+      return { sessionId }
+    }
+    const pending = open().catch(error => { throw toRemoteError(error) })
+    this.managerOpens.set(spaceId, pending)
+    try { return await pending } finally { this.managerOpens.delete(spaceId) }
+  }
+
   async deleteSpace(spaceId, confirmedName, updatedAt) {
     try {
       const space = this.store.getSpace(spaceId)
@@ -872,7 +923,7 @@ function collectMemoryCapabilityInputs(source, ctx, spaces) {
   return { adapterConfigured, pluginPresent: Boolean(memoryService), spaces: entries }
 }
 
-const REMOTE_EXPORTS = ['snapshot', 'inspectWorkspace', 'branches', 'createSpace', 'updateSpace', 'deleteSpace', 'enableHomeRepo', 'bindWorkspace', 'updateRepository', 'board', 'capacity', 'setCapacityDefault', 'setCapacityOverride', 'setCapacityPaused', 'stopIssue', 'continueIssue', 'taskDetail', 'adjustTaskPriority', 'inbox', 'handoff', 'inboxDecide', 'inboxMarkRead', 'onboarding', 'completeOnboarding', 'skipOnboarding', 'capabilities', 'markInboxRead']
+const REMOTE_EXPORTS = ['snapshot', 'inspectWorkspace', 'branches', 'createSpace', 'updateSpace', 'managerChat', 'deleteSpace', 'enableHomeRepo', 'bindWorkspace', 'updateRepository', 'board', 'capacity', 'setCapacityDefault', 'setCapacityOverride', 'setCapacityPaused', 'stopIssue', 'continueIssue', 'taskDetail', 'adjustTaskPriority', 'inbox', 'handoff', 'inboxDecide', 'inboxMarkRead', 'onboarding', 'completeOnboarding', 'skipOnboarding', 'capabilities', 'markInboxRead']
 for (const method of REMOTE_EXPORTS) {
   Remote({ name: method })(HiveRemoteService.prototype[method], {
     name: method,
