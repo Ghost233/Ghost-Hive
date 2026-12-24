@@ -67,7 +67,7 @@ export function repoMatchesReference(repo, ref) {
 }
 
 export function assertSpaceMainSession(intakeStore, space, sessionId) {
-  const existingMain = intakeStore.listTakeovers().find(record => record.spaceId === space.id && record.mainSessionId)?.mainSessionId
+  const existingMain = space.managerSessionId ?? intakeStore.listTakeovers().find(record => record.spaceId === space.id && record.mainSessionId)?.mainSessionId
   if (existingMain && existingMain !== sessionId) {
     throw new IssueIntakeError('MAIN_SESSION_MISMATCH', `空间「${space.name}」的总管主会话已记录为 ${existingMain}，请在该主会话中操作，避免从另一普通会话改认主会话。`)
   }

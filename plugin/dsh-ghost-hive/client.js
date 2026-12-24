@@ -362,6 +362,7 @@ window.__ModuleLoader__.load({
         customColor: '自定义颜色（#RRGGBB）',
         saveSpace: '保存空间信息',
         saving: '保存中…',
+        managerTitle: '项目主管', chatManager: '与主管聊天', newManager: '首次打开将创建专属会话，无需工单', bindManager: '请先绑定工作区', managerReady: '已登记', defaultManagerModel: '宿主默认', openingManager: '打开中…',
         savedSpace: '空间信息已保存。',
         removeSpace: '删除项目空间', confirmRemove: '确认删除', removedSpace: '已删除项目空间', deletingSpace: '删除中…',
         removeHint: '此操作不可撤销。仅删除 Hive 空间及其绑定，保留仓库、工作树、分支、会话和工单记录。',
@@ -824,6 +825,7 @@ window.__ModuleLoader__.load({
         customColor: 'Custom color (#RRGGBB)',
         saveSpace: 'Save space settings',
         saving: 'Saving…',
+        managerTitle: 'Project manager', chatManager: 'Chat with manager', newManager: 'First click creates a dedicated chat. No issue needed.', bindManager: 'Bind a workspace first', managerReady: 'Registered', defaultManagerModel: 'Host default', openingManager: 'Opening…',
         savedSpace: 'Space settings saved.',
         removeSpace: 'Delete space', confirmRemove: 'Confirm deletion', removedSpace: 'Deleted space', deletingSpace: 'Deleting…',
         removeHint: 'This permanently removes the Hive space and its bindings. Repositories, worktrees, branches, sessions and issue history are kept.',
@@ -1651,6 +1653,28 @@ window.__ModuleLoader__.load({
             h('button', { type: 'button', className: 'hive-btn hive-remove', disabled: busy, onClick: confirm }, busy ? t('deletingSpace') : t('confirmRemove')))))
     }
 
+    function ManagerChat({ t, space, callRemote, openSession }) {
+      const [opening, setOpening] = useState(false)
+      const [error, setError] = useState(null)
+      const repo = space.homeRepoMode ? space.homeRepo : space.repo
+      const info = space.managerChat
+      const open = async () => {
+        setOpening(true)
+        setError(null)
+        try {
+          const { sessionId } = await callRemote('managerChat', { spaceId: space.id })
+          await openSession(sessionId)
+        } catch (err) { setError(err.message) } finally { setOpening(false) }
+      }
+      return h('section', { className: 'hive-card' },
+        h('div', { className: 'hive-card-head' },
+          h('div', null, h('h2', { className: 'hive-card-title' }, `🐝 ${space.name} · ${t('managerTitle')}`),
+            h('p', { className: 'hive-card-desc' }, !repo ? t('bindManager') : info?.sessionId
+              ? [info.status || t('managerReady'), info.model].filter(Boolean).join(' · ') : t('newManager'))),
+          h('button', { type: 'button', className: 'hive-btn hive-btn-primary', disabled: !repo || opening, onClick: open }, t(opening ? 'openingManager' : 'chatManager'))),
+        error ? h('p', { role: 'alert' }, error) : null)
+    }
+
     function SpaceDetail({ t, space, snapshot, callRemote, refresh, notify, openSession, startConsult }) {
       const [busy, setBusy] = useState(false)
       const [adding, setAdding] = useState(false)
@@ -1666,6 +1690,7 @@ window.__ModuleLoader__.load({
         } finally { setBusy(false) }
       }
       return h('div', { className: 'hive-detail' },
+        h(ManagerChat, { t, space, callRemote, openSession }),
         notice ? h('p', { className: 'hive-notice', role: 'status' }, notice) : null,
         h(SpaceInfoForm, { key: space.id, t, space, options: snapshot.options, busy, onSave: args => run('updateSpace', args, t('savedSpace')) }),
         space.homeRepoMode && !space.homeRepo
@@ -3274,7 +3299,7 @@ window.__ModuleLoader__.load({
         }
         const openSession = (sessionId) => {
           const nav = ctx.get('uiWorkspace')
-          if (nav?.openSession) nav.openSession(sessionId)
+          if (nav?.openSession) return nav.openSession(sessionId)
         }
         const startConsult = (workspaceId, repoName) => {
           const nav = ctx.get('uiWorkspace')

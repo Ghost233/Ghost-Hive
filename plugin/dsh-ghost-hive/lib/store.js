@@ -340,6 +340,14 @@ export function openHiveStore(filePath, { now = () => new Date() } = {}) {
       commit(next)
       return structuredClone(space)
     },
+    setManagerSession({ spaceId, sessionId }) {
+      const next = structuredClone(document)
+      const target = next.spaces.find(item => item.id === spaceId)
+      if (!target || !sessionId || target.managerSessionId) throw new Error('空间不存在或主管已登记。')
+      target.managerSessionId = sessionId
+      target.updatedAt = new Date().toISOString()
+      commit(next)
+    },
     updateSpace({ spaceId, name, icon, color }) {
       const space = getSpace(spaceId)
       if (!space) throw new HiveStoreError('SPACE_NOT_FOUND', `空间不存在：${spaceId}`)
