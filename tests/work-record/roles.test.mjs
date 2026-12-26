@@ -24,6 +24,27 @@ function arbiterInput(overrides = {}) {
   return { reference: REF.key, role: 'arbiter', kind: 'arbitration', title: '仲裁结论：漏修退回原执行者', summary: '依据审查轮次与证据判定漏修，退回原执行者补交。', evidence: [{ label: '仲裁依据', url: 'https://github.com/acme/example/pull/7#issuecomment-901' }], ...overrides }
 }
 
+test('审查者首次提交前读回提示前置条件，不授予读写权限或暴露其他工单', async () => {
+  const scene = makeScene()
+  try {
+    const review = { id: 'review-1', spaceId: 'space-1', repoKey: 'github.com/acme/example', number: 1,
+      reviewer: { sessionId: 'reviewer-1' }, status: 'in-review', rounds: [] }
+    scene.reviews.push(review)
+    const reviewer = scene.agent('reviewer-1')
+    await assert.rejects(read(scene.deps, reviewer), err => err.code === 'WORK_RECORD_ACCESS_DENIED' && /hive_submit_review_round.*hive_read_work_records/.test(err.message))
+    await assert.rejects(submit(scene.deps, reviewerInput(), reviewer), err => err.code === 'WORK_RECORD_ROLE_MISMATCH')
+    const denied = err => err.code === 'WORK_RECORD_ACCESS_DENIED' && !err.message.includes('hive_submit_review_round')
+    await assert.rejects(read(scene.deps, reviewer, 'acme/example#2'), denied)
+    await assert.rejects(read(scene.deps, scene.agent('bystander-1')), denied)
+    review.status = 'passed'
+    await assert.rejects(read(scene.deps, reviewer), denied)
+    assert.equal(scene.gh.calls.length, 0)
+    review.rounds.push({ round: 1, reviewerSessionId: 'reviewer-1', candidateCommit: COMMIT, verdict: 'pass' })
+    assert.ok(Array.isArray((await read(scene.deps, reviewer)).records))
+    assert.equal(scene.gh.writes, 0)
+  } finally { scene.cleanup() }
+})
+
 test('角色身份由宿主绑定：主管、负责人、执行者、审查者、仲裁者各归其位，冒名与越职被拒绝', async () => {
   const scene = makeScene()
   try {

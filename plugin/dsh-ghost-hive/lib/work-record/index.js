@@ -70,7 +70,7 @@ function issueAdjudications(options, ref, spaceId) {
 }
 
 // Role identity comes only from host bindings, never from a comment, marker or model-claimed role.
-function boundRoleBindings(options, ref, context, sessionId) {
+function boundRoleBindings(options, ref, context, sessionId, reviews = issueReviews(options, ref, context.space.id)) {
   const { intake, space, execution, repo } = context
   const bindings = []
   const managerSessionId = space.managerSessionId || intake.mainSessionId || null
@@ -85,7 +85,7 @@ function boundRoleBindings(options, ref, context, sessionId) {
   if (ownerRepo?.owner?.sessionId === sessionId) {
     bindings.push({ role: 'owner', source: { role: 'owner', sessionId, binding: { type: 'owner', spaceId: space.id, repoKey: ownerKey, ownerId: ownerRepo.owner.id ?? null } } })
   }
-  for (const review of [...issueReviews(options, ref, space.id)].reverse()) {
+  for (const review of [...reviews].reverse()) {
     const rounds = Array.isArray(review.rounds) ? review.rounds : []
     const own = [...rounds].reverse().find(round => round && round.reviewerSessionId === sessionId)
     if (own) {
@@ -205,7 +205,15 @@ function authorize(options, ref, sessionId, { forWrite, requestedRole = null, tr
     if (requestedRole && requestedRole !== trustedActor.role) throw new WorkRecordError('WORK_RECORD_ROLE_MISMATCH', '宿主核实的异常角色与填写角色不一致。')
     selected = { role: trustedActor.role, source: trustedActor.source }
   } else {
-    selected = selectRoleBinding(boundRoleBindings(options, ref, context, sessionId), requestedRole, { ...options, sessionId }, ref)
+    const reviews = issueReviews(options, ref, space.id)
+    const bindings = boundRoleBindings(options, ref, context, sessionId, reviews)
+    if (!forWrite && bindings.length === 0) {
+      const review = reviews.at(-1)
+      if (review?.status === 'in-review' && review.reviewer?.sessionId === sessionId) {
+        throw new WorkRecordError('WORK_RECORD_ACCESS_DENIED', '当前会话已受指派，但尚无本单已提交的审查轮次。请用 hive_read_review 核对候选和依据，完成独立审查并通过 hive_submit_review_round 提交结论后，再用 hive_read_work_records 读回本单记录。')
+      }
+    }
+    selected = selectRoleBinding(bindings, requestedRole, { ...options, sessionId }, ref)
   }
   const route = trustedActor
     ? (() => {
