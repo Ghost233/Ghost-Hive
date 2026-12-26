@@ -180,9 +180,9 @@ function requestIds(events) {
 async function main() {
   const args = parseArgs(process.argv.slice(2))
   if (args.help) { process.stdout.write('Usage: node scripts/run-exchange-check.mjs [--out <dir>] [--keep-temp]\n'); return 0 }
-  const outDir = args.out
+  const { ensureEmptyOutputDirectory } = await import('./lib/reuse-output.mjs')
+  const outDir = ensureEmptyOutputDirectory(args.out)
   const rawDir = path.join(outDir, 'raw')
-  fs.rmSync(rawDir, { recursive: true, force: true })
   fs.mkdirSync(rawDir, { recursive: true })
   const runId = `${new Date().toISOString().replace(/[-:.TZ]/g, '').slice(0, 14)}-${crypto.randomBytes(3).toString('hex')}`
   const temp = `/tmp/ghost-hive-exchange-check-${runId}`
@@ -263,6 +263,9 @@ async function main() {
       '- id: workspace-controller',
       '  config:',
       '    documentsDirectory: ' + JSON.stringify(documents),
+      '- id: dsh-ghost-hive',
+      '  config:',
+      '    stateDir: ' + JSON.stringify(stateDir),
       '- id: hive-dispatch-probe',
       '  config:',
       '    exchange: true',
@@ -299,6 +302,7 @@ async function main() {
     host = await startHost({ workspace: checkout, overlayPath, webPort, hostEnv, rawDir, controlPath, timeline })
     const control = host.control
     const getStatus = () => api(control, 'GET', '/status')
+    const getExchangeStatus = () => api(control, 'GET', '/exchange/status')
     const getEvents = sessionId => api(control, 'GET', `/events?sessionId=${encodeURIComponent(sessionId)}`)
     const submit = body => api(control, 'POST', '/exchange', body)
     const status = await getStatus()
@@ -389,6 +393,108 @@ async function main() {
       { requestToOwner: 'hive:exchange:ex-owner', replyToA: 'hive:exchange-reply:ex-owner' },
       { requestToOwner: ownerIds.includes('hive:exchange:ex-owner'), replyToA: aOwnerIds.includes('hive:exchange-reply:ex-owner') },
       ownerIds.includes('hive:exchange:ex-owner') && aOwnerIds.includes('hive:exchange-reply:ex-owner'))
+
+    // ---- Owner verifies a public contract with a concrete reference ----
+    mark('owner_contract_verification_start')
+    const ownerContract = await submit({
+      exchangeId: 'ex-owner-contract', fromSessionId: executorA.sessionId, target: 'owner', kind: 'contract-change',
+      message: '请核对订单响应公共契约是否允许 total 改为整数。',
+      evidence: [{ command: 'rg "total" docs/public-api.md', exitCode: 0, summary: '现约定为 string' }],
+      contractChange: { field: 'orders response total', from: 'string', to: 'integer', contractRef: 'docs/public-api.md#orders', reason: '统一金额单位' },
+    })
+    const ownerContractSettled = await waitExchange('ex-owner-contract', record => record.status === 'reply-routed' && record.contract?.status === 'accepted', 'owner contract verified')
+    const ownerContractIntake = (await getStatus()).intakes.find(item => item.number === 34)
+    recordEvidence('exchange-owner-contract.json', { ownerContract, record: ownerContractSettled.record, intake: ownerContractIntake })
+    check('V08', 'The owner directly verifies a public contract, answers the original executor, and records the public reference on the intake',
+      { status: 'accepted', verifiedBy: setup.ownerSessionId, contractRef: 'docs/public-api.md#orders', acceptedTrace: true },
+      { status: ownerContractSettled.record.contract?.status, verifiedBy: ownerContractSettled.record.contract?.verifiedBy?.sessionId, contractRef: ownerContractSettled.record.contract?.contractRef, acceptedTrace: ownerContractIntake?.activity?.some(item => item.type === 'exchange-contract-change-accepted' && item.detail?.exchangeId === 'ex-owner-contract' && item.detail?.contractRef === 'docs/public-api.md#orders') },
+      ownerContractSettled.record.contract?.status === 'accepted' && ownerContractSettled.record.contract?.verifiedBy?.sessionId === setup.ownerSessionId && ownerContractSettled.record.contract?.verifiedBy?.role === 'owner' && ownerContractSettled.record.contract?.contractRef === 'docs/public-api.md#orders' && ownerContractIntake?.activity?.some(item => item.type === 'exchange-contract-change-accepted' && item.detail?.exchangeId === 'ex-owner-contract' && item.detail?.contractRef === 'docs/public-api.md#orders') === true)
+
+    // ---- Owner classifies an internal implementation detail as not a contract ----
+    mark('implementation_note_start')
+    await submit({
+      exchangeId: 'ex-internal-note', fromSessionId: executorA.sessionId, target: 'owner', kind: 'contract-change',
+      message: '[MOCK-INTERNAL] 讨论重试间隔的内部实现细节。',
+      contractChange: { field: 'retry delay', from: 'fixed 1s', to: 'exponential backoff', contractRef: 'docs/public-api.md#errors', reason: '内部重试调整' },
+    })
+    const internalSettled = await waitExchange('ex-internal-note', record => record.status === 'reply-routed' && record.contract?.status === 'implementation-only', 'internal note classified')
+    const internalIntake = (await getStatus()).intakes.find(item => item.number === 34)
+    recordEvidence('exchange-internal-note.json', { record: internalSettled.record, intake: internalIntake })
+    check('V09', 'An owner-classified internal implementation detail stays implementation-only and never becomes an accepted contract',
+      { status: 'implementation-only', scope: 'internal-implementation', acceptedTrace: false, classifiedTrace: true },
+      { status: internalSettled.record.contract?.status, scope: internalSettled.record.contract?.scope, acceptedTrace: internalIntake?.activity?.some(item => item.type === 'exchange-contract-change-accepted' && item.detail?.exchangeId === 'ex-internal-note'), classifiedTrace: internalIntake?.activity?.some(item => item.type === 'exchange-implementation-note-classified' && item.detail?.exchangeId === 'ex-internal-note') },
+      internalSettled.record.contract?.status === 'implementation-only' && internalSettled.record.contract?.scope === 'internal-implementation' && internalIntake?.activity?.some(item => item.type === 'exchange-contract-change-accepted' && item.detail?.exchangeId === 'ex-internal-note') === false && internalIntake?.activity?.some(item => item.type === 'exchange-implementation-note-classified' && item.detail?.exchangeId === 'ex-internal-note') === true)
+
+    // ---- Public contract disagreement is preserved and adjudicated by the manager within authority ----
+    mark('contract_dispute_start')
+    await submit({
+      exchangeId: 'ex-dispute', fromSessionId: executorA.sessionId, target: 'owner', kind: 'contract-change',
+      message: '[MOCK-REJECT] 请核对公共契约是否允许 total 改为整数。',
+      evidence: [{ command: 'rg "total" src/orders.js', exitCode: 0, summary: '调用端按整数解析' }],
+      contractChange: { field: 'orders response total', from: 'string', to: 'integer', contractRef: 'docs/public-api.md#orders', reason: '统一金额单位' },
+    })
+    const disputeSettled = await waitExchange('ex-dispute', record => record.status === 'adjudicated' && record.adjudication?.deliveries?.filter(item => item.delivered).length === 2, 'dispute adjudicated to both sides')
+    const disputeIntake = (await getStatus()).intakes.find(item => item.number === 34)
+    const disputeStatus = (await getExchangeStatus()).exchanges.find(item => item.exchangeId === 'ex-dispute')
+    const managerDisputeIds = requestIds(await getEvents(setup.managerSessionId))
+    const aDisputeIds = requestIds(await getEvents(executorA.sessionId))
+    const ownerDisputeIds = requestIds(await getEvents(setup.ownerSessionId))
+    recordEvidence('exchange-dispute.json', { record: disputeStatus, escalations: (await getExchangeStatus()).escalations.filter(item => item.exchangeId === 'ex-dispute'), intake: disputeIntake, managerDisputeIds, aDisputeIds, ownerDisputeIds })
+    check('V10', 'A rejected public contract keeps both sides evidence, escalates to the manager, and the within-authority ruling returns to both sessions',
+      { proposerEvidence: 1, responderEvidence: 1, responderVerdict: 'rejected', managerEscalated: true, decision: 'accepted', resolvedBy: setup.managerSessionId, originNotified: true, targetNotified: true, acceptedTrace: true },
+      { proposerEvidence: disputeStatus?.dispute?.positions?.proposer?.evidence?.length, responderEvidence: disputeStatus?.dispute?.positions?.responder?.evidence?.length, responderVerdict: disputeStatus?.dispute?.positions?.responder?.verdict, managerEscalated: managerDisputeIds.includes('hive:exchange-escalate:ex-dispute'), decision: disputeStatus?.dispute?.resolution?.decision, resolvedBy: disputeStatus?.contract?.resolvedBy, originNotified: aDisputeIds.includes('hive:exchange-adjudication:ex-dispute:origin'), targetNotified: ownerDisputeIds.includes('hive:exchange-adjudication:ex-dispute:target'), acceptedTrace: disputeIntake?.activity?.some(item => item.type === 'exchange-contract-change-accepted' && item.detail?.exchangeId === 'ex-dispute' && item.detail?.resolvedBy === setup.managerSessionId) },
+      disputeStatus?.dispute?.positions?.proposer?.evidence?.length === 1 && disputeStatus?.dispute?.positions?.responder?.evidence?.length === 1 && disputeStatus?.dispute?.positions?.responder?.verdict === 'rejected' && managerDisputeIds.includes('hive:exchange-escalate:ex-dispute') && disputeStatus?.dispute?.resolution?.decision === 'accepted' && disputeStatus?.contract?.resolvedBy === setup.managerSessionId && aDisputeIds.includes('hive:exchange-adjudication:ex-dispute:origin') && ownerDisputeIds.includes('hive:exchange-adjudication:ex-dispute:target') && disputeIntake?.activity?.some(item => item.type === 'exchange-contract-change-accepted' && item.detail?.exchangeId === 'ex-dispute' && item.detail?.resolvedBy === setup.managerSessionId) === true)
+
+    // ---- The manager refers a dispute beyond authority to the user ----
+    mark('manager_user_referral_start')
+    await submit({
+      exchangeId: 'ex-user-referral', fromSessionId: executorA.sessionId, target: 'owner', kind: 'contract-change',
+      message: '[MOCK-REJECT] 请核对公共契约金额格式。',
+      contractChange: { field: 'orders response total', from: 'string', to: 'decimal-string', contractRef: 'docs/public-api.md#orders', reason: '[MOCK-USER-REFERRAL] 公共契约版本与业务取舍' },
+    })
+    const referralSettled = await waitExchange('ex-user-referral', record => record.dispute?.status === 'awaiting-user' && record.escalation?.disposition === 'user', 'dispute referred to user')
+    const referralIntake = (await getStatus()).intakes.find(item => item.number === 34)
+    recordEvidence('exchange-user-referral.json', { record: referralSettled.record, escalations: (await getExchangeStatus()).escalations.filter(item => item.exchangeId === 'ex-user-referral'), intake: referralIntake })
+    check('V11', 'A dispute beyond manager authority is referred to the user without resolving the contract and records the user decision requirement',
+      { dispute: 'awaiting-user', contractStatus: 'rejected', disposition: 'user', targetRole: 'user', escalationStatus: 'awaiting-user', userDecisionTrace: true, acceptedTrace: false },
+      { dispute: referralSettled.record.dispute?.status, contractStatus: referralSettled.record.contract?.status, disposition: referralSettled.record.escalation?.disposition, targetRole: referralSettled.record.escalation?.targetRole, escalationStatus: referralSettled.record.escalation?.status, userDecisionTrace: referralIntake?.activity?.some(item => item.type === 'exchange-user-decision-required' && item.detail?.exchangeId === 'ex-user-referral'), acceptedTrace: referralIntake?.activity?.some(item => item.type === 'exchange-contract-change-accepted' && item.detail?.exchangeId === 'ex-user-referral') },
+      referralSettled.record.dispute?.status === 'awaiting-user' && referralSettled.record.contract?.status === 'rejected' && referralSettled.record.escalation?.disposition === 'user' && referralSettled.record.escalation?.targetRole === 'user' && referralSettled.record.escalation?.status === 'awaiting-user' && referralIntake?.activity?.some(item => item.type === 'exchange-user-decision-required' && item.detail?.exchangeId === 'ex-user-referral') === true && referralIntake?.activity?.some(item => item.type === 'exchange-contract-change-accepted' && item.detail?.exchangeId === 'ex-user-referral') === false)
+
+    // ---- A proposal that changes requirements goes directly to the user, never to the manager or receiver ----
+    mark('beyond_authority_proposal_start')
+    const ownerBeforeBeyond = requestIds(await getEvents(setup.ownerSessionId))
+    const managerBeforeBeyond = requestIds(await getEvents(setup.managerSessionId))
+    const beyond = await submit({
+      exchangeId: 'ex-beyond-proposal', fromSessionId: executorA.sessionId, target: 'owner', kind: 'contract-change',
+      message: '这项公共契约调整会改变原需求验收范围。',
+      contractChange: { field: 'orders response total', from: 'string', to: 'integer', contractRef: 'docs/public-api.md#orders', reason: '改变验收范围', changesRequirements: true },
+    })
+    await sleep(1000)
+    const beyondExchangeStatus = await getExchangeStatus()
+    const beyondSettled = beyondExchangeStatus.exchanges.find(item => item.exchangeId === 'ex-beyond-proposal')
+    const beyondStatus = await getStatus()
+    const ownerAfterBeyond = requestIds(await getEvents(setup.ownerSessionId))
+    const managerAfterBeyond = requestIds(await getEvents(setup.managerSessionId))
+    const beyondIntake = beyondStatus.intakes.find(item => item.number === 34)
+    recordEvidence('exchange-beyond-authority.json', { submitted: beyond, record: beyondSettled, escalations: beyondExchangeStatus.escalations.filter(item => item.exchangeId === 'ex-beyond-proposal'), ownerBeforeBeyond, ownerAfterBeyond, managerBeforeBeyond, managerAfterBeyond, intake: beyondIntake })
+    check('V12', 'A contract proposal beyond manager authority goes directly to the user, never to the receiver or manager, and preserves the pending proposal',
+      { escalated: true, delivered: false, disposition: 'user', userDecisionTrace: true, ownerNotPrompted: true, managerNotPrompted: true },
+      { escalated: beyond.escalated, delivered: beyond.delivered, disposition: beyondSettled?.escalation?.disposition, userDecisionTrace: beyondIntake?.activity?.some(item => item.type === 'exchange-user-decision-required' && item.detail?.exchangeId === 'ex-beyond-proposal'), ownerNotPrompted: !ownerAfterBeyond.slice(ownerBeforeBeyond.length).some(id => id?.includes('ex-beyond-proposal')), managerNotPrompted: !managerAfterBeyond.slice(managerBeforeBeyond.length).some(id => id?.includes('ex-beyond-proposal')) },
+      beyond.escalated === true && beyond.delivered === false && beyondSettled?.escalation?.disposition === 'user' && beyondSettled?.contract?.status === 'pending' && beyondIntake?.activity?.some(item => item.type === 'exchange-user-decision-required' && item.detail?.exchangeId === 'ex-beyond-proposal') === true && !ownerAfterBeyond.slice(ownerBeforeBeyond.length).some(id => id?.includes('ex-beyond-proposal')) && !managerAfterBeyond.slice(managerBeforeBeyond.length).some(id => id?.includes('ex-beyond-proposal')))
+
+    // ---- The production Hive inbox exposes awaiting-user contract disputes from the real exchange ledger ----
+    mark('user_visible_inbox_projection_start')
+    const productionSnapshot = await api(control, 'GET', '/production/joint-snapshot')
+    const pendingInbox = Array.isArray(productionSnapshot.inbox?.pending) ? productionSnapshot.inbox.pending : []
+    const referralRow = pendingInbox.find(item => String(item.id).includes('ex-user-referral'))
+    const beyondRow = pendingInbox.find(item => String(item.id).includes('ex-beyond-proposal'))
+    const referralEvidence = (referralRow?.major?.evidence ?? []).join('\n')
+    const beyondEvidence = (beyondRow?.major?.evidence ?? []).join('\n')
+    recordEvidence('exchange-inbox-awaiting-user.json', { pending: pendingInbox.filter(item => item.type === 'contract-dispute-awaiting-user'), referralRow, beyondRow })
+    check('V13', 'The production Hive inbox pending projection shows both sides evidence and beyond-authority reasons for awaiting-user disputes, without making them decidable there',
+      { referralVisible: true, proposerEvidence: true, responderEvidence: true, referralReason: true, beyondReason: true, referralDecisionEligible: false, beyondDecisionEligible: false },
+      { referralVisible: Boolean(referralRow && beyondRow), proposerEvidence: referralEvidence.includes('提案方 ' + setup.executors.find(item => item.number === 34).sessionId), responderEvidence: referralEvidence.includes('接收方 ' + setup.ownerSessionId), referralReason: referralEvidence.includes('越权原因（主管转交用户）') && referralEvidence.includes('超出主管授权'), beyondReason: beyondEvidence.includes('越权原因（超出主管授权）') && beyondEvidence.includes('改变原需求或验收范围'), referralDecisionEligible: referralRow?.decisionEligible === true, beyondDecisionEligible: beyondRow?.decisionEligible === true },
+      Boolean(referralRow && beyondRow) && referralRow.spaceId === referralSettled.record.spaceId && beyondRow.spaceId === referralSettled.record.spaceId && referralEvidence.includes('提案方 ' + setup.executors.find(item => item.number === 34).sessionId) && referralEvidence.includes('接收方 ' + setup.ownerSessionId) && referralEvidence.includes('接收方证据：') && referralEvidence.includes('越权原因（主管转交用户）') && referralEvidence.includes('超出主管授权') && beyondEvidence.includes('越权原因（超出主管授权）') && beyondEvidence.includes('改变原需求或验收范围') && referralRow?.decisionEligible === false && beyondRow?.decisionEligible === false && (referralRow?.options?.length ?? 0) === 0 && (beyondRow?.options?.length ?? 0) === 0)
 
     const hostFingerprintAfter = fingerprintHost()
     const hostUnchanged = JSON.stringify(hostFingerprintBefore) === JSON.stringify(hostFingerprintAfter)

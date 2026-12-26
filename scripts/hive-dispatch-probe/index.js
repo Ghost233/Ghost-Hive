@@ -71,6 +71,19 @@ export function apply(ctx, config) {
   }
   const stateDir = config.stateDir
   const workspacePath = fs.realpathSync(config.workspacePath)
+  const liveRegistry = () => ctx.get('workspaceRegistry') ?? ctx.workspaceRegistry
+  const pathOfWorkspace = workspace => {
+    if (!workspace) return null
+    try {
+      const directory = workspaceDirectory(liveRegistry(), workspace)
+      if (typeof directory === 'string' && directory !== '') return directory
+    } catch { /* fall through to legacy shape */ }
+    return typeof workspace.path === 'string' && workspace.path !== '' ? workspace.path : null
+  }
+  const sameWorkspacePath = (workspace, candidate) => {
+    const directory = pathOfWorkspace(workspace)
+    return typeof directory === 'string' && typeof candidate === 'string' && path.resolve(directory) === path.resolve(candidate)
+  }
   const issueNumber = Number.isSafeInteger(config.issueNumber) ? config.issueNumber : 22
   const issueTitle = typeof config.issueTitle === 'string' ? config.issueTitle : 'Dispatch and reuse execution session'
   const owner = typeof config.owner === 'string' ? config.owner : 'acme-org'
@@ -138,7 +151,7 @@ export function apply(ctx, config) {
     const spaceRecord = store.listSpaces()[0]
     if (!spaceRecord.repo) {
       store.bindWorkspace({ spaceId: spaceRecord.id, workspace: existing, repoFacts: {
-        gitRoot: existing.path,
+        gitRoot: pathOfWorkspace(existing) ?? workspacePath,
         remote: { name: 'origin', url: remoteUrl, host: 'github.com', owner, repo },
         account: { status: 'verified', login: 'probe', host: 'github.com' },
         devBranch: { name: 'dev', source: 'local', ref: 'refs/heads/dev' },
@@ -445,16 +458,18 @@ export function apply(ctx, config) {
   /** Build one isolated exchange scene from already-registered workspaces and managed records. */
   async function setupExchange() {
     if (exchangeSetup !== null) return exchangeSetup
-    hiveStore = openHiveStore(path.join(stateDir, 'spaces.json'))
-    intakeStore = openIntakeStore(path.join(stateDir, 'intakes.json'))
-    const mainWorkspace = ctx.workspaceRegistry.list().find(item => path.resolve(item.path) === workspacePath)
+    const liveService = getHiveService()
+    hiveStore = liveService?.store ?? openHiveStore(path.join(stateDir, 'spaces.json'))
+    intakeStore = liveService?.intakeStore ?? openIntakeStore(path.join(stateDir, 'intakes.json'))
+    const exchangeExecutionStore = liveService?.executionStore ?? executionStore
+    const mainWorkspace = ctx.workspaceRegistry.list().find(item => sameWorkspacePath(item, workspacePath))
       ?? await ctx.workspaceRegistry.create(workspacePath, 'Exchange main workspace')
     let space = hiveStore.listSpaces()[0]
     if (!space) {
       space = hiveStore.createSpace({ name: 'Exchange Probe Space' })
       hiveStore.bindWorkspace({
         spaceId: space.id,
-        workspace: mainWorkspace,
+        workspace: bindingWorkspace(liveRegistry(), mainWorkspace),
         repoFacts: {
           gitRoot: workspacePath,
           repoName: repo,
@@ -484,16 +499,17 @@ export function apply(ctx, config) {
       const dir = path.join(stateDir, `worktree-${number}`)
       fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
       const canonical = fs.realpathSync(dir)
-      const workspace = ctx.workspaceRegistry.list().find(item => item.path === canonical) ?? await ctx.workspaceRegistry.create(canonical, `Exchange worktree ${number}`)
+      const workspace = ctx.workspaceRegistry.list().find(item => sameWorkspacePath(item, canonical)) ?? await ctx.workspaceRegistry.create(canonical, `Exchange worktree ${number}`)
+      const workspaceDirectoryPath = pathOfWorkspace(workspace) ?? canonical
       const sessionId = await createSession(workspace, `executor-${number}`)
       const intake = { repoKey, host: 'github.com', owner, repo, number }
       const issueKey = `${repoKey}#${number}`
-      const { record } = executionStore.acquireSeat({ space, intake, slot: { slotId: `exchange-slot-${number}`, status: 'granted', spaceId: space.id, issueKey } })
-      executionStore.update(record.id, next => {
+      const { record } = exchangeExecutionStore.acquireSeat({ space, intake, slot: { slotId: `exchange-slot-${number}`, status: 'granted', spaceId: space.id, issueKey } })
+      exchangeExecutionStore.update(record.id, next => {
         next.sessionId = sessionId
         next.originalSessionId = sessionId
         next.sessions = [{ sessionId, openedAt: new Date().toISOString(), reason: 'initial', replaces: null, verifiedAt: new Date().toISOString(), workspaceId: workspace.id }]
-        next.worktreePath = workspace.path
+        next.worktreePath = workspaceDirectoryPath
         next.branch = `issue/${number}`
         next.status = 'settled'
       })
@@ -504,10 +520,10 @@ export function apply(ctx, config) {
         startRequested: number === 34,
         issue: { url: `https://github.com/${owner}/${repo}/issues/${number}`, title: `Exchange probe ${number}`, state: 'OPEN', labels: [], bodyExcerpt: 'exchange probe', bodyTruncated: false, updatedAt: new Date().toISOString() },
       })
-      executors.push({ number, ticket: `${owner}/${repo}#${number}`, workspaceId: workspace.id, worktreePath: workspace.path, sessionId })
+      executors.push({ number, ticket: `${owner}/${repo}#${number}`, workspaceId: workspace.id, worktreePath: workspaceDirectoryPath, sessionId })
     }
     exchangeSpace = hiveStore.getSpace(space.id)
-    exchangeService = createExchangeService({ ctx, store: hiveStore, stateDir, executionStore, intakeStore })
+    exchangeService = liveService?.exchange ?? createExchangeService({ ctx, store: hiveStore, stateDir, executionStore: exchangeExecutionStore, intakeStore })
     exchangeSetup = { spaceId: exchangeSpace.id, repoKey, managerSessionId, ownerSessionId, executors }
     note({ kind: 'exchange-setup', ...exchangeSetup })
     return exchangeSetup
@@ -555,10 +571,10 @@ export function apply(ctx, config) {
   }
 
   async function ensureMainWorkspace() {
-    const existing = ctx.workspaceRegistry.list().find(workspace => workspace.path === workspacePath)
+    const existing = ctx.workspaceRegistry.list().find(workspace => sameWorkspacePath(workspace, workspacePath))
     const workspace = existing ?? await ctx.workspaceRegistry.create(workspacePath, 'Hive Model Probe Main')
     space.repo.workspaceId = workspace.id
-    space.repo.workspacePath = workspace.path
+    space.repo.workspacePath = pathOfWorkspace(workspace) ?? workspacePath
     return workspace
   }
 
@@ -580,7 +596,7 @@ export function apply(ctx, config) {
       sessionId,
       cwd: resolved.agent.session?.header?.cwd ?? null,
       space: { id: space.id, workspaceId: space.repo.workspaceId, workspacePath: space.repo.workspacePath },
-      workspaces: ctx.workspaceRegistry.list().map(workspace => ({ id: workspace.id, path: workspace.path, sessionIds: [...workspace.sessionIds] })),
+      workspaces: ctx.workspaceRegistry.list().map(workspace => ({ id: workspace.id, path: pathOfWorkspace(workspace), sessionIds: [...workspace.sessionIds] })),
       selection: resolved.agent.model?.current?.() ?? null,
       modelEvents: events.filter(event => event.type === 'model/selection').map(event => ({ seq: event.seq, ...event.data })),
       toolCalls: events.filter(event => event.type === 'tool/call').map(event => ({ seq: event.seq, callId: event.data?.callId ?? null, name: event.data?.name ?? null, arguments: event.data?.arguments ?? null })),
@@ -841,7 +857,7 @@ export function apply(ctx, config) {
       record,
       rows: rows.items.map(item => ({ sessionId: item.sessionId, cwd: item.cwd ?? null, running: item.running, agentAvailable: item.agentAvailable, blank: item.blank, parentSessionId: item.parentSessionId ?? null })),
       liveAgents: (ctx.get('agents')?.list() ?? []).map(agent => ({ id: agent.id, status: agent.status })),
-      workspaces: ctx.get('workspaceRegistry').list().map(workspace => ({ id: workspace.id, title: workspace.title, path: workspace.path, sessionIds: [...workspace.sessionIds] })),
+      workspaces: ctx.get('workspaceRegistry').list().map(workspace => ({ id: workspace.id, title: workspace.title, path: pathOfWorkspace(workspace), sessionIds: [...workspace.sessionIds] })),
       worktrees: worktreeStore.list(),
       lifecycle: lifecycle.snapshot(),
       sessionState: record?.sessionId ? await ctx.get('sessionController').state({ sessionId: record.sessionId }, AbortSignal.timeout(5000)).catch(error => ({ error: String(error?.message ?? error) })) : null,
@@ -857,7 +873,7 @@ export function apply(ctx, config) {
   function nativeWorkspaceFor(worktreePath) {
     const registry = ctx.get('workspaceRegistry')
     const real = fs.realpathSync(worktreePath)
-    return registry.list().find(item => { try { return fs.realpathSync(item.path) === real } catch { return false } }) ?? null
+    return registry.list().find(item => { try { return fs.realpathSync(pathOfWorkspace(item)) === real } catch { return false } }) ?? null
   }
 
   // Phase A: persist a faithful fixture into the shared stateDir so the production
@@ -873,7 +889,7 @@ export function apply(ctx, config) {
     // production prepareIssueWorktree derives .worktree/issue-<N> from it, and the
     // progress tool authorizes callers by workspace membership + cwd.
     const registry = ctx.get('workspaceRegistry')
-    let mainWorkspace = registry.list().find(item => { try { return fs.realpathSync(item.path) === workspacePath } catch { return false } }) ?? null
+    let mainWorkspace = registry.list().find(item => { try { return fs.realpathSync(pathOfWorkspace(item)) === workspacePath } catch { return false } }) ?? null
     if (!mainWorkspace) mainWorkspace = await registry.create(workspacePath, 'Hive offline main workspace')
     const sessionController = ctx.get('sessionController')
     let mainSessionId = null

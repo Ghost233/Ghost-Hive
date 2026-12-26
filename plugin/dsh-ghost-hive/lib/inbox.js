@@ -233,6 +233,111 @@ export function projectWorkRecordGaps({ workRecords = [], intakes = [] } = {}) {
   })
 }
 
+function evidenceLine(item) {
+  if (item !== null && typeof item === 'object') {
+    const exit = Number.isSafeInteger(item.exitCode) ? 'exit ' + item.exitCode : ''
+    return [item.command, exit, item.summary].filter(Boolean).join(' · ')
+  }
+  return String(item ?? '')
+}
+
+function awaitingUserContract(exchange) {
+  const contract = exchange?.contract
+  const escalation = exchange?.escalation
+  if (!contract || contract.scope === 'internal-implementation' || contract.status === 'implementation-only') return false
+  if (!escalation || escalation.disposition !== 'user') return false
+  if (exchange.dispute?.status === 'awaiting-user') return true
+  return contract.status === 'pending' && (escalation.status === 'awaiting-user' || exchange.status === 'awaiting-user')
+    && (contract.changesRequirements === true || contract.requiresUserDecision === true)
+}
+
+/**
+ * User-visible pending rows for contract disputes that exceeded manager authority.
+ * They reuse the inbox's current-action projection and stay read-only: the row has
+ * no decision options, so neither a click nor a read can authorize a contract change.
+ */
+export function projectPendingUserDecisions({ exchanges = [], intakes = [], spaces = [] } = {}) {
+  const bySpace = new Map((Array.isArray(spaces) ? spaces : []).map(space => [space.id, space]))
+  const items = []
+  for (const exchange of Array.isArray(exchanges) ? exchanges : []) {
+    if (!awaitingUserContract(exchange)) continue
+    if (bySpace.size > 0 && !bySpace.has(exchange.spaceId)) continue
+    const match = String(exchange.ticket ?? '').match(/^([^/]+)\/([^#]+)#(\d+)$/)
+    const ticket = match ? { owner: match[1].toLowerCase(), repo: match[2].toLowerCase(), number: Number(match[3]) } : null
+    const record = ticket === null ? null : intakes.find(item => item && item.spaceId === exchange.spaceId
+      && item.number === ticket.number
+      && String(item.repoKey ?? '').toLowerCase().endsWith('/' + ticket.owner + '/' + ticket.repo)) ?? null
+    const repoKey = record?.repoKey ?? (ticket ? 'github.com/' + ticket.owner + '/' + ticket.repo : 'unknown')
+    const number = record?.number ?? ticket?.number ?? null
+    const contract = exchange.contract
+    const proposer = exchange.dispute?.positions?.proposer ?? {
+      sessionId: exchange.originSessionId, role: exchange.originKind ?? 'executor',
+      message: exchange.message, contract, evidence: exchange.evidence,
+    }
+    const responder = exchange.dispute?.positions?.responder ?? null
+    const escalation = exchange.escalation
+    const referral = exchange.dispute?.userReferral ?? null
+    const evidence = []
+    const proposalContract = proposer.contract ?? contract
+    evidence.push('提案方 ' + (proposer.sessionId ?? '未知') + '（' + (proposer.role ?? '未知') + '）：'
+      + (proposalContract.field ?? '未命名约定') + ' ' + (proposalContract.from ?? '未指定') + ' → ' + (proposalContract.to ?? '未指定'))
+    if (proposalContract.reason) evidence.push('提案理由：' + proposalContract.reason)
+    if (proposalContract.contractRef) evidence.push('提案公共依据：' + proposalContract.contractRef)
+    if (proposer.message) evidence.push('提案说明：' + String(proposer.message).slice(0, 1000))
+    for (const item of Array.isArray(proposer.evidence) ? proposer.evidence : []) evidence.push('提案方证据：' + evidenceLine(item))
+    if (responder !== null) {
+      evidence.push('接收方 ' + (responder.sessionId ?? '未知') + '（' + (responder.role ?? '未知') + '）：'
+        + (responder.verdict ?? '未表态') + (responder.contractStatus ? ' · 契约结论 ' + responder.contractStatus : ''))
+      if (responder.answer) evidence.push('接收方答复：' + String(responder.answer).slice(0, 1000))
+      if (responder.contractRef) evidence.push('接收方公共依据：' + responder.contractRef)
+      for (const item of Array.isArray(responder.evidence) ? responder.evidence : []) evidence.push('接收方证据：' + evidenceLine(item))
+    }
+    if (escalation?.reason === 'beyond-manager-authority') {
+      const flags = []
+      if (contract.changesRequirements === true) flags.push('提案要求改变原需求或验收范围')
+      if (contract.requiresUserDecision === true) flags.push('提案标记需用户决定')
+      if (responder?.requiresUserDecision === true || referral?.requiresUserDecision === true) flags.push('接收方标记需用户决定')
+      const detail = referral?.basis ?? escalation.detail?.answer ?? contract.reason ?? '超出主管授权'
+      evidence.push('越权原因（超出主管授权）：' + [detail, ...flags].filter(Boolean).join('；'))
+    } else if (escalation?.reason === 'manager-referred-to-user') {
+      evidence.push('越权原因（主管转交用户）：' + (referral?.basis ?? escalation.detail?.basis ?? '主管判断超出授权'))
+    } else {
+      evidence.push('交用户原因：' + (referral?.basis ?? escalation?.reason ?? '待用户决定'))
+    }
+    for (const item of Array.isArray(referral?.evidence) ? referral.evidence : []) evidence.push('主管转交依据：' + evidenceLine(item))
+    const at = referral?.at ?? escalation?.at ?? escalation?.createdAt ?? exchange.updatedAt ?? exchange.createdAt ?? null
+    items.push({
+      id: 'exchange/' + exchange.spaceId + '/' + exchange.exchangeId + '/user-decision',
+      at: typeof at === 'string' && at !== '' ? at : null,
+      lane: 'action',
+      current: true,
+      type: 'contract-dispute-awaiting-user',
+      issueKey: number !== null ? repoKey + '#' + number : String(exchange.ticket ?? exchange.exchangeId),
+      repoKey,
+      number,
+      spaceId: exchange.spaceId ?? null,
+      spaceName: bySpace.get(exchange.spaceId)?.name ?? record?.spaceName ?? exchange.spaceName ?? null,
+      title: record?.title ?? ('契约分歧 · ' + (exchange.ticket ?? exchange.exchangeId)),
+      url: record?.url ?? null,
+      sessionId: referral?.bySessionId ?? proposer.sessionId ?? exchange.originSessionId ?? null,
+      model: null,
+      exchangeId: exchange.exchangeId,
+      major: {
+        expectation: '公共契约分歧由主管在授权内裁决；超出授权交用户决定',
+        change: '契约分歧待用户决定：' + (contract.field ?? '未命名约定') + '（' + (contract.from ?? '未指定') + ' → ' + (contract.to ?? '未指定') + '）',
+        action: '由用户作出业务决定；收件箱只展示双方依据与越权原因，不授予权限、不修改契约或原工单范围',
+        evidence,
+      },
+    })
+  }
+  const unique = new Map()
+  for (const item of items) if (!unique.has(item.id)) unique.set(item.id, item)
+  return [...unique.values()].sort((a, b) => {
+    const byAt = String(b.at ?? '').localeCompare(String(a.at ?? ''))
+    return byAt !== 0 ? byAt : String(a.id).localeCompare(String(b.id))
+  })
+}
+
 // 简单明确的事项提供固定的业务方案；它们只是记录用户的选择，不会授予
 // DSH 工具权限、不会扩容，也不会自行执行。复杂事项仍可打开来源会话/工单或
 // 带草稿找总管讨论。
@@ -295,7 +400,7 @@ function makeDecorator({ decisions = null, managers = null, capacityFull = false
  * @param nowMs current time in ms
  * @param retentionMs history horizon (default 30 days)
  */
-export function buildInboxSnapshot({ intakes = [], executions = [], supervisionEntries = [], discovery = null, reminderLedger = null, ruleDeliveries = [], eventDeliveries = [], readLedger = null, alertLedger = null, decisions = null, managerBySpace = null, capacitySnapshot = null, workRecords = [], nowMs = Date.now(), retentionMs = HISTORY_RETENTION_MS } = {}) {
+export function buildInboxSnapshot({ intakes = [], executions = [], exchanges = [], spaces = [], supervisionEntries = [], discovery = null, reminderLedger = null, ruleDeliveries = [], eventDeliveries = [], readLedger = null, alertLedger = null, decisions = null, managerBySpace = null, capacitySnapshot = null, workRecords = [], nowMs = Date.now(), retentionMs = HISTORY_RETENTION_MS } = {}) {
   const executionByKey = new Map(executions.map(record => [String(record.issueKey), record]))
   const ledger = reminderLedger instanceof Map ? reminderLedger : null
   const managers = managerBySpace instanceof Map ? managerBySpace : null
@@ -387,7 +492,11 @@ export function buildInboxSnapshot({ intakes = [], executions = [], supervisionE
   const visibleActionIds = new Set(events.filter(event => event.lane === 'action').map(event => event.id))
   // 过期历史消失后仍可独立处理的当前行：复用同一装饰（决定/已读/总管/满额），
   // 但不附提醒视图，也绝不因此回到旧历史或时间线。
-  const pending = [...projectPendingActions({ intakes, executions }), ...projectWorkRecordGaps({ workRecords, intakes })]
+  const pending = [
+    ...projectPendingActions({ intakes, executions }),
+    ...projectWorkRecordGaps({ workRecords, intakes }),
+    ...projectPendingUserDecisions({ exchanges, intakes, spaces }),
+  ]
     .filter(item => !visibleActionIds.has(item.id))
     .map(item => decorateEvent(item))
     .sort((a, b) => {

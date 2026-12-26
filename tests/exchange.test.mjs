@@ -21,12 +21,20 @@ async function waitFor(label, check, timeoutMs = 2000) {
   throw new Error(`timed out: ${label}`)
 }
 
-function setup() {
+function setup(multi = false) {
   const root = tempDir()
   const store = openHiveStore(path.join(root, 'spaces.json'))
-  const space = store.createSpace({ name: 'Exchange Space' })
+  const space = store.createSpace({ name: 'Exchange Space', homeRepoMode: multi })
   const mainPath = path.join(root, 'main')
   fs.mkdirSync(mainPath, { recursive: true })
+  const coord = path.join(root, 'coord')
+  if (multi) {
+    fs.mkdirSync(coord)
+    store.enableHomeRepo({ spaceId: space.id, workspace: { id: 'ws-coord', title: 'coord', path: coord }, repoFacts: {
+      gitRoot: coord, repoName: 'coord', remote: { name: 'origin', url: `https://github.com/${OWNER}/coord.git`, host: 'github.com', owner: OWNER, repo: 'coord' },
+      devBranch: { name: 'dev', source: 'local', ref: 'refs/heads/dev' }, account: { status: 'verified', login: 'alice', host: 'github.com' },
+    } })
+  }
   store.bindWorkspace({
     spaceId: space.id,
     workspace: { id: 'ws-main', title: 'main', path: mainPath },
@@ -78,6 +86,11 @@ function setup() {
     ['ws-wt-35', new Set(['session-exec-b'])],
   ])
   const workspacePaths = new Map([['ws-main', mainPath], ['ws-other', otherPath], ['ws-wt-34', worktreeA], ['ws-wt-35', worktreeB]])
+  if (multi) {
+    workspaceMembers.get('ws-main').delete('session-manager')
+    workspaceMembers.set('ws-coord', new Set(['session-manager']))
+    workspacePaths.set('ws-coord', coord)
+  }
   const calls = []
   const events = new Map()
   const agents = new Map()
@@ -117,8 +130,35 @@ function setup() {
   const stateDir = path.join(root, 'exchange-state')
   const service = createExchangeService({ ctx, store, stateDir, executionStore, intakeStore })
   const replyText = (exchangeId, extra = {}) => `HIVE-EXCHANGE-REPLY ${JSON.stringify({ exchangeId, answer: `answer-${exchangeId}`, verdict: 'accepted', ...extra })}`
-  return { root, store, spaceId: space.id, executionStore, intakeStore, execA, execB, calls, events, agents, workspaceMembers, emit, service, replyText, stateDir, ctx }
+  return { root, store, spaceId: space.id, executionStore, intakeStore, execA, execB, calls, events, agents, liveSessions, workspaceMembers, workspacePaths, emit, service, replyText, stateDir, ctx }
 }
+
+const REPO2 = 'contracts'
+const REPO2_KEY = `github.com/${OWNER}/${REPO2}`
+
+function bindSecondRepo(f) {
+  const secondPath = path.join(f.root, 'main2')
+  fs.mkdirSync(secondPath, { recursive: true })
+  f.store.bindWorkspace({
+    spaceId: f.spaceId,
+    workspace: { id: 'ws-main2', title: 'contracts', path: secondPath },
+    repoFacts: {
+      gitRoot: secondPath, repoName: REPO2,
+      remote: { name: 'origin', url: `https://github.com/${OWNER}/${REPO2}.git`, host: 'github.com', owner: OWNER, repo: REPO2 },
+      devBranch: { name: 'dev', source: 'local', ref: 'refs/heads/dev' },
+      account: { status: 'verified', login: 'alice', host: 'github.com' },
+    },
+  })
+  f.store.setOwnerSession({ spaceId: f.spaceId, sessionId: 'session-owner-b', workspaceId: 'ws-main2' })
+  f.workspaceMembers.set('ws-main2', new Set(['session-owner-b']))
+  f.workspacePaths.set('ws-main2', secondPath)
+  f.events.set('session-owner-b', [])
+  f.agents.set('session-owner-b', { id: 'session-owner-b', status: 'idle', injected: [], inject(message) { this.injected.push(message); f.calls.push({ type: 'inject', sessionId: 'session-owner-b' }) } })
+  f.liveSessions.set('session-owner-b', { id: 'session-owner-b', snapshotEvents() { return f.events.get('session-owner-b') ?? [] } })
+  return { repoKey: REPO2_KEY, sessionId: 'session-owner-b' }
+}
+
+const adjudicationText = (exchangeId, extra = {}) => `HIVE-EXCHANGE-ADJUDICATION ${JSON.stringify({ exchangeId, decision: 'accepted', basis: '依据公共契约与现有授权裁决', ...extra })}`
 
 test('alpha: expanded executor environment cannot receive a peer prompt', async t => {
   const f = setup()
@@ -477,5 +517,398 @@ test('converted coordination repo reports a null owner in exchange status and re
     assert.equal(fs.readFileSync(ledgerFile, 'utf8'), ledgerBefore)
     assert.equal(f.calls.filter(call => call.type === 'prompt').length, promptCount)
     assert.equal(f.service.getStatus(f.spaceId).repositoryOwners[0].ownerId, null)
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }) }
+})
+
+test('clearing exchange state also resets the adjudication ledger', t => {
+  const f = setup()
+  t.after(() => fs.rmSync(f.root, { recursive: true, force: true }))
+  f.service.clearAll()
+  assert.deepEqual(f.service.getStatus(f.spaceId).adjudications, [])
+})
+
+test('owners consult each other directly and route the reply to the original owner session', async () => {
+  const f = setup(true)
+  try {
+    bindSecondRepo(f)
+    const sent = await f.service.submitExchange({
+      spaceId: f.spaceId, exchangeId: 'exchange-owner-consult', fromSessionId: 'session-owner', target: 'owner',
+      repository: REPO2_KEY, ticket: 'acme-org/service#34', message: '两个仓库共用的分页游标约定以哪份公共契约为准？',
+    })
+    assert.equal(sent.delivered, true)
+    assert.equal(sent.escalated, false)
+    assert.equal(sent.targetSessionId, 'session-owner-b')
+    assert.equal(sent.targetKind, 'owner')
+    f.emit('session-owner-b', 'assistant/message', { message: { content: [{ type: 'text', text: f.replyText('exchange-owner-consult', { answer: '以 contracts 仓 docs/public-api.md 的分页约定为准。' }) }] } })
+    await waitFor('owner consult reply routed to origin owner', () => f.calls.some(call => call.type === 'prompt' && call.request.sessionId === 'session-owner' && call.request.requestId === 'hive:exchange-reply:exchange-owner-consult'))
+    assert.equal(f.calls.some(call => call.type === 'prompt' && call.request.requestId === 'hive:exchange-escalate:exchange-owner-consult'), false)
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }) }
+})
+
+test('owners verify a cross-repo public contract directly; the reply returns to the origin and records the verified public reference', async () => {
+  const f = setup(true)
+  try {
+    bindSecondRepo(f)
+    const sent = await f.service.submitExchange({
+      spaceId: f.spaceId, exchangeId: 'exchange-owner-contract', fromSessionId: 'session-owner', target: 'owner',
+      repository: REPO2_KEY, ticket: 'acme-org/service#34', kind: 'contract-change', message: '请核对订单响应公共契约是否允诺 total 改为整数。',
+      evidence: [{ command: 'rg "total" docs/public-api.md', exitCode: 0, summary: '现约定为 string' }],
+      contractChange: { field: 'orders response total', from: 'string', to: 'integer', contractRef: 'docs/public-api.md#orders', reason: '跨仓 SDK 统一金额单位' },
+    })
+    assert.equal(sent.delivered, true)
+    assert.equal(sent.escalated, false)
+    assert.equal(sent.targetSessionId, 'session-owner-b')
+    assert.equal(f.calls.some(call => call.type === 'prompt' && call.request.requestId === 'hive:exchange-escalate:exchange-owner-contract'), false)
+    f.emit('session-owner-b', 'assistant/message', { message: { content: [{ type: 'text', text: f.replyText('exchange-owner-contract', {
+      answer: '已核对公共契约和兼容范围，接受以 docs/public-api.md#orders 的 v2 条目为准。', verdict: 'accepted', contractStatus: 'accepted', contractRef: 'docs/public-api.md#orders',
+      evidence: [{ command: 'git show dev:docs/public-api.md', exitCode: 0, summary: '公开响应字段与版本化约定' }],
+    }) }] } })
+    await waitFor('owner contract reply routed', () => f.calls.some(call => call.type === 'prompt' && call.request.sessionId === 'session-owner' && call.request.requestId === 'hive:exchange-reply:exchange-owner-contract'))
+    const record = f.service.getStatus(f.spaceId).exchanges.find(item => item.exchangeId === 'exchange-owner-contract')
+    assert.equal(record.contract.status, 'accepted')
+    assert.equal(record.contract.contractRef, 'docs/public-api.md#orders')
+    assert.equal(record.contract.verifiedBy.sessionId, 'session-owner-b')
+    assert.equal(record.contract.verifiedBy.role, 'owner')
+    assert.equal(record.contract.verifiedBy.contractRef, 'docs/public-api.md#orders')
+    assert.equal(record.contract.verifiedBy.evidence.length, 1)
+    const intake = f.intakeStore.getTakeover({ repoKey: REPO_KEY, number: 34 })
+    assert.ok(intake.activity.some(item => item.type === 'exchange-contract-change-accepted' && item.detail.exchangeId === 'exchange-owner-contract' && item.detail.contractRef === 'docs/public-api.md#orders'))
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }) }
+})
+
+test('an owner contract acceptance without a public contract reference stays pending instead of being recorded as verified', async () => {
+  const f = setup(true)
+  try {
+    bindSecondRepo(f)
+    await f.service.submitExchange({
+      spaceId: f.spaceId, exchangeId: 'exchange-owner-unverified', fromSessionId: 'session-owner', target: 'owner',
+      repository: REPO2_KEY, ticket: 'acme-org/service#34', kind: 'contract-change', message: '请核对公共契约。',
+      contractChange: { field: 'orders response total', from: 'string', to: 'integer' },
+    })
+    f.emit('session-owner-b', 'assistant/message', { message: { content: [{ type: 'text', text: f.replyText('exchange-owner-unverified', { verdict: 'accepted', contractStatus: 'accepted' }) }] } })
+    await waitFor('owner unverified contract reply routed', () => f.service.getStatus(f.spaceId).exchanges.some(item => item.exchangeId === 'exchange-owner-unverified' && item.status === 'reply-routed'))
+    const status = f.service.getStatus(f.spaceId)
+    const record = status.exchanges.find(item => item.exchangeId === 'exchange-owner-unverified')
+    assert.equal(record.contract.status, 'pending')
+    assert.equal(record.contract.resolvedAt, null)
+    assert.equal(status.replies.find(item => item.exchangeId === 'exchange-owner-unverified').verificationMissing, 'public-basis-required')
+    const intake = f.intakeStore.getTakeover({ repoKey: REPO_KEY, number: 34 })
+    assert.equal(intake.activity.some(item => item.type === 'exchange-contract-change-accepted'), false)
+
+    await f.service.submitExchange({
+      spaceId: f.spaceId, exchangeId: 'exchange-owner-internal-citation', fromSessionId: 'session-owner', target: 'owner',
+      repository: REPO2_KEY, ticket: 'acme-org/service#34', kind: 'contract-change', message: '请核对内部缓存实现是否属于公共契约。',
+      contractChange: { field: 'cacheKey', from: 'v1', to: 'v2' },
+    })
+    f.emit('session-owner-b', 'assistant/message', { message: { content: [{ type: 'text', text: f.replyText('exchange-owner-internal-citation', { verdict: 'accepted', contractStatus: 'accepted', contractRef: 'https://github.com/acme-org/service/blob/main/src/cache.js#L12' }) }] } })
+    await waitFor('owner internal citation reply routed', () => f.service.getStatus(f.spaceId).exchanges.some(item => item.exchangeId === 'exchange-owner-internal-citation' && item.status === 'reply-routed'))
+    const internal = f.service.getStatus(f.spaceId)
+    assert.equal(internal.exchanges.find(item => item.exchangeId === 'exchange-owner-internal-citation').contract.status, 'pending')
+    assert.equal(internal.replies.find(item => item.exchangeId === 'exchange-owner-internal-citation').verificationMissing, 'public-basis-required')
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }) }
+})
+
+test('equivalent internal source links and unrelated URLs never prove a public contract across reply, proposal and evidence reuse', async () => {
+  const f = setup(true)
+  try {
+    bindSecondRepo(f)
+    const internalUrl = 'https://github.com/acme-org/service/blob/main/src/cache.js#L12'
+    const accepted = exchangeId => f.intakeStore.getTakeover({ repoKey: REPO_KEY, number: 34 }).activity.some(item => item.type === 'exchange-contract-change-accepted' && item.detail.exchangeId === exchangeId)
+    await f.service.submitExchange({
+      spaceId: f.spaceId, exchangeId: 'exchange-internal-url-basis', fromSessionId: 'session-owner', target: 'owner',
+      repository: REPO2_KEY, ticket: 'acme-org/service#34', kind: 'contract-change', message: '请核对内部缓存实现。',
+      contractChange: { field: 'cacheKey', from: 'v1', to: 'v2', reason: '内部实现调整', contractRef: internalUrl },
+      evidence: [{ command: 'sed -n 1,30p src/cache.js', exitCode: 0, summary: '内部实现见 ' + internalUrl, path: internalUrl }],
+    })
+    const internalProposal = f.service.getStatus(f.spaceId).exchanges.find(item => item.exchangeId === 'exchange-internal-url-basis')
+    assert.equal(internalProposal.contract.status, 'pending')
+    assert.equal(internalProposal.contract.contractRef, null)
+    f.emit('session-owner-b', 'assistant/message', { message: { content: [{ type: 'text', text: f.replyText('exchange-internal-url-basis', { verdict: 'accepted', contractStatus: 'accepted', contractRef: internalUrl, evidence: [{ command: 'cat src/cache.js', exitCode: 0, summary: internalUrl }] }) }] } })
+    await waitFor('internal URL basis reply routed', () => f.service.getStatus(f.spaceId).exchanges.some(item => item.exchangeId === 'exchange-internal-url-basis' && item.status === 'reply-routed'))
+    let status = f.service.getStatus(f.spaceId)
+    assert.equal(status.exchanges.find(item => item.exchangeId === 'exchange-internal-url-basis').contract.status, 'pending')
+    assert.equal(status.replies.find(item => item.exchangeId === 'exchange-internal-url-basis').verificationMissing, 'public-basis-required')
+    assert.equal(accepted('exchange-internal-url-basis'), false)
+
+    const newsUrl = 'https://example.com/news/2026'
+    await f.service.submitExchange({
+      spaceId: f.spaceId, exchangeId: 'exchange-unrelated-link', fromSessionId: 'session-owner', target: 'owner',
+      repository: REPO2_KEY, ticket: 'acme-org/service#34', kind: 'contract-change', message: '请核对公开约定。',
+      contractChange: { field: 'orders response total', from: 'string', to: 'integer', reason: '参考行业新闻 ' + newsUrl },
+      evidence: [{ command: 'curl ' + newsUrl, exitCode: 0, summary: '普通新闻网页' }],
+    })
+    f.emit('session-owner-b', 'assistant/message', { message: { content: [{ type: 'text', text: f.replyText('exchange-unrelated-link', { verdict: 'accepted', contractStatus: 'accepted', contractRef: newsUrl, evidence: [{ command: 'curl ' + newsUrl, exitCode: 0, summary: '与公共契约无关' }] }) }] } })
+    await waitFor('unrelated link reply routed', () => f.service.getStatus(f.spaceId).exchanges.some(item => item.exchangeId === 'exchange-unrelated-link' && item.status === 'reply-routed'))
+    status = f.service.getStatus(f.spaceId)
+    assert.equal(status.exchanges.find(item => item.exchangeId === 'exchange-unrelated-link').contract.status, 'pending')
+    assert.equal(status.replies.find(item => item.exchangeId === 'exchange-unrelated-link').verificationMissing, 'public-basis-required')
+    assert.equal(accepted('exchange-unrelated-link'), false)
+
+    const publicUrl = 'https://github.com/acme-org/service/blob/main/docs/public-api.md#orders'
+    await f.service.submitExchange({
+      spaceId: f.spaceId, exchangeId: 'exchange-public-link', fromSessionId: 'session-owner', target: 'owner',
+      repository: REPO2_KEY, ticket: 'acme-org/service#34', kind: 'contract-change', message: '请按公开契约链接核对。',
+      contractChange: { field: 'orders response total', from: 'string', to: 'integer', reason: '遵循 ' + publicUrl },
+    })
+    const publicProposal = f.service.getStatus(f.spaceId).exchanges.find(item => item.exchangeId === 'exchange-public-link')
+    assert.equal(publicProposal.contract.contractRef, publicUrl)
+    f.emit('session-owner-b', 'assistant/message', { message: { content: [{ type: 'text', text: f.replyText('exchange-public-link', { verdict: 'accepted', contractStatus: 'accepted' }) }] } })
+    await waitFor('public link reply routed', () => f.service.getStatus(f.spaceId).exchanges.some(item => item.exchangeId === 'exchange-public-link' && item.status === 'reply-routed'))
+    status = f.service.getStatus(f.spaceId)
+    assert.equal(status.exchanges.find(item => item.exchangeId === 'exchange-public-link').contract.status, 'accepted')
+    assert.equal(status.exchanges.find(item => item.exchangeId === 'exchange-public-link').contract.contractRef, publicUrl)
+    assert.ok(f.intakeStore.getTakeover({ repoKey: REPO_KEY, number: 34 }).activity.some(item => item.type === 'exchange-contract-change-accepted' && item.detail.exchangeId === 'exchange-public-link' && item.detail.contractRef === publicUrl))
+
+    const rawSpecUrl = 'https://raw.githubusercontent.com/acme-org/service/main/docs/public-api.md#orders'
+    await f.service.submitExchange({
+      spaceId: f.spaceId, exchangeId: 'exchange-evidence-public-link', fromSessionId: 'session-owner', target: 'owner',
+      repository: REPO2_KEY, ticket: 'acme-org/service#34', kind: 'contract-change', message: '请按证据中的公开契约核对。',
+      contractChange: { field: 'orders response total', from: 'string', to: 'integer' },
+      evidence: [{ command: 'curl -sL ' + rawSpecUrl, exitCode: 0, summary: '读取公开契约原文', path: rawSpecUrl }],
+    })
+    const evidenceProposal = f.service.getStatus(f.spaceId).exchanges.find(item => item.exchangeId === 'exchange-evidence-public-link')
+    assert.equal(evidenceProposal.contract.contractRef, rawSpecUrl)
+    f.emit('session-owner-b', 'assistant/message', { message: { content: [{ type: 'text', text: f.replyText('exchange-evidence-public-link', { verdict: 'accepted', contractStatus: 'accepted', evidence: [{ command: 'curl -sL ' + rawSpecUrl, exitCode: 0, summary: '复核公开契约原文' }] }) }] } })
+    await waitFor('evidence public link reply routed', () => f.service.getStatus(f.spaceId).exchanges.some(item => item.exchangeId === 'exchange-evidence-public-link' && item.status === 'reply-routed'))
+    status = f.service.getStatus(f.spaceId)
+    assert.equal(status.exchanges.find(item => item.exchangeId === 'exchange-evidence-public-link').contract.status, 'accepted')
+    assert.equal(status.exchanges.find(item => item.exchangeId === 'exchange-evidence-public-link').contract.contractRef, rawSpecUrl)
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }) }
+})
+
+test('existing explicit public contract references in request fields or evidence are reused without a dedicated field', async () => {
+  const f = setup(true)
+  try {
+    bindSecondRepo(f)
+    await f.service.submitExchange({
+      spaceId: f.spaceId, exchangeId: 'exchange-reuse-field', fromSessionId: 'session-owner', target: 'owner',
+      repository: REPO2_KEY, ticket: 'acme-org/service#34', kind: 'contract-change', message: '请按公共契约核对订单金额。',
+      contractChange: { field: 'docs/public-api.md#orders.total', from: 'string', to: 'integer', reason: '统一金额单位' },
+    })
+    f.emit('session-owner-b', 'assistant/message', { message: { content: [{ type: 'text', text: f.replyText('exchange-reuse-field', { verdict: 'accepted', contractStatus: 'accepted' }) }] } })
+    await waitFor('reused field basis reply routed', () => f.service.getStatus(f.spaceId).exchanges.some(item => item.exchangeId === 'exchange-reuse-field' && item.status === 'reply-routed'))
+
+    await f.service.submitExchange({
+      spaceId: f.spaceId, exchangeId: 'exchange-reuse-reason', fromSessionId: 'session-owner', target: 'owner',
+      repository: REPO2_KEY, ticket: 'acme-org/service#34', kind: 'contract-change', message: '请按 reason 中的公共依据核对。',
+      contractChange: { field: 'orders response total', from: 'string', to: 'integer', reason: '遵循 docs/public-api.md#orders 的字段类型约定' },
+    })
+    f.emit('session-owner-b', 'assistant/message', { message: { content: [{ type: 'text', text: f.replyText('exchange-reuse-reason', { verdict: 'accepted', contractStatus: 'accepted' }) }] } })
+    await waitFor('reused reason basis reply routed', () => f.service.getStatus(f.spaceId).exchanges.some(item => item.exchangeId === 'exchange-reuse-reason' && item.status === 'reply-routed'))
+
+    await f.service.submitExchange({
+      spaceId: f.spaceId, exchangeId: 'exchange-reuse-evidence', fromSessionId: 'session-owner', target: 'owner',
+      repository: REPO2_KEY, ticket: 'acme-org/service#34', kind: 'contract-change', message: '提案未带引用路径，请负责人核对公开契约。',
+      contractChange: { field: 'orders response total', from: 'string', to: 'integer' },
+    })
+    f.emit('session-owner-b', 'assistant/message', { message: { content: [{ type: 'text', text: f.replyText('exchange-reuse-evidence', {
+      verdict: 'accepted', contractStatus: 'accepted',
+      evidence: [{ command: 'git show dev:docs/public-api.md', exitCode: 0, summary: '核对公开响应字段类型' }],
+    }) }] } })
+    await waitFor('reused evidence basis reply routed', () => f.service.getStatus(f.spaceId).exchanges.some(item => item.exchangeId === 'exchange-reuse-evidence' && item.status === 'reply-routed'))
+
+    const status = f.service.getStatus(f.spaceId)
+    const byId = id => status.exchanges.find(item => item.exchangeId === id)
+    assert.equal(byId('exchange-reuse-field').contract.status, 'accepted')
+    assert.equal(byId('exchange-reuse-field').contract.contractRef, 'docs/public-api.md#orders.total')
+    assert.equal(byId('exchange-reuse-field').contract.verifiedBy.contractRef, 'docs/public-api.md#orders.total')
+    assert.equal(byId('exchange-reuse-reason').contract.status, 'accepted')
+    assert.equal(byId('exchange-reuse-reason').contract.contractRef, 'docs/public-api.md#orders')
+    assert.equal(byId('exchange-reuse-reason').contract.verifiedBy.contractRef, 'docs/public-api.md#orders')
+    assert.equal(byId('exchange-reuse-evidence').contract.status, 'accepted')
+    assert.equal(byId('exchange-reuse-evidence').contract.contractRef, 'docs/public-api.md')
+    assert.equal(byId('exchange-reuse-evidence').contract.verifiedBy.contractRef, 'docs/public-api.md')
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }) }
+})
+
+test('internal implementation notes are never recorded as contracts, whether proposed as such or classified by the owner', async () => {
+  const f = setup(true)
+  try {
+    bindSecondRepo(f)
+    const note = await f.service.submitExchange({
+      spaceId: f.spaceId, exchangeId: 'exchange-internal-note', fromSessionId: 'session-owner', target: 'owner',
+      repository: REPO2_KEY, ticket: 'acme-org/service#34', kind: 'contract-change', message: '讨论缓存键的内部实现细节。',
+      contractChange: { field: 'cacheKey', from: 'v1', to: 'v2', reason: '内部实现调整', scope: 'internal-implementation' },
+    })
+    assert.equal(note.delivered, true)
+    assert.equal(note.contract.status, 'implementation-only')
+    assert.equal(note.contract.scope, 'internal-implementation')
+    f.emit('session-owner-b', 'assistant/message', { message: { content: [{ type: 'text', text: f.replyText('exchange-internal-note', { contractStatus: 'accepted', contractRef: 'src/cache.js#L12' }) }] } })
+    await waitFor('internal note reply routed', () => f.service.getStatus(f.spaceId).exchanges.some(item => item.exchangeId === 'exchange-internal-note' && item.status === 'reply-routed'))
+
+    await f.service.submitExchange({
+      spaceId: f.spaceId, exchangeId: 'exchange-owner-classifies-internal', fromSessionId: 'session-owner', target: 'owner',
+      repository: REPO2_KEY, ticket: 'acme-org/service#34', kind: 'contract-change', message: '请核对这个约定是否属于公共契约。',
+      contractChange: { field: 'retry delay', from: 'fixed 1s', to: 'exponential backoff', contractRef: 'docs/public-api.md#errors' },
+    })
+    f.emit('session-owner-b', 'assistant/message', { message: { content: [{ type: 'text', text: f.replyText('exchange-owner-classifies-internal', { contractStatus: 'accepted', contractScope: 'internal-implementation', contractRef: 'src/retry.js#L20' }) }] } })
+    await waitFor('owner implementation classification routed', () => f.service.getStatus(f.spaceId).exchanges.some(item => item.exchangeId === 'exchange-owner-classifies-internal' && item.status === 'reply-routed'))
+    const status = f.service.getStatus(f.spaceId)
+    const first = status.exchanges.find(item => item.exchangeId === 'exchange-internal-note')
+    const second = status.exchanges.find(item => item.exchangeId === 'exchange-owner-classifies-internal')
+    assert.equal(first.contract.status, 'implementation-only')
+    assert.equal(second.contract.status, 'implementation-only')
+    assert.equal(second.contract.scope, 'internal-implementation')
+    assert.equal(second.contract.resolvedBy, 'session-owner-b')
+    const intake = f.intakeStore.getTakeover({ repoKey: REPO_KEY, number: 34 })
+    assert.equal(intake.activity.some(item => item.type === 'exchange-contract-change-accepted'), false)
+    assert.equal(intake.activity.some(item => item.type === 'exchange-contract-change-recorded'), false)
+    assert.ok(intake.activity.some(item => item.type === 'exchange-implementation-note-recorded' && item.detail.exchangeId === 'exchange-internal-note'))
+    assert.ok(intake.activity.some(item => item.type === 'exchange-implementation-note-classified' && item.detail.exchangeId === 'exchange-owner-classifies-internal'))
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }) }
+})
+
+test('a rejected public contract keeps both sides evidence, escalates to the manager, and the manager adjudicates within authority back to both owners', async () => {
+  const f = setup(true)
+  try {
+    bindSecondRepo(f)
+    await f.service.submitExchange({
+      spaceId: f.spaceId, exchangeId: 'exchange-dispute', fromSessionId: 'session-owner', target: 'owner',
+      repository: REPO2_KEY, ticket: 'acme-org/service#34', kind: 'contract-change', message: '请核对公共契约是否允许 total 改为整数。',
+      evidence: [{ command: 'rg "total" service/src/orders.js', exitCode: 0, summary: '提案方看到调用端按整数解析' }],
+      contractChange: { field: 'orders response total', from: 'string', to: 'integer', contractRef: 'docs/public-api.md#orders', reason: '统一金额单位' },
+    })
+    f.emit('session-owner-b', 'assistant/message', { message: { content: [{ type: 'text', text: f.replyText('exchange-dispute', {
+      answer: '拒绝：docs/public-api.md#orders 仍规定 string，改成整数是破坏性变更。', verdict: 'rejected', contractStatus: 'rejected', contractRef: 'docs/public-api.md#orders',
+      evidence: [{ command: 'node scripts/check-contract.mjs orders', exitCode: 1, summary: '公开契约字段类型不一致' }],
+    }) }] } })
+    await waitFor('dispute escalated to manager', () => f.calls.some(call => call.type === 'prompt' && call.request.sessionId === 'session-manager' && call.request.requestId === 'hive:exchange-escalate:exchange-dispute'))
+    await waitFor('rejection routed back to origin', () => f.calls.some(call => call.type === 'prompt' && call.request.sessionId === 'session-owner' && call.request.requestId === 'hive:exchange-reply:exchange-dispute'))
+    let status = f.service.getStatus(f.spaceId)
+    let record = status.exchanges.find(item => item.exchangeId === 'exchange-dispute')
+    let escalation = status.escalations.find(item => item.exchangeId === 'exchange-dispute' && item.disposition === 'manager')
+    assert.equal(record.contract.status, 'rejected')
+    assert.equal(record.dispute.status, 'open')
+    assert.equal(record.dispute.positions.proposer.sessionId, 'session-owner')
+    assert.equal(record.dispute.positions.proposer.contract.to, 'integer')
+    assert.equal(record.dispute.positions.proposer.evidence.length, 1)
+    assert.equal(record.dispute.positions.responder.sessionId, 'session-owner-b')
+    assert.equal(record.dispute.positions.responder.verdict, 'rejected')
+    assert.equal(record.dispute.positions.responder.evidence[0].exitCode, 1)
+    assert.equal(escalation.reason, 'contract-dispute')
+    assert.equal(escalation.targetSessionId, 'session-manager')
+    assert.equal(escalation.detail.dispute.positions.responder.answer.includes('破坏性变更'), true)
+    const managerPrompt = f.calls.find(call => call.type === 'prompt' && call.request.requestId === 'hive:exchange-escalate:exchange-dispute')
+    assert.match(managerPrompt.request.content[0].text, /HIVE-EXCHANGE-ADJUDICATION/)
+    f.workspaceMembers.get('ws-other').delete('session-moved-owner')
+    f.workspaceMembers.get('ws-main2').add('session-moved-owner')
+    f.store.replaceOwnerSession({ spaceId: f.spaceId, workspaceId: 'ws-main2', expectedSessionId: 'session-owner-b', sessionId: 'session-moved-owner' })
+    f.emit('session-manager', 'assistant/message', { message: { content: [{ type: 'text', text: adjudicationText('exchange-dispute', {
+      adjudicationId: 'adj-exchange-dispute', decision: 'accepted', basis: '依据公共契约及其兼容承诺，批准订单响应 v2 的整数金额约定；不改变原工单授权范围。',
+      evidence: [{ command: 'git show dev:docs/public-api.md', exitCode: 0, summary: '核对公开契约与兼容性条款' }],
+    }) }] } })
+    await waitFor('manager adjudication settled and notified', () => {
+      const current = f.service.getStatus(f.spaceId)
+      const ex = current.exchanges.find(item => item.exchangeId === 'exchange-dispute')
+      return ex?.status === 'adjudicated' && ex.adjudication?.deliveries?.filter(item => item.delivered).length === 2
+    })
+    status = f.service.getStatus(f.spaceId)
+    record = status.exchanges.find(item => item.exchangeId === 'exchange-dispute')
+    assert.equal(record.contract.status, 'accepted')
+    assert.equal(record.contract.resolvedBy, 'session-manager')
+    assert.equal(record.dispute.status, 'resolved-manager')
+    assert.equal(record.dispute.resolution.decision, 'accepted')
+    assert.equal(record.dispute.resolution.basis.includes('批准订单响应 v2'), true)
+    assert.equal(record.dispute.resolution.evidence[0].exitCode, 0)
+    assert.equal(record.dispute.positions.responder.verdict, 'rejected')
+    assert.equal(record.dispute.positions.responder.evidence[0].exitCode, 1)
+    assert.equal(status.replies.find(item => item.exchangeId === 'exchange-dispute').verdict, 'rejected')
+    assert.ok(status.adjudications.some(item => item.adjudicationId === 'adj-exchange-dispute' && item.status === 'resolved'))
+    assert.equal(status.escalations.some(item => item.exchangeId === 'exchange-dispute' && item.disposition === 'user'), false)
+    const originNotice = f.calls.find(call => call.type === 'prompt' && call.request.requestId === 'hive:exchange-adjudication:exchange-dispute:origin')
+    const targetNotice = f.calls.find(call => call.type === 'prompt' && call.request.requestId === 'hive:exchange-adjudication:exchange-dispute:target')
+    assert.equal(originNotice.request.sessionId, 'session-owner')
+    assert.equal(targetNotice.request.sessionId, 'session-moved-owner')
+    assert.match(originNotice.request.content[0].text, /^\[HIVE-EXCHANGE-ADJUDICATION-RESULT\] /)
+    const intake = f.intakeStore.getTakeover({ repoKey: REPO_KEY, number: 34 })
+    assert.ok(intake.activity.some(item => item.type === 'exchange-contract-change-rejected' && item.detail.exchangeId === 'exchange-dispute'))
+    assert.ok(intake.activity.some(item => item.type === 'exchange-contract-change-accepted' && item.detail.exchangeId === 'exchange-dispute' && item.detail.resolvedBy === 'session-manager'))
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }) }
+})
+
+test('a manager may refer a contract dispute to the user and the user escalation is recorded without resolving the contract', async () => {
+  const f = setup(true)
+  try {
+    bindSecondRepo(f)
+    await f.service.submitExchange({
+      spaceId: f.spaceId, exchangeId: 'exchange-user-referral', fromSessionId: 'session-owner', target: 'owner',
+      repository: REPO2_KEY, ticket: 'acme-org/service#34', kind: 'contract-change', message: '请核对公共契约金额单位。',
+      contractChange: { field: 'orders response total', from: 'string', to: 'decimal-string', contractRef: 'docs/public-api.md#orders', reason: '兼容多币种' },
+    })
+    f.emit('session-owner-b', 'assistant/message', { message: { content: [{ type: 'text', text: f.replyText('exchange-user-referral', {
+      answer: '拒绝：涉及对外公开契约版本策略。', verdict: 'rejected', contractStatus: 'rejected', contractRef: 'docs/public-api.md#orders',
+      evidence: [{ command: 'node scripts/check-contract.mjs orders', exitCode: 1, summary: '公开字段类型不一致' }],
+    }) }] } })
+    await waitFor('referral dispute escalated to manager', () => f.calls.some(call => call.type === 'prompt' && call.request.sessionId === 'session-manager' && call.request.requestId === 'hive:exchange-escalate:exchange-user-referral'))
+    f.emit('session-manager', 'assistant/message', { message: { content: [{ type: 'text', text: adjudicationText('exchange-user-referral', {
+      adjudicationId: 'adj-exchange-user-referral', decision: 'escalate-user', basis: '涉及公共契约版本与业务取舍，超出主管授权，交用户决定。',
+      evidence: [{ command: 'rg "version" docs/public-api.md', exitCode: 0, summary: '版本策略属于业务决定' }],
+    }) }] } })
+    await waitFor('user escalation recorded', () => f.service.getStatus(f.spaceId).exchanges.some(item => item.exchangeId === 'exchange-user-referral' && item.dispute?.status === 'awaiting-user'))
+    const status = f.service.getStatus(f.spaceId)
+    const record = status.exchanges.find(item => item.exchangeId === 'exchange-user-referral')
+    assert.equal(record.contract.status, 'rejected')
+    assert.equal(record.dispute.status, 'awaiting-user')
+    assert.equal(record.escalation.disposition, 'user')
+    assert.equal(record.escalation.targetRole, 'user')
+    assert.equal(record.escalation.status, 'awaiting-user')
+    assert.equal(record.dispute.userReferral.bySessionId, 'session-manager')
+    assert.equal(record.dispute.positions.responder.evidence[0].exitCode, 1)
+    const userEscalation = status.escalations.find(item => item.exchangeId === 'exchange-user-referral' && item.disposition === 'user')
+    assert.equal(userEscalation.reason, 'manager-referred-to-user')
+    assert.equal(userEscalation.targetSessionId, null)
+    assert.equal(status.adjudications.some(item => item.adjudicationId === 'adj-exchange-user-referral' && item.status === 'referred-to-user'), true)
+    const intake = f.intakeStore.getTakeover({ repoKey: REPO_KEY, number: 34 })
+    assert.ok(intake.activity.some(item => item.type === 'exchange-user-decision-required' && item.detail.exchangeId === 'exchange-user-referral'))
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }) }
+})
+
+test('contract proposals or replies beyond manager authority go directly to the user and never ask the manager to rule', async () => {
+  const f = setup(true)
+  try {
+    bindSecondRepo(f)
+    const beyond = await f.service.submitExchange({
+      spaceId: f.spaceId, exchangeId: 'exchange-beyond-proposal', fromSessionId: 'session-owner', target: 'owner',
+      repository: REPO2_KEY, ticket: 'acme-org/service#34', kind: 'contract-change', message: '需要改变原需求验收范围的公共契约调整。',
+      contractChange: { field: 'orders response total', from: 'string', to: 'integer', contractRef: 'docs/public-api.md#orders', reason: '改变验收范围', changesRequirements: true },
+    })
+    assert.equal(beyond.escalated, true)
+    assert.equal(beyond.delivered, false)
+    assert.equal(beyond.escalationReason, 'beyond-manager-authority')
+    assert.equal(f.calls.some(call => call.type === 'prompt' && call.request.requestId === 'hive:exchange:exchange-beyond-proposal'), false)
+    assert.equal(f.calls.some(call => call.type === 'prompt' && call.request.requestId === 'hive:exchange-escalate:exchange-beyond-proposal'), false)
+    assert.equal(f.calls.some(call => call.type === 'prompt' && call.request.sessionId === 'session-manager' && call.request.requestId.includes('exchange-beyond-proposal')), false)
+    let status = f.service.getStatus(f.spaceId)
+    let record = status.exchanges.find(item => item.exchangeId === 'exchange-beyond-proposal')
+    assert.equal(record.contract.status, 'pending')
+    assert.equal(record.escalation.disposition, 'user')
+    assert.equal(record.escalation.targetRole, 'user')
+    let userEscalation = status.escalations.find(item => item.exchangeId === 'exchange-beyond-proposal')
+    assert.equal(userEscalation.disposition, 'user')
+    assert.equal(userEscalation.status, 'awaiting-user')
+    assert.equal(userEscalation.reason, 'beyond-manager-authority')
+    let intake = f.intakeStore.getTakeover({ repoKey: REPO_KEY, number: 34 })
+    assert.ok(intake.activity.some(item => item.type === 'exchange-user-decision-required' && item.detail.exchangeId === 'exchange-beyond-proposal'))
+
+    await f.service.submitExchange({
+      spaceId: f.spaceId, exchangeId: 'exchange-beyond-reply', fromSessionId: 'session-owner', target: 'owner',
+      repository: REPO2_KEY, ticket: 'acme-org/service#34', kind: 'contract-change', message: '请核对公共契约。',
+      contractChange: { field: 'orders response total', from: 'string', to: 'integer', contractRef: 'docs/public-api.md#orders' },
+    })
+    f.emit('session-owner-b', 'assistant/message', { message: { content: [{ type: 'text', text: f.replyText('exchange-beyond-reply', {
+      answer: '拒绝：是否更改对外金额格式需要用户决定。', verdict: 'rejected', contractStatus: 'rejected', contractRef: 'docs/public-api.md#orders', requiresUserDecision: true,
+      evidence: [{ command: 'node scripts/check-contract.mjs orders', exitCode: 1, summary: '公开字段类型不一致' }],
+    }) }] } })
+    await waitFor('reply beyond authority referred to user', () => f.service.getStatus(f.spaceId).exchanges.some(item => item.exchangeId === 'exchange-beyond-reply' && item.dispute?.status === 'awaiting-user'))
+    assert.equal(f.calls.some(call => call.type === 'prompt' && call.request.sessionId === 'session-manager' && call.request.requestId.includes('exchange-beyond-reply')), false)
+    status = f.service.getStatus(f.spaceId)
+    record = status.exchanges.find(item => item.exchangeId === 'exchange-beyond-reply')
+    assert.equal(record.dispute.status, 'awaiting-user')
+    assert.equal(record.dispute.positions.responder.requiresUserDecision, true)
+    assert.equal(record.dispute.positions.responder.evidence[0].exitCode, 1)
+    assert.equal(record.escalation.disposition, 'user')
+    userEscalation = status.escalations.find(item => item.exchangeId === 'exchange-beyond-reply' && item.disposition === 'user')
+    assert.equal(userEscalation.reason, 'beyond-manager-authority')
+    assert.ok(f.calls.some(call => call.type === 'prompt' && call.request.sessionId === 'session-owner' && call.request.requestId === 'hive:exchange-reply:exchange-beyond-reply'))
   } finally { fs.rmSync(f.root, { recursive: true, force: true }) }
 })

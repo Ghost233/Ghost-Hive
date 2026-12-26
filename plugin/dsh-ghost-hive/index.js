@@ -1835,7 +1835,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     supervisionEntries: () => supervision.entries(), supervision, diagnosis,
     candidateStore, mainSettleStore, executionPrStore, reviewStore, mergeStore, repoDescriptions, discovery, startAuthorizationStore,
     managerHandover, ownerHandover, managerHandoverStore, ownerHandoverStore, lifecycle, canActSpace: canActInSpace, queueAuthority: authorizeQueueAdjustment,
-    workRecordStore,
+    workRecordStore, exchange,
   })
   // hiveRemote lets trusted Host fixtures exercise the same Remote facade the Web
   // panel uses, without going through the HTTP gateway.
@@ -2297,7 +2297,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
 
   svc('tools').register(defineTool({
     name: 'hive_exchange',
-    description: 'Exchange a version and integration evidence directly with another executor or the repository owner in the same space (no manager relay). Every request and reply stays bound to one exchangeId, the sender\'s complete ticket and the two native sessions. Executor handoff: final candidates go to Hive review; use hive_exchange for peer evidence/receipts and owner consultation/escalation. If the peer ticket has not started, is waiting for resources, or is already complete, ask the repository owner instead; consultations never create or start execution. Contract changes keep the original ticket and are traced into its intake activity. Requested writes outside the receiver\'s own worktree (or any write to the read-only owner) are escalated instead of delivered. This tool only sends messages: it never changes a workspace, permission preset, seat or checkout.',
+    description: 'Exchange a version and integration evidence directly with another executor or the repository owner in the same space (no manager relay). Every request and reply stays bound to one exchangeId, the sender\'s complete ticket and the two native sessions. Owners can directly verify a public technical contract; the reply returns to the original session. A public contract may cite an existing explicit public reference in contractChange.contractRef, field/reason, or verification evidence; a bare internal/verbal reply never becomes a contract. Mark internal implementation details with contractChange.scope=internal-implementation so they stay implementation notes, not contracts. Rejected public contracts preserve both sides evidence and go to the manager for an in-authority adjudication; proposals/replies beyond manager authority (changesRequirements/requiresUserDecision) or a manager escalation to the user appear as read-only awaiting-user rows in the inbox and never authorize a change. Contract changes keep the original ticket and are traced into its intake activity. Requested writes outside the receiver\'s own worktree (or any write to the read-only owner) are escalated instead of delivered. This tool only sends messages: it never changes a workspace, permission preset, seat or checkout.',
     parameters: {
       spaceId: { type: 'string', required: true, description: 'Space ID owning both sessions' },
       target: { type: 'string', required: true, description: 'Receiver: an executor session ID, a full ticket owner/repo#N (the active executor for that ticket), a repository selector, or owner. For a peer ticket that has not started, is waiting for resources, or is already complete, target the repository owner (owner or repository selector); consultations never create or start execution.' },
@@ -2308,7 +2308,16 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       repository: { type: 'string', description: 'Repository selector for target: owner' },
       version: { type: 'object', additionalProperties: true, properties: { branch: { type: 'string' }, commit: { type: 'string' }, baseCommit: { type: 'string' }, worktreePath: { type: 'string' } }, description: 'Version under integration: branch/commit and optionally the sender worktree' },
       evidence: { type: 'array', items: { type: 'object', additionalProperties: true, properties: { command: { type: 'string' }, exitCode: { type: 'number' }, summary: { type: 'string' }, path: { type: 'string' } } }, description: 'Already-run commands with real exit codes and optional summary/artifact path' },
-      contractChange: { type: 'object', additionalProperties: true, properties: { field: { type: 'string' }, from: { type: 'string' }, to: { type: 'string' }, reason: { type: 'string' }, originalTicket: { type: 'string' } }, description: 'Contract change; originalTicket defaults to the sender ticket and must match it' },
+      contractChange: { type: 'object', additionalProperties: true, properties: {
+        field: { type: 'string', description: 'Technical agreement or interface field; an explicit public contract path/URL here can be reused as the public basis' },
+        from: { type: 'string' }, to: { type: 'string' },
+        reason: { type: 'string', description: 'Reason for the change; an explicit public contract path/URL here can be reused as the public basis' },
+        originalTicket: { type: 'string' },
+        contractRef: { type: 'string', description: 'Optional explicit public contract reference (URL/path/section). Not mandatory when the request or owner verification already contains an explicit public reference; internal source paths do not qualify' },
+        scope: { type: 'string', enum: ['public-contract', 'internal-implementation'], description: 'public-contract (default) verifies an externally observable agreement; internal-implementation records an implementation note only, never a contract' },
+        changesRequirements: { type: 'boolean', description: 'True when the proposal would change original requirements or acceptance scope: beyond manager authority and delivered directly to the user, never to the manager for ruling' },
+        requiresUserDecision: { type: 'boolean', description: 'True when the proposal itself requires a user decision: beyond manager authority and delivered directly to the user' },
+      }, description: 'Contract change; originalTicket defaults to the sender ticket and must match it' },
       requestedWrites: { type: 'array', items: { type: 'string' }, description: 'Paths the sender asks the receiver to write. Anything outside the receiver\'s own worktree is escalated, never granted' },
       requiresUserDecision: { type: 'boolean', description: 'Backward-compatible hint that the scope request needs a user decision; scope requests always escalate' },
       userDecisionVerified: { type: 'boolean', description: 'Only meaningful for manager/owner sources; records that a user decision was already verified (e.g. in the native session). scope-request still escalates for execution' },

@@ -17,7 +17,7 @@ import { matchesBinding, workspaceDirectory, assertExecutionWorkspace } from './
 import path from 'node:path'
 import { randomUUID, createHash } from 'node:crypto'
 import { allSpaceRepos, repositoryKey, resolveRepository } from './multi-repo.js'
-import { describeSessionRoles, isCurrentExchangeTarget, resolveExchangeOriginSession, ticketRef, ticketOfExecution, recordMatchesTicket, refMatchesRecordHost, currentManagerSessionId, coordinationWorkspaceIdOf, findRequestEvidence, findReplyEvidence, classifyInFlight, sameTicketReference } from './routing/index.js'
+import { describeSessionRoles, isCurrentExchangeTarget, resolveExchangeOriginSession, resolveCurrentRoleSession, ticketRef, ticketOfExecution, recordMatchesTicket, refMatchesRecordHost, currentManagerSessionId, coordinationWorkspaceIdOf, findRequestEvidence, findReplyEvidence, classifyInFlight, sameTicketReference } from './routing/index.js'
 import { EXECUTOR_ROLE_SKILL, executorRolePointer } from './skills/executor-protocol.js'
 import { MANAGER_ROLE_SKILL, OWNER_ROLE_SKILL } from './skills/role-names.js'
 import { roleSkillPointer } from './skills/role-protocol.js'
@@ -32,8 +32,12 @@ export class ExchangeError extends Error {
 
 const REQUEST_KINDS = new Set(['consult', 'integration', 'contract-change', 'scope-request'])
 const VERDICTS = new Set(['accepted', 'rejected', 'needs-escalation'])
+const CONTRACT_SCOPES = new Set(['public-contract', 'internal-implementation'])
+const ADJUDICATION_DECISIONS = new Set(['accepted', 'rejected', 'escalate-user'])
 const MAX_MESSAGE_CHARS = 4000
 const MAX_EVIDENCE_ITEMS = 20
+const PUBLIC_BASIS_PATTERN = /(?:[A-Za-z0-9_.@~-]+\/)*(?:docs?|documentation|contracts?|specs?|specifications?|protocols?|schemas?|openapi|swagger|asyncapi|api-docs?|oas|rfcs?)\/[A-Za-z0-9_.,@~\/#?=&%+-]+|(?:[A-Za-z0-9_.@~-]+\/)*(?:openapi|public-api|api-docs?|contracts?|interface-spec|api-spec|swagger|asyncapi|json-schema)\.(?:ya?ml|json|md|txt|html?)(?:#[^\s"'）)\]}>]+)?/i
+const URL_IN_TEXT_PATTERN = /https?:\/\/[^\s"'）)\]}>]+/gi
 
 /** Role Skill guidance for the session receiving a Hive exchange wake-up (#206). */
 function roleGuidanceFor(kind) {
@@ -80,6 +84,60 @@ function nonEmpty(value) {
   return typeof value === 'string' && value.trim() !== '' ? value.trim() : null
 }
 
+/** Equivalent file paths and links use one rule: a public contract/spec location, never a source file merely because it has a URL. */
+function publicBasisPath(pathname) {
+  let decoded = pathname
+  try { decoded = decodeURIComponent(pathname) } catch { /* keep raw path */ }
+  // Host-rendered source views expose the repository file path after their view marker;
+  // strip owner/repository names so a repo literally named "docs" cannot make src code public.
+  const hosted = decoded.match(/^\/(?:[^/]+\/){1,2}(?:(?:-\/)?(?:blob|raw)\/)(?:[^/]+\/)+?(.+)$/)
+  if (hosted) decoded = hosted[1]
+  decoded = decoded.replace(/^\/+/, '')
+  return PUBLIC_BASIS_PATTERN.test(decoded)
+}
+
+function publicBasisFromUrl(raw) {
+  try {
+    const url = new URL(raw)
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return null
+    if (url.hostname.toLowerCase() === 'raw.githubusercontent.com') {
+      let decoded = url.pathname
+      try { decoded = decodeURIComponent(url.pathname) } catch { /* keep raw path */ }
+      const hosted = decoded.match(/^\/[^/]+\/[^/]+\/[^/]+\/(.+)$/)
+      return hosted && PUBLIC_BASIS_PATTERN.test(hosted[1]) ? raw : null
+    }
+    return publicBasisPath(url.pathname) ? raw : null
+  } catch { return null }
+}
+
+/** An explicit public contract locator already present in ordinary fields; internal source paths and unrelated links never qualify. */
+function explicitPublicBasis(value) {
+  const text = nonEmpty(value)
+  if (text === null) return null
+  const urls = [...text.matchAll(URL_IN_TEXT_PATTERN)]
+  for (const match of urls) {
+    const raw = match[0].replace(/[.,;，；。]+$/, '')
+    if (publicBasisFromUrl(raw) !== null) return raw.slice(0, 1000)
+  }
+  const withoutUrls = text.replace(URL_IN_TEXT_PATTERN, ' ')
+  const match = withoutUrls.match(PUBLIC_BASIS_PATTERN)
+  return match ? match[0].replace(/[.,;，；。]+$/, '').slice(0, 1000) : null
+}
+
+function evidencePublicBasis(evidence) {
+  for (const item of Array.isArray(evidence) ? evidence : []) {
+    for (const value of [item?.path, item?.command, item?.summary]) {
+      const basis = explicitPublicBasis(value)
+      if (basis !== null) return basis
+    }
+  }
+  return null
+}
+
+function contractPublicBasis(contract, evidence = []) {
+  if (!contract) return null
+  return explicitPublicBasis(contract.contractRef) ?? explicitPublicBasis(contract.field) ?? explicitPublicBasis(contract.reason) ?? evidencePublicBasis(evidence)
+}
 function sameTicket(a, b) {
   return sameTicketReference(a, b)
 }
@@ -107,6 +165,7 @@ export function createExchangeService({ ctx, store, stateDir, executionStore, in
   let ledger = fs.existsSync(ledgerPath)
     ? validateLedger(JSON.parse(fs.readFileSync(ledgerPath, 'utf8')))
     : { version: 1, exchanges: {}, replies: {}, escalations: [], orphanReplies: [] }
+  if (!Array.isArray(ledger.adjudications)) ledger.adjudications = []
   if (!fs.existsSync(ledgerPath)) persist()
 
   function persist() {
@@ -357,17 +416,19 @@ export function createExchangeService({ ctx, store, stateDir, executionStore, in
     })
   }
 
-function sameContractPayload(a, b) {
-  const strip = c => c == null ? null : JSON.stringify({ field: c.field ?? null, from: c.from ?? null, to: c.to ?? null, reason: c.reason ?? null, originalTicket: c.originalTicket ?? null })
-  return strip(a) === strip(b)
-}
+  function sameContractPayload(a, b) {
+    const strip = c => c == null ? null : JSON.stringify({ field: c.field ?? null, from: c.from ?? null, to: c.to ?? null, reason: c.reason ?? null, originalTicket: c.originalTicket ?? null, changesRequirements: c.changesRequirements === true, requiresUserDecision: c.requiresUserDecision === true })
+    return strip(a) === strip(b)
+  }
 
-function normalizeContract(input, { ticket, originTicket }) {
+  function normalizeContract(input, { ticket, originTicket, evidence = [] }) {
     if (input === undefined || input === null) return null
     if (typeof input !== 'object' || Array.isArray(input)) throw new ExchangeError('INVALID_CONTRACT', 'contractChange 必须是对象。')
     const field = nonEmpty(input.field)
     const to = nonEmpty(input.to)
     if (field === null || to === null) throw new ExchangeError('INVALID_CONTRACT', 'contractChange 需要 field 与 to。')
+    const scope = input.scope === undefined || input.scope === null ? 'public-contract' : nonEmpty(input.scope)
+    if (!CONTRACT_SCOPES.has(scope)) throw new ExchangeError('INVALID_CONTRACT', `contractChange.scope 只能是 public-contract 或 internal-implementation：${input.scope}`)
     const originalTicket = nonEmpty(input.originalTicket) ?? ticket
     if (originTicket !== null && !sameTicket(originalTicket, originTicket)) {
       throw new ExchangeError('CONTRACT_ORIGIN_MISMATCH', `契约变更必须追溯到发起执行者自己的原单 ${originTicket}，不能记为 ${originalTicket}。`)
@@ -375,7 +436,17 @@ function normalizeContract(input, { ticket, originTicket }) {
     if (!sameTicket(originalTicket, ticket)) {
       throw new ExchangeError('CONTRACT_ORIGIN_MISMATCH', `契约变更的原单 ${originalTicket} 与本次工单 ${ticket} 不一致。`)
     }
-    return { field: field.slice(0, 200), from: input.from === undefined ? null : input.from, to: to.slice(0, 2000), reason: nonEmpty(input.reason)?.slice(0, 2000) ?? null, originalTicket, status: 'pending', recordedAt: new Date().toISOString(), resolvedAt: null, trace: null }
+    const reason = nonEmpty(input.reason)?.slice(0, 2000) ?? null
+    const explicitRef = explicitPublicBasis(input.contractRef)
+    return {
+      field: field.slice(0, 200), from: input.from === undefined ? null : input.from, to: to.slice(0, 2000),
+      reason, originalTicket,
+      contractRef: explicitRef ?? explicitPublicBasis(field) ?? explicitPublicBasis(reason) ?? evidencePublicBasis(evidence),
+      scope, changesRequirements: input.changesRequirements === true, requiresUserDecision: input.requiresUserDecision === true,
+      status: scope === 'internal-implementation' ? 'implementation-only' : 'pending',
+      recorded: false, verifiedBy: null, resolvedBy: null, resolvedByRole: null,
+      recordedAt: new Date().toISOString(), resolvedAt: null, trace: null,
+    }
   }
 
   function normalizedWrites(input) {
@@ -384,19 +455,36 @@ function normalizeContract(input, { ticket, originTicket }) {
     return input.requestedWrites.map(nonEmpty).filter(Boolean).slice(0, 50)
   }
 
-  function traceContract(exchange, type) {
-    const contract = exchange.contract
-    if (contract === null || intakeStore === null || typeof intakeStore.recordActivity !== 'function') return
-    const ref = ticketRef(contract.originalTicket)
-    if (ref === null) return
+  function recordIntakeActivity(exchange, type, detail = {}) {
+    if (intakeStore === null || typeof intakeStore.recordActivity !== 'function') return null
+    const ref = ticketRef(exchange.contract?.originalTicket ?? exchange.originTicket ?? exchange.ticket)
+    if (ref === null) return null
     const repo = allSpaceRepos(spaceById(exchange.spaceId)).find(item => String(item.remote?.owner ?? '').toLowerCase() === ref.owner.toLowerCase() && String(item.remote?.repo ?? '').toLowerCase() === ref.repo.toLowerCase())
     const repoKey = repo ? repositoryKey(repo) : `github.com/${ref.owner.toLowerCase()}/${ref.repo.toLowerCase()}`
     try {
-      const result = intakeStore.recordActivity({ repoKey, number: ref.number, type, sessionId: exchange.originSessionId, detail: { exchangeId: exchange.exchangeId, field: contract.field, from: contract.from, to: contract.to, status: contract.status, originalTicket: contract.originalTicket } })
-      contract.trace = result?.found ? 'intake-activity' : 'intake-not-found'
+      const result = intakeStore.recordActivity({ repoKey, number: ref.number, type, sessionId: exchange.originSessionId, detail: { exchangeId: exchange.exchangeId, ...detail } })
+      return result?.found ? 'intake-activity' : 'intake-not-found'
     } catch (error) {
-      contract.trace = `intake-error:${String(error?.message ?? error).slice(0, 200)}`
+      return `intake-error:${String(error?.message ?? error).slice(0, 200)}`
     }
+  }
+
+  function traceContract(exchange, type, extra = {}) {
+    const contract = exchange.contract
+    if (contract === null || intakeStore === null || typeof intakeStore.recordActivity !== 'function') return
+    const outcome = recordIntakeActivity(exchange, type, {
+      field: contract.field, from: contract.from, to: contract.to, status: contract.status,
+      originalTicket: contract.originalTicket, contractRef: contract.contractRef ?? null, scope: contract.scope, resolvedBy: contract.resolvedBy ?? null, ...extra,
+    })
+    if (outcome !== null) contract.trace = outcome
+  }
+
+  /** Record once, when a public contract is actually handled. Owner-classified implementation notes never receive this event. */
+  function traceRecordedOnce(exchange) {
+    const contract = exchange.contract
+    if (contract === null || contract.scope !== 'public-contract' || contract.recorded === true) return
+    traceContract(exchange, 'exchange-contract-change-recorded')
+    if (contract.trace === 'intake-activity') contract.recorded = true
   }
 
   function nativeInboxHasRequest(sessionId, requestId) {
@@ -471,19 +559,22 @@ function normalizeContract(input, { ticket, originTicket }) {
     return belongsToSpace(space, workspace, sessionId)
   }
 
-  async function escalateLocked(exchange, reason, detail = {}) {
+  async function escalateLocked(exchange, reason, detail = {}, options = {}) {
     const space = spaceById(exchange.spaceId)
-    const target = escalationTarget(space, exchange)
+    const disposition = options.disposition ?? 'manager'
+    const target = disposition === 'user' ? null : escalationTarget(space, exchange)
     const escalationId = `escalation-${randomUUID()}`
+    const targetRole = disposition === 'user' ? 'user' : (target?.role ?? null)
+    const status = disposition === 'user' ? 'awaiting-user' : (target ? 'queued' : 'recorded-only')
     const record = {
       escalationId, exchangeId: exchange.exchangeId, reason, ticket: exchange.ticket, originTicket: exchange.originTicket,
-      originSessionId: exchange.originSessionId, targetSessionId: target?.sessionId ?? null, targetRole: target?.role ?? null,
-      toSessionId: target?.sessionId ?? null, delivered: false, status: target ? 'queued' : 'recorded-only',
+      originSessionId: exchange.originSessionId, targetSessionId: target?.sessionId ?? null, targetRole, disposition,
+      toSessionId: target?.sessionId ?? null, delivered: false, status,
       detail, createdAt: new Date().toISOString(),
     }
     ledger.escalations.push(record)
-    exchange.escalation = { reason, escalationId, toSessionId: target?.sessionId ?? null, delivered: false, status: record.status, at: record.createdAt }
-    exchange.status = 'escalated'
+    exchange.escalation = { reason, escalationId, toSessionId: target?.sessionId ?? null, targetSessionId: target?.sessionId ?? null, targetRole, disposition, delivered: false, status: record.status, at: record.createdAt }
+    exchange.status = disposition === 'user' ? 'awaiting-user' : 'escalated'
     persist()
     if (target) {
       const requestId = `hive:exchange-escalate:${exchange.exchangeId}`
@@ -491,6 +582,9 @@ function normalizeContract(input, { ticket, originTicket }) {
         escalationId, exchangeId: exchange.exchangeId, reason, ticket: exchange.ticket, originTicket: exchange.originTicket,
         originSessionId: exchange.originSessionId, targetSessionId: exchange.targetSessionId, targetRole: target.role,
         requestedWrites: exchange.requestedWrites, contract: exchange.contract, detail,
+        ...(reason === 'contract-dispute'
+          ? { adjudicationHint: '若分歧属于主管授权内，单独输出一行 HIVE-EXCHANGE-ADJUDICATION {"exchangeId":"...","adjudicationId":"...","decision":"accepted|rejected|escalate-user","basis":"裁决依据","evidence":[{"command":"...","exitCode":0}]}；超出授权时选择 escalate-user 交用户。不要合并多个 exchangeId。' }
+          : {}),
       })
       record.delivered = outcome.delivered
       record.status = outcome.status
@@ -501,6 +595,10 @@ function normalizeContract(input, { ticket, originTicket }) {
       persist()
     }
     return record
+  }
+
+  function escalateToUserLocked(exchange, reason, detail = {}) {
+    return escalateLocked(exchange, reason, detail, { disposition: 'user' })
   }
 
   /**
@@ -532,7 +630,7 @@ function normalizeContract(input, { ticket, originTicket }) {
 
   /** Only a request confirmed inside the current native target (live or durable log/queue, never by the ledger flag alone) may update the ticket. */
   async function verifyRequestDeliveredToTarget(exchange, signal) {
-    if (exchange.escalation !== null) return false
+    if (exchange.escalation !== null && !exchange.dispute) return false
     if (exchange.status === 'delivery-unverified') return false
     if (exchange.delivered !== true) return false
     try {
@@ -571,7 +669,7 @@ function normalizeContract(input, { ticket, originTicket }) {
     const exchangeId = nonEmpty(input.exchangeId) ?? `exchange-${randomUUID()}`
     const version = normalizeVersion(input.version, source)
     const evidence = normalizeEvidence(input.evidence)
-    const contract = normalizeContract(input.contractChange, { ticket, originTicket: source.ticket })
+    const contract = normalizeContract(input.contractChange, { ticket, originTicket: source.ticket, evidence })
     const existing = ledger.exchanges[exchangeId]
     if (existing !== undefined) {
       if (existing.spaceId !== space.id || existing.originSessionId !== source.sessionId || existing.targetSessionId !== target.sessionId || existing.ticket !== ticket || existing.message !== message
@@ -591,27 +689,41 @@ function normalizeContract(input, { ticket, originTicket }) {
     const outsideWrites = target.kind === 'executor' && target.worktreePath
       ? requestedWrites.filter(item => !isInside(target.worktreePath, item))
       : requestedWrites
+    const publicContract = contract !== null && contract.scope !== 'internal-implementation'
+    const ownerToOwner = source.kind === 'owner' && target.kind === 'owner'
+    const beyondAuthority = publicContract && (contract.changesRequirements === true || contract.requiresUserDecision === true)
     const record = {
       exchangeId, spaceId: space.id, kind, ticket, originTicket: source.ticket,
       originSessionId: source.sessionId, originKind: source.kind, originLabel: nonEmpty(input.originLabel) ?? source.sessionId, originRepoKey: source.repoKey,
       targetSessionId: target.sessionId, targetKind: target.kind, targetTicket: target.ticket ?? null, targetOwnerId: target.ownerId ?? null, targetRepoKey: target.repoKey,
       message, version, evidence, contract, requestedWrites, outsideWrites,
       status: 'queued', delivered: false, attempts: 0, deliveryError: null, deliveryNote: null,
-      requestId: `hive:exchange:${exchangeId}`, replyId: null, escalation: null,
+      requestId: `hive:exchange:${exchangeId}`, replyId: null, escalation: null, dispute: null, adjudication: null,
       createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
     }
     if (scopeAdjustment) record.scopeAdjustment = scopeAdjustment
     ledger.exchanges[exchangeId] = record
-    if (contract !== null && canRecordContract(record)) traceContract(record, 'exchange-contract-change-recorded')
+    if (contract !== null && canRecordContract(record)) {
+      if (contract.scope === 'internal-implementation') traceContract(record, 'exchange-implementation-note-recorded')
+      else if (!beyondAuthority && target.kind !== 'owner') traceRecordedOnce(record)
+    }
     persist()
 
-    const escalationReasons = []
-    if (outsideWrites.length > 0) escalationReasons.push({ reason: 'write-outside-receiver-scope', detail: { outsideWrites, receiverKind: target.kind, receiverWorktree: target.worktreePath ?? null } })
-    if (contract !== null && source.repoKey !== null && target.repoKey !== null && source.repoKey !== target.repoKey) escalationReasons.push({ reason: 'cross-repo-contract-change', detail: { originRepo: source.repoKey, targetRepo: target.repoKey } })
-    if (kind === 'scope-request') escalationReasons.push({ reason: 'user-decision-required', detail: { verifiedUserDecision: input.userDecisionVerified === true, summary: nonEmpty(input.message)?.slice(0, 300) ?? null } })
+    const managerReasons = []
+    if (outsideWrites.length > 0) managerReasons.push({ reason: 'write-outside-receiver-scope', detail: { outsideWrites, receiverKind: target.kind, receiverWorktree: target.worktreePath ?? null } })
+    if (publicContract && !ownerToOwner && source.repoKey !== null && target.repoKey !== null && source.repoKey !== target.repoKey) managerReasons.push({ reason: 'cross-repo-contract-change', detail: { originRepo: source.repoKey, targetRepo: target.repoKey } })
+    const userReasons = []
+    if (kind === 'scope-request') userReasons.push({ reason: 'user-decision-required', detail: { verifiedUserDecision: input.userDecisionVerified === true, summary: nonEmpty(input.message)?.slice(0, 300) ?? null } })
+    if (beyondAuthority) userReasons.push({ reason: 'beyond-manager-authority', detail: { contractRef: contract.contractRef, changesRequirements: true, reasons: managerReasons.map(item => item.reason) } })
+    const escalationReasons = [...(beyondAuthority ? [] : managerReasons), ...userReasons]
     if (escalationReasons.length > 0) {
-      const first = escalationReasons[0]
-      await escalateLocked(record, first.reason, { reasons: escalationReasons, ...first.detail })
+      const first = beyondAuthority ? userReasons[0] : escalationReasons[0]
+      if (beyondAuthority) {
+        await escalateLocked(record, first.reason, { reasons: escalationReasons, ...first.detail }, { disposition: 'user' })
+      } else {
+        await escalateLocked(record, first.reason, { reasons: escalationReasons, ...first.detail })
+      }
+      if (record.escalation?.disposition === 'user') traceContract(record, 'exchange-user-decision-required')
       return { ...summary(record), duplicate: false, retried: false, delivered: false, escalated: true }
     }
 
@@ -659,7 +771,7 @@ function normalizeContract(input, { ticket, originTicket }) {
       version: exchange.version, evidence: exchange.evidence, contract: exchange.contract, requestedWrites: exchange.requestedWrites,
       message: exchange.message,
       roleSkill: recipientRole.skill, rolePointer: recipientRole.pointer,
-      replyHint: '答复时单独输出一行 HIVE-EXCHANGE-REPLY {"exchangeId":"...","answer":"...","verdict":"accepted|rejected|needs-escalation"}；不要合并多个 exchangeId。',
+      replyHint: '答复时单独输出一行 HIVE-EXCHANGE-REPLY {"exchangeId":"...","answer":"...","verdict":"accepted|rejected|needs-escalation"}；核实契约时可加 contractStatus（accepted|rejected|pending）、contractScope（public-contract|internal-implementation）、contractRef（公开契约依据）、requiresUserDecision（超出主管授权时 true）、evidence；不要合并多个 exchangeId。',
     }
     if (exchange.targetKind === 'executor') {
       payload.roleNote = '执行者交流：只按本单 ' + exchange.ticket + ' 与本 exchangeId 核对来件版本和证据，并按 replyHint 回复；不为咨询启动开发；对方未开工、等待资源或已完成，或需范围/契约决定时转询本仓负责人（hive_exchange target=owner）；前一单或其他工单的临时要求不得串入。'
@@ -681,7 +793,9 @@ function normalizeContract(input, { ticket, originTicket }) {
       originSessionId: exchange.originSessionId, targetSessionId: exchange.targetSessionId, targetKind: exchange.targetKind,
       status: exchange.status, delivered: exchange.delivered, escalated: exchange.escalation !== null,
       escalationReason: exchange.escalation?.reason ?? null, escalationDelivered: exchange.escalation?.delivered ?? false,
-      contract: exchange.contract === null ? null : { field: exchange.contract.field, originalTicket: exchange.contract.originalTicket, status: exchange.contract.status, trace: exchange.contract.trace },
+      contract: exchange.contract === null ? null : { field: exchange.contract.field, originalTicket: exchange.contract.originalTicket, status: exchange.contract.status, scope: exchange.contract.scope, contractRef: exchange.contract.contractRef, resolvedBy: exchange.contract.resolvedBy ?? null, trace: exchange.contract.trace },
+      dispute: !exchange.dispute ? null : { status: exchange.dispute.status, resolution: exchange.dispute.resolution ?? null },
+      adjudication: exchange.adjudication ?? null,
       replyId: exchange.replyId,
     }
   }
@@ -756,7 +870,7 @@ function normalizeContract(input, { ticket, originTicket }) {
         reply.routeError = null
         reply.routeNote = 'confirmed via native request evidence without redelivery'
         reply.routedAt = new Date().toISOString()
-        exchange.status = 'reply-routed'
+        if (!exchange.dispute) exchange.status = 'reply-routed'
         persist()
         return { accepted: true, duplicate: true, routed: true, reconciled: true, exchangeId, status: reply.status, error: null }
       }
@@ -778,7 +892,7 @@ function normalizeContract(input, { ticket, originTicket }) {
     reply.routeError = outcome.error
     reply.routeNote = outcome.note
     reply.routedAt = outcome.delivered ? new Date().toISOString() : null
-    if (outcome.delivered) exchange.status = 'reply-routed'
+    if (outcome.delivered && !exchange.dispute) exchange.status = 'reply-routed'
     persist()
     return { accepted: outcome.accepted, duplicate: false, routed: outcome.delivered, exchangeId, status: reply.status, error: outcome.error }
   }
@@ -828,40 +942,161 @@ function normalizeContract(input, { ticket, originTicket }) {
         continue
       }
       const verdict = VERDICTS.has(envelope.verdict) ? envelope.verdict : 'unverifiable'
+      const evidence = normalizeEvidence(envelope.evidence)
+      const contractStatus = typeof envelope.contractStatus === 'string' && ['accepted', 'rejected'].includes(envelope.contractStatus) ? envelope.contractStatus : 'pending'
+      const contractScope = envelope.contractScope === 'internal-implementation' ? 'internal-implementation' : 'public-contract'
+      const contractRef = nonEmpty(envelope.contractRef)?.slice(0, 1000) ?? null
+      const requiresUserDecision = envelope.requiresUserDecision === true
+      // Reuse an explicit public locator already present in the request or the owner's verification evidence.
+      // A bare verbal acceptance, or a reply citing only internal source, never becomes a contract by itself.
+      const replyBasis = explicitPublicBasis(contractRef) ?? evidencePublicBasis(evidence)
+      const verifiedBasis = replyBasis ?? (contractRef === null ? contractPublicBasis(exchange.contract, exchange.evidence) : null)
+      const verificationMissing = exchange.contract !== null && exchange.contract.scope !== 'internal-implementation' && exchange.targetKind === 'owner'
+        && (contractStatus === 'accepted' || contractStatus === 'rejected') && verifiedBasis === null && contractScope === 'public-contract'
+        ? 'public-basis-required' : null
       const reply = {
         replyId: `reply:${exchangeId}`, exchangeId, spaceId: exchange.spaceId,
         fromSessionId: sessionId, toSessionId: currentOrigin,
         answer: typeof envelope.answer === 'string' ? envelope.answer : '',
-        verdict, evidence: normalizeEvidence(envelope.evidence),
+        verdict, evidence, contractStatus, contractScope, contractRef, publicBasis: verifiedBasis, requiresUserDecision, verificationMissing,
         ownerEventSeq: event.seq, observedAt: new Date().toISOString(), routed: false, status: 'pending-route',
       }
       ledger.replies[exchangeId] = reply
       exchange.replyId = reply.replyId
       exchange.status = 'replied'
-      const contractStatus = typeof envelope.contractStatus === 'string' && ['accepted', 'rejected'].includes(envelope.contractStatus) ? envelope.contractStatus : 'pending'
+      const proposedContract = exchange.contract === null ? null : structuredClone(exchange.contract)
       const compatible = contractStatus === 'pending' || (verdict === 'accepted' && contractStatus === 'accepted') || (verdict === 'rejected' && contractStatus === 'rejected') || verdict === 'needs-escalation'
       // Only a verified request that reached this native target, with both ends still registered,
       // a clear verdict and a compatible contractStatus, may touch the original ticket.
       const verifiedDelivery = await verifyRequestDeliveredToTarget(exchange)
       assertCurrentEpoch(opEpoch)
-      const canUpdate = verifiedDelivery && sessionLiveInSpace(exchangeSpace, currentOrigin) && verdict !== 'unverifiable' && compatible
+      const canUpdate = verifiedDelivery && sessionLiveInSpace(exchangeSpace, currentOrigin) && verdict !== 'unverifiable' && compatible && verificationMissing === null
+      const now = new Date().toISOString()
       if (exchange.contract !== null) {
         if (!canUpdate) {
           // Keep the evidence but never let an unverifiable/early/stale reply mark the ticket.
-          if (exchange.contract.status === 'pending') {
-            exchange.contract.resolvedAt = null
-          }
+          if (exchange.contract.status === 'pending') exchange.contract.resolvedAt = null
+        } else if (exchange.contract.scope === 'internal-implementation' || exchange.contract.status === 'implementation-only') {
+          // Internal implementation is never a contract, even when the reply uses contract wording.
+          exchange.contract.status = 'implementation-only'
+          exchange.contract.resolvedAt = now
+          exchange.contract.resolvedBy = sessionId
+        } else if (contractScope === 'internal-implementation') {
+          exchange.contract.scope = 'internal-implementation'
+          exchange.contract.status = 'implementation-only'
+          exchange.contract.resolvedAt = now
+          exchange.contract.resolvedBy = sessionId
+          exchange.contract.verifiedBy = { sessionId, role: exchange.targetKind, contractRef, evidence, at: now }
+          traceContract(exchange, 'exchange-implementation-note-classified')
         } else {
           exchange.contract.status = contractStatus
-          exchange.contract.resolvedAt = new Date().toISOString()
-          if (contractStatus !== 'pending') traceContract(exchange, `exchange-contract-change-${contractStatus}`)
+          exchange.contract.resolvedAt = contractStatus === 'pending' ? null : now
+          if (contractStatus !== 'pending') {
+            traceRecordedOnce(exchange)
+            exchange.contract.resolvedBy = sessionId
+            if (verifiedBasis !== null) exchange.contract.contractRef = verifiedBasis
+            exchange.contract.verifiedBy = { sessionId, role: exchange.targetKind, contractRef: verifiedBasis, evidence, at: now }
+            traceContract(exchange, `exchange-contract-change-${contractStatus}`)
+          }
         }
       }
-      persist()
-      if (verdict === 'needs-escalation' || envelope.escalate === true) {
+      const isPublicDispute = proposedContract !== null && proposedContract.scope !== 'internal-implementation'
+        && exchange.contract.status !== 'implementation-only' && canUpdate && (verdict === 'rejected' || contractStatus === 'rejected')
+      if (isPublicDispute) {
+        exchange.dispute = {
+          status: requiresUserDecision ? 'awaiting-user' : 'open', openedAt: now, escalationId: null, resolution: null, userReferral: null,
+          positions: {
+            proposer: {
+              sessionId: exchange.originSessionId, role: exchange.originKind, ticket: exchange.ticket,
+              message: exchange.message, contract: proposedContract, evidence: structuredClone(exchange.evidence),
+            },
+            responder: {
+              sessionId, role: exchange.targetKind, answer: reply.answer, verdict, contractStatus, contractRef,
+              requiresUserDecision, evidence: structuredClone(reply.evidence), observedAt: now,
+            },
+          },
+        }
+        reply.dispute = true
+        if (requiresUserDecision) {
+          exchange.dispute.userReferral = { bySessionId: sessionId, basis: reply.answer, evidence: reply.evidence, requiresUserDecision: true, at: now }
+          await escalateLocked(exchange, 'beyond-manager-authority', { answer: reply.answer.slice(0, 1000), verdict, requiresUserDecision: true, dispute: structuredClone(exchange.dispute) }, { disposition: 'user' })
+          traceContract(exchange, 'exchange-user-decision-required')
+        } else {
+          const record = await escalateLocked(exchange, 'contract-dispute', { answer: reply.answer.slice(0, 1000), verdict, dispute: structuredClone(exchange.dispute) })
+          exchange.dispute.escalationId = record.escalationId
+        }
+      } else if (verdict === 'needs-escalation' || envelope.escalate === true) {
         await escalateLocked(exchange, typeof envelope.escalationReason === 'string' ? envelope.escalationReason : 'receiver-requested-escalation', { answer: reply.answer.slice(0, 1000), verdict })
       }
+      persist()
       await routeReplyInner(exchangeId)
+    }
+  }
+
+  async function handleManagerAdjudication(sessionId, event, envelopes) {
+    const opEpoch = epoch
+    for (const envelope of envelopes) {
+      const exchangeId = typeof envelope.exchangeId === 'string' ? envelope.exchangeId : ''
+      const exchange = ledger.exchanges[exchangeId]
+      if (exchange === undefined || exchange.dispute?.status !== 'open' || exchange.adjudication !== null) continue
+      const space = spaceById(exchange.spaceId)
+      const target = escalationTarget(space, exchange)
+      const escalation = ledger.escalations.find(item => item.exchangeId === exchangeId && item.reason === 'contract-dispute' && item.disposition === 'manager' && item.targetSessionId === sessionId && item.delivered === true)
+      if (!target || target.sessionId !== sessionId || !escalation) continue
+      if (!nativeInboxHasRequest(sessionId, `hive:exchange-escalate:${exchangeId}`)) continue
+      const decision = envelope.decision
+      if (!ADJUDICATION_DECISIONS.has(decision)) continue
+      const basis = nonEmpty(envelope.basis)
+      if (basis === null) continue
+      const evidence = normalizeEvidence(envelope.evidence)
+      const now = new Date().toISOString()
+      const adjudication = {
+        adjudicationId: nonEmpty(envelope.adjudicationId) ?? `adjudication-${randomUUID()}`,
+        exchangeId, spaceId: exchange.spaceId, managerSessionId: sessionId, decision, basis, evidence,
+        status: decision === 'escalate-user' ? 'referred-to-user' : 'resolved',
+        createdAt: now, resolvedAt: now, deliveries: [],
+      }
+      exchange.adjudication = adjudication
+      ledger.adjudications.push(adjudication)
+      if (decision === 'escalate-user') {
+        exchange.dispute.status = 'awaiting-user'
+        exchange.dispute.userReferral = { bySessionId: sessionId, basis, evidence, at: now, adjudicationId: adjudication.adjudicationId }
+        await escalateToUserLocked(exchange, 'manager-referred-to-user', { basis, evidence, adjudicationId: adjudication.adjudicationId, dispute: structuredClone(exchange.dispute) })
+        exchange.status = 'awaiting-user'
+        exchange.contract.resolvedBy = sessionId
+        exchange.contract.resolvedByRole = 'space-manager'
+        traceContract(exchange, 'exchange-user-decision-required')
+        persist()
+        continue
+      }
+      exchange.contract.status = decision
+      exchange.contract.resolvedAt = now
+      exchange.contract.resolvedBy = sessionId
+      exchange.contract.resolvedByRole = 'space-manager'
+      exchange.dispute.status = 'resolved-manager'
+      exchange.dispute.resolution = { decision, basis, evidence, bySessionId: sessionId, at: now, adjudicationId: adjudication.adjudicationId }
+      traceContract(exchange, `exchange-contract-change-${decision}`)
+      const noticePayload = {
+        exchangeId, adjudicationId: adjudication.adjudicationId, decision, basis, evidence,
+        ticket: exchange.ticket, contract: exchange.contract, dispute: exchange.dispute, bySessionId: sessionId,
+      }
+      for (const role of ['origin', 'target']) {
+        assertCurrentEpoch(opEpoch)
+        const live = spaceById(exchange.spaceId)
+        const targetSessionId = role === 'origin'
+          ? resolveExchangeOriginSession({ store, executionStore, intakeStore, space: live, exchange })
+          : resolveCurrentRoleSession({ store, executionStore, intakeStore, space: live, role: exchange.targetKind, repoKey: exchange.targetRepoKey, ticket: exchange.targetTicket ?? exchange.ticket })
+        const requestId = `hive:exchange-adjudication:${exchangeId}:${role}`
+        if (escalationTarget(live, exchange)?.sessionId !== sessionId || !sessionLiveInSpace(live, targetSessionId)) {
+          adjudication.deliveries.push({ role, sessionId: targetSessionId, requestId, delivered: false, status: 'session-unavailable', error: null, at: new Date().toISOString() })
+          continue
+        }
+        const outcome = await deliver(requestId, targetSessionId, '[HIVE-EXCHANGE-ADJUDICATION-RESULT]', { ...noticePayload, toSessionId: targetSessionId, role })
+        assertCurrentEpoch(opEpoch)
+        adjudication.deliveries.push({ role, sessionId: targetSessionId, requestId, delivered: outcome.delivered, status: outcome.status, error: outcome.error, at: new Date().toISOString() })
+      }
+      exchange.status = 'adjudicated'
+      persist()
     }
   }
 
@@ -875,6 +1110,8 @@ function normalizeContract(input, { ticket, originTicket }) {
     }
     if (event.type !== 'assistant/message') return
     const text = messageText(event.data?.message)
+    const adjudications = text.includes('HIVE-EXCHANGE-ADJUDICATION') ? parseEnvelopes(text, 'HIVE-EXCHANGE-ADJUDICATION') : []
+    if (adjudications.length > 0) schedule(() => handleManagerAdjudication(session.id, event, adjudications))
     if (!text.includes('HIVE-EXCHANGE-REPLY')) return
     const envelopes = parseEnvelopes(text, 'HIVE-EXCHANGE-REPLY')
     if (envelopes.length > 0) schedule(() => handleTargetAssistant(session.id, event, envelopes))
@@ -982,7 +1219,7 @@ function normalizeContract(input, { ticket, originTicket }) {
   return {
     clearAll() {
       epoch += 1
-      ledger = { version: 1, exchanges: {}, replies: {}, escalations: [], orphanReplies: [] }
+      ledger = { version: 1, exchanges: {}, replies: {}, escalations: [], orphanReplies: [], adjudications: [] }
       persist()
     },
     async reconcileInFlight({ spaceId, signal } = {}) {
@@ -1030,7 +1267,7 @@ function normalizeContract(input, { ticket, originTicket }) {
             reply.routeError = null
             reply.routeNote = 'reconciled via native reply evidence'
             reply.routedAt = reply.routedAt ?? new Date().toISOString()
-            exchange.status = 'reply-routed'
+            if (!exchange.dispute) exchange.status = 'reply-routed'
             mutated = true
           }
         } else {
@@ -1116,6 +1353,7 @@ function normalizeContract(input, { ticket, originTicket }) {
         orphanReplyCount: ledger.orphanReplies.filter(item => item.spaceId === spaceId || sessionIds.has(item.targetSessionId)).length,
         exchanges: structuredClone(exchanges),
         replies: structuredClone(replies),
+        adjudications: ledger.adjudications.filter(item => item.spaceId === spaceId).map(item => structuredClone(item)),
       }
     },
     async injectStatus({ sessionId, noticeId, text }) {

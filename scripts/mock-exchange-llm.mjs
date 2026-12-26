@@ -43,13 +43,39 @@ function classify(body) {
   const request = envelopeAfter(markerText, '[HIVE-EXCHANGE-REQUEST]')
   if (request !== null) {
     const reply = { exchangeId: request.exchangeId, answer: `evidence-accepted:${String(request.message ?? '').slice(0, 120)}`, verdict: 'accepted' }
-    if (request.contract) reply.contractStatus = 'accepted'
+    if (request.contract) {
+      reply.contractStatus = 'accepted'
+      if (request.contract.contractRef) reply.contractRef = request.contract.contractRef
+      if (String(request.message ?? '').includes('[MOCK-INTERNAL]')) {
+        reply.answer = 'owner-classified-internal-implementation'
+        reply.contractScope = 'internal-implementation'
+        reply.contractRef = 'src/retry.js#L20'
+      } else if (String(request.message ?? '').includes('[MOCK-REJECT]')) {
+        reply.answer = 'rejected: 公共契约仍规定原类型，修改会破坏兼容性'
+        reply.verdict = 'rejected'
+        reply.contractStatus = 'rejected'
+        reply.contractRef = request.contract.contractRef ?? 'docs/public-api.md'
+        reply.evidence = [{ command: 'node scripts/check-contract.mjs orders', exitCode: 1, summary: '公开契约字段类型不一致' }]
+      }
+    }
     return { scenario: 'exchange-request', exchangeId: request.exchangeId, reply: { kind: 'text', text: `HIVE-EXCHANGE-REPLY ${JSON.stringify(reply)}` } }
   }
   const routed = envelopeAfter(markerText, '[HIVE-EXCHANGE-REPLY]')
   if (routed !== null) return { scenario: 'exchange-reply-ack', exchangeId: routed.exchangeId, reply: { kind: 'text', text: `EXCHANGE-ACK ${routed.exchangeId}` } }
   const escalation = envelopeAfter(markerText, '[HIVE-EXCHANGE-ESCALATION]')
-  if (escalation !== null) return { scenario: 'exchange-escalation-ack', exchangeId: escalation.exchangeId, reply: { kind: 'text', text: `ESCALATION-ACK ${escalation.exchangeId}` } }
+  if (escalation !== null) {
+    if (escalation.reason === 'contract-dispute' && typeof escalation.adjudicationHint === 'string') {
+      const proposerReason = String(escalation.detail?.dispute?.positions?.proposer?.contract?.reason ?? '')
+      const decision = proposerReason.includes('[MOCK-USER-REFERRAL]') ? 'escalate-user' : 'accepted'
+      const adjudication = {
+        exchangeId: escalation.exchangeId, adjudicationId: `adj-mock-${escalation.exchangeId}`, decision,
+        basis: decision === 'accepted' ? '依据公共契约兼容承诺裁决接受，不扩大原工单授权。' : '涉及公共契约版本与业务取舍，超出主管授权，交用户决定。',
+        evidence: [{ command: 'git show dev:docs/public-api.md', exitCode: 0, summary: '核对公开契约与授权范围' }],
+      }
+      return { scenario: 'exchange-adjudication', exchangeId: escalation.exchangeId, reply: { kind: 'text', text: `HIVE-EXCHANGE-ADJUDICATION ${JSON.stringify(adjudication)}` } }
+    }
+    return { scenario: 'exchange-escalation-ack', exchangeId: escalation.exchangeId, reply: { kind: 'text', text: `ESCALATION-ACK ${escalation.exchangeId}` } }
+  }
   return { scenario: 'plain', reply: { kind: 'text', text: 'EXCHANGE-OK' } }
 }
 
