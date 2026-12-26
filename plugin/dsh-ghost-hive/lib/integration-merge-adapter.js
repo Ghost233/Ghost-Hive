@@ -93,6 +93,12 @@ export function createGhIntegrationMergeAdapter({ exec = execFileAsync, env = pr
   }
 
   return {
+    // Import objects only. The caller checks parentage and owns the local ref CAS.
+    async fetchIntegrationCommit(request) {
+      await scoped('git', ['-C', request.worktreePath, 'fetch', '--no-tags', '--no-write-fetch-head',
+        '--no-recurse-submodules', '--refmap=', remoteTargetFor(request), `refs/heads/${request.branch}`],
+      { timeout: 60_000, maxBuffer: 8 * 1024 * 1024 })
+    },
     /** Trusted read-only identity check: the live login behind the bound route. */
     async authenticate(request) {
       const { worktreePath, host, originUrl = null } = request

@@ -67,6 +67,8 @@ test('集成合入结果给出子单结算需要的登记编号与实际提交',
   assert.ok(message.includes('mergeId=' + record.id))
   assert.ok(message.includes(record.merge.commit))
   assert.ok(message.includes('hive_settle_integration_merge'))
+  assert.match(tool('hive_merge_execution_pr').output.render({}, { record, localAdvanced: false })[0].text, /本地临时集成分支未同步/)
+  assert.doesNotMatch(message, /未同步/)
   const pending = tool('hive_merge_execution_pr').output.render({}, { record: { ...record, status: 'pending' } })[0].text
   assert.doesNotMatch(pending, /hive_settle_integration_merge/)
   assert.doesNotMatch(tool('hive_merge_execution_pr').output.render({}, { record, archivePending: true })[0].text, /hive_settle_integration_merge/)

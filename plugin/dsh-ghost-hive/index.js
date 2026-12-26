@@ -4394,11 +4394,12 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     },
     output: {
       schema: { type: 'object', additionalProperties: true, properties: { record: { type: 'object', additionalProperties: true, required: true } } },
-      render: (_args, { record, archivePending }) => {
+      render: (_args, { record, archivePending, localAdvanced }) => {
         const lines = ['集成合入 ' + (record?.repoKey ?? '') + ' ' + (record?.status ?? '')]
         if (record?.id) lines.push('mergeId=' + record.id)
         if (record?.status === 'merged' && record.id && record.merge?.commit) {
           lines.push('合入提交 ' + record.merge.commit)
+          if (localAdvanced === false) lines.push('远端合入已核实，本地临时集成分支未同步。请核对分支占用和提交，勿重复合入。')
           lines.push(archivePending ? '动作回执待核档，勿重复合入。' : '子单结算请调用 hive_settle_integration_merge，沿用本次 main 和上述 mergeId。')
         }
         return [{ type: 'text', text: lines.join('\n') }]

@@ -182,6 +182,30 @@ export function protectedMergeTargetGate({ iteration, repoBinding }) {
   return { allowed: true, reason: '目标是已登记的本轮迭代集成分支。' }
 }
 
+// A verified remote write remains successful if local synchronization is unsafe.
+// Never touch a checked-out branch, symbolic ref, or a tip moved by another writer.
+async function advanceLocalIntegration({ exec, mergeAdapter, iterationStore, iteration, issueRepo, baseRequest, merge }) {
+  if (!mergeAdapter.fetchIntegrationCommit) return null
+  const ref = `refs/heads/${iteration.branch}`
+  const cwd = issueRepo.workspacePath
+  const inspect = async () => {
+    const current = iterationStore.getById(iteration.id)
+    if (!protectedMergeTargetGate({ iteration: current, repoBinding: issueRepo }).allowed || current.branch !== iteration.branch
+      || current.integrationCommit !== merge.commit) return false
+    const state = await git(exec, cwd, ['for-each-ref', '--format=%(refname):%(objectname):%(symref):%(worktreepath)', ref])
+    return state.ok && state.stdout.trim() === `${ref}:${merge.baseTipBefore}::`
+  }
+  try {
+    if (!await inspect()) return false
+    const readUrl = await assertBoundReadUrl({ exec, worktreePath: cwd, repoBinding: issueRepo })
+    if (readUrl !== baseRequest.readUrl) return false
+    await mergeAdapter.fetchIntegrationCommit({ ...baseRequest, worktreePath: cwd, branch: iteration.branch })
+    const parent = await git(exec, cwd, ['--no-replace-objects', 'rev-parse', '--verify', `${merge.commit}^1`])
+    if (!parent.ok || parent.stdout.trim() !== merge.baseTipBefore || !await inspect()) return false
+    return (await git(exec, cwd, ['update-ref', '--no-deref', ref, merge.commit, merge.baseTipBefore])).ok
+  } catch { return false }
+}
+
 /** The settled merge is integration into the iteration branch only; it never authorizes anything on the formal branch. */
 export function integrationMergeGate(record) {
   if (!record) return { integrated: false, allowed: false, reason: '没有受保护合并登记。' }
@@ -722,8 +746,10 @@ export async function mergeExecutionPr({
       next.integrationCommit = receipt.sha
       next.lastSync = new Date().toISOString()
     })
+    const localAdvanced = await advanceLocalIntegration({ exec, mergeAdapter, iterationStore, iteration, issueRepo, baseRequest, merge: settled.merge })
     return {
       record: settled,
+      localAdvanced,
       merged: true,
       settled: true,
       reverify: {

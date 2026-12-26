@@ -18,6 +18,7 @@ import { openIntegrationMergeStore } from '../plugin/dsh-ghost-hive/lib/integrat
 import { openIntakeStore } from '../plugin/dsh-ghost-hive/lib/intake-store.js'
 import { ensureIterationBranch, prepareIssueWorktree } from '../plugin/dsh-ghost-hive/lib/worktree.js'
 import { mergeExecutionPr } from '../plugin/dsh-ghost-hive/lib/integration-merge.js'
+import { createGhIntegrationMergeAdapter } from '../plugin/dsh-ghost-hive/lib/integration-merge-adapter.js'
 import { openDownstreamReworkStore } from '../plugin/dsh-ghost-hive/lib/downstream-rework-store.js'
 import { reworkDeliveryGate } from '../plugin/dsh-ghost-hive/lib/downstream-rework.js'
 
@@ -169,6 +170,7 @@ function makeRealMergeAdapter({ remote, iteration, branch, candidateCommit, prNu
     headSha: candidateCommit,
   })
   return {
+    fetchIntegrationCommit: createGhIntegrationMergeAdapter({ pushUrl: remote }).fetchIntegrationCommit,
     async authenticate() { return { login: 'alice' } },
     async readPr() {
       const own = snapshot()
@@ -498,6 +500,30 @@ async function advanceRemoteDev(scene, mutations, message = 'target advance') {
     fs.rmSync(dir, { recursive: true, force: true })
   }
 }
+
+test('verified integration fast-forwards only an untouched and unoccupied temporary branch', async t => {
+  for (const mode of ['idle', 'checked-out', 'moved']) {
+    await t.test(mode, async t => {
+      const scene = await setupScene(t, { childNumbers: [21, 22] })
+      const git = async (...args) => (await execFileAsync('git', ['-C', scene.fixture.checkout, ...args])).stdout.trim()
+      const main = await git('rev-parse', 'HEAD')
+      const branch = scene.iteration.branch
+      const ref = 'refs/heads/' + branch
+      const first = await prepareMergedIssue(scene, { number: 21, file: 'a.txt', content: 'one\n', testCommand: 'node --version' })
+      if (mode === 'checked-out') await git('worktree', 'add', path.join(scene.fixture.root, 'extra'), branch)
+      if (mode === 'moved') await git('update-ref', ref, first.candidateCommit)
+      const before = await git('rev-parse', ref)
+      const { merge } = await mergePreparedIssue(scene, first)
+      assert.equal(merge.status, 'merged')
+      assert.equal(await git('rev-parse', ref), mode === 'idle' ? merge.merge.commit : before)
+      assert.equal(await git('rev-parse', 'HEAD'), main)
+      if (mode === 'idle') {
+        const second = await prepareMergedIssue(scene, { number: 22, file: 'b.txt', content: 'two\n', testCommand: 'node --version' })
+        assert.ok(second.candidateCommit)
+      }
+    })
+  }
+})
 
 test('two execution PRs in one repo integrate into exactly one final PR; valid evidence is reused, never re-run', async t => {
   const scene = await setupScene(t, { childNumbers: [21, 22] })
