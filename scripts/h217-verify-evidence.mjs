@@ -29,7 +29,7 @@ import { openExecutionStore } from '../plugin/dsh-ghost-hive/lib/execution-store
 import { openReviewStore } from '../plugin/dsh-ghost-hive/lib/review-store.js'
 import { openMainSettleStore } from '../plugin/dsh-ghost-hive/lib/main-settle-store.js'
 import { openModelSettings } from '../plugin/dsh-ghost-hive/lib/model-settings.js'
-import { openDiagnosisStore } from '../plugin/dsh-ghost-hive/lib/diagnosis.js'
+import { isRetiredBusyCorrection, openDiagnosisStore } from '../plugin/dsh-ghost-hive/lib/diagnosis.js'
 import { openSupervisionSessionStore } from '../plugin/dsh-ghost-hive/lib/supervision-session.js'
 import { openFollowupVerificationStore } from '../plugin/dsh-ghost-hive/lib/supervision/followup.js'
 import { openStartAuthorizationStore } from '../plugin/dsh-ghost-hive/lib/permission/start-policy-store.js'
@@ -573,11 +573,17 @@ export function observedHandoffRecall(events, row) {
     recallId: delivery.id, recovered: true, resolvedAt: recall.resolvedAt }
 }
 
-// A simple correction goes to the executor and never launches a diagnostician.
+// Only completed ordinary corrections with no diagnostic activity are outside the Sol audit.
+function correctionOnly(row, intakes) {
+  const d = row.diagnosis
+  if (d?.attempts !== 0 || d.sessionId !== null || d.lastAttempt != null || d.receipt != null || d.verdict != null || d.grounded === true) return false
+  if (row.status === 'corrected') return row.classification?.level === 'simple' && row.correction?.status === 'delivered'
+  return isRetiredBusyCorrection(row, intakes)
+}
+
 export function observedSolSession(events, persisted, spaceId) {
   const rows = Object.values(persisted.diagnoses?.requests ?? {}).filter(row => row?.spaceId === spaceId
-    && !(row.status === 'corrected' && row.classification?.level === 'simple' && row.correction?.status === 'delivered'
-      && row.diagnosis?.attempts === 0 && row.diagnosis.sessionId === null))
+    && !correctionOnly(row, persisted.intakes?.intakes))
   if (!rows.length) return
   if (!Array.isArray(persisted.executions?.executions) || !Array.isArray(persisted.reviews?.reviews)) return
   const involved = new Set(Object.values(persisted.supervisionSessions?.relations ?? {}).map(row => row?.sessionId))

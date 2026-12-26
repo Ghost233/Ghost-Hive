@@ -27,7 +27,7 @@ import { openStartAuthorizationStore } from '../../plugin/dsh-ghost-hive/lib/per
 import { openCapacitySettings } from '../../plugin/dsh-ghost-hive/lib/capacity-settings.js'
 import { openModelSettings } from '../../plugin/dsh-ghost-hive/lib/model-settings.js'
 import { openSupervisionSessionStore } from '../../plugin/dsh-ghost-hive/lib/supervision-session.js'
-import { openDiagnosisStore } from '../../plugin/dsh-ghost-hive/lib/diagnosis.js'
+import { createDiagnosisService, openDiagnosisStore } from '../../plugin/dsh-ghost-hive/lib/diagnosis.js'
 import { openFollowupVerificationStore } from '../../plugin/dsh-ghost-hive/lib/supervision/followup.js'
 import { KEY_REPORT_FILE, KEY_REPORT_SOURCE_KIND, formatKeyReportEnvelope, formatKeyReportSummary } from '../../plugin/dsh-ghost-hive/lib/reporting/key-reporting.js'
 
@@ -1199,6 +1199,53 @@ test('counterexample 13: manual start-authorization policy or missing main-settl
     assert.equal(r3.checks.ownerDelivery, false)
     assert.ok(r3.failures.some(f => f.code === 'OWNER_CLOSED_MAIN_ISSUE'))
   })
+})
+
+test('a retired unsent correction cannot prove Sol independence or obscure a separate native diagnosis', async t => {
+  const { buildObservedEvidence } = await import('../../scripts/h217-live/evidence.mjs')
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'h217-retired-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  writeRealPositiveRunDir(dir)
+  const bundle = loadEvidenceBundleFromDir(dir)
+  const { persisted, spaceId } = bundle
+  const intake = persisted.intakes.intakes.find(r => r.number === 2)
+  const { repoKey, number } = intake
+  const issueKey = `${repoKey}#${number}`
+  const createdAt = '2026-12-26T06:03:00.000Z'
+  const busy = { id: 'busy', spaceId, repoKey, number, issueKey, createdAt, updatedAt: createdAt,
+    intakeSnapshot: structuredClone(intake), classification: { level: 'simple' }, status: 'correction-pending',
+    correction: { status: 'pending', error: 'session-busy', noticeId: 'notice-2', attempts: 0, receipt: null },
+    diagnosis: { sessionId: null, attempts: 0, lastAttempt: null, verdict: null } }
+  const store = openDiagnosisStore(path.join(dir, 'state', 'diagnoses.json'))
+  const doc = store.load()
+  doc.requests.busy = busy
+  store.save(doc)
+  intake.externalReview = { targets: [{ key: issueKey, state: 'CLOSED', hiveCloseAcknowledged: true,
+    close: { source: 'hive-receipt', eventId: '1011', receiptId: 'close-2', closedAt: '2026-12-26T06:07:00.000Z' } }] }
+  const service = createDiagnosisService({ stateDir: path.join(dir, 'state'), store,
+    intakeStore: { listTakeovers: () => persisted.intakes.intakes }, now: () => Date.parse('2026-12-26T06:08:00.000Z') })
+  assert.equal((await service.recoverPending()).cancelled.length, 1)
+  const retired = service.request('busy')
+  const sol = persisted.diagnoses.requests['hive:diagnosis:1']
+  const check = async (item, includeSol, expected) => {
+    persisted.diagnoses.requests = includeSol ? { busy: item, sol } : { busy: item }
+    assert.equal(verifyH217Evidence(bundle).checks.independence, expected)
+    assert.equal((await buildObservedEvidence(bundle)).models.sol?.sessionId, expected ? 'sol-diag-1' : undefined)
+  }
+  await check(retired, false, false)
+  await check(retired, true, true)
+  await check(busy, true, false)
+  await check({ ...retired, cancelledAt: '2026-12-26T06:04:00.000Z' }, true, false)
+  await check({ ...retired, intakeSnapshot: { id: 'another-intake' } }, true, false)
+  await check({ ...retired, diagnosis: { ...retired.diagnosis, receipt: { prompt: { found: true } } } }, true, false)
+  await check({ ...retired, diagnosis: { ...retired.diagnosis, attempts: 1 } }, true, false)
+  await check({ ...retired, classification: { level: 'complex' } }, true, false)
+  await check({ ...retired, correction: { ...retired.correction, attempts: 1 } }, true, false)
+  await check({ ...retired, diagnosis: { ...retired.diagnosis, sessionId: 'exec-session-1' } }, true, false)
+  await check({ ...retired, diagnosis: { ...retired.diagnosis, lastAttempt: { verdict: 'unknown' } } }, true, false)
+  await check({ ...retired, cancelReason: 'other' }, true, false)
+  intake.externalReview.targets[0].hiveCloseAcknowledged = false
+  await check(retired, true, false)
 })
 
 test('a supervisor notice cannot stand in for independent Sol diagnosis, or mask a separate verified diagnosis', async () => {

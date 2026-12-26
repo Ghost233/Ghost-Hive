@@ -28,16 +28,32 @@ const RECOVERY_SINGLE_FLIGHT = new Map()
 const NON_OUTAGE_REASONS = new Set(['diagnosis-unverified', 'diagnosis-path-violation'])
 const CONTINUATION_OUTCOMES = new Set(['fix-pending', 'fix-requested'])
 
+function unsentBusyCorrection(item) {
+  return item?.classification?.level === 'simple' && item.correction?.status === 'pending'
+    && item.correction.error === 'session-busy' && item.correction.attempts === 0
+    && !!item.correction.noticeId && !item.correction.receipt && !item.correction.verifiedAt
+}
+
+export function isRetiredBusyCorrection(item, intakes) {
+  return item?.status === 'cancelled' && item.cancelReason === 'issue-closed' && unsentBusyCorrection(item)
+    && Array.isArray(intakes) && intakes.some(row => closedAfterCorrection(row, item, Date.parse(item.cancelledAt)))
+}
+
 // A child intake can retain its original OPEN state after Hive verified its own close.
-function closedAfterCorrection(intake, request) {
+function closedAfterCorrection(intake, request, through = Infinity) {
   if (!intake?.id || intake.id !== request.intakeSnapshot?.id || !request.spaceId || intake.spaceId !== request.spaceId
     || intake.repoKey !== request.repoKey || intake.number !== request.number || request.issueKey !== `${intake.repoKey}#${intake.number}`) return false
   const created = Date.parse(request.createdAt)
-  if (intake.issueState === 'CLOSED' && Date.parse(intake.issueClosedAt) >= created) return true
-  const target = intake.externalReview?.targets?.find(row => row.key === request.issueKey)
+  const inWindow = value => {
+    const at = Date.parse(value)
+    return at >= created && at <= through
+  }
+  if (intake.issueState === 'CLOSED' && inWindow(intake.issueClosedAt)) return true
+  const targets = intake.externalReview?.targets
+  const target = Array.isArray(targets) && targets.find(row => row?.key === request.issueKey)
   const close = target?.close
   return target?.state === 'CLOSED' && target.hiveCloseAcknowledged === true && close?.source === 'hive-receipt'
-    && !!close.receiptId && !!close.eventId && Date.parse(close.closedAt) >= created
+    && !!close.receiptId && !!close.eventId && inWindow(close.closedAt)
 }
 
 function hasActiveDiagnosisWait(record) {
@@ -933,9 +949,7 @@ export function createDiagnosisService({
     const unsentEscalation = item => item?.status === 'escalation-pending' && item.diagnosis?.grounded === true
       && item.diagnosis.verdict === 'no-solution' && item.escalation?.status === 'pending'
       && item.escalation.error === 'session-busy' && item.escalation.attempts === 0 && !!item.escalation.noticeId
-    const unsentCorrection = item => item?.status === 'correction-pending' && item.classification?.level === 'simple'
-      && item.correction?.status === 'pending' && item.correction.error === 'session-busy'
-      && item.correction.attempts === 0 && !!item.correction.noticeId && !item.correction.receipt && !item.correction.verifiedAt
+    const unsentCorrection = item => item?.status === 'correction-pending' && unsentBusyCorrection(item)
     const pending = Object.values(state.requests).filter(item => item?.status === 'awaiting-diagnosis' || unsentEscalation(item) || unsentCorrection(item))
       .sort((a, b) => String(a.createdAt ?? '').localeCompare(String(b.createdAt ?? '')) || (a.sequence ?? 0) - (b.sequence ?? 0))
     const skip = (request, reason) => result.skipped.push({ issueKey: request.issueKey, requestId: request.id, reason })
