@@ -131,6 +131,18 @@ test('离线 npm pack 打包嵌套 lib/task-return，解包导入并从真实 in
     const dup = await tool('hive_return_task_result').execute({ reference: 'acme-org/service-a#10', receiptId: r1.delivery.receiptId, summary: '重复回执不应重计', evidence: ['ev-other'] }, { agent: { id: 'sess-exec-a' } })
     assert.equal(dup.duplicate, true)
     assert.equal(dup.batch.returnedCount, 2)
+    const { toolReceiptsInRound } = await import(pathToFileURL(path.join(packed.pkgDir, 'lib/supervision/handoff.js')).href)
+    const count = value => {
+      const name = 'hive_return_task_result', args = { reference: 'acme-org/service-a#10' }
+      const content = tool(name).output.render(args, value)
+      return toolReceiptsInRound([
+        { type: 'tool/call', seq: 2, data: { name, callId: 'return', arguments: JSON.stringify(args) } },
+        { type: 'tool/result', seq: 3, data: { message: { toolCallId: 'return', isError: false, content } } },
+      ], { userSeq: 1, endSeq: 4 }, r1.delivery.issueKey).count
+    }
+    assert.equal(count(r1), 1)
+    assert.equal(count(dup), 0)
+    assert.equal(count(r2), 0)
     const statusToOwner = booted.agents.get('sess-owner-b').injected.filter(m => m.source?.kind === 'hive-status')
     assert.equal(statusToOwner.length, 1, '重复回执不得再次向发起方注入状态')
     const mgrBatch = booted.agents.get('sess-manager').injected.filter(m => m.source?.kind === 'hive-status' && String(m.content[0].text).includes('批次汇总'))

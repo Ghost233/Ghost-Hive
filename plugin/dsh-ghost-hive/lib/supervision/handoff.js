@@ -10,6 +10,7 @@
 import { execFileSync } from 'node:child_process'
 import { parseAcceptanceItems, fingerprintOf, dependencyBlockersOf, commitProgressOf } from '../resume-guidance.js'
 import { redactSensitiveText } from '../redact.js'
+import { isFreshTaskReturn } from '../task-return/index.js'
 
 export const HANDOFF_RECALL_KIND = 'handoff-omission'
 export const HANDOFF_RECALL_PREFIX = 'hive-recall-'
@@ -79,7 +80,7 @@ export function isHandoffReceiptTool(name) {
 }
 
 /** Successful key-node tool results inside the delivered round (after its user turn, before turn end). */
-export function toolReceiptsInRound(events = [], delivery = null) {
+export function toolReceiptsInRound(events = [], delivery = null, issueKey = null) {
   const list = Array.isArray(events) ? events : []
   const fromSeq = Number.isSafeInteger(delivery?.userSeq) ? delivery.userSeq : null
   const toSeq = Number.isSafeInteger(delivery?.endSeq) ? delivery.endSeq : null
@@ -123,7 +124,9 @@ export function toolReceiptsInRound(events = [], delivery = null) {
     if (data.turn != null && call.data.turn != null && data.turn !== call.data.turn) continue
     if (!message || data.error || data.isError === true || message.isError === true) continue
     const name = call.data.name
-    if (!isHandoffReceiptTool(name)) continue
+    if (name === 'hive_return_task_result') {
+      if (!isFreshTaskReturn(call.data.arguments, message, issueKey)) continue
+    } else if (!isHandoffReceiptTool(name)) continue
     seqs.push(event.seq)
     names.push(name)
   }
@@ -283,7 +286,7 @@ const finish = (category, state, action, reason, extra = {}) => ({
   if (blockers.length > 0) return finish('real-wait', 'waiting-dependency', 'skip', blockers.join('；'))
 
   if (evidence.eventsReadable === false) return finish('unknown', 'waiting-decision', 'wait', '原生事件不可读，无法核实是否已有工具回执，保持待决')
-  const receipts = toolReceiptsInRound(Array.isArray(evidence.events) ? evidence.events : [], lastRound)
+  const receipts = toolReceiptsInRound(Array.isArray(evidence.events) ? evidence.events : [], lastRound, record.issueKey)
   if (receipts.count > 0) {
     return finish('receipt', 'receipt-recorded', 'skip', '上一轮已有 ' + receipts.count + ' 条成功工具回执，不要求再次登记', { toolReceipts: receipts, evidenceSummary: { ...evidenceSummary, toolReceipts: receipts.count, receiptTools: receipts.names } })
   }

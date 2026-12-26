@@ -78,6 +78,34 @@ test('unpaired, failed, mismatched and stale results cannot suppress recall', ()
   assert.equal(toolReceiptsInRound([call, result, result], makeRecord().deliveries[0]).count, 1)
 })
 
+test('only a new formal return for this ticket suppresses a missing handoff', () => {
+  const record = makeRecord()
+  const [call, result] = toolPair(6, 'hive_return_task_result')
+  const message = result.data.message
+  const header = '正式任务回传已投递并登记。'
+  const content = (key, label = header) => [{ type: 'text', text: `${label}\n工单：${key}\n接收方：manager（主管）` }]
+  message.content = content(record.issueKey)
+  const classify = () => classifyHandoffOmission({ record, intake: makeIntake(), evidence: { ...QUIET, events: [call, result] } })
+  for (const reference of ['acme-org/service-alpha#7', record.issueKey, 'https://github.com/acme-org/service-alpha/issues/7']) {
+    call.data.arguments = JSON.stringify({ reference })
+    assert.equal(classify().category, 'receipt')
+  }
+  call.data.arguments = { reference: record.issueKey }
+  assert.equal(classify().action, 'skip')
+  for (const args of ['bad', {}, { reference: REPO + '#8' }]) {
+    call.data.arguments = args
+    assert.equal(classify().action, 'recall')
+  }
+  call.data.arguments = { reference: record.issueKey }
+  for (const bad of [[], content(REPO + '#70'), content(record.issueKey, '重复回执已去重（未重复计数）。')]) {
+    message.content = bad
+    assert.equal(classify().action, 'recall')
+  }
+  message.content = content(record.issueKey)
+  message.isError = true
+  assert.equal(classify().action, 'recall')
+})
+
 test('toolReceiptsInRound counts only successful tool results inside the delivered round', () => {
   const events = [
     { seq: 4, type: 'tool/result', data: { message: { isError: false } } },

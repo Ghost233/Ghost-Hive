@@ -87,7 +87,7 @@ import { executeMisassignmentReassignment, renderMisassignmentReassignment } fro
 import { createReminderService } from './lib/reminders.js'
 import { createEventNotificationService } from './lib/automation/event-rules.js'
 
-import { createTaskReturnService } from './lib/task-return/index.js'
+import { createTaskReturnService, taskReturnHeader } from './lib/task-return/index.js'
 
 import { createCoalesceService } from './lib/coalesce/service.js'
 import { createSupervisionService, resolveSupervisionConfig } from './lib/supervision-service.js'
@@ -2160,8 +2160,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       schema: { type: 'object', additionalProperties: true, properties: { accepted: { type: 'boolean', required: true }, duplicate: { type: 'boolean' } } },
       render: (_args, value) => [{
         type: 'text',
-        text: (value.duplicate ? '重复回执已去重（未重复计数）。' : '正式任务回传已投递并登记。')
-          + '\n工单：' + value.delivery.issueKey
+        text: taskReturnHeader(value.delivery.issueKey, value.duplicate)
           + '\n接收方：' + value.delivery.recipientSessionId + '（' + (value.delivery.route === 'requester' ? '发起方' : '主管') + '）'
           + '\n批次进度：' + value.batch.returnedCount + '/' + value.batch.totalManaged,
       }],

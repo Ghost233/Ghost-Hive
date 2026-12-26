@@ -7,6 +7,21 @@ import { allSpaceRepos, repositoryKey } from '../multi-repo.js'
 
 export const TASK_RETURN_NOTICE_KIND = 'hive-status'
 
+export function taskReturnHeader(issueKey, duplicate = false) {
+  return (duplicate ? '重复回执已去重（未重复计数）。' : '正式任务回传已投递并登记。') + '\n工单：' + issueKey
+}
+
+// A successful tool call can also be a duplicate of an earlier delivery.
+// Only a fresh receipt for the current ticket can settle this round.
+export function isFreshTaskReturn(args, message, issueKey) {
+  const part = message?.content?.[0]
+  if (!issueKey || message?.isError !== false || part?.type !== 'text' || typeof part.text !== 'string') return false
+  try {
+    const input = typeof args === 'string' ? JSON.parse(args) : args
+    return parseWorkReference(input?.reference).key === issueKey && part.text.startsWith(taskReturnHeader(issueKey) + '\n')
+  } catch { return false }
+}
+
 export class TaskReturnError extends Error {
   constructor(code, message, details = undefined) {
     super(message)
