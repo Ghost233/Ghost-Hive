@@ -1049,6 +1049,9 @@ export function openIntakeStore(filePath) {
         }
         root.updatedAt = now
       }
+      // A scope change supersedes any expansion snapshot. An old background
+      // checkpoint must never rewrite this new scope or resurrect cancelled work.
+      if (root.plan?.expansionCheckpoint) delete root.plan.expansionCheckpoint
       commit(next)
       return { root: structuredClone(root), adjustments }
     },

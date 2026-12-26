@@ -14,8 +14,8 @@ import { openCapacitySettings } from './capacity-settings.js'
 import { heldFromExecutions, DEFAULT_CAPACITY } from './capacity.js'
 import { spaceLifecycleOf } from './lifecycle.js'
 import { planResume, resumeDispatchMetadata, planManualGate, summarizeUserTurns, boardContinueAutomaticIds, dependencyPlanStateOf, dependencyWaitStampOf, sameDependencyWaitPlan } from './resume-guidance.js'
-import { readGitHubIssue } from './github-issue.js'
-import { hasUsableCompletedDelivery, recheckCompletedDependents } from './intake.js'
+import { readGitHubIssue, readGitHubSubIssuesPage } from './github-issue.js'
+import { hasUsableCompletedDelivery, recheckCompletedDependents, resumePendingExpansion } from './intake.js'
 import { createReviewAutoFix } from './review/auto-fix.js'
 import { createReviewAutoRereview } from './review/auto-rereview.js'
 import { beginOfflineWork, reconcileReconnect, reconcileOutcome, readWorktreeFacts, receiptsFromExecution, isGithubUnavailable } from './offline.js'
@@ -160,6 +160,12 @@ export function createCapacityService(ctx, deps, config = {}) {
   const intakeStore = config.capacityIntakeStore ?? deps.intakeStore
   const offlineStore = config.offlineStore ?? deps.offlineStore ?? null
   const readIssue = typeof config.capacityReadIssue === 'function' ? config.capacityReadIssue : readGitHubIssue
+  const expansionReadIssue = config.capacityExpansionReadIssue ?? config.capacityReadIssue ?? readGitHubIssue
+  const expansionReadPage = config.capacityExpansionReadPage ?? config.capacityReadSubIssuesPage
+    ?? (expansionReadIssue === readGitHubIssue ? readGitHubSubIssuesPage : null)
+  const expansionNow = typeof config.capacityNow === 'function' ? config.capacityNow : () => new Date()
+  const expansionRetryBase = Number.isFinite(config.capacityExpansionRetryMs) && config.capacityExpansionRetryMs >= 0
+    ? config.capacityExpansionRetryMs : 50
   // T57a disable gate: one closed gate stops dispatch, resume, settle sync and
   // supervision without touching the native sessions already running.
   const lifecycleGate = config?.lifecycleGate ?? null
@@ -727,6 +733,10 @@ export function createCapacityService(ctx, deps, config = {}) {
   let startRefreshInFlight = null
   let authorizationNudgeTimer = null
   let authorizationStopTimer = null
+  let expansionTimer = null
+  let expansionRunning = false
+  let expansionWakePending = false
+  let expansionBackoff = expansionRetryBase
   const retryTimers = new Set()
   // Reserve+launch synchronously and register every session this run starts, so a
   // settle-triggered backfill also manages the sessions it just dispatched (the
@@ -801,6 +811,72 @@ export function createCapacityService(ctx, deps, config = {}) {
     }, 0)
     authorizationNudgeTimer.unref?.()
     return true
+  }
+  function pendingExpansions() {
+    return intakeStore.listTakeovers().filter(record => {
+      const checkpoint = record?.plan?.expansionCheckpoint
+      if (!checkpoint || checkpoint.version !== 1 || checkpoint.exhausted === true || checkpoint.phase === 'settled') return false
+      if (record.spaceId && !recordSpaceActive(record.spaceId)) return false
+      return true
+    })
+  }
+  function clearExpansionTimer() {
+    if (expansionTimer !== null) clearTimeout(expansionTimer)
+    expansionTimer = null
+  }
+  function scheduleExpansion(delay = expansionBackoff) {
+    if (disposed || expansionTimer !== null) return
+    expansionTimer = setTimeout(() => {
+      expansionTimer = null
+      continueExpansions().catch(() => {})
+    }, Math.max(0, delay))
+    expansionTimer.unref?.()
+  }
+  // Automatic, internal recovery for persisted expansion checkpoints. It never
+  // creates a user turn, invokes a model, or overrides scope/lifecycle/authorization.
+  async function continueExpansions() {
+    if (disposed || !gateOpen() || expansionRunning) {
+      if (expansionRunning) { expansionWakePending = true; return { skipped: 'busy' } }
+      return { skipped: disposed ? 'disposed' : 'closed' }
+    }
+    const records = pendingExpansions()
+    if (records.length === 0) return { continued: [] }
+    expansionRunning = true
+    const continued = []
+    try {
+      for (const record of records) {
+        if (disposed || !gateOpen()) break
+        if (settings?.paused?.()) break
+        if (record.spaceId && !recordSpaceActive(record.spaceId)) continue
+        // Re-read the checkpoint identity immediately before resuming: a scope
+        // adjustment, cancellation or newer takeover must win over old work.
+        const current = intakeStore.getTakeover({ repoKey: record.repoKey, number: record.number })
+        if (current?.plan?.expansionCheckpoint?.runId !== record.plan?.expansionCheckpoint?.runId) continue
+        const result = await resumePendingExpansion({
+          intakeStore, listSpaces: () => typeof deps.store?.listSpaces === 'function' ? deps.store.listSpaces() : [],
+          rootRecord: current, readIssue: expansionReadIssue, readSubIssuesPage: expansionReadPage,
+          deliveryReuse: deps.deliveryReuse,
+          canExpand: id => !disposed && gateOpen() && !settings?.paused?.() && recordSpaceActive(id),
+          now: expansionNow(), expansionRetries: 0,
+        })
+        if (!result.found) continue
+        continued.push({ key: current.repoKey + '#' + current.number, exhausted: result.exhausted, paused: result.paused })
+        // Every committed batch makes confirmed independent leaves dispatchable.
+        if (result.committed && gateOpen() && !disposed && !settings?.paused?.()) runTick()
+      }
+      const waiting = pendingExpansions()
+      if (waiting.length > 0 && gateOpen() && !disposed && !settings?.paused?.()) {
+        scheduleExpansion(expansionBackoff)
+        expansionBackoff = Math.min(Math.max(expansionBackoff, 25) * 2, 30_000)
+      } else expansionBackoff = expansionRetryBase
+      return { continued }
+    } finally {
+      expansionRunning = false
+      if (expansionWakePending) {
+        expansionWakePending = false
+        scheduleExpansion(0)
+      }
+    }
   }
   async function syncManagedIssue(repoKey, issueNumber) {
     if (!gateOpen()) { block('capacity-sync'); return { released: false, lifted: false, blocked: true } }
@@ -1022,6 +1098,8 @@ export function createCapacityService(ctx, deps, config = {}) {
           if (!settings?.paused()) await recoverHeldExecutions()
           await drainReviewQueue()
           if (disposed) return { skipped: [{ reason: 'disposed' }], results: [] }
+          if (!settings?.paused?.()) await continueExpansions()
+          if (disposed) return { skipped: [{ reason: 'disposed' }], results: [] }
           const { pending, ...summary } = runTick()
           const results = await Promise.all(pending)
           return { ...summary, results }
@@ -1038,6 +1116,7 @@ export function createCapacityService(ctx, deps, config = {}) {
         try { await stopController.requestStops() } catch { /* never claim a stop without receipts */ }
       }
       if (gateOpen() && !disposed && !settings?.paused()) await recoverHeldExecutions()
+      if (gateOpen() && !disposed && !settings?.paused?.()) await continueExpansions()
       // Explicit tick is also the post-restart recovery entry: persisted usable
       // completions re-check only their planned dependents before backfill.
       if (gateOpen() && !disposed && !settings?.paused()) await recheckDependents()
@@ -1049,6 +1128,18 @@ export function createCapacityService(ctx, deps, config = {}) {
       // let it quiesce so a caller's following tick sees settled decisions.
       await settleAuthorizationRefresh()
       return { ...summary, results }
+    },
+    /** Called by the real store mutation hooks after a committed intake write. */
+    notifyIntakeMutation() {
+      if (disposed || !gateOpen() || expansionRunning) return
+      if (intakeStore.listTakeovers().some(record => record?.plan?.expansionCheckpoint?.phase === 'running')) return
+      queueMicrotask(() => {
+        if (disposed || !gateOpen()) return
+        if (settings?.paused?.()) return
+        if (pendingExpansions().length > 0) scheduleExpansion(expansionBackoff)
+        // Refill from the last committed checkpoint even while later batches wait.
+        runTick()
+      })
     },
     async syncIssue(repoKey, issueNumber) {
       const outcome = await syncManagedIssue(repoKey, issueNumber)
@@ -1123,6 +1214,7 @@ export function createCapacityService(ctx, deps, config = {}) {
     pause() {
       if (!settings) throw new Error('容量设置未接入。')
       settings.setPaused(true)
+      clearExpansionTimer()
       pushSettingsToBackfill()
       return settingsSnapshot()
     },
@@ -1137,6 +1229,7 @@ export function createCapacityService(ctx, deps, config = {}) {
       if (!disposed && gateOpen()) await recoverHeldExecutions()
       if (!disposed && gateOpen() && !settings.paused()) await recheckDependents()
       await drainReviewQueue()
+      if (gateOpen() && !disposed && !settings?.paused?.()) await continueExpansions()
       // Resume backfills immediately, but only up to the configured limit:
       // planCapacity grants nothing while occupancy is at or above the cap.
       if (startAuthorization) await preflightStartAuthorization()
@@ -1187,6 +1280,7 @@ export function createCapacityService(ctx, deps, config = {}) {
   if (ctx && typeof ctx.effect === 'function') {
     ctx.effect(() => () => {
       disposed = true
+      clearExpansionTimer()
       for (const timer of retryTimers) clearTimeout(timer)
       retryTimers.clear()
       if (authorizationNudgeTimer !== null) clearTimeout(authorizationNudgeTimer)

@@ -5,7 +5,7 @@ import { parseArtifactMetadata, parseDependencyConditions, dependencyContentDige
 import { classifyGithubFailure } from './offline.js'
 
 const execFileAsync = promisify(execFile)
-const ISSUE_JSON_FIELDS = 'number,title,body,state,stateReason,labels,url,author,updatedAt,closedAt,subIssues,parent,blockedBy,closedByPullRequestsReferences'
+const ISSUE_JSON_FIELDS = 'number,title,body,state,stateReason,labels,url,author,createdAt,updatedAt,closedAt,subIssues,parent,blockedBy,closedByPullRequestsReferences'
 const MAX_BODY_EXCERPT = 2000
 const REF_PATTERN = /https:\/\/github\.com\/([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))\/([A-Za-z0-9_.-]+)\/issues\/(\d+)(?!\d)|(?<![A-Za-z0-9_./-])([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))\/([A-Za-z0-9_.-]+)#(\d+)(?!\d)/g
 const REF_SRC = '(?:https://github\\.com/([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))\\/([A-Za-z0-9_.-]+)\\/issues\\/(\\d+)(?!\\d)|([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))\\/([A-Za-z0-9_.-]+)#(\\d+)(?!\\d))'
@@ -472,14 +472,21 @@ function normalizeLinkedIssue(node) {
     // Never assume the base repository from a bare number: an incomplete gh node is a gap.
     return number ? { number, key: null, repoKey: null, owner: null, repo: null, url: null, title, state, missing: 'GitHub 节点缺少完整仓库身份' } : null
   }
-  return { ...ref, title, state }
+  return {
+    ...ref, title, state,
+    ...(node.createdAt === undefined ? {} : { createdAt: typeof node.createdAt === 'string' ? node.createdAt : null }),
+  }
 }
 
 function linkedCollection(value) {
   const nodes = Array.isArray(value?.nodes) ? value.nodes : []
   const items = nodes.map(normalizeLinkedIssue).filter(Boolean)
   const totalCount = Number.isSafeInteger(value?.totalCount) && value.totalCount >= 0 ? value.totalCount : items.length
-  return { items, totalCount, truncated: totalCount > items.length }
+  const endCursor = typeof value?.pageInfo?.endCursor === 'string' ? value.pageInfo.endCursor : null
+  return {
+    items, totalCount, truncated: totalCount > items.length || value?.pageInfo?.hasNextPage === true,
+    pageInfo: { hasNextPage: value?.pageInfo?.hasNextPage === true, endCursor },
+  }
 }
 
 function parsePullRequestUrl(raw) {
@@ -593,6 +600,11 @@ export async function readGitHubIssue({ exec = execFileAsync, repoPath, originUr
       : `只读查询 GitHub 工单失败${code}；请检查宿主 gh 只读登录状态与仓库权限。`)
     wrapped.githubState = failure
     wrapped.remoteUnavailable = failure === 'unavailable'
+    const detail = [error?.message, error?.stderr].filter(value => typeof value === 'string').join('\n')
+    if (failure === 'unavailable' || /rate limit|too many requests|\b429\b|timed? out|ETIMEDOUT|ECONNRESET|EAI_AGAIN|ENOTFOUND|ECONNREFUSED|http 50[234]|temporarily unavailable/i.test(detail)) {
+      // Rate limits, timeouts and transport failures are not proof the issue is unreadable.
+      wrapped.transientFailure = true
+    }
     throw wrapped
   }
   if (response?.code) throw new IssueIntakeError('ISSUE_READ_FAILED', `只读查询 GitHub 工单失败（gh 退出码 ${response.code}）。`)
@@ -635,11 +647,13 @@ export async function readGitHubIssue({ exec = execFileAsync, repoPath, originUr
     labels,
     url: canonicalUrl,
     author: typeof parsed.author?.login === 'string' ? parsed.author.login : null,
+    ...(parsed.createdAt === undefined ? {} : { createdAt: typeof parsed.createdAt === 'string' ? parsed.createdAt : null }),
     updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : null,
     closedAt: typeof parsed.closedAt === 'string' ? parsed.closedAt : null,
     subIssues: subIssues.items,
     subIssuesTotal: subIssues.totalCount,
     subIssuesTruncated: subIssues.truncated,
+    subIssuesPageInfo: subIssues.pageInfo,
     blockedBy: blockedBy.items,
     blockedByTotal: blockedBy.totalCount,
     blockedByTruncated: blockedBy.truncated,
@@ -651,6 +665,104 @@ export async function readGitHubIssue({ exec = execFileAsync, repoPath, originUr
     dependencyConditions,
     contentDigest,
   }
+}
+
+/**
+ * Read one page of native sub-issues. The ordinary issue view only carries the first
+ * page, so continuing a large hierarchy needs the connection cursor. Each page stays
+ * independently checkable; callers persist the cursor before advancing.
+ */
+export async function readGitHubSubIssuesPage({
+  exec = execFileAsync, repoPath, originUrl = null, ref, after = null, first = 20,
+  env = process.env, ghPath = 'gh',
+}) {
+  const { env: cleanEnv, route, helperConfigured } = await resolveGitHubCommandEnv({ exec, repoPath, host: ref.host, originUrl, env })
+  if (helperConfigured && !route) {
+    throw new IssueIntakeError('AUTH_ROUTE_UNSUPPORTED', '现有凭据路由不受支持，未回退到进程环境账号，无法只读查询工单。')
+  }
+  const pageSize = Math.max(1, Math.min(100, Number.isSafeInteger(first) ? first : 20))
+  const query = `query($owner:String!,$repo:String!,$number:Int!,$first:Int!,$after:String){
+  repository(owner:$owner,name:$repo){ issue(number:$number){ number updatedAt subIssues(first:$first,after:$after){
+    totalCount pageInfo{hasNextPage endCursor} nodes{number title state url createdAt}
+  } timelineItems(first:100,itemTypes:[SUB_ISSUE_ADDED_EVENT,SUB_ISSUE_REMOVED_EVENT]){
+    pageInfo{hasNextPage endCursor} nodes{__typename ... on SubIssueAddedEvent{createdAt subIssue{number url}} ... on SubIssueRemovedEvent{createdAt subIssue{number url}}}
+  } } }
+}`
+  const args = ['api', 'graphql', '-f', 'query=' + query, '-F', 'owner=' + ref.owner, '-F', 'repo=' + ref.repo,
+    '-F', 'number=' + ref.number, '-F', 'first=' + pageSize]
+  if (after) args.push('-F', 'after=' + after)
+  let response
+  try {
+    response = await exec(ghPath, args, { env: cleanEnv, timeout: 10_000, maxBuffer: 512 * 1024 })
+  } catch (error) {
+    const failure = classifyGithubFailure(error)
+    const code = typeof error?.code === 'number' ? `（gh 退出码 ${error.code}）` : ''
+    const wrapped = new IssueIntakeError('ISSUE_READ_FAILED', `只读查询 GitHub 子单分页失败${code}；保留已保存的续取位置。`)
+    wrapped.githubState = failure
+    wrapped.remoteUnavailable = failure === 'unavailable'
+    const detail = [error?.message, error?.stderr].filter(value => typeof value === 'string').join('\n')
+    if (failure === 'unavailable' || /rate limit|too many requests|\b429\b|timed? out|ETIMEDOUT|ECONNRESET|EAI_AGAIN|ENOTFOUND|ECONNREFUSED|http 50[234]|temporarily unavailable/i.test(detail)) wrapped.transientFailure = true
+    throw wrapped
+  }
+  if (response?.code) throw new IssueIntakeError('ISSUE_READ_FAILED', `只读查询 GitHub 子单分页失败（gh 退出码 ${response.code}）。`)
+  let parsed
+  try { parsed = JSON.parse(String(response.stdout ?? '')) } catch { throw new IssueIntakeError('ISSUE_READ_INVALID', '只读子单分页返回的不是有效 JSON。') }
+  const issue = parsed?.data?.repository?.issue
+  if (!issue || issue.number !== ref.number || !issue.subIssues || !Number.isSafeInteger(issue.subIssues.totalCount) || issue.subIssues.totalCount < 0) {
+    throw new IssueIntakeError('ISSUE_READ_INVALID', '只读子单分页缺少一致的工单身份或总数。')
+  }
+  const nodes = Array.isArray(issue.subIssues.nodes) ? issue.subIssues.nodes : []
+  const items = nodes.map(normalizeLinkedIssue).filter(Boolean)
+  const pageInfo = {
+    hasNextPage: issue.subIssues.pageInfo?.hasNextPage === true,
+    endCursor: typeof issue.subIssues.pageInfo?.endCursor === 'string' ? issue.subIssues.pageInfo.endCursor : null,
+  }
+  if (pageInfo.hasNextPage && (!pageInfo.endCursor || pageInfo.endCursor === after)) {
+    throw new IssueIntakeError('ISSUE_READ_INVALID', '只读子单分页游标没有前进，停止以免重复读取。')
+  }
+  const parseTimeline = value => (value?.nodes ?? []).filter(event => event && typeof event === 'object'
+    && /SubIssue(?:Added|Removed)Event/.test(String(event.__typename ?? '')))
+    .map(event => ({ type: /Removed/i.test(event.__typename) ? 'removed' : 'added', createdAt: event.createdAt,
+      subIssue: event.subIssue ? { number: event.subIssue.number, url: event.subIssue.url } : null }))
+  const relationEvents = parseTimeline(issue.timelineItems)
+  let historyTruncated = false
+  let historyAfter = typeof issue.timelineItems?.pageInfo?.endCursor === 'string' && issue.timelineItems.pageInfo.endCursor
+    ? issue.timelineItems.pageInfo.endCursor : null
+  let historyMore = issue.timelineItems?.pageInfo?.hasNextPage === true
+  // The first page is only a prefix of relationship history. Follow the event
+  // cursor until complete; if it cannot be followed, mark it truncated so old
+  // additions can never be mistaken for current relationship evidence.
+  if (historyMore && !historyAfter) historyTruncated = true
+  const historyQuery = `query($owner:String!,$repo:String!,$number:Int!,$after:String){
+  repository(owner:$owner,name:$repo){ issue(number:$number){
+    timelineItems(first:100,after:$after,itemTypes:[SUB_ISSUE_ADDED_EVENT,SUB_ISSUE_REMOVED_EVENT]){
+      pageInfo{hasNextPage endCursor} nodes{__typename ... on SubIssueAddedEvent{createdAt subIssue{number url}} ... on SubIssueRemovedEvent{createdAt subIssue{number url}}}
+    } } }
+}`
+  for (let historyPages = 0; historyMore && !historyTruncated; historyPages++) {
+    if (historyPages >= 1000) { historyTruncated = true; break }
+    let extra
+    try {
+      extra = await exec(ghPath, ['api', 'graphql', '-f', 'query=' + historyQuery,
+        '-F', 'owner=' + ref.owner, '-F', 'repo=' + ref.repo, '-F', 'number=' + ref.number,
+        '-F', 'after=' + historyAfter], { env: cleanEnv, timeout: 10_000, maxBuffer: 1024 * 1024 })
+      if (extra?.code) { historyTruncated = true; break }
+      extra = JSON.parse(String(extra?.stdout ?? ''))
+    } catch { historyTruncated = true; break }
+    const historyIssue = extra?.data?.repository?.issue
+    if (!historyIssue || historyIssue.number !== ref.number || !Array.isArray(historyIssue.timelineItems?.nodes)) {
+      historyTruncated = true; break
+    }
+    relationEvents.push(...parseTimeline(historyIssue.timelineItems))
+    historyMore = historyIssue.timelineItems.pageInfo?.hasNextPage === true
+    const nextAfter = typeof historyIssue.timelineItems.pageInfo?.endCursor === 'string'
+      ? historyIssue.timelineItems.pageInfo.endCursor : null
+    if (historyMore && (!nextAfter || nextAfter === historyAfter)) { historyTruncated = true; break }
+    historyAfter = nextAfter
+  }
+  return { items, totalCount: issue.subIssues.totalCount, pageInfo,
+    updatedAt: typeof issue.updatedAt === 'string' ? issue.updatedAt : null,
+    relationEvents, relationHistoryTruncated: historyTruncated, relationHistoryComplete: !historyTruncated }
 }
 
 /** Preserve opaque numeric IDs exactly; JSON.parse would round integers above 2^53. */

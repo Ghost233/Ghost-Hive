@@ -17,7 +17,6 @@ const DEPENDENCY_REF_RE = /^(?:github\.com\/)?([A-Za-z0-9][A-Za-z0-9-]*)\/([A-Za
 const REQUIREMENT_ITEM_RE = /^([^@\s]+)@([^#\s]+)(?:#([^\s]+))?$/
 const FENCE_RE = /^\s*(`{3,}|~{3,})/
 const MAX_ARTIFACT_BYTES = 256 * 1024
-const MAX_COMPLETION_DEPTH = 8
 const CONDITION_REF_RE = /https:\/\/github\.com\/([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))\/([A-Za-z0-9_.-]+)\/issues\/(\d+)(?!\d)|(?<![A-Za-z0-9_./-])(?:github\.com\/)?([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))\/([A-Za-z0-9_.-]+)#(\d+)(?!\d)|(?<![A-Za-z0-9_./#-])#(\d+)(?!\d)/gi
 const CONDITION_MARKER_RE = /等待|等[^，,；;。]{0,24}(?:完成|就绪|合入|通过|后|再|才)|阻塞|依赖|前置|必须先|先等|才能|方可|指定(?:的)?版本|指定\s*v?\d|要求(?:版本)?|版本\s*(?:不低于|至少|>=|≥|为|是|[:：])?\s*v?\d|(?:至少|不低于|>=|≥)\s*v?\d+(?:\.\d+)*(?:-[0-9A-Za-z.-]+)?|需要\s*v?\d|\bv?\d+\.\d+(?:\.\d+)?\s*(?:及以上|以上|\+)|接口[^，,；;。]*(?:就绪|可用|已完成|ready|available)|合入|合并|\bmerged?\b|\bblocked\b|\bwaiting\b|\bdepends?\b|\brequires?\b|\bversion\s*(?:>=|≥)/i
 const NEGATED_CONDITION_RE = /无需|无须|不必|不用|不需(?:要)?|不要求|没有要求|未要求|并非必须|不必须|不再(?:需要|等待|依赖)|不等待|不等|不合入|不合并|不阻塞|不依赖|无阻塞|无依赖|无前置|不构成(?:阻塞|依赖|前置)?|不作为(?:阻塞|依赖|前置)|非阻塞|不额外阻塞|不会阻塞|不需合入/
@@ -487,8 +486,8 @@ function evaluateCompletion({ dependency, condition, blockers, now, identityByKe
         blockers.push('前置 ' + labelOf(dependency) + ' 自身的原生前置列表不完整，无法确认交付条件已满足（依据：' + basis + '）')
         return { kind: 'completion', basis, status: 'unknown', evidence }
       }
-      if (stack.has(dependency.key) || depth >= MAX_COMPLETION_DEPTH) {
-        blockers.push('前置 ' + labelOf(dependency) + ' 的交付条件链存在循环或超过核验深度，无法确认已完成（依据：' + basis + '）')
+      if (stack.has(dependency.key)) {
+        blockers.push('前置 ' + labelOf(dependency) + ' 的交付条件链存在循环，无法确认已完成（依据：' + basis + '）')
         return { kind: 'completion', basis, status: 'unknown', evidence }
       }
       const resolved = Array.isArray(dependency.resolvedBlockedBy) ? dependency.resolvedBlockedBy : null

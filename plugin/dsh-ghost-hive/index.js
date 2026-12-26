@@ -9,7 +9,7 @@ import { openHiveStore } from './lib/store.js'
 import { assertWorkspaceRoot, inspectRepository, validateDevBranch, resolveGitHubCommandEnv } from './lib/inspect.js'
 import { displayRepository, resolveIssueOwner, allSpaceRepos, repositoryKey } from './lib/multi-repo.js'
 import { openIntakeStore } from './lib/intake-store.js'
-import { executeTakeover, executeProgressQuery, analyzeModelConfigurationIntent, assertModelConfigurationAuthority, assertSpaceManagerSession, assertSpaceMainSession, findCallerRepos, assertMainSessionHeader, executeScopeAdjustment, executeExternalChangeCheck } from './lib/intake.js'
+import { executeTakeover, executeProgressQuery, analyzeModelConfigurationIntent, assertModelConfigurationAuthority, assertSpaceManagerSession, assertSpaceMainSession, findCallerRepos, assertMainSessionHeader, executeScopeAdjustment, executeExternalChangeCheck, incompleteExpansionNotice } from './lib/intake.js'
 import { continueManagedIssue } from './lib/board-control.js'
 import { analyzeManagerContinueIntent, summarizeExecutionGate, renderExecutionGateSummary } from './lib/manager-control.js'
 import { openModelSettings, readModelCatalog, validateRoleSelection, normalizeSelection, formatSelection, ROLES } from './lib/model-settings.js'
@@ -409,7 +409,8 @@ function renderPlan(plan) {
   if (plan.ignored?.length) {
     lines.push('正文普通引用（不派发，共 ' + (plan.ignoredTotal ?? plan.ignored.length) + '）：' + plan.ignored.map(item => item.key ?? ('#' + item.number)).join(', '))
   }
-  if (plan.truncated) lines.push('注意：关联子单超过展开上限，计划已截断。')
+  const notice = incompleteExpansionNotice(plan)
+  if (notice) lines.push(notice)
   return lines.join('\n')
 }
 function renderExternalChange(value) {
@@ -1214,6 +1215,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       const original = store[method].bind(store)
       store[method] = (...args) => {
         const result = original(...args)
+        if (store === intakeStore) capacity.capacityService?.notifyIntakeMutation?.()
         reminders.scan()
         supervision?.noteChange()
         if (method === 'releaseSeat' && result?.released === true && result?.record?.id && autoReviewCoordinator) {
@@ -1231,7 +1233,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       }
     }
   }
-  hookStoreMutations(intakeStore, ['takeOver', 'takeOverPlan', 'refreshPlan', 'recordProgressQuery'])
+  hookStoreMutations(intakeStore, ['takeOver', 'takeOverPlan', 'refreshPlan', 'recordProgressQuery', 'adjustScope'])
   hookStoreMutations(executionStore, ['acquireSeat', 'releaseSeat', 'update'])
   const startupScan = setTimeout(() => { reminders.scan(); resumePendingAdjudications(); resumePendingReviews() }, 1500)
   startupScan.unref?.()
@@ -1240,6 +1242,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
 
   const connectCapacity = scope => {
     Object.assign(capacity, createCapacityService(scope, {
+      deliveryReuse,
       reviewPool,
       multiRepo: { allSpaceRepos, repositoryKey },
       store,
@@ -2045,6 +2048,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         agent: exec.agent,
         reference: args.reference,
         deliveryReuse,
+        canExpand: id => canActInSpace(id) && lifecycle.canAct() && !capacity.capacityService?.settings?.()?.paused,
       })
       if (!taken.standalone) return taken
       let standaloneOwner = null

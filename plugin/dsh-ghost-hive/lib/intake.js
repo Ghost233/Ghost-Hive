@@ -1,9 +1,10 @@
 import fs from 'node:fs'
+import { randomUUID } from 'node:crypto'
 import { workspaceDirectory } from './workspace.js'
 import path from 'node:path'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
-import { parseIssueReference, analyzeUserInstruction, analyzeScopeAdjustment, readCurrentTurnUserText, readCurrentTurnUserEvidence, readGitHubIssue, readIssueCloseEvents, IssueIntakeError } from './github-issue.js'
+import { parseIssueReference, analyzeUserInstruction, analyzeScopeAdjustment, readCurrentTurnUserText, readCurrentTurnUserEvidence, readGitHubIssue, readGitHubSubIssuesPage, readIssueCloseEvents, IssueIntakeError } from './github-issue.js'
 import { allSpaceRepos, repositoryKey } from './multi-repo.js'
 import { evaluateArtifactSet, dependencyBlockersOf } from './artifact-dependency.js'
 import { countEffectiveUnlockables } from './ready-queue.js'
@@ -17,8 +18,9 @@ import { deliveryIsUsable, dependencyClosure, dependencyKeysOf, hasFreshDelivery
 const execFileAsync = promisify(execFile)
 const recheckQueues = new WeakMap()
 const MAX_EXPANDED_ISSUES = 50
-const MAX_EXPANSION_DEPTH = 10
 const MAX_IGNORED_REFERENCES = 20
+const DEFAULT_EXPANSION_BATCH = 25
+const DEFAULT_EXPANSION_PAGE = 20
 
 function canonicalOrResolved(dir) {
   try { return fs.realpathSync(dir) } catch { return path.resolve(dir) }
@@ -317,8 +319,6 @@ function identifyDependency(issue, node) {
   }
 }
 
-const MAX_DEPENDENCY_GRAPH_DEPTH = 8
-
 async function readDependency({ space, node, repo, readIssue, env, ghPath, exec, cache, abortOnUnavailable = false, resolveGraph = false, stack = new Set(), depth = 0 }) {
   if (!repo) return { issue: node, repoMissing: true }
   let dependencyIssue
@@ -343,10 +343,6 @@ async function readDependency({ space, node, repo, readIssue, env, ghPath, exec,
     for (const childNode of dependencyIssue.blockedBy) {
       if (!childNode?.key) {
         resolved.push({ issue: childNode, repoPath: repo.workspacePath, readError: '前置节点缺少完整仓库身份，需核实' })
-        continue
-      }
-      if (depth >= MAX_DEPENDENCY_GRAPH_DEPTH) {
-        resolved.push({ issue: childNode, repoPath: repo.workspacePath, readError: '依赖链超过最大核验深度' })
         continue
       }
       if (nextStack.has(childNode.key)) {
@@ -467,16 +463,438 @@ function hasSubordinateReferences(issue) {
     || (issue?.subIssuesTotal ?? 0) > (issue?.subIssues?.length ?? 0)
 }
 
-/** Breadth-first expansion of explicitly related sub-issues, bounded by depth and item count. */
+function sameExpansion(left, right) {
+  return left?.runId === right?.runId && left?.batches === right?.batches
+}
+
+function closedEvidence({ intakeStore, deliveryReuse, candidate, rootIssue, childIssue, normalized, repo }) {
+  const record = intakeStore?.getTakeover?.({ repoKey: candidate.repoKey, number: candidate.number }) ?? null
+  const requirements = (rootIssue.artifactRequirements ?? []).filter(r => r?.dependencyKey === candidate.key)
+  const conditions = (rootIssue.dependencyConditions ?? []).filter(c => c?.dependencyKey === candidate.key)
+  const newScope = extractNewScope(rootIssue.body)
+  const reuseInput = {
+    issue: { ...childIssue, key: candidate.key, repoKey: candidate.repoKey },
+    item: { ...normalized }, record, requirements, conditions, newScope,
+    repoPath: repo.workspacePath ?? null,
+  }
+  const reuse = typeof deliveryReuse?.inspectItem === 'function'
+    ? deliveryReuse.inspectItem(reuseInput)
+    : assessDeliveryReuse({
+        ...reuseInput,
+        integrationSettleStore: deliveryReuse?.integrationSettleStore ?? null,
+        integrationMergeStore: deliveryReuse?.integrationMergeStore ?? null,
+        finalMergeStore: deliveryReuse?.finalMergeStore ?? null,
+      })
+  const reason = reuse.reusable
+    ? '已核对交付版本、证据与需求一致，直接复用，不重开旧单'
+    : '已关闭但交付证据或版本存在缺口，不假定已满足、不重开旧单、不派发'
+  return { reason, missing: [...reuse.gaps], reuse }
+}
+
+function attachReuse(plan, issue) {
+  const closedReuseItems = plan.items.filter(item => item.role !== 'root' && item.reuse)
+  const rootNewScope = extractNewScope(issue.body)
+  const reuseSummary = {
+    reusedKeys: closedReuseItems.filter(item => item.reuse.reusable).map(item => item.key),
+    gapKeys: closedReuseItems.filter(item => !item.reuse.reusable).map(item => item.key),
+    newScope: rootNewScope,
+    newScopeAction: rootNewScope.length > 0 ? 'separate' : 'none',
+  }
+  const rootPlanItem = plan.items.find(item => item.role === 'root')
+  if (rootPlanItem && (closedReuseItems.length > 0 || rootNewScope.length > 0)) rootPlanItem.reuse = reuseSummary
+  return rootPlanItem
+}
+
+// A gap is either still fetchable later (pending) or currently unreadable.
+// Transport, rate-limit and truncated listings are pending; auth, missing identity
+// and unbound repositories are unreadable until the underlying fact changes.
+const TRANSIENT_READ_PATTERN = /rate limit|too many requests|\b429\b|timed? out|ETIMEDOUT|ECONNRESET|EAI_AGAIN|ENOTFOUND|ECONNREFUSED|http 50[234]|temporarily unavailable/i
+
+function expansionFailureKind(error) {
+  if (!error) return 'unreadable'
+  if (error.githubState === 'auth') return 'unreadable'
+  if (isGithubUnavailable(error) || error.githubState === 'unavailable' || error.transientFailure === true) return 'pending'
+  const text = [error.code, error.message, error.stderr].filter(value => typeof value === 'string').join('\n')
+  return TRANSIENT_READ_PATTERN.test(text) ? 'pending' : 'unreadable'
+}
+
+function gapReason(kind, detail) {
+  return kind === 'pending' ? `暂时未取完（${detail}），待续取` : `确实不可读（${detail}）`
+}
+
+function gapMissing(kind, detail) {
+  return (kind === 'pending' ? '暂时未取完：' : '确实不可读：') + detail
+}
+
+function gapForPending(key, kind, detail, extra = {}) {
+  return {
+    key, repoKey: null, owner: null, repo: null, number: null, title: null, state: null,
+    parentKey: null, relation: 'native', ownerIdentity: null, readiness: null,
+    role: 'gap', included: false, gapKind: kind,
+    missing: [gapMissing(kind, detail)], reason: gapReason(kind, detail), ...extra,
+  }
+}
+
+function noteIgnoredReferences(state, issue, parentKey, seen) {
+  for (const plain of issue?.related?.plain ?? []) {
+    if (!plain?.key || state.seen[plain.key] || seen.has(plain.key)) continue
+    state.ignored.push({ parentKey, key: plain.key, repoKey: plain.repoKey, number: plain.number })
+  }
+}
+
+function relationTimestamps(candidate, state, parentKey) {
+  if (state.relationHistoryComplete?.[parentKey] === false) return { addedAt: null, removedAt: null }
+  const events = state.relationEvents?.[parentKey] ?? {}
+  const event = events[candidate.key] ?? null
+  const added = candidate.relationAddedAt ?? candidate.addedAt ?? candidate.relation?.addedAt
+    ?? candidate.relationship?.addedAt ?? event?.addedAt ?? null
+  const removed = candidate.relationRemovedAt ?? candidate.removedAt ?? candidate.relation?.removedAt
+    ?? candidate.relationship?.removedAt ?? event?.removedAt ?? null
+  return { addedAt: Number.isFinite(Date.parse(added)) ? added : null,
+    removedAt: Number.isFinite(Date.parse(removed)) ? removed : null }
+}
+
+function collectRelationEvents(state, parentKey, issue) {
+  if (!state.relationHistoryComplete) state.relationHistoryComplete = {}
+  if (issue?.relationHistoryComplete === false || issue?.relationHistoryTruncated === true) {
+    state.relationHistoryComplete[parentKey] = false
+  } else if (state.relationHistoryComplete[parentKey] === undefined) {
+    state.relationHistoryComplete[parentKey] = true
+  }
+  if (!Array.isArray(issue?.relationEvents)) return
+  if (!state.relationEvents) state.relationEvents = {}
+  const events = state.relationEvents[parentKey] ??= {}
+  for (const raw of issue.relationEvents) {
+    if (!raw || typeof raw !== 'object') continue
+    const eventRef = raw.subIssue ?? raw.issue ?? raw
+    let key = raw.key ?? raw.issueKey ?? null
+    if (!key && eventRef?.url) { try { key = parseIssueReference(eventRef.url).key } catch { /* ignored */ } }
+    if (!key && eventRef?.repoKey && eventRef?.number) key = eventRef.repoKey + '#' + eventRef.number
+    const at = raw.createdAt ?? raw.at ?? raw.occurredAt ?? raw.timestamp ?? null
+    if (!key || !Number.isFinite(Date.parse(at))) continue
+    const type = String(raw.type ?? raw.__typename ?? raw.event ?? '').toLowerCase()
+    if (/removed/.test(type)) {
+      const previous = Date.parse(events[key]?.removedAt ?? '')
+      if (!Number.isFinite(previous) || Date.parse(at) > previous) events[key] = { ...(events[key] ?? {}), removedAt: at }
+    } else if (/added/.test(type)) {
+      const previous = Date.parse(events[key]?.addedAt ?? '')
+      if (!Number.isFinite(previous) || Date.parse(at) > previous) events[key] = { ...(events[key] ?? {}), addedAt: at }
+    }
+  }
+}
+
+function addExpansionCandidate(state, candidate, parentKey, relation, discovery = {}) {
+  if (!candidate) return
+  const key = candidate.key ?? 'unresolved#' + (candidate.number ?? 'unknown')
+  if (key === state.rootKey) return
+  const previous = state.seen[key]
+  const priority = RELATION_PRIORITY[relation] ?? 9
+  if (previous !== undefined) {
+    const oldPriority = RELATION_PRIORITY[previous] ?? 9
+    if (priority < oldPriority) {
+      const queued = state.pending.find(entry => entry.key === key)
+      if (queued) { queued.relation = relation; state.seen[key] = relation }
+    }
+    return
+  }
+  state.seen[key] = relation
+  state.pending.push({ key, candidate: { ...candidate, key }, parentKey, relation, discovery })
+}
+
+function collectDirectChildren(state, parentKey, issue, { snapshotAuthorized = false } = {}) {
+  collectRelationEvents(state, parentKey, issue)
+  const discovery = { snapshotAuthorized }
+  for (const sub of issue?.subIssues ?? []) addExpansionCandidate(state, sub, parentKey, 'native', discovery)
+  for (const child of issue?.related?.explicit ?? []) addExpansionCandidate(state, child, parentKey, child.relation ?? 'child-keyword', discovery)
+}
+
+function enqueueExpansionParent(state, ref, issue, parentKey, relation, { root = false, pageReaderAvailable = true } = {}) {
+  noteIgnoredReferences(state, issue, parentKey ?? ref.key, new Set())
+  const baselineAt = state.authorizationBaselineAt ? Date.parse(state.authorizationBaselineAt) : NaN
+  const snapshotAuthorized = root || issue?.updatedAt === undefined
+    || (Number.isFinite(baselineAt) && Number.isFinite(Date.parse(issue.updatedAt)) && Date.parse(issue.updatedAt) <= baselineAt)
+  collectDirectChildren(state, ref.key, issue, { snapshotAuthorized })
+  const truncated = issue?.subIssuesTruncated === true
+    || (issue?.subIssuesTotal ?? issue?.subIssues?.length ?? 0) > (issue?.subIssues?.length ?? 0)
+  if (!truncated) return
+  // The first page already yielded its candidates above. A paged read starts at the
+  // beginning because cursor scope is not available on the plain issue view.
+  state.listings.push({
+    key: ref.key, ref, parentKey, relation, root, mode: 'paged', started: false, done: false,
+    cursor: null, pages: 0, collected: 0, total: issue?.subIssuesTotal ?? null,
+    baselineTotal: issue?.subIssuesTotal ?? issue?.subIssues?.length ?? null,
+    baselineVersion: typeof issue?.updatedAt === 'string' && issue.updatedAt ? issue.updatedAt : null,
+    ...(pageReaderAvailable ? {} : { error: '当前读取器未提供原生子单分页接口，待续取' }),
+  })
+}
+
+/**
+ * Advance a serializable expansion checkpoint by at most one verification batch.
+ * Pages and verified issues are committed by the caller after every batch; the
+ * cursor, pending retries and authorization baseline therefore survive a restart.
+ * A transient failure only defers its own branch. No hard item cap exists here.
+ */
+async function advanceExpansionBatch(state, {
+  space, rootRef, rootIssue, batchSize, pageSize, retries = 0, readIssue,
+  readSubIssuesPage, env, ghPath, exec, cache, nowIso, intakeStore, deliveryReuse,
+}) {
+  let attempts = 0
+  let paused = false
+  const authBaseline = state.authorizationBaselineAt ? Date.parse(state.authorizationBaselineAt) : null
+  while (attempts < batchSize) {
+    while (state.listings[0]?.done) state.listings.shift()
+    const listing = state.listings[0]
+    if (listing && listing.mode === 'paged' && !listing.started) {
+      if (listing.error || !readSubIssuesPage) {
+        listing.blocked = true
+      } else {
+      const repo = repoForKey(space, listing.key)
+      let page
+      try {
+        page = await readSubIssuesPage({
+          exec, repoPath: repo?.workspacePath ?? null, originUrl: repo?.remote?.url ?? null,
+          ref: listing.ref, after: listing.cursor, first: pageSize, env, ghPath,
+        })
+        if (!page || !Array.isArray(page.items) || !Number.isSafeInteger(page.totalCount) || page.totalCount < 0) {
+          throw Object.assign(new Error('分页返回缺少条目或总数'), { githubState: 'unknown' })
+        }
+      } catch (error) {
+        listing.error = error?.message ?? String(error)
+        listing.failureKind = expansionFailureKind(error)
+        listing.blocked = true
+        continue
+      }
+      listing.started = true
+      listing.pages += 1
+      const nextCursor = page.pageInfo?.endCursor ?? null
+      if (page.pageInfo?.hasNextPage === true && (!nextCursor || nextCursor === listing.cursor)) {
+        listing.error = '分页游标未前进，停止读取以免重复'
+        listing.failureKind = 'pending'
+        listing.blocked = true
+        break
+      }
+      listing.cursor = nextCursor
+      listing.total = page.totalCount
+      listing.collected += page.items.length
+      const observedVersion = page.updatedAt ?? page.parentUpdatedAt ?? page.parent?.updatedAt ?? page.issue?.updatedAt ?? page.version?.updatedAt
+        ?? (typeof page.version === 'string' ? page.version : null) ?? page.snapshotVersion ?? null
+      const listingConsistent = typeof listing.baselineVersion === 'string' && typeof observedVersion === 'string'
+        && listing.baselineVersion === observedVersion
+        && Number.isSafeInteger(listing.baselineTotal) && page.totalCount === listing.baselineTotal
+      for (const candidate of page.items) {
+        addExpansionCandidate(state, candidate, listing.key, 'native', {
+          listingConsistent, baselineVersion: listing.baselineVersion, observedVersion,
+          baselineTotal: listing.baselineTotal, observedTotal: page.totalCount,
+        })
+      }
+      if (Array.isArray(page.relationEvents)) collectRelationEvents(state, listing.key, page)
+      if (page.pageInfo?.hasNextPage === true) {
+        listing.started = false
+      } else if (listing.collected < page.totalCount) {
+        listing.error = '分页只返回 ' + listing.collected + '/' + page.totalCount + '，剩余范围待续取'
+        listing.failureKind = 'pending'
+        listing.blocked = true
+      } else {
+        listing.done = true
+      }
+      }
+    }
+    if (state.pending.length === 0) {
+      while (state.listings[0]?.done) state.listings.shift()
+      const nextListing = state.listings.find(item => !item.done && !item.blocked)
+      if (nextListing) {
+        if (state.listings[0] !== nextListing) {
+          state.listings = [...state.listings.filter(item => item !== nextListing), nextListing]
+        }
+        continue
+      }
+      break
+    }
+    const entry = state.pending.shift()
+    if (state.nodes[entry.key] || state.external.some(item => item.key === entry.key) || state.gaps.some(item => item.key === entry.key)) continue
+    attempts += 1
+    const candidate = entry.candidate
+    if (!candidate.repoKey || !candidate.number) {
+      state.gaps.push(gapForPending(entry.key, 'unreadable', 'GitHub 节点缺少完整仓库身份，归属不明，需核实', {
+        parentKey: entry.parentKey, relation: entry.relation, repoKey: candidate.repoKey ?? null,
+        owner: candidate.owner ?? null, repo: candidate.repo ?? null, number: candidate.number ?? null,
+      }))
+      continue
+    }
+    const repo = repoForKey(space, candidate.repoKey)
+    if (!repo) {
+      state.gaps.push(gapForPending(entry.key, 'unreadable', '目标仓库未绑定到当前空间，无法读取工单、核对负责人与账号', {
+        parentKey: entry.parentKey, relation: entry.relation, repoKey: candidate.repoKey,
+        owner: candidate.owner, repo: candidate.repo, number: candidate.number, title: candidate.title ?? null,
+      }))
+      continue
+    }
+    let childIssue
+    try {
+      childIssue = await readIssue({ exec, repoPath: repo.workspacePath, originUrl: repo.remote?.url ?? null, ref: candidate, env, ghPath })
+      if (!childIssue) throw new Error('只读查询未返回工单数据')
+    } catch (error) {
+      const kind = expansionFailureKind(error)
+      const detail = '只读读取工单失败：' + (error?.message ?? error)
+      if (kind === 'pending') {
+        const deferred = { ...entry, attempts: (entry.attempts ?? 0) + 1,
+          failure: { kind, detail: detail + '，待重连或续取后展开' } }
+        if (deferred.attempts <= retries) state.pending.push(deferred)
+        else state.deferred.push(deferred)
+      } else {
+        state.gaps.push(gapForPending(entry.key, kind, detail, {
+          parentKey: entry.parentKey, relation: entry.relation, repoKey: candidate.repoKey,
+          owner: candidate.owner, repo: candidate.repo, number: candidate.number,
+          title: candidate.title ?? null, state: candidate.state ?? null,
+        }))
+      }
+      continue
+    }
+    const relation = relationTimestamps(entry.candidate, state, entry.parentKey)
+    let authorization = null
+    if (relation.addedAt) {
+      if (Number.isFinite(authBaseline) && (!relation.removedAt || Date.parse(relation.removedAt) < Date.parse(relation.addedAt))) {
+        if (Date.parse(relation.addedAt) <= authBaseline) {
+          authorization = { source: 'trusted-relation-added-at', baselineAt: state.authorizationBaselineAt,
+            createdAt: childIssue.createdAt ?? null, relationAddedAt: relation.addedAt }
+        }
+      }
+    } else if (entry.discovery?.snapshotAuthorized === true) {
+      authorization = { source: 'original-snapshot-observed-at-baseline', baselineAt: state.authorizationBaselineAt,
+        createdAt: childIssue.createdAt ?? null }
+    } else if (entry.discovery?.listingConsistent === true) {
+      authorization = { source: 'original-listing-version-consistent-with-baseline', baselineAt: state.authorizationBaselineAt,
+        createdAt: childIssue.createdAt ?? null, baselineVersion: entry.discovery.baselineVersion }
+    }
+    if (relation.addedAt && Number.isFinite(authBaseline) && Date.parse(relation.addedAt) > authBaseline) {
+      state.external.push({
+        key: entry.key, ref: candidate, parentKey: entry.parentKey, relation: entry.relation,
+        title: childIssue.title ?? candidate.title ?? null, state: childIssue.state ?? candidate.state ?? null,
+        createdAt: childIssue.createdAt ?? null, relationAddedAt: relation.addedAt,
+        authorizationSource: 'trusted-relation-added-after-baseline',
+        authorized: false, reason: '关系建立时间晚于交办基线，属于外部追加，不继承本次授权，未纳入执行范围',
+      })
+      continue
+    }
+    if (!authorization) {
+      state.uncertain.push({ ...entry, gap: gapForPending(entry.key, 'pending',
+        '关系建立/变更时间或原始清单版本证据缺失/冲突，无法确认该迟读项属于原授权范围；仅该项待核实', {
+          parentKey: entry.parentKey, relation: entry.relation, repoKey: candidate.repoKey,
+          owner: candidate.owner, repo: candidate.repo, number: candidate.number,
+          title: childIssue.title ?? candidate.title ?? null, state: childIssue.state ?? candidate.state ?? null,
+          authorizationSource: 'unknown-evidence', authorized: null,
+          observedRelationAddedAt: relation.addedAt, observedRelationRemovedAt: relation.removedAt,
+        }) })
+      continue
+    }
+    const normalized = {
+      key: entry.key, repoKey: candidate.repoKey, owner: candidate.owner, repo: candidate.repo,
+      number: candidate.number, title: childIssue.title, state: childIssue.state,
+      url: childIssue.url ?? candidate.url, createdAt: childIssue.createdAt ?? null,
+    }
+    if (childIssue.state === 'CLOSED') {
+      state.nodes[entry.key] = {
+        candidate, issue: childIssue, parentKey: entry.parentKey, relation: entry.relation,
+        item: { ...normalized, parentKey: entry.parentKey, relation: entry.relation, role: 'evidence', included: false,
+          ...closedEvidence({ intakeStore, deliveryReuse, candidate, rootIssue, childIssue, normalized, repo }), authorization },
+      }
+      continue
+    }
+    const item = await planItemFromIssue({
+      targetRef: candidate, issue: childIssue, repo, space, readIssue, env, ghPath, exec, cache,
+    })
+    const summary = hasSubordinateReferences(childIssue)
+    Object.assign(item, {
+      ...normalized, parentKey: entry.parentKey, relation: entry.relation, role: summary ? 'summary' : 'child',
+      summary, included: true, authorization,
+      ...(item.ownerIdentity ? {} : { ownerIdentity: ownerIdentity(repo) }),
+    })
+    state.nodes[entry.key] = { candidate, issue: childIssue, parentKey: entry.parentKey, relation: entry.relation, item }
+    noteIgnoredReferences(state, childIssue, entry.key, new Set())
+    if (summary) enqueueExpansionParent(state, candidate, childIssue, entry.parentKey, entry.relation, {
+      pageReaderAvailable: Boolean(readSubIssuesPage),
+    })
+  }
+  state.batches += 1
+  if (!paused && state.pending.length === 0) {
+    paused = state.deferred.length > 0 || state.listings.some(item => !item.done)
+    state.exhausted = !paused
+  } else state.exhausted = false
+  return { paused, exhausted: state.exhausted }
+}
+
+function expansionSnapshot(state, { rootRef, rootIssue, rootRepo, space }) {
+  const items = Object.values(state.nodes).map(node => ({ ...node.item }))
+  const nodes = [...Object.values(state.nodes)]
+  for (const entry of state.pending) {
+    const detail = entry.failure?.detail ?? '分批展开中，尚未读取，待续取'
+    items.push(gapForPending(entry.key, 'pending', detail, {
+      parentKey: entry.parentKey, relation: entry.relation,
+      repoKey: entry.candidate.repoKey ?? null, owner: entry.candidate.owner ?? null,
+      repo: entry.candidate.repo ?? null, number: entry.candidate.number ?? null,
+      title: entry.candidate.title ?? null, state: entry.candidate.state ?? null,
+    }))
+  }
+  for (const entry of state.deferred) {
+    const kind = entry.failure?.kind === 'authorization-unknown' ? 'pending' : (entry.failure?.kind ?? 'pending')
+    const detail = entry.failure?.detail ?? '只读读取暂时失败，待续取'
+    items.push(gapForPending(entry.key, kind, detail, {
+      parentKey: entry.parentKey, relation: entry.relation,
+      repoKey: entry.candidate.repoKey ?? null, owner: entry.candidate.owner ?? null,
+      repo: entry.candidate.repo ?? null, number: entry.candidate.number ?? null,
+      title: entry.candidate.title ?? null, state: entry.candidate.state ?? null,
+      authorizationSource: kind === 'pending' ? 'unknown' : undefined,
+    }))
+  }
+  for (const entry of state.uncertain ?? []) items.push({ ...entry.gap })
+  for (const listing of state.listings) {
+    if (listing.done) continue
+    const detail = listing.error
+      ? '原生子单列表不完整：' + listing.error
+      : '原生子单列表分页尚未取完（已读取 ' + listing.collected + ' 项），待续取'
+    items.push(gapForPending('truncated:' + listing.key + ':subIssues', 'pending', detail, {
+      repoKey: listing.ref.repoKey, owner: listing.ref.owner, repo: listing.ref.repo, number: null,
+      parentKey: listing.key, relation: 'native',
+      ...(listing.error ? { failureKind: listing.failureKind ?? 'pending' } : {}),
+    }))
+  }
+  for (const [parentKey, complete] of Object.entries(state.relationHistoryComplete ?? {})) {
+    if (complete !== false) continue
+    items.push(gapForPending('truncated:' + parentKey + ':relationHistory', 'pending',
+      '原生子单关系变更历史尚未取完，无法证明最新 additions/removals；相关迟读项仅待核实，不宣称范围完整', {
+        parentKey, relation: 'native', authorizationSource: 'unknown-evidence', authorized: null,
+      }))
+  }
+  for (const gap of state.gaps) items.push({ ...gap })
+  const issuesByKey = new Map([[rootRef.key, rootIssue]])
+  for (const node of nodes) issuesByKey.set(node.candidate.key, node.issue)
+  const ignored = []
+  const seenIgnored = new Set()
+  for (const entry of state.ignored) {
+    if (state.nodes[entry.key] || state.seen[entry.key] || seenIgnored.has(entry.key)) continue
+    seenIgnored.add(entry.key)
+    ignored.push(entry)
+  }
+  const incomplete = !state.exhausted || state.listings.some(item => !item.done)
+    || items.some(item => item.role === 'gap' && item.gapKind === 'pending')
+  return {
+    items, ignored, issuesByKey, incomplete,
+    external: state.external.map(item => ({ ...item })),
+  }
+}
+
+/** Breadth-first expansion of explicitly related sub-issues, bounded by read count only. Depth never grants or removes execution eligibility. */
 async function expandIssueTree({ space, rootRef, rootIssue, readIssue, env, ghPath, exec, cache, intakeStore = null, deliveryReuse = null }) {
   const items = []
   const ignored = []
   const issuesByKey = new Map([[rootRef.key, rootIssue]])
   const seen = new Set([rootRef.key])
-  const queue = [{ ref: rootRef, issue: rootIssue, depth: 0 }]
-  let truncated = false
+  const queue = [{ ref: rootRef, issue: rootIssue }]
+  let incomplete = false
+  let discovered = 0
+  let capped = false
   while (queue.length > 0) {
-    const { ref, issue, depth } = queue.shift()
+    const { ref, issue } = queue.shift()
     const candidates = new Map()
     const add = (candidate, relation) => {
       if (!candidate) return
@@ -494,24 +912,56 @@ async function expandIssueTree({ space, rootRef, rootIssue, readIssue, env, ghPa
       ignored.push({ parentKey: ref.key, key: plain.key, repoKey: plain.repoKey, number: plain.number })
     }
     if (issue.subIssuesTruncated || (issue.subIssuesTotal ?? 0) > (issue.subIssues?.length ?? 0)) {
+      incomplete = true
       items.push({
         key: 'truncated:' + ref.key + ':subIssues', repoKey: ref.repoKey, owner: ref.owner, repo: ref.repo, number: null,
         parentKey: ref.key,
         relation: 'native', title: null, state: null, ownerIdentity: ownerIdentity(repoForKey(space, ref.repoKey)),
-        readiness: null, missing: ['原生子单列表不完整（只返回 ' + (issue.subIssues?.length ?? 0) + '/' + (issue.subIssuesTotal ?? '?') + '），其余不可见，需核实'],
-        reason: '关联列表截断', role: 'gap', included: false,
+        readiness: null, role: 'gap', included: false, gapKind: 'pending',
+        missing: [gapMissing('pending', '原生子单列表不完整（只返回 ' + (issue.subIssues?.length ?? 0) + '/' + (issue.subIssuesTotal ?? '?') + '），其余子单待展开，需续取核实')],
+        reason: gapReason('pending', '原生子单列表未返回完整'),
       })
     }
-    for (const candidate of candidates.values()) {
+    const candidateList = [...candidates.values()]
+    for (let index = 0; index < candidateList.length; index++) {
+      const candidate = candidateList[index]
+      if (discovered >= MAX_EXPANDED_ISSUES) {
+        capped = true
+        incomplete = true
+        for (const rest of candidateList.slice(index)) {
+          items.push({
+            key: rest.key, repoKey: rest.repoKey ?? null, owner: rest.owner ?? null, repo: rest.repo ?? null, number: rest.number ?? null,
+            parentKey: ref.key, relation: rest.relation, title: rest.title ?? null, state: rest.state ?? null,
+            ownerIdentity: ownerIdentity(repoForKey(space, rest.repoKey)), readiness: null,
+            role: 'gap', included: false, gapKind: 'pending',
+            reason: gapReason('pending', '达到单次展开上限'),
+            missing: [gapMissing('pending', '达到单次展开上限，该子单尚未读取，待续取展开')],
+          })
+        }
+        for (const pending of queue) {
+          if (!hasSubordinateReferences(pending.issue)) continue
+          items.push({
+            key: 'pending:' + pending.ref.key + ':subIssues', repoKey: pending.ref.repoKey, owner: pending.ref.owner, repo: pending.ref.repo, number: null,
+            parentKey: pending.ref.key, relation: 'native', title: null, state: null,
+            ownerIdentity: ownerIdentity(repoForKey(space, pending.ref.repoKey)), readiness: null,
+            role: 'gap', included: false, gapKind: 'pending',
+            reason: gapReason('pending', '达到单次展开上限'),
+            missing: [gapMissing('pending', '达到单次展开上限，该父单的下级尚未展开，待续取展开')],
+          })
+        }
+        queue.length = 0
+        break
+      }
       seen.add(candidate.key)
-      if (items.length >= MAX_EXPANDED_ISSUES) { truncated = true; break }
+      discovered += 1
       if (!candidate.repoKey) {
         items.push({
           key: candidate.key, repoKey: null, owner: null, repo: null, number: candidate.number ?? null,
           parentKey: ref.key,
           relation: candidate.relation, title: candidate.title ?? null, state: candidate.state ?? null,
-          ownerIdentity: null, readiness: null, missing: [candidate.missing ?? 'GitHub 节点缺少完整仓库身份'],
-          reason: '归属不明，需核实', role: 'gap', included: false,
+          ownerIdentity: null, readiness: null, role: 'gap', included: false, gapKind: 'unreadable',
+          missing: [gapMissing('unreadable', (candidate.missing ?? 'GitHub 节点缺少完整仓库身份') + '，需核实')],
+          reason: gapReason('unreadable', '归属不明，需核实'),
         })
         continue
       }
@@ -533,7 +983,11 @@ async function expandIssueTree({ space, rootRef, rootIssue, readIssue, env, ghPa
         reason: null,
       }
       if (!repo) {
-        items.push({ ...base, role: 'gap', included: false, missing: ['目标仓未绑定到当前空间，无法核对负责人、账号与工单正文'], reason: '仓库未绑定，需核实归属' })
+        items.push({
+          ...base, role: 'gap', included: false, gapKind: 'unreadable',
+          missing: [gapMissing('unreadable', '目标仓库未绑定到当前空间，无法读取工单、核对负责人与账号')],
+          reason: gapReason('unreadable', '仓库未绑定，需核实归属'),
+        })
         continue
       }
       let childIssue
@@ -543,34 +997,20 @@ async function expandIssueTree({ space, rootRef, rootIssue, readIssue, env, ghPa
           ref: candidate, env, ghPath,
         })
       } catch (error) {
-        items.push({ ...base, role: 'gap', included: false, missing: [`只读读取工单失败：${error?.message ?? error}`], reason: '读取失败，需核实' })
+        const kind = expansionFailureKind(error)
+        const detail = `只读读取工单失败：${error?.message ?? error}`
+        items.push({
+          ...base, role: 'gap', included: false, gapKind: kind,
+          missing: [gapMissing(kind, kind === 'pending' ? detail + '，待重连或续取后展开' : detail)],
+          reason: gapReason(kind, kind === 'pending' ? '读取暂时失败' : '读取失败，需核实'),
+        })
         continue
       }
       issuesByKey.set(candidate.key, childIssue)
       cache?.set(candidate.key, childIssue)
       const normalized = { ...base, title: childIssue.title, state: childIssue.state, url: childIssue.url }
       if (childIssue.state === 'CLOSED') {
-        const record = intakeStore?.getTakeover?.({ repoKey: candidate.repoKey, number: candidate.number }) ?? null
-        const requirements = (rootIssue.artifactRequirements ?? []).filter(r => r?.dependencyKey === candidate.key)
-        const conditions = (rootIssue.dependencyConditions ?? []).filter(c => c?.dependencyKey === candidate.key)
-        const newScope = extractNewScope(rootIssue.body)
-        const reuseInput = {
-          issue: { ...childIssue, key: candidate.key, repoKey: candidate.repoKey },
-          item: { ...normalized }, record, requirements, conditions, newScope,
-          repoPath: repo.workspacePath ?? null,
-        }
-        const reuse = typeof deliveryReuse?.inspectItem === 'function'
-          ? deliveryReuse.inspectItem(reuseInput)
-          : assessDeliveryReuse({
-              ...reuseInput,
-              integrationSettleStore: deliveryReuse?.integrationSettleStore ?? null,
-              integrationMergeStore: deliveryReuse?.integrationMergeStore ?? null,
-              finalMergeStore: deliveryReuse?.finalMergeStore ?? null,
-            })
-        const reason = reuse.reusable
-          ? '已核对交付版本、证据与需求一致，直接复用，不重开旧单'
-          : '已关闭但交付证据或版本存在缺口，不假定已满足、不重开旧单、不派发'
-        items.push({ ...normalized, role: 'evidence', included: false, reason, missing: [...reuse.gaps], reuse })
+        items.push({ ...normalized, role: 'evidence', included: false, ...closedEvidence({ intakeStore, deliveryReuse, candidate, rootIssue, childIssue, normalized, repo }) })
         continue
       }
       const summary = hasSubordinateReferences(childIssue)
@@ -585,15 +1025,12 @@ async function expandIssueTree({ space, rootRef, rootIssue, readIssue, env, ghPa
         dependencyDetails: deps.details, dependencyBlockers: deps.blockers,
         artifactRequirements: childIssue.artifactRequirements ?? [], dependencyConditions: childIssue.dependencyConditions ?? [], baseBlockers,
       }
-      if (depth + 1 < MAX_EXPANSION_DEPTH) {
-        queue.push({ ref: candidate, issue: childIssue, depth: depth + 1 })
-      } else if ((childIssue.subIssues ?? []).length > 0 || (childIssue.related?.explicit ?? []).length > 0) {
-        item.missing.push('达到展开深度上限，后续子单未展开')
-      }
+      queue.push({ ref: candidate, issue: childIssue })
       items.push(item)
     }
+    if (capped) break
   }
-  return { items, ignored, issuesByKey, truncated }
+  return { items, ignored, issuesByKey, incomplete: incomplete || items.some(item => item.role === 'gap') }
 }
 
 function executableScopeOf(item) {
@@ -680,7 +1117,8 @@ function buildPlan({ rootRef, rootIssue, rootRepo, expansion, scope, rootDepende
     items,
     ignored: ignored.slice(0, MAX_IGNORED_REFERENCES),
     ignoredTotal: ignored.length,
-    truncated: expansion.truncated,
+    truncated: expansion.incomplete === true,
+    ...(expansion.external?.length ? { external: expansion.external.map(item => ({ ...item })) } : {}),
   }
 }
 
@@ -1206,7 +1644,13 @@ export async function executeTakeover({
   env = process.env,
   ghPath = 'gh',
   exec = execFileAsync,
+  canExpand = () => true,
   deliveryReuse = null,
+  readSubIssuesPage = null,
+  expansionBatchSize = DEFAULT_EXPANSION_BATCH,
+  expansionPageSize = DEFAULT_EXPANSION_PAGE,
+  expansionRetries = 0,
+  now = new Date(),
 }) {
   const ref = parseIssueReference(reference)
   const turnEvidence = await readCurrentTurnUserEvidence(agent)
@@ -1305,37 +1749,142 @@ export async function executeTakeover({
   }
   const dependencyCache = new Map()
   const rootDependency = await evaluateIssueDependencies({ space, issue, readIssue, env, ghPath, exec, cache: dependencyCache })
-  const expansion = scope.mode === 'parent-only'
-    ? { items: [], ignored: [], issuesByKey: new Map(), truncated: false }
-    : await expandIssueTree({ space, rootRef: ref, rootIssue: issue, readIssue, env, ghPath, exec, cache: dependencyCache, intakeStore, deliveryReuse })
-  const plan = buildPlan({ rootRef: ref, rootIssue: issue, rootRepo, expansion, scope, rootDependency, previousQueue })
+  const startSource = { userSeq: turnEvidence.userSeq, turnSeq: turnEvidence.turnSeq, turn: turnEvidence.turn }
+  function assertBinding() {
+    const stillBound = findCallerRepos({ listSpaces, workspaceRegistry, agent }).some(entry =>
+      entry.space.id === space.id && entry.repo.workspaceId === rootRepo.workspaceId && repoMatchesReference(entry.repo, ref),
+    )
+    if (!stillBound) throw new IssueIntakeError('WORKSPACE_MISMATCH', '核对期间原工作区绑定已失效，请重新确认。')
+    const existing = intakeStore.getTakeover(ref)
+    const businessRepo = isBusinessRepo(space, rootRepo)
+    const parent = issue?.parent ?? null
+    const preservesExistingOwnership = hasNonStandaloneOwnership(existing)
+    if (businessRepo && parent && !preservesExistingOwnership) {
+      const parentLabel = typeof parent === 'string' ? parent : (parent?.key ?? parent?.url ?? (parent?.owner && parent?.repo && parent?.number ? `${parent.owner}/${parent.repo}#${parent.number}` : '身份不完整'))
+      throw new IssueIntakeError('STANDALONE_PARENT_REQUIRES_MANAGER', `业务仓工单 ${ref.key} 带父单（${parentLabel}）；子单须沿用主单归属，未接管父单或协调仓父单须由空间主管核实归属，不能按业务仓独立单接管或移交负责人。本次未接管、未写入任何记录。`)
+    }
+    if (incremental && !canExpand(space.id)) throw new IssueIntakeError('EXPANSION_PAUSED', '当前暂停，保留已核实的批次。')
+    return existing
+  }
+  const nowIso = now instanceof Date ? now.toISOString() : new Date(now).toISOString()
+  const batchSize = Number.isSafeInteger(expansionBatchSize) && expansionBatchSize > 0 ? expansionBatchSize : DEFAULT_EXPANSION_BATCH
+  const pageSize = Math.max(1, Math.min(100, Number.isSafeInteger(expansionPageSize) ? expansionPageSize : DEFAULT_EXPANSION_PAGE))
+  const retries = Number.isSafeInteger(expansionRetries) && expansionRetries >= 0 ? expansionRetries : 0
+  const pageReader = readSubIssuesPage ?? (readIssue === readGitHubIssue ? readGitHubSubIssuesPage : null)
+  const incremental = scope.mode !== 'parent-only' && hasSubordinateReferences(issue)
+  const scopeKey = JSON.stringify({ mode: scope.mode, selected: scope.references?.map(item => item.key) ?? [], excluded: scope.excluded?.map(item => item.key) ?? [] })
+  const existingRoot = intakeStore.getTakeover(ref)
+  const saved = existingRoot?.plan?.expansionCheckpoint
+  const sameScope = saved?.version === 1 && saved.rootKey === ref.key && saved.scopeKey === scopeKey
+    && saved.spaceId === space.id
+  let expansion
+  let plan
+  let checkpoint = null
+  let committedTakeover = null
+  if (incremental) {
+    checkpoint = sameScope && !saved.exhausted ? structuredClone(saved) : {
+      version: 1, rootKey: ref.key, spaceId: space.id, scopeKey,
+      // undefined is a legacy test reader that never exposed createdAt; an
+      // explicit missing/invalid value is an unconfirmed identity, not legacy.
+      authorizationBaselineAt: nowIso,
+      startedAt: nowIso, batchSize, batches: 0, exhausted: false,
+      seen: { [ref.key]: 'root' }, nodes: {}, pending: [], deferred: [], listings: [],
+      gaps: [], ignored: [], external: [], uncertain: [], relationEvents: {}, relationHistoryComplete: {}, runId: randomUUID(), phase: 'running',
+      rootIssue: structuredClone(issue), scope: structuredClone(scope), startRequested: instruction.startRequested === true,
+    }
+    if (instruction.startRequested || !checkpoint.startRequested) {
+      Object.assign(checkpoint, { startRequested: instruction.startRequested === true, startSource, sessionId, model })
+    }
+    // A restart gives every deferred branch a fresh attempt budget, without ever
+    // re-reading an already verified node or forgetting a saved page cursor.
+    checkpoint.pending.push(...checkpoint.deferred.map(entry => ({ ...entry, attempts: 0 })))
+    checkpoint.deferred = []
+    for (const listing of checkpoint.listings) {
+      if (listing.done) continue
+      delete listing.error
+      delete listing.failureKind
+      listing.started = false
+    }
+    checkpoint.batchSize = batchSize
+    if (!pageReader) {
+      enqueueExpansionParent(checkpoint, ref, issue, null, 'root', { root: true, pageReaderAvailable: false })
+    } else {
+      enqueueExpansionParent(checkpoint, ref, issue, null, 'root', { root: true })
+    }
+    let loopGuard = 0
+    let expectedCheckpoint = saved
+    while (true) {
+      const step = await advanceExpansionBatch(checkpoint, {
+        space, rootRef: ref, rootIssue: issue, batchSize, pageSize, retries, readIssue,
+        readSubIssuesPage: pageReader, env, ghPath, exec, cache: dependencyCache, intakeStore, deliveryReuse, nowIso,
+      })
+      expansion = expansionSnapshot(checkpoint, { rootRef: ref, rootIssue: issue, rootRepo, space })
+      plan = buildPlan({ rootRef: ref, rootIssue: issue, rootRepo, expansion, scope, rootDependency, previousQueue, now: nowIso })
+      plan.expansionAudit = {
+        version: 1, startedAt: checkpoint.startedAt, authorizationBaselineAt: checkpoint.authorizationBaselineAt,
+        batchSize: checkpoint.batchSize, batches: checkpoint.batches,
+        discovered: Object.keys(checkpoint.seen).length,
+        verified: Object.keys(checkpoint.nodes).length,
+        pending: checkpoint.pending.length + checkpoint.deferred.length + (checkpoint.uncertain?.length ?? 0)
+          + checkpoint.listings.filter(item => !item.done).length + checkpoint.gaps.length,
+        external: checkpoint.external.map(item => ({ key: item.key, createdAt: item.createdAt, authorizationSource: item.authorizationSource, authorized: false })),
+      }
+      if (plan.items?.[0]?.role === 'root') {
+        plan.items[0].authorization = {
+          source: 'direct-takeover-user-turn', baselineAt: checkpoint.authorizationBaselineAt ?? nowIso,
+          createdAt: issue.createdAt ?? null,
+        }
+      }
+      checkpoint.phase = step.exhausted || step.paused ? 'paused' : 'running'
+      if (!plan.truncated) delete plan.expansionCheckpoint
+      else plan.expansionCheckpoint = structuredClone(checkpoint)
+      const included = plan.items.filter(item => item.included).map(item => ({
+        item,
+        ref: { host: 'github.com', owner: item.owner, repo: item.repo, number: item.number,
+          repoKey: item.repoKey, key: item.key, url: item.url },
+        issue: item.role === 'root' ? issue : expansion.issuesByKey.get(item.key),
+      }))
+      // A scope adjustment may have cleared this checkpoint while a read awaited
+      // the network. Its newer plan wins; the older expansion never recreates it.
+      const liveBefore = intakeStore.getTakeover(ref)
+      if (!sameExpansion(liveBefore?.plan?.expansionCheckpoint, expectedCheckpoint)) {
+        throw new IssueIntakeError('EXPANSION_SUPERSEDED', '读取期间计划范围或批次已变更，保留最新计划。')
+      }
+      assertBinding()
+      attachReuse(plan, issue)
+      const committed = intakeStore.takeOverPlan({
+        space, rootRef: ref, rootIssue: issue, plan, included, sessionId: checkpoint.sessionId, model: checkpoint.model,
+        startSource: checkpoint.startSource, startRequested: checkpoint.startRequested, claimMainSession,
+      })
+      committedTakeover = committed
+      expectedCheckpoint = committed.plan.expansionCheckpoint
+      if (step.exhausted || step.paused) break
+      loopGuard += 1
+      if (loopGuard > 100000) throw new IssueIntakeError('EXPANSION_NO_PROGRESS', '分批展开未取得进展，已保留最后检查点。')
+    }
+    // The last committed plan is authoritative (including its checkpoint and queue).
+    plan = committedTakeover.plan
+    expansion = { items: plan.items, issuesByKey: expansion.issuesByKey, ignored: plan.ignored ?? [] }
+  } else {
+    expansion = scope.mode === 'parent-only'
+      ? { items: [], ignored: [], issuesByKey: new Map(), incomplete: false }
+      : await expandIssueTree({ space, rootRef: ref, rootIssue: issue, readIssue, env, ghPath, exec, cache: dependencyCache, intakeStore, deliveryReuse })
+    plan = buildPlan({ rootRef: ref, rootIssue: issue, rootRepo, expansion, scope, rootDependency, previousQueue })
+  }
+  if (plan.items?.[0]?.role === 'root') {
+    plan.items[0].authorization = {
+      source: 'direct-takeover-user-turn', baselineAt: checkpoint?.authorizationBaselineAt ?? nowIso,
+      createdAt: issue.createdAt ?? null,
+    }
+  }
   // Dependency-only work is still one independent business issue. Only an actual
   // batch/plan shape (children, selection, truncation) keeps the legacy plan path.
   const structuralPlan = plan.items.some(item => item.role !== 'root') || plan.ignored.length > 0 || plan.scope.mode !== 'all' || plan.truncated
   const hasDependencies = rootDependency.dependencies.length > 0 || rootDependency.dependenciesMissing.length > 0
-  const closedReuseItems = plan.items.filter(item => item.role !== 'root' && item.reuse)
-  const rootNewScope = extractNewScope(issue.body)
-  const reuseSummary = {
-    reusedKeys: closedReuseItems.filter(item => item.reuse.reusable).map(item => item.key),
-    gapKeys: closedReuseItems.filter(item => !item.reuse.reusable).map(item => item.key),
-    newScope: rootNewScope,
-    newScopeAction: rootNewScope.length > 0 ? 'separate' : 'none',
-  }
-  const rootPlanItem = plan.items.find(item => item.role === 'root')
-  if (rootPlanItem && (closedReuseItems.length > 0 || rootNewScope.length > 0)) rootPlanItem.reuse = reuseSummary
+  const rootPlanItem = attachReuse(plan, issue)
   const hasPlan = structuralPlan || hasDependencies
-  const stillBound = findCallerRepos({ listSpaces, workspaceRegistry, agent }).some(entry =>
-    entry.space.id === space.id && entry.repo.workspaceId === rootRepo.workspaceId && repoMatchesReference(entry.repo, ref),
-  )
-  if (!stillBound) throw new IssueIntakeError('WORKSPACE_MISMATCH', '核对期间原工作区绑定已失效，请重新确认。')
-  const existing = intakeStore.getTakeover(ref)
-  const businessRepo = isBusinessRepo(space, rootRepo)
+  const existing = assertBinding()
   const parent = issue?.parent ?? null
-  const preservesExistingOwnership = hasNonStandaloneOwnership(existing)
-  if (businessRepo && parent && !preservesExistingOwnership) {
-    const parentLabel = typeof parent === 'string' ? parent : (parent?.key ?? parent?.url ?? (parent?.owner && parent?.repo && parent?.number ? `${parent.owner}/${parent.repo}#${parent.number}` : '身份不完整'))
-    throw new IssueIntakeError('STANDALONE_PARENT_REQUIRES_MANAGER', `业务仓工单 ${ref.key} 带父单（${parentLabel}）；子单须沿用主单归属，未接管父单或协调仓父单须由空间主管核实归属，不能按业务仓独立单接管或移交负责人。本次未接管、未写入任何记录。`)
-  }
   const standalone = classifyStandaloneTakeover({ space, repo: rootRepo, sessionId, hasPlan: structuralPlan, hasParent: Boolean(parent), existing })
   const directStandalone = Boolean(standalone) && !structuralPlan
   if (!hasPlan || directStandalone) {
@@ -1374,11 +1923,12 @@ export async function executeTakeover({
     },
     issue: item.role === 'root' ? issue : expansion.issuesByKey.get(item.key),
   }))
-  const result = intakeStore.takeOverPlan({
-    space, rootRef: ref, rootIssue: issue, plan, included, sessionId, model,
-    startRequested: instruction.startRequested, claimMainSession,
-    startSource: { userSeq: turnEvidence.userSeq, turnSeq: turnEvidence.turnSeq, turn: turnEvidence.turn },
-  })
+  const result = incremental
+    ? committedTakeover
+    : intakeStore.takeOverPlan({
+      space, rootRef: ref, rootIssue: issue, plan, included, sessionId, model,
+      startRequested: instruction.startRequested, claimMainSession, startSource,
+    })
   const rootItem = plan.items.find(item => item.role === 'root')
   return {
     ...result,
@@ -1395,6 +1945,93 @@ export async function executeTakeover({
     ...intakeView(result.record, { intakeStore, executionStore }),
     recordsView: result.records.map(record => intakeView(record, { intakeStore, executionStore })),
   }
+}
+
+export async function resumePendingExpansion({
+  intakeStore, listSpaces, rootRecord, readIssue = readGitHubIssue, readSubIssuesPage = null,
+  deliveryReuse = null, canExpand = () => true,
+  env = process.env, ghPath = 'gh', exec = execFileAsync, now = new Date(), expansionRetries = 0,
+}) {
+  const saved = rootRecord?.plan?.expansionCheckpoint
+  if (!saved || saved.version !== 1 || saved.phase === 'settled') return { found: false }
+  const ref = { host: 'github.com', owner: rootRecord.owner, repo: rootRecord.repo, number: rootRecord.number,
+    repoKey: rootRecord.repoKey, key: rootRecord.repoKey + '#' + rootRecord.number, url: rootRecord.url }
+  if (ref.key !== saved.rootKey) return { found: false }
+  const space = (listSpaces() ?? []).find(item => item.id === rootRecord.spaceId)
+  if (!space || spaceLifecycleOf(space) !== 'active') return { found: false, skipped: 'space-lifecycle' }
+  const rootRepo = repoForKey(space, ref.repoKey)
+  if (!rootRepo) return { found: false, skipped: 'repo-unbound' }
+  const issue = structuredClone(saved.rootIssue)
+  if (!issue) return { found: false, skipped: 'root-snapshot-missing' }
+  const pageReader = readSubIssuesPage ?? (readIssue === readGitHubIssue ? readGitHubSubIssuesPage : null)
+  const checkpoint = structuredClone(saved)
+  let expectedCheckpoint = saved
+  const guard = () => {
+    const live = listSpaces().find(item => item.id === space.id)
+    return canExpand(space.id) && live && spaceLifecycleOf(live) === 'active'
+      && repoForKey(live, ref.repoKey)?.workspaceId === rootRepo.workspaceId
+      && sameExpansion(intakeStore.getTakeover(ref)?.plan?.expansionCheckpoint, expectedCheckpoint)
+  }
+  if (!guard()) return { found: false, skipped: 'checkpoint-replaced' }
+  checkpoint.phase = 'running'
+  checkpoint.pending.push(...checkpoint.deferred.map(entry => ({ ...entry, attempts: 0 })))
+  checkpoint.deferred = []
+  for (const listing of checkpoint.listings) {
+    if (listing.done) continue
+    delete listing.error
+    delete listing.failureKind
+    delete listing.blocked
+    listing.started = false
+  }
+  const scope = structuredClone(checkpoint.scope)
+  const previousQueue = new Map()
+  for (const record of intakeStore.listTakeovers()) {
+    for (const item of record.plan?.items ?? []) if (item.queue) previousQueue.set(item.key, item.queue)
+  }
+  const oldRoot = rootRecord.plan.items.find(item => item.role === 'root')
+  const rootDependency = { dependencies: oldRoot.dependencies ?? [], dependenciesMissing: oldRoot.dependenciesMissing ?? [],
+    details: oldRoot.dependencyDetails ?? [], blockers: oldRoot.dependencyBlockers ?? [] }
+  const nowIso = now instanceof Date ? now.toISOString() : new Date(now).toISOString()
+  const cache = new Map()
+  const sessionId = checkpoint.sessionId ?? rootRecord.takeover?.sessionId ?? rootRecord.mainSessionId
+  const model = checkpoint.model ?? rootRecord.takeover?.model ?? null
+  let lastStep = { paused: false, exhausted: checkpoint.exhausted }
+  let committed = null
+  for (let round = 0; round < 100000; round++) {
+    if (!guard()) return { found: false, skipped: 'checkpoint-replaced' }
+    const step = await advanceExpansionBatch(checkpoint, {
+      space, rootRef: ref, rootIssue: issue, batchSize: checkpoint.batchSize, pageSize: DEFAULT_EXPANSION_PAGE,
+      retries: expansionRetries, readIssue, readSubIssuesPage: pageReader, env, ghPath, exec, cache, nowIso, intakeStore, deliveryReuse,
+    })
+    lastStep = step
+    const expansion = expansionSnapshot(checkpoint, { rootRef: ref, rootIssue: issue, rootRepo, space })
+    const plan = buildPlan({ rootRef: ref, rootIssue: issue, rootRepo, expansion, scope, rootDependency, previousQueue, now: nowIso })
+    plan.items[0].authorization = { source: 'direct-takeover-user-turn', baselineAt: checkpoint.authorizationBaselineAt,
+      createdAt: issue.createdAt ?? null }
+    plan.expansionAudit = { version: 1, startedAt: checkpoint.startedAt, authorizationBaselineAt: checkpoint.authorizationBaselineAt,
+      batchSize: checkpoint.batchSize, batches: checkpoint.batches, discovered: Object.keys(checkpoint.seen).length,
+      verified: Object.keys(checkpoint.nodes).length,
+      pending: checkpoint.pending.length + checkpoint.deferred.length + (checkpoint.uncertain?.length ?? 0)
+        + checkpoint.listings.filter(item => !item.done).length + checkpoint.gaps.length,
+      external: checkpoint.external.map(item => ({ key: item.key, createdAt: item.createdAt ?? null,
+        relationAddedAt: item.relationAddedAt ?? null, authorizationSource: item.authorizationSource, authorized: false })) }
+    checkpoint.phase = step.exhausted || step.paused ? 'paused' : 'running'
+    if (!plan.truncated) delete plan.expansionCheckpoint
+    else plan.expansionCheckpoint = structuredClone(checkpoint)
+    const included = plan.items.filter(item => item.included).map(item => ({
+      item, ref: { host: 'github.com', owner: item.owner, repo: item.repo, number: item.number,
+        repoKey: item.repoKey, key: item.key, url: item.url },
+      issue: item.role === 'root' ? issue : expansion.issuesByKey.get(item.key),
+    }))
+    if (!guard()) return { found: false, skipped: 'checkpoint-replaced' }
+    attachReuse(plan, issue)
+    committed = intakeStore.takeOverPlan({ space, rootRef: ref, rootIssue: issue, plan, included,
+      sessionId, model, startSource: checkpoint.startSource, startRequested: checkpoint.startRequested === true, claimMainSession: false })
+    expectedCheckpoint = committed.plan.expansionCheckpoint
+    if (step.exhausted || step.paused) break
+  }
+  return { found: true, plan: committed?.plan ?? rootRecord.plan, paused: lastStep.paused === true,
+    exhausted: lastStep.exhausted === true, committed: Boolean(committed), checkpointRunId: checkpoint.runId }
 }
 
 export async function executeProgressQuery({
@@ -1712,6 +2349,12 @@ export function matchOfflineReconcileCommand(text, issueKey) {
   const match = /^(?:请[ \t]*)?核对[ \t]*(\S+?)[ \t]*的?[ \t]*离线(?:现场|记录|登记|工作|状态|情况)[。！!]?$/u.exec(String(text ?? '').trim())
   if (!match) return false
   try { return parseIssueReference(match[1]).key === issueKey } catch { return false }
+}
+
+/** Truthful plan-level notice: truncation can come from limits, pending reads or unreadable branches. */
+export function incompleteExpansionNotice(plan) {
+  if (plan?.truncated !== true) return null
+  return '注意：展开不完整，未展开、待续取或不可读的分支见上方缺口说明；缺口未确认前不据此宣布整体完成。'
 }
 
 /** 显式离线核对（当前回合明确指令）：只读核对需求、绑定、提交与回执，不自动推进。 */

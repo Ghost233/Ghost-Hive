@@ -178,7 +178,7 @@ export function collectReadyQueue(intakes, { startAuthorizationOf = null } = {})
   const planItems = new Map(resolved.filter(entry => entry.item).map(entry => [entry.key, entry.item]))
   // Legacy records without parentKey may still carry the root's plan items for their own
   // tickets. Add only keys that have no owner-resolved item so a losing plan can never
-  // override the persisted owner's inclusion or conflict state.
+  // override the persisted owner's inclusion or conflict state or a #222 continuation summary.
   for (const record of records) {
     for (const item of record?.plan?.items ?? []) {
       if (item?.key && !planItems.has(item.key)) planItems.set(item.key, item)
@@ -186,6 +186,7 @@ export function collectReadyQueue(intakes, { startAuthorizationOf = null } = {})
   }
   const unlockCounts = countEffectiveUnlockables([...planItems.values()].filter(item => item.included === true))
   const entries = []
+  const entryKeys = new Set()
   for (const { record, key, item, authoritativeMissing } of resolved) {
     const saved = record.queue ?? {}
     let handoffAuthorized = false
@@ -199,6 +200,7 @@ export function collectReadyQueue(intakes, { startAuthorizationOf = null } = {})
         && item.executableScope === 'ready' && !item.replanBlocked
       : !authoritativeMissing && saved.ready === true && record.role !== 'summary'
     if (!ready) continue
+    entryKeys.add(key)
     entries.push({
       key,
       spaceId: record.spaceId ?? null,

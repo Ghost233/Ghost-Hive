@@ -82,6 +82,7 @@ function setup() {
     else store.bindWorkspace(binding)
   }
   for (const name of ['coord', 'alpha', 'beta', 'gamma', 'delta']) bind(name)
+  store.setManagerSession({ spaceId: space.id, sessionId: MAIN })
   let seq = 0
   const ctx = {
     logger: { info() {}, warn() {} },
@@ -117,13 +118,12 @@ function setup() {
     events.get(sessionId).push(event)
     for (const listener of ctx._listeners) listener({ id: sessionId }, event)
   }
-  const consult = createConsultService({
-    ctx, store, stateDir: path.join(root, 'consult-state'),
-    assertCoordinator: (spaceId, sessionId) => spaceId === space.id && sessionId === MAIN,
-    memoryServiceProvider: () => null,
-  })
   const intakeStore = openIntakeStore(path.join(root, 'intakes.json'))
   const executionStore = openExecutionStore(path.join(root, 'executions.json'))
+  const consult = createConsultService({
+    ctx, store, intakeStore, executionStore, stateDir: path.join(root, 'consult-state'),
+    assertCoordinator: (spaceId, sessionId) => spaceId === space.id && sessionId === MAIN,
+  })
   return { root, store, spaceId: space.id, intakeStore, executionStore, ctx, calls, emit, consult }
 }
 
