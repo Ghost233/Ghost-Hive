@@ -120,6 +120,8 @@ test('creates one read-only supervisor in the target workspace and reports a gro
   assert.equal(f.calls.prompt.length, 1)
   assert.ok(f.calls.prompt[0].content[0].text.includes('src/feature.js'))
   assert.match(f.calls.prompt[0].content[0].text, /glob.*缺失.*deviation/)
+  assert.match(f.calls.prompt[0].content[0].text, /当前角色.*当前阶段.*跨仓联验.*不得.*单元测试/)
+  assert.match(f.calls.prompt[0].content[0].text, /职责或阶段.*unreadable/)
   assert.ok(!f.calls.prompt[0].content[0].text.includes('export function delivered'))
   assert.equal(f.calls.compactNow.length, 1)
   assert.equal(f.calls.compactNow[0].sessionId, 'supervisor-1')
