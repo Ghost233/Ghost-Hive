@@ -185,6 +185,18 @@ function validateDocument(document) {
       }
     }
   }
+  if (document.planHandoffs !== undefined) {
+    if (!Array.isArray(document.planHandoffs)) throw new Error('dsh-ghost-hive: invalid plan handoff ledger')
+    const planIds = new Set()
+    for (const handoff of document.planHandoffs) {
+      if (!handoff || typeof handoff.planId !== 'string' || typeof handoff.spaceId !== 'string'
+        || typeof handoff.registeredAt !== 'string' || typeof handoff.mainSessionId !== 'string'
+        || !handoff.plan || handoff.plan.version !== 1 || !Array.isArray(handoff.plan.items)
+        || !Array.isArray(handoff.issueKeys) || handoff.issueKeys.some(key => typeof key !== 'string')
+        || planIds.has(handoff.planId)) throw new Error('dsh-ghost-hive: invalid plan handoff ledger')
+      planIds.add(handoff.planId)
+    }
+  }
   return document
 }
 
@@ -610,6 +622,59 @@ export function openIntakeStore(filePath) {
     getTakeover(ref) {
       const record = find(ref.repoKey, ref.number)
       return record ? structuredClone(record) : undefined
+    },
+    /**
+     * Persist the confirmation evidence for a real per-repository handoff separately
+     * from intake ownership. Only absent ticket records are created, each as an
+     * independent root. Existing roots/children, their real plans and start consents
+     * are left byte-identical; confirmation never rewrites the ownership tree.
+     */
+    registerPlanHandoff({ space, plan, entries = [], sessionId, model = null }) {
+      if (!space?.id || !plan?.planId || !Array.isArray(plan.items) || !Array.isArray(plan.handoff?.ownerEnvelopes)) {
+        throw new IntakeStoreError('INVALID_PLAN_HANDOFF', '缺少真实按仓交办计划，无法登记确认依据。')
+      }
+      const next = structuredClone(document)
+      const recordedMain = next.intakes.find(record => record.spaceId === space.id && record.mainSessionId)?.mainSessionId
+      if (recordedMain && recordedMain !== sessionId) {
+        throw new IntakeStoreError('MAIN_SESSION_MISMATCH', `空间「${space.name}」的总管主会话已记录为 ${recordedMain}。`)
+      }
+      const now = new Date().toISOString()
+      const issueKeys = [...new Set(entries.map(entry => entry.ref.key))].sort()
+      const handoff = {
+        planId: plan.planId, spaceId: space.id, mainSessionId: sessionId,
+        registeredAt: now, issueKeys, plan: structuredClone(plan),
+      }
+      next.planHandoffs = [...(next.planHandoffs ?? []).filter(item => item.planId !== plan.planId), handoff]
+      const records = []
+      const createdKeys = []
+      const existingKeys = []
+      const foreignKeys = []
+      for (const { ref, issue } of entries) {
+        const existing = next.intakes.find(item => item.repoKey === ref.repoKey && item.number === ref.number)
+        if (existing) {
+          if (existing.spaceId === space.id) { existingKeys.push(ref.key); records.push(structuredClone(existing)) }
+          else foreignKeys.push(ref.key)
+          continue
+        }
+        if (!issue) throw new IntakeStoreError('ISSUE_REQUIRED', `缺少 ${ref.key} 的工单快照，无法登记交办。`)
+        const result = upsert(next, {
+          space, ref, issue, sessionId, model, startRequested: true,
+          queue: { ready: true, blockers: [] }, claimMainSession: true,
+        })
+        createdKeys.push(ref.key)
+        records.push(result.record)
+      }
+      commit(next)
+      return { handoff: structuredClone(handoff), records, createdKeys, existingKeys, foreignKeys }
+    },
+    /** Latest handoff containing this ticket in this space; evidence only, never ownership. */
+    getPlanHandoff({ spaceId, issueKey } = {}) {
+      const handoffs = document.planHandoffs ?? []
+      for (let index = handoffs.length - 1; index >= 0; index -= 1) {
+        const handoff = handoffs[index]
+        if (handoff?.spaceId === spaceId && handoff.issueKeys?.includes(issueKey)) return structuredClone(handoff)
+      }
+      return undefined
     },
     takeOver({ space, ref, issue, sessionId, model = null, startRequested = false, queue = null, claimMainSession = true, standalone = null }) {
       // Synchronous commit-time invariant: once a space's main session is recorded, no other

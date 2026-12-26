@@ -6,6 +6,7 @@
 import { collectReadyQueue, partitionReadyQueue, spaceLifecycleHold } from './ready-queue.js'
 import { heldFromExecutions, normalizeCapacity, planCapacity } from './capacity.js'
 import { modelLimitGateOf, modelLimitEvidenceOf, sharedModelLimitGate, sharedModelLimitStateOf, modelLimitSourceKeyOf } from './model-limits.js'
+import { issueBatchStartAuthorization } from './batch-authorization.js'
 
 export class SchedulerError extends Error {
   constructor(code, message) {
@@ -91,6 +92,9 @@ export function openCapacityBackfill({
   resumeOf = null,
   now = () => Date.now(),
   verifiedProviders = null,
+  confirmationOf = null,
+  startAuthorizationOf = null,
+  isBusinessCandidate = () => true,
 } = {}) {
   if (!intakeStore || typeof intakeStore.listTakeovers !== 'function') throw new SchedulerError('INTAKE_STORE_REQUIRED', '补位入口需要接管存储。')
   if (!executionStore || typeof executionStore.list !== 'function' || typeof executionStore.getByIssue !== 'function') throw new SchedulerError('EXECUTION_STORE_REQUIRED', '补位入口需要执行登记存储。')
@@ -136,10 +140,25 @@ export function openCapacityBackfill({
     const byKey = new Map(records.map(record => [record.repoKey + '#' + record.number, record]))
     const candidates = []
     const skipped = []
-    for (const entry of partitionReadyQueue(collectReadyQueue(records), { spaceLifecycle }).dispatchable) {
+    for (const entry of partitionReadyQueue(collectReadyQueue(records, { startAuthorizationOf }), { spaceLifecycle }).dispatchable) {
       const record = byKey.get(entry.key)
       if (!record) { skipped.push({ key: entry.key, issueKey: entry.key, reason: 'no-intake-record' }); continue }
-      if (record.startIntent?.requested !== true) { skipped.push({ key: entry.key, issueKey: entry.key, reason: 'unauthorized' }); continue }
+      if (!isBusinessCandidate(record)) continue
+      // #145: the optional gate applies only to records backed by a real
+      // per-repository handoff plan. Its reader is pure in preview mode; a missing
+      // or malformed confirmation fails closed for that scoped record only.
+      let hold = null
+      if (typeof confirmationOf === 'function') {
+        try { hold = confirmationOf({ entry, record, records, executionStore, readOnly: readOnlyMode }) }
+        catch (error) { hold = { applicable: true, allowed: false, reason: 'plan-confirmation', state: 'awaiting-verification', detail: String(error?.message ?? error) } }
+      }
+      const scoped = hold?.applicable === true
+      const authorized = scoped ? hold.authorized === true : record.startIntent?.requested === true
+      if (!authorized) { skipped.push({ key: entry.key, issueKey: entry.key, reason: 'unauthorized' }); continue }
+      if (scoped && hold.allowed !== true) {
+        skipped.push({ key: entry.key, issueKey: entry.key, reason: hold.reason ?? 'plan-confirmation', ...(hold.state ? { state: hold.state } : {}), ...(hold.detail ? { detail: hold.detail } : {}) })
+        continue
+      }
       if (inFlight.has(entry.key)) { skipped.push({ key: entry.key, issueKey: entry.key, reason: 'dispatching' }); continue }
       const execution = executionStore.getByIssue(entry.repoKey, entry.number)
       if (execution?.autoResendBlocked === true) { skipped.push({ key: entry.key, issueKey: entry.key, reason: 'blocked' }); continue }
@@ -205,6 +224,29 @@ export function openCapacityBackfill({
       if (sharedNew !== null) {
         skipped.push({ key: entry.key, issueKey: entry.key, reason: sharedNew.reason, detail: sharedNew.detail, ...(sharedNew.waitUntil ? { waitUntil: sharedNew.waitUntil } : {}) })
         continue
+      }
+      // A verified in-process proof lets production worktree preparation
+      // re-check a separately authorized batch record without rewriting its
+      // persisted intake. It is issued only for this exact candidate object and
+      // its recheck reads the current handoff, confirmation and intake state.
+      if (!readOnlyMode && scoped && authorized && hold?.allowed === true
+        && typeof startAuthorizationOf === 'function' && typeof confirmationOf === 'function') {
+        const planId = hold.planId ?? null
+        issueBatchStartAuthorization(record, {
+          planId,
+          recheck() {
+            const freshRecords = intakeStore.listTakeovers()
+            const latest = freshRecords.find(item => item.id === record.id && item.spaceId === record.spaceId
+              && item.repoKey === record.repoKey && item.number === record.number)
+            if (!latest || latest.issueState === 'CLOSED' || latest.scope?.state === 'cancelled' || latest.hold?.active === true || latest.queue?.hold) return null
+            if (startAuthorizationOf(latest) !== true) return null
+            const freshHold = confirmationOf({ entry, record: latest, records: freshRecords, executionStore, readOnly: false })
+            if (freshHold?.applicable !== true || freshHold.allowed !== true || freshHold.authorized !== true) return null
+            const currentPlanId = freshHold.planId ?? null
+            if (planId !== null && currentPlanId !== planId) return null
+            return { ok: true, planId: currentPlanId }
+          },
+        })
       }
       candidates.push({ ...entry, resources: resourcesOf(entry) })
     }

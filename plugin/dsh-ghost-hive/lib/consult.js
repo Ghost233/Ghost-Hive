@@ -28,7 +28,9 @@ export class ConsultError extends Error {
 }
 
 const STATUS_KIND = 'hive-status'
-const MAX_QUESTION_CHARS = 4000
+// Per-repository plan handoffs carry per-issue scope plus the receipt contract, so the
+// existing consultation channel accepts a larger structured handoff (still bounded).
+const MAX_QUESTION_CHARS = 32000
 
 function messageText(message) {
   const content = message?.content
@@ -481,7 +483,13 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
       persist()
       return { accepted: false, duplicate: false, routed: false, replyId, status: reply.status, error: reply.routeError }
     }
-    const replyRequestId = `hive:reply:${reply.consultId}`
+    // The first reply keeps the legacy id/key. Genuine later replies on the same
+    // consult (a late formal receipt after an ordinary answer, or a supplement)
+    // each have their own durable replyId and native inbox key, so adding history
+    // never collides with or retries an already routed earlier reply.
+    const legacyReplyId = `reply:${reply.consultId}`
+    const replyRequestId = reply.replyRequestId
+      ?? (replyId === legacyReplyId ? `hive:reply:${reply.consultId}` : `hive:${replyId}`)
     const envelope = '[HIVE-CONSULT-REPLY] ' + JSON.stringify({
       replyId,
       replyRequestId,
@@ -493,6 +501,7 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
       fromSessionId: reply.fromSessionId,
       toSessionId: reply.toSessionId,
       ownerEventSeq: reply.ownerEventSeq,
+      ...(reply.planReceipt ? { planReceipt: structuredClone(reply.planReceipt) } : {}),
     })
     const markRouted = note => {
       assertCurrentEpoch(opEpoch)
@@ -503,7 +512,12 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
       delete reply.routeError
       if (note) reply.routeNote = note
       const consult = ledger.consults[reply.consultId]
-      if (consult) consult.status = 'answered'
+      if (consult) {
+        consult.status = 'answered'
+        const ids = Array.isArray(consult.replyIds) ? consult.replyIds : (consult.replyId ? [consult.replyId] : [])
+        if (!ids.includes(replyId)) consult.replyIds = [...ids, replyId]
+        if (!consult.replyId) consult.replyId = replyId
+      }
       persist()
       return { accepted: true, duplicate: false, routed: true, replyId, status: reply.status }
     }
@@ -532,7 +546,7 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
       forgetOwnerSession(sessionId)
       return
     }
-    for (const envelope of envelopes) {
+    for (const [envelopeIndex, envelope] of envelopes.entries()) {
       assertCurrentEpoch(opEpoch)
       const consultId = typeof envelope.consultId === 'string' ? envelope.consultId : ''
       const consult = ledger.consults[consultId]
@@ -541,23 +555,42 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
         persist()
         continue
       }
-      const replyId = `reply:${consultId}`
-      if (ledger.replies[replyId] !== undefined) {
-        if (ledger.replies[replyId].routed !== true) await routeReplyLocked(replyId, opEpoch)
+      const answer = typeof envelope.answer === 'string' ? envelope.answer : ''
+      const receipt = envelope.planReceipt !== null && typeof envelope.planReceipt === 'object' && !Array.isArray(envelope.planReceipt)
+        ? structuredClone(envelope.planReceipt)
+        : null
+      const samePriorReply = Object.values(ledger.replies).find(item => item.consultId === consultId
+        && item.fromSessionId === sessionId && item.answer === answer
+        && JSON.stringify(item.planReceipt ?? null) === JSON.stringify(receipt))
+      if (samePriorReply) {
+        // Native events can be replayed after reconnect/recovery. The same owner
+        // answer is one durable consultation reply; only an actual new answer or
+        // a changed formal receipt becomes the next history entry.
+        if (samePriorReply.routed !== true) await routeReplyLocked(samePriorReply.replyId, opEpoch)
         assertCurrentEpoch(opEpoch)
         continue
       }
+      const legacyReplyId = `reply:${consultId}`
+      // Each consult independently owns its legacy first-reply id. A single owner
+      // turn may carry replies for several consults in any envelope order.
+      const replyId = ledger.replies[legacyReplyId] === undefined
+        ? legacyReplyId
+        : `reply:${consultId}:event:${event.seq}:${envelopeIndex}`
       const reply = {
         replyId, consultId, spaceId: consult.spaceId,
         fromSessionId: sessionId, toSessionId: consult.fromSessionId,
         question: consult.question, ticket: consult.ticket,
         repositoryWorkspaceId: consult.repositoryWorkspaceId ?? null,
-        answer: typeof envelope.answer === 'string' ? envelope.answer : '',
+        answer,
+        ...(receipt ? { planReceipt: receipt } : {}),
         ownerEventSeq: event.seq, observedAt: new Date().toISOString(), routed: false, status: 'pending-route',
       }
       ledger.replies[replyId] = reply
       consult.status = 'reply-pending'
+      // Keep insertion history immutable; replyId/replyIds point to the latest
+      // recorded reply for compatibility, never replace an earlier ledger row.
       consult.replyId = replyId
+      consult.replyIds = [...(Array.isArray(consult.replyIds) ? consult.replyIds : []), replyId]
       persist()
       await routeReplyLocked(replyId, opEpoch)
       assertCurrentEpoch(opEpoch)

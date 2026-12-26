@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import { workspaceDirectory, assertExecutionWorkspace } from './workspace.js'
-import { prepareIssueWorktree } from './worktree.js'
+import { prepareIssueWorktree, WorktreePreparationError } from './worktree.js'
+import { verifyBatchStartAuthorization } from './batch-authorization.js'
 import { planManualGate, summarizeUserTurns, boardContinueAutomaticIds } from './resume-guidance.js'
 import { redactSensitiveText } from './redact.js'
 import { structuredFailureOf } from './model-limits.js'
@@ -709,6 +710,9 @@ export async function dispatchIssueExecution({
     if (intakeStore && !intakeStore.listTakeovers().some(current =>
       current.id === intake.id && current.spaceId === space.id && current.repoKey === intake.repoKey && current.number === intake.number,
     )) throw new Error('原工单接管登记已失效，请重新接管后派发。')
+    if (intake.startIntent?.requested !== true && !verifyBatchStartAuthorization({ space, intake })) {
+      throw new WorktreePreparationError('START_NOT_REQUESTED', '工单尚未形成正式开工意图；排队阶段不预建工作树。')
+    }
 
     const { record: acquired } = executionStore.acquireSeat({ space, intake, slot })
     let record = acquired

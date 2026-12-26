@@ -5,6 +5,7 @@ import { promisify } from 'node:util'
 import { createHash } from 'node:crypto'
 import { parseRemoteUrl, sanitizeRemoteUrl } from './inspect.js'
 import { allSpaceRepos, repositoryKey } from './multi-repo.js'
+import { verifyBatchStartAuthorization } from './batch-authorization.js'
 
 const execFileAsync = promisify(execFile)
 const MAX_HOOK_OUTPUT = 4000
@@ -407,7 +408,10 @@ function assertStartState({ space, intake, repo }) {
   if (!Number.isSafeInteger(intake.number) || intake.number <= 0) {
     throw new WorktreePreparationError('INTAKE_REQUIRED', '工单编号无效，不能准备工作树。')
   }
-  if (intake.startIntent?.requested !== true) {
+  // A persisted start intent remains the normal path. Separately, a batch handoff
+  // candidate may carry an in-process proof issued after checking the persisted
+  // plan/confirmation ledgers; re-check it here and again at dispatch preflight.
+  if (intake.startIntent?.requested !== true && !verifyBatchStartAuthorization({ space, intake })) {
     throw new WorktreePreparationError('START_NOT_REQUESTED', '工单尚未形成正式开工意图；排队阶段不预建工作树。')
   }
   if (intake.scope?.state === 'cancelled') {

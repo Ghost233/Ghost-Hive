@@ -145,7 +145,7 @@ export function countEffectiveUnlockables(items) {
  * Saved plan items are authoritative for items covered by a plan; a standalone intake
  * falls back to the queue snapshot saved at takeover time.
  */
-export function collectReadyQueue(intakes) {
+export function collectReadyQueue(intakes, { startAuthorizationOf = null } = {}) {
   const records = (Array.isArray(intakes) ? intakes : [])
     .filter(record => record?.repoKey && Number.isSafeInteger(record.number))
   const recordByKey = new Map()
@@ -188,6 +188,10 @@ export function collectReadyQueue(intakes) {
   const entries = []
   for (const { record, key, item, authoritativeMissing } of resolved) {
     const saved = record.queue ?? {}
+    let handoffAuthorized = false
+    if (typeof startAuthorizationOf === 'function') {
+      try { handoffAuthorized = startAuthorizationOf(record) === true } catch { handoffAuthorized = false }
+    }
     // A saved plan is authoritative even after its item leaves the included set:
     // cancellation must not fall back to the record's earlier ready snapshot.
     const ready = item
@@ -209,7 +213,9 @@ export function collectReadyQueue(intakes) {
       unlockCount: unlockCounts.get(key) ?? 0,
       // Resume is a trusted upstream marker only. Start intent is kept separate.
       resume: saved.resume === true || item?.queue?.resume === true,
-      startRequested: record.startIntent?.requested === true,
+      // A scoped handoff can carry its own explicit start consent without rewriting
+      // the record's shared authorization. Other records keep the persisted flag.
+      startRequested: record.startIntent?.requested === true || handoffAuthorized,
       holdReason: holdTextOf(saved.hold ?? item?.queue?.hold) ?? (item?.replanBlocked?.length ? item.replanBlocked.map(entry => entry.reason).join('；') : null),
       readyAt: item?.queue?.readyAt ?? saved.readyAt ?? record.createdAt ?? null,
       ready: true,

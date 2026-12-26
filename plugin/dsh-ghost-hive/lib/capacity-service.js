@@ -18,6 +18,7 @@ import { readGitHubIssue } from './github-issue.js'
 import { hasUsableCompletedDelivery, recheckCompletedDependents } from './intake.js'
 import { beginOfflineWork, reconcileReconnect, reconcileOutcome, readWorktreeFacts, receiptsFromExecution, isGithubUnavailable } from './offline.js'
 import { allSpaceRepos, repositoryKey } from './multi-repo.js'
+import { confirmationHoldOfRecord } from './coordinate.js'
 
 /**
  * T44b pre-prompt capacity gate (reuses the accepted #22/T26 beforePrompt
@@ -110,25 +111,46 @@ export function createCapacityService(ctx, deps, config = {}) {
     return { ...space, repo }
   }
 
-  // The ready queue is still derived from persisted takeovers, but records whose
-  // repo was converted into this space's coordination repo are history only.
-  // They remain readable in the intake store; the scheduler never sees them as
-  // business candidates or offers them in a settings preview.
-  const schedulableIntakeStore = {
-    listTakeovers: () => {
-      const records = intakeStore.listTakeovers()
-      if (!Array.isArray(records)) return records
-      return records.filter(record => {
-        const space = deps.store?.getSpace?.(record.spaceId)
-        if (!space?.homeRepoMode || !space.homeRepo) return true
-        const repo = allSpaceRepos(space).find(candidate => repositoryKey(candidate) === record.repoKey)
-        return !repo || (repo !== space.homeRepo && repo.owner !== null)
-      })
-    },
+  // Keep coordination plans visible to their business children during readiness resolution.
+  function isBusinessCandidate(record) {
+    const space = deps.store?.getSpace?.(record.spaceId)
+    if (!space?.homeRepoMode || !space.homeRepo) return true
+    const repo = allSpaceRepos(space).find(candidate => repositoryKey(candidate) === record.repoKey)
+    return !repo || (repo !== space.homeRepo && repo.owner !== null)
   }
 
   const nativeServices = deps.nativeServices ?? (() => ({ sessionController: ctx.get('sessionController'), agents: ctx.get('agents'), subagents: ctx.get('subagents'), jobs: ctx.get('jobs') }))
   const executionStore = config.capacityExecutionStore ?? deps.executionStore
+  const capacityConsult = config.capacityConsult ?? config.consult ?? deps.consult ?? null
+  const handoffOf = record => typeof intakeStore?.getPlanHandoff === 'function'
+    ? intakeStore.getPlanHandoff({ spaceId: record.spaceId, issueKey: `${record.repoKey}#${record.number}` }) ?? null
+    : null
+  const startAuthorizationOf = typeof config.capacityStartAuthorizationOverride === 'function'
+    ? config.capacityStartAuthorizationOverride
+    : record => {
+        const handoff = handoffOf(record)
+        const plan = handoff?.plan
+        const issueKey = `${record?.repoKey}#${record?.number}`
+        if (!plan || plan.dispatch?.started !== true || plan.authorization?.mode === 'none') return false
+        if (!Array.isArray(handoff.issueKeys) || !handoff.issueKeys.includes(issueKey)) return false
+        const item = Array.isArray(plan.items) ? plan.items.find(entry => entry?.key === issueKey) : null
+        return Boolean(item && item.included !== false && item.authorization?.authorized === true)
+      }
+  const confirmationOf = typeof config.capacityConfirmationOverride === 'function'
+    ? config.capacityConfirmationOverride
+    : capacityConsult && typeof capacityConsult.getStatus === 'function'
+        ? ({ record, records }) => {
+          let consultStatus = null
+          let handoff = null
+          try { consultStatus = capacityConsult.getStatus(record.spaceId) } catch { /* scoped gate fails closed below */ }
+          try {
+            handoff = handoffOf(record)
+          } catch (error) {
+            return { applicable: true, allowed: false, authorized: false, reason: 'plan-confirmation', state: 'awaiting-verification', detail: String(error?.message ?? error) }
+          }
+          return confirmationHoldOfRecord({ record, handoff, consultStatus, mainSessionId: record.mainSessionId ?? null })
+        }
+      : null
   const capacityGate = settings ? createCapacityGate({ settings, executionStore }) : null
   const intakeStore = config.capacityIntakeStore ?? deps.intakeStore
   const offlineStore = config.offlineStore ?? deps.offlineStore ?? null
@@ -501,7 +523,7 @@ export function createCapacityService(ctx, deps, config = {}) {
         }
       }
   const capacityBackfill = (hasNative || typeof config.capacityDispatchOverride === 'function') ? openCapacityBackfill({
-    intakeStore: schedulableIntakeStore,
+    intakeStore, isBusinessCandidate,
     executionStore,
     capacity: Number.isSafeInteger(config.capacity) ? config.capacity : 10,
     paused: settings ? settings.paused() : false,
@@ -521,6 +543,8 @@ export function createCapacityService(ctx, deps, config = {}) {
     resumeOf: typeof config.capacityResumeOverride === 'function' ? config.capacityResumeOverride : screenResume,
     dispatch: typeof config.capacityDispatchOverride === 'function' ? config.capacityDispatchOverride : dispatchDefault,
     verifiedProviders: providerVerifier,
+    confirmationOf,
+    startAuthorizationOf,
   }) : null
   if (!capacityBackfill) return { capacityBackfill: null, capacityService: null }
 

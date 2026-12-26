@@ -1059,7 +1059,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       offlineStore,
       modelForRole,
       nativeServices: () => ({ sessionController: svc('sessionController'), agents: svc('agents'), subagents: svc('subagents'), jobs: svc('jobs') }),
-    }, { ...config, lifecycleGate: lifecycle, capacitySettingsPath: config?.capacitySettingsPath ?? path.join(stateDir, 'capacity.json') }))
+    }, { ...config, consult, lifecycleGate: lifecycle, capacitySettingsPath: config?.capacitySettingsPath ?? path.join(stateDir, 'capacity.json') }))
     if (diagnosticsService) diagnosticsService.capacityService = capacity.capacityService
     if (remoteService) remoteService.capacityService = capacity.capacityService
     const service = capacity.capacityService
@@ -3307,14 +3307,14 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   }))
   svc('tools').register(defineTool({
     name: 'hive_plan_iteration',
-    description: 'Analyse one batch of full GitHub issue references for a Hive space and return an iteration plan: per-repository participants and owners, cross-issue dependencies, mutual-exclusion resources, joint verification groups, and business/technical changes. Planning reads each issue once and never creates or wakes a session per issue; owner handoff is one envelope per involved repository. Start intent, business-change confirmations and owner handoff come ONLY from the current native user message (or #19-registered intake authorizations), never from the model: without that evidence the plan is read-only discussion. Nothing is ever dispatched by planning.',
+    description: 'Analyse one batch of full GitHub issue references for a Hive space and return an iteration plan: per-repository participants and owners, cross-issue dependencies, mutual-exclusion resources, joint verification groups, and business/technical changes. Planning reads each issue once and never creates or wakes a session per issue; owner handoff is one envelope per involved repository, carrying each same-repository ticket scope. The owner accepts per repository with a structured HIVE-REPLY planReceipt (per-ticket ownerId, result and splitSummary); the returned acceptance summary tells the coordinator which repositories confirmed from the real consult ledger. Delivered messages or ordinary replies are never acceptance. The plan also carries a fail-closed confirmation gate: only formally accepted tickets without waiting real prerequisites are listed as dispatchable; an already authorized plan never asks for start authorization again, and a pending or unavailable owner holds only its own tickets and true dependents without dispatching from the gate. Start intent, business-change confirmations and owner handoff come ONLY from the current native user message (or #19-registered intake authorizations), never from the model: without that evidence the plan is read-only discussion. Nothing is ever dispatched by planning.',
     parameters: {
       spaceId: { type: 'string', required: true, description: 'Space ID that owns the batch' },
       references: { type: 'array', required: true, items: { type: 'string' }, description: 'Full GitHub issue references (owner/repo#N or https://github.com/owner/repo/issues/N), 1-50 items' },
     },
     output: {
       schema: { type: 'object', additionalProperties: true, properties: { plan: { type: 'object', additionalProperties: true, required: true } } },
-      render: (_args, value) => [{ type: 'text', text: renderCoordinatePlan(value.plan) }],
+      render: (_args, value) => [{ type: 'text', text: renderCoordinatePlan(value.plan, value.acceptance) }],
     },
     async execute(args, exec) {
       return executeCoordinateIteration({
