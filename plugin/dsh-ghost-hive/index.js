@@ -119,6 +119,7 @@ import { createStartModelAuthorizer } from './lib/start/model.js'
 import { createMergeModelAuthorizer } from './lib/authorization/merge-model.js'
 import { bindHiveAuthorizationModelSlot, createHiveAuthorizationSelection } from './lib/authorization/model-selection.js'
 import { registerStartAuthorizationCommand } from './lib/start/command.js'
+import { createAnswerContinuation } from './lib/inbox/answer-continuation.js'
 import { openLifecycleGate, describeInFlight, reconcileDisableWindow, settingsDigest, diffSettings, bindResumeAuthorization, manualResumeWithAuthorization, authorizeGlobalOperator } from './lib/lifecycle-gate.js'
 import { routeStandaloneReviewResult, assertStandaloneOwner, assertStandaloneReviewCaller, buildStandaloneOwnerHandoffInstruction } from './lib/standalone/index.js'
 import { installRoleSkills } from './lib/skills/role-skills.js'
@@ -1438,6 +1439,15 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   // T47a: business decisions live in their own ledger keyed by the stable inbox
   // event id; they never touch task records, capacity or DSH permissions.
   const decisions = createDecisionService({ stateDir, logger: svc('logger') })
+  // #209: answer receipts are owned by the decision ledger; continuation reads
+  // the current responsible execution and the shared capacity scheduler.
+  const answerContinuation = createAnswerContinuation({
+    decisions, executionStore, intakeStore, store,
+    getNativeServices: () => ({ sessionController: svc('sessionController'), agents: svc('agents'), subagents: svc('subagents'), jobs: svc('jobs'), userQuestions: svc('userQuestions') }),
+    getCapacityService: () => capacity.capacityService,
+    lifecycleGate: lifecycle,
+    logger: svc('logger'),
+  })
   // #102: project-manager handover, configuration continuity and in-flight result
   // continuation. Same state directory as the rest of the space ledgers.
   const handoverRegistry = svc('workspaceRegistry')
@@ -1541,7 +1551,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       reworkStore,
       modelForRole,
       nativeServices: () => ({ sessionController: svc('sessionController'), agents: svc('agents'), subagents: svc('subagents'), jobs: svc('jobs') }),
-    }, { ...config, startAuthorization, consult, lifecycleGate: lifecycle, capacitySettingsPath: config?.capacitySettingsPath ?? path.join(stateDir, 'capacity.json'),
+    }, { ...config, answerContinuation, startAuthorization, consult, lifecycleGate: lifecycle, capacitySettingsPath: config?.capacitySettingsPath ?? path.join(stateDir, 'capacity.json'),
       capacityCiEvidence: typeof config?.capacityCiEvidence === 'function'
         ? config.capacityCiEvidence
         : (intake, record, currentHead) => ciFollowUp.evidenceFor(intake.repoKey, intake.number, record, { currentHead }),
@@ -1557,6 +1567,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         diagnosis.markContinuationDelivered({ issueKey: record.issueKey, requestId: record.safeWait?.requestId ?? null, deliveryId })
       }) }))
     if (diagnosticsService) diagnosticsService.capacityService = capacity.capacityService
+    answerContinuation.setCapacityService?.(capacity.capacityService)
     if (remoteService) remoteService.capacityService = capacity.capacityService
     const service = capacity.capacityService
     if (service && typeof service.recoverOnStartup === 'function') {
@@ -1618,7 +1629,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     nativeServices: () => ({ sessionController: svc('sessionController'), agents: svc('agents'), subagents: svc('subagents'), jobs: svc('jobs') }),
   })
   diagnosticsService.capacityService = capacity.capacityService
-  registerClearDataCommand(ctx, { store, intakeStore, executionStore, worktreeStore, reminders, eventNotifications, consult, workRecordStore, pollStore, prFollowupStore, ciStore, followUpStore, automationStore: automation.store, pollService: managedPoll, exchange, managerHandoverStore, ownerHandoverStore, repoDescriptions, lifecycle, discovery, deliveryReuse, reviewPool, arrangementStore, stateDir })
+  registerClearDataCommand(ctx, { store, intakeStore, executionStore, worktreeStore, reminders, decisions, eventNotifications, consult, workRecordStore, pollStore, prFollowupStore, ciStore, followUpStore, automationStore: automation.store, pollService: managedPoll, exchange, managerHandoverStore, ownerHandoverStore, repoDescriptions, lifecycle, discovery, deliveryReuse, reviewPool, arrangementStore, stateDir })
   const toMainIssueRef = value => {
     const match = String(value ?? '').match(/^[^/]+\/([^/]+)\/([^/]+)#([1-9][0-9]*)$/)
     return match ? `${match[1]}/${match[2]}#${match[3]}` : value
@@ -1641,7 +1652,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
 
   remoteService = registerHiveRemote(ctx, {
     store, workspaceRegistry: ctx.workspaceRegistry ?? svc('workspaceRegistry'), intakeStore, executionStore,
-    capacityService: capacity.capacityService, onboardingStore, modelSettings, reminders, eventNotifications, inboxReads, decisions,
+    capacityService: capacity.capacityService, onboardingStore, modelSettings, reminders, eventNotifications, inboxReads, decisions, answerContinuation, lifecycleGate: lifecycle,
     supervisionConfig: { enabled: supervisionConfigResolved.enabled, provider: supervisionConfigResolved.provider, model: supervisionConfigResolved.model, timeoutMs: supervisionConfigResolved.timeoutMs },
     supervisionEntries: () => supervision.entries(), supervision, diagnosis,
     candidateStore, mainSettleStore, executionPrStore, reviewStore, mergeStore, repoDescriptions, discovery, startAuthorizationStore,

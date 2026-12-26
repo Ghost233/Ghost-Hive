@@ -92,6 +92,7 @@ export function openCapacityBackfill({
   isCompleted = recordHasObservedDelivery,
   nextDeliveryId = defaultDeliveryId,
   resumeOf = null,
+  answerOf = null,
   now = () => Date.now(),
   verifiedProviders = null,
   confirmationOf = null,
@@ -131,21 +132,55 @@ export function openCapacityBackfill({
     return { gate, recoveredAt: sourceState?.latestCompletion ?? null }
   }
 
+  // #209: an answered inbox item is an explicit wake for ONE current ticket.
+  // Its plan is built from the durable answer receipt and checked again before
+  // any native write; these candidates come before ordinary work and never
+  // include an unanswered ticket or another issue.
+  function collectAnswerCandidates({ onlyDecisionId = null } = {}) {
+    const candidates = []
+    const skipped = []
+    const plannedKeys = new Set()
+    if (typeof answerOf !== 'function') return { candidates, skipped, plannedKeys }
+    for (const record of intakeStore.listTakeovers()) {
+      if (!record?.repoKey || !Number.isSafeInteger(record.number)) continue
+      const key = record.repoKey + '#' + record.number
+      const execution = executionStore.getByIssue(record.repoKey, record.number)
+      const entry = { key, issueKey: key, spaceId: record.spaceId ?? null, spaceName: record.spaceName ?? null, repoKey: record.repoKey, number: record.number, title: record.title ?? null }
+      let plan = null
+      try { plan = answerOf(entry, record, execution) } catch { plan = null }
+      if (!plan || (plan.action !== 'answer' && plan.action !== 'answer-waiting')) continue
+      if (onlyDecisionId !== null && plan.decisionId !== onlyDecisionId) continue
+      plannedKeys.add(key)
+      if (plan.action === 'answer-waiting') { skipped.push({ key, issueKey: key, reason: plan.reason ?? 'answer-waiting' }); continue }
+      if (inFlight.has(key)) { skipped.push({ key, issueKey: key, reason: 'dispatching' }); continue }
+      if (record.startIntent?.requested !== true) { skipped.push({ key, issueKey: key, reason: 'unauthorized' }); continue }
+      if (record.issueState === 'CLOSED' || record.scope?.state === 'cancelled' || record.hold?.active === true || record.queue?.hold) { skipped.push({ key, issueKey: key, reason: 'revoked-or-held' }); continue }
+      const lifecycle = typeof spaceLifecycle === 'function' ? (spaceLifecycle(record.spaceId) ?? 'active') : 'active'
+      if (lifecycle !== 'active') { skipped.push({ key, issueKey: key, reason: 'space-lifecycle', detail: spaceLifecycleHold(lifecycle) }); continue }
+      candidates.push({ ...entry, manualPriority: 0, unlockCount: 0, resume: true, startRequested: true, authorized: true, ready: true, dispatchable: true, resources: resourcesOf(entry), resumePlan: plan, answerPlan: plan })
+    }
+    return { candidates, skipped, plannedKeys }
+  }
+
   // Candidate collection shared by reserve() and preview(): the authorized
   // ready queue re-read from persisted intake, minus held/completed/blocked
   // rounds and this process's in-flight dispatches. No side effects except
   // the durable unknown-delivery anti-resend mark (skipped when readOnly).
-  function collectCandidates({ readOnly = false } = {}) {
+  function collectCandidates({ readOnly = false, answerOnlyDecisionId = null, answersOnly = false } = {}) {
     // R3: paused ticks and previews are pure reads. Nothing in candidate
     // collection (anti-resend marks, wait reconciliation) may persist while the
     // scheduler is paused or when the caller asks for a read-only view.
     const readOnlyMode = readOnly === true || pausedFlag === true
     const records = intakeStore.listTakeovers()
     const byKey = new Map(records.map(record => [record.repoKey + '#' + record.number, record]))
+    const answerSet = collectAnswerCandidates({ onlyDecisionId: answerOnlyDecisionId })
+    const plannedAnswerKeys = answerSet.plannedKeys
     const candidates = []
-    const skipped = []
     const executionOf = (repoKey, number) => executionStore.getByIssue(repoKey, number)
-    for (const entry of partitionReadyQueue(collectReadyQueue(records, { startAuthorizationOf, executionOf }), { spaceLifecycle }).dispatchable) {
+    const skipped = [...answerSet.skipped]
+    const ordinaryEntries = answerOnlyDecisionId !== null || answersOnly ? [] : partitionReadyQueue(collectReadyQueue(records, { startAuthorizationOf, executionOf }), { spaceLifecycle }).dispatchable
+    for (const entry of ordinaryEntries) {
+      if (plannedAnswerKeys.has(entry.key)) { skipped.push({ key: entry.key, issueKey: entry.key, reason: 'answer-pending' }); continue }
       const record = byKey.get(entry.key)
       if (!record) { skipped.push({ key: entry.key, issueKey: entry.key, reason: 'no-intake-record' }); continue }
       if (!isBusinessCandidate(record)) continue
@@ -321,11 +356,11 @@ export function openCapacityBackfill({
     }
     // resumePlan enrichment above can move candidates into higher lanes; re-sort
     // with the same ordering function so planCapacity sees true lane precedence.
-    return { records, byKey, candidates: orderReadyQueue(candidates), skipped }
+    return { records, byKey, candidates: [...answerSet.candidates, ...orderReadyQueue(candidates)], skipped }
   }
 
-  function reserve() {
-    const { byKey, candidates, skipped } = collectCandidates()
+  function reserve(options = {}) {
+    const { byKey, candidates, skipped } = collectCandidates(options)
     // Occupancy always counts every real held seat plus non-overlapping
     // reservations. Anti-resend (completed/blocked) never returns a seat; only a
     // native release does. Candidates are de-duplicated against these seats by key.
@@ -354,8 +389,8 @@ export function openCapacityBackfill({
    * cleanup runs only for items that actually entered native dispatch and never
    * releases seats that were already occupied by another process or record.
    */
-  function start() {
-    const { plan, byKey, skipped: reserveSkipped } = reserve()
+  function start(options = {}) {
+    const { plan, byKey, skipped: reserveSkipped } = reserve(options)
     const pending = []
     for (const entry of plan.granted) {
       let record, deliveryId, space
@@ -401,8 +436,8 @@ export function openCapacityBackfill({
     return { capacity: limit, paused: pausedFlag, occupied: plan.occupied, free: plan.free, granted: plan.granted.map(entry => entry.issueKey), skipped: reserveSkipped, covered: plan.covered, pending }
   }
 
-  async function tick() {
-    const { pending, ...summary } = start()
+  async function tick(options = {}) {
+    const { pending, ...summary } = start(options)
     const results = await Promise.all(pending)
     return { ...summary, results }
   }

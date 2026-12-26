@@ -15,6 +15,10 @@ import { readModelCatalog } from './model-settings.js'
 import { buildTaskDetail } from './task-detail.js'
 import { buildInboxSnapshot, buildDeliveryInbox, ruleDeliveryView } from './inbox.js'
 import { resolveSpaceManagerTarget } from './reminders.js'
+import { collectNativePendingQuestions, managedQuestionTargets } from './inbox/native-questions.js'
+import { buildUserPendingView } from './inbox/user-pending.js'
+import { pendingBindingEventOf, pendingVersionOf, pendingStaleError, matchesPendingVersion } from './inbox/pending-binding.js'
+import { createAnswerContinuation } from './inbox/answer-continuation.js'
 import { buildCapabilityDiagnostics, checkSupervisionModel } from './capabilities.js'
 import { summarizeMaterial } from './timeline.js'
 import { parseIssueReference } from './github-issue.js'
@@ -236,6 +240,22 @@ function buildReminderRulesView(service) {
   }
 }
 
+/** #122: one user-pending read over the same visible spaces as inbox(); native
+ * sessions are read-only and failures degrade to a source entry, never throw. */
+async function inboxPriorityViewOf(service, signal) {
+  const spaces = visibleSpacesOf(service)
+  const allIntakes = typeof service.intakeStore?.listTakeovers === 'function' ? service.intakeStore.listTakeovers() : []
+  const allExecutions = typeof service.executionStore?.list === 'function' ? service.executionStore.list() : []
+  const visibleIds = spaces === null ? null : new Set(spaces.map(space => space.id))
+  const intakes = visibleIds === null ? allIntakes : allIntakes.filter(record => visibleIds.has(record.spaceId))
+  const executions = visibleIds === null ? allExecutions : allExecutions.filter(record => visibleIds.has(record.spaceId))
+  const inbox = buildInboxView(service, intakes, spaces)
+  const sessionController = typeof service.ctx?.get === 'function' ? service.ctx.get('sessionController') : service.ctx?.sessionController
+  const targets = managedQuestionTargets({ intakes, executions })
+  const nativeSessions = targets.length === 0 ? [] : await collectNativePendingQuestions({ sessionController, sessions: targets, timeoutMs: 8000, signal })
+  return buildUserPendingView({ inbox, nativeSessions, decisions: service.decisions })
+}
+
 function resolveRegisteredWorkspace(registry, workspaceId) {
   const id = typeof workspaceId === 'string' ? workspaceId.trim() : ''
   const workspace = registry.list().find(item => item.id === id)
@@ -295,10 +315,35 @@ function supervisionInfoOf(service) {
   }
   return { status: BOARD_SUPERVISION_UNAVAILABLE, label: '未接入', reason: 'no-production-service', detail: '生产监督服务未接入' }
 }
+
+function nativeServicesOf(service) {
+  const ctx = service.ctx
+  const get = name => (typeof ctx?.get === 'function' ? ctx.get(name) : ctx?.[name])
+  return { sessionController: get('sessionController'), agents: get('agents'), subagents: get('subagents'), jobs: get('jobs'), userQuestions: get('userQuestions') }
+}
+
+// Plain function form so trusted fixtures calling the Remote prototype directly
+// use the same continuation wiring as an instance.
+function answerContinuationOf(service) {
+  if (service.answerContinuation) return service.answerContinuation
+  const ctx = service.ctx
+  const get = name => (typeof ctx?.get === 'function' ? ctx.get(name) : ctx?.[name])
+  const gate = service.lifecycleGate ?? get('lifecycleGate') ?? ctx?.lifecycleGate ?? ctx?.lifecycle ?? null
+  service.answerContinuation = createAnswerContinuation({
+    decisions: service.decisions,
+    executionStore: service.executionStore,
+    intakeStore: service.intakeStore,
+    store: service.store,
+    getNativeServices: () => nativeServicesOf(service),
+    getCapacityService: () => service.capacityService ?? null,
+    lifecycleGate: gate,
+  })
+  return service.answerContinuation
+}
 export class HiveRemoteService extends TypertRemoteService {
   static inject = ['workspaceRegistry']
 
-  constructor(ctx, { store, workspaceRegistry, intakeStore = null, executionStore = null, capacityService = null, onboardingStore = null, modelSettings = null, supervisionConfig = null, reminders = null, eventNotifications = null, supervisionEntries = null, supervision = null, diagnosis = null, inboxReads = null, decisions = null, candidateStore = null, mainSettleStore = null, executionPrStore = null, reviewStore = null, mergeStore = null, repoDescriptions = null, discovery = null, startAuthorizationStore = null, managerHandover = null, ownerHandover = null, managerHandoverStore = null, ownerHandoverStore = null, lifecycle = null, canActSpace = null, queueAuthority = null, workRecordStore = null }) {
+  constructor(ctx, { store, workspaceRegistry, intakeStore = null, executionStore = null, capacityService = null, onboardingStore = null, modelSettings = null, supervisionConfig = null, reminders = null, eventNotifications = null, supervisionEntries = null, supervision = null, diagnosis = null, inboxReads = null, decisions = null, answerContinuation = null, lifecycleGate = null, candidateStore = null, mainSettleStore = null, executionPrStore = null, reviewStore = null, mergeStore = null, repoDescriptions = null, discovery = null, startAuthorizationStore = null, managerHandover = null, ownerHandover = null, managerHandoverStore = null, ownerHandoverStore = null, lifecycle = null, canActSpace = null, queueAuthority = null, workRecordStore = null }) {
     super(ctx, SERVICE_KEY, { namespace: HIVE_REMOTE_NAMESPACE })
     this.managerCoordinator = managerHandover
     this.ownerCoordinator = ownerHandover
@@ -318,6 +363,8 @@ export class HiveRemoteService extends TypertRemoteService {
     this.reminders = reminders
     this.eventNotifications = eventNotifications
     this.decisions = decisions
+    this.answerContinuation = answerContinuation
+    this.lifecycleGate = lifecycleGate
     this.candidateStore = candidateStore
     this.mainSettleStore = mainSettleStore
     this.executionPrStore = executionPrStore
@@ -809,6 +856,82 @@ export class HiveRemoteService extends TypertRemoteService {
       }
     } catch (error) { throw toRemoteError(error) }
   }
+
+  /** #122: user-pending inbox projection. Native session questions are read
+   * verbatim through the session controller (never answered or approved here);
+   * team-handled technical items and ordinary progress stay in separate
+   * sections so only business authorization choices enter 待你决定. */
+  async inboxPriority(signal) {
+    try {
+      return await inboxPriorityViewOf(this, signal)
+    } catch (error) { throw toRemoteError(error) }
+  }
+
+  /** Record this answer and route it only to the verified current recipient. Native approvals stay in DSH. */
+  async inboxAnswerPending(itemId, input) {
+    try {
+      if (!this.decisions) throw new Error('决策记录服务未启用。')
+      if (typeof itemId !== 'string' || itemId.trim() === '') throw new Error('请提供待决事项 itemId。')
+      const view = await inboxPriorityViewOf(this)
+      const item = (view.userPending ?? []).find(row => row.id === itemId)
+      const payload = input !== null && typeof input === 'object' ? input : {}
+      const seen = typeof payload.bindingVersion === 'string' ? payload.bindingVersion : ''
+      const storedBefore = this.decisions.view().decisions[itemId] ?? null
+      const kind = payload.kind
+      const option = kind === 'choose' && typeof payload.option === 'string' ? payload.option.trim() : null
+      const note = typeof payload.note === 'string' ? payload.note.trim() : ''
+      const sameStoredAnswer = storedBefore !== null && seen !== '' && storedBefore.bindingVersion === seen && ['choose', 'agree', 'reject', 'supplement'].includes(kind) && (
+        kind === 'supplement'
+          ? storedBefore.history?.at(-1)?.kind === 'supplement' && storedBefore.history.at(-1).note === note && storedBefore.note === note
+          : storedBefore.kind === kind && (kind === 'choose' ? storedBefore.option === option : true) && (note === '' || storedBefore.note === note)
+      )
+      const storedDelivery = storedBefore ? this.decisions.deliveryFor(itemId) : null
+      const alreadyDelivered = storedDelivery?.status === 'accepted' || storedDelivery?.status === 'observed' || storedDelivery?.status === 'delivered'
+      // #209: after an accepted delivery the native call may close (or briefly
+      // re-project without the closed call). An exact retry reads the receipt,
+      // never writes again or executes a second native steer. A different answer
+      // or stale version still falls through to the binding/stale checks below.
+      if (sameStoredAnswer && alreadyDelivered) {
+        return { ok: true, duplicate: true, decision: storedBefore, itemId, bindingVersion: seen, nativeApproval: false, deliveredToSession: true, delivery: storedDelivery, continuation: { status: storedDelivery?.status ?? null, reason: storedDelivery?.reason ?? null } }
+      }
+      if (!item) {
+        if (sameStoredAnswer) {
+          return { ok: true, duplicate: true, decision: storedBefore, itemId, bindingVersion: seen, nativeApproval: false, deliveredToSession: false, delivery: storedDelivery, continuation: { status: storedDelivery?.status ?? null, reason: storedDelivery?.reason ?? null } }
+        }
+        throw pendingStaleError('收件箱中没有该待决事项，或已过期/不属于当前空间，未记录。请刷新后重新核对并选择。')
+      }
+      if (item.nativeApproval) throw new Error('原生审批不在收件箱处理，请打开来源会话使用 DSH 原生审批。')
+      // The event is rebuilt only from the live server item. The client submits
+      // the opaque version it actually displayed; any change to source, original
+      // text, option content/descriptions, availability or basis changes that version.
+      const event = pendingBindingEventOf(item)
+      const expectedVersion = pendingVersionOf(event)
+      const seenVersion = seen
+      if (seenVersion === '') {
+        throw pendingStaleError('该待决事项缺少所见版本标识，未记录。请刷新后重新核对并选择。')
+      }
+      if (!matchesPendingVersion(seenVersion, expectedVersion)) {
+        throw pendingStaleError('该待决事项的来源、原文或选项已变化，未记录刚才的选择。请刷新后重新核对并选择。')
+      }
+      if (!item.answerable) throw new Error('该事项缺少可核对的原文或方案，请打开来源入口处理。')
+      if (!['choose', 'agree', 'reject', 'supplement'].includes(kind)) throw new Error(`未知的决定类型：${String(kind)}`)
+      if (kind === 'supplement' && typeof payload.note === 'string' && payload.note.trim() === '') throw new Error('补充意见不能为空。')
+      const result = this.decisions.decide(event, { ...payload, bindingVersion: expectedVersion })
+      const continuation = await answerContinuationOf(this).continueAfterAnswer({ item, event, decision: result.decision, viewer: view })
+      const decision = continuation.decision ?? result.decision
+      return {
+        ...result,
+        decision,
+        itemId: item.id,
+        bindingVersion: expectedVersion,
+        nativeApproval: false,
+        deliveredToSession: continuation.deliveredToSession === true,
+        delivery: continuation.delivery ?? null,
+        continuation: { status: continuation.status ?? null, reason: continuation.reason ?? null },
+      }
+    } catch (error) { throw toRemoteError(error) }
+  }
+
   /**
    * Read-only task detail (T43a). Derives one managed issue's detail from the same
    * durable evidence as the board: intake record (requirement excerpt, saved plan,
@@ -879,10 +1002,10 @@ export class HiveRemoteService extends TypertRemoteService {
     } catch (error) { throw toRemoteError(error) }
   }
 
-  nativeServices() {
-    const get = name => (typeof this.ctx?.get === 'function' ? this.ctx.get(name) : this.ctx?.[name])
-    return { sessionController: get('sessionController'), agents: get('agents'), subagents: get('subagents'), jobs: get('jobs') }
-  }
+  nativeServices() { return nativeServicesOf(this) }
+
+  /** #209: build once over the same ledger/stores when a fixture did not wire one. */
+  answerContinuationFor() { return answerContinuationOf(this) }
 
   /**
    * T43c native stop from the task board: cancels the managed session's active
@@ -1408,7 +1531,7 @@ export class HiveRemoteService extends TypertRemoteService {
   }
 }
 
-const REMOTE_EXPORTS = ['inspectionHistory', 'inspectionSession', 'inspectionTargets', 'inspectionSetTargetPaused', 'inspectionCheckNow', 'snapshot', 'inspectWorkspace', 'branches', 'createSpace', 'updateSpace', 'managerChat', 'managerHandoverStatus', 'managerHandover', 'managerConfigure', 'managerBrief', 'managerOldSession', 'managerResultArrive', 'managerResults', 'managerResultDeliver', 'managerRecover', 'managerRecoverSession', 'managerRecoveryStatus', 'ownerHandoverStatus', 'ownerHandover', 'ownerConfigure', 'ownerBrief', 'ownerOldSession', 'ownerConsultations', 'ownerRecover', 'ownerRecoverSession', 'ownerRecoveryStatus', 'deleteSpace', 'enableHomeRepo', 'bindWorkspace', 'setRepoDescriptionInitOnBind', 'updateRepository', 'board', 'capacity', 'setCapacityDefault', 'setCapacityOverride', 'setReviewCapacityDefault', 'setReviewCapacityOverride', 'setCapacityPaused', 'stopIssue', 'continueIssue', 'taskDetail', 'adjustTaskPriority', 'inbox', 'reminderRules', 'saveReminderRule', 'setReminderRuleEnabled', 'deleteReminderRule', 'eventNotificationRules', 'saveEventNotificationRule', 'setEventNotificationRuleEnabled', 'deleteEventNotificationRule', 'handoff', 'inboxDecide', 'inboxMarkRead', 'onboarding', 'completeOnboarding', 'skipOnboarding', 'capabilities', 'markInboxRead', 'actionAuthorization']
+const REMOTE_EXPORTS = ['inspectionHistory', 'inspectionSession', 'inspectionTargets', 'inspectionSetTargetPaused', 'inspectionCheckNow', 'snapshot', 'inspectWorkspace', 'branches', 'createSpace', 'updateSpace', 'managerChat', 'managerHandoverStatus', 'managerHandover', 'managerConfigure', 'managerBrief', 'managerOldSession', 'managerResultArrive', 'managerResults', 'managerResultDeliver', 'managerRecover', 'managerRecoverSession', 'managerRecoveryStatus', 'ownerHandoverStatus', 'ownerHandover', 'ownerConfigure', 'ownerBrief', 'ownerOldSession', 'ownerConsultations', 'ownerRecover', 'ownerRecoverSession', 'ownerRecoveryStatus', 'deleteSpace', 'enableHomeRepo', 'bindWorkspace', 'setRepoDescriptionInitOnBind', 'updateRepository', 'board', 'capacity', 'setCapacityDefault', 'setCapacityOverride', 'setReviewCapacityDefault', 'setReviewCapacityOverride', 'setCapacityPaused', 'stopIssue', 'continueIssue', 'taskDetail', 'adjustTaskPriority', 'inbox', 'inboxPriority', 'inboxAnswerPending', 'reminderRules', 'saveReminderRule', 'setReminderRuleEnabled', 'deleteReminderRule', 'eventNotificationRules', 'saveEventNotificationRule', 'setEventNotificationRuleEnabled', 'deleteEventNotificationRule', 'handoff', 'inboxDecide', 'inboxMarkRead', 'onboarding', 'completeOnboarding', 'skipOnboarding', 'capabilities', 'markInboxRead', 'actionAuthorization']
 for (const method of REMOTE_EXPORTS) {
   Remote({ name: method })(HiveRemoteService.prototype[method], {
     name: method,
@@ -1418,6 +1541,6 @@ for (const method of REMOTE_EXPORTS) {
   })
 }
 
-export function registerHiveRemote(ctx, { store, workspaceRegistry, intakeStore = null, executionStore = null, capacityService = null, onboardingStore = null, modelSettings = null, supervisionConfig = null, reminders = null, eventNotifications = null, supervisionEntries = null, supervision = null, diagnosis = null, inboxReads = null, decisions = null, candidateStore = null, mainSettleStore = null, executionPrStore = null, reviewStore = null, mergeStore = null, repoDescriptions = null, discovery = null, startAuthorizationStore = null, managerHandover = null, ownerHandover = null, managerHandoverStore = null, ownerHandoverStore = null, lifecycle = null, canActSpace = null, queueAuthority = null, workRecordStore = null }) {
-  return new HiveRemoteService(ctx, { store, workspaceRegistry, intakeStore, executionStore, capacityService, onboardingStore, modelSettings, supervisionConfig, reminders, eventNotifications, supervisionEntries, supervision, diagnosis, inboxReads, decisions, candidateStore, mainSettleStore, executionPrStore, reviewStore, mergeStore, repoDescriptions, discovery, startAuthorizationStore, managerHandover, ownerHandover, managerHandoverStore, ownerHandoverStore, lifecycle, canActSpace, queueAuthority, workRecordStore })
+export function registerHiveRemote(ctx, { store, workspaceRegistry, intakeStore = null, executionStore = null, capacityService = null, onboardingStore = null, modelSettings = null, supervisionConfig = null, reminders = null, eventNotifications = null, supervisionEntries = null, supervision = null, diagnosis = null, inboxReads = null, decisions = null, answerContinuation = null, lifecycleGate = null, candidateStore = null, mainSettleStore = null, executionPrStore = null, reviewStore = null, mergeStore = null, repoDescriptions = null, discovery = null, startAuthorizationStore = null, managerHandover = null, ownerHandover = null, managerHandoverStore = null, ownerHandoverStore = null, lifecycle = null, canActSpace = null, queueAuthority = null, workRecordStore = null }) {
+  return new HiveRemoteService(ctx, { store, workspaceRegistry, intakeStore, executionStore, capacityService, onboardingStore, modelSettings, supervisionConfig, reminders, eventNotifications, supervisionEntries, supervision, diagnosis, inboxReads, decisions, answerContinuation, lifecycleGate, candidateStore, mainSettleStore, executionPrStore, reviewStore, mergeStore, repoDescriptions, discovery, startAuthorizationStore, managerHandover, ownerHandover, managerHandoverStore, ownerHandoverStore, lifecycle, canActSpace, queueAuthority, workRecordStore })
 }

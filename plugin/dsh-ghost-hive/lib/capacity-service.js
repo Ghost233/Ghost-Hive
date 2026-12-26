@@ -247,6 +247,7 @@ export function createCapacityService(ctx, deps, config = {}) {
   const stopController = startAuthorization
     ? createInFlightAuthorizationStop({ executionStore, intakeStore, authorization: startAuthorization, nativeServices, signal: () => AbortSignal.timeout(8_000) })
     : null
+  const answerContinuation = config.answerContinuation ?? null
 
   // T21 resume-from-evidence (deterministic, model-free, supervision-off identical):
   // the sync screener re-examines every settled round inside reserve(); before any
@@ -490,6 +491,12 @@ export function createCapacityService(ctx, deps, config = {}) {
   async function dispatchDefault({ entry, space, intake, slot, deliveryId, resume, instruction }) {
     if (resume && !gateOpen()) throw skipResume('hive-disabled', 'Hive 已停用，等待人工继续')
     const n = nativeServices()
+    // #209: an inbox answer resuming real development uses the granted slot to
+    // steer ONLY the original pending request, never a new generic prompt.
+    if (resume && resume.kind === 'answer') {
+      if (!answerContinuation || typeof answerContinuation.dispatchAnswerPlan !== 'function') throw skipResume('answer-unavailable', '答复接续服务未接入，保留队列')
+      return answerContinuation.dispatchAnswerPlan({ space, intake, slot, plan: resume, executionStore, intakeStore, nativeServices: n })
+    }
     let decision = null
     // Refuse a stale/denied NEW start before any worktree or seat side effect.
     let startVerdict = null
@@ -884,6 +891,7 @@ export function createCapacityService(ctx, deps, config = {}) {
     // explicitly marked as history and never scheduled again.
     spaceLifecycle: resolveSpaceLifecycle,
     resumeOf: typeof config.capacityResumeOverride === 'function' ? config.capacityResumeOverride : screenResume,
+    answerOf: typeof config.capacityAnswerOverride === 'function' ? config.capacityAnswerOverride : (answerContinuation ? (entry, intake, execution) => answerContinuation.planFor({ entry, intake, execution }) : null),
     dispatch: typeof config.capacityDispatchOverride === 'function' ? config.capacityDispatchOverride : dispatchDefault,
     verifiedProviders: providerVerifier,
     confirmationOf,
@@ -1372,6 +1380,15 @@ export function createCapacityService(ctx, deps, config = {}) {
       // let it quiesce so a caller's following tick sees settled decisions.
       await settleAuthorizationRefresh()
       return { ...summary, results }
+    },
+    /** #209: targeted answer continuation; never grants an unrelated waiting ticket. */
+    async continueAnswer(decisionId) {
+      if (typeof decisionId !== 'string' || decisionId === '') return { granted: [], results: [], handled: false }
+      if (!gateOpen()) { block('capacity-answer'); return { granted: [], results: [], skipped: [{ reason: 'hive-disabled' }], handled: true } }
+      const { pending, ...summary } = capacityBackfill.start({ answerOnlyDecisionId: decisionId })
+      noteStarted(pending)
+      const results = await Promise.all(pending)
+      return { ...summary, results, handled: true }
     },
     /** Called by the real store mutation hooks after a committed intake write. */
     notifyIntakeMutation() {

@@ -42,6 +42,7 @@
     "lib/pr-followup/*.js",
     "lib/automation/*.js",
     "lib/ci/*.js",
+    "lib/inbox/*.js",
     "cordis.patch.yml",
     "locale/*.json",
     "docs",

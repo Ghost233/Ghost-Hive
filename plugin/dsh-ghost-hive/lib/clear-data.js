@@ -52,7 +52,7 @@ function clearHiveCache(stateDir, rmSync) {
 
 export function createClearDataHandler({
   store, intakeStore = null, executionStore = null, worktreeStore = null,
-  reminders = null, eventNotifications = null, consult = null, workRecordStore = null, pollStore = null, prFollowupStore = null, ciStore = null, followUpStore = null, automationStore = null, pollService = null, exchange = null, managerHandoverStore = null, ownerHandoverStore = null, repoDescriptions = null, lifecycle = null, discovery = null, deliveryReuse = null, reviewPool = null, arrangementStore = null, stateDir, userQuestions, rmSync = fs.rmSync,
+  decisions = null, reminders = null, eventNotifications = null, consult = null, workRecordStore = null, pollStore = null, prFollowupStore = null, ciStore = null, followUpStore = null, automationStore = null, pollService = null, exchange = null, managerHandoverStore = null, ownerHandoverStore = null, repoDescriptions = null, lifecycle = null, discovery = null, deliveryReuse = null, reviewPool = null, arrangementStore = null, stateDir, userQuestions, rmSync = fs.rmSync,
 }) {
   return async function handleClearData({ agent, rawInput, signal }) {
     if (typeof rawInput === 'string' && rawInput.trim() !== '') {
@@ -120,6 +120,7 @@ export function createClearDataHandler({
       automationStore?.clearAll?.()
       ciStore?.clearAll?.()
       followUpStore?.clearAll?.()
+      decisions?.clearAll?.()
       store.clearAll()
       lifecycle?.clearHistory?.()
     } catch (error) {
@@ -133,13 +134,13 @@ export function createClearDataHandler({
   }
 }
 
-export function registerClearDataCommand(ctx, { store, intakeStore = null, executionStore = null, worktreeStore = null, reminders = null, eventNotifications = null, consult = null, workRecordStore = null, pollStore = null, prFollowupStore = null, ciStore = null, followUpStore = null, automationStore = null, pollService = null, exchange = null, managerHandoverStore = null, ownerHandoverStore = null, repoDescriptions = null, lifecycle = null, discovery = null, deliveryReuse = null, reviewPool = null, arrangementStore = null, stateDir }) {
+export function registerClearDataCommand(ctx, { store, intakeStore = null, executionStore = null, worktreeStore = null, decisions = null, reminders = null, eventNotifications = null, consult = null, workRecordStore = null, pollStore = null, prFollowupStore = null, ciStore = null, followUpStore = null, automationStore = null, pollService = null, exchange = null, managerHandoverStore = null, ownerHandoverStore = null, repoDescriptions = null, lifecycle = null, discovery = null, deliveryReuse = null, reviewPool = null, arrangementStore = null, stateDir }) {
   return ctx.inject(['commands', 'userQuestions'], scope => {
     scope.commands.register({
       name: 'hive-clear-data',
       description: 'Clear Ghost Hive local spaces, bindings, history and owned cache after confirmation',
       recordInput: false,
-      handler: createClearDataHandler({ store, intakeStore, executionStore, worktreeStore, reminders, eventNotifications, consult, workRecordStore, pollStore, prFollowupStore, ciStore, followUpStore, automationStore, pollService, exchange, managerHandoverStore, ownerHandoverStore, repoDescriptions, lifecycle, discovery, deliveryReuse, reviewPool, arrangementStore, stateDir, userQuestions: scope.userQuestions }),
+      handler: createClearDataHandler({ store, intakeStore, executionStore, worktreeStore, decisions, reminders, eventNotifications, consult, workRecordStore, pollStore, prFollowupStore, ciStore, followUpStore, automationStore, pollService, exchange, managerHandoverStore, ownerHandoverStore, repoDescriptions, lifecycle, discovery, deliveryReuse, reviewPool, arrangementStore, stateDir, userQuestions: scope.userQuestions }),
     })
   })
 }

@@ -104,7 +104,14 @@ function summarizeCompaction(events) {
 }
 
 export function summarizeDelivery(events, deliveryId) {
-  const userIndex = events.findIndex(event => event.type === 'user/message' && event.data?.source?.rpcId === deliveryId)
+  const userIndex = events.findIndex(event => {
+    if (event.type !== 'user/message') return false
+    const source = event.data?.source
+    if (source?.rpcId === deliveryId) return true
+    // #209: a native answer to a continued ask_user_question has no rpcId; its
+    // stable call identity is the native receipt that this delivery resumed.
+    return source?.kind === 'user-question-reply' && typeof source.callId === 'string' && deliveryId === 'hive-answer:' + source.callId
+  })
   if (userIndex < 0) return null
   const user = events[userIndex]
   let turn = null
