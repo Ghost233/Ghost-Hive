@@ -591,6 +591,8 @@ export async function assembleFinalCandidate({
     }
 
     const requestOf = (record) => ({
+      // The controlled clone owns the candidate objects, not the account route.
+      repoPath: repoWorkspace,
       worktreePath: repoWorkspace,
       host: identity.host,
       owner: identity.owner,

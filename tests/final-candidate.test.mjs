@@ -248,6 +248,8 @@ function makeFinalPrAdapter({ remote }) {
     prs,
     async create(request) {
       calls.create += 1
+      calls.repoPath = request.repoPath
+      calls.scenePath = request.worktreePath
       await execFileAsync('git', ['-C', request.worktreePath, 'push', remote, request.candidateCommit + ':refs/heads/' + request.head])
       const number = nextNumber++
       const url = 'https://github.com/acme-org/service/pull/' + number
@@ -509,6 +511,8 @@ test('two execution PRs in one repo integrate into exactly one final PR; valid e
   assert.equal(result.created, true)
   const record = result.record
   assert.equal(record.status, 'prepared')
+  assert.equal(scene.finalPrAdapter.calls.repoPath, fs.realpathSync(scene.fixture.checkout))
+  assert.notEqual(scene.finalPrAdapter.calls.scenePath, scene.finalPrAdapter.calls.repoPath)
   assert.equal(record.headCommit, scene.liveIteration().integrationCommit)
   assert.equal(record.headBranch, scene.iteration.branch + '-final')
   const deliveryRef = (await execFileAsync('git', ['ls-remote', scene.fixture.remote, 'refs/heads/' + record.headBranch])).stdout.trim()

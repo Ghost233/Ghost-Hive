@@ -178,6 +178,11 @@ test('classifyHandoffOmission: user pause, pending answer, dependency, external 
   const review = classifyHandoffOmission({ record: makeRecord(), intake: makeIntake(), review: { status: 'fix-requested' }, evidence: { ...QUIET } })
   assert.equal(review.category, 'real-wait')
   assert.equal(review.state, 'review-active')
+  const passed = { status: 'passed', executionId: 'execution-7', currentCandidate: { commit: BASE } }
+  const check = review => classifyHandoffOmission({ record: makeRecord(), intake: makeIntake(), review, evidence: { ...QUIET } })
+  assert.equal(check(passed).state, 'receipt-recorded')
+  assert.equal(check({ ...passed, executionId: 'another' }).category, 'omission')
+  assert.equal(check({ ...passed, currentCandidate: { commit: HEAD } }).category, 'omission')
 })
 
 test('classifyHandoffOmission: existing successful tool receipts do not require another registration', () => {

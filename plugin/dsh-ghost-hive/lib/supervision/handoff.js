@@ -289,6 +289,9 @@ const finish = (category, state, action, reason, extra = {}) => ({
   }
 
   if (!headCommit) return finish('unknown', 'waiting-decision', 'wait', '工作树 HEAD 无法核实，不凭未知证据催促', { evidenceSummary: { ...evidenceSummary, headRead } })
+  if (review?.status === 'passed' && review.executionId === record.id && review.currentCandidate?.commit === headCommit) {
+    return finish('receipt', 'receipt-recorded', 'skip', '当前执行的同一提交已经独立审查通过，无需再次催交。')
+  }
   if (newChecks || commitProgress === 'advanced') {
     return finish('progress', 'progress', 'skip', '已有可信新进展（' + (commitProgress === 'advanced' ? '真实提交前进' : '验收勾选增长') + '），交常规续做队列处理')
   }

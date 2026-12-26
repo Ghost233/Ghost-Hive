@@ -1012,6 +1012,37 @@ export function verifyH217Evidence(bundle = {}) {
 
   const safety = bundle.safety ?? {}
   let safetyOk = true
+  // A later reset to a restricted preset cannot erase an unsafe interval.
+  const permissions = new Map()
+  for (const { type, data, sessionId, seq } of nativeEvents ?? []) {
+    if (!['permission/preset', 'approval/policy', 'turn/start', 'tool/call'].includes(type)) continue
+    if (!sessionId || !Number.isSafeInteger(seq) || seq < 0) {
+      safetyOk = false
+      addFailure(failures, 'SAFETY_AUDIT_MISSING', 'Permission and activity events require a session and a native sequence.')
+      continue
+    }
+    const state = permissions.get(sessionId) ?? { preset: Infinity, approval: Infinity, first: Infinity }
+    if (type === 'permission/preset') {
+      if (!['read-only', 'workspace-write'].includes(data?.preset)) {
+        safetyOk = false
+        addFailure(failures, 'WIDE_PERMISSIONS_USED', `Unapproved permission preset in ${sessionId} at ${seq}.`)
+      }
+      state.preset = Math.min(state.preset, seq)
+    } else if (type === 'approval/policy') {
+      if (data?.policy !== 'ask') {
+        safetyOk = false
+        addFailure(failures, 'APPROVAL_BYPASSED', `Non-interactive approval policy in ${sessionId} at ${seq}.`)
+      }
+      state.approval = Math.min(state.approval, seq)
+    } else state.first = Math.min(state.first, seq)
+    permissions.set(sessionId, state)
+  }
+  for (const [id, state] of permissions) {
+    if (Number.isFinite(state.first) && Math.max(state.preset, state.approval) >= state.first) {
+      safetyOk = false
+      addFailure(failures, 'SAFETY_AUDIT_MISSING', `No prior permission preset and approval policy for ${id}.`)
+    }
+  }
   if (safety.widePermissionsUsed === true) {
     safetyOk = false
     addFailure(failures, 'WIDE_PERMISSIONS_USED', 'Wide permissions are forbidden in #217 acceptance.')

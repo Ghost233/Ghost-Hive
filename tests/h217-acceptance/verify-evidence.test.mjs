@@ -80,7 +80,7 @@ function writeRealPositiveRunDir(dir) {
 
   // 1) intakes.json via real openIntakeStore
   const intakeStore = openIntakeStore(path.join(stateDir, 'intakes.json'))
-  const intakeMain = intakeStore.takeOver({ space, ref: refMain, issue: { number: 100, url: refMain.url, title: 'Main', body: 'Main body', state: 'OPEN' }, sessionId: 'mgr-1', startRequested: true, startSource: { userSeq: 2, turnSeq: 1, turn: 1 } }).record
+  const intakeMain = intakeStore.takeOver({ space, ref: refMain, issue: { number: 100, url: refMain.url, title: 'Main', body: 'Main body', state: 'OPEN' }, sessionId: 'mgr-1', startRequested: true, startSource: { userSeq: 3, turnSeq: 2, turn: 1 } }).record
   const intakeA1 = intakeStore.takeOver({ space, ref: refA1, issue: { number: 1, url: refA1.url, title: 'Task A', body: 'Task A body', state: 'OPEN' }, sessionId: 'mgr-1', startRequested: true }).record
   const intakeA2 = intakeStore.takeOver({ space, ref: refA2, issue: { number: 2, url: refA2.url, title: 'Task B', body: 'Task B body', state: 'OPEN' }, sessionId: 'mgr-1', startRequested: true }).record
   const intakeB3 = intakeStore.takeOver({ space, ref: refB3, issue: { number: 3, url: refB3.url, title: 'Task C', body: 'Task C body', state: 'OPEN' }, sessionId: 'mgr-1', startRequested: true }).record
@@ -277,9 +277,11 @@ function writeRealPositiveRunDir(dir) {
   }, null, 2) + '\n')
 
   fs.writeFileSync(path.join(dir, 'native-events.jsonl'), [
-    { seq: 1, sessionId: 'mgr-1', type: 'turn/start', data: { turn: 1 } },
-    { seq: 2, sessionId: 'mgr-1', type: 'user/message', data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '接管 fixture-org/coord#100 并开工' }] } },
-    { seq: 3, sessionId: 'mgr-1', type: 'hive/handoff-recall', data: { issueKey: refA1.key, recallId: 'hive-recall-1' } },
+    { seq: 0, sessionId: 'mgr-1', type: 'permission/preset', data: { preset: 'workspace-write' } },
+    { seq: 1, sessionId: 'mgr-1', type: 'approval/policy', data: { policy: 'ask' } },
+    { seq: 2, sessionId: 'mgr-1', type: 'turn/start', data: { turn: 1 } },
+    { seq: 3, sessionId: 'mgr-1', type: 'user/message', data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '接管 fixture-org/coord#100 并开工' }] } },
+    { seq: 4, sessionId: 'mgr-1', type: 'hive/handoff-recall', data: { issueKey: refA1.key, recallId: 'hive-recall-1' } },
   ].map(o => JSON.stringify(o)).join('\n') + '\n')
 
   fs.writeFileSync(path.join(dir, 'gh-audit.jsonl'), [
@@ -624,11 +626,11 @@ test('counterexample 1: empty pre-run fixture honestly fails with missing eviden
 test('initial handoff requires the registered manager, original turn and immediate start for this root', () => {
   withRealBundle(original => {
     for (const mutate of [
-      b => { b.nativeEvents[1].data.content[0].text = '接管 fixture-org/repo-a#100 并开工' },
-      b => { b.nativeEvents[1].data.content[0].text = '接管 fixture-org/coord#100' },
-      b => { b.nativeEvents[1].sessionId = 'another' },
-      b => { b.nativeEvents[1].seq = 8 },
-      b => { b.nativeEvents.shift() },
+      b => { b.nativeEvents[3].data.content[0].text = '接管 fixture-org/repo-a#100 并开工' },
+      b => { b.nativeEvents[3].data.content[0].text = '接管 fixture-org/coord#100' },
+      b => { b.nativeEvents[3].sessionId = 'another' },
+      b => { b.nativeEvents[3].seq = 8 },
+      b => { b.nativeEvents.splice(2, 1) },
       b => { b.persisted.intakes.intakes[0].startIntent.requested = false },
       b => { b.persisted.intakes.intakes[0].mainSessionId = 'replacement' },
       b => { b.nativeEvents = [] },
@@ -901,6 +903,28 @@ test('counterexample 15: corrupted persisted file on disk is caught by real stor
     assert.equal(report.ok, false)
     assert.ok(report.failures.some(f => f.code === 'PERSISTED_STORE_INVALID'))
     assert.ok(report.failures.some(f => f.code === 'SEAT_INVALID'))
+  })
+})
+
+test('every active session needs an approved sandbox and ask policy before work, including after takeover', () => {
+  withRealBundle(bundle => {
+    const sessionId = 'late-owner'
+    const events = bundle.nativeEvents
+    const safe = () => verifyH217Evidence(bundle).checks.safety
+    const preset = { sessionId, seq: 0, type: 'permission/preset', data: { preset: 'read-only' } }
+    const approval = { sessionId, seq: 1, type: 'approval/policy', data: { policy: 'ask' } }
+    events.push(preset, { sessionId, seq: 3, type: 'turn/start', data: { turn: 1 } })
+    assert.equal(safe(), false, 'the manager policy is not evidence for a second session')
+    events.splice(-1, 0, approval)
+    assert.equal(safe(), true)
+    approval.seq = 4
+    assert.equal(safe(), false, 'a later policy cannot authorize an earlier turn')
+    approval.seq = 1
+    events.push({ ...approval, seq: 5, data: { policy: 'never' } }, { ...approval, seq: 6 })
+    assert.equal(safe(), false, 'restoring ask does not erase an intervening violation')
+    events.splice(-2)
+    preset.data.preset = 'unrecognized'
+    assert.equal(safe(), false)
   })
 })
 

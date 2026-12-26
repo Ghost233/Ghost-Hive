@@ -488,7 +488,9 @@ export async function syncExecution({
   if (initial.sessionId === null) return initial
   const abort = defaultSignal(signal)
 
-  return withKeyLock(syncChains, executionId, async () => {
+  return withKeyLock(syncChains, executionId, () => syncRound(true))
+
+  async function syncRound(canRefresh) {
     let record = executionStore.getById(executionId)
     if (record.sessionId === null) return record
     let events
@@ -600,6 +602,15 @@ export async function syncExecution({
     if (!gate.settled) return executionStore.getById(executionId)
     if (gate.evidence.turns.lastEnd === null || gate.evidence.turns.lastEnd.seq <= delivery.userSeq) return executionStore.getById(executionId)
 
+    // The turn may have ended after the receipt scan but before the idle gate.
+    // Never expose a free seat alongside an active delivery to the reuse picker.
+    if (delivery.endSeq == null) {
+      const latest = executionStore.getById(executionId)
+      const current = roundForSeat(latest)
+      if (!canRefresh || current?.seat.id !== round.seat.id || current.delivery.id !== delivery.id || latest.sessionId !== record.sessionId) return latest
+      return syncRound(false)
+    }
+
     for (let attempt = 1; attempt <= 12; attempt += 1) {
       const barrier = await nativeBarrier({ agents, subagents, sessionId: record.sessionId })
       if (!barrier.available) return executionStore.getById(executionId)
@@ -613,7 +624,7 @@ export async function syncExecution({
       })
     }
     return executionStore.getById(executionId)
-  })
+  }
 }
 
 function reviewFixError(code, message) {

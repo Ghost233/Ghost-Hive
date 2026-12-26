@@ -60,6 +60,18 @@ test('正式入口在真实 defineTool 契约下加载并登记全部工具', ()
   for (const name of WIRED) assert.ok(names.includes(name), `缺少工具 ${name}`)
 })
 
+test('集成合入结果给出子单结算需要的登记编号与实际提交', () => {
+  const { tool } = boot()
+  const record = { id: 'integration-merge-123', repoKey: 'github.com/acme/app', status: 'merged', merge: { commit: 'b'.repeat(40) } }
+  const message = tool('hive_merge_execution_pr').output.render({}, { record })[0].text
+  assert.ok(message.includes('mergeId=' + record.id))
+  assert.ok(message.includes(record.merge.commit))
+  assert.ok(message.includes('hive_settle_integration_merge'))
+  const pending = tool('hive_merge_execution_pr').output.render({}, { record: { ...record, status: 'pending' } })[0].text
+  assert.doesNotMatch(pending, /hive_settle_integration_merge/)
+  assert.doesNotMatch(tool('hive_merge_execution_pr').output.render({}, { record, archivePending: true })[0].text, /hive_settle_integration_merge/)
+})
+
 test('每个工具都有可调用的形态与说明', () => {
   const { captured } = boot()
   for (const item of captured) {

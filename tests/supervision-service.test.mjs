@@ -30,7 +30,7 @@ function makeIntake(number) {
   }
 }
 
-function makeHarness(t, { numbers = [7], capacity = 1, lifecycleGate = null, pendingFirstReview } = {}) {
+function makeHarness(t, { numbers = [7], capacity = 1, lifecycleGate = null, pendingFirstReview, reviewStore } = {}) {
   const dir = tempDir(t)
   const checkout = path.join(dir, 'checkout')
   fs.mkdirSync(checkout)
@@ -116,7 +116,7 @@ function makeHarness(t, { numbers = [7], capacity = 1, lifecycleGate = null, pen
     try { return execFileSync('git', ['-C', worktree, 'rev-parse', 'HEAD'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim() } catch { return null }
   }
   const { capacityService } = createCapacityService(ctx, {
-    pendingFirstReview,
+    pendingFirstReview, reviewStore,
     multiRepo: { allSpaceRepos: s => [s.repo], repositoryKey: repo => repo.remote.host + '/' + repo.remote.owner + '/' + repo.remote.repo },
     store: { getSpace: () => space },
     intakeStore: { listTakeovers: () => structuredClone(intakes) },
@@ -257,6 +257,22 @@ test('a completed round that only announces a next step is recalled to the ORIGI
   assert.equal(h.recordOf(7).handoffRecall.deliveryId, 'hive-recall-7-1')
   await h.capacityService.tick()
   assert.equal(h.prompted.length, 2)
+})
+
+test('a passed candidate cannot wake its own executor as new progress; a later commit still can', async t => {
+  let review = null
+  const h = makeHarness(t, { reviewStore: { getLatestByIssue: () => review } })
+  await h.capacityService.tick()
+  h.settleLatest(7)
+  const commit = h.commit(7, 'feat: first reviewed candidate')
+  review = { executionId: h.recordOf(7).id, status: 'passed', currentCandidate: { commit } }
+  const held = await h.capacityService.start()
+  await Promise.all(held.pending)
+  assert.equal(h.prompted.length, 1, 'already reviewed work is not another progress signal')
+  h.commit(7, 'feat: later genuine progress')
+  const next = await h.capacityService.start()
+  await Promise.all(next.pending)
+  assert.equal(h.prompted[1]?.requestId, 'hive-resume-7-1')
 })
 
 test('the ordinary resume queue waits for the exact candidate being checked for first review', async t => {

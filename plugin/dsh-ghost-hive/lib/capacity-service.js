@@ -346,6 +346,14 @@ export function createCapacityService(ctx, deps, config = {}) {
     return record
   }
 
+  // A passing review has already consumed this exact commit. Keep independent
+  // wake reasons (new checks, cleared dependencies, CI and follow-ups) intact.
+  function planProgress(record, intake, evidence, review) {
+    const reviewed = review?.status === 'passed' && review.executionId === record.id && evidence.headCommit
+      && review.currentCandidate?.commit === evidence.headCommit
+    return planResume({ record, intake, evidence: reviewed ? { ...evidence, commitProgress: 'same' } : evidence })
+  }
+
   function waitingForFirstReview(record, head, decision) {
     return decision?.ci?.state !== 'investigate' && decision?.followup?.state !== 'ready'
       && deps.pendingFirstReview?.(record, head) === true
@@ -372,8 +380,8 @@ export function createCapacityService(ctx, deps, config = {}) {
     const followup = followUpEvidenceFor(intakeRecord, executionRecord, head, ci)
     if (followup) evidence.followup = followup
     const record = trackDependencyWait(executionRecord, effectiveIntake, { readOnly: readOnly === true })
-    const base = planResume({ record, intake: effectiveIntake, evidence })
     const review = reviewOfIssue(intakeRecord.repoKey, intakeRecord.number)
+    const base = planProgress(record, effectiveIntake, evidence, review)
     // While an independent review or a requested fix owns the issue, the generic
     // resume lane never wakes the executor on its own: only the supervised
     // handoff recall (durable request marker + fresh verification below) can.
@@ -652,9 +660,10 @@ export function createCapacityService(ctx, deps, config = {}) {
       }
       intake = currentIntake
       const resumeIntake = withOwningPlan(currentIntake, intakeStore)
-      const baseDecision = planResume({ record, intake: resumeIntake, evidence })
+      const freshReview = reviewOfIssue(intake.repoKey, intake.number)
+      const baseDecision = planProgress(record, resumeIntake, evidence, freshReview)
       if (recall) {
-        const recallDecision = planHandoffRecall({ record, intake: resumeIntake, review: reviewOfIssue(intake.repoKey, intake.number), evidence })
+        const recallDecision = planHandoffRecall({ record, intake: resumeIntake, review: freshReview, evidence })
         if (baseDecision.action === 'resume' && !recallDecision.reviewFixGap) {
           resolveRecallMarker(record.id, 'progress-detected')
           throw skipResume('progress-detected', '复核发现新的可信进展，改由常规续做队列处理')
@@ -674,7 +683,6 @@ export function createCapacityService(ctx, deps, config = {}) {
         deliveryId = decision.deliveryId
         instruction = decision.instruction
       } else {
-        const freshReview = reviewOfIssue(intake.repoKey, intake.number)
         if (!freshReview && waitingForFirstReview(record, headCommitOf(record.worktreePath), baseDecision)) {
           throw skipResume('review-pending', '当前候选正在核验或等候首审，取消普通续做')
         }

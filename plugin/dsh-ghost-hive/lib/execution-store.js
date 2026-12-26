@@ -319,6 +319,7 @@ export function openExecutionStore(filePath) {
       seat.releaseReason = reason
       seat.releaseCount = 1
       seat.evidence = evidence
+      if (reason.startsWith('settled:') && evidence?.gate?.settled === true && evidence.deliveryId === seat.deliveryId) target.status = 'settled'
       target.updatedAt = now
       commit(next)
       return { released: true, seat: structuredClone(seat), record: structuredClone(target) }

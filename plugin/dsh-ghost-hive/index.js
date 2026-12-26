@@ -4394,7 +4394,15 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     },
     output: {
       schema: { type: 'object', additionalProperties: true, properties: { record: { type: 'object', additionalProperties: true, required: true } } },
-      render: (_args, value) => [{ type: 'text', text: '集成合入 ' + (value.record?.repoKey ?? '') + ' ' + (value.record?.status ?? '') }],
+      render: (_args, { record, archivePending }) => {
+        const lines = ['集成合入 ' + (record?.repoKey ?? '') + ' ' + (record?.status ?? '')]
+        if (record?.id) lines.push('mergeId=' + record.id)
+        if (record?.status === 'merged' && record.id && record.merge?.commit) {
+          lines.push('合入提交 ' + record.merge.commit)
+          lines.push(archivePending ? '动作回执待核档，勿重复合入。' : '子单结算请调用 hive_settle_integration_merge，沿用本次 main 和上述 mergeId。')
+        }
+        return [{ type: 'text', text: lines.join('\n') }]
+      },
     },
     async execute(args, exec) {
       const target = resolveExecutedIssueTarget(args.main)

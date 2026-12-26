@@ -130,7 +130,7 @@ export function createGhExecutionPrAdapter({ exec = execFileAsync, env = process
      */
     async create(request) {
       const { worktreePath, host, owner, repo, head, base, candidateCommit, title, body, originUrl = null } = request
-      const cleanEnv = await cleanGhEnv({ worktreePath, host, originUrl })
+      const cleanEnv = await cleanGhEnv({ worktreePath: request.repoPath ?? worktreePath, host, originUrl })
       await pushCandidate({ worktreePath, head, candidateCommit, target: pushTargetFor(request) })
       const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ghost-hive-exec-pr-'))
       try {

@@ -370,6 +370,27 @@ test('a passive context notice does not hold a completed seat, queued and steeri
   assert.deepEqual(session.state.queue, [context])
 })
 
+test('a native end between receipt scan and idle check is persisted before releasing for reuse', async t => {
+  const deps = makeDeps(t)
+  const ctl = deps.sessionController
+  ctl.setNextPromptMode('hold')
+  const execution = await deps.dispatch()
+  const read = ctl.events.bind(ctl)
+  let ended = false
+  ctl.events = async (...args) => {
+    const page = await read(...args)
+    if (!ended) { ended = true; ctl.finishTurn(execution.sessionId) }
+    return page
+  }
+  const synced = await deps.sync()
+  assert.equal(synced.seats.at(-1).status, 'released')
+  assert.equal(synced.deliveries.at(-1).status, 'observed')
+  assert.equal(synced.deliveries.at(-1).endKind, 'completed')
+  assert.equal(synced.deliveries.at(-1).endSeq, synced.seats.at(-1).evidence.turns.lastEnd.seq)
+  assert.equal(synced.status, 'settled')
+  assert.equal(deps.record().seats.at(-1).releaseCount, 1)
+})
+
 test('a settled delivery stops after one release and cannot release a replacement seat during the barrier', async t => {
   for (const replace of [false, true]) {
     const deps = makeDeps(t)

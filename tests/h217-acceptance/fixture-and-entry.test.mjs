@@ -214,6 +214,34 @@ test('REST payloads bind to a real bare head, preserve concurrent comments and m
   })
 })
 
+test('a final PR pushed from a temporary clone uses the bound repository profile for gh', async () => {
+  const { createGhExecutionPrAdapter } = await import('../../plugin/dsh-ghost-hive/lib/execution-pr-adapter.js')
+  await withFixture(async root => {
+    const m = await createH217MultiRepoFixture({ outDir: path.join(root, 'scene') })
+    const slug = 'fixture-org/repo-b'
+    const tmp = path.join(m.root, 'tmp')
+    fs.mkdirSync(tmp, { recursive: true })
+    const scene = path.join(tmp, 'candidate')
+    const bare = m.bareRepos[slug]
+    execFileSync('git', ['clone', '--quiet', '-b', 'dev', bare, scene])
+    const git = (...args) => execFileSync('git', ['-C', scene, ...args], { encoding: 'utf8' }).trim()
+    git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@local.invalid', 'commit', '--allow-empty', '-m', 'candidate')
+    const env = { ...process.env, TMPDIR: tmp, HIVE_H217_GH_STORE: m.ghStorePath, HIVE_H217_GH_LOG: m.ghLogPath,
+      HIVE_H217_BARE_MAP: JSON.stringify(m.bareRepos), HIVE_H217_GH_PROFILES: JSON.stringify(m.ghProfiles) }
+    const adapter = createGhExecutionPrAdapter({ env, ghPath: path.join(m.binDir, 'gh'), pushUrl: bare })
+    const old = process.env.TMPDIR
+    try {
+      process.env.TMPDIR = tmp
+      const request = { host: 'github.com', owner: 'fixture-org', repo: 'repo-b', head: 'final/one', base: 'dev', title: 'fixture',
+        candidateCommit: git('rev-parse', 'HEAD'), originUrl: 'https://github.com/' + slug + '.git', worktreePath: scene, repoPath: m.checkouts[slug] }
+      const receipt = await adapter.create(request)
+      const state = JSON.parse(fs.readFileSync(m.ghStorePath))
+      assert.equal(state.prs[slug + '#' + receipt.number].head.sha, request.candidateCommit)
+      assert.equal(state.events.at(-1).profileLogin, 'fixture-carol')
+    } finally { if (old === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = old }
+  })
+})
+
 test('fixture close is attributable through the production issue adapter only once per transition', async () => {
   const { createGhIntegrationSettleAdapter } = await import('../../plugin/dsh-ghost-hive/lib/integration-settle-adapter.js')
   const { readCloseWatermark, verifyCloseAttribution } = await import('../../plugin/dsh-ghost-hive/lib/final-merge.js')
@@ -342,7 +370,10 @@ test('real native plugin entry succeeds single handoff via controlled credential
     const report = verifyH217Evidence(handoff.evidenceBundle)
     assert.equal(report.ok, false)
     assert.equal(report.checks.singleInitialHandoff, true)
-    assert.equal(report.checks.safety, true)
+    // The entry-only fixture has no native permission or approval events.
+    assert.equal(report.checks.safety, false)
+    assert.ok(report.failures.some(f => f.code === 'SAFETY_AUDIT_MISSING' && f.message.includes('h217-manager-session-1')))
+    assert.equal(report.failures.some(f => ['APPROVAL_BYPASSED', 'WIDE_PERMISSIONS_USED', 'SECRET_MATERIAL_EXPOSED', 'NON_FIXTURE_REMOTE'].includes(f.code)), false)
     assert.ok(report.failures.some(f => f.code === 'HANDOFF_OMISSION_MISSING'))
     assert.ok(report.failures.some(f => f.code === 'CI_FAILURE_NOT_OBSERVED'))
     assert.ok(report.failures.some(f => f.code === 'WAIT_CYCLE_MISSING'))
