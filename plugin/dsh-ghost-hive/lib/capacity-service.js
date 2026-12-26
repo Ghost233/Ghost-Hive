@@ -13,7 +13,7 @@ import { prepareRepairReuse } from './reuse/executor-reuse.js'
 import { openCapacityBackfill } from './scheduler.js'
 import { evaluateOwnerArrangement, arrangementHoldOfEntry } from './owner/arrangement.js'
 import { openCapacitySettings } from './capacity-settings.js'
-import { heldFromExecutions, DEFAULT_CAPACITY } from './capacity.js'
+import { heldFromExecutions, planCapacity, DEFAULT_CAPACITY } from './capacity.js'
 import { spaceLifecycleOf } from './lifecycle.js'
 import { withOwningPlan, planResume, resumeDispatchMetadata, planManualGate, summarizeUserTurns, boardContinueAutomaticIds, dependencyPlanStateOf, dependencyWaitStampOf, sameDependencyWaitPlan } from './resume-guidance.js'
 import { readGitHubIssue, readGitHubSubIssuesPage } from './github-issue.js'
@@ -1337,6 +1337,19 @@ export function createCapacityService(ctx, deps, config = {}) {
     if (state !== null && state !== undefined && state !== 'active' && state !== 'remove-requested') return { allowed: false, paused: true, reason: 'space-' + state }
     return { allowed: true }
   }
+  // The review service checks authorization before admission. Re-plan just
+  // before acquisition too: session switching can yield to another dispatch.
+  function reviewFixRoom(review) {
+    const snap = capacityBackfill.snapshot()
+    if (snap.paused || settings?.paused()) return { allowed: false, reason: 'capacity-paused' }
+    if (snap.free <= 0) return { allowed: false, reason: 'capacity' }
+    const plan = planCapacity({
+      capacity: snap.capacity, held: [...heldFromExecutions(executionStore.list()), ...snap.reservations],
+      candidates: [{ issueKey: review.issueKey, spaceId: review.spaceId, ready: true, dispatchable: true, resources: sources.resourcesOf(review) }],
+    })
+    if (plan.granted.length) return { allowed: true, slot: plan.granted[0].slot }
+    return { allowed: false, reason: plan.skipped[0]?.reason === 'exclusive' ? 'resource-conflict' : 'capacity' }
+  }
   const reviewAutoFix = reviewStore && typeof reviewStore.list === 'function'
     ? createReviewAutoFix({
         reviewStore,
@@ -1344,23 +1357,19 @@ export function createCapacityService(ctx, deps, config = {}) {
         intakeStore,
         nativeServices,
         canAct: reviewCanAct,
-        capacity: () => {
-          if (settings?.paused()) return { allowed: false, reason: 'capacity-paused' }
-          const snap = capacityBackfill.snapshot()
-          if (snap.free <= 0) return { allowed: false, reason: 'capacity' }
-          return { allowed: true }
-        },
+        capacity: reviewFixRoom,
         acquireSeat: ({ review, round }) => {
           if (!gateOpen()) return { granted: false, reason: 'hive-disabled', paused: true }
           if (settings?.paused()) return { granted: false, reason: 'capacity-paused', paused: true }
           const state = resolveSpaceLifecycle(review.spaceId)
           if (state !== null && state !== undefined && state !== 'active' && state !== 'remove-requested') return { granted: false, reason: 'space-' + state, paused: false }
-          if (capacityBackfill.snapshot().free <= 0) return { granted: false, reason: 'capacity', retryable: true }
+          const room = reviewFixRoom(review)
+          if (!room.allowed) return { granted: false, reason: room.reason, retryable: true }
           try {
             const acquired = executionStore.acquireSeat({
               space: { id: review.spaceId },
               intake: { repoKey: review.repoKey, number: review.number },
-              slot: { slotId: 'review-fix-' + review.id + '-' + round.round, status: 'granted', spaceId: review.spaceId, issueKey: review.issueKey, resources: [] },
+              slot: { ...room.slot, slotId: 'review-fix-' + review.id + '-' + round.round },
             })
             return { granted: true, seatId: acquired.seat?.id ?? null }
           } catch (error) {

@@ -592,14 +592,29 @@ test('full capacity queues the fix and a freed seat delivers once; formal handof
   assert.equal(strangerScene.sessionController.prompts.length, 0)
 })
 
-test('the real capacity service queues a review fix at full capacity, delivers once when a seat frees and resumes from a pause once', async (t) => {
+test('the real capacity service queues a review fix at full capacity, delivers once when a seat frees and resumes from a pause once', t => exerciseQueuedFix(t, 'capacity'))
+
+test('a spare seat cannot bypass a declared resource held by another ticket; retry preserves the resource', t => exerciseQueuedFix(t, 'held'))
+
+test('a resource claimed during repair preflight is rechecked before acquiring the seat', t => exerciseQueuedFix(t, 'race'))
+test('a pending reservation blocks a conflicting repair even before the competing dispatch starts', t => exerciseQueuedFix(t, 'reservation'))
+
+async function exerciseQueuedFix(t, blocker) {
+  const exclusive = blocker !== 'capacity'
   const scene = await makeScene(t)
   await commitFile(scene.worktree, 'feature.js', 'export const value = 1\n', 'feat: candidate')
   const started = await scene.start()
   const reviewId = started.record.id
   await scene.failRound(reviewId, '缺少失败路径')
-  const otherIntake = { ...makeIntake(), id: 'intake-other', number: 136 }
-  const other = scene.executionStore.acquireSeat({ space: scene.space, intake: otherIntake, slot: { slotId: 'slot-other', status: 'granted', spaceId: scene.space.id, issueKey: otherIntake.repoKey + '#' + otherIntake.number } })
+  const otherIntake = { ...makeIntake(), id: 'intake-other', number: 136, queue: { ready: true } }
+  const resource = JSON.stringify([scene.space.id, 'text-maintainer'])
+  const getPlanHandoff = ({ issueKey }) => exclusive ? { issueKeys: [issueKey], plan: {
+    dispatch: { started: true }, authorization: { mode: 'allowlist' },
+    items: [{ key: issueKey, authorization: { authorized: true }, declarations: { resources: ['text-maintainer'] } }],
+  } } : null
+  const holdOther = () => scene.executionStore.acquireSeat({ space: scene.space, intake: otherIntake, slot: { slotId: 'slot-other', resources: exclusive ? [resource] : [], status: 'granted', spaceId: scene.space.id, issueKey: otherIntake.repoKey + '#' + otherIntake.number } })
+  let other = blocker === 'race' || blocker === 'reservation' ? null : holdOther()
+  let pending = []
   const fakeCtx = {
     get(name) { return { sessionController: scene.sessionController, agents: {}, subagents: {}, jobs: {} }[name] },
     on() {}, effect() {}, inject() {},
@@ -607,13 +622,13 @@ test('the real capacity service queues a review fix at full capacity, delivers o
   const settingsPath = path.join(scene.root, 'state', 'capacity.json')
   const service = createCapacityService(fakeCtx, {
     store: { getSpace: () => ({ id: scene.space.id, name: scene.space.name, status: 'active' }), isRemovedSpace: () => false },
-    intakeStore: { listTakeovers: () => [], getTakeover: ref => ref.repoKey === scene.intake.repoKey && ref.number === scene.intake.number ? structuredClone(scene.intake) : undefined },
+    intakeStore: { getPlanHandoff, listTakeovers: () => blocker === 'reservation' ? [otherIntake] : [], getTakeover: ref => ref.repoKey === scene.intake.repoKey && ref.number === scene.intake.number ? structuredClone(scene.intake) : undefined },
     executionStore: scene.executionStore,
     reviewStore: scene.reviewStore,
     worktreeStore: null,
     nativeServices: () => ({ sessionController: scene.sessionController, agents: {}, subagents: {}, jobs: {} }),
   }, {
-    capacity: 1,
+    capacity: exclusive ? 2 : 1,
     capacitySettingsPath: settingsPath,
     capacityDispatchOverride: async () => ({ seat: 'released' }),
     capacityResolveSpace: () => scene.space,
@@ -622,14 +637,21 @@ test('the real capacity service queues a review fix at full capacity, delivers o
     capacityReviewStore: scene.reviewStore,
   })
   assert.ok(service.capacityService?.reviewAutoFix)
-  const queued = await service.capacityService.reviewAutoFix.trigger({ reviewId, roundNumber: 1 })
+  if (blocker === 'reservation') {
+    pending = service.capacityBackfill.start().pending
+    assert.equal(pending.length, 1)
+  }
+  const attempt = service.capacityService.reviewAutoFix.trigger({ reviewId, roundNumber: 1 })
+  if (blocker === 'race') other = holdOther()
+  const queued = await attempt
+  await Promise.all(pending)
   assert.equal(queued.queued, true)
-  assert.equal(queued.autoFix.reason, 'capacity')
+  assert.equal(queued.autoFix.reason, exclusive ? 'resource-conflict' : 'capacity')
   assert.equal(scene.sessionController.prompts.length, 0)
   assert.equal(scene.executionStore.getById(scene.executionId).seats.at(-1).status, 'released')
   // Pause while queued: a freed seat still must not send until an explicit resume.
   service.capacityService.pause()
-  scene.executionStore.releaseSeat(other.record.id, { reason: 'settled:other-turn-ended' })
+  if (other) scene.executionStore.releaseSeat(other.record.id, { reason: 'settled:other-turn-ended' })
   await service.capacityService.tick()
   assert.equal(scene.sessionController.prompts.length, 0)
   assert.equal(scene.record(reviewId).rounds[0].autoFix.status, 'queued')
@@ -640,6 +662,7 @@ test('the real capacity service queues a review fix at full capacity, delivers o
   assert.equal(scene.sessionController.prompts[0].sessionId, 'session-executor')
   const delivered = scene.record(reviewId).rounds[0].autoFix
   assert.equal(delivered.status, 'sent')
+  assert.deepEqual(scene.executionStore.getById(scene.executionId).seats.at(-1).resources, exclusive ? [resource] : [])
   assert.equal(scene.executionStore.getById(scene.executionId).seats.at(-1).status, 'held')
   assert.equal(scene.executionStore.getById(scene.executionId).seats.at(-1).deliveryId, delivered.deliveryId)
   await service.capacityService.tick()
@@ -649,7 +672,8 @@ test('the real capacity service queues a review fix at full capacity, delivers o
   await service.capacityService.tick()
   assert.equal(scene.sessionController.prompts.length, 1)
   assert.equal(scene.executionStore.getById(scene.executionId).deliveries.length, 1)
-})
+}
+
 test('native test evidence is read from the transferred current executor session, not the original one', async (t) => {
   const scene = await makeScene(t)
   await commitFile(scene.worktree, 'feature.js', 'export const value = 1\n', 'feat: candidate')
