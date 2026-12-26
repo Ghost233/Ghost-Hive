@@ -17,6 +17,7 @@ import { HISTORY_RETENTION_MS, filterHistoryEvents, isHistoryExpired } from './r
 import { spaceLifecycleOf } from './store.js'
 import { allSpaceRepos, repositoryKey, resolveRepository } from './multi-repo.js'
 import { resolveCurrentRoleSession, ticketRef, recordMatchesTicket } from './routing/address.js'
+import { isBusinessRepo } from './standalone/model.js'
 
 const MAX_ATTEMPTS = 8
 // #139 user-managed timed inbox reminders reuse this ledger and the ONE slow
@@ -58,9 +59,10 @@ export function noticeMessage(content, source) {
  * (or single-repo) workspace. The takeover session is never a fallback.
  */
 export function resolveManagerSession(record, intakes, { store = null, workspaceRegistry = null } = {}) {
+  if (record?.standalone) return resolveStandaloneReminderSession(record, { store, workspaceRegistry })
   const candidate = typeof record?.mainSessionId === 'string' && record.mainSessionId !== '' ? record.mainSessionId : null
   if (candidate === null) return { ok: false, reason: 'no registered main session (takeover session is never used as a fallback)' }
-  const sameSpace = intakes.filter(item => item.spaceId === record.spaceId)
+  const sameSpace = intakes.filter(item => item.spaceId === record.spaceId && !item.standalone)
   const registered = new Set(sameSpace.map(item => item.mainSessionId).filter(id => typeof id === 'string' && id !== ''))
   if (registered.size !== 1 || !registered.has(candidate)) {
     return { ok: false, reason: 'main session registration is not unique for this space' }
@@ -73,6 +75,35 @@ export function resolveManagerSession(record, intakes, { store = null, workspace
   const primary = space.homeRepoMode ? space.homeRepo : space.repo
   if (workspace.id !== primary?.workspaceId) return { ok: false, reason: 'main session is outside the coordinating workspace' }
   return { ok: true, sessionId: candidate, workspaceId: workspace.id }
+}
+
+/**
+ * Standalone business issues are managed by their own repository owner, never
+ * by the space's coordination main session. Record snapshots may carry
+ * mainSessionId=null (taken over before any coordination intake) or the space's
+ * recorded main session, so both are ignored here. Resolve the current business
+ * repo owner session from the live binding only
+ * and require membership in that business repo's bound workspace; if none is
+ * valid, fail closed (unavailable) rather than misdelivering.
+ */
+export function resolveStandaloneReminderSession(record, { store = null, workspaceRegistry = null } = {}) {
+  const space = store?.getSpace?.(record?.spaceId) ?? null
+  if (!space) return { ok: false, reason: 'standalone space binding unavailable' }
+  const snapshot = record?.standalone
+  if (!snapshot || snapshot.repoKey !== record.repoKey) return { ok: false, reason: 'standalone repository does not match intake record' }
+  const repo = allSpaceRepos(space).find(item => repositoryKey(item) === record.repoKey) ?? null
+  if (!repo || !isBusinessRepo(space, repo)) return { ok: false, reason: 'standalone target is not a business repository of the space' }
+  if (snapshot.workspaceId !== repo.workspaceId) return { ok: false, reason: 'standalone workspace does not match current business repository binding' }
+  if (snapshot.ownerId && repo.owner?.id && snapshot.ownerId !== repo.owner.id) return { ok: false, reason: 'standalone owner identity does not match current business repository owner' }
+  if (!workspaceRegistry || (typeof workspaceRegistry.get !== 'function' && typeof workspaceRegistry.list !== 'function')) return { ok: false, reason: 'native workspace registry unavailable' }
+  const workspace = (typeof workspaceRegistry.get === 'function' ? workspaceRegistry.get(repo.workspaceId) ?? null : null)
+    ?? (typeof workspaceRegistry.list === 'function' ? workspaceRegistry.list().find(item => item.id === repo.workspaceId) ?? null : null)
+  if (!workspace || !Array.isArray(workspace.sessionIds)) return { ok: false, reason: 'business repository workspace is unavailable in native registry' }
+  // A non-empty current owner session is the sole authority after reassignment:
+  const candidate = repo.owner?.sessionId
+  const sessionId = typeof candidate === 'string' && candidate.trim() && workspace.sessionIds.includes(candidate) ? candidate : null
+  if (!sessionId) return { ok: false, reason: 'standalone business owner session is unavailable in the bound business workspace' }
+  return { ok: true, sessionId, workspaceId: workspace.id }
 }
 
 export async function ensureLiveAgent(sessionId, { agents = null, sessionController = null } = {}) {
@@ -301,13 +332,25 @@ function validateLedger(document) {
  * Reminder service over the already-open stores. `ctx` supplies the native
  * agents/sessionController used for the non-waking notice injection.
  */
-export function createReminderService({ ctx, stateDir, intakeStore, executionStore, store = null, inboxReads = null, logger = null, supervisionEntries = null, now = () => Date.now(), canWake = null, onWakeBlocked = null, managerHandoverStore = null, ownerHandoverStore = null }) {
+export function createReminderService({ ctx, stateDir, intakeStore, executionStore, store = null, inboxReads = null, logger = null, supervisionEntries = null, now = () => Date.now(), lifecycleGate = null, canActInSpace = null, canWake = null, onWakeBlocked = null, managerHandoverStore = null, ownerHandoverStore = null }) {
   if (!intakeStore || typeof intakeStore.listTakeovers !== 'function') throw new Error('dsh-ghost-hive: reminders need the intake store')
   if (!executionStore || typeof executionStore.list !== 'function') throw new Error('dsh-ghost-hive: reminders need the execution store')
   fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 })
   const filePath = path.join(stateDir, 'reminders.json')
   let document
   let epoch = 0
+  // Space lifecycle (paused/archived) and Hive global gate never block ledger
+  // reconciliation of existing seals, but must never seal/send a new reminder:
+  // leaving the row untouched lets a later active scan deliver it once.
+  function canDeliverInSpace(spaceId) {
+    if (typeof canActInSpace === 'function') return canActInSpace(spaceId) === true
+    if (lifecycleGate && typeof lifecycleGate.canAct === 'function' && !lifecycleGate.canAct()) return false
+    if (store && typeof store.getSpace === 'function') {
+      const space = store.getSpace(spaceId)
+      if (space && spaceLifecycleOf(space) !== 'active') return false
+    }
+    return true
+  }
   if (fs.existsSync(filePath)) {
     document = validateLedger(JSON.parse(fs.readFileSync(filePath, 'utf8')))
   } else {
@@ -1010,6 +1053,20 @@ export function createReminderService({ ctx, stateDir, intakeStore, executionSto
     const { intakes, timelines, directAlerts } = reminderEvents(nowMs)
     const timelineByKey = new Map(timelines.map(timeline => [timeline.issueKey, timeline]))
     const recordByKey = new Map(intakes.map(record => [record.repoKey + '#' + record.number, record]))
+    // Loading a native agent can cross an owner handover, unbinding or pause.
+    const sendNotice = async (issueKey, target, envelope, summary) => {
+      const original = recordByKey.get(issueKey)
+      const canInject = () => {
+        if (runEpoch !== epoch || !original || !canDeliverInSpace(original.spaceId)) return false
+        const current = intakeStore.listTakeovers()
+        const record = current.find(item => item.spaceId === original.spaceId && item.repoKey === original.repoKey && item.number === original.number)
+        if (!record || record.id !== original.id || Boolean(record.standalone) !== Boolean(original.standalone)) return false
+        const live = resolveManagerSession(record, current, { store, workspaceRegistry: svc('workspaceRegistry') })
+        return live.ok && live.sessionId === target.sessionId && live.workspaceId === target.workspaceId
+      }
+      const result = await attemptNoticeDelivery({ sessionId: target.sessionId, envelope, summary, agents: svc('agents'), sessionController: svc('sessionController'), canInject })
+      return result.status === 'cancelled-disabled' ? { status: 'pending', error: 'reminder target or eligibility changed' } : result
+    }
 
     // 1. 核对封条：上次在 inject 与落账之间退出时，只查原生日志，绝不重发。
     for (const [rowId, existing] of Object.entries(document.reminders)) {
@@ -1034,6 +1091,7 @@ export function createReminderService({ ctx, stateDir, intakeStore, executionSto
       if (!timelineRecord?.lastRowId) continue
       const row = document.reminders[timelineRecord.lastRowId]
       if (!row || !['pending', 'unavailable', 'unsupported'].includes(row.status)) continue
+      if (!canDeliverInSpace(timeline.spaceId)) continue
       // 已被更新版本取代的封条不再重试，也不再无限安排定时器。
       if (typeof row.revision === 'string' && row.revision !== timeline.material.revision) {
         const supersededEventAt = eventAtOf(row, timeline.entries.find(entry => entry.id === row.eventId) ?? null)
@@ -1060,7 +1118,7 @@ export function createReminderService({ ctx, stateDir, intakeStore, executionSto
       document.timelines[timeline.issueKey] = { ...timelineRecord, lastStatus: 'sending', lastError: null, updatedAt: now }
       persist()
       if (runEpoch !== epoch) return
-      const outcome = await attemptNoticeDelivery({ sessionId: target.sessionId, envelope, summary, agents: svc('agents'), sessionController: svc('sessionController'), canInject: () => runEpoch === epoch })
+      const outcome = await sendNotice(timeline.issueKey, target, envelope, summary)
       if (runEpoch !== epoch) return
       document.reminders[row.id] = { ...document.reminders[row.id], status: outcome.status, deliveredAt: outcome.status === 'delivered' ? new Date().toISOString() : row.deliveredAt ?? null, error: outcome.error ?? null, updatedAt: new Date().toISOString() }
       document.timelines[timeline.issueKey] = { ...document.timelines[timeline.issueKey], lastStatus: outcome.status, lastError: outcome.error ?? null, updatedAt: new Date().toISOString() }
@@ -1079,6 +1137,7 @@ export function createReminderService({ ctx, stateDir, intakeStore, executionSto
         ? { kind: 'seed', revision: timeline.material.revision, material: timeline.material, alertNumber: 1 }
         : planTimelineAlert(timeline, timelineRecord, { nowMs })
       if (!plan) continue
+      if (!canDeliverInSpace(timeline.spaceId)) continue
       if (plan.kind === 'seed') {
         document.timelines[timeline.issueKey] = { issueKey: timeline.issueKey, alertedRevision: plan.revision, material: plan.material, alertCount: plan.alertNumber ?? 0, lastRowId: legacyRow?.id ?? null, lastStatus: legacyRow?.status ?? null, lastError: legacyRow?.error ?? null, updatedAt: now }
         persist()
@@ -1114,7 +1173,7 @@ export function createReminderService({ ctx, stateDir, intakeStore, executionSto
       document.timelines[timeline.issueKey] = { ...(timelineRecord ?? { issueKey: timeline.issueKey }), alertedRevision: plan.revision, material: plan.material, alertCount: plan.alertNumber, lastRowId: rowId, lastStatus: 'sending', lastError: null, updatedAt: now }
       persist()
       if (runEpoch !== epoch) return
-      const outcome = await attemptNoticeDelivery({ sessionId, envelope, summary, agents: svc('agents'), sessionController: svc('sessionController'), canInject: () => runEpoch === epoch })
+      const outcome = await sendNotice(timeline.issueKey, target, envelope, summary)
       if (runEpoch !== epoch) return
       document.reminders[rowId] = { ...document.reminders[rowId], status: outcome.status, deliveredAt: outcome.status === 'delivered' ? new Date().toISOString() : null, error: outcome.error ?? null, updatedAt: new Date().toISOString() }
       document.timelines[timeline.issueKey] = { ...document.timelines[timeline.issueKey], lastStatus: outcome.status, lastError: outcome.error ?? null, updatedAt: new Date().toISOString() }
@@ -1136,6 +1195,7 @@ export function createReminderService({ ctx, stateDir, intakeStore, executionSto
       }
       if (existing && !['pending', 'unavailable', 'unsupported'].includes(existing.status)) continue
       if (existing && (existing.attempts ?? 0) >= attemptCapOf(existing)) continue
+      if (!canDeliverInSpace(record.spaceId)) continue
       const target = resolveManagerSession(record, intakes, { store, workspaceRegistry: svc('workspaceRegistry') })
       if (!target.ok) {
         document.reminders[rowId] = { id: rowId, eventId: event.id, issueKey: event.issueKey, spaceId: record.spaceId, lane: event.lane, type: event.type, ...(supervision === true ? { supervision: true } : {}), sessionId: null, status: 'unavailable', attempts: (existing?.attempts ?? 0) + 1, firstAlertAt: existing?.firstAlertAt ?? now, eventAt: event.at ?? null, error: target.reason, updatedAt: now }
@@ -1146,7 +1206,7 @@ export function createReminderService({ ctx, stateDir, intakeStore, executionSto
       const summaryText = (supervision === true ? 'Hive 监督提醒：' : 'Hive 提醒：') + event.issueKey + ' ' + event.type
       document.reminders[rowId] = { id: rowId, eventId: event.id, issueKey: event.issueKey, spaceId: record.spaceId, lane: event.lane, type: event.type, ...(supervision === true ? { supervision: true } : {}), sessionId: target.sessionId, status: 'sending', firstAlertAt: existing?.firstAlertAt ?? now, eventAt: event.at ?? null, deliveredAt: null, attempts: (existing?.attempts ?? 0) + 1, error: null, sealedAt: now, updatedAt: now }
       persist()
-      const outcome = await attemptNoticeDelivery({ sessionId: target.sessionId, envelope, summary: summaryText, agents: svc('agents'), sessionController: svc('sessionController'), canInject: () => runEpoch === epoch })
+      const outcome = await sendNotice(event.issueKey, target, envelope, summaryText)
       if (runEpoch !== epoch) return
       document.reminders[rowId] = { ...document.reminders[rowId], status: outcome.status, deliveredAt: outcome.status === 'delivered' ? new Date().toISOString() : null, error: outcome.error ?? null, updatedAt: new Date().toISOString() }
       persist()

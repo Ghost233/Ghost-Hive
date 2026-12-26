@@ -1386,7 +1386,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   // records, and only checks on a real trigger or the five-minute fallback with
   // new evidence. Its alerts reach the inbox through the same stable event ids.
   let supervision = null
-  const reminders = createReminderService({ ctx, stateDir, intakeStore, executionStore, store, inboxReads, logger: svc('logger'), supervisionEntries: () => supervision?.entries() ?? [], canWake: () => lifecycle.canAct(), onWakeBlocked: () => lifecycle.recordBlocked('reminder-wake'), managerHandoverStore, ownerHandoverStore })
+  const reminders = createReminderService({ ctx, stateDir, intakeStore, executionStore, store, inboxReads, logger: svc('logger'), supervisionEntries: () => supervision?.entries() ?? [], lifecycleGate: lifecycle, canActInSpace, canWake: () => lifecycle.canAct(), onWakeBlocked: () => lifecycle.recordBlocked('reminder-wake'), managerHandoverStore, ownerHandoverStore })
   const eventNotifications = createEventNotificationService({ ctx, stateDir, pollStore, store, intakeStore, executionStore, managerHandoverStore, ownerHandoverStore, logger: svc('logger'), canDeliver: () => lifecycle.canAct() })
   // T60c: one normalized supervision config shared by production supervision, report model selection and Settings diagnostics.
   // Flat supervisor* keys override config.supervision.* when present. Reports do not read supervision.enabled (independent authorization).
@@ -1680,7 +1680,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       }
     }
   }
-  hookStoreMutations(intakeStore, ['takeOver', 'takeOverPlan', 'refreshPlan', 'recordProgressQuery', 'adjustScope'])
+  hookStoreMutations(intakeStore, ['takeOver', 'takeOverPlan', 'refreshPlan', 'recordProgressQuery', 'adjustScope', 'bindStandaloneOwner'])
   hookStoreMutations(executionStore, ['acquireSeat', 'releaseSeat', 'update'])
   const startupScan = setTimeout(() => { eventNotifications.retry().catch(() => {}); reminders.scan(); resumePendingAdjudications(); resumePendingReviews() }, 1500)
   startupScan.unref?.()
