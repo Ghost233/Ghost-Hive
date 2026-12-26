@@ -620,7 +620,7 @@ export function apply(ctx, config) {
       final,
       rows,
       reviewerTurn: { endSeq: reviewerTurn.endSeq, events: reviewerTurn.events.map(event => ({ seq: event.seq, type: event.type, name: event.data?.name ?? null })) },
-      executorEvents: (await readSessionEvents(ctx.sessionController, execution.sessionId, AbortSignal.timeout(30_000))).map(event => ({ seq: event.seq, type: event.type, name: event.data?.name ?? null, text: event.type === 'user/message' ? compact(textOfContent(event.data.content), 1800) : undefined })),
+      executorEvents: (await readSessionEvents(ctx.sessionController, execution.sessionId, AbortSignal.timeout(30_000))).map(event => ({ seq: event.seq, type: event.type, name: event.data?.name ?? null, rpcId: event.data?.source?.rpcId, text: event.type === 'user/message' ? textOfContent(event.data.content).match(/\[HIVE-REVIEW-FIX [^\]\n]+\]/)?.[0] : undefined })),
       executorSessionId: execution.sessionId,
       log: [...log],
     }

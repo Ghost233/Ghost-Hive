@@ -28,7 +28,8 @@ const FAKE_GH = [
   "const stateFile = process.env.HIVE_FAKE_GH_STATE",
   "const state = JSON.parse(fs.readFileSync(stateFile, 'utf8'))",
   'const args = process.argv.slice(2)',
-  "const save = () => fs.writeFileSync(stateFile, JSON.stringify(state, null, 2))",
+  "const save = () => { const temp = stateFile + '.' + process.pid; fs.writeFileSync(temp, JSON.stringify(state, null, 2)); fs.renameSync(temp, stateFile) }",
+  "const countRead = () => fs.appendFileSync(stateFile + '.reads', '1')",
   "const out = value => process.stdout.write(typeof value === 'string' ? value : JSON.stringify(value))",
   "if (args[0] === 'api' && args.includes('user')) { out(state.viewer + '\\n'); process.exit(0) }",
   "if (args[0] === 'api') {",
@@ -42,8 +43,7 @@ const FAKE_GH = [
   "  const eventsMatch = /^issues\\/(\\d+)\\/events(?:\\?.*)?$/.exec(tail)",
   '  if (eventsMatch) {',
   "    const key = 'github.com/' + slug + '#' + Number(eventsMatch[1])",
-  '    state.reads = (state.reads ?? 0) + 1',
-  '    save()',
+  '    countRead()',
   '    out([state.events?.[key] ?? []])',
   '    process.exit(0)',
   '  }',
@@ -56,8 +56,7 @@ const FAKE_GH = [
   '  if (match[2]) {',
   "    const rl = state.rateLimit",
   "    if (rl && rl.endpoint === 'comments') {",
-  "      state.rateLimitedAttempts = (state.rateLimitedAttempts ?? 0) + 1",
-  "      save()",
+  "      fs.appendFileSync(stateFile + '.limited', '1')",
   "      const reset = rl.resetAt ?? Math.floor(Date.now() / 1000) + Number(rl.retryAfter ?? 60)",
   "      process.stderr.write('HTTP ' + (rl.status || 429) + ' Too Many Requests\\nRetry-After: ' + (rl.retryAfter ?? 60) + '\\nX-RateLimit-Reset: ' + reset + '\\n')",
   "      process.exit(1)",
@@ -71,13 +70,11 @@ const FAKE_GH = [
   '    const pages = []',
   '    for (let offset = 0; offset < all.length; offset += perPage) pages.push(all.slice(offset, offset + perPage))',
   '    if (pages.length === 0) pages.push([])',
-  '    state.reads = (state.reads ?? 0) + 1',
-  '    save()',
+  '    countRead()',
   '    out(pages)',
   '    process.exit(0)',
   '  }',
-  "  state.reads = (state.reads ?? 0) + 1",
-  '  save()',
+  '  countRead()',
   "  out({ number, url: 'https://api.github.com/repos/' + slug + '/issues/' + number, html_url: issue.url, state: issue.state === 'CLOSED' ? 'closed' : 'open', title: issue.title, locked: false, body: issue.body, comments: issue.comments.length })",
   '  process.exit(0)',
   '}',
@@ -86,7 +83,6 @@ const FAKE_GH = [
   "  const slug = String(args[args.indexOf('--repo') + 1]).replace(/^github\\.com\\//, '')",
   "  const issue = state.issues['github.com/' + slug + '#' + number]",
   '  if (!issue) process.exit(4)',
-  "  state.reads = (state.reads ?? 0) + 1",
   "  out({ number, title: issue.title, body: issue.body, state: issue.state === 'CLOSED' ? 'CLOSED' : 'OPEN', labels: [], url: issue.url, author: { login: issue.author || 'bob' }, updatedAt: issue.updatedAt || '2026-12-25T08:00:00Z', closedAt: issue.closedAt || null, subIssues: { nodes: [], totalCount: 0 }, parent: null, blockedBy: { nodes: [], totalCount: 0 } })",
   '  process.exit(0)',
   '}',
@@ -121,7 +117,7 @@ function setupFixture() {
   const issueUrl = n => 'https://github.com/acme/example/issues/' + n
   const oldCopied = '人工复制：ghost-hive-work-record v1\\n参考旧记录。'
   const ghState = {
-    viewer: 'alice', nextId: 1000, writes: 0, reads: 0,
+    viewer: 'alice', nextId: 1000, writes: 0,
     repos: { 'acme/example': { full_name: 'acme/example', archived: false, has_issues: true, permissions: { pull: true, push: true, admin: false } } },
     issues: {
       [REF.key]: {
@@ -169,8 +165,20 @@ function boot(stateDir, config = {}, overrides = {}) {
   return { tool: name => captured.find(item => item.name === name), app, dispose: () => { for (const fn of disposers.reverse()) fn() } }
 }
 
-function readState(file) { return JSON.parse(fs.readFileSync(file, 'utf8')) }
-function writeState(file, state) { fs.writeFileSync(file, JSON.stringify(state, null, 2)) }
+// Concurrent GETs must never truncate or overwrite comment data just to count reads.
+function readState(file) {
+  const state = JSON.parse(fs.readFileSync(file, 'utf8'))
+  if (path.basename(file) === 'gh-state.json') {
+    const count = suffix => fs.existsSync(file + suffix) ? fs.statSync(file + suffix).size : 0
+    Object.defineProperties(state, { reads: { value: count('.reads') }, rateLimitedAttempts: { value: count('.limited') } })
+  }
+  return state
+}
+function writeState(file, state) {
+  const temp = file + '.' + process.pid
+  fs.writeFileSync(temp, JSON.stringify(state, null, 2))
+  fs.renameSync(temp, file)
+}
 function appendComment(file, author, body, id, createdAt) {
   const state = readState(file)
   const issue = state.issues[REF.key]
@@ -196,12 +204,14 @@ test('真实注册入口：基线不倒灌，同账号工作回执/人工补充/
     servers.push(first.dispose)
     assert.equal(first.app.managedPoll.config.intervalMs, 1_500_000)
     assert.equal(first.app.managedPoll.config.enabled, true)
+    const originalRemote = fs.readFileSync(fx.ghStatePath)
     let summary = await first.app.managedPoll.tick()
     assert.equal(summary.checked, 1)
     assert.equal(summary.baseline, 1)
     assert.equal(summary.errors, 0)
     assert.equal(summary.events.length, 0, '首次轮询不倒灌旧评论')
     assert.equal(readState(fx.ghStatePath).writes, 0)
+    assert.deepEqual(fs.readFileSync(fx.ghStatePath), originalRemote, '轮询读取不得重写替身业务数据')
     let poll = first.app.managedPoll.status()
     assert.equal(poll.changes.length, 0)
     assert.equal(poll.targets[REF.key].seenComments['100'].status, 'baseline')
@@ -212,7 +222,7 @@ test('真实注册入口：基线不倒灌，同账号工作回执/人工补充/
     assert.equal(intake.hold ?? null, null)
 
     const record = await first.tool('hive_record_work').execute(inputFor(REF), { agent })
-    assert.equal(record.status, 'verified')
+    assert.equal(record.status, 'verified', JSON.stringify(record.gap))
     assert.equal(record.wrote, true)
     let gh = readState(fx.ghStatePath)
     assert.equal(gh.writes, 1)

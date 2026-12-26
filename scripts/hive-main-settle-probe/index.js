@@ -1,4 +1,4 @@
-// Ghost Hive T38 (#47) main-settle probe Host plugin (DSH 0.3.0-rc.4).
+// Isolated Host probe for native main-issue delivery.
 //
 // Owns only a loopback control server: it creates REAL native workspaces and one main
 // session, injects REAL native user turns, and reports persisted delivery state. The
@@ -35,7 +35,8 @@ export function apply(ctx, config) {
   const stateDir = String(config?.stateDir ?? '')
   const workspacePath = String(config?.workspacePath ?? '')
   const businessWorkspacePath = String(config?.businessWorkspacePath ?? '')
-  if (!stateDir || !workspacePath || !businessWorkspacePath) throw new Error('hive-main-settle-probe: stateDir/workspacePath/businessWorkspacePath are required')
+  const servicePath = String(config?.servicePath ?? '')
+  if (!stateDir || !workspacePath || !businessWorkspacePath || !servicePath) throw new Error('Missing isolated delivery workspace')
   const notes = []
   const note = entry => { notes.push({ at: new Date().toISOString(), ...entry }); if (notes.length > 200) notes.shift() }
 
@@ -68,10 +69,11 @@ export function apply(ctx, config) {
         return
       }
       if (req.method === 'POST' && url.pathname === '/arm') {
-        const homeWs = await ctx.workspaceRegistry.create(workspacePath, 'hive main-settle home')
+        const coordination = await ctx.workspaceRegistry.create(workspacePath, 'hive main-settle coordination')
+        const service = await ctx.workspaceRegistry.create(servicePath, 'hive main-settle service')
         const bizWs = await ctx.workspaceRegistry.create(businessWorkspacePath, 'hive main-settle business')
-        const session = await ctx.sessionController.create({ workspaceId: homeWs.id })
-        sendJson(res, 200, { ok: true, mainSessionId: session.sessionId, homeWorkspaceId: homeWs.id, businessWorkspaceId: bizWs.id })
+        const session = await ctx.sessionController.create({ workspaceId: coordination.id })
+        sendJson(res, 200, { ok: true, mainSessionId: session.sessionId, serviceWorkspaceId: service.id, coordinationWorkspaceId: coordination.id, businessWorkspaceId: bizWs.id })
         return
       }
       if (req.method === 'POST' && url.pathname === '/prompt') {
