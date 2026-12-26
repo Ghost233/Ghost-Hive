@@ -116,6 +116,7 @@ import { createReleaseModelAuthorizer } from './lib/release-deploy-model.js'
 import { createStartAuthorization } from './lib/start/authorization.js'
 import { createStartModelAuthorizer } from './lib/start/model.js'
 import { createMergeModelAuthorizer } from './lib/authorization/merge-model.js'
+import { bindHiveAuthorizationModelSlot, createHiveAuthorizationSelection } from './lib/authorization/model-selection.js'
 import { registerStartAuthorizationCommand } from './lib/start/command.js'
 import { openLifecycleGate, describeInFlight, reconcileDisableWindow, settingsDigest, diffSettings, bindResumeAuthorization, manualResumeWithAuthorization, authorizeGlobalOperator } from './lib/lifecycle-gate.js'
 import { routeStandaloneReviewResult, assertStandaloneOwner, assertStandaloneReviewCaller, buildStandaloneOwnerHandoffInstruction } from './lib/standalone/index.js'
@@ -786,6 +787,10 @@ function renderReleaseDeployResult(value) {
 export function apply(ctx, config) {
 const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() !== '' ? config.stateDir.trim() : dshPath('data', 'dsh-ghost-hive')
   const svc = name => (typeof ctx.get === 'function' ? ctx.get(name) : ctx[name])
+  // #114 independent authorization-model selection through the Host's official
+  // auxiliary-model preference row. This slot only feeds Hive action authorization.
+  const authorizationModelSlot = bindHiveAuthorizationModelSlot(ctx, svc('logger'))
+  const authorizationModelSelection = action => createHiveAuthorizationSelection({ config, action, slot: authorizationModelSlot })
   const store = openHiveStore(path.join(stateDir, 'spaces.json'))
   // M3 #205: register manager/owner role Skills through the native DSH skill
   // registry when available (optional service; core Hive never requires it).
@@ -846,8 +851,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   const releaseDeployAdapter = config?.releaseAdapters?.deploy ?? createUnavailableDeployAdapter()
   const releaseIssueReader = config?.releaseAdapters?.ghIssue ?? createGitHubIssueBodyReader({ exec: execFileAsync, env: process.env, ghEnvFor: repoKey => githubEnvForRepoKey(repoKey) })
   const releaseModelSelection = action => () => {
-    const selection = config?.releaseAuthorizationModel?.[action] ?? config?.startAuthorizationModel
-    return selection && typeof selection === 'object' ? selection : null
+    return authorizationModelSelection(action)()
   }
   const releasePublishModel = createReleaseModelAuthorizer({ action: 'publish', llm: () => svc('llm'), getSelection: releaseModelSelection('publish'), timeoutMs: config?.startAuthorizationTimeoutMs })
   const releaseDeployModel = createReleaseModelAuthorizer({ action: 'deploy', llm: () => svc('llm'), getSelection: releaseModelSelection('deploy'), timeoutMs: config?.startAuthorizationTimeoutMs })
@@ -863,19 +867,13 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     getPlanHandoff: ({ spaceId, issueKey } = {}) => intakeStore.getPlanHandoff({ spaceId, issueKey }),
     authorizeModel: createStartModelAuthorizer({
       llm: () => svc('llm'),
-      getSelection: () => {
-        const selection = config?.startAuthorizationModel
-        return selection && typeof selection === 'object' ? selection : null
-      },
+      getSelection: authorizationModelSelection('start'),
       timeoutMs: config?.startAuthorizationTimeoutMs,
     }),
   })
   const mergeAuthorizationModel = createMergeModelAuthorizer({
     llm: () => svc('llm'),
-    getSelection: () => {
-      const selection = config?.startAuthorizationModel
-      return selection && typeof selection === 'object' ? selection : null
-    },
+    getSelection: authorizationModelSelection('merge'),
     timeoutMs: config?.startAuthorizationTimeoutMs,
   })
   const capacity = { capacityBackfill: null, capacityService: null }
@@ -1111,10 +1109,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   const cleanupAuthStore = openCleanupAuthStore({ filePath: path.join(stateDir, 'cleanup-authorization.json') })
   const cleanupAuthorizationModel = createCleanupModelAuthorizer({
     llm: () => svc('llm'),
-    getSelection: () => {
-      const selection = config?.cleanupAuthorizationModel ?? config?.startAuthorizationModel
-      return selection && typeof selection === 'object' ? selection : null
-    },
+    getSelection: authorizationModelSelection('cleanup'),
     timeoutMs: config?.startAuthorizationTimeoutMs,
   })
   const cleanupWorkspaceRegistry = () => ctx.workspaceRegistry ?? svc('workspaceRegistry')

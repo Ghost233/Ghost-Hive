@@ -205,3 +205,11 @@ GitHub 离线（T54a）不新增模型可见工具：已授权且上下文完整
 - **缓存归属**：Hive 缓存固定在 `<stateDir>/hive-cache`，目录内由插件写入 `.dsh-ghost-hive-owner.json` 归属标记。清除时只删除带该标记的普通目录；缓存根是符号链接、归属标记是符号链接、标记缺失或不符、`<stateDir>/cache` 等其他目录一律保留不动。
 - **外部资源不受影响**：卸载或显式清除均不删除 DSH 原生会话与工作区、Git 仓库与分支、工作树目录及其文件、GitHub Issue/PR、外部记忆或项目构建测试资源。清除缓存时不跟随指向外部的符号链接。
 - **不提供配置导入导出**：保留本机已有配置即可。
+
+## 独立授权模型选择（#114）
+
+- Hive 通过官方 `@deepseek-ai/dsh-auxiliary-model` 的 `AuxiliaryModel.bindSlot` 声明任务 `hive-authorization`（标签「Hive 动作授权」），`cordis.patch.yml` 注册偏好行 `auxiliary-model-hive-authorization`；用户可在插件设置页为该任务单独选择固定 provider/model 与推理强度，不会改动全局执行模型、监督配置或原生 Auto Review 行。
+- `createHiveAuthorizationSelection` 在每次操作开始时解析一次：既有显式插件配置（`startAuthorizationModel`、`cleanupAuthorizationModel`、`releaseAuthorizationModel`）保持最高优先；否则经官方 slot 读取任务偏好，并经 `ctx.llm.prepareCall(..., configure)` 应用路由与推理等级。未绑定、解析失败或无可用选择时返回 `null`，授权器沿用既有 `model-unavailable` 语义交原生人工审批，不调用模型。
+- 选中模型只参与 Hive 开工、合入、清理、发布/部署的 `model` 档授权判断。允许/拒绝、格式错误、服务故障均沿用既有适配器结果：`allow`→`model-approved`，`deny`→`model-denied`，畸形回执→`uncertain/invalid-response`，服务故障→`uncertain/model-failure:*`，交原生人工审批；每次操作至多调用一次，不重试、不自动放行。禁止、来源核实、人工拒绝与白名单先判的既有顺序不变。
+- 限制：Hive 动作授权没有会话主模型上下文，因此偏好行设为「使用主模型 / primary」时官方 slot 返回 `AUXILIARY_MODEL_UNAVAILABLE`，本实现按未选择收敛到原生人工确认；仅固定 provider/model 或可解析的共享辅助模型可独立生效。未修改宿主、用户配置或原生审批行为。
+- 验证：`node --import <resolver> --test tests/authorization/model-selection.test.mjs tests/authorization/start-authorization.test.mjs tests/authorization/start-model.test.mjs tests/authorization/merge-policy.test.mjs tests/authorization/cleanup-policy.test.mjs tests/cleanup-authorization.test.mjs tests/final-merge.test.mjs tests/release-deploy.test.mjs tests/release-deploy-adapters.test.mjs`（107 项通过）；隔离 Host 实测 `node scripts/run-hive-auth-model-check.mjs --out /tmp/hive114-evidence.json` 与 `node scripts/run-hive-auto-review-check.mjs --out /tmp/hive114-auto-review-evidence.json`。记录见 `docs/114-authorization-model-verification.md`。

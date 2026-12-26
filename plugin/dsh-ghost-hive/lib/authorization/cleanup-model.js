@@ -26,7 +26,8 @@ function nextWithSignal(iterator, signal) {
 export function createCleanupModelAuthorizer({ llm = null, getSelection = () => null, timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
   return async function authorizeCleanup(input = {}) {
     const client = typeof llm === 'function' ? llm() : llm
-    const selection = typeof getSelection === 'function' ? getSelection() : getSelection
+    let selection = null
+    try { selection = await (typeof getSelection === 'function' ? getSelection() : getSelection) } catch { selection = null }
     const provider = typeof selection?.provider === 'string' ? selection.provider.trim() : ''
     const model = typeof selection?.model === 'string' ? selection.model.trim() : ''
     if (!client || typeof client.stream !== 'function' || provider === '' || model === '') {
@@ -37,7 +38,14 @@ export function createCleanupModelAuthorizer({ llm = null, getSelection = () => 
     let text = ''
     const prompt = JSON.stringify({ action: 'cleanup', repoKey: input.repoKey ?? null, issueKey: input.issueKey ?? null, spaceId: input.spaceId ?? null, planDigest: input.planDigest ?? null, policy: input.policy ?? null, evidence: input.evidence ?? null })
     try {
-      const stream = client.stream({ provider, model, system: SYSTEM_PROMPT, messages: [{ role: 'user', content: [{ type: 'text', text: prompt }] }], signal: timeoutSignal })
+      const messages = [{ role: 'user', content: [{ type: 'text', text: prompt }] }]
+      let stream
+      if (typeof selection?.configure === 'function' && typeof client.prepareCall === 'function') {
+        const prepared = await client.prepareCall({ provider, model, temperature: 0 }, timeoutSignal, selection.configure)
+        stream = prepared.stream({ ...prepared.config, system: SYSTEM_PROMPT, messages, signal: timeoutSignal })
+      } else {
+        stream = client.stream({ provider, model, system: SYSTEM_PROMPT, messages, signal: timeoutSignal })
+      }
       if (!stream || typeof stream[Symbol.asyncIterator] !== 'function') throw Object.assign(new Error('invalid stream'), { code: 'invalid-response' })
       iterator = stream[Symbol.asyncIterator]()
       while (true) {
