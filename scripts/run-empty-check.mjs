@@ -319,10 +319,10 @@ async function stopHost(host) {
 
 async function main() {
   const args = parseArgs(process.argv.slice(2))
-  const outDir = args.out
+  const { ensureEmptyOutputDirectory } = await import('./lib/reuse-output.mjs')
+  const outDir = ensureEmptyOutputDirectory(args.out)
   const rawDir = path.join(outDir, 'raw')
   const shotsDir = path.join(outDir, 'screenshots')
-  fs.rmSync(outDir, { recursive: true, force: true })
   fs.mkdirSync(rawDir, { recursive: true })
   fs.mkdirSync(shotsDir, { recursive: true })
 
