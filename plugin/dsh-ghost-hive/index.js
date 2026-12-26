@@ -76,6 +76,7 @@ import { executeDependencyVerification, renderDependencyVerification } from './l
 import { executeCancellationCoordination, renderCancellationCoordination } from './lib/intake/cancellation-coordination.js'
 import { executeMisassignmentReassignment, renderMisassignmentReassignment } from './lib/intake/misassignment.js'
 import { createReminderService } from './lib/reminders.js'
+import { createEventNotificationService } from './lib/automation/event-rules.js'
 import { createSupervisionService, resolveSupervisionConfig } from './lib/supervision-service.js'
 import { registerExecutionWait } from './lib/supervision/handoff.js'
 import { createSupervisionSessionService } from './lib/supervision-session.js'
@@ -1233,6 +1234,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   // new evidence. Its alerts reach the inbox through the same stable event ids.
   let supervision = null
   const reminders = createReminderService({ ctx, stateDir, intakeStore, executionStore, store, inboxReads, logger: svc('logger'), supervisionEntries: () => supervision?.entries() ?? [], canWake: () => lifecycle.canAct(), onWakeBlocked: () => lifecycle.recordBlocked('reminder-wake'), managerHandoverStore, ownerHandoverStore })
+  const eventNotifications = createEventNotificationService({ ctx, stateDir, pollStore, store, intakeStore, logger: svc('logger'), canDeliver: () => lifecycle.canAct() })
   // T60c: one normalized supervision config shared by production supervision, report model selection and Settings diagnostics.
   // Flat supervisor* keys override config.supervision.* when present. Reports do not read supervision.enabled (independent authorization).
   const supervisionConfigResolved = resolveSupervisionConfig(config)
@@ -1340,6 +1342,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   })
   const PERIODIC_TICK_MS = 30_000
   const periodicTimer = setInterval(() => {
+    eventNotifications.retry().catch(() => {})
     reminders.scan().catch(() => {})
     periodicReports.tick().catch(() => {})
     // Recovery of deferred first-candidate reviews is a controlled retry of
@@ -1384,6 +1387,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     prFollowup: () => prFollowup,
     exec: execFileAsync, env: process.env, logger: svc('logger'),
     config, canPoll: () => lifecycle.canAct(), now: config.pollNow,
+    onEvents: result => eventNotifications.consumeEvents(result),
   })
   managedPoll.start()
   // #211: the Host lifecycle itself resumes durable unfinished work records on
@@ -1418,7 +1422,11 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   // Reads also apply the horizon between sweeps. The sweep never resolves a
   // task: it only drops expired history fields and keeps current state.
   const sweep = () => {
-    try { return sweepHistory({ intakeStore, executionStore, reminders }) }
+    try {
+      const result = sweepHistory({ intakeStore, executionStore, reminders })
+      try { eventNotifications.pruneHistory() } catch { /* optional retention of event notifications */ }
+      return result
+    }
     catch (error) {
       try { svc('logger')?.warn?.('dsh-ghost-hive retention sweep: ' + (error?.stack ?? error)) } catch { /* logger optional */ }
       return null
@@ -1512,10 +1520,10 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   }
   hookStoreMutations(intakeStore, ['takeOver', 'takeOverPlan', 'refreshPlan', 'recordProgressQuery', 'adjustScope'])
   hookStoreMutations(executionStore, ['acquireSeat', 'releaseSeat', 'update'])
-  const startupScan = setTimeout(() => { reminders.scan(); resumePendingAdjudications(); resumePendingReviews() }, 1500)
+  const startupScan = setTimeout(() => { eventNotifications.retry().catch(() => {}); reminders.scan(); resumePendingAdjudications(); resumePendingReviews() }, 1500)
   startupScan.unref?.()
   // 注销插件时取消合并后的回调与定时器（提醒的重试定时器由 dispose 统一清理）。
-  ctx.effect?.(() => () => { clearTimeout(startupScan); clearInterval(periodicTimer); clearInterval(retentionTimer); clearInterval(repoCheckTimer); clearInterval(diagnosisRecoveryTimer); repoDescriptions.dispose(); discoveryLoop.stop(); discovery.dispose(); managedPoll.dispose(); automation.dispose(); executorFollowUps.dispose(); workRecordRecovery.dispose(); reminders.dispose(); supervision.dispose() }, 'ghost-hive: reminder, periodic report, repo check, discovery, retention, diagnosis recovery and supervision timers')
+  ctx.effect?.(() => () => { clearTimeout(startupScan); clearInterval(periodicTimer); clearInterval(retentionTimer); clearInterval(repoCheckTimer); clearInterval(diagnosisRecoveryTimer); repoDescriptions.dispose(); discoveryLoop.stop(); discovery.dispose(); managedPoll.dispose(); automation.dispose(); executorFollowUps.dispose(); workRecordRecovery.dispose(); eventNotifications.dispose(); reminders.dispose(); supervision.dispose() }, 'ghost-hive: reminder, periodic report, repo check, discovery, retention, diagnosis recovery and supervision timers')
 
   const connectCapacity = scope => {
     Object.assign(capacity, createCapacityService(scope, {
@@ -1610,7 +1618,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     nativeServices: () => ({ sessionController: svc('sessionController'), agents: svc('agents'), subagents: svc('subagents'), jobs: svc('jobs') }),
   })
   diagnosticsService.capacityService = capacity.capacityService
-  registerClearDataCommand(ctx, { store, intakeStore, executionStore, worktreeStore, reminders, consult, workRecordStore, pollStore, prFollowupStore, ciStore, followUpStore, automationStore: automation.store, pollService: managedPoll, exchange, managerHandoverStore, ownerHandoverStore, repoDescriptions, lifecycle, discovery, deliveryReuse, reviewPool, arrangementStore, stateDir })
+  registerClearDataCommand(ctx, { store, intakeStore, executionStore, worktreeStore, reminders, eventNotifications, consult, workRecordStore, pollStore, prFollowupStore, ciStore, followUpStore, automationStore: automation.store, pollService: managedPoll, exchange, managerHandoverStore, ownerHandoverStore, repoDescriptions, lifecycle, discovery, deliveryReuse, reviewPool, arrangementStore, stateDir })
   const toMainIssueRef = value => {
     const match = String(value ?? '').match(/^[^/]+\/([^/]+)\/([^/]+)#([1-9][0-9]*)$/)
     return match ? `${match[1]}/${match[2]}#${match[3]}` : value
@@ -1633,7 +1641,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
 
   remoteService = registerHiveRemote(ctx, {
     store, workspaceRegistry: ctx.workspaceRegistry ?? svc('workspaceRegistry'), intakeStore, executionStore,
-    capacityService: capacity.capacityService, onboardingStore, modelSettings, reminders, inboxReads, decisions,
+    capacityService: capacity.capacityService, onboardingStore, modelSettings, reminders, eventNotifications, inboxReads, decisions,
     supervisionConfig: { enabled: supervisionConfigResolved.enabled, provider: supervisionConfigResolved.provider, model: supervisionConfigResolved.model, timeoutMs: supervisionConfigResolved.timeoutMs },
     supervisionEntries: () => supervision.entries(), supervision, diagnosis,
     candidateStore, mainSettleStore, executionPrStore, reviewStore, mergeStore, repoDescriptions, discovery, startAuthorizationStore,
@@ -1645,7 +1653,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   let managerHandoverStartup = null
   let ownerHandoverStartup = null
   registerHostEntry('dsh-ghost-hive', {
-    store, intakeStore, executionStore, worktreeStore, reminders, onboardingStore, modelSettings,
+    store, intakeStore, executionStore, worktreeStore, reminders, eventNotifications, onboardingStore, modelSettings,
     mergeStore, settleStore, iterationStore, exchange, reviewStore, executionPrStore, candidateStore, mainSettleStore, finalMergeStore, reworkStore,
     deliveryReuse,
     get capacityBackfill() { return capacity.capacityBackfill },
@@ -5091,5 +5099,5 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     },
   }))
 
-  return Object.assign(capacity, { periodicReports, managedPoll, prFollowup, ciFollowUp, executorFollowUps, followUpStore, automation, pollHub: managedPoll.hub, deliveryReuse, cleanupService, cleanupAfterSettlement })
+  return Object.assign(capacity, { periodicReports, managedPoll, eventNotifications, reminders, hiveRemote: remoteService, prFollowup, ciFollowUp, executorFollowUps, followUpStore, automation, pollHub: managedPoll.hub, deliveryReuse, cleanupService, cleanupAfterSettlement })
 }

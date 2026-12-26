@@ -40,9 +40,13 @@ function reminderView(reminder) {
 export function ruleDeliveryView(row) {
   const mode = row.mode === 'wake' ? 'wake' : 'reminder'
   const targetKind = mode === 'wake' ? (row.targetKind === 'role' ? 'role' : 'session') : null
+  const event = row.ruleType === 'event' || row.kind === 'event'
+  const wake = row.deliveryMode === 'wake'
   return {
-    id: row.id, ruleId: row.ruleId ?? null, kind: row.kind ?? null, intervalMinutes: row.intervalMinutes ?? null,
+    id: row.id, ruleId: row.ruleId ?? null, ruleType: event ? 'event' : 'timed', kind: row.kind ?? null, intervalMinutes: row.intervalMinutes ?? null,
     title: row.title ?? '', message: row.message ?? '',
+    deliveryMode: wake ? 'wake' : 'notice',
+    ...(event ? { eventId: row.eventId ?? null, eventKind: row.eventKind ?? null, issueKey: row.issueKey ?? null, eventSummary: row.eventSummary ?? '', eventAt: row.eventAt ?? null } : {}),
     scheduledAt: row.scheduledAt ?? null, triggeredAt: row.triggeredAt ?? null, deliveredAt: row.deliveredAt ?? null,
     status: row.status ?? 'delivered', mode, spaceId: row.spaceId ?? null,
     targetKind,
@@ -54,6 +58,7 @@ export function ruleDeliveryView(row) {
       status: row.noticeStatus ?? 'not-requested',
       deliveredAt: row.noticeDeliveredAt ?? null,
       error: row.noticeError ?? null,
+      ...(wake ? { errorCode: row.noticeErrorCode ?? null, note: row.noticeDeliveredNote ?? null } : {}),
     },
     // A native prompt receipt proves inbox admission only. `taskCompletion`
     // stays unknown: this ledger never records model work as completed.
@@ -65,6 +70,20 @@ export function ruleDeliveryView(row) {
       evidence: row.wakeEvidence ?? null,
       taskCompletion: 'unknown',
     } : null,
+    ...(wake ? {
+      targetSessionId: row.targetSessionId ?? row.sessionId ?? null,
+      prompt: row.prompt ?? null,
+      work: {
+        status: row.workStatus ?? 'not-started',
+        startedAt: row.workStartedAt ?? null,
+        completedAt: row.workCompletedAt ?? null,
+        checkedAt: row.workCheckedAt ?? null,
+        turn: row.workTurn ?? null,
+        endSeq: row.workEndSeq ?? null,
+        endKind: row.workEndKind ?? null,
+        error: row.workError ?? null,
+      },
+    } : {}),
   }
 }
 
@@ -275,7 +294,7 @@ function makeDecorator({ decisions = null, managers = null, capacityFull = false
  * @param nowMs current time in ms
  * @param retentionMs history horizon (default 30 days)
  */
-export function buildInboxSnapshot({ intakes = [], executions = [], supervisionEntries = [], discovery = null, reminderLedger = null, ruleDeliveries = [], readLedger = null, alertLedger = null, decisions = null, managerBySpace = null, capacitySnapshot = null, workRecords = [], nowMs = Date.now(), retentionMs = HISTORY_RETENTION_MS } = {}) {
+export function buildInboxSnapshot({ intakes = [], executions = [], supervisionEntries = [], discovery = null, reminderLedger = null, ruleDeliveries = [], eventDeliveries = [], readLedger = null, alertLedger = null, decisions = null, managerBySpace = null, capacitySnapshot = null, workRecords = [], nowMs = Date.now(), retentionMs = HISTORY_RETENTION_MS } = {}) {
   const executionByKey = new Map(executions.map(record => [String(record.issueKey), record]))
   const ledger = reminderLedger instanceof Map ? reminderLedger : null
   const managers = managerBySpace instanceof Map ? managerBySpace : null
@@ -356,7 +375,7 @@ export function buildInboxSnapshot({ intakes = [], executions = [], supervisionE
   // #139: timed user reminders are ordinary inbox notifications, never task
   // events. They keep their own stable occurrence id and obey the same horizon;
   // they never enter issue timelines, pending decisions or reminder re-alerts.
-  const notifications = (Array.isArray(ruleDeliveries) ? ruleDeliveries : [])
+  const notifications = [...(Array.isArray(ruleDeliveries) ? ruleDeliveries : []), ...(Array.isArray(eventDeliveries) ? eventDeliveries : [])]
     .filter(row => row && typeof row.id === 'string' && row.id !== '' && !isHistoryExpired(row.scheduledAt ?? row.triggeredAt ?? row.deliveredAt, nowMs, retentionMs))
     .map(ruleDeliveryView)
     .sort((a, b) => String(b.scheduledAt ?? '').localeCompare(String(a.scheduledAt ?? '')) || String(a.id).localeCompare(String(b.id)))

@@ -43,6 +43,7 @@ const FAKE_GH = [
   '  if (eventsMatch) {',
   "    const key = 'github.com/' + slug + '#' + Number(eventsMatch[1])",
   '    state.reads = (state.reads ?? 0) + 1',
+  '    save()',
   '    out([state.events?.[key] ?? []])',
   '    process.exit(0)',
   '  }',
@@ -71,10 +72,12 @@ const FAKE_GH = [
   '    for (let offset = 0; offset < all.length; offset += perPage) pages.push(all.slice(offset, offset + perPage))',
   '    if (pages.length === 0) pages.push([])',
   '    state.reads = (state.reads ?? 0) + 1',
+  '    save()',
   '    out(pages)',
   '    process.exit(0)',
   '  }',
   "  state.reads = (state.reads ?? 0) + 1",
+  '  save()',
   "  out({ number, url: 'https://api.github.com/repos/' + slug + '/issues/' + number, html_url: issue.url, state: issue.state === 'CLOSED' ? 'closed' : 'open', title: issue.title, locked: false, body: issue.body, comments: issue.comments.length })",
   '  process.exit(0)',
   '}',
@@ -264,6 +267,80 @@ test('真实注册入口：基线不倒灌，同账号工作回执/人工补充/
     assert.equal(intake.hold.code, 'close-or-source-verify')
     assert.equal(intake.startIntent.requested, true, '外部文字不改变既有授权状态')
     assert.equal(readState(fx.ghStatePath).writes, 1, '关闭事件只核实登记，不写业务单')
+  } finally {
+    for (const dispose of servers.reverse()) { try { dispose() } catch { /* cleanup */ } }
+    if (oldPath === undefined) delete process.env.PATH; else process.env.PATH = oldPath
+    if (oldState === undefined) delete process.env.HIVE_FAKE_GH_STATE; else process.env.HIVE_FAKE_GH_STATE = oldState
+    if (oldGitGlobal === undefined) delete process.env.GIT_CONFIG_GLOBAL; else process.env.GIT_CONFIG_GLOBAL = oldGitGlobal
+    if (oldGitSystem === undefined) delete process.env.GIT_CONFIG_SYSTEM; else process.env.GIT_CONFIG_SYSTEM = oldGitSystem
+    fs.rmSync(fx.root, { recursive: true, force: true })
+  }
+})
+
+test('真实注册入口：多条事件通知规则共享一次轮询读取，独立启停/删除不影响其他规则和受管任务内置跟进', async () => {
+  const fx = setupFixture()
+  const oldPath = process.env.PATH
+  const oldState = process.env.HIVE_FAKE_GH_STATE
+  const oldGitGlobal = process.env.GIT_CONFIG_GLOBAL
+  const oldGitSystem = process.env.GIT_CONFIG_SYSTEM
+  const servers = []
+  try {
+    process.env.PATH = fx.binDir + path.delimiter + oldPath
+    process.env.HIVE_FAKE_GH_STATE = fx.ghStatePath
+    process.env.GIT_CONFIG_GLOBAL = '/dev/null'
+    process.env.GIT_CONFIG_SYSTEM = '/dev/null'
+    const first = boot(fx.stateDir, {}, { workspaceRegistry: { get: () => undefined, list: () => [] } })
+    servers.push(first.dispose)
+    const remote = first.app.hiveRemote
+    const baseline = await first.app.managedPoll.tick()
+    assert.equal(baseline.baseline, 1)
+    const firstRule = remote.saveEventNotificationRule({ title: '评论甲要通知', message: '甲: {summary}', eventTypes: ['comment'], spaceId: null }).eventRule
+    const secondRule = remote.saveEventNotificationRule({ title: '评论乙也要通知', message: '乙: {issueKey}', eventTypes: ['comment'], spaceId: null }).eventRule
+    assert.equal(remote.eventNotificationRules().eventRules.length, 2)
+    const readsBefore = readState(fx.ghStatePath).reads
+    appendComment(fx.ghStatePath, 'bob', '新评论：请查看这份外部补充。', 2001, '2026-12-25T10:01:00Z')
+    const summary = await first.app.managedPoll.tick()
+    assert.equal(summary.changed, 1)
+    assert.deepEqual(summary.events.map(event => event.kind), ['comment'])
+    const readsAfter = readState(fx.ghStatePath).reads
+    assert.equal(readsAfter - readsBefore, 2, 'one issue read + one comments read for the single managed source; two rules add zero fetches')
+    let rows = remote.eventNotificationRules().eventDeliveries
+    assert.equal(rows.length, 2, 'both rules receive their own once-each ordinary notification')
+    assert.deepEqual(rows.map(row => row.title).sort(), ['评论乙也要通知', '评论甲要通知'])
+    assert.ok(rows.every(row => row.ruleType === 'event' && row.notice.status === 'not-requested' && row.deliveredAt))
+    assert.ok(rows.some(row => row.message.startsWith('甲: 评论 2001')), JSON.stringify(rows.map(row => row.message)))
+    assert.ok(rows.some(row => row.message === '乙: github.com/acme/example#1'))
+    assert.equal(first.app.managedPoll.listChanges().length, 1, 'built-in follow-up still records polled change evidence')
+    assert.equal(openIntakeStore(path.join(fx.stateDir, 'intakes.json')).getTakeover(REF).externalReview.decision, 'continue')
+
+    await first.app.managedPoll.tick()
+    assert.equal(remote.eventNotificationRules().eventDeliveries.length, 2, 'same event never duplicates on repeated poll')
+    remote.setEventNotificationRuleEnabled(firstRule.id, false)
+    appendComment(fx.ghStatePath, 'bob', '第二条评论：仍要推进受管任务。', 2002, '2026-12-25T10:02:00Z')
+    const secondTick = await first.app.managedPoll.tick()
+    assert.equal(secondTick.changed, 1)
+    rows = remote.eventNotificationRules().eventDeliveries
+    assert.equal(rows.length, 3, 'disabled rule stops itself only; other rule still receives once')
+    assert.equal(rows.filter(row => row.ruleId === firstRule.id).length, 1)
+    assert.equal(rows.filter(row => row.ruleId === secondRule.id).length, 2)
+    assert.equal(first.app.managedPoll.listChanges().length, 2)
+    const intakeAfterSecond = openIntakeStore(path.join(fx.stateDir, 'intakes.json')).getTakeover(REF)
+    assert.equal(intakeAfterSecond.externalReview.decision, 'continue')
+    assert.ok(intakeAfterSecond.activity.length > 0, 'managed built-in follow-up stays active when one user rule is disabled')
+
+    assert.equal(remote.deleteEventNotificationRule(firstRule.id).deleted, true)
+    appendComment(fx.ghStatePath, 'bob', '第三条评论：新增背景资料。', 2003, '2026-12-25T10:03:00Z')
+    const thirdTick = await first.app.managedPoll.tick()
+    assert.equal(thirdTick.changed, 1)
+    rows = remote.eventNotificationRules().eventDeliveries
+    assert.equal(rows.length, 4)
+    assert.equal(rows.filter(row => row.ruleId === firstRule.id).length, 1, 'deleted rule history remains, no new notification')
+    assert.equal(rows.filter(row => row.ruleId === secondRule.id).length, 3)
+    assert.equal(first.app.managedPoll.listChanges().length, 3)
+    const intakeAfterThird = openIntakeStore(path.join(fx.stateDir, 'intakes.json')).getTakeover(REF)
+    assert.notEqual(intakeAfterThird.externalReview.fingerprint, intakeAfterSecond.externalReview.fingerprint, 'managed built-in follow-up still records each polled change')
+    assert.ok(intakeAfterThird.activity.length > intakeAfterSecond.activity.length)
+    assert.equal(readState(fx.ghStatePath).writes, 0, 'notifications never write external issues or start work')
   } finally {
     for (const dispose of servers.reverse()) { try { dispose() } catch { /* cleanup */ } }
     if (oldPath === undefined) delete process.env.PATH; else process.env.PATH = oldPath

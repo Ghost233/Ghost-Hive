@@ -93,8 +93,10 @@ export function openManagedPollStore(filePath) {
       if (!next.changes.some(item => item.id === change.id)) next.changes.push(structuredClone(change))
       commit(next)
     },
+    changeCount() { return document.changes.length },
     listChanges(filter = {}) {
-      return structuredClone(document.changes.filter(change => !filter.issueKey || change.issueKey === filter.issueKey))
+      const changes = document.changes.slice(filter.offset ?? 0)
+      return structuredClone(filter.issueKey ? changes.filter(change => change.issueKey === filter.issueKey) : changes)
     },
     snapshot() { return structuredClone(document) },
     clearAll() { commit({ version: 1, targets: {}, changes: [] }) },

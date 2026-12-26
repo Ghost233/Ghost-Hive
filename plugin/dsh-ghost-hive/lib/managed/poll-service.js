@@ -708,6 +708,11 @@ export function createManagedPollService(options = {}) {
     const run = chain.catch(() => {}).then(async () => {
       const result = await runTick(tickOptions)
       lastSummary = result
+      // #158 consumers receive the already-persisted change events from this
+      // ONE read. Notification failures never undo poll evidence or follow-up.
+      if (typeof options.onEvents === 'function' && result.events.length > 0) {
+        try { await options.onEvents(result) } catch (error) { try { logger?.warn?.('dsh-ghost-hive poll event consumer failed: ' + String(error?.message ?? error)) } catch { /* logger optional */ } }
+      }
       return result
     })
     chain = run.catch(() => {})

@@ -22,6 +22,8 @@ import { buildActionAuthorizationView } from './authorization/action-authorizati
 import { queueAdjustmentAuthority } from './ready-queue.js'
 import { summarizeRawInspectionHistory } from './inspection-history.js'
 import { readSessionEvents } from './execution.js'
+import { isHistoryExpired } from './retention.js'
+import { MAX_EVENT_PROMPT } from './automation/event-rules.js'
 
 const execFileAsync = promisify(execFile)
 const SERVICE_KEY = 'hiveRemote'
@@ -129,6 +131,8 @@ function buildInboxView(service, allIntakes = service.intakeStore?.listTakeovers
   } catch { discoveryLedger = null }
   let ruleDeliveries = []
   try { ruleDeliveries = typeof service.reminders?.ruleDeliveries === 'function' ? service.reminders.ruleDeliveries() : [] } catch { ruleDeliveries = [] }
+  let eventDeliveries = []
+  try { eventDeliveries = typeof service.eventNotifications?.deliveries === 'function' ? service.eventNotifications.deliveries() : [] } catch { eventDeliveries = [] }
   const readLedger = typeof service.inboxReads?.list === 'function' ? service.inboxReads.list() : null
   // T60c：监督事件与 #86 的收件箱投影共用同一事件流，不另开第二套来源。
   const allSupervision = typeof service.supervisionEntries === 'function' ? service.supervisionEntries() ?? [] : []
@@ -152,6 +156,7 @@ function buildInboxView(service, allIntakes = service.intakeStore?.listTakeovers
     discovery: discoveryLedger,
     reminderLedger,
     ruleDeliveries,
+    eventDeliveries,
     readLedger,
     alertLedger,
     decisions: service.decisions,
@@ -193,13 +198,41 @@ function buildReminderRulesView(service) {
       }
     }
   } catch { /* no trusted registry listing this run: fixed target selection stays empty */ }
+  const nowMs = Date.now()
+  const eventRules = typeof service.eventNotifications?.listRules === 'function'
+    ? service.eventNotifications.listRules().map(rule => ({ deliveryMode: 'notice', targetSessionId: null, prompt: null, ...rule }))
+    : []
+  const eventDeliveries = typeof service.eventNotifications?.deliveries === 'function'
+    ? service.eventNotifications.deliveries()
+      .filter(row => row && typeof row.id === 'string' && row.id !== '' && !isHistoryExpired(row.scheduledAt ?? row.triggeredAt ?? row.deliveredAt, nowMs))
+      .map(ruleDeliveryView)
+    : []
+  const archivedSessionIds = new Set(Array.isArray(service.registry?.archivedSessionIds) ? service.registry.archivedSessionIds : [])
+  const eventSessions = (typeof service.registry?.list === 'function' ? service.registry.list() : []).flatMap(workspace => {
+    const spaceIds = spaces.filter(space => {
+      const record = typeof service.store?.getSpace === 'function' ? service.store.getSpace(space.id) : null
+      return Boolean(record) && allSpaceRepos(record).some(repo => repo?.workspaceId === workspace.id)
+    }).map(space => space.id)
+    return (Array.isArray(workspace.sessionIds) ? workspace.sessionIds : []).map(sessionId => ({
+      sessionId, workspaceId: workspace.id, workspaceTitle: workspace.title ?? workspace.id,
+      archived: archivedSessionIds.has(sessionId), spaceIds,
+    }))
+  })
   return {
     rules: service.reminders.listRules(),
     deliveries: service.reminders.ruleDeliveries().map(ruleDeliveryView),
     summary: service.reminders.ruleSummary?.() ?? null,
+    // #158: event notifications are user-configured rules over already-polled
+    // source events, separate from timed reminders and managed-task follow-up.
+    eventRules,
+    eventDeliveries,
+    eventSummary: service.eventNotifications?.summary?.() ?? { rules: 0, active: 0, deliveries: 0, delivered: 0, noticePending: 0, noticeUnavailable: 0 },
+    eventKinds: ['all', 'comment', 'self-work-comment', 'comment-removed', 'issue-facts'],
+    eventSessions,
+    eventPromptMax: MAX_EVENT_PROMPT,
     spaces,
     sessions,
-    now: new Date().toISOString(),
+    now: new Date(nowMs).toISOString(),
   }
 }
 
@@ -265,7 +298,7 @@ function supervisionInfoOf(service) {
 export class HiveRemoteService extends TypertRemoteService {
   static inject = ['workspaceRegistry']
 
-  constructor(ctx, { store, workspaceRegistry, intakeStore = null, executionStore = null, capacityService = null, onboardingStore = null, modelSettings = null, supervisionConfig = null, reminders = null, supervisionEntries = null, supervision = null, diagnosis = null, inboxReads = null, decisions = null, candidateStore = null, mainSettleStore = null, executionPrStore = null, reviewStore = null, mergeStore = null, repoDescriptions = null, discovery = null, startAuthorizationStore = null, managerHandover = null, ownerHandover = null, managerHandoverStore = null, ownerHandoverStore = null, lifecycle = null, canActSpace = null, queueAuthority = null, workRecordStore = null }) {
+  constructor(ctx, { store, workspaceRegistry, intakeStore = null, executionStore = null, capacityService = null, onboardingStore = null, modelSettings = null, supervisionConfig = null, reminders = null, eventNotifications = null, supervisionEntries = null, supervision = null, diagnosis = null, inboxReads = null, decisions = null, candidateStore = null, mainSettleStore = null, executionPrStore = null, reviewStore = null, mergeStore = null, repoDescriptions = null, discovery = null, startAuthorizationStore = null, managerHandover = null, ownerHandover = null, managerHandoverStore = null, ownerHandoverStore = null, lifecycle = null, canActSpace = null, queueAuthority = null, workRecordStore = null }) {
     super(ctx, SERVICE_KEY, { namespace: HIVE_REMOTE_NAMESPACE })
     this.managerCoordinator = managerHandover
     this.ownerCoordinator = ownerHandover
@@ -283,6 +316,7 @@ export class HiveRemoteService extends TypertRemoteService {
     this.onboardingStore = onboardingStore
     this.modelSettings = modelSettings
     this.reminders = reminders
+    this.eventNotifications = eventNotifications
     this.decisions = decisions
     this.candidateStore = candidateStore
     this.mainSettleStore = mainSettleStore
@@ -490,6 +524,38 @@ export class HiveRemoteService extends TypertRemoteService {
     try {
       if (!this.reminders || typeof this.reminders.deleteRule !== 'function') throw new Error('定时提醒服务未启用。')
       const deleted = this.reminders.deleteRule(id)
+      return { ...buildReminderRulesView(this), deleted }
+    } catch (error) { throw toRemoteError(error) }
+  }
+
+  /** Read-only event notification rules over the shared managed-poll event stream. */
+  eventNotificationRules() {
+    try { return buildReminderRulesView(this) } catch (error) { throw toRemoteError(error) }
+  }
+
+  /** Add or edit one ordinary event notification rule; never starts a model turn. */
+  saveEventNotificationRule(input) {
+    try {
+      if (!this.eventNotifications || typeof this.eventNotifications.saveRule !== 'function') throw new Error('事件通知服务未启用。')
+      const eventRule = this.eventNotifications.saveRule(input)
+      return { ...buildReminderRulesView(this), eventRule }
+    } catch (error) { throw toRemoteError(error) }
+  }
+
+  /** Pause or resume one event notification rule without touching other rules or managed follow-up. */
+  setEventNotificationRuleEnabled(id, enabled) {
+    try {
+      if (!this.eventNotifications || typeof this.eventNotifications.setRuleEnabled !== 'function') throw new Error('事件通知服务未启用。')
+      const eventRule = this.eventNotifications.setRuleEnabled(id, enabled)
+      return { ...buildReminderRulesView(this), eventRule }
+    } catch (error) { throw toRemoteError(error) }
+  }
+
+  /** Delete one event notification rule; delivered inbox history is retained. */
+  deleteEventNotificationRule(id) {
+    try {
+      if (!this.eventNotifications || typeof this.eventNotifications.deleteRule !== 'function') throw new Error('事件通知服务未启用。')
+      const deleted = this.eventNotifications.deleteRule(id)
       return { ...buildReminderRulesView(this), deleted }
     } catch (error) { throw toRemoteError(error) }
   }
@@ -1342,7 +1408,7 @@ export class HiveRemoteService extends TypertRemoteService {
   }
 }
 
-const REMOTE_EXPORTS = ['inspectionHistory', 'inspectionSession', 'inspectionTargets', 'inspectionSetTargetPaused', 'inspectionCheckNow', 'snapshot', 'inspectWorkspace', 'branches', 'createSpace', 'updateSpace', 'managerChat', 'managerHandoverStatus', 'managerHandover', 'managerConfigure', 'managerBrief', 'managerOldSession', 'managerResultArrive', 'managerResults', 'managerResultDeliver', 'managerRecover', 'managerRecoverSession', 'managerRecoveryStatus', 'ownerHandoverStatus', 'ownerHandover', 'ownerConfigure', 'ownerBrief', 'ownerOldSession', 'ownerConsultations', 'ownerRecover', 'ownerRecoverSession', 'ownerRecoveryStatus', 'deleteSpace', 'enableHomeRepo', 'bindWorkspace', 'setRepoDescriptionInitOnBind', 'updateRepository', 'board', 'capacity', 'setCapacityDefault', 'setCapacityOverride', 'setReviewCapacityDefault', 'setReviewCapacityOverride', 'setCapacityPaused', 'stopIssue', 'continueIssue', 'taskDetail', 'adjustTaskPriority', 'inbox', 'reminderRules', 'saveReminderRule', 'setReminderRuleEnabled', 'deleteReminderRule', 'handoff', 'inboxDecide', 'inboxMarkRead', 'onboarding', 'completeOnboarding', 'skipOnboarding', 'capabilities', 'markInboxRead', 'actionAuthorization']
+const REMOTE_EXPORTS = ['inspectionHistory', 'inspectionSession', 'inspectionTargets', 'inspectionSetTargetPaused', 'inspectionCheckNow', 'snapshot', 'inspectWorkspace', 'branches', 'createSpace', 'updateSpace', 'managerChat', 'managerHandoverStatus', 'managerHandover', 'managerConfigure', 'managerBrief', 'managerOldSession', 'managerResultArrive', 'managerResults', 'managerResultDeliver', 'managerRecover', 'managerRecoverSession', 'managerRecoveryStatus', 'ownerHandoverStatus', 'ownerHandover', 'ownerConfigure', 'ownerBrief', 'ownerOldSession', 'ownerConsultations', 'ownerRecover', 'ownerRecoverSession', 'ownerRecoveryStatus', 'deleteSpace', 'enableHomeRepo', 'bindWorkspace', 'setRepoDescriptionInitOnBind', 'updateRepository', 'board', 'capacity', 'setCapacityDefault', 'setCapacityOverride', 'setReviewCapacityDefault', 'setReviewCapacityOverride', 'setCapacityPaused', 'stopIssue', 'continueIssue', 'taskDetail', 'adjustTaskPriority', 'inbox', 'reminderRules', 'saveReminderRule', 'setReminderRuleEnabled', 'deleteReminderRule', 'eventNotificationRules', 'saveEventNotificationRule', 'setEventNotificationRuleEnabled', 'deleteEventNotificationRule', 'handoff', 'inboxDecide', 'inboxMarkRead', 'onboarding', 'completeOnboarding', 'skipOnboarding', 'capabilities', 'markInboxRead', 'actionAuthorization']
 for (const method of REMOTE_EXPORTS) {
   Remote({ name: method })(HiveRemoteService.prototype[method], {
     name: method,
@@ -1352,6 +1418,6 @@ for (const method of REMOTE_EXPORTS) {
   })
 }
 
-export function registerHiveRemote(ctx, { store, workspaceRegistry, intakeStore = null, executionStore = null, capacityService = null, onboardingStore = null, modelSettings = null, supervisionConfig = null, reminders = null, supervisionEntries = null, supervision = null, diagnosis = null, inboxReads = null, decisions = null, candidateStore = null, mainSettleStore = null, executionPrStore = null, reviewStore = null, mergeStore = null, repoDescriptions = null, discovery = null, startAuthorizationStore = null, managerHandover = null, ownerHandover = null, managerHandoverStore = null, ownerHandoverStore = null, lifecycle = null, canActSpace = null, queueAuthority = null, workRecordStore = null }) {
-  return new HiveRemoteService(ctx, { store, workspaceRegistry, intakeStore, executionStore, capacityService, onboardingStore, modelSettings, supervisionConfig, reminders, supervisionEntries, supervision, diagnosis, inboxReads, decisions, candidateStore, mainSettleStore, executionPrStore, reviewStore, mergeStore, repoDescriptions, discovery, startAuthorizationStore, managerHandover, ownerHandover, managerHandoverStore, ownerHandoverStore, lifecycle, canActSpace, queueAuthority, workRecordStore })
+export function registerHiveRemote(ctx, { store, workspaceRegistry, intakeStore = null, executionStore = null, capacityService = null, onboardingStore = null, modelSettings = null, supervisionConfig = null, reminders = null, eventNotifications = null, supervisionEntries = null, supervision = null, diagnosis = null, inboxReads = null, decisions = null, candidateStore = null, mainSettleStore = null, executionPrStore = null, reviewStore = null, mergeStore = null, repoDescriptions = null, discovery = null, startAuthorizationStore = null, managerHandover = null, ownerHandover = null, managerHandoverStore = null, ownerHandoverStore = null, lifecycle = null, canActSpace = null, queueAuthority = null, workRecordStore = null }) {
+  return new HiveRemoteService(ctx, { store, workspaceRegistry, intakeStore, executionStore, capacityService, onboardingStore, modelSettings, supervisionConfig, reminders, eventNotifications, supervisionEntries, supervision, diagnosis, inboxReads, decisions, candidateStore, mainSettleStore, executionPrStore, reviewStore, mergeStore, repoDescriptions, discovery, startAuthorizationStore, managerHandover, ownerHandover, managerHandoverStore, ownerHandoverStore, lifecycle, canActSpace, queueAuthority, workRecordStore })
 }

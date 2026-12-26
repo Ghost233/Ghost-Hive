@@ -53,7 +53,7 @@ function harness() {
 
 test('HiveRemoteService exposes valid plain-JS Remote markers for Gateway source-mode discovery', () => {
   const markers = remoteMethods(Object.create(HiveRemoteService.prototype))
-  assert.deepEqual(markers.map(m => m.method), ['inspectionHistory', 'inspectionSession', 'inspectionTargets', 'inspectionSetTargetPaused', 'inspectionCheckNow', 'snapshot', 'inspectWorkspace', 'branches', 'createSpace', 'updateSpace', 'managerChat', 'managerHandoverStatus', 'managerHandover', 'managerConfigure', 'managerBrief', 'managerOldSession', 'managerResultArrive', 'managerResults', 'managerResultDeliver', 'managerRecover', 'managerRecoverSession', 'managerRecoveryStatus', 'ownerHandoverStatus', 'ownerHandover', 'ownerConfigure', 'ownerBrief', 'ownerOldSession', 'ownerConsultations', 'ownerRecover', 'ownerRecoverSession', 'ownerRecoveryStatus', 'deleteSpace', 'enableHomeRepo', 'bindWorkspace', 'setRepoDescriptionInitOnBind', 'updateRepository', 'board', 'capacity', 'setCapacityDefault', 'setCapacityOverride', 'setReviewCapacityDefault', 'setReviewCapacityOverride', 'setCapacityPaused', 'stopIssue', 'continueIssue', 'taskDetail', 'adjustTaskPriority', 'inbox', 'reminderRules', 'saveReminderRule', 'setReminderRuleEnabled', 'deleteReminderRule', 'handoff', 'inboxDecide', 'inboxMarkRead', 'onboarding', 'completeOnboarding', 'skipOnboarding', 'capabilities', 'markInboxRead', 'actionAuthorization'])
+  assert.deepEqual(markers.map(m => m.method), ['inspectionHistory', 'inspectionSession', 'inspectionTargets', 'inspectionSetTargetPaused', 'inspectionCheckNow', 'snapshot', 'inspectWorkspace', 'branches', 'createSpace', 'updateSpace', 'managerChat', 'managerHandoverStatus', 'managerHandover', 'managerConfigure', 'managerBrief', 'managerOldSession', 'managerResultArrive', 'managerResults', 'managerResultDeliver', 'managerRecover', 'managerRecoverSession', 'managerRecoveryStatus', 'ownerHandoverStatus', 'ownerHandover', 'ownerConfigure', 'ownerBrief', 'ownerOldSession', 'ownerConsultations', 'ownerRecover', 'ownerRecoverSession', 'ownerRecoveryStatus', 'deleteSpace', 'enableHomeRepo', 'bindWorkspace', 'setRepoDescriptionInitOnBind', 'updateRepository', 'board', 'capacity', 'setCapacityDefault', 'setCapacityOverride', 'setReviewCapacityDefault', 'setReviewCapacityOverride', 'setCapacityPaused', 'stopIssue', 'continueIssue', 'taskDetail', 'adjustTaskPriority', 'inbox', 'reminderRules', 'saveReminderRule', 'setReminderRuleEnabled', 'deleteReminderRule', 'eventNotificationRules', 'saveEventNotificationRule', 'setEventNotificationRuleEnabled', 'deleteEventNotificationRule', 'handoff', 'inboxDecide', 'inboxMarkRead', 'onboarding', 'completeOnboarding', 'skipOnboarding', 'capabilities', 'markInboxRead', 'actionAuthorization'])
   for (const marker of markers) assert.equal(marker.invocation.kind, 'direct')
 })
 
@@ -471,4 +471,81 @@ test('actionAuthorization validates lookup queries and fails closed when no user
   assert.throws(() => HiveRemoteService.prototype.actionAuthorization.call(ctx, { action: 'start', repoKey: 'bad' }), error => error.code === 'START_POLICY_SCOPE_INVALID')
   assert.throws(() => HiveRemoteService.prototype.actionAuthorization.call(ctx, { action: 'start', spaceId: '', repoKey: 'github.com/acme-org/service-alpha' }), error => error.code === 'START_POLICY_SCOPE_INVALID')
   assert.throws(() => HiveRemoteService.prototype.actionAuthorization.call({}, { action: 'start', repoKey: 'github.com/acme-org/service-alpha' }), error => error.code === 'START_POLICY_STORE_UNAVAILABLE')
+})
+
+test('自动化页 eventDeliveries 在清扫间隙也按 30 天保留期过滤，与收件箱投影一致', () => {
+  const now = Date.now()
+  const oldAt = new Date(now - 31 * 24 * 60 * 60 * 1000).toISOString()
+  const freshAt = new Date(now - 5_000).toISOString()
+  const rows = [
+    { id: 'event:old', ruleId: 'r1', ruleType: 'event', kind: 'event', title: '过期事件通知', message: '旧', eventId: 'k/comment/1', eventKind: 'comment', issueKey: 'github.com/acme/example#1', scheduledAt: oldAt, eventAt: oldAt, triggeredAt: oldAt, deliveredAt: oldAt, status: 'delivered', spaceId: null, noticeStatus: 'not-requested' },
+    { id: 'event:fresh', ruleId: 'r1', ruleType: 'event', kind: 'event', title: '新鲜事件通知', message: '新', eventId: 'k/comment/2', eventKind: 'comment', issueKey: 'github.com/acme/example#1', scheduledAt: freshAt, eventAt: freshAt, triggeredAt: freshAt, deliveredAt: freshAt, status: 'delivered', spaceId: null, noticeStatus: 'not-requested' },
+  ]
+  const ctx = {
+    reminders: {
+      listRules: () => [],
+      ruleDeliveries: () => [],
+      ruleSummary: () => ({ rules: 0, active: 0, delivered: 0, noticePending: 0, noticeUnavailable: 0 }),
+    },
+    eventNotifications: {
+      listRules: () => [],
+      deliveries: () => structuredClone(rows),
+      summary: () => ({ rules: 1, active: 1, deliveries: 2, delivered: 2, noticePending: 0, noticeUnavailable: 0 }),
+    },
+    store: { listSpaces: () => [] },
+    intakeStore: { listTakeovers: () => [] },
+    registry: { list: () => [] },
+  }
+  const snap = HiveRemoteService.prototype.reminderRules.call(ctx)
+  assert.deepEqual(snap.eventDeliveries.map(row => row.id), ['event:fresh'], 'expired event deliveries are hidden even before physical prune')
+  assert.equal(snap.eventDeliveries[0].title, '新鲜事件通知')
+})
+
+test('自动化页事件视图暴露固定会话候选、归档标记与唤醒回执/工作回合字段，旧规则默认普通通知', () => {
+  const spaces = [{ id: 's1', name: 'Alpha', homeRepoMode: false, repo: { workspaceId: 'ws1' } }]
+  const wakeRow = {
+    id: 'event:e2@g/l/comment/2', ruleId: 'e2', ruleType: 'event', kind: 'event', deliveryMode: 'wake',
+    title: '唤醒规则', message: '通知', eventId: 'g/l/comment/2', eventKind: 'comment', issueKey: 'github.com/acme/example#1',
+    eventSummary: '新评论', eventAt: '2026-12-25T10:01:00.000Z', scheduledAt: '2026-12-25T10:01:00.000Z', triggeredAt: '2026-12-25T10:01:00.000Z',
+    deliveredAt: '2026-12-25T10:01:00.000Z', status: 'delivered', spaceId: 's1', sessionId: 'fixed-a', targetSessionId: 'fixed-a',
+    prompt: '只读核对新评论', noticeStatus: 'accepted', noticeDeliveredAt: '2026-12-25T10:01:01.000Z', noticeError: null, noticeErrorCode: null,
+    noticeDeliveredNote: 'observed', workStatus: 'completed', workStartedAt: '2026-12-25T10:01:02.000Z', workCompletedAt: '2026-12-25T10:01:05.000Z',
+    workCheckedAt: '2026-12-25T10:01:06.000Z', workTurn: 1, workStartSeq: 3, workEndSeq: 7, workEndKind: 'completed', workError: null,
+  }
+  const ctx = {
+    reminders: { listRules: () => [], ruleDeliveries: () => [], ruleSummary: () => null },
+    eventNotifications: {
+      listRules: () => [
+        { id: 'e1', title: '旧规则', message: '', eventTypes: ['comment'], issueKey: null, spaceId: 's1', enabled: true },
+        { id: 'e2', title: '唤醒规则', message: '通知', eventTypes: ['comment'], issueKey: null, spaceId: 's1', enabled: true, deliveryMode: 'wake', targetSessionId: 'fixed-a', prompt: '只读核对新评论' },
+      ],
+      deliveries: () => [wakeRow],
+      summary: () => ({ rules: 2, active: 2, deliveries: 1, delivered: 1, noticePending: 0, noticeUnavailable: 0, wakeAccepted: 1, workPending: 0, workCompleted: 1, workFailed: 0 }),
+    },
+    store: { listSpaces: () => spaces, getSpace: id => spaces.find(space => space.id === id) ?? null },
+    intakeStore: { listTakeovers: () => [] },
+    registry: {
+      list: () => [{ id: 'ws1', title: 'Alpha WS', sessionIds: ['fixed-a', 'fixed-archived'] }, { id: 'ws-other', title: 'Other', sessionIds: ['other'] }],
+      archivedSessionIds: ['fixed-archived'],
+    },
+  }
+  const snap = HiveRemoteService.prototype.reminderRules.call(ctx)
+  assert.equal(snap.eventPromptMax, 4000)
+  assert.deepEqual(snap.eventSessions, [
+    { sessionId: 'fixed-a', workspaceId: 'ws1', workspaceTitle: 'Alpha WS', archived: false, spaceIds: ['s1'] },
+    { sessionId: 'fixed-archived', workspaceId: 'ws1', workspaceTitle: 'Alpha WS', archived: true, spaceIds: ['s1'] },
+    { sessionId: 'other', workspaceId: 'ws-other', workspaceTitle: 'Other', archived: false, spaceIds: [] },
+  ])
+  assert.equal(snap.eventRules[0].deliveryMode, 'notice')
+  assert.equal(snap.eventRules[0].prompt, null)
+  assert.equal(snap.eventRules[1].deliveryMode, 'wake')
+  assert.equal(snap.eventRules[1].targetSessionId, 'fixed-a')
+  assert.equal(snap.eventDeliveries[0].deliveryMode, 'wake')
+  assert.equal(snap.eventDeliveries[0].targetSessionId, 'fixed-a')
+  assert.equal(snap.eventDeliveries[0].prompt, '只读核对新评论')
+  assert.deepEqual(snap.eventDeliveries[0].notice, { status: 'accepted', deliveredAt: '2026-12-25T10:01:01.000Z', error: null, errorCode: null, note: 'observed' })
+  assert.deepEqual(snap.eventDeliveries[0].work, {
+    status: 'completed', startedAt: '2026-12-25T10:01:02.000Z', completedAt: '2026-12-25T10:01:05.000Z', checkedAt: '2026-12-25T10:01:06.000Z',
+    turn: 1, endSeq: 7, endKind: 'completed', error: null,
+  })
 })
