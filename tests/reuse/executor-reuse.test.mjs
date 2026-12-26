@@ -141,6 +141,27 @@ async function setupReview(f) {
   return { head, reviewId }
 }
 
+test('same-number tickets across repositories cannot inherit a session or its earlier delivery evidence', async t => {
+  const f = await makeFixture(t)
+  await setupReview(f)
+  const other = 'github.com/acme-org/worker'
+  const target = intake(f.a.num, { id: 'intake-worker', repoKey: other, repo: 'worker', url: `https://${other}/issues/${f.a.num}` })
+  const worker = { ...SPACE.repo, workspaceId: 'ws-worker', workspacePath: f.b.wt, remote: { ...SPACE.repo.remote, repo: 'worker', url: `https://${other}.git` } }
+  const space = { id: SPACE.id, name: SPACE.name, multiRepoMode: true, businessRepos: [SPACE.repo, worker] }
+  const { record } = f.executionStore.acquireSeat({ space, intake: target,
+    slot: { slotId: 'worker', status: 'granted', spaceId: SPACE.id, issueKey: `${other}#${target.number}` } })
+  f.executionStore.update(record.id, next => {
+    next.worktreePath = f.b.wt; next.branch = f.b.branch; next.baseCommit = f.b.base; next.status = 'prepared'
+  })
+  const decision = await prepareDispatchReuse({ space, intake: target, record: f.executionStore.getById(record.id),
+    executionStore: f.executionStore, reviewStore: f.reviewStore, sessionController: f.controller,
+    workspaceRegistry: f.workspaceRegistry, agents: f.agents, workingDirectory: f.cwd })
+  assert.equal(decision.action, 'none')
+  assert.equal(f.executionStore.getById(record.id).sessionId, null)
+  assert.equal(f.cwd.sets.length, 0)
+  assert.equal(f.executionStore.getById(f.aExecId).sessionId, 'session-shared')
+})
+
 test('same session A -> B is reused only when A is settled clean and B prepared, recording lineage and no second session', async t => {
   const f = await makeFixture(t)
   const { head: aHead } = await setupReview(f)
