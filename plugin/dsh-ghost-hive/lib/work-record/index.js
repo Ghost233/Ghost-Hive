@@ -188,6 +188,26 @@ function routeFor(options, ref, repo, selected, context, headerCwd) {
   return { repoPath: routeRepoPath, expectedLogin: account.login }
 }
 
+// Coordination roots do not occupy executor slots. Their direct start proof
+// lives on the trusted root plan item and applies only to recording work.
+function canRecordStartedWork({ intake, space }, ref, role, mergeReceipt) {
+  if (intake.startIntent?.requested === true) return true
+  if (role !== 'manager' && !(role === 'owner' && mergeReceipt)) return false
+  if (!space.multiRepoMode || !space.coordinationRepo || repositoryKey(space.coordinationRepo) !== ref.repoKey
+    || intake.coordinationOnly !== true || intake.role !== 'root' || intake.parentKey != null
+    || intake.takeover?.state !== 'taken-over' || !Array.isArray(intake.plan?.items)) return false
+  const roots = intake.plan.items.filter(item => item.role === 'root')
+  const root = roots[0]
+  if (roots.length !== 1 || root.key !== ref.key || root.repoKey !== ref.repoKey || root.number !== ref.number
+    || root.summary !== true || root.included !== true || root.cancelled || root.queue?.hold || root.hold?.active) return false
+  const proof = root.authorization
+  const source = proof?.startSource
+  return proof?.source === 'direct-takeover-user-turn' && proof.startRequested === true
+    && !!space.managerSessionId && proof.sessionId === space.managerSessionId && intake.mainSessionId === proof.sessionId
+    && Number.isSafeInteger(source?.turnSeq) && source.turnSeq >= 0 && Number.isSafeInteger(source.userSeq) && source.userSeq > source.turnSeq
+    && Number.isSafeInteger(source.turn) && source.turn >= 0
+}
+
 function authorize(options, ref, sessionId, { forWrite, requestedRole = null, trustedActor = null, actionReceipt = false }) {
   const context = managedContext(options, ref)
   const { intake, space, execution } = context
@@ -222,7 +242,7 @@ function authorize(options, ref, sessionId, { forWrite, requestedRole = null, tr
     const state = spaceLifecycleOf(space)
     if (state === 'paused') throw new WorkRecordError('SPACE_PAUSED', `空间「${space.name}」已暂停，不追加工作评论。`)
     if (state === 'archived') throw new WorkRecordError('SPACE_ARCHIVED', `空间「${space.name}」已归档，不追加工作评论。`)
-    if (intake.startIntent?.requested !== true) throw new WorkRecordError('WORK_RECORD_NOT_STARTED', '工单仅接管、未获明确开工授权，不写回工作评论。')
+    if (!canRecordStartedWork(context, ref, selected.role, actionReceipt && options.hostActionReceipt?.action === 'merge')) throw new WorkRecordError('WORK_RECORD_NOT_STARTED', '工单仅接管、未获明确开工授权，不写回工作评论。')
     if (intake.hold?.active === true || typeof intake.queue?.hold === 'string' || intake.startIntent?.revoked === true) {
       throw new WorkRecordError('WORK_RECORD_AUTHORIZATION_REVOKED', '工单授权已被撤销、暂缓或 hold，禁止写回工作评论。')
     }
@@ -295,7 +315,7 @@ function authorizeHost(options, ref, { forWrite, record = null } = {}) {
     const state = spaceLifecycleOf(space)
     if (state === 'paused') throw new WorkRecordError('SPACE_PAUSED', '空间已暂停，不自动写回工作评论。')
     if (state === 'archived') throw new WorkRecordError('SPACE_ARCHIVED', '空间已归档，不自动写回工作评论。')
-    if (intake.startIntent?.requested !== true) throw new WorkRecordError('WORK_RECORD_NOT_STARTED', '工单仅接管、未获明确开工授权，不自动写回工作评论。')
+    if (!canRecordStartedWork(context, ref, record?.origin?.kind, record?.source?.hostAction?.success === true && record.action === 'merge')) throw new WorkRecordError('WORK_RECORD_NOT_STARTED', '工单仅接管、未获明确开工授权，不自动写回工作评论。')
     if (intake.hold?.active === true || typeof intake.queue?.hold === 'string' || intake.startIntent?.revoked === true) {
       throw new WorkRecordError('WORK_RECORD_AUTHORIZATION_REVOKED', '工单授权已被撤销、暂缓或 hold，不自动写回工作评论。')
     }

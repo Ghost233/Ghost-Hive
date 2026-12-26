@@ -44,6 +44,7 @@ test('#206 dispatch wake envelope lets the executor locate original ticket, work
   const prompt = buildDispatchPrompt({ record: makeRecord(), deliveryId: 'delivery-206', instruction: '开始本单。', intake })
   assert.match(prompt, /^\[HIVE-DISPATCH issue=acme-org\/service#22 dispatch=hive-dispatch-22 delivery=delivery-206 worktree=\/isolated\/worktrees\/issue-22 branch=issue\/22-executor-skill\]/)
   assert.ok(prompt.includes(BODY), 'original ticket body stays verbatim')
+  assert.match(prompt, /获准.*持席.*hive_record_work.*role=execution.*tradeoffs.*verification.*evidence/)
   for (const needle of [
     '角色 Skill：hive-executor',
     '执行者协议：',

@@ -319,6 +319,50 @@ test('执行停稳并释放席位后审查者、仲裁者、主管与负责人�
   } finally { scene.cleanup() }
 })
 
+test('协调主单仅凭本次直接开工的根计划保留主管留档与宿主合入回执，不启动执行', async () => {
+  const scene = makeScene()
+  try {
+    const home = enableMultiRepo(scene)
+    const actor = scene.agent('main-1', home)
+    const ref = { host: 'github.com', owner: 'acme', repo: 'home', repoKey: 'github.com/acme/home', key: 'github.com/acme/home#100', number: 100 }
+    scene.gh.addRepo('acme/home')
+    scene.gh.addIssue(ref)
+    const authorization = { source: 'direct-takeover-user-turn', sessionId: 'main-1', startRequested: true, startSource: { userSeq: 14, turnSeq: 7, turn: 1 } }
+    const item = { ...ref, role: 'root', summary: true, included: true, authorization }
+    const root = { ...ref, issueKey: ref.key, spaceId: 'space-1', mainSessionId: 'main-1', role: 'root', parentKey: null, coordinationOnly: true,
+      takeover: { state: 'taken-over' }, startIntent: { requested: false }, plan: { items: [item] } }
+    scene.intakes.push(root)
+    const write = () => submit(scene.deps, managerInput({ reference: ref.key }), actor)
+    for (const [row, key, invalid] of [[item, 'included', false], [item, 'key', REF.key], [item, 'cancelled', true], [root, 'parentKey', REF.key],
+      [root, 'coordinationOnly', false], [authorization, 'startRequested', false], [authorization, 'sessionId', 'other'], [authorization, 'startSource', null]]) {
+      const old = row[key]
+      row[key] = invalid
+      await assert.rejects(write(), error => error.code === 'WORK_RECORD_NOT_STARTED' || error.code === 'WORK_RECORD_SCOPE_EXCLUDED')
+      row[key] = old
+    }
+    assert.equal(scene.gh.writes, 0)
+    scene.gh.fail.issueApi = 1
+    assert.equal((await write()).status, 'deferred')
+    assert.equal((await recoverWorkRecordsAutomatically(scene.deps)).summary.verified, 1)
+    assert.equal((await write()).status, 'verified')
+    const receipt = await submitReceipt(scene.deps, { reference: ref.key, action: 'merge', receiptId: 'merge-100', receiptUrl: 'https://github.com/acme/example/commit/' + COMMIT, hostResult: { success: true }, version: { commit: COMMIT } }, actor)
+    assert.equal(receipt.status, 'verified')
+    assert.equal(scene.gh.writes, 2)
+    scene.spaces[0].coordinationRepo.owner = null
+    const owner = scene.agent('owner-1')
+    await assert.rejects(submit(scene.deps, ownerInput({ reference: ref.key }), owner), /角色|身份|授权|负责人/)
+    const merged = await submitReceipt(scene.deps, { reference: ref.key, mergeRepoKey: REF.repoKey, action: 'merge', receiptId: 'owner-merge-100',
+      receiptUrl: 'https://github.com/acme/example/commit/' + COMMIT, hostResult: { success: true }, version: { commit: COMMIT } }, owner)
+    assert.equal(merged.role, 'owner')
+    assert.equal(merged.status, 'verified')
+    root.startIntent.revoked = true
+    await assert.rejects(write(), { code: 'WORK_RECORD_AUTHORIZATION_REVOKED' })
+    assert.equal(scene.gh.writes, 3)
+    assert.equal(root.startIntent.requested, false)
+    assert.equal(scene.executions.has(ref.key), false)
+  } finally { scene.cleanup() }
+})
+
 test('offline role evidence resumes only for the original binding, including the coordination workspace', async () => {
   const scene = makeScene()
   try {

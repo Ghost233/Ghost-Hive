@@ -675,6 +675,7 @@ function reviewInstructionLines(record, evidence) {
   lines.push(
     `只依据受验版本 ${commit} 对照原始需求，独立核对 ${REVIEW_AXES.join(', ')}。查看文件时用 git show ${commit}:<路径>，不要依据工作树中未提交或后续提交的内容。`,
     '在权限内只读核实相关仓库与接口契约，保持工作树只读，提交发现和已登记的原生测试证据。通过审查不会授权合入。',
+    '先用 hive_submit_review_round 提交真实独立结论。若需要正式合入且已获准写工单评论，提交成功后用 hive_read_work_records 核对本轮，缺审查记录时用 hive_record_work 在本单留档，role=reviewer、kind=review、node=review，填写本轮 reviewId、候选 version、实际结论和依据，evidence 引用可核验的原单链接。不得代签或编造证据，受阻时原样回报。',
     evidence
       ? '以命令引用当前候选执行会话在已提交候选上运行的 Bash 测试；退出码由宿主从原生记录核对，重复命令用原生结果事件序号 nativeSeq 区分。'
       : '以命令引用原执行会话在已提交候选上运行的 Bash 测试，重复命令用原生结果事件序号 nativeSeq 区分。',

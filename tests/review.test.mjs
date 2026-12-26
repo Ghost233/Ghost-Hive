@@ -241,6 +241,7 @@ test('the same candidate review retries its briefing and never resends an accept
   assert.ok(deliveries[0].instruction.includes(scene.requirements.body))
   assert.ok(deliveries[0].instruction.includes(await scene.head()))
   assert.match(deliveries[0].instruction, new RegExp(`只依据受验版本 ${await scene.head()}`))
+  assert.match(deliveries[0].instruction, /hive_submit_review_round.*获准.*hive_record_work.*role=reviewer.*reviewId/)
   assert.match(deliveries[0].instruction, new RegExp(`git show ${await scene.head()}:<路径>`))
   assert.match(deliveries[0].instruction, /不要依据工作树中未提交或后续提交的内容/)
   const reopened = openReviewStore(path.join(scene.root, 'state', 'reviews.json'))

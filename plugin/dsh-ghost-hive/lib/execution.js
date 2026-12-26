@@ -248,6 +248,7 @@ export function buildDispatchPrompt({ record, deliveryId, instruction, intake = 
     `[HIVE-DISPATCH issue=${record.issueKey} dispatch=${record.dispatchId} delivery=${deliveryId} worktree=${record.worktreePath} branch=${record.branch}]`,
     '你正在该工单的隔离工作树中执行任务。请先核对当前目录与分支，再阅读工单与仓库上下文。',
     '提交候选并确认工作树干净后，用前台 Bash 跑验收测试。命令第一行写 # [HIVE-TEST]，从第二行开始写测试命令，供独立审查引用。',
+    '若本单需要正式合入且已获准写工单评论，持席期间、回交前用 hive_read_work_records 核对本次候选。缺执行记录时用 hive_record_work 在本单留档，role=execution、kind=verification、node=execution，填写实际取舍 tradeoffs、分支与提交 version、实测命令和退出结果 verification、可核验的原单链接 evidence。不得编造链接或代签，受阻时原样回报。',
   ]
   const ticket = ticketContextLines(intake, record)
   if (ticket !== null) lines.push('', ...ticket)
