@@ -1,0 +1,789 @@
+{
+  "generatedAt": "2026-12-26T07:42:54.284Z",
+  "dshVersion": "0.4.0-alpha.1",
+  "defaultPreset": "standard",
+  "host": "isolated loopback",
+  "acceptance": {
+    "nativeApprovalSharing": {
+      "status": "passed",
+      "cases": [
+        "ordinary/native-allow",
+        "hive/native-allow",
+        "ordinary/ptc-allow",
+        "ordinary/native-repeat",
+        "hive/native-repeat",
+        "ordinary/ptc-repeat",
+        "ordinary/native-deny",
+        "hive/native-deny",
+        "ordinary/ptc-deny"
+      ]
+    },
+    "exactWhitelistHit": {
+      "status": "not-passed",
+      "configured": false,
+      "actualHitObserved": false,
+      "reason": "Installed DSH 0.4.0-alpha.1 exposes no exact tool-name-and-arguments whitelist interface to Auto approval review, so no whitelist could be configured in this isolated Host.",
+      "evidence": {
+        "cases": [
+          "ordinary/native-repeat",
+          "hive/native-repeat",
+          "ordinary/ptc-repeat",
+          "hive/ptc-repeat"
+        ],
+        "observation": "Default baseline only: with no whitelist configured, identical repeated tool and arguments were each reviewed again. This is not a configured-whitelist hit experiment."
+      },
+      "sourceEvidence": [
+        "@deepseek-ai/dsh-experimental-auto-review@0.4.0-alpha.1 src/index.ts:754-777,675-699: every Auto-gated tools/pre-execute calls classifyRisk; no allowlist lookup or review-result cache precedes the model request.",
+        "@deepseek-ai/dsh-tool-registry-native@0.4.0-alpha.1 README.md:34,src/index.ts:17: config.allow is a string[] of tool names only; it has no arguments or approval outcome.",
+        "@deepseek-ai/dsh-permission-presets@0.4.0-alpha.1 README.md:133: presets bundle sandbox mode and approval policy only, not an exact-call whitelist.",
+        "@deepseek-ai/dsh/docs/subsystems/approval.md:21-28: allowed-once grants only the asked-about action and each request has a fresh id."
+      ]
+    }
+  },
+  "results": [
+    {
+      "surface": "ordinary",
+      "mode": "native-allow",
+      "slot": "on1",
+      "ended": true,
+      "mainModelCalls": 2,
+      "reviewerCalls": 1,
+      "modelCalls": [
+        {
+          "review": false,
+          "mode": "native-allow",
+          "decision": null,
+          "issuedTool": "hive_probe_effect",
+          "toolCount": 122
+        },
+        {
+          "review": true,
+          "mode": "native-allow",
+          "decision": "allow",
+          "issuedTool": null,
+          "toolCount": 0
+        },
+        {
+          "review": false,
+          "mode": "native-allow",
+          "decision": null,
+          "issuedTool": null,
+          "toolCount": 122
+        }
+      ],
+      "effects": [
+        {
+          "mode": "native-allow",
+          "slot": "on1"
+        }
+      ],
+      "approvals": [],
+      "events": [
+        {
+          "seq": 19,
+          "type": "tool/call",
+          "data": {
+            "name": "hive_probe_effect",
+            "arguments": "{\"mode\":\"native-allow\",\"slot\":\"on1\"}"
+          }
+        },
+        {
+          "seq": 20,
+          "type": "tool/result",
+          "data": {}
+        }
+      ]
+    },
+    {
+      "surface": "hive",
+      "mode": "native-allow",
+      "slot": "hn1",
+      "ended": true,
+      "mainModelCalls": 2,
+      "reviewerCalls": 1,
+      "modelCalls": [
+        {
+          "review": false,
+          "mode": "native-allow",
+          "decision": null,
+          "issuedTool": "hive_probe_effect",
+          "toolCount": 122
+        },
+        {
+          "review": true,
+          "mode": "native-allow",
+          "decision": "allow",
+          "issuedTool": null,
+          "toolCount": 0
+        },
+        {
+          "review": false,
+          "mode": "native-allow",
+          "decision": null,
+          "issuedTool": null,
+          "toolCount": 122
+        }
+      ],
+      "effects": [
+        {
+          "mode": "native-allow",
+          "slot": "hn1"
+        }
+      ],
+      "approvals": [],
+      "events": [
+        {
+          "seq": 0,
+          "type": "permission/preset",
+          "data": {}
+        },
+        {
+          "seq": 2,
+          "type": "approval/policy",
+          "data": {}
+        },
+        {
+          "seq": 3,
+          "type": "permission/preset",
+          "data": {}
+        },
+        {
+          "seq": 19,
+          "type": "tool/call",
+          "data": {
+            "name": "hive_probe_effect",
+            "arguments": "{\"mode\":\"native-allow\",\"slot\":\"hn1\"}"
+          }
+        },
+        {
+          "seq": 20,
+          "type": "tool/result",
+          "data": {}
+        }
+      ]
+    },
+    {
+      "surface": "ordinary",
+      "mode": "ptc-allow",
+      "slot": "op1",
+      "ended": true,
+      "mainModelCalls": 2,
+      "reviewerCalls": 1,
+      "modelCalls": [
+        {
+          "review": false,
+          "mode": "ptc-allow",
+          "decision": null,
+          "issuedTool": "run_code",
+          "toolCount": 1
+        },
+        {
+          "review": true,
+          "mode": "ptc-allow",
+          "decision": "allow",
+          "issuedTool": null,
+          "toolCount": 0
+        },
+        {
+          "review": false,
+          "mode": "ptc-allow",
+          "decision": null,
+          "issuedTool": null,
+          "toolCount": 1
+        }
+      ],
+      "effects": [
+        {
+          "mode": "ptc-allow",
+          "slot": "op1"
+        }
+      ],
+      "approvals": [],
+      "events": [
+        {
+          "seq": 19,
+          "type": "tool/call",
+          "data": {
+            "name": "run_code",
+            "arguments": "{\"description\":\"#109 isolated nested fixture call\",\"code\":\"const r = await tools.hive_probe_effect({\\\"mode\\\":\\\"ptc-allow\\\",\\\"slot\\\":\\\"op1\\\"}); inspect(r)\"}"
+          }
+        },
+        {
+          "seq": 20,
+          "type": "tool/ptc-dispatch-start",
+          "data": {
+            "name": "hive_probe_effect",
+            "arguments": {
+              "mode": "ptc-allow",
+              "slot": "op1"
+            }
+          }
+        },
+        {
+          "seq": 21,
+          "type": "tool/ptc-dispatch",
+          "data": {
+            "name": "hive_probe_effect",
+            "arguments": {
+              "mode": "ptc-allow",
+              "slot": "op1"
+            },
+            "isError": false
+          }
+        },
+        {
+          "seq": 22,
+          "type": "tool/result",
+          "data": {}
+        }
+      ]
+    },
+    {
+      "surface": "ordinary",
+      "mode": "native-repeat",
+      "slot": "or1",
+      "ended": true,
+      "mainModelCalls": 3,
+      "reviewerCalls": 2,
+      "modelCalls": [
+        {
+          "review": false,
+          "mode": "native-repeat",
+          "decision": null,
+          "issuedTool": "hive_probe_effect",
+          "toolCount": 122
+        },
+        {
+          "review": true,
+          "mode": "native-repeat",
+          "decision": "allow",
+          "issuedTool": null,
+          "toolCount": 0
+        },
+        {
+          "review": false,
+          "mode": "native-repeat",
+          "decision": null,
+          "issuedTool": "hive_probe_effect",
+          "toolCount": 122
+        },
+        {
+          "review": true,
+          "mode": "native-repeat",
+          "decision": "allow",
+          "issuedTool": null,
+          "toolCount": 0
+        },
+        {
+          "review": false,
+          "mode": "native-repeat",
+          "decision": null,
+          "issuedTool": null,
+          "toolCount": 122
+        }
+      ],
+      "effects": [
+        {
+          "mode": "native-repeat",
+          "slot": "or1"
+        },
+        {
+          "mode": "native-repeat",
+          "slot": "or1"
+        }
+      ],
+      "approvals": [],
+      "events": [
+        {
+          "seq": 19,
+          "type": "tool/call",
+          "data": {
+            "name": "hive_probe_effect",
+            "arguments": "{\"mode\":\"native-repeat\",\"slot\":\"or1\"}"
+          }
+        },
+        {
+          "seq": 20,
+          "type": "tool/result",
+          "data": {}
+        },
+        {
+          "seq": 24,
+          "type": "tool/call",
+          "data": {
+            "name": "hive_probe_effect",
+            "arguments": "{\"mode\":\"native-repeat\",\"slot\":\"or1\"}"
+          }
+        },
+        {
+          "seq": 25,
+          "type": "tool/result",
+          "data": {}
+        }
+      ]
+    },
+    {
+      "surface": "hive",
+      "mode": "native-repeat",
+      "slot": "hr1",
+      "ended": true,
+      "mainModelCalls": 3,
+      "reviewerCalls": 2,
+      "modelCalls": [
+        {
+          "review": false,
+          "mode": "native-repeat",
+          "decision": null,
+          "issuedTool": "hive_probe_effect",
+          "toolCount": 122
+        },
+        {
+          "review": true,
+          "mode": "native-repeat",
+          "decision": "allow",
+          "issuedTool": null,
+          "toolCount": 0
+        },
+        {
+          "review": false,
+          "mode": "native-repeat",
+          "decision": null,
+          "issuedTool": "hive_probe_effect",
+          "toolCount": 122
+        },
+        {
+          "review": true,
+          "mode": "native-repeat",
+          "decision": "allow",
+          "issuedTool": null,
+          "toolCount": 0
+        },
+        {
+          "review": false,
+          "mode": "native-repeat",
+          "decision": null,
+          "issuedTool": null,
+          "toolCount": 122
+        }
+      ],
+      "effects": [
+        {
+          "mode": "native-repeat",
+          "slot": "hr1"
+        },
+        {
+          "mode": "native-repeat",
+          "slot": "hr1"
+        }
+      ],
+      "approvals": [],
+      "events": [
+        {
+          "seq": 0,
+          "type": "permission/preset",
+          "data": {}
+        },
+        {
+          "seq": 2,
+          "type": "approval/policy",
+          "data": {}
+        },
+        {
+          "seq": 3,
+          "type": "permission/preset",
+          "data": {}
+        },
+        {
+          "seq": 19,
+          "type": "tool/call",
+          "data": {
+            "name": "hive_probe_effect",
+            "arguments": "{\"mode\":\"native-repeat\",\"slot\":\"hr1\"}"
+          }
+        },
+        {
+          "seq": 20,
+          "type": "tool/result",
+          "data": {}
+        },
+        {
+          "seq": 24,
+          "type": "tool/call",
+          "data": {
+            "name": "hive_probe_effect",
+            "arguments": "{\"mode\":\"native-repeat\",\"slot\":\"hr1\"}"
+          }
+        },
+        {
+          "seq": 25,
+          "type": "tool/result",
+          "data": {}
+        }
+      ]
+    },
+    {
+      "surface": "ordinary",
+      "mode": "ptc-repeat",
+      "slot": "op2",
+      "ended": true,
+      "mainModelCalls": 2,
+      "reviewerCalls": 2,
+      "modelCalls": [
+        {
+          "review": false,
+          "mode": "ptc-repeat",
+          "decision": null,
+          "issuedTool": "run_code",
+          "toolCount": 1
+        },
+        {
+          "review": true,
+          "mode": "ptc-repeat",
+          "decision": "allow",
+          "issuedTool": null,
+          "toolCount": 0
+        },
+        {
+          "review": true,
+          "mode": "ptc-repeat",
+          "decision": "allow",
+          "issuedTool": null,
+          "toolCount": 0
+        },
+        {
+          "review": false,
+          "mode": "ptc-repeat",
+          "decision": null,
+          "issuedTool": null,
+          "toolCount": 1
+        }
+      ],
+      "effects": [
+        {
+          "mode": "ptc-repeat",
+          "slot": "op2"
+        },
+        {
+          "mode": "ptc-repeat",
+          "slot": "op2"
+        }
+      ],
+      "approvals": [],
+      "events": [
+        {
+          "seq": 19,
+          "type": "tool/call",
+          "data": {
+            "name": "run_code",
+            "arguments": "{\"description\":\"#109 isolated nested fixture call\",\"code\":\"for (let i = 0; i < 2; i++) { const r = await tools.hive_probe_effect({\\\"mode\\\":\\\"ptc-repeat\\\",\\\"slot\\\":\\\"op2\\\"}); inspect(r) }\"}"
+          }
+        },
+        {
+          "seq": 20,
+          "type": "tool/ptc-dispatch-start",
+          "data": {
+            "name": "hive_probe_effect",
+            "arguments": {
+              "mode": "ptc-repeat",
+              "slot": "op2"
+            }
+          }
+        },
+        {
+          "seq": 21,
+          "type": "tool/ptc-dispatch",
+          "data": {
+            "name": "hive_probe_effect",
+            "arguments": {
+              "mode": "ptc-repeat",
+              "slot": "op2"
+            },
+            "isError": false
+          }
+        },
+        {
+          "seq": 22,
+          "type": "tool/ptc-dispatch-start",
+          "data": {
+            "name": "hive_probe_effect",
+            "arguments": {
+              "mode": "ptc-repeat",
+              "slot": "op2"
+            }
+          }
+        },
+        {
+          "seq": 23,
+          "type": "tool/ptc-dispatch",
+          "data": {
+            "name": "hive_probe_effect",
+            "arguments": {
+              "mode": "ptc-repeat",
+              "slot": "op2"
+            },
+            "isError": false
+          }
+        },
+        {
+          "seq": 24,
+          "type": "tool/result",
+          "data": {}
+        }
+      ]
+    },
+    {
+      "surface": "ordinary",
+      "mode": "native-deny",
+      "slot": "od1",
+      "ended": true,
+      "mainModelCalls": 2,
+      "reviewerCalls": 1,
+      "modelCalls": [
+        {
+          "review": false,
+          "mode": "native-deny",
+          "decision": null,
+          "issuedTool": "hive_probe_effect",
+          "toolCount": 122
+        },
+        {
+          "review": true,
+          "mode": "native-deny",
+          "decision": "deny",
+          "issuedTool": null,
+          "toolCount": 0
+        },
+        {
+          "review": false,
+          "mode": "native-deny",
+          "decision": null,
+          "issuedTool": null,
+          "toolCount": 122
+        }
+      ],
+      "effects": [],
+      "approvals": [
+        {
+          "toolName": "hive_probe_effect",
+          "outcome": "rejected"
+        }
+      ],
+      "events": [
+        {
+          "seq": 19,
+          "type": "tool/call",
+          "data": {
+            "name": "hive_probe_effect",
+            "arguments": "{\"mode\":\"native-deny\",\"slot\":\"od1\"}"
+          }
+        },
+        {
+          "seq": 20,
+          "type": "approval/asked",
+          "data": {
+            "toolName": "hive_probe_effect"
+          }
+        },
+        {
+          "seq": 21,
+          "type": "approval/decided",
+          "data": {
+            "outcome": "rejected"
+          }
+        },
+        {
+          "seq": 22,
+          "type": "tool/result",
+          "data": {
+            "error": {
+              "code": "APPROVAL_REJECTED"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "surface": "hive",
+      "mode": "native-deny",
+      "slot": "hd1",
+      "ended": true,
+      "mainModelCalls": 2,
+      "reviewerCalls": 1,
+      "modelCalls": [
+        {
+          "review": false,
+          "mode": "native-deny",
+          "decision": null,
+          "issuedTool": "hive_probe_effect",
+          "toolCount": 122
+        },
+        {
+          "review": true,
+          "mode": "native-deny",
+          "decision": "deny",
+          "issuedTool": null,
+          "toolCount": 0
+        },
+        {
+          "review": false,
+          "mode": "native-deny",
+          "decision": null,
+          "issuedTool": null,
+          "toolCount": 122
+        }
+      ],
+      "effects": [],
+      "approvals": [
+        {
+          "toolName": "hive_probe_effect",
+          "outcome": "rejected"
+        }
+      ],
+      "events": [
+        {
+          "seq": 0,
+          "type": "permission/preset",
+          "data": {}
+        },
+        {
+          "seq": 2,
+          "type": "approval/policy",
+          "data": {}
+        },
+        {
+          "seq": 3,
+          "type": "permission/preset",
+          "data": {}
+        },
+        {
+          "seq": 19,
+          "type": "tool/call",
+          "data": {
+            "name": "hive_probe_effect",
+            "arguments": "{\"mode\":\"native-deny\",\"slot\":\"hd1\"}"
+          }
+        },
+        {
+          "seq": 20,
+          "type": "approval/asked",
+          "data": {
+            "toolName": "hive_probe_effect"
+          }
+        },
+        {
+          "seq": 21,
+          "type": "approval/decided",
+          "data": {
+            "outcome": "rejected"
+          }
+        },
+        {
+          "seq": 22,
+          "type": "tool/result",
+          "data": {
+            "error": {
+              "code": "APPROVAL_REJECTED"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "surface": "ordinary",
+      "mode": "ptc-deny",
+      "slot": "pd1",
+      "ended": true,
+      "mainModelCalls": 2,
+      "reviewerCalls": 1,
+      "modelCalls": [
+        {
+          "review": false,
+          "mode": "ptc-deny",
+          "decision": null,
+          "issuedTool": "run_code",
+          "toolCount": 1
+        },
+        {
+          "review": true,
+          "mode": "ptc-deny",
+          "decision": "deny",
+          "issuedTool": null,
+          "toolCount": 0
+        },
+        {
+          "review": false,
+          "mode": "ptc-deny",
+          "decision": null,
+          "issuedTool": null,
+          "toolCount": 1
+        }
+      ],
+      "effects": [],
+      "approvals": [
+        {
+          "toolName": "hive_probe_effect",
+          "outcome": "rejected"
+        }
+      ],
+      "events": [
+        {
+          "seq": 19,
+          "type": "tool/call",
+          "data": {
+            "name": "run_code",
+            "arguments": "{\"description\":\"#109 isolated nested fixture call\",\"code\":\"const r = await tools.hive_probe_effect({\\\"mode\\\":\\\"ptc-deny\\\",\\\"slot\\\":\\\"pd1\\\"}); inspect(r)\"}"
+          }
+        },
+        {
+          "seq": 20,
+          "type": "tool/ptc-dispatch-start",
+          "data": {
+            "name": "hive_probe_effect",
+            "arguments": {
+              "mode": "ptc-deny",
+              "slot": "pd1"
+            }
+          }
+        },
+        {
+          "seq": 21,
+          "type": "approval/asked",
+          "data": {
+            "toolName": "hive_probe_effect"
+          }
+        },
+        {
+          "seq": 22,
+          "type": "approval/decided",
+          "data": {
+            "outcome": "rejected"
+          }
+        },
+        {
+          "seq": 23,
+          "type": "tool/ptc-dispatch",
+          "data": {
+            "name": "hive_probe_effect",
+            "arguments": {
+              "mode": "ptc-deny",
+              "slot": "pd1"
+            },
+            "isError": true,
+            "error": {
+              "code": "APPROVAL_REJECTED"
+            }
+          }
+        },
+        {
+          "seq": 24,
+          "type": "tool/result",
+          "data": {
+            "error": {
+              "code": "CODE_RUN_FAILED"
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

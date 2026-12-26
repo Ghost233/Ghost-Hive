@@ -1,0 +1,5 @@
+# Isolated #109 probe bundle. Configuration is supplied only by a temporary overlay.
+- insert:
+    - id: hive-approval-shared-probe
+      name: '@local/hive-approval-shared-probe'
+      config: {}
