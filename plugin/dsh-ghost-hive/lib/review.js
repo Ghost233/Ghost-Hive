@@ -354,7 +354,7 @@ export async function replaceReviewer({
 
 const testCommandMarker = /^# \[HIVE-TEST\]\r?\n/u
 const testCommandOf = command => command.replace(testCommandMarker, '').trim()
-const testCommandDigest = command => createHash('sha256').update(testCommandOf(command)).digest('hex')
+export const testCommandDigest = command => createHash('sha256').update(testCommandOf(command)).digest('hex')
 
 /** Observe the ordinary sandboxed Bash call from its native executor turn. */
 export function observeReviewTestRuns({ ctx, executionStore, canRecord, exec = execFileAsync }) {

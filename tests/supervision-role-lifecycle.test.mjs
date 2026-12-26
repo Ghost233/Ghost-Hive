@@ -2,6 +2,8 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
+import { execFileSync } from 'node:child_process'
+import { testCommandDigest } from '../plugin/dsh-ghost-hive/lib/review.js'
 import path from 'node:path'
 import { createSupervisionService } from '../plugin/dsh-ghost-hive/lib/supervision-service.js'
 import { openSupervisionSessionStore, createSupervisionSessionService, buildSupervisionPrompt } from '../plugin/dsh-ghost-hive/lib/supervision-session.js'
@@ -256,6 +258,64 @@ function makeProductionFixture(t, readEvents = null) {
   t.after(() => service.dispose())
   return { root, workspace, space, intake, intake23, record, review1, review2, adjudication, worktree, calls, observer, service, temp }
 }
+
+test('owner scan binds the native test to the cited requirement and checks the registered checkout afresh', async t => {
+  const command = '# [HIVE-TEST]\nnode --test'
+  const call = { seq: 51, type: 'tool/call', data: { name: 'bash', callId: 'native', turn: 1, step: 2, arguments: JSON.stringify({ command }) } }
+  const result = { seq: 52, type: 'tool/result', data: { turn: 1, step: 2, message: { toolCallId: 'native', isError: false } } }
+  const f = makeProductionFixture(t, async id => id === 'exec-session' ? [call, result] : [])
+  f.space.repo.remote = { host: 'github.com', owner: 'acme-org', repo: 'service' }
+  Object.assign(f.intake, { role: 'child', takeover: { state: 'taken-over' }, startIntent: { requested: true }, bodyExcerpt: 'Required: node --test。' })
+  const cwd = fs.realpathSync(f.record.worktreePath)
+  f.record.worktreePath = f.worktree.path = cwd
+  f.worktree.spaceId = f.record.spaceId
+  const git = (...args) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim()
+  git('init', '-q', '-b', f.record.branch)
+  git('add', 'src')
+  git('-c', 'user.name=Fixture', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'test')
+  const head = git('rev-parse', 'HEAD')
+  f.record.testRuns = [{ sessionId: f.record.sessionId, branch: f.record.branch, cwd, head, callSeq: 51, rootCallId: 'native', commandDigest: testCommandDigest(command), exitCode: 0 }]
+  const scan = async () => {
+    f.calls.observe.length = 0
+    f.temp.value += 5000
+    await f.service.scan('manual', { force: true })
+    return f.calls.observe.find(x => x.role === 'repo-owner').evidenceContext.tests[0]
+  }
+  const proof = await scan()
+  assert.equal(proof.cleanAtScan, true)
+  assert.deepEqual(proof.markedCommandRange, [10, 21])
+  assert.doesNotMatch(JSON.stringify(proof), /node --test|private/)
+  call.sessionId = 'unrelated-session'
+  assert.equal((await scan()).markedCommandRange, undefined)
+  call.sessionId = f.record.sessionId
+  result.sessionId = 'unrelated-session'
+  assert.equal((await scan()).markedCommandRange, undefined)
+  result.sessionId = f.record.sessionId
+  f.record.testRuns[0].commandDigest = testCommandDigest('other')
+  assert.equal((await scan()).markedCommandRange, undefined)
+  f.record.testRuns[0].commandDigest = testCommandDigest(command)
+  f.worktree.spaceId = 'different'
+  assert.equal((await scan()).cleanAtScan, undefined)
+  f.worktree.spaceId = f.record.spaceId
+  git('switch', '-q', '-c', 'wrong-branch')
+  assert.equal((await scan()).cleanAtScan, undefined)
+  git('switch', '-q', f.record.branch)
+  fs.writeFileSync(path.join(cwd, 'new-file'), 'dirty')
+  result.data.message.toolCallId = 'other'
+  const stale = await scan()
+  assert.equal(stale.cleanAtScan, undefined)
+  assert.equal(stale.markedCommandRange, undefined)
+  result.data.message.toolCallId = 'native'
+  call.data.arguments = JSON.stringify({ command: '# [HIVE-TEST]\nnode --test private' })
+  f.record.testRuns[0].commandDigest = testCommandDigest('node --test private')
+  const unknown = await scan()
+  assert.equal(unknown.markedCommandRange, undefined)
+  assert.doesNotMatch(JSON.stringify(unknown), /private/)
+  git('add', 'new-file')
+  git('-c', 'user.name=Fixture', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'later')
+  assert.equal(git('status', '--porcelain'), '')
+  assert.equal((await scan()).cleanAtScan, undefined)
+})
 
 test('a manager replaced while collecting events is not inspected with the old session', async t => {
   const f = makeProductionFixture(t, async id => {

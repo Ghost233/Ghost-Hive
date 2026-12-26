@@ -7,7 +7,11 @@
 // cancellable on dispose. A confirmed stall may stop automatic advance while
 // the native session and its seat remain intact.
 import path from 'node:path'
-import { execFileSync } from 'node:child_process'
+import { execFile, execFileSync } from 'node:child_process'
+import { realpathSync } from 'node:fs'
+import { isDeepStrictEqual, promisify } from 'node:util'
+import { inspectWorktree } from './reuse/executor-reuse.js'
+import { testCommandDigest } from './review.js'
 import { openSupervisorStore, superviseNativeIssue, fallbackTargets, supervisionTargetState, initialStaggerDue, nextStaggerDue, stopAutomaticAdvance, reviewIsActive, analyzeStallConfirmation, noGainRepeats, summarizeSupervisionStatus, explicitSupervisionAnomalies, FALLBACK_INTERVAL_MS } from './supervisor.js'
 import { buildManagedSupervisionTarget } from './supervision-session.js'
 import { openInspectionHistoryStore } from './inspection-history.js'
@@ -18,6 +22,55 @@ import { withOwningPlan, parseAcceptanceItems, planManualGate, summarizeUserTurn
 import { spaceLifecycleOf } from './store.js'
 import { planHandoffRecall, recallResolved, shouldResolveRecallState } from './supervision/handoff.js'
 import { openFollowupVerificationStore, planFollowupVerification, classifyFollowupVerification, summarizeFollowupVerification, findingSummaries } from './supervision/followup.js'
+
+const execGit = promisify(execFile)
+
+// Only reference command text already present in this issue. Never include
+// arbitrary command arguments or tool output in another role's prompt.
+function markedCommandRange(task, run) {
+  const sameSession = event => event.sessionId == null || event.sessionId === run.sessionId
+  const call = task.events.find(e => e.seq === run.callSeq && e.type === 'tool/call' && sameSession(e))?.data
+  if (call?.name !== 'bash' || !run.rootCallId || call.callId !== run.rootCallId) return
+  const result = task.events.find(e => e.seq > run.callSeq && e.type === 'tool/result' && sameSession(e)
+    && e.data?.message?.toolCallId === run.rootCallId)?.data
+  if (!result || result.turn !== call.turn || result.step !== call.step || result.message.isError !== false) return
+  let args = call.arguments
+  if (typeof args === 'string') { try { args = JSON.parse(args) } catch { return } }
+  if (args?.run_in_background || typeof args?.command !== 'string') return
+  const command = args.command.trimEnd().match(/^# \[HIVE-TEST\]\r?\n([^\r\n]+)$/u)?.[1]
+  const body = task.intake.bodyExcerpt?.trim()
+  if (!command || !body || task.intake.bodyTruncated || testCommandDigest(args.command) !== run.commandDigest) return
+  const start = body.indexOf(command)
+  if (start >= 0) return [start, start + command.length]
+}
+
+function isCanonicalDirectory(dir) {
+  try { return !!dir && realpathSync(dir) === dir } catch { return false }
+}
+
+async function ownerTestSnapshot(target, tasks) {
+  const tests = target?.evidenceContext?.tests
+  if (!tests?.length || !target.requirement?.complete) return
+  const snapshot = []
+  for (const test of tests) {
+    const task = tasks.find(t => t.role === 'executor' && t.record.issueKey === test.issueKey && t.record.spaceId === target.evidenceContext.spaceId)
+    const entry = { ...test }
+    snapshot.push(entry)
+    if (!task || task.intake.spaceId !== task.record.spaceId) continue
+    const { record, worktree } = task
+    const run = record.testRuns?.find(r => r.sessionId === record.sessionId && r.cwd === record.worktreePath && r.branch === test.branch
+      && r.head === test.head && r.callSeq === test.callSeq && r.exitCode === test.exitCode)
+    if (!run || worktree?.spaceId !== record.spaceId || worktree.repoKey !== record.repoKey || worktree.number !== record.number || worktree.branch !== test.branch
+      || worktree.path !== record.worktreePath || !isCanonicalDirectory(worktree.path)) continue
+    const range = task.eventsReadable && markedCommandRange(task, run)
+    if (range) entry.markedCommandRange = range
+    const checked = await inspectWorktree({ worktreePath: worktree.path, branch: test.branch, candidate: test.head,
+      exec: (cwd, args) => execGit('git', ['--no-optional-locks', '-c', 'core.fsmonitor=false', '-c', 'status.showUntrackedFiles=all', ...args],
+        { cwd, timeout: 5000 }) })
+    if (checked.ok) entry.cleanAtScan = true
+  }
+  return snapshot
+}
 
 const DEFAULT_DEBOUNCE_MS = 400
 export const DEFAULT_SUPERVISION_CONCURRENCY = 1
@@ -744,11 +797,17 @@ export function createSupervisionService({
       }
       if (task.role !== 'executor' && !Array.isArray(options.tasks)) {
         // Event reads and earlier checks may span a role handover or a space pause.
+        const original = task.targetInput?.target
+        const snapshot = task.role === 'repo-owner' ? await ownerTestSnapshot(original, tasks) : null
         const current = listRoleTasks({ sessionRows }).find(item => item.record.issueKey === target.issueKey)
-        if (!current?.disposition.checkable || current.record.sessionId !== task.record.sessionId
+        if (disposed || overallPaused() || store.get(target.issueKey)?.enabled === false
+          || !current?.disposition.checkable || current.record.sessionId !== task.record.sessionId
           || current.record.spaceId !== task.record.spaceId) {
           selected.skipped.push({ issueKey: target.issueKey, reason: 'target-changed' })
           return null
+        }
+        if (snapshot && isDeepStrictEqual(original, current.targetInput?.target)) {
+          current.targetInput.target.evidenceContext.tests = snapshot
         }
         task = { ...task, ...current, events: task.events }
       }
