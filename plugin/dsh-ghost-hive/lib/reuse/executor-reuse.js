@@ -527,6 +527,44 @@ export async function prepareRepairReuse({
   })
 }
 
+// A PR comment may arrive after the executor moved to a later ticket.
+// Only a verified review can authorize switching back to the original worktree.
+export async function preparePrFollowup({ executionStore, reviewStore, executionId, sessionId, seatId, watch, ...native }) {
+  const record = executionStore.getById(executionId)
+  const ownsSeat = () => {
+    const current = executionStore.getById(executionId)
+    const seat = current?.seats?.at(-1)
+    return current?.sessionId === sessionId && seat?.status === 'held' && seat.id === seatId && seat.deliveryId === null
+      && current.branch === record.branch && current.worktreePath === record.worktreePath
+  }
+  const busy = () => recordsOwningSession(executionStore, sessionId).some(item => item.id !== executionId && activeWork(item))
+  if (!record || !ownsSeat()) return { safe: false, reason: 'seat-changed' }
+  if (busy()) return { safe: false, reason: 'session-owned-elsewhere' }
+  const review = reviewStore?.getLatestByIssue?.(record.repoKey, record.number)
+  const candidate = watch.sourceKind === 'final-candidate' ? review?.currentCandidate?.commit : watch.candidateCommit
+  if (!candidate || (review && (review.executionId !== executionId || review.currentCandidate?.commit !== candidate))) {
+    return { safe: false, reason: 'candidate-mismatch' }
+  }
+  const expected = record.worktreePath
+  const owners = workspaceOwners(native.workspaceRegistry, sessionId)
+  if (owners.length !== 1) return { safe: false, reason: 'session-workspace-unverified' }
+  if (!sameDir(owners[0].dir, expected)) {
+    if (!review || review.branch !== record.branch || !sameDir(review.worktreePath, expected)) return { safe: false, reason: 'session-reuse-unsafe' }
+    const plan = await prepareReviewRepair({ ...native, reviewId: review.id, targetSessionId: sessionId, executionId, executionStore, reviewStore })
+    if (plan.sessionId !== sessionId || !['reuse', 'continue'].includes(plan.action)) return { safe: false, reason: plan.reason ?? 'executor-changed' }
+  }
+  const verify = () => withSessionReuseLock(sessionId, async () => {
+    if (!ownsSeat() || busy()) return false
+    const check = await inspectWorktree({ worktreePath: expected, branch: record.branch, candidate })
+    if (!check.ok) return false
+    const idle = await readNativeIdle({ ...native, sessionId })
+    if (!idle.ok || !sameDir(effectiveCwd({ ...native, agent: idle.agent }), expected)) return false
+    const current = workspaceOwners(native.workspaceRegistry, sessionId)
+    return current.length === 1 && sameDir(current[0].dir, expected) && ownsSeat() && !busy()
+  })
+  return await verify() ? { safe: true, verify } : { safe: false, reason: 'session-reuse-unsafe' }
+}
+
 /**
  * Compatibility entry for direct repair preflight: takes the original review
  * identity, returns {action:'wait'|'reuse'|'fallback'} and records any formal

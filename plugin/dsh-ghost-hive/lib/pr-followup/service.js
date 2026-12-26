@@ -10,6 +10,7 @@
 // It never writes GitHub, never calls a model, and never marks work merged, delivered or closed.
 import { createHash } from 'node:crypto'
 import { allSpaceRepos, repositoryKey } from '../multi-repo.js'
+import { executionGate } from '../execution.js'
 import { createGhPrFollowupReader } from './github.js'
 
 export class PrFollowupError extends Error {
@@ -303,6 +304,13 @@ export function createPrFollowupService(options = {}) {
   const clock = typeof options.now === 'function' ? options.now : () => new Date().toISOString()
   const logger = options.logger ?? null
   const deliver = typeof options.deliver === 'function' ? options.deliver : null
+  // Native delivery is only admitted through the same accounting as ordinary
+  // execution work: acquire one concrete capacity seat, verify that the
+  // original executor scene is still safe, then bind one stable request id.
+  const acquireSeat = typeof options.acquireSeat === 'function' ? options.acquireSeat : null
+  const releaseSeat = typeof options.releaseSeat === 'function' ? options.releaseSeat : null
+  const verifyReuse = typeof options.verifyReuse === 'function' ? options.verifyReuse : null
+  const authorizeDelivery = typeof options.authorizeDelivery === 'function' ? options.authorizeDelivery : null
   const probe = typeof options.probe === 'function' ? options.probe : (typeof options.probeRequest === 'function' ? options.probeRequest : null)
   const reader = typeof options.reader === 'function'
     ? options.reader
@@ -323,17 +331,14 @@ export function createPrFollowupService(options = {}) {
       if (!intakeStore || typeof intakeStore.getTakeover !== 'function') return null
       let intake = null
       try {
-        const number = Number.isSafeInteger(route.number) ? route.number : Number(String(route.issueKey ?? '').split('#').pop())
-        if (typeof intakeStore.getTakeover === 'function') intake = intakeStore.getTakeover({ repoKey: route.repoKey, number })
-        else {
-          const rows = typeof intakeStore.listTakeovers === 'function' ? intakeStore.listTakeovers() : (typeof intakeStore.list === 'function' ? intakeStore.list() : [])
-          intake = (Array.isArray(rows) ? rows : []).find(item => item && item.repoKey === route.repoKey && item.number === number) ?? null
-        }
-      } catch { return null }
-      if (!intake) return null
+        intake = intakeStore.getTakeover({ repoKey: route.repoKey, number: route.number })
+      } catch { return 'intake-unreadable' }
+      if (!intake) return 'intake-missing'
+      if (intake.spaceId && intake.spaceId !== watch.spaceId) return 'intake-space-mismatch'
       if (intake.cancelled === true || intake.state === 'cancelled' || intake.scope?.state === 'cancelled') return 'intake-cancelled'
       if (intake.issueState === 'CLOSED' || intake.state === 'closed') return 'intake-closed'
       if (intake.hold?.active === true || intake.queue?.hold) return 'intake-held'
+      if (intake.startIntent?.revoked === true) return 'start-not-authorized'
       return null
     }
     const targets = []
@@ -344,13 +349,15 @@ export function createPrFollowupService(options = {}) {
       if (!execution) { reason = 'executor-missing'; continue }
       if (execution.id !== route.executionId) { reason = 'execution-replaced'; continue }
       if (!cleanString(execution.sessionId)) { reason = 'executor-session-missing'; continue }
-      if (execution.status === 'failed') { reason = 'executor-failed'; continue }
-      if (execution.status === 'cancelled') { reason = 'execution-cancelled'; continue }
-      if (execution.manualGate?.active === true) { reason = 'manual-gate-active'; continue }
+      const gate = executionGate(execution)
+      if (gate.blocked) {
+        reason = gate.reason === 'manual-gate' ? 'manual-gate-active' : (gate.reason === 'executor-cancelled' ? 'execution-cancelled' : gate.reason)
+        continue
+      }
       if (execution.authorizationStop?.active === true) { reason = 'authorization-stopped'; continue }
       const intakeBlocked = intakeGateReason(route)
       if (intakeBlocked) { reason = intakeBlocked; continue }
-      if (!targets.some(item => item.sessionId === execution.sessionId)) targets.push({ sessionId: execution.sessionId, executionId: execution.id, issueKey: route.issueKey })
+      if (!targets.some(item => item.sessionId === execution.sessionId)) targets.push({ sessionId: execution.sessionId, executionId: execution.id, issueKey: route.issueKey, repoKey: route.repoKey, number: route.number })
     }
     return { targets, reason: targets.length > 0 ? null : reason }
   }
@@ -383,50 +390,131 @@ export function createPrFollowupService(options = {}) {
       })
       return { sent: 0, awaiting: 1, reason }
     }
+    const routingReady = typeof acquireSeat === 'function' && typeof releaseSeat === 'function' && typeof verifyReuse === 'function' && typeof authorizeDelivery === 'function'
+    if (!routingReady) {
+      store.mutate(next => {
+        const current = next.events[event.key]
+        if (!current || !RETRYABLE.has(current.status)) return
+        current.status = 'awaiting-executor'
+        current.reason = 'delivery-routing-unavailable'
+        current.updatedAt = nowIso()
+      })
+      return { sent: 0, awaiting: 1, reason: 'delivery-routing-unavailable' }
+    }
     const attempts = Array.isArray(event.attempts) ? event.attempts : []
     const terminal = new Set(attempts.filter(item => ['accepted', 'observed', 'unknown'].includes(item.outcome)).map(item => item.sessionId))
     const pendingTargets = targets.filter(target => !terminal.has(target.sessionId))
     let sent = 0
-    const deliveryId = event.deliveryId ?? deliveryIdOf(watch, event)
+    let awaiting = 0
+    const canonicalId = deliveryIdOf(watch, event)
+    const waitEvent = (waitReason, detail = null) => {
+      awaiting += 1
+      store.mutate(next => {
+        const current = next.events[event.key]
+        if (!current) return
+        const latest = new Map()
+        for (const item of Array.isArray(current.attempts) ? current.attempts : []) latest.set(item.sessionId, item.outcome)
+        let status = statusForTargets(latest, targets)
+        const hasTerminalOrDelivery = [...latest.values()].some(value => value === 'accepted' || value === 'observed' || value === 'unknown')
+        if (!hasTerminalOrDelivery) status = 'awaiting-executor'
+        current.status = status
+        current.reason = waitReason
+        current.retryDetail = detail ? String(detail).slice(0, 500) : null
+        current.deliveryOutcome = outcomeForStatus(status)
+        current.updatedAt = nowIso()
+      })
+    }
     for (const target of pendingTargets) {
-      if (!canAct() || spaceLifecycle(watch.spaceId) !== 'active') break
+      if (!canAct() || spaceLifecycle(watch.spaceId) !== 'active') { waitEvent('inactive'); break }
       if (!resolveExecutors(watch).targets.some(item => item.sessionId === target.sessionId && item.executionId === target.executionId)) continue
-      const instruction = buildReviewNotification({ watch, event, deliveryId })
+      const currentEvent = () => store.snapshot().events[event.key] ?? event
+      const rejectedBefore = (Array.isArray(currentEvent().attempts) ? currentEvent().attempts : []).filter(item => item.sessionId === target.sessionId && item.outcome === 'rejected').length
+      const attemptId = rejectedBefore === 0 ? canonicalId : canonicalId + '-r' + (rejectedBefore + 1)
+      let allowed
+      try { allowed = await authorizeDelivery({ watch, event, target, deliveryId: attemptId, prKey: watch.key }) }
+      catch (error) { allowed = { allowed: false, reason: 'authorization-unreadable', detail: String(error?.message ?? error).slice(0, 300) } }
+      if (allowed?.allowed !== true) { waitEvent(allowed?.reason ?? 'delivery-not-authorized', allowed?.detail ?? null); continue }
+      let acquired
+      try {
+        acquired = await acquireSeat({ watch, event, target, deliveryId: attemptId, spaceId: watch.spaceId, issueKey: target.issueKey, repoKey: target.repoKey, number: target.number, executionId: target.executionId })
+      } catch (error) { acquired = { granted: false, reason: 'seat-acquisition-failed', detail: String(error?.message ?? error).slice(0, 300) } }
+      if (acquired?.granted !== true) { waitEvent(acquired?.reason ?? 'seat-denied', acquired?.detail ?? acquired?.message ?? null); continue }
+      const releaseAcquired = async (releaseReason, detail = null) => {
+        try {
+          await releaseSeat({ watch, event, target, deliveryId: attemptId, executionId: target.executionId, sessionId: target.sessionId, seatId: acquired.seatId ?? null, reason: releaseReason, detail })
+        } catch (error) {
+          try { logger?.warn?.('dsh-ghost-hive PR follow-up could not release acquired seat: ' + String(error?.message ?? error)) } catch { /* logger optional */ }
+        }
+      }
+      let reuse
+      try {
+        reuse = await verifyReuse({ watch, event, target, deliveryId: attemptId, executionId: target.executionId, sessionId: target.sessionId, issueKey: target.issueKey, seatId: acquired.seatId ?? null })
+      } catch (error) { reuse = { safe: false, reason: 'session-reuse-unverified', detail: String(error?.message ?? error).slice(0, 300) } }
+      if (reuse !== true && reuse?.safe !== true) {
+        const reuseReason = reuse?.reason ?? 'session-reuse-unsafe'
+        await releaseAcquired(reuseReason, reuse?.detail ?? null)
+        waitEvent(reuseReason, reuse?.detail ?? null)
+        continue
+      }
+      const verifyAtWrite = typeof reuse?.verify === 'function' ? reuse.verify : null
+      const instruction = buildReviewNotification({ watch: { ...watch, issueKey: target.issueKey }, event, deliveryId: attemptId })
       store.mutate(next => {
         const current = next.events[event.key]
         if (!current || !RETRYABLE.has(current.status)) return
         current.status = 'attempting'
-        current.deliveryId = deliveryId
+        current.deliveryId = attemptId
         current.sessionId = target.sessionId
+        current.reason = null
         current.updatedAt = nowIso()
       })
+      const beforeWrite = async () => {
+        if (verifyAtWrite) {
+          let safe = false
+          try { safe = await verifyAtWrite() } catch { safe = false }
+          if (safe !== true) return { proceed: false, reason: 'session-reuse-unsafe', paused: false }
+        }
+        let nowAllowed
+        try { nowAllowed = await authorizeDelivery({ watch, event, target, deliveryId: attemptId, prKey: watch.key, beforeWrite: true }) }
+        catch (error) { return { proceed: false, reason: 'authorization-unreadable', detail: String(error?.message ?? error).slice(0, 300) } }
+        if (nowAllowed?.allowed !== true) return { proceed: false, reason: nowAllowed?.reason ?? 'delivery-not-authorized', paused: nowAllowed?.paused === true }
+        return { proceed: true }
+      }
       let result
       try {
-        result = await deliver({ sessionId: target.sessionId, deliveryId, instruction, issueKey: watch.issueKey, spaceId: watch.spaceId, prUrl: watch.prUrl, prNumber: watch.prNumber, candidateCommit: watch.candidateCommit, sourceKind: watch.sourceKind, eventKey: event.key, eventKind: event.kind })
+        result = await deliver({ sessionId: target.sessionId, deliveryId: attemptId, instruction, issueKey: target.issueKey, spaceId: watch.spaceId, prUrl: watch.prUrl, prNumber: watch.prNumber, candidateCommit: watch.candidateCommit, sourceKind: watch.sourceKind, eventKey: event.key, eventKind: event.kind, executionId: target.executionId, seatId: acquired.seatId ?? null, beforeWrite })
       } catch (error) {
         result = { sessionId: target.sessionId, outcome: 'unknown', detail: String(error?.message ?? error).slice(0, 1000) }
       }
       let outcome = result?.outcome
-      let detail = typeof result?.detail === 'string' ? result.detail.slice(0, 1000) : null
+      const detail = typeof result?.detail === 'string' ? result.detail.slice(0, 1000) : null
+      if (outcome === 'waiting') {
+        const waitReason = cleanString(result?.reason) ?? 'delivery-precheck-blocked'
+        await releaseAcquired(waitReason, detail)
+        waitEvent(waitReason, detail)
+        continue
+      }
       if (result?.sessionId !== target.sessionId) {
         outcome = 'rejected'
-        detail = 'actualSession=' + (result?.sessionId ?? 'unknown') + (detail ? '；' + detail : '')
-      }
-      if (!['accepted', 'observed', 'rejected', 'unknown'].includes(outcome)) outcome = 'unknown'
+      } else if (!['accepted', 'observed', 'rejected', 'unknown'].includes(outcome)) outcome = 'unknown'
+      if (result?.sessionId !== target.sessionId) result = { ...result, detail: 'actualSession=' + (result?.sessionId ?? 'unknown') + (detail ? '；' + detail : '') }
       if (outcome === 'accepted' || outcome === 'observed') sent += 1
       store.mutate(next => {
         const current = next.events[event.key]
         if (!current) return
-        current.attempts = [...(Array.isArray(current.attempts) ? current.attempts : []), { sessionId: target.sessionId, deliveryId, outcome, detail, at: nowIso() }]
+        current.attempts = [...(Array.isArray(current.attempts) ? current.attempts : []), { sessionId: target.sessionId, deliveryId: attemptId, outcome, detail: result?.detail ?? detail, at: nowIso() }]
         const latest = new Map()
         for (const attempt of current.attempts) latest.set(attempt.sessionId, attempt.outcome)
         current.status = statusForTargets(latest, targets)
-        current.deliveryId = deliveryId
+        current.deliveryId = attemptId
         current.deliveryOutcome = outcomeForStatus(current.status)
+        current.reason = current.status === 'rejected' || current.status === 'partial-retry' ? 'delivery-rejected' : null
         current.updatedAt = nowIso()
       })
+      if (outcome === 'rejected') await releaseAcquired('pr-followup-delivery-rejected', detail)
+      // accepted/observed keeps the seat bound to this delivery until native
+      // settlement releases it; unknown also keeps it for later verification.
     }
-    return { sent, awaiting: 0 }
+    return { sent, awaiting }
   }
 
   async function reconcileProbedEvent(watch, event) {
@@ -452,9 +540,11 @@ export function createPrFollowupService(options = {}) {
     const proofs = new Map()
     for (const sessionId of probeSessions) {
       let seen = false
-      if (probe && deliveryId) {
+      const attempt = attempts.findLast(item => item.sessionId === sessionId && item.outcome === 'unknown')
+      const requestId = attempt?.deliveryId ?? deliveryId
+      if (probe && requestId) {
         try {
-          const proof = await probe({ sessionId, deliveryId, requestId: deliveryId, eventKey: event.key, prKey: event.prKey })
+          const proof = await probe({ sessionId, deliveryId: requestId, requestId, eventKey: event.key, prKey: event.prKey })
           seen = proof === true || proof?.seen === true || proof?.observed === true || proof?.inLog === true || proof?.inQueue === true
         } catch { seen = false }
       }

@@ -33,7 +33,7 @@ import { openFinalCandidateStore } from './lib/final-candidate-store.js'
 import { openMainSettleStore } from './lib/main-settle-store.js'
 import { JointSourceError, openJointSource } from './lib/joint-source.js'
 import { readyQueueSources, collectReadyQueue, orderReadyQueue, partitionReadyQueue, queueAdjustmentAuthority, priorityLaneLabel } from './lib/ready-queue.js'
-import { dispatchIssueExecution, syncExecution, readSessionEvents, probeRequest } from './lib/execution.js'
+import { dispatchIssueExecution, syncExecution, readSessionEvents, probeRequest, deliverReviewFix } from './lib/execution.js'
 import { openExecutionStore } from './lib/execution-store.js'
 import { openWorktreeStore } from './lib/worktree-store.js'
 import { createCapacityService } from './lib/capacity-service.js'
@@ -127,11 +127,13 @@ import { recheckBusinessDelivery, resolveMainTarget as resolveFinalCandidateTarg
 import { pauseSpace, archiveSpace, resumeSpace, unbindSpace, spaceLifecycleOf } from './lib/lifecycle.js'
 import { registerClearDataCommand } from './lib/clear-data.js'
 import { createDeliveryReuseService } from './lib/reuse/delivery-reuse.js'
+import { preparePrFollowup } from './lib/reuse/executor-reuse.js'
 import { openStartAuthorizationStore } from './lib/permission/start-policy-store.js'
 import { openReleaseDeployStore, runReleaseAction } from './lib/release-deploy.js'
 import { createGhReleasePublishAdapter, createUnavailableDeployAdapter, createGitHubIssueBodyReader } from './lib/release-deploy-adapters.js'
 import { createReleaseModelAuthorizer } from './lib/release-deploy-model.js'
 import { createStartAuthorization } from './lib/start/authorization.js'
+import { resolveStartPolicy } from './lib/authorization/start-policy.js'
 import { createStartModelAuthorizer } from './lib/start/model.js'
 import { createMergeModelAuthorizer } from './lib/authorization/merge-model.js'
 import { bindHiveAuthorizationModelSlot, createHiveAuthorizationSelection } from './lib/authorization/model-selection.js'
@@ -5383,9 +5385,41 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     if (!canActInSpace(spaceId)) return { sessionId, outcome: 'rejected', detail: 'Hive 或该空间已暂停或停用。' }
     return deliverNativeInstruction({ sessionId, deliveryId, instruction, signal: AbortSignal.timeout(120_000) })
   }
-  // #154: same background poll cadence, no model. Valid new PR review comments go
-  // only to the current valid executor Session; verified remote merges only create
-  // a pending-verification handoff for the existing settle/final-merge flow.
+  // #154: same background poll cadence, no model. Valid new PR review comments
+  // are only delivered through unified capacity, current action authorization
+  // and native session-reuse verification; they are bound to the execution
+  // seat and native request id so busy/wait never becomes a blind direct send.
+  const authorizePrFollowup = async ({ watch, target, deliveryId }) => {
+    if (!lifecycle.canAct()) return { allowed: false, paused: true, reason: 'hive-disabled' }
+    if (!canActInSpace(watch.spaceId)) {
+      const space = store.getSpace(watch.spaceId)
+      return { allowed: false, paused: true, reason: space ? 'space-' + spaceLifecycleOf(space) : 'space-missing' }
+    }
+    const current = executionStore.getById(target.executionId)
+    if (!current || current.spaceId !== watch.spaceId || current.repoKey !== watch.repoKey || current.issueKey !== target.issueKey || current.number !== target.number || current.sessionId !== target.sessionId) {
+      return { allowed: false, paused: false, reason: 'executor-changed' }
+    }
+    if (current.status === 'failed' || current.status === 'cancelled' || current.manualGate?.active === true || current.autoResendBlocked === true || current.authorizationStop?.active === true) {
+      return { allowed: false, paused: false, reason: 'executor-inactive' }
+    }
+    if (capacity.capacityService?.settings?.()?.paused === true) return { allowed: false, paused: true, reason: 'capacity-paused' }
+    const intake = intakeStore.getTakeover({ repoKey: current.repoKey, number: current.number })
+    if (!intake || intake.spaceId !== watch.spaceId) return { allowed: false, paused: false, reason: 'intake-missing' }
+    if (intake.cancelled === true || intake.state === 'cancelled' || intake.scope?.state === 'cancelled') return { allowed: false, paused: false, reason: 'intake-cancelled' }
+    if (intake.issueState === 'CLOSED' || intake.state === 'closed') return { allowed: false, paused: false, reason: 'intake-closed' }
+    if (intake.hold?.active === true || intake.queue?.hold) return { allowed: false, paused: false, reason: 'intake-held' }
+    if (!capacity.capacityService?.canContinueHandover(intake)) return { allowed: false, paused: false, reason: 'start-not-authorized' }
+    try {
+      const resolved = resolveStartPolicy(startAuthorizationStore.policy(), { spaceId: watch.spaceId, repoKey: current.repoKey, issueKey: current.issueKey })
+      if (resolved.forbidden === true) return { allowed: false, paused: false, reason: 'start-forbidden' }
+    } catch { return { allowed: false, paused: false, reason: 'authorization-unreadable' } }
+    return { allowed: true, deliveryId }
+  }
+  const verifyPrFollowupReuse = ({ executionId, sessionId, seatId, watch }) => preparePrFollowup({
+    executionId, sessionId, seatId, watch, executionStore, reviewStore,
+    workspaceRegistry: svc('workspaceRegistry'), agents: svc('agents'), sessionController: svc('sessionController'),
+    workingDirectory: svc('workingDirectory'), signal: AbortSignal.timeout(20_000),
+  })
   prFollowup = createPrFollowupService({
     store: prFollowupStore,
     listSpaces: () => store.listSpaces({ includeArchived: true }),
@@ -5398,10 +5432,73 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       const space = store.getSpace(spaceId)
       return space ? spaceLifecycleOf(space) : 'missing'
     },
+    authorizeDelivery: authorizePrFollowup,
+    acquireSeat: async ({ deliveryId, spaceId, issueKey, repoKey, number, executionId, target }) => {
+      if (!lifecycle.canAct()) return { granted: false, paused: true, reason: 'hive-disabled' }
+      if (!canActInSpace(spaceId)) return { granted: false, paused: true, spaceId, reason: 'space-not-active' }
+      const currentCapacity = capacity.capacityService
+      if (!currentCapacity || !capacity.capacityBackfill) return { granted: false, retryable: true, reason: 'capacity-service-unavailable' }
+      if (currentCapacity.settings?.()?.paused === true) return { granted: false, retryable: true, reason: 'capacity-paused' }
+      if (capacity.capacityBackfill.snapshot().free <= 0) return { granted: false, retryable: true, reason: 'capacity' }
+      const current = executionStore.getById(executionId)
+      if (!current || current.sessionId !== target.sessionId) return { granted: false, reason: 'executor-changed' }
+      const latestSeat = current.seats?.at(-1)
+      if (latestSeat?.status === 'held') return { granted: false, retryable: true, reason: 'seat-held' }
+      if (latestSeat?.status !== 'released') return { granted: false, retryable: true, reason: 'seat-not-released' }
+      try {
+        const acquired = executionStore.acquireSeat({
+          space: { id: spaceId },
+          intake: { repoKey, number },
+          slot: { slotId: 'pr-followup-' + deliveryId, status: 'granted', spaceId, issueKey, resources: [] },
+        })
+        return { granted: true, seatId: acquired.seat?.id ?? null }
+      } catch (error) {
+        if (error?.code === 'SEAT_CONFLICT' || error?.code === 'SEAT_BUSY') return { granted: false, retryable: true, reason: 'seat-held' }
+        return { granted: false, reason: error?.code ?? 'seat-acquisition-failed', detail: String(error?.message ?? error).slice(0, 300) }
+      }
+    },
+    releaseSeat: async ({ executionId, seatId, deliveryId, reason, detail = null }) => {
+      const current = executionStore.getById(executionId)
+      const latestSeat = current?.seats?.at(-1)
+      if (!current || !latestSeat || latestSeat.status !== 'held') return { released: false, reason: 'seat-not-held' }
+      if (seatId && latestSeat.id !== seatId) return { released: false, reason: 'seat-changed' }
+      if (latestSeat.deliveryId !== null && latestSeat.deliveryId !== undefined && latestSeat.deliveryId !== deliveryId) return { released: false, reason: 'seat-bound-other-delivery' }
+      try {
+        executionStore.releaseSeat(executionId, { reason: reason || 'pr-followup-released', evidence: { deliveryId, source: 'pr-followup', detail } })
+        return { released: true }
+      } catch (error) { return { released: false, reason: error?.code ?? 'release-failed' } }
+    },
+    verifyReuse: verifyPrFollowupReuse,
     deliver: async payload => {
-      if (!lifecycle.canAct()) return { sessionId: payload.sessionId, outcome: 'rejected', detail: 'Hive 已停用或待人工继续。' }
-      if (!canActInSpace(payload.spaceId)) return { sessionId: payload.sessionId, outcome: 'rejected', detail: '该空间已暂停或停用。' }
-      return deliverNativeInstruction({ sessionId: payload.sessionId, deliveryId: payload.deliveryId, instruction: payload.instruction, signal: AbortSignal.timeout(120_000) })
+      const current = executionStore.getById(payload.executionId)
+      if (!current || current.sessionId !== payload.sessionId) return { sessionId: payload.sessionId, outcome: 'waiting', reason: 'executor-changed' }
+      try {
+        const actual = await deliverReviewFix({
+          executionStore,
+          executionId: payload.executionId,
+          deliveryId: payload.deliveryId,
+          sessionId: payload.sessionId,
+          instruction: payload.instruction,
+          sessionController: svc('sessionController'),
+          signal: AbortSignal.timeout(120_000),
+          beforeWrite: async record => {
+            const latest = executionStore.getById(payload.executionId)
+            if (!latest || latest.sessionId !== payload.sessionId) return { proceed: false, reason: 'executor-changed' }
+            if (!latest.seats?.at(-1) || latest.seats.at(-1).status !== 'held') return { proceed: false, reason: 'seat-not-held' }
+            if (payload.seatId && latest.seats.at(-1).id !== payload.seatId) return { proceed: false, reason: 'seat-changed' }
+            return typeof payload.beforeWrite === 'function' ? payload.beforeWrite(latest) : { proceed: true }
+          },
+        })
+        const delivery = actual.record?.deliveries?.find(item => item.id === payload.deliveryId) ?? null
+        if (actual.outcome === 'accepted' || actual.outcome === 'observed' || actual.outcome === 'unknown') {
+          try { capacity.capacityService?.managedSessions?.add(payload.sessionId) } catch { /* optional observability */ }
+        }
+        const detail = typeof delivery?.error === 'string' ? delivery.error.slice(0, 500) : null
+        return { sessionId: payload.sessionId, outcome: actual.outcome, detail }
+      } catch (error) {
+        const code = error?.blocked?.reason ?? error?.code ?? 'delivery-precheck-failed'
+        return { sessionId: payload.sessionId, outcome: 'waiting', reason: code, detail: String(error?.message ?? error).slice(0, 500) }
+      }
     },
     probe: async ({ sessionId, deliveryId }) => {
       const proof = await probeRequest({ sessionController: svc('sessionController'), sessionId, requestId: deliveryId, signal: AbortSignal.timeout(10_000) })

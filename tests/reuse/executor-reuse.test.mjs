@@ -11,7 +11,7 @@ import { startIndependentReview, submitReviewRound, buildFixInstruction } from '
 import { buildDispatchPrompt, dispatchIssueExecution } from '../../plugin/dsh-ghost-hive/lib/execution.js'
 import { createReviewAutoFix } from '../../plugin/dsh-ghost-hive/lib/review/auto-fix.js'
 import { executorContextBoundaryLines } from '../../plugin/dsh-ghost-hive/lib/skills/executor-protocol.js'
-import { inspectWorktree, prepareDispatchReuse, prepareRepairReuse, prepareReviewRepair } from '../../plugin/dsh-ghost-hive/lib/reuse/executor-reuse.js'
+import { inspectWorktree, preparePrFollowup, prepareDispatchReuse, prepareRepairReuse, prepareReviewRepair } from '../../plugin/dsh-ghost-hive/lib/reuse/executor-reuse.js'
 
 const execFileAsync = promisify(execFile)
 async function git(cwd, args) {
@@ -191,6 +191,31 @@ test('same session A -> B is reused only when A is settled clean and B prepared,
   assert.equal(decisionA.action, 'reuse')
   assert.equal(f.cwd.value, f.a.wt)
   assert.ok(bHead && bFix)
+})
+
+test('PR follow-up waits for B to settle, returns to the reviewed A branch and rejects later drift', async t => {
+  const f = await makeFixture(t)
+  const { head } = await setupReview(f)
+  const { seat } = f.executionStore.acquireSeat({ space: SPACE, intake: intake(f.a.num), slot: { slotId: 'pr-a', status: 'granted', spaceId: SPACE.id, issueKey: REPO + '#' + f.a.num } })
+  const check = () => preparePrFollowup({ executionId: f.aExecId, sessionId: 'session-shared', seatId: seat.id,
+    watch: { sourceKind: 'execution-pr', candidateCommit: head }, executionStore: f.executionStore, reviewStore: f.reviewStore,
+    sessionController: f.controller, agents: f.agents, workspaceRegistry: f.workspaceRegistry, workingDirectory: f.cwd })
+  const bAcq = f.executionStore.acquireSeat({ space: SPACE, intake: intake(f.b.num), slot: { slotId: 'slot-b', status: 'granted', spaceId: SPACE.id, issueKey: REPO + '#' + f.b.num } })
+  const bId = bAcq.record.id
+  f.executionStore.update(bId, next => { next.worktreePath = f.b.wt; next.branch = f.b.branch; next.baseCommit = f.b.base; next.status = 'active'; next.sessionId = 'session-shared'; next.originalSessionId = 'session-shared'; next.sessions = [{ sessionId: 'session-shared', openedAt: '2026-12-25T10:02:00.000Z', reason: 'reused', replaces: null, verifiedAt: '2026-12-25T10:02:01.000Z', workspaceId: 'ws-b' }] })
+  f.cwd.value = f.b.wt
+  await f.placeWorkspace(f.b.wt)
+  assert.equal((await check()).safe, false)
+  assert.equal(f.cwd.value, f.b.wt)
+  f.executionStore.releaseSeat(bId, { reason: 'settled' })
+  f.executionStore.update(bId, next => { next.status = 'settled' })
+  const switched = await check()
+  assert.equal(switched.safe, true, switched.reason)
+  assert.equal(f.cwd.value, f.a.wt)
+  assert.equal(await switched.verify(), true)
+  await commitFile(f.a.wt, 'after.txt', 'new head')
+  assert.equal(await switched.verify(), false)
+  assert.equal(await git(f.b.wt, ['rev-parse', 'HEAD']), f.b.base)
 })
 
 test('A repair waits while B is active/held, then switches back to A and reports from A worktree with same session', async t => {

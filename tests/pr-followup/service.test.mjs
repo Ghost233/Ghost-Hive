@@ -41,6 +41,9 @@ function harness(options = {}) {
   }
   const state = {
     root, store, space, calls: [], readerCalls: 0, canAct: true, deliverOutcome: 'accepted',
+    acquireCalls: [], releaseCalls: [], reuseCalls: [], actionCalls: [], deliveredCallbacks: [],
+    seatAvailable: options.seatAvailable !== false, reuseSafe: options.reuseSafe !== false, actionAllowed: options.actionAllowed !== false,
+    nextSeat: 0,
     prRecords: options.prRecords ?? [execPrRecord(options.prRecord)], candidateRecords: options.candidateRecords ?? [], releaseRecords: options.releaseRecords ?? [], mergeRecords: options.mergeRecords ?? [],
     remote: { viewer: 'alice', pr: remotePr(options.remote), comments: [], reviews: [], issueComments: [], ...(options.reader ?? {}) },
     executions: new Map([
@@ -48,9 +51,12 @@ function harness(options = {}) {
       ...(options.executions ?? []),
     ]),
     workRecords: options.workRecords ?? [],
-    intakes: new Map(options.intakes ?? []),
+    intakes: new Map(options.intakes ?? [[REPO_KEY + '#1', { spaceId: 'space-1', repoKey: REPO_KEY, number: 1, startIntent: { requested: true } }]]),
     probe: options.probe ?? null,
     deliver: null,
+  }
+  for (const key of state.executions.keys()) {
+    if (!state.intakes.has(key)) state.intakes.set(key, { spaceId: state.space.id, repoKey: key.split('#')[0], number: Number(key.split('#').pop()), startIntent: { requested: true } })
   }
   const service = createPrFollowupService({
     store,
@@ -64,8 +70,27 @@ function harness(options = {}) {
     workRecordStore: { list: () => structuredClone(state.workRecords) },
     probe: async payload => { if (state.probe) return state.probe(payload); return { inLog: false, inQueue: false } },
     reader: async () => { state.readerCalls += 1; return structuredClone(state.remote) },
+    ...(options.routing === false ? {} : {
+      acquireSeat: async payload => {
+        state.acquireCalls.push(structuredClone(payload))
+        if (!state.seatAvailable) return { granted: false, reason: 'capacity', retryable: true }
+        state.nextSeat += 1
+        return { granted: true, seatId: 'seat-' + state.nextSeat }
+      },
+      releaseSeat: async payload => { state.releaseCalls.push(structuredClone(payload)); return { released: true } },
+      verifyReuse: async payload => {
+        state.reuseCalls.push(structuredClone(payload))
+        return { safe: state.reuseSafe, reason: 'session-owned-elsewhere', verify: () => { options.onVerify?.(); return state.reuseSafe } }
+      },
+      authorizeDelivery: async payload => {
+        state.actionCalls.push(structuredClone(payload))
+        return state.actionAllowed ? { allowed: true } : { allowed: false, reason: 'start-forbidden' }
+      },
+    }),
     deliver: async payload => {
-      state.calls.push(structuredClone(payload))
+      const { beforeWrite, ...recorded } = payload
+      state.calls.push(structuredClone(recorded))
+      state.deliveredCallbacks.push(typeof beforeWrite === 'function')
       if (state.deliver) return state.deliver(payload)
       return { sessionId: payload.sessionId, outcome: state.deliverOutcome }
     },
@@ -245,6 +270,9 @@ test('多来源交付 PR 部分接收者拒绝时保留可重试状态，后续�
     assert.equal(summary.notificationsSent, 1)
     assert.deepEqual(h.calls.map(call => call.sessionId), ['sess-2', 'sess-3'])
     const key = Object.keys(h.store.snapshot().events).find(item => item.endsWith('|830'))
+    assert.deepEqual(h.acquireCalls.map(c => [c.issueKey, c.number]), [[REPO_KEY + '#2', 2], [REPO_KEY + '#3', 3]])
+    assert.deepEqual(h.calls.map(c => c.issueKey), [REPO_KEY + '#2', REPO_KEY + '#3'])
+    assert.ok(h.calls.every(c => c.instruction.includes('issue=' + c.issueKey + ' ')))
     assert.equal(h.store.snapshot().events[key].status, 'partial-retry')
     assert.equal(h.store.snapshot().events[key].deliveryOutcome, 'partial-retry')
     // sess-3 recovers; only the missing target is retried, sess-2 stays deduped.
@@ -253,7 +281,7 @@ test('多来源交付 PR 部分接收者拒绝时保留可重试状态，后续�
     assert.equal(summary.notificationsSent, 1)
     assert.equal(h.calls.length, 3)
     assert.equal(h.calls[2].sessionId, 'sess-3')
-    assert.equal(h.calls[2].deliveryId, h.calls[0].deliveryId)
+    assert.equal(h.calls[2].deliveryId, h.calls[1].deliveryId + '-r2')
     assert.equal(h.store.snapshot().events[key].status, 'notified')
     summary = await h.service.tick()
     assert.equal(summary.notificationsSent, 0)
@@ -289,7 +317,7 @@ test('执行已取消、人工停止门禁或工单被 hold/取消时不唤醒�
     summary = await h.service.tick()
     assert.equal(h.calls.length, 0)
     assert.equal(h.store.snapshot().events[key].reason, 'intake-cancelled')
-    h.intakes.delete(REPO_KEY + '#1')
+    h.intakes.set(REPO_KEY + '#1', { spaceId: 'space-1', repoKey: REPO_KEY, number: 1, startIntent: { requested: true } })
     summary = await h.service.tick()
     assert.equal(summary.notificationsSent, 1)
     assert.equal(h.calls.length, 1)
@@ -503,6 +531,20 @@ test('只送达当前有效执行现场：当前会话替换后送新会话，�
   } finally { h.cleanup() }
 })
 
+test('PR 现场最终核验期间撤权不投递且返还席位', async () => {
+  const h = harness({ onVerify: () => { h.actionAllowed = false } })
+  try {
+    h.remote.comments = [inline(989)]
+    h.deliver = async ({ beforeWrite, sessionId }) => {
+      const gate = await beforeWrite()
+      return { sessionId, outcome: gate.proceed ? 'accepted' : 'waiting', reason: gate.reason }
+    }
+    const result = await h.service.tick()
+    assert.equal(result.notificationsSent, 0)
+    assert.equal(h.releaseCalls[0].reason, 'start-forbidden')
+  } finally { h.cleanup() }
+})
+
 test('交付 PR 的来源执行者按当前有效执行现场分别送达且同一会话不重复', async () => {
   const candidateRecord = {
     id: 'candidate-1', spaceId: 'space-1', mainKey: REPO_KEY, mainNumber: 1, repoKey: REPO_KEY, host: 'github.com', owner: 'acme', repo: 'example',
@@ -570,7 +612,112 @@ test('停用与空间非 active 门禁阻止读取和投递；回执不明不重
     summary = await r.service.tick()
     assert.equal(summary.notificationsSent, 1)
     assert.equal(r.calls.length, 2)
-    assert.equal(r.calls[1].deliveryId, firstDeliveryId, '重试沿用同一稳定投递键')
+    assert.equal(r.calls[1].deliveryId, firstDeliveryId + '-r2', '明确拒绝未送达后换新尝试键，不能撞上已记录的原生请求键')
     assert.equal(r.store.snapshot().events[key].status, 'notified')
   } finally { r.cleanup() }
+})
+
+test('反例：缺少统一路由能力时宁可等待也不绕过席位直投', async () => {
+  const h = harness({ routing: false })
+  try {
+    h.remote.comments = [inline(601)]
+    const summary = await h.service.tick()
+    assert.equal(summary.notificationsSent, 0)
+    assert.equal(h.calls.length, 0, '无席位和现场核验能力时不得直接投递')
+    const event = Object.values(h.store.snapshot().events).find(item => item.externalId === '601')
+    assert.equal(event.status, 'awaiting-executor')
+    assert.equal(event.reason, 'delivery-routing-unavailable')
+  } finally { h.cleanup() }
+})
+
+test('反例：容量忙、动作越权或原现场已被占用时零投递，安全获准后才占席投递一次', async () => {
+  const h = harness({ seatAvailable: false })
+  try {
+    h.remote.comments = [inline(602)]
+    await h.service.tick()
+    assert.equal(h.calls.length, 0, '容量忙不得直投')
+    assert.ok(h.acquireCalls.length >= 1)
+    let event = Object.values(h.store.snapshot().events).find(item => item.externalId === '602')
+    assert.equal(event.status, 'awaiting-executor')
+    assert.equal(event.reason, 'capacity')
+
+    h.seatAvailable = true
+    h.actionAllowed = false
+    await h.service.tick()
+    assert.equal(h.calls.length, 0, '动作未授权不得占席或投递')
+    assert.ok(h.actionCalls.length >= 1)
+    event = Object.values(h.store.snapshot().events).find(item => item.externalId === '602')
+    assert.equal(event.status, 'awaiting-executor')
+    assert.equal(event.reason, 'start-forbidden')
+
+    h.actionAllowed = true
+    h.reuseSafe = false
+    await h.service.tick()
+    assert.equal(h.calls.length, 0, '原会话已被另一单占用时不得投递')
+    assert.ok(h.reuseCalls.length >= 1)
+    assert.ok(h.releaseCalls.length >= 1, '核验失败必须释放刚取得的席位')
+    assert.equal(h.releaseCalls[0].reason, 'session-owned-elsewhere')
+    event = Object.values(h.store.snapshot().events).find(item => item.externalId === '602')
+    assert.equal(event.status, 'awaiting-executor')
+    assert.equal(event.reason, 'session-owned-elsewhere')
+
+    h.reuseSafe = true
+    const sent = await h.service.tick()
+    assert.equal(sent.notificationsSent, 1)
+    assert.equal(h.calls.length, 1)
+    assert.equal(h.calls[0].sessionId, 'exec-1')
+    assert.equal(h.deliveredCallbacks.length, 1)
+    event = Object.values(h.store.snapshot().events).find(item => item.externalId === '602')
+    assert.equal(event.status, 'notified')
+    assert.equal(event.attempts.length, 1)
+
+    const repeat = await h.service.tick()
+    assert.equal(repeat.notificationsSent, 0)
+    assert.equal(h.calls.length, 1, '重复轮询不得重发已接收意见')
+  } finally { h.cleanup() }
+})
+
+test('反例：明确拒绝后释放席位，重试使用新的非重复投递键；未知回执绝不重发', async () => {
+  const h = harness()
+  try {
+    h.remote.comments = [inline(603)]
+    h.deliverOutcome = 'rejected'
+    await h.service.tick()
+    assert.equal(h.calls.length, 1)
+    assert.ok(h.releaseCalls.some(item => item.deliveryId === h.calls[0].deliveryId && item.reason === 'pr-followup-delivery-rejected'))
+    h.deliverOutcome = 'accepted'
+    const summary = await h.service.tick()
+    assert.equal(summary.notificationsSent, 1)
+    assert.equal(h.calls.length, 2)
+    assert.notEqual(h.calls[1].deliveryId, h.calls[0].deliveryId, '已知拒绝后的再次尝试不能复用原生请求键')
+    assert.equal(h.calls[1].deliveryId, h.calls[0].deliveryId + '-r2')
+    await h.service.tick()
+    assert.equal(h.calls.length, 2)
+
+    const unknown = harness()
+    try {
+      unknown.remote.comments = [inline(604)]
+      unknown.deliverOutcome = 'unknown'
+      await unknown.service.tick()
+      assert.equal(unknown.calls.length, 1)
+      assert.equal(unknown.releaseCalls.length, 0, '未知回执保留所占席位供核实')
+      await unknown.service.tick()
+      assert.equal(unknown.calls.length, 1, '未知回执不得重发')
+    } finally { unknown.cleanup() }
+
+    const repeat = harness()
+    try {
+      repeat.remote.comments = [inline(605)]
+      repeat.deliverOutcome = 'rejected'
+      await repeat.service.tick()
+      await repeat.service.tick()
+      assert.equal(repeat.calls.length, 2)
+      repeat.deliverOutcome = 'accepted'
+      const retried = await repeat.service.tick()
+      assert.equal(retried.notificationsSent, 1)
+      assert.equal(repeat.calls.length, 3)
+      assert.equal(repeat.calls[1].deliveryId, repeat.calls[0].deliveryId + '-r2')
+      assert.equal(repeat.calls[2].deliveryId, repeat.calls[0].deliveryId + '-r3', '多次已知拒绝仍从同一稳定基准派生尝试键')
+    } finally { repeat.cleanup() }
+  } finally { h.cleanup() }
 })
