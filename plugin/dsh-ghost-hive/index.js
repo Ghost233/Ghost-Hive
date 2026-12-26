@@ -3236,7 +3236,9 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       const sessionId = exec.agent?.session?.id ?? exec.agent?.id ?? null
       if (typeof sessionId !== 'string' || sessionId === '') throw new Error('请在已登记的受管执行会话中登记真实等待。')
       const cwd = svc('workingDirectory')?.get?.(exec.agent.session ?? exec.agent) ?? null
-      return registerExecutionWait({ executionStore, sessionId, cwd, condition: args?.condition, issueKey: args?.issueKey, resolveRegisteredAt: args?.resolveRegisteredAt })
+      const { handoffRecall, ...receipt } = registerExecutionWait({ executionStore, sessionId, cwd, condition: args?.condition, issueKey: args?.issueKey, resolveRegisteredAt: args?.resolveRegisteredAt })
+      if (handoffRecall != null) receipt.handoffRecall = handoffRecall
+      return receipt
     },
   }))
 

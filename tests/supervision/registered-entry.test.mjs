@@ -84,6 +84,7 @@ test('hive_register_wait accepts only the current managed session and writes the
   assert.equal(result.issueKey, REPO + '#7')
   assert.equal(result.sessionId, 'session-managed')
   assert.equal(result.wait.active, true)
+  assert.equal(Object.hasOwn(result, 'handoffRecall'), false, 'optional object fields cannot be null on the native gateway')
   assert.equal(result.wait.condition, '等待外部 CI 结果')
   const reread = openExecutionStore(h.file).getByIssue(REPO, 7)
   assert.equal(reread.registeredWait.sessionId, 'session-managed')
