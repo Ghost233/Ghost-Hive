@@ -457,6 +457,11 @@ test('#183 gap2b: cross-repo main obligations require determinable target repo a
 
 test('#183 gap3: release receipt branch/issue/repo and policy reqKey + missing policy fail closed', async t => {
   const deployWrongBranch = makeEnv(t, { bodies: { child: '完成后需要正式合入并部署到 production 环境。' }, candidate: true, delivered: true, deployRecord: { status: 'verified', target: 'production', receiptPatch: { target: 'release-main' } } })
+  const missing = makeEnv(t, { bodies: { child: '完成后需要正式合入并部署到 production 环境。' }, candidate: true, delivered: true, deployRecord: { status: 'verified', receiptPatch: { verifiedAt: null } } })
+  const invalid = await missing.run('hive_settle_main_issue', { main: MAIN_REF })
+  assert.equal(missing.calls.close, 0)
+  assert.equal(invalid.value?.reason, 'DELIVERY_RECEIPT_REQUIRED')
+  assert.equal(invalid.value.readiness.pending[0].action, 'deploy')
   const b1 = await deployWrongBranch.run('hive_settle_main_issue', { main: MAIN_REF })
   assert.equal(b1.ok, true, b1.message); assert.equal(b1.value.closed, false); assert.equal(deployWrongBranch.calls.close, 0)
 

@@ -1253,29 +1253,21 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     const mainKey = trusted?.repoKey + '#' + trusted?.number
     const records = mainSettleStore.list().filter(item => item.spaceId === trusted?.spaceId && item.mainKey === trusted?.repoKey && item.mainNumber === trusted?.number && item.status === 'delivered')
     const targets = []
-    const missingDerived = []
     for (const record of records) {
       const derived = deriveActionReceipt('merge', { delivered: true, record })
       if (derived) targets.push({ reference: derived.reference, action: 'merge', receiptId: derived.receiptId, repoKey: record.repoKey })
-      else missingDerived.push(record)
+      else targets.push({ reference: mainKey, action: 'merge', repoKey: record.repoKey })
     }
     // #183: required publish/deploy receipts are separately archived and checked before
     // closing; merge-only tasks never gain publish/deploy conditions. Report/PR-only
     // tasks have no merge action receipt to wait for.
-    const seenRelease = new Set()
     const addReleaseTarget = (ev, repoKey) => {
-      if (!ev || !ev.recordId || !ev.receipt) return
-      const action = ev.action === 'publish' ? 'release' : ev.action === 'deploy' ? 'deploy' : null
-      if (!action) return
-      const derived = deriveActionReceipt(action, {
+      const action = ev?.action === 'publish' ? 'release' : ev?.action === 'deploy' ? 'deploy' : null
+      const derived = action && ev?.receipt && deriveActionReceipt(action, {
         ok: true, state: 'verified', action: ev.action, operationId: ev.recordId, receipt: ev.receipt,
         requirement: { issueKey: ev.receipt.issueKey, required: true, target: ev.target },
       })
-      if (!derived) return
-      const key = derived.action + '|' + derived.receiptId + '|' + derived.reference
-      if (seenRelease.has(key)) return
-      seenRelease.add(key)
-      targets.push({ reference: derived.reference, action: derived.action, receiptId: derived.receiptId, repoKey })
+      targets.push({ reference: derived?.reference ?? mainKey, action, receiptId: derived?.receiptId, repoKey })
     }
     if (acceptanceByRepo && typeof acceptanceByRepo.values === 'function') {
       for (const acc of acceptanceByRepo.values()) {
@@ -1291,9 +1283,6 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     }
     const unique = receiptTargets(targets, [mainKey, ...records.map(item => item.repoKey + '#' + item.mainNumber).filter(Boolean)], trusted?.spaceId ?? null)
     const receipts = evaluateReceiptReadiness({ workStore: workRecordStore, receipts: unique, spaceId: trusted?.spaceId ?? null })
-    // Every delivered repository record needs its own derived receipt. One old or
-    // verified receipt can never stand in for another delivered repository.
-    if (missingDerived.length > 0 || targets.length < records.length) return { allow: false, reason: 'DELIVERY_RECEIPT_REQUIRED', receipts, readiness: receipts, gap: '逐仓真实合入记录必须逐条导出并核实各自的动作回执；保留成功事实，不关主单。', pending: [{ kind: 'action-receipt', reference: mainKey, action: 'merge', status: 'missing', gap: '有 ' + String(Math.max(missingDerived.length, records.length - targets.length)) + ' 条逐仓成功记录缺少独立可核对的回执标识。' }] }
     if (unique.length === 0) {
       const accepted = acceptanceByRepo && typeof acceptanceByRepo.values === 'function' ? [...acceptanceByRepo.values()] : []
       if (accepted.length > 0 && accepted.every(item => item?.status === 'delivered')) return { allow: true, receipts: { ready: true, status: 'ready', expected: 0, verified: 0, receipts: [], pending: [] }, readiness: { ready: true, status: 'ready', expected: 0, verified: 0, receipts: [], pending: [] } }
@@ -1535,8 +1524,27 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
 
   // M3 关键事件汇报（#173）：只把关键阻塞、契约分歧、联验就绪、最终交付结论送当前主管。
   // 投递复用 reminders 的非唤醒 Agent.inject 通道；普通工具过程/日志/中间失败留在执行现场。
+  const canReportDelivery = ({ spaceId, repo, number, evidence }) => {
+    const intake = intakeStore.getTakeover({ repoKey: repo, number })
+    if (!intake || intake.spaceId !== spaceId) return false
+    if (evidence.mode === 'final-merge') {
+      const record = finalMergeStore.getById(evidence.finalMergeId)
+      return record?.status === 'closed' && record.spaceId === spaceId && record.repoKey === repo && record.number === number
+        && record.close?.eventId === evidence.closeEventId && record.merge?.headAfter === evidence.mergeHeadAfter
+        && beforeMergeSingle({ intake }).allow && beforeCloseSingle({ intake, record }).allow
+    }
+    const summary = mainSettleStore.getSummary({ spaceId, mainKey: repo, mainNumber: number })
+    if (summary?.status !== 'settled' || summary.mainClose?.eventId !== evidence.mainCloseEventId || !summary.repos?.length) return false
+    const acceptanceByRepo = new Map()
+    for (const row of summary.repos) {
+      if (row.status !== 'delivered' || !row.acceptance) return false
+      if (row.deliverable === 'merge' && !beforeMergeIteration({ trusted: intake, repoKey: row.repoKey }).allow) return false
+      acceptanceByRepo.set(row.repoKey, { ...row, evidence: row.acceptance.evidence })
+    }
+    return beforeCloseIteration({ trusted: intake, acceptanceByRepo }).allow
+  }
   const keyReporting = createKeyReportingService({
-    ctx, stateDir, store, intakeStore, exchange, jointSource, managerHandoverStore, mainSettleStore, finalMergeStore, candidateStore, lifecycle, logger: svc('logger'),
+    ctx, stateDir, store, canReportDelivery, intakeStore, exchange, jointSource, managerHandoverStore, mainSettleStore, finalMergeStore, candidateStore, lifecycle, logger: svc('logger'),
   })
   const KEY_REPORT_TICK_MS = 15_000
   let keyReportDebounce = null

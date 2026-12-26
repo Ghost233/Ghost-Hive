@@ -323,11 +323,12 @@ test('返修 4a：单仓直提只汇报 confirmed closed 终态（approved/merge
   assert.equal(manager.injected.length, 1, '同终态不重复汇报')
 })
 
-test('返修 4b：真实插件入口 index.js apply 把 finalMergeStore 接入 keyReporting 并向主管投递单仓终态', async t => {
+for (const archived of [false, true]) test('存档=' + archived + ' 返修 4b：真实插件入口 index.js apply 把 finalMergeStore 接入 keyReporting 并向主管投递单仓终态', async t => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hive-key-fm-entry-'))
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }))
   const stateDir = path.join(tmp, 'state')
   fs.mkdirSync(stateDir, { recursive: true })
+
 
   // 预置真实磁盘台账：spaces.json / intakes.json / final-merges.json（路径与 index.js 一致）
   const store = openHiveStore(path.join(stateDir, 'spaces.json'))
@@ -352,6 +353,15 @@ test('返修 4b：真实插件入口 index.js apply 把 finalMergeStore 接入 k
   finalMergeStore.recordReceipt(fm.id, { state: 'confirmed', phase: 'merge', prNumber: 88, prUrl: `https://github.com/${OWNER}/${REPO}/pull/88`, head: SHA_A, base: SHA_B1, eventId: 'm-88', detail: 'merged' })
   finalMergeStore.recordReceipt(fm.id, { state: 'confirmed', phase: 'close', prNumber: null, prUrl: null, head: null, base: null, eventId: 'c-88', detail: 'closed' })
 
+  if (archived) {
+    const issueKey = REPO_KEY + '#34'
+    const records = ['execution', 'review', 'delivery'].map((node, i) => ({
+      workKey: 'wr-' + String(i + 1).padStart(16, '0'), issueKey, spaceId: space.id, node,
+      ref: { key: issueKey, repoKey: REPO_KEY }, status: 'verified', markdown: 'ghost-hive-work-record v1 issue=' + issueKey,
+      ...(node === 'delivery' ? { action: 'merge', receiptId: fm.id + ':' + SHA_A, source: { hostAction: { success: true } } } : {}),
+    }))
+    fs.writeFileSync(path.join(stateDir, 'work-records.json'), JSON.stringify({ version: 1, records }))
+  }
   const pkgCopy = path.join(tmp, 'pkg')
   fs.cpSync(pluginDir, pkgCopy, { recursive: true, filter: source => path.basename(source) !== 'node_modules' })
   fs.symlinkSync(HOST_MODULES, path.join(pkgCopy, 'node_modules'), 'dir')
@@ -381,6 +391,11 @@ test('返修 4b：真实插件入口 index.js apply 把 finalMergeStore 接入 k
   const result = mod.apply(ctx, { stateDir })
   t.after(() => { result?.keyReporting?.dispose?.() })
   const scan = await result.keyReporting.scan()
+  if (!archived) {
+    assert.equal(scan.delivered.length, 0)
+    assert.equal(managerAgent.injected.length, 0)
+    return
+  }
   assert.equal(scan.delivered.length, 1, 'index.js 必须把 finalMergeStore 传入 keyReporting，使单仓 closed 终态可被扫描投递')
   assert.equal(managerAgent.injected.length, 1)
   const text = managerAgent.injected[0].content[0].text

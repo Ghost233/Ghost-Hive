@@ -320,7 +320,7 @@ function validateLedger(document) {
 
 export function createKeyReportingService({
   ctx = null, stateDir, store, intakeStore, exchange = null, jointSource = null, mainSettleStore = null,
-  finalMergeStore = null, candidateStore = null, managerHandoverStore = null, lifecycle = null, workspaceRegistry = null, resolvePinned = null, logger = null,
+  finalMergeStore = null, candidateStore = null, managerHandoverStore = null, lifecycle = null, workspaceRegistry = null, resolvePinned = null, logger = null, canReportDelivery = null,
 }) {
   if (!intakeStore || typeof intakeStore.listTakeovers !== 'function') throw new Error('dsh-ghost-hive: key reporting needs the intake store')
   if (typeof stateDir !== 'string' || stateDir === '') throw new Error('dsh-ghost-hive: key reporting needs stateDir')
@@ -405,6 +405,7 @@ export function createKeyReportingService({
         }
         const canInject = () => {
           if (disposed || runEpoch !== epoch || !hiveActive() || !spaceActive(liveSpace())) return false
+          if (candidate.kind === 'delivery' && canReportDelivery && !canReportDelivery(candidate)) return false
           const current = resolveTarget()
           return current.ok && current.sessionId === target.sessionId && current.workspaceId === target.workspaceId
         }
