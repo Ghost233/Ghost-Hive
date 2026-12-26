@@ -17,6 +17,7 @@ import { readCurrentTurnUserText } from './github-issue.js'
 import { withOwningPlan, parseAcceptanceItems, planManualGate, summarizeUserTurns, boardContinueAutomaticIds } from './resume-guidance.js'
 import { spaceLifecycleOf } from './store.js'
 import { planHandoffRecall, recallResolved, shouldResolveRecallState } from './supervision/handoff.js'
+import { openFollowupVerificationStore, planFollowupVerification, classifyFollowupVerification, summarizeFollowupVerification, findingSummaries } from './supervision/followup.js'
 
 const DEFAULT_DEBOUNCE_MS = 400
 export const DEFAULT_SUPERVISION_CONCURRENCY = 1
@@ -78,6 +79,7 @@ export function createSupervisionService({
   // #120: bounded per-space inspection history. The native session itself is
   // owned by the Host and is never shortened or deleted by this ledger.
   const inspectionHistory = openInspectionHistoryStore(path.join(stateDir, 'inspection-history.json'))
+  const followupStore = openFollowupVerificationStore(path.join(stateDir, 'supervision-followups.json'))
   const settings = {
     enabled: config.enabled !== false,
     provider: typeof config.provider === 'string' ? config.provider : '',
@@ -191,6 +193,17 @@ export function createSupervisionService({
     }
     const decision = planHandoffRecall({ record: latest, intake: withOwningPlan(intake, intakeStore), review: reviewStore?.getLatestByIssue?.(latest.repoKey, latest.number) ?? task.review ?? null, evidence, now: nowMs })
     const issueKey = latest.issueKey
+    const followupPlan = planFollowupVerification({ record: latest, marker: markerNow, decision, now: nowMs })
+    let followup = null
+    if (followupPlan.action === 'verify') {
+      const ensured = followupStore.ensure(followupPlan.request, new Date(nowMs).toISOString())
+      followup = ensured.record
+      const dueForRetry = followup.status === 'pending-retry' && Number.isSafeInteger(task.entry?.nextDueAt) && task.entry.nextDueAt <= nowMs
+      // Only the first unverified observation preempts its slot. A failed
+      // observation retries on the target's normal staggered slot.
+      task.followupPending = followup.status === 'requested' || dueForRetry
+      if (task.followupPending) task.followupId = followup.id
+    }
     if (decision.action === 'request-requeue') {
       const proposal = decision.proposal
       let applied = false
@@ -236,7 +249,7 @@ export function createSupervisionService({
       } catch (error) { logger?.warn?.('dsh-ghost-hive handoff recall resolve: ' + (error?.stack ?? error)) }
       if (applied) return { issueKey, action: 'resolved', state: decision.state, category: decision.category, deliveryId: markerNow.deliveryId ?? null, reason: decision.reason, suppressed: false }
     }
-    return { issueKey, action: decision.suppressed === true ? 'suppressed' : 'skip', state: decision.state, category: decision.category, deliveryId: decision.deliveryId ?? markerNow?.deliveryId ?? null, suppressed: decision.suppressed === true, reason: decision.reason }
+    return { issueKey, action: decision.suppressed === true ? 'suppressed' : 'skip', state: decision.state, category: decision.category, deliveryId: decision.deliveryId ?? markerNow?.deliveryId ?? null, suppressed: decision.suppressed === true, reason: decision.reason, ...(followup ? { followup: summarizeFollowupVerification(followup) } : {}) }
   }
 
   async function resolveAgent(sessionId) {
@@ -543,6 +556,7 @@ export function createSupervisionService({
       inFlight: [...activeChecks],
     })
     const checked = []
+    const followupVerifications = []
     let nextTarget = 0
     async function checkOne(target) {
       let task = tasks.find(item => item.record.issueKey === target.issueKey)
@@ -601,7 +615,7 @@ export function createSupervisionService({
       // #118: verified deviations go back to the original effective session, or
       // escalate to the independent read-only Sol diagnostician when complex or
       // when correction was ineffective. Only successful observations enter it.
-      if (task.role === 'executor' && diagnosis && typeof diagnosis.observeDeviation === 'function' && result.status === 'online') {
+      if (task.role === 'executor' && task.followupPending !== true && diagnosis && typeof diagnosis.observeDeviation === 'function' && result.status === 'online') {
         try {
           item.diagnosis = await diagnosis.observeDeviation({ task, result, targetInput, review: task.review, intake: task.intake })
         } catch (error) {
@@ -622,6 +636,54 @@ export function createSupervisionService({
         } catch (error) {
           item.diagnosis = { action: 'none', status: 'error', reason: 'diagnosis-error' }
           logger?.warn?.('dsh-ghost-hive offline anomaly handoff: ' + (error?.stack ?? error))
+        }
+      }
+      // #214: after the one delivered handoff recall made no progress, only a
+      // grounded supervision observation settles this episode. Ordinary
+      // omission returns through the existing correction route to the current
+      // executor; complex repeated no-progress uses the existing independent
+      // Sol diagnosis route. The durable episode is updated once either way.
+      if (task.role === 'executor' && task.followupPending === true) {
+        const pending = followupStore.get(task.followupId)
+        if (pending) {
+          // Only a native deviation enters the existing diagnosis service. One
+          // finding stays an ordinary correction to the original executor;
+          // complex or repeated no-progress findings become independent Sol.
+          if (result.status === 'online' && result.native?.status === 'deviation' && diagnosis && typeof diagnosis.observeDeviation === 'function') {
+            try {
+              item.diagnosis = await diagnosis.observeDeviation({ task, result, targetInput, review: task.review, intake: task.intake })
+            } catch (error) {
+              item.diagnosis = { action: 'none', status: 'error', reason: 'diagnosis-error' }
+              logger?.warn?.('dsh-ghost-hive follow-up diagnosis: ' + (error?.stack ?? error))
+            }
+          }
+          const classified = classifyFollowupVerification({ result, native: result.native ?? null, diagnosis: item.diagnosis ?? null })
+          const at = result.checkedAt ?? new Date(nowMs).toISOString()
+          let saved = null
+          if (classified.status === 'verified') {
+            saved = followupStore.update(pending.id, next => {
+              next.status = 'verified'
+              next.disposition = classified.disposition
+              next.route = classified.route
+              next.verifiedAt = at
+              next.pendingReason = null
+              next.supervisor = {
+                at, sessionId: result.native?.sessionId ?? null, verdict: result.native?.status ?? null,
+                findings: findingSummaries(result.native), evidence: result.native?.evidence ?? null,
+                targetPath: targetInput?.target?.path ?? null, selection: result.service ?? null,
+              }
+            }, at)
+          } else {
+            saved = followupStore.update(pending.id, next => {
+              next.status = 'pending-retry'
+              next.pendingReason = classified.reason
+              next.lastAttemptAt = at
+            }, at)
+          }
+          if (saved) {
+            item.followupVerification = summarizeFollowupVerification(saved)
+            if (saved.status === 'verified') followupVerifications.push(item.followupVerification)
+          }
         }
       }
       // Only a confirmed stall outside an independent review stops automatic
@@ -669,7 +731,7 @@ export function createSupervisionService({
     if (checked.length > 0) {
       try { inspectionHistory.appendMany(checked) } catch (error) { logger?.warn?.('dsh-ghost-hive inspection history: ' + (error?.stack ?? error)) }
     }
-    lastSummary = { origin, at: new Date(nowMs).toISOString(), managed: managed.length, due: selected.due, checked, skipped: selected.skipped, recalls }
+    lastSummary = { origin, at: new Date(nowMs).toISOString(), managed: managed.length, due: selected.due, checked, skipped: selected.skipped, recalls, followups: followupVerifications }
     if (checked.length > 0 && reminders !== null && typeof reminders.scan === 'function') {
       try { await reminders.scan() } catch (error) { logger?.warn?.('dsh-ghost-hive supervision reminder: ' + (error?.stack ?? error)) }
     }
@@ -742,6 +804,7 @@ export function createSupervisionService({
           .map(item => item?.sessionId ?? item?.supervisorSessionId ?? null).filter(id => typeof id === 'string' && id !== '')
       } catch { return [] }
     },
+    followups: () => followupStore.list(),
     // Read-only current status for board, global entry, inbox and onboarding: never polls a model or creates reminders.
     status: () => {
       const managedKeys = listExecutorTasks().map(task => task.record.issueKey)

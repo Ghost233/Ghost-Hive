@@ -1080,7 +1080,7 @@ export function createDiagnosisService({
     if (reviewIsActive(reviewState)) return { action: 'none', status: 'withheld', reason: 'independent-review-active', requestId: null }
     if (isOverallPaused() || isSpacePaused(intakeRecord?.spaceId ?? record.spaceId)) return { action: 'none', status: 'paused', reason: 'overall-paused', requestId: null }
     const existing = requestsForIssue(issueKey)
-    const active = intakeRecord && intakeRecord.issueState !== 'CLOSED' && intakeRecord.scope?.state !== 'cancelled' && record.status !== 'cancelled' && (record.status !== 'settled' || hasActiveDiagnosisWait(record))
+    const active = intakeRecord && intakeRecord.issueState !== 'CLOSED' && intakeRecord.scope?.state !== 'cancelled' && record.status !== 'cancelled' && (record.status !== 'settled' || hasActiveDiagnosisWait(record) || (task.followupPending === true && task.followupId && record.seats?.at(-1)?.status === 'released'))
     if (!active) {
       const cancelledId = closeOpenRequests(existing, 'cancelled', 'cancelReason', 'task-not-active', task)
       return { action: 'none', status: 'cancelled', reason: 'task-not-active', requestId: cancelledId }

@@ -238,6 +238,9 @@ node scripts/run-replan-check.mjs
 # T51 停滞纠偏与复审隔离：无收益重复先纠偏、再独立分析、确认后停止自动推进；审查期间仅上报
 node scripts/run-stall-check.mjs --out docs/evidence/stall
 
+# #214 跟进仍无进展后的监督核实与诊断分流（普通遗漏回原角色，反复无进展升级独立 Sol）
+node --test tests/supervision-followup-escalation.test.mjs
+
 # T60c 监督与报告联验（非浏览器模式默认使用隔离临时 profile 与回环模型，--out 建议指向 /tmp 新目录）：
 # 也可显式加 --browser 走既有 127.0.0.1:39227 浏览器（由浏览器独占负责人执行）。
 node scripts/run-supervision-joint-check.mjs --out /tmp/hive-t60c-joint

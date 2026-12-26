@@ -191,6 +191,12 @@ GitHub 离线（T54a）不新增模型可见工具：已授权且上下文完整
 
 入队门禁按持久读取区分「已解决仍待合入」与「已合入归档」：resolved 状态继续阻塞该执行链——重入候选必须就是经实际复验的解决 SHA、记录的解决 tip 等于当前已核验目标 tip、审查最后一轮同 SHA 通过且无待复验标记；独立提交 C 即使有单独普通审查也零写入不入队；目标前进后须按新 tip 重新核验解决（re-resolve 以新证据覆盖旧证据）。解决候选真实合入后冲突记录带实际合并回执归档（closed），链上后续候选不再受该冲突门禁；既有 #34 复验重跑机制在入队后照常执行。
 
+## 跟进无效后的监督核实与诊断分流（#214）
+
+- 交接遗漏的找回只交给当前有效执行者一次；同一遗漏在投递后仍无新提交、新验收勾选或真实等待登记时，不再重复召回。监督扫描为这一已投递且无效的召回建立独立的稳定 episode（`supervision-followups.json`，持久化于 stateDir），以召回投递键、现场指纹和目标会话去重，跨扫描与重启保留。
+- 该 episode 由真实只读监督会话核验受管工作树和可信需求；只有拿到原生 `aligned` / `deviation` 观察才落定。监督离线、不可读、无 grounded finding 或诊断通知尚未送达时保持 `pending-retry`，按原错峰时段重试，不冒充已核实。调用次数、文件数、token 消耗等用量计数不是核实依据。
+- 普通遗漏（单个 grounded finding，现有偏差分类为 simple）沿用原纠偏路径发回当前有效执行会话处理，不启动独立 Sol；复杂或反复无进展的 finding 升级现有独立只读诊断，由 Sol 给出可执行方案或正式升级。结果（处置、路由、监督者证据、独立诊断请求 ID）随 episode 落盘；已验证 episode 不再重核、重催或重派 Sol。监督者、执行者与独立诊断会话保持隔离。
+
 ## 卸载保留与显式清除
 
 - **默认卸载保留**：通过 DSH 插件管理器（`plugin_manager` 的 `remove_bundle` 或 `dsh plugin --profile <name> remove dsh-ghost-hive`）卸载插件时，插件不挂退出删除钩子，`spaces.json`、`intakes.json`、`executions.json`、`worktrees.json`、`consults.json`、`reminders.json`、`lifecycle.json` 与 Hive 缓存均原样保留。重装后自动找回空间、绑定、未决事项与原生会话关联。

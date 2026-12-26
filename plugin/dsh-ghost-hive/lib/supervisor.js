@@ -10,6 +10,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { parseIssueReference } from './github-issue.js'
+import { FOLLOWUP_TRIGGER_REASON } from './supervision/followup.js'
 
 const MAX_CHECKS = 20
 const MAX_CHANGES = 24
@@ -898,14 +899,19 @@ export function fallbackTargets({ tasks = [], now = Date.now(), intervalMs = FAL
     const entry = task?.entry ?? null
     if (entry?.enabled === false || entry?.status === 'disabled') { skipped.push({ issueKey, reason: 'disabled' }); continue }
     const disposition = supervisionTargetState(task)
-    if (!disposition.checkable) { skipped.push({ issueKey, reason: disposition.reason }); continue }
+    const releasedFollowup = task.followupPending && task.followupId && task.record?.status === 'settled'
+      && task.record.seats?.at(-1)?.status === 'released' && task.intake?.issueState !== 'CLOSED'
+      && disposition.state === 'completed'
+    if (!disposition.checkable && !releasedFollowup) { skipped.push({ issueKey, reason: disposition.reason }); continue }
     if (busy.has(issueKey)) { skipped.push({ issueKey, reason: 'in-flight' }); continue }
     const lastCheck = Date.parse(entry?.lastCheckedAt ?? entry?.lastCheckAt ?? '')
     const triggers = supervisionTriggers({ ...task, entry, now, longRunMs })
     const reviewChanged = entry?.stall?.rounds > 0 && entry.stall.reviewActive !== reviewIsActive(task.review)
     const reasons = [...triggers.reasons]
+    const followupPending = task.followupPending === true
+    if (followupPending) reasons.push(FOLLOWUP_TRIGGER_REASON)
     if (reviewChanged) reasons.push('review-changed')
-    const anomaly = reasons.some(reason => ANOMALY_REASONS.has(reason) || reason === 'review-changed')
+    const anomaly = reasons.some(reason => ANOMALY_REASONS.has(reason) || reason === 'review-changed') || followupPending
     let dueAt = null
     if (intervalMs > 0 || respectNextDue === true) {
       if (Number.isSafeInteger(entry?.nextDueAt) && entry.nextDueAt >= 0) dueAt = entry.nextDueAt
@@ -916,7 +922,7 @@ export function fallbackTargets({ tasks = [], now = Date.now(), intervalMs = FAL
       // Anomalies may preempt their routine slot; normal active work waits for it.
       if (dueAt !== null && dueAt > now && !anomaly) { skipped.push({ issueKey, reason: 'not-due' }); continue }
     }
-    if (!triggers.newInformation && !reviewChanged && intervalMs <= 0) { skipped.push({ issueKey, reason: 'no-new-information' }); continue }
+    if (!triggers.newInformation && !reviewChanged && !followupPending && intervalMs <= 0) { skipped.push({ issueKey, reason: 'no-new-information' }); continue }
     if (reasons.length === 0) reasons.push('periodic-active')
     targets.push({
       issueKey,
