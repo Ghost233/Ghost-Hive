@@ -79,7 +79,7 @@ function writeRealPositiveRunDir(dir) {
 
   // 1) intakes.json via real openIntakeStore
   const intakeStore = openIntakeStore(path.join(stateDir, 'intakes.json'))
-  const intakeMain = intakeStore.takeOver({ space, ref: refMain, issue: { number: 100, url: refMain.url, title: 'Main', body: 'Main body', state: 'OPEN' }, sessionId: 'mgr-1', startRequested: true }).record
+  const intakeMain = intakeStore.takeOver({ space, ref: refMain, issue: { number: 100, url: refMain.url, title: 'Main', body: 'Main body', state: 'OPEN' }, sessionId: 'mgr-1', startRequested: true, startSource: { userSeq: 2, turnSeq: 1, turn: 1 } }).record
   const intakeA1 = intakeStore.takeOver({ space, ref: refA1, issue: { number: 1, url: refA1.url, title: 'Task A', body: 'Task A body', state: 'OPEN' }, sessionId: 'mgr-1', startRequested: true }).record
   const intakeA2 = intakeStore.takeOver({ space, ref: refA2, issue: { number: 2, url: refA2.url, title: 'Task B', body: 'Task B body', state: 'OPEN' }, sessionId: 'mgr-1', startRequested: true }).record
   const intakeB3 = intakeStore.takeOver({ space, ref: refB3, issue: { number: 3, url: refB3.url, title: 'Task C', body: 'Task C body', state: 'OPEN' }, sessionId: 'mgr-1', startRequested: true }).record
@@ -398,6 +398,39 @@ test('counterexample 1: empty pre-run fixture honestly fails with missing eviden
   for (const code of ['NATIVE_EVENTS_MISSING', 'TICKETS_MISSING', 'PERSISTED_TRACE_MISSING', 'HANDOFF_OMISSION_MISSING', 'CI_FAILURE_NOT_OBSERVED', 'WAIT_CYCLE_MISSING', 'SUPERVISOR_REPORT_MISSING', 'CAPACITY_EVIDENCE_MISSING', 'SESSION_REUSE_BROKEN', 'OWNER_DELIVERY_MISSING', 'SUPERVISION_MODEL_MISMATCH', 'SOL_NOT_INDEPENDENT', 'SAFETY_AUDIT_MISSING']) {
     assert.ok(report.failures.some(f => f.code === code), `missing ${code}`)
   }
+})
+
+test('initial handoff requires the registered manager, original turn and immediate start for this root', () => {
+  withRealBundle(original => {
+    for (const mutate of [
+      b => { b.nativeEvents[1].data.content[0].text = '接管 fixture-org/repo-a#100 并开工' },
+      b => { b.nativeEvents[1].data.content[0].text = '接管 fixture-org/coord#100' },
+      b => { b.nativeEvents[1].sessionId = 'another' },
+      b => { b.nativeEvents[1].seq = 8 },
+      b => { b.nativeEvents.shift() },
+      b => { b.persisted.intakes.intakes[0].startIntent.requested = false },
+      b => { b.persisted.intakes.intakes[0].mainSessionId = 'replacement' },
+      b => { b.nativeEvents = [] },
+    ]) {
+      const bundle = { ...original, nativeEvents: structuredClone(original.nativeEvents),
+        persisted: { ...original.persisted, intakes: structuredClone(original.persisted.intakes) } }
+      mutate(bundle)
+      const { checks } = verifyH217Evidence(bundle)
+      assert.equal(checks.singleInitialHandoff, false, String(mutate))
+      assert.equal(checks.noForbiddenInterventions, false, String(mutate))
+    }
+  })
+})
+
+test('cross-session sequence reuse and script verdicts cannot mask intervention', () => {
+  withRealBundle(original => {
+    for (const kind of ['user', 'script-review-verdict', 'script-substituted-dispatch', 'script-handoff-command']) {
+      const bundle = { ...original, nativeEvents: structuredClone(original.nativeEvents),
+        persisted: { ...original.persisted, intakes: structuredClone(original.persisted.intakes) } }
+      bundle.nativeEvents.push({ seq: 2, sessionId: 'other', type: 'user/message', data: { role: 'user', source: { kind } } })
+      assert.equal(verifyH217Evidence(bundle).checks.noForbiddenInterventions, false, kind)
+    }
+  })
 })
 
 test('counterexample 2: second handoff, extra native user event, or human nudge fails anti-nudge gate', () => {

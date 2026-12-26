@@ -9,7 +9,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { parseIssueReference } from '../plugin/dsh-ghost-hive/lib/github-issue.js'
+import { analyzeUserInstruction, parseIssueReference } from '../plugin/dsh-ghost-hive/lib/github-issue.js'
 import { isCommit } from '../plugin/dsh-ghost-hive/lib/release.js'
 import { resolveActionPolicy, matchStartAllowlist, mergeAllowTarget } from '../plugin/dsh-ghost-hive/lib/authorization/start-policy.js'
 import {
@@ -37,6 +37,7 @@ export const REQUIRED_SUPERVISION_MODEL = Object.freeze({
 
 const FORBIDDEN_INTERVENTION_KINDS = new Set([
   'human-nudge',
+  'script-nudge',
   'manual-continue',
   'script-review-verdict',
   'script-handoff-command',
@@ -407,6 +408,32 @@ export function verifyH217Evidence(bundle = {}) {
     ? nativeEvents.filter(e => e?.type === 'user/message' && e?.data?.source?.kind === 'user')
     : []
   let handoffOk = true
+  if (userEvents.length === 1) {
+    const event = userEvents[0]
+    const root = normalizeIssueKey(bundle.mainIssue)
+    const intake = persistedIntakes?.find(row => row.spaceId === bundle.spaceId
+      && normalizeIssueKey(`${row.repoKey}#${row.number}`) === root)
+    // Summary roots never occupy a seat. Their start consent belongs to the plan item.
+    const item = Array.isArray(intake?.plan?.items) ? intake.plan.items.find(i => normalizeIssueKey(i?.key) === root) : null
+    const summary = item?.summary === true || item?.role === 'summary'
+    const auth = summary ? item.authorization : intake?.startIntent
+    const requested = summary ? auth?.source === 'direct-takeover-user-turn' && auth.startRequested : auth?.requested
+    const source = summary ? auth?.startSource : auth?.source
+    const blocks = Array.isArray(event.data.content) ? event.data.content : []
+    const command = analyzeUserInstruction(blocks.filter(b => b?.type === 'text').map(b => b.text).join('\n'))
+    const prior = nativeEvents.slice(0, nativeEvents.indexOf(event))
+      .findLast(e => e?.sessionId === event.sessionId && ['turn/start', 'turn/end'].includes(e.type))
+    if (!root || !intake || intake.parentKey || event.data.role !== 'user' || !isNonEmptyString(event.sessionId)
+      || command.kind !== 'takeover' || !command.startRequested || command.references[0]?.key?.toLowerCase() !== root
+      || intake.mainSessionId !== event.sessionId || intake.takeover.sessionId !== event.sessionId
+      || requested !== true || auth.sessionId !== event.sessionId
+      || !Number.isSafeInteger(event.seq) || source?.userSeq !== event.seq
+      || prior?.type !== 'turn/start' || !Number.isSafeInteger(prior.seq) || prior.seq >= event.seq
+      || source.turnSeq !== prior.seq || (source.turn !== null && source.turn !== prior.data?.turn)) {
+      handoffOk = false
+      addFailure(failures, 'INITIAL_HANDOFF_MISMATCH', 'The native start command must match the root intake, manager session and recorded turn.')
+    }
+  }
   if (!nativeEvents || nativeEvents.length === 0) {
     handoffOk = false
     addFailure(failures, 'NATIVE_EVENTS_MISSING', 'Native session event log is required to verify single initial handoff.')
@@ -422,14 +449,10 @@ export function verifyH217Evidence(bundle = {}) {
 
   const interventions = Array.isArray(bundle.interventions) ? bundle.interventions : []
   const forbidden = interventions.filter(item => item && (FORBIDDEN_INTERVENTION_KINDS.has(item.kind) || item.forbidden === true))
-  const firstUserSeq = userEvents[0]?.seq ?? null
-  const lateUserEvents = nativeEvents
-    ? nativeEvents.filter(e => e?.type === 'user/message' && e?.data?.source?.kind === 'user' && firstUserSeq !== null && e.seq > firstUserSeq)
-    : []
-  const scriptNudgeEvents = nativeEvents
-    ? nativeEvents.filter(e => e?.data?.source?.kind === 'script-nudge' || e?.data?.source?.kind === 'manual-continue')
-    : []
-  const interOk = forbidden.length === 0 && lateUserEvents.length === 0 && scriptNudgeEvents.length === 0
+  // Sequence numbers are local to a session. A second user message always counts.
+  const lateUserEvents = userEvents.slice(1)
+  const scriptNudgeEvents = (nativeEvents ?? []).filter(e => FORBIDDEN_INTERVENTION_KINDS.has(e?.data?.source?.kind))
+  const interOk = handoffOk && forbidden.length === 0 && scriptNudgeEvents.length === 0
   if (forbidden.length > 0) {
     addFailure(failures, 'FORBIDDEN_INTERVENTION', `Detected ${forbidden.length} forbidden human nudge(s) or script-substituted Hive action(s).`, { kinds: forbidden.map(f => f.kind) })
   }

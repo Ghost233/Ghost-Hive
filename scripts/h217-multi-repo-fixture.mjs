@@ -504,7 +504,7 @@ export async function submitSingleHandoffToNativeEntry(manifest, { canaryAmbient
     await bindTool.execute({ spaceId, workspaceId: 'ws-repo-a', devBranch: 'dev' }, execCtx)
     await bindTool.execute({ spaceId, workspaceId: 'ws-repo-b', devBranch: 'dev' }, execCtx)
 
-    // Persist the actual native session events before handing off.
+    // Preflight uses a simulated manager turn to exercise the registered tool.
     fs.writeFileSync(
       manifest.nativeEventsPath,
       managerEvents.map(e => JSON.stringify(e)).join('\n') + '\n',
