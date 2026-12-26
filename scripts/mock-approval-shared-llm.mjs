@@ -41,7 +41,10 @@ const server = http.createServer((req, res) => {
     } else if (marker) {
       const lastUser = messages.map((m, i) => [m, i]).filter(([m]) => m.role === 'user').at(-1)?.[1] ?? 0
       let calls = 0; for (let i = lastUser + 1; i < messages.length; i++) if (messages[i].role === 'assistant' && messages[i].tool_calls) calls += messages[i].tool_calls.length
-      if (calls === 0 && mode.startsWith('ptc')) {
+      if (calls === 0 && mode.startsWith('cmd-')) {
+        const commands = { 'cmd-exact': 'printf hive-ok', 'cmd-other': 'printf hive-other', 'cmd-chain': 'printf hive-ok && printf next' }
+        call = { name: 'bash', arguments: { description: 'Print isolated fixture marker', command: commands[mode] } }
+      } else if (calls === 0 && mode.startsWith('ptc')) {
         const name = tools.find(n => n === 'run_code') ?? tools.find(n => /ptc|code/i.test(n)) ?? 'run_code'
         const args = JSON.stringify({ mode, slot })
         const callText = 'await tools.hive_probe_effect(' + args + ')'

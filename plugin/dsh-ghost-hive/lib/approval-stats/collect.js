@@ -30,6 +30,7 @@ export async function collectApprovalStats({
   sort = undefined,
   nowMs = Date.now(),
   added = null,
+  onUsage,
   signal,
   maxPages = DEFAULT_MAX_PAGES,
   maxMessages = DEFAULT_MAX_MESSAGES,
@@ -106,6 +107,7 @@ export async function collectApprovalStats({
 
   const report = aggregateApprovalStats({
     sessions: collected,
+    onUsage,
     window: normalized.window,
     sort: normalized.sort,
     nowMs: normalized.nowMs,

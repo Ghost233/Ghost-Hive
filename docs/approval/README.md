@@ -1,5 +1,7 @@
 # 原生审批与精确白名单复现（#109）
 
+下面保留未启用适配器的原始基线。新开发的[可选精确授权扩展](../../plugin/dsh-ghost-hive/docs/auto-review.md)单独使用 `--rules` 复验，包含会话、工作区、全局以及撤销和原生守卫对照。
+
 **精确白名单命中未通过。** 本次在 DSH 0.4.0-alpha.1 的两个临时 Host 中运行。安装版 Auto Review 的 `lib/index.js` 在 `tools/pre-execute` 路径逐次调用 `classifyRisk`，没有按工具名与完整参数配置允许规则的入口。原生工具注册表的名称过滤不能代替审批。
 
 普通会话和 Hive 执行会话各自运行原生工具与 `run_code` 内部调用。四种入口的结果一致。

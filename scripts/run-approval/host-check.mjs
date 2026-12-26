@@ -50,13 +50,16 @@ try {
   const init = await execChecked(NODE, [CLI, '--profile', PROFILE, '--from-default-profile', 'web', '--dump-config'], { cwd: temp, env })
   const manifestPath = path.join(profileDir, 'package.json'), manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'))
   manifest.dependencies ??= {}
-  const local = { '@local/dsh-ghost-hive': path.join(REPO, 'plugin/dsh-ghost-hive'), '@local/hive-approval-shared-probe': path.join(REPO, 'scripts/run-approval/probe'), '@deepseek-ai/dsh-experimental-auto-review': path.join(RESOURCES, 'node_modules/@deepseek-ai/dsh-experimental-auto-review') }
+  const local = { 'dsh-ghost-hive': path.join(REPO, 'plugin/dsh-ghost-hive'), '@local/hive-approval-shared-probe': path.join(REPO, 'scripts/run-approval/probe'), '@deepseek-ai/dsh-experimental-auto-review': path.join(RESOURCES, 'node_modules/@deepseek-ai/dsh-experimental-auto-review') }
   for (const [name, dir] of Object.entries(local)) { manifest.dependencies[name] = 'file:' + dir; if (!manifest.dsh.profile.bundles.includes(name)) manifest.dsh.profile.bundles.push(name); const link = path.join(profileDir, 'node_modules', name); fs.mkdirSync(path.dirname(link), { recursive: true }); try { fs.rmSync(link, { recursive: true, force: true }) } catch {} fs.symlinkSync(dir, link, 'dir') }
   fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + '\n')
   const probePort = await getFreePort(), webPort = await getFreePort()
   const presetArg = process.argv.indexOf('--default-preset') >= 0 ? process.argv[process.argv.indexOf('--default-preset') + 1] : 'standard'
   const overlay = ['- id: agent-preset-registry', '  config:', '    default: ' + JSON.stringify(presetArg), '- id: agent-default-model', '  config:', '    provider: "hive-approval-mock"', '    model: "mock-approval"', '- id: session-title-llm', '  disabled: true', '- id: session-log-deepseek', '  disabled: true', '- id: workspace-controller', '  config:', '    documentsDirectory: ' + JSON.stringify(docsDir), '- id: hive-approval-shared-probe', '  config:', '    stateDir: ' + JSON.stringify(stateDir), '    workspacePath: ' + JSON.stringify(checkout), '    spaceId: "space-approval-shared-probe"', '- insert:', '    - id: llm-pi-ai-hive-approval-mock', '      name: "@deepseek-ai/dsh-llm-pi-ai/provider"', '      config:', '        provider: "hive-approval-mock"', '        displayName: "Hive Approval Shared Mock"', '        apiKeyEnv: "HIVE_APPROVAL_MOCK_KEY"', '        api: "openai-completions"', '        baseURL: ' + JSON.stringify('http://127.0.0.1:' + mr.port + '/v1'), '        models:', '          - id: "mock-approval"', '            name: "Mock Approval Shared"', '            contextWindow: 65536', '            maxTokens: 2048', '            input: ["text"]', '            reasoningEfforts: false', ''].join('\n')
-  const overlayPath = path.join(temp, 'overlay.yml'); fs.writeFileSync(overlayPath, overlay)
+  const rules = process.argv.includes('--rules')
+  if (rules && outArg < 0) throw new Error('--rules requires a separate --out')
+  const composition = rules ? fs.readFileSync(path.join(REPO, 'plugin/dsh-ghost-hive/docs/auto-review.patch.yml'), 'utf8') : ''
+  const overlayPath = path.join(temp, 'overlay.yml'); fs.writeFileSync(overlayPath, overlay + composition)
   const hostLog = path.join(rawDir, 'host.log'); fs.writeFileSync(hostLog, '')
   host = spawn(NODE, [CLI, '--profile', PROFILE, '--patch', overlayPath, '--host', '127.0.0.1', '--port', String(webPort), '--no-open'], { cwd: temp, env, stdio: ['ignore', 'pipe', 'pipe'] }); children.push(host)
   host.stdout.on('data', c => fs.appendFileSync(hostLog, c)); host.stderr.on('data', c => fs.appendFileSync(hostLog, c))
@@ -87,7 +90,10 @@ try {
     { surface: 'ordinary', mode: 'ptc-deny', slot: 'pd1' },
   ]
   const results = []
-  for (const { surface, mode, slot } of caselist) {
+  if (rules && !modeArg) caselist.push(...caselist.filter(c => c.mode.endsWith('repeat')).map(c => ({ ...c, revoked: true })))
+  for (const { surface, mode, slot, revoked } of caselist) {
+    const hit = rules && !revoked && mode.endsWith('repeat')
+    const grant = hit ? (await call(control, 'POST', '/rule', { mode, slot }))[0] : null
     const marker = '[HIVE-APPROVAL mode=' + mode + ' slot=' + slot + ']'
     const instruction = marker + ' Isolated fixture only. Invoke hive_probe_effect exactly once with mode=' + mode + ' and slot=' + slot + (mode.startsWith('ptc') ? ' using the native PTC run_code tool and await tools.hive_probe_effect.' : ' using the native tool.') + ' Then report completion without further tool calls.'
     const req = surface === 'hive' ? { instruction, timeoutMs: 55_000 } : { instruction, timeoutMs: 55_000, agentPreset: mode.startsWith('ptc') ? 'ptc' : 'standard' }
@@ -96,13 +102,19 @@ try {
     let result; try { result = await call(control, 'POST', surface === 'hive' ? '/dispatch' : '/run', req) } catch (e) { result = { error: String(e.message) } }
     const modelCalls = readMock().slice(mockBefore).map(({ review, mode: callMode, decision, call: issued, toolCount }) => ({ review, mode: callMode, decision, issuedTool: issued?.name ?? null, toolCount }))
     result = { ...result, modelCalls, mainModelCalls: modelCalls.filter(c => !c.review).length, reviewerCalls: modelCalls.filter(c => c.review).length }
-    results.push({ surface, mode, slot, ...result }); console.log(surface, mode, '->', JSON.stringify({ error: result.error, ended: result.ended, effects: result.effects?.length, approvals: result.approvals?.length, reviewerCalls: result.reviewerCalls, status: result.status }))
+    if (grant) await call(control, 'POST', '/rule', { remove: grant.id })
+    results.push({ surface, mode, slot, hit, revoked, ...result }); console.log(surface, mode, '->', JSON.stringify({ error: result.error, ended: result.ended, effects: result.effects?.length, approvals: result.approvals?.length, reviewerCalls: result.reviewerCalls, status: result.status }))
   }
+  const boundaries = rules && !modeArg && !suiteArg
+    ? await (await import('./rule-boundaries.mjs')).checkBoundaries(
+      (route, body) => call(control, 'POST', route, body),
+      () => fs.readFileSync(mockLog, 'utf8').split('\n').filter(l => l && JSON.parse(l).review).length,
+    ) : []
   const errors = results.filter(r => {
     const denied = r.mode.endsWith('-deny')
     const count = r.mode.endsWith('-repeat') ? 2 : 1
     return r.error || !r.ended || r.effects?.length !== (denied ? 0 : count)
-      || r.reviewerCalls !== count || r.approvals?.length !== (denied ? 1 : 0)
+      || r.reviewerCalls !== (r.hit ? 0 : count) || r.approvals?.length !== (denied ? 1 : 0)
       || (denied && r.approvals[0].outcome !== 'rejected')
   })
   const acceptance = {
@@ -124,8 +136,9 @@ try {
       ],
     },
   }
-  const evidence = results.map(({ surface, mode, slot, ended, error, events, effects, approvals, modelCalls, mainModelCalls, reviewerCalls }) => ({
-    surface, mode, slot, ended, error: error ? 'probe failed' : undefined, mainModelCalls, reviewerCalls, modelCalls,
+  if (rules) acceptance.exactWhitelistHit = { configured: true, actualHitObserved: results.some(r => r.hit && r.reviewerCalls === 0 && r.effects?.length === 2), status: !errors.length && results.some(r => r.hit) && results.some(r => r.revoked) ? 'passed' : 'not-passed' }
+  const evidence = results.map(({ surface, mode, slot, hit, revoked, ended, error, events, effects, approvals, modelCalls, mainModelCalls, reviewerCalls }) => ({
+    surface, mode, slot, ...(rules && { hit, revoked }), ended, error: error ? 'probe failed' : undefined, mainModelCalls, reviewerCalls, modelCalls,
     effects: effects?.map(({ mode, slot }) => ({ mode, slot })),
     approvals: approvals?.map(({ toolName, outcome }) => ({ toolName, outcome })),
     events: events?.map(({ seq, type, data }) => ({ seq, type, data: {
@@ -133,7 +146,7 @@ try {
       outcome: data.outcome, error: data.error ? { code: data.error.code } : undefined,
     } })),
   }))
-  const report = { generatedAt: new Date().toISOString(), dshVersion: '0.4.0-alpha.1', defaultPreset: presetArg, host: 'isolated loopback', acceptance, results: evidence }
+  const report = { generatedAt: new Date().toISOString(), dshVersion: '0.4.0-alpha.1', defaultPreset: presetArg, host: 'isolated loopback', acceptance, results: evidence, ...(rules && { boundaries }) }
   fs.mkdirSync(path.dirname(OUT), { recursive: true }); fs.writeFileSync(OUT, JSON.stringify(report, null, 2) + '\n')
   console.log('report ' + OUT)
   if (errors.length) process.exitCode = 2

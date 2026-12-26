@@ -245,7 +245,7 @@ function buildCommands(rows) {
  * Aggregate statistics over already-read native events.
  * @param {{sessions?: Array<{sessionId?: string, events?: object[]}>, window?: string, sort?: string, nowMs?: number, added?: Iterable<string>|Set<string>|((row: object) => boolean)|null}} input
  */
-export function aggregateApprovalStats({ sessions = [], window: windowKey = DEFAULT_APPROVAL_STATS_WINDOW, sort = DEFAULT_APPROVAL_STATS_SORT, nowMs = Date.now(), added = null } = {}) {
+export function aggregateApprovalStats({ onUsage, sessions = [], window: windowKey = DEFAULT_APPROVAL_STATS_WINDOW, sort = DEFAULT_APPROVAL_STATS_SORT, nowMs = Date.now(), added = null } = {}) {
   const normalized = normalizeApprovalStatsOptions({ window: windowKey, sort, nowMs })
   const addedInfo = normalizeAdded(added)
   const windowMs = normalized.windowMs
@@ -275,7 +275,9 @@ export function aggregateApprovalStats({ sessions = [], window: windowKey = DEFA
     const seenNestedUsage = new Set()
 
     const classifyInto = (callId, toolName, rawArgs, time) => {
-      const classification = classifyToolCall(toolName, parseArguments(rawArgs))
+      const args = parseArguments(rawArgs)
+      const classification = classifyToolCall(toolName, args)
+      if (args && inWindow(time) && classification.quickAddEligible && (toolName === 'bash' || toolName === classification.command)) onUsage?.(classification, args, session.sessionId)
       const info = { callId, toolName, time, classification, inWindow: inWindow(time) }
       callInfo.set(callId, info)
       return info

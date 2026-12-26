@@ -67,12 +67,15 @@ export function apply(ctx, config) {
     const current = executionStore.getByIssue(repoKey, caseIssue)
     return { issueNumber: caseIssue, sessionId, ended: end !== null, endSeq: end?.seq ?? null, status: current?.status ?? null, delivery: current?.deliveries?.at(-1) ?? null, effects: read(logFile).slice(effectBase), approvals: read(approvalFile).slice(approvalBase), events: observed }
   }
+  const fixtureSessions = new Set()
+  ctx.tools.guard(exec => exec.name === 'hive_probe_effect' && exec.arguments?.slot === 'guarded' ? 'fixture native guard' : undefined)
   async function ordinary(body) {
     const effectBase = read(logFile).length, approvalBase = read(approvalFile).length
     let ws = ctx.workspaceRegistry.list().find(item => { try { return fs.realpathSync(item.path) === workspacePath } catch { return false } })
     if (!ws) ws = await ctx.workspaceRegistry.create(workspacePath, 'approval shared fixture')
-    const created = await ctx.sessionController.create({ workspaceId: ws.id, ...(body.agentPreset ? { agentPreset: String(body.agentPreset) } : {}) })
-    const sessionId = created.sessionId
+    if (body.reuse && !fixtureSessions.has(body.reuse)) throw new Error('Unknown fixture session')
+    const sessionId = body.reuse ?? (await ctx.sessionController.create({ workspaceId: ws.id, ...(body.agentPreset ? { agentPreset: String(body.agentPreset) } : {}) })).sessionId
+    fixtureSessions.add(sessionId)
     const session = ctx.sessions.get(sessionId)
     if (!session) throw new Error('ordinary session missing')
     ctx.permissionPresets.set(session, 'auto')
@@ -94,6 +97,21 @@ export function apply(ctx, config) {
   const server = http.createServer(async (req, res) => {
     try {
       if (req.headers['x-hive-probe-token'] !== token) { res.writeHead(401); res.end(); return }
+      if (req.method === 'POST' && req.url === '/rule') {
+        const chunks = []; for await (const chunk of req) chunks.push(chunk)
+        const { mode, slot, remove, target, rule } = JSON.parse(Buffer.concat(chunks).toString())
+        const store = ctx.get('hiveRuleSettings').store
+        if (remove) store.remove(remove)
+        else if (target && fixtureSessions.has(target)) {
+          const ws = ctx.workspaceRegistry.list().find(item => item.sessionIds.includes(target))
+          store.add({ ...rule, sessionId: target, workspaceId: ws.id })
+        } else {
+          const ws = await ctx.workspaceRegistry.create(path.join(stateDir), 'isolated rule fixture')
+          const { sessionId } = await ctx.sessionController.create({ workspaceId: ws.id })
+          store.add({ scope: 'global', sessionId, workspaceId: ws.id, tool: 'hive_probe_effect', args: { mode, slot } })
+        }
+        res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify(store.list())); return
+      }
       if (req.method === 'POST' && req.url === '/run') {
         const chunks = []; for await (const chunk of req) chunks.push(chunk)
         const result = await ordinary(JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}'))

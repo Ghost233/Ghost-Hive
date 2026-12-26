@@ -546,6 +546,7 @@ window.__ModuleLoader__.load({
 
     const { ApprovalStatsSection, STATS_DICTS } = (() => {
       const STATS_SCOPED_CSS = [
+        '.hive-rules form,.hive-rules label{display:grid;gap:8px;min-width:0}.hive-rules form{margin-top:12px}.hive-rules select,.hive-rules textarea{font:inherit;color:inherit;background:var(--bg,Canvas);padding:8px;border:1px solid currentColor;border-radius:8px;max-width:100%;min-width:0}.hive-rules code,.hive-stats-detail button{white-space:pre-wrap;overflow-wrap:anywhere}.hive-rules div{overflow-wrap:anywhere}.hive-rules button{justify-self:start}',
         '.hive-stats-surface{display:flex;flex-direction:column;gap:14px;padding:8px 0 24px;color:var(--dsw-alias-label-primary);font-size:13px;line-height:1.55}',
         '.hive-stats-head{display:flex;justify-content:space-between;gap:16px;align-items:flex-start;flex-wrap:wrap}',
         '.hive-stats-head h2{font-size:16px;font-weight:600;margin:0}',
@@ -594,6 +595,26 @@ window.__ModuleLoader__.load({
           refresh: '刷新', refreshing: '正在刷新…', loading: '正在读取原生会话统计…',
           loadFailed: '读取审批统计失败。',
           windowLabel: '时间窗口', sortLabel: '查看方式',
+          rules: 'Auto 精确授权',
+          target: '授权目标',
+          scope: '范围',
+          workspace: '工作区',
+          session: '会话',
+          global: '全局 · 所有工作区',
+          choose: '选择工作区和会话',
+          match: '匹配方式',
+          command: '完整命令',
+          tool: '工具名 · 所有参数',
+          exact: '所选命令或完整参数',
+          onePerLine: '每行一条完整命令，不支持通配符或串联',
+          anyArgs: '所有参数均适用',
+          preview: '预览授权范围',
+          notice: '仅跳过 Auto 模型审查。其他原生检查照常执行。',
+          confirm: '确认添加',
+          remove: '撤销',
+          inactive: '需宿主所有者及已启用的精确授权适配器。',
+          pick: '选择具体调用',
+          none: '没有可安全添加的调用',
           win24: '24 小时', win7: '7 天（默认）', win30: '30 天',
           sortUsage: '常用', sortApprovals: '常审批', sortRecent: '最近使用',
           uses: '使用', asked: '审批请求', allowed: '允许', rejected: '拒绝', ignored: '已忽略',
@@ -611,6 +632,26 @@ window.__ModuleLoader__.load({
         en: {
           section: 'Ghost Hive command & approval stats',
           title: 'Recent command and approval statistics',
+          rules: 'Auto allow rules',
+          target: 'Target',
+          scope: 'Scope',
+          workspace: 'Workspace',
+          session: 'Session',
+          global: 'Global · all workspaces',
+          choose: 'Choose workspace and session',
+          match: 'Match',
+          command: 'Exact commands',
+          tool: 'Tool name · all arguments',
+          exact: 'Selected command or exact arguments',
+          onePerLine: 'One exact command per line. No wildcards or chaining.',
+          anyArgs: 'All arguments permitted',
+          preview: 'Preview scope',
+          notice: 'Skips only Auto model review. Other native checks still apply.',
+          confirm: 'Confirm addition',
+          remove: 'Revoke',
+          inactive: 'Requires the host owner and the optional Auto adapter.',
+          pick: 'Select exact call',
+          none: 'No eligible calls',
           subtitle: 'Read-only summary of visible native session logs, grouped by command and subcommand across windows and views. Statistics never grant permissions or add allow rules.',
           refresh: 'Refresh', refreshing: 'Refreshing…', loading: 'Reading native session statistics…',
           loadFailed: 'Reading approval statistics failed.',
@@ -632,7 +673,63 @@ window.__ModuleLoader__.load({
       }
       const WINDOWS = [['24h', 'win24'], ['7d', 'win7'], ['30d', 'win30']]
       const SORTS = [['usage', 'sortUsage'], ['approvals', 'sortApprovals'], ['recent', 'sortRecent']]
-      function ApprovalStatsSection({ t, load }) {
+      function ApprovalRules({ manage, draft, setDraft, t }) {
+        const [data, setData] = useState(null)
+        const [target, setTarget] = useState('')
+        const [scope, setScope] = useState('workspace')
+        const [pending, setPending] = useState(false)
+        const [error, setError] = useState('')
+        const [preview, setPreview] = useState(null)
+        const selection = data?.targets.find(item => item.sessionId === target)
+        const label = rule => rule.commands?.join('\n') ?? (rule.tool + ' ' + (rule.allArguments ? t('anyArgs') : JSON.stringify(rule.args)))
+        const range = item => [t(item.scope), item.scope !== 'global' && item.workspaceId,
+          item.scope === 'session' && item.sessionId].filter(Boolean).join(' · ')
+        const ruleSummary = item => h('div', null, h('strong', null, range(item)), h('pre', { style: { whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' } }, label(item)))
+        const send = async input => {
+          setPending(true); setError('')
+          try {
+            const result = await manage(input)
+            setData(result); setPreview(null)
+            if (input.action === 'add') {
+              setScope('workspace')
+              setDraft({ mode: 'command', value: '' })
+            }
+          } catch (e) { setError(input.action === 'list' ? t('inactive') : String(e.message)) }
+          finally { setPending(false) }
+        }
+        useEffect(() => { send({ action: 'list' }) }, [])
+        useEffect(() => { setPreview(null); if (draft.source) { setTarget(draft.source); setScope('workspace') } }, [draft])
+        const prepare = event => {
+          event.preventDefault(); setError('')
+          if (!selection) return
+          const rule = draft.mode === 'command' ? { commands: draft.value.split('\n') } : draft.mode === 'tool' ? { tool: draft.value, allArguments: true } : draft.candidate
+          setPreview({ action: 'add', sessionId: target, workspaceId: selection.workspaceId, rule: { ...rule, scope } })
+        }
+        const button = (text, onClick) => h('button', { type: 'button', className: 'hive-stats-btn', disabled: pending, onClick }, text)
+        return h('section', { className: 'hive-stats-panel hive-rules' },
+          h('strong', null, t('rules')), error && h('p', { role: 'alert' }, error),
+          !data ? button(t('refresh'), () => send({ action: 'list' })) : h('form', { onSubmit: prepare, onChange: () => setPreview(null) },
+            h('label', null, t('target'), h('select', { required: true, value: selection ? target : '', onChange: e => setTarget(e.target.value) },
+              h('option', { value: '' }, t('choose')), ...data.targets.map(item => h('option', { key: item.sessionId, value: item.sessionId }, item.title + ' · ' + item.sessionId)))),
+            h('label', null, t('scope'), h('select', { value: scope, onChange: e => setScope(e.target.value) }, ...['workspace','session','global'].map(s => h('option', { key: s, value: s }, t(s))))),
+            h('label', null, t('match'), h('select', { value: draft.mode, onChange: e => setDraft({ mode: e.target.value, value: '' }) },
+              ...['command','tool', ...(draft.candidate ? ['exact'] : [])].map(mode => h('option', { key: mode, value: mode }, t(mode))))),
+            draft.candidate ? h('code', null, label(draft.candidate)) : h('label', null, draft.mode === 'command' ? t('onePerLine') : t('anyArgs'),
+              h('textarea', { required: true, rows: 2, autoComplete: 'off', spellCheck: false, value: draft.value, onChange: e => setDraft({ ...draft, value: e.target.value }) })),
+            h('button', { type: 'submit', disabled: pending, className: 'hive-stats-btn' }, t('preview')),
+            preview && h('div', { role: 'status' },
+              ruleSummary({ ...preview, ...preview.rule }), h('p', null, t('notice')),
+              button(t('confirm'), () => send(preview))),
+            ...data.rules.map(r => h('div', { key: r.id }, ruleSummary(r), button(t('remove'), () => send({ action: 'remove', id: r.id }))))))
+      }
+      function ApprovalStatsSection({ t, load, manage }) {
+        const [draft, setDraft] = useState({ mode: 'command', value: '' })
+        const [options, setOptions] = useState(null)
+        const editor = useRef(null)
+        const choose = async row => {
+          try { setOptions({ row, values: await manage({ action: 'choices', key: row.key, kind: row.kind, window: windowKey }) }) }
+          catch { setOptions({ row, error: true }) }
+        }
         const [windowKey, setWindowKey] = useState('7d')
         const [sort, setSort] = useState('usage')
         const [state, setState] = useState({ phase: 'idle', report: null, error: null })
@@ -656,6 +753,7 @@ window.__ModuleLoader__.load({
         const toggle = key => setOpenKeys(previous => ({ ...previous, [key]: !previous[key] }))
         return h('div', { className: 'hive-stats-surface' },
           h('style', null, STATS_SCOPED_CSS),
+          h('div', { ref: editor }, h(ApprovalRules, { manage, draft, setDraft, t })),
           h('header', { className: 'hive-stats-head' },
             h('div', null, h('h2', null, t('title')), h('p', { className: 'hive-stats-sub' }, t('subtitle'))),
             h('button', { type: 'button', className: 'hive-stats-btn hive-stats-btn-primary', onClick: () => fetchReport(), disabled: busy }, busy ? t('refreshing') : t('refresh'))),
@@ -697,6 +795,8 @@ window.__ModuleLoader__.load({
                       h('span', { role: 'cell', className: 'hive-stats-time' }, row.lastUsedAt ? new Date(row.lastUsedAt).toLocaleString() : t('unknown')),
                       h('span', { role: 'cell' }, row.quickAdd.eligible ? t('quickAddOk') : t('quickAddNo') + ' (' + row.quickAdd.reason + ')')),
                     isOpen ? h('div', { id: variantId, className: 'hive-stats-detail', role: 'group', 'aria-label': t('variantsLabel') },
+                      row.quickAdd.eligible && h('button', { className: 'hive-stats-btn', type: 'button', onClick: () => choose(row) }, t('pick')),
+                      options?.row === row && h('div', { role: 'status' }, options.error ? t('inactive') : options.values.length === 0 ? t('none') : options.values.map(({ candidate, source }, i) => h('button', { key: i, className: 'hive-stats-btn', type: 'button', onClick: () => { setDraft({ mode: 'exact', candidate, source }); editor.current?.scrollIntoView({ block: 'nearest' }) } }, candidate.commands?.[0] ?? (candidate.tool + ' ' + JSON.stringify(candidate.args))))),
                       h('p', { className: 'hive-stats-detail-head' }, t('variantsLabel')),
                       row.variants.length === 0 ? h('p', { className: 'hive-stats-empty' }, t('noVariants')) :
                         h('ul', { className: 'hive-stats-variants' }, ...row.variants.map((variant, index) => {
@@ -5823,7 +5923,13 @@ window.__ModuleLoader__.load({
           const t = tStats
           ctx.effect(() => ctx.slots.inject('settings.section', () => ctx.slots.register({
             name: 'settings.section', id: 'ghost-hive-approval-stats', order: 61, label: () => t('section'), locale: STATS_NS,
-            inject: () => ({ t: tStats, load: (window, sort) => callRemote('approvalStats', { options: { window, sort } }) }),
+            inject: () => ({ t: tStats, load: (window, sort) => callRemote('approvalStats', { options: { window, sort } }),
+              manage: async input => {
+                const result = await ctx.connection.rpc.call('/api', 'hiveRuleSettings/manage', { args: { input } })
+                if (!result?.ok) throw new Error(result?.error?.message ?? t('inactive'))
+                return result.value
+              },
+            }),
           }, ApprovalStatsSection)), 'ghost-hive: approval stats settings section')
         }
       },
