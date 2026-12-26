@@ -66,6 +66,18 @@ function persistRealWorkRecord(workStore, idx, issueKey, node, action, receiptId
   })
 }
 
+function waitEvents(issueKey, seq, condition, registeredAt, resolvedAt) {
+  const sessionId = 'exec-session-2'
+  const callId = 'wait-' + seq
+  const args = resolvedAt ? { condition, issueKey, resolveRegisteredAt: registeredAt } : { condition }
+  const time = Date.parse(resolvedAt ?? registeredAt)
+  const text = resolvedAt ? `已解除等待（${issueKey}）：${condition}` : `已在当前受管执行会话登记真实等待（${issueKey}）：${condition}，登记时间 ${registeredAt}`
+  return [
+    { seq, sessionId, time, type: 'tool/call', data: { turn: 1, callId, name: 'hive_register_wait', arguments: JSON.stringify(args) } },
+    { seq: seq + 1, sessionId, time: time + 1, type: 'tool/result', data: { turn: 1, message: { role: 'tool', source: { kind: 'tool', callId }, content: [{ type: 'text', text }] } } },
+  ]
+}
+
 // Write a complete positive bundle strictly through real Ghost-Hive store APIs.
 function writeRealPositiveRunDir(dir) {
   const stateDir = path.join(dir, 'state')
@@ -282,6 +294,10 @@ function writeRealPositiveRunDir(dir) {
     { seq: 2, sessionId: 'mgr-1', type: 'turn/start', data: { turn: 1 } },
     { seq: 3, sessionId: 'mgr-1', type: 'user/message', data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '接管 fixture-org/coord#100 并开工' }] } },
     { seq: 4, sessionId: 'mgr-1', type: 'hive/handoff-recall', data: { issueKey: refA1.key, recallId: 'hive-recall-1' } },
+    { seq: 0, sessionId: 'exec-session-2', type: 'permission/preset', data: { preset: 'workspace-write' } },
+    { seq: 1, sessionId: 'exec-session-2', type: 'approval/policy', data: { policy: 'ask' } },
+    ...waitEvents(refB3.key, 10, 'CI check completion', '2026-12-26T06:02:00.000Z'),
+    ...waitEvents(refB3.key, 20, 'CI check completion', '2026-12-26T06:02:00.000Z', '2026-12-26T06:04:00.000Z'),
   ].map(o => JSON.stringify(o)).join('\n') + '\n')
 
   fs.writeFileSync(path.join(dir, 'gh-audit.jsonl'), [
@@ -701,6 +717,42 @@ test('counterexample 5: unresolved CI failure or missing audit/store backing fai
     assert.equal(report.checks.ciFailureAndRecovery, false)
     assert.ok(report.failures.some(f => f.code === 'CI_FAILURE_UNRESOLVED'))
   })
+})
+
+test('wait evidence needs matching native receipts and retains earlier cycles', async () => {
+  const { buildObservedEvidence } = await import('../../scripts/h217-live/evidence.mjs')
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'h217-waits-'))
+  try {
+    writeRealPositiveRunDir(dir)
+    const bundle = loadEvidenceBundleFromDir(dir)
+    const { nativeEvents, persisted } = bundle
+    const check = () => verifyH217Evidence(bundle).checks.waitCycle
+    assert.equal(check(), true)
+    const resolve = nativeEvents.at(-2)
+    const original = resolve.data.arguments
+    resolve.data.arguments = original.replace('06:02', '06:03')
+    assert.equal(check(), false)
+    resolve.data.arguments = original
+    nativeEvents.at(-1).data.message.isError = true
+    assert.equal(check(), false)
+    delete nativeEvents.at(-1).data.message.isError
+    nativeEvents.at(-1).data.message.toolCallId = 'unrelated'
+    assert.equal(check(), false)
+    delete nativeEvents.at(-1).data.message.toolCallId
+    const seq = resolve.seq
+    delete resolve.seq
+    assert.equal(check(), false)
+    resolve.seq = seq
+    const exec = persisted.executions.executions.find(e => e.number === 3)
+    const wait = exec.registeredWait
+    Object.assign(wait, { active: true, condition: 'new wait', registeredAt: '2026-12-26T06:05:00.000Z', resolvedAt: null })
+    nativeEvents.push(...waitEvents(exec.issueKey, 30, wait.condition, wait.registeredAt))
+    assert.equal(check(), false, 'an older release cannot satisfy a newer wait')
+    for (const row of persisted.intakes.intakes) if (row.repo !== 'coord') row.parentKey = bundle.mainIssue
+    const { scenarios } = await buildObservedEvidence(bundle)
+    assert.deepEqual(scenarios.waits.map(w => [w.active, w.registerSeq, w.resolveSeq]), [[false, 10, 20], [true, 30, undefined]])
+    assert.equal(verifyH217Evidence({ ...bundle, scenarios }).checks.waitCycle, false)
+  } finally { fs.rmSync(dir, { recursive: true, force: true }) }
 })
 
 test('counterexample 6: registeredWait active=true, missing, or time-inverted fails AC2', () => {

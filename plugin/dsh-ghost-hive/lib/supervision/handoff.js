@@ -470,6 +470,12 @@ export function registerExecutionWait({ executionStore, sessionId, condition, cw
         throw new Error('等待登记已变化，请核实当前工单、登记时间与等待条件。')
       }
       wait = { ...current, active: false, resolvedAt: at }
+    } else if (current?.active === true && current.sessionId === sessionId) {
+      if (current.issueKey !== next.issueKey) throw new Error('等待工单与当前工作树不符。')
+      if (current.condition !== text) {
+        throw new Error(`仍有未解除等待。核实原条件满足后，先用 hive_register_wait 解除，再登记新条件。原参数 ${JSON.stringify({ issueKey: next.issueKey, condition: current.condition, resolveRegisteredAt: current.registeredAt })}`)
+      }
+      wait = current
     } else {
       const registeredAt = current?.registeredAt >= at ? new Date(Date.parse(current.registeredAt) + 1).toISOString() : at
       wait = { active: true, kind: 'external', condition: text, sessionId, issueKey: next.issueKey, registeredAt, resolvedAt: null }

@@ -1,34 +1,11 @@
 // Offline, read-only projection. Never promote an unobserved step to success.
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { inspectExecutions, loadEvidenceBundleFromDir, verifyH217Evidence, withoutExecutionDeliveries } from '../h217-verify-evidence.mjs'
+import { nativeResults, nativeWaitCycles, inspectExecutions, loadEvidenceBundleFromDir, verifyH217Evidence, withoutExecutionDeliveries } from '../h217-verify-evidence.mjs'
 import { readReviewTestRuns } from '../../plugin/dsh-ghost-hive/lib/review.js'
 import { evaluateJointCoverage } from '../../plugin/dsh-ghost-hive/lib/joint/evaluate.js'
 import { deriveActionReceipt } from '../../plugin/dsh-ghost-hive/lib/work-record/index.js'
 import { repositoryKey } from '../../plugin/dsh-ghost-hive/lib/multi-repo.js'
-import { parseIssueReference } from '../../plugin/dsh-ghost-hive/lib/github-issue.js'
-
-function nativeResults(events, sessionId, name, mainIssue) {
-  const calls = new Map()
-  const results = []
-  for (const event of events) {
-    if (event.sessionId !== sessionId || !Number.isSafeInteger(event.time)) continue
-    const data = event.data
-    if (event.type === 'tool/call' && data.name === name && data.callId) {
-      try {
-        const args = JSON.parse(data.arguments)
-        if (parseIssueReference(args.main).key === mainIssue) calls.set(data.callId, event)
-      } catch { /* malformed calls cannot prove delivery */ }
-    }
-    if (event.type !== 'tool/result' || data.message?.source?.kind !== 'tool') continue
-    const call = calls.get(data.message.source.callId)
-    if (!call || call.seq >= event.seq || call.time > event.time || call.data.turn !== data.turn) continue
-    calls.delete(data.message.source.callId)
-    const text = data.message.content?.[0]?.text
-    if (typeof text === 'string') results.push({ call, event, lines: text.split('\n') })
-  }
-  return results
-}
 
 function observedDeliveryReport({ persisted, events, spaceId, mainIssue, ghStore, children }) {
   const deliveries = [], ownerDelivery = []
@@ -128,7 +105,9 @@ export async function buildObservedEvidence({ persisted, nativeEvents, spaceId, 
     }
     if (execution?.registeredWait) {
       const { active, registeredAt, resolvedAt } = execution.registeredWait
-      scenarios.waits.push({ issueKey, active, registeredAt, resolvedAt })
+      const cycles = nativeWaitCycles(events, execution)
+      for (const { condition, ...cycle } of cycles) scenarios.waits.push(cycle)
+      if (!cycles.some(cycle => cycle.registeredAt === registeredAt)) scenarios.waits.push({ issueKey, active, registeredAt, resolvedAt })
     }
     tickets.push({ issueKey, candidateCommit, executionId: execution?.id, tests, pr: pr?.pr ?? null, prStatus: pr?.status,
       reviews: rounds.map(({ round, candidateCommit, executorSessionId, reviewerSessionId, reviewedAt, verdict }) =>

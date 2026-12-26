@@ -97,6 +97,9 @@ test('只解除当前任务本次登记的等待，过期回执不得覆盖下�
   const condition = '等待外部 CI 结果'
   const result = await h.tool.execute({ condition }, exec)
   const resolve = { condition, resolveRegisteredAt: result.wait.registeredAt, issueKey: result.issueKey }
+  await assert.rejects(h.tool.execute({ condition: '等待上游发布' }, exec), /resolveRegisteredAt/)
+  assert.deepEqual((await h.tool.execute({ condition }, exec)).wait, result.wait)
+  assert.deepEqual(openExecutionStore(h.file).getByIssue(REPO, 7).registeredWait, result.wait)
   const before = fs.readFileSync(h.file)
   await assert.rejects(h.tool.execute({ ...resolve, issueKey: REPO + '#8' }, exec), /等待/)
   await assert.rejects(h.tool.execute({ ...resolve, resolveRegisteredAt: '' }, exec), /等待/)

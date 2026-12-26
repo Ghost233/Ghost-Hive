@@ -10,6 +10,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { analyzeUserInstruction, parseIssueReference } from '../plugin/dsh-ghost-hive/lib/github-issue.js'
+import { redactSensitiveText } from '../plugin/dsh-ghost-hive/lib/redact.js'
 import { withoutConsultDeliveries, withoutQueuedDeliveries } from '../plugin/dsh-ghost-hive/lib/consult.js'
 import { buildFixInstruction, reviewBriefingDeliveryId } from '../plugin/dsh-ghost-hive/lib/review.js'
 import { reviewAutoFixDeliveryId } from '../plugin/dsh-ghost-hive/lib/review/auto-fix.js'
@@ -108,6 +109,62 @@ function hasLineageOverlap(lineageA, lineageB) {
   if (!Array.isArray(lineageA) || !Array.isArray(lineageB)) return false
   const setA = new Set(lineageA.filter(Boolean))
   return lineageB.some(id => setA.has(id))
+}
+
+export function nativeResults(events, sessionId, name, mainIssue) {
+  const calls = new Map()
+  const results = []
+  for (const event of events) {
+    if (event?.sessionId !== sessionId || !Number.isSafeInteger(event.time) || !Number.isSafeInteger(event.seq) || event.seq < 0
+      || !Number.isSafeInteger(event.data?.turn) || event.data.turn < 0) continue
+    const data = event.data
+    if (event.type === 'tool/call' && data.name === name && data.callId) {
+      try {
+        const args = JSON.parse(data.arguments)
+        if (name === 'hive_register_wait' || (isNonEmptyString(mainIssue) && parseIssueReference(args.main).key === mainIssue)) calls.set(data.callId, { event, args })
+      } catch { /* malformed calls cannot prove delivery */ }
+    }
+    if (event.type !== 'tool/result' || data.message?.source?.kind !== 'tool') continue
+    const { event: call, args } = calls.get(data.message.source.callId) ?? {}
+    calls.delete(data.message.source.callId)
+    if (!call || data.message.isError === true || call.seq >= event.seq || call.time > event.time || call.data.turn !== data.turn
+      || (data.message.toolCallId !== undefined && data.message.toolCallId !== call.data.callId)) continue
+    const text = data.message.content?.[0]?.text
+    if (typeof text === 'string') results.push({ call, args, event, text, lines: text.split('\n') })
+  }
+  return results
+}
+
+// One executor can serve multiple tickets. Pair the exact rendered issue and
+// registration time before counting an earlier cycle hidden by the latest marker.
+export function nativeWaitCycles(events, execution) {
+  const waits = []
+  const issueKey = execution.issueKey
+  const current = execution.registeredWait
+  for (const sessionId of executionLineageSet(execution)) {
+    for (const { call, event, args, text } of nativeResults(events, sessionId, 'hive_register_wait')) {
+      if (typeof args?.condition !== 'string' || !args.condition.trim()) continue
+      const condition = redactSensitiveText(args.condition.trim()).trim().slice(0, 500)
+      if (!condition || (args.issueKey !== undefined && args.issueKey !== issueKey)) continue
+      if (args.resolveRegisteredAt === undefined) {
+        const prefix = `已在当前受管执行会话登记真实等待（${issueKey}）：${condition}，登记时间 `
+        if (!text.startsWith(prefix)) continue
+        const registeredAt = text.slice(prefix.length)
+        const at = parseIsoMs(registeredAt)
+        if (at === null || at < call.time || at > event.time) continue
+        waits.push({ issueKey, sessionId, condition, registeredAt, registerSeq: call.seq, active: true, resolvedAt: null })
+      } else {
+        const wait = waits.at(-1)
+        if (!wait?.active || wait.sessionId !== sessionId || wait.condition !== condition || args.issueKey !== issueKey
+          || args.resolveRegisteredAt !== wait.registeredAt || call.seq <= wait.registerSeq || call.time < Date.parse(wait.registeredAt)
+          || text !== `已解除等待（${issueKey}）：${condition}`) continue
+        const at = current?.registeredAt === wait.registeredAt ? parseIsoMs(current.resolvedAt) : event.time
+        if (at === null || at < call.time || at > event.time) continue
+        Object.assign(wait, { active: false, resolvedAt: new Date(at).toISOString(), resolveSeq: call.seq })
+      }
+    }
+  }
+  return waits.sort((a, b) => Date.parse(a.registeredAt) - Date.parse(b.registeredAt))
 }
 
 function executionLineageSet(execRow) {
@@ -739,6 +796,14 @@ export function verifyH217Evidence(bundle = {}) {
         waitOk = false
         addFailure(failures, 'WAIT_EVIDENCE_UNBACKED', `Wait for ${w.issueKey ?? 'unknown'} lacks backing executions[].registeredWait record.`)
         continue
+      }
+      const cycles = nativeWaitCycles(nativeEvents ?? [], execRow)
+      const last = cycles.at(-1)
+      if (!last || last.sessionId !== rw.sessionId || last.condition !== rw.condition || last.registeredAt !== rw.registeredAt
+        || last.resolvedAt !== rw.resolvedAt || cycles.some(c => c.active)
+        || !cycles.some(c => c.registeredAt === w.registeredAt && c.resolvedAt === w.resolvedAt && !c.active)) {
+        waitOk = false
+        addFailure(failures, 'WAIT_EVIDENCE_UNBACKED', `Missing matching native wait and resolution receipts for ${w.issueKey}.`)
       }
       const regMs = parseIsoMs(rw.registeredAt)
       const relMs = parseIsoMs(rw.resolvedAt)
