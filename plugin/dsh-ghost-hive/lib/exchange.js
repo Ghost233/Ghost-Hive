@@ -856,18 +856,18 @@ export function createExchangeService({ ctx, store, stateDir, executionStore, in
     if (envelopes.length > 0) schedule(() => handleTargetAssistant(session.id, event, envelopes))
   })
 
-  function recordScopeDelivery(exchange) {
-    if (!exchange.scopeAdjustment || exchange.targetKind !== 'owner' || !requestDeliveredToTarget(exchange)) return false
+  async function recordScopeDelivery(exchange) {
+    if (!exchange.scopeAdjustment || exchange.targetKind !== 'owner' || !(await verifyRequestDeliveredToTarget(exchange))) return false
     const { rootRef, adjustmentId } = exchange.scopeAdjustment
     const root = intakeStore.getTakeover(rootRef)
     if (root?.spaceId !== exchange.spaceId) return false
     const adjustment = root.adjustments?.find(item => item.id === adjustmentId)
     if (!adjustment) return false
-    if (adjustment.notification.deliveries?.some(item => item.exchangeId === exchange.exchangeId)) return true
     const repo = allSpaceRepos(spaceById(exchange.spaceId)).find(item => repositoryKey(item) === exchange.targetRepoKey)
     if (!repo?.owner || repo.owner.sessionId !== exchange.targetSessionId || repo.owner.id !== exchange.targetOwnerId) return false
     const workspace = ctx.workspaceRegistry.get(repo.workspaceId)
     if (!matchesBinding(ctx.workspaceRegistry, workspace, repo) || !workspace.sessionIds?.includes(exchange.targetSessionId)) return false
+    if (adjustment.notification.deliveries?.some(item => item.exchangeId === exchange.exchangeId)) return true
     intakeStore.recordScopeNotificationDelivery({
       rootRef, adjustmentId,
       delivery: { repoKey: exchange.targetRepoKey, ownerId: exchange.targetOwnerId, sessionId: exchange.targetSessionId, exchangeId: exchange.exchangeId, requestId: exchange.requestId },
@@ -914,7 +914,7 @@ export function createExchangeService({ ctx, store, stateDir, executionStore, in
       const message = `[HIVE-SCOPE-NOTICE ${adjustmentId}] 主单 ${ticketText} 在途范围调整（${adjustment.action}）：影响工单 ${targetKeys.join(', ')}。${reasonText}`.slice(0, MAX_MESSAGE_CHARS)
       if (prior) {
         const priorEx = ledger.exchanges[prior.exchangeId]
-        if (priorEx && priorEx.delivered === true && priorEx.targetSessionId === repo.owner.sessionId && priorEx.targetKind === 'owner' && requestDeliveredToTarget(priorEx)) {
+        if (priorEx && priorEx.delivered === true && priorEx.targetSessionId === repo.owner.sessionId && priorEx.targetKind === 'owner' && await recordScopeDelivery(priorEx)) {
           verified.push({ repoKey, exchangeId: priorEx.exchangeId, requestId: priorEx.requestId, sessionId: priorEx.targetSessionId, ownerId: priorEx.targetOwnerId, reused: true })
           continue
         }
@@ -937,7 +937,7 @@ export function createExchangeService({ ctx, store, stateDir, executionStore, in
         continue
       }
       const ex = ledger.exchanges[exchangeId]
-      if (ex && recordScopeDelivery(ex)) {
+      if (ex && await recordScopeDelivery(ex)) {
         verified.push({ repoKey, exchangeId: ex.exchangeId, requestId: ex.requestId, sessionId: ex.targetSessionId, ownerId: ex.targetOwnerId, reused: res.duplicate === true })
       } else {
         pending.push({ repoKey, reason: ex?.delivered ? 'native-event-pending' : ex?.status ?? 'delivery-unverified' })

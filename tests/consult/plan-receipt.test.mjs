@@ -62,11 +62,11 @@ function setup() {
     events.get(sessionId).push(event)
     for (const listener of ctx._listeners) listener({ id: sessionId }, event)
   }
+  store.setManagerSession({ spaceId: space.id, sessionId: 'session-main' })
   const stateDir = path.join(root, 'consult-state')
   const service = createConsultService({
     ctx, store, stateDir,
     assertCoordinator: (spaceId, sessionId) => spaceId === space.id && sessionId === 'session-main',
-    memoryServiceProvider: () => null,
   })
   return { root, store, spaceId: space.id, stateDir, ctx, calls, agents, emit, service }
 }
