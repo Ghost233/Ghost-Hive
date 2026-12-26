@@ -131,6 +131,9 @@ try {
   check('restart-new-issue', secondDelivered && JSON.parse(injected[1].message.content[0].text.slice('[HIVE-DISCOVERY] '.length)).number === 4, { summary: 'after restart a genuinely new issue arrives via background loop' })
 
   await restarted.configure({ spaceId: 'space-alpha', repoKey: ALPHA, enabled: false, agent: agent('session-main-alpha') })
+  // Let any gh child already spawned before disable finish writing its log entry;
+  // only requests started after disable are forbidden.
+  await sleep(80)
   const callsDisabled = ghCalls().length
   await sleep(170)
   check('disabled-stops-loop', ghCalls().length === callsDisabled && injected.length === 2, { summary: 'explicit disable stops further background polling and notifications', calls: callsDisabled })

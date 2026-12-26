@@ -64,10 +64,10 @@ test('#105 rules mode: takes only matching open issues of bound repo once, with 
   t.after(() => cleanup(stateDir))
   const issues = {
     [ALPHA]: [
-      ghIssue(10, { author: 'alice', labels: [{ name: 'Bug' }], title: '规则一命中' }),
+      ghIssue(10, { author: 'alice', labels: ['chore'], title: '规则一命中' }),
       ghIssue(11, { author: 'alice', labels: ['bug', 'blocked'], title: '排除标签命中' }),
       ghIssue(12, { author: 'dave', labels: ['bug'], title: '创建者不符' }),
-      ghIssue(13, { author: 'carol', labels: ['infra'] }),
+      ghIssue(13, { author: 'carol', labels: ['chore'] }),
       ghIssue(14, { author: 'alice', labels: ['bug'], state: 'CLOSED', title: '关闭单' }),
       ghIssue(15, { author: 'alice', labels: ['enhancement'] }),
     ],
@@ -76,11 +76,16 @@ test('#105 rules mode: takes only matching open issues of bound repo once, with 
   // Cross-repo leak in adapter response is also filtered locally.
   const f = fixture({ stateDir, issuesByRepo: { [ALPHA]: () => [...issues[ALPHA], ghIssue(30, { author: 'alice', labels: ['bug'], extra: { repoKey: BETA } })], [BETA]: issues[BETA] } })
   await f.service.configure({ spaceId: 'space-alpha', repoKey: ALPHA, mode: 'rules', rules: rulesScope, agent: mainAgent() })
+  const baseline = await f.service.tick()
+  assert.equal(baseline.checked, 1)
+  assert.equal(baseline.taken, 0, '#152: pre-existing stock is baseline only, never backfilled')
+  // Add matching labels to pre-existing #10 (Bug, case-insensitive) and #13 (infra).
+  issues[ALPHA].find(i => i.number === 10).labels = [{ name: 'Bug' }]
+  issues[ALPHA].find(i => i.number === 13).labels = ['infra']
   const r1 = await f.service.tick()
-  assert.equal(r1.checked, 1)
-  assert.equal(r1.taken, 2)
+  assert.equal(r1.taken, 2, JSON.stringify(r1.results))
   assert.equal(r1.delivered, 0)
-  assert.deepEqual(f.record.listed.map(x => x.repoKey), [ALPHA])
+  assert.deepEqual(f.record.listed.map(x => x.repoKey), [ALPHA, ALPHA])
 
   const records = f.intakeStore.listTakeovers().filter(r => r.origin?.kind === 'discovery')
   assert.deepEqual(records.map(r => r.number).sort((a, b) => a - b), [10, 13])
@@ -108,8 +113,8 @@ test('#105 duplicate hits in one listing, pre-existing manual takeover and later
   const stateDir = tempDir()
   t.after(() => cleanup(stateDir))
   let list = [
-    ghIssue(41, { author: 'alice', labels: ['bug'] }),
-    ghIssue(41, { author: 'alice', labels: ['bug'] }), // duplicate hit in same scan
+    ghIssue(41, { author: 'alice', labels: ['chore'] }),
+    ghIssue(41, { author: 'alice', labels: ['chore'] }),
   ]
   const f = fixture({ stateDir, issuesByRepo: { [ALPHA]: () => list } })
   // Pre-existing manual takeover on #40 must keep its origin and session.
@@ -122,6 +127,12 @@ test('#105 duplicate hits in one listing, pre-existing manual takeover and later
   })
   list = [...list, ghIssue(40, { author: 'alice', labels: ['bug'] })]
   await f.service.configure({ spaceId: 'space-alpha', repoKey: ALPHA, mode: 'rules', rules: rulesScope, agent: mainAgent() })
+  assert.equal((await f.service.tick()).taken, 0, 'baseline tick does not backfill #41')
+  list = [
+    ghIssue(41, { author: 'alice', labels: ['chore', 'bug'] }),
+    ghIssue(41, { author: 'alice', labels: ['chore', 'bug'] }), // duplicate hit in same scan
+    ghIssue(40, { author: 'alice', labels: ['bug'] }),
+  ]
   const first = await f.service.tick()
   assert.equal(first.taken, 1)
   assert.equal(f.intakeStore.listTakeovers().filter(r => r.number >= 10).length, 2)
@@ -143,7 +154,7 @@ test('#105 all mode is distinct from rules: specified scope filters and origin d
   const stateDir = tempDir()
   t.after(() => cleanup(stateDir))
   const issues = [
-    ghIssue(50, { author: 'anyone', labels: ['hive-m2'], title: '范围内工单A' }),
+    ghIssue(50, { author: 'anyone', labels: ['other'], title: '范围内工单A' }),
     ghIssue(51, { author: 'bob', labels: ['hive-m2', 'draft'], title: '排除draft' }),
     ghIssue(52, { author: 'alice', labels: ['bug'], title: '范围外标签' }),
     ghIssue(53, { author: 'anyone', labels: ['hive-m2'], state: 'CLOSED' }),
@@ -151,12 +162,18 @@ test('#105 all mode is distinct from rules: specified scope filters and origin d
   const f = fixture({ stateDir, issuesByRepo: { [ALPHA]: issues } })
   // Rules mode configured earlier must not match issue 50 (creator alice + label bug not matched); switch to all mode on scope label.
   await f.service.configure({ spaceId: 'space-alpha', repoKey: ALPHA, mode: 'rules', rules: [{ id: 'r1', creator: 'alice', includeLabels: ['bug'] }], agent: mainAgent() })
+  assert.equal((await f.service.tick()).taken, 0, '#52 is baseline stock under rules mode')
+  issues.find(i => i.number === 52).labels = ['chore']
+  await f.service.tick()
+  issues.find(i => i.number === 52).labels = ['bug']
   const ruleRun = await f.service.tick()
-  assert.equal(ruleRun.taken, 1) // #52 only (rules: creator alice + bug)
+  assert.equal(ruleRun.taken, 1) // #52 label trigger under rules (creator alice + bug)
 
   await f.service.configure({ spaceId: 'space-alpha', repoKey: ALPHA, mode: 'all', scope: { includeLabels: ['hive-m2'], excludeLabels: ['draft'] }, agent: mainAgent() })
+  assert.equal((await f.service.tick()).taken, 0, 'all mode baseline does not backfill #50')
+  issues.find(i => i.number === 50).labels = ['other', 'hive-m2']
   const allRun = await f.service.tick()
-  assert.equal(allRun.taken, 1) // #50 (pre-existing open issue in scope; #51 draft excluded, #53 closed skipped)
+  assert.equal(allRun.taken, 1) // #50 label trigger in scope; #51 draft excluded, #53 closed skipped
   const records = f.intakeStore.listTakeovers().filter(r => r.origin?.kind === 'discovery')
   assert.deepEqual(records.map(r => r.number).sort((a, b) => a - b), [50, 52])
   assert.deepEqual(records.find(r => r.number === 50).origin, { kind: 'discovery', mode: 'all', ruleId: null, matchedBy: 'scope-all' })
@@ -331,7 +348,7 @@ test('#105 takeOver write failure never counts as taken and can retry cleanly on
   }
   const s = createDiscoveryService({
     stateDir, store: world.store, intakeStore, workspaceRegistry: world.registry,
-    adapter: { listIssues: async () => [ghIssue(81, { author: 'alice', labels: ['bug'] })] },
+    adapter: { listIssues: async () => [ghIssue(81, { author: 'alice', labels: ['bug'], createdAt: nowIso(T0 + 90_000) })] },
     now: () => T0 + 60_000,
   })
   await s.configure({ spaceId: 'space-alpha', repoKey: ALPHA, mode: 'rules', rules: [{ creator: 'alice', includeLabels: ['bug'] }], agent: mainAgent() })

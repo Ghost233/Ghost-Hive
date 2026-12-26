@@ -238,16 +238,26 @@ test('#105 real plugin rules mode: creator/include/exclude/closed/out-of-scope/d
   p.writeScenario({
     'acme-org/service-alpha': [
       restIssue(1, { author: 'alice', labels: ['bug'] }), // already taken by baseline: never re-taken by discovery
-      restIssue(10, { author: 'alice', labels: ['bug'] }), // pre-existing before window, matches r1
+      restIssue(10, { author: 'alice', labels: ['chore'] }), // pre-existing before window: baseline stock
       restIssue(11, { author: 'alice', labels: ['bug', 'blocked'] }), // exclude label
       restIssue(12, { author: 'bob', labels: ['bug'] }), // wrong creator
       restIssue(13, { author: 'alice', labels: ['chore'] }), // wrong label
       restIssue(14, { author: 'alice', labels: ['bug'], state: 'CLOSED' }), // closed
-      restIssue(16, { author: 'alice', labels: ['infra'] }), // matches r2
-      restIssue(17, { author: 'alice', labels: ['bug', 'infra'] }), // duplicate match on r1 + r2 -> once
+      restIssue(16, { author: 'alice', labels: ['chore'] }), // matches r2 after label addition
+      restIssue(17, { author: 'alice', labels: ['chore'] }), // matches r1 + r2 after label addition -> once
     ],
     'acme-org/service-beta': [restIssue(30, { author: 'alice', labels: ['bug'] })], // unconfigured repo: never touched
   })
+  const baseTick = await p.host.discovery.tick()
+  assert.equal(baseTick.taken, 0, '#152 first tick never backfills pre-existing matches')
+  {
+    const scen = JSON.parse(fs.readFileSync(process.env.FAKE_GH_SCENARIO, 'utf8'))
+    const list = scen['acme-org/service-alpha']
+    list.find(item => item.number === 10).labels = [{ name: 'chore' }, { name: 'bug' }]
+    list.find(item => item.number === 16).labels = [{ name: 'chore' }, { name: 'infra' }]
+    list.find(item => item.number === 17).labels = [{ name: 'chore' }, { name: 'bug' }, { name: 'infra' }]
+    p.writeScenario(scen)
+  }
   const first = await p.host.discovery.tick()
   assert.equal(first.taken, 3, JSON.stringify(first.results))
   const discoveryRecords = () => p.host.intakeStore.listTakeovers().filter(r => r.origin?.kind === 'discovery')
@@ -293,12 +303,13 @@ test('#105 real plugin rules mode: creator/include/exclude/closed/out-of-scope/d
   const second = await p.host.discovery.tick()
   assert.equal(second.taken, 0)
   const updatedScenario = JSON.parse(fs.readFileSync(process.env.FAKE_GH_SCENARIO, 'utf8'))
-  updatedScenario['acme-org/service-alpha'].find(item => item.number === 11).labels = [{ name: 'bug' }]
+  updatedScenario['acme-org/service-alpha'].find(item => item.number === 11).labels = [{ name: 'bug' }] // removal-only never triggers
+  updatedScenario['acme-org/service-alpha'].find(item => item.number === 13).labels = [{ name: 'chore' }, { name: 'infra' }] // new label trigger
   updatedScenario['acme-org/service-alpha'].find(item => item.number === 10).labels = [{ name: 'chore' }]
   p.writeScenario(updatedScenario)
   const third = await p.host.discovery.tick()
-  assert.equal(third.taken, 1)
-  assert.deepEqual(discoveryRecords().map(r => r.number).sort((a, b) => a - b), [10, 11, 16, 17])
+  assert.equal(third.taken, 1, JSON.stringify(third.results))
+  assert.deepEqual(discoveryRecords().map(r => r.number).sort((a, b) => a - b), [10, 13, 16, 17])
   assert.equal(discoveryRecords().filter(r => r.number === 10).length, 1)
   assert.equal(p.promptCount(), 0)
 
@@ -308,13 +319,19 @@ test('#105 real plugin rules mode: creator/include/exclude/closed/out-of-scope/d
   assert.equal(allCfg.config.mode, 'all')
   p.writeScenario({
     'acme-org/service-alpha': [
-      restIssue(20, { author: 'bob', labels: ['hive-m2'] }), // creator unrestricted in scope, open -> taken
+      restIssue(20, { author: 'bob', labels: ['other'] }), // gains scope label after baseline -> taken
       restIssue(21, { author: 'alice', labels: ['hive-m2', 'draft'] }), // excluded label
       restIssue(22, { author: 'alice', labels: ['other'] }), // outside scope
       restIssue(23, { author: 'alice', labels: ['hive-m2'], state: 'CLOSED' }), // closed
       restIssue(16, { author: 'alice', labels: ['hive-m2'] }), // already taken by rules: not taken again
     ],
   })
+  assert.equal((await p.host.discovery.tick()).taken, 0, 'switching to all mode baselines first')
+  {
+    const scen = JSON.parse(fs.readFileSync(process.env.FAKE_GH_SCENARIO, 'utf8'))
+    scen['acme-org/service-alpha'].find(item => item.number === 20).labels = [{ name: 'other' }, { name: 'hive-m2' }]
+    p.writeScenario(scen)
+  }
   const allRun = await p.host.discovery.tick()
   assert.equal(allRun.taken, 1, JSON.stringify(allRun.results))
   const r20 = p.host.intakeStore.listTakeovers().find(r => r.repoKey === ALPHA && r.number === 20)

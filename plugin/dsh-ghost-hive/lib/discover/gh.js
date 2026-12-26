@@ -64,10 +64,16 @@ export function createGhDiscoveryAdapter({ exec, enabled = () => true } = {}) {
       }
       let parsed
       try { parsed = JSON.parse(String(result?.stdout ?? '').trim() || '[]') } catch { throw new DiscoveryAdapterError('DISCOVERY_BAD_OUTPUT', 'GitHub 发现轮询返回了无法解析的数据。') }
-      const pages = Array.isArray(parsed) && parsed.every(Array.isArray) ? parsed : null
-      if (!pages) throw new DiscoveryAdapterError('DISCOVERY_BAD_OUTPUT', 'GitHub 发现轮询返回的不是完整分页列表。')
+      let items
+      if (Array.isArray(parsed) && parsed.every(Array.isArray)) {
+        items = parsed.flat()
+      } else if (Array.isArray(parsed) && parsed.every(item => item !== null && typeof item === 'object' && !Array.isArray(item))) {
+        items = parsed
+      } else {
+        throw new DiscoveryAdapterError('DISCOVERY_BAD_OUTPUT', 'GitHub 发现轮询返回的不是完整分页列表。')
+      }
       const byNumber = new Map()
-      for (const raw of pages.flat()) {
+      for (const raw of items) {
         const issue = normalizeIssue(raw)
         if (issue && !byNumber.has(issue.number)) byNumber.set(issue.number, issue)
       }

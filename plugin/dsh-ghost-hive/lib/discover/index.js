@@ -709,10 +709,12 @@ export function createDiscoveryService({ stateDir, store, intakeStore, workspace
             after.entry.lastError = null
             results.push({ spaceId, repoKey, ok: true, listed: issues.length, added })
           } else {
-            // Rules / specified-scope-all takeover (#105): takeover is its own
-            // domain ledger entry with zero start intent. It never synthesizes a
-            // user turn and never calls dispatch; START is re-checked elsewhere
-            // from a real native user authorization.
+            // Rules / specified-scope-all takeover (#105) + trigger watching (#152):
+            // first tick records the per-issue label baseline without backfilling
+            // pre-existing stock (首次不倒灌). Afterwards only NEW issues in the
+            // window or PRE-EXISTING issues that gained a matching label trigger
+            // takeover, once, with zero start intent. Persisted baseline labels
+            // survive restart so label additions made while offline are caught.
             if (typeof intakeStore.takeOver !== 'function') {
               after.entry.lastError = 'DISCOVERY_INTAKE_UNAVAILABLE：接管台账不支持写入。'
               after.entry.lastOutcome = 'error'
@@ -724,6 +726,16 @@ export function createDiscoveryService({ stateDir, store, intakeStore, workspace
             const keyParts = shortKey.split('/')
             const owner = after.binding.remote?.owner ?? keyParts[0]
             const repo = after.binding.remote?.repo ?? keyParts[1]
+            const prevObserved = after.entry.observed && typeof after.entry.observed === 'object' && !Array.isArray(after.entry.observed) ? after.entry.observed : {}
+            const nextObserved = { ...prevObserved }
+            const hasBaseline = Number.isFinite(Date.parse(after.entry.baselineAt))
+            const enabledAtMs = Date.parse(after.entry.enabledAt)
+            const includePool = new Set()
+            if (activeMode === 'rules') {
+              for (const rule of after.entry.rules ?? []) for (const label of rule.includeLabels ?? []) includePool.add(String(label).toLowerCase())
+            } else {
+              for (const label of after.entry.scope?.includeLabels ?? []) includePool.add(String(label).toLowerCase())
+            }
             let takenHere = 0
             let closedSkipped = 0
             let unmatchedSkipped = 0
@@ -734,17 +746,42 @@ export function createDiscoveryService({ stateDir, store, intakeStore, workspace
               const number = Number(raw?.number)
               if (!Number.isSafeInteger(number) || number <= 0) continue
               if (raw?.repoKey && String(raw.repoKey).replace(/^github\.com\//, '') !== shortKey) continue
-              if (raw?.state && String(raw.state).toLowerCase() !== 'open') { closedSkipped += 1; continue }
-              // Idempotence is checked against the LIVE intake ledger on every
-              // item so duplicate hits, concurrent scans and later label changes
-              // can never create a second ownership record.
-              if (intakes().some(intake => intake?.repoKey === repoKey && Number(intake?.number) === number)) continue
-              const match = matchDiscoveryRule(after.entry, raw)
-              if (!match) { unmatchedSkipped += 1; continue }
-              const body = typeof raw.body === 'string' ? raw.body : ''
-              const labels = Array.isArray(raw.labels)
+              const currentLabels = Array.isArray(raw.labels)
                 ? raw.labels.map(item => typeof item === 'string' ? item : item?.name).filter(name => typeof name === 'string' && name.trim() !== '').map(name => name.trim())
                 : []
+              const observedUpdatedAt = typeof raw.updatedAt === 'string' && raw.updatedAt !== '' ? raw.updatedAt : nowIso(now)
+              if (raw?.state && String(raw.state).toLowerCase() !== 'open') {
+                closedSkipped += 1
+                nextObserved[number] = { labels: currentLabels, updatedAt: observedUpdatedAt }
+                continue
+              }
+              // Idempotence is checked against the LIVE intake ledger on every
+              // item so duplicate hits, concurrent scans and later label changes
+              // can never create a second ownership record. Already-managed issues
+              // keep their ownership even when labels are removed.
+              if (intakes().some(intake => intake?.repoKey === repoKey && Number(intake?.number) === number)) {
+                nextObserved[number] = { labels: currentLabels, updatedAt: observedUpdatedAt }
+                continue
+              }
+              const match = matchDiscoveryRule(after.entry, raw)
+              if (!match) unmatchedSkipped += 1
+              const createdAtMs = Date.parse(raw.createdAt)
+              const isNewIssue = Number.isFinite(enabledAtMs) && Number.isFinite(createdAtMs) && createdAtMs > enabledAtMs
+              let labelTrigger = false
+              if (!isNewIssue && hasBaseline) {
+                const prev = prevObserved[number]
+                const prevLabels = Array.isArray(prev?.labels) ? prev.labels : []
+                const prevMatch = prev ? matchDiscoveryRule(after.entry, { ...raw, labels: prevLabels }) : null
+                const prevLower = prevLabels.map(label => String(label).toLowerCase())
+                const addedLabels = currentLabels.map(label => label.toLowerCase()).filter(label => !prevLower.includes(label))
+                labelTrigger = addedLabels.length > 0 && (!prevMatch || addedLabels.some(label => includePool.has(label)))
+              }
+              if (!match || (!isNewIssue && !labelTrigger)) {
+                nextObserved[number] = { labels: currentLabels, updatedAt: observedUpdatedAt }
+                continue
+              }
+              const body = typeof raw.body === 'string' ? raw.body : ''
+              const labels = currentLabels
               const url = typeof raw.url === 'string' && raw.url !== '' ? raw.url : `https://github.com/${shortKey}/issues/${number}`
               const ref = { host: 'github.com', owner, repo, number, repoKey, key: `${repoKey}#${number}`, url }
               const issue = {
@@ -773,11 +810,16 @@ export function createDiscoveryService({ stateDir, store, intakeStore, workspace
                   taken += 1
                   takenHere += 1
                 }
+                nextObserved[number] = { labels: currentLabels, updatedAt: observedUpdatedAt }
               } catch (error) {
                 failed += 1
+                // Keep the previous observed labels on write failure so the next
+                // tick still sees the label addition and retries cleanly.
                 after.entry.lastError = String(error?.message ?? error).slice(0, 500)
               }
             }
+            after.entry.observed = nextObserved
+            after.entry.baselineAt = after.entry.baselineAt ?? nowIso(now)
             after.entry.lastScannedAt = nowIso(now)
             after.entry.lastOutcome = failed > 0 ? 'error' : (takenHere > 0 ? 'taken' : 'no-change')
             if (failed === 0) after.entry.lastError = null
