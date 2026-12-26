@@ -13,6 +13,8 @@
 //   preset, seat or checkout, so a sender cannot expand the receiver's scope.
 
 import fs from 'node:fs'
+import { withoutQueuedDeliveries } from './consult.js'
+import { buildCoalescePrompt } from './coalesce/service.js'
 import { matchesBinding, workspaceDirectory, assertExecutionWorkspace } from './workspace.js'
 import path from 'node:path'
 import { randomUUID, createHash } from 'node:crypto'
@@ -77,6 +79,28 @@ export function exchangeReplyPayload(exchange, reply, requestId) {
     replyNote: '只按本 exchangeId 与原请求核对来件版本、证据和结论；前一单或其他工单的临时要求、授权与答复不得串入，不合并多个 exchangeId。',
   }
   return payload
+}
+
+export function withoutExchangeDeliveries(events, ledger, queue, sessionId, spaceId) {
+  const sent = new Map()
+  for (const row of Object.values(ledger?.exchanges ?? {})) {
+    if (row?.spaceId !== spaceId || !row?.delivered || row.requestId !== `hive:exchange:${row.exchangeId}`) continue
+    if (!row.coalesceBatch) sent.set(row.requestId, { target: row.targetSessionId, text: '[HIVE-EXCHANGE-REQUEST] ' + JSON.stringify(exchangeRequestPayload(row)) })
+    const reply = ledger.replies?.[row.exchangeId]
+    const id = `hive:exchange-reply:${row.exchangeId}`
+    if (reply?.routed === true && reply.replyId === row.replyId && reply.status === 'routed-to-origin' && reply.replyRequestId === id
+      && reply.exchangeId === row.exchangeId && reply.spaceId === spaceId && Number.isSafeInteger(reply.ownerEventSeq)
+      && reply.toSessionId === row.originSessionId && reply.fromSessionId === row.targetSessionId) {
+      sent.set(id, { target: reply.toSessionId, text: '[HIVE-EXCHANGE-REPLY] ' + JSON.stringify(exchangeReplyPayload(row, reply, id)) })
+    }
+  }
+  for (const batch of Object.values(queue?.batches ?? {})) {
+    if (batch?.status !== 'delivered' || !Array.isArray(batch.itemIds) || !batch.itemIds.length || batch.requestId !== `hive:coalesce:${batch.batchId}`) continue
+    const items = batch.itemIds.map(id => queue.items?.[id])
+    if (!items.every(item => item && item.status === 'batched' && item.spaceId === spaceId && item.batchId === batch.batchId && item.toSessionId === batch.toSessionId)) continue
+    sent.set(batch.requestId, { target: batch.toSessionId, text: buildCoalescePrompt({ batchId: batch.batchId, items }) })
+  }
+  return withoutQueuedDeliveries(events, sent, sessionId)
 }
 
 function messageText(message) {
@@ -1379,6 +1403,11 @@ export function createExchangeService({ ctx, store, stateDir, coalesce = null, e
   }
 
   return {
+    withoutDeliveries(events, sessionId, spaceId) {
+      const batch = coalesce?.status?.(sessionId)
+      const queue = batch && { batches: batch.batches, items: Object.fromEntries(batch.items.map(item => [item.id, item])) }
+      return withoutExchangeDeliveries(events, ledger, queue, sessionId, spaceId)
+    },
     validateItem(item) {
       const record = ledger.exchanges[item.exchangeId]
       if (!record || record.delivered || record.spaceId !== item.spaceId || record.originSessionId !== item.fromSessionId || record.targetSessionId !== item.toSessionId) return false

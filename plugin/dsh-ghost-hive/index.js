@@ -904,6 +904,10 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     ghIssue: releaseIssueReader,
     authorizeReleaseModel: config?.releaseAdapters?.authorizeReleaseModel ?? (input => (input?.action === 'publish' ? releasePublishModel(input) : releaseDeployModel(input))),
   }
+  function userEvents(events, sessionId, spaceId) {
+    const nonConsult = consult.withoutDeliveries(events, sessionId)
+    return exchange.withoutDeliveries(nonConsult, sessionId, spaceId)
+  }
   const startAuthorization = createStartAuthorization({
     store: startAuthorizationStore,
     readEvents: async sessionId => consult.withoutDeliveries(
@@ -1769,7 +1773,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     diagnosis,
     offlineStore,
     lifecycleGate: lifecycle,
-    nativeServices: () => ({ agents: svc('agents'), sessionController: svc('sessionController'), workspaceRegistry: ctx.workspaceRegistry }),
+    nativeServices: () => ({ userEvents, agents: svc('agents'), sessionController: svc('sessionController'), workspaceRegistry: ctx.workspaceRegistry }),
     spaces: store,
     config: {
       enabled: supervisionConfigResolved.enabled,
@@ -2031,7 +2035,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       arrangementStore,
       reworkStore,
       modelForRole,
-      nativeServices: () => ({ sessionController: svc('sessionController'), agents: svc('agents'), subagents: svc('subagents'), jobs: svc('jobs') }),
+      nativeServices: () => ({ userEvents, sessionController: svc('sessionController'), agents: svc('agents'), subagents: svc('subagents'), jobs: svc('jobs') }),
     }, { ...config, answerContinuation, startAuthorization, consult, lifecycleGate: lifecycle, capacitySettingsPath: config?.capacitySettingsPath ?? path.join(stateDir, 'capacity.json'),
       capacityCiEvidence: typeof config?.capacityCiEvidence === 'function'
         ? config.capacityCiEvidence

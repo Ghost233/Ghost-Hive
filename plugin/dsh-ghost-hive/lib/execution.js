@@ -481,6 +481,7 @@ export async function syncExecution({
   jobs = null,
   signal,
   allowRelease = true,
+  userEvents = null,
 }) {
   const initial = executionStore.getById(executionId)
   if (!initial) throw new Error(`执行登记不存在：${executionId}`)
@@ -551,7 +552,7 @@ export async function syncExecution({
     // read log into the durable hold. A latched hold also withdraws this
     // record's still-queued Hive instructions through the native queue API —
     // only Hive-registered rpcIds, never the user's own queued messages.
-    const gateTurns = summarizeUserTurns(events, record.deliveries.map(delivery => delivery.id), { extraAutomaticIds: boardContinueAutomaticIds(record) })
+    const gateTurns = summarizeUserTurns(events, record.deliveries.map(delivery => delivery.id), { extraAutomaticIds: boardContinueAutomaticIds(record), humanEvents: userEvents?.(events, record.sessionId, record.spaceId) })
     const gatePlan = planManualGate({ gate: record.manualGate ?? null, turns: gateTurns })
     if (gatePlan.changed && gatePlan.gate) {
       record = executionStore.update(executionId, next => { next.manualGate = gatePlan.gate })
@@ -863,6 +864,7 @@ export async function dispatchIssueExecution({
   jobs = null,
   signal,
   deliveryId,
+  userEvents = null,
   instruction = '',
   requirement = null,
   openNewSession = null,
@@ -912,7 +914,7 @@ export async function dispatchIssueExecution({
     }
     if (prior) {
       assertStableKey({ space, intake, record: priorRecord, delivery: prior })
-      return syncExecution({ executionStore, executionId: priorRecord.id, sessionController, agents, subagents, jobs, signal: abort })
+      return syncExecution({ executionStore, userEvents, executionId: priorRecord.id, sessionController, agents, subagents, jobs, signal: abort })
     }
     if (requestedDelivery === null && hasPriorDeliveries) {
       throw new Error(`省略 deliveryId 仅可重试原首条投递（${priorRecord.dispatchId}）；后续轮次必须提供新的稳定 deliveryId。`)
@@ -957,7 +959,7 @@ export async function dispatchIssueExecution({
     const heldSeat = record.seats.at(-1)
     if (heldSeat?.deliveryId !== null && heldSeat?.deliveryId !== undefined) {
       if (deliveryId && heldSeat.deliveryId === deliveryId.trim()) {
-        return syncExecution({ executionStore, executionId: record.id, sessionController, agents, subagents, jobs, signal: abort })
+        return syncExecution({ executionStore, userEvents, executionId: record.id, sessionController, agents, subagents, jobs, signal: abort })
       }
       throw new Error(`当前席位绑定投递 ${heldSeat.deliveryId}；新一轮投递必须等上一轮停稳并释放。`)
     }
@@ -1139,7 +1141,7 @@ export async function dispatchIssueExecution({
 
     const existingDelivery = requestedDelivery === null ? null : record.deliveries.find(item => item.id === requestedDelivery)
     if (existingDelivery) {
-      return syncExecution({ executionStore, executionId: record.id, sessionController, agents, subagents, jobs, signal: abort })
+      return syncExecution({ executionStore, userEvents, executionId: record.id, sessionController, agents, subagents, jobs, signal: abort })
     }
     // Final pre-prompt recheck on the freshest persisted evidence. A revocation
     // or scope/confirmation change during preparation releases only this round's
@@ -1210,6 +1212,6 @@ export async function dispatchIssueExecution({
       })
     }
 
-    return syncExecution({ executionStore, executionId: record.id, sessionController, agents, subagents, jobs, signal: abort })
+    return syncExecution({ executionStore, userEvents, executionId: record.id, sessionController, agents, subagents, jobs, signal: abort })
   })
 }

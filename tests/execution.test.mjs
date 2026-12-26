@@ -391,6 +391,23 @@ test('a settled delivery stops after one release and cannot release a replacemen
   }
 })
 
+test('only authenticated automatic replies avoid the consecutive read-only user gate', async t => {
+  for (const kind of ['verified', 'manual', 'aborted']) {
+    const deps = makeDeps(t)
+    const controller = deps.sessionController
+    const record = await deps.dispatch()
+    const replies = new Set()
+    for (const turn of [2, 3]) {
+      controller.append(record.sessionId, 'turn/start', { turn })
+      const message = controller.append(record.sessionId, 'user/message', { role: 'user', source: { kind: 'user', rpcId: 'hive:exchange-reply:' + turn }, content: [{ type: 'text', text: '确认联验进度' }] })
+      if (kind !== 'manual') replies.add(message)
+      controller.append(record.sessionId, 'turn/end', { turn, reason: { kind: kind === 'aborted' ? 'aborted' : 'completed' } })
+    }
+    const updated = await deps.sync({ userEvents: events => events.filter(event => !replies.has(event)) })
+    assert.equal(updated.manualGate?.reason ?? null, kind === 'verified' ? null : kind === 'aborted' ? 'stopped' : 'questioning')
+  }
+})
+
 test('a pending answer keeps the seat; the completed turn releases it exactly once', async (t) => {
   const deps = makeDeps(t)
   deps.sessionController.setNextPromptMode('hold')

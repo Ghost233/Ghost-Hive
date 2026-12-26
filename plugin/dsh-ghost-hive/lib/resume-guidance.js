@@ -316,7 +316,8 @@ export function boardContinueAutomaticIds(record) {
  * without a user message are skipped. The final open turn can be exposed for
  * preflight checks, but never changes the persistent stop gate.
  */
-export function summarizeUserTurns(events, deliveryIdList = [], { includeOpen = false, extraAutomaticIds = [] } = {}) {
+export function summarizeUserTurns(events, deliveryIdList = [], { includeOpen = false, extraAutomaticIds = [], humanEvents = null } = {}) {
+  const allowed = humanEvents ? new Set(humanEvents) : null
   const deliveryIds = new Set(deliveryIdList.filter(id => typeof id === 'string' && id !== ''))
   const extraIds = new Set(extraAutomaticIds.filter(id => typeof id === 'string' && id !== ''))
   const turns = []
@@ -339,7 +340,7 @@ export function summarizeUserTurns(events, deliveryIdList = [], { includeOpen = 
         // human. Runtime context, synthetic tool injections, retry/continuation
         // receipts and managed (registered-rpcId) queue items never are.
         current.kind = event.data?.source?.kind ?? null
-        current.hive = isHiveUserMessage(event.data, deliveryIds, extraIds)
+        current.hive = isHiveUserMessage(event.data, deliveryIds, extraIds) || (allowed !== null && !allowed.has(event))
         // FULL message text: continue classification must never see a truncated
         // head (a long "继续……先别恢复" message would otherwise false-match).
         current.text = userTextOf(event.data)

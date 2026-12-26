@@ -591,7 +591,7 @@ export function createCapacityService(ctx, deps, config = {}) {
       const freshEvents = await readSessionEvents(n.sessionController, record.sessionId, AbortSignal.timeout(5000)).catch(() => null)
       if (freshEvents === null) throw skipResume('evidence-unreadable', '投递前原生日志不可读，人工门无法复核，等待')
       if (intake?.standalone && summarizeTurns(freshEvents).open === true) throw skipResume('round-open', '原执行日志仍有未闭合回合，取消本轮续做')
-      const freshGate = planManualGate({ gate: record.manualGate ?? null, turns: summarizeUserTurns(freshEvents, record.deliveries.map(delivery => delivery.id), { extraAutomaticIds: boardContinueAutomaticIds(record) }) })
+      const freshGate = planManualGate({ gate: record.manualGate ?? null, turns: summarizeUserTurns(freshEvents, record.deliveries.map(delivery => delivery.id), { extraAutomaticIds: boardContinueAutomaticIds(record), humanEvents: n.userEvents?.(freshEvents, record.sessionId, record.spaceId) }) })
       if (freshGate.changed && freshGate.gate) executionStore.update(record.id, next => { next.manualGate = freshGate.gate })
       if ((freshGate.gate ?? record.manualGate)?.active === true) {
         if (recall) resolveRecallMarker(record.id, 'manual-held')
@@ -694,7 +694,7 @@ export function createCapacityService(ctx, deps, config = {}) {
       const latest = nativeServices()
       const events = await readSessionEvents(latest.sessionController, freshRecord.sessionId, AbortSignal.timeout(5000)).catch(() => null)
       if (events === null) return { proceed: false, reason: '投递前原生日志不可读，保持等待' }
-      const turns = summarizeUserTurns(events, freshRecord.deliveries.map(delivery => delivery.id), { includeOpen: true, extraAutomaticIds: boardContinueAutomaticIds(freshRecord) })
+      const turns = summarizeUserTurns(events, freshRecord.deliveries.map(delivery => delivery.id), { includeOpen: true, extraAutomaticIds: boardContinueAutomaticIds(freshRecord), humanEvents: latest.userEvents?.(events, freshRecord.sessionId, freshRecord.spaceId) })
       const plan = planManualGate({ gate: freshRecord.manualGate ?? null, turns })
       if (plan.changed && plan.gate) executionStore.update(freshRecord.id, next => { next.manualGate = plan.gate })
       const gate = plan.gate ?? freshRecord.manualGate
@@ -804,7 +804,7 @@ export function createCapacityService(ctx, deps, config = {}) {
     }, () => dispatchIssueExecution({
       space, intake, slot, intakeStore, worktreeStore: deps.worktreeStore, iterationStore: deps.iterationStore ?? null, executionStore,
       requirement: entry?.iterationKey ? { iterationKey: entry.iterationKey, revision: Number.isSafeInteger(entry.requirementRevision) ? entry.requirementRevision : 1 } : null,
-      sessionController: n.sessionController, workspaceRegistry: getSvc('workspaceRegistry'),
+      sessionController: n.sessionController, userEvents: n.userEvents, workspaceRegistry: getSvc('workspaceRegistry'),
       agents: n.agents, subagents: n.subagents, jobs: n.jobs ?? null,
       deliveryId, instruction: instruction ?? '', env: process.env,
       // 自动续做只认原会话：#22 的每工单锁内会继续核对，丢失或变更不另开。
@@ -1173,7 +1173,7 @@ export function createCapacityService(ctx, deps, config = {}) {
     if (!record) return { released: false }
     const n = nativeServices()
     const synced = await syncExecution({
-      executionStore, executionId: record.id, sessionController: n.sessionController,
+      executionStore, executionId: record.id, sessionController: n.sessionController, userEvents: n.userEvents,
       agents: n.agents, subagents: n.subagents, jobs: n.jobs,
     })
     if (stopController) {

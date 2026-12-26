@@ -13,8 +13,7 @@ import { analyzeUserInstruction, parseIssueReference } from '../plugin/dsh-ghost
 import { withoutConsultDeliveries, withoutQueuedDeliveries } from '../plugin/dsh-ghost-hive/lib/consult.js'
 import { reviewBriefingDeliveryId } from '../plugin/dsh-ghost-hive/lib/review.js'
 import { reviewContextBoundary } from '../plugin/dsh-ghost-hive/lib/review/continuity.js'
-import { buildCoalescePrompt } from '../plugin/dsh-ghost-hive/lib/coalesce/service.js'
-import { exchangeRequestPayload, exchangeReplyPayload } from '../plugin/dsh-ghost-hive/lib/exchange.js'
+import { withoutExchangeDeliveries } from '../plugin/dsh-ghost-hive/lib/exchange.js'
 import { isCommit } from '../plugin/dsh-ghost-hive/lib/release.js'
 import { resolveActionPolicy, matchStartAllowlist, mergeAllowTarget } from '../plugin/dsh-ghost-hive/lib/authorization/start-policy.js'
 import {
@@ -384,25 +383,7 @@ function findNodeModulesSymlinks(rootDir) {
 
 function externalMessages(events, persisted, spaceId) {
   const sent = new Map()
-  const ledger = persisted.exchangeLedger
-  for (const row of Object.values(ledger?.exchanges ?? {})) {
-    if (row?.spaceId !== spaceId || !row?.delivered || row.requestId !== `hive:exchange:${row.exchangeId}`) continue
-    if (!row.coalesceBatch) sent.set(row.requestId, { target: row.targetSessionId, text: '[HIVE-EXCHANGE-REQUEST] ' + JSON.stringify(exchangeRequestPayload(row)) })
-    const reply = ledger.replies?.[row.exchangeId]
-    const id = `hive:exchange-reply:${row.exchangeId}`
-    if (reply?.routed === true && reply.replyId === row.replyId && reply.status === 'routed-to-origin' && reply.replyRequestId === id
-      && reply.exchangeId === row.exchangeId && reply.spaceId === spaceId && Number.isSafeInteger(reply.ownerEventSeq)
-      && reply.toSessionId === row.originSessionId && reply.fromSessionId === row.targetSessionId) {
-      sent.set(id, { target: reply.toSessionId, text: '[HIVE-EXCHANGE-REPLY] ' + JSON.stringify(exchangeReplyPayload(row, reply, id)) })
-    }
-  }
-  const queue = persisted.coalesceLedger
-  for (const batch of Object.values(queue?.batches ?? {})) {
-    if (batch?.status !== 'delivered' || !Array.isArray(batch.itemIds) || !batch.itemIds.length || batch.requestId !== `hive:coalesce:${batch.batchId}`) continue
-    const items = batch.itemIds.map(id => queue.items?.[id])
-    if (!items.every(item => item && item.status === 'batched' && item.spaceId === spaceId && item.batchId === batch.batchId && item.toSessionId === batch.toSessionId)) continue
-    sent.set(batch.requestId, { target: batch.toSessionId, text: buildCoalescePrompt({ batchId: batch.batchId, items }) })
-  }
+  const nonExchange = withoutExchangeDeliveries(events, persisted.exchangeLedger, persisted.coalesceLedger, null, spaceId)
   for (const row of Object.values(persisted.reviews?.reviews ?? {})) {
     if (!row || row.spaceId !== spaceId || !Array.isArray(row.briefings)) continue
     for (const brief of row.briefings) {
@@ -443,7 +424,7 @@ function externalMessages(events, persisted, spaceId) {
         matches: text => typeof text === 'string' && text.split('\n', 1)[0] === header })
     }
   }
-  return withoutQueuedDeliveries(withoutConsultDeliveries(events, persisted.consultLedger, null, spaceId), sent)
+  return withoutQueuedDeliveries(withoutConsultDeliveries(nonExchange, persisted.consultLedger, null, spaceId), sent)
 }
 
 export function verifyH217Evidence(bundle = {}) {

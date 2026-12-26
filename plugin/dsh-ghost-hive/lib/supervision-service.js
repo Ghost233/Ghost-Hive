@@ -191,7 +191,7 @@ export function createSupervisionService({
     // supervision scanning remains side-effect free for user-held work.
     const liveEvents = Array.isArray(task.events) ? task.events : []
     const persistedGate = latest.manualGate ?? null
-    const freshGate = planManualGate({ gate: persistedGate, turns: summarizeUserTurns(liveEvents, (latest.deliveries ?? []).map(delivery => delivery.id), { includeOpen: true, extraAutomaticIds: boardContinueAutomaticIds(latest) }) })
+    const freshGate = planManualGate({ gate: persistedGate, turns: summarizeUserTurns(liveEvents, (latest.deliveries ?? []).map(delivery => delivery.id), { includeOpen: true, extraAutomaticIds: boardContinueAutomaticIds(latest), humanEvents: native().userEvents?.(liveEvents, latest.sessionId, latest.spaceId) }) })
     const liveManualGate = freshGate.gate ?? persistedGate
     if (liveManualGate && liveManualGate.active === true) {
       const label = liveManualGate.reason === 'questioning' ? '用户连续只读提问' : '人工停止/暂停'
