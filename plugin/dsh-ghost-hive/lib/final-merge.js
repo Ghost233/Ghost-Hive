@@ -222,9 +222,11 @@ export async function approveFinalMerge({
  * real coordinator agent/session. Reads the current-turn human user message
  * (seq/time/source/text) from the native session events, verifies the caller
  * is a registered native workspace member of a bound space and the recorded
- * space main session (intake ledger), resolves the UNIQUE open takeover whose
- * bound repo matches the instruction's full repo identity, then validates the
- * whole repo / official target / full candidate SHA against reality.
+ * space main session (intake ledger), resolves the one open takeover whose
+ * bound repo, exact candidate and official target match this approval, then
+ * validates the whole repo / official target / full candidate SHA against
+ * reality. Sibling open issues are allowed; an instruction that names no
+ * single issue is rejected instead of guessed.
  */
 export async function approveFinalMergeFromNative({
   agent, listSpaces, workspaceRegistry, intakeStore, executionStore, reviewStore, releaseStore, finalMergeStore, mergeAdapter,
@@ -256,12 +258,32 @@ export async function approveFinalMergeFromNative({
   }
   const repoKey = host + '/' + owner + '/' + repoName
   const openTakeovers = intakeStore.listTakeovers().filter(item => item.spaceId === space.id && item.repoKey === repoKey && (item.issueState ?? 'OPEN') !== 'CLOSED')
-  if (openTakeovers.length !== 1) {
-    throw new ReleaseError('APPROVAL_INTAKE_AMBIGUOUS', '接管台账中 ' + repoKey + ' 有 ' + openTakeovers.length + ' 张未关闭工单；批准对象必须唯一明确。')
+  const ownedTakeovers = openTakeovers.filter(item => item.mainSessionId === sessionId)
+  if (ownedTakeovers.length === 0) {
+    if (openTakeovers.length > 0) {
+      throw new ReleaseError('MAIN_SESSION_MISMATCH', '批准回合属于 ' + sessionId + '，未接管 ' + repoKey + ' 的任何未关闭工单；零登记零写。')
+    }
+    throw new ReleaseError('APPROVAL_INTAKE_AMBIGUOUS', '接管台账中 ' + repoKey + ' 没有未关闭工单；批准对象必须唯一明确。')
   }
-  const intake = openTakeovers[0]
-  if (intake.mainSessionId !== sessionId) {
-    throw new ReleaseError('MAIN_SESSION_MISMATCH', '批准回合属于 ' + sessionId + '，不是接管该工单记录的协调主会话 ' + String(intake.mainSessionId) + '；零登记零写。')
+  let intake = ownedTakeovers[0]
+  if (ownedTakeovers.length > 1) {
+    // Several open issues in the same repo: identify the issue by its own active
+    // final-PR release bound to the exact candidate AND target in the command.
+    if (!releaseStore || typeof releaseStore.getActiveByIssue !== 'function') {
+      throw new ReleaseError('RELEASE_STORE_REQUIRED', '缺少最终 PR 登记入口；多张未关闭工单时不能判断批准对象。')
+    }
+    const matched = ownedTakeovers.filter(item => {
+      const release = releaseStore.getActiveByIssue(item.repoKey, item.number)
+      return Boolean(release && release.status === 'created'
+        && release.candidate?.commit === fields.candidateCommit
+        && release.target?.branch === fields.target)
+    })
+    if (matched.length !== 1) {
+      throw new ReleaseError('APPROVAL_CANDIDATE_AMBIGUOUS', matched.length === 0
+        ? '接管台账中 ' + repoKey + ' 有 ' + ownedTakeovers.length + ' 张未关闭工单，但候选 ' + fields.candidateCommit + ' 与目标 ' + fields.target + ' 未唯一对应任何一张的活跃最终 PR；有歧义时不猜测。'
+        : '接管台账中候选 ' + fields.candidateCommit + ' 与目标 ' + fields.target + ' 同时对应 ' + matched.length + ' 张未关闭工单；有歧义时不猜测。')
+    }
+    intake = matched[0]
   }
   return approveFinalMerge({
     space, intake, intakeStore, executionStore, reviewStore, releaseStore, finalMergeStore, mergeAdapter,

@@ -97,10 +97,12 @@ export async function diffStatBetween(exec, worktreePath, baseCommit, head) {
 }
 
 /**
- * Q114 scope gates from the trusted registrations, all BEFORE any fetch or
- * remote write. Only the EFFECTIVE current plan blocks: closed issues and
- * settled/failed executions are delivered history and never block a new
- * independent issue.
+ * Single-repo direct-delivery scope gates from the trusted registrations, all
+ * BEFORE any fetch or remote write. Sibling open issues, their in-flight
+ * executions and active final-PR releases do not block this issue: each issue
+ * is reviewed, delivered and approved independently by its own exact identity.
+ * Only multi-repo spaces and active integration branches stay out of direct
+ * delivery.
  */
 export function assertScopeGates({ space, intake, intakeStore, executionStore, releaseStore, iterationStore }) {
   if (!space || space.homeRepoMode !== false) throw new ReleaseError('SPACE_NOT_SINGLE_REPO', '直提只适用于单仓空间；多仓或缺绑定的空间不得进入直提。')
@@ -119,16 +121,6 @@ export function assertScopeGates({ space, intake, intakeStore, executionStore, r
   const trusted = intakeStore.getTakeover({ repoKey: intake.repoKey, number: intake.number })
   if (!trusted) throw new ReleaseError('TRUSTED_INTAKE_REQUIRED', '接管登记中没有 ' + intake.repoKey + '#' + intake.number + '；缺可信唯一证据，不能进入直提。')
   if (trusted.spaceId !== space.id) throw new ReleaseError('ISSUE_MISMATCH', '可信接管登记属于其他空间。')
-  const siblings = intakeStore.listTakeovers().filter(item => item.repoKey === intake.repoKey
-    && item.number !== intake.number
-    && (item.issueState ?? 'OPEN') !== 'CLOSED')
-  if (siblings.length > 0) throw new ReleaseError('MULTI_ISSUE_TAKEOVER', '同一仓库尚有其他未关闭的已接管工单（' + siblings.map(item => item.repoKey + '#' + item.number).join(', ') + '）；Q114 只允许有效当前计划内唯一独立代码工单直提。')
-  const lanes = executionStore.list().filter(item => item.repoKey === intake.repoKey
-    && item.number !== intake.number
-    && ACTIVE_EXECUTION.has(item.status))
-  if (lanes.length > 0) throw new ReleaseError('PARALLEL_LANE_PRESENT', '同一仓库存在进行中的其他执行登记；不得绕过协调直接进入直提。')
-  const otherLanes = releaseStore.list().filter(item => item.repoKey === intake.repoKey && item.number !== intake.number && (item.status === 'pending' || item.status === 'created'))
-  if (otherLanes.length > 0) throw new ReleaseError('RELEASE_LANE_CONFLICT', '同一仓库已有其他工单的活跃最终 PR 登记；多单不得错误进入直提。')
   if (iterationStore && typeof iterationStore.list === 'function') {
     const workspace = canonical(repo.workspacePath)
     const activeIterations = iterationStore.list().filter(item => item.status === 'active' && workspace !== null && canonical(item.repoIdentity) === workspace)
@@ -333,8 +325,8 @@ export function buildFinalPrBody({ intake, review, passRound, changedFiles, diff
 }
 
 /**
- * Q114/T32a: deliver ONE final PR for the single-repo, single-code-issue
- * candidate, straight from the isolated execution branch to the user-named
+ * Q114/T32a (#181): deliver ONE final PR for ONE specified independent single-repo
+ * candidate, straight from its isolated execution branch to the user-named
  * official target branch. Every call re-derives its preconditions from the
  * trusted stores, the real worktree/common-dir and the bound remote identity
  * (#40 get-url --all + effective push URL checks) before any fetch or write.

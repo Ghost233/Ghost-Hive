@@ -459,7 +459,7 @@ test('R-PR5 门禁拒绝与有效历史放行', async t => {
   const ok = await scene.request()
   assert.equal(ok.created, true)
 
-  // 多单（未关闭）拒绝
+  // 多单（未关闭）：另一张未关闭工单存在不构成拒绝理由
   const scene2 = await makeScene(t)
   await commitFile(scene2.worktree, 'feature.js', 'export const ok = true\n', 'feat: candidate')
   const head2 = await scene2.head()
@@ -471,15 +471,17 @@ test('R-PR5 门禁拒绝与有效历史放行', async t => {
     sessionId: 'session-main-1',
     startRequested: false,
   })
-  await assert.rejects(scene2.request(), error => error.code === 'MULTI_ISSUE_TAKEOVER')
+  const siblingOpen = await scene2.request()
+  assert.equal(siblingOpen.created, true)
 
-  // 并行执行登记拒绝
+  // 并行执行登记：同仓其他工单的执行在途也不构成拒绝理由
   const scene3 = await makeScene(t)
   await commitFile(scene3.worktree, 'feature.js', 'export const ok = true\n', 'feat: candidate')
   const head3 = await scene3.head()
   await scene3.passReviewAt(head3)
   scene3.executionStore.acquireSeat({ space: scene3.space, intake: makeIntake({ id: 'intake-39', number: 39 }), slot: { slotId: 'slot-2', status: 'granted', spaceId: scene3.space.id, issueKey: 'github.com/acme-org/service#39' } })
-  await assert.rejects(scene3.request(), error => error.code === 'PARALLEL_LANE_PRESENT')
+  const siblingLane = await scene3.request()
+  assert.equal(siblingLane.created, true)
 })
 
 test('R-PR6 候选在审查放行后移动：拒绝直提，不复用失效证据', async t => {

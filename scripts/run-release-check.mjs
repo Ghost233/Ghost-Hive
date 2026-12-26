@@ -355,8 +355,9 @@ async function main() {
       startRequested: false,
     })
     let multiIssueError = null
-    try { await request() } catch (error) { multiIssueError = error }
-    check('F18', '同一仓库第二张未关闭已接管工单：Q114 多单门禁拒绝', 'MULTI_ISSUE_TAKEOVER', { code: multiIssueError?.code ?? null }, multiIssueError?.code === 'MULTI_ISSUE_TAKEOVER')
+    let siblingResult = null
+    try { siblingResult = await request() } catch (error) { multiIssueError = error }
+    check('F18', '同一仓库第二张未关闭已接管工单：不单独拒绝直提（本单仍复用自身登记）', 'no rejection; own PR reused', { code: multiIssueError?.code ?? null, reused: siblingResult?.reused ?? null }, multiIssueError === null && siblingResult?.reused === true)
 
     mark('verify main checkout untouched + remote residue check')
     const mainAfter = { head: await git(checkout, ['rev-parse', 'HEAD'], env), branch: (await git(checkout, ['symbolic-ref', '--short', 'HEAD'], env)), status: await git(checkout, ['status', '--porcelain=v1'], env) }

@@ -80,7 +80,7 @@ function versionOf(clause) {
   return null
 }
 
-function* unfencedLines(body) {
+export function* unfencedLines(body) {
   let fence = null
   for (const rawLine of String(body ?? '').split(/\r?\n/)) {
     const fenceMatch = FENCE_RE.exec(rawLine)

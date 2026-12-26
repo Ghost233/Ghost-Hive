@@ -94,6 +94,9 @@ import { pauseSpace, archiveSpace, resumeSpace, unbindSpace, spaceLifecycleOf } 
 import { registerClearDataCommand } from './lib/clear-data.js'
 import { createDeliveryReuseService } from './lib/reuse/delivery-reuse.js'
 import { openStartAuthorizationStore } from './lib/permission/start-policy-store.js'
+import { openReleaseDeployStore, runReleaseAction } from './lib/release-deploy.js'
+import { createGhReleasePublishAdapter, createUnavailableDeployAdapter, createGitHubIssueBodyReader } from './lib/release-deploy-adapters.js'
+import { createReleaseModelAuthorizer } from './lib/release-deploy-model.js'
 import { createStartAuthorization } from './lib/start/authorization.js'
 import { createStartModelAuthorizer } from './lib/start/model.js'
 import { createMergeModelAuthorizer } from './lib/authorization/merge-model.js'
@@ -726,6 +729,16 @@ function renderRepoDescriptionBatch(_args, value) {
   return [{ type: 'text', text: lines.join('\n') }]
 }
 
+function renderReleaseDeployResult(value) {
+  if (!value) return '发布/部署无结果'
+  if (value.state === 'verified') {
+    const r = value.receipt ?? {}
+    const ref = value.action === 'publish' ? (r.releaseUrl ?? r.url ?? '') : (r.url ?? '')
+    return value.action + ' 已核实（候选 ' + String(value.receipt?.candidateCommit ?? value.candidateCommit ?? '') + (value.action === 'deploy' ? '，环境 ' + String(r.environment ?? '') : '，目标 ' + String(r.target ?? value.target ?? '')) + '）：' + (ref || '已读回') + (value.replayed ? '（幂等复用已有回执）' : '')
+  }
+  return value.action + ' 未执行或状态为 ' + String(value.state ?? value.status ?? 'unknown')
+}
+
 export function apply(ctx, config) {
 const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() !== '' ? config.stateDir.trim() : dshPath('data', 'dsh-ghost-hive')
   const svc = name => (typeof ctx.get === 'function' ? ctx.get(name) : ctx[name])
@@ -760,7 +773,26 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   const offlineStore = openOfflineStore(path.join(stateDir, 'offline.json'))
   // #104 start authorization: user-owned policy, native-source verification and
   // optional independent authorization model. No model-visible mutation tool.
-  const startAuthorizationStore = openStartAuthorizationStore({ filePath: path.join(stateDir, 'start-authorization.json') })
+  const startAuthorizationStore = config?.startAuthorizationStore ?? openStartAuthorizationStore({ filePath: path.join(stateDir, 'start-authorization.json') })
+  // #125 publish/deploy separate authorization and real-receipt verification.
+  // Publish and deploy use independent policy actions, independent native
+  // approval directives, independent adapters and separate persisted records.
+  const releaseDeployStore = openReleaseDeployStore(path.join(stateDir, 'release-deploy-records.json'))
+  const releasePublishAdapter = config?.releaseAdapters?.publish ?? createGhReleasePublishAdapter({ exec: execFileAsync, env: process.env, ghEnvFor: repoKey => githubEnvForRepoKey(repoKey) })
+  const releaseDeployAdapter = config?.releaseAdapters?.deploy ?? createUnavailableDeployAdapter()
+  const releaseIssueReader = config?.releaseAdapters?.ghIssue ?? createGitHubIssueBodyReader({ exec: execFileAsync, env: process.env, ghEnvFor: repoKey => githubEnvForRepoKey(repoKey) })
+  const releaseModelSelection = action => () => {
+    const selection = config?.releaseAuthorizationModel?.[action] ?? config?.startAuthorizationModel
+    return selection && typeof selection === 'object' ? selection : null
+  }
+  const releasePublishModel = createReleaseModelAuthorizer({ action: 'publish', llm: () => svc('llm'), getSelection: releaseModelSelection('publish'), timeoutMs: config?.startAuthorizationTimeoutMs })
+  const releaseDeployModel = createReleaseModelAuthorizer({ action: 'deploy', llm: () => svc('llm'), getSelection: releaseModelSelection('deploy'), timeoutMs: config?.startAuthorizationTimeoutMs })
+  const releaseAdapters = {
+    publish: releasePublishAdapter,
+    deploy: releaseDeployAdapter,
+    ghIssue: releaseIssueReader,
+    authorizeReleaseModel: config?.releaseAdapters?.authorizeReleaseModel ?? (input => (input?.action === 'publish' ? releasePublishModel(input) : releaseDeployModel(input))),
+  }
   const startAuthorization = createStartAuthorization({
     store: startAuthorizationStore,
     readEvents: sessionId => readSessionEvents(svc('sessionController'), sessionId, AbortSignal.timeout(5000)),
@@ -3137,7 +3169,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
 
   svc('tools').register(defineTool({
     name: 'hive_request_direct_final_pr',
-    description: 'Single-repository space with exactly ONE independent code issue (Q114): create the ONE final delivery PR directly from the settled, independently reviewed execution branch into the bound official target branch. Never merges, never accepts an unreviewed or unsettled candidate, and reuses or updates the same PR on retry. Only call from the registered manager main session of the space that took over the main issue.',
+    description: 'Single-repository space direct final PR for ONE specified independent code issue: create its final delivery PR directly from its settled, independently reviewed execution branch into the bound official target branch. Other open issues in the same repository do not block it. Never merges, never accepts an unreviewed or unsettled candidate, and reuses or updates that issue PR on retry. Only call from the registered manager main session of the space that took over the issue.',
     parameters: {
       main: { type: 'string', required: true, description: 'Main issue reference: owner/repo#N or https://github.com/owner/repo/issues/N' },
       target: { type: 'string', description: 'Official target branch; defaults to the bound dev branch and must match it when provided' },
@@ -3561,6 +3593,85 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     },
   }))
 
+  function releaseContext(args, agent) {
+    const resolve = () => resolveMainTarget({ store, intakeStore, workspaceRegistry: svc('workspaceRegistry'), agent, reference: args.main })
+    const original = resolve()
+    const checkCurrent = () => {
+      const current = resolve()
+      if (!canActInSpace(current.space.id) || current.space.id !== original.space.id || current.intake.id !== original.intake.id
+        || JSON.stringify(current.intake.plan) !== JSON.stringify(original.intake.plan)
+        || JSON.stringify(allSpaceRepos(current.space)) !== JSON.stringify(allSpaceRepos(original.space))) {
+        throw new Error('空间、主单或仓库绑定发生变化，未执行发布或部署。')
+      }
+    }
+    checkCurrent()
+    return { ...original, checkCurrent }
+  }
+
+  svc('tools').register(defineTool({
+    name: 'hive_publish_release',
+    description: 'Publish one required release for the exact candidate only after verifying original issue requirement, independent publish authorization (policy or native 批准发布 turn) and real target readback. Never grants or substitutes deploy authorization.',
+    parameters: {
+      main: { type: 'string', required: true, description: 'Main issue reference: owner/repo#N or https://github.com/owner/repo/issues/N' },
+      repo: { type: 'string', required: true, description: 'Bound repository full identity host/owner/repo' },
+      target: { type: 'string', required: true, description: 'Exact formal target branch matching bound devBranch' },
+      tag: { type: 'string', description: 'Optional explicit release tag; must match the tag stated in the original issue (never guessed from branch name)' },
+      candidate: { type: 'string', required: true, description: 'Exact 40 or 64 hex candidate commit SHA' },
+      issue: { type: 'string', description: 'Optional original requirement issue reference inside the bound repo (defaults to the main issue)' },
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true, properties: { action: { type: 'string', required: true }, state: { type: 'string', required: true } } },
+      render: (_args, value) => renderReleaseDeployResult(value),
+    },
+    async execute(args, exec) {
+      const agent = exec?.agent
+      const resolved = releaseContext(args, agent)
+      return runReleaseAction({
+        action: 'publish', checkCurrent: resolved.checkCurrent,
+        args,
+        space: resolved.space,
+        mainIntake: resolved.intake,
+        agent,
+        intakeStore,
+        policyStore: startAuthorizationStore,
+        recordStore: releaseDeployStore,
+        adapters: releaseAdapters,
+        allSpaceRepos,
+      })
+    },
+  }))
+  svc('tools').register(defineTool({
+    name: 'hive_deploy_release',
+    description: 'Deploy one required environment for the exact candidate only after verifying original issue requirement, independent deploy authorization (policy or native 批准部署 ... environment= turn) and real deploy target readback. Publish or merge permission never authorizes deploy.',
+    parameters: {
+      main: { type: 'string', required: true, description: 'Main issue reference: owner/repo#N or https://github.com/owner/repo/issues/N' },
+      repo: { type: 'string', required: true, description: 'Bound repository full identity host/owner/repo' },
+      target: { type: 'string', required: true, description: 'Exact formal target branch matching bound devBranch' },
+      candidate: { type: 'string', required: true, description: 'Exact 40 or 64 hex candidate commit SHA' },
+      environment: { type: 'string', required: true, description: 'Exact deployment environment matching the original issue requirement and native approval' },
+      issue: { type: 'string', description: 'Optional original requirement issue reference inside the bound repo (defaults to the main issue)' },
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true, properties: { action: { type: 'string', required: true }, state: { type: 'string', required: true } } },
+      render: (_args, value) => renderReleaseDeployResult(value),
+    },
+    async execute(args, exec) {
+      const agent = exec?.agent
+      const resolved = releaseContext(args, agent)
+      return runReleaseAction({
+        action: 'deploy', checkCurrent: resolved.checkCurrent,
+        args,
+        space: resolved.space,
+        mainIntake: resolved.intake,
+        agent,
+        intakeStore,
+        policyStore: startAuthorizationStore,
+        recordStore: releaseDeployStore,
+        adapters: releaseAdapters,
+        allSpaceRepos,
+      })
+    },
+  }))
   svc('tools').register(defineTool({
     name: 'hive_settle_main_issue',
     description: 'Re-verify every in-scope repository\'s real delivery and close the main issue ONLY when all are proved usable. Partial deliveries keep the main issue OPEN and refresh the delivery summary (per-repo PR, actual versions, changes, remaining risks). Never closes on partial authorization and never resends an uncertain close.',

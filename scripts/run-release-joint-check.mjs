@@ -388,7 +388,7 @@ async function main() {
     const conflicted = await sceneA.request(makeAdapter())
     check('J07', '已创建后目标冲突：保持待处置，不回退不关闭不重递', 'held TARGET_CONFLICT', { held: conflicted.held, reason: conflicted.reason, status: conflicted.record.status, extraCreates: createCount() - createsBeforeConflict }, conflicted.held === true && conflicted.reason === 'TARGET_CONFLICT' && conflicted.record.status === 'created' && createCount() - createsBeforeConflict === 0)
 
-    mark('J08: single-issue passes; open multi-issue refuses; closed history does not block (scene d/e/f)')
+    mark('J08: single-issue passes; open multi-issue sibling does not block; closed history does not block (scene d/e/f)')
     const sceneD = await buildScene('d', { file: 'feat-d.js', content: 'export const d = true\n' })
     await sceneD.passReview(sceneD.candidate, 42)
     const single = await sceneD.request(makeAdapter())
@@ -401,8 +401,9 @@ async function main() {
       startRequested: false,
     })
     let multiIssueError = null
-    try { await sceneD.request(makeAdapter()) } catch (error) { multiIssueError = error }
-    check('J08b', '同仓第二张未关闭工单：Q114 多单门禁拒绝', 'MULTI_ISSUE_TAKEOVER', { code: multiIssueError?.code ?? null }, multiIssueError?.code === 'MULTI_ISSUE_TAKEOVER')
+    let siblingResult = null
+    try { siblingResult = await sceneD.request(makeAdapter()) } catch (error) { multiIssueError = error }
+    check('J08b', '同仓第二张未关闭工单：不单独拒绝直提（本单仍复用自身登记）', 'no rejection; own PR reused', { code: multiIssueError?.code ?? null, reused: siblingResult?.reused ?? null }, multiIssueError === null && siblingResult?.reused === true)
     const sceneF = await buildScene('f', { file: 'feat-f.js', content: 'export const f = true\n' })
     await sceneF.passReview(sceneF.candidate, 42)
     sceneF.intakeStore.takeOver({
