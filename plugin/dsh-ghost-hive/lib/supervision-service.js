@@ -822,13 +822,16 @@ export function createSupervisionService({
             && row.record.spaceId === task.record.spaceId ? row : null
         }
         let current = currentRole()
-        const original = current?.targetInput?.target
-        if (task.role === 'repo-owner' && original?.evidenceContext?.tests?.length) {
+        // A handoff can change the requirement's execution stage during Git reads.
+        // Retry once from fresh bindings. Never attach stale proof to a moving target.
+        for (let attempt = 0; task.role === 'repo-owner' && attempt < 2; attempt++) {
+          const original = current?.targetInput?.target
+          if (!original?.evidenceContext?.tests?.length || !original.requirement?.complete) break
           const snapshot = await ownerTestSnapshot(original, listExecutorTasks(), worktreeStore, readEvents, tasks)
           current = currentRole()
-          if (snapshot && isDeepStrictEqual(original, current?.targetInput?.target)) {
-            current.targetInput.target.evidenceContext.tests = snapshot
-          }
+          if (!isDeepStrictEqual(original, current?.targetInput?.target)) continue
+          current.targetInput.target.evidenceContext.tests = snapshot
+          break
         }
         if (!current) { selected.skipped.push({ issueKey: target.issueKey, reason: 'target-changed' }); return null }
         task = { ...task, ...current, events: task.events }

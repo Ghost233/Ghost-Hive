@@ -25,6 +25,12 @@ test('owner supervision gets scoped native test receipts, never raw commands or 
   assert.deepEqual(evidence().tests, [{ issueKey: execution.issueKey, branch: run.branch, head: run.head, callSeq: 51, exitCode: 1 }])
   const prompt = buildSupervisionPrompt({ target: { role: 'repo-owner', evidenceContext: evidence() } })
   assert.match(prompt, /原生前台测试登记摘要.*不证明具体命令/)
+  const pending = buildSupervisionPrompt({ target: { role: 'repo-owner', evidenceContext: evidence({ testRuns: [] }) } })
+  for (const snapshot of [pending, prompt]) {
+    assert.match(snapshot, /原生测试回执.*工作树.*缺少.*unreadable/)
+  }
+  assert.doesNotMatch(pending, /"exitCode"|"callSeq"/)
+  assert.doesNotMatch(buildSupervisionPrompt({ target: { role: 'executor' } }), /本仓各单的原生测试回执/)
   assert.match(prompt, /角色绑定的仓库工作区/)
   assert.doesNotMatch(prompt, /当前目标工作目录就是实际受管执行工作树/)
   assert.match(prompt, /"exitCode":1/)
@@ -318,6 +324,20 @@ test('owner scan binds the native test to the cited requirement and checks the r
     return f.calls.observe.find(x => x.role === 'repo-owner')
   }
   assert.deepEqual((await checkOwner()).evidenceContext.tests[0].markedCommandRange, [10, 21])
+  const priorStatus = f.record.status
+  let reads = 0
+  duringProof = () => { reads++; f.record.status = 'settled' }
+  const settled = await checkOwner()
+  assert.match(settled.requirement.text, /执行状态=settled/)
+  assert.deepEqual(settled.evidenceContext.tests[0].markedCommandRange, [10, 21])
+  assert.equal(reads, 2)
+  reads = 0
+  duringProof = () => { f.record.status = ++reads % 2 ? priorStatus : 'settled' }
+  const unstable = await checkOwner()
+  assert.equal(reads, 2)
+  assert.equal(unstable.evidenceContext.tests[0].markedCommandRange, undefined)
+  assert.equal(unstable.evidenceContext.tests[0].cleanAtScan, undefined)
+  f.record.status = priorStatus
   duringProof = () => { f.space.repo.owner.sessionId = 'replacement' }
   assert.equal(await checkOwner(), undefined, 'the old owner is not inspected after replacement')
   f.space.repo.owner.sessionId = 'owner-session'
