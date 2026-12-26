@@ -384,7 +384,9 @@ export function openCapacityBackfill({
             return { issueKey: entry.issueKey, deliveryId, ok: false, error: spaceLifecycleHold(lifecycleNow) ?? '空间生命周期已变更', prepared: false, stopped: 'space-lifecycle' }
           }
           const result = await dispatch({ entry, space, intake: record, slot: entry.slot, deliveryId, resume: resumePlan, instruction: resumePlan?.instruction ?? null })
-          return { issueKey: entry.issueKey, deliveryId, ok: true, sessionId: result?.sessionId ?? null, seat: result?.seats?.at(-1)?.status ?? null, prepared: true }
+          const deliveries = Array.isArray(result?.deliveries) ? result.deliveries : []
+          const deliveryStatus = (deliveries.find(item => item?.id === deliveryId) ?? deliveries.at(-1))?.status ?? null
+          return { issueKey: entry.issueKey, deliveryId, ok: true, sessionId: result?.sessionId ?? null, seat: result?.seats?.at(-1)?.status ?? null, deliveryStatus, prepared: true }
         } catch (error) {
 
           return { issueKey: entry.issueKey, deliveryId, ok: false, error: String(error?.message ?? error), prepared: true }

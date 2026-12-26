@@ -1009,12 +1009,15 @@ export async function dispatchIssueExecution({
       // Run the synchronous policy guard after the final asynchronous callback.
       if (verdict?.proceed !== false && stillAllowed && !stillAllowed()) verdict = { proceed: false, reason: '开工许可或来源已变更' }
       if (verdict?.proceed === false) {
+        const releaseReason = typeof verdict.releaseReason === 'string' && verdict.releaseReason !== ''
+          ? verdict.releaseReason
+          : 'manual-gate-latched-precheck'
         executionStore.releaseSeat(record.id, {
-          reason: 'manual-gate-latched-precheck',
+          reason: releaseReason,
           evidence: { ...(verdict.evidence ?? {}), deliveryId: requestedDelivery ?? record.dispatchId },
         })
         const error = new Error('投递前人工门闩落下，取消本轮：' + String(verdict.reason ?? 'manual hold'))
-        error.code = 'MANUAL_HELD_CANCELLED'
+        error.code = releaseReason === 'ci-wait-invalidated-precheck' ? 'CI_WAIT_INVALIDATED_CANCELLED' : 'MANUAL_HELD_CANCELLED'
         throw error
       }
     }

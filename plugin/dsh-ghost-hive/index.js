@@ -98,6 +98,10 @@ import { createManagedPollService } from './lib/managed/poll-service.js'
 import { openPrFollowupStore } from './lib/pr-followup/store.js'
 import { createPrFollowupService } from './lib/pr-followup/service.js'
 import { createAutomationService } from './lib/automation/event-service.js'
+import { openCiStore } from './lib/ci/store.js'
+import { createCiFollowUpService } from './lib/ci/follow-up.js'
+import { createExecutorFollowUpService, openExecutorFollowUpStore } from './lib/ci/executor-followup.js'
+import { createGhCiCheckReader } from './lib/ci/github.js'
 import { openDownstreamReworkStore } from './lib/downstream-rework-store.js'
 import { planReworkFromStores, executeDownstreamRework, downstreamDeliveryGate, completeIncrementalRepair } from './lib/downstream-rework.js'
 import { createGhDownstreamReworkAdapter } from './lib/downstream-rework-adapter.js'
@@ -813,6 +817,10 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   const pollStore = openManagedPollStore(path.join(stateDir, 'managed-poll.json'))
   // #154 associated-PR review/merge follow-up keeps its own durable seen/handoff ledger.
   const prFollowupStore = openPrFollowupStore(path.join(stateDir, 'pr-followup.json'))
+  // #155 current-candidate CI waits and investigation receipts are durable and separate.
+  const ciStore = openCiStore(path.join(stateDir, 'ci-follow-up.json'))
+  // #171 one-shot executor follow-ups are durable and separate from CI watches.
+  const followUpStore = openExecutorFollowUpStore(path.join(stateDir, 'follow-ups.json'))
   const worktreeStore = openWorktreeStore(path.join(stateDir, 'worktrees.json'))
   // T46a: read receipts bind to the material revision the reader saw. They are
   // not approvals and never extend the event history's retention.
@@ -871,6 +879,29 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     timeoutMs: config?.startAuthorizationTimeoutMs,
   })
   const capacity = { capacityBackfill: null, capacityService: null }
+  // #171: one-shot follow-up re-reads current execution/space/CI facts at due
+  // time and at dispatch precheck; it only asks the unified scheduler to tick.
+  const executorFollowUps = createExecutorFollowUpService({
+    store: followUpStore, hiveStore: store, intakeStore, executionStore,
+    now: () => Date.now(),
+    gateOpen: () => lifecycle.canAct(),
+    spaceLifecycle: spaceId => {
+      const space = store.getSpace(spaceId)
+      return space ? spaceLifecycleOf(space) : 'missing'
+    },
+    ciEvidence: (repoKey, number, record) => ciFollowUp.evidenceFor(repoKey, number, record, { currentHead: headCommitOf(record?.worktreePath) }),
+    refreshCi: async ({ repoKey, number }) => {
+      const observation = await ciFollowUp.refresh({ repoKey, number })
+      await ciFollowUp.flush()
+      return observation
+    },
+    requestTick: async () => {
+      const current = capacity.capacityService
+      if (!current || typeof current.tick !== 'function') return { granted: [], results: [] }
+      return current.tick()
+    },
+    logger: svc('logger'),
+  })
   let diagnosticsService = null
   let remoteService = null
   let autoReviewCoordinator = null
@@ -939,13 +970,45 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   const reworkStore = openDownstreamReworkStore(path.join(stateDir, 'rework.json'))
   // #161 owner parallel arrangement ledger; local scheduling metadata only.
   const arrangementStore = openOwnerArrangementStore(path.join(stateDir, 'owner-arrangements.json'))
-  const mergeAdapter = () => createGhIntegrationMergeAdapter({ exec: execFileAsync, env: process.env })
-  const issueAdapter = () => createGhIntegrationSettleAdapter({ exec: execFileAsync, env: process.env })
   // T57a: the disable window survives the plugin fiber. On dispose we snapshot
   // in-flight work; on the next activation the gate stays closed until a
   // reconciliation and an explicit manual resume.
   const lifecyclePath = typeof config?.lifecyclePath === 'string' && config.lifecyclePath.trim() !== '' ? config.lifecyclePath.trim() : path.join(stateDir, 'lifecycle.json')
   const lifecycle = openLifecycleGate(lifecyclePath)
+  const mergeAdapter = () => createGhIntegrationMergeAdapter({ exec: execFileAsync, env: process.env })
+  const issueAdapter = () => createGhIntegrationSettleAdapter({ exec: execFileAsync, env: process.env })
+  // M4 #155: CI observations update this ledger without a model. Only a pending
+  // current-candidate required-check failure asks the unified capacity scheduler
+  // to resume the current effective executor; delivery receipt closes the wake.
+  const ciFollowUp = createCiFollowUpService({
+    store: ciStore, executionStore, executionPrStore,
+    readChecks: typeof config?.ciReadChecks === 'function'
+      ? config.ciReadChecks
+      : createGhCiCheckReader({ exec: execFileAsync, env: process.env }),
+    // Reuse the same read-only, repository-bound credential route as PR/merge
+    // adapters for branch protection; no ambient account fallback.
+    readProtection: typeof config?.ciReadProtection === 'function'
+      ? config.ciReadProtection
+      : request => mergeAdapter().readProtection(request),
+    // A newer active direct-final candidate also makes an older watch stale.
+    latestCandidateOf: (repoKey, number) => {
+      try { return releaseStore.getActiveByIssue(repoKey, number)?.candidate?.commit ?? null } catch { return null }
+    },
+    // Existing background timer cadence; refresh is keyless/model-free.
+    canAct: () => lifecycle.canAct(),
+    spaceLifecycle: spaceId => {
+      const space = store.getSpace(spaceId)
+      return space ? spaceLifecycleOf(space) : 'missing'
+    },
+    requestTick: async () => {
+      const current = capacity.capacityService
+      if (!current || typeof current.tick !== 'function') return { granted: [], results: [] }
+      return current.tick()
+    },
+    // #171: current-candidate waits completing early may advance an active
+    // executor follow-up once through the same unified scheduler tick.
+    onObserved: ({ repoKey, number }) => executorFollowUps.onCiObserved(repoKey, number) === true,
+  })
   const cleanupStore = config?.autoCleanup === true ? openCleanupStore(path.join(stateDir, 'cleanup.json')) : null
   const cleanupStores = { worktreeStore, iterationStore, executionStore, reviewStore, adjudicationStore, mainSettleStore, finalMergeStore }
   const canActInSpace = spaceId => {
@@ -1283,6 +1346,9 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     // Recovery of deferred first-candidate reviews is a controlled retry of
     // queued work only; it never touches manual pool entries or wakes managers.
     autoReviewCoordinator?.retryPending?.().catch(error => { try { svc('logger')?.warn?.('dsh-ghost-hive auto review retry: ' + String(error?.message ?? error)) } catch { /* logger optional */ } })
+    // #155: piggyback the existing periodic cadence; lifecycle/active-space
+    // gates are enforced inside backgroundTick, and CI observations need no model.
+    ciFollowUp.backgroundTick().catch(() => {})
   }, PERIODIC_TICK_MS)
   periodicTimer.unref?.()
   // #174 scheduled repository-description version checks. This is the plugin's
@@ -1450,7 +1516,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   const startupScan = setTimeout(() => { reminders.scan(); resumePendingAdjudications(); resumePendingReviews() }, 1500)
   startupScan.unref?.()
   // 注销插件时取消合并后的回调与定时器（提醒的重试定时器由 dispose 统一清理）。
-  ctx.effect?.(() => () => { clearTimeout(startupScan); clearInterval(periodicTimer); clearInterval(retentionTimer); clearInterval(repoCheckTimer); clearInterval(diagnosisRecoveryTimer); repoDescriptions.dispose(); discoveryLoop.stop(); discovery.dispose(); managedPoll.dispose(); automation.dispose(); workRecordRecovery.dispose(); reminders.dispose(); supervision.dispose() }, 'ghost-hive: reminder, periodic report, repo check, discovery, retention, diagnosis recovery and supervision timers')
+  ctx.effect?.(() => () => { clearTimeout(startupScan); clearInterval(periodicTimer); clearInterval(retentionTimer); clearInterval(repoCheckTimer); clearInterval(diagnosisRecoveryTimer); repoDescriptions.dispose(); discoveryLoop.stop(); discovery.dispose(); managedPoll.dispose(); automation.dispose(); executorFollowUps.dispose(); workRecordRecovery.dispose(); reminders.dispose(); supervision.dispose() }, 'ghost-hive: reminder, periodic report, repo check, discovery, retention, diagnosis recovery and supervision timers')
 
   const connectCapacity = scope => {
     Object.assign(capacity, createCapacityService(scope, {
@@ -1469,6 +1535,17 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       modelForRole,
       nativeServices: () => ({ sessionController: svc('sessionController'), agents: svc('agents'), subagents: svc('subagents'), jobs: svc('jobs') }),
     }, { ...config, startAuthorization, consult, lifecycleGate: lifecycle, capacitySettingsPath: config?.capacitySettingsPath ?? path.join(stateDir, 'capacity.json'),
+      capacityCiEvidence: typeof config?.capacityCiEvidence === 'function'
+        ? config.capacityCiEvidence
+        : (intake, record, currentHead) => ciFollowUp.evidenceFor(intake.repoKey, intake.number, record, { currentHead }),
+      capacityFollowUpEvidence: typeof config?.capacityFollowUpEvidence === 'function'
+        ? config.capacityFollowUpEvidence
+        : (intake, record, currentHead, ci) => executorFollowUps.evidenceFor(intake.repoKey, intake.number, record, { ci }),
+      capacityOnResumeDelivered: (payload) => {
+        ciFollowUp.noteResumeDelivered(payload)
+        executorFollowUps.noteResumeDelivered(payload)
+        if (typeof config?.capacityOnResumeDelivered === 'function') config.capacityOnResumeDelivered(payload)
+      },
       capacityOnResumed: config?.capacityOnResumed ?? (({ record, deliveryId }) => {
         diagnosis.markContinuationDelivered({ issueKey: record.issueKey, requestId: record.safeWait?.requestId ?? null, deliveryId })
       }) }))
@@ -1515,6 +1592,9 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       return backfill.snapshot().free > 0 ? { allowed: true } : { allowed: false, reason: 'capacity' }
     },
   })
+  // #171 restore timers and reconcile persisted follow-ups against actual
+  // delivery/CI/execution state after boot; never blindly resend.
+  try { executorFollowUps.start()?.catch?.(() => {}) } catch (error) { try { svc('logger')?.warn?.('dsh-ghost-hive follow-up start: ' + String(error?.message ?? error)) } catch { /* optional */ } }
 
   diagnosticsService = registerHiveDiagnosticsRemote(ctx, {
     store,
@@ -1531,7 +1611,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     nativeServices: () => ({ sessionController: svc('sessionController'), agents: svc('agents'), subagents: svc('subagents'), jobs: svc('jobs') }),
   })
   diagnosticsService.capacityService = capacity.capacityService
-  registerClearDataCommand(ctx, { store, intakeStore, executionStore, worktreeStore, reminders, consult, workRecordStore, pollStore, prFollowupStore, automationStore: automation.store, pollService: managedPoll, exchange, managerHandoverStore, ownerHandoverStore, repoDescriptions, lifecycle, discovery, deliveryReuse, reviewPool, arrangementStore, stateDir })
+  registerClearDataCommand(ctx, { store, intakeStore, executionStore, worktreeStore, reminders, consult, workRecordStore, pollStore, prFollowupStore, ciStore, followUpStore, automationStore: automation.store, pollService: managedPoll, exchange, managerHandoverStore, ownerHandoverStore, repoDescriptions, lifecycle, discovery, deliveryReuse, reviewPool, arrangementStore, stateDir })
   const toMainIssueRef = value => {
     const match = String(value ?? '').match(/^[^/]+\/([^/]+)\/([^/]+)#([1-9][0-9]*)$/)
     return match ? `${match[1]}/${match[2]}#${match[3]}` : value
@@ -3490,7 +3570,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       const target = resolveFinalCandidateTarget({ store, intakeStore, workspaceRegistry: ctx.workspaceRegistry, agent: exec.agent, reference: args.main, requirePlan: false })
       if (!canActInSpace(target.space.id)) throw new Error('Hive 或该空间已暂停或停用，未直提最终 PR。')
       const requested = typeof args.target === 'string' && args.target.trim() !== '' ? args.target.trim() : (target.space.repo?.devBranch?.name ?? '')
-      return requestFinalPr({
+      const result = await requestFinalPr({
         space: target.space,
         intake: target.intake,
         intakeStore,
@@ -3502,6 +3582,10 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         iterationStore,
         exec: execFileAsync,
       })
+      // Confirmed create/update of the direct final candidate can now be followed
+      // by the background CI refresh. Failures to read protection never undo the PR.
+      await ciFollowUp.trackPullRequest(result, { kind: 'direct-final-pr', originUrl: target.space.repo?.remote?.url ?? null })
+      return result
     },
   }))
 
@@ -3577,7 +3661,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         space: target.space, intake: target.intake, agent: exec.agent, expectedRepoKey: target.intake.repoKey,
         workspaceRegistry: svc('workspaceRegistry'), sessionController: svc('sessionController'), intakeStore, signal: exec.signal,
       })
-      return createExecutionPr({
+      const result = await createExecutionPr({
         space: target.space,
         intake: target.intake,
         executionStore,
@@ -3587,6 +3671,10 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         prAdapter: createGhExecutionPrAdapter({ exec: execFileAsync, env: process.env }),
         exec: execFileAsync,
       })
+      // A confirmed execution PR carries the current reviewed candidate; link
+      // it to the durable CI watch when readable protection names required checks.
+      await ciFollowUp.trackPullRequest(result, { kind: 'execution-pr', originUrl: target.space.repo?.remote?.url ?? null })
+      return result
     },
   }))
 
@@ -4860,6 +4948,32 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       })
     },
   }))
+  // #171: executor schedules one one-shot follow-up for this own issue. No periodic
+  // or cross-issue request; the scheduled timer only re-checks real CI/execution state.
+  svc('tools').register(defineTool({
+    name: 'hive_schedule_followup',
+    description: 'Schedule one one-shot follow-up for THIS issue from its current effective executor main session, then end the current turn while waiting for CI. At due time Hive re-reads the persisted execution, issue/space lifecycle and current-candidate CI facts; early CI completion, due time and background polling share one idempotent delivery key and advance at most once. Unmet waits keep waiting on the original issue and never reopen development. Rejects non-current executor, subagents, other issues, inactive spaces, manually held/cancelled/paused tasks, and invalid, too-long or periodic requests. Never accepts a repeat/interval schedule.',
+    parameters: {
+      reference: { type: 'string', required: true, description: 'Full target issue reference for this own issue: owner/repo#N or https://github.com/owner/repo/issues/N' },
+      delaySeconds: { type: 'number', required: true, description: 'One-shot delay in whole seconds, from 1 up to 86400 (24 hours). Periodic/repeating schedules are not supported.' },
+      note: { type: 'string', description: 'Optional short note (max 500 chars) describing what to re-check when the follow-up fires.' },
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true, properties: { followUp: { type: 'object', additionalProperties: true, required: true } } },
+      render: (_args, value) => {
+        const f = value.followUp ?? {}
+        return [{ type: 'text', text: '已安排一次性跟进（' + (f.issueKey ?? '') + '）：将于 ' + (f.dueAt ?? '') + ' 到期重核当前候选 CI 与执行现场；到期未满足时仍按 Issue 等待，不会重复推进。' }]
+      },
+    },
+    async execute(args, exec) {
+      return executorFollowUps.schedule({
+        agent: exec?.agent,
+        reference: args.reference,
+        delaySeconds: args.delaySeconds,
+        note: args.note,
+      })
+    },
+  }))
   svc('tools').register(defineTool({
     name: 'hive_read_work_records',
     description: 'Read all comments on one already-managed issue together with local work-record states, grouped by host-bound role/node placement (allocation, review, delivery, execution, oversight). Returns each record source and basis, pre-merge development/review/applicable joint-verification evidence, and separate merge/release/deploy receipts. Uses the real stored comment receipt (URL anchor), author and exact sanitized body to distinguish automatic records from same-account human comments or copies; a matching marker without a trusted receipt is reported as an unconfirmed candidate, not automatic. Reading comments never grants permission or redispatches work. Raw human comment bodies are redacted before return. Readback does not write comments.',
@@ -4978,5 +5092,5 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     },
   }))
 
-  return Object.assign(capacity, { periodicReports, managedPoll, prFollowup, automation, pollHub: managedPoll.hub, deliveryReuse, cleanupService, cleanupAfterSettlement })
+  return Object.assign(capacity, { periodicReports, managedPoll, prFollowup, ciFollowUp, executorFollowUps, followUpStore, automation, pollHub: managedPoll.hub, deliveryReuse, cleanupService, cleanupAfterSettlement })
 }

@@ -14,6 +14,8 @@ import { openWorkRecordStore } from '../plugin/dsh-ghost-hive/lib/work-record/st
 import { openManagedPollStore } from '../plugin/dsh-ghost-hive/lib/poll/store.js'
 import { openPrFollowupStore } from '../plugin/dsh-ghost-hive/lib/pr-followup/store.js'
 import { openAutomationStore } from '../plugin/dsh-ghost-hive/lib/automation/store.js'
+import { openCiStore } from '../plugin/dsh-ghost-hive/lib/ci/store.js'
+import { openExecutorFollowUpStore } from '../plugin/dsh-ghost-hive/lib/ci/executor-followup.js'
 import { createReminderService } from '../plugin/dsh-ghost-hive/lib/reminders.js'
 import { createConsultService } from '../plugin/dsh-ghost-hive/lib/consult.js'
 import { openReviewPool } from '../plugin/dsh-ghost-hive/lib/scheduler.js'
@@ -51,6 +53,10 @@ function setup() {
   workRecordStore.save({ workKey, issueKey: 'github.com/acme/example#1', ref: { key: 'github.com/acme/example#1', repoKey: 'github.com/acme/example' }, status: 'verified', markdown: 'comment\n<!-- ghost-hive-work-record v1 issue=github.com/acme/example#1 key=' + workKey + ' content=' + 'b'.repeat(64) + ' -->', gap: null, receipt: null, candidate: null })
   const pollStore = openManagedPollStore(path.join(stateDir, 'managed-poll.json'))
   pollStore.commitTarget({ issueKey: 'github.com/acme/example#1', spaceId: space.id, initializedAt: '2026-12-25T00:00:00Z', lastCheckedAt: '2026-12-25T00:01:00Z', lastSuccessAt: '2026-12-25T00:01:00Z', lastError: null, seenComments: { '100': { status: 'baseline' } }, lastCommentId: '100', lastFactFingerprint: 'facts-before', lastReviewFingerprint: 'review-before', lastDecision: 'continue' }, [{ id: 'github.com/acme/example#1/comment/101', issueKey: 'github.com/acme/example#1', kind: 'comment', at: '2026-12-25T00:01:00Z', summary: '待确认' }])
+  const ciStore = openCiStore(path.join(stateDir, 'ci-follow-up.json'))
+  ciStore.put('github.com/acme/example#1', { issueKey: 'github.com/acme/example#1', repoKey: 'github.com/acme/example', number: 1, spaceId: space.id, prNumber: 42, candidateSha: 'a'.repeat(40), requiredChecks: ['build'], checks: {}, waits: {}, wake: null, lastInvestigated: null, nextWaitSeq: 1, nextWakeSeq: 1, createdAt: '2026-12-25T00:00:00Z', updatedAt: '2026-12-25T00:00:00Z', history: [] })
+  const followUpStore = openExecutorFollowUpStore(path.join(stateDir, 'follow-ups.json'))
+  followUpStore.put({ id: 'followup-1-1', issueKey: 'github.com/acme/example#1', repoKey: 'github.com/acme/example', number: 1, spaceId: space.id, executionId: 'execution-1', sessionId: 'session-1', status: 'scheduled', dueAt: '2026-12-25T00:05:00Z', deliveryIdBase: 'hive-followup-1-abc', history: [] })
   const automationStore = openAutomationStore(path.join(stateDir, 'automation.json'))
   automationStore.upsertRule({ id: 'clear-rule', spaceId: space.id, target: { sessionId: 'sess-clear' } })
   const prFollowupStore = openPrFollowupStore(path.join(stateDir, 'pr-followup.json'))
@@ -61,8 +67,8 @@ function setup() {
   })
   let runtimeResets = 0
   const pollService = { resetRuntime() { runtimeResets += 1 } }
-  const handler = createClearDataHandler({ store, stateDir, userQuestions, workRecordStore, pollStore, prFollowupStore, automationStore, pollService })
-  return { root, stateDir, externalDir, store, space, workRecordStore, pollStore, prFollowupStore, automationStore, answer, calls, userQuestions, handler, resetCount: () => runtimeResets }
+  const handler = createClearDataHandler({ store, stateDir, userQuestions, workRecordStore, pollStore, prFollowupStore, ciStore, followUpStore, automationStore, pollService })
+  return { root, stateDir, externalDir, store, space, workRecordStore, pollStore, prFollowupStore, ciStore, followUpStore, automationStore, answer, calls, userQuestions, handler, resetCount: () => runtimeResets }
 }
 
 test('/hive-clear-data rejects paths or extra arguments without asking or clearing', async () => {
@@ -108,6 +114,11 @@ test('/hive-clear-data only clears Hive data and cache after exact human confirm
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(env.stateDir, 'pr-followup.json'), 'utf8')), { version: 1, watches: {}, events: {}, handoffs: {} })
   assert.deepEqual(env.automationStore.snapshot(), { version: 1, rules: {}, deliveries: {}, activation: null }, '自动化规则与投递台账随 Hive 数据一起清除')
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(env.stateDir, 'automation.json'), 'utf8')), { version: 1, rules: {}, deliveries: {}, activation: null })
+  assert.deepEqual(env.ciStore.list(), [], 'CI 等待与排查回执台账随 Hive 数据一起清除')
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(env.stateDir, 'ci-follow-up.json'), 'utf8')), { version: 1, watches: {} })
+  assert.deepEqual(env.followUpStore.list(), [], '执行者一次性跟进台账随 Hive 数据一起清除')
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(env.stateDir, 'follow-ups.json'), 'utf8')), { version: 1, nextSeq: 1, records: {} })
+  assert.equal(confirmed.text.includes('一次性跟进台账'), true)
   assert.equal(fs.existsSync(path.join(env.stateDir, 'hive-cache')), false)
   assert.equal(fs.existsSync(path.join(env.stateDir, 'spaces.json')), true)
   assert.equal(fs.readFileSync(path.join(env.externalDir, 'note.md'), 'utf8'), 'keep external memory')

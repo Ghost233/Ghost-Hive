@@ -264,6 +264,20 @@ export function createCapacityService(ctx, deps, config = {}) {
     } catch { return null }
   }
   const resumeScreenEvidenceOf = typeof config.capacityResumeScreenEvidence === 'function' ? config.capacityResumeScreenEvidence : () => null
+  // M4 #155: current-candidate CI evidence is derived from the durable CI
+  // ledger, never from caller-supplied flags on the queue entry.
+  const ciEvidenceOf = typeof config.capacityCiEvidence === 'function' ? config.capacityCiEvidence : null
+  function ciEvidenceFor(intakeRecord, executionRecord, currentHead = undefined) {
+    if (!ciEvidenceOf) return null
+    try { return ciEvidenceOf(intakeRecord, executionRecord, currentHead) ?? null } catch { return null }
+  }
+  // #171: executor-scheduled one-shot follow-up evidence, re-read from the
+  // durable follow-up ledger and the current CI facts on every screen/precheck.
+  const followUpEvidenceOf = typeof config.capacityFollowUpEvidence === 'function' ? config.capacityFollowUpEvidence : null
+  function followUpEvidenceFor(intakeRecord, executionRecord, currentHead = undefined, ci = null) {
+    if (!followUpEvidenceOf) return null
+    try { return followUpEvidenceOf(intakeRecord, executionRecord, currentHead, ci) ?? null } catch { return null }
+  }
   const reviewOfIssue = (repoKey, number) => reviewStore?.getLatestByIssue?.(repoKey, number) ?? null
   const sameWaitContext = (wait, record) => wait.sessionId === record.sessionId
     && wait.worktreePath === record.worktreePath
@@ -327,7 +341,14 @@ export function createCapacityService(ctx, deps, config = {}) {
 
   function screenResume(entry, intakeRecord, executionRecord, { readOnly = false } = {}) {
     const effectiveIntake = withOwningPlan(intakeRecord, intakeStore)
-    const evidence = resumeScreenEvidenceOf(entry, intakeRecord, executionRecord) ?? { headCommit: headCommitOf(executionRecord.worktreePath) }
+    const evidence = {
+      ...(resumeScreenEvidenceOf(entry, intakeRecord, executionRecord) ?? { headCommit: headCommitOf(executionRecord.worktreePath) }),
+    }
+    const head = headCommitOf(executionRecord.worktreePath)
+    const ci = ciEvidenceFor(intakeRecord, executionRecord, head)
+    if (ci) evidence.ci = ci
+    const followup = followUpEvidenceFor(intakeRecord, executionRecord, head, ci)
+    if (followup) evidence.followup = followup
     const record = trackDependencyWait(executionRecord, effectiveIntake, { readOnly: readOnly === true })
     const base = planResume({ record, intake: effectiveIntake, evidence })
     if (base.action === 'resume') return base
@@ -558,7 +579,14 @@ export function createCapacityService(ctx, deps, config = {}) {
         if (isGithubUnavailable(error)) await recordOfflineEpisode({ intake, error })
         throw skipResume('evidence-unreadable', '复核证据读取受阻，不知道则等待：' + String(error?.message ?? error).slice(0, 200))
       }
-     // The prompt, stable key and fingerprint all come from the FRESH decision.
+      if ((ciEvidenceOf || followUpEvidenceOf) && evidence && typeof evidence === 'object') {
+        const freshHead = headCommitOf(record.worktreePath) ?? evidence.headCommit ?? null
+        const ci = ciEvidenceFor(intake, record, freshHead)
+        if (ci) evidence = { ...evidence, ci }
+        const followup = followUpEvidenceFor(intake, record, freshHead, ci)
+        if (followup) evidence = { ...evidence, followup }
+      }
+      // The prompt, stable key and fingerprint all come from the FRESH decision.
       const currentIntake = intakeStore.listTakeovers().find(item => item.spaceId === intake.spaceId
         && item.repoKey === intake.repoKey && item.number === intake.number)
       if (!currentIntake || currentIntake.issueState === 'CLOSED'
@@ -630,6 +658,37 @@ export function createCapacityService(ctx, deps, config = {}) {
       if (gate?.active === true) return { proceed: false, reason: '人工门闩在复核期间落下：' + (gate.reason ?? 'stopped'), evidence: { manualGate: gate } }
       const openUserTurn = turns.find(turn => turn.endKind === null && turn.kind === 'user' && turn.userSeq !== null && !turn.hive)
       if (openUserTurn) return { proceed: false, reason: '实时人工回合进行中，不抢占', evidence: { openTurnSeq: openUserTurn.seq } }
+      // CI waits are checked after the native log read (another await crossed):
+      // a rerun success or a newer candidate between screening and write cancels
+      // this round without consuming its wake identity. Waiting items remain
+      // queued and are never dispatched merely because capacity became free.
+      if (resume && decision?.ci?.state === 'investigate') {
+        const head = headCommitOf(freshRecord.worktreePath)
+        const freshCi = head && ciEvidenceFor(intake, freshRecord, head)
+        if (!freshCi || freshCi.state !== 'investigate' || freshCi.wakeKey !== decision.ci.wakeKey) {
+          return {
+            proceed: false,
+            releaseReason: 'ci-wait-invalidated-precheck',
+            reason: '当前候选 CI 等待在复核期间已变化，本次不唤醒',
+            evidence: { ci: freshCi },
+          }
+        }
+      }
+      if (resume && decision?.followup?.state === 'ready') {
+        const freshHead = headCommitOf(freshRecord.worktreePath)
+        const freshCi = ciEvidenceFor(intake, freshRecord, freshHead)
+        const freshFollowUp = followUpEvidenceFor(intake, freshRecord, freshHead, freshCi)
+        if (!freshHead || !freshFollowUp || freshFollowUp.state !== 'ready'
+          || freshFollowUp.followupId !== decision.followup.followupId
+          || freshFollowUp.deliveryId !== decision.deliveryId) {
+          return {
+            proceed: false,
+            releaseReason: 'followup-invalidated-precheck',
+            reason: '一次性跟进在复核期间已变化或已推进，本次不重复唤醒',
+            evidence: { followUp: freshFollowUp, ci: freshCi },
+          }
+        }
+      }
       return { proceed: true }
     } : null
     // T44b: the SAME capacity gate guards regular and resume dispatch on the
@@ -763,6 +822,9 @@ export function createCapacityService(ctx, deps, config = {}) {
             next.handoffRecall = resolved
           }
         })
+        if (typeof config.capacityOnResumeDelivered === 'function') {
+          try { config.capacityOnResumeDelivered({ intake, record: current, delivery, decision, deliveryId }) } catch { /* delivery evidence already durable */ }
+        }
         if (typeof config.capacityOnResumed === 'function') {
           try {
             await config.capacityOnResumed({ record: executionStore.getByIssue(intake.repoKey, intake.number) ?? current, decision, deliveryId })
@@ -1163,6 +1225,10 @@ export function createCapacityService(ctx, deps, config = {}) {
     for (const promise of pending) {
       promise.then(async item => {
         if (!item?.ok || typeof item.sessionId !== 'string') return
+        // An explicitly rejected/unknown delivery was never admitted: clearing
+        // its seat is not evidence of a completed round and must not trigger an
+        // immediate automatic retry loop while the session is unavailable.
+        if (item.deliveryStatus === 'rejected' || item.deliveryStatus === 'unknown') return
         // A fast round may already have settled before dispatch returns its session ID.
         if (item.seat === 'released') {
           const record = executionStore.list().find(entry => `${entry.repoKey}#${entry.number}` === item.issueKey)

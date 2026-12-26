@@ -23,11 +23,14 @@ import crypto from 'node:crypto'
 import { execFileSync } from 'node:child_process'
 import { modelLimitEvidenceOf, planModelLimitWait } from './model-limits.js'
 import { executorReentryLines } from './skills/executor-protocol.js'
+import { buildCiInvestigationPrompt } from './ci/follow-up.js'
+import { buildExecutorFollowUpPrompt } from './ci/executor-followup.js'
 
 export const RESUME_STATES = new Set([
   'completed',
   'waiting-dependency',
   'waiting-decision',
+  'waiting-ci',
   'stopped',
   'no-evidence',
   'resumable',
@@ -547,6 +550,31 @@ export function classifyResume({ record, intake, evidence = {} } = {}) {
     return { state: 'waiting-decision', reason: '会话待用户答复：' + evidence.pendingInput.join(','), acceptance, fingerprint, evidenceSummary: { headCommit } }
   }
 
+  // 4b) 当前候选的 CI 等待/失败先于通用进展规则：只有 pending 的当前失败
+  //     唤醒排查；重跑成功只由 CI 台账解除对应等待，其他等待/阻塞仍在这里跳过。
+  // Evidence explicitly marked stale (worktree HEAD or latest PR candidate
+  // moved) is ignored for CI policy: an old candidate's wait/failure can never
+  // wake investigation on the new commit. Other blockers/generic progress rules
+  // remain independent.
+  const ci = evidence.ci && typeof evidence.ci === 'object' && evidence.ci.stale !== true ? evidence.ci : null
+  if (ci?.state === 'waiting') {
+    return { state: 'waiting-ci', reason: ci.reason ?? '当前候选 CI 等待未解除', acceptance, fingerprint, evidenceSummary: { headCommit }, ci }
+  }
+  if (ci?.state === 'investigate') {
+    return { state: 'resumable', reason: '当前候选必需检查失败，唤醒当前有效执行者实际排查：' + (ci.failedChecks ?? []).join('、'), acceptance, fingerprint, evidenceSummary: { headCommit }, ci }
+  }
+
+  // 4c) #171 执行者安排的一次性跟进：只有到期重核后确认等待条件已满足
+  //     （当前候选检查提前完成或到期时无未完成等待）才推进；到期仍未满足由
+  //     跟进证据标为 unmet，不在这里唤醒；检查失败优先由 #155 CI 排查推进。
+  const followup = evidence.followup && typeof evidence.followup === 'object' ? evidence.followup : null
+  if (followup?.state === 'ready') {
+    return { state: 'resumable', reason: followup.reason ?? '一次性跟进到期且等待条件已满足', acceptance, fingerprint, evidenceSummary: { headCommit }, ...(ci ? { ci } : {}), followup }
+  }
+  if (followup?.state === 'waiting' || followup?.state === 'blocked') {
+    return { state: 'waiting-ci', reason: followup.reason ?? '一次性跟进等待中', acceptance, fingerprint, evidenceSummary: { headCommit }, ...(ci ? { ci } : {}), followup }
+  }
+
   // 5) 进展只认可信信号：提交进展必须用真实 Git 祖先证据核实（旧 HEAD 可读、
   //    是当前 HEAD 的祖先且确实前进）；回退/重写/分叉/证据未知保持待核实，
   //    绝不把真实成果的回退当作可续做。验收勾选增长是独立的可信信号。
@@ -593,12 +621,22 @@ export function planResume({ record, intake, evidence = {} } = {}) {
     return { action: 'skip', ...classification }
   }
   const attempts = Number.isSafeInteger(record?.resume?.attempts) ? record.resume.attempts : 0
-  const deliveryId = 'hive-resume-' + intake.number + '-' + (attempts + 1)
+  const ciWake = classification.ci?.state === 'investigate' ? classification.ci : null
+  const followUpWake = !ciWake && classification.followup?.state === 'ready' ? classification.followup : null
+  const deliveryId = followUpWake
+    ? followUpWake.deliveryId
+    : ciWake
+      ? (ciWake.deliveryId ?? 'hive-ci-' + intake.number + '-' + crypto.createHash('sha256').update(String(ciWake.wakeKey ?? ciWake.signature ?? '')).digest('hex').slice(0, 16))
+      : 'hive-resume-' + intake.number + '-' + (attempts + 1)
   return {
     action: 'resume',
     ...classification,
     deliveryId,
-    instruction: buildResumePrompt({ record, intake, classification, deliveryId }),
+    instruction: followUpWake
+      ? buildExecutorFollowUpPrompt({ record, intake, classification, deliveryId })
+      : ciWake
+        ? buildCiInvestigationPrompt({ record, intake, classification, deliveryId })
+        : buildResumePrompt({ record, intake, classification, deliveryId }),
   }
 }
 
