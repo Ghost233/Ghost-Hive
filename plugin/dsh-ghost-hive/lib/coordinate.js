@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import { allSpaceRepos, repositoryKey, displayRepository } from './multi-repo.js'
-import { parseIssueReference, readGitHubIssue, extractReferences, extractRelatedIssueReferences, hasImmediateStartIntent, readCurrentTurnUserText, analyzeUserInstruction } from './github-issue.js'
+import { parseIssueReference, readGitHubIssue, extractReferences, extractRelatedIssueReferences, hasImmediateStartIntent, readCurrentTurnUserText, readCurrentTurnUserEvidence, analyzeUserInstruction, parseConfirmationSkips } from './github-issue.js'
 import { parseDependencyConditions } from './artifact-dependency.js'
 import { assertMainSessionHeader, findCallerRepos } from './intake.js'
 
@@ -157,7 +157,10 @@ export function analyzePlanInstruction(text) {
   const clauses = clausesOf(raw)
   const directive = DIRECTIVE_RE.test(raw)
   const takeover = analyzeUserInstruction(raw)
-  const references = directive ? extractReferences(raw) : (takeover.kind === 'takeover' ? takeover.references : [])
+  const confirmationSkips = parseConfirmationSkips(raw)
+  const baseReferences = directive ? extractReferences(raw) : (takeover.kind === 'takeover' ? takeover.references : [])
+  const references = [...baseReferences]
+  for (const skipRef of confirmationSkips) if (!references.some(ref => ref.key === skipRef.key)) references.push(skipRef)
   // Whole-sentence semantics first: questions, reported speech, conditionals and negations
   // disable confirmations and handoff for the whole turn, no matter how clauses split.
   const ambientBlocked = AMBIENT_RE.test(raw) || NEGATION_AMBIENT_RE.test(raw)
@@ -174,6 +177,7 @@ export function analyzePlanInstruction(text) {
   const handoffRequested = !ambientBlocked && clauses.some(clause => HANDOFF_CMD_RE.test(clause))
   return {
     references,
+    confirmationSkips,
     startRequested: hasImmediateStartIntent(raw),
     confirmedBusinessChangeIds,
     handoffRequested,
@@ -1092,6 +1096,7 @@ const CONFIRMATION_STATE_LABEL = {
   'owner-unavailable': '负责人不可用',
   'awaiting-dependency': '等待真实前置',
   'awaiting-authorization': '尚无开工授权',
+  'user-skipped': '用户点名跳过本次确认',
 }
 
 function unavailableOwnerReason(repo, { unavailableOwners = [], consultStatus = null, planId = null } = {}) {
@@ -1131,7 +1136,19 @@ function dependencyAlreadySatisfied(item, depKey, plan) {
   return (item?.executableScope === 'ready' || plan?.executableScope === 'ready') && !item?.dependenciesMissing?.length
 }
 
-export function evaluatePlanConfirmation({ plan, acceptance = null, consultStatus = null, unavailableOwners = [] } = {}) {
+function confirmationSkipForItem(confirmationSkips, { plan, issueKey }) {
+  const list = Array.isArray(confirmationSkips) ? confirmationSkips : []
+  for (let index = list.length - 1; index >= 0; index -= 1) {
+    const skip = list[index]
+    if (!skip || skip.status !== 'active' || skip.issueKey !== issueKey) continue
+    if (skip.spaceId !== undefined && skip.spaceId !== null && skip.spaceId !== plan.spaceId) continue
+    if ((skip.planId ?? null) !== (plan.planId ?? null)) continue
+    return skip
+  }
+  return null
+}
+
+export function evaluatePlanConfirmation({ plan, acceptance = null, consultStatus = null, unavailableOwners = [], confirmationSkips = [] } = {}) {
   if (!plan || !Array.isArray(plan.items) || !Array.isArray(plan.participants)) throw new CoordinateError('INVALID_PLAN', '缺少迭代计划，无法核对按仓批量确认门。')
   const authorized = plan.dispatch?.started === true && plan.authorization?.mode !== 'none'
   const repos = Array.isArray(acceptance?.repos) ? acceptance.repos : []
@@ -1205,7 +1222,18 @@ export function evaluatePlanConfirmation({ plan, acceptance = null, consultStatu
       resolved.set(item.key, false)
       return false
     }
-    if (entry.state !== 'confirmed') { resolved.set(item.key, false); return false }
+    // #146: a persisted active skip only bypasses unconfirmed owner acceptance for
+    // its exact named ticket in this plan, and only when already start-authorized
+    // and free of real dependencies. Explicit owner defer/return and manual holds
+    // are never overridden here; consumption happens on the real delivery.
+    const skip = confirmationSkipForItem(confirmationSkips, { plan, issueKey: item.key })
+    if (skip && entry.waitingFor.length === 0 && (entry.state === 'awaiting-confirmation' || entry.state === 'awaiting-verification' || entry.state === 'owner-unavailable')) {
+      entry.state = 'user-skipped'
+      entry.reason = '用户当前回合明确点名跳过本次负责人确认（单次有效）。'
+      entry.confirmationSkipped = true
+      entry.skipId = skip.id
+    }
+    if (entry.state !== 'confirmed' && entry.state !== 'user-skipped') { resolved.set(item.key, false); return false }
     entry.reason = null
     resolved.set(item.key, true)
     return true
@@ -1213,7 +1241,7 @@ export function evaluatePlanConfirmation({ plan, acceptance = null, consultStatu
   for (const item of included) resolve(item)
   const items = [...itemStates.values()]
   const dispatchableIssueKeys = items.filter(item => resolved.get(item.issueKey) === true).map(item => item.issueKey).sort()
-  const confirmedIssueKeys = items.filter(item => ['confirmed', 'awaiting-dependency', 'awaiting-authorization'].includes(item.state)).map(item => item.issueKey).sort()
+  const confirmedIssueKeys = items.filter(item => ['confirmed', 'user-skipped', 'awaiting-dependency', 'awaiting-authorization'].includes(item.state)).map(item => item.issueKey).sort()
   const waitingIssueKeys = items.filter(item => !dispatchableIssueKeys.includes(item.issueKey)).map(item => item.issueKey).sort()
   return {
     planId: plan.planId ?? null,
@@ -1241,7 +1269,7 @@ export function evaluatePlanConfirmation({ plan, acceptance = null, consultStatu
 // existing scheduler keeps its unchanged authorization and readiness path; the
 // handoff's own explicit start consent can authorize its scope without rewriting
 // any record's persisted shared authorization.
-export function confirmationHoldOfRecord({ record, handoff = null, consultStatus = null, mainSessionId = null, unavailableOwners = [] } = {}) {
+export function confirmationHoldOfRecord({ record, handoff = null, consultStatus = null, mainSessionId = null, unavailableOwners = [], confirmationSkip = null } = {}) {
   if (!record || typeof record !== 'object' || !handoff) return null
   const selfKey = `${record.repoKey}#${record.number}`
   if (handoff.spaceId !== record.spaceId || !Array.isArray(handoff.issueKeys) || !handoff.issueKeys.includes(selfKey)) return null
@@ -1253,10 +1281,13 @@ export function confirmationHoldOfRecord({ record, handoff = null, consultStatus
   if (!planItem || planItem.included === false) {
     return { applicable: true, allowed: false, authorized: false, planId: plan.planId, state: 'awaiting-verification', reason: 'plan-confirmation', detail: '交办确认范围不包含本单，待核实。' }
   }
+  const recordOk = record.takeover?.state === 'taken-over' && record.issueState !== 'CLOSED'
+    && record.scope?.state !== 'cancelled' && record.hold?.active !== true && !record.queue?.hold
   const gate = summarizePlanAcceptance({
     plan, consultStatus,
     mainSessionId: mainSessionId ?? record.mainSessionId ?? handoff.mainSessionId ?? null,
     unavailableOwners,
+    confirmationSkips: confirmationSkip && recordOk ? [confirmationSkip] : [],
   }).confirmation
   const item = gate.items.find(entry => entry.issueKey === selfKey)
   if (!item) {
@@ -1264,7 +1295,10 @@ export function confirmationHoldOfRecord({ record, handoff = null, consultStatus
   }
   const authorized = gate.authorized === true
   if (gate.dispatchableIssueKeys.includes(selfKey)) {
-    return { applicable: true, allowed: true, authorized, planId: plan.planId, state: item.state, reason: null }
+    return {
+      applicable: true, allowed: true, authorized, planId: plan.planId, state: item.state, reason: null,
+      ...(item.state === 'user-skipped' ? { confirmationSkipped: true, skipId: confirmationSkip?.id ?? item.skipId ?? null } : {}),
+    }
   }
   return {
     applicable: true, allowed: false, authorized, planId: plan.planId, state: item.state,
@@ -1285,7 +1319,7 @@ export function renderPlanConfirmation(gate) {
   return lines.join('\n')
 }
 
-export function summarizePlanAcceptance({ plan, consultStatus = null, mainSessionId = null, unavailableOwners = [] } = {}) {
+export function summarizePlanAcceptance({ plan, consultStatus = null, mainSessionId = null, unavailableOwners = [], confirmationSkips = [] } = {}) {
   if (!plan || !Array.isArray(plan.participants)) throw new CoordinateError('INVALID_PLAN', '缺少迭代计划，无法核对按仓接单与拆分摘要。')
   const repos = plan.participants.map(participant => summarizeRepoAcceptance(plan, participant, consultStatus, mainSessionId))
   const acceptedRepoCount = repos.filter(repo => repo.accepted).length
@@ -1301,7 +1335,7 @@ export function summarizePlanAcceptance({ plan, consultStatus = null, mainSessio
     repos,
     items: repos.flatMap(repo => repo.items),
   }
-  return { ...base, confirmation: evaluatePlanConfirmation({ plan, acceptance: base, consultStatus, unavailableOwners }) }
+  return { ...base, confirmation: evaluatePlanConfirmation({ plan, acceptance: base, consultStatus, unavailableOwners, confirmationSkips }) }
 }
 
 const ACCEPTANCE_STATUS_LABEL = {
@@ -1416,7 +1450,12 @@ export async function executeCoordinateIteration({
   ghPath = 'gh',
   exec,
 }) {
-  if (!Array.isArray(references) || references.length === 0) throw new CoordinateError('INVALID_BATCH', '请提供至少一个完整工单引用（owner/repo#N 或完整 URL）。')
+  if (!Array.isArray(references)) throw new CoordinateError('INVALID_BATCH', '请提供至少一个完整工单引用（owner/repo#N 或完整 URL）。')
+  const turnEvidence = await readCurrentTurnUserEvidence(agent)
+  const userText = turnEvidence.text
+  const instruction = analyzePlanInstruction(userText)
+  const skipRefs = instruction.confirmationSkips ?? []
+  if (references.length === 0 && skipRefs.length === 0) throw new CoordinateError('INVALID_BATCH', '请提供至少一个完整工单引用（owner/repo#N 或完整 URL）。')
   if (references.length > MAX_BATCH_ISSUES) throw new CoordinateError('INVALID_BATCH', `单次迭代计划最多 ${MAX_BATCH_ISSUES} 张工单。`)
   const space = listSpaces().find(item => item.id === spaceId)
   if (!space) throw new CoordinateError('SPACE_NOT_FOUND', `空间不存在：${spaceId}`)
@@ -1427,14 +1466,14 @@ export async function executeCoordinateIteration({
   }
   const refs = []
   const seen = new Set()
-  for (const raw of references) {
+  const hasUserTurnSource = Number.isSafeInteger(turnEvidence.userSeq)
+  const referenceInputs = [...(Array.isArray(references) ? references : []), ...skipRefs.map(ref => ref.url)]
+  for (const raw of referenceInputs) {
     const ref = parseIssueReference(raw)
     if (seen.has(ref.key)) continue
     seen.add(ref.key)
     refs.push(ref)
   }
-  const userText = await readCurrentTurnUserText(agent)
-  const instruction = analyzePlanInstruction(userText)
   const intakes = intakeStore ? intakeStore.listTakeovers() : []
   const repos = allSpaceRepos(space)
   const entries = []
@@ -1487,14 +1526,45 @@ export async function executeCoordinateIteration({
       result.registration = intakeStore.registerPlanHandoff({
         space, plan: structuredClone(plan), entries: includedEntries,
         sessionId: agent.session.id, model: agent.model?.current?.() ?? null,
+        startSource: { userSeq: turnEvidence.userSeq, turnSeq: turnEvidence.turnSeq, turn: turnEvidence.turn },
       })
+    }
+  }
+  // #146: register the one-shot confirmation skip ONLY for explicitly named tickets
+  // in the current native user turn, bound to that ticket's existing batch handoff
+  // ledger. It never grants start authorization, never creates handoff or startIntent,
+  // never changes ownership, and never sends a new consult delivery.
+  result.confirmationSkips = { registered: [], rejected: [] }
+  if (skipRefs.length > 0 && intakeStore && typeof intakeStore.registerConfirmationSkip === 'function') {
+    for (const ref of skipRefs) {
+      const item = plan.items.find(entry => entry.key === ref.key)
+      const persistedHandoff = !item || item.included !== true ? null
+        : (typeof intakeStore.getPlanHandoff === 'function' ? intakeStore.getPlanHandoff({ spaceId: space.id, issueKey: ref.key }) : null)
+      const reason = !item ? 'not-in-plan'
+        : item.included !== true ? 'not-included'
+        : !persistedHandoff || !persistedHandoff.issueKeys?.includes(ref.key) ? 'no-plan-handoff'
+        : !hasUserTurnSource ? 'source-missing'
+        : null
+      if (reason) { result.confirmationSkips.rejected.push({ issueKey: ref.key, reason }); continue }
+      try {
+        const created = intakeStore.registerConfirmationSkip({
+          spaceId: space.id, issueKey: ref.key, planId: persistedHandoff.planId, mainSessionId: agent.session.id,
+          userSeq: turnEvidence.userSeq, turnSeq: turnEvidence.turnSeq, turn: turnEvidence.turn, text: userText,
+        })
+        result.confirmationSkips.registered.push(created.record)
+      } catch (error) {
+        result.confirmationSkips.rejected.push({ issueKey: ref.key, reason: String(error?.code ?? error?.message ?? error) })
+      }
     }
   }
   // #172: the coordinator summary comes from the real consult ledger, never from delivery
   // flags alone. It is attached whenever the consult service can report its ledger.
   if (typeof consult?.getStatus === 'function') {
     const consultStatus = consult.getStatus(plan.spaceId)
-    result.acceptance = summarizePlanAcceptance({ plan, consultStatus, mainSessionId: agent.session.id })
+    const activeSkips = typeof intakeStore?.listConfirmationSkips === 'function'
+      ? intakeStore.listConfirmationSkips({ spaceId: space.id }).filter(item => item.status === 'active')
+      : result.confirmationSkips.registered
+    result.acceptance = summarizePlanAcceptance({ plan, consultStatus, mainSessionId: agent.session.id, confirmationSkips: activeSkips })
   }
   return result
 }

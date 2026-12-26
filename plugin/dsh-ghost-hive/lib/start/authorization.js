@@ -4,7 +4,7 @@
 // - preflight() and recheck() share one evaluation path so both agree on
 //   permission-waiting, transient stops and persisted genuine refusals.
 import { resolveStartPolicy, matchStartAllowlist } from '../authorization/start-policy.js'
-import { verifyStartSource } from './source.js'
+import { verifyStartSource, verifyBatchStartSource, batchHandoffFor } from './source.js'
 
 const START_ERROR = (code, message) => Object.assign(new Error(message), { code })
 const DISPLAY_MODE = { manual: '人工确认', allowlist: '白名单', model: '模型判断', full: '完全授权' }
@@ -14,7 +14,7 @@ const DISPLAY_MODE = { manual: '人工确认', allowlist: '白名单', model: '�
 const PERSISTED_DENIAL_REASONS = new Set(['forbidden', 'model-denied'])
 export { DISPLAY_MODE }
 
-function bindingKeyOf(record) {
+function ordinaryBindingKey(record) {
   const intent = record?.startIntent ?? {}
   return [
     String(record?.repoKey ?? ''), record?.number ?? '', record?.id ?? '', record?.spaceId ?? '',
@@ -23,7 +23,7 @@ function bindingKeyOf(record) {
   ].join('|')
 }
 
-export function createStartAuthorization({ store, readEvents, authorizeModel = null, now = () => Date.now() } = {}) {
+export function createStartAuthorization({ store, readEvents, authorizeModel = null, now = () => Date.now(), getPlanHandoff = null } = {}) {
   if (!store || typeof store.policy !== 'function' || typeof store.revision !== 'function') throw START_ERROR('START_AUTH_STORE_REQUIRED', '开工授权需要持久化策略存储。')
   const cache = new Map()
   const modelCache = new Map()
@@ -34,6 +34,14 @@ export function createStartAuthorization({ store, readEvents, authorizeModel = n
     repoKey: record.repoKey,
     spaceId: record.spaceId ?? null,
   })
+  function handoffFor(record) {
+    try { return batchHandoffFor(record, getPlanHandoff) } catch { return null }
+  }
+  function bindingKeyOf(record) {
+    const batch = handoffFor(record)
+    const ordinary = ordinaryBindingKey(record)
+    return batch ? JSON.stringify([ordinary, batch.planId, batch.mainSessionId, batch.source]) : ordinary
+  }
   function inputKey(record, revision) {
     return JSON.stringify([bindingKeyOf(record), revision])
   }
@@ -69,10 +77,10 @@ export function createStartAuthorization({ store, readEvents, authorizeModel = n
         allowlistMatch: null, model: null, manual: null, source: null,
       },
     }
-    // Verify the native user turn before deciding so a genuine policy refusal
-    // carries its source fingerprint; the decision priority stays forbidden
-    // first, then transient stop/closed/source checks, then mode evaluation.
-    const source = await verifyStartSource(record, { readEvents })
+    const handoff = handoffFor(record)
+    const source = handoff
+      ? await verifyBatchStartSource(record, { readEvents, getPlanHandoff: () => handoff })
+      : await verifyStartSource(record, { readEvents })
     base.evidence.source = source.evidence ? { ...source.evidence, ok: source.ok, pending: source.pending, reason: source.reason } : { ok: source.ok, pending: source.pending, reason: source.reason }
     const verifiedFingerprint = source.ok && typeof source.fingerprint === 'string' ? source.fingerprint : null
     if (resolved.forbidden) return { ...base, effect: 'deny', reason: 'forbidden', sourceFingerprint: verifiedFingerprint }
@@ -134,7 +142,7 @@ export function createStartAuthorization({ store, readEvents, authorizeModel = n
     // Persist only a refusal of an action that was actually awaiting execution.
     // A held, not-ready, closed/cancelled or source-unverified candidate may
     // become eligible later and must not be permanently locked by this pass.
-    if (!record || record.startIntent?.requested !== true) return
+    if (!record || (record.startIntent?.requested !== true && !handoffFor(record))) return
     if (record.queue && record.queue.ready !== true) return
     if (record.queue?.hold || record.hold?.active === true) return
     if (record.issueState === 'CLOSED' || record.scope?.state === 'cancelled') return
@@ -173,6 +181,9 @@ export function createStartAuthorization({ store, readEvents, authorizeModel = n
     }
     if (stored && !options.readOnly) { try { store.clearDenial?.(issueKey) } catch { /* stale entry will not match this binding anyway */ } }
     const decision = await evaluateRaw(record, options)
+    if (bindingKeyOf(record) !== binding) {
+      return { effect: 'pending', reason: 'source-changed', policyRevision: store.revision(), sourceFingerprint: null }
+    }
     // Confirm/reject validation is a read-only eligibility check, not a decision
     // to refuse an awaiting action, so it must not persist a refusal latch.
     if (!options.readOnly && options.ignoreManual !== true) persistGenuineDenial(record, decision)
@@ -192,7 +203,7 @@ export function createStartAuthorization({ store, readEvents, authorizeModel = n
       let changed = false
       const active = new Set()
       for (const record of Array.isArray(records) ? records : []) {
-        if (!record || record.startIntent?.requested !== true) continue
+        if (!record || (record.startIntent?.requested !== true && !handoffFor(record))) continue
         const issueKey = targetOf(record).issueKey
         active.add(issueKey)
         const before = cache.get(issueKey)

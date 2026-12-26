@@ -21,10 +21,47 @@ function targetOf(record) {
   }
 }
 
+// extractReferences() accepts owner/repo#N and https issue URLs; native UI and
+// handoff ledgers also write the full bare key github.com/owner/repo#N. Treat
+// those as targeted mentions too, so revoking one ticket never reads as a
+// global revocation and never silently authorizes another ticket.
+function issueRefsIn(text) {
+  const value = String(text ?? '')
+  const refs = extractReferences(value)
+  const seen = new Set(refs.map(ref => ref?.key))
+  const pattern = /(?:https?:\/\/)?github\.com\/([A-Za-z0-9][A-Za-z0-9-]{0,38})\/([A-Za-z0-9_.-]+)(?:#(\d+)|\/issues\/(\d+))(?!\d)/g
+  for (const match of value.matchAll(pattern)) {
+    const key = `github.com/${match[1]}/${match[2]}#${match[3] ?? match[4]}`
+    if (!seen.has(key)) { seen.add(key); refs.push({ key }) }
+  }
+  return refs
+}
+
 function mentionsTarget(record, text) {
   const issueKey = targetOf(record).issueKey
-  if (extractReferences(text).some(ref => ref?.key === issueKey || (record.parentKey && ref?.key === record.parentKey))) return true
+  if (issueRefsIn(text).some(ref => ref?.key === issueKey || (record.parentKey && ref?.key === record.parentKey))) return true
   return new RegExp('#' + record.number + '(?![0-9])').test(text)
+}
+
+// A batch ticket is covered by the bound user turn only when the user named it
+// directly, or when the persisted plan confirms it is an iteration child whose
+// authorization root is the ticket the user did name. A sibling ticket in the
+// same batch never borrows another ticket's mention.
+function batchSourceCovers(record, plan, planItem, boundRefKeys) {
+  const issueKey = targetOf(record).issueKey
+  if (boundRefKeys.has(issueKey)) return true
+  const parentKey = record.parentKey
+  if (typeof parentKey !== 'string' || parentKey === '' || parentKey === issueKey) return false
+  const ownership = planItem?.ownership
+  if (!ownership || ownership.kind !== 'iteration-child' || ownership.parentKey !== parentKey) return false
+  if (ownership.ticketKey !== undefined && ownership.ticketKey !== issueKey) return false
+  if (ownership.spaceId !== undefined && ownership.spaceId !== null && ownership.spaceId !== (record.spaceId ?? null)) return false
+  if (!boundRefKeys.has(parentKey)) return false
+  // The authorization root itself must be a live, included item of this plan;
+  // an excluded/cancelled/absent root cannot confer authority on children.
+  const rootItem = Array.isArray(plan?.items) ? plan.items.find(item => item?.key === parentKey) : null
+  if (!rootItem || rootItem.included === false || rootItem.cancelled === true) return false
+  return true
 }
 
 function turnAuthorizes(record, turn) {
@@ -87,7 +124,7 @@ export async function verifyStartSource(record, { readEvents } = {}) {
     if (turn.kind !== 'user' || turn.userSeq === null) continue
     const text = String(turn.text ?? '')
     const mentions = mentionsTarget(record, text)
-    const refs = extractReferences(text)
+    const refs = issueRefsIn(text)
     const questioning = /[？?]/.test(text) || /讨论|是否|要不要|能不能|可不可以|该不该/.test(text)
     if (!questioning && REVOKE_START_RE.test(text) && (mentions || refs.length === 0)) {
       return { ok: false, pending: false, reason: 'source-revoked', fingerprint: null, evidence: { sessionId, userSeq: turn.userSeq, turnSeq: turn.seq, endKind: turn.endKind ?? null, target } }
@@ -107,5 +144,93 @@ export async function verifyStartSource(record, { readEvents } = {}) {
   return {
     ok: true, pending: false, reason: 'verified-user-turn', fingerprint,
     evidence: { sessionId, userSeq: bound.userSeq, turnSeq: bound.seq, turn: bound.turn ?? null, endKind: bound.endKind ?? null, textDigest: digest(bound.text), binding: intent.source, target },
+  }
+}
+
+/** Persisted batch handoff ledger entry that covers this exact ticket in this space. */
+export function batchHandoffFor(record, getPlanHandoff) {
+  if (!record?.spaceId || !record?.repoKey || !Number.isSafeInteger(record?.number) || typeof getPlanHandoff !== 'function') return null
+  const issueKey = `${record.repoKey}#${record.number}`
+  let handoff
+  try { handoff = getPlanHandoff({ spaceId: record.spaceId, issueKey }) } catch { return null }
+  if (!handoff || handoff.spaceId !== record.spaceId || !Array.isArray(handoff.issueKeys) || !handoff.issueKeys.includes(issueKey)) return null
+  return handoff
+}
+
+/**
+ * Verify the native user source of a per-repo batch handoff (#98).
+ * Authority comes from the batch handoff ledger (never ownership mutations on
+ * the ticket): the bound native user turn on handoff.mainSessionId must have
+ * completed normally with immediate start intent, the handoff must still carry
+ * start authorization, and no later revoke/defer or open turn targeting this
+ * ticket may be active. Existing tickets without startIntent.requested and new
+ * tickets without startIntent.source are verified through this same path.
+ */
+export async function verifyBatchStartSource(record, { readEvents, getPlanHandoff } = {}) {
+  const target = targetOf(record)
+  const handoff = batchHandoffFor(record, getPlanHandoff)
+  if (!handoff) return { ok: false, pending: false, reason: 'batch-handoff-missing', fingerprint: null, evidence: null }
+  const plan = handoff.plan
+  if (plan?.planId !== handoff.planId || plan?.dispatch?.started !== true || !plan?.authorization?.mode || plan.authorization.mode === 'none') {
+    return { ok: false, pending: false, reason: 'batch-start-not-authorized', fingerprint: null, evidence: { planId: handoff.planId, target } }
+  }
+  const planItem = plan.items?.find(item => item?.key === target.issueKey)
+  if (!planItem || planItem.included === false || planItem.cancelled === true) {
+    return { ok: false, pending: false, reason: 'batch-item-not-included', fingerprint: null, evidence: { planId: handoff.planId, target } }
+  }
+  const sessionId = typeof handoff.mainSessionId === 'string' && handoff.mainSessionId !== '' ? handoff.mainSessionId : null
+  if (!sessionId) return { ok: false, pending: false, reason: 'source-session-missing', fingerprint: null, evidence: null }
+  const source = handoff.source
+  if (!source || typeof source !== 'object' || !Number.isSafeInteger(source.userSeq)) {
+    return { ok: false, pending: false, reason: 'source-unbound', fingerprint: null, evidence: { sessionId, target, binding: null } }
+  }
+  if (typeof readEvents !== 'function') return { ok: false, pending: true, reason: 'source-unreadable', fingerprint: null, evidence: null }
+  let events
+  try { events = await readEvents(sessionId) } catch { return { ok: false, pending: true, reason: 'source-unreadable', fingerprint: null, evidence: null } }
+  if (!Array.isArray(events)) return { ok: false, pending: true, reason: 'source-unreadable', fingerprint: null, evidence: null }
+  const turns = summarizeUserTurns(events, [], { includeOpen: true })
+  const bound = turns.find(turn => turn.kind === 'user' && turn.userSeq === source.userSeq
+    && (source.turnSeq === null || source.turnSeq === undefined || turn.seq === source.turnSeq)
+    && (source.turn === null || source.turn === undefined || turn.turn === source.turn))
+  if (!bound) return { ok: false, pending: false, reason: 'source-unverified', fingerprint: null, evidence: { sessionId, target, binding: source } }
+  const boundOpen = bound.endKind === null || bound.endKind === undefined
+  if (!boundOpen && bound.endKind !== 'completed') {
+    return {
+      ok: false, pending: false, fingerprint: null,
+      reason: bound.endKind === 'aborted' ? 'source-turn-aborted' : 'source-turn-not-completed',
+      evidence: { sessionId, userSeq: bound.userSeq, turnSeq: bound.seq, turn: bound.turn ?? null, endKind: bound.endKind, target, binding: source },
+    }
+  }
+  const boundText = String(bound.text ?? '')
+  const boundRefKeys = new Set(issueRefsIn(boundText).map(ref => ref?.key))
+  if (HIVE_AUTOMATION_RE.test(boundText) || !hasImmediateStartIntent(boundText) || !batchSourceCovers(record, plan, planItem, boundRefKeys)) {
+    return { ok: false, pending: false, reason: 'source-unverified', fingerprint: null, evidence: { sessionId, target, binding: source } }
+  }
+  let openMatch = boundOpen
+  const boundIndex = turns.indexOf(bound)
+  for (let index = boundIndex + 1; index < turns.length; index++) {
+    const turn = turns[index]
+    if (turn.kind !== 'user' || turn.userSeq === null) continue
+    const text = String(turn.text ?? '')
+    const mentions = mentionsTarget(record, text)
+    const refs = issueRefsIn(text)
+    const questioning = /[？?]/.test(text) || /讨论|是否|要不要|能不能|可不可以|该不该/.test(text)
+    if (!questioning && REVOKE_START_RE.test(text) && (mentions || refs.length === 0)) {
+      return { ok: false, pending: false, reason: 'source-revoked', fingerprint: null, evidence: { sessionId, userSeq: turn.userSeq, turnSeq: turn.seq, endKind: turn.endKind ?? null, target } }
+    }
+    if (!questioning && DEFER_START_RE.test(text) && (mentions || refs.length === 0)) {
+      return { ok: false, pending: false, reason: 'source-superseded', fingerprint: null, evidence: { sessionId, userSeq: turn.userSeq, turnSeq: turn.seq, endKind: turn.endKind ?? null, target } }
+    }
+    if (mentions && (turn.endKind === null || turn.endKind === undefined)) openMatch = true
+  }
+  if (openMatch) return { ok: false, pending: true, reason: 'source-turn-open', fingerprint: null, evidence: { sessionId, userSeq: bound.userSeq, turnSeq: bound.seq, binding: source, target } }
+  const fingerprint = digest(`batch:${handoff.planId}:${sessionId}:${bound.userSeq}:${bound.seq}:${boundText}`)
+  return {
+    ok: true, pending: false, reason: 'verified-batch-source', fingerprint,
+    evidence: {
+      sessionId, userSeq: bound.userSeq, turnSeq: bound.seq, turn: bound.turn ?? null, endKind: bound.endKind ?? null,
+      textDigest: digest(boundText), binding: { ...source, planId: handoff.planId }, target,
+      batch: { planId: handoff.planId, registeredAt: handoff.registeredAt },
+    },
   }
 }

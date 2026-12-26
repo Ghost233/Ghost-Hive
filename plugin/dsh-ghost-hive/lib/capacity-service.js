@@ -153,7 +153,15 @@ export function createCapacityService(ctx, deps, config = {}) {
           } catch (error) {
             return { applicable: true, allowed: false, authorized: false, reason: 'plan-confirmation', state: 'awaiting-verification', detail: String(error?.message ?? error) }
           }
-          return confirmationHoldOfRecord({ record, handoff, consultStatus, mainSessionId: record.mainSessionId ?? null })
+          let confirmationSkip = null
+          try {
+            confirmationSkip = typeof intakeStore?.getActiveConfirmationSkip === 'function'
+              ? intakeStore.getActiveConfirmationSkip({ spaceId: record.spaceId, issueKey: `${record.repoKey}#${record.number}` })
+              : null
+          } catch (error) {
+            return { applicable: true, allowed: false, authorized: false, reason: 'plan-confirmation', state: 'awaiting-verification', detail: String(error?.message ?? error) }
+          }
+          return confirmationHoldOfRecord({ record, handoff, consultStatus, mainSessionId: record.mainSessionId ?? null, confirmationSkip })
         }
       : null
   const reviewStore = config.capacityReviewStore ?? deps.reviewStore ?? null
@@ -200,7 +208,9 @@ export function createCapacityService(ctx, deps, config = {}) {
   }
   function startStopReason(intake) {
     if (!intake) return 'intake-missing'
-    if (intake.startIntent?.requested !== true) return 'no-start-intent'
+    if (intake.startIntent?.requested !== true) {
+      try { if (!startAuthorizationOf(intake)) return 'no-start-intent' } catch { return 'batch-unverified' }
+    }
     if (intake.issueState === 'CLOSED') return 'issue-closed'
     if (intake.scope?.state === 'cancelled') return 'scope-cancelled'
     if (intake.hold?.active === true || intake.queue?.hold) return 'start-held'
@@ -487,6 +497,9 @@ export function createCapacityService(ctx, deps, config = {}) {
         throw error
       }
     }
+    const skipBefore = !resume && typeof intakeStore?.getActiveConfirmationSkip === 'function'
+      ? intakeStore.getActiveConfirmationSkip({ spaceId: intake.spaceId, issueKey: `${intake.repoKey}#${intake.number}` })
+      : null
     if (resume) {
       const record = executionStore.getByIssue(intake.repoKey, intake.number)
       if (!record) throw skipResume('missing', '执行登记不存在')
@@ -647,6 +660,24 @@ export function createCapacityService(ctx, deps, config = {}) {
         try { getSvc('logger')?.warn?.(`dsh-ghost-hive: start authorization evidence not saved: ${String(error?.message ?? error)}`) } catch { /* logger optional */ }
       }
     }
+    // #146: a confirmation skip is single-use — consume it only after this exact
+    // round's native prompt was really accepted/observed, recording the bound
+    // execution session and worktree. A veto, throw or rejected prompt keeps it unused.
+    if (!resume && skipBefore && record && typeof intakeStore?.consumeConfirmationSkip === 'function') {
+      try {
+        const current = executionStore.getByIssue(intake.repoKey, intake.number)
+        const delivery = current?.deliveries?.find(item => item.id === deliveryId)
+        if (current && delivery && (delivery.status === 'accepted' || delivery.status === 'observed')) {
+          intakeStore.consumeConfirmationSkip({
+            spaceId: intake.spaceId, issueKey: `${intake.repoKey}#${intake.number}`, skipId: skipBefore.id,
+            executionId: current.id, sessionId: current.sessionId ?? record.sessionId ?? null,
+            worktreePath: current.worktreePath ?? record.worktreePath ?? null, deliveryId: delivery.id,
+          })
+        }
+      } catch (error) {
+        try { getSvc('logger')?.warn?.(`dsh-ghost-hive: confirmation skip consumption failed: ${String(error?.message ?? error)}`) } catch { /* logger optional */ }
+      }
+    }
     return record
   }
 
@@ -792,7 +823,13 @@ export function createCapacityService(ctx, deps, config = {}) {
   }
   function isStartSourceSession(sessionId) {
     if (!startAuthorization || typeof sessionId !== 'string' || sessionId === '') return false
-    try { return intakeStore.listTakeovers().some(record => record.startIntent?.requested === true && record.startIntent.sessionId === sessionId) } catch { return false }
+    try {
+      return intakeStore.listTakeovers().some(record => {
+        if (record.startIntent?.requested === true && record.startIntent.sessionId === sessionId) return true
+        const handoff = handoffOf(record)
+        return handoff?.mainSessionId === sessionId && handoff.plan?.dispatch?.started === true
+      })
+    } catch { return false }
   }
   // Event-driven authorization nudge: a finished real user turn (bound start
   // source) or an explicit user policy/confirmation command asks the ONE

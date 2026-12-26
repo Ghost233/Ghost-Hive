@@ -1,6 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { baselineFromIssue, receiptHasEvidence, sameBaselineContent } from './external-change.js'
 import { HISTORY_RETENTION_MS, isHistoryExpired } from './retention.js'
 import { validateStandaloneMetadata, validateStandaloneOwnerHandoff } from './standalone/model.js'
@@ -198,6 +198,28 @@ function validateDocument(document) {
         || !Array.isArray(handoff.issueKeys) || handoff.issueKeys.some(key => typeof key !== 'string')
         || planIds.has(handoff.planId)) throw new Error('dsh-ghost-hive: invalid plan handoff ledger')
       planIds.add(handoff.planId)
+    }
+  }
+  if (document.confirmationSkips !== undefined) {
+    if (!Array.isArray(document.confirmationSkips)) throw new Error('dsh-ghost-hive: invalid confirmation skip ledger')
+    const ids = new Set()
+    for (const skip of document.confirmationSkips) {
+      if (!skip || typeof skip.id !== 'string' || skip.id === '' || ids.has(skip.id)
+        || typeof skip.spaceId !== 'string' || skip.spaceId === ''
+        || typeof skip.issueKey !== 'string' || !/^[^/\s#]+\/[^/\s#]+\/[^/\s#]+#[1-9]\d*$/.test(skip.issueKey)
+        || (skip.planId !== null && typeof skip.planId !== 'string')
+        || typeof skip.mainSessionId !== 'string' || skip.mainSessionId === ''
+        || !skip.source || skip.source.kind !== 'native-user-turn'
+        || !Number.isSafeInteger(skip.source.userSeq) || skip.source.userSeq <= 0
+        || typeof skip.source.sessionId !== 'string' || skip.source.sessionId !== skip.mainSessionId
+        || typeof skip.source.text !== 'string' || typeof skip.source.registeredAt !== 'string'
+        || !['active', 'consumed', 'superseded'].includes(skip.status)
+        || typeof skip.registeredAt !== 'string'
+        || (skip.status === 'consumed' && typeof skip.consumedAt !== 'string')
+        || (skip.status === 'superseded' && typeof skip.supersededAt !== 'string')) {
+        throw new Error('dsh-ghost-hive: invalid confirmation skip ledger')
+      }
+      ids.add(skip.id)
     }
   }
   return document
@@ -719,7 +741,7 @@ export function openIntakeStore(filePath) {
      * independent root. Existing roots/children, their real plans and start consents
      * are left byte-identical; confirmation never rewrites the ownership tree.
      */
-    registerPlanHandoff({ space, plan, entries = [], sessionId, model = null }) {
+    registerPlanHandoff({ space, plan, entries = [], sessionId, model = null, startSource = null }) {
       if (!space?.id || !plan?.planId || !Array.isArray(plan.items) || !Array.isArray(plan.handoff?.ownerEnvelopes)) {
         throw new IntakeStoreError('INVALID_PLAN_HANDOFF', '缺少真实按仓交办计划，无法登记确认依据。')
       }
@@ -730,9 +752,11 @@ export function openIntakeStore(filePath) {
       }
       const now = new Date().toISOString()
       const issueKeys = [...new Set(entries.map(entry => entry.ref.key))].sort()
+      const boundSource = normalizeStartSource(startSource)
       const handoff = {
         planId: plan.planId, spaceId: space.id, mainSessionId: sessionId,
         registeredAt: now, issueKeys, plan: structuredClone(plan),
+        ...(boundSource ? { source: boundSource } : {}),
       }
       next.planHandoffs = [...(next.planHandoffs ?? []).filter(item => item.planId !== plan.planId), handoff]
       const records = []
@@ -765,6 +789,74 @@ export function openIntakeStore(filePath) {
         if (handoff?.spaceId === spaceId && handoff.issueKeys?.includes(issueKey)) return structuredClone(handoff)
       }
       return undefined
+    },
+    /** #146: persisted one-shot skip of owner confirmation for an explicitly named ticket in the current native user turn. */
+    registerConfirmationSkip({ spaceId, issueKey, planId = null, mainSessionId, userSeq, turnSeq = null, turn = null, text = '' } = {}) {
+      if (typeof spaceId !== 'string' || spaceId === '' || typeof issueKey !== 'string'
+        || !/^[^/\s#]+\/[^/\s#]+\/[^/\s#]+#[1-9]\d*$/.test(issueKey)
+        || typeof mainSessionId !== 'string' || mainSessionId === ''
+        || !Number.isSafeInteger(userSeq) || userSeq <= 0) {
+        throw new IntakeStoreError('CONFIRMATION_SKIP_SOURCE_INVALID', '跳过负责人确认必须绑定当前原生用户回合来源、空间与完整工单标识。')
+      }
+      const hashAt = issueKey.lastIndexOf('#')
+      const repoKey = issueKey.slice(0, hashAt)
+      const number = Number(issueKey.slice(hashAt + 1))
+      const next = structuredClone(document)
+      const target = next.intakes.find(item => item.spaceId === spaceId && item.repoKey === repoKey && item.number === number)
+      if (!target || target.takeover?.state !== 'taken-over' || target.issueState === 'CLOSED'
+        || target.scope?.state === 'cancelled' || target.hold?.active === true || target.queue?.hold) {
+        throw new IntakeStoreError('CONFIRMATION_SKIP_NOT_ALLOWED', `工单 ${issueKey} 当前不可跳过负责人确认（未接管、已关闭、范围已取消或存在人工暂缓）。`)
+      }
+      const boundPlanId = planId ?? null
+      const list = next.confirmationSkips ?? []
+      const prior = [...list].reverse().find(item => item.spaceId === spaceId && item.issueKey === issueKey && item.mainSessionId === mainSessionId && item.planId === boundPlanId && item.source.userSeq === userSeq) ?? null
+      if (prior) {
+        return { changed: false, record: structuredClone(prior) }
+      }
+      const now = new Date().toISOString()
+      for (const item of list) {
+        if (item.spaceId === spaceId && item.issueKey === issueKey && item.status === 'active') {
+          item.status = 'superseded'
+          item.supersededAt = now
+          item.consumedAt = null
+        }
+      }
+      const record = {
+        id: 'cskip-' + createHash('sha256').update([spaceId, issueKey, boundPlanId ?? '', mainSessionId, String(userSeq)].join('\n')).digest('hex').slice(0, 20),
+        spaceId, issueKey, planId: boundPlanId, mainSessionId,
+        source: { kind: 'native-user-turn', sessionId: mainSessionId, userSeq, turnSeq: Number.isSafeInteger(turnSeq) ? turnSeq : null, turn: Number.isSafeInteger(turn) ? turn : null, text: String(text ?? ''), registeredAt: now },
+        status: 'active', registeredAt: now, consumedAt: null, supersededAt: null,
+        consumedDeliveryId: null, executionId: null, sessionId: null, worktreePath: null,
+      }
+      next.confirmationSkips = [...list, record]
+      commit(next)
+      return { changed: true, record: structuredClone(record) }
+    },
+    /** Pure read of the active skip for one ticket in one space. */
+    getActiveConfirmationSkip({ spaceId, issueKey } = {}) {
+      const list = document.confirmationSkips ?? []
+      for (let index = list.length - 1; index >= 0; index -= 1) {
+        const skip = list[index]
+        if (skip.spaceId === spaceId && skip.issueKey === issueKey && skip.status === 'active') return structuredClone(skip)
+      }
+      return null
+    },
+    listConfirmationSkips({ spaceId = null } = {}) {
+      return (document.confirmationSkips ?? []).filter(item => spaceId === null || item.spaceId === spaceId).map(item => structuredClone(item))
+    },
+    /** Consume one active skip on the real first delivery and bind session/worktree evidence. */
+    consumeConfirmationSkip({ spaceId, issueKey, skipId, executionId = null, sessionId = null, worktreePath = null, deliveryId = null } = {}) {
+      const next = structuredClone(document)
+      const target = (next.confirmationSkips ?? []).find(item => item.id === skipId && item.spaceId === spaceId && item.issueKey === issueKey)
+      if (!target || target.status !== 'active') return { changed: false, record: target ? structuredClone(target) : null }
+      target.status = 'consumed'
+      target.consumedAt = new Date().toISOString()
+      target.executionId = executionId ?? null
+      target.sessionId = sessionId ?? null
+      target.worktreePath = worktreePath ?? null
+      target.consumedDeliveryId = deliveryId ?? null
+      commit(next)
+      return { changed: true, record: structuredClone(target) }
     },
     takeOver({ space, ref, issue, sessionId, model = null, startRequested = false, startSource = null, queue = null, claimMainSession = true, standalone = null, ownerSplitAuthorization = null, origin = null }) {
       // Synchronous commit-time invariant: once a space's main session is recorded, no other

@@ -78,6 +78,35 @@ export function extractReferences(text) {
   return refs
 }
 
+// #146: a confirmation skip is narrower than ordinary start intent. Each clause must
+// itself carry an affirmative skip verb and at least one full issue reference; the
+// whole message must not be a question. Negated, conditional, or reported clauses,
+// bare #N numbers and unnamed scope never grant a skip.
+const SKIP_CLAUSE_BLOCK_RE = /不要|不想|无需|不用|别|勿|拒绝|取消|撤销|撤回|暂不|先不|尚未|禁止|如果|假如|要是|若|一旦|除非|只有|等|待|才|稍后|晚点|之后|以后|听说|据说|说|转述|表示|称|提到|[？?吗呢]|是否|要不要|能不能|可不可以|该不该|said|says|told|asked|reported|\bif\b|\bunless\b|\bwhen\b|\buntil\b|\bafter\b|\blater\b|\bmaybe\b|\bnot\b|\bdon't\b/i
+const SKIP_VERB_RE = /跳过|跳过掉|\bskip\b|\bskips\b|\bskipping\b/i
+const CLAUSE_SPLIT_COMMON_RE = /[。！？!?\n，；,;]+/
+
+export function isConfirmationSkipClause(clause) {
+  const text = String(clause ?? '').trim()
+  if (!text || !SKIP_VERB_RE.test(text) || SKIP_CLAUSE_BLOCK_RE.test(text)) return false
+  return extractReferences(text).length > 0
+}
+
+/** Full issue references explicitly named in affirmative confirmation-skip clauses. */
+export function parseConfirmationSkips(text) {
+  const raw = String(text ?? '')
+  const refs = []
+  if (/[？?]/.test(raw)) return refs
+  const seen = new Set()
+  for (const clause of raw.split(CLAUSE_SPLIT_COMMON_RE).map(item => item.trim()).filter(Boolean)) {
+    if (!isConfirmationSkipClause(clause)) continue
+    for (const ref of extractReferences(clause)) {
+      if (!seen.has(ref.key)) { seen.add(ref.key); refs.push(ref) }
+    }
+  }
+  return refs
+}
+
 const ANY_REF_RE = new RegExp(
   'https://github\\.com/([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))\\/([A-Za-z0-9_.-]+)\\/issues\\/(\\d+)(?!\\d)'
   + '|(?<![A-Za-z0-9_./-])([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))\\/([A-Za-z0-9_.-]+)#(\\d+)(?!\\d)'
