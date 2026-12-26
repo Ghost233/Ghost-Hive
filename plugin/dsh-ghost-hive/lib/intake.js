@@ -9,7 +9,8 @@ import { parseOwnerSplitGrant, validateOwnerSplitGrant, ownerSplitRequirementDig
 import { allSpaceRepos, repositoryKey } from './multi-repo.js'
 import { evaluateArtifactSet, dependencyBlockersOf } from './artifact-dependency.js'
 import { inventoryFingerprint } from './artifact/dependency-verification.js'
-import { countEffectiveUnlockables } from './ready-queue.js'
+import { countEffectiveUnlockables, collectReadyQueue } from './ready-queue.js'
+import { parseOwnerConvertCommand, inspectWorktreeEvidence, evaluateExecutionQuiescence, collectSummaryChildren, planRemainingWork, findWorktreeOverlaps, OwnerConvertError } from './owner/convert.js'
 import { spaceLifecycleOf } from './store.js'
 import { isGithubUnavailable, reconcileOutcome } from './offline.js'
 import { classifyTarget, deriveLedgerCloseReceipt, buildReview, summaryOf } from './external-change.js'
@@ -2562,6 +2563,7 @@ function clarifyIntent(instruction, ref) {
 
 function ownerRootStartRequested(rootRecord) {
   if (!rootRecord) return false
+  if (rootRecord.kindConversion?.originalStartRequested === true) return true
   const rootItem = rootRecord.plan?.items?.find(item => item.role === 'root')
   if (rootItem?.authorization?.startRequested === true) return true
   if (rootRecord.plan?.expansionCheckpoint?.startRequested === true) return true
@@ -2631,7 +2633,7 @@ export async function executeOwnerSplit({
   const leafCancelled = rootRecord.cancelled === true || rootRecord.scope?.state === 'cancelled'
   const parentItem = rootRecord.plan
     ? rootRecord.plan.items.find(item => item.key === parentKey && item.included && item.cancelled !== true)
-    : { key: ref.key, repoKey: ref.repoKey, owner: ref.owner, repo: ref.repo, number: ref.number, title: rootRecord.title, role: 'root', summary: false, included: !leafCancelled, cancelled: leafCancelled }
+    : { key: ref.key, repoKey: ref.repoKey, owner: ref.owner, repo: ref.repo, number: ref.number, title: rootRecord.title, role: rootRecord.role ?? 'root', summary: rootRecord.role === 'summary' || rootRecord.kindConversion?.state === 'summary', included: !leafCancelled, cancelled: leafCancelled }
   if (!parentItem) throw new IssueIntakeError('OWNER_SPLIT_PARENT_NOT_IN_SCOPE', `${parentKey} 不在迭代 ${rootRef.key} 的当前执行范围内，不能拆分。`)
   const specs = Array.isArray(children) ? children : []
   if (specs.length === 0) throw new IssueIntakeError('OWNER_SPLIT_CHILDREN_REQUIRED', '至少需要一项正式子单：既有工单 reference，或新增工单的 title 与 body。')
@@ -2774,5 +2776,230 @@ export async function executeOwnerSplit({
     found: true, ref, rootRef, parentKey, added: lastResult.added ?? added, unchanged, grant: storedGrant,
     root: lastResult.root, plan: lastResult.root?.plan ?? null,
     ownerSplitTrace: buildOwnerSplitTrace({ record: intakeStore.getTakeover(ref) ?? lastResult.root, intakeStore, executionStore }),
+  }
+}
+
+/**
+ * Convert an execution ticket to a summary ticket or back (#213).
+ * Authority comes only from the CURRENT real user turn in the bound owner or space-main
+ * native session inside an active space; summary tickets never hold execution seats.
+ */
+function findConvertCaller({ listSpaces, workspaceRegistry, intakeStore, agent, ref }) {
+  assertMainSessionHeader(agent)
+  const sessionId = agent.session.id
+  const record = intakeStore.getTakeover(ref)
+  const spaces = listSpaces() ?? []
+  let matchedRepoSpace = null
+  for (const space of spaces) {
+    for (const repo of allSpaceRepos(space)) {
+      if (!repoMatchesReference(repo, ref)) continue
+      if (record && space.id !== record.spaceId) continue
+      matchedRepoSpace = { space, repo }
+      break
+    }
+    if (matchedRepoSpace) break
+  }
+  if (!matchedRepoSpace) throw new IssueIntakeError('ITERATION_NOT_FOUND', ref.key + ' 不在已绑定空间的接管记录中，不能转换。')
+  const { space, repo } = matchedRepoSpace
+  if (spaceLifecycleOf(space) !== 'active') {
+    throw new IssueIntakeError('SPACE_CONVERT_LIFECYCLE_INACTIVE', '空间「' + space.name + '」当前状态为 ' + spaceLifecycleOf(space) + '，仅 active 空间允许转换工单类型。')
+  }
+  const isOwner = repo.owner?.sessionId === sessionId
+  const mainDeclarations = new Set()
+  if (space.managerSessionId) mainDeclarations.add(space.managerSessionId)
+  for (const item of intakeStore.listTakeovers()) {
+    if (item.spaceId === space.id && item.mainSessionId) mainDeclarations.add(item.mainSessionId)
+  }
+  const isMain = mainDeclarations.has(sessionId)
+  if (!isOwner && !isMain) throw new IssueIntakeError('OWNER_CONVERT_CALLER_FORBIDDEN', '只有绑定仓库负责人会话或空间总管主会话可以执行工单类型转换。')
+  if (isMain && mainDeclarations.size > 1) {
+    throw new IssueIntakeError('OWNER_CONVERT_MAIN_SESSION_CONFLICT', '空间总管主会话存在多个冲突声明（' + [...mainDeclarations].join('、') + '），拒绝转换。')
+  }
+  const scopeWorkspaceRepo = isMain ? (space.homeRepoMode ? space.homeRepo : space.repo) ?? repo : repo
+  const rawCwd = agent.session.header?.cwd
+  const cwd = typeof rawCwd === 'string' && rawCwd.trim() ? canonicalOrResolved(rawCwd) : null
+  const repoPath = canonicalOrResolved(scopeWorkspaceRepo.workspacePath)
+  if (!cwd || cwd !== repoPath) throw new IssueIntakeError('WORKSPACE_MISMATCH', '当前会话工作目录不在' + (isMain ? '空间协调/主绑定' : '目标仓库绑定') + '工作区内，拒绝跨目录转换。')
+  const workspace = workspaceRegistry?.get?.(scopeWorkspaceRepo.workspaceId)
+  const directory = workspaceDirectory(workspaceRegistry, workspace)
+  if (!workspace || !directory || canonicalOrResolved(directory) !== repoPath) {
+    throw new IssueIntakeError('WORKSPACE_MISMATCH', '无法核实' + (isMain ? '空间协调/主绑定' : '目标仓库绑定') + '工作区主目录。')
+  }
+  if (!Array.isArray(workspace.sessionIds) || !workspace.sessionIds.includes(sessionId)) {
+    throw new IssueIntakeError('WORKSPACE_MISMATCH', '当前会话未登记在该仓库绑定工作区的原生会话成员中。')
+  }
+  return { space, repo, sessionId, record }
+}
+
+export async function executeOwnerConvert({
+  listSpaces, workspaceRegistry = null, intakeStore, executionStore = null, worktreeStore = null,
+  agent, reference, targetKind: requestedTargetKind = null, worktreePath = null,
+  readIssue = readGitHubIssue, sessionController = null,
+  env = process.env, ghPath = 'gh', exec = execFileAsync, now = new Date(), signal = undefined, canAct = null,
+}) {
+  if (typeof canAct === 'function' && !canAct()) {
+    throw new OwnerConvertError('OWNER_CONVERT_LIFECYCLE_INACTIVE', 'Hive 已停用或处于停用待核对状态，拒绝执行工单类型转换（零写入）。')
+  }
+  const ref = parseIssueReference(reference)
+  const userText = await readCurrentTurnUserText(agent)
+  const command = parseOwnerConvertCommand(userText, ref)
+  if (command.kind !== 'convert') {
+    throw new IssueIntakeError('OWNER_CONVERT_EXPLICIT_COMMAND_REQUIRED', '当前真实用户回合没有针对 ' + ref.key + ' 的明确转换指令：' + (command.reason ?? '缺少明确转换方向。'))
+  }
+  if (requestedTargetKind !== null && requestedTargetKind !== undefined) {
+    if (requestedTargetKind !== 'summary' && requestedTargetKind !== 'execution') {
+      throw new IssueIntakeError('OWNER_CONVERT_KIND_INVALID', 'targetKind 只能是 summary 或 execution。')
+    }
+    if (requestedTargetKind !== command.targetKind) {
+      throw new IssueIntakeError('OWNER_CONVERT_DIRECTION_MISMATCH', '参数 targetKind=' + requestedTargetKind + ' 与当前真实用户指令方向（' + command.targetKind + '）不一致。')
+    }
+  }
+  const targetKind = command.targetKind
+  const { space, repo, sessionId } = findConvertCaller({ listSpaces, workspaceRegistry, intakeStore, agent, ref })
+  const record = intakeStore.getTakeover(ref)
+  if (!record) throw new IssueIntakeError('ITERATION_NOT_FOUND', ref.key + ' 尚未被 Hive 接管，不能转换。')
+  if (record.spaceId !== space.id) throw new IssueIntakeError('SPACE_ACCESS_DENIED', '工单所属空间与当前会话空间不一致。')
+  if (record.scope?.state === 'cancelled' || record.cancelled === true) throw new IssueIntakeError('OWNER_CONVERT_SCOPE_CANCELLED', ref.key + ' 已取消，不能转换工单类型。')
+  if (record.issueState === 'CLOSED') throw new IssueIntakeError('OWNER_CONVERT_ISSUE_CLOSED', ref.key + ' 已关闭，不能转换工单类型。')
+  const nowIso = now instanceof Date ? now.toISOString() : new Date(now).toISOString()
+  const execution = executionStore?.getByIssue?.(ref.repoKey, ref.number) ?? null
+  const wtRecord = worktreeStore?.getByIssue?.(ref.repoKey, ref.number) ?? null
+  let childrenForSeatCheck = null
+  const assertConversionCurrent = () => {
+    if (canAct && !canAct()) throw new OwnerConvertError('OWNER_CONVERT_LIFECYCLE_INACTIVE', '当前暂停或停用，保留工单原类型。')
+    const caller = findConvertCaller({ listSpaces, workspaceRegistry, intakeStore, agent, ref })
+    const current = intakeStore.getTakeover(ref)
+    if (caller.space.id !== space.id || caller.repo.workspaceId !== repo.workspaceId || !current
+      || current.id !== record.id || current.issueState !== record.issueState || current.role !== record.role
+      || JSON.stringify(current.scope) !== JSON.stringify(record.scope) || JSON.stringify(current.plan) !== JSON.stringify(record.plan)) {
+      throw new OwnerConvertError('OWNER_CONVERT_CONTEXT_CHANGED', '核实期间范围发生变化，保留原工单类型。')
+    }
+    const fresh = executionStore?.getByIssue?.(ref.repoKey, ref.number) ?? null
+    const result = evaluateExecutionQuiescence({ execution: fresh })
+    if (!result.settled || JSON.stringify(fresh) !== JSON.stringify(execution)) throw new OwnerConvertError('OWNER_CONVERT_EXECUTION_NOT_SETTLED', result.reason ?? '执行记录已变化，需重新核实。')
+    if (childrenForSeatCheck) {
+      const allRecords = intakeStore.listTakeovers()
+      for (const childKey of childrenForSeatCheck.cancelledChildKeys ?? []) {
+        const cr = allRecords.find(item => `${item.repoKey}#${item.number}` === childKey)
+        if (!cr) continue
+        const childExec = executionStore?.getByIssue?.(cr.repoKey, cr.number) ?? null
+        const cq = evaluateExecutionQuiescence({ execution: childExec, nativeState: null })
+        if (!cq.settled) throw new OwnerConvertError('OWNER_CONVERT_CHILDREN_NOT_SETTLED', '已取消子单 ' + childKey + ' 的执行尚未停稳（' + (cq.reason ?? '存在未释放席位或未确认投递') + '），拒绝转回执行单以免父子重叠。')
+      }
+    }
+  }
+  const checkNativeQuiescence = async () => {
+    let nativeState = null
+    if (typeof sessionController?.state === 'function') {
+      try {
+        nativeState = await sessionController.state({ sessionId: execution?.sessionId ?? null }, signal)
+      } catch (error) {
+        const message = String(error?.message ?? error)
+        if (!/not found|no such session|不存在|未找到/i.test(message)) nativeState = { error: message }
+      }
+    }
+    const q = evaluateExecutionQuiescence({ execution, nativeState })
+    if (!q.settled) throw new OwnerConvertError(q.code, q.reason)
+  }
+
+  if (targetKind === 'summary') {
+    const candidatePath = worktreePath ?? execution?.worktreePath ?? wtRecord?.path ?? record.worktreePath ?? null
+    let worktree = null
+    if (candidatePath || execution) {
+      worktree = await inspectWorktreeEvidence({ worktreePath: candidatePath, baseCommit: wtRecord?.baseCommit ?? execution?.baseCommit ?? null, baseRef: wtRecord?.baseRef ?? null, exec: (file, args, opts) => exec(file, args, opts) })
+    }
+    const started = Boolean(worktree || execution)
+    if (started) await checkNativeQuiescence()
+    const forwardOverlap = findWorktreeOverlaps({ intakeRecords: intakeStore.listTakeovers(), executionStore, targetKey: ref.key, worktreePath: worktree?.worktreePath ?? null })
+    if (forwardOverlap.overlappingOwners.length > 0) {
+      throw new OwnerConvertError('OWNER_CONVERT_EXECUTION_OVERLAP', '其他活跃执行单仍占用本单工作树：' + forwardOverlap.overlappingOwners.join('、') + '，拒绝转为汇总单以免父子或同级重叠。')
+    }
+    assertConversionCurrent()
+    const applied = intakeStore.applyOwnerConvert({
+      space, ref, targetKind: 'summary', sessionId, now: nowIso,
+      evidence: { started, worktreeBaseline: worktree, verifiedBy: sessionId },
+    })
+    return { reference: ref.key, targetKind, started, record: intakeStore.getTakeover(ref), worktree, changed: applied.changed }
+  }
+
+  const targetPlanItem = (record.plan?.items ?? []).find(item => item?.key === ref.key) ?? null
+  const isSummaryTicket = record.role === 'summary' || record.kindConversion?.state === 'summary' || targetPlanItem?.summary === true
+  if (!isSummaryTicket) throw new IssueIntakeError('OWNER_CONVERT_DIRECTION_MISMATCH', ref.key + ' 当前不是汇总单，不能转回执行单。')
+  // Original executor must also be stopped before re-arming this ticket.
+  if (execution) await checkNativeQuiescence()
+  let githubSubIssues = []
+  let subIssuesTruncated = false
+  let subIssuesTotal = null
+  try {
+    const gh = await readIssue({ exec, repoPath: repo.workspacePath, originUrl: repo.remote?.url ?? null, ref, env, ghPath })
+    if (gh?.state === 'CLOSED') throw new IssueIntakeError('OWNER_CONVERT_ISSUE_CLOSED', ref.key + ' 在 GitHub 已关闭，不能转回执行单。')
+    if (Array.isArray(gh?.subIssues)) githubSubIssues = gh.subIssues
+    subIssuesTruncated = gh?.subIssuesTruncated === true
+    subIssuesTotal = Number.isSafeInteger(gh?.subIssuesTotal) ? gh.subIssuesTotal : null
+  } catch (error) {
+    if (error instanceof IssueIntakeError && error.code === 'OWNER_CONVERT_ISSUE_CLOSED') throw error
+    throw new OwnerConvertError('OWNER_CONVERT_GITHUB_UNVERIFIED', '读取 GitHub 主单/子单状态失败（' + String(error?.message ?? error) + '），无法确认所有子单已取消，拒绝转回执行单。')
+  }
+  if (subIssuesTruncated || (subIssuesTotal !== null && subIssuesTotal > githubSubIssues.length)) {
+    throw new OwnerConvertError('OWNER_CONVERT_GITHUB_UNVERIFIED', 'GitHub 子单列表未完整读取（截断或返回 ' + githubSubIssues.length + '/' + (subIssuesTotal ?? '?') + '），无法确认所有子单已取消，拒绝转回执行单。')
+  }
+  const children = collectSummaryChildren({ intakeRecords: intakeStore.listTakeovers(), targetKey: ref.key, githubSubIssues })
+  if (children.activeChildKeys.length > 0 || children.cancelledChildKeys.length === 0) {
+    throw new OwnerConvertError('OWNER_CONVERT_CHILDREN_NOT_CANCELLED', '汇总单 ' + ref.key + ' 的子单尚未全部取消，不能转回执行单。未取消：' + (children.activeChildKeys.join('、') || '（未找到已取消的子单记录）'))
+  }
+  const worktreeBaseline = record.kindConversion?.worktreeBaseline ?? null
+  const candidatePath = worktreePath ?? worktreeBaseline?.worktreePath ?? execution?.worktreePath ?? wtRecord?.path ?? null
+  let currentGit = null
+  if (candidatePath) {
+    currentGit = await inspectWorktreeEvidence({ worktreePath: candidatePath, baseCommit: worktreeBaseline?.baseCommit ?? wtRecord?.baseCommit ?? execution?.baseCommit ?? null, baseRef: worktreeBaseline?.baseRef ?? wtRecord?.baseRef ?? null, exec: (file, args, opts) => exec(file, args, opts) })
+  } else if (worktreeBaseline) {
+    throw new OwnerConvertError('OWNER_CONVERT_WORKTREE_UNVERIFIED', '汇总单 ' + ref.key + ' 转换前的原工作树路径缺失，无法确认保留现场，拒绝重派。')
+  }
+  const overlap = findWorktreeOverlaps({ intakeRecords: intakeStore.listTakeovers(), executionStore, targetKey: ref.key, worktreePath: currentGit?.worktreePath ?? worktreeBaseline?.worktreePath ?? null })
+  if (overlap.overlappingOwners.length > 0) {
+    throw new OwnerConvertError('OWNER_CONVERT_EXECUTION_OVERLAP', '存在其他仍占座或已请求开工的执行记录共享该工作树：' + overlap.overlappingOwners.join('、') + '。')
+  }
+  const remaining = planRemainingWork({ record, worktreeBaseline, currentGit, children })
+  childrenForSeatCheck = children
+  const preReadyKeys = new Set(collectReadyQueue(intakeStore.listTakeovers()).map(entry => entry.key))
+  for (const cancelledKey of children.cancelledChildKeys) {
+    if (preReadyKeys.has(cancelledKey)) {
+      throw new OwnerConvertError('OWNER_CONVERT_EXECUTION_OVERLAP', '已取消子单 ' + cancelledKey + ' 仍在就绪队列中，拒绝转换。')
+    }
+  }
+  if (typeof sessionController?.state === 'function') {
+    const allRecords = intakeStore.listTakeovers()
+    for (const childKey of children.cancelledChildKeys) {
+      const cr = allRecords.find(item => `${item.repoKey}#${item.number}` === childKey)
+      if (!cr) continue
+      const childExec = executionStore?.getByIssue?.(cr.repoKey, cr.number) ?? null
+      // Only real execution sessions count: intake/takeover metadata sessions are never a running child executor.
+      const lineageSessionIds = Array.isArray(childExec?.sessions)
+        ? childExec.sessions.map(entry => typeof entry === 'string' ? entry : entry?.sessionId).filter(id => typeof id === 'string' && id.length > 0)
+        : []
+      const candidateSessionIds = [...new Set([childExec?.sessionId, ...lineageSessionIds].filter(id => typeof id === 'string' && id.length > 0))]
+      for (const childSessionId of candidateSessionIds) {
+        let childNativeState = null
+        try {
+          childNativeState = await sessionController.state({ sessionId: childSessionId }, signal)
+        } catch (error) {
+          const message = String(error?.message ?? error)
+          if (!/not found|no such session|不存在|未找到/i.test(message)) childNativeState = { error: message }
+        }
+        const childQ = evaluateExecutionQuiescence({ execution: { sessionId: childSessionId }, nativeState: childNativeState })
+        if (!childQ.settled) throw new OwnerConvertError('OWNER_CONVERT_CHILDREN_NOT_SETTLED', '已取消子单 ' + childKey + ' 的原生会话尚未停稳（' + (childQ.reason ?? '') + '），拒绝转回执行单。')
+      }
+    }
+  }
+  assertConversionCurrent()
+  intakeStore.applyOwnerConvert({ space, ref, targetKind: 'execution', sessionId, remaining, now: nowIso })
+  const readyKeys = new Set(collectReadyQueue(intakeStore.listTakeovers()).map(entry => entry.key))
+  const inReadyQueue = readyKeys.has(ref.key)
+  const updatedRecord = intakeStore.getTakeover(ref)
+  return {
+    reference: ref.key, targetKind, started: true, record: updatedRecord, worktree: currentGit,
+    remaining,
+    uniqueExecutionOwnership: { unique: true, effectiveOwners: [ref.key], overlappingOwners: overlap.overlappingOwners },
+    redispatch: { inReadyQueue, instruction: remaining.instruction },
   }
 }

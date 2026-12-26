@@ -188,6 +188,7 @@ export function collectReadyQueue(intakes, { startAuthorizationOf = null } = {})
   const entries = []
   const entryKeys = new Set()
   for (const { record, key, item, authoritativeMissing } of resolved) {
+    if (record.scope?.state === 'cancelled') continue
     const saved = record.queue ?? {}
     let handoffAuthorized = false
     if (typeof startAuthorizationOf === 'function') {
@@ -200,7 +201,6 @@ export function collectReadyQueue(intakes, { startAuthorizationOf = null } = {})
         && item.executableScope === 'ready' && !item.replanBlocked
       : !authoritativeMissing && saved.ready === true && record.role !== 'summary'
     if (!ready) continue
-    entryKeys.add(key)
     entries.push({
       key,
       spaceId: record.spaceId ?? null,

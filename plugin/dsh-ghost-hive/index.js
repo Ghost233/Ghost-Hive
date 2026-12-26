@@ -9,7 +9,7 @@ import { openHiveStore } from './lib/store.js'
 import { assertWorkspaceRoot, inspectRepository, validateDevBranch, resolveGitHubCommandEnv } from './lib/inspect.js'
 import { displayRepository, resolveIssueOwner, allSpaceRepos, repositoryKey } from './lib/multi-repo.js'
 import { openIntakeStore } from './lib/intake-store.js'
-import { executeTakeover, executeProgressQuery, analyzeModelConfigurationIntent, assertModelConfigurationAuthority, assertSpaceManagerSession, assertSpaceMainSession, findCallerRepos, assertMainSessionHeader, executeScopeAdjustment, executeExternalChangeCheck, executeOwnerSplit, incompleteExpansionNotice } from './lib/intake.js'
+import { executeTakeover, executeProgressQuery, analyzeModelConfigurationIntent, assertModelConfigurationAuthority, assertSpaceManagerSession, assertSpaceMainSession, findCallerRepos, assertMainSessionHeader, executeScopeAdjustment, executeExternalChangeCheck, executeOwnerSplit, executeOwnerConvert, incompleteExpansionNotice } from './lib/intake.js'
 import { renderOwnerSplitTrace } from './lib/owner/split.js'
 import { openOwnerArrangementStore } from './lib/owner/arrangement-store.js'
 import { executeOwnerArrange, executeOwnerReviewAdvice, executeExecutorSuggestAdjustment, executeManagerSummaryResults, ownerArrangementSummaryForProgress, renderOwnerArrangementResult } from './lib/owner/arrangement-service.js'
@@ -2890,6 +2890,31 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       return executeManagerSummaryResults({
         listSpaces: () => store.listSpaces(), workspaceRegistry: ctx.workspaceRegistry ?? svc('workspaceRegistry'),
         intakeStore, executionStore, arrangementStore, reworkStore, agent: exec.agent, reference: args.reference,
+      })
+    },
+  }))
+  ctx.tools.register(defineTool({
+    name: 'hive_owner_convert',
+    description: 'Convert one taken-over ticket between execution and summary kind (#213), called from the bound repo-owner session or space main session in an active space. Requires an explicit direct real-user command in the CURRENT turn naming the exact ticket; model text and tool parameters never authorize. Execution -> summary verifies the real Git worktree (committed + uncommitted outcomes) and confirms original execution quiescence so parent and children never overlap; unstarted tickets convert directly. Summary -> execution requires ALL children cancelled and redispatches only remaining undelivered work, preserving original start authorization, worktree baseline and delivered commits, and never reviving cancelled children.',
+    parameters: {
+      reference: { type: 'string', required: true, description: 'Target ticket full reference: owner/repo#N or https://github.com/owner/repo/issues/N' },
+      targetKind: { type: 'string', enum: ['summary', 'execution'], description: 'Optional explicit direction; must match the real user command direction. Omit to derive from the user command.' },
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true, properties: { targetKind: { type: 'string', required: true }, record: { type: 'object', additionalProperties: true } } },
+      render: (_args, value) => [{ type: 'text', text: '工单 ' + value.reference + ' 已转换为 ' + value.targetKind + (value.remaining ? '；仅重派剩余工作（已提交 ' + value.remaining.completedCommits.length + ' 个提交不重做，已取消子单 ' + value.remaining.cancelledChildKeys.length + ' 个不复活）' : (value.started ? '；已核实工作树已提交与未提交成果并保留现场' : '；未开工直接转换')) }],
+    },
+    async execute(args, exec) {
+      let sessionController = null
+      try { sessionController = svc('sessionController') } catch { sessionController = null }
+      return executeOwnerConvert({
+        listSpaces: () => store.listSpaces({ includeArchived: true }),
+        workspaceRegistry: svc('workspaceRegistry'),
+        intakeStore, executionStore, worktreeStore,
+        agent: exec.agent, reference: args.reference,
+        targetKind: args.targetKind ?? null,
+        sessionController,
+        canAct: () => lifecycle.canAct() && !capacity.capacityService?.settings?.()?.paused,
       })
     },
   }))

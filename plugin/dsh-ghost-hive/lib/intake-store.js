@@ -435,6 +435,20 @@ export function openIntakeStore(filePath) {
       for (const field of ['requirementRevision', 'requirementDigest', 'invalidated', 'replanBlocked']) {
         if (oldItem[field] !== undefined) merged.items[index][field] = structuredClone(oldItem[field])
       }
+      // Local execution->summary kind conversion is a Hive ledger fact and must
+      // survive a GitHub-derived plan rebuild (before sub-issues exist on GitHub).
+      if (oldItem.convertedKind === 'summary' && oldItem.cancelled !== true) {
+        const cur = merged.items[index]
+        merged.items[index] = {
+          ...cur,
+          summary: true,
+          role: cur.role === 'root' ? 'root' : 'summary',
+          executableScope: 'summary',
+          queue: { ...(cur.queue ?? {}), ready: false, readyAt: null },
+          convertedKind: 'summary',
+          kindBefore: structuredClone(oldItem.kindBefore ?? null),
+        }
+      }
     }
     return merged
   }
@@ -1033,6 +1047,117 @@ export function openIntakeStore(filePath) {
      * promote a split leaf parent to a summary, and create records that inherit the
      * original in-scope start permission. Existing independent ownership is never overwritten.
      */
+    /**
+     * Atomically convert a ticket between execution and summary kind (#213).
+     * Preserves the original start grant, queue snapshot and verified Git worktree
+     * baseline on the record ledger; never mutates any child record's scope,
+     * cancellation or start intent (cancelled children are never revived here).
+     */
+    applyOwnerConvert({ space, ref, targetKind, sessionId, evidence = {}, remaining = null, now = null }) {
+      if (targetKind !== 'summary' && targetKind !== 'execution') {
+        throw new IntakeStoreError('OWNER_CONVERT_KIND_INVALID', '转换目标类型只能是 summary 或 execution。')
+      }
+      const at = now ?? new Date().toISOString()
+      const targetKey = ref.key ?? (ref.repoKey + '#' + ref.number)
+      const next = structuredClone(document)
+      const record = findIn(next, ref)
+      if (!record) throw new IntakeStoreError('ITERATION_NOT_FOUND', '工单 ' + targetKey + ' 尚未被 Hive 接管。')
+      if (record.spaceId !== space.id) throw new IntakeStoreError('SPACE_OWNERSHIP_CONFLICT', '工单 ' + targetKey + ' 不属于空间「' + space.name + '」。')
+
+      if (targetKind === 'summary') {
+        if (record.role === 'summary' && record.kindConversion?.state === 'summary') {
+          return { changed: false, record: structuredClone(record), root: structuredClone(record) }
+        }
+        const fromRole = record.role ?? (record.directParentKey ? 'child' : 'root')
+        const { worktreeBaseline = null, ...extraEvidence } = evidence
+        const queueBefore = structuredClone(record.queue ?? null)
+        record.kindConversion = {
+          state: 'summary', from: fromRole, to: 'summary', at, bySessionId: sessionId,
+          originalStartRequested: record.startIntent?.requested === true,
+          queueBefore, worktreeBaseline: structuredClone(worktreeBaseline),
+          evidence: structuredClone(extraEvidence),
+        }
+        record.role = 'summary'
+        record.queue = { ...(record.queue ?? {}), ready: false, readyAt: null }
+        record.startIntent = { ...(record.startIntent ?? {}), requested: false }
+        record.updatedAt = at
+        appendActivity(record, { type: 'kind-converted', at, sessionId, from: fromRole, to: 'summary' })
+
+        for (const docRecord of next.intakes) {
+          if (docRecord.spaceId !== space.id || !Array.isArray(docRecord.plan?.items)) continue
+          for (const item of docRecord.plan.items) {
+            if (item?.key !== targetKey || item.cancelled === true || item.included === false) continue
+            if (item.convertedKind !== 'summary' || !item.kindBefore) {
+              item.kindBefore = {
+                role: item.role ?? null, summary: item.summary === true,
+                executableScope: item.executableScope ?? null, queue: structuredClone(item.queue ?? null),
+              }
+            }
+            item.summary = true
+            if (item.role !== 'root') item.role = 'summary'
+            item.executableScope = 'summary'
+            item.queue = { ...(item.queue ?? {}), ready: false, readyAt: null }
+            item.convertedKind = 'summary'
+          }
+          if (docRecord.id !== record.id && docRecord.plan.items.some(item => item?.key === targetKey && item.convertedKind === 'summary')) {
+            docRecord.updatedAt = at
+          }
+        }
+        commit(next)
+        const root = next.intakes.find(candidate => candidate.spaceId === space.id && candidate.plan?.items?.some(item => item?.key === targetKey)) ?? record
+        return { changed: true, record: structuredClone(record), root: structuredClone(root) }
+      }
+
+      const isSummaryRecord = record.role === 'summary' || record.kindConversion?.state === 'summary' || (record.plan?.items ?? []).some(item => item?.key === targetKey && item.summary === true)
+      if (!isSummaryRecord) throw new IntakeStoreError('OWNER_CONVERT_NOT_SUMMARY', '工单 ' + targetKey + ' 不是汇总单，不能转回执行单。')
+      const conversion = record.kindConversion ?? {}
+      const queueBefore = conversion.queueBefore ?? null
+      const fromRole = conversion.from && conversion.from !== 'summary' ? conversion.from : (record.directParentKey ? 'child' : 'root')
+      const preservedStart = conversion.originalStartRequested === true || record.startIntent?.requested === true || (record.plan?.items ?? []).some(item => item?.key === targetKey && (item.authorization?.startRequested === true || item.authorization?.requested === true))
+      let restoredPlanReady = false
+      let sawPlanItem = false
+      for (const docRecord of next.intakes) {
+        if (docRecord.spaceId !== space.id || !Array.isArray(docRecord.plan?.items)) continue
+        let touched = false
+        for (const item of docRecord.plan.items) {
+          if (item?.key !== targetKey || (item.convertedKind !== 'summary' && item.summary !== true)) continue
+          touched = true
+          sawPlanItem = true
+          const kindBefore = item.kindBefore ?? {}
+          item.summary = kindBefore.summary === true
+          item.role = kindBefore.role ?? (item.parentKey ? 'child' : 'root')
+          const ready = item.included !== false && item.cancelled !== true && !item.replanBlocked
+            && (item.readiness ? item.readiness.readyToStart === true : (kindBefore.queue?.ready === true || queueBefore?.ready === true || preservedStart))
+          item.executableScope = (item.cancelled === true || item.included === false) ? 'cancelled' : (ready ? 'ready' : 'takeover-blocked')
+          item.queue = { ...(item.queue ?? {}), ...(kindBefore.queue ?? {}), ready, readyAt: ready ? (kindBefore.queue?.readyAt ?? queueBefore?.readyAt ?? at) : null }
+          delete item.convertedKind
+          delete item.kindBefore
+          if (ready) restoredPlanReady = true
+        }
+        if (touched) docRecord.updatedAt = at
+      }
+      const restoredReady = record.scope?.state !== 'cancelled' && record.issueState !== 'CLOSED' && (restoredPlanReady || (!sawPlanItem && (queueBefore?.ready === true || preservedStart)))
+      record.role = fromRole
+      record.queue = { ...(record.queue ?? {}), ...(queueBefore ?? {}), ready: restoredReady, readyAt: restoredReady ? (queueBefore?.readyAt ?? at) : null }
+      record.startIntent = { ...(record.startIntent ?? {}), requested: preservedStart }
+      const auth = findPlanItem(record, targetKey)?.authorization
+      if (preservedStart && auth?.startRequested && auth.sessionId && normalizeStartSource(auth.startSource)) {
+        record.startIntent.sessionId = auth.sessionId
+        record.startIntent.source = normalizeStartSource(auth.startSource)
+      }
+      record.kindConversion = {
+        state: 'execution', from: 'summary', to: 'execution', at, bySessionId: sessionId,
+        originalStartRequested: preservedStart,
+        worktreeBaseline: structuredClone(conversion.worktreeBaseline ?? null),
+        previousSummaryAt: conversion.at ?? null,
+      }
+      if (remaining !== null) record.remainingWork = structuredClone(remaining)
+      record.updatedAt = at
+      appendActivity(record, { type: 'kind-converted', at, sessionId, from: 'summary', to: 'execution', cancelledChildKeys: remaining?.cancelledChildKeys ?? [] })
+      commit(next)
+      const root = next.intakes.find(candidate => candidate.spaceId === space.id && candidate.plan?.items?.some(item => item?.key === targetKey)) ?? record
+      return { changed: true, record: structuredClone(record), root: structuredClone(root) }
+    },
     applyOwnerSplit({ space, rootRef, parentKey, grant = null, entries = [], sessionId, model = null, now = null }) {
       const next = structuredClone(document)
       const root = findIn(next, rootRef)
@@ -1052,7 +1177,7 @@ export function openIntakeStore(filePath) {
           readiness: null, missing: [...(root.queue?.blockers ?? [])], reason: null,
           dependencies: [], dependenciesMissing: [], dependencyDetails: [], dependencyBlockers: [],
           artifactRequirements: [], dependencyConditions: [], baseBlockers: [...(root.queue?.blockers ?? [])],
-          authorization: { source: 'direct-takeover-user-turn', baselineAt: takenAt, createdAt: null, startRequested: root.startIntent?.requested === true },
+          authorization: { source: 'direct-takeover-user-turn', baselineAt: takenAt, createdAt: null, startRequested: root.startIntent?.requested === true || root.kindConversion?.originalStartRequested === true },
           iterationKey: rootRef.key, requirementRevision: 1, requirementDigest: null,
           executableScope: 'takeover-blocked',
           queue: root.queue ? structuredClone(root.queue) : { ready: false, readyAt: null, blockers: [], manualPriority: 0, unlockCount: 0, resume: false },

@@ -213,6 +213,12 @@ export function openExecutionStore(filePath) {
       if (!slot || slot.status !== 'granted' || !isNonEmptyString(slot.slotId)) {
         throw new ExecutionStoreError('SLOT_REQUIRED', '未取得正式任务名额，不登记执行会话。')
       }
+      if (intake?.role === 'summary' || intake?.executableScope === 'summary' || intake?.summary === true) {
+        throw new ExecutionStoreError('SUMMARY_EXECUTION_FORBIDDEN', '汇总单不建执行者，不能占用执行名额。')
+      }
+      if (intake?.scope?.state === 'cancelled' || intake?.cancelled === true) {
+        throw new ExecutionStoreError('EXECUTION_SCOPE_CANCELLED', '工单已取消当前执行范围，不能占用执行名额。')
+      }
       const issueKey = `${intake.repoKey}#${intake.number}`
       const resources = slotResources(slot)
       if (slot.issueKey !== issueKey || slot.spaceId !== space.id) {
