@@ -271,6 +271,16 @@ test('a final PR pushed from a temporary clone uses the bound repository profile
       const state = JSON.parse(fs.readFileSync(m.ghStorePath))
       assert.equal(state.prs[slug + '#' + receipt.number].head.sha, request.candidateCommit)
       assert.equal(state.events.at(-1).profileLogin, 'fixture-carol')
+      const update = { ...request, worktreePath: request.repoPath, number: receipt.number, body: 'Joint checks passed on ' + request.candidateCommit }
+      await adapter.update(update)
+      const reread = await adapter.read(update)
+      assert.equal(reread.number, receipt.number)
+      assert.equal(reread.headSha, request.candidateCommit)
+      assert.equal(reread.body, update.body)
+      const after = JSON.parse(fs.readFileSync(m.ghStorePath))
+      const writes = after.events.filter(e => ['create-pr', 'update-pr'].includes(e.decision))
+      assert.deepEqual(writes.map(e => [e.decision, e.profileLogin]), [['create-pr', 'fixture-carol'], ['update-pr', 'fixture-carol']])
+      assert.equal(after.events.at(-1).profileLogin, 'fixture-carol')
     } finally { if (old === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = old }
   })
 })

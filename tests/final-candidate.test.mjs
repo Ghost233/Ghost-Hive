@@ -711,6 +711,17 @@ test('another repository is verified only against its CURRENT pinned commit; unk
   assert.equal(verified.rechecked, true)
   assert.equal(verified.record.joint.complete, true)
   assert.equal(verified.record.complete, true)
+  assert.equal(verified.record.headCommit, unproved.record.headCommit)
+  assert.equal(verified.record.pr.number, unproved.record.pr.number)
+  assert.equal(verified.record.bodySync, 'synced')
+  assert.equal(scene.finalPrAdapter.prs.get(verified.record.pr.number).body, verified.record.body)
+  assert.equal(scene.finalPrAdapter.calls.create, 1)
+  const writes = scene.finalPrAdapter.calls.update
+  const same = await assembleFinalCandidate(assembleArgs(scene, { jointSource: sourceNoPin }))
+  assert.equal(same.rechecked, false)
+  assert.equal(same.record.complete, true)
+  assert.equal(scene.finalPrAdapter.calls.update, writes)
+  assert.equal(scene.finalPrAdapter.calls.create, 1)
 
   // The other repository then re-pinned to a new SHA while its evidence still binds the old one:
   // honest 待核实 with the mismatch recorded, and completion is withdrawn.
