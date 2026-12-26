@@ -357,7 +357,12 @@ export function createExchangeService({ ctx, store, stateDir, executionStore, in
     })
   }
 
-  function normalizeContract(input, { ticket, originTicket }) {
+function sameContractPayload(a, b) {
+  const strip = c => c == null ? null : JSON.stringify({ field: c.field ?? null, from: c.from ?? null, to: c.to ?? null, reason: c.reason ?? null, originalTicket: c.originalTicket ?? null })
+  return strip(a) === strip(b)
+}
+
+function normalizeContract(input, { ticket, originTicket }) {
     if (input === undefined || input === null) return null
     if (typeof input !== 'object' || Array.isArray(input)) throw new ExchangeError('INVALID_CONTRACT', 'contractChange 必须是对象。')
     const field = nonEmpty(input.field)
@@ -570,7 +575,7 @@ export function createExchangeService({ ctx, store, stateDir, executionStore, in
     const existing = ledger.exchanges[exchangeId]
     if (existing !== undefined) {
       if (existing.spaceId !== space.id || existing.originSessionId !== source.sessionId || existing.targetSessionId !== target.sessionId || existing.ticket !== ticket || existing.message !== message
-        || existing.kind !== kind || JSON.stringify(existing.version) !== JSON.stringify(version) || JSON.stringify(existing.contract) !== JSON.stringify(contract)) {
+        || existing.kind !== kind || JSON.stringify(existing.version) !== JSON.stringify(version) || !sameContractPayload(existing.contract, contract)) {
         throw new ExchangeError('EXCHANGE_CONFLICT', `交流 ID ${exchangeId} 已被其他来源、接收方、工单、种类、内容、版本或契约占用。`)
       }
       if (JSON.stringify(existing.evidence) !== JSON.stringify(evidence) || JSON.stringify(existing.requestedWrites) !== JSON.stringify(normalizedWrites(input))) {

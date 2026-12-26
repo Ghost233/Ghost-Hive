@@ -43,6 +43,7 @@
     "lib/automation/*.js",
     "lib/ci/*.js",
     "lib/inbox/*.js",
+    "lib/intervention/*.js",
     "cordis.patch.yml",
     "locale/*.json",
     "docs",

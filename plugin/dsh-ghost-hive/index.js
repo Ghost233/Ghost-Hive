@@ -90,6 +90,7 @@ import { RETENTION_SWEEP_MS, sweepHistory } from './lib/retention.js'
 import { createDecisionService } from './lib/decisions.js'
 import { executeCoordinateIteration, renderCoordinatePlan } from './lib/coordinate.js'
 import { createExchangeService } from './lib/exchange.js'
+import { createInterventionService, parseInterventionReference } from './lib/intervention/recheck.js'
 import { recoverIssueExecution } from './lib/recovery.js'
 import { handoverIssueExecution, authorizeHandoverActor, recoverIssueFromTicket, renderTicketRecoveryBrief } from './lib/handover/index.js'
 import { executeResearchDelivery } from './lib/research-delivery.js'
@@ -1107,6 +1108,23 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     intakeStore, lifecycle,
     integrationSettleStore: settleStore, integrationMergeStore: mergeStore, finalMergeStore,
   })
+  const interventionService = createInterventionService({ ctx, store, intakeStore, executionStore, reviewStore, lifecycle, exchange })
+  async function runInterventionRecheck({ reference, note = null, agent = null, enforceAuth = false }) {
+    let ref = null
+    try { ref = parseInterventionReference(reference) } catch { return { found: false, reference, reason: 'reference 必须是 owner/repo#N、host/owner/repo#N 或完整 GitHub URL 格式。' } }
+    const intake = intakeStore.getTakeover({ repoKey: ref.repoKey, number: ref.number })
+      ?? intakeStore.listTakeovers().find(item => item.repoKey.toLowerCase() === ref.repoKey && item.number === ref.number)
+      ?? null
+    if (!intake) return { found: false, reference, reason: '该工单尚未被 Hive 接管。' }
+    if (enforceAuth) interventionService.assertCallerAuthorized(agent, intake)
+    if (!canActInSpace(intake.spaceId)) return { found: true, skipped: true, reference, reason: '空间非活跃或 Hive 处于停用门禁，未写入重核记录也未发送通知。' }
+    try {
+      const recheck = await interventionService.recheckIntervention({ spaceId: intake.spaceId, repoKey: intake.repoKey, number: intake.number, userNote: note, agent, enforceAuth })
+      return { found: true, skipped: false, ...recheck, summary: interventionService.formatSummary(recheck) }
+    } catch (error) {
+      return { found: true, skipped: true, reference, code: error?.code ?? 'INTERVENTION_RECHECK_ERROR', reason: String(error?.message ?? error) }
+    }
+  }
   observeReviewTestRuns({ ctx, executionStore, canRecord: canActInSpace })
   // #126 post-delivery cleanup is independently authorized by the user-owned
   // 'cleanup' action policy. Merge/start permission never authorizes cleanup.
@@ -3627,7 +3645,28 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         agent: exec.agent,
         reference: args.reference,
       })
-      return withDownstreamRework(result, { intakeStore, executionStore, reviewStore, executionPrStore, integrationMergeStore: mergeStore, integrationSettleStore: settleStore, reworkStore })
+      const withRework = withDownstreamRework(result, { intakeStore, executionStore, reviewStore, executionPrStore, integrationMergeStore: mergeStore, integrationSettleStore: settleStore, reworkStore })
+      if (result.found !== false) {
+        const intervention = await runInterventionRecheck({ reference: args.reference, agent: exec.agent, enforceAuth: true })
+        if (!intervention.skipped || intervention.code) withRework.intervention = intervention
+      }
+      return withRework
+    },
+  }))
+
+  svc('tools').register(defineTool({
+    name: 'hive_recheck_after_intervention',
+    description: '用户直接修改工单正文、工作树或介入现场后重核现场：客观记录实际变化（分支/HEAD/基点谱系/未提交文件/正文差异），按新现场判断有效成果、失效候选、剩余验收与阻塞；涉及跨仓契约变化时向关联业务仓负责人及空间主管发送幂等通知。暂停/归档空间或 Hive 停用门禁时零写入零通知。仅读取 Git 与工单，不修改远端。',
+    parameters: {
+      reference: { type: 'string', required: true, description: '已接管工单完整引用：owner/repo#N、host/owner/repo#N 或 https://github.com/owner/repo/issues/N' },
+      note: { type: 'string', description: '用户介入说明（可选，仅作记录，不作为信任事实来源）' },
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true, properties: { found: { type: 'boolean', required: true } } },
+      render: (_args, value) => [{ type: 'text', text: value.summary ?? value.reason ?? JSON.stringify(value) }],
+    },
+    async execute(args, exec) {
+      return runInterventionRecheck({ reference: args.reference, note: args.note ?? null, agent: exec?.agent ?? null, enforceAuth: true })
     },
   }))
 

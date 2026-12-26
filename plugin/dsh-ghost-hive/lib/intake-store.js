@@ -1643,6 +1643,37 @@ export function openIntakeStore(filePath) {
       commit(next)
       return { found: true, record: structuredClone(target) }
     },
+    /** Persist one objective post-intervention recheck snapshot (idempotent by fingerprint). */
+    recordInterventionCheck({ repoKey, number, check }) {
+      const existing = find(repoKey, number)
+      if (!existing) return { found: false, created: false }
+      const now = new Date().toISOString()
+      const next = structuredClone(document)
+      const target = next.intakes.find(item => item.id === existing.id)
+      target.interventionChecks ??= []
+      const latest = target.interventionChecks.at(-1)
+      if (latest && latest.fingerprint === check.fingerprint) {
+        return { found: true, created: false, record: structuredClone(existing), check: structuredClone(latest) }
+      }
+      target.interventionChecks = [...target.interventionChecks, structuredClone(check)].slice(-50)
+      target.activity.push({ type: 'intervention-recheck', at: now, sessionId: null, detail: { fingerprint: check.fingerprint, verdict: check.judgement?.verdict ?? null, contractChanged: check.contractChange?.changed === true } })
+      target.updatedAt = now
+      commit(next)
+      return { found: true, created: true, record: structuredClone(target), check: structuredClone(check) }
+    },
+    /** Update delivery receipts of a recorded intervention recheck by fingerprint. */
+    recordInterventionNotifications({ repoKey, number, fingerprint, notifications }) {
+      const existing = find(repoKey, number)
+      if (!existing) return { found: false }
+      const next = structuredClone(document)
+      const target = next.intakes.find(item => item.id === existing.id)
+      const entry = (target.interventionChecks ?? []).findLast(item => item.fingerprint === fingerprint)
+      if (!entry) return { found: false }
+      entry.notifications = structuredClone(notifications)
+      target.updatedAt = new Date().toISOString()
+      commit(next)
+      return { found: true, check: structuredClone(entry) }
+    },
     recordResearchDelivery({ ref, sessionId, model = null, delivery }) {
       const existing = find(ref.repoKey, ref.number)
       if (!existing) {
