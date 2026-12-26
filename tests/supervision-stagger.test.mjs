@@ -217,6 +217,49 @@ test('periodic fallback staggers due slots, still checks unchanged active work, 
   assert.deepEqual(eventAnomaly.targets.map(target => target.issueKey), [recordA.issueKey], 'a real anomaly preempts the stagger slot')
 })
 
+test('a seat reserved before the executor exists does not consume its first supervision slot', async t => {
+  const { service, observer, records } = createFixture(t, { count: 1 })
+  const [record] = records
+  const ready = structuredClone(record)
+  Object.assign(record, { sessionId: null, originalSessionId: null, sessions: [], deliveries: [] })
+  record.seats[0].deliveryId = null
+  for (const [index, status] of ['preparing', 'prepared'].entries()) {
+    record.status = status
+    const scan = await service.scan('events', { now: T0 + index * 400 })
+    assert.equal(scan.checked.length, 0, 'no failure before the native session is bound')
+    assert.ok(scan.skipped.some(item => item.issueKey === record.issueKey && item.reason === 'preparing'))
+    assert.equal(service.store.get(record.issueKey)?.checks.length ?? 0, 0)
+  }
+  Object.assign(record, ready, { status: 'dispatched' })
+  const boundAt = T0 + 1900
+  const bound = await service.scan('events', { now: boundAt })
+  assert.equal(bound.checked[0]?.status, 'online')
+  assert.deepEqual(observer.calls, [record.issueKey])
+  const later = await service.scan('fallback', { now: boundAt + 1000 })
+  assert.equal(later.checked.length, 0)
+  assert.equal(service.store.get(record.issueKey).nextDueAt, boundAt + INTERVAL)
+})
+
+test('preparing a new executor does not suppress existing targets or hide lost sessions', async t => {
+  const { service, observer, records } = createFixture(t)
+  const [active, pending] = records
+  const ready = structuredClone(pending)
+  Object.assign(pending, { status: 'prepared', sessionId: null, originalSessionId: null, sessions: [], deliveries: [] })
+  pending.seats[0].deliveryId = null
+  await service.scan('events', { now: T0 })
+  assert.deepEqual(observer.calls, [active.issueKey])
+  assert.equal(service.store.get(active.issueKey).nextDueAt, T0 + INTERVAL)
+  Object.assign(pending, ready)
+  await service.scan('events', { now: T0 + 2000 })
+  assert.equal(service.store.get(pending.issueKey).nextDueAt, T0 + 2000 + HALF)
+  assert.deepEqual(observer.calls, [active.issueKey])
+  await service.scan('fallback', { now: T0 + 2000 + HALF })
+  assert.deepEqual(observer.calls, [active.issueKey, pending.issueKey])
+  const lost = { ...ready, status: 'prepared', sessionId: null }
+  assert.equal(supervisionTargetState({ record: lost }).checkable, true)
+  assert.equal(supervisionTargetState({ record: { ...lost, status: 'active', originalSessionId: null } }).checkable, true)
+})
+
 test('two continuously active targets alternate at half-interval phase and persist their next due slot', async (t) => {
   const fixture = createFixture(t)
   const { service, observer, records } = fixture

@@ -871,6 +871,11 @@ export function supervisionTargetState({ record, intake = null, space = null } =
   const held = record?.seats?.at?.(-1)?.status === 'held'
   if ((status === 'settled' || status === 'failed') && !held) return { state: 'completed', checkable: false, reason: 'completed' }
   if (intake?.issueState === 'CLOSED') return { state: 'completed', checkable: false, reason: 'completed' }
+  // Seat reservation precedes the first native session. Its registration emits
+  // another change, so start the stagger clock only once there is a target.
+  if ((status === 'preparing' || status === 'prepared') && !record.sessionId && !record.originalSessionId) {
+    return { state: 'preparing', checkable: false, reason: 'preparing' }
+  }
   if (status === 'waiting-input' && held) return { state: 'waiting-user', checkable: false, reason: 'waiting-user' }
   if (status === 'waiting-verification' && held) return { state: 'waiting-external', checkable: false, reason: 'waiting-external' }
   return { state: 'active', checkable: true, reason: null }
