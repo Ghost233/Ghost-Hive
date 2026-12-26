@@ -229,6 +229,15 @@ export function createExecutorFollowUpService(options = {}) {
     if (delivery.state === 'awaiting-verification') {
       return { state: 'awaiting-verification', followupId: followup.id, deliveryId: delivery.deliveryId, reason: '一次性跟进的投递状态为 ' + delivery.receipt?.status + '，结果不明先核实，不盲目重投', deliveryIdBase: followup.deliveryIdBase }
     }
+    // The executor may already have verified recovery while a timer was pending.
+    // Only retire a follow-up scheduled during that same registered wait.
+    const wait = current.registeredWait
+    const requested = Date.parse(followup.requestedAt)
+    if (wait?.active === false && wait.issueKey === followup.issueKey && wait.sessionId === followup.sessionId
+      && Date.parse(wait.registeredAt) <= requested && requested < Date.parse(wait.resolvedAt)
+      && Date.parse(wait.resolvedAt) <= nowMs) {
+      return { state: 'cancelled', followupId: followup.id, reason: '执行者已解除本次等待，不重复唤醒', deliveryIdBase: followup.deliveryIdBase }
+    }
     const early = followup.plannedCiWait === true
       && ci !== null && ci?.state === 'none'
       && isNonEmptyString(followup.candidateSha) && ci.candidateSha === followup.candidateSha

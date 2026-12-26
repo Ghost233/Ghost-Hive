@@ -429,6 +429,32 @@ test('resume guidance exposes a dedicated follow-up prompt and keeps unmet/ready
   assert.equal(waiting.state, 'waiting-ci')
 })
 
+test('a wait resolved by its executor before follow-up delivery never reacquires a seat', async t => {
+  const h = makeHarness(t)
+  await h.service.tick()
+  await new Promise(resolve => setImmediate(resolve))
+  h.settleRound(1)
+  const at = delta => new Date(h.clock.now + delta).toISOString()
+  const wait = { active: true, kind: 'external', condition: 'upstream check', issueKey: ISSUE_KEY,
+    sessionId: h.record().sessionId, registeredAt: at(-20_000) }
+  h.executionStore.update(h.record().id, row => { row.registeredWait = wait })
+  const schedule = () => h.followUps.schedule({ agent: h.agent(), reference: 'acme-org/service-alpha#7', delaySeconds: 60 })
+  schedule()
+  h.clock.now += 45_000
+  h.executionStore.update(h.record().id, row => { row.registeredWait = { ...wait, active: false, resolvedAt: at(0) } })
+  h.clock.now += 15_000
+  await h.followUps.tickDue()
+  await h.followUps.flush()
+  assert.equal(h.prompted.length, 1)
+  assert.equal(h.record().seats.length, 1)
+  assert.equal(h.followUpStore.list()[0].status, 'cancelled')
+  schedule()
+  h.clock.now += 60_000
+  await h.followUps.tickDue()
+  await h.followUps.flush()
+  assert.equal(h.prompted.length, 2, 'a later schedule is independent of the old wait')
+})
+
 test('no CI watch: a scheduled follow-up stays waiting before dueAt and advances only at due time', async (t) => {
   const h = makeHarness(t)
   const first = await h.service.tick()
