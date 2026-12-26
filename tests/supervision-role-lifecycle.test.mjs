@@ -10,6 +10,43 @@ import { FORMAL_SUPERVISION_ROLES, classifySupervisionSession, selectFormalRoleT
 const REPO = 'github.com/acme-org/service'
 const clone = value => JSON.parse(JSON.stringify(value))
 
+test('role supervision uses only current managed requirements from its exact space and repository', () => {
+  const repo = { workspaceId: 'ws', workspacePath: process.cwd(), remote: { host: 'github.com', owner: 'Acme-Org', repo: 'Service' },
+    owner: { id: 'o', sessionId: 'owner', displayName: 'Owner', responsibility: 'Verify delivery' } }
+  const space = { id: 'here', repo, managerSessionId: 'manager' }
+  const workspace = { id: 'ws', path: process.cwd(), sessionIds: ['owner', 'manager'] }
+  const workspaceRegistry = { list: () => [workspace], get: () => workspace }
+  const issue = { repoKey: REPO, spaceId: space.id, number: 22, issueState: 'OPEN', takeover: { state: 'taken-over' },
+    role: 'child', startIntent: { requested: true }, bodyExcerpt: 'Preserve quoted phrases', bodyTruncated: false }
+  const get = (intakes, role = 'repo-owner') => selectFormalRoleTargets({ spaces: [space], intakes, workspaceRegistry })
+    .targets.find(row => row.role === role).target.requirement
+  const other = [{ spaceId: 'elsewhere' }, { repoKey: 'github.com/another/service' }, { issueState: 'CLOSED' },
+    { scope: { state: 'cancelled' } }, { takeover: { state: 'released' } }, { startIntent: { requested: true, revoked: true } }]
+    .map(diff => ({ ...issue, bodyExcerpt: 'excluded', ...diff }))
+  const root = { ...issue, role: 'root', number: 20, bodyExcerpt: 'Coordinate delivery', startIntent: { requested: false } }
+  const req = get([issue, ...other, { ...issue, number: 23, bodyExcerpt: 'Count code points' }])
+  assert.match(req.text, /Verify delivery.*service#22.*Preserve quoted phrases.*service#23.*Count code points/s)
+  assert.doesNotMatch(req.text, /excluded/)
+  assert.match(req.text, /负责人协议.*不直接正式开发/s)
+  const stages = selectFormalRoleTargets({ spaces: [space], workspaceRegistry, intakes: [issue], executions: [
+    { spaceId: space.id, repoKey: REPO, number: 22, status: 'active', updatedAt: '2026-01-01' },
+    { spaceId: 'other', repoKey: REPO, number: 22, status: 'foreign', updatedAt: '2026-02-01' },
+  ] }).targets.find(row => row.role === 'repo-owner').requirement.text
+  assert.match(stages, /service#22.*执行状态=active/)
+  assert.doesNotMatch(stages, /foreign/)
+  assert.equal(req.complete, true)
+  const main = get([root, issue, ...other], 'space-manager')
+  assert.match(main.text, /service#20.*Coordinate delivery/s)
+  assert.doesNotMatch(main.text, /excluded|Preserve quoted/)
+  for (const diff of [{ bodyTruncated: true }, { bodyExcerpt: '' }, { bodyExcerpt: 'x'.repeat(6001) }]) {
+    const partial = get([{ ...issue, ...diff }])
+    assert.equal(partial.complete, false)
+    assert.ok(partial.text.length <= 6000)
+  }
+  repo.owner.responsibility = ''
+  assert.equal(get([]).complete, false)
+})
+
 test('temporary roles, internal subagents, supervisors and ordinary sessions are never separate formal targets', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hive116-class-'))
   const dir = path.join(root, 'repo')

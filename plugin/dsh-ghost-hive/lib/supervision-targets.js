@@ -8,6 +8,8 @@
 // unregistered ordinary sessions are excluded even if a caller passes them.
 import fs from 'node:fs'
 import path from 'node:path'
+import { repositoryKey } from './multi-repo.js'
+import { managerProtocolLines, ownerProtocolLines } from './skills/role-protocol.js'
 
 export const FORMAL_SUPERVISION_ROLES = Object.freeze(['space-manager', 'repo-owner', 'executor', 'execution', 'review', 'arbitration'])
 export const TEMPORARY_SUPERVISION_ROLES = Object.freeze(['diagnostician', 'supervisor', 'subagent', 'ordinary'])
@@ -125,7 +127,34 @@ export function selectFormalRoleTargets({
     return true
   }
   const intakeFor = (repoKey, number) => (Array.isArray(intakes) ? intakes : []).find(item => item?.repoKey === repoKey && item?.number === number) ?? null
-  const currentExecution = (repoKey, number) => (Array.isArray(executions) ? executions : []).filter(item => item?.repoKey === repoKey && item?.number === number).sort((a, b) => String(b.updatedAt ?? b.createdAt ?? '').localeCompare(String(a.updatedAt ?? a.createdAt ?? '')))[0] ?? null
+  const currentExecution = (spaceId, repoKey, number) => (Array.isArray(executions) ? executions : [])
+    .filter(item => item?.spaceId === spaceId && item.repoKey === repoKey && item.number === number)
+    .sort((a, b) => String(b.updatedAt ?? b.createdAt ?? '').localeCompare(String(a.updatedAt ?? a.createdAt ?? '')))[0] ?? null
+
+  // The role's own registration stays authoritative. Issue excerpts supply
+  // the work being supervised, never a grant to act on another ticket.
+  function roleRequirement(space, repo, description, fallback, manager = false) {
+    const key = repositoryKey(repo)
+    const protocol = manager ? managerProtocolLines() : ownerProtocolLines()
+    let text = [description || fallback, ...protocol].join('\n')
+    let complete = true, hasIssue = false
+    for (const item of Array.isArray(intakes) ? intakes : []) {
+      if (item?.spaceId !== space.id || item.repoKey !== key || item.takeover?.state !== 'taken-over'
+        || !Number.isSafeInteger(item.number) || item.number <= 0 || item.issueState !== 'OPEN'
+        || item.scope?.state === 'cancelled' || item.startIntent?.revoked) continue
+      if (manager ? item.role !== 'root' : item.startIntent?.requested !== true) continue
+      const body = typeof item.bodyExcerpt === 'string' ? item.bodyExcerpt.trim() : ''
+      if (!body || item.bodyTruncated === true) complete = false
+      const execution = manager ? null : currentExecution(space.id, key, item.number)
+      const stage = execution?.status ? `执行状态=${execution.status}` : '已接管'
+      hasIssue = true
+      text += `\n${key}#${item.number} · ${stage} · ${body || '需求正文缺失'}`
+      if (text.length > MAX_REQUIREMENT_CHARS) break
+    }
+    const result = bounded(text)
+    result.complete &&= complete && (hasIssue || (!manager && !!description))
+    return result
+  }
 
   function pushTarget({ role, id, targetKey, sessionId, declaredWorkspaceId, rawPath, requirement, intake = null, space = null, recordFields = {}, disposition = null, evidenceContext = {} }) {
     if (!admit(role, id, sessionId)) return
@@ -183,7 +212,7 @@ export function selectFormalRoleTargets({
     const primary = space.multiRepoMode ? space.coordinationRepo : space.repo
     if (!primary) { excluded.push({ role: 'space-manager', id: space.id, sessionId: managerSessionId, reason: 'space-binding-unavailable' }); continue }
     const text = JSON.stringify({ space: space.name ?? '', multiRepoMode: space.multiRepoMode === true, repositories: [space.coordinationRepo, space.repo, ...(Array.isArray(space.businessRepos) ? space.businessRepos : [])].filter(Boolean).map(repo => repo.repoName ?? repo.displayName ?? '').filter(Boolean) })
-    const boundedReq = bounded(text, space.name)
+    const boundedReq = roleRequirement(space, primary, text, space.name, true)
     const requirement = boundedReq.text === '' ? null : { source: 'hive://spaces/' + space.id, title: String(space.name ?? space.id), text: boundedReq.text, complete: boundedReq.complete }
     pushTarget({
       role: 'space-manager', id: space.id, targetKey: 'space-manager:' + space.id, sessionId: managerSessionId,
@@ -199,7 +228,8 @@ export function selectFormalRoleTargets({
       const owner = repo.owner
       if (!owner || typeof owner.sessionId !== 'string' || owner.sessionId === '') continue
       const ownerId = typeof owner.id === 'string' && owner.id !== '' ? owner.id : space.id + ':' + (repo.repoName ?? repo.workspaceId)
-      const boundedReq = bounded([owner.responsibility, owner.supplement].filter(text => typeof text === 'string' && text.trim() !== '').join('\n'), owner.displayName ?? repo.displayName ?? repo.repoName)
+      const duties = [owner.responsibility, owner.supplement].filter(text => typeof text === 'string' && text.trim() !== '').join('\n')
+      const boundedReq = roleRequirement(space, repo, duties, owner.displayName ?? repo.displayName ?? repo.repoName)
       const requirement = boundedReq.text === '' ? null : { source: 'hive://spaces/' + space.id + '/owners/' + ownerId, title: String(owner.displayName ?? repo.displayName ?? ownerId), text: boundedReq.text, complete: boundedReq.complete }
       pushTarget({
         role: 'repo-owner', id: ownerId, targetKey: 'repo-owner:' + ownerId, sessionId: owner.sessionId,
