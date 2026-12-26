@@ -843,17 +843,34 @@ export function createSupervisionService({
       const tests = task.worktree?.initialization
         ? [{ name: 'worktree-initialization', outcome: task.worktree.initialization.status }]
         : []
+      const executorTarget = current => buildManagedSupervisionTarget({ record: current.record, intake: current.intake,
+        worktree: current.worktree, workspaceRegistry: native().workspaceRegistry ?? null })
+      const targetInput = task.role === 'executor' ? executorTarget(task) : task.targetInput
       const observer = typeof supervisionSessions === 'function' ? supervisionSessions() : supervisionSessions
-      const targetInput = task.role === 'executor'
-        ? buildManagedSupervisionTarget({ record: task.record, intake: task.intake, worktree: task.worktree, workspaceRegistry: native().workspaceRegistry ?? null })
-        : task.targetInput
+      // One patrol and one stall assessment. The native ledger keeps both turns,
+      // but only the fresh observation can supply a verdict after an append.
+      const refreshable = periodic && !options.immediate && task.role === 'executor' && !task.followupPending
+        && !reviewIsActive(task.review) && typeof observer?.observe === 'function'
+      const patrolObserver = !refreshable ? observer : { async observe(bound, limits) {
+        const deadline = Date.now() + limits.timeoutMs
+        const first = await observer.observe(bound, limits)
+        if (first?.status !== 'unverified' || first.reason !== 'target-history-advanced-during-compaction'
+          || first.compression?.compacted !== true || first.pathViolation || limits.signal.aborted) return first
+        const current = currentExecutorFor(task)
+        if (!current || !sameExecutionRound(current.record, task.record) || reviewIsActive(current.review)) return first
+        const fresh = executorTarget(current)
+        if (!fresh.target || !isDeepStrictEqual(fresh.target, targetInput.target)) return first
+        const timeoutMs = deadline - Date.now()
+        if (timeoutMs <= 0) return first
+        return observer.observe({ ...fresh.target, spaceId }, { ...limits, timeoutMs })
+      } }
       const previousSlot = Number.isSafeInteger(task.entry?.nextDueAt)
         ? task.entry.nextDueAt
         : (Number.isFinite(target.dueAt) ? target.dueAt : nowMs)
       const nextDueAt = nextStaggerDue({ dueAt: previousSlot, now: nowMs, intervalMs: settings.fallbackIntervalMs })
       const result = await superviseNativeIssue({
         record: task.record, intake: task.intake, config: settings, store,
-        observer, targetInput: targetInput?.target ? { ...targetInput, target: { ...targetInput.target, spaceId } } : targetInput, supervisionSelection: selection(), events: task.events, tests, managedIssueKeys,
+        observer: patrolObserver, targetInput: targetInput?.target ? { ...targetInput, target: { ...targetInput.target, spaceId } } : targetInput, supervisionSelection: selection(), events: task.events, tests, managedIssueKeys,
         review: task.role === 'executor' ? task.review : null,
         nextDueAt, scanReasons: target.reasons, now: () => new Date(nowMs).toISOString(),
       })

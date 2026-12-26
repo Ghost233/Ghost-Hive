@@ -347,6 +347,53 @@ test('valid waits do not re-analyze, pause and completion stop checking, and run
   assert.equal(observer.calls.at(-1), records[1].issueKey)
 })
 
+function advancedHistory() {
+  return { ...aligned(), status: 'unverified', rawVerdict: 'deviation', findings: ['obsolete'],
+    reason: 'target-history-advanced-during-compaction', targetUnchangedDuringCompaction: false,
+    compression: { compacted: true } }
+}
+
+test('a periodic executor patrol refreshes an advanced history once without counting a second stall round', async t => {
+  const observer = makeObserver(() => observer.calls.length === 1 ? advancedHistory() : aligned())
+  const { service, records } = createFixture(t, { count: 1, observer })
+  const scan = await service.scan('fallback')
+  assert.equal(observer.calls.length, 2)
+  assert.equal(scan.checked.length, 1)
+  assert.equal(scan.checked[0].native.status, 'aligned')
+  assert.deepEqual(scan.checked[0].native.findings, [])
+  const entry = service.store.get(records[0].issueKey)
+  assert.equal(entry.checks.length, 1)
+  assert.equal(entry.nextDueAt, T0 + INTERVAL)
+})
+
+test('continued appends stay unverified after one refresh and keep the next periodic slot', async t => {
+  const observer = makeObserver(advancedHistory)
+  const { service } = createFixture(t, { count: 1, observer })
+  const scan = await service.scan('events')
+  assert.equal(observer.calls.length, 2)
+  assert.equal(scan.checked[0].status, 'unavailable')
+  assert.equal(scan.checked[0].reason, 'target-history-advanced-during-compaction')
+  assert.equal((await service.scan('fallback', { now: T0 + 1 })).checked.length, 0)
+})
+
+test('manual checks, rewritten history, failed compression and changed execution bindings never refresh', async t => {
+  for (const scenario of ['manual', 'rewrite', 'compression', 'pause', 'delivery', 'requirement', 'path']) {
+    const observer = makeObserver(() => {
+      const result = advancedHistory()
+      if (scenario === 'rewrite') result.reason = 'target-history-changed-during-compaction'
+      if (scenario === 'compression') result.compression.compacted = false
+      if (scenario === 'pause') fixture.spaceStates.set(fixture.records[0].spaceId, 'paused')
+      if (scenario === 'delivery') fixture.records[0].deliveries[0].id = 'replacement'
+      if (scenario === 'requirement') fixture.intakes[0].bodyExcerpt = 'Updated requirement'
+      if (scenario === 'path') result.pathViolation = true
+      return result
+    })
+    const fixture = createFixture(t, { count: 1, observer })
+    await fixture.service.scan(scenario === 'manual' ? 'manual' : 'fallback')
+    assert.equal(observer.calls.length, 1, scenario)
+  }
+})
+
 test('an invalid wait with a released seat does not suppress checking', async (t) => {
   const fixture = createFixture(t, { count: 1 })
   const { service, observer, records } = fixture

@@ -498,7 +498,10 @@ test('a pending Sol request is cancelled without dispatch when the issue is clos
   assert.equal(g.calls.injected.length, 0)
 })
 
-test('the production supervision scan wires native deviation into correction and independent Sol diagnosis with the two configured models', async t => {
+test('the production supervision scan wires native deviation into correction and independent Sol diagnosis with the two configured models', t => runProductionPatrol(t, false))
+test('a fresh native turn after an append retains the unverified turn and prompts Sol once', t => runProductionPatrol(t, true))
+
+async function runProductionPatrol(t, advance) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hive118-prod-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
   const stateDir = path.join(root, 'state')
@@ -555,6 +558,8 @@ test('the production supervision scan wires native deviation into correction and
   const compaction = {
     async compactNow(agent) {
       const session = sessions.get(agent.session.id)
+      if (advance && calls.compactNow.length === 0) append(sessions.get('exec-session'), 'step/start')
+      calls.compactNow.push(session.id)
       const startSeq = (session.events.at(-1)?.seq ?? 0) + 1
       session.events.push({ seq: startSeq, type: 'compaction/start', data: { compactionId: 'cmp-' + calls.compactNow.length } })
       session.events.push({ seq: startSeq + 1, type: 'compaction/summary', data: { text: 'summary' } })
@@ -583,7 +588,15 @@ test('the production supervision scan wires native deviation into correction and
     timers: { setTimeout: () => ({ unref() {} }), clearTimeout() {} },
     now: () => Date.parse('2026-12-21T12:00:00.000Z'),
   })
-  const scan = await service.scan('manual')
+  const scan = await service.scan(advance ? 'fallback' : 'manual')
+  const turns = supervisorSessions.relation(scan.checked[0].native.key).turns
+  assert.deepEqual(turns.map(turn => turn.status), advance ? ['unverified', 'deviation'] : ['deviation'])
+  if (advance) {
+    assert.equal(turns[0].reason, 'target-history-advanced-during-compaction')
+    assert.notEqual(turns[0].requestId, turns[1].requestId)
+    assert.equal(turns[1].targetUnchangedDuringCompaction, true)
+  }
+  assert.equal(calls.prompt.length, turns.length + 1)
   assert.equal(scan.checked.length, 1)
   assert.equal(scan.checked[0].status, 'online')
   assert.equal(scan.checked[0].native.status, 'deviation')
@@ -608,7 +621,7 @@ test('the production supervision scan wires native deviation into correction and
   assert.equal(calls.injected[0].sessionId, 'exec-session')
   assert.match(calls.injected[0].message.content[0].text, /\[HIVE-DIAGNOSIS-FIX/)
   assert.equal(sha(path.join(base.targetPath, 'src/feature.js')), base.feature)
-})
+}
 
 for (const change of ['pause', 'handover', 'review']) {
   test(`correction checks ${change} again after resolving the target agent`, async t => {
