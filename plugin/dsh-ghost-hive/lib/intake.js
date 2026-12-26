@@ -190,6 +190,21 @@ export function assertModelConfigurationAuthority({ listSpaces, workspaceRegistr
   return verified[0]
 }
 
+export function dependencyGuard({ listSpaces, workspaceRegistry, intakeStore, agent, ref, rootRecord, canAct }) {
+  return () => {
+    const current = intakeStore.getTakeover(ref)
+    const spaces = listSpaces() ?? []
+    const space = spaces.find(item => item.id === rootRecord.spaceId)
+    if (!space || spaceLifecycleOf(space) !== 'active' || !canAct(space.id)
+      || !current || current.id !== rootRecord.id || current.spaceId !== rootRecord.spaceId
+      || JSON.stringify(current.plan) !== JSON.stringify(rootRecord.plan)
+      || JSON.stringify(current.dependencyVerifications) !== JSON.stringify(rootRecord.dependencyVerifications)) {
+      throw new IssueIntakeError('DEPENDENCY_CONTEXT_CHANGED', '空间或依赖计划已变更，请按最新范围重新核实。')
+    }
+    assertSpaceManagerSession({ listSpaces: () => spaces, workspaceRegistry, intakeStore, agent, existing: current })
+  }
+}
+
 /**
  * Space manager authority for controlling an already-taken-over issue from the
  * native session: the caller must be a native main session inside the intake's

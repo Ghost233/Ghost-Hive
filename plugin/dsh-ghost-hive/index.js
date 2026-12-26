@@ -66,6 +66,7 @@ import { createConsultService, assertOwnerConfigSource } from './lib/consult.js'
 import { createRepoDescriptionService, RepoDescriptionError, resolveBindInitSettingIntent } from './lib/repo/index.js'
 import { matchRepoCheckInstruction, readDirectUserText } from './lib/repo/check-policy.js'
 import { executeDependencyVerification, renderDependencyVerification } from './lib/intake/dependency-verification.js'
+import { executeCancellationCoordination, renderCancellationCoordination } from './lib/intake/cancellation-coordination.js'
 import { createReminderService } from './lib/reminders.js'
 import { createSupervisionService, resolveSupervisionConfig } from './lib/supervision-service.js'
 import { createSupervisionSessionService } from './lib/supervision-session.js'
@@ -2187,9 +2188,42 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     },
     async execute(args, exec) {
       return executeDependencyVerification({
+        canAct: canActInSpace,
         listSpaces: () => store.listSpaces(),
         workspaceRegistry: svc('workspaceRegistry'),
         intakeStore, consult, agent: exec.agent,
+        reference: args.reference, requestId: args.requestId ?? null, resolution: args.resolution ?? null,
+        readIssue: typeof config?.dependencyReadIssue === 'function' ? config.dependencyReadIssue : readGitHubIssue,
+      })
+    },
+  }))
+  svc('tools').register(defineTool({
+    name: 'hive_coordinate_cancellation',
+    description: 'Coordinate dependents after a prerequisite X is cancelled or closed without completion. Keeps dependent Y and unrelated tasks in place, never resumes X or treats closure as completion, and notifies the CURRENT repository owners through real consults. Supports four verified conclusions (delivered-reusable, partial-usable, alternative, new-work) with tradeoff, evidence and affected dependencies persisted. Arranges remaining work on existing tasks within original authorization, or asks the user for out-of-scope work; resumes only affected Y keys without re-dispatching active deliveries once the alternative/remaining conditions are satisfied. Only the recorded space-manager main session may call.',
+    parameters: {
+      reference: { type: 'string', required: true, description: 'Taken-over root issue reference: owner/repo#N or GitHub issue URL' },
+      requestId: { type: 'string', description: 'Cancellation coordination request id when the recorded manager submits a manager-targeted resolution' },
+      resolution: {
+        type: 'object', additionalProperties: true,
+        description: 'Manager-targeted conclusion: {outcome, reason, evidence, tradeoff?, usableResults?, remainingWork?, inScope?, satisfiesDependency?, targetKey?, alternative?}',
+        properties: {
+          outcome: { type: 'string' }, reason: { type: 'string' }, evidence: { type: 'array', items: { type: 'string' } },
+          tradeoff: { type: 'string' }, usableResults: { type: 'array', items: { type: 'string' } }, remainingWork: { type: 'array', items: { type: 'string' } },
+          inScope: { type: 'boolean' }, satisfiesDependency: { type: 'boolean' }, targetKey: { type: 'string' },
+          alternative: { type: 'object', additionalProperties: true },
+        },
+      },
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true, properties: { reference: { type: 'string' }, changed: { type: 'boolean' }, coordinations: { type: 'array' }, resumed: { type: 'array' }, userDecisions: { type: 'array' }, summary: { type: 'object', additionalProperties: true } } },
+      render: (_args, value) => [{ type: 'text', text: renderCancellationCoordination(value) }],
+    },
+    async execute(args, exec) {
+      return executeCancellationCoordination({
+        listSpaces: () => store.listSpaces(), stateDir,
+        canAct: canActInSpace,
+        workspaceRegistry: svc('workspaceRegistry'),
+        intakeStore, consult, executionStore, agent: exec.agent,
         reference: args.reference, requestId: args.requestId ?? null, resolution: args.resolution ?? null,
         readIssue: typeof config?.dependencyReadIssue === 'function' ? config.dependencyReadIssue : readGitHubIssue,
       })

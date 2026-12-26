@@ -5,7 +5,7 @@ import {
   validateVerificationPayload,
   verifyOwnerReply,
 } from '../artifact/dependency-verification.js'
-import { assertSpaceManagerSession, dependencyInfo, evaluateStartConditions, refreshPlanDependencies, repoMatchesReference } from '../intake.js'
+import { dependencyGuard, dependencyInfo, evaluateStartConditions, refreshPlanDependencies, repoMatchesReference } from '../intake.js'
 import { spaceLifecycleOf } from '../store.js'
 import { allSpaceRepos } from '../multi-repo.js'
 
@@ -89,7 +89,7 @@ function standaloneEvaluationPlan({ ref, issue, repo, existingQueue, verificatio
  * only the affected closure, never unrelated items or scope.
  */
 export async function executeDependencyVerification({
-  listSpaces, workspaceRegistry, intakeStore, consult, agent, reference, requestId = null, resolution = null,
+  listSpaces, workspaceRegistry, intakeStore, consult, agent, reference, requestId = null, resolution = null, canAct = () => true,
   readIssue, refreshPlan = refreshPlanDependencies, env = process.env, ghPath = 'gh', exec = null, cache = new Map(), now = new Date(),
 }) {
   const ref = parseIssueReference(String(reference ?? '').replace(/^github\.com\//i, ''))
@@ -101,7 +101,8 @@ export async function executeDependencyVerification({
   if (spaceLifecycleOf(space) !== 'active') throw new IssueIntakeError('SPACE_LIFECYCLE_INACTIVE', '空间处于暂停或归档状态，拒绝核实依赖、记录答复或写入任何状态。')
   const repo = allSpaceRepos(space).find(candidate => repoMatchesReference(candidate, ref))
   if (!repo) throw new IssueIntakeError('REPO_NOT_BOUND', '当前空间未绑定该工单仓。')
-  assertSpaceManagerSession({ listSpaces: () => spaces, workspaceRegistry, intakeStore, agent, existing: rootRecord })
+  const checkCurrent = dependencyGuard({ listSpaces, workspaceRegistry, intakeStore, agent, ref, rootRecord, canAct })
+  checkCurrent()
   const sessionId = agent.session.id
   const nowIso = now instanceof Date ? now.toISOString() : new Date(now).toISOString()
   const standalone = !rootRecord.plan
@@ -164,6 +165,7 @@ export async function executeDependencyVerification({
   let status = null
   for (const record of ownerRecords) {
     const before = digestRecord({ ...record, delivery: { ...(record.delivery ?? {}), at: undefined } })
+    checkCurrent()
     try {
       const result = await consult.submitConsultation({
         spaceId: space.id,
@@ -292,6 +294,7 @@ export async function executeDependencyVerification({
   }
   if (changed || JSON.stringify(nextPlan) !== JSON.stringify(originalPlan)) {
     const recheck = { dependencyVerification: { ...summary, requested: requested.map(entry => entry.requestId), reprocessed } }
+    checkCurrent()
     if (standalone) {
       const item = nextPlan.items.find(entry => entry.key === ref.key)
       intakeStore.recordStandaloneDependencyVerification({

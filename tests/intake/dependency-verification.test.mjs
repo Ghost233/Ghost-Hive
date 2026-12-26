@@ -120,6 +120,14 @@ test('owner reply unlocks the affected item only after a real routed consult rep
     reference: ref.key, readIssue, refreshPlan: refresh, now: new Date('2026-12-25T12:00:00Z'), ...extra,
   })
   const beforeIndependent = JSON.stringify(plan.items[1])
+  const stale = recordingStore(initial.plan, ref)
+  const delayed = fakeConsult({ onSubmit() {
+    stale.current.items[2].cancelled = true
+    return { delivered: true }
+  } })
+  await assert.rejects(run({ intakeStore: stale, consult: delayed }), { code: 'DEPENDENCY_CONTEXT_CHANGED' })
+  assert.equal(stale.saved.length, 0)
+  assert.equal(stale.current.items[2].cancelled, true)
   const pending = await run()
   assert.equal(pending.requests.length, 1)
   const writesAfterPending = store.saved.length
