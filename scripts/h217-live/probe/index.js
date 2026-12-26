@@ -10,6 +10,17 @@ export function queueCounts({ queue, pendingInput }) {
   return { contextCount, workCount, pendingCount: Array.isArray(pendingInput) ? pendingInput.length : null }
 }
 
+export async function sampleReviewStart(ctl, managerSessionId, reviewerSessionId, event) {
+  const message = event?.data
+  if (event?.type !== 'user/message' || message?.source?.kind !== 'user' || !managerSessionId || !reviewerSessionId
+    || !message.source.rpcId?.startsWith('hive-review-') || !Number.isSafeInteger(event.seq)) return
+  const boundary = message.content?.[0]?.text?.split('\n', 2)[1]
+  if (!boundary?.startsWith('[HIVE-REVIEW-CONTEXT ') || !boundary.endsWith(' round=1]')) return
+  const state = await ctl.state({ sessionId: managerSessionId }, AbortSignal.timeout(5000))
+  return { managerSessionId, reviewerSessionId, deliveryId: message.source.rpcId, seq: event.seq, sampledAt: Date.now(),
+    running: state.running, cursor: state.cursor, ...queueCounts(state) }
+}
+
 export const name = 'live217'
 export const inject = ['hiveRemote', 'workspaceRegistry', 'sessionController', 'sessions', 'permissionPresets', 'tools']
 export function apply(ctx) {
@@ -26,6 +37,15 @@ export function apply(ctx) {
     fs.writeFileSync(file + '.tmp', JSON.stringify(value, null, 2))
     fs.renameSync(file + '.tmp', file)
   }
+  const reviewStarts = []
+  ctx.on('session/event', (session, event) => {
+    if (mode !== '--live' || event?.type !== 'user/message') return
+    sampleReviewStart(ctl, m.managerSessionId, session.id, event).then(sample => {
+      if (!sample) return
+      reviewStarts.push(sample)
+      save('review-starts.json', reviewStarts)
+    }).catch(() => progress('review state unavailable'))
+  })
   ctx.tools.guard(exec => {
     const outside = /^(?:web_|remote_|terminal_|mcp__|cua$|schedule_|archive_|hive_(?:recover_|continue_|configure_|approve_|pause_|unbind_|archive_))/
     if (exec.host || exec.arguments?.sandbox_permissions || outside.test(exec.name)) return 'Outside isolated trial'

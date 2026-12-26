@@ -29,3 +29,26 @@ test('probe only initiates the original handoff and never fills or retries the q
   assert.ok(source.indexOf('handoff.lock') < source.indexOf('ctl.prompt('))
   assert.doesNotMatch(source, /\.(?:tick|backfill|resend|retry|submitReviewRound)\(/)
 })
+
+test('only an actual first review message samples manager state, without copying its body or sending input', async () => {
+  const { sampleReviewStart } = await import('../../scripts/h217-live/probe/index.js')
+  const message = { type: 'user/message', seq: 7, data: { source: { kind: 'user', rpcId: 'hive-review-review-a-1-abc' }, content: [{ type: 'text', text: '[HIVE-REVIEW] private\n[HIVE-REVIEW-CONTEXT review=a issue=b executor=c candidate=d round=1]' }] } }
+  let reads = 0
+  const ctl = { state: async ({ sessionId }) => {
+    reads++
+    assert.equal(sessionId, 'manager')
+    return { cursor: 47, running: false, queue: [{ placement: 'context' }], pendingInput: [] }
+  } }
+  const observe = event => sampleReviewStart(ctl, 'manager', 'reviewer', event)
+  assert.equal(await observe({ ...message, type: 'tool/call' }), undefined)
+  const result = await observe(message)
+  assert.equal(result.workCount, 0)
+  assert.equal(result.contextCount, 1)
+  assert.equal(result.seq, 7)
+  assert.equal(result.cursor, 47)
+  assert.equal(result.reviewerSessionId, 'reviewer')
+  assert.equal(JSON.stringify(result).includes('private'), false)
+  message.data.content[0].text = message.data.content[0].text.replace('round=1', 'round=2')
+  assert.equal(await observe(message), undefined)
+  assert.equal(reads, 1)
+})

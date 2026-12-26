@@ -18,6 +18,8 @@ import { openJointSource } from '../../plugin/dsh-ghost-hive/lib/joint-source.js
 import { mergeAllowTarget } from '../../plugin/dsh-ghost-hive/lib/authorization/start-policy.js'
 import { openIntakeStore } from '../../plugin/dsh-ghost-hive/lib/intake-store.js'
 import { openExecutionStore } from '../../plugin/dsh-ghost-hive/lib/execution-store.js'
+import { reviewBriefingDeliveryId } from '../../plugin/dsh-ghost-hive/lib/review.js'
+import { reviewContextBoundary } from '../../plugin/dsh-ghost-hive/lib/review/continuity.js'
 import { openReviewStore, REVIEW_AXES } from '../../plugin/dsh-ghost-hive/lib/review-store.js'
 import { openWorkRecordStore } from '../../plugin/dsh-ghost-hive/lib/work-record/store.js'
 import { openMainSettleStore } from '../../plugin/dsh-ghost-hive/lib/main-settle-store.js'
@@ -201,6 +203,21 @@ function writeRealPositiveRunDir(dir) {
   const revDoc = JSON.parse(fs.readFileSync(revPath, 'utf8'))
   revDoc.reviews.find(r => r.id === rvA1.id).rounds[0].reviewedAt = '2026-12-26T06:03:00.000Z'
   revDoc.reviews.find(r => r.id === rvA1.id).rounds[1].reviewedAt = '2026-12-26T06:06:40.000Z'
+  const reviewed = revDoc.reviews.find(r => r.id === rvA2.id)
+  const startedAt = '2026-12-26T06:05:01.000Z'
+  const t0 = Date.parse(startedAt)
+  const deliveryId = reviewBriefingDeliveryId(rvA2.id, 1, shaB)
+  const briefing = { deliveryId, round: 1, commit: shaB, sessionId: 'rev-1', outcome: 'accepted', at: new Date(t0 + 1).toISOString() }
+  reviewed.briefings = [briefing]
+  const reviewMessage = { id: 'first-review', role: 'user', source: { kind: 'user', rpcId: deliveryId },
+    content: [{ type: 'text', text: '[HIVE-REVIEW]\n' + reviewContextBoundary(reviewed)[0] }] }
+  const seat = execStore.getById(exA2Init.record.id).seats[0]
+  const entry = { auto: true, kind: 'initial-review', spaceId, workKey: 'review:' + refA2.key, executionId: reviewed.executionId, startedAt,
+    candidate: { commit: shaB, seatId: seat.id, releasedAt: seat.releasedAt },
+    startReceipt: { accepted: true, reviewId: rvA2.id, reviewer: { sessionId: 'rev-1' }, briefing } }
+  fs.writeFileSync(path.join(stateDir, 'review-pool.json'), JSON.stringify({ version: 1, entries: [entry] }))
+  fs.writeFileSync(path.join(dir, 'review-starts.json'), JSON.stringify([{ managerSessionId: 'mgr-1', reviewerSessionId: 'rev-1', deliveryId, seq: 4,
+    running: false, cursor: 4, workCount: 0, pendingCount: 0, contextCount: 0, sampledAt: t0 + 3 }]))
   fs.writeFileSync(revPath, JSON.stringify(revDoc, null, 2) + '\n')
 
   // 4) work-records.json via real openWorkRecordStore
@@ -303,6 +320,11 @@ function writeRealPositiveRunDir(dir) {
     { seq: 1, sessionId: 'mgr-1', type: 'approval/policy', data: { policy: 'ask' } },
     { seq: 2, sessionId: 'mgr-1', type: 'turn/start', data: { turn: 1 } },
     { seq: 3, sessionId: 'mgr-1', type: 'user/message', data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '接管 fixture-org/coord#100 并开工' }] } },
+    { seq: 4, sessionId: 'mgr-1', type: 'turn/end', time: t0 - 100, data: { turn: 1, reason: { kind: 'completed' } } },
+    { seq: 0, sessionId: 'rev-1', type: 'permission/preset', data: { preset: 'read-only' } },
+    { seq: 1, sessionId: 'rev-1', type: 'approval/policy', data: { policy: 'ask' } },
+    { seq: 2, sessionId: 'rev-1', type: 'agent/inbox/spliced', time: t0 + 1, data: { inserted: [reviewMessage] } },
+    { seq: 4, sessionId: 'rev-1', type: 'user/message', time: t0 + 2, data: reviewMessage },
     { seq: 0, sessionId: recalled.sessionId, type: 'permission/preset', data: { preset: 'workspace-write' } },
     { seq: 1, sessionId: recalled.sessionId, type: 'approval/policy', data: { policy: 'ask' } },
     { seq: 5, sessionId: recalled.sessionId, type: 'agent/inbox/spliced', data: { inserted: [message] } },
@@ -932,6 +954,34 @@ test('counterexample 11: broken A -> B -> A seat order fails AC4', () => {
     const report = verifyH217Evidence(bundle)
     assert.equal(report.checks.sameSessionReuse, false)
     assert.ok(report.failures.some(f => f.code === 'SEAT_TIME_INVERTED'))
+  })
+})
+
+test('idle initial review needs an observed native queue, matching automatic start and actual briefing', () => {
+  withRealBundle(bundle => {
+    const check = () => verifyH217Evidence(bundle).checks.idleInitialReview
+    const { persisted, nativeEvents } = bundle
+    const sample = persisted.reviewStarts[0]
+    const entry = persisted.reviewPool.entries[0]
+    assert.equal(check(), true)
+    for (const [row, key, value] of [[entry, 'auto', false], [entry, 'spaceId', 'other'], [entry.candidate, 'commit', shaC],
+      [sample, 'running', true], [sample, 'managerSessionId', 'other'], [sample, 'workCount', 1], [sample, 'pendingCount', 1],
+      [sample, 'workCount', null], [sample, 'reviewerSessionId', 'other'], [sample, 'seq', 500]]) {
+      const saved = row[key]
+      row[key] = value
+      assert.equal(check(), false, key)
+      row[key] = saved
+    }
+    sample.contextCount = 4
+    assert.equal(check(), true)
+    nativeEvents.push({ sessionId: 'mgr-1', seq: 5, type: 'turn/start', time: Date.parse(entry.startedAt) - 1 })
+    assert.equal(check(), false)
+    nativeEvents.pop()
+    const message = nativeEvents.find(e => e.sessionId === sample.reviewerSessionId && e.seq === sample.seq)
+    message.data.content[0].text += ' edited'
+    assert.equal(check(), false)
+    persisted.reviewStarts = []
+    assert.equal(check(), false)
   })
 })
 

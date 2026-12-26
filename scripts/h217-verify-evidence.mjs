@@ -564,6 +564,50 @@ export function observedSolSession(events, persisted, spaceId) {
   return rows[0].diagnosis.sessionId
 }
 
+// AC4 needs an actual automatic first review while the manager is idle. A
+// ticket flag or an idle snapshot taken after the review is insufficient.
+function idleInitialReview(bundle, events, tickets) {
+  const { persisted, spaceId } = bundle
+  const pool = persisted?.reviewPool, samples = persisted?.reviewStarts
+  if (pool?.version !== 1 || !Array.isArray(pool.entries) || !Array.isArray(samples)) return null
+  if (!Array.isArray(persisted.intakes?.intakes)) return null
+  const manager = persisted.intakes.intakes.find(row => row?.spaceId === spaceId
+    && normalizeIssueKey(`${row.repoKey}#${row.number}`) === normalizeIssueKey(bundle.mainIssue))?.mainSessionId
+  if (!manager || !Array.isArray(persisted.reviews?.reviews) || !Array.isArray(persisted.executions?.executions)) return null
+  const space = persisted.spaces?.spaces?.find(s => s?.id === spaceId)
+  if (space && space.managerSessionId !== manager) return null
+  const managerEvents = events.filter(e => e?.sessionId === manager)
+  for (const entry of pool.entries) {
+    const receipt = entry?.startReceipt, brief = receipt?.briefing, candidate = entry?.candidate
+    if (entry?.auto !== true || entry.kind !== 'initial-review' || entry.spaceId !== spaceId || receipt?.accepted !== true
+      || brief?.round !== 1 || !isCommit(candidate?.commit) || candidate.commit !== brief.commit || brief.sessionId === manager
+      || brief.sessionId !== receipt.reviewer?.sessionId || !['accepted', 'observed'].includes(brief.outcome)) continue
+    const review = persisted.reviews.reviews.find(r => r?.id === receipt.reviewId && r.spaceId === spaceId && r.executionId === entry.executionId)
+    const issueKey = review?.issueKey
+    if (!issueKey || !Array.isArray(review.briefings) || entry.workKey !== 'review:' + issueKey || !tickets.some(t => normalizeIssueKey(t?.issueKey) === issueKey)
+      || review.rounds?.[0]?.candidateCommit !== candidate.commit || review.rounds[0].reviewerSessionId !== brief.sessionId
+      || !review.briefings?.some(b => b.deliveryId === brief.deliveryId && b.sessionId === brief.sessionId && b.round === 1 && b.commit === candidate.commit)) continue
+    const execution = persisted.executions.executions.find(e => e?.id === entry.executionId && e.issueKey === issueKey && e.spaceId === spaceId)
+    if (!Array.isArray(execution?.seats) || !isNonEmptyString(candidate.seatId)) continue
+    const seat = execution.seats.find(s => s?.id === candidate.seatId && s.status === 'released')
+    const started = parseIsoMs(entry.startedAt), released = parseIsoMs(seat?.releasedAt)
+    if (started === null || released === null || released > started || seat.releasedAt !== candidate.releasedAt) continue
+    const sample = samples.find(s => s?.managerSessionId === manager && s.reviewerSessionId === brief.sessionId && s.deliveryId === brief.deliveryId)
+    if (sample?.running !== false || sample.pendingCount !== 0 || sample.workCount !== 0 || !Number.isSafeInteger(sample.cursor)
+      || !Number.isSafeInteger(sample.sampledAt) || !Number.isSafeInteger(sample.seq)) continue
+    const reviewerEvents = events.filter(e => e?.sessionId === brief.sessionId)
+    const msg = reviewerEvents.find(e => e.seq === sample.seq && e.type === 'user/message' && e.data?.source?.rpcId === brief.deliveryId)
+    if (!Number.isSafeInteger(msg?.time) || msg.time < started || msg.time > sample.sampledAt
+      || externalMessages(reviewerEvents, { reviews: { reviews: [review] } }, spaceId).includes(msg)) continue
+    const lastTurn = managerEvents.findLast(e => e.seq <= sample.cursor && ['turn/start', 'turn/end'].includes(e.type))
+    if (lastTurn?.type !== 'turn/end' || !Number.isSafeInteger(lastTurn.time) || lastTurn.time >= started
+      || !managerEvents.some(e => e.seq === sample.cursor) || managerEvents.some(e => e.type === 'turn/start' && e.seq > lastTurn.seq && e.time <= sample.sampledAt)) continue
+    return { issueKey, reviewId: review.id, deliveryId: brief.deliveryId, candidateCommit: candidate.commit, startedAt: entry.startedAt,
+      reviewerSessionId: brief.sessionId, userSeq: sample.seq, managerSessionId: manager, cursor: sample.cursor, sampledAt: sample.sampledAt }
+  }
+  return null
+}
+
 export function verifyH217Evidence(bundle = {}) {
   const failures = []
   const checks = {}
@@ -763,6 +807,9 @@ export function verifyH217Evidence(bundle = {}) {
     }
   }
   checks.traceability = traceabilityOk
+  const idleReview = idleInitialReview(bundle, nativeEvents ?? [], tickets)
+  checks.idleInitialReview = !!idleReview
+  if (!idleReview) addFailure(failures, 'IDLE_INITIAL_REVIEW_UNBACKED', 'No automatic first review matched an idle manager sample and native delivery.')
 
   // 3) Failure & recovery scenarios: handoff omission, CI failure, wait release (AC2)
   const handoffOmission = bundle.scenarios?.handoffOmission ?? null
@@ -1221,6 +1268,7 @@ export function verifyH217Evidence(bundle = {}) {
   return {
     ok: failures.length === 0,
     checks,
+    idleReview,
     failures,
     summary: {
       totalFailures: failures.length,
@@ -1300,6 +1348,8 @@ export function loadEvidenceBundleFromDir(dir) {
     intakes: loadViaStore(path.join(stateDir, 'intakes.json'), openIntakeStore, storeErrors),
     executions: loadViaStore(path.join(stateDir, 'executions.json'), openExecutionStore, storeErrors),
     reviews: loadViaStore(path.join(stateDir, 'reviews.json'), openReviewStore, storeErrors),
+    reviewPool: readJsonStrict(path.join(stateDir, 'review-pool.json'), storeErrors),
+    reviewStarts: readJsonStrict(path.join(dir, 'review-starts.json'), storeErrors),
     mainSettles: loadViaStore(path.join(stateDir, 'main-settles.json'), openMainSettleStore, storeErrors),
     models: loadViaStore(path.join(stateDir, 'models.json'), openModelSettings, storeErrors),
     diagnoses: loadViaStore(path.join(stateDir, 'diagnoses.json'), openDiagnosisStore, storeErrors),
