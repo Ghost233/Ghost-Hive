@@ -976,6 +976,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       model: supervisionConfigResolved.model,
       timeoutMs: supervisionConfigResolved.timeoutMs,
       fallbackIntervalMs: supervisionConfigResolved.fallbackIntervalMs,
+      concurrency: supervisionConfigResolved.concurrency,
     },
     readEvents: sessionId => readSessionEvents(svc('sessionController'), sessionId, AbortSignal.timeout(20000)),
     logger: svc('logger'),

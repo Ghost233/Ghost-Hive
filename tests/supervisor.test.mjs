@@ -325,14 +325,19 @@ test('the five-minute fallback does nothing with no managed tasks and only check
   assert.equal(empty.due, 0)
   assert.deepEqual(empty.targets, [])
 
-  const record = makeRecord()
+  const active = () => makeRecord({ status: 'active', seats: [{ id: 'seat-1', slotId: 'slot-1', status: 'held', acquiredAt: '2026-12-21T10:00:00.000Z', releaseCount: 0 }], deliveries: [{ id: 'delivery-1', sessionId: 'session-private-1', status: 'accepted', endKind: null }] })
+  const record = active()
   const baseline = progressSnapshot(record)
   const quietEntry = { issueKey: ISSUE_KEY, enabled: true, status: 'online', lastCheckedAt: '2026-12-21T11:00:00.000Z', watermark: baseline, eventSeq: 9 }
   const quiet = fallbackTargets({ tasks: [{ record, entry: quietEntry, events: [{ seq: 9, type: 'turn/end' }] }], now: Date.parse('2026-12-21T12:00:00.000Z') })
-  assert.equal(quiet.due, 0)
-  assert.deepEqual(quiet.skipped, [{ issueKey: ISSUE_KEY, reason: 'no-new-information' }])
+  assert.equal(quiet.due, 1, 'a due active target is checked even when nothing changed')
+  assert.deepEqual(quiet.targets[0].reasons, ['periodic-active'])
+  const unchangedEvent = fallbackTargets({ tasks: [{ record, entry: quietEntry, events: [{ seq: 9, type: 'turn/end' }] }], now: Date.parse('2026-12-21T12:00:00.000Z'), intervalMs: 0 })
+  assert.equal(unchangedEvent.due, 0)
+  assert.deepEqual(unchangedEvent.skipped, [{ issueKey: ISSUE_KEY, reason: 'no-new-information' }])
 
-  const changedRecord = makeRecord({ deliveries: [...makeRecord().deliveries, { id: 'delivery-2', status: 'observed', endKind: 'completed' }] })
+  const changedRecord = active()
+  changedRecord.deliveries = [...changedRecord.deliveries, { id: 'delivery-2', status: 'observed', endKind: 'completed' }]
   const selected = fallbackTargets({ tasks: [{ record: changedRecord, entry: quietEntry, events: [] }], now: Date.parse('2026-12-21T12:00:00.000Z') })
   assert.equal(selected.due, 1)
   assert.ok(selected.targets[0].reasons.includes('completion-report'))
@@ -432,7 +437,7 @@ test('one interruption episode yields one alert and one inbox event; active clos
   assert.equal(interruptionEvents.filter(event => event.lane === 'major').length, 1, 'the active close never reaches the reminder lane')
 })
 
-test('the production supervision loop schedules nothing without tasks, cancels its timers on dispose, checks once and skips unchanged evidence without stopping work', async (t) => {
+test('the production supervision loop schedules nothing without tasks, cancels its timers on dispose, checks due active work without stopping it', async (t) => {
   const root = tempRoot(t)
   const targetPath = path.join(root, 'worktree')
   fs.mkdirSync(path.join(targetPath, 'src'), { recursive: true })
@@ -444,7 +449,8 @@ test('the production supervision loop schedules nothing without tasks, cancels i
     clearTimeout(id) { cleared.push(id) },
   }
   const observer = makeNativeObserver()
-  const record = makeRecord({ worktreePath: targetPath })
+  const active = () => makeRecord({ worktreePath: targetPath, status: 'active', seats: [{ id: 'seat-1', slotId: 'slot-1', status: 'held', acquiredAt: '2026-12-21T10:00:00.000Z', releaseCount: 0 }], deliveries: [{ id: 'delivery-1', sessionId: 'session-private-1', status: 'accepted', endKind: null }] })
+  const record = active()
   const intake = { ...makeIntake(), spaceId: 'space-1', mainSessionId: 'main-1' }
   const workspace = { id: 'ws-1', path: targetPath, sessionIds: [record.sessionId] }
   const registry = { list: () => [workspace], get: id => id === workspace.id ? workspace : null }
@@ -475,12 +481,12 @@ test('the production supervision loop schedules nothing without tasks, cancels i
   assert.equal(soon.skipped[0].reason, 'not-due', 'fallback uses the same clock as the persisted check')
   const second = await service.scan('events', { tasks })
   assert.equal(second.due, 0)
-  assert.equal(second.skipped[0].reason, 'no-new-information')
+  assert.equal(second.skipped[0].reason, 'not-due', 'an unchanged event scan waits for the staggered periodic slot')
   const later = await service.scan('fallback', { tasks, now: Date.parse('2026-12-21T12:06:00.000Z') })
-  assert.equal(later.due, 0)
-  assert.equal(later.skipped[0].reason, 'no-new-information', 'after the cadence, unchanged evidence is skipped')
-  assert.equal(observer.calls.length, 1, 'skipped scans never prompt the supervisor')
-  assert.deepEqual(record, makeRecord({ worktreePath: targetPath }), 'the loop never mutates the managed record')
+  assert.equal(later.due, 1, 'an unchanged active target is still checked at its due slot')
+  assert.ok(later.checked[0].triggers.includes('periodic-active'))
+  assert.equal(observer.calls.length, 2, 'the due periodic check prompts the supervisor once')
+  assert.deepEqual(record, active(), 'the loop never mutates the managed record')
   const beforeDispose = scheduled.length
   service.dispose()
   assert.equal(cleared.length, 2, 'dispose cancels both pending timers')
@@ -806,7 +812,7 @@ test('the supervision service isolates an active review, then stops auto-advance
 })
 test('globally disabled supervision leaves a previously queued stall correction unsent', async t => {
   const stateDir = tempRoot(t)
-  const record = makeRecord()
+  const record = makeRecord({ status: 'active', seats: [{ id: 'seat-1', slotId: 'slot-1', status: 'held', acquiredAt: '2026-12-21T10:00:00.000Z', releaseCount: 0 }], deliveries: [{ id: 'delivery-1', sessionId: 'session-private-1', status: 'accepted', endKind: null }] })
   const intake = makeIntake()
   let injections = 0
   const service = createSupervisionService({

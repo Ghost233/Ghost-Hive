@@ -1,17 +1,24 @@
 // Production supervision loop for Ghost-Hive (T50a).
 //
 // It owns the same persisted ledger as the T49 supervisor, watches managed
-// intake/execution records, and runs a check only when a real trigger or the
-// five-minute fallback has new evidence. Timers exist only while a managed
-// task exists and are cancellable on dispose. A confirmed stall may stop
-// automatic advance while the native session and its seat remain intact.
+// intake/execution records, and runs active checks on persisted staggered
+// five-minute slots (anomalies may preempt, waiting/paused/completed targets
+// stop checking). Timers exist only while a managed task exists and are
+// cancellable on dispose. A confirmed stall may stop automatic advance while
+// the native session and its seat remain intact.
 import path from 'node:path'
-import { openSupervisorStore, superviseNativeIssue, fallbackTargets, stopAutomaticAdvance, reviewIsActive, analyzeStallConfirmation, noGainRepeats, summarizeSupervisionStatus, FALLBACK_INTERVAL_MS } from './supervisor.js'
+import { openSupervisorStore, superviseNativeIssue, fallbackTargets, supervisionTargetState, initialStaggerDue, nextStaggerDue, stopAutomaticAdvance, reviewIsActive, analyzeStallConfirmation, noGainRepeats, summarizeSupervisionStatus, FALLBACK_INTERVAL_MS } from './supervisor.js'
 import { buildManagedSupervisionTarget } from './supervision-session.js'
 import { noticeMessage } from './reminders.js'
 import { readCurrentTurnUserText } from './github-issue.js'
 
 const DEFAULT_DEBOUNCE_MS = 400
+export const DEFAULT_SUPERVISION_CONCURRENCY = 1
+
+export function normalizeSupervisionConcurrency(value) {
+  const number = Number(value)
+  return Number.isSafeInteger(number) && number >= 1 ? number : DEFAULT_SUPERVISION_CONCURRENCY
+}
 
 /**
  * Unified production supervision model configuration (T60c).
@@ -25,12 +32,14 @@ export function resolveSupervisionConfig(config = {}) {
   const str = value => typeof value === 'string' ? value : ''
   const timeoutRaw = pick(config?.supervisorTimeoutMs, nested.timeoutMs)
   const fallbackRaw = pick(config?.supervisorFallbackMs, nested.fallbackIntervalMs)
+  const concurrencyRaw = pick(config?.supervisorConcurrency, nested.concurrency)
   return {
     enabled: pick(config?.supervisorEnabled, nested.enabled) !== false,
     provider: str(pick(config?.supervisorProvider, nested.provider)),
     model: str(pick(config?.supervisorModel, nested.model)),
     timeoutMs: Number.isSafeInteger(timeoutRaw) && timeoutRaw > 0 ? timeoutRaw : undefined,
     fallbackIntervalMs: Number.isSafeInteger(fallbackRaw) && fallbackRaw > 0 ? fallbackRaw : undefined,
+    concurrency: normalizeSupervisionConcurrency(concurrencyRaw),
   }
 }
 
@@ -60,15 +69,17 @@ export function createSupervisionService({
     model: typeof config.model === 'string' ? config.model : '',
     timeoutMs: Number.isSafeInteger(config.timeoutMs) && config.timeoutMs > 0 ? config.timeoutMs : undefined,
     fallbackIntervalMs: Number.isSafeInteger(config.fallbackIntervalMs) && config.fallbackIntervalMs > 0 ? config.fallbackIntervalMs : FALLBACK_INTERVAL_MS,
+    concurrency: normalizeSupervisionConcurrency(config.concurrency),
   }
   const selection = () => ({ provider: settings.provider, model: settings.model })
   // Active global close: settle open offline interruptions once at startup so reminders never alert for a user-closed state.
   if (settings.enabled === false) store.closeOpenInterruptions()
   let fallbackTimer = null
+  let fallbackArmedFor = null
   let debounceTimer = null
-  let chain = Promise.resolve()
   let disposed = false
   let lastSummary = null
+  const activeChecks = new Set()
 
   const native = () => (typeof nativeServices === 'function' ? nativeServices() : nativeServices) ?? {}
 
@@ -164,19 +175,50 @@ export function createSupervisionService({
       .filter(task => task.record !== null)
   }
 
+  // Arm for the earliest staggered active slot instead of blindly sleeping a
+  // full period: two active targets at 0/half phases must actually be checked
+  // at half-period intervals. Disabled/global-off/waiting/paused/completed and
+  // in-flight targets do not pull the timer earlier (avoids busy re-entry).
+  function fallbackDelay() {
+    let delay = settings.fallbackIntervalMs
+    if (settings.enabled === false) return delay
+    const nowMs = now()
+    const entries = new Map(store.list().map(entry => [entry.issueKey, entry]))
+    for (const { record, intake } of listTasks()) {
+      const issueKey = record.issueKey
+      const entry = entries.get(issueKey) ?? null
+      if (entry?.enabled === false || entry?.status === 'disabled') continue
+      if (activeChecks.has(issueKey)) continue
+      const spaceId = intake?.spaceId ?? record.spaceId
+      const space = typeof spaceId === 'string' && spaceId !== '' ? (spaces?.getSpace?.(spaceId) ?? null) : null
+      if (!supervisionTargetState({ record, intake, space }).checkable) continue
+      if (Number.isSafeInteger(entry?.nextDueAt) && entry.nextDueAt >= 0) delay = Math.min(delay, Math.max(0, entry.nextDueAt - nowMs))
+    }
+    return Math.max(1000, delay)
+  }
   function armFallback() {
-    if (disposed || fallbackTimer !== null) return
+    if (disposed) return
     if (listTasks().length === 0) return
+    const delay = fallbackDelay()
+    const armedFor = now() + delay
+    if (fallbackTimer !== null) {
+      if (fallbackArmedFor !== null && fallbackArmedFor <= armedFor) return
+      timers.clearTimeout(fallbackTimer)
+      fallbackTimer = null
+    }
     fallbackTimer = timers.setTimeout(() => {
       fallbackTimer = null
+      fallbackArmedFor = null
       runScan('fallback').finally(armFallback)
-    }, settings.fallbackIntervalMs)
+    }, delay)
+    fallbackArmedFor = armedFor
     fallbackTimer?.unref?.()
   }
   function disarmFallback() {
     if (fallbackTimer === null) return
     timers.clearTimeout(fallbackTimer)
     fallbackTimer = null
+    fallbackArmedFor = null
   }
 
   async function performScan(origin, options = {}) {
@@ -186,23 +228,44 @@ export function createSupervisionService({
       disarmFallback()
       return { origin, managed: 0, due: 0, checked: [], skipped: 'no-managed-tasks' }
     }
+    const nowMs = Number.isSafeInteger(options.now) ? options.now : now()
     const entries = new Map(store.list().map(entry => [entry.issueKey, entry]))
     const tasks = []
-    for (const { record, intake } of managed) {
+    for (let index = 0; index < managed.length; index += 1) {
+      const { record, intake } = managed[index]
       let events = []
       if (typeof readEvents === 'function' && typeof record.sessionId === 'string' && record.sessionId !== '') {
         try { events = await readEvents(record.sessionId) } catch { events = [] }
       }
       const review = reviewStore?.getLatestByIssue?.(record.repoKey, record.number) ?? null
       const worktree = worktreeStore?.getByIssue?.(record.repoKey, record.number) ?? null
-      tasks.push({ record, intake, worktree, entry: entries.get(record.issueKey) ?? null, events, review })
+      const spaceId = intake?.spaceId ?? record.spaceId
+      const space = typeof spaceId === 'string' && spaceId !== '' ? (spaces?.getSpace?.(spaceId) ?? null) : null
+      let entry = entries.get(record.issueKey) ?? null
+      const disposition = supervisionTargetState({ record, intake, space })
+      // Give every checkable target a stable phase in its first scan; persist it
+      // before running so restarts and overlapping scans use the same slot.
+      if (disposition.checkable && entry === null) {
+        const nextDueAt = initialStaggerDue({ now: nowMs, index, count: managed.length, intervalMs: settings.fallbackIntervalMs })
+        entry = store.ensure(record.issueKey, { enabled: true, nextDueAt })
+        entries.set(record.issueKey, entry)
+      } else if (disposition.checkable && entry !== null && (entry.nextDueAt === undefined || entry.nextDueAt === null)) {
+        entry = store.setNextDueAt(record.issueKey, initialStaggerDue({ now: nowMs, index, count: managed.length, intervalMs: settings.fallbackIntervalMs }))
+        entries.set(record.issueKey, entry)
+      }
+      tasks.push({ record, intake, worktree, entry, events, review, space })
     }
-    const nowMs = Number.isSafeInteger(options.now) ? options.now : now()
-    const selected = fallbackTargets({ tasks, now: nowMs, intervalMs: origin === 'fallback' ? settings.fallbackIntervalMs : 0 })
+    const periodic = origin !== 'manual'
+    const selected = fallbackTargets({
+      tasks, now: nowMs,
+      intervalMs: periodic ? settings.fallbackIntervalMs : 0,
+      inFlight: [...activeChecks],
+    })
     const checked = []
-    for (const target of selected.targets) {
+    let nextTarget = 0
+    async function checkOne(target) {
       const task = tasks.find(item => item.record.issueKey === target.issueKey)
-      if (!task) continue
+      if (!task) return null
       const spaceId = task.intake?.spaceId ?? task.record.spaceId
       const managedIssueKeys = typeof spaceId === 'string' && spaceId !== ''
         ? managed.filter(item => (item.intake?.spaceId ?? item.record.spaceId) === spaceId).map(item => item.record.issueKey)
@@ -215,11 +278,15 @@ export function createSupervisionService({
         record: task.record, intake: task.intake, worktree: task.worktree,
         workspaceRegistry: native().workspaceRegistry ?? null,
       })
+      const previousSlot = Number.isSafeInteger(task.entry?.nextDueAt)
+        ? task.entry.nextDueAt
+        : (Number.isFinite(target.dueAt) ? target.dueAt : nowMs)
+      const nextDueAt = nextStaggerDue({ dueAt: previousSlot, now: nowMs, intervalMs: settings.fallbackIntervalMs })
       const result = await superviseNativeIssue({
         record: task.record, intake: task.intake, config: settings, store,
         observer, targetInput, supervisionSelection: selection(), events: task.events, tests, managedIssueKeys,
         review: task.review,
-        now: () => new Date(nowMs).toISOString(),
+        nextDueAt, scanReasons: target.reasons, now: () => new Date(nowMs).toISOString(),
       })
       const item = {
         issueKey: task.record.issueKey,
@@ -251,7 +318,7 @@ export function createSupervisionService({
         && !reviewIsActive(reviewStore?.getLatestByIssue?.(task.record.repoKey, task.record.number))) {
         try {
           const latest = executionStore.getById(task.record.id) ?? task.record
-          if (latest.sessionId !== task.record.sessionId || latest.deliveries.at(-1)?.id !== task.record.deliveries.at(-1)?.id) continue
+          if (latest.sessionId !== task.record.sessionId || latest.deliveries.at(-1)?.id !== task.record.deliveries.at(-1)?.id) return null
           item.autoAdvanceStop = stopAutomaticAdvance({ executionStore, record: latest, at: result.checkedAt ?? new Date(nowMs).toISOString(), by: result.stall.analysis?.by ?? 'independent-analysis' })
           if (item.autoAdvanceStop?.stopped) store.markAutoAdvanceStopped(task.record.issueKey, { at: result.checkedAt ?? new Date(nowMs).toISOString(), executionId: item.autoAdvanceStop.executionId })
         } catch (error) { logger?.warn?.('dsh-ghost-hive stall stop: ' + (error?.stack ?? error)) }
@@ -263,8 +330,28 @@ export function createSupervisionService({
         item.correctionDelivery = delivery
         try { store.markCorrectionDelivery(task.record.issueKey, delivery) } catch (error) { logger?.warn?.('dsh-ghost-hive stall correction: ' + (error?.stack ?? error)) }
       }
-      checked.push(item)
+      return item
     }
+    async function worker() {
+      while (true) {
+        const index = nextTarget
+        nextTarget += 1
+        if (index >= selected.targets.length) return
+        const target = selected.targets[index]
+        activeChecks.add(target.issueKey)
+        try {
+          const item = await checkOne(target)
+          if (item !== null) checked.push(item)
+        } catch (error) {
+          logger?.warn?.('dsh-ghost-hive supervision check: ' + (error?.stack ?? error))
+        } finally {
+          activeChecks.delete(target.issueKey)
+        }
+      }
+    }
+    const workers = Math.min(Math.max(1, settings.concurrency), selected.targets.length)
+    await Promise.all(Array.from({ length: workers }, () => worker()))
+    checked.sort((left, right) => selected.targets.findIndex(target => target.issueKey === left.issueKey) - selected.targets.findIndex(target => target.issueKey === right.issueKey))
     lastSummary = { origin, at: new Date(nowMs).toISOString(), managed: managed.length, due: selected.due, checked, skipped: selected.skipped }
     if (checked.length > 0 && reminders !== null && typeof reminders.scan === 'function') {
       try { await reminders.scan() } catch (error) { logger?.warn?.('dsh-ghost-hive supervision reminder: ' + (error?.stack ?? error)) }
@@ -274,8 +361,9 @@ export function createSupervisionService({
   }
 
   function runScan(origin = 'manual', options) {
-    chain = chain.then(() => performScan(origin, options), () => performScan(origin, options))
-    return chain
+    // Scans run independently so one slow target never blocks another target's
+    // check or re-entry decision; per-target activeChecks prevents overlap.
+    return performScan(origin, options)
   }
 
   // Coalesce store changes: one debounced event scan, one fallback timer, and

@@ -44,7 +44,7 @@ test('resolveSupervisionConfig merges flat and nested supervision settings with 
     supervisorProvider: 'flat-p', supervisorModel: 'flat-m', supervisorEnabled: true,
     supervision: { enabled: false, provider: 'nest-p', model: 'nest-m', timeoutMs: 9000 },
   })
-  assert.deepEqual(both, { enabled: true, provider: 'flat-p', model: 'flat-m', timeoutMs: 9000, fallbackIntervalMs: undefined })
+  assert.deepEqual(both, { enabled: true, provider: 'flat-p', model: 'flat-m', timeoutMs: 9000, fallbackIntervalMs: undefined, concurrency: 1 })
   const nestedOnly = resolveSupervisionConfig({ supervision: { enabled: false, provider: 'np', model: 'nm', fallbackIntervalMs: 5000 } })
   assert.equal(nestedOnly.enabled, false)
   assert.equal(nestedOnly.provider, 'np')
@@ -54,6 +54,8 @@ test('resolveSupervisionConfig merges flat and nested supervision settings with 
   assert.equal(resolveSupervisionConfig({ supervisorEnabled: false, supervision: { enabled: true } }).enabled, false)
   // Empty flat string explicitly clears nested model selection (field presence wins).
   assert.equal(resolveSupervisionConfig({ supervisorModel: '', supervision: { model: 'nm' } }).model, '')
+  assert.equal(resolveSupervisionConfig({ supervisorConcurrency: 3, supervision: { concurrency: 2 } }).concurrency, 3)
+  assert.equal(resolveSupervisionConfig({ supervision: { concurrency: 2 } }).concurrency, 2)
 })
 
 test('summarizeSupervisionStatus distinguishes all production states without stale or local-switch leakage', () => {

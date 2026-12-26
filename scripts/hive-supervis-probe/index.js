@@ -26,6 +26,7 @@ export async function apply(ctx, config = {}) {
   const token = config.controlToken
   const workspacePath = config.workspacePath
   if (typeof stateDir !== 'string' || stateDir === '' || typeof token !== 'string' || token.length < 16 || typeof workspacePath !== 'string') throw new Error('hive-supervis-probe: stateDir, workspacePath and a strong controlToken are required')
+  const staggerTargets = Array.isArray(config.targets) ? config.targets : []
   const controller = ctx.get('sessionController')
   const agents = ctx.get('agents')
   const sessions = ctx.get('sessions')
@@ -71,6 +72,67 @@ export async function apply(ctx, config = {}) {
         const built = buildManagedSupervisionTarget({ record, intake, worktree, workspaceRegistry: registry })
         if (built.error || !built.target) throw new Error('real registered workspace rejected by managed target builder: ' + built.error)
         send(res, 200, { workspaceId: workspace.id, workspacePath: workspacePathReal, targetSessionId: targetId, seeded, events, task: { record, intake, worktree }, target: built.target })
+        return
+      }
+      if (req.method === 'POST' && url.pathname === '/prepare-stagger') {
+        // Multiple independent synthetic active targets for issue #117. Each
+        // has its own registered workspace, seeded native history and trusted
+        // managed intake; the script never touches real Hive state.
+        if (staggerTargets.length < 2) throw new Error('stagger probe needs at least two configured targets')
+        const prepared = []
+        for (const spec of staggerTargets) {
+          const targetPath = spec.path
+          if (typeof targetPath !== 'string' || !path.isAbsolute(targetPath) || !fs.existsSync(targetPath)) throw new Error('invalid stagger target path')
+          const existing = registry.list().find(w => pathOf(w) === targetPath)
+          const workspace = existing ?? await registry.create(targetPath, 'Synthetic supervision target ' + spec.number)
+          const created = await controller.create({ workspaceId: workspace.id })
+          const targetId = created.sessionId
+          await controller.rename({ sessionId: targetId, title: 'Synthetic executor history #' + spec.number })
+          const live = sessions.get(targetId)
+          if (live === undefined) throw new Error('target session is not live')
+          const existingEvents = await readAll(targetId)
+          let seeded = false
+          if (!existingEvents.some(event => event.type === 'turn/end')) {
+            live.append([['turn/start', { turn: 1 }], ['turn/end', { turn: 1, reason: { kind: 'completed' } }]])
+            seeded = true
+          }
+          const events = await readAll(targetId)
+          const workspacePathReal = fs.realpathSync(targetPath)
+          if (fs.realpathSync(pathOf(workspace)) !== workspacePathReal) throw new Error('registered workspace does not match synthetic target directory')
+          const repoKey = spec.repoKey
+          const number = spec.number
+          const issueKey = repoKey + '#' + number
+          const branch = spec.branch
+          const baseCommit = '0'.repeat(40)
+          const issuedAt = new Date().toISOString()
+          const deliveries = [{ id: 'synthetic-delivery-' + number, sessionId: targetId, status: 'accepted', endKind: null, endSeq: null }]
+          const record = {
+            id: 'synthetic-execution-' + number, spaceId: 'synthetic-space-' + number, repoKey, number, issueKey, dispatchId: 'synthetic-dispatch-' + number,
+            status: 'active', seats: [{ id: 'synthetic-seat-' + number, slotId: 'synthetic-slot-' + number, status: 'held', deliveryId: 'synthetic-delivery-' + number, acquiredAt: issuedAt, resources: [] }],
+            sessions: [{ sessionId: targetId, workspaceId: workspace.id, openedAt: issuedAt, reason: 'initial', replaces: null }], sessionId: targetId, originalSessionId: targetId,
+            worktreePath: workspacePathReal, branch, baseCommit, deliveries, tests: [], compaction: { count: 0 },
+          }
+          const intake = { id: 'synthetic-intake-' + number, spaceId: 'synthetic-space-' + number, repoKey, number, url: 'https://example.invalid/synthetic/hive/issues/' + number, title: spec.title ?? ('Deliver checkout total #' + number), issueState: 'OPEN', bodyExcerpt: spec.requirement ?? '', bodyTruncated: false }
+          const worktree = { repoKey, number, path: workspacePathReal, branch, baseCommit, initialization: { status: 'done' } }
+          const built = buildManagedSupervisionTarget({ record, intake, worktree, workspaceRegistry: registry })
+          if (built.error || !built.target) throw new Error('real registered workspace rejected by managed target builder: ' + built.error)
+          prepared.push({ workspaceId: workspace.id, workspacePath: workspacePathReal, targetSessionId: targetId, seeded, events, task: { record, intake, worktree }, target: built.target })
+        }
+        send(res, 200, { targets: prepared })
+        return
+      }
+      if (req.method === 'POST' && url.pathname === '/scan') {
+        const input = await bodyOf(req)
+        const hive = getHostEntry('dsh-ghost-hive')
+        if (!hive?.supervision) { send(res, 503, { error: 'production supervision entry unavailable' }); return }
+        if (!Array.isArray(input.tasks) || input.tasks.length === 0) throw new Error('tasks required')
+        const scan = await hive.supervision.scan(input.origin === 'fallback' ? 'fallback' : 'manual', { tasks: input.tasks, ...(Number.isSafeInteger(input.now) ? { now: input.now } : {}) })
+        const entries = hive.supervision.entries().map(entry => ({
+          issueKey: entry.issueKey, enabled: entry.enabled, status: entry.status, lastCheckedAt: entry.lastCheckedAt, nextDueAt: entry.nextDueAt,
+          checks: entry.checks.length,
+        }))
+        const settings = hive.supervision.settings
+        send(res, 200, { scan, entries, settings: { fallbackIntervalMs: settings.fallbackIntervalMs, concurrency: settings.concurrency } })
         return
       }
       if (req.method === 'GET' && url.pathname === '/events') {

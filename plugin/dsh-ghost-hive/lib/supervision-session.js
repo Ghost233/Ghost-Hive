@@ -259,7 +259,7 @@ export function createSupervisionSessionService({ stateDir, services, store = nu
       const endCount = before.filter(event => event.type === 'turn/end').length
       const baselineSeq = before.reduce((max, event) => Number.isSafeInteger(event.seq) ? Math.max(max, event.seq) : max, 0)
       const continuation = relation.turns.length > 0 || options.followUp === true
-    const promptText = buildSupervisionPrompt({ target, continuation, candidates })
+      const promptText = buildSupervisionPrompt({ target, continuation, candidates })
       const request = requestId()
       let receipt
       try { receipt = await controller.prompt({ requestId: request, sessionId, mode: 'queue', content: [{ type: 'text', text: promptText }] }, signalFor(turnTimeoutMs)) } catch (error) {

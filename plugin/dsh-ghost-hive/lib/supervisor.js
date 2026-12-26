@@ -20,6 +20,10 @@ const DEFAULT_MAX_PROMPT_CHARS = 4000
 // checks a managed task that has new evidence, and does nothing at all when no
 // task is managed.
 export const FALLBACK_INTERVAL_MS = 5 * 60 * 1000
+// Anomaly triggers preempt routine periodic checks when both are due. Recurring
+// completion-report/human-request flags are not anomalies: completed targets
+// stop being checked and valid waits suppress checks entirely.
+const ANOMALY_REASONS = new Set(['major-change', 'consecutive-incomplete', 'stall-confirmed', 'stall-correction-pending', 'new-completion-receipt'])
 // Three settled rounds in a row without a completed end is a real signal.
 export const INCOMPLETE_STREAK_LIMIT = 3
 // A long compile is not an anomaly by itself; new evidence during it is what
@@ -88,6 +92,7 @@ function validateDocument(document) {
     if (!STATUS.has(entry.status)) throw new Error('dsh-ghost-hive: invalid supervisor status')
     if (!Array.isArray(entry.checks)) throw new Error('dsh-ghost-hive: invalid supervisor checks')
     if (entry.suggestions !== undefined && !Array.isArray(entry.suggestions)) throw new Error('dsh-ghost-hive: invalid supervisor suggestions')
+    if (entry.nextDueAt !== undefined && entry.nextDueAt !== null && (!Number.isSafeInteger(entry.nextDueAt) || entry.nextDueAt < 0)) throw new Error('dsh-ghost-hive: invalid supervisor next due time')
     if (entry.stall !== undefined && entry.stall !== null) {
       if (typeof entry.stall !== 'object' || Array.isArray(entry.stall)) throw new Error('dsh-ghost-hive: invalid stall record')
       if (typeof entry.stall.repeatKey !== 'string' || typeof entry.stall.stage !== 'string') throw new Error('dsh-ghost-hive: invalid stall episode')
@@ -98,12 +103,13 @@ function validateDocument(document) {
   return document
 }
 
-function newEntry(issueKey, enabled, at) {
+function newEntry(issueKey, enabled, at, nextDueAt = null) {
   return {
     issueKey,
     enabled,
     status: enabled ? 'idle' : 'disabled',
     lastCheckedAt: null,
+    nextDueAt: Number.isSafeInteger(nextDueAt) && nextDueAt >= 0 ? nextDueAt : null,
     lastAdvice: null,
     lastError: null,
     watermark: null,
@@ -157,11 +163,11 @@ export function openSupervisorStore(filePath) {
     return structuredClone(next.issues[index])
   }
 
-  function ensure(issueKey, { enabled = true } = {}) {
+  function ensure(issueKey, { enabled = true, nextDueAt = null } = {}) {
     const existing = find(issueKey)
     if (existing) return structuredClone(existing)
     const next = structuredClone(document)
-    next.issues.push(newEntry(issueKey, enabled, nowIso()))
+    next.issues.push(newEntry(issueKey, enabled, nowIso(), nextDueAt))
     commit(next)
     return structuredClone(next.issues.at(-1))
   }
@@ -173,6 +179,11 @@ export function openSupervisorStore(filePath) {
       return entry ? structuredClone(entry) : undefined
     },
     ensure,
+    /** Persist the next staggered periodic slot without checking the target. */
+    setNextDueAt(issueKey, nextDueAt) {
+      if (!Number.isSafeInteger(nextDueAt) || nextDueAt < 0) throw new Error('dsh-ghost-hive: invalid supervisor next due time')
+      return mutate(issueKey, entry => { entry.nextDueAt = nextDueAt })
+    },
     /** The per-issue switch; disabling never deletes the watermark, so a later re-enable can recheck. */
     setEnabled(issueKey, enabled) {
       const existing = find(issueKey)
@@ -211,7 +222,7 @@ export function openSupervisorStore(filePath) {
       commit(next)
       return { closed: openCount }
     },
-    recordSuccess(issueKey, { at, advice, watermark, changes, eventSeq = null, triggers = [], findings = [], suggestions = [], selection = null }) {
+    recordSuccess(issueKey, { at, advice, watermark, changes, eventSeq = null, triggers = [], findings = [], suggestions = [], selection = null, nextDueAt = null }) {
       return mutate(issueKey, entry => {
         const recoveredFrom = entry.status === 'unavailable' ? 'unavailable' : null
         for (const interruption of entry.interruptions ?? []) {
@@ -221,6 +232,7 @@ export function openSupervisorStore(filePath) {
         }
         entry.status = 'online'
         entry.lastCheckedAt = at
+        if (Number.isSafeInteger(nextDueAt) && nextDueAt >= 0) entry.nextDueAt = nextDueAt
         entry.lastAdvice = advice
         entry.lastError = null
         entry.watermark = watermark
@@ -232,9 +244,10 @@ export function openSupervisorStore(filePath) {
         entry.checks = entry.checks.slice(-MAX_CHECKS)
       })
     },
-    recordFailure(issueKey, { at, error, pendingRecheck, triggers = [], selection = null }) {
+    recordFailure(issueKey, { at, error, pendingRecheck, triggers = [], selection = null, nextDueAt = null }) {
       return mutate(issueKey, entry => {
         entry.status = 'unavailable'
+        if (Number.isSafeInteger(nextDueAt) && nextDueAt >= 0) entry.nextDueAt = nextDueAt
         entry.lastError = error
         entry.interruptions = Array.isArray(entry.interruptions) ? entry.interruptions : []
         if (!entry.interruptions.some(interruption => interruption.status === 'open')) {
@@ -720,8 +733,9 @@ export function verifySuggestions({ suggestions = [], record = null, intake = nu
 
 /**
  * Why one managed task deserves a supervision check now. Every reason is
- * derived from saved evidence, and `newInformation` is the single gate the
- * five-minute fallback uses: unchanged tasks are skipped, never force-checked.
+ * derived from saved evidence. `newInformation` gates event-triggered checks;
+ * a still-active target is also checked on its own periodic slot even when its
+ * evidence is unchanged, while valid waits, pause and completion stop checks.
  * Long work is only interesting when it produced new events; this function
  * never stops, cancels or changes any task.
  */
@@ -813,29 +827,98 @@ export function semanticFindings({ record, intake = null, events = [], tests = [
 }
 
 /**
- * The five-minute fallback selection. No managed task means no check at all; a
- * managed task is selected only when it is enabled, due, and has new evidence.
- * Pure: it never dispatches, cancels or writes.
+ * Effective supervision disposition for one managed target. Valid waits for a
+ * user or external result suppress repeated analysis; pause/archive and a
+ * finished target stop checks; an active target stays eligible even when
+ * nothing changed. A paused state, finished status or waiting status without
+ * the matching held seat is not a valid reason to skip real evidence.
  */
-export function fallbackTargets({ tasks = [], now = Date.now(), intervalMs = FALLBACK_INTERVAL_MS, longRunMs = LONG_RUN_MS } = {}) {
+export function supervisionTargetState({ record, intake = null, space = null } = {}) {
+  const lifecycle = space?.lifecycle?.state ?? 'active'
+  if (lifecycle === 'paused') return { state: 'paused', checkable: false, reason: 'paused' }
+  if (lifecycle === 'archived') return { state: 'archived', checkable: false, reason: 'archived' }
+  const status = record?.status ?? null
+  const held = record?.seats?.at?.(-1)?.status === 'held'
+  if ((status === 'settled' || status === 'failed') && !held) return { state: 'completed', checkable: false, reason: 'completed' }
+  if (intake?.issueState === 'CLOSED') return { state: 'completed', checkable: false, reason: 'completed' }
+  if (status === 'waiting-input' && held) return { state: 'waiting-user', checkable: false, reason: 'waiting-user' }
+  if (status === 'waiting-verification' && held) return { state: 'waiting-external', checkable: false, reason: 'waiting-external' }
+  return { state: 'active', checkable: true, reason: null }
+}
+
+/** Initial stagger slot for a target: spread active targets across one period. */
+export function initialStaggerDue({ now, index = 0, count = 1, intervalMs = FALLBACK_INTERVAL_MS } = {}) {
+  const total = Number.isSafeInteger(count) && count > 0 ? count : 1
+  const position = Number.isSafeInteger(index) && index > 0 ? index : 0
+  const safeInterval = Number.isSafeInteger(intervalMs) && intervalMs > 0 ? intervalMs : FALLBACK_INTERVAL_MS
+  return now + Math.floor((position * safeInterval) / total)
+}
+
+/** Next future periodic slot that keeps a target's stagger phase stable. */
+export function nextStaggerDue({ dueAt, now, intervalMs = FALLBACK_INTERVAL_MS } = {}) {
+  const safeInterval = Number.isSafeInteger(intervalMs) && intervalMs > 0 ? intervalMs : FALLBACK_INTERVAL_MS
+  let next = Number.isFinite(dueAt) ? dueAt : now
+  if (next <= now) next += (Math.floor((now - next) / safeInterval) + 1) * safeInterval
+  return next
+}
+
+/**
+ * Periodic active-task selection with stagger and anomaly priority. Each active
+ * target gets its own phase across the five-minute period; waiting, paused and
+ * completed targets are skipped; in-flight targets never re-enter. Pure: it
+ * never dispatches, cancels or writes.
+ */
+export function fallbackTargets({ tasks = [], now = Date.now(), intervalMs = FALLBACK_INTERVAL_MS, longRunMs = LONG_RUN_MS, inFlight = [], limit = null, respectNextDue = false } = {}) {
   if (!Array.isArray(tasks) || tasks.length === 0) return { due: 0, intervalMs, targets: [], skipped: [] }
+  const busy = new Set(Array.isArray(inFlight) ? inFlight : [])
   const targets = []
   const skipped = []
-  for (const task of tasks) {
+  for (let index = 0; index < tasks.length; index += 1) {
+    const task = tasks[index]
     const issueKey = task?.record?.issueKey ?? task?.issueKey ?? 'unknown'
     const entry = task?.entry ?? null
     if (entry?.enabled === false || entry?.status === 'disabled') { skipped.push({ issueKey, reason: 'disabled' }); continue }
+    const disposition = supervisionTargetState(task)
+    if (!disposition.checkable) { skipped.push({ issueKey, reason: disposition.reason }); continue }
+    if (busy.has(issueKey)) { skipped.push({ issueKey, reason: 'in-flight' }); continue }
     const lastCheck = Date.parse(entry?.lastCheckedAt ?? entry?.lastCheckAt ?? '')
-    if (intervalMs > 0 && Number.isFinite(lastCheck) && now - lastCheck < intervalMs) { skipped.push({ issueKey, reason: 'not-due' }); continue }
     const triggers = supervisionTriggers({ ...task, entry, now, longRunMs })
     const reviewChanged = entry?.stall?.rounds > 0 && entry.stall.reviewActive !== reviewIsActive(task.review)
-    if (!triggers.newInformation && !reviewChanged) { skipped.push({ issueKey, reason: 'no-new-information' }); continue }
+    const reasons = [...triggers.reasons]
+    if (reviewChanged) reasons.push('review-changed')
+    const anomaly = reasons.some(reason => ANOMALY_REASONS.has(reason) || reason === 'review-changed')
+    let dueAt = null
+    if (intervalMs > 0 || respectNextDue === true) {
+      if (Number.isSafeInteger(entry?.nextDueAt) && entry.nextDueAt >= 0) dueAt = entry.nextDueAt
+      else if (intervalMs > 0 && Number.isFinite(lastCheck)) {
+        if (now - lastCheck < intervalMs) { skipped.push({ issueKey, reason: 'not-due' }); continue }
+        dueAt = lastCheck + intervalMs
+      } else if (intervalMs > 0) dueAt = initialStaggerDue({ now, index, count: tasks.length, intervalMs })
+      // Anomalies may preempt their routine slot; normal active work waits for it.
+      if (dueAt !== null && dueAt > now && !anomaly) { skipped.push({ issueKey, reason: 'not-due' }); continue }
+    }
+    if (!triggers.newInformation && !reviewChanged && intervalMs <= 0) { skipped.push({ issueKey, reason: 'no-new-information' }); continue }
+    if (reasons.length === 0) reasons.push('periodic-active')
     targets.push({
       issueKey,
-      reasons: triggers.reasons.length > 0 ? triggers.reasons : ['fallback-new-information'],
+      reasons,
       changes: triggers.changes,
       eventSeq: triggers.maxEventSeq,
+      priority: anomaly ? 'anomaly' : 'routine',
+      dueAt: dueAt ?? now,
+      order: index,
     })
+  }
+  targets.sort((left, right) => {
+    const rank = target => target.priority === 'anomaly' ? 0 : 1
+    return rank(left) - rank(right)
+      || (left.dueAt - right.dueAt)
+      || (left.order - right.order)
+      || String(left.issueKey).localeCompare(String(right.issueKey))
+  })
+  const cap = Number.isSafeInteger(limit) && limit > 0 ? limit : null
+  if (cap !== null && targets.length > cap) {
+    for (const deferred of targets.splice(cap)) skipped.push({ issueKey: deferred.issueKey, reason: 'concurrency-limit' })
   }
   return { due: targets.length, intervalMs, targets, skipped }
 }
@@ -959,6 +1042,8 @@ export async function superviseIssue({
   review = null,
   gate = null,
   signal,
+  nextDueAt = null,
+  scanReasons = [],
   now = nowIso,
 }) {
   if (!record || !isNonEmptyString(record.issueKey)) throw new Error('监督需要一张已受管工单的执行登记。')
@@ -974,13 +1059,14 @@ export async function superviseIssue({
   // The global switch wins over any stored per-issue switch, and needs no
   // address, model or credential to decide.
   if (config?.enabled === false) return disabled
-  const entry = store.get(issueKey) ?? store.ensure(issueKey, { enabled: true })
+  const entry = store.get(issueKey) ?? store.ensure(issueKey, { enabled: true, nextDueAt })
   if (!entry.enabled) return disabled
   const entryBefore = structuredClone(entry)
 
   const { timeoutMs, maxPromptChars } = limits(config)
   const at = now()
   const triggers = supervisionTriggers({ record, intake, entry, events, now: Date.parse(at) })
+  const triggerReasons = [...new Set([...triggers.reasons, ...(Array.isArray(scanReasons) ? scanReasons : [])])]
   const stall = assessStall({ record, entry, events, review, now: Date.parse(at) })
   store.recordStall(issueKey, stall)
   const findings = [...semanticFindings({ record, intake, events, tests }), ...stallFindings(stall)]
@@ -995,12 +1081,12 @@ export async function superviseIssue({
   const model = isNonEmptyString(supervisionSelection?.model) ? supervisionSelection.model : ''
   const selection = provider && model ? { provider, model } : null
   const fail = error => {
-    const saved = store.recordFailure(issueKey, { at, error, pendingRecheck, triggers: triggers.reasons, selection })
+    const saved = store.recordFailure(issueKey, { at, error, pendingRecheck, triggers: triggerReasons, selection, nextDueAt })
     const newInterruption = entryBefore.interruption?.id !== saved.interruption?.id
     return {
       ok: false, status: 'unavailable', skipped: false, advice: null, error, changes,
       recheck: null, service: selection, checkedAt: at, suggestions: [], suggestionAlerts: [],
-      triggers: triggers.reasons, findings,
+      triggers: triggerReasons, findings,
       stall, correction,
       interruption: saved.interruption ?? null,
       alerts: newInterruption && saved.interruption ? [{ id: saved.interruption.id, kind: 'interruption', status: 'open', openedAt: saved.interruption.since }] : [],
@@ -1086,7 +1172,7 @@ export async function superviseIssue({
   // re-derived against saved receipts, and even a verified one only becomes an
   // owner-facing notice: nothing here writes the queue or user authority.
   const suggestions = verifySuggestions({ suggestions: parseSupervisionSuggestions(trimmed), record, intake, managedIssueKeys })
-  const saved = store.recordSuccess(issueKey, { at, advice: trimmed, watermark: current, changes, eventSeq: triggers.maxEventSeq, triggers: triggers.reasons, findings, suggestions, selection })
+  const saved = store.recordSuccess(issueKey, { at, advice: trimmed, watermark: current, changes, eventSeq: triggers.maxEventSeq, triggers: triggerReasons, findings, suggestions, selection, nextDueAt })
   const knownAlerts = new Set((entryBefore.alerts ?? []).map(alert => alert.id))
   const alerts = (saved.alerts ?? []).filter(alert => alert.status === 'open' && !knownAlerts.has(alert.id))
   const knownSuggestions = new Set((entryBefore.suggestions ?? []).map(suggestion => suggestion.id))
@@ -1095,7 +1181,7 @@ export async function superviseIssue({
     ok: true, status: 'online', skipped: false, advice: trimmed, error: null, changes,
     recheck: recoveredFrom ? { recoveredFrom, changed: changes } : null,
     service: selection, checkedAt: at,
-    triggers: triggers.reasons, findings, alerts, suggestions, suggestionAlerts,
+    triggers: triggerReasons, findings, alerts, suggestions, suggestionAlerts,
     stall, correction,
     interruption: saved.interruption ?? null,
     ...(native ? { native } : {}),
