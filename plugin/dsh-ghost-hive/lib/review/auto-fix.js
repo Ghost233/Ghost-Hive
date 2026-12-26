@@ -45,6 +45,7 @@ export function createReviewAutoFix({
   capacity = () => ({ allowed: true }),
   acquireSeat = null,
   onDelivered = null,
+  sessionReuse = null,
   now = () => new Date().toISOString(),
 } = {}) {
   if (!reviewStore || typeof reviewStore.list !== 'function') throw new ReviewAutoFixError('REVIEW_STORE_REQUIRED', '自动送修需要审查台账。')
@@ -142,22 +143,75 @@ export function createReviewAutoFix({
       const autoFix = patchAutoFix(reviewId, roundNumber, { reason: room.reason ?? 'capacity' })
       return { reviewId, round: roundNumber, queued: true, reason: autoFix.reason, sent: false, autoFix }
     }
-    if (typeof acquireSeat !== 'function') {
-      const autoFix = patchAutoFix(reviewId, roundNumber, { status: 'stopped', reason: 'seat-acquisition-unavailable' })
-      return { reviewId, round: roundNumber, stopped: true, reason: autoFix.reason, sent: false, autoFix }
+    // #224 before taking A's repair seat, ensure the shared native session is
+    // either already back in A or waiting for B's safe handoff. Unsafe scenes
+    // open a suitable new session for A while B's result stays untouched.
+    let repairReuseVerify = null
+    let acquired = null
+    if (typeof sessionReuse === 'function') {
+      let plan
+      try {
+        // prepareRepairReuse acquires A's seat inside its per-session mutex for
+        // continue/switch paths; fallback (new session) still acquires below.
+        plan = await sessionReuse({
+          review: record, round, targetSessionId, execution: executionStore.getById(record.executionId), deliveryId,
+          acquireSeat: typeof acquireSeat === 'function'
+            ? () => acquireSeat({ review: record, round, execution: executionStore.getById(record.executionId), targetSessionId, deliveryId })
+            : null,
+        })
+      } catch (error) {
+        const reason = 'session-reuse-failed:' + String(error?.code ?? error?.message ?? error).slice(0, 180)
+        const autoFix = patchAutoFix(reviewId, roundNumber, { reason })
+        return { reviewId, round: roundNumber, queued: true, reason, sent: false, autoFix }
+      }
+      if (plan?.acquired?.granted) acquired = plan.acquired
+      if (plan?.action === 'wait') {
+        if (acquired) releaseAcquiredSeat(record.executionId, deliveryId, 'review-fix-session-unavailable', { deliveryId, reason: plan.reason ?? null })
+        const reason = plan.reason ?? 'session-busy'
+        const stopped = plan.denied === true && plan.retryable !== true && plan.paused !== true
+        const autoFix = patchAutoFix(reviewId, roundNumber, stopped ? { status: 'stopped', reason } : { reason })
+        return { reviewId, round: roundNumber, queued: !stopped, stopped, reason, sent: false, autoFix }
+      }
+      if (plan?.action === 'fallback') {
+        try {
+          const refreshed = resolveTarget(reviewStore.getById(reviewId))
+          record = refreshed.record
+          round = latestRound(record, roundNumber)
+          targetSessionId = refreshed.targetSessionId
+          execution = refreshed.execution
+          patchAutoFix(reviewId, roundNumber, { targetSessionId })
+        } catch (error) {
+          if (acquired) releaseAcquiredSeat(record.executionId, deliveryId, 'review-fix-fallback-unverified', { deliveryId })
+          const reason = error.code ?? 'session-fallback-unverified'
+          const autoFix = patchAutoFix(reviewId, roundNumber, { status: 'stopped', reason })
+          return { reviewId, round: roundNumber, stopped: true, reason, sent: false, autoFix }
+        }
+      } else if (plan?.action === 'continue' || plan?.action === 'switched') {
+        if (typeof plan.verify === 'function') repairReuseVerify = plan.verify
+        if (plan.sessionId !== targetSessionId) {
+          if (acquired) releaseAcquiredSeat(record.executionId, deliveryId, 'review-fix-target-mismatch', { deliveryId })
+          const autoFix = patchAutoFix(reviewId, roundNumber, { status: 'stopped', reason: 'session-reuse-target-mismatch' })
+          return { reviewId, round: roundNumber, stopped: true, reason: 'session-reuse-target-mismatch', sent: false, autoFix }
+        }
+      }
     }
-    let acquired
-    try {
-      acquired = await acquireSeat({ review: record, round, execution, targetSessionId, deliveryId })
-    } catch (error) {
-      const autoFix = patchAutoFix(reviewId, roundNumber, { status: 'stopped', reason: error.code ?? 'seat-acquisition-failed' })
-      return { reviewId, round: roundNumber, stopped: true, reason: autoFix.reason, sent: false, autoFix }
-    }
-    if (!acquired?.granted) {
-      const paused = acquired?.paused === true
-      const retryable = paused || acquired?.retryable === true
-      const autoFix = patchAutoFix(reviewId, roundNumber, retryable ? { reason: acquired.reason ?? 'paused' } : { status: 'stopped', reason: acquired?.reason ?? 'seat-denied' })
-      return { reviewId, round: roundNumber, queued: retryable, stopped: !retryable, reason: autoFix.reason, sent: false, autoFix }
+    if (!acquired) {
+      if (typeof acquireSeat !== 'function') {
+        const autoFix = patchAutoFix(reviewId, roundNumber, { status: 'stopped', reason: 'seat-acquisition-unavailable' })
+        return { reviewId, round: roundNumber, stopped: true, reason: autoFix.reason, sent: false, autoFix }
+      }
+      try {
+        acquired = await acquireSeat({ review: record, round, execution: executionStore.getById(record.executionId) ?? execution, targetSessionId, deliveryId })
+      } catch (error) {
+        const autoFix = patchAutoFix(reviewId, roundNumber, { status: 'stopped', reason: error.code ?? 'seat-acquisition-failed' })
+        return { reviewId, round: roundNumber, stopped: true, reason: autoFix.reason, sent: false, autoFix }
+      }
+      if (!acquired?.granted) {
+        const paused = acquired?.paused === true
+        const retryable = paused || acquired?.retryable === true
+        const autoFix = patchAutoFix(reviewId, roundNumber, retryable ? { reason: acquired.reason ?? 'paused' } : { status: 'stopped', reason: acquired?.reason ?? 'seat-denied' })
+        return { reviewId, round: roundNumber, queued: retryable, stopped: !retryable, reason: autoFix.reason, sent: false, autoFix }
+      }
     }
 
     let seatAcquired = true
@@ -165,7 +219,7 @@ export function createReviewAutoFix({
       record = reviewStore.getById(reviewId)
       round = latestRound(record, roundNumber)
       targetSessionId = round.autoFix.targetSessionId
-      const instruction = buildFixInstruction(record, round)
+      const instruction = buildFixInstruction(record, round, { execution: executionStore.getById(record.executionId) })
       const sessionController = nativeServices()?.sessionController
       if (!sessionController || typeof sessionController.prompt !== 'function') throw errorOf('SESSION_CONTROLLER_UNAVAILABLE', '原生会话服务不可用，未发送修复。')
       const actual = await deliverReviewFix({
@@ -183,6 +237,7 @@ export function createReviewAutoFix({
           if (authorizedNow !== true) return { proceed: false, reason: authorizedNow, paused: false }
           const currentExecution = executionStore.getById(record.executionId)
           if (!currentExecution || currentExecution.sessionId !== targetSessionId) return { proceed: false, reason: 'executor-changed', paused: false }
+          if (repairReuseVerify && !(await repairReuseVerify())) return { proceed: false, reason: 'session-reuse-unsafe', paused: false }
           return { proceed: true }
         },
       })

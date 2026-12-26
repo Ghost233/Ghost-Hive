@@ -9,6 +9,7 @@
 // waiting order is backfilled.
 import { execFileSync } from 'node:child_process'
 import { dispatchIssueExecution, syncExecution, readSessionEvents, summarizeTurns } from './execution.js'
+import { prepareRepairReuse } from './reuse/executor-reuse.js'
 import { openCapacityBackfill } from './scheduler.js'
 import { evaluateOwnerArrangement, arrangementHoldOfEntry } from './owner/arrangement.js'
 import { openCapacitySettings } from './capacity-settings.js'
@@ -815,6 +816,9 @@ export function createCapacityService(ctx, deps, config = {}) {
       deliveryId, instruction: instruction ?? '', env: process.env,
       // 自动续做只认原会话：#22 的每工单锁内会继续核对，丢失或变更不另开。
       originalSessionId: resume ? executionStore.getByIssue(intake.repoKey, intake.number)?.sessionId ?? null : null,
+      // #224 on-the-fly reuse of a settled native session from the same space/repo.
+      workingDirectory: typeof ctx.get === 'function' ? ctx.get('workingDirectory') : ctx.workingDirectory,
+      reviewStore,
       modelForRole: typeof deps.modelForRole === 'function'
         ? ({ role }) => deps.modelForRole({ role, spaceId: intake.spaceId ?? null, repoKey: intake.repoKey ?? null })
         : null,
@@ -1344,6 +1348,14 @@ export function createCapacityService(ctx, deps, config = {}) {
           managedSessions.add(sessionId)
           if (hasNative) settleManaged(sessionId)
         },
+        // #224 repair returns to A's branch in the shared session only after B's
+        // safe handoff; otherwise a new session is opened for A.
+        sessionReuse: ({ review, targetSessionId, execution, acquireSeat }) => prepareRepairReuse({
+          review, reviewStore, executionId: execution.id, executionStore, sessionController: nativeServices()?.sessionController,
+          workspaceRegistry: getSvc('workspaceRegistry'), agents: nativeServices()?.agents,
+          workingDirectory: typeof ctx.get === 'function' ? ctx.get('workingDirectory') : ctx.workingDirectory,
+          acquireSeat,
+        }),
       })
     : null
   // #207 automatic re-review: same lifecycle gate and settle observation as the

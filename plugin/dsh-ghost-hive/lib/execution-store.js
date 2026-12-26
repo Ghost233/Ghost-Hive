@@ -13,7 +13,7 @@ export class ExecutionStoreError extends Error {
 
 const EXECUTION_STATUS = new Set(['preparing', 'prepared', 'dispatched', 'active', 'waiting-input', 'waiting-verification', 'settled', 'failed'])
 const SEAT_STATUS = new Set(['held', 'released'])
-const SESSION_REASON = new Set(['initial', 'user-requested', 'unrecoverable', 'handover'])
+const SESSION_REASON = new Set(['initial', 'user-requested', 'unrecoverable', 'handover', 'reused', 'unsafe-switch-fallback'])
 const HANDOVER_KINDS = new Set(['user-designated', 'owner-transfer'])
 const DELIVERY_STATUS = new Set(['requested', 'accepted', 'observed', 'rejected', 'unknown'])
 

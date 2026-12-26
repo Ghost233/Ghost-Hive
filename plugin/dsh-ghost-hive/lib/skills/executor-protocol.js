@@ -15,6 +15,19 @@ export const EXECUTOR_PROTOCOL = Object.freeze({
   reentry: '切回旧单：只按本单原单重新核对目的、原始入口、当前目录、分支、候选、必要证据和交接对象；前一单的临时要求与授权不得串入本单，历史对话、旧结论和未提交改动只作待核实资料。',
 })
 
+/** Context boundary lines when a native execution session is reused across tickets or repairs. */
+export function executorContextBoundaryLines({ fromIssueKey = null, toIssueKey = null, originalUrl = null } = {}) {
+  const from = textOf(fromIssueKey)
+  const to = textOf(toIssueKey) ?? '本单'
+  const url = textOf(originalUrl)
+  return [
+    '复用会话上下文边界：',
+    `- 当前原生会话按需复用${from === null ? '' : `（前一工单：${from}）`}；本单为 ${to}。只按本单原单${url === null ? '' : `（${url}）`}重新核对目的、范围、待办、授权、验收标准与当前目录/分支/候选。`,
+    '- 前期对话、摘要与旧结论只作待核实资料；前一单的临时要求、授权、范围和验收不得继承或串入本单。',
+    '- 可按原生能力按需整理上下文（压缩、摘要或清理旧对话）；整理后仍必须从本单原单重新查回未完成待办与验收项，摘要与旧结论不替代原单。',
+  ]
+}
+
 export function executorRolePointer() {
   return `角色 Skill：${EXECUTOR_ROLE_SKILL}（按需加载；若宿主未提供该 Skill，仍按此内置执行者协议执行，不改变权限、审批或原单范围）。`
 }
@@ -64,6 +77,13 @@ export function executorWakeLines({ record = {}, intake = null } = {}) {
     `- 本单接收人：提交结果给 Hive（候选与真实证据由 Hive 核实并安排正式独立审查）；联调/证据用 hive_exchange 发给完整工单 owner/repo#N 对应执行者；咨询、范围或契约事项交本仓负责人（hive_exchange target=owner${selector === null ? '' : `，repository=${selector}`}）。`,
     ...executorProtocolLines(),
   ]
+  if (record.lastReuse) {
+    lines.push('', ...executorContextBoundaryLines({
+      fromIssueKey: record.lastReuse.fromIssueKey ?? record.lastReuse.previousIssueKey ?? null,
+      toIssueKey: issueKey,
+      originalUrl: url,
+    }))
+  }
   return lines
 }
 

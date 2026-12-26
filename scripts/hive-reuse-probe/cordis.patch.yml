@@ -1,0 +1,5 @@
+# Ghost Hive reuse probe bundle; isolated temporary overlay only.
+- insert:
+    - id: hive-reuse-probe
+      name: '@local/hive-reuse-probe'
+      config: {}

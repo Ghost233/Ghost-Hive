@@ -11,6 +11,7 @@ import { assertIndependentParticipant } from './review/independence.js'
 import { allSpaceRepos } from './multi-repo.js'
 import { assertReviewContextBound, reviewContextBoundary, reviewerContinuity } from './review/continuity.js'
 import { findRequestEvidence } from './routing/index.js'
+import { executorReentryLines, executorContextBoundaryLines } from './skills/executor-protocol.js'
 
 const execFileAsync = promisify(execFile)
 const reviewChains = new Map()
@@ -366,7 +367,11 @@ export function observeReviewTestRuns({ ctx, executionStore, canRecord, exec = e
       || (args.workdir !== undefined && typeof args.workdir !== 'string') || args.run_in_background || args.sandbox_permissions) return next()
     if (!args.description?.startsWith?.('[HIVE-TEST] ') && !testCommandMarker.test(args.command)) return next()
     if (testCommandOf(args.command) === '') return next()
-    const cwd = call.agent.session?.header?.cwd
+    const cwdService = typeof ctx.get === 'function' ? ctx.get('workingDirectory') : ctx.workingDirectory
+    let cwd = call.agent.session?.header?.cwd
+    if (cwdService && typeof cwdService.get === 'function' && call.agent.session) {
+      try { const effective = cwdService.get(call.agent.session); if (typeof effective === 'string' && effective !== '') cwd = effective } catch { /* fall back to header cwd */ }
+    }
     if (typeof cwd !== 'string') return next()
     const workdir = canonical(path.resolve(cwd, args.workdir ?? cwd))
     if (!workdir) return next()
@@ -1195,15 +1200,23 @@ function acknowledgePassedChanges({ reviewStore, reviewId, record, drift }) {
 }
 
 /** The fix prompt keeps the original requirements and forbids weakening tests or scope. */
-export function buildFixInstruction(record, round) {
+export function buildFixInstruction(record, round, { execution = null } = {}) {
   const repair = Math.min(round.round, MAX_REPAIR_ROUNDS)
   const lines = [
     `[HIVE-REVIEW-FIX issue=${record.issueKey} review=${record.id} round=${round.round}/${MAX_REVIEW_ROUNDS} repair=${repair}/${MAX_REPAIR_ROUNDS} executor=${record.activeExecutorSessionId ?? record.executorSessionId}]`,
     `独立审查未通过。请在原工作树 ${record.worktreePath}（分支 ${record.branch}）修复后交回复审。`,
+    ...executorReentryLines({ record, classification: { evidenceSummary: { headCommit: round.candidateCommit ?? record.currentCandidate?.commit } } }),
     '必须保持原需求与验收标准：不得修改需求、降低验收标准、删除或弱化测试来绕过失败，也不得扩大改动范围。',
-    '',
-    '待修复问题：',
   ]
+  const reused = execution?.lastReuse || execution?.lastSessionHandoff || (execution?.sessions ?? []).some(entry => entry?.reason === 'reused' || entry?.reason === 'unsafe-switch-fallback')
+  if (reused) {
+    lines.push('', ...executorContextBoundaryLines({
+      fromIssueKey: execution?.lastReuse?.fromIssueKey ?? execution?.lastSessionHandoff?.fromIssueKey ?? null,
+      toIssueKey: record.issueKey,
+      originalUrl: null,
+    }))
+  }
+  lines.push('', '待修复问题：')
   if (round.findings.length === 0) lines.push('（审查未记录具体问题，但测试证据不足或未通过。）')
   round.findings.forEach((finding, index) => {
     lines.push(`${index + 1}. [${finding.category}] ${finding.summary}`)

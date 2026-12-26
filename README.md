@@ -329,6 +329,14 @@ node scripts/run-downstream-rework-check.mjs
 # T35 隔离 Host：原生工具接线、持久交付门禁与只读返工规划
 node scripts/run-downstream-rework-host-check.mjs
 
+# #224 执行会话按需复用：隔离真实 Host + 合成 Git 工作树，实测同会话 A→B→A 普通返修归位、
+# 真实前台 # [HIVE-TEST] 证据归属、并发与回滚，以及不安全切换另开新会话并保留原成果
+node --test tests/reuse/executor-reuse.test.mjs tests/reuse/host-output-guard.test.mjs
+node scripts/run-executor-reuse-host-check.mjs --out <全新的输出目录>
+# 输出目录非空/为符号链接时拒绝且不删除；核心证据见 docs/evidence/executor-reuse-host-core/
+# 本机嵌套 sandbox-exec 不可用：核心 Host 仅在隔离临时目录用 synthetic-core 跑功能；
+# workspace-write 实测失败关闭与局限见 docs/evidence/executor-reuse-boundary-refusal/
+
 # T59c (#84) 失效返工与裁定联合链：真实仓/裸远端 + 白名单一次性合成 gh，核对旧组合不放行、
 # 原单重开、未受影响证据保留、同源会话增量修正、三轮复审失败只进独立裁定
 #（不重置轮次、不绕过失败测试、产品歧义交用户）

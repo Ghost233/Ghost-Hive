@@ -5,7 +5,8 @@ import { verifyStartAuthorization } from './batch-authorization.js'
 import { planManualGate, summarizeUserTurns, boardContinueAutomaticIds } from './resume-guidance.js'
 import { redactSensitiveText } from './redact.js'
 import { structuredFailureOf } from './model-limits.js'
-import { executorWakeLines } from './skills/executor-protocol.js'
+import { executorWakeLines, executorContextBoundaryLines } from './skills/executor-protocol.js'
+import { inspectWorktree, prepareDispatchReuse, reusedSessionGuard } from './reuse/executor-reuse.js'
 import { assertStandaloneScene } from './standalone/scene.js'
 
 const dispatchChains = new Map()
@@ -253,6 +254,9 @@ export function buildDispatchPrompt({ record, deliveryId, instruction, intake = 
   // #206: every dispatch carries the executor role Skill pointer plus pickup,
   // first-action, evidence, recipient and re-entry guidance for this ticket.
   lines.push('', ...executorWakeLines({ record, intake }))
+  if (record?.lastReuse?.fromIssueKey) {
+    lines.push('', ...executorContextBoundaryLines({ fromIssueKey: record.lastReuse.fromIssueKey, toIssueKey: record.issueKey ?? '本单', originalUrl: intake?.url ?? intake?.baseline?.url ?? null }))
+  }
   lines.push('', ...executorAutonomyLines())
   if (typeof instruction === 'string' && instruction.trim() !== '') lines.push('', instruction.trim())
   return lines.join('\n')
@@ -862,6 +866,8 @@ export async function dispatchIssueExecution({
   beforePrompt = null,
   stillAllowed = null,
   verifiedSessionNotFound = false,
+  workingDirectory = null,
+  reviewStore = null,
 }) {
   if (openNewSession !== null && openNewSession !== 'user-requested') throw new Error('openNewSession 只接受 user-requested。')
   const abort = defaultSignal(signal)
@@ -969,17 +975,49 @@ export async function dispatchIssueExecution({
     }
 
     record = executionStore.getById(record.id)
-    const exists = record.sessionId === null ? false : await sessionExists(sessionController, record.sessionId, abort)
-    if (exists) {
+    // #224 on-demand reuse: only after B's worktree is really prepared, try a
+    // settled execution session from another ticket in this same space/repo.
+    let reusedSession = null
+    let reuseFallback = null
+    if (record.sessionId === null && originalSessionId === null && openNewSession !== 'user-requested') {
+      let decision
+      try {
+        decision = await prepareDispatchReuse({
+          space, intake, record, executionStore, reviewStore, sessionController, workspaceRegistry,
+          agents, workingDirectory, openNewSession, signal: abort,
+        })
+      } catch (error) {
+        decision = { action: 'fallback', reason: String(error?.message ?? error), sessionId: null }
+      }
+      if (decision.action === 'reuse') {
+        // The claim was persisted under the per-session mutex by prepareDispatchReuse,
+        // together with the directory and workspace membership move. Never claim again.
+        reusedSession = decision
+        record = decision.execution ?? executionStore.getById(record.id)
+      } else if (decision.action === 'fallback') {
+        // A fresh session can avoid an unsafe source, but it still writes in the same target tree.
+        const target = await inspectWorktree({ worktreePath: record.worktreePath, branch: record.branch })
+        if (!target.ok || decision.reason === 'target-execution-changed') {
+          const reason = target.ok ? decision.reason : 'target-' + target.reason
+          executionStore.releaseSeat(record.id, { reason: 'preparation-failed', evidence: { reason } })
+          throw new WorktreePreparationError('WORKTREE_MISMATCH', '新工单的执行现场已变化，取消派单：' + reason)
+        }
+        reuseFallback = { at: new Date().toISOString(), reason: decision.reason, fromSessionId: decision.sessionId ?? null }
+        record = executionStore.update(record.id, next => { next.lastReuseFallback = reuseFallback })
+      }
+    }
+    const exists = record.sessionId === null ? false : (reusedSession !== null ? true : await sessionExists(sessionController, record.sessionId, abort))
+    const shared = exists && openNewSession !== 'user-requested' && record.sessions.at(-1)?.reason === 'reused'
+    if (exists && reusedSession === null) {
       const listed = await sessionController.list({}, abort)
       const row = (listed?.items ?? []).find(item => item.sessionId === record.sessionId) ?? null
-      if (row === null || (row.cwd !== undefined && !sameDirectory(row.cwd, record.worktreePath))) {
+      if (row === null || (!shared && row.cwd !== undefined && !sameDirectory(row.cwd, record.worktreePath))) {
         const hasActiveDelivery = record.deliveries.some(item => (item.status === 'accepted' || item.status === 'unknown') && item.endSeq === null)
         if (!hasActiveDelivery) executionStore.releaseSeat(record.id, { reason: 'session-ownership-unverified', evidence: { recordedWorktree: record.worktreePath, actualCwd: row?.cwd ?? null } })
         throw new Error(`执行会话 ${record.sessionId} 的工作树归属无法回读（记录 ${record.worktreePath}，实际 ${row?.cwd ?? '未知'}）；拒绝复用或另开。`)
       }
       const workspace = await ensureExecutionWorkspace({ workspaceRegistry, worktreePath: record.worktreePath, issueKey: record.issueKey, workspaceId: record.sessions.at(-1)?.workspaceId })
-      const membership = await assertWorkspaceMembership({ workspaceRegistry, workspace, sessionId: record.sessionId, worktreePath: record.worktreePath })
+      const membership = shared ? { workspaceId: workspace.id } : await assertWorkspaceMembership({ workspaceRegistry, workspace, sessionId: record.sessionId, worktreePath: record.worktreePath })
       record = executionStore.update(record.id, next => {
         next.sessions.at(-1).verifiedAt = new Date().toISOString()
         next.sessions.at(-1).workspaceId = membership.workspaceId
@@ -997,7 +1035,7 @@ export async function dispatchIssueExecution({
       throw new Error(`原执行会话 ${record.sessionId} 已不可恢复；自动续做不另开新会话，保留原关联，等待用户恢复（#27）。`)
     }
     if (needsNew) {
-      const reason = record.sessionId === null ? 'initial' : (openNewSession === 'user-requested' ? 'user-requested' : 'unrecoverable')
+      const reason = record.sessionId === null ? (reuseFallback ? 'unsafe-switch-fallback' : 'initial') : (openNewSession === 'user-requested' ? 'user-requested' : 'unrecoverable')
       const replaces = record.sessionId
       let opened
       try {
@@ -1032,7 +1070,7 @@ export async function dispatchIssueExecution({
     // earlier attempt whose model was never applied is retried here, and a
     // repeated failure keeps the seat held instead of silently using the Host default.
     const modelPending = typeof modelForRole === 'function' && record.sessionId !== null && record.seats.at(-1)?.deliveryId === null
-      && (needsNew || (record.model?.sessionId === record.sessionId && record.model?.status === 'failed'))
+      && (needsNew || reusedSession !== null || (record.model?.sessionId === record.sessionId && record.model?.status === 'failed'))
     if (modelPending) {
       try {
         record = await applyExecutionRoleModel({ executionStore, record, sessionController, modelForRole, space })
@@ -1061,7 +1099,8 @@ export async function dispatchIssueExecution({
     // mutable environment synchronously immediately before registering a delivery.
     const workspaceId = record.sessions.at(-1).workspaceId
     const checkEnvironment = workspaceRegistry.environments || workspaceRegistry.get(workspaceId)?.defaultEnvironmentId !== undefined
-    if (checkEnvironment) {
+    const verifyShared = shared ? await reusedSessionGuard({ workingDirectory, agents, sessionController, workspaceRegistry, sessionId: record.sessionId, workspaceId, expected: record.worktreePath, signal: abort }) : null
+    if (checkEnvironment && !shared) {
       const rows = await sessionController.list({}, abort)
       const row = rows.items.find(item => item.sessionId === record.sessionId)
       if (!sameDirectory(row?.cwd, record.worktreePath)) throw new Error('投递前无法核实执行会话工作目录。')
@@ -1106,6 +1145,10 @@ export async function dispatchIssueExecution({
         })
       }
       throw new WorktreePreparationError('START_NOT_REQUESTED', finalAuthorization.message)
+    }
+    if (verifyShared && !verifyShared()) {
+      executionStore.releaseSeat(record.id, { reason: 'session-ownership-unverified', evidence: { recordedWorktree: record.worktreePath } })
+      throw new Error('投递前无法核实复用执行会话的有效工作目录或工作区归属。')
     }
     if (checkEnvironment) {
       const latest = workspaceRegistry.get(workspaceId)
