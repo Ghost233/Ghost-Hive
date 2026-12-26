@@ -607,7 +607,7 @@ export function openIntakeStore(filePath) {
   }
 
   /** Upsert one intake into a cloned document. Commit-time main-session invariant applies to every record. */
-  function upsert(next, { space, ref, issue, sessionId, model = null, startRequested = false, startSource = null, startSessionId = sessionId, parentKey = null, directParentKey = null, role = 'root', plan = null, queue = null, claimMainSession = true, standalone = null, ownerSplitAuthorization = null }) {
+  function upsert(next, { space, ref, issue, sessionId, model = null, startRequested = false, startSource = null, startSessionId = sessionId, parentKey = null, directParentKey = null, role = 'root', plan = null, queue = null, claimMainSession = true, standalone = null, ownerSplitAuthorization = null, origin = null }) {
     const recordedMain = next.intakes.find(record => record.spaceId === space.id && record.mainSessionId)?.mainSessionId
     if (claimMainSession && recordedMain && recordedMain !== sessionId) {
       throw new IntakeStoreError('MAIN_SESSION_MISMATCH', `空间「${space.name}」的总管主会话已记录为 ${recordedMain}，请在该主会话中操作，避免从另一普通会话改认主会话。`)
@@ -688,6 +688,7 @@ export function openIntakeStore(filePath) {
       ...(plan ? { plan: structuredClone(plan) } : {}),
       ...(standalone ? { standalone: { ...structuredClone(standalone), createdAt: now } } : {}),
       ...(snapshot ? { queue: snapshot } : {}),
+      ...(origin && typeof origin === 'object' ? { origin: structuredClone(origin) } : {}),
       takeover: { state: 'taken-over', takenOverAt: now, sessionId, model },
       startIntent: startRequested
         ? { requested: true, requestedAt: now, sessionId: startSessionId, model, ...(boundSource ? { source: boundSource } : {}) }
@@ -765,11 +766,11 @@ export function openIntakeStore(filePath) {
       }
       return undefined
     },
-    takeOver({ space, ref, issue, sessionId, model = null, startRequested = false, startSource = null, queue = null, claimMainSession = true, standalone = null, ownerSplitAuthorization = null }) {
+    takeOver({ space, ref, issue, sessionId, model = null, startRequested = false, startSource = null, queue = null, claimMainSession = true, standalone = null, ownerSplitAuthorization = null, origin = null }) {
       // Synchronous commit-time invariant: once a space's main session is recorded, no other
       // session can overwrite it even when two readIssue calls raced before reaching the store.
       const next = structuredClone(document)
-      const result = upsert(next, { space, ref, issue, sessionId, model, startRequested, startSource, queue, claimMainSession, standalone, ownerSplitAuthorization })
+      const result = upsert(next, { space, ref, issue, sessionId, model, startRequested, startSource, queue, claimMainSession, standalone, ownerSplitAuthorization, origin })
       commit(next)
       return result
     },

@@ -57,7 +57,7 @@ export function createStartAuthorization({ store, readEvents, authorizeModel = n
     modelCache.set(cacheKey, { value })
     return value
   }
-  async function evaluateRaw(record, { ignoreManual = false, mayCallModel = () => true } = {}) {
+  async function evaluateRaw(record, { readOnly = false, ignoreManual = false, mayCallModel = () => true } = {}) {
     const target = targetOf(record)
     const revision = store.revision()
     const resolved = resolveStartPolicy(store.policy(), target)
@@ -105,6 +105,11 @@ export function createStartAuthorization({ store, readEvents, authorizeModel = n
       // user-confirmation revisions: a human fallback must not trigger a duplicate model call.
       const policyKey = JSON.stringify({ mode: resolved.mode, modeSource: resolved.modeSource, forbidden: resolved.forbidden, allowlist: resolved.allowlist })
       const modelKey = [policyKey, target.issueKey, source.fingerprint, record.startIntent?.requestedAt ?? '', record.startIntent?.sessionId ?? ''].join('|')
+      if (readOnly && !modelCache.get(modelKey)?.value) {
+        return boundManual?.decision === 'approved'
+          ? { ...base, effect: 'allow', reason: 'user-confirmed' }
+          : { ...base, effect: 'pending', reason: 'model-not-evaluated' }
+      }
       if (!mayCallModel()) return { ...base, effect: 'pending', reason: 'paused' }
       const model = await callModel({ record, policy: resolved, source, target }, modelKey)
       base.evidence.model = { decision: model.decision, reason: model.reason, provider: model.provider ?? null, model: model.model ?? null }
@@ -166,11 +171,11 @@ export function createStartAuthorization({ store, readEvents, authorizeModel = n
         },
       }
     }
-    if (stored) { try { store.clearDenial?.(issueKey) } catch { /* stale entry will not match this binding anyway */ } }
+    if (stored && !options.readOnly) { try { store.clearDenial?.(issueKey) } catch { /* stale entry will not match this binding anyway */ } }
     const decision = await evaluateRaw(record, options)
     // Confirm/reject validation is a read-only eligibility check, not a decision
     // to refuse an awaiting action, so it must not persist a refusal latch.
-    if (options.ignoreManual !== true) persistGenuineDenial(record, decision)
+    if (!options.readOnly && options.ignoreManual !== true) persistGenuineDenial(record, decision)
     return decision
   }
   function peek(record) {

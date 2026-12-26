@@ -1,12 +1,16 @@
-// #103: per-repo discover-only notifications.
-// This module is deliberately independent from takeover/start/execution: it
-// reads issue lists, records stable notice ids, and injects non-waking native
-// notices. It never calls prompt, creates takeovers, or changes user config
-// outside its own discovery.json ledger.
+// #103 / #105: per-repo discovery and rule / specified-scope takeover.
+// - discover-only (#103): records stable notice ids and injects non-waking
+//   native notices; never takes over.
+// - rules / all (#105): creates at most one zero-start-intent takeover per
+//   matched open issue via intakeStore.takeOver. It never synthesizes a user
+//   turn, never requests START, and never dispatches work. START is re-checked
+//   by #104 startAuthorization and only verified from real native receipts.
+// It never calls prompt or changes user config outside its own ledgers.
 import fs from 'node:fs'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { resolveManagerSession, nativeNoticeExists, attemptNoticeDelivery } from '../reminders.js'
+import { summarizeDelivery } from '../execution.js'
 import { resolveRepository, repositoryKey } from '../multi-repo.js'
 import { majorFactsOf } from '../events.js'
 
@@ -14,19 +18,260 @@ export const DISCOVERY_LEDGER_VERSION = 1
 export const DISCOVERY_FILE = 'discovery.json'
 export const DISCOVERY_PREFIX = '[HIVE-DISCOVERY] '
 export const DISCOVERY_SOURCE_KIND = 'hive-discovery'
+export const DISCOVERY_MODES = ['off', 'discover-only', 'rules', 'all']
 const MAX_UNAVAILABLE_ATTEMPTS = 5
 const NEGATION_RE = /(?:不(?:要|用|为|开启|启用|打开|开放|关闭|停用)|勿|暂不|先不|别\s*(?:为|替|开|启|打))/
 const DISCUSSION_RE = /(?:讨论|商量|要不要|是否应该|建议|认为|听说|他说|她说|转告|考虑|\?|？)/
+const MODE_WORDS = {
+  'discover-only': /(?:仅发现|只发现|发现通知|discover)/i,
+  rules: /(?:按规则接管|规则接管|按规则匹配|规则匹配)/,
+  all: /(?:指定范围全部接管|范围内全部接管|全部接管|全量接管|所有工单全部接管)/,
+}
+const OFF_WORDS = /(?:关闭|停用|禁用|关掉|disable|turn\s+off)/i
+const OFF_NEGATED_RE = /(?:不要|别|不用|勿|暂不|先不)\s*(?:关闭|停用|禁用|取消|关掉)/
 
 function nowIso(now) { return new Date(now()).toISOString() }
 function discoveryId(spaceId, repoKey, number) { return `discovery:${spaceId}:${repoKey}#${number}` }
 function blankDocument() { return { version: DISCOVERY_LEDGER_VERSION, spaces: {}, notices: [] } }
+
+export function modeOf(entry) {
+  if (!entry) return 'off'
+  if (DISCOVERY_MODES.includes(entry.mode)) return entry.mode
+  return entry.enabled === true ? 'discover-only' : 'off'
+}
+
+function normalizeLogin(value, label) {
+  const text = typeof value === 'string' ? value.trim().replace(/^@/, '') : ''
+  if (!text || /\s/.test(text)) throw new Error('DISCOVERY_INVALID_RULE：' + label + '必须是非空 GitHub 登录名。')
+  return text.toLowerCase()
+}
+
+function normalizeLabels(value, label) {
+  if (value === undefined || value === null) return []
+  if (!Array.isArray(value)) throw new Error('DISCOVERY_INVALID_RULE：' + label + '必须是标签名数组。')
+  const out = []
+  for (const item of value) {
+    const text = typeof item === 'string' ? item.trim() : ''
+    if (!text || /[\r\n]/.test(text)) throw new Error('DISCOVERY_INVALID_RULE：' + label + '包含无效标签名。')
+    if (!out.some(existing => existing.toLowerCase() === text.toLowerCase())) out.push(text)
+  }
+  return out
+}
+
+export function normalizeDiscoveryFilter(raw, label, { allowEmpty = false } = {}) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('DISCOVERY_INVALID_RULE：' + label + '必须是对象。')
+  const allowed = new Set(['id', 'creator', 'includeLabels', 'excludeLabels'])
+  for (const key of Object.keys(raw)) if (!allowed.has(key)) throw new Error('DISCOVERY_INVALID_RULE：' + label + '包含未知字段 ' + key + '。')
+  const creator = raw.creator === undefined || raw.creator === null || raw.creator === '' ? null : normalizeLogin(raw.creator, label + ' 的创建者')
+  const includeLabels = normalizeLabels(raw.includeLabels, label + ' 的包含标签')
+  const excludeLabels = normalizeLabels(raw.excludeLabels, label + ' 的排除标签')
+  if (!allowEmpty && !creator && includeLabels.length === 0 && excludeLabels.length === 0) {
+    throw new Error('DISCOVERY_INVALID_RULE：' + label + '至少需要一个创建者或标签条件，避免无条件吞并。')
+  }
+  return { creator, includeLabels, excludeLabels }
+}
+
+export function normalizeDiscoveryRules(rules) {
+  if (!Array.isArray(rules) || rules.length === 0) throw new Error('DISCOVERY_INVALID_RULE：规则接管至少需要一条规则。')
+  const seen = new Set()
+  return rules.map((rule, index) => {
+    if (!rule || typeof rule !== 'object' || Array.isArray(rule)) throw new Error('DISCOVERY_INVALID_RULE：规则必须是对象。')
+    const id = typeof rule.id === 'string' && rule.id.trim() !== '' ? rule.id.trim() : 'rule-' + (index + 1)
+    if (id.length > 64 || seen.has(id)) throw new Error('DISCOVERY_INVALID_RULE：规则 ID 无效或重复：' + id)
+    seen.add(id)
+    return { id, ...normalizeDiscoveryFilter(rule, '规则 ' + id) }
+  })
+}
+
+export function matchesDiscoveryFilter(filter, issue) {
+  const labels = Array.isArray(issue?.labels)
+    ? issue.labels.map(item => typeof item === 'string' ? item : item?.name).filter(name => typeof name === 'string').map(name => name.toLowerCase())
+    : []
+  const author = typeof issue?.author === 'string' ? issue.author.toLowerCase() : (typeof issue?.author?.login === 'string' ? issue.author.login.toLowerCase() : '')
+  if (filter?.creator && author !== filter.creator) return false
+  if ((filter?.excludeLabels ?? []).some(label => labels.includes(label.toLowerCase()))) return false
+  if ((filter?.includeLabels ?? []).some(label => !labels.includes(label.toLowerCase()))) return false
+  return true
+}
+
+/** Evaluate one issue against a repo's active non-notice mode. Removal of a label after takeover never reaches this point because existing intakes are skipped first. */
+export function matchDiscoveryRule(entry, issue) {
+  const mode = modeOf(entry)
+  if (mode === 'rules') {
+    for (const rule of entry.rules ?? []) {
+      if (matchesDiscoveryFilter(rule, issue)) return { mode, ruleId: rule.id, matchedBy: 'rule' }
+    }
+    return null
+  }
+  if (mode === 'all') {
+    const scope = entry.scope ?? { creator: null, includeLabels: [], excludeLabels: [] }
+    return matchesDiscoveryFilter(scope, issue) ? { mode, ruleId: null, matchedBy: 'scope-all' } : null
+  }
+  return null
+}
 
 function validateDocument(raw) {
   if (!raw || raw.version !== DISCOVERY_LEDGER_VERSION || typeof raw.spaces !== 'object' || raw.spaces === null || Array.isArray(raw.spaces) || !Array.isArray(raw.notices)) {
     throw new Error('dsh-ghost-hive: unsupported discovery ledger format')
   }
   return raw
+}
+
+function escapeRegExp(value) { return String(value).replace(/[.*+?^()|[\]\\{}$]/g, '\\$&') }
+
+function hasBoundedMention(text, token) {
+  if (typeof token !== 'string' || token === '') return false
+  const pattern = new RegExp('(?<![A-Za-z0-9_.-])' + escapeRegExp(token) + '(?![A-Za-z0-9_.-])', 'i')
+  return pattern.test(text)
+}
+
+function repoShortKey(key) {
+  const parts = String(key).split('/')
+  return parts.length >= 3 ? parts.slice(1).join('/') : String(key)
+}
+
+// Every repo-like mention in the message must be the exact target repository:
+// a longer/shorter suffix or prefix, a foreign host prefix (github.com.evil/...)
+// or any second owner/repo mention rejects the whole instruction as ambiguous.
+function analyzeRepoMentions(text, key) {
+  const target = String(key).toLowerCase()
+  const short = repoShortKey(target)
+  let mentioned = false
+  let foreign = false
+  const domainRe = /([A-Za-z0-9][A-Za-z0-9.-]*\.[A-Za-z]{2,})\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)(?:\/issues\/[0-9]+)?/gi
+  let rest = text.replace(domainRe, (match, host, owner, repo) => {
+    const full = (host + '/' + owner + '/' + repo).toLowerCase()
+    if (full === target) { mentioned = true; return ' ' }
+    foreign = true
+    return ' '
+  })
+  const bareRe = /(?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)/g
+  rest = rest.replace(bareRe, (match) => {
+    if (match.toLowerCase() === short) { mentioned = true; return ' ' }
+    foreign = true
+    return ' '
+  })
+  if (foreign) return { ok: false, mentioned: false, key: target }
+  return { ok: mentioned, mentioned, key: target }
+}
+
+// Structured condition tokens: exclusion phrases are matched first as one unit so
+// their inner 'label:' can never be misread as an include; creator logins stop at
+// the first non-login character (alice2 is never alice); label values keep quoted
+// spaces and bare punctuation boundaries.
+const CONDITION_TOKEN_RE = /(?:排除|不含|exclude)\s*(?:(?:label|标签)\s*[:：]\s*|(?:label|标签)\s+|[:：]\s*)?(?:"([^"\n]+)"|'([^'\n]+)'|([^\s,，;；、]+))|(?:creator|author|创建者)\s*(?:(?:[:：]|是|为)\s*)?@?([A-Za-z0-9-]+)|(?:(包含|只包含|仅包含|只含|仅含|含|include)\s*)?(?:label|标签)\s*(?:[:：]\s*)?(?:"([^"\n]+)"|'([^'\n]+)'|([^\s,，;；、]+))/gi
+
+function parseConditionTokens(text) {
+  const tokens = []
+  CONDITION_TOKEN_RE.lastIndex = 0
+  let match
+  while ((match = CONDITION_TOKEN_RE.exec(text)) !== null) {
+    const start = match.index
+    const end = start + match[0].length
+    if (match[4] !== undefined) tokens.push({ kind: 'creator', value: match[4], keyword: null, start, end })
+    else if (match[1] !== undefined || match[2] !== undefined || match[3] !== undefined) tokens.push({ kind: 'exclude', value: match[1] ?? match[2] ?? match[3], keyword: null, start, end })
+    else tokens.push({ kind: 'include', value: match[6] ?? match[7] ?? match[8], keyword: match[5] ?? null, start, end })
+    if (match[0].length === 0) CONDITION_TOKEN_RE.lastIndex += 1
+  }
+  // An exclusion phrase continues over following bare labels joined only by
+  // whitespace/list punctuation or additive conjunctions; switching back to an
+  // include needs an explicit include keyword (包含/含/include).
+  const CONTINUATION_RE = /^[\s,，、]*(?:以及|并且|还有|加上|和|与|及|且|并)?[\s,，、]*$/
+  for (let index = 0; index < tokens.length - 1; index += 1) {
+    const current = tokens[index]
+    const next = tokens[index + 1]
+    if (current.kind !== 'exclude' || next.kind !== 'include' || next.keyword !== null) continue
+    const gap = text.slice(current.end, next.start)
+    if (CONTINUATION_RE.test(gap)) next.kind = 'exclude'
+  }
+  const leftover = text.replace(CONDITION_TOKEN_RE, ' ')
+  return { tokens, leftover }
+}
+
+function filterFromTokens(tokens) {
+  let creator = null
+  const includeLabels = []
+  const excludeLabels = []
+  for (const token of tokens) {
+    if (token.kind === 'creator') {
+      const login = String(token.value).replace(/^@/, '').toLowerCase()
+      if (!/^[a-z0-9-]+$/.test(login)) return null
+      if (creator !== null && creator !== login) return null
+      creator = login
+    } else {
+      const label = String(token.value).trim()
+      if (!label) return null
+      const bucket = token.kind === 'include' ? includeLabels : excludeLabels
+      if (!bucket.some(existing => existing.toLowerCase() === label.toLowerCase())) bucket.push(label)
+    }
+  }
+  if (includeLabels.some(label => excludeLabels.some(excluded => excluded.toLowerCase() === label.toLowerCase()))) return null
+  return { creator, includeLabels, excludeLabels }
+}
+
+function sameLabelSet(left, right) {
+  const a = new Set(left.map(value => String(value).trim().toLowerCase()))
+  const b = new Set(right.map(value => String(value).trim().toLowerCase()))
+  if (a.size !== b.size) return false
+  for (const value of a) if (!b.has(value)) return false
+  return true
+}
+
+function sameFilter(parsed, arg) {
+  return parsed.creator === (arg.creator ?? null)
+    && sameLabelSet(parsed.includeLabels, arg.includeLabels ?? [])
+    && sameLabelSet(parsed.excludeLabels, arg.excludeLabels ?? [])
+}
+
+function stripScopeMentions(text, space, repoInfo) {
+  let out = text
+  for (const token of [space.name, space.id].filter(value => typeof value === 'string' && value !== '')) {
+    out = out.replace(new RegExp('(?<![A-Za-z0-9_.-])' + escapeRegExp(token) + '(?![A-Za-z0-9_.-])', 'gi'), ' ')
+  }
+  const short = repoShortKey(repoInfo.key)
+  const repoRe = new RegExp('(?<![A-Za-z0-9_.-])(?:' + escapeRegExp(repoInfo.key) + '|' + escapeRegExp(short) + ')(?![A-Za-z0-9_.-])', 'gi')
+  out = out.replace(repoRe, ' ')
+  out = out.replace(/\/issues\/[0-9]+/gi, ' ')
+  return out
+}
+
+// Anything left after removing condition tokens, the exact space/repo mention,
+// and recognized directive words/connectors makes the instruction ambiguous.
+// Disjunctions (或/或者) and negations are deliberately not boilerplate.
+function isBoilerplateOnly(leftover) {
+  let text = leftover
+  const patterns = [
+    /https?:\/\/?/gi,
+    /规则\s*(?:[0-9]+|[一二三四五六七八九十]+|[A-Za-z](?![A-Za-z0-9_]))\s*[:：]?/g,
+    /(?<![A-Za-z0-9_])(?:rule|r)\s*[0-9]+(?![A-Za-z0-9_])/gi,
+    /指定范围全部接管|范围内全部接管|所有工单全部接管|全量接管|全部接管/g,
+    /按规则接管|规则接管|按规则匹配|规则匹配|按规则/g,
+    /仅发现通知|仅发现|只发现|发现通知/g,
+    /只接管不开工|只接管/g,
+    /启用|开启|打开|开放|关闭|停用|禁用|关掉/g,
+    /(?<![A-Za-z])(?:discover(?:\s+only)?|enable[ds]?|disable[ds]?|turn\s+on|turn\s+off|take\s*over|takeover|rules?|mode|space|repo(?:sitory)?|configure[ds]?|set|for|in|on|to|the|a|an|with|and|also|only|all|include[ds]?|including|exclude[ds]?|creator|author|labels?|issues?)(?![A-Za-z])/gi,
+    /创建者|标签|排除|不含|包含|只含|仅含|含|规则|接管|匹配|通知|监听|轮询|空间|仓库|模式|配置|设置|修改|改为|切换为|切换成|调整为|调整成|进行|执行|一下|以及|并且|还有|另外|同时|加上|并|且|和|与|及|把|将|对|给|向|请|帮|麻烦|的|了|吧|是|为|只|仅|所有|全部|这些|其中|每个|每条|一个|单个|该|此/g,
+  ]
+  for (const pattern of patterns) text = text.replace(pattern, ' ')
+  text = text.replace(/[\s，,。、；;：:！!？?（）()\[\]【】"“”'‘’<>《》\/\\|~—-]+/g, ' ')
+  return text.trim() === ''
+}
+
+// Rules are separated by explicit numbered markers (规则1/规则一/规则A/r1/rule 1)
+// or by ; / ； / newline. A single clause can never authorize two rule groups.
+function splitRuleClauses(text) {
+  const markerRe = /(?:规则\s*(?:[0-9]+|[一二三四五六七八九十]+|[A-Za-z](?![A-Za-z0-9_]))\s*[:：]?|(?<![A-Za-z0-9_])(?:rule|r)\s*[0-9]+(?![A-Za-z0-9_])\s*[:：]?)/gi
+  return text.replace(markerRe, '\u0000').split(/[\u0000;；\n]+/).map(part => part.trim()).filter(part => part.length > 0)
+}
+
+function parseClause(rawClause, space, repoInfo) {
+  const cleaned = stripScopeMentions(rawClause, space, repoInfo)
+  const { tokens, leftover } = parseConditionTokens(cleaned)
+  if (tokens.length === 0) return { empty: true, valid: isBoilerplateOnly(leftover), filter: null }
+  const filter = filterFromTokens(tokens)
+  if (!filter) return { empty: false, valid: false, filter: null }
+  if (!isBoilerplateOnly(leftover)) return { empty: false, valid: false, filter: null }
+  return { empty: false, valid: true, filter }
 }
 
 export function matchDiscoveryInstruction({ spaces = [] } = {}) {
@@ -39,14 +284,97 @@ export function matchDiscoveryInstruction({ spaces = [] } = {}) {
     if (enable === disable) return null
     const space = spaces.find(item => item?.id === spaceId)
     if (!space) return null
-    if (!(text.includes(space.id) || (typeof space.name === 'string' && space.name !== '' && text.includes(space.name)))) return null
+    if (!hasBoundedMention(text, space.id) && !hasBoundedMention(text, space.name)) return null
     let binding
     try { binding = resolveRepository(space, repoKey) } catch { return null }
     const key = repositoryKey(binding)
-    const remote = binding.remote?.owner && binding.remote?.repo ? `${binding.remote.owner}/${binding.remote.repo}` : null
-    const mentioned = [key, remote].filter(Boolean).some(token => text.toLowerCase().includes(token.toLowerCase()))
-    if (!mentioned) return null
+    const repoInfo = analyzeRepoMentions(text, key)
+    if (!repoInfo.ok || !repoInfo.mentioned) return null
     return { enabled: enable, spaceId, repoKey: key }
+  }
+}
+
+/**
+ * Authorization for #105 mode switches. Only the CURRENT real user message can
+ * configure a repo. Structured parser: every creator/include/exclude condition
+ * is matched as an exact token with its direction, creator and repo mentions
+ * require token boundaries, and multi-rule instructions need unambiguous
+ * grouping. Any unparsed leftover, missing/inverted/extra condition, or foreign
+ * space/repo host mention rejects the whole instruction without writes.
+ */
+export function matchDiscoveryModeInstruction({ spaces = [] } = {}) {
+  return ({ userText, spaceId, repoKey, mode, rules, scope } = {}) => {
+    const text = typeof userText === 'string' ? userText.trim() : ''
+    if (!text || !DISCOVERY_MODES.includes(mode)) return null
+    if (DISCUSSION_RE.test(text) || /(?:听说|他说|她说|他们说|据说|据报道|有人(?:说|提出)|转告|[\u4e00-\u9fa5A-Za-z]{1,8}说[:：]|\breportedly\b)/i.test(text)) return null
+    // Structured protocol markers (e.g. copied from a body/comment or prompt text) are never natural mode instructions.
+    if (/(?:\[hive\]|\bstartRequested\b|\bmode\s*[=：]|(?:^|[\s【\[])评论\s*[:：])/.test(text)) return null
+    if (mode === 'off') {
+      if (OFF_NEGATED_RE.test(text) || !OFF_WORDS.test(text)) return null
+      if (!/(?:接管|发现|规则|监听|轮询|discover)/i.test(text)) return null
+      if (rules !== undefined || scope !== undefined) return null
+    } else {
+      if (NEGATION_RE.test(text) || OFF_WORDS.test(text)) return null
+      if (!MODE_WORDS[mode].test(text)) return null
+      for (const other of ['discover-only', 'rules', 'all']) {
+        if (other !== mode && MODE_WORDS[other].test(text)) return null
+      }
+      if (mode === 'rules') {
+        if (scope !== undefined) return null
+      } else if (mode === 'all') {
+        if (rules !== undefined) return null
+      } else if (rules !== undefined || scope !== undefined) return null
+    }
+    const space = spaces.find(item => item?.id === spaceId)
+    if (!space) return null
+    if (!hasBoundedMention(text, space.id) && !hasBoundedMention(text, space.name)) return null
+    for (const other of spaces) {
+      if (!other || other.id === space.id) continue
+      if (hasBoundedMention(text, other.id) || hasBoundedMention(text, other.name)) return null
+    }
+    let binding
+    try { binding = resolveRepository(space, repoKey) } catch { return null }
+    const key = repositoryKey(binding)
+    const repoInfo = analyzeRepoMentions(text, key)
+    if (!repoInfo.ok || !repoInfo.mentioned) return null
+
+    if (mode === 'off' || mode === 'discover-only') {
+      const parsed = parseClause(text, space, repoInfo)
+      if (!parsed.empty || !parsed.valid) return null
+      return { mode, enabled: mode !== 'off', spaceId, repoKey: key }
+    }
+    if (mode === 'all') {
+      let normalized
+      try { normalized = normalizeDiscoveryFilter(scope ?? {}, '指定范围', { allowEmpty: true }) } catch { return null }
+      const parsed = parseClause(text, space, repoInfo)
+      if (parsed.empty) {
+        if (!parsed.valid) return null
+        if (!sameFilter({ creator: null, includeLabels: [], excludeLabels: [] }, normalized)) return null
+      } else {
+        if (!parsed.valid || !sameFilter(parsed.filter, normalized)) return null
+      }
+      return { mode, enabled: true, spaceId, repoKey: key }
+    }
+    let normalizedRules
+    try { normalizedRules = normalizeDiscoveryRules(rules) } catch { return null }
+    const parsedFilters = []
+    for (const clause of splitRuleClauses(text)) {
+      const parsed = parseClause(clause, space, repoInfo)
+      if (parsed.empty) {
+        if (!parsed.valid) return null
+        continue
+      }
+      if (!parsed.valid) return null
+      parsedFilters.push(parsed.filter)
+    }
+    if (parsedFilters.length !== normalizedRules.length) return null
+    const used = new Array(normalizedRules.length).fill(false)
+    for (const parsed of parsedFilters) {
+      const index = normalizedRules.findIndex((rule, i) => !used[i] && sameFilter(parsed, rule))
+      if (index < 0) return null
+      used[index] = true
+    }
+    return { mode, enabled: true, spaceId, repoKey: key }
   }
 }
 
@@ -87,7 +415,7 @@ function spaceIsActive(space) {
   return lifecycle === 'active'
 }
 
-export function createDiscoveryService({ stateDir, store, intakeStore, workspaceRegistry = null, adapter = null, now = () => Date.now(), nativeServices = () => ({}) } = {}) {
+export function createDiscoveryService({ stateDir, store, intakeStore, workspaceRegistry = null, adapter = null, now = () => Date.now(), nativeServices = () => ({}), startAuthorization: defaultStartAuthorization = null, executionStore: defaultExecutionStore = null, readEvents: defaultReadEvents = null } = {}) {
   if (typeof stateDir !== 'string' || stateDir === '') throw new Error('dsh-ghost-hive: discovery requires a state directory')
   if (!store || typeof store.listSpaces !== 'function' || typeof store.getSpace !== 'function') throw new Error('dsh-ghost-hive: discovery requires the hive store')
   if (!intakeStore || typeof intakeStore.listTakeovers !== 'function') throw new Error('dsh-ghost-hive: discovery requires the intake store')
@@ -127,19 +455,45 @@ export function createDiscoveryService({ stateDir, store, intakeStore, workspace
     return { binding, key: repositoryKey(binding) }
   }
 
-  async function configure({ spaceId, repoKey, enabled, agent } = {}) {
+  async function configure({ spaceId, repoKey, enabled, mode, rules, scope, agent } = {}) {
     if (state.disposed) throw new Error('DISCOVERY_DISPOSED')
-    if (typeof enabled !== 'boolean') throw new Error('DISCOVERY_INVALID_ENABLED：enabled 必须是布尔值。')
+    let nextMode = mode
+    if (nextMode === undefined) {
+      if (typeof enabled !== 'boolean') throw new Error('DISCOVERY_INVALID_ENABLED：enabled 必须是布尔值。')
+      nextMode = enabled ? 'discover-only' : 'off'
+    } else {
+      if (!DISCOVERY_MODES.includes(nextMode)) throw new Error('DISCOVERY_INVALID_MODE：mode 必须是 ' + DISCOVERY_MODES.join(' / ') + '。')
+      if (enabled !== undefined) {
+        if (typeof enabled !== 'boolean') throw new Error('DISCOVERY_INVALID_ENABLED：enabled 必须是布尔值。')
+        if (enabled !== (nextMode !== 'off')) throw new Error('DISCOVERY_INVALID_MODE_CONFIG：enabled 与 mode 不一致。')
+      }
+      enabled = nextMode !== 'off'
+    }
     const space = store.getSpace(spaceId)
     const sessionId = authorizedSession(spaceId, agent)
     const { binding, key } = resolveBound(space, repoKey)
     const existing = configOf(spaceId, key)
-    if (!enabled && existing === null) throw new Error('DISCOVERY_NOT_ENABLED：该仓库尚未启用仅发现通知。')
+    if (!enabled && existing === null) throw new Error('DISCOVERY_NOT_ENABLED：该仓库尚未配置监听或接管。')
+    const normalizedRules = nextMode === 'rules' ? normalizeDiscoveryRules(rules) : null
+    const normalizedScope = nextMode === 'all' ? normalizeDiscoveryFilter(scope ?? {}, '指定范围', { allowEmpty: true }) : null
+    if (nextMode !== 'rules' && rules !== undefined && rules !== null) throw new Error('DISCOVERY_INVALID_MODE_CONFIG：rules 仅用于 mode=rules。')
+    if (nextMode !== 'all' && scope !== undefined && scope !== null) throw new Error('DISCOVERY_INVALID_MODE_CONFIG：scope 仅用于 mode=all。')
     const at = nowIso(now)
-    const opensWindow = existing === null || (enabled === true && existing.enabled !== true)
-    const next = opensWindow
-      ? { enabled: true, enabledAt: at, windowId: randomUUID(), workspaceId: binding.workspaceId, updatedAt: at, configuredBy: sessionId }
-      : { ...existing, enabled, windowId: existing.windowId ?? randomUUID(), enabledAt: existing.enabledAt ?? at, workspaceId: binding.workspaceId, updatedAt: at, configuredBy: sessionId }
+    const opensWindow = existing === null || modeOf(existing) === 'off'
+    const next = {
+      ...(opensWindow ? {} : existing),
+      mode: nextMode,
+      enabled: nextMode !== 'off',
+      enabledAt: opensWindow ? at : (existing.enabledAt ?? at),
+      windowId: opensWindow ? randomUUID() : (existing.windowId ?? randomUUID()),
+      workspaceId: binding.workspaceId,
+      updatedAt: at,
+      configuredBy: sessionId,
+    }
+    if (normalizedRules) next.rules = normalizedRules
+    else delete next.rules
+    if (normalizedScope) next.scope = normalizedScope
+    else delete next.scope
     document.spaces[spaceId] ??= { repos: {} }
     document.spaces[spaceId].repos[key] = next
     document.spaces[spaceId].updatedAt = at
@@ -165,6 +519,7 @@ export function createDiscoveryService({ stateDir, store, intakeStore, workspace
     const entry = configOf(spaceId, repoKey)
     if (!entry?.enabled) return { ok: false, stale: true, reason: '发现开关已关闭' }
     if (!capturedEntry?.windowId || entry.windowId !== capturedEntry.windowId) return { ok: false, stale: true, reason: '发现启用窗口已更替' }
+    if (modeOf(entry) !== modeOf(capturedEntry)) return { ok: false, stale: true, reason: '仓库监听模式已更替' }
     const space = store.getSpace(spaceId)
     if (!space) return { ok: false, stale: true, reason: '空间已移除或解绑' }
     if (!spaceIsActive(space)) return { ok: false, stale: true, reason: '空间已暂停或归档' }
@@ -183,6 +538,7 @@ export function createDiscoveryService({ stateDir, store, intakeStore, workspace
     if (notice.workspaceId && binding.workspaceId !== notice.workspaceId) return { ok: false, status: 'cancelled-unbound', reason: '来源绑定工作区已变化' }
     const entry = configOf(notice.spaceId, notice.repoKey)
     if (!entry?.enabled) return { ok: false, status: 'cancelled-disabled', reason: '发现开关已关闭' }
+    if (modeOf(entry) !== 'discover-only') return { ok: false, status: 'cancelled-disabled', reason: '仓库已切换到非仅发现模式' }
     if (entry.workspaceId && binding.workspaceId !== entry.workspaceId) return { ok: false, status: 'cancelled-unbound', reason: '来源绑定已变化' }
     if (!entry.windowId || notice.windowId !== entry.windowId) return { ok: false, status: 'cancelled-window-changed', reason: '旧启用窗口的请求已失效' }
     if (!Number.isFinite(Date.parse(entry.enabledAt)) || !Number.isFinite(Date.parse(notice.createdAt)) || Date.parse(notice.createdAt) <= Date.parse(entry.enabledAt)) return { ok: false, status: 'cancelled-window-changed', reason: '该单不在当前启用窗口内' }
@@ -278,22 +634,23 @@ export function createDiscoveryService({ stateDir, store, intakeStore, workspace
   }
 
   async function tick() {
-    if (state.disposed) return { checked: 0, discovered: 0, delivered: 0, results: [] }
+    if (state.disposed) return { checked: 0, discovered: 0, delivered: 0, taken: 0, results: [] }
     if (state.activeTick !== null) return state.activeTick
     const epoch = state.epoch
     const stale = () => state.disposed || state.epoch !== epoch
     const promise = (async () => {
       let checked = 0
       let discovered = 0
+      let taken = 0
       const results = []
       await reconcileSending(epoch)
-      if (stale()) return { checked, discovered, delivered: 0, results }
+      if (stale()) return { checked, discovered, delivered: 0, taken, results }
       for (const [spaceId, spaceConfig] of Object.entries(document.spaces)) {
-        if (stale()) return { checked, discovered, delivered: 0, results }
+        if (stale()) return { checked, discovered, delivered: 0, taken, results }
         const spaceAtStart = store.getSpace(spaceId)
         if (!spaceAtStart || !spaceIsActive(spaceAtStart)) continue
         for (const [repoKey, capturedEntry] of Object.entries(spaceConfig.repos ?? {})) {
-          if (stale()) return { checked, discovered, delivered: 0, results }
+          if (stale()) return { checked, discovered, delivered: 0, taken, results }
           if (capturedEntry?.enabled !== true) continue
           const before = scanEligibility(spaceId, repoKey, capturedEntry, epoch)
           if (!before.ok) {
@@ -313,9 +670,9 @@ export function createDiscoveryService({ stateDir, store, intakeStore, workspace
           }
           let issues
           try {
-            issues = await adapter.listIssues(repoKey, { spaceId, enabledAt: before.entry.enabledAt })
+            issues = await adapter.listIssues(repoKey, { spaceId, enabledAt: before.entry.enabledAt, mode: modeOf(before.entry) })
           } catch (error) {
-            if (stale()) return { checked, discovered, delivered: 0, results }
+            if (stale()) return { checked, discovered, delivered: 0, taken, results }
             const afterError = scanEligibility(spaceId, repoKey, capturedEntry, epoch)
             if (!afterError.ok) { results.push({ spaceId, repoKey, ok: false, stale: true, error: afterError.reason }); continue }
             const message = String(error?.message ?? error).slice(0, 500)
@@ -325,36 +682,113 @@ export function createDiscoveryService({ stateDir, store, intakeStore, workspace
             results.push({ spaceId, repoKey, ok: false, error: message })
             continue
           }
-          if (stale()) return { checked, discovered, delivered: 0, results }
+          if (stale()) return { checked, discovered, delivered: 0, taken, results }
           const after = scanEligibility(spaceId, repoKey, capturedEntry, epoch)
           if (!after.ok) { results.push({ spaceId, repoKey, ok: false, stale: true, error: after.reason }); continue }
           if (!Array.isArray(issues)) issues = []
-          const enabledAtMs = Date.parse(after.entry.enabledAt)
-          const knownIntakes = intakes()
+          const activeMode = modeOf(after.entry)
           let added = 0
-          for (const issue of issues) {
-            const number = Number(issue?.number)
-            if (!Number.isSafeInteger(number) || number <= 0) continue
-            const createdAtMs = Date.parse(issue?.createdAt)
-            if (!Number.isFinite(enabledAtMs) || !Number.isFinite(createdAtMs) || createdAtMs <= enabledAtMs) continue
-            if (issue.state && String(issue.state).toLowerCase() !== 'open') continue
-            if (knownIntakes.some(intake => intake?.repoKey === repoKey && Number(intake?.number) === number)) continue
-            const id = discoveryId(spaceId, repoKey, number)
-            if (document.notices.some(notice => notice.id === id)) continue
-            document.notices.push({ id, spaceId, spaceName: after.space.name ?? null, repoKey, number, title: String(issue.title ?? ''), url: typeof issue.url === 'string' ? issue.url : null, createdAt: new Date(createdAtMs).toISOString(), discoveredAt: nowIso(now), status: 'pending', sessionId: after.entry.configuredBy, attempts: 0, lastError: null, windowId: after.entry.windowId, workspaceId: after.binding.workspaceId })
-            added += 1
-            discovered += 1
+          if (activeMode === 'discover-only') {
+            const enabledAtMs = Date.parse(after.entry.enabledAt)
+            const knownIntakes = intakes()
+            for (const issue of issues) {
+              const number = Number(issue?.number)
+              if (!Number.isSafeInteger(number) || number <= 0) continue
+              const createdAtMs = Date.parse(issue?.createdAt)
+              if (!Number.isFinite(enabledAtMs) || !Number.isFinite(createdAtMs) || createdAtMs <= enabledAtMs) continue
+              if (issue.state && String(issue.state).toLowerCase() !== 'open') continue
+              if (knownIntakes.some(intake => intake?.repoKey === repoKey && Number(intake?.number) === number)) continue
+              const id = discoveryId(spaceId, repoKey, number)
+              if (document.notices.some(notice => notice.id === id)) continue
+              document.notices.push({ id, spaceId, spaceName: after.space.name ?? null, repoKey, number, title: String(issue.title ?? ''), url: typeof issue.url === 'string' ? issue.url : null, createdAt: new Date(createdAtMs).toISOString(), discoveredAt: nowIso(now), status: 'pending', sessionId: after.entry.configuredBy, attempts: 0, lastError: null, windowId: after.entry.windowId, workspaceId: after.binding.workspaceId })
+              added += 1
+              discovered += 1
+            }
+            after.entry.lastScannedAt = nowIso(now)
+            after.entry.lastOutcome = added > 0 ? 'new' : 'no-change'
+            after.entry.lastError = null
+            results.push({ spaceId, repoKey, ok: true, listed: issues.length, added })
+          } else {
+            // Rules / specified-scope-all takeover (#105): takeover is its own
+            // domain ledger entry with zero start intent. It never synthesizes a
+            // user turn and never calls dispatch; START is re-checked elsewhere
+            // from a real native user authorization.
+            if (typeof intakeStore.takeOver !== 'function') {
+              after.entry.lastError = 'DISCOVERY_INTAKE_UNAVAILABLE：接管台账不支持写入。'
+              after.entry.lastOutcome = 'error'
+              persist()
+              results.push({ spaceId, repoKey, ok: false, error: after.entry.lastError })
+              continue
+            }
+            const shortKey = repoKey.replace(/^github\.com\//, '')
+            const keyParts = shortKey.split('/')
+            const owner = after.binding.remote?.owner ?? keyParts[0]
+            const repo = after.binding.remote?.repo ?? keyParts[1]
+            let takenHere = 0
+            let closedSkipped = 0
+            let unmatchedSkipped = 0
+            let failed = 0
+            for (const raw of issues) {
+              const liveCheck = scanEligibility(spaceId, repoKey, capturedEntry, epoch)
+              if (!liveCheck.ok) { results.push({ spaceId, repoKey, ok: false, stale: true, error: liveCheck.reason }); break }
+              const number = Number(raw?.number)
+              if (!Number.isSafeInteger(number) || number <= 0) continue
+              if (raw?.repoKey && String(raw.repoKey).replace(/^github\.com\//, '') !== shortKey) continue
+              if (raw?.state && String(raw.state).toLowerCase() !== 'open') { closedSkipped += 1; continue }
+              // Idempotence is checked against the LIVE intake ledger on every
+              // item so duplicate hits, concurrent scans and later label changes
+              // can never create a second ownership record.
+              if (intakes().some(intake => intake?.repoKey === repoKey && Number(intake?.number) === number)) continue
+              const match = matchDiscoveryRule(after.entry, raw)
+              if (!match) { unmatchedSkipped += 1; continue }
+              const body = typeof raw.body === 'string' ? raw.body : ''
+              const labels = Array.isArray(raw.labels)
+                ? raw.labels.map(item => typeof item === 'string' ? item : item?.name).filter(name => typeof name === 'string' && name.trim() !== '').map(name => name.trim())
+                : []
+              const url = typeof raw.url === 'string' && raw.url !== '' ? raw.url : `https://github.com/${shortKey}/issues/${number}`
+              const ref = { host: 'github.com', owner, repo, number, repoKey, key: `${repoKey}#${number}`, url }
+              const issue = {
+                number,
+                title: String(raw.title ?? ''),
+                body,
+                bodyExcerpt: body.length > 4000 ? body.slice(0, 3999) + '…' : body,
+                bodyTruncated: body.length > 4000,
+                state: 'OPEN',
+                stateReason: null,
+                labels,
+                url,
+                author: typeof raw.author === 'string' ? raw.author : (raw.author?.login ?? null),
+                updatedAt: typeof raw.updatedAt === 'string' && raw.updatedAt !== '' ? raw.updatedAt : (typeof raw.createdAt === 'string' && raw.createdAt !== '' ? raw.createdAt : nowIso(now)),
+                closedAt: null,
+              }
+              try {
+                const result = intakeStore.takeOver({
+                  space: after.space, ref, issue,
+                  sessionId: after.entry.configuredBy, model: null,
+                  startRequested: false, startSource: null, claimMainSession: false,
+                  origin: { kind: 'discovery', mode: activeMode, ruleId: match.ruleId ?? null, matchedBy: match.matchedBy },
+                })
+                if (result?.created) {
+                  added += 1
+                  taken += 1
+                  takenHere += 1
+                }
+              } catch (error) {
+                failed += 1
+                after.entry.lastError = String(error?.message ?? error).slice(0, 500)
+              }
+            }
+            after.entry.lastScannedAt = nowIso(now)
+            after.entry.lastOutcome = failed > 0 ? 'error' : (takenHere > 0 ? 'taken' : 'no-change')
+            if (failed === 0) after.entry.lastError = null
+            results.push({ spaceId, repoKey, ok: failed === 0, listed: issues.length, added, taken: takenHere, skipped: { closed: closedSkipped, unmatched: unmatchedSkipped }, ...(failed > 0 ? { error: after.entry.lastError } : {}) })
           }
-          after.entry.lastScannedAt = nowIso(now)
-          after.entry.lastOutcome = added > 0 ? 'new' : 'no-change'
-          after.entry.lastError = null
-          results.push({ spaceId, repoKey, ok: true, listed: issues.length, added })
         }
       }
-      if (stale()) return { checked, discovered, delivered: 0, results }
+      if (stale()) return { checked, discovered, delivered: 0, taken, results }
       persist()
       const delivered = await deliverPending(epoch)
-      return { checked, discovered, delivered, results }
+      return { checked, discovered, delivered, taken, results }
     })()
     state.activeTick = promise
     try { return await promise } finally { if (state.activeTick === promise) state.activeTick = null }
@@ -386,7 +820,54 @@ export function createDiscoveryService({ stateDir, store, intakeStore, workspace
   function inboxSnapshot({ allowedSpaceIds = [] } = {}) {
     return statusForViewer({ allowedSpaceIds })
   }
-  return { configure, tick, status, statusForViewer, inboxSnapshot, clearAll, dispose }
+  /**
+   * Separate START gate for a taken-over issue (#105). Rule/scope takeover only
+   * creates an intake with startIntent.requested=false; START then requires the
+   * real startAuthorization service (native user turn + policy). When START has
+   * run, the execution receipt is verified against the native session log via
+   * deliveryId/rpcId — never inferred from ledger text alone.
+   */
+  async function startStatus({ spaceId, repoKey, number, startAuthorization = defaultStartAuthorization, executionStore = defaultExecutionStore, readEvents = defaultReadEvents } = {}) {
+    const key = Number(number)
+    const canonicalRepo = typeof repoKey === 'string' && repoKey.startsWith('github.com/') ? repoKey : ('github.com/' + repoKey)
+    const record = (intakes() ?? []).find(item => (spaceId == null || item?.spaceId === spaceId) && item?.repoKey === canonicalRepo && Number(item?.number) === key)
+    if (!record) throw new Error('DISCOVERY_NOT_TAKEN_OVER：该工单尚未被接管。')
+    repoKey = canonicalRepo
+    const issueKey = `${repoKey}#${key}`
+    const verifyReceipt = async () => {
+      if (!executionStore) return { status: 'unchecked', verified: false, reason: 'execution-store-unavailable' }
+      const execution = typeof executionStore.getByIssue === 'function'
+        ? executionStore.getByIssue(repoKey, key)
+        : (typeof executionStore.list === 'function' ? executionStore.list().find(item => item?.issueKey === issueKey || (item?.repoKey === repoKey && Number(item?.number) === key)) : null)
+      if (!execution) return { status: 'not-started', verified: false, reason: 'no-execution-record' }
+      const deliveries = Array.isArray(execution.deliveries) ? execution.deliveries : []
+      const delivery = [...deliveries].reverse().find(item => item?.id && (item.status === 'accepted' || item.status === 'observed' || item.status === 'unknown'))
+      if (!delivery) return { status: 'unverified', verified: false, reason: 'no-accepted-delivery', executionId: execution.id ?? null, executionStatus: execution.status ?? null }
+      const deliverySessionId = delivery.sessionId ?? execution.sessionId
+      if (typeof readEvents !== 'function' || !deliverySessionId) return { status: 'unverified', verified: false, reason: 'native-log-unavailable', deliveryId: delivery.id, executionId: execution.id ?? null }
+      let events
+      try { events = await readEvents(deliverySessionId) } catch { return { status: 'unverified', verified: false, reason: 'native-log-unreadable', deliveryId: delivery.id, executionId: execution.id ?? null } }
+      if (!Array.isArray(events)) return { status: 'unverified', verified: false, reason: 'native-log-unreadable', deliveryId: delivery.id, executionId: execution.id ?? null }
+      const summary = summarizeDelivery(events, delivery.id)
+      if (!summary) return { status: 'unverified', verified: false, reason: 'native-delivery-not-found', deliveryId: delivery.id, executionId: execution.id ?? null, sessionId: deliverySessionId }
+      return { status: 'observed', verified: true, deliveryId: delivery.id, executionId: execution.id ?? null, sessionId: deliverySessionId, userSeq: summary.userSeq, turn: summary.turn, endKind: summary.endKind, endedAt: summary.endedAt, provider: summary.provider, model: summary.model }
+    }
+    if (!startAuthorization || typeof startAuthorization.evaluate !== 'function') {
+      return { issueKey, startAuthorized: false, effect: 'deny', reason: 'start-authorization-unavailable', startIntentRequested: record.startIntent?.requested === true, receipt: await verifyReceipt() }
+    }
+    const decision = await startAuthorization.evaluate(record, { readOnly: true })
+    return {
+      issueKey,
+      startAuthorized: decision.effect === 'allow',
+      effect: decision.effect,
+      reason: decision.reason,
+      policyRevision: decision.policyRevision ?? null,
+      startIntentRequested: record.startIntent?.requested === true,
+      sourceEvidence: decision.evidence?.source ?? null,
+      receipt: await verifyReceipt(),
+    }
+  }
+  return { configure, tick, status, statusForViewer, inboxSnapshot, startStatus, clearAll, dispose }
 }
 
 export { createGhDiscoveryAdapter } from './gh.js'

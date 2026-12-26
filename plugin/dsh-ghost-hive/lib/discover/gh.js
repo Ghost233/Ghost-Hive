@@ -23,27 +23,37 @@ function normalizeIssue(raw) {
   const number = Number(raw?.number)
   if (!Number.isSafeInteger(number) || number <= 0) return null
   const url = typeof (raw.url ?? raw.html_url) === 'string' ? (raw.url ?? raw.html_url) : null
+  const labels = Array.isArray(raw.labels)
+    ? raw.labels.map(item => typeof item === 'string' ? item : item?.name).filter(name => typeof name === 'string' && name.trim() !== '').map(name => name.trim())
+    : []
   return {
     number,
     title: typeof raw.title === 'string' ? raw.title : '',
+    body: typeof raw.body === 'string' ? raw.body : '',
     url,
     createdAt: typeof (raw.createdAt ?? raw.created_at) === 'string' ? (raw.createdAt ?? raw.created_at) : null,
     updatedAt: typeof (raw.updatedAt ?? raw.updated_at) === 'string' ? (raw.updatedAt ?? raw.updated_at) : null,
     state: typeof raw.state === 'string' ? raw.state.toLowerCase() : 'open',
     author: typeof raw.author === 'string' ? raw.author : (raw.author?.login ?? raw.user?.login ?? null),
+    labels,
   }
 }
 
 export function createGhDiscoveryAdapter({ exec, enabled = () => true } = {}) {
   if (typeof exec !== 'function') throw new Error('GitHub discovery adapter requires an exec function')
   return {
-    async listIssues(repoKey, { enabledAt } = {}) {
+    async listIssues(repoKey, { enabledAt, mode = 'discover-only' } = {}) {
       if (!enabled()) throw new DiscoveryAdapterError('DISCOVERY_DISABLED', 'GitHub 发现来源当前未启用（disabled）。')
       if (typeof enabledAt !== 'string' || !Number.isFinite(Date.parse(enabledAt))) {
         throw new DiscoveryAdapterError('DISCOVERY_WINDOW_REQUIRED', 'GitHub 发现轮询需要有效的启用窗口 enabledAt/since。')
       }
       const { owner, repo } = githubPath(repoKey)
-      const endpoint = `repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues?state=all&sort=created&direction=asc&per_page=100&since=${encodeURIComponent(enabledAt)}`
+      // Discover-only (#103) only looks at issues created after the watch opened.
+      // Rule / scoped-all takeover (#105) must also see pre-existing open issues
+      // (e.g. one that later receives an include label), so it reads the full
+      // open+closed listing and filters by state, author and labels locally.
+      const includeExisting = mode === 'rules' || mode === 'all'
+      const endpoint = `repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues?state=all&sort=created&direction=asc&per_page=100${includeExisting ? '' : '&since=' + encodeURIComponent(enabledAt)}`
       let result
       try {
         result = await exec('gh', ['api', '--method', 'GET', '--paginate', '--slurp', endpoint], { timeout: 60_000, maxBuffer: 32 * 1024 * 1024, windowsHide: true })

@@ -346,6 +346,19 @@ test('#107 persistence: a policy prohibition survives relaxation and restart wit
   assert.equal(h.controller.calls.prompted.length, 1)
 })
 
+test('discovery status reads source without starting an authorization model or storing a refusal', async t => {
+  const h = createStartHost(t, { mode: 'model', model: async () => ({ decision: 'deny' }) })
+  const issue = h.addIssue(31, { text: startText(31) })
+  const { createDiscoveryService } = await import('../../plugin/dsh-ghost-hive/lib/discover/index.js')
+  const discovery = createDiscoveryService({ stateDir: h.stateDir, intakeStore: h.intakeStore, startAuthorization: h.authorization,
+    store: { listSpaces: () => [h.space], getSpace: () => h.space } })
+  t.after(() => discovery.dispose())
+  const status = await discovery.startStatus({ spaceId: h.space.id, repoKey: REPO, number: 31 })
+  assert.equal(h.modelCalls(), 0)
+  assert.equal(status.effect, 'pending')
+  assert.equal(h.policyStore.readDenial(issue.key) ?? null, null)
+})
+
 test('#107 persistence: a model refusal survives relaxation and restart with no extra model call, and only a fresh explicit start turn is evaluated again', async (t) => {
   const h = createStartHost(t, {
     mode: 'model',
