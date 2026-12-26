@@ -15,6 +15,8 @@ const suites = [
   'tests/start/overrides.test.mjs',
   'tests/start/overrides-host.test.mjs',
   'tests/start/recheck-host.test.mjs',
+  'tests/start/in-flight-stop.test.mjs',
+  'tests/start/paused-notification.test.mjs',
 ]
 const result = spawnSync(process.execPath, ['--test', ...suites], { cwd: root, stdio: 'inherit' })
 if (result.error) { console.error(result.error.message); process.exit(1) }

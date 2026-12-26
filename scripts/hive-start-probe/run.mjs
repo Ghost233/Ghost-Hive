@@ -24,6 +24,7 @@ const PROFILE = 'hive-start-probe'
 const REPO_KEY = 'github.com/acme/repo'
 const KEY12 = REPO_KEY + '#12'
 const KEY13 = REPO_KEY + '#13'
+const KEY14 = REPO_KEY + '#14'
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 
 function getFreePort() {
@@ -90,6 +91,7 @@ async function main() {
   const controlPath = path.join(temp, 'probe-control.json')
   const overlayPath = path.join(temp, 'probe.overlay.yml')
   const holdFile = path.join(temp, 'hold-user-start.flag')
+  const dispatchHoldFile = path.join(temp, 'hold-execution-dispatch.flag')
   const mockReady = path.join(temp, 'mock-ready.json')
   const mockLog = path.join(rawDir, 'mock-requests.jsonl')
   for (const dir of [dshHome, userHome, documents, stateDir, rawDir, workspaceRoot]) fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
@@ -129,7 +131,7 @@ async function main() {
     fs.symlinkSync(PLUGIN_DIR, path.join(profileDir, 'node_modules/@local/dsh-ghost-hive'), 'dir')
     fs.symlinkSync(PROBE_DIR, path.join(profileDir, 'node_modules/@local/hive-start-probe'), 'dir')
 
-    mock = spawn(NODE, [path.join(PROBE_DIR, 'mock-llm.mjs'), '--port', '0', '--ready-file', mockReady, '--log', mockLog, '--hold-file', holdFile], { cwd: temp, env: { PATH: hostEnv.PATH, HOME: userHome, TMPDIR: '/tmp', HIVE_START_MOCK_KEY: mockKey }, stdio: ['ignore', 'pipe', 'pipe'] })
+    mock = spawn(NODE, [path.join(PROBE_DIR, 'mock-llm.mjs'), '--port', '0', '--ready-file', mockReady, '--log', mockLog, '--hold-file', holdFile, '--hold-dispatch-file', dispatchHoldFile], { cwd: temp, env: { PATH: hostEnv.PATH, HOME: userHome, TMPDIR: '/tmp', HIVE_START_MOCK_KEY: mockKey }, stdio: ['ignore', 'pipe', 'pipe'] })
     const mockProcessLog = path.join(rawDir, 'mock-process.log')
     mock.stdout.on('data', chunk => fs.appendFileSync(mockProcessLog, chunk))
     mock.stderr.on('data', chunk => fs.appendFileSync(mockProcessLog, chunk))
@@ -262,6 +264,87 @@ async function main() {
     evidence.policyHistory = (after13.policy?.history ?? []).map(entry => ({ issueKey: entry.issueKey, reason: entry.decision?.reason, mode: entry.decision?.mode, at: entry.at }))
     evidence.executions = after13.executions.map(record => ({ number: record.number, sessionId: record.sessionId, worktreePath: record.worktreePath, deliveries: record.deliveries, seats: record.seats }))
     evidence.loopbackRequests = mockEntries().map(entry => ({ event: entry.event, issueNumber: entry.issueNumber, isStartRequest: entry.isStartRequest, holdStart: entry.holdStart }))
+
+    // --- #108: tighten authorization while a real native execution turn is in flight. ---
+    // The loopback model keeps the real execution round open; the real command
+    // tightens full -> manual. Production must record draining (not stopped) while
+    // the turn is open, then verify the native turn/end receipt before reporting
+    // a safe-point stop. Work already committed in the worktree is never rolled back.
+    fs.writeFileSync(dispatchHoldFile, 'hold execution\n')
+    fs.writeFileSync(holdFile, 'hold\n')
+    const user14 = await call('POST', '/start-user-turn', { workspacePath: checkout, sessionId: user12.sessionId, text: '接管 acme/repo#14 并开工。' })
+    await waitUntil('issue 14 real user turn open', async () => {
+      const events = (await call('GET', '/events?sessionId=' + encodeURIComponent(user14.sessionId))).events
+      const userIndex = events.findLastIndex(event => event.type === 'user/message' && event.data?.role === 'user')
+      const ended = userIndex >= 0 && events.slice(userIndex + 1).some(event => event.type === 'turn/end')
+      return userIndex >= 0 && !ended ? events : null
+    }, 20_000, 100)
+    const intake14 = await call('POST', '/seed-intake', { spaceId: s0.space.id, sessionId: user14.sessionId, number: 14 })
+    fs.rmSync(holdFile, { force: true })
+    const running14 = await waitUntil('issue 14 real execution turn held in flight', async () => {
+      const current = await status()
+      const execution = current.executions.find(record => record.number === 14)
+      const held = execution?.seats?.at(-1)?.status === 'held'
+      const delivered = execution?.deliveries?.some(delivery => delivery.status === 'accepted' || delivery.status === 'observed')
+      if (!execution?.sessionId || !held || !delivered || dispatchCount(14) < 1) return null
+      const events = (await call('GET', '/events?sessionId=' + encodeURIComponent(execution.sessionId))).events
+      const openTurn = events.some(event => event.type === 'turn/start') && !events.some(event => event.type === 'turn/end')
+      return openTurn ? { current, execution, events } : null
+    }, 45_000, 150)
+    const worktree14 = running14.execution.worktreePath
+    const artifact14 = path.join(worktree14, 'in-flight-artifact.txt')
+    fs.writeFileSync(artifact14, 'committed while authorized round was in flight\n')
+    const gitEnv = { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_AUTHOR_NAME: 'Hive Probe', GIT_AUTHOR_EMAIL: 'hive@example.test', GIT_COMMITTER_NAME: 'Hive Probe', GIT_COMMITTER_EMAIL: 'hive@example.test' }
+    await execFileAsync('git', ['-C', worktree14, 'add', 'in-flight-artifact.txt'], { env: gitEnv })
+    await execFileAsync('git', ['-C', worktree14, 'commit', '-m', 'in-flight work before tightening'], { env: gitEnv })
+    const headBefore = (await git(worktree14, ['rev-parse', 'HEAD'])).stdout.trim()
+    const branchBefore = (await git(worktree14, ['rev-parse', '--abbrev-ref', 'HEAD'])).stdout.trim()
+    check('H13', 'Real isolated Host holds an authorized execution round in flight with a committed worktree artifact and one dispatch', Boolean(running14.execution.sessionId) && running14.execution.deliveries.length === 1 && dispatchCount(14) === 1 && running14.events.some(event => event.type === 'turn/start') && !running14.events.some(event => event.type === 'turn/end') && running14.execution.seats.at(-1).status === 'held' && branchBefore !== 'HEAD', { sessionId: running14.execution.sessionId, branch: branchBefore, head: headBefore, dispatches: dispatchCount(14), intakeSource: intake14.source, modelRequests: mockEntries().filter(entry => entry.issueNumber === 14) })
+
+    const tighten14 = await call('POST', '/run-command', { workspacePath: checkout, line: '/hive-start-auth set global manual' })
+    check('H14', 'Real native slash command tightens persisted authorization from full to manual', tighten14.found === true && tighten14.kind === 'success' && /manual/.test(tighten14.text ?? ''), { kind: tighten14.kind, text: tighten14.text })
+    const draining14 = await waitUntil('issue 14 draining stop intent recorded', async () => {
+      const current = await status()
+      const execution = current.executions.find(record => record.number === 14)
+      const stop = execution?.authorizationStop
+      return stop?.active === true && stop.phase === 'draining' ? current : null
+    }, 20_000, 100)
+    await sleep(400)
+    const during14 = await status()
+    const exp14During = during14.executions.find(record => record.number === 14)
+    const nativeDuring = (await call('GET', '/events?sessionId=' + encodeURIComponent(exp14During.sessionId))).events
+    const stillOpen = nativeDuring.some(event => event.type === 'turn/start') && !nativeDuring.some(event => event.type === 'turn/end')
+    const artifactDuring = fs.existsSync(artifact14) ? fs.readFileSync(artifact14, 'utf8') : null
+    const headDuring = (await git(worktree14, ['rev-parse', 'HEAD'])).stdout.trim()
+    check('H15', 'While the real native turn is still open, tightening reports draining (not stopped), keeps the seat held, preserves the committed artifact and starts no further dispatch', exp14During.authorizationStop?.active === true && exp14During.authorizationStop.phase === 'draining' && exp14During.authorizationStop.stopped === false && exp14During.authorizationStop.stoppedAt === null && exp14During.autoResendBlocked === true && exp14During.seats.at(-1)?.status === 'held' && stillOpen && artifactDuring === 'committed while authorized round was in flight\n' && headDuring === headBefore && dispatchCount(14) === 1, { stop: exp14During.authorizationStop, seat: exp14During.seats.at(-1), nativeTurnOpen: stillOpen, head: headDuring, artifactPreserved: artifactDuring !== null, dispatches: dispatchCount(14) })
+
+    fs.rmSync(dispatchHoldFile, { force: true })
+    const stopped14 = await waitUntil('issue 14 verified safe-point stop after real turn/end', async () => {
+      const current = await status()
+      const execution = current.executions.find(record => record.number === 14)
+      return execution?.authorizationStop?.stopped === true && execution.authorizationStop.phase === 'stopped-safe-point' ? current : null
+    }, 30_000, 150)
+    const exp14Stopped = stopped14.executions.find(record => record.number === 14)
+    const nativeAfter = (await call('GET', '/events?sessionId=' + encodeURIComponent(exp14Stopped.sessionId))).events
+    const nativeEnd = nativeAfter.findLast(event => event.type === 'turn/end') ?? null
+    const artifactAfter = fs.existsSync(artifact14) ? fs.readFileSync(artifact14, 'utf8') : null
+    const headAfter = (await git(worktree14, ['rev-parse', 'HEAD'])).stdout.trim()
+    const branchAfter = (await git(worktree14, ['rev-parse', '--abbrev-ref', 'HEAD'])).stdout.trim()
+    const receipt14 = exp14Stopped.authorizationStop?.nativeReceipt ?? null
+    const delivery14 = exp14Stopped.deliveries[0] ?? null
+    check('H16', 'At the next safe point the verified stop cites the real native turn/end receipt; seat released, committed artifact and HEAD unchanged, no rollback or duplicate dispatch', exp14Stopped.authorizationStop?.stopped === true && exp14Stopped.authorizationStop.phase === 'stopped-safe-point' && exp14Stopped.authorizationStop.stoppedAt !== null && nativeEnd !== null && receipt14?.lastEnd?.seq === nativeEnd.seq && receipt14?.lastEnd?.kind === nativeEnd.data?.reason?.kind && delivery14?.endSeq === nativeEnd.seq && delivery14?.status !== 'rejected' && exp14Stopped.seats.at(-1)?.status === 'released' && artifactAfter === 'committed while authorized round was in flight\n' && headAfter === headBefore && branchAfter === branchBefore && dispatchCount(14) === 1 && exp14Stopped.deliveries.length === 1, { stop: exp14Stopped.authorizationStop, nativeEnd, delivery: delivery14, seat: exp14Stopped.seats.at(-1), headBefore, headAfter, branchBefore, branchAfter, artifactPreserved: artifactAfter !== null, dispatches: dispatchCount(14) })
+
+    const relax14 = await call('POST', '/run-command', { workspacePath: checkout, line: '/hive-start-auth set global full' })
+    await sleep(1800)
+    const afterRelax14 = await status()
+    const exp14Relaxed = afterRelax14.executions.find(record => record.number === 14)
+    const headRelaxed = (await git(worktree14, ['rev-parse', 'HEAD'])).stdout.trim()
+    check('H17', 'Relaxing authorization after a verified stop neither resumes the stopped task nor rolls back its work', relax14.found === true && relax14.kind === 'success' && exp14Relaxed.authorizationStop?.active === true && exp14Relaxed.authorizationStop.stopped === true && exp14Relaxed.authorizationStop.phase === 'stopped-safe-point' && exp14Relaxed.autoResendBlocked === true && dispatchCount(14) === 1 && exp14Relaxed.deliveries.length === 1 && exp14Relaxed.seats.at(-1)?.status === 'released' && headRelaxed === headBefore && fs.existsSync(artifact14), { command: relax14.kind, stop: exp14Relaxed.authorizationStop, dispatches: dispatchCount(14), deliveries: exp14Relaxed.deliveries.length, head: headRelaxed, mode: afterRelax14.policy?.policy?.global?.mode })
+
+    evidence.mockDispatch = { 12: dispatchCount(12), 13: dispatchCount(13), 14: dispatchCount(14) }
+    evidence.policyHistory = (afterRelax14.policy?.history ?? []).map(entry => ({ issueKey: entry.issueKey, reason: entry.decision?.reason, mode: entry.decision?.mode, at: entry.at }))
+    evidence.executions = afterRelax14.executions.map(record => ({ number: record.number, sessionId: record.sessionId, worktreePath: record.worktreePath, deliveries: record.deliveries, seats: record.seats, authorizationStop: record.authorizationStop ?? null }))
+    evidence.loopbackRequests = mockEntries().map(entry => ({ event: entry.event, issueNumber: entry.issueNumber, isStartRequest: entry.isStartRequest, holdStart: entry.holdStart, holdDispatch: entry.holdDispatch }))
     exitCode = 0
   } catch (error) {
     evidence.error = String(error?.stack ?? error?.message ?? error)

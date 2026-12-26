@@ -10,6 +10,7 @@ const port = Number(arg('--port') ?? 0)
 const readyFile = arg('--ready-file')
 const logFile = arg('--log')
 const holdFile = arg('--hold-file')
+const dispatchHoldFile = arg('--hold-dispatch-file')
 const apiKey = process.env.HIVE_START_MOCK_KEY ?? 'hive-start-mock-key'
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 const log = entry => { if (logFile) fs.appendFileSync(logFile, JSON.stringify({ at: new Date().toISOString(), ...entry }) + '\n') }
@@ -38,11 +39,19 @@ const server = http.createServer((req, res) => {
     const issueNumber = dispatch ? Number(dispatch[1]) : null
     const isStartRequest = /接管[^\n]*#[0-9]+[^\n]*开工/.test(userText)
     const holdStart = isStartRequest && Boolean(holdFile) && fs.existsSync(holdFile)
-    log({ event: 'request', issueNumber, isStartRequest, holdStart, userText: userText.slice(0, 220), model: body.model ?? null })
+    const holdDispatch = dispatch !== null && Boolean(dispatchHoldFile) && fs.existsSync(dispatchHoldFile)
+    log({ event: 'request', issueNumber, isStartRequest, holdStart, holdDispatch, userText: userText.slice(0, 220), model: body.model ?? null })
     if (holdStart) {
       const deadline = Date.now() + 30000
       while (holdFile && fs.existsSync(holdFile) && Date.now() < deadline) await sleep(50)
       log({ event: 'released', issueNumber, isStartRequest })
+    }
+    if (holdDispatch) {
+      // Hold the real execution round open until the probe releases it; this is
+      // the native in-flight turn that cannot be interrupted mid-call.
+      const deadline = Date.now() + 60000
+      while (dispatchHoldFile && fs.existsSync(dispatchHoldFile) && Date.now() < deadline) await sleep(50)
+      log({ event: 'dispatch-released', issueNumber })
     }
     const created = Math.floor(Date.now() / 1000)
     const base = { id: `chatcmpl-hive-start-${created}`, object: 'chat.completion.chunk', created, model: body.model ?? 'mock-start' }

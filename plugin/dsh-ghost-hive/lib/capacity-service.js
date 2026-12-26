@@ -22,6 +22,7 @@ import { beginOfflineWork, reconcileReconnect, reconcileOutcome, readWorktreeFac
 import { allSpaceRepos, repositoryKey } from './multi-repo.js'
 import { confirmationHoldOfRecord } from './coordinate.js'
 import { verifyStartAuthorization, reissueBatchStartAuthorization } from './batch-authorization.js'
+import { createInFlightAuthorizationStop, authorizationStopBlocks } from './start/in-flight-stop.js'
 
 /**
  * T44b pre-prompt capacity gate (reuses the accepted #22/T26 beforePrompt
@@ -216,6 +217,11 @@ export function createCapacityService(ctx, deps, config = {}) {
       return { checked: [], replans: [], errors: [{ message: error?.message ?? String(error) }] }
     }
   }
+  // #108 in-flight safe stop: reuses the same authorization evaluation when the
+  // user tightens policy, without rewriting the pending ready queue.
+  const stopController = startAuthorization
+    ? createInFlightAuthorizationStop({ executionStore, intakeStore, authorization: startAuthorization, nativeServices, signal: () => AbortSignal.timeout(8_000) })
+    : null
 
   // T21 resume-from-evidence (deterministic, model-free, supervision-off identical):
   // the sync screener re-examines every settled round inside reserve(); before any
@@ -475,6 +481,7 @@ export function createCapacityService(ctx, deps, config = {}) {
     if (resume) {
       const record = executionStore.getByIssue(intake.repoKey, intake.number)
       if (!record) throw skipResume('missing', '执行登记不存在')
+      if (authorizationStopBlocks(record)) throw skipResume('authorization-stopped', '授权收紧已停止该在途动作，不自动续做')
       if (record.seats.at(-1)?.status !== 'released') throw skipResume('seat-reacquired', '席位已被重新占用，跳过本轮续做')
       if (intake?.queue?.hold) throw skipResume('revoked-or-held', '工单已暂缓或范围已撤销：' + String(intake.queue.hold))
       await assertOriginalSessionRecoverable(record)
@@ -681,6 +688,13 @@ export function createCapacityService(ctx, deps, config = {}) {
     return { ...settings.snapshot(), occupied: snap.occupied, free: snap.free, reservations: snap.reservations, inFlight: snap.inFlight, ...extra }
   }
 
+  async function settleAuthorizationRefresh() {
+    while (startRefreshInFlight) {
+      const current = startRefreshInFlight
+      try { await current } catch { /* refresh failures leave decisions pending */ }
+      if (startRefreshInFlight === current) break
+    }
+  }
   async function preflightStartAuthorization() {
     if (!startAuthorization || disposed || !gateOpen()) return null
     try {
@@ -699,6 +713,7 @@ export function createCapacityService(ctx, deps, config = {}) {
   let startupPromise = null
   let startRefreshInFlight = null
   let authorizationNudgeTimer = null
+  let authorizationStopTimer = null
   const retryTimers = new Set()
   // Reserve+launch synchronously and register every session this run starts, so a
   // settle-triggered backfill also manages the sessions it just dispatched (the
@@ -747,6 +762,24 @@ export function createCapacityService(ctx, deps, config = {}) {
     if (disposed || !gateOpen()) return null
     return runTick()
   }
+  async function runStartAuthorizationStop({ refill = false } = {}) {
+    if (!stopController || disposed) return null
+    const report = await stopController.requestStops()
+    if (refill && !disposed && gateOpen()) {
+      const { pending } = runTick()
+      noteStarted(pending)
+    }
+    return report
+  }
+  function scheduleStartAuthorizationStop() {
+    if (!stopController || disposed || authorizationStopTimer !== null) return false
+    authorizationStopTimer = setTimeout(() => {
+      authorizationStopTimer = null
+      runStartAuthorizationStop({ refill: true }).catch(() => {})
+    }, 0)
+    authorizationStopTimer.unref?.()
+    return true
+  }
   function scheduleStartAuthorizationNudge() {
     if (!startAuthorization || disposed || authorizationNudgeTimer !== null) return false
     authorizationNudgeTimer = setTimeout(() => {
@@ -765,6 +798,9 @@ export function createCapacityService(ctx, deps, config = {}) {
       executionStore, executionId: record.id, sessionController: n.sessionController,
       agents: n.agents, subagents: n.subagents, jobs: n.jobs,
     })
+    if (stopController) {
+      try { await stopController.reconcileAfterSync(synced) } catch { /* evidence wait: never claim stopped */ }
+    }
     // #135: reconcile per-round review fix evidence (received / started) from
     // the same native log even before the seat releases.
     if (reviewAutoFix) await reviewAutoFix.sync({ executionId: record.id }).catch(() => {})
@@ -942,7 +978,11 @@ export function createCapacityService(ctx, deps, config = {}) {
     reviewAutoFix,
     reviewAutoRereview,
     // Called only by the user-owned /hive-start-auth command handler. Never a model-visible tool.
-    notifyStartAuthorizationChanged() { return scheduleStartAuthorizationNudge() },
+    notifyStartAuthorizationChanged() {
+      const stopScheduled = scheduleStartAuthorizationStop()
+      const nudgeScheduled = scheduleStartAuthorizationNudge()
+      return stopScheduled || nudgeScheduled
+    },
     start() {
       if (reviewAutoFix || reviewAutoRereview) return drainReviewQueue().then(() => runTick())
       return runTick()
@@ -979,6 +1019,11 @@ export function createCapacityService(ctx, deps, config = {}) {
       return startupPromise
     },
     async tick() {
+      // Only yield for an already-recorded stop; ordinary authorization ticks keep
+      // their original synchronous reservation order.
+      if (stopController && stopController.status().some(stop => stop.stopped !== true)) {
+        try { await stopController.requestStops() } catch { /* never claim a stop without receipts */ }
+      }
       if (gateOpen() && !disposed && !settings?.paused()) await recoverHeldExecutions()
       // Explicit tick is also the post-restart recovery entry: persisted usable
       // completions re-check only their planned dependents before backfill.
@@ -987,6 +1032,9 @@ export function createCapacityService(ctx, deps, config = {}) {
       await drainReviewQueue()
       const { pending, ...summary } = runTick()
       const results = await Promise.all(pending)
+      // A fast-released round can schedule a revision refresh from noteStarted;
+      // let it quiesce so a caller's following tick sees settled decisions.
+      await settleAuthorizationRefresh()
       return { ...summary, results }
     },
     async syncIssue(repoKey, issueNumber) {
@@ -999,6 +1047,8 @@ export function createCapacityService(ctx, deps, config = {}) {
     },
     // Exposed for tests/observability: which native sessions this run is managing.
     managedSessions,
+    authorizationStops() { return stopController ? stopController.status() : [] },
+    async reconcileAuthorizationStops() { return stopController ? stopController.requestStops() : null },
     // T44b capacity controls (settings store wired only in the production
     // entry). Raising the available limit or resuming fills empty seats on the
     // spot; lowering, pausing or clearing an override never dispatches and
@@ -1070,6 +1120,22 @@ export function createCapacityService(ctx, deps, config = {}) {
   // same tick is missed; it only ever acts on managedSessions (this run), so on
   // restart with an empty set nothing fires and no old task is woken.
   installSettleListener()
+  // Durable stop intent survives a Host restart: re-verify native receipts for
+  // already-stopping executions and subscribe their sessions for settle events.
+  if (stopController) {
+    const durableStops = executionStore.list().filter(record => record.authorizationStop?.active === true && record.authorizationStop.stopped !== true)
+    for (const record of durableStops) {
+      if (typeof record.sessionId === 'string' && record.sessionId !== '') managedSessions.add(record.sessionId)
+    }
+    if (durableStops.length > 0 && !disposed) {
+      const timer = setTimeout(() => {
+        retryTimers.delete(timer)
+        if (!disposed) stopController.reconcileActive().catch(() => {})
+      }, 0)
+      retryTimers.add(timer)
+      timer.unref?.()
+    }
+  }
 
   // T54a manual reconnect entry (internal, no model-visible tool): read-only
   // reconciliation against the saved requirement, authorization, commits and
@@ -1092,6 +1158,8 @@ export function createCapacityService(ctx, deps, config = {}) {
       retryTimers.clear()
       if (authorizationNudgeTimer !== null) clearTimeout(authorizationNudgeTimer)
       authorizationNudgeTimer = null
+      if (authorizationStopTimer !== null) clearTimeout(authorizationStopTimer)
+      authorizationStopTimer = null
     }, 'dsh-ghost-hive.capacity-settle-timer')
   }
   return { capacityBackfill, capacityService }

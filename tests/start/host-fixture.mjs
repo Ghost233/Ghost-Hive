@@ -9,6 +9,7 @@ import { openWorktreeStore } from '../../plugin/dsh-ghost-hive/lib/worktree-stor
 import { openStartAuthorizationStore } from '../../plugin/dsh-ghost-hive/lib/permission/start-policy-store.js'
 import { createStartAuthorization } from '../../plugin/dsh-ghost-hive/lib/start/authorization.js'
 import { createCapacityService } from '../../plugin/dsh-ghost-hive/lib/capacity-service.js'
+import { createStartAuthorizationCommandHandler } from '../../plugin/dsh-ghost-hive/lib/start/command.js'
 
 export const REPO = 'github.com/acme/repo'
 const REPO_PATH = 'acme/repo'
@@ -17,7 +18,8 @@ function git(cwd, args) { return execFileSync('git', args, { cwd, encoding: 'utf
 
 export function createSessionController() {
   const sessions = new Map()
-  const calls = { created: [], prompted: [], models: [], events: 0, lists: 0, states: 0 }
+  const calls = { created: [], prompted: [], models: [], events: 0, lists: 0, states: 0, cancelled: [], queueUpdates: [] }
+  const behavior = { queuePrompts: false, holdCompletion: false, failQueueRemoval: false, noopQueueRemoval: false }
   let counter = 0
   function push(session, type, data = {}) {
     const seq = session.events.length === 0 ? 1 : session.events.at(-1).seq + 1
@@ -34,8 +36,19 @@ export function createSessionController() {
     return turn
   }
   const notFound = () => Object.assign(new Error('Session not found'), { name: 'ApiSessionNotFound' })
+  function finishTurn(sessionId) {
+    const session = sessions.get(sessionId)
+    if (!session) throw notFound()
+    const openStart = [...session.events].reverse().find(event => event.type === 'turn/start')
+    if (!openStart || session.events.slice(session.events.indexOf(openStart)).some(event => event.type === 'turn/end')) return null
+    const turn = openStart.data?.turn ?? null
+    push(session, 'assistant/message', { turn, message: { content: [{ type: 'text', text: 'held turn completed' }] } })
+    const ended = push(session, 'turn/end', { turn, reason: { kind: 'completed' } })
+    session.state = { cursor: ended.seq, active: true, running: false, queue: [...session.state.queue], pendingInput: [...session.state.pendingInput] }
+    return ended
+  }
   const controller = {
-    calls, sessions,
+    calls, sessions, behavior, finishTurn,
     seedUserTurn(sessionId, text) {
       const session = { id: sessionId, cwd: null, events: [], prompted: new Set(), state: { cursor: 0, active: false, running: false, queue: [], pendingInput: [] } }
       sessions.set(sessionId, session)
@@ -56,7 +69,15 @@ export function createSessionController() {
       if (!session) throw notFound()
       if (session.prompted.has(request.requestId)) return { accepted: true }
       session.prompted.add(request.requestId)
+      if (behavior.queuePrompts) {
+        session.state = { ...session.state, active: true, queue: [...session.state.queue, { id: 'queue-' + request.requestId, rpcId: request.requestId }] }
+        return { accepted: true }
+      }
       const turn = startTurn(session, request.requestId)
+      if (behavior.holdCompletion) {
+        session.state = { ...session.state, active: true, running: true, queue: [...session.state.queue], pendingInput: [...session.state.pendingInput] }
+        return { accepted: true }
+      }
       push(session, 'assistant/message', { turn, message: { content: [{ type: 'text', text: 'ok' }] } })
       push(session, 'turn/end', { turn, reason: { kind: 'completed' } })
       session.state = { cursor: session.events.at(-1).seq, active: true, running: false, queue: [], pendingInput: [] }
@@ -78,6 +99,22 @@ export function createSessionController() {
       const session = sessions.get(sessionId)
       if (!session) throw notFound()
       return { ...session.state, queue: [...session.state.queue], pendingInput: [...session.state.pendingInput] }
+    },
+    async updateQueue({ sessionId, itemId, action }) {
+      calls.queueUpdates.push({ sessionId, itemId, action: { ...(action ?? {}) } })
+      const session = sessions.get(sessionId)
+      if (!session) throw notFound()
+      if (action?.kind !== 'remove') return { accepted: false, reason: 'unsupported' }
+      if (behavior.failQueueRemoval) return { accepted: false, reason: 'queue-remove-rejected' }
+      const index = session.state.queue.findIndex(item => item.id === itemId || item.rpcId === itemId)
+      if (index < 0) return { accepted: false, reason: 'not-found' }
+      if (behavior.noopQueueRemoval) return { accepted: true }
+      session.state = { ...session.state, queue: session.state.queue.filter((_, at) => at !== index) }
+      return { accepted: true }
+    },
+    async cancel({ sessionId }) {
+      calls.cancelled.push(sessionId)
+      return { ok: true }
     },
     async resolveAgent(sessionId) {
       if (!sessions.has(sessionId)) throw notFound()
@@ -106,7 +143,7 @@ export function createWorkspaceRegistry() {
 /**
  * @param {{mode?:string, model?:Function|null, now?:Function}} options
  */
-export function createStartHost(t, { mode = 'manual', model = null, now = () => Date.now(), decorateAuthorization = authorization => authorization } = {}) {
+export function createStartHost(t, { mode = 'manual', model = null, now = () => Date.now(), decorateAuthorization = authorization => authorization, native = null } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hive-start-host-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
   const repoPath = path.join(root, 'repo')
@@ -131,6 +168,7 @@ export function createStartHost(t, { mode = 'manual', model = null, now = () => 
     },
   }
   const controller = createSessionController()
+  if (native) Object.assign(controller.behavior, native)
   const registry = createWorkspaceRegistry()
   const agents = { get(id) { return { id, status: 'idle', whenIdle: async () => {} } } }
   const subagents = { waitForTreeWork: async () => false }
@@ -160,6 +198,10 @@ export function createStartHost(t, { mode = 'manual', model = null, now = () => 
   }, {
     capacity: 5, capacityResolveSpace: () => space, capacitySettingsPath: path.join(stateDir, 'capacity.json'), startAuthorization: decorateAuthorization(authorization),
   })
+  const commandHandler = createStartAuthorizationCommandHandler({
+    store: policyStore, authorization, intakeStore,
+    onChanged: () => { capacityService.notifyStartAuthorizationChanged() },
+  })
   function addIssue(number, { text = null, closed = true, source = 'user', requested = true, bindSource = true, endKind = 'completed' } = {}) {
     const key = `${REPO}#${number}`
     const at = new Date(now()).toISOString()
@@ -183,5 +225,5 @@ export function createStartHost(t, { mode = 'manual', model = null, now = () => 
     return { record, key }
   }
   function setSource(text, opts = {}) { controller.seedUserTurn('session-user', text); if (opts.closed === false) { const s = controller.sessions.get('session-user'); s.events = s.events.filter(e => e.type !== 'turn/end'); s.state.cursor = s.events.at(-1).seq } }
-  return { root, repoPath, stateDir, space, controller, registry, policyStore, authorization, capacityService, capacityBackfill, intakeStore, records, executionStore, addIssue, setSource, emit, modelCalls: () => modelCalls }
+  return { root, repoPath, stateDir, space, controller, registry, policyStore, authorization, capacityService, capacityBackfill, intakeStore, records, executionStore, addIssue, setSource, emit, modelCalls: () => modelCalls, runCommand: rawInput => commandHandler({ rawInput }) }
 }
