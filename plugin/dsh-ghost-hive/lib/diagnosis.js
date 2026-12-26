@@ -28,19 +28,29 @@ const RECOVERY_SINGLE_FLIGHT = new Map()
 const NON_OUTAGE_REASONS = new Set(['diagnosis-unverified', 'diagnosis-path-violation'])
 const CONTINUATION_OUTCOMES = new Set(['fix-pending', 'fix-requested'])
 
+function unsentBusyNotice(notice) {
+  return notice?.status === 'pending' && notice.error === 'session-busy' && notice.attempts === 0
+    && !!notice.noticeId && !notice.receipt && !notice.verifiedAt
+}
+
 function unsentBusyCorrection(item) {
-  return item?.classification?.level === 'simple' && item.correction?.status === 'pending'
-    && item.correction.error === 'session-busy' && item.correction.attempts === 0
-    && !!item.correction.noticeId && !item.correction.receipt && !item.correction.verifiedAt
+  return item?.classification?.level === 'simple' && unsentBusyNotice(item.correction)
+}
+
+function unsentExecutorNotice(item) {
+  if (item?.status === 'correction-pending') return unsentBusyCorrection(item)
+  return item?.status === 'fix-pending' && item.diagnosis?.grounded === true && item.diagnosis.verdict === 'solution'
+    && unsentBusyNotice(item.route) && item.route.channel == null
+    && !!item.executorSessionId && item.route.sessionId === item.executorSessionId
 }
 
 export function isRetiredBusyCorrection(item, intakes) {
   return item?.status === 'cancelled' && item.cancelReason === 'issue-closed' && unsentBusyCorrection(item)
-    && Array.isArray(intakes) && intakes.some(row => closedAfterCorrection(row, item, Date.parse(item.cancelledAt)))
+    && Array.isArray(intakes) && intakes.some(row => closedAfterRequest(row, item, Date.parse(item.cancelledAt)))
 }
 
 // A child intake can retain its original OPEN state after Hive verified its own close.
-function closedAfterCorrection(intake, request, through = Infinity) {
+function closedAfterRequest(intake, request, through = Infinity) {
   if (!intake?.id || intake.id !== request.intakeSnapshot?.id || !request.spaceId || intake.spaceId !== request.spaceId
     || intake.repoKey !== request.repoKey || intake.number !== request.number || request.issueKey !== `${intake.repoKey}#${intake.number}`) return false
   const created = Date.parse(request.createdAt)
@@ -949,8 +959,7 @@ export function createDiagnosisService({
     const unsentEscalation = item => item?.status === 'escalation-pending' && item.diagnosis?.grounded === true
       && item.diagnosis.verdict === 'no-solution' && item.escalation?.status === 'pending'
       && item.escalation.error === 'session-busy' && item.escalation.attempts === 0 && !!item.escalation.noticeId
-    const unsentCorrection = item => item?.status === 'correction-pending' && unsentBusyCorrection(item)
-    const pending = Object.values(state.requests).filter(item => item?.status === 'awaiting-diagnosis' || unsentEscalation(item) || unsentCorrection(item))
+    const pending = Object.values(state.requests).filter(item => item?.status === 'awaiting-diagnosis' || unsentEscalation(item) || unsentExecutorNotice(item))
       .sort((a, b) => String(a.createdAt ?? '').localeCompare(String(b.createdAt ?? '')) || (a.sequence ?? 0) - (b.sequence ?? 0))
     const skip = (request, reason) => result.skipped.push({ issueKey: request.issueKey, requestId: request.id, reason })
     const cancel = (request, record, reason) => {
@@ -975,13 +984,13 @@ export function createDiagnosisService({
     for (const request of pending) {
       try {
         if (inFlight.has(request.id)) { skip(request, 'in-flight'); continue }
-        // Never replay ordinary corrections during background recovery.
-        if (request.status === 'correction-pending') {
+        // Retire stale notices without injecting them into a reused executor session.
+        if (unsentExecutorNotice(request)) {
           await withIssueLock(request.issueKey, () => {
             const current = ledger.load().requests[request.id]
-            if (!unsentCorrection(current) || current.updatedAt !== request.updatedAt) return
+            if (!unsentExecutorNotice(current) || current.status !== request.status || current.updatedAt !== request.updatedAt) return
             if (isOverallPaused() || isSpacePaused(current.spaceId)) return
-            if (intakeStore?.listTakeovers?.()?.some(row => closedAfterCorrection(row, current))) cancel(current, null, 'issue-closed')
+            if (intakeStore?.listTakeovers?.()?.some(row => closedAfterRequest(row, current))) cancel(current, null, 'issue-closed')
           })
           continue
         }

@@ -803,6 +803,52 @@ test('a completed-looking diagnosis turn without its real native prompt receipt 
   assert.equal(stored.route, null)
 })
 
+test('verified closure retires only an unsent busy direct solution and preserves the Sol evidence', async t => {
+  let paused = false
+  const f = makeHost(t, { isPaused: () => paused })
+  f.agents.get('exec-session').status = 'running'
+  const { requestId } = await f.diagnosis.observeDeviation({ task: f.task, targetInput: f.targetInput,
+    result: f.deviation(['REQ-001 missing test', 'REQ-002 error handling is absent']) })
+  const read = () => f.diagnosis.request(requestId)
+  const before = read()
+  assert.equal(before.status, 'fix-pending')
+  assert.equal(before.route.error, 'session-busy')
+  assert.equal(before.route.attempts, 0)
+  assert.equal(before.diagnosis.grounded, true)
+  f.agents.get('exec-session').status = 'idle'
+  const preserved = async () => {
+    const snapshot = read()
+    const result = await f.diagnosis.recoverPending()
+    assert.deepEqual(result.errors, [])
+    assert.deepEqual(result.cancelled, [])
+    assert.deepEqual(read(), snapshot)
+  }
+  await preserved()
+  const intake = f.base.intake
+  Object.assign(intake, { issueState: 'CLOSED', issueClosedAt: before.createdAt })
+  paused = true
+  await preserved()
+  paused = false
+  for (const patch of [{ attempts: 1 }, { receipt: { found: false } }, { verifiedAt: before.createdAt },
+    { channel: 'capacity-resume' }, { sessionId: 'other-session' }, { error: 'receipt-unreadable' }]) {
+    const state = f.diagnosisStore.load()
+    state.requests[requestId].route = { ...before.route, ...patch }
+    f.diagnosisStore.save(state)
+    await preserved()
+  }
+  const state = f.diagnosisStore.load()
+  state.requests[requestId] = before
+  f.diagnosisStore.save(state)
+  const sweep = await f.diagnosis.recoverPending()
+  assert.deepEqual(sweep.cancelled, [{ issueKey: ISSUE_KEY, requestId, reason: 'issue-closed' }])
+  assert.equal(read().status, 'cancelled')
+  assert.deepEqual(read().diagnosis, before.diagnosis)
+  assert.deepEqual(read().route, before.route)
+  await preserved()
+  assert.equal(f.calls.injected.length, 0)
+  assert.equal(f.calls.prompt.length, 1)
+})
+
 test('a completed solution stays fix-pending while the executor cannot receive it, then delivers with a real receipt without restarting Sol', async t => {
   const f = makeHost(t)
   const findings = ['REQ-001 missing test', 'REQ-002 error handling is absent']
