@@ -7,6 +7,7 @@ import { promisify } from 'node:util'
 import { parseIssueReference, analyzeUserInstruction, analyzeScopeAdjustment, readCurrentTurnUserText, readCurrentTurnUserEvidence, readGitHubIssue, readGitHubSubIssuesPage, readIssueCloseEvents, IssueIntakeError } from './github-issue.js'
 import { allSpaceRepos, repositoryKey } from './multi-repo.js'
 import { evaluateArtifactSet, dependencyBlockersOf } from './artifact-dependency.js'
+import { inventoryFingerprint } from './artifact/dependency-verification.js'
 import { countEffectiveUnlockables } from './ready-queue.js'
 import { spaceLifecycleOf } from './store.js'
 import { isGithubUnavailable, reconcileOutcome } from './offline.js'
@@ -286,7 +287,7 @@ function ownerIdentity(repo) {
   return repo?.owner ? { id: repo.owner.id, displayName: repo.owner.displayName ?? repo.owner.repoName ?? repo.owner.id } : null
 }
 
-function dependencyInfo(issue) {
+export function dependencyInfo(issue) {
   const dependencies = []
   const missing = []
   for (const dependency of issue?.blockedBy ?? []) {
@@ -363,7 +364,7 @@ async function readDependency({ space, node, repo, readIssue, env, ghPath, exec,
  * Read the given blockedBy nodes and evaluate their original delivery conditions.
  * A cached read is shared between parent expansion, takeover and progress re-checks.
  */
-async function evaluateDependencyNodes({ space, nodes, requirements, conditions = [], readIssue, env, ghPath, exec, cache, abortOnUnavailable = false, identityByKey = null }) {
+async function evaluateDependencyNodes({ space, nodes, requirements, conditions = [], readIssue, env, ghPath, exec, cache, abortOnUnavailable = false, identityByKey = null, verifications = [], dependentKey = null }) {
   const requirementsByKey = new Map()
   for (const requirement of requirements ?? []) {
     if (!requirement?.dependencyKey) continue
@@ -387,7 +388,7 @@ async function evaluateDependencyNodes({ space, nodes, requirements, conditions 
       resolveGraph: needsCompletion,
     }))
   }
-  const artifactResult = evaluateArtifactSet({ dependencies: entries, requirements: requirements ?? [], conditions: conditions ?? [], identityByKey })
+  const artifactResult = evaluateArtifactSet({ dependencies: entries, requirements: requirements ?? [], conditions: conditions ?? [], identityByKey, verifications, dependentKey })
   return artifactResult
 }
 
@@ -400,6 +401,7 @@ async function evaluateIssueDependencies({ space, issue, readIssue, env, ghPath,
     dependencies: info.dependencies,
     dependenciesMissing: info.missing,
     details: artifactResult.details,
+    unresolved: artifactResult.unresolved,
     blockers: [...info.missing, ...dependencyBlockersOf(artifactResult)],
   }
 }
@@ -434,6 +436,7 @@ async function planItemFromIssue({ targetRef, issue, repo, space, readIssue, env
     dependencies: deps.dependencies,
     dependenciesMissing: deps.dependenciesMissing,
     dependencyDetails: deps.details,
+    dependencyUnresolved: deps.unresolved,
     dependencyBlockers: deps.blockers,
     baseBlockers,
     artifactRequirements: issue.artifactRequirements ?? [],
@@ -1055,6 +1058,7 @@ function buildPlan({ rootRef, rootIssue, rootRepo, expansion, scope, rootDepende
     missing: [...rootReadiness.blockers], reason: null,
     dependencies: rootDependency.dependencies, dependenciesMissing: rootDependency.dependenciesMissing,
     dependencyDetails: rootDependency.details, dependencyBlockers: rootDependency.blockers,
+    dependencyUnresolved: rootDependency.unresolved ?? [],
     artifactRequirements: rootIssue.artifactRequirements ?? [], dependencyConditions: rootIssue.dependencyConditions ?? [], baseBlockers: rootBaseBlockers,
   }, ...expansion.items]
   const only = new Set(scope.references.map(ref => ref.key))
@@ -1136,11 +1140,12 @@ function refFromDependencyKey(key) {
  * Reuses the saved scope, dependency keys and requirement snapshot; it never expands the
  * takeover, changes inclusion, or touches start intent.
  */
-export async function refreshPlanDependencies({ space, plan, readIssue = readGitHubIssue, env = process.env, ghPath = 'gh', exec = execFileAsync, cache = new Map(), now = new Date(), only = null, updates = null, identityByKey = null, abortOnUnavailable = false }) {
+export async function refreshPlanDependencies({ space, plan, readIssue = readGitHubIssue, env = process.env, ghPath = 'gh', exec = execFileAsync, cache = new Map(), now = new Date(), only = null, updates = null, identityByKey = null, abortOnUnavailable = false, verifications = Array.isArray(plan?.dependencyVerifications) ? plan.dependencyVerifications : [] }) {
   const next = structuredClone(plan)
   const summary = { checked: 0, ready: 0, waiting: 0, unknown: 0 }
   const nowIso = now instanceof Date ? now.toISOString() : String(now)
   const touched = only ? new Set(only) : null
+  const verified = (Array.isArray(verifications) ? verifications : []).filter(entry => entry?.status === 'verified' && entry.source)
   for (const item of next.items) {
     if (updates && Object.prototype.hasOwnProperty.call(updates, item.key)) {
       const update = updates[item.key]
@@ -1157,15 +1162,19 @@ export async function refreshPlanDependencies({ space, plan, readIssue = readGit
     if (!hasDependencies) continue
     summary.checked += 1
     const nodes = (item.dependencies ?? []).map(refFromDependencyKey).filter(Boolean)
+    const itemVerifications = verified.filter(entry => entry.dependentKey === item.key || (entry.kind === 'closure' && Array.isArray(entry.affected) && entry.affected.includes(item.key)))
     const artifactResult = await evaluateDependencyNodes({
       space, nodes, requirements: item.artifactRequirements ?? [], conditions: item.dependencyConditions ?? [], readIssue, env, ghPath, exec, cache, abortOnUnavailable, identityByKey,
+      verifications: itemVerifications, dependentKey: item.key,
     })
     const previous = item.dependencyBlockers ?? []
     const base = item.baseBlockers ?? (item.readiness?.blockers ?? []).filter(blocker => !previous.includes(blocker))
-    const blockers = [...(item.dependenciesMissing ?? []), ...dependencyBlockersOf(artifactResult)]
+    const inventoryCleared = itemVerifications.some(entry => entry.kind === 'inventory' && (entry.answer?.outcome === 'satisfied' || entry.answer?.outcome === 'not-required') && entry.fingerprint === inventoryFingerprint(item.key, item.dependenciesMissing ?? []))
+    const blockers = [...(inventoryCleared ? [] : (item.dependenciesMissing ?? [])), ...dependencyBlockersOf(artifactResult)]
     item.baseBlockers = [...base]
     item.dependencyBlockers = blockers
     item.dependencyDetails = artifactResult.details
+    item.dependencyUnresolved = artifactResult.unresolved
     item.readiness = { ...(item.readiness ?? {}), blockers: [...base, ...blockers], readyToStart: base.length === 0 && blockers.length === 0 }
     item.missing = [...item.readiness.blockers]
     item.executableScope = executableScopeOf(item)
@@ -1990,7 +1999,7 @@ export async function resumePendingExpansion({
   }
   const oldRoot = rootRecord.plan.items.find(item => item.role === 'root')
   const rootDependency = { dependencies: oldRoot.dependencies ?? [], dependenciesMissing: oldRoot.dependenciesMissing ?? [],
-    details: oldRoot.dependencyDetails ?? [], blockers: oldRoot.dependencyBlockers ?? [] }
+    details: oldRoot.dependencyDetails ?? [], unresolved: oldRoot.dependencyUnresolved ?? [], blockers: oldRoot.dependencyBlockers ?? [] }
   const nowIso = now instanceof Date ? now.toISOString() : new Date(now).toISOString()
   const cache = new Map()
   const sessionId = checkpoint.sessionId ?? rootRecord.takeover?.sessionId ?? rootRecord.mainSessionId

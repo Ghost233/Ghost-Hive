@@ -31,6 +31,8 @@
     "lib/manager/*.js",
     "lib/handover/*.js",
     "lib/routing/*.js",
+    "lib/artifact/*.js",
+    "lib/intake/*.js",
     "cordis.patch.yml",
     "locale/*.json",
     "docs",

@@ -65,6 +65,7 @@ import { createOwnerHandover } from './lib/owner/handover.js'
 import { createConsultService, assertOwnerConfigSource } from './lib/consult.js'
 import { createRepoDescriptionService, RepoDescriptionError, resolveBindInitSettingIntent } from './lib/repo/index.js'
 import { matchRepoCheckInstruction, readDirectUserText } from './lib/repo/check-policy.js'
+import { executeDependencyVerification, renderDependencyVerification } from './lib/intake/dependency-verification.js'
 import { createReminderService } from './lib/reminders.js'
 import { createSupervisionService, resolveSupervisionConfig } from './lib/supervision-service.js'
 import { createSupervisionSessionService } from './lib/supervision-session.js'
@@ -2170,6 +2171,28 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         }
       }
       return { ...taken, standaloneOwner }
+    },
+  }))
+  svc('tools').register(defineTool({
+    name: 'hive_verify_dependency',
+    description: 'Verify unclear key dependencies or cancelled/abnormally closed prerequisites of a taken-over iteration plan. Only the recorded space-manager main session may call. Same-repository unknowns are routed to the independent issue owner through a real consult; the tool accepts an owner answer only from the delivered owner session routed back to the manager main session with a matching HIVE-DEPENDENCY-VERIFY line. Cross-repository or ambiguous multi-repo unknowns become manager actions and may be recorded only through this recorded main session using requestId plus resolution. Cancelled or abnormal closures require reason and existingResults; they remain blocking and never count as completion evidence. Verified answers re-evaluate only affected items; unrelated items and scope are untouched. Never answers as owner on behalf of the owner, never changes issue state, and never executes external work.',
+    parameters: {
+      reference: { type: 'string', required: true, description: 'Taken-over root issue reference: owner/repo#N or GitHub issue URL' },
+      requestId: { type: 'string', description: 'Verification request id when the recorded manager submits a manager-targeted resolution' },
+      resolution: { type: 'object', additionalProperties: false, description: 'Manager-targeted resolution: {outcome, reason, existingResults?}. Rejected for owner-targeted requests and invalid evidence.', properties: { outcome: { type: 'string' }, reason: { type: 'string' }, existingResults: { type: 'array', items: { type: 'string' } } } },
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true, properties: { reference: { type: 'string' }, changed: { type: 'boolean' }, verified: { type: 'array' }, pending: { type: 'array' }, rejected: { type: 'array' }, managerActions: { type: 'array' }, summary: { type: 'object', additionalProperties: true } } },
+      render: (_args, value) => [{ type: 'text', text: renderDependencyVerification(value) }],
+    },
+    async execute(args, exec) {
+      return executeDependencyVerification({
+        listSpaces: () => store.listSpaces(),
+        workspaceRegistry: svc('workspaceRegistry'),
+        intakeStore, consult, agent: exec.agent,
+        reference: args.reference, requestId: args.requestId ?? null, resolution: args.resolution ?? null,
+        readIssue: typeof config?.dependencyReadIssue === 'function' ? config.dependencyReadIssue : readGitHubIssue,
+      })
     },
   }))
   svc('tools').register(defineTool({

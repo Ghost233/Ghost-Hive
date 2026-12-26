@@ -133,6 +133,9 @@ function validateDocument(document) {
       throw new Error('dsh-ghost-hive: invalid intake plan')
     }
     if (record.standalone !== undefined) validateStandaloneMetadata(record.standalone, { repoKey: record.repoKey })
+    if (record.dependencyVerifications !== undefined && !Array.isArray(record.dependencyVerifications)) {
+      throw new Error('dsh-ghost-hive: invalid intake dependency verifications')
+    }
     if (record.adjustments !== undefined) {
       if (!Array.isArray(record.adjustments)) throw new Error('dsh-ghost-hive: invalid intake adjustments')
       for (const adjustment of record.adjustments) {
@@ -822,6 +825,30 @@ export function openIntakeStore(filePath) {
       target.plan = structuredClone(plan)
       appendActivity(target, { type: 'progress-query', at: now, sessionId, recheck: summary })
       applyIssueSnapshot(target, issueSnapshot, { now, sessionId })
+      target.updatedAt = now
+      commit(next)
+      return { found: true, record: structuredClone(target) }
+    },
+    /** Persist verification evidence for a standalone taken-over ticket without inventing a plan. */
+    recordStandaloneDependencyVerification({ ref, sessionId, verifications, ready = false, blockers = [], summary = null }) {
+      const existing = find(ref.repoKey, ref.number)
+      if (!existing) return { found: false }
+      const now = new Date().toISOString()
+      const next = structuredClone(document)
+      const target = next.intakes.find(item => item.id === existing.id)
+      target.dependencyVerifications = structuredClone(verifications)
+      const previous = target.queue ?? {}
+      const isReady = ready === true
+      target.queue = {
+        ...previous,
+        ready: isReady,
+        readyAt: isReady ? (previous.ready === true && previous.readyAt ? previous.readyAt : now) : null,
+        blockers: [...(blockers ?? [])],
+        manualPriority: previous.manualPriority ?? 0,
+        unlockCount: previous.unlockCount ?? 0,
+        resume: previous.resume === true,
+      }
+      appendActivity(target, { type: 'progress-query', at: now, sessionId, recheck: summary })
       target.updatedAt = now
       commit(next)
       return { found: true, record: structuredClone(target) }

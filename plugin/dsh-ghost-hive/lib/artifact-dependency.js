@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
 import { sanitizeRemoteUrl } from './inspect.js'
+import { conditionFingerprint, closureFingerprint } from './artifact/dependency-verification.js'
 
 // Dependency release for Ghost-Hive: native blockedBy waits for the original issue's real
 // delivery evidence. Artifact contracts (Hive-Artifact/Hive-Requires) prove interface or
@@ -462,21 +463,22 @@ function uncheckedRequiredAcceptance(body) {
 
 function evaluateCompletion({ dependency, condition, blockers, now, identityByKey, stack, depth }) {
   const basis = condition.basis ?? 'GitHub 原生阻塞'
+  const inferred = condition.inferred ?? null
   const stateReason = typeof dependency.stateReason === 'string' ? dependency.stateReason.toUpperCase() : null
   const evidence = { state: dependency.state ?? null, stateReason }
   if (dependency.state !== 'CLOSED') {
     if (dependency.state !== 'OPEN') {
       blockers.push('前置 ' + labelOf(dependency) + ' 状态不明，无法确认原单已完成（依据：' + basis + '）')
-      return { kind: 'completion', basis, status: 'unknown', evidence }
+      return { kind: 'completion', basis, inferred, status: 'unknown', evidence }
     }
     blockers.push('前置 ' + labelOf(dependency) + ' 未完成（等待原单交付条件满足；依据：' + basis + '）')
-    return { kind: 'completion', basis, status: 'waiting', evidence }
+    return { kind: 'completion', basis, inferred, status: 'waiting', evidence }
   }
   if (stateReason === 'COMPLETED') {
     const unchecked = uncheckedRequiredAcceptance(dependency.body)
     if (unchecked.length > 0) {
       blockers.push('前置 ' + labelOf(dependency) + ' 虽标记 COMPLETED，但原单仍有未勾选的交付项（' + unchecked[0].slice(0, 80) + '），不能视为已完成（依据：' + basis + '）')
-      return { kind: 'completion', basis, status: 'waiting', evidence: { ...evidence, unchecked: unchecked.length } }
+      return { kind: 'completion', basis, inferred, status: 'waiting', evidence: { ...evidence, unchecked: unchecked.length } }
     }
     const ownRequirements = Array.isArray(dependency.artifactRequirements) ? dependency.artifactRequirements : []
     const ownConditions = Array.isArray(dependency.dependencyConditions) ? dependency.dependencyConditions : []
@@ -484,25 +486,25 @@ function evaluateCompletion({ dependency, condition, blockers, now, identityByKe
     if (ownRequirements.length > 0 || ownConditions.length > 0 || ownBlockedBy.length > 0) {
       if (dependency.blockedByTruncated) {
         blockers.push('前置 ' + labelOf(dependency) + ' 自身的原生前置列表不完整，无法确认交付条件已满足（依据：' + basis + '）')
-        return { kind: 'completion', basis, status: 'unknown', evidence }
+        return { kind: 'completion', basis, inferred, status: 'unknown', evidence }
       }
       if (stack.has(dependency.key)) {
         blockers.push('前置 ' + labelOf(dependency) + ' 的交付条件链存在循环，无法确认已完成（依据：' + basis + '）')
-        return { kind: 'completion', basis, status: 'unknown', evidence }
+        return { kind: 'completion', basis, inferred, status: 'unknown', evidence }
       }
       const resolved = Array.isArray(dependency.resolvedBlockedBy) ? dependency.resolvedBlockedBy : null
       if (!resolved) {
         const clearlyUnmet = ownBlockedBy.some(item => item?.state !== 'CLOSED' || (item?.stateReason && String(item.stateReason).toUpperCase() !== 'COMPLETED'))
         if (clearlyUnmet) {
           blockers.push('前置 ' + labelOf(dependency) + ' 虽标记 COMPLETED，但自身仍有未完成的原生前置（依据：' + basis + '）')
-          return { kind: 'completion', basis, status: 'waiting', evidence }
+          return { kind: 'completion', basis, inferred, status: 'waiting', evidence }
         }
         blockers.push('前置 ' + labelOf(dependency) + ' 自身交付条件缺少可核验的实际证据，不能仅按 COMPLETED 放行（依据：' + basis + '）')
-        return { kind: 'completion', basis, status: 'unknown', evidence }
+        return { kind: 'completion', basis, inferred, status: 'unknown', evidence }
       }
       if (resolved.length < ownBlockedBy.length) {
         blockers.push('前置 ' + labelOf(dependency) + ' 自身的原生前置证据不完整，无法确认交付条件已满足（依据：' + basis + '）')
-        return { kind: 'completion', basis, status: 'unknown', evidence }
+        return { kind: 'completion', basis, inferred, status: 'unknown', evidence }
       }
       const nextStack = new Set(stack)
       nextStack.add(dependency.key)
@@ -517,27 +519,27 @@ function evaluateCompletion({ dependency, condition, blockers, now, identityByKe
         if (nestedBlockers.length === 0) blockers.push('前置 ' + labelOf(dependency) + ' 自身交付条件无法核实（依据：' + basis + '）')
         const nestedUnknown = nested.unresolved.length > 0 || nested.details.some(item => item.status === 'unknown')
         return {
-          kind: 'completion', basis, status: nestedUnknown ? 'unknown' : 'waiting',
+          kind: 'completion', basis, inferred, status: nestedUnknown ? 'unknown' : 'waiting',
           evidence: { ...evidence, dependencies: nested.details.map(item => ({ key: item.key, status: item.status })) },
         }
       }
       return {
-        kind: 'completion', basis, status: 'ready',
+        kind: 'completion', basis, inferred, status: 'ready',
         evidence: { ...evidence, dependencies: nested.details.map(item => ({ key: item.key, status: item.status })) },
       }
     }
     if (dependency.blockedByTruncated) {
       blockers.push('前置 ' + labelOf(dependency) + ' 自身的原生前置列表不完整，无法确认交付条件已满足（依据：' + basis + '）')
-      return { kind: 'completion', basis, status: 'unknown', evidence }
+      return { kind: 'completion', basis, inferred, status: 'unknown', evidence }
     }
-    return { kind: 'completion', basis, status: 'ready', evidence }
+    return { kind: 'completion', basis, inferred, status: 'ready', evidence }
   }
   if (stateReason === 'NOT_PLANNED' || stateReason === 'DUPLICATE') {
     blockers.push('前置 ' + labelOf(dependency) + ' 以非完成原因关闭（' + stateReason + '，视为取消，不解除阻塞；依据：' + basis + '）')
-    return { kind: 'completion', basis, status: 'waiting', evidence }
+    return { kind: 'completion', basis, inferred, status: 'waiting', evidence }
   }
   blockers.push('前置 ' + labelOf(dependency) + ' 已关闭但关闭原因不明，不视为成功，需核实原单是否按约交付（依据：' + basis + '）')
-  return { kind: 'completion', basis, status: 'unknown', evidence }
+  return { kind: 'completion', basis, inferred, status: 'unknown', evidence }
 }
 
 function evaluateMerge({ dependency, condition, blockers }) {
@@ -606,6 +608,25 @@ function conditionDetails(condition) {
   }
 }
 
+function closureFacts(dependency) {
+  const pullRequests = pullRequestEvidence(dependency)
+  const uncheckedAcceptance = uncheckedRequiredAcceptance(dependency.body)
+  const artifacts = (Array.isArray(dependency.artifactDeclarations) ? dependency.artifactDeclarations : []).map(item => ({ name: item.name ?? null, path: item.path ?? null, digest: item.digest ?? null, error: item.error ?? null }))
+  const existingResults = []
+  for (const pull of pullRequests) {
+    if (pull.verified && pull.number !== null) existingResults.push(`PR #${pull.number} state ${pull.state ?? 'UNKNOWN'}${pull.baseRefName ? ' base ' + pull.baseRefName : ''}${pull.merged ? ' merged' : ''}`)
+  }
+  for (const artifact of artifacts) if (!artifact.error && (artifact.name || artifact.path)) existingResults.push(`声明的产物 ${artifact.name ?? '未命名'} ${artifact.path ?? '路径不明'}（声明不等于已核实产出）`)
+  for (const item of uncheckedAcceptance) existingResults.push(`未勾选验收 ${item}`)
+  return {
+    state: dependency.state ?? null,
+    stateReason: typeof dependency.stateReason === 'string' ? dependency.stateReason.toUpperCase() : null,
+    closedAt: dependency.closedAt ?? null,
+    contentDigest: dependency.contentDigest ?? null,
+    existingResults, pullRequests, artifacts, uncheckedAcceptance,
+  }
+}
+
 
 /**
  * Evaluate delivery conditions for a taken-over item's blockedBy list.
@@ -614,8 +635,9 @@ function conditionDetails(condition) {
  * conditions: parsed original-issue conditions; empty conditions without Hive declarations
  * fall back to native completion.
  */
-export function evaluateArtifactSet({ dependencies, requirements = [], conditions = [], now = new Date(), identityByKey = null, _stack = new Set(), _depth = 0 }) {
+export function evaluateArtifactSet({ dependencies, requirements = [], conditions = [], now = new Date(), identityByKey = null, verifications = [], dependentKey = null, _stack = new Set(), _depth = 0 }) {
   const byKey = new Map(dependencies.filter(entry => entry.issue?.key).map(entry => [entry.issue.key, entry]))
+  const verified = (Array.isArray(verifications) ? verifications : []).filter(entry => entry?.status === 'verified' && entry.source)
   const requirementsByKey = new Map()
   const conditionsByKey = new Map()
   const unresolved = []
@@ -652,8 +674,10 @@ export function evaluateArtifactSet({ dependencies, requirements = [], condition
       conditions: [],
       artifacts: [],
       blockers: [],
+      closure: null,
     }
     if (!issue?.key) { detail.status = 'unknown'; details.push(detail); continue }
+    if (issue.state === 'CLOSED') detail.closure = closureFacts(issue)
     if (entry.readError) {
       detail.status = 'unknown'
       detail.blockers.push('前置 ' + labelOf(issue) + ' 只读读取失败：' + entry.readError)
@@ -688,13 +712,13 @@ export function evaluateArtifactSet({ dependencies, requirements = [], condition
       effective = [{ dependencyKey: issue.key, kind: 'completion', basis: 'GitHub 原生阻塞（原单未明示其他交付条件）' }]
     }
     for (const condition of effective) {
+      const baseline = detail.blockers.length
+      let outcome
       if (condition.error) {
         detail.blockers.push('原单明示的交付条件无效（' + (condition.basis ?? condition.kind ?? '') + '）：' + condition.error)
-        record({ ...condition, status: 'unknown' })
-        continue
+        outcome = { ...condition, status: 'unknown' }
       }
-      let outcome
-      if (condition.kind === 'completion') outcome = evaluateCompletion({ dependency: issue, condition, blockers: detail.blockers, now, identityByKey, stack: _stack, depth: _depth })
+      else if (condition.kind === 'completion') outcome = evaluateCompletion({ dependency: issue, condition, blockers: detail.blockers, now, identityByKey, stack: _stack, depth: _depth })
       else if (condition.kind === 'merge') outcome = evaluateMerge({ dependency: issue, condition, blockers: detail.blockers })
       else if (condition.kind === 'interface' || condition.kind === 'version') {
         outcome = evaluateExplicitArtifact({ dependency: issue, repoPath: entry.repoPath, condition, now, blockers: detail.blockers, expectedIdentity })
@@ -704,17 +728,50 @@ export function evaluateArtifactSet({ dependencies, requirements = [], condition
         detail.blockers.push('前置 ' + labelOf(issue) + ' 的交付条件无法核实：' + (condition.reason ?? condition.basis ?? condition.kind ?? '未知条件') + '，需由本仓负责人确认')
         outcome = { ...condition, status: 'unknown' }
       }
+      // A verified answer is applied only to the exact same condition/facts fingerprint.
+      // Shared closure evidence may list this dependent in affected even when another dependent opened it.
+      const closure = condition.kind === 'completion' && detail.closure && detail.closure.stateReason !== 'COMPLETED'
+        ? verified.find(entry => entry.kind === 'closure' && entry.dependencyKey === issue.key
+          && (entry.dependentKey == null || entry.dependentKey === dependentKey || (Array.isArray(entry.affected) && entry.affected.includes(dependentKey)))
+          && entry.fingerprint === closureFingerprint({ dependencyKey: issue.key, closure: detail.closure }))
+        : null
+      const conditionMatch = closure || verified.find(entry => entry.kind === 'condition' && entry.dependencyKey === issue.key
+        && (entry.dependentKey == null || entry.dependentKey === dependentKey)
+        && entry.fingerprint === conditionFingerprint({ itemKey: dependentKey, dependencyKey: issue.key, condition: outcome }))
+      if (conditionMatch) outcome = { ...outcome, verification: conditionMatch }
+      if (conditionMatch && (conditionMatch.answer?.outcome === 'satisfied' || conditionMatch.answer?.outcome === 'not-required')) {
+        detail.blockers.splice(baseline)
+        outcome = { ...outcome, status: 'ready' }
+      } else if (conditionMatch && !closure && conditionMatch.answer?.outcome === 'not-satisfied') {
+        outcome = { ...outcome, status: 'waiting' }
+      }
       record(outcome)
     }
     detail.status = detail.blockers.length === 0 ? 'ready' : hasUnknown ? 'unknown' : 'waiting'
     details.push(detail)
   }
-  return { details, unresolved }
+  const remainingUnresolved = []
+  for (const entry of unresolved) {
+    const condition = {
+      kind: entry.kind ?? 'condition', basis: entry.basis ?? null, name: entry.name ?? null,
+      version: entry.version ?? null, export: entry.export ?? null, error: entry.error ?? null,
+      reason: entry.blocker ?? entry.error ?? null,
+    }
+    const match = verified.find(item => item.kind === 'condition' && item.dependencyKey === entry.dependencyKey
+      && (item.dependentKey == null || item.dependentKey === dependentKey)
+      && item.fingerprint === conditionFingerprint({ itemKey: dependentKey, dependencyKey: entry.dependencyKey, condition }))
+    if (match && (match.answer?.outcome === 'satisfied' || match.answer?.outcome === 'not-required')) continue
+    remainingUnresolved.push(match ? { ...entry, verification: match } : entry)
+  }
+  return { details, unresolved: remainingUnresolved }
 }
 
 export function dependencyBlockersOf(result) {
   const blockers = []
   for (const detail of result.details) for (const blocker of detail.blockers) blockers.push(blocker)
-  for (const item of result.unresolved) blockers.push(item.blocker)
+  for (const item of result.unresolved) {
+    const release = item.verification?.answer?.outcome === 'satisfied' || item.verification?.answer?.outcome === 'not-required'
+    if (!release) blockers.push(item.blocker)
+  }
   return blockers
 }
