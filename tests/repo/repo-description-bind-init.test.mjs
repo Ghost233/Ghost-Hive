@@ -134,7 +134,7 @@ test('绑定初始化负责人不可用或投递失败不丢绑定配置，记�
 test('关闭外部记忆时绑定初始化仍工作：负责人只读且无需 OpenViking 适配器', async () => {
   const h = createHarness({ mode: 'single' })
   try {
-    assert.equal(h.consult.memoryOverview().adapterConfigured, false)
+    assert.equal(h.consult.memoryOverview, undefined)
     h.store.updateSpace({ spaceId: h.spaces.spaceId, repoDescriptionInitOnBind: true })
     const started = await h.service.initializeRepositoryDescriptionOnBind({ spaceId: h.spaces.spaceId, workspaceId: 'ws-main' })
     assert.equal(started.status, 'pending')

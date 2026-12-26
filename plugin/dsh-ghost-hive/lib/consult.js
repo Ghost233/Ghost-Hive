@@ -10,19 +10,13 @@
 // - Non-waking status notices reuse native Agent.inject (next-step inbox).
 // - Consultations are investigation/advice only: they never take a formal ticket
 //   slot or modify the repository checkout; formal new work goes to the space manager.
-// - External memory is gated per space: no adapter-attested scope exists, so a
-//   managed owner session is always pinned to `off` (resolver plus verified
-//   override) and the consultation says long-term memory is degraded. Hive
-//   never implements a memory store of its own.
 
 import fs from 'node:fs'
 import { matchesBinding } from './workspace.js'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { allSpaceRepos, resolveRepository, repositoryKey } from './multi-repo.js'
-import { resolveOwnerConfigTarget } from './store.js'
-import { assessMemoryScope, memoryCharterText, memoryEnvelope, registerMemoryPolicyResolver } from './memory.js'
-import { spaceLifecycleOf } from './store.js'
+import { resolveOwnerConfigTarget, spaceLifecycleOf } from './store.js'
 
 export class ConsultError extends Error {
   constructor(code, message) {
@@ -78,7 +72,7 @@ function ownerProfile(owner) {
   }
 }
 
-function ownerCharterMessage(space, repo, profile, memory) {
+function ownerCharterMessage(space, repo, profile) {
   const charter = {
     spaceId: space.id,
     ownerId: repo.owner.id,
@@ -92,11 +86,10 @@ function ownerCharterMessage(space, repo, profile, memory) {
     workspaceId: repo.workspaceId,
     devBranch: repo.devBranch?.name ?? null,
     formalSlotUsed: false,
-    memory: memoryEnvelope(memory.assessment, memory.enforcement),
   }
   const duty = profile.responsibility || '回答需求与技术咨询、分析模块边界与测试策略；可委派临时子代理做只读调查。'
   const supplement = profile.supplement ? `\n补充提示：${profile.supplement}` : ''
-  const text = `[HIVE-OWNER-CHARTER] ${JSON.stringify(charter)}\n你是仓库「${repo.repoName}」的永久负责人（同一原生会话），显示名「${profile.displayName}」。职责：${duty}${supplement}\n不直接承担正式开发、不修改主检出、不占用正式工单名额；正式新增开发工作须交空间总管通过 GitHub Issue 接管。${memoryCharterText(memory.assessment, memory.enforcement)}答复每条咨询时单独输出一行 HIVE-REPLY {"consultId":"...","answer":"..."}。`
+  const text = `[HIVE-OWNER-CHARTER] ${JSON.stringify(charter)}\n你是仓库「${repo.repoName}」的永久负责人（同一原生会话），显示名「${profile.displayName}」。职责：${duty}${supplement}\n不直接承担正式开发、不修改主检出、不占用正式工单名额；正式新增开发工作须交空间总管通过 GitHub Issue 接管。答复每条咨询时单独输出一行 HIVE-REPLY {"consultId":"...","answer":"..."}。`
   return noticeMessage(
     [{ type: 'text', text }],
     { kind: STATUS_KIND, form: 'notice', summary: `Hive 负责人身份与咨询边界：${repo.repoName}` },
@@ -188,13 +181,12 @@ function validateLedger(ledger) {
   return ledger
 }
 
-export function createConsultService({ ctx, store, stateDir, assertCoordinator = null, memoryServiceProvider = () => null, memoryAdapter = null }) {
+export function createConsultService({ ctx, store, stateDir, assertCoordinator = null }) {
   fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 })
   const ledgerPath = path.join(stateDir, 'consults.json')
   let ledger = fs.existsSync(ledgerPath)
     ? validateLedger(JSON.parse(fs.readFileSync(ledgerPath, 'utf8')))
-    : { version: 1, consults: {}, replies: {}, notices: {}, orphanReplies: [], ownerCharters: {}, memory: {} }
-  if (ledger.memory === undefined || ledger.memory === null) ledger.memory = {}
+    : { version: 1, consults: {}, replies: {}, notices: {}, orphanReplies: [], ownerCharters: {} }
   if (!fs.existsSync(ledgerPath)) persist()
 
   function persist() {
@@ -206,21 +198,15 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
   const ownerSessions = new Map()
   const ownerSpaceBySession = new Map()
   const ownerRepoBySession = new Map()
-  let ownerMappingVersion = 0
   function rememberOwnerSession(sessionId, spaceId, repo = null) {
     if (repo) ownerRepoBySession.set(sessionId, repositoryKey(repo))
-    if (ownerSpaceBySession.get(sessionId) === spaceId) return
     ownerSpaceBySession.set(sessionId, spaceId)
-    ownerMappingVersion += 1
   }
   function forgetOwnerSession(sessionId) {
     const id = String(sessionId ?? '')
-    const existed = ownerSessions.delete(id) || ownerSpaceBySession.delete(id) || ownerRepoBySession.delete(id)
-    seenRecallPrompts.delete(id)
-    if (existed) ownerMappingVersion += 1
-  }
-  function primaryMemoryRepo(space) {
-    return space.repo ?? space.homeRepo ?? allSpaceRepos(space)[0] ?? null
+    ownerSessions.delete(id)
+    ownerSpaceBySession.delete(id)
+    ownerRepoBySession.delete(id)
   }
   for (const space of store.listSpaces()) {
     for (const repo of allSpaceRepos(space)) {
@@ -249,149 +235,6 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
     enqueue(work).catch(err => { if (err?.code !== 'CLEARED') ctx.logger.warn('dsh-ghost-hive consult: ' + (err?.stack ?? err)) })
   }
 
-  function currentMemoryService() {
-    // Resolved lazily: the optional memory plugin may mount after Hive.
-    return typeof memoryServiceProvider === 'function' ? memoryServiceProvider() : memoryServiceProvider
-  }
-
-  let policyResolver = null
-  // Overrides Hive wrote (or found) per owner session, so scope exit can restore
-  // the previous own policy instead of leaving an off override behind.
-  const enforcedOverrides = new Map()
-  // Managed owner sessions are always `off`: there is no adapter-attested scope,
-  // and a previous ledger value must never relax this after a restart. Ordinary
-  // sessions are left untouched.
-  function resolveOwnerPolicy(sessionId) {
-    return currentOwnerRepo(String(sessionId ?? '')) ? 'off' : 'normal'
-  }
-  // policy.mjs getOwnPolicy checks overrides BEFORE resolvers, so an existing
-  // normal/read-only override for the owner would mask the resolver's off.
-  // Verify the effective policy and, when needed, use the plugin's own
-  // setSessionPolicy, verifying the result took effect.
-  function enforceOwnerPolicies(memoryService) {
-    const ownerIds = [...ownerSpaceBySession.keys()].filter(sessionId => currentOwnerRepo(sessionId) !== null)
-    if (ownerIds.length === 0) return { applied: true, via: policyResolver?.via ?? null, mode: 'resolver' }
-    if (typeof memoryService.getSessionPolicy !== 'function') {
-      return { applied: false, via: policyResolver?.via ?? null, mode: 'degraded', error: '记忆服务无法读取实际会话策略，不能确认 off 生效' }
-    }
-    const blocked = []
-    let overridden = 0
-    for (const sessionId of ownerIds) {
-      let effective
-      try { effective = memoryService.getSessionPolicy(sessionId) } catch (error) { blocked.push({ sessionId, error: String(error?.message ?? error) }); continue }
-      if (effective === 'off') continue
-      if (typeof memoryService.setSessionPolicy !== 'function') { blocked.push({ sessionId, effective, error: '不支持 setSessionPolicy' }); continue }
-      if (!enforcedOverrides.has(sessionId)) {
-        const previous = typeof memoryService.getOwnSessionPolicy === 'function'
-          ? memoryService.getOwnSessionPolicy(sessionId)
-          : memoryService.getPolicySnapshot?.()?.overrides?.[sessionId] ?? null
-        enforcedOverrides.set(sessionId, previous ?? null)
-      }
-      let returned
-      try { returned = memoryService.setSessionPolicy(sessionId, 'off') } catch (error) { blocked.push({ sessionId, effective, error: String(error?.message ?? error) }); continue }
-      let after
-      try { after = memoryService.getSessionPolicy(sessionId) } catch (error) { blocked.push({ sessionId, effective, error: String(error?.message ?? error) }); continue }
-      if (after !== 'off') blocked.push({ sessionId, effective, returned, after, error: '覆盖后实际策略仍不是 off' })
-      else overridden += 1
-    }
-    if (blocked.length > 0) {
-      return { applied: false, via: policyResolver?.via ?? null, mode: 'degraded', error: blocked.map(item => `${item.sessionId}: ${item.error}`).join('; '), blocked }
-    }
-    const via = [policyResolver?.applied ? 'registerPolicyResolver' : null, overridden > 0 ? 'setSessionPolicy' : null].filter(Boolean).join('+') || null
-    return { applied: true, via, mode: 'enforced', overridden }
-  }
-  function ensureMemoryEnforcement() {
-    const memoryService = currentMemoryService()
-    if (!memoryService) return { applied: false, via: null, mode: 'unavailable' }
-    if (!(policyResolver?.service === memoryService && policyResolver.applied && policyResolver.version === ownerMappingVersion)) {
-      // A changed owner map needs a fresh registration so the plugin re-evaluates
-      // live agents and (re)installs its policy guard for the new owner session.
-      if (policyResolver?.dispose) { try { policyResolver.dispose() } catch { /* ignore */ } }
-      const registered = registerMemoryPolicyResolver({ memoryService, resolve: resolveOwnerPolicy })
-      policyResolver = { service: memoryService, version: ownerMappingVersion, ...registered }
-    }
-    const enforced = enforceOwnerPolicies(memoryService)
-    return {
-      ...enforced,
-      ...(policyResolver?.applied ? { resolverApplied: true } : { resolverApplied: false, resolverError: policyResolver?.error ?? null }),
-    }
-  }
-
-  // Disposer follows the Hive plugin scope: restore any own policy Hive changed.
-  if (typeof ctx.effect === 'function') {
-    ctx.effect(() => () => {
-      if (policyResolver?.dispose) { try { policyResolver.dispose() } catch { /* ignore */ } }
-      policyResolver = null
-      const memoryService = currentMemoryService()
-      if (memoryService) {
-        for (const [sessionId, previous] of enforcedOverrides) {
-          try {
-            if (previous === null) memoryService.clearSessionPolicy?.(sessionId)
-            else memoryService.setSessionPolicy?.(sessionId, previous)
-          } catch { /* best effort on scope exit */ }
-        }
-      }
-      enforcedOverrides.clear()
-    }, 'dsh-ghost-hive.memoryPolicy()')
-  }
-
-  // One decision per consultation: diagnose the external memory plugin's
-  // workspace configuration, require adapter-attested scope, then enforce the
-  // owner session policy through the plugin's own service. Kept in the ledger
-  // so the choice is auditable later. Fails closed when a mounted memory plugin
-  // cannot be constrained, so no turn can recall a shared user root.
-  const spaceMemoryState = {} // spaceId -> { adapterRecall: boolean, verdict, lastRecall }
-
-  async function evaluateSpaceMemory(space, { sessionId = null, writeLedger = true, repo = null, opEpoch = epoch } = {}) {
-    const memoryService = currentMemoryService()
-    const targetRepo = repo ?? primaryMemoryRepo(space)
-    const workspacePath = targetRepo?.workspacePath ?? process.cwd()
-    let assessment = assessMemoryScope({ workspacePath, memoryService })
-    if (memoryAdapter && assessment.verdict !== 'memory-disabled') {
-      const adapterScope = memoryAdapter.configured ? await memoryAdapter.statusForSpace(space) : { verdict: 'unconfigured' }
-      assessment = assessMemoryScope({ workspacePath, memoryService, adapterScope })
-    }
-    assertCurrentEpoch(opEpoch)
-    if (sessionId) rememberOwnerSession(sessionId, space.id, targetRepo)
-    let enforcement = { applied: false, via: null, mode: assessment.policyMode }
-    if (assessment.policyMode) {
-      // ensureMemoryEnforcement verifies the EFFECTIVE policy (override included)
-      // and fails closed when the official plugin policy cannot be pinned to off.
-      const enforced = ensureMemoryEnforcement()
-      enforcement = { applied: enforced.applied === true, via: enforced.via ?? null, mode: assessment.policyMode }
-      if (!enforced.applied) enforcement.error = [enforced.error, enforced.resolverError].filter(Boolean).join('; ') || '无法确认负责人会话记忆策略为 off'
-    } else if (assessment.adapterRecall === true) {
-      // No official plugin mounted: nothing to configure on it; the adapter is
-      // the verified memory path.
-      enforcement = { applied: true, via: 'hive-memory-adapter', mode: assessment.policyMode }
-    }
-    const record = {
-      at: new Date().toISOString(),
-      verdict: assessment.verdict,
-      isolation: assessment.isolation,
-      adapterRecall: assessment.adapterRecall === true,
-      policyMode: assessment.policyMode,
-      policyApplied: enforcement.applied === true,
-      policyVia: enforcement.via ?? null,
-      ...(enforcement.error ? { policyError: enforcement.error } : {}),
-      reason: assessment.reason,
-      ...(assessment.adapterScope ? { adapterScope: assessment.adapterScope, scopeProbes: assessment.scopeProbes ?? null } : {}),
-      diagnosticPeerId: assessment.diagnosticPeerId,
-      diagnosticRecallPeerScope: assessment.diagnosticRecallPeerScope,
-      sharedUserRootRisk: assessment.sharedUserRootRisk,
-      configFiles: assessment.configFiles,
-    }
-    spaceMemoryState[space.id] = { ...(spaceMemoryState[space.id] ?? {}), adapterRecall: record.adapterRecall && record.policyApplied === true, verdict: record.verdict, at: record.at, ...(assessment.adapterScope ? { peerId: assessment.adapterScope.peerId } : {}) }
-    if (writeLedger) {
-      ledger.memory[space.id] = record
-      persist()
-    }
-    if (assessment.policyMode && enforcement.applied !== true) {
-      throw new ConsultError('MEMORY_POLICY_UNAVAILABLE', `无法将负责人会话的记忆策略设为 ${assessment.policyMode}：${enforcement.error ?? '未知原因'}。已停止可能召回共享根记忆的咨询路径。`)
-    }
-    return { assessment, enforcement, record }
-  }
-  const memoryDecision = (space, sessionId, repo, opEpoch) => evaluateSpaceMemory(space, { sessionId, writeLedger: true, repo, opEpoch })
 
   async function ensureLiveAgent(sessionId) {
     const live = ctx.agents.get(sessionId)
@@ -433,7 +276,7 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
   // consultations never rewrite the space binding. Home Repo spaces key the
   // ledger per repository workspace so each repository owner charter is
   // tracked separately.
-  async function applyOwnerCharter(space, repo, ownerSessionId, { strict, memory, opEpoch }) {
+  async function applyOwnerCharter(space, repo, ownerSessionId, { strict, opEpoch }) {
     const profile = ownerProfile(repo.owner)
     const charterKey = `${space.id}:${repo.workspaceId}`
     const applied = ledger.ownerCharters[charterKey]
@@ -441,7 +284,7 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
     try {
       const agent = await ensureLiveAgent(ownerSessionId)
       assertCurrentEpoch(opEpoch)
-      agent.inject(ownerCharterMessage(space, repo, profile, memory))
+      agent.inject(ownerCharterMessage(space, repo, profile))
       ledger.ownerCharters[charterKey] = { ownerId: repo.owner.id, revision: profile.revision, appliedAt: new Date().toISOString() }
       persist()
       return true
@@ -489,9 +332,8 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
       if (!workspace.sessionIds?.includes(existing)) throw new ConsultError('OWNER_SESSION_UNAVAILABLE', '负责人会话已不属于绑定工作区，请先核对。')
       ownerSessions.set(existing, spaceId)
       rememberOwnerSession(existing, spaceId, repo)
-      const memory = await memoryDecision(space, existing, repo, opEpoch)
-      await applyOwnerCharter(space, repo, existing, { strict: false, memory, opEpoch })
-      return { space, ownerSessionId: existing, createdSession: false, memory }
+      await applyOwnerCharter(space, repo, existing, { strict: false, opEpoch })
+      return { space, ownerSessionId: existing, createdSession: false }
     }
     const created = await ctx.sessionController.create({ workspaceId: repo.workspaceId })
     assertCurrentEpoch(opEpoch)
@@ -501,13 +343,12 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
     const liveSession = ctx.sessions.get(ownerSessionId)
     if (liveSession === undefined) throw new ConsultError('OWNER_SESSION_UNAVAILABLE', `新建负责人会话未处于活跃状态：${ownerSessionId}`)
     ctx.permissionPresets.set(liveSession, 'read-only')
-    const memory = await memoryDecision(space, ownerSessionId, repo, opEpoch)
-    await applyOwnerCharter(space, repo, ownerSessionId, { strict: true, memory, opEpoch })
+    await applyOwnerCharter(space, repo, ownerSessionId, { strict: true, opEpoch })
     store.setOwnerSession({ spaceId, sessionId: ownerSessionId, workspaceId: repo.workspaceId })
     ownerSessions.set(ownerSessionId, spaceId)
     rememberOwnerSession(ownerSessionId, spaceId, repo)
     persist()
-    return { space, ownerSessionId, createdSession: true, memory }
+    return { space, ownerSessionId, createdSession: true }
   }
 
   function nativeInboxHasRequest(sessionId, requestId) {
@@ -583,7 +424,7 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
       return { ...outcome, duplicate: false, retried: true, consultId, ownerRequestId, ownerSessionId: existing.ownerSessionId, ownerId: existing.ownerId, createdSession: false, status: outcome.status, formalSlotUsed: false }
     }
 
-    const { ownerSessionId, createdSession, memory } = await ensureOwnerSessionLocked(space, repo, opEpoch)
+    const { ownerSessionId, createdSession } = await ensureOwnerSessionLocked(space, repo, opEpoch)
     assertCurrentEpoch(opEpoch)
     const sourceWorkspace = ctx.workspaceRegistry.list().find(item => Array.isArray(item.sessionIds) && item.sessionIds.includes(fromSessionId))
     const fromLabel = typeof input.fromLabel === 'string' && input.fromLabel.trim() !== '' ? input.fromLabel.trim() : fromSessionId
@@ -599,14 +440,12 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
       fromLabel,
       toSessionId: ownerSessionId,
       ownerId: repo.owner.id,
-      memory: memoryEnvelope(memory.assessment, memory.enforcement),
     })
     const record = {
       consultId, ownerRequestId, spaceId: space.id, ownerId: repo.owner.id, ownerSessionId, repositoryWorkspaceId: repo.workspaceId,
       targetWorkspaceId: sourceWorkspace?.id ?? repo.workspaceId,
       fromSessionId, fromLabel, question, ticket, envelope,
       createdAt: new Date().toISOString(), status: 'queued', delivered: false, attempts: 0, replyId: null,
-      memory: { verdict: memory.record.verdict, isolation: memory.record.isolation, policyMode: memory.record.policyMode, policyApplied: memory.record.policyApplied, adapterRecall: memory.record.adapterRecall === true, sharedUserRootRisk: memory.record.sharedUserRootRisk ?? null },
     }
     ledger.consults[consultId] = record
     persist()
@@ -734,7 +573,6 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
     if (envelopes.length > 0) schedule(opEpoch => handleOwnerAssistant(session.id, event, envelopes, opEpoch))
   })
 
-  const seenRecallPrompts = new Map() // sessionId -> last recalled prompt text
   function currentOwnerRepo(sessionId) {
     const space = store.getSpace(ownerSpaceBySession.get(sessionId))
     if (!space) { forgetOwnerSession(sessionId); return null }
@@ -752,86 +590,7 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
     }
     return repo
   }
-  function currentOwnerSpace(sessionId) {
-    return currentOwnerRepo(sessionId) ? store.getSpace(ownerSpaceBySession.get(sessionId)) : null
-  }
 
-  function promptTextOf(messages) {
-    return (Array.isArray(messages) ? messages : [])
-      .filter(m => m?.role === 'user')
-      .map(m => (Array.isArray(m.content) ? m.content : []).filter(b => b?.type === 'text' && typeof b.text === 'string').map(b => b.text).join(''))
-      .filter(t => t && !t.includes('<hive-memory-context>') && !t.includes('<system-reminder>'))
-      .join('\n')
-      .trim()
-  }
-
-  // Verified scoped recall only: `<hive-memory-context>` is added by Hive's
-  // adapter, never by the official plugin (whose owner policy stays `off`).
-  // Every failure path leaves `decision` unchanged so the ordinary consultation
-  // still runs.
-  ctx.on('agent/pre-step', async ({ agent, messages }, next) => {
-    const opEpoch = epoch
-    const decision = await next()
-    try {
-      if (opEpoch !== epoch || decision?.kind !== 'enter' || !memoryAdapter) return decision
-      const sessionId = String(agent?.session?.id ?? '')
-      if (!ownerSpaceBySession.has(sessionId)) return decision
-      if (!currentOwnerRepo(sessionId)) return decision
-      const spaceId = ownerSpaceBySession.get(sessionId)
-      if (spaceId === undefined) return decision
-      const promptText = promptTextOf(messages)
-      if (!promptText || seenRecallPrompts.get(sessionId) === promptText) return decision
-      seenRecallPrompts.set(sessionId, promptText)
-      const space = currentOwnerSpace(sessionId)
-      const repo = currentOwnerRepo(sessionId)
-      if (!space || !repo) return decision
-      const evaluated = await evaluateSpaceMemory(space, { sessionId, writeLedger: false, repo, opEpoch })
-      if (evaluated.assessment.adapterRecall !== true) return decision
-      const result = await memoryAdapter.recall(spaceId, promptText)
-      if (opEpoch !== epoch || currentOwnerSpace(sessionId)?.id !== spaceId) return decision
-      if (!result.ok) {
-        spaceMemoryState[spaceId] = { ...(spaceMemoryState[spaceId] ?? {}), adapterRecall: false, lastRecall: { at: new Date().toISOString(), ok: false, reason: result.reason } }
-        return decision
-      }
-      spaceMemoryState[spaceId] = { ...(spaceMemoryState[spaceId] ?? {}), lastRecall: { at: new Date().toISOString(), ok: true, entryCount: result.entryCount } }
-      const peer = evaluated.assessment.adapterScope?.peerId ?? ''
-      const body = [
-        `<hive-memory-context space="${spaceId}" peer="${peer}" count="${result.entryCount}">`,
-        '以下记忆来自本空间已核实作用域的外部记忆（共享用户根已排除）。历史结论仅作线索，与当前仓库证据冲突时以当前仓库为准。',
-        result.rendered || '（本空间暂无匹配记忆条目）',
-        '</hive-memory-context>',
-      ].join('\n')
-      const injected = deepFreeze({
-        id: randomUUID(),
-        role: 'user',
-        content: [{ type: 'text', text: body }],
-        source: { kind: 'hive-memory', form: 'recall', plugin: 'dsh-ghost-hive' },
-      })
-      return { ...decision, messages: [...(decision.messages ?? []), injected] }
-    } catch (error) {
-      if (error?.code !== 'CLEARED') ctx.logger.warn(`dsh-ghost-hive: scoped memory recall skipped (${String(error?.message ?? error)})`)
-      return decision
-    }
-  }, { prepend: true })
-
-  async function searchOwnerMemory({ sessionId, query }) {
-    const opEpoch = epoch
-    const repo = currentOwnerRepo(sessionId)
-    const space = repo ? store.getSpace(ownerSpaceBySession.get(sessionId)) : null
-    const spaceId = space?.id ?? null
-    if (!spaceId) return { ok: false, spaceId: null, entries: [], reason: '仅负责人原生会话可使用本空间记忆检索；普通会话不使用此工具。' }
-    if (!space || !memoryAdapter?.configured) return { ok: false, spaceId, entries: [], reason: '外部记忆适配器未配置。' }
-    try {
-      const evaluated = await evaluateSpaceMemory(space, { sessionId, writeLedger: false, repo, opEpoch })
-      if (evaluated.assessment.adapterRecall !== true) return { ok: false, spaceId, entries: [], reason: evaluated.assessment.reason }
-      const result = await memoryAdapter.recall(spaceId, String(query ?? ''))
-      assertCurrentEpoch(opEpoch)
-      if (currentOwnerSpace(sessionId)?.id !== spaceId) return { ok: false, spaceId: null, entries: [], reason: '负责人会话归属已变化。' }
-      return { ...result, spaceId }
-    } catch (error) {
-      return { ok: false, spaceId, entries: [], reason: String(error?.message ?? error) }
-    }
-  }
 
   return {
     /**
@@ -840,13 +599,10 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
      */
     clearAll() {
       epoch += 1
-      ledger = { version: 1, consults: {}, replies: {}, notices: {}, orphanReplies: [], ownerCharters: {}, memory: {} }
+      ledger = { version: 1, consults: {}, replies: {}, notices: {}, orphanReplies: [], ownerCharters: {} }
       ownerSessions.clear()
       ownerSpaceBySession.clear()
       ownerRepoBySession.clear()
-      seenRecallPrompts.clear()
-      for (const spaceId of Object.keys(spaceMemoryState)) delete spaceMemoryState[spaceId]
-      ownerMappingVersion += 1
       persist()
     },
     submitConsultation(input) { return enqueue(opEpoch => submitConsultationLocked(input, opEpoch)).catch(err => { if (err?.code === 'CLEARED') return { accepted: false, cleared: true, status: 'cleared' }; throw err }) },
@@ -886,20 +642,10 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
         return result
       })
     },
-    ensureMemoryEnforcement,
     spaceForOwnerSession(sessionId) {
       const id = String(sessionId ?? '')
       return currentOwnerRepo(id) ? ownerSpaceBySession.get(id) ?? null : null
     },
-    memoryOverview() {
-      return {
-        adapterConfigured: memoryAdapter?.configured === true,
-        spaces: structuredClone(spaceMemoryState),
-        adapterLastStatus: memoryAdapter?.lastStatus ?? {},
-        ledgerMemory: structuredClone(ledger.memory ?? {}),
-      }
-    },
-    searchOwnerMemory,
     retryReply({ spaceId, replyId }) {
       return enqueue(opEpoch => {
         const reply = ledger.replies[replyId]
@@ -926,7 +672,6 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
         pendingReplyCount: replies.filter(item => item.routed !== true).length,
         consults: structuredClone(consults),
         replies: structuredClone(replies),
-        memory: ledger.memory[spaceId] ? structuredClone(ledger.memory[spaceId]) : null,
         orphanReplyCount: ledger.orphanReplies.length,
       }
     },

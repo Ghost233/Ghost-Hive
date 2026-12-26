@@ -7,7 +7,7 @@
 - `hive_list_spaces`：只读列出空间、协调仓（主会话归属）、业务仓及已保存的绑定信息。
 - `hive_consult_owner`：在绑定仓库工作区内向唯一仓库负责人发起调查咨询；首次咨询创建负责人原生会话并固定 `read-only` 权限预设，此后复用。多来源排队、同 `consultId` 幂等去重、负责人 `HIVE-REPLY` 答复回投发起会话；不占正式工单名额。
 - `hive_update_owner`：原位编辑负责人的显示名称、短文本头像、职责与补充提示，保留负责人 ID、原生会话、权限和工具行为；不创建会话，不调用生图，变更在后续咨询中生效。仅接受目标空间绑定工作区内的原生会话调用，拒绝无来源、其他空间来源、负责人自身及其下层执行者。
-- `hive_space_memory_search`：按**调用方会话所属空间**检索已核实的外部记忆作用域；空间不从参数读取，非负责人会话或记忆降级时返回不可用原因。
+
 - `hive_list_ready_queue`：只读列出所有空间共享的就绪队列与逐项排序理由；依次比较人工优先级、有效可解锁数、受信续做标记、就绪时间、完整仓库与编号，依赖未满足的工单不参与，不调用模型。结果分为可派发、未授权就绪项和已暂缓项；只有可派发段交给后续名额补位。
 - `hive_takeover_issue`：在绑定工作区的原生主会话中按完整引用接管 GitHub 工单。计划中的前置依赖按产物核对：上游 `Hive-Artifact` 声明产物路径、摘要与证据，下游 `Hive-Requires` 声明前置引用、产物名、最低版本与可选接口；产物可读、摘要匹配、版本满足、接口存在且来源未过期才放行，并展示版本与证据。父单默认展开明确关联且未完成的各级子单（原生 sub-issues、正文任务清单、明确标注的子单行），按完整仓库标识 + 编号去重；已关单只作证据，正文普通引用不派发，未绑定或归属不明项列入缺口待核实。可用「只处理 #N」「排除 #N」「只接管主单」限定范围。每项纳入工单各存一条记录，根记录保存执行计划，全部记录共享同一主会话并一次原子提交。
 - `hive_recover_issue_execution`：写入前先验证当回合真实用户原话（唯一完整引用与参数相符、动作上限不高于原话；疑问/转述/否定拒绝）与调用方身份（目标仓空间已登记主会话或本工单当前执行会话；子代理/历史会话无权），拒绝零副作用。仅响应用户明确的单工单恢复指令（如「恢复 owner/repo#N 的派单」）。默认 action=inspect 只从真实原生输入核对现场：回填丢失回执、保守保留人工停止与待决、状态不明标为待核实，绝不发送新指令；action=redispatch 需同指令明确授权且投递持有持久化原生「从未受理」判定（拒绝/已核实撤回）或登记证明从未发起投递——有限日志/队列的缺席不成立（旧键原样保留，新稳定键同一会话恰投一次，不双跑，锁内原会话约束防竞态另开）；action=reopen 需明确要求另开、原会话证明不可找回且工作树保全门槛通过（登记路径、同 Git 公共目录、登记分支、执行基线为 HEAD 祖先、原生列表可读且无在跑占用；矛盾/不明保留原登记）。Host 重启与关闭页面不会调用本工具、不会自动恢复任何工单；恢复单个工单不影响其他独立推进的工单。
@@ -182,14 +182,3 @@ GitHub 离线（T54a）不新增模型可见工具：已授权且上下文完整
 - **缓存归属**：Hive 缓存固定在 `<stateDir>/hive-cache`，目录内由插件写入 `.dsh-ghost-hive-owner.json` 归属标记。清除时只删除带该标记的普通目录；缓存根是符号链接、归属标记是符号链接、标记缺失或不符、`<stateDir>/cache` 等其他目录一律保留不动。
 - **外部资源不受影响**：卸载或显式清除均不删除 DSH 原生会话与工作区、Git 仓库与分支、工作树目录及其文件、GitHub Issue/PR、外部记忆或项目构建测试资源。清除缓存时不跟随指向外部的符号链接。
 - **不提供配置导入导出**：保留本机已有配置即可。
-
-跨次咨询记忆（T26b / #32）：咨询不自建记忆存储，也不修改官方 OpenViking 记忆插件代码。官方插件只提供会话策略（`normal`/`read-only`/`off`），且其服务连接（account/apiKey）是进程级的，不能按会话 cwd 切空间，因此 Hive 通过可选的可信记忆适配器（`lib/memory-adapter.js`）直接访问外部 OpenViking 持久化与检索 API，并把官方插件策略在负责人会话上固定为 `off`。
-
-**默认关闭与降级**：未配置 `memoryAdapter`（或 `memoryAdapter.enabled=false`）时，与上一版一致：受管负责人会话经 `registerPolicyResolver` + `setSessionPolicy` 覆盖（处理插件先查 overrides 再查 resolver 的行为并核对实际 `getSessionPolicy`）固定为 `off`，普通会话不动；每次决策写入 `consults.json` 的 `memory` 段。官方策略无法固定为 `off` 时抛出 `MEMORY_POLICY_UNAVAILABLE` 失败关闭；官方插件未挂载且适配器未配置时如实报告 `memory-unavailable`，普通咨询照常。
-
-**已核实作用域召回（可选开启）**：在 overlay 配置 `memoryAdapter: { endpoint, adminKey, enabled?, scoreThreshold? }`，指向 `api_key` 模式的外部 OpenViking 服务：
-- 适配器按空间开通独立 OpenViking 账户与个人 `user_key`（服务端绑定 `(account_id, user_id)`，忽略 `X-OpenViking-Account/User` 头），绑定持久化到 `<stateDir>/memory-bindings.json`（`0600`，仓库外）。
-- 放行召回前做在线负/正探针：本空间 peer `find` 200、跨 peer `find` 401/403、带伪造身份头的跨用户 `find` 401/403；`trusted` 等不强制隔离的服务器会被判为 `unverified`。
-- 召回请求固定携带绑定 `apiKey`、`X-OpenViking-Actor-Peer: <绑定 peerId>`、`peer_scope: 'actor'` 与 `exclude_uris: [<userRoot>/memories]`（排除用户根 `origin=self` 共享记忆；实测 `peer_scope: 'actor'` 单独不能排除用户根）。
-- 上下文以 `<hive-memory-context space="..." peer="...">`（`source.kind='hive-memory'`）注入，官方插件仍 `off` 故不会注入 `<openviking-context>`；负责人直接从原生会话列表打开发言同样生效。
-- 仓库 `.openviking/config*.json` 仅作诊断与安全方向 opt-out（`version: 1` 且 `recall.enabled: false` → `memory-disabled`），仓库里的 `peer.id` 或 `peer_scope` 不能授权召回。OpenViking 断连、适配器禁用、探针失败时判 `memory-degraded`（`adapterRecall=false`），官方插件策略仍为 `off`，普通咨询照常送达与答复；OpenViking 恢复后无需重启 Host 即可自动恢复已核实召回。章程要求历史结论只作线索，冲突时以当前仓库证据为准并说明纠正。`hive_space_memory_search` 同样仅走已核实作用域，不可跨空间检索。

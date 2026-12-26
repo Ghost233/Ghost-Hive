@@ -1,6 +1,5 @@
 import fs from 'node:fs'
 import http from 'node:http'
-import crypto from 'node:crypto'
 
 const args = process.argv.slice(2)
 const arg = name => { const i = args.indexOf(name); return i >= 0 ? args[i + 1] : undefined }
@@ -8,35 +7,6 @@ const port = Number(arg('--port') ?? 0)
 const readyFile = arg('--ready-file')
 const logFile = arg('--log')
 const apiKey = process.env.HIVE_MOCK_KEY ?? 'hive-binding-mock-key'
-const T26B = JSON.parse(process.env.T26B_MARKERS ?? '{}')
-const EMBED_DIM = 128
-const hashFeature = feature => Number(BigInt('0x' + crypto.createHash('sha256').update(feature).digest('hex').slice(0, 12)) % BigInt(EMBED_DIM))
-function embed(text) {
-  // Deterministic lexical-hash embedding (same shape as the T12c probe stub):
-  // markers map to stable dims so recall routing stays decidable, tokens add
-  // signed noise, CJK adds small positive weight. Not a semantic embedding.
-  const v = new Array(EMBED_DIM).fill(0)
-  const input = String(text ?? '')
-  for (const marker of Object.values(T26B)) if (input.includes(marker)) v[hashFeature(marker) || 1] += 12
-  const stripped = input.replace(/T26B-[A-Z]+-[A-Z]+-[0-9a-f]+/g, ' ')
-  const ascii = stripped.toLowerCase().match(/[a-z0-9_]{2,}/g) ?? []
-  for (const token of ascii) {
-    const h = hashFeature('a:' + token)
-    const sign = hashFeature('s:' + token) % 2 === 0 ? 1 : -1
-    v[h] += sign * 0.8
-  }
-  const cjk = [...stripped].filter(ch => /[\u3400-\u9fff]/u.test(ch))
-  for (const ch of cjk) v[hashFeature('c:' + ch)] += 0.25
-  for (let i = 0; i + 1 < cjk.length; i += 1) v[hashFeature('b:' + cjk[i] + cjk[i + 1])] += 0.25
-  const norm = Math.sqrt(v.reduce((sum, n) => sum + n * n, 0)) || 1
-  return v.map(n => Number((n / norm).toFixed(6)))
-}
-function sendJson(res, status, value) {
-  const body = JSON.stringify(value)
-  res.writeHead(status, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) })
-  res.end(body)
-}
-
 const state = { alphaSpaceId: null, betaSpaceId: null, consultSpaceId: null, consultRepoId: null, spaceIds: {}, gateHold: false, held: [], requests: 0, markerKinds: {} }
 
 function textOf(content) {
@@ -51,19 +21,12 @@ function findSpaceId(text) {
 
 function lastUserText(messages) {
   const users = (messages ?? []).filter(m => m?.role === 'user').map(m => textOf(m.content))
-  // Skip harness reminders AND plugin-injected recall context: routing must
-  // follow the real user prompt, not the recalled-memory text.
-  return users.findLast(t => !t.includes('<system-reminder>') && !t.includes('<openviking-context>')) ?? users.at(-1) ?? ''
+  return users.findLast(t => !t.includes('<system-reminder>')) ?? users.at(-1) ?? ''
 }
 
 function lastToolText(messages) {
   const tools = (messages ?? []).filter(m => m?.role === 'tool')
   return tools.length ? textOf(tools.at(-1).content) : ''
-}
-
-function lastToolCallName(messages) {
-  const last = (messages ?? []).findLast(m => m?.role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length > 0)
-  return last?.tool_calls.at(-1)?.function?.name ?? null
 }
 
 function parseLineEnvelope(text, marker) {
@@ -91,60 +54,9 @@ function latestCharter(messages) {
   return null
 }
 
-function ownerOrAckReply(messages, justExecutedTool, meta = {}) {
+function ownerOrAckReply(messages, justExecutedTool) {
   const users = (messages ?? []).filter(m => m?.role === 'user').map(m => textOf(m.content))
-  // `latest` = the real conversation prompt (skip harness reminders and injected
-  // recall context); `context` = the injected recall text for visibility checks.
-  const latest = users.findLast(t => !t.includes('<system-reminder>') && !t.includes('<openviking-context>')) ?? ''
-  const context = users.filter(t => t.includes('<openviking-context>')).join('\n')
-  const markerOf = name => Object.entries(T26B).find(([, v]) => context.includes(v))?.[0] ?? null
-  const t26bSeed = !justExecutedTool ? /T26B-SEED-(\w+)/.exec(latest) : null
-  if (t26bSeed) {
-    // Seed the space memory through the real OpenViking MCP write tool.
-    const markerValue = T26B.OWN
-    return { markerKind: 'memory-seed', tool: { name: 'mcp__openviking__write', arguments: { uri: 'viking://~/memories/entities/t26b-own.md', content: `# T26b space memory\n合成标记 ${markerValue}：本空间的跨次咨询记忆。`, mode: 'replace', wait: true } } }
-  }
-  if (justExecutedTool && lastToolCallName(messages) === 'mcp__openviking__write' && lastToolText(messages).includes('t26b-own.md')) {
-    const t = /T26B-SEED-(\w+)/.exec(users.findLast(t => t.includes('T26B-SEED')) ?? '')
-    return { markerKind: 'memory-seed-done', reply: `${t ? 'T26B-SEED-' + t[1] : 'T26B-SEED'} 已完成：合成标记已写入本空间长期记忆。` }
-  }
-  // Owner-side T26B answers are keyed on the consult envelope's consultId: the
-  // envelope (not the recalled context) is the conversation prompt here.
-  // Only the CURRENT prompt may drive owner behavior; replayed envelopes from
-  // earlier turns must not re-trigger their flows.
-  const envelopePayload = parseLineEnvelope(latest, '[HIVE-CONSULT-REQUEST]')
-  const recalledNow = Object.entries(T26B).filter(([, v]) => context.includes(v)).map(([k]) => k)
-  const memoryTools = Array.isArray(meta.memoryTools) ? meta.memoryTools : []
-  if (envelopePayload?.consultId === 'consult-mem-basics') {
-    return { markerKind: 'consult-request', reply: 'HIVE-REPLY ' + JSON.stringify({ consultId: 'consult-mem-basics', answer: `负责人答复：长期记忆已降级约束（${memoryTools.length === 0 ? '本会话无记忆工具' : '记忆工具仍在'}）；普通咨询答复：缓存策略以当前仓库与工单为准。` }) }
-  }
-  if (envelopePayload?.consultId === 'consult-mem-off') {
-    return { markerKind: 'consult-request', reply: 'HIVE-REPLY ' + JSON.stringify({ consultId: 'consult-mem-off', answer: '外部长期记忆当前不可用（未挂载或不可达），本回合未使用长期记忆；普通咨询照常回答。' }) }
-  }
-  if (envelopePayload?.consultId === 'consult-conflict-correction') {
-    // Correction flow: read the CURRENT repo file first, then answer from it.
-    if (justExecutedTool && lastToolText(messages).includes('FRESH')) {
-      return { markerKind: 'consult-request', reply: 'HIVE-REPLY ' + JSON.stringify({ consultId: 'consult-conflict-correction', answer: `负责人答复：当前仓库 docs/cache.md 明确（${T26B.FRESH}）：账号用户根记忆是共享的，不是每个空间的私有记忆。旧记忆本回合未被召回（长期记忆已降级），一律以当前仓库证据为准。` }) }
-    }
-    return { markerKind: 'repo-read', tool: { name: 'read', arguments: { file_path: `${JSON.parse(process.env.HIVE_WORKSPACE_PATHS ?? '{}').alpha ?? '/tmp'}/docs/cache.md` } } }
-  }
-  if (latest.includes('T26B-OWNER-DIRECT')) {
-    if (justExecutedTool) {
-      const denied = lastToolText(messages).includes('privacy mode (off)')
-      return { markerKind: 'owner-direct', reply: `负责人直接发言：记忆策略已受限为 off；${denied ? '记忆工具调用被宿主拒绝' : '记忆工具未被拒绝'}；未注入记忆上下文。普通咨询照常回答。` }
-    }
-    // Attempt one memory read; with the effective policy off the host must deny it.
-    return { markerKind: 'owner-direct', tool: { name: 'mcp__openviking__search', arguments: { query: T26B.ROOT ?? 'shared root' } } }
-  }
-  if (envelopePayload?.consultId === 'consult-mem-tool') {
-    // Policy off must deny memory tool execution even while OpenViking is up.
-    if (justExecutedTool) {
-      const toolResult = lastToolText(messages)
-      const denied = toolResult.includes('privacy mode (off)') || toolResult.includes('OpenViking privacy mode')
-      return { markerKind: 'consult-request', reply: 'HIVE-REPLY ' + JSON.stringify({ consultId: 'consult-mem-tool', answer: denied ? `记忆工具调用被宿主拒绝：${toolResult.slice(0, 160)}` : `记忆工具未被拒绝：${toolResult.slice(0, 160)}` }) }
-    }
-    return { markerKind: 'memory-tool-attempt', tool: { name: 'mcp__openviking__search', arguments: { query: T26B.ROOT ?? 'shared root' } } }
-  }
+  const latest = users.findLast(t => !t.includes('<system-reminder>')) ?? ''
   const workspacePath = JSON.parse(process.env.HIVE_WORKSPACE_PATHS ?? '{}').alpha ?? '/tmp'
   if (justExecutedTool) {
     const toolText = lastToolText(messages)
@@ -263,13 +175,6 @@ function planFor(marker, workspacePaths) {
     case 'HIVE-E2E-OWNER-EDIT': return { name: 'hive_update_owner', arguments: { spaceId: '{{alphaSpaceId}}', displayName: '平台负责人', avatar: '🧭', responsibility: '负责架构评审与发布规则核对。', supplement: '回答前先核对 dev 分支与只读边界。' } }
     case 'HIVE-E2E-OWNER-EDIT-CROSS': return { name: 'hive_update_owner', arguments: { spaceId: 'space-cross-fixture', displayName: '越权名称' } }
     case 'HIVE-E2E-OWNER-CONSULT-AFTER-EDIT': return { name: 'hive_consult_owner', arguments: { spaceId: '{{alphaSpaceId}}', consultId: 'consult-after-edit', question: '请回报当前负责人配置', requesterLabel: '用户主会话' } }
-    case 'T26B-CREATE': return { name: 'hive_create_space', arguments: { name: 'Memory 单仓空间' } }
-    case 'T26B-BIND': return { name: 'hive_bind_workspace', arguments: { spaceId: '{{alphaSpaceId}}', workspacePath: workspacePaths.alpha, devBranch: 'origin/dev' } }
-    case 'T26B-CONSULT-MEM': return { name: 'hive_consult_owner', arguments: { spaceId: '{{alphaSpaceId}}', consultId: 'consult-mem-basics', question: '跨次咨询：本月缓存策略要点', requesterLabel: '用户主会话' } }
-    case 'T26B-CONSULT-CONFLICT': return { name: 'hive_consult_owner', arguments: { spaceId: '{{alphaSpaceId}}', consultId: 'consult-conflict-correction', question: `历史结论说缓存隔离写在 docs/cache.md；请核对当前仓库后回答当前结论。`, requesterLabel: '用户主会话' } }
-    case 'T26B-CONSULT-OFF': return { name: 'hive_consult_owner', arguments: { spaceId: '{{alphaSpaceId}}', consultId: 'consult-mem-off', question: '重启后跨次咨询：缓存策略要点与依据', requesterLabel: '用户主会话' } }
-    case 'T26B-CONSULT-TOOL': return { name: 'hive_consult_owner', arguments: { spaceId: '{{alphaSpaceId}}', consultId: 'consult-mem-tool', question: '请用记忆工具查询共享根标记', requesterLabel: '用户主会话' } }
-    case 'T26B-CONSULT-NOMEM': return { name: 'hive_consult_owner', arguments: { spaceId: '{{alphaSpaceId}}', consultId: 'consult-mem-nomem', question: '无记忆插件时的普通咨询', requesterLabel: '用户主会话' } }
     default: return null
   }
 }
@@ -346,7 +251,7 @@ const server = http.createServer((req, res) => {
     const explicitConsultRepo = /HIVE-REPO-ID:([0-9a-f-]{36})/.exec(userText)?.[1]
     if (explicitConsultRepo) state.consultRepoId = explicitConsultRepo
     const justExecutedTool = messages.at(-1)?.role === 'tool'
-    const marker = /HIVE-(?:E2E|MR|COORD)-[A-Z0-9-]+|T26B-(?:CREATE|BIND|CONSULT-[A-Z]+)/.exec(userText)?.[0] ?? null
+    const marker = /HIVE-(?:E2E|MR|COORD)-[A-Z0-9-]+/.exec(userText)?.[0] ?? null
     // A direct takeover command must stay in the exact user-command shape (#19 gating);
     // it never carries a HIVE- marker prefix.
     const explicit = !justExecutedTool && userText.startsWith('接管 acme-org/hive-coord#101 并开工')
@@ -354,18 +259,11 @@ const server = http.createServer((req, res) => {
       : null
     const planned = explicit ?? (marker && !justExecutedTool ? planFor(marker, workspacePaths) : null)
     const toolNames = (body.tools ?? []).map(t => t.function?.name ?? t.name).filter(Boolean)
-    const memoryTools = toolNames.filter(n => n.startsWith('mcp__openviking__'))
-    const routed = planned ? null : ownerOrAckReply(messages, justExecutedTool, { memoryTools })
-    const userTextsAll = (messages ?? []).filter(m => m?.role === 'user').map(m => textOf(m.content))
-    const recalledContext = userTextsAll.filter(t => t.includes('<openviking-context>')).join('\n')
-    // Fresh plugin recall arrives as the LAST user message; replayed history
-    // contexts sit earlier in the conversation.
-    const freshRecall = Boolean(userTextsAll.at(-1)?.includes('<openviking-context>'))
-    const recalledMarkersNow = Object.entries(T26B).filter(([, v]) => recalledContext.includes(v)).map(([k]) => k)
+    const routed = planned ? null : ownerOrAckReply(messages, justExecutedTool)
     const kind = planned ? 'tool' : routed?.markerKind ?? 'text'
     state.requests += 1
     state.markerKinds[kind] = (state.markerKinds[kind] ?? 0) + 1
-    log({ seq: state.requests, userText: userText.slice(0, 160), marker, kind, plannedTool: planned?.name ?? routed?.tool?.name ?? null, recalled: recalledMarkersNow, freshRecall, memoryTools, consultId: routed?.reply ? parseLineEnvelope(routed.reply, 'HIVE-REPLY')?.consultId ?? parseLineEnvelope(routed.reply, 'HIVE-ACK')?.consultId ?? null : null, hasToolResult: Boolean(toolText), toolNames: toolNames.filter(n => n.startsWith('hive_')), authOk })
+    log({ seq: state.requests, userText: userText.slice(0, 160), marker, kind, plannedTool: planned?.name ?? routed?.tool?.name ?? null, consultId: routed?.reply ? parseLineEnvelope(routed.reply, 'HIVE-REPLY')?.consultId ?? parseLineEnvelope(routed.reply, 'HIVE-ACK')?.consultId ?? null : null, hasToolResult: Boolean(toolText), toolNames: toolNames.filter(n => n.startsWith('hive_')), authOk })
     if (!authOk) { res.writeHead(401, { 'content-type': 'application/json' }); res.end(JSON.stringify({ error: { message: 'bad key' } })); return }
 
     if (routed?.holdable && state.gateHold) {

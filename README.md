@@ -17,7 +17,7 @@
 - `hive_resolve_issue_owner({ spaceId, issueNumber, kind, repository? })`：只读解析主单（归协调仓）与业务单（归显式指定的目标仓）的完整归属；按 `spaceId` + 完整仓身份（`host/owner/repo`）+ 工单号隔离，同名仓或同号工单不串空间，不持久化工单表。
 - `hive_list_spaces()`：只读返回全部空间及协调仓（主会话归属）、业务仓、持久化绑定信息与负责人原生会话入口，不重新发起认证或唤醒模型。
 - `hive_consult_owner({ spaceId, question, consultId?, ticket?, requesterLabel? })`：仅接受目标空间绑定工作区内的原生会话发起（拒绝缺失/未知/跨空间来源与负责人自咨询）。首次咨询时在绑定工作区内创建唯一仓库负责人原生会话并固定为宿主 `read-only` 权限预设（此后及 Host 重启后均复用同一 `sessionId`）；多个来源经原生 inbox 排队，同一 `consultId` 同来源同问题幂等去重（内部原生幂等键使用 `hive:consult:` / `hive:reply:` 命名空间）；负责人行首 `HIVE-REPLY` 答复单独回投原发起会话。仅用于调查分析，不占正式工单名额；正式新增开发仍须由空间总管通过 GitHub Issue 接管。
-- `hive_space_memory_search({ query })`：只读检索**调用方负责人会话所属空间**已核实的外部记忆作用域；空间从会话身份解析，参数不能指定或伪造空间。非负责人会话调用会被拒绝；记忆未配置或降级时返回不可用原因，不返回共享根内容。
+
 - `hive_list_ready_queue()`：只读查看所有空间共享的就绪队列及每项排序理由，并分开可派发项、未授权就绪项和已暂缓项；依赖未满足的工单不在队列中，排序不调用模型。
 - `hive_takeover_issue({ reference })`：在绑定工作区的原生主会话中，按完整引用（`owner/repo#N` 或 `https://github.com/owner/repo/issues/N`）接管一张 GitHub Issue，展示范围与启动条件；接管状态与正式开工意图分开记录（仅由当前用户直接指令推导），同一工单去重，明确开工无需二次审批。父单默认展开明确关联且未完成的各级子单（原生 sub-issues、正文任务清单、明确标注的子单行），按完整仓库标识 + 编号去重；已关单只作证据，正文普通引用不派发，未绑定或归属不明项列入缺口待核实。用户可在同一指令中用「只处理 #N」「排除 #N」「只接管主单」限定范围；单仓空间无需启用 Home Repo。
 - `hive_query_issue_progress({ reference })`：查询已接管工单，更新关联流水并按可用的只读回执刷新工单状态（不新建工单或会话），同时只读附带当前受管执行席位与人工停止门闩状态（人工停止/连续只读提问保持原因，不触发同步或补位）。
@@ -46,32 +46,6 @@
 就绪队列按人工优先级、可解锁的后续工单数（多者优先）、续做（优先）、进入就绪队列时间（早者优先）、完整仓库标识和 Issue 编号逐级排序。所有空间共用同一队列，不设空间权重；依赖未满足的工单不参与排序。可解锁数只计已纳入、仍在等待且只差本前置的后续项。续做只认上游受信的恢复标记，开工意图单独记录；只有可派发段交给名额补位，未授权或已暂缓项单独展示。名额补位默认十席、全局不分仓，同一工单只占一席；释放一席只补一单，独占资源冲突只跳过该项，缩容不抢停。人工优先级的调整入口属于后续看板工单。
 
 依赖按产物解除：上游在正文声明 `Hive-Artifact`（产物路径、SHA-256、证据），下游声明 `Hive-Requires`（前置完整引用、产物名、最低版本、可选接口）。只有产物文件真实可读、摘要匹配、版本满足、接口存在且来源未过期时才放行对应任务。产物记录上游标题与正文（去掉声明行）的实质内容摘要，因此可以先产出文件再发布声明；上游之后实质变化、仅自测通过、产物过期或版本不足都会显示原因并继续等待，无依赖的工单不受影响。进度查询会用同一已接管计划重新核对前置与产物，只更新可用性，不扩大范围，也不重新请求开工。
-
-## 跨次咨询记忆与可信适配器（Ghost-Hive#32 · T26b）
-
-Hive 不自建记忆存储，记忆读写与索引全部放在外部 OpenViking 服务中。记忆召回**默认关闭**，在未配置可信适配器时保持上一版的安全降级（负责人会话官方 `openvikingMemory` 策略固定为 `off`、无召回、无记忆工具注入，普通咨询照常）。
-
-需要在部署环境开启已核实的空间级记忆时，在插件配置（overlay，仓库之外）提供 `memoryAdapter`：
-
-```yaml
-- id: dsh-ghost-hive
-  config:
-    stateDir: /absolute/path/outside/repo/hive-state
-    memoryAdapter:
-      endpoint: http://127.0.0.1:<port>   # 外部 OpenViking 服务，必须为 api_key 鉴权模式
-      adminKey: <root-api-key>            # 仅用于为该空间开通独立的个人 user_key
-      enabled: true                       # 可选；显式设为 false 即禁用适配器
-      scoreThreshold: 0.2                 # 可选
-```
-
-机制与边界（验收范围见[验证摘要](docs/VERIFICATION.md)）：
-
-- **作用域由服务端凭据强制，而非仓库或 peer 名称**：适配器通过 OpenViking 管理接口为每个空间建立独立账户与个人 `user_key`，服务端将该 key 固定绑定到单一 `(account_id, user_id)`（`api_key` 模式下 `X-OpenViking-Account`/`User` 头被服务端忽略）。绑定文件保存在 `<stateDir>/memory-bindings.json`（权限 `0600`，仓库之外）。
-- **每次召回固定三重约束**：携带绑定 `apiKey` 与 `X-OpenViking-Actor-Peer: <绑定 peerId>`，`peer_scope: 'actor'`，并 `exclude_uris: [<userRoot>/memories]` 排除同用户共享根记忆（实测仅 `peer_scope: 'actor'` 仍会让用户根 `origin=self` 记忆进入结果，故 `exclude_uris` 不可省）。
-- **正向/负向探针验证后才放行召回**：本空间 peer 查询须返回 200；跨 peer 与同用户其他 peer 路径查询、以及伪造 `X-OpenViking-User/Account` 头的跨用户查询须返回 401/403。服务器若不强制隔离（如 `trusted` 模式）则判为未核实并降级。
-- **官方插件保持 `off`**：即使适配器启用召回，负责人会话的官方 `openvikingMemory` 策略仍被固定为 `off`（处理 overrides 并核对实际 `getSessionPolicy`），防止官方全局连接注入共享根上下文；上下文只通过 Hive 的 `<hive-memory-context>`（`source.kind='hive-memory'`）注入。
-- **默认安全、降级不断咨询**：仓库内 `.openviking/config*.json` 不能开启或改变召回作用域（仓库里伪造的 `peer.id`/`peer_scope` 会被忽略；仅 `version: 1` 且 `recall.enabled: false` 作为安全方向 opt-out 生效）。OpenViking 断连、适配器禁用或未配置、探针未通过等适配器侧异常一律降级为 `memory-degraded`/`memory-disabled`，普通咨询照常完成；若连官方 `openvikingMemory` 策略都无法固定为 `off`（存在共享根被官方插件召回的风险），仍沿用 `MEMORY_POLICY_UNAVAILABLE` 失败关闭，不启动可能召回共享根的回合。历史结论与当前仓库证据冲突时以当前仓库证据为准并说明纠正。
-- `memoryAdapter.adminKey` 仅在配置该能力的外部 OpenViking 服务上使用，适配器不与日常 OpenViking 实例共用连接。
 
 远端持久化前会移除 URL 中的用户名、密码、query 与 fragment。账号判定区分三层证据：远端 owner 是资源归属、Git `user.name`/`user.email` 是提交作者、`.ghswitch`/`credential.username` 是配置值；首版只对 canonical `github.com` 执行宿主 PATH 上可信的 `gh api --hostname github.com user --jq .login`（剥离包括 `GH_ENTERPRISE_TOKEN`/`GITHUB_ENTERPRISE_TOKEN` 在内的 token 与进程环境 `GH_CONFIG_DIR`，仅从格式受支持的仓库 credential helper 提取 `GH_CONFIG_DIR`，不执行仓库配置的任意 gh 路径；来源异常或认证失败均不回退到进程环境的其他账号），实时返回登录名才标记「已核实」。其他远端仍可只读展示与绑定，不发起认证请求，账号标为未验证/未知。
 
@@ -159,9 +133,6 @@ node scripts/run-space-settings-check.mjs
 
 # 负责人咨询验收：首次建会话、多来源排队、去重、逐一回投、原生列表续聊、重启复用、负责人配置编辑与跨空间拒绝
 node scripts/run-consult-check.mjs
-
-# 跨次咨询记忆验收：真实隔离 OpenViking + 正反例召回 + 历史结论纠正 + 记忆关闭降级
-node scripts/run-memory-check.mjs
 
 # #52 任务看板：四页导航默认看板、空态、真实接管行、筛选、未知信息与重启持久化
 node scripts/run-board-check.mjs

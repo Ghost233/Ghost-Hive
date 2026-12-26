@@ -17,7 +17,6 @@ import { buildInboxSnapshot, buildDeliveryInbox } from './inbox.js'
 import { buildCapabilityDiagnostics, checkSupervisionModel } from './capabilities.js'
 import { summarizeMaterial } from './timeline.js'
 import { parseIssueReference } from './github-issue.js'
-import { assessMemoryScope } from './memory.js'
 
 const execFileAsync = promisify(execFile)
 const SERVICE_KEY = 'hiveRemote'
@@ -206,7 +205,7 @@ function supervisionInfoOf(service) {
 export class HiveRemoteService extends TypertRemoteService {
   static inject = ['workspaceRegistry']
 
-  constructor(ctx, { store, workspaceRegistry, intakeStore = null, executionStore = null, capacityService = null, onboardingStore = null, modelSettings = null, supervisionConfig = null, reminders = null, supervisionEntries = null, supervision = null, inboxReads = null, decisions = null, candidateStore = null, mainSettleStore = null, executionPrStore = null, reviewStore = null, mergeStore = null, memoryDiagnosticsSource = null, repoDescriptions = null }) {
+  constructor(ctx, { store, workspaceRegistry, intakeStore = null, executionStore = null, capacityService = null, onboardingStore = null, modelSettings = null, supervisionConfig = null, reminders = null, supervisionEntries = null, supervision = null, inboxReads = null, decisions = null, candidateStore = null, mainSettleStore = null, executionPrStore = null, reviewStore = null, mergeStore = null, repoDescriptions = null }) {
     super(ctx, SERVICE_KEY, { namespace: HIVE_REMOTE_NAMESPACE })
     this.ctx = ctx
     this.store = store
@@ -227,7 +226,6 @@ export class HiveRemoteService extends TypertRemoteService {
     this.supervisionEntries = supervisionEntries
     this.supervision = supervision
     this.inboxReads = inboxReads
-    this.memoryDiagnosticsSource = memoryDiagnosticsSource
     this.repoDescriptions = repoDescriptions
     hiveServiceInstance = this
   }
@@ -819,10 +817,7 @@ export class HiveRemoteService extends TypertRemoteService {
    * Read-only capability degradation diagnostics for Settings (T53b). Inspects live
    * GitHub read-only auth per bound repo, workspace registration/path presence,
    * execution model catalog membership, external skills service and a bounded
-   * supervision model probe. Memory diagnostics read ONLY cached attempt facts
-   * (adapter lastStatus, consult memoryOverview/ledger records) and local .openviking
-   * config: never call statusForSpace/recall (account provisioning or search probes)
-   * and never call a model for memory. Never mutates stores or blocks unrelated actions.
+   * supervision model probe. Never mutates stores or blocks unrelated actions.
    */
   async capabilities() {
     try {
@@ -887,7 +882,6 @@ export class HiveRemoteService extends TypertRemoteService {
       } else {
         supervision = { state: 'unavailable', detail: '未配置监督模型 provider/model（监督未接入或尚未配置）' }
       }
-      const memory = collectMemoryCapabilityInputs(this.memoryDiagnosticsSource ?? null, this.ctx, spaces)
       return buildCapabilityDiagnostics({
         checkedAt: new Date().toISOString(),
         externalSkills: { available: Boolean(skillsService), skillCount },
@@ -895,7 +889,6 @@ export class HiveRemoteService extends TypertRemoteService {
         executionModel: modelEntries,
         workspace: workspaceEntries,
         supervision,
-        memory,
       })
     } catch (error) { throw toRemoteError(error) }
   }
@@ -954,33 +947,6 @@ export class HiveRemoteService extends TypertRemoteService {
   }
 }
 
-function collectMemoryCapabilityInputs(source, ctx, spaces) {
-  const adapter = source?.adapter ?? null
-  const adapterConfigured = adapter ? adapter.configured === true : false
-  let lastStatus = {}
-  try { lastStatus = (adapter ? adapter.lastStatus : {}) ?? {} } catch { lastStatus = {} }
-  let overview = { spaces: {}, ledgerMemory: {} }
-  try { if (typeof source?.overview === 'function') overview = source.overview() ?? overview } catch { overview = { spaces: {}, ledgerMemory: {} } }
-  let memoryService = null
-  try { memoryService = typeof source?.serviceProvider === 'function' ? source.serviceProvider() : (typeof ctx?.get === 'function' ? ctx.get('openvikingMemory') : null) } catch { memoryService = null }
-  const entries = spaces.map(space => {
-    const repo = space.repo ?? space.homeRepo ?? allSpaceRepos(space)[0] ?? null
-    const workspacePath = repo?.workspacePath ?? path.join(path.sep, '__hive_unbound_space_memory__')
-    const assessment = assessMemoryScope({ workspacePath, memoryService, adapterScope: undefined })
-    return {
-      spaceId: space.id,
-      spaceName: space.name,
-      repoKey: repo ? repositoryKey(repo) : null,
-      workspaceId: repo?.workspaceId ?? null,
-      assessment,
-      lastStatus: lastStatus[space.id] ?? null,
-      inMemory: overview.spaces?.[space.id] ?? null,
-      ledger: overview.ledgerMemory?.[space.id] ?? null,
-    }
-  })
-  return { adapterConfigured, pluginPresent: Boolean(memoryService), spaces: entries }
-}
-
 const REMOTE_EXPORTS = ['snapshot', 'inspectWorkspace', 'branches', 'createSpace', 'updateSpace', 'managerChat', 'deleteSpace', 'enableHomeRepo', 'bindWorkspace', 'setRepoDescriptionInitOnBind', 'updateRepository', 'board', 'capacity', 'setCapacityDefault', 'setCapacityOverride', 'setCapacityPaused', 'stopIssue', 'continueIssue', 'taskDetail', 'adjustTaskPriority', 'inbox', 'handoff', 'inboxDecide', 'inboxMarkRead', 'onboarding', 'completeOnboarding', 'skipOnboarding', 'capabilities', 'markInboxRead']
 for (const method of REMOTE_EXPORTS) {
   Remote({ name: method })(HiveRemoteService.prototype[method], {
@@ -991,6 +957,6 @@ for (const method of REMOTE_EXPORTS) {
   })
 }
 
-export function registerHiveRemote(ctx, { store, workspaceRegistry, intakeStore = null, executionStore = null, capacityService = null, onboardingStore = null, modelSettings = null, supervisionConfig = null, reminders = null, supervisionEntries = null, supervision = null, inboxReads = null, decisions = null, candidateStore = null, mainSettleStore = null, executionPrStore = null, reviewStore = null, mergeStore = null, memoryDiagnosticsSource = null, repoDescriptions = null }) {
-  return new HiveRemoteService(ctx, { store, workspaceRegistry, intakeStore, executionStore, capacityService, onboardingStore, modelSettings, supervisionConfig, reminders, supervisionEntries, supervision, inboxReads, decisions, candidateStore, mainSettleStore, executionPrStore, reviewStore, mergeStore, memoryDiagnosticsSource, repoDescriptions })
+export function registerHiveRemote(ctx, { store, workspaceRegistry, intakeStore = null, executionStore = null, capacityService = null, onboardingStore = null, modelSettings = null, supervisionConfig = null, reminders = null, supervisionEntries = null, supervision = null, inboxReads = null, decisions = null, candidateStore = null, mainSettleStore = null, executionPrStore = null, reviewStore = null, mergeStore = null, repoDescriptions = null }) {
+  return new HiveRemoteService(ctx, { store, workspaceRegistry, intakeStore, executionStore, capacityService, onboardingStore, modelSettings, supervisionConfig, reminders, supervisionEntries, supervision, inboxReads, decisions, candidateStore, mainSettleStore, executionPrStore, reviewStore, mergeStore, repoDescriptions })
 }

@@ -6,44 +6,6 @@ import path from 'node:path'
 import { openHiveStore } from '../plugin/dsh-ghost-hive/lib/store.js'
 import { createConsultService, ConsultError } from '../plugin/dsh-ghost-hive/lib/consult.js'
 
-function memoryWorkspace(workspace, { peerId, peerScope } = {}) {
-  fs.mkdirSync(workspace, { recursive: true })
-  if (peerId !== undefined) {
-    fs.mkdirSync(path.join(workspace, '.openviking'), { recursive: true })
-    const config = { version: 1 }
-    if (peerId !== null) config.peer = { id: peerId }
-    if (peerScope !== undefined) config.recall = { peer_scope: peerScope }
-    fs.writeFileSync(path.join(workspace, '.openviking', 'config.local.json'), JSON.stringify(config) + '\n')
-  }
-  return workspace
-}
-
-function policyStub({ withResolver = false } = {}) {
-  const calls = []
-  const resolvers = []
-  const overrides = new Map()
-  const effective = sessionId => {
-    if (overrides.has(sessionId)) return overrides.get(sessionId)
-    let mode = 'normal'
-    for (const resolve of resolvers) { const next = resolve(sessionId); if (next === 'off' || (next === 'read-only' && mode === 'normal')) mode = next }
-    return mode
-  }
-  const stub = {
-    calls,
-    resolvers,
-    overrides,
-    getSessionPolicy: sessionId => effective(sessionId),
-    getOwnSessionPolicy: sessionId => overrides.get(sessionId) ?? 'normal',
-    getPolicySnapshot: () => ({ overrides: Object.fromEntries(overrides) }),
-    clearSessionPolicy(sessionId) { overrides.delete(sessionId) },
-    setSessionPolicy(sessionId, mode) { calls.push({ sessionId, mode }); overrides.set(sessionId, mode); return mode },
-  }
-  if (withResolver) {
-    stub.registerPolicyResolver = resolve => { resolvers.push(resolve); return () => resolvers.splice(resolvers.indexOf(resolve), 1) }
-  }
-  return stub
-}
-
 function tempDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-hive-consult-'))
 }
@@ -64,7 +26,7 @@ function bindSpace(store, root, name, workspaceId, repoName) {
   return space
 }
 
-function setup({ memoryAdapter = null } = {}) {
+function setup() {
   const root = tempDir()
   const store = openHiveStore(path.join(root, 'spaces.json'))
   const space = bindSpace(store, root, 'Alpha', 'ws-alpha', 'service-alpha')
@@ -133,7 +95,7 @@ function setup({ memoryAdapter = null } = {}) {
   ctx._disposers = []
   ctx.effect = fn => { const dispose = fn(); if (typeof dispose === 'function') ctx._disposers.push(dispose) }
   const stateDir = path.join(root, 'consult-state')
-  const service = createConsultService({ ctx, store, stateDir, memoryServiceProvider: () => null, memoryAdapter })
+  const service = createConsultService({ ctx, store, stateDir })
   return { root, store, spaceId: space.id, betaSpaceId: betaSpace.id, stateDir, ctx, calls, events, agents, workspaceMembers, emit, service }
 }
 
@@ -435,13 +397,7 @@ test('unbound space or blank question is refused before creating any session', a
 })
 
 test('Home Repo consultations target one bound repository and reject missing, foreign or mismatched selectors', async () => {
-  const probes = []
-  const recalls = []
-  const h = setup({ memoryAdapter: {
-    configured: true,
-    async statusForSpace(space) { probes.push(space.id); return { verdict: 'verified', publicBinding: { peerId: 'fixture' } } },
-    async recall(spaceId) { recalls.push(spaceId); return { ok: true, entries: [] } },
-  } })
+  const h = setup()
   try {
     // Promote the bound single repo to coordination, then bind an out-of-tree business repo.
     h.store.enableHomeRepo({
@@ -508,172 +464,7 @@ test('Home Repo consultations target one bound repository and reject missing, fo
     assert.equal(routed.request.sessionId, 'session-biz-asker')
     assert.match(JSON.stringify(routed.request.content), /多仓业务答复/)
     assert.equal(h.store.getSpace(h.spaceId).homeRepo.owner, null)
-    const configDir = path.join(h.root, 'ws-biz', '.openviking')
-    fs.mkdirSync(configDir, { recursive: true })
-    fs.writeFileSync(path.join(configDir, 'config.local.json'), JSON.stringify({ version: 1, recall: { enabled: false } }))
-    const probesBeforeSearch = probes.length
-    const search = await h.service.searchOwnerMemory({ sessionId: bound.owner.sessionId, query: '旧结论' })
-    assert.equal(search.ok, false)
-    assert.match(search.reason, /recall.enabled=false/)
-    assert.equal(probes.length, probesBeforeSearch)
-    assert.deepEqual(recalls, [])
   } finally {
     fs.rmSync(h.root, { recursive: true, force: true })
-  }
-})
-
-test('owner memory decision follows the workspace memory scope and is auditable per consultation', async () => {
-  const { root, spaceId, store, calls, ctx, stateDir, service } = setup()
-  try {
-    // Default fixture has no memory plugin and no workspace config: memory is
-    // reported unavailable, not degraded, and no policy is written anywhere.
-    const first = await service.submitConsultation({ spaceId, consultId: 'consult-mem-d', question: '默认场景', fromSessionId: 'session-asker-a' })
-    assert.equal(first.delivered, true)
-    const ownerSessionId = store.getSpace(spaceId).repo.owner.sessionId
-    let status = service.getStatus(spaceId)
-    assert.equal(status.memory.verdict, 'memory-unavailable')
-    assert.equal(status.memory.policyMode, null)
-    assert.equal(status.memory.policyApplied, false, 'without the memory plugin the policy is not written')
-    assert.equal(status.memory.sharedUserRootRisk, 'cannot-rule-out')
-    const ledger = JSON.parse(fs.readFileSync(path.join(root, 'consult-state', 'consults.json'), 'utf8'))
-    assert.equal(ledger.consults['consult-mem-d'].memory.policyMode, null)
-    assert.equal(ledger.consults['consult-mem-d'].memory.verdict, 'memory-unavailable')
-
-    // The mocked owner charter records the unavailable notice.
-    const agentInjects = JSON.stringify(calls.find(c => c.type === 'inject'))
-    assert.match(agentInjects, /外部长期记忆不可用/)
-    assert.match(agentInjects, /不另建记忆系统/)
-
-    // A workspace that declares peer.id + actor is still not trusted: the repo can
-    // rewrite these files, and the user root is shared. Memory stays off.
-    memoryWorkspace(store.getSpace(spaceId).repo.workspacePath, { peerId: 'hive-space-alpha', peerScope: 'actor' })
-    const plugin = policyStub()
-    const store2 = openHiveStore(path.join(root, 'spaces.json'))
-    const service2 = createConsultService({ ctx, store: store2, stateDir, memoryServiceProvider: () => plugin })
-    await service2.submitConsultation({ spaceId, consultId: 'consult-mem-s', question: '隔离场景', fromSessionId: 'session-asker-a' })
-    status = service2.getStatus(spaceId)
-    assert.equal(status.memory.verdict, 'memory-degraded')
-    assert.equal(status.memory.policyMode, 'off')
-    assert.equal(status.memory.policyApplied, true)
-    assert.equal(status.memory.diagnosticPeerId, 'hive-space-alpha')
-    assert.deepEqual(plugin.calls, [{ sessionId: ownerSessionId, mode: 'off' }])
-    const ledger2 = JSON.parse(fs.readFileSync(path.join(root, 'consult-state', 'consults.json'), 'utf8'))
-    assert.equal(ledger2.consults['consult-mem-s'].memory.verdict, 'memory-degraded')
-    assert.equal(ledger2.consults['consult-mem-s'].memory.isolation, 'unverified')
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true })
-  }
-})
-
-test('with the memory plugin mounted but an unproven scope, the owner session policy is explicitly off', async () => {
-  const { root, spaceId, store, ctx, stateDir } = setup()
-  try {
-    const plugin = policyStub()
-    const service2 = createConsultService({ ctx, store, stateDir, memoryServiceProvider: () => plugin })
-    await service2.submitConsultation({ spaceId, consultId: 'consult-mem-off', question: '无法证明隔离', fromSessionId: 'session-asker-a' })
-    const ownerSessionId = store.getSpace(spaceId).repo.owner.sessionId
-    // No resolver on this stub: the in-process LRU override is the fallback.
-    assert.deepEqual(plugin.calls, [{ sessionId: ownerSessionId, mode: 'off' }])
-    const status = service2.getStatus(spaceId)
-    assert.equal(status.memory.verdict, 'memory-degraded')
-    assert.equal(status.memory.policyApplied, true)
-    assert.equal(status.memory.policyMode, 'off')
-    assert.equal(status.memory.policyVia, 'setSessionPolicy')
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true })
-  }
-})
-
-test('the resolver entry covers the owner speaking directly and survives a restart', async () => {
-  const { root, spaceId, store, ctx, stateDir } = setup()
-  try {
-    const plugin = policyStub({ withResolver: true })
-    const service2 = createConsultService({ ctx, store, stateDir, memoryServiceProvider: () => plugin })
-    await service2.submitConsultation({ spaceId, consultId: 'consult-mem-r', question: '解析器场景', fromSessionId: 'session-asker-a' })
-    const ownerSessionId = store.getSpace(spaceId).repo.owner.sessionId
-    assert.equal(plugin.resolvers.length, 1)
-    assert.equal(plugin.resolvers[0](ownerSessionId), 'off')
-    assert.equal(plugin.resolvers[0]('session-someone-else'), 'normal')
-    assert.equal(plugin.getSessionPolicy(ownerSessionId), 'off')
-    assert.equal(plugin.getSessionPolicy('session-asker-a'), 'normal')
-
-    // A pre-existing `normal` override masks the resolver (policy.mjs reads
-    // overrides first), so the next consultation must notice and override it.
-    plugin.setSessionPolicy(ownerSessionId, 'normal')
-    assert.equal(plugin.getSessionPolicy(ownerSessionId), 'normal')
-    await service2.submitConsultation({ spaceId, consultId: 'consult-mem-r2', question: '覆盖已有 normal', fromSessionId: 'session-asker-a' })
-    assert.equal(plugin.getSessionPolicy(ownerSessionId), 'off')
-    assert.equal(plugin.getSessionPolicy('session-asker-a'), 'normal', 'ordinary sessions keep their policy')
-
-    // Hive scope exit disposes the resolver and restores the previous own policy.
-    const ownerPolicyBeforeExit = plugin.getSessionPolicy(ownerSessionId)
-    for (const dispose of ctx._disposers.splice(0)) dispose()
-    assert.equal(ownerPolicyBeforeExit, 'off')
-    assert.equal(plugin.resolvers.length, 0)
-    // The pre-existing own override is restored, not silently dropped.
-    assert.equal(plugin.overrides.get(ownerSessionId), 'normal')
-
-    // A new Host process (fresh service) re-registers from spaces.json.
-    const restartedPlugin = policyStub({ withResolver: true })
-    const service3 = createConsultService({ ctx, store, stateDir, memoryServiceProvider: () => restartedPlugin })
-    service3.ensureMemoryEnforcement()
-    assert.equal(restartedPlugin.resolvers.length, 1)
-    assert.equal(restartedPlugin.resolvers[0](ownerSessionId), 'off')
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true })
-  }
-})
-
-test('a present but policy-incapable service is not treated as a missing plugin; the consult fails closed', async () => {
-  const { root, spaceId, store, ctx, calls, stateDir } = setup()
-  try {
-    const service2 = createConsultService({ ctx, store, stateDir, memoryServiceProvider: () => ({}) })
-    await assert.rejects(
-      service2.submitConsultation({ spaceId, consultId: 'consult-mem-incapable', question: '服务不支持策略', fromSessionId: 'session-asker-a' }),
-      error => error instanceof ConsultError && error.code === 'MEMORY_POLICY_UNAVAILABLE',
-    )
-    assert.equal(calls.filter(c => c.type === 'prompt').length, 0)
-    const status = service2.getStatus(spaceId)
-    assert.equal(status.memory.verdict, 'memory-degraded') // not 'memory-unavailable'
-    assert.equal(status.memory.policyApplied, false)
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true })
-  }
-})
-
-test('a service that applies a weaker mode than required is reported as a failed policy', async () => {
-  const { root, spaceId, store, ctx, calls, stateDir } = setup()
-  try {
-    const weak = { setSessionPolicy() { return 'read-only' }, getSessionPolicy() { return 'read-only' } }
-    const service2 = createConsultService({ ctx, store, stateDir, memoryServiceProvider: () => weak })
-    await assert.rejects(
-      service2.submitConsultation({ spaceId, consultId: 'consult-mem-weak', question: '策略不足', fromSessionId: 'session-asker-a' }),
-      error => error instanceof ConsultError && error.code === 'MEMORY_POLICY_UNAVAILABLE',
-    )
-    assert.equal(calls.filter(c => c.type === 'prompt').length, 0)
-    const status = service2.getStatus(spaceId)
-    assert.equal(status.memory.policyApplied, false)
-    assert.match(status.memory.policyError, /覆盖后实际策略仍不是 off/)
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true })
-  }
-})
-
-test('when a mounted memory plugin cannot be constrained, the consultation fails closed before delivery', async () => {
-  const { root, spaceId, store, ctx, calls, stateDir } = setup()
-  try {
-    const plugin = { setSessionPolicy() { throw new Error('policy store locked') }, getSessionPolicy() { return 'normal' } }
-    const service2 = createConsultService({ ctx, store, stateDir, memoryServiceProvider: () => plugin })
-    await assert.rejects(
-      service2.submitConsultation({ spaceId, consultId: 'consult-mem-blocked', question: '策略不可写', fromSessionId: 'session-asker-a' }),
-      error => error instanceof ConsultError && error.code === 'MEMORY_POLICY_UNAVAILABLE',
-    )
-    // No owner turn may be started on a path that could recall the shared root.
-    assert.equal(calls.filter(c => c.type === 'prompt').length, 0)
-    const status = service2.getStatus(spaceId)
-    assert.equal(status.memory.policyApplied, false)
-    assert.match(status.memory.policyError, /policy store locked/)
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true })
   }
 })

@@ -73,7 +73,6 @@ import { resolveMainTarget as resolveFinalCandidateTarget } from './lib/main-tar
 import { pauseSpace, archiveSpace, resumeSpace, unbindSpace, spaceLifecycleOf } from './lib/lifecycle.js'
 import { registerClearDataCommand } from './lib/clear-data.js'
 import { openLifecycleGate, describeInFlight, reconcileDisableWindow, settingsDigest, diffSettings, bindResumeAuthorization, manualResumeWithAuthorization, authorizeGlobalOperator } from './lib/lifecycle-gate.js'
-import { createMemoryAdapter } from './lib/memory-adapter.js'
 
 export const name = 'dsh-ghost-hive'
 export const inject = ['tools', 'workspaceRegistry', 'sessionController', 'sessions', 'agents', 'permissionPresets', 'llm']
@@ -655,14 +654,10 @@ export function apply(ctx, config) {
 const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() !== '' ? config.stateDir.trim() : dshPath('data', 'dsh-ghost-hive')
   const svc = name => (typeof ctx.get === 'function' ? ctx.get(name) : ctx[name])
   const store = openHiveStore(path.join(stateDir, 'spaces.json'))
-  const memoryAdapter = createMemoryAdapter({ config: config?.memoryAdapter ?? null, stateDir })
   const consult = createConsultService({
     ctx, store, stateDir,
-    memoryServiceProvider: () => svc('openvikingMemory') ?? null, memoryAdapter,
     assertCoordinator: (spaceId, sessionId) => intakeStore.listTakeovers().some(record => record.spaceId === spaceId && record.mainSessionId === sessionId),
   })
-  // Cover owners speaking directly from the native workspace list and after restart.
-  ctx.on('agent/created', () => consult.ensureMemoryEnforcement())
   const intakeStore = openIntakeStore(path.join(stateDir, 'intakes.json'))
   const executionStore = config?.capacityExecutionStore ?? openExecutionStore(path.join(stateDir, 'executions.json'))
   const exchange = createExchangeService({ ctx, store, stateDir, executionStore, intakeStore })
@@ -1029,21 +1024,12 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   diagnosticsService.capacityService = capacity.capacityService
   registerClearDataCommand(ctx, { store, intakeStore, executionStore, worktreeStore, reminders, consult, repoDescriptions, lifecycle, stateDir })
 
-  // Read-only memory sources for Settings diagnostics: cached lastStatus/overview,
-  // persisted consult ledger records and local .openviking config only. Never calls
-  // statusForSpace/recall (which provision accounts and run search probes).
-  const memoryDiagnosticsSource = {
-    adapter: memoryAdapter,
-    serviceProvider: () => svc('openvikingMemory') ?? null,
-    overview: () => consult.memoryOverview(),
-  }
   remoteService = registerHiveRemote(ctx, {
     store, workspaceRegistry: ctx.workspaceRegistry ?? svc('workspaceRegistry'), intakeStore, executionStore,
     capacityService: capacity.capacityService, onboardingStore, modelSettings, reminders, inboxReads, decisions,
     supervisionConfig: { enabled: supervisionConfigResolved.enabled, provider: supervisionConfigResolved.provider, model: supervisionConfigResolved.model, timeoutMs: supervisionConfigResolved.timeoutMs },
     supervisionEntries: () => supervision.entries(), supervision,
-    candidateStore, mainSettleStore, executionPrStore, reviewStore, mergeStore, memoryDiagnosticsSource,
-    repoDescriptions,
+    candidateStore, mainSettleStore, executionPrStore, reviewStore, mergeStore, repoDescriptions,
   })
   // hiveRemote lets trusted Host fixtures exercise the same Remote facade the Web
   // panel uses, without going through the HTTP gateway.
@@ -3130,27 +3116,6 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         return { lifecycle: manualResumeWithAuthorization({ lifecycle, verdict, note: args.note ?? null }), authorization: verdict }
       }
       throw new Error('未知生命周期动作：' + action)
-    },
-  }))
-
-  svc('tools').register(defineTool({
-    name: 'hive_space_memory_search',
-    description: 'Read-only search of THIS repository space\'s verified external memory scope. Scope is bound to the calling owner session and never taken from arguments.',
-    parameters: {
-      query: { type: 'string', required: true, description: 'Natural-language query' },
-    },
-    output: {
-      schema: { type: 'object', additionalProperties: true, properties: { ok: { type: 'boolean', required: true } } },
-      render: (_args, value) => [{
-        type: 'text',
-        text: value.ok
-          ? `本空间记忆检索（空间 ${value.spaceId}，${value.entries.length} 条）：\n` + (value.entries.map(e => `- ${e.uri}: ${String(e.text ?? '').slice(0, 200)}`).join('\n') || '（无匹配条目）')
-          : `本空间记忆检索不可用：${value.reason ?? '未知原因'}`,
-      }],
-    },
-    async execute(args, exec) {
-      const sessionId = exec?.agent?.session?.id ?? exec?.agent?.id ?? null
-      return consult.searchOwnerMemory({ sessionId, query: args.query })
     },
   }))
 
