@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { createHash } from 'node:crypto'
-import { parseIssueReference } from '../github-issue.js'
+import { parseWorkReference } from '../github-issue.js'
 import { spaceLifecycleOf } from '../store.js'
 import { allSpaceRepos, repositoryKey } from '../multi-repo.js'
 
@@ -93,7 +93,7 @@ export function createTaskReturnService({ stateDir, store, intakeStore, executio
 
   function findIntake(reference) {
     if (!nonEmptyString(reference)) throw new TaskReturnError('REFERENCE_REQUIRED', '必须提供正式工单引用（如 owner/repo#123）。')
-    const ref = parseIssueReference(reference.trim())
+    const ref = parseWorkReference(reference)
     if (!ref) throw new TaskReturnError('REFERENCE_INVALID', `无法解析工单引用：${reference}`)
     const record = intakeStore?.getTakeover?.({ repoKey: ref.repoKey, number: ref.number })
     if (!record) throw new TaskReturnError('TASK_NOT_MANAGED', `工单 ${ref.key} 未被 Hive 接管，正式回传仅接受已受管任务。`)

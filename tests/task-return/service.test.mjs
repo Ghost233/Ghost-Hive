@@ -151,6 +151,21 @@ test('同一工单并发提交相同回执只投递和计数一次', async t => 
   assert.equal(noticesOf(env, 'sess-manager').length, 2)
 })
 
+test('受管工单键和短引用共享回执，非 GitHub 主机和错误工单不能借用回执', async t => {
+  const env = setup()
+  t.after(() => fs.rmSync(env.root, { recursive: true, force: true }))
+  take(env, { number: 10, title: '主任务', sessionId: 'sess-manager', claimMainSession: true })
+  const input = { reference: 'acme-org/service-a#10', summary: '完成', evidence: ['ev-10'], sessionId: 'sess-exec-a' }
+  for (const reference of ['other.example/acme-org/service-a#10', 'github.com/acme-org/service-a#11', 'github.com/acme-org/service-a#0']) {
+    await assert.rejects(env.taskReturn.returnResult({ ...input, reference }))
+  }
+  assert.equal(noticesOf(env, 'sess-manager').length, 0)
+  const first = await env.taskReturn.returnResult({ ...input, reference: 'github.com/' + input.reference })
+  assert.equal(first.delivery.issueKey, 'github.com/acme-org/service-a#10')
+  assert.equal((await env.taskReturn.returnResult(input)).duplicate, true)
+  assert.equal(noticesOf(env, 'sess-manager').length, 2)
+})
+
 test('两张已受管任务交错完成并回传到实际管理者或发起方，主管收到批次汇总，重复回执不重计', async () => {
   const env = setup()
   const rootTask = take(env, { number: 10, title: '主任务', sessionId: 'sess-manager', claimMainSession: true })

@@ -65,6 +65,17 @@ export function parseIssueReference(reference) {
   return makeRef(match[1], match[2], number)
 }
 
+export function parseWorkReference(raw) {
+  const text = String(raw ?? '').trim()
+  try { return parseIssueReference(text) }
+  catch (error) {
+    // Accepted shapes include the canonical repoKey form github.com/owner/repo#N used by managed records.
+    const hosted = /^(?:github\.com)\/([^/\s]+\/[^/\s]+#\d+)$/i.exec(text)
+    if (hosted) return parseIssueReference(hosted[1])
+    throw error
+  }
+}
+
 /** Extract every full issue reference (owner/repo#N or github.com URL) from free text. */
 export function extractReferences(text) {
   const refs = []

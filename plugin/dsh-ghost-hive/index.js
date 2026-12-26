@@ -97,7 +97,7 @@ import { createDiagnosisService, resolveDiagnosisConfig } from './lib/diagnosis.
 import { generateSpaceReport, authorizeReportCaller } from './lib/report.js'
 import { createPeriodicReportService, normalizeIntervalMinutes, matchPeriodicInstruction, filterStatusForCaller } from './lib/periodic-report.js'
 import { createDiscoveryService, createGhDiscoveryAdapter, matchDiscoveryInstruction, matchDiscoveryModeInstruction, startDiscoveryLoop } from './lib/discover/index.js'
-import { parseIssueReference, readCurrentTurnUserText, readGitHubIssue, readIssueCloseEvents, createGitHubIssue, closeGitHubIssue, analyzeRecoveryInstruction } from './lib/github-issue.js'
+import { parseIssueReference, parseWorkReference, readCurrentTurnUserText, readGitHubIssue, readIssueCloseEvents, createGitHubIssue, closeGitHubIssue, analyzeRecoveryInstruction } from './lib/github-issue.js'
 import { classifyClose, deriveLedgerCloseReceipt } from './lib/external-change.js'
 import { openInboxReadStore } from './lib/inbox-reads.js'
 import { RETENTION_SWEEP_MS, sweepHistory } from './lib/retention.js'
@@ -2151,7 +2151,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     name: 'hive_return_task_result',
     description: 'Return a completed Hive-managed formal task result once to its actual manager or initiating requester session, and update the supervisor batch summary with evidence entries. Idempotent per task/receiptId (duplicates never double count). Only for formal managed task outcomes: temporary consultations stay on hive_consult_owner; major anomalies and pending decisions keep existing notifications. Never report daily tool logs. Obey active space and lifecycle gates.',
     parameters: {
-      reference: { type: 'string', required: true, description: 'Managed issue reference (owner/repo#N or full GitHub issue URL)' },
+      reference: { type: 'string', required: true, description: 'Managed issue reference (owner/repo#N, github.com/owner/repo#N or full GitHub issue URL)' },
       summary: { type: 'string', required: true, description: 'Verified outcome summary (no raw tool logs)' },
       evidence: { type: 'array', items: { type: 'string' }, required: true, description: 'Non-empty evidence entries: URLs, commit SHAs or local evidence paths' },
       receiptId: { type: 'string', description: 'Optional explicit idempotency receipt ID; must not be reused across different issues' },
@@ -3219,9 +3219,9 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   }
   svc('tools').register(defineTool({
     name: 'hive_query_issue_progress',
-    description: 'Read the intake status, latest recorded required CI checks for its PR and candidate, and associated activity of an already-taken-over GitHub issue by full reference (owner/repo#N or full GitHub issue URL). For an explicit current-user request such as 核对 owner/repo#N 的离线现场, compare the saved requirement, authorization, worktree and receipts with the current records without triggering recovery. An iteration child executor in its current worktree can read only its own recorded CI summary, without a new activity entry. Ordinary workspace queries keep their usual activity log. Never creates a space, ticket, intake record, or session.',
+    description: 'Read the intake status, latest recorded required CI checks for its PR and candidate, and associated activity of an already-taken-over GitHub issue by full reference (owner/repo#N, github.com/owner/repo#N or full GitHub issue URL). For an explicit current-user request such as 核对 owner/repo#N 的离线现场, compare the saved requirement, authorization, worktree and receipts with the current records without triggering recovery. An iteration child executor in its current worktree can read only its own recorded CI summary, without a new activity entry. Ordinary workspace queries keep their usual activity log. Never creates a space, ticket, intake record, or session.',
     parameters: {
-      reference: { type: 'string', required: true, description: 'Full GitHub issue reference: owner/repo#N or https://github.com/owner/repo/issues/N' },
+      reference: { type: 'string', required: true, description: 'Full GitHub issue reference: owner/repo#N, github.com/owner/repo#N or https://github.com/owner/repo/issues/N' },
     },
     output: {
       schema: { type: 'object', additionalProperties: true, properties: { found: { type: 'boolean', required: true }, execution: { type: 'object', additionalProperties: true } } },
@@ -3234,7 +3234,8 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       },
     },
     async execute(args, exec) {
-      const progress = executorCiProgress(parseIssueReference(args.reference), exec.agent)
+      const target = parseWorkReference(args.reference)
+      const progress = executorCiProgress(target, exec.agent)
       if (progress) return progress
       const result = await executeProgressQuery({
         listSpaces: () => store.listSpaces(),
@@ -3242,10 +3243,10 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         intakeStore,
         executionStore,
         agent: exec.agent,
-        reference: args.reference,
+        reference: target.url,
         offline: capacity.capacityService?.offline ?? null,
       })
-      const ref = result.ref ?? parseIssueReference(args.reference)
+      const ref = result.ref ?? target
       let ownerArrangementSummary = null
       try {
         const currentRecord = result.found === false ? null : (result.record ?? intakeStore.getTakeover?.(ref) ?? null)

@@ -1,20 +1,10 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import { parseIssueReference } from '../github-issue.js'
+import { parseWorkReference } from '../github-issue.js'
 import { workspaceDirectory } from '../workspace.js'
 import { allSpaceRepos, repositoryKey } from '../multi-repo.js'
 import { hasCoordinationStart } from '../start/source.js'
 
-function parseWorkReference(raw) {
-  const text = String(raw ?? '').trim()
-  try { return parseIssueReference(text) }
-  catch (error) {
-    // Accepted shapes include the canonical repoKey form github.com/owner/repo#N used by managed records.
-    const hosted = /^(?:github\.com)\/([^/\s]+\/[^/\s]+#\d+)$/i.exec(text)
-    if (hosted) return parseIssueReference(hosted[1])
-    throw error
-  }
-}
 import { spaceLifecycleOf } from '../store.js'
 import { prepareWorkRecord, normalizeRoleToken, normalizeBody, parseWorkMarker, WorkRecordError, ROLE_LABELS, KIND_LABELS } from './format.js'
 import { ROLE_ORDER, NODE_LABELS, ACTION_LABELS, normalizeReceiptAction, defaultNodeFor, originLabel } from './roles.js'

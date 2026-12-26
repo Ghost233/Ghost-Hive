@@ -418,6 +418,8 @@ test('iteration executor can read only its current worktree CI without logging a
   assert.match(query.output.render(args, result)[0].text, /PR #45.*ci\/source.*success/)
   assert.equal(result.record, undefined)
   assert.equal(result.rework, undefined)
+  assert.deepEqual(await query.execute({ reference: issueKey }, agent), result)
+  await assert.rejects(query.execute({ reference: 'other.example/acme-org/alpha#25' }, agent))
   const wait = tool('hive_register_wait')
   const condition = '等待 PR #45 的 ci/source 检查'
   const pending = await wait.execute({ condition, issueKey }, agent)
@@ -489,7 +491,7 @@ test('progress exposes only the bound PR checks and distinguishes pending, faile
 test('progress on an unclaimed issue renders its reference without registering a takeover', async t => {
   const { tool, execOf, repoDirs, entry, prompts } = await setupApplyHarness(t)
   const query = tool('hive_query_issue_progress')
-  const args = { reference: 'acme-org/coord#77' }
+  const args = { reference: 'github.com/acme-org/coord#77' }
   const before = entry.intakeStore.listTakeovers()
   const value = await query.execute(args, execOf('session-coord-main', repoDirs.coord, '查询 acme-org/coord#77 进度'))
   assert.equal(value.found, false)
