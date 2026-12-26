@@ -1,0 +1,671 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import {
+  openDiagnosisStore, classifyDeviation, parseDiagnosisReply, buildDiagnosisPrompt,
+  resolveDiagnosisConfig, createDiagnosisService, resolveEscalationTarget, inspectDiagnosisReads,
+} from '../plugin/dsh-ghost-hive/lib/diagnosis.js'
+import { loadRoleSkill, ROLE_SKILLS, roleSkillPrompt } from '../plugin/dsh-ghost-hive/lib/role-skills.js'
+import { buildSupervisionPrompt, createSupervisionSessionService, openSupervisionSessionStore } from '../plugin/dsh-ghost-hive/lib/supervision-session.js'
+import { createSupervisionService } from '../plugin/dsh-ghost-hive/lib/supervision-service.js'
+
+const REPO = 'github.com/acme-org/service'
+const ISSUE_KEY = REPO + '#22'
+const clone = value => JSON.parse(JSON.stringify(value))
+const sha = file => fs.readFileSync(file, 'utf8')
+
+const SUPERVISOR_SELECTION = { provider: 'magpie-responses', model: 'codex/gpt-6-luna' }
+const DIAGNOSIS_SELECTION = { provider: 'sol-local', model: 'sol-diagnosis' }
+
+function targetTask(root) {
+  const targetPath = path.join(root, 'worktree')
+  fs.mkdirSync(path.join(targetPath, 'src'), { recursive: true })
+  const feature = 'export function delivered() { return "REQ-001 check has no test output" }\n'
+  fs.writeFileSync(path.join(targetPath, 'src/feature.js'), feature)
+  const workspaceId = 'ws-target'
+  const intake = {
+    id: 'intake-1', spaceId: 'space-1', repoKey: REPO, number: 22,
+    url: 'https://github.com/acme-org/service/issues/22', title: 'Deliver the feature',
+    issueState: 'OPEN', bodyExcerpt: 'REQ-001: every delivered check must include a test.',
+    bodyTruncated: false, mainSessionId: 'manager-session',
+  }
+  const record = {
+    id: 'execution-1', spaceId: 'space-1', repoKey: REPO, number: 22, issueKey: ISSUE_KEY, status: 'running',
+    seats: [{ id: 'seat-1', status: 'held', acquiredAt: '2026-12-21T10:00:00.000Z' }],
+    sessions: [{ sessionId: 'exec-session', reason: 'initial', workspaceId }],
+    sessionId: 'exec-session', originalSessionId: 'exec-session', worktreePath: targetPath,
+    branch: 'issue/22', baseCommit: 'a'.repeat(40),
+    deliveries: [{ id: 'delivery-1', sessionId: 'exec-session', status: 'accepted', endKind: null, endSeq: null }],
+    compaction: { count: 0 }, tests: [], lastError: null,
+  }
+  const worktree = { repoKey: REPO, number: 22, path: targetPath, branch: record.branch, baseCommit: record.baseCommit, initialization: { status: 'done' } }
+  const targetInput = {
+    error: null,
+    target: {
+      id: ISSUE_KEY, role: 'executor', sessionId: 'exec-session', workspaceId, path: fs.realpathSync(targetPath),
+      requirement: { source: intake.url, title: intake.title, text: intake.bodyExcerpt, complete: true },
+      evidenceContext: { issueKey: ISSUE_KEY, progress: { status: 'running' } },
+    },
+  }
+  return { targetPath, feature, workspaceId, intake, record, worktree, targetInput, task: { record, intake, worktree } }
+}
+
+function makeHost(t, options = {}) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hive118-unit-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const stateDir = path.join(root, 'state')
+  fs.mkdirSync(stateDir, { recursive: true })
+  const base = targetTask(root)
+  const workspace = { id: base.workspaceId, path: base.targetPath, sessionIds: ['exec-session', 'exec-current', 'owner-session', 'manager-session', 'reviewer-session'] }
+  let space = {
+    id: 'space-1', name: 'test space', homeRepoMode: false,
+    repo: { workspaceId: workspace.id, remote: { host: 'github.com', owner: 'acme-org', repo: 'service' }, owner: { id: 'owner-1', sessionId: 'owner-session' } },
+    businessRepos: [],
+  }
+  if (options.ownerDetached === true) space.repo.owner.sessionId = 'owner-not-in-workspace'
+  if (options.noOwner === true) space.repo.owner.sessionId = null
+  const registry = { list: () => [workspace], get: id => id === workspace.id ? workspace : null }
+  const agents = new Map()
+  const calls = { create: [], selectModel: [], prompt: [], preset: [], injected: [], compactNow: [], rename: [] }
+  let sessionCounter = 0
+  const addAgent = (id, status = 'idle') => {
+    const agent = { id, session: { id }, status, inject(message) { calls.injected.push({ sessionId: id, message: clone(message) }) } }
+    agents.set(id, agent)
+    return agent
+  }
+  for (const id of ['exec-session', 'exec-current', 'owner-session', 'manager-session', 'reviewer-session']) addAgent(id)
+  const sessions = new Map([['exec-session', { id: 'exec-session', events: [{ seq: 1, type: 'turn/start', data: {} }, { seq: 2, type: 'turn/end', data: {} }] }]])
+  const append = (session, type, data = {}) => { const seq = (session.events.at(-1)?.seq ?? 0) + 1; session.events.push({ seq, type, data }) }
+  let diagnosisAttempt = 0
+  let supervisorAttempt = 0
+  const replyFor = (kind, attempt, request) => {
+    const configured = kind === 'diagnosis' ? options.diagnosisReply : options.supervisorReply
+    if (typeof configured === 'function') return configured(attempt, request)
+    if (configured !== undefined) return Array.isArray(configured) ? configured[Math.min(attempt - 1, configured.length - 1)] : configured
+    return kind === 'diagnosis'
+      ? 'DIAGNOSIS=solution\nCAUSE=REQ-001 needs a regression test around the checkout total.\nACTION=Add an automated test for REQ-001 and rerun it.\nEVIDENCE=read src/feature.js'
+      : 'VERDICT=deviation\nEVIDENCE=read src/feature.js\nFINDING=REQ-001 requires a test but src/feature.js has none.'
+  }
+  const controller = {
+    async create(request) {
+      calls.create.push(clone(request))
+      const id = 'agent-' + (++sessionCounter)
+      workspace.sessionIds.push(id)
+      sessions.set(id, { id, events: [] })
+      if (options.omitCreatedAgent !== true) addAgent(id)
+      return { sessionId: id, agentPreset: request.agentPreset ?? null }
+    },
+    async selectModel(request) {
+      calls.selectModel.push(clone(request))
+      if (typeof options.selectModel === 'function') return options.selectModel(request)
+      if (options.wrongDiagnosisModel === true && request.model === DIAGNOSIS_SELECTION.model) return { selected: { provider: request.provider, model: 'wrong-model' } }
+      return { selected: { provider: request.provider, model: request.model } }
+    },
+    async events({ address: { sessionId } }) {
+      const session = sessions.get(sessionId)
+      if (!session) throw Object.assign(new Error('session not found'), { code: 'session/not-found' })
+      return { records: clone(session.events).map(event => ({ type: 'event', event })), hasMore: false }
+    },
+    async prompt(request, signal) {
+      calls.prompt.push(clone(request))
+      const text = request.content?.[0]?.text ?? ''
+      const kind = text.includes('[HIVE-DIAGNOSIS]') ? 'diagnosis' : text.includes('[HIVE-SUPERVISION]') ? 'supervision' : 'other'
+      const session = sessions.get(request.sessionId)
+      const agent = agents.get(request.sessionId)
+      if (kind === 'diagnosis') {
+        diagnosisAttempt += 1
+        append(session, 'turn/start')
+        const failure = typeof options.diagnosisPromptError === 'function' ? options.diagnosisPromptError(diagnosisAttempt) : options.diagnosisPromptError
+        if (failure) { append(session, 'turn/end'); throw failure }
+        if (options.diagnosisHang === true) { if (agent) agent.status = 'running'; return { accepted: true } }
+        if (options.diagnosisAcceptedFalse === true) return { accepted: false }
+      }
+      if (kind === 'supervision') {
+        supervisorAttempt += 1
+        append(session, 'turn/start')
+      }
+      const readMode = kind === 'diagnosis' ? (options.diagnosisReadMode ?? 'read') : (options.supervisorReadMode ?? 'read')
+      if (readMode !== 'none') {
+        const filePath = options.diagnosisReadPath ?? 'src/feature.js'
+        const callId = 'call-' + calls.prompt.length
+        append(session, 'tool/call', { callId, name: 'read', arguments: { file_path: filePath } })
+        append(session, 'tool/result', { callId, message: { isError: readMode === 'error', content: [{ type: 'text', text: readMode === 'error' ? 'permission denied' : fs.readFileSync(path.join(base.targetPath, 'src/feature.js'), 'utf8') }] } })
+      }
+      if (kind === 'diagnosis' && typeof options.diagnosisEvidenceScript === 'function') {
+        options.diagnosisEvidenceScript({ append: (type, data = {}) => append(session, type, data), attempt: diagnosisAttempt, callId: 'call-' + calls.prompt.length })
+      }
+      const reply = replyFor(kind, kind === 'diagnosis' ? diagnosisAttempt : supervisorAttempt, request)
+      append(session, 'assistant/message', { message: { content: [{ type: 'text', text: reply }] } })
+      append(session, 'turn/end')
+      return { accepted: true }
+    },
+    async rename(request) { calls.rename.push(clone(request)); return { title: request.title, seq: 0 } },
+  }
+  const permissionPresets = { set(session, preset) { calls.preset.push({ sessionId: session.id, preset }) } }
+  const compaction = {
+    async compactNow(agent) {
+      calls.compactNow.push({ sessionId: agent.session.id })
+      const session = sessions.get(agent.session.id)
+      const startSeq = (session.events.at(-1)?.seq ?? 0) + 1
+      session.events.push({ seq: startSeq, type: 'compaction/start', data: { compactionId: 'cmp-' + calls.compactNow.length } })
+      session.events.push({ seq: startSeq + 1, type: 'compaction/summary', data: { text: 'supervisor summary' } })
+      session.events.push({ seq: startSeq + 2, type: 'compaction/end', data: { compactionId: 'cmp-' + calls.compactNow.length } })
+      return { compactionId: 'cmp-' + calls.compactNow.length, startSeq, summarySeq: startSeq + 1, endSeq: startSeq + 2, summary: [{ type: 'text', text: 'supervisor summary' }], shadowedSeqs: [1, 2], shadowedTokenCount: 10 }
+    },
+  }
+  const nativeServices = { sessionController: controller, agents, sessions: { get: id => agents.get(id) ?? null }, permissionPresets, compaction, workspaceRegistry: registry }
+  let latestExecution = options.latestExecution ? { ...base.record, ...options.latestExecution } : null
+  if (latestExecution) for (const s of latestExecution.sessions ?? []) if (!workspace.sessionIds.includes(s.sessionId)) workspace.sessionIds.push(s.sessionId)
+  if (latestExecution) addAgent(latestExecution.sessionId)
+  const executionStore = {
+    list: () => [latestExecution ?? base.record],
+    getById: id => id === (latestExecution ?? base.record).id ? (latestExecution ?? base.record) : null,
+    getByIssue: (repoKey, number) => repoKey === REPO && number === 22 ? (latestExecution ?? base.record) : null,
+    update() { throw new Error('diagnosis must not mutate execution records') },
+  }
+  let review = options.review ?? null
+  const reviewStore = { getLatestByIssue: () => review }
+  const hiveStore = { getSpace: id => id === 'space-1' ? space : null }
+  const diagnosisStore = openDiagnosisStore(path.join(stateDir, 'diagnoses.json'))
+  const diagnosis = createDiagnosisService({
+    stateDir,
+    intakeStore: { listTakeovers: () => [base.intake] },
+    executionStore,
+    reviewStore,
+    spaces: hiveStore,
+    nativeServices,
+    store: diagnosisStore,
+    selection: options.selection ?? DIAGNOSIS_SELECTION,
+    timeoutMs: options.timeoutMs ?? 500,
+    pollMs: 2,
+    now: () => 1000,
+  })
+  const deviation = (findings = ['REQ-001 requires a test but src/feature.js has none.'], extra = {}) => ({
+    ok: true, status: 'online', advice: 'VERDICT=deviation', findings: [], ...extra,
+    native: { status: 'deviation', rawVerdict: 'deviation', findings, response: 'VERDICT=deviation', sessionId: 'supervisor-1', ...(extra.native ?? {}) },
+  })
+  const aligned = () => ({ ok: true, status: 'online', advice: 'VERDICT=aligned', findings: [], native: { status: 'aligned', rawVerdict: 'aligned', findings: [], response: 'VERDICT=aligned', sessionId: 'supervisor-1' } })
+  return { root, stateDir, base, workspace, registry, agents, calls, controller, nativeServices, executionStore, reviewStore, hiveStore, diagnosisStore, diagnosis, targetInput: base.targetInput, task: base.task, deviation, aligned, setLatestExecution: value => { latestExecution = value }, setReview: value => { review = value }, setSpace: value => { space = value } }
+}
+
+test('supervisor and Sol diagnostician use separate read-only role skills and never claim authority to write or approve', () => {
+  assert.equal(ROLE_SKILLS.supervisor, 'hive-supervisor')
+  assert.equal(ROLE_SKILLS.diagnostician, 'hive-sol-diagnostician')
+  const supervisorSkill = loadRoleSkill('supervisor')
+  const diagnosisSkill = loadRoleSkill('diagnostician')
+  assert.notEqual(supervisorSkill, diagnosisSkill)
+  assert.match(supervisorSkill, /只读监督/)
+  assert.match(diagnosisSkill, /只读诊断/)
+  const target = { id: ISSUE_KEY, role: 'executor', requirement: { source: 'intake://1', title: 'T', text: 'REQ-001', complete: true }, evidenceContext: {} }
+  const supervisorPrompt = buildSupervisionPrompt({ target })
+  const diagnosisPrompt = buildDiagnosisPrompt({ target, request: { id: ISSUE_KEY + '/diagnosis/1', findings: ['REQ-001 missing test'], evidenceContext: { issueKey: ISSUE_KEY } } })
+  assert.ok(supervisorPrompt.includes(supervisorSkill))
+  assert.ok(supervisorPrompt.includes(ROLE_SKILLS.supervisor))
+  assert.ok(!supervisorPrompt.includes(ROLE_SKILLS.diagnostician))
+  assert.ok(diagnosisPrompt.includes(diagnosisSkill))
+  assert.ok(diagnosisPrompt.includes(ROLE_SKILLS.diagnostician))
+  assert.ok(!diagnosisPrompt.includes(ROLE_SKILLS.supervisor))
+  for (const prompt of [supervisorPrompt, diagnosisPrompt]) {
+    assert.match(prompt, /只读/)
+    assert.match(prompt, /严禁编辑|严禁修改|不得编辑|不得修改/)
+    assert.match(prompt, /授权/)
+    assert.match(prompt, /批准交付|审批|合入/)
+  }
+  assert.equal(roleSkillPrompt('diagnostician'), '[HIVE-ROLE-SKILL hive-sol-diagnostician]\n' + diagnosisSkill)
+})
+
+test('deviation classification sends ordinary single omissions to correction and complex or ineffective deviations to diagnosis', () => {
+  assert.deepEqual(classifyDeviation({ findings: ['REQ-001 missing test'] }), { level: 'simple', reason: 'ordinary-omission' })
+  assert.equal(classifyDeviation({ findings: ['one', 'two'] }).level, 'complex')
+  assert.equal(classifyDeviation({ findings: ['one'], findingsKinds: ['fake-completion'] }).level, 'complex')
+  assert.deepEqual(classifyDeviation({ findings: ['one'], priorCorrection: { status: 'delivered' } }), { level: 'complex', reason: 'correction-ineffective' })
+  assert.equal(parseDiagnosisReply('DIAGNOSIS=no-solution\nCAUSE=c\nEVIDENCE=e').verdict, 'no-solution')
+  assert.equal(parseDiagnosisReply('**DIAGNOSIS=solution**\nACTION=fix it\nEVIDENCE=e').verdict, 'solution')
+  assert.equal(parseDiagnosisReply('looks fine').verdict, null)
+})
+
+test('a simple deviation returns to the current effective execution session once and never starts Sol', async t => {
+  const f = makeHost(t, { latestExecution: { sessionId: 'exec-current', sessions: [{ sessionId: 'exec-current', reason: 'user-requested', workspaceId: 'ws-target' }] } })
+  const before = sha(path.join(f.base.targetPath, 'src/feature.js'))
+  const first = await f.diagnosis.observeDeviation({ task: f.task, result: f.deviation(), targetInput: f.targetInput })
+  assert.equal(first.action, 'correction')
+  assert.equal(first.status, 'corrected')
+  assert.equal(f.calls.create.length, 0, 'simple omission must not create a Sol session')
+  assert.equal(f.calls.prompt.length, 0)
+  assert.equal(f.calls.injected.length, 1)
+  assert.equal(f.calls.injected[0].sessionId, 'exec-current', 'correction goes to the latest effective executor, not a stale registration')
+  const text = f.calls.injected[0].message.content[0].text
+  assert.match(text, /\[HIVE-DEVIATION-CORRECT/)
+  assert.match(text, /REQ-001/)
+  const stored = f.diagnosisStore.load().requests[first.requestId]
+  assert.equal(stored.status, 'corrected')
+  assert.equal(stored.correction.status, 'delivered')
+  assert.equal(sha(path.join(f.base.targetPath, 'src/feature.js')), before)
+})
+
+test('a complex deviation starts independent read-only Sol, routes an actionable diagnosis to the effective executor and never edits the worktree', async t => {
+  const f = makeHost(t)
+  const before = sha(path.join(f.base.targetPath, 'src/feature.js'))
+  const result = await f.diagnosis.observeDeviation({
+    task: f.task,
+    result: f.deviation(['REQ-001 missing test', 'REQ-002 error handling is absent']),
+    targetInput: f.targetInput,
+  })
+  assert.equal(result.action, 'diagnosis')
+  assert.equal(result.status, 'fix-requested')
+  assert.equal(result.diagnosis.verdict, 'solution')
+  assert.equal(f.calls.create.length, 1, 'exactly one independent Sol session is created')
+  assert.equal(f.calls.prompt.length, 1)
+  const solSession = f.calls.prompt[0].sessionId
+  assert.notEqual(solSession, 'exec-session')
+  assert.notEqual(solSession, 'supervisor-1')
+  assert.match(f.calls.prompt[0].content[0].text, /\[HIVE-DIAGNOSIS\]/)
+  assert.ok(f.calls.prompt[0].content[0].text.includes(loadRoleSkill('diagnostician')))
+  assert.deepEqual(f.calls.preset.filter(item => item.sessionId === solSession), [{ sessionId: solSession, preset: 'read-only' }])
+  assert.deepEqual(f.calls.selectModel, [{ sessionId: solSession, provider: DIAGNOSIS_SELECTION.provider, model: DIAGNOSIS_SELECTION.model }])
+  assert.equal(f.calls.injected.length, 1)
+  assert.equal(f.calls.injected[0].sessionId, 'exec-session')
+  const fixNotice = f.calls.injected[0].message.content[0].text
+  assert.match(fixNotice, /\[HIVE-DIAGNOSIS-FIX/)
+  assert.match(fixNotice, /ACTION|Add an automated test|REQ-001/)
+  assert.equal(f.calls.injected.some(item => item.sessionId === 'owner-session' || item.sessionId === 'manager-session'), false)
+  assert.equal(sha(path.join(f.base.targetPath, 'src/feature.js')), before)
+  const stored = f.diagnosisStore.load().requests[result.requestId]
+  assert.equal(stored.diagnosis.verdict, 'solution')
+  assert.equal(stored.classification.level, 'complex')
+  assert.equal(stored.route.status, 'delivered')
+})
+
+test('an ineffective correction escalates a completed no-solution diagnosis to the repository owner, not back as another correction', async t => {
+  const f = makeHost(t, { diagnosisReply: 'DIAGNOSIS=no-solution\nCAUSE=Product contract is contradictory and cannot be resolved from the repository.\nEVIDENCE=read src/feature.js and REQ-001 conflicts with the requested behavior.' })
+  const before = sha(path.join(f.base.targetPath, 'src/feature.js'))
+  const first = await f.diagnosis.observeDeviation({ task: f.task, result: f.deviation(), targetInput: f.targetInput })
+  assert.equal(first.status, 'corrected')
+  assert.equal(f.calls.injected.length, 1)
+  assert.equal(f.calls.injected[0].sessionId, 'exec-session')
+  const second = await f.diagnosis.observeDeviation({ task: f.task, result: f.deviation(), targetInput: f.targetInput })
+  assert.equal(second.action, 'diagnosis')
+  assert.equal(second.status, 'escalated')
+  assert.equal(second.escalation.targetRole, 'repo-owner')
+  assert.equal(second.escalation.sessionId, 'owner-session')
+  assert.equal(f.calls.create.length, 1)
+  assert.equal(f.calls.injected.length, 2, 'only the original correction and one owner escalation are injected')
+  const escalation = f.calls.injected[1]
+  assert.equal(escalation.sessionId, 'owner-session')
+  const notice = escalation.message.content[0].text
+  assert.match(notice, /\[HIVE-DIAGNOSIS-ESCALATION/)
+  assert.match(notice, /no-solution|无解/)
+  assert.match(notice, /Product contract is contradictory/)
+  const stored = f.diagnosisStore.load().requests[second.requestId]
+  assert.equal(stored.status, 'escalated')
+  assert.equal(stored.classification.reason, 'correction-ineffective')
+  assert.equal(stored.diagnosis.verdict, 'no-solution')
+  assert.equal(stored.escalation.status, 'delivered')
+  assert.equal(sha(path.join(f.base.targetPath, 'src/feature.js')), before)
+  // A repeated scan never duplicates an already delivered escalation.
+  const third = await f.diagnosis.observeDeviation({ task: f.task, result: f.deviation(), targetInput: f.targetInput })
+  assert.equal(third.status, 'escalated')
+  assert.equal(f.calls.injected.length, 2)
+})
+
+test('when the owner session is unavailable escalation falls back to the registered manager session', async t => {
+  const f = makeHost(t, {
+    noOwner: true,
+    diagnosisReply: 'DIAGNOSIS=no-solution\nCAUSE=Cannot be determined from the worktree.\nEVIDENCE=read src/feature.js',
+  })
+  const out = await f.diagnosis.observeDeviation({ task: f.task, result: f.deviation(['one', 'two']), targetInput: f.targetInput })
+  assert.equal(out.status, 'escalated')
+  assert.equal(out.escalation.targetRole, 'space-manager')
+  assert.equal(out.escalation.sessionId, 'manager-session')
+  assert.equal(f.calls.injected.length, 1)
+  assert.equal(f.calls.injected[0].sessionId, 'manager-session')
+  const target = resolveEscalationTarget({ store: f.hiveStore, spaceId: 'space-1', repoKey: REPO, intake: f.base.intake, intakes: [f.base.intake], workspaceRegistry: f.registry })
+  assert.equal(target.role, 'space-manager')
+})
+
+test('a detached owner session is never used and falls back to the manager', async t => {
+  const f = makeHost(t, { ownerDetached: true })
+  const target = resolveEscalationTarget({ store: f.hiveStore, spaceId: 'space-1', repoKey: REPO, intake: f.base.intake, intakes: [f.base.intake], workspaceRegistry: f.registry })
+  assert.equal(target.ok, true)
+  assert.equal(target.role, 'space-manager')
+  assert.equal(target.sessionId, 'manager-session')
+})
+
+test('Sol outage retains the pending diagnosis request and evidence, does not escalate, then recovery escalates the same request exactly once', async t => {
+  let failure = { code: 'HTTP_503', message: 'upstream unavailable' }
+  const f = makeHost(t, {
+    get diagnosisPromptError() { return failure },
+    diagnosisReply: 'DIAGNOSIS=no-solution\nCAUSE=Cannot resolve from evidence.\nEVIDENCE=read src/feature.js',
+  })
+  const findings = ['REQ-001 missing test', 'REQ-002 missing error handling']
+  const pending = await f.diagnosis.observeDeviation({ task: f.task, result: f.deviation(findings), targetInput: f.targetInput })
+  assert.equal(pending.action, 'diagnosis')
+  assert.equal(pending.status, 'diagnosis-pending')
+  assert.equal(pending.reason, 'diagnosis-unavailable')
+  assert.equal(f.calls.injected.length, 0, 'service outage is not a completed no-solution diagnosis')
+  const storedPending = f.diagnosisStore.load().requests[pending.requestId]
+  assert.equal(storedPending.status, 'awaiting-diagnosis')
+  assert.deepEqual(storedPending.findings, findings)
+  assert.ok(storedPending.diagnosis.lastAttempt.error)
+  assert.equal(storedPending.escalation, null)
+  const still = await f.diagnosis.observeDeviation({ task: f.task, result: f.deviation(findings), targetInput: f.targetInput })
+  assert.equal(still.requestId, pending.requestId)
+  assert.equal(still.status, 'diagnosis-pending')
+  assert.equal(f.calls.injected.length, 0)
+  failure = null
+  const recovered = await f.diagnosis.observeDeviation({ task: f.task, result: f.deviation(findings), targetInput: f.targetInput })
+  assert.equal(recovered.requestId, pending.requestId, 'recovery continues the same pending request')
+  assert.equal(recovered.status, 'escalated')
+  assert.equal(f.calls.injected.length, 1)
+  assert.equal(f.calls.injected[0].sessionId, 'owner-session')
+  const again = await f.diagnosis.observeDeviation({ task: f.task, result: f.deviation(findings), targetInput: f.targetInput })
+  assert.equal(again.status, 'escalated')
+  assert.equal(f.calls.injected.length, 1, 'recovery never replays the delivered escalation')
+})
+
+test('missing Sol model configuration stays pending instead of silently using the supervisor model', async t => {
+  const f = makeHost(t, { selection: {} })
+  const out = await f.diagnosis.observeDeviation({ task: f.task, result: f.deviation(['one', 'two']), targetInput: f.targetInput })
+  assert.equal(out.status, 'diagnosis-pending')
+  assert.equal(out.reason, 'diagnosis-model-not-configured')
+  assert.equal(f.calls.create.length, 0)
+  assert.equal(f.calls.prompt.length, 0)
+  assert.equal(f.calls.injected.length, 0)
+  const stored = f.diagnosisStore.load().requests[out.requestId]
+  assert.equal(stored.status, 'awaiting-diagnosis')
+  assert.equal(stored.diagnosis.lastAttempt.code, 'diagnosis-model-not-configured')
+  assert.deepEqual(resolveDiagnosisConfig({ supervisorProvider: 'magpie-responses', supervisorModel: 'codex/gpt-6-luna' }), { provider: '', model: '', timeoutMs: undefined })
+  assert.deepEqual(resolveDiagnosisConfig({ diagnosis: { provider: 'sol-provider', model: 'sol-model', timeoutMs: 1234 } }), { provider: 'sol-provider', model: 'sol-model', timeoutMs: 1234 })
+})
+
+test('a Sol reply without grounded successful worktree read evidence is not escalated as a completed no-solution diagnosis', async t => {
+  const f = makeHost(t, {
+    diagnosisReadMode: 'none',
+    diagnosisReply: 'DIAGNOSIS=no-solution\nCAUSE=Could not verify anything.\nEVIDENCE=assumed from memory',
+  })
+  const out = await f.diagnosis.observeDeviation({ task: f.task, result: f.deviation(['one', 'two']), targetInput: f.targetInput })
+  assert.equal(out.status, 'diagnosis-pending')
+  assert.equal(out.reason, 'diagnosis-unverified')
+  assert.equal(f.calls.injected.length, 0)
+  const stored = f.diagnosisStore.load().requests[out.requestId]
+  assert.equal(stored.status, 'awaiting-diagnosis')
+  assert.equal(stored.diagnosis.lastAttempt.verdict, 'no-solution')
+  assert.equal(stored.diagnosis.lastAttempt.grounded, false)
+  assert.equal(stored.escalation, null)
+})
+
+test('a read outside the target worktree and a wrong selected model or timeout never count as completed diagnosis', async t => {
+  const f = makeHost(t, { diagnosisReadPath: '../outside.txt' })
+  fs.writeFileSync(path.join(f.root, 'outside.txt'), 'OUTSIDE evidence\n')
+  const outside = await f.diagnosis.observeDeviation({ task: f.task, result: f.deviation(['one', 'two']), targetInput: f.targetInput })
+  assert.equal(outside.status, 'diagnosis-pending')
+  assert.equal(outside.reason, 'diagnosis-path-violation')
+  assert.equal(f.calls.injected.length, 0)
+
+  const g = makeHost(t, { wrongDiagnosisModel: true })
+  const wrong = await g.diagnosis.observeDeviation({ task: g.task, result: g.deviation(['one', 'two']), targetInput: g.targetInput })
+  assert.equal(wrong.status, 'diagnosis-pending')
+  assert.equal(wrong.reason, 'diagnosis-model-not-applied')
+  assert.equal(g.calls.prompt.length, 0)
+  assert.equal(g.calls.injected.length, 0)
+
+  const h = makeHost(t, { diagnosisHang: true, timeoutMs: 30 })
+  const timed = await h.diagnosis.observeDeviation({ task: h.task, result: h.deviation(['one', 'two']), targetInput: h.targetInput })
+  assert.equal(timed.status, 'diagnosis-pending')
+  assert.equal(timed.reason, 'diagnosis-turn-timeout')
+  assert.equal(h.calls.injected.length, 0)
+})
+
+test('an active independent review withholds corrections and diagnosis; after review ends the deviation proceeds normally', async t => {
+  const f = makeHost(t, { review: { status: 'in-review', id: 'review-1' } })
+  const withheld = await f.diagnosis.observeDeviation({ task: f.task, result: f.deviation(), targetInput: f.targetInput, review: { status: 'in-review' } })
+  assert.equal(withheld.status, 'withheld')
+  assert.equal(withheld.reason, 'independent-review-active')
+  assert.equal(f.calls.injected.length, 0)
+  assert.equal(f.calls.create.length, 0)
+  assert.equal(f.calls.prompt.length, 0)
+  assert.equal(Object.keys(f.diagnosisStore.load().requests).length, 0)
+  f.setReview(null)
+  const after = await f.diagnosis.observeDeviation({ task: f.task, result: f.deviation(), targetInput: f.targetInput, review: null })
+  assert.equal(after.status, 'corrected')
+  assert.equal(f.calls.injected.length, 1)
+})
+
+test('a pending Sol request is cancelled without dispatch when the issue is closed and resolved silently when supervision later aligns', async t => {
+  let failure = { code: 'HTTP_503' }
+  const f = makeHost(t, { get diagnosisPromptError() { return failure } })
+  const pending = await f.diagnosis.observeDeviation({ task: f.task, result: f.deviation(['one', 'two']), targetInput: f.targetInput })
+  assert.equal(pending.status, 'diagnosis-pending')
+  failure = null
+  const aligned = await f.diagnosis.observeDeviation({ task: f.task, result: f.aligned(), targetInput: f.targetInput })
+  assert.equal(aligned.status, 'resolved')
+  assert.equal(f.diagnosisStore.load().requests[pending.requestId].status, 'resolved')
+  const afterResolved = await f.diagnosis.observeDeviation({ task: f.task, result: { ok: false, status: 'unavailable', native: null }, targetInput: f.targetInput })
+  assert.equal(afterResolved.status, 'skipped')
+  assert.equal(f.calls.injected.length, 0)
+
+  const closedIntake = { ...f.base.intake, issueState: 'CLOSED' }
+  const g = makeHost(t, { selection: {} })
+  g.task.intake = closedIntake
+  const closed = await g.diagnosis.observeDeviation({ task: g.task, result: g.deviation(['one', 'two']), targetInput: g.targetInput, intake: closedIntake })
+  assert.equal(closed.status, 'cancelled')
+  assert.equal(closed.reason, 'task-not-active')
+  assert.equal(g.calls.create.length, 0)
+  assert.equal(g.calls.injected.length, 0)
+})
+
+test('the production supervision scan wires native deviation into correction and independent Sol diagnosis with the two configured models', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hive118-prod-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const stateDir = path.join(root, 'state')
+  fs.mkdirSync(stateDir, { recursive: true })
+  const base = targetTask(root)
+  const workspace = { id: base.workspaceId, path: base.targetPath, sessionIds: ['exec-session', 'owner-session', 'manager-session'] }
+  const registry = { list: () => [workspace], get: id => id === workspace.id ? workspace : null }
+  const agents = new Map()
+  const calls = { create: [], selectModel: [], prompt: [], preset: [], injected: [], compactNow: [] }
+  let sessionCounter = 0
+  const addAgent = id => {
+    const agent = { id, session: { id }, status: 'idle', inject(message) { calls.injected.push({ sessionId: id, message: clone(message) }) } }
+    agents.set(id, agent)
+    return agent
+  }
+  for (const id of ['exec-session', 'owner-session', 'manager-session']) addAgent(id)
+  const sessions = new Map([['exec-session', { id: 'exec-session', events: [{ seq: 1, type: 'turn/start', data: {} }, { seq: 2, type: 'turn/end', data: {} }] }]])
+  const append = (session, type, data = {}) => { const seq = (session.events.at(-1)?.seq ?? 0) + 1; session.events.push({ seq, type, data }) }
+  const controller = {
+    async create(request) {
+      calls.create.push(clone(request))
+      const id = 'prod-agent-' + (++sessionCounter)
+      workspace.sessionIds.push(id)
+      sessions.set(id, { id, events: [] })
+      addAgent(id)
+      return { sessionId: id, agentPreset: null }
+    },
+    async selectModel(request) { calls.selectModel.push(clone(request)); return { selected: { provider: request.provider, model: request.model } } },
+    async events({ address: { sessionId } }) { const session = sessions.get(sessionId); if (!session) throw new Error('not found'); return { records: clone(session.events).map(event => ({ type: 'event', event })), hasMore: false } },
+    async prompt(request) {
+      calls.prompt.push(clone(request))
+      const text = request.content?.[0]?.text ?? ''
+      const session = sessions.get(request.sessionId)
+      append(session, 'turn/start')
+      const kind = text.includes('[HIVE-DIAGNOSIS]') ? 'diagnosis' : 'supervision'
+      append(session, 'tool/call', { callId: 'call-' + calls.prompt.length, name: 'read', arguments: { file_path: 'src/feature.js' } })
+      append(session, 'tool/result', { callId: 'call-' + calls.prompt.length, message: { isError: false, content: [{ type: 'text', text: fs.readFileSync(path.join(base.targetPath, 'src/feature.js'), 'utf8') }] } })
+      const reply = kind === 'diagnosis'
+        ? 'DIAGNOSIS=solution\nCAUSE=Missing test coverage.\nACTION=Add the REQ-001 automated test.\nEVIDENCE=read src/feature.js'
+        : 'VERDICT=deviation\nEVIDENCE=read src/feature.js\nFINDING=REQ-001 requires an automated test.\nFINDING=REQ-002 requires error handling.'
+      append(session, 'assistant/message', { message: { content: [{ type: 'text', text: reply }] } })
+      append(session, 'turn/end')
+      return { accepted: true }
+    },
+    async rename() { return { title: '', seq: 0 } },
+  }
+  const permissionPresets = { set(session, preset) { calls.preset.push({ sessionId: session.id, preset }) } }
+  const compaction = {
+    async compactNow(agent) {
+      const session = sessions.get(agent.session.id)
+      const startSeq = (session.events.at(-1)?.seq ?? 0) + 1
+      session.events.push({ seq: startSeq, type: 'compaction/start', data: { compactionId: 'cmp-' + calls.compactNow.length } })
+      session.events.push({ seq: startSeq + 1, type: 'compaction/summary', data: { text: 'summary' } })
+      session.events.push({ seq: startSeq + 2, type: 'compaction/end', data: { compactionId: 'cmp-' + calls.compactNow.length } })
+      return { compactionId: 'cmp-' + calls.compactNow.length, startSeq, summarySeq: startSeq + 1, endSeq: startSeq + 2, summary: [{ type: 'text', text: 'summary' }], shadowedSeqs: [1], shadowedTokenCount: 5 }
+    },
+  }
+  const nativeServices = { sessionController: controller, agents, sessions: { get: id => agents.get(id) ?? null }, permissionPresets, compaction, workspaceRegistry: registry }
+  const supervisorSessions = createSupervisionSessionService({ stateDir, services: nativeServices, store: openSupervisionSessionStore(path.join(stateDir, 'supervision-sessions.json')), selection: SUPERVISOR_SELECTION, timeoutMs: 500, pollMs: 2, now: () => 1000 })
+  const space = { id: 'space-1', name: 'S', homeRepoMode: false, repo: { workspaceId: workspace.id, remote: { host: 'github.com', owner: 'acme-org', repo: 'service' }, owner: { id: 'owner-1', sessionId: 'owner-session' } }, businessRepos: [] }
+  const diagnosis = createDiagnosisService({
+    stateDir, intakeStore: { listTakeovers: () => [base.intake] }, executionStore: { list: () => [base.record], getByIssue: () => base.record, getById: () => base.record },
+    reviewStore: { getLatestByIssue: () => null }, store: { getSpace: id => id === 'space-1' ? space : null }, nativeServices,
+    selection: DIAGNOSIS_SELECTION, timeoutMs: 500, pollMs: 2, now: () => 1000,
+  })
+  const service = createSupervisionService({
+    stateDir,
+    intakeStore: { listTakeovers: () => [base.intake] },
+    executionStore: { list: () => [base.record], getById: () => base.record, getByIssue: () => base.record, update() { throw new Error('no mutation') } },
+    worktreeStore: { getByIssue: () => base.worktree },
+    reviewStore: { getLatestByIssue: () => null },
+    nativeServices: { workspaceRegistry: registry },
+    supervisionSessions: supervisorSessions,
+    diagnosis,
+    config: { enabled: true, provider: SUPERVISOR_SELECTION.provider, model: SUPERVISOR_SELECTION.model, timeoutMs: 500 },
+    timers: { setTimeout: () => ({ unref() {} }), clearTimeout() {} },
+    now: () => Date.parse('2026-12-21T12:00:00.000Z'),
+  })
+  const scan = await service.scan('manual')
+  assert.equal(scan.checked.length, 1)
+  assert.equal(scan.checked[0].status, 'online')
+  assert.equal(scan.checked[0].native.status, 'deviation')
+  assert.equal(scan.checked[0].diagnosis.status, 'fix-requested')
+  assert.equal(calls.create.length, 2, 'one supervisor relation plus one independent Sol diagnosis session')
+  const supervisorSession = scan.checked[0].native.sessionId
+  const solSession = scan.checked[0].diagnosis.diagnosis.sessionId
+  assert.notEqual(supervisorSession, solSession)
+  assert.notEqual(supervisorSession, 'exec-session')
+  assert.notEqual(solSession, 'exec-session')
+  const supervisorPrompt = calls.prompt.find(item => item.sessionId === supervisorSession)
+  const solPrompt = calls.prompt.find(item => item.sessionId === solSession)
+  assert.ok(supervisorPrompt.content[0].text.includes(loadRoleSkill('supervisor')))
+  assert.ok(!supervisorPrompt.content[0].text.includes(loadRoleSkill('diagnostician')))
+  assert.ok(solPrompt.content[0].text.includes(loadRoleSkill('diagnostician')))
+  assert.ok(!solPrompt.content[0].text.includes(loadRoleSkill('supervisor')))
+  assert.ok(calls.preset.some(item => item.sessionId === supervisorSession && item.preset === 'read-only'))
+  assert.ok(calls.preset.some(item => item.sessionId === solSession && item.preset === 'read-only'))
+  assert.ok(calls.selectModel.some(item => item.sessionId === supervisorSession && item.provider === SUPERVISOR_SELECTION.provider && item.model === SUPERVISOR_SELECTION.model))
+  assert.ok(calls.selectModel.some(item => item.sessionId === solSession && item.provider === DIAGNOSIS_SELECTION.provider && item.model === DIAGNOSIS_SELECTION.model))
+  assert.equal(calls.injected.length, 1)
+  assert.equal(calls.injected[0].sessionId, 'exec-session')
+  assert.match(calls.injected[0].message.content[0].text, /\[HIVE-DIAGNOSIS-FIX/)
+  assert.equal(sha(path.join(base.targetPath, 'src/feature.js')), base.feature)
+})
+
+function evidenceFixture(t) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hive118-evidence-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const worktree = path.join(root, 'worktree')
+  fs.mkdirSync(path.join(worktree, 'src'), { recursive: true })
+  const feature = 'export function delivered() { return "REQ-001 check has no test output" }\n'
+  fs.writeFileSync(path.join(worktree, 'src/feature.js'), feature)
+  fs.writeFileSync(path.join(worktree, 'short.txt'), 'ok')
+  const outside = path.join(root, 'outside-secret.txt')
+  fs.writeFileSync(outside, 'OUTSIDE-SECRET-EVIDENCE must never ground a diagnosis\n')
+  fs.symlinkSync(outside, path.join(worktree, 'linked-outside.txt'))
+  return { root, worktree, feature, outside }
+}
+
+const readCall = (callId, argumentsValue, name = 'read') => ({ type: 'tool/call', data: { callId, name, arguments: argumentsValue } })
+const readResult = (callId, text, overrides = {}) => ({
+  type: 'tool/result',
+  data: { callId, message: { toolCallId: callId, isError: false, content: [{ type: 'text', text }], ...(overrides.message ?? {}) }, ...(overrides.data ?? {}) },
+})
+
+test('diagnosis grounds only exact native read tools, never preview/status/image/glob/shell lookalikes', t => {
+  const f = evidenceFixture(t)
+  for (const name of ['preview_status', 'read_status', 'read_image', 'glob', 'shell', 'bash']) {
+    const result = inspectDiagnosisReads([readCall('c1', { file_path: 'src/feature.js' }, name), readResult('c1', f.feature)], f.worktree)
+    assert.equal(result.grounded, false, name + ' must not ground a diagnosis')
+    assert.deepEqual(result.files, [], name)
+    assert.equal(result.pathViolation, false, name + ' is not a read and cannot be a read violation')
+  }
+  const real = inspectDiagnosisReads([readCall('c1', { file_path: 'src/feature.js' }), readResult('c1', f.feature)], f.worktree)
+  assert.equal(real.grounded, true)
+  assert.deepEqual(real.files, ['src/feature.js'])
+})
+
+test('diagnosis parses string JSON and object read arguments and links host message.toolCallId', t => {
+  const f = evidenceFixture(t)
+  const objectArgs = inspectDiagnosisReads([readCall('c1', { file_path: 'src/feature.js' }), readResult('c1', f.feature)], f.worktree)
+  assert.equal(objectArgs.grounded, true)
+  assert.deepEqual(objectArgs.files, ['src/feature.js'])
+  const stringArgs = inspectDiagnosisReads([readCall('c2', JSON.stringify({ file_path: 'src/feature.js' })), readResult('c2', f.feature)], f.worktree)
+  assert.equal(stringArgs.grounded, true)
+  assert.deepEqual(stringArgs.files, ['src/feature.js'])
+  const hostOnly = inspectDiagnosisReads([
+    readCall('c3', { file_path: 'src/feature.js' }),
+    { type: 'tool/result', data: { message: { toolCallId: 'c3', isError: false, content: [{ type: 'text', text: f.feature }] } } },
+  ], f.worktree)
+  assert.equal(hostOnly.grounded, true)
+  assert.deepEqual(hostOnly.files, ['src/feature.js'])
+})
+
+test('diagnosis rejects mismatched, failed and unpaired read results', t => {
+  const f = evidenceFixture(t)
+  const mismatched = inspectDiagnosisReads([readCall('real', { file_path: 'src/feature.js' }), readResult('real', f.feature, { message: { toolCallId: 'forged' } })], f.worktree)
+  assert.equal(mismatched.grounded, false)
+  const unknown = inspectDiagnosisReads([readCall('real', { file_path: 'src/feature.js' }), readResult('other', f.feature)], f.worktree)
+  assert.equal(unknown.grounded, false)
+  const failed = inspectDiagnosisReads([readCall('c1', { file_path: 'src/feature.js' }), readResult('c1', f.feature, { message: { isError: true } })], f.worktree)
+  assert.equal(failed.grounded, false)
+  const erroredData = inspectDiagnosisReads([readCall('c1', { file_path: 'src/feature.js' }), readResult('c1', f.feature, { data: { error: 'permission denied' } })], f.worktree)
+  assert.equal(erroredData.grounded, false)
+  const noRead = inspectDiagnosisReads([readResult('c1', f.feature)], f.worktree)
+  assert.equal(noRead.grounded, false)
+})
+
+test('diagnosis treats directory escapes and symlink reads as path violations, never evidence', t => {
+  const f = evidenceFixture(t)
+  for (const [callId, raw] of [['c1', { file_path: '../outside-secret.txt' }], ['c2', JSON.stringify({ file_path: '../outside-secret.txt' })]]) {
+    const escaped = inspectDiagnosisReads([readCall(callId, raw), readResult(callId, 'OUTSIDE-SECRET-EVIDENCE must never ground a diagnosis')], f.worktree)
+    assert.equal(escaped.grounded, false)
+    assert.equal(escaped.pathViolation, true)
+  }
+  const symlinked = inspectDiagnosisReads([readCall('c3', { file_path: 'linked-outside.txt' }), readResult('c3', 'OUTSIDE-SECRET-EVIDENCE must never ground a diagnosis')], f.worktree)
+  assert.equal(symlinked.grounded, false)
+  assert.equal(symlinked.pathViolation, true)
+  const absolute = inspectDiagnosisReads([readCall('c4', { file_path: f.outside }), readResult('c4', 'OUTSIDE-SECRET-EVIDENCE must never ground a diagnosis')], f.worktree)
+  assert.equal(absolute.grounded, false)
+  assert.equal(absolute.pathViolation, true)
+})
+
+test('diagnosis requires short file reads to actually match the short file content', t => {
+  const f = evidenceFixture(t)
+  const unrelated = inspectDiagnosisReads([readCall('c1', { file_path: 'short.txt' }), readResult('c1', 'completely unrelated')], f.worktree)
+  assert.equal(unrelated.grounded, false)
+  assert.deepEqual(unrelated.files, [])
+  const matched = inspectDiagnosisReads([readCall('c2', { file_path: 'short.txt' }), readResult('c2', '1\tok')], f.worktree)
+  assert.equal(matched.grounded, true)
+  assert.deepEqual(matched.files, ['short.txt'])
+  const wordContaining = inspectDiagnosisReads([readCall('c3', { file_path: 'short.txt' }), readResult('c3', 'token')], f.worktree)
+  assert.equal(wordContaining.grounded, false)
+  const longMismatch = inspectDiagnosisReads([readCall('c4', { file_path: 'src/feature.js' }), readResult('c4', 'a completely different long implementation body')], f.worktree)
+  assert.equal(longMismatch.grounded, false)
+})
+
+test('production Sol diagnosis refuses a status tool echoing source as grounding evidence', async t => {
+  const f = makeHost(t, {
+    diagnosisReadMode: 'none',
+    diagnosisEvidenceScript: ({ append, callId }) => {
+      append('tool/call', { callId, name: 'preview_status', arguments: { file_path: 'src/feature.js' } })
+      append('tool/result', { callId, message: { isError: false, content: [{ type: 'text', text: 'export function delivered() { return "REQ-001 check has no test output" }\n' }] } })
+    },
+  })
+  const result = await f.diagnosis.observeDeviation({ task: f.task, result: f.deviation(['REQ-001 missing test', 'REQ-002 missing error handling']), targetInput: f.targetInput })
+  assert.equal(result.action, 'diagnosis')
+  assert.equal(result.status, 'diagnosis-pending')
+  assert.equal(result.reason, 'diagnosis-unverified')
+  assert.equal(f.diagnosisStore.load().requests[result.requestId].diagnosis.lastAttempt.grounded, false)
+  assert.equal(f.calls.injected.length, 0, 'unverified diagnosis must not route a fix or escalate')
+})

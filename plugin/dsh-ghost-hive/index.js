@@ -57,6 +57,7 @@ import { matchRepoCheckInstruction, readDirectUserText } from './lib/repo/check-
 import { createReminderService } from './lib/reminders.js'
 import { createSupervisionService, resolveSupervisionConfig } from './lib/supervision-service.js'
 import { createSupervisionSessionService } from './lib/supervision-session.js'
+import { createDiagnosisService, resolveDiagnosisConfig } from './lib/diagnosis.js'
 import { generateSpaceReport, authorizeReportCaller } from './lib/report.js'
 import { createPeriodicReportService, normalizeIntervalMinutes, matchPeriodicInstruction, filterStatusForCaller } from './lib/periodic-report.js'
 import { createDiscoveryService, createGhDiscoveryAdapter, matchDiscoveryInstruction, startDiscoveryLoop } from './lib/discover/index.js'
@@ -927,6 +928,8 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   // T60c: one normalized supervision config shared by production supervision, report model selection and Settings diagnostics.
   // Flat supervisor* keys override config.supervision.* when present. Reports do not read supervision.enabled (independent authorization).
   const supervisionConfigResolved = resolveSupervisionConfig(config)
+  // #118: independent Sol diagnosis selection; never borrowed from the supervisor or ordinary Agent default.
+  const diagnosisConfigResolved = resolveDiagnosisConfig(config)
   // Native read-only supervisor sessions: reuse one own session per target
   // identity/directory, inspect the managed worktree with read tools, and
   // compact only that supervisor Agent after a completed turn. The normal
@@ -942,6 +945,20 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     }),
     logger: svc('logger'),
   })
+  const diagnosis = createDiagnosisService({
+    stateDir,
+    intakeStore,
+    executionStore,
+    reviewStore,
+    spaces: store,
+    selection: { provider: diagnosisConfigResolved.provider, model: diagnosisConfigResolved.model },
+    timeoutMs: diagnosisConfigResolved.timeoutMs ?? 180_000,
+    nativeServices: () => ({
+      sessionController: svc('sessionController'), sessions: svc('sessions'), agents: svc('agents'),
+      permissionPresets: svc('permissionPresets'), workspaceRegistry: svc('workspaceRegistry'),
+    }),
+    logger: svc('logger'),
+  })
   supervision = createSupervisionService({
     stateDir,
     intakeStore,
@@ -950,6 +967,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     reviewStore,
     reminders,
     supervisionSessions,
+    diagnosis,
     nativeServices: () => ({ agents: svc('agents'), sessionController: svc('sessionController'), workspaceRegistry: ctx.workspaceRegistry }),
     spaces: store,
     config: {
@@ -1117,7 +1135,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     deliveryReuse,
     get capacityBackfill() { return capacity.capacityBackfill },
     get capacityService() { return capacity.capacityService },
-    supervision, supervisionSessions, periodicReports, discovery, inboxReads, decisions, consult, repoDescriptions, lifecycle, stateDir, retention: { sweep },
+    supervision, supervisionSessions, diagnosis, periodicReports, discovery, inboxReads, decisions, consult, repoDescriptions, lifecycle, stateDir, retention: { sweep },
     hiveRemote: remoteService,
   })
 

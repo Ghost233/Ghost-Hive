@@ -39,7 +39,7 @@ export async function apply(ctx, config = {}) {
       const url = new URL(req.url, 'http://127.0.0.1')
       if (req.method === 'GET' && url.pathname === '/status') {
         const hive = getHostEntry('dsh-ghost-hive')
-        send(res, 200, { ok: true, pid: process.pid, hasSupervisionSessions: Boolean(hive?.supervisionSessions), sameRegistry: registry === directRegistry, getListCount: registry.list().length, directListCount: directRegistry?.list?.().length ?? null, workspaces: registry.list().map(w => ({ id: w.id, path: pathOf(w), keys: Object.keys(w), sessionIds: [...w.sessionIds], sessionIdsIsArray: Array.isArray(w.sessionIds) })) })
+        send(res, 200, { ok: true, pid: process.pid, hasSupervisionSessions: Boolean(hive?.supervisionSessions), hasDiagnosis: Boolean(hive?.diagnosis), sameRegistry: registry === directRegistry, getListCount: registry.list().length, directListCount: directRegistry?.list?.().length ?? null, workspaces: registry.list().map(w => ({ id: w.id, path: pathOf(w), keys: Object.keys(w), sessionIds: [...w.sessionIds], sessionIdsIsArray: Array.isArray(w.sessionIds) })) })
         return
       }
       if (req.method === 'POST' && url.pathname === '/prepare') {

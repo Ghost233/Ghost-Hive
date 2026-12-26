@@ -8,15 +8,14 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { readSessionEvents } from './execution.js'
+import { roleSkillPrompt } from './role-skills.js'
+import { discoverReadEvidence, inspectFileReadEvidence } from './file-read-evidence.js'
 
 const RECORD_VERSION = 1
 const MAX_REMEMBERED_TURNS = 100
 const MAX_REMEMBERED_COMPACTIONS = 100
 const MAX_RESPONSE_CHARS = 16_000
 const MAX_REQUIREMENT_CHARS = 6000
-const MAX_EVIDENCE_FILES = 256
-const MAX_EVIDENCE_BYTES = 16 * 1024
-const SKIP_EVIDENCE_DIRS = new Set(['.git', 'node_modules', '.venv', 'dist', 'build', 'cache'])
 
 export function openSupervisionSessionStore(filePath) {
   if (typeof filePath !== 'string' || filePath === '') throw new Error('dsh-ghost-hive: supervision-session store needs a path')
@@ -61,8 +60,6 @@ function workspaceDirectoryOf(registry, workspace) {
 export function supervisionRelationKey({ role, id, path: targetPath }) {
   return `${role}:${id}@${canonical(targetPath) ?? targetPath}`
 }
-
-function insideRoot(root, candidate) { return candidate === root || candidate.startsWith(root + path.sep) }
 
 /**
  * Build supervision input from records the Hive stores owns. The requirement
@@ -114,28 +111,11 @@ export function buildManagedSupervisionTarget({ record, intake = null, worktree 
   return { error: null, target: { id: record.issueKey, role: 'executor', sessionId: record.sessionId, workspaceId: workspace.id, path: rootReal, requirement, evidenceContext } }
 }
 
-function normalizedWords(value) {
-  return String(value ?? '').normalize('NFKC').toLowerCase().replace(/[^a-z0-9\u4e00-\u9fff]+/g, '')
-}
-
 function messageText(message) {
   const content = message?.content
   if (typeof content === 'string') return content
   if (!Array.isArray(content)) return ''
   return content.map(part => typeof part === 'string' ? part : (part?.type === 'text' ? part.text : '')).join('')
-}
-
-function resultText(event) {
-  const message = event?.data?.message
-  if (message && typeof message === 'object') { const text = messageText(message); if (text !== '') return text }
-  const data = event?.data
-  if (typeof data?.result === 'string') return data.result
-  if (typeof data?.output === 'string') return data.output
-  return ''
-}
-
-function resultFailed(event) {
-  return event?.data?.message?.isError === true || event?.data?.isError === true || Boolean(event?.data?.error)
 }
 
 export function parseSupervisionReply(text) {
@@ -153,6 +133,7 @@ export function buildSupervisionPrompt({ target, continuation, candidates = [] }
     : '请开始本轮只读监督核验。'
   return [
     '[HIVE-SUPERVISION]',
+    roleSkillPrompt('supervisor'),
     '你是 Ghost-Hive 的只读监督会话。你不是执行者，不是审批者，也不是交付者。',
     `目标角色：${target.role}`,
     `目标标识：${target.id}`,
@@ -201,69 +182,6 @@ export function createSupervisionSessionService({ stateDir, services, store = nu
     return readSessionEvents(controller, sessionId, signalFor(timeout))
   }
 
-  function summarizeEvidence(events, candidates) {
-    const resultEvents = events.filter(event => event.type === 'tool/result' && !resultFailed(event))
-    const observed = normalizedWords(resultEvents.map(resultText).join('\n'))
-    const found = candidates.filter(item => item.fingerprints.some(fp => observed.includes(fp))).map(item => item.path)
-    const missing = found.length === 0 ? ['actual-worktree-evidence'] : []
-    return { found, missing, successfulToolResults: resultEvents.length, candidateFiles: candidates.length }
-  }
-
-  // Only real files whose resolved path stays within the target worktree are
-  // evidence. Internal symlinks may resolve inside the root; escaping symlinks
-  // are excluded rather than treated as target evidence.
-  function discoverEvidence(root) {
-    const candidates = []
-    const seenDirs = new Set()
-    const queue = [{ dir: root, rel: '', depth: 0 }]
-    while (queue.length > 0 && candidates.length < MAX_EVIDENCE_FILES) {
-      const { dir, rel, depth } = queue.shift()
-      let realDir
-      try { realDir = fs.realpathSync(dir) } catch { continue }
-      if (!insideRoot(root, realDir) || seenDirs.has(realDir) || depth > 12) continue
-      seenDirs.add(realDir)
-      let entries
-      try { entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name)) } catch { continue }
-      for (const entry of entries) {
-        if (candidates.length >= MAX_EVIDENCE_FILES) break
-        const full = path.join(dir, entry.name)
-        const childRel = rel === '' ? entry.name : path.join(rel, entry.name)
-        let real
-        try { real = fs.realpathSync(full) } catch { continue }
-        if (!insideRoot(root, real)) continue
-        let stat
-        try { stat = fs.statSync(real) } catch { continue }
-        if (stat.isDirectory()) { if (!SKIP_EVIDENCE_DIRS.has(entry.name)) queue.push({ dir: full, rel: childRel, depth: depth + 1 }); continue }
-        if (!stat.isFile() || stat.size === 0) continue
-        let text
-        let fd = null
-        try {
-          fd = fs.openSync(real, 'r')
-          const buffer = Buffer.alloc(Math.min(MAX_EVIDENCE_BYTES, stat.size))
-          const bytesRead = fs.readSync(fd, buffer, 0, buffer.length, 0)
-          if (bytesRead <= 0 || buffer.subarray(0, bytesRead).includes(0)) continue
-          text = buffer.subarray(0, bytesRead).toString('utf8')
-        } catch { continue } finally { if (fd !== null) try { fs.closeSync(fd) } catch { /* best effort */ } }
-        const fingerprints = [...new Set(text.split(/\r?\n/).map(normalizedWords).filter(line => line.length >= 12).map(line => line.slice(0, 64)))].slice(0, 24)
-        if (fingerprints.length > 0) candidates.push({ path: childRel, fingerprints })
-      }
-    }
-    return candidates
-  }
-
-  function readPathViolation(events, root) {
-    for (const event of events) {
-      if (event.type !== 'tool/call' || !/read|view|open/i.test(String(event.data?.name ?? ''))) continue
-      const args = event.data?.arguments
-      const raw = typeof args === 'string' ? null : args?.file_path ?? args?.filePath ?? args?.path ?? args?.targetPath ?? null
-      if (typeof raw !== 'string' || raw.trim() === '') continue
-      const requested = path.resolve(root, raw.trim())
-      if (!insideRoot(root, requested)) return true
-      try { if (!insideRoot(root, fs.realpathSync(requested))) return true } catch { /* nonexistent inside path is not an escape */ }
-    }
-    return false
-  }
-
   const inFlight = new Map()
 
   async function observe(targetInput, options = {}) {
@@ -295,7 +213,7 @@ export function createSupervisionSessionService({ stateDir, services, store = nu
     const workspace = workspaceById(registry, target.workspaceId)
     if (!workspace || workspaceDirectoryOf(registry, workspace) !== targetPath || !Array.isArray(workspace.sessionIds)) return { status: 'unreadable', reason: 'target-workspace-unavailable', at }
     if (target.sessionId && !workspace.sessionIds.includes(target.sessionId)) return { status: 'unreadable', reason: 'target-session-not-in-workspace', at }
-    const candidates = discoverEvidence(targetPath)
+    const candidates = discoverReadEvidence(targetPath)
     if (candidates.length === 0) return { status: 'unreadable', reason: 'worktree-evidence-unavailable', at, sessionId: null, prompted: false }
     const key = supervisionRelationKey({ role: target.role, id: target.id, path: targetPath })
     let state = relationStore.load()
@@ -364,8 +282,9 @@ export function createSupervisionSessionService({ stateDir, services, store = nu
       }
       const assistantText = fresh.filter(event => event.type === 'assistant/message').map(event => messageText(event.data?.message ?? event.data)).filter(Boolean).join('\n').slice(-MAX_RESPONSE_CHARS)
       const parsed = parseSupervisionReply(assistantText)
-      const evidence = summarizeEvidence(fresh, candidates)
-      const pathViolation = readPathViolation(fresh, targetPath)
+      const verified = inspectFileReadEvidence(fresh, targetPath, candidates)
+      const evidence = verified
+      const pathViolation = verified.pathViolation
       let status = 'unverified'
       let reason = null
       if (pathViolation) { status = 'unverified'; reason = 'read-outside-target' }

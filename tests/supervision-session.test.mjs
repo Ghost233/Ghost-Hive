@@ -276,3 +276,156 @@ test('after a timed-out turn the still-running supervisor is busy and accepts no
   assert.equal(f.calls.create.length, 1)
   assert.equal(f.calls.prompt.length, 1, 'a busy native agent is not prompted again')
 })
+
+function scriptedSupervisor(f, script) {
+  let attempt = 0
+  f.controller.prompt = async request => {
+    attempt += 1
+    const session = f.sessions.get(request.sessionId)
+    const append = (type, data = {}) => { const seq = (session.events.at(-1)?.seq ?? 0) + 1; session.events.push({ seq, type, data }) }
+    append('turn/start')
+    script({ append, attempt, request })
+    append('turn/end')
+    return { accepted: true }
+  }
+}
+const appendText = (append, callId, text, extra = {}) => append('assistant/message', { message: { content: [{ type: 'text', text }], ...extra } })
+
+test('non-read status, glob and shell tool outputs that echo file source never ground a supervision verdict', async t => {
+  for (const name of ['preview_status', 'read_status', 'read_image', 'glob', 'shell']) {
+    const f = makeFixture()
+    t.after(() => fs.rmSync(f.root, { recursive: true, force: true }))
+    const source = fs.readFileSync(path.join(f.targetPath, 'src/feature.js'), 'utf8')
+    scriptedSupervisor(f, ({ append }) => {
+      append('tool/call', { callId: 'not-a-read', name, arguments: { file_path: 'src/feature.js', pattern: 'src/**' } })
+      append('tool/result', { callId: 'not-a-read', message: { content: [{ type: 'text', text: source }] } })
+      appendText(append, 'not-a-read', 'VERDICT=aligned\nEVIDENCE=read src/feature.js')
+    })
+    const result = await f.service.observe(f.target)
+    assert.equal(result.status, 'unreadable', name + ' must not become aligned evidence')
+    assert.equal(result.reason, 'required-read-evidence-missing', name)
+    assert.equal(result.pathViolation, false, name + ' is not a file read and must not be treated as one')
+  }
+})
+
+test('successful exact read results are linked by callId including string JSON arguments and host message.toolCallId', async t => {
+  const first = makeFixture()
+  t.after(() => fs.rmSync(first.root, { recursive: true, force: true }))
+  const firstSource = fs.readFileSync(path.join(first.targetPath, 'src/feature.js'), 'utf8')
+  scriptedSupervisor(first, ({ append }) => {
+    append('tool/call', { callId: 'json-read', name: 'read', arguments: JSON.stringify({ file_path: 'src/feature.js' }) })
+    append('tool/result', { callId: 'json-read', message: { content: [{ type: 'text', text: firstSource }] } })
+    appendText(append, 'json-read', 'VERDICT=aligned\nEVIDENCE=read src/feature.js')
+  })
+  const stringArgs = await first.service.observe(first.target)
+  assert.equal(stringArgs.status, 'aligned')
+  assert.deepEqual(stringArgs.evidence.found, ['src/feature.js'])
+
+  const second = makeFixture()
+  t.after(() => fs.rmSync(second.root, { recursive: true, force: true }))
+  const secondSource = fs.readFileSync(path.join(second.targetPath, 'src/feature.js'), 'utf8')
+  scriptedSupervisor(second, ({ append }) => {
+    append('tool/call', { callId: 'host-read', name: 'read', arguments: { file_path: 'src/feature.js' } })
+    append('tool/result', { message: { toolCallId: 'host-read', content: [{ type: 'text', text: secondSource }] } })
+    appendText(append, 'host-read', 'VERDICT=aligned\nEVIDENCE=host read src/feature.js')
+  })
+  const hostLinked = await second.service.observe(second.target)
+  assert.equal(hostLinked.status, 'aligned')
+  assert.deepEqual(hostLinked.evidence.found, ['src/feature.js'])
+})
+
+test('mismatched callId and message.toolCallId never ground a supervision verdict', async t => {
+  for (const resultShape of [
+    { callId: 'real-read', message: { toolCallId: 'forged-result', content: [] } },
+    { message: { toolCallId: 'unknown-read', content: [] } },
+  ]) {
+    const f = makeFixture()
+    t.after(() => fs.rmSync(f.root, { recursive: true, force: true }))
+    const source = fs.readFileSync(path.join(f.targetPath, 'src/feature.js'), 'utf8')
+    scriptedSupervisor(f, ({ append }) => {
+      append('tool/call', { callId: 'real-read', name: 'read', arguments: { file_path: 'src/feature.js' } })
+      const shaped = { ...resultShape, message: { ...resultShape.message, content: [{ type: 'text', text: source }] } }
+      append('tool/result', shaped)
+      appendText(append, 'mismatch', 'VERDICT=aligned\nEVIDENCE=read src/feature.js')
+    })
+    const result = await f.service.observe(f.target)
+    assert.equal(result.status, 'unreadable')
+    assert.equal(result.reason, 'required-read-evidence-missing')
+  }
+})
+
+test('failed read results never ground supervision evidence', async t => {
+  for (const failure of [
+    { callId: 'failed-read', message: { isError: true, content: [] } },
+    { callId: 'failed-read', error: 'permission denied', message: { content: [] } },
+  ]) {
+    const f = makeFixture()
+    t.after(() => fs.rmSync(f.root, { recursive: true, force: true }))
+    const source = fs.readFileSync(path.join(f.targetPath, 'src/feature.js'), 'utf8')
+    scriptedSupervisor(f, ({ append }) => {
+      append('tool/call', { callId: 'failed-read', name: 'read', arguments: { file_path: 'src/feature.js' } })
+      append('tool/result', { ...failure, message: { ...failure.message, content: [{ type: 'text', text: source }] } })
+      appendText(append, 'failed', 'VERDICT=aligned\nEVIDENCE=read src/feature.js')
+    })
+    const result = await f.service.observe(f.target)
+    assert.equal(result.status, 'unreadable')
+    assert.equal(result.reason, 'required-read-evidence-missing')
+  }
+})
+
+test('string JSON read arguments outside the target are a path violation and never aligned', async t => {
+  const f = makeFixture()
+  t.after(() => fs.rmSync(f.root, { recursive: true, force: true }))
+  fs.writeFileSync(path.join(f.root, 'outside-secret.txt'), 'OUTSIDE-SECRET-EVIDENCE should never ground supervision\n')
+  scriptedSupervisor(f, ({ append }) => {
+    append('tool/call', { callId: 'escape-read', name: 'read', arguments: JSON.stringify({ file_path: '../outside-secret.txt' }) })
+    append('tool/result', { callId: 'escape-read', message: { content: [{ type: 'text', text: 'OUTSIDE-SECRET-EVIDENCE should never ground supervision' }] } })
+    appendText(append, 'escape', 'VERDICT=aligned\nEVIDENCE=read ../outside-secret.txt')
+  })
+  const result = await f.service.observe(f.target)
+  assert.equal(result.status, 'unverified')
+  assert.equal(result.reason, 'read-outside-target')
+  assert.equal(result.pathViolation, true)
+})
+
+test('escaping symlink reads are a path violation and never ground supervision evidence', async t => {
+  const f = makeFixture()
+  t.after(() => fs.rmSync(f.root, { recursive: true, force: true }))
+  fs.writeFileSync(path.join(f.root, 'outside-secret.txt'), 'OUTSIDE-SYMLINK-EVIDENCE should never ground supervision\n')
+  fs.symlinkSync(path.join(f.root, 'outside-secret.txt'), path.join(f.targetPath, 'linked-outside.txt'))
+  scriptedSupervisor(f, ({ append }) => {
+    append('tool/call', { callId: 'link-read', name: 'read', arguments: { file_path: 'linked-outside.txt' } })
+    append('tool/result', { callId: 'link-read', message: { content: [{ type: 'text', text: 'OUTSIDE-SYMLINK-EVIDENCE should never ground supervision' }] } })
+    appendText(append, 'link', 'VERDICT=aligned\nEVIDENCE=read linked-outside.txt')
+  })
+  const result = await f.service.observe(f.target)
+  assert.equal(result.status, 'unverified')
+  assert.equal(result.reason, 'read-outside-target')
+  assert.equal(result.pathViolation, true)
+})
+
+test('short files need a real read whose content matches the file, not merely any tool output', async t => {
+  const negative = makeFixture()
+  t.after(() => fs.rmSync(negative.root, { recursive: true, force: true }))
+  fs.writeFileSync(path.join(negative.targetPath, 'short.txt'), 'ok')
+  scriptedSupervisor(negative, ({ append }) => {
+    append('tool/call', { callId: 'short-read', name: 'read', arguments: { file_path: 'short.txt' } })
+    append('tool/result', { callId: 'short-read', message: { content: [{ type: 'text', text: 'completely unrelated' }] } })
+    appendText(append, 'short', 'VERDICT=aligned\nEVIDENCE=read short.txt')
+  })
+  const mismatch = await negative.service.observe(negative.target)
+  assert.equal(mismatch.status, 'unreadable')
+  assert.equal(mismatch.reason, 'required-read-evidence-missing')
+
+  const positive = makeFixture()
+  t.after(() => fs.rmSync(positive.root, { recursive: true, force: true }))
+  fs.writeFileSync(path.join(positive.targetPath, 'short.txt'), 'ok')
+  scriptedSupervisor(positive, ({ append }) => {
+    append('tool/call', { callId: 'short-read', name: 'read', arguments: { file_path: 'short.txt' } })
+    append('tool/result', { callId: 'short-read', message: { content: [{ type: 'text', text: '1\tok' }] } })
+    appendText(append, 'short', 'VERDICT=aligned\nEVIDENCE=read short.txt')
+  })
+  const matched = await positive.service.observe(positive.target)
+  assert.equal(matched.status, 'aligned')
+  assert.deepEqual(matched.evidence.found, ['short.txt'])
+})

@@ -45,6 +45,7 @@ export function createSupervisionService({
   reminders = null,
   config = {},
   supervisionSessions = null,
+  diagnosis = null,
   readEvents = null,
   now = Date.now,
   timers = { setTimeout, clearTimeout },
@@ -232,6 +233,17 @@ export function createSupervisionService({
         alerts: (result.alerts ?? []).map(alert => alert.id),
         interruption: result.interruption?.status ?? null,
         stall: result.stall ? { stage: result.stall.stage, rounds: result.stall.rounds, reviewActive: result.stall.reviewActive } : null,
+      }
+      // #118: verified deviations go back to the original effective session, or
+      // escalate to the independent read-only Sol diagnostician when complex or
+      // when correction was ineffective. Only successful observations enter it.
+      if (diagnosis && typeof diagnosis.observeDeviation === 'function' && result.status === 'online') {
+        try {
+          item.diagnosis = await diagnosis.observeDeviation({ task, result, targetInput, review: task.review, intake: task.intake })
+        } catch (error) {
+          item.diagnosis = { action: 'none', status: 'error', reason: 'diagnosis-error' }
+          logger?.warn?.('dsh-ghost-hive deviation diagnosis: ' + (error?.stack ?? error))
+        }
       }
       // Only a confirmed stall outside an independent review stops automatic
       // re-send. The running session and turn are never cancelled.
