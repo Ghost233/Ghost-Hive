@@ -426,7 +426,7 @@ function main() {
 
   const [normalizedPath, query] = pathArg.replace(/^\/+/, '').split('?')
   const params = new URLSearchParams(query)
-  const match = /^repos\/([^/]+)\/([^/]+)\/(issues|pulls|branches|rules\/branches|commits)(?:\/(.+))?$/.exec(normalizedPath)
+  const match = /^repos\/([^/]+)\/([^/]+)(?:\/(issues|pulls|branches|rules\/branches|commits)(?:\/(.+))?)?$/.exec(normalizedPath)
   if (!match) {
     finish('refused-unsupported-path', 2, `h217-fake-gh: unsupported REST path: ${pathArg}`, { method, apiPath: normalizedPath })
   }
@@ -443,6 +443,10 @@ function main() {
   let local
   try { local = localRepo(root, bareMap, fullRepo) } catch {
     finish('invalid-bare', 3, 'Unmapped fixture repo', { method, apiPath: normalizedPath, status: 403 })
+  }
+  if (!kind && method === 'GET') {
+    finish('get-repository', 0, { full_name: fullRepo, archived: false, has_issues: true,
+      permissions: { pull: true, push: true, admin: false } }, { method, apiPath: normalizedPath })
   }
   // issues & comments
   if (kind === 'issues') {
@@ -509,6 +513,12 @@ function main() {
 
   // pulls & merge protection
   if (kind === 'pulls') {
+    const comments = /^(\d+)\/comments$/.exec(sub)
+    if (comments && method === 'GET') {
+      const pr = store.prs[`${fullRepo}#${comments[1]}`]
+      if (!pr) finish('pr-not-found', 1, 'Not found', { method, apiPath: normalizedPath, status: 404 })
+      finish('list-review-comments', 0, pr.reviewComments ?? [], { method, apiPath: normalizedPath })
+    }
     const mergeMatch = /^(\d+)\/merge$/.exec(sub)
     if (mergeMatch && method === 'PUT') {
       const prKey = `${fullRepo}#${mergeMatch[1]}`
@@ -555,6 +565,17 @@ function main() {
       pr.state = 'closed'
       pr.merged_at = new Date().toISOString()
       pr.merge_commit_sha = mergedCommit
+      // A successful local merge advances the shared base of sibling PRs.
+      // Keep their reviewed heads fixed and still verify both refs at merge.
+      for (const sibling of Object.values(store.prs)) {
+        if (sibling.state !== 'open' || sibling.base?.repo?.full_name !== fullRepo
+          || sibling.base.ref !== pr.base.ref || sibling.base.sha !== pr.base.sha) continue
+        sibling.base.sha = mergedCommit
+        try {
+          local.git('merge-tree', '--write-tree', mergedCommit, sibling.head.sha)
+          sibling.mergeable = local.branch(sibling.head.ref).sha === sibling.head.sha
+        } catch { sibling.mergeable = false }
+      }
       store.prs[prKey] = pr
       finish('merge-pr', 0, { merged: true, sha: pr.merge_commit_sha, message: 'Pull Request successfully merged' }, { method, apiPath: normalizedPath })
     }

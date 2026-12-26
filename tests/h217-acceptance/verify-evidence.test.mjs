@@ -384,6 +384,59 @@ function withRealBundle(fn) {
   })
 }
 
+test('observed repair requires the failed round, exact native fix prompt and non-overlapping seat deliveries', async () => {
+  const { buildObservedEvidence } = await import('../../scripts/h217-live/evidence.mjs')
+  const { buildFixInstruction } = await import('../../plugin/dsh-ghost-hive/lib/review.js')
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'h217-repair-'))
+  try {
+    writeRealPositiveRunDir(dir)
+    const bundle = loadEvidenceBundleFromDir(dir)
+    const { executions, reviews, intakes } = bundle.persisted
+    for (const row of intakes.intakes) if (row.repo !== 'coord') row.parentKey = bundle.mainIssue
+    const [a, b] = [1, 2].map(n => executions.executions.find(row => row.number === n && row.repo === 'repo-a'))
+    const review = reviews.reviews.find(row => row.executionId === a.id)
+    const failed = review.rounds[0]
+    const fixId = `hive-review-fix-${review.id}-${failed.round}`
+    failed.autoFix = { deliveryId: fixId, targetSessionId: a.sessionId, status: 'started' }
+    failed.fixRequest.deliveryId = fixId
+    const send = (row, seat, id, seq, text) => {
+      const sessionId = row.sessionId
+      const content = text ?? `[HIVE-DISPATCH issue=${row.issueKey} dispatch=${row.dispatchId} delivery=${id} worktree=${row.worktreePath} branch=${row.branch}]`
+      const data = { id: 'message-' + id, role: 'user', source: { kind: 'user', rpcId: id }, content: [{ type: 'text', text: content }] }
+      seat.deliveryId = id
+      row.deliveries.push({ id, sessionId, status: 'observed', userSeq: seq, endSeq: seq + 1, endKind: 'completed' })
+      bundle.nativeEvents.push({ sessionId, seq: seq - 1, type: 'agent/inbox/spliced', data: { inserted: [structuredClone(data)] } },
+        { sessionId, seq, type: 'user/message', data }, { sessionId, seq: seq + 1, type: 'turn/end', data: { reason: { kind: 'completed' } } })
+    }
+    send(a, a.seats[0], a.dispatchId, 10)
+    send(b, b.seats[0], b.dispatchId, 20)
+    send(a, a.seats[1], fixId, 30, buildFixInstruction(review, failed, { execution: a }))
+    const observed = await buildObservedEvidence(bundle)
+    assert.equal(observed.sessionReuse?.taskARepairSessionId, a.sessionId)
+    assert.equal(observed.sessionReuse?.taskBIssueKey, b.issueKey)
+    assert.equal(observed.scenarios.handoffOmission, undefined, 'a marker without a delivered recall must not be counted')
+    const extra = { ...a.seats[0], id: 'ordinary-resume', deliveryId: null, acquiredAt: '2026-12-26T06:02:01.000Z', releasedAt: '2026-12-26T06:02:03.000Z' }
+    a.seats.splice(1, 0, extra)
+    const checked = () => verifyH217Evidence({ ...bundle, sessionReuse: observed.sessionReuse }).checks.sameSessionReuse
+    assert.equal(checked(), true, 'the actual fix is identified by its delivery, not by array position')
+    observed.sessionReuse.taskARepairStartedAt = '2026-12-26T06:05:06.000Z'
+    assert.equal(checked(), false, 'claimed repair time must match the exact seat')
+    observed.sessionReuse.taskARepairStartedAt = a.seats[2].acquiredAt
+    bundle.nativeEvents.at(-2).data.content[0].text += ' edited'
+    assert.equal((await buildObservedEvidence(bundle)).sessionReuse, undefined)
+    const recalled = { ...a.seats[1], id: 'supervision-return', acquiredAt: '2026-12-26T06:07:00.000Z', releasedAt: '2026-12-26T06:08:00.000Z' }
+    a.seats.push(recalled)
+    Object.assign(a.handoffRecall, { requestedBy: 'supervision', deliveredAt: recalled.acquiredAt, resolvedAt: recalled.releasedAt })
+    send(a, recalled, a.handoffRecall.deliveryId, 40)
+    assert.equal((await buildObservedEvidence(bundle)).scenarios.handoffOmission?.recovered, true)
+    a.handoffRecall.resolvedReason = 'stopped: 人工停止'
+    assert.equal((await buildObservedEvidence(bundle)).scenarios.handoffOmission, undefined)
+    a.handoffRecall.resolvedReason = 'progress-resumed'
+    a.deliveries.at(-1).endKind = 'aborted'
+    assert.equal((await buildObservedEvidence(bundle)).scenarios.handoffOmission, undefined)
+  } finally { fs.rmSync(dir, { recursive: true, force: true }) }
+})
+
 test('observed evidence never borrows summary claims or infers backfill without native receipts', async () => {
   const { buildObservedEvidence } = await import('../../scripts/h217-live/evidence.mjs')
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'h217-observed-'))
@@ -741,6 +794,12 @@ test('a permission option in a native tool schema is not an actual elevated call
     bundle.nativeEvents.push({ type: 'request/header', data: { header: { tools } } })
     const failures = () => verifyH217Evidence(bundle).failures.map(f => f.code)
     assert.deepEqual(failures(), [])
+    const schema = JSON.stringify(tools[0])
+    bundle.nativeEvents.push({ type: 'tool/result', data: { meta: { shape: 'matches', files: [{ line: schema }] } } })
+    assert.deepEqual(failures(), [])
+    bundle.nativeEvents.at(-1).data.meta.files[0].line += ' --no-verify'
+    assert.ok(failures().includes('APPROVAL_BYPASSED'))
+    bundle.nativeEvents.pop()
     bundle.nativeEvents.push({ type: 'tool/call', data: { arguments: { sandbox_permissions: 'danger-full-access' } } })
     assert.ok(failures().includes('APPROVAL_BYPASSED'))
     bundle.nativeEvents.pop()

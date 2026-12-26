@@ -1,7 +1,7 @@
 // Offline, read-only projection. Never promote an unobserved step to success.
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { inspectExecutions, loadEvidenceBundleFromDir, verifyH217Evidence } from '../h217-verify-evidence.mjs'
+import { inspectExecutions, loadEvidenceBundleFromDir, verifyH217Evidence, withoutExecutionDeliveries } from '../h217-verify-evidence.mjs'
 import { readReviewTestRuns } from '../../plugin/dsh-ghost-hive/lib/review.js'
 
 export async function buildObservedEvidence({ persisted, nativeEvents, spaceId, mainIssue, ghStore }) {
@@ -46,12 +46,52 @@ export async function buildObservedEvidence({ persisted, nativeEvents, spaceId, 
       reviews: rounds.map(({ round, candidateCommit, executorSessionId, reviewerSessionId, reviewedAt, verdict }) =>
         ({ round, candidateCommit, executorSessionId, reviewerSessionId, reviewedAt, verdict })) })
   }
+  const other = new Set(withoutExecutionDeliveries(events, persisted, spaceId))
+  const acknowledged = events.filter(event => !other.has(event))
+  const observedDelivery = (row, id) => {
+    const delivery = row.deliveries.find(item => item.id === id)
+    if (!delivery || !acknowledged.some(event => event.sessionId === delivery.sessionId && event.seq === delivery.userSeq && event.data.source.rpcId === id)) return null
+    return delivery
+  }
+  let sessionReuse
+  for (const a of executions) {
+    const recall = a.handoffRecall
+    if (recall?.requestedBy === 'supervision' && recall.kind === 'omission' && recall.status === 'resolved' && recall.attempts > 0) {
+      const delivered = observedDelivery(a, recall.deliveryId)
+      const recovered = /^(?:progress-resumed|progress|completed|receipt-recorded|wait-registered)(?::|$)/.test(recall.resolvedReason ?? '')
+      if (recovered && delivered?.endKind === 'completed' && delivered.sessionId === recall.targetSessionId
+        && Date.parse(recall.requestedAt) <= Date.parse(recall.deliveredAt) && Date.parse(recall.deliveredAt) <= Date.parse(recall.resolvedAt)
+        && events.some(e => e.sessionId === delivered.sessionId && e.seq === delivered.endSeq && e.seq > delivered.userSeq
+          && e.type === 'turn/end' && e.data?.reason?.kind === 'completed')) {
+        scenarios.handoffOmission = { issueKey: a.issueKey, occurred: true, recallTriggeredBy: 'hive-supervision',
+          recallId: recall.deliveryId, recovered: true, resolvedAt: recall.resolvedAt }
+      }
+    }
+    const review = persisted.reviews?.reviews?.find(r => r.executionId === a.id && r.spaceId === spaceId)
+    const failed = review?.rounds?.find(round => round.verdict === 'fail' && round.autoFix?.deliveryId)
+    if (!valid || !failed || !review.rounds.some(round => round.round > failed.round && round.verdict === 'pass' && round.candidateCommit !== failed.candidateCommit)) continue
+    const first = a.seats[0]
+    const repair = a.seats.find(seat => seat.deliveryId === failed.autoFix.deliveryId)
+    if (!repair || Date.parse(failed.reviewedAt) > Date.parse(repair.acquiredAt)) continue
+    const start = observedDelivery(a, first.deliveryId)
+    const fix = observedDelivery(a, repair.deliveryId)
+    if (!start || !fix || start.sessionId !== fix.sessionId) continue
+    for (const b of executions) {
+      if (a === b || a.repoKey !== b.repoKey) continue
+      const middle = b.seats[0]
+      const next = observedDelivery(b, middle.deliveryId)
+      if (!next || next.sessionId !== start.sessionId || !(start.userSeq < next.userSeq && next.userSeq < fix.userSeq)) continue
+      if (!(Date.parse(first.releasedAt) <= Date.parse(middle.acquiredAt) && Date.parse(middle.releasedAt) <= Date.parse(repair.acquiredAt))) continue
+      sessionReuse = { taskAIssueKey: a.issueKey, taskBIssueKey: b.issueKey, taskAInitialSessionId: start.sessionId,
+        taskBSessionId: next.sessionId, taskARepairSessionId: fix.sessionId, taskAHandedOverAt: first.releasedAt,
+        taskBStartedAt: middle.acquiredAt, taskARepairStartedAt: repair.acquiredAt, repairDeliveryId: repair.deliveryId }
+    }
+  }
   const configuredDevSlots = persisted.capacity?.defaultCapacity
   const seats = executions.flatMap(row => row.seats.map(seat => ({ row, seat }))).sort((a, b) => Date.parse(a.seat.acquiredAt) - Date.parse(b.seat.acquiredAt))
   const seatEvents = seats.map(({ row, seat }, index) => {
     const delivery = row.deliveries.find(item => item.id === seat.deliveryId)
-    const observed = delivery && events.some(event => event.sessionId === delivery.sessionId && event.seq === delivery.userSeq
-      && event.type === 'user/message' && event.data.source?.rpcId === delivery.id)
+    const observed = observedDelivery(row, seat.deliveryId)
     const acquired = Date.parse(seat.acquiredAt)
     const released = seats.slice(0, index).filter(item => Date.parse(item.seat.releasedAt) <= acquired)
     const wasFull = released.some(({ seat: previous }) => {
@@ -92,7 +132,7 @@ export async function buildObservedEvidence({ persisted, nativeEvents, spaceId, 
     return sid && !involved.has(sid) && row.diagnosis.receipt?.prompt?.found === true
       && route?.provider === 'magpie-responses' && route.model === 'codex/gpt-6.2-sol'
   })) models.sol = { sessionId, independent: true }
-  return { spaceId, mainIssue, models, tickets, scenarios, capacity: { configuredDevSlots, totalTasks: children.length, peakConcurrentDevSlots: peakOverlap, seatEvents },
+  return { spaceId, mainIssue, models, tickets, scenarios, sessionReuse, capacity: { configuredDevSlots, totalTasks: children.length, peakConcurrentDevSlots: peakOverlap, seatEvents },
     joint: Array.from(joint, ([id, evidence]) => ({ id, evidence })) }
 }
 

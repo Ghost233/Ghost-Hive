@@ -11,7 +11,8 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { analyzeUserInstruction, parseIssueReference } from '../plugin/dsh-ghost-hive/lib/github-issue.js'
 import { withoutConsultDeliveries, withoutQueuedDeliveries } from '../plugin/dsh-ghost-hive/lib/consult.js'
-import { reviewBriefingDeliveryId } from '../plugin/dsh-ghost-hive/lib/review.js'
+import { buildFixInstruction, reviewBriefingDeliveryId } from '../plugin/dsh-ghost-hive/lib/review.js'
+import { reviewAutoFixDeliveryId } from '../plugin/dsh-ghost-hive/lib/review/auto-fix.js'
 import { reviewContextBoundary } from '../plugin/dsh-ghost-hive/lib/review/continuity.js'
 import { withoutExchangeDeliveries } from '../plugin/dsh-ghost-hive/lib/exchange.js'
 import { isCommit } from '../plugin/dsh-ghost-hive/lib/release.js'
@@ -415,16 +416,32 @@ function externalMessages(events, persisted, spaceId) {
         matches: text => typeof text === 'string' && text.startsWith('[HIVE-SUPERVISION]\n') })
     }
   }
+  const nonConsult = withoutConsultDeliveries(nonExchange, persisted.consultLedger, null, spaceId)
+  return withoutExecutionDeliveries(withoutQueuedDeliveries(nonConsult, sent), persisted, spaceId)
+}
+
+export function withoutExecutionDeliveries(events, persisted, spaceId) {
+  const sent = new Map()
   for (const row of Object.values(persisted.executions?.executions ?? {})) {
     if (!row || row.spaceId !== spaceId || !Array.isArray(row.deliveries)) continue
     for (const receipt of row.deliveries) {
-      if (!receipt?.id || !Number.isSafeInteger(receipt.userSeq) || !['accepted', 'observed'].includes(receipt.status)) continue
+      if (typeof receipt?.id !== 'string' || !receipt.id || !Number.isSafeInteger(receipt.userSeq) || !['accepted', 'observed'].includes(receipt.status)) continue
+      if (receipt.id.startsWith('hive-review-fix-')) {
+        const review = persisted.reviews?.reviews?.find(r => r?.executionId === row.id && r.issueKey === row.issueKey && r.spaceId === spaceId)
+        const failed = review?.rounds?.find(round => round.verdict === 'fail' && reviewAutoFixDeliveryId(review.id, round.round) === receipt.id)
+        if (failed?.fixRequest?.deliveryId !== receipt.id || failed.fixRequest.sessionId !== receipt.sessionId
+          || failed.autoFix?.deliveryId !== receipt.id || failed.autoFix.targetSessionId !== receipt.sessionId
+          || !['sent', 'received', 'started'].includes(failed.autoFix.status)) continue
+        const text = buildFixInstruction(review, failed, { execution: row })
+        sent.set(receipt.id, { target: receipt.sessionId, userSeq: receipt.userSeq, text })
+        continue
+      }
       const header = `[HIVE-DISPATCH issue=${row.issueKey} dispatch=${row.dispatchId} delivery=${receipt.id} worktree=${row.worktreePath} branch=${row.branch}]`
       sent.set(receipt.id, { target: receipt.sessionId, userSeq: receipt.userSeq,
         matches: text => typeof text === 'string' && text.split('\n', 1)[0] === header })
     }
   }
-  return withoutQueuedDeliveries(withoutConsultDeliveries(nonExchange, persisted.consultLedger, null, spaceId), sent)
+  return withoutQueuedDeliveries(events, sent)
 }
 
 export function verifyH217Evidence(bundle = {}) {
@@ -490,7 +507,7 @@ export function verifyH217Evidence(bundle = {}) {
     addFailure(failures, 'NATIVE_EVENTS_MISSING', 'Native session event log is required to verify single initial handoff.')
   } else if (userEvents.length !== 1) {
     handoffOk = false
-    addFailure(failures, 'INITIAL_HANDOFF_COUNT', `Expected exactly 1 native user handoff event, got ${userEvents.length}.`)
+    addFailure(failures, 'INITIAL_HANDOFF_COUNT', `Expected exactly 1 native user handoff event, got ${userEvents.length}. Events: ${userEvents.slice(0, 8).map(e => `${e.sessionId}:${e.seq}`).join(', ')}`)
   }
   if (initialHandoffs && initialHandoffs.length !== 1) {
     handoffOk = false
@@ -847,12 +864,12 @@ export function verifyH217Evidence(bundle = {}) {
       } else {
         const a0 = taskA.seats[0]
         const b0 = taskB.seats[0]
-        const a1 = taskA.seats[1]
+        const a1 = reuse.repairDeliveryId ? taskA.seats.find(item => item.deliveryId === reuse.repairDeliveryId) : taskA.seats[1]
         const a0Acq = parseIsoMs(a0.acquiredAt)
         const a0Rel = parseIsoMs(a0.releasedAt)
         const b0Acq = parseIsoMs(b0.acquiredAt)
         const b0Rel = parseIsoMs(b0.releasedAt)
-        const a1Acq = parseIsoMs(a1.acquiredAt)
+        const a1Acq = parseIsoMs(a1?.acquiredAt)
         if (a0.status !== 'released' || b0.status !== 'released' || a0Acq === null || a0Rel === null || b0Acq === null || b0Rel === null || a1Acq === null) {
           reuseOk = false
           addFailure(failures, 'SESSION_REUSE_UNBACKED', 'A->B->A seat handover requires released A.seats[0] and B.seats[0] with valid timestamps before A.seats[1].')
@@ -862,11 +879,14 @@ export function verifyH217Evidence(bundle = {}) {
         } else {
           const normA = normalizeIssueKey(taskA.issueKey)
           const revA = persistedReviews.find(r => normalizeIssueKey(r.issueKey) === normA)
-          const failedRound = revA?.rounds.find(rnd => rnd.verdict === 'fail')
+          const failedRound = revA?.rounds.find(rnd => rnd.verdict === 'fail'
+            && (!reuse.repairDeliveryId || (rnd.autoFix?.deliveryId === reuse.repairDeliveryId && rnd.fixRequest?.sessionId === sid)))
           const failMs = parseIsoMs(failedRound?.reviewedAt)
-          if (!failedRound || failMs === null || failMs > a1Acq || revA.currentCandidate.commit === failedRound.candidateCommit) {
+          if (a0Rel !== handMs || b0Acq !== bStartMs || a1Acq !== aRepMs || !failedRound || failMs === null || failMs > a1Acq
+            || revA.currentCandidate.commit === failedRound.candidateCommit || !revA.rounds.some(round => round.round > failedRound.round
+              && round.verdict === 'pass' && round.candidateCommit === revA.currentCandidate.commit && parseIsoMs(round.reviewedAt) >= a1Acq)) {
             reuseOk = false
-            addFailure(failures, 'SESSION_REUSE_UNBACKED', 'Task A lacks a failed review round before A.seats[1] repair with a new currentCandidate.commit in reviews.json.')
+            addFailure(failures, 'SESSION_REUSE_UNBACKED', 'Seat times or the failed review, repair and new passing candidate do not match the persisted records.')
           }
         }
       }
@@ -1019,6 +1039,12 @@ export function verifyH217Evidence(bundle = {}) {
     if (item?.type === 'request/header' && Array.isArray(item.data?.header?.tools)) {
       const { tools, ...header } = item.data.header
       action = JSON.stringify({ ...item, data: { ...item.data, header } })
+    }
+    // Grep results can quote the native request schema from the event log.
+    // Ignore only its literal option list, never a chosen mode or command.
+    if (item?.type === 'tool/result' && item.data?.meta?.shape === 'matches') {
+      const options = JSON.stringify('"enum":["workspace-write","danger-full-access"]').slice(1, -1)
+      action = action.replaceAll(options, '')
     }
     if (BYPASS_ARG_PATTERNS.some(re => re.test(action))) {
       safetyOk = false
