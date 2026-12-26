@@ -62,7 +62,7 @@ export function resolveMainTarget({ store, intakeStore, workspaceRegistry, agent
   if (intake.parentKey) throw new IssueIntakeError('MAIN_IDENTITY_MISMATCH', '该引用 ' + ref.key + ' 是子单；最终交付候选只以主单为对象。')
   const space = store.getSpace(intake.spaceId)
   if (!space) throw new IssueIntakeError('ISSUE_MISMATCH', '主单所属空间不存在：' + intake.spaceId)
-  if (!requirePlan && space.homeRepoMode) {
+  if (!requirePlan && space.multiRepoMode) {
     const business = directBusinessRepo(space, intake)
     const callers = findCallerRepos({ listSpaces: () => [space], workspaceRegistry, agent })
     if (!business || agent.session.id !== intake.takeover.sessionId || !callers.some(entry => entry.repo.workspaceId === business.workspaceId)) {

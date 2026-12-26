@@ -148,10 +148,10 @@ function routeFor(options, ref, repo, selected, context, headerCwd) {
     }
     routeRepoPath = execution.worktreePath
   } else if (selected.role === 'manager') {
-    // In Home Repo mode the space manager works from the coordination repo; in a
+    // In multi-repo mode the space manager works from the coordination repo; in a
     // single-repo space the primary binding is that repo. GitHub credentials still
     // route through the target issue's bound repo below.
-    const primary = context.space.homeRepoMode ? context.space.homeRepo : context.space.repo
+    const primary = context.space.multiRepoMode ? context.space.coordinationRepo : context.space.repo
     const workspace = options.workspaceRegistry?.get?.(primary?.workspaceId)
     const directory = workspaceDirectory(options.workspaceRegistry, workspace)
     if (!primary || !directory || typeof primary.workspacePath !== 'string' || !primary.workspacePath || canonicalPath(directory) !== canonicalPath(primary.workspacePath)) {
@@ -438,7 +438,7 @@ function recordOrigin(auth, ref, sessionId) {
   const owner = auth.role === 'owner' ? allSpaceRepos(auth.space).find(item => repositoryKey(item) === auth.source.binding.repoKey) : null
   return {
     kind: auth.role, sessionId, spaceId: intake.spaceId, issueKey: ref.key, repoKey: ref.repoKey,
-    workspacePath: auth.role === 'manager' && auth.space.homeRepoMode ? auth.space.homeRepo?.workspacePath : owner?.workspacePath ?? route.repoPath,
+    workspacePath: auth.role === 'manager' && auth.space.multiRepoMode ? auth.space.coordinationRepo?.workspacePath : owner?.workspacePath ?? route.repoPath,
   }
 }
 

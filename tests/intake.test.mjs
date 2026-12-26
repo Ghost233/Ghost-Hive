@@ -16,7 +16,7 @@ function boundSpace(overrides = {}) {
   return {
     id: 'space-1',
     name: 'Alpha 单仓空间',
-    homeRepoMode: false,
+    multiRepoMode: false,
     repo: {
       workspaceId: 'ws-1',
       workspacePath: '/repo/service-alpha',
@@ -605,7 +605,7 @@ function registryForRepos(repos, sessionIds = ['session-main-1']) {
   return { get: id => byId.get(id), list: () => [...byId.values()] }
 }
 
-function homeRepoSpace() {
+function multiRepoSpace() {
   const base = boundSpace().repo
   const coord = {
     ...base,
@@ -625,7 +625,7 @@ function homeRepoSpace() {
     remote: { name: 'origin', url: 'https://github.com/acme-org/service.git', host: 'github.com', owner: 'acme-org', repo: 'service' },
     owner: { id: 'owner-biz', role: 'repo-owner', displayName: 'service 仓库负责人', sessionId: null },
   }
-  return { id: 'space-home', name: 'Home 空间', homeRepoMode: true, repo: null, homeRepo: coord, businessRepos: [business] }
+  return { id: 'space-home', name: 'Home 空间', multiRepoMode: true, repo: null, coordinationRepo: coord, businessRepos: [business] }
 }
 
 test('issue body references are split into explicit child relations and ordinary mentions', () => {
@@ -765,12 +765,12 @@ test('subset and exclusion limit parent expansion without taking over other chil
   assert.equal(parentOnly.plan.items.length, 1)
 })
 
-test('Home Repo parent in coordination repo expands a child in a bound business repo and distinguishes same issue numbers', async () => {
+test('multi-repo parent in coordination repo expands a child in a bound business repo and distinguishes same issue numbers', async () => {
   const root = tempDir()
   const intakeStore = openIntakeStore(path.join(root, 'intakes.json'))
-  const space = homeRepoSpace()
+  const space = multiRepoSpace()
   const listSpaces = () => [space]
-  const workspaceRegistry = registryForRepos([space.homeRepo, ...space.businessRepos])
+  const workspaceRegistry = registryForRepos([space.coordinationRepo, ...space.businessRepos])
   const parentRef = parseIssueReference('acme-org/coord#18')
   const childRef = parseIssueReference('acme-org/service#18')
   const issues = new Map([
@@ -918,12 +918,12 @@ test('included children keep full dependency keys and gaps; a blocked authorized
 test('a business-repo session cannot claim the space main session, and the coordination parent still works', async () => {
   const root = tempDir()
   const intakeStore = openIntakeStore(path.join(root, 'intakes.json'))
-  const space = homeRepoSpace()
+  const space = multiRepoSpace()
   const coordSession = 'session-main-1'
   const bizSession = 'session-biz'
   const workspaceRegistry = {
-    get: id => id === space.homeRepo.workspaceId
-      ? { id, path: space.homeRepo.workspacePath, sessionIds: [coordSession] }
+    get: id => id === space.coordinationRepo.workspaceId
+      ? { id, path: space.coordinationRepo.workspacePath, sessionIds: [coordSession] }
       : id === space.businessRepos[0].workspaceId
         ? { id, path: space.businessRepos[0].workspacePath, sessionIds: [bizSession] }
         : undefined,

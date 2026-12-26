@@ -8,8 +8,8 @@ import { createEventNotificationService, EVENT_RULE_PREFIX, EVENT_RULE_SOURCE_KI
 import { buildInboxSnapshot } from '../../plugin/dsh-ghost-hive/lib/inbox.js'
 
 const T0 = Date.parse('2026-12-25T10:00:00.000Z')
-const SPACE_A = { id: 'space-a', name: 'Alpha', homeRepoMode: false, repo: { workspaceId: 'ws-a' } }
-const SPACE_B = { id: 'space-b', name: 'Beta', homeRepoMode: false, repo: { workspaceId: 'ws-b' } }
+const SPACE_A = { id: 'space-a', name: 'Alpha', multiRepoMode: false, repo: { workspaceId: 'ws-a' } }
+const SPACE_B = { id: 'space-b', name: 'Beta', multiRepoMode: false, repo: { workspaceId: 'ws-b' } }
 const KEY = 'github.com/acme/example#1'
 
 function makeEnv(t, { stateDir = null, live = true, nowMs = T0, agentsGet = null, resolveAgent = null, events = null, canDeliver = null } = {}) {

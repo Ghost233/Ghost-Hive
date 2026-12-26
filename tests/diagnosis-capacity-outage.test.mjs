@@ -65,7 +65,7 @@ function makeHarness(t) {
   const intakes = [a, b, c]
   const intakeStore = { listTakeovers: () => structuredClone(intakes) }
   const space = {
-    id: 'space-a', name: '工作', homeRepoMode: false, lifecycle: { state: 'active' },
+    id: 'space-a', name: '工作', multiRepoMode: false, lifecycle: { state: 'active' },
     repo: {
       workspaceId: 'ws-main', workspaceTitle: 'checkout', workspacePath: checkout,
       repoName: 'service-alpha', displayName: 'service-alpha',

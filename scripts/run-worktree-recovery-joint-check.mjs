@@ -184,7 +184,7 @@ const mainStatusBefore = git(serviceCheckout, ['status', '--porcelain=v1', '--un
 
 // Seed spaces (createSpace now; binding rows after real native workspace ids exist).
 const hiveStore = openHiveStore(path.join(stateDir, 'spaces.json'))
-const spaceId = hiveStore.createSpace({ name: 'Joint89 Space', homeRepoMode: true }).id
+const spaceId = hiveStore.createSpace({ name: 'Joint89 Space', multiRepoMode: true }).id
 
 let mock = null
 let host = null
@@ -317,7 +317,7 @@ try {
     account: { status: 'verified', login: 'alice', host: 'github.com' },
     devBranch: { name: 'dev', source: 'local', ref: 'refs/heads/dev', remote: null },
   })
-  hiveStore.enableHomeRepo({ spaceId, workspace: { id: armed.homeWorkspaceId, path: serviceCheckout, title: 'service checkout' }, repoFacts: facts('service', serviceCheckout) })
+  hiveStore.enableMultiRepo({ spaceId, workspace: { id: armed.homeWorkspaceId, path: serviceCheckout, title: 'service checkout' }, repoFacts: facts('service', serviceCheckout) })
   hiveStore.bindWorkspace({ spaceId, workspace: { id: armed.businessWorkspaceId, path: otherCheckout, title: 'other checkout' }, repoFacts: facts('other', otherCheckout) })
   const space = hiveStore.getSpace(spaceId)
 

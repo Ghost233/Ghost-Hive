@@ -54,7 +54,7 @@ function harness() {
 
 test('HiveRemoteService exposes valid plain-JS Remote markers for Gateway source-mode discovery', () => {
   const markers = remoteMethods(Object.create(HiveRemoteService.prototype))
-  assert.deepEqual(markers.map(m => m.method), ['inspectionHistory', 'inspectionSession', 'inspectionTargets', 'inspectionSetTargetPaused', 'inspectionCheckNow', 'snapshot', 'inspectWorkspace', 'branches', 'createSpace', 'updateSpace', 'managerChat', 'managerHandoverStatus', 'managerHandover', 'managerConfigure', 'managerBrief', 'managerOldSession', 'managerResultArrive', 'managerResults', 'managerResultDeliver', 'managerRecover', 'managerRecoverSession', 'managerRecoveryStatus', 'ownerHandoverStatus', 'ownerHandover', 'ownerConfigure', 'ownerBrief', 'ownerOldSession', 'ownerConsultations', 'ownerRecover', 'ownerRecoverSession', 'ownerRecoveryStatus', 'deleteSpace', 'enableHomeRepo', 'bindWorkspace', 'setRepoDescriptionInitOnBind', 'updateRepository', 'board', 'capacity', 'setCapacityDefault', 'setCapacityOverride', 'setReviewCapacityDefault', 'setReviewCapacityOverride', 'setCapacityPaused', 'stopIssue', 'continueIssue', 'taskDetail', 'adjustTaskPriority', 'inbox', 'suggestions', 'inboxPriority', 'inboxAnswerPending', 'reminderRules', 'saveReminderRule', 'setReminderRuleEnabled', 'deleteReminderRule', 'eventNotificationRules', 'saveEventNotificationRule', 'setEventNotificationRuleEnabled', 'deleteEventNotificationRule', 'handoff', 'inboxDecide', 'inboxMarkRead', 'onboarding', 'completeOnboarding', 'skipOnboarding', 'capabilities', 'markInboxRead', 'actionAuthorization'])
+  assert.deepEqual(markers.map(m => m.method), ['inspectionHistory', 'inspectionSession', 'inspectionTargets', 'inspectionSetTargetPaused', 'inspectionCheckNow', 'snapshot', 'inspectWorkspace', 'branches', 'createSpace', 'updateSpace', 'managerChat', 'managerHandoverStatus', 'managerHandover', 'managerConfigure', 'managerBrief', 'managerOldSession', 'managerResultArrive', 'managerResults', 'managerResultDeliver', 'managerRecover', 'managerRecoverSession', 'managerRecoveryStatus', 'ownerHandoverStatus', 'ownerHandover', 'ownerConfigure', 'ownerBrief', 'ownerOldSession', 'ownerConsultations', 'ownerRecover', 'ownerRecoverSession', 'ownerRecoveryStatus', 'deleteSpace', 'enableMultiRepo', 'bindWorkspace', 'setRepoDescriptionInitOnBind', 'updateRepository', 'board', 'capacity', 'setCapacityDefault', 'setCapacityOverride', 'setReviewCapacityDefault', 'setReviewCapacityOverride', 'setCapacityPaused', 'stopIssue', 'continueIssue', 'taskDetail', 'adjustTaskPriority', 'inbox', 'suggestions', 'inboxPriority', 'inboxAnswerPending', 'reminderRules', 'saveReminderRule', 'setReminderRuleEnabled', 'deleteReminderRule', 'eventNotificationRules', 'saveEventNotificationRule', 'setEventNotificationRuleEnabled', 'deleteEventNotificationRule', 'handoff', 'inboxDecide', 'inboxMarkRead', 'onboarding', 'completeOnboarding', 'skipOnboarding', 'capabilities', 'markInboxRead', 'actionAuthorization'])
   for (const marker of markers) assert.equal(marker.invocation.kind, 'direct')
 })
 
@@ -75,7 +75,7 @@ test('real Gateway SRC signature registration accepts every HiveRemoteService Re
 
 test('manager chat creates once on coordination workspace and honors prior claims and membership', async () => {
   const home = { id: 'home', path: '/home', sessionIds: [] }
-  const space = { id: 's', name: 'Demo', homeRepoMode: true, homeRepo: { workspaceId: 'home', workspacePath: '/home' } }
+  const space = { id: 's', name: 'Demo', multiRepoMode: true, coordinationRepo: { workspaceId: 'home', workspacePath: '/home' } }
   const records = []
   let creates = 0, notices = 0
   const ctx = {
@@ -111,7 +111,7 @@ test('Web deletion checks confirmation and in-flight work, then removes only the
   const { root, store, ctx, call } = harness()
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
   const a = store.createSpace({ name: 'Alpha' })
-  const b = store.createSpace({ name: 'Beta', homeRepoMode: true })
+  const b = store.createSpace({ name: 'Beta', multiRepoMode: true })
   const ticket = { spaceId: a.id, repoKey: 'org/app', number: 7, startIntent: { requested: true } }
   ctx.intakeStore = { listTakeovers: () => [ticket] }
   ctx.executionStore = { getByIssue: () => null }
@@ -135,8 +135,8 @@ test('Web deletion checks confirmation and in-flight work, then removes only the
 
 test('handoff of an unclaimed business issue targets only the registered coordinating workspace manager', () => {
   const space = {
-    id: 'space-multi', name: '多仓空间', homeRepoMode: true,
-    homeRepo: { workspaceId: 'ws-home' },
+    id: 'space-multi', name: '多仓空间', multiRepoMode: true,
+    coordinationRepo: { workspaceId: 'ws-home' },
     businessRepos: [{ workspaceId: 'ws-service', remote: { host: 'github.com', owner: 'acme-org', repo: 'service' } }],
   }
   const records = [{ spaceId: space.id, mainSessionId: 'manager' }]
@@ -323,8 +323,8 @@ test('inboxDecide records only the addressed item, and read never approves or ex
   const { root, call } = harness()
   try {
     const spaces = [
-      { id: 'space-a', name: 'A 空间', homeRepoMode: false, repo: { workspaceId: 'ws-a' } },
-      { id: 'space-b', name: 'B 空间', homeRepoMode: false, repo: { workspaceId: 'ws-b' } },
+      { id: 'space-a', name: 'A 空间', multiRepoMode: false, repo: { workspaceId: 'ws-a' } },
+      { id: 'space-b', name: 'B 空间', multiRepoMode: false, repo: { workspaceId: 'ws-b' } },
     ]
     const intake = (spaceId, spaceName, repoKey, mainSessionId) => ({
       id: 'intake-' + spaceId, spaceId, spaceName, repoKey, number: 18,
@@ -503,7 +503,7 @@ test('自动化页 eventDeliveries 在清扫间隙也按 30 天保留期过滤�
 })
 
 test('自动化页事件视图暴露固定会话候选、归档标记与唤醒回执/工作回合字段，旧规则默认普通通知', () => {
-  const spaces = [{ id: 's1', name: 'Alpha', homeRepoMode: false, repo: { workspaceId: 'ws1' } }]
+  const spaces = [{ id: 's1', name: 'Alpha', multiRepoMode: false, repo: { workspaceId: 'ws1' } }]
   const wakeRow = {
     id: 'event:e2@g/l/comment/2', ruleId: 'e2', ruleType: 'event', kind: 'event', deliveryMode: 'wake',
     title: '唤醒规则', message: '通知', eventId: 'g/l/comment/2', eventKind: 'comment', issueKey: 'github.com/acme/example#1',

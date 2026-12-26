@@ -66,7 +66,7 @@ export function apply(ctx, config) {
     owner: { id: 'owner-supervision', role: 'repo-owner', displayName: 'Supervision Owner', createdAt: now, sessionId: null },
     boundAt: now,
   }
-  fs.writeFileSync(path.join(stateDir, 'spaces.json'), JSON.stringify({ version: 1, spaces: [{ id: config.spaceId, name: 'Hive Supervision Probe Space', homeRepoMode: false, createdAt: now, updatedAt: now, repo: binding }] }, null, 2) + '\n', { mode: 0o600 })
+  fs.writeFileSync(path.join(stateDir, 'spaces.json'), JSON.stringify({ version: 1, spaces: [{ id: config.spaceId, name: 'Hive Supervision Probe Space', multiRepoMode: false, createdAt: now, updatedAt: now, repo: binding }] }, null, 2) + '\n', { mode: 0o600 })
   const spaceStore = openHiveStore(path.join(stateDir, 'spaces.json'))
   const intakeStore = openIntakeStore(path.join(stateDir, 'intakes.json'))
   const executionStore = openExecutionStore(path.join(stateDir, 'executions.json'))

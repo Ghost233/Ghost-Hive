@@ -146,7 +146,7 @@ export function apply(ctx, config) {
     if (!store) throw new Error('hive service not available')
     const spaces = store.listSpaces()
     if (spaces.length === 0) {
-      store.createSpace({ name: 'Hive Manager Space', homeRepoMode: false })
+      store.createSpace({ name: 'Hive Manager Space', multiRepoMode: false })
     }
     const spaceRecord = store.listSpaces()[0]
     if (!spaceRecord.repo) {
@@ -302,7 +302,7 @@ export function apply(ctx, config) {
       owner: { id: 'owner-capacity-default', role: 'repo-owner', displayName: 'Capacity Owner', createdAt: now, sessionId: null },
       boundAt: now,
     }
-    const seeded = { version: 1, spaces: [{ id: config.spaceId, name: 'Hive Capacity Default Space', homeRepoMode: false, createdAt: now, updatedAt: now, repo: binding }] }
+    const seeded = { version: 1, spaces: [{ id: config.spaceId, name: 'Hive Capacity Default Space', multiRepoMode: false, createdAt: now, updatedAt: now, repo: binding }] }
     fs.writeFileSync(path.join(stateDir, 'spaces.json'), JSON.stringify(seeded, null, 2) + '\n', { mode: 0o600 })
   }
   const supervisorSelection = () => ({ provider: supervisorConfig.provider, model: supervisorConfig.model })
@@ -312,7 +312,7 @@ export function apply(ctx, config) {
   const space = {
     id: config.spaceId,
     name: 'Hive Dispatch Probe Space',
-    homeRepoMode: false,
+    multiRepoMode: false,
     repo: {
       workspaceId: 'ws-dispatch-probe',
       workspaceTitle: 'dispatch probe checkout',
@@ -480,7 +480,7 @@ export function apply(ctx, config) {
       })
     }
     space = hiveStore.getSpace(space.id)
-    const repos = space.homeRepoMode ? [space.homeRepo, ...(space.businessRepos ?? [])].filter(Boolean) : [space.repo].filter(Boolean)
+    const repos = space.multiRepoMode ? [space.coordinationRepo, ...(space.businessRepos ?? [])].filter(Boolean) : [space.repo].filter(Boolean)
     const repoBinding = repos[0]
     const repoKey = repositoryKey(repoBinding)
 
@@ -808,7 +808,7 @@ export function apply(ctx, config) {
       const targetSpace = spaces.getSpace(body.spaceId)
       if (!targetSpace) throw new Error('空间不存在：' + body.spaceId)
       const alreadyBound = spaces.listSpaces().some(item => item.repo?.workspaceId === workspace.id
-        || item.homeRepo?.workspaceId === workspace.id
+        || item.coordinationRepo?.workspaceId === workspace.id
         || (item.businessRepos ?? []).some(repo => repo.workspaceId === workspace.id))
       if (!targetSpace.repo && !alreadyBound) {
         spaces.bindWorkspace({
@@ -903,7 +903,7 @@ export function apply(ctx, config) {
     const seededSpace = {
       version: 1,
       spaces: [{
-        id: config.spaceId, name: 'Hive Offline Native Space', homeRepoMode: false, createdAt: now, updatedAt: now,
+        id: config.spaceId, name: 'Hive Offline Native Space', multiRepoMode: false, createdAt: now, updatedAt: now,
         repo: {
           workspaceId: mainWorkspace.id, workspaceTitle: mainWorkspace.title ?? 'Hive offline main workspace', workspacePath,
           repoName: repo, displayName: repo,
@@ -935,7 +935,7 @@ export function apply(ctx, config) {
     fs.rmSync(intakePath, { force: true })
     const intakes = openIntakeStore(intakePath)
     intakes.takeOverPlan({
-      space: { id: config.spaceId, name: 'Hive Offline Native Space', homeRepoMode: false },
+      space: { id: config.spaceId, name: 'Hive Offline Native Space', multiRepoMode: false },
       rootRef, rootIssue, plan, included: [{ item: rootItem, ref: rootRef, issue: rootIssue }],
       sessionId: 'session-native-main', model: null, startRequested: true, claimMainSession: true,
     })
@@ -1007,7 +1007,7 @@ export function apply(ctx, config) {
     const targetSpace = spaces.getSpace(config.spaceId)
     if (!targetSpace) throw new Error('空间不存在：' + config.spaceId)
     const alreadyBound = spaces.listSpaces().some(item => item.repo?.workspaceId === workspace.id
-      || item.homeRepo?.workspaceId === workspace.id
+      || item.coordinationRepo?.workspaceId === workspace.id
       || (item.businessRepos ?? []).some(repo => repo.workspaceId === workspace.id))
     if (!targetSpace.repo && !alreadyBound) {
       spaces.bindWorkspace({

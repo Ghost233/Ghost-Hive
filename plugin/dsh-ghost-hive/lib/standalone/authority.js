@@ -66,7 +66,7 @@ export function assertStandaloneReviewCaller({ listSpaces, workspaceRegistry, ag
  * Recovery/query/resume caller identity for one standalone issue. Owner and the
  * recorded ordinary originator must still be members of the exact business-repo
  * workspace; the registered current execution session may act only inside its
- * own registered worktree. The coordination homeRepo session is never accepted.
+ * own registered worktree. The coordination coordinationRepo session is never accepted.
  */
 export function assertStandaloneRecoveryCaller({ listSpaces, workspaceRegistry, agent, existing, execution = null }) {
   assertMainSessionHeader(agent)

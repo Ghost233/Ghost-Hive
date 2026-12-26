@@ -179,8 +179,8 @@ function readJsonLines(file) {
 /** Fixture windows are relative to the real check start so the run is deterministic. */
 function seedStores(stateDir, S) {
   const spaceStore = openHiveStore(path.join(stateDir, 'spaces.json'))
-  const alpha = spaceStore.createSpace({ name: 'Alpha 空间', homeRepoMode: false })
-  const beta = spaceStore.createSpace({ name: 'Beta 空间', homeRepoMode: false })
+  const alpha = spaceStore.createSpace({ name: 'Alpha 空间', multiRepoMode: false })
+  const beta = spaceStore.createSpace({ name: 'Beta 空间', multiRepoMode: false })
   const alphaKey = 'github.com/acme-org/service-alpha'
   const betaKey = 'github.com/acme-org/service-beta'
   const execution = {

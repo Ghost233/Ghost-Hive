@@ -176,7 +176,7 @@ async function main() {
       [userHome, dshHome, documents, checkout, remote].every(item => item.startsWith(temp + path.sep)))
 
     const space = {
-      id: 'space-1', name: 'Alpha 单仓空间', homeRepoMode: false,
+      id: 'space-1', name: 'Alpha 单仓空间', multiRepoMode: false,
       repo: {
         workspaceId: 'ws-1', workspaceTitle: 'checkout', workspacePath: checkout,
         repoName: 'service', displayName: 'service',

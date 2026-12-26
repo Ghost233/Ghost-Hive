@@ -168,7 +168,7 @@ test('今日完成 only counts verifiably closed issues with todays occurrence t
 
 test('T43b hand-off targets only the space manager claimed at takeover; #31 repository owner sessions are never targets', () => {
   const space = {
-    id: 'space-a', name: 'Alpha 空间', homeRepoMode: false,
+    id: 'space-a', name: 'Alpha 空间', multiRepoMode: false,
     repo: { workspaceId: 'ws-a', owner: { id: 'owner-a', sessionId: 'session-owner-a' } },
   }
   // mainSessionId on the intake record is the one trusted manager identity.
@@ -178,10 +178,10 @@ test('T43b hand-off targets only the space manager claimed at takeover; #31 repo
   // become a hand-off target: it is the repository owner, not the space manager.
   const withOwnerOnly = buildBoardSnapshot({ spaces: [space], intakes: [intake()], nowMs: NOW })
   assert.equal(withOwnerOnly.rows[0].manager, null)
-  // Home Repo spaces: neither coordination nor business repository owner sessions qualify.
+  // multi-repo spaces: neither coordination nor business repository owner sessions qualify.
   const homeSpace = {
-    id: 'space-h', name: 'Home 空间', homeRepoMode: true,
-    homeRepo: { workspaceId: 'ws-h', owner: { id: 'owner-h', sessionId: 'session-owner-h' } },
+    id: 'space-h', name: 'Home 空间', multiRepoMode: true,
+    coordinationRepo: { workspaceId: 'ws-h', owner: { id: 'owner-h', sessionId: 'session-owner-h' } },
     businessRepos: [{ workspaceId: 'ws-b', owner: { id: 'owner-b', sessionId: 'session-owner-b' } }],
   }
   const home = buildBoardSnapshot({

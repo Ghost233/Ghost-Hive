@@ -289,7 +289,7 @@ export async function apply(ctx) {
             devBranch: { name: 'dev', source: 'remote', ref: 'refs/remotes/origin/dev', remote: 'origin' },
             account: { status: 'verified', login: 'alice', host: 'github.com' },
           })
-          store.enableHomeRepo({ spaceId: created.id, workspace: { id: body.homeWorkspaceId, title: body.homeRepo, path: body.homePath }, repoFacts: repoFacts(body.homeRepo, body.homePath) })
+          store.enableMultiRepo({ spaceId: created.id, workspace: { id: body.homeWorkspaceId, title: body.coordinationRepo, path: body.homePath }, repoFacts: repoFacts(body.coordinationRepo, body.homePath) })
           store.bindWorkspace({ spaceId: created.id, workspace: { id: body.bizWorkspaceId, title: body.bizRepo, path: body.bizPath }, repoFacts: repoFacts(body.bizRepo, body.bizPath) })
           store.setOwnerSession({ spaceId: created.id, sessionId: body.ownerASessionId, workspaceId: body.homeWorkspaceId })
           store.setOwnerSession({ spaceId: created.id, sessionId: body.ownerBSessionId, workspaceId: body.bizWorkspaceId })
@@ -323,7 +323,7 @@ export async function apply(ctx) {
           await exec('git', ['-C', wt, 'add', '.'], { env: process.env })
           await exec('git', ['-C', wt, 'commit', '-m', `resolve integration conflict for #${body.number}`], { env: process.env })
           const newCommit = await gitOut(exec, wt, ['rev-parse', 'HEAD'], process.env)
-          json(res, 200, { newCommit, head: (await gitOut(exec, wt, ['rev-parse', branch === space.homeRepo.devBranch.name ? 'HEAD' : 'HEAD'], process.env)) })
+          json(res, 200, { newCommit, head: (await gitOut(exec, wt, ['rev-parse', branch === space.coordinationRepo.devBranch.name ? 'HEAD' : 'HEAD'], process.env)) })
         } else if (route === '/chain/resolve-record' && req.method === 'POST') {
           json(res, 200, await runMergeBody(async () => {
           const space = spaceOf(body.spaceId)

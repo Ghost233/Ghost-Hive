@@ -34,10 +34,10 @@ function fakeAgent(id, { header = {}, permission = 'read-write' } = {}) {
 function fixture(t) {
   const dir = tmp(t)
   const store = openHiveStore(path.join(dir, 'spaces.json'))
-  let space = store.createSpace({ name: 'OwnerHandover', homeRepoMode: true })
+  let space = store.createSpace({ name: 'OwnerHandover', multiRepoMode: true })
   const dirs = { coord: path.join(dir, 'coord'), a: path.join(dir, 'ws-a'), b: path.join(dir, 'ws-b') }
   for (const d of Object.values(dirs)) fs.mkdirSync(d, { recursive: true })
-  store.enableHomeRepo({ spaceId: space.id, workspace: { id: 'ws-coord', title: 'coord', path: dirs.coord }, repoFacts: facts('coord', dirs.coord) })
+  store.enableMultiRepo({ spaceId: space.id, workspace: { id: 'ws-coord', title: 'coord', path: dirs.coord }, repoFacts: facts('coord', dirs.coord) })
   store.bindWorkspace({ spaceId: space.id, workspace: { id: 'ws-a', title: 'a', path: dirs.a }, repoFacts: facts('service-a', dirs.a) })
   store.bindWorkspace({ spaceId: space.id, workspace: { id: 'ws-b', title: 'b', path: dirs.b }, repoFacts: facts('service-b', dirs.b) })
   store.setManagerSession({ spaceId: space.id, sessionId: 's-manager' })

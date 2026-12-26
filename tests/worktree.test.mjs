@@ -73,7 +73,7 @@ function makeSpace(checkout, id = 'space-1', { owner = 'acme-org', repo = 'servi
   return {
     id,
     name: 'Alpha 单仓空间',
-    homeRepoMode: false,
+    multiRepoMode: false,
     repo: {
       workspaceId: 'ws-1',
       workspaceTitle: 'checkout',
@@ -249,8 +249,8 @@ test('a converted single repo cannot prepare a business worktree for its histori
   const single = makeSpace(fixture.checkout)
   const converted = {
     ...single,
-    homeRepoMode: true,
-    homeRepo: { ...single.repo, owner: null, devBranch: null },
+    multiRepoMode: true,
+    coordinationRepo: { ...single.repo, owner: null, devBranch: null },
     repo: null,
     businessRepos: [],
   }

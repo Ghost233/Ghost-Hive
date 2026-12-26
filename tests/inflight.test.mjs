@@ -28,7 +28,7 @@ function singleSpace() {
   return {
     id: 'space-1',
     name: 'Alpha 单仓空间',
-    homeRepoMode: false,
+    multiRepoMode: false,
     repo: repoOf({ workspaceId: 'ws-alpha', workspacePath: '/repo/service-alpha', owner: 'acme-org', repo: 'service-alpha', ownerId: 'owner-alpha', displayName: 'service-alpha 仓库负责人' }),
   }
 }
@@ -37,15 +37,15 @@ function homeSpace() {
   return {
     id: 'space-home',
     name: 'Home 空间',
-    homeRepoMode: true,
+    multiRepoMode: true,
     repo: null,
-    homeRepo: repoOf({ workspaceId: 'ws-coord', workspacePath: '/repo/coord', owner: 'acme-org', repo: 'coord', ownerId: 'owner-coord', displayName: 'coord 仓库负责人' }),
+    coordinationRepo: repoOf({ workspaceId: 'ws-coord', workspacePath: '/repo/coord', owner: 'acme-org', repo: 'coord', ownerId: 'owner-coord', displayName: 'coord 仓库负责人' }),
     businessRepos: [repoOf({ workspaceId: 'ws-biz', workspacePath: '/repo/business', owner: 'acme-org', repo: 'service', ownerId: 'owner-biz', displayName: 'service 仓库负责人' })],
   }
 }
 
 function registryFor(space, sessionIds = ['session-main-1']) {
-  const repos = space.homeRepoMode ? [space.homeRepo, ...space.businessRepos] : [space.repo]
+  const repos = space.multiRepoMode ? [space.coordinationRepo, ...space.businessRepos] : [space.repo]
   const byId = new Map(repos.map(repo => [repo.workspaceId, { id: repo.workspaceId, path: repo.workspacePath, title: repo.repoName, sessionIds: [...sessionIds] }]))
   return { get: id => byId.get(id), list: () => [...byId.values()] }
 }

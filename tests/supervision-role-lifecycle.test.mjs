@@ -16,7 +16,7 @@ test('temporary roles, internal subagents, supervisors and ordinary sessions are
   fs.mkdirSync(dir, { recursive: true })
   const space = {
     id: 'space-1', name: 'Work', lifecycle: { state: 'active', since: '2026-12-21T00:00:00.000Z', reason: null },
-    homeRepoMode: false, managerSessionId: 'manager-session',
+    multiRepoMode: false, managerSessionId: 'manager-session',
     repo: { workspaceId: 'ws-1', workspacePath: dir, repoName: 'service', displayName: 'service', owner: { id: 'owner-1', displayName: '负责人', responsibility: '负责业务验收', supplement: '', revision: 1, sessionId: 'owner-session' } },
   }
   const workspace = { id: 'ws-1', path: dir, sessionIds: ['manager-session', 'owner-session', 'review-session', 'arb-session'] }
@@ -49,7 +49,7 @@ test('lifecycle dispositions cover pause, resume, completion, archive and waitin
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hive116-state-'))
   const dir = path.join(root, 'repo')
   fs.mkdirSync(dir, { recursive: true })
-  const base = { id: 'space-1', name: 'Work', homeRepoMode: false, managerSessionId: 'manager-session', repo: { workspaceId: 'ws-1', workspacePath: dir, repoName: 'service', displayName: 'service', owner: { id: 'owner-1', displayName: '负责人', responsibility: '负责验收', revision: 1, sessionId: 'owner-session' } } }
+  const base = { id: 'space-1', name: 'Work', multiRepoMode: false, managerSessionId: 'manager-session', repo: { workspaceId: 'ws-1', workspacePath: dir, repoName: 'service', displayName: 'service', owner: { id: 'owner-1', displayName: '负责人', responsibility: '负责验收', revision: 1, sessionId: 'owner-session' } } }
   const registry = { list: () => [{ id: 'ws-1', path: dir, sessionIds: ['manager-session', 'owner-session', 'review-session', 'arb-session'] }] }
   const review = status => ({ id: 'review-1', spaceId: 'space-1', issueKey: REPO + '#22', repoKey: REPO, number: 22, reviewer: { sessionId: 'review-session' }, worktreePath: dir, status, requirements: { source: 'u', title: 'Deliver', body: 'REQ-001' }, currentCandidate: { commit: 'a'.repeat(40), round: 1 }, rounds: [] })
   const adjudication = status => ({ id: 'adj-1', spaceId: 'space-1', issueKey: REPO + '#23', repoKey: REPO, number: 23, reviewId: 'review-2', adjudicator: { sessionId: 'arb-session' }, status })
@@ -164,7 +164,7 @@ function makeProductionFixture(t, readEvents = null) {
   fs.writeFileSync(path.join(worktreePath, 'src/feature.js'), 'export const feature = true\n')
   const workspace = { id: 'ws-exec', path: worktreePath, sessionIds: ['exec-session', 'review-session', 'arb-session', 'manager-session', 'owner-session', 'supervisor-1', 'diag-1', 'subagent-session', 'ordinary-session'] }
   const registry = { list: () => [workspace], get: id => id === workspace.id ? workspace : null }
-  const space = { id: 'space-1', name: 'Work', homeRepoMode: false, managerSessionId: 'manager-session', lifecycle: { state: 'active', since: '2026-12-21T00:00:00.000Z', reason: null }, repo: { workspaceId: 'ws-exec', workspacePath: worktreePath, repoName: 'service', displayName: 'service', owner: { id: 'owner-1', displayName: 'Service 负责人', responsibility: '负责仓库验收', supplement: '', revision: 1, sessionId: 'owner-session' } } }
+  const space = { id: 'space-1', name: 'Work', multiRepoMode: false, managerSessionId: 'manager-session', lifecycle: { state: 'active', since: '2026-12-21T00:00:00.000Z', reason: null }, repo: { workspaceId: 'ws-exec', workspacePath: worktreePath, repoName: 'service', displayName: 'service', owner: { id: 'owner-1', displayName: 'Service 负责人', responsibility: '负责仓库验收', supplement: '', revision: 1, sessionId: 'owner-session' } } }
   const intake = { id: 'intake-1', spaceId: 'space-1', repoKey: REPO, number: 22, url: 'https://github.com/acme-org/service/issues/22', title: 'Deliver the feature', issueState: 'OPEN', bodyExcerpt: 'REQ-001: every delivered check must include a test.', bodyTruncated: false }
   const intake23 = { ...intake, id: 'intake-2', number: 23, url: 'https://github.com/acme-org/service/issues/23', title: 'Stop disputed review', bodyExcerpt: 'REQ-002: adjudicate the stopped review.' }
   const record = { id: 'execution-1', spaceId: 'space-1', repoKey: REPO, number: 22, issueKey: REPO + '#22', status: 'running', seats: [{ id: 'seat-1', status: 'held', acquiredAt: '2026-12-21T10:00:00.000Z' }], sessions: [{ sessionId: 'exec-session', reason: 'initial', workspaceId: 'ws-exec' }], sessionId: 'exec-session', originalSessionId: 'exec-session', worktreePath, branch: 'issue/22', baseCommit: 'a'.repeat(40), deliveries: [{ id: 'delivery-1', sessionId: 'exec-session', status: 'accepted', endKind: null, endSeq: null }], compaction: { count: 0 }, tests: [], lastError: null }

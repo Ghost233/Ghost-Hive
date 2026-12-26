@@ -118,8 +118,8 @@ function bodyDiffOf(baseline, issue) {
 }
 
 function relatedBusinessRepos(space, sourceRepoKey, intakeStore, intake) {
-  if (!space.homeRepoMode) return []
-  // Only business repos participate in cross-repo contract notifications; never include homeRepo or the source repo.
+  if (!space.multiRepoMode) return []
+  // Only business repos participate in cross-repo contract notifications; never include coordinationRepo or the source repo.
   const others = (space.businessRepos ?? []).map(repo => ({ repo, key: repositoryKey(repo) })).filter(entry => entry.key !== sourceRepoKey)
   const source = intakeStore.getTakeover({ repoKey: intake.repoKey, number: intake.number })
   if (!source || source.spaceId !== space.id) return []
@@ -174,7 +174,7 @@ export function createInterventionService({ ctx, store, intakeStore, executionSt
       throw new InterventionError('SPACE_ACCESS_DENIED', '当前执行会话已离开该工单登记的工作树，拒绝重核。')
     }
     const registry = registryOf()
-    for (const candidate of [targetRepo, space.homeRepo ?? space.repo ?? null].filter(Boolean)) {
+    for (const candidate of [targetRepo, space.coordinationRepo ?? space.repo ?? null].filter(Boolean)) {
       const ws = candidate.workspaceId ? registry?.get?.(candidate.workspaceId) : null
       if (!ws || !Array.isArray(ws.sessionIds) || !ws.sessionIds.includes(sessionId)) continue
       if (!candidate.workspacePath || !cwd || canonicalDir(candidate.workspacePath) !== cwd) continue
@@ -248,7 +248,7 @@ export function createInterventionService({ ctx, store, intakeStore, executionSt
   }
 
   async function deliverContractChange({ space, intake, fingerprint, managerSessionId, beforeBody, afterBody, scene, userNote, previous, revalidate }) {
-    const mainRepo = (space.homeRepoMode ? space.homeRepo : space.repo) ?? null
+    const mainRepo = (space.multiRepoMode ? space.coordinationRepo : space.repo) ?? null
     const related = relatedBusinessRepos(space, intake.repoKey, intakeStore, intake)
     const prevOwners = Array.isArray(previous?.owners) ? previous.owners : []
     const owners = []
@@ -404,7 +404,7 @@ export function createInterventionService({ ctx, store, intakeStore, executionSt
     }
     const saved = intakeStore.recordInterventionCheck({ repoKey, number, check })
     let notifications = check.notifications
-    const crossRepoContract = contractChanged && space.homeRepoMode && relatedBusinessRepos(space, repoKey, intakeStore, intake).length > 0
+    const crossRepoContract = contractChanged && space.multiRepoMode && relatedBusinessRepos(space, repoKey, intakeStore, intake).length > 0
     if (crossRepoContract) {
       revalidate()
       notifications = await deliverContractChange({ space, intake, fingerprint, managerSessionId, beforeBody: diff.beforeBody, afterBody: diff.afterBody, scene, userNote: check.userNote, previous: check.notifications, revalidate })

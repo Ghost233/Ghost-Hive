@@ -109,7 +109,7 @@ function managerCtx(injected) {
         : null,
   }
 }
-const spaceStore = { getSpace: () => ({ id: 'space-alpha', name: 'Alpha 空间', homeRepoMode: false, repo: { workspaceId: 'ws-alpha' } }) }
+const spaceStore = { getSpace: () => ({ id: 'space-alpha', name: 'Alpha 空间', multiRepoMode: false, repo: { workspaceId: 'ws-alpha' } }) }
 
 function writeFixtures(dir) {
   const intakeFile = path.join(dir, 'intakes.json')

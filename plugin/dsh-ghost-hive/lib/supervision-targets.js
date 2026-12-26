@@ -113,7 +113,7 @@ export function selectFormalRoleTargets({
   const formalSessionIds = new Set()
   for (const space of spaceList) {
     if (typeof space?.managerSessionId === 'string' && space.managerSessionId !== '') formalSessionIds.add(space.managerSessionId)
-    const repos = [space?.homeRepo, space?.repo, ...(Array.isArray(space?.businessRepos) ? space.businessRepos : [])].filter(Boolean)
+    const repos = [space?.coordinationRepo, space?.repo, ...(Array.isArray(space?.businessRepos) ? space.businessRepos : [])].filter(Boolean)
     for (const repo of repos) if (typeof repo?.owner?.sessionId === 'string' && repo.owner.sessionId !== '') formalSessionIds.add(repo.owner.sessionId)
   }
   for (const review of Array.isArray(reviews) ? reviews : []) if (typeof review?.reviewer?.sessionId === 'string' && review.reviewer.sessionId !== '') formalSessionIds.add(review.reviewer.sessionId)
@@ -180,21 +180,21 @@ export function selectFormalRoleTargets({
   for (const space of spaceList) {
     const managerSessionId = typeof space?.managerSessionId === 'string' && space.managerSessionId !== '' ? space.managerSessionId : null
     if (!managerSessionId) continue
-    const primary = space.homeRepoMode ? space.homeRepo : space.repo
+    const primary = space.multiRepoMode ? space.coordinationRepo : space.repo
     if (!primary) { excluded.push({ role: 'space-manager', id: space.id, sessionId: managerSessionId, reason: 'space-binding-unavailable' }); continue }
-    const text = JSON.stringify({ space: space.name ?? '', homeRepoMode: space.homeRepoMode === true, repositories: [space.homeRepo, space.repo, ...(Array.isArray(space.businessRepos) ? space.businessRepos : [])].filter(Boolean).map(repo => repo.repoName ?? repo.displayName ?? '').filter(Boolean) })
+    const text = JSON.stringify({ space: space.name ?? '', multiRepoMode: space.multiRepoMode === true, repositories: [space.coordinationRepo, space.repo, ...(Array.isArray(space.businessRepos) ? space.businessRepos : [])].filter(Boolean).map(repo => repo.repoName ?? repo.displayName ?? '').filter(Boolean) })
     const boundedReq = bounded(text, space.name)
     const requirement = boundedReq.text === '' ? null : { source: 'hive://spaces/' + space.id, title: String(space.name ?? space.id), text: boundedReq.text, complete: boundedReq.complete }
     pushTarget({
       role: 'space-manager', id: space.id, targetKey: 'space-manager:' + space.id, sessionId: managerSessionId,
       declaredWorkspaceId: primary.workspaceId, rawPath: primary.workspacePath, requirement, space,
-      evidenceContext: { spaceId: space.id, lifecycle: space.lifecycle?.state ?? 'active', homeRepoMode: space.homeRepoMode === true },
+      evidenceContext: { spaceId: space.id, lifecycle: space.lifecycle?.state ?? 'active', multiRepoMode: space.multiRepoMode === true },
     })
   }
 
   // 3. Repository owner: registered owner session bound to the repository workspace.
   for (const space of spaceList) {
-    const repos = [space?.homeRepo, space?.repo, ...(Array.isArray(space?.businessRepos) ? space.businessRepos : [])].filter(Boolean)
+    const repos = [space?.coordinationRepo, space?.repo, ...(Array.isArray(space?.businessRepos) ? space.businessRepos : [])].filter(Boolean)
     for (const repo of repos) {
       const owner = repo.owner
       if (!owner || typeof owner.sessionId !== 'string' || owner.sessionId === '') continue

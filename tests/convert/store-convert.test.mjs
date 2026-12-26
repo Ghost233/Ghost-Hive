@@ -39,25 +39,25 @@ test('existing single repo converts in place to a verified ownerless coordinatio
   const file = tempFile(t)
   const { store, spaceId, workspace } = seedSingle(file)
   const before = store.getSpace(spaceId)
-  const converted = store.enableHomeRepo({ spaceId, workspace, repoFacts: verifiedRepoFacts() })
-  assert.equal(converted.homeRepoMode, true)
+  const converted = store.enableMultiRepo({ spaceId, workspace, repoFacts: verifiedRepoFacts() })
+  assert.equal(converted.multiRepoMode, true)
   assert.equal(converted.repo, null)
   assert.deepEqual(converted.businessRepos, [])
   assert.equal(converted.managerSessionId, 'manager-before')
   assert.equal(converted.name, before.name)
-  assert.equal(converted.homeRepo.workspaceId, 'ws-service')
-  assert.equal(converted.homeRepo.workspacePath, before.repo.workspacePath)
-  assert.equal(converted.homeRepo.displayName, '主服务')
-  assert.equal(converted.homeRepo.boundAt, before.repo.boundAt)
-  assert.equal(converted.homeRepo.owner, null)
-  assert.equal(converted.homeRepo.devBranch, null)
-  assert.equal(converted.homeRepo.account.status, 'verified')
+  assert.equal(converted.coordinationRepo.workspaceId, 'ws-service')
+  assert.equal(converted.coordinationRepo.workspacePath, before.repo.workspacePath)
+  assert.equal(converted.coordinationRepo.displayName, '主服务')
+  assert.equal(converted.coordinationRepo.boundAt, before.repo.boundAt)
+  assert.equal(converted.coordinationRepo.owner, null)
+  assert.equal(converted.coordinationRepo.devBranch, null)
+  assert.equal(converted.coordinationRepo.account.status, 'verified')
 
   const reopenedStore = openHiveStore(file)
   const reopened = reopenedStore.getSpace(spaceId)
-  assert.equal(reopened.homeRepo.owner, null)
-  assert.equal(reopened.homeRepo.devBranch, null)
-  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).spaces[0].homeRepo.owner, null)
+  assert.equal(reopened.coordinationRepo.owner, null)
+  assert.equal(reopened.coordinationRepo.devBranch, null)
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).spaces[0].coordinationRepo.owner, null)
 
   const main = resolveIssueOwner(reopened, { issueNumber: 129, kind: 'main' })
   assert.equal(main.repoKey, 'github.com/acme-org/service')
@@ -76,7 +76,7 @@ test('existing single repo converts in place to a verified ownerless coordinatio
     () => reopenedStore.setOwnerSession({ spaceId, workspaceId: 'ws-service', sessionId: 'owner-after' }),
     error => error instanceof HiveStoreError && error.code === 'OWNER_NOT_APPLICABLE',
   )
-  assert.equal(reopenedStore.getSpace(spaceId).homeRepo.owner, null)
+  assert.equal(reopenedStore.getSpace(spaceId).coordinationRepo.owner, null)
 })
 
 test('failed conversion leaves the single-repo record byte-for-byte unchanged and has no partial coordination state', (t) => {
@@ -91,18 +91,18 @@ test('failed conversion leaves the single-repo record byte-for-byte unchanged an
   ]
   for (const repoFacts of invalid) {
     assert.throws(
-      () => store.enableHomeRepo({ spaceId, workspace, ...(repoFacts ? { repoFacts } : {}) }),
+      () => store.enableMultiRepo({ spaceId, workspace, ...(repoFacts ? { repoFacts } : {}) }),
       error => error instanceof HiveStoreError && error.code === 'COORDINATION_IDENTITY_UNVERIFIED',
     )
     assert.equal(fs.readFileSync(file, 'utf8'), before)
     const persisted = openHiveStore(file).getSpace(spaceId)
-    assert.equal(persisted.homeRepoMode, false)
+    assert.equal(persisted.multiRepoMode, false)
     assert.equal(persisted.repo.owner.sessionId, 'owner-before')
     assert.equal(persisted.repo.devBranch.name, 'dev')
   }
   assert.throws(
-    () => store.enableHomeRepo({ spaceId, workspace: { id: 'ws-service', title: 'Service', path: '/repo/other-checkout' }, repoFacts: verifiedRepoFacts() }),
-    error => error instanceof HiveStoreError && error.code === 'HOME_REPO_ALREADY_ENABLED',
+    () => store.enableMultiRepo({ spaceId, workspace: { id: 'ws-service', title: 'Service', path: '/repo/other-checkout' }, repoFacts: verifiedRepoFacts() }),
+    error => error instanceof HiveStoreError && error.code === 'MULTI_REPO_ALREADY_ENABLED',
   )
   assert.equal(fs.readFileSync(file, 'utf8'), before)
 })
@@ -110,7 +110,7 @@ test('failed conversion leaves the single-repo record byte-for-byte unchanged an
 test('converted space accepts externally bound business repos while retaining original manager and records', (t) => {
   const file = tempFile(t)
   const { store, spaceId, workspace } = seedSingle(file)
-  store.enableHomeRepo({ spaceId, workspace, repoFacts: verifiedRepoFacts() })
+  store.enableMultiRepo({ spaceId, workspace, repoFacts: verifiedRepoFacts() })
   const facts = {
     ...verifiedRepoFacts(),
     gitRoot: '/repo/billing',
@@ -121,7 +121,7 @@ test('converted space accepts externally bound business repos while retaining or
   assert.equal(bound.businessRepos.length, 1)
   assert.equal(bound.businessRepos[0].owner.role, 'repo-owner')
   assert.equal(bound.businessRepos[0].owner.id !== store.getSpace(spaceId).repo?.owner?.id, true)
-  assert.equal(bound.homeRepo.owner, null)
+  assert.equal(bound.coordinationRepo.owner, null)
   assert.equal(bound.managerSessionId, 'manager-before')
-  assert.equal(store.listSpaces().find(item => item.id === spaceId).homeRepo.workspaceId, 'ws-service')
+  assert.equal(store.listSpaces().find(item => item.id === spaceId).coordinationRepo.workspaceId, 'ws-service')
 })

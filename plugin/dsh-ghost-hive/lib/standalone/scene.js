@@ -29,7 +29,7 @@ export function resolveStandaloneBinding(space, intake, workspaceRegistry = null
   const lifecycle = spaceLifecycleOf(space)
   if (lifecycle !== 'active') fail('STANDALONE_SPACE_NOT_ACTIVE', '空间当前为 ' + lifecycle + '，不恢复或续做独立单；保留原登记等待空间恢复 active。')
   const repo = standaloneRepoOf(space, intake)
-  if (!repo || !isBusinessRepo(space, repo)) fail('STANDALONE_REPO_NOT_BUSINESS', '独立单目标仓已不是该 Home Repo 空间绑定的业务仓；不借用协调仓或空间主管身份。')
+  if (!repo || !isBusinessRepo(space, repo)) fail('STANDALONE_REPO_NOT_BUSINESS', '独立单目标仓已不是该多仓协作空间绑定的业务仓；不借用协调仓或空间主管身份。')
   const meta = intake.standalone
   const key = repositoryKey(repo)
   if (String(key).toLowerCase() !== String(intake.repoKey).toLowerCase() || String(meta.repoKey).toLowerCase() !== String(intake.repoKey).toLowerCase()) {

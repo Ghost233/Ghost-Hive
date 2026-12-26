@@ -52,14 +52,14 @@ function issueOf(ref, overrides = {}) {
 }
 function linked(ref) { return { key: ref.key, repoKey: ref.repoKey, owner: ref.owner, repo: ref.repo, number: ref.number, url: ref.url, title: '工单 ' + ref.number, state: 'OPEN', createdAt: '2026-12-18T09:00:00Z' } }
 
-test('Home Repo keeps one split grant per (repoKey, grantedForKey), reuses each grant in later turns, and traces every business summary subtree independently', async t => {
+test('multi-repo keeps one split grant per (repoKey, grantedForKey), reuses each grant in later turns, and traces every business summary subtree independently', async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-hive-multi-owner-split-'))
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
   const store = openIntakeStore(path.join(dir, 'intakes.json'))
   const coordRepo = repoOf({ workspaceId: 'ws-coord', workspacePath: '/repo/coord', repoName: 'coord', ownerId: 'owner-coord', ownerSessionId: 'session-main-1', githubLogin: 'coord-account' })
   const alphaRepo = repoOf({ workspaceId: 'ws-alpha', workspacePath: '/repo/alpha', repoName: 'alpha', ownerId: 'owner-alpha', ownerSessionId: 'session-owner-alpha', githubLogin: 'alpha-account' })
   const betaRepo = repoOf({ workspaceId: 'ws-beta', workspacePath: '/repo/beta', repoName: 'beta', ownerId: 'owner-beta', ownerSessionId: 'session-owner-beta', githubLogin: 'beta-account' })
-  const space = { id: 'space-multi', name: 'Multi', homeRepoMode: true, homeRepo: coordRepo, businessRepos: [alphaRepo, betaRepo] }
+  const space = { id: 'space-multi', name: 'Multi', multiRepoMode: true, coordinationRepo: coordRepo, businessRepos: [alphaRepo, betaRepo] }
   const workspaces = [
     { id: 'ws-coord', path: '/repo/coord', title: 'coord', sessionIds: ['session-main-1'] },
     { id: 'ws-alpha', path: '/repo/alpha', title: 'alpha', sessionIds: ['session-owner-alpha'] },

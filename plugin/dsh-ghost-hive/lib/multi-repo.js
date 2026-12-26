@@ -19,7 +19,7 @@ export function displayRepository(binding) {
 }
 
 export function allSpaceRepos(space) {
-  if (space.homeRepoMode) return [space.homeRepo, ...(space.businessRepos ?? [])].filter(Boolean)
+  if (space.multiRepoMode) return [space.coordinationRepo, ...(space.businessRepos ?? [])].filter(Boolean)
   return space.repo ? [space.repo] : []
 }
 
@@ -58,22 +58,22 @@ export function resolveIssueOwner(space, { issueNumber, kind = 'business', repos
 
   let repo
   if (issueKind === 'main') {
-    if (space.homeRepoMode) {
-      if (!space.homeRepo) throw new HiveStoreError('COORDINATION_REPO_REQUIRED', `空间「${space.name}」尚未指定协调工作区（Home Repo），无法归属主单。`)
+    if (space.multiRepoMode) {
+      if (!space.coordinationRepo) throw new HiveStoreError('COORDINATION_REPO_REQUIRED', `空间「${space.name}」尚未指定协调工作区，无法归属主单。`)
       if (repository) {
         const requested = resolveRepository(space, repository)
-        if (requested.workspaceId !== space.homeRepo.workspaceId) {
-          throw new HiveStoreError('MAIN_ISSUE_NOT_IN_COORDINATION_REPO', `主单必须归属协调仓 ${displayRepository(space.homeRepo)}，不能归属业务仓 ${displayRepository(requested)}。`)
+        if (requested.workspaceId !== space.coordinationRepo.workspaceId) {
+          throw new HiveStoreError('MAIN_ISSUE_NOT_IN_COORDINATION_REPO', `主单必须归属协调仓 ${displayRepository(space.coordinationRepo)}，不能归属业务仓 ${displayRepository(requested)}。`)
         }
       }
-      repo = space.homeRepo
+      repo = space.coordinationRepo
     } else {
       repo = resolveRepository(space, repository)
     }
-  } else if (space.homeRepoMode) {
-    if (!repository) throw new HiveStoreError('TARGET_REPOSITORY_REQUIRED', 'Home Repo 空间解析业务单时必须显式指定目标业务仓（完整 owner/repo 或 workspaceId）。')
+  } else if (space.multiRepoMode) {
+    if (!repository) throw new HiveStoreError('TARGET_REPOSITORY_REQUIRED', '多仓协作空间解析业务单时必须显式指定目标业务仓（完整 owner/repo 或 workspaceId）。')
     repo = resolveRepository(space, repository)
-    if (repo === space.homeRepo) {
+    if (repo === space.coordinationRepo) {
       throw new HiveStoreError('COORDINATION_REPO_NOT_BUSINESS', `协调仓 ${displayRepository(repo)} 只承载主单和整体协调，不能作为业务开发仓库。`)
     }
   } else {

@@ -19,10 +19,10 @@ function repoFacts(dir, repoName) {
 function setup({ prepareDocument, registerManager = true, intakeManagerClaims = [] } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-hive-manager-consult-'))
   let store = openHiveStore(path.join(root, 'spaces.json'))
-  const space = store.createSpace({ name: '项目空间', homeRepoMode: true })
+  const space = store.createSpace({ name: '项目空间', multiRepoMode: true })
   const dirs = { coord: path.join(root, 'coord'), api: path.join(root, 'api-doc'), proto: path.join(root, 'proto') }
   for (const [key, dir] of Object.entries(dirs)) { fs.mkdirSync(dir, { recursive: true }) }
-  store.enableHomeRepo({ spaceId: space.id, workspace: { id: 'ws-coord', title: '协调仓', path: dirs.coord }, repoFacts: repoFacts(dirs.coord, 'coord') })
+  store.enableMultiRepo({ spaceId: space.id, workspace: { id: 'ws-coord', title: '协调仓', path: dirs.coord }, repoFacts: repoFacts(dirs.coord, 'coord') })
   store.bindWorkspace({ spaceId: space.id, workspace: { id: 'ws-api', title: 'API-Doc', path: dirs.api }, repoFacts: repoFacts(dirs.api, 'API-Doc') })
   store.bindWorkspace({ spaceId: space.id, workspace: { id: 'ws-proto', title: 'Proto', path: dirs.proto }, repoFacts: repoFacts(dirs.proto, 'Proto') })
   if (registerManager) store.setManagerSession({ spaceId: space.id, sessionId: 'session-manager' })
@@ -110,7 +110,7 @@ test('registered manager consults an explicitly selected business owner from the
     assert.equal(proto.formalSlotUsed, false)
     assert.deepEqual(fx.calls.filter(call => call.type === 'create').map(call => call.workspaceId), ['ws-api', 'ws-proto'])
     const space = fx.store.getSpace(fx.spaceId)
-    assert.equal(space.homeRepo.owner.sessionId, null)
+    assert.equal(space.coordinationRepo.owner.sessionId, null)
     assert.equal(space.businessRepos[0].owner.sessionId, api.ownerSessionId)
     assert.equal(space.businessRepos[1].owner.sessionId, proto.ownerSessionId)
     const delivered = fx.calls.filter(call => call.type === 'prompt').map(call => call.request)
@@ -273,7 +273,7 @@ test('manager identified only by a unique intake mainSessionId can consult from 
 
 
 test('null coordination owner does not break consultation, reply routing or status, and a missing business owner fails as ConsultError without writes', async () => {
-  const fx = setup({ prepareDocument(space) { space.homeRepo.owner = null } })
+  const fx = setup({ prepareDocument(space) { space.coordinationRepo.owner = null } })
   try {
     const space = fx.store.getSpace(fx.spaceId)
     const initial = fx.service.getStatus(fx.spaceId)
@@ -312,7 +312,7 @@ test('a non-coordination target with a missing owner fails as ConsultError and s
   try {
     const status = fx.service.getStatus(fx.spaceId)
     assert.deepEqual(status.repositories[2], { workspaceId: 'ws-proto', displayName: 'Proto', ownerId: null, ownerSessionId: null })
-    assert.equal(status.ownerId, fx.store.getSpace(fx.spaceId).homeRepo.owner.id)
+    assert.equal(status.ownerId, fx.store.getSpace(fx.spaceId).coordinationRepo.owner.id)
     const ledgerFile = path.join(fx.root, 'consult-state', 'consults.json')
     const spacesFile = path.join(fx.root, 'spaces.json')
     const before = [fs.readFileSync(ledgerFile), fs.readFileSync(spacesFile)]

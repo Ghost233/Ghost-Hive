@@ -2,24 +2,24 @@
 
 当前版本：`0.1.0`。[发布流程](.agents/skills/deploy-release/SKILL.md) · [验收摘要](docs/VERIFICATION.md)
 
-**dsh-ghost-hive** 是独立的 DSH Host 插件。它支持单仓和 Home Repo 多仓空间、工单接管与派发、在途范围调整、独立审查、迭代交付与回执核对。用户可以在 Web 项目空间页设置仓库负责人、角色模型和执行容量。
+**dsh-ghost-hive** 是独立的 DSH Host 插件。它支持单仓和多仓协作空间、工单接管与派发、在途范围调整、独立审查、迭代交付与回执核对。用户可以在 Web 项目空间页设置仓库负责人、角色模型和执行容量。
 
 ## 工作区兼容
 
-同一插件支持 DSH `0.3.0-rc.5` 和 `0.4.0-alpha.1`。Alpha 1 的工作区可以包含多个目录，当前绑定只取主目录对应的 Git 仓库。多仓协作可沿用 Home Repo 模式，每仓绑定一个独立工作区。详见[工作区与仓库绑定](docs/WORKSPACE-REPOSITORIES.md)。
+同一插件支持 DSH `0.3.0-rc.5` 和 `0.4.0-alpha.1`。Alpha 1 的工作区可以包含多个目录，当前绑定只取主目录对应的 Git 仓库。多仓协作模式下，每仓绑定一个独立工作区。详见[工作区与仓库绑定](docs/WORKSPACE-REPOSITORIES.md)。
 
 ## 插件入口
 
 
-- `hive_create_space({ name, homeRepoMode? })`：创建单仓空间（默认）或显式 Home Repo 多仓空间；不扫描目录、不自动绑定工作区。
-- `hive_enable_home_repo({ spaceId, workspaceId | workspacePath?, devBranch? })`：指定协调工作区并启用 Home Repo 模式；已绑定单仓的空间可直接将原仓升级为协调仓，保留原任务和会话历史，解除原业务负责人及开发分支绑定。
-- `hive_bind_workspace({ spaceId, workspaceId | workspacePath, devBranch })`：按已存在工作区 ID 或已登记的精确路径手动绑定；单仓空间仅允许一仓，Home Repo 空间在指定协调仓后可追加多个目录外的业务仓。读取 `origin` 远端，经现有只读认证入口核对 GitHub 账号，校验并保留已有本地或远端跟踪开发分支（不切换主检出分支），首次纳入建立唯一仓库负责人身份且不创建会话。
+- `hive_create_space({ name, multiRepoMode? })`：创建单仓空间（默认）或显式多仓协作空间；不扫描目录、不自动绑定工作区。
+- `hive_enable_multi_repo({ spaceId, workspaceId | workspacePath?, devBranch? })`：指定协调工作区并启用多仓协作模式；已绑定单仓的空间可直接将原仓升级为协调仓，保留原任务和会话历史，解除原业务负责人及开发分支绑定。
+- `hive_bind_workspace({ spaceId, workspaceId | workspacePath, devBranch })`：按已存在工作区 ID 或已登记的精确路径手动绑定；单仓空间仅允许一仓，多仓协作空间在指定协调仓后可追加多个目录外的业务仓。读取 `origin` 远端，经现有只读认证入口核对 GitHub 账号，校验并保留已有本地或远端跟踪开发分支（不切换主检出分支），首次纳入建立唯一仓库负责人身份且不创建会话。
 - `hive_resolve_issue_owner({ spaceId, issueNumber, kind, repository? })`：只读解析主单（归协调仓）与业务单（归显式指定的目标仓）的完整归属；按 `spaceId` + 完整仓身份（`host/owner/repo`）+ 工单号隔离，同名仓或同号工单不串空间，不持久化工单表。
 - `hive_list_spaces()`：只读返回全部空间及协调仓（主会话归属）、业务仓、持久化绑定信息与负责人原生会话入口，不重新发起认证或唤醒模型。
 - `hive_consult_owner({ spaceId, repository?, question, consultId?, ticket?, requesterLabel? })` 在多仓协作空间需要用工作区 ID 或完整 `owner/repo` 指定业务仓。主管可以从协调工作区咨询业务仓负责人。首次咨询创建只读会话，后续复用。忙碌时可集中接收多项普通请求，每条答复按原请求分别回投。咨询不占开发名额，也不会启动开发。
 
 - `hive_list_ready_queue()`：只读查看所有空间共享的就绪队列及每项排序理由，并分开可派发项、未授权就绪项和已暂缓项；依赖未满足的工单不在队列中，排序不调用模型。
-- `hive_takeover_issue({ reference })`：在绑定工作区的原生主会话中，按完整引用（`owner/repo#N` 或 `https://github.com/owner/repo/issues/N`）接管一张 GitHub Issue，展示范围与启动条件；接管状态与正式开工意图分开记录（仅由当前用户直接指令推导），同一工单去重，明确开工无需二次审批。父单默认展开明确关联且未完成的各级子单（原生 sub-issues、正文任务清单、明确标注的子单行），按完整仓库标识 + 编号去重；已关单只作证据，正文普通引用不派发，未绑定或归属不明项列入缺口待核实。用户可在同一指令中用「只处理 #N」「排除 #N」「只接管主单」限定范围；单仓空间无需启用 Home Repo。
+- `hive_takeover_issue({ reference })`：在绑定工作区的原生主会话中，按完整引用（`owner/repo#N` 或 `https://github.com/owner/repo/issues/N`）接管一张 GitHub Issue，展示范围与启动条件；接管状态与正式开工意图分开记录（仅由当前用户直接指令推导），同一工单去重，明确开工无需二次审批。父单默认展开明确关联且未完成的各级子单（原生 sub-issues、正文任务清单、明确标注的子单行），按完整仓库标识 + 编号去重；已关单只作证据，正文普通引用不派发，未绑定或归属不明项列入缺口待核实。用户可在同一指令中用「只处理 #N」「排除 #N」「只接管主单」限定范围；单仓空间无需启用多仓协作。
 - `hive_query_issue_progress({ reference })`：查询已接管工单，更新关联流水并按可用的只读回执刷新工单状态（不新建工单或会话），同时只读附带当前受管执行席位与人工停止门闩状态（人工停止/连续只读提问保持原因，不触发同步或补位）。
 - `hive_plan_iteration({ spaceId, references })`：对一批完整工单引用集中分析依赖与冲突。每张工单只读一次，按涉及仓库打包负责人交接（每仓至多 1 个信封，不逐单唤醒、不创建会话）；返回仓库/负责人、前置依赖、互斥资源、联合验证组与业务/技术变更。开工、业务变更确认与负责人交接只来自当前原生用户消息或 #19 已登记接管授权，模型参数不能标记开工/确认；无授权证据时为只读讨论计划。业务变更在用户确认精确变更 ID 前保持阻塞；即使已授权，重大技术调整仍列入待通知；未收到明确开工指令不派单；用户要求协商时按每仓一次经 #31 负责人会话交接并回投回执。
 - `hive_continue_issue({ reference })`：仅在登记的空间总管主会话中、当前真实用户消息本身是对同一完整工单引用（`owner/repo#编号` 或 URL）的明确继续指令时调用；复用 `continueManagedIssue` 的持久键与原生「继续」投递，每个停止门闩至多解除一次。短 `#N`、疑问/否定/讨论、其他会话或普通会话均拒绝；其他工单不动（T60a Q113）。
@@ -51,7 +51,7 @@
 
 远端持久化前会移除 URL 中的用户名、密码、query 与 fragment。账号判定区分三层证据：远端 owner 是资源归属、Git `user.name`/`user.email` 是提交作者、`.ghswitch`/`credential.username` 是配置值；首版只对 canonical `github.com` 执行宿主 PATH 上可信的 `gh api --hostname github.com user --jq .login`（剥离包括 `GH_ENTERPRISE_TOKEN`/`GITHUB_ENTERPRISE_TOKEN` 在内的 token 与进程环境 `GH_CONFIG_DIR`，仅从格式受支持的仓库 credential helper 提取 `GH_CONFIG_DIR`，不执行仓库配置的任意 gh 路径；来源异常或认证失败均不回退到进程环境的其他账号），实时返回登录名才标记「已核实」。其他远端仍可只读展示与绑定，不发起认证请求，账号标为未验证/未知。
 
-绑定数据持久化在 `$DSH_HOME/data/dsh-ghost-hive/spaces.json`，单工单接管记录在同目录的 `intakes.json`，执行会话记录在同目录的 `executions.json`，独立审查登记在同目录的 `reviews.json`，工作树记录在同目录的 `worktrees.json`；收件箱提醒投递状态在 `reminders.json`，业务决定在 `inbox-decisions.json`，整条事项时间线的已读版本在 `inbox-reads.json`。存储使用原子写入（测试可通过插件 `stateDir` 覆盖）。Home Repo 空间以 `homeRepo` 和 `businessRepos` 保存协调仓和业务仓，旧版单仓记录仍可读取。
+绑定数据持久化在 `$DSH_HOME/data/dsh-ghost-hive/spaces.json`，单工单接管记录在同目录的 `intakes.json`，执行会话记录在同目录的 `executions.json`，独立审查登记在同目录的 `reviews.json`，工作树记录在同目录的 `worktrees.json`；收件箱提醒投递状态在 `reminders.json`，业务决定在 `inbox-decisions.json`，整条事项时间线的已读版本在 `inbox-reads.json`。存储使用原子写入（测试可通过插件 `stateDir` 覆盖）。多仓协作空间以 `coordinationRepo` 和 `businessRepos` 保存协调仓和业务仓，旧版单仓记录仍可读取。
 
 T30 的独立审查按六轴核对原需求与原生测试证据，把问题交回原执行会话修复复审。初审之外最多三轮修复复审，第三轮修复复审仍未通过即等待独立裁定。原执行会话在干净候选上用前台 Bash 运行验收测试。命令首行可写 `# [HIVE-TEST]`，也可将 `description` 设为以 `[HIVE-TEST] ` 开头。审查引用测试命令即可。宿主记录 Bash 退出码、执行前后一致的提交与对应的原生调用。审查者用 `hive_submit_review_round` 引用命令，同一命令的多次运行以原生结果事件序号 `nativeSeq` 区分。候选变更后使用新候选的测试证据。合入仍需对固定候选单独核权。
 
@@ -159,7 +159,7 @@ node --test tests/*.test.mjs
 # #16 单仓回归：真实 DSH 0.3.0-rc.4 Host + 原生 Web UI + 重启 + 拒绝路径
 node scripts/run-binding-check.mjs
 
-# #17 Home Repo 多仓：协调仓指定、目录外业务仓、同名仓/同号工单隔离、升级与重启
+# #17 多仓协作：协调仓指定、目录外业务仓、同名仓/同号工单隔离、升级与重启
 node scripts/run-multi-repo-check.mjs
 
 # #49 项目空间设置页：隔离真实 Host + 原生 Web UI + Chrome 39227 后台会话

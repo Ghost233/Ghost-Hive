@@ -60,7 +60,7 @@ function makeHost(t, options = {}) {
   const base = targetTask(root)
   const workspace = { id: base.workspaceId, path: base.targetPath, sessionIds: ['exec-session', 'exec-current', 'owner-session', 'manager-session', 'reviewer-session'] }
   let space = {
-    id: 'space-1', name: 'test space', homeRepoMode: false,
+    id: 'space-1', name: 'test space', multiRepoMode: false,
     repo: { workspaceId: workspace.id, remote: { host: 'github.com', owner: 'acme-org', repo: 'service' }, owner: { id: 'owner-1', sessionId: 'owner-session' } },
     businessRepos: [],
   }
@@ -549,7 +549,7 @@ test('the production supervision scan wires native deviation into correction and
   }
   const nativeServices = { sessionController: controller, agents, sessions: { get: id => agents.get(id) ?? null }, permissionPresets, compaction, workspaceRegistry: registry }
   const supervisorSessions = createSupervisionSessionService({ stateDir, services: nativeServices, store: openSupervisionSessionStore(path.join(stateDir, 'supervision-sessions.json')), selection: SUPERVISOR_SELECTION, timeoutMs: 500, pollMs: 2, now: () => 1000 })
-  const space = { id: 'space-1', name: 'S', homeRepoMode: false, repo: { workspaceId: workspace.id, remote: { host: 'github.com', owner: 'acme-org', repo: 'service' }, owner: { id: 'owner-1', sessionId: 'owner-session' } }, businessRepos: [] }
+  const space = { id: 'space-1', name: 'S', multiRepoMode: false, repo: { workspaceId: workspace.id, remote: { host: 'github.com', owner: 'acme-org', repo: 'service' }, owner: { id: 'owner-1', sessionId: 'owner-session' } }, businessRepos: [] }
   const diagnosis = createDiagnosisService({
     stateDir, intakeStore: { listTakeovers: () => [base.intake] }, executionStore: { list: () => [base.record], getByIssue: () => base.record, getById: () => base.record },
     reviewStore: { getLatestByIssue: () => null }, store: { getSpace: id => id === 'space-1' ? space : null }, nativeServices,

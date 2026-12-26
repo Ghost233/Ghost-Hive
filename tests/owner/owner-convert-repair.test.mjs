@@ -59,14 +59,14 @@ function registryOf(entries) {
   return { get: id => map.get(id), list: () => [...map.values()] }
 }
 
-test('修复1: Home Repo 空间主管在协调工作区可转换业务仓工单；冲突声明与越权 cwd 拒绝', async t => {
+test('修复1: 多仓协作空间主管在协调工作区可转换业务仓工单；冲突声明与越权 cwd 拒绝', async t => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hive-213-hr-'))
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }))
   const wtC = makeWorktree(t).dir
   const wtB = makeWorktree(t).dir
-  const homeRepo = repoBinding({ owner: 'acme', name: 'coord', workspaceId: 'ws-c', workspacePath: wtC, sessionId: 'session-manager-home', isCoordination: true })
+  const coordinationRepo = repoBinding({ owner: 'acme', name: 'coord', workspaceId: 'ws-c', workspacePath: wtC, sessionId: 'session-manager-home', isCoordination: true })
   const biz = repoBinding({ owner: 'acme', name: 'alpha', workspaceId: 'ws-b', workspacePath: wtB, sessionId: 'session-owner-alpha' })
-  const space = { id: 'sp-hr', name: 'HR', lifecycle: 'active', homeRepoMode: true, homeRepo, businessRepos: [biz] }
+  const space = { id: 'sp-hr', name: 'HR', lifecycle: 'active', multiRepoMode: true, coordinationRepo, businessRepos: [biz] }
   const store = openIntakeStore(path.join(tmp, 'intake.json'))
   const ref = parseIssueReference('acme/alpha#20')
   store.takeOver({ space, ref, issue: issueOf(ref), sessionId: 'session-owner-alpha', startRequested: true, claimMainSession: false })
@@ -204,7 +204,7 @@ test('修复5: hive_owner_convert 使用 svc(workspaceRegistry) 且 lifecycle.ca
   git(wtDir, 'commit', '-m', 'base')
 
   const hiveStore = openHiveStore(path.join(stateDir, 'spaces.json'))
-  const created = hiveStore.createSpace({ name: 'Alpha', homeRepoMode: false })
+  const created = hiveStore.createSpace({ name: 'Alpha', multiRepoMode: false })
   const workspace = { id: 'ws-alpha', path: wtDir, title: 'service-alpha', sessionIds: ['session-main-1', 'session-owner-1'] }
   const registry = { get: id => id === 'ws-alpha' ? { ...workspace } : undefined, list: () => [workspace] }
   hiveStore.bindWorkspace({

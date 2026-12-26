@@ -23,7 +23,7 @@ function spaceOf(overrides = {}) {
     devBranch: { name: 'origin/dev', source: 'remote', ref: 'refs/remotes/origin/dev', remote: 'origin' },
     owner: { id: 'owner-alpha', role: 'repo-owner', displayName: 'alpha owner', sessionId: 'session-owner-1' },
   }
-  return { id: 'space-1', name: 'Alpha', homeRepoMode: false, repo, ...overrides }
+  return { id: 'space-1', name: 'Alpha', multiRepoMode: false, repo, ...overrides }
 }
 function registryOf() {
   const entry = { id: 'ws-alpha', path: '/repo/service-alpha', title: 'service-alpha', sessionIds: ['session-main-1', 'session-owner-1'] }

@@ -78,8 +78,8 @@ function bootTools(options = {}) {
     ...(options.extraWorkspace ? [['ws-new', workspace(root, 'ws-new', new Set(['session-new-dev']))]] : []),
   ])
   const store = openHiveStore(path.join(stateDir, 'spaces.json'))
-  const hub = store.createSpace({ name: 'Hub', homeRepoMode: true })
-  store.enableHomeRepo({ spaceId: hub.id, workspace: { id: 'ws-coord', title: 'coord', path: path.join(root, 'ws-coord') }, repoFacts: repoFacts(root, 'ws-coord', 'coordination-hub') })
+  const hub = store.createSpace({ name: 'Hub', multiRepoMode: true })
+  store.enableMultiRepo({ spaceId: hub.id, workspace: { id: 'ws-coord', title: 'coord', path: path.join(root, 'ws-coord') }, repoFacts: repoFacts(root, 'ws-coord', 'coordination-hub') })
   store.bindWorkspace({ spaceId: hub.id, workspace: { id: 'ws-pay', title: 'pay', path: path.join(root, 'ws-pay') }, repoFacts: repoFacts(root, 'ws-pay', 'payments') })
   store.bindWorkspace({ spaceId: hub.id, workspace: { id: 'ws-web', title: 'web', path: path.join(root, 'ws-web') }, repoFacts: repoFacts(root, 'ws-web', 'web-console') })
   store.setManagerSession({ spaceId: hub.id, sessionId: 'session-current-manager' })
@@ -305,7 +305,7 @@ test('已注册 hive_initialize_repo_descriptions 只在当前原生用户回合
     }
     const space = h.store.getSpace(h.spaces.hub.id)
     assert.ok(space.businessRepos.every(repo => repo.owner.sessionId === null), '负例不得留下负责人会话')
-    assert.equal(space.homeRepo.owner.sessionId, null)
+    assert.equal(space.coordinationRepo.owner.sessionId, null)
     // 当前原生用户原话只选 payments：参数夹带 web-console 不得越界唤醒。
     const onlyPay = nativeAgent('session-current-manager', h.cwd('ws-coord'), async () => currentUserTurn('仅初始化 payments 的仓库说明'))
     const limited = await h.tool('hive_initialize_repo_descriptions').execute(args, h.exec(onlyPay))
@@ -315,7 +315,7 @@ test('已注册 hive_initialize_repo_descriptions 只在当前原生用户回合
     assert.equal(h.calls.filter(call => call.type === 'prompt').length, 1)
     const afterLimited = h.store.getSpace(h.spaces.hub.id)
     assert.equal(afterLimited.businessRepos.find(repo => repo.workspaceId === 'ws-web').owner.sessionId, null, '未被用户选择的 web-console 不得被唤醒')
-    assert.equal(afterLimited.homeRepo.owner.sessionId, null)
+    assert.equal(afterLimited.coordinationRepo.owner.sessionId, null)
   } finally {
     fs.rmSync(h.root, { recursive: true, force: true })
   }
@@ -345,7 +345,7 @@ test('已注册 hive_initialize_repo_descriptions 按当前用户明确选择处
     assert.deepEqual(h.calls.filter(call => call.type === 'create').map(call => call.workspaceId).sort(), ['ws-pay', 'ws-web'])
     assert.equal(h.calls.filter(call => call.type === 'prompt').length, 2)
     const space = h.store.getSpace(h.spaces.hub.id)
-    assert.equal(space.homeRepo.owner.sessionId, null)
+    assert.equal(space.coordinationRepo.owner.sessionId, null)
     // 两仓各自交回对应说明，可分别读到名称、简介与详情。
     h.writeNote(result.items[0].ownerSessionId, { requestId: result.items[0].requestId, description: sampleNote() })
     h.writeNote(result.items[1].ownerSessionId, { requestId: result.items[1].requestId, description: { ...sampleNote(), summary: '多租户运营控制台，提供订单查询、权限配置和报表导出。' } })
@@ -452,7 +452,7 @@ test('已注册 hive_initialize_repo_descriptions 仅按显式多仓选择逐仓
     assert.equal(h.calls.filter(call => call.type === 'prompt').length, 2)
     assert.match(batchTool.output.render({}, result)[0].text, /批量初始化仓库说明/)
     const space = h.store.getSpace(h.spaces.hub.id)
-    assert.equal(space.homeRepo.owner.sessionId, null)
+    assert.equal(space.coordinationRepo.owner.sessionId, null)
     assert.equal(h.calls.some(call => call.type === 'create' && call.workspaceId === 'ws-other'), false, '不得影响其他空间的负责人')
 
     const pay = result.items.find(item => item.repoName === 'payments')
@@ -506,7 +506,7 @@ test('已注册 hive_initialize_repo_descriptions 拒绝越权混合选择与空
     const overview = await h.tool('hive_read_project_map').execute({ spaceId: h.spaces.hub.id }, h.exec(agent('session-current-manager', h.cwd('ws-coord'))))
     assert.ok(overview.map.repositories.every(item => item.status === 'missing' && item.owner.sessionId === undefined))
     const space = h.store.getSpace(h.spaces.hub.id)
-    assert.equal(space.homeRepo.owner.sessionId, null)
+    assert.equal(space.coordinationRepo.owner.sessionId, null)
     assert.ok(space.businessRepos.every(repo => repo.owner.sessionId === null))
   } finally {
     fs.rmSync(h.root, { recursive: true, force: true })
@@ -537,7 +537,7 @@ test('已注册 hive_generate_repo_description 拒绝历史 mainSessionId 越权
     assert.equal(h.calls.slice(before).filter(call => call.type === 'prompt').length, 1)
     const space = h.store.getSpace(h.spaces.hub.id)
     assert.equal(space.businessRepos.find(repo => repo.workspaceId === 'ws-web').owner.sessionId, null)
-    assert.equal(space.homeRepo.owner.sessionId, null)
+    assert.equal(space.coordinationRepo.owner.sessionId, null)
     h.writeNote(generated.ownerSessionId, { requestId: generated.requestId, description: sampleNote() })
     await h.flush()
     // 生成并持久化后，其他空间成员仍不能读取详情。

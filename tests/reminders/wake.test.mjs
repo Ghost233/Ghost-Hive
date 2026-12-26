@@ -15,7 +15,7 @@ const MANAGER = 'session-manager-alpha'
 const WORKER = 'session-fixed-worker'
 const OTHER = 'session-other'
 const HANDOFF = 'session-new-manager'
-const SPACE = { id: 'space-alpha', name: 'Alpha', homeRepoMode: false, repo: { workspaceId: 'ws-alpha' } }
+const SPACE = { id: 'space-alpha', name: 'Alpha', multiRepoMode: false, repo: { workspaceId: 'ws-alpha' } }
 
 function makeEnv(t, { stateDir = null, nowMs = T0, intakes = [{ spaceId: SPACE.id, mainSessionId: MANAGER }], space = null, canWake = null, onWakeBlocked = null } = {}) {
   const root = stateDir ?? fs.mkdtempSync(path.join(os.tmpdir(), 'hive-reminders-wake-'))

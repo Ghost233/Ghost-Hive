@@ -57,7 +57,7 @@ async function makeScene(t, { ownerSessionId = 'session-owner-1', managerSession
   const space = {
     id: 'space-1',
     name: 'Alpha 空间',
-    homeRepoMode: false,
+    multiRepoMode: false,
     repo: {
       workspaceId: 'ws-1',
       workspacePath: worktree,

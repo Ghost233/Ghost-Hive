@@ -13,7 +13,7 @@ import { createPeriodicReportService } from '../../plugin/dsh-ghost-hive/lib/per
 const T0 = Date.parse('2026-12-25T10:00:00.000Z')
 const MIN = 60_000
 const SESSION = 'session-manager-alpha'
-const SPACE = { id: 'space-alpha', name: 'Alpha', homeRepoMode: false, repo: { workspaceId: 'ws-alpha' } }
+const SPACE = { id: 'space-alpha', name: 'Alpha', multiRepoMode: false, repo: { workspaceId: 'ws-alpha' } }
 
 function makeEnv(t, { stateDir = null, nowMs = T0, agentStatus = 'idle', intakes = [{ spaceId: SPACE.id, mainSessionId: SESSION }], resolveAgent = null, space = null } = {}) {
   const root = stateDir ?? fs.mkdtempSync(path.join(os.tmpdir(), 'hive-reminders-rules-'))

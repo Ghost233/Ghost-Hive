@@ -702,7 +702,7 @@ export function openIntakeStore(filePath) {
       spaceId: space.id,
       spaceName: space.name,
       mainSessionId: claimMainSession ? sessionId : (recordedMain ?? null),
-      ...(space.homeRepoMode && space.homeRepo && repositoryKey(space.homeRepo) === ref.repoKey ? { coordinationOnly: true } : {}),
+      ...(space.multiRepoMode && space.coordinationRepo && repositoryKey(space.coordinationRepo) === ref.repoKey ? { coordinationOnly: true } : {}),
       repoKey: ref.repoKey,
       host: ref.host,
       owner: ref.owner,
@@ -918,7 +918,7 @@ export function openIntakeStore(filePath) {
       return { record: structuredClone(target), handoff: structuredClone(normalized) }
     },
     takeOverPlan({ space, rootRef, rootIssue, plan, included, sessionId, model = null, startRequested = false, startSource = null, claimMainSession = true }) {
-      if (!claimMainSession && space.homeRepoMode && space.homeRepo && repositoryKey(space.homeRepo) !== rootRef.repoKey
+      if (!claimMainSession && space.multiRepoMode && space.coordinationRepo && repositoryKey(space.coordinationRepo) !== rootRef.repoKey
         && plan.items?.some(item => item.included && item.repoKey !== rootRef.repoKey)) {
         throw new IntakeStoreError('COORDINATION_REQUIRED', '跨仓联动须由协调仓主单接管。')
       }

@@ -123,7 +123,7 @@ export function createTaskReturnService({ stateDir, store, intakeStore, executio
     if (fromSessionId === recipientSessionId || fromSessionId === managerSession) return
     const execution = executionStore?.getByIssue?.(intake.repoKey, intake.number)
     if (execution?.sessionId === fromSessionId) return
-    const coordination = space.homeRepoMode ? space.homeRepo : space.repo
+    const coordination = space.multiRepoMode ? space.coordinationRepo : space.repo
     const coordinationKey = coordination ? repositoryKey(coordination) : null
     const targetRepo = allSpaceRepos(space).find(repo => repositoryKey(repo) === intake.repoKey)
     if (targetRepo && repositoryKey(targetRepo) !== coordinationKey && targetRepo.owner?.sessionId === fromSessionId) return

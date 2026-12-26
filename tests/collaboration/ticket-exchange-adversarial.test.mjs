@@ -21,11 +21,11 @@ async function waitFor(label, check, timeoutMs = 2000) {
 }
 
 // Real stores (spaces.json / executions.json / intakes.json) with two bound GitHub repositories.
-function makeWorld({ homeRepoMode = true } = {}) {
+function makeWorld({ multiRepoMode = true } = {}) {
   const root = tempDir()
   const rawStore = openHiveStore(path.join(root, 'spaces.json'))
   let store = rawStore
-  const space0 = rawStore.createSpace({ name: 'Adversarial Space', homeRepoMode })
+  const space0 = rawStore.createSpace({ name: 'Adversarial Space', multiRepoMode })
   const spaceId = space0.id
   const dirs = { alpha: path.join(root, 'main-alpha'), beta: path.join(root, 'main-beta') }
   fs.mkdirSync(dirs.alpha, { recursive: true })
@@ -39,10 +39,10 @@ function makeWorld({ homeRepoMode = true } = {}) {
       account: { status: 'verified', login: 'alice', host: 'github.com' },
     }
   }
-  if (homeRepoMode) {
+  if (multiRepoMode) {
     const coord = path.join(root, 'coord')
     fs.mkdirSync(coord)
-    rawStore.enableHomeRepo({ spaceId, workspace: { id: 'ws-coord', title: 'coord', path: coord }, repoFacts: repoFacts('coord', coord) })
+    rawStore.enableMultiRepo({ spaceId, workspace: { id: 'ws-coord', title: 'coord', path: coord }, repoFacts: repoFacts('coord', coord) })
   }
   rawStore.bindWorkspace({ spaceId, workspace: { id: 'ws-alpha', title: 'alpha', path: dirs.alpha }, repoFacts: repoFacts('alpha', dirs.alpha) })
   rawStore.bindWorkspace({ spaceId, workspace: { id: 'ws-beta', title: 'beta', path: dirs.beta }, repoFacts: repoFacts('beta', dirs.beta) })
@@ -71,7 +71,7 @@ function makeWorld({ homeRepoMode = true } = {}) {
 
   function bindOwner(repoKey, sessionId, workspaceId, dir) {
     const space = rawStore.getSpace(spaceId)
-    const binding = [space.homeRepo, ...(space.businessRepos ?? []), space.repo].filter(Boolean).find(r => r.remote.owner + '/' + r.remote.repo === repoKey)
+    const binding = [space.coordinationRepo, ...(space.businessRepos ?? []), space.repo].filter(Boolean).find(r => r.remote.owner + '/' + r.remote.repo === repoKey)
     rawStore.setOwnerSession({ spaceId, sessionId, workspaceId })
     ensureSession(sessionId, workspaceId, dir ?? workspacePaths.get(workspaceId))
     return binding
@@ -240,7 +240,7 @@ test('P3: invalid parameters and exchangeId conflicts never create owner session
   assert.equal(fs.readFileSync(ledgerFile, 'utf8'), beforeConflictLedger)
 })
 
-test('P4: Home Repo homeRepo.owner=null rejects with structured error before creating any session (exchange and consult)', async t => {
+test('P4: multi-repo coordinationRepo.owner=null rejects with structured error before creating any session (exchange and consult)', async t => {
   const w = makeWorld()
   t.after(() => fs.rmSync(w.root, { recursive: true, force: true }))
   w.bindOwner('acme/beta', 'session-owner-beta', 'ws-beta', w.dirs.beta)
@@ -249,7 +249,7 @@ test('P4: Home Repo homeRepo.owner=null rejects with structured error before cre
     ...w.store,
     getSpace(id) {
       const s = w.store.getSpace(id)
-      return s && s.homeRepo ? { ...s, homeRepo: { ...s.homeRepo, owner: null } } : s
+      return s && s.coordinationRepo ? { ...s, coordinationRepo: { ...s.coordinationRepo, owner: null } } : s
     },
   }
   const { exchange, consult } = w.buildServices({ storeOverride: wrappedStore })

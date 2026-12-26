@@ -88,7 +88,7 @@ export function apply(ctx, config) {
     return {
       id: config.spaceId,
       name: 'Hive Approval Probe Space',
-      homeRepoMode: false,
+      multiRepoMode: false,
       repo: {
         workspaceId: ws.id,
         workspaceTitle: 'approval probe checkout',

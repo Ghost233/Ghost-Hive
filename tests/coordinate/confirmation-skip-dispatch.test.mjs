@@ -47,7 +47,7 @@ function makeFixture(t, { policyMode = 'full', presetStart = true } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-hive-146-dispatch-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
   const store = openHiveStore(path.join(root, 'spaces.json'))
-  const space = store.createSpace({ name: '跳过确认调度空间', homeRepoMode: true })
+  const space = store.createSpace({ name: '跳过确认调度空间', multiRepoMode: true })
   const workspaces = new Map()
   const makeWorkspace = (id, workspacePath, title, sessionIds = []) => {
     const ws = { id, title, path: workspacePath, sessionIds: [...sessionIds], defaultEnvironmentId: undefined, async attachSession(sessionId) { if (!this.sessionIds.includes(sessionId)) this.sessionIds.push(sessionId) } }
@@ -65,7 +65,7 @@ function makeFixture(t, { policyMode = 'full', presetStart = true } = {}) {
       account: { status: 'verified', login: 'alice', host: 'github.com' },
     }
     const binding = { spaceId: space.id, workspace: { id: ws.id, title: ws.title, path: ws.path }, repoFacts: facts }
-    if (name === 'coord') store.enableHomeRepo(binding)
+    if (name === 'coord') store.enableMultiRepo(binding)
     else store.bindWorkspace(binding)
   }
   for (const name of ['coord', 'alpha', 'beta']) bind(name)
@@ -157,7 +157,7 @@ function makeFixture(t, { policyMode = 'full', presetStart = true } = {}) {
   const runIteration = (text, references) => {
     appendMainTurn(text)
     const agent = {
-      session: { id: MAIN, header: { id: MAIN, cwd: store.getSpace(space.id).homeRepo.workspacePath }, readEvents: async () => sessionController.sessions.get(MAIN).events },
+      session: { id: MAIN, header: { id: MAIN, cwd: store.getSpace(space.id).coordinationRepo.workspacePath }, readEvents: async () => sessionController.sessions.get(MAIN).events },
       model: { current: () => null },
     }
     return executeCoordinateIteration({

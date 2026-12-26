@@ -59,8 +59,8 @@ try {
   const betaIssue = (n, createdAt, title) => ({ ...alphaIssue(n, createdAt, title), html_url: `https://github.com/acme-org/service-beta/issues/${n}` })
   fs.writeFileSync(scenario, JSON.stringify({ 'acme-org/service-alpha': [alphaIssue(1, Date.now() - 60_000, '启用前旧单')], 'acme-org/service-beta': [] }))
   const spaces = [
-    { id: 'space-alpha', name: 'Alpha 空间', homeRepoMode: false, repo: { workspaceId: 'ws-alpha', workspacePath: '/repo/alpha', remote: { host: 'github.com', owner: 'acme-org', repo: 'service-alpha' } } },
-    { id: 'space-beta', name: 'Beta 空间', homeRepoMode: false, repo: { workspaceId: 'ws-beta', workspacePath: '/repo/beta', remote: { host: 'github.com', owner: 'acme-org', repo: 'service-beta' } } },
+    { id: 'space-alpha', name: 'Alpha 空间', multiRepoMode: false, repo: { workspaceId: 'ws-alpha', workspacePath: '/repo/alpha', remote: { host: 'github.com', owner: 'acme-org', repo: 'service-alpha' } } },
+    { id: 'space-beta', name: 'Beta 空间', multiRepoMode: false, repo: { workspaceId: 'ws-beta', workspacePath: '/repo/beta', remote: { host: 'github.com', owner: 'acme-org', repo: 'service-beta' } } },
   ]
   const registry = {
     get: id => ({ 'ws-alpha': { id: 'ws-alpha', path: '/repo/alpha', sessionIds: ['session-main-alpha'] }, 'ws-beta': { id: 'ws-beta', path: '/repo/beta', sessionIds: ['session-main-beta'] } }[id]),

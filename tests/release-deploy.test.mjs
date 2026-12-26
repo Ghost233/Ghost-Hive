@@ -141,7 +141,7 @@ function createEnv(t, { policy = null, doubles = null, planItems = null, seed = 
     list: () => [workspace],
   }
   const store = openHiveStore(path.join(stateDir, 'spaces.json'))
-  const space = store.createSpace({ name: 'Project', homeRepoMode: false })
+  const space = store.createSpace({ name: 'Project', multiRepoMode: false })
   store.bindWorkspace({
     spaceId: space.id,
     workspace,

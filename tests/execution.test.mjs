@@ -18,7 +18,7 @@ function makeSpace(worktreePath, id = 'space-1') {
   return {
     id,
     name: 'Alpha 单仓空间',
-    homeRepoMode: false,
+    multiRepoMode: false,
     repo: {
       workspaceId: 'ws-1',
       workspaceTitle: 'checkout',
@@ -280,7 +280,7 @@ test('execution store fails closed on corrupt or duplicate registrations', (t) =
 
 test('协调仓主单直接请求派单时，名额、工作树、会话均不创建', async t => {
   const deps = makeDeps(t)
-  const space = { ...deps.space, homeRepoMode: true, homeRepo: deps.space.repo, repo: null, businessRepos: [] }
+  const space = { ...deps.space, multiRepoMode: true, coordinationRepo: deps.space.repo, repo: null, businessRepos: [] }
   let prepared = false
   await assert.rejects(deps.dispatch({ space, prepareWorktree: async () => { prepared = true; return deps.prepareWorktree() } }), { code: 'COORDINATION_REPO_NOT_BUSINESS' })
   assert.equal(prepared, false)

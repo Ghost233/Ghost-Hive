@@ -27,25 +27,25 @@ function repoFacts(overrides = {}) {
 
 function bindCoord(store, spaceId, root, id = `ws-coord-${spaceId}`, dir = path.join(root, 'coord')) {
   const facts = repoFacts({ gitRoot: dir, repoName: 'coord', remote: { name: 'origin', url: 'https://github.com/acme-org/coord.git', host: 'github.com', owner: 'acme-org', repo: 'coord' } })
-  return store.enableHomeRepo({ spaceId, workspace: workspace(id, dir), repoFacts: facts })
+  return store.enableMultiRepo({ spaceId, workspace: workspace(id, dir), repoFacts: facts })
 }
 
-test('createSpace keeps the #16 single-repo shape and creates an unbound Home Repo shape only when explicit', (t) => {
+test('createSpace keeps the #16 single-repo shape and creates an unbound multi-repo shape only when explicit', (t) => {
   const root = tempDir()
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
   const store = openHiveStore(path.join(root, 'spaces.json'))
   const single = store.createSpace({ name: 'Single' })
-  assert.deepEqual(Object.keys(single).sort(), ['color', 'createdAt', 'homeRepoMode', 'icon', 'id', 'name', 'repo', 'repoDescriptionInitOnBind', 'updatedAt'])
-  assert.equal(single.homeRepoMode, false)
+  assert.deepEqual(Object.keys(single).sort(), ['color', 'createdAt', 'icon', 'id', 'multiRepoMode', 'name', 'repo', 'repoDescriptionInitOnBind', 'updatedAt'])
+  assert.equal(single.multiRepoMode, false)
   assert.equal(single.repoDescriptionInitOnBind, false)
   assert.equal(single.icon, 'hive')
   assert.equal(single.color, '#4176e6')
 
-  const multi = store.createSpace({ name: 'Multi', homeRepoMode: true })
-  assert.deepEqual(Object.keys(multi).sort(), ['businessRepos', 'color', 'createdAt', 'homeRepo', 'homeRepoMode', 'icon', 'id', 'name', 'repo', 'repoDescriptionInitOnBind', 'updatedAt'])
-  assert.equal(multi.homeRepoMode, true)
+  const multi = store.createSpace({ name: 'Multi', multiRepoMode: true })
+  assert.deepEqual(Object.keys(multi).sort(), ['businessRepos', 'color', 'coordinationRepo', 'createdAt', 'icon', 'id', 'multiRepoMode', 'name', 'repo', 'repoDescriptionInitOnBind', 'updatedAt'])
+  assert.equal(multi.multiRepoMode, true)
   assert.equal(multi.repoDescriptionInitOnBind, false)
-  assert.equal(multi.homeRepo, null)
+  assert.equal(multi.coordinationRepo, null)
   assert.deepEqual(multi.businessRepos, [])
   assert.equal(multi.repo, null)
 
@@ -63,11 +63,11 @@ test('createSpace keeps the #16 single-repo shape and creates an unbound Home Re
   assert.equal(JSON.parse(fs.readFileSync(legacyFile, 'utf8')).spaces.every(space => !Object.prototype.hasOwnProperty.call(space, 'repoDescriptionInitOnBind')), true, '只读打开旧记录不补写或迁移字段')
 })
 
-test('enableHomeRepo designates a coordination workspace on an unbound space and refuses binding business repos before coordination exists', (t) => {
+test('enableMultiRepo designates a coordination workspace on an unbound space and refuses binding business repos before coordination exists', (t) => {
   const root = tempDir()
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
   const store = openHiveStore(path.join(root, 'spaces.json'))
-  const space = store.createSpace({ name: 'Work', homeRepoMode: true })
+  const space = store.createSpace({ name: 'Work', multiRepoMode: true })
   assert.throws(
     () => store.bindWorkspace({ spaceId: space.id, workspace: workspace('ws-biz', path.join(root, 'biz')), repoFacts: repoFacts() }),
     error => error instanceof HiveStoreError && error.code === 'COORDINATION_REPO_REQUIRED',
@@ -79,15 +79,15 @@ test('enableHomeRepo designates a coordination workspace on an unbound space and
 
   const coordDir = path.join(root, 'coord')
   const enabled = bindCoord(store, space.id, root)
-  assert.equal(enabled.homeRepoMode, true)
+  assert.equal(enabled.multiRepoMode, true)
   assert.equal(enabled.repo, null)
-  assert.equal(enabled.homeRepo.workspaceId, `ws-coord-${space.id}`)
-  assert.equal(enabled.homeRepo.repoName, 'coord')
-  assert.equal(enabled.homeRepo.owner.sessionId, null)
+  assert.equal(enabled.coordinationRepo.workspaceId, `ws-coord-${space.id}`)
+  assert.equal(enabled.coordinationRepo.repoName, 'coord')
+  assert.equal(enabled.coordinationRepo.owner.sessionId, null)
 
   assert.throws(
     () => bindCoord(store, space.id, root, 'ws-other', path.join(root, 'other')),
-    error => error instanceof HiveStoreError && error.code === 'HOME_REPO_ALREADY_ENABLED',
+    error => error instanceof HiveStoreError && error.code === 'MULTI_REPO_ALREADY_ENABLED',
   )
 })
 
@@ -100,27 +100,27 @@ test('an existing single-repo space is converted in place and its prior owner an
   const bound = store.bindWorkspace({ spaceId: space.id, workspace: workspace('ws-1', path.join(root, 'one')), repoFacts: repoFacts() })
   const ownerId = bound.repo.owner.id
   const beforeUpgrade = fs.readFileSync(file, 'utf8')
-  assert.equal(JSON.parse(beforeUpgrade).spaces[0].homeRepoMode, false)
+  assert.equal(JSON.parse(beforeUpgrade).spaces[0].multiRepoMode, false)
 
-  const promoted = store.enableHomeRepo({ spaceId: space.id, workspace: workspace('ws-1', path.join(root, 'one')), repoFacts: repoFacts({ gitRoot: path.join(root, 'one') }) })
-  assert.equal(promoted.homeRepoMode, true)
+  const promoted = store.enableMultiRepo({ spaceId: space.id, workspace: workspace('ws-1', path.join(root, 'one')), repoFacts: repoFacts({ gitRoot: path.join(root, 'one') }) })
+  assert.equal(promoted.multiRepoMode, true)
   assert.equal(promoted.repo, null)
-  assert.equal(promoted.homeRepo.owner, null)
-  assert.equal(promoted.homeRepo.devBranch, null)
+  assert.equal(promoted.coordinationRepo.owner, null)
+  assert.equal(promoted.coordinationRepo.devBranch, null)
   assert.notEqual(bound.repo.owner.id, ownerId + '-reused')
 
   const reopened = openHiveStore(file)
-  assert.equal(reopened.getSpace(space.id).homeRepo.owner, null)
-  assert.equal(reopened.getSpace(space.id).homeRepo.devBranch, null)
+  assert.equal(reopened.getSpace(space.id).coordinationRepo.owner, null)
+  assert.equal(reopened.getSpace(space.id).coordinationRepo.devBranch, null)
   assert.equal(reopened.listSpaces().length, 1)
 })
 
-test('Home Repo mode binds out-of-tree business repositories while same remote identity stays unique within one space', (t) => {
+test('multi-repo mode binds out-of-tree business repositories while same remote identity stays unique within one space', (t) => {
   const root = tempDir()
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
   const store = openHiveStore(path.join(root, 'spaces.json'))
-  const a = store.createSpace({ name: 'A', homeRepoMode: true })
-  const b = store.createSpace({ name: 'B', homeRepoMode: true })
+  const a = store.createSpace({ name: 'A', multiRepoMode: true })
+  const b = store.createSpace({ name: 'B', multiRepoMode: true })
   bindCoord(store, a.id, path.join(root, 'a'))
   bindCoord(store, b.id, path.join(root, 'b'))
 
@@ -152,8 +152,8 @@ test('resolveIssueOwner resolves main issues to the coordination repo and busine
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
   const file = path.join(root, 'spaces.json')
   const store = openHiveStore(file)
-  const a = store.createSpace({ name: 'A', homeRepoMode: true })
-  const b = store.createSpace({ name: 'B', homeRepoMode: true })
+  const a = store.createSpace({ name: 'A', multiRepoMode: true })
+  const b = store.createSpace({ name: 'B', multiRepoMode: true })
   bindCoord(store, a.id, path.join(root, 'a'))
   bindCoord(store, b.id, path.join(root, 'b'))
   for (const spaceId of [a.id, b.id]) {
@@ -168,7 +168,7 @@ test('resolveIssueOwner resolves main issues to the coordination repo and busine
   const bizB = resolveIssueOwner(store.getSpace(b.id), { issueNumber: 17, kind: 'business', repository: 'acme-org/service' })
 
   assert.equal(mainA.repoKey, 'github.com/acme-org/coord')
-  assert.equal(mainA.workspaceId, store.getSpace(a.id).homeRepo.workspaceId)
+  assert.equal(mainA.workspaceId, store.getSpace(a.id).coordinationRepo.workspaceId)
   assert.equal(bizA.repoKey, 'github.com/acme-org/service')
   assert.equal(mainB.repoKey, 'github.com/acme-org/coord')
   assert.equal(bizB.repoKey, 'github.com/acme-org/service')
@@ -199,7 +199,7 @@ test('same-named repositories from different owners require an unambiguous selec
   const root = tempDir()
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
   const store = openHiveStore(path.join(root, 'spaces.json'))
-  const space = store.createSpace({ name: 'DupNames', homeRepoMode: true })
+  const space = store.createSpace({ name: 'DupNames', multiRepoMode: true })
   bindCoord(store, space.id, root)
   for (const [id, owner] of [['ws-a', 'org-a'], ['ws-b', 'org-b']]) {
     const dir = path.join(root, owner)
@@ -217,7 +217,7 @@ test('same-named repositories from different owners require an unambiguous selec
   const resolved = resolveIssueOwner(current, { issueNumber: 5, kind: 'business', repository: 'org-b/service' })
   assert.equal(resolved.repository, 'org-b/service')
   assert.equal(resolved.workspaceId, 'ws-b')
-  assert.equal(repositoryKey(current.homeRepo), 'github.com/acme-org/coord')
+  assert.equal(repositoryKey(current.coordinationRepo), 'github.com/acme-org/coord')
 })
 
 test('single-repo spaces resolve issues to their sole repository and reject cross-repo selectors', (t) => {
@@ -241,10 +241,10 @@ test('promoting a bound single-repo space rejects a different coordination works
   const space = store.createSpace({ name: 'Bound' })
   store.bindWorkspace({ spaceId: space.id, workspace: workspace('ws-1', path.join(root, 'one')), repoFacts: repoFacts() })
   assert.throws(
-    () => store.enableHomeRepo({ spaceId: space.id, workspace: workspace('ws-2', path.join(root, 'two')) }),
-    error => error instanceof HiveStoreError && error.code === 'HOME_REPO_ALREADY_ENABLED',
+    () => store.enableMultiRepo({ spaceId: space.id, workspace: workspace('ws-2', path.join(root, 'two')) }),
+    error => error instanceof HiveStoreError && error.code === 'MULTI_REPO_ALREADY_ENABLED',
   )
-  assert.equal(store.getSpace(space.id).homeRepoMode, false)
+  assert.equal(store.getSpace(space.id).multiRepoMode, false)
 })
 
 test('corrupt multi-repo records without a coordination repo or with duplicate remote identity fail closed on load', (t) => {
@@ -258,16 +258,16 @@ test('corrupt multi-repo records without a coordination repo or with duplicate r
     remote: { name: 'origin', url: 'https://github.com/acme-org/service.git', host: 'github.com', owner: 'acme-org', repo: 'service' },
     owner: { id: 'owner-1' },
   }
-  const baseSpace = { id: 'space-m', name: 'M', homeRepoMode: true, createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z', repo: null }
+  const baseSpace = { id: 'space-m', name: 'M', multiRepoMode: true, createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z', repo: null }
   fs.writeFileSync(file, JSON.stringify({
     version: 1,
-    spaces: [{ ...baseSpace, homeRepo: null, businessRepos: [{ ...baseBinding, owner: { id: 'owner-2' } }] }],
+    spaces: [{ ...baseSpace, coordinationRepo: null, businessRepos: [{ ...baseBinding, owner: { id: 'owner-2' } }] }],
   }))
   assert.throws(() => openHiveStore(file), /business repos require a coordination repo/)
 
   fs.writeFileSync(file, JSON.stringify({
     version: 1,
-    spaces: [{ ...baseSpace, homeRepo: baseBinding, businessRepos: [{ ...baseBinding, workspaceId: 'ws-2', workspacePath: path.join(root, 'other'), owner: { id: 'owner-2' } }] }],
+    spaces: [{ ...baseSpace, coordinationRepo: baseBinding, businessRepos: [{ ...baseBinding, workspaceId: 'ws-2', workspacePath: path.join(root, 'other'), owner: { id: 'owner-2' } }] }],
   }))
   assert.throws(() => openHiveStore(file), /duplicate repository in space/)
 })

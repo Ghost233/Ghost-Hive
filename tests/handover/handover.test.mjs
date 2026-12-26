@@ -26,7 +26,7 @@ async function git(cwd, args) {
 
 function makeSpace(worktreePath) {
   return {
-    id: 'space-1', name: 'Alpha', homeRepoMode: false,
+    id: 'space-1', name: 'Alpha', multiRepoMode: false,
     repo: {
       workspaceId: 'ws-1', workspacePath: worktreePath,
       remote: { name: 'origin', url: 'https://github.com/acme-org/service.git', host: 'github.com', owner: 'acme-org', repo: 'service' },

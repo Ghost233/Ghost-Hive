@@ -23,7 +23,7 @@ function spaceOf() {
     devBranch: { name: 'origin/dev', source: 'remote', ref: 'refs/remotes/origin/dev', remote: 'origin' },
     owner: { id: 'owner-alpha', role: 'repo-owner', displayName: 'alpha owner', sessionId: null },
   }
-  return { id: 'space-1', name: 'Alpha', homeRepoMode: false, repo }
+  return { id: 'space-1', name: 'Alpha', multiRepoMode: false, repo }
 }
 
 function registryOf(space) {

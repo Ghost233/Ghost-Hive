@@ -28,7 +28,7 @@ function setup({ repos = [REF_A], nowRef = { ms: baseNow } } = {}) {
   const wsDir = path.join(root, 'ws')
   fs.mkdirSync(wsDir, { recursive: true })
   const hive = openHiveStore(path.join(stateDir, 'spaces.json'))
-  const created = hive.createSpace({ name: '轮询空间', homeRepoMode: repos.length > 1 })
+  const created = hive.createSpace({ name: '轮询空间', multiRepoMode: repos.length > 1 })
   repos.forEach((ref, index) => {
     const repoDir = path.join(root, 'ws-' + index)
     fs.mkdirSync(repoDir, { recursive: true })
@@ -37,7 +37,7 @@ function setup({ repos = [REF_A], nowRef = { ms: baseNow } } = {}) {
       workspace: { id: 'ws-' + index, title: ref.repo, path: repoDir },
       repoFacts: { gitRoot: repoDir, repoName: ref.repo, remote: { name: 'origin', url: 'https://github.com/' + ref.owner + '/' + ref.repo + '.git', host: ref.host, owner: ref.owner, repo: ref.repo }, devBranch: { name: 'dev', source: 'remote', ref: 'refs/remotes/origin/dev', remote: 'origin' }, account: { status: 'verified', login: 'alice', host: ref.host } },
     }
-    if (created.homeRepoMode && index === 0) hive.enableHomeRepo(args)
+    if (created.multiRepoMode && index === 0) hive.enableMultiRepo(args)
     else hive.bindWorkspace(args)
   })
   hive.setManagerSession({ spaceId: created.id, sessionId: 'main-1' })

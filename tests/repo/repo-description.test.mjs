@@ -10,7 +10,7 @@ test('单仓：项目地图先展示真实仓库名和未生成状态且不唤�
   const h = createHarness({ mode: 'single' })
   try {
     const before = h.service.listProjectMap({ spaceId: h.spaces.spaceId })
-    assert.equal(before.homeRepoMode, false)
+    assert.equal(before.multiRepoMode, false)
     assert.equal(before.repositories.length, 1)
     const item = before.repositories[0]
     assert.equal(item.repoName, 'service-main')
@@ -100,14 +100,14 @@ test('多仓：绑定多个业务仓不唤醒负责人，地图跳过协调仓�
   const h = createHarness({ mode: 'multi' })
   try {
     const spaceBefore = h.store.getSpace(h.spaces.spaceId)
-    assert.equal(spaceBefore.homeRepoMode, true)
+    assert.equal(spaceBefore.multiRepoMode, true)
     assert.equal(spaceBefore.businessRepos.length, 2)
     assert.equal(h.calls.length, 0, '绑定与初始读取不应唤醒任何负责人')
     assert.equal(spaceBefore.businessRepos.every(repo => repo.owner.sessionId === null), true)
-    assert.equal(spaceBefore.homeRepo.owner.sessionId, null)
+    assert.equal(spaceBefore.coordinationRepo.owner.sessionId, null)
 
     const overview = h.service.listProjectMap({ spaceId: h.spaces.spaceId })
-    assert.equal(overview.homeRepoMode, true)
+    assert.equal(overview.multiRepoMode, true)
     assert.equal(overview.coordination.repoName, 'coordination-hub')
     assert.equal(overview.coordination.skipped, true)
     assert.deepEqual(overview.repositories.map(repo => repo.repoName), ['payments', 'web-console'])
@@ -136,7 +136,7 @@ test('多仓：绑定多个业务仓不唤醒负责人，地图跳过协调仓�
     const spaceAfter = h.store.getSpace(h.spaces.spaceId)
     assert.match(spaceAfter.businessRepos.find(repo => repo.workspaceId === 'ws-pay').owner.sessionId, /^session-/)
     assert.equal(spaceAfter.businessRepos.find(repo => repo.workspaceId === 'ws-web').owner.sessionId, null)
-    assert.equal(spaceAfter.homeRepo.owner.sessionId, null)
+    assert.equal(spaceAfter.coordinationRepo.owner.sessionId, null)
     assert.equal(h.calls.filter(c => c.type === 'create').length, 1)
     assert.deepEqual(h.calls.find(c => c.type === 'create'), { type: 'create', workspaceId: 'ws-pay' })
     assert.equal(h.calls.filter(c => c.type === 'prompt').length, 1)

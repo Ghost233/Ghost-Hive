@@ -344,7 +344,7 @@ export function createSupervisionService({
     const isOwner = ownerSessionId !== null && by === ownerSessionId
     const registry = services.workspaceRegistry
     const space = spaces?.getSpace?.(intake.spaceId) ?? null
-    const primary = space ? (space.homeRepoMode ? space.homeRepo : space.repo) : null
+    const primary = space ? (space.multiRepoMode ? space.coordinationRepo : space.repo) : null
     const workspace = primary?.workspaceId ? registry?.list?.().find(item => item.id === primary.workspaceId) : null
     if (!isOwner || !workspace?.sessionIds?.includes(by)) {
       throw new Error('dsh-ghost-hive: 当前确认者必须是仍绑定在协调工作区的已登记总管。')

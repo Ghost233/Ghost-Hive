@@ -21,7 +21,7 @@ function repo(workspaceId, fullName, ownerId) {
 }
 
 function space() {
-  return { id: 'space-1', name: '迭代协调空间', homeRepoMode: true, homeRepo: repo('ws-coord', COORD, 'owner-coord'), businessRepos: [] }
+  return { id: 'space-1', name: '迭代协调空间', multiRepoMode: true, coordinationRepo: repo('ws-coord', COORD, 'owner-coord'), businessRepos: [] }
 }
 
 function issue(overrides = {}) {
@@ -38,7 +38,7 @@ function dep(reference) { return { ...parseIssueReference(reference), title: '�
 
 function entry(reference, issueOverrides = {}) {
   const ref = parseIssueReference(reference)
-  return { ref, repo: space().homeRepo, issue: issue({ number: ref.number, url: ref.url, ...issueOverrides }) }
+  return { ref, repo: space().coordinationRepo, issue: issue({ number: ref.number, url: ref.url, ...issueOverrides }) }
 }
 
 function planOf(entries, options = {}) {
@@ -72,7 +72,7 @@ function rawIssue(reference, overrides = {}) {
   }
 }
 
-function fromRead(ref, issue) { return { ref: parseIssueReference(ref), repo: space().homeRepo, issue } }
+function fromRead(ref, issue) { return { ref: parseIssueReference(ref), repo: space().coordinationRepo, issue } }
 
 test('explicit merge and interface-ready conditions only explain the plan; they neither start early nor add thresholds', () => {
   const baseline = planOf([

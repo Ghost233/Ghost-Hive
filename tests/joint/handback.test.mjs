@@ -27,7 +27,7 @@ function fixture({ managerState = { running: false, pendingInput: [], queue: [] 
     devBranch: { name: 'dev', source: 'remote', ref: 'refs/remotes/origin/dev', remote: 'origin' },
     owner: { id: 'owner-1', role: 'repo-owner', displayName: 'service owner', sessionId: 'owner-session-1' },
   }
-  const space = { id: 'space-1', name: 'Alpha single repo space', homeRepoMode: false, repo }
+  const space = { id: 'space-1', name: 'Alpha single repo space', multiRepoMode: false, repo }
   const intake = {
     ...MAIN, repoKey: A, owner: 'acme-org', repo: 'service', number: 60, key: A + '#60',
     mainSessionId: 'manager-session-1', title: 'main issue', url: 'https://github.com/acme-org/service/issues/60',
@@ -295,9 +295,9 @@ function multiRepoScene(t) {
     account: { status: 'verified', login: 'alice', host: 'github.com' }, devBranch: { name: 'dev' },
     owner: { id: ownerId, sessionId: ownerSession, role: 'repo-owner', displayName: ownerId },
   })
-  const homeRepo = repo(A, 'service', 'ws-a', dirA, 'owner-a', 'owner-a-id')
+  const coordinationRepo = repo(A, 'service', 'ws-a', dirA, 'owner-a', 'owner-a-id')
   const businessRepos = [repo(B, 'billing', 'ws-b', dirB, 'owner-b', 'owner-b-id')]
-  const space = { id: 'space-1', name: 'Alpha multi repo space', homeRepoMode: true, homeRepo, businessRepos, managerSessionId: 'manager-1' }
+  const space = { id: 'space-1', name: 'Alpha multi repo space', multiRepoMode: true, coordinationRepo, businessRepos, managerSessionId: 'manager-1' }
   const workspaces = [
     { id: 'ws-a', title: 'service', path: dirA, sessionIds: ['owner-a', 'manager-1'] },
     { id: 'ws-b', title: 'billing', path: dirB, sessionIds: ['owner-b', 'manager-1'] },

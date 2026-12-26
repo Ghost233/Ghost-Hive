@@ -68,8 +68,8 @@ async function setup(t, { multiRepo = true } = {}) {
   const repoA = repoBinding('ws-a', gA.dir, 'api', 'owner-a', 'session-owner-a')
   const repoB = repoBinding('ws-b', gB.dir, 'web', 'owner-b', 'session-owner-b')
   const space = multiRepo
-    ? { id: 'space-148', name: '148 双仓空间', homeRepoMode: true, homeRepo: repoA, businessRepos: [repoB], managerSessionId: 'session-manager' }
-    : { id: 'space-148', name: '148 单仓空间', homeRepoMode: false, repo: repoA, managerSessionId: 'session-manager' }
+    ? { id: 'space-148', name: '148 双仓空间', multiRepoMode: true, coordinationRepo: repoA, businessRepos: [repoB], managerSessionId: 'session-manager' }
+    : { id: 'space-148', name: '148 单仓空间', multiRepoMode: false, repo: repoA, managerSessionId: 'session-manager' }
   const store = { getSpace: id => (id === space.id ? space : null), listSpaces: () => [space] }
   const intakeFile = path.join(root, 'state', 'intakes.json')
   const execFilePath = path.join(root, 'state', 'executions.json')
@@ -236,7 +236,7 @@ test('review rework #2: reference parser supports owner/repo#N, host/owner/repo#
   await assert.rejects(svc.recheck({ reference: 'not-a-ref' }), error => error?.code === 'INVALID_REFERENCE')
 })
 
-test('review rework #4: relatedBusinessRepos filters only space.businessRepos (excludes homeRepo and source) and reads plan from getTakeover', async t => {
+test('review rework #4: relatedBusinessRepos filters only space.businessRepos (excludes coordinationRepo and source) and reads plan from getTakeover', async t => {
   const f = await setup(t)
   const repoC = repoBinding('ws-b', f.gB.dir, 'billing', 'owner-c', 'session-owner-c')
   repoC.remote = { name: 'origin', url: 'https://github.com/acme/billing.git', host: 'github.com', owner: OWNER, repo: 'billing' }
@@ -245,7 +245,7 @@ test('review rework #4: relatedBusinessRepos filters only space.businessRepos (e
   const COORD_KEY = 'github.com/acme/coord-home'
   const webRepo = repoBinding('ws-b', f.gB.dir, 'web', 'owner-b', 'session-owner-b')
   const apiRepo = repoBinding('ws-a', f.gA.dir, 'api', 'owner-a', 'session-owner-a')
-  f.space.homeRepo = coordRepo
+  f.space.coordinationRepo = coordRepo
   f.space.businessRepos = [apiRepo, webRepo, repoC]
   f.intakeStore.refreshPlan({ ref: REF_A, sessionId: 'session-manager', plan: { version: 1, items: [
     { key: REF_A.key, repoKey: REPO_A_KEY, included: true, role: 'child' },
@@ -254,7 +254,7 @@ test('review rework #4: relatedBusinessRepos filters only space.businessRepos (e
   ] } })
   const contractBody = BODY_BASE.replace('amount:int', 'amount:string')
   const withPlan = await f.service.recheck({ reference: 'acme/api#10', issue: makeIssue(REF_A, contractBody) })
-  assert.deepEqual(withPlan.notifications.owners.map(o => o.repoKey), [REPO_C_KEY], 'plan via getTakeover narrows to billing only, excluding homeRepo/web/self')
+  assert.deepEqual(withPlan.notifications.owners.map(o => o.repoKey), [REPO_C_KEY], 'plan via getTakeover narrows to billing only, excluding coordinationRepo/web/self')
 
   f.intakeStore.refreshPlan({ ref: REF_A, sessionId: 'session-manager', plan: { version: 1, items: [] } })
   const fallback = await f.service.recheck({ reference: 'acme/api#10', issue: makeIssue(REF_A, contractBody.replace('补充测试', '补充契约测试')) })

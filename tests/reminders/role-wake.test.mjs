@@ -70,7 +70,7 @@ function makeEnv(t, { canWake = null, onWakeBlocked = null, lifecycle = 'active'
   let spaces = singleRepo ? [{
     id: 'space-main',
     name: 'Single Repo Space',
-    homeRepoMode: false,
+    multiRepoMode: false,
     lifecycle: { state: lifecycle, since: new Date(T0).toISOString(), reason: null },
     managerSessionId: MGR1,
     repo: makeRepo({ workspaceId: 'ws-solo', repo: 'solo', ownerSessionId: OWNER_A1 }),
@@ -78,10 +78,10 @@ function makeEnv(t, { canWake = null, onWakeBlocked = null, lifecycle = 'active'
   }] : [{
     id: 'space-main',
     name: 'Main Multi Space',
-    homeRepoMode: true,
+    multiRepoMode: true,
     lifecycle: { state: lifecycle, since: new Date(T0).toISOString(), reason: null },
     managerSessionId: MGR1,
-    homeRepo: makeRepo({ workspaceId: 'ws-home', repo: 'home' }),
+    coordinationRepo: makeRepo({ workspaceId: 'ws-home', repo: 'home' }),
     businessRepos: [
       makeRepo({ workspaceId: 'ws-alpha', repo: 'alpha', ownerSessionId: OWNER_A1 }),
       makeRepo({ workspaceId: 'ws-beta', repo: 'beta', ownerSessionId: OWNER_B1 }),
@@ -163,7 +163,7 @@ function makeEnv(t, { canWake = null, onWakeBlocked = null, lifecycle = 'active'
         if (!repo.owner?.sessionId || repo.owner.sessionId !== expectedSessionId) throw new Error('负责人会话与交接记录不一致，拒绝切换。')
         return { ...repo, owner: { ...repo.owner, id: repo.owner.id ?? ('owner-' + workspaceId), sessionId } }
       }
-      spaces = spaces.map(s => s.id !== spaceId ? s : s.homeRepoMode
+      spaces = spaces.map(s => s.id !== spaceId ? s : s.multiRepoMode
         ? { ...s, businessRepos: (s.businessRepos ?? []).map(apply) }
         : { ...s, repo: s.repo ? apply(s.repo) : s.repo })
     },
@@ -202,7 +202,7 @@ function makeEnv(t, { canWake = null, onWakeBlocked = null, lifecycle = 'active'
     handoverOwnerReal(workspaceId, toSessionId) {
       const spaceId = 'space-main'
       const space = spaces.find(s => s.id === spaceId)
-      const repo = space.homeRepoMode ? (space.businessRepos ?? []).find(r => r.workspaceId === workspaceId) : space.repo
+      const repo = space.multiRepoMode ? (space.businessRepos ?? []).find(r => r.workspaceId === workspaceId) : space.repo
       const from = repo.owner.sessionId
       ownerHandoverStore.ensureBaseline({ spaceId, workspaceId, sessionId: from })
       const pending = ownerHandoverStore.begin({ spaceId, workspaceId, kind: 'handover', fromSessionId: from, targetSessionId: toSessionId })
@@ -563,7 +563,7 @@ test('archived, deleted, out-of-bounds and conflicting role holders fail closed 
   // 4. Executor whose latest session workspace belongs to another space
   const envOther = makeEnv(t, { extraSessions: ['sess-exec-other'] })
   envOther.getSpaces().push({
-    id: 'space-other', name: 'Other Space', homeRepoMode: false,
+    id: 'space-other', name: 'Other Space', multiRepoMode: false,
     lifecycle: { state: 'active', since: new Date(T0).toISOString(), reason: null },
     managerSessionId: 'sess-other-mgr',
     repo: makeRepo({ workspaceId: 'ws-other', repo: 'gamma', ownerSessionId: null }),
@@ -661,12 +661,12 @@ test('archived, deleted, out-of-bounds and conflicting role holders fail closed 
   assert.equal(envOutsideOwner.prompted.length, 0)
 })
 
-test('Home Repo coordination repository is rejected as owner target while single-repo owner still wakes', async t => {
+test('coordination repository is rejected as owner target while single-repo owner still wakes', async t => {
   const env = makeEnv(t)
   assert.throws(() => env.service.saveRule({ title: 'home owner', kind: 'once', startAt: DUE(), mode: 'wake', targetKind: 'role', targetRole: 'owner', spaceId: 'space-main', targetRepoKey: 'github.com/acme/home' }), /协调仓|主管/)
   assert.throws(() => env.service.saveRule({ title: 'home owner ws', kind: 'once', startAt: DUE(), mode: 'wake', targetKind: 'role', targetRole: 'owner', spaceId: 'space-main', targetRepoKey: 'ws-home' }), /协调仓|主管/)
   assert.equal(env.service.listRules().length, 0)
-  // Business repo in Home Repo mode still saves
+  // Business repo in multi-repo mode still saves
   const biz = env.service.saveRule({ title: 'alpha owner', kind: 'once', startAt: DUE(), mode: 'wake', targetKind: 'role', targetRole: 'owner', spaceId: 'space-main', targetRepoKey: 'github.com/acme/alpha' })
   assert.equal(biz.targetRepoKey, 'github.com/acme/alpha')
 
@@ -719,7 +719,7 @@ test('executor in an isolated worktree workspace wakes on role rules, while arch
   // and archived spaces must still be counted by store.listSpaces({ includeArchived: true }).
   const envArch = makeEnv(t, { extraSessions: ['sess-exec-arch'] })
   envArch.getSpaces().push({
-    id: 'space-other-archived', name: 'Archived Other Space', homeRepoMode: false,
+    id: 'space-other-archived', name: 'Archived Other Space', multiRepoMode: false,
     lifecycle: { state: 'archived', since: new Date(T0).toISOString(), reason: 'test-archived' },
     managerSessionId: null,
     repo: makeRepo({ workspaceId: 'ws-arch', repo: 'delta', ownerSessionId: null }),

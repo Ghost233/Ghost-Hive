@@ -150,7 +150,7 @@ const spaceSchema = {
   properties: {
     id: { type: 'string', required: true },
     name: { type: 'string', required: true },
-    homeRepoMode: { type: 'boolean', required: true },
+    multiRepoMode: { type: 'boolean', required: true },
   },
 }
 const queueEntrySchema = {
@@ -274,16 +274,16 @@ function renderLifecycle(space) {
   return '状态：' + label + (detail ? '（' + detail + '）' : '')
 }
 function renderSpace(space) {
-  if (space.homeRepoMode) {
-    if (!space.homeRepo) {
-      return `空间「${space.name}」（${space.id}）· Home Repo 多仓\n${renderLifecycle(space)}\n协调工作区：尚未指定（指定前不能绑定业务仓库）`
+  if (space.multiRepoMode) {
+    if (!space.coordinationRepo) {
+      return `空间「${space.name}」（${space.id}）· 多仓协作\n${renderLifecycle(space)}\n协调工作区：尚未指定（指定前不能绑定业务仓库）`
     }
     const lines = [
-      `空间「${space.name}」已启用 Home Repo 多仓（${space.id}）`,
+      `空间「${space.name}」已启用多仓协作（${space.id}）`,
       renderLifecycle(space),
-      `主会话归属：协调仓 ${displayRepository(space.homeRepo)}（${space.homeRepo.workspaceId}）`,
-      `协调仓：${displayRepository(space.homeRepo)}`,
-      ...renderRepoLines(space.homeRepo),
+      `主会话归属：协调仓 ${displayRepository(space.coordinationRepo)}（${space.coordinationRepo.workspaceId}）`,
+      `协调仓：${displayRepository(space.coordinationRepo)}`,
+      ...renderRepoLines(space.coordinationRepo),
       `业务仓库（${space.businessRepos.length}）：`,
     ]
     if (space.businessRepos.length === 0) lines.push('  尚未绑定业务仓库')
@@ -1068,7 +1068,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   }
   const managerInPrimaryWorkspace = (space, managerId) => {
     if (!space || !managerId) return false
-    const primary = space.homeRepoMode ? space.homeRepo : space.repo
+    const primary = space.multiRepoMode ? space.coordinationRepo : space.repo
     const workspace = primary ? svc('workspaceRegistry')?.get?.(primary.workspaceId) : null
     return Array.isArray(workspace?.sessionIds) && workspace.sessionIds.includes(managerId)
   }
@@ -1079,7 +1079,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     const managerId = currentManagerSessionId(space)
     const registry = svc('workspaceRegistry')
     if (sessionId === managerId) {
-      const primary = space.homeRepoMode ? space.homeRepo : space.repo
+      const primary = space.multiRepoMode ? space.coordinationRepo : space.repo
       return managerInPrimaryWorkspace(space, managerId) && matchesBinding(registry, registry.get(primary.workspaceId), primary) ? 'manager' : null
     }
     const repo = allSpaceRepos(space).find(item => repositoryKey(item) === record.repoKey)
@@ -1227,7 +1227,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   }
   const directWriteGuard = (space, intake, repo, agent) => () => {
     if (!canActInSpace(space.id)) throw new Error('空间已暂停或停用，取消交付写入。')
-    if (space.homeRepoMode) recheckBusinessDelivery({ listSpaces: () => store.listSpaces(), workspaceRegistry: svc('workspaceRegistry'), agent, intakeStore, intake, repo })
+    if (space.multiRepoMode) recheckBusinessDelivery({ listSpaces: () => store.listSpaces(), workspaceRegistry: svc('workspaceRegistry'), agent, intakeStore, intake, repo })
   }
 
   const beforeMergeSingle = ({ intake }) => {
@@ -1402,7 +1402,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     if (!space) throw Object.assign(new Error('核档目标工单不属于现有 Hive 空间，拒绝读取。'), { code: 'DELIVERY_READINESS_SPACE_REQUIRED' })
     const registry = svc('workspaceRegistry')
     const managerId = currentManagerSessionId(space)
-    const primary = space.homeRepoMode ? space.homeRepo : space.repo
+    const primary = space.multiRepoMode ? space.coordinationRepo : space.repo
     const managerWorkspace = primary && registry?.get?.(primary.workspaceId)
     const validManager = managerId && managerInPrimaryWorkspace(space, managerId) && matchesBinding(registry, managerWorkspace, primary)
     try {
@@ -1826,7 +1826,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     resolveModel: async spaceId => {
       const space = store.getSpace(spaceId)
       if (!space) return { source: 'host-default', selection: null }
-      const repo = space.homeRepoMode ? space.homeRepo : space.repo
+      const repo = space.multiRepoMode ? space.coordinationRepo : space.repo
       const catalog = await readModelCatalog(svc('llm'))
       return modelSettings.resolveRole({ role: 'space-manager', spaceId, repoKey: repo ? repositoryKey(repo) : null, catalog })
     },
@@ -2104,23 +2104,23 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
 
   svc('tools').register(defineTool({
     name: 'hive_create_space',
-    description: 'Create a Ghost Hive project space. Defaults to single-repo mode; pass homeRepoMode: true to enable explicit Home Repo multi-repo mode. No workspace is scanned or bound automatically, and no session is started.',
+    description: 'Create a Ghost Hive project space. Defaults to single-repo mode; pass multiRepoMode: true to enable explicit multi-repo mode. No workspace is scanned or bound automatically, and no session is started.',
     parameters: {
       name: { type: 'string', required: true, description: 'Non-empty display name of the project space' },
-      homeRepoMode: { type: 'boolean', description: 'Set true to enable Home Repo multi-repo mode; a coordination workspace must then be designated via hive_enable_home_repo before binding business repositories.' },
+      multiRepoMode: { type: 'boolean', description: 'Set true to enable multi-repo mode; a coordination workspace must then be designated via hive_enable_multi_repo before binding business repositories.' },
     },
     output: {
       schema: { type: 'object', additionalProperties: false, properties: { space: { ...spaceSchema, required: true } } },
-      render: (_args, value) => [{ type: 'text', text: `${value.space.homeRepoMode ? '已创建 Home Repo 多仓空间，请先指定协调工作区。' : '已创建单仓空间，可在后续绑定一个已有 DSH 工作区。'}\n${renderSpace(value.space)}` }],
+      render: (_args, value) => [{ type: 'text', text: `${value.space.multiRepoMode ? '已创建多仓协作空间，请先指定协调工作区。' : '已创建单仓空间，可在后续绑定一个已有 DSH 工作区。'}\n${renderSpace(value.space)}` }],
     },
     async execute(args) {
-      const space = store.createSpace({ name: args.name, homeRepoMode: args.homeRepoMode ?? false })
+      const space = store.createSpace({ name: args.name, multiRepoMode: args.multiRepoMode ?? false })
       return { space }
     },
   }))
   svc('tools').register(defineTool({
-    name: 'hive_enable_home_repo',
-    description: 'Enable Home Repo mode on a space and designate its coordination workspace. If the space is already bound to a single repository, that repository is converted in place to an ownerless coordination repo after its GitHub identity is verified; its tasks, sessions and history are retained, and it no longer accepts business development or consultations. Otherwise binds the given existing native workspace as the coordination repo. Business repositories can only be bound afterwards.',
+    name: 'hive_enable_multi_repo',
+    description: 'Enable multi-repo mode on a space and designate its coordination workspace. If the space is already bound to a single repository, that repository is converted in place to an ownerless coordination repo after its GitHub identity is verified; its tasks, sessions and history are retained, and it no longer accepts business development or consultations. Otherwise binds the given existing native workspace as the coordination repo. Business repositories can only be bound afterwards.',
     parameters: {
       spaceId: { type: 'string', required: true, description: 'Target space ID' },
       workspaceId: { type: 'string', description: 'Exact ID of an existing native DSH workspace to serve as the coordination repo. Optional when promoting an already-bound single repo.' },
@@ -2129,28 +2129,28 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     },
     output: {
       schema: { type: 'object', additionalProperties: false, properties: { space: { ...spaceSchema, required: true } } },
-      render: (_args, value) => [{ type: 'text', text: `${value.space.homeRepo?.owner === null ? '已启用 Home Repo 多仓模式；协调仓库不设开发分支或负责人，原任务和会话记录保留。' : '已启用 Home Repo 多仓模式并指定协调工作区。'}\n${renderSpace(value.space)}` }],
+      render: (_args, value) => [{ type: 'text', text: `${value.space.coordinationRepo?.owner === null ? '已启用多仓协作模式；协调仓库不设开发分支或负责人，原任务和会话记录保留。' : '已启用多仓协作模式并指定协调工作区。'}\n${renderSpace(value.space)}` }],
     },
     async execute(args, exec) {
       const hasWorkspace = (typeof args.workspaceId === 'string' && args.workspaceId.trim() !== '') || (typeof args.workspacePath === 'string' && args.workspacePath.trim() !== '')
       const spaceId = args.spaceId.trim()
       const existing = store.getSpace(spaceId)
       const workspace = hasWorkspace ? resolveWorkspace(svc('workspaceRegistry'), args) : undefined
-      const { promoteExisting } = store.assertHomeRepoBindable({ spaceId, workspace })
+      const { promoteExisting } = store.assertCoordinationRepoBindable({ spaceId, workspace })
       if (promoteExisting) {
         const boundWorkspace = workspace ?? resolveWorkspace(svc('workspaceRegistry'), { workspaceId: existing.repo.workspaceId })
         const repoFacts = await inspectPromotedWorkspaceRepo(boundWorkspace, exec?.signal)
         verifyBindingSnapshot(svc('workspaceRegistry'), boundWorkspace)
-        return { space: store.enableHomeRepo({ spaceId, workspace: boundWorkspace, repoFacts }) }
+        return { space: store.enableMultiRepo({ spaceId, workspace: boundWorkspace, repoFacts }) }
       }
       const repoFacts = await inspectCoordinationWorkspaceRepo(workspace, args.devBranch, exec?.signal)
       verifyBindingSnapshot(svc('workspaceRegistry'), workspace)
-      return { space: store.enableHomeRepo({ spaceId, workspace, repoFacts }) }
+      return { space: store.enableMultiRepo({ spaceId, workspace, repoFacts }) }
     },
   }))
   svc('tools').register(defineTool({
     name: 'hive_bind_workspace',
-    description: 'Manually bind an existing native DSH workspace (by workspaceId or exact registered path) to a space. Single-repo spaces accept one repository; Home Repo spaces accept business repositories after a coordination workspace is designated. Reads existing Git remote, verifies the existing GitHub account through the read-only auth entry when available, and preserves the chosen existing development branch without switching branches.',
+    description: 'Manually bind an existing native DSH workspace (by workspaceId or exact registered path) to a space. Single-repo spaces accept one repository; multi-repo spaces accept business repositories after a coordination workspace is designated. Reads existing Git remote, verifies the existing GitHub account through the read-only auth entry when available, and preserves the chosen existing development branch without switching branches.',
     parameters: {
       spaceId: { type: 'string', required: true, description: 'Target space ID returned by hive_create_space or hive_list_spaces' },
       workspaceId: { type: 'string', description: 'Exact ID of an existing native DSH workspace. Provide either workspaceId or workspacePath.' },
@@ -2195,12 +2195,12 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   }))
   svc('tools').register(defineTool({
     name: 'hive_resolve_issue_owner',
-    description: 'Read-only resolution of a full issue reference (spaceId + kind + explicit target repository + issue number) to its owning repository and native workspace. Main issues resolve to the coordination repo; business issues require an explicit repository selector in Home Repo mode. Never persists an issue table or starts sessions.',
+    description: 'Read-only resolution of a full issue reference (spaceId + kind + explicit target repository + issue number) to its owning repository and native workspace. Main issues resolve to the coordination repo; business issues require an explicit repository selector in multi-repo mode. Never persists an issue table or starts sessions.',
     parameters: {
       spaceId: { type: 'string', required: true, description: 'Space ID that owns the issue reference' },
       issueNumber: { type: 'number', required: true, description: 'Positive GitHub issue number within the target repository' },
       kind: { type: 'string', enum: ['main', 'business'], description: 'main = space main issue (coordination repo); business = execution issue in an explicit target repo. Defaults to business.' },
-      repository: { type: 'string', description: 'Target repository as full owner/repo (e.g. acme-org/service) or workspaceId. Required for business issues in Home Repo spaces.' },
+      repository: { type: 'string', description: 'Target repository as full owner/repo (e.g. acme-org/service) or workspaceId. Required for business issues in multi-repo spaces.' },
     },
     output: {
       schema: { type: 'object', additionalProperties: false, properties: { owner: { ...issueOwnerSchema, required: true } } },
@@ -2224,7 +2224,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     parameters: {
       spaceId: { type: 'string', required: true, description: 'Bound space ID returned by hive_create_space or hive_list_spaces' },
       question: { type: 'string', required: true, description: 'Question or investigation request for the repository owner' },
-      repository: { type: 'string', description: 'Target business repository as workspaceId or full owner/repo. Required for every consultation in a Home Repo space, including one started by the space manager; the coordination repository is not a consult target. Single-repo spaces use their only repository.' },
+      repository: { type: 'string', description: 'Target business repository as workspaceId or full owner/repo. Required for every consultation in a multi-repo space, including one started by the space manager; the coordination repository is not a consult target. Single-repo spaces use their only repository.' },
       consultId: { type: 'string', description: 'Optional stable idempotency ID; resubmitting the same ID is a no-op only when space, source session, target repository and question all match. Any other reuse fails with CONSULT_CONFLICT.' },
       ticket: { type: 'string', description: 'Optional related GitHub Issue reference for traceability' },
       requesterLabel: { type: 'string', description: 'Optional caller label (for example 总管 or user); source session identity is always taken from the native tool context' },
@@ -2274,7 +2274,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   }))
   svc('tools').register(defineTool({
     name: 'hive_read_project_map',
-    description: 'Read the space project map without waking any owner. Overview shows each business repository real name, owner and 30-50 character summary; pass repository to expand one repository on demand into responsibilities, boundaries, public contracts, key business (together <=500 characters), data resources and entry points. The Home Repo coordination repository is skipped. Stored descriptions remain readable when external memory is disabled. Caller identity, current space manager and bound-workspace membership are verified before any project data is returned.',
+    description: 'Read the space project map without waking any owner. Overview shows each business repository real name, owner and 30-50 character summary; pass repository to expand one repository on demand into responsibilities, boundaries, public contracts, key business (together <=500 characters), data resources and entry points. The coordination repository is skipped. Stored descriptions remain readable when external memory is disabled. Caller identity, current space manager and bound-workspace membership are verified before any project data is returned.',
     parameters: {
       spaceId: { type: 'string', required: true, description: 'Bound space ID returned by hive_create_space or hive_list_spaces' },
       repository: { type: 'string', description: 'Optional business repository selector (workspaceId, full owner/repo or unambiguous name) to expand its full description. Omit for the overview.' },
@@ -2297,7 +2297,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   }))
   svc('tools').register(defineTool({
     name: 'hive_generate_repo_description',
-    description: 'Explicitly request the authoritative description for ONE selected business repository on demand. Reuses or creates that repository owner single read-only session and queues one description request; other repository owners are never woken. By default a valid existing description is reused without waking the owner; pass refresh:true only when a user or the space coordinator explicitly asks to refresh it, which queues one fresh read-only owner review while keeping the valid version readable and recording any failure reason. The Home Repo coordination repository is skipped. Only the current space coordinator or a session in the target repository / coordination workspace may request it; historical main sessions have no authority.',
+    description: 'Explicitly request the authoritative description for ONE selected business repository on demand. Reuses or creates that repository owner single read-only session and queues one description request; other repository owners are never woken. By default a valid existing description is reused without waking the owner; pass refresh:true only when a user or the space coordinator explicitly asks to refresh it, which queues one fresh read-only owner review while keeping the valid version readable and recording any failure reason. The coordination repository is skipped. Only the current space coordinator or a session in the target repository / coordination workspace may request it; historical main sessions have no authority.',
     parameters: {
       spaceId: { type: 'string', required: true, description: 'Bound space ID returned by hive_create_space or hive_list_spaces' },
       repository: { type: 'string', description: 'Target business repository as workspaceId, full owner/repo or unambiguous name. Required in multi-repo spaces; optional in single-repo spaces.' },
@@ -2395,7 +2395,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   }))
   svc('tools').register(defineTool({
     name: 'hive_initialize_repo_descriptions',
-    description: 'Explicitly initialize repository descriptions for MULTIPLE user-selected business repositories in one call. Binding repositories or reading the project map never invokes this batch: only call it after the current native user turn explicitly asks to initialize and names those repositories. The trusted user selection bounds the request: model parameters can narrow it but can never add an unselected repository; labels or notices never authorize work. Each selected repository is handled separately through the same single authoritative description store and serialized read-only owner creation; the Home Repo coordination repository is skipped. Repeated selectors and already generated or pending repositories are reused without waking owners again. All selectors, scope, and caller authority are checked before the first owner is woken; one repository failure is reported on that item without discarding another repository result. Read names, summaries and details per repository with hive_read_project_map.',
+    description: 'Explicitly initialize repository descriptions for MULTIPLE user-selected business repositories in one call. Binding repositories or reading the project map never invokes this batch: only call it after the current native user turn explicitly asks to initialize and names those repositories. The trusted user selection bounds the request: model parameters can narrow it but can never add an unselected repository; labels or notices never authorize work. Each selected repository is handled separately through the same single authoritative description store and serialized read-only owner creation; the coordination repository is skipped. Repeated selectors and already generated or pending repositories are reused without waking owners again. All selectors, scope, and caller authority are checked before the first owner is woken; one repository failure is reported on that item without discarding another repository result. Read names, summaries and details per repository with hive_read_project_map.',
     parameters: {
       spaceId: { type: 'string', required: true, description: 'Bound space ID returned by hive_create_space or hive_list_spaces' },
       repositories: { type: 'array', required: true, items: { type: 'string' }, description: 'Explicitly selected business repositories: workspaceId, full owner/repo or unambiguous name. Required even in single-repo spaces.' },
@@ -2486,7 +2486,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
 
   svc('tools').register(defineTool({
     name: 'hive_update_owner',
-    description: 'Update one repository\'s permanent owner profile in place: display name, short text avatar, responsibility and supplementary prompt. In Home Repo spaces select the bound repository (for example API-Doc or Proto) with repository; omitting both selectors addresses only the coordination repository entry. Ordinary sessions in the coordination workspace may configure any bound repository; ordinary sessions in a business workspace may configure only their own repository. Managed owner sessions and their descendants are refused. Explicit blank or conflicting selectors fail closed without writing. Preserves each owner ID, existing native owner Session, read-only permission preset and tool behavior; changes take effect in subsequent consultations. Never creates a Session and never calls image generation.',
+    description: 'Update one repository\'s permanent owner profile in place: display name, short text avatar, responsibility and supplementary prompt. In multi-repo spaces specify the target business repository with repository or workspaceId. A coordination repository without an owner cannot be configured. Ordinary sessions in the coordination workspace may configure any bound repository; ordinary sessions in a business workspace may configure only their own repository. Managed owner sessions and their descendants are refused. Explicit blank or conflicting selectors fail closed without writing. Preserves each owner ID, existing native owner Session, read-only permission preset and tool behavior; changes take effect in subsequent consultations. Never creates a Session and never calls image generation.',
     parameters: {
       spaceId: { type: 'string', required: true, description: 'Bound space ID returned by hive_create_space or hive_list_spaces' },
       repository: { type: 'string', description: 'Target repository as workspaceId or full owner/repo. Selects one bound repository so sibling owners stay unchanged; explicit blank is invalid.' },
@@ -3484,7 +3484,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         const intake = intakeOf(current)
         if (intake?.standalone) {
           // Standalone recovery always resolves the bound business repo, never
-          // the coordination homeRepo or its manager identity.
+          // the coordination coordinationRepo or its manager identity.
           const binding = resolveStandaloneBinding(space, intake, registry)
           return { ...space, repo: binding.repo }
         }
@@ -3512,7 +3512,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
           if (actor.space.id !== current.spaceId) throw new Error('独立单恢复上下文与空间不一致。')
           return { space: scope, actor }
         }
-        const primary = scope.homeRepoMode ? scope.homeRepo : scope.repo
+        const primary = scope.multiRepoMode ? scope.coordinationRepo : scope.repo
         const managerIds = new Set(intakeStore.listTakeovers().filter(record => record.spaceId === current.spaceId && record.mainSessionId).map(record => record.mainSessionId))
         const matchingCallers = findCallerRepos({ listSpaces: () => [store.getSpace(current.spaceId)], workspaceRegistry: registry, agent })
         if (managerIds.size === 1 && managerIds.has(sessionId) && matchingCallers.some(caller => caller.repo.workspaceId === primary?.workspaceId)) return
@@ -4166,7 +4166,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
 
   svc('tools').register(defineTool({
     name: 'hive_merge_approved_final',
-    description: 'Execute a single-issue direct PR approval: when hive_approve_final_merge recorded the approval and the coordinator is asked to merge the approved single-repo PR, use this tool with the code issue as main. 中文场景：单仓直提最终 PR 已批准，执行合入并核对关单。 Rechecks the protected branch and approved SHA and proves remote closure.',
+    description: 'Execute a single-issue direct PR approval: when hive_approve_final_merge recorded the approval and the authorized session is asked to merge the approved direct PR, use this tool with the code issue as main. 中文场景：独立工单直提最终 PR 已批准，执行合入并核对关单。 Rechecks the protected branch and approved SHA and proves remote closure.',
     parameters: {
       main: { type: 'string', required: true, description: 'The single independent code issue as owner/repo#N or a full issue URL' },
     },

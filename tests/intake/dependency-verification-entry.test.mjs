@@ -22,7 +22,7 @@ test('the actual registered plugin entry persists dependency verification throug
     account: { status: 'verified', login: 'alice', host: 'github.com' }, devBranch: { name: 'origin/dev' },
     owner: { id: 'owner-beta', role: 'repo-owner', displayName: 'beta 负责人', sessionId: null },
   }
-  const space = { id: 'space-1', name: '跨仓空间', homeRepoMode: true, homeRepo: single.space.repo, businessRepos: [beta] }
+  const space = { id: 'space-1', name: '跨仓空间', multiRepoMode: true, coordinationRepo: single.space.repo, businessRepos: [beta] }
   fs.writeFileSync(path.join(single.root, 'spaces.json'), JSON.stringify({ version: 1, spaces: [space], removals: {} }))
   const refs = Object.fromEntries([100, 102, 99, 200].map(number => [number, parseIssueReference(A + '#' + number)]))
   const depKey = key(B, 99)

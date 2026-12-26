@@ -365,13 +365,13 @@ test('hive-pending consultation decision reaches only the current responsible ma
   assert.equal(calls.length, 1)
 })
 
-test('hive-pending reaches the current bound repository owner in single-repo and Home Repo spaces; a former owner is refused', async t => {
+test('hive-pending reaches the current bound repository owner in single-repo and multi-repo spaces; a former owner is refused', async t => {
   const layouts = {
     single: space => ({ ...space, repo: { workspaceId: 'ws-a', remote: { host: 'github.com', owner: 'acme-org', repo: 'service' }, owner: { sessionId: 'owner-current' } } }),
     homeBusiness: space => ({
       ...space,
-      homeRepoMode: true,
-      homeRepo: { workspaceId: 'ws-coord', remote: { host: 'github.com', owner: 'acme-org', repo: 'coord' }, owner: { sessionId: 'coord-owner' } },
+      multiRepoMode: true,
+      coordinationRepo: { workspaceId: 'ws-coord', remote: { host: 'github.com', owner: 'acme-org', repo: 'coord' }, owner: { sessionId: 'coord-owner' } },
       businessRepos: [{ workspaceId: 'ws-biz', remote: { host: 'github.com', owner: 'acme-org', repo: 'service' }, owner: { sessionId: 'owner-current' } }],
     }),
   }

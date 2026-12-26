@@ -49,7 +49,7 @@ function targetFor({ dependencyRepoKey, dependentRepoKey, space }) {
   if (dependencyRepoKey && dependencyRepoKey === dependentRepoKey && repo?.owner?.id) {
     return { role: 'repo-owner', repoKey: dependencyRepoKey, workspaceId: repo.workspaceId ?? null, ownerId: repo.owner.id, ownerSessionId: repo.owner.sessionId ?? null }
   }
-  return { role: 'space-manager', repoKey: space?.homeRepo?.repoKey ?? space?.repo?.repoKey ?? null, ownerId: null, ownerSessionId: null }
+  return { role: 'space-manager', repoKey: space?.coordinationRepo?.repoKey ?? space?.repo?.repoKey ?? null, ownerId: null, ownerSessionId: null }
 }
 function affectedKeys(plan, seed) {
   const items = Array.isArray(plan?.items) ? plan.items : []
@@ -125,7 +125,7 @@ export function classifyVerificationNeeds({ plan, space } = {}) {
     if (Array.isArray(item.dependenciesMissing) && item.dependenciesMissing.length > 0) {
       const fp = inventoryFingerprint(item.key, item.dependenciesMissing)
       const inventoryTarget = allSpaceRepos(space).length > 1
-        ? { role: 'space-manager', repoKey: space?.homeRepo?.repoKey ?? null, ownerId: null, ownerSessionId: null }
+        ? { role: 'space-manager', repoKey: space?.coordinationRepo?.repoKey ?? null, ownerId: null, ownerSessionId: null }
         : targetFor({ dependencyRepoKey: item.repoKey, dependentRepoKey: item.repoKey, space })
       add({
         kind: 'inventory', dependentKey: item.key, dependencyKey: item.key, target: inventoryTarget,

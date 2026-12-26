@@ -26,7 +26,7 @@ test('historical ready and started intakes of a converted coordination repo stay
   const space = store.createSpace({ name: 'Converted Capacity' })
   const original = { id: 'ws-service', title: 'Service', path: path.join(root, 'service') }
   store.bindWorkspace({ spaceId: space.id, workspace: original, repoFacts: facts(root, 'service') })
-  store.enableHomeRepo({ spaceId: space.id, workspace: original, repoFacts: facts(root, 'service') })
+  store.enableMultiRepo({ spaceId: space.id, workspace: original, repoFacts: facts(root, 'service') })
   store.bindWorkspace({ spaceId: space.id, workspace: { id: 'ws-billing', title: 'Billing', path: path.join(root, 'billing') }, repoFacts: facts(root, 'billing', { status: 'unverified', login: null, host: 'github.com' }) })
   const historical = { repoKey: 'github.com/acme-org/service', number: 12, spaceId: space.id, spaceName: space.name, title: '旧单仓历史任务', createdAt: '2026-12-21T00:00:00.000Z', startIntent: { requested: true }, queue: { ready: true } }
   const active = { repoKey: 'github.com/acme-org/billing', number: 1, spaceId: space.id, spaceName: space.name, title: '新业务任务', createdAt: '2026-12-21T00:01:00.000Z', startIntent: { requested: true }, queue: { ready: true } }

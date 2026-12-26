@@ -27,7 +27,7 @@ function tmpStore() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-hive-board-control-'))
   return openExecutionStore(path.join(root, 'executions.json'))
 }
-function spaceOf() { return { id: 'space-1', name: 'Space', homeRepoMode: false } }
+function spaceOf() { return { id: 'space-1', name: 'Space', multiRepoMode: false } }
 function intakeOf(overrides = {}) {
   return {
     spaceId: 'space-1', repoKey: REPO_KEY, number: 7, issueKey: ISSUE_KEY, title: 'issue',
@@ -411,7 +411,7 @@ test('board rows expose the T43c control evidence (sessionId, seat, manualGate) 
     deliveries: [{ id: 'd-1', sessionId: 'session-7', status: 'observed', userSeq: 2, endSeq: 3, endKind: 'stopped' }],
     manualGate: { active: true, reason: 'stopped', untilSeq: null, updatedAt: '2026-12-22T00:05:00.000Z' },
   }]
-  const snapshot = buildBoardSnapshot({ spaces: [{ id: 'space-1', name: 'Space', homeRepoMode: false }], intakes, executions, sessionStates: new Map(), nowMs: Date.parse('2026-12-22T01:00:00.000Z') })
+  const snapshot = buildBoardSnapshot({ spaces: [{ id: 'space-1', name: 'Space', multiRepoMode: false }], intakes, executions, sessionStates: new Map(), nowMs: Date.parse('2026-12-22T01:00:00.000Z') })
   const row = snapshot.rows.find(item => item.key === ISSUE_KEY)
   assert.equal(row.sessionId, 'session-7')
   assert.equal(row.seat, 'released')

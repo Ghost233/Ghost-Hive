@@ -73,7 +73,7 @@ test('real plugin entry allows only this ticket repository owner to invoke owner
     workspacePath = path.join(root, 'repo')
     fs.mkdirSync(workspacePath)
     const spaces = openHiveStore(path.join(stateDir, 'spaces.json'))
-    const space = spaces.createSpace({ name: 'Alpha', homeRepoMode: false })
+    const space = spaces.createSpace({ name: 'Alpha', multiRepoMode: false })
     spaces.bindWorkspace({
       spaceId: space.id,
       workspace: { id: 'ws-1', title: 'Alpha', path: workspacePath },

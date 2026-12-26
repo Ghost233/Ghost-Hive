@@ -31,7 +31,7 @@ export function apply(ctx, config) {
   const owner = config.owner ?? 'acme-org'
   const repo = config.repo ?? 'service'
   const repoKey = `github.com/${owner}/${repo}`
-  const space = { id: config.spaceId, name: 'Reuse Probe Space', homeRepoMode: false, repo: {
+  const space = { id: config.spaceId, name: 'Reuse Probe Space', multiRepoMode: false, repo: {
     workspaceId: 'ws-main-probe', workspaceTitle: 'main', workspacePath, repoName: repo, displayName: repo,
     remote: { name: 'origin', url: `https://github.com/${owner}/${repo}.git`, host: 'github.com', owner, repo },
     account: { status: 'verified', login: 'probe', host: 'github.com' },

@@ -146,7 +146,7 @@ async function setup(t, { mode = 'full', capacity = 5, issues = null } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-hive-98-batch-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
   const store = openHiveStore(path.join(root, 'spaces.json'))
-  const space = store.createSpace({ name: '按仓交办自动开工', homeRepoMode: true })
+  const space = store.createSpace({ name: '按仓交办自动开工', multiRepoMode: true })
   const controller = createSessionController()
   const workspaces = new Map()
   const sessionMembers = new Map()
@@ -165,7 +165,7 @@ async function setup(t, { mode = 'full', capacity = 5, issues = null } = {}) {
       account: { status: 'verified', login: 'alice', host: 'github.com' },
     }
     const binding = { spaceId: space.id, workspace: { id: ws.id, title: ws.title, path: ws.path }, repoFacts: facts }
-    if (name === 'coord') store.enableHomeRepo(binding)
+    if (name === 'coord') store.enableMultiRepo(binding)
     else store.bindWorkspace(binding)
   }
   const binDir = path.join(root, 'bin')

@@ -8,8 +8,8 @@ export const T0 = Date.parse('2026-12-22T00:00:00.000Z')
 
 export function makeWorld() {
   const spaces = [
-    { id: 'space-alpha', name: 'Alpha 空间', homeRepoMode: false, repo: { workspaceId: 'ws-alpha', workspacePath: '/repo/alpha', remote: { host: 'github.com', owner: 'acme-org', repo: 'service-alpha' } } },
-    { id: 'space-beta', name: 'Beta 空间', homeRepoMode: false, repo: { workspaceId: 'ws-beta', workspacePath: '/repo/beta', remote: { host: 'github.com', owner: 'acme-org', repo: 'service-beta' } } },
+    { id: 'space-alpha', name: 'Alpha 空间', multiRepoMode: false, repo: { workspaceId: 'ws-alpha', workspacePath: '/repo/alpha', remote: { host: 'github.com', owner: 'acme-org', repo: 'service-alpha' } } },
+    { id: 'space-beta', name: 'Beta 空间', multiRepoMode: false, repo: { workspaceId: 'ws-beta', workspacePath: '/repo/beta', remote: { host: 'github.com', owner: 'acme-org', repo: 'service-beta' } } },
   ]
   const registry = {
     get: id => ({ 'ws-alpha': { id: 'ws-alpha', path: '/repo/alpha', sessionIds: ['session-main-alpha'] }, 'ws-beta': { id: 'ws-beta', path: '/repo/beta', sessionIds: ['session-main-beta'] } }[id]),

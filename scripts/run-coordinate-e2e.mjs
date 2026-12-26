@@ -353,10 +353,10 @@ async function main() {
     await promptSession(coordSession, 'HIVE-COORD-BIND 绑定业务仓')
     const space = JSON.parse(fs.readFileSync(spacesFile, 'utf8')).spaces[0]
     const canonical = dir => { try { return fs.realpathSync(dir) } catch { return dir } }
-    check('E02', 'Home Repo space with a real coordination repo and a real business repo is bound',
-      Boolean(space) && space.homeRepoMode && space.homeRepo.workspacePath === canonical(coordDir) && space.businessRepos[0]?.workspacePath === canonical(serviceDir)
-        && space.homeRepo.owner.sessionId === null && space.businessRepos[0].owner.sessionId === null,
-      { spaceId: space?.id, homeRepo: space?.homeRepo?.workspacePath, businessRepos: space?.businessRepos?.map(item => item.workspacePath), ownerSessions: [space?.homeRepo?.owner?.sessionId, space?.businessRepos?.[0]?.owner?.sessionId] })
+    check('E02', 'multi-repo space with a real coordination repo and a real business repo is bound',
+      Boolean(space) && space.multiRepoMode && space.coordinationRepo.workspacePath === canonical(coordDir) && space.businessRepos[0]?.workspacePath === canonical(serviceDir)
+        && space.coordinationRepo.owner.sessionId === null && space.businessRepos[0].owner.sessionId === null,
+      { spaceId: space?.id, coordinationRepo: space?.coordinationRepo?.workspacePath, businessRepos: space?.businessRepos?.map(item => item.workspacePath), ownerSessions: [space?.coordinationRepo?.owner?.sessionId, space?.businessRepos?.[0]?.owner?.sessionId] })
 
     await promptSession(coordSession, '接管 acme-org/hive-coord#101 并开工')
     const intake = JSON.parse(fs.readFileSync(intakesFile, 'utf8')).intakes.find(item => item.number === 101)
@@ -400,9 +400,9 @@ async function main() {
     check('E06', 'Each participating repository was consulted exactly once through its registered owner workspace; no per-issue wake',
       consults.length === 2 && consults.every(item => item.delivered === true && item.fromLabel === '空间总管')
         && new Set(consults.map(item => item.repositoryWorkspaceId)).size === 2
-        && spaceAfter.homeRepo.owner.sessionId !== null && spaceAfter.businessRepos[0].owner.sessionId !== null
+        && spaceAfter.coordinationRepo.owner.sessionId !== null && spaceAfter.businessRepos[0].owner.sessionId !== null
         && listSessionFiles(dshHome).length === 3,
-      { consultIds: consults.map(item => item.consultId), workspaces: consults.map(item => item.repositoryWorkspaceId), ownerSessions: [spaceAfter.homeRepo.owner.sessionId, spaceAfter.businessRepos[0].owner.sessionId], sessionCount: listSessionFiles(dshHome).length })
+      { consultIds: consults.map(item => item.consultId), workspaces: consults.map(item => item.repositoryWorkspaceId), ownerSessions: [spaceAfter.coordinationRepo.owner.sessionId, spaceAfter.businessRepos[0].owner.sessionId], sessionCount: listSessionFiles(dshHome).length })
     check('E07', 'Both owners answered and each reply was routed back only to the coordination main session',
       replies.length === 2 && replies.every(item => item.routed === true && item.toSessionId === coordSession)
         && replies.every(item => consults.some(consultItem => consultItem.consultId === item.consultId && consultItem.ownerSessionId === item.fromSessionId)),
@@ -443,7 +443,7 @@ async function main() {
 
     const membership = await bridge('/membership')
     fs.writeFileSync(path.join(rawDir, 'workspace-membership.json'), JSON.stringify(membership, null, 2) + '\n')
-    const ownerSessions = [spaceAfter.homeRepo.owner.sessionId, spaceAfter.businessRepos[0].owner.sessionId]
+    const ownerSessions = [spaceAfter.coordinationRepo.owner.sessionId, spaceAfter.businessRepos[0].owner.sessionId]
     const ownerReadOnly = ownerSessions.map(id => {
       const file = listSessionFiles(dshHome).find(f => sessionText(dshHome, f).includes('"id":"' + id + '"'))
       return file ? sessionText(dshHome, file).includes('"preset":"read-only"') : false

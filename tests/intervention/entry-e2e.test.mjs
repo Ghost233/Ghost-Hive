@@ -82,7 +82,7 @@ async function makeGitRepo(dir, branch) {
 }
 
 async function seedSpace(store, { name, repoDir, workspaceId, repoName, managerSessionId, ownerSessionId }) {
-  const created = store.createSpace({ name, homeRepoMode: false })
+  const created = store.createSpace({ name, multiRepoMode: false })
   store.bindWorkspace({
     spaceId: created.id,
     workspace: { id: workspaceId, path: repoDir, title: repoName },

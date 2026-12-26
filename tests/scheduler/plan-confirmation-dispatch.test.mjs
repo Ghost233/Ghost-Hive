@@ -59,7 +59,7 @@ async function initWorktreeWorkspace(root, name) {
 function setup() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-hive-145-dispatch-'))
   const store = openHiveStore(path.join(root, 'spaces.json'))
-  const space = store.createSpace({ name: '按仓确认调度空间', homeRepoMode: true })
+  const space = store.createSpace({ name: '按仓确认调度空间', multiRepoMode: true })
   const calls = []
   const events = new Map()
   const agents = new Map()
@@ -78,7 +78,7 @@ function setup() {
         account: { status: 'verified', login: 'alice', host: 'github.com' },
     }
     const binding = { spaceId: space.id, workspace: workspaces.get(workspaceId), repoFacts: facts }
-    if (name === 'coord') store.enableHomeRepo(binding)
+    if (name === 'coord') store.enableMultiRepo(binding)
     else store.bindWorkspace(binding)
   }
   for (const name of ['coord', 'alpha', 'beta', 'gamma', 'delta']) bind(name)
@@ -153,7 +153,7 @@ test('#145 production wiring: consult+intake+ready queue+capacity holds unnotifi
     const run = text => executeCoordinateIteration({
       listSpaces: () => f.store.listSpaces(),
       workspaceRegistry: f.ctx.workspaceRegistry,
-      agent: ownerAgent(space.homeRepo.workspacePath, text),
+      agent: ownerAgent(space.coordinationRepo.workspacePath, text),
       spaceId: f.spaceId,
       references: refs,
       intakeStore: f.intakeStore,
@@ -325,7 +325,7 @@ test('#145 handoff evidence is separate from ownership: existing root/child plan
       const text = '制定迭代计划：' + references.join(' ') + '，并开工，协商'
       const result = await executeCoordinateIteration({
         listSpaces: () => f.store.listSpaces(), workspaceRegistry: f.ctx.workspaceRegistry,
-        agent: ownerAgent(space.homeRepo.workspacePath, text), spaceId: f.spaceId,
+        agent: ownerAgent(space.coordinationRepo.workspacePath, text), spaceId: f.spaceId,
         references, intakeStore: f.intakeStore, consult: f.consult, readIssue: async ({ ref }) => issueFor(ref),
       })
       return result
@@ -597,7 +597,7 @@ async function runConfirmedBatch(f, space, refs) {
   const references = refs.map(ref => `acme-org/service-${ref.repo.split('-').at(-1)}#${ref.number}`)
   const result = await executeCoordinateIteration({
     listSpaces: () => f.store.listSpaces(), workspaceRegistry: f.ctx.workspaceRegistry,
-    agent: ownerAgent(space.homeRepo.workspacePath, '制定迭代计划：' + references.join(' ') + '，并开工，协商'), spaceId: f.spaceId,
+    agent: ownerAgent(space.coordinationRepo.workspacePath, '制定迭代计划：' + references.join(' ') + '，并开工，协商'), spaceId: f.spaceId,
     references, intakeStore: f.intakeStore, consult: f.consult, readIssue: async ({ ref }) => issueFor(ref),
   })
   for (const delivery of result.deliveries) {

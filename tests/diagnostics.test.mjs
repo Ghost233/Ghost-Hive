@@ -5,13 +5,13 @@ import { collectDiagnostics, createRedactor, renderDiagnosticText } from '../plu
 const NOW = '2026-12-22T00:00:00.000Z'
 const SECRET = 'probe-SYNTHETIC-secret-0123456789'
 const SESSION = '11111111-2222-3333-4444-555555555555'
-const WORKTREE = '/Volumes/External/HomeRepo/worktrees/hive-80'
+const WORKTREE = '/Volumes/External/MultiRepo/worktrees/hive-80'
 const WORKSPACE = '/Users/someone/PrivateProject'
 
 function space(accountStatus = 'verified') {
   return {
-    id: 'space-1', name: 'Demo', homeRepoMode: true,
-    homeRepo: { workspaceId: 'ws-1', workspacePath: WORKSPACE, remote: { url: 'https://user:pass@github.com/acme/service.git?token=' + SECRET, owner: 'acme', repo: 'service' }, account: { status: accountStatus, login: 'acme', host: 'github.com', reason: accountStatus === 'verified' ? null : '无法读取认证' }, devBranch: { name: 'dev' } },
+    id: 'space-1', name: 'Demo', multiRepoMode: true,
+    coordinationRepo: { workspaceId: 'ws-1', workspacePath: WORKSPACE, remote: { url: 'https://user:pass@github.com/acme/service.git?token=' + SECRET, owner: 'acme', repo: 'service' }, account: { status: accountStatus, login: 'acme', host: 'github.com', reason: accountStatus === 'verified' ? null : '无法读取认证' }, devBranch: { name: 'dev' } },
     businessRepos: [],
   }
 }

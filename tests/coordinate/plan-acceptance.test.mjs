@@ -23,8 +23,8 @@ function repo(workspaceId, path, fullName, ownerId) {
 }
 function space() {
   return {
-    id: 'space-172', name: '按仓交办空间', homeRepoMode: true,
-    homeRepo: repo('ws-coord', '/repo/coord', COORD, 'owner-coord'),
+    id: 'space-172', name: '按仓交办空间', multiRepoMode: true,
+    coordinationRepo: repo('ws-coord', '/repo/coord', COORD, 'owner-coord'),
     businessRepos: [repo('ws-service', '/repo/service', SERVICE, 'owner-service')],
   }
 }
@@ -40,7 +40,7 @@ function planOf() {
   const entries = [
     { ref: parseIssueReference(SERVICE + '#201'), repo: bound.businessRepos[0], issue: issue(201, 'https://github.com/' + SERVICE + '/issues/201') },
     { ref: parseIssueReference(SERVICE + '#202'), repo: bound.businessRepos[0], issue: issue(202, 'https://github.com/' + SERVICE + '/issues/202') },
-    { ref: parseIssueReference(COORD + '#301'), repo: bound.homeRepo, issue: issue(301, 'https://github.com/' + COORD + '/issues/301') },
+    { ref: parseIssueReference(COORD + '#301'), repo: bound.coordinationRepo, issue: issue(301, 'https://github.com/' + COORD + '/issues/301') },
   ]
   return analyzeIteration({
     space: bound,

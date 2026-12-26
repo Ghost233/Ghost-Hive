@@ -106,7 +106,7 @@ export async function diffStatBetween(exec, worktreePath, baseCommit, head) {
  */
 export function assertScopeGates({ space, intake, intakeStore, executionStore, releaseStore, iterationStore }) {
   const business = directBusinessRepo(space, intake)
-  if (!business && space?.homeRepoMode !== false) throw new ReleaseError('SPACE_NOT_SINGLE_REPO', '直提仅适用于单仓空间或明确登记的业务仓独立单。')
+  if (!business && space?.multiRepoMode !== false) throw new ReleaseError('SPACE_NOT_SINGLE_REPO', '直提仅适用于单仓空间或明确登记的业务仓独立单。')
   const repo = business ?? space.repo
   if (!repo) throw new ReleaseError('SPACE_NOT_BOUND', '空间尚未绑定工作区，不能直提。')
   if (!repo.remote || typeof repo.remote.url !== 'string' || repo.remote.url.trim() === '') {

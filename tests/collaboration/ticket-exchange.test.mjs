@@ -28,13 +28,13 @@ async function waitFor(label, check, timeoutMs = 2000) {
 function setup({ multi = false, withConsult = true, ownerHasSession = true, assertSpaceActive = null } = {}) {
   const root = tempDir()
   const store = openHiveStore(path.join(root, 'spaces.json'))
-  const space = store.createSpace({ name: 'Ticket Exchange', homeRepoMode: multi })
+  const space = store.createSpace({ name: 'Ticket Exchange', multiRepoMode: multi })
   const mainPath = path.join(root, 'main')
   fs.mkdirSync(mainPath, { recursive: true })
   const coord = path.join(root, 'coord')
   if (multi) {
     fs.mkdirSync(coord)
-    store.enableHomeRepo({ spaceId: space.id, workspace: { id: 'ws-coord', title: 'coord', path: coord }, repoFacts: {
+    store.enableMultiRepo({ spaceId: space.id, workspace: { id: 'ws-coord', title: 'coord', path: coord }, repoFacts: {
       gitRoot: coord, repoName: 'coord', remote: { name: 'origin', url: `https://github.com/${OWNER}/coord.git`, host: 'github.com', owner: OWNER, repo: 'coord' },
       devBranch: { name: 'dev', source: 'local', ref: 'refs/heads/dev' }, account: { status: 'verified', login: 'alice', host: 'github.com' },
     } })

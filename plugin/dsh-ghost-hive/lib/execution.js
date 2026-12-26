@@ -915,7 +915,7 @@ export async function dispatchIssueExecution({
     // before any seat/session/prompt side effect. Unless the user explicitly
     // requested a new session, never push onto an original execution that is
     // still live, queued, waiting for input, open or holding unsettled deliveries.
-    if (space?.homeRepoMode) assertBusinessIssue(space, intake)
+    if (space?.multiRepoMode) assertBusinessIssue(space, intake)
     if (intake?.standalone) {
       await assertStandaloneScene({ space, intake, execution: priorRecord, workspaceRegistry, env })
       if (!explicitNew && priorRecord?.sessionId) {

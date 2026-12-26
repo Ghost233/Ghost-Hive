@@ -329,8 +329,8 @@ async function main() {
 
     mark('native: create the single-repo space (hive_create_space)')
     const tCreate = await turn('create-space', '创建空间 Delivery 单仓空间')
-    const space = tCreate.spaces.find(item => item.name && item.homeRepoMode === false)
-    check('H03', '原生工具创建单仓空间并持久化到插件台账', 'one single-repo space', { spaces: tCreate.spaces.map(item => ({ id: item.id, name: item.name, homeRepoMode: item.homeRepoMode })) }, tCreate.spaces.length === 1 && space !== undefined)
+    const space = tCreate.spaces.find(item => item.name && item.multiRepoMode === false)
+    check('H03', '原生工具创建单仓空间并持久化到插件台账', 'one single-repo space', { spaces: tCreate.spaces.map(item => ({ id: item.id, name: item.name, multiRepoMode: item.multiRepoMode })) }, tCreate.spaces.length === 1 && space !== undefined)
 
     mark('native: bind the existing workspace (hive_bind_workspace, live account probe via synthetic gh)')
     const tBind = await turn('bind', '绑定空间 ' + space.id + ' 开发分支 main')

@@ -72,7 +72,7 @@ async function seed(t, { lifecycle = 'active' } = {}) {
   fs.writeFileSync(path.join(repoDir, 'a.txt'), 'base\nwip\n')
 
   const hiveStore = openHiveStore(path.join(stateDir, 'spaces.json'))
-  const created = hiveStore.createSpace({ name: 'Alpha', homeRepoMode: false })
+  const created = hiveStore.createSpace({ name: 'Alpha', multiRepoMode: false })
   const workspace = { id: 'ws-alpha', path: '/repo/service-alpha', title: 'service-alpha', sessionIds: ['session-main-1', 'session-owner-1'] }
   const registry = { get: id => id === 'ws-alpha' ? { ...workspace, sessionIds: workspace.sessionIds } : undefined, list: () => [workspace] }
   hiveStore.bindWorkspace({

@@ -58,7 +58,7 @@ function boot(stateDir, registry) {
   return { tool: name => captured.find(item => item.name === name), captured }
 }
 
-test('public hive_enable_home_repo tool converts a bound non-empty single repo without a branch argument and preserves records', async (t) => {
+test('public hive_enable_multi_repo tool converts a bound non-empty single repo without a branch argument and preserves records', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-hive-convert-tool-'))
   const oldPath = process.env.PATH
   const savedGit = { GIT_CONFIG_GLOBAL: process.env.GIT_CONFIG_GLOBAL, GIT_CONFIG_NOSYSTEM: process.env.GIT_CONFIG_NOSYSTEM }
@@ -109,23 +109,23 @@ test('public hive_enable_home_repo tool converts a bound non-empty single repo w
   store.setOwnerSession({ spaceId, workspaceId: 'ws-service', sessionId: 'owner-session' })
   const before = store.getSpace(spaceId)
   const { tool, captured } = boot(stateDir, registry)
-  assert.ok(captured.some(item => item.name === 'hive_enable_home_repo'))
+  assert.ok(captured.some(item => item.name === 'hive_enable_multi_repo'))
   const exec = { agent: { id: 'manager-session' } }
-  const result = await tool('hive_enable_home_repo').execute({ spaceId }, exec)
-  assert.equal(result.space.homeRepoMode, true)
-  assert.equal(result.space.homeRepo.workspaceId, 'ws-service')
-  assert.equal(result.space.homeRepo.owner, null)
-  assert.equal(result.space.homeRepo.devBranch, null)
-  assert.equal(result.space.homeRepo.displayName, before.repo.displayName)
+  const result = await tool('hive_enable_multi_repo').execute({ spaceId }, exec)
+  assert.equal(result.space.multiRepoMode, true)
+  assert.equal(result.space.coordinationRepo.workspaceId, 'ws-service')
+  assert.equal(result.space.coordinationRepo.owner, null)
+  assert.equal(result.space.coordinationRepo.devBranch, null)
+  assert.equal(result.space.coordinationRepo.displayName, before.repo.displayName)
   assert.equal(result.space.managerSessionId, 'manager-session')
   assert.deepEqual(registry.list()[0].sessionIds, ['manager-session', 'owner-session'])
-  const rendered = tool('hive_enable_home_repo').output.render({ spaceId }, result)
+  const rendered = tool('hive_enable_multi_repo').output.render({ spaceId }, result)
   assert.match(rendered[0].text, /不设开发分支或负责人/)
   assert.match(rendered[0].text, /原任务和会话记录保留/)
 
   const reopened = openHiveStore(path.join(stateDir, 'spaces.json'))
-  assert.equal(reopened.getSpace(spaceId).homeRepo.owner, null)
-  assert.equal(reopened.getSpace(spaceId).homeRepo.devBranch, null)
+  assert.equal(reopened.getSpace(spaceId).coordinationRepo.owner, null)
+  assert.equal(reopened.getSpace(spaceId).coordinationRepo.devBranch, null)
   assert.equal(reopened.getSpace(spaceId).managerSessionId, 'manager-session')
-  assert.equal(reopened.getSpace(spaceId).homeRepo.remote.repo, 'service')
+  assert.equal(reopened.getSpace(spaceId).coordinationRepo.remote.repo, 'service')
 })

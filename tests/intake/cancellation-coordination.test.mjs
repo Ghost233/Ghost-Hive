@@ -31,7 +31,7 @@ function makeFixture({ yActiveExecution = false } = {}) {
   const alpha = repoBinding(A, 'ws-alpha', '/repo/service-alpha', { id: 'owner-alpha', role: 'repo-owner', displayName: 'Alpha 负责人', sessionId: 'alpha-sess' })
   const beta = repoBinding(B, 'ws-beta', '/repo/service-beta', { id: 'owner-beta-current', role: 'repo-owner', displayName: 'Beta 现任负责人', sessionId: 'beta-current-sess' })
   const gamma = repoBinding(C, 'ws-gamma', '/repo/service-gamma', { id: 'owner-gamma', role: 'repo-owner', displayName: 'Gamma 负责人', sessionId: 'gamma-sess' })
-  const space = { id: 'space-1', name: '跨仓取消协调空间', homeRepoMode: true, homeRepo: alpha, businessRepos: [beta, gamma] }
+  const space = { id: 'space-1', name: '跨仓取消协调空间', multiRepoMode: true, coordinationRepo: alpha, businessRepos: [beta, gamma] }
   const refOf = (slug, number) => parseIssueReference(slug + '#' + number)
   const refs = {
     root: refOf(A, 100), x: refOf(A, 99), y: refOf(B, 201), z: refOf(B, 202), t: refOf(B, 203),

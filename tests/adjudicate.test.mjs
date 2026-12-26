@@ -24,7 +24,7 @@ function makeSpace(worktreePath) {
   return {
     id: 'space-1',
     name: 'Alpha 单仓空间',
-    homeRepoMode: false,
+    multiRepoMode: false,
     repo: {
       workspaceId: 'ws-1',
       workspacePath: worktreePath,
@@ -868,12 +868,12 @@ test('automatic adjudication locates the reviewed issue repository for a single-
       let iterationStore = null
       let planBefore = null
       if (topology === 'multi-repo-business-independent') {
-        scene.space.homeRepoMode = true
-        scene.space.homeRepo = { ...target, workspaceId: 'ws-home', displayName: 'coordination', remote: { ...target.remote, repo: 'coordination' } }
+        scene.space.multiRepoMode = true
+        scene.space.coordinationRepo = { ...target, workspaceId: 'ws-home', displayName: 'coordination', remote: { ...target.remote, repo: 'coordination' } }
         scene.space.businessRepos = [target, { ...target, workspaceId: 'ws-other', displayName: 'sibling', remote: { ...target.remote, repo: 'sibling' } }]
       } else if (topology === 'iteration-child') {
-        scene.space.homeRepoMode = true
-        scene.space.homeRepo = { ...target, workspaceId: 'ws-home', displayName: 'coordination', remote: { ...target.remote, repo: 'coordination' } }
+        scene.space.multiRepoMode = true
+        scene.space.coordinationRepo = { ...target, workspaceId: 'ws-home', displayName: 'coordination', remote: { ...target.remote, repo: 'coordination' } }
         scene.space.businessRepos = [target]
         iterationStore = openIterationStore(path.join(scene.root, 'state', 'iterations.json'))
         const identity = fs.realpathSync(scene.repo)

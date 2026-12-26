@@ -203,7 +203,7 @@ test('readGitHubIssue keeps completion reason and merged pull request evidence n
 
 function boundSpace(repoPath) {
   return {
-    id: 'space-1', name: 'Alpha 单仓空间', homeRepoMode: false,
+    id: 'space-1', name: 'Alpha 单仓空间', multiRepoMode: false,
     repo: {
       workspaceId: 'ws-1', workspacePath: repoPath, repoName: 'service-alpha',
       remote: { name: 'origin', url: BASE + '.git', host: 'github.com', owner: 'acme-org', repo: 'service-alpha' },

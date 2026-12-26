@@ -154,8 +154,8 @@ function readJsonLines(file) {
 
 function seedSpaces(stateDir) {
   const store = openHiveStore(path.join(stateDir, 'spaces.json'))
-  const alpha = store.createSpace({ name: 'T60c Alpha 空间', homeRepoMode: false })
-  const beta = store.createSpace({ name: 'T60c Beta 空间', homeRepoMode: false })
+  const alpha = store.createSpace({ name: 'T60c Alpha 空间', multiRepoMode: false })
+  const beta = store.createSpace({ name: 'T60c Beta 空间', multiRepoMode: false })
   return { alpha, beta, alphaKey: 'github.com/acme-org/service-alpha', betaKey: 'github.com/acme-org/service-beta' }
 }
 

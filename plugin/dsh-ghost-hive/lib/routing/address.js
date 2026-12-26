@@ -76,7 +76,7 @@ export function recordMatchesTicket(record, ref) {
 
 export function coordinationWorkspaceIdOf(space) {
   if (!space) return null
-  return space.homeRepoMode ? (space.homeRepo?.workspaceId ?? null) : (space.repo?.workspaceId ?? null)
+  return space.multiRepoMode ? (space.coordinationRepo?.workspaceId ?? null) : (space.repo?.workspaceId ?? null)
 }
 
 function executionsOf(executionStore, space) {
@@ -364,8 +364,8 @@ export function resolveRoleTarget({
       return { ok: false, code: 'target-repo-ambiguous', lifecycle, reason: `repository ${requestedRepoKey} matches multiple bindings in space ${space.id}; never guessed`, retryable: false }
     }
     const targetRepo = repoMatches[0]
-    if (space.homeRepoMode === true && nonEmpty(space.homeRepo?.workspaceId) && targetRepo.workspaceId === space.homeRepo.workspaceId) {
-      return { ok: false, code: 'owner-coordination-repo', lifecycle, reason: `repository ${requestedRepoKey} is the coordination homeRepo in Home Repo space ${space.id}; it has no business repository owner, use manager addressing or select a business repository`, retryable: false }
+    if (space.multiRepoMode === true && nonEmpty(space.coordinationRepo?.workspaceId) && targetRepo.workspaceId === space.coordinationRepo.workspaceId) {
+      return { ok: false, code: 'owner-coordination-repo', lifecycle, reason: `repository ${requestedRepoKey} is the coordination coordinationRepo in multi-repo space ${space.id}; it has no business repository owner, use manager addressing or select a business repository`, retryable: false }
     }
     resolvedRepoKey = repositoryKey(targetRepo)
     expectedWorkspaceId = nonEmpty(targetRepo.workspaceId) ? targetRepo.workspaceId : null

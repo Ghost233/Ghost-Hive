@@ -330,7 +330,7 @@ function makeResumeServiceHarness(t, { evidenceError = null, sessionStateError =
   const space = {
     id: 'space-a',
     name: '工作',
-    homeRepoMode: false,
+    multiRepoMode: false,
     repo: {
       workspaceId: 'ws-main',
       workspaceTitle: 'checkout',

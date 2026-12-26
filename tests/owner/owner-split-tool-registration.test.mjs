@@ -61,7 +61,7 @@ async function seedScenario(t, { lifecycle = 'active', registrySessionIds = ['se
   const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hive-owner-tool-reg-'))
   t.after(() => fs.rmSync(stateDir, { recursive: true, force: true }))
   const hiveStore = openHiveStore(path.join(stateDir, 'spaces.json'))
-  const created = hiveStore.createSpace({ name: 'Alpha', homeRepoMode: false })
+  const created = hiveStore.createSpace({ name: 'Alpha', multiRepoMode: false })
   const workspace = { id: 'ws-alpha', path: '/repo/service-alpha', title: 'service-alpha', sessionIds: ['session-main-1', 'session-owner-1'] }
   const registry = { get: id => id === 'ws-alpha' ? { ...workspace, sessionIds: registrySessionIds } : undefined, list: () => [workspace] }
   hiveStore.bindWorkspace({

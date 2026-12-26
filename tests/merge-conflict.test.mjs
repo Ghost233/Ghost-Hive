@@ -25,8 +25,8 @@ function makeSpace({ withOwner = true } = {}) {
   return {
     id: 'space-1',
     name: '测试空间',
-    homeRepoMode: true,
-    homeRepo: {
+    multiRepoMode: true,
+    coordinationRepo: {
       workspaceId: 'ws-main', workspacePath: '/tmp/ws-main', repoName: 'service', displayName: 'service',
       remote: { name: 'origin', url: 'https://github.com/acme/service.git', host: 'github.com', owner: 'acme', repo: 'service' },
       owner: withOwner ? { id: 'owner-1', displayName: 'service 负责人', sessionId: 'session-owner-1' } : { id: 'owner-1', displayName: 'service 负责人', sessionId: null },

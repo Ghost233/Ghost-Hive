@@ -124,7 +124,7 @@ function makeHarness(t, { realPlan = false, batchOnly = false, settings = false,
     }
   }
   const space = {
-    id: 'space-a', name: '工作', homeRepoMode: false,
+    id: 'space-a', name: '工作', multiRepoMode: false,
     repo: {
       workspaceId: 'ws-main', workspaceTitle: 'checkout', workspacePath: checkout,
       repoName: 'service-alpha', displayName: 'service-alpha',

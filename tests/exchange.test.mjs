@@ -24,13 +24,13 @@ async function waitFor(label, check, timeoutMs = 2000) {
 function setup(multi = false) {
   const root = tempDir()
   const store = openHiveStore(path.join(root, 'spaces.json'))
-  const space = store.createSpace({ name: 'Exchange Space', homeRepoMode: multi })
+  const space = store.createSpace({ name: 'Exchange Space', multiRepoMode: multi })
   const mainPath = path.join(root, 'main')
   fs.mkdirSync(mainPath, { recursive: true })
   const coord = path.join(root, 'coord')
   if (multi) {
     fs.mkdirSync(coord)
-    store.enableHomeRepo({ spaceId: space.id, workspace: { id: 'ws-coord', title: 'coord', path: coord }, repoFacts: {
+    store.enableMultiRepo({ spaceId: space.id, workspace: { id: 'ws-coord', title: 'coord', path: coord }, repoFacts: {
       gitRoot: coord, repoName: 'coord', remote: { name: 'origin', url: `https://github.com/${OWNER}/coord.git`, host: 'github.com', owner: OWNER, repo: 'coord' },
       devBranch: { name: 'dev', source: 'local', ref: 'refs/heads/dev' }, account: { status: 'verified', login: 'alice', host: 'github.com' },
     } })
@@ -494,7 +494,7 @@ test('converted coordination repo reports a null owner in exchange status and re
   const f = setup()
   try {
     const before = f.store.getSpace(f.spaceId).repo
-    f.store.enableHomeRepo({
+    f.store.enableMultiRepo({
       spaceId: f.spaceId,
       workspace: { id: before.workspaceId, title: before.workspaceTitle, path: before.workspacePath },
       repoFacts: { gitRoot: before.workspacePath, repoName: before.repoName, remote: before.remote, account: before.account, empty: false, devBranch: before.devBranch },

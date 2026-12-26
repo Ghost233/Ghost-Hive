@@ -147,7 +147,7 @@ export function createManagerHandover(options) {
   }
   /** Validate target session BEFORE any ledger write. Only a valid native root session in this space's coordination/main workspace qualifies. */
   async function validateTargetSession(space, targetSessionId) {
-    const primary = space.homeRepoMode ? space.homeRepo : space.repo
+    const primary = space.multiRepoMode ? space.coordinationRepo : space.repo
     if (!primary) throw new ManagerHandoverError('SPACE_NOT_BOUND', `空间「${space.name}」尚未绑定协调工作区，无法交接。`)
     if (!workspaceRegistry || typeof workspaceRegistry.list !== 'function') throw new ManagerHandoverError('TARGET_VERIFY_UNAVAILABLE', '缺少原生工作区登记入口，无法核实接任会话资格。')
     if (typeof listSessions !== 'function') throw new ManagerHandoverError('TARGET_VERIFY_UNAVAILABLE', '缺少原生会话列表入口，无法核实接任会话资格。')

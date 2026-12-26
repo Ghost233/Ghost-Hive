@@ -215,7 +215,7 @@ test('#205 raw-entry extraction: only original acceptance/exclusions are carried
 
 test('#205 large same-repo handoff stays within the owner prompt bound while retaining URLs and per-ticket entries', async () => {
   const repo = { workspaceId: 'ws-pay', workspacePath: '/repo/pay', repoName: 'payments', displayName: 'payments', remote: { name: 'origin', url: 'https://github.com/acme-org/payments.git', host: 'github.com', owner: 'acme-org', repo: 'payments' }, owner: { id: 'owner-pay', role: 'repo-owner', displayName: '支付负责人', sessionId: null } }
-  const space = { id: 'space-205', name: '容量边界', homeRepoMode: true, homeRepo: { workspaceId: 'ws-coord', workspacePath: '/repo/coord', repoName: 'coord', displayName: 'coord' }, businessRepos: [repo] }
+  const space = { id: 'space-205', name: '容量边界', multiRepoMode: true, coordinationRepo: { workspaceId: 'ws-coord', workspacePath: '/repo/coord', repoName: 'coord', displayName: 'coord' }, businessRepos: [repo] }
   const entries = []
   for (let index = 0; index < 50; index += 1) {
     const number = 700 + index
@@ -239,7 +239,7 @@ test('#205 large same-repo handoff stays within the owner prompt bound while ret
 
 test('#205 confirmation gate remains: unconfirmed business change stays blocked without start authorization', () => {
   const repo = { workspaceId: 'ws-pay', workspacePath: '/repo/pay', repoName: 'payments', displayName: 'payments', remote: { name: 'origin', url: 'https://github.com/acme-org/payments.git', host: 'github.com', owner: 'acme-org', repo: 'payments' }, owner: { id: 'owner-pay', role: 'repo-owner', displayName: '支付负责人', sessionId: null } }
-  const space = { id: 'space-205b', name: '门禁', homeRepoMode: true, homeRepo: { workspaceId: 'ws-coord', workspacePath: '/repo/coord', repoName: 'coord', displayName: 'coord' }, businessRepos: [repo] }
+  const space = { id: 'space-205b', name: '门禁', multiRepoMode: true, coordinationRepo: { workspaceId: 'ws-coord', workspacePath: '/repo/coord', repoName: 'coord', displayName: 'coord' }, businessRepos: [repo] }
   const changed = issue(801, '业务变更单', ['## 验收标准', '- [ ] 新规则生效', '业务变更：改变退款到账时间'].join('\n'), { labels: ['business-change'] })
   const entries = [{ ref: parseIssueReference(PAY + '#801'), repo, issue: changed }]
   const plan = analyzeIteration({ space, entries, userReferenceKeys: [PAY_KEY + '#801'], currentSessionId: 'session-manager', startRequested: true })

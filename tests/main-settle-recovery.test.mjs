@@ -162,9 +162,9 @@ async function makeScene({ label, extraRepoNames = [], targetBranch = 't77-targe
     keys[name] = repoKey
   }
   const hiveStore = openHiveStore(path.join(rootDir, 'state', 'spaces.json'))
-  const created = hiveStore.createSpace({ name: 'T77 ' + label, homeRepoMode: true })
+  const created = hiveStore.createSpace({ name: 'T77 ' + label, multiRepoMode: true })
   const factsFor = (b) => ({ repoName: b.repo, gitRoot: b.checkout, remote: { name: 'origin', url: b.checkoutRemoteUrl ?? gitByRepo[b.repoKey].url, host: b.host, owner: b.owner, repo: b.repo }, account: { status: 'verified', login: b.login, host: b.host }, devBranch: { name: targetBranch, source: 'local', ref: 'refs/heads/' + targetBranch, remote: null } })
-  hiveStore.enableHomeRepo({ spaceId: created.id, workspace: { id: 'ws-a-' + seqCounter, path: gitByRepo[aRepoKey].checkout, title: 'A checkout' }, repoFacts: factsFor(bindings[0]) })
+  hiveStore.enableMultiRepo({ spaceId: created.id, workspace: { id: 'ws-a-' + seqCounter, path: gitByRepo[aRepoKey].checkout, title: 'A checkout' }, repoFacts: factsFor(bindings[0]) })
   for (const b of bindings.slice(1)) hiveStore.bindWorkspace({ spaceId: created.id, workspace: { id: 'ws-' + b.repo, path: b.checkout, title: b.repo }, repoFacts: factsFor(b) })
   const space = hiveStore.getSpace(created.id)
   spaceId = space.id

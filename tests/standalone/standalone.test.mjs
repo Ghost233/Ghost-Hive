@@ -36,8 +36,8 @@ function fixture(t, { ownerSession = true } = {}) {
   const bizDir = path.join(root, 'business')
   fs.mkdirSync(coordDir); fs.mkdirSync(bizDir)
   const store = openHiveStore(path.join(root, 'spaces.json'))
-  const created = store.createSpace({ name: 'Multi', homeRepoMode: true })
-  store.enableHomeRepo({ spaceId: created.id, workspace: { id: 'ws-coord', title: 'coord', path: coordDir }, repoFacts: facts(coordDir, 'coord') })
+  const created = store.createSpace({ name: 'Multi', multiRepoMode: true })
+  store.enableMultiRepo({ spaceId: created.id, workspace: { id: 'ws-coord', title: 'coord', path: coordDir }, repoFacts: facts(coordDir, 'coord') })
   store.bindWorkspace({ spaceId: created.id, workspace: { id: 'ws-biz', title: 'business', path: bizDir }, repoFacts: facts(bizDir, 'business') })
   if (ownerSession) store.setOwnerSession({ spaceId: created.id, workspaceId: 'ws-biz', sessionId: 'session-owner' })
   const space = store.getSpace(created.id)
@@ -87,7 +87,7 @@ function startReview(f, intake, { executor = 'session-executor', reviewer = 'ses
   })
 }
 
-test('classification is limited to Home Repo business repos and preserves both initiators', () => {
+test('classification is limited to multi-repo business repos and preserves both initiators', () => {
   const f = fixture({ after() {} })
   try {
     const biz = f.space.businessRepos[0]
@@ -100,11 +100,11 @@ test('classification is limited to Home Repo business repos and preserves both i
     const ordinaryView = classifyStandaloneTakeover({ space: f.space, repo: biz, sessionId: 'session-origin', hasPlan: false })
     assert.equal(ordinaryView.initiatedBy.kind, 'ordinary-main')
     assert.equal(ordinaryView.initiatedBy.ownerId, undefined)
-    assert.equal(classifyStandaloneTakeover({ space: f.space, repo: f.space.homeRepo, sessionId: 'session-coordinator', hasPlan: false }), null)
+    assert.equal(classifyStandaloneTakeover({ space: f.space, repo: f.space.coordinationRepo, sessionId: 'session-coordinator', hasPlan: false }), null)
     assert.equal(classifyStandaloneTakeover({ space: f.space, repo: biz, sessionId: 'session-owner', hasPlan: true }), null)
     assert.equal(classifyStandaloneTakeover({ space: f.space, repo: biz, sessionId: 'session-origin', hasParent: true }), null)
     assert.equal(classifyStandaloneTakeover({ space: f.space, repo: biz, sessionId: 'session-origin', existing: { parentKey: 'github.com/acme-org/coord#1' } }), null)
-    assert.equal(classifyStandaloneTakeover({ space: { homeRepoMode: false, repo: biz }, repo: biz, sessionId: 'session-owner' }), null)
+    assert.equal(classifyStandaloneTakeover({ space: { multiRepoMode: false, repo: biz }, repo: biz, sessionId: 'session-owner' }), null)
   } finally { fs.rmSync(f.root, { recursive: true, force: true }) }
 })
 
@@ -183,7 +183,7 @@ test('provisioning uses the permanent read-only business owner session and has n
   assert.equal(ensured.ownerSessionId, 'session-owner-created')
   assert.equal(ensured.formalSlotUsed, false)
   assert.equal(f.store.getSpace(f.space.id).businessRepos[0].owner.sessionId, 'session-owner-created')
-  assert.equal(f.store.getSpace(f.space.id).homeRepo.owner.sessionId, null)
+  assert.equal(f.store.getSpace(f.space.id).coordinationRepo.owner.sessionId, null)
   assert.deepEqual(calls.filter(c => c.type === 'preset').map(c => c.preset), ['read-only'])
   const injected = calls.find(c => c.type === 'inject')?.message
   const charter = typeof injected === 'string' ? injected : (injected?.content ?? []).map(part => part?.text ?? '').join('')

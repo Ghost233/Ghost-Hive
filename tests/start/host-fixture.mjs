@@ -158,7 +158,7 @@ export function createStartHost(t, { mode = 'manual', model = null, now = () => 
   const stateDir = path.join(root, 'state')
   fs.mkdirSync(stateDir, { recursive: true })
   const space = {
-    id: 'space-1', name: '隔离开工空间', homeRepoMode: false,
+    id: 'space-1', name: '隔离开工空间', multiRepoMode: false,
     repo: {
       workspaceId: 'ws-1', workspaceTitle: 'fixture', workspacePath: repoPath,
       remote: { name: 'origin', url: 'https://github.com/acme/repo.git', host: 'github.com', owner: 'acme', repo: 'repo' },

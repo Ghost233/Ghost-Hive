@@ -211,7 +211,7 @@ test('missing file, symlink escape, directory, oversized file, hidden metadata, 
 
 function boundSpace(repoPath) {
   return {
-    id: 'space-1', name: 'Alpha 单仓空间', homeRepoMode: false,
+    id: 'space-1', name: 'Alpha 单仓空间', multiRepoMode: false,
     repo: {
       workspaceId: 'ws-1', workspacePath: repoPath, repoName: 'service-alpha',
       remote: { name: 'origin', url: 'https://github.com/acme-org/service-alpha.git', host: 'github.com', owner: 'acme-org', repo: 'service-alpha' },

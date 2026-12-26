@@ -76,7 +76,7 @@ fs.mkdirSync(otherRepo)
 const space = {
   id: 'space-research-1',
   name: 'Research 隔离空间',
-  homeRepoMode: false,
+  multiRepoMode: false,
   repo: {
     workspaceId: 'ws-research-1',
     workspacePath,

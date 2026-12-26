@@ -22,14 +22,14 @@ function multiSetup() {
     devBranch: { name: 'origin/dev' }, owner: { id: 'owner-beta', role: 'repo-owner', displayName: 'beta 负责人', sessionId: null },
   }
   const space = {
-    id: 'space-1', name: '跨仓空间', homeRepoMode: true, lifecycle: { state: 'active' },
-    homeRepo: root.space.repo, businessRepos: [beta],
+    id: 'space-1', name: '跨仓空间', multiRepoMode: true, lifecycle: { state: 'active' },
+    coordinationRepo: root.space.repo, businessRepos: [beta],
   }
   return { ...root, space, beta, listSpaces: () => [space] }
 }
 
 function managerRegistry(f, sessionIds = ['manager-sess']) {
-  const repos = f.space.homeRepoMode ? [f.space.homeRepo, ...(f.space.businessRepos ?? [])] : [f.space.repo]
+  const repos = f.space.multiRepoMode ? [f.space.coordinationRepo, ...(f.space.businessRepos ?? [])] : [f.space.repo]
   const rows = repos.map(repo => ({ id: repo.workspaceId, path: repo.workspacePath, title: 'workspace', sessionIds: [...sessionIds] }))
   return { get: id => rows.find(row => row.id === id), list: () => rows }
 }

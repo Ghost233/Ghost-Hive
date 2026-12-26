@@ -69,7 +69,7 @@ function makeSpace(checkout, { id = 'space-1', owner = 'acme-org', repo = 'servi
   return {
     id,
     name: 'Alpha 单仓空间',
-    homeRepoMode: false,
+    multiRepoMode: false,
     repo: {
       workspaceId: `ws-${id}`,
       workspaceTitle: 'checkout',
@@ -463,8 +463,8 @@ test('iteration branch creation and synchronization refuse a converted coordinat
   const refsBefore = (await git(fixture.checkout, ['show-ref'])).stdout
   const converted = {
     ...single,
-    homeRepoMode: true,
-    homeRepo: { ...single.repo, owner: null, devBranch: null },
+    multiRepoMode: true,
+    coordinationRepo: { ...single.repo, owner: null, devBranch: null },
     repo: null,
     businessRepos: [],
   }

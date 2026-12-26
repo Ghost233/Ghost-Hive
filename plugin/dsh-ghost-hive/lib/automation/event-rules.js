@@ -396,9 +396,9 @@ export function createEventNotificationService({ ctx, stateDir, pollStore = null
     const matches = allSpaceRepos(space).filter(repo => repositoryKey(repo) === normalized)
     if (matches.length === 0) throw new Error('指定仓库不属于所选空间绑定的仓库：' + normalized)
     if (matches.length > 1) throw new Error('指定仓库在所选空间内匹配到多个绑定，不能猜测：' + normalized)
-    const homeWorkspaceId = typeof space.homeRepo?.workspaceId === 'string' && space.homeRepo.workspaceId !== '' ? space.homeRepo.workspaceId : null
-    if (space.homeRepoMode === true && homeWorkspaceId !== null && matches[0].workspaceId === homeWorkspaceId) {
-      throw new Error('Home Repo 模式下协调仓没有业务仓负责人，不能作为 owner 目标；请改用主管（manager）寻址或选择业务仓：' + normalized)
+    const homeWorkspaceId = typeof space.coordinationRepo?.workspaceId === 'string' && space.coordinationRepo.workspaceId !== '' ? space.coordinationRepo.workspaceId : null
+    if (space.multiRepoMode === true && homeWorkspaceId !== null && matches[0].workspaceId === homeWorkspaceId) {
+      throw new Error('多仓协作模式下协调仓没有业务仓负责人，不能作为 owner 目标；请改用主管（manager）寻址或选择业务仓：' + normalized)
     }
     return normalized
   }

@@ -39,23 +39,23 @@ test('empty coordination repo binds with verified identity and no owner or devel
   fs.mkdirSync(root, { recursive: true })
   const file = path.join(root, 'spaces.json')
   const store = openHiveStore(file)
-  const space = store.createSpace({ name: 'Empty Coord', homeRepoMode: true })
-  const enabled = store.enableHomeRepo({ spaceId: space.id, workspace: workspace(root, 'ws-coord', 'coord'), repoFacts: verifiedEmptyFacts(root) })
-  assert.equal(enabled.homeRepoMode, true)
+  const space = store.createSpace({ name: 'Empty Coord', multiRepoMode: true })
+  const enabled = store.enableMultiRepo({ spaceId: space.id, workspace: workspace(root, 'ws-coord', 'coord'), repoFacts: verifiedEmptyFacts(root) })
+  assert.equal(enabled.multiRepoMode, true)
   assert.equal(enabled.repo, null)
-  assert.equal(enabled.homeRepo.owner, null)
-  assert.equal(enabled.homeRepo.devBranch, null)
-  assert.equal(enabled.homeRepo.account.status, 'verified')
-  assert.equal(enabled.homeRepo.remote.repo, 'coordination')
+  assert.equal(enabled.coordinationRepo.owner, null)
+  assert.equal(enabled.coordinationRepo.devBranch, null)
+  assert.equal(enabled.coordinationRepo.account.status, 'verified')
+  assert.equal(enabled.coordinationRepo.remote.repo, 'coordination')
   assert.deepEqual(enabled.businessRepos, [])
-  assert.equal(Object.hasOwn(enabled.homeRepo, 'owner'), true)
-  assert.equal(Object.hasOwn(enabled.homeRepo, 'devBranch'), true)
+  assert.equal(Object.hasOwn(enabled.coordinationRepo, 'owner'), true)
+  assert.equal(Object.hasOwn(enabled.coordinationRepo, 'devBranch'), true)
 
   const reopened = openHiveStore(file)
   const persisted = reopened.getSpace(space.id)
-  assert.equal(persisted.homeRepo.owner, null)
-  assert.equal(persisted.homeRepo.devBranch, null)
-  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).spaces[0].homeRepo.owner, null)
+  assert.equal(persisted.coordinationRepo.owner, null)
+  assert.equal(persisted.coordinationRepo.devBranch, null)
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).spaces[0].coordinationRepo.owner, null)
 
   const main = resolveIssueOwner(persisted, { issueNumber: 128, kind: 'main' })
   assert.equal(main.repoKey, 'github.com/acme-org/coordination')
@@ -68,12 +68,12 @@ test('empty coordination repo binds with verified identity and no owner or devel
   assert.notEqual(bound.businessRepos[0].owner, null)
   assert.equal(bound.businessRepos[0].owner.sessionId, null)
   assert.equal(bound.businessRepos[0].devBranch.name, 'dev')
-  assert.equal(bound.homeRepo.owner, null)
+  assert.equal(bound.coordinationRepo.owner, null)
 
   const renamed = reopened.updateRepository({ spaceId: space.id, workspaceId: 'ws-coord', displayName: '协调仓显示名' })
   assert.equal(renamed.repository.displayName, '协调仓显示名')
-  assert.equal(renamed.space.homeRepo.owner, null)
-  assert.equal(renamed.space.homeRepo.devBranch, null)
+  assert.equal(renamed.space.coordinationRepo.owner, null)
+  assert.equal(renamed.space.coordinationRepo.devBranch, null)
   assert.throws(
     () => reopened.updateRepository({ spaceId: space.id, workspaceId: 'ws-coord', devBranch: { name: 'dev', source: 'local', ref: 'refs/heads/dev', remote: null } }),
     error => error instanceof HiveStoreError && error.code === 'INVALID_DEV_BRANCH',
@@ -86,7 +86,7 @@ test('empty coordination repo binds with verified identity and no owner or devel
     () => reopened.updateOwnerSettings({ spaceId: space.id, displayName: '不能设置' }),
     error => error instanceof HiveStoreError,
   )
-  assert.equal(openHiveStore(file).getSpace(space.id).homeRepo.owner, null)
+  assert.equal(openHiveStore(file).getSpace(space.id).coordinationRepo.owner, null)
 })
 
 test('coordination repo with unverified, unknown, or missing remote identity is never bound', (t) => {
@@ -103,15 +103,15 @@ test('coordination repo with unverified, unknown, or missing remote identity is 
   for (const [label, mutate] of cases) {
     const file = path.join(root, `${label.replace(/[^a-z]+/gi, '-')}.json`)
     const store = openHiveStore(file)
-    const space = store.createSpace({ name: label, homeRepoMode: true })
+    const space = store.createSpace({ name: label, multiRepoMode: true })
     const before = fs.readFileSync(file, 'utf8')
     assert.throws(
-      () => store.enableHomeRepo({ spaceId: space.id, workspace: workspace(root, 'ws-coord', 'coord'), repoFacts: mutate(verifiedEmptyFacts(root)) }),
+      () => store.enableMultiRepo({ spaceId: space.id, workspace: workspace(root, 'ws-coord', 'coord'), repoFacts: mutate(verifiedEmptyFacts(root)) }),
       error => error instanceof HiveStoreError && error.code === 'COORDINATION_IDENTITY_UNVERIFIED',
       label,
     )
     assert.equal(fs.readFileSync(file, 'utf8'), before, label + ' must not mutate the store')
-    assert.equal(openHiveStore(file).getSpace(space.id).homeRepo, null, label)
+    assert.equal(openHiveStore(file).getSpace(space.id).coordinationRepo, null, label)
   }
 })
 
@@ -127,8 +127,8 @@ test('business and single repos still require an existing development branch and
   )
   assert.equal(store.getSpace(single.id).repo, null)
 
-  const multi = store.createSpace({ name: 'Multi', homeRepoMode: true })
-  store.enableHomeRepo({ spaceId: multi.id, workspace: workspace(root, 'ws-coord', 'coord'), repoFacts: verifiedEmptyFacts(root) })
+  const multi = store.createSpace({ name: 'Multi', multiRepoMode: true })
+  store.enableMultiRepo({ spaceId: multi.id, workspace: workspace(root, 'ws-coord', 'coord'), repoFacts: verifiedEmptyFacts(root) })
   assert.throws(
     () => store.bindWorkspace({ spaceId: multi.id, workspace: workspace(root, 'ws-empty-biz', 'biz'), repoFacts: emptyBusiness }),
     error => error instanceof HiveStoreError && error.code === 'INVALID_DEV_BRANCH',

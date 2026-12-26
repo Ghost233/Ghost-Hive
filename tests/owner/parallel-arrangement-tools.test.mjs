@@ -26,7 +26,7 @@ async function fixture(t) {
   const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hive-arrange-tools-'))
   t.after(() => fs.rmSync(stateDir, { recursive: true, force: true }))
   const hiveStore = openHiveStore(path.join(stateDir, 'spaces.json'))
-  const created = hiveStore.createSpace({ name: 'Alpha', homeRepoMode: false })
+  const created = hiveStore.createSpace({ name: 'Alpha', multiRepoMode: false })
   const workspace = { id: 'ws-alpha', path: '/repo/service-alpha', title: 'service-alpha', sessionIds: ['session-manager-1', 'session-owner-1', 'session-exec-51', 'session-exec-52', 'session-exec-53', 'session-exec-54', 'session-exec-55', 'session-stranger'] }
   const registry = { get: id => id === 'ws-alpha' ? { ...workspace, sessionIds: workspace.sessionIds } : undefined, list: () => [workspace] }
   hiveStore.bindWorkspace({ spaceId: created.id, workspace, repoFacts: { remote: { name: 'origin', url: 'https://github.com/acme-org/service-alpha.git', host: 'github.com', owner: 'acme-org', repo: 'service-alpha' }, account: { status: 'verified', login: 'alice', host: 'github.com' }, devBranch: { name: 'origin/dev', source: 'remote', ref: 'refs/remotes/origin/dev', remote: 'origin' }, repoName: 'service-alpha', gitRoot: '/repo' } })

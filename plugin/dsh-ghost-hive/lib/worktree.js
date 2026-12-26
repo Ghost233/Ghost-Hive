@@ -517,7 +517,7 @@ export function assertBusinessIssue(space, intake, repo = null) {
 
 /** A coordination repo owns the main issue but never a business worktree or iteration branch. */
 function assertBusinessDevelopmentRepo(space, repo) {
-  if (space?.homeRepoMode && (repo === space.homeRepo || repo.workspaceId === space.homeRepo?.workspaceId || repo.owner === null)) {
+  if (space?.multiRepoMode && (repo === space.coordinationRepo || repo.workspaceId === space.coordinationRepo?.workspaceId || repo.owner === null)) {
     throw new WorktreePreparationError('COORDINATION_REPO_NOT_BUSINESS', `协调仓 ${repo.displayName ?? repo.repoName ?? repo.workspaceId} 不承担业务开发，不能准备工作树或迭代分支；未写入 Git 或工作树。`)
   }
 }

@@ -11,7 +11,7 @@ import { executeTakeover } from '../../plugin/dsh-ghost-hive/lib/intake.js'
 const REPO = 'github.com/acme-org/service-alpha'
 const refOf = n => parseIssueReference(`acme-org/service-alpha#${n}`)
 function spaceOf() {
-  return { id: 'space-1', name: 'Alpha', homeRepoMode: false, repo: {
+  return { id: 'space-1', name: 'Alpha', multiRepoMode: false, repo: {
     workspaceId: 'ws-1', workspacePath: '/repo/service-alpha', repoName: 'service-alpha',
     remote: { name: 'origin', url: `https://${REPO}.git`, host: 'github.com', owner: 'acme-org', repo: 'service-alpha' },
     account: { status: 'verified', login: 'alice', host: 'github.com' }, devBranch: { name: 'origin/dev', source: 'remote', ref: 'refs/remotes/origin/dev', remote: 'origin' },

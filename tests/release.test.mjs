@@ -42,7 +42,7 @@ function makeSpace(worktreePath, overrides = {}) {
   return {
     id: 'space-1',
     name: 'Alpha 单仓空间',
-    homeRepoMode: false,
+    multiRepoMode: false,
     repo: {
       workspaceId: 'ws-1',
       workspacePath: worktreePath,
@@ -433,7 +433,7 @@ test('R-PR5 门禁拒绝与有效历史放行', async t => {
   fs.writeFileSync(path.join(scene.worktree, 'dirty.txt'), 'not committed\n')
   await assert.rejects(scene.request(), error => error.code === 'WORKTREE_DIRTY')
   fs.rmSync(path.join(scene.worktree, 'dirty.txt'))
-  await assert.rejects(scene.request({ space: makeSpace(scene.repo, { homeRepoMode: true }) }), error => error.code === 'SPACE_NOT_SINGLE_REPO')
+  await assert.rejects(scene.request({ space: makeSpace(scene.repo, { multiRepoMode: true }) }), error => error.code === 'SPACE_NOT_SINGLE_REPO')
   await assert.rejects(requestFinalPr({ space: scene.space, intake: scene.intake, intakeStore: scene.intakeStore, executionStore: scene.executionStore, reviewStore: scene.reviewStore, releaseStore: scene.releaseStore, deliveryAdapter: null, targetBranch: TARGET, exec: scene.sceneExec }), error => error.code === 'ADAPTER_REQUIRED')
   await assert.rejects(scene.request({ targetBranch: 'dev' }), error => error.code === 'TARGET_BRANCH_AMBIGUOUS')
   await assert.rejects(scene.request({ targetBranch: '' }), error => error.code === 'TARGET_BRANCH_AMBIGUOUS')

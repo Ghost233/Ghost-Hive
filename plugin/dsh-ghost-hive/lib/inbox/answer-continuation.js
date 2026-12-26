@@ -206,7 +206,7 @@ export function createAnswerContinuation({
         return { ok: true, intake, execution: null, sessionId: managerId, executionRole: false, requiresCapacity: false, targetKind: 'manager' }
       }
       // Business-repo consultations belong to the current owner bound to the
-      // target repository in THIS space, both single-repo and Home Repo.
+      // target repository in THIS space, both single-repo and multi-repo.
       const ownerId = currentRepoOwnerOf(request, space)
       if (request.sessionId && ownerId && request.sessionId === ownerId) {
         return { ok: true, intake, execution: null, sessionId: ownerId, executionRole: false, requiresCapacity: false, targetKind: 'repo-owner' }

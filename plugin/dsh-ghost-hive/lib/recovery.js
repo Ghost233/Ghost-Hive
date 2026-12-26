@@ -574,7 +574,7 @@ async function recoverIssueLocked({
   if (verifyCaller) await verifyCaller(initial)
 
   // #138: a standalone issue is verified against its OWN business-repo workspace,
-  // bound remote and worktree before any recovery step. The coordination homeRepo
+  // bound remote and worktree before any recovery step. The coordination coordinationRepo
   // or manager identity can never stand in for it. A failed scene blocks redispatch/
   // reopen before any ledger/native mutation; inspect degrades read-only to
   // needs-verification without sync, cancel or release.

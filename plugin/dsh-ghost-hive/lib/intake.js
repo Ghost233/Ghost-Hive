@@ -326,7 +326,7 @@ function repoForKey(space, key) {
 }
 
 function mainSessionClaim(space, repo) {
-  const coordinationRepo = space.homeRepoMode ? space.homeRepo : space.repo
+  const coordinationRepo = space.multiRepoMode ? space.coordinationRepo : space.repo
   return Boolean(coordinationRepo) && coordinationRepo.workspaceId === repo.workspaceId
 }
 
@@ -2063,7 +2063,7 @@ export async function executeTakeover({
   const directStandalone = Boolean(standalone) && !structuralPlan
   if (!hasPlan || directStandalone) {
     const readiness = applyDependencyReadiness(evaluateStartConditions(rootRepo, issue), rootDependency)
-    // Home Repo business-repo handoffs are standalone: no coordination main or
+    // multi-repo business-repo handoffs are standalone: no coordination main or
     // planned ownership is created. Existing non-standalone ownership is kept as-is,
     // and a dependency-only independent issue stays on this direct path.
     const result = intakeStore.takeOver({
@@ -2236,7 +2236,7 @@ export async function executeProgressQuery({
   if (existing.standalone) {
     // #138: a standalone issue is queryable only from its own business-repo
     // owner / recorded originator workspace or its current execution worktree.
-    // The coordination manager/homeRepo identity is rejected before any
+    // The coordination manager/coordinationRepo identity is rejected before any
     // offline reconnect or progress-query ledger write.
     const execution = executionStore?.getByIssue?.(ref.repoKey, ref.number) ?? null
     const actor = assertStandaloneRecoveryCaller({ listSpaces, workspaceRegistry, agent, existing, execution })
@@ -2839,7 +2839,7 @@ function findConvertCaller({ listSpaces, workspaceRegistry, intakeStore, agent, 
   if (isMain && mainDeclarations.size > 1) {
     throw new IssueIntakeError('OWNER_CONVERT_MAIN_SESSION_CONFLICT', '空间总管主会话存在多个冲突声明（' + [...mainDeclarations].join('、') + '），拒绝转换。')
   }
-  const scopeWorkspaceRepo = isMain ? (space.homeRepoMode ? space.homeRepo : space.repo) ?? repo : repo
+  const scopeWorkspaceRepo = isMain ? (space.multiRepoMode ? space.coordinationRepo : space.repo) ?? repo : repo
   const rawCwd = agent.session.header?.cwd
   const cwd = typeof rawCwd === 'string' && rawCwd.trim() ? canonicalOrResolved(rawCwd) : null
   const repoPath = canonicalOrResolved(scopeWorkspaceRepo.workspacePath)

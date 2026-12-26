@@ -103,14 +103,14 @@ function validateDocument(document) {
     spaceIds.add(space.id)
     if (space.icon !== undefined && !SPACE_ICONS.includes(space.icon)) throw new Error('dsh-ghost-hive: invalid space icon')
     if (space.color !== undefined && !HEX_COLOR_RE.test(space.color)) throw new Error('dsh-ghost-hive: invalid space color')
-    if (space.homeRepoMode !== false && space.homeRepoMode !== true) throw new Error('dsh-ghost-hive: invalid homeRepoMode')
+    if (space.multiRepoMode !== false && space.multiRepoMode !== true) throw new Error('dsh-ghost-hive: invalid multiRepoMode')
     if (space.repoDescriptionInitOnBind !== undefined && typeof space.repoDescriptionInitOnBind !== 'boolean') throw new Error('dsh-ghost-hive: invalid repoDescriptionInitOnBind')
-    if (space.homeRepoMode && (space.repo || !Array.isArray(space.businessRepos))) {
+    if (space.multiRepoMode && (space.repo || !Array.isArray(space.businessRepos))) {
       throw new Error('dsh-ghost-hive: invalid multi-repo space record')
     }
-    if (!space.homeRepoMode && space.homeRepo) throw new Error('dsh-ghost-hive: single-repo space cannot have a coordination repo')
+    if (!space.multiRepoMode && space.coordinationRepo) throw new Error('dsh-ghost-hive: single-repo space cannot have a coordination repo')
     const repos = allSpaceRepos(space)
-    if (space.homeRepoMode && repos.length > 0 && !space.homeRepo) {
+    if (space.multiRepoMode && repos.length > 0 && !space.coordinationRepo) {
       throw new Error('dsh-ghost-hive: business repos require a coordination repo')
     }
     const repoKeys = new Set()
@@ -129,7 +129,7 @@ function validateDocument(document) {
       const key = repositoryKey(repo)
       if (repoKeys.has(key)) throw new Error('dsh-ghost-hive: duplicate repository in space')
       repoKeys.add(key)
-      const ownerlessCoordination = space.homeRepoMode && repo === space.homeRepo && repo.owner === null
+      const ownerlessCoordination = space.multiRepoMode && repo === space.coordinationRepo && repo.owner === null
       if (repo.owner === null) {
         if (!ownerlessCoordination) throw new Error('dsh-ghost-hive: invalid or duplicate owner identity')
         // An empty coordination repo has no development seat and therefore no branch.
@@ -180,7 +180,7 @@ function normalizeDocument(document) {
 // coordination/sole-repository entry; any explicit blank selector fails closed
 // instead of silently falling back, and two disagreeing selectors are rejected.
 export function resolveOwnerConfigTarget(space, { repository, workspaceId } = {}) {
-  const primary = space?.homeRepoMode ? space.homeRepo : space.repo
+  const primary = space?.multiRepoMode ? space.coordinationRepo : space.repo
   if (!primary) throw new HiveStoreError('SPACE_NOT_BOUND', `空间「${space?.name ?? ''}」尚未绑定工作区。`)
   const selected = []
   for (const [name, raw] of [['repository', repository], ['workspaceId', workspaceId]]) {
@@ -305,24 +305,24 @@ export function openHiveStore(filePath, { now = () => new Date() } = {}) {
   function assertBindable({ spaceId, workspace }) {
     const space = getSpace(spaceId)
     if (!space) throw new HiveStoreError('SPACE_NOT_FOUND', `空间不存在：${spaceId}`)
-    if (!space.homeRepoMode && space.repo) {
-      throw new HiveStoreError('SPACE_ALREADY_BOUND', `空间「${space.name}」已绑定工作区「${space.repo.displayName}」；单仓空间不允许重复绑定或追加第二仓（Home Repo 多仓尚未启用）。`)
+    if (!space.multiRepoMode && space.repo) {
+      throw new HiveStoreError('SPACE_ALREADY_BOUND', `空间「${space.name}」已绑定工作区「${space.repo.displayName}」；单仓空间不允许重复绑定或追加第二仓（多仓协作尚未启用）。`)
     }
-    if (space.homeRepoMode && !space.homeRepo) {
-      throw new HiveStoreError('COORDINATION_REPO_REQUIRED', `空间「${space.name}」已启用 Home Repo 模式，必须先通过 hive_enable_home_repo 指定协调工作区，才能绑定业务仓库。`)
+    if (space.multiRepoMode && !space.coordinationRepo) {
+      throw new HiveStoreError('COORDINATION_REPO_REQUIRED', `空间「${space.name}」已启用多仓协作模式，必须先通过 hive_enable_multi_repo 指定协调工作区，才能绑定业务仓库。`)
     }
     assertWorkspaceUnbound(workspace)
   }
 
-  function assertHomeRepoBindable({ spaceId, workspace }) {
+  function assertCoordinationRepoBindable({ spaceId, workspace }) {
     const space = getSpace(spaceId)
     if (!space) throw new HiveStoreError('SPACE_NOT_FOUND', `空间不存在：${spaceId}`)
-    if (space.homeRepoMode && space.homeRepo) {
-      throw new HiveStoreError('HOME_REPO_ALREADY_ENABLED', `空间「${space.name}」已指定协调工作区「${space.homeRepo.displayName}」。`)
+    if (space.multiRepoMode && space.coordinationRepo) {
+      throw new HiveStoreError('MULTI_REPO_ALREADY_ENABLED', `空间「${space.name}」已指定协调工作区「${space.coordinationRepo.displayName}」。`)
     }
     if (space.repo) {
       if (workspace && (workspace.id !== space.repo.workspaceId || path.resolve(workspace.path) !== space.repo.workspacePath)) {
-        throw new HiveStoreError('HOME_REPO_ALREADY_ENABLED', `空间「${space.name}」已绑定单仓「${space.repo.displayName}」；请直接将该已绑定工作区指定为协调仓。`)
+        throw new HiveStoreError('MULTI_REPO_ALREADY_ENABLED', `空间「${space.name}」已绑定单仓「${space.repo.displayName}」；请直接将该已绑定工作区指定为协调仓。`)
       }
       return { promoteExisting: true }
     }
@@ -375,14 +375,14 @@ export function openHiveStore(filePath, { now = () => new Date() } = {}) {
       return Boolean(document.removals?.[spaceId])
     },
     assertBindable,
-    assertHomeRepoBindable,
-    createSpace({ name, homeRepoMode = false, icon, color }) {
+    assertCoordinationRepoBindable,
+    createSpace({ name, multiRepoMode = false, icon, color }) {
       const trimmed = typeof name === 'string' ? name.trim() : ''
       if (!trimmed || trimmed.length > 80) {
         throw new HiveStoreError('INVALID_SPACE_NAME', '空间名称不能为空且不超过 80 个字符。')
       }
-      if (typeof homeRepoMode !== 'boolean') {
-        throw new HiveStoreError('INVALID_HOME_REPO_MODE', 'homeRepoMode 必须是布尔值。')
+      if (typeof multiRepoMode !== 'boolean') {
+        throw new HiveStoreError('INVALID_MULTI_REPO_MODE', 'multiRepoMode 必须是布尔值。')
       }
       const safeIcon = normalizeSpaceIcon(icon)
       const safeColor = normalizeSpaceColor(color)
@@ -392,12 +392,12 @@ export function openHiveStore(filePath, { now = () => new Date() } = {}) {
         name: trimmed,
         icon: safeIcon,
         color: safeColor,
-        homeRepoMode,
+        multiRepoMode,
         repoDescriptionInitOnBind: false,
         createdAt: now,
         updatedAt: now,
         repo: null,
-        ...(homeRepoMode ? { homeRepo: null, businessRepos: [] } : {}),
+        ...(multiRepoMode ? { coordinationRepo: null, businessRepos: [] } : {}),
       }
       const next = structuredClone(document)
       next.spaces.push(space)
@@ -463,8 +463,8 @@ export function openHiveStore(filePath, { now = () => new Date() } = {}) {
       commit(next)
       return { space: structuredClone(target), repository: structuredClone(repo) }
     },
-    enableHomeRepo({ spaceId, workspace, repoFacts }) {
-      const { promoteExisting } = assertHomeRepoBindable({ spaceId, workspace })
+    enableMultiRepo({ spaceId, workspace, repoFacts }) {
+      const { promoteExisting } = assertCoordinationRepoBindable({ spaceId, workspace })
       let binding
       if (promoteExisting) {
         const existing = getSpace(spaceId).repo
@@ -482,8 +482,8 @@ export function openHiveStore(filePath, { now = () => new Date() } = {}) {
       }
       const next = structuredClone(document)
       const target = next.spaces.find(item => item.id === spaceId)
-      target.homeRepoMode = true
-      target.homeRepo = binding
+      target.multiRepoMode = true
+      target.coordinationRepo = binding
       target.repo = null
       target.businessRepos = []
       target.updatedAt = new Date().toISOString()
@@ -498,10 +498,10 @@ export function openHiveStore(filePath, { now = () => new Date() } = {}) {
       const now = binding.boundAt
       const next = structuredClone(document)
       const target = next.spaces.find(item => item.id === spaceId)
-      if (target.homeRepoMode && allSpaceRepos(target).some(repo => repositoryKey(repo) === key)) {
+      if (target.multiRepoMode && allSpaceRepos(target).some(repo => repositoryKey(repo) === key)) {
         throw new HiveStoreError('REPO_ALREADY_BOUND_IN_SPACE', `远端仓库 ${key} 已绑定到空间「${target.name}」；同一空间内同一远端仓库只能绑定一次，独立检出请绑定到其他空间。`)
       }
-      if (target.homeRepoMode) target.businessRepos.push(binding)
+      if (target.multiRepoMode) target.businessRepos.push(binding)
       else target.repo = binding
       target.updatedAt = now
       commit(next)
@@ -512,7 +512,7 @@ export function openHiveStore(filePath, { now = () => new Date() } = {}) {
       if (!space) throw new HiveStoreError('SPACE_NOT_FOUND', `空间不存在：${spaceId}`)
       const repos = allSpaceRepos(space)
       if (repos.length === 0) throw new HiveStoreError('SPACE_NOT_BOUND', `空间「${space.name}」尚未绑定工作区。`)
-      const repo = space.homeRepoMode
+      const repo = space.multiRepoMode
         ? repos.find(item => item.workspaceId === workspaceId)
         : space.repo
       if (!repo) throw new HiveStoreError('REPOSITORY_NOT_FOUND', `空间「${space.name}」未绑定工作区 ${workspaceId ?? '(未指定)'}。`)
@@ -527,7 +527,7 @@ export function openHiveStore(filePath, { now = () => new Date() } = {}) {
       }
       const next = structuredClone(document)
       const target = next.spaces.find(item => item.id === spaceId)
-      const targetRepo = target.homeRepoMode
+      const targetRepo = target.multiRepoMode
         ? allSpaceRepos(target).find(item => item.workspaceId === repo.workspaceId)
         : target.repo
       targetRepo.owner.sessionId = trimmed
@@ -541,7 +541,7 @@ export function openHiveStore(filePath, { now = () => new Date() } = {}) {
       if (!space) throw new HiveStoreError('SPACE_NOT_FOUND', `空间不存在：${spaceId}`)
       const repos = allSpaceRepos(space)
       if (repos.length === 0) throw new HiveStoreError('SPACE_NOT_BOUND', `空间「${space.name}」尚未绑定工作区。`)
-      const repo = space.homeRepoMode ? repos.find(item => item.workspaceId === workspaceId) : space.repo
+      const repo = space.multiRepoMode ? repos.find(item => item.workspaceId === workspaceId) : space.repo
       if (!repo) throw new HiveStoreError('REPOSITORY_NOT_FOUND', `空间「${space.name}」未绑定工作区 ${workspaceId ?? '(未指定)'}。`)
       const trimmed = typeof sessionId === 'string' ? sessionId.trim() : ''
       if (!trimmed) throw new HiveStoreError('INVALID_OWNER_SESSION', '负责人原生会话 ID 不能为空。')
@@ -554,7 +554,7 @@ export function openHiveStore(filePath, { now = () => new Date() } = {}) {
       }
       const next = structuredClone(document)
       const target = next.spaces.find(item => item.id === spaceId)
-      const targetRepo = target.homeRepoMode
+      const targetRepo = target.multiRepoMode
         ? allSpaceRepos(target).find(item => item.workspaceId === repo.workspaceId)
         : target.repo
       targetRepo.owner.sessionId = trimmed
@@ -567,7 +567,7 @@ export function openHiveStore(filePath, { now = () => new Date() } = {}) {
       if (!space) throw new HiveStoreError('SPACE_NOT_FOUND', `空间不存在：${spaceId}`)
       const primary = workspaceId !== undefined
         ? allSpaceRepos(space).find(item => item.workspaceId === workspaceId)
-        : (space.homeRepoMode ? space.homeRepo : space.repo)
+        : (space.multiRepoMode ? space.coordinationRepo : space.repo)
       if (!primary) throw new HiveStoreError('SPACE_NOT_BOUND', `空间「${space.name}」尚未绑定工作区。`)
       if (repository === undefined && workspaceId === undefined && primary.owner === null) {
         throw new HiveStoreError('OWNER_NOT_APPLICABLE', '该协调仓库不设负责人，不能修改负责人配置。')

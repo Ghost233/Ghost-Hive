@@ -443,7 +443,7 @@ async function createWorld(t, options = {}) {
   const stateDir = path.join(root, 'state')
   fs.mkdirSync(stateDir, { recursive: true })
   const spaces = openHiveStore(path.join(stateDir, 'spaces.json'))
-  const space = spaces.createSpace({ name: 'WidgetSpace', homeRepoMode: false })
+  const space = spaces.createSpace({ name: 'WidgetSpace', multiRepoMode: false })
   const seeded = seedLedger(stateDir, gitF, space, options)
   // PR #902 GitHub head stays at commit1 while worktree HEAD and ledger candidate moved to commit2.
   const ghState = defaultGhState(seeded.prepared, gitF.commit2)

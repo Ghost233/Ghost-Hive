@@ -35,7 +35,7 @@ function harness(options = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hive-pr-followup-service-'))
   const store = openPrFollowupStore(path.join(root, 'pr-followup.json'))
   const space = {
-    id: 'space-1', name: '演示空间', homeRepoMode: false, lifecycle: { state: 'active' },
+    id: 'space-1', name: '演示空间', multiRepoMode: false, lifecycle: { state: 'active' },
     repo: { workspaceId: 'ws-1', workspacePath: path.join(root, 'repo'), displayName: 'example', repoName: 'example', remote: { name: 'origin', url: 'https://github.com/acme/example.git', host: 'github.com', owner: 'acme', repo: 'example' }, account: { status: 'verified', login: 'alice', host: 'github.com' } },
     ...(options.space ?? {}),
   }

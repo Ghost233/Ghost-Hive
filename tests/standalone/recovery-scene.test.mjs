@@ -47,9 +47,9 @@ function makeFixture(t) {
   initRepo(coordDir, 'coord')
   initRepo(bizDir, 'alpha')
   git(bizDir, ['worktree', 'add', '-b', 'issue/42', wtDir, 'dev'])
-  const homeRepo = { workspaceId: 'ws-coord', workspacePath: coordDir, remote: { name: 'origin', url: 'https://github.com/acme-org/coord.git', host: 'github.com', owner: 'acme-org', repo: 'coord' }, owner: { id: 'owner-coord', sessionId: 'session-main' } }
+  const coordinationRepo = { workspaceId: 'ws-coord', workspacePath: coordDir, remote: { name: 'origin', url: 'https://github.com/acme-org/coord.git', host: 'github.com', owner: 'acme-org', repo: 'coord' }, owner: { id: 'owner-coord', sessionId: 'session-main' } }
   const bizRepo = { workspaceId: 'ws-biz', workspacePath: bizDir, remote: { name: 'origin', url: 'https://github.com/acme-org/alpha.git', host: 'github.com', owner: 'acme-org', repo: 'alpha' }, owner: { id: 'owner-biz', sessionId: 'session-owner', role: 'repo-owner' } }
-  const space = { id: 'space-1', name: 'Multi', homeRepoMode: true, homeRepo, businessRepos: [bizRepo], repo: bizRepo, lifecycle: { state: 'active' } }
+  const space = { id: 'space-1', name: 'Multi', multiRepoMode: true, coordinationRepo, businessRepos: [bizRepo], repo: bizRepo, lifecycle: { state: 'active' } }
   const intake = {
     id: 'intake-biz-42', spaceId: space.id, repoKey: BIZ_KEY, host: 'github.com', owner: 'acme-org', repo: 'alpha', number: 42,
     url: 'https://github.com/acme-org/alpha/issues/42', title: 'Standalone recovery', issueState: 'OPEN',
@@ -78,7 +78,7 @@ function makeFixture(t) {
     },
   }
   const execution = { spaceId: space.id, repoKey: BIZ_KEY, number: 42, sessionId: 'session-exec', worktreePath: wtDir, sessions: [{ sessionId: 'session-exec', workspaceId: 'ws-wt' }] }
-  return { root, coordDir, bizDir, wtDir, space, homeRepo, bizRepo, intake, registry, execution }
+  return { root, coordDir, bizDir, wtDir, space, coordinationRepo, bizRepo, intake, registry, execution }
 }
 
 test('standalone recovery refuses another branch in the same registered worktree', async t => {
@@ -112,7 +112,7 @@ test('standalone scene verifies business workspace, bound remote and registered 
   await assert.rejects(assertStandaloneScene({ space: paused, intake: f.intake, execution: f.execution, workspaceRegistry: f.registry }), error => error.code === 'STANDALONE_SPACE_NOT_ACTIVE')
 })
 
-test('standalone recovery caller accepts only business owner/origin or current worktree execution, never homeRepo manager', async (t) => {
+test('standalone recovery caller accepts only business owner/origin or current worktree execution, never coordinationRepo manager', async (t) => {
   const f = makeFixture(t)
   const call = agent => assertStandaloneRecoveryCaller({ listSpaces: () => [f.space], workspaceRegistry: f.registry, agent, existing: f.intake, execution: f.execution })
   assert.equal(call(makeAgent('session-owner', f.bizDir)).role, 'repo-owner')

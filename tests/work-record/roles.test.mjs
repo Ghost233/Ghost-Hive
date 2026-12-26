@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { makeScene, recoverWorkRecordsAutomatically, enableHomeRepo, inputFor, REF, submit, read, submitReceipt, submitAnomaly, executeRecordWork, readWorkRecords } from './helpers.mjs'
+import { makeScene, recoverWorkRecordsAutomatically, enableMultiRepo, inputFor, REF, submit, read, submitReceipt, submitAnomaly, executeRecordWork, readWorkRecords } from './helpers.mjs'
 import { deriveActionReceipt } from '../../plugin/dsh-ghost-hive/lib/work-record/index.js'
 
 const COMMIT = 'b'.repeat(40)
@@ -258,11 +258,11 @@ test('合入前开发、审查与适用联验记录同合入、发布、部署�
   } finally { scene.cleanup() }
 })
 
-test('Home Repo 主管可从协调仓工作区为业务工单分配与交付留档，gh 凭据仍走目标业务仓', async () => {
+test('多仓协作主管可从协调仓工作区为业务工单分配与交付留档，gh 凭据仍走目标业务仓', async () => {
   const scene = makeScene()
   try {
-    const homePath = enableHomeRepo(scene)
-    const allocation = await submit(scene.deps, managerInput({ title: '跨仓分配：Home Repo 主管分配业务工单 acme/example#1' }), scene.agent('main-1', homePath))
+    const homePath = enableMultiRepo(scene)
+    const allocation = await submit(scene.deps, managerInput({ title: '跨仓分配：多仓协作主管分配业务工单 acme/example#1' }), scene.agent('main-1', homePath))
     assert.equal(allocation.status, 'verified')
     assert.equal(allocation.role, 'manager')
     assert.equal(allocation.node, 'allocation')
@@ -322,7 +322,7 @@ test('执行停稳并释放席位后审查者、仲裁者、主管与负责人�
 test('offline role evidence resumes only for the original binding, including the coordination workspace', async () => {
   const scene = makeScene()
   try {
-    const home = enableHomeRepo(scene)
+    const home = enableMultiRepo(scene)
     scene.reviews.push({ id: 'review-1', spaceId: 'space-1', repoKey: 'github.com/acme/example', number: 1, reviewer: { sessionId: 'reviewer-1' }, rounds: [{ round: 1, reviewerSessionId: 'reviewer-1', candidateCommit: COMMIT, verdict: 'pass' }] })
     scene.adjudications.push({ id: 'adjudication-1', spaceId: 'space-1', repoKey: 'github.com/acme/example', number: 1, reviewId: 'review-1', adjudicator: { sessionId: 'arbiter-1' }, status: 'returned', conclusion: 'missed-fix' })
     const get = scene.deps.workspaceRegistry.get

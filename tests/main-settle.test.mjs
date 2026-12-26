@@ -155,7 +155,7 @@ function spaceBinding(repoKey, checkout) {
   const [host, owner, repo] = repoKey.split('/')
   return {
     id: 'space-1',
-    homeRepoMode: false,
+    multiRepoMode: false,
     repo: {
       workspaceId: 'ws-1', workspacePath: checkout, repoName: repo, displayName: repo,
       remote: { name: 'origin', url: 'https://' + repoKey + '.git', host, owner, repo },

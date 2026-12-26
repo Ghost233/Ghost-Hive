@@ -22,7 +22,7 @@ registerHooks({
 })
 const { HiveRemoteService } = await import('../plugin/dsh-ghost-hive/lib/service.js')
 
-const SPACE = { id: 'space-a', name: 'A 空间', homeRepoMode: false, repo: { workspaceId: 'ws-a' } }
+const SPACE = { id: 'space-a', name: 'A 空间', multiRepoMode: false, repo: { workspaceId: 'ws-a' } }
 const INTAKE = {
   spaceId: SPACE.id, spaceName: SPACE.name, repoKey: 'github.com/acme-org/service', number: 34,
   host: 'github.com', owner: 'acme-org', repo: 'service', title: '订单响应契约',

@@ -47,7 +47,7 @@ export function currentRepoOwnerTarget(space, repoKey) {
       ownerId: repo.owner.id, ownerSessionId: repo.owner.sessionId ?? null,
     }
   }
-  return { role: 'space-manager', repoKey: repositoryKey(space?.homeRepo ?? space?.repo ?? {}), workspaceId: (space?.homeRepo ?? space?.repo)?.workspaceId ?? null }
+  return { role: 'space-manager', repoKey: repositoryKey(space?.coordinationRepo ?? space?.repo ?? {}), workspaceId: (space?.coordinationRepo ?? space?.repo)?.workspaceId ?? null }
 }
 
 /**

@@ -27,13 +27,13 @@ function repo(workspaceId, name, ownerId, sessionId = null) {
 }
 
 function singleSpace() {
-  return { id: 'space-1', name: 'Alpha 单仓空间', homeRepoMode: false, repo: repo('ws-alpha', 'acme-org/service-alpha', 'owner-alpha') }
+  return { id: 'space-1', name: 'Alpha 单仓空间', multiRepoMode: false, repo: repo('ws-alpha', 'acme-org/service-alpha', 'owner-alpha') }
 }
 
 function multiSpace() {
   return {
-    id: 'space-2', name: '协同空间', homeRepoMode: true,
-    homeRepo: repo('ws-alpha', 'acme-org/service-alpha', 'owner-alpha'),
+    id: 'space-2', name: '协同空间', multiRepoMode: true,
+    coordinationRepo: repo('ws-alpha', 'acme-org/service-alpha', 'owner-alpha'),
     businessRepos: [repo('ws-beta', 'acme-org/service-beta', 'owner-beta')],
   }
 }
@@ -85,7 +85,7 @@ test('mixed-case GitHub owner/repo is matched by canonical repositoryKey and a d
   const dep = KEY(canonical, 99)
   const mixed = repo('ws-api', 'Acme-Org/API-Doc', 'owner-api')
   const item = unknownItem(canonical, 102, dep, { repoKey: canonical })
-  const single = { id: 'space-mixed', name: 'Mixed', homeRepoMode: false, repo: mixed }
+  const single = { id: 'space-mixed', name: 'Mixed', multiRepoMode: false, repo: mixed }
   const [sameRepo] = classifyVerificationNeeds({ plan: { items: [item] }, space: single })
   assert.equal(sameRepo.target.role, 'repo-owner')
   assert.equal(sameRepo.target.repoKey, canonical)
@@ -94,7 +94,7 @@ test('mixed-case GitHub owner/repo is matched by canonical repositoryKey and a d
 
   const foreign = repo('ws-foreign', 'acme-org/api-doc', 'owner-foreign')
   foreign.remote = { ...foreign.remote, host: 'gitlab.example', url: 'https://gitlab.example/acme-org/api-doc.git' }
-  const [crossHost] = classifyVerificationNeeds({ plan: { items: [item] }, space: { id: 'space-foreign', name: 'Foreign', homeRepoMode: false, repo: foreign } })
+  const [crossHost] = classifyVerificationNeeds({ plan: { items: [item] }, space: { id: 'space-foreign', name: 'Foreign', multiRepoMode: false, repo: foreign } })
   assert.equal(crossHost.target.role, 'space-manager', 'same owner/repo on another host is not the GitHub prerequisite')
   assert.equal(crossHost.target.ownerId ?? null, null)
 })

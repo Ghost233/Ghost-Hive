@@ -10,8 +10,8 @@ const BETA_KEY = 'github.com/acme-org/service-beta'
 const SELECTION = { provider: 'hive-dispatch-mock', model: 'mock-b' }
 
 const SPACES = [
-  { id: 'space-alpha', name: 'Alpha 空间', homeRepoMode: false },
-  { id: 'space-beta', name: 'Beta 空间', homeRepoMode: false },
+  { id: 'space-alpha', name: 'Alpha 空间', multiRepoMode: false },
+  { id: 'space-beta', name: 'Beta 空间', multiRepoMode: false },
 ]
 
 function intake({ repoKey = ALPHA_KEY, number = 40, spaceId = 'space-alpha', activity = [], closed = false, closedAt = null } = {}) {
@@ -207,8 +207,8 @@ test('a stream-level failure or empty answer is unavailable, never a silent succ
 // ---- caller authorization (reuses #19/#27 identity rules) --------------------
 
 const ACCESS_SPACES = [
-  { id: 'space-alpha', name: 'Alpha 空间', homeRepoMode: false, repo: { workspaceId: 'ws-alpha', workspacePath: '/repo/alpha' } },
-  { id: 'space-beta', name: 'Beta 空间', homeRepoMode: false, repo: null },
+  { id: 'space-alpha', name: 'Alpha 空间', multiRepoMode: false, repo: { workspaceId: 'ws-alpha', workspacePath: '/repo/alpha' } },
+  { id: 'space-beta', name: 'Beta 空间', multiRepoMode: false, repo: null },
 ]
 const ACCESS_REGISTRY = { get: id => (id === 'ws-alpha' ? { id: 'ws-alpha', path: '/repo/alpha', sessionIds: ['session-member', 'session-main'] } : undefined) }
 const agentFixture = (sessionId, { cwd = '/repo/alpha', parentSession = null, origin = 'user', delegationDepth = 0 } = {}) => ({

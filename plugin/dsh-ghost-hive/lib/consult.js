@@ -112,7 +112,7 @@ function ownerCharterMessage(space, repo, profile) {
 // the workspace bound to this space. Used by consultations and owner config.
 export function assertSourceWorkspace(ctx, space, fromSessionId) {
   if (!fromSessionId) throw new ConsultError('INVALID_SOURCE', '缺少原生调用会话身份，无法确认来源工作区。')
-  const primary = space.homeRepoMode ? space.homeRepo : space.repo
+  const primary = space.multiRepoMode ? space.coordinationRepo : space.repo
   if (!primary) throw new ConsultError('SPACE_NOT_BOUND', `空间「${space.name}」尚未绑定工作区。`)
   const sourceWorkspace = ctx.workspaceRegistry.list().find(item => Array.isArray(item.sessionIds) && item.sessionIds.includes(fromSessionId))
   if (!sourceWorkspace) throw new ConsultError('UNKNOWN_SOURCE_WORKSPACE', `发起会话未登记在任何原生工作区：${fromSessionId}`)
@@ -148,7 +148,7 @@ async function isOwnerDescendant(ctx, ownerSessionId, fromSessionId) {
 // Sessions, and owner descendants are refused.
 export async function assertOwnerConfigSource({ ctx, space, fromSessionId, ownerHandoverStore = null, repository, workspaceId }) {
   const repos = allSpaceRepos(space ?? {})
-  const primary = space?.homeRepoMode ? space?.homeRepo : space?.repo
+  const primary = space?.multiRepoMode ? space?.coordinationRepo : space?.repo
   if (!primary || repos.length === 0) throw new ConsultError('SPACE_NOT_BOUND', '空间尚未绑定工作区，无法配置负责人。')
   if (repository === undefined && workspaceId === undefined && !primary.owner) {
     throw new ConsultError('OWNER_NOT_APPLICABLE', '协调仓库不设负责人，不能修改负责人配置。')
@@ -181,7 +181,7 @@ export async function assertOwnerConfigSource({ ctx, space, fromSessionId, owner
   if (!sourceRepo) {
     throw new ConsultError('SOURCE_WORKSPACE_MISMATCH', `发起会话所属工作区 ${sourceWorkspace.id} 不是空间「${space.name}」的绑定工作区；跨空间/跨仓授权尚未启用。`)
   }
-  const coordination = space.homeRepoMode ? space.homeRepo : space.repo
+  const coordination = space.multiRepoMode ? space.coordinationRepo : space.repo
   if (coordination && matchesBinding(ctx.workspaceRegistry, sourceWorkspace, coordination)) return
   if (sourceRepo.workspaceId !== target.workspaceId) {
     throw new ConsultError('SOURCE_WORKSPACE_MISMATCH', `发起会话所属业务仓工作区 ${sourceWorkspace.id} 只能配置本仓负责人，不能改写目标仓库 ${target.workspaceId}。`)
@@ -271,7 +271,7 @@ export function createConsultService({ ctx, store, stateDir, coalesce = null, as
 
   /**
    * Pick the repo whose owner is consulted. Single-repo spaces keep the sole repo;
-   * Home Repo spaces require an explicit workspaceId/owner-repo selector resolved
+   * multi-repo spaces require an explicit workspaceId/owner-repo selector resolved
    * against this space's own bindings, never another space's.
    */
   function requireTargetOwner(repo) {
@@ -280,7 +280,7 @@ export function createConsultService({ ctx, store, stateDir, coalesce = null, as
     throw new ConsultError('OWNER_NOT_CONFIGURED', `仓库「${label}」缺少有效负责人登记，无法咨询。`)
   }
   function targetRepo(space, selector) {
-    if (!space.homeRepoMode) {
+    if (!space.multiRepoMode) {
       if (!space.repo) throw new ConsultError('SPACE_NOT_BOUND', `空间「${space.name}」尚未绑定工作区，请先执行 hive_bind_workspace。`)
       if (typeof selector === 'string' && selector.trim() !== '') {
         const picked = resolveRepository(space, selector)
@@ -291,10 +291,10 @@ export function createConsultService({ ctx, store, stateDir, coalesce = null, as
       return requireTargetOwner(space.repo)
     }
     if (typeof selector !== 'string' || selector.trim() === '') {
-      throw new ConsultError('TARGET_REPOSITORY_REQUIRED', `Home Repo 空间「${space.name}」咨询负责人时必须指定仓库（workspaceId 或完整 owner/repo）。`)
+      throw new ConsultError('TARGET_REPOSITORY_REQUIRED', `多仓协作空间「${space.name}」咨询负责人时必须指定仓库（workspaceId 或完整 owner/repo）。`)
     }
     const target = resolveRepository(space, selector)
-    if (target.workspaceId === space.homeRepo?.workspaceId) {
+    if (target.workspaceId === space.coordinationRepo?.workspaceId) {
       throw new ConsultError(target.owner === null ? 'REPO_OWNER_NOT_APPLICABLE' : 'TARGET_COORDINATION_REPOSITORY', `「${target.repoName ?? target.displayName ?? target.workspaceId}」是空间「${space.name}」的协调仓（主管工作区），没有可咨询的业务负责人；请显式指定一个业务仓库。`)
     }
     return requireTargetOwner(target)
@@ -302,7 +302,7 @@ export function createConsultService({ ctx, store, stateDir, coalesce = null, as
 
   // Re-inject the owner charter only when the persisted profile revision
   // changed. The ledger, not spaces.json, records what was applied so ordinary
-  // consultations never rewrite the space binding. Home Repo spaces key the
+  // consultations never rewrite the space binding. multi-repo spaces key the
   // ledger per repository workspace so each repository owner charter is
   // tracked separately.
   async function applyOwnerCharter(space, repo, ownerSessionId, { strict, opEpoch }) {
@@ -509,14 +509,14 @@ export function createConsultService({ ctx, store, stateDir, coalesce = null, as
       throw new ConsultError('OWNER_SELF_CONSULT', '负责人不能对自身发起咨询，避免自调用循环。')
     }
     const sources = ctx.workspaceRegistry.list().filter(item => Array.isArray(item.sessionIds) && item.sessionIds.includes(fromSessionId))
-    const sourceWorkspace = sources.find(item => matchesBinding(ctx.workspaceRegistry, item, repo)) ?? sources.find(item => matchesBinding(ctx.workspaceRegistry, item, space.homeRepo)) ?? sources[0]
+    const sourceWorkspace = sources.find(item => matchesBinding(ctx.workspaceRegistry, item, repo)) ?? sources.find(item => matchesBinding(ctx.workspaceRegistry, item, space.coordinationRepo)) ?? sources[0]
     if (!sourceWorkspace) throw new ConsultError('UNKNOWN_SOURCE_WORKSPACE', `发起会话未登记在任何原生工作区：${fromSessionId}`)
     if (matchesBinding(ctx.workspaceRegistry, sourceWorkspace, repo)) return
     // The space manager is registered in spaces.json and pinned to the coordination
     // workspace at creation. Only that exact live session may consult a selected
     // business repository; ordinary sessions in the same workspace retain the
     // single-repository boundary above.
-    const coordination = space.homeRepoMode ? space.homeRepo : null
+    const coordination = space.multiRepoMode ? space.coordinationRepo : null
     if (coordination && matchesBinding(ctx.workspaceRegistry, sourceWorkspace, coordination)) {
       const claim = typeof resolveManagerClaim === 'function'
         ? resolveManagerClaim(space)
@@ -727,7 +727,7 @@ export function createConsultService({ ctx, store, stateDir, coalesce = null, as
     if (input.coordinator) assertCoordinatorSource(currentSpace, fromSessionId, currentRepo)
     else assertAuthorizedSource(currentSpace, fromSessionId, currentRepo)
     const memberships = ctx.workspaceRegistry.list().filter(item => Array.isArray(item.sessionIds) && item.sessionIds.includes(fromSessionId))
-    const sourceWorkspace = memberships.find(item => matchesBinding(ctx.workspaceRegistry, item, repo)) ?? memberships.find(item => matchesBinding(ctx.workspaceRegistry, item, currentSpace.homeRepo))
+    const sourceWorkspace = memberships.find(item => matchesBinding(ctx.workspaceRegistry, item, repo)) ?? memberships.find(item => matchesBinding(ctx.workspaceRegistry, item, currentSpace.coordinationRepo))
     const fromLabel = typeof input.fromLabel === 'string' && input.fromLabel.trim() !== '' ? input.fromLabel.trim() : fromSessionId
     const ticket = typeof input.ticket === 'string' && input.ticket.trim() !== '' ? input.ticket.trim() : null
     const fromRole = (() => {
@@ -1069,7 +1069,7 @@ export function createConsultService({ ctx, store, stateDir, coalesce = null, as
         if (!space) throw new ConsultError('SPACE_NOT_FOUND', `空间不存在：${id}`)
         if (spaceLifecycleOf(space) !== 'active') throw new ConsultError('SPACE_NOT_ACTIVE', `空间「${space.name}」当前不可执行操作。`)
         const repo = targetRepo(space, repository)
-        if (space.homeRepoMode && space.homeRepo && repo.workspaceId === space.homeRepo.workspaceId) {
+        if (space.multiRepoMode && space.coordinationRepo && repo.workspaceId === space.coordinationRepo.workspaceId) {
           throw new ConsultError('COORDINATION_REPO_SKIPPED', `协调仓库「${repo.repoName ?? repo.workspaceId}」不生成仓库说明。`)
         }
         const workspace = ctx.workspaceRegistry.get(repo.workspaceId)
@@ -1256,7 +1256,7 @@ export function createConsultService({ ctx, store, stateDir, coalesce = null, as
       if (!space) throw new ConsultError('SPACE_NOT_FOUND', `空间不存在：${spaceId}`)
       const consults = Object.values(ledger.consults).filter(item => item.spaceId === spaceId)
       const replies = Object.values(ledger.replies).filter(item => item.spaceId === spaceId)
-      const primary = space.homeRepoMode ? space.homeRepo : space.repo
+      const primary = space.multiRepoMode ? space.coordinationRepo : space.repo
       return {
         spaceId,
         ownerId: primary?.owner?.id ?? null,

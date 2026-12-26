@@ -18,11 +18,11 @@ function nonEmpty(value) {
   return typeof value === 'string' && value.trim() !== ''
 }
 
-/** A business repo is a Home Repo space's bound business repository; the coordination repo is never a business repo. */
+/** A business repo is a multi-repo space's bound business repository; the coordination repo is never a business repo. */
 export function isBusinessRepo(space, repo) {
-  if (!space?.homeRepoMode || !space.homeRepo || !Array.isArray(space.businessRepos) || !repo) return false
-  if (repo.workspaceId === space.homeRepo.workspaceId) return false
-  if (repositoryKey(repo) === repositoryKey(space.homeRepo)) return false
+  if (!space?.multiRepoMode || !space.coordinationRepo || !Array.isArray(space.businessRepos) || !repo) return false
+  if (repo.workspaceId === space.coordinationRepo.workspaceId) return false
+  if (repositoryKey(repo) === repositoryKey(space.coordinationRepo)) return false
   return space.businessRepos.some(item => item.workspaceId === repo.workspaceId && repositoryKey(item) === repositoryKey(repo))
 }
 
@@ -34,7 +34,7 @@ export function standaloneRepoOf(space, intake) {
 // Only a recorded business-repository takeover can use direct delivery in a multi-repo space.
 export function directBusinessRepo(space, intake) {
   const meta = intake?.standalone
-  if (!meta || !space?.homeRepoMode || intake.spaceId !== space.id || intake.parentKey || intake.directParentKey || intake.plan || intake.role !== 'root' || intake.scope?.state === 'cancelled') return null
+  if (!meta || !space?.multiRepoMode || intake.spaceId !== space.id || intake.parentKey || intake.directParentKey || intake.plan || intake.role !== 'root' || intake.scope?.state === 'cancelled') return null
   const repo = standaloneRepoOf(space, intake)
   if (!isBusinessRepo(space, repo) || meta.repoKey !== intake.repoKey || meta.workspaceId !== repo.workspaceId || meta.ownerId !== repo.owner?.id) return null
   const origin = meta.initiatedBy
@@ -44,7 +44,7 @@ export function directBusinessRepo(space, intake) {
 }
 
 /**
- * Classify an explicit takeover in a Home Repo business repository. A manager
+ * Classify an explicit takeover in a multi-repo business repository. A manager
  * takeover in the coordination repo or a single-repo space never becomes standalone,
  * and a takeover with a saved plan keeps the existing plan/ownership path untouched.
  */

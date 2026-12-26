@@ -113,13 +113,13 @@ export function createCapacityService(ctx, deps, config = {}) {
     if (!space) throw new Error(`空间不存在：${record.spaceId}`)
     if (record.standalone) {
       // #138: standalone continuation always binds to its business repo, never
-      // the coordination homeRepo; active/owner/workspace are rechecked here too.
+      // the coordination coordinationRepo; active/owner/workspace are rechecked here too.
       const binding = resolveStandaloneBinding(space, record, getSvc('workspaceRegistry'))
       return { ...space, repo: binding.repo }
     }
     const repo = allSpaceRepos(space).find(candidate => repositoryKey(candidate) === record.repoKey)
     if (!repo) throw new Error(`空间「${space.name}」未绑定工单仓库 ${record.repoKey}。`)
-    if (space.homeRepoMode && (repo === space.homeRepo || repo.owner === null)) {
+    if (space.multiRepoMode && (repo === space.coordinationRepo || repo.owner === null)) {
       const error = new Error(`协调仓 ${repo.displayName ?? repo.repoName} 不承担业务开发，不能调度历史工单 ${record.repoKey}#${record.number}。`)
       error.code = 'COORDINATION_REPO_NOT_BUSINESS'
       throw error
@@ -129,7 +129,7 @@ export function createCapacityService(ctx, deps, config = {}) {
   const resolveSpaceOption = typeof config.capacityResolveSpace === 'function' ? config.capacityResolveSpace : defaultResolveSpace
   const boundRepoOf = (space, intake) => {
     if (intake?.standalone) return resolveStandaloneBinding(space, intake, getSvc('workspaceRegistry')).repo
-    return space?.repo ?? space?.homeRepo ?? null
+    return space?.repo ?? space?.coordinationRepo ?? null
   }
   const assertStandaloneResumeScene = async (intake, record) => {
     try {
@@ -144,9 +144,9 @@ export function createCapacityService(ctx, deps, config = {}) {
   // Keep coordination plans visible to their business children during readiness resolution.
   function isBusinessCandidate(record) {
     const space = deps.store?.getSpace?.(record.spaceId)
-    if (!space?.homeRepoMode || !space.homeRepo) return true
+    if (!space?.multiRepoMode || !space.coordinationRepo) return true
     const repo = allSpaceRepos(space).find(candidate => repositoryKey(candidate) === record.repoKey)
-    return !repo || (repo !== space.homeRepo && repo.owner !== null)
+    return !repo || (repo !== space.coordinationRepo && repo.owner !== null)
   }
 
   const nativeServices = deps.nativeServices ?? (() => ({ sessionController: ctx.get('sessionController'), agents: ctx.get('agents'), subagents: ctx.get('subagents'), jobs: ctx.get('jobs') }))

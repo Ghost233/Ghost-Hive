@@ -82,7 +82,7 @@ test('多仓绑定初始化只唤醒目标业务仓，协调仓始终跳过，�
     assert.doesNotMatch(payPrompt, /web-console|coordination-hub/)
     let space = h.store.getSpace(h.spaces.spaceId)
     assert.equal(space.businessRepos.find(r => r.workspaceId === 'ws-web').owner.sessionId, null)
-    assert.equal(space.homeRepo.owner.sessionId, null)
+    assert.equal(space.coordinationRepo.owner.sessionId, null)
     const during = h.service.listProjectMap({ spaceId: h.spaces.spaceId })
     assert.equal(during.repositories.find(r => r.repoName === 'web-console').status, 'missing')
     h.replyNote(pay.ownerSessionId, { requestId: pay.requestId, description: sampleNote() })
@@ -100,7 +100,7 @@ test('多仓绑定初始化只唤醒目标业务仓，协调仓始终跳过，�
     assert.deepEqual(h.calls.filter(c => c.type === 'create').map(c => c.workspaceId), ['ws-pay', 'ws-web'])
     assert.equal(h.calls.find(c => c.type === 'prompt' && c.request.sessionId === web.ownerSessionId).request.content[0].text.includes('web-console'), true)
     space = h.store.getSpace(h.spaces.spaceId)
-    assert.equal(space.homeRepo.owner.sessionId, null, '协调仓始终无负责人会话')
+    assert.equal(space.coordinationRepo.owner.sessionId, null, '协调仓始终无负责人会话')
   } finally { fs.rmSync(h.root, { recursive: true, force: true }) }
 })
 

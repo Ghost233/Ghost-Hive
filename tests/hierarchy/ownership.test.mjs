@@ -25,7 +25,7 @@ test('a cancelled or replaced child record cannot prepare a new worktree even wi
     devBranch: { name: 'origin/dev', source: 'remote', ref: 'refs/remotes/origin/dev', remote: 'origin' },
     owner: { id: 'owner-alpha', role: 'repo-owner', displayName: '负责人', sessionId: null },
   }
-  const space = { id: 'space-1', name: 'Alpha 空间', homeRepoMode: false, repo }
+  const space = { id: 'space-1', name: 'Alpha 空间', multiRepoMode: false, repo }
   const intake = {
     repoKey: 'github.com/acme-org/service-alpha', host: 'github.com', owner: 'acme-org', repo: 'service-alpha', number: 101,
     spaceId: 'space-1', title: '已替换子单', parentKey: 'github.com/acme-org/service-alpha#100',

@@ -48,7 +48,7 @@ function makeHarness(t, { numbers = [7], capacity = 1, lifecycleGate = null } = 
   const worktreeStore = openWorktreeStore(path.join(dir, 'worktrees.json'))
   const intakes = numbers.map(makeIntake)
   const space = {
-    id: 'space-a', name: '工作', homeRepoMode: false,
+    id: 'space-a', name: '工作', multiRepoMode: false,
     repo: {
       workspaceId: 'ws-main', workspaceTitle: 'checkout', workspacePath: checkout, repoName: 'service-alpha', displayName: 'service-alpha',
       remote: { name: 'origin', url: 'https://github.com/acme-org/service-alpha.git', host: 'github.com', owner: 'acme-org', repo: 'service-alpha' },

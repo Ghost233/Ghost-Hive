@@ -4,11 +4,11 @@ import { collectMessageFlow, resolveViewerSpaces } from '../../plugin/dsh-ghost-
 
 const T = '2026-12-25T10:00:00.000Z'
 const spaceA = {
-  id: 'space-a', name: '甲空间', homeRepoMode: false, managerSessionId: 'session-manager',
+  id: 'space-a', name: '甲空间', multiRepoMode: false, managerSessionId: 'session-manager',
   repo: { workspaceId: 'ws-a', workspacePath: '/work/space-a', displayName: 'repo-a', owner: { id: 'owner-a', displayName: '负责人甲', sessionId: 'session-owner-a' } },
 }
 const spaceB = {
-  id: 'space-b', name: '乙空间', homeRepoMode: false, managerSessionId: 'session-manager-b',
+  id: 'space-b', name: '乙空间', multiRepoMode: false, managerSessionId: 'session-manager-b',
   repo: { workspaceId: 'ws-b', workspacePath: '/work/space-b', displayName: 'repo-b', owner: { id: 'owner-b', displayName: '负责人乙', sessionId: 'session-owner-b' } },
 }
 const workspaces = [

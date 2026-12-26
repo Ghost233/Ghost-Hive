@@ -20,8 +20,8 @@ const MIN = 60_000
 const HOUR = 60 * MIN
 
 const SPACES = [
-  { id: 'space-alpha', name: 'Alpha 空间', homeRepoMode: false, repo: { workspaceId: 'ws-alpha', workspacePath: '/repo/alpha' } },
-  { id: 'space-beta', name: 'Beta 空间', homeRepoMode: false, repo: { workspaceId: 'ws-beta', workspacePath: '/repo/beta' } },
+  { id: 'space-alpha', name: 'Alpha 空间', multiRepoMode: false, repo: { workspaceId: 'ws-alpha', workspacePath: '/repo/alpha' } },
+  { id: 'space-beta', name: 'Beta 空间', multiRepoMode: false, repo: { workspaceId: 'ws-beta', workspacePath: '/repo/beta' } },
 ]
 const REGISTRY = {
   get: id => (id === 'ws-alpha' ? { id: 'ws-alpha', path: '/repo/alpha', sessionIds: ['session-main-alpha'] } : undefined),

@@ -70,7 +70,7 @@ test('converted coordination repo is no longer a consultation target, while prio
   const ledgerFile = path.join(h.root, 'state', 'consults.json')
   const priorOwners = h.store.getSpace(h.space.id).repo.owner
 
-  h.store.enableHomeRepo({ spaceId: h.space.id, workspace: { id: 'ws-service', title: 'Service', path: path.join(h.root, 'ws-service') }, repoFacts: verifiedFacts(h.root, 'service') })
+  h.store.enableMultiRepo({ spaceId: h.space.id, workspace: { id: 'ws-service', title: 'Service', path: path.join(h.root, 'ws-service') }, repoFacts: verifiedFacts(h.root, 'service') })
   const after = h.create()
   await assert.rejects(
     after.submitConsultation({ spaceId: h.space.id, question: '不应再咨询原仓', fromSessionId: 'asker-session', repository: 'ws-service' }),
@@ -122,7 +122,7 @@ test('same-process conversion invalidates the old owner route before a late repl
   const statusBefore = service.getStatus(h.space.id).consults.find(item => item.consultId === 'c1').status
   const promptsBefore = h.calls.filter(call => call.type === 'prompt').length
 
-  h.store.enableHomeRepo({ spaceId: h.space.id, workspace, repoFacts: facts })
+  h.store.enableMultiRepo({ spaceId: h.space.id, workspace, repoFacts: facts })
   await assert.rejects(
     assertOwnerConfigSource({ ctx: h.ctx, space: h.store.getSpace(h.space.id), fromSessionId: 'asker-session' }),
     error => error.code === 'OWNER_NOT_APPLICABLE',

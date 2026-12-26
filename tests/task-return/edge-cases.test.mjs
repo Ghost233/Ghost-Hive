@@ -27,13 +27,13 @@ function bindRepo(store, root, name, workspaceId, ownerRepo, existingSpaceId = n
   return store.getSpace(spaceId)
 }
 
-function setupHomeRepo() {
+function setupMultiRepo() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hive-tr-edge-'))
   const stateDir = path.join(root, 'state')
   fs.mkdirSync(stateDir, { recursive: true })
   const store = openHiveStore(path.join(stateDir, 'spaces.json'))
   const coord = bindRepo(store, root, 'HomeCoord', 'ws-home', 'home-coord')
-  store.enableHomeRepo({ spaceId: coord.id, workspace: { id: 'ws-home', title: coord.name, path: coord.repo.workspacePath }, repoFacts: { ...coord.repo, gitRoot: coord.repo.workspacePath, empty: false } })
+  store.enableMultiRepo({ spaceId: coord.id, workspace: { id: 'ws-home', title: coord.name, path: coord.repo.workspacePath }, repoFacts: { ...coord.repo, gitRoot: coord.repo.workspacePath, empty: false } })
   bindRepo(store, root, 'AlphaBiz', 'ws-alpha', 'alpha', coord.id)
   store.setManagerSession({ spaceId: coord.id, sessionId: 'sess-manager' })
   store.setOwnerSession({ spaceId: coord.id, workspaceId: 'ws-alpha', sessionId: 'sess-owner-a' })
@@ -118,7 +118,7 @@ function snapshotFiles(dir) {
 function mainAgent(id) { return { id, session: { id, header: { id } } } }
 
 test('缺陷1：getBatchSummary 鉴权 fail-closed，拒绝跨空间/子代理/缺会话/不存在空间，允许本空间工作区与角色会话', async () => {
-  const env = setupHomeRepo()
+  const env = setupMultiRepo()
   take(env, { number: 22, sessionId: 'sess-owner-a', execSession: 'sess-exec-22' })
   await assert.rejects(env.taskReturn.getBatchSummary({ spaceId: env.space.id, agent: mainAgent('sess-foreign') }), e => e.code === 'SPACE_ACCESS_DENIED' || e.code === 'UNAUTHORIZED_SESSION')
   await assert.rejects(env.taskReturn.getBatchSummary({ spaceId: env.space.id, sessionId: 'sess-foreign' }), e => e.code === 'SPACE_ACCESS_DENIED' || e.code === 'UNAUTHORIZED_SESSION')
@@ -135,7 +135,7 @@ test('缺陷1：getBatchSummary 鉴权 fail-closed，拒绝跨空间/子代理/�
 })
 
 test('缺陷2：交接后已卸任旧执行者 sessionId 不得回传，子代理不得回传，当前执行者可回传', async () => {
-  const env = setupHomeRepo()
+  const env = setupMultiRepo()
   const rec = take(env, { number: 22, sessionId: 'sess-owner-a', execSession: 'sess-exec-old' })
   const exec = env.executionStore.getByIssue(rec.repoKey, rec.number)
   env.executionStore.update(exec.id, next => {
@@ -150,15 +150,15 @@ test('缺陷2：交接后已卸任旧执行者 sessionId 不得回传，子代�
   assert.equal(ok.accepted, true)
 })
 
-test('缺陷3：Home Repo 业务仓当前负责人可回传本仓子单，但协调仓 owner 字段不能冒充业务授权', async () => {
-  const env = setupHomeRepo()
+test('缺陷3：多仓协作业务仓当前负责人可回传本仓子单，但协调仓 owner 字段不能冒充业务授权', async () => {
+  const env = setupMultiRepo()
   take(env, { number: 22, sessionId: 'sess-manager', claimMainSession: true, execSession: 'sess-exec-22', role: 'child' })
   const res = await env.taskReturn.returnResult({ reference: 'acme-org/alpha#22', summary: '业务负责人确认本仓子单验收结果', evidence: ['https://github.com/acme-org/alpha/pull/22'], sessionId: 'sess-owner-a', agent: mainAgent('sess-owner-a') })
   assert.equal(res.accepted, true)
 })
 
 test('缺陷4：已取消工单拒绝正式回传（零写入）且不计入 totalManaged/pendingCount', async () => {
-  const env = setupHomeRepo()
+  const env = setupMultiRepo()
   take(env, { number: 21, sessionId: 'sess-owner-a', execSession: 'sess-exec-21' })
   take(env, { number: 22, sessionId: 'sess-owner-a', execSession: 'sess-exec-22' })
   // Mark #21 cancelled via intake scope cancel path or direct scope field matching production state
@@ -185,7 +185,7 @@ test('缺陷4：已取消工单拒绝正式回传（零写入）且不计入 tot
 })
 
 test('缺陷5：首次批次汇总投递失败后，同 receiptId 幂等重试补发一次汇总且不重复发单单通知', async () => {
-  const env = setupHomeRepo()
+  const env = setupMultiRepo()
   take(env, { number: 22, sessionId: 'sess-owner-a', execSession: 'sess-exec-22' })
   const origInject = env.consult.injectStatus.bind(env.consult)
   let batchAttempts = 0

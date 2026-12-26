@@ -236,7 +236,7 @@ export function buildBoardSnapshot({ spaces = [], intakes = [], executions = [],
 
   return {
     generatedAt: now.toISOString(),
-    spaces: spaces.map(space => ({ id: space.id, name: space.name, color: space.color ?? null, icon: space.icon ?? null, homeRepoMode: space.homeRepoMode === true })),
+    spaces: spaces.map(space => ({ id: space.id, name: space.name, color: space.color ?? null, icon: space.icon ?? null, multiRepoMode: space.multiRepoMode === true })),
     rows,
     supervision: supervisionStatus ?? { status: BOARD_SUPERVISION_UNAVAILABLE, label: '未接入', reason: 'no-production-service', detail: '生产监督服务未接入' },
     metrics: {

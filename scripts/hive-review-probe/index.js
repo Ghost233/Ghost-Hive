@@ -94,7 +94,7 @@ export function apply(ctx, config) {
   const space = {
     id: config.spaceId,
     name: 'Hive Review Probe Space',
-    homeRepoMode: false,
+    multiRepoMode: false,
     repo: {
       workspaceId: 'ws-review-probe',
       workspaceTitle: 'review probe checkout',

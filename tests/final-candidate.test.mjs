@@ -89,7 +89,7 @@ function makeSpace(checkout) {
   return {
     id: 'space-1',
     name: 'Alpha 单仓空间',
-    homeRepoMode: false,
+    multiRepoMode: false,
     repo: {
       workspaceId: 'ws-1',
       workspaceTitle: 'checkout',

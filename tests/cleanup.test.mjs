@@ -83,7 +83,7 @@ function repoBinding(fixture, id = 'ws-1') {
 }
 
 function makeSpace(fixture, id = 'space-1') {
-  return { id, name: 'Alpha 单仓空间', homeRepoMode: false, repo: repoBinding(fixture) }
+  return { id, name: 'Alpha 单仓空间', multiRepoMode: false, repo: repoBinding(fixture) }
 }
 
 function makeIntake(overrides = {}) {
@@ -513,7 +513,7 @@ test('the read-only preview reports decisions without deleting anything', async 
 
 test('a planned repository without a worktree, or a stale summary fingerprint, stops the round', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hive-cleanup-scope-'))
-  const space = { id: 'space-1', name: 'No binding', homeRepoMode: false }
+  const space = { id: 'space-1', name: 'No binding', multiRepoMode: false }
   const worktreeStore = openWorktreeStore(path.join(root, 'worktrees.json'))
   const mainKey = 'github.com/acme-org/service'
   const intake = makeIntake({ number: 20, repoKey: mainKey, plan: { items: [

@@ -72,7 +72,7 @@ export function resolveManagerSession(record, intakes, { store = null, workspace
   if (!workspace) return { ok: false, reason: 'main session is not a member of any registered workspace' }
   const space = store?.getSpace?.(record.spaceId) ?? null
   if (!space) return { ok: false, reason: 'space binding unavailable' }
-  const primary = space.homeRepoMode ? space.homeRepo : space.repo
+  const primary = space.multiRepoMode ? space.coordinationRepo : space.repo
   if (workspace.id !== primary?.workspaceId) return { ok: false, reason: 'main session is outside the coordinating workspace' }
   return { ok: true, sessionId: candidate, workspaceId: workspace.id }
 }
@@ -179,7 +179,7 @@ export function resolveSpaceManagerTarget({ spaceId, intakes = [], store = null,
   if (!workspaceRegistry || typeof workspaceRegistry.list !== 'function') return { ok: false, lifecycle, reason: 'native workspace registry unavailable' }
   const workspaces = workspaceRegistry.list().filter(item => Array.isArray(item?.sessionIds) && item.sessionIds.includes(sessionId))
   if (workspaces.length === 0) return { ok: false, lifecycle, reason: 'main session is not a member of any registered workspace' }
-  const primary = space.homeRepoMode ? space.homeRepo : space.repo
+  const primary = space.multiRepoMode ? space.coordinationRepo : space.repo
   const workspace = workspaces.find(item => item.id === primary?.workspaceId) ?? null
   if (!workspace) return { ok: false, lifecycle, reason: 'main session is outside the coordinating workspace' }
   return { ok: true, sessionId, workspaceId: workspace.id, lifecycle }
@@ -445,7 +445,7 @@ export function createReminderService({ ctx, stateDir, intakeStore, executionSto
       if (repos.length === 0) return { ok: false, status: 'unavailable', lifecycle, reason: 'bound repository not found in space ' + spaceId + ': ' + repoKey }
       if (repos.length > 1) return { ok: false, status: 'unavailable', lifecycle, reason: 'bound repository is ambiguous in space ' + spaceId + ': ' + repoKey }
       const repo = repos[0]
-      if (space.homeRepoMode === true && repo.workspaceId === space.homeRepo?.workspaceId) {
+      if (space.multiRepoMode === true && repo.workspaceId === space.coordinationRepo?.workspaceId) {
         return { ok: false, status: 'unavailable', lifecycle, reason: 'coordination repository is managed by the space manager, not a business repo owner: ' + repoKey }
       }
       const sessionId = resolveCurrentRoleSession({ store, executionStore, intakeStore, space, role: 'owner', repoKey })
@@ -501,7 +501,7 @@ export function createReminderService({ ctx, stateDir, intakeStore, executionSto
         return { ok: false, status: 'unavailable', lifecycle, reason: 'executor session ' + sessionId + ' is not a member of its recorded workspace ' + recordedWorkspaceId }
       }
       const thisSpaceWorkspaceIds = new Set()
-      if (nonEmptyText(space.homeRepo?.workspaceId) !== null) thisSpaceWorkspaceIds.add(space.homeRepo.workspaceId)
+      if (nonEmptyText(space.coordinationRepo?.workspaceId) !== null) thisSpaceWorkspaceIds.add(space.coordinationRepo.workspaceId)
       if (nonEmptyText(space.repo?.workspaceId) !== null) thisSpaceWorkspaceIds.add(space.repo.workspaceId)
       for (const repo of Array.isArray(space.businessRepos) ? space.businessRepos : []) {
         if (nonEmptyText(repo?.workspaceId) !== null) thisSpaceWorkspaceIds.add(repo.workspaceId)
@@ -654,7 +654,7 @@ export function createReminderService({ ctx, stateDir, intakeStore, executionSto
           const selector = nonEmptyText(repoRaw)
           if (selector === null) throw new Error('业务仓负责人唤醒必须显式指定目标仓库。')
           const resolvedRepo = resolveRepository(space, selector)
-          if (space.homeRepoMode === true && resolvedRepo.workspaceId === space.homeRepo?.workspaceId) {
+          if (space.multiRepoMode === true && resolvedRepo.workspaceId === space.coordinationRepo?.workspaceId) {
             throw new Error('多仓空间的协调仓由空间主管负责，不能作为业务仓负责人唤醒目标；请改用空间主管角色。')
           }
           targetRepoKey = repositoryKey(resolvedRepo)

@@ -75,7 +75,7 @@ export function createSuggestionService({
     }
     if (repo?.owner?.sessionId === session && current(repo)) return 'owner'
     const claim = resolveSpaceManagerClaim(space, intakeStore?.listTakeovers?.() ?? [])
-    if (claim.sessionId === session && current(space.homeRepoMode ? space.homeRepo : space.repo)) return 'manager'
+    if (claim.sessionId === session && current(space.multiRepoMode ? space.coordinationRepo : space.repo)) return 'manager'
     throw createCodedError('仅目标仓登记的仓库负责人或本空间主管可以提出或收集改进建议证据。', 'SUGGESTION_FORBIDDEN')
   }
 

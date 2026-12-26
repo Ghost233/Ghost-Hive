@@ -102,7 +102,7 @@ export async function apply(ctx, config) {
     owner: { id: 'owner-model-limit', role: 'repo-owner', displayName: 'Model Limit Owner', createdAt: now, sessionId: null },
     boundAt: now,
   }
-  const seeded = { version: 1, spaces: [{ id: config.spaceId, name: 'Hive Model Limit Probe Space', homeRepoMode: false, createdAt: now, updatedAt: now, repo: binding }] }
+  const seeded = { version: 1, spaces: [{ id: config.spaceId, name: 'Hive Model Limit Probe Space', multiRepoMode: false, createdAt: now, updatedAt: now, repo: binding }] }
   fs.writeFileSync(path.join(stateDir, 'spaces.json'), JSON.stringify(seeded, null, 2) + '\n', { mode: 0o600 })
 
   const spaceStore = openHiveStore(path.join(stateDir, 'spaces.json'))

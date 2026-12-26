@@ -12,7 +12,7 @@ const NOW = '2026-12-21T00:00:00Z'
 
 function boundSpace(repoPath) {
   return {
-    id: 'space-1', name: 'Alpha 单仓空间', homeRepoMode: false,
+    id: 'space-1', name: 'Alpha 单仓空间', multiRepoMode: false,
     repo: {
       workspaceId: 'ws-1', workspacePath: repoPath, repoName: 'service-alpha',
       remote: { name: 'origin', url: BASE + '.git', host: 'github.com', owner: 'acme-org', repo: 'service-alpha' },

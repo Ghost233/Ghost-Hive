@@ -28,7 +28,7 @@ function setup(t) {
   const mainPath = path.join(root, 'main')
   fs.mkdirSync(mainPath, { recursive: true })
   const space = {
-    id: 'space-1', name: '复用空间', homeRepoMode: false,
+    id: 'space-1', name: '复用空间', multiRepoMode: false,
     repo: {
       workspaceId: 'ws-1', workspacePath: mainPath, repoName: REPO,
       remote: { name: 'origin', url: `https://github.com/${OWNER}/${REPO}.git`, host: 'github.com', owner: OWNER, repo: REPO },

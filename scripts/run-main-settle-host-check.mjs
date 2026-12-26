@@ -490,7 +490,7 @@ async function runIsolatedCleanupReclaim({ root, check, record }) {
   fs.mkdirSync(isoRoot, { recursive: true })
   const home = await isoFixture(isoRoot, 'service')
   const biz = await isoFixture(isoRoot, 'other')
-  const space = { id: 'space-iso-cleanup', name: '隔离清理模块空间', homeRepoMode: true, homeRepo: isoBinding(home), businessRepos: [isoBinding(biz)] }
+  const space = { id: 'space-iso-cleanup', name: '隔离清理模块空间', multiRepoMode: true, coordinationRepo: isoBinding(home), businessRepos: [isoBinding(biz)] }
   const mainKey = home.repoKey
   const plan = { items: [
     { role: 'root', included: true, cancelled: false, key: mainKey + '#20', repoKey: mainKey },
@@ -857,14 +857,14 @@ async function main() {
 
     mark('import production ledgers into the isolated state dir (spaces/intakes/final-candidates)')
     const hiveStore = openHiveStore(path.join(stateDir, 'spaces.json'))
-    const spaceCreated = hiveStore.createSpace({ name: 'Host Main Settle Space', homeRepoMode: true })
+    const spaceCreated = hiveStore.createSpace({ name: 'Host Main Settle Space', multiRepoMode: true })
     const facts = (repoName, root) => ({
       repoName, gitRoot: root,
       remote: { name: 'origin', url: 'https://github.com/' + OWNER + '/' + repoName + '.git', host: 'github.com', owner: OWNER, repo: repoName },
       account: { status: 'verified', login: 'alice', host: 'github.com' },
       devBranch: { name: TARGET, source: 'local', ref: 'refs/heads/' + TARGET, remote: null },
     })
-    hiveStore.enableHomeRepo({ spaceId: spaceCreated.id, workspace: { id: armed.homeWorkspaceId, path: service.checkout, title: 'service checkout' }, repoFacts: facts(REPO_NAME, service.checkout) })
+    hiveStore.enableMultiRepo({ spaceId: spaceCreated.id, workspace: { id: armed.homeWorkspaceId, path: service.checkout, title: 'service checkout' }, repoFacts: facts(REPO_NAME, service.checkout) })
     hiveStore.bindWorkspace({ spaceId: spaceCreated.id, workspace: { id: armed.businessWorkspaceId, path: other.checkout, title: 'other checkout' }, repoFacts: facts(BUSINESS_REPO, other.checkout) })
     const space = hiveStore.getSpace(spaceCreated.id)
     const refOf = (repoName, number) => ({ repoKey: 'github.com/' + OWNER + '/' + repoName, host: 'github.com', owner: OWNER, repo: repoName, number, key: 'github.com/' + OWNER + '/' + repoName + '#' + number, url: 'https://github.com/' + OWNER + '/' + repoName + '/issues/' + number })

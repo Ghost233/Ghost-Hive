@@ -48,7 +48,7 @@ function makeSpace(workspacePath, overrides = {}) {
   return {
     id: 'space-1',
     name: 'Alpha 单仓空间',
-    homeRepoMode: false,
+    multiRepoMode: false,
     repo: {
       workspaceId: 'ws-1',
       workspacePath,
@@ -1005,8 +1005,8 @@ test('独立业务单从原工作区直提、精确批准和合入，不取得�
   const candidate = await commitFile(scene.worktree, 'feature.js', 'export const ok = true\n', 'feat: candidate')
   await scene.passReviewAt()
   const repo = scene.space.repo
-  const space = { ...scene.space, homeRepoMode: true, repo: null, managerSessionId: 'coord-manager',
-    homeRepo: { workspaceId: 'coord', workspacePath: scene.root }, businessRepos: [repo] }
+  const space = { ...scene.space, multiRepoMode: true, repo: null, managerSessionId: 'coord-manager',
+    coordinationRepo: { workspaceId: 'coord', workspacePath: scene.root }, businessRepos: [repo] }
   const intakeStore = openIntakeStore(path.join(scene.root, 'independent.json'))
   const issue = { ...scene.intake, state: 'OPEN', labels: [] }
   const standalone = classifyStandaloneTakeover({ space, repo, sessionId: 'session-main-1' })

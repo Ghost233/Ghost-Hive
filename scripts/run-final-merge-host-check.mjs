@@ -416,7 +416,7 @@ async function main() {
 
     mark('scene: candidate A + native test + review + #38 unique final PR')
     const space = {
-      id: SPACE_ID, name: 'Hive Approval Probe Space', homeRepoMode: false,
+      id: SPACE_ID, name: 'Hive Approval Probe Space', multiRepoMode: false,
       repo: {
         workspaceId: 'ws-pending', workspaceTitle: 'checkout', workspacePath: scene.checkout,
         repoName: REPO_NAME, displayName: REPO_NAME,

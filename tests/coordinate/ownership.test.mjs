@@ -19,15 +19,15 @@ function repo(workspaceId, path, fullName, ownerId) {
 
 function space() {
   return {
-    id: 'space-1', name: '迭代协调空间', homeRepoMode: true,
-    homeRepo: repo('ws-coord', '/repo/coord', COORD, 'owner-coord'),
+    id: 'space-1', name: '迭代协调空间', multiRepoMode: true,
+    coordinationRepo: repo('ws-coord', '/repo/coord', COORD, 'owner-coord'),
     businessRepos: [repo('ws-service', '/repo/service', SERVICE, 'owner-service')],
   }
 }
 
 function entry(reference, boundSpace = space()) {
   const ref = parseIssueReference(reference)
-  const all = [boundSpace.homeRepo, ...(boundSpace.businessRepos ?? [])].filter(Boolean)
+  const all = [boundSpace.coordinationRepo, ...(boundSpace.businessRepos ?? [])].filter(Boolean)
   const target = all.find(item => item.remote && `github.com/${item.remote.owner}/${item.remote.repo}` === ref.repoKey) ?? null
   return {
     ref, repo: target,

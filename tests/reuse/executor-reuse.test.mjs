@@ -25,7 +25,7 @@ async function commitFile(worktree, name, content) {
   return git(worktree, ['rev-parse', 'HEAD'])
 }
 const REPO = 'github.com/acme-org/service'
-const SPACE = { id: 'space-1', name: 'Alpha', homeRepoMode: false, repo: { workspaceId: 'ws-main', workspacePath: '/tmp/main', remote: { name: 'origin', url: 'https://github.com/acme-org/service.git', host: 'github.com', owner: 'acme-org', repo: 'service' }, account: { status: 'verified', login: 'alice', host: 'github.com' }, devBranch: { name: 'dev', source: 'local', ref: 'refs/heads/dev', remote: null } } }
+const SPACE = { id: 'space-1', name: 'Alpha', multiRepoMode: false, repo: { workspaceId: 'ws-main', workspacePath: '/tmp/main', remote: { name: 'origin', url: 'https://github.com/acme-org/service.git', host: 'github.com', owner: 'acme-org', repo: 'service' }, account: { status: 'verified', login: 'alice', host: 'github.com' }, devBranch: { name: 'dev', source: 'local', ref: 'refs/heads/dev', remote: null } } }
 function intake(number, extra = {}) {
   return { id: 'intake-' + number, spaceId: SPACE.id, spaceName: SPACE.name, mainSessionId: 'main-1', repoKey: REPO, host: 'github.com', owner: 'acme-org', repo: 'service', number, url: 'https://github.com/acme-org/service/issues/' + number, title: 'Ticket ' + number, issueState: 'OPEN', takeover: { state: 'taken-over', takenOverAt: '2026-12-25T10:00:00.000Z', sessionId: 'main-1', model: null }, startIntent: { requested: true }, queue: { ready: true }, ...extra }
 }

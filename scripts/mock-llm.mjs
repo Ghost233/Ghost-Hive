@@ -131,11 +131,11 @@ function planFor(marker, workspacePaths) {
     case 'HIVE-E2E-BIND-BETA': return { name: 'hive_bind_workspace', arguments: { spaceId: '{{betaSpaceId}}', workspacePath: workspacePaths.alpha, devBranch: 'dev' } }
     case 'HIVE-E2E-CREATE-GAMMA': return { name: 'hive_create_space', arguments: { name: 'Gamma 冲突空间' } }
     case 'HIVE-E2E-LIST': return { name: 'hive_list_spaces', arguments: {} }
-    case 'HIVE-MR-CREATE-A': return { name: 'hive_create_space', arguments: { name: 'Work A 多仓空间', homeRepoMode: true } }
+    case 'HIVE-MR-CREATE-A': return { name: 'hive_create_space', arguments: { name: 'Work A 多仓空间', multiRepoMode: true } }
     case 'HIVE-MR-CREATE-B': return { name: 'hive_create_space', arguments: { name: 'Upgrade B 单仓空间' } }
     case 'HIVE-MR-CREATE-SINGLE': return { name: 'hive_create_space', arguments: { name: 'Single 单仓空间' } }
-    case 'HIVE-MR-CREATE-NO-COORD': return { name: 'hive_create_space', arguments: { name: 'NoCoord 未指定协调仓', homeRepoMode: true } }
-    case 'HIVE-MR-ENABLE-A': return { name: 'hive_enable_home_repo', arguments: { spaceId: '{{space:Work A 多仓空间}}', workspacePath: workspacePaths.coordA, devBranch: 'origin/dev' } }
+    case 'HIVE-MR-CREATE-NO-COORD': return { name: 'hive_create_space', arguments: { name: 'NoCoord 未指定协调仓', multiRepoMode: true } }
+    case 'HIVE-MR-ENABLE-A': return { name: 'hive_enable_multi_repo', arguments: { spaceId: '{{space:Work A 多仓空间}}', workspacePath: workspacePaths.coordA, devBranch: 'origin/dev' } }
     case 'HIVE-MR-BIND-A1': return { name: 'hive_bind_workspace', arguments: { spaceId: '{{space:Work A 多仓空间}}', workspacePath: workspacePaths.serviceA, devBranch: 'origin/dev' } }
     case 'HIVE-MR-BIND-A2': return { name: 'hive_bind_workspace', arguments: { spaceId: '{{space:Work A 多仓空间}}', workspacePath: workspacePaths.serviceOther, devBranch: 'origin/dev' } }
     case 'HIVE-MR-RESOLVE-MAIN-A': return { name: 'hive_resolve_issue_owner', arguments: { spaceId: '{{space:Work A 多仓空间}}', issueNumber: 17, kind: 'main' } }
@@ -144,7 +144,7 @@ function planFor(marker, workspacePaths) {
     case 'HIVE-MR-RESOLVE-BIZ-OTHER': return { name: 'hive_resolve_issue_owner', arguments: { spaceId: '{{space:Work A 多仓空间}}', issueNumber: 17, kind: 'business', repository: 'other-org/service' } }
     case 'HIVE-MR-RESOLVE-WRONG-MAIN': return { name: 'hive_resolve_issue_owner', arguments: { spaceId: '{{space:Work A 多仓空间}}', issueNumber: 17, kind: 'main', repository: 'acme-org/service' } }
     case 'HIVE-MR-BIND-B-SINGLE': return { name: 'hive_bind_workspace', arguments: { spaceId: '{{space:Upgrade B 单仓空间}}', workspacePath: workspacePaths.serviceCopy, devBranch: 'origin/dev' } }
-    case 'HIVE-MR-UPGRADE-B': return { name: 'hive_enable_home_repo', arguments: { spaceId: '{{space:Upgrade B 单仓空间}}' } }
+    case 'HIVE-MR-UPGRADE-B': return { name: 'hive_enable_multi_repo', arguments: { spaceId: '{{space:Upgrade B 单仓空间}}' } }
     case 'HIVE-MR-RESOLVE-B': return { name: 'hive_resolve_issue_owner', arguments: { spaceId: '{{space:Upgrade B 单仓空间}}', issueNumber: 17, kind: 'business', repository: 'acme-org/service' } }
     case 'HIVE-MR-RESOLVE-B-MAIN': return { name: 'hive_resolve_issue_owner', arguments: { spaceId: '{{space:Upgrade B 单仓空间}}', issueNumber: 17, kind: 'main' } }
     case 'HIVE-MR-BIND-SINGLE': return { name: 'hive_bind_workspace', arguments: { spaceId: '{{space:Single 单仓空间}}', workspacePath: workspacePaths.standalone, devBranch: 'origin/dev' } }
@@ -160,8 +160,8 @@ function planFor(marker, workspacePaths) {
     case 'HIVE-E2E-CONSULT-PAIR-A': return { name: 'hive_consult_owner', arguments: { spaceId: '{{alphaSpaceId}}', consultId: 'consult-pair-a', question: 'service-alpha 的缓存隔离策略是什么？', requesterLabel: '用户主会话' } }
     case 'HIVE-E2E-CONSULT-SELF': return { name: 'hive_consult_owner', arguments: { spaceId: '{{alphaSpaceId}}', consultId: 'consult-self-loop', question: '请对自己发起咨询并继续开发' } }
     case 'HIVE-E2E-CONSULT-DELEGATE': return { name: 'hive_consult_owner', arguments: { spaceId: '{{alphaSpaceId}}', consultId: 'consult-delegate', question: '请委派只读子代理调查仓库说明并汇总', requesterLabel: '用户主会话' } }
-    case 'HIVE-COORD-CREATE-SPACE': return { name: 'hive_create_space', arguments: { name: '迭代协调演示空间', homeRepoMode: true } }
-    case 'HIVE-COORD-ENABLE': return { name: 'hive_enable_home_repo', arguments: { spaceId: '{{space:迭代协调演示空间}}', workspacePath: workspacePaths.coord, devBranch: 'origin/dev' } }
+    case 'HIVE-COORD-CREATE-SPACE': return { name: 'hive_create_space', arguments: { name: '迭代协调演示空间', multiRepoMode: true } }
+    case 'HIVE-COORD-ENABLE': return { name: 'hive_enable_multi_repo', arguments: { spaceId: '{{space:迭代协调演示空间}}', workspacePath: workspacePaths.coord, devBranch: 'origin/dev' } }
     case 'HIVE-COORD-BIND': return { name: 'hive_bind_workspace', arguments: { spaceId: '{{space:迭代协调演示空间}}', workspacePath: workspacePaths.service, devBranch: 'origin/dev' } }
     case 'HIVE-COORD-TAKEOVER': return { name: 'hive_takeover_issue', arguments: { reference: 'acme-org/hive-coord#101' } }
     case 'HIVE-COORD-PLAN-DISCUSS': return { name: 'hive_plan_iteration', arguments: { spaceId: '{{space:迭代协调演示空间}}', references: ['acme-org/hive-coord#101', 'acme-org/hive-coord#102', 'acme-org/service-alpha#201', 'acme-org/service-alpha#202'] } }

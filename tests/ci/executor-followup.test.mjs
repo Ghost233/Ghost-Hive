@@ -48,7 +48,7 @@ function makeHarness(t) {
       takeover: { state: 'taken-over', takenOverAt: '2026-12-25T00:00:00.000Z', sessionId: 'session-main', model: null },
     },
     space: {
-      id: 'space-a', name: '工作', homeRepoMode: false,
+      id: 'space-a', name: '工作', multiRepoMode: false,
       repo: {
         workspaceId: 'ws-main', workspaceTitle: 'checkout', workspacePath: checkout,
         repoName: 'service-alpha', displayName: 'service-alpha',

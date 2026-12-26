@@ -736,13 +736,13 @@ window.__ModuleLoader__.load({
         swarmEmpty: '暂无匹配工单',
         savedRepo: '仓库配置已保存，仓库归属与凭据未变更。',
         modeSingle: '单仓',
-        modeHome: 'Home Repo 多仓',
+        modeMulti: '多仓协作',
         unbound: '未绑定',
         coordination: '协调工作区',
         coordinationHint: '指定协调工作区后才能绑定业务仓库；主单归属协调仓。',
         emptyCoordinationHint: '空仓库无提交、无分支时可作为协调仓绑定：先核实 GitHub 身份；不设负责人、开发分支或模板。',
-        enableHome: '启用 Home Repo 多仓模式',
-        promoteHome: '将当前仓库升级为协调仓',
+        enableMulti: '启用多仓协作模式',
+        promoteCoordination: '将当前仓库升级为协调仓',
         businessRepos: '业务仓库',
         repositories: '仓库列表',
         addRepo: '绑定业务工作区',
@@ -1116,7 +1116,7 @@ window.__ModuleLoader__.load({
         wizStepWelcome: '欢迎',
         wizStepModels: '模型与推理强度',
         wizStepSupervision: '监督',
-        wizStepSpaces: '空间与 Home Repo',
+        wizStepSpaces: '空间与协调仓库',
         wizStepFinish: '完成',
         wizWelcomeTitle: '复用现有配置，确认后即可到达看板',
         wizWelcomeBody: '向导只确认宿主已有的模型、监督与空间绑定，不扫描目录、不要求给节点命名，也不会接管工单或启动开发。任何一步都可以跳过，稍后在对应页面补做。',
@@ -1136,9 +1136,9 @@ window.__ModuleLoader__.load({
         wizSupervisionBody: '监督尚未接入生产看板；接入后按工单开关。此处仅确认现状，不做修改。',
         wizSupervisionStatus: '状态',
         wizSupervisionUnavailable: '未接入',
-        wizSpacesTitle: '确认空间与 Home Repo 绑定',
+        wizSpacesTitle: '确认空间与协调仓库 绑定',
         wizSpacesBody: '以下绑定来自现有项目空间配置，不扫描目录。需要新建空间或绑定工作区时，点「前往项目空间页」手动完成；这不算跳过，绑定后点「继续首次设置」回到本向导原步骤。',
-        wizSpacesNone: '尚无已绑定空间。可稍后在项目空间页创建单仓空间或 Home Repo 多仓空间，并手动绑定已有原生工作区。',
+        wizSpacesNone: '尚无已绑定空间。可稍后在项目空间页创建单仓空间或多仓协作空间，并手动绑定已有原生工作区。',
         wizGoSpaces: '前往项目空间页',
         wizFinishTitle: '完成首次设置',
         wizFinishBody: '确认以上内容后即可进入任务看板；跳过也可以，之后可随时从看板继续本向导。',
@@ -1554,13 +1554,13 @@ window.__ModuleLoader__.load({
         swarmEmpty: 'No matching issues',
         savedRepo: 'Repository settings saved; ownership and credentials were not changed.',
         modeSingle: 'Single repo',
-        modeHome: 'Home Repo multi-repo',
+        modeMulti: 'multi-repo',
         unbound: 'Unbound',
         coordination: 'Coordination workspace',
         coordinationHint: 'Designate a coordination workspace before binding business repositories; main issues belong to it.',
         emptyCoordinationHint: 'An empty repository with no commits or branches can serve as coordination: verify its GitHub identity first; no owner, development branch, or template is created.',
-        enableHome: 'Enable Home Repo multi-repo mode',
-        promoteHome: 'Promote current repository as coordination repo',
+        enableMulti: 'Enable multi-repo mode',
+        promoteCoordination: 'Promote current repository as coordination repo',
         businessRepos: 'Business repositories',
         repositories: 'Repositories',
         addRepo: 'Bind business workspace',
@@ -1934,7 +1934,7 @@ window.__ModuleLoader__.load({
         wizStepWelcome: 'Welcome',
         wizStepModels: 'Models & reasoning effort',
         wizStepSupervision: 'Supervision',
-        wizStepSpaces: 'Spaces & Home Repo',
+        wizStepSpaces: 'Spaces & Coordination Repository',
         wizStepFinish: 'Finish',
         wizWelcomeTitle: 'Reuse existing configuration and reach the board after confirming',
         wizWelcomeBody: 'This wizard only confirms the Host models, supervision and space bindings that already exist. It never scans directories, never asks you to name nodes, and never takes over issues or starts development. Every step can be skipped and completed later on its own page.',
@@ -1954,9 +1954,9 @@ window.__ModuleLoader__.load({
         wizSupervisionBody: 'Supervision is not wired into the production board yet; it switches per issue once connected. This step only confirms the status.',
         wizSupervisionStatus: 'Status',
         wizSupervisionUnavailable: 'Not connected',
-        wizSpacesTitle: 'Confirm space and Home Repo bindings',
+        wizSpacesTitle: 'Confirm space and coordination repository bindings',
         wizSpacesBody: 'Bindings come from the existing project spaces; nothing is scanned. Use Open Project spaces to create or bind manually; that is not a skip — afterwards choose Continue first-time setup to return to this step.',
-        wizSpacesNone: 'No bound spaces yet. Create a single-repo or Home Repo space on the Project spaces page later and bind an existing registered workspace.',
+        wizSpacesNone: 'No bound spaces yet. Create a single-repo or multi-repo space on the Project spaces page later and bind an existing registered workspace.',
         wizGoSpaces: 'Open Project spaces',
         wizFinishTitle: 'Finish first-time setup',
         wizFinishBody: 'Confirm the items above to enter the task board; skipping is fine too — you can resume this wizard from the board at any time.',
@@ -2389,12 +2389,12 @@ window.__ModuleLoader__.load({
 
     function repoListOf(space) {
       if (!space) return []
-      if (space.homeRepoMode) return [space.homeRepo, ...(space.businessRepos ?? [])].filter(Boolean)
+      if (space.multiRepoMode) return [space.coordinationRepo, ...(space.businessRepos ?? [])].filter(Boolean)
       return space.repo ? [space.repo] : []
     }
 
     function repoRole(space, repo) {
-      if (space.homeRepoMode) return repo.workspaceId === space.homeRepo?.workspaceId ? 'coord' : 'business'
+      if (space.multiRepoMode) return repo.workspaceId === space.coordinationRepo?.workspaceId ? 'coord' : 'business'
       return 'single'
     }
 
@@ -2502,7 +2502,7 @@ window.__ModuleLoader__.load({
       const [name, setName] = useState('')
       const [icon, setIcon] = useState(options.icons[0] ?? 'hive')
       const [color, setColor] = useState(options.colors[0] ?? '#4176e6')
-      const [homeRepoMode, setHomeRepoMode] = useState(false)
+      const [multiRepoMode, setMultiRepoMode] = useState(false)
       const [error, setError] = useState(null)
       const formRef = useRef(null)
       const headingId = useId()
@@ -2515,7 +2515,7 @@ window.__ModuleLoader__.load({
         event.preventDefault()
         if (!event.currentTarget.checkValidity()) { event.currentTarget.reportValidity(); return }
         setError(null)
-        try { await onSubmit({ name: name.trim(), homeRepoMode, icon, color }) } catch (err) { setError(err.message) }
+        try { await onSubmit({ name: name.trim(), multiRepoMode, icon, color }) } catch (err) { setError(err.message) }
       }
       return h('section', { className: 'hive-card', 'aria-labelledby': headingId },
         h('div', { className: 'hive-card-head' },
@@ -2524,7 +2524,7 @@ window.__ModuleLoader__.load({
         h('form', { ref: formRef, className: 'hive-form', onSubmit: submit, 'aria-labelledby': headingId, noValidate: false },
           h(SpaceAppearanceFields, { t, icons: options.icons, colors: options.colors, name, setName, icon, setIcon, color, setColor, nameId, iconId, colorId }),
           h('div', { className: 'hive-field' },
-            h('div', { className: 'hive-check-row' }, h('input', { id: modeId, name: 'homeRepoMode', type: 'checkbox', checked: homeRepoMode, onChange: e => setHomeRepoMode(e.target.checked) }), h('label', { className: 'hive-label', htmlFor: modeId }, t('enableHome')))),
+            h('div', { className: 'hive-check-row' }, h('input', { id: modeId, name: 'multiRepoMode', type: 'checkbox', checked: multiRepoMode, onChange: e => setMultiRepoMode(e.target.checked) }), h('label', { className: 'hive-label', htmlFor: modeId }, t('enableMulti')))),
           error ? h('p', { className: 'hive-error', role: 'alert' }, error) : null,
           h('div', null, h('button', { type: 'submit', className: 'hive-btn hive-btn-primary', disabled: busy }, busy ? t('saving') : t('createSubmit')))))
     }
@@ -2606,14 +2606,14 @@ window.__ModuleLoader__.load({
         setBusy(true)
         setError(null)
         try {
-          if (mode === 'coordination') await onBound('enableHomeRepo', { spaceId: space.id, workspaceId, ...(emptyCoordination ? {} : { devBranch }) })
+          if (mode === 'coordination') await onBound('enableMultiRepo', { spaceId: space.id, workspaceId, ...(emptyCoordination ? {} : { devBranch }) })
           else await onBound('bindWorkspace', { spaceId: space.id, workspaceId, devBranch, displayName: displayName.trim() })
         } catch (err) { setError(err.message); setBusy(false) }
       }
       return h('section', { className: 'hive-card', 'aria-labelledby': headingId },
         h('div', { className: 'hive-card-head' },
           h('div', null,
-            h('h2', { className: 'hive-card-title', id: headingId }, mode === 'coordination' ? t('coordination') : space.homeRepoMode ? t('addRepo') : t('bindWorkspace')),
+            h('h2', { className: 'hive-card-title', id: headingId }, mode === 'coordination' ? t('coordination') : space.multiRepoMode ? t('addRepo') : t('bindWorkspace')),
             mode === 'coordination' ? h('p', { className: 'hive-card-desc' }, t('coordinationHint')) : null),
           onCancel ? h('button', { type: 'button', className: 'hive-btn', onClick: onCancel }, t('cancel')) : null),
         candidates.length === 0 ? h('p', { className: 'hive-empty' }, t('noWorkspace')) : h('form', { ref: formRef, className: 'hive-form', onSubmit: submit, 'aria-labelledby': headingId },
@@ -2740,7 +2740,7 @@ window.__ModuleLoader__.load({
     function ManagerChat({ t, space, callRemote, openSession }) {
       const [opening, setOpening] = useState(false)
       const [error, setError] = useState(null)
-      const repo = space.homeRepoMode ? space.homeRepo : space.repo
+      const repo = space.multiRepoMode ? space.coordinationRepo : space.repo
       const info = space.managerChat
       const open = async () => {
         setOpening(true)
@@ -2777,22 +2777,22 @@ window.__ModuleLoader__.load({
         h(ManagerChat, { t, space, callRemote, openSession }),
         notice ? h('p', { className: 'hive-notice', role: 'status' }, notice) : null,
         h(SpaceInfoForm, { key: space.id, t, space, options: snapshot.options, busy, onSave: args => run('updateSpace', args, t('savedSpace')) }),
-        space.homeRepoMode && !space.homeRepo
+        space.multiRepoMode && !space.coordinationRepo
           ? h(BindWorkspaceForm, { key: space.id + ':coord', t, space, workspaces: snapshot.workspaces, mode: 'coordination', callRemote, onBound: (m, a) => run(m, a, t('savedSpace')) })
           : null,
-        !space.homeRepoMode && !space.repo
+        !space.multiRepoMode && !space.repo
           ? h(BindWorkspaceForm, { key: space.id + ':single', t, space, workspaces: snapshot.workspaces, mode: 'single', callRemote, onBound: (m, a) => run(m, a, t('savedRepo')) })
           : null,
-        !space.homeRepoMode && space.repo
+        !space.multiRepoMode && space.repo
           ? h('section', { className: 'hive-card' },
               h('div', { className: 'hive-card-head' },
-                h('div', null, h('h2', { className: 'hive-card-title' }, t('enableHome')), h('p', { className: 'hive-card-desc' }, t('coordinationHint'))),
-                h('button', { type: 'button', className: 'hive-btn', disabled: busy, onClick: () => run('enableHomeRepo', { spaceId: space.id }, t('savedSpace')) }, t('promoteHome')))) : null,
+                h('div', null, h('h2', { className: 'hive-card-title' }, t('enableMulti')), h('p', { className: 'hive-card-desc' }, t('coordinationHint'))),
+                h('button', { type: 'button', className: 'hive-btn', disabled: busy, onClick: () => run('enableMultiRepo', { spaceId: space.id }, t('savedSpace')) }, t('promoteCoordination')))) : null,
         h('div', { className: 'hive-card-head' },
           h('div', null,
             h('h2', { className: 'hive-card-title' }, `${t('repositories')} (${repos.length})`),
-            space.homeRepoMode ? h('p', { className: 'hive-card-desc' }, `${t('roleCoord')} ${space.homeRepo ? 1 : 0} · ${t('roleBusiness')} ${space.businessRepos.length}`) : null),
-          space.homeRepoMode && space.homeRepo && !adding ? h('button', { type: 'button', className: 'hive-btn hive-btn-primary', onClick: () => setAdding(true) }, t('addRepo')) : null),
+            space.multiRepoMode ? h('p', { className: 'hive-card-desc' }, `${t('roleCoord')} ${space.coordinationRepo ? 1 : 0} · ${t('roleBusiness')} ${space.businessRepos.length}`) : null),
+          space.multiRepoMode && space.coordinationRepo && !adding ? h('button', { type: 'button', className: 'hive-btn hive-btn-primary', onClick: () => setAdding(true) }, t('addRepo')) : null),
         repos.length === 0 ? h('div', { className: 'hive-panel hive-empty' }, t('unbound')) : repos.map(repo => h(RepoCard, {
           key: repo.workspaceId, t, space, repo, busy, callRemote, openSession, startConsult,
           onSave: args => run('updateRepository', args, t('savedRepo')),
@@ -2845,7 +2845,7 @@ window.__ModuleLoader__.load({
                   h('span', { className: 'hive-swatch', style: { background: space.color ?? '#4176e6' } }, h(Glyph, { name: space.icon ?? 'hive', size: 18 })),
                   h('span', { className: 'hive-space-item-text' },
                     h('span', { className: 'hive-space-item-name' }, space.name),
-                    h('span', { className: 'hive-space-item-meta' }, `${space.homeRepoMode ? t('modeHome') : t('modeSingle')} · ${count} ${t('repoBoundCount')}`)))
+                    h('span', { className: 'hive-space-item-meta' }, `${space.multiRepoMode ? t('modeMulti') : t('modeSingle')} · ${count} ${t('repoBoundCount')}`)))
               })),
             creating ? h(CreateSpaceForm, {
               t, options: snapshot.options, busy,
@@ -4594,7 +4594,7 @@ window.__ModuleLoader__.load({
               h('label', { className: 'hive-label', htmlFor: receiverRepoId }, t('reminderRuleWakeRepo')),
               h('select', { id: receiverRepoId, className: 'hive-select', value: receiverRepo, required: true, onChange: e => setReceiverRepo(e.target.value) },
                 h('option', { value: '' }, t('reminderRuleWakeRepoPlaceholder')),
-                (allSpaces.find(space => space.id === eventSpaceId)?.repos ?? []).filter(repo => !repo.isHomeRepo).map(repo => h('option', { key: repo.key, value: repo.key }, repo.label ?? repo.key)))) : null,
+                (allSpaces.find(space => space.id === eventSpaceId)?.repos ?? []).filter(repo => !repo.isCoordinationRepo).map(repo => h('option', { key: repo.key, value: repo.key }, repo.label ?? repo.key)))) : null,
             eventSpaceId && recipient === 'executor' ? h('div', { className: 'hive-field' },
               h('label', { className: 'hive-label', htmlFor: receiverTicketId }, t('reminderRuleWakeTicket')),
               h('input', { id: receiverTicketId, className: 'hive-input', value: receiverTicket, placeholder: t('reminderRuleWakeTicketPlaceholder'), onChange: e => setReceiverTicket(e.target.value) }),

@@ -51,12 +51,12 @@ function repoFacts(dir, repoName) {
 }
 
 function bindMultiRepoSpace(store, root, name = '项目空间') {
-  const space = store.createSpace({ name, homeRepoMode: true })
+  const space = store.createSpace({ name, multiRepoMode: true })
   const coordDir = path.join(root, 'coord')
   const apiDir = path.join(root, 'api-doc')
   const protoDir = path.join(root, 'proto')
   for (const dir of [coordDir, apiDir, protoDir]) fs.mkdirSync(dir, { recursive: true })
-  store.enableHomeRepo({ spaceId: space.id, workspace: { id: 'ws-coord', title: '协调仓', path: coordDir }, repoFacts: repoFacts(coordDir, 'coord') })
+  store.enableMultiRepo({ spaceId: space.id, workspace: { id: 'ws-coord', title: '协调仓', path: coordDir }, repoFacts: repoFacts(coordDir, 'coord') })
   store.bindWorkspace({ spaceId: space.id, workspace: { id: 'ws-api', title: 'API-Doc 工作区', path: apiDir }, repoFacts: repoFacts(apiDir, 'API-Doc') })
   store.bindWorkspace({ spaceId: space.id, workspace: { id: 'ws-proto', title: 'Proto 工作区', path: protoDir }, repoFacts: repoFacts(protoDir, 'Proto') })
   return { space: store.getSpace(space.id), coordDir, apiDir, protoDir }
@@ -258,7 +258,7 @@ test('legacy owner records get in-memory defaults without rewriting spaces.json 
     const legacy = {
       version: 1,
       spaces: [{
-        id: 'space-a', name: 'A', homeRepoMode: false, createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z',
+        id: 'space-a', name: 'A', multiRepoMode: false, createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z',
         repo: { workspaceId: 'ws-1', workspacePath: '/repo', owner: { id: 'owner-a', role: 'repo-owner', displayName: 'A 仓库负责人', createdAt: '2026-01-01T00:00:00.000Z', sessionId: null } },
       }],
     }
@@ -384,7 +384,7 @@ test('API-Doc and Proto owners are configured independently with one stable uniq
   store.setOwnerSession({ spaceId: space.id, workspaceId: 'ws-api', sessionId: 'session-api-owner' })
   store.setOwnerSession({ spaceId: space.id, workspaceId: 'ws-proto', sessionId: 'session-proto-owner' })
   const before = store.getSpace(space.id)
-  const [coordBefore, apiBefore, protoBefore] = [before.homeRepo, ...before.businessRepos]
+  const [coordBefore, apiBefore, protoBefore] = [before.coordinationRepo, ...before.businessRepos]
   assert.equal(before.businessRepos.length, 2)
   assert.equal(new Set([coordBefore.owner.id, apiBefore.owner.id, protoBefore.owner.id]).size, 3)
 
@@ -396,7 +396,7 @@ test('API-Doc and Proto owners are configured independently with one stable uniq
     responsibility: '负责 API 文档维护。',
     supplement: '先核对接口契约。',
   })
-  const [coordAfterApi, apiAfter, protoAfterApi] = [afterApi.homeRepo, ...afterApi.businessRepos]
+  const [coordAfterApi, apiAfter, protoAfterApi] = [afterApi.coordinationRepo, ...afterApi.businessRepos]
   assert.deepEqual(coordAfterApi, coordBefore)
   assert.deepEqual(protoAfterApi, protoBefore)
   assert.equal(apiAfter.owner.id, apiBefore.owner.id)
@@ -415,7 +415,7 @@ test('API-Doc and Proto owners are configured independently with one stable uniq
     responsibility: '负责 Proto 协议评审。',
     supplement: '',
   })
-  const [coordAfterProto, apiAfterProto, protoAfter] = [afterProto.homeRepo, ...afterProto.businessRepos]
+  const [coordAfterProto, apiAfterProto, protoAfter] = [afterProto.coordinationRepo, ...afterProto.businessRepos]
   assert.deepEqual(coordAfterProto, coordAfterApi)
   assert.deepEqual(apiAfterProto, apiAfter)
   assert.equal(protoAfter.owner.id, protoBefore.owner.id)
@@ -426,12 +426,12 @@ test('API-Doc and Proto owners are configured independently with one stable uniq
   assert.equal(protoAfter.owner.revision, protoBefore.owner.revision + 1)
 
   const reopened = openHiveStore(file).getSpace(space.id)
-  assert.deepEqual(reopened.homeRepo, coordBefore)
+  assert.deepEqual(reopened.coordinationRepo, coordBefore)
   assert.deepEqual(reopened.businessRepos.map(repo => repo.owner.id), [apiBefore.owner.id, protoBefore.owner.id])
   assert.deepEqual(reopened.businessRepos.map(repo => repo.owner.sessionId), ['session-api-owner', 'session-proto-owner'])
   assert.deepEqual(reopened.businessRepos.map(repo => repo.owner.displayName), ['API 文档负责人', '协议负责人'])
   assert.deepEqual(reopened.businessRepos.map(repo => repo.owner.revision), [1, 1])
-  for (const repo of [reopened.homeRepo, ...reopened.businessRepos]) {
+  for (const repo of [reopened.coordinationRepo, ...reopened.businessRepos]) {
     assert.equal(repo.owner.role, 'repo-owner')
     assert.equal(Object.hasOwn(repo.owner, 'owners'), false)
   }
@@ -466,7 +466,7 @@ test('real registered hive_update_owner edits the selected business repo and hiv
   assert.deepEqual(api.space.businessRepos.map(repo => repo.owner.id), ids)
   assert.equal(api.space.businessRepos[0].owner.displayName, 'API 文档负责人')
   assert.equal(api.space.businessRepos[1].owner.displayName, 'Proto 仓库负责人')
-  assert.equal(api.space.homeRepo.owner.displayName, 'coord 仓库负责人')
+  assert.equal(api.space.coordinationRepo.owner.displayName, 'coord 仓库负责人')
 
   const proto = await update.execute({ spaceId, workspaceId: 'ws-proto', displayName: '协议负责人', supplement: '先核对协议兼容性。' }, { agent: { id: 'session-user' } })
   assert.deepEqual(proto.space.businessRepos.map(repo => repo.owner.id), ids)
@@ -521,7 +521,7 @@ test('owner config source matrix keeps coordination and same-repo editing while 
   assert.deepEqual(fs.readFileSync(file), bytes)
 
   const coord = await call({ displayName: '协调仓负责人' }, 'session-user')
-  assert.equal(coord.space.homeRepo.owner.displayName, '协调仓负责人')
+  assert.equal(coord.space.coordinationRepo.owner.displayName, '协调仓负责人')
   assert.equal(coord.space.businessRepos[0].owner.displayName, 'API-Doc 仓库负责人')
   assert.equal(coord.space.businessRepos[1].owner.displayName, 'Proto 仓库负责人')
 
@@ -532,7 +532,7 @@ test('owner config source matrix keeps coordination and same-repo editing while 
   const edited = await call({ repository: 'acme-org/API-Doc', displayName: 'API 文档负责人' }, 'session-api-user')
   assert.equal(edited.space.businessRepos[0].owner.displayName, 'API 文档负责人')
   assert.equal(edited.space.businessRepos[1].owner.displayName, 'Proto 仓库负责人')
-  assert.equal(edited.space.homeRepo.owner.displayName, '协调仓负责人')
+  assert.equal(edited.space.coordinationRepo.owner.displayName, '协调仓负责人')
 })
 
 test('registered consult route delivers each business repo to its own single stable owner and never to the sibling owner', async (t) => {

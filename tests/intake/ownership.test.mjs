@@ -29,7 +29,7 @@ function singleSpace(id = 'space-1', name = 'Alpha 单仓空间', repoOverrides 
   return {
     id,
     name,
-    homeRepoMode: false,
+    multiRepoMode: false,
     repo: repoOf({
       workspaceId: id + '-ws', workspacePath: '/repo/service-alpha', owner: 'acme-org', repo: 'service-alpha',
       ownerId: 'owner-alpha', displayName: 'service-alpha 仓库负责人', ...repoOverrides,
@@ -38,7 +38,7 @@ function singleSpace(id = 'space-1', name = 'Alpha 单仓空间', repoOverrides 
 }
 
 function registryFor(space, sessionIds = ['session-main-1']) {
-  const repos = space.homeRepoMode ? [space.homeRepo, ...space.businessRepos] : [space.repo]
+  const repos = space.multiRepoMode ? [space.coordinationRepo, ...space.businessRepos] : [space.repo]
   const byId = new Map(repos.map(repo => [repo.workspaceId, { id: repo.workspaceId, path: repo.workspacePath, title: repo.repoName, sessionIds: [...sessionIds] }]))
   return { get: id => byId.get(id), list: () => [...byId.values()] }
 }

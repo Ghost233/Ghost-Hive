@@ -43,7 +43,7 @@ function listWorkspaces(workspaceRegistry) {
 }
 
 function primaryBinding(space) {
-  return space?.homeRepoMode ? space?.homeRepo : space?.repo
+  return space?.multiRepoMode ? space?.coordinationRepo : space?.repo
 }
 
 function findBoundWorkspace(workspaceRegistry, sessionId, primary) {

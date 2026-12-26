@@ -237,7 +237,7 @@ export function resolveRepositoryInitializationIntent({ space, text } = {}) {
   if (!anyPositive || (selected.size === 0 && retracted)) {
     throw new RepoDescriptionError('USER_INITIALIZATION_NOT_REQUESTED', '当前用户回合没有明确要求初始化仓库说明；否定、讨论、询问或外部通知不授权初始化。')
   }
-  if (selected.size === 0 && !space.homeRepoMode && repos.length === 1 && !hadExclusion && !retracted) {
+  if (selected.size === 0 && !space.multiRepoMode && repos.length === 1 && !hadExclusion && !retracted) {
     selected.add(repositoryKey(repos[0]))
   }
   if (selected.size === 0) {

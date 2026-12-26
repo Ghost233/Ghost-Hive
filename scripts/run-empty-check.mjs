@@ -474,20 +474,20 @@ async function main() {
     for (const dir of [toolCoordDir, unverifiedCoordDir, serviceToolDir, serviceUiDir]) await addNativeWorkspace(browser, dir)
 
     // Native tool path: real user session issues tool calls through the installed Host.
-    await sendPrompt(browser, 'HIVE-MR-CREATE-A 创建工具多仓空间', '已创建 Home Repo 多仓空间')
+    await sendPrompt(browser, 'HIVE-MR-CREATE-A 创建工具多仓空间', '已创建多仓协作空间')
     const enabledTool = await sendPrompt(browser, 'HIVE-MR-ENABLE-A 用工具绑定无提交无分支的协调仓库', '主会话归属：协调仓 acme-org/empty-coord-tool', 60_000)
     let store = readStore()
     const toolSpace = store.spaces.find(s => s.name === 'Work A 多仓空间')
-    const toolRepo = toolSpace && toolSpace.homeRepo
-    check('E02', 'hive_enable_home_repo binds an empty verified coordination repo without owner or branch',
-      Boolean(toolRepo) && toolSpace.homeRepoMode === true && toolSpace.repo === null && toolRepo.owner === null && toolRepo.devBranch === null && toolRepo.account.status === 'verified' && toolRepo.account.login === 'carol' && toolRepo.remote.owner === 'acme-org' && toolRepo.remote.repo === 'empty-coord-tool' && toolRepo.workspacePath === fs.realpathSync(toolCoordDir) && enabledTool.body.includes('开发分支：不适用（空协调仓无需开发分支）') && enabledTool.body.includes('负责人：不设'),
-      { homeRepo: toolRepo && { workspacePath: toolRepo.workspacePath, owner: toolRepo.owner, devBranch: toolRepo.devBranch, login: toolRepo.account.login } })
+    const toolRepo = toolSpace && toolSpace.coordinationRepo
+    check('E02', 'hive_enable_multi_repo binds an empty verified coordination repo without owner or branch',
+      Boolean(toolRepo) && toolSpace.multiRepoMode === true && toolSpace.repo === null && toolRepo.owner === null && toolRepo.devBranch === null && toolRepo.account.status === 'verified' && toolRepo.account.login === 'carol' && toolRepo.remote.owner === 'acme-org' && toolRepo.remote.repo === 'empty-coord-tool' && toolRepo.workspacePath === fs.realpathSync(toolCoordDir) && enabledTool.body.includes('开发分支：不适用（空协调仓无需开发分支）') && enabledTool.body.includes('负责人：不设'),
+      { coordinationRepo: toolRepo && { workspacePath: toolRepo.workspacePath, owner: toolRepo.owner, devBranch: toolRepo.devBranch, login: toolRepo.account.login } })
     const toolMain = await sendPrompt(browser, 'HIVE-MR-RESOLVE-MAIN-A 查询空协调仓主单归属', '主单 #17 归属', 60_000)
     check('E03', 'Main issue resolution returns the empty coordination repo with no owner identity', toolMain.body.includes('acme-org/empty-coord-tool') && toolMain.body.includes('负责人 不设（协调仓）'), { tail: toolMain.body.slice(-600) })
     const toolBiz = await sendPrompt(browser, 'HIVE-MR-BIND-A1 用工具绑定带分支的业务仓库', '已核实 bob', 60_000)
     store = readStore()
     const toolBound = store.spaces.find(s => s.id === toolSpace.id)
-    check('E04', 'Business binding through the tool still requires and verifies its development branch and keeps an owner', toolBound.businessRepos.length === 1 && toolBound.businessRepos[0].devBranch.name === 'origin/dev' && toolBound.businessRepos[0].devBranch.source === 'remote' && toolBound.businessRepos[0].owner.role === 'repo-owner' && toolBound.homeRepo.owner === null && toolBiz.body.includes('acme-org/service'),
+    check('E04', 'Business binding through the tool still requires and verifies its development branch and keeps an owner', toolBound.businessRepos.length === 1 && toolBound.businessRepos[0].devBranch.name === 'origin/dev' && toolBound.businessRepos[0].devBranch.source === 'remote' && toolBound.businessRepos[0].owner.role === 'repo-owner' && toolBound.coordinationRepo.owner === null && toolBiz.body.includes('acme-org/service'),
       { business: toolBound.businessRepos.map(r => ({ owner: r.owner.role, branch: r.devBranch.name, source: r.devBranch.source })) })
     const toolResolvedBiz = await sendPrompt(browser, 'HIVE-MR-RESOLVE-BIZ-A 查询业务单负责人', '业务单 #17 归属', 60_000)
     check('E05', 'Business issue resolution still returns its own owner identity', toolResolvedBiz.body.includes('acme-org/service') && toolResolvedBiz.body.includes('负责人 owner-'), { tail: toolResolvedBiz.body.slice(-600) })
@@ -497,7 +497,7 @@ async function main() {
     await openHivePanel(browser)
     await clickButton(browser, '新建空间')
     await fillField(browser, '空间名称', '空协调界面空间')
-    await checkField(browser, '启用 Home Repo 多仓模式')
+    await checkField(browser, '启用多仓协作模式')
     await clickButton(browser, '创建空间')
     await waitUntil('ui space created', async () => (await browser.bodyText()).includes('空协调界面空间'))
     await selectByOptionText(browser, '原生工作区', 'default-workspace (')
@@ -508,9 +508,9 @@ async function main() {
     await waitUntil('ui coordination saved', async () => { const b = await browser.bodyText(); return b.includes('协调仓 1') && b.includes('不适用（协调仓无需开发分支）') && b.includes('不设（协调仓只承载主单与关联，不设负责人）') ? b : null }, 30_000)
     store = readStore()
     const uiSpace = store.spaces.find(s => s.name === '空协调界面空间')
-    const uiRepo = uiSpace && uiSpace.homeRepo
-    check('E07', 'UI binding persists verified empty coordination repo with owner null and devBranch null', Boolean(uiRepo) && uiSpace.homeRepoMode === true && uiRepo.owner === null && uiRepo.devBranch === null && uiRepo.account.status === 'verified' && uiRepo.account.login === 'alice' && uiRepo.remote.repo === 'hive-coord' && uiRepo.workspacePath === fs.realpathSync(uiCoordDir),
-      { homeRepo: uiRepo && { owner: uiRepo.owner, devBranch: uiRepo.devBranch, login: uiRepo.account.login } })
+    const uiRepo = uiSpace && uiSpace.coordinationRepo
+    check('E07', 'UI binding persists verified empty coordination repo with owner null and devBranch null', Boolean(uiRepo) && uiSpace.multiRepoMode === true && uiRepo.owner === null && uiRepo.devBranch === null && uiRepo.account.status === 'verified' && uiRepo.account.login === 'alice' && uiRepo.remote.repo === 'hive-coord' && uiRepo.workspacePath === fs.realpathSync(uiCoordDir),
+      { coordinationRepo: uiRepo && { owner: uiRepo.owner, devBranch: uiRepo.devBranch, login: uiRepo.account.login } })
     await browser.screenshot(path.join(shotsDir, '01-ui-empty-coord-bound.png'))
 
     await clickButton(browser, '绑定业务工作区')
@@ -523,13 +523,13 @@ async function main() {
     store = readStore()
     const uiBound = store.spaces.find(s => s.id === uiSpace.id)
     const uiBiz = uiBound.businessRepos[0]
-    check('E08', 'UI business binding still requires a real dev branch and keeps the business owner while coordination stays ownerless', uiBound.businessRepos.length === 1 && uiBound.businessRepos[0].displayName === '界面业务仓' && uiBound.businessRepos[0].devBranch.name === 'origin/dev' && uiBound.businessRepos[0].owner.role === 'repo-owner' && uiBound.homeRepo.owner === null && uiBound.homeRepo.devBranch === null,
+    check('E08', 'UI business binding still requires a real dev branch and keeps the business owner while coordination stays ownerless', uiBound.businessRepos.length === 1 && uiBound.businessRepos[0].displayName === '界面业务仓' && uiBound.businessRepos[0].devBranch.name === 'origin/dev' && uiBound.businessRepos[0].owner.role === 'repo-owner' && uiBound.coordinationRepo.owner === null && uiBound.coordinationRepo.devBranch === null,
       { business: { owner: uiBound.businessRepos[0].owner.role, branch: uiBound.businessRepos[0].devBranch.name, login: uiBound.businessRepos[0].account.login } })
     await browser.screenshot(path.join(shotsDir, '02-ui-business-bound.png'))
 
     await clickButton(browser, '新建空间')
     await fillField(browser, '空间名称', '未核实协调空间')
-    await checkField(browser, '启用 Home Repo 多仓模式')
+    await checkField(browser, '启用多仓协作模式')
     await clickButton(browser, '创建空间')
     await waitUntil('unverified space created', async () => (await browser.bodyText()).includes('未核实协调空间'))
     await selectByOptionText(browser, '原生工作区', 'coord-unverified (')
@@ -538,7 +538,7 @@ async function main() {
     const unverifiedBody = await waitUntil('ui identity rejection', async () => { const b = await browser.bodyText(); return b.includes('账号身份尚未核实') ? b : null }, 25_000)
     store = readStore()
     const unverifiedSpace = store.spaces.find(s => s.name === '未核实协调空间')
-    check('E09', 'UI refuses to bind when coordination identity cannot be verified', unverifiedBody.includes('协调仓库账号身份尚未核实，未绑定') && unverifiedSpace.homeRepo === null && unverifiedSpace.repo === null, { homeRepo: unverifiedSpace.homeRepo })
+    check('E09', 'UI refuses to bind when coordination identity cannot be verified', unverifiedBody.includes('协调仓库账号身份尚未核实，未绑定') && unverifiedSpace.coordinationRepo === null && unverifiedSpace.repo === null, { coordinationRepo: unverifiedSpace.coordinationRepo })
     await browser.screenshot(path.join(shotsDir, '03-ui-unverified-rejected.png'))
 
     // Manager chat works in the empty coordination workspace and consults the business owner across repos.
@@ -552,7 +552,7 @@ async function main() {
     }, 35_000)
     store = readStore()
     const managerId = store.spaces.find(s => s.id === uiSpace.id).managerSessionId
-    check('E10', 'Chat with manager creates a manager session in the empty coordination workspace without a branch or owner', typeof managerId === 'string' && managerId.length > 0 && store.spaces.find(s => s.id === uiSpace.id).homeRepo.owner === null, { managerSessionId: managerId })
+    check('E10', 'Chat with manager creates a manager session in the empty coordination workspace without a branch or owner', typeof managerId === 'string' && managerId.length > 0 && store.spaces.find(s => s.id === uiSpace.id).coordinationRepo.owner === null, { managerSessionId: managerId })
     const took = await sendPrompt(browser, '接管 acme-org/hive-coord#101 并开工', '已接管 acme-org/hive-coord#101', 60_000)
     const intakeFile = path.join(stateDir, 'intakes.json')
     const intakeRaw = fs.existsSync(intakeFile) ? fs.readFileSync(intakeFile, 'utf8') : '{}'
@@ -583,7 +583,7 @@ async function main() {
     const consultRecord = ledger.consults && ledger.consults['consult-page-biz']
     const replyRecord = ledger.replies && ledger.replies['reply:consult-page-biz']
     check('E12', 'Business owner is available in its own workspace and its reply routes back while coordination stays ownerless',
-      Boolean(consultRecord) && consultRecord.repositoryWorkspaceId === uiBiz.workspaceId && consultRecord.ownerId === uiBiz.owner.id && consultRecord.status === 'answered' && replyRecord && replyRecord.routed === true && typeof afterConsult.businessRepos[0].owner.sessionId === 'string' && afterConsult.businessRepos[0].owner.sessionId !== managerId && afterConsult.homeRepo.owner === null && afterConsult.homeRepo.devBranch === null && afterConsult.managerSessionId === managerId && consulted.body.includes('已收到 reply:consult-page-biz'),
+      Boolean(consultRecord) && consultRecord.repositoryWorkspaceId === uiBiz.workspaceId && consultRecord.ownerId === uiBiz.owner.id && consultRecord.status === 'answered' && replyRecord && replyRecord.routed === true && typeof afterConsult.businessRepos[0].owner.sessionId === 'string' && afterConsult.businessRepos[0].owner.sessionId !== managerId && afterConsult.coordinationRepo.owner === null && afterConsult.coordinationRepo.devBranch === null && afterConsult.managerSessionId === managerId && consulted.body.includes('已收到 reply:consult-page-biz'),
       { consult: consultRecord && { id: consultRecord.consultId, repositoryWorkspaceId: consultRecord.repositoryWorkspaceId, ownerId: consultRecord.ownerId, status: consultRecord.status }, reply: replyRecord && { routed: replyRecord.routed }, ownerSessionId: afterConsult.businessRepos[0].owner.sessionId })
     const ownerId = afterConsult.businessRepos[0].owner.sessionId
     await browser.screenshot(path.join(shotsDir, '05-owner-consult-reply.png'))
@@ -609,7 +609,7 @@ async function main() {
     const followed = await sendPrompt(browser, 'HIVE-MR-CREATE-B 重启后主管继续跟进并新建项目空间', 'Upgrade B 单仓空间', 50_000)
     store = readStore()
     const afterRestart = store.spaces.find(s => s.id === uiSpace.id)
-    check('E14', 'After restart the same manager follows up in the original session and completes a new project-space action', afterRestart.managerSessionId === managerId && afterRestart.homeRepo.owner === null && afterRestart.homeRepo.devBranch === null && followed.body.includes('Upgrade B 单仓空间') && Boolean(store.spaces.find(s => s.name === 'Upgrade B 单仓空间')), { managerSessionId: afterRestart.managerSessionId, created: Boolean(store.spaces.find(s => s.name === 'Upgrade B 单仓空间')) })
+    check('E14', 'After restart the same manager follows up in the original session and completes a new project-space action', afterRestart.managerSessionId === managerId && afterRestart.coordinationRepo.owner === null && afterRestart.coordinationRepo.devBranch === null && followed.body.includes('Upgrade B 单仓空间') && Boolean(store.spaces.find(s => s.name === 'Upgrade B 单仓空间')), { managerSessionId: afterRestart.managerSessionId, created: Boolean(store.spaces.find(s => s.name === 'Upgrade B 单仓空间')) })
     await browser.screenshot(path.join(shotsDir, '06-after-restart-manager.png'))
 
     await openHivePanel(browser)
@@ -622,7 +622,7 @@ async function main() {
       return !b.includes('heading "项目空间"') && s.split('\n').some(l => l.includes('- textbox') && !l.includes('搜索会话名称') && !l.includes('选择工作区')) && b.includes('负责人答复[consult-page-biz]') ? s : null
     }, 35_000)
     store = readStore()
-    check('E15', 'Business owner remains usable after restart through its persisted native session', store.spaces.find(s => s.id === uiSpace.id).businessRepos[0].owner.sessionId === ownerId && store.spaces.find(s => s.id === uiSpace.id).homeRepo.owner === null, { ownerSessionId: ownerId })
+    check('E15', 'Business owner remains usable after restart through its persisted native session', store.spaces.find(s => s.id === uiSpace.id).businessRepos[0].owner.sessionId === ownerId && store.spaces.find(s => s.id === uiSpace.id).coordinationRepo.owner === null, { ownerSessionId: ownerId })
     await browser.screenshot(path.join(shotsDir, '07-after-restart-owner.png'))
 
     const emptyFacts = []

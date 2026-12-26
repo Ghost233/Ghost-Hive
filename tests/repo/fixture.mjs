@@ -119,8 +119,8 @@ export function createHarness({ mode = 'single', readVersion = undefined, now = 
     workspaces.set('ws-coord', workspace(root, 'ws-coord', new Set(['session-manager'])))
     workspaces.set('ws-pay', workspace(root, 'ws-pay', new Set(['session-pay-dev'])))
     workspaces.set('ws-web', workspace(root, 'ws-web', new Set(['session-web-dev', 'session-bystander'])))
-    const space = store.createSpace({ name: 'Hub', homeRepoMode: true })
-    store.enableHomeRepo({ spaceId: space.id, workspace: { id: 'ws-coord', title: 'coord', path: path.join(root, 'ws-coord') }, repoFacts: repoFacts(root, 'ws-coord', 'coordination-hub') })
+    const space = store.createSpace({ name: 'Hub', multiRepoMode: true })
+    store.enableMultiRepo({ spaceId: space.id, workspace: { id: 'ws-coord', title: 'coord', path: path.join(root, 'ws-coord') }, repoFacts: repoFacts(root, 'ws-coord', 'coordination-hub') })
     store.bindWorkspace({ spaceId: space.id, workspace: { id: 'ws-pay', title: 'pay', path: path.join(root, 'ws-pay') }, repoFacts: repoFacts(root, 'ws-pay', 'payments') })
     store.bindWorkspace({ spaceId: space.id, workspace: { id: 'ws-web', title: 'web', path: path.join(root, 'ws-web') }, repoFacts: repoFacts(root, 'ws-web', 'web-console') })
     spaceId = space.id

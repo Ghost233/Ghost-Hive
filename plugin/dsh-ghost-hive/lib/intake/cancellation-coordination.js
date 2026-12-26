@@ -154,7 +154,7 @@ export async function executeCancellationCoordination({
     const repoKeys = [...new Set(groupItems.map(item => item.repoKey))]
     const target = repoKeys.length === 1
       ? currentRepoOwnerTarget(space, repoKeys[0])
-      : { role: 'space-manager', repoKey: repositoryKey(space.homeRepo ?? space.repo ?? {}), workspaceId: (space.homeRepo ?? space.repo)?.workspaceId ?? null }
+      : { role: 'space-manager', repoKey: repositoryKey(space.coordinationRepo ?? space.repo ?? {}), workspaceId: (space.coordinationRepo ?? space.repo)?.workspaceId ?? null }
     const cancellation = group.cancellation
     const fingerprint = cancellationFingerprint({ dependencyKey: group.dependencyKey, cancellation })
     const id = 'cancel-coord-' + fingerprint.slice(0, 24)

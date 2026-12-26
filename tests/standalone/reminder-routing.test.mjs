@@ -29,8 +29,8 @@ function facts(dir, name) {
 
 function makeSpace() {
   return {
-    id: 'space-1', name: 'Multi', homeRepoMode: true,
-    homeRepo: { workspaceId: 'ws-coord', repoName: 'coord', owner: { id: 'owner-coord', sessionId: null }, remote: { host: 'github.com', owner: 'acme-org', repo: 'coord' } },
+    id: 'space-1', name: 'Multi', multiRepoMode: true,
+    coordinationRepo: { workspaceId: 'ws-coord', repoName: 'coord', owner: { id: 'owner-coord', sessionId: null }, remote: { host: 'github.com', owner: 'acme-org', repo: 'coord' } },
     businessRepos: [
       { workspaceId: 'ws-alpha', repoName: 'alpha', owner: { id: 'owner-alpha', sessionId: 's-owner-alpha' }, remote: { host: 'github.com', owner: 'acme-org', repo: 'alpha' } },
       { workspaceId: 'ws-beta', repoName: 'beta', owner: { id: 'owner-beta', sessionId: 's-owner-beta' }, remote: { host: 'github.com', owner: 'acme-org', repo: 'beta' } },
@@ -282,8 +282,8 @@ async function setupApplyHarness(t) {
 
   const spacesFile = path.join(stateDir, 'spaces.json')
   const spaces = openHiveStore(spacesFile)
-  const created = spaces.createSpace({ name: '提醒归位', homeRepoMode: true })
-  spaces.enableHomeRepo({ spaceId: created.id, workspace: { id: 'ws-coord', title: 'coord', path: repoDirs.coord }, repoFacts: facts(repoDirs.coord, 'coord') })
+  const created = spaces.createSpace({ name: '提醒归位', multiRepoMode: true })
+  spaces.enableMultiRepo({ spaceId: created.id, workspace: { id: 'ws-coord', title: 'coord', path: repoDirs.coord }, repoFacts: facts(repoDirs.coord, 'coord') })
   spaces.bindWorkspace({ spaceId: created.id, workspace: { id: 'ws-alpha', title: 'alpha', path: repoDirs.alpha }, repoFacts: facts(repoDirs.alpha, 'alpha') })
   spaces.bindWorkspace({ spaceId: created.id, workspace: { id: 'ws-beta', title: 'beta', path: repoDirs.beta }, repoFacts: facts(repoDirs.beta, 'beta') })
   spaces.setOwnerSession({ spaceId: created.id, workspaceId: 'ws-beta', sessionId: 'session-beta-owner' })

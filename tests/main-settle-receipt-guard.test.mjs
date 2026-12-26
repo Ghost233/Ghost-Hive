@@ -21,8 +21,8 @@ function remoteCalls(calls) { return calls.readPr + calls.readIssue + calls.auth
 
 function makeSpace() {
   return {
-    id: 'space-1', name: 'T88 space', homeRepoMode: true,
-    homeRepo: {
+    id: 'space-1', name: 'T88 space', multiRepoMode: true,
+    coordinationRepo: {
       workspaceId: 'ws-1', workspacePath: '/tmp/t88-ws-a',
       remote: { name: 'origin', url: MAIN_URL + '.git', host: 'github.com', owner: 'Ghost233', repo: 'fixture-receipt-test' },
       account: { status: 'verified', login: 'Ghost233', host: 'github.com' }, devBranch: { name: 't77-rr-target-dev' },

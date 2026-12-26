@@ -127,7 +127,7 @@ export function createRepoDescriptionService({
 
   function resolveBusinessRepo(space, selector) {
     const repo = resolveRepository(space, selector)
-    if (space.homeRepoMode && space.homeRepo && repo.workspaceId === space.homeRepo.workspaceId) {
+    if (space.multiRepoMode && space.coordinationRepo && repo.workspaceId === space.coordinationRepo.workspaceId) {
       throw new RepoDescriptionError('COORDINATION_REPO_SKIPPED', `协调仓库「${displayRepository(repo)}」不生成仓库说明。`)
     }
     return repo
@@ -142,7 +142,7 @@ export function createRepoDescriptionService({
     const sourceWorkspace = registry?.list?.().find(item => Array.isArray(item.sessionIds) && item.sessionIds.includes(sessionId))
     if (!sourceWorkspace) throw new RepoDescriptionError('INVALID_SOURCE', `发起会话未登记在任何原生工作区：${sessionId}`)
     if (matchesBinding(registry, sourceWorkspace, repo)) return
-    if (space.homeRepoMode && space.homeRepo && matchesBinding(registry, sourceWorkspace, space.homeRepo)) return
+    if (space.multiRepoMode && space.coordinationRepo && matchesBinding(registry, sourceWorkspace, space.coordinationRepo)) return
     throw new RepoDescriptionError('SOURCE_WORKSPACE_MISMATCH', `发起会话所属工作区「${sourceWorkspace.title ?? sourceWorkspace.id}」无权为该仓库请求生成说明。`)
   }
 
@@ -177,8 +177,8 @@ export function createRepoDescriptionService({
   }
 
   function coordinationView(space) {
-    if (!space.homeRepoMode || !space.homeRepo) return null
-    const repo = space.homeRepo
+    if (!space.multiRepoMode || !space.coordinationRepo) return null
+    const repo = space.coordinationRepo
     return {
       ...baseView(space, repo),
       owner: ownerView(repo),
@@ -192,12 +192,12 @@ export function createRepoDescriptionService({
     const space = requireSpace(spaceId)
     authorizeProjectRead(space, agent)
     const repositories = allSpaceRepos(space)
-      .filter(repo => !(space.homeRepoMode && space.homeRepo && repo.workspaceId === space.homeRepo.workspaceId))
+      .filter(repo => !(space.multiRepoMode && space.coordinationRepo && repo.workspaceId === space.coordinationRepo.workspaceId))
       .map(repo => projectItem(space, repo))
     return {
       spaceId: space.id,
       spaceName: space.name,
-      homeRepoMode: space.homeRepoMode === true,
+      multiRepoMode: space.multiRepoMode === true,
       coordination: coordinationView(space),
       repositories,
     }
@@ -217,7 +217,7 @@ export function createRepoDescriptionService({
     return {
       spaceId: space.id,
       spaceName: space.name,
-      homeRepoMode: space.homeRepoMode === true,
+      multiRepoMode: space.multiRepoMode === true,
       coordination: coordinationView(space),
       repository: {
         ...item,
@@ -623,7 +623,7 @@ export function createRepoDescriptionService({
       for (const repo of repos) {
         const key = repositoryKey(repo)
         const item = { spaceId: space.id, repositoryKey: key, repoName: repo.repoName ?? repo.displayName ?? repo.workspaceId }
-        if (space.homeRepoMode && space.homeRepo && repo.workspaceId === space.homeRepo.workspaceId) {
+        if (space.multiRepoMode && space.coordinationRepo && repo.workspaceId === space.coordinationRepo.workspaceId) {
           results.push({ ...item, outcome: 'coordination-skipped' })
           continue
         }
@@ -758,7 +758,7 @@ export function createRepoDescriptionService({
     const space = requireSpace(spaceId)
     const selector = repository ?? workspaceId
     const target = resolveRepository(space, selector)
-    if (space.homeRepoMode && space.homeRepo && target.workspaceId === space.homeRepo.workspaceId) {
+    if (space.multiRepoMode && space.coordinationRepo && target.workspaceId === space.coordinationRepo.workspaceId) {
       return {
         ...baseView(space, target), status: 'skipped', skipped: true, updated: false,
         delivered: false, reused: false, created: false, reason: '协调仓不生成仓库说明。',
@@ -860,7 +860,7 @@ export function createRepoDescriptionService({
     const selected = []
     const skipped = []
     for (const repo of effective) {
-      if (space.homeRepoMode && space.homeRepo && repo.workspaceId === space.homeRepo.workspaceId) {
+      if (space.multiRepoMode && space.coordinationRepo && repo.workspaceId === space.coordinationRepo.workspaceId) {
         skipped.push(coordinationView(space))
         continue
       }
@@ -904,7 +904,7 @@ export function createRepoDescriptionService({
     return {
       spaceId: space.id,
       spaceName: space.name,
-      homeRepoMode: space.homeRepoMode === true,
+      multiRepoMode: space.multiRepoMode === true,
       items,
       skipped,
       outsideScope: outsideScope.map(repo => ({

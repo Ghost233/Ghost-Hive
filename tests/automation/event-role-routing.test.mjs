@@ -28,9 +28,9 @@ function makeEnv(t, options = {}) {
     {
       id: 'space-home',
       name: 'Home Space',
-      homeRepoMode: true,
+      multiRepoMode: true,
       managerSessionId: 'mgr-old',
-      homeRepo: {
+      coordinationRepo: {
         workspaceId: 'ws-home',
         remote: { host: 'github.com', owner: 'acme', repo: 'home' },
       },
@@ -55,7 +55,7 @@ function makeEnv(t, options = {}) {
     {
       id: 'space-other',
       name: 'Other Space',
-      homeRepoMode: false,
+      multiRepoMode: false,
       managerSessionId: 'mgr-other',
       repo: {
         workspaceId: 'ws-other',
@@ -358,7 +358,7 @@ test('失败关闭且保留真实原因：多主管冲突、已卸任/缺失、�
   // 1) Multi-manager conflict (space.managerSessionId disagrees with intake without committed handover)
   const conflictEnv = makeEnv(t, {
     spaces: [{
-      id: 'space-c', name: 'Conflict', homeRepoMode: false, managerSessionId: 'mgr-new',
+      id: 'space-c', name: 'Conflict', multiRepoMode: false, managerSessionId: 'mgr-new',
       repo: { workspaceId: 'ws-c', remote: { host: 'github.com', owner: 'acme', repo: 'c' } },
     }],
     intakes: [{ spaceId: 'space-c', mainSessionId: 'mgr-old', repoKey: 'github.com/acme/c', number: 1 }],
@@ -502,8 +502,8 @@ test('交接台账一致/冲突、并发改规则及 #158 保留期/clearAll 契
   // 1) Stale intake.mainSessionId superseded by committed manager handover ledger resolves to new manager
   const staleIntakeEnv = makeEnv(t, {
     spaces: [{
-      id: 'space-home', name: 'Home', homeRepoMode: true, managerSessionId: 'mgr-new',
-      homeRepo: { workspaceId: 'ws-home', remote: { host: 'github.com', owner: 'acme', repo: 'home' } },
+      id: 'space-home', name: 'Home', multiRepoMode: true, managerSessionId: 'mgr-new',
+      coordinationRepo: { workspaceId: 'ws-home', remote: { host: 'github.com', owner: 'acme', repo: 'home' } },
       businessRepos: [{ workspaceId: 'ws-alpha', remote: { host: 'github.com', owner: 'acme', repo: 'alpha' }, owner: { id: 'o-a', sessionId: 'owner-alpha-new' } }],
     }],
     intakes: [{ spaceId: 'space-home', mainSessionId: 'mgr-old', repoKey: REPO_ALPHA, host: 'github.com', owner: 'acme', repo: 'alpha', number: 12, issueKey: REPO_ALPHA + '#12' }],
@@ -558,9 +558,9 @@ test('R1-1 多工作区场景：无关工作区排在绑定工作区之前时 ma
     {
       id: 'space-home',
       name: 'Home Space',
-      homeRepoMode: true,
+      multiRepoMode: true,
       managerSessionId: 'mgr-new',
-      homeRepo: { workspaceId: 'ws-home', remote: { host: 'github.com', owner: 'acme', repo: 'home' } },
+      coordinationRepo: { workspaceId: 'ws-home', remote: { host: 'github.com', owner: 'acme', repo: 'home' } },
       businessRepos: [
         { workspaceId: 'ws-alpha', remote: { host: 'github.com', owner: 'acme', repo: 'alpha' }, owner: { id: 'owner-alpha', sessionId: 'owner-alpha-new' } },
         { workspaceId: 'ws-extra', remote: { host: 'github.com', owner: 'acme', repo: 'extra' }, owner: { id: 'owner-extra', sessionId: 'owner-extra' } },
@@ -569,7 +569,7 @@ test('R1-1 多工作区场景：无关工作区排在绑定工作区之前时 ma
     {
       id: 'space-other',
       name: 'Other Space',
-      homeRepoMode: false,
+      multiRepoMode: false,
       managerSessionId: 'mgr-other',
       repo: { workspaceId: 'ws-other', remote: { host: 'github.com', owner: 'acme', repo: 'other' }, owner: { id: 'owner-other', sessionId: 'owner-other' } },
     },
@@ -689,19 +689,19 @@ test('R1-1b executor expectedWorkspaceId 为空时优先同空间绑定工作区
   assert.equal(wt.workspaceId, 'ws-worktree-free')
 })
 
-test('R1-2 Home Repo 协调仓不能作为 owner 目标保存或投递；单仓模式唯一绑定仓仍允许 owner', async t => {
+test('R1-2 协调仓不能作为 owner 目标保存或投递；单仓模式唯一绑定仓仍允许 owner', async t => {
   const env = makeEnv(t)
   const coordinationKey = 'github.com/acme/home'
-  // Save-time rejection in Home Repo mode for coordination repo targetRepoKey
+  // Save-time rejection in multi-repo mode for coordination repo targetRepoKey
   assert.throws(
     () => env.service.saveRule({ title: '协调仓负责人', spaceId: 'space-home', targetKind: 'owner', targetRepoKey: coordinationKey, eventTypes: ['comment'] }),
     /协调|业务仓|主管/
   )
-  // Also workspace:id form rejected when coordination homeRepo has no remote
+  // Also workspace:id form rejected when coordination coordinationRepo has no remote
   const wsOnlyEnv = makeEnv(t, {
     spaces: [{
-      id: 'space-ws', name: 'WS', homeRepoMode: true, managerSessionId: 'mgr-ws',
-      homeRepo: { workspaceId: 'ws-coord' },
+      id: 'space-ws', name: 'WS', multiRepoMode: true, managerSessionId: 'mgr-ws',
+      coordinationRepo: { workspaceId: 'ws-coord' },
       businessRepos: [{ workspaceId: 'ws-biz', remote: { host: 'github.com', owner: 'acme', repo: 'biz' }, owner: { id: 'o-biz', sessionId: 'owner-biz' } }],
     }],
     intakes: [], executions: [], registryEntries: [{ id: 'ws-coord', sessionIds: ['mgr-ws'] }, { id: 'ws-biz', sessionIds: ['owner-biz'] }],
@@ -710,7 +710,7 @@ test('R1-2 Home Repo 协调仓不能作为 owner 目标保存或投递；单仓�
     () => wsOnlyEnv.service.saveRule({ title: '协调仓负责人带ws', spaceId: 'space-ws', targetKind: 'owner', targetRepoKey: 'workspace:ws-coord', eventTypes: ['comment'] }),
     /协调|业务仓|主管/
   )
-  // resolveRoleTarget rejects coordination homeRepo with owner-coordination-repo, even if bypassed validation
+  // resolveRoleTarget rejects coordination coordinationRepo with owner-coordination-repo, even if bypassed validation
   const resolved = resolveRoleTarget({
     store: env.store, executionStore: { list: () => env.executions }, intakeStore: env.intakeStore,
     workspaceRegistry: { list: () => env.registryEntries, archivedSessionIds: [] },
@@ -719,16 +719,16 @@ test('R1-2 Home Repo 协调仓不能作为 owner 目标保存或投递；单仓�
   assert.equal(resolved.ok, false)
   assert.equal(resolved.code, 'owner-coordination-repo')
 
-  // A business repo in the same Home Repo space still saves and delivers
+  // A business repo in the same multi-repo space still saves and delivers
   const businessOwner = env.service.saveRule({ title: '业务仓负责人', spaceId: 'space-home', targetKind: 'owner', targetRepoKey: REPO_ALPHA, eventTypes: ['comment'] })
   await env.service.consumeEvents({ events: [ev('hr1', REPO_ALPHA + '#12')] })
   assert.equal(env.service.deliveries().find(r => r.ruleId === businessOwner.id).sessionId, 'owner-alpha-old')
   assert.equal(env.injected.some(x => x.sessionId === 'owner-alpha-old'), true)
 
-  // Single-repo mode (!homeRepoMode): space.repo is allowed as owner target
+  // Single-repo mode (!multiRepoMode): space.repo is allowed as owner target
   const singleEnv = makeEnv(t, {
     spaces: [{
-      id: 'space-single', name: 'Single', homeRepoMode: false, managerSessionId: 'mgr-single',
+      id: 'space-single', name: 'Single', multiRepoMode: false, managerSessionId: 'mgr-single',
       repo: { workspaceId: 'ws-single', remote: { host: 'github.com', owner: 'acme', repo: 'single' }, owner: { id: 'owner-single', sessionId: 'owner-single' } },
     }],
     intakes: [{ spaceId: 'space-single', mainSessionId: 'mgr-single', repoKey: 'github.com/acme/single', host: 'github.com', owner: 'acme', repo: 'single', number: 5, issueKey: 'github.com/acme/single#5' }],

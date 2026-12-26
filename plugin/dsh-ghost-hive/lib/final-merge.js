@@ -180,7 +180,7 @@ export async function approveFinalMerge({
   const boundTarget = resolveTargetBinding({ space, repo, targetBranch: repo.devBranch?.name ?? '' })
   const remoteName = typeof repo.remote.name === 'string' && repo.remote.name.trim() !== '' ? repo.remote.name.trim() : 'origin'
   assertMergeNotForbidden(authorizationStore, { space, intake })
-  const source = assertApprovalSource({ userTurn, expectedSession: space.homeRepoMode ? intake.takeover.sessionId : intake.mainSessionId })
+  const source = assertApprovalSource({ userTurn, expectedSession: space.multiRepoMode ? intake.takeover.sessionId : intake.mainSessionId })
   return withFinalMergeLock(issueKeyOf(intake), async () => {
     const execution = assertSettledExecution({ executionStore, space, intake })
     const candidate = await readCandidate({ exec, worktreePath: execution.worktreePath, branch: execution.branch })
@@ -255,13 +255,13 @@ export async function approveFinalMergeFromNative({
   const { space } = caller
   const sessionId = agent.session.id
   try {
-    if (!space.homeRepoMode) assertSpaceMainSession(intakeStore, space, sessionId)
+    if (!space.multiRepoMode) assertSpaceMainSession(intakeStore, space, sessionId)
   } catch (error) {
     throw new ReleaseError(error?.code ?? 'MAIN_SESSION_MISMATCH', error?.message ?? '不是空间总管主会话。')
   }
   const repoKey = host + '/' + owner + '/' + repoName
   const openTakeovers = intakeStore.listTakeovers().filter(item => item.spaceId === space.id && item.repoKey === repoKey && (item.issueState ?? 'OPEN') !== 'CLOSED')
-  const ownedTakeovers = openTakeovers.filter(item => space.homeRepoMode
+  const ownedTakeovers = openTakeovers.filter(item => space.multiRepoMode
     ? directBusinessRepo(space, item) && item.takeover.sessionId === sessionId
     : item.mainSessionId === sessionId)
   if (ownedTakeovers.length === 0) {
@@ -294,7 +294,7 @@ export async function approveFinalMergeFromNative({
     space, intake, intakeStore, executionStore, reviewStore, releaseStore, finalMergeStore, mergeAdapter,
     userTurn: { sessionId, seq: turn.seq, at: turn.at, text: turn.text },
     iterationStore, evidenceGate, exec, authorizationStore,
-    beforeWrite: space.homeRepoMode ? () => recheckBusinessDelivery({ listSpaces, workspaceRegistry, agent, intakeStore, intake, repo: caller.repo }) : null,
+    beforeWrite: space.multiRepoMode ? () => recheckBusinessDelivery({ listSpaces, workspaceRegistry, agent, intakeStore, intake, repo: caller.repo }) : null,
   })
 }
 

@@ -5,7 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { authorizeHandoverActor } from '../../plugin/dsh-ghost-hive/lib/handover/index.js'
 
-function makeAuthScene(t, { homeRepo = true } = {}) {
+function makeAuthScene(t, { coordinationRepo = true } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hive-handover-auth-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
   const pathA = path.join(root, 'repo-a')
@@ -26,8 +26,8 @@ function makeAuthScene(t, { homeRepo = true } = {}) {
     owner: { id: 'owner-b', role: 'repo-owner', displayName: 'B owner', sessionId: 'session-owner-b' },
   }
   const space = {
-    id: 'space-1', name: 'Alpha', homeRepoMode: homeRepo,
-    ...(homeRepo ? { homeRepo: repoA, businessRepos: [repoB], repo: null } : { repo: repoA }),
+    id: 'space-1', name: 'Alpha', multiRepoMode: coordinationRepo,
+    ...(coordinationRepo ? { coordinationRepo: repoA, businessRepos: [repoB], repo: null } : { repo: repoA }),
     managerSessionId: null,
   }
   const existing = {
@@ -106,7 +106,7 @@ test('owner must be a member of its bound native workspace; single-repo owner pa
     () => authorizeHandoverActor({ ...scene.base, kind: 'owner-transfer', agent: scene.agent('session-owner-a') }),
     error => error.code === 'HANDOVER_OWNER_WORKSPACE_MISMATCH' || error.code === 'HANDOVER_NOT_REPO_OWNER',
   )
-  const single = makeAuthScene(t, { homeRepo: false })
+  const single = makeAuthScene(t, { coordinationRepo: false })
   const owner = authorizeHandoverActor({ ...single.base, kind: 'owner-transfer', agent: single.agent('session-owner-a') })
   assert.equal(owner.role, 'repo-owner')
 })

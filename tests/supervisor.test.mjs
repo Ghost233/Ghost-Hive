@@ -759,7 +759,7 @@ test('the supervision service isolates an active review, then stops auto-advance
     },
     workspaceRegistry: { list: () => [{ id: 'ws-1', path: targetPath, sessionIds: ['owner-1', sessionId] }] },
   })
-  const spaces = { getSpace: () => ({ id: 'space-1', homeRepoMode: false, repo: { workspaceId: 'ws-1' } }) }
+  const spaces = { getSpace: () => ({ id: 'space-1', multiRepoMode: false, repo: { workspaceId: 'ws-1' } }) }
   let activeReview = null
   const service = createSupervisionService({
     stateDir,

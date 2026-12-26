@@ -67,7 +67,7 @@ function makeEnv(t, { bodies = {}, extraChildren = [], childDeliveries = null, m
   const workspace = { id: 'ws-1', path: wsDir, title: 'ws-1', sessionIds: ownerSession ? [MAIN, ownerSession] : [MAIN] }
   const workspaceRegistry = { get: id => (id === workspace.id ? workspace : undefined), list: () => [workspace] }
   const store = openHiveStore(path.join(stateDir, 'spaces.json'))
-  const space = store.createSpace({ name: 'Project', homeRepoMode: false })
+  const space = store.createSpace({ name: 'Project', multiRepoMode: false })
   store.bindWorkspace({ spaceId: space.id, workspace, repoFacts: { repoName: 'service', gitRoot: wsDir, remote: { name: 'origin', host: 'github.com', owner: 'acme-org', repo: 'service', url: 'https://github.com/acme-org/service.git' }, account: { login: 'bot', status: 'verified' }, devBranch: { name: TARGET } }, displayName: 'service' })
   if (ownerSession) store.setOwnerSession({ spaceId: space.id, sessionId: ownerSession, workspaceId: workspace.id })
   const intakeStore = openIntakeStore(path.join(stateDir, 'intakes.json'))
@@ -432,7 +432,7 @@ test('#183 gap2b: cross-repo main obligations require determinable target repo a
     fs.mkdirSync(wPath, { recursive: true })
     const baseSpace = env.store.getSpace(env.space.id)
     const workerRepo = { workspaceId: 'ws-worker', workspacePath: wPath, remote: { name: 'origin', host: 'github.com', owner: 'acme-org', repo: 'worker', url: 'https://github.com/acme-org/worker.git' }, account: { login: 'bot', status: 'verified' }, devBranch: { name: TARGET } }
-    const crossSpace = { ...baseSpace, homeRepoMode: true, homeRepo: baseSpace.repo, businessRepos: [workerRepo] }
+    const crossSpace = { ...baseSpace, multiRepoMode: true, coordinationRepo: baseSpace.repo, businessRepos: [workerRepo] }
     const freshIntake = openIntakeStore(path.join(env.stateDir, 'intakes.json'))
     const issueReader = { readIssue: async ({ number }) => {
       const rec = freshIntake.getTakeover({ repoKey: number === 71 ? OTHER : REPO, number })

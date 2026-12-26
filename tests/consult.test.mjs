@@ -396,11 +396,11 @@ test('unbound space or blank question is refused before creating any session', a
   }
 })
 
-test('Home Repo consultations target one bound repository and reject missing, foreign or mismatched selectors', async () => {
+test('multi-repo consultations target one bound repository and reject missing, foreign or mismatched selectors', async () => {
   const h = setup()
   try {
     // Promote the bound single repo to coordination, then bind an out-of-tree business repo.
-    h.store.enableHomeRepo({
+    h.store.enableMultiRepo({
       spaceId: h.spaceId,
       workspace: { id: 'ws-alpha', title: 'Alpha 工作区', path: path.join(h.root, 'ws-alpha') },
       repoFacts: {
@@ -443,7 +443,7 @@ test('Home Repo consultations target one bound repository and reject missing, fo
     assert.equal(record.ownerId, h.store.getSpace(h.spaceId).businessRepos[0].owner.id)
     const bound = h.store.getSpace(h.spaceId).businessRepos[0]
     assert.equal(typeof bound.owner.sessionId, 'string')
-    assert.equal(h.store.getSpace(h.spaceId).homeRepo.owner, null)
+    assert.equal(h.store.getSpace(h.spaceId).coordinationRepo.owner, null)
     const created = h.calls.find(call => call.type === 'create')
     assert.equal(created.workspaceId, 'ws-biz')
     const status = h.service.getStatus(h.spaceId)
@@ -463,7 +463,7 @@ test('Home Repo consultations target one bound repository and reject missing, fo
     const routed = h.calls.filter(call => call.type === 'prompt').at(-1)
     assert.equal(routed.request.sessionId, 'session-biz-asker')
     assert.match(JSON.stringify(routed.request.content), /多仓业务答复/)
-    assert.equal(h.store.getSpace(h.spaceId).homeRepo.owner, null)
+    assert.equal(h.store.getSpace(h.spaceId).coordinationRepo.owner, null)
   } finally {
     fs.rmSync(h.root, { recursive: true, force: true })
   }

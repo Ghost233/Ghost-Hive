@@ -134,7 +134,7 @@ export function makeScene({ spaceOverrides = {}, extraRefs = [], viewer = 'alice
     owner: { id: 'owner-1', displayName: '仓库负责人', sessionId: 'owner-1' },
     devBranch: { name: 'dev', source: 'remote', ref: 'refs/remotes/origin/dev', remote: 'origin' },
   }
-  const spaces = [{ id: 'space-1', name: '演示空间', managerSessionId: 'main-1', lifecycle: { state: 'active', since: '2026-12-25T00:00:00Z', reason: null }, homeRepoMode: false, repo: binding, ...spaceOverrides }]
+  const spaces = [{ id: 'space-1', name: '演示空间', managerSessionId: 'main-1', lifecycle: { state: 'active', since: '2026-12-25T00:00:00Z', reason: null }, multiRepoMode: false, repo: binding, ...spaceOverrides }]
   const startIntent = { requested: true, requestedAt: '2026-12-25T00:00:00Z', sessionId: 'main-1', model: null }
   const intakes = [
     { spaceId: 'space-1', repoKey: REPO, host: 'github.com', owner: 'acme', repo: 'example', number: 1, issueKey: REF.key, mainSessionId: 'main-1', startIntent: clone(startIntent), queue: null },
@@ -204,18 +204,18 @@ export async function read(deps, agent, reference = REF.key) {
 export async function submitReceipt(deps, options, agent) {
   return recordActionReceipt({ ...deps, ...options, agent })
 }
-/** Re-shape the default single-repo scene into a Home Repo space with a separate coordination workspace. */
-export function enableHomeRepo(scene) {
+/** Re-shape the default single-repo scene into a multi-repo space with a separate coordination workspace. */
+export function enableMultiRepo(scene) {
   const homePath = path.join(scene.root, 'home-workspace')
   fs.mkdirSync(homePath, { recursive: true })
   const space = scene.spaces[0]
   const business = space.repo
-  const homeRepo = {
+  const coordinationRepo = {
     ...business, workspaceId: 'ws-home', workspacePath: homePath, repoName: 'home', displayName: 'home',
     remote: { name: 'origin', url: 'https://github.com/acme/home.git', host: 'github.com', owner: 'acme', repo: 'home' },
   }
-  space.homeRepoMode = true
-  space.homeRepo = homeRepo
+  space.multiRepoMode = true
+  space.coordinationRepo = coordinationRepo
   space.businessRepos = [business]
   delete space.repo
   const registry = scene.deps.workspaceRegistry

@@ -176,7 +176,7 @@ export function buildSpaceReport({ spaces = [], intakes = [], executions = [], s
   issues.sort((a, b) => String(b.lastEventAt).localeCompare(String(a.lastEventAt)) || a.issueKey.localeCompare(b.issueKey))
   const eventTotal = issues.reduce((sum, row) => sum + row.events, 0)
   return {
-    space: { id: space.id, name: space.name, homeRepoMode: space.homeRepoMode === true },
+    space: { id: space.id, name: space.name, multiRepoMode: space.multiRepoMode === true },
     range: { from: range.from, to: range.to, label: range.label, endExclusive: true },
     generatedAt: new Date(nowMs).toISOString(),
     source,

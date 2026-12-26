@@ -199,7 +199,7 @@ async function seedRepository({ temp, env, name, owner, repo, seedFiles }) {
 }
 
 /**
- * Build an isolated multi-repository Home Repo space with real bare remotes, worktrees, reviews,
+ * Build an isolated multi-repository multi-repo space with real bare remotes, worktrees, reviews,
  * execution PRs merged+settled into iteration branches, and prepared final candidates per repo.
  * Coordination repo 'service' hosts main #60 and is ownerless (manager session drives it).
  */
@@ -246,7 +246,7 @@ export async function buildPostDeliveryRepairScene(options = {}) {
 
   const spacesFile = path.join(stateDir, 'spaces.json')
   const hive = openHiveStore(spacesFile)
-  const created = hive.createSpace({ name: 'Alpha 多仓交付空间', homeRepoMode: true })
+  const created = hive.createSpace({ name: 'Alpha 多仓交付空间', multiRepoMode: true })
   const spaceId = created.id
   const repoFactsOf = r => ({
     gitRoot: r.checkout, repoName: r.name,
@@ -254,7 +254,7 @@ export async function buildPostDeliveryRepairScene(options = {}) {
     account: { status: 'verified', login: 'alice', host: 'github.com' },
     devBranch: { name: 'dev', source: 'remote', ref: 'refs/remotes/origin/dev', remote: 'origin' },
   })
-  hive.enableHomeRepo({ spaceId, workspace: { id: repos.service.workspaceId, title: 'service', path: repos.service.checkout }, repoFacts: repoFactsOf(repos.service) })
+  hive.enableMultiRepo({ spaceId, workspace: { id: repos.service.workspaceId, title: 'service', path: repos.service.checkout }, repoFacts: repoFactsOf(repos.service) })
   for (const name of businessNames) {
     const r = repos[name]
     hive.bindWorkspace({ spaceId, workspace: { id: r.workspaceId, title: name, path: r.checkout }, repoFacts: repoFactsOf(r) })

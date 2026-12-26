@@ -485,7 +485,7 @@ export async function submitSingleHandoffToNativeEntry(manifest, { canaryAmbient
 
     const registeredTools = captured.map(t => t.name)
     const createSpaceTool = captured.find(t => t.name === 'hive_create_space')
-    const enableHomeTool = captured.find(t => t.name === 'hive_enable_home_repo')
+    const enableMultiTool = captured.find(t => t.name === 'hive_enable_multi_repo')
     const bindTool = captured.find(t => t.name === 'hive_bind_workspace')
     const takeoverTool = captured.find(t => t.name === 'hive_takeover_issue')
 
@@ -498,9 +498,9 @@ export async function submitSingleHandoffToNativeEntry(manifest, { canaryAmbient
       },
     }
 
-    const created = await createSpaceTool.execute({ name: 'H217 Synthetic', homeRepoMode: true }, execCtx)
+    const created = await createSpaceTool.execute({ name: 'H217 Synthetic', multiRepoMode: true }, execCtx)
     const spaceId = created.space.id
-    await enableHomeTool.execute({ spaceId, workspaceId: 'ws-coord', devBranch: 'dev' }, execCtx)
+    await enableMultiTool.execute({ spaceId, workspaceId: 'ws-coord', devBranch: 'dev' }, execCtx)
     await bindTool.execute({ spaceId, workspaceId: 'ws-repo-a', devBranch: 'dev' }, execCtx)
     await bindTool.execute({ spaceId, workspaceId: 'ws-repo-b', devBranch: 'dev' }, execCtx)
 

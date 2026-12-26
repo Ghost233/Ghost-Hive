@@ -122,7 +122,7 @@ export function apply(ctx, config) {
         const entry = getHostEntry('dsh-ghost-hive')
         const ws = await ensureWorkspace(body.workspacePath)
         let space = entry.store.listSpaces().find(item => item.name === '隔离开工验证空间') ?? null
-        if (!space) space = entry.store.createSpace({ name: '隔离开工验证空间', homeRepoMode: false })
+        if (!space) space = entry.store.createSpace({ name: '隔离开工验证空间', multiRepoMode: false })
         if (!entry.store.getSpace(space.id)?.repo) {
           entry.store.bindWorkspace({
             spaceId: space.id, workspace: ws,

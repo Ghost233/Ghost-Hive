@@ -42,7 +42,7 @@ test('批量初始化只处理用户选定的多个业务仓：绑定不触发�
     assert.equal(prompts.length, 2)
     assert.ok(prompts.every(request => request.content[0].text.includes('HIVE-REPO-NOTE')))
     const space = h.store.getSpace(h.spaces.spaceId)
-    assert.equal(space.homeRepo.owner.sessionId, null, '协调仓负责人不得被唤醒')
+    assert.equal(space.coordinationRepo.owner.sessionId, null, '协调仓负责人不得被唤醒')
     assert.ok(space.businessRepos.every(repo => repo.owner.sessionId !== null))
 
     const paymentRequest = batch.items.find(item => item.repoName === 'payments')
@@ -172,7 +172,7 @@ test('批量初始化在唤醒前校验完整选择与调用来源：越权、�
     assert.deepEqual(h.calls.filter(call => call.type === 'prompt').map(call => call.request.sessionId), [allowed.items[0].ownerSessionId])
     space = h.store.getSpace(h.spaces.spaceId)
     assert.equal(space.businessRepos.find(repo => repo.workspaceId === 'ws-web').owner.sessionId, null)
-    assert.equal(space.homeRepo.owner.sessionId, null)
+    assert.equal(space.coordinationRepo.owner.sessionId, null)
   } finally {
     h.service.dispose()
     fs.rmSync(h.root, { recursive: true, force: true })

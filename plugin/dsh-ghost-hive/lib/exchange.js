@@ -238,7 +238,7 @@ export function createExchangeService({ ctx, store, stateDir, coalesce = null, e
     if (owner) return owner.workspaceId === workspace.id && matchesBinding(ctx.workspaceRegistry, workspace, owner)
     const managerId = currentManagerSessionId({ store, intakeStore, space })
     if (managerId === sessionId) {
-      const coord = space.homeRepoMode ? space.homeRepo : space.repo
+      const coord = space.multiRepoMode ? space.coordinationRepo : space.repo
       if (coord?.workspaceId === workspace.id) return matchesBinding(ctx.workspaceRegistry, workspace, coord)
     }
     return repos.some(repo => repo.workspaceId === workspace.id && matchesBinding(ctx.workspaceRegistry, workspace, repo))
@@ -297,7 +297,7 @@ export function createExchangeService({ ctx, store, stateDir, coalesce = null, e
       return { kind: 'owner', sessionId: fromSessionId, ticket: null, repoKey: repositoryKey(ownerRepo), worktreePath: null, workspaceId: workspace.id, ownerId: ownerRepo.owner.id }
     }
     if (roles.current.some(role => role.kind === 'manager')) {
-      const coord = space.homeRepoMode ? space.homeRepo : space.repo
+      const coord = space.multiRepoMode ? space.coordinationRepo : space.repo
       const workspace = sessionWorkspace(space, fromSessionId, { workspaceId: coordinationWorkspaceIdOf(space) })
       if (!coord) throw new ExchangeError('SOURCE_WORKSPACE_MISMATCH', '空间缺少协调工作区，拒绝以主管身份交流。')
       return { kind: 'manager', sessionId: fromSessionId, ticket: null, repoKey: null, worktreePath: null, workspaceId: workspace.id, ownerId: null }
@@ -398,7 +398,7 @@ export function createExchangeService({ ctx, store, stateDir, coalesce = null, e
     const managerId = currentManagerSessionId({ store, intakeStore, space, ticket: ticketInput })
     if (text === 'manager' || text === 'space-manager' || (managerId !== null && text === managerId)) {
       if (managerId === null) throw new ExchangeError('TARGET_SESSION_UNAVAILABLE', `空间「${space.name}」尚未登记当前项目主管会话。`)
-      const coord = space.homeRepoMode ? space.homeRepo : space.repo
+      const coord = space.multiRepoMode ? space.coordinationRepo : space.repo
       if (!coord?.workspaceId) throw new ExchangeError('TARGET_SESSION_UNAVAILABLE', '空间缺少协调工作区，无法投递给项目主管。')
       assertTargetLive(space, managerId, null, '主管', coord.workspaceId)
       return { kind: 'manager', sessionId: managerId, ticket: null, repoKey: null, worktreePath: null, ownerId: null, workspaceId: coord.workspaceId }
@@ -606,7 +606,7 @@ export function createExchangeService({ ctx, store, stateDir, coalesce = null, e
       assertTargetLive(space, sessionId, null, '负责人', repo.workspaceId)
     } else if (exchangeRecord.targetKind === 'manager') {
       if (currentManagerSessionId({ store, intakeStore, space, ticket: exchangeRecord.ticket }) !== sessionId) throw new ExchangeError('TARGET_ROLE_RETIRED', `原主管会话 ${sessionId} 已卸任；拒绝投递。`)
-      const coord = space.homeRepoMode ? space.homeRepo : space.repo
+      const coord = space.multiRepoMode ? space.coordinationRepo : space.repo
       assertTargetLive(space, sessionId, null, '主管', coord?.workspaceId ?? null)
     } else {
       assertTargetLive(space, sessionId, null, '接收方')
@@ -644,7 +644,7 @@ export function createExchangeService({ ctx, store, stateDir, coalesce = null, e
     if (!sessionId) return null
     const coordinationWorkspaceId = coordinationWorkspaceIdOf(space)
     if (!coordinationWorkspaceId) return null
-    const coordinationRepo = space.homeRepoMode ? space.homeRepo : space.repo
+    const coordinationRepo = space.multiRepoMode ? space.coordinationRepo : space.repo
     const workspace = ctx.workspaceRegistry.get(coordinationWorkspaceId)
     if (matchesBinding(ctx.workspaceRegistry, workspace, coordinationRepo) && workspace.sessionIds.includes(sessionId)) {
       return { sessionId, role: 'space-manager' }

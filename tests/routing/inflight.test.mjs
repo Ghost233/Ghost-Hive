@@ -625,13 +625,13 @@ function canonicalFacts(name, dir) {
   }
 }
 
-test('R1-1: Home Repo ownerRecovery covers coordination and all business repos and tolerates repos without handover baseline', async t => {
+test('R1-1: multi-repo ownerRecovery covers coordination and all business repos and tolerates repos without handover baseline', async t => {
   const root = tmpDir(t)
   const store = openHiveStore(path.join(root, 'spaces.json'))
-  const space = store.createSpace({ name: 'HomeRepoRecovery', homeRepoMode: true })
+  const space = store.createSpace({ name: 'MultiRepoRecovery', multiRepoMode: true })
   const dirs = { coord: path.join(root, 'coord'), a: path.join(root, 'ws-a'), b: path.join(root, 'ws-b') }
   for (const d of Object.values(dirs)) fs.mkdirSync(d, { recursive: true })
-  store.enableHomeRepo({ spaceId: space.id, workspace: { id: 'ws-coord', title: 'coord', path: dirs.coord }, repoFacts: canonicalFacts('coord', dirs.coord) })
+  store.enableMultiRepo({ spaceId: space.id, workspace: { id: 'ws-coord', title: 'coord', path: dirs.coord }, repoFacts: canonicalFacts('coord', dirs.coord) })
   store.bindWorkspace({ spaceId: space.id, workspace: { id: 'ws-a', title: 'a', path: dirs.a }, repoFacts: canonicalFacts('service-a', dirs.a) })
   store.bindWorkspace({ spaceId: space.id, workspace: { id: 'ws-b', title: 'b', path: dirs.b }, repoFacts: canonicalFacts('service-b', dirs.b) })
   store.setManagerSession({ spaceId: space.id, sessionId: 's-manager' })

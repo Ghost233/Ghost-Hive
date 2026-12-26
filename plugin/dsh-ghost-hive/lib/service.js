@@ -91,7 +91,7 @@ import { resolveSpaceManagerClaim } from './manager/authority.js'
 function resolveSpaceManager(space, intakes, workspaces) {
   const claim = resolveSpaceManagerClaim(space, intakes)
   if (claim.claimCount !== 1) return claim
-  const primary = space.homeRepoMode ? space.homeRepo : space.repo
+  const primary = space.multiRepoMode ? space.coordinationRepo : space.repo
   const workspace = primary?.workspaceId ? workspaces.find(item => item.id === primary.workspaceId) : null
   const matches = Array.isArray(workspace?.sessionIds) && workspace.sessionIds.includes(claim.sessionId)
   return { claimCount: 1, sessionId: matches ? claim.sessionId : null }
@@ -205,7 +205,7 @@ function buildReminderRulesView(service) {
         key: repositoryKey(repo),
         label: displayRepository(repo),
         workspaceId: repo.workspaceId,
-        isHomeRepo: Boolean(space.homeRepoMode && space.homeRepo?.workspaceId === repo.workspaceId),
+        isCoordinationRepo: Boolean(space.multiRepoMode && space.coordinationRepo?.workspaceId === repo.workspaceId),
         ownerSessionId: repo.owner?.sessionId ?? null,
       })),
     }
@@ -425,7 +425,7 @@ export class HiveRemoteService extends TypertRemoteService {
             spaceName: space.name,
             displayName: repo.displayName ?? repo.repoName,
             repositoryKey: repositoryKey(repo),
-            role: space.homeRepoMode ? (repo.workspaceId === space.homeRepo?.workspaceId ? 'coordination' : 'business') : 'single',
+            role: space.multiRepoMode ? (repo.workspaceId === space.coordinationRepo?.workspaceId ? 'coordination' : 'business') : 'single',
           })
         }
       }
@@ -1174,9 +1174,9 @@ export class HiveRemoteService extends TypertRemoteService {
     } catch (error) { throw toRemoteError(error) }
   }
 
-  async createSpace(name, homeRepoMode, icon, color) {
+  async createSpace(name, multiRepoMode, icon, color) {
     try {
-      return { space: this.store.createSpace({ name, homeRepoMode: homeRepoMode ?? false, icon, color }) }
+      return { space: this.store.createSpace({ name, multiRepoMode: multiRepoMode ?? false, icon, color }) }
     } catch (error) { throw toRemoteError(error) }
   }
 
@@ -1186,7 +1186,7 @@ export class HiveRemoteService extends TypertRemoteService {
     const open = async () => {
       const current = () => {
         const space = this.store.getSpace(spaceId)
-        const repo = space?.homeRepoMode ? space.homeRepo : space?.repo
+        const repo = space?.multiRepoMode ? space.coordinationRepo : space?.repo
         const workspaces = this.registry.list()
         const workspace = workspaces.find(item => item.id === repo?.workspaceId)
         if (!matchesBinding(this.registry, workspace, repo)) throw new Error('请先核对并绑定主管工作区。')
@@ -1331,25 +1331,25 @@ export class HiveRemoteService extends TypertRemoteService {
     } catch (error) { throw toRemoteError(error) }
   }
 
-  async enableHomeRepo(spaceId, workspaceId, devBranch, signal) {
+  async enableMultiRepo(spaceId, workspaceId, devBranch, signal) {
     try {
       const spaceIdText = String(spaceId ?? '').trim()
       const space = this.store.getSpace(spaceIdText)
       if (!space) throw new Error(`空间不存在：${spaceIdText}`)
-      if (space.homeRepoMode && space.homeRepo) this.store.assertHomeRepoBindable({ spaceId: spaceIdText })
+      if (space.multiRepoMode && space.coordinationRepo) this.store.assertCoordinationRepoBindable({ spaceId: spaceIdText })
       if (space.repo) {
         const boundWorkspaceId = typeof workspaceId === 'string' && workspaceId.trim() !== '' ? workspaceId.trim() : space.repo.workspaceId
         const workspace = resolveRegisteredWorkspace(this.registry, boundWorkspaceId)
-        this.store.assertHomeRepoBindable({ spaceId: spaceIdText, workspace })
+        this.store.assertCoordinationRepoBindable({ spaceId: spaceIdText, workspace })
         const repoFacts = await inspectWorkspaceForPromotion(workspace, signal)
         verifyBindingSnapshot(this.registry, workspace)
-        return { space: this.store.enableHomeRepo({ spaceId: spaceIdText, workspace, repoFacts }) }
+        return { space: this.store.enableMultiRepo({ spaceId: spaceIdText, workspace, repoFacts }) }
       }
       const workspace = resolveRegisteredWorkspace(this.registry, workspaceId)
-      this.store.assertHomeRepoBindable({ spaceId: spaceIdText, workspace })
+      this.store.assertCoordinationRepoBindable({ spaceId: spaceIdText, workspace })
       const repoFacts = await inspectWorkspaceForCoordination(workspace, devBranch, signal)
       verifyBindingSnapshot(this.registry, workspace)
-      return { space: this.store.enableHomeRepo({ spaceId: spaceIdText, workspace, repoFacts }) }
+      return { space: this.store.enableMultiRepo({ spaceId: spaceIdText, workspace, repoFacts }) }
     } catch (error) { throw toRemoteError(error) }
   }
 
@@ -1596,7 +1596,7 @@ export class HiveRemoteService extends TypertRemoteService {
   }
 }
 
-const REMOTE_EXPORTS = ['inspectionHistory', 'inspectionSession', 'inspectionTargets', 'inspectionSetTargetPaused', 'inspectionCheckNow', 'snapshot', 'inspectWorkspace', 'branches', 'createSpace', 'updateSpace', 'managerChat', 'managerHandoverStatus', 'managerHandover', 'managerConfigure', 'managerBrief', 'managerOldSession', 'managerResultArrive', 'managerResults', 'managerResultDeliver', 'managerRecover', 'managerRecoverSession', 'managerRecoveryStatus', 'ownerHandoverStatus', 'ownerHandover', 'ownerConfigure', 'ownerBrief', 'ownerOldSession', 'ownerConsultations', 'ownerRecover', 'ownerRecoverSession', 'ownerRecoveryStatus', 'deleteSpace', 'enableHomeRepo', 'bindWorkspace', 'setRepoDescriptionInitOnBind', 'updateRepository', 'board', 'capacity', 'setCapacityDefault', 'setCapacityOverride', 'setReviewCapacityDefault', 'setReviewCapacityOverride', 'setCapacityPaused', 'stopIssue', 'continueIssue', 'taskDetail', 'adjustTaskPriority', 'inbox', 'suggestions', 'inboxPriority', 'inboxAnswerPending', 'reminderRules', 'saveReminderRule', 'setReminderRuleEnabled', 'deleteReminderRule', 'eventNotificationRules', 'saveEventNotificationRule', 'setEventNotificationRuleEnabled', 'deleteEventNotificationRule', 'handoff', 'inboxDecide', 'inboxMarkRead', 'onboarding', 'completeOnboarding', 'skipOnboarding', 'capabilities', 'markInboxRead', 'actionAuthorization']
+const REMOTE_EXPORTS = ['inspectionHistory', 'inspectionSession', 'inspectionTargets', 'inspectionSetTargetPaused', 'inspectionCheckNow', 'snapshot', 'inspectWorkspace', 'branches', 'createSpace', 'updateSpace', 'managerChat', 'managerHandoverStatus', 'managerHandover', 'managerConfigure', 'managerBrief', 'managerOldSession', 'managerResultArrive', 'managerResults', 'managerResultDeliver', 'managerRecover', 'managerRecoverSession', 'managerRecoveryStatus', 'ownerHandoverStatus', 'ownerHandover', 'ownerConfigure', 'ownerBrief', 'ownerOldSession', 'ownerConsultations', 'ownerRecover', 'ownerRecoverSession', 'ownerRecoveryStatus', 'deleteSpace', 'enableMultiRepo', 'bindWorkspace', 'setRepoDescriptionInitOnBind', 'updateRepository', 'board', 'capacity', 'setCapacityDefault', 'setCapacityOverride', 'setReviewCapacityDefault', 'setReviewCapacityOverride', 'setCapacityPaused', 'stopIssue', 'continueIssue', 'taskDetail', 'adjustTaskPriority', 'inbox', 'suggestions', 'inboxPriority', 'inboxAnswerPending', 'reminderRules', 'saveReminderRule', 'setReminderRuleEnabled', 'deleteReminderRule', 'eventNotificationRules', 'saveEventNotificationRule', 'setEventNotificationRuleEnabled', 'deleteEventNotificationRule', 'handoff', 'inboxDecide', 'inboxMarkRead', 'onboarding', 'completeOnboarding', 'skipOnboarding', 'capabilities', 'markInboxRead', 'actionAuthorization']
 for (const method of REMOTE_EXPORTS) {
   Remote({ name: method })(HiveRemoteService.prototype[method], {
     name: method,

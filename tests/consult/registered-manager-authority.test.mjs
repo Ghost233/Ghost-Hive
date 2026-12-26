@@ -27,11 +27,11 @@ function bootRegisteredFixture({ intakeManagers = [], registeredManagerSession =
   const stateDir = path.join(root, 'state')
   fs.mkdirSync(stateDir, { recursive: true })
   const store = openHiveStore(path.join(stateDir, 'spaces.json'))
-  const space = store.createSpace({ name: '注册主管空间', homeRepoMode: true })
+  const space = store.createSpace({ name: '注册主管空间', multiRepoMode: true })
   const dirs = { coord: path.join(root, 'coord'), api: path.join(root, 'api') }
   for (const dir of Object.values(dirs)) fs.mkdirSync(dir, { recursive: true })
   const facts = (dir, repoName) => ({ gitRoot: dir, repoName, remote: { name: 'origin', url: `https://github.com/acme-org/${repoName}.git`, host: 'github.com', owner: 'acme-org', repo: repoName }, devBranch: { name: 'origin/dev', source: 'remote', ref: 'refs/remotes/origin/dev', remote: 'origin' }, account: { status: 'verified', login: 'alice', host: 'github.com' } })
-  store.enableHomeRepo({ spaceId: space.id, workspace: { id: 'ws-coord', title: '协调仓', path: dirs.coord }, repoFacts: facts(dirs.coord, 'coord') })
+  store.enableMultiRepo({ spaceId: space.id, workspace: { id: 'ws-coord', title: '协调仓', path: dirs.coord }, repoFacts: facts(dirs.coord, 'coord') })
   store.bindWorkspace({ spaceId: space.id, workspace: { id: 'ws-api', title: 'API-Doc', path: dirs.api }, repoFacts: facts(dirs.api, 'API-Doc') })
   if (registeredManagerSession) store.setManagerSession({ spaceId: space.id, sessionId: registeredManagerSession })
   const members = new Map([['ws-coord', new Set([...intakeManagers, ...(registeredManagerSession ? [registeredManagerSession] : [])])], ['ws-api', new Set(['session-api-user'])]])

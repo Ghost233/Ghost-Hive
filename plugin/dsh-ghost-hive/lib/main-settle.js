@@ -749,7 +749,7 @@ export async function assessMainSettleRow({
   if (!summary.mainCloseAttempt || !nonEmptyText(summary.mainCloseAttempt.closedAt)) {
     return { outcome: 'unclear', reason: '关单写封条在盘但本次成功响应回执缺失；即使远端显示 closed 也不证明本次来源，永不重关、不提供重试草稿。' }
   }
-  const mainRepoBinding = allSpaceRepos(space).find(item => repositoryKey(item) === mainRepoKey) ?? (space.homeRepoMode ? space.homeRepo : space.repo)
+  const mainRepoBinding = allSpaceRepos(space).find(item => repositoryKey(item) === mainRepoKey) ?? (space.multiRepoMode ? space.coordinationRepo : space.repo)
   if (!mainRepoBinding) return { outcome: 'blocked', reason: '主仓未绑定在当前空间内，不生成重试草稿。' }
   if (typeof issueAdapter?.readIssue !== 'function' || typeof issueAdapter?.readIssueEvents !== 'function' || typeof mergeAdapter?.authenticate !== 'function') {
     return { outcome: 'unclear', reason: '只读适配器不完整（需要 readIssue/readIssueEvents/authenticate），不生成重试草稿。' }

@@ -64,7 +64,7 @@ function fixture(t, { capacity = 2, repos = null, managerSessionId = null, extra
     remote: { host: 'github.com', owner: 'acme', repo: item.name },
     owner: { id: 'owner-' + item.name, sessionId: 'owner-' + item.name },
   }))
-  const space = { id: 'space-a', name: 'Fixture Space', homeRepoMode: true, homeRepo: bindings[0], businessRepos: bindings.slice(1), lifecycle: { state: 'active' }, ...(managerSessionId ? { managerSessionId } : {}) }
+  const space = { id: 'space-a', name: 'Fixture Space', multiRepoMode: true, coordinationRepo: bindings[0], businessRepos: bindings.slice(1), lifecycle: { state: 'active' }, ...(managerSessionId ? { managerSessionId } : {}) }
   const allSpaces = [space, ...extraSpaces]
   const store = { getSpace: id => id === 'space-a' ? structuredClone(space) : null, listSpaces: ({ includeArchived = false } = {}) => structuredClone(allSpaces.filter(item => includeArchived || (item.lifecycle?.state ?? 'active') !== 'archived')) }
   const takeovers = [...items.map(item => ({
@@ -273,7 +273,7 @@ async function seedPassedHistory(f, item, { reviewer, issue, candidate, executio
 }
 
 test('space managers and owners of every space, including archived spaces, are never selected as reviewers', async t => {
-  const archivedSpace = { id: 'space-old', name: 'Archived Space', homeRepoMode: false, repo: { workspaceId: 'ws-old', workspacePath: '/tmp/archived-old', owner: { id: 'owner-old', sessionId: 'owner-archived' } }, lifecycle: { state: 'archived' } }
+  const archivedSpace = { id: 'space-old', name: 'Archived Space', multiRepoMode: false, repo: { workspaceId: 'ws-old', workspacePath: '/tmp/archived-old', owner: { id: 'owner-old', sessionId: 'owner-archived' } }, lifecycle: { state: 'archived' } }
   const f = fixture(t, { repos: [{ name: 'alpha', issue: 42, label: '排除主管与归档负责人' }], managerSessionId: 'sess-space-mgr', extraSpaces: [archivedSpace] })
   const item = f.items[0]
   await seedPassedHistory(f, item, { reviewer: 'rev-history', issue: 90, candidate: item.first, execution: 'exec-history' })
@@ -294,7 +294,7 @@ test('space managers and owners of every space, including archived spaces, are n
 })
 
 test('archive owner and manager rows remain excluded even when only they are available as historical reviewers', async t => {
-  const archivedSpace = { id: 'space-old', name: 'Archived Space', homeRepoMode: false, repo: { workspaceId: 'ws-old', workspacePath: '/tmp/archived-old', owner: { id: 'owner-old', sessionId: 'owner-archived' } }, lifecycle: { state: 'archived' }, managerSessionId: 'archived-manager' }
+  const archivedSpace = { id: 'space-old', name: 'Archived Space', multiRepoMode: false, repo: { workspaceId: 'ws-old', workspacePath: '/tmp/archived-old', owner: { id: 'owner-old', sessionId: 'owner-archived' } }, lifecycle: { state: 'archived' }, managerSessionId: 'archived-manager' }
   const f = fixture(t, { repos: [{ name: 'alpha', issue: 42, label: '仅归档成员时新建' }], extraSpaces: [archivedSpace] })
   const item = f.items[0]
   await seedPassedHistory(f, item, { reviewer: 'owner-archived', issue: 91, candidate: item.first, execution: 'exec-archived-owner' })
@@ -489,7 +489,7 @@ test('unverifiable dirty or partial worktree is retained with reason and never p
   assert.equal(f.deliveryCalls.length, 0)
 })
 
-const archivedMissingManager = { id: 'space-archived-missing', name: 'Archived Missing Manager', homeRepoMode: false, managerSessionId: 'sess-deleted-archived-mgr', repo: { workspaceId: 'ws-archived-missing', workspacePath: '/tmp/archived-missing', owner: { id: 'owner-archived-missing', sessionId: 'sess-deleted-archived-owner' } }, lifecycle: { state: 'archived' } }
+const archivedMissingManager = { id: 'space-archived-missing', name: 'Archived Missing Manager', multiRepoMode: false, managerSessionId: 'sess-deleted-archived-mgr', repo: { workspaceId: 'ws-archived-missing', workspacePath: '/tmp/archived-missing', owner: { id: 'owner-archived-missing', sessionId: 'sess-deleted-archived-owner' } }, lifecycle: { state: 'archived' } }
 const archivedMissingTakeover = { repoKey: 'github.com/acme/old', number: 7, host: 'github.com', owner: 'acme', repo: 'old', spaceId: 'space-archived-missing', mainSessionId: 'sess-deleted-archived-mgr', takeover: { sessionId: 'sess-deleted-archived-mgr' }, sessionId: 'sess-deleted-old-dev', parentKey: null }
 
 test('archived managers and old takeovers missing from the native list do not block an independent historical reviewer', async t => {
