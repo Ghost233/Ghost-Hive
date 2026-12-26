@@ -62,7 +62,7 @@ async function waitFor(predicate, message) {
 // are modeled explicitly: durable turn/user events, running state, pendingInput,
 // active background jobs, subagent join and agent idle status. Pending input stays
 // notification-only and is never used as automatic resume permission.
-function makeHarness(t, { realPlan = false, settings = false, lifecycleGate = null } = {}) {
+function makeHarness(t, { realPlan = false, batchOnly = false, settings = false, lifecycleGate = null } = {}) {
   const dir = tempRoot(t)
   const checkout = path.join(dir, 'checkout')
   fs.mkdirSync(checkout)
@@ -107,9 +107,21 @@ function makeHarness(t, { realPlan = false, settings = false, lifecycleGate = nu
     const bItem = baseItem(bRef, {}, { role: 'child', relationship: 'child', queue: queue(true, '2026-12-21T00:01:00.000Z') })
     const plan = { version: 1, items: [rootItem, aItem, bItem] }
     realIntakeStore.takeOverPlan({
-      space: { id: 'space-a', name: '工作' }, rootRef, rootIssue: issueOf(rootRef, '根单'), plan, sessionId: 'session-main', startRequested: true,
+      space: { id: 'space-a', name: '工作' }, rootRef, rootIssue: issueOf(rootRef, '根单'), plan, sessionId: 'session-main', startRequested: !batchOnly,
       included: [{ item: aItem, ref: aRef, issue: issueOf(aRef, aItem.title) }, { item: bItem, ref: bRef, issue: issueOf(bRef, bItem.title) }],
     })
+    if (batchOnly) {
+      const handoffPlan = {
+        ...plan, planId: 'batch-plan-existing-7-8',
+        authorization: { mode: 'confirmed' }, dispatch: { started: true, dispatched: false },
+        items: plan.items.map(item => ({ ...item, authorization: { authorized: true } })),
+        handoff: { ownerEnvelopes: [] },
+      }
+      realIntakeStore.registerPlanHandoff({
+        space: { id: 'space-a', name: '工作' }, plan: handoffPlan, sessionId: 'session-main',
+        entries: [{ ref: aRef, issue: issueOf(aRef, aItem.title) }, { ref: bRef, issue: issueOf(bRef, bItem.title) }],
+      })
+    }
   }
   const space = {
     id: 'space-a', name: '工作', homeRepoMode: false,
@@ -224,6 +236,7 @@ function makeHarness(t, { realPlan = false, settings = false, lifecycleGate = nu
     capacity: 1,
     capacityResolveSpace: () => space,
     capacityExecutionStore: store,
+    ...(batchOnly ? { capacityConfirmationOverride: ({ record }) => ({ applicable: true, allowed: true, authorized: true, planId: 'batch-plan-existing-7-8', state: 'confirmed', reason: null }) } : {}),
     ...(settingsStore ? { capacitySettings: settingsStore } : {}),
     ...(lifecycleGate ? { lifecycleGate } : {}),
     capacityResumeScreenEvidence: (entry, targetIntake, targetRecord) => {
@@ -377,6 +390,58 @@ test('real persisted dependency wait: running command and unjoined child hold th
   assert.equal(git(aWorktree, ['status', '--porcelain=v1']), aStatusBefore)
   assert.equal(fs.existsSync(path.join(bRecord.worktreePath, 'in-progress.txt')), false)
   assert.equal(h.created.length, 2)
+})
+
+test('batch-only existing ticket with startIntent=false reuses its original session exactly once after a dependency wait', async (t) => {
+  const h = makeHarness(t, { realPlan: true, batchOnly: true })
+  assert.equal(h.recordOf(7), undefined)
+  assert.equal(h.intakeStore.listTakeovers().find(item => item.number === 7).startIntent.requested, false)
+  assert.equal(h.intakeStore.listTakeovers().find(item => item.number === 8).startIntent.requested, false)
+  const first = await h.capacityService.tick()
+  assert.deepEqual(first.granted, [REPO + '#7'], JSON.stringify({ skipped: first.skipped, results: first.results }))
+  const aInitial = h.recordOf(7)
+  assert.equal(aInitial.seats.at(-1).status, 'held')
+  const aSession = aInitial.sessionId
+  const aWorktree = aInitial.worktreePath
+  const aBranch = aInitial.branch
+  fs.writeFileSync(path.join(aWorktree, 'in-progress.txt'), 'keep me\n')
+  const aHeadBefore = git(aWorktree, ['rev-parse', 'HEAD'])
+  refreshRealDependency(h, 'waiting')
+  h.finish(h.sessions.get(aSession))
+  await h.capacityService.syncIssue(REPO, 7)
+  await waitFor(() => h.recordOf(7).seats.at(-1).status === 'released' && h.created.length === 2 && h.recordOf(8).status === 'active', 'A safe wait released and batch-authorized B backfilled')
+  const aWaiting = h.recordOf(7)
+  assert.equal(aWaiting.sessionId, aSession)
+  assert.equal(aWaiting.worktreePath, aWorktree)
+  assert.equal(aWaiting.branch, aBranch)
+  assert.equal(aWaiting.safeWait.active, true)
+  const bSession = h.recordOf(8).sessionId
+  refreshRealDependency(h, 'ready')
+  await h.capacityService.tick()
+  await waitFor(() => h.recordOf(7).safeWait?.active === false && Boolean(h.recordOf(7).safeWait?.resolvedAt), 'dependency wait observed cleared')
+  assert.equal(h.prompted.length, 2, 'no A resume while B holds the only seat')
+  h.finish(h.sessions.get(bSession))
+  await h.capacityService.syncIssue(REPO, 8)
+  await waitFor(() => h.prompted.some(item => item.sessionId === aSession && item.requestId === 'hive-resume-7-1'), 'batch-authorized A re-entered in its original session')
+  await new Promise(resolve => setTimeout(resolve, 30))
+  const aPrompts = h.prompted.filter(item => item.sessionId === aSession).slice(1)
+  assert.equal(aPrompts.length, 1, 'exactly one batch-authorized resume prompt: ' + JSON.stringify(h.prompted.map(p => [p.sessionId, p.requestId])))
+  assert.equal(aPrompts[0].requestId, 'hive-resume-7-1')
+  const aAfter = h.recordOf(7)
+  assert.equal(aAfter.sessionId, aSession)
+  assert.equal(aAfter.originalSessionId, aSession)
+  assert.equal(aAfter.sessions.length, 1)
+  assert.equal(aAfter.worktreePath, aWorktree)
+  assert.equal(aAfter.branch, aBranch)
+  assert.equal(aAfter.resume?.deliveryId, 'hive-resume-7-1')
+  assert.equal(aAfter.safeWait.consumedDeliveryId, 'hive-resume-7-1')
+  assert.equal(h.intakeStore.listTakeovers().find(item => item.number === 7).startIntent.requested, false, 'resume never rewrites ownership or persisted start intent')
+  await h.capacityService.tick()
+  await new Promise(resolve => setTimeout(resolve, 30))
+  assert.equal(h.prompted.filter(item => item.sessionId === aSession).length, 2, 'the wait resumes at most once')
+  assert.equal(git(aWorktree, ['rev-parse', '--abbrev-ref', 'HEAD']), aBranch)
+  assert.equal(git(aWorktree, ['rev-parse', 'HEAD']), aHeadBefore)
+  assert.equal(fs.readFileSync(path.join(aWorktree, 'in-progress.txt'), 'utf8'), 'keep me\n')
 })
 
 test('reachable in-turn approval/question pending input holds the seat and never grants automatic resume by itself', async (t) => {

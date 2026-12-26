@@ -13,6 +13,8 @@ import { createConsultService } from '../../plugin/dsh-ghost-hive/lib/consult.js
 import { executeCoordinateIteration, summarizePlanAcceptance } from '../../plugin/dsh-ghost-hive/lib/coordinate.js'
 import { createCapacityService } from '../../plugin/dsh-ghost-hive/lib/capacity-service.js'
 import { prepareIssueWorktree } from '../../plugin/dsh-ghost-hive/lib/worktree.js'
+import { issueBatchStartAuthorization, reissueBatchStartAuthorization, verifyBatchStartAuthorization } from '../../plugin/dsh-ghost-hive/lib/batch-authorization.js'
+import { dispatchIssueExecution } from '../../plugin/dsh-ghost-hive/lib/execution.js'
 
 const flush = () => new Promise(resolve => setTimeout(resolve, 20))
 const MAIN = 'session-main'
@@ -445,6 +447,80 @@ test('#145 handoff evidence is separate from ownership: existing root/child plan
   }
 })
 
+test('batch proof rebind only accepts the same non-empty takeover identity from the real intake store', t => {
+  const f = setup()
+  t.after(() => fs.rmSync(f.root, { recursive: true, force: true }))
+  const space = f.store.getSpace(f.spaceId)
+  const aRef = batchRef('alpha', 1)
+  const bRef = batchRef('beta', 3)
+  f.intakeStore.takeOver({ space, ref: aRef, issue: issueFor(aRef), sessionId: MAIN, startRequested: false, queue: { ready: true, blockers: [] }, claimMainSession: true })
+  f.intakeStore.takeOver({ space, ref: bRef, issue: issueFor(bRef), sessionId: MAIN, startRequested: false, queue: { ready: true, blockers: [] }, claimMainSession: true })
+  const a = f.intakeStore.getTakeover(aRef)
+  const b = f.intakeStore.getTakeover(bRef)
+  assert.ok(a.id && b.id && a.id !== b.id, 'real intake records carry distinct non-empty ids')
+  assert.equal(issueBatchStartAuthorization(a, { planId: 'batch-a', recheck: () => ({ ok: true, planId: 'batch-a' }) }), true)
+  assert.equal(reissueBatchStartAuthorization(a, b), false, 'proof of ticket A must never rebind onto ticket B')
+  assert.equal(verifyBatchStartAuthorization({ space, intake: b }), null)
+  const aFresh = f.intakeStore.getTakeover(aRef)
+  const incomplete = { ...aFresh, id: '' }
+  assert.equal(issueBatchStartAuthorization(incomplete, { planId: 'batch-a', recheck: () => ({ ok: true, planId: 'batch-a' }) }), false)
+  incomplete.id = aFresh.id
+  assert.equal(verifyBatchStartAuthorization({ space, intake: incomplete }), null)
+  assert.equal(reissueBatchStartAuthorization(a, { ...aFresh, id: '' }), false, 'empty identity is rejected')
+  assert.equal(reissueBatchStartAuthorization(a, { ...aFresh, id: '   ' }), false, 'blank identity is rejected')
+  assert.equal(reissueBatchStartAuthorization(a, { ...aFresh, spaceId: 'other-space' }), false, 'different space is rejected')
+  assert.equal(reissueBatchStartAuthorization(a, { ...aFresh, repoKey: b.repoKey }), false, 'different repository is rejected')
+  assert.equal(reissueBatchStartAuthorization(a, { ...aFresh, number: 3 }), false, 'different issue number is rejected')
+  assert.equal(reissueBatchStartAuthorization(a, { ...aFresh, takeover: { state: 'released' } }), false, 'non-taken-over target is rejected')
+  assert.equal(reissueBatchStartAuthorization({ ...a }, aFresh), false, 'only an object that actually carries a proof can be a rebind source')
+  assert.equal(reissueBatchStartAuthorization(a, aFresh), true, 'same real persisted intake identity rebinds')
+  assert.deepEqual(verifyBatchStartAuthorization({ space, intake: aFresh }), { authorized: true, planId: 'batch-a' })
+  assert.equal(reissueBatchStartAuthorization(aFresh, a), true, 'rebind is symmetric only for the identical identity')
+})
+
+test('discard after preparation at the final pre-prompt gate releases only this round and never falls back to ordinary startIntent', async (t) => {
+  const f = setup()
+  t.after(() => fs.rmSync(f.root, { recursive: true, force: true }))
+  const space = f.store.getSpace(f.spaceId)
+  const ref = batchRef('delta', 9)
+  f.intakeStore.takeOver({ space, ref, issue: issueFor(ref), sessionId: MAIN, startRequested: true, queue: { ready: true, blockers: [] }, claimMainSession: true })
+  const intake = f.intakeStore.getTakeover(ref)
+  assert.equal(intake.startIntent.requested, true)
+  let checks = 0
+  assert.equal(issueBatchStartAuthorization(intake, {
+    planId: 'live-batch',
+    recheck: () => ({ ok: ++checks === 1, planId: 'live-batch' }),
+  }), true)
+  const worktreePath = fs.mkdtempSync(path.join(f.root, 'prepared-'))
+  const slot = { slotId: 'final-gate-slot', status: 'granted', spaceId: space.id, issueKey: ref.key }
+  const canonicalWorktree = fs.realpathSync(worktreePath)
+  const ws = { id: 'ws-exec-final', title: 'final gate', path: canonicalWorktree, sessionIds: [], attachSession: async id => { ws.sessionIds.push(id) } }
+  const workspaceRegistry = { create: async () => ws, get: id => id === ws.id ? ws : undefined, list: () => [ws] }
+  let prompts = 0
+  const sessionController = {
+    async create() { return { sessionId: 'exec-final-1' } },
+    async list() { return { items: [{ sessionId: 'exec-final-1', cwd: canonicalWorktree }] } },
+    async prompt() { prompts += 1; return { accepted: true } },
+    async state() { return { running: false, queue: [], pendingInput: [] } },
+    async events() { return { records: [], hasMore: false } },
+  }
+  await assert.rejects(
+    () => dispatchIssueExecution({
+      space, intake, slot, intakeStore: f.intakeStore, worktreeStore: openWorktreeStore(path.join(f.root, 'wt-final.json')),
+      executionStore: f.executionStore, sessionController, workspaceRegistry,
+      prepareWorktree: async () => ({ prepared: true, created: true, record: { id: 'wt-final', path: worktreePath, branch: 'issue/9-final', baseCommit: 'abc' } }),
+    }),
+    error => error?.code === 'START_NOT_REQUESTED',
+    'revocation during execution must fail at the final pre-prompt recheck even though startIntent=true',
+  )
+  assert.equal(checks, 2, 'preflight passed once, then final pre-prompt recheck saw the revocation')
+  assert.equal(prompts, 0, 'no native prompt was written after revocation')
+  const record = f.executionStore.getByIssue(ref.repoKey, ref.number)
+  assert.equal(record.deliveries.length, 0)
+  assert.equal(record.seats.length, 1, 'only this round seat existed')
+  assert.equal(record.seats.at(-1).status, 'released', 'revocation released only this round undelivered seat')
+})
+
 test('a coordination root informs business readiness without occupying a development seat', t => {
   const f = setup()
   t.after(() => fs.rmSync(f.root, { recursive: true, force: true }))
@@ -456,4 +532,161 @@ test('a coordination root informs business readiness without occupying a develop
   f.intakeStore.takeOverPlan({ space, rootRef, rootIssue: issueFor(rootRef), plan: { version: 1, items }, included: [{ item: items[1], ref: child, issue: issueFor(child) }], sessionId: MAIN, startRequested: true })
   const { capacityBackfill } = createCapacityService({}, f, { capacityDispatchOverride: async () => assert.fail('preview must not dispatch') })
   assert.deepEqual(capacityBackfill.preview().wouldGrant, [child.key])
+})
+
+test('stale batch proof recheck is fail-closed at seat, worktree entry and preparation lock even with persisted startIntent=true', async (t) => {
+  const f = setup()
+  t.after(() => fs.rmSync(f.root, { recursive: true, force: true }))
+  await initWorktreeWorkspace(f.root, 'delta')
+  const space = f.store.getSpace(f.spaceId)
+  const ref = { host: 'github.com', owner: 'acme-org', repo: 'service-delta', number: 9, repoKey: 'github.com/acme-org/service-delta', key: keyOf('delta', 9), url: 'https://github.com/acme-org/service-delta/issues/9' }
+  f.intakeStore.takeOver({ space, ref, issue: issueFor(ref), sessionId: MAIN, startRequested: true, queue: { ready: true, blockers: [] }, claimMainSession: true })
+  const slot = { slotId: 'stale-slot-9', status: 'granted', spaceId: space.id, issueKey: ref.key }
+  const wtStore = openWorktreeStore(path.join(f.root, 'wt-recheck.json'))
+  let gitCalls = 0
+  const stopExec = async () => { gitCalls += 1; throw new Error('stale-proof-exec-touched') }
+
+  // A bound proof whose recheck now fails must win over the persisted ordinary start intent.
+  const stale = f.intakeStore.getTakeover(ref)
+  assert.equal(stale.startIntent.requested, true)
+  assert.equal(issueBatchStartAuthorization(stale, { planId: 'expired-batch', recheck: () => null }), true)
+  await assert.rejects(
+    () => dispatchIssueExecution({
+      space, intake: stale, slot, intakeStore: f.intakeStore, worktreeStore: wtStore,
+      executionStore: f.executionStore, sessionController: f.ctx.sessionController, workspaceRegistry: f.ctx.workspaceRegistry,
+      prepareWorktree: opts => prepareIssueWorktree({ ...opts, store: wtStore, intakeStore: f.intakeStore, exec: stopExec, env: { PATH: process.env.PATH } }),
+    }),
+    error => error?.code === 'START_NOT_REQUESTED',
+    'execution preflight must recheck the bound batch proof before acquireSeat even when startIntent=true',
+  )
+  assert.equal(f.executionStore.list().length, 0, 'no seat is acquired for a revoked batch proof')
+  assert.equal(gitCalls, 0, 'no worktree preparation is attempted before seat acquisition')
+
+  // Direct production preparation rejects at entry; a revocation after entry is caught again inside the preparation lock.
+  await assert.rejects(
+    () => prepareIssueWorktree({ space, intake: stale, slot, store: wtStore, intakeStore: f.intakeStore, exec: stopExec, env: { PATH: process.env.PATH } }),
+    error => error?.code === 'START_NOT_REQUESTED',
+  )
+  assert.equal(gitCalls, 0)
+  assert.equal(wtStore.list().length, 0)
+  const racing = f.intakeStore.getTakeover(ref)
+  let checks = 0
+  assert.equal(issueBatchStartAuthorization(racing, { planId: 'racing-batch', recheck: () => ({ ok: ++checks === 1, planId: 'racing-batch' }) }), true)
+  await assert.rejects(
+    () => prepareIssueWorktree({ space, intake: racing, slot, store: wtStore, intakeStore: f.intakeStore, exec: stopExec, env: { PATH: process.env.PATH } }),
+    error => error?.code === 'START_NOT_REQUESTED',
+  )
+  assert.ok(checks >= 2, 'preparation lock rechecked authorization after entry: ' + checks)
+  assert.equal(gitCalls, 0, 'locked recheck rejects before any git mutation')
+  assert.equal(wtStore.list().length, 0)
+
+  // Ordinary standalone control: without any handoff/bound proof the persisted start intent keeps its existing path.
+  const ordinary = f.intakeStore.getTakeover(ref)
+  await assert.rejects(
+    () => prepareIssueWorktree({ space, intake: ordinary, slot, store: wtStore, intakeStore: f.intakeStore, exec: stopExec, env: { PATH: process.env.PATH } }),
+    error => /stale-proof-exec-touched/.test(String(error?.message ?? error)),
+    'ordinary startIntent=true reaches worktree git preparation unchanged',
+  )
+  assert.equal(gitCalls, 1)
+})
+
+function batchRef(name, number) {
+  return { host: 'github.com', owner: 'acme-org', repo: 'service-' + name, number, repoKey: 'github.com/acme-org/service-' + name, key: keyOf(name, number), url: `https://github.com/acme-org/service-${name}/issues/${number}` }
+}
+async function runConfirmedBatch(f, space, refs) {
+  const references = refs.map(ref => `acme-org/service-${ref.repo.split('-').at(-1)}#${ref.number}`)
+  const result = await executeCoordinateIteration({
+    listSpaces: () => f.store.listSpaces(), workspaceRegistry: f.ctx.workspaceRegistry,
+    agent: ownerAgent(space.homeRepo.workspacePath, '制定迭代计划：' + references.join(' ') + '，并开工，协商'), spaceId: f.spaceId,
+    references, intakeStore: f.intakeStore, consult: f.consult, readIssue: async ({ ref }) => issueFor(ref),
+  })
+  for (const delivery of result.deliveries) {
+    const envelope = result.plan.handoff.ownerEnvelopes.find(item => item.repoKey === delivery.repoKey)
+    const receipt = {
+      repoKey: envelope.repoKey, ownerId: envelope.ownerId, issueKeys: envelope.issueKeys,
+      items: envelope.issueKeys.map(issueKey => ({ issueKey, ownerId: envelope.ownerId, result: 'accepted', splitSummary: '确认安排' })),
+    }
+    f.emit(delivery.ownerSessionId, 'assistant/message', { message: { role: 'assistant', content: [{ type: 'text', text: 'HIVE-REPLY ' + JSON.stringify({ consultId: envelope.consultId, answer: '确认。', planReceipt: receipt }) }] } })
+  }
+  await flush()
+  return result
+}
+function captureService(f, { capacity = 5 } = {}) {
+  const captured = new Map()
+  const { capacityService } = createCapacityService({}, { store: f.store, intakeStore: f.intakeStore, executionStore: f.executionStore }, {
+    capacity, capacityConsult: f.consult,
+    capacityResolveSpace: record => ({ id: record.spaceId, name: record.spaceName }),
+    capacitySpaceLifecycle: () => 'active',
+    capacityDispatchOverride: async ({ intake, slot }) => {
+      captured.set(`${intake.repoKey}#${intake.number}`, { intake, slot })
+      throw new Error('capture-without-dispatch')
+    },
+  })
+  return { captured, capacityService }
+}
+
+test('same-space disjoint batches keep their own proof; same-ticket replacement and real pause revoke only the stale proof', async (t) => {
+  const f = setup()
+  t.after(() => fs.rmSync(f.root, { recursive: true, force: true }))
+  const space = f.store.getSpace(f.spaceId)
+  const alpha1 = batchRef('alpha', 1)
+  const beta3 = batchRef('beta', 3)
+  f.intakeStore.takeOver({ space, ref: alpha1, issue: issueFor(alpha1), sessionId: MAIN, startRequested: false, queue: { ready: true, blockers: [] }, claimMainSession: true })
+  const first = await runConfirmedBatch(f, space, [alpha1, beta3])
+  const capture1 = captureService(f)
+  const tick1 = await capture1.capacityService.tick()
+  assert.ok(tick1.granted.includes(alpha1.key) && tick1.granted.includes(beta3.key), JSON.stringify(tick1))
+  const alphaProofBefore = capture1.captured.get(alpha1.key)
+  const betaProofBefore = capture1.captured.get(beta3.key)
+  assert.ok(alphaProofBefore && betaProofBefore, 'real scheduler issued proofs for batch 1')
+
+  // A second batch in the same space with no overlapping tickets must not revoke batch 1.
+  const gamma4 = batchRef('gamma', 6)
+  const delta8 = batchRef('delta', 8)
+  await runConfirmedBatch(f, space, [gamma4, delta8])
+  const worktreeWorkspace = await initWorktreeWorkspace(f.root, 'alpha')
+  const realWorktreeStore = openWorktreeStore(path.join(f.root, 'worktree-registrations.json'))
+  const alphaPrepared = await prepareIssueWorktree({
+    space, intake: alphaProofBefore.intake, slot: alphaProofBefore.slot, store: realWorktreeStore,
+    intakeStore: f.intakeStore, exec: worktreeWorkspace.exec, env: worktreeWorkspace.env,
+  })
+  assert.equal(alphaPrepared.prepared, true, 'older disjoint batch proof still prepares after newer disjoint batch exists')
+
+  // Same-ticket replacement by a newer batch invalidates the old proof even when startIntent=true.
+  await runConfirmedBatch(f, space, [beta3])
+  let betaGitCalls = 0
+  const stopBeta = async () => { betaGitCalls += 1; throw new Error('beta-must-not-touch-git') }
+  await assert.rejects(
+    () => prepareIssueWorktree({
+      space, intake: betaProofBefore.intake, slot: betaProofBefore.slot, store: realWorktreeStore,
+      intakeStore: f.intakeStore, exec: stopBeta, env: { PATH: process.env.PATH },
+    }),
+    error => error?.code === 'START_NOT_REQUESTED',
+    'same ticket moved to a newer batch rejects the earlier proof despite persisted startIntent=true',
+  )
+  assert.equal(betaGitCalls, 0)
+
+  // Real pause evidence (external review hold) revokes an otherwise fresh proof before git mutation.
+  const capture2 = captureService(f)
+  const tick2 = await capture2.capacityService.tick()
+  const gammaProof = capture2.captured.get(gamma4.key)
+  assert.ok(gammaProof, 'scheduler issued gamma proof: ' + JSON.stringify({ granted: tick2.granted, skipped: tick2.skipped, results: tick2.results, captured: [...capture2.captured.keys()] }))
+  const held = f.intakeStore.recordExternalReview({
+    ref: gamma4, sessionId: MAIN,
+    review: { version: 1, checkedAt: new Date().toISOString(), requestedKey: gamma4.key, fingerprint: 'pause-fp', decision: 'pause-verify', targets: [], items: [] },
+    holds: [{ key: gamma4.key, code: 'external-blocked', reason: 'paused' }],
+  })
+  assert.deepEqual(held.heldKeys, [gamma4.key])
+  let gammaGitCalls = 0
+  const stopGamma = async () => { gammaGitCalls += 1; throw new Error('gamma-must-not-touch-git') }
+  await assert.rejects(
+    () => prepareIssueWorktree({
+      space, intake: gammaProof.intake, slot: gammaProof.slot, store: realWorktreeStore,
+      intakeStore: f.intakeStore, exec: stopGamma, env: { PATH: process.env.PATH },
+    }),
+    error => error?.code === 'START_NOT_REQUESTED',
+    'active hold makes the proof recheck fail before worktree preparation',
+  )
+  assert.equal(gammaGitCalls, 0)
+  assert.equal(first.plan.planId !== undefined, true)
 })

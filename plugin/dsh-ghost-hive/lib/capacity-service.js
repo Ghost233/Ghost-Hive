@@ -19,6 +19,7 @@ import { hasUsableCompletedDelivery, recheckCompletedDependents } from './intake
 import { beginOfflineWork, reconcileReconnect, reconcileOutcome, readWorktreeFacts, receiptsFromExecution, isGithubUnavailable } from './offline.js'
 import { allSpaceRepos, repositoryKey } from './multi-repo.js'
 import { confirmationHoldOfRecord } from './coordinate.js'
+import { verifyStartAuthorization, reissueBatchStartAuthorization } from './batch-authorization.js'
 
 /**
  * T44b pre-prompt capacity gate (reuses the accepted #22/T26 beforePrompt
@@ -426,8 +427,15 @@ export function createCapacityService(ctx, deps, config = {}) {
      // The prompt, stable key and fingerprint all come from the FRESH decision.
       const currentIntake = intakeStore.listTakeovers().find(item => item.spaceId === intake.spaceId
         && item.repoKey === intake.repoKey && item.number === intake.number)
-      if (!currentIntake || currentIntake.startIntent?.requested !== true || currentIntake.issueState === 'CLOSED'
+      if (!currentIntake || currentIntake.issueState === 'CLOSED'
         || currentIntake.scope?.state === 'cancelled' || currentIntake.hold?.active === true || currentIntake.queue?.hold) {
+        throw skipResume('revoked-or-held', '复核期间工单已撤销、关闭、暂缓或失去开工授权')
+      }
+      // Never downgrade a stale batch proof to an ordinary intent on refresh.
+      const original = verifyStartAuthorization({ space, intake, intakeStore })
+      if (!original.ok || currentIntake.id !== intake.id
+        || (original.kind === 'batch' && !reissueBatchStartAuthorization(intake, currentIntake))
+        || !verifyStartAuthorization({ space, intake: currentIntake, intakeStore }).ok) {
         throw skipResume('revoked-or-held', '复核期间工单已撤销、关闭、暂缓或失去开工授权')
       }
       intake = currentIntake

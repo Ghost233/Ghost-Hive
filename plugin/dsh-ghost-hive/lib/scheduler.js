@@ -181,6 +181,7 @@ export function openCapacityBackfill({
       //    automatic re-send pending an explicit retry decision (no silent loop).
       const latestSeat = execution?.seats?.at(-1)
       if (latestSeat?.status === 'held') { skipped.push({ key: entry.key, issueKey: entry.key, reason: 'held' }); continue }
+      let resumePlan = null
       if (releasesSeat(execution)) {
         // T54b: a settled round whose durable evidence shows a model-service
         // failure gates the AUTOMATIC path by error class — backoff /
@@ -210,45 +211,69 @@ export function openCapacityBackfill({
           try { plan = resumeOf(entry, record, execution, { readOnly: readOnlyMode }) } catch { plan = null }
         }
         if (plan?.action === 'resume') {
-          candidates.push({ ...entry, resources: resourcesOf(entry), resumePlan: plan })
+          resumePlan = plan
+        } else {
+          skipped.push({ key: entry.key, issueKey: entry.key, reason: plan?.state ?? 'completed', ...(plan?.reason ? { detail: plan.reason } : {}) })
           continue
         }
-        skipped.push({ key: entry.key, issueKey: entry.key, reason: plan?.state ?? 'completed', ...(plan?.reason ? { detail: plan.reason } : {}) })
-        continue
       }
-      if (hasRejectedDelivery(execution)) { skipped.push({ key: entry.key, issueKey: entry.key, reason: 'blocked' }); continue }
-      // Q95: a never-run candidate of an exhausted shared source also waits;
-      // an independently verified source proceeds normally. This never overrides
-      // the Q91 stops above (auto-resend block, unknown receipts, held seats).
-      const sharedNew = sharedGateOf(record, execution).gate
-      if (sharedNew !== null) {
-        skipped.push({ key: entry.key, issueKey: entry.key, reason: sharedNew.reason, detail: sharedNew.detail, ...(sharedNew.waitUntil ? { waitUntil: sharedNew.waitUntil } : {}) })
-        continue
+      if (!resumePlan) {
+        if (hasRejectedDelivery(execution)) { skipped.push({ key: entry.key, issueKey: entry.key, reason: 'blocked' }); continue }
+        // Q95: a never-run candidate of an exhausted shared source also waits;
+        // an independently verified source proceeds normally. This never overrides
+        // the Q91 stops above (auto-resend block, unknown receipts, held seats).
+        const sharedNew = sharedGateOf(record, execution).gate
+        if (sharedNew !== null) {
+          skipped.push({ key: entry.key, issueKey: entry.key, reason: sharedNew.reason, detail: sharedNew.detail, ...(sharedNew.waitUntil ? { waitUntil: sharedNew.waitUntil } : {}) })
+          continue
+        }
       }
-      // A verified in-process proof lets production worktree preparation
-      // re-check a separately authorized batch record without rewriting its
-      // persisted intake. It is issued only for this exact candidate object and
-      // its recheck reads the current handoff, confirmation and intake state.
+      // A verified in-process proof lets production worktree preparation and
+      // resume dispatch re-check a separately authorized batch record without
+      // rewriting its persisted intake. It is issued only for this exact candidate
+      // object and its recheck reads the current handoff, confirmation and intake state.
       if (!readOnlyMode && scoped && authorized && hold?.allowed === true
         && typeof startAuthorizationOf === 'function' && typeof confirmationOf === 'function') {
         const planId = hold.planId ?? null
-        issueBatchStartAuthorization(record, {
+        const issueKey = entry.key
+        const issued = issueBatchStartAuthorization(record, {
           planId,
           recheck() {
             const freshRecords = intakeStore.listTakeovers()
             const latest = freshRecords.find(item => item.id === record.id && item.spaceId === record.spaceId
               && item.repoKey === record.repoKey && item.number === record.number)
-            if (!latest || latest.issueState === 'CLOSED' || latest.scope?.state === 'cancelled' || latest.hold?.active === true || latest.queue?.hold) return null
+            if (!latest || latest.takeover?.state !== 'taken-over' || latest.issueState === 'CLOSED'
+              || latest.scope?.state === 'cancelled' || latest.hold?.active === true || latest.queue?.hold) return null
+            // Per-ticket handoff authority: a newer, disjoint batch in the same
+            // space neither revokes nor replaces this ticket's handoff. A newer
+            // batch that DOES include this ticket (same-ticket replacement) and a
+            // same-plan re-registration that dropped it both fail the planId/key check.
+            const persistedHandoff = typeof intakeStore.getPlanHandoff === 'function'
+              ? intakeStore.getPlanHandoff({ spaceId: record.spaceId, issueKey })
+              : null
+            if (persistedHandoff !== null && persistedHandoff !== undefined) {
+              const currentPlanId = persistedHandoff.planId ?? null
+              if (planId !== null && currentPlanId !== planId) return null
+              if (!Array.isArray(persistedHandoff.issueKeys) || !persistedHandoff.issueKeys.includes(issueKey)) return null
+            } else if (planId !== null) return null
+            // Actual item revocation/replacement on the ticket's own persisted plan.
+            const ownItems = Array.isArray(latest.plan?.items) ? latest.plan.items.filter(item => item?.key === issueKey) : []
+            const ownItem = [...ownItems].reverse().find(item => item?.included === true) ?? ownItems.at(-1)
+            if (ownItem && (ownItem.cancelled === true || ownItem.included === false)) return null
             if (startAuthorizationOf(latest) !== true) return null
             const freshHold = confirmationOf({ entry, record: latest, records: freshRecords, executionStore, readOnly: false })
             if (freshHold?.applicable !== true || freshHold.allowed !== true || freshHold.authorized !== true) return null
             const currentPlanId = freshHold.planId ?? null
-            if (planId !== null && currentPlanId !== planId) return null
+            if (currentPlanId !== planId) return null
             return { ok: true, planId: currentPlanId }
           },
         })
+        if (!issued) {
+          skipped.push({ key: entry.key, issueKey, reason: 'unauthorized' })
+          continue
+        }
       }
-      candidates.push({ ...entry, resources: resourcesOf(entry) })
+      candidates.push({ ...entry, resources: resourcesOf(entry), ...(resumePlan ? { resumePlan } : {}) })
     }
     return { records, byKey, candidates, skipped }
   }

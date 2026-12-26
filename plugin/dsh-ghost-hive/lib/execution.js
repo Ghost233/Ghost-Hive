@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import { workspaceDirectory, assertExecutionWorkspace } from './workspace.js'
 import { prepareIssueWorktree, WorktreePreparationError } from './worktree.js'
-import { verifyBatchStartAuthorization } from './batch-authorization.js'
+import { verifyStartAuthorization } from './batch-authorization.js'
 import { planManualGate, summarizeUserTurns, boardContinueAutomaticIds } from './resume-guidance.js'
 import { redactSensitiveText } from './redact.js'
 import { structuredFailureOf } from './model-limits.js'
@@ -710,8 +710,9 @@ export async function dispatchIssueExecution({
     if (intakeStore && !intakeStore.listTakeovers().some(current =>
       current.id === intake.id && current.spaceId === space.id && current.repoKey === intake.repoKey && current.number === intake.number,
     )) throw new Error('原工单接管登记已失效，请重新接管后派发。')
-    if (intake.startIntent?.requested !== true && !verifyBatchStartAuthorization({ space, intake })) {
-      throw new WorktreePreparationError('START_NOT_REQUESTED', '工单尚未形成正式开工意图；排队阶段不预建工作树。')
+    const startAuthorization = verifyStartAuthorization({ space, intake, intakeStore })
+    if (!startAuthorization.ok) {
+      throw new WorktreePreparationError('START_NOT_REQUESTED', startAuthorization.message)
     }
 
     const { record: acquired } = executionStore.acquireSeat({ space, intake, slot })
@@ -726,7 +727,7 @@ export async function dispatchIssueExecution({
 
     try {
       const prepared = await prepareWorktree({
-        space, intake, slot, store: worktreeStore, env, postCreate, iterationStore,
+        space, intake, slot, intakeStore, store: worktreeStore, env, postCreate, iterationStore,
         assertRegistrationCurrent() {
           if (!executionStore.getById(record.id)) throw new Error('工作树准备期间原执行登记已清除，请重新接管工单。')
         },
@@ -864,6 +865,21 @@ export async function dispatchIssueExecution({
     const existingDelivery = requestedDelivery === null ? null : record.deliveries.find(item => item.id === requestedDelivery)
     if (existingDelivery) {
       return syncExecution({ executionStore, executionId: record.id, sessionController, agents, subagents, jobs, signal: abort })
+    }
+    // Final pre-prompt recheck on the freshest persisted evidence. A revocation
+    // or scope/confirmation change during preparation releases only this round's
+    // still-undelivered seat and never writes the native prompt.
+    const finalAuthorization = verifyStartAuthorization({ space, intake, intakeStore })
+    if (!finalAuthorization.ok) {
+      const fresh = executionStore.getById(record.id)
+      const heldSeatNow = fresh?.seats?.at(-1)
+      if (heldSeatNow?.status === 'held' && heldSeatNow.id === record.seats.at(-1)?.id && heldSeatNow.deliveryId === null) {
+        executionStore.releaseSeat(record.id, {
+          reason: 'start-authorization-revoked',
+          evidence: { code: finalAuthorization.reason, deliveryId: requestedDelivery ?? record.dispatchId },
+        })
+      }
+      throw new WorktreePreparationError('START_NOT_REQUESTED', finalAuthorization.message)
     }
     if (checkEnvironment) {
       const latest = workspaceRegistry.get(workspaceId)

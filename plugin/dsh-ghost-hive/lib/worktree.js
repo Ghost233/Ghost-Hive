@@ -5,7 +5,7 @@ import { promisify } from 'node:util'
 import { createHash } from 'node:crypto'
 import { parseRemoteUrl, sanitizeRemoteUrl } from './inspect.js'
 import { allSpaceRepos, repositoryKey } from './multi-repo.js'
-import { verifyBatchStartAuthorization } from './batch-authorization.js'
+import { verifyStartAuthorization } from './batch-authorization.js'
 
 const execFileAsync = promisify(execFile)
 const MAX_HOOK_OUTPUT = 4000
@@ -397,7 +397,7 @@ function assertSlot({ slot, intake, space }) {
   }
 }
 
-function assertStartState({ space, intake, repo }) {
+function assertStartState({ space, intake, repo, intakeStore = null }) {
   if (!repo || typeof repo.workspacePath !== 'string') {
     throw new WorktreePreparationError('SPACE_NOT_BOUND', '空间尚未绑定工作区，不能准备工作树。')
   }
@@ -408,11 +408,12 @@ function assertStartState({ space, intake, repo }) {
   if (!Number.isSafeInteger(intake.number) || intake.number <= 0) {
     throw new WorktreePreparationError('INTAKE_REQUIRED', '工单编号无效，不能准备工作树。')
   }
-  // A persisted start intent remains the normal path. Separately, a batch handoff
-  // candidate may carry an in-process proof issued after checking the persisted
-  // plan/confirmation ledgers; re-check it here and again at dispatch preflight.
-  if (intake.startIntent?.requested !== true && !verifyBatchStartAuthorization({ space, intake })) {
-    throw new WorktreePreparationError('START_NOT_REQUESTED', '工单尚未形成正式开工意图；排队阶段不预建工作树。')
+  // A persisted start intent remains the normal standalone path. A batch
+  // handoff candidate's in-process proof is re-checked at every checkpoint and
+  // can never be bypassed by a persisted start intent.
+  const authorization = verifyStartAuthorization({ space, intake, intakeStore })
+  if (!authorization.ok) {
+    throw new WorktreePreparationError('START_NOT_REQUESTED', authorization.message)
   }
   if (intake.scope?.state === 'cancelled') {
     throw new WorktreePreparationError('SCOPE_CANCELLED', '工单在当前迭代范围已取消或被替换，保留原现场但不再据此新建工作树。')
@@ -1065,14 +1066,19 @@ async function prepareRegistered({
  * resume that does not recreate the worktree or repeat a completed initialization.
  */
 export async function prepareIssueWorktree(options) {
-  const { space, intake, slot } = options
+  const { space, intake, slot, intakeStore = null } = options
   const repo = resolveIssueRepo(space, intake)
-  assertStartState({ space, intake, repo })
+  assertStartState({ space, intake, repo, intakeStore })
   assertSlot({ slot, intake, space })
   if (iterationContextRequired(intake) && !options.iterationStore) {
     throw new WorktreePreparationError('ITERATION_STORE_REQUIRED', '该工单属于已接管主单的迭代计划，缺少迭代集成分支登记存储；拒绝直接取正式开发分支，未创建工作树。')
   }
-  return withPreparationLock(`${intake.repoKey}#${intake.number}`, () => prepareIssueWorktreeLocked(options))
+  return withPreparationLock(`${intake.repoKey}#${intake.number}`, () => {
+    // Re-check inside the preparation lock before any Git mutation: a revocation
+    // that landed while this call waited must not create or resume a worktree.
+    assertStartState({ space, intake, repo, intakeStore })
+    return prepareIssueWorktreeLocked(options)
+  })
 }
 
 async function prepareIssueWorktreeLocked({
