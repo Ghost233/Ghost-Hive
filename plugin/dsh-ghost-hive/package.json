@@ -50,6 +50,8 @@
     "lib/reporting/*.js",
 
     "lib/task-return/*.js",
+
+    "lib/coalesce/*.js",
     "cordis.patch.yml",
     "locale/*.json",
     "docs",

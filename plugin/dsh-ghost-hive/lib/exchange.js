@@ -156,7 +156,7 @@ function validateLedger(ledger) {
   return ledger
 }
 
-export function createExchangeService({ ctx, store, stateDir, executionStore, intakeStore = null, consult = null, assertSpaceActive = null, ownerHandoverStore = null, managerHandoverStore = null }) {
+export function createExchangeService({ ctx, store, stateDir, coalesce = null, executionStore, intakeStore = null, consult = null, assertSpaceActive = null, ownerHandoverStore = null, managerHandoverStore = null }) {
   if (!executionStore || typeof executionStore.list !== 'function') throw new Error('exchange requires the execution store')
   fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 })
   const ledgerPath = path.join(stateDir, 'exchanges.json')
@@ -594,27 +594,29 @@ export function createExchangeService({ ctx, store, stateDir, executionStore, in
     )
   }
 
+  function assertDeliveryTarget(exchangeRecord, sessionId) {
+    const space = spaceById(exchangeRecord.spaceId)
+    if (exchangeRecord.targetKind === 'executor') {
+      const execution = findTargetExecution(space, exchangeRecord)
+      if (!execution) throw new ExchangeError('TARGET_SESSION_UNAVAILABLE', `原执行者 ${sessionId} 已不再负责工单 ${exchangeRecord.targetTicket ?? exchangeRecord.ticket}；拒绝投递。`)
+      assertTargetLive(space, sessionId, execution.worktreePath, '执行者', executionWorkspaceId(execution))
+    } else if (exchangeRecord.targetKind === 'owner') {
+      const repo = allSpaceRepos(space).find(item => repositoryKey(item) === exchangeRecord.targetRepoKey)
+      if (!repo || repo.owner?.sessionId !== sessionId) throw new ExchangeError('TARGET_ROLE_RETIRED', `原负责人会话 ${sessionId} 已卸任；拒绝投递。`)
+      assertTargetLive(space, sessionId, null, '负责人', repo.workspaceId)
+    } else if (exchangeRecord.targetKind === 'manager') {
+      if (currentManagerSessionId({ store, intakeStore, space, ticket: exchangeRecord.ticket }) !== sessionId) throw new ExchangeError('TARGET_ROLE_RETIRED', `原主管会话 ${sessionId} 已卸任；拒绝投递。`)
+      const coord = space.homeRepoMode ? space.homeRepo : space.repo
+      assertTargetLive(space, sessionId, null, '主管', coord?.workspaceId ?? null)
+    } else {
+      assertTargetLive(space, sessionId, null, '接收方')
+    }
+  }
+
   async function deliver(requestId, sessionId, marker, payload) {
     if (payload !== null && typeof payload === 'object' && typeof payload.exchangeId === 'string' && payload.targetSessionId === sessionId) {
       const exchangeRecord = ledger.exchanges[payload.exchangeId] ?? null
-      if (exchangeRecord !== null) {
-        const space = spaceById(exchangeRecord.spaceId)
-        if (exchangeRecord.targetKind === 'executor') {
-          const execution = findTargetExecution(space, exchangeRecord)
-          if (!execution) throw new ExchangeError('TARGET_SESSION_UNAVAILABLE', `原执行者 ${sessionId} 已不再负责工单 ${exchangeRecord.targetTicket ?? exchangeRecord.ticket}；拒绝投递。`)
-          assertTargetLive(space, sessionId, execution.worktreePath, '执行者', executionWorkspaceId(execution))
-        } else if (exchangeRecord.targetKind === 'owner') {
-          const repo = allSpaceRepos(space).find(item => repositoryKey(item) === exchangeRecord.targetRepoKey)
-          if (!repo || repo.owner?.sessionId !== sessionId) throw new ExchangeError('TARGET_ROLE_RETIRED', `原负责人会话 ${sessionId} 已卸任；拒绝投递。`)
-          assertTargetLive(space, sessionId, null, '负责人', repo.workspaceId)
-        } else if (exchangeRecord.targetKind === 'manager') {
-          if (currentManagerSessionId({ store, intakeStore, space, ticket: exchangeRecord.ticket }) !== sessionId) throw new ExchangeError('TARGET_ROLE_RETIRED', `原主管会话 ${sessionId} 已卸任；拒绝投递。`)
-          const coord = space.homeRepoMode ? space.homeRepo : space.repo
-          assertTargetLive(space, sessionId, null, '主管', coord?.workspaceId ?? null)
-        } else {
-          assertTargetLive(space, sessionId, null, '接收方')
-        }
-      }
+      if (exchangeRecord) assertDeliveryTarget(exchangeRecord, sessionId)
     }
     const text = `${marker} ${JSON.stringify(payload)}`
     try {
@@ -727,19 +729,50 @@ export function createExchangeService({ ctx, store, stateDir, executionStore, in
   /** Only a request confirmed inside the current native target (live or durable log/queue, never by the ledger flag alone) may update the ticket. */
   async function verifyRequestDeliveredToTarget(exchange, signal) {
     if (exchange.escalation !== null && !exchange.dispute) return false
-    if (exchange.status === 'delivery-unverified') return false
-    if (exchange.delivered !== true) return false
+    if (exchange.delivered !== true || exchange.status === 'delivery-unverified') return false
+    const requestId = exchange.coalesceBatch?.delivered === true ? exchange.coalesceBatch.requestId : exchange.requestId
     try {
-      if (nativeInboxHasRequest(exchange.targetSessionId, exchange.requestId)) return true
+      if (nativeInboxHasRequest(exchange.targetSessionId, requestId)) return true
     } catch { /* fall through to durable probe */ }
     const evidence = await findRequestEvidence({
       liveSession: ctx.sessions?.get?.(exchange.targetSessionId) ?? null,
       sessionController: ctx.sessionController,
       sessionId: exchange.targetSessionId,
-      requestId: exchange.requestId,
+      requestId,
       signal,
     })
     return evidence.found === true
+  }
+
+  function shouldBatch(record) {
+    return !record.scopeAdjustment && !record.contract && !record.requestedWrites.length && ['integration', 'consult'].includes(record.kind)
+      && !record.lastAttemptSessionId && coalesce?.shouldQueue('exchange', record.exchangeId, record.targetSessionId)
+  }
+
+  async function deliverViaCoalesce(exchange) {
+    const targetWorkspace = ctx.workspaceRegistry?.list?.().find(w => Array.isArray(w.sessionIds) && w.sessionIds.includes(exchange.targetSessionId))
+    const submitted = await coalesce.submit({
+      kind: 'exchange', id: exchange.exchangeId, exchangeId: exchange.exchangeId, exchangeKind: exchange.kind,
+      toSessionId: exchange.targetSessionId, fromSessionId: exchange.originSessionId, fromLabel: exchange.originLabel,
+      ticket: exchange.ticket, message: exchange.message, spaceId: exchange.spaceId,
+      repositoryWorkspaceId: targetWorkspace?.id ?? null,
+      context: { version: exchange.version, evidence: exchange.evidence, targetTicket: exchange.targetTicket, fallbackReason: exchange.fallbackReason, ...roleGuidanceFor(exchange.targetKind) },
+    })
+    exchange.status = submitted.status === 'queued' ? 'coalesce-queued' : submitted.status
+    exchange.delivered = false
+    persist()
+    return { accepted: true, delivered: false, status: exchange.status }
+  }
+
+  function markCoalescedDelivery(exchangeId, info) {
+    const record = ledger.exchanges[exchangeId]
+    if (!record || record.escalation !== null || !info?.batchId) return false
+    record.delivered = true
+    record.status = 'delivered-to-target'
+    record.coalesceBatch = { batchId: info.batchId, requestId: info.requestId ?? null, delivered: true, deliveredAt: info.deliveredAt ?? new Date().toISOString() }
+    record.deliveryError = null
+    persist()
+    return true
   }
 
   function canRecordContract(exchange) {
@@ -786,6 +819,7 @@ export function createExchangeService({ ctx, store, stateDir, executionStore, in
       if (JSON.stringify(existing.evidence) !== JSON.stringify(evidence) || JSON.stringify(existing.requestedWrites) !== JSON.stringify(requestedWrites)) {
         throw new ExchangeError('EXCHANGE_CONFLICT', `交流 ID ${exchangeId} 已存在但证据或写范围不同；请换用新的 exchangeId。`)
       }
+
     }
     if (kind === 'contract-change' && contract === null) throw new ExchangeError('CONTRACT_REQUIRED', 'contract-change 类型必须提供 contractChange。')
     if (existing !== undefined && (existing.delivered === true || existing.escalation !== null)) return { ...summary(existing), duplicate: true, retried: false }
@@ -799,7 +833,7 @@ export function createExchangeService({ ctx, store, stateDir, executionStore, in
     }
     if (target.sessionId === source.sessionId) throw new ExchangeError('SELF_EXCHANGE', '不能向自己的会话发起联调交流。')
     if (existing !== undefined) {
-      const outcome = await deliverLocked(existing)
+      const outcome = shouldBatch(existing) ? await deliverViaCoalesce(existing) : await deliverLocked(existing)
       if (outcome.reconciled === true) return { ...summary(existing), duplicate: true, retried: false, delivered: true, reconciled: true }
       return { ...summary(existing), duplicate: false, retried: true, delivered: outcome.delivered, ...(outcome.needsVerification ? { needsVerification: true } : {}) }
     }
@@ -844,7 +878,7 @@ export function createExchangeService({ ctx, store, stateDir, executionStore, in
       return { ...summary(record), duplicate: false, retried: false, delivered: false, escalated: true }
     }
 
-    const outcome = await deliverLocked(record)
+    const outcome = shouldBatch(record) ? await deliverViaCoalesce(record) : await deliverLocked(record)
     return { ...summary(record), duplicate: false, retried: false, delivered: outcome.delivered, escalated: false }
   }
 
@@ -1334,6 +1368,17 @@ export function createExchangeService({ ctx, store, stateDir, executionStore, in
   }
 
   return {
+    validateItem(item) {
+      const record = ledger.exchanges[item.exchangeId]
+      if (!record || record.delivered || record.spaceId !== item.spaceId || record.originSessionId !== item.fromSessionId || record.targetSessionId !== item.toSessionId) return false
+      const space = spaceById(item.spaceId)
+      assertSpaceCanExchange(space)
+      const source = sourceInfo(space, record.originSessionId, record.ticket)
+      if (source.kind !== record.originKind || source.ticket !== record.originTicket || source.repoKey !== record.originRepoKey) return false
+      assertDeliveryTarget(record, item.toSessionId)
+      return isCurrentExchangeTarget({ store, executionStore, intakeStore, space, exchange: record, sessionId: item.toSessionId })
+    },
+    markCoalescedDelivery,
     clearAll() {
       epoch += 1
       ledger = { version: 1, exchanges: {}, replies: {}, escalations: [], orphanReplies: [], adjudications: [] }
@@ -1350,7 +1395,7 @@ export function createExchangeService({ ctx, store, stateDir, executionStore, in
           liveSession: ctx.sessions?.get?.(exchange.targetSessionId) ?? null,
           sessionController: ctx.sessionController,
           sessionId: exchange.targetSessionId,
-          requestId: exchange.requestId,
+          requestId: exchange.coalesceBatch?.requestId ?? exchange.requestId,
           signal,
         })
         if (opEpoch !== epoch) break

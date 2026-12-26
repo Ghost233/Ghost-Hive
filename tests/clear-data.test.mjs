@@ -5,7 +5,8 @@ import os from 'node:os'
 import path from 'node:path'
 import crypto from 'node:crypto'
 import { openHiveStore } from '../plugin/dsh-ghost-hive/lib/store.js'
-import { createClearDataHandler, CONFIRM_CLEAR_LABEL, CANCEL_CLEAR_LABEL } from '../plugin/dsh-ghost-hive/lib/clear-data.js'
+import { createClearDataHandler, registerClearDataCommand, CONFIRM_CLEAR_LABEL, CANCEL_CLEAR_LABEL } from '../plugin/dsh-ghost-hive/lib/clear-data.js'
+import { createCoalesceService } from '../plugin/dsh-ghost-hive/lib/coalesce/service.js'
 import { openIntakeStore } from '../plugin/dsh-ghost-hive/lib/intake-store.js'
 import { openExecutionStore } from '../plugin/dsh-ghost-hive/lib/execution-store.js'
 import { openWorktreeStore } from '../plugin/dsh-ghost-hive/lib/worktree-store.js'
@@ -478,4 +479,53 @@ test('/hive-clear-data also clears the formal task-return ledger', async () => {
   assert.equal(cleared, 1)
   assert.equal(fs.existsSync(ledgerFile), false)
   fs.rmSync(env.root, { recursive: true, force: true })
+})
+
+test('confirmed /hive-clear-data resets coalesce buffers on timers, in memory and on disk via both handler and command registration', async t => {
+  for (const useCommandRegistration of [false, true]) {
+    const env = setup()
+    t.after(() => fs.rmSync(env.root, { recursive: true, force: true }))
+    const prompts = []
+    const coalesce = createCoalesceService({
+      ctx: { sessionController: { async prompt(req) { prompts.push(req); return { accepted: true } } } },
+      stateDir: env.stateDir,
+      debounceMs: 40,
+    })
+    t.after(() => coalesce.dispose())
+    await coalesce.submit({ kind: 'progress', id: 'c-clear-1', toSessionId: 'sess-a', spaceId: env.space.id, message: '清除前缓冲进展' })
+    assert.equal(coalesce.status().items.length, 1)
+    const coalesceFile = path.join(env.stateDir, 'coalesce.json')
+    assert.ok(fs.existsSync(coalesceFile))
+
+    let handler
+    if (useCommandRegistration) {
+      const registered = []
+      const fakeCtx = {
+        userQuestions: env.userQuestions,
+        commands: { register(def) { registered.push(def) } },
+        inject(_deps, cb) { cb(this) },
+      }
+      registerClearDataCommand(fakeCtx, { store: env.store, coalesce, stateDir: env.stateDir })
+      assert.equal(registered.length, 1)
+      assert.equal(registered[0].name, 'hive-clear-data')
+      handler = registered[0].handler
+    } else {
+      handler = createClearDataHandler({ store: env.store, coalesce, stateDir: env.stateDir, userQuestions: env.userQuestions })
+    }
+    env.answer.value = CANCEL_CLEAR_LABEL
+    await handler({ rawInput: '', agent: { id: 'agent-1' }, signal: new AbortController().signal })
+    assert.equal(coalesce.status().items.length, 1, 'cancelled clear leaves coalesce queue intact')
+
+    env.answer.value = CONFIRM_CLEAR_LABEL
+    const result = await handler({ rawInput: '', agent: { id: 'agent-1' }, signal: new AbortController().signal })
+    assert.equal(result.kind, 'success')
+    assert.equal(coalesce.status().items.length, 0, 'coalesce in-memory items cleared')
+    assert.equal(coalesce.status().batches.length, 0, 'coalesce in-memory batches cleared')
+    const disk = JSON.parse(fs.readFileSync(coalesceFile, 'utf8'))
+    assert.deepEqual(disk.items, {})
+    assert.deepEqual(disk.batches, {})
+    await new Promise(r => setTimeout(r, 90))
+    assert.equal(prompts.length, 0, 'coalesce debounce timer was cancelled by clearAll')
+    assert.deepEqual(JSON.parse(fs.readFileSync(coalesceFile, 'utf8')).items, {})
+  }
 })

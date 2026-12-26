@@ -199,7 +199,7 @@ function validateLedger(ledger) {
   return ledger
 }
 
-export function createConsultService({ ctx, store, stateDir, assertCoordinator = null, resolveManagerClaim = null, ownerHandoverStore = null, managerHandoverStore = null, intakeStore = null, executionStore = null, onReplyRouted = null, assertSpaceActive = null }) {
+export function createConsultService({ ctx, store, stateDir, coalesce = null, assertCoordinator = null, resolveManagerClaim = null, ownerHandoverStore = null, managerHandoverStore = null, intakeStore = null, executionStore = null, onReplyRouted = null, assertSpaceActive = null }) {
   function assertSpaceCanConsult(space) {
     if (spaceLifecycleOf(space) !== 'active' || (typeof assertSpaceActive === 'function' && assertSpaceActive(space.id) !== true)) {
       throw new ConsultError('SPACE_INACTIVE', `空间「${space.name}」未处于 active 状态或 Hive 生命周期门禁未开放，拒绝发起负责人咨询。`)
@@ -393,11 +393,12 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
         fromOwnerId: record.ownerId,
         previous: {
           ownerId: record.ownerId, delivered: record.delivered === true, deliveredAt: record.deliveredAt ?? null,
-          status: record.status, deliveryError: record.deliveryError ?? null, deliveryNote: record.deliveryNote ?? null,
+          coalesceBatch: record.coalesceBatch, status: record.status, deliveryError: record.deliveryError ?? null, deliveryNote: record.deliveryNote ?? null,
         },
       })
       record.ownerSessionId = toSessionId
       record.ownerId = repo.owner.id
+      delete record.coalesceBatch
       record.delivered = false
       record.status = 'queued'
       delete record.deliveryError
@@ -440,6 +441,7 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
       record.delivered = previous.delivered === true
       if (previous.deliveredAt) record.deliveredAt = previous.deliveredAt; else delete record.deliveredAt
       record.status = previous.status ?? 'queued'
+      if (previous.coalesceBatch) record.coalesceBatch = previous.coalesceBatch; else delete record.coalesceBatch
       if (previous.deliveryError !== null && previous.deliveryError !== undefined) record.deliveryError = previous.deliveryError; else delete record.deliveryError
       if (previous.deliveryNote !== null && previous.deliveryNote !== undefined) record.deliveryNote = previous.deliveryNote; else delete record.deliveryNote
       entries.pop()
@@ -461,7 +463,7 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
   }
 
   function isDeliverableConsult(record) {
-    return record.status !== 'answered' && record.status !== 'reply-pending'
+    return record.status !== 'answered' && record.status !== 'reply-pending' && record.status !== 'coalesce-queued'
       && ledger.replies['reply:' + record.consultId] === undefined && record.delivered !== true
   }
 
@@ -652,6 +654,33 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
     return { accepted: record.delivered, delivered: record.delivered, status: record.status }
   }
 
+  // Normal (non-coordinator) consults may be buffered by the coalesce service so a
+  // busy owner receives one consolidated batch turn instead of many separate
+  // prompts. Reply routing is unchanged: each HIVE-REPLY still routes by consultId.
+  async function deliverConsultViaCoalesce(record) {
+    const submitted = await coalesce.submit({
+      kind: 'consult', id: record.consultId, consultId: record.consultId,
+      toSessionId: record.ownerSessionId, fromSessionId: record.fromSessionId, fromLabel: record.fromLabel,
+      ticket: record.ticket, question: record.question, spaceId: record.spaceId,
+      repositoryWorkspaceId: record.repositoryWorkspaceId,
+    })
+    record.status = submitted.status === 'queued' ? 'coalesce-queued' : submitted.status
+    record.delivered = false
+    persist()
+    return { accepted: true, delivered: false, status: record.status }
+  }
+
+  function markCoalescedDelivery(consultId, info) {
+    const record = ledger.consults[consultId]
+    if (!record || (info?.toSessionId && record.ownerSessionId !== info.toSessionId) || !info?.batchId) return false
+    record.delivered = true
+    record.status = 'delivered-to-owner'
+    record.coalesceBatch = { batchId: info.batchId, requestId: info.requestId ?? null, deliveredAt: info.deliveredAt ?? new Date().toISOString() }
+    delete record.deliveryError
+    persist()
+    return true
+  }
+
   async function submitConsultationLocked(input, opEpoch = epoch) {
     const question = typeof input.question === 'string' ? input.question.trim() : ''
     if (!question || question.length > MAX_QUESTION_CHARS) {
@@ -674,13 +703,13 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
     const existing = ledger.consults[consultId]
     if (existing !== undefined) {
       const existingTarget = existing.repositoryWorkspaceId ?? space.repo?.workspaceId ?? null
-      if (existing.spaceId !== input.spaceId || existing.fromSessionId !== fromSessionId || existing.question !== question || existingTarget !== repo.workspaceId) {
+      if ((existing.ticket ?? null) !== (input.ticket?.trim() || null) || existing.spaceId !== input.spaceId || existing.fromSessionId !== fromSessionId || existing.question !== question || existingTarget !== repo.workspaceId) {
         throw new ConsultError('CONSULT_CONFLICT', `咨询 ID ${consultId} 已被其他来源、目标仓库或问题占用。`)
       }
       if (existing.delivered === true) {
         return { accepted: true, duplicate: true, retried: false, delivered: true, consultId, ownerRequestId: existing.ownerRequestId, ownerSessionId: existing.ownerSessionId, ownerId: existing.ownerId, createdSession: false, status: existing.status, formalSlotUsed: false }
       }
-      const outcome = await deliverConsultLocked(existing, opEpoch)
+      const outcome = !input.coordinator && !existing.lastAttemptOwnerSessionId && coalesce?.shouldQueue('consult', consultId, existing.ownerSessionId) ? await deliverConsultViaCoalesce(existing) : await deliverConsultLocked(existing, opEpoch)
       if (outcome.reconciled === true) {
         return { accepted: true, duplicate: true, retried: false, delivered: true, reconciled: true, consultId, ownerRequestId: existing.ownerRequestId, ownerSessionId: existing.ownerSessionId, ownerId: existing.ownerId, createdSession: false, status: existing.status, formalSlotUsed: false }
       }
@@ -752,7 +781,7 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
     }
     ledger.consults[consultId] = record
     persist()
-    const outcome = await deliverConsultLocked(record, opEpoch)
+    const outcome = !input.coordinator && !record.lastAttemptOwnerSessionId && coalesce?.shouldQueue('consult', consultId, record.ownerSessionId) ? await deliverConsultViaCoalesce(record) : await deliverConsultLocked(record, opEpoch)
     return { ...outcome, duplicate: false, retried: false, consultId, ownerRequestId, ownerSessionId, ownerId: record.ownerId, createdSession, status: outcome.status, formalSlotUsed: false }
   }
 
@@ -906,6 +935,16 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
         persist()
         continue
       }
+      if (consult.status === 'coalesce-queued' || consult.coalesceBatch) {
+        const requestId = consult.coalesceBatch?.requestId
+        const proof = requestId && await findRequestEvidence({ liveSession: ctx.sessions?.get?.(sessionId), sessionController: ctx.sessionController, sessionId, requestId })
+        assertCurrentEpoch(opEpoch)
+        if (!proof?.found || !currentOwnerRepo(sessionId)) {
+          ledger.orphanReplies.push({ observedAt: new Date().toISOString(), ownerSessionId: sessionId, consultId, ownerEventSeq: event.seq, reason: 'batch-not-confirmed' })
+          persist()
+          continue
+        }
+      }
       const replyTicket = typeof envelope.ticket === 'string' ? envelope.ticket.trim() : ''
       if (replyTicket !== '' && consult.ticket && !sameTicketReference(replyTicket, consult.ticket)) {
         ledger.orphanReplies.push({ observedAt: new Date().toISOString(), ownerSessionId: sessionId, consultId, ownerEventSeq: event.seq, reason: 'ticket-mismatch' })
@@ -1005,6 +1044,18 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
       persist()
     },
     submitConsultation(input) { return enqueue(opEpoch => submitConsultationLocked(input, opEpoch)).catch(err => { if (err?.code === 'CLEARED') return { accepted: false, cleared: true, status: 'cleared' }; throw err }) },
+    validateItem(item) {
+      const record = ledger.consults[item.consultId]
+      const space = store.getSpace(item.spaceId)
+      if (!record || !space || record.delivered || record.spaceId !== space.id || record.ownerSessionId !== item.toSessionId || record.fromSessionId !== item.fromSessionId) return false
+      assertSpaceCanConsult(space)
+      const repo = currentOwnerRepo(item.toSessionId)
+      if (!repo || repo.owner.id !== record.ownerId || repo.workspaceId !== record.repositoryWorkspaceId || repo.owner.sessionId !== item.toSessionId) return false
+      assertAuthorizedSource(space, record.fromSessionId, repo)
+      const role = record.fromRole
+      return role?.kind === 'member' || resolveCurrentRoleSession({ store, executionStore, intakeStore, space, role: role?.kind, ticket: role?.ticket ?? record.ticket, repoKey: role?.repoKey }) === record.fromSessionId
+    },
+    markCoalescedDelivery,
     /**
      * Internal entry for on-demand repository descriptions (#132): reuse the
      * space's single read-only owner session through the same serialized owner
@@ -1099,7 +1150,7 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
           liveSession: ctx.sessions?.get?.(record.ownerSessionId) ?? null,
           sessionController: ctx.sessionController,
           sessionId: record.ownerSessionId,
-          requestId: record.ownerRequestId,
+          requestId: record.coalesceBatch?.requestId ?? record.ownerRequestId,
           signal,
         })
         assertCurrentEpoch(opEpoch)

@@ -80,6 +80,8 @@ import { createReminderService } from './lib/reminders.js'
 import { createEventNotificationService } from './lib/automation/event-rules.js'
 
 import { createTaskReturnService } from './lib/task-return/index.js'
+
+import { createCoalesceService } from './lib/coalesce/service.js'
 import { createSupervisionService, resolveSupervisionConfig } from './lib/supervision-service.js'
 import { registerExecutionWait } from './lib/supervision/handoff.js'
 import { createSupervisionSessionService } from './lib/supervision-session.js'
@@ -810,7 +812,24 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   const executionStore = config?.capacityExecutionStore ?? openExecutionStore(path.join(stateDir, 'executions.json'))
   const managerHandoverStore = openManagerHandoverStore(path.join(stateDir, 'manager-handover.json'))
   const ownerHandoverStore = openOwnerHandoverStore(path.join(stateDir, 'owner-handover.json'))
+  const coalesce = createCoalesceService({
+    ctx, stateDir,
+    debounceMs: Number(config?.coalesce?.debounceMs ?? 120) > 0 ? Number(config?.coalesce?.debounceMs ?? 120) : 120,
+    canAct: () => lifecycle.canAct(),
+    validateItem(item) {
+      if (!canActInSpace(item.spaceId)) return false
+      if (item.kind === 'consult') return consult.validateItem(item)
+      if (item.kind === 'exchange') return exchange.validateItem(item)
+      return item.kind === 'progress' && ctx.workspaceRegistry.list().some(ws => ws.sessionIds?.includes(item.toSessionId))
+    },
+    onItemDelivered(item, info) {
+      if (item.kind === 'consult' && item.consultId) consult.markCoalescedDelivery?.(item.consultId, info)
+      if (item.kind === 'exchange' && item.exchangeId) exchange.markCoalescedDelivery?.(item.exchangeId, info)
+    },
+  })
+  if (typeof ctx.effect === 'function') ctx.effect(() => () => { coalesce.dispose() }, 'dsh-ghost-hive.coalesce-timers')
   const consult = createConsultService({
+    coalesce,
     assertSpaceActive: id => canActInSpace(id),
     ctx, store, stateDir, intakeStore, executionStore, ownerHandoverStore, managerHandoverStore,
     // A late formal owner receipt changes persisted confirmation without an
@@ -826,7 +845,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       return intakeStore.listTakeovers().some(record => record.spaceId === spaceId && record.mainSessionId === sessionId)
     },
   })
-  const exchange = createExchangeService({ consult, assertSpaceActive: id => canActInSpace(id), ctx, store, stateDir, executionStore, intakeStore, ownerHandoverStore, managerHandoverStore })
+  const exchange = createExchangeService({ coalesce, consult, assertSpaceActive: id => canActInSpace(id), ctx, store, stateDir, executionStore, intakeStore, ownerHandoverStore, managerHandoverStore })
   // #201 work comments are kept separate from the issue intake body and receipts.
   const workRecordStore = openWorkRecordStore(path.join(stateDir, 'work-records.json'))
   // #137 background issue polling keeps its own cursor and registered-change ledger.
@@ -1848,6 +1867,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   })
   diagnosticsService.capacityService = capacity.capacityService
 
+
   svc('tools').register(defineTool({
     name: 'hive_return_task_result',
     description: 'Return a completed Hive-managed formal task result once to its actual manager or initiating requester session, and update the supervisor batch summary with evidence entries. Idempotent per task/receiptId (duplicates never double count). Only for formal managed task outcomes: temporary consultations stay on hive_consult_owner; major anomalies and pending decisions keep existing notifications. Never report daily tool logs. Obey active space and lifecycle gates.',
@@ -1892,7 +1912,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     },
   }))
 
-  registerClearDataCommand(ctx, { store, intakeStore, executionStore, worktreeStore, reminders, decisions, eventNotifications, consult, workRecordStore, pollStore, prFollowupStore, ciStore, followUpStore, automationStore: automation.store, pollService: managedPoll, exchange, managerHandoverStore, ownerHandoverStore, repoDescriptions, lifecycle, discovery, deliveryReuse, reviewPool, arrangementStore, reporting: keyReporting, taskReturn, stateDir })
+  registerClearDataCommand(ctx, { store, intakeStore, executionStore, worktreeStore, reminders, decisions, eventNotifications, consult, workRecordStore, pollStore, prFollowupStore, ciStore, followUpStore, automationStore: automation.store, pollService: managedPoll, exchange, managerHandoverStore, ownerHandoverStore, repoDescriptions, lifecycle, discovery, deliveryReuse, reviewPool, arrangementStore, reporting: keyReporting, taskReturn, coalesce, stateDir })
   const toMainIssueRef = value => {
     const match = String(value ?? '').match(/^[^/]+\/([^/]+)\/([^/]+)#([1-9][0-9]*)$/)
     return match ? `${match[1]}/${match[2]}#${match[3]}` : value
@@ -1920,7 +1940,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     supervisionEntries: () => supervision.entries(), supervision, diagnosis,
     candidateStore, mainSettleStore, executionPrStore, reviewStore, mergeStore, repoDescriptions, discovery, startAuthorizationStore,
     managerHandover, ownerHandover, managerHandoverStore, ownerHandoverStore, lifecycle, canActSpace: canActInSpace, queueAuthority: authorizeQueueAdjustment,
-    workRecordStore, exchange,
+    workRecordStore, exchange, coalesce,
   })
   // hiveRemote lets trusted Host fixtures exercise the same Remote facade the Web
   // panel uses, without going through the HTTP gateway.
@@ -1933,7 +1953,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     get capacityBackfill() { return capacity.capacityBackfill },
     get capacityService() { return capacity.capacityService },
     get autoReviewCoordinator() { return autoReviewCoordinator },
-    supervision, supervisionSessions, diagnosis, periodicReports, discovery, inboxReads, decisions, consult, taskReturn, repoDescriptions, lifecycle, stateDir, retention: { sweep },
+    supervision, supervisionSessions, diagnosis, periodicReports, discovery, inboxReads, decisions, consult, coalesce, taskReturn, repoDescriptions, lifecycle, stateDir, retention: { sweep },
     hiveDiagnostics: diagnosticsService,
     managerHandover, managerHandoverStore, ownerHandover, ownerHandoverStore,
     get managerHandoverStartup() { return managerHandoverStartup },
@@ -2382,10 +2402,10 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
 
   svc('tools').register(defineTool({
     name: 'hive_exchange',
-    description: 'Exchange a version and integration evidence directly with another executor or the repository owner in the same space (no manager relay). Every request and reply stays bound to one exchangeId, the sender\'s complete ticket and the two native sessions. Owners can directly verify a public technical contract; the reply returns to the original session. A public contract may cite an existing explicit public reference in contractChange.contractRef, field/reason, or verification evidence; a bare internal/verbal reply never becomes a contract. Mark internal implementation details with contractChange.scope=internal-implementation so they stay implementation notes, not contracts. Rejected public contracts preserve both sides evidence and go to the manager for an in-authority adjudication; proposals/replies beyond manager authority (changesRequirements/requiresUserDecision) or a manager escalation to the user appear as read-only awaiting-user rows in the inbox and never authorize a change. Contract changes keep the original ticket and are traced into its intake activity. Requested writes outside the receiver\'s own worktree (or any write to the read-only owner) are escalated instead of delivered. This tool only sends messages: it never changes a workspace, permission preset, seat or checkout.',
+    description: 'Exchange a version and integration evidence directly with another executor or the repository owner in the same space (no manager relay). Every request and reply stays bound to one exchangeId, the sender\'s complete ticket and the two native sessions. Owner consultations never start execution. Owners can directly verify a public technical contract; the reply returns to the original session. A public contract may cite an existing explicit public reference in contractChange.contractRef, field/reason, or verification evidence; a bare internal/verbal reply never becomes a contract. Mark internal implementation details with contractChange.scope=internal-implementation so they stay implementation notes, not contracts. Rejected public contracts preserve both sides evidence and go to the manager for an in-authority adjudication; proposals/replies beyond manager authority (changesRequirements/requiresUserDecision) or a manager escalation to the user appear as read-only awaiting-user rows in the inbox and never authorize a change. Contract changes keep the original ticket and are traced into its intake activity. Requested writes outside the receiver\'s own worktree (or any write to the read-only owner) are escalated instead of delivered. This tool only sends messages: it never changes a workspace, permission preset, seat or checkout.',
     parameters: {
       spaceId: { type: 'string', required: true, description: 'Space ID owning both sessions' },
-      target: { type: 'string', required: true, description: 'Receiver: an executor session ID, a full ticket reference (owner/repo#N, host/owner/repo#N or GitHub issue URL — routes to its current valid executor, or falls back to that repo owner without pre-creating worktrees or starting execution when not started/waiting resource/completed), a repository selector, or owner' },
+      target: { type: 'string', required: true, description: 'Receiver: an executor session ID, a full ticket reference (owner/repo#N, host/owner/repo#N or GitHub issue URL — routes to its current valid executor, or falls back to that repo owner for unstarted, waiting or completed tickets. These consultations never create or start execution), a repository selector, or owner' },
       message: { type: 'string', required: true, description: 'Question, integration note or requested change' },
       ticket: { type: 'string', description: 'Related full ticket owner/repo#N. Executors default to and must keep their own ticket' },
       exchangeId: { type: 'string', description: 'Optional stable idempotency ID; same ID with a different source/target/ticket/message is rejected' },
