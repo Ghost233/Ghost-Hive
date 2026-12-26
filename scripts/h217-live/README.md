@@ -19,3 +19,11 @@ node --import ./scripts/h217-resolve-hooks.mjs scripts/h217-live/launch.mjs --li
 `accepted.json` 只证明宿主接受了初始交办。`observed.json` 和 `capacity.json` 是最后一次观测快照。核验时应同时读取 `fixture-manifest.json` 指向的原生事件、业务台账和裸仓。退出码不代表业务通过。未经本轮真实证据支持的条件一律未验收，不从其他试验补齐。
 
 分支初始化只为业务裸仓预置从种子提交起步的空迭代分支。合成服务自带的示例失败检查不证明本轮候选经历 CI 失败或恢复。
+
+按原始台账重算可追溯证据，无需连接模型。
+
+```sh
+node --import ./scripts/h217-resolve-hooks.mjs scripts/h217-live/evidence.mjs "$trial"
+```
+
+`$trial` 为首行输出的试验目录。标准输出包含当前证据和严格核验结果。返回 1 表示仍有条件未满足。脚本不写回试验目录，不会将先前报告中的结论当作新证据。仅从当前台账可还原候选测试、首审、补位、联验记录与模型归属，其他场景仍需独立的原始凭据。

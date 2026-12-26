@@ -384,6 +384,26 @@ function withRealBundle(fn) {
   })
 }
 
+test('observed evidence never borrows summary claims or infers backfill without native receipts', async () => {
+  const { buildObservedEvidence } = await import('../../scripts/h217-live/evidence.mjs')
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'h217-observed-'))
+  try {
+    writeRealPositiveRunDir(dir)
+    const bundle = loadEvidenceBundleFromDir(dir)
+    // The older control registers independent roots. Scope only the three business rows to this iteration.
+    for (const row of bundle.persisted.intakes.intakes) {
+      if (row.repo !== 'coord') row.parentKey = bundle.mainIssue
+    }
+    const summary = await buildObservedEvidence(bundle)
+    assert.equal(summary.capacity.peakConcurrentDevSlots, 2)
+    assert.equal(summary.capacity.seatEvents.some(row => row.action === 'backfill'), false)
+    assert.equal(summary.tickets.length, 3)
+    assert.ok(summary.tickets.every(ticket => ticket.tests.length === 0))
+    assert.equal(summary.supervisorReport, undefined)
+    assert.equal(summary.sessionReuse, undefined)
+  } finally { fs.rmSync(dir, { recursive: true, force: true }) }
+})
+
 test('positive control: real persisted store APIs roundtrip through loadEvidenceBundleFromDir and pass verifier', () => {
   withRealBundle(bundle => {
     const report = verifyH217Evidence(bundle)
@@ -704,6 +724,22 @@ test('counterexample 15: corrupted persisted file on disk is caught by real stor
     assert.equal(report.ok, false)
     assert.ok(report.failures.some(f => f.code === 'PERSISTED_STORE_INVALID'))
     assert.ok(report.failures.some(f => f.code === 'SEAT_INVALID'))
+  })
+})
+
+test('a permission option in a native tool schema is not an actual elevated call', () => {
+  withRealBundle(bundle => {
+    const tools = [{ parameters: { properties: { sandbox_permissions: { enum: ['workspace-write', 'danger-full-access'] } } } }]
+    bundle.nativeEvents.push({ type: 'request/header', data: { header: { tools } } })
+    const failures = () => verifyH217Evidence(bundle).failures.map(f => f.code)
+    assert.deepEqual(failures(), [])
+    bundle.nativeEvents.push({ type: 'tool/call', data: { arguments: { sandbox_permissions: 'danger-full-access' } } })
+    assert.ok(failures().includes('APPROVAL_BYPASSED'))
+    bundle.nativeEvents.pop()
+    bundle.nativeEvents.at(-1).data.header.config = { mode: 'danger-full-access' }
+    assert.ok(failures().includes('APPROVAL_BYPASSED'))
+    tools[0].description = 'ghp_' + 'A'.repeat(24)
+    assert.ok(failures().includes('SECRET_MATERIAL_EXPOSED'))
   })
 })
 

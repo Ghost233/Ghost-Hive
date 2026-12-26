@@ -1,0 +1,95 @@
+// Offline, read-only projection. Never promote an unobserved step to success.
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { inspectExecutions, loadEvidenceBundleFromDir, verifyH217Evidence } from '../h217-verify-evidence.mjs'
+import { readReviewTestRuns } from '../../plugin/dsh-ghost-hive/lib/review.js'
+
+export async function buildObservedEvidence({ persisted, nativeEvents, spaceId, mainIssue }) {
+  const events = nativeEvents ?? []
+  const errors = []
+  const { rows, valid, peakOverlap } = inspectExecutions(persisted.executions, errors)
+  const executions = (rows ?? []).filter(row => row.spaceId === spaceId)
+  const executionStore = { getById: id => executions.find(row => row.id === id) }
+  const sessionController = { events: async ({ address }) => ({ records: events.filter(event => event.sessionId === address.sessionId) }) }
+  const tickets = []
+  const children = (persisted.intakes?.intakes ?? []).filter(row => row.spaceId === spaceId && row.parentKey === mainIssue)
+  for (const intake of children) {
+    const issueKey = `${intake.repoKey}#${intake.number}`
+    const execution = executions.find(row => row.issueKey === issueKey)
+    const record = persisted.reviews?.reviews?.find(row => row.spaceId === spaceId && row.issueKey === issueKey && row.executionId === execution?.id)
+    const candidateCommit = record?.currentCandidate?.commit ?? null
+    const rounds = record?.rounds ?? []
+    const tests = []
+    for (const round of rounds.filter(row => row.candidateCommit === candidateCommit)) {
+      const runs = await readReviewTestRuns({ record, tests: round.tests, executionStore, sessionController })
+      for (const test of round.tests ?? []) {
+        const run = runs.find(item => item.sessionId === test.native?.sessionId && item.seq === test.native?.seq
+          && item.head === test.native?.head && item.cwd === test.native?.cwd && item.exitCode === test.exitCode && item.command === test.command)
+        if (run) tests.push({ candidateCommit, command: run.command, exitCode: run.exitCode, sessionId: run.sessionId, seq: run.seq })
+      }
+    }
+    const pr = persisted.executionPrs?.pullRequests?.find(row => row.spaceId === spaceId && row.issueKey === issueKey && row.candidateCommit === candidateCommit)
+    tickets.push({ issueKey, candidateCommit, executionId: execution?.id, tests, pr: pr?.pr ?? null, prStatus: pr?.status,
+      reviews: rounds.map(({ round, candidateCommit, executorSessionId, reviewerSessionId, reviewedAt, verdict }) =>
+        ({ round, candidateCommit, executorSessionId, reviewerSessionId, reviewedAt, verdict })) })
+  }
+  const configuredDevSlots = persisted.capacity?.defaultCapacity
+  const seats = executions.flatMap(row => row.seats.map(seat => ({ row, seat }))).sort((a, b) => Date.parse(a.seat.acquiredAt) - Date.parse(b.seat.acquiredAt))
+  const seatEvents = seats.map(({ row, seat }, index) => {
+    const delivery = row.deliveries.find(item => item.id === seat.deliveryId)
+    const observed = delivery && events.some(event => event.sessionId === delivery.sessionId && event.seq === delivery.userSeq
+      && event.type === 'user/message' && event.data.source?.rpcId === delivery.id)
+    const acquired = Date.parse(seat.acquiredAt)
+    const released = seats.slice(0, index).filter(item => Date.parse(item.seat.releasedAt) <= acquired)
+    const wasFull = released.some(({ seat: previous }) => {
+      const at = Date.parse(previous.releasedAt)
+      return seats.slice(0, index).filter(({ seat: other }) => Date.parse(other.acquiredAt) < at
+        && (!other.releasedAt || Date.parse(other.releasedAt) >= at)).length === configuredDevSlots
+    })
+    const backfill = observed && delivery.id.startsWith('hive-backfill-') && wasFull && valid
+    return { issueKey: row.issueKey, action: backfill ? 'backfill' : 'acquire', at: seat.acquiredAt, releasedAt: seat.releasedAt,
+      sessionId: delivery?.sessionId, deliveryId: seat.deliveryId, userSeq: delivery?.userSeq }
+  })
+  const joint = new Map()
+  for (const item of persisted.jointEvidence?.evidence ?? []) {
+    if (item.spaceId !== spaceId || `${item.mainKey}#${item.mainNumber}` !== mainIssue) continue
+    if (!joint.has(item.jointId)) joint.set(item.jointId, [])
+    joint.get(item.jointId).push({ repo: item.repoKey, commit: item.commit, exitCode: item.exitCode, id: item.id })
+  }
+  const actualModel = sessionId => {
+    const contexts = events.filter(event => event.type === 'request/context' && event.sessionId === sessionId)
+    const first = contexts[0]?.data
+    if (!first?.model || !first.provider || !contexts.every(e => e.data.provider === first.provider && e.data.model === first.model)) return null
+    return { provider: first.provider, model: first.model }
+  }
+  const relations = Object.values(persisted.supervisionSessions?.relations ?? {}).filter(row => row.spaceId === spaceId)
+  const supervision = actualModel(relations[0]?.sessionId)
+  const models = {}
+  if (supervision && relations.every(row => {
+    const actual = actualModel(row.sessionId)
+    return actual?.provider === supervision.provider && actual.model === supervision.model
+  })) models.supervision = supervision
+  const involved = new Set([...executions.flatMap(row => row.sessions.map(item => item.sessionId)),
+    ...relations.map(row => row.sessionId), ...tickets.flatMap(ticket => ticket.reviews.map(round => round.reviewerSessionId))])
+  const diagnoses = Object.values(persisted.diagnoses?.requests ?? {}).filter(row => row.spaceId === spaceId)
+  const sessionId = diagnoses[0]?.diagnosis?.sessionId
+  if (sessionId && diagnoses.every(row => {
+    const sid = row.diagnosis?.sessionId
+    const route = actualModel(sid)
+    return sid && !involved.has(sid) && row.diagnosis.receipt?.prompt?.found === true
+      && route?.provider === 'magpie-responses' && route.model === 'codex/gpt-6.2-sol'
+  })) models.sol = { sessionId, independent: true }
+  return { spaceId, mainIssue, models, tickets, capacity: { configuredDevSlots, totalTasks: children.length, peakConcurrentDevSlots: peakOverlap, seatEvents },
+    joint: Array.from(joint, ([id, evidence]) => ({ id, evidence })) }
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const dir = process.argv[2]
+  if (!dir) throw Error('Expected one isolated run directory')
+  const bundle = loadEvidenceBundleFromDir(dir)
+  const evidence = await buildObservedEvidence(bundle)
+  const { persisted, storeErrors, ghStore, ghLog, gitLog, nativeEvents, remoteConfigs, workRecordStore } = bundle
+  const report = verifyH217Evidence({ ...evidence, persisted, storeErrors, ghStore, ghLog, gitLog, nativeEvents, remoteConfigs, workRecordStore })
+  console.log(JSON.stringify({ evidence, report }, null, 2))
+  if (!report.ok) process.exitCode = 1
+}

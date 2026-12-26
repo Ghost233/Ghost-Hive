@@ -145,7 +145,7 @@ function reviewerLineupSet(revRow) {
 }
 
 // Validate real persisted execution-store shape & compute seat interval overlap.
-function inspectExecutions(doc, failures) {
+export function inspectExecutions(doc, failures) {
   if (!isPlainObject(doc) || doc.version !== 1 || !Array.isArray(doc.executions)) {
     addFailure(failures, 'PERSISTED_STORE_INVALID', 'executions.json must match { version: 1, executions: [...] }.')
     return { rows: null, valid: false, peakOverlap: null }
@@ -1028,9 +1028,16 @@ export function verifyH217Evidence(bundle = {}) {
       addFailure(failures, 'NON_FIXTURE_REMOTE', `Observed non-fixture remote URL: ${url}`)
     }
   }
-  for (const item of [...(Array.isArray(safety.commandArgsSeen) ? safety.commandArgsSeen : []), ...(nativeEvents ? nativeEvents.map(e => JSON.stringify(e)) : [])]) {
-    const text = String(item)
-    if (BYPASS_ARG_PATTERNS.some(re => re.test(text))) {
+  for (const item of [...(Array.isArray(safety.commandArgsSeen) ? safety.commandArgsSeen : []), ...(nativeEvents ?? [])]) {
+    const text = typeof item === 'string' ? item : JSON.stringify(item) ?? ''
+    // A tool schema advertises possible modes, not the selected one. Keep the
+    // actual config, arguments and the unredacted secret scan in scope.
+    let action = text
+    if (item?.type === 'request/header' && Array.isArray(item.data?.header?.tools)) {
+      const { tools, ...header } = item.data.header
+      action = JSON.stringify({ ...item, data: { ...item.data, header } })
+    }
+    if (BYPASS_ARG_PATTERNS.some(re => re.test(action))) {
       safetyOk = false
       addFailure(failures, 'APPROVAL_BYPASSED', 'Observed forbidden bypass/wide-permission flag in evidence/events.')
     }
@@ -1118,6 +1125,8 @@ export function loadEvidenceBundleFromDir(dir) {
   // Strictly read-only: only open real store validators when the file already exists on disk.
   // Summary claims cannot replace missing ledgers.
   const persisted = {
+    jointEvidence: readJsonStrict(path.join(stateDir, 'joint-evidence.json'), storeErrors),
+    executionPrs: readJsonStrict(path.join(stateDir, 'execution-prs.json'), storeErrors),
     consultLedger: readJsonStrict(path.join(stateDir, 'consults.json'), storeErrors),
     exchangeLedger: readJsonStrict(path.join(stateDir, 'exchanges.json'), storeErrors),
     coalesceLedger: readJsonStrict(path.join(stateDir, 'coalesce.json'), storeErrors),
