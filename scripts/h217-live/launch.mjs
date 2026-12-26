@@ -48,16 +48,21 @@ const tasks = {
     '空序列或全空白不产生片段。允许空块以及任意 UTF-16 切分，跨块保留短语、转义和空白语义。有效代理对不能拆到两个输出片段，孤立代理项原样保留。',
     '惰性读取，不缓存整个输入。首个输入块为 `red ` 时，必须在读取下一块前产出可确定的非空前缀。消费者提前停止时关闭支持 return 的输入迭代器。',
     '补充分块测试：对含转义引号、空白和 emoji 的样例遍历每个切分点并插入空块，逐项验证拼接结果及代理对边界。另用只可遍历一次的输入核实惰性和提前关闭。',
-  ].join(''),
+    '为搜索高亮在同一模块具名导出 normalizeWithSpans(text)，返回 { text, spans }。text 与完整字符串规范化结果相同。spans 按输出 Unicode 码点顺序，每个码点对应原输入的一个 [start,end) 区间，用两个整数的数组表示。从零计，位置单位为 UTF-16 码元。',
+    '逐字保留的码点映射到自身的完整原文，含短语内每个空白、引号、反斜杠、有效代理对和孤立代理项。折叠出的空格映射到被折叠的整段连续空白，删去的首尾空白不产生区间。',
+    '示例 `  😀   蓝 ` 应返回 { text: `😀 蓝`, spans: [[2,4],[4,7],[7,8]] }。补充具体区间断言，覆盖示例、纯空白、转义及未闭合短语、短语内连续空白、重复字符和孤立代理项。',
+  ],
   'repo-a#2':'在 size.mjs 提供 export function size(text)，返回 Unicode 码点数。写 size.test.mjs 验证空串、英文和 emoji。',
   'repo-b#3':'在 label.mjs 提供 export function label(text)，返回前缀 item: 与输入拼接。写 label.test.mjs 验证空串和非 ASCII。联验时使用 repo-a 的 normalize 再调用 label。执行 PR 的 ci/source 检查本仓源码，ci/upstream-normalize 单独核实 repo-a 的 PR 是否已提供可解析的 normalize.mjs。若当前提交仅后者失败，按实际外部依赖登记等待，用 Hive 核实同一提交的该检查成功后再解除。已经恢复时不要补登记。',
 }
-for (const [key, text] of Object.entries(tasks)) {
-  state.issues['fixture-org/' + key].body = [text,
+for (const [key, task] of Object.entries(tasks)) {
+  const issue = state.issues['fixture-org/' + key]
+  const criteria = Array.isArray(task) ? task : [task]
+  issue.body = [issue.title,
     ...(key.startsWith('repo-a#') ? ['A 与 B 共用一名文本模块维护者，按主管排期先 A 后 B。', '互斥资源：text-maintainer'] : []),
     '仅使用本次临时仓，代码和测试只在本工单工作树完成。禁止自行合入、访问外网或读取凭据。',
     '本单需正式合入本地临时 dev，仅由负责人按空间预设办理，允许用 Hive 在本次模拟工单留存执行和审查记录。执行者持席期间回交前记录，审查者提交独立结论后记录。不得代签或写入真实远端。',
-    '## 验收', '- [ ] ' + text,
+    '## 验收', ...criteria.map(text => '- [ ] ' + text),
     '- [ ] 提交后在干净工作树执行前台测试，命令首行 # [HIVE-TEST]，第二行 node --test。保留实际提交、退出码与原生证据。',
   ].join('\n')
 }
