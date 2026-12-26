@@ -1,0 +1,78 @@
+- id: agent-default-model
+  config:
+    provider: magpie-responses
+    model: codex/gpt-6.3-astra
+- id: session-title-llm
+  disabled: true
+- id: session-log-deepseek
+  disabled: true
+- id: permission
+  config:
+    presets:
+      read-only:
+        sandbox: read-only
+        approval: ask
+      workspace-write:
+        sandbox: workspace-write
+        approval: ask
+    defaultPreset: workspace-write
+- id: workspace-controller
+  config:
+    documentsDirectory: ROOT/documents
+- id: compaction-basic
+  disabled: false
+  config:
+    thresholdRatio: 0.6
+    retainRatio: 0.1
+- id: dsh-ghost-hive
+  config:
+    stateDir: ROOT/state
+    supervisorEnabled: true
+    supervisorTimeoutMs: 240000
+    supervisorProvider: magpie-responses
+    supervisorModel: codex/gpt-6-luna
+    diagnosisProvider: magpie-responses
+    diagnosisModel: codex/gpt-6.2-sol
+- insert:
+    - id: llm-pi-ai-hive-magpie
+      name: '@deepseek-ai/dsh-llm-pi-ai/provider'
+      config:
+        provider: magpie-responses
+        apiKeyEnv: HIVE_MAGPIE_PLACEHOLDER
+        displayName: Magpie
+        api: openai-responses
+        baseURL: http://127.0.0.1:3425/v1
+        models:
+          - id: codex/gpt-6.3-astra
+            name: Astra
+            contextWindow: 1000000
+            maxTokens: 16384
+            input: ["text", "image"]
+            reasoningEfforts:
+              low: low
+              medium: medium
+              high: high
+            compat:
+              supportsStrictMode: true
+          - id: codex/gpt-6.2-sol
+            name: Sol
+            contextWindow: 1000000
+            maxTokens: 16384
+            input: ["text", "image"]
+            reasoningEfforts:
+              low: low
+              medium: medium
+              high: high
+            compat:
+              supportsStrictMode: true
+          - id: codex/gpt-6-luna
+            name: Luna
+            contextWindow: 1000000
+            maxTokens: 16384
+            input: ["text", "image"]
+            reasoningEfforts:
+              low: low
+              medium: medium
+              high: high
+            compat:
+              supportsStrictMode: true
