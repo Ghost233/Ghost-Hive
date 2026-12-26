@@ -59,6 +59,25 @@ export function createAutoReviewCoordinator({
   }
   const workKeyOf = ref => 'review:' + ref
   const inspect = execution => inspectReviewCandidate({ execution, exec })
+  async function isDescendant(path, base, head) {
+    if (!base || !head || base === head) return false
+    try {
+      await exec('git', ['-C', path, 'merge-base', '--is-ancestor', base, head], { timeout: 120_000, maxBuffer: 8 * 1024 * 1024 })
+      return true
+    } catch { return false }
+  }
+
+  // Only a later, completed seat can supersede a pass. A repeated release,
+  // an active review or an unresolved repair stays on the original path.
+  function afterPass(execution, prior) {
+    const seat = execution.seats?.at(-1)
+    const delivery = execution.deliveries?.find(d => d.id === seat?.deliveryId)
+    return prior.status === 'passed' && prior.issueKey === execution.issueKey && prior.spaceId === execution.spaceId
+      && execution.status === 'settled' && execution.seats.length > 1 && seat?.status === 'released'
+      && seat.releaseReason?.startsWith('settled:') && !delivery?.superseded && delivery?.endKind === 'completed'
+      && delivery.sessionId === execution.sessionId && Date.parse(seat.acquiredAt) >= Date.parse(prior.rounds.at(-1)?.reviewedAt)
+      && Date.parse(seat.releasedAt) >= Date.parse(seat.acquiredAt)
+  }
   // Include suspended and archived spaces: their managers and owners remain
   // non-reviewers even when they are not in the default active listing.
   function allSpaces() {
@@ -321,10 +340,10 @@ export function createAutoReviewCoordinator({
       if (expectedCommit !== null && verification.candidate.commit !== expectedCommit) {
         return { accepted: false, deferred: true, reasonCode: 'candidate-changed', reason: `工作树当前提交 ${verification.candidate.commit} 已不是待审候选 ${expectedCommit}；旧候选不会替代新候选，保留待审等待重新核对。` }
       }
-      // Never open a second round for an existing review: reconcile its one
-      // registered briefing (an unknown outcome is only probed, not resent).
       const existing = reviewStore.getByExecution(executionId)
-      if (existing) {
+      const successor = existing && afterPass(execution, existing) && (!entry.candidate || entry.candidate.seatId === execution.seats.at(-1).id)
+        && await isDescendant(verification.candidate.path, existing.currentCandidate.commit, verification.candidate.commit)
+      if (existing && !successor) {
         if (!existing || existing.reviewer?.sessionId === undefined) return { accepted: false, deferred: true, reasonCode: 'existing-review-unresolved', reason: '执行已有审查登记但审查者缺失；保留待审。' }
         if (existing.currentCandidate?.commit !== verification.candidate.commit) {
           return { accepted: true, settle: true, outcome: 'already-reviewed', reviewId: existing.id, reason: '该执行已有审查登记；不开始第二轮。' }
@@ -407,8 +426,8 @@ export function createAutoReviewCoordinator({
       }
       const delivery = (execution.deliveries ?? []).find(item => item.id === seat.deliveryId) ?? execution.deliveries?.at(-1)
       if (delivery?.superseded) return { status: 'ignored', reasonCode: 'superseded-round', issueKey: execution.issueKey }
-      // An existing review for this execution is reconciled at start; never enqueue a second one.
-      if (reviewStore.getByExecution(executionId)) return { status: 'already-reviewed', issueKey: execution.issueKey }
+      const prior = reviewStore.getByExecution(executionId)
+      if (prior && !afterPass(execution, prior)) return { status: 'already-reviewed', issueKey: execution.issueKey }
       if (reviewStore.list().some(review => review.issueKey === execution.issueKey && ACTIVE_REVIEW.has(review.status))) {
         return { status: 'already-in-review', issueKey: execution.issueKey }
       }
@@ -439,6 +458,9 @@ export function createAutoReviewCoordinator({
           entry, started: submitted.started ?? [],
         }
       }
+      if (prior && !await isDescendant(verification.candidate.path, prior.currentCandidate.commit, verification.candidate.commit)) {
+        return { status: 'already-reviewed', issueKey: execution.issueKey }
+      }
       const candidate = { commit: verification.candidate.commit, branch: verification.candidate.branch, baseCommit: execution.baseCommit, seatId: seat.id, releasedAt: seat.releasedAt ?? null }
       const fields = {
         workKey, kind: 'initial-review', spaceId: execution.spaceId, auto: true,
@@ -450,14 +472,7 @@ export function createAutoReviewCoordinator({
         if (queuedCommit === candidate.commit) return { status: 'duplicate', issueKey: execution.issueKey, workKey, candidateCommit: candidate.commit }
         // Only a verified descendant may replace queued pending work. An older
         // or unrelated commit can never displace the newer queued candidate.
-        let newer = false
-        if (queuedCommit === null) newer = true
-        else if (typeof queuedCommit === 'string' && queuedCommit !== '') {
-          try {
-            await exec('git', ['-C', verification.candidate.path, 'merge-base', '--is-ancestor', queuedCommit, candidate.commit], { timeout: 120_000, maxBuffer: 8 * 1024 * 1024 })
-            newer = true
-          } catch { newer = false }
-        }
+        const newer = queuedCommit === null || await isDescendant(verification.candidate.path, queuedCommit, candidate.commit)
         if (!newer) return { status: 'stale-candidate', issueKey: execution.issueKey, workKey, queuedCandidate: queuedCommit, candidateCommit: candidate.commit, reason: '到达的候选不是当前待审候选的后继；旧候选不能替换新候选。' }
         const replaced = typeof reviewPool.replaceQueued === 'function'
           ? await reviewPool.replaceQueued(fields)

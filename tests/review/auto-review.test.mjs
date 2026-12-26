@@ -273,6 +273,55 @@ async function seedPassedHistory(f, item, { reviewer, issue, candidate, executio
   assert.equal(passed.record.status, 'passed')
 }
 
+test('a fresh settled seat after a pass sends only the new descendant for independent review once', async t => {
+  const f = fixture(t)
+  const item = f.items[0]
+  f.release(item)
+  await seedPassedHistory(f, item, { reviewer: 'prior-reviewer', issue: item.issue, candidate: item.first, execution: item.execId })
+  const prior = f.reviewStore.getByExecution(item.execId)
+  assert.equal((await f.coordinator.noteSettled(item.execId)).status, 'already-reviewed')
+  const acquired = Date.parse(prior.rounds[0].reviewedAt) + 1000
+  f.release(item, { seat: 'seat-ci', releasedAt: new Date(acquired + 1000).toISOString(), deliveryId: 'hive-ci-42-check' })
+  const seat = item.execution.seats.at(-1)
+  seat.acquiredAt = new Date(acquired).toISOString()
+  const delivery = item.execution.deliveries.at(-1)
+  Object.assign(delivery, { sessionId: item.execution.sessionId, endKind: 'completed' })
+  for (const [row, key, bad] of [[seat, 'acquiredAt', '2020-01-01T00:00:00Z'], [delivery, 'endKind', 'aborted'],
+    [delivery, 'superseded', true], [delivery, 'sessionId', 'unrelated'], [item.execution, 'status', 'active']]) {
+    const original = row[key]
+    row[key] = bad
+    const result = await f.coordinator.noteSettled(item.execId)
+    if (key === 'superseded') assert.equal(result.reasonCode, 'superseded-round')
+    else assert.equal(result.status, 'already-reviewed')
+    assert.equal(f.deliveryCalls.length, 0)
+    row[key] = original
+  }
+  await Promise.all([f.coordinator.noteSettled(item.execId), f.coordinator.noteSettled(item.execId)])
+  const next = f.reviewStore.getByExecution(item.execId)
+  assert.notEqual(next.id, prior.id)
+  assert.equal(next.currentCandidate.commit, item.second)
+  assert.equal(next.status, 'in-review')
+  assert.equal(f.reviewStore.getById(prior.id).status, 'passed')
+  assert.equal(f.deliveryCalls.length, 1)
+})
+
+test('a completed follow-up on the same commit does not duplicate a passing review', async t => {
+  const f = fixture(t)
+  const item = f.items[0]
+  f.release(item)
+  await seedPassedHistory(f, item, { reviewer: 'prior-reviewer', issue: item.issue, candidate: item.second, execution: item.execId })
+  const prior = f.reviewStore.getByExecution(item.execId)
+  const at = Date.parse(prior.rounds[0].reviewedAt)
+  f.release(item, { seat: 'later', deliveryId: 'second', releasedAt: new Date(at + 2000).toISOString() })
+  const seat = item.execution.seats.at(-1)
+  const delivery = item.execution.deliveries.at(-1)
+  Object.assign(delivery, { sessionId: item.execution.sessionId, endKind: 'completed' })
+  seat.acquiredAt = new Date(at + 1000).toISOString()
+  assert.equal((await f.coordinator.noteSettled(item.execId)).status, 'already-reviewed')
+  assert.equal(f.reviewStore.list().length, 1)
+  assert.equal(f.deliveryCalls.length, 0)
+})
+
 test('space managers and owners of every space, including archived spaces, are never selected as reviewers', async t => {
   const archivedSpace = { id: 'space-old', name: 'Archived Space', multiRepoMode: false, repo: { workspaceId: 'ws-old', workspacePath: '/tmp/archived-old', owner: { id: 'owner-old', sessionId: 'owner-archived' } }, lifecycle: { state: 'archived' } }
   const f = fixture(t, { repos: [{ name: 'alpha', issue: 42, label: '排除主管与归档负责人' }], managerSessionId: 'sess-space-mgr', extraSpaces: [archivedSpace] })
