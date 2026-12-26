@@ -3188,6 +3188,20 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       })
     },
   }))
+  // Child executors may read only the checks for their current registered worktree.
+  const executorCiProgress = (target, agent) => {
+    const intake = intakeStore.getTakeover(target)
+    const session = agent?.session
+    if (intake?.role !== 'child' || intake.standalone || !session?.id || intake.takeover?.state !== 'taken-over'
+      || intake.scope?.state === 'cancelled' || intake.startIntent?.requested !== true || intake.startIntent.revoked
+      || !canActInSpace(intake.spaceId) || !repoOf(intake)) return null
+    const cwd = svc('workingDirectory')?.get?.(session)
+    const current = cwd && executionStore.getBySession(session.id, cwd)
+    if (current?.issueKey !== target.key || current.spaceId !== intake.spaceId || current.authorizationStop?.active
+      || !['active', 'dispatched', 'waiting-input', 'waiting-verification', 'settled'].includes(current.status)) return null
+    assertMainSessionHeader(agent)
+    return { found: true, ref: target, ciOnly: true, ci: ciFollowUp.progressFor(intake) }
+  }
   svc('tools').register(defineTool({
     name: 'hive_query_issue_progress',
     description: 'Read the intake status, latest recorded required CI checks for its PR and candidate, and associated activity of an already-taken-over GitHub issue by full reference (owner/repo#N or full GitHub issue URL). For an explicit current-user request such as 核对 owner/repo#N 的离线现场, compare the saved requirement, authorization, worktree and receipts with the current records without triggering recovery. An iteration child executor in its current worktree can read only its own recorded CI summary, without a new activity entry. Ordinary workspace queries keep their usual activity log. Never creates a space, ticket, intake record, or session.',
@@ -3205,22 +3219,8 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       },
     },
     async execute(args, exec) {
-      // A child executor works outside the bound checkout. Give it the recorded
-      // checks only, without entering progress reconciliation or reading sibling activity.
-      const target = parseIssueReference(args.reference)
-      const intake = intakeStore.getTakeover(target)
-      const session = exec.agent?.session
-      if (intake?.role === 'child' && !intake.standalone && session?.id && intake.takeover?.state === 'taken-over'
-        && intake.scope?.state !== 'cancelled' && intake.startIntent?.requested === true && !intake.startIntent.revoked
-        && canActInSpace(intake.spaceId) && repoOf(intake)) {
-        const cwd = svc('workingDirectory')?.get?.(session)
-        const current = cwd && executionStore.getBySession(session.id, cwd)
-        if (current?.issueKey === target.key && current.spaceId === intake.spaceId && !current.authorizationStop?.active
-          && ['active', 'dispatched', 'waiting-input', 'waiting-verification', 'settled'].includes(current.status)) {
-          assertMainSessionHeader(exec.agent)
-          return { found: true, ref: target, ciOnly: true, ci: ciFollowUp.progressFor(intake) }
-        }
-      }
+      const progress = executorCiProgress(parseIssueReference(args.reference), exec.agent)
+      if (progress) return progress
       const result = await executeProgressQuery({
         listSpaces: () => store.listSpaces(),
         workspaceRegistry: svc('workspaceRegistry'),
@@ -3264,9 +3264,17 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
           sessionId: { type: 'string', required: true },
           wait: { type: 'object', additionalProperties: true, required: true },
           handoffRecall: { type: 'object', additionalProperties: true },
+          ci: { type: 'object', additionalProperties: true },
         },
       },
-      render: (_args, value) => [{ type: 'text', text: value.wait?.active === false ? `已解除等待（${value.issueKey}）：${value.wait.condition}` : `已在当前受管执行会话登记真实等待（${value.issueKey}）：${value.wait?.condition ?? ''}，登记时间 ${value.wait?.registeredAt ?? ''}` }],
+      render: (_args, value) => {
+        if (value.wait?.active === false) return [{ type: 'text', text: `已解除等待（${value.issueKey}）：${value.wait.condition}` }]
+        const result = [{ type: 'text', text: `已在当前受管执行会话登记真实等待（${value.issueKey}）：${value.wait?.condition ?? ''}，登记时间 ${value.wait?.registeredAt ?? ''}` }]
+        if (value.ci) result.push({ type: 'text', text: [...renderCiProgress(value.ci),
+          '等待仍有效。请核实上面的 PR、提交、检查和原等待条件。仅在条件已满足时用原 condition、issueKey 和 resolveRegisteredAt 调用 hive_register_wait 解除。',
+        ].join('\n') })
+        return result
+      },
     },
     async execute(args, exec) {
       const sessionId = exec.agent?.session?.id ?? exec.agent?.id ?? null
@@ -3274,6 +3282,15 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       const cwd = svc('workingDirectory')?.get?.(exec.agent.session ?? exec.agent) ?? null
       const { handoffRecall, ...receipt } = registerExecutionWait({ executionStore, sessionId, cwd, condition: args?.condition, issueKey: args?.issueKey, resolveRegisteredAt: args?.resolveRegisteredAt })
       if (handoffRecall != null) receipt.handoffRecall = handoffRecall
+      // A check can recover while the executor is investigating. Never undo or
+      // resolve a registered wait just because a read succeeded or failed.
+      if (receipt.wait.active && cwd) {
+        try {
+          const target = parseIssueReference(receipt.issueKey.replace(/^github\.com\//, ''))
+          const ci = executorCiProgress(target, exec.agent)?.ci
+          if (ci) receipt.ci = ci
+        } catch { /* the original wait receipt remains authoritative */ }
+      }
       return receipt
     },
   }))

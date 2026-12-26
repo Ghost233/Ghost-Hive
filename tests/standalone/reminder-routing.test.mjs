@@ -418,6 +418,29 @@ test('iteration executor can read only its current worktree CI without logging a
   assert.match(query.output.render(args, result)[0].text, /PR #45.*ci\/source.*success/)
   assert.equal(result.record, undefined)
   assert.equal(result.rework, undefined)
+  const wait = tool('hive_register_wait')
+  const condition = '等待 PR #45 的 ci/source 检查'
+  const pending = await wait.execute({ condition, issueKey }, agent)
+  assert.equal(pending.wait.active, true, 'CI success alone cannot clear an executor wait')
+  assert.equal(pending.ci?.candidateSha, watch.candidateSha)
+  const rendered = wait.output.render({}, pending).map(block => block.text).join('\n')
+  assert.match(rendered, /PR #45.*ci\/source.*success/)
+  assert.match(rendered, /核实.*resolveRegisteredAt/)
+  assert.ok(rendered.includes(pending.wait.registeredAt))
+  const cleared = await wait.execute({ condition, issueKey, resolveRegisteredAt: pending.wait.registeredAt }, agent)
+  assert.equal(cleared.wait.active, false)
+  assert.equal(cleared.ci, undefined)
+  git(checkout, ['commit', '--allow-empty', '-m', 'different candidate'])
+  const stale = await wait.execute({ condition: '等待新提交的结果' }, agent)
+  assert.equal(stale.ci?.state, 'stale')
+  const previous = ciFollowUp.progressFor
+  ciFollowUp.progressFor = () => { throw new Error('CI unavailable') }
+  try {
+    const repeated = await wait.execute({ condition: stale.wait.condition }, agent)
+    assert.deepEqual(repeated.wait, stale.wait)
+    assert.equal(repeated.ci, undefined)
+  } finally { ciFollowUp.progressFor = previous }
+  assert.doesNotMatch(wait.output.render({}, stale).map(b => b.text).join('\n'), /ci\/source.*success/)
   await assert.rejects(query.execute({ reference: 'acme-org/beta#25' }, agent), { code: 'SPACE_ACCESS_DENIED' })
   await assert.rejects(query.execute(args, execOf('other', checkout, '查询')), { code: 'SPACE_ACCESS_DENIED' })
   sessionCwds.set('worker', repoDirs.beta)
