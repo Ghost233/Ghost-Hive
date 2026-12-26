@@ -8,7 +8,7 @@ export const EXECUTOR_ROLE_SKILL = 'hive-executor'
 export const EXECUTOR_PROTOCOL = Object.freeze({
   pickup: '接手核对：从本次唤醒信息定位本单原单（原始入口）、指定工作树、当前目录、分支、证据入口、必要现场和结果接收人；只做本单原单范围与已授权事项。',
   firstAction: '首个可核验动作：先核对当前目录与分支/候选（pwd、git rev-parse --abbrev-ref HEAD、git status --short、git rev-parse HEAD），再在指定工作树内实际读取规范、修改或运行最小验证，保留真实命令、退出码或 diff；不以计划、口头确认或聊天声明代替。',
-  skills: '专业能力：按需复用仓内已提供的专业 Skill、仓库规范（AGENTS.md、CLAUDE.md、README、CONTRIBUTING.md）、公共契约与测试脚本；不要求整套第三方 Skill，不安装插件或第三方 Skill、不改用户配置。强制规范优先；尊重人工调用限制：仅人工调用或未对本会话开放的 Skill（如 modelInvocable=false）不得自行调用。',
+  skills: '专业能力：按需复用仓内已提供的专业 Skill、仓库规范（AGENTS.md、CLAUDE.md、README、CONTRIBUTING.md）、公共契约与测试脚本。跨仓接口以原单指定的 API-Doc、Proto 和需求为准，契约缺失或有歧义时反馈给负责人，不从他仓内部实现推断契约；不要求整套第三方 Skill，不安装插件或第三方 Skill、不改用户配置。强制规范优先；尊重人工调用限制：仅人工调用或未对本会话开放的 Skill（如 modelInvocable=false）不得自行调用。',
   autonomy: '自主与边界：自主选择实现、验证步骤与临时子代理，并亲自核实、整合其结果；新增正式任务、调整他人范围、跨仓契约变化、业务取舍或扩权交负责人协调，不自行猜测放行。子代理内部检查与自查不替代 Hive 的正式独立审查。',
   delivery: '提交结果：提交本单干净候选与真实可核验证据（前台测试命令首行 # [HIVE-TEST] 及退出码），由 Hive 核实并安排正式独立审查；聊天声明不算完成。',
   recipients: '接收人：最终成果交 Hive 核实并安排正式独立审查；联调/证据用 hive_exchange 发给完整工单 owner/repo#N 对应执行者；咨询、范围或契约事项交本仓负责人（target=owner 或仓库标识）。对方未开工、等待资源或已完成时转询负责人，不为咨询启动开发。',

@@ -1,6 +1,6 @@
 import fs from 'node:fs'
 import { workspaceDirectory, assertExecutionWorkspace } from './workspace.js'
-import { prepareIssueWorktree, WorktreePreparationError } from './worktree.js'
+import { assertBusinessIssue, prepareIssueWorktree, WorktreePreparationError } from './worktree.js'
 import { verifyStartAuthorization } from './batch-authorization.js'
 import { planManualGate, summarizeUserTurns, boardContinueAutomaticIds } from './resume-guidance.js'
 import { redactSensitiveText } from './redact.js'
@@ -912,6 +912,7 @@ export async function dispatchIssueExecution({
     // before any seat/session/prompt side effect. Unless the user explicitly
     // requested a new session, never push onto an original execution that is
     // still live, queued, waiting for input, open or holding unsettled deliveries.
+    if (space?.homeRepoMode) assertBusinessIssue(space, intake)
     if (intake?.standalone) {
       await assertStandaloneScene({ space, intake, execution: priorRecord, workspaceRegistry, env })
       if (!explicitNew && priorRecord?.sessionId) {

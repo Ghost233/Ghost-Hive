@@ -6,7 +6,7 @@ export { OWNER_ROLE_SKILL }
 
 // Bump when the role wiring must be re-injected into an existing owner session
 // even when the owner profile revision did not change.
-export const OWNER_ROLE_GUIDANCE_VERSION = 2
+export const OWNER_ROLE_GUIDANCE_VERSION = 3
 
 export function ownerRolePointer() {
   return roleSkillPointer('owner')

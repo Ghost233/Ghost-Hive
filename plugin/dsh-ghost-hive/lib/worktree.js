@@ -509,6 +509,12 @@ function resolveIssueRepo(space, intake) {
   return match
 }
 
+export function assertBusinessIssue(space, intake, repo = null) {
+  const binding = repo ?? resolveIssueRepo(space, intake)
+  assertBusinessDevelopmentRepo(space, binding)
+  return binding
+}
+
 /** A coordination repo owns the main issue but never a business worktree or iteration branch. */
 function assertBusinessDevelopmentRepo(space, repo) {
   if (space?.homeRepoMode && (repo === space.homeRepo || repo.workspaceId === space.homeRepo?.workspaceId || repo.owner === null)) {
@@ -626,8 +632,7 @@ export async function ensureIterationBranch({
   space, intake, store, exec = execFileAsync, env = process.env, repo = null, startPoint = undefined,
 }) {
   if (!store || typeof store.find !== 'function') throw new WorktreePreparationError('ITERATION_STORE_REQUIRED', '缺少迭代登记存储，不能准备集成分支。')
-  const targetRepo = repo ?? resolveIssueRepo(space, intake)
-  assertBusinessDevelopmentRepo(space, targetRepo)
+  const targetRepo = assertBusinessIssue(space, intake, repo)
   const repoPath = canonical(targetRepo.workspacePath)
   const top = await gitOrThrow(exec, repoPath, ['rev-parse', '--show-toplevel'], 'WORKSPACE_NOT_ROOT', '工作区不是 Git 仓库根目录')
   if (canonical(top) !== repoPath) throw new WorktreePreparationError('WORKSPACE_NOT_ROOT', `工作区必须是 Git 仓库根目录：${repoPath}`)
@@ -687,8 +692,7 @@ export async function ensureIterationBranch({
  */
 export async function syncIterationBranch({ space, intake, store, exec = execFileAsync, env = process.env, repo = null }) {
   if (!store || typeof store.find !== 'function') throw new WorktreePreparationError('ITERATION_STORE_REQUIRED', '缺少迭代登记存储，不能同步集成分支。')
-  const targetRepo = repo ?? resolveIssueRepo(space, intake)
-  assertBusinessDevelopmentRepo(space, targetRepo)
+  const targetRepo = assertBusinessIssue(space, intake, repo)
   const repoPath = canonical(targetRepo.workspacePath)
   const repoIdentity = await repositoryIdentity(exec, repoPath)
   const main = mainIssueIdentity(intake)

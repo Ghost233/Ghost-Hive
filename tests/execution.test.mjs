@@ -278,11 +278,22 @@ test('execution store fails closed on corrupt or duplicate registrations', (t) =
   assert.throws(() => openExecutionStore(file), /invalid execution store/)
 })
 
+test('协调仓主单直接请求派单时，名额、工作树、会话均不创建', async t => {
+  const deps = makeDeps(t)
+  const space = { ...deps.space, homeRepoMode: true, homeRepo: deps.space.repo, repo: null, businessRepos: [] }
+  let prepared = false
+  await assert.rejects(deps.dispatch({ space, prepareWorktree: async () => { prepared = true; return deps.prepareWorktree() } }), { code: 'COORDINATION_REPO_NOT_BUSINESS' })
+  assert.equal(prepared, false)
+  assert.equal(deps.executionStore.list().length, 0)
+  assert.equal(deps.sessionController.calls.created.length, 0)
+})
+
 test('dispatches into one native session and retries reuse it without a second prompt', async (t) => {
   const deps = makeDeps(t)
   const first = await deps.dispatch()
   assert.equal(deps.sessionController.calls.created.length, 1)
   assert.equal(deps.sessionController.calls.prompted.length, 1)
+  assert.match(deps.sessionController.calls.prompted[0].content[0].text, /API-Doc.*Proto.*内部实现/)
   assert.equal(first.sessionId, deps.sessionController.calls.created[0].id)
   assert.equal(first.deliveries[0].status, 'observed')
   assert.equal(first.seats.at(-1).status, 'released')
