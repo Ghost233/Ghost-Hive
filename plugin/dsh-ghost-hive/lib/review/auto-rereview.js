@@ -22,7 +22,7 @@ import {
   reviewBriefingDeliveryId,
   resolveReviewExecutor,
 } from '../review.js'
-import { probeRequest } from '../execution.js'
+import { probeRequest, executionGate } from '../execution.js'
 
 const execFileAsync = promisify(execFile)
 
@@ -42,17 +42,6 @@ function settleGate(execution) {
   if (execution.seats?.at(-1)?.status !== 'released') return { ok: false, reason: 'executor-not-settled' }
   if (!SETTLED_EXECUTION_STATUSES.has(execution.status)) return { ok: false, reason: 'executor-not-settled' }
   return { ok: true }
-}
-
-/** Manual stop, auto-resend block and terminal execution states always win over automation. */
-function executionGate(execution) {
-  if (!execution) return { blocked: true, paused: false, reason: 'execution-missing' }
-  if (execution.manualGate?.active === true) return { blocked: true, paused: false, reason: 'manual-gate' }
-  if (execution.autoResendBlocked === true) return { blocked: true, paused: false, reason: 'auto-resend-blocked' }
-  if (execution.status === 'failed' || execution.status === 'cancelled') {
-    return { blocked: true, paused: false, reason: 'executor-' + execution.status }
-  }
-  return { blocked: false }
 }
 
 /** Flat lineup check plus the Host lineage check shared with startIndependentReview. */

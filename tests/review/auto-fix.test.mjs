@@ -179,6 +179,24 @@ async function makeScene(t, { releaseSeat = true } = {}) {
   return scene
 }
 
+for (const phase of ['before reservation', 'before prompt']) {
+  test(`authorization stop ${phase} prevents automatic repair`, async t => {
+    const scene = await makeScene(t)
+    await commitFile(scene.worktree, 'feature.js', 'export const value = 1\n', 'feat: candidate')
+    const { record } = await scene.start()
+    await scene.failRound(record.id, '缺少失败路径')
+    const stop = () => scene.executionStore.update(scene.executionId, next => { next.autoResendBlocked = true })
+    if (phase === 'before reservation') stop()
+    const count = scene.executionStore.getById(scene.executionId).seats.length
+    const fix = scene.autoFix({ capacity() { if (phase === 'before prompt') stop(); return { allowed: true } } })
+    await fix.trigger({ reviewId: record.id, roundNumber: 1 })
+    assert.equal(scene.sessionController.prompts.length, 0)
+    const seats = scene.executionStore.getById(scene.executionId).seats
+    if (phase === 'before reservation') assert.equal(seats.length, count)
+    assert.equal(seats.at(-1).status, 'released')
+  })
+}
+
 test('a failing verdict auto-sends once to the executor, tracks receipt and start evidence per round, and duplicate requests never restart', async (t) => {
   const scene = await makeScene(t)
   await commitFile(scene.worktree, 'feature.js', 'export const value = 1\n', 'feat: candidate')

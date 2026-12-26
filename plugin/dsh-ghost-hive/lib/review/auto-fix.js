@@ -9,7 +9,7 @@
 // same round never start a second delivery; paused, exhausted, rejected or
 // unknown receipt states are never blindly pushed again.
 import { buildFixInstruction, resolveReviewExecutor } from '../review.js'
-import { readSessionEvents, summarizeDelivery, deliverReviewFix } from '../execution.js'
+import { readSessionEvents, summarizeDelivery, deliverReviewFix, executionGate } from '../execution.js'
 
 export class ReviewAutoFixError extends Error {
   constructor(code, message) {
@@ -119,6 +119,11 @@ export function createReviewAutoFix({
       round = latestRound(reviewStore.getById(reviewId), roundNumber)
     }
     let execution = resolved.execution
+    const gate = executionGate(execution)
+    if (gate.blocked) {
+      const autoFix = patchAutoFix(reviewId, roundNumber, { status: 'stopped', reason: gate.reason })
+      return { reviewId, round: roundNumber, stopped: true, sent: false, reason: gate.reason, autoFix }
+    }
     const heldSeat = execution.seats.at(-1)
     if (heldSeat?.status === 'held') {
       if (heldSeat.deliveryId === deliveryId) {

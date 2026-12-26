@@ -559,6 +559,17 @@ function reviewFixError(code, message) {
   return error
 }
 
+/** Manual stop, auto-resend block and terminal execution states always win over automation. */
+export function executionGate(execution) {
+  if (!execution) return { blocked: true, paused: false, reason: 'execution-missing' }
+  if (execution.manualGate?.active === true) return { blocked: true, paused: false, reason: 'manual-gate' }
+  if (execution.autoResendBlocked === true) return { blocked: true, paused: false, reason: 'auto-resend-blocked' }
+  if (execution.status === 'failed' || execution.status === 'cancelled') {
+    return { blocked: true, paused: false, reason: 'executor-' + execution.status }
+  }
+  return { blocked: false }
+}
+
 /**
  * Deliver one review-fix round to the CURRENT registered executor on an
  * already-held development seat. The stable deliveryId is the Host requestId;
@@ -595,6 +606,12 @@ export async function deliverReviewFix({
   record = executionStore.getById(executionId)
   if (!record || record.sessionId !== sessionId || record.seats.at(-1)?.status !== 'held' || record.seats.at(-1)?.deliveryId !== null) {
     throw reviewFixError('REVIEW_FIX_STATE_CHANGED', '投递前执行登记或席位已变更，取消本轮修复投递。')
+  }
+  const gate = executionGate(record)
+  if (gate.blocked) {
+    const error = reviewFixError('REVIEW_FIX_BLOCKED', gate.reason)
+    error.blocked = gate
+    throw error
   }
   const already = record.deliveries.find(item => item.id === deliveryId)
   if (already) return { record, outcome: already.status, probe: null, duplicate: true }
