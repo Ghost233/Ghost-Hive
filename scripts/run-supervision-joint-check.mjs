@@ -179,6 +179,7 @@ function buildOverlay({ stateDir, documents, checkoutAlpha, alphaId, controlToke
     '- id: agent-default-model', '  config:', '    provider: "hive-dispatch-mock"', '    model: "mock-a"',
     '- id: session-title-llm', '  disabled: true', '- id: session-log-deepseek', '  disabled: true',
     '- id: workspace-controller', '  config:', '    documentsDirectory: ' + JSON.stringify(documents),
+    '- id: compaction-basic', '  disabled: false', '  config:', '    thresholdRatio: 0.6', '    retainRatio: 0.1',
     '- id: dsh-ghost-hive', '  config:',
     '    stateDir: ' + JSON.stringify(stateDir),
     '    supervisorEnabled: ' + (enabled ? 'true' : 'false'),
@@ -415,8 +416,8 @@ async function main() {
     const offReport = await api(host.control, 'POST', '/joint/report-turn', { spaceId: fixture.beta.id })
     record('report-while-supervision-off.json', offReport)
     check('J05', 'On-demand report basic stats and summary still work for another space while supervision is actively off',
-      { hasSummary: offReport.text.includes('Qwen4 总结（hive-dispatch-mock/mock-b）'), textTail: offReport.text.slice(-200) },
-      offReport.text.includes('Qwen4 总结（hive-dispatch-mock/mock-b）') && !offReport.text.includes('Qwen4 不可用'))
+      { hasSummary: offReport.text.includes('模型总结（hive-dispatch-mock/mock-b）'), textTail: offReport.text.slice(-200) },
+      offReport.text.includes('模型总结（hive-dispatch-mock/mock-b）') && !offReport.text.includes('报告模型不可用'))
 
     if (args.browser) {
       browser = new JointBrowser('t60c-joint-' + runId)
@@ -449,7 +450,11 @@ async function main() {
       capSupOn && capSupOn.status === 'ok' && String(capSupOn.detail).includes('mock-b') && sAfterCap.supervisionStatus?.status === 'waiting')
 
     await realEvent(alphaItem.issueKey, '真实新事件触发首次监督检查（waiting 到 online）')
-    s = await waitUntil('first production online check', async () => { const next = await snap(host); return allEqual(next, 'online') ? next : null }, 30_000, 400)
+    s = await waitUntil('first production online check', async () => {
+      const next = await snap(host)
+      evidence.firstScan = { statuses: statuses(next), entries: next.supervisionLedger.map(entry => ({ status: entry.status, lastCheck: entry.checks?.at(-1) })) }
+      return allEqual(next, 'online') ? next : null
+    }, 30_000, 400)
     const supLogEntries = readJsonLines(supervisionLog)
     check('J08', 'First real event triggers production check on mock-b and moves global/board/inbox/onboarding to online together',
       { statuses: statuses(s), models: supLogEntries.map(e => e.body?.model) },
@@ -494,9 +499,9 @@ async function main() {
     // Other space report continues online while supervision model is 503 (reportMode still ok).
     const betaDuringOutage = await api(host.control, 'POST', '/joint/report-turn', { spaceId: fixture.beta.id })
     const sAfterBeta = await snap(host)
-    check('J11', 'Other space Beta native report turn and Qwen4 summary continue while supervision model returns 503',
-      { reportHasSummary: betaDuringOutage.text.includes('Qwen4 总结'), supervisionStillOffline: allEqual(sAfterBeta, 'offline') },
-      betaDuringOutage.text.includes('Qwen4 总结（hive-dispatch-mock/mock-b）') && allEqual(sAfterBeta, 'offline'))
+    check('J11', 'Other space Beta native report turn and model summary continue while supervision model returns 503',
+      { reportHasSummary: betaDuringOutage.text.includes('模型总结'), supervisionStillOffline: allEqual(sAfterBeta, 'offline') },
+      betaDuringOutage.text.includes('模型总结（hive-dispatch-mock/mock-b）') && allEqual(sAfterBeta, 'offline'))
 
     // Offline report stats-only via structured route and native tool, basic stats never call model.
     await setMock({ report: 'error' })
@@ -506,8 +511,8 @@ async function main() {
     const offSummary = await api(host.control, 'POST', '/report/summary', { spaceId: fixture.beta.id })
     const offToolTurn = await api(host.control, 'POST', '/joint/report-turn', { spaceId: fixture.beta.id, regenerate: true })
     check('J12', 'Offline report keeps basic statistics without model call (stats endpoint) and returns stats-only summary with retry notice',
-      { statsModelCallsDelta: statsOnlyAfter - repLogBeforeStats, sumStatus: offSummary.summary?.status, notice: offSummary.summary?.notice, statsKept: JSON.stringify(offSummary.stats?.totals) === JSON.stringify(statsOnly.stats?.totals), toolTextHasNotice: offToolTurn.text.includes('Qwen4 不可用，当前仅显示基础统计') },
-      statsOnlyAfter === repLogBeforeStats && offSummary.summary?.status === 'unavailable' && offSummary.summary?.notice === 'Qwen4 不可用，当前仅显示基础统计' && JSON.stringify(offSummary.stats?.totals) === JSON.stringify(statsOnly.stats?.totals) && offToolTurn.text.includes('Qwen4 不可用，当前仅显示基础统计') && offToolTurn.text.includes('regenerate: true'))
+      { statsModelCallsDelta: statsOnlyAfter - repLogBeforeStats, sumStatus: offSummary.summary?.status, notice: offSummary.summary?.notice, statsKept: JSON.stringify(offSummary.stats?.totals) === JSON.stringify(statsOnly.stats?.totals), toolTextHasNotice: offToolTurn.text.includes('报告模型不可用，当前仅显示基础统计') },
+      statsOnlyAfter === repLogBeforeStats && offSummary.summary?.status === 'unavailable' && offSummary.summary?.notice === '报告模型不可用，当前仅显示基础统计' && JSON.stringify(offSummary.stats?.totals) === JSON.stringify(statsOnly.stats?.totals) && offToolTurn.text.includes('报告模型不可用，当前仅显示基础统计') && offToolTurn.text.includes('regenerate: true'))
     // Restore report summary model online for other-space continuation; supervision still 503 until recovery below.
     await setMock({ report: 'ok' })
 
@@ -573,9 +578,9 @@ async function main() {
     const recSummary = await api(host.control, 'POST', '/report/summary', { spaceId: fixture.alpha.id })
     const regenTurn = await api(host.control, 'POST', '/joint/report-turn', { spaceId: fixture.alpha.id, regenerate: true })
     record('report-after-recovery.json', { summary: recSummary.summary, toolText: regenTurn.text })
-    check('J16', 'After recovery, explicit regenerate produces Qwen4 summary again on same model while basic stats stay consistent',
-      { summaryStatus: recSummary.summary?.status, statsSame: JSON.stringify(recSummary.stats?.totals) === JSON.stringify(statsOnly.stats?.totals) || Boolean(recSummary.stats?.totals), toolHasSummary: regenTurn.text.includes('Qwen4 总结（hive-dispatch-mock/mock-b）') },
-      recSummary.summary?.status === 'online' && regenTurn.text.includes('Qwen4 总结（hive-dispatch-mock/mock-b）') && !regenTurn.text.includes('Qwen4 不可用'))
+    check('J16', 'After recovery, explicit regenerate produces model summary again on same model while basic stats stay consistent',
+      { summaryStatus: recSummary.summary?.status, statsSame: JSON.stringify(recSummary.stats?.totals) === JSON.stringify(statsOnly.stats?.totals) || Boolean(recSummary.stats?.totals), toolHasSummary: regenTurn.text.includes('模型总结（hive-dispatch-mock/mock-b）') },
+      recSummary.summary?.status === 'online' && regenTurn.text.includes('模型总结（hive-dispatch-mock/mock-b）') && !regenTurn.text.includes('报告模型不可用'))
 
     // Persist minimal evidence and verify host installation/daily profile untouched.
     const fpAfter = fingerprintHost()

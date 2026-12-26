@@ -2,7 +2,7 @@
 // Default OFF; explicit enable only by an authorized native caller; a report
 // runs only when the interval is due AND the space has new derived activity;
 // zero activity sends nothing; disabling stops every proactive trigger; the
-// report facts and Qwen4 degradation come from the exact T52a functions; the
+// report facts and model degradation come from the exact T52a functions; the
 // sealed-send pattern never re-sends an unverified run after a restart.
 import test from 'node:test'
 import assert from 'node:assert/strict'
@@ -171,6 +171,7 @@ test('a due tick WITH new activity generates one report and delivers it to the m
   assert.equal(envelope.spaceId, 'space-alpha')
   assert.equal(envelope.newEvents, 2)
   assert.equal(envelope.summary.status, 'online')
+  assert.ok(envelope.text.includes(`模型总结（${SELECTION.provider}/${SELECTION.model}）`))
   assert.equal(envelope.totals.issuesInRange, 1)
   assert.ok(!text.includes('space-beta'))
   const status = svc.status()

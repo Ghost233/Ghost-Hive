@@ -968,7 +968,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     readEvents: sessionId => readSessionEvents(svc('sessionController'), sessionId, AbortSignal.timeout(20000)),
     logger: svc('logger'),
   })
-  // T52a on-demand report: the optional Qwen4 summary reuses the configured local
+  // T52a on-demand report: the optional model summary reuses the configured
   // supervision model selection (same provider config, no URL or credential here)
   // and never falls back to another or paid model.
   const reportConfig = {
@@ -2025,12 +2025,12 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   }))
   svc('tools').register(defineTool({
     name: 'hive_space_work_report',
-    description: 'Generate an on-demand work report for exactly ONE space and an optional time range from real managed issues and their saved events (never another space\'s records). Basic statistics always come back; the Qwen4 summary is requested through the Host\'s own LLM service with the explicit local supervision model. When that model is unavailable the result keeps the statistics, says so and can be retried; it never switches to another or paid model.',
+    description: 'Generate an on-demand work report for exactly ONE space and an optional time range from real managed issues and their saved events (never another space\'s records). Basic statistics always come back; the model summary is requested through the Host\'s own LLM service with the explicit supervision model. When that model is unavailable the result keeps the statistics, says so and can be retried; it never switches to another or paid model.',
     parameters: {
       spaceId: { type: 'string', required: true, description: 'Target space ID returned by hive_list_spaces. It only narrows the target: the calling session must be authorized for that space (space main session, member of a bound native workspace, or registered execution session); a guessed ID is refused before any statistics or model call.' },
       from: { type: 'string', description: 'Optional ISO start instant (inclusive). Omit for all recorded time.' },
       to: { type: 'string', description: 'Optional ISO end instant (exclusive). Omit for no end bound.' },
-      regenerate: { type: 'boolean', description: 'Explicitly retry the Qwen4 summary. Statistics are always recomputed from the same real records, so a repeated failure still returns them.' },
+      regenerate: { type: 'boolean', description: 'Explicitly retry the model summary. Statistics are always recomputed from the same real records, so a repeated failure still returns them.' },
     },
     output: {
       schema: {
@@ -2058,7 +2058,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         }
         if (s.source.undatedEvents > 0) lines.push(`注意：${s.source.undatedEvents} 个事件没有时间，无法归入所选范围，未计入统计。`)
         lines.push('', value.summary.status === 'online'
-          ? `Qwen4 总结（${value.summary.model.provider}/${value.summary.model.model}）：\n${value.summary.summary}`
+          ? `模型总结（${value.summary.model.provider}/${value.summary.model.model}）：\n${value.summary.summary}`
           : `${value.summary.notice}\n可重新生成：再次调用并传 regenerate: true。`)
         return [{ type: 'text', text: lines.join('\n') }]
       },
@@ -2104,7 +2104,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   }))
   svc('tools').register(defineTool({
     name: 'hive_configure_periodic_report',
-    description: 'Explicitly enable or disable the OPTIONAL periodic work report for exactly ONE space. Only call when the CURRENT real user message itself contains a direct switch directive for this space (e.g. 「为空间 <id> 启用周期报告，每 60 分钟」 or 「关闭 <id> 的周期报告」) and the parsed space, on/off and interval EXACTLY match the arguments. Discussion, questions, reported speech, negation, scheduled triggers or model-fabricated calls must never invoke this tool. The default is OFF: nothing is ever generated or sent unless the user explicitly enabled it. The calling session must also be authorized for the space (same rule as hive_space_work_report). When enabled, a report is considered only when the interval is due AND the space has new activity since the last report; zero activity sends nothing; disabling stops every proactive trigger immediately. The report itself reuses the on-demand report evidence and the explicit local Qwen4 selection, never a paid or default model.',
+    description: 'Explicitly enable or disable the OPTIONAL periodic work report for exactly ONE space. Only call when the CURRENT real user message itself contains a direct switch directive for this space (e.g. 「为空间 <id> 启用周期报告，每 60 分钟」 or 「关闭 <id> 的周期报告」) and the parsed space, on/off and interval EXACTLY match the arguments. Discussion, questions, reported speech, negation, scheduled triggers or model-fabricated calls must never invoke this tool. The default is OFF: nothing is ever generated or sent unless the user explicitly enabled it. The calling session must also be authorized for the space (same rule as hive_space_work_report). When enabled, a report is considered only when the interval is due AND the space has new activity since the last report; zero activity sends nothing; disabling stops every proactive trigger immediately. The report itself reuses the on-demand report evidence and the explicit supervision model selection, never a paid or default model.',
     parameters: {
       spaceId: { type: 'string', required: true, description: 'Target space ID. It only narrows the target: the calling session must be authorized for that space (space main session, member of a bound native workspace, or registered execution session).' },
       enabled: { type: 'boolean', required: true, description: 'true = explicitly enable periodic reports for this space; false = disable and stop all proactive triggers.' },
@@ -2122,7 +2122,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
           text: [
             '已启用周期工作报告（显式选择，默认本为关闭）：',
             '空间：' + config.spaceId + ' · 间隔 ' + (config.intervalMinutes ?? normalizeIntervalMinutes(null)) + ' 分钟 · 启用时刻 ' + config.enabledAt,
-            '行为：到期时只有该空间存在新活动才生成一份报告并投递给空间总管主会话；无活动不发送空报告；统计复用按需报告的真实记录口径，Qwen4 总结使用显式本地监督模型选择，不可用时仅基础统计加提示，绝不切换收费或默认模型。',
+            '行为：到期时只有该空间存在新活动才生成一份报告并投递给空间总管主会话；无活动不发送空报告；统计复用按需报告的真实记录口径，模型总结使用显式配置的监督模型，不可用时仅基础统计加提示，绝不切换收费或默认模型。',
             '关闭：再次调用并传 enabled: false，立即停止所有主动触发。',
           ].join('\n'),
         }]

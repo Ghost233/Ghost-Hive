@@ -1,6 +1,6 @@
 // Unit tests for Ghost-Hive T52a: on-demand single-space work reports
 // (Q80, Q83) - real-record statistics, strict space/time isolation, and a
-// Qwen4 summary that degrades without ever switching models.
+// model summary that degrades without ever switching models.
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { buildSpaceReport, summarizeReport, buildReportPrompt, normalizeReportRange, REPORT_NOTICE, authorizeReportCaller, generateSpaceReport, ReportAccessError } from '../plugin/dsh-ghost-hive/lib/report.js'
@@ -158,6 +158,7 @@ test('the summary uses exactly the explicit local selection and a single-space p
   assert.equal(llm.calls.length, 1)
   assert.equal(llm.calls[0].provider, SELECTION.provider)
   assert.equal(llm.calls[0].model, SELECTION.model)
+  assert.doesNotMatch(llm.calls[0].system, /Qwen4/i)
   const prompt = userPrompt(llm.calls[0])
   assert.match(prompt, /\[HIVE-REPORT space=space-alpha/)
   assert.ok(!prompt.includes('space-beta'))
@@ -169,6 +170,7 @@ test('a missing model or selection is unavailable with the exact notice, without
     const result = await summarizeReport({ stats, ...options })
     assert.equal(result.status, 'unavailable')
     assert.equal(result.summary, null)
+    assert.equal(result.notice, '报告模型不可用，当前仅显示基础统计')
     assert.equal(result.notice, REPORT_NOTICE)
     assert.equal(result.retryable, true)
     assert.equal(options.llm?.calls.length ?? 0, 0)

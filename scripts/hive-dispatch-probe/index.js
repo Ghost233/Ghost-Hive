@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import http from 'node:http'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
+import { bindingWorkspace, workspaceDirectory } from '../../plugin/dsh-ghost-hive/lib/workspace.js'
 import { execFileSync } from 'node:child_process'
 import { dispatchIssueExecution, syncExecution, readSessionEvents } from '../../plugin/dsh-ghost-hive/lib/execution.js'
 import { openExecutionStore } from '../../plugin/dsh-ghost-hive/lib/execution-store.js'
@@ -399,7 +400,7 @@ export function apply(ctx, config) {
   // and the instruction-bearing dispatcher that delegates to real dispatchIssueExecution.
   const spaceStore = openHiveStore(path.join(stateDir, 'spaces.json'))
   // T52a report surface: the same durable intake/execution records the board and
-  // inbox read, plus the same explicit supervision model selection for Qwen4.
+  // inbox read, plus the same explicit supervision model selection for reports.
   const reportIntakeStore = openIntakeStore(path.join(stateDir, 'intakes.json'))
   // The production plugin is loaded in this same Host. Report paths must read its
   // live store instances (the probe may bind a workspace at runtime), not a second
@@ -784,7 +785,7 @@ export function apply(ctx, config) {
   async function nativeReportTurn(body) {
     const registry = ctx.get('workspaceRegistry')
     const targetPath = typeof body.workspacePath === 'string' && body.workspacePath !== '' ? fs.realpathSync(body.workspacePath) : workspacePath
-    let workspace = registry.list().find(item => item.path === targetPath)
+    let workspace = registry.list().find(item => workspaceDirectory(registry, item) === targetPath)
     if (!workspace) workspace = await registry.create(targetPath, 'Hive report probe workspace')
     const spaces = liveSpaceStore()
     if (targetPath === workspacePath) {
@@ -796,7 +797,7 @@ export function apply(ctx, config) {
       if (!targetSpace.repo && !alreadyBound) {
         spaces.bindWorkspace({
           spaceId: targetSpace.id,
-          workspace,
+          workspace: bindingWorkspace(registry, workspace),
           repoFacts: {
             repoName: repo,
             gitRoot: workspacePath,
@@ -823,7 +824,7 @@ export function apply(ctx, config) {
       const events = await readSessionEvents(sessionController, sessionId, AbortSignal.timeout(20000))
       const results = events.filter(event => event.type === 'tool/result')
         .map(event => ({ seq: event.seq, text: textOfMessage(event.data?.message) }))
-        .filter(item => /工作报告|Qwen4|不属于空间|拒绝读取|空间不存在|请明确/.test(item.text))
+        .filter(item => /工作报告|模型总结|不属于空间|拒绝读取|空间不存在|请明确/.test(item.text))
       const ended = events.some(event => event.type === 'turn/end')
       if (results.length > 0 && ended) return { sessionId, workspaceId: workspace.id, workspacePath: targetPath, results, turnEnded: true }
       await new Promise(resolve => setTimeout(resolve, 500))
@@ -981,7 +982,7 @@ export function apply(ctx, config) {
   async function prepareManager(body) {
     const registry = ctx.get('workspaceRegistry')
     const targetPath = typeof body.workspacePath === 'string' && body.workspacePath !== '' ? fs.realpathSync(body.workspacePath) : workspacePath
-    let workspace = registry.list().find(item => item.path === targetPath)
+    let workspace = registry.list().find(item => workspaceDirectory(registry, item) === targetPath)
     if (!workspace) workspace = await registry.create(targetPath, 'Hive periodic probe workspace')
     const sessionController = ctx.get('sessionController')
     const created = await sessionController.create({ workspaceId: workspace.id })
@@ -995,7 +996,7 @@ export function apply(ctx, config) {
     if (!targetSpace.repo && !alreadyBound) {
       spaces.bindWorkspace({
         spaceId: targetSpace.id,
-        workspace,
+        workspace: bindingWorkspace(registry, workspace),
         repoFacts: {
           repoName: repo,
           gitRoot: targetPath,
@@ -1042,7 +1043,7 @@ export function apply(ctx, config) {
     const instruction = typeof body.instruction === 'string' && body.instruction.trim() !== '' ? body.instruction.trim() : '请处理。'
     const registry = ctx.get('workspaceRegistry')
     const targetPath = typeof body.workspacePath === 'string' && body.workspacePath !== '' ? fs.realpathSync(body.workspacePath) : workspacePath
-    let workspace = registry.list().find(item => item.path === targetPath)
+    let workspace = registry.list().find(item => workspaceDirectory(registry, item) === targetPath)
     if (!workspace) workspace = await registry.create(targetPath, 'Hive periodic probe workspace')
     const sessionController = ctx.get('sessionController')
     const created = await sessionController.create({ workspaceId: workspace.id })
@@ -1538,11 +1539,11 @@ export function apply(ctx, config) {
           const space = store.getSpace(item.spaceId)
           if (!space) throw new Error('space missing: ' + item.spaceId)
           const realPath = fs.realpathSync(item.workspacePath)
-          let workspace = registry.list().find(w => w.path === realPath)
+          let workspace = registry.list().find(w => workspaceDirectory(registry, w) === realPath)
           if (!workspace) workspace = await registry.create(realPath, 'Hive T60c ' + space.name)
           if (!store.getSpace(item.spaceId)?.repo || store.getSpace(item.spaceId).repo.workspaceId !== workspace.id) {
             store.bindWorkspace({
-              spaceId: space.id, workspace,
+              spaceId: space.id, workspace: bindingWorkspace(registry, workspace),
               repoFacts: {
                 repoName: item.repo, gitRoot: realPath,
                 remote: { name: 'origin', url: item.remoteUrl, host: 'github.com', owner: item.owner, repo: item.repo },
@@ -1567,12 +1568,20 @@ export function apply(ctx, config) {
           })
           const intakeRecord = t.record ?? t
           const execSessionId = await createAttached()
+          const baseCommit = execFileSync('git', ['-C', realPath, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim()
+          live.worktreeStore.register({
+            spaceId: space.id, repoKey: item.repoKey, number: item.number, path: realPath,
+            repoIdentity: path.join(realPath, '.git'), branch: 'main', baseRef: 'HEAD', baseCommit,
+            status: 'ready', creation: { completed: true },
+            initialization: { status: 'done', attempts: 1, hook: null, lastExitCode: 0, lastOutput: null },
+          })
           const a = executionStore.acquireSeat({ space: freshSpace, intake: intakeRecord, slot: { status: 'granted', slotId: 'slot-t60c-' + item.number + '-' + randomUUID().slice(0, 8), issueKey: item.repoKey + '#' + item.number, spaceId: item.spaceId } })
           const recId = a.record.id
           executionStore.update(recId, draft => {
             draft.sessionId = execSessionId
             draft.originalSessionId = execSessionId
-            draft.sessions = [{ sessionId: execSessionId, openedAt: new Date().toISOString(), reason: 'initial', replaces: null }]
+            draft.worktreePath = realPath
+            draft.sessions = [{ sessionId: execSessionId, workspaceId: workspace.id, openedAt: new Date().toISOString(), reason: 'initial', replaces: null }]
             draft.status = 'active'
           })
           out.push({ issueKey: item.repoKey + '#' + item.number, spaceId: item.spaceId, mainSessionId, execSessionId, executionId: recId, repoDir: realPath })
