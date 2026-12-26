@@ -53,6 +53,19 @@ function toolPair(seq, name) {
   ]
 }
 
+test('nested receipts require a successful dispatch for the matching inner call in this round', () => {
+  const data = { name: 'hive_exchange', rootCallId: 'root', parentCallId: 'root', subCallId: 'inner' }
+  const start = { type: 'tool/ptc-dispatch-start', seq: 6, data }
+  const end = { type: 'tool/ptc-dispatch', seq: 7, data: { ...data, isError: false } }
+  const receipt = events => toolReceiptsInRound(events, makeRecord().deliveries[0])
+  for (const change of [{ isError: true }, { isError: undefined }, { rootCallId: 'wrong' }, { subCallId: 'wrong' }, { name: 'read' }]) {
+    assert.equal(receipt([start, { ...end, data: { ...end.data, ...change } }]).count, 0)
+  }
+  assert.equal(receipt([start]).count, 0)
+  assert.equal(receipt([end]).count, 0)
+  assert.deepEqual(receipt([start, end, end]), { count: 1, seqs: [7], names: ['hive_exchange'] })
+})
+
 test('unpaired, failed, mismatched and stale results cannot suppress recall', () => {
   const [call, result] = toolPair(6, 'hive_exchange')
   for (const events of [

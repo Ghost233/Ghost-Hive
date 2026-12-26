@@ -84,6 +84,7 @@ export function toolReceiptsInRound(events = [], delivery = null) {
   const seqs = []
   const names = []
   const calls = new Map()
+  const nested = new Map()
   for (const event of list) {
     if (!Number.isSafeInteger(event?.seq)) continue
     if (fromSeq !== null && event.seq <= fromSeq) continue
@@ -91,6 +92,20 @@ export function toolReceiptsInRound(events = [], delivery = null) {
     const data = event.data ?? {}
     if (data.turn != null && delivery?.turn != null && data.turn !== delivery.turn) continue
     if (event.sessionId && delivery?.sessionId && event.sessionId !== delivery.sessionId) continue
+    if (event.type === 'tool/ptc-dispatch-start') {
+      if (nonEmpty(data.subCallId) && nonEmpty(data.rootCallId)) nested.set(data.subCallId, event)
+      continue
+    }
+    if (event.type === 'tool/ptc-dispatch') {
+      const start = nested.get(data.subCallId)
+      if (!start || start.seq >= event.seq) continue
+      nested.delete(data.subCallId)
+      if (data.isError !== false || data.error || !isHandoffReceiptTool(data.name)) continue
+      if (start.data.rootCallId !== data.rootCallId || start.data.name !== data.name || start.data.parentCallId !== data.parentCallId) continue
+      seqs.push(event.seq)
+      names.push(data.name)
+      continue
+    }
     if (event.type === 'tool/call') {
       const id = data.callId ?? data.toolCallId
       if (nonEmpty(id)) calls.set(id, event)
