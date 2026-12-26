@@ -75,7 +75,13 @@ async function ownerTestSnapshot(target, tasks, worktreeStore, readEvents, scann
       }
       range = markedCommandRange({ intake: task.intake, events: sessions.get(record.sessionId) }, run)
     }
-    if (range) entry.markedCommandRange = range
+    if (range) {
+      entry.markedCommandRange = range
+      const body = task.intake.bodyExcerpt.trim()
+      const text = target.requirement.text
+      const offset = text.indexOf(body)
+      if (offset >= 0 && offset === text.lastIndexOf(body)) entry.bodyRange = [offset, offset + body.length]
+    }
     const checked = await inspectWorktree({ worktreePath: worktree.path, branch: test.branch, candidate: test.head,
       exec: (cwd, args) => execGit('git', ['--no-optional-locks', '-c', 'core.fsmonitor=false', '-c', 'status.showUntrackedFiles=all', ...args],
         { cwd, timeout: 5000 }) })

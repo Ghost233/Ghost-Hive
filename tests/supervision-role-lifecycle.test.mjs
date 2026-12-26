@@ -294,6 +294,23 @@ test('owner scan binds the native test to the cited requirement and checks the r
   assert.equal(proof.cleanAtScan, true)
   assert.deepEqual(proof.markedCommandRange, [10, 21])
   assert.doesNotMatch(JSON.stringify(proof), /node --test|private/)
+  const owner = f.calls.observe.find(x => x.role === 'repo-owner')
+  const promptBody = (target = owner) => {
+    const prefix = '需求内容（JSON）：'
+    const line = buildSupervisionPrompt({ target }).split('\n').find(s => s.startsWith(prefix))
+    return JSON.parse(line.slice(prefix.length))
+  }
+  const marked = promptBody()
+  assert.deepEqual(marked.parts.filter(p => p.issueKey), [{ issueKey: REPO + '#22', callSeq: 51, text: 'node --test' }])
+  assert.equal(marked.parts.map(p => p.text).join(''), owner.requirement.text)
+  assert.equal(f.intake.bodyExcerpt, 'Required: node --test。')
+  const adjacent = structuredClone(owner)
+  adjacent.requirement.text += '\nOther issue: private'
+  adjacent.evidenceContext.tests[0].markedCommandRange = [10, 31]
+  assert.equal(promptBody(adjacent).text, adjacent.requirement.text)
+  const duplicate = structuredClone(owner)
+  duplicate.requirement.complete = false
+  assert.equal(promptBody(duplicate).text, owner.requirement.text)
   const checkOwner = async () => {
     f.calls.observe.length = 0
     f.temp.value += 5000
@@ -331,6 +348,9 @@ test('owner scan binds the native test to the cited requirement and checks the r
   const unknown = await scan()
   assert.equal(unknown.markedCommandRange, undefined)
   assert.doesNotMatch(JSON.stringify(unknown), /private/)
+  const unmarked = promptBody(f.calls.observe.find(x => x.role === 'repo-owner'))
+  assert.equal(unmarked.text, owner.requirement.text)
+  assert.doesNotMatch(JSON.stringify(unmarked), /private/)
   git('add', 'new-file')
   git('-c', 'user.name=Fixture', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'later')
   assert.equal(git('status', '--porcelain'), '')
