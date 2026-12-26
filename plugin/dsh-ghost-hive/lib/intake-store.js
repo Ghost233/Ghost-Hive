@@ -402,6 +402,11 @@ export function openIntakeStore(filePath) {
   function mergePlan(previous, incoming) {
     if (!previous || previous.version !== 1 || !Array.isArray(previous.items)) return structuredClone(incoming)
     const merged = structuredClone(incoming)
+    // Owner-split grants and real Hive split receipts are local plan state and must survive
+    // repeated takeovers / expansion continuation that rebuild the GitHub-derived items.
+    for (const field of ['ownerSplitAuthorization', 'ownerSplitAuthorizations', 'ownerSplits']) {
+      if (merged[field] === undefined && previous[field] !== undefined) merged[field] = structuredClone(previous[field])
+    }
     const indexByKey = new Map(merged.items.map((item, index) => [item.key, index]))
     for (const oldItem of previous.items) {
       if (!oldItem?.key) continue
@@ -541,6 +546,41 @@ export function openIntakeStore(filePath) {
     return adjustment
   }
 
+  /** Persist direct-user owner-split grants per (repoKey, grantedForKey), keeping legacy fields readable. */
+  function storeOwnerSplitGrant(record, grant) {
+    if (!record || !grant || typeof grant !== 'object') return false
+    let changed = false
+    const sameSlot = value => Boolean(value && value.repoKey === grant.repoKey && value.grantedForKey === grant.grantedForKey)
+    for (const target of [record.plan, record].filter(Boolean)) {
+      if (target.plan && target.plan !== record.plan) continue
+      const list = Array.isArray(target.ownerSplitAuthorizations) ? structuredClone(target.ownerSplitAuthorizations) : []
+      const legacy = target.ownerSplitAuthorization ?? null
+      if (legacy && !list.some(grantEntry => grantEntry?.id === legacy.id || sameSlot(grantEntry))) list.push(structuredClone(legacy))
+      const index = list.findIndex(sameSlot)
+      if (index >= 0) {
+        if (list[index]?.id !== grant.id || JSON.stringify(list[index]) !== JSON.stringify(grant)) {
+          list[index] = structuredClone(grant)
+          changed = true
+        }
+      } else {
+        list.push(structuredClone(grant))
+        changed = true
+      }
+      if (JSON.stringify(target.ownerSplitAuthorizations) !== JSON.stringify(list)) {
+        target.ownerSplitAuthorizations = list
+        changed = true
+      }
+      if (!target.ownerSplitAuthorization) {
+        target.ownerSplitAuthorization = structuredClone(grant)
+        changed = true
+      } else if (sameSlot(target.ownerSplitAuthorization) && target.ownerSplitAuthorization.id !== grant.id) {
+        target.ownerSplitAuthorization = structuredClone(grant)
+        changed = true
+      }
+    }
+    return changed
+  }
+
   // Bind a start request to the exact native user/message and its turn/start
   // sequence observed by intake.js while the real user turn was open. The
   // authorization layer never has to rediscover authority from unrelated history.
@@ -553,7 +593,7 @@ export function openIntakeStore(filePath) {
   }
 
   /** Upsert one intake into a cloned document. Commit-time main-session invariant applies to every record. */
-  function upsert(next, { space, ref, issue, sessionId, model = null, startRequested = false, startSource = null, parentKey = null, directParentKey = null, role = 'root', plan = null, queue = null, claimMainSession = true, standalone = null }) {
+  function upsert(next, { space, ref, issue, sessionId, model = null, startRequested = false, startSource = null, startSessionId = sessionId, parentKey = null, directParentKey = null, role = 'root', plan = null, queue = null, claimMainSession = true, standalone = null, ownerSplitAuthorization = null }) {
     const recordedMain = next.intakes.find(record => record.spaceId === space.id && record.mainSessionId)?.mainSessionId
     if (claimMainSession && recordedMain && recordedMain !== sessionId) {
       throw new IntakeStoreError('MAIN_SESSION_MISMATCH', `空间「${space.name}」的总管主会话已记录为 ${recordedMain}，请在该主会话中操作，避免从另一普通会话改认主会话。`)
@@ -572,11 +612,11 @@ export function openIntakeStore(filePath) {
       const source = normalizeStartSource(startSource)
       const previousSource = existing.startIntent?.source ?? null
       const sameBoundTurn = existing.startIntent?.requested === true && source !== null && previousSource !== null
-        && existing.startIntent.sessionId === sessionId
+        && existing.startIntent.sessionId === startSessionId
         && previousSource.userSeq === source.userSeq && previousSource.turnSeq === source.turnSeq && previousSource.turn === source.turn
       if (startRequested && (!existing.startIntent.requested || (source !== null && !sameBoundTurn))) {
-        existing.startIntent = { requested: true, requestedAt: now, sessionId, model, ...(source ? { source } : {}) }
-        appendActivity(existing, { type: 'start-requested', at: now, sessionId, model })
+        existing.startIntent = { requested: true, requestedAt: now, sessionId: startSessionId, model, ...(source ? { source } : {}) }
+        appendActivity(existing, { type: 'start-requested', at: now, sessionId: startSessionId, model })
         existing.updatedAt = now
         startRecorded = true
       }
@@ -602,6 +642,7 @@ export function openIntakeStore(filePath) {
         existing.standalone.ownerSessionId = standalone.ownerSessionId
         delete existing.standalone.ownerHandoff
       }
+      if (ownerSplitAuthorization) storeOwnerSplitGrant(existing, ownerSplitAuthorization)
       if (queue) existing.queue = queueSnapshot(queue, existing.queue ?? null, now)
       return { record: structuredClone(existing), created: false, startRecorded }
     }
@@ -635,15 +676,16 @@ export function openIntakeStore(filePath) {
       ...(snapshot ? { queue: snapshot } : {}),
       takeover: { state: 'taken-over', takenOverAt: now, sessionId, model },
       startIntent: startRequested
-        ? { requested: true, requestedAt: now, sessionId, model, ...(boundSource ? { source: boundSource } : {}) }
+        ? { requested: true, requestedAt: now, sessionId: startSessionId, model, ...(boundSource ? { source: boundSource } : {}) }
         : { requested: false, requestedAt: null, sessionId: null, model: null },
       activity: [
         { type: 'takeover', at: now, sessionId, model, id: newActivityId() },
-        ...(startRequested ? [{ type: 'start-requested', at: now, sessionId, model, id: newActivityId() }] : []),
+        ...(startRequested ? [{ type: 'start-requested', at: now, sessionId: startSessionId, model, id: newActivityId() }] : []),
       ],
       createdAt: now,
       updatedAt: now,
     }
+    if (ownerSplitAuthorization) storeOwnerSplitGrant(record, ownerSplitAuthorization)
     next.intakes.push(record)
     return { record: structuredClone(record), created: true, startRecorded: Boolean(startRequested) }
   }
@@ -709,11 +751,11 @@ export function openIntakeStore(filePath) {
       }
       return undefined
     },
-    takeOver({ space, ref, issue, sessionId, model = null, startRequested = false, startSource = null, queue = null, claimMainSession = true, standalone = null }) {
+    takeOver({ space, ref, issue, sessionId, model = null, startRequested = false, startSource = null, queue = null, claimMainSession = true, standalone = null, ownerSplitAuthorization = null }) {
       // Synchronous commit-time invariant: once a space's main session is recorded, no other
       // session can overwrite it even when two readIssue calls raced before reaching the store.
       const next = structuredClone(document)
-      const result = upsert(next, { space, ref, issue, sessionId, model, startRequested, startSource, queue, claimMainSession, standalone })
+      const result = upsert(next, { space, ref, issue, sessionId, model, startRequested, startSource, queue, claimMainSession, standalone, ownerSplitAuthorization })
       commit(next)
       return result
     },
@@ -769,6 +811,11 @@ export function openIntakeStore(filePath) {
       const rootSummary = rootItem?.summary === true || rootItem?.role === 'summary'
       const root = upsert(next, { space, ref: rootRef, issue: rootIssue, sessionId, model, startRequested: startRequested && !rootSummary, startSource, role: 'root', plan, queue: rootItem?.queue ?? null, claimMainSession })
       const storedRoot = next.intakes.find(item => item.id === root.record.id)
+      const auth = findPlanItem(storedRoot, rootRef.key)?.authorization
+      if (auth && startRequested && normalizeStartSource(startSource)) {
+        auth.startSource = normalizeStartSource(startSource)
+        auth.sessionId = sessionId
+      }
       const records = [root]
       const ownershipConflicts = []
       for (const entry of included) {
@@ -979,6 +1026,130 @@ export function openIntakeStore(filePath) {
       target.updatedAt = now
       commit(next)
       return { record: structuredClone(target), previous, manualPriority: priority }
+    },
+    /**
+     * Atomically apply an already-authorized repo-owner split: persist the trusted
+     * grant (first time only), append formal children under one included parent,
+     * promote a split leaf parent to a summary, and create records that inherit the
+     * original in-scope start permission. Existing independent ownership is never overwritten.
+     */
+    applyOwnerSplit({ space, rootRef, parentKey, grant = null, entries = [], sessionId, model = null, now = null }) {
+      const next = structuredClone(document)
+      const root = findIn(next, rootRef)
+      if (!root) throw new IntakeStoreError('ITERATION_NOT_FOUND', `工单 ${rootRef.owner}/${rootRef.repo}#${rootRef.number} 尚未被 Hive 接管。`)
+      if (root.spaceId !== space.id) throw new IntakeStoreError('SPACE_OWNERSHIP_CONFLICT', `工单 ${rootRef.key} 属于空间「${root.spaceName}」，不能从空间「${space.name}」拆分。`)
+      const at = now ?? new Date().toISOString()
+      let changed = false
+      if (!root.plan) {
+        if (parentKey !== rootRef.key) throw new IntakeStoreError('ITERATION_PLAN_MISSING', `工单 ${rootRef.key} 没有执行计划，无法按授权拆分。`)
+        // An independent leaf business ticket has no plan yet. Upgrading it to a summary plan
+        // keeps every original takeover field, startIntent and activity entry intact.
+        const takenAt = root.takeover?.takenOverAt ?? at
+        const rootItem = {
+          key: rootRef.key, repoKey: rootRef.repoKey, owner: rootRef.owner, repo: rootRef.repo, number: rootRef.number,
+          relation: 'root', title: root.title, state: root.issueState ?? null, url: root.url,
+          role: 'root', summary: false, parentKey: null, included: true,
+          readiness: null, missing: [...(root.queue?.blockers ?? [])], reason: null,
+          dependencies: [], dependenciesMissing: [], dependencyDetails: [], dependencyBlockers: [],
+          artifactRequirements: [], dependencyConditions: [], baseBlockers: [...(root.queue?.blockers ?? [])],
+          authorization: { source: 'direct-takeover-user-turn', baselineAt: takenAt, createdAt: null, startRequested: root.startIntent?.requested === true },
+          iterationKey: rootRef.key, requirementRevision: 1, requirementDigest: null,
+          executableScope: 'takeover-blocked',
+          queue: root.queue ? structuredClone(root.queue) : { ready: false, readyAt: null, blockers: [], manualPriority: 0, unlockCount: 0, resume: false },
+        }
+        root.plan = {
+          version: 1, generatedAt: at, scope: { mode: 'all', selected: [], excluded: [] },
+          items: [rootItem], ignored: [], ignoredTotal: 0, truncated: false,
+        }
+        changed = true
+      }
+      const parent = findPlanItem(root, parentKey)
+      if (!parent || !parent.included || parent.cancelled === true) throw new IntakeStoreError('OWNER_SPLIT_PARENT_NOT_IN_SCOPE', `父级工单 ${parentKey} 不在当前迭代的执行范围内，不能拆分。`)
+      if (grant && storeOwnerSplitGrant(root, grant)) changed = true
+      const rootAuth = findPlanItem(root, rootRef.key)?.authorization
+      const origin = rootAuth?.startSource ? { sessionId: rootAuth.sessionId, source: rootAuth.startSource } : root.startIntent
+      const added = []
+      const unchanged = []
+      for (const entry of entries) {
+        const item = findPlanItem(root, entry.ref.key)
+        if (item?.included && item.cancelled !== true) {
+          unchanged.push({ key: entry.ref.key, title: item.title ?? entry.issue?.title ?? null, alreadyInScope: true })
+          continue
+        }
+        const existingRecord = findIn(next, entry.ref)
+        if (existingRecord) {
+          if (existingRecord.spaceId !== space.id) throw new IntakeStoreError('SPACE_OWNERSHIP_CONFLICT', `工单 ${entry.ref.key} 已由空间「${existingRecord.spaceName}」接管。`)
+          if (existingRecord.plan || existingRecord.role === 'root' || (existingRecord.parentKey && existingRecord.parentKey !== rootRef.key)) {
+            throw new IntakeStoreError('TICKET_OWNERSHIP_CONFLICT', `工单 ${entry.ref.key} 已有独立归属，不能并入 ${rootRef.key} 的拆分范围。`)
+          }
+          if (!item || !item.included) throw new IntakeStoreError('TICKET_OWNERSHIP_CONFLICT', `工单 ${entry.ref.key} 已存在接管记录但不在本次拆分计划中，需核实归属。`)
+        }
+        root.plan.items.push(structuredClone({
+          ...entry.item,
+          iterationKey: rootRef.key,
+          parentKey,
+          relation: 'owner-split',
+          ownerSplit: true,
+          inheritedStart: entry.inheritedStart === true,
+          requirementRevision: Number.isSafeInteger(entry.item.requirementRevision) ? entry.item.requirementRevision : 1,
+          requirementDigest: entry.item.requirementDigest ?? null,
+        }))
+        const child = upsert(next, {
+          space, ref: entry.ref, issue: entry.issue, sessionId, model,
+          startRequested: entry.inheritedStart === true && entry.item.summary !== true,
+          startSource: origin?.source, startSessionId: origin?.sessionId ?? null,
+          parentKey: rootRef.key, directParentKey: parentKey,
+          role: entry.item.summary === true ? 'summary' : 'child',
+          queue: entry.item.queue ?? null, claimMainSession: false,
+        })
+        const storedChild = next.intakes.find(record => record.id === child.record.id)
+        const appliedGrantId = entry.item.authorization?.grantedBy?.grantId ?? grant?.id ?? root.plan.ownerSplitAuthorization?.id ?? null
+        if (storedChild && !existingRecord) {
+          storedChild.activity.push({ type: 'owner-split-added', at, sessionId, parentKey, rootKey: rootRef.key, grantId: appliedGrantId })
+        }
+        root.plan.ownerSplits = [...(root.plan.ownerSplits ?? []), {
+          key: entry.ref.key, parentKey, relation: 'owner-split',
+          title: entry.item.title ?? null,
+          authorization: structuredClone(entry.item.authorization ?? null),
+          grantId: appliedGrantId,
+          inheritedStart: entry.inheritedStart === true,
+          createdAt: entry.issue?.createdAt ?? null,
+          relationAddedAt: entry.item.relationAddedAt ?? at,
+          addedBy: entry.item.addedBy ?? null,
+          created: entry.created === true,
+          at, sessionId,
+        }]
+        added.push({ key: entry.ref.key, title: entry.item.title ?? null, inheritedStart: entry.inheritedStart === true, created: entry.created === true, summary: entry.item.summary === true })
+        changed = true
+      }
+      if ((!parent.summary || parent.role === 'child')) {
+        parent.summary = true
+        if (parent.role === 'child') parent.role = 'summary'
+        parent.executableScope = 'summary'
+        parent.queue = { ...(parent.queue ?? {}), ready: false, readyAt: null }
+        const parentRecord = parent.repoKey && Number.isSafeInteger(parent.number) ? findIn(next, { repoKey: parent.repoKey, number: parent.number }) : null
+        if (parentRecord) {
+          if (parentRecord.id !== root.id) {
+            parentRecord.role = 'summary'
+            if (parentRecord.queue) { parentRecord.queue.ready = false; parentRecord.queue.readyAt = null }
+            parentRecord.updatedAt = at
+            parentRecord.activity.push({ type: 'owner-split-promoted-parent', at, sessionId, rootKey: rootRef.key })
+          } else {
+            // The formerly independent leaf is now its own summary root; keep its startIntent
+            // and takeover ledger, only stop the execution queue.
+            parentRecord.queue = { ...(parentRecord.queue ?? {}), ready: false, readyAt: null }
+            parentRecord.updatedAt = at
+          }
+        }
+        changed = true
+      }
+      if (changed) {
+        root.plan.generatedAt = at
+        root.activity.push({ type: 'owner-split', at, sessionId, parentKey, added: added.map(entry => entry.key), unchanged: unchanged.map(entry => entry.key), grantId: grant?.id ?? root.plan.ownerSplitAuthorization?.id ?? null })
+        root.updatedAt = at
+      }
+      if (changed) commit(next)
+      return { root: structuredClone(root), added, unchanged }
     },
     /**
      * Apply explicit append/modify/cancel changes to one iteration in a single atomic commit.

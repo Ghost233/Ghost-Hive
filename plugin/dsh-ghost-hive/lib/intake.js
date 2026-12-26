@@ -4,7 +4,8 @@ import { workspaceDirectory } from './workspace.js'
 import path from 'node:path'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
-import { parseIssueReference, analyzeUserInstruction, analyzeScopeAdjustment, readCurrentTurnUserText, readCurrentTurnUserEvidence, readGitHubIssue, readGitHubSubIssuesPage, readIssueCloseEvents, IssueIntakeError } from './github-issue.js'
+import { parseIssueReference, analyzeUserInstruction, analyzeScopeAdjustment, readCurrentTurnUserText, readCurrentTurnUserEvidence, readGitHubIssue, readGitHubSubIssuesPage, readIssueCloseEvents, createGitHubSubIssue, IssueIntakeError } from './github-issue.js'
+import { parseOwnerSplitGrant, validateOwnerSplitGrant, ownerSplitRequirementDigest, evaluateOwnerSplitPreconditions, evaluateOwnerSplitChild, classifyOwnerSplitRelation, collectRepoProhibitions, buildOwnerSplitTrace, collectOwnerSplitGrants, ownerSplitReceiptsOf } from './owner/split.js'
 import { allSpaceRepos, repositoryKey } from './multi-repo.js'
 import { evaluateArtifactSet, dependencyBlockersOf } from './artifact-dependency.js'
 import { inventoryFingerprint } from './artifact/dependency-verification.js'
@@ -25,6 +26,34 @@ const DEFAULT_EXPANSION_PAGE = 20
 
 function canonicalOrResolved(dir) {
   try { return fs.realpathSync(dir) } catch { return path.resolve(dir) }
+}
+
+function mergeOwnerSplitGrants(...lists) {
+  const bySlot = new Map()
+  for (const list of lists) {
+    for (const grant of Array.isArray(list) ? list : []) {
+      if (!grant || typeof grant !== 'object') continue
+      const slot = `${grant.repoKey ?? ''}|${grant.grantedForKey ?? ''}`
+      bySlot.set(slot, structuredClone(grant))
+    }
+  }
+  return [...bySlot.values()]
+}
+
+function mergeOwnerSplitReceipts(...lists) {
+  const out = []
+  const seen = new Set()
+  for (const list of lists) {
+    for (const entry of Array.isArray(list) ? list : []) {
+      if (!entry || typeof entry !== 'object') continue
+      const grantId = entry.authorization?.grantedBy?.grantId ?? entry.grantId ?? ''
+      const signature = `${entry.parentKey ?? ''}|${entry.key ?? ''}|${grantId}`
+      if (seen.has(signature)) continue
+      seen.add(signature)
+      out.push(structuredClone(entry))
+    }
+  }
+  return out
 }
 
 export function assertMainSessionHeader(agent) {
@@ -568,8 +597,10 @@ function relationTimestamps(candidate, state, parentKey) {
     ?? candidate.relationship?.addedAt ?? event?.addedAt ?? null
   const removed = candidate.relationRemovedAt ?? candidate.removedAt ?? candidate.relation?.removedAt
     ?? candidate.relationship?.removedAt ?? event?.removedAt ?? null
+  const addedByRaw = candidate.relationAddedBy ?? candidate.addedBy ?? candidate.relation?.addedBy ?? candidate.relationship?.addedBy ?? event?.addedBy ?? null
   return { addedAt: Number.isFinite(Date.parse(added)) ? added : null,
-    removedAt: Number.isFinite(Date.parse(removed)) ? removed : null }
+    removedAt: Number.isFinite(Date.parse(removed)) ? removed : null,
+    addedBy: typeof addedByRaw === 'string' && addedByRaw.trim() ? addedByRaw.trim() : null }
 }
 
 function collectRelationEvents(state, parentKey, issue) {
@@ -590,13 +621,15 @@ function collectRelationEvents(state, parentKey, issue) {
     if (!key && eventRef?.repoKey && eventRef?.number) key = eventRef.repoKey + '#' + eventRef.number
     const at = raw.createdAt ?? raw.at ?? raw.occurredAt ?? raw.timestamp ?? null
     if (!key || !Number.isFinite(Date.parse(at))) continue
+    const actorRaw = raw.actorLogin ?? raw.actor?.login ?? raw.addedBy ?? (typeof raw.actor === 'string' ? raw.actor : null)
+    const actor = typeof actorRaw === 'string' && actorRaw.trim() ? actorRaw.trim() : null
     const type = String(raw.type ?? raw.__typename ?? raw.event ?? '').toLowerCase()
     if (/removed/.test(type)) {
       const previous = Date.parse(events[key]?.removedAt ?? '')
       if (!Number.isFinite(previous) || Date.parse(at) > previous) events[key] = { ...(events[key] ?? {}), removedAt: at }
     } else if (/added/.test(type)) {
       const previous = Date.parse(events[key]?.addedAt ?? '')
-      if (!Number.isFinite(previous) || Date.parse(at) > previous) events[key] = { ...(events[key] ?? {}), addedAt: at }
+      if (!Number.isFinite(previous) || Date.parse(at) > previous) events[key] = { ...(events[key] ?? {}), addedAt: at, ...(actor ? { addedBy: actor } : {}) }
     }
   }
 }
@@ -654,7 +687,7 @@ function enqueueExpansionParent(state, ref, issue, parentKey, relation, { root =
  */
 async function advanceExpansionBatch(state, {
   space, rootRef, rootIssue, batchSize, pageSize, retries = 0, readIssue,
-  readSubIssuesPage, env, ghPath, exec, cache, nowIso, intakeStore, deliveryReuse,
+  readSubIssuesPage, env, ghPath, exec, cache, nowIso, intakeStore, deliveryReuse, ownedTickets,
 }) {
   let attempts = 0
   let paused = false
@@ -785,14 +818,77 @@ async function advanceExpansionBatch(state, {
         createdAt: childIssue.createdAt ?? null, baselineVersion: entry.discovery.baselineVersion }
     }
     if (relation.addedAt && Number.isFinite(authBaseline) && Date.parse(relation.addedAt) > authBaseline) {
-      state.external.push({
-        key: entry.key, ref: candidate, parentKey: entry.parentKey, relation: entry.relation,
-        title: childIssue.title ?? candidate.title ?? null, state: childIssue.state ?? candidate.state ?? null,
-        createdAt: childIssue.createdAt ?? null, relationAddedAt: relation.addedAt,
-        authorizationSource: 'trusted-relation-added-after-baseline',
-        authorized: false, reason: '关系建立时间晚于交办基线，属于外部追加，不继承本次授权，未纳入执行范围',
+      const grants = Array.isArray(state.ownerSplitAuthorizations) ? state.ownerSplitAuthorizations : (state.ownerSplitAuthorization ? [state.ownerSplitAuthorization] : [])
+      const grant = grants.find(entryGrant => entryGrant?.repoKey === candidate.repoKey
+        && (entryGrant.grantedForKey === entry.parentKey || entryGrant.grantedForKey === rootRef.key))
+        ?? state.ownerSplitAuthorization ?? null
+      const splitRepo = grant?.repoKey ? repoForKey(space, grant.repoKey) : repo
+      const parentIssue = entry.parentKey === rootRef.key ? rootIssue : (state.nodes[entry.parentKey]?.issue ?? null)
+      const parentItem = entry.parentKey === rootRef.key ? null : (state.nodes[entry.parentKey]?.item ?? null)
+      const verdict = classifyOwnerSplitRelation({
+        parentIssue, parentKey: entry.parentKey, childIssue, childCandidate: candidate, relation,
+        ownerSplitReceipts: state.ownerSplitReceipts ?? [],
+        grant, baselineAt: state.authorizationBaselineAt, repoKey: candidate.repoKey,
+        rootKey: rootRef.key, ownerId: splitRepo?.owner?.id ?? null, ownerSessionId: splitRepo?.owner?.sessionId ?? null,
+        githubLogin: splitRepo?.account?.login ?? null,
+        repoProhibitions: splitRepo ? collectRepoProhibitions(space, splitRepo) : [], parentItem,
       })
-      continue
+      if (verdict.classification === 'owner-authorized-split') {
+        const existingOwned = ownedTickets?.get(entry.key)
+        const ownerRoot = existingOwned ? (existingOwned.parentKey ?? existingOwned.repoKey + '#' + existingOwned.number) : null
+        if (existingOwned && (existingOwned.spaceId !== space.id || ownerRoot !== rootRef.key || existingOwned.scope?.state === 'cancelled' || existingOwned.cancelled === true)) {
+          state.rejectedSplits.push({
+            key: entry.key, repoKey: candidate.repoKey, owner: candidate.owner, repo: candidate.repo, number: candidate.number,
+            parentKey: entry.parentKey, relation: entry.relation, title: childIssue.title ?? candidate.title ?? null,
+            state: childIssue.state ?? candidate.state ?? null, createdAt: childIssue.createdAt ?? null,
+            relationAddedAt: relation.addedAt, addedBy: relation.addedBy ?? null,
+            classification: 'owner-split-denied', code: 'TICKET_OWNERSHIP_CONFLICT',
+            reason: '工单已有独立归属、属于其他迭代或已被取消，保留既有归属，不并入本次负责人拆分范围',
+            authorized: false, included: false, inheritedStart: false,
+          })
+          continue
+        }
+        const inheritedStart = state.startRequested === true
+        authorization = {
+          source: 'owner-authorized-split', authorized: true, inheritedStart,
+          baselineAt: state.authorizationBaselineAt, createdAt: childIssue.createdAt ?? null,
+          relationAddedAt: relation.addedAt, addedBy: relation.addedBy ?? null,
+          grantedBy: verdict.grantedBy, scope: verdict.scope,
+          parentRequirementDigest: verdict.parentRequirementDigest,
+          ...(verdict.ownerSplitReceipt ? { ownerSplitReceipt: verdict.ownerSplitReceipt } : {}),
+          ownerSplit: true,
+        }
+      } else if (verdict.classification === 'unknown-attribution') {
+        state.uncertain.push({ ...entry, gap: gapForPending(entry.key, 'pending', verdict.reason, {
+          parentKey: entry.parentKey, relation: entry.relation, repoKey: candidate.repoKey,
+          owner: candidate.owner, repo: candidate.repo, number: candidate.number,
+          title: childIssue.title ?? candidate.title ?? null, state: childIssue.state ?? candidate.state ?? null,
+          authorizationSource: 'owner-split-attribution-unknown', authorized: null,
+          observedRelationAddedAt: relation.addedAt, observedRelationRemovedAt: relation.removedAt,
+          observedAddedBy: relation.addedBy ?? null, code: verdict.code, missing: [verdict.reason],
+        }) })
+        continue
+      } else if (verdict.classification === 'split-denied') {
+        ;(state.rejectedSplits ??= []).push({
+          key: entry.key, repoKey: candidate.repoKey, owner: candidate.owner, repo: candidate.repo, number: candidate.number,
+          ref: candidate, parentKey: entry.parentKey, relation: entry.relation,
+          title: childIssue.title ?? candidate.title ?? null, state: childIssue.state ?? candidate.state ?? null,
+          createdAt: childIssue.createdAt ?? null, relationAddedAt: relation.addedAt, addedBy: relation.addedBy ?? null,
+          classification: 'owner-split-denied', code: verdict.code, reason: verdict.reason, matched: verdict.matched ?? null,
+          authorized: false, included: false, inheritedStart: false,
+        })
+        continue
+      } else {
+        state.external.push({
+          key: entry.key, ref: candidate, parentKey: entry.parentKey, relation: entry.relation,
+          title: childIssue.title ?? candidate.title ?? null, state: childIssue.state ?? candidate.state ?? null,
+          createdAt: childIssue.createdAt ?? null, relationAddedAt: relation.addedAt,
+          ...(relation.addedBy ? { addedBy: relation.addedBy } : {}),
+          authorizationSource: verdict.authorizationSource ?? 'trusted-relation-added-after-baseline',
+          authorized: false, reason: verdict.reason ?? '关系建立时间晚于交办基线，属于外部追加，不继承本次授权，未纳入执行范围',
+        })
+        continue
+      }
     }
     if (!authorization) {
       state.uncertain.push({ ...entry, gap: gapForPending(entry.key, 'pending',
@@ -823,11 +919,28 @@ async function advanceExpansionBatch(state, {
     })
     const summary = hasSubordinateReferences(childIssue)
     Object.assign(item, {
-      ...normalized, parentKey: entry.parentKey, relation: entry.relation, role: summary ? 'summary' : 'child',
+      ...normalized, parentKey: entry.parentKey, relation: authorization?.source === 'owner-authorized-split' ? 'owner-split' : entry.relation, role: summary ? 'summary' : 'child',
       summary, included: true, authorization,
+      ...(authorization?.source === 'owner-authorized-split' ? {
+        ownerSplit: true, inheritedStart: authorization.inheritedStart === true,
+        relationAddedAt: authorization.relationAddedAt, addedBy: authorization.addedBy ?? null,
+      } : {}),
       ...(item.ownerIdentity ? {} : { ownerIdentity: ownerIdentity(repo) }),
     })
     state.nodes[entry.key] = { candidate, issue: childIssue, parentKey: entry.parentKey, relation: entry.relation, item }
+    if (authorization?.source === 'owner-authorized-split') {
+      // A legal owner split turns an existing leaf task into a summary parent; it must not also execute.
+      const parentItem = entry.parentKey === rootRef.key ? null : state.nodes[entry.parentKey]?.item
+      if (entry.parentKey === rootRef.key) {
+        state.ownerPromotedParents = [...new Set([...(state.ownerPromotedParents ?? []), entry.parentKey])]
+      } else if (parentItem && parentItem.summary !== true) {
+        parentItem.summary = true
+        if (parentItem.role === 'child') parentItem.role = 'summary'
+        parentItem.executableScope = 'summary'
+        parentItem.queue = { ...(parentItem.queue ?? {}), ready: false, readyAt: null }
+        state.ownerPromotedParents = [...new Set([...(state.ownerPromotedParents ?? []), entry.parentKey])]
+      }
+    }
     noteIgnoredReferences(state, childIssue, entry.key, new Set())
     if (summary) enqueueExpansionParent(state, candidate, childIssue, entry.parentKey, entry.relation, {
       pageReaderAvailable: Boolean(readSubIssuesPage),
@@ -898,6 +1011,8 @@ function expansionSnapshot(state, { rootRef, rootIssue, rootRepo, space }) {
   return {
     items, ignored, issuesByKey, incomplete,
     external: state.external.map(item => ({ ...item })),
+    rejectedSplits: (state.rejectedSplits ?? []).map(item => ({ ...item })),
+    promotedParents: [...(state.ownerPromotedParents ?? [])],
   }
 }
 
@@ -1065,7 +1180,7 @@ function buildPlan({ rootRef, rootIssue, rootRepo, expansion, scope, rootDepende
   const rootBaseReadiness = evaluateStartConditions(rootRepo, rootIssue)
   const rootBaseBlockers = [...rootBaseReadiness.blockers]
   const rootReadiness = applyDependencyReadiness(rootBaseReadiness, rootDependency)
-  const rootSummary = hasSubordinateReferences(rootIssue)
+  const rootSummary = hasSubordinateReferences(rootIssue) || (expansion.promotedParents ?? []).includes(rootRef.key)
   const items = [{
     key: rootRef.key, repoKey: rootRef.repoKey, owner: rootRef.owner, repo: rootRef.repo, number: rootRef.number,
     relation: 'root', title: rootIssue.title, state: rootIssue.state, url: rootIssue.url,
@@ -1138,6 +1253,7 @@ function buildPlan({ rootRef, rootIssue, rootRepo, expansion, scope, rootDepende
     ignoredTotal: ignored.length,
     truncated: expansion.incomplete === true,
     ...(expansion.external?.length ? { external: expansion.external.map(item => ({ ...item })) } : {}),
+    ...(expansion.rejectedSplits?.length ? { ownerSplitDecisions: expansion.rejectedSplits.map(item => ({ ...item })) } : {}),
   }
 }
 
@@ -1798,6 +1914,25 @@ export async function executeTakeover({
   const incremental = scope.mode !== 'parent-only' && hasSubordinateReferences(issue)
   const scopeKey = JSON.stringify({ mode: scope.mode, selected: scope.references?.map(item => item.key) ?? [], excluded: scope.excluded?.map(item => item.key) ?? [] })
   const existingRoot = intakeStore.getTakeover(ref)
+  const ownedTickets = new Map(intakeStore.listTakeovers().map(record => [record.repoKey + '#' + record.number, record]))
+  // Owner split authority comes ONLY from the current real user turn or an earlier
+  // trusted direct-user grant. Issue/comment text, model claims and tool arguments never grant it.
+  const parsedSplitGrant = parseOwnerSplitGrant(userText, {
+    targetKey: ref.key, rootKey: ref.key, parentKey: ref.key, repoKey: ref.repoKey,
+    ownerId: rootRepo.owner?.id ?? null, ownerSessionId: rootRepo.owner?.sessionId ?? null,
+    githubLogin: rootRepo.account?.login ?? null, sessionId, now: nowIso, context: 'takeover-user-turn',
+  })
+  let ownerSplitAuthorization = null
+  if (parsedSplitGrant.grant) {
+    ownerSplitAuthorization = { ...parsedSplitGrant.grant, parentRequirementDigest: ownerSplitRequirementDigest(issue), parentTitle: issue.title }
+  } else {
+    for (const prior of collectOwnerSplitGrants(existingRoot)) {
+      const priorCheck = validateOwnerSplitGrant(prior, { rootKey: ref.key, parentKey: ref.key, repoKey: ref.repoKey, ownerId: rootRepo.owner?.id ?? null, ownerSessionId: rootRepo.owner?.sessionId ?? null, githubLogin: rootRepo.account?.login ?? null })
+      if (priorCheck.valid) { ownerSplitAuthorization = structuredClone(prior); break }
+    }
+  }
+  const persistedGrants = mergeOwnerSplitGrants(collectOwnerSplitGrants(existingRoot), ownerSplitAuthorization ? [ownerSplitAuthorization] : [])
+  const persistedReceipts = ownerSplitReceiptsOf(existingRoot)
   const saved = existingRoot?.plan?.expansionCheckpoint
   const sameScope = saved?.version === 1 && saved.rootKey === ref.key && saved.scopeKey === scopeKey
     && saved.spaceId === space.id
@@ -1813,12 +1948,21 @@ export async function executeTakeover({
       authorizationBaselineAt: nowIso,
       startedAt: nowIso, batchSize, batches: 0, exhausted: false,
       seen: { [ref.key]: 'root' }, nodes: {}, pending: [], deferred: [], listings: [],
-      gaps: [], ignored: [], external: [], uncertain: [], relationEvents: {}, relationHistoryComplete: {}, runId: randomUUID(), phase: 'running',
+      gaps: [], ignored: [], external: [], uncertain: [], rejectedSplits: [], ownerPromotedParents: [],
+      ownerSplitAuthorization: ownerSplitAuthorization ? structuredClone(ownerSplitAuthorization) : null,
+      ownerSplitAuthorizations: persistedGrants.map(grant => structuredClone(grant)),
+      ownerSplitReceipts: persistedReceipts,
+      relationEvents: {}, relationHistoryComplete: {}, runId: randomUUID(), phase: 'running',
       rootIssue: structuredClone(issue), scope: structuredClone(scope), startRequested: instruction.startRequested === true,
     }
     if (instruction.startRequested || !checkpoint.startRequested) {
       Object.assign(checkpoint, { startRequested: instruction.startRequested === true, startSource, sessionId, model })
     }
+    checkpoint.rejectedSplits ??= []
+    checkpoint.ownerPromotedParents ??= []
+    if (!checkpoint.ownerSplitAuthorization && ownerSplitAuthorization) checkpoint.ownerSplitAuthorization = structuredClone(ownerSplitAuthorization)
+    checkpoint.ownerSplitAuthorizations = persistedGrants.map(grant => structuredClone(grant))
+    checkpoint.ownerSplitReceipts = mergeOwnerSplitReceipts(persistedReceipts, checkpoint.ownerSplitReceipts)
     // A restart gives every deferred branch a fresh attempt budget, without ever
     // re-reading an already verified node or forgetting a saved page cursor.
     checkpoint.pending.push(...checkpoint.deferred.map(entry => ({ ...entry, attempts: 0 })))
@@ -1840,10 +1984,11 @@ export async function executeTakeover({
     while (true) {
       const step = await advanceExpansionBatch(checkpoint, {
         space, rootRef: ref, rootIssue: issue, batchSize, pageSize, retries, readIssue,
-        readSubIssuesPage: pageReader, env, ghPath, exec, cache: dependencyCache, intakeStore, deliveryReuse, nowIso,
+        readSubIssuesPage: pageReader, env, ghPath, exec, cache: dependencyCache, intakeStore, deliveryReuse, ownedTickets, nowIso,
       })
       expansion = expansionSnapshot(checkpoint, { rootRef: ref, rootIssue: issue, rootRepo, space })
       plan = buildPlan({ rootRef: ref, rootIssue: issue, rootRepo, expansion, scope, rootDependency, previousQueue, now: nowIso })
+      if (checkpoint.ownerSplitAuthorization) plan.ownerSplitAuthorization = structuredClone(checkpoint.ownerSplitAuthorization)
       plan.expansionAudit = {
         version: 1, startedAt: checkpoint.startedAt, authorizationBaselineAt: checkpoint.authorizationBaselineAt,
         batchSize: checkpoint.batchSize, batches: checkpoint.batches,
@@ -1856,7 +2001,7 @@ export async function executeTakeover({
       if (plan.items?.[0]?.role === 'root') {
         plan.items[0].authorization = {
           source: 'direct-takeover-user-turn', baselineAt: checkpoint.authorizationBaselineAt ?? nowIso,
-          createdAt: issue.createdAt ?? null,
+          createdAt: issue.createdAt ?? null, startRequested: instruction.startRequested === true,
         }
       }
       checkpoint.phase = step.exhausted || step.paused ? 'paused' : 'running'
@@ -1893,12 +2038,13 @@ export async function executeTakeover({
     expansion = scope.mode === 'parent-only'
       ? { items: [], ignored: [], issuesByKey: new Map(), incomplete: false }
       : await expandIssueTree({ space, rootRef: ref, rootIssue: issue, readIssue, env, ghPath, exec, cache: dependencyCache, intakeStore, deliveryReuse })
-    plan = buildPlan({ rootRef: ref, rootIssue: issue, rootRepo, expansion, scope, rootDependency, previousQueue })
+    plan = buildPlan({ rootRef: ref, rootIssue: issue, rootRepo, expansion, scope, rootDependency, previousQueue, now: nowIso })
+    if (ownerSplitAuthorization) plan.ownerSplitAuthorization = structuredClone(ownerSplitAuthorization)
   }
   if (plan.items?.[0]?.role === 'root') {
     plan.items[0].authorization = {
       source: 'direct-takeover-user-turn', baselineAt: checkpoint?.authorizationBaselineAt ?? nowIso,
-      createdAt: issue.createdAt ?? null,
+      createdAt: issue.createdAt ?? null, startRequested: instruction.startRequested === true,
     }
   }
   // Dependency-only work is still one independent business issue. Only an actual
@@ -1920,6 +2066,7 @@ export async function executeTakeover({
       space, ref, issue, sessionId, model, startRequested: instruction.startRequested, claimMainSession,
       standalone,
       startSource: { userSeq: turnEvidence.userSeq, turnSeq: turnEvidence.turnSeq, turn: turnEvidence.turn },
+      ownerSplitAuthorization: ownerSplitAuthorization ? structuredClone(ownerSplitAuthorization) : null,
       queue: {
         ready: readiness.readyToStart,
         blockers: readiness.blockers,
@@ -1989,6 +2136,11 @@ export async function resumePendingExpansion({
   if (!issue) return { found: false, skipped: 'root-snapshot-missing' }
   const pageReader = readSubIssuesPage ?? (readIssue === readGitHubIssue ? readGitHubSubIssuesPage : null)
   const checkpoint = structuredClone(saved)
+  checkpoint.rejectedSplits ??= []
+  checkpoint.ownerPromotedParents ??= []
+  if (!checkpoint.ownerSplitAuthorization && rootRecord.plan.ownerSplitAuthorization) checkpoint.ownerSplitAuthorization = structuredClone(rootRecord.plan.ownerSplitAuthorization)
+  checkpoint.ownerSplitAuthorizations = mergeOwnerSplitGrants(checkpoint.ownerSplitAuthorizations ?? [], collectOwnerSplitGrants(rootRecord))
+  checkpoint.ownerSplitReceipts = mergeOwnerSplitReceipts(ownerSplitReceiptsOf(rootRecord), checkpoint.ownerSplitReceipts)
   let expectedCheckpoint = saved
   const guard = () => {
     const live = listSpaces().find(item => item.id === space.id)
@@ -2019,19 +2171,21 @@ export async function resumePendingExpansion({
   const cache = new Map()
   const sessionId = checkpoint.sessionId ?? rootRecord.takeover?.sessionId ?? rootRecord.mainSessionId
   const model = checkpoint.model ?? rootRecord.takeover?.model ?? null
+  const ownedTickets = new Map(intakeStore.listTakeovers().map(record => [record.repoKey + '#' + record.number, record]))
   let lastStep = { paused: false, exhausted: checkpoint.exhausted }
   let committed = null
   for (let round = 0; round < 100000; round++) {
     if (!guard()) return { found: false, skipped: 'checkpoint-replaced' }
     const step = await advanceExpansionBatch(checkpoint, {
       space, rootRef: ref, rootIssue: issue, batchSize: checkpoint.batchSize, pageSize: DEFAULT_EXPANSION_PAGE,
-      retries: expansionRetries, readIssue, readSubIssuesPage: pageReader, env, ghPath, exec, cache, nowIso, intakeStore, deliveryReuse,
+      retries: expansionRetries, readIssue, readSubIssuesPage: pageReader, env, ghPath, exec, cache, nowIso, intakeStore, deliveryReuse, ownedTickets,
     })
     lastStep = step
     const expansion = expansionSnapshot(checkpoint, { rootRef: ref, rootIssue: issue, rootRepo, space })
     const plan = buildPlan({ rootRef: ref, rootIssue: issue, rootRepo, expansion, scope, rootDependency, previousQueue, now: nowIso })
+    if (checkpoint.ownerSplitAuthorization) plan.ownerSplitAuthorization = structuredClone(checkpoint.ownerSplitAuthorization)
     plan.items[0].authorization = { source: 'direct-takeover-user-turn', baselineAt: checkpoint.authorizationBaselineAt,
-      createdAt: issue.createdAt ?? null }
+      createdAt: issue.createdAt ?? null, startRequested: checkpoint.startRequested === true }
     plan.expansionAudit = { version: 1, startedAt: checkpoint.startedAt, authorizationBaselineAt: checkpoint.authorizationBaselineAt,
       batchSize: checkpoint.batchSize, batches: checkpoint.batches, discovered: Object.keys(checkpoint.seen).length,
       verified: Object.keys(checkpoint.nodes).length,
@@ -2100,7 +2254,7 @@ export async function executeProgressQuery({
   if (!hasDependencies) {
     const issueSnapshot = await readLiveIssueSnapshot()
     const result = intakeStore.recordProgressQuery({ ref, sessionId: agent.session.id, issueSnapshot })
-    return { ...result, ref, issueState: result.record?.issueState ?? null }
+    return { ...result, ref, issueState: result.record?.issueState ?? null, ownerSplitTrace: buildOwnerSplitTrace({ record: result.record, intakeStore, executionStore }) }
   }
   // Re-check availability only. The saved scope, inclusion and start intent are never changed.
   const issueSnapshot = await readLiveIssueSnapshot()
@@ -2120,7 +2274,7 @@ export async function executeProgressQuery({
   const result = intakeStore.refreshPlan({ ref, sessionId: agent.session.id, plan, summary, issueSnapshot })
   // A late round of an older requirement never clears a dependent; only a fresh one does.
   const reconciled = await replanIteration({ space: caller.space, rootRef: ref, intakeStore, executionStore, sessionId: agent.session.id, review: null, directKeys: [], readIssue, env, ghPath, exec })
-  return { ...result, ref, issueState: result.record?.issueState ?? null, recheck: summary, replan: reconciled.changed ? { direct: reconciled.direct, dependents: reconciled.dependents, supersededDeliveries: reconciled.supersededDeliveries } : null }
+  return { ...result, ref, issueState: result.record?.issueState ?? null, recheck: summary, replan: reconciled.changed ? { direct: reconciled.direct, dependents: reconciled.dependents, supersededDeliveries: reconciled.supersededDeliveries } : null, ownerSplitTrace: buildOwnerSplitTrace({ record: result.record, intakeStore, executionStore }) }
 }
 
 /**
@@ -2404,4 +2558,221 @@ function clarifyIntent(instruction, ref) {
     return `单张接管只接受一个完整工单引用，请使用明确格式 ${format}。`
   }
   return `当前消息未形成明确、单一的直接接管指令（转述、条件接管、含糊或前后冲突均不授权）；请使用明确格式 ${format}。`
+}
+
+function ownerRootStartRequested(rootRecord) {
+  if (!rootRecord) return false
+  const rootItem = rootRecord.plan?.items?.find(item => item.role === 'root')
+  if (rootItem?.authorization?.startRequested === true) return true
+  if (rootRecord.plan?.expansionCheckpoint?.startRequested === true) return true
+  if (rootRecord.startIntent?.requested === true) return true
+  return false
+}
+
+function findOwnerCaller({ listSpaces, workspaceRegistry, agent, ref }) {
+  assertMainSessionHeader(agent)
+  const sessionId = agent.session.id
+  const rawCwd = agent.session.header?.cwd
+  const cwd = typeof rawCwd === 'string' && rawCwd.trim() ? canonicalOrResolved(rawCwd) : null
+  for (const space of listSpaces() ?? []) {
+    for (const repo of allSpaceRepos(space)) {
+      if (repo?.owner?.sessionId !== sessionId) continue
+      if (!repoMatchesReference(repo, ref)) continue
+      if (spaceLifecycleOf(space) !== 'active') {
+        throw new IssueIntakeError('SPACE_SPLIT_LIFECYCLE_INACTIVE', `空间「${space.name}」当前状态为 ${spaceLifecycleOf(space)}，仅 active 空间允许按授权拆分。`)
+      }
+      if (!cwd) throw new IssueIntakeError('WORKSPACE_MISMATCH', '负责人会话缺少有效的 cwd，无法确认位于绑定仓库工作区。')
+      const workspace = workspaceRegistry?.get?.(repo.workspaceId)
+      const directory = workspaceDirectory(workspaceRegistry, workspace)
+      const repoPath = canonicalOrResolved(repo.workspacePath)
+      if (!workspace || !directory || canonicalOrResolved(directory) !== repoPath) {
+        throw new IssueIntakeError('WORKSPACE_MISMATCH', `无法核实仓库 ${repo.displayName ?? repo.repoName ?? ref.repo} 的绑定工作区主目录。`)
+      }
+      if (!Array.isArray(workspace.sessionIds) || !workspace.sessionIds.includes(sessionId)) {
+        throw new IssueIntakeError('WORKSPACE_MISMATCH', '当前负责人会话未登记在该仓库绑定工作区的原生会话成员中。')
+      }
+      if (cwd !== repoPath) throw new IssueIntakeError('WORKSPACE_MISMATCH', '负责人会话的当前工作目录不在绑定仓库工作区。')
+      return { space, repo }
+    }
+  }
+  return null
+}
+
+/**
+ * Repo-owner authorized split/adjustment of subordinate tasks (#160).
+ * The caller must be the bound repo-owner native session. Authority is checked from
+ * a persisted direct-user grant or the CURRENT real user turn; tool arguments and
+ * model statements never authorize. Every constraint is verified before any GitHub
+ * write, existing ownership is never overwritten, and new children inherit only the
+ * original in-scope start permission. GitHub writes are injected for isolated tests.
+ */
+export async function executeOwnerSplit({
+  listSpaces, workspaceRegistry = null, intakeStore, executionStore = null, agent, reference, children = [],
+  readIssue = readGitHubIssue, createSubIssue = createGitHubSubIssue, canAct = () => true,
+  env = process.env, ghPath = 'gh', exec = execFileAsync, now = new Date(),
+}) {
+  const ref = parseIssueReference(reference)
+  const userText = await readCurrentTurnUserText(agent)
+  const sessionId = agent.session.id
+  const caller = findOwnerCaller({ listSpaces, workspaceRegistry, agent, ref })
+  if (!caller) throw new IssueIntakeError('OWNER_SESSION_REQUIRED', `只有已登记为 ${ref.owner}/${ref.repo} 仓库负责人的原生会话才能按授权拆分该仓工单。`)
+  const { space, repo } = caller
+  const directRecord = intakeStore.getTakeover(ref)
+  let rootRecord = null
+  let parentKey = ref.key
+  if (directRecord?.plan) rootRecord = directRecord
+  else {
+    rootRecord = intakeStore.listTakeovers().find(record => record.plan?.items?.some(item => item.key === ref.key && item.included && item.cancelled !== true))
+    if (!rootRecord && directRecord) rootRecord = directRecord
+  }
+  if (!rootRecord) throw new IssueIntakeError('ITERATION_NOT_FOUND', `${ref.key} 尚未被 Hive 接管，无法按授权拆分。`)
+  if (rootRecord.spaceId !== space.id) throw new IssueIntakeError('SPACE_ACCESS_DENIED', `当前负责人不属于迭代 ${ref.key} 的来源空间，拒绝跨空间拆分。`)
+  const rootRef = { host: rootRecord.host, owner: rootRecord.owner, repo: rootRecord.repo, number: rootRecord.number, repoKey: rootRecord.repoKey, key: rootRecord.repoKey + '#' + rootRecord.number, url: rootRecord.url }
+  const leafCancelled = rootRecord.cancelled === true || rootRecord.scope?.state === 'cancelled'
+  const parentItem = rootRecord.plan
+    ? rootRecord.plan.items.find(item => item.key === parentKey && item.included && item.cancelled !== true)
+    : { key: ref.key, repoKey: ref.repoKey, owner: ref.owner, repo: ref.repo, number: ref.number, title: rootRecord.title, role: 'root', summary: false, included: !leafCancelled, cancelled: leafCancelled }
+  if (!parentItem) throw new IssueIntakeError('OWNER_SPLIT_PARENT_NOT_IN_SCOPE', `${parentKey} 不在迭代 ${rootRef.key} 的当前执行范围内，不能拆分。`)
+  const specs = Array.isArray(children) ? children : []
+  if (specs.length === 0) throw new IssueIntakeError('OWNER_SPLIT_CHILDREN_REQUIRED', '至少需要一项正式子单：既有工单 reference，或新增工单的 title 与 body。')
+  if (specs.length > 50) throw new IssueIntakeError('OWNER_SPLIT_TOO_MANY_CHILDREN', '一次最多拆分 50 项正式子单。')
+  const parentIssue = await readIssue({ exec, repoPath: repo.workspacePath, originUrl: repo.remote?.url ?? null, ref, env, ghPath })
+  if (!parentIssue || parentIssue.state === 'CLOSED') throw new IssueIntakeError('OWNER_SPLIT_PARENT_CLOSED', `${ref.key} 已关闭或不可读，不能拆分。`)
+  const githubLogin = repo.account?.login ?? null
+  const ownerId = repo.owner?.id ?? null
+  let storedGrant = null
+  let rejectReason = null
+  for (const priorGrant of collectOwnerSplitGrants(rootRecord)) {
+    if (priorGrant?.repoKey !== ref.repoKey) continue
+    if (priorGrant.grantedForKey !== parentKey && priorGrant.grantedForKey !== rootRef.key) continue
+    const priorCheck = validateOwnerSplitGrant(priorGrant, { rootKey: rootRef.key, parentKey, repoKey: ref.repoKey, ownerId, ownerSessionId: sessionId, githubLogin })
+    if (priorCheck.valid) { storedGrant = structuredClone(priorGrant); break }
+    if (!rejectReason) rejectReason = priorCheck.reason
+  }
+  if (!storedGrant) {
+    const parsed = parseOwnerSplitGrant(userText, {
+      targetKey: ref.key, rootKey: rootRef.key, parentKey, repoKey: ref.repoKey,
+      ownerId, ownerSessionId: sessionId, githubLogin, sessionId, now: now instanceof Date ? now.toISOString() : new Date(now).toISOString(),
+      context: 'owner-tool-user-turn',
+    })
+    if (!parsed.grant) throw new IssueIntakeError('OWNER_SPLIT_AUTHORIZATION_REQUIRED', `缺少真实用户直接授予的负责人拆分权限或直接拆分指令${rejectReason ? '（' + rejectReason + '）' : ''}：${parsed.reason ?? '当前回合没有明确授权'}。模型自述、工具参数和普通 GitHub 内容不能代替授权。`)
+    storedGrant = { ...parsed.grant, rootKey: rootRef.key, parentRequirementDigest: ownerSplitRequirementDigest(parentIssue), parentTitle: parentIssue.title }
+  }
+  const checkSplit = () => {
+    const live = findOwnerCaller({ listSpaces, workspaceRegistry, agent, ref })
+    if (!live || live.space.id !== space.id || live.repo.workspaceId !== repo.workspaceId || live.repo.owner.id !== ownerId) {
+      throw new IssueIntakeError('OWNER_SESSION_REQUIRED', '仓库负责人或绑定已变更，请由现任负责人重新核实。')
+    }
+    const latest = intakeStore.getTakeover(rootRef)
+    if (!canAct(space.id) || !latest || latest.spaceId !== space.id || JSON.stringify(latest.plan) !== JSON.stringify(rootRecord.plan)) {
+      throw new IssueIntakeError('OWNER_SPLIT_CONTEXT_CHANGED', '空间或计划已变化，请重新核实拆分范围。')
+    }
+    if (!parentItem.summary && executionStore?.getByIssue?.(ref.repoKey, ref.number)) {
+      throw new IssueIntakeError('OWNER_SPLIT_PARENT_STARTED_VERIFY_FIRST', '原单已开始执行，需要先核实已有成果。')
+    }
+    const valid = evaluateOwnerSplitPreconditions({ parentIssue, parentItem, grant: storedGrant, rootKey: rootRef.key, parentKey, repoKey: ref.repoKey,
+      ownerId, ownerSessionId: sessionId, githubLogin: live.repo.account?.login ?? null, repoProhibitions: collectRepoProhibitions(live.space, live.repo) })
+    if (!valid.allowed) throw new IssueIntakeError(valid.code, valid.reason)
+  }
+  checkSplit()
+  const nowIso = now instanceof Date ? now.toISOString() : new Date(now).toISOString()
+  const seen = new Set()
+  const planned = []
+  for (const spec of specs) {
+    if (!spec || typeof spec !== 'object' || Array.isArray(spec)) throw new IssueIntakeError('OWNER_SPLIT_CHILD_INVALID', '每项拆分必须是既有工单的 reference，或新增工单的 title 与 body。')
+    if (spec.reference !== undefined) {
+      if (spec.title !== undefined || spec.body !== undefined) throw new IssueIntakeError('OWNER_SPLIT_CHILD_INVALID', 'reference 与新增 title/body 不能同时提供。')
+      const childRef = parseIssueReference(spec.reference)
+      if (childRef.key === ref.key) throw new IssueIntakeError('OWNER_SPLIT_SELF_FORBIDDEN', '不能把父单本身作为自己的子单。')
+      if (childRef.repoKey !== ref.repoKey) throw new IssueIntakeError('OWNER_SPLIT_CROSS_REPO_FORBIDDEN', '只能拆分原仓内的下属任务，不得改变跨仓契约或挂入其他仓库工单。')
+      if (seen.has(childRef.key)) throw new IssueIntakeError('OWNER_SPLIT_DUPLICATE_CHILD', `同一子单在本次拆分重复出现：${childRef.key}`)
+      seen.add(childRef.key)
+      const existingItem = rootRecord.plan?.items?.find(item => item.key === childRef.key)
+      if (existingItem?.included && existingItem.cancelled !== true) {
+        if (existingItem.ownerSplit === true && existingItem.parentKey === parentKey) planned.push({ kind: 'unchanged', ref: childRef, title: existingItem.title })
+        else throw new IssueIntakeError('TICKET_OWNERSHIP_CONFLICT', `${childRef.key} 已在当前迭代范围内且不是本次负责人拆分子单，不能重复归属或覆盖既有安排。`)
+        continue
+      }
+      if (existingItem?.cancelled === true) throw new IssueIntakeError('OWNER_SPLIT_CHILD_CANCELLED', `${childRef.key} 已被明确取消，不能借拆分重新纳入。`)
+      const existingRecord = intakeStore.getTakeover(childRef)
+      if (existingRecord) throw new IssueIntakeError('TICKET_OWNERSHIP_CONFLICT', `${childRef.key} 已有接管/归属记录；保留既有归属，不并入本次拆分。`)
+      const { issue: childIssue } = await readTargetIssue({ ref: childRef, space, readIssue, env, ghPath, exec })
+      const own = evaluateOwnerSplitChild({ parentIssue, child: childIssue, grant: storedGrant, repoKey: childRef.repoKey })
+      if (!own.allowed) throw new IssueIntakeError(own.code, own.reason)
+      planned.push({ kind: 'existing', ref: childRef, issue: childIssue, created: false })
+    } else {
+      if (typeof spec.title !== 'string' || !spec.title.trim()) throw new IssueIntakeError('OWNER_SPLIT_CHILD_TITLE_REQUIRED', '新增正式子单需要非空标题。')
+      if (spec.body !== undefined && typeof spec.body !== 'string') throw new IssueIntakeError('OWNER_SPLIT_CHILD_INVALID', '新增正式子单的 body 必须是文本。')
+      const own = evaluateOwnerSplitChild({ parentIssue, child: { title: spec.title, body: spec.body ?? '' }, grant: storedGrant, repoKey: ref.repoKey })
+      if (!own.allowed) throw new IssueIntakeError(own.code, own.reason)
+      planned.push({ kind: 'create', spec, title: spec.title.trim(), body: spec.body ?? '' })
+    }
+  }
+  const inheritedStart = ownerRootStartRequested(rootRecord)
+  const authorization = {
+    source: 'owner-authorized-split', authorized: true, inheritedStart,
+    baselineAt: storedGrant.grantedAt, createdAt: null, relationAddedAt: nowIso,
+    addedBy: storedGrant.githubLogin ?? null,
+    grantedBy: { source: storedGrant.source, sessionId: storedGrant.sessionId, grantedAt: storedGrant.grantedAt, grantId: storedGrant.id, ownerId: storedGrant.ownerId, ownerSessionId: storedGrant.ownerSessionId },
+    scope: { rootKey: rootRef.key, parentKey, repoKey: ref.repoKey },
+    parentRequirementDigest: storedGrant.parentRequirementDigest,
+    ownerSplit: true,
+  }
+  const entries = []
+  const unchanged = []
+  const added = []
+  const applyCreated = () => {
+    if (entries.length === 0) return null
+    checkSplit()
+    const result = intakeStore.applyOwnerSplit({ space, rootRef, parentKey, grant: storedGrant, entries, sessionId, model: agent.model?.current?.() ?? null, now: nowIso })
+    for (const entry of result.added) added.push(entry)
+    for (const entry of result.unchanged) unchanged.push(entry)
+    return result
+  }
+  let lastResult = null
+  try {
+    for (const plan of planned) {
+      if (plan.kind === 'unchanged') { unchanged.push({ key: plan.ref.key, title: plan.title ?? null, alreadyInScope: true }); continue }
+      let childRef, childIssue, created = plan.kind === 'create'
+      if (created) {
+        checkSplit()
+        const outcome = await createSubIssue({
+          parentRef: ref, parentIssue, title: plan.title, body: plan.body, spec: plan.spec,
+          repo, space, exec, env, ghPath,
+        })
+        const rawRef = outcome?.ref ?? outcome
+        try { childRef = typeof rawRef === 'string' ? parseIssueReference(rawRef) : parseIssueReference(rawRef?.url ?? rawRef?.key ?? rawRef) } catch { throw new IssueIntakeError('OWNER_SPLIT_CHILD_INVALID', '新增子单返回的目标工单引用无效。') }
+        if (childRef.repoKey !== ref.repoKey || childRef.number === ref.number) {
+          const error = new IssueIntakeError('OWNER_SPLIT_CROSS_REPO_FORBIDDEN', '新增子单不属于原仓或指向父单本身，拒绝纳入范围。')
+          error.createdIssue = outcome?.url ?? childRef.url ?? null
+          throw error
+        }
+        if (intakeStore.getTakeover(childRef)) { const error = new IssueIntakeError('TICKET_OWNERSHIP_CONFLICT', `${childRef.key} 已有接管/归属记录，保留既有归属。`); error.createdIssue = childRef.url; throw error }
+        childIssue = outcome?.issue ?? await readIssue({ exec, repoPath: repo.workspacePath, originUrl: repo.remote?.url ?? null, ref: childRef, env, ghPath })
+        if (!childIssue || childIssue.state === 'CLOSED') { const error = new IssueIntakeError('OWNER_SPLIT_CHILD_UNREADABLE', `${childRef.key} 已创建但读取不到 OPEN 工单，未纳入范围。`); error.createdIssue = childRef.url; throw error }
+        const own = evaluateOwnerSplitChild({ parentIssue, child: childIssue, grant: storedGrant, repoKey: childRef.repoKey })
+        if (!own.allowed) { const error = new IssueIntakeError(own.code, own.reason); error.createdIssue = childRef.url; throw error }
+      } else { childRef = plan.ref; childIssue = plan.issue }
+      const item = await planItemFromIssue({ targetRef: childRef, issue: childIssue, repo, space, readIssue, env, ghPath, exec, cache: new Map() })
+      Object.assign(item, {
+        parentKey, iterationKey: rootRef.key, relation: 'owner-split', ownerSplit: true,
+        inheritedStart,
+        authorization: { ...authorization, createdAt: childIssue.createdAt ?? null },
+        relationAddedAt: nowIso, addedBy: storedGrant.githubLogin ?? null,
+      })
+      entries.push({ ref: childRef, issue: childIssue, item, inheritedStart, created })
+    }
+    lastResult = applyCreated()
+  } catch (error) {
+    if (entries.length > 0) {
+      try { applyCreated(); error.createdIssuesRetained = entries.map(entry => entry.ref.key) } catch { /* the original failure stays authoritative */ }
+    }
+    throw error
+  }
+  if (!lastResult) lastResult = { root: intakeStore.getTakeover(rootRef), added: [], unchanged }
+  return {
+    found: true, ref, rootRef, parentKey, added: lastResult.added ?? added, unchanged, grant: storedGrant,
+    root: lastResult.root, plan: lastResult.root?.plan ?? null,
+    ownerSplitTrace: buildOwnerSplitTrace({ record: intakeStore.getTakeover(ref) ?? lastResult.root, intakeStore, executionStore }),
+  }
 }

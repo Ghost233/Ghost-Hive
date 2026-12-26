@@ -98,6 +98,7 @@ export function openCapacityBackfill({
   startAuthorizationOf = null,
   isBusinessCandidate = () => true,
   authorizationOf = null,
+  admissionOf = null,
 } = {}) {
   if (!intakeStore || typeof intakeStore.listTakeovers !== 'function') throw new SchedulerError('INTAKE_STORE_REQUIRED', '补位入口需要接管存储。')
   if (!executionStore || typeof executionStore.list !== 'function' || typeof executionStore.getByIssue !== 'function') throw new SchedulerError('EXECUTION_STORE_REQUIRED', '补位入口需要执行登记存储。')
@@ -164,6 +165,23 @@ export function openCapacityBackfill({
       }
       if (inFlight.has(entry.key)) { skipped.push({ key: entry.key, issueKey: entry.key, reason: 'dispatching' }); continue }
       const execution = executionStore.getByIssue(entry.repoKey, entry.number)
+      // #161 owner arrangement seam: only narrow hard holds (summary roll-up,
+      // owner sequencing/hold and fresh-work rework throttle). Authorization,
+      // native evidence, resume and capacity gates below stay authoritative.
+      if (typeof admissionOf === 'function') {
+        let admission = null
+        try {
+          admission = admissionOf({ entry, record, execution })
+          if (admission && typeof admission.then === 'function') throw new Error('安排门禁必须同步返回结果')
+          if (admission !== null && admission !== undefined && (typeof admission !== 'object' || !admission.reason)) throw new Error('安排门禁返回了无法核实的结果')
+        } catch (error) {
+          admission = { reason: 'arrangement-unverified', code: 'ARRANGEMENT_ADMISSION_FAILED', detail: `负责人安排门禁无法核实：${error?.message ?? error}；暂不派发（失败关闭）。` }
+        }
+        if (admission?.reason) {
+          skipped.push({ key: entry.key, issueKey: entry.key, reason: admission.reason, ...(admission.code ? { code: admission.code } : {}), ...(admission.detail ? { detail: admission.detail } : {}), ...(admission.waitingFor ? { waitingFor: admission.waitingFor } : {}) })
+          continue
+        }
+      }
       if (execution?.autoResendBlocked === true) { skipped.push({ key: entry.key, issueKey: entry.key, reason: 'blocked' }); continue }
       // unknown proves a prompt was recorded: it blocks re-send (durably) but must
       // never count as completed nor lift a block.

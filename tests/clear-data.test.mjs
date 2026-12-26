@@ -16,6 +16,8 @@ import { openReviewPool } from '../plugin/dsh-ghost-hive/lib/scheduler.js'
 import { createExchangeService } from '../plugin/dsh-ghost-hive/lib/exchange.js'
 import { openManagerHandoverStore } from '../plugin/dsh-ghost-hive/lib/manager/handover-store.js'
 import { openOwnerHandoverStore } from '../plugin/dsh-ghost-hive/lib/owner/handover-store.js'
+import { openOwnerArrangementStore } from '../plugin/dsh-ghost-hive/lib/owner/arrangement-store.js'
+import { createOwnerArrangement } from '../plugin/dsh-ghost-hive/lib/owner/arrangement.js'
 
 function setup() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-hive-clear-'))
@@ -348,5 +350,34 @@ test('confirmed clear also empties live and persisted review/adjudication occupa
   assert.deepEqual(disk.settlements, [])
   assert.equal(disk.sequence, 0)
   assert.equal(disk.capacity, 2)
+})
+
+test('confirmed clear also resets owner arrangements in memory and on disk and fails closed when the ledger cannot clear', async () => {
+  const env = setup()
+  const stateDir = env.stateDir
+  const REPO = 'github.com/acme-org/service-alpha'
+  const arrangementStore = openOwnerArrangementStore(path.join(stateDir, 'owner-arrangements.json'))
+  arrangementStore.put(createOwnerArrangement({ spaceId: env.space.id, repoKey: REPO, rootKey: `${REPO}#50`, rootTitle: '主管分配原单', tickets: [{ key: `${REPO}#51`, title: '子任务' }] }))
+  assert.equal(arrangementStore.list().length, 1)
+  const handler = createClearDataHandler({ store: env.store, arrangementStore, stateDir, userQuestions: env.userQuestions })
+  // Cancel first: nothing on disk or in memory changes.
+  env.answer.value = CANCEL_CLEAR_LABEL
+  await handler({ rawInput: '', agent: { id: 'a1' }, signal: new AbortController().signal })
+  assert.equal(arrangementStore.list().length, 1)
+  assert.equal(JSON.parse(fs.readFileSync(path.join(stateDir, 'owner-arrangements.json'), 'utf8')).arrangements.length, 1)
+  // Clear failure is reported and does not pretend success.
+  const brokenStore = { clearAll: () => { throw new Error('ledger busy') } }
+  const failing = createClearDataHandler({ store: env.store, arrangementStore: brokenStore, stateDir, userQuestions: env.userQuestions })
+  env.answer.value = CONFIRM_CLEAR_LABEL
+  const failed = await failing({ rawInput: '', agent: { id: 'a1' }, signal: new AbortController().signal })
+  assert.equal(failed.kind, 'error')
+  assert.match(failed.text, /Hive 存储清除失败/)
+  // Confirm: live store, a freshly reopened store, and raw disk all read empty.
+  env.answer.value = CONFIRM_CLEAR_LABEL
+  const cleared = await handler({ rawInput: '', agent: { id: 'a1' }, signal: new AbortController().signal })
+  assert.equal(cleared.kind, 'success')
+  assert.deepEqual(arrangementStore.list(), [])
+  assert.deepEqual(openOwnerArrangementStore(path.join(stateDir, 'owner-arrangements.json')).list(), [])
+  assert.equal(JSON.parse(fs.readFileSync(path.join(stateDir, 'owner-arrangements.json'), 'utf8')).arrangements.length, 0)
   fs.rmSync(env.root, { recursive: true, force: true })
 })

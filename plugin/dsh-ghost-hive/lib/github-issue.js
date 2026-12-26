@@ -685,7 +685,7 @@ export async function readGitHubSubIssuesPage({
   repository(owner:$owner,name:$repo){ issue(number:$number){ number updatedAt subIssues(first:$first,after:$after){
     totalCount pageInfo{hasNextPage endCursor} nodes{number title state url createdAt}
   } timelineItems(first:100,itemTypes:[SUB_ISSUE_ADDED_EVENT,SUB_ISSUE_REMOVED_EVENT]){
-    pageInfo{hasNextPage endCursor} nodes{__typename ... on SubIssueAddedEvent{createdAt subIssue{number url}} ... on SubIssueRemovedEvent{createdAt subIssue{number url}}}
+    pageInfo{hasNextPage endCursor} nodes{__typename ... on SubIssueAddedEvent{createdAt actor{login} subIssue{number url}} ... on SubIssueRemovedEvent{createdAt actor{login} subIssue{number url}}}
   } } }
 }`
   const args = ['api', 'graphql', '-f', 'query=' + query, '-F', 'owner=' + ref.owner, '-F', 'repo=' + ref.repo,
@@ -723,6 +723,7 @@ export async function readGitHubSubIssuesPage({
   const parseTimeline = value => (value?.nodes ?? []).filter(event => event && typeof event === 'object'
     && /SubIssue(?:Added|Removed)Event/.test(String(event.__typename ?? '')))
     .map(event => ({ type: /Removed/i.test(event.__typename) ? 'removed' : 'added', createdAt: event.createdAt,
+      actorLogin: typeof event.actor?.login === 'string' ? event.actor.login : null,
       subIssue: event.subIssue ? { number: event.subIssue.number, url: event.subIssue.url } : null }))
   const relationEvents = parseTimeline(issue.timelineItems)
   let historyTruncated = false
@@ -736,7 +737,7 @@ export async function readGitHubSubIssuesPage({
   const historyQuery = `query($owner:String!,$repo:String!,$number:Int!,$after:String){
   repository(owner:$owner,name:$repo){ issue(number:$number){
     timelineItems(first:100,after:$after,itemTypes:[SUB_ISSUE_ADDED_EVENT,SUB_ISSUE_REMOVED_EVENT]){
-      pageInfo{hasNextPage endCursor} nodes{__typename ... on SubIssueAddedEvent{createdAt subIssue{number url}} ... on SubIssueRemovedEvent{createdAt subIssue{number url}}}
+      pageInfo{hasNextPage endCursor} nodes{__typename ... on SubIssueAddedEvent{createdAt actor{login} subIssue{number url}} ... on SubIssueRemovedEvent{createdAt actor{login} subIssue{number url}}}
     } } }
 }`
   for (let historyPages = 0; historyMore && !historyTruncated; historyPages++) {
@@ -806,4 +807,60 @@ export async function readIssueCloseEvents({ exec = execFileAsync, repoPath, ori
       createdAt: typeof event.created_at === 'string' ? event.created_at : null,
     }))
   return events
+}
+
+/**
+ * Write a formal child issue and link it as a native sub-issue of the parent.
+ * Used only by an already-authorized owner split; never edits the parent title/body/acceptance.
+ * Returns only identity facts; the caller re-reads the child through the normal read path.
+ */
+export async function createGitHubSubIssue({
+  exec = execFileAsync, repoPath, originUrl = null, parentRef, title, body = '',
+  env = process.env, ghPath = 'gh' } = {}) {
+  const { env: cleanEnv, route, helperConfigured } = await resolveGitHubCommandEnv({ exec, repoPath, host: parentRef.host, originUrl, env })
+  if (helperConfigured && !route) throw new IssueIntakeError('AUTH_ROUTE_UNSUPPORTED', '现有凭据路由不受支持，未回退到进程环境账号，无法创建拆分后的正式子单。')
+  const repo = `${parentRef.host}/${parentRef.owner}/${parentRef.repo}`
+  let response
+  try {
+    response = await exec(ghPath, ['issue', 'create', '--repo', repo, '--title', String(title ?? ''), '--body', String(body ?? '')], {
+      env: cleanEnv, timeout: 20_000, maxBuffer: 256 * 1024,
+    })
+  } catch (error) {
+    const code = typeof error?.code === 'number' ? `（gh 退出码 ${error.code}）` : ''
+    throw new IssueIntakeError('ISSUE_CREATE_FAILED', `创建拆分后的正式子单失败${code}；父单和已有范围未被修改。`)
+  }
+  if (response?.code) throw new IssueIntakeError('ISSUE_CREATE_FAILED', `创建拆分后的正式子单失败（gh 退出码 ${response.code}）；父单未被修改。`)
+  let childRef
+  try {
+    const created = parseIssueReference(String(response?.stdout ?? '').trim().split(/\s+/).find(token => /^https:\/\/github\.com\//.test(token)) ?? '')
+    if (created.repoKey !== parentRef.repoKey || created.number === parentRef.number) throw new Error('wrong repository or parent issue')
+    childRef = created
+  } catch {
+    throw new IssueIntakeError('ISSUE_CREATE_INVALID', '创建工单返回的链接无效、不属于原仓库或指向父单本身，未建立父子关系。')
+  }
+  const createdIssue = { ref: childRef, url: childRef.url }
+  const idsQuery = `query($owner:String!,$repo:String!,$issue:Int!,$sub:Int!){repository(owner:$owner,name:$repo){parent:issue(number:$issue){id} child:issue(number:$sub){id}}}`
+  let idsResponse
+  try {
+    idsResponse = await exec(ghPath, ['api', 'graphql', '-f', 'query=' + idsQuery, '-F', 'owner=' + parentRef.owner, '-F', 'repo=' + parentRef.repo, '-F', 'issue=' + parentRef.number, '-F', 'sub=' + childRef.number], {
+      env: cleanEnv, timeout: 10_000, maxBuffer: 256 * 1024,
+    })
+    if (idsResponse?.code) throw new Error('gh exit ' + idsResponse.code)
+    const parsed = JSON.parse(String(idsResponse?.stdout ?? ''))
+    const parentId = parsed?.data?.repository?.parent?.id
+    const childId = parsed?.data?.repository?.child?.id
+    if (typeof parentId !== 'string' || !parentId || typeof childId !== 'string' || !childId) throw new Error('missing issue node ids')
+    const linkMutation = `mutation($issueId:ID!,$subIssueId:ID!){addSubIssue(input:{issueId:$issueId,subIssueId:$subIssueId}){issue{number subIssues{totalCount}}}}`
+    const linkResponse = await exec(ghPath, ['api', 'graphql', '-f', 'query=' + linkMutation, '-F', 'issueId=' + parentId, '-F', 'subIssueId=' + childId], {
+      env: cleanEnv, timeout: 10_000, maxBuffer: 256 * 1024,
+    })
+    if (linkResponse?.code) throw new Error('gh exit ' + linkResponse.code)
+    const linked = JSON.parse(String(linkResponse?.stdout ?? ''))
+    if (!linked?.data?.addSubIssue?.issue) throw new Error('addSubIssue returned no issue')
+  } catch {
+    const error = new IssueIntakeError('ISSUE_SUBISSUE_LINK_FAILED', `正式子单 ${childRef.key} 已创建，但关联为原父单的原生子单失败；未把它纳入授权范围，需核对后重试。`)
+    error.createdIssue = createdIssue
+    throw error
+  }
+  return { ...createdIssue, linked: true, parentKey: parentRef.key }
 }

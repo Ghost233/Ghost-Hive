@@ -10,6 +10,7 @@
 import { execFileSync } from 'node:child_process'
 import { dispatchIssueExecution, syncExecution, readSessionEvents } from './execution.js'
 import { openCapacityBackfill } from './scheduler.js'
+import { evaluateOwnerArrangement, arrangementHoldOfEntry } from './owner/arrangement.js'
 import { openCapacitySettings } from './capacity-settings.js'
 import { heldFromExecutions, DEFAULT_CAPACITY } from './capacity.js'
 import { spaceLifecycleOf } from './lifecycle.js'
@@ -159,6 +160,8 @@ export function createCapacityService(ctx, deps, config = {}) {
   const capacityGate = settings ? createCapacityGate({ settings, executionStore }) : null
   const intakeStore = config.capacityIntakeStore ?? deps.intakeStore
   const offlineStore = config.offlineStore ?? deps.offlineStore ?? null
+  const arrangementStore = config.capacityArrangementStore ?? deps.arrangementStore ?? deps.ownerArrangementStore ?? null
+  const reworkStore = config.capacityReworkStore ?? deps.reworkStore ?? null
   const readIssue = typeof config.capacityReadIssue === 'function' ? config.capacityReadIssue : readGitHubIssue
   const expansionReadIssue = config.capacityExpansionReadIssue ?? config.capacityReadIssue ?? readGitHubIssue
   const expansionReadPage = config.capacityExpansionReadPage ?? config.capacityReadSubIssuesPage
@@ -678,6 +681,22 @@ export function createCapacityService(ctx, deps, config = {}) {
     confirmationOf,
     startAuthorizationOf,
     authorizationOf: startAuthorization ? (record => startAuthorization.peek(record)) : null,
+    // #161: summary tickets never execute; owner-sequenced/fresh work may wait
+    // behind real results or a repo rework backlog without touching resume seats.
+    admissionOf: typeof config.capacityAdmissionOverride === 'function'
+      ? config.capacityAdmissionOverride
+      : ({ entry, record, execution }) => {
+          if (!arrangementStore) return null
+          try {
+            const arrangement = typeof arrangementStore.findByTicket === 'function' ? arrangementStore.findByTicket(entry.key) : null
+            if (!arrangement) return null
+            if (arrangement.spaceId !== record.spaceId) return { reason: 'arrangement-unverified', code: 'ARRANGEMENT_ADMISSION_FAILED', detail: '负责人安排与工单所属空间不一致，暂不派发（失败关闭）。' }
+            const evaluated = evaluateOwnerArrangement({ arrangement, intakeStore, executionStore, reworkStore, now: new Date().toISOString() })
+            return arrangementHoldOfEntry(evaluated, entry, execution)
+          } catch (error) {
+            return { reason: 'arrangement-unverified', code: 'ARRANGEMENT_ADMISSION_FAILED', detail: `负责人安排门禁无法核实：${error?.message ?? error}；暂不派发（失败关闭）。` }
+          }
+        },
   }) : null
   if (!capacityBackfill) return { capacityBackfill: null, capacityService: null }
 
