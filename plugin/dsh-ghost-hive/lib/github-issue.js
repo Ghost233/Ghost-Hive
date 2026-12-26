@@ -893,3 +893,52 @@ export async function createGitHubSubIssue({
   }
   return { ...createdIssue, linked: true, parentKey: parentRef.key }
 }
+
+/** Create one standalone issue in the explicitly named target repository with the host gh adapter. */
+export async function createGitHubIssue({ exec = execFileAsync, repoPath, originUrl = null, ref, title, body = '', env = process.env, ghPath = 'gh' } = {}) {
+  const { env: cleanEnv, route, helperConfigured } = await resolveGitHubCommandEnv({ exec, repoPath, host: ref.host, originUrl, env })
+  if (helperConfigured && !route) {
+    const error = new IssueIntakeError('AUTH_ROUTE_UNSUPPORTED', '现有凭据路由不受支持，未回退到进程环境账号，无法在目标仓创建正式工单。')
+    error.preWrite = true
+    throw error
+  }
+  const repo = `${ref.host}/${ref.owner}/${ref.repo}`
+  let response
+  try {
+    response = await exec(ghPath, ['issue', 'create', '--repo', repo, '--title', String(title ?? ''), '--body', String(body ?? '')], {
+      env: cleanEnv, timeout: 20_000, maxBuffer: 256 * 1024,
+    })
+  } catch (error) {
+    const code = typeof error?.code === 'number' ? `（gh 退出码 ${error.code}）` : ''
+    throw new IssueIntakeError('ISSUE_CREATE_FAILED', `创建目标仓正式工单失败${code}；回执不明，需核对目标仓是否已产生工单。`)
+  }
+  if (response?.code) throw new IssueIntakeError('ISSUE_CREATE_FAILED', `创建目标仓正式工单失败（gh 退出码 ${response.code}）；回执不明，需核对目标仓是否已产生工单。`)
+  let created
+  try {
+    created = parseIssueReference(String(response?.stdout ?? '').trim().split(/\s+/).find(token => /^https:\/\/github\.com\//.test(token)) ?? '')
+    if (created.repoKey !== ref.repoKey) throw new Error('wrong repository')
+  } catch {
+    throw new IssueIntakeError('ISSUE_CREATE_INVALID', '创建目标仓工单返回的链接无效或不属于目标仓，回执不明，未纳入范围。')
+  }
+  return { ref: created, url: created.url, key: created.key }
+}
+
+/** Close one issue in its own repository with the host gh adapter. Callers must read back the issue state. */
+export async function closeGitHubIssue({ exec = execFileAsync, repoPath, originUrl = null, ref, env = process.env, ghPath = 'gh' } = {}) {
+  const { env: cleanEnv, route, helperConfigured } = await resolveGitHubCommandEnv({ exec, repoPath, host: ref.host, originUrl, env })
+  if (helperConfigured && !route) {
+    const error = new IssueIntakeError('AUTH_ROUTE_UNSUPPORTED', '现有凭据路由不受支持，未回退到进程环境账号，无法关闭原单。')
+    error.preWrite = true
+    throw error
+  }
+  const repo = `${ref.host}/${ref.owner}/${ref.repo}`
+  let response
+  try {
+    response = await exec(ghPath, ['issue', 'close', String(ref.number), '--repo', repo], { env: cleanEnv, timeout: 20_000, maxBuffer: 256 * 1024 })
+  } catch (error) {
+    const code = typeof error?.code === 'number' ? `（gh 退出码 ${error.code}）` : ''
+    throw new IssueIntakeError('ISSUE_CLOSE_FAILED', `关闭原单失败${code}；回执不明，需核对原单状态。`)
+  }
+  if (response?.code) throw new IssueIntakeError('ISSUE_CLOSE_FAILED', `关闭原单失败（gh 退出码 ${response.code}）；回执不明，需核对原单状态。`)
+  return { closed: true, ref }
+}

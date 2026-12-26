@@ -1329,7 +1329,8 @@ export function evaluatePlanConfirmation({ plan, acceptance = null, consultStatu
     const unavailable = unavailableOwnerReason({ repoKey: item.repoKey, ownerId: item.ownerId ?? owner?.id ?? null, displayName: owner?.displayName ?? null }, { unavailableOwners, consultStatus, planId: plan.planId })
     let state = 'awaiting-confirmation'
     let reason = '需要负责人逐单给出正式接单回执；消息送达或普通答复不等于确认。'
-    if (ticket?.accepted === true) { state = 'confirmed'; reason = null }
+    if (item.misassignmentHold?.active === true) { state = 'returned'; reason = item.misassignmentHold.reason ?? '负责人申请错派退回，等待项目主管核实。' }
+    else if (ticket?.accepted === true) { state = 'confirmed'; reason = null }
     else if (ticket?.result === 'deferred') { state = 'deferred'; reason = '负责人在正式回执中逐单标为待定。' }
     else if (ticket?.result === 'returned') { state = 'returned'; reason = '负责人在正式回执中逐单退回。' }
     else if (unavailable) { state = 'owner-unavailable'; reason = unavailable }
@@ -1374,13 +1375,13 @@ export function evaluatePlanConfirmation({ plan, acceptance = null, consultStatu
     }
     visiting.delete(item.key)
     entry.waitingFor = [...new Set(waitingFor)].sort()
-    if (!authorized) {
+    if (!authorized && entry.state !== 'returned') {
       entry.state = 'awaiting-authorization'
       entry.reason = '计划尚无开工授权；确认门不会重复索取开工授权，也不会派发。'
       resolved.set(item.key, false)
       return false
     }
-    if (entry.waitingFor.length > 0 && entry.state !== 'owner-unavailable') {
+    if (entry.waitingFor.length > 0 && entry.state !== 'owner-unavailable' && entry.state !== 'returned') {
       entry.state = 'awaiting-dependency'
       entry.reason = `仅真实前置等待：${entry.waitingFor.join(', ')}。`
       resolved.set(item.key, false)

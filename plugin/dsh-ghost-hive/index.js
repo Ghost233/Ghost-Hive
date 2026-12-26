@@ -73,6 +73,7 @@ import { createRepoDescriptionService, RepoDescriptionError, resolveBindInitSett
 import { matchRepoCheckInstruction, readDirectUserText } from './lib/repo/check-policy.js'
 import { executeDependencyVerification, renderDependencyVerification } from './lib/intake/dependency-verification.js'
 import { executeCancellationCoordination, renderCancellationCoordination } from './lib/intake/cancellation-coordination.js'
+import { executeMisassignmentReassignment, renderMisassignmentReassignment } from './lib/intake/misassignment.js'
 import { createReminderService } from './lib/reminders.js'
 import { createSupervisionService, resolveSupervisionConfig } from './lib/supervision-service.js'
 import { registerExecutionWait } from './lib/supervision/handoff.js'
@@ -81,7 +82,7 @@ import { createDiagnosisService, resolveDiagnosisConfig } from './lib/diagnosis.
 import { generateSpaceReport, authorizeReportCaller } from './lib/report.js'
 import { createPeriodicReportService, normalizeIntervalMinutes, matchPeriodicInstruction, filterStatusForCaller } from './lib/periodic-report.js'
 import { createDiscoveryService, createGhDiscoveryAdapter, matchDiscoveryInstruction, matchDiscoveryModeInstruction, startDiscoveryLoop } from './lib/discover/index.js'
-import { parseIssueReference, readCurrentTurnUserText, readGitHubIssue, analyzeRecoveryInstruction } from './lib/github-issue.js'
+import { parseIssueReference, readCurrentTurnUserText, readGitHubIssue, createGitHubIssue, closeGitHubIssue, analyzeRecoveryInstruction } from './lib/github-issue.js'
 import { openInboxReadStore } from './lib/inbox-reads.js'
 import { RETENTION_SWEEP_MS, sweepHistory } from './lib/retention.js'
 import { createDecisionService } from './lib/decisions.js'
@@ -2393,6 +2394,52 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         intakeStore, consult, executionStore, agent: exec.agent,
         reference: args.reference, requestId: args.requestId ?? null, resolution: args.resolution ?? null,
         readIssue: typeof config?.dependencyReadIssue === 'function' ? config.dependencyReadIssue : readGitHubIssue,
+      })
+    },
+  }))
+  svc('tools').register(defineTool({
+    name: 'hive_reassign_misassignment',
+    description: 'Misassignment return and in-scope reassignment (#203). A misassigned repo current owner session reports the original ticket and reason (action=report); the project manager main session verifies and reassigns within the original scope (action=reassign). Original repo is held against duplicate execution while other ready tickets continue. Migration, issue creation and closing are each authorized separately; out-of-scope, uncertain or business-tradeoff cases are handed to the user without scope changes.',
+    parameters: {
+      reference: { type: 'string', required: true, description: 'Root iteration issue reference, or the misassigned ticket reference.' },
+      action: { type: 'string', description: 'report (owner explains reason and returns original ticket) or reassign (manager verifies and reassigns). Inferred from reason/resolution when omitted.' },
+      issueKey: { type: 'string', description: 'Full reference of the original misassigned ticket (退回理由对应的原单).' },
+      reason: { type: 'string', description: 'Misassignment reason supplied by the owner (required for report).' },
+      targetRepoKey: { type: 'string', description: 'Suggested or verified target repository key (full host/owner/repo or owner/repo).' },
+      requestId: { type: 'string', description: 'Stable return record id to verify/reassign.' },
+      resolution: { type: 'object', additionalProperties: true, description: 'Manager verification: {verified, inScope, uncertain, businessTradeoff, reason, targetRepoKey, existingTargetKey}.' },
+      createIssue: { type: 'boolean', description: 'Request creating a new target-repo issue (independently authorized by current user turn).' },
+      createTitle: { type: 'string', description: 'Optional title for the newly created target-repo issue.' },
+      createBody: { type: 'string', description: 'Optional body for the newly created target-repo issue.' },
+      closeOriginal: { type: 'boolean', description: 'Request closing the original misassigned ticket (independently authorized by explicit close instruction for that ticket).' },
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true, properties: { reference: { type: 'string', required: true }, action: { type: 'string', required: true }, changed: { type: 'boolean', required: true }, returns: { type: 'array', required: true } } },
+      render: (_args, value) => [{ type: 'text', text: renderMisassignmentReassignment(value) }],
+    },
+    async execute(args, exec) {
+      return executeMisassignmentReassignment({
+        listSpaces: () => store.listSpaces(),
+        canAct: canActInSpace,
+        workspaceRegistry: svc('workspaceRegistry'),
+        intakeStore, executionStore, consult,
+        agent: exec.agent,
+        reference: args.reference,
+        action: args.action ?? null,
+        issueKey: args.issueKey ?? null,
+        reason: args.reason ?? null,
+        targetRepoKey: args.targetRepoKey ?? null,
+        requestId: args.requestId ?? null,
+        resolution: args.resolution ?? null,
+        createIssue: args.createIssue === true,
+        createTitle: args.createTitle ?? null,
+        createBody: args.createBody ?? null,
+        closeOriginal: args.closeOriginal === true,
+        readIssue: typeof config?.dependencyReadIssue === 'function' ? config.dependencyReadIssue : readGitHubIssue,
+        issueCreator: createGitHubIssue,
+        issueCloser: closeGitHubIssue,
+        exec: typeof config?.misassignmentExec === 'function' ? config.misassignmentExec : undefined,
+        policyProvider: () => openStartAuthorizationStore({ filePath: path.join(stateDir, 'start-authorization.json') }).policy(),
       })
     },
   }))

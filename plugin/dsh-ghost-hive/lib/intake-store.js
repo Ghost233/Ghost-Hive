@@ -1412,6 +1412,41 @@ export function openIntakeStore(filePath) {
      * Cancellation only changes the named scope: the intake record, its takeover, start intent,
      * plan and activity stay on disk, marked cancelled instead of deleted.
      */
+    /** Atomic CAS write for misassignment hold/resolution records and newly linked target-repo child tickets. */
+    applyMisassignmentReassignment({ space, rootRef, sessionId, expectedPlan = null, nextPlan, children = [], summary = {} }) {
+      const next = structuredClone(document)
+      const root = findIn(next, rootRef)
+      if (!root) throw new IntakeStoreError('ITERATION_NOT_FOUND', `工单 ${rootRef.key} 尚未被 Hive 接管。`)
+      if (root.spaceId !== space.id) throw new IntakeStoreError('SPACE_OWNERSHIP_CONFLICT', `工单 ${rootRef.key} 属于空间「${root.spaceName}」，不能跨空间重分配。`)
+      if (!root.plan) throw new IntakeStoreError('ITERATION_PLAN_MISSING', `工单 ${rootRef.key} 没有执行计划。`)
+      if (expectedPlan !== null && JSON.stringify(root.plan) !== expectedPlan) {
+        throw new IntakeStoreError('MISASSIGNMENT_PLAN_CONFLICT', '错派重分配期间计划已变化，未写入旧结果，请重新读取核实。')
+      }
+      const at = new Date().toISOString()
+      root.plan = structuredClone(nextPlan)
+      root.activity.push({ type: 'misassignment-update', at, sessionId, summary: structuredClone(summary), id: newActivityId() })
+      root.updatedAt = at
+      const added = []
+      for (const child of children) {
+        const existingRecord = findIn(next, child.ref)
+        if (existingRecord && (existingRecord.spaceId !== space.id || (existingRecord.parentKey && existingRecord.parentKey !== rootRef.key) || existingRecord.plan || existingRecord.role === 'root')) {
+          throw new IntakeStoreError('TICKET_OWNERSHIP_CONFLICT', `工单 ${child.ref.key} 已有独立归属，不能并入错派承接范围。`)
+        }
+        upsert(next, {
+          space, ref: child.ref, issue: child.issue, sessionId, model: null,
+          startRequested: child.inheritedStart === true, startSource: child.startSource ?? null, startSessionId: sessionId,
+          parentKey: rootRef.key, directParentKey: child.parentKey ?? rootRef.key,
+          role: 'child', queue: child.item.queue ?? null, claimMainSession: false,
+        })
+        const stored = findIn(next, child.ref)
+        if (stored && !existingRecord) {
+          stored.activity.push({ type: 'misassignment-added', at, sessionId, requestId: child.requestId ?? null, sourceIssueKey: child.sourceIssueKey ?? null, rootKey: rootRef.key, id: newActivityId() })
+          added.push(child.ref.key)
+        }
+      }
+      commit(next)
+      return { root: structuredClone(root), added }
+    },
     adjustScope({ space, rootRef, changes, sessionId, model = null, claimMainSession = true }) {
       const next = structuredClone(document)
       const root = findIn(next, rootRef)
