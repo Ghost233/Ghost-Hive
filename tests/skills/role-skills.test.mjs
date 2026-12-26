@@ -52,6 +52,10 @@ test('role Skill files ship for manager and owner with bounded, actionable proto
   }
   assert.ok(manager.includes('只有这些事交用户决定'))
   assert.ok(manager.includes('不绕过 #145'))
+  assert.match(manager, /交接.*结束当前回合.*空闲/)
+  assert.match(manager, /持续目标.*轮询/)
+  assert.match(manager, /集成交接.*核对.*候选.*合入授权/)
+  assert.match(manager, /负责人.*主管空闲.*交付/)
   assert.ok(manager.includes('不要要求用户把正文复制到聊天里'))
   // Owner: receives raw entry, arranges per ticket, structured receipt rules, no user re-narration.
   for (const needle of ['[HIVE-PLAN-HANDOFF]', '原始入口', '逐单核对并安排', 'splitSummary', 'planReceipt', 'accepted', 'deferred', 'returned', '无需用户再次叙述需求', '无需用户逐个寻找执行会话', 'HIVE-REPLY', 'HIVE-REPO-NOTE', '只读原生会话']) {
