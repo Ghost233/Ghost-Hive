@@ -107,6 +107,75 @@ export function projectPendingActions({ intakes = [], executions = [] } = {}) {
   })
 }
 
+function workRecordCompleted(record) {
+  return {
+    title: record.title ?? null,
+    summary: record.summary ?? null,
+    tradeoffs: Array.isArray(record.tradeoffs) ? [...record.tradeoffs] : [],
+    version: record.version ? structuredClone(record.version) : null,
+    verification: structuredClone(record.verification ?? []),
+    evidence: structuredClone(record.evidence ?? []),
+  }
+}
+
+/**
+ * Current user-pending work-record gaps join the SAME inbox projection as
+ * other actionable rows. They are durable until the underlying record changes;
+ * a decision here never releases a prohibition or retries a write by itself.
+ */
+export function projectWorkRecordGaps({ workRecords = [], intakes = [] } = {}) {
+  const intakeByKey = new Map(intakes.map(record => [record.repoKey + '#' + record.number, record]))
+  const items = []
+  for (const record of Array.isArray(workRecords) ? workRecords : []) {
+    if (!record || !['prohibited', 'needs-decision'].includes(record.status) || !record.gap) continue
+    const issueKey = record.issueKey
+    if (typeof issueKey !== 'string' || typeof record.workKey !== 'string') continue
+    const intake = intakeByKey.get(issueKey) ?? null
+    const completed = workRecordCompleted(record)
+    const version = [record.version?.branch, record.version?.commit, record.version?.label].filter(Boolean).join(' · ')
+    const evidence = [
+      '缺口 ' + record.gap.code,
+      '记录 ' + record.workKey + ' · ' + record.status,
+      '已完成：' + (record.title ?? issueKey),
+    ]
+    if (record.summary) evidence.push('摘要：' + record.summary)
+    if (version) evidence.push('版本：' + version)
+    if (record.verification?.length) evidence.push('验证：' + record.verification.map(entry => (entry.command ? entry.command + ' → ' : '') + entry.result).join('；'))
+    items.push({
+      id: issueKey + '/work-record/' + record.workKey,
+      at: record.updatedAt ?? record.createdAt ?? null,
+      lane: 'action',
+      current: true,
+      type: 'work-record-gap',
+      issueKey,
+      repoKey: record.ref?.repoKey ?? intake?.repoKey ?? null,
+      number: record.ref?.number ?? intake?.number ?? null,
+      spaceId: record.spaceId ?? intake?.spaceId ?? null,
+      spaceName: intake?.spaceName ?? null,
+      title: record.title ?? intake?.title ?? null,
+      url: record.ref?.url ?? intake?.url ?? null,
+      sessionId: null,
+      model: null,
+      major: {
+        expectation: '已完成的工作成果按有效权限留档到受管工单',
+        change: '工作记录未写入（' + record.status + '）：' + record.gap.message,
+        action: '集中处理此缺口或重新提交；待决不会自动绕过禁止、权限或不可用等待',
+        evidence,
+      },
+      workRecord: {
+        workKey: record.workKey,
+        status: record.status,
+        gap: { ...record.gap },
+        completed,
+      },
+    })
+  }
+  return items.sort((a, b) => {
+    const byAt = String(b.at ?? '').localeCompare(String(a.at ?? ''))
+    return byAt !== 0 ? byAt : String(a.id).localeCompare(String(b.id))
+  })
+}
+
 // 简单明确的事项提供固定的业务方案；它们只是记录用户的选择，不会授予
 // DSH 工具权限、不会扩容，也不会自行执行。复杂事项仍可打开来源会话/工单或
 // 带草稿找总管讨论。
@@ -117,6 +186,7 @@ export const DECISION_OPTIONS = {
   'start-requested': [{ key: 'dispatch', label: '继续派发' }, { key: 'hold', label: '暂缓' }],
   'seat-held': [{ key: 'wait', label: '等待交付' }, { key: 'hold', label: '暂缓' }],
   'issue-closed': [{ key: 'settle', label: '核对并收尾' }, { key: 'reopen', label: '保留待核实' }],
+  'work-record-gap': [{ key: 'retry', label: '重新尝试写回一次' }, { key: 'hold', label: '暂缓处理' }],
 }
 
 // 只有真正受正式名额影响的待决事项才显示满额等待原因；工单关闭等事项与容量无关。
@@ -168,7 +238,7 @@ function makeDecorator({ decisions = null, managers = null, capacityFull = false
  * @param nowMs current time in ms
  * @param retentionMs history horizon (default 30 days)
  */
-export function buildInboxSnapshot({ intakes = [], executions = [], supervisionEntries = [], discovery = null, reminderLedger = null, readLedger = null, alertLedger = null, decisions = null, managerBySpace = null, capacitySnapshot = null, nowMs = Date.now(), retentionMs = HISTORY_RETENTION_MS } = {}) {
+export function buildInboxSnapshot({ intakes = [], executions = [], supervisionEntries = [], discovery = null, reminderLedger = null, readLedger = null, alertLedger = null, decisions = null, managerBySpace = null, capacitySnapshot = null, workRecords = [], nowMs = Date.now(), retentionMs = HISTORY_RETENTION_MS } = {}) {
   const executionByKey = new Map(executions.map(record => [String(record.issueKey), record]))
   const ledger = reminderLedger instanceof Map ? reminderLedger : null
   const managers = managerBySpace instanceof Map ? managerBySpace : null
@@ -251,9 +321,13 @@ export function buildInboxSnapshot({ intakes = [], executions = [], supervisionE
   const visibleActionIds = new Set(events.filter(event => event.lane === 'action').map(event => event.id))
   // 过期历史消失后仍可独立处理的当前行：复用同一装饰（决定/已读/总管/满额），
   // 但不附提醒视图，也绝不因此回到旧历史或时间线。
-  const pending = projectPendingActions({ intakes, executions })
+  const pending = [...projectPendingActions({ intakes, executions }), ...projectWorkRecordGaps({ workRecords, intakes })]
     .filter(item => !visibleActionIds.has(item.id))
     .map(item => decorateEvent(item))
+    .sort((a, b) => {
+      const byAt = String(b.at ?? '').localeCompare(String(a.at ?? ''))
+      return byAt !== 0 ? byAt : String(a.id).localeCompare(String(b.id))
+    })
   filters.action += pending.length
 
   // 提醒历史：重大/待办事件各自的首次提醒状态。已处理的重大事件仍保留在

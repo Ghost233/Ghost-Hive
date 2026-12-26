@@ -211,6 +211,8 @@ function authorize(options, ref, sessionId, { forWrite, requestedRole = null, tr
     : routeFor(options, ref, repo, selected, context, headerCwd)
 
   if (forWrite) {
+    assertHostScopeAndTakeover(options, intake, ref, space)
+    if (execution?.authorizationStop?.active) throw new WorkRecordError('WORK_RECORD_AUTHORIZATION_REVOKED', '开工授权已收紧，禁止写回工作评论。')
     const state = spaceLifecycleOf(space)
     if (state === 'paused') throw new WorkRecordError('SPACE_PAUSED', `空间「${space.name}」已暂停，不追加工作评论。`)
     if (state === 'archived') throw new WorkRecordError('SPACE_ARCHIVED', `空间「${space.name}」已归档，不追加工作评论。`)
@@ -231,6 +233,129 @@ function authorize(options, ref, sessionId, { forWrite, requestedRole = null, tr
     }
   }
   return { ...context, role: selected.role, source: selected.source, route }
+}
+
+function assertHostScopeAndTakeover(options, intake, ref, space) {
+  if (intake.spaceId !== space.id || intake.repoKey !== ref.repoKey || intake.number !== ref.number) {
+    throw new WorkRecordError('WORK_RECORD_TAKEOVER_INVALID', '当前接管记录与目标工单或空间归属不一致，不自动补写工作评论。')
+  }
+  if (intake.takeover && intake.takeover.state !== 'taken-over') {
+    throw new WorkRecordError('WORK_RECORD_TAKEOVER_INVALID', '当前接管记录已失效，不自动补写工作评论。')
+  }
+  if (intake.scope && intake.scope.state !== 'active') {
+    throw new WorkRecordError('WORK_RECORD_SCOPE_CANCELLED', '当前工单范围已取消或停用，不自动补写工作评论。')
+  }
+  if (typeof intake.parentKey !== 'string' || !intake.parentKey || intake.parentKey === ref.key) return
+  let root
+  try { root = options.intakeStore?.getTakeover?.(parseWorkReference(intake.parentKey)) }
+  catch { root = null }
+  if (!root) throw new WorkRecordError('WORK_RECORD_TAKEOVER_INVALID', '当前工单所属根迭代记录缺失或无效，不自动补写工作评论。')
+  if (root.scope && root.scope.state !== 'active') {
+    throw new WorkRecordError('WORK_RECORD_SCOPE_CANCELLED', '所属根迭代范围已取消或停用，不自动补写工作评论。')
+  }
+  if (!Array.isArray(root.plan?.items)) return
+  const item = root.plan.items.find(entry => entry?.key === ref.key)
+  if (!item) throw new WorkRecordError('WORK_RECORD_SCOPE_EXCLUDED', '当前工单不在所属根迭代执行计划中，不自动补写工作评论。')
+  if (item.cancelled === true) throw new WorkRecordError('WORK_RECORD_SCOPE_CANCELLED', '当前工单在所属根迭代计划中已取消，不自动补写工作评论。')
+  if (item.included === false) throw new WorkRecordError('WORK_RECORD_SCOPE_EXCLUDED', '当前工单已被所属根迭代计划明确排除，不自动补写工作评论。')
+}
+
+const PRE_ACTIVE_EXECUTION_STATUSES = new Set(['preparing', 'prepared', 'dispatched'])
+
+// Host-driven recovery has no model/session turn to impersonate. Direct active
+// work uses its held seat; durable continuation after normal settle verifies the
+// record's original authority/provenance against the current management facts,
+// route and account before writing anything.
+function authorizeHost(options, ref, { forWrite, record = null } = {}) {
+  const context = managedContext(options, ref)
+  const { intake, space, execution } = context
+  if (options.lifecycleGate && typeof options.lifecycleGate.canAct === 'function' && !options.lifecycleGate.canAct()) {
+    throw new WorkRecordError('HOST_LIFECYCLE_INACTIVE', 'Host 生命周期门未开启，不自动补写工作评论。')
+  }
+  const repo = boundRepoFor(space, ref)
+  if (!repo) throw new WorkRecordError('WORK_RECORD_ROUTE_MISMATCH', '空间绑定中没有与目标工单匹配的 GitHub 仓库，不能自动恢复。')
+  const account = repo.account
+  if (!account || account.status !== 'verified' || typeof account.login !== 'string' || !account.login.trim()
+    || (account.host && account.host.toLowerCase() !== ref.host.toLowerCase())) {
+    throw new WorkRecordError('WORK_RECORD_ACCOUNT_MISMATCH', '仓库绑定账号未核实或与当前 GitHub 主机不符，不能自动恢复。')
+  }
+  const managerSessionId = space.managerSessionId || intake.mainSessionId || null
+  const activeStatuses = new Set(['active', 'waiting-input', 'waiting-verification'])
+  const heldSeat = execution && Array.isArray(execution.seats) ? execution.seats.at(-1) : null
+  const activeHeld = Boolean(execution && activeStatuses.has(execution.status) && heldSeat?.status === 'held')
+  const normallySettled = Boolean(execution && execution.status === 'settled' && heldSeat?.status === 'released')
+  let basis = null
+  if (forWrite) {
+    const state = spaceLifecycleOf(space)
+    if (state === 'paused') throw new WorkRecordError('SPACE_PAUSED', '空间已暂停，不自动写回工作评论。')
+    if (state === 'archived') throw new WorkRecordError('SPACE_ARCHIVED', '空间已归档，不自动写回工作评论。')
+    if (intake.startIntent?.requested !== true) throw new WorkRecordError('WORK_RECORD_NOT_STARTED', '工单仅接管、未获明确开工授权，不自动写回工作评论。')
+    if (intake.hold?.active === true || typeof intake.queue?.hold === 'string' || intake.startIntent?.revoked === true) {
+      throw new WorkRecordError('WORK_RECORD_AUTHORIZATION_REVOKED', '工单授权已被撤销、暂缓或 hold，不自动写回工作评论。')
+    }
+    if (execution?.manualGate?.active === true) throw new WorkRecordError('WORK_RECORD_MANUALLY_STOPPED', '工单处于人工停止或人工提问门闩，不自动写回工作评论。')
+    if (execution?.authorizationStop?.active) throw new WorkRecordError('WORK_RECORD_AUTHORIZATION_REVOKED', '开工授权已收紧，禁止自动补写。')
+    assertHostScopeAndTakeover(options, intake, ref, space)
+    if (record?.origin) {
+      const origin = record.origin
+      const fail = message => { throw new WorkRecordError('WORK_RECORD_CONTINUATION_UNAUTHORIZED', message) }
+      if (!origin || typeof origin !== 'object' || Array.isArray(origin) || !['executor', 'manager', 'owner', 'reviewer', 'arbiter'].includes(origin.kind)) fail('原工作记录缺少可核实的授权来源，不能自动续传。')
+      if (origin.sessionId !== record.createdBy || origin.spaceId !== intake.spaceId || record.spaceId !== intake.spaceId
+        || origin.issueKey !== ref.key || origin.repoKey !== ref.repoKey || record.ref?.key !== ref.key) fail('原工作记录的空间、工单或创建来源与持久登记不一致，不能自动续传。')
+      if (origin.kind === 'executor') {
+        if (!execution || execution.spaceId !== intake.spaceId || execution.repoKey !== intake.repoKey || execution.issueKey !== ref.key || execution.number !== ref.number) fail('原执行记录对应的当前执行登记缺失或归属已变化，不能自动续传。')
+        if (execution.sessionId !== origin.sessionId || execution.sessionId !== record.createdBy
+          || (execution.originalSessionId ?? null) !== (origin.originalSessionId ?? null)
+          || (execution.id ?? null) !== (origin.executionId ?? null)) fail('原工作记录已发生转交或当前执行者已变化，旧执行者与自动路径都不能续写。')
+        if (activeHeld && !isCurrentExecutor(execution, intake, record.createdBy)) fail('原记录创建者不是当前具席执行者，不能自动续传。')
+        if (typeof execution.worktreePath !== 'string' || !execution.worktreePath || !fs.existsSync(execution.worktreePath)) throw new WorkRecordError('WORK_RECORD_ROUTE_MISMATCH', '宿主自动恢复找不到登记的执行工作树，未写入。')
+        if (typeof origin.worktreePath !== 'string' || canonicalPath(origin.worktreePath) !== canonicalPath(execution.worktreePath)) throw new WorkRecordError('WORK_RECORD_ROUTE_MISMATCH', '原工作记录的执行路由与当前登记不一致，未写入。')
+        basis = 'executor'
+      } else {
+        if (!record.createdBy || record.role !== origin.kind || record.source?.sessionId !== record.createdBy) fail('角色记录缺少原始绑定。')
+        const bindings = boundRoleBindings(options, ref, { ...context, repo }, record.createdBy)
+        const matching = bindings.find(item => item.role === origin.kind && JSON.stringify(item.source.binding) === JSON.stringify(record.source.binding))
+        if (!matching) fail('原始角色、审查轮次或仲裁依据已变化，不自动补写。')
+        basis = matching
+      }
+    } else if (activeHeld) {
+      if (record && isCurrentExecutor(execution, intake, record.createdBy)) basis = 'executor'
+      else if (record && managerSessionId && record.createdBy === managerSessionId) basis = 'manager'
+      else if (record) throw new WorkRecordError('WORK_RECORD_CONTINUATION_UNAUTHORIZED', '原工作记录缺少可核实的授权来源，不能自动续传。')
+      else basis = 'executor'
+    } else if (record) {
+      throw new WorkRecordError('WORK_RECORD_CONTINUATION_UNAUTHORIZED', '原工作记录缺少停稳后的持久授权来源，不能自动续传。')
+    } else {
+      throw new WorkRecordError('WORK_RECORD_EXECUTION_INACTIVE', '执行尚未进入活动阶段、已终止或席位已释放，不自动写回工作评论。')
+    }
+    if (execution && !activeHeld && !normallySettled) {
+      if (PRE_ACTIVE_EXECUTION_STATUSES.has(execution.status)) {
+        throw new WorkRecordError('WORK_RECORD_EXECUTION_NOT_ACTIVE', '执行尚未进入具席活动阶段，暂不自动补写工作评论。')
+      }
+      throw new WorkRecordError('WORK_RECORD_EXECUTION_NOT_SETTLED', '执行终态不是正常停稳（settled 且席位正常释放），不自动补写工作评论。')
+    }
+  } else {
+    basis = record?.origin?.kind ?? (execution ? 'executor' : 'manager')
+  }
+  let routeRepoPath
+  if (basis === 'executor') {
+    if (!execution) throw new WorkRecordError('WORK_RECORD_ROUTE_MISMATCH', '宿主自动恢复缺少原执行路由，未写入。')
+    if (typeof execution.worktreePath !== 'string' || !execution.worktreePath || !fs.existsSync(execution.worktreePath)) {
+      throw new WorkRecordError('WORK_RECORD_ROUTE_MISMATCH', '宿主自动恢复找不到登记的执行工作树，未写入。')
+    }
+    routeRepoPath = execution.worktreePath
+  } else if (basis && typeof basis === 'object') {
+    const route = routeFor(options, ref, repo, basis, context, record.origin.workspacePath)
+    return { ...context, route }
+  } else {
+    throw new WorkRecordError('WORK_RECORD_CONTINUATION_UNAUTHORIZED', '无法核实原工作记录的授权来源，未写入。')
+  }
+  return { ...context, route: { repoPath: routeRepoPath, expectedLogin: account.login } }
+}
+
+function authorizeActor(options, ref, actor, { forWrite }) {
+  if (actor?.system === true) return authorizeHost(options, ref, { forWrite, record: actor.record ?? null })
+  return authorize(options, ref, actor?.sessionId, { forWrite, requestedRole: actor?.requestedRole, trustedActor: actor?.trustedActor, actionReceipt: actor?.actionReceipt })
 }
 
 const POLICY_ACTIONS = new Set(['work-comment', 'append-work-comment', 'comment', 'work-record', '*'])
@@ -284,7 +409,7 @@ function matchProhibition(policy, ref) {
     || (entry.scope === 'issue' && entry.target === issue)) ?? null
 }
 
-function gapOf(code, message) { return { code, message } }
+function gapOf(code, message, extra = {}) { return { code, message, ...extra } }
 
 function resultFor(status, { verified, reused, wrote, record, gap, redacted }) {
   return {
@@ -294,15 +419,31 @@ function resultFor(status, { verified, reused, wrote, record, gap, redacted }) {
   }
 }
 
-function newRecord(ref, intake, prepared, sessionId, now) {
+function recordOrigin(auth, ref, sessionId) {
+  const { intake, execution, route } = auth
+  if (auth.role === 'execution' && execution && isCurrentExecutor(execution, intake, sessionId)) {
+    return {
+      kind: 'executor', sessionId, spaceId: intake.spaceId, issueKey: ref.key, repoKey: ref.repoKey,
+      executionId: execution.id ?? null, originalSessionId: execution.originalSessionId ?? null,
+      worktreePath: route.repoPath,
+    }
+  }
+  return {
+    kind: auth.role, sessionId, spaceId: intake.spaceId, issueKey: ref.key, repoKey: ref.repoKey,
+    workspacePath: auth.role === 'manager' && auth.space.homeRepoMode ? auth.space.homeRepo?.workspacePath : route.repoPath,
+  }
+}
+
+function newRecord(ref, auth, prepared, sessionId, now) {
   return {
     workKey: prepared.workKey, issueKey: ref.key,
     ref: { host: ref.host, owner: ref.owner, repo: ref.repo, number: ref.number, repoKey: ref.repoKey, key: ref.key, url: `https://${ref.host}/${ref.owner}/${ref.repo}/issues/${ref.number}` },
-    spaceId: intake.spaceId, role: prepared.role, kind: prepared.kind, node: prepared.node, source: prepared.source,
+    spaceId: auth.intake.spaceId, role: prepared.role, kind: prepared.kind, node: prepared.node, source: prepared.source,
     action: prepared.action, receiptId: prepared.receiptId,
     title: prepared.title, summary: prepared.summary, tradeoffs: prepared.tradeoffs, version: prepared.version,
     verification: prepared.verification, evidence: prepared.evidence, nextSteps: prepared.nextSteps, blockers: prepared.blockers,
     markdown: prepared.markdown, digest: prepared.digest, contentDigest: prepared.contentDigest, redacted: prepared.redacted,
+    origin: recordOrigin(auth, ref, sessionId),
     status: 'deferred', gap: null, receipt: null, candidate: null, absenceChecks: 0, baselineCommentIds: [], pendingWrite: false,
     attempts: [], createdAt: now, updatedAt: now, createdBy: sessionId, verifiedAt: null, verifiedBySession: null,
   }
@@ -377,35 +518,65 @@ function safeErrorCode(error) {
   return error instanceof WorkRecordGitHubError ? error.code : 'github-unavailable'
 }
 
-export async function executeRecordWork(options) {
-  const trustedActor = options.trustedActor ?? null
-  const sessionId = trustedActor ? null : requireSession(options.agent)
-  const ref = parseWorkReference(options.reference)
-  const policy = normalizePolicy(options.policy)
-  const requestedRole = normalizeRoleToken(options.role)
-  if (options.role !== undefined && options.role !== null && options.role !== '' && !requestedRole) throw new WorkRecordError('INVALID_WORK_RECORD', '未知的工作记录角色：' + String(options.role).slice(0, 40))
-  const hostActionReceipt = options.hostActionReceipt && options.hostResult?.success === true ? { ...options.hostActionReceipt } : null
-  const initialAuth = authorize(options, ref, sessionId, { forWrite: true, requestedRole, trustedActor, actionReceipt: Boolean(hostActionReceipt) })
-  const source = { ...initialAuth.source, ...(hostActionReceipt ? { hostAction: { action: hostActionReceipt.action, receiptId: hostActionReceipt.receiptId, observedAt: options.hostActionReceipt.observedAt ?? null, success: true } } : {}) }
-  const prepared = prepareWorkRecord(ref, options, { role: initialAuth.role, source, hostActionReceipt })
-  const ghOptions = { exec: options.exec, env: options.env ?? process.env, ghPath: options.ghPath ?? 'gh', repoPath: initialAuth.route.repoPath, expectedLogin: initialAuth.route.expectedLogin, originUrl: options.originUrl ?? null, ref }
-  const now = () => new Date().toISOString()
+// GitHub outages stay deferred by default; only a sustained inability to reach
+// GitHub becomes one user-facing pending item (never an infinite auto-retry).
+const DEFAULT_UNAVAILABLE_WAIT_MS = 24 * 60 * 60 * 1000
 
-  return withIssueLock(ref.key, async () => {
-    const { intake } = authorize(options, ref, sessionId, { forWrite: true, requestedRole, trustedActor, actionReceipt: Boolean(hostActionReceipt) })
-    let record = options.workStore.get(ref.key, prepared.workKey)
-    const createdAt = now()
-    if (!record) record = newRecord(ref, intake, prepared, sessionId, createdAt)
+function unavailableWaitMs(options) {
+  const value = options.workRecordUnavailableAfterMs
+  if (value === undefined) return DEFAULT_UNAVAILABLE_WAIT_MS
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) throw new WorkRecordError('INVALID_WORK_RECORD', 'workRecordUnavailableAfterMs 必须是非负有限毫秒数。')
+  return value
+}
 
+function deferUnavailable({ options, record, now, code, message }) {
+  const at = now()
+  const since = typeof record.unavailableSince === 'string' ? record.unavailableSince : at
+  const elapsed = Date.parse(at) - Date.parse(since)
+  if (Number.isFinite(elapsed) && elapsed >= unavailableWaitMs(options)) {
+    touch(record, at, {
+      status: 'needs-decision', unavailableSince: since,
+      gap: gapOf('github-unavailable-long', 'GitHub 持续不可用且已超过等待上限，未写入评论；已集中转用户待决，保留已完成事实，等待人工决定后重新提交。'),
+    })
+    options.workStore.save(record)
+    return resultFor('needs-decision', { record, gap: record.gap, redacted: record.redacted })
+  }
+  touch(record, at, { status: 'deferred', unavailableSince: since, gap: gapOf(code, message) })
+  options.workStore.save(record)
+  return resultFor('deferred', { record, gap: record.gap, redacted: record.redacted })
+}
+
+function completedFacts(record) {
+  return {
+    summary: record.summary,
+    tradeoffs: [...(record.tradeoffs ?? [])],
+    version: record.version ? structuredClone(record.version) : null,
+    verification: structuredClone(record.verification ?? []),
+    evidence: structuredClone(record.evidence ?? []),
+  }
+}
+
+function pendingItem(record) {
+  return {
+    issueKey: record.issueKey,
+    reference: `${record.ref.owner}/${record.ref.repo}#${record.ref.number}`,
+    recordKey: record.workKey,
+    status: record.status,
+    gap: record.gap ? { ...record.gap } : null,
+    title: record.title,
+    completed: completedFacts(record),
+  }
+}
+
+async function deliverRecord({ options, ref, actor, record, ghOptions, policy, now }) {
+    const sessionId = actor?.sessionId ?? null
     // An already verified or receipt-backed record is only reconciled by reading, never rewritten.
-    if (!record.receipt) {
-      const prohibited = matchProhibition(policy, ref)
-      if (prohibited) {
-        const message = prohibited.reason || '该工单/仓库/全局策略明确禁止追加工作评论，未写入。'
-        touch(record, now(), { status: 'prohibited', gap: gapOf('explicit-prohibition', message) })
-        options.workStore.save(record)
-        return resultFor('prohibited', { record, gap: record.gap, redacted: record.redacted })
-      }
+    const prohibited = !record.receipt ? matchProhibition(policy, ref) : null
+    if (prohibited && !hasUncertainWrite(record)) {
+      const message = prohibited.reason || '该工单/仓库/全局策略明确禁止追加工作评论，未写入。'
+      touch(record, now(), { status: 'prohibited', gap: gapOf('explicit-prohibition', message) })
+      options.workStore.save(record)
+      return resultFor('prohibited', { record, gap: record.gap, redacted: record.redacted })
     }
 
     let preflight
@@ -430,9 +601,7 @@ export async function executeRecordWork(options) {
           options.workStore.save(record)
           return resultFor('needs-decision', { record, gap, redacted: record.redacted })
         }
-        touch(record, now(), { status: 'deferred', gap: gapOf('github-unavailable', `GitHub 预检暂不可用（${safeErrorCode(error)}），已暂存待写入，不会盲写。`) })
-        options.workStore.save(record)
-        return resultFor('deferred', { record, gap: record.gap, redacted: record.redacted })
+        return deferUnavailable({ options, record, now, code: 'github-unavailable', message: `GitHub 预检暂不可用（${safeErrorCode(error)}），已暂存待写入，不会盲写。` })
       }
       touch(record, now(), { status: 'unverified', gap: gapOf('receipt-unconfirmed', '已有评论回执但读回暂不可用，保留待核实，不重复写入。') })
       options.workStore.save(record)
@@ -442,7 +611,7 @@ export async function executeRecordWork(options) {
     if (record.receipt) {
       const checked = evaluateReceipt(record, preflight.issue, ref)
       if (checked.ok) {
-        touch(record, now(), { status: 'verified', gap: null, candidate: null, verifiedAt: now(), verifiedBySession: sessionId })
+        touch(record, now(), { status: 'verified', gap: null, candidate: null, verifiedAt: now(), verifiedBySession: sessionId, unavailableSince: null })
         options.workStore.save(record)
         return resultFor('verified', { verified: true, reused: true, wrote: false, record, gap: null, redacted: record.redacted })
       }
@@ -466,6 +635,12 @@ export async function executeRecordWork(options) {
         touch(record, now(), { status: 'unverified', candidate, gap, absenceChecks: 0, pendingWrite: true })
         options.workStore.save(record)
         return resultFor('unverified', { reused: true, record, gap: record.gap, redacted: record.redacted })
+      }
+      if (prohibited) {
+        const message = prohibited.reason || '该工单/仓库/全局策略明确禁止追加工作评论，未写入。'
+        touch(record, now(), { status: 'prohibited', gap: gapOf('explicit-prohibition', message) })
+        options.workStore.save(record)
+        return resultFor('prohibited', { record, gap: record.gap, redacted: record.redacted })
       }
       // A transient write failure needs a fresh absence observation before retrying. The
       // immediate post-failure read supplied the first; this preflight supplies the next.
@@ -492,12 +667,9 @@ export async function executeRecordWork(options) {
         options.workStore.save(record)
         return resultFor('unverified', { reused: true, record, gap, redacted: record.redacted })
       }
-      const gap = gapOf('github-unavailable', '写前复核暂不可用，未写入评论；已暂存待重试。')
-      touch(record, now(), { status: 'deferred', gap })
-      options.workStore.save(record)
-      return resultFor('deferred', { record, gap, redacted: record.redacted })
+      return deferUnavailable({ options, record, now, code: 'github-unavailable', message: '写前复核暂不可用，未写入评论；已暂存待重试。' })
     }
-    const lateAuth = authorize(options, ref, sessionId, { forWrite: true, requestedRole, trustedActor, actionReceipt: Boolean(hostActionReceipt) })
+    const lateAuth = authorizeActor(options, ref, { ...actor, record }, { forWrite: true })
     if (canonicalPath(lateAuth.route.repoPath) !== canonicalPath(ghOptions.repoPath)) throw new WorkRecordError('WORK_RECORD_ROUTE_MISMATCH', '写前复核发现工作区/执行工作树路由已改变，未写入评论。')
     if (lateAuth.route.expectedLogin.toLowerCase() !== fresh.viewer.toLowerCase()) throw new WorkRecordError('WORK_RECORD_ACCOUNT_MISMATCH', '写前复核发现 GitHub 登录身份与绑定账号不一致，未写入评论。')
     preflight = fresh
@@ -525,7 +697,7 @@ export async function executeRecordWork(options) {
     const baselineCommentIds = preflight.issue.comments.map(comment => targetCommentUrl(comment.url, ref)?.commentId).filter(id => Number.isSafeInteger(id))
     const attemptAt = now()
     touch(record, now(), { status: 'writing', gap: null, candidate: null, absenceChecks: 0, baselineCommentIds, pendingWrite: true })
-    record.attempts = [...(record.attempts ?? []).slice(-19), { at: attemptAt, sessionId, outcome: 'pending' }]
+    record.attempts = [...(record.attempts ?? []).slice(-19), { at: attemptAt, sessionId, actor: actor?.system === true ? 'host-auto' : 'session', outcome: 'pending' }]
     options.workStore.save(record)
     let receipt
     try {
@@ -572,7 +744,7 @@ export async function executeRecordWork(options) {
     }
     const checked = evaluateReceipt(record, issueAfter, ref)
     if (checked.ok) {
-      touch(record, now(), { status: 'verified', gap: null, candidate: null, verifiedAt: now(), verifiedBySession: sessionId })
+      touch(record, now(), { status: 'verified', gap: null, candidate: null, verifiedAt: now(), verifiedBySession: sessionId, unavailableSince: null })
       options.workStore.save(record)
       return resultFor('verified', { verified: true, wrote: true, record, gap: null, redacted: record.redacted })
     }
@@ -580,7 +752,152 @@ export async function executeRecordWork(options) {
     touch(record, now(), { status: 'unverified', gap })
     options.workStore.save(record)
     return resultFor('unverified', { wrote: true, record, gap, redacted: record.redacted })
+}
+
+function ghOptionsFor(options, ref, auth) {
+  return { exec: options.exec, env: options.env ?? process.env, ghPath: options.ghPath ?? 'gh', repoPath: auth.route.repoPath, expectedLogin: auth.route.expectedLogin, originUrl: options.originUrl ?? null, ref, signal: options.signal ?? null }
+}
+
+export async function executeRecordWork(options) {
+  const trustedActor = options.trustedActor ?? null
+  const sessionId = trustedActor ? null : requireSession(options.agent)
+  const ref = parseWorkReference(options.reference)
+  const policy = normalizePolicy(options.policy)
+  const requestedRole = normalizeRoleToken(options.role)
+  if (options.role !== undefined && options.role !== null && options.role !== '' && !requestedRole) throw new WorkRecordError('INVALID_WORK_RECORD', '未知的工作记录角色：' + String(options.role).slice(0, 40))
+  const hostActionReceipt = options.hostActionReceipt && options.hostResult?.success === true ? { ...options.hostActionReceipt } : null
+  const initialAuth = authorize(options, ref, sessionId, { forWrite: true, requestedRole, trustedActor, actionReceipt: Boolean(hostActionReceipt) })
+  const source = { ...initialAuth.source, ...(hostActionReceipt ? { hostAction: { action: hostActionReceipt.action, receiptId: hostActionReceipt.receiptId, observedAt: options.hostActionReceipt.observedAt ?? null, success: true } } : {}) }
+  const prepared = prepareWorkRecord(ref, options, { role: initialAuth.role, source, hostActionReceipt })
+  const actor = { sessionId, requestedRole, trustedActor, actionReceipt: Boolean(hostActionReceipt) }
+  const now = () => new Date().toISOString()
+
+  return withIssueLock(ref.key, async () => {
+    const auth = authorizeActor(options, ref, actor, { forWrite: true })
+    const record = options.workStore.get(ref.key, prepared.workKey) ?? newRecord(ref, auth, prepared, sessionId, now())
+    return deliverRecord({ options, ref, actor, record, ghOptions: ghOptionsFor(options, ref, auth), policy, now })
   })
+}
+
+function recoveryTargets(options, sessionId) {
+  if (options.spaceId !== undefined && typeof options.spaceId !== 'string') throw new WorkRecordError('INVALID_WORK_RECORD', 'spaceId 必须是文本。')
+  if (options.reference !== undefined) {
+    const ref = parseWorkReference(options.reference)
+    authorize(options, ref, sessionId, { forWrite: true })
+    return { records: options.workStore.list({ issueKey: ref.key }).filter(record => record.status !== 'verified'), refs: new Map([[ref.key, ref]]) }
+  }
+  const spaces = typeof options.listSpaces === 'function' ? options.listSpaces() : []
+  const managed = (Array.isArray(spaces) ? spaces : []).filter(space => space?.managerSessionId === sessionId && (options.spaceId === undefined || space.id === options.spaceId))
+  if (managed.length === 0) throw new WorkRecordError('WORK_RECORD_ACCESS_DENIED', '只有空间总管可跨工单恢复；当前执行者请指定本单 reference。')
+  const spaceIds = new Set(managed.map(space => space.id))
+  const records = options.workStore.list().filter(record => spaceIds.has(record.spaceId) && record.status !== 'verified')
+  const refs = new Map()
+  for (const record of records) refs.set(record.issueKey, parseWorkReference(record.issueKey))
+  return { records, refs }
+}
+
+const RECOVERABLE_STATUSES = new Set(['deferred', 'unverified', 'writing'])
+const PENDING_STATUSES = new Set(['prohibited', 'needs-decision'])
+// Explicit, reversible holds stay untouched so clearing the hold can resume later.
+// Other authorization/route/account failures become durable user-pending gaps.
+const TRANSIENT_RECOVERY_BLOCKS = new Set(['HOST_LIFECYCLE_INACTIVE', 'SPACE_PAUSED', 'SPACE_ARCHIVED', 'WORK_RECORD_NOT_STARTED', 'WORK_RECORD_AUTHORIZATION_REVOKED', 'WORK_RECORD_MANUALLY_STOPPED', 'WORK_RECORD_EXECUTION_NOT_ACTIVE'])
+
+function pendingFrom(records) {
+  return records.filter(record => PENDING_STATUSES.has(record.status) && record.gap).map(pendingItem)
+}
+
+function recoverySummary({ total, results, skipped, pending }) {
+  return {
+    total,
+    processed: results.length,
+    verified: results.filter(item => item.verified === true).length,
+    wrote: results.filter(item => item.wrote === true).length,
+    unverified: results.filter(item => item.status === 'unverified').length,
+    deferred: results.filter(item => item.status === 'deferred').length,
+    skipped: skipped.length,
+    pending: pending.length,
+  }
+}
+
+async function recoverSingleRecord({ options, ref, target, actor, policy }) {
+  return withIssueLock(ref.key, async () => {
+    const record = options.workStore.get(ref.key, target.workKey)
+    if (!record || !RECOVERABLE_STATUSES.has(record.status)) return null
+    const auth = authorizeActor(options, ref, { ...actor, record }, { forWrite: true })
+    return deliverRecord({ options, ref, actor, record, ghOptions: ghOptionsFor(options, ref, auth), policy, now: () => new Date().toISOString() })
+  })
+}
+
+/** Re-read remote comments and safely resume local unfinished work records without resubmitting content. */
+export async function recoverWorkRecords(options) {
+  const sessionId = requireSession(options.agent)
+  const policy = normalizePolicy(options.policy)
+  unavailableWaitMs(options)
+  const targets = recoveryTargets(options, sessionId)
+  const results = []
+  const skipped = []
+  for (const target of targets.records) {
+    const ref = targets.refs.get(target.issueKey)
+    // Explicit prohibition and permanent/gap decisions wait for a human. They are
+    // reported together below without polling GitHub or retrying on every recovery.
+    if (!RECOVERABLE_STATUSES.has(target.status)) continue
+    try {
+      const result = await recoverSingleRecord({ options, ref, target, actor: { sessionId }, policy })
+      if (result) results.push(result)
+    } catch (error) {
+      // One paused/revoked/unauthorized issue must never abort recovery of the
+      // other authorized records in the same space.
+      if (!(error instanceof WorkRecordError)) throw error
+      skipped.push({ issueKey: target.issueKey, recordKey: target.workKey, code: error.code })
+    }
+  }
+  const pending = targets.records
+    .map(record => options.workStore.get(record.issueKey, record.workKey))
+    .filter(record => record && PENDING_STATUSES.has(record.status) && record.gap)
+    .map(pendingItem)
+  return { results, skipped, pending, summary: recoverySummary({ total: targets.records.length, results, skipped, pending }) }
+}
+
+/**
+ * Trusted Host lifecycle entry. The caller schedules it on startup and on a
+ * timer; each run re-reads only durable unfinished records, re-checks host
+ * authorization before and before any POST, and catches per-record denial so an
+ * independent authorized issue can still finish. No session is fabricated.
+ */
+export async function recoverWorkRecordsAutomatically(options) {
+  const policy = normalizePolicy(options.policy)
+  unavailableWaitMs(options)
+  const before = options.workStore.list()
+  const pendingBefore = pendingFrom(before)
+  const targets = before.filter(record => RECOVERABLE_STATUSES.has(record.status))
+  if ((options.lifecycleGate && typeof options.lifecycleGate.canAct === 'function' && !options.lifecycleGate.canAct()) || targets.length === 0) {
+    return { results: [], skipped: [], pending: pendingBefore, summary: recoverySummary({ total: targets.length + pendingBefore.length, results: [], skipped: [], pending: pendingBefore }) }
+  }
+  const results = []
+  const skipped = []
+  for (const record of targets) {
+    let ref
+    try {
+      ref = parseWorkReference(record.issueKey)
+      const result = await recoverSingleRecord({ options, ref, target: record, actor: { system: true }, policy })
+      if (result) results.push(result)
+    } catch (error) {
+      const code = error instanceof WorkRecordError ? error.code : 'auto-recovery-failed'
+      if (error instanceof WorkRecordError && !TRANSIENT_RECOVERY_BLOCKS.has(error.code)) {
+        const current = options.workStore.get(record.issueKey, record.workKey)
+        if (current && RECOVERABLE_STATUSES.has(current.status)) {
+          touch(current, new Date().toISOString(), {
+            status: 'needs-decision',
+            gap: gapOf('recovery-authorization-gap', `工作记录无法自动续传（${error.code}）：${error.message}`, { reasonCode: error.code }),
+          })
+          options.workStore.save(current)
+        }
+      }
+      skipped.push({ issueKey: record.issueKey, recordKey: record.workKey, code })
+    }
+  }
+  const pending = pendingFrom(options.workStore.list())
+  return { results, skipped, pending, summary: recoverySummary({ total: targets.length + pendingBefore.length, results, skipped, pending }) }
 }
 
 function gapFromRecord(record) {
@@ -592,7 +909,7 @@ function updateReceiptStatus(record, issue, ref, now) {
   const checked = evaluateReceipt(record, issue, ref)
   if (checked.ok) {
     if (record.status !== 'verified' || record.gap !== null) {
-      record.status = 'verified'; record.gap = null; record.candidate = null; record.verifiedAt = record.verifiedAt ?? now; record.updatedAt = now
+      record.status = 'verified'; record.gap = null; record.candidate = null; record.unavailableSince = null; record.verifiedAt = record.verifiedAt ?? now; record.updatedAt = now
       return true
     }
     return false
@@ -881,8 +1198,28 @@ export async function recordVerifiedAnomaly(options) {
 }
 
 const SOURCE_LABELS = { automatic: '自动记录（回执已核实）', 'automatic-edited': '自动记录（被改动，待核实）', unconfirmed: '待核实候选（同账号，回执不明）', human: '人工评论' }
+const STATUS_LABELS = { verified: '已写入并读回核实', unverified: '回执未确认，保留待核实（不重复写入）', deferred: 'GitHub 暂不可用，已暂存待写', 'needs-decision': '权限或仓库只读，未写入，需人工处理', prohibited: '明确禁止，未写入' }
 
 export function renderWorkRecordResult(value) {
+  if (Array.isArray(value?.results) && Array.isArray(value?.pending) && value?.summary) {
+    const { results, pending, summary } = value
+    const lines = [`恢复核对 ${summary.total} 条：处理 ${summary.processed ?? results.length} 条 · 已核实 ${summary.verified} 条 · 本次补写 ${summary.wrote} 条 · 待核实 ${summary.unverified} 条 · 暂存待写 ${summary.deferred} 条 · 用户待决 ${pending.length} 条`]
+    for (const item of results) lines.push('', renderWorkRecordResult(item))
+    if (pending.length) {
+      lines.push('', '用户待决（需要人工处理，不自动重试；其他独立工作不受影响）：')
+      for (const item of pending) {
+        lines.push(`· ${item.title} · ${item.reference} · ${item.recordKey} · ${STATUS_LABELS[item.status] ?? item.status}`)
+        if (item.gap) lines.push(`  缺口 [${item.gap.code}]：${item.gap.message}`)
+        const facts = item.completed ?? {}
+        lines.push(`  已完成事实：${facts.summary ?? '未注明'}`)
+        if (facts.tradeoffs?.length) lines.push(`  关键取舍：${facts.tradeoffs.join('；')}`)
+        const version = [facts.version?.branch, facts.version?.commit, facts.version?.label].filter(Boolean).join(' · ')
+        if (version) lines.push(`  版本：${version}`)
+        if (facts.verification?.length) lines.push(`  验证结果：${facts.verification.map(entry => (entry.command ? entry.command + ' → ' : '') + entry.result).join('；')}`)
+      }
+    } else lines.push('', '无用户待决。')
+    return lines.join('\n')
+  }
   if (value?.comments && value?.issue && value?.viewer) {
     const lines = [`读回 ${value.issue.reference}：${value.comments.length} 条评论 · ${value.records.length} 条本地工作记录`, `当前 GitHub 账号：${value.viewer.login}`]
     if (value.nodes) lines.push('留档归位：' + Object.entries(value.nodes).map(([node, items]) => `${NODE_LABELS[node] ?? node} ${items.length}`).join(' · '))
@@ -907,9 +1244,8 @@ export function renderWorkRecordResult(value) {
     return lines.join('\n')
   }
   const record = value?.record ?? {}
-  const statusLabels = { verified: '已写入并读回核实', unverified: '回执未确认，保留待核实（不重复写入）', deferred: 'GitHub 暂不可用，已暂存待写', 'needs-decision': '权限或仓库只读，未写入，需人工处理', prohibited: '明确禁止，未写入' }
   const node = record.node ?? (record.role ? defaultNodeFor(record.role, record.kind) : null)
-  const lines = [`${statusLabels[value.status] ?? value.status}：${record.issueKey ?? ''}`, `工作记录：${value.workKey} · ${ROLE_LABELS[record.role] ?? record.role ?? ''} · ${KIND_LABELS[record.kind] ?? record.kind ?? ''}`, `归位节点：${NODE_LABELS[node] ?? node ?? '未注明'}${record.source ? ' · 来源：' + originLabel(record.role, node, record.source) : ''}`, `本次写入：${value.wrote ? '是' : '否'} · 复用已核实记录：${value.reused ? '是' : '否'} · 已脱敏：${value.redacted ? '是' : '否'}`, '留档效果：仅追加本单评论；不授予权限、不改变需求、不重新派单或触发合入。']
+  const lines = [`${STATUS_LABELS[value.status] ?? value.status}：${record.issueKey ?? ''}`, `工作记录：${value.workKey} · ${ROLE_LABELS[record.role] ?? record.role ?? ''} · ${KIND_LABELS[record.kind] ?? record.kind ?? ''}`, `归位节点：${NODE_LABELS[node] ?? node ?? '未注明'}${record.source ? ' · 来源：' + originLabel(record.role, node, record.source) : ''}`, `本次写入：${value.wrote ? '是' : '否'} · 复用已核实记录：${value.reused ? '是' : '否'} · 已脱敏：${value.redacted ? '是' : '否'}`, '留档效果：仅追加本单评论；不授予权限、不改变需求、不重新派单或触发合入。']
   if (record.action) lines.push(`动作回执：${ACTION_LABELS[record.action] ?? record.action} · ${record.receiptId ?? ''}`)
   if (record.receipt) lines.push(`评论回执：${record.receipt.url} · 作者 ${record.receipt.authorLogin}${value.verified ? ' · 已读回核对地址、作者、正文' : ' · 待读回核对'}`)
   if (record.candidate && !value.verified) lines.push(`同账号候选：${record.candidate.url} · 作者 ${record.candidate.authorLogin} · 回执不明，需人工核实，不冒充自动记录`)
@@ -923,6 +1259,7 @@ export function renderWorkRecordResult(value) {
 export { WorkRecordError }
 export { classifyComment }
 export { openWorkRecordStore } from './store.js'
+export { createWorkRecordRecoveryService } from './recovery-service.js'
 export { prepareWorkRecord, parseWorkMarker, normalizeBody }
 export { NODE_LABELS, ACTION_LABELS, ROLE_DUTIES } from './roles.js'
 export { sanitizeRecordText, sanitizeReadbackBody }

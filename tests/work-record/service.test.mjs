@@ -1,6 +1,8 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { makeScene, inputFor, submit, read, readWorkRecords, executeRecordWork, REF, REF2, TITLE } from './helpers.mjs'
+import fs from 'node:fs'
+import { makeScene, inputFor, submit, read, readWorkRecords, executeRecordWork, recoverWorkRecords, recoverWorkRecordsAutomatically, REF, REF2, TITLE } from './helpers.mjs'
+import { renderWorkRecordResult } from '../../plugin/dsh-ghost-hive/lib/work-record/index.js'
 
 test('仅本单当前执行者或当前总管可写；跨单、旧会话、暂停与归档均拒绝且不调用 GitHub', async () => {
   const scene = makeScene()
@@ -535,6 +537,471 @@ test('未知写入遇权限缺口或网络故障后仍保留待核实，恢复�
       assert.equal(retry.gap.code, 'candidate-unconfirmed')
       assert.equal(retry.record.candidate.url, copy.url)
       assert.equal(gh.writes, 1, '网络恢复后也要先核对未知写入候选')
+    } finally { scene.cleanup() }
+  }
+})
+
+test('断网期间独立工单各自暂存待写，恢复后先核对远端再按原记录各补写一次', async () => {
+  const scene = makeScene()
+  try {
+    const { gh, deps } = scene
+    gh.fail.viewer = 50
+    const first = await submit(deps, inputFor(REF), scene.agent('exec-1'))
+    const second = await submit(deps, inputFor(REF2), scene.agent('exec-2'))
+    assert.equal(first.status, 'deferred')
+    assert.equal(second.status, 'deferred', '独立工单不得因另一单断网待写而被锁死')
+    assert.equal(first.verified, false)
+    assert.equal(second.verified, false)
+    assert.equal(gh.writes, 0)
+    assert.equal(gh.issues.get(REF.key).comments.length, 2)
+    assert.equal(gh.issues.get(REF2.key).comments.length, 0)
+    assert.equal(scene.workStore.list().length, 2)
+
+    gh.fail.viewer = 0
+    const recovered = await recoverWorkRecords({ ...deps, agent: scene.agent('main-1') })
+    assert.equal(recovered.summary.total, 2)
+    assert.equal(recovered.summary.verified, 2)
+    assert.equal(recovered.summary.wrote, 2)
+    assert.equal(recovered.summary.unverified, 0)
+    assert.equal(recovered.results.length, 2)
+    assert.ok(recovered.results.every(item => item.verified === true && item.wrote === true))
+    assert.deepEqual(recovered.pending, [])
+    assert.equal(gh.writes, 2)
+    assert.equal(gh.issues.get(REF.key).comments.length, 3)
+    assert.equal(gh.issues.get(REF2.key).comments.length, 1)
+    assert.equal(gh.issues.get(REF.key).comments[0].body, '人工备注：同账号手写。', '恢复补写不得改动或误删远端已有评论')
+    assert.equal(gh.commentBody(REF.key, gh.issues.get(REF.key).comments.at(-1).id), first.record.markdown)
+    assert.equal(gh.commentBody(REF2.key, gh.issues.get(REF2.key).comments.at(-1).id), second.record.markdown)
+
+    const again = await recoverWorkRecords({ ...deps, agent: scene.agent('main-1') })
+    assert.equal(again.summary.total, 0)
+    assert.equal(gh.writes, 2, '已核实记录恢复时不得重放写入')
+  } finally { scene.cleanup() }
+})
+
+test('恢复时比对远端：丢了回执与从未写入各出现一次，未核实不报成功', async () => {
+  const scene = makeScene()
+  try {
+    const { gh, deps } = scene
+    const lostInput = inputFor(REF, { title: '已写但丢回执', summary: '远端已有候选评论，缺少可信回执。', tradeoffs: ['未核实前不报成功。'] })
+    const unsentInput = inputFor(REF2, { title: '从未写入', summary: '断网时完全未发送，恢复后只补写一次。', tradeoffs: ['先暂存再补写。'] })
+    gh.fail.viewer = 2
+    assert.equal((await submit(deps, lostInput, scene.agent('exec-1'))).status, 'deferred')
+    assert.equal((await submit(deps, unsentInput, scene.agent('exec-2'))).status, 'deferred')
+    assert.equal(gh.writes, 0)
+
+    gh.writeModes.push('no-url-after-add')
+    const recovered = await recoverWorkRecords({ ...deps, agent: scene.agent('main-1') })
+    const lost = recovered.results.find(item => item.record.issueKey === REF.key)
+    const unsent = recovered.results.find(item => item.record.issueKey === REF2.key)
+    assert.equal(lost.status, 'unverified')
+    assert.equal(lost.verified, false)
+    assert.equal(lost.gap.code, 'candidate-unconfirmed')
+    assert.equal(lost.record.receipt, null)
+    assert.equal(lost.record.candidate.authorLogin, 'alice')
+    assert.equal(unsent.status, 'verified')
+    assert.equal(unsent.verified, true)
+    assert.equal(unsent.wrote, true)
+    assert.equal(gh.writes, 2)
+    assert.equal(gh.issues.get(REF.key).comments.filter(comment => comment.body === lost.record.markdown).length, 1)
+    assert.equal(gh.issues.get(REF2.key).comments.filter(comment => comment.body === unsent.record.markdown).length, 1)
+
+    const again = await recoverWorkRecords({ ...deps, agent: scene.agent('main-1') })
+    assert.equal(again.results.length, 1)
+    assert.equal(again.results[0].status, 'unverified')
+    assert.equal(again.results[0].verified, false)
+    assert.equal(again.results[0].gap.code, 'candidate-unconfirmed')
+    assert.equal(again.results[0].record.candidate.url, lost.record.candidate.url)
+    assert.equal(gh.writes, 2, '候选未核实前绝不补写第二条，已核实记录也不重放')
+    assert.equal(gh.issues.get(REF.key).comments.filter(comment => comment.body === lost.record.markdown).length, 1)
+    assert.equal(gh.issues.get(REF2.key).comments.length, 1)
+    const readback = await read(deps)
+    const candidate = readback.comments.find(comment => comment.url === lost.record.candidate.url)
+    assert.equal(candidate.source, 'unconfirmed')
+    assert.equal(candidate.sameAccount, true)
+    assert.equal(candidate.receiptVerified, false)
+    assert.equal(candidate.needsVerification, true)
+  } finally { scene.cleanup() }
+})
+
+test('明确禁止、永久无权或长期不可用集中转用户待决，保留缺口和完成事实，其他独立工作继续', async () => {
+  {
+    const scene = makeScene()
+    try {
+      const { gh, deps } = scene
+      const policy = { prohibitions: [{ scope: 'issue', target: 'acme/example#1', action: 'work-comment', reason: '人工明确禁止本单评论。' }] }
+      const blockedInput = inputFor(REF, { title: '明确禁止的成果', summary: '已完成分析但明确禁止写回。', tradeoffs: ['保留成果事实，不写评论。'] })
+      const blocked = await executeRecordWork({ ...deps, policy, agent: scene.agent('exec-1'), ...blockedInput })
+      assert.equal(blocked.status, 'prohibited')
+      const otherInput = inputFor(REF2, { title: '独立正常成果', summary: '明确禁止不影响同空间其他工单。', tradeoffs: ['独立完成并写回。'] })
+      const other = await executeRecordWork({ ...deps, policy, agent: scene.agent('exec-2'), ...otherInput })
+      assert.equal(other.status, 'verified')
+      assert.equal(gh.writes, 1)
+
+      const recovery = await recoverWorkRecords({ ...deps, policy, agent: scene.agent('main-1') })
+      assert.deepEqual(recovery.results, [], '已转待决的明确禁止记录不自动重试或调用 GitHub')
+      assert.equal(recovery.pending.length, 1)
+      const pending = recovery.pending[0]
+      assert.equal(pending.issueKey, REF.key)
+      assert.equal(pending.recordKey, blocked.workKey)
+      assert.equal(pending.status, 'prohibited')
+      assert.equal(pending.gap.code, 'explicit-prohibition')
+      assert.equal(pending.title, blockedInput.title)
+      assert.equal(pending.completed.summary, blockedInput.summary)
+      assert.deepEqual(pending.completed.tradeoffs, blockedInput.tradeoffs)
+      assert.deepEqual(pending.completed.verification, blockedInput.verification)
+      assert.equal(recovery.summary.pending, 1)
+      assert.equal(gh.writes, 1, '集中待决不改变其他工单已核实结果，也不重放写入')
+      assert.equal(scene.workStore.list({ issueKey: REF2.key })[0].status, 'verified')
+    } finally { scene.cleanup() }
+  }
+  {
+    const scene = makeScene()
+    try {
+      const { gh, deps } = scene
+      gh.setRepo('acme/example', { permissions: { pull: false, push: false, admin: false } })
+      const deniedInput = inputFor(REF, { title: '永久无权的成果', summary: '仓库只读，不能写回评论。', tradeoffs: ['记录已完成事实并转用户处理权限。'] })
+      const denied = await submit(deps, deniedInput, scene.agent('exec-1'))
+      assert.equal(denied.status, 'needs-decision')
+      assert.equal(denied.gap.code, 'REPO_PERMISSION_DENIED')
+      const callsAfterSubmit = gh.calls.length
+      const recovery = await recoverWorkRecords({ ...deps, agent: scene.agent('main-1') })
+      assert.deepEqual(recovery.results, [])
+      assert.equal(recovery.pending.length, 1)
+      assert.equal(recovery.pending[0].gap.code, 'REPO_PERMISSION_DENIED')
+      assert.equal(recovery.pending[0].title, deniedInput.title)
+      assert.equal(recovery.pending[0].completed.summary, deniedInput.summary)
+      assert.equal(gh.calls.length, callsAfterSubmit, '权限待决不自动轮询重写')
+      assert.equal(gh.writes, 0)
+      const rendered = renderWorkRecordResult(recovery)
+      assert.match(rendered, /用户待决/)
+      assert.match(rendered, /永久无权的成果/)
+      assert.match(rendered, /仓库只读，不能写回评论/)
+    } finally { scene.cleanup() }
+  }
+  {
+    const scene = makeScene()
+    try {
+      const { gh, deps } = scene
+      const input = inputFor(REF, { title: '长期不可用期间的成果', summary: 'GitHub 持续不可用，先保留完整成果并转待决。', tradeoffs: ['持续失败后不无限自动重试。'] })
+      gh.fail.viewer = 100
+      const first = await submit(deps, input, scene.agent('exec-1'))
+      assert.equal(first.status, 'deferred')
+      assert.equal(first.gap.code, 'github-unavailable')
+      await new Promise(resolve => setTimeout(resolve, 35))
+      const escalated = await recoverWorkRecords({ ...deps, workRecordUnavailableAfterMs: 10, agent: scene.agent('main-1') })
+      assert.equal(escalated.results.length, 1)
+      assert.equal(escalated.results[0].status, 'needs-decision')
+      assert.equal(escalated.results[0].verified, false)
+      assert.equal(escalated.results[0].gap.code, 'github-unavailable-long')
+      assert.equal(escalated.pending.length, 1)
+      assert.equal(escalated.pending[0].title, input.title)
+      assert.equal(escalated.pending[0].completed.summary, input.summary)
+      assert.deepEqual(escalated.pending[0].completed.tradeoffs, input.tradeoffs)
+      assert.equal(gh.writes, 0)
+
+      gh.fail.viewer = 0
+      const callsAfterEscalation = gh.calls.length
+      const waiting = await recoverWorkRecords({ ...deps, workRecordUnavailableAfterMs: 10, agent: scene.agent('main-1') })
+      assert.deepEqual(waiting.results, [], '转用户待决后不自动探测或补写')
+      assert.equal(waiting.pending.length, 1)
+      assert.equal(waiting.pending[0].gap.code, 'github-unavailable-long')
+      assert.equal(gh.calls.length, callsAfterEscalation)
+      assert.equal(gh.writes, 0)
+
+      const retried = await submit(deps, input, scene.agent('exec-1'))
+      assert.equal(retried.status, 'verified')
+      assert.equal(retried.wrote, true)
+      assert.equal(gh.writes, 1, '用户重新提交后才补写一次')
+      assert.equal(gh.issues.get(REF.key).comments.filter(comment => comment.body === retried.record.markdown).length, 1)
+    } finally { scene.cleanup() }
+  }
+})
+
+test('Host 自动恢复逐项隔离：人工停止或撤权项不阻塞其他已授权单，无待写和新禁止均零外部请求', async () => {
+  const scene = makeScene()
+  try {
+    const { gh, deps } = scene
+    gh.fail.viewer = 2
+    const first = await submit(deps, inputFor(REF), scene.agent('exec-1'))
+    const second = await submit(deps, inputFor(REF2), scene.agent('exec-2'))
+    assert.equal(first.status, 'deferred')
+    assert.equal(second.status, 'deferred')
+    scene.executions.get(REF.key).manualGate = { active: true, reason: '人工停止' }
+    const auto = await recoverWorkRecordsAutomatically(deps)
+    assert.equal(auto.results.length, 1)
+    assert.equal(auto.results[0].record.issueKey, REF2.key)
+    assert.equal(auto.results[0].status, 'verified')
+    assert.equal(auto.results[0].wrote, true)
+    assert.equal(auto.results[0].record.verifiedBySession, null)
+    assert.equal(auto.results[0].record.attempts[0].actor, 'host-auto')
+    assert.deepEqual(auto.skipped.map(item => [item.issueKey, item.code]), [[REF.key, 'WORK_RECORD_MANUALLY_STOPPED']])
+    assert.equal(gh.writes, 1)
+    assert.equal(gh.issues.get(REF.key).comments.length, 2)
+    assert.equal(gh.issues.get(REF2.key).comments.length, 1)
+    const callsAfterAuthorized = gh.calls.length
+    const again = await recoverWorkRecordsAutomatically(deps)
+    assert.equal(again.results.length, 0)
+    assert.equal(again.skipped[0].code, 'WORK_RECORD_MANUALLY_STOPPED')
+    assert.equal(gh.calls.length, callsAfterAuthorized, '受阻项不发外部请求，已核实项也不重放')
+    assert.equal(gh.writes, 1)
+  } finally { scene.cleanup() }
+  {
+    const empty = makeScene()
+    try {
+      const idle = await recoverWorkRecordsAutomatically(empty.deps)
+      assert.deepEqual(idle.results, [])
+      assert.equal(empty.gh.calls.length, 0, '没有待写记录时自动路径零外部请求')
+    } finally { empty.cleanup() }
+  }
+  {
+    const prohibitedScene = makeScene()
+    try {
+      prohibitedScene.gh.fail.viewer = 1
+      const deferred = await submit(prohibitedScene.deps, inputFor(REF), prohibitedScene.agent('exec-1'))
+      assert.equal(deferred.status, 'deferred')
+      const callsBefore = prohibitedScene.gh.calls.length
+      const policy = { prohibitions: [{ scope: 'issue', target: 'acme/example#1', action: 'work-comment', reason: '后来增加的明确禁止。' }] }
+      const blocked = await recoverWorkRecordsAutomatically({ ...prohibitedScene.deps, policy })
+      assert.equal(prohibitedScene.gh.calls.length, callsBefore, '新禁止在自动恢复读取 GitHub 前生效')
+      assert.equal(prohibitedScene.gh.writes, 0)
+      assert.equal(blocked.pending.length, 1)
+      assert.equal(blocked.pending[0].gap.code, 'explicit-prohibition')
+      assert.equal(prohibitedScene.workStore.get(REF.key, deferred.workKey).status, 'prohibited')
+    } finally { prohibitedScene.cleanup() }
+  }
+})
+
+
+test('手动恢复逐项隔离：撤权项抛错后仍继续恢复其他已授权工单', async () => {
+  const scene = makeScene()
+  try {
+    const { gh, deps } = scene
+    gh.fail.viewer = 2
+    const first = await submit(deps, inputFor(REF), scene.agent('exec-1'))
+    const second = await submit(deps, inputFor(REF2), scene.agent('exec-2'))
+    assert.equal(first.status, 'deferred')
+    assert.equal(second.status, 'deferred')
+    scene.intakes[0].hold = { active: true, code: 'scope-revoked', reason: '人工撤权' }
+    const recovered = await recoverWorkRecords({ ...deps, agent: scene.agent('main-1') })
+    assert.equal(recovered.results.length, 1)
+    assert.equal(recovered.results[0].record.issueKey, REF2.key)
+    assert.equal(recovered.results[0].status, 'verified')
+    assert.deepEqual(recovered.skipped.map(item => [item.issueKey, item.code]), [[REF.key, 'WORK_RECORD_AUTHORIZATION_REVOKED']])
+    assert.equal(gh.writes, 1)
+    assert.equal(gh.issues.get(REF.key).comments.length, 2)
+    assert.equal(gh.issues.get(REF2.key).comments.length, 1)
+  } finally { scene.cleanup() }
+})
+
+test('断网暂存后正常 settled/released：Host 验证原记录来源续传一次，旧执行者不能直接写', async () => {
+  const scene = makeScene()
+  try {
+    const { gh, deps } = scene
+    gh.fail.viewer = 1
+    const input = inputFor(REF, { title: '停稳后补写', summary: '断网暂存后正常停稳，原记录仍应自动续传。', tradeoffs: ['验证持久来源后再写。'] })
+    const first = await submit(deps, input, scene.agent('exec-1'))
+    assert.equal(first.status, 'deferred')
+    const origin = scene.workStore.get(REF.key, first.workKey).origin
+    assert.equal(origin.kind, 'executor')
+    assert.equal(origin.sessionId, 'exec-1')
+    assert.equal(origin.executionId, 'exec-1')
+    assert.equal(origin.issueKey, REF.key)
+    assert.equal(origin.worktreePath, scene.worktreePath)
+
+    const execution = scene.executions.get(REF.key)
+    execution.status = 'settled'
+    Object.assign(execution.seats.at(-1), { status: 'released', releaseCount: 1, releasedAt: '2026-12-25T09:00:00Z', releaseReason: 'normal-settle' })
+
+    await assert.rejects(submit(deps, input, scene.agent('exec-1')), error => error.code === 'WORK_RECORD_EXECUTION_INACTIVE', '旧执行者不能在停稳后直接写回')
+    assert.equal(gh.writes, 0)
+    assert.equal(scene.workStore.get(REF.key, first.workKey).status, 'deferred')
+
+    gh.fail.viewer = 0
+    const auto = await recoverWorkRecordsAutomatically(deps)
+    assert.equal(auto.results.length, 1)
+    assert.equal(auto.results[0].status, 'verified')
+    assert.equal(auto.results[0].wrote, true)
+    assert.equal(auto.results[0].record.attempts[0].actor, 'host-auto')
+    assert.equal(auto.results[0].record.attempts[0].sessionId, null)
+    assert.equal(auto.results[0].record.verifiedBySession, null)
+    assert.equal(gh.writes, 1)
+    assert.equal(gh.issues.get(REF.key).comments.filter(comment => comment.body === first.record.markdown).length, 1)
+
+    const again = await recoverWorkRecordsAutomatically(deps)
+    assert.equal(again.results.length, 0)
+    assert.equal(gh.writes, 1, '已核实记录重启或再次触发不重放')
+  } finally { scene.cleanup() }
+})
+
+test('停稳后续传逐项核对来源、转交、路由与账号；不能再授权则持久待决而非永久静默', async () => {
+  const setup = async mutate => {
+    const scene = makeScene()
+    scene.gh.fail.viewer = 1
+    const result = await submit(scene.deps, inputFor(REF), scene.agent('exec-1'))
+    assert.equal(result.status, 'deferred')
+    const execution = scene.executions.get(REF.key)
+    execution.status = 'settled'
+    Object.assign(execution.seats.at(-1), { status: 'released', releaseCount: 1, releasedAt: '2026-12-25T09:00:00Z', releaseReason: 'normal-settle' })
+    scene.gh.fail.viewer = 0
+    mutate?.(scene, result, execution)
+    return { scene, result }
+  }
+  {
+    const { scene, result } = await setup((s, r) => {
+      const record = s.workStore.get(REF.key, r.workKey)
+      delete record.origin
+      s.workStore.save(record)
+    })
+    try {
+      const auto = await recoverWorkRecordsAutomatically(scene.deps)
+      assert.equal(scene.gh.writes, 0, '缺少原始授权来源的停稳记录不得补写')
+      assert.equal(auto.skipped[0].code, 'WORK_RECORD_CONTINUATION_UNAUTHORIZED')
+      assert.equal(auto.pending.length, 1)
+      assert.equal(auto.pending[0].gap.code, 'recovery-authorization-gap')
+      assert.equal(auto.pending[0].gap.reasonCode, 'WORK_RECORD_CONTINUATION_UNAUTHORIZED')
+      assert.equal(auto.pending[0].title, TITLE)
+      assert.equal(scene.workStore.get(REF.key, result.workKey).status, 'needs-decision')
+      const calls = scene.gh.calls.length
+      const again = await recoverWorkRecordsAutomatically(scene.deps)
+      assert.equal(again.results.length, 0)
+      assert.equal(again.skipped.length, 0)
+      assert.equal(again.pending.length, 1, '待决缺口持续可见且不再轮询')
+      assert.equal(scene.gh.calls.length, calls)
+    } finally { scene.cleanup() }
+  }
+  {
+    const { scene, result } = await setup((s, _r, execution) => {
+      execution.sessionId = 'exec-new'
+      execution.sessions.push({ sessionId: 'exec-new', replaces: 'exec-1', reason: 'transferred' })
+    })
+    try {
+      const auto = await recoverWorkRecordsAutomatically(scene.deps)
+      assert.equal(scene.gh.writes, 0, '转交后的旧记录不能借自动续传绕过当前执行者')
+      assert.equal(auto.skipped[0].code, 'WORK_RECORD_CONTINUATION_UNAUTHORIZED')
+      assert.equal(auto.pending[0].gap.code, 'recovery-authorization-gap')
+      assert.equal(auto.pending[0].gap.reasonCode, 'WORK_RECORD_CONTINUATION_UNAUTHORIZED')
+      assert.equal(scene.workStore.get(REF.key, result.workKey).status, 'needs-decision')
+      await assert.rejects(submit(scene.deps, inputFor(REF), scene.agent('exec-1')), error => error.code === 'WORK_RECORD_ACCESS_DENIED')
+      assert.equal(scene.gh.writes, 0)
+    } finally { scene.cleanup() }
+  }
+  {
+    const { scene } = await setup(s => fs.rmSync(s.worktreePath, { recursive: true, force: true }))
+    try {
+      const auto = await recoverWorkRecordsAutomatically(scene.deps)
+      assert.equal(scene.gh.writes, 0, '登记路由不存在时不得补写')
+      assert.equal(auto.skipped[0].code, 'WORK_RECORD_ROUTE_MISMATCH')
+      assert.equal(auto.pending[0].gap.reasonCode, 'WORK_RECORD_ROUTE_MISMATCH')
+      assert.equal(auto.pending[0].gap.code, 'recovery-authorization-gap')
+    } finally { scene.cleanup() }
+  }
+  {
+    const { scene } = await setup(s => { s.gh.viewer = 'bob' })
+    try {
+      const auto = await recoverWorkRecordsAutomatically(scene.deps)
+      assert.equal(scene.gh.writes, 0, '当前 GitHub 账号与绑定账号不符时不得补写')
+      assert.equal(auto.skipped[0].code, 'WORK_RECORD_ACCOUNT_MISMATCH')
+      assert.equal(auto.pending[0].gap.reasonCode, 'WORK_RECORD_ACCOUNT_MISMATCH')
+      assert.equal(auto.pending[0].gap.code, 'recovery-authorization-gap')
+    } finally { scene.cleanup() }
+  }
+  {
+    const { scene } = await setup((s, _r, execution) => { execution.manualGate = { active: true, reason: '人工停止' } })
+    try {
+      const auto = await recoverWorkRecordsAutomatically(scene.deps)
+      assert.equal(scene.gh.writes, 0)
+      assert.equal(auto.skipped[0].code, 'WORK_RECORD_MANUALLY_STOPPED')
+      assert.equal(scene.workStore.list()[0].status, 'deferred', '人工停止保留原暂存状态，解除后仍可续传')
+    } finally { scene.cleanup() }
+  }
+  {
+    const { scene } = await setup(s => { s.intakes[0].hold = { active: true, code: 'scope-revoked', reason: '撤权' } })
+    try {
+      const auto = await recoverWorkRecordsAutomatically(scene.deps)
+      assert.equal(scene.gh.writes, 0)
+      assert.equal(auto.skipped[0].code, 'WORK_RECORD_AUTHORIZATION_REVOKED')
+      assert.equal(scene.workStore.list()[0].status, 'deferred')
+    } finally { scene.cleanup() }
+  }
+})
+
+test('自动恢复拒绝取消范围、无效接管与根计划排除：转可见待决且不阻塞独立工单', async () => {
+  const cases = [
+    ['范围取消', s => { s.intakes[0].scope = { state: 'cancelled', cancelledAt: '2026-12-25T09:00:00Z', reason: '用户取消当前迭代范围' } }, 'WORK_RECORD_SCOPE_CANCELLED'],
+    ['接管失效', s => { s.intakes[0].takeover = { state: 'cancelled', takenOverAt: '2026-12-25T00:00:00Z' } }, 'WORK_RECORD_TAKEOVER_INVALID'],
+    ['根计划排除', s => {
+      s.intakes[0].parentKey = REF.repoKey + '#99'
+      s.intakes.push({ spaceId: 'space-1', repoKey: REF.repoKey, number: 99, issueKey: REF.repoKey + '#99', mainSessionId: 'main-1', startIntent: { requested: true }, scope: { state: 'active' }, plan: { items: [{ key: REF.key, included: false, cancelled: false }] } })
+    }, 'WORK_RECORD_SCOPE_EXCLUDED'],
+  ]
+  for (const [name, mutate, code] of cases) {
+    const scene = makeScene()
+    try {
+      scene.gh.fail.viewer = 2
+      const blocked = await submit(scene.deps, inputFor(REF), scene.agent('exec-1'))
+      const independent = await submit(scene.deps, inputFor(REF2), scene.agent('exec-2'))
+      assert.equal(blocked.status, 'deferred', name)
+      assert.equal(independent.status, 'deferred', name)
+      mutate(scene)
+      scene.gh.fail.viewer = 0
+      const auto = await recoverWorkRecordsAutomatically(scene.deps)
+      assert.deepEqual(auto.skipped.map(item => [item.issueKey, item.code]), [[REF.key, code]], name)
+      assert.equal(auto.results.length, 1, name)
+      assert.equal(auto.results[0].record.issueKey, REF2.key, name)
+      assert.equal(auto.results[0].status, 'verified', name)
+      assert.equal(scene.gh.writes, 1, name + '：不得补写被取消/排除/失效接管的工单')
+      assert.equal(scene.gh.issues.get(REF.key).comments.length, 2, name)
+      assert.equal(scene.gh.issues.get(REF2.key).comments.length, 1, name)
+      const pendingRecord = scene.workStore.get(REF.key, blocked.workKey)
+      assert.equal(pendingRecord.status, 'needs-decision', name)
+      assert.equal(pendingRecord.gap.code, 'recovery-authorization-gap', name)
+      assert.equal(pendingRecord.gap.reasonCode, code, name)
+      assert.equal(auto.pending.length, 1, name)
+      assert.equal(auto.pending[0].issueKey, REF.key, name)
+      assert.equal(auto.pending[0].gap.reasonCode, code, name)
+      assert.equal(auto.pending[0].completed.summary, blocked.record.summary, name)
+      const callsAfterAuthorized = scene.gh.calls.length
+      const again = await recoverWorkRecordsAutomatically(scene.deps)
+      assert.deepEqual(again.results, [], name)
+      assert.deepEqual(again.skipped, [], name)
+      assert.equal(again.pending.length, 1, name + '：待决缺口持续可见')
+      assert.equal(scene.gh.calls.length, callsAfterAuthorized, name + '：待决不再轮询 GitHub')
+    } finally { scene.cleanup() }
+  }
+})
+
+test('正常停稳之外的终态 failed/released/aborted 绝不自动补写，转待决且独立工单继续', async () => {
+  for (const status of ['failed', 'released', 'aborted']) {
+    const scene = makeScene()
+    try {
+      scene.gh.fail.viewer = 2
+      const blocked = await submit(scene.deps, inputFor(REF), scene.agent('exec-1'))
+      const independent = await submit(scene.deps, inputFor(REF2), scene.agent('exec-2'))
+      assert.equal(blocked.status, 'deferred', status)
+      assert.equal(independent.status, 'deferred', status)
+      const execution = scene.executions.get(REF.key)
+      execution.status = status
+      Object.assign(execution.seats.at(-1), { status: 'released', releaseCount: 1, releasedAt: '2026-12-25T09:00:00Z', releaseReason: 'abnormal-terminal' })
+      scene.gh.fail.viewer = 0
+      const auto = await recoverWorkRecordsAutomatically(scene.deps)
+      assert.deepEqual(auto.skipped.map(item => [item.issueKey, item.code]), [[REF.key, 'WORK_RECORD_EXECUTION_NOT_SETTLED']], status)
+      assert.equal(auto.results.length, 1, status)
+      assert.equal(auto.results[0].record.issueKey, REF2.key, status)
+      assert.equal(auto.results[0].status, 'verified', status)
+      assert.equal(scene.gh.writes, 1, status + '：非正常终态不得自动补写')
+      assert.equal(scene.gh.issues.get(REF.key).comments.length, 2, status)
+      const pendingRecord = scene.workStore.get(REF.key, blocked.workKey)
+      assert.equal(pendingRecord.status, 'needs-decision', status)
+      assert.equal(pendingRecord.gap.code, 'recovery-authorization-gap', status)
+      assert.equal(pendingRecord.gap.reasonCode, 'WORK_RECORD_EXECUTION_NOT_SETTLED', status)
+      assert.equal(auto.pending[0].issueKey, REF.key, status)
+      assert.equal(auto.pending[0].completed.summary, blocked.record.summary, status)
+      const callsAfterAuthorized = scene.gh.calls.length
+      const again = await recoverWorkRecordsAutomatically(scene.deps)
+      assert.equal(scene.gh.calls.length, callsAfterAuthorized, status + '：待决后不再外部请求')
+      assert.equal(again.pending.length, 1, status)
+      assert.equal(scene.gh.writes, 1, status)
     } finally { scene.cleanup() }
   }
 })

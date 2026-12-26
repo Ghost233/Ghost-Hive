@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { makeScene, enableHomeRepo, inputFor, REF, submit, read, submitReceipt, submitAnomaly, executeRecordWork, readWorkRecords } from './helpers.mjs'
+import { makeScene, recoverWorkRecordsAutomatically, enableHomeRepo, inputFor, REF, submit, read, submitReceipt, submitAnomaly, executeRecordWork, readWorkRecords } from './helpers.mjs'
 import { deriveActionReceipt } from '../../plugin/dsh-ghost-hive/lib/work-record/index.js'
 
 const COMMIT = 'b'.repeat(40)
@@ -316,6 +316,29 @@ test('执行停稳并释放席位后审查者、仲裁者、主管与负责人�
     const back = await read(scene.deps, scene.agent('main-1'))
     assert.equal(back.nodes.review.length, 2)
     assert.equal(back.nodes.delivery.length, 2)
+  } finally { scene.cleanup() }
+})
+
+test('offline role evidence resumes only for the original binding, including the coordination workspace', async () => {
+  const scene = makeScene()
+  try {
+    const home = enableHomeRepo(scene)
+    scene.reviews.push({ id: 'review-1', spaceId: 'space-1', repoKey: 'github.com/acme/example', number: 1, reviewer: { sessionId: 'reviewer-1' }, rounds: [{ round: 1, reviewerSessionId: 'reviewer-1', candidateCommit: COMMIT, verdict: 'pass' }] })
+    scene.adjudications.push({ id: 'adjudication-1', spaceId: 'space-1', repoKey: 'github.com/acme/example', number: 1, reviewId: 'review-1', adjudicator: { sessionId: 'arbiter-1' }, status: 'returned', conclusion: 'missed-fix' })
+    const get = scene.deps.workspaceRegistry.get
+    scene.deps.workspaceRegistry.get = id => id === 'ws-1' ? { ...get(id), sessionIds: ['owner-1'] } : get(id)
+    const entries = [[managerInput(), scene.agent('main-1', home)], [ownerInput(), scene.agent('owner-1')], [reviewerInput(), scene.agent('reviewer-1')], [arbiterInput(), scene.agent('arbiter-1')]]
+    scene.gh.fail.issueApi = entries.length
+    for (const [input, agent] of entries) assert.equal((await submit(scene.deps, input, agent)).status, 'deferred')
+    const resumed = await recoverWorkRecordsAutomatically(scene.deps)
+    assert.equal(resumed.summary.verified, 4, JSON.stringify(resumed.skipped))
+    await recoverWorkRecordsAutomatically(scene.deps)
+    assert.equal(scene.gh.writes, 4)
+    scene.gh.fail.issueApi = 1
+    await submit(scene.deps, ownerInput({ title: '待核对接任' }), scene.agent('owner-1'))
+    scene.spaces[0].businessRepos[0].owner.sessionId = 'replaced'
+    await recoverWorkRecordsAutomatically(scene.deps)
+    assert.equal(scene.gh.writes, 4)
   } finally { scene.cleanup() }
 })
 

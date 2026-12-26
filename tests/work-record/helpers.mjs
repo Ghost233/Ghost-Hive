@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { openWorkRecordStore, executeRecordWork, readWorkRecords, recordActionReceipt, recordVerifiedAnomaly } from '../../plugin/dsh-ghost-hive/lib/work-record/index.js'
+import { openWorkRecordStore, executeRecordWork, readWorkRecords, recoverWorkRecords, recoverWorkRecordsAutomatically, recordActionReceipt, recordVerifiedAnomaly } from '../../plugin/dsh-ghost-hive/lib/work-record/index.js'
 
 export const REPO = 'github.com/acme/example'
 export const REF = { host: 'github.com', owner: 'acme', repo: 'example', number: 1, repoKey: REPO, key: REPO + '#1', url: 'https://github.com/acme/example/issues/1' }
@@ -229,4 +229,4 @@ export function enableHomeRepo(scene) {
 export async function submitAnomaly(deps, options) {
   return recordVerifiedAnomaly({ ...deps, ...options })
 }
-export { executeRecordWork, readWorkRecords, recordActionReceipt, recordVerifiedAnomaly }
+export { executeRecordWork, readWorkRecords, recoverWorkRecords, recoverWorkRecordsAutomatically, recordActionReceipt, recordVerifiedAnomaly }

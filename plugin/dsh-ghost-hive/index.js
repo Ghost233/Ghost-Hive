@@ -91,7 +91,7 @@ import { createExchangeService } from './lib/exchange.js'
 import { recoverIssueExecution } from './lib/recovery.js'
 import { handoverIssueExecution, authorizeHandoverActor } from './lib/handover/index.js'
 import { executeResearchDelivery } from './lib/research-delivery.js'
-import { executeRecordWork, readWorkRecords, recordActionReceipt, deriveActionReceipt, renderWorkRecordResult, openWorkRecordStore } from './lib/work-record/index.js'
+import { executeRecordWork, readWorkRecords, recoverWorkRecords, recoverWorkRecordsAutomatically, createWorkRecordRecoveryService, recordActionReceipt, deriveActionReceipt, renderWorkRecordResult, openWorkRecordStore } from './lib/work-record/index.js'
 import { openManagedPollStore } from './lib/poll/store.js'
 import { createManagedPollService } from './lib/managed/poll-service.js'
 import { openDownstreamReworkStore } from './lib/downstream-rework-store.js'
@@ -1313,6 +1313,25 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     config, canPoll: () => lifecycle.canAct(), now: config.pollNow,
   })
   managedPoll.start()
+  // #211: the Host lifecycle itself resumes durable unfinished work records on
+  // startup and on a slow unref'd timer. No Web page or model turn is involved;
+  // each run is single-flight and capped by the same trusted policy/threshold.
+  const workRecordRecovery = createWorkRecordRecoveryService({
+    intervalMs: config?.workRecordRecoveryIntervalMs ?? 60_000,
+    startupDelayMs: config?.workRecordRecoveryStartupDelayMs ?? 0,
+    logger: svc('logger'),
+    run: ({ signal } = {}) => recoverWorkRecordsAutomatically({
+      listSpaces: () => store.listSpaces({ includeArchived: true }),
+      workspaceRegistry: svc('workspaceRegistry'),
+      intakeStore, executionStore, reviewStore, adjudicateStore: adjudicationStore, workStore: workRecordStore,
+      lifecycleGate: { canAct: () => lifecycle.canAct() && signal?.aborted !== true },
+      signal,
+      policy: config?.workRecordPolicy,
+      workRecordUnavailableAfterMs: config?.workRecordUnavailableAfterMs,
+      exec: execFileAsync, env: process.env,
+    }),
+  })
+  if (config?.workRecordAutoRecovery !== false) workRecordRecovery.start()
   // T46b: 30-day history expiry. The first sweep runs synchronously before any
   // Remote/tool can serve a read, so a Host that was down (or a plugin that was
   // disabled/uninstalled) cleans persisted history first and only then displays.
@@ -1416,7 +1435,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   const startupScan = setTimeout(() => { reminders.scan(); resumePendingAdjudications(); resumePendingReviews() }, 1500)
   startupScan.unref?.()
   // 注销插件时取消合并后的回调与定时器（提醒的重试定时器由 dispose 统一清理）。
-  ctx.effect?.(() => () => { clearTimeout(startupScan); clearInterval(periodicTimer); clearInterval(retentionTimer); clearInterval(repoCheckTimer); clearInterval(diagnosisRecoveryTimer); repoDescriptions.dispose(); discoveryLoop.stop(); discovery.dispose(); managedPoll.dispose(); reminders.dispose(); supervision.dispose() }, 'ghost-hive: reminder, periodic report, repo check, discovery, retention, diagnosis recovery and supervision timers')
+  ctx.effect?.(() => () => { clearTimeout(startupScan); clearInterval(periodicTimer); clearInterval(retentionTimer); clearInterval(repoCheckTimer); clearInterval(diagnosisRecoveryTimer); repoDescriptions.dispose(); discoveryLoop.stop(); discovery.dispose(); managedPoll.dispose(); workRecordRecovery.dispose(); reminders.dispose(); supervision.dispose() }, 'ghost-hive: reminder, periodic report, repo check, discovery, retention, diagnosis recovery and supervision timers')
 
   const connectCapacity = scope => {
     Object.assign(capacity, createCapacityService(scope, {
@@ -1525,6 +1544,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     supervisionEntries: () => supervision.entries(), supervision, diagnosis,
     candidateStore, mainSettleStore, executionPrStore, reviewStore, mergeStore, repoDescriptions, discovery, startAuthorizationStore,
     managerHandover, ownerHandover, lifecycle, canActSpace: canActInSpace, queueAuthority: authorizeQueueAdjustment,
+    workRecordStore,
   })
   // hiveRemote lets trusted Host fixtures exercise the same Remote facade the Web
   // panel uses, without going through the HTTP gateway.
@@ -4651,6 +4671,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         workspaceRegistry: svc('workspaceRegistry'),
         intakeStore, executionStore, reviewStore, adjudicateStore: adjudicationStore, jointSource, workStore: workRecordStore,
         policy: config?.workRecordPolicy,
+        workRecordUnavailableAfterMs: config?.workRecordUnavailableAfterMs,
         exec: execFileAsync, env: process.env,
         agent: exec?.agent,
       })
@@ -4672,6 +4693,32 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         listSpaces: () => store.listSpaces({ includeArchived: true }),
         workspaceRegistry: svc('workspaceRegistry'),
         intakeStore, executionStore, reviewStore, adjudicateStore: adjudicationStore, jointSource, workStore: workRecordStore,
+        exec: execFileAsync, env: process.env,
+        agent: exec?.agent,
+      })
+    },
+  }))
+  svc('tools').register(defineTool({
+    name: 'hive_recover_work_records',
+    description: 'After GitHub recovers, compare remote comments with local unfinished work records before doing anything. Already verified records are never replayed; an uncertain write with a same-account same-body candidate is reported unverified and never duplicated; a confirmed-absent write is filled at most once; deferred records are resumed. Explicit prohibition, permanent repository/permission gaps and sustained GitHub unavailability are collected as user-pending items with their gap and completed facts, without polling or blocking other independent issues. Only the current space manager may recover multiple issues; an executor must name one reference for their own issue. This tool never grants permissions or accepts model-supplied policy thresholds.',
+    parameters: {
+      reference: { type: 'string', description: 'Optional single managed issue reference to recover; omit to recover all unfinished records in the manager spaces.' },
+      spaceId: { type: 'string', description: 'Optional manager space id to narrow recovery; never widens access.' },
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true, properties: { results: { type: 'array', required: true, items: { type: 'object', additionalProperties: true } }, pending: { type: 'array', required: true, items: { type: 'object', additionalProperties: true } }, summary: { type: 'object', additionalProperties: true, required: true } } },
+      render: (_args, value) => [{ type: 'text', text: renderWorkRecordResult(value) }],
+    },
+    async execute(args, exec) {
+      // Model-controlled inputs are limited to optional scope selectors. Trusted
+      // policy, retention threshold and runtime objects are assigned by the host.
+      return recoverWorkRecords({
+        reference: args.reference, spaceId: args.spaceId,
+        listSpaces: () => store.listSpaces({ includeArchived: true }),
+        workspaceRegistry: svc('workspaceRegistry'),
+        intakeStore, executionStore, reviewStore, adjudicateStore: adjudicationStore, workStore: workRecordStore,
+        policy: config?.workRecordPolicy,
+        workRecordUnavailableAfterMs: config?.workRecordUnavailableAfterMs,
         exec: execFileAsync, env: process.env,
         agent: exec?.agent,
       })

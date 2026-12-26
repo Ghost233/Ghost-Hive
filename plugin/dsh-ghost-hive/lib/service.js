@@ -111,9 +111,11 @@ function visibleSpacesOf(service) {
 
 function buildInboxView(service, allIntakes = service.intakeStore?.listTakeovers?.() ?? [], visibleSpaces = visibleSpacesOf(service)) {
   const allExecutions = typeof service.executionStore?.list === 'function' ? service.executionStore.list() : []
+  const allWorkRecords = typeof service.workRecordStore?.list === 'function' ? service.workRecordStore.list() : []
   const visibleSpaceIds = visibleSpaces === null ? null : new Set(visibleSpaces.map(space => space.id))
   const intakes = visibleSpaceIds === null ? allIntakes : allIntakes.filter(record => visibleSpaceIds.has(record.spaceId))
   const executions = visibleSpaceIds === null ? allExecutions : allExecutions.filter(record => visibleSpaceIds.has(record.spaceId))
+  const workRecords = visibleSpaceIds === null ? allWorkRecords : allWorkRecords.filter(record => visibleSpaceIds.has(record.spaceId))
   let reminderLedger = null
   try { reminderLedger = typeof service.reminders?.ledger === 'function' ? service.reminders.ledger() : null } catch { reminderLedger = null }
   let alertLedger = null
@@ -151,6 +153,7 @@ function buildInboxView(service, allIntakes = service.intakeStore?.listTakeovers
     decisions: service.decisions,
     managerBySpace,
     capacitySnapshot,
+    workRecords,
   })
 }
 
@@ -216,7 +219,7 @@ function supervisionInfoOf(service) {
 export class HiveRemoteService extends TypertRemoteService {
   static inject = ['workspaceRegistry']
 
-  constructor(ctx, { store, workspaceRegistry, intakeStore = null, executionStore = null, capacityService = null, onboardingStore = null, modelSettings = null, supervisionConfig = null, reminders = null, supervisionEntries = null, supervision = null, diagnosis = null, inboxReads = null, decisions = null, candidateStore = null, mainSettleStore = null, executionPrStore = null, reviewStore = null, mergeStore = null, repoDescriptions = null, discovery = null, startAuthorizationStore = null, managerHandover = null, ownerHandover = null, lifecycle = null, canActSpace = null, queueAuthority = null }) {
+  constructor(ctx, { store, workspaceRegistry, intakeStore = null, executionStore = null, capacityService = null, onboardingStore = null, modelSettings = null, supervisionConfig = null, reminders = null, supervisionEntries = null, supervision = null, diagnosis = null, inboxReads = null, decisions = null, candidateStore = null, mainSettleStore = null, executionPrStore = null, reviewStore = null, mergeStore = null, repoDescriptions = null, discovery = null, startAuthorizationStore = null, managerHandover = null, ownerHandover = null, lifecycle = null, canActSpace = null, queueAuthority = null, workRecordStore = null }) {
     super(ctx, SERVICE_KEY, { namespace: HIVE_REMOTE_NAMESPACE })
     this.managerCoordinator = managerHandover
     this.ownerCoordinator = ownerHandover
@@ -246,6 +249,7 @@ export class HiveRemoteService extends TypertRemoteService {
     this.repoDescriptions = repoDescriptions
     this.discovery = discovery
     this.startAuthorizationStore = startAuthorizationStore
+    this.workRecordStore = workRecordStore
     hiveServiceInstance = this
   }
 
@@ -1179,6 +1183,6 @@ for (const method of REMOTE_EXPORTS) {
   })
 }
 
-export function registerHiveRemote(ctx, { store, workspaceRegistry, intakeStore = null, executionStore = null, capacityService = null, onboardingStore = null, modelSettings = null, supervisionConfig = null, reminders = null, supervisionEntries = null, supervision = null, diagnosis = null, inboxReads = null, decisions = null, candidateStore = null, mainSettleStore = null, executionPrStore = null, reviewStore = null, mergeStore = null, repoDescriptions = null, discovery = null, startAuthorizationStore = null, managerHandover = null, ownerHandover = null, lifecycle = null, canActSpace = null, queueAuthority = null }) {
-  return new HiveRemoteService(ctx, { store, workspaceRegistry, intakeStore, executionStore, capacityService, onboardingStore, modelSettings, supervisionConfig, reminders, supervisionEntries, supervision, diagnosis, inboxReads, decisions, candidateStore, mainSettleStore, executionPrStore, reviewStore, mergeStore, repoDescriptions, discovery, startAuthorizationStore, managerHandover, ownerHandover, lifecycle, canActSpace, queueAuthority })
+export function registerHiveRemote(ctx, { store, workspaceRegistry, intakeStore = null, executionStore = null, capacityService = null, onboardingStore = null, modelSettings = null, supervisionConfig = null, reminders = null, supervisionEntries = null, supervision = null, diagnosis = null, inboxReads = null, decisions = null, candidateStore = null, mainSettleStore = null, executionPrStore = null, reviewStore = null, mergeStore = null, repoDescriptions = null, discovery = null, startAuthorizationStore = null, managerHandover = null, ownerHandover = null, lifecycle = null, canActSpace = null, queueAuthority = null, workRecordStore = null }) {
+  return new HiveRemoteService(ctx, { store, workspaceRegistry, intakeStore, executionStore, capacityService, onboardingStore, modelSettings, supervisionConfig, reminders, supervisionEntries, supervision, diagnosis, inboxReads, decisions, candidateStore, mainSettleStore, executionPrStore, reviewStore, mergeStore, repoDescriptions, discovery, startAuthorizationStore, managerHandover, ownerHandover, lifecycle, canActSpace, queueAuthority, workRecordStore })
 }
