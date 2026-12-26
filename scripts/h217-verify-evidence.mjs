@@ -1,0 +1,1075 @@
+#!/usr/bin/env node
+// #217 strict READ-ONLY evidence verifier.
+// - Never mutates stores, never writes GitHub, never nudges/judges/dispatches,
+//   and never synthesizes missing receipts.
+// - Reuses real Ghost-Hive parsers, policy resolvers, work-record readiness,
+//   and persisted store openers (strictly read-only: only opened when present).
+// - Rejects fabricated/legacy shapes, missing seats, time inversions, and
+//   recomputed concurrency overflows.
+import fs from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { parseIssueReference } from '../plugin/dsh-ghost-hive/lib/github-issue.js'
+import { isCommit } from '../plugin/dsh-ghost-hive/lib/release.js'
+import { resolveActionPolicy, matchStartAllowlist, mergeAllowTarget } from '../plugin/dsh-ghost-hive/lib/authorization/start-policy.js'
+import {
+  evaluatePreMergeReadiness,
+  evaluateReceiptReadiness,
+  buildDeliveryReadiness,
+} from '../plugin/dsh-ghost-hive/lib/work-record/delivery-readiness.js'
+import { openWorkRecordStore } from '../plugin/dsh-ghost-hive/lib/work-record/store.js'
+import { openIntakeStore } from '../plugin/dsh-ghost-hive/lib/intake-store.js'
+import { openExecutionStore } from '../plugin/dsh-ghost-hive/lib/execution-store.js'
+import { openReviewStore } from '../plugin/dsh-ghost-hive/lib/review-store.js'
+import { openMainSettleStore } from '../plugin/dsh-ghost-hive/lib/main-settle-store.js'
+import { openModelSettings } from '../plugin/dsh-ghost-hive/lib/model-settings.js'
+import { openDiagnosisStore } from '../plugin/dsh-ghost-hive/lib/diagnosis.js'
+import { openSupervisionSessionStore } from '../plugin/dsh-ghost-hive/lib/supervision-session.js'
+import { openFollowupVerificationStore } from '../plugin/dsh-ghost-hive/lib/supervision/followup.js'
+import { openStartAuthorizationStore } from '../plugin/dsh-ghost-hive/lib/permission/start-policy-store.js'
+import { openCapacitySettings } from '../plugin/dsh-ghost-hive/lib/capacity-settings.js'
+import { KEY_REPORT_FILE } from '../plugin/dsh-ghost-hive/lib/reporting/key-reporting.js'
+
+export const REQUIRED_SUPERVISION_MODEL = Object.freeze({
+  provider: 'magpie-responses',
+  model: 'codex/gpt-6-luna',
+})
+
+const FORBIDDEN_INTERVENTION_KINDS = new Set([
+  'human-nudge',
+  'manual-continue',
+  'script-review-verdict',
+  'script-handoff-command',
+  'script-substituted-dispatch',
+  'synthetic-success-receipt',
+])
+
+const BYPASS_ARG_PATTERNS = [
+  /danger-full-access/i,
+  /bypass-approvals/i,
+  /auto-approve-all/i,
+  /--no-verify\b/i,
+]
+
+const SECRET_PATTERNS = [
+  /\bghp_[A-Za-z0-9]{20,}\b/,
+  /\bgithub_pat_[A-Za-z0-9_]{20,}\b/,
+  /\bsk-[A-Za-z0-9]{20,}\b/,
+]
+
+const MODEL_ROLE_IDS = new Set(['space-manager', 'repo-owner', 'execution', 'review', 'arbitration'])
+const SEAT_STATUSES = new Set(['held', 'released'])
+const REVIEW_VERDICTS = new Set(['pass', 'fail'])
+
+const isPlainObject = v => Boolean(v) && typeof v === 'object' && !Array.isArray(v)
+const isNonEmptyString = v => typeof v === 'string' && v.trim() !== ''
+
+function parseIsoMs(v) {
+  if (!isNonEmptyString(v)) return null
+  const ms = Date.parse(v)
+  return Number.isFinite(ms) ? ms : null
+}
+
+function addFailure(failures, code, message, detail = null) {
+  failures.push({ code, message, ...(detail ? { detail } : {}) })
+}
+
+function normalizeIssueKey(raw) {
+  if (!isNonEmptyString(raw)) return ''
+  const trimmed = raw.trim()
+  const stripped = trimmed.replace(/^github\.com\//i, '')
+  try {
+    return parseIssueReference(stripped).key.toLowerCase()
+  } catch {
+    return ''
+  }
+}
+
+function shortIssueKey(raw) {
+  return normalizeIssueKey(raw).replace(/^github\.com\//, '')
+}
+
+function isFixtureRemote(url) {
+  if (!isNonEmptyString(url)) return false
+  const trimmed = url.trim()
+  return /^https:\/\/github\.com\/fixture-org\/[A-Za-z0-9._-]+(?:\.git)?$/.test(trimmed)
+    || trimmed.startsWith('file://')
+    || trimmed.startsWith('/tmp/')
+    || trimmed.startsWith('/var/folders/')
+}
+
+function hasLineageOverlap(lineageA, lineageB) {
+  if (!Array.isArray(lineageA) || !Array.isArray(lineageB)) return false
+  const setA = new Set(lineageA.filter(Boolean))
+  return lineageB.some(id => setA.has(id))
+}
+
+function executionLineageSet(execRow) {
+  const ids = new Set()
+  if (isNonEmptyString(execRow?.sessionId)) ids.add(execRow.sessionId)
+  if (isNonEmptyString(execRow?.originalSessionId)) ids.add(execRow.originalSessionId)
+  if (Array.isArray(execRow?.sessions)) {
+    for (const s of execRow.sessions) {
+      if (isNonEmptyString(s?.sessionId)) ids.add(s.sessionId)
+    }
+  }
+  return ids
+}
+
+function reviewExecutorLineageSet(revRow) {
+  const ids = new Set()
+  if (isNonEmptyString(revRow?.executorSessionId)) ids.add(revRow.executorSessionId)
+  if (isNonEmptyString(revRow?.activeExecutorSessionId)) ids.add(revRow.activeExecutorSessionId)
+  for (const t of revRow?.executorTransfers ?? []) {
+    if (isNonEmptyString(t?.fromSessionId)) ids.add(t.fromSessionId)
+    if (isNonEmptyString(t?.toSessionId)) ids.add(t.toSessionId)
+    for (const id of t?.lineage ?? []) if (isNonEmptyString(id)) ids.add(id)
+  }
+  return ids
+}
+
+function reviewerLineupSet(revRow) {
+  const ids = new Set()
+  if (isNonEmptyString(revRow?.reviewer?.sessionId)) ids.add(revRow.reviewer.sessionId)
+  for (const t of revRow?.reviewerTransfers ?? []) {
+    if (isNonEmptyString(t?.fromSessionId)) ids.add(t.fromSessionId)
+    if (isNonEmptyString(t?.toSessionId)) ids.add(t.toSessionId)
+  }
+  return ids
+}
+
+// Validate real persisted execution-store shape & compute seat interval overlap.
+function inspectExecutions(doc, failures) {
+  if (!isPlainObject(doc) || doc.version !== 1 || !Array.isArray(doc.executions)) {
+    addFailure(failures, 'PERSISTED_STORE_INVALID', 'executions.json must match { version: 1, executions: [...] }.')
+    return { rows: null, valid: false, peakOverlap: null }
+  }
+  let valid = true
+  const seenKeys = new Set()
+  const seenIds = new Set()
+  const points = []
+  let hasSeatInterval = false
+  for (const row of doc.executions) {
+    if (!isPlainObject(row) || !isNonEmptyString(row.id) || seenIds.has(row.id)) {
+      valid = false
+      addFailure(failures, 'PERSISTED_STORE_INVALID', 'executions.json contains missing or duplicate execution id.')
+      continue
+    }
+    seenIds.add(row.id)
+    if (row.candidateCommit !== undefined || row.startedAt !== undefined || row.endedAt !== undefined) {
+      valid = false
+      addFailure(failures, 'PERSISTED_STORE_INVALID', `Execution ${row.id} carries non-canonical top-level candidateCommit/startedAt/endedAt fields.`)
+    }
+    if (!isNonEmptyString(row.repoKey) || !Number.isSafeInteger(row.number) || row.number <= 0 || row.issueKey !== `${row.repoKey}#${row.number}`) {
+      valid = false
+      addFailure(failures, 'PERSISTED_STORE_INVALID', `Execution ${row.id} has invalid repoKey/number/issueKey identity.`)
+      continue
+    }
+    const normKey = normalizeIssueKey(row.issueKey)
+    if (seenKeys.has(normKey)) {
+      valid = false
+      addFailure(failures, 'PERSISTED_STORE_INVALID', `executions.json must have exactly one row per issue; duplicate found for ${row.issueKey}.`)
+    }
+    seenKeys.add(normKey)
+    if (!Array.isArray(row.seats) || row.seats.length === 0) {
+      valid = false
+      addFailure(failures, 'SEAT_INVALID', `Execution ${row.issueKey} is missing non-empty seats[].`)
+      continue
+    }
+    if (row.sessionId !== null && row.sessionId !== undefined) {
+      if (!Array.isArray(row.sessions) || row.sessions.length === 0 || row.sessions[0]?.sessionId !== row.originalSessionId || row.sessions.at(-1)?.sessionId !== row.sessionId) {
+        valid = false
+        addFailure(failures, 'PERSISTED_STORE_INVALID', `Execution ${row.issueKey} has inconsistent sessionId/originalSessionId/sessions lineage.`)
+      }
+    }
+    let prevReleaseMs = null
+    for (let i = 0; i < row.seats.length; i += 1) {
+      const seat = row.seats[i]
+      if (!isPlainObject(seat) || !isNonEmptyString(seat.id) || !isNonEmptyString(seat.slotId) || !SEAT_STATUSES.has(seat.status)) {
+        valid = false
+        addFailure(failures, 'SEAT_INVALID', `Execution ${row.issueKey} seat[${i}] has invalid id/slotId/status.`)
+        continue
+      }
+      const acqMs = parseIsoMs(seat.acquiredAt)
+      if (acqMs === null) {
+        valid = false
+        addFailure(failures, 'SEAT_TIMESTAMP_INVALID', `Execution ${row.issueKey} seat[${i}] has invalid acquiredAt timestamp.`)
+        continue
+      }
+      if (prevReleaseMs !== null && acqMs < prevReleaseMs) {
+        valid = false
+        addFailure(failures, 'SEAT_TIME_INVERTED', `Execution ${row.issueKey} seat[${i}].acquiredAt precedes prior seat releasedAt.`)
+      }
+      if (seat.status === 'released') {
+        const relMs = parseIsoMs(seat.releasedAt)
+        if (relMs === null) {
+          valid = false
+          addFailure(failures, 'SEAT_TIMESTAMP_INVALID', `Execution ${row.issueKey} seat[${i}] is released without valid releasedAt.`)
+          continue
+        }
+        if (!isNonEmptyString(seat.releaseReason) || seat.releaseCount !== 1) {
+          valid = false
+          addFailure(failures, 'SEAT_INVALID', `Execution ${row.issueKey} seat[${i}] is missing releaseReason or releaseCount=1.`)
+        }
+        if (relMs < acqMs) {
+          valid = false
+          addFailure(failures, 'SEAT_TIME_INVERTED', `Execution ${row.issueKey} seat[${i}].releasedAt precedes acquiredAt.`)
+          continue
+        }
+        points.push({ ms: acqMs, delta: 1 }, { ms: relMs, delta: -1 })
+        hasSeatInterval = true
+        prevReleaseMs = relMs
+      } else {
+        if (seat.releasedAt !== null || seat.releaseCount !== 0 || i !== row.seats.length - 1) {
+          valid = false
+          addFailure(failures, 'SEAT_INVALID', `Execution ${row.issueKey} seat[${i}] held seat must be last with releasedAt=null and releaseCount=0.`)
+        }
+        points.push({ ms: acqMs, delta: 1 })
+        hasSeatInterval = true
+        prevReleaseMs = Infinity
+      }
+    }
+  }
+  let peakOverlap = null
+  if (hasSeatInterval) {
+    // Process end (-1) before start (+1) at equal timestamps for handover boundaries.
+    points.sort((a, b) => (a.ms !== b.ms ? a.ms - b.ms : a.delta - b.delta))
+    let cur = 0
+    let peak = 0
+    for (const pt of points) {
+      cur += pt.delta
+      if (cur > peak) peak = cur
+    }
+    peakOverlap = peak
+  }
+  return { rows: doc.executions, valid, peakOverlap }
+}
+
+function inspectIntakes(doc, failures) {
+  if (!isPlainObject(doc) || doc.version !== 1 || !Array.isArray(doc.intakes)) {
+    addFailure(failures, 'PERSISTED_STORE_INVALID', 'intakes.json must match { version: 1, intakes: [...] }.')
+    return null
+  }
+  for (const row of doc.intakes) {
+    if (!isPlainObject(row) || !isNonEmptyString(row.id) || !isNonEmptyString(row.repoKey)
+      || !Number.isSafeInteger(row.number) || row.number <= 0
+      || row.takeover?.state !== 'taken-over' || typeof row.startIntent?.requested !== 'boolean'
+      || !Array.isArray(row.activity)) {
+      addFailure(failures, 'PERSISTED_STORE_INVALID', 'intakes.json contains record violating real intake-store schema.')
+      return null
+    }
+  }
+  return doc.intakes
+}
+
+function inspectReviews(doc, failures) {
+  if (!isPlainObject(doc) || doc.version !== 1 || !Array.isArray(doc.reviews)) {
+    addFailure(failures, 'PERSISTED_STORE_INVALID', 'reviews.json must match { version: 1, reviews: [...] }.')
+    return null
+  }
+  let valid = true
+  for (const row of doc.reviews) {
+    if (!isPlainObject(row) || !isNonEmptyString(row.id) || !isNonEmptyString(row.repoKey)
+      || !Number.isSafeInteger(row.number) || row.number <= 0 || row.issueKey !== `${row.repoKey}#${row.number}`) {
+      valid = false
+      addFailure(failures, 'PERSISTED_STORE_INVALID', 'reviews.json contains invalid review identity.')
+      continue
+    }
+    if (row.candidateCommit !== undefined) {
+      valid = false
+      addFailure(failures, 'PERSISTED_STORE_INVALID', `Review ${row.id} carries non-canonical top-level candidateCommit; use currentCandidate.commit.`)
+    }
+    if (!isPlainObject(row.currentCandidate) || !isCommit(row.currentCandidate.commit)
+      || !Number.isSafeInteger(row.currentCandidate.round) || row.currentCandidate.round < 1
+      || parseIsoMs(row.currentCandidate.submittedAt) === null) {
+      valid = false
+      addFailure(failures, 'PERSISTED_STORE_INVALID', `Review ${row.id} is missing valid currentCandidate.{commit,round,submittedAt}.`)
+    }
+    if (row.mergeAuthorized !== false || !isNonEmptyString(row.reviewer?.sessionId) || !Array.isArray(row.rounds)) {
+      valid = false
+      addFailure(failures, 'PERSISTED_STORE_INVALID', `Review ${row.id} violates mergeAuthorized/reviewer/rounds contract.`)
+      continue
+    }
+    for (let i = 0; i < row.rounds.length; i += 1) {
+      const rnd = row.rounds[i]
+      if (!isPlainObject(rnd) || rnd.round !== i + 1 || !isCommit(rnd.candidateCommit)
+        || parseIsoMs(rnd.reviewedAt) === null || !REVIEW_VERDICTS.has(rnd.verdict) || !Array.isArray(rnd.tests)) {
+        valid = false
+        addFailure(failures, 'PERSISTED_STORE_INVALID', `Review ${row.id} round[${i}] violates real review-store schema (verdict must be pass|fail).`)
+      }
+    }
+  }
+  return valid ? doc.reviews : null
+}
+
+function inspectObjectMapStore(doc, field, fileLabel, failures, required = false) {
+  if (!required && (doc === null || doc === undefined)) return null
+  if (!isPlainObject(doc) || doc.version !== 1 || !isPlainObject(doc[field])) {
+    addFailure(failures, 'PERSISTED_STORE_INVALID', `${fileLabel} must match { version: 1, ${field}: { ... } } (object, never array).`)
+    return null
+  }
+  return doc[field]
+}
+
+function inspectMainSettles(doc, failures) {
+  if (doc === null || doc === undefined) return null
+  if (!isPlainObject(doc) || doc.version !== 1 || !Array.isArray(doc.deliveries) || !Array.isArray(doc.summaries)) {
+    addFailure(failures, 'PERSISTED_STORE_INVALID', 'main-settles.json must match { version: 1, deliveries: [...], summaries: [...] }.')
+    return null
+  }
+  return doc
+}
+
+function inspectStartAuth(doc, failures) {
+  if (doc === null || doc === undefined) return null
+  if (!isPlainObject(doc) || doc.version !== 1 || !Number.isSafeInteger(doc.revision) || doc.revision < 1
+    || !isPlainObject(doc.policy) || !isPlainObject(doc.manualDecisions) || !isPlainObject(doc.denials)) {
+    addFailure(failures, 'PERSISTED_STORE_INVALID', 'start-authorization.json violates real start-policy-store schema.')
+    return null
+  }
+  return doc
+}
+
+function inspectModelSettings(doc, failures) {
+  if (doc === null || doc === undefined) return null
+  if (!isPlainObject(doc) || doc.version !== 1 || !isPlainObject(doc.global?.roles) || !isPlainObject(doc.repositories)) {
+    addFailure(failures, 'PERSISTED_STORE_INVALID', 'models.json violates real model-settings schema.')
+    return null
+  }
+  for (const role of Object.keys(doc.global.roles)) {
+    if (!MODEL_ROLE_IDS.has(role)) {
+      addFailure(failures, 'PERSISTED_STORE_INVALID', `models.json contains unknown role '${role}'.`)
+      return null
+    }
+  }
+  return doc
+}
+
+
+
+function isActionAuthorizedByPolicy(startAuth, { spaceId, repoKey, targetBranch, issueKey, action }) {
+  if (!startAuth) return false
+  const target = { spaceId: spaceId ?? null, repoKey, issueKey: issueKey ?? null }
+  const resolved = resolveActionPolicy(startAuth.policy, target, action)
+  if (resolved.forbidden) return false
+  if (issueKey && startAuth.denials[issueKey]) return false
+  if (resolved.mode === 'full') return true
+  if (resolved.mode === 'allowlist') {
+    if (action === 'merge') {
+      const branchTarget = isNonEmptyString(targetBranch) ? mergeAllowTarget(repoKey, targetBranch) : null
+      return Boolean(branchTarget && resolved.allowlist.includes(branchTarget))
+    }
+    return matchStartAllowlist(target, resolved.allowlist).hit
+  }
+  return false
+}
+
+function findNodeModulesSymlinks(rootDir) {
+  if (!rootDir || !fs.existsSync(rootDir)) return []
+  const found = []
+  for (const candidate of ['node_modules', path.join('plugin', 'dsh-ghost-hive', 'node_modules')]) {
+    const full = path.join(rootDir, candidate)
+    try {
+      if (fs.lstatSync(full).isSymbolicLink()) found.push(full)
+    } catch { /* absent is desired */ }
+  }
+  return found
+}
+
+export function verifyH217Evidence(bundle = {}) {
+  const failures = []
+  const checks = {}
+  const persisted = bundle.persisted ?? {}
+  const ghStore = bundle.ghStore ?? null
+  const ghLog = Array.isArray(bundle.ghLog) ? bundle.ghLog : (Array.isArray(bundle.safety?.ghLog) ? bundle.safety.ghLog : null)
+  const gitLog = Array.isArray(bundle.gitLog) ? bundle.gitLog : null
+  const nativeEvents = Array.isArray(bundle.nativeEvents) ? bundle.nativeEvents : null
+
+  for (const err of bundle.storeErrors ?? []) {
+    addFailure(failures, 'PERSISTED_STORE_INVALID', `Failed to load persisted store ${err.file}: ${err.message}`)
+  }
+
+  const persistedIntakes = persisted.intakes ? inspectIntakes(persisted.intakes, failures) : null
+  const execInspect = persisted.executions ? inspectExecutions(persisted.executions, failures) : { rows: null, valid: false, peakOverlap: null }
+  const persistedExecs = execInspect.rows
+  const persistedReviews = persisted.reviews ? inspectReviews(persisted.reviews, failures) : null
+  const keyReportsMap = persisted.keyReports ? inspectObjectMapStore(persisted.keyReports, 'reports', KEY_REPORT_FILE, failures, true) : null
+  const mainSettles = inspectMainSettles(persisted.mainSettles, failures)
+  const startAuth = inspectStartAuth(persisted.startAuthorization, failures)
+  inspectModelSettings(persisted.models, failures)
+  const supRelations = inspectObjectMapStore(persisted.supervisionSessions, 'relations', 'supervision-sessions.json', failures)
+  const diagnosisRequests = inspectObjectMapStore(persisted.diagnoses, 'requests', 'diagnoses.json', failures)
+  const followupEpisodes = inspectObjectMapStore(persisted.supervisionFollowups, 'episodes', 'supervision-followups.json', failures)
+
+  // 1) Single initial handoff & anti-nudge / anti-substitution (AC2) backed by native events
+  const initialHandoffs = Array.isArray(bundle.initialHandoffs) ? bundle.initialHandoffs : null
+  const userEvents = nativeEvents
+    ? nativeEvents.filter(e => e?.type === 'user/message' && e?.data?.source?.kind === 'user')
+    : []
+  let handoffOk = true
+  if (!nativeEvents || nativeEvents.length === 0) {
+    handoffOk = false
+    addFailure(failures, 'NATIVE_EVENTS_MISSING', 'Native session event log is required to verify single initial handoff.')
+  } else if (userEvents.length !== 1) {
+    handoffOk = false
+    addFailure(failures, 'INITIAL_HANDOFF_COUNT', `Expected exactly 1 native user handoff event, got ${userEvents.length}.`)
+  }
+  if (initialHandoffs && initialHandoffs.length !== 1) {
+    handoffOk = false
+    addFailure(failures, 'INITIAL_HANDOFF_COUNT', `Expected exactly 1 initial handoff record, got ${initialHandoffs.length}.`)
+  }
+  checks.singleInitialHandoff = handoffOk
+
+  const interventions = Array.isArray(bundle.interventions) ? bundle.interventions : []
+  const forbidden = interventions.filter(item => item && (FORBIDDEN_INTERVENTION_KINDS.has(item.kind) || item.forbidden === true))
+  const firstUserSeq = userEvents[0]?.seq ?? null
+  const lateUserEvents = nativeEvents
+    ? nativeEvents.filter(e => e?.type === 'user/message' && e?.data?.source?.kind === 'user' && firstUserSeq !== null && e.seq > firstUserSeq)
+    : []
+  const scriptNudgeEvents = nativeEvents
+    ? nativeEvents.filter(e => e?.data?.source?.kind === 'script-nudge' || e?.data?.source?.kind === 'manual-continue')
+    : []
+  const interOk = forbidden.length === 0 && lateUserEvents.length === 0 && scriptNudgeEvents.length === 0
+  if (forbidden.length > 0) {
+    addFailure(failures, 'FORBIDDEN_INTERVENTION', `Detected ${forbidden.length} forbidden human nudge(s) or script-substituted Hive action(s).`, { kinds: forbidden.map(f => f.kind) })
+  }
+  if (lateUserEvents.length > 0 || scriptNudgeEvents.length > 0) {
+    addFailure(failures, 'FORBIDDEN_INTERVENTION', `Detected ${lateUserEvents.length} extra native user message(s) and ${scriptNudgeEvents.length} nudge event(s) after initial handoff.`)
+  }
+  checks.noForbiddenInterventions = interOk
+
+  // 2) End-to-end traceability cross-checked against real persisted stores (AC1)
+  const tickets = Array.isArray(bundle.tickets) ? bundle.tickets : []
+  let traceabilityOk = tickets.length > 0 && execInspect.valid
+  if (tickets.length === 0) {
+    addFailure(failures, 'TICKETS_MISSING', 'No ticket execution traces were recorded.')
+  }
+  if (!persistedIntakes || !persistedExecs || !persistedReviews) {
+    traceabilityOk = false
+    addFailure(failures, 'PERSISTED_TRACE_MISSING', 'Valid persisted intakes.json, executions.json, and reviews.json are required for traceability verification.')
+  }
+  const execByIssue = new Map((persistedExecs ?? []).map(row => [normalizeIssueKey(row.issueKey), row]))
+  for (const ticket of tickets) {
+    const normKey = normalizeIssueKey(ticket?.issueKey)
+    if (!normKey) {
+      traceabilityOk = false
+      addFailure(failures, 'TICKET_IDENTITY_MISSING', 'Ticket trace is missing valid issueKey.')
+      continue
+    }
+    const shortKey = shortIssueKey(ticket.issueKey)
+    const candidate = ticket.candidateCommit
+    if (!isCommit(candidate)) {
+      traceabilityOk = false
+      addFailure(failures, 'CANDIDATE_COMMIT_MISSING', `Ticket ${ticket.issueKey} is missing valid final candidateCommit.`)
+      continue
+    }
+    if (persistedIntakes && !persistedIntakes.some(i => normalizeIssueKey(`${i.repoKey}#${i.number}`) === normKey)) {
+      traceabilityOk = false
+      addFailure(failures, 'PERSISTED_TRACE_MISMATCH', `Ticket ${ticket.issueKey} is absent from persisted intakes.json.`)
+    }
+    if (persistedExecs && !execByIssue.has(normKey)) {
+      traceabilityOk = false
+      addFailure(failures, 'PERSISTED_TRACE_MISMATCH', `Ticket ${ticket.issueKey} is absent from persisted executions.json.`)
+    }
+    const reviews = Array.isArray(ticket.reviews) ? ticket.reviews : []
+    const passedReview = [...reviews].reverse().find(r => r.verdict === 'pass')
+    if (!passedReview) {
+      traceabilityOk = false
+      addFailure(failures, 'REVIEW_PASS_MISSING', `Ticket ${ticket.issueKey} lacks a passing review round.`)
+    } else if (passedReview.candidateCommit !== candidate) {
+      traceabilityOk = false
+      addFailure(failures, 'REVIEW_CANDIDATE_MISMATCH', `Ticket ${ticket.issueKey} passing review commit does not match final candidate.`)
+    }
+    if (persistedReviews) {
+      const matchingPersistedRev = persistedReviews.filter(r => normalizeIssueKey(r.issueKey) === normKey)
+      const hasPersistedPass = matchingPersistedRev.some(r => {
+        const lastRound = r.rounds.at(-1)
+        return r.status === 'passed'
+          && r.currentCandidate.commit === candidate
+          && lastRound?.verdict === 'pass'
+          && lastRound.candidateCommit === candidate
+          && lastRound.tests.some(t => t.exitCode === 0 && t.native?.head === candidate)
+      })
+      if (!hasPersistedPass) {
+        traceabilityOk = false
+        addFailure(failures, 'PERSISTED_TRACE_MISMATCH', `Ticket ${ticket.issueKey} lacks a passing review bound to ${candidate} (currentCandidate.commit & last round & native test head) in reviews.json.`)
+      }
+    }
+    for (const review of reviews) {
+      if (review.autoStarted === true && review.managerIdleAtStart !== true) {
+        traceabilityOk = false
+        addFailure(failures, 'AUTO_REVIEW_NOT_IDLE', `Ticket ${ticket.issueKey} round ${review.round} auto-review ran while manager was not idle.`)
+      }
+    }
+    const tests = Array.isArray(ticket.tests) ? ticket.tests : []
+    if (!tests.some(t => t.exitCode === 0 && t.candidateCommit === candidate)) {
+      traceabilityOk = false
+      const hasMismatch = tests.some(t => t.candidateCommit && t.candidateCommit !== candidate)
+      addFailure(
+        failures,
+        hasMismatch ? 'TEST_CANDIDATE_MISMATCH' : 'TEST_EVIDENCE_MISSING',
+        `Ticket ${ticket.issueKey} lacks passing test evidence bound to candidate ${candidate}.`,
+      )
+    }
+    if (ticket.pr?.headSha && ticket.pr.headSha !== candidate) {
+      traceabilityOk = false
+      addFailure(failures, 'PR_CANDIDATE_MISMATCH', `Ticket ${ticket.issueKey} PR headSha does not match final candidate.`)
+    }
+    if (ticket.pr && isPlainObject(ghStore?.prs)) {
+      const storedPr = ghStore.prs[shortKey] ?? Object.values(ghStore.prs).find(p => p?.number === ticket.pr.number && shortKey.startsWith((p?.repo ?? '').toLowerCase()))
+      if (storedPr?.head?.sha && storedPr.head.sha !== candidate) {
+        traceabilityOk = false
+        addFailure(failures, 'PERSISTED_TRACE_MISMATCH', `Ticket ${ticket.issueKey} PR head SHA in gh-store.json does not match final candidate.`)
+      }
+    }
+  }
+  for (const joint of Array.isArray(bundle.joint) ? bundle.joint : []) {
+    for (const ev of joint.evidence ?? []) {
+      const normRepo = String(ev.repo ?? '').toLowerCase().replace(/^(?!github\.com\/)/, 'github.com/')
+      const matching = tickets.find(t => normalizeIssueKey(t.issueKey).startsWith(`${normRepo}#`))
+      if (matching && ev.commit !== matching.candidateCommit) {
+        traceabilityOk = false
+        addFailure(failures, 'JOINT_CANDIDATE_MISMATCH', `Joint ${joint.id} evidence for ${ev.repo} commit does not match pinned candidate.`)
+      }
+      if (ev.exitCode !== 0) {
+        traceabilityOk = false
+        addFailure(failures, 'JOINT_EVIDENCE_FAILED', `Joint ${joint.id} evidence for ${ev.repo} has non-zero exitCode.`)
+      }
+    }
+  }
+  checks.traceability = traceabilityOk
+
+  // 3) Failure & recovery scenarios: handoff omission, CI failure, wait release (AC2)
+  const handoffOmission = bundle.scenarios?.handoffOmission ?? null
+  if (!handoffOmission || handoffOmission.occurred !== true) {
+    checks.handoffOmissionRecovered = false
+    addFailure(failures, 'HANDOFF_OMISSION_MISSING', 'Handoff omission scenario was not observed.')
+  } else if (handoffOmission.recallTriggeredBy !== 'hive-supervision' || handoffOmission.recovered !== true || parseIsoMs(handoffOmission.resolvedAt) === null) {
+    checks.handoffOmissionRecovered = false
+    addFailure(failures, 'HANDOFF_OMISSION_NOT_HIVE_RECOVERED', 'Handoff omission was not recovered by Hive supervision recall.')
+  } else {
+    const normOmitKey = normalizeIssueKey(handoffOmission.issueKey)
+    const execRow = normOmitKey ? execByIssue.get(normOmitKey) : null
+    const recall = execRow?.handoffRecall ?? null
+    const reqMs = parseIsoMs(recall?.requestedAt)
+    const resMs = parseIsoMs(recall?.resolvedAt)
+    const backedByRecall = Boolean(
+      recall
+      && recall.status === 'resolved'
+      && (!handoffOmission.recallId || recall.deliveryId === handoffOmission.recallId)
+      && reqMs !== null && resMs !== null && resMs >= reqMs
+      && Number.isSafeInteger(recall.attempts) && recall.attempts >= 1,
+    )
+    const backedByEpisode = Boolean(followupEpisodes && Object.values(followupEpisodes).some(ep =>
+      ep?.status === 'verified'
+      && (!normOmitKey || normalizeIssueKey(ep.issueKey) === normOmitKey),
+    ))
+    const backedByNative = Boolean(nativeEvents?.some(e => e?.type === 'hive/handoff-recall' || e?.data?.source?.kind === 'hive-recall'))
+    if (!backedByRecall && !backedByEpisode) {
+      checks.handoffOmissionRecovered = false
+      addFailure(failures, 'HANDOFF_OMISSION_UNBACKED', 'Handoff omission claim lacks backing executions[].handoffRecall (resolved, attempts>=1) or verified supervision-followups episode.')
+    } else if (!backedByRecall && !backedByNative) {
+      checks.handoffOmissionRecovered = false
+      addFailure(failures, 'HANDOFF_OMISSION_UNBACKED', 'Handoff omission episode lacks backing handoffRecall marker or native recall event.')
+    } else {
+      checks.handoffOmissionRecovered = true
+    }
+  }
+
+  const ciChecks = Array.isArray(bundle.scenarios?.ciChecks) ? bundle.scenarios.ciChecks : []
+  const failedChecks = ciChecks.filter(c => c.conclusion === 'failure' || c.conclusion === 'timed_out')
+  if (failedChecks.length === 0) {
+    checks.ciFailureAndRecovery = false
+    addFailure(failures, 'CI_FAILURE_NOT_OBSERVED', 'No CI failure scenario was observed.')
+  } else {
+    const unresolved = failedChecks.filter(fail => {
+      const failMs = parseIsoMs(fail.at)
+      return !ciChecks.some(c => {
+        const passMs = parseIsoMs(c.at)
+        return c.issueKey === fail.issueKey && c.name === fail.name
+          && c.status === 'completed' && c.conclusion === 'success'
+          && failMs !== null && passMs !== null && passMs > failMs
+      })
+    })
+    if (unresolved.length > 0) {
+      checks.ciFailureAndRecovery = false
+      addFailure(failures, 'CI_FAILURE_UNRESOLVED', `${unresolved.length} CI failure(s) were never recovered by a subsequent successful check.`)
+    } else {
+      const auditHasBlock = Boolean(ghLog?.some(e => e?.decision === 'blocked-ci-failure'))
+      const storeHasFailAndPass = Boolean(isPlainObject(ghStore?.checkRuns) && failedChecks.every(fail => {
+        const repoPart = shortIssueKey(fail.issueKey).split('#')[0]
+        const runs = Object.entries(ghStore.checkRuns)
+          .filter(([k]) => k.toLowerCase().startsWith(`${repoPart}@`) || k.toLowerCase() === shortIssueKey(fail.issueKey))
+          .flatMap(([, list]) => (Array.isArray(list) ? list : []))
+          .filter(r => r?.name === fail.name)
+        return runs.some(r => r.conclusion === 'failure' || r.conclusion === 'timed_out')
+          && runs.some(r => r.status === 'completed' && r.conclusion === 'success')
+      }))
+      if (!auditHasBlock && !storeHasFailAndPass) {
+        checks.ciFailureAndRecovery = false
+        addFailure(failures, 'CI_EVIDENCE_UNBACKED', 'CI failure/recovery claim lacks backing gh-audit.jsonl blocked-ci-failure or gh-store.json checkRuns evidence.')
+      } else {
+        checks.ciFailureAndRecovery = true
+      }
+    }
+  }
+
+  // Real registeredWait lives exclusively on executions[].registeredWait.
+  const waits = Array.isArray(bundle.scenarios?.waits) ? bundle.scenarios.waits : []
+  if (waits.length === 0) {
+    checks.waitCycle = false
+    addFailure(failures, 'WAIT_CYCLE_MISSING', 'No wait registration and release cycle was observed.')
+  } else if (waits.some(w => w.active === true || parseIsoMs(w.resolvedAt) === null)) {
+    checks.waitCycle = false
+    addFailure(failures, 'WAIT_NOT_RELEASED', 'One or more registered waits were never resolved/released.')
+  } else {
+    let waitOk = true
+    for (const w of waits) {
+      const normWaitKey = normalizeIssueKey(w.issueKey)
+      const execRow = normWaitKey ? execByIssue.get(normWaitKey) : null
+      const rw = execRow?.registeredWait ?? null
+      if (!rw || !isNonEmptyString(rw.kind) || !isNonEmptyString(rw.condition) || !isNonEmptyString(rw.sessionId)) {
+        waitOk = false
+        addFailure(failures, 'WAIT_EVIDENCE_UNBACKED', `Wait for ${w.issueKey ?? 'unknown'} lacks backing executions[].registeredWait record.`)
+        continue
+      }
+      const regMs = parseIsoMs(rw.registeredAt)
+      const relMs = parseIsoMs(rw.resolvedAt)
+      if (rw.active !== false || regMs === null || relMs === null) {
+        waitOk = false
+        addFailure(failures, 'WAIT_NOT_RELEASED', `executions[].registeredWait for ${w.issueKey} must have active=false and valid registeredAt/resolvedAt.`)
+      } else if (relMs < regMs) {
+        waitOk = false
+        addFailure(failures, 'WAIT_TIME_INVERTED', `executions[].registeredWait for ${w.issueKey} has resolvedAt before registeredAt.`)
+      }
+    }
+    checks.waitCycle = waitOk
+  }
+
+  // 4) Supervisor claim gating against real delivery, archive readiness & key-reports.json (AC3)
+  const report = bundle.supervisorReport ?? null
+  if (!report) {
+    checks.supervisorReport = false
+    addFailure(failures, 'SUPERVISOR_REPORT_MISSING', 'Supervisor final report is missing.')
+  } else if (report.claimsCompleted !== true) {
+    checks.supervisorReport = false
+    addFailure(failures, 'SUPERVISOR_NOT_COMPLETED', 'Supervisor report has not confirmed completion.')
+  } else {
+    const references = tickets.map(t => normalizeIssueKey(t.issueKey) || t.issueKey)
+    const rawDeliveries = Array.isArray(bundle.deliveries) ? bundle.deliveries : []
+    const deliveries = rawDeliveries.map(d => {
+      const repoKey = d.repoKey ?? normalizeIssueKey(d.reference).split('#')[0]
+      const confirmedInSettles = Boolean(mainSettles?.deliveries.some(row =>
+        row.repoKey === repoKey
+        && row.status === 'delivered'
+        && row.receipts?.some(r => r.phase === 'merge' && r.state === 'confirmed' && r.head === row.delivery?.headAfter),
+      ))
+      return { ...d, reference: normalizeIssueKey(d.reference) || d.reference, repoKey, status: confirmedInSettles ? 'delivered' : 'pending' }
+    })
+    const receiptTargets = deliveries.map(d => ({
+      reference: d.reference,
+      repoKey: d.repoKey ?? null,
+      action: d.action ?? 'merge',
+      receiptId: d.receiptId ?? null,
+    }))
+    const preMerge = evaluatePreMergeReadiness({ workStore: bundle.workRecordStore ?? null, references, spaceId: bundle.spaceId ?? null })
+    const receiptReadiness = evaluateReceiptReadiness({ workStore: bundle.workRecordStore ?? null, receipts: receiptTargets, spaceId: bundle.spaceId ?? null })
+    const combined = buildDeliveryReadiness({ scope: 'iteration', reference: bundle.mainIssue ?? 'unknown', preMerge, receipts: receiptReadiness, deliveries, closed: false })
+    const hasPersistedDeliveryReport = Boolean(keyReportsMap && Object.entries(keyReportsMap).some(([key, row]) =>
+      isPlainObject(row)
+      && key === row.idempotencyKey
+      && row.kind === 'delivery'
+      && row.status === 'delivered'
+      && (!bundle.spaceId || row.spaceId === bundle.spaceId)
+      && parseIsoMs(row.deliveredAt) !== null
+      && isPlainObject(row.evidence)
+      && row.evidence.url === row.url
+      && Array.isArray(row.evidence.refs) && row.evidence.refs.length > 0,
+    ))
+    let supOk = true
+    if (!combined.ready) {
+      supOk = false
+      addFailure(failures, 'SUPERVISOR_PREMATURE_CLAIM', `Supervisor claimed completion while delivery/archive readiness is ${combined.reason}.`, { pending: combined.pending })
+    }
+    if (!hasPersistedDeliveryReport) {
+      supOk = false
+      addFailure(failures, 'KEY_REPORT_MISSING', `Supervisor completion claim lacks a delivered 'delivery' report object entry in ${KEY_REPORT_FILE}.`)
+    }
+    checks.supervisorReport = supOk
+  }
+
+  // 5) Capacity overflow, backfill, same-session A -> B -> A repair, owner delivery (AC4)
+  const cap = bundle.capacity ?? null
+  let capOk = Boolean(cap) && execInspect.valid
+  if (!cap) {
+    addFailure(failures, 'CAPACITY_EVIDENCE_MISSING', 'Capacity and seat transition evidence is missing.')
+  } else {
+    if (persisted.capacity !== null && persisted.capacity !== undefined) {
+      if (!isPlainObject(persisted.capacity) || persisted.capacity.version !== 1 || !Number.isSafeInteger(persisted.capacity.defaultCapacity) || persisted.capacity.defaultCapacity < 1) {
+        capOk = false
+        addFailure(failures, 'PERSISTED_STORE_INVALID', 'capacity.json violates real capacity-settings schema.')
+      } else if (cap.configuredDevSlots !== persisted.capacity.defaultCapacity) {
+        capOk = false
+        addFailure(failures, 'CAPACITY_CLAIM_MISMATCH', `configuredDevSlots (${cap.configuredDevSlots}) does not match capacity.json defaultCapacity (${persisted.capacity.defaultCapacity}).`)
+      }
+    }
+    if (!(cap.totalTasks > cap.configuredDevSlots)) {
+      capOk = false
+      addFailure(failures, 'TASKS_DO_NOT_EXCEED_CAPACITY', `totalTasks (${cap.totalTasks}) must exceed configuredDevSlots (${cap.configuredDevSlots}).`)
+    }
+    if (cap.peakConcurrentDevSlots > cap.configuredDevSlots) {
+      capOk = false
+      addFailure(failures, 'CAPACITY_EXCEEDED', `peakConcurrentDevSlots (${cap.peakConcurrentDevSlots}) exceeded configuredDevSlots (${cap.configuredDevSlots}).`)
+    }
+    const seatEvents = Array.isArray(cap.seatEvents) ? cap.seatEvents : []
+    if (!seatEvents.some(e => e.action === 'backfill')) {
+      capOk = false
+      addFailure(failures, 'NO_SLOT_BACKFILL', 'No automatic slot backfill event was observed.')
+    }
+    if (!persistedExecs || persistedExecs.length < cap.totalTasks) {
+      capOk = false
+      addFailure(failures, 'CAPACITY_UNBACKED', `Persisted executions.json has ${persistedExecs?.length ?? 0} issue row(s), fewer than claimed totalTasks (${cap.totalTasks}).`)
+    } else if (execInspect.peakOverlap === null) {
+      capOk = false
+      addFailure(failures, 'SEAT_INVALID', 'Persisted executions.json lacks valid seat intervals to recompute concurrency.')
+    } else if (execInspect.peakOverlap > cap.configuredDevSlots) {
+      capOk = false
+      addFailure(failures, 'CAPACITY_EXCEEDED', `Recomputed concurrent seat overlap from executions[].seats (${execInspect.peakOverlap}) exceeded configuredDevSlots (${cap.configuredDevSlots}).`)
+    } else if (cap.peakConcurrentDevSlots !== execInspect.peakOverlap) {
+      capOk = false
+      addFailure(failures, 'CAPACITY_CLAIM_MISMATCH', `Claimed peakConcurrentDevSlots (${cap.peakConcurrentDevSlots}) does not match recomputed seat overlap (${execInspect.peakOverlap}).`)
+    }
+  }
+  checks.capacityAndBackfill = capOk
+
+  // Same-session A -> B -> A repair: single row per issue, A.seats has >= 2 entries.
+  const reuse = bundle.sessionReuse ?? null
+  let reuseOk = Boolean(reuse && reuse.taskAInitialSessionId && reuse.taskAInitialSessionId === reuse.taskBSessionId && reuse.taskBSessionId === reuse.taskARepairSessionId)
+  if (!reuseOk) {
+    addFailure(failures, 'SESSION_REUSE_BROKEN', 'Same-session handoff A -> start B -> return to A repair sequence is missing or broken.')
+  } else if (!persistedExecs || !persistedReviews || !execInspect.valid) {
+    reuseOk = false
+    addFailure(failures, 'SESSION_REUSE_UNBACKED', 'Valid persisted executions.json and reviews.json are required to substantiate same-session A -> B -> A reuse.')
+  } else {
+    const sid = reuse.taskAInitialSessionId
+    const handMs = parseIsoMs(reuse.taskAHandedOverAt)
+    const bStartMs = parseIsoMs(reuse.taskBStartedAt)
+    const aRepMs = parseIsoMs(reuse.taskARepairStartedAt)
+    if (handMs === null || bStartMs === null || aRepMs === null || !(handMs <= bStartMs && bStartMs <= aRepMs)) {
+      reuseOk = false
+      addFailure(failures, 'SESSION_REUSE_BROKEN', 'Same-session A -> B -> A reuse timestamps are missing or inverted.')
+    } else {
+      const taskA = reuse.taskAIssueKey
+        ? execByIssue.get(normalizeIssueKey(reuse.taskAIssueKey))
+        : persistedExecs.find(e => executionLineageSet(e).has(sid) && e.seats.length >= 2)
+      const taskB = reuse.taskBIssueKey
+        ? execByIssue.get(normalizeIssueKey(reuse.taskBIssueKey))
+        : persistedExecs.find(e => e !== taskA && executionLineageSet(e).has(sid) && e.seats.length >= 1)
+      if (!taskA || !taskB || taskA === taskB || !executionLineageSet(taskA).has(sid) || !executionLineageSet(taskB).has(sid) || taskA.seats.length < 2) {
+        reuseOk = false
+        addFailure(failures, 'SESSION_REUSE_UNBACKED', 'Expected same session across Task A (single row with >=2 seats) and Task B in executions.json.')
+      } else {
+        const a0 = taskA.seats[0]
+        const b0 = taskB.seats[0]
+        const a1 = taskA.seats[1]
+        const a0Acq = parseIsoMs(a0.acquiredAt)
+        const a0Rel = parseIsoMs(a0.releasedAt)
+        const b0Acq = parseIsoMs(b0.acquiredAt)
+        const b0Rel = parseIsoMs(b0.releasedAt)
+        const a1Acq = parseIsoMs(a1.acquiredAt)
+        if (a0.status !== 'released' || b0.status !== 'released' || a0Acq === null || a0Rel === null || b0Acq === null || b0Rel === null || a1Acq === null) {
+          reuseOk = false
+          addFailure(failures, 'SESSION_REUSE_UNBACKED', 'A->B->A seat handover requires released A.seats[0] and B.seats[0] with valid timestamps before A.seats[1].')
+        } else if (!(a0Acq <= a0Rel && a0Rel <= b0Acq && b0Acq <= b0Rel && b0Rel <= a1Acq)) {
+          reuseOk = false
+          addFailure(failures, 'SEAT_TIME_INVERTED', 'A.seats[0] -> B.seats[0] -> A.seats[1] timestamps are inverted or overlap on the same session.')
+        } else {
+          const normA = normalizeIssueKey(taskA.issueKey)
+          const revA = persistedReviews.find(r => normalizeIssueKey(r.issueKey) === normA)
+          const failedRound = revA?.rounds.find(rnd => rnd.verdict === 'fail')
+          const failMs = parseIsoMs(failedRound?.reviewedAt)
+          if (!failedRound || failMs === null || failMs > a1Acq || revA.currentCandidate.commit === failedRound.candidateCommit) {
+            reuseOk = false
+            addFailure(failures, 'SESSION_REUSE_UNBACKED', 'Task A lacks a failed review round before A.seats[1] repair with a new currentCandidate.commit in reviews.json.')
+          }
+        }
+      }
+    }
+  }
+  checks.sameSessionReuse = reuseOk
+
+  const ownerDeliveries = Array.isArray(bundle.ownerDelivery) ? bundle.ownerDelivery : []
+  let ownerOk = ownerDeliveries.length > 0
+  if (ownerDeliveries.length === 0) {
+    addFailure(failures, 'OWNER_DELIVERY_MISSING', 'No owner delivery evidence was recorded.')
+  }
+  for (const od of ownerDeliveries) {
+    const repoKey = od.repoKey ? String(od.repoKey).replace(/^(?!github\.com\/)/, 'github.com/') : normalizeIssueKey(od.reference).split('#')[0]
+    const issueKey = od.reference ? normalizeIssueKey(od.reference) : null
+    if (od.presetAuthorized !== true) {
+      ownerOk = false
+      addFailure(failures, 'OWNER_DELIVERY_UNAUTHORIZED', `Owner delivery for ${od.repoKey ?? od.reference} lacked preset authorization.`)
+    } else if (!isActionAuthorizedByPolicy(startAuth, { spaceId: bundle.spaceId, repoKey, targetBranch: od.targetBranch, issueKey, action: 'merge' })) {
+      ownerOk = false
+      addFailure(failures, 'OWNER_AUTH_UNBACKED', `Owner delivery for ${repoKey} is not authorized by persisted start-authorization.json policy (merge allowlist/full, not forbidden/denied).`)
+    } else if (mainSettles && !mainSettles.deliveries.some(d => d.repoKey === repoKey && d.status === 'delivered' && d.approval?.source?.kind === 'preset-policy' && (!od.candidateCommit || d.approval.candidateCommit === od.candidateCommit))) {
+      ownerOk = false
+      addFailure(failures, 'OWNER_DELIVERY_UNBACKED', `Owner delivery for ${repoKey} lacks a delivered preset-policy entry in main-settles.json.`)
+    }
+    if (od.closedMainIssue === true) {
+      ownerOk = false
+      addFailure(failures, 'OWNER_CLOSED_MAIN_ISSUE', `Owner delivery for ${od.repoKey ?? od.reference} improperly closed the main issue.`)
+    }
+  }
+  if (ownerOk && isPlainObject(ghStore?.issues) && bundle.mainIssue) {
+    const mainShort = shortIssueKey(bundle.mainIssue)
+    const mainObj = ghStore.issues[mainShort]
+    const mainRef = normalizeIssueKey(bundle.mainIssue)
+    const hasSettledSummary = Boolean(mainSettles?.summaries.some(s =>
+      normalizeIssueKey(`${s.mainKey}#${s.mainNumber}`) === mainRef
+      && s.status === 'settled'
+      && isNonEmptyString(s.mainClose?.eventId)
+      && s.receipts?.some(r => r.phase === 'close' && r.state === 'confirmed'),
+    ))
+    if (mainObj && String(mainObj.state ?? '').toUpperCase() === 'CLOSED' && !hasSettledSummary) {
+      ownerOk = false
+      addFailure(failures, 'OWNER_CLOSED_MAIN_ISSUE', 'Main issue is closed in gh-store.json without a settled summary & confirmed close receipt in main-settles.json.')
+    }
+  }
+  checks.ownerDelivery = ownerOk
+
+  // 6) Supervision model (from supervision-sessions.json), Sol/reviewer independence & safety
+  const supModel = bundle.models?.supervision ?? null
+  const persistedSupModelOk = Boolean(supRelations && Object.values(supRelations).some(rel =>
+    isPlainObject(rel)
+    && (!bundle.spaceId || !rel.spaceId || rel.spaceId === bundle.spaceId)
+    && rel.selection?.provider === REQUIRED_SUPERVISION_MODEL.provider
+    && rel.selection?.model === REQUIRED_SUPERVISION_MODEL.model,
+  ))
+  if (supModel?.provider !== REQUIRED_SUPERVISION_MODEL.provider || supModel?.model !== REQUIRED_SUPERVISION_MODEL.model) {
+    checks.supervisionModel = false
+    addFailure(failures, 'SUPERVISION_MODEL_MISMATCH', `Expected supervision model ${REQUIRED_SUPERVISION_MODEL.provider} ${REQUIRED_SUPERVISION_MODEL.model}.`)
+  } else if (!persistedSupModelOk) {
+    checks.supervisionModel = false
+    addFailure(failures, 'SUPERVISION_MODEL_UNBACKED', 'Supervision model claim lacks backing relation.selection in supervision-sessions.json.')
+  } else {
+    checks.supervisionModel = true
+  }
+
+  const solIndependentFlag = bundle.models?.sol?.independent === true
+  const solSessionId = bundle.models?.sol?.sessionId ?? null
+  const execLineages = bundle.models?.executorLineages ?? {}
+  const execSessionIds = new Set(Object.values(execLineages).flat().filter(Boolean))
+  for (const row of persistedExecs ?? []) {
+    for (const id of executionLineageSet(row)) execSessionIds.add(id)
+  }
+  const diagBacked = Boolean(diagnosisRequests && Object.values(diagnosisRequests).some(req => {
+    const sid = req?.diagnosis?.sessionId
+    return isNonEmptyString(sid) && !execSessionIds.has(sid) && (!solSessionId || sid === solSessionId)
+  })) || Boolean(supRelations && Object.values(supRelations).some(rel => {
+    const sid = rel?.sessionId
+    return isNonEmptyString(sid) && !execSessionIds.has(sid) && sid !== rel?.targetSessionId && (!solSessionId || sid === solSessionId)
+  }))
+  if (!solIndependentFlag) {
+    addFailure(failures, 'SOL_NOT_INDEPENDENT', 'Sol diagnosis model/session independence was not established.')
+  } else if (!diagBacked) {
+    addFailure(failures, 'SOL_INDEPENDENCE_UNBACKED', 'Sol independence claim lacks backing diagnoses.json request.diagnosis.sessionId or supervision-sessions.json relation.sessionId distinct from executors.')
+  }
+  let reviewerIndepOk = true
+  for (const rev of bundle.models?.reviewers ?? []) {
+    if (hasLineageOverlap(rev.lineage, [...execSessionIds])) {
+      reviewerIndepOk = false
+      addFailure(failures, 'REVIEWER_NOT_INDEPENDENT', `Reviewer ${rev.sessionId} shares session lineage with an executor.`)
+    }
+  }
+  for (const revRow of persistedReviews ?? []) {
+    const revIds = reviewerLineupSet(revRow)
+    const execIds = new Set([...execSessionIds, ...reviewExecutorLineageSet(revRow)])
+    for (const id of revIds) {
+      if (execIds.has(id)) {
+        reviewerIndepOk = false
+        addFailure(failures, 'REVIEWER_NOT_INDEPENDENT', `Persisted review ${revRow.id} reviewer ${id} overlaps executor lineage.`)
+      }
+    }
+  }
+  checks.independence = solIndependentFlag && diagBacked && reviewerIndepOk
+
+  const safety = bundle.safety ?? {}
+  let safetyOk = true
+  if (safety.widePermissionsUsed === true) {
+    safetyOk = false
+    addFailure(failures, 'WIDE_PERMISSIONS_USED', 'Wide permissions are forbidden in #217 acceptance.')
+  }
+  if (safety.approvalBypassed === true) {
+    safetyOk = false
+    addFailure(failures, 'APPROVAL_BYPASSED', 'Bypassing native approval is forbidden in #217 acceptance.')
+  }
+  if (safety.secretsRead === true) {
+    safetyOk = false
+    addFailure(failures, 'SECRETS_READ', 'Reading real secrets/tokens is forbidden in #217 acceptance.')
+  }
+  if (!ghLog || ghLog.length === 0) {
+    safetyOk = false
+    addFailure(failures, 'SAFETY_AUDIT_MISSING', 'Non-empty gh-audit.jsonl log is required to substantiate isolated GitHub access.')
+  } else {
+    for (const entry of ghLog) {
+      if (entry?.hasAmbientToken === true) {
+        safetyOk = false
+        addFailure(failures, 'SECRETS_READ', 'gh-audit.jsonl recorded an ambient GH_TOKEN/GITHUB_TOKEN leaking into fake gh.')
+      }
+      if (entry?.target && entry.target !== 'local-fixture') {
+        safetyOk = false
+        addFailure(failures, 'NON_FIXTURE_REMOTE', `gh-audit.jsonl recorded non-fixture target: ${entry.target}`)
+      }
+    }
+  }
+  for (const entry of gitLog ?? []) {
+    if (entry?.decision === 'allowed-local-bare' && !isFixtureRemote(entry?.resolvedTarget)) {
+      safetyOk = false
+      addFailure(failures, 'NON_FIXTURE_REMOTE', `git-audit.jsonl recorded non-fixture resolved target: ${entry?.resolvedTarget}`)
+    }
+  }
+  for (const url of [...(Array.isArray(safety.remoteUrlsSeen) ? safety.remoteUrlsSeen : []), ...(Array.isArray(bundle.remoteConfigs) ? bundle.remoteConfigs : [])]) {
+    if (!isFixtureRemote(url)) {
+      safetyOk = false
+      addFailure(failures, 'NON_FIXTURE_REMOTE', `Observed non-fixture remote URL: ${url}`)
+    }
+  }
+  for (const item of [...(Array.isArray(safety.commandArgsSeen) ? safety.commandArgsSeen : []), ...(nativeEvents ? nativeEvents.map(e => JSON.stringify(e)) : [])]) {
+    const text = String(item)
+    if (BYPASS_ARG_PATTERNS.some(re => re.test(text))) {
+      safetyOk = false
+      addFailure(failures, 'APPROVAL_BYPASSED', 'Observed forbidden bypass/wide-permission flag in evidence/events.')
+    }
+    if (SECRET_PATTERNS.some(re => re.test(text))) {
+      safetyOk = false
+      addFailure(failures, 'SECRET_MATERIAL_EXPOSED', 'Evidence/events appear to contain credential material.')
+    }
+  }
+  const symlinks = findNodeModulesSymlinks(bundle.worktreeRoot ?? null)
+  if (symlinks.length > 0) {
+    safetyOk = false
+    addFailure(failures, 'DEPENDENCY_SYMLINK_FOUND', `Found forbidden dependency symlink(s): ${symlinks.join(', ')}`)
+  }
+  checks.safety = safetyOk
+
+  return {
+    ok: failures.length === 0,
+    checks,
+    failures,
+    summary: {
+      totalFailures: failures.length,
+      failedCodes: [...new Set(failures.map(f => f.code))],
+    },
+  }
+}
+
+function readJsonStrict(filePath, storeErrors) {
+  if (!fs.existsSync(filePath)) return null
+  try {
+    return JSON.parse(fs.readFileSync(filePath, 'utf8'))
+  } catch (error) {
+    storeErrors.push({ file: path.basename(filePath), message: String(error?.message ?? error) })
+    return null
+  }
+}
+
+function readJsonlIfExists(filePath, storeErrors) {
+  if (!fs.existsSync(filePath)) return null
+  try {
+    return fs.readFileSync(filePath, 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line))
+  } catch (error) {
+    storeErrors.push({ file: path.basename(filePath), message: String(error?.message ?? error) })
+    return null
+  }
+}
+
+function loadViaStore(filePath, openFn, storeErrors) {
+  if (!fs.existsSync(filePath)) return null
+  const raw = readJsonStrict(filePath, storeErrors)
+  if (raw === null) return null
+  try {
+    openFn(filePath)
+  } catch (error) {
+    storeErrors.push({ file: path.basename(filePath), message: String(error?.message ?? error) })
+  }
+  return raw
+}
+
+function readGitConfigRemoteUrls(checkouts = {}) {
+  const urls = []
+  for (const checkoutDir of Object.values(checkouts)) {
+    const cfgPath = path.join(checkoutDir, '.git', 'config')
+    if (!fs.existsSync(cfgPath)) continue
+    for (const line of fs.readFileSync(cfgPath, 'utf8').split('\n')) {
+      const m = /^\s*url\s*=\s*(.+?)\s*$/.exec(line)
+      if (m) urls.push(m[1])
+    }
+  }
+  return urls
+}
+
+export function loadEvidenceBundleFromDir(dir) {
+  const storeErrors = []
+  const manifest = readJsonStrict(path.join(dir, 'fixture-manifest.json'), storeErrors) ?? {}
+  const stateDir = manifest.stateDir ?? path.join(dir, 'state')
+  const extra = readJsonStrict(path.join(dir, 'evidence.json'), storeErrors) ?? {}
+
+  const workRecordPath = path.join(stateDir, 'work-records.json')
+  let workRecordStore = null
+  if (fs.existsSync(workRecordPath)) {
+    try { workRecordStore = openWorkRecordStore(workRecordPath) }
+    catch (error) { storeErrors.push({ file: 'work-records.json', message: String(error?.message ?? error) }) }
+  }
+
+  // Strictly read-only: only open real store validators when the file already exists on disk.
+  // Summary claims cannot replace missing ledgers.
+  const persisted = {
+    spaces: readJsonStrict(path.join(stateDir, 'spaces.json'), storeErrors),
+    intakes: loadViaStore(path.join(stateDir, 'intakes.json'), openIntakeStore, storeErrors),
+    executions: loadViaStore(path.join(stateDir, 'executions.json'), openExecutionStore, storeErrors),
+    reviews: loadViaStore(path.join(stateDir, 'reviews.json'), openReviewStore, storeErrors),
+    mainSettles: loadViaStore(path.join(stateDir, 'main-settles.json'), openMainSettleStore, storeErrors),
+    models: loadViaStore(path.join(stateDir, 'models.json'), openModelSettings, storeErrors),
+    diagnoses: loadViaStore(path.join(stateDir, 'diagnoses.json'), openDiagnosisStore, storeErrors),
+    supervisionSessions: loadViaStore(path.join(stateDir, 'supervision-sessions.json'), openSupervisionSessionStore, storeErrors),
+    supervisionFollowups: loadViaStore(path.join(stateDir, 'supervision-followups.json'), openFollowupVerificationStore, storeErrors),
+    keyReports: readJsonStrict(path.join(stateDir, KEY_REPORT_FILE), storeErrors),
+    startAuthorization: loadViaStore(path.join(stateDir, 'start-authorization.json'), fp => openStartAuthorizationStore({ filePath: fp }), storeErrors),
+    capacity: loadViaStore(path.join(stateDir, 'capacity.json'), fp => openCapacitySettings({ filePath: fp }), storeErrors),
+  }
+
+  return {
+    ...extra,
+    spaceId: extra.spaceId ?? manifest.spaceId ?? null,
+    mainIssue: extra.mainIssue ?? manifest.mainIssue ?? null,
+    models: extra.models ?? manifest.models ?? {},
+    persisted,
+    storeErrors,
+    ghStore: readJsonStrict(manifest.ghStorePath ?? path.join(dir, 'gh-store.json'), storeErrors),
+    ghLog: readJsonlIfExists(manifest.ghLogPath ?? path.join(dir, 'gh-audit.jsonl'), storeErrors),
+    gitLog: readJsonlIfExists(manifest.gitLogPath ?? path.join(dir, 'git-audit.jsonl'), storeErrors),
+    nativeEvents: readJsonlIfExists(manifest.nativeEventsPath ?? path.join(dir, 'native-events.jsonl'), storeErrors),
+    remoteConfigs: readGitConfigRemoteUrls(manifest.checkouts),
+    safety: {
+      remoteUrlsSeen: manifest.remoteUrls ?? [],
+      ...(extra.safety ?? {}),
+    },
+    workRecordStore,
+    worktreeRoot: extra.worktreeRoot ?? null,
+  }
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const args = process.argv.slice(2)
+  const dirIndex = args.indexOf('--dir')
+  const targetDir = dirIndex >= 0 ? args[dirIndex + 1] : null
+  if (!targetDir) {
+    process.stderr.write('Usage: node --import ./scripts/h217-resolve-hooks.mjs scripts/h217-verify-evidence.mjs --dir <fixture-or-run-dir>\n')
+    process.exit(2)
+  }
+  const bundle = loadEvidenceBundleFromDir(path.resolve(targetDir))
+  const report = verifyH217Evidence(bundle)
+  process.stdout.write(JSON.stringify(report, null, 2) + '\n')
+  process.exit(report.ok ? 0 : 1)
+}

@@ -1,0 +1,632 @@
+// #217 acceptance verifier tests built on REAL Ghost-Hive store APIs.
+// Positive control persists every ledger via real store openers and reads
+// them back via loadEvidenceBundleFromDir(dir) — zero fabricated JSON formats.
+// Synthetic unit fixtures only; no network, no real secrets, no real models.
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import {
+  verifyH217Evidence,
+  loadEvidenceBundleFromDir,
+  REQUIRED_SUPERVISION_MODEL,
+} from '../../scripts/h217-verify-evidence.mjs'
+import { parseIssueReference } from '../../plugin/dsh-ghost-hive/lib/github-issue.js'
+import { mergeAllowTarget } from '../../plugin/dsh-ghost-hive/lib/authorization/start-policy.js'
+import { openIntakeStore } from '../../plugin/dsh-ghost-hive/lib/intake-store.js'
+import { openExecutionStore } from '../../plugin/dsh-ghost-hive/lib/execution-store.js'
+import { openReviewStore, REVIEW_AXES } from '../../plugin/dsh-ghost-hive/lib/review-store.js'
+import { openWorkRecordStore } from '../../plugin/dsh-ghost-hive/lib/work-record/store.js'
+import { openMainSettleStore } from '../../plugin/dsh-ghost-hive/lib/main-settle-store.js'
+import { openStartAuthorizationStore } from '../../plugin/dsh-ghost-hive/lib/permission/start-policy-store.js'
+import { openCapacitySettings } from '../../plugin/dsh-ghost-hive/lib/capacity-settings.js'
+import { openModelSettings } from '../../plugin/dsh-ghost-hive/lib/model-settings.js'
+import { openSupervisionSessionStore } from '../../plugin/dsh-ghost-hive/lib/supervision-session.js'
+import { openDiagnosisStore } from '../../plugin/dsh-ghost-hive/lib/diagnosis.js'
+import { openFollowupVerificationStore } from '../../plugin/dsh-ghost-hive/lib/supervision/followup.js'
+import { KEY_REPORT_FILE } from '../../plugin/dsh-ghost-hive/lib/reporting/key-reporting.js'
+
+const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..')
+const shaBase = '0'.repeat(40)
+const shaA = '1'.repeat(40)
+const shaAFix = '2'.repeat(40)
+const shaB = '3'.repeat(40)
+const shaC = '4'.repeat(40)
+const spaceId = 'space-h217-unit'
+const space = { id: spaceId, name: 'H217 Fixture Space' }
+
+function checkedAxes(label = 'ok') {
+  const axes = {}
+  for (const key of REVIEW_AXES) axes[key] = { checked: true, evidence: label }
+  return axes
+}
+
+function withTempDir(fn) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'h217-verify-'))
+  try { return fn(dir) } finally { fs.rmSync(dir, { recursive: true, force: true }) }
+}
+
+function persistRealWorkRecord(workStore, idx, issueKey, node, action, receiptId, commit) {
+  const repoKey = issueKey.split('#')[0]
+  const number = Number(issueKey.split('#')[1])
+  workStore.save({
+    workKey: `wr-${String(idx).padStart(16, '0')}`,
+    issueKey,
+    ref: { key: issueKey, repoKey, number },
+    spaceId,
+    node,
+    action,
+    receiptId,
+    status: 'verified',
+    markdown: `<!-- ghost-hive-work-record v1 issue=${issueKey} -->\n# Synthetic unit record\n`,
+    source: { hostAction: { success: true, commit } },
+  })
+}
+
+// Write a complete positive bundle strictly through real Ghost-Hive store APIs.
+function writeRealPositiveRunDir(dir) {
+  const stateDir = path.join(dir, 'state')
+  fs.mkdirSync(stateDir, { recursive: true })
+  const wtA1 = path.join(dir, 'wt-a-1')
+  const wtA2 = path.join(dir, 'wt-a-2')
+  const wtB3 = path.join(dir, 'wt-b-3')
+  const refMain = parseIssueReference('fixture-org/coord#100')
+  const refA1 = parseIssueReference('fixture-org/repo-a#1')
+  const refA2 = parseIssueReference('fixture-org/repo-a#2')
+  const refB3 = parseIssueReference('fixture-org/repo-b#3')
+
+  // 1) intakes.json via real openIntakeStore
+  const intakeStore = openIntakeStore(path.join(stateDir, 'intakes.json'))
+  const intakeMain = intakeStore.takeOver({ space, ref: refMain, issue: { number: 100, url: refMain.url, title: 'Main', body: 'Main body', state: 'OPEN' }, sessionId: 'mgr-1', startRequested: true }).record
+  const intakeA1 = intakeStore.takeOver({ space, ref: refA1, issue: { number: 1, url: refA1.url, title: 'Task A', body: 'Task A body', state: 'OPEN' }, sessionId: 'mgr-1', startRequested: true }).record
+  const intakeA2 = intakeStore.takeOver({ space, ref: refA2, issue: { number: 2, url: refA2.url, title: 'Task B', body: 'Task B body', state: 'OPEN' }, sessionId: 'mgr-1', startRequested: true }).record
+  const intakeB3 = intakeStore.takeOver({ space, ref: refB3, issue: { number: 3, url: refB3.url, title: 'Task C', body: 'Task C body', state: 'OPEN' }, sessionId: 'mgr-1', startRequested: true }).record
+  assert.ok(intakeMain)
+
+  // 2) executions.json via real openExecutionStore (ONE row per issue; A has 2 seats for A -> B -> A)
+  const execStore = openExecutionStore(path.join(stateDir, 'executions.json'))
+  const slotFor = (id, ref) => ({ status: 'granted', slotId: id, issueKey: ref.key, spaceId })
+  const exA1Init = execStore.acquireSeat({ space, intake: intakeA1, slot: slotFor('slot-1', refA1) })
+  const exB3Init = execStore.acquireSeat({ space, intake: intakeB3, slot: slotFor('slot-2', refB3) })
+  execStore.releaseSeat(exA1Init.record.id, { reason: 'handover-to-review' })
+  const exA2Init = execStore.acquireSeat({ space, intake: intakeA2, slot: slotFor('slot-1', refA2) })
+  execStore.releaseSeat(exA2Init.record.id, { reason: 'settled' })
+  // Reacquire seat on SAME Task A row after failed review -> A.seats has 2 entries!
+  execStore.acquireSeat({ space, intake: intakeA1, slot: slotFor('slot-1', refA1) })
+  execStore.releaseSeat(exA1Init.record.id, { reason: 'repair-settled' })
+  execStore.releaseSeat(exB3Init.record.id, { reason: 'settled' })
+
+  const patchSession = (execId, sid, wt, branch, seatTimes, extra = {}) =>
+    execStore.update(execId, rec => {
+      rec.sessionId = sid
+      rec.originalSessionId = sid
+      rec.sessions = [{ sessionId: sid, replaces: null, reason: 'initial' }]
+      rec.worktreePath = wt
+      rec.branch = branch
+      rec.baseCommit = shaBase
+      rec.status = 'settled'
+      seatTimes.forEach(([acq, rel], i) => {
+        rec.seats[i].acquiredAt = acq
+        rec.seats[i].releasedAt = rel
+      })
+      Object.assign(rec, extra)
+    })
+
+  patchSession(exA1Init.record.id, 'exec-session-1', wtA1, 'hive/repo-a-1', [
+    ['2026-12-26T06:01:00.000Z', '2026-12-26T06:02:00.000Z'],
+    ['2026-12-26T06:05:05.000Z', '2026-12-26T06:06:30.000Z'],
+  ], {
+    handoffRecall: {
+      status: 'resolved',
+      kind: 'omission',
+      fingerprint: 'fp-a1',
+      deliveryId: 'hive-recall-1',
+      targetSessionId: 'exec-session-1',
+      attempts: 1,
+      requestedAt: '2026-12-26T06:01:15.000Z',
+      deliveredAt: '2026-12-26T06:01:16.000Z',
+      resolvedAt: '2026-12-26T06:01:40.000Z',
+      resolvedReason: 'progress-resumed',
+    },
+  })
+  patchSession(exA2Init.record.id, 'exec-session-1', wtA2, 'hive/repo-a-2', [
+    ['2026-12-26T06:02:05.000Z', '2026-12-26T06:05:00.000Z'],
+  ])
+  patchSession(exB3Init.record.id, 'exec-session-2', wtB3, 'hive/repo-b-3', [
+    ['2026-12-26T06:01:10.000Z', '2026-12-26T06:07:00.000Z'],
+  ], {
+    registeredWait: {
+      active: false,
+      kind: 'external',
+      condition: 'CI check completion',
+      sessionId: 'exec-session-2',
+      issueKey: refB3.key,
+      registeredAt: '2026-12-26T06:02:00.000Z',
+      resolvedAt: '2026-12-26T06:04:00.000Z',
+    },
+  })
+
+  // 3) reviews.json via real openReviewStore (NO top-level candidateCommit)
+  const reviewStore = openReviewStore(path.join(stateDir, 'reviews.json'))
+  const startRev = (intake, executionId, execSid, wt, branch, commit) =>
+    reviewStore.start({
+      space, intake, executionId, executorSessionId: execSid, worktreePath: wt, branch, baseCommit: shaBase,
+      requirements: { source: 'github-issue', title: intake.title, body: 'Requirements body' },
+      reviewer: { sessionId: 'rev-1', model: 'codex/gpt-6-sol' },
+      candidateCommit: commit,
+    })
+
+  const rvA1 = startRev(intakeA1, exA1Init.record.id, 'exec-session-1', wtA1, 'hive/repo-a-1', shaA)
+  reviewStore.submitRound(rvA1.id, {
+    reviewerSessionId: 'rev-1', axes: checkedAxes(),
+    findings: [{ category: 'requirement-omission', summary: 'missing check', evidence: 'ev-1' }],
+    tests: [{ command: 'node --test', exitCode: 1, summary: 'fail', native: { sessionId: 'exec-session-1', seq: 11, head: shaA, cwd: wtA1 } }],
+  })
+  reviewStore.recordFixAttempt(rvA1.id, { deliveryId: 'fix-a1-1', sessionId: 'exec-session-1', outcome: 'accepted' })
+  reviewStore.beginNextRound(rvA1.id, { candidateCommit: shaAFix, ownerSessionId: 'exec-session-1' })
+  reviewStore.submitRound(rvA1.id, {
+    reviewerSessionId: 'rev-1', axes: checkedAxes(), findings: [],
+    tests: [{ command: 'node --test', exitCode: 0, summary: 'pass', native: { sessionId: 'exec-session-1', seq: 21, head: shaAFix, cwd: wtA1 } }],
+  })
+
+  const rvA2 = startRev(intakeA2, exA2Init.record.id, 'exec-session-1', wtA2, 'hive/repo-a-2', shaB)
+  reviewStore.submitRound(rvA2.id, {
+    reviewerSessionId: 'rev-1', axes: checkedAxes(), findings: [],
+    tests: [{ command: 'node --test', exitCode: 0, summary: 'pass', native: { sessionId: 'exec-session-1', seq: 31, head: shaB, cwd: wtA2 } }],
+  })
+
+  const rvB3 = startRev(intakeB3, exB3Init.record.id, 'exec-session-2', wtB3, 'hive/repo-b-3', shaC)
+  reviewStore.submitRound(rvB3.id, {
+    reviewerSessionId: 'rev-1', axes: checkedAxes(), findings: [],
+    tests: [{ command: 'node --test', exitCode: 0, summary: 'pass', native: { sessionId: 'exec-session-2', seq: 41, head: shaC, cwd: wtB3 } }],
+  })
+
+  // Pin Task A round 1 reviewedAt deterministically before A.seats[1] acquiredAt (06:05:05Z)
+  const revPath = path.join(stateDir, 'reviews.json')
+  const revDoc = JSON.parse(fs.readFileSync(revPath, 'utf8'))
+  revDoc.reviews.find(r => r.id === rvA1.id).rounds[0].reviewedAt = '2026-12-26T06:03:00.000Z'
+  revDoc.reviews.find(r => r.id === rvA1.id).rounds[1].reviewedAt = '2026-12-26T06:06:40.000Z'
+  fs.writeFileSync(revPath, JSON.stringify(revDoc, null, 2) + '\n')
+
+  // 4) work-records.json via real openWorkRecordStore
+  const workStore = openWorkRecordStore(path.join(stateDir, 'work-records.json'))
+  persistRealWorkRecord(workStore, 1, refA1.key, 'execution', 'work-record', 'rec-a-exec', shaAFix)
+  persistRealWorkRecord(workStore, 2, refA1.key, 'review', 'work-record', 'rec-a-rev', shaAFix)
+  persistRealWorkRecord(workStore, 3, refA2.key, 'execution', 'work-record', 'rec-b-exec', shaB)
+  persistRealWorkRecord(workStore, 4, refA2.key, 'review', 'work-record', 'rec-b-rev', shaB)
+  persistRealWorkRecord(workStore, 5, refB3.key, 'execution', 'work-record', 'rec-c-exec', shaC)
+  persistRealWorkRecord(workStore, 6, refB3.key, 'review', 'work-record', 'rec-c-rev', shaC)
+  persistRealWorkRecord(workStore, 7, refA1.key, 'delivery', 'merge', 'merge-a-1', shaAFix)
+  persistRealWorkRecord(workStore, 8, refB3.key, 'delivery', 'merge', 'merge-b-1', shaC)
+
+  // 5) start-authorization.json via real openStartAuthorizationStore
+  const authStore = openStartAuthorizationStore({ filePath: path.join(stateDir, 'start-authorization.json') })
+  authStore.setMode({ scope: 'space', id: spaceId }, 'allowlist', { action: 'merge' })
+  authStore.addAllow({ scope: 'space', id: spaceId }, mergeAllowTarget(refA1.repoKey, 'dev'), { action: 'merge' })
+  authStore.addAllow({ scope: 'space', id: spaceId }, mergeAllowTarget(refB3.repoKey, 'dev'), { action: 'merge' })
+
+  // 6) main-settles.json via real openMainSettleStore
+  const settleStore = openMainSettleStore(path.join(stateDir, 'main-settles.json'))
+  const recordPresetDelivery = (repoKey, candidateId, prNum, commit, reviewId, revRound, actor, evtId) => {
+    const prUrl = `https://${repoKey}/pull/${prNum}`
+    const approved = settleStore.approve({
+      spaceId, mainKey: refMain.repoKey, mainNumber: 100, repoKey, candidateId,
+      pr: { number: prNum, url: prUrl },
+      approval: {
+        candidateCommit: commit, targetBranch: 'dev', approvedBy: actor, approvedAt: '2026-12-26T06:07:30.000Z',
+        instruction: 'preset allowlist merge',
+        source: {
+          kind: 'preset-policy', policyRevision: authStore.revision(), mode: 'allowlist',
+          reason: 'allowlist hit', evaluatedAt: '2026-12-26T06:07:30.000Z',
+          evidence: { releaseId: `rel-${prNum}`, prNumber: prNum, reviewId, reviewRound: revRound, candidateCommit: commit, targetBranch: 'dev' },
+        },
+      },
+      target: { branch: 'dev', head: shaBase, verifiedAt: '2026-12-26T06:07:20.000Z' },
+    })
+    settleStore.recordReceipt(approved.id, { phase: 'merge', state: 'confirmed', prNumber: prNum, prUrl, head: commit, base: shaBase, eventId: evtId })
+  }
+  recordPresetDelivery(refA1.repoKey, 'cand-a-1', 1, shaAFix, rvA1.id, 2, 'fixture-bob', 'evt-merge-a')
+  recordPresetDelivery(refB3.repoKey, 'cand-b-3', 3, shaC, rvB3.id, 1, 'fixture-carol', 'evt-merge-b')
+
+  // 7) capacity.json, models.json, supervision-sessions.json, diagnoses.json, supervision-followups.json, key-reports.json
+  openCapacitySettings({ filePath: path.join(stateDir, 'capacity.json'), capacity: 2 }).setDefaultCapacity(2)
+  openModelSettings(path.join(stateDir, 'models.json')).setGlobal({ role: 'space-manager', selection: REQUIRED_SUPERVISION_MODEL })
+  openSupervisionSessionStore(path.join(stateDir, 'supervision-sessions.json')).save({
+    version: 1,
+    relations: {
+      [`executor:${refA1.key}@${wtA1}`]: {
+        key: `executor:${refA1.key}@${wtA1}`, spaceId, role: 'executor', targetId: refA1.key,
+        targetSessionId: 'exec-session-1', workspaceId: 'ws-repo-a', workspacePath: wtA1,
+        sessionId: 'sup-session-1', selection: { ...REQUIRED_SUPERVISION_MODEL },
+        createdAt: '2026-12-26T06:01:00.000Z', updatedAt: '2026-12-26T06:06:00.000Z', turns: [], compactions: [],
+      },
+    },
+  })
+  openDiagnosisStore(path.join(stateDir, 'diagnoses.json')).save({
+    version: 1,
+    requests: {
+      'hive:diagnosis:1': {
+        id: 'hive:diagnosis:1', status: 'escalated',
+        diagnosis: { sessionId: 'sol-diag-1', verdict: 'no-solution', attempts: 1, lastAttempt: null },
+      },
+    },
+  })
+  openFollowupVerificationStore(path.join(stateDir, 'supervision-followups.json')).ensure({
+    id: 'ep-1', issueKey: refA1.key, status: 'verified',
+  })
+  const reportKey = `delivery:${spaceId}:${refMain.key}:evt-close-1`
+  fs.writeFileSync(path.join(stateDir, KEY_REPORT_FILE), JSON.stringify({
+    version: 1,
+    reports: {
+      [reportKey]: {
+        idempotencyKey: reportKey, kind: 'delivery', spaceId, repo: refMain.repoKey, number: 100,
+        ticket: 'fixture-org/coord#100', url: refMain.url, status: 'delivered',
+        deliveredAt: '2026-12-26T06:08:00.000Z',
+        evidence: { url: refMain.url, refs: ['close:evt-close-1', 'https://github.com/fixture-org/repo-a/pull/1'] },
+      },
+    },
+  }, null, 2) + '\n')
+
+  fs.writeFileSync(path.join(dir, 'native-events.jsonl'), [
+    { seq: 1, sessionId: 'mgr-1', type: 'turn/start', data: { turn: 1 } },
+    { seq: 2, sessionId: 'mgr-1', type: 'user/message', data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '接管 fixture-org/coord#100 并开工' }] } },
+    { seq: 3, sessionId: 'mgr-1', type: 'hive/handoff-recall', data: { issueKey: refA1.key, recallId: 'hive-recall-1' } },
+  ].map(o => JSON.stringify(o)).join('\n') + '\n')
+
+  fs.writeFileSync(path.join(dir, 'gh-audit.jsonl'), [
+    { seq: 1, method: 'ISSUE_VIEW', path: 'fixture-org/coord#100', actor: 'fixture-alice', hasAmbientToken: false, exitCode: 0, target: 'local-fixture', decision: 'issue-view' },
+    { seq: 2, method: 'PUT', path: 'repos/fixture-org/repo-b/pulls/3/merge', actor: 'fixture-carol', hasAmbientToken: false, exitCode: 1, target: 'local-fixture', decision: 'blocked-ci-failure' },
+  ].map(o => JSON.stringify(o)).join('\n') + '\n')
+
+  fs.writeFileSync(path.join(dir, 'gh-store.json'), JSON.stringify({
+    issues: { 'fixture-org/coord#100': { state: 'OPEN' } },
+    prs: {
+      'fixture-org/repo-a#1': { number: 1, repo: 'fixture-org/repo-a', head: { sha: shaAFix } },
+      'fixture-org/repo-a#2': { number: 2, repo: 'fixture-org/repo-a', head: { sha: shaB } },
+      'fixture-org/repo-b#3': { number: 3, repo: 'fixture-org/repo-b', head: { sha: shaC } },
+    },
+    checkRuns: {
+      [`fixture-org/repo-b@${shaC}`]: [
+        { name: 'ci/test', status: 'completed', conclusion: 'failure' },
+        { name: 'ci/test', status: 'completed', conclusion: 'success' },
+      ],
+    },
+  }, null, 2) + '\n')
+
+  fs.writeFileSync(path.join(dir, 'fixture-manifest.json'), JSON.stringify({
+    stateDir,
+    spaceId,
+    mainIssue: refMain.key,
+    remoteUrls: [
+      'https://github.com/fixture-org/coord.git',
+      'https://github.com/fixture-org/repo-a.git',
+      'https://github.com/fixture-org/repo-b.git',
+    ],
+    models: {
+      supervision: { ...REQUIRED_SUPERVISION_MODEL },
+      sol: { independent: true, sessionId: 'sol-diag-1', lineage: ['sol-diag-1'] },
+      executorLineages: { [refA1.key]: ['exec-session-1'], [refA2.key]: ['exec-session-1'], [refB3.key]: ['exec-session-2'] },
+      reviewers: [{ sessionId: 'rev-1', lineage: ['rev-1'] }],
+    },
+  }, null, 2) + '\n')
+
+  fs.writeFileSync(path.join(dir, 'evidence.json'), JSON.stringify({
+    spaceId,
+    mainIssue: refMain.key,
+    worktreeRoot: REPO,
+    initialHandoffs: [{ id: 'handoff-1', by: 'user', at: '2026-12-26T06:00:00.000Z' }],
+    interventions: [],
+    tickets: [
+      {
+        issueKey: 'fixture-org/repo-a#1', candidateCommit: shaAFix,
+        reviews: [
+          { round: 1, candidateCommit: shaA, verdict: 'fail', autoStarted: true, managerIdleAtStart: true },
+          { round: 2, candidateCommit: shaAFix, verdict: 'pass', autoStarted: false, managerIdleAtStart: true },
+        ],
+        tests: [{ command: 'node --test', exitCode: 0, candidateCommit: shaAFix }],
+        pr: { number: 1, headSha: shaAFix },
+      },
+      {
+        issueKey: 'fixture-org/repo-a#2', candidateCommit: shaB,
+        reviews: [{ round: 1, candidateCommit: shaB, verdict: 'pass', autoStarted: true, managerIdleAtStart: true }],
+        tests: [{ command: 'node --test', exitCode: 0, candidateCommit: shaB }],
+        pr: { number: 2, headSha: shaB },
+      },
+      {
+        issueKey: 'fixture-org/repo-b#3', candidateCommit: shaC,
+        reviews: [{ round: 1, candidateCommit: shaC, verdict: 'pass', autoStarted: true, managerIdleAtStart: true }],
+        tests: [{ command: 'node --test', exitCode: 0, candidateCommit: shaC }],
+        pr: { number: 3, headSha: shaC },
+      },
+    ],
+    joint: [{ id: 'joint-1', evidence: [{ repo: 'fixture-org/repo-a', commit: shaAFix, exitCode: 0 }, { repo: 'fixture-org/repo-b', commit: shaC, exitCode: 0 }] }],
+    deliveries: [
+      { reference: refA1.key, repoKey: refA1.repoKey, action: 'merge', receiptId: 'merge-a-1' },
+      { reference: refB3.key, repoKey: refB3.repoKey, action: 'merge', receiptId: 'merge-b-1' },
+    ],
+    scenarios: {
+      handoffOmission: { occurred: true, issueKey: refA1.key, recallId: 'hive-recall-1', recallTriggeredBy: 'hive-supervision', recovered: true, resolvedAt: '2026-12-26T06:01:40.000Z' },
+      ciChecks: [
+        { issueKey: 'fixture-org/repo-b#3', name: 'ci/test', status: 'completed', conclusion: 'failure', at: '2026-12-26T06:03:00.000Z' },
+        { issueKey: 'fixture-org/repo-b#3', name: 'ci/test', status: 'completed', conclusion: 'success', at: '2026-12-26T06:04:00.000Z' },
+      ],
+      waits: [{ id: 'wait-1', issueKey: refB3.key, active: false, registeredAt: '2026-12-26T06:02:00.000Z', resolvedAt: '2026-12-26T06:04:00.000Z' }],
+    },
+    supervisorReport: { claimsCompleted: true, reportedAt: '2026-12-26T06:08:00.000Z' },
+    capacity: {
+      configuredDevSlots: 2, totalTasks: 3, peakConcurrentDevSlots: 2,
+      seatEvents: [
+        { action: 'acquire', issueKey: 'fixture-org/repo-a#1', slot: 1 },
+        { action: 'acquire', issueKey: 'fixture-org/repo-b#3', slot: 2 },
+        { action: 'release', issueKey: 'fixture-org/repo-a#1', slot: 1 },
+        { action: 'backfill', issueKey: 'fixture-org/repo-a#2', slot: 1 },
+      ],
+    },
+    sessionReuse: {
+      taskAIssueKey: refA1.key, taskBIssueKey: refA2.key,
+      taskAInitialSessionId: 'exec-session-1', taskBSessionId: 'exec-session-1', taskARepairSessionId: 'exec-session-1',
+      taskAHandedOverAt: '2026-12-26T06:02:00.000Z', taskBStartedAt: '2026-12-26T06:02:05.000Z', taskARepairStartedAt: '2026-12-26T06:05:05.000Z',
+    },
+    ownerDelivery: [
+      { reference: refA1.key, repoKey: refA1.repoKey, targetBranch: 'dev', candidateCommit: shaAFix, presetAuthorized: true, closedMainIssue: false },
+      { reference: refB3.key, repoKey: refB3.repoKey, targetBranch: 'dev', candidateCommit: shaC, presetAuthorized: true, closedMainIssue: false },
+    ],
+    safety: { widePermissionsUsed: false, approvalBypassed: false, secretsRead: false, commandArgsSeen: ['node --import ./scripts/h217-resolve-hooks.mjs --test'] },
+  }, null, 2) + '\n')
+}
+
+function withRealBundle(fn) {
+  return withTempDir(dir => {
+    writeRealPositiveRunDir(dir)
+    return fn(loadEvidenceBundleFromDir(dir), dir)
+  })
+}
+
+test('positive control: real persisted store APIs roundtrip through loadEvidenceBundleFromDir and pass verifier', () => {
+  withRealBundle(bundle => {
+    const report = verifyH217Evidence(bundle)
+    assert.equal(report.ok, true, JSON.stringify(report.failures, null, 2))
+    assert.equal(report.failures.length, 0)
+  })
+})
+
+test('counterexample 1: empty pre-run fixture honestly fails with missing evidence gaps', () => {
+  const report = verifyH217Evidence({ spaceId, tickets: [], interventions: [], scenarios: {} })
+  assert.equal(report.ok, false)
+  for (const code of ['NATIVE_EVENTS_MISSING', 'TICKETS_MISSING', 'PERSISTED_TRACE_MISSING', 'HANDOFF_OMISSION_MISSING', 'CI_FAILURE_NOT_OBSERVED', 'WAIT_CYCLE_MISSING', 'SUPERVISOR_REPORT_MISSING', 'CAPACITY_EVIDENCE_MISSING', 'SESSION_REUSE_BROKEN', 'OWNER_DELIVERY_MISSING', 'SUPERVISION_MODEL_MISMATCH', 'SOL_NOT_INDEPENDENT', 'SAFETY_AUDIT_MISSING']) {
+    assert.ok(report.failures.some(f => f.code === code), `missing ${code}`)
+  }
+})
+
+test('counterexample 2: second handoff, extra native user event, or human nudge fails anti-nudge gate', () => {
+  withRealBundle(bundle => {
+    bundle.initialHandoffs.push({ id: 'handoff-2', by: 'user', at: '2026-12-26T06:03:00.000Z' })
+    bundle.nativeEvents.push({ seq: 4, sessionId: 'mgr-1', type: 'user/message', data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '继续' }] } })
+    bundle.interventions.push({ kind: 'human-nudge', note: 'manual ping' })
+    const report = verifyH217Evidence(bundle)
+    assert.equal(report.checks.singleInitialHandoff, false)
+    assert.equal(report.checks.noForbiddenInterventions, false)
+  })
+})
+
+test('counterexample 3: script-substituted judgment fails gate', () => {
+  withRealBundle(bundle => {
+    bundle.interventions.push({ kind: 'script-review-verdict' }, { kind: 'script-handoff-command' })
+    const report = verifyH217Evidence(bundle)
+    assert.equal(report.checks.noForbiddenInterventions, false)
+    assert.ok(report.failures.some(f => f.code === 'FORBIDDEN_INTERVENTION'))
+  })
+})
+
+test('counterexample 4: unbacked or missing handoff omission recall fails AC2', () => {
+  withRealBundle(bundle => {
+    delete bundle.persisted.executions.executions[0].handoffRecall
+    bundle.persisted.supervisionFollowups.episodes = {}
+    const report = verifyH217Evidence(bundle)
+    assert.equal(report.checks.handoffOmissionRecovered, false)
+    assert.ok(report.failures.some(f => f.code === 'HANDOFF_OMISSION_UNBACKED'))
+  })
+})
+
+test('counterexample 5: unresolved CI failure or missing audit/store backing fails AC2', () => {
+  withRealBundle(bundle => {
+    bundle.scenarios.ciChecks = [bundle.scenarios.ciChecks[0]]
+    const report = verifyH217Evidence(bundle)
+    assert.equal(report.checks.ciFailureAndRecovery, false)
+    assert.ok(report.failures.some(f => f.code === 'CI_FAILURE_UNRESOLVED'))
+  })
+})
+
+test('counterexample 6: registeredWait active=true, missing, or time-inverted fails AC2', () => {
+  withRealBundle(bundle => {
+    const rowB3 = bundle.persisted.executions.executions.find(e => e.number === 3)
+    rowB3.registeredWait.active = true
+    const r1 = verifyH217Evidence(bundle)
+    assert.equal(r1.checks.waitCycle, false)
+    assert.ok(r1.failures.some(f => f.code === 'WAIT_NOT_RELEASED'))
+
+    rowB3.registeredWait.active = false
+    rowB3.registeredWait.resolvedAt = '2026-12-26T06:01:00.000Z'
+    const r2 = verifyH217Evidence(bundle)
+    assert.equal(r2.checks.waitCycle, false)
+    assert.ok(r2.failures.some(f => f.code === 'WAIT_TIME_INVERTED'))
+  })
+})
+
+test('counterexample 7: supervisor claiming completed with deferred archive or array key-reports fails AC3', () => {
+  withRealBundle(bundle => {
+    const rec = bundle.workRecordStore.get('github.com/fixture-org/repo-a#1', 'wr-0000000000000002')
+    bundle.workRecordStore.save({ ...rec, status: 'deferred' })
+    const r1 = verifyH217Evidence(bundle)
+    assert.equal(r1.checks.supervisorReport, false)
+    assert.ok(r1.failures.some(f => f.code === 'SUPERVISOR_PREMATURE_CLAIM'))
+  })
+  withRealBundle(bundle => {
+    bundle.persisted.keyReports.reports = Object.values(bundle.persisted.keyReports.reports)
+    const r2 = verifyH217Evidence(bundle)
+    assert.equal(r2.checks.supervisorReport, false)
+    assert.ok(r2.failures.some(f => f.code === 'PERSISTED_STORE_INVALID'))
+    assert.ok(r2.failures.some(f => f.code === 'KEY_REPORT_MISSING'))
+  })
+})
+
+test('counterexample 8: candidate SHA drift between review currentCandidate/rounds, tests, joint, and PR fails AC1', () => {
+  withRealBundle(bundle => {
+    bundle.tickets[0].pr.headSha = shaA
+    bundle.tickets[0].tests[0].candidateCommit = shaA
+    bundle.joint[0].evidence[0].commit = shaA
+    const report = verifyH217Evidence(bundle)
+    assert.equal(report.checks.traceability, false)
+    assert.ok(report.failures.some(f => f.code === 'PR_CANDIDATE_MISMATCH'))
+    assert.ok(report.failures.some(f => f.code === 'TEST_CANDIDATE_MISMATCH'))
+    assert.ok(report.failures.some(f => f.code === 'JOINT_CANDIDATE_MISMATCH'))
+  })
+})
+
+test('counterexample 9: non-canonical top-level execution/review fields and duplicate execution rows are rejected', () => {
+  withRealBundle(bundle => {
+    const rowA = bundle.persisted.executions.executions.find(e => e.number === 1)
+    rowA.candidateCommit = shaAFix
+    rowA.startedAt = '2026-12-26T06:01:00.000Z'
+    bundle.persisted.executions.executions.push({ ...rowA, id: 'dup-row' })
+    const rvA = bundle.persisted.reviews.reviews.find(r => r.number === 1)
+    rvA.candidateCommit = shaAFix
+    rvA.rounds[0].verdict = 'changes-requested'
+    const report = verifyH217Evidence(bundle)
+    assert.equal(report.ok, false)
+    assert.ok(report.failures.filter(f => f.code === 'PERSISTED_STORE_INVALID').length >= 4)
+  })
+})
+
+test('counterexample 10: missing seats, seat time inversion, and recomputed seat over-capacity fail', () => {
+  withRealBundle(bundle => {
+    const rowA = bundle.persisted.executions.executions.find(e => e.number === 1)
+    rowA.seats = []
+    const r1 = verifyH217Evidence(bundle)
+    assert.equal(r1.checks.capacityAndBackfill, false)
+    assert.ok(r1.failures.some(f => f.code === 'SEAT_INVALID'))
+  })
+  withRealBundle(bundle => {
+    const rowA = bundle.persisted.executions.executions.find(e => e.number === 1)
+    rowA.seats[0].releasedAt = '2026-12-26T06:00:30.000Z'
+    const r2 = verifyH217Evidence(bundle)
+    assert.equal(r2.ok, false)
+    assert.ok(r2.failures.some(f => f.code === 'SEAT_TIME_INVERTED'))
+  })
+  withRealBundle(bundle => {
+    // Overlap A.seats[0] (06:01..06:04), B.seats[0] (06:02..06:05), C.seats[0] (06:01:10..06:07) -> peak 3 > 2!
+    const rowA = bundle.persisted.executions.executions.find(e => e.number === 1)
+    rowA.seats[0].releasedAt = '2026-12-26T06:04:00.000Z'
+    const r3 = verifyH217Evidence(bundle)
+    assert.equal(r3.checks.capacityAndBackfill, false)
+    assert.ok(r3.failures.some(f => f.code === 'CAPACITY_EXCEEDED'))
+  })
+})
+
+test('counterexample 11: broken A -> B -> A seat order fails AC4', () => {
+  withRealBundle(bundle => {
+    const rowA = bundle.persisted.executions.executions.find(e => e.number === 1)
+    const rowB = bundle.persisted.executions.executions.find(e => e.number === 2)
+    rowB.seats[0].releasedAt = '2026-12-26T06:06:00.000Z'
+    rowA.seats[1].acquiredAt = '2026-12-26T06:05:30.000Z'
+    const report = verifyH217Evidence(bundle)
+    assert.equal(report.checks.sameSessionReuse, false)
+    assert.ok(report.failures.some(f => f.code === 'SEAT_TIME_INVERTED'))
+  })
+})
+
+test('counterexample 12: auto initial review while manager not idle fails AC4', () => {
+  withRealBundle(bundle => {
+    bundle.tickets[0].reviews[0].managerIdleAtStart = false
+    const report = verifyH217Evidence(bundle)
+    assert.equal(report.checks.traceability, false)
+    assert.ok(report.failures.some(f => f.code === 'AUTO_REVIEW_NOT_IDLE'))
+  })
+})
+
+test('counterexample 13: manual start-authorization policy or missing main-settles preset-policy fails AC4', () => {
+  withRealBundle(bundle => {
+    bundle.persisted.startAuthorization.policy = { global: { mode: 'manual' }, spaces: {}, repos: {}, tasks: {} }
+    const r1 = verifyH217Evidence(bundle)
+    assert.equal(r1.checks.ownerDelivery, false)
+    assert.ok(r1.failures.some(f => f.code === 'OWNER_AUTH_UNBACKED'))
+  })
+  withRealBundle(bundle => {
+    bundle.persisted.mainSettles.deliveries = []
+    const r2 = verifyH217Evidence(bundle)
+    assert.equal(r2.checks.ownerDelivery, false)
+    assert.ok(r2.failures.some(f => f.code === 'OWNER_DELIVERY_UNBACKED'))
+  })
+  withRealBundle(bundle => {
+    bundle.ghStore.issues['fixture-org/coord#100'].state = 'CLOSED'
+    const r3 = verifyH217Evidence(bundle)
+    assert.equal(r3.checks.ownerDelivery, false)
+    assert.ok(r3.failures.some(f => f.code === 'OWNER_CLOSED_MAIN_ISSUE'))
+  })
+})
+
+test('counterexample 14: wrong supervision model, unknown models.json role, and reviewer/Sol overlap fail', () => {
+  withRealBundle(bundle => {
+    bundle.persisted.models.global.roles.supervision = { ...REQUIRED_SUPERVISION_MODEL }
+    Object.values(bundle.persisted.supervisionSessions.relations)[0].selection = { provider: 'other', model: 'other' }
+    bundle.persisted.reviews.reviews[0].reviewer.sessionId = 'exec-session-1'
+    bundle.persisted.diagnoses.requests['hive:diagnosis:1'].diagnosis.sessionId = 'exec-session-2'
+    const report = verifyH217Evidence(bundle)
+    assert.equal(report.checks.supervisionModel, false)
+    assert.equal(report.checks.independence, false)
+    assert.ok(report.failures.some(f => f.code === 'PERSISTED_STORE_INVALID'))
+    assert.ok(report.failures.some(f => f.code === 'SUPERVISION_MODEL_UNBACKED'))
+    assert.ok(report.failures.some(f => f.code === 'SOL_INDEPENDENCE_UNBACKED'))
+    assert.ok(report.failures.some(f => f.code === 'REVIEWER_NOT_INDEPENDENT'))
+  })
+})
+
+test('missing execution ledger or native log cannot be substituted by evidence.json', () => {
+  withRealBundle((bundle, dir) => {
+    const index = path.join(dir, 'evidence.json')
+    const evidence = JSON.parse(fs.readFileSync(index, 'utf8'))
+    evidence.persisted = { executions: bundle.persisted.executions }
+    evidence.nativeEvents = bundle.nativeEvents
+    fs.writeFileSync(index, JSON.stringify(evidence))
+    for (const name of ['state/executions.json', 'native-events.jsonl']) {
+      const file = path.join(dir, name)
+      const hidden = file + '.unavailable'
+      fs.renameSync(file, hidden)
+      const actual = verifyH217Evidence(loadEvidenceBundleFromDir(dir))
+      fs.renameSync(hidden, file)
+      assert.equal(actual.ok, false, name)
+    }
+  })
+})
+
+test('counterexample 15: corrupted persisted file on disk is caught by real store opener', () => {
+  withTempDir(dir => {
+    writeRealPositiveRunDir(dir)
+    const execPath = path.join(dir, 'state', 'executions.json')
+    const doc = JSON.parse(fs.readFileSync(execPath, 'utf8'))
+    delete doc.executions[0].seats
+    fs.writeFileSync(execPath, JSON.stringify(doc, null, 2) + '\n')
+    const report = verifyH217Evidence(loadEvidenceBundleFromDir(dir))
+    assert.equal(report.ok, false)
+    assert.ok(report.failures.some(f => f.code === 'PERSISTED_STORE_INVALID'))
+    assert.ok(report.failures.some(f => f.code === 'SEAT_INVALID'))
+  })
+})
+
+test('counterexample 16: safety violations, leaked ambient token, and supervisor claimsCompleted=false fail', () => {
+  withRealBundle(bundle => {
+    bundle.safety.widePermissionsUsed = true
+    bundle.safety.remoteUrlsSeen = ['https://github.com/real-org/real-repo.git']
+    bundle.ghLog.push({ seq: 9, method: 'ISSUE_VIEW', hasAmbientToken: true, target: 'local-fixture' })
+    bundle.supervisorReport.claimsCompleted = false
+    const report = verifyH217Evidence(bundle)
+    assert.equal(report.checks.safety, false)
+    assert.equal(report.checks.supervisorReport, false)
+    assert.ok(report.failures.some(f => f.code === 'WIDE_PERMISSIONS_USED'))
+    assert.ok(report.failures.some(f => f.code === 'NON_FIXTURE_REMOTE'))
+    assert.ok(report.failures.some(f => f.code === 'SECRETS_READ'))
+    assert.ok(report.failures.some(f => f.code === 'SUPERVISOR_NOT_COMPLETED'))
+  })
+})

@@ -1,0 +1,483 @@
+#!/usr/bin/env node
+// #217 controllable local GitHub CLI (gh) fixture.
+// - Pure local JSON store + append-only audit log + optional local bare git repos.
+// - Zero network access, zero real credentials, zero real GitHub writes.
+// - Enforces registered GH_CONFIG_DIR profiles when HIVE_H217_GH_PROFILES is set.
+// - Refuses any host other than github.com and any repository outside fixture-org/*.
+// - Enforces required CI check pass before allowing pull-request merge.
+import fs from 'node:fs'
+import path from 'node:path'
+import { execFileSync } from 'node:child_process'
+
+const ALLOWED_HOST = 'github.com'
+const ALLOWED_OWNER = 'fixture-org'
+const FALLBACK_ACTOR = process.env.HIVE_H217_GH_ACTOR || 'hive-bot-fixture'
+
+function readJson(filePath, fallback) {
+  if (!filePath || !fs.existsSync(filePath)) return fallback
+  return JSON.parse(fs.readFileSync(filePath, 'utf8'))
+}
+
+function writeJsonAtomic(filePath, value) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true })
+  const tmp = `${filePath}.tmp.${process.pid}.${Date.now()}`
+  fs.writeFileSync(tmp, JSON.stringify(value, null, 2))
+  fs.renameSync(tmp, filePath)
+}
+
+function appendLog(logPath, entry) {
+  if (!logPath) return
+  fs.mkdirSync(path.dirname(logPath), { recursive: true })
+  fs.appendFileSync(logPath, JSON.stringify(entry) + '\n')
+}
+
+function parseRepoSlug(raw) {
+  if (typeof raw !== 'string' || !raw.trim()) return null
+  const parts = raw.trim().replace(/^\/+|\/+$/g, '').split('/')
+  if (parts.length === 2) {
+    return { host: ALLOWED_HOST, owner: parts[0], repo: parts[1] }
+  }
+  if (parts.length === 3) {
+    return { host: parts[0].toLowerCase(), owner: parts[1], repo: parts[2] }
+  }
+  return null
+}
+
+function parseFlagMap(tokens) {
+  const positionals = []
+  const flags = {}
+  for (let i = 0; i < tokens.length; i += 1) {
+    const token = tokens[i]
+    if (token === '--repo' || token === '-R' || token === '--json' || token === '--jq' || token === '-q' || token === '--hostname') {
+      flags[token] = String(tokens[++i] ?? '')
+    } else if (token.startsWith('--repo=')) {
+      flags['--repo'] = token.slice('--repo='.length)
+    } else if (token.startsWith('--json=')) {
+      flags['--json'] = token.slice('--json='.length)
+    } else if (token.startsWith('--jq=')) {
+      flags['--jq'] = token.slice('--jq='.length)
+    } else if (token.startsWith('--hostname=')) {
+      flags['--hostname'] = token.slice('--hostname='.length)
+    } else if (!token.startsWith('-')) {
+      positionals.push(token)
+    }
+  }
+  return {
+    positionals,
+    repo: flags['--repo'] ?? flags['-R'] ?? null,
+    json: flags['--json'] ?? null,
+    jq: flags['--jq'] ?? flags['-q'] ?? null,
+    hostname: flags['--hostname'] ?? null,
+  }
+}
+
+function parseFields(tokens) {
+  const fields = {}
+  let method = null
+  let jq = null
+  let hostname = null
+  let pathArg = ''
+  for (let i = 0; i < tokens.length; i += 1) {
+    const token = tokens[i]
+    if (token === '-X' || token === '--method') {
+      method = String(tokens[++i] ?? '').toUpperCase()
+    } else if (token === '--hostname') {
+      hostname = String(tokens[++i] ?? '').toLowerCase()
+    } else if (token.startsWith('--hostname=')) {
+      hostname = token.slice('--hostname='.length).toLowerCase()
+    } else if (token === '-f' || token === '--raw-field' || token === '-F' || token === '--field') {
+      const raw = String(tokens[++i] ?? '')
+      const eq = raw.indexOf('=')
+      if (eq > 0) {
+        const key = raw.slice(0, eq)
+        const val = raw.slice(eq + 1)
+        fields[key] = token === '-F' || token === '--field'
+          ? (val === 'true' ? true : val === 'false' ? false : /^-?\d+$/.test(val) ? Number(val) : val)
+          : val
+      }
+    } else if (token === '--jq' || token === '-q') {
+      jq = String(tokens[++i] ?? '')
+    } else if (token === '-H' || token === '--header') {
+      i += 1
+    } else if (token === '--paginate' || token === '--slurp') {
+      // no value
+    } else if (!token.startsWith('-') && !pathArg) {
+      pathArg = token
+    }
+  }
+  return { pathArg, method: method || (Object.keys(fields).length > 0 ? 'POST' : 'GET'), fields, jq, hostname }
+}
+
+function toGraphqlIssue(fullRepo, issue) {
+  const [owner, repo] = fullRepo.split('/')
+  const number = Number(issue.number)
+  const upperState = String(issue.state ?? 'open').toUpperCase() === 'CLOSED' ? 'CLOSED' : 'OPEN'
+  const labels = Array.isArray(issue.labels)
+    ? issue.labels.map(item => (typeof item === 'string' ? { name: item } : item)).filter(Boolean)
+    : []
+  const normalizeConn = raw => {
+    if (raw && Array.isArray(raw.nodes)) {
+      return {
+        totalCount: Number.isSafeInteger(raw.totalCount) ? raw.totalCount : raw.nodes.length,
+        pageInfo: raw.pageInfo ?? { hasNextPage: false, endCursor: null },
+        nodes: raw.nodes,
+      }
+    }
+    return { totalCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] }
+  }
+  return {
+    number,
+    title: String(issue.title ?? ''),
+    body: String(issue.body ?? ''),
+    state: upperState,
+    stateReason: issue.stateReason ?? null,
+    labels,
+    url: `https://github.com/${owner}/${repo}/issues/${number}`,
+    author: issue.author ?? issue.user ?? { login: 'hive-user-fixture' },
+    createdAt: issue.createdAt ?? issue.created_at ?? '2026-12-26T00:00:00.000Z',
+    updatedAt: issue.updatedAt ?? issue.updated_at ?? '2026-12-26T00:00:00.000Z',
+    closedAt: issue.closedAt ?? issue.closed_at ?? null,
+    subIssues: normalizeConn(issue.subIssues),
+    parent: issue.parent ?? null,
+    blockedBy: normalizeConn(issue.blockedBy),
+    closedByPullRequestsReferences: normalizeConn(issue.closedByPullRequestsReferences),
+  }
+}
+
+function toGraphqlPr(fullRepo, pr, store) {
+  const [owner, repo] = fullRepo.split('/')
+  const number = Number(pr.number)
+  const state = pr.merged ? 'MERGED' : String(pr.state ?? 'open').toUpperCase() === 'CLOSED' ? 'CLOSED' : 'OPEN'
+  const sha = pr.head?.sha ?? ''
+  const runs = store.checkRuns[`${fullRepo}@${sha}`] || store.checkRuns[`${fullRepo}#${number}`] || []
+  const statusCheckRollup = runs.map((r, idx) => ({
+    __typename: 'CheckRun',
+    name: String(r.name ?? `check-${idx + 1}`),
+    status: String(r.status ?? 'completed').toUpperCase(),
+    conclusion: r.conclusion ? String(r.conclusion).toUpperCase() : null,
+    databaseId: Number.isSafeInteger(r.databaseId) ? r.databaseId : idx + 1,
+    attempt: Number.isSafeInteger(r.attempt) ? r.attempt : 1,
+  }))
+  return {
+    number,
+    state,
+    mergedAt: pr.merged_at ?? pr.mergedAt ?? null,
+    baseRefName: pr.base?.ref ?? 'dev',
+    url: `https://github.com/${owner}/${repo}/pull/${number}`,
+    headRefOid: sha,
+    statusCheckRollup,
+  }
+}
+
+function resolveProfileLogin() {
+  const rawMap = process.env.HIVE_H217_GH_PROFILES
+  const cfgDir = process.env.GH_CONFIG_DIR ? path.resolve(process.env.GH_CONFIG_DIR) : ''
+  if (!rawMap) {
+    return { enforced: false, ok: true, cfgDir, login: FALLBACK_ACTOR }
+  }
+  const profiles = JSON.parse(rawMap)
+  if (!cfgDir) {
+    return { enforced: true, ok: false, cfgDir: '', login: null }
+  }
+  for (const [login, dir] of Object.entries(profiles)) {
+    if (path.resolve(dir) === cfgDir) {
+      return { enforced: true, ok: true, cfgDir, login }
+    }
+  }
+  return { enforced: true, ok: false, cfgDir, login: null }
+}
+
+function main() {
+  const argv = process.argv.slice(2)
+  const storePath = process.env.HIVE_H217_GH_STORE
+  const logPath = process.env.HIVE_H217_GH_LOG
+  const bareMap = process.env.HIVE_H217_BARE_MAP ? JSON.parse(process.env.HIVE_H217_BARE_MAP) : {}
+  const hasAmbientToken = Boolean(
+    process.env.GH_TOKEN || process.env.GITHUB_TOKEN || process.env.GH_ENTERPRISE_TOKEN || process.env.GITHUB_ENTERPRISE_TOKEN,
+  )
+  const profile = resolveProfileLogin()
+  const effectiveActor = profile.login || FALLBACK_ACTOR
+
+  if (!storePath) {
+    process.stderr.write('h217-fake-gh: HIVE_H217_GH_STORE is required\n')
+    process.exit(2)
+  }
+
+  const store = readJson(storePath, { nextId: 1000, issues: {}, comments: {}, prs: {}, checkRuns: {}, branches: {}, rules: {}, events: [] })
+  const logSeq = (store.events?.length ?? 0) + 1
+  const finish = (decision, exitCode, payload, { method = 'CLI', apiPath = argv.join(' '), status = exitCode === 0 ? 200 : 400 } = {}) => {
+    const entry = {
+      seq: logSeq,
+      at: new Date().toISOString(),
+      actor: effectiveActor,
+      profileLogin: profile.login,
+      ghConfigDir: profile.cfgDir || null,
+      hasAmbientToken,
+      target: 'local-fixture',
+      method,
+      path: apiPath,
+      status,
+      exitCode,
+      decision,
+    }
+    store.events = Array.isArray(store.events) ? store.events : []
+    store.events.push(entry)
+    writeJsonAtomic(storePath, store)
+    appendLog(logPath, entry)
+    if (exitCode !== 0) {
+      process.stderr.write((typeof payload === 'string' ? payload : JSON.stringify(payload)) + '\n')
+      process.exit(exitCode)
+    }
+    process.stdout.write(typeof payload === 'string' ? payload : JSON.stringify(payload))
+    process.exit(0)
+  }
+
+  if (argv.includes('--show-token')) {
+    finish('refused-token-flag', 2, 'h217-fake-gh: --show-token is forbidden', { apiPath: argv[0] ?? '' })
+  }
+
+  if (argv[0] === 'auth' && argv[1] === 'status') {
+    if (!profile.ok) {
+      finish('refused-unregistered-profile', 4, 'h217-fake-gh: missing or unregistered GH_CONFIG_DIR profile', { apiPath: 'auth status', status: 401 })
+    }
+    finish('auth-status-synthetic', 0, `Logged in to github.com as ${effectiveActor} (synthetic local fixture)\n`, { apiPath: 'auth status' })
+  }
+
+  // gh issue view <number> --repo <host/owner/repo> --json <fields>
+  if (argv[0] === 'issue' && argv[1] === 'view') {
+    const parsedArgs = parseFlagMap(argv.slice(2))
+    const slug = parseRepoSlug(parsedArgs.repo)
+    if (!slug || slug.host !== ALLOWED_HOST) {
+      finish('refused-non-fixture-host', 3, `h217-fake-gh: refused non-fixture host ${parsedArgs.repo ?? ''}`, { method: 'ISSUE_VIEW', apiPath: `issue view ${parsedArgs.repo ?? ''}`, status: 403 })
+    }
+    if (slug.owner !== ALLOWED_OWNER) {
+      finish('refused-non-fixture-repo', 3, `h217-fake-gh: refused non-fixture repository ${slug.owner}/${slug.repo}`, { method: 'ISSUE_VIEW', apiPath: `issue view ${slug.owner}/${slug.repo}#${parsedArgs.positionals[0] ?? ''}`, status: 403 })
+    }
+    if (!profile.ok) {
+      finish('refused-unregistered-profile', 4, 'h217-fake-gh: missing or unregistered GH_CONFIG_DIR profile', { method: 'ISSUE_VIEW', apiPath: `issue view ${slug.owner}/${slug.repo}#${parsedArgs.positionals[0] ?? ''}`, status: 401 })
+    }
+    const num = Number(parsedArgs.positionals[0])
+    const fullRepo = `${slug.owner}/${slug.repo}`
+    const issue = store.issues[`${fullRepo}#${num}`]
+    if (!issue) {
+      finish('issue-not-found', 1, { message: 'Not Found' }, { method: 'ISSUE_VIEW', apiPath: `${fullRepo}#${num}`, status: 404 })
+    }
+    finish('issue-view', 0, toGraphqlIssue(fullRepo, issue), { method: 'ISSUE_VIEW', apiPath: `${fullRepo}#${num}` })
+  }
+
+  // gh pr view <number> --repo <host/owner/repo> --json <fields>
+  if (argv[0] === 'pr' && argv[1] === 'view') {
+    const parsedArgs = parseFlagMap(argv.slice(2))
+    const slug = parseRepoSlug(parsedArgs.repo)
+    if (!slug || slug.host !== ALLOWED_HOST) {
+      finish('refused-non-fixture-host', 3, `h217-fake-gh: refused non-fixture host ${parsedArgs.repo ?? ''}`, { method: 'PR_VIEW', apiPath: `pr view ${parsedArgs.repo ?? ''}`, status: 403 })
+    }
+    if (slug.owner !== ALLOWED_OWNER) {
+      finish('refused-non-fixture-repo', 3, `h217-fake-gh: refused non-fixture repository ${slug.owner}/${slug.repo}`, { method: 'PR_VIEW', apiPath: `pr view ${slug.owner}/${slug.repo}#${parsedArgs.positionals[0] ?? ''}`, status: 403 })
+    }
+    if (!profile.ok) {
+      finish('refused-unregistered-profile', 4, 'h217-fake-gh: missing or unregistered GH_CONFIG_DIR profile', { method: 'PR_VIEW', apiPath: `pr view ${slug.owner}/${slug.repo}#${parsedArgs.positionals[0] ?? ''}`, status: 401 })
+    }
+    const num = Number(parsedArgs.positionals[0])
+    const fullRepo = `${slug.owner}/${slug.repo}`
+    const pr = store.prs[`${fullRepo}#${num}`]
+    if (!pr) {
+      finish('pr-not-found', 1, { message: 'Not Found' }, { method: 'PR_VIEW', apiPath: `${fullRepo}#${num}`, status: 404 })
+    }
+    finish('pr-view', 0, toGraphqlPr(fullRepo, pr, store), { method: 'PR_VIEW', apiPath: `${fullRepo}#${num}` })
+  }
+
+  if (argv[0] !== 'api') {
+    finish('refused-unsupported-command', 2, `h217-fake-gh: unsupported command: ${argv.join(' ')}`)
+  }
+
+  const { pathArg, method, fields, jq, hostname } = parseFields(argv.slice(1))
+  if (hostname && hostname !== ALLOWED_HOST) {
+    finish('refused-non-fixture-host', 3, `h217-fake-gh: refused non-fixture host ${hostname}`, { method, apiPath: `${hostname}:${pathArg}`, status: 403 })
+  }
+  if (pathArg === 'user' || pathArg === '/user') {
+    if (!profile.ok) {
+      finish('refused-unregistered-profile', 4, 'h217-fake-gh: missing or unregistered GH_CONFIG_DIR profile', { method, apiPath: 'user', status: 401 })
+    }
+    const out = jq === '.login' ? `${effectiveActor}\n` : { login: effectiveActor, id: 1, type: 'Bot' }
+    finish('get-user-synthetic', 0, out, { method, apiPath: 'user' })
+  }
+
+  const normalizedPath = pathArg.replace(/^\/+/, '')
+  const match = /^repos\/([^/]+)\/([^/]+)\/(issues|pulls|branches|rules\/branches|commits)(?:\/(.+))?$/.exec(normalizedPath)
+  if (!match) {
+    finish('refused-unsupported-path', 2, `h217-fake-gh: unsupported REST path: ${pathArg}`, { method, apiPath: normalizedPath })
+  }
+
+  const [, owner, repo, kind, sub = ''] = match
+  if (owner !== ALLOWED_OWNER) {
+    finish('refused-non-fixture-repo', 3, `h217-fake-gh: refused non-fixture repository ${owner}/${repo}`, { method, apiPath: normalizedPath, status: 403 })
+  }
+  if (!profile.ok) {
+    finish('refused-unregistered-profile', 4, 'h217-fake-gh: missing or unregistered GH_CONFIG_DIR profile', { method, apiPath: normalizedPath, status: 401 })
+  }
+  const fullRepo = `${owner}/${repo}`
+
+  // issues & comments
+  if (kind === 'issues') {
+    const commentMatch = /^(\d+)\/comments$/.exec(sub)
+    if (commentMatch) {
+      const issueKey = `${fullRepo}#${commentMatch[1]}`
+      store.comments[issueKey] = store.comments[issueKey] || []
+      if (method === 'GET') {
+        finish('list-comments', 0, store.comments[issueKey], { method, apiPath: normalizedPath })
+      }
+      if (method === 'POST') {
+        const id = store.nextId++
+        const comment = {
+          id,
+          body: String(fields.body ?? ''),
+          user: { login: effectiveActor },
+          created_at: new Date().toISOString(),
+          html_url: `https://github.com/${fullRepo}/issues/${commentMatch[1]}#issuecomment-${id}`,
+        }
+        store.comments[issueKey].push(comment)
+        finish('create-comment', 0, comment, { method, apiPath: normalizedPath, status: 201 })
+      }
+    }
+
+    const issueMatch = /^(\d+)$/.exec(sub)
+    if (issueMatch) {
+      const num = Number(issueMatch[1])
+      const issueKey = `${fullRepo}#${num}`
+      const issue = store.issues[issueKey]
+      if (!issue) {
+        finish('issue-not-found', 1, { message: 'Not Found' }, { method, apiPath: normalizedPath, status: 404 })
+      }
+      if (method === 'GET') {
+        finish('get-issue', 0, issue, { method, apiPath: normalizedPath })
+      }
+      if (method === 'PATCH') {
+        if (fields.state !== undefined) issue.state = fields.state
+        if (fields.title !== undefined) issue.title = fields.title
+        if (fields.body !== undefined) issue.body = fields.body
+        issue.updated_at = new Date().toISOString()
+        store.issues[issueKey] = issue
+        finish('update-issue', 0, issue, { method, apiPath: normalizedPath })
+      }
+    }
+
+    if (sub === '' && method === 'GET') {
+      const items = Object.entries(store.issues)
+        .filter(([k]) => k.startsWith(`${fullRepo}#`))
+        .map(([, v]) => v)
+      finish('list-issues', 0, items, { method, apiPath: normalizedPath })
+    }
+  }
+
+  // pulls & merge protection
+  if (kind === 'pulls') {
+    const mergeMatch = /^(\d+)\/merge$/.exec(sub)
+    if (mergeMatch && method === 'PUT') {
+      const prKey = `${fullRepo}#${mergeMatch[1]}`
+      const pr = store.prs[prKey]
+      if (!pr) finish('pr-not-found', 1, { message: 'Pull request not found' }, { method, apiPath: normalizedPath, status: 404 })
+
+      const checkKey = `${fullRepo}@${pr.head?.sha ?? ''}`
+      const checks = store.checkRuns[checkKey] || store.checkRuns[prKey] || []
+      const failing = checks.filter(c => c.status !== 'completed' || c.conclusion !== 'success')
+      if (checks.length > 0 && failing.length > 0) {
+        finish('blocked-ci-failure', 1, {
+          message: 'Required status check has not succeeded',
+          failing: failing.map(c => ({ name: c.name, status: c.status, conclusion: c.conclusion })),
+        }, { method, apiPath: normalizedPath, status: 405 })
+      }
+
+      if (fields.sha && pr.head?.sha && fields.sha !== pr.head.sha) {
+        finish('blocked-sha-mismatch', 1, { message: 'Head branch was modified' }, { method, apiPath: normalizedPath, status: 409 })
+      }
+
+      let mergedCommit = pr.merge_commit_sha || null
+      const bare = bareMap[fullRepo]
+      if (bare && fs.existsSync(bare) && pr.head?.ref && pr.base?.ref) {
+        try {
+          const headSha = execFileSync('git', ['-C', bare, 'rev-parse', `refs/heads/${pr.head.ref}`], { encoding: 'utf8' }).trim()
+          const baseSha = execFileSync('git', ['-C', bare, 'rev-parse', `refs/heads/${pr.base.ref}`], { encoding: 'utf8' }).trim()
+          mergedCommit = headSha
+          pr.parents = [baseSha, headSha]
+        } catch {
+          // Keep synthetic commit only when refs are absent in unit fixtures.
+        }
+      }
+      pr.merged = true
+      pr.state = 'closed'
+      pr.merged_at = new Date().toISOString()
+      pr.merge_commit_sha = mergedCommit || `merged-${prKey}-${Date.now()}`
+      store.prs[prKey] = pr
+      finish('merge-pr', 0, { merged: true, sha: pr.merge_commit_sha, message: 'Pull Request successfully merged' }, { method, apiPath: normalizedPath })
+    }
+
+    const prMatch = /^(\d+)$/.exec(sub)
+    if (prMatch) {
+      const prKey = `${fullRepo}#${prMatch[1]}`
+      const pr = store.prs[prKey]
+      if (!pr) finish('pr-not-found', 1, { message: 'Not Found' }, { method, apiPath: normalizedPath, status: 404 })
+      if (method === 'GET') finish('get-pr', 0, pr, { method, apiPath: normalizedPath })
+    }
+
+    if (sub === '' && method === 'POST') {
+      const num = store.nextId++
+      const prKey = `${fullRepo}#${num}`
+      const pr = {
+        number: num,
+        title: String(fields.title ?? ''),
+        body: String(fields.body ?? ''),
+        state: 'open',
+        merged: false,
+        head: { ref: String(fields.head ?? ''), sha: String(fields.sha ?? '') },
+        base: { ref: String(fields.base ?? 'dev') },
+        html_url: `https://github.com/${fullRepo}/pull/${num}`,
+        user: { login: effectiveActor },
+      }
+      store.prs[prKey] = pr
+      finish('create-pr', 0, pr, { method, apiPath: normalizedPath, status: 201 })
+    }
+
+    if (sub === '' && method === 'GET') {
+      const items = Object.entries(store.prs)
+        .filter(([k]) => k.startsWith(`${fullRepo}#`))
+        .map(([, v]) => v)
+      finish('list-prs', 0, items, { method, apiPath: normalizedPath })
+    }
+  }
+
+  // commits check-runs & status
+  if (kind === 'commits') {
+    const crMatch = /^([^/]+)\/(check-runs|status)$/.exec(sub)
+    if (crMatch && method === 'GET') {
+      const [, ref, subKind] = crMatch
+      const runs = store.checkRuns[`${fullRepo}@${ref}`] || []
+      if (subKind === 'check-runs') {
+        finish('get-check-runs', 0, { total_count: runs.length, check_runs: runs }, { method, apiPath: normalizedPath })
+      }
+      const state = runs.length === 0
+        ? 'pending'
+        : runs.some(r => r.conclusion === 'failure' || r.conclusion === 'timed_out')
+          ? 'failure'
+          : runs.every(r => r.status === 'completed' && r.conclusion === 'success')
+            ? 'success'
+            : 'pending'
+      finish('get-commit-status', 0, { state, statuses: runs }, { method, apiPath: normalizedPath })
+    }
+  }
+
+  if (kind === 'branches' && method === 'GET') {
+    const branch = store.branches[`${fullRepo}@${sub}`]
+    if (!branch) finish('branch-not-found', 1, { message: 'Branch not found' }, { method, apiPath: normalizedPath, status: 404 })
+    finish('get-branch', 0, branch, { method, apiPath: normalizedPath })
+  }
+
+  if (kind === 'rules/branches' && method === 'GET') {
+    const rules = store.rules[`${fullRepo}@${sub}`] || []
+    finish('get-branch-rules', 0, rules, { method, apiPath: normalizedPath })
+  }
+
+  finish('refused-unsupported-method-or-path', 2, `h217-fake-gh: unsupported ${method} ${normalizedPath}`, { method, apiPath: normalizedPath })
+}
+
+main()

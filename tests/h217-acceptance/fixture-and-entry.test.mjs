@@ -1,0 +1,226 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { execFileSync } from 'node:child_process'
+
+import { createH217MultiRepoFixture, submitSingleHandoffToNativeEntry } from '../../scripts/h217-multi-repo-fixture.mjs'
+import { verifyH217Evidence } from '../../scripts/h217-verify-evidence.mjs'
+
+async function withFixture(fn) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'h217-fixture-test-'))
+  try {
+    return await fn(root)
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+}
+
+test('isolated multi-repo fixture creates 3 local bare remotes, credential.helper profiles, and refuses overwrite', async () => {
+  await withFixture(async root => {
+    const sceneDir = path.join(root, 'scene')
+    const manifest = await createH217MultiRepoFixture({ outDir: sceneDir })
+    assert.equal(manifest.capacity.configuredDevSlots, 2)
+    assert.equal(manifest.capacity.totalTasks, 3)
+    assert.ok(manifest.capacity.totalTasks > manifest.capacity.configuredDevSlots)
+    assert.equal(manifest.models.supervision.provider, 'magpie-responses')
+    assert.equal(manifest.models.supervision.model, 'codex/gpt-6-luna')
+    assert.equal(manifest.models.sol.independent, true)
+    assert.equal(Object.keys(manifest.bareRepos).length, 3)
+    for (const barePath of Object.values(manifest.bareRepos)) {
+      assert.ok(fs.existsSync(path.join(barePath, 'HEAD')))
+    }
+    for (const coPath of Object.values(manifest.checkouts)) {
+      assert.ok(fs.existsSync(path.join(coPath, '.git')))
+      const helper = execFileSync('git', ['-C', coPath, 'config', '--get', 'credential.https://github.com.helper'], { encoding: 'utf8' }).trim()
+      assert.ok(helper.startsWith('!env -u GH_TOKEN -u GITHUB_TOKEN -u GH_DEBUG GH_CONFIG_DIR='))
+      assert.ok(helper.endsWith('/nonexistent/repo-config/gh auth git-credential'))
+    }
+    assert.ok(fs.existsSync(manifest.ghStorePath))
+    assert.ok(fs.existsSync(path.join(manifest.binDir, 'gh')))
+    assert.ok(fs.existsSync(path.join(manifest.binDir, 'git')))
+
+    // Output directory MUST refuse overwrite and preserve existing contents.
+    const sentinel = path.join(sceneDir, 'keep-me.txt')
+    fs.writeFileSync(sentinel, 'untouched')
+    await assert.rejects(() => createH217MultiRepoFixture({ outDir: sceneDir }), /refusing to overwrite/i)
+    assert.equal(fs.readFileSync(sentinel, 'utf8'), 'untouched')
+    const emptyDir = path.join(root, 'empty-existing')
+    fs.mkdirSync(emptyDir)
+    await assert.rejects(() => createH217MultiRepoFixture({ outDir: emptyDir }), /refusing to overwrite/i)
+  })
+})
+
+test('git wrapper restricts fetch/push/ls-remote origin to mapped local bare repos and refuses non-whitelisted targets', async () => {
+  await withFixture(async root => {
+    const manifest = await createH217MultiRepoFixture({ outDir: path.join(root, 'scene') })
+    const coord = manifest.checkouts['fixture-org/coord']
+    const coordBare = manifest.bareRepos['fixture-org/coord']
+    const env = {
+      ...process.env,
+      PATH: `${manifest.binDir}:${process.env.PATH ?? ''}`,
+      GIT_CONFIG_NOSYSTEM: '1',
+      GIT_CONFIG_GLOBAL: '/dev/null',
+      HIVE_H217_GIT_LOG: manifest.gitLogPath,
+    }
+
+    // Make a local commit and verify fetch/push/ls-remote origin stay strictly on the local bare repo.
+    fs.writeFileSync(path.join(coord, 'note.txt'), 'local bare test\n')
+    execFileSync('git', ['-C', coord, 'add', 'note.txt'], { env, stdio: 'pipe' })
+    execFileSync('git', ['-C', coord, 'commit', '-m', 'test: push origin to bare'], { env, stdio: 'pipe' })
+    const localHead = execFileSync('git', ['-C', coord, 'rev-parse', 'HEAD'], { env, encoding: 'utf8' }).trim()
+    execFileSync('git', ['-C', coord, 'push', 'origin', 'dev'], { env, stdio: 'pipe' })
+    assert.equal(execFileSync('git', ['-C', coordBare, 'rev-parse', 'refs/heads/dev'], { env, encoding: 'utf8' }).trim(), localHead)
+    execFileSync('git', ['-C', coord, 'fetch', 'origin'], { env, stdio: 'pipe' })
+    const lsOut = execFileSync('git', ['-C', coord, 'ls-remote', 'origin'], { env, encoding: 'utf8' })
+    assert.ok(lsOut.includes(localHead))
+
+    // Every non-whitelisted target MUST be refused with exit 3.
+    for (const badArgs of [
+      ['-C', coord, 'fetch', 'https://github.com/Ghost233/Ghost-Hive.git'],
+      ['-C', coord, 'push', 'file:///tmp/h217-evil.git', 'dev'],
+      ['-C', coord, 'push', '/tmp/h217-evil.git', 'dev'],
+      ['-C', coord, 'ls-remote', 'https://github.com/Ghost233/Ghost-Hive.git'],
+      ['-C', coord, 'fetch', 'git@github.com:Ghost233/Ghost-Hive.git'],
+    ]) {
+      assert.throws(() => execFileSync('git', badArgs, { env, stdio: 'pipe' }), err => err.status === 3)
+    }
+    execFileSync('git', ['-C', coord, 'remote', 'add', 'evil', 'https://github.com/Ghost233/Ghost-Hive.git'], { env, stdio: 'pipe' })
+    assert.throws(() => execFileSync('git', ['-C', coord, 'fetch', 'evil'], { env, stdio: 'pipe' }), err => err.status === 3)
+
+    const gitLog = fs.readFileSync(manifest.gitLogPath, 'utf8').trim().split('\n').map(l => JSON.parse(l))
+    assert.ok(gitLog.some(e => e.decision === 'allowed-local-bare' && e.resolvedTarget === path.resolve(coordBare)))
+    assert.ok(gitLog.filter(e => e.decision === 'refused').length >= 6)
+  })
+})
+
+test('controllable local fake gh enforces profile, host, repo allowlist, CI block, and audit log', async () => {
+  await withFixture(async root => {
+    const manifest = await createH217MultiRepoFixture({ outDir: path.join(root, 'scene') })
+    const ghBin = path.join(manifest.binDir, 'gh')
+    const baseEnv = {
+      ...process.env,
+      HIVE_H217_GH_STORE: manifest.ghStorePath,
+      HIVE_H217_GH_LOG: manifest.ghLogPath,
+      HIVE_H217_BARE_MAP: JSON.stringify(manifest.bareRepos),
+      HIVE_H217_GH_PROFILES: JSON.stringify(manifest.ghProfiles),
+    }
+    delete baseEnv.GH_TOKEN
+    delete baseEnv.GITHUB_TOKEN
+    const aliceEnv = { ...baseEnv, GH_CONFIG_DIR: manifest.ghProfiles['fixture-alice'] }
+
+    // Missing/unknown GH_CONFIG_DIR MUST fail closed (exit 4).
+    assert.throws(() => execFileSync(ghBin, ['api', '--hostname', 'github.com', 'user', '--jq', '.login'], { env: baseEnv, stdio: 'pipe' }), err => err.status === 4)
+    assert.throws(() => execFileSync(ghBin, ['api', '--hostname', 'github.com', 'user', '--jq', '.login'], { env: { ...baseEnv, GH_CONFIG_DIR: '/tmp/unregistered-profile' }, stdio: 'pipe' }), err => err.status === 4)
+    // Valid profile returns synthetic login.
+    assert.equal(execFileSync(ghBin, ['api', '--hostname', 'github.com', 'user', '--jq', '.login'], { env: aliceEnv, encoding: 'utf8' }).trim(), 'fixture-alice')
+    // --show-token MUST be refused.
+    assert.throws(() => execFileSync(ghBin, ['auth', 'token', '--show-token'], { env: aliceEnv, stdio: 'pipe' }), err => err.status === 2)
+    // gh issue view works for fixture-org/* and refuses real repos/hosts.
+    const viewed = JSON.parse(execFileSync(ghBin, ['issue', 'view', '100', '--repo', 'github.com/fixture-org/coord', '--json', 'number,title,state,url'], { env: aliceEnv, encoding: 'utf8' }))
+    assert.equal(viewed.number, 100)
+    assert.equal(viewed.state, 'OPEN')
+    assert.equal(viewed.url, 'https://github.com/fixture-org/coord/issues/100')
+    assert.throws(() => execFileSync(ghBin, ['issue', 'view', '217', '--repo', 'github.com/Ghost233/Ghost-Hive', '--json', 'number'], { env: aliceEnv, stdio: 'pipe' }), err => err.status === 3)
+    assert.throws(() => execFileSync(ghBin, ['issue', 'view', '1', '--repo', 'ghe.evil.invalid/fixture-org/coord', '--json', 'number'], { env: aliceEnv, stdio: 'pipe' }), err => err.status === 3)
+
+    // Attempt merge while CI check on repo-b#3 is failing -> MUST fail!
+    assert.throws(() => {
+      execFileSync(ghBin, ['api', '-X', 'PUT', 'repos/fixture-org/repo-b/pulls/3/merge'], { env: aliceEnv, encoding: 'utf8', stdio: 'pipe' })
+    })
+
+    // Attempt access to non-fixture real repo -> MUST fail!
+    assert.throws(() => {
+      execFileSync(ghBin, ['api', 'repos/Ghost233/Ghost-Hive/issues/217'], { env: aliceEnv, encoding: 'utf8', stdio: 'pipe' })
+    })
+
+    // Comment write + read-back receipt works deterministically.
+    const created = JSON.parse(execFileSync(
+      ghBin,
+      ['api', '-X', 'POST', 'repos/fixture-org/coord/issues/100/comments', '-f', 'body=h217 synthetic comment'],
+      { env: aliceEnv, encoding: 'utf8' },
+    ))
+    assert.ok(Number.isSafeInteger(created.id))
+    const listed = JSON.parse(execFileSync(
+      ghBin,
+      ['api', 'repos/fixture-org/coord/issues/100/comments'],
+      { env: aliceEnv, encoding: 'utf8' },
+    ))
+    assert.ok(listed.some(c => c.id === created.id && c.body === 'h217 synthetic comment'))
+
+    const logLines = fs.readFileSync(manifest.ghLogPath, 'utf8').trim().split('\n').map(line => JSON.parse(line))
+    assert.ok(logLines.some(entry => entry.decision === 'blocked-ci-failure'))
+    assert.ok(logLines.some(entry => entry.decision === 'refused-non-fixture-repo'))
+    assert.ok(logLines.some(entry => entry.decision === 'refused-unregistered-profile'))
+    assert.ok(logLines.some(entry => entry.decision === 'issue-view'))
+  })
+})
+
+test('real native plugin entry succeeds single handoff via controlled credential.helper, persists intake, and verifier honestly rejects pre-run state', async () => {
+  await withFixture(async root => {
+    const manifest = await createH217MultiRepoFixture({ outDir: path.join(root, 'scene') })
+    // Inject a canary ambient GH_TOKEN to prove resolveGitHubCommandEnv scrubs it.
+    const handoff = await submitSingleHandoffToNativeEntry(manifest, { canaryAmbientToken: 'ghp_canary_must_be_scrubbed_1234567890' })
+
+    assert.equal(handoff.registeredTools.includes('hive_takeover_issue'), true)
+    assert.equal(handoff.registeredTools.includes('hive_read_delivery_readiness'), true)
+    assert.equal(handoff.registeredTools.includes('hive_register_wait'), true)
+    assert.equal(handoff.handoffCount, 1)
+    assert.equal(handoff.takeoverError, null, `expected takeover success, got error: ${handoff.takeoverError}`)
+    assert.ok(handoff.takeoverResult?.record, 'expected takeoverResult.record')
+    assert.equal(handoff.takeoverResult.record.repoKey, 'github.com/fixture-org/coord')
+    assert.equal(handoff.takeoverResult.record.number, 100)
+
+    // Verify real persisted intakes.json readback.
+    assert.ok(Array.isArray(handoff.persistedIntakes?.intakes))
+    assert.ok(
+      handoff.persistedIntakes.intakes.some(i => i.repoKey === 'github.com/fixture-org/coord' && i.number === 100),
+      'persisted intakes.json must contain fixture-org/coord#100',
+    )
+    // Verify gh-audit.jsonl saw NO ambient token and routed through fixture-alice profile.
+    const issueViews = handoff.ghLog.filter(e => e.decision === 'issue-view')
+    assert.ok(issueViews.length >= 1, 'expected at least one fake gh issue-view call')
+    assert.equal(issueViews.every(e => e.hasAmbientToken === false), true)
+    assert.ok(issueViews.some(e => e.profileLogin === 'fixture-alice' && e.path === 'fixture-org/coord#100'))
+
+    // Pre-execution state must NEVER report green!
+    const report = verifyH217Evidence(handoff.evidenceBundle)
+    assert.equal(report.ok, false)
+    assert.equal(report.checks.singleInitialHandoff, true)
+    assert.equal(report.checks.safety, true)
+    assert.ok(report.failures.some(f => f.code === 'HANDOFF_OMISSION_MISSING'))
+    assert.ok(report.failures.some(f => f.code === 'CI_FAILURE_NOT_OBSERVED'))
+    assert.ok(report.failures.some(f => f.code === 'WAIT_CYCLE_MISSING'))
+    assert.ok(report.failures.some(f => f.code === 'SUPERVISOR_REPORT_MISSING'))
+  })
+})
+
+test('real native plugin entry negative cases: unsupported helper and unregistered profile fail closed without writing intakes', async () => {
+  // Negative A: unsupported credential.helper -> AUTH_ROUTE_UNSUPPORTED, no gh call, no ambient fallback.
+  await withFixture(async root => {
+    const manifest = await createH217MultiRepoFixture({ outDir: path.join(root, 'bad-helper') })
+    const coord = manifest.checkouts['fixture-org/coord']
+    execFileSync('git', ['-C', coord, 'config', 'credential.https://github.com.helper', '!f() { echo bad; }'], { stdio: 'pipe' })
+    const handoff = await submitSingleHandoffToNativeEntry(manifest, { canaryAmbientToken: 'ghp_canary_must_not_be_used_1234567890' })
+    assert.equal(handoff.takeoverResult, null)
+    assert.equal(handoff.takeoverErrorCode, 'AUTH_ROUTE_UNSUPPORTED')
+    assert.equal(handoff.persistedIntakes?.intakes?.length ?? 0, 0)
+    assert.equal(handoff.ghLog.filter(e => e.decision === 'issue-view').length, 0)
+  })
+
+  // Negative B: valid helper syntax pointing to unregistered profile dir -> fake gh exit 4, ISSUE_READ_FAILED, no intake written.
+  await withFixture(async root => {
+    const manifest = await createH217MultiRepoFixture({ outDir: path.join(root, 'bad-profile') })
+    const coord = manifest.checkouts['fixture-org/coord']
+    const badProfileDir = path.join(root, 'unregistered-gh-dir')
+    fs.mkdirSync(badProfileDir, { recursive: true })
+    const badHelper = `!env -u GH_TOKEN -u GITHUB_TOKEN -u GH_DEBUG GH_CONFIG_DIR=${badProfileDir} /nonexistent/repo-config/gh auth git-credential`
+    execFileSync('git', ['-C', coord, 'config', 'credential.https://github.com.helper', badHelper], { stdio: 'pipe' })
+    const handoff = await submitSingleHandoffToNativeEntry(manifest, { canaryAmbientToken: 'ghp_canary_must_not_be_used_1234567890' })
+    assert.equal(handoff.takeoverResult, null)
+    assert.equal(handoff.takeoverErrorCode, 'ISSUE_READ_FAILED')
+    assert.equal(handoff.persistedIntakes?.intakes?.length ?? 0, 0)
+    assert.ok(handoff.ghLog.some(e => e.decision === 'refused-unregistered-profile' && e.hasAmbientToken === false))
+  })
+})
