@@ -3,6 +3,7 @@ import path from 'node:path'
 import { parseIssueReference } from '../github-issue.js'
 import { workspaceDirectory } from '../workspace.js'
 import { allSpaceRepos, repositoryKey } from '../multi-repo.js'
+import { hasCoordinationStart } from '../start/source.js'
 
 function parseWorkReference(raw) {
   const text = String(raw ?? '').trim()
@@ -192,24 +193,10 @@ function routeFor(options, ref, repo, selected, context, headerCwd) {
   return { repoPath: routeRepoPath, expectedLogin: account.login }
 }
 
-// Coordination roots do not occupy executor slots. Their direct start proof
-// lives on the trusted root plan item and applies only to recording work.
-function canRecordStartedWork({ intake, space }, ref, role, mergeReceipt) {
-  if (intake.startIntent?.requested === true) return true
+function canRecordStartedWork(context, ref, role, mergeReceipt) {
+  if (context.intake.startIntent?.requested === true) return true
   if (role !== 'manager' && !(role === 'owner' && mergeReceipt)) return false
-  if (!space.multiRepoMode || !space.coordinationRepo || repositoryKey(space.coordinationRepo) !== ref.repoKey
-    || intake.coordinationOnly !== true || intake.role !== 'root' || intake.parentKey != null
-    || intake.takeover?.state !== 'taken-over' || !Array.isArray(intake.plan?.items)) return false
-  const roots = intake.plan.items.filter(item => item.role === 'root')
-  const root = roots[0]
-  if (roots.length !== 1 || root.key !== ref.key || root.repoKey !== ref.repoKey || root.number !== ref.number
-    || root.summary !== true || root.included !== true || root.cancelled || root.queue?.hold || root.hold?.active) return false
-  const proof = root.authorization
-  const source = proof?.startSource
-  return proof?.source === 'direct-takeover-user-turn' && proof.startRequested === true
-    && !!space.managerSessionId && proof.sessionId === space.managerSessionId && intake.mainSessionId === proof.sessionId
-    && Number.isSafeInteger(source?.turnSeq) && source.turnSeq >= 0 && Number.isSafeInteger(source.userSeq) && source.userSeq > source.turnSeq
-    && Number.isSafeInteger(source.turn) && source.turn >= 0
+  return hasCoordinationStart(context, ref)
 }
 
 function authorize(options, ref, sessionId, { forWrite, requestedRole = null, trustedActor = null, actionReceipt = false }) {

@@ -6,6 +6,25 @@
 import { createHash } from 'node:crypto'
 import { analyzeUserInstruction, extractReferences, hasImmediateStartIntent } from '../github-issue.js'
 import { summarizeUserTurns } from '../resume-guidance.js'
+import { repositoryKey } from '../multi-repo.js'
+
+// Coordination roots have no executor slot. Their direct start is on the root plan item.
+// This proves the start only. Delivery policy and current role checks remain separate.
+export function hasCoordinationStart({ intake, space }, ref) {
+  if (!space.multiRepoMode || !space.coordinationRepo || repositoryKey(space.coordinationRepo) !== ref.repoKey
+    || intake.coordinationOnly !== true || intake.role !== 'root' || intake.parentKey != null
+    || intake.takeover?.state !== 'taken-over' || !Array.isArray(intake.plan?.items)) return false
+  const roots = intake.plan.items.filter(item => item.role === 'root')
+  const root = roots[0]
+  if (roots.length !== 1 || root.key !== ref.key || root.repoKey !== ref.repoKey || root.number !== ref.number
+    || root.summary !== true || root.included !== true || root.cancelled || root.queue?.hold || root.hold?.active) return false
+  const proof = root.authorization
+  const source = proof?.startSource
+  return proof?.source === 'direct-takeover-user-turn' && proof.startRequested === true
+    && !!space.managerSessionId && proof.sessionId === space.managerSessionId && intake.mainSessionId === proof.sessionId
+    && Number.isSafeInteger(source?.turnSeq) && source.turnSeq >= 0 && Number.isSafeInteger(source.userSeq) && source.userSeq > source.turnSeq
+    && Number.isSafeInteger(source.turn) && source.turn >= 0
+}
 
 const HIVE_AUTOMATION_RE = /^\s*\[HIVE-(?:DISPATCH|RESUME)\b/
 const REVOKE_START_RE = /(?:不要|别(?!人|的|处)|不用|先别|暂不|暂停|停止|终止|取消|撤销|撤回|拒绝|不开工).{0,24}(?:开工|开始|执行|继续|授权|启动)|\b(?:stop|cancel|revoke|withdraw|pause)\s+(?:starting|start|execution|work|the\s+task)\b|\b(?:do not|don't)\s+start\b/i

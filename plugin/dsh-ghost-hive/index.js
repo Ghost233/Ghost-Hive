@@ -26,6 +26,7 @@ import { startIndependentReview, deliverReviewBriefing, submitReviewRound, reque
 import { createReviewAutoFix } from './lib/review/auto-fix.js'
 import { startAdjudication, submitAdjudication, createAdjudicationCoordinator, reconcilePendingAdjudications } from './lib/adjudicate.js'
 import { createAutoReviewCoordinator } from './lib/review/auto-review.js'
+import { createIntegrationHandoff, isIntegrationHandoff } from './lib/review/integration-handoff.js'
 import { ReviewContinuityError, assertNativeReviewContextBound, assertReviewContextBound, readReviewOutcome, reviewerContinuity } from './lib/review/continuity.js'
 import { openAdjudicationStore } from './lib/adjudicate-store.js'
 import { openExecutionPrStore } from './lib/execution-pr-store.js'
@@ -842,6 +843,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       if (!canActInSpace(item.spaceId)) return false
       if (item.kind === 'consult') return consult.validateItem(item)
       if (item.kind === 'exchange') return exchange.validateItem(item)
+      if (isIntegrationHandoff(item)) return integrationHandoff.valid(item)
       return item.kind === 'progress' && ctx.workspaceRegistry.list().some(ws => ws.sessionIds?.includes(item.toSessionId))
     },
     onItemDelivered(item, info) {
@@ -1131,6 +1133,19 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     const entry = ownerHandoverStore.getRepository({ spaceId: space.id, workspaceId: repo.workspaceId })
     const ownerSessionId = entry?.current?.sessionId ?? repo.owner.sessionId
     return queueAdjustmentAuthority({ sessionId, record, managerSessionId: null, ownerSessionId })
+  }
+  const integrationHandoff = createIntegrationHandoff({
+    store, intakeStore, executionStore, reviewStore, executionPrStore, workRecordStore, coalesce,
+    authorizeManager: record => authorizeQueueAdjustment({ sessionId: record.mainSessionId, record }) === 'manager',
+  })
+  const afterWorkRecords = async result => {
+    for (const row of result.results ?? [result]) {
+      try { await integrationHandoff.afterVerified(row, Array.isArray(result.results)) } catch (error) {
+        // A failed handoff must not roll back a verified comment or trigger a duplicate write.
+        svc('logger')?.warn?.('Hive review handoff: ' + String(error?.code ?? 'unavailable'))
+      }
+    }
+    return result
   }
   const authorizeProjectMapRead = ({ space, agent }) => {
     const managerId = currentManagerSessionId(space)
@@ -1889,7 +1904,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       policy: config?.workRecordPolicy,
       workRecordUnavailableAfterMs: config?.workRecordUnavailableAfterMs,
       exec: execFileAsync, env: process.env,
-    }),
+    }).then(afterWorkRecords),
   })
   if (config?.workRecordAutoRecovery !== false) workRecordRecovery.start()
   // #156 event automation catches up missed source changes and verifies persisted
@@ -5900,7 +5915,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         workRecordUnavailableAfterMs: config?.workRecordUnavailableAfterMs,
         exec: execFileAsync, env: process.env,
         agent: exec?.agent,
-      })
+      }).then(afterWorkRecords)
     },
   }))
   // #171: executor schedules one one-shot follow-up for this own issue. No periodic
@@ -5975,7 +5990,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         workRecordUnavailableAfterMs: config?.workRecordUnavailableAfterMs,
         exec: execFileAsync, env: process.env,
         agent: exec?.agent,
-      })
+      }).then(afterWorkRecords)
     },
   }))
   svc('tools').register(defineTool({
