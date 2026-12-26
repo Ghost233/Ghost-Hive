@@ -808,6 +808,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   const managerHandoverStore = openManagerHandoverStore(path.join(stateDir, 'manager-handover.json'))
   const ownerHandoverStore = openOwnerHandoverStore(path.join(stateDir, 'owner-handover.json'))
   const consult = createConsultService({
+    assertSpaceActive: id => canActInSpace(id),
     ctx, store, stateDir, intakeStore, executionStore, ownerHandoverStore, managerHandoverStore,
     // A late formal owner receipt changes persisted confirmation without an
     // intake-store write. Nudge the same production capacity gate used by
@@ -822,7 +823,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       return intakeStore.listTakeovers().some(record => record.spaceId === spaceId && record.mainSessionId === sessionId)
     },
   })
-  const exchange = createExchangeService({ ctx, store, stateDir, executionStore, intakeStore, ownerHandoverStore, managerHandoverStore })
+  const exchange = createExchangeService({ consult, assertSpaceActive: id => canActInSpace(id), ctx, store, stateDir, executionStore, intakeStore, ownerHandoverStore, managerHandoverStore })
   // #201 work comments are kept separate from the issue intake body and receipts.
   const workRecordStore = openWorkRecordStore(path.join(stateDir, 'work-records.json'))
   // #137 background issue polling keeps its own cursor and registered-change ledger.
@@ -2300,7 +2301,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     description: 'Exchange a version and integration evidence directly with another executor or the repository owner in the same space (no manager relay). Every request and reply stays bound to one exchangeId, the sender\'s complete ticket and the two native sessions. Owners can directly verify a public technical contract; the reply returns to the original session. A public contract may cite an existing explicit public reference in contractChange.contractRef, field/reason, or verification evidence; a bare internal/verbal reply never becomes a contract. Mark internal implementation details with contractChange.scope=internal-implementation so they stay implementation notes, not contracts. Rejected public contracts preserve both sides evidence and go to the manager for an in-authority adjudication; proposals/replies beyond manager authority (changesRequirements/requiresUserDecision) or a manager escalation to the user appear as read-only awaiting-user rows in the inbox and never authorize a change. Contract changes keep the original ticket and are traced into its intake activity. Requested writes outside the receiver\'s own worktree (or any write to the read-only owner) are escalated instead of delivered. This tool only sends messages: it never changes a workspace, permission preset, seat or checkout.',
     parameters: {
       spaceId: { type: 'string', required: true, description: 'Space ID owning both sessions' },
-      target: { type: 'string', required: true, description: 'Receiver: an executor session ID, a full ticket owner/repo#N (the active executor for that ticket), a repository selector, or owner. For a peer ticket that has not started, is waiting for resources, or is already complete, target the repository owner (owner or repository selector); consultations never create or start execution.' },
+      target: { type: 'string', required: true, description: 'Receiver: an executor session ID, a full ticket reference (owner/repo#N, host/owner/repo#N or GitHub issue URL — routes to its current valid executor, or falls back to that repo owner without pre-creating worktrees or starting execution when not started/waiting resource/completed), a repository selector, or owner' },
       message: { type: 'string', required: true, description: 'Question, integration note or requested change' },
       ticket: { type: 'string', description: 'Related full ticket owner/repo#N. Executors default to and must keep their own ticket' },
       exchangeId: { type: 'string', description: 'Optional stable idempotency ID; same ID with a different source/target/ticket/message is rejected' },
@@ -2336,6 +2337,8 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
           originSessionId: { type: 'string', required: true },
           targetSessionId: { type: 'string', required: true },
           targetKind: { type: 'string', required: true },
+          targetTicket: { type: 'string' },
+          fallbackReason: { type: 'string' },
           status: { type: 'string', required: true },
           delivered: { type: 'boolean', required: true },
           escalated: { type: 'boolean', required: true },
@@ -2358,6 +2361,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
                 ? `交流 ${value.exchangeId} 已补发：${value.delivered ? '送达' : '未送达'}。`
                 : `交流 ${value.exchangeId} 已排队：${value.delivered ? '送达' : '未确认送达'}。`,
           `工单：${value.ticket} · 来源会话：${value.originSessionId} · 接收方：${value.targetSessionId}（${value.targetKind}）`,
+          ...(value.fallbackReason ? [`目标工单未处于有效执行中（${value.fallbackReason}），已转询仓库负责人（未预建工作树或启动执行）。`] : []),
           value.contract ? `契约变更：${value.contract.field} → ${value.contract.status}（原单 ${value.contract.originalTicket}，追溯 ${value.contract.trace ?? '未记录'}）` : '无契约变更。',
           '说明：交流只发送版本与证据消息，不改变接收方工作区、权限或开工状态。',
         ].join('\n'),

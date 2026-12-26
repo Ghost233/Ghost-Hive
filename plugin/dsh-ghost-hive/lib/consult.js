@@ -199,7 +199,12 @@ function validateLedger(ledger) {
   return ledger
 }
 
-export function createConsultService({ ctx, store, stateDir, assertCoordinator = null, resolveManagerClaim = null, ownerHandoverStore = null, managerHandoverStore = null, intakeStore = null, executionStore = null, onReplyRouted = null }) {
+export function createConsultService({ ctx, store, stateDir, assertCoordinator = null, resolveManagerClaim = null, ownerHandoverStore = null, managerHandoverStore = null, intakeStore = null, executionStore = null, onReplyRouted = null, assertSpaceActive = null }) {
+  function assertSpaceCanConsult(space) {
+    if (spaceLifecycleOf(space) !== 'active' || (typeof assertSpaceActive === 'function' && assertSpaceActive(space.id) !== true)) {
+      throw new ConsultError('SPACE_INACTIVE', `空间「${space.name}」未处于 active 状态或 Hive 生命周期门禁未开放，拒绝发起负责人咨询。`)
+    }
+  }
   fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 })
   const ledgerPath = path.join(stateDir, 'consults.json')
   let ledger = fs.existsSync(ledgerPath)
@@ -498,10 +503,11 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
 
   function assertAuthorizedSource(space, fromSessionId, repo) {
     if (!fromSessionId) throw new ConsultError('INVALID_SOURCE', '缺少原生调用会话身份，无法确认来源工作区。')
-    if (repo.owner.sessionId === fromSessionId) {
+    if (repo.owner?.sessionId === fromSessionId) {
       throw new ConsultError('OWNER_SELF_CONSULT', '负责人不能对自身发起咨询，避免自调用循环。')
     }
-    const sourceWorkspace = ctx.workspaceRegistry.list().find(item => Array.isArray(item.sessionIds) && item.sessionIds.includes(fromSessionId))
+    const sources = ctx.workspaceRegistry.list().filter(item => Array.isArray(item.sessionIds) && item.sessionIds.includes(fromSessionId))
+    const sourceWorkspace = sources.find(item => matchesBinding(ctx.workspaceRegistry, item, repo)) ?? sources.find(item => matchesBinding(ctx.workspaceRegistry, item, space.homeRepo)) ?? sources[0]
     if (!sourceWorkspace) throw new ConsultError('UNKNOWN_SOURCE_WORKSPACE', `发起会话未登记在任何原生工作区：${fromSessionId}`)
     if (matchesBinding(ctx.workspaceRegistry, sourceWorkspace, repo)) return
     // The space manager is registered in spaces.json and pinned to the coordination
@@ -529,7 +535,7 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
    */
   function assertCoordinatorSource(space, fromSessionId, repo) {
     if (!fromSessionId) throw new ConsultError('INVALID_SOURCE', '缺少原生调用会话身份，无法确认来源工作区。')
-    if (repo.owner.sessionId === fromSessionId) {
+    if (repo.owner?.sessionId === fromSessionId) {
       throw new ConsultError('OWNER_SELF_CONSULT', '负责人不能对自身发起咨询，避免自调用循环。')
     }
     if (!assertCoordinator || assertCoordinator(space.id, fromSessionId) !== true) {
@@ -538,6 +544,7 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
   }
 
   async function ensureOwnerSessionLocked(space, repo, opEpoch = epoch) {
+    if (!repo?.owner?.id) throw new ConsultError('OWNER_NOT_CONFIGURED', `仓库「${repo?.displayName ?? repo?.repoName ?? repo?.workspaceId ?? '未知'}」未配置负责人（owner 为空），拒绝创建或恢复负责人会话。`)
     const spaceId = space.id
     const workspace = ctx.workspaceRegistry.get(repo.workspaceId)
     if (!matchesBinding(ctx.workspaceRegistry, workspace, repo)) throw new ConsultError('SOURCE_WORKSPACE_MISMATCH', '负责人工作区已变更，请核对仓库绑定。')
@@ -576,7 +583,7 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
 
   async function deliverConsultLocked(record, opEpoch = epoch) {
     const owner = currentOwnerRepo(record.ownerSessionId)
-    if (!owner || owner.owner.id !== record.ownerId || owner.workspaceId !== record.repositoryWorkspaceId) {
+    if (!owner || owner.owner?.id !== record.ownerId || owner.workspaceId !== record.repositoryWorkspaceId) {
       throw new ConsultError('OWNER_SESSION_UNAVAILABLE', '负责人工作区或会话归属已变更，拒绝投递。')
     }
     const priorAttemptSameOwner = record.lastAttemptOwnerSessionId === record.ownerSessionId && (record.attempts ?? 0) > 0
@@ -653,6 +660,7 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
     const fromSessionId = typeof input.fromSessionId === 'string' ? input.fromSessionId.trim() : ''
     const space = store.getSpace(input.spaceId)
     if (!space) throw new ConsultError('SPACE_NOT_FOUND', `空间不存在：${input.spaceId}`)
+    assertSpaceCanConsult(space)
     const repo = targetRepo(space, input.repository)
     const roles = describeSessionRoles({ store, executionStore, intakeStore, ownerHandoverStore, managerHandoverStore, space, sessionId: fromSessionId })
     if (roles.current.length === 0 && roles.retired.length > 0) {
@@ -689,7 +697,8 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
     }
     if (input.coordinator) assertCoordinatorSource(currentSpace, fromSessionId, currentRepo)
     else assertAuthorizedSource(currentSpace, fromSessionId, currentRepo)
-    const sourceWorkspace = ctx.workspaceRegistry.list().find(item => Array.isArray(item.sessionIds) && item.sessionIds.includes(fromSessionId))
+    const memberships = ctx.workspaceRegistry.list().filter(item => Array.isArray(item.sessionIds) && item.sessionIds.includes(fromSessionId))
+    const sourceWorkspace = memberships.find(item => matchesBinding(ctx.workspaceRegistry, item, repo)) ?? memberships.find(item => matchesBinding(ctx.workspaceRegistry, item, currentSpace.homeRepo))
     const fromLabel = typeof input.fromLabel === 'string' && input.fromLabel.trim() !== '' ? input.fromLabel.trim() : fromSessionId
     const ticket = typeof input.ticket === 'string' && input.ticket.trim() !== '' ? input.ticket.trim() : null
     const fromRole = (() => {
@@ -781,7 +790,10 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
       reply.toSessionId = currentOrigin
     }
     const target = targetRepo && ctx.workspaceRegistry.get(targetWorkspaceId)
-    const stillMember = matchesBinding(ctx.workspaceRegistry, target, targetRepo) && target.sessionIds?.includes(reply.toSessionId)
+    const liveWorkspaces = ctx.workspaceRegistry.list().filter(item => Array.isArray(item.sessionIds) && item.sessionIds.includes(reply.toSessionId))
+    const boundRepos = space ? allSpaceRepos(space) : []
+    const stillMember = (matchesBinding(ctx.workspaceRegistry, target, targetRepo) && target.sessionIds?.includes(reply.toSessionId))
+      || liveWorkspaces.some(liveW => boundRepos.some(repo => matchesBinding(ctx.workspaceRegistry, liveW, repo)))
     if (!stillMember || reply.toSessionId === reply.fromSessionId) {
       reply.routed = false
       reply.status = 'route-forbidden'
@@ -800,6 +812,7 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
       replyId,
       replyRequestId,
       consultId: reply.consultId,
+      originRequestId: consultRecord?.ownerRequestId ?? `hive:consult:${reply.consultId}`,
       spaceId: reply.spaceId,
       question: reply.question,
       ticket: reply.ticket,
