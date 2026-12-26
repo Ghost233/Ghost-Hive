@@ -892,13 +892,18 @@ export function createDiagnosisService({
     const result = { checked: [], skipped: [], recovered: [], cancelled: [], continuations: [], continuationResult: null, errors: [] }
     const attemptedSinceMs = Number.isFinite(attemptedSince) ? attemptedSince : (typeof attemptedSince === 'string' && attemptedSince !== '' ? Date.parse(attemptedSince) : NaN)
     const state = ledger.load()
-    const pending = Object.values(state.requests).filter(item => item?.status === 'awaiting-diagnosis')
+    // Busy owners received no injection. Revisit that notice independently of
+    // another patrol finding, without re-running Sol or resending ambiguous writes.
+    const unsentEscalation = item => item?.status === 'escalation-pending' && item.diagnosis?.grounded === true
+      && item.diagnosis.verdict === 'no-solution' && item.escalation?.status === 'pending'
+      && item.escalation.error === 'session-busy' && item.escalation.attempts === 0 && !!item.escalation.noticeId
+    const pending = Object.values(state.requests).filter(item => item?.status === 'awaiting-diagnosis' || unsentEscalation(item))
       .sort((a, b) => String(a.createdAt ?? '').localeCompare(String(b.createdAt ?? '')) || (a.sequence ?? 0) - (b.sequence ?? 0))
     const skip = (request, reason) => result.skipped.push({ issueKey: request.issueKey, requestId: request.id, reason })
     const cancel = (request, record, reason) => {
       const current = ledger.load()
       const item = current.requests[request.id]
-      if (!item || item.status !== 'awaiting-diagnosis') return
+      if (!item || item.status !== request.status || item.updatedAt !== request.updatedAt) return
       item.status = 'cancelled'
       item.cancelledAt = iso()
       item.cancelReason = reason
@@ -906,7 +911,7 @@ export function createDiagnosisService({
       if (item.outage) item.outage = { ...item.outage, active: false, clearedAt: iso(), clearedReason: reason }
       current.requests[item.id] = item
       ledger.save(current)
-      markWaitResolved(item, { record }, 'cancelled', { cause: reason, consumedAt: iso(), consumedDeliveryId: null })
+      if (request.status === 'awaiting-diagnosis') markWaitResolved(item, { record }, 'cancelled', { cause: reason, consumedAt: iso(), consumedDeliveryId: null })
       result.cancelled.push({ issueKey: item.issueKey, requestId: item.id, reason })
     }
     const samePath = (left, right) => {
@@ -943,7 +948,13 @@ export function createDiagnosisService({
         if (!targetInput?.target || targetInput.error) { skip(request, 'context-changed'); continue }
         const outcome = await withIssueLock(request.issueKey, async () => {
           const current = ledger.load().requests[request.id]
-          if (current?.status !== 'awaiting-diagnosis' || current.updatedAt !== request.updatedAt) return null
+          if (current?.status !== request.status || current.updatedAt !== request.updatedAt) return null
+          if (current.status === 'escalation-pending') {
+            if (!unsentEscalation(current) || requestsForIssue(current.issueKey).at(-1)?.id !== current.id) return null
+            const fresh = recheckRecoveryGate(current)
+            if (fresh.action !== 'continue') return null
+            return retryPendingDelivery(current, { task: { ...task, record: fresh.record, intake: fresh.intake }, targetInput })
+          }
           return diagnose(current, { task, targetInput, recovery: true })
         })
         if (!outcome) { skip(request, 'request-changed'); continue }
@@ -953,7 +964,10 @@ export function createDiagnosisService({
           continue
         }
         const latestRequest = ledger.load().requests[request.id]
-        if (latestRequest?.status === 'fix-pending' && outcome?.continuation && outcome.continuation.outcome === 'fix-pending') {
+        if (request.status === 'escalation-pending') {
+          if (latestRequest?.status === 'escalated') result.recovered.push({ issueKey: request.issueKey, requestId: request.id })
+          else skip(request, outcome.reason ?? 'escalation-pending')
+        } else if (latestRequest?.status === 'fix-pending' && outcome?.continuation && outcome.continuation.outcome === 'fix-pending') {
           result.recovered.push({ issueKey: request.issueKey, requestId: request.id })
           result.continuations.push(outcome.continuation)
         } else if (latestRequest?.status === 'awaiting-diagnosis') {

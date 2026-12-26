@@ -778,6 +778,49 @@ test('a completed solution stays fix-pending while the executor cannot receive i
   assert.equal(f.calls.prompt.length, 1)
 })
 
+test('a busy owner receives the unsent escalation after release without a second diagnosis or a new observation', async t => {
+  const f = makeHost(t, { diagnosisReply: 'DIAGNOSIS=no-solution\nCAUSE=Conflicting contract.\nEVIDENCE=read src/feature.js' })
+  const owner = f.agents.get('owner-session')
+  owner.status = 'running'
+  const first = await f.diagnosis.observeDeviation({ task: f.task, result: f.deviation(['missing test', 'conflicting contract']), targetInput: f.targetInput })
+  assert.equal(first.status, 'escalation-pending')
+  assert.equal(first.reason, 'session-busy')
+  const saved = () => f.diagnosisStore.load().requests[first.requestId]
+  const noticeId = saved().escalation.noticeId
+  owner.status = 'idle'
+  await f.diagnosis.recoverPending()
+  assert.equal(f.calls.injected.length, 0, 'execution still running')
+  const record = { ...f.base.record, status: 'settled', seats: [{ ...f.base.record.seats[0], status: 'released' }] }
+  f.setLatestExecution({ ...record, manualGate: { active: true } })
+  await f.diagnosis.recoverPending()
+  assert.equal(f.calls.injected.length, 0, 'manual hold')
+  f.setLatestExecution(record)
+  await Promise.all([f.diagnosis.recoverPending(), f.diagnosis.recoverPending()])
+  assert.equal(saved().status, 'escalated')
+  assert.equal(saved().escalation.receipt.found, true)
+  await f.diagnosis.recoverPending()
+  assert.equal(f.calls.injected.length, 1)
+  assert.equal(f.calls.injected[0].message.id, noticeId)
+  assert.equal(f.calls.injected[0].sessionId, 'owner-session')
+  assert.equal(f.calls.prompt.length, 1)
+})
+
+test('closed tickets cancel a never-sent escalation without injecting a notice', async t => {
+  const f = makeHost(t, { diagnosisReply: 'DIAGNOSIS=no-solution\nCAUSE=Conflicting contract.\nEVIDENCE=read src/feature.js' })
+  const owner = f.agents.get('owner-session')
+  owner.status = 'running'
+  const first = await f.diagnosis.observeDeviation({ task: f.task, result: f.deviation(['missing test', 'conflicting contract']), targetInput: f.targetInput })
+  assert.equal(first.reason, 'session-busy')
+  f.base.intake.issueState = 'CLOSED'
+  owner.status = 'idle'
+  await f.diagnosis.recoverPending()
+  const saved = f.diagnosisStore.load().requests[first.requestId]
+  assert.equal(saved.status, 'cancelled')
+  assert.equal(saved.cancelReason, 'issue-closed')
+  assert.equal(f.calls.injected.length, 0)
+  assert.equal(f.calls.prompt.length, 1)
+})
+
 test('no-solution escalation stays pending until the owner receives a durable receipt, then retries the same logical notice exactly once', async t => {
   const f = makeHost(t, {
     diagnosisReply: 'DIAGNOSIS=no-solution\nCAUSE=Product contract is contradictory.\nEVIDENCE=read src/feature.js',
@@ -797,6 +840,9 @@ test('no-solution escalation stays pending until the owner receives a durable re
   assert.equal(pending.escalation.status, 'pending')
   assert.equal(pending.escalation.receipt.found, false)
   assert.equal(pending.route, null)
+  f.setLatestExecution({ ...f.base.record, status: 'settled', seats: [{ ...f.base.record.seats[0], status: 'released' }] })
+  await f.diagnosis.recoverPending()
+  assert.equal(f.calls.injected.length, 1, 'the sweep never resends an injection with an unknown receipt')
 
   const second = await call()
   assert.equal(second.requestId, first.requestId)
