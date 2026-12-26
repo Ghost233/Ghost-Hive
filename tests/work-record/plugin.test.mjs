@@ -39,7 +39,8 @@ function boot(stateDir, config = {}, overrides = {}) {
     reflect: { provide: noop }, tools: stubs.tools, commands: stubs.commands, userQuestions: stubs.userQuestions,
     inject: (_deps, callback) => callback(ctx),
   }
-  apply(ctx, { stateDir, ...config })
+  // Count only work-record requests. Scheduled issue polling shares the same fake gh binary.
+  apply(ctx, { stateDir, pollEnabled: false, ...config })
   const lookup = name => captured.find(item => item.name === name)
   lookup.dispose = () => { while (disposers.length) { const dispose = disposers.pop(); try { dispose() } catch { /* fixture teardown */ } } }
   lookup.inbox = () => getHiveService().inbox()

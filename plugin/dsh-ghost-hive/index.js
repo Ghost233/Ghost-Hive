@@ -97,6 +97,7 @@ import { openManagedPollStore } from './lib/poll/store.js'
 import { createManagedPollService } from './lib/managed/poll-service.js'
 import { openPrFollowupStore } from './lib/pr-followup/store.js'
 import { createPrFollowupService } from './lib/pr-followup/service.js'
+import { createAutomationService } from './lib/automation/event-service.js'
 import { openDownstreamReworkStore } from './lib/downstream-rework-store.js'
 import { planReworkFromStores, executeDownstreamRework, downstreamDeliveryGate, completeIncrementalRepair } from './lib/downstream-rework.js'
 import { createGhDownstreamReworkAdapter } from './lib/downstream-rework-adapter.js'
@@ -1339,6 +1340,13 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     }),
   })
   if (config?.workRecordAutoRecovery !== false) workRecordRecovery.start()
+  // #156 event automation catches up missed source changes and verifies persisted
+  // delivery receipts on restart without lifting user/space/Hive stop boundaries.
+  const automation = createAutomationService({
+    ctx, store, pollStore, executionStore, intakeStore, lifecycle, stateDir,
+    refreshSource: () => managedPoll.tick(), config, logger: svc('logger'),
+  })
+  automation.start()
   // T46b: 30-day history expiry. The first sweep runs synchronously before any
   // Remote/tool can serve a read, so a Host that was down (or a plugin that was
   // disabled/uninstalled) cleans persisted history first and only then displays.
@@ -1442,7 +1450,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   const startupScan = setTimeout(() => { reminders.scan(); resumePendingAdjudications(); resumePendingReviews() }, 1500)
   startupScan.unref?.()
   // 注销插件时取消合并后的回调与定时器（提醒的重试定时器由 dispose 统一清理）。
-  ctx.effect?.(() => () => { clearTimeout(startupScan); clearInterval(periodicTimer); clearInterval(retentionTimer); clearInterval(repoCheckTimer); clearInterval(diagnosisRecoveryTimer); repoDescriptions.dispose(); discoveryLoop.stop(); discovery.dispose(); managedPoll.dispose(); workRecordRecovery.dispose(); reminders.dispose(); supervision.dispose() }, 'ghost-hive: reminder, periodic report, repo check, discovery, retention, diagnosis recovery and supervision timers')
+  ctx.effect?.(() => () => { clearTimeout(startupScan); clearInterval(periodicTimer); clearInterval(retentionTimer); clearInterval(repoCheckTimer); clearInterval(diagnosisRecoveryTimer); repoDescriptions.dispose(); discoveryLoop.stop(); discovery.dispose(); managedPoll.dispose(); automation.dispose(); workRecordRecovery.dispose(); reminders.dispose(); supervision.dispose() }, 'ghost-hive: reminder, periodic report, repo check, discovery, retention, diagnosis recovery and supervision timers')
 
   const connectCapacity = scope => {
     Object.assign(capacity, createCapacityService(scope, {
@@ -1523,7 +1531,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     nativeServices: () => ({ sessionController: svc('sessionController'), agents: svc('agents'), subagents: svc('subagents'), jobs: svc('jobs') }),
   })
   diagnosticsService.capacityService = capacity.capacityService
-  registerClearDataCommand(ctx, { store, intakeStore, executionStore, worktreeStore, reminders, consult, workRecordStore, pollStore, prFollowupStore, pollService: managedPoll, exchange, managerHandoverStore, ownerHandoverStore, repoDescriptions, lifecycle, discovery, deliveryReuse, reviewPool, arrangementStore, stateDir })
+  registerClearDataCommand(ctx, { store, intakeStore, executionStore, worktreeStore, reminders, consult, workRecordStore, pollStore, prFollowupStore, automationStore: automation.store, pollService: managedPoll, exchange, managerHandoverStore, ownerHandoverStore, repoDescriptions, lifecycle, discovery, deliveryReuse, reviewPool, arrangementStore, stateDir })
   const toMainIssueRef = value => {
     const match = String(value ?? '').match(/^[^/]+\/([^/]+)\/([^/]+)#([1-9][0-9]*)$/)
     return match ? `${match[1]}/${match[2]}#${match[3]}` : value
@@ -4970,5 +4978,5 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     },
   }))
 
-  return Object.assign(capacity, { periodicReports, managedPoll, prFollowup, pollHub: managedPoll.hub, deliveryReuse, cleanupService, cleanupAfterSettlement })
+  return Object.assign(capacity, { periodicReports, managedPoll, prFollowup, automation, pollHub: managedPoll.hub, deliveryReuse, cleanupService, cleanupAfterSettlement })
 }

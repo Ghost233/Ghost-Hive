@@ -13,6 +13,7 @@ import { openLifecycleGate } from '../plugin/dsh-ghost-hive/lib/lifecycle-gate.j
 import { openWorkRecordStore } from '../plugin/dsh-ghost-hive/lib/work-record/store.js'
 import { openManagedPollStore } from '../plugin/dsh-ghost-hive/lib/poll/store.js'
 import { openPrFollowupStore } from '../plugin/dsh-ghost-hive/lib/pr-followup/store.js'
+import { openAutomationStore } from '../plugin/dsh-ghost-hive/lib/automation/store.js'
 import { createReminderService } from '../plugin/dsh-ghost-hive/lib/reminders.js'
 import { createConsultService } from '../plugin/dsh-ghost-hive/lib/consult.js'
 import { openReviewPool } from '../plugin/dsh-ghost-hive/lib/scheduler.js'
@@ -50,6 +51,8 @@ function setup() {
   workRecordStore.save({ workKey, issueKey: 'github.com/acme/example#1', ref: { key: 'github.com/acme/example#1', repoKey: 'github.com/acme/example' }, status: 'verified', markdown: 'comment\n<!-- ghost-hive-work-record v1 issue=github.com/acme/example#1 key=' + workKey + ' content=' + 'b'.repeat(64) + ' -->', gap: null, receipt: null, candidate: null })
   const pollStore = openManagedPollStore(path.join(stateDir, 'managed-poll.json'))
   pollStore.commitTarget({ issueKey: 'github.com/acme/example#1', spaceId: space.id, initializedAt: '2026-12-25T00:00:00Z', lastCheckedAt: '2026-12-25T00:01:00Z', lastSuccessAt: '2026-12-25T00:01:00Z', lastError: null, seenComments: { '100': { status: 'baseline' } }, lastCommentId: '100', lastFactFingerprint: 'facts-before', lastReviewFingerprint: 'review-before', lastDecision: 'continue' }, [{ id: 'github.com/acme/example#1/comment/101', issueKey: 'github.com/acme/example#1', kind: 'comment', at: '2026-12-25T00:01:00Z', summary: '待确认' }])
+  const automationStore = openAutomationStore(path.join(stateDir, 'automation.json'))
+  automationStore.upsertRule({ id: 'clear-rule', spaceId: space.id, target: { sessionId: 'sess-clear' } })
   const prFollowupStore = openPrFollowupStore(path.join(stateDir, 'pr-followup.json'))
   prFollowupStore.mutate(next => {
     next.watches['github.com/acme/example/pull/7'] = { key: 'github.com/acme/example/pull/7', prNumber: 7, lastCheckedAt: '2026-12-25T00:01:00Z' }
@@ -58,8 +61,8 @@ function setup() {
   })
   let runtimeResets = 0
   const pollService = { resetRuntime() { runtimeResets += 1 } }
-  const handler = createClearDataHandler({ store, stateDir, userQuestions, workRecordStore, pollStore, prFollowupStore, pollService })
-  return { root, stateDir, externalDir, store, space, workRecordStore, pollStore, prFollowupStore, answer, calls, userQuestions, handler, resetCount: () => runtimeResets }
+  const handler = createClearDataHandler({ store, stateDir, userQuestions, workRecordStore, pollStore, prFollowupStore, automationStore, pollService })
+  return { root, stateDir, externalDir, store, space, workRecordStore, pollStore, prFollowupStore, automationStore, answer, calls, userQuestions, handler, resetCount: () => runtimeResets }
 }
 
 test('/hive-clear-data rejects paths or extra arguments without asking or clearing', async () => {
@@ -103,6 +106,8 @@ test('/hive-clear-data only clears Hive data and cache after exact human confirm
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(env.stateDir, 'managed-poll.json'), 'utf8')), { version: 1, targets: {}, changes: [] })
   assert.deepEqual(env.prFollowupStore.snapshot(), { version: 1, watches: {}, events: {}, handoffs: {} }, 'PR 跟进游标、已通知事件与合入转交随 Hive 数据一起清除')
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(env.stateDir, 'pr-followup.json'), 'utf8')), { version: 1, watches: {}, events: {}, handoffs: {} })
+  assert.deepEqual(env.automationStore.snapshot(), { version: 1, rules: {}, deliveries: {}, activation: null }, '自动化规则与投递台账随 Hive 数据一起清除')
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(env.stateDir, 'automation.json'), 'utf8')), { version: 1, rules: {}, deliveries: {}, activation: null })
   assert.equal(fs.existsSync(path.join(env.stateDir, 'hive-cache')), false)
   assert.equal(fs.existsSync(path.join(env.stateDir, 'spaces.json')), true)
   assert.equal(fs.readFileSync(path.join(env.externalDir, 'note.md'), 'utf8'), 'keep external memory')

@@ -40,6 +40,7 @@
     "lib/poll/*.js",
     "lib/managed/*.js",
     "lib/pr-followup/*.js",
+    "lib/automation/*.js",
     "cordis.patch.yml",
     "locale/*.json",
     "docs",
