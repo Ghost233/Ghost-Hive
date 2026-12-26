@@ -415,7 +415,10 @@ test('iteration executor can read only its current worktree CI without logging a
   const { tool, execOf, repoDirs, stateDir, executionStore, ciFollowUp, sessionCwds, checkout, record, issueKey, spaceId, repoKey, number, args, query, agent } = await setupChildProgress(t)
   const before = fs.readFileSync(path.join(stateDir, 'intakes.json'))
   const read = async () => query.execute(args, agent)
-  assert.match(query.output.render(args, await read())[0].text, /暂无.*CI/)
+  const empty = query.output.render(args, await read())[0].text
+  assert.match(empty, /暂无.*CI.*无法确认执行 PR.*待核实.*仓库负责人/)
+  assert.match(empty, /交付核档.*不用于查询子单 PR/)
+  assert.doesNotMatch(empty, /PR #|未创建 PR/)
   const watch = { spaceId, repoKey, number, prNumber: 45, candidateSha: git(checkout, ['rev-parse', 'HEAD']), repoPath: checkout, requiredChecks: ['ci/source'] }
   ciFollowUp.registerCandidate(watch)
   ciFollowUp.observe({ ...watch, checks: [{ name: 'ci/source', candidateSha: watch.candidateSha, status: 'success' }] })

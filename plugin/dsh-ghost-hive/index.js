@@ -3227,7 +3227,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       schema: { type: 'object', additionalProperties: true, properties: { found: { type: 'boolean', required: true }, execution: { type: 'object', additionalProperties: true } } },
       render: (_args, value) => {
         if (value.ciOnly) {
-          const summary = value.ci ? renderCiProgress(value.ci).join('\n') : '暂无本单候选的 CI 记录'
+          const summary = value.ci ? renderCiProgress(value.ci).join('\n') : '暂无本单候选的 CI 记录，无法确认执行 PR 是否已创建。回报时将链接标为待核实，确需确认时再向仓库负责人查询。交付核档不用于查询子单 PR。'
           return [{ type: 'text', text: `${value.ref.key} · ${summary}` }]
         }
         return [{ type: 'text', text: renderIntake(value) + renderRework(value.rework) + (value.ownerArrangementSummary && !value.ownerArrangementSummary.error ? '\n' + renderOwnerArrangementResult({ report: value.ownerArrangementSummary }) : '') }]
