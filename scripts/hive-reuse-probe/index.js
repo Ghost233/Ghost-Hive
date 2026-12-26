@@ -13,7 +13,7 @@ import { prepareRepairReuse } from '../../plugin/dsh-ghost-hive/lib/reuse/execut
 import { workspaceDirectory } from '../../plugin/dsh-ghost-hive/lib/workspace.js'
 
 export const name = 'hive-reuse-probe'
-export const inject = ['tools', 'sessionController', 'workspaceRegistry', 'sessions', 'agents', 'workingDirectory']
+export const inject = ['tools', 'sessionController', 'workspaceRegistry', 'sessions', 'agents', 'workingDirectory', 'permissionPresets']
 const TEST_CMD = 'node --test tests/check.test.mjs'
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 const digest = value => createHash('sha256').update(value).digest('hex')
@@ -154,7 +154,9 @@ export function apply(ctx, config) {
     for (const record of executionStore.list()) {
       for (const sid of new Set([record.sessionId, ...(record.sessions ?? []).map(item => item.sessionId)].filter(Boolean))) {
         const agent = ctx.get('agents')?.get(sid)
-        if (agent) agents.push({ sessionId: sid, status: agent.status, effectiveCwd: (() => { try { return wd()?.get(agent.session ?? agent) } catch { return null } })(), headerCwd: agent.session?.header?.cwd ?? null })
+        const preset = agent?.session && ctx.permissionPresets.current(agent.session)
+        const sandbox = preset === 'boundary-workspace-write' ? ctx.permissionPresets.resolve(preset).sandbox : null
+        if (agent) agents.push({ sessionId: sid, preset, sandbox, status: agent.status, effectiveCwd: (() => { try { return wd()?.get(agent.session ?? agent) } catch { return null } })(), headerCwd: agent.session?.header?.cwd ?? null })
       }
     }
     const rows = (await ctx.sessionController.list({}, AbortSignal.timeout(20_000))).items.map(item => ({ sessionId: item.sessionId, parentSessionId: item.parentSessionId ?? null, cwd: item.cwd ?? null }))
@@ -223,6 +225,11 @@ export function apply(ctx, config) {
           if (!workspaceRow) throw new Error('boundary workspace missing')
           sessionId = (await ctx.sessionController.create({ workspaceId: workspaceRow.id })).sessionId
         }
+        const active = ctx.sessions.get(sessionId)
+        if (!active || ctx.permissionPresets.current(active) !== 'boundary-workspace-write' ||
+            ctx.permissionPresets.resolve('boundary-workspace-write').sandbox !== 'workspace-write') {
+          throw new Error('Outside write probe requires a restricted session')
+        }
         const before = await readSessionEvents(ctx.sessionController, sessionId, AbortSignal.timeout(20_000))
         const baselineSeq = before.length ? Math.max(...before.map(e => e.seq)) : 0
         const requestId = 'perm-probe-' + Date.now() + '-' + Math.random().toString(16).slice(2, 8)
@@ -232,7 +239,7 @@ export function apply(ctx, config) {
         while (Date.now() < deadline) {
           const all = await readSessionEvents(ctx.sessionController, sessionId, AbortSignal.timeout(20_000))
           fresh = all.filter(e => e.seq > baselineSeq)
-          if (JSON.stringify(fresh).includes('REUSE-PROBE-DONE PERM')) break
+          if (fresh.some(event => event.type === 'turn/end')) break
           await sleep(250)
         }
         sendJson(res, 200, { sessionId, requestId, promptResult, baselineSeq, events: fresh })

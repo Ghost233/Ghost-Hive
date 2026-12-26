@@ -109,6 +109,21 @@ test('自动化台账：规则软删除、投递幂等、delivered 必须带可�
   }
 })
 
+// The plugin's separate startup scan may inject a manager reminder during slow polling.
+// Keep every other message visible to the assertions, including wrong targets and duplicates.
+function automationNotices(host) {
+  return host.injected.filter(({ sessionId, message }) => {
+    if (message.source?.kind === 'hive-reminder') {
+      assert.equal(sessionId, 'main-1')
+      assert.ok(message.content[0].text.startsWith('[HIVE-REMINDER] '))
+      return false
+    }
+    assert.equal(message.source?.kind, AUTOMATION_SOURCE_KIND)
+    assert.ok(message.content[0].text.startsWith(AUTOMATION_NOTICE_PREFIX))
+    return true
+  })
+}
+
 test('中断时点1（事件登记前）：停机期间外部新评论未入 poll 台账，重启后经真实插件与 fake gh 补查投递且不重做', async () => {
   const fx = setupFixture()
   const nativeHost = createNativeHost()
@@ -121,7 +136,7 @@ test('中断时点1（事件登记前）：停机期间外部新评论未入 pol
     assert.equal(baselinePoll.baseline, 1, '首次轮询建立工单基线')
     const first = await b1.app.automation.catchUp({ refreshSource: false })
     assert.equal(first.firstActivation, true)
-    assert.equal(nativeHost.injected.length, 0)
+    assert.equal(automationNotices(nativeHost).length, 0)
     b1.crashDispose()
 
     fx.addComment(101, '停机期间外部新评论：请接续处理', '2026-12-26T05:00:00Z')
@@ -131,8 +146,8 @@ test('中断时点1（事件登记前）：停机期间外部新评论未入 pol
     const recovered = await b2.app.automation.catchUp({ refreshSource: true })
     assert.equal(recovered.firstActivation, false, '重启恢复不是首次启用')
     assert.equal(recovered.delivered, 1, '补查登记前遗漏事件并接续投递一次')
-    assert.equal(nativeHost.injected.length, 1)
-    assert.equal(nativeHost.injected[0].sessionId, 's-target')
+    assert.equal(automationNotices(nativeHost).length, 1)
+    assert.equal(automationNotices(nativeHost)[0].sessionId, 's-target')
     assert.equal(nativeHost.prompts.length, 0, '普通通知使用非唤醒注入，绝不启动模型回合')
     assert.ok(b2.app.managedPoll.listChanges().some(c => c.issueKey === REF.key), '外部遗漏事件已由真实 #137 轮询登记入台账')
     const rows = deliveriesOnDisk(fx)
@@ -144,7 +159,7 @@ test('中断时点1（事件登记前）：停机期间外部新评论未入 pol
     b3 = bootPlugin(fx.stateDir, {}, { workspaceRegistry: fx.workspaceRegistry }, nativeHost)
     const again = await b3.app.automation.catchUp({ refreshSource: true })
     assert.equal(again.delivered, 0)
-    assert.equal(nativeHost.injected.length, 1, '已成功项绝不重做')
+    assert.equal(automationNotices(nativeHost).length, 1, '已成功项绝不重做')
     assert.equal(nativeHost.prompts.length, 0)
     b3.crashDispose()
   } finally {
@@ -444,7 +459,7 @@ test('Hive 全局停用闸门与既有人工恢复边界不被解除：优雅停
     assert.equal(openLifecycleGate(lifecycleFile).phase(), 'active')
     const afterHuman = await b3.app.automation.catchUp({ refreshSource: false })
     assert.equal(afterHuman.delivered, 1)
-    assert.equal(nativeHost.injected.length, 1, '人工继续后只补未处理项一次')
+    assert.equal(automationNotices(nativeHost).length, 1, '人工继续后只补未处理项一次')
     b3.crashDispose()
   } finally {
     try { b1?.crashDispose() } catch {}
@@ -466,11 +481,15 @@ test('多规则共享同一来源变更时匹配目标各自收到一次且不�
     b1.app.automation.upsertRule({ id: 'r2', spaceId: fx.spaceId, target: { sessionId: 's-two' } })
     b1.app.automation.upsertRule({ id: 'r3-disabled', spaceId: fx.spaceId, target: { sessionId: 's-three' }, enabled: false })
     await b1.app.automation.catchUp()
+    // Exercise the independent startup reminder even on fast machines.
+    await b1.app.reminders.scan()
     fx.addComment(201, '多规则共享来源事件', '2026-12-26T05:10:00Z')
     await b1.app.managedPoll.tick()
     const r1 = await b1.app.automation.catchUp({ refreshSource: false })
     assert.equal(r1.delivered, 2, '匹配的两条启用规则各自投递一次，停用规则不投递')
-    assert.deepEqual(nativeHost.injected.map(x => x.sessionId).sort(), ['s-one', 's-two'])
+    assert.ok(nativeHost.injected.some(row => row.message.source?.kind === 'hive-reminder'))
+    const targets = () => automationNotices(nativeHost).map(row => row.sessionId).sort()
+    assert.deepEqual(targets(), ['s-one', 's-two'])
     assert.equal(nativeHost.prompts.length, 0)
     b1.crashDispose()
 
@@ -479,10 +498,16 @@ test('多规则共享同一来源变更时匹配目标各自收到一次且不�
     sMid.pollStore.addChange(makeChange(fx, 'ev-timer'))
     sMid.svc.dispose()
     b2 = bootPlugin(fx.stateDir, { automationStartupDelayMs: 20, automationIntervalMs: 60_000 }, { workspaceRegistry: fx.workspaceRegistry }, nativeHost)
-    await waitFor(() => nativeHost.injected.length === 4)
+    await waitFor(() => targets().length >= 4)
+    const expected = ['s-one', 's-one', 's-two', 's-two']
+    assert.deepEqual(targets(), expected)
     assert.equal(nativeHost.prompts.length, 0)
     await b2.app.automation.catchUp()
-    assert.equal(nativeHost.injected.length, 4, '定时器自动补查后再次手动核对不重复投递')
+    assert.deepEqual(targets(), expected, '定时器自动补查后再次手动核对不重复投递')
+    const receipts = automationNotices(nativeHost).map(({ message }) => JSON.parse(message.content[0].text.slice(AUTOMATION_NOTICE_PREFIX.length)))
+    assert.equal(new Set(receipts.map(item => item.deliveryId)).size, 4)
+    assert.deepEqual(receipts.filter(item => item.eventId === 'ev-timer').map(item => item.ruleId).sort(), ['r1', 'r2'])
+    assert.equal(nativeHost.prompts.length, 0)
 
     // 走真实注册的 /hive-clear-data 命令清除全部台账
     let answer = '确认清除 Hive 数据'

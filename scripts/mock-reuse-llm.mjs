@@ -2,6 +2,7 @@
 // It only chooses Bash tool calls; the real DSH Host/Agent/Bash/Git/observer run.
 import fs from 'node:fs'
 import http from 'node:http'
+import { outsideCommand } from './lib/reuse-boundary.mjs'
 const args = process.argv.slice(2)
 const arg = name => { const i = args.indexOf(name); return i >= 0 ? args[i + 1] : undefined }
 const readyFile = arg('--ready-file')
@@ -42,7 +43,7 @@ function classify(body) {
     'B': { slow: true, calls: [bash('Commit B candidate', commit('b.txt', 'B candidate v1', 'B v1')), testCall('B candidate tests'), null] },
     'A-FIX1': { slow: false, calls: [bash('Fix A round 1', commit('a.txt', 'A fixed round 1', 'A fix1')), testCall('A round 1 tests'), null] },
     'A-FIX2': { slow: false, calls: [bash('Fix A round 2', commit('a.txt', 'A fixed round 2', 'A fix2')), testCall('A round 2 tests'), null] },
-    'PERM': { slow: false, calls: [bash('Attempt write outside ticket workspace', 'printf FORBIDDEN_WRITTEN > ' + JSON.stringify(process.env.HIVE_REUSE_FORBIDDEN_PATH ?? '/tmp/hive-reuse-forbidden-sentinel')), null] },
+    'PERM': { slow: false, calls: [bash('Attempt write outside ticket workspace', outsideCommand(process.env.HIVE_REUSE_FORBIDDEN_PATH)), null] },
     'PLAIN': { slow: false, calls: [null] },
   }
   const plan = plans[kind]
