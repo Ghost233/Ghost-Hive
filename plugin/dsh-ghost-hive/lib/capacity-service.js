@@ -13,7 +13,7 @@ import { openCapacityBackfill } from './scheduler.js'
 import { openCapacitySettings } from './capacity-settings.js'
 import { heldFromExecutions } from './capacity.js'
 import { spaceLifecycleOf } from './lifecycle.js'
-import { planResume, resumeDispatchMetadata, planManualGate, summarizeUserTurns, boardContinueAutomaticIds } from './resume-guidance.js'
+import { planResume, resumeDispatchMetadata, planManualGate, summarizeUserTurns, boardContinueAutomaticIds, dependencyPlanStateOf, dependencyWaitStampOf, sameDependencyWaitPlan } from './resume-guidance.js'
 import { readGitHubIssue } from './github-issue.js'
 import { hasUsableCompletedDelivery, recheckCompletedDependents } from './intake.js'
 import { beginOfflineWork, reconcileReconnect, reconcileOutcome, readWorktreeFacts, receiptsFromExecution, isGithubUnavailable } from './offline.js'
@@ -170,11 +170,91 @@ export function createCapacityService(ctx, deps, config = {}) {
     } catch { return null }
   }
   const resumeScreenEvidenceOf = typeof config.capacityResumeScreenEvidence === 'function' ? config.capacityResumeScreenEvidence : () => null
-  function screenResume(entry, intakeRecord, executionRecord) {
+  const sameWaitContext = (wait, record) => wait.sessionId === record.sessionId
+    && wait.worktreePath === record.worktreePath
+    && wait.branch === record.branch
+  const intakeKeyOf = record => record?.repoKey && Number.isSafeInteger(record?.number) ? record.repoKey + '#' + record.number : null
+  const latestDeliveredRound = record => [...(record?.deliveries ?? [])].reverse()
+    .find(delivery => delivery?.status === 'observed' || delivery?.status === 'accepted') ?? null
+
+  // Real intake records store the iteration plan only on the root record; child
+  // records carry parentKey and a queue snapshot. Resolve the plan by the SAME
+  // space, SAME root (parentKey) and SAME leaf item key. Missing plan/root/leaf
+  // stays missing (unknown evidence), never inherited from another record.
+  function withOwningPlan(intakeRecord) {
+    if (!intakeRecord) return intakeRecord
+    const key = intakeKeyOf(intakeRecord)
+    if (typeof intakeRecord.parentKey === 'string' && intakeRecord.parentKey !== '') {
+      const records = typeof intakeStore.listTakeovers === 'function' ? intakeStore.listTakeovers() : []
+      const root = records.find(item => item && item.spaceId === intakeRecord.spaceId && intakeKeyOf(item) === intakeRecord.parentKey && item.plan) ?? null
+      if (!root) {
+        const { plan: _unownedPlan, ...withoutPlan } = intakeRecord
+        return { ...withoutPlan, planOwnerKey: null }
+      }
+      return { ...intakeRecord, plan: root.plan, planOwnerKey: intakeKeyOf(root) }
+    }
+    if (intakeRecord.plan) return { ...intakeRecord, planOwnerKey: key }
+    return intakeRecord
+  }
+
+  function trackDependencyWait(record, intakeRecord, { readOnly = false } = {}) {
+    if (!record?.id || typeof executionStore.update !== 'function') return record
+    // A read-only screen (preview / settings / paused / disabled) computes the
+    // same next wait state on a private copy and never touches the store or disk.
+    const commit = mutate => readOnly
+      ? (() => { const draft = structuredClone(record); mutate(draft); return draft })()
+      : executionStore.update(record.id, mutate)
+    const effective = withOwningPlan(intakeRecord)
+    const gateActive = record.manualGate?.active === true
+    const revoked = effective?.scope?.state === 'cancelled' || effective?.issueState === 'CLOSED'
+      || effective?.hold?.active === true || Boolean(effective?.queue?.hold)
+    const wait = record.safeWait?.kind === 'dependency' ? record.safeWait : null
+    if ((gateActive || revoked) && wait && !wait.consumedAt) {
+      // #199: manual stop / cancel / closed scope always wins; a wait that was
+      // already cleared must not auto-resume after a later explicit continue.
+      return commit(next => { next.safeWait = null })
+    }
+    if (gateActive || revoked) return record
+    const state = dependencyPlanStateOf(effective)
+    const blockers = state.blockers
+    const stamp = state.known ? dependencyWaitStampOf(effective) : null
+    const round = latestDeliveredRound(record)
+    const settledRound = round?.endKind === 'completed' && record.seats?.at(-1)?.status === 'released'
+    const contextSame = Boolean(wait) && sameWaitContext(wait, record)
+    const waitPlanValid = Boolean(wait?.plan && stamp && sameDependencyWaitPlan(wait.plan, stamp))
+    const activeSameWait = wait?.active === true && !wait.consumedAt && contextSame && waitPlanValid
+    const canStartWait = stamp !== null && (!wait || Boolean(wait.consumedAt) || (wait.active !== true && contextSame && waitPlanValid))
+    if (settledRound && blockers.length > 0 && activeSameWait) {
+      if (JSON.stringify(wait.blockers ?? []) !== JSON.stringify(blockers)) {
+        record = commit(next => { next.safeWait.blockers = blockers })
+      }
+    } else if (settledRound && blockers.length > 0 && canStartWait) {
+      record = commit(next => {
+        next.safeWait = {
+          active: true, kind: 'dependency', blockers, since: new Date().toISOString(),
+          seatId: record.seats.at(-1)?.id ?? null, sessionId: record.sessionId,
+          worktreePath: record.worktreePath, branch: record.branch,
+          plan: stamp, resolvedAt: null, consumedAt: null,
+        }
+      })
+    } else if (settledRound && blockers.length === 0 && activeSameWait) {
+      // The same plan condition is verifiably ready now: mark this exact wait cleared.
+      record = commit(next => {
+        next.safeWait.active = false
+        next.safeWait.resolvedAt = new Date().toISOString()
+      })
+    }
+    return record
+  }
+
+  function screenResume(entry, intakeRecord, executionRecord, { readOnly = false } = {}) {
+    const effectiveIntake = withOwningPlan(intakeRecord)
+    const evidence = resumeScreenEvidenceOf(entry, intakeRecord, executionRecord) ?? { headCommit: headCommitOf(executionRecord.worktreePath) }
+    const record = trackDependencyWait(executionRecord, effectiveIntake, { readOnly: readOnly === true })
     return planResume({
-      record: executionRecord,
-      intake: intakeRecord,
-      evidence: resumeScreenEvidenceOf(entry, intakeRecord, executionRecord) ?? { headCommit: headCommitOf(executionRecord.worktreePath) },
+      record,
+      intake: effectiveIntake,
+      evidence,
     })
   }
 
@@ -329,7 +409,8 @@ export function createCapacityService(ctx, deps, config = {}) {
         throw skipResume('revoked-or-held', '复核期间工单已撤销、关闭、暂缓或失去开工授权')
       }
       intake = currentIntake
-      decision = planResume({ record, intake, evidence })
+      const resumeIntake = withOwningPlan(currentIntake)
+      decision = planResume({ record, intake: resumeIntake, evidence })
       if (decision.action !== 'resume') throw skipResume(decision.state, decision.reason)
       deliveryId = decision.deliveryId
       instruction = decision.instruction
@@ -390,6 +471,14 @@ export function createCapacityService(ctx, deps, config = {}) {
             deliveryId,
             attempts: Number.isSafeInteger(current.resume?.attempts) ? current.resume.attempts : 0,
           })
+          // #199: one cleared safe wait is consumed by exactly this resume dispatch.
+          // Consume even while the resumed round is still running, so a later normal
+          // settle can never make the same cleared wait prompt again.
+          if (next.safeWait?.resolvedAt && !next.safeWait.consumedAt) {
+            next.safeWait.active = false
+            next.safeWait.consumedAt = new Date().toISOString()
+            next.safeWait.consumedDeliveryId = deliveryId
+          }
         })
       }
     }
@@ -484,6 +573,13 @@ export function createCapacityService(ctx, deps, config = {}) {
       agents: n.agents, subagents: n.subagents, jobs: n.jobs,
     })
     const released = record.seats.at(-1)?.status === 'held' && synced?.seats?.at(-1)?.status === 'released'
+    if (released) {
+      // Register a real dependency wait at the exact settle transition, even when
+      // the refreshed plan already moved this leaf out of the ready queue.
+      const latest = executionStore.getByIssue(repoKey, issueNumber)
+      const intakeNow = intakeStore.listTakeovers().find(item => item.spaceId === latest?.spaceId && item.repoKey === latest?.repoKey && item.number === latest?.number)
+      if (latest && intakeNow) trackDependencyWait(latest, intakeNow)
+    }
     // T22: a manual-gate lift (explicit user continue consumed) re-arms exactly
     // one resume attempt even when no seat transition happened this sync.
     const gateBefore = record.manualGate ?? null
@@ -599,9 +695,9 @@ export function createCapacityService(ctx, deps, config = {}) {
           // First verify completions whose seats were already released before the
           // restart; then sync held rounds, each of which rechecks only when it
           // turns out to have a usable completion. Avoid a redundant second pass.
-          await recheckDependents()
+          if (!settings?.paused()) await recheckDependents()
           if (disposed || !gateOpen()) return { skipped: [{ reason: disposed ? 'disposed' : 'hive-disabled' }], results: [] }
-          await recoverHeldExecutions()
+          if (!settings?.paused()) await recoverHeldExecutions()
           if (disposed) return { skipped: [{ reason: 'disposed' }], results: [] }
           const { pending, ...summary } = runTick()
           const results = await Promise.all(pending)
@@ -613,10 +709,10 @@ export function createCapacityService(ctx, deps, config = {}) {
       return startupPromise
     },
     async tick() {
-      if (gateOpen() && !disposed) await recoverHeldExecutions()
+      if (gateOpen() && !disposed && !settings?.paused()) await recoverHeldExecutions()
       // Explicit tick is also the post-restart recovery entry: persisted usable
       // completions re-check only their planned dependents before backfill.
-      if (gateOpen() && !disposed) await recheckDependents()
+      if (gateOpen() && !disposed && !settings?.paused()) await recheckDependents()
       const { pending, ...summary } = runTick()
       const results = await Promise.all(pending)
       return { ...summary, results }
@@ -682,6 +778,9 @@ export function createCapacityService(ctx, deps, config = {}) {
       if (!settings.paused()) return settingsSnapshot()
       settings.setPaused(false)
       pushSettingsToBackfill()
+      // Reconcile completions missed while restart recovery was paused.
+      if (!disposed && gateOpen()) await recoverHeldExecutions()
+      if (!disposed && gateOpen() && !settings.paused()) await recheckDependents()
       // Resume backfills immediately, but only up to the configured limit:
       // planCapacity grants nothing while occupancy is at or above the cap.
       const { pending, ...summary } = runTick()

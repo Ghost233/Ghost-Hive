@@ -93,25 +93,88 @@ function latestDeliveredRound(record) {
   return delivered.at(-1) ?? null
 }
 
-function ownPlanItem(intake) {
-  const key = intake?.repoKey + '#' + intake?.number
-  for (const item of intake?.plan?.items ?? []) {
-    if (item?.key === key) return item
-  }
-  return null
+function planItemKeyOf(intake) {
+  return intake?.repoKey && Number.isSafeInteger(intake?.number) ? intake.repoKey + '#' + intake.number : null
 }
 
-/** Unresolved dependency blockers of this intake's own plan item, if any. */
-export function dependencyBlockersOf(intake) {
-  const item = ownPlanItem(intake)
+function stablePlanText(value) {
+  if (Array.isArray(value)) return '[' + value.map(stablePlanText).join(',') + ']'
+  if (value && typeof value === 'object') {
+    return '{' + Object.keys(value).sort().map(key => JSON.stringify(key) + ':' + stablePlanText(value[key])).join(',') + '}'
+  }
+  return JSON.stringify(value ?? null)
+}
+
+function dependencyBlockersOfItem(item) {
   const blockers = []
+  const covered = new Set()
   for (const detail of item?.dependencyDetails ?? []) {
-    if (detail?.status === 'ready') continue
+    if (!detail?.key) continue
+    covered.add(detail.key)
+    if (detail.status === 'ready') continue
     const label = (detail?.repoKey ?? '归属不明') + (detail?.number ? '#' + detail.number : '')
     blockers.push('前置 ' + label + '（' + (detail?.status === 'unknown' ? '无法核对' : '等待产物') + '）')
     for (const blocker of detail?.blockers ?? []) blockers.push('前置 ' + label + ' 等待：' + blocker)
   }
+  // Dependency references without any verification detail are unknown evidence,
+  // never an implicit ready signal.
+  for (const key of item?.dependencies ?? []) {
+    if (!covered.has(key)) blockers.push('前置 ' + key + '（无法核对：缺少产物核验明细）')
+  }
+  for (const missing of item?.dependenciesMissing ?? []) {
+    blockers.push('前置 ' + String(missing) + '（依赖引用缺失，无法核对）')
+  }
   return blockers
+}
+
+/**
+ * Resolve dependency evidence from the effective intake record. A child record
+ * without its own plan can only be judged after the caller attaches the plan
+ * owned by the same space/root; a missing plan or leaf item is unknown evidence.
+ */
+export function dependencyPlanStateOf(intake) {
+  const key = planItemKeyOf(intake)
+  const hasParent = typeof intake?.parentKey === 'string' && intake.parentKey !== ''
+  if (!intake?.plan && !hasParent) return { known: true, blockers: [], item: null, planRootKey: null }
+  if (!intake?.plan) return { known: false, blockers: ['所属执行计划缺失，无法核对前置条件'], item: null, planRootKey: intake.parentKey }
+  // Legacy/standalone records with an explicitly empty plan carry no dependency
+  // evidence at all; this is not a missing leaf inside a real iteration plan.
+  if (Array.isArray(intake.plan.items) && intake.plan.items.length === 0) return { known: true, blockers: [], item: null, planRootKey: intake.planOwnerKey ?? key }
+  const item = intake.plan.items?.find(candidate => candidate?.key === key) ?? null
+  if (!item) return { known: false, blockers: ['执行计划缺少本工单条目，无法核对前置条件'], item: null, planRootKey: intake.planOwnerKey ?? key }
+  const planRootKey = intake.planOwnerKey ?? key
+  if (item.included === false || item.cancelled === true) {
+    return { known: false, blockers: ['执行计划条目已移出或取消，无法核对前置条件'], item, planRootKey }
+  }
+  return { known: true, blockers: dependencyBlockersOfItem(item), item, planRootKey }
+}
+
+/** Unresolved dependency blockers of this intake's own plan item, if any. */
+export function dependencyBlockersOf(intake) {
+  return dependencyPlanStateOf(intake).blockers
+}
+
+/** Stable identity of the plan condition a dependency wait was recorded against. */
+export function dependencyWaitStampOf(intake) {
+  const state = dependencyPlanStateOf(intake)
+  if (!state.known || !state.item) return null
+  const item = state.item
+  return {
+    spaceId: intake?.spaceId ?? null,
+    planRootKey: state.planRootKey,
+    planItemKey: planItemKeyOf(intake),
+    iterationKey: item.iterationKey ?? null,
+    requirementRevision: Number.isSafeInteger(item.requirementRevision) ? item.requirementRevision : 1,
+    requirementDigest: item.requirementDigest ?? null,
+    dependencies: [...(item.dependencies ?? [])].map(String).sort(),
+    dependenciesMissing: [...(item.dependenciesMissing ?? [])].map(String).sort(),
+    artifactRequirements: structuredClone(item.artifactRequirements ?? []),
+  }
+}
+
+export function sameDependencyWaitPlan(recorded, current) {
+  if (!recorded || !current) return false
+  return stablePlanText(recorded) === stablePlanText(current)
 }
 
 /**
@@ -360,19 +423,43 @@ export function classifyResume({ record, intake, evidence = {} } = {}) {
     return { state: 'completed', reason: '验收项已全部勾选', acceptance, fingerprint, evidenceSummary: { headCommit } }
   }
 
-  // 2) 待依赖：本工单计划项仍有未满足的前置产物。
-  const dependencyBlockers = dependencyBlockersOf(intake)
-  if (dependencyBlockers.length > 0) {
-    return { state: 'waiting-dependency', reason: dependencyBlockers.join('；'), acceptance, fingerprint, evidenceSummary: { headCommit } }
-  }
-
-  // 3) T22 人工门优先：持久化门 active 时保持停止，只有新的明确用户继续
-  //    才解除（且一次只解除一次）。门 active 时即使上一轮因限流/故障结束也不自动续做；
-  //    门未知（纯离线/从未同步）时回退到回合结束原因与模型限流分类检查。
+  // 2) T22 人工门优先：无论是否仍在等待外部依赖，用户停止/取消的现场都
+  //    保持停止，只有新的明确用户继续才解除。外部条件变化绝不覆盖人工停止。
   const gate = evidence.manualGate ?? record?.manualGate ?? null
   if (gate && gate.active === true) {
     const label = gate.reason === 'questioning' ? '用户连续只读提问' : '人工停止'
     return { state: 'stopped', reason: label + '，自动续做保持停止，等待明确继续', acceptance, fingerprint, evidenceSummary: { headCommit, manualGate: gate } }
+  }
+
+  // 3) 待依赖：本工单计划项仍有未满足的前置产物（真实外部条件，持久化在
+  //    已保存计划中）。等待期间不续做；只有名额已释放且登记过的同一现场等待
+  //    在条件真正解除后才重新排队。计划缺失、条目缺失、计划条件变更或未知
+  //    证据都不是解除。
+  const dependencyState = dependencyPlanStateOf(intake)
+  const dependencyBlockers = dependencyState.blockers
+  const dependencyWait = record?.safeWait?.kind === 'dependency' ? record.safeWait : null
+  if (dependencyBlockers.length > 0) {
+    return { state: 'waiting-dependency', reason: dependencyBlockers.join('；'), acceptance, fingerprint, evidenceSummary: { headCommit } }
+  }
+  let clearedWait = null
+  if (dependencyWait !== null) {
+    const intact = dependencyWait.sessionId === record?.sessionId
+      && dependencyWait.worktreePath === record?.worktreePath
+      && dependencyWait.branch === record?.branch
+      && record?.seats?.at(-1)?.status === 'released'
+    if (!intact) {
+      return { state: 'waiting-decision', reason: '前置依赖等待已无阻塞，但原会话/工作树/分支与等待时不一致，待人工核对现场', acceptance, fingerprint, evidenceSummary: { headCommit, safeWait: dependencyWait } }
+    }
+    const currentStamp = dependencyState.known ? dependencyWaitStampOf(intake) : null
+    if (!sameDependencyWaitPlan(dependencyWait.plan, currentStamp)) {
+      return { state: 'waiting-decision', reason: '等待条件对应的执行计划缺失、条目缺失、已变更或证据未知，无法确认解除，待人工核对', acceptance, fingerprint, evidenceSummary: { headCommit, safeWait: dependencyWait } }
+    }
+    if (dependencyWait.active === true) {
+      return { state: 'waiting-decision', reason: '前置依赖等待仍生效，等待条件解除后重新排队', acceptance, fingerprint, evidenceSummary: { headCommit, safeWait: dependencyWait } }
+    }
+    if (dependencyWait.resolvedAt && !dependencyWait.consumedAt) {
+      clearedWait = '前置依赖已就绪，原会话、工作树与分支核对一致'
+    }
   }
   // T54b：模型服务错误按原因细分——认证/配置错误与共享额度耗尽转待决
   // （提示人工处理/暂缓），短时故障与限流保持停止并按退避/Retry-After
@@ -420,7 +507,7 @@ export function classifyResume({ record, intake, evidence = {} } = {}) {
     return { state: 'waiting-decision', reason: '工作树提交谱系无法核实（回退/重写/证据未知），该轮保持待核实', acceptance, fingerprint, evidenceSummary: { headCommit, commitProgress } }
   }
   const progressed = commitProgress === 'advanced' || newChecks
-  if (!progressed) {
+  if (!progressed && clearedWait === null) {
     return { state: 'no-evidence', reason: '无新的可信成果证据（提交未前进、无验收勾选增长），不重复催促', acceptance, fingerprint, evidenceSummary: { headCommit, commitProgress } }
   }
 
@@ -428,7 +515,7 @@ export function classifyResume({ record, intake, evidence = {} } = {}) {
   if (items.length === 0) {
     return { state: 'waiting-decision', reason: '工单正文无验收清单，无法推导明确下一步，待用户/总管补充', acceptance, fingerprint, evidenceSummary: { headCommit } }
   }
-  return { state: 'resumable', reason: '存在新可信成果与 ' + remaining.length + ' 项剩余验收', acceptance, fingerprint, evidenceSummary: { headCommit } }
+  return { state: 'resumable', reason: clearedWait ? clearedWait + '，剩余 ' + remaining.length + ' 项验收' : '存在新可信成果与 ' + remaining.length + ' 项剩余验收', acceptance, fingerprint, evidenceSummary: { headCommit } }
 }
 
 /**

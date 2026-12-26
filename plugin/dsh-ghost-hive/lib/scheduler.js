@@ -128,6 +128,10 @@ export function openCapacityBackfill({
   // rounds and this process's in-flight dispatches. No side effects except
   // the durable unknown-delivery anti-resend mark (skipped when readOnly).
   function collectCandidates({ readOnly = false } = {}) {
+    // R3: paused ticks and previews are pure reads. Nothing in candidate
+    // collection (anti-resend marks, wait reconciliation) may persist while the
+    // scheduler is paused or when the caller asks for a read-only view.
+    const readOnlyMode = readOnly === true || pausedFlag === true
     const records = intakeStore.listTakeovers()
     const byKey = new Map(records.map(record => [record.repoKey + '#' + record.number, record]))
     const candidates = []
@@ -144,7 +148,7 @@ export function openCapacityBackfill({
       if (recordHasUnknownDelivery(execution)) {
         // The durable anti-resend mark belongs to the real tick only: a
         // settings-page preview must stay strictly read-only.
-        if (!readOnly) {
+        if (!readOnlyMode) {
           try { executionStore.update(execution.id, next => { next.autoResendBlocked = true }) } catch { /* read-only below still blocks this tick */ }
         }
         skipped.push({ key: entry.key, issueKey: entry.key, reason: 'blocked' })
@@ -184,7 +188,7 @@ export function openCapacityBackfill({
         // distinguishable. A screener throw never blocks the tick.
         let plan = null
         if (typeof resumeOf === 'function') {
-          try { plan = resumeOf(entry, record, execution) } catch { plan = null }
+          try { plan = resumeOf(entry, record, execution, { readOnly: readOnlyMode }) } catch { plan = null }
         }
         if (plan?.action === 'resume') {
           candidates.push({ ...entry, resources: resourcesOf(entry), resumePlan: plan })

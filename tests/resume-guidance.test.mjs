@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { parseAcceptanceItems, fingerprintOf, hasNewEvidence, commitProgressOf, classifyResume, planResume, buildResumePrompt, resumeDispatchMetadata } from '../plugin/dsh-ghost-hive/lib/resume-guidance.js'
+import { parseAcceptanceItems, fingerprintOf, hasNewEvidence, commitProgressOf, classifyResume, planResume, buildResumePrompt, resumeDispatchMetadata, dependencyPlanStateOf, dependencyWaitStampOf, sameDependencyWaitPlan } from '../plugin/dsh-ghost-hive/lib/resume-guidance.js'
 import { openExecutionStore } from '../plugin/dsh-ghost-hive/lib/execution-store.js'
 import { openCapacityBackfill } from '../plugin/dsh-ghost-hive/lib/scheduler.js'
 import { createCapacityService } from '../plugin/dsh-ghost-hive/lib/capacity-service.js'
@@ -493,6 +493,113 @@ test('a cancellation during an asynchronous evidence read invalidates the saved 
   assert.equal(h.prompted.length, 1)
   assert.equal(h.record().seats.at(-1).status, 'released')
 })
+
+test('planResume: only a cleared persisted dependency wait re-enters without new commits, and never overrides stop or pending input', (t) => {
+  const store = openExecutionStore(path.join(tempDir(t), 'executions.json'))
+  const planItem = dependencyDetails => ({
+    key: REPO + '#7', included: true, executableScope: 'ready', iterationKey: REPO + '#6', requirementRevision: 1,
+    dependencies: [REPO + '#9'], dependencyDetails, artifactRequirements: [],
+  })
+  const waitingIntake = makeIntake({
+    number: 7,
+    plan: { version: 1, items: [planItem([{ key: REPO + '#9', repoKey: REPO, number: 9, status: 'waiting', blockers: ['产物未发布'] }])] },
+  })
+  const intake = makeIntake({ number: 7, plan: { version: 1, items: [planItem([{ key: REPO + '#9', repoKey: REPO, number: 9, status: 'ready', blockers: [] }])] } })
+  const record = makeRecord(store, waitingIntake)
+  const withSession = store.update(record.id, next => {
+    next.originalSessionId = 'sess-1'
+    next.sessionId = 'sess-1'
+    next.sessions = [{ sessionId: 'sess-1', openedAt: '2026-12-21T00:30:00.000Z', reason: 'initial', replaces: null, verifiedAt: null, workspaceId: 'ws-1' }]
+  })
+  const wait = { active: true, kind: 'dependency', blockers: ['前置 ' + REPO + '#9（等待产物）'], plan: dependencyWaitStampOf(waitingIntake), seatId: 'seat-1', sessionId: 'sess-1', worktreePath: withSession.worktreePath, branch: withSession.branch, since: '2026-12-21T02:00:00.000Z', resolvedAt: null, consumedAt: null }
+  // Real unresolved dependency blocks resume both before and after the wait is recorded.
+  assert.equal(planResume({ record: store.getByIssue(REPO, 7), intake: waitingIntake, evidence: { headCommit: BASE } }).state, 'waiting-dependency')
+  store.update(record.id, next => { next.safeWait = { ...wait } })
+  assert.equal(planResume({ record: store.getByIssue(REPO, 7), intake: waitingIntake, evidence: { headCommit: BASE } }).state, 'waiting-dependency')
+  // The plan is refreshed and the artifact is ready; active-but-not-cleared still waits.
+  assert.equal(planResume({ record: store.getByIssue(REPO, 7), intake, evidence: { headCommit: BASE } }).state, 'waiting-decision')
+  // A cleared wait is trusted only for the same released original context and no approval/question pending.
+  const resolved = { ...wait, active: false, blockers: [], resolvedAt: '2026-12-21T02:05:00.000Z' }
+  store.update(record.id, next => { next.safeWait = { ...resolved } })
+  assert.equal(planResume({ record: store.getByIssue(REPO, 7), intake, evidence: { headCommit: BASE, pendingInput: ['approval'] } }).state, 'waiting-decision')
+  const resumed = planResume({ record: store.getByIssue(REPO, 7), intake, evidence: { headCommit: BASE, pendingInput: [] } })
+  assert.equal(resumed.action, 'resume', JSON.stringify(resumed))
+  assert.match(resumed.reason, /前置依赖已就绪/)
+  assert.equal(resumed.deliveryId, 'hive-resume-7-1')
+  // Manual stop always wins over a cleared external wait.
+  store.update(record.id, next => { next.manualGate = { active: true, reason: 'stopped', untilSeq: 1, updatedAt: '2026-12-21T02:06:00.000Z' } })
+  assert.equal(planResume({ record: store.getByIssue(REPO, 7), intake, evidence: { headCommit: BASE } }).state, 'stopped')
+  store.update(record.id, next => { next.manualGate = null })
+  // A changed branch/worktree/session means the original scene is not intact: human verification.
+  for (const change of [next => { next.branch = 'issue/other' }, next => { next.worktreePath = '/tmp/other-worktree' }, next => { next.safeWait.sessionId = 'other-session' }]) {
+    store.update(record.id, next => { next.safeWait = { ...resolved }; change(next) })
+    assert.equal(planResume({ record: store.getByIssue(REPO, 7), intake, evidence: { headCommit: BASE } }).action, 'skip')
+  }
+  // A consumed clearance never prompts again; an ordinary unchanged round stays no-evidence.
+  store.update(record.id, next => {
+    next.branch = withSession.branch
+    next.worktreePath = withSession.worktreePath
+    next.safeWait = { ...resolved, consumedAt: '2026-12-21T02:07:00.000Z' }
+  })
+  assert.equal(planResume({ record: store.getByIssue(REPO, 7), intake, evidence: { headCommit: BASE } }).state, 'no-evidence')
+})
+test('planResume: child wait resolves through the same-space root plan only; missing/changed/unknown plan evidence never clears it', (t) => {
+  const ROOT = REPO + '#6'
+  const rootItem = (overrides = {}) => ({
+    key: REPO + '#7', included: true, executableScope: 'ready', iterationKey: ROOT, requirementRevision: 1,
+    dependencies: [REPO + '#9'], dependencyDetails: [{ key: REPO + '#9', repoKey: REPO, number: 9, status: 'ready', blockers: [] }],
+    artifactRequirements: [], ...overrides,
+  })
+  const readyPlan = { version: 1, items: [rootItem()] }
+  const child = makeIntake({ number: 7, parentKey: ROOT })
+  // A real child registration has no own plan: that alone is unknown evidence, not "no blockers".
+  const bare = dependencyPlanStateOf(child)
+  assert.equal(bare.known, false)
+  assert.match(bare.blockers[0], /计划缺失/)
+  // Attaching the same-space root plan is the only way to judge the leaf item.
+  const effective = { ...child, plan: readyPlan, planOwnerKey: ROOT }
+  assert.equal(dependencyPlanStateOf(effective).known, true)
+  assert.deepEqual(dependencyPlanStateOf(effective).blockers, [])
+  const stamp = dependencyWaitStampOf(effective)
+  assert.equal(stamp.planRootKey, ROOT)
+  assert.equal(stamp.planItemKey, REPO + '#7')
+  // Missing leaf, removed leaf and changed condition are distinct non-clear outcomes.
+  assert.equal(dependencyPlanStateOf({ ...effective, plan: { version: 1, items: [{ ...rootItem(), key: ROOT }] } }).known, false)
+  assert.match(dependencyPlanStateOf({ ...effective, plan: { version: 1, items: [rootItem({ included: false })] } }).blockers[0], /移出或取消/)
+  assert.equal(sameDependencyWaitPlan(stamp, dependencyWaitStampOf({ ...effective, plan: { version: 1, items: [rootItem({ requirementRevision: 2 })] } })), false)
+  assert.equal(sameDependencyWaitPlan(stamp, dependencyWaitStampOf({ ...effective, plan: { version: 1, items: [rootItem({ dependencies: [REPO + '#10'] })] } })), false)
+  // Unknown/missing verification detail is a blocker, never implicit ready.
+  assert.ok(dependencyPlanStateOf({ ...effective, plan: { version: 1, items: [rootItem({ dependencyDetails: [] })] } }).blockers.length > 0)
+  assert.ok(dependencyPlanStateOf({ ...effective, plan: { version: 1, items: [rootItem({ dependencyDetails: [{ key: REPO + '#9', repoKey: REPO, number: 9, status: 'unknown', blockers: ['只读失败'] }] })] } }).blockers.length > 0)
+
+  const store = openExecutionStore(path.join(tempDir(t), 'executions.json'))
+  const record = makeRecord(store, child)
+  const withSession = store.update(record.id, next => {
+    next.originalSessionId = 'sess-1'; next.sessionId = 'sess-1'
+    next.sessions = [{ sessionId: 'sess-1', openedAt: '2026-12-21T00:30:00.000Z', reason: 'initial', replaces: null, verifiedAt: null, workspaceId: 'ws-1' }]
+  })
+  const resolved = {
+    active: false, kind: 'dependency', blockers: [], plan: stamp, resolvedAt: '2026-12-21T02:05:00.000Z', consumedAt: null,
+    seatId: 'seat-1', sessionId: 'sess-1', worktreePath: withSession.worktreePath, branch: withSession.branch, since: '2026-12-21T02:00:00.000Z',
+  }
+  store.update(record.id, next => { next.safeWait = { ...resolved } })
+  const decision = intake => planResume({ record: store.getByIssue(REPO, 7), intake, evidence: { headCommit: BASE, pendingInput: [] } })
+  // Only the effective same-root same-leaf plan with matching condition resumes.
+  assert.equal(decision(effective).action, 'resume')
+  assert.equal(decision(child).state, 'waiting-dependency')
+  assert.equal(decision({ ...child, parentKey: REPO + '#66', plan: readyPlan, planOwnerKey: REPO + '#66' }).state, 'waiting-decision')
+  assert.equal(decision({ ...effective, plan: { version: 1, items: [rootItem({ key: REPO + '#6' })] } }).state, 'waiting-dependency')
+  assert.equal(decision({ ...effective, plan: { version: 1, items: [rootItem({ included: false })] } }).state, 'waiting-dependency')
+  assert.equal(decision({ ...effective, plan: { version: 1, items: [rootItem({ dependencies: [REPO + '#10'] })] } }).state, 'waiting-dependency')
+  assert.equal(decision({ ...effective, plan: { version: 1, items: [rootItem({ requirementRevision: 2 })] } }).state, 'waiting-decision')
+  // Legacy empty-plan records stay dependency-free for old callers, but can never
+  // supply the plan stamp needed to clear a previously recorded dependency wait.
+  const legacyEmpty = { ...effective, plan: { version: 1, items: [] } }
+  assert.equal(dependencyPlanStateOf(legacyEmpty).known, true)
+  assert.equal(dependencyWaitStampOf(legacyEmpty), null)
+  assert.equal(decision(legacyEmpty).state, 'waiting-decision')
+})
+
 // --- lead tightening round 2: ancestry evidence + lock-held session constraint ---
 
 function makeGitFixture(t) {
