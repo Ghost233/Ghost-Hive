@@ -19,6 +19,7 @@ import { assessDeliveryReuse, extractNewScope } from './reuse/delivery-reuse.js'
 import { deliveryIsUsable, dependencyClosure, dependencyKeysOf, hasFreshDelivery, mergeReplanBlocks, refreshedPatch, replanBlockReason, requirementDigestOf, revisionOf, staleDeliveryIds, substantiveTargets } from './replan.js'
 import { assertStandaloneRecoveryCaller } from './standalone/authority.js'
 import { assertStandaloneScene } from './standalone/scene.js'
+import { evaluateDiscoverTakeoverPolicy, decisionStillAllows } from './authorization/discover-takeover-policy.js'
 
 const execFileAsync = promisify(execFile)
 const recheckQueues = new WeakMap()
@@ -1781,6 +1782,57 @@ function intakeView(record, { intakeStore, executionStore }) {
   }
 }
 
+// #184/#105/#106 shared takeover action-policy helpers for manual takeover,
+// cross-batch expansion and background resumption. Policy never grants START.
+async function evaluateTakeoverAction(policyStore, authorizeModel, { repoKey, issueKey = null, spaceId = null, defaultRepoAuthorization = null, evidence = null } = {}) {
+  if (!policyStore) return null
+  return evaluateDiscoverTakeoverPolicy({
+    store: policyStore, action: 'takeover', repoKey, issueKey, spaceId,
+    authorizeModel, defaultRepoAuthorization, evidence,
+  })
+}
+
+function takeoverDecisionStillAllows(policyStore, decision, { repoKey, issueKey = null, spaceId = null, defaultRepoAuthorization = null } = {}) {
+  if (!policyStore) return true
+  return decisionStillAllows(decision, { store: policyStore, action: 'takeover', repoKey, issueKey, spaceId, defaultRepoAuthorization })
+}
+
+async function filterTakeoverPlanEntries({
+  policyStore, authorizeModel, spaceId, rootRepoKey, rootKey, defaultRootReason, defaultChildReason,
+  rootDecision, evidenceTrigger, plan, included,
+}) {
+  if (!policyStore) return { plan, included }
+  const rootStillAllowed = () => takeoverDecisionStillAllows(policyStore, rootDecision, {
+    repoKey: rootRepoKey, issueKey: rootKey, spaceId, defaultRepoAuthorization: defaultRootReason,
+  })
+  if (!rootStillAllowed()) return null
+  const excluded = new Set()
+  const allowedEntries = []
+  for (const entry of included) {
+    if (entry.item.role === 'root' || entry.ref.key === rootKey) { allowedEntries.push(entry); continue }
+    const decision = await evaluateTakeoverAction(policyStore, authorizeModel, {
+      repoKey: entry.ref.repoKey, issueKey: entry.ref.key, spaceId,
+      defaultRepoAuthorization: defaultChildReason,
+      evidence: { trigger: evidenceTrigger, spaceId, rootKey, repoKey: entry.ref.repoKey, issueKey: entry.ref.key },
+    })
+    if (decision.effect !== 'allow' || !takeoverDecisionStillAllows(policyStore, decision, {
+      repoKey: entry.ref.repoKey, issueKey: entry.ref.key, spaceId, defaultRepoAuthorization: defaultChildReason,
+    })) {
+      excluded.add(entry.ref.key)
+      continue
+    }
+    allowedEntries.push(entry)
+  }
+  // Re-check root immediately before returning for the write: async model verdicts must not survive tightening.
+  if (!rootStillAllowed()) return null
+  if (excluded.size === 0) return { plan, included: allowedEntries }
+  return {
+    plan: { ...plan, items: plan.items.map(item => excluded.has(item.key) ? { ...item, included: false } : item) },
+    included: allowedEntries,
+    excludedKeys: [...excluded],
+  }
+}
+
 export async function executeTakeover({
   listSpaces,
   workspaceRegistry,
@@ -1799,6 +1851,8 @@ export async function executeTakeover({
   expansionPageSize = DEFAULT_EXPANSION_PAGE,
   expansionRetries = 0,
   now = new Date(),
+  policyStore = null,
+  authorizeModel = null,
 }) {
   const ref = parseIssueReference(reference)
   const turnEvidence = await readCurrentTurnUserEvidence(agent)
@@ -1823,6 +1877,43 @@ export async function executeTakeover({
   const claimMainSession = mainSessionClaim(space, rootRepo)
   if (claimMainSession) assertSpaceMainSession(intakeStore, space, sessionId)
   const model = agent.model?.current?.() ?? null
+  // #184/#105/#106: the independent takeover action policy is checked BEFORE any
+  // remote issue read. Explicit forbid/tightening refuses with zero writes; only
+  // the untouched factory default global manual honors the verified native user
+  // instruction that executeTakeover already proved for this exact reference.
+  const rootDefaultReason = 'explicit-native-user-instruction'
+  const rootTakeoverDecision = await evaluateTakeoverAction(policyStore, authorizeModel, {
+    repoKey: ref.repoKey, issueKey: ref.key, spaceId: space.id, defaultRepoAuthorization: rootDefaultReason,
+    evidence: { trigger: 'execute-takeover', spaceId: space.id, repoKey: ref.repoKey, issueKey: ref.key },
+  })
+  if (policyStore && rootTakeoverDecision.effect !== 'allow') {
+    const forbidden = rootTakeoverDecision.effect === 'deny'
+    throw new IssueIntakeError(
+      forbidden ? 'TAKEOVER_POLICY_DENIED' : 'TAKEOVER_POLICY_NOT_AUTHORIZED',
+      forbidden
+        ? `当前 takeover 动作策略明确禁止接管 ${ref.key}（${rootTakeoverDecision.reason}${rootTakeoverDecision.forbiddenSourceRule ? '，来源 ' + rootTakeoverDecision.forbiddenSourceRule : ''}）；本次未读取远端、未写入任何记录。`
+        : `当前 takeover 动作策略未授权接管 ${ref.key}（${rootTakeoverDecision.reason}，模式 ${rootTakeoverDecision.mode ?? 'unknown'}）；本次未读取远端、未写入任何记录。`,
+    )
+  }
+  const assertRootTakeoverStillAllowed = () => {
+    if (!policyStore) return
+    if (!takeoverDecisionStillAllows(policyStore, rootTakeoverDecision, {
+      repoKey: ref.repoKey, issueKey: ref.key, spaceId: space.id, defaultRepoAuthorization: rootDefaultReason,
+    })) {
+      throw new IssueIntakeError('TAKEOVER_POLICY_REVOKED', `接管 ${ref.key} 的授权在执行前已收紧或变化；本次未写入该授权动作，已完成的接管不会回滚。`)
+    }
+  }
+  const authorizePlanItems = async (planValue, includedEntries, defaultChildReason, evidenceTrigger) => {
+    if (!policyStore) return { plan: planValue, included: includedEntries }
+    const authorized = await filterTakeoverPlanEntries({
+      policyStore, authorizeModel, spaceId: space.id, rootRepoKey: ref.repoKey, rootKey: ref.key,
+      defaultRootReason: rootDefaultReason, defaultChildReason, rootDecision: rootTakeoverDecision,
+      evidenceTrigger, plan: planValue, included: includedEntries,
+    })
+    if (authorized) return authorized
+    assertRootTakeoverStillAllowed()
+    return { plan: planValue, included: includedEntries }
+  }
   let issue
   try {
     issue = await readIssue({
@@ -1850,6 +1941,7 @@ export async function executeTakeover({
   if (existingOwned && (existingOwned.spaceId !== space.id || existingOwned.parentKey)) {
     if (existingOwned.spaceId !== space.id) {
       // Keep the established cross-space refusal code and zero-write atomicity.
+      assertRootTakeoverStillAllowed()
       intakeStore.takeOver({ space, ref, issue, sessionId, model, startRequested: instruction.startRequested, claimMainSession })
     }
     const stillBound = findCallerRepos({ listSpaces, workspaceRegistry, agent }).some(entry =>
@@ -2017,6 +2109,8 @@ export async function executeTakeover({
           repoKey: item.repoKey, key: item.key, url: item.url },
         issue: item.role === 'root' ? issue : expansion.issuesByKey.get(item.key),
       }))
+      attachReuse(plan, issue)
+      const authorizedBatch = await authorizePlanItems(plan, included, 'explicit-native-user-instruction', 'execute-takeover-batch')
       // A scope adjustment may have cleared this checkpoint while a read awaited
       // the network. Its newer plan wins; the older expansion never recreates it.
       const liveBefore = intakeStore.getTakeover(ref)
@@ -2024,9 +2118,9 @@ export async function executeTakeover({
         throw new IssueIntakeError('EXPANSION_SUPERSEDED', '读取期间计划范围或批次已变更，保留最新计划。')
       }
       assertBinding()
-      attachReuse(plan, issue)
+      assertRootTakeoverStillAllowed()
       const committed = intakeStore.takeOverPlan({
-        space, rootRef: ref, rootIssue: issue, plan, included, sessionId: checkpoint.sessionId, model: checkpoint.model,
+        space, rootRef: ref, rootIssue: issue, plan: authorizedBatch.plan, included: authorizedBatch.included, sessionId: checkpoint.sessionId, model: checkpoint.model,
         startSource: checkpoint.startSource, startRequested: checkpoint.startRequested, claimMainSession,
       })
       committedTakeover = committed
@@ -2063,6 +2157,7 @@ export async function executeTakeover({
   const directStandalone = Boolean(standalone) && !structuralPlan
   if (!hasPlan || directStandalone) {
     const readiness = applyDependencyReadiness(evaluateStartConditions(rootRepo, issue), rootDependency)
+    assertRootTakeoverStillAllowed()
     // multi-repo business-repo handoffs are standalone: no coordination main or
     // planned ownership is created. Existing non-standalone ownership is kept as-is,
     // and a dependency-only independent issue stays on this direct path.
@@ -2100,10 +2195,15 @@ export async function executeTakeover({
   }))
   const result = incremental
     ? committedTakeover
-    : intakeStore.takeOverPlan({
-      space, rootRef: ref, rootIssue: issue, plan, included, sessionId, model,
-      startRequested: instruction.startRequested, claimMainSession, startSource,
-    })
+    : await (async () => {
+      const authorizedPlan = await authorizePlanItems(plan, included, 'explicit-native-user-instruction', 'execute-takeover-plan')
+      assertBinding()
+      assertRootTakeoverStillAllowed()
+      return intakeStore.takeOverPlan({
+        space, rootRef: ref, rootIssue: issue, plan: authorizedPlan.plan, included: authorizedPlan.included, sessionId, model,
+        startRequested: instruction.startRequested, claimMainSession, startSource,
+      })
+    })()
   const rootItem = plan.items.find(item => item.role === 'root')
   return {
     ...result,
@@ -2126,6 +2226,7 @@ export async function resumePendingExpansion({
   intakeStore, listSpaces, rootRecord, readIssue = readGitHubIssue, readSubIssuesPage = null,
   deliveryReuse = null, canExpand = () => true,
   env = process.env, ghPath = 'gh', exec = execFileAsync, now = new Date(), expansionRetries = 0,
+  policyStore = null, authorizeModel = null,
 }) {
   const saved = rootRecord?.plan?.expansionCheckpoint
   if (!saved || saved.version !== 1 || saved.phase === 'settled') return { found: false }
@@ -2138,6 +2239,21 @@ export async function resumePendingExpansion({
   if (!rootRepo) return { found: false, skipped: 'repo-unbound' }
   const issue = structuredClone(saved.rootIssue)
   if (!issue) return { found: false, skipped: 'root-snapshot-missing' }
+  // #184/#106: background cross-batch resumption re-checks the independent
+  // takeover policy for the root before reading/writing, then filters each batch.
+  const pendingDefaultReason = 'pending-explicit-takeover'
+  const rootTakeoverDecision = await evaluateTakeoverAction(policyStore, authorizeModel, {
+    repoKey: ref.repoKey, issueKey: ref.key, spaceId: space.id, defaultRepoAuthorization: pendingDefaultReason,
+    evidence: { trigger: 'resume-expansion', rootKey: ref.key, repoKey: ref.repoKey, issueKey: ref.key },
+  })
+  if (policyStore && rootTakeoverDecision.effect !== 'allow') return { found: false, skipped: 'takeover-policy-denied' }
+  const authorizeResumePlan = async (planValue, includedEntries) => {
+    return filterTakeoverPlanEntries({
+      policyStore, authorizeModel, spaceId: space.id, rootRepoKey: ref.repoKey, rootKey: ref.key,
+      defaultRootReason: pendingDefaultReason, defaultChildReason: pendingDefaultReason,
+      rootDecision: rootTakeoverDecision, evidenceTrigger: 'resume-expansion-batch', plan: planValue, included: includedEntries,
+    })
+  }
   const pageReader = readSubIssuesPage ?? (readIssue === readGitHubIssue ? readGitHubSubIssuesPage : null)
   const checkpoint = structuredClone(saved)
   checkpoint.rejectedSplits ??= []
@@ -2207,7 +2323,13 @@ export async function resumePendingExpansion({
     }))
     if (!guard()) return { found: false, skipped: 'checkpoint-replaced' }
     attachReuse(plan, issue)
-    committed = intakeStore.takeOverPlan({ space, rootRef: ref, rootIssue: issue, plan, included,
+    const authorizedBatch = await authorizeResumePlan(plan, included)
+    if (!authorizedBatch) break
+    if (!guard()) return { found: false, skipped: 'checkpoint-replaced' }
+    if (!takeoverDecisionStillAllows(policyStore, rootTakeoverDecision, {
+      repoKey: ref.repoKey, issueKey: ref.key, spaceId: space.id, defaultRepoAuthorization: pendingDefaultReason,
+    })) break
+    committed = intakeStore.takeOverPlan({ space, rootRef: ref, rootIssue: issue, plan: authorizedBatch.plan, included: authorizedBatch.included,
       sessionId, model, startSource: checkpoint.startSource, startRequested: checkpoint.startRequested === true, claimMainSession: false })
     expectedCheckpoint = committed.plan.expansionCheckpoint
     if (step.exhausted || step.paused) break

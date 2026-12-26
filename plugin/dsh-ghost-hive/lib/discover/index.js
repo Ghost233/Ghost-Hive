@@ -13,6 +13,10 @@ import { resolveManagerSession, nativeNoticeExists, attemptNoticeDelivery } from
 import { summarizeDelivery } from '../execution.js'
 import { resolveRepository, repositoryKey } from '../multi-repo.js'
 import { majorFactsOf } from '../events.js'
+import {
+  evaluateDiscoverTakeoverPolicy, evaluateDiscoverTakeoverPolicySync,
+  decisionStillAllows, resolveDiscoverTakeoverSnapshot, requireDiscoverTakeoverPolicyStore,
+} from '../authorization/discover-takeover-policy.js'
 
 export const DISCOVERY_LEDGER_VERSION = 1
 export const DISCOVERY_FILE = 'discovery.json'
@@ -415,10 +419,11 @@ function spaceIsActive(space) {
   return lifecycle === 'active'
 }
 
-export function createDiscoveryService({ stateDir, store, intakeStore, workspaceRegistry = null, adapter = null, now = () => Date.now(), nativeServices = () => ({}), startAuthorization: defaultStartAuthorization = null, executionStore: defaultExecutionStore = null, readEvents: defaultReadEvents = null } = {}) {
+export function createDiscoveryService({ stateDir, store, intakeStore, workspaceRegistry = null, adapter = null, now = () => Date.now(), nativeServices = () => ({}), startAuthorization: defaultStartAuthorization = null, executionStore: defaultExecutionStore = null, readEvents: defaultReadEvents = null, policyStore = null, authorizeDiscoverModel = null, authorizeTakeoverModel = null } = {}) {
   if (typeof stateDir !== 'string' || stateDir === '') throw new Error('dsh-ghost-hive: discovery requires a state directory')
   if (!store || typeof store.listSpaces !== 'function' || typeof store.getSpace !== 'function') throw new Error('dsh-ghost-hive: discovery requires the hive store')
   if (!intakeStore || typeof intakeStore.listTakeovers !== 'function') throw new Error('dsh-ghost-hive: discovery requires the intake store')
+  if (policyStore) requireDiscoverTakeoverPolicyStore(policyStore)
   fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 })
   const filePath = path.join(stateDir, DISCOVERY_FILE)
   let document = fs.existsSync(filePath) ? validateDocument(JSON.parse(fs.readFileSync(filePath, 'utf8'))) : blankDocument()
@@ -662,6 +667,25 @@ export function createDiscoveryService({ stateDir, store, intakeStore, workspace
             results.push({ spaceId, repoKey, ok: false, error: before.reason })
             continue
           }
+          // #184/#106: the independent discover action policy is checked BEFORE any
+          // remote read. Explicit forbid/tightening blocks the network call entirely;
+          // only the untouched factory default global manual honors per-repo config.
+          let discoverDecision = null
+          const discoverDefaultReason = modeOf(before.entry) !== 'off' ? 'per-repo-discovery-config' : null
+          if (policyStore) {
+            discoverDecision = await evaluateDiscoverTakeoverPolicy({
+              store: policyStore, action: 'discover', repoKey, issueKey: null, spaceId,
+              authorizeModel: authorizeDiscoverModel, defaultRepoAuthorization: discoverDefaultReason,
+              evidence: { trigger: 'discovery-poll', spaceId, repoKey, mode: modeOf(before.entry) },
+            })
+            if (!scanEligibility(spaceId, repoKey, capturedEntry, epoch).ok) continue
+            if (discoverDecision.effect !== 'allow') {
+              before.entry.lastError = 'DISCOVERY_POLICY_DENIED：当前 discover 动作策略未授权读取远端（' + discoverDecision.reason + '）。'
+              before.entry.lastOutcome = 'policy-denied'
+              results.push({ spaceId, repoKey, ok: false, policyDenied: true, reason: discoverDecision.reason, error: before.entry.lastError })
+              continue
+            }
+          }
           checked += 1
           if (!adapter || typeof adapter.listIssues !== 'function') {
             before.entry.lastError = 'DISCOVERY_ADAPTER_UNAVAILABLE：GitHub 轮询不可用'
@@ -685,8 +709,36 @@ export function createDiscoveryService({ stateDir, store, intakeStore, workspace
           if (stale()) return { checked, discovered, delivered: 0, taken, results }
           const after = scanEligibility(spaceId, repoKey, capturedEntry, epoch)
           if (!after.ok) { results.push({ spaceId, repoKey, ok: false, stale: true, error: after.reason }); continue }
+          // Re-check after the async remote read: policy tightening while the read
+          // was in flight must prevent any discovery/notice/takeover write.
+          if (policyStore && !decisionStillAllows(discoverDecision, {
+            store: policyStore, action: 'discover', repoKey, issueKey: null, spaceId, defaultRepoAuthorization: discoverDefaultReason,
+          })) {
+            after.entry.lastError = 'DISCOVERY_POLICY_CHANGED：远端读取返回后 discover 动作策略已变化，本次不写入发现结果。'
+            after.entry.lastOutcome = 'policy-denied'
+            results.push({ spaceId, repoKey, ok: false, policyDenied: true, reason: 'policy-changed', error: after.entry.lastError })
+            continue
+          }
           if (!Array.isArray(issues)) issues = []
           const activeMode = modeOf(after.entry)
+          const issueStillAllowed = issueKey => {
+            if (!policyStore) return true
+            if (!discoverDecision || discoverDecision.effect !== 'allow') return false
+            let snap
+            try {
+              snap = resolveDiscoverTakeoverSnapshot({ store: policyStore, action: 'discover', repoKey, issueKey, spaceId })
+            } catch { return false }
+            if (snap.revision !== discoverDecision.policyRevision || snap.forbidden) return false
+            if (discoverDecision.reason === 'model-approved') {
+              return snap.mode === 'model' || snap.mode === 'full' || (snap.mode === 'allowlist' && snap.allowlistMatch.hit)
+            }
+            try {
+              return evaluateDiscoverTakeoverPolicySync({
+                store: policyStore, action: 'discover', repoKey, issueKey, spaceId, defaultRepoAuthorization: discoverDefaultReason,
+              }).effect === 'allow'
+            } catch { return false }
+          }
+          const takeoverDefaultReason = activeMode === 'rules' || activeMode === 'all' ? 'per-repo-takeover-config' : null
           let added = 0
           if (activeMode === 'discover-only') {
             const enabledAtMs = Date.parse(after.entry.enabledAt)
@@ -698,6 +750,7 @@ export function createDiscoveryService({ stateDir, store, intakeStore, workspace
               if (!Number.isFinite(enabledAtMs) || !Number.isFinite(createdAtMs) || createdAtMs <= enabledAtMs) continue
               if (issue.state && String(issue.state).toLowerCase() !== 'open') continue
               if (knownIntakes.some(intake => intake?.repoKey === repoKey && Number(intake?.number) === number)) continue
+              if (!issueStillAllowed(repoKey + '#' + number)) continue
               const id = discoveryId(spaceId, repoKey, number)
               if (document.notices.some(notice => notice.id === id)) continue
               document.notices.push({ id, spaceId, spaceName: after.space.name ?? null, repoKey, number, title: String(issue.title ?? ''), url: typeof issue.url === 'string' ? issue.url : null, createdAt: new Date(createdAtMs).toISOString(), discoveredAt: nowIso(now), status: 'pending', sessionId: after.entry.configuredBy, attempts: 0, lastError: null, windowId: after.entry.windowId, workspaceId: after.binding.workspaceId })
@@ -740,12 +793,17 @@ export function createDiscoveryService({ stateDir, store, intakeStore, workspace
             let closedSkipped = 0
             let unmatchedSkipped = 0
             let failed = 0
+            let policySkipped = 0
             for (const raw of issues) {
               const liveCheck = scanEligibility(spaceId, repoKey, capturedEntry, epoch)
               if (!liveCheck.ok) { results.push({ spaceId, repoKey, ok: false, stale: true, error: liveCheck.reason }); break }
+              if (policyStore && !decisionStillAllows(discoverDecision, {
+                store: policyStore, action: 'discover', repoKey, issueKey: null, spaceId, defaultRepoAuthorization: discoverDefaultReason,
+              })) { results.push({ spaceId, repoKey, ok: false, policyDenied: true, stale: true, reason: 'policy-changed' }); break }
               const number = Number(raw?.number)
               if (!Number.isSafeInteger(number) || number <= 0) continue
               if (raw?.repoKey && String(raw.repoKey).replace(/^github\.com\//, '') !== shortKey) continue
+              if (!issueStillAllowed(repoKey + '#' + number)) { policySkipped += 1; continue }
               const currentLabels = Array.isArray(raw.labels)
                 ? raw.labels.map(item => typeof item === 'string' ? item : item?.name).filter(name => typeof name === 'string' && name.trim() !== '').map(name => name.trim())
                 : []
@@ -784,6 +842,24 @@ export function createDiscoveryService({ stateDir, store, intakeStore, workspace
               const labels = currentLabels
               const url = typeof raw.url === 'string' && raw.url !== '' ? raw.url : `https://github.com/${shortKey}/issues/${number}`
               const ref = { host: 'github.com', owner, repo, number, repoKey, key: `${repoKey}#${number}`, url }
+              if (policyStore) {
+                // #184/#105/#106 independent takeover action check: per-repo rules/scope
+                // and policy must BOTH allow; forbidden/failed/uncertain never creates records.
+                const takeoverDecision = await evaluateDiscoverTakeoverPolicy({
+                  store: policyStore, action: 'takeover', repoKey, issueKey: ref.key, spaceId,
+                  authorizeModel: authorizeTakeoverModel, defaultRepoAuthorization: takeoverDefaultReason,
+                  evidence: { trigger: 'discovery', spaceId, repoKey, mode: activeMode, ruleId: match.ruleId ?? null, matchedBy: match.matchedBy, issueKey: ref.key },
+                })
+                if (!scanEligibility(spaceId, repoKey, capturedEntry, epoch).ok) break
+                if (!issueStillAllowed(ref.key)) { policySkipped += 1; continue }
+                if (takeoverDecision.effect !== 'allow' || !decisionStillAllows(takeoverDecision, {
+                  store: policyStore, action: 'takeover', repoKey, issueKey: ref.key, spaceId, defaultRepoAuthorization: takeoverDefaultReason,
+                })) {
+                  policySkipped += 1
+                  after.entry.lastError = 'DISCOVERY_TAKEOVER_POLICY_DENIED：工单未获 takeover 动作策略允许，未产生接管记录（' + takeoverDecision.reason + '）。'
+                  continue
+                }
+              }
               const issue = {
                 number,
                 title: String(raw.title ?? ''),
@@ -821,9 +897,9 @@ export function createDiscoveryService({ stateDir, store, intakeStore, workspace
             after.entry.observed = nextObserved
             after.entry.baselineAt = after.entry.baselineAt ?? nowIso(now)
             after.entry.lastScannedAt = nowIso(now)
-            after.entry.lastOutcome = failed > 0 ? 'error' : (takenHere > 0 ? 'taken' : 'no-change')
-            if (failed === 0) after.entry.lastError = null
-            results.push({ spaceId, repoKey, ok: failed === 0, listed: issues.length, added, taken: takenHere, skipped: { closed: closedSkipped, unmatched: unmatchedSkipped }, ...(failed > 0 ? { error: after.entry.lastError } : {}) })
+            after.entry.lastOutcome = failed > 0 ? 'error' : (takenHere > 0 ? 'taken' : (policySkipped > 0 ? 'policy-denied' : 'no-change'))
+            if (failed === 0 && (takenHere > 0 || policySkipped === 0)) after.entry.lastError = null
+            results.push({ spaceId, repoKey, ok: failed === 0, listed: issues.length, added, taken: takenHere, skipped: { closed: closedSkipped, unmatched: unmatchedSkipped, policyDenied: policySkipped }, ...(failed > 0 || (policySkipped > 0 && takenHere === 0) ? { error: after.entry.lastError } : {}) })
           }
         }
       }

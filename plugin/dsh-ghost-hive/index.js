@@ -43,6 +43,7 @@ import { openCleanupStore } from './lib/cleanup-store.js'
 import { openCleanupAuthStore } from './lib/permission/cleanup-auth-store.js'
 import { createCleanupService } from './lib/cleanup-service.js'
 import { createCleanupModelAuthorizer } from './lib/authorization/cleanup-model.js'
+import { createDiscoverTakeoverModelAuthorizer } from './lib/authorization/discover-takeover-policy.js'
 import { registerCleanupAuthorizationCommand } from './lib/authorization/cleanup-command.js'
 import { createGhExecutionPrAdapter } from './lib/execution-pr-adapter.js'
 import { createGhIntegrationMergeAdapter } from './lib/integration-merge-adapter.js'
@@ -915,6 +916,20 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     getSelection: authorizationModelSelection('merge'),
     timeoutMs: config?.startAuthorizationTimeoutMs,
   })
+  // #184/#105/#106 independent discover/takeover action authorization models.
+  // Missing/unsafe selections or failures stay uncertain (never default-allow).
+  const discoverAuthorizationModel = createDiscoverTakeoverModelAuthorizer({
+    action: 'discover',
+    llm: () => svc('llm'),
+    getSelection: authorizationModelSelection('discover'),
+    timeoutMs: config?.startAuthorizationTimeoutMs,
+  })
+  const takeoverAuthorizationModel = createDiscoverTakeoverModelAuthorizer({
+    action: 'takeover',
+    llm: () => svc('llm'),
+    getSelection: authorizationModelSelection('takeover'),
+    timeoutMs: config?.startAuthorizationTimeoutMs,
+  })
   const capacity = { capacityBackfill: null, capacityService: null }
   // #171: one-shot follow-up re-reads current execution/space/CI facts at due
   // time and at dispatch precheck; it only asks the unified scheduler to tick.
@@ -1724,6 +1739,9 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     adapter: createGhDiscoveryAdapter({ exec: execFileAsync }),
     nativeServices: () => ({ agents: ctx.get('agents'), sessionController: ctx.get('sessionController') }),
     startAuthorization, executionStore,
+    policyStore: startAuthorizationStore,
+    authorizeDiscoverModel: discoverAuthorizationModel,
+    authorizeTakeoverModel: takeoverAuthorizationModel,
     readEvents: sessionId => readSessionEvents(svc('sessionController'), sessionId, AbortSignal.timeout(5000)),
   })
   const configuredDiscoveryMs = Number(process.env.DSH_HIVE_DISCOVERY_INTERVAL_MS)
@@ -1906,7 +1924,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       reviewStore,
       worktreeStore,
       postDeliveryRepairStore, verifiedRepairClose,
-      startAuthorizationStore,
+      startAuthorizationStore, takeoverAuthorizationModel,
       iterationStore,
       offlineStore,
       arrangementStore,
@@ -2831,6 +2849,8 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         agent: exec.agent,
         reference: args.reference,
         deliveryReuse,
+        policyStore: startAuthorizationStore,
+        authorizeModel: takeoverAuthorizationModel,
         canExpand: id => canActInSpace(id) && lifecycle.canAct() && !capacity.capacityService?.settings?.()?.paused,
       })
       if (!taken.standalone) return taken

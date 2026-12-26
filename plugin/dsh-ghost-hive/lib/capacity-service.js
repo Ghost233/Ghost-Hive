@@ -1134,6 +1134,7 @@ export function createCapacityService(ctx, deps, config = {}) {
         const result = await resumePendingExpansion({
           intakeStore, listSpaces: () => typeof deps.store?.listSpaces === 'function' ? deps.store.listSpaces() : [],
           rootRecord: current, readIssue: expansionReadIssue, readSubIssuesPage: expansionReadPage,
+          policyStore: deps.startAuthorizationStore, authorizeModel: deps.takeoverAuthorizationModel,
           deliveryReuse: deps.deliveryReuse,
           canExpand: id => !disposed && gateOpen() && !settings?.paused?.() && recordSpaceActive(id),
           now: expansionNow(), expansionRetries: 0,
