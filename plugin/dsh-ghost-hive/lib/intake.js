@@ -2584,6 +2584,7 @@ export async function executeExternalChangeCheck({
   readCloseEvents = readIssueCloseEvents,
   integrationSettleStore = null,
   integrationMergeStore = null,
+  mainSettleStore = null,
   env = process.env,
   ghPath = 'gh',
   exec = execFileAsync,
@@ -2637,7 +2638,7 @@ export async function executeExternalChangeCheck({
       }
     }
     const accountLogin = repo.account?.status === 'verified' ? repo.account.login : null
-    const target = classifyTarget({ record, current, events, eventsError, accountLogin, closeReceipt: deriveLedgerCloseReceipt({ record, integrationSettleStore, integrationMergeStore }) })
+    const target = classifyTarget({ record, current, events, eventsError, accountLogin, closeReceipt: deriveLedgerCloseReceipt({ record, integrationSettleStore, integrationMergeStore, mainSettleStore }) })
     target.observed = observedOf(current, target.close)
     targets.push(target)
   }

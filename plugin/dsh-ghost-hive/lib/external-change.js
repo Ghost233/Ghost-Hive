@@ -460,8 +460,21 @@ function decisionOf(items) {
   return 'continue'
 }
 
-/** Derive a candidate Hive close receipt ONLY from confirmed persisted integration-settle & merge ledgers (T59b/#83). */
-export function deriveLedgerCloseReceipt({ record, integrationSettleStore = null, integrationMergeStore = null }) {
+/** Match a confirmed main close by its original actor and timestamp, never the current account or receipt prose. */
+export function deriveLedgerCloseReceipt({ record, integrationSettleStore = null, integrationMergeStore = null, mainSettleStore = null }) {
+  const summary = mainSettleStore?.getSummary?.({ spaceId: record.spaceId, mainKey: record.repoKey, mainNumber: record.number })
+  if (summary) {
+    const close = summary.mainClose
+    const attempt = summary.mainCloseAttempt
+    if (summary.status !== 'settled' || !summary.id || summary.spaceId !== record.spaceId || summary.mainKey !== record.repoKey
+      || summary.mainNumber !== record.number || attempt?.number !== record.number || attempt?.state !== 'closed'
+      || !Number.isFinite(Date.parse(attempt.closedAt)) || !Number.isFinite(Date.parse(close?.at))
+      || typeof close.actor !== 'string' || !close.actor.trim() || !/^\d+$/.test(close.eventId ?? '')
+      || !summary.receipts?.some(r => r.phase === 'close' && r.state === 'confirmed' && r.eventId === close.eventId)) return null
+    return { id: summary.id, source: 'hive', issueKey: `${record.repoKey}#${record.number}`, eventId: close.eventId,
+      actorLogin: close.actor, closedAt: attempt.closedAt, evidence: [{ summaryId: summary.id, readBackAt: close.at }] }
+  }
+  // Child issues require matching integration-settle and merge ledgers.
   if (!integrationSettleStore || typeof integrationSettleStore.list !== 'function'
     || !integrationMergeStore || typeof integrationMergeStore.list !== 'function') return null
   const issueKey = `${record.repoKey}#${record.number}`
@@ -594,7 +607,7 @@ export function buildReview({ requestedKey, targets, checkedAt = new Date().toIS
     checkedAt,
     requestedKey,
     decision,
-    hiveCloseAcknowledged: targets.some(target => target.hiveCloseAcknowledged),
+    hiveCloseAcknowledged: targets.some(target => target.key === requestedKey && target.hiveCloseAcknowledged),
     fingerprint: fingerprintTargets(targets),
     targets: targets.map(target => ({
       key: target.key,

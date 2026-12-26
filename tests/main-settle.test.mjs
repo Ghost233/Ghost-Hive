@@ -4,6 +4,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { openMainSettleStore } from '../plugin/dsh-ghost-hive/lib/main-settle-store.js'
+import { deriveLedgerCloseReceipt, classifyClose, buildReview } from '../plugin/dsh-ghost-hive/lib/external-change.js'
 import { openJointSource } from '../plugin/dsh-ghost-hive/lib/joint-source.js'
 import { parseRepoDeliveryFields, mainSettleGate, REPO_DELIVERY_FORMAT_TEXT, buildDeliverySummary, approveRepoDelivery, settleMainIssue, deliverApprovedRepo, resolveMainTarget, planFingerprintOf } from '../plugin/dsh-ghost-hive/lib/main-settle.js'
 
@@ -356,6 +357,15 @@ test('a close seal without a saved receipt is an unknown result: never resend, w
   assert.equal(unreadable.code, 'CLOSE_UNCONFIRMED')
   assert.equal(scene.issue.closeCount, 0)
 })
+test('a verified child close cannot acknowledge a manually closed main issue', () => {
+  const main = { key: 'github.com/acme-org/service#60', decision: 'pause-verify', hiveCloseAcknowledged: false }
+  const child = { key: 'github.com/acme-org/service#61', decision: 'continue', hiveCloseAcknowledged: true }
+  const result = buildReview({ requestedKey: main.key, targets: [main, child] })
+  assert.equal(result.decision, 'pause-verify')
+  assert.equal(result.hiveCloseAcknowledged, false)
+  assert.equal(result.targets[1].hiveCloseAcknowledged, true)
+})
+
 
 test('a saved close receipt is attributed read-only and settles without a second write', async () => {
   const scene = await settleScene()
@@ -366,6 +376,19 @@ test('a saved close receipt is attributed read-only and settles without a second
   assert.equal(result.settled, true)
   assert.equal(scene.issue.closeCount, 0)
   assert.equal(result.summary.mainClose.eventId, '6')
+  const { spaceId, mainKey: repoKey, mainNumber: number } = result.summary
+  const record = { spaceId, repoKey, number }
+  const receipt = deriveLedgerCloseReceipt({ record, mainSettleStore: scene.store })
+  assert.equal(receipt?.actorLogin, 'alice')
+  const event = { event: 'closed', id: '6', actorLogin: 'alice', createdAt: NOW }
+  const check = update => classifyClose({ key: repoKey + '#' + number, current: { closedAt: NOW }, events: [{ ...event, ...update }], receipt })
+  assert.equal(check({}).source, 'hive-receipt')
+  for (const update of [{ id: '7' }, { actorLogin: 'bob' }, { event: 'reopened' }]) assert.equal(check(update).severity, 'pause')
+  for (const update of [{ receipts: [] }, { mainCloseAttempt: null }, { spaceId: 'other' }, { mainNumber: number + 1 },
+    { status: 'pending' }, { mainClose: { ...result.summary.mainClose, actor: undefined } }]) {
+    const mainSettleStore = { getSummary: () => ({ ...result.summary, ...update }) }
+    assert.equal(deriveLedgerCloseReceipt({ record, mainSettleStore }), null)
+  }
 })
 
 test('closed delivery of an old source set does not settle after adding a member of the same repository', async () => {

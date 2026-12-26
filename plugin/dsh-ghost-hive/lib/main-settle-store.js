@@ -174,6 +174,7 @@ function validateSummary(summary) {
   if (summary.mainClose !== null) {
     const close = summary.mainClose
     if (!isIso(close.at) || !isNonEmptyString(close.eventId)) invalid('summary main close')
+    if (close.actor !== undefined && !isNonEmptyString(close.actor)) invalid('summary close actor')
     if (summary.status !== 'settled') invalid('mainClose on unsettled summary')
   }
   if (summary.mainCloseAttempt !== null) {

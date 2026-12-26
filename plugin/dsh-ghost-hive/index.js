@@ -1881,7 +1881,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   let prFollowup = null
   const managedPoll = createManagedPollService({
     store, intakeStore, pollStore, workRecordStore,
-    integrationSettleStore: settleStore, integrationMergeStore: mergeStore,
+    mainSettleStore, integrationSettleStore: settleStore, integrationMergeStore: mergeStore,
     prFollowup: () => prFollowup,
     exec: execFileAsync, env: process.env, logger: svc('logger'),
     config, canPoll: () => lifecycle.canAct(), now: config.pollNow,
@@ -4138,6 +4138,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         executionStore,
         integrationSettleStore: settleStore,
         integrationMergeStore: mergeStore,
+        mainSettleStore,
         agent: exec.agent,
         reference: args.reference,
       })

@@ -385,6 +385,7 @@ export function createManagedPollService(options = {}) {
     const closeReceipt = deriveLedgerCloseReceipt({
       record,
       integrationSettleStore: options.integrationSettleStore ?? null,
+      mainSettleStore: options.mainSettleStore ?? null,
       integrationMergeStore: options.integrationMergeStore ?? null,
     })
     const factTarget = classifyTarget({ record, current, events, eventsError, accountLogin, closeReceipt })

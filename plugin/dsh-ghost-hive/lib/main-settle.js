@@ -1542,7 +1542,7 @@ async function finishCloseFromVerdict({ mainSettleStore, summary, verdict, remai
       ...summary,
       status: 'settled',
       generatedAt: new Date().toISOString(),
-      mainClose: { at: new Date().toISOString(), eventId: verdict.eventId },
+      mainClose: { at: new Date().toISOString(), eventId: verdict.eventId, actor: verdict.actor },
       receipts: [...(summary.receipts ?? []), {
         state: 'confirmed', eventId: verdict.eventId, phase: 'close', prNumber: null, prUrl: null, head: null, base: null,
         detail: '关主单读回核实：本次成功回执 #' + summary.mainCloseAttempt.number + ' closed_at=' + summary.mainCloseAttempt.closedAt + '，事件演员 ' + verdict.actor + ' 与已核实账号一致，稳定关闭事件 id=' + verdict.eventId + ' 完全匹配；整体交付完成。',
