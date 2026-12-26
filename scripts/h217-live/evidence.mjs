@@ -6,9 +6,30 @@ import { readReviewTestRuns } from '../../plugin/dsh-ghost-hive/lib/review.js'
 import { evaluateJointCoverage } from '../../plugin/dsh-ghost-hive/lib/joint/evaluate.js'
 import { deriveActionReceipt } from '../../plugin/dsh-ghost-hive/lib/work-record/index.js'
 import { repositoryKey } from '../../plugin/dsh-ghost-hive/lib/multi-repo.js'
+import { KEY_REPORT_SOURCE_KIND, formatKeyReportEnvelope, formatKeyReportSummary } from '../../plugin/dsh-ghost-hive/lib/reporting/key-reporting.js'
+
+// A passive key report can only be injected once the manager is idle. In that case
+// prove what the manager knew before speaking independently of the later notice.
+function verifiedBeforeIdleNotice({ events, sessionId, mainIssue, report, verified, end, closedAt, rows }) {
+  const sealed = Date.parse(report.sealedAt)
+  const delivered = Date.parse(report.deliveredAt)
+  const seen = Date.parse(report.firstSeenAt)
+  if (report.sessionId !== sessionId || !(closedAt <= seen && seen <= verified.call.time && end.time <= sealed && sealed <= delivered)
+    || report.envelope !== formatKeyReportEnvelope(report) || report.summary !== formatKeyReportSummary(report)) return false
+  const settlement = nativeResults(events, sessionId, 'hive_settle_main_issue', mainIssue)
+    .findLast(r => r.event.seq < verified.call.seq)
+  if (!settlement || !(closedAt <= settlement.event.time && settlement.event.time <= verified.call.time)
+    || settlement.lines[0] !== '整体交付：已关主单' || settlement.lines.length !== rows.length + 1
+    || !rows.every(r => settlement.lines.includes(`· ${r.repoKey}：delivered · PR #${r.pr.number} · 批准 ${r.approval.candidateCommit} · 实际 ${r.delivery.headAfter}`))) return false
+  return events.some(e => e.sessionId === sessionId && e.type === 'agent/inbox/spliced' && e.seq > end.seq
+    && e.time >= sealed && e.time <= delivered && e.data?.target === 'next-step' && Array.isArray(e.data.inserted)
+    && e.data.inserted.some(m => m?.role === 'user' && m.source?.kind === KEY_REPORT_SOURCE_KIND && m.source.form === 'notice'
+      && m.source.summary === report.summary && m.content?.length === 1 && m.content[0]?.type === 'text' && m.content[0].text === report.envelope))
+}
+
 
 function observedDeliveryReport({ persisted, events, spaceId, mainIssue, ghStore, children }) {
-  const deliveries = [], ownerDelivery = []
+  const deliveries = [], ownerDelivery = [], confirmedRows = []
   const result = { deliveries, ownerDelivery }
   const settles = persisted.mainSettles
   const root = persisted.intakes?.intakes?.find(row => row.spaceId === spaceId && `${row.repoKey}#${row.number}` === mainIssue)
@@ -26,6 +47,7 @@ function observedDeliveryReport({ persisted, events, spaceId, mainIssue, ghStore
       || !row.receipts.some(r => r.phase === 'merge' && r.state === 'confirmed' && r.head === headAfter && r.prNumber === prNumber)) continue
     const receipt = deriveActionReceipt('merge', { record: row })
     if (!receipt || receipt.reference !== mainIssue) continue
+    confirmedRows.push(row)
     deliveries.push({ reference: mainIssue, repoKey, action: receipt.action, receiptId: receipt.receiptId, commit: headAfter, prUrl })
     const owner = space.businessRepos?.find(repo => repositoryKey(repo) === repoKey)?.owner
     if (owner?.role !== 'repo-owner' || !owner.sessionId || owner.sessionId === space.managerSessionId || row.approval.source?.kind !== 'preset-policy') continue
@@ -61,8 +83,11 @@ function observedDeliveryReport({ persisted, events, spaceId, mainIssue, ghStore
   const message = replies.findLast(e => e.type === 'assistant/message' && e.seq < end?.seq)
   const body = message?.data.message?.content
   if (end?.data.reason?.kind !== 'completed' || message?.data.message?.role !== 'assistant' || body?.length !== 1 || body[0].type !== 'text'
-    || !(message.time >= verified.event.time && message.time >= Date.parse(report.deliveredAt) && message.time <= end.time)) return result
-  const lines = body[0].text.trim().split(/\r?\n/)
+    || !(message.time >= verified.event.time && message.time <= end.time)) return result
+  if (message.time < Date.parse(report.deliveredAt) && !verifiedBeforeIdleNotice({
+    events, sessionId, mainIssue, report, verified, end, closedAt: Date.parse(issue.closed_at), rows: confirmedRows,
+  })) return result
+  const lines = body[0].text.trim().split(/\r?\n/).map(line => line.replace(/ +$/, ''))
   if (lines[0] === `${ticket} 已交付并核实存档` && deliveries.every(d => lines.includes(d.prUrl))) {
     result.supervisorReport = { claimsCompleted: true, sessionId, verifiedSeq: verified.event.seq, messageSeq: message.seq, reportedAt: new Date(message.time).toISOString() }
   }

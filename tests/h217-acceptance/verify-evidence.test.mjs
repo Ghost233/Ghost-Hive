@@ -29,7 +29,7 @@ import { openModelSettings } from '../../plugin/dsh-ghost-hive/lib/model-setting
 import { openSupervisionSessionStore } from '../../plugin/dsh-ghost-hive/lib/supervision-session.js'
 import { openDiagnosisStore } from '../../plugin/dsh-ghost-hive/lib/diagnosis.js'
 import { openFollowupVerificationStore } from '../../plugin/dsh-ghost-hive/lib/supervision/followup.js'
-import { KEY_REPORT_FILE } from '../../plugin/dsh-ghost-hive/lib/reporting/key-reporting.js'
+import { KEY_REPORT_FILE, KEY_REPORT_SOURCE_KIND, formatKeyReportEnvelope, formatKeyReportSummary } from '../../plugin/dsh-ghost-hive/lib/reporting/key-reporting.js'
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..')
 const shaBase = '0'.repeat(40)
@@ -518,6 +518,43 @@ test('observed delivery binds fresh owner actions and the manager verification t
     const answer = content[0].text
     content[0].text = '仍待核实'
     assert.equal((await read()).supervisorReport, undefined)
+    content[0].text = answer
+    // A manager can settle and verify while its passive notification is held until idle.
+    const prior = structuredClone(report)
+    const iso = ms => new Date(at + ms).toISOString()
+    Object.assign(report, { sessionId: manager, firstSeenAt: iso(19000), sealedAt: iso(23999), deliveredAt: iso(24000),
+      spaceName: 'fixture', shortRepo: 'fixture-org/coord', title: '交付完成' })
+    report.envelope = formatKeyReportEnvelope(report)
+    report.summary = formatKeyReportSummary(report)
+    const notice = { role: 'user', source: { kind: KEY_REPORT_SOURCE_KIND, form: 'notice', summary: report.summary },
+      content: [{ type: 'text', text: report.envelope }] }
+    const splice = { sessionId: manager, seq: 24, time: at + 24000, type: 'agent/inbox/spliced', data: { target: 'next-step', inserted: [notice] } }
+    nativeEvents.push(splice)
+    assert.equal((await read()).supervisorReport, undefined, 'late notification cannot by itself prove prior knowledge')
+    const lines = rows.map(r => `· ${r.repoKey}：delivered · PR #${r.pr.number} · 批准 ${r.approval.candidateCommit} · 实际 ${r.delivery.headAfter}`)
+    const text = ['整体交付：已关主单', ...lines].join('\n')
+    call(manager, 'hive_settle_main_issue', text, at + 15000)
+    const [settle, receipt] = nativeEvents.splice(-2)
+    settle.seq = 18; receipt.seq = 19
+    settle.data.callId = receipt.data.message.source.callId = 'settle-main'
+    nativeEvents.splice(-5, 0, settle, receipt)
+    content[0].text = answer.replace(rows[0].pr.url, rows[0].pr.url + '  ')
+    assert.equal((await read()).supervisorReport?.messageSeq, 22)
+    for (const [row, key, bad] of [[splice, 'sessionId', 'other'], [splice, 'seq', 22], [splice, 'time', at + 1000],
+      [notice.source, 'kind', 'user'], [notice.content[0], 'text', report.envelope + ' altered'], [report, 'status', 'pending'],
+      [report, 'firstSeenAt', iso(22500)], [receipt, 'time', at + 21500], [receipt, 'seq', 21], [receipt.data.message, 'isError', true],
+      [settle.data, 'arguments', JSON.stringify({ main: 'fixture-org/coord#101' })], [receipt.data.message.content[0], 'text', text.slice(0, -1)],
+      [content[0], 'text', answer + '/wrong']]) {
+      const original = row[key]
+      row[key] = bad
+      assert.equal((await read()).supervisorReport, undefined, key)
+      row[key] = original
+    }
+    nativeEvents.pop()
+    assert.equal((await read()).supervisorReport, undefined)
+    nativeEvents.splice(-6, 2)
+    for (const key of Object.keys(report)) if (!(key in prior)) delete report[key]
+    Object.assign(report, prior)
     content[0].text = answer
     nativeEvents.at(-3).data.message.source.callId = 'unmatched'
     assert.equal((await read()).supervisorReport, undefined)
