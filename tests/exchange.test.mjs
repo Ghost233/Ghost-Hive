@@ -449,3 +449,33 @@ test('a reply carrying another exchange id or coming from a non-target session i
     assert.equal(status.exchanges[0].status, 'delivered')
   } finally { fs.rmSync(f.root, { recursive: true, force: true }) }
 })
+
+test('converted coordination repo reports a null owner in exchange status and refuses owner targets without writes', async () => {
+  const f = setup()
+  try {
+    const before = f.store.getSpace(f.spaceId).repo
+    f.store.enableHomeRepo({
+      spaceId: f.spaceId,
+      workspace: { id: before.workspaceId, title: before.workspaceTitle, path: before.workspacePath },
+      repoFacts: { gitRoot: before.workspacePath, repoName: before.repoName, remote: before.remote, account: before.account, empty: false, devBranch: before.devBranch },
+    })
+    const status = f.service.getStatus(f.spaceId)
+    assert.deepEqual(status.repositoryOwners, [{ workspaceId: 'ws-main', displayName: 'service', ownerId: null, ownerSessionId: null }])
+    assert.equal(status.executors.length, 2)
+    const ledgerFile = path.join(f.stateDir, 'exchanges.json')
+    const ledgerBefore = fs.readFileSync(ledgerFile, 'utf8')
+    const promptCount = f.calls.filter(call => call.type === 'prompt').length
+    for (const [index, input] of [
+      { target: 'owner', repository: 'ws-main' },
+      { target: 'service' },
+    ].entries()) {
+      await assert.rejects(
+        f.service.submitExchange({ spaceId: f.spaceId, exchangeId: `exchange-coord-target-${index}`, fromSessionId: 'session-exec-a', kind: 'integration', message: '不应派给无负责人的协调仓', ...input }),
+        error => error instanceof ExchangeError && error.code === 'REPO_OWNER_NOT_APPLICABLE',
+      )
+    }
+    assert.equal(fs.readFileSync(ledgerFile, 'utf8'), ledgerBefore)
+    assert.equal(f.calls.filter(call => call.type === 'prompt').length, promptCount)
+    assert.equal(f.service.getStatus(f.spaceId).repositoryOwners[0].ownerId, null)
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }) }
+})

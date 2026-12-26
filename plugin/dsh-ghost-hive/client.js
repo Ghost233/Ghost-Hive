@@ -374,6 +374,7 @@ window.__ModuleLoader__.load({
         unbound: '未绑定',
         coordination: '协调工作区',
         coordinationHint: '指定协调工作区后才能绑定业务仓库；主单归属协调仓。',
+        emptyCoordinationHint: '空仓库无提交、无分支时可作为协调仓绑定：先核实 GitHub 身份；不设负责人、开发分支或模板。',
         enableHome: '启用 Home Repo 多仓模式',
         promoteHome: '将当前仓库升级为协调仓',
         businessRepos: '业务仓库',
@@ -400,6 +401,8 @@ window.__ModuleLoader__.load({
         unverified: '配置值未验证',
         unknown: '未知',
         noRemote: '未配置 origin',
+        noOwner: '不设（协调仓只承载主单与关联，不设负责人）',
+        noDevBranch: '不适用（协调仓无需开发分支）',
         editRepo: '编辑仓库配置',
         saveRepo: '保存仓库配置',
         cancel: '取消',
@@ -837,6 +840,7 @@ window.__ModuleLoader__.load({
         unbound: 'Unbound',
         coordination: 'Coordination workspace',
         coordinationHint: 'Designate a coordination workspace before binding business repositories; main issues belong to it.',
+        emptyCoordinationHint: 'An empty repository with no commits or branches can serve as coordination: verify its GitHub identity first; no owner, development branch, or template is created.',
         enableHome: 'Enable Home Repo multi-repo mode',
         promoteHome: 'Promote current repository as coordination repo',
         businessRepos: 'Business repositories',
@@ -863,6 +867,8 @@ window.__ModuleLoader__.load({
         unverified: 'Configured, unverified',
         unknown: 'Unknown',
         noRemote: 'No origin configured',
+        noOwner: 'None (coordination repo handles main issues and links only; no owner is assigned)',
+        noDevBranch: 'Not applicable (coordination repo has no development branch)',
         editRepo: 'Edit repository',
         saveRepo: 'Save repository settings',
         cancel: 'Cancel',
@@ -1502,6 +1508,7 @@ window.__ModuleLoader__.load({
       useUserInvalid(formRef)
       const candidates = workspaces.filter(ws => !ws.binding || (mode === 'coordination' && space.repo && ws.binding.spaceId === space.id && ws.binding.role === 'single'))
       const isPromote = Boolean(mode === 'coordination' && space.repo && workspaceId === space.repo.workspaceId)
+      const emptyCoordination = mode === 'coordination' && inspection?.empty === true
       const pick = async (event) => {
         const id = event.target.value
         setWorkspaceId(id)
@@ -1529,7 +1536,7 @@ window.__ModuleLoader__.load({
         setBusy(true)
         setError(null)
         try {
-          if (mode === 'coordination') await onBound('enableHomeRepo', { spaceId: space.id, workspaceId, devBranch })
+          if (mode === 'coordination') await onBound('enableHomeRepo', { spaceId: space.id, workspaceId, ...(emptyCoordination ? {} : { devBranch }) })
           else await onBound('bindWorkspace', { spaceId: space.id, workspaceId, devBranch, displayName: displayName.trim() })
         } catch (err) { setError(err.message); setBusy(false) }
       }
@@ -1552,10 +1559,11 @@ window.__ModuleLoader__.load({
             h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, t('remote')), h('span', { className: 'hive-fact-v hive-mono' }, inspection.remote ? `${inspection.remote.owner ?? ''}/${inspection.remote.repo ?? ''} · ${inspection.remote.url}` : t('noRemote'))),
             h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, t('account')), h('div', null, h(AccountBadge, { account: inspection.account, t }))),
             h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, t('currentBranch')), h('span', { className: 'hive-fact-v hive-mono' }, inspection.currentBranch ?? '—'))) : null,
+          emptyCoordination ? h('p', { className: 'hive-hint' }, t('emptyCoordinationHint')) : null,
           mode !== 'coordination' ? h('div', { className: 'hive-field' },
             h('label', { className: 'hive-label', htmlFor: dnId }, t('displayName')),
             h('input', { id: dnId, name: 'displayName', className: 'hive-input', value: displayName, onChange: e => setDisplayName(e.target.value), required: true, maxLength: 80, autoComplete: 'off' })) : null,
-          !isPromote ? h('div', { className: 'hive-field' },
+          !isPromote && !emptyCoordination ? h('div', { className: 'hive-field' },
             h('label', { className: 'hive-label', htmlFor: brId }, t('devBranch')),
             h(BranchSelect, { t, id: brId, branches: inspection?.branches ?? [], value: devBranch, onChange: setDevBranch }),
             h('span', { className: 'hive-hint', id: brHintId }, t('branchHint'))) : null,
@@ -1565,6 +1573,7 @@ window.__ModuleLoader__.load({
 
     function RepoCard({ t, space, repo, callRemote, onSave, busy, openSession, startConsult }) {
       const role = repoRole(space, repo)
+      const ownerless = repo.owner === null
       const [editing, setEditing] = useState(false)
       const [displayName, setDisplayName] = useState(repo.displayName ?? repo.repoName)
       const [devBranch, setDevBranch] = useState(repo.devBranch?.name ?? '')
@@ -1577,7 +1586,7 @@ window.__ModuleLoader__.load({
       const openEditor = async () => {
         setEditing(true)
         setError(null)
-        if (branches.length === 0 && !loadingBranches) {
+        if (!ownerless && branches.length === 0 && !loadingBranches) {
           setLoadingBranches(true)
           try { const facts = await callRemote('branches', { workspaceId: repo.workspaceId }); setBranches(facts.branches) }
           catch (err) { setError(err.message) }
@@ -1588,7 +1597,7 @@ window.__ModuleLoader__.load({
         event.preventDefault()
         if (!event.currentTarget.checkValidity()) { event.currentTarget.reportValidity(); return }
         setError(null)
-        try { await onSave({ spaceId: space.id, workspaceId: repo.workspaceId, displayName: displayName.trim(), devBranch: devBranch.trim() }); setEditing(false) }
+        try { await onSave({ spaceId: space.id, workspaceId: repo.workspaceId, displayName: displayName.trim(), ...(ownerless ? {} : { devBranch: devBranch.trim() }) }); setEditing(false) }
         catch (err) { setError(err.message) }
       }
       const roleLabel = role === 'coord' ? t('roleCoord') : role === 'business' ? t('roleBusiness') : t('roleSingle')
@@ -1601,32 +1610,37 @@ window.__ModuleLoader__.load({
           !editing ? h('button', { type: 'button', className: 'hive-btn', onClick: openEditor }, t('editRepo')) : null),
         h('div', { className: 'hive-facts' },
           h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, t('remote')), h('span', { className: 'hive-fact-v hive-mono' }, repo.remote ? `${repo.remote.owner ?? ''}/${repo.remote.repo ?? ''} · ${repo.remote.url}` : t('noRemote'))),
-          h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, t('devBranch')), h('span', { className: 'hive-fact-v hive-mono' }, repo.devBranch ? `${repo.devBranch.name} (${repo.devBranch.source === 'remote' ? 'remote' : 'local'})` : '—')),
+          h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, t('devBranch')), h('span', { className: 'hive-fact-v hive-mono' }, ownerless ? t('noDevBranch') : repo.devBranch ? `${repo.devBranch.name} (${repo.devBranch.source === 'remote' ? 'remote' : 'local'})` : '—')),
           h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, t('workspace')), h('span', { className: 'hive-fact-v' }, repo.workspaceTitle)),
           h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, t('workspacePath')), h('span', { className: 'hive-fact-v hive-mono' }, repo.workspacePath))),
-        h('div', { className: 'hive-owner-box' },
-          h('div', { style: { display: 'flex', flexDirection: 'column', gap: 3, minWidth: 0 } },
-            h('span', { className: 'hive-fact-k' }, t('owner')),
-            h('span', { className: 'hive-fact-v' }, repo.owner.displayName, ' ', h('span', { className: 'hive-mono', style: { color: 'var(--dsw-alias-label-tertiary)' } }, repo.owner.id))),
-          h('div', { className: 'hive-owner-actions' },
-            h('button', {
-              type: 'button',
-              className: 'hive-btn hive-btn-primary',
-              onClick: () => repo.owner.sessionId
-                ? openSession?.(repo.owner.sessionId)
-                : startConsult?.(repo.workspaceId, repo.displayName ?? repo.repoName),
-            }, t('consult')),
-            h('span', { className: 'hive-hint' }, repo.owner.sessionId ? t('consultOpensSession') : t('consultDraftHint')))),
+        h('div', { className: 'hive-owner-box', 'data-hive-owner': ownerless ? 'none' : repo.owner.id },
+          ownerless
+            ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: 3, minWidth: 0 } },
+                h('span', { className: 'hive-fact-k' }, t('owner')),
+                h('span', { className: 'hive-fact-v' }, t('noOwner')))
+            : h(React.Fragment, null,
+                h('div', { style: { display: 'flex', flexDirection: 'column', gap: 3, minWidth: 0 } },
+                  h('span', { className: 'hive-fact-k' }, t('owner')),
+                  h('span', { className: 'hive-fact-v' }, repo.owner.displayName, ' ', h('span', { className: 'hive-mono', style: { color: 'var(--dsw-alias-label-tertiary)' } }, repo.owner.id))),
+                h('div', { className: 'hive-owner-actions' },
+                  h('button', {
+                    type: 'button',
+                    className: 'hive-btn hive-btn-primary',
+                    onClick: () => repo.owner.sessionId
+                      ? openSession?.(repo.owner.sessionId)
+                      : startConsult?.(repo.workspaceId, repo.displayName ?? repo.repoName),
+                  }, t('consult')),
+                  h('span', { className: 'hive-hint' }, repo.owner.sessionId ? t('consultOpensSession') : t('consultDraftHint'))))),
         editing ? h('form', { className: 'hive-form', onSubmit: submit, 'aria-labelledby': headingId },
           h('div', { className: 'hive-grid-2' },
             h('div', { className: 'hive-field' },
               h('label', { className: 'hive-label', htmlFor: dnId }, t('displayName')),
               h('input', { id: dnId, name: 'displayName', className: 'hive-input', value: displayName, onChange: e => setDisplayName(e.target.value), required: true, maxLength: 80, autoComplete: 'off' })),
-            h('div', { className: 'hive-field' },
+            ownerless ? null : h('div', { className: 'hive-field' },
               h('label', { className: 'hive-label', htmlFor: brId }, t('devBranch')),
               h(BranchSelect, { t, id: brId, branches, value: devBranch, onChange: setDevBranch }),
               loadingBranches ? h('span', { className: 'hive-hint', role: 'status' }, t('loadingBranches')) : null)),
-          h('p', { className: 'hive-hint' }, t('branchHint')),
+          h('p', { className: 'hive-hint' }, ownerless ? t('noDevBranch') : t('branchHint')),
           error ? h('p', { className: 'hive-error', role: 'alert' }, error) : null,
           h('div', { className: 'hive-actions' },
             h('button', { type: 'submit', className: 'hive-btn hive-btn-primary', disabled: busy }, busy ? t('saving') : t('saveRepo')),

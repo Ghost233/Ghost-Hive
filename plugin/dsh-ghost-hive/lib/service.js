@@ -165,6 +165,35 @@ async function inspectWorkspaceForBinding(workspace, devBranch, signal) {
   return { ...gitFacts, branches, devBranch: branch }
 }
 
+async function inspectWorkspaceForCoordination(workspace, devBranch, signal) {
+  signal?.throwIfAborted()
+  const [gitFacts, branches] = await Promise.all([
+    inspectRepository(workspace.path),
+    listWorkspaceBranches(workspace.path),
+  ])
+  signal?.throwIfAborted()
+  if (gitFacts.gitRoot !== fs.realpathSync(workspace.path)) {
+    throw new Error(`工作区必须位于 Git 仓库根目录：${gitFacts.gitRoot}`)
+  }
+  if (gitFacts.empty) return { ...gitFacts, branches, devBranch: null }
+  if (typeof devBranch !== 'string' || devBranch.trim() === '') {
+    throw new Error('已有提交的协调工作区仍必须提供已有开发分支 devBranch；只有空仓库可免分支绑定。')
+  }
+  const branch = await validateDevBranch(workspace.path, devBranch)
+  signal?.throwIfAborted()
+  return { ...gitFacts, branches, devBranch: branch }
+}
+
+async function inspectWorkspaceForPromotion(workspace, signal) {
+  signal?.throwIfAborted()
+  const gitFacts = await inspectRepository(workspace.path)
+  signal?.throwIfAborted()
+  if (gitFacts.gitRoot !== fs.realpathSync(workspace.path)) {
+    throw new Error(`工作区必须位于 Git 仓库根目录：${gitFacts.gitRoot}`)
+  }
+  return gitFacts
+}
+
 /**
  * Authenticated Web Remote facade over the same HiveStore used by the agent tools.
  * Plain-JS SRC markers let the installed DSH API Gateway expose hive/* endpoints
@@ -681,10 +710,18 @@ export class HiveRemoteService extends TypertRemoteService {
       const spaceIdText = String(spaceId ?? '').trim()
       const space = this.store.getSpace(spaceIdText)
       if (!space) throw new Error(`空间不存在：${spaceIdText}`)
-      if (space.repo && !workspaceId) return { space: this.store.enableHomeRepo({ spaceId: spaceIdText }) }
+      if (space.homeRepoMode && space.homeRepo) this.store.assertHomeRepoBindable({ spaceId: spaceIdText })
+      if (space.repo) {
+        const boundWorkspaceId = typeof workspaceId === 'string' && workspaceId.trim() !== '' ? workspaceId.trim() : space.repo.workspaceId
+        const workspace = resolveRegisteredWorkspace(this.registry, boundWorkspaceId)
+        this.store.assertHomeRepoBindable({ spaceId: spaceIdText, workspace })
+        const repoFacts = await inspectWorkspaceForPromotion(workspace, signal)
+        verifyBindingSnapshot(this.registry, workspace)
+        return { space: this.store.enableHomeRepo({ spaceId: spaceIdText, workspace, repoFacts }) }
+      }
       const workspace = resolveRegisteredWorkspace(this.registry, workspaceId)
       this.store.assertHomeRepoBindable({ spaceId: spaceIdText, workspace })
-      const repoFacts = await inspectWorkspaceForBinding(workspace, devBranch, signal)
+      const repoFacts = await inspectWorkspaceForCoordination(workspace, devBranch, signal)
       verifyBindingSnapshot(this.registry, workspace)
       return { space: this.store.enableHomeRepo({ spaceId: spaceIdText, workspace, repoFacts }) }
     } catch (error) { throw toRemoteError(error) }
@@ -734,6 +771,9 @@ export class HiveRemoteService extends TypertRemoteService {
       if (!space) throw new Error(`空间不存在：${spaceIdText}`)
       const current = allSpaceRepos(space).find(repo => repo.workspaceId === workspaceId)
       if (!current) throw new Error(`空间「${space.name}」未绑定工作区 ${workspaceId}。`)
+      if (current.owner === null && typeof devBranch === 'string' && devBranch.trim() !== '') {
+        throw new Error('协调仓库没有开发分支，不能设置开发分支。')
+      }
       let branchFacts
       if (typeof devBranch === 'string' && devBranch.trim() !== '' && devBranch.trim() !== current.devBranch?.name) {
         signal?.throwIfAborted()

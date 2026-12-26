@@ -123,28 +123,35 @@ function validateDocument(document) {
       }
       workspaceIds.add(repo.workspaceId)
       workspacePaths.add(repo.workspacePath)
-      if (!repo.owner || typeof repo.owner.id !== 'string' || ownerIds.has(repo.owner.id)) {
-        throw new Error('dsh-ghost-hive: invalid or duplicate owner identity')
-      }
       if (repo.displayName !== undefined && (typeof repo.displayName !== 'string' || !repo.displayName.trim() || repo.displayName.length > 80)) {
         throw new Error('dsh-ghost-hive: invalid repository displayName')
       }
-      if (repo.owner.sessionId !== undefined && repo.owner.sessionId !== null && (typeof repo.owner.sessionId !== 'string' || repo.owner.sessionId === '')) {
-        throw new Error('dsh-ghost-hive: invalid owner sessionId')
-      }
-      ownerIds.add(repo.owner.id)
       const key = repositoryKey(repo)
       if (repoKeys.has(key)) throw new Error('dsh-ghost-hive: duplicate repository in space')
       repoKeys.add(key)
-      if (repo.owner.displayName !== undefined && (typeof repo.owner.displayName !== 'string' || repo.owner.displayName.trim() === '')) {
-        throw new Error('dsh-ghost-hive: invalid owner displayName')
-      }
-      validateOwnerText(repo.owner.displayName, 'displayName')
-      validateOwnerText(repo.owner.avatar, 'avatar')
-      validateOwnerText(repo.owner.responsibility, 'responsibility')
-      validateOwnerText(repo.owner.supplement, 'supplement')
-      if (repo.owner.revision !== undefined && (!Number.isInteger(repo.owner.revision) || repo.owner.revision < 0)) {
-        throw new Error('dsh-ghost-hive: invalid owner revision')
+      const ownerlessCoordination = space.homeRepoMode && repo === space.homeRepo && repo.owner === null
+      if (repo.owner === null) {
+        if (!ownerlessCoordination) throw new Error('dsh-ghost-hive: invalid or duplicate owner identity')
+        // An empty coordination repo has no development seat and therefore no branch.
+        if (repo.devBranch !== undefined && repo.devBranch !== null) throw new Error('dsh-ghost-hive: ownerless coordination repo cannot carry a dev branch')
+      } else {
+        if (!repo.owner || typeof repo.owner.id !== 'string' || ownerIds.has(repo.owner.id)) {
+          throw new Error('dsh-ghost-hive: invalid or duplicate owner identity')
+        }
+        if (repo.owner.sessionId !== undefined && repo.owner.sessionId !== null && (typeof repo.owner.sessionId !== 'string' || repo.owner.sessionId === '')) {
+          throw new Error('dsh-ghost-hive: invalid owner sessionId')
+        }
+        ownerIds.add(repo.owner.id)
+        if (repo.owner.displayName !== undefined && (typeof repo.owner.displayName !== 'string' || repo.owner.displayName.trim() === '')) {
+          throw new Error('dsh-ghost-hive: invalid owner displayName')
+        }
+        validateOwnerText(repo.owner.displayName, 'displayName')
+        validateOwnerText(repo.owner.avatar, 'avatar')
+        validateOwnerText(repo.owner.responsibility, 'responsibility')
+        validateOwnerText(repo.owner.supplement, 'supplement')
+        if (repo.owner.revision !== undefined && (!Number.isInteger(repo.owner.revision) || repo.owner.revision < 0)) {
+          throw new Error('dsh-ghost-hive: invalid owner revision')
+        }
       }
     }
   }
@@ -157,6 +164,7 @@ function normalizeDocument(document) {
   for (const space of document.spaces) {
     for (const repo of allSpaceRepos(space)) {
       const owner = repo.owner
+      if (owner === null) continue
       if (owner.displayName === undefined) owner.displayName = `${repo.repoName ?? space.name} 仓库负责人`
       if (owner.avatar === undefined) owner.avatar = DEFAULT_OWNER_AVATAR
       if (owner.responsibility === undefined) owner.responsibility = ''
@@ -186,6 +194,7 @@ export function resolveOwnerConfigTarget(space, { repository, workspaceId } = {}
     throw new HiveStoreError('INVALID_OWNER_SETTINGS', '负责人目标 repository 与 workspaceId 指向不同仓库。')
   }
   const target = selected[0] ?? primary
+  if (target.owner === null) throw new HiveStoreError('OWNER_NOT_APPLICABLE', '该协调仓库不设负责人，不能修改负责人配置。')
   if (!target.owner) throw new HiveStoreError('SPACE_NOT_BOUND', `空间「${space.name}」的目标仓库缺少负责人记录。`)
   return target
 }
@@ -233,12 +242,27 @@ export function openHiveStore(filePath, { now = () => new Date() } = {}) {
     }
   }
 
-  function createBinding(workspace, repoFacts) {
+  function createBinding(workspace, repoFacts, { coordination = false } = {}) {
     const workspacePath = path.resolve(workspace.path)
+    const now = new Date().toISOString()
+    const repoName = repoFacts?.repoName || path.basename(repoFacts?.gitRoot || workspacePath)
+    if (coordination && repoFacts?.empty === true) {
+      const { remote, account } = verifiedCoordinationIdentity(repoFacts)
+      return {
+        workspaceId: workspace.id,
+        workspaceTitle: workspace.title ?? path.basename(workspacePath),
+        workspacePath,
+        repoName,
+        displayName: repoName,
+        remote: structuredClone(remote),
+        account: structuredClone(account),
+        devBranch: null,
+        owner: null,
+        boundAt: now,
+      }
+    }
     if (!repoFacts?.devBranch?.name) throw new HiveStoreError('INVALID_DEV_BRANCH', '必须指定有效的开发分支。')
     if (!repoFacts?.account) throw new HiveStoreError('INVALID_ACCOUNT_FACTS', '缺少账号核对结果。')
-    const now = new Date().toISOString()
-    const repoName = repoFacts.repoName || path.basename(repoFacts.gitRoot || workspacePath)
     return {
       workspaceId: workspace.id,
       workspaceTitle: workspace.title ?? path.basename(workspacePath),
@@ -261,6 +285,21 @@ export function openHiveStore(filePath, { now = () => new Date() } = {}) {
       },
       boundAt: now,
     }
+  }
+
+  function verifiedCoordinationIdentity(repoFacts) {
+    const remote = repoFacts?.remote
+    const account = repoFacts?.account
+    if (!remote || remote.host?.toLowerCase() !== 'github.com'
+      || typeof remote.owner !== 'string' || !remote.owner.trim()
+      || typeof remote.repo !== 'string' || !remote.repo.trim()) {
+      throw new HiveStoreError('COORDINATION_IDENTITY_UNVERIFIED', '协调仓库缺少可核实的 GitHub 远端身份（owner/repo），未绑定。')
+    }
+    if (account?.status !== 'verified' || account.host !== 'github.com'
+      || typeof account.login !== 'string' || !account.login.trim()) {
+      throw new HiveStoreError('COORDINATION_IDENTITY_UNVERIFIED', '协调仓库账号身份尚未核实，未绑定；请先通过只读认证确认 GitHub 账号。')
+    }
+    return { remote: structuredClone(remote), account: structuredClone(account) }
   }
 
   function assertBindable({ spaceId, workspace }) {
@@ -401,6 +440,9 @@ export function openHiveStore(filePath, { now = () => new Date() } = {}) {
       const repo = allSpaceRepos(target).find(item => item.workspaceId === workspaceId)
       if (displayName !== undefined) repo.displayName = normalizeDisplayName(displayName, '仓库显示名')
       if (devBranch !== undefined) {
+        if (repo.owner === null) {
+          throw new HiveStoreError('INVALID_DEV_BRANCH', '协调仓库没有开发分支，不能设置开发分支。')
+        }
         if (!devBranch?.name || typeof devBranch.name !== 'string') {
           throw new HiveStoreError('INVALID_DEV_BRANCH', '必须指定有效的开发分支。')
         }
@@ -412,11 +454,25 @@ export function openHiveStore(filePath, { now = () => new Date() } = {}) {
     },
     enableHomeRepo({ spaceId, workspace, repoFacts }) {
       const { promoteExisting } = assertHomeRepoBindable({ spaceId, workspace })
-      const binding = promoteExisting ? null : createBinding(workspace, repoFacts)
+      let binding
+      if (promoteExisting) {
+        const existing = getSpace(spaceId).repo
+        const identity = verifiedCoordinationIdentity(repoFacts)
+        binding = {
+          ...existing,
+          repoName: repoFacts.repoName || existing.repoName,
+          remote: identity.remote,
+          account: identity.account,
+          devBranch: null,
+          owner: null,
+        }
+      } else {
+        binding = createBinding(workspace, repoFacts, { coordination: true })
+      }
       const next = structuredClone(document)
       const target = next.spaces.find(item => item.id === spaceId)
       target.homeRepoMode = true
-      target.homeRepo = promoteExisting ? target.repo : binding
+      target.homeRepo = binding
       target.repo = null
       target.businessRepos = []
       target.updatedAt = new Date().toISOString()
@@ -449,6 +505,7 @@ export function openHiveStore(filePath, { now = () => new Date() } = {}) {
         ? repos.find(item => item.workspaceId === workspaceId)
         : space.repo
       if (!repo) throw new HiveStoreError('REPOSITORY_NOT_FOUND', `空间「${space.name}」未绑定工作区 ${workspaceId ?? '(未指定)'}。`)
+      if (repo.owner === null) throw new HiveStoreError('OWNER_NOT_APPLICABLE', '该协调仓库不设负责人，不能登记负责人会话。')
       const trimmed = typeof sessionId === 'string' ? sessionId.trim() : ''
       if (!trimmed) throw new HiveStoreError('INVALID_OWNER_SESSION', '负责人原生会话 ID 不能为空。')
       const current = repo.owner.sessionId
@@ -469,6 +526,11 @@ export function openHiveStore(filePath, { now = () => new Date() } = {}) {
     updateOwnerSettings({ spaceId, repository, workspaceId, displayName, avatar, responsibility, supplement }) {
       const space = getSpace(spaceId)
       if (!space) throw new HiveStoreError('SPACE_NOT_FOUND', `空间不存在：${spaceId}`)
+      const primary = space.homeRepoMode ? space.homeRepo : space.repo
+      if (!primary) throw new HiveStoreError('SPACE_NOT_BOUND', `空间「${space.name}」尚未绑定工作区。`)
+      if (repository === undefined && workspaceId === undefined && primary.owner === null) {
+        throw new HiveStoreError('OWNER_NOT_APPLICABLE', '该协调仓库不设负责人，不能修改负责人配置。')
+      }
       if ([displayName, avatar, responsibility, supplement].every(value => value === undefined)) {
         throw new HiveStoreError('INVALID_OWNER_SETTINGS', '至少提供一项负责人配置：显示名称、头像、职责或补充提示。')
       }

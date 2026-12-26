@@ -243,6 +243,28 @@ test('worktree preparation rejects a cleared execution before creating a registr
   assert.equal((await git(fixture.checkout, ['branch', '--list', 'issue/21-*'])).stdout, '')
 })
 
+test('a converted single repo cannot prepare a business worktree for its historical started intake, even with an explicit start point', async t => {
+  const fixture = await initFixture()
+  t.after(() => fs.rmSync(fixture.root, { recursive: true, force: true }))
+  const single = makeSpace(fixture.checkout)
+  const converted = {
+    ...single,
+    homeRepoMode: true,
+    homeRepo: { ...single.repo, owner: null, devBranch: null },
+    repo: null,
+    businessRepos: [],
+  }
+  const intake = makeIntake({ number: 12, title: 'old single task' })
+  const store = openWorktreeStore(path.join(fixture.root, 'state', 'worktrees.json'))
+  const refsBefore = (await git(fixture.checkout, ['show-ref'])).stdout
+  const statusBefore = (await git(fixture.checkout, ['status', '--porcelain=v1', '--untracked-files=all'])).stdout
+  await rejectsWith(prepareIssueWorktree(prepareOptions(fixture, { space: converted, intake, store, startPoint: fixture.devTip })), 'COORDINATION_REPO_NOT_BUSINESS')
+  assert.deepEqual(store.list(), [])
+  assert.equal(fs.existsSync(path.join(fixture.checkout, '.worktree')), false)
+  assert.equal((await git(fixture.checkout, ['show-ref'])).stdout, refsBefore)
+  assert.equal((await git(fixture.checkout, ['status', '--porcelain=v1', '--untracked-files=all'])).stdout, statusBefore)
+})
+
 test('prepares one in-repo worktree from the fetched remote dev tip and leaves the main checkout unchanged', async (t) => {
   const fixture = await initFixture()
   t.after(() => fs.rmSync(fixture.root, { recursive: true, force: true }))

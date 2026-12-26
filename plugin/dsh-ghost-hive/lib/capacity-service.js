@@ -16,6 +16,7 @@ import { spaceLifecycleOf } from './lifecycle.js'
 import { planResume, resumeDispatchMetadata, planManualGate, summarizeUserTurns, boardContinueAutomaticIds } from './resume-guidance.js'
 import { readGitHubIssue } from './github-issue.js'
 import { beginOfflineWork, reconcileReconnect, reconcileOutcome, readWorktreeFacts, receiptsFromExecution, isGithubUnavailable } from './offline.js'
+import { allSpaceRepos, repositoryKey } from './multi-repo.js'
 
 /**
  * T44b pre-prompt capacity gate (reuses the accepted #22/T26 beforePrompt
@@ -100,7 +101,29 @@ export function createCapacityService(ctx, deps, config = {}) {
     if (!space) throw new Error(`空间不存在：${record.spaceId}`)
     const repo = allSpaceRepos(space).find(candidate => repositoryKey(candidate) === record.repoKey)
     if (!repo) throw new Error(`空间「${space.name}」未绑定工单仓库 ${record.repoKey}。`)
+    if (space.homeRepoMode && (repo === space.homeRepo || repo.owner === null)) {
+      const error = new Error(`协调仓 ${repo.displayName ?? repo.repoName} 不承担业务开发，不能调度历史工单 ${record.repoKey}#${record.number}。`)
+      error.code = 'COORDINATION_REPO_NOT_BUSINESS'
+      throw error
+    }
     return { ...space, repo }
+  }
+
+  // The ready queue is still derived from persisted takeovers, but records whose
+  // repo was converted into this space's coordination repo are history only.
+  // They remain readable in the intake store; the scheduler never sees them as
+  // business candidates or offers them in a settings preview.
+  const schedulableIntakeStore = {
+    listTakeovers: () => {
+      const records = intakeStore.listTakeovers()
+      if (!Array.isArray(records)) return records
+      return records.filter(record => {
+        const space = deps.store?.getSpace?.(record.spaceId)
+        if (!space?.homeRepoMode || !space.homeRepo) return true
+        const repo = allSpaceRepos(space).find(candidate => repositoryKey(candidate) === record.repoKey)
+        return !repo || (repo !== space.homeRepo && repo.owner !== null)
+      })
+    },
   }
 
   const nativeServices = deps.nativeServices ?? (() => ({ sessionController: ctx.get('sessionController'), agents: ctx.get('agents'), subagents: ctx.get('subagents'), jobs: ctx.get('jobs') }))
@@ -373,7 +396,7 @@ export function createCapacityService(ctx, deps, config = {}) {
         }
       }
   const capacityBackfill = (hasNative || typeof config.capacityDispatchOverride === 'function') ? openCapacityBackfill({
-    intakeStore,
+    intakeStore: schedulableIntakeStore,
     executionStore,
     capacity: Number.isSafeInteger(config.capacity) ? config.capacity : 10,
     paused: settings ? settings.paused() : false,

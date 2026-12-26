@@ -73,6 +73,9 @@ export function resolveIssueOwner(space, { issueNumber, kind = 'business', repos
   } else if (space.homeRepoMode) {
     if (!repository) throw new HiveStoreError('TARGET_REPOSITORY_REQUIRED', 'Home Repo 空间解析业务单时必须显式指定目标业务仓（完整 owner/repo 或 workspaceId）。')
     repo = resolveRepository(space, repository)
+    if (repo === space.homeRepo) {
+      throw new HiveStoreError('COORDINATION_REPO_NOT_BUSINESS', `协调仓 ${displayRepository(repo)} 只承载主单和整体协调，不能作为业务开发仓库。`)
+    }
   } else {
     repo = resolveRepository(space, repository)
   }
@@ -87,6 +90,6 @@ export function resolveIssueOwner(space, { issueNumber, kind = 'business', repos
     workspaceId: repo.workspaceId,
     workspacePath: repo.workspacePath,
     devBranch: repo.devBranch?.name ?? null,
-    ownerId: repo.owner.id,
+    ownerId: repo.owner?.id ?? null,
   }
 }

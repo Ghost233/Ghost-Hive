@@ -237,6 +237,7 @@ export function createExchangeService({ ctx, store, stateDir, executionStore, in
       try { repo = resolveRepository(space, text) } catch { repo = null }
     }
     if (repo) {
+      if (repo.owner === null) throw new ExchangeError('REPO_OWNER_NOT_APPLICABLE', `仓库 ${repo.displayName ?? repo.repoName} 是协调仓，不设负责人，不能作为交流目标。`)
       if (!repo.owner?.sessionId) throw new ExchangeError('TARGET_SESSION_UNAVAILABLE', `仓库 ${repo.displayName ?? repo.repoName} 的负责人会话尚未创建；请先通过 hive_consult_owner 建立负责人。`)
       assertTargetLive(space, repo.owner.sessionId, null, '负责人')
       return { kind: 'owner', sessionId: repo.owner.sessionId, ticket: null, repoKey: repositoryKey(repo), worktreePath: null, ownerId: repo.owner.id, workspaceId: repo.workspaceId }
@@ -761,7 +762,7 @@ export function createExchangeService({ ctx, store, stateDir, executionStore, in
       const sessionIds = new Set(exchanges.flatMap(item => [item.originSessionId, item.targetSessionId]))
       return {
         spaceId,
-        repositoryOwners: allSpaceRepos(space).map(repo => ({ workspaceId: repo.workspaceId, displayName: repo.displayName, ownerId: repo.owner.id, ownerSessionId: repo.owner.sessionId ?? null })),
+        repositoryOwners: allSpaceRepos(space).map(repo => ({ workspaceId: repo.workspaceId, displayName: repo.displayName, ownerId: repo.owner?.id ?? null, ownerSessionId: repo.owner?.sessionId ?? null })),
         executors: allExecutions(space).filter(record => record.sessionId).map(record => ({ sessionId: record.sessionId, ticket: record.issueKey, worktreePath: record.worktreePath, seat: record.seats.at(-1)?.status ?? null })),
         pendingCount: exchanges.filter(item => item.status !== 'reply-routed' && item.status !== 'escalated').length,
         escalations: ledger.escalations.filter(item => exchanges.some(exchange => exchange.exchangeId === item.exchangeId)).map(item => structuredClone(item)),

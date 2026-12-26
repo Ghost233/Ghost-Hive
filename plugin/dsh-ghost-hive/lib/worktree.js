@@ -400,6 +400,7 @@ function assertStartState({ space, intake, repo }) {
   if (!repo || typeof repo.workspacePath !== 'string') {
     throw new WorktreePreparationError('SPACE_NOT_BOUND', '空间尚未绑定工作区，不能准备工作树。')
   }
+  assertBusinessDevelopmentRepo(space, repo)
   if (!intake || intake.spaceId !== space.id || intake.takeover?.state !== 'taken-over') {
     throw new WorktreePreparationError('INTAKE_REQUIRED', '工单尚未由该空间接管，不能准备工作树。')
   }
@@ -498,6 +499,13 @@ function resolveIssueRepo(space, intake) {
     throw new WorktreePreparationError('REPO_NOT_BOUND', `空间「${space?.name ?? space?.id}」未绑定工单仓库 ${intake?.repoKey}；不能准备迭代分支或工作树。`)
   }
   return match
+}
+
+/** A coordination repo owns the main issue but never a business worktree or iteration branch. */
+function assertBusinessDevelopmentRepo(space, repo) {
+  if (space?.homeRepoMode && (repo === space.homeRepo || repo.workspaceId === space.homeRepo?.workspaceId || repo.owner === null)) {
+    throw new WorktreePreparationError('COORDINATION_REPO_NOT_BUSINESS', `协调仓 ${repo.displayName ?? repo.repoName ?? repo.workspaceId} 不承担业务开发，不能准备工作树或迭代分支；未写入 Git 或工作树。`)
+  }
 }
 
 async function repositoryIdentity(exec, repoPath) {
@@ -603,6 +611,7 @@ export async function ensureIterationBranch({
 }) {
   if (!store || typeof store.find !== 'function') throw new WorktreePreparationError('ITERATION_STORE_REQUIRED', '缺少迭代登记存储，不能准备集成分支。')
   const targetRepo = repo ?? resolveIssueRepo(space, intake)
+  assertBusinessDevelopmentRepo(space, targetRepo)
   const repoPath = canonical(targetRepo.workspacePath)
   const top = await gitOrThrow(exec, repoPath, ['rev-parse', '--show-toplevel'], 'WORKSPACE_NOT_ROOT', '工作区不是 Git 仓库根目录')
   if (canonical(top) !== repoPath) throw new WorktreePreparationError('WORKSPACE_NOT_ROOT', `工作区必须是 Git 仓库根目录：${repoPath}`)
@@ -663,6 +672,7 @@ export async function ensureIterationBranch({
 export async function syncIterationBranch({ space, intake, store, exec = execFileAsync, env = process.env, repo = null }) {
   if (!store || typeof store.find !== 'function') throw new WorktreePreparationError('ITERATION_STORE_REQUIRED', '缺少迭代登记存储，不能同步集成分支。')
   const targetRepo = repo ?? resolveIssueRepo(space, intake)
+  assertBusinessDevelopmentRepo(space, targetRepo)
   const repoPath = canonical(targetRepo.workspacePath)
   const repoIdentity = await repositoryIdentity(exec, repoPath)
   const main = mainIssueIdentity(intake)

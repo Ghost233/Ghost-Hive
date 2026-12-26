@@ -91,7 +91,7 @@ test('enableHomeRepo designates a coordination workspace on an unbound space and
   )
 })
 
-test('an existing #16 single-repo space is promoted to Home Repo mode preserving its owner identity and dev branch', (t) => {
+test('an existing single-repo space is converted in place and its prior owner and dev branch no longer apply', (t) => {
   const root = tempDir()
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
   const file = path.join(root, 'spaces.json')
@@ -102,14 +102,16 @@ test('an existing #16 single-repo space is promoted to Home Repo mode preserving
   const beforeUpgrade = fs.readFileSync(file, 'utf8')
   assert.equal(JSON.parse(beforeUpgrade).spaces[0].homeRepoMode, false)
 
-  const promoted = store.enableHomeRepo({ spaceId: space.id })
+  const promoted = store.enableHomeRepo({ spaceId: space.id, workspace: workspace('ws-1', path.join(root, 'one')), repoFacts: repoFacts({ gitRoot: path.join(root, 'one') }) })
   assert.equal(promoted.homeRepoMode, true)
   assert.equal(promoted.repo, null)
-  assert.equal(promoted.homeRepo.owner.id, ownerId)
-  assert.equal(promoted.homeRepo.devBranch.name, 'dev')
+  assert.equal(promoted.homeRepo.owner, null)
+  assert.equal(promoted.homeRepo.devBranch, null)
+  assert.notEqual(bound.repo.owner.id, ownerId + '-reused')
 
   const reopened = openHiveStore(file)
-  assert.equal(reopened.getSpace(space.id).homeRepo.owner.id, ownerId)
+  assert.equal(reopened.getSpace(space.id).homeRepo.owner, null)
+  assert.equal(reopened.getSpace(space.id).homeRepo.devBranch, null)
   assert.equal(reopened.listSpaces().length, 1)
 })
 

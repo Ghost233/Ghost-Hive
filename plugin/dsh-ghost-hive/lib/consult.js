@@ -144,7 +144,10 @@ async function isOwnerDescendant(ctx, ownerSessionId, fromSessionId) {
 export async function assertOwnerConfigSource({ ctx, space, fromSessionId, repository, workspaceId }) {
   const repos = allSpaceRepos(space ?? {})
   const primary = space?.homeRepoMode ? space?.homeRepo : space?.repo
-  if (!primary?.owner || repos.length === 0) throw new ConsultError('SPACE_NOT_BOUND', '空间尚未绑定工作区，无法配置负责人。')
+  if (!primary || repos.length === 0) throw new ConsultError('SPACE_NOT_BOUND', '空间尚未绑定工作区，无法配置负责人。')
+  if (repository === undefined && workspaceId === undefined && !primary.owner) {
+    throw new ConsultError('OWNER_NOT_APPLICABLE', '协调仓库不设负责人，不能修改负责人配置。')
+  }
   if (!fromSessionId) throw new ConsultError('INVALID_SOURCE', '缺少原生调用会话身份，无法确认来源工作区。')
   let target
   try { target = resolveOwnerConfigTarget(space, { repository, workspaceId }) } catch (error) {
@@ -210,6 +213,12 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
     ownerSpaceBySession.set(sessionId, spaceId)
     ownerMappingVersion += 1
   }
+  function forgetOwnerSession(sessionId) {
+    const id = String(sessionId ?? '')
+    const existed = ownerSessions.delete(id) || ownerSpaceBySession.delete(id) || ownerRepoBySession.delete(id)
+    seenRecallPrompts.delete(id)
+    if (existed) ownerMappingVersion += 1
+  }
   function primaryMemoryRepo(space) {
     return space.repo ?? space.homeRepo ?? allSpaceRepos(space)[0] ?? null
   }
@@ -253,14 +262,14 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
   // and a previous ledger value must never relax this after a restart. Ordinary
   // sessions are left untouched.
   function resolveOwnerPolicy(sessionId) {
-    return ownerSpaceBySession.has(String(sessionId ?? '')) ? 'off' : 'normal'
+    return currentOwnerRepo(String(sessionId ?? '')) ? 'off' : 'normal'
   }
   // policy.mjs getOwnPolicy checks overrides BEFORE resolvers, so an existing
   // normal/read-only override for the owner would mask the resolver's off.
   // Verify the effective policy and, when needed, use the plugin's own
   // setSessionPolicy, verifying the result took effect.
   function enforceOwnerPolicies(memoryService) {
-    const ownerIds = [...ownerSpaceBySession.keys()]
+    const ownerIds = [...ownerSpaceBySession.keys()].filter(sessionId => currentOwnerRepo(sessionId) !== null)
     if (ownerIds.length === 0) return { applied: true, via: policyResolver?.via ?? null, mode: 'resolver' }
     if (typeof memoryService.getSessionPolicy !== 'function') {
       return { applied: false, via: policyResolver?.via ?? null, mode: 'degraded', error: '记忆服务无法读取实际会话策略，不能确认 off 生效' }
@@ -412,7 +421,11 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
     if (typeof selector !== 'string' || selector.trim() === '') {
       throw new ConsultError('TARGET_REPOSITORY_REQUIRED', `Home Repo 空间「${space.name}」咨询负责人时必须指定仓库（workspaceId 或完整 owner/repo）。`)
     }
-    return resolveRepository(space, selector)
+    const repo = resolveRepository(space, selector)
+    if (!repo.owner) {
+      throw new ConsultError('REPO_OWNER_NOT_APPLICABLE', `仓库「${repo.displayName}」是协调仓，不设仓库负责人，不能作为咨询目标。`)
+    }
+    return repo
   }
 
   // Re-inject the owner charter only when the persisted profile revision
@@ -475,6 +488,7 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
     if (existing !== null) {
       if (!workspace.sessionIds?.includes(existing)) throw new ConsultError('OWNER_SESSION_UNAVAILABLE', '负责人会话已不属于绑定工作区，请先核对。')
       ownerSessions.set(existing, spaceId)
+      rememberOwnerSession(existing, spaceId, repo)
       const memory = await memoryDecision(space, existing, repo, opEpoch)
       await applyOwnerCharter(space, repo, existing, { strict: false, memory, opEpoch })
       return { space, ownerSessionId: existing, createdSession: false, memory }
@@ -491,6 +505,7 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
     await applyOwnerCharter(space, repo, ownerSessionId, { strict: true, memory, opEpoch })
     store.setOwnerSession({ spaceId, sessionId: ownerSessionId, workspaceId: repo.workspaceId })
     ownerSessions.set(ownerSessionId, spaceId)
+    rememberOwnerSession(ownerSessionId, spaceId, repo)
     persist()
     return { space, ownerSessionId, createdSession: true, memory }
   }
@@ -607,6 +622,11 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
     // Older pending replies predate repositoryWorkspaceId; the consult record is authoritative.
     // Coordinator handoffs (#33) reply to the calling coordination workspace, not the consulted repo's.
     const consultRecord = ledger.consults[reply.consultId]
+    const replyingOwner = currentOwnerRepo(reply.fromSessionId)
+    if (!replyingOwner || (consultRecord?.ownerId && replyingOwner.owner?.id !== consultRecord.ownerId)
+      || (consultRecord?.repositoryWorkspaceId && replyingOwner.workspaceId !== consultRecord.repositoryWorkspaceId)) {
+      throw new ConsultError('OWNER_SESSION_UNAVAILABLE', '原负责人会话已失效或其仓库归属已变化，拒绝路由答复。')
+    }
     const targetWorkspaceId = consultRecord?.targetWorkspaceId ?? reply.repositoryWorkspaceId ?? consultRecord?.repositoryWorkspaceId ?? space?.repo?.workspaceId
     const targetRepo = space && allSpaceRepos(space).find(item => item.workspaceId === targetWorkspaceId)
     const target = targetRepo && ctx.workspaceRegistry.get(targetWorkspaceId)
@@ -665,6 +685,10 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
   }
 
   async function handleOwnerAssistant(sessionId, event, envelopes, opEpoch = epoch) {
+    if (!currentOwnerRepo(sessionId)) {
+      forgetOwnerSession(sessionId)
+      return
+    }
     for (const envelope of envelopes) {
       assertCurrentEpoch(opEpoch)
       const consultId = typeof envelope.consultId === 'string' ? envelope.consultId : ''
@@ -700,6 +724,10 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
   ctx.on('session/event', (session, event) => {
     const spaceId = ownerSessions.get(session.id)
     if (spaceId === undefined || event.type !== 'assistant/message') return
+    if (!currentOwnerRepo(session.id)) {
+      forgetOwnerSession(session.id)
+      return
+    }
     const text = messageText(event.data?.message)
     if (!text.includes('HIVE-REPLY')) return
     const envelopes = parseEnvelopes(text, 'HIVE-REPLY')
@@ -709,13 +737,20 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
   const seenRecallPrompts = new Map() // sessionId -> last recalled prompt text
   function currentOwnerRepo(sessionId) {
     const space = store.getSpace(ownerSpaceBySession.get(sessionId))
-    if (!space) return null
+    if (!space) { forgetOwnerSession(sessionId); return null }
     const repos = allSpaceRepos(space)
     const byKey = ownerRepoBySession.get(sessionId)
     const repo = repos.find(item => byKey && repositoryKey(item) === byKey) ?? repos.find(item => item.owner?.sessionId === sessionId)
-    if (!repo || repo.owner?.sessionId !== sessionId) return null
+    // While a newly created owner session is still being prepared, its profile
+    // exists before setOwnerSession persists the native ID. A converted or
+    // removed owner has no owner profile at all and is always invalid.
+    if (!repo?.owner || (repo.owner.sessionId !== null && repo.owner.sessionId !== sessionId)) { forgetOwnerSession(sessionId); return null }
     const workspace = ctx.workspaceRegistry.get(repo.workspaceId)
-    return matchesBinding(ctx.workspaceRegistry, workspace, repo) && workspace.sessionIds?.includes(sessionId) ? repo : null
+    if (!matchesBinding(ctx.workspaceRegistry, workspace, repo) || !workspace.sessionIds?.includes(sessionId)) {
+      forgetOwnerSession(sessionId)
+      return null
+    }
+    return repo
   }
   function currentOwnerSpace(sessionId) {
     return currentOwnerRepo(sessionId) ? store.getSpace(ownerSpaceBySession.get(sessionId)) : null
@@ -740,6 +775,8 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
     try {
       if (opEpoch !== epoch || decision?.kind !== 'enter' || !memoryAdapter) return decision
       const sessionId = String(agent?.session?.id ?? '')
+      if (!ownerSpaceBySession.has(sessionId)) return decision
+      if (!currentOwnerRepo(sessionId)) return decision
       const spaceId = ownerSpaceBySession.get(sessionId)
       if (spaceId === undefined) return decision
       const promptText = promptTextOf(messages)
@@ -850,7 +887,10 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
       })
     },
     ensureMemoryEnforcement,
-    spaceForOwnerSession(sessionId) { return ownerSpaceBySession.get(String(sessionId ?? '')) ?? null },
+    spaceForOwnerSession(sessionId) {
+      const id = String(sessionId ?? '')
+      return currentOwnerRepo(id) ? ownerSpaceBySession.get(id) ?? null : null
+    },
     memoryOverview() {
       return {
         adapterConfigured: memoryAdapter?.configured === true,
@@ -880,7 +920,7 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
         owner: primary?.owner
           ? { id: primary.owner.id, sessionId: primary.owner.sessionId, ...ownerProfile(primary.owner) }
           : null,
-        repositories: allSpaceRepos(space).map(repo => ({ workspaceId: repo.workspaceId, displayName: repo.displayName, ownerId: repo.owner.id, ownerSessionId: repo.owner.sessionId })),
+        repositories: allSpaceRepos(space).map(repo => ({ workspaceId: repo.workspaceId, displayName: repo.displayName, ownerId: repo.owner?.id ?? null, ownerSessionId: repo.owner?.sessionId ?? null })),
         formalSlotUsed: false,
         pendingCount: consults.filter(item => item.status !== 'answered').length,
         pendingReplyCount: replies.filter(item => item.routed !== true).length,

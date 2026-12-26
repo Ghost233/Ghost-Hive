@@ -22,6 +22,7 @@ function fakeGit({ toplevel, origin, branches = {}, refs = {}, config = {}, ghRe
     if (rest.join(' ') === 'rev-parse --show-toplevel') return { stdout: toplevel + '\n', stderr: '', code: 0 }
     if (rest.join(' ') === 'branch --show-current') return { stdout: (branches.current ?? 'main') + '\n', stderr: '', code: 0 }
     if (rest.join(' ') === 'config --get remote.origin.url') return { stdout: origin ? origin + '\n' : '', stderr: '', code: origin ? 0 : 1 }
+    if (rest.join(' ') === 'rev-parse --verify --quiet HEAD^{commit}') return { stdout: HEAD + '\n', stderr: '', code: 0 }
     if (rest[0] === 'check-ref-format') {
       const value = rest.at(-1)
       return { stdout: '', stderr: '', code: value.includes(' ') ? 1 : 0 }

@@ -444,7 +444,16 @@ test('Home Repo consultations target one bound repository and reject missing, fo
   } })
   try {
     // Promote the bound single repo to coordination, then bind an out-of-tree business repo.
-    h.store.enableHomeRepo({ spaceId: h.spaceId })
+    h.store.enableHomeRepo({
+      spaceId: h.spaceId,
+      workspace: { id: 'ws-alpha', title: 'Alpha 工作区', path: path.join(h.root, 'ws-alpha') },
+      repoFacts: {
+        gitRoot: path.join(h.root, 'ws-alpha'),
+        repoName: 'service-alpha',
+        remote: { name: 'origin', url: 'https://github.com/acme-org/service-alpha.git', host: 'github.com', owner: 'acme-org', repo: 'service-alpha' },
+        account: { status: 'verified', login: 'alice', host: 'github.com' },
+      },
+    })
     h.workspaceMembers.set('ws-biz', new Set(['session-biz-asker']))
     h.store.bindWorkspace({
       spaceId: h.spaceId,
@@ -478,7 +487,7 @@ test('Home Repo consultations target one bound repository and reject missing, fo
     assert.equal(record.ownerId, h.store.getSpace(h.spaceId).businessRepos[0].owner.id)
     const bound = h.store.getSpace(h.spaceId).businessRepos[0]
     assert.equal(typeof bound.owner.sessionId, 'string')
-    assert.equal(h.store.getSpace(h.spaceId).homeRepo.owner.sessionId, null)
+    assert.equal(h.store.getSpace(h.spaceId).homeRepo.owner, null)
     const created = h.calls.find(call => call.type === 'create')
     assert.equal(created.workspaceId, 'ws-biz')
     const status = h.service.getStatus(h.spaceId)
@@ -498,7 +507,7 @@ test('Home Repo consultations target one bound repository and reject missing, fo
     const routed = h.calls.filter(call => call.type === 'prompt').at(-1)
     assert.equal(routed.request.sessionId, 'session-biz-asker')
     assert.match(JSON.stringify(routed.request.content), /多仓业务答复/)
-    assert.equal(h.store.getSpace(h.spaceId).homeRepo.owner.sessionId, null)
+    assert.equal(h.store.getSpace(h.spaceId).homeRepo.owner, null)
     const configDir = path.join(h.root, 'ws-biz', '.openviking')
     fs.mkdirSync(configDir, { recursive: true })
     fs.writeFileSync(path.join(configDir, 'config.local.json'), JSON.stringify({ version: 1, recall: { enabled: false } }))

@@ -120,7 +120,7 @@ const issueOwnerSchema = {
     workspaceId: { type: 'string', required: true },
     workspacePath: { type: 'string', required: true },
     devBranch: { type: 'string' },
-    ownerId: { type: 'string', required: true },
+    ownerId: { type: 'string' },
   },
 }
 
@@ -160,13 +160,18 @@ function formatBranch(branch) {
 }
 function renderRepoLines(repo) {
   const owner = repo.owner
+  const ownerless = owner === null
   return [
     `远端：${repo.remote ? `${repo.remote.url}${repo.remote.owner ? ` · owner=${repo.remote.owner}` : ''}` : '未配置 origin'}`,
     `账号：${formatAccount(repo.account)}`,
-    `开发分支：${formatBranch(repo.devBranch)}`,
-    `负责人：${owner.avatar ? `${owner.avatar} ` : ''}${owner.displayName}（${owner.id}）· 配置 v${owner.revision ?? 0} · ${owner.sessionId ? `会话 ${owner.sessionId}（可在原生工作区列表直接打开）` : '会话未创建（首次咨询时创建）'}`,
-    `负责人职责：${owner.responsibility || '默认（调查分析与技术咨询，不占正式工单）'}`,
-    `补充提示：${owner.supplement || '未设置'}`,
+    ownerless ? '开发分支：不适用（空协调仓无需开发分支）' : `开发分支：${formatBranch(repo.devBranch)}`,
+    ownerless
+      ? '负责人：不设（协调仓只承载主单与关联，无开发席位）'
+      : `负责人：${owner.avatar ? `${owner.avatar} ` : ''}${owner.displayName}（${owner.id}）· 配置 v${owner.revision ?? 0} · ${owner.sessionId ? `会话 ${owner.sessionId}（可在原生工作区列表直接打开）` : '会话未创建（首次咨询时创建）'}`,
+    ...(ownerless ? [] : [
+      `负责人职责：${owner.responsibility || '默认（调查分析与技术咨询，不占正式工单）'}`,
+      `补充提示：${owner.supplement || '未设置'}`,
+    ]),
     `工作区：${repo.workspaceTitle}（${repo.workspaceId}）· ${repo.workspacePath}`,
   ]
 }
@@ -277,6 +282,30 @@ async function inspectWorkspaceRepo(workspace, devBranch, signal) {
     throw new Error(`工作区必须位于 Git 仓库根目录：${gitFacts.gitRoot}`)
   }
   return { ...gitFacts, devBranch: branch }
+}
+async function inspectCoordinationWorkspaceRepo(workspace, devBranch, signal) {
+  signal?.throwIfAborted()
+  const gitFacts = await inspectRepository(workspace.path)
+  signal?.throwIfAborted()
+  if (gitFacts.gitRoot !== fs.realpathSync(workspace.path)) {
+    throw new Error(`工作区必须位于 Git 仓库根目录：${gitFacts.gitRoot}`)
+  }
+  if (gitFacts.empty) return { ...gitFacts, devBranch: null }
+  if (typeof devBranch !== 'string' || devBranch.trim() === '') {
+    throw new Error('已有提交的协调工作区仍必须提供已有开发分支 devBranch；只有空仓库可免分支绑定。')
+  }
+  const branch = await validateDevBranch(workspace.path, devBranch)
+  signal?.throwIfAborted()
+  return { ...gitFacts, devBranch: branch }
+}
+async function inspectPromotedWorkspaceRepo(workspace, signal) {
+  signal?.throwIfAborted()
+  const gitFacts = await inspectRepository(workspace.path)
+  signal?.throwIfAborted()
+  if (gitFacts.gitRoot !== fs.realpathSync(workspace.path)) {
+    throw new Error(`工作区必须位于 Git 仓库根目录：${gitFacts.gitRoot}`)
+  }
+  return gitFacts
 }
 function renderDependencyDetails(item) {
   const lines = []
@@ -1048,25 +1077,30 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   }))
   svc('tools').register(defineTool({
     name: 'hive_enable_home_repo',
-    description: 'Enable Home Repo mode on a space and designate its coordination workspace. If the space is already bound to a single repository, that repository is promoted to the coordination repo (preserving its owner identity and dev branch). Otherwise binds the given existing native workspace as the coordination repo. Business repositories can only be bound afterwards.',
+    description: 'Enable Home Repo mode on a space and designate its coordination workspace. If the space is already bound to a single repository, that repository is converted in place to an ownerless coordination repo after its GitHub identity is verified; its tasks, sessions and history are retained, and it no longer accepts business development or consultations. Otherwise binds the given existing native workspace as the coordination repo. Business repositories can only be bound afterwards.',
     parameters: {
       spaceId: { type: 'string', required: true, description: 'Target space ID' },
       workspaceId: { type: 'string', description: 'Exact ID of an existing native DSH workspace to serve as the coordination repo. Optional when promoting an already-bound single repo.' },
       workspacePath: { type: 'string', description: 'Exact directory of an existing native DSH workspace to serve as the coordination repo. Provide either workspaceId or workspacePath for an unbound space.' },
-      devBranch: { type: 'string', description: 'Existing development branch for the coordination repo (required unless promoting an already-bound single repo).' },
+      devBranch: { type: 'string', description: 'Existing development branch for the coordination repo (required for a non-empty fresh coordination repo; omit for an empty repo).' },
     },
     output: {
       schema: { type: 'object', additionalProperties: false, properties: { space: { ...spaceSchema, required: true } } },
-      render: (_args, value) => [{ type: 'text', text: `已启用 Home Repo 多仓模式并指定协调工作区。\n${renderSpace(value.space)}` }],
+      render: (_args, value) => [{ type: 'text', text: `${value.space.homeRepo?.owner === null ? '已启用 Home Repo 多仓模式；协调仓库不设开发分支或负责人，原任务和会话记录保留。' : '已启用 Home Repo 多仓模式并指定协调工作区。'}\n${renderSpace(value.space)}` }],
     },
     async execute(args, exec) {
       const hasWorkspace = (typeof args.workspaceId === 'string' && args.workspaceId.trim() !== '') || (typeof args.workspacePath === 'string' && args.workspacePath.trim() !== '')
-      const workspace = hasWorkspace ? resolveWorkspace(svc('workspaceRegistry'), args) : undefined
       const spaceId = args.spaceId.trim()
+      const existing = store.getSpace(spaceId)
+      const workspace = hasWorkspace ? resolveWorkspace(svc('workspaceRegistry'), args) : undefined
       const { promoteExisting } = store.assertHomeRepoBindable({ spaceId, workspace })
-      if (promoteExisting) return { space: store.enableHomeRepo({ spaceId }) }
-      if (typeof args.devBranch !== 'string' || args.devBranch.trim() === '') throw new Error('指定新的协调工作区时必须提供已有开发分支 devBranch。')
-      const repoFacts = await inspectWorkspaceRepo(workspace, args.devBranch, exec?.signal)
+      if (promoteExisting) {
+        const boundWorkspace = workspace ?? resolveWorkspace(svc('workspaceRegistry'), { workspaceId: existing.repo.workspaceId })
+        const repoFacts = await inspectPromotedWorkspaceRepo(boundWorkspace, exec?.signal)
+        verifyBindingSnapshot(svc('workspaceRegistry'), boundWorkspace)
+        return { space: store.enableHomeRepo({ spaceId, workspace: boundWorkspace, repoFacts }) }
+      }
+      const repoFacts = await inspectCoordinationWorkspaceRepo(workspace, args.devBranch, exec?.signal)
       verifyBindingSnapshot(svc('workspaceRegistry'), workspace)
       return { space: store.enableHomeRepo({ spaceId, workspace, repoFacts }) }
     },
@@ -1130,12 +1164,15 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       render: (_args, value) => {
         const o = value.owner
         const kindLabel = o.kind === 'main' ? '主单' : '业务单'
-        return [{ type: 'text', text: `${kindLabel} #${o.issueNumber} 归属：空间「${o.spaceName}」（${o.spaceId}）· 仓库 ${o.repository}（${o.repoKey}）· 工作区 ${o.workspaceId}（${o.workspacePath}）· 负责人 ${o.ownerId}` }]
+        return [{ type: 'text', text: `${kindLabel} #${o.issueNumber} 归属：空间「${o.spaceName}」（${o.spaceId}）· 仓库 ${o.repository}（${o.repoKey}）· 工作区 ${o.workspaceId}（${o.workspacePath}）· 负责人 ${o.ownerId ?? '不设（协调仓）'}` }]
       },
     },
     async execute(args) {
       const owner = resolveIssueOwner(store.getSpace(args.spaceId.trim()), args)
-      return { owner }
+      // The tool output schema is string-only for optional ownerId/devBranch: omit
+      // absent coordination-repo values rather than coercing or emitting null.
+      const { ownerId, devBranch, ...rest } = owner
+      return { owner: { ...rest, ...(ownerId === null ? {} : { ownerId }), ...(typeof devBranch === 'string' ? { devBranch } : {}) } }
     },
   }))
   svc('tools').register(defineTool({
