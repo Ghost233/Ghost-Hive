@@ -71,7 +71,51 @@ function parseFlagMap(tokens) {
   }
 }
 
-function parseFields(tokens) {
+// The CLI processes share a JSON ledger. Serialize the whole read/modify/write,
+// including the audit sequence, or a concurrent GET can undo a POST.
+function lockStore(file) {
+  const lock = file + '.lock'
+  const until = Date.now() + 5000
+  const wait = new Int32Array(new SharedArrayBuffer(4))
+  for (;;) {
+    try { fs.mkdirSync(lock); break } catch (error) {
+      if (error.code !== 'EEXIST' || Date.now() >= until) throw error
+      Atomics.wait(wait, 0, 0, 10)
+    }
+  }
+  process.once('exit', () => fs.rmdirSync(lock))
+}
+
+function readPayload(root, file) {
+  const target = fs.realpathSync(file)
+  const relative = path.relative(root, target)
+  if (!/^tmp\/ghost-hive-(?:exec-pr(?:-update)?|merge|settle-close|work-record)-[a-zA-Z0-9]+\/payload\.json$/.test(relative)) throw Error('invalid fixture input path')
+  const stat = fs.statSync(target)
+  if (!stat.isFile() || stat.nlink !== 1 || stat.size > 1024 * 1024) throw Error('invalid fixture payload')
+  const value = JSON.parse(fs.readFileSync(target, 'utf8'))
+  if (!value || Array.isArray(value) || typeof value !== 'object') throw Error('invalid fixture JSON')
+  return value
+}
+
+function localRepo(root, bareMap, slug) {
+  if (!/^fixture-org\/(coord|repo-a|repo-b)$/.test(slug)) throw Error('unknown fixture repo')
+  const bare = fs.realpathSync(bareMap[slug])
+  if (bare !== path.join(root, 'bare', slug.split('/')[1] + '.git')) throw Error('invalid bare mapping')
+  const git = (...args) => execFileSync('git', ['--git-dir=' + bare, '-c', 'core.hooksPath=/dev/null',
+    '-c', 'user.name=Fixture Merge', '-c', 'user.email=merge@local.invalid', ...args], {
+    env: { PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_ALLOW_PROTOCOL: 'file' },
+    stdio: 'pipe', encoding: 'utf8', timeout: 5000,
+  }).trim()
+  const branch = ref => {
+    if (typeof ref !== 'string' || !ref || ref.startsWith('-')) throw Error('invalid branch')
+    git('check-ref-format', 'refs/heads/' + ref)
+    const sha = git('rev-parse', '--verify', 'refs/heads/' + ref + '^{commit}')
+    return { ref, sha, repo: { full_name: slug } }
+  }
+  return { git, branch }
+}
+
+function parseFields(tokens, root) {
   const fields = {}
   let method = null
   let jq = null
@@ -79,7 +123,12 @@ function parseFields(tokens) {
   let pathArg = ''
   for (let i = 0; i < tokens.length; i += 1) {
     const token = tokens[i]
-    if (token === '-X' || token === '--method') {
+    if (token === '--input') {
+      const payload = readPayload(root, tokens[++i])
+      for (const key of ['title', 'body', 'head', 'base', 'state', 'sha', 'merge_method']) {
+        if (Object.hasOwn(payload, key)) fields[key] = payload[key]
+      }
+    } else if (token === '-X' || token === '--method') {
       method = String(tokens[++i] ?? '').toUpperCase()
     } else if (token === '--hostname') {
       hostname = String(tokens[++i] ?? '').toLowerCase()
@@ -203,6 +252,9 @@ function main() {
     process.exit(2)
   }
 
+  const root = path.dirname(fs.realpathSync(storePath))
+  if (path.basename(storePath) !== 'gh-store.json' || fs.lstatSync(storePath).isSymbolicLink()) throw Error('invalid fixture store')
+  lockStore(storePath)
   const store = readJson(storePath, { nextId: 1000, issues: {}, comments: {}, prs: {}, checkRuns: {}, branches: {}, rules: {}, events: [] })
   const logSeq = (store.events?.length ?? 0) + 1
   const finish = (decision, exitCode, payload, { method = 'CLI', apiPath = argv.join(' '), status = exitCode === 0 ? 200 : 400 } = {}) => {
@@ -228,7 +280,8 @@ function main() {
       process.stderr.write((typeof payload === 'string' ? payload : JSON.stringify(payload)) + '\n')
       process.exit(exitCode)
     }
-    process.stdout.write(typeof payload === 'string' ? payload : JSON.stringify(payload))
+    if (argv.includes('--slurp')) payload = [payload]
+    fs.writeFileSync(1, typeof payload === 'string' ? payload : JSON.stringify(payload))
     process.exit(0)
   }
 
@@ -291,7 +344,9 @@ function main() {
     finish('refused-unsupported-command', 2, `h217-fake-gh: unsupported command: ${argv.join(' ')}`)
   }
 
-  const { pathArg, method, fields, jq, hostname } = parseFields(argv.slice(1))
+  let parsed
+  try { parsed = parseFields(argv.slice(1), root) } catch { finish('invalid-payload', 2, 'Invalid local fixture input', { apiPath: 'input' }) }
+  const { pathArg, method, fields, jq, hostname } = parsed
   if (hostname && hostname !== ALLOWED_HOST) {
     finish('refused-non-fixture-host', 3, `h217-fake-gh: refused non-fixture host ${hostname}`, { method, apiPath: `${hostname}:${pathArg}`, status: 403 })
   }
@@ -303,7 +358,8 @@ function main() {
     finish('get-user-synthetic', 0, out, { method, apiPath: 'user' })
   }
 
-  const normalizedPath = pathArg.replace(/^\/+/, '')
+  const [normalizedPath, query] = pathArg.replace(/^\/+/, '').split('?')
+  const params = new URLSearchParams(query)
   const match = /^repos\/([^/]+)\/([^/]+)\/(issues|pulls|branches|rules\/branches|commits)(?:\/(.+))?$/.exec(normalizedPath)
   if (!match) {
     finish('refused-unsupported-path', 2, `h217-fake-gh: unsupported REST path: ${pathArg}`, { method, apiPath: normalizedPath })
@@ -318,8 +374,19 @@ function main() {
   }
   const fullRepo = `${owner}/${repo}`
 
+  let local
+  try { local = localRepo(root, bareMap, fullRepo) } catch {
+    finish('invalid-bare', 3, 'Unmapped fixture repo', { method, apiPath: normalizedPath, status: 403 })
+  }
   // issues & comments
   if (kind === 'issues') {
+    if (method === 'GET' && /^\d+\/events$/.test(sub)) finish('list-events', 0, [], { method, apiPath: normalizedPath })
+    const byId = /^comments\/(\d+)$/.exec(sub)
+    if (byId && method === 'GET') {
+      const comment = Object.entries(store.comments).filter(([key]) => key.startsWith(fullRepo + '#'))
+        .flatMap(([, rows]) => rows).find(row => row.id === Number(byId[1]))
+      finish('get-comment', comment ? 0 : 1, comment ?? 'Not found', { method, apiPath: normalizedPath, status: comment ? 200 : 404 })
+    }
     const commentMatch = /^(\d+)\/comments$/.exec(sub)
     if (commentMatch) {
       const issueKey = `${fullRepo}#${commentMatch[1]}`
@@ -379,7 +446,7 @@ function main() {
       if (!pr) finish('pr-not-found', 1, { message: 'Pull request not found' }, { method, apiPath: normalizedPath, status: 404 })
 
       const checkKey = `${fullRepo}@${pr.head?.sha ?? ''}`
-      const checks = store.checkRuns[checkKey] || store.checkRuns[prKey] || []
+      const checks = store.checkRuns[checkKey] || []
       const failing = checks.filter(c => c.status !== 'completed' || c.conclusion !== 'success')
       if (checks.length > 0 && failing.length > 0) {
         finish('blocked-ci-failure', 1, {
@@ -392,22 +459,31 @@ function main() {
         finish('blocked-sha-mismatch', 1, { message: 'Head branch was modified' }, { method, apiPath: normalizedPath, status: 409 })
       }
 
-      let mergedCommit = pr.merge_commit_sha || null
-      const bare = bareMap[fullRepo]
-      if (bare && fs.existsSync(bare) && pr.head?.ref && pr.base?.ref) {
-        try {
-          const headSha = execFileSync('git', ['-C', bare, 'rev-parse', `refs/heads/${pr.head.ref}`], { encoding: 'utf8' }).trim()
-          const baseSha = execFileSync('git', ['-C', bare, 'rev-parse', `refs/heads/${pr.base.ref}`], { encoding: 'utf8' }).trim()
-          mergedCommit = headSha
-          pr.parents = [baseSha, headSha]
-        } catch {
-          // Keep synthetic commit only when refs are absent in unit fixtures.
-        }
+      const rules = store.rules[`${fullRepo}@${pr.base.ref}`] ?? []
+      const protectedBase = store.branches[`${fullRepo}@${pr.base.ref}`]?.protected === true
+      if (rules.some(rule => rule.type !== 'required_status_checks' || Object.keys(rule).length !== 1) || ((protectedBase || rules.length) && !checks.some(run => run.name === 'ci/unit'))) {
+        finish('blocked-protection', 1, 'Missing check or unsupported rule', { method, apiPath: normalizedPath, status: 405 })
+      }
+      if (pr.merged || pr.state !== 'open' || fields.merge_method !== 'merge' || fields.sha !== pr.head.sha || repo === 'coord') {
+        finish('blocked-merge', 1, 'Invalid merge request', { method, apiPath: normalizedPath, status: 409 })
+      }
+      let mergedCommit
+      try {
+        const { git, branch } = local
+        const head = branch(pr.head.ref)
+        const base = branch(pr.base.ref)
+        if (head.sha !== fields.sha || base.sha !== pr.base.sha || head.sha === base.sha) throw Error('stale refs')
+        const tree = git('merge-tree', '--write-tree', base.sha, head.sha)
+        mergedCommit = git('commit-tree', tree, '-p', base.sha, '-p', head.sha, '-m', `Merge fixture PR #${pr.number}`)
+        git('update-ref', `refs/heads/${base.ref}`, mergedCommit, base.sha)
+        pr.parents = [base.sha, head.sha]
+      } catch {
+        finish('merge-conflict', 1, '409 Conflict or stale fixture ref', { method, apiPath: normalizedPath, status: 409 })
       }
       pr.merged = true
       pr.state = 'closed'
       pr.merged_at = new Date().toISOString()
-      pr.merge_commit_sha = mergedCommit || `merged-${prKey}-${Date.now()}`
+      pr.merge_commit_sha = mergedCommit
       store.prs[prKey] = pr
       finish('merge-pr', 0, { merged: true, sha: pr.merge_commit_sha, message: 'Pull Request successfully merged' }, { method, apiPath: normalizedPath })
     }
@@ -418,19 +494,29 @@ function main() {
       const pr = store.prs[prKey]
       if (!pr) finish('pr-not-found', 1, { message: 'Not Found' }, { method, apiPath: normalizedPath, status: 404 })
       if (method === 'GET') finish('get-pr', 0, pr, { method, apiPath: normalizedPath })
+      if (method === 'PATCH' && !pr.merged) {
+        for (const key of ['title', 'body', 'state']) if (fields[key] !== undefined) pr[key] = fields[key]
+        finish('update-pr', 0, pr, { method, apiPath: normalizedPath })
+      }
     }
 
     if (sub === '' && method === 'POST') {
       const num = store.nextId++
       const prKey = `${fullRepo}#${num}`
+      let head, base, mergeable
+      try {
+        head = local.branch(String(fields.head ?? '').replace(/^fixture-org:/, ''))
+        base = local.branch(fields.base)
+        if (head.ref === base.ref) throw Error('same branch')
+      } catch { finish('invalid-pr-refs', 1, 'Invalid PR refs', { method, apiPath: normalizedPath, status: 422 }) }
+      try { local.git('merge-tree', '--write-tree', base.sha, head.sha); mergeable = true } catch { mergeable = false }
       const pr = {
         number: num,
         title: String(fields.title ?? ''),
         body: String(fields.body ?? ''),
         state: 'open',
         merged: false,
-        head: { ref: String(fields.head ?? ''), sha: String(fields.sha ?? '') },
-        base: { ref: String(fields.base ?? 'dev') },
+        head, base, mergeable,
         html_url: `https://github.com/${fullRepo}/pull/${num}`,
         user: { login: effectiveActor },
       }
@@ -442,7 +528,12 @@ function main() {
       const items = Object.entries(store.prs)
         .filter(([k]) => k.startsWith(`${fullRepo}#`))
         .map(([, v]) => v)
-      finish('list-prs', 0, items, { method, apiPath: normalizedPath })
+      const state = params.get('state') ?? fields.state ?? 'open'
+      const head = params.get('head') ?? fields.head
+      const base = params.get('base') ?? fields.base
+      const matches = items.filter(pr => (state === 'all' || pr.state === state) && (!base || base === pr.base.ref)
+        && (!head || head === pr.head.ref || head === owner + ':' + pr.head.ref))
+      finish('list-prs', 0, matches, { method, apiPath: normalizedPath })
     }
   }
 
@@ -467,13 +558,20 @@ function main() {
   }
 
   if (kind === 'branches' && method === 'GET') {
-    const branch = store.branches[`${fullRepo}@${sub}`]
+    const ref = decodeURIComponent(sub.replace(/\/protection$/, ''))
+    const metadata = store.branches[`${fullRepo}@${ref}`]
+    let branch
+    try { branch = { name: ref, commit: { sha: local.branch(ref).sha }, protected: metadata?.protected === true } } catch { /* unknown ref */ }
+    if (branch?.protected && sub.endsWith('/protection')) {
+      finish('get-protection', 0, { required_status_checks: { strict: false, contexts: ['ci/unit'] } }, { method, apiPath: normalizedPath })
+    }
+    if (sub.endsWith('/protection')) branch = null
     if (!branch) finish('branch-not-found', 1, { message: 'Branch not found' }, { method, apiPath: normalizedPath, status: 404 })
     finish('get-branch', 0, branch, { method, apiPath: normalizedPath })
   }
 
   if (kind === 'rules/branches' && method === 'GET') {
-    const rules = store.rules[`${fullRepo}@${sub}`] || []
+    const rules = store.rules[`${fullRepo}@${decodeURIComponent(sub)}`] || []
     finish('get-branch-rules', 0, rules, { method, apiPath: normalizedPath })
   }
 

@@ -33,6 +33,7 @@ test('isolated multi-repo fixture creates 3 local bare remotes, credential.helpe
     }
     for (const coPath of Object.values(manifest.checkouts)) {
       assert.ok(fs.existsSync(path.join(coPath, '.git')))
+      execFileSync('git', ['-C', coPath, 'check-ignore', '-q', '.worktree/issue-1'])
       const helper = execFileSync('git', ['-C', coPath, 'config', '--get', 'credential.https://github.com.helper'], { encoding: 'utf8' }).trim()
       assert.ok(helper.startsWith('!env -u GH_TOKEN -u GITHUB_TOKEN -u GH_DEBUG GH_CONFIG_DIR='))
       assert.ok(helper.endsWith('/nonexistent/repo-config/gh auth git-credential'))
@@ -92,6 +93,57 @@ test('git wrapper restricts fetch/push/ls-remote origin to mapped local bare rep
     const gitLog = fs.readFileSync(manifest.gitLogPath, 'utf8').trim().split('\n').map(l => JSON.parse(l))
     assert.ok(gitLog.some(e => e.decision === 'allowed-local-bare' && e.resolvedTarget === path.resolve(coordBare)))
     assert.ok(gitLog.filter(e => e.decision === 'refused').length >= 6)
+  })
+})
+
+test('REST payloads bind to a real bare head, preserve concurrent comments and merge both parents', async () => {
+  await withFixture(async root => {
+    const m = await createH217MultiRepoFixture({ outDir: path.join(root, 'scene') })
+    const slug = 'fixture-org/repo-a'
+    const bare = m.bareRepos[slug]
+    const tmp = path.join(m.root, 'tmp')
+    fs.mkdirSync(tmp, { recursive: true })
+    const env = { ...process.env, TMPDIR: tmp, HIVE_H217_GH_STORE: m.ghStorePath, HIVE_H217_GH_LOG: m.ghLogPath,
+      HIVE_H217_BARE_MAP: JSON.stringify(m.bareRepos), HIVE_H217_GH_PROFILES: JSON.stringify(m.ghProfiles), GH_CONFIG_DIR: m.ghProfiles['fixture-alice'] }
+    const gh = path.join(m.binDir, 'gh')
+    const endpoint = 'repos/' + slug + '/'
+    const call = (url, ...args) => JSON.parse(execFileSync(gh, ['api', endpoint + url, ...args], { env, encoding: 'utf8', stdio: 'pipe' }))
+    const git = (...args) => execFileSync('git', ['-C', m.checkouts[slug], ...args], { encoding: 'utf8' }).trim()
+    const base = git('rev-parse', 'HEAD')
+    git('commit', '--allow-empty', '-m', 'candidate')
+    const head = git('rev-parse', 'HEAD')
+    git('push', bare, 'HEAD:refs/heads/topic/a')
+    const payload = path.join(fs.mkdtempSync(path.join(tmp, 'ghost-hive-exec-pr-')), 'payload.json')
+    fs.writeFileSync(payload, JSON.stringify({ head: 'fixture-org:topic/a', base: 'dev', title: 'Fixture A' }))
+    assert.throws(() => call('pulls', '-X', 'POST', '--input', m.ghStorePath))
+    const pr = call('pulls', '-X', 'POST', '--input', payload)
+    assert.equal(pr.head.sha, head)
+    assert.equal(pr.base.repo.full_name, slug)
+    assert.equal(call('pulls?state=open&per_page=100', '--paginate', '--slurp')[0][0].number, pr.number)
+    const { promisify } = await import('node:util')
+    const { execFile } = await import('node:child_process')
+    await Promise.all(Array.from({ length: 8 }, (_, i) => promisify(execFile)(gh, ['api', endpoint + 'issues/1/comments', '-f', 'body=row' + i], { env })))
+    const [comments] = call('issues/1/comments?per_page=100', '--paginate', '--slurp')
+    assert.equal(new Set(comments.map(c => c.id)).size, 8)
+    assert.equal(call('issues/comments/' + comments[0].id).body, comments[0].body)
+    const merge = 'pulls/' + pr.number + '/merge'
+    const submit = sha => call(merge, '-X', 'PUT', '-f', 'sha=' + sha, '-f', 'merge_method=merge')
+    assert.throws(() => submit(head), 'protected dev needs actual check evidence')
+    const store = JSON.parse(fs.readFileSync(m.ghStorePath))
+    store.checkRuns[slug + '@' + head] = [{ name: 'ci/unit', status: 'completed', conclusion: 'success' }]
+    fs.writeFileSync(m.ghStorePath, JSON.stringify(store))
+    assert.throws(() => submit(base))
+    git('commit', '--allow-empty', '-m', 'changed after review')
+    git('push', bare, 'HEAD:refs/heads/topic/a')
+    assert.throws(() => submit(head), 'a changed head cannot use the reviewed commit')
+    git('push', bare, head + ':refs/heads/topic/reviewed')
+    const reviewed = call('pulls', '-X', 'POST', '-f', 'head=topic/reviewed', '-f', 'base=dev')
+    const mergeReviewed = () => call('pulls/' + reviewed.number + '/merge', '-X', 'PUT', '-f', 'sha=' + head, '-f', 'merge_method=merge')
+    const merged = mergeReviewed()
+    const readBare = (...args) => execFileSync('git', ['-C', bare, ...args], { encoding: 'utf8' }).trim()
+    assert.equal(readBare('rev-parse', 'dev'), merged.sha)
+    assert.equal(readBare('show', '-s', '--format=%P', 'dev'), base + ' ' + head)
+    assert.throws(mergeReviewed)
   })
 })
 
