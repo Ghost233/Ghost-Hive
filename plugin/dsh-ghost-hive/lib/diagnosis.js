@@ -467,7 +467,7 @@ export function createDiagnosisService({
     return diagnose(request, { task, targetInput })
   }
 
-  return { store: ledger, observeDeviation, requests: () => Object.values(ledger.load().requests), request: id => ledger.load().requests[id] ?? null }
+  return { store: ledger, observeDeviation, requests: () => Object.values(ledger.load().requests), request: id => ledger.load().requests[id] ?? null, temporarySessionIds: () => Object.values(ledger.load().requests).map(item => item?.diagnosis?.sessionId).filter(id => typeof id === 'string' && id !== '') }
 }
 
 export default createDiagnosisService

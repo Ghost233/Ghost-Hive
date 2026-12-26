@@ -9,6 +9,7 @@
 import path from 'node:path'
 import { openSupervisorStore, superviseNativeIssue, fallbackTargets, supervisionTargetState, initialStaggerDue, nextStaggerDue, stopAutomaticAdvance, reviewIsActive, analyzeStallConfirmation, noGainRepeats, summarizeSupervisionStatus, FALLBACK_INTERVAL_MS } from './supervisor.js'
 import { buildManagedSupervisionTarget } from './supervision-session.js'
+import { selectFormalRoleTargets } from './supervision-targets.js'
 import { noticeMessage } from './reminders.js'
 import { readCurrentTurnUserText } from './github-issue.js'
 
@@ -49,6 +50,7 @@ export function createSupervisionService({
   executionStore = null,
   worktreeStore = null,
   reviewStore = null,
+  adjudicationStore = null,
   nativeServices = null,
   spaces = null,
   reminders = null,
@@ -166,14 +168,48 @@ export function createSupervisionService({
     return { by, role: 'owner' }
   }
 
-  const listTasks = () => {
+  const listExecutorTasks = () => {
     const intakes = typeof intakeStore?.listTakeovers === 'function' ? intakeStore.listTakeovers() : []
     const executions = typeof executionStore?.list === 'function' ? executionStore.list() : []
     const byKey = new Map(executions.map(record => [String(record.issueKey), record]))
     return intakes
-      .map(intake => ({ intake, record: byKey.get(intake.repoKey + '#' + intake.number) ?? null }))
+      .map(intake => ({ role: 'executor', intake, record: byKey.get(intake.repoKey + '#' + intake.number) ?? null }))
       .filter(task => task.record !== null)
   }
+
+  // Formal non-execution roles (#116): review, space-manager, repo-owner and
+  // arbitration are selected from persisted Hive registrations. Subagents,
+  // temporary diagnosticians, supervisors themselves and ordinary sessions
+  // are never enumerated as separate targets.
+  function listRoleTasks({ sessionRows = [] } = {}) {
+    const spaceList = typeof spaces?.listSpaces === 'function' ? spaces.listSpaces({ includeArchived: true }) : []
+    if (!Array.isArray(spaceList) || spaceList.length === 0) return []
+    const observer = typeof supervisionSessions === 'function' ? supervisionSessions() : supervisionSessions
+    let supervisorIds = []
+    try {
+      const loaded = observer?.store?.load?.() ?? null
+      if (loaded && typeof loaded === 'object') {
+        supervisorIds = [...Object.values(loaded.relations ?? {}), ...(Array.isArray(loaded.retired) ? loaded.retired : [])]
+          .map(item => item?.sessionId ?? item?.supervisorSessionId).filter(id => typeof id === 'string' && id !== '')
+      }
+    } catch { supervisorIds = [] }
+    let temporaryIds = []
+    try { if (typeof diagnosis?.temporarySessionIds === 'function') temporaryIds = diagnosis.temporarySessionIds() } catch { temporaryIds = [] }
+    const intakes = typeof intakeStore?.listTakeovers === 'function' ? intakeStore.listTakeovers() : []
+    const executions = typeof executionStore?.list === 'function' ? executionStore.list() : []
+    const reviews = typeof reviewStore?.list === 'function' ? reviewStore.list() : []
+    const adjudications = typeof adjudicationStore?.list === 'function' ? adjudicationStore.list() : []
+    const selected = selectFormalRoleTargets({
+      spaces: spaceList, intakes, executions, reviews, adjudications,
+      workspaceRegistry: native().workspaceRegistry ?? null,
+      supervisorSessionIds: supervisorIds, temporarySessionIds: temporaryIds, sessionRows,
+    })
+    return selected.targets.map(target => ({
+      role: target.role, targetError: target.targetError, targetInput: target.targetError ? { error: target.targetError, target: null } : { error: null, target: target.target },
+      record: target.record, intake: target.intake, worktree: null, review: null, disposition: target.disposition, space: target.space, events: [],
+    }))
+  }
+  const listTasks = (options = {}) => [...listExecutorTasks(), ...listRoleTasks(options)]
 
   // Arm for the earliest staggered active slot instead of blindly sleeping a
   // full period: two active targets at 0/half phases must actually be checked
@@ -184,14 +220,15 @@ export function createSupervisionService({
     if (settings.enabled === false) return delay
     const nowMs = now()
     const entries = new Map(store.list().map(entry => [entry.issueKey, entry]))
-    for (const { record, intake } of listTasks()) {
+    for (const task of listTasks()) {
+      const { record, intake } = task
       const issueKey = record.issueKey
       const entry = entries.get(issueKey) ?? null
       if (entry?.enabled === false || entry?.status === 'disabled') continue
       if (activeChecks.has(issueKey)) continue
       const spaceId = intake?.spaceId ?? record.spaceId
       const space = typeof spaceId === 'string' && spaceId !== '' ? (spaces?.getSpace?.(spaceId) ?? null) : null
-      if (!supervisionTargetState({ record, intake, space }).checkable) continue
+      if (!(task.disposition ?? supervisionTargetState({ record, intake, space })).checkable) continue
       if (Number.isSafeInteger(entry?.nextDueAt) && entry.nextDueAt >= 0) delay = Math.min(delay, Math.max(0, entry.nextDueAt - nowMs))
     }
     return Math.max(1000, delay)
@@ -223,7 +260,12 @@ export function createSupervisionService({
 
   async function performScan(origin, options = {}) {
     if (disposed) return { origin, managed: 0, due: 0, checked: [], skipped: 'disposed' }
-    const managed = Array.isArray(options.tasks) ? options.tasks : listTasks()
+    let sessionRows = []
+    const nativeController = native().sessionController
+    if (!Array.isArray(options.tasks) && typeof nativeController?.list === 'function') {
+      try { const listed = await nativeController.list({}, AbortSignal.timeout(5000)); sessionRows = Array.isArray(listed?.items) ? listed.items : [] } catch { sessionRows = [] }
+    }
+    const managed = Array.isArray(options.tasks) ? options.tasks : listTasks({ sessionRows })
     if (managed.length === 0) {
       disarmFallback()
       return { origin, managed: 0, due: 0, checked: [], skipped: 'no-managed-tasks' }
@@ -232,17 +274,18 @@ export function createSupervisionService({
     const entries = new Map(store.list().map(entry => [entry.issueKey, entry]))
     const tasks = []
     for (let index = 0; index < managed.length; index += 1) {
-      const { record, intake } = managed[index]
+      const task = managed[index]
+      const { record, intake } = task
       let events = []
       if (typeof readEvents === 'function' && typeof record.sessionId === 'string' && record.sessionId !== '') {
         try { events = await readEvents(record.sessionId) } catch { events = [] }
       }
-      const review = reviewStore?.getLatestByIssue?.(record.repoKey, record.number) ?? null
-      const worktree = worktreeStore?.getByIssue?.(record.repoKey, record.number) ?? null
+      const review = task.review !== undefined ? task.review : (reviewStore?.getLatestByIssue?.(record.repoKey, record.number) ?? null)
+      const worktree = task.worktree !== undefined ? task.worktree : (worktreeStore?.getByIssue?.(record.repoKey, record.number) ?? null)
       const spaceId = intake?.spaceId ?? record.spaceId
       const space = typeof spaceId === 'string' && spaceId !== '' ? (spaces?.getSpace?.(spaceId) ?? null) : null
       let entry = entries.get(record.issueKey) ?? null
-      const disposition = supervisionTargetState({ record, intake, space })
+      const disposition = task.disposition ?? supervisionTargetState({ record, intake, space })
       // Give every checkable target a stable phase in its first scan; persist it
       // before running so restarts and overlapping scans use the same slot.
       if (disposition.checkable && entry === null) {
@@ -253,7 +296,11 @@ export function createSupervisionService({
         entry = store.setNextDueAt(record.issueKey, initialStaggerDue({ now: nowMs, index, count: managed.length, intervalMs: settings.fallbackIntervalMs }))
         entries.set(record.issueKey, entry)
       }
-      tasks.push({ record, intake, worktree, entry, events, review, space })
+      if (disposition.checkable && entry !== null && typeof record.sessionId === 'string' && record.sessionId !== '' && entry.targetSessionId !== record.sessionId) {
+        entry = store.setTargetSessionId(record.issueKey, record.sessionId)
+        entries.set(record.issueKey, entry)
+      }
+      tasks.push({ ...task, role: task.role ?? 'executor', record, intake, worktree, entry, events, review, space, disposition })
     }
     const periodic = origin !== 'manual'
     const selected = fallbackTargets({
@@ -264,20 +311,29 @@ export function createSupervisionService({
     const checked = []
     let nextTarget = 0
     async function checkOne(target) {
-      const task = tasks.find(item => item.record.issueKey === target.issueKey)
-      if (!task) return null
+      let task = tasks.find(item => item.record.issueKey === target.issueKey)
+      if (!task || disposed) return null
+      if (task.role !== 'executor' && !Array.isArray(options.tasks)) {
+        // Event reads and earlier checks may span a role handover or a space pause.
+        const current = listRoleTasks({ sessionRows }).find(item => item.record.issueKey === target.issueKey)
+        if (!current?.disposition.checkable || current.record.sessionId !== task.record.sessionId
+          || current.record.spaceId !== task.record.spaceId) {
+          selected.skipped.push({ issueKey: target.issueKey, reason: 'target-changed' })
+          return null
+        }
+        task = { ...task, ...current, events: task.events }
+      }
       const spaceId = task.intake?.spaceId ?? task.record.spaceId
       const managedIssueKeys = typeof spaceId === 'string' && spaceId !== ''
-        ? managed.filter(item => (item.intake?.spaceId ?? item.record.spaceId) === spaceId).map(item => item.record.issueKey)
+        ? managed.filter(item => (item.role ?? 'executor') === 'executor' && (item.intake?.spaceId ?? item.record.spaceId) === spaceId).map(item => item.record.issueKey)
         : []
       const tests = task.worktree?.initialization
         ? [{ name: 'worktree-initialization', outcome: task.worktree.initialization.status }]
         : []
       const observer = typeof supervisionSessions === 'function' ? supervisionSessions() : supervisionSessions
-      const targetInput = buildManagedSupervisionTarget({
-        record: task.record, intake: task.intake, worktree: task.worktree,
-        workspaceRegistry: native().workspaceRegistry ?? null,
-      })
+      const targetInput = task.role === 'executor'
+        ? buildManagedSupervisionTarget({ record: task.record, intake: task.intake, worktree: task.worktree, workspaceRegistry: native().workspaceRegistry ?? null })
+        : task.targetInput
       const previousSlot = Number.isSafeInteger(task.entry?.nextDueAt)
         ? task.entry.nextDueAt
         : (Number.isFinite(target.dueAt) ? target.dueAt : nowMs)
@@ -285,11 +341,12 @@ export function createSupervisionService({
       const result = await superviseNativeIssue({
         record: task.record, intake: task.intake, config: settings, store,
         observer, targetInput, supervisionSelection: selection(), events: task.events, tests, managedIssueKeys,
-        review: task.review,
+        review: task.role === 'executor' ? task.review : null,
         nextDueAt, scanReasons: target.reasons, now: () => new Date(nowMs).toISOString(),
       })
       const item = {
         issueKey: task.record.issueKey,
+        role: task.role ?? 'executor',
         status: result.status,
         reason: result.error?.reason ?? result.error?.code ?? result.reason ?? null,
         native: result.native ?? null,
@@ -304,7 +361,7 @@ export function createSupervisionService({
       // #118: verified deviations go back to the original effective session, or
       // escalate to the independent read-only Sol diagnostician when complex or
       // when correction was ineffective. Only successful observations enter it.
-      if (diagnosis && typeof diagnosis.observeDeviation === 'function' && result.status === 'online') {
+      if (task.role === 'executor' && diagnosis && typeof diagnosis.observeDeviation === 'function' && result.status === 'online') {
         try {
           item.diagnosis = await diagnosis.observeDeviation({ task, result, targetInput, review: task.review, intake: task.intake })
         } catch (error) {
@@ -314,7 +371,7 @@ export function createSupervisionService({
       }
       // Only a confirmed stall outside an independent review stops automatic
       // re-send. The running session and turn are never cancelled.
-      if (result.stall?.stopped === true && result.stall.reviewActive !== true && task.record?.id
+      if (task.role === 'executor' && result.stall?.stopped === true && result.stall.reviewActive !== true && task.record?.id
         && !reviewIsActive(reviewStore?.getLatestByIssue?.(task.record.repoKey, task.record.number))) {
         try {
           const latest = executionStore.getById(task.record.id) ?? task.record
@@ -325,7 +382,7 @@ export function createSupervisionService({
       }
       const savedCorrection = store.get(task.record.issueKey)?.stall?.correction ?? null
       const correctionPending = savedCorrection !== null && (savedCorrection.delivery == null || savedCorrection.delivery.status === 'pending')
-      if (result.status !== 'disabled' && correctionPending && result.stall?.reviewActive !== true) {
+      if (task.role === 'executor' && result.status !== 'disabled' && correctionPending && result.stall?.reviewActive !== true) {
         const delivery = await deliverStallCorrection(task, savedCorrection.message)
         item.correctionDelivery = delivery
         try { store.markCorrectionDelivery(task.record.issueKey, delivery) } catch (error) { logger?.warn?.('dsh-ghost-hive stall correction: ' + (error?.stack ?? error)) }
@@ -415,7 +472,7 @@ export function createSupervisionService({
     entries: () => store.list(),
     // Read-only current status for board, global entry, inbox and onboarding: never polls a model or creates reminders.
     status: () => {
-      const managedKeys = listTasks().map(task => task.record.issueKey)
+      const managedKeys = listExecutorTasks().map(task => task.record.issueKey)
       return summarizeSupervisionStatus({ hasService: true, enabled: settings.enabled, provider: settings.provider, model: settings.model, entries: store.list(), managedIssueKeys: managedKeys })
     },
     fallbackScheduled: () => fallbackTimer !== null,

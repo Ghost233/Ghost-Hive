@@ -996,6 +996,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     executionStore,
     worktreeStore,
     reviewStore,
+    adjudicationStore,
     reminders,
     supervisionSessions,
     diagnosis,

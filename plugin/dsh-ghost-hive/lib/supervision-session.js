@@ -10,6 +10,7 @@ import { randomUUID } from 'node:crypto'
 import { readSessionEvents } from './execution.js'
 import { roleSkillPrompt } from './role-skills.js'
 import { discoverReadEvidence, inspectFileReadEvidence } from './file-read-evidence.js'
+import { FORMAL_SUPERVISION_ROLES } from './supervision-targets.js'
 
 const RECORD_VERSION = 1
 const MAX_REMEMBERED_TURNS = 100
@@ -33,6 +34,15 @@ export function openSupervisionSessionStore(filePath) {
     state = next
   }
   return { filePath, load, save }
+}
+
+// Retire a stale relation without ever addressing its old supervisor again.
+// Retained as an audit receipt so a replaced target cannot reuse the old patrol.
+function retireRelation(next, key, relation, reason, at) {
+  if (!Array.isArray(next.retired)) next.retired = []
+  next.retired.push({ key, role: relation.role ?? null, targetId: relation.targetId ?? null, targetSessionId: typeof relation.targetSessionId === 'string' ? relation.targetSessionId : null, supervisorSessionId: relation.sessionId ?? null, workspaceId: relation.workspaceId ?? null, workspacePath: relation.workspacePath ?? null, createdAt: relation.createdAt ?? null, retiredAt: at, reason, turns: Array.isArray(relation.turns) ? relation.turns.length : 0 })
+  if (next.retired.length > 200) next.retired = next.retired.slice(-200)
+  delete next.relations[key]
 }
 
 function canonical(value) {
@@ -200,9 +210,10 @@ export function createSupervisionSessionService({ stateDir, services, store = nu
     const target = targetInput ?? {}
     const at = iso()
     if (typeof target.id !== 'string' || target.id === '' || typeof target.role !== 'string' || target.role === '') return { status: 'unavailable', reason: 'target-identity-missing', at }
-    // #115 supervises only an existing executor target. Multi-role supervision
-    // belongs to the separate follow-up work, never an implicit fallback here.
-    if (target.role !== 'executor') return { status: 'unavailable', reason: 'unsupported-supervision-role', at }
+    // #116 covers the formal Hive roles only. Temporary diagnosticians,
+    // supervisors themselves, internal subagents and ordinary sessions never
+    // receive a separate supervision relation here.
+    if (!FORMAL_SUPERVISION_ROLES.includes(target.role)) return { status: 'unavailable', reason: 'unsupported-supervision-role', at }
     if (!target.requirement || typeof target.requirement !== 'object' || typeof target.requirement.text !== 'string' || target.requirement.text.trim() === '' || typeof target.requirement.source !== 'string' || target.requirement.source.trim() === '') return { status: 'unavailable', reason: 'trusted-requirement-missing', at, prompted: false }
     const turnTimeoutMs = Number.isSafeInteger(options.timeoutMs) && options.timeoutMs > 0 ? options.timeoutMs : timeoutMs
     const s = native()
@@ -219,6 +230,15 @@ export function createSupervisionSessionService({ stateDir, services, store = nu
     let state = relationStore.load()
     let relation = state.relations[key] ?? null
     let created = false
+    // Verify the incumbent before any reuse. A relation created for a previous
+    // session (or a legacy relation whose incumbent was never recorded) is
+    // retired; a new supervisor is created for the new incumbent below.
+    if (relation !== null && (typeof relation.targetSessionId !== 'string' || relation.targetSessionId !== target.sessionId)) {
+      const stale = relation
+      const reason = typeof stale.targetSessionId === 'string' ? 'target-replaced' : 'incumbent-unverified'
+      persist(next => { retireRelation(next, key, stale, reason, at) })
+      relation = null
+    }
     try {
       if (relation === null) {
         if (selectedProvider === '' || selectedModel === '') return { status: 'unavailable', reason: 'supervision-model-not-configured', at }
@@ -226,7 +246,7 @@ export function createSupervisionSessionService({ stateDir, services, store = nu
         const sessionId = createdValue?.sessionId
         if (typeof sessionId !== 'string' || sessionId === '') return { status: 'unavailable', reason: 'supervisor-session-not-created', at }
         if (sessionId === target.sessionId) return { status: 'unavailable', reason: 'supervisor-session-not-independent', at, sessionId, prompted: false }
-        relation = { key, role: target.role, targetId: target.id, workspaceId: workspace.id, workspacePath: targetPath, sessionId, createdAt: at, updatedAt: at, turns: [], compactions: [] }
+        relation = { key, role: target.role, targetId: target.id, targetSessionId: target.sessionId ?? null, workspaceId: workspace.id, workspacePath: targetPath, sessionId, createdAt: at, updatedAt: at, turns: [], compactions: [] }
         created = true
         persist(next => { next.relations[key] = relation })
       }
@@ -343,7 +363,7 @@ export function createSupervisionSessionService({ stateDir, services, store = nu
     }
   }
 
-  return { store: relationStore, observe, relation: key => relationStore.load().relations[key] ?? null }
+  return { store: relationStore, observe, relation: key => relationStore.load().relations[key] ?? null, retired: () => relationStore.load().retired ?? [] }
 }
 
 export default createSupervisionSessionService

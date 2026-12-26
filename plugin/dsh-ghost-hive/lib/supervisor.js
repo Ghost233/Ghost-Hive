@@ -185,6 +185,15 @@ export function openSupervisorStore(filePath) {
       if (!Number.isSafeInteger(nextDueAt) || nextDueAt < 0) throw new Error('dsh-ghost-hive: invalid supervisor next due time')
       return mutate(issueKey, entry => { entry.nextDueAt = nextDueAt })
     },
+    /** Bind the checked target key to its current incumbent session; a replacement rechecks as new information. */
+    setTargetSessionId(issueKey, sessionId) {
+      if (!isNonEmptyString(sessionId)) return find(issueKey)
+      return mutate(issueKey, entry => {
+        if (entry.targetSessionId === sessionId) return
+        entry.targetSessionId = sessionId
+        entry.watermark = null
+      })
+    },
     /** The per-issue switch; disabling never deletes the watermark, so a later re-enable can recheck. */
     setEnabled(issueKey, enabled) {
       const existing = find(issueKey)

@@ -1,0 +1,277 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { createSupervisionService } from '../plugin/dsh-ghost-hive/lib/supervision-service.js'
+import { openSupervisionSessionStore, createSupervisionSessionService } from '../plugin/dsh-ghost-hive/lib/supervision-session.js'
+import { FORMAL_SUPERVISION_ROLES, classifySupervisionSession, selectFormalRoleTargets } from '../plugin/dsh-ghost-hive/lib/supervision-targets.js'
+
+const REPO = 'github.com/acme-org/service'
+const clone = value => JSON.parse(JSON.stringify(value))
+
+test('temporary roles, internal subagents, supervisors and ordinary sessions are never separate formal targets', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hive116-class-'))
+  const dir = path.join(root, 'repo')
+  fs.mkdirSync(dir, { recursive: true })
+  const space = {
+    id: 'space-1', name: 'Work', lifecycle: { state: 'active', since: '2026-12-21T00:00:00.000Z', reason: null },
+    homeRepoMode: false, managerSessionId: 'manager-session',
+    repo: { workspaceId: 'ws-1', workspacePath: dir, repoName: 'service', displayName: 'service', owner: { id: 'owner-1', displayName: '负责人', responsibility: '负责业务验收', supplement: '', revision: 1, sessionId: 'owner-session' } },
+  }
+  const workspace = { id: 'ws-1', path: dir, sessionIds: ['manager-session', 'owner-session', 'review-session', 'arb-session'] }
+  const registry = { list: () => [workspace], get: id => id === workspace.id ? workspace : null }
+  const review = { id: 'review-1', spaceId: 'space-1', issueKey: REPO + '#22', repoKey: REPO, number: 22, reviewer: { sessionId: 'review-session' }, worktreePath: dir, status: 'in-review', requirements: { source: 'https://github.com/acme-org/service/issues/22', title: 'Deliver', body: 'REQ-001 must hold' }, currentCandidate: { commit: 'a'.repeat(40), round: 1 }, rounds: [] }
+  const adjudication = { id: 'adj-1', spaceId: 'space-1', issueKey: REPO + '#23', repoKey: REPO, number: 23, reviewId: 'review-2', adjudicator: { sessionId: 'arb-session' }, status: 'in-progress' }
+  const selected = selectFormalRoleTargets({ spaces: [space], reviews: [review], adjudications: [adjudication], workspaceRegistry: registry })
+  assert.deepEqual(selected.targets.map(item => item.role).sort(), ['arbitration', 'repo-owner', 'review', 'space-manager'])
+  assert.ok(FORMAL_SUPERVISION_ROLES.includes('executor') && FORMAL_SUPERVISION_ROLES.includes('review'))
+  for (const role of ['diagnostician', 'supervisor', 'subagent', 'ordinary']) {
+    assert.equal(classifySupervisionSession('x', { role, formalSessionIds: ['x'] }).eligible, false)
+    assert.equal(classifySupervisionSession('x', { role, formalSessionIds: ['x'] }).reason, 'temporary-role')
+  }
+  assert.equal(classifySupervisionSession('x', { role: 'reviewer', formalSessionIds: ['x'] }).reason, 'not-formal-role')
+  const rows = [{ sessionId: 'subagent-session', parentSessionId: 'manager-session' }]
+  assert.deepEqual(classifySupervisionSession('subagent-session', { role: 'review', formalSessionIds: ['subagent-session'], sessionRows: rows }), { eligible: false, reason: 'internal-subagent' })
+  assert.equal(classifySupervisionSession('supervisor-1', { role: 'review', formalSessionIds: ['supervisor-1'], supervisorSessionIds: ['supervisor-1'] }).reason, 'supervisor-self')
+  assert.equal(classifySupervisionSession('diag-1', { role: 'review', formalSessionIds: ['diag-1'], temporarySessionIds: ['diag-1'] }).reason, 'temporary-diagnosis')
+  assert.equal(classifySupervisionSession('ordinary-session', { role: 'review', formalSessionIds: ['review-session'] }).reason, 'ordinary-session')
+  // Even if a persisted formal record points at a temporary identity, it is excluded.
+  const misregistered = clone(space)
+  misregistered.repo.owner.sessionId = 'diag-1'
+  const excluded = selectFormalRoleTargets({ spaces: [misregistered], workspaceRegistry: { list: () => [{ ...workspace, sessionIds: [...workspace.sessionIds, 'diag-1'] }] }, temporarySessionIds: ['diag-1'], sessionRows: rows })
+  assert.ok(excluded.excluded.some(item => item.role === 'repo-owner' && item.reason === 'temporary-diagnosis'))
+  assert.ok(!excluded.targets.some(item => item.role === 'repo-owner'))
+  fs.rmSync(root, { recursive: true, force: true })
+})
+
+test('lifecycle dispositions cover pause, resume, completion, archive and waiting roles', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hive116-state-'))
+  const dir = path.join(root, 'repo')
+  fs.mkdirSync(dir, { recursive: true })
+  const base = { id: 'space-1', name: 'Work', homeRepoMode: false, managerSessionId: 'manager-session', repo: { workspaceId: 'ws-1', workspacePath: dir, repoName: 'service', displayName: 'service', owner: { id: 'owner-1', displayName: '负责人', responsibility: '负责验收', revision: 1, sessionId: 'owner-session' } } }
+  const registry = { list: () => [{ id: 'ws-1', path: dir, sessionIds: ['manager-session', 'owner-session', 'review-session', 'arb-session'] }] }
+  const review = status => ({ id: 'review-1', spaceId: 'space-1', issueKey: REPO + '#22', repoKey: REPO, number: 22, reviewer: { sessionId: 'review-session' }, worktreePath: dir, status, requirements: { source: 'u', title: 'Deliver', body: 'REQ-001' }, currentCandidate: { commit: 'a'.repeat(40), round: 1 }, rounds: [] })
+  const adjudication = status => ({ id: 'adj-1', spaceId: 'space-1', issueKey: REPO + '#23', repoKey: REPO, number: 23, reviewId: 'review-2', adjudicator: { sessionId: 'arb-session' }, status })
+  const find = (space, reviews, adjudications) => selectFormalRoleTargets({ spaces: [space], reviews, adjudications, workspaceRegistry: registry })
+  assert.equal(find({ ...base, lifecycle: { state: 'paused' } }, [review('in-review')], []).targets.every(item => !item.disposition.checkable && item.disposition.reason === 'paused'), true)
+  assert.equal(find({ ...base, lifecycle: { state: 'archived' } }, [review('in-review')], []).targets.every(item => !item.disposition.checkable && item.disposition.reason === 'archived'), true)
+  const active = find({ ...base, lifecycle: { state: 'active' } }, [review('in-review')], [])
+  assert.equal(active.targets.every(item => item.disposition.checkable), true, 'resume restores checkability')
+  const removed = find({ ...base, id: 'other-space' }, [review('in-review')], [adjudication('in-progress')])
+  assert.ok(!removed.targets.some(item => ['review', 'arbitration'].includes(item.role)))
+  const waiting = find(base, [review('fix-requested')], [adjudication('in-progress')])
+  assert.deepEqual(waiting.targets.find(item => item.role === 'review').disposition, { state: 'waiting', checkable: false, reason: 'waiting-executor' })
+  assert.equal(waiting.targets.find(item => item.role === 'arbitration').disposition.checkable, true)
+  const completed = find(base, [review('passed')], [adjudication('concluded')])
+  assert.equal(completed.targets.find(item => item.role === 'review').disposition.reason, 'completed')
+  assert.equal(completed.targets.find(item => item.role === 'arbitration').disposition.reason, 'completed')
+  fs.rmSync(root, { recursive: true, force: true })
+})
+
+function makeSessionFixture() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hive116-session-'))
+  const targetPath = path.join(root, 'target')
+  const stateDir = path.join(root, 'state')
+  fs.mkdirSync(path.join(targetPath, 'src'), { recursive: true })
+  fs.mkdirSync(stateDir, { recursive: true })
+  fs.writeFileSync(path.join(targetPath, 'src/feature.js'), 'export const feature = true\n')
+  const initialEvents = [{ seq: 1, type: 'turn/start', data: {} }, { seq: 2, type: 'turn/end', data: {} }]
+  const sessions = new Map([['incumbent-a', { id: 'incumbent-a', events: clone(initialEvents) }], ['incumbent-b', { id: 'incumbent-b', events: clone(initialEvents) }]])
+  const calls = { create: [], prompt: [], preset: [], compactNow: [] }
+  const workspace = { id: 'ws-target', path: targetPath, sessionIds: ['incumbent-a', 'incumbent-b'] }
+  const registry = { list: () => [workspace], get: id => id === workspace.id ? workspace : undefined }
+  const agents = new Map([['incumbent-a', { id: 'incumbent-a', status: 'idle', session: { id: 'incumbent-a' } }], ['incumbent-b', { id: 'incumbent-b', status: 'idle', session: { id: 'incumbent-b' } }]])
+  const append = (session, type, data = {}) => { const seq = (session.events.at(-1)?.seq ?? 0) + 1; session.events.push({ seq, type, data }) }
+  const controller = {
+    async create(request) { calls.create.push(clone(request)); const id = 'supervisor-' + calls.create.length; workspace.sessionIds.push(id); sessions.set(id, { id, events: [] }); agents.set(id, { id, status: 'idle', session: { id } }); return { sessionId: id } },
+    async selectModel(request) { return { selected: { provider: request.provider, model: request.model } } },
+    async events({ address: { sessionId } }) { return { records: clone(sessions.get(sessionId).events).map(event => ({ type: 'event', event })), hasMore: false } },
+    async prompt(request) {
+      calls.prompt.push(clone(request))
+      const session = sessions.get(request.sessionId)
+      append(session, 'turn/start')
+      append(session, 'tool/call', { callId: 'call-' + calls.prompt.length, name: 'read', arguments: { file_path: 'src/feature.js' } })
+      append(session, 'tool/result', { callId: 'call-' + calls.prompt.length, message: { isError: false, content: [{ type: 'text', text: fs.readFileSync(path.join(targetPath, 'src/feature.js'), 'utf8') }] } })
+      append(session, 'assistant/message', { message: { content: [{ type: 'text', text: 'VERDICT=aligned\nEVIDENCE=read src/feature.js' }] } })
+      append(session, 'turn/end', { reason: { kind: 'completed' } })
+      return { accepted: true }
+    },
+  }
+  const permissionPresets = { set(session, preset) { calls.preset.push({ sessionId: session.id, preset }) } }
+  const compaction = { async compactNow(agent) { const session = sessions.get(agent.session.id); const start = (session.events.at(-1)?.seq ?? 0) + 1; session.events.push({ seq: start, type: 'compaction/start', data: {} }); session.events.push({ seq: start + 1, type: 'compaction/summary', data: {} }); session.events.push({ seq: start + 2, type: 'compaction/end', data: {} }); return { compactionId: 'cmp-' + calls.compactNow.length, startSeq: start, summarySeq: start + 1, endSeq: start + 2 } } }
+  const services = { sessionController: controller, agents, permissionPresets, compaction, workspaceRegistry: registry, sessions: { get: id => agents.get(id) ?? null } }
+  const store = openSupervisionSessionStore(path.join(stateDir, 'supervision-sessions.json'))
+  const service = createSupervisionSessionService({ stateDir, services, store, selection: { provider: 'magpie-responses', model: 'codex/gpt-6-luna' }, timeoutMs: 500, pollMs: 2, now: () => 1000 })
+  const target = sessionId => ({ id: 'review-1', sessionId, role: 'review', workspaceId: workspace.id, path: targetPath, requirement: { source: 'https://github.com/acme-org/service/issues/22', title: 'Deliver', text: 'REQ-001', complete: true }, evidenceContext: {} })
+  return { root, stateDir, workspace, store, service, target, calls }
+}
+
+test('replacing the incumbent retires the old relation and supervises only the new session with a fresh supervisor', async t => {
+  const f = makeSessionFixture()
+  t.after(() => fs.rmSync(f.root, { recursive: true, force: true }))
+  const first = await f.service.observe(f.target('incumbent-a'))
+  assert.equal(first.status, 'aligned', JSON.stringify({ reason: first.reason, evidence: first.evidence, compression: first.compression, pathViolation: first.pathViolation, targetUnchanged: first.targetUnchangedDuringCompaction }))
+  assert.equal(first.sessionId, 'supervisor-1')
+  const key = Object.keys(f.store.load().relations)[0]
+  assert.equal(f.store.load().relations[key].targetSessionId, 'incumbent-a')
+  const second = await f.service.observe(f.target('incumbent-b'))
+  assert.equal(second.status, 'aligned')
+  assert.equal(second.sessionId, 'supervisor-2')
+  assert.equal(second.reused, false)
+  const saved = f.store.load()
+  assert.equal(saved.relations[key].targetSessionId, 'incumbent-b')
+  assert.equal(saved.relations[key].sessionId, 'supervisor-2')
+  assert.equal(saved.retired.length, 1)
+  assert.equal(saved.retired[0].reason, 'target-replaced')
+  assert.equal(saved.retired[0].targetSessionId, 'incumbent-a')
+  assert.equal(saved.retired[0].supervisorSessionId, 'supervisor-1')
+  assert.deepEqual(f.calls.prompt.map(call => call.sessionId), ['supervisor-1', 'supervisor-2'], 'the old supervisor is never prompted for the new incumbent')
+  assert.equal(f.calls.create.length, 2)
+})
+
+test('a legacy relation without a recorded incumbent is retired instead of adopted', async t => {
+  const f = makeSessionFixture()
+  t.after(() => fs.rmSync(f.root, { recursive: true, force: true }))
+  const key = 'review:review-1@' + fs.realpathSync(f.target('incumbent-a').path)
+  f.store.save({ version: 1, relations: { [key]: { key, role: 'review', targetId: 'review-1', workspaceId: f.workspace.id, workspacePath: fs.realpathSync(f.target('incumbent-a').path), sessionId: 'legacy-supervisor', createdAt: '2026-12-20T00:00:00.000Z', updatedAt: '2026-12-20T00:00:00.000Z', turns: [], compactions: [] } } })
+  const result = await f.service.observe(f.target('incumbent-a'))
+  assert.equal(result.status, 'aligned')
+  assert.equal(result.sessionId, 'supervisor-1')
+  const saved = f.store.load()
+  assert.equal(saved.retired[0].reason, 'incumbent-unverified')
+  assert.equal(saved.retired[0].supervisorSessionId, 'legacy-supervisor')
+  assert.ok(!f.calls.prompt.some(call => call.sessionId === 'legacy-supervisor'))
+})
+
+test('temporary, supervisor, subagent and ordinary roles cannot open a supervision relation', async t => {
+  const f = makeSessionFixture()
+  t.after(() => fs.rmSync(f.root, { recursive: true, force: true }))
+  for (const role of ['diagnostician', 'supervisor', 'subagent', 'ordinary', 'reviewer']) {
+    const result = await f.service.observe({ ...f.target('incumbent-a'), role })
+    assert.equal(result.status, 'unavailable')
+    assert.equal(result.reason, 'unsupported-supervision-role')
+  }
+  assert.equal(f.calls.create.length, 0)
+  assert.equal(f.calls.prompt.length, 0)
+})
+
+function makeProductionFixture(t, readEvents = null) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hive116-production-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const worktreePath = path.join(root, 'worktree-22')
+  fs.mkdirSync(path.join(worktreePath, 'src'), { recursive: true })
+  fs.writeFileSync(path.join(worktreePath, 'src/feature.js'), 'export const feature = true\n')
+  const workspace = { id: 'ws-exec', path: worktreePath, sessionIds: ['exec-session', 'review-session', 'arb-session', 'manager-session', 'owner-session', 'supervisor-1', 'diag-1', 'subagent-session', 'ordinary-session'] }
+  const registry = { list: () => [workspace], get: id => id === workspace.id ? workspace : null }
+  const space = { id: 'space-1', name: 'Work', homeRepoMode: false, managerSessionId: 'manager-session', lifecycle: { state: 'active', since: '2026-12-21T00:00:00.000Z', reason: null }, repo: { workspaceId: 'ws-exec', workspacePath: worktreePath, repoName: 'service', displayName: 'service', owner: { id: 'owner-1', displayName: 'Service 负责人', responsibility: '负责仓库验收', supplement: '', revision: 1, sessionId: 'owner-session' } } }
+  const intake = { id: 'intake-1', spaceId: 'space-1', repoKey: REPO, number: 22, url: 'https://github.com/acme-org/service/issues/22', title: 'Deliver the feature', issueState: 'OPEN', bodyExcerpt: 'REQ-001: every delivered check must include a test.', bodyTruncated: false }
+  const intake23 = { ...intake, id: 'intake-2', number: 23, url: 'https://github.com/acme-org/service/issues/23', title: 'Stop disputed review', bodyExcerpt: 'REQ-002: adjudicate the stopped review.' }
+  const record = { id: 'execution-1', spaceId: 'space-1', repoKey: REPO, number: 22, issueKey: REPO + '#22', status: 'running', seats: [{ id: 'seat-1', status: 'held', acquiredAt: '2026-12-21T10:00:00.000Z' }], sessions: [{ sessionId: 'exec-session', reason: 'initial', workspaceId: 'ws-exec' }], sessionId: 'exec-session', originalSessionId: 'exec-session', worktreePath, branch: 'issue/22', baseCommit: 'a'.repeat(40), deliveries: [{ id: 'delivery-1', sessionId: 'exec-session', status: 'accepted', endKind: null, endSeq: null }], compaction: { count: 0 }, tests: [], lastError: null }
+  const review1 = { id: 'review-1', spaceId: 'space-1', issueKey: REPO + '#22', repoKey: REPO, number: 22, executionId: 'execution-1', executorSessionId: 'exec-session', worktreePath, branch: 'issue/22', baseCommit: 'a'.repeat(40), requirements: { source: intake.url, title: intake.title, body: intake.bodyExcerpt }, reviewer: { sessionId: 'review-session' }, status: 'in-review', currentCandidate: { commit: 'a'.repeat(40), round: 1 }, rounds: [] }
+  const review2 = { ...review1, id: 'review-2', issueKey: REPO + '#23', number: 23, status: 'adjudication-required', reviewer: { sessionId: 'review-session' }, requirements: { source: intake23.url, title: intake23.title, body: intake23.bodyExcerpt } }
+  const adjudication = { id: 'adj-1', spaceId: 'space-1', issueKey: REPO + '#23', repoKey: REPO, number: 23, reviewId: 'review-2', adjudicator: { sessionId: 'arb-session' }, status: 'in-progress' }
+  const worktree = { repoKey: REPO, number: 22, path: worktreePath, branch: record.branch, baseCommit: record.baseCommit, initialization: { status: 'done' } }
+  const calls = { observe: [] }
+  const observer = {
+    store: { load: () => ({ version: 1, relations: { 'executor:old': { sessionId: 'supervisor-1' } }, retired: [] }) },
+    async observe(target) { calls.observe.push(target); return { status: 'aligned', rawVerdict: 'aligned', findings: [], response: 'VERDICT=aligned\nEVIDENCE=read src/feature.js', evidence: { found: ['src/feature.js'], missing: [] }, sessionId: 'observer-' + (calls.observe.length + 1), reused: false, compression: { compacted: false }, targetUnchangedDuringCompaction: true } },
+  }
+  const temp = { value: Date.parse('2026-12-21T12:00:00.000Z') }
+  const service = createSupervisionService({
+    stateDir: path.join(root, 'state'),
+    intakeStore: { listTakeovers: () => [intake, intake23] },
+    executionStore: { list: () => [record], getById: () => record, getByIssue: (repoKey, number) => number === 22 ? record : null, update() { throw new Error('supervision must not mutate execution') } },
+    worktreeStore: { getByIssue: () => worktree },
+    reviewStore: { list: () => [review1, review2] },
+    adjudicationStore: { list: () => [adjudication] },
+    diagnosis: { temporarySessionIds: () => ['diag-1'] },
+    spaces: { listSpaces: () => [space], getSpace: id => id === space.id ? space : null },
+    nativeServices: { workspaceRegistry: registry, sessionController: { list: async () => ({ items: [{ sessionId: 'exec-session', parentSessionId: null }, { sessionId: 'subagent-session', parentSessionId: 'exec-session' }, { sessionId: 'supervisor-1', parentSessionId: null }] }) } },
+    supervisionSessions: observer,
+    readEvents,
+    config: { enabled: true, provider: 'magpie-responses', model: 'codex/gpt-6-luna', timeoutMs: 500, fallbackIntervalMs: 1000, concurrency: 5 },
+    timers: { setTimeout: () => ({ unref() {} }), clearTimeout() {} },
+    now: () => temp.value,
+  })
+  t.after(() => service.dispose())
+  return { root, workspace, space, intake, intake23, record, review1, review2, adjudication, worktree, calls, observer, service, temp }
+}
+
+test('a manager replaced while collecting events is not inspected with the old session', async t => {
+  const f = makeProductionFixture(t, async id => {
+    if (id === 'manager-session') {
+      f.space.managerSessionId = 'successor'
+      f.workspace.sessionIds.push('successor')
+    }
+    return []
+  })
+  await f.service.scan('manual')
+  assert.ok(!f.calls.observe.some(call => call.sessionId === 'manager-session'))
+  f.temp.value += 5000
+  await f.service.scan('manual')
+  assert.ok(f.calls.observe.some(call => call.sessionId === 'successor'))
+})
+
+test('production scan covers every formal role exactly once and never checks temporary or ordinary sessions', async t => {
+  const f = makeProductionFixture(t)
+  const first = await f.service.scan('manual')
+  assert.equal(first.checked.length, 5)
+  assert.deepEqual(new Set(first.checked.map(item => item.role)), new Set(['executor', 'review', 'space-manager', 'repo-owner', 'arbitration']))
+  assert.equal(first.checked.every(item => item.status === 'online'), true, JSON.stringify(first.checked.map(item => ({ role: item.role, key: item.issueKey, status: item.status, reason: item.reason }))))
+  const seen = f.calls.observe.map(call => ({ role: call.role, sessionId: call.sessionId, id: call.id }))
+  assert.deepEqual(new Set(seen.map(item => item.role)), new Set(['executor', 'review', 'space-manager', 'repo-owner', 'arbitration']))
+  assert.equal(seen.every(item => !['supervisor-1', 'diag-1', 'subagent-session', 'ordinary-session', 'subagent'].includes(item.sessionId)), true)
+  assert.ok(!seen.some(item => item.id === 'review-2'), 'a stopped review awaiting adjudication is not patrolled')
+  assert.equal(seen.find(item => item.role === 'review').id, 'review-1')
+  assert.equal(seen.find(item => item.role === 'arbitration').id, 'adj-1')
+  assert.equal(seen.find(item => item.role === 'space-manager').sessionId, 'manager-session')
+  assert.equal(seen.find(item => item.role === 'repo-owner').sessionId, 'owner-session')
+
+  // Pause: nothing is checked while the space is paused.
+  f.temp.value += 5000
+  f.space.lifecycle = { state: 'paused', since: '2026-12-21T12:02:00.000Z', reason: 'user pause' }
+  const paused = await f.service.scan('fallback')
+  assert.equal(paused.checked.length, 0)
+  assert.equal(f.calls.observe.length, 5)
+
+  // Archive: still nothing is checked.
+  f.temp.value += 5000
+  f.space.lifecycle = { state: 'archived', since: '2026-12-21T12:03:00.000Z', reason: null }
+  const archived = await f.service.scan('fallback')
+  assert.equal(archived.checked.length, 0)
+  assert.equal(f.calls.observe.length, 5)
+
+  // Resume: the same active formal targets are checked again.
+  f.temp.value += 5000
+  f.space.lifecycle = { state: 'active', since: '2026-12-21T12:04:00.000Z', reason: null }
+  const resumed = await f.service.scan('fallback')
+  assert.equal(resumed.checked.length, 5)
+  assert.equal(f.calls.observe.length, 10)
+
+  // Complete: a passed review stops being inspected; old target is not checked again.
+  f.temp.value += 5000
+  f.review1.status = 'passed'
+  const beforeCompleted = f.calls.observe.length
+  const completed = await f.service.scan('fallback')
+  assert.equal(completed.checked.length, 4)
+  assert.equal(completed.checked.some(item => item.role === 'review'), false)
+  assert.ok(completed.skipped.some(item => item.issueKey === 'review:review-1' && item.reason === 'completed'))
+  assert.equal(f.calls.observe.slice(beforeCompleted).some(call => call.role === 'review'), false)
+
+  // Replace the executor incumbent: only the new session is supervised.
+  f.temp.value += 5000
+  f.record.sessionId = 'exec-session-2'
+  f.record.sessions[0].sessionId = 'exec-session-2'
+  f.workspace.sessionIds.push('exec-session-2')
+  f.record.deliveries.push({ id: 'delivery-2', sessionId: 'exec-session-2', status: 'accepted', endKind: null, endSeq: null })
+  const beforeReplaced = f.calls.observe.length
+  const replaced = await f.service.scan('fallback')
+  const executorTargets = replaced.checked.filter(item => item.role === 'executor')
+  assert.equal(executorTargets.length, 1)
+  assert.equal(executorTargets[0].status, 'online')
+  const replacementCalls = f.calls.observe.slice(beforeReplaced)
+  assert.deepEqual(replacementCalls.filter(call => call.role === 'executor').map(call => call.sessionId), ['exec-session-2'])
+  assert.ok(!replacementCalls.some(call => call.role === 'executor' && call.sessionId === 'exec-session'))
+  assert.equal(f.calls.observe.every(call => call.sessionId !== 'subagent-session' && call.sessionId !== 'supervisor-1' && call.sessionId !== 'diag-1'), true)
+})
