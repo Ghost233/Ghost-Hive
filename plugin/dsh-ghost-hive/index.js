@@ -1261,6 +1261,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     get capacityService() { return capacity.capacityService },
     get autoReviewCoordinator() { return autoReviewCoordinator },
     supervision, supervisionSessions, diagnosis, periodicReports, discovery, inboxReads, decisions, consult, repoDescriptions, lifecycle, stateDir, retention: { sweep },
+    hiveDiagnostics: diagnosticsService,
     hiveRemote: remoteService,
   })
 

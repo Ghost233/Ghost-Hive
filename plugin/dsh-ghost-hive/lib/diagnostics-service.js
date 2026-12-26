@@ -15,6 +15,7 @@ import fs from 'node:fs'
 import { Remote, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import { collectDiagnostics } from './diagnostics.js'
 import { parseErrorKey, recheckDiagnosticError, planRetryHandoff } from './recheck.js'
+import { collectApprovalStats } from './approval-stats.js'
 
 const SERVICE_KEY = 'hiveDiagnostics'
 export const HIVE_DIAGNOSTICS_NAMESPACE = 'hive'
@@ -134,6 +135,22 @@ export class HiveDiagnosticsService extends TypertRemoteService {
     })
   }
 
+  /** Recent command/approval statistics, strictly read-only from native session logs. */
+  async approvalStats(options, signal) {
+    const input = options && typeof options === 'object' && !Array.isArray(options) ? options : {}
+    const added = input.added === undefined || input.added === null ? undefined : input.added
+    if (added !== undefined && !Array.isArray(added)) throw new TypeError('approval stats added must be an array of command keys')
+    const services = this.nativeServices()
+    if (!services?.sessionController) throw new Error('原生会话服务不可用，无法读取审批统计。')
+    return collectApprovalStats({
+      sessionController: services.sessionController,
+      signal,
+      ...(input.window !== undefined ? { window: input.window } : {}),
+      ...(input.sort !== undefined ? { sort: input.sort } : {}),
+      ...(added !== undefined ? { added: added.filter(item => typeof item === 'string').slice(0, 500) } : {}),
+    })
+  }
+
   async retryPlan(key, fingerprint, deliveryId) {
     const parsed = parseErrorKey(key)
     if (!parsed) throw new Error('无法识别的诊断错误键；请在设置页对具体错误项操作。')
@@ -163,7 +180,7 @@ export function registerHiveDiagnosticsRemote(ctx, deps) {
   return new HiveDiagnosticsService(ctx, deps)
 }
 
-const REMOTE_EXPORTS = ['diagnostics', 'recheck', 'retryPlan']
+const REMOTE_EXPORTS = ['diagnostics', 'recheck', 'retryPlan', 'approvalStats']
 for (const method of REMOTE_EXPORTS) {
   Remote({ name: method })(HiveDiagnosticsService.prototype[method], {
     name: method,

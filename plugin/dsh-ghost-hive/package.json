@@ -27,6 +27,7 @@
     "lib/integration/*.js",
     "lib/joint/*.js",
     "lib/review/*.js",
+    "lib/approval-stats/*.js",
     "cordis.patch.yml",
     "locale/*.json",
     "docs",
