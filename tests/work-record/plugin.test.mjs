@@ -30,6 +30,7 @@ function boot(stateDir, config = {}, overrides = {}) {
   const noop = () => {}
   const stubs = {
     tools: { register: def => captured.push(def) }, logger: { info: noop, warn: noop, error: noop, debug: noop },
+    workingDirectory: overrides.workingDirectory,
     workspaceRegistry: overrides.workspaceRegistry ?? {}, sessionController: {}, sessions: {}, agents: {}, permissionPresets: {}, llm: {}, jobs: {},
     subagents: {}, commands: { register: noop }, userQuestions: {},
   }
@@ -313,10 +314,12 @@ test('真实注册工具按宿主绑定角色留档并从分配/审查/执行节
     }
     fs.writeFileSync(path.join(fx.stateDir, 'reviews.json'), JSON.stringify({ version: 1, reviews: [review] }, null, 2) + '\n')
     fs.writeFileSync(path.join(fx.stateDir, 'adjudications.json'), JSON.stringify({ version: 1, adjudications: [adjudication] }, null, 2) + '\n')
-    const tool = boot(fx.stateDir, { capacityExecutionStore: fx.executionStore }, { workspaceRegistry: fx.workspaceRegistry })
+    let liveCwd = wt
+    const workingDirectory = { get(session) { assert.equal(session.id, 'exec-1'); return liveCwd } }
+    const tool = boot(fx.stateDir, { capacityExecutionStore: fx.executionStore }, { workspaceRegistry: fx.workspaceRegistry, workingDirectory })
     const manager = { session: { id: 'main-1', header: { cwd: fx.wsDir } } }
     const owner = { session: { id: 'owner-1', header: { cwd: fx.wsDir } } }
-    const executor = { session: { id: 'exec-1', header: { cwd: wt } } }
+    const executor = { session: { id: 'exec-1', header: { cwd: fx.root } } }
     const reviewer = { session: { id: 'reviewer-1', header: { cwd: fx.root } } }
     const arbiter = { session: { id: 'arbiter-1', header: { cwd: fx.root } } }
     const evidence = [{ label: '依据', url: 'https://github.com/acme/example/issues/1#issuecomment-900' }]
@@ -327,6 +330,21 @@ test('真实注册工具按宿主绑定角色留档并从分配/审查/执行节
     assert.equal(o.status, 'verified'); assert.equal(o.role, 'owner'); assert.equal(o.node, 'allocation')
     const e = await tool('hive_record_work').execute(inputFor(REF), { agent: executor })
     assert.equal(e.status, 'verified'); assert.equal(e.role, 'execution'); assert.equal(e.node, 'execution')
+    const readOwn = () => tool('hive_read_work_records').execute({ reference: REF.key }, { agent: executor })
+    assert.equal((await readOwn()).nodes.execution.length, 1)
+    executor.session.header.cwd = wt
+    for (liveCwd of [fx.root, null]) {
+      await assert.rejects(readOwn(), { code: 'WORK_RECORD_ROUTE_MISMATCH' })
+      await assert.rejects(tool('hive_record_work').execute(inputFor(REF), { agent: executor }), { code: 'WORK_RECORD_ROUTE_MISMATCH' })
+    }
+    const getter = workingDirectory.get
+    delete workingDirectory.get
+    const second = fx.executionStore.executions.get('github.com/acme/example#2')
+    second.sessionId = executor.session.id
+    await assert.rejects(readOwn(), { code: 'WORK_RECORD_ROUTE_MISMATCH' })
+    second.sessionId = 'exec-2'
+    workingDirectory.get = getter
+    liveCwd = wt
     const r = await tool('hive_record_work').execute({ reference: REF.key, role: 'reviewer', kind: 'review', title: '审查结论', summary: '六轴通过并记录依据。', verification: [{ command: 'node --test', exitCode: 0, passed: true, result: '通过' }], evidence }, { agent: reviewer })
     assert.equal(r.status, 'verified'); assert.equal(r.role, 'reviewer'); assert.equal(r.node, 'review'); assert.equal(r.record.source.binding.reviewId, 'review-1')
     const a = await tool('hive_record_work').execute({ reference: REF.key, role: 'arbiter', kind: 'arbitration', title: '仲裁结论', summary: '判断为误判并记录依据。', evidence }, { agent: arbiter })

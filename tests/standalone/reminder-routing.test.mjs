@@ -354,6 +354,7 @@ async function setupApplyHarness(t) {
     tools: { register: def => tools.set(def.name, def) },
     logger: { info: noop, warn: noop, error: noop, debug: noop },
     workspaceRegistry, sessionController,
+    workingDirectory: { get: session => sessionCwds.get(session.id) },
     sessions: { get: id => sessions.get(id) },
     agents: { get: id => sessions.has(id) ? liveAgent(id) : undefined },
     permissionPresets: { set: noop },
@@ -388,6 +389,53 @@ async function setupApplyHarness(t) {
     entry: getHostEntry('dsh-ghost-hive'),
   }
 }
+
+test('iteration executor can read only its current worktree CI without logging a progress query', async t => {
+  const { tool, execOf, repoDirs, stateDir, executionStore, ciFollowUp, sessionCwds } = await setupApplyHarness(t)
+  const file = path.join(process.env.FAKE_GH_DIR, 'coord-77.json')
+  const doc = JSON.parse(fs.readFileSync(file))
+  doc.body = '- [ ] acme-org/alpha#25\n- [ ] acme-org/beta#25'
+  fs.writeFileSync(file, JSON.stringify(doc))
+  await tool('hive_takeover_issue').execute({ reference: 'acme-org/coord#77' }, execOf('session-coord-main', repoDirs.coord, '接管 acme-org/coord#77，立即开工'))
+  const repoKey = 'github.com/acme-org/alpha', number = 25, issueKey = repoKey + '#25'
+  const intake = openIntakeStore(path.join(stateDir, 'intakes.json')).getTakeover({ repoKey, number })
+  assert.equal(intake?.role, 'child')
+  const spaceId = intake.spaceId
+  const checkout = path.join(stateDir, 'child-checkout')
+  git(repoDirs.alpha, ['worktree', 'add', '--detach', checkout, 'HEAD'])
+  const { record } = executionStore.acquireSeat({ space: { id: spaceId }, intake, slot: { status: 'granted', slotId: 'slot', issueKey, spaceId } })
+  executionStore.update(record.id, row => Object.assign(row, { sessionId: 'worker', originalSessionId: 'worker', sessions: [{ sessionId: 'worker', replaces: null, reason: 'initial' }], worktreePath: checkout, status: 'active' }))
+  sessionCwds.set('worker', checkout)
+  const args = { reference: 'acme-org/alpha#25' }, query = tool('hive_query_issue_progress')
+  const agent = execOf('worker', checkout, '查询本单')
+  const before = fs.readFileSync(path.join(stateDir, 'intakes.json'))
+  const read = async () => query.execute(args, agent)
+  assert.match(query.output.render(args, await read())[0].text, /暂无.*CI/)
+  const watch = { spaceId, repoKey, number, prNumber: 45, candidateSha: git(checkout, ['rev-parse', 'HEAD']), repoPath: checkout, requiredChecks: ['ci/source'] }
+  ciFollowUp.registerCandidate(watch)
+  ciFollowUp.observe({ ...watch, checks: [{ name: 'ci/source', candidateSha: watch.candidateSha, status: 'success' }] })
+  const result = await read()
+  assert.match(query.output.render(args, result)[0].text, /PR #45.*ci\/source.*success/)
+  assert.equal(result.record, undefined)
+  assert.equal(result.rework, undefined)
+  await assert.rejects(query.execute({ reference: 'acme-org/beta#25' }, agent), { code: 'SPACE_ACCESS_DENIED' })
+  await assert.rejects(query.execute(args, execOf('other', checkout, '查询')), { code: 'SPACE_ACCESS_DENIED' })
+  sessionCwds.set('worker', repoDirs.beta)
+  await assert.rejects(read(), { code: 'SPACE_ACCESS_DENIED' })
+  sessionCwds.set('worker', checkout)
+  const side = execOf('worker', checkout, '查询')
+  side.agent.session.header.origin = 'subagent'
+  await assert.rejects(query.execute(args, side), { code: 'MAIN_SESSION_REQUIRED' })
+  executionStore.releaseSeat(record.id, { reason: 'settled' })
+  executionStore.update(record.id, row => { row.status = 'settled' })
+  assert.equal((await read()).ci.prNumber, 45)
+  executionStore.update(record.id, row => {
+    row.sessions.push({ sessionId: 'replacement', replaces: 'worker', reason: 'handover' })
+    row.sessionId = 'replacement'
+  })
+  await assert.rejects(read(), { code: 'SPACE_ACCESS_DENIED' })
+  assert.deepEqual(fs.readFileSync(path.join(stateDir, 'intakes.json')), before)
+})
 
 test('progress exposes only the bound PR checks and distinguishes pending, failed, recovered and stale', async t => {
   const { tool, execOf, repoDirs, ciFollowUp } = await setupApplyHarness(t)

@@ -143,7 +143,11 @@ function routeFor(options, ref, repo, selected, context, headerCwd) {
   }
   let routeRepoPath
   if (selected.role === 'execution') {
-    if (typeof execution.worktreePath !== 'string' || !execution.worktreePath || typeof headerCwd !== 'string' || canonicalPath(headerCwd) !== canonicalPath(execution.worktreePath)) {
+    // The immutable session header can still point at the previous ticket after reuse.
+    let cwd = headerCwd
+    if (options.workingDirectory?.get) cwd = options.workingDirectory.get(options.agent.session)
+    else if (execution.lastReuse || options.executionStore?.list?.().some(row => row.sessionId === execution.sessionId && row.issueKey !== ref.key)) cwd = null
+    if (typeof execution.worktreePath !== 'string' || !execution.worktreePath || typeof cwd !== 'string' || !cwd.trim() || canonicalPath(cwd) !== canonicalPath(execution.worktreePath)) {
       throw new WorkRecordError('WORK_RECORD_ROUTE_MISMATCH', '执行会话工作目录与登记的执行工作树不一致，拒绝写回。')
     }
     routeRepoPath = execution.worktreePath

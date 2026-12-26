@@ -60,6 +60,24 @@ test('正式入口在真实 defineTool 契约下加载并登记全部工具', ()
   for (const name of WIRED) assert.ok(names.includes(name), `缺少工具 ${name}`)
 })
 
+test('前置联验回执区分登记与重组，候选展示未解决缺口', () => {
+  const { tool } = boot()
+  const record = { repoKey: 'github.com/acme/app', status: 'prepared', headCommit: 'a'.repeat(40), pr: { number: 73 }, complete: false, gaps: ['联调未核实'] }
+  const candidate = () => tool('hive_assemble_final_candidate').output.render({}, { record })[0].text
+  assert.match(candidate(), /候选不完整.*联调未核实/)
+  record.complete = true
+  assert.match(candidate(), /候选不完整/)
+  record.gaps = []
+  assert.doesNotMatch(candidate(), /候选不完整/)
+  const evidence = { jointId: 'link', repoKey: record.repoKey, exitCode: 0, commit: record.headCommit }
+  const joint = (phase, candidateBound) => tool('hive_record_joint_evidence').output.render({}, { evidence, handback: { role: 'owner', phase, candidateBound } })[0].text
+  assert.match(joint('pre-merge', true), /主管.*hive_assemble_final_candidate.*提交/)
+  assert.doesNotMatch(joint('pre-merge', false), /hive_assemble_final_candidate/)
+  assert.doesNotMatch(joint('post-delivery', true), /hive_assemble_final_candidate/)
+  evidence.exitCode = 1
+  assert.doesNotMatch(joint('pre-merge', true), /hive_assemble_final_candidate/)
+})
+
 test('执行 PR 返回受审提交、真实编号和 CI 记录，避免把 created 当作编号', () => {
   const { tool } = boot()
   const record = { status: 'created', repoKey: 'github.com/acme/app', candidateCommit: 'a'.repeat(40), pr: { number: 73, url: 'https://github.com/acme/app/pull/73' } }

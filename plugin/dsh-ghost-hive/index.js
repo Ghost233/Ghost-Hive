@@ -3190,15 +3190,37 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   }))
   svc('tools').register(defineTool({
     name: 'hive_query_issue_progress',
-    description: 'Read the intake status, latest recorded required CI checks for its PR and candidate, and associated activity of an already-taken-over GitHub issue by full reference (owner/repo#N or full GitHub issue URL). For an explicit current-user request such as 核对 owner/repo#N 的离线现场, compare the saved requirement, authorization, worktree and receipts with the current records without triggering recovery. Ordinary queries keep their usual activity log. Never creates a space, ticket, intake record, or session.',
+    description: 'Read the intake status, latest recorded required CI checks for its PR and candidate, and associated activity of an already-taken-over GitHub issue by full reference (owner/repo#N or full GitHub issue URL). For an explicit current-user request such as 核对 owner/repo#N 的离线现场, compare the saved requirement, authorization, worktree and receipts with the current records without triggering recovery. An iteration child executor in its current worktree can read only its own recorded CI summary, without a new activity entry. Ordinary workspace queries keep their usual activity log. Never creates a space, ticket, intake record, or session.',
     parameters: {
       reference: { type: 'string', required: true, description: 'Full GitHub issue reference: owner/repo#N or https://github.com/owner/repo/issues/N' },
     },
     output: {
       schema: { type: 'object', additionalProperties: true, properties: { found: { type: 'boolean', required: true }, execution: { type: 'object', additionalProperties: true } } },
-      render: (_args, value) => [{ type: 'text', text: renderIntake(value) + renderRework(value.rework) + (value.ownerArrangementSummary && !value.ownerArrangementSummary.error ? '\n' + renderOwnerArrangementResult({ report: value.ownerArrangementSummary }) : '') }],
+      render: (_args, value) => {
+        if (value.ciOnly) {
+          const summary = value.ci ? renderCiProgress(value.ci).join('\n') : '暂无本单候选的 CI 记录'
+          return [{ type: 'text', text: `${value.ref.key} · ${summary}` }]
+        }
+        return [{ type: 'text', text: renderIntake(value) + renderRework(value.rework) + (value.ownerArrangementSummary && !value.ownerArrangementSummary.error ? '\n' + renderOwnerArrangementResult({ report: value.ownerArrangementSummary }) : '') }]
+      },
     },
     async execute(args, exec) {
+      // A child executor works outside the bound checkout. Give it the recorded
+      // checks only, without entering progress reconciliation or reading sibling activity.
+      const target = parseIssueReference(args.reference)
+      const intake = intakeStore.getTakeover(target)
+      const session = exec.agent?.session
+      if (intake?.role === 'child' && !intake.standalone && session?.id && intake.takeover?.state === 'taken-over'
+        && intake.scope?.state !== 'cancelled' && intake.startIntent?.requested === true && !intake.startIntent.revoked
+        && canActInSpace(intake.spaceId) && repoOf(intake)) {
+        const cwd = svc('workingDirectory')?.get?.(session)
+        const current = cwd && executionStore.getBySession(session.id, cwd)
+        if (current?.issueKey === target.key && current.spaceId === intake.spaceId && !current.authorizationStop?.active
+          && ['active', 'dispatched', 'waiting-input', 'waiting-verification', 'settled'].includes(current.status)) {
+          assertMainSessionHeader(exec.agent)
+          return { found: true, ref: target, ciOnly: true, ci: ciFollowUp.progressFor(intake) }
+        }
+      }
       const result = await executeProgressQuery({
         listSpaces: () => store.listSpaces(),
         workspaceRegistry: svc('workspaceRegistry'),
@@ -4158,7 +4180,9 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     },
     output: {
       schema: { type: 'object', additionalProperties: false, properties: { evidence: { type: 'object', additionalProperties: true, required: true }, handback: { type: 'object', additionalProperties: true }, repair: { type: 'object', additionalProperties: true } } },
-      render: (_args, value) => [{ type: 'text', text: '联调证据 ' + value.evidence.jointId + '/' + value.evidence.repoKey + ' 已登记：' + (value.evidence.exitCode === 0 ? '通过' : '失败') + ' · ' + value.evidence.commit + (value.handback ? ' · ' + value.handback.role + ' 回交 · 时机 ' + value.handback.phase + (value.handback.candidateBound ? ' · 对应当前候选' : ' · 非当前候选（不计入当前交付）') : '') + (value.repair ? ' · 后置增量修复 ' + (value.repair.id ?? '未打开') + '（' + value.repair.status + '）' : '') }],
+      render: (_args, value) => [{ type: 'text', text: '联调证据 ' + value.evidence.jointId + '/' + value.evidence.repoKey + ' 已登记：' + (value.evidence.exitCode === 0 ? '通过' : '失败') + ' · ' + value.evidence.commit + (value.handback ? ' · ' + value.handback.role + ' 回交 · 时机 ' + value.handback.phase + (value.handback.candidateBound ? ' · 对应当前候选' : ' · 非当前候选（不计入当前交付）') : '') + (value.repair ? ' · 后置增量修复 ' + (value.repair.id ?? '未打开') + '（' + value.repair.status + '）' : '')
+        + (value.handback?.phase === 'pre-merge' && value.handback.candidateBound && value.evidence.exitCode === 0
+          ? '\n登记不会刷新已组装候选。联验齐备后，由主管对受影响的各仓再次调用 hive_assemble_final_candidate，核对提交和剩余缺口后再交付。' : '') }],
     },
     async execute(args, exec) {
       const target = resolveJointMain({ store, intakeStore, reference: args.main })
@@ -4232,7 +4256,11 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     },
     output: {
       schema: { type: 'object', additionalProperties: true, properties: { record: { type: 'object', additionalProperties: true, required: true } } },
-      render: (_args, value) => [{ type: 'text', text: '最终交付候选 ' + value.record.repoKey + '：' + value.record.status + ' · 固定候选 ' + value.record.headCommit + ' · PR #' + (value.record.pr?.number ?? '待创建') }],
+      render: (_args, { record }) => {
+        const gaps = record.gaps ?? []
+        const status = record.complete === true && !gaps.length ? '候选完整，仍需交付授权' : '候选不完整 · ' + (gaps.join('；') || '仍需核查候选状态')
+        return [{ type: 'text', text: `最终交付候选 ${record.repoKey}：${record.status} · 固定候选 ${record.headCommit} · PR #${record.pr?.number ?? '待创建'}\n${status}` }]
+      },
     },
     async execute(args, exec) {
       const target = resolveFinalCandidateTarget({ store, intakeStore, workspaceRegistry: ctx.workspaceRegistry, agent: exec.agent, reference: args.main })
@@ -5846,6 +5874,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         nextSteps: args.nextSteps, blockers: args.blockers, recordId: args.recordId,
       }
       return executeRecordWork({
+        workingDirectory: svc('workingDirectory'),
         ...input,
         listSpaces: () => store.listSpaces({ includeArchived: true }),
         workspaceRegistry: svc('workspaceRegistry'),
@@ -5895,6 +5924,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     },
     async execute(args, exec) {
       return readWorkRecords({
+        workingDirectory: svc('workingDirectory'),
         reference: args.reference,
         listSpaces: () => store.listSpaces({ includeArchived: true }),
         workspaceRegistry: svc('workspaceRegistry'),
@@ -5919,6 +5949,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       // Model-controlled inputs are limited to optional scope selectors. Trusted
       // policy, retention threshold and runtime objects are assigned by the host.
       return recoverWorkRecords({
+        workingDirectory: svc('workingDirectory'),
         reference: args.reference, spaceId: args.spaceId,
         listSpaces: () => store.listSpaces({ includeArchived: true }),
         workspaceRegistry: svc('workspaceRegistry'),
