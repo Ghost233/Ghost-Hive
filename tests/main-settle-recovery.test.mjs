@@ -171,10 +171,19 @@ async function makeScene({ label, extraRepoNames = [], targetBranch = 't77-targe
   // use actual space id everywhere
   const items = [planItem(mainRef, 'root'), ...Object.values(childRefs).map(ref => planItem(ref, 'child'))]
   const plan = { version: 1, generatedAt: new Date().toISOString(), scope: { mode: 'all', selected: [], excluded: [] }, items, ignored: [], ignoredTotal: 0 }
-  const rootTakeover = { ...mainRef, spaceId, spaceName: space.name, mainSessionId, title: facts(mainRef).title, url: mainRef.url, issueState: 'OPEN', parentKey: null, takeover: { state: 'taken-over' }, plan }
+  const requirementBody = '完成后需要正式合入，不要求发布或部署。'
+  const withBaseline = record => ({ ...record, bodyExcerpt: requirementBody, bodyTruncated: false, baseline: { version: 1, capturedAt: new Date().toISOString(), title: record.title, body: requirementBody, bodyTruncated: false, state: 'OPEN', labels: [], subIssues: [] } })
+  const rootTakeover = withBaseline({ ...mainRef, spaceId, spaceName: space.name, mainSessionId, title: facts(mainRef).title, url: mainRef.url, issueState: 'OPEN', parentKey: null, takeover: { state: 'taken-over' }, plan })
+  const recordsByNumber = new Map([[mainRef.number, rootTakeover]])
+  for (const item of items) {
+    if (!recordsByNumber.has(item.number)) recordsByNumber.set(item.number, withBaseline({ repoKey: item.repoKey, number: item.number, title: item.title, url: item.url }))
+  }
   const intakeStore = {
     listTakeovers: () => [rootTakeover],
-    getTakeover: ({ repoKey, number }) => (repoKey === mainRef.repoKey && number === mainRef.number ? rootTakeover : undefined),
+    getTakeover: ({ repoKey, number } = {}) => {
+      const rec = recordsByNumber.get(Number(number))
+      return rec && (!repoKey || rec.repoKey === repoKey) ? rec : undefined
+    },
   }
   const stateDir = path.join(rootDir, 'state')
   fs.mkdirSync(stateDir, { recursive: true })
@@ -250,7 +259,7 @@ async function makeScene({ label, extraRepoNames = [], targetBranch = 't77-targe
       }
       return { number: mainNumber, state: 'closed', closedAt: remote.issue.closedAt }
     },
-    readIssue: async () => { if (remote.unreadableIssue) throw new Error('issue unreadable'); return { number: mainNumber, url: mainRef.url, state: remote.issue.state } },
+    readIssue: async ({ number } = {}) => { if (remote.unreadableIssue) throw new Error('issue unreadable'); const n = Number(number) || mainNumber; const rec = recordsByNumber.get(n); return { number: n, url: rec?.url ?? mainRef.url, title: rec?.title ?? rootTakeover.title, body: rec?.bodyExcerpt ?? requirementBody, state: n === mainNumber ? remote.issue.state : 'open' } },
     readIssueEvents: async () => { if (remote.unreadableEvents) throw new Error('events unreadable'); return structuredClone(remote.events) }
       ,
     readIntegrationState: async req => {

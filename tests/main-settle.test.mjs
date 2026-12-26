@@ -250,9 +250,12 @@ async function settleScene() {
   const intake = {
     repoKey: 'github.com/acme-org/service', number: 60, spaceId: 'space-1', mainSessionId: 'session-main-1',
     title: 'main issue', url: 'https://github.com/acme-org/service/issues/60', issueState: 'OPEN', takeover: { state: 'taken-over' },
+    bodyExcerpt: '完成后需要正式合入，不要求发布或部署。', bodyTruncated: false,
+    baseline: { version: 1, capturedAt: NOW, title: 'main issue', body: '完成后需要正式合入，不要求发布或部署。', bodyTruncated: false, state: 'OPEN', labels: [], subIssues: [] },
   }
   const trusted = planTrusted(['github.com/acme-org/service'])
-  const intakeStore = { getTakeover: () => ({ ...intake, ...trusted }) }
+  const intakeFor = (n = 60, base = trusted) => ({ ...intake, ...base, number: n, url: 'https://github.com/acme-org/service/issues/' + n })
+  const intakeStore = { getTakeover: ({ number } = {}) => intakeFor(Number(number) || 60) }
   const candidateStore = { list: () => [candidateRecord()] }
   const mergeAdapter = {
     authenticate: async () => ({ login: 'alice' }),
@@ -261,13 +264,14 @@ async function settleScene() {
     readCheckConclusions: async () => [],
     merge: async () => ({ merged: true, sha: SHA_T2 }),
   }
-  const scene = { store, space, intake, intakeStore, candidateStore, mergeAdapter, checkout }
+  const scene = { store, space, intake, intakeStore, intakeFor, candidateStore, mergeAdapter, checkout }
   scene.issue = { state: 'open', events: [], unreadable: false, closeCount: 0 }
   scene.issueAdapter = {
     readIntegrationState: async () => ({ containsMerge: true, parents: [SHA_T1, SHA_A], affectedPaths: [{ path: 'a.js' }], revertedPaths: [], modifiedPaths: [] }),
-    readIssue: async () => {
+    readIssue: async ({ number } = {}) => {
       if (scene.issue.unreadable) throw new Error('gh: Internal Server Error (HTTP 500)')
-      return { number: 60, url: intake.url, title: intake.title, state: scene.issue.state }
+      const n = Number(number) || 60
+      return { number: n, url: 'https://github.com/acme-org/service/issues/' + n, title: intake.title, body: intake.bodyExcerpt, state: scene.issue.state }
     },
     readIssueEvents: async () => scene.issue.events,
     closeIssue: async () => {
@@ -348,7 +352,7 @@ test('closed delivery of an old source set does not settle after adding a member
   const scene = await settleScene()
   const original = scene.intakeStore.getTakeover()
   const trusted = planTrusted(['github.com/acme-org/service', 'github.com/acme-org/service'])
-  scene.intakeStore.getTakeover = () => ({ ...original, ...trusted })
+  scene.intakeStore.getTakeover = ({ number } = {}) => ({ ...scene.intakeFor(Number(number) || 60, trusted) })
   const result = await scene.settle()
   assert.equal(result.settled, false)
   assert.equal(result.remainingReasons['github.com/acme-org/service'], 'CANDIDATE_EVIDENCE_STALE')

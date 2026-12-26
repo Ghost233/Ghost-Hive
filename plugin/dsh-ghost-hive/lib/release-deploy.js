@@ -26,7 +26,7 @@ const PUBLISH_BODY_NEGATION_RE = /禁止发布|不发布|无需发布|不需要�
 const DEPLOY_BODY_NEGATION_RE = /禁止部署|不部署|无需部署|不需要部署|不得部署|不要部署|暂不部署|取消部署|不要求部署/
 const PUBLISH_NATURAL_RE = /(?:需要|要求|必须)发布/
 const DEPLOY_NATURAL_RE = /(?:需要|要求|必须)部署|部署(?:到|至)\s*[A-Za-z0-9]/
-const META_CUE_RE = /权限|授权|核权|批准|口令|专用字段/
+const META_CUE_RE = /权限|授权|核权|批准|口令|专用字段|待批准|不得关闭|不追加|分别验证|回执|只要求报告/
 const TAG_TOKEN_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]*$/
 const TAG_PATTERNS = [
   /标签\s*(?:为|[：:])\s*([A-Za-z0-9][A-Za-z0-9._/-]*)/,

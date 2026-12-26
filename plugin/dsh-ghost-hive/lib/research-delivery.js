@@ -253,7 +253,7 @@ function withPublishLock(key, fn) {
 }
 
 /** Accept only a comment URL on the target issue with a concrete comment anchor. */
-function targetCommentUrl(raw, ref) {
+export function targetCommentUrl(raw, ref) {
   if (typeof raw !== 'string' || !raw.trim()) return null
   let url
   try { url = new URL(raw.trim()) } catch { return null }
@@ -264,6 +264,31 @@ function targetCommentUrl(raw, ref) {
   if (!/^#issuecomment-\d+$/.test(url.hash)) return null
   url.search = ''
   return url.toString()
+}
+
+/**
+ * Only the LATEST report record counts. An earlier posted version cannot stand in
+ * for a newer pending/invalid one, and the link must point at this exact issue.
+ */
+export function verifiedReportReceipt(record, issueKey) {
+  const key = String(issueKey ?? '')
+  const hash = key.lastIndexOf('#')
+  const repoKey = hash > 0 ? key.slice(0, hash) : ''
+  const number = hash > 0 ? Number(key.slice(hash + 1)) : NaN
+  const [host, owner, repo] = repoKey.split('/')
+  const deliveries = Array.isArray(record?.researchDeliveries) ? record.researchDeliveries : []
+  const latest = deliveries.at(-1) ?? null
+  if (!latest) return { verified: false, state: 'missing', url: null }
+  if (latest?.remote?.state !== 'posted') return { verified: false, state: String(latest?.remote?.state ?? 'unverified'), url: null }
+  if (host !== 'github.com' || !owner || !repo || !Number.isSafeInteger(number) || number <= 0) return { verified: false, state: 'unverified-link', url: null }
+  const url = targetCommentUrl(latest.remote.commentUrl, { owner, repo, number })
+  if (!url) return { verified: false, state: 'unverified-link', url: null }
+  if (latest.remote.commentId !== null && latest.remote.commentId !== undefined) {
+    let anchor = ''
+    try { anchor = new URL(url).hash } catch { anchor = '' }
+    if (anchor !== '#issuecomment-' + String(latest.remote.commentId)) return { verified: false, state: 'unverified-link', url: null }
+  }
+  return { verified: true, state: 'posted', url, deliveryId: latest.id ?? null }
 }
 
 function expectedCommentBody(delivery) {

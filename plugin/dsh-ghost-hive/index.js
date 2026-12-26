@@ -101,7 +101,8 @@ import { createExchangeService } from './lib/exchange.js'
 import { createInterventionService, parseInterventionReference } from './lib/intervention/recheck.js'
 import { recoverIssueExecution } from './lib/recovery.js'
 import { handoverIssueExecution, authorizeHandoverActor, recoverIssueFromTicket, renderTicketRecoveryBrief } from './lib/handover/index.js'
-import { executeResearchDelivery } from './lib/research-delivery.js'
+import { executeResearchDelivery, verifiedReportReceipt } from './lib/research-delivery.js'
+import { originalDeliveryOriginal, parseDeliveryRequirements } from './lib/delivery-requirements.js'
 import { executeRecordWork, readWorkRecords, recoverWorkRecords, recoverWorkRecordsAutomatically, createWorkRecordRecoveryService, recordActionReceipt, deriveActionReceipt, renderWorkRecordResult, openWorkRecordStore } from './lib/work-record/index.js'
 import { evaluatePreMergeReadiness, evaluateReceiptReadiness, outstandingReceiptTargets, buildDeliveryReadiness, renderDeliveryReadiness } from './lib/work-record/delivery-readiness.js'
 import { archiveActionResult } from './lib/delivery-archive.js'
@@ -1003,13 +1004,13 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   const reworkStore = openDownstreamReworkStore(path.join(stateDir, 'rework.json'))
   // #161 owner parallel arrangement ledger; local scheduling metadata only.
   const arrangementStore = openOwnerArrangementStore(path.join(stateDir, 'owner-arrangements.json'))
+  const mergeAdapter = () => config?.settleAdapters?.merge ?? createGhIntegrationMergeAdapter({ exec: execFileAsync, env: process.env })
+  const issueAdapter = () => config?.settleAdapters?.issue ?? createGhIntegrationSettleAdapter({ exec: execFileAsync, env: process.env })
   // T57a: the disable window survives the plugin fiber. On dispose we snapshot
   // in-flight work; on the next activation the gate stays closed until a
   // reconciliation and an explicit manual resume.
   const lifecyclePath = typeof config?.lifecyclePath === 'string' && config.lifecyclePath.trim() !== '' ? config.lifecyclePath.trim() : path.join(stateDir, 'lifecycle.json')
   const lifecycle = openLifecycleGate(lifecyclePath)
-  const mergeAdapter = () => createGhIntegrationMergeAdapter({ exec: execFileAsync, env: process.env })
-  const issueAdapter = () => createGhIntegrationSettleAdapter({ exec: execFileAsync, env: process.env })
   // M4 #155: CI observations update this ledger without a model. Only a pending
   // current-candidate required-check failure asks the unified capacity scheduler
   // to resume the current effective executor; delivery receipt closes the wake.
@@ -1248,7 +1249,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     if (receipts.ready) return { allow: false, reason: 'DELIVERY_RECEIPT_REQUIRED', receipts, readiness: receipts, gap: '真实合入记录缺少可导出的动作回执标识；保留成功事实，不关单。', pending: [{ kind: 'action-receipt', reference: intake.repoKey + '#' + intake.number, action: 'merge', status: 'missing', gap: '无法从已确认合入记录导出回执标识。' }] }
     return { allow: false, reason: 'DELIVERY_RECEIPT_REQUIRED', receipts, readiness: receipts, gap: '真实合入已确认，但必要动作回执尚未存档；保留成功事实，不重放合入、不关单，补齐回执后接续。', pending: receipts.pending }
   }
-  const beforeCloseIteration = ({ trusted }) => {
+  const beforeCloseIteration = ({ trusted, acceptanceByRepo = null }) => {
     const mainKey = trusted?.repoKey + '#' + trusted?.number
     const records = mainSettleStore.list().filter(item => item.spaceId === trusted?.spaceId && item.mainKey === trusted?.repoKey && item.mainNumber === trusted?.number && item.status === 'delivered')
     const targets = []
@@ -1258,18 +1259,78 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       if (derived) targets.push({ reference: derived.reference, action: 'merge', receiptId: derived.receiptId, repoKey: record.repoKey })
       else missingDerived.push(record)
     }
-    const unique = receiptTargets(targets, [mainKey], trusted?.spaceId ?? null)
+    // #183: required publish/deploy receipts are separately archived and checked before
+    // closing; merge-only tasks never gain publish/deploy conditions. Report/PR-only
+    // tasks have no merge action receipt to wait for.
+    const seenRelease = new Set()
+    const addReleaseTarget = (ev, repoKey) => {
+      if (!ev || !ev.recordId || !ev.receipt) return
+      const action = ev.action === 'publish' ? 'release' : ev.action === 'deploy' ? 'deploy' : null
+      if (!action) return
+      const derived = deriveActionReceipt(action, {
+        ok: true, state: 'verified', action: ev.action, operationId: ev.recordId, receipt: ev.receipt,
+        requirement: { issueKey: ev.receipt.issueKey, required: true, target: ev.target },
+      })
+      if (!derived) return
+      const key = derived.action + '|' + derived.receiptId + '|' + derived.reference
+      if (seenRelease.has(key)) return
+      seenRelease.add(key)
+      targets.push({ reference: derived.reference, action: derived.action, receiptId: derived.receiptId, repoKey })
+    }
+    if (acceptanceByRepo && typeof acceptanceByRepo.values === 'function') {
+      for (const acc of acceptanceByRepo.values()) {
+        for (const ev of acc?.evidence?.release ?? []) addReleaseTarget(ev, acc.repoKey)
+      }
+    } else if (releaseDeployStore && typeof releaseDeployStore.list === 'function') {
+      for (const rec of releaseDeployStore.list()) {
+        if (rec?.status !== 'verified' || rec.issueKey !== mainKey) continue
+        const delivered = records.find(item => item.repoKey === rec.repoKey && (item.approval?.candidateCommit === rec.candidateCommit || item.delivery?.headAfter === rec.candidateCommit))
+        if (!delivered) continue
+        addReleaseTarget({ action: rec.action, recordId: rec.id, target: rec.target, receipt: rec.receipt }, rec.repoKey)
+      }
+    }
+    const unique = receiptTargets(targets, [mainKey, ...records.map(item => item.repoKey + '#' + item.mainNumber).filter(Boolean)], trusted?.spaceId ?? null)
     const receipts = evaluateReceiptReadiness({ workStore: workRecordStore, receipts: unique, spaceId: trusted?.spaceId ?? null })
     // Every delivered repository record needs its own derived receipt. One old or
     // verified receipt can never stand in for another delivered repository.
-    if (records.length === 0 || missingDerived.length > 0 || targets.length !== records.length) return { allow: false, reason: 'DELIVERY_RECEIPT_REQUIRED', receipts, readiness: receipts, gap: '逐仓真实合入记录必须逐条导出并核实各自的动作回执；保留成功事实，不关主单。', pending: [{ kind: 'action-receipt', reference: mainKey, action: 'merge', status: 'missing', gap: '有 ' + String(Math.max(missingDerived.length, records.length - targets.length, records.length === 0 ? 1 : 0)) + ' 条逐仓成功记录缺少独立可核对的回执标识。' }] }
+    if (missingDerived.length > 0 || targets.length < records.length) return { allow: false, reason: 'DELIVERY_RECEIPT_REQUIRED', receipts, readiness: receipts, gap: '逐仓真实合入记录必须逐条导出并核实各自的动作回执；保留成功事实，不关主单。', pending: [{ kind: 'action-receipt', reference: mainKey, action: 'merge', status: 'missing', gap: '有 ' + String(Math.max(missingDerived.length, records.length - targets.length)) + ' 条逐仓成功记录缺少独立可核对的回执标识。' }] }
+    if (unique.length === 0) {
+      const accepted = acceptanceByRepo && typeof acceptanceByRepo.values === 'function' ? [...acceptanceByRepo.values()] : []
+      if (accepted.length > 0 && accepted.every(item => item?.status === 'delivered')) return { allow: true, receipts: { ready: true, status: 'ready', expected: 0, verified: 0, receipts: [], pending: [] }, readiness: { ready: true, status: 'ready', expected: 0, verified: 0, receipts: [], pending: [] } }
+      return { allow: false, reason: 'DELIVERY_RECEIPT_REQUIRED', receipts, readiness: receipts, gap: '逐仓真实合入记录必须逐条导出并核实各自的动作回执；保留成功事实，不关主单。', pending: [{ kind: 'action-receipt', reference: mainKey, action: 'merge', status: 'missing', gap: '有 1 条逐仓成功记录缺少独立可核对的回执标识。' }] }
+    }
     if (receipts.ready) return { allow: true, receipts, readiness: receipts }
-    return { allow: false, reason: 'DELIVERY_RECEIPT_REQUIRED', receipts, readiness: receipts, gap: '逐仓真实合入已确认，但必要动作回执尚未存档；保留成功事实，不重放合入、不关主单，补齐回执后接续。', pending: receipts.pending }
+    return { allow: false, reason: 'DELIVERY_RECEIPT_REQUIRED', receipts, readiness: receipts, gap: '真实交付已确认，但必要动作回执（合入/发布/部署）尚未存档；保留成功事实，不重放动作、不关主单，补齐回执后接续。', pending: receipts.pending }
   }
   // #216 read-only supervisor view. It only reads local ledgers and never
   // queries or waits for remote issue closure, nor writes or replays delivery.
+  const snapshotRequirementOf = snapshot => {
+    const original = originalDeliveryOriginal(snapshot)
+    if (!original) return null
+    try { return parseDeliveryRequirements(original.body) } catch { return null }
+  }
+  const reportReceiptFor = (record, issueKey) => {
+    const hash = String(issueKey).lastIndexOf('#')
+    const found = hash > 0 && record ? intakeStore.getTakeover({ repoKey: String(issueKey).slice(0, hash), number: Number(String(issueKey).slice(hash + 1)) }) : record
+    return verifiedReportReceipt(found, issueKey)
+  }
+  const reportPostedFor = (record, issueKey) => reportReceiptFor(record, issueKey).verified
   const singleDeliveryReport = (intake, record) => {
     const reference = intake.repoKey + '#' + intake.number
+    const requirement = snapshotRequirementOf(intake)
+    if (requirement?.deliverable === 'report') {
+      const receipt = reportReceiptFor(intake, reference)
+      const posted = receipt.verified
+      const deliveries = [{ reference, repoKey: intake.repoKey, action: 'report', status: posted ? 'delivered' : 'pending', recordId: receipt.deliveryId ?? null, commit: null, prNumber: null, url: posted ? receipt.url : null }]
+      return { ...buildDeliveryReadiness({ scope: 'single', reference, preMerge: { ready: true, status: 'ready', targets: [], pending: [], required: '不适用（仅报告，不要求合入）' }, receipts: { ready: posted, status: posted ? 'ready' : 'pending', expected: 0, verified: 0, receipts: [], pending: posted ? [] : [{ kind: 'action-receipt', reference, action: 'report', status: 'missing', gap: '调研报告尚未发布并核实回执。' }] }, deliveries, closed: String(intake.issueState ?? '').toUpperCase() === 'CLOSED' }), generatedAt: new Date().toISOString(), deliverable: 'report' }
+    }
+    if (requirement?.deliverable === 'pr') {
+      let prRecord = null
+      try { prRecord = releaseStore.getActiveByIssue(intake.repoKey, intake.number) ?? null } catch { prRecord = null }
+      const confirmed = prRecord?.status === 'created' && prRecord?.pullRequest?.number && prRecord?.candidate?.commit
+      const deliveries = [{ reference, repoKey: intake.repoKey, action: 'pr', status: confirmed ? 'delivered' : (prRecord?.status ?? 'pending'), recordId: prRecord?.id ?? null, commit: prRecord?.candidate?.commit ?? null, prNumber: prRecord?.pullRequest?.number ?? null, url: prRecord?.pullRequest?.url ?? null }]
+      return { ...buildDeliveryReadiness({ scope: 'single', reference, preMerge: { ready: true, status: 'ready', targets: [], pending: [], required: '不适用（仅 PR，不要求合入）' }, receipts: { ready: confirmed, status: confirmed ? 'ready' : 'pending', expected: 0, verified: 0, receipts: [], pending: confirmed ? [] : [{ kind: 'delivery', reference, action: 'pr', status: 'missing', gap: '仅需 PR 的交付尚未取得已核实的最终 PR 登记。' }] }, deliveries, closed: String(intake.issueState ?? '').toUpperCase() === 'CLOSED' }), generatedAt: new Date().toISOString(), deliverable: 'pr' }
+    }
     const preMerge = evaluatePreMergeReadiness({ workStore: workRecordStore, references: preMergeRefsForSingle(intake), spaceId: intake.spaceId })
     const confirmed = Boolean(record && (record.status === 'merged' || record.status === 'closed') && record.merge?.headAfter)
     const derived = confirmed ? deriveActionReceipt('merge', { merged: true, held: false, record }) : null
@@ -1283,6 +1344,37 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   }
   const iterationDeliveryReport = (intake, records = mainSettleStore.list().filter(item => item.spaceId === intake.spaceId && item.mainKey === intake.repoKey && item.mainNumber === intake.number)) => {
     const reference = intake.repoKey + '#' + intake.number
+    const plannedRepos = [...new Set((Array.isArray(intake?.plan?.items) ? intake.plan.items : []).filter(item => item?.role === 'child' && item.included === true && item.cancelled !== true && typeof item.repoKey === 'string').map(item => item.repoKey))]
+    const plannedItems = (Array.isArray(intake?.plan?.items) ? intake.plan.items : []).filter(item => item?.role === 'child' && item.included === true && item.cancelled !== true && typeof item.repoKey === 'string')
+    const repoRequirement = repoKey => {
+      const items = plannedItems.filter(item => item.repoKey === repoKey)
+      const chosen = items.length > 0 ? items : (repoKey === intake.repoKey ? [{ key: reference, repoKey }] : [])
+      const parsed = chosen.map(item => {
+        const hash = String(item.key).lastIndexOf('#'); const snap = hash > 0 ? intakeStore.getTakeover({ repoKey: String(item.key).slice(0, hash), number: Number(String(item.key).slice(hash + 1)) }) : null
+        return { key: item.key, requirement: snapshotRequirementOf(snap ?? item) }
+      })
+      if (parsed.some(entry => !entry.requirement)) return { deliverable: 'merge', parsed }
+      const levels = parsed.map(entry => entry.requirement.deliverable)
+      const deliverable = levels.includes('merge') ? 'merge' : levels.includes('pr') ? 'pr' : 'report'
+      return { deliverable, parsed }
+    }
+    if (plannedRepos.length > 0 && plannedRepos.every(repoKey => repoRequirement(repoKey).deliverable !== 'merge')) {
+      const candidates = candidateStore.list().filter(item => item.spaceId === intake.spaceId && item.mainKey === intake.repoKey && item.mainNumber === intake.number)
+      const deliveries = plannedRepos.map(repoKey => {
+        const requirement = repoRequirement(repoKey)
+        if (requirement.deliverable === 'report') {
+          const receipts = requirement.parsed.map(entry => reportReceiptFor(null, entry.key))
+          const posted = receipts.every(receipt => receipt.verified)
+          return { reference, repoKey, action: 'report', status: posted ? 'delivered' : 'pending', recordId: null, commit: null, prNumber: null, url: receipts.length === 1 && posted ? receipts[0].url : null }
+        }
+        const candidate = [...candidates].filter(item => item.repoKey === repoKey).sort((a, b) => String(a.createdAt ?? '').localeCompare(String(b.createdAt ?? ''))).at(-1) ?? null
+        const ok = candidate && candidate.status === 'prepared' && candidate.complete === true && (candidate.gaps ?? []).length === 0 && candidate.stale !== true && candidate.pr?.number
+        return { reference, repoKey, action: 'pr', status: ok ? 'delivered' : 'pending', recordId: candidate?.id ?? null, commit: candidate?.headCommit ?? null, prNumber: candidate?.pr?.number ?? null, url: candidate?.pr?.url ?? null }
+      })
+      const everyDone = deliveries.every(item => item.status === 'delivered')
+      const base = buildDeliveryReadiness({ scope: 'iteration', reference, preMerge: { ready: true, status: 'ready', targets: [], pending: [], required: '不适用（仅报告/PR，不要求合入）' }, receipts: { ready: everyDone, status: everyDone ? 'ready' : 'pending', expected: 0, verified: 0, receipts: [], pending: everyDone ? [] : [{ kind: 'delivery', reference, status: 'missing', gap: '仅报告/PR 的交付尚有未核实项目。' }] }, deliveries, closed: String(intake.issueState ?? '').toUpperCase() === 'CLOSED' })
+      return { ...base, generatedAt: new Date().toISOString(), deliverable: 'non-merge' }
+    }
     const preMerge = evaluatePreMergeReadiness({ workStore: workRecordStore, references: preMergeRefsForIteration(intake), spaceId: intake.spaceId })
     const active = records.filter(item => item.status === 'delivered' || item.status === 'approved')
     const targets = []
@@ -1294,7 +1386,6 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     const unique = receiptTargets(targets, [reference], intake.spaceId)
     const expectedByDelivery = deliveredRecords.length
     const receipts = unique.length > 0 ? evaluateReceiptReadiness({ workStore: workRecordStore, receipts: unique, spaceId: intake.spaceId }) : { ready: false, status: 'awaiting-merge', expected: 0, verified: 0, receipts: [], pending: [] }
-    const plannedRepos = [...new Set((Array.isArray(intake?.plan?.items) ? intake.plan.items : []).filter(item => item?.role === 'child' && item.included === true && item.cancelled !== true && typeof item.repoKey === 'string').map(item => item.repoKey))]
     const repos = [...new Set([...plannedRepos, ...active.map(record => record.repoKey)])]
     const deliveries = repos.map(repoKey => {
       const record = [...active].reverse().find(item => item.repoKey === repoKey) ?? null
@@ -4246,6 +4337,8 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         signal: exec.signal,
         authorizationStore: startAuthorizationStore,
         authorizeMergeModel: mergeAuthorizationModel,
+        policyStore: startAuthorizationStore,
+        releaseDeployStore,
         policyIssueKey: existing.repoKey + '#' + existing.number,
         jointSource,
         repo: args.repo ?? null,
@@ -4588,6 +4681,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
           space, intake, intakeStore, candidateStore, mainSettleStore,
           mergeAdapter: mergeAdapter(), issueAdapter: issueAdapter(), exec: execFileAsync, jointSource,
           beforeClose: beforeCloseIteration,
+          releaseDeployStore, policyStore: startAuthorizationStore,
         })
         return cleanupAfterSettlement(space, intake, archived.some(item => item.archive?.ready === false) ? { ...settlement, archiveReceipts: archived.map(item => item.archive) } : settlement)
       }
@@ -4605,6 +4699,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         space, intake, intakeStore, candidateStore, mainSettleStore,
         mergeAdapter: mergeAdapter(), issueAdapter: issueAdapter(), exec: execFileAsync, jointSource,
         beforeClose: beforeCloseIteration,
+        releaseDeployStore, policyStore: startAuthorizationStore,
         receiptBasis: directive.basis,
         receiptDeps: {
           store, executionStore,

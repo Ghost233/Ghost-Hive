@@ -13,6 +13,7 @@
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { ReleaseError } from '../release.js'
+import { verifyRepoAcceptance } from '../main-acceptance.js'
 import { allSpaceRepos, repositoryKey } from '../multi-repo.js'
 import { mainIssueIdentity } from '../worktree.js'
 import { authorizeRepoToolCall, OwnerIntegrationAuthorityError } from './owner-authority.js'
@@ -229,6 +230,7 @@ export async function organizeRepoFormalDelivery({
   sync = null, syncRequired = undefined, incompatibilities = null,
   reloadSpace = null, assertActive = null,
   beforeMerge = null, beforeClose = null, afterDelivered = null,
+  releaseDeployStore = null, policyStore = null, issueReader = null,
 }) {
   if (!space || !intake) throw new ReleaseError('ISSUE_MISMATCH', '缺少空间或主单接管登记。')
   const trusted = intakeStore.getTakeover({ repoKey: intake.repoKey, number: intake.number })
@@ -344,6 +346,70 @@ export async function organizeRepoFormalDelivery({
       return
     }
 
+    // Read-only incompatibility and sync gates over ALL same-repo trusted plan items
+    // run before requirement rejection on not-yet-delivered repos (zero approval, zero write),
+    // so declared waits remain visible even when an extra waiting item lacks a takeover body.
+    const existingPre = mainSettleStore.getActiveByRepo({ spaceId: space.id, mainKey: main.key, mainNumber: main.number, repoKey })
+    const alreadyDeliveredPre = Boolean(existingPre?.status === 'delivered' && !existingPre.pendingWrite)
+    if (!alreadyDeliveredPre) {
+      const incompatReasons = repoItems.map(itemIncompatibleReason).filter(Boolean)
+      const explicitIncompat = explicitIncompatibleFor(repoKey, incompatibilities)
+      const incompatReason = explicitIncompat ?? (incompatReasons.length > 0 ? incompatReasons.join('；') : null)
+      if (incompatReason) {
+        emit({ status: 'waiting', code: 'INCOMPATIBLE_PENDING', reason: `${incompatReason}；本仓等待，不阻塞兼容仓。` })
+        return
+      }
+      const requiresSync = callerSyncRequired(repoKey) || repoItems.some(itemSyncRequired)
+      if (requiresSync) {
+        const verdict = await verifySyncSatisfaction({
+          repoItems, repoKey, space, main, mainSettleStore, candidateStore, jointSource, planRepoKeys: scopeNow.repoKeys,
+        })
+        if (!verdict.satisfied) {
+          emit({
+            status: 'waiting', code: 'SYNC_REQUIRED_PENDING',
+            reason: `Issue/可信计划要求 ${repoKey} 同步交付，但落盘证据未证明同步已满足（${verdict.reason}）；调用参数不能自证同步已满足；本仓等待，其他可独立交付的仓先行。`,
+          })
+          return
+        }
+        repoGateEvidence = { syncEvidence: verdict.evidence }
+      }
+    }
+
+    // #183: report-only and PR-only repositories are delivered by their own evidence
+    // (posted report receipt / live verified PR). They never gain a formal merge,
+    // publish or deploy condition; formal-merge repositories additionally verify
+    // every publish/deploy requirement before being accepted as delivered.
+    const acceptanceInput = {
+      space, trusted: trustedNow, repoKey, mainKey: main.key, intakeStore, candidateStore,
+      mainSettleStore, releaseDeployStore, policyStore, issueReader, issueAdapter,
+      mergeAdapter,
+    }
+    const initialAcceptance = await verifyRepoAcceptance(acceptanceInput)
+    const deliverableKind = initialAcceptance.requirements?.deliverable ?? null
+    const acceptanceCode = reason => String(reason ?? 'delivery-pending').replace(/[^A-Za-z0-9]+/g, '_').toUpperCase()
+    // Original text missing/truncated, remote identity mismatch or unclear obligations
+    // never fall into default merge: zero approval, zero merge, zero write.
+    if (initialAcceptance.requirements?.unreadable || initialAcceptance.requirements?.invalid
+      || ['requirement-unreadable', 'requirement-invalid', 'requirement-ambiguous'].includes(String(initialAcceptance.reason ?? ''))) {
+      emit({ status: 'rejected', code: acceptanceCode(initialAcceptance.reason ?? 'requirement-unreadable'), delivered: false, candidateCommit: null, deliveryKind: null, reason: initialAcceptance.detail ?? '原单要求或身份无法核实；零批准、零合入、零写。', acceptance: initialAcceptance })
+      return
+    }
+    if (deliverableKind === 'report' || deliverableKind === 'pr') {
+      if (initialAcceptance.status !== 'delivered') {
+        emit({ status: 'waiting', code: acceptanceCode(initialAcceptance.reason ?? (deliverableKind + '-pending')), reason: initialAcceptance.detail ?? String(initialAcceptance.reason ?? ''), candidateCommit: initialAcceptance.commit ?? null, deliveryKind: deliverableKind, acceptance: initialAcceptance })
+        return
+      }
+      emit({
+        status: 'delivered', code: deliverableKind === 'report' ? 'REPORT_DELIVERED' : 'PR_DELIVERED', delivered: true, reused: true,
+        candidateCommit: initialAcceptance.commit ?? null, deliveryKind: deliverableKind,
+        prNumber: initialAcceptance.prNumber ?? null, deliveryId: initialAcceptance.deliveryId ?? null, mergeCommit: null,
+        reason: deliverableKind === 'report' ? '原单要求的调研报告已发布并核实回执（无需代码合入、发布或部署）。' : '原单仅要求 PR；真实 PR 已按固定候选/目标/递交分支读回核实（不追加正式合入、发布或部署条件）。',
+        acceptance: initialAcceptance,
+      })
+      deliveredRepoKeys.add(repoKey)
+      return
+    }
+
     let candidateRecord = null
     try {
       candidateRecord = findMainCandidate(candidateStore, space, main.key, main.number, repoKey)
@@ -374,12 +440,24 @@ export async function organizeRepoFormalDelivery({
         }
         const record = result.record ?? existing
         const annotated = await annotateArchive({ ...result, record })
+        const acceptance = await verifyRepoAcceptance({ ...acceptanceInput, trusted: intakeStore.getTakeover({ repoKey: intake.repoKey, number: intake.number }) ?? trustedNow })
+        if (acceptance.status !== 'delivered') {
+          emit({
+            status: 'held', code: acceptanceCode(acceptance.reason), reused: true, delivered: true,
+            candidateCommit: record.approval?.candidateCommit ?? record.delivery?.head,
+            deliveryId: record.id, mergeCommit: record.delivery?.headAfter ?? record.delivery?.head ?? null, deliveryKind: 'merge',
+            reason: (annotated.archivePending ? '本仓已成功交付且不重放；必要动作回执尚未存档。' : '本仓正式合入已确认；') + (acceptance.detail ?? String(acceptance.reason ?? '整体验收尚待核实。')),
+            acceptance, ...archiveFields(annotated),
+          })
+          deliveredRepoKeys.add(repoKey)
+          return
+        }
         emit({
           status: 'delivered', code: 'ALREADY_DELIVERED', reused: true, delivered: true,
           candidateCommit: record.approval?.candidateCommit ?? record.delivery?.head,
-          deliveryId: record.id, mergeCommit: record.delivery?.headAfter ?? record.delivery?.head ?? null,
+          deliveryId: record.id, mergeCommit: record.delivery?.headAfter ?? record.delivery?.head ?? null, deliveryKind: 'merge',
           reason: annotated.archivePending ? '本仓已成功交付且不重放；必要动作回执尚未存档，待补写后再交付验收。' : '本仓已成功交付；只读核实合入事实，不重放。',
-          ...archiveFields(annotated),
+          acceptance, ...archiveFields(annotated),
         })
         deliveredRepoKeys.add(repoKey)
       } catch (error) {
@@ -424,31 +502,7 @@ export async function organizeRepoFormalDelivery({
       }
     }
 
-    // Incompatibility gate over ALL same-repo trusted plan items (plus caller-declared restrictions).
-    const incompatReasons = repoItems.map(itemIncompatibleReason).filter(Boolean)
-    const explicitIncompat = explicitIncompatibleFor(repoKey, incompatibilities)
-    const incompatReason = explicitIncompat ?? (incompatReasons.length > 0 ? incompatReasons.join('；') : null)
-    if (incompatReason) {
-      emit({ status: 'waiting', code: 'INCOMPATIBLE_PENDING', reason: `${incompatReason}；本仓等待，不阻塞兼容仓。` })
-      return
-    }
 
-    // Synchronization gate over ALL same-repo trusted plan items; satisfaction only from persisted evidence
-    // (trusted-plan persisted flag, persisted partner delivery receipt, or verified #182 pre-merge joint evidence).
-    const requiresSync = callerSyncRequired(repoKey) || repoItems.some(itemSyncRequired)
-    if (requiresSync) {
-      const verdict = await verifySyncSatisfaction({
-        repoItems, repoKey, space, main, mainSettleStore, candidateStore, jointSource, planRepoKeys: scopeNow.repoKeys,
-      })
-      if (!verdict.satisfied) {
-        emit({
-          status: 'waiting', code: 'SYNC_REQUIRED_PENDING',
-          reason: `Issue/可信计划要求 ${repoKey} 同步交付，但落盘证据未证明同步已满足（${verdict.reason}）；调用参数不能自证同步已满足；本仓等待，其他可独立交付的仓先行。`,
-        })
-        return
-      }
-      repoGateEvidence = { syncEvidence: verdict.evidence }
-    }
 
     // Authorization: reuse matching native-user-turn approval, otherwise authorize via #123 preset policy.
     // Preset-policy approvals always re-run current #123 policy on the current candidate; the authority
@@ -491,13 +545,23 @@ export async function organizeRepoFormalDelivery({
       const record = result.record
       if (result.delivered) {
         const annotated = await annotateArchive(result)
-        emit({
+        const acceptance = await verifyRepoAcceptance({ ...acceptanceInput, trusted: intakeStore.getTakeover({ repoKey: intake.repoKey, number: intake.number }) ?? trustedNow })
+        if (acceptance.status !== 'delivered') {
+          emit({
+            status: 'held', code: acceptanceCode(acceptance.reason), delivered: true, reused: Boolean(result.reused),
+            candidateCommit: record.approval.candidateCommit, deliveryId: record.id, prNumber: record.pr?.number ?? null,
+            mergeCommit: record.delivery?.headAfter ?? record.delivery?.head ?? null, deliveryKind: 'merge',
+            reason: (annotated.archivePending ? '真实合入已确认，未重放；必要动作回执尚未存档。' : '真实合入已确认；') + (acceptance.detail ?? String(acceptance.reason ?? '整体验收尚待核实。')),
+            acceptance, ...archiveFields(annotated),
+          })
+          deliveredRepoKeys.add(repoKey)
+        } else emit({
           status: 'delivered', code: result.reused ? 'ALREADY_DELIVERED' : 'DELIVERED',
           delivered: true, reused: Boolean(result.reused),
           candidateCommit: record.approval.candidateCommit, deliveryId: record.id, prNumber: record.pr?.number ?? null,
-          mergeCommit: record.delivery?.headAfter ?? record.delivery?.head ?? null,
+          mergeCommit: record.delivery?.headAfter ?? record.delivery?.head ?? null, deliveryKind: 'merge',
           reason: annotated.archivePending ? '真实合入已确认，未重放；必要动作回执尚未存档，待补写后再交付验收。' : (result.reused ? '已合入，读回核实回执，未重放。' : '合入并读回证明通过。'),
-          ...archiveFields(annotated),
+          acceptance, ...archiveFields(annotated),
         })
         deliveredRepoKeys.add(repoKey)
       } else {
@@ -547,7 +611,7 @@ export async function organizeRepoFormalDelivery({
       await preWriteAuthority('settle-pre', null)
       settlement = await settleMainIssue({
         space, intake, intakeStore, candidateStore, mainSettleStore, mergeAdapter, issueAdapter,
-        exec, jointSource,
+        exec, jointSource, releaseDeployStore, policyStore, issueReader,
         assertPreWrite: () => preWriteAuthority('close-main-seal', null),
         beforeClose,
       })
@@ -569,7 +633,15 @@ export async function organizeRepoFormalDelivery({
     // Owner read-only handoff summary: never persists a settled summary and never closes the main issue.
     const trustedAfter = intakeStore.getTakeover({ repoKey: intake.repoKey, number: intake.number })
     const scopeAfter = trustedScopeOf(trustedAfter)
-    const readSummary = buildDeliverySummary({ space, intake, trusted: trustedAfter, candidateStore, mainSettleStore, persist: false })
+    const acceptanceByRepo = new Map()
+    for (const repoKey of scopeAfter.repoKeys) {
+      try {
+        acceptanceByRepo.set(repoKey, await verifyRepoAcceptance({ space, trusted: trustedAfter, repoKey, mainKey: main.key, intakeStore, candidateStore, mainSettleStore, releaseDeployStore, policyStore, issueReader, issueAdapter, mergeAdapter }))
+      } catch (error) {
+        acceptanceByRepo.set(repoKey, { status: 'pending', repoKey, reason: error?.code ?? 'acceptance-unreadable', detail: String(error?.message ?? error) })
+      }
+    }
+    const readSummary = buildDeliverySummary({ space, intake, trusted: trustedAfter, candidateStore, mainSettleStore, persist: false, acceptanceByRepo })
     const remainingSet = new Set(readSummary.remaining ?? [])
     const remainingReasonsOut = {}
     for (const row of readSummary.repos ?? []) {
@@ -577,9 +649,8 @@ export async function organizeRepoFormalDelivery({
     }
     if (jointSource && scopeAfter.repoKeys.size > 0) {
       const expectedCommits = new Map()
-      for (const repoKey of scopeAfter.repoKeys) {
-        const rec = mainSettleStore.getActiveByRepo({ spaceId: space.id, mainKey: main.key, mainNumber: main.number, repoKey })
-        if (rec?.status === 'delivered' && rec.approval?.candidateCommit) expectedCommits.set(repoKey, rec.approval.candidateCommit)
+      for (const [repoKey, acceptance] of acceptanceByRepo) {
+        if (acceptance?.status === 'delivered' && acceptance.commit) expectedCommits.set(repoKey, acceptance.commit)
       }
       try {
         const assessment = await assessJointForSettlement({

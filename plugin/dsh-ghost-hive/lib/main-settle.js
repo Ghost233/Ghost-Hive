@@ -14,6 +14,7 @@ import { assessBranchProtection } from './branch-protection.js'
 import { errorFingerprint, projectMainSettleRows } from './diagnostics.js'
 import { evaluateMergePolicy, mergePolicyForbids } from './authorization/merge-policy.js'
 import { assessJointForSettlement, evaluateJointCoverage, jointDeliveryBlocker, jointHasUnknownApplicability } from './joint/evaluate.js'
+import { verifyRepoAcceptance } from './main-acceptance.js'
 
 const execFileAsync = promisify(execFile)
 const mainSettleChains = new Map()
@@ -1156,17 +1157,43 @@ function summaryEntry({ trusted, repoKey, repoBinding, candidate, record }) {
  * gaps, plus the remaining scope with reasons. Partial deliveries keep the
  * summary status 'partial' and the main issue OPEN.
  */
-export function buildDeliverySummary({ space, intake, trusted = intake, candidateStore, mainSettleStore, persist = true }) {
+export function buildDeliverySummary({ space, intake, trusted = intake, candidateStore, mainSettleStore, persist = true, acceptanceByRepo = null }) {
   const main = mainIssueIdentity(intake)
   const scope = trustedScopeOf(trusted)
   const candidates = candidatesForMain(candidateStore, space, main.key, main.number)
-  const repos = [...scope.repoKeys].sort().map(repoKey => summaryEntry({
-    trusted,
-    repoKey,
-    repoBinding: repoBindingOf(space, repoKey),
-    candidate: latestCandidateFor(candidates, repoKey),
-    record: mainSettleStore.getActiveByRepo({ spaceId: space.id, mainKey: main.key, mainNumber: main.number, repoKey }) ?? null,
-  }))
+  const repos = [...scope.repoKeys].sort().map(repoKey => {
+    const base = summaryEntry({
+      trusted,
+      repoKey,
+      repoBinding: repoBindingOf(space, repoKey),
+      candidate: latestCandidateFor(candidates, repoKey),
+      record: mainSettleStore.getActiveByRepo({ spaceId: space.id, mainKey: main.key, mainNumber: main.number, repoKey }) ?? null,
+    })
+    const acceptance = acceptanceByRepo instanceof Map ? acceptanceByRepo.get(repoKey) : acceptanceByRepo?.[repoKey] ?? null
+    if (!acceptance) return base
+    const deliverable = acceptance.requirements?.deliverable ?? null
+    const reqFacts = acceptance.requirements ? {
+      deliverable,
+      publish: acceptance.requirements.publish,
+      deploy: acceptance.requirements.deploy,
+    } : null
+    if (acceptance.status === 'delivered') {
+      return {
+        ...base, status: 'delivered', deliverable, requirements: reqFacts,
+        deliveredVersion: acceptance.mergeCommit ?? acceptance.commit ?? null,
+        acceptance: { kind: acceptance.kind ?? deliverable, commit: acceptance.commit ?? null, mergeCommit: acceptance.mergeCommit ?? null, evidence: acceptance.evidence ?? null },
+        gaps: [], detail: null,
+      }
+    }
+    const status = (deliverable && deliverable !== 'merge')
+      ? 'held'
+      : (acceptance.reason === 'CANDIDATE_EVIDENCE_STALE' ? 'candidate-incomplete' : ['awaiting-approval', 'missing-candidate', 'candidate-stale', 'candidate-incomplete', 'candidate-mismatch', 'approved', 'delivered', 'held'].includes(acceptance.reason) ? acceptance.reason : 'held')
+    return {
+      ...base, status, reason: acceptance.reason ?? null, deliverable, requirements: reqFacts,
+      detail: acceptance.detail ?? base.detail,
+      gaps: [...new Set([...(base.gaps ?? []), ...(acceptance.detail ? [acceptance.detail] : [])])],
+    }
+  })
   const remaining = repos.filter(repo => repo.status !== 'delivered').map(repo => repo.repoKey)
   const prior = mainSettleStore.getSummary ? mainSettleStore.getSummary({ spaceId: space.id, mainKey: main.key, mainNumber: main.number }) : undefined
   const summary = {
@@ -1204,11 +1231,12 @@ export function buildDeliverySummary({ space, intake, trusted = intake, candidat
  * Single gate reused by normal settlement, diagnostic S3 assessment and the
  * receipt-draft lock guard — never duplicated.
  */
-async function proveScopeDeliveriesReadOnly({ space, trusted, mainKey, mainSettlesDoc = null, mainSettleStore = null, candidateStore, issueAdapter, issueAdapterFor = null, jointSource = null }) {
+async function proveScopeDeliveriesReadOnly({ space, trusted, mainKey, mainSettlesDoc = null, mainSettleStore = null, candidateStore, issueAdapter, issueAdapterFor = null, jointSource = null, intakeStore = null, releaseDeployStore = null, policyStore = null, issueReader = null, mergeAdapter = null, useAcceptance = false }) {
   const scope = trustedScopeOf(trusted)
   const candidates = candidatesForMain(candidateStore, space, mainKey, trusted.number)
   const remaining = []
   const remainingReasons = {}
+  const acceptanceByRepo = new Map()
   const expectedCommits = new Map()
   const keep = (repoKey, reason) => { remaining.push(repoKey); remainingReasons[repoKey] = reason }
   const activeByRepo = repoKey => {
@@ -1219,6 +1247,22 @@ async function proveScopeDeliveriesReadOnly({ space, trusted, mainKey, mainSettl
     return deliveries.find(item => item?.spaceId === space.id && item?.mainKey === mainKey && item?.mainNumber === trusted.number && item?.repoKey === repoKey && (item.status === 'approved' || item.status === 'delivered'))
   }
   for (const repoKey of [...scope.repoKeys].sort()) {
+    if (useAcceptance && intakeStore) {
+      const repoIssueAdapter = typeof issueAdapterFor === 'function' ? issueAdapterFor(repoKey) : issueAdapter
+      let acceptance
+      try {
+        acceptance = await verifyRepoAcceptance({
+          space, trusted, repoKey, mainKey, intakeStore, candidateStore, mainSettleStore: mainSettlesDoc ? null : mainSettleStore,
+          releaseDeployStore, policyStore, issueReader, issueAdapter: repoIssueAdapter, mergeAdapter,
+        })
+      } catch (error) {
+        acceptance = { status: 'pending', repoKey, reason: error?.code ?? 'acceptance-unreadable', detail: String(error?.message ?? error) }
+      }
+      acceptanceByRepo.set(repoKey, acceptance)
+      if (acceptance.status !== 'delivered') { keep(repoKey, acceptance.reason ?? 'not-delivered'); continue }
+      if (acceptance.commit) expectedCommits.set(repoKey, acceptance.commit)
+      continue
+    }
     const candidate = latestCandidateFor(candidates, repoKey)
     if (!candidate) { keep(repoKey, 'missing-candidate'); continue }
     try { assertUsableCandidate(candidate) } catch { keep(repoKey, 'candidate-incomplete'); continue }
@@ -1249,7 +1293,7 @@ async function proveScopeDeliveriesReadOnly({ space, trusted, mainKey, mainSettl
       if (!remaining.includes(repoKey)) keep(repoKey, reason)
     }
   }
-  return { scope, candidates, remaining, remainingReasons }
+  return { scope, candidates, remaining, remainingReasons, acceptanceByRepo }
 }
 
 export async function settleMainIssue({
@@ -1257,6 +1301,7 @@ export async function settleMainIssue({
   issueAdapterFor = null,
   exec = execFileAsync, receiptBasis = null, receiptDeps = null, jointSource = null,
   assertPreWrite = null, beforeClose = null,
+  releaseDeployStore = null, policyStore = null, issueReader = null,
 }) {
   if (!mainSettleStore || typeof mainSettleStore.getActiveByRepo !== 'function') throw new ReleaseError('MAIN_SETTLE_STORE_REQUIRED', '缺少分仓交付登记入口。')
   assertMergeAdapterContract(mergeAdapter)
@@ -1269,13 +1314,13 @@ export async function settleMainIssue({
     assertCompletePlan(trusted)
     const planNow = planFingerprintOf(trusted)
     // Formal scope proof gate runs for BOTH normal settlement and receipt drafts.
-    const { scope, candidates, remaining, remainingReasons } = await proveScopeDeliveriesReadOnly({ space, trusted, mainKey: main.key, mainSettleStore, candidateStore, issueAdapter, issueAdapterFor, jointSource })
+    const { scope, candidates, remaining, remainingReasons, acceptanceByRepo } = await proveScopeDeliveriesReadOnly({ space, trusted, mainKey: main.key, mainSettleStore, candidateStore, issueAdapter, issueAdapterFor, jointSource, intakeStore, releaseDeployStore, policyStore, issueReader, mergeAdapter, useAcceptance: true })
     // 异步范围证明之后、任何摘要或关单写入之前：复核当前主管授权与空间/Hive 生命周期。
     if (typeof assertPreWrite === 'function') await assertPreWrite({ phase: 'settle-scope', mainKey: main.key, mainNumber: main.number })
-    const persistSummary = () => buildDeliverySummary({ space, intake, trusted, candidateStore, mainSettleStore })
+    const persistSummary = () => buildDeliverySummary({ space, intake, trusted, candidateStore, mainSettleStore, acceptanceByRepo })
     // #216：诊断草稿的限定关单也先核存档；只读检查，不落摘要、不关单。
     if (receiptBasis && remaining.length === 0 && scope.repoKeys.size > 0 && typeof beforeClose === 'function') {
-      const archiveGate = await beforeClose({ phase: 'close', receiptOnly: true, trusted, mainKey: main.key, mainNumber: main.number })
+      const archiveGate = await beforeClose({ phase: 'close', receiptOnly: true, trusted, mainKey: main.key, mainNumber: main.number, acceptanceByRepo })
       if (archiveGate?.allow === false) throw new ReleaseError(archiveGate.reason ?? 'DELIVERY_ARCHIVE_PENDING', '逐仓真实交付已成功，但必要动作回执存档未就绪：' + (archiveGate.detail ?? '待补写或核实后再关主单；零重发合入、零关单。'))
     }
     // Diagnostic close-attribution draft limit: lock-internal re-verification of
@@ -1309,12 +1354,13 @@ export async function settleMainIssue({
       if (typeof receiptDeps?.verifyTurn === 'function') await receiptDeps.verifyTurn()
       return finishCloseFromVerdict({ mainSettleStore, summary: summaryNow, verdict: verdict.closeVerdict, remaining: [] })
     }
-    if (remaining.length > 0 || scope.repoKeys.size === 0) {
+    const summaryBefore = mainSettleStore.getSummary({ spaceId: space.id, mainKey: main.key, mainNumber: main.number })
+    const inFlightCloseSeal = Boolean(summaryBefore?.closeSealAt && !summaryBefore.mainCloseAttempt && summaryBefore.planFingerprint === planNow)
+    if ((remaining.length > 0 || scope.repoKeys.size === 0) && !inFlightCloseSeal) {
       const summary = persistSummary()
       return { settled: false, closed: false, remaining, remainingReasons, summary }
     }
     const expectedLogin = assertVerifiedAccount(mainRepo)
-    const summaryBefore = mainSettleStore.getSummary({ spaceId: space.id, mainKey: main.key, mainNumber: main.number })
     if (summaryBefore?.status === 'settled') {
       if (summaryBefore.planFingerprint !== planNow) throw new ReleaseError('MAIN_STATE_UNVERIFIED', '登记的 settled 摘要与当前总计划不一致（计划已变化）；不重用，零重发，待人工核对。')
       // 重用前真实核清：当前主单仍 closed，且稳定关闭事件仍是登记的那一条。
@@ -1348,6 +1394,7 @@ export async function settleMainIssue({
       })
       return finishCloseFromVerdict({ mainSettleStore, summary: summaryBefore, verdict, remaining: [] })
     }
+
     const issue = await issueAdapter.readIssue({ ...mainContext, number: intake.number }).catch(() => null)
     if (!issue) throw new ReleaseError('ISSUE_UNREADABLE', '关主单前只读读回失败；未知窗口保持待核实，不首次写入。')
     if (!issueIdentityOk(issue, intake)) throw new ReleaseError('ISSUE_IDENTITY_MISMATCH', '读回主单身份（号/标题/链接）与登记的 ' + mainRefOf(intake.repoKey, intake.number) + ' 不一致；拒绝关单。')
@@ -1362,7 +1409,7 @@ export async function settleMainIssue({
     if (typeof assertPreWrite === 'function') await assertPreWrite({ phase: 'close-main-seal', mainKey: main.key, mainNumber: main.number })
     // #216：迭代逐仓真实合入事实均保留；必要回执未存档时等待，补齐后下一次调用从这里接续关单，绝不重放合入。
     if (typeof beforeClose === 'function') {
-      const check = beforeClose({ phase: 'close', receiptOnly: false, trusted: assertTrustedMain({ space, intake, intakeStore }), mainKey: main.key, mainNumber: main.number })
+      const check = beforeClose({ phase: 'close', receiptOnly: false, trusted: assertTrustedMain({ space, intake, intakeStore }), mainKey: main.key, mainNumber: main.number, acceptanceByRepo })
       const archiveGate = typeof check?.then === 'function' ? await check : check
       if (archiveGate?.allow === false) {
         const summary = persistSummary()
@@ -1373,7 +1420,7 @@ export async function settleMainIssue({
     assertCompletePlan(trustedFresh)
     // #83 minimal fix: seal LIVE per-repo summary entries instead of a stale partial
     // summary's old repos/remaining; preserve prior receipts/seal lineage, one seal save.
-    const liveSummary = buildDeliverySummary({ space, intake, trusted: trustedFresh, candidateStore, mainSettleStore, persist: false })
+    const liveSummary = buildDeliverySummary({ space, intake, trusted: trustedFresh, candidateStore, mainSettleStore, persist: false, acceptanceByRepo })
     let summary = { ...liveSummary, receipts: summaryBefore?.receipts ?? liveSummary.receipts }
     if (planFingerprintOf(trustedFresh) !== planNow) holdPlanChanged({ mainSettleStore, summary, planNow: planFingerprintOf(trustedFresh), stage: '（关单写前）' })
     summary = { ...summary, closeWatermark: closeWatermark.watermark, closeSealAt: new Date().toISOString(), planFingerprint: planNow }

@@ -132,7 +132,7 @@ function refFor(repoKey, owner, repo, number) {
   return { repoKey, host: 'github.com', owner, repo, number, key: repoKey + '#' + number, url: 'https://github.com/' + owner + '/' + repo + '/issues/' + number }
 }
 function issueFacts(ref, title) {
-  return { url: ref.url, title, state: 'OPEN', labels: [], bodyExcerpt: '', bodyTruncated: false, updatedAt: new Date().toISOString() }
+  return { url: ref.url, title, state: 'OPEN', labels: [], bodyExcerpt: '完成后需要正式合入，不要求发布或部署。', bodyTruncated: false, updatedAt: new Date().toISOString() }
 }
 function planItem(ref, role, title) {
   return {
