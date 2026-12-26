@@ -4,6 +4,7 @@ import fs from 'node:fs'
 import net from 'node:net'
 import { spawn, execFileSync } from 'node:child_process'
 import { once } from 'node:events'
+import { monitorTrial } from './monitor.mjs'
 import path from 'node:path'
 import { createH217MultiRepoFixture } from '../h217-multi-repo-fixture.mjs'
 import { parseDeliveryRequirements } from '../../plugin/dsh-ghost-hive/lib/delivery-requirements.js'
@@ -108,25 +109,5 @@ const child = spawn(node, [cli, '--profile', profile, '--patch', overlay, '--hos
   { ...opts, stdio: ['ignore', fd, fd, 'pipe'] })
 fs.closeSync(fd)
 const exists = name => fs.existsSync(path.join(dir, name))
-const deadline = Date.now() + (mode === '--live' ? 1200000 : 90000)
-function stop() {
-  clearInterval(timer)
-  if (child.exitCode !== null || child.killed) return
-  child.kill('SIGTERM')
-  setTimeout(() => { if (child.exitCode === null) child.kill('SIGKILL') }, 9000).unref()
-}
-// Only the probe can acknowledge a fresh observation over the inherited pipe.
-let checked = false
-child.stdio[3].on('data', chunk => {
-  if (mode === '--check-host' && chunk.toString() === 'C' && exists('host-checked.json')) checked = true
-  if (checked || (mode === '--live' && chunk.toString() === 'S' && exists('stop'))) stop()
-})
-const timer = setInterval(() => {
-  if (Date.now() >= deadline || exists('error.json') || (mode === '--check-host' && exists('stop'))) stop()
-}, 1500)
-process.once('SIGTERM', stop)
-process.once('SIGINT', stop)
-const [code] = await once(child, 'exit')
-clearInterval(timer)
-const ready = mode === '--live' ? exists('handoff.lock') && exists('accepted.json') : checked && !exists('handoff.lock')
-if (!ready || exists('error.json') || code !== 0) process.exitCode = 1
+process.exitCode = await monitorTrial(child, mode, exists)
+if (process.exitCode === 124) console.error('Trial deadline reached without confirmed shutdown.')

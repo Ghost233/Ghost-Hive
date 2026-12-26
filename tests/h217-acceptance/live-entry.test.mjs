@@ -14,6 +14,34 @@ test('live fixture requires an explicit mode before creating a profile or starti
   }
 })
 
+test('live exit requires an idle acknowledgment before the deadline, even when the host exits cleanly', async t => {
+  const { EventEmitter } = await import('node:events')
+  const { monitorTrial } = await import('../../scripts/h217-live/monitor.mjs')
+  t.mock.timers.enable({ apis: ['setInterval', 'setTimeout', 'Date'] })
+  async function run({ mode = '--live', files = ['handoff.lock', 'accepted.json', 'stop'], ack, elapsed = 0, code = 0 }) {
+    const pipe = new EventEmitter()
+    const child = Object.assign(new EventEmitter(), { stdio: [null, null, null, pipe], exitCode: null,
+      kill(signal) { assert.equal(signal, 'SIGTERM'); this.killed = true } })
+    const done = monitorTrial(child, mode, name => files.includes(name))
+    t.mock.timers.tick(elapsed)
+    if (ack) pipe.emit('data', Buffer.from(ack))
+    child.exitCode = code
+    child.emit('exit', code)
+    return done
+  }
+  assert.equal(await run({}), 1)
+  assert.equal(await run({ ack: 'S', elapsed: 21 * 60000 }), 0)
+  assert.equal(await run({ ack: 'S', elapsed: 30 * 60000 }), 124)
+  assert.equal(await run({ ack: 'C' }), 1)
+  assert.equal(await run({ ack: 'S', files: ['handoff.lock', 'accepted.json'] }), 1)
+  assert.equal(await run({ ack: 'S', code: 1 }), 1)
+  assert.equal(await run({ ack: 'S', files: ['handoff.lock', 'accepted.json', 'stop', 'error.json'] }), 1)
+  const probe = { mode: '--check-host', ack: 'C', files: ['host-checked.json'] }
+  assert.equal(await run(probe), 0)
+  assert.equal(await run({ ...probe, elapsed: 90000 }), 124)
+  assert.equal(await run({ ...probe, files: [...probe.files, 'handoff.lock'] }), 1)
+})
+
 test('passive observation distinguishes context from queued work without retaining message bodies', async () => {
   const { queueCounts } = await import('../../scripts/h217-live/probe/index.js')
   const notice = { placement: 'context', content: [{ type: 'text', text: 'private message' }] }
