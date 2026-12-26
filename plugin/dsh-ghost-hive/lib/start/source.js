@@ -43,11 +43,49 @@ function mentionsTarget(record, text) {
   return new RegExp('#' + record.number + '(?![0-9])').test(text)
 }
 
+// Repository handoffs omit coordination summaries. Only the original live
+// takeover can attest to that omission, never the child's parentKey alone.
+export function coordinationSourceMatches(record, handoff, getTakeover) {
+  const plan = handoff?.plan
+  const parentKey = record?.parentKey
+  if (typeof getTakeover !== 'function' || typeof parentKey !== 'string' || record.role !== 'child'
+    || plan?.authorization?.mode !== 'registered-intake' || !Array.isArray(plan.items)
+    || plan.items.some(item => item?.key === parentKey) || handoff.issueKeys.includes(parentKey)) return false
+  const issueKey = targetOf(record).issueKey
+  const item = plan.items.find(row => row?.key === issueKey)
+  const owner = item?.ownership
+  const evidence = plan.authorization.evidence
+  if (!Array.isArray(evidence) || !evidence.some(row => row?.issueKey === issueKey && row.registeredIntake === true && row.registeredStart === true)
+    || owner?.kind !== 'iteration-child' || owner.ownerKey !== parentKey || owner.parentKey !== parentKey
+    || owner.spaceId !== record.spaceId || owner.ticketKey !== issueKey) return false
+  const match = /^([^#]+)#([1-9][0-9]*)$/.exec(parentKey)
+  if (!match || !Number.isSafeInteger(Number(match[2]))) return false
+  let root
+  try { root = getTakeover({ repoKey: match[1], number: Number(match[2]) }) } catch { return false }
+  const sessionId = handoff.mainSessionId
+  const live = row => row?.spaceId === handoff.spaceId && row.mainSessionId === sessionId && row.takeover?.state === 'taken-over'
+    && row.issueState === 'OPEN' && row.scope?.state !== 'cancelled' && !row.hold?.active && !row.queue?.hold
+  if (!live(record) || !live(root) || targetOf(root).issueKey !== parentKey || root.role !== 'root'
+    || root.parentKey != null || root.coordinationOnly !== true || !Array.isArray(root.plan?.items)) return false
+  const summary = root.plan.items.find(row => row?.key === parentKey)
+  const child = root.plan.items.find(row => row?.key === issueKey)
+  const active = row => row?.included === true && !row.cancelled && !row.queue?.hold && !row.hold?.active
+  if (!active(item) || !active(summary) || summary.role !== 'root' || summary.summary !== true
+    || !active(child) || child.role !== 'child' || child.summary !== false
+    || child.authorization?.source !== 'original-snapshot-observed-at-baseline') return false
+  const auth = summary.authorization
+  const intent = record.startIntent
+  const sameTurn = source => ['userSeq', 'turnSeq', 'turn'].every(key => Number.isSafeInteger(source?.[key]) && source[key] === handoff.source?.[key])
+  return auth?.source === 'direct-takeover-user-turn' && auth.startRequested === true && auth.sessionId === sessionId
+    && intent?.requested === true && intent.sessionId === sessionId && sameTurn(intent.source) && sameTurn(auth.startSource)
+}
+
 // A batch ticket is covered by the bound user turn only when the user named it
 // directly, or when the persisted plan confirms it is an iteration child whose
 // authorization root is the ticket the user did name. A sibling ticket in the
 // same batch never borrows another ticket's mention.
-function batchSourceCovers(record, plan, planItem, boundRefKeys) {
+function batchSourceCovers(record, handoff, planItem, boundRefKeys, getTakeover) {
+  const plan = handoff.plan
   const issueKey = targetOf(record).issueKey
   if (boundRefKeys.has(issueKey)) return true
   const parentKey = record.parentKey
@@ -57,11 +95,10 @@ function batchSourceCovers(record, plan, planItem, boundRefKeys) {
   if (ownership.ticketKey !== undefined && ownership.ticketKey !== issueKey) return false
   if (ownership.spaceId !== undefined && ownership.spaceId !== null && ownership.spaceId !== (record.spaceId ?? null)) return false
   if (!boundRefKeys.has(parentKey)) return false
-  // The authorization root itself must be a live, included item of this plan;
-  // an excluded/cancelled/absent root cannot confer authority on children.
+  // An explicit exclusion in the batch always wins.
   const rootItem = Array.isArray(plan?.items) ? plan.items.find(item => item?.key === parentKey) : null
-  if (!rootItem || rootItem.included === false || rootItem.cancelled === true) return false
-  return true
+  if (rootItem) return rootItem.included !== false && rootItem.cancelled !== true
+  return coordinationSourceMatches(record, handoff, getTakeover)
 }
 
 function turnAuthorizes(record, turn) {
@@ -166,7 +203,7 @@ export function batchHandoffFor(record, getPlanHandoff) {
  * ticket may be active. Existing tickets without startIntent.requested and new
  * tickets without startIntent.source are verified through this same path.
  */
-export async function verifyBatchStartSource(record, { readEvents, getPlanHandoff } = {}) {
+export async function verifyBatchStartSource(record, { readEvents, getPlanHandoff, getTakeover } = {}) {
   const target = targetOf(record)
   const handoff = batchHandoffFor(record, getPlanHandoff)
   if (!handoff) return { ok: false, pending: false, reason: 'batch-handoff-missing', fingerprint: null, evidence: null }
@@ -203,7 +240,7 @@ export async function verifyBatchStartSource(record, { readEvents, getPlanHandof
   }
   const boundText = String(bound.text ?? '')
   const boundRefKeys = new Set(issueRefsIn(boundText).map(ref => ref?.key))
-  if (HIVE_AUTOMATION_RE.test(boundText) || !hasImmediateStartIntent(boundText) || !batchSourceCovers(record, plan, planItem, boundRefKeys)) {
+  if (HIVE_AUTOMATION_RE.test(boundText) || !hasImmediateStartIntent(boundText) || !batchSourceCovers(record, handoff, planItem, boundRefKeys, getTakeover)) {
     return { ok: false, pending: false, reason: 'source-unverified', fingerprint: null, evidence: { sessionId, target, binding: source } }
   }
   let openMatch = boundOpen

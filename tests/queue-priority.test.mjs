@@ -444,6 +444,7 @@ test('真实 resumeOf 产出的可续做 resumePlan 进入一般返修档：优�
 test('就绪工具沿用已启动批次中当前工单的授权，原接管意图不变', async t => {
   const { tool, stateDir, hiveRemote } = bootMultiRepoPlugin(t, true)
   const queue = await tool('hive_list_ready_queue').execute({})
+  assert.deepEqual(JSON.parse(JSON.stringify(queue)), queue, 'registered tool result must be lossless JSON')
   const row = hiveRemote.board().rows.find(row => row.number === 9)
   assert.equal(row.queuePartition, 'dispatchable')
   assert.equal(row.status, 'queued')

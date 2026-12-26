@@ -192,6 +192,13 @@ test('real apply: interleaved two-ticket normal messages coalesce once for busy 
   const r2 = await exchangeTool.execute({ spaceId: h.space.id, exchangeId: 'exchange-t35-a', target: 'owner', kind: 'integration', ticket: 'acme-org/service#35', message: '工单35协作请求' }, execOf('session-exec-b'))
   const r3 = await consultTool.execute({ spaceId: h.space.id, consultId: 'consult-t35-a', ticket: 'acme-org/service#35', question: '工单35进展问题' }, execOf('session-asker-b'))
   const r4 = await exchangeTool.execute({ spaceId: h.space.id, exchangeId: 'exchange-t34-a', target: 'owner', kind: 'integration', ticket: 'acme-org/service#34', message: '工单34协作请求' }, execOf('session-exec-a'))
+  for (const receipt of [r2, r4]) {
+    for (const [key, value] of Object.entries(receipt)) {
+      assert.ok(Object.hasOwn(exchangeTool.output.schema.properties, key), `undeclared exchange field ${key}`)
+      assert.notEqual(value, null, `absent optional field ${key} must be omitted`)
+    }
+    assert.deepEqual(JSON.parse(JSON.stringify(receipt)), receipt)
+  }
   for (const r of [r1, r2, r3, r4]) {
     assert.equal(r.delivered, false, 'deferred into coalesce buffer instead of individual delivery')
     assert.equal(r.status, 'coalesce-queued')

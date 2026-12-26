@@ -4,7 +4,7 @@
 // - preflight() and recheck() share one evaluation path so both agree on
 //   permission-waiting, transient stops and persisted genuine refusals.
 import { resolveStartPolicy, matchStartAllowlist } from '../authorization/start-policy.js'
-import { verifyStartSource, verifyBatchStartSource, batchHandoffFor } from './source.js'
+import { verifyStartSource, verifyBatchStartSource, batchHandoffFor, coordinationSourceMatches } from './source.js'
 
 const START_ERROR = (code, message) => Object.assign(new Error(message), { code })
 const DISPLAY_MODE = { manual: '人工确认', allowlist: '白名单', model: '模型判断', full: '完全授权' }
@@ -23,7 +23,7 @@ function ordinaryBindingKey(record) {
   ].join('|')
 }
 
-export function createStartAuthorization({ store, readEvents, authorizeModel = null, now = () => Date.now(), getPlanHandoff = null } = {}) {
+export function createStartAuthorization({ store, readEvents, authorizeModel = null, now = () => Date.now(), getPlanHandoff = null, getTakeover = null } = {}) {
   if (!store || typeof store.policy !== 'function' || typeof store.revision !== 'function') throw START_ERROR('START_AUTH_STORE_REQUIRED', '开工授权需要持久化策略存储。')
   const cache = new Map()
   const modelCache = new Map()
@@ -37,13 +37,14 @@ export function createStartAuthorization({ store, readEvents, authorizeModel = n
   function handoffFor(record) {
     try { return batchHandoffFor(record, getPlanHandoff) } catch { return null }
   }
-  function bindingKeyOf(record) {
-    const batch = handoffFor(record)
+  function bindingKeyOf(record, batch = handoffFor(record)) {
     const ordinary = ordinaryBindingKey(record)
     return batch ? JSON.stringify([ordinary, batch.planId, batch.mainSessionId, batch.source]) : ordinary
   }
   function inputKey(record, revision) {
-    return JSON.stringify([bindingKeyOf(record), revision])
+    // Live eligibility invalidates cached grants without clearing a persisted refusal.
+    const batch = handoffFor(record)
+    return JSON.stringify([bindingKeyOf(record, batch), revision, coordinationSourceMatches(record, batch, getTakeover)])
   }
   function readStoredDenial(issueKey) {
     try { return typeof store.readDenial === 'function' ? store.readDenial(issueKey) : null } catch { return null }
@@ -79,7 +80,7 @@ export function createStartAuthorization({ store, readEvents, authorizeModel = n
     }
     const handoff = handoffFor(record)
     const source = handoff
-      ? await verifyBatchStartSource(record, { readEvents, getPlanHandoff: () => handoff })
+      ? await verifyBatchStartSource(record, { readEvents, getPlanHandoff: () => handoff, getTakeover })
       : await verifyStartSource(record, { readEvents })
     base.evidence.source = source.evidence ? { ...source.evidence, ok: source.ok, pending: source.pending, reason: source.reason } : { ok: source.ok, pending: source.pending, reason: source.reason }
     const verifiedFingerprint = source.ok && typeof source.fingerprint === 'string' ? source.fingerprint : null
@@ -180,8 +181,9 @@ export function createStartAuthorization({ store, readEvents, authorizeModel = n
       }
     }
     if (stored && !options.readOnly) { try { store.clearDenial?.(issueKey) } catch { /* stale entry will not match this binding anyway */ } }
+    const before = inputKey(record, store.revision())
     const decision = await evaluateRaw(record, options)
-    if (bindingKeyOf(record) !== binding) {
+    if (inputKey(record, store.revision()) !== before) {
       return { effect: 'pending', reason: 'source-changed', policyRevision: store.revision(), sourceFingerprint: null }
     }
     // Confirm/reject validation is a read-only eligibility check, not a decision

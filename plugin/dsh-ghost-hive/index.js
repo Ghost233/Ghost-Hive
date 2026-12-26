@@ -514,6 +514,7 @@ function renderExternalChange(value) {
 function renderIntake(value) {
   const { record, ref } = value
   const short = `${ref.owner}/${ref.repo}#${ref.number}`
+  if (value.found === false) return `工单 ${short} 尚未被 Hive 接管；仅查询进度不创建工单或接管记录。`
   const standaloneLine = record.standalone || value.standalone
     ? `业务仓独立单：本仓负责人 ${(record.standalone ?? value.standalone).ownerId} 负责管理；来源 ${(record.standalone ?? value.standalone).initiatedBy.kind === 'repo-owner' ? '业务负责人' : '普通原生主会话'}（${(record.standalone ?? value.standalone).initiatedBy.sessionId}）；不接替空间主管，不取得其他仓库操作权。`
     : null
@@ -524,7 +525,6 @@ function renderIntake(value) {
       ? `业务仓负责人交接：${ownerHandoff.ownerSessionId} · 回执 ${ownerHandoff.delivery.outcome}（尝试 ${ownerHandoff.delivery.attempts} 次${ownerHandoff.reused ? '；复用已有回执，未重发' : ''}）。`
       : null
   if (value.found !== undefined) {
-    if (!value.found) return `工单 ${short} 尚未被 Hive 接管；仅查询进度不创建工单或接管记录。`
     const start = record.startIntent.requested ? `已要求开工（${record.startIntent.requestedAt}）` : '未要求开工'
     const recheck = record.activity.at(-1)?.recheck
     return [
@@ -908,6 +908,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     store: startAuthorizationStore,
     readEvents: sessionId => readSessionEvents(svc('sessionController'), sessionId, AbortSignal.timeout(5000)),
     getPlanHandoff: ({ spaceId, issueKey } = {}) => intakeStore.getPlanHandoff({ spaceId, issueKey }),
+    getTakeover: ref => intakeStore.getTakeover(ref),
     authorizeModel: createStartModelAuthorizer({
       llm: () => svc('llm'),
       getSelection: authorizationModelSelection('start'),
@@ -2697,6 +2698,8 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
           escalationReason: { type: 'string' },
           escalationDelivered: { type: 'boolean' },
           contract: { type: 'object', additionalProperties: true },
+          dispute: { type: 'object', additionalProperties: true },
+          adjudication: { type: 'object', additionalProperties: true },
           replyId: { type: 'string' },
           duplicate: { type: 'boolean' },
           retried: { type: 'boolean' },
@@ -2741,11 +2744,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       exec?.signal?.throwIfAborted()
       // The native tool schema treats these fields as optional. The ledger
       // keeps its explicit nulls for exchanges without this evidence.
-      const { originTicket, escalationReason, contract, replyId, ...value } = result
-      if (originTicket != null) value.originTicket = originTicket
-      if (escalationReason != null) value.escalationReason = escalationReason
-      if (contract != null) value.contract = contract
-      if (replyId != null) value.replyId = replyId
+      const value = Object.fromEntries(Object.entries(result).filter(([, field]) => field != null))
       return value
     },
   }))

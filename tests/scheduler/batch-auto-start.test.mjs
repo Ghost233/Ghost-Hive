@@ -29,7 +29,7 @@ async function initWorktreeWorkspace(root, name) {
   const seed = path.join(base, 'seed')
   const checkout = path.join(root, 'ws-' + name)
   fs.mkdirSync(seed, { recursive: true })
-  await execFileAsync('git', ['init', '--bare', remote])
+  await execFileAsync('git', ['init', '--bare', '--initial-branch=main', remote])
   const git = (cwd, args) => execFileAsync('git', ['-C', cwd, ...args])
   await git(seed, ['init', '-b', 'main'])
   await git(seed, ['config', 'user.email', 'hive@example.test'])
@@ -476,6 +476,52 @@ test('#98 index.js production wiring passes intakeStore.getPlanHandoff into crea
   const match = src.match(/createStartAuthorization\(\{[\s\S]*?\n  \}\)/)
   assert.ok(match, 'index.js calls createStartAuthorization')
   assert.match(match[0], /getPlanHandoff/, 'index.js wires getPlanHandoff from intakeStore into startAuthorization')
+})
+
+test('#217 a business-only handoff inherits the same live coordination takeover turn', async t => {
+  const controller = createSessionController()
+  const parentKey = keyOf('alpha', 61)
+  const issueKey = keyOf('beta', 62)
+  controller.seedUserTurn(MAIN, '接管 ' + parentKey + ' 并开工，通知负责人')
+  const source = { userSeq: 2, turnSeq: 1, turn: 1 }
+  const common = { spaceId: 'space-1', mainSessionId: MAIN, takeover: { state: 'taken-over' }, issueState: 'OPEN' }
+  const child = { ...common, repoKey: fullRepo('beta'), number: 62, role: 'child', parentKey, startIntent: { requested: true, source, sessionId: MAIN } }
+  const root = { ...common, repoKey: fullRepo('alpha'), number: 61, role: 'root', parentKey: null, coordinationOnly: true, plan: { items: [
+    { key: parentKey, role: 'root', included: true, summary: true, authorization: { source: 'direct-takeover-user-turn', sessionId: MAIN, startRequested: true, startSource: source } },
+    { key: issueKey, role: 'child', included: true, summary: false, authorization: { source: 'original-snapshot-observed-at-baseline' } },
+  ] } }
+  const ownership = { kind: 'iteration-child', ticketKey: issueKey, parentKey, ownerKey: parentKey, spaceId: common.spaceId }
+  const plan = { planId: 'business', dispatch: { started: true }, items: [{ key: issueKey, included: true, ownership }],
+    authorization: { mode: 'registered-intake', evidence: [{ issueKey, registeredIntake: true, registeredStart: true }] } }
+  const handoff = { spaceId: common.spaceId, mainSessionId: MAIN, planId: plan.planId, plan, source, issueKeys: [issueKey] }
+  const events = controller.sessions.get(MAIN).events
+  const options = { readEvents: async () => events, getPlanHandoff: () => handoff, getTakeover: ref => ref.repoKey === root.repoKey && ref.number === 61 ? root : null }
+  const verify = (changes = {}, overrides = {}) => verifyBatchStartSource({ ...child, ...changes }, { ...options, ...overrides })
+  assert.equal((await verify()).reason, 'verified-batch-source')
+  for (const changes of [{ plan: null }, { coordinationOnly: false }, { mainSessionId: 'other' }, { spaceId: 'other' }, { hold: { active: true } }, { issueState: 'CLOSED' }, { scope: { state: 'cancelled' } }]) {
+    assert.equal((await verify({}, { getTakeover: () => ({ ...root, ...changes }) })).ok, false)
+  }
+  assert.equal((await verify({ startIntent: { ...child.startIntent, source: { ...source, turnSeq: 8 } } })).ok, false)
+  plan.items.push({ key: parentKey, included: false })
+  assert.equal((await verify()).ok, false)
+  plan.items.pop()
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'batch-summary-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const store = openStartAuthorizationStore({ filePath: path.join(dir, 'start.json') })
+  store.setMode({ scope: 'global' }, 'full')
+  const auth = createStartAuthorization({ store, ...options })
+  await auth.preflight([child])
+  assert.equal(auth.peek(child)?.effect, 'allow')
+  root.plan.items[1].cancelled = true
+  assert.equal(auth.peek(child), null)
+  assert.equal((await verify()).ok, false)
+  root.plan.items[1].cancelled = false
+  const racing = createStartAuthorization({ store, ...options, readEvents: async () => { root.hold = { active: true }; return events } })
+  assert.equal((await racing.evaluate(child)).reason, 'source-changed')
+  delete root.hold
+  events.push({ seq: events.at(-1).seq + 1, type: 'turn/start', data: { turn: 2 } })
+  events.push({ seq: events.at(-1).seq + 1, type: 'user/message', data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: parentKey + ' 不要开工' }] } })
+  assert.equal((await verify()).reason, 'source-revoked')
 })
 
 test('#98 batch source scope: sibling B cannot borrow A mention; verified children inherit only from named root; revoking root revokes children', async () => {

@@ -389,6 +389,18 @@ async function setupApplyHarness(t) {
   }
 }
 
+test('progress on an unclaimed issue renders its reference without registering a takeover', async t => {
+  const { tool, execOf, repoDirs, entry, prompts } = await setupApplyHarness(t)
+  const query = tool('hive_query_issue_progress')
+  const args = { reference: 'acme-org/coord#77' }
+  const before = entry.intakeStore.listTakeovers()
+  const value = await query.execute(args, execOf('session-coord-main', repoDirs.coord, '查询 acme-org/coord#77 进度'))
+  assert.equal(value.found, false)
+  assert.match(query.output.render(args, value)[0].text, /acme-org\/coord#77 尚未被 Hive 接管/)
+  assert.deepEqual(entry.intakeStore.listTakeovers(), before)
+  assert.equal(prompts.length, 0)
+})
+
 test('real apply: standalone reminders reach business owner sessions only, never coordinator or same-number sibling repo, without re-execution', async t => {
   const { tool, execOf, repoDirs, sessions, rows, prompts, creates, executionStore, injections, readLedger } = await setupApplyHarness(t)
   // 1. Coordination main session takes over a coordination issue with start intent first,

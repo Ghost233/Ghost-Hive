@@ -367,8 +367,8 @@ export function collectReadyQueue(intakes, { startAuthorizationOf = null, execut
       manualPriority,
       priorityClass, rework, blocksDelivery, waitingRelease,
       priorityLane: priorityLaneLabel(priorityClass),
-      managerOrder: saved.managerOrder ?? item?.queue?.managerOrder,
-      ownerOrder: saved.ownerOrder ?? item?.queue?.ownerOrder,
+      managerOrder: saved.managerOrder ?? item?.queue?.managerOrder ?? null,
+      ownerOrder: saved.ownerOrder ?? item?.queue?.ownerOrder ?? null,
       unlockCount: unlockCounts.get(key) ?? 0,
       // Resume is a trusted upstream marker only. Start intent is kept separate.
       resume,
