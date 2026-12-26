@@ -716,15 +716,23 @@ export function verifyH217Evidence(bundle = {}) {
 
   const interventions = Array.isArray(bundle.interventions) ? bundle.interventions : []
   const forbidden = interventions.filter(item => item && (FORBIDDEN_INTERVENTION_KINDS.has(item.kind) || item.forbidden === true))
-  // Sequence numbers are local to a session. A second user message always counts.
-  const lateUserEvents = userEvents.slice(1)
+  // Logs are grouped by session. Array position cannot identify the initial handoff.
   const scriptNudgeEvents = (nativeEvents ?? []).filter(e => FORBIDDEN_INTERVENTION_KINDS.has(e?.data?.source?.kind))
   const interOk = handoffOk && forbidden.length === 0 && scriptNudgeEvents.length === 0
   if (forbidden.length > 0) {
     addFailure(failures, 'FORBIDDEN_INTERVENTION', `Detected ${forbidden.length} forbidden human nudge(s) or script-substituted Hive action(s).`, { kinds: forbidden.map(f => f.kind) })
   }
-  if (lateUserEvents.length > 0 || scriptNudgeEvents.length > 0) {
-    addFailure(failures, 'FORBIDDEN_INTERVENTION', `Detected ${lateUserEvents.length} extra native user message(s) and ${scriptNudgeEvents.length} nudge event(s) after initial handoff.`)
+  if (userEvents.length > 1 || scriptNudgeEvents.length > 0) {
+    const supervisors = new Set(Object.values(supRelations ?? {})
+      .filter(row => row?.spaceId === bundle.spaceId && isNonEmptyString(row?.sessionId)).map(row => row.sessionId))
+    // Show candidates, never exempt them based on role or RPC prefix.
+    const events = [...scriptNudgeEvents.slice(0, 8), ...userEvents.slice(0, 8)].map(event => ({
+      sessionId: isNonEmptyString(event.sessionId) ? event.sessionId : null,
+      seq: Number.isSafeInteger(event.seq) ? event.seq : null,
+      kind: event.data.source.kind, supervisionSession: supervisors.has(event.sessionId),
+    }))
+    addFailure(failures, 'FORBIDDEN_INTERVENTION', `Detected ${userEvents.length} unmatched native user message(s) and ${scriptNudgeEvents.length} nudge event(s).`,
+      { events, truncated: events.length < userEvents.length + scriptNudgeEvents.length })
   }
   checks.noForbiddenInterventions = interOk
 

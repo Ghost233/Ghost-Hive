@@ -787,6 +787,38 @@ test('dispatch and supervision require matching session, ledger sequence and nat
   })
 })
 
+test('intervention diagnostics locate unaccounted messages across sessions without exposing prompt or RPC text', () => {
+  withRealBundle(bundle => {
+    const relation = Object.values(bundle.persisted.supervisionSessions.relations)[0]
+    const rpcId = 'hive:supervision:private-id'
+    const data = { id: 'private-message', role: 'user', source: { kind: 'user', rpcId },
+      content: [{ type: 'text', text: '[HIVE-SUPERVISION]\nprivate-body' }] }
+    // The probe writes one session at a time. The manager need not appear first.
+    bundle.nativeEvents.unshift(
+      { sessionId: relation.sessionId, seq: 8, type: 'agent/inbox/spliced', data: { inserted: [structuredClone(data)] } },
+      { sessionId: relation.sessionId, seq: 9, type: 'user/message', data })
+    const failure = () => verifyH217Evidence(bundle).failures.find(f => f.code === 'FORBIDDEN_INTERVENTION')
+    const pending = failure()
+    assert.deepEqual(pending.detail?.events, [
+      { sessionId: relation.sessionId, seq: 9, kind: 'user', supervisionSession: true },
+      { sessionId: 'mgr-1', seq: 3, kind: 'user', supervisionSession: false },
+    ])
+    assert.doesNotMatch(JSON.stringify(pending), /private-|after initial handoff/)
+    relation.turns = [{ requestId: rpcId, supervisorBaselineSeq: 5, supervisorAfterSeq: 12 }]
+    assert.equal(failure(), undefined)
+    bundle.nativeEvents.push({ sessionId: 'other', seq: 1, type: 'user/message', data: structuredClone(data) })
+    assert.deepEqual(failure().detail.events.at(-1), { sessionId: 'other', seq: 1, kind: 'user', supervisionSession: false })
+    for (let seq = 2; seq <= 10; seq++) {
+      bundle.nativeEvents.push({ sessionId: 'other', seq, type: 'user/message', data: structuredClone(data) })
+    }
+    bundle.nativeEvents.push({ sessionId: 'script', seq: 1, data: { source: { kind: 'script-nudge' } } })
+    const { events, truncated } = failure().detail
+    assert.equal(truncated, true)
+    assert.equal(events.length, 9)
+    assert.deepEqual(events[0], { sessionId: 'script', seq: 1, kind: 'script-nudge', supervisionSession: false })
+  })
+})
+
 test('counterexample 1: empty pre-run fixture honestly fails with missing evidence gaps', () => {
   const report = verifyH217Evidence({ spaceId, tickets: [], interventions: [], scenarios: {} })
   assert.equal(report.ok, false)
