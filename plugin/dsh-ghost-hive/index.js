@@ -1044,6 +1044,9 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     }),
     logger: svc('logger'),
   })
+  const supervisionPaused = () => {
+    try { return !lifecycle.canAct() || capacity.capacityService?.settings?.()?.paused === true } catch { return true }
+  }
   const diagnosis = createDiagnosisService({
     stateDir,
     intakeStore,
@@ -1052,6 +1055,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     spaces: store,
     selection: { provider: diagnosisConfigResolved.provider, model: diagnosisConfigResolved.model },
     timeoutMs: diagnosisConfigResolved.timeoutMs ?? 180_000,
+    isPaused: supervisionPaused,
     nativeServices: () => ({
       sessionController: svc('sessionController'), sessions: svc('sessions'), agents: svc('agents'),
       permissionPresets: svc('permissionPresets'), workspaceRegistry: svc('workspaceRegistry'),
@@ -1079,6 +1083,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       concurrency: supervisionConfigResolved.concurrency,
     },
     readEvents: sessionId => readSessionEvents(svc('sessionController'), sessionId, AbortSignal.timeout(20000)),
+    isPaused: supervisionPaused,
     logger: svc('logger'),
   })
   // T52a on-demand report: the optional model summary reuses the configured

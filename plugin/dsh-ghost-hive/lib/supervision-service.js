@@ -7,7 +7,7 @@
 // cancellable on dispose. A confirmed stall may stop automatic advance while
 // the native session and its seat remain intact.
 import path from 'node:path'
-import { openSupervisorStore, superviseNativeIssue, fallbackTargets, supervisionTargetState, initialStaggerDue, nextStaggerDue, stopAutomaticAdvance, reviewIsActive, analyzeStallConfirmation, noGainRepeats, summarizeSupervisionStatus, FALLBACK_INTERVAL_MS } from './supervisor.js'
+import { openSupervisorStore, superviseNativeIssue, fallbackTargets, supervisionTargetState, initialStaggerDue, nextStaggerDue, stopAutomaticAdvance, reviewIsActive, analyzeStallConfirmation, noGainRepeats, summarizeSupervisionStatus, explicitSupervisionAnomalies, FALLBACK_INTERVAL_MS } from './supervisor.js'
 import { buildManagedSupervisionTarget } from './supervision-session.js'
 import { selectFormalRoleTargets } from './supervision-targets.js'
 import { noticeMessage } from './reminders.js'
@@ -59,6 +59,7 @@ export function createSupervisionService({
   diagnosis = null,
   readEvents = null,
   now = Date.now,
+  isPaused = null,
   timers = { setTimeout, clearTimeout },
   debounceMs = DEFAULT_DEBOUNCE_MS,
   logger = null,
@@ -83,6 +84,10 @@ export function createSupervisionService({
   let lastSummary = null
   const activeChecks = new Set()
 
+  const overallPaused = () => {
+    if (typeof isPaused !== 'function') return false
+    try { return isPaused() === true } catch { return true }
+  }
   const native = () => (typeof nativeServices === 'function' ? nativeServices() : nativeServices) ?? {}
 
   async function resolveAgent(sessionId) {
@@ -235,6 +240,7 @@ export function createSupervisionService({
   }
   function armFallback() {
     if (disposed) return
+    if (settings.enabled === false || overallPaused()) { disarmFallback(); return }
     if (listTasks().length === 0) return
     const delay = fallbackDelay()
     const armedFor = now() + delay
@@ -270,6 +276,10 @@ export function createSupervisionService({
       disarmFallback()
       return { origin, managed: 0, due: 0, checked: [], skipped: 'no-managed-tasks' }
     }
+    if (overallPaused()) {
+      disarmFallback()
+      return { origin, managed: managed.length, due: 0, checked: [], skipped: 'overall-paused' }
+    }
     const nowMs = Number.isSafeInteger(options.now) ? options.now : now()
     const entries = new Map(store.list().map(entry => [entry.issueKey, entry]))
     const tasks = []
@@ -301,6 +311,59 @@ export function createSupervisionService({
         entries.set(record.issueKey, entry)
       }
       tasks.push({ ...task, role: task.role ?? 'executor', record, intake, worktree, entry, events, review, space, disposition })
+    }
+    // Global patrol switch off: never run local periodic patrol, never schedule
+    // Sol as a periodic replacement; hand only deterministic clear anomalies
+    // directly to independent Sol diagnosis.
+    if (settings.enabled === false) {
+      const itemByKey = new Map(tasks.map(task => [task.record.issueKey, {
+        issueKey: task.record.issueKey, status: 'disabled', reason: 'global-switch-off', native: null,
+        findings: [], suggestions: [], alerts: [], diagnosis: null,
+      }]))
+      const handoffTasks = tasks.filter(task => {
+        if (task.role !== 'executor') return false
+        const disposition = supervisionTargetState(task)
+        return task.entry?.enabled !== false && disposition.checkable && task.space?.lifecycle?.state !== 'paused'
+      })
+      let cursor = 0
+      const handoffOne = async task => {
+        const issueKey = task.record.issueKey
+        activeChecks.add(issueKey)
+        try {
+          const tests = task.worktree?.initialization
+            ? [{ name: 'worktree-initialization', outcome: task.worktree.initialization.status }]
+            : []
+          const explicit = explicitSupervisionAnomalies({ record: task.record, intake: task.intake, events: task.events, tests })
+          itemByKey.get(issueKey).findings = explicit.map(item => item.kind)
+          if (explicit.length > 0 && diagnosis && typeof diagnosis.observeAnomaly === 'function') {
+            const targetInput = buildManagedSupervisionTarget({
+              record: task.record, intake: task.intake, worktree: task.worktree,
+              workspaceRegistry: native().workspaceRegistry ?? null,
+            })
+            try {
+              itemByKey.get(issueKey).diagnosis = await diagnosis.observeAnomaly({
+                task, findings: explicit, targetInput, review: task.review, intake: task.intake, source: 'supervision-disabled',
+              })
+            } catch (error) {
+              itemByKey.get(issueKey).diagnosis = { action: 'none', status: 'error', reason: 'diagnosis-error' }
+              logger?.warn?.('dsh-ghost-hive direct anomaly handoff: ' + (error?.stack ?? error))
+            }
+          }
+        } finally {
+          activeChecks.delete(issueKey)
+        }
+      }
+      const worker = async () => {
+        while (true) {
+          const index = cursor
+          cursor += 1
+          if (index >= handoffTasks.length) return
+          await handoffOne(handoffTasks[index])
+        }
+      }
+      await Promise.all(Array.from({ length: Math.min(settings.concurrency, handoffTasks.length) }, () => worker()))
+      lastSummary = { origin, at: new Date(nowMs).toISOString(), managed: managed.length, due: handoffTasks.length, checked: tasks.map(task => itemByKey.get(task.record.issueKey)), skipped: 'global-switch-off' }
+      return lastSummary
     }
     const periodic = origin !== 'manual'
     const selected = fallbackTargets({
@@ -367,6 +430,21 @@ export function createSupervisionService({
         } catch (error) {
           item.diagnosis = { action: 'none', status: 'error', reason: 'diagnosis-error' }
           logger?.warn?.('dsh-ghost-hive deviation diagnosis: ' + (error?.stack ?? error))
+        }
+      } else if (task.role === 'executor' && diagnosis && typeof diagnosis.observeAnomaly === 'function' && result.status === 'unavailable' && !overallPaused()) {
+        // Local patrol offline/unavailable: no local periodic conclusion and no
+        // Sol takeover of routine patrol; only deterministic clear anomalies go
+        // directly to independent Sol. Deduplication is persisted by diagnosis.
+        try {
+          const explicit = explicitSupervisionAnomalies({ record: task.record, intake: task.intake, events: task.events, tests })
+          if (explicit.length > 0) {
+            item.diagnosis = await diagnosis.observeAnomaly({
+              task, findings: explicit, targetInput, review: task.review, intake: task.intake, source: 'supervision-offline',
+            })
+          }
+        } catch (error) {
+          item.diagnosis = { action: 'none', status: 'error', reason: 'diagnosis-error' }
+          logger?.warn?.('dsh-ghost-hive offline anomaly handoff: ' + (error?.stack ?? error))
         }
       }
       // Only a confirmed stall outside an independent review stops automatic

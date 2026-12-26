@@ -1056,6 +1056,7 @@ export class HiveRemoteService extends TypertRemoteService {
       signal?.throwIfAborted()
       if (!this.capacityService || typeof this.capacityService.pause !== 'function') throw new Error('容量控制入口未接入。')
       const settings = paused === true ? this.capacityService.pause() : await this.capacityService.resume()
+      this.supervision?.noteChange?.()
       return { settings }
     } catch (error) { throw toRemoteError(error) }
   }

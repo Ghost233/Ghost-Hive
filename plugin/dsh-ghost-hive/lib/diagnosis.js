@@ -85,6 +85,7 @@ export function buildDiagnosisPrompt({ target, request } = {}) {
     `目标角色：${String(target?.role ?? 'executor')}`,
     `目标标识：${String(target?.id ?? '')}`,
     `偏离分类：${JSON.stringify(request?.classification ?? {})}`,
+    ...(request?.source && request.source !== 'supervision' ? [`交接来源：${String(request.source)}（本地巡检未提供有效监督结论，以下异常由 Hive 依据已保存回执与确定性证据直接核实后交 Sol，未调用常态巡检）`] : []),
     '可信需求来自实际受管工单的 intake 登记：',
     `需求来源：${String(requirement.source ?? 'managed-intake')}`,
     `需求完整性：${requirement.complete === true ? '完整摘录' : '摘录不完整或已截断，不得声称已完整核实'}`,
@@ -174,6 +175,7 @@ export function createDiagnosisService({
   timeoutMs = 180_000,
   pollMs = 250,
   now = Date.now,
+  isPaused = null,
   requestId = () => `hive:diagnosis:${randomUUID()}`,
   logger = null,
 } = {}) {
@@ -188,6 +190,18 @@ export function createDiagnosisService({
   const iso = () => new Date(now()).toISOString()
   const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
   const signalFor = ms => typeof AbortSignal?.timeout === 'function' ? AbortSignal.timeout(ms) : new AbortController().signal
+  const isOverallPaused = () => {
+    if (typeof isPaused !== 'function') return false
+    try { return isPaused() === true } catch { return true }
+  }
+  const isSpacePaused = spaceId => {
+    if (!spaceId) return false
+    if (typeof spacesStore?.getSpace !== 'function') return false
+    try {
+      const space = spacesStore.getSpace(spaceId)
+      return !space || (space.lifecycle?.state ?? 'active') !== 'active'
+    } catch { return true }
+  }
   const selectedProvider = typeof selection?.provider === 'string' ? selection.provider.trim() : ''
   const selectedModel = typeof selection?.model === 'string' ? selection.model.trim() : ''
   const requestOptions = { timeoutMs: Number.isSafeInteger(timeoutMs) && timeoutMs > 0 ? timeoutMs : 180_000, pollMs: Number.isSafeInteger(pollMs) && pollMs > 0 ? pollMs : 250 }
@@ -261,6 +275,14 @@ export function createDiagnosisService({
       saveRequest(request)
       return pendingOutcome(request, reason)
     }
+    const paused = () => isOverallPaused() || isSpacePaused(request.spaceId)
+    const defer = () => {
+      request.status = 'awaiting-diagnosis'
+      request.updatedAt = iso()
+      saveRequest(request)
+      return pendingOutcome(request, 'overall-paused')
+    }
+    if (paused()) return defer()
     if (selectedProvider === '' || selectedModel === '') return failPending('diagnosis-model-not-configured', { verdict: null, grounded: false, code: 'diagnosis-model-not-configured', error: { code: 'diagnosis-model-not-configured', message: '未配置独立诊断模型（Sol）。' } })
     if (!targetInput || targetInput.error || !target || !targetPath || typeof controller?.create !== 'function') return failPending('trusted-target-unavailable', { verdict: null, grounded: false, code: 'trusted-target-unavailable', error: { code: 'trusted-target-unavailable', message: '缺少可信受管目标。' } })
     const workspace = workspaceById(registry, target.workspaceId)
@@ -294,6 +316,7 @@ export function createDiagnosisService({
       const baselineSeq = before.reduce((max, event) => Number.isSafeInteger(event.seq) ? Math.max(max, event.seq) : max, 0)
       const promptText = buildDiagnosisPrompt({ target, request })
       const rid = requestId()
+      if (paused()) return defer()
       let receipt
       try { receipt = await controller.prompt({ requestId: rid, sessionId, mode: 'queue', content: [{ type: 'text', text: promptText }] }, signalFor(timeout)) } catch (error) {
         const code = typeof error?.code === 'string' && error.code !== '' ? error.code : 'diagnosis-unavailable'
@@ -332,9 +355,11 @@ export function createDiagnosisService({
       request.diagnosis.reply = reply.slice(0, MAX_TEXT)
       request.diagnosis.grounded = true
       request.updatedAt = iso()
+      if (paused()) return defer()
       const findings = request.findings ?? []
       if (parsed.verdict === 'solution') {
         const executor = await currentExecutor(task, target)
+        if (paused()) return defer()
         if (!executor.ok) { request.status = 'fix-pending'; request.route = { status: 'pending', error: executor.reason, at: iso() }; saveRequest(request); return { action: 'diagnosis', status: 'fix-pending', reason: executor.reason, requestId: request.id, diagnosis: request.diagnosis } }
         const text = [
           `[HIVE-DIAGNOSIS-FIX issue=${request.issueKey} request=${request.id} diagnosis=solution]`,
@@ -379,6 +404,64 @@ export function createDiagnosisService({
     }
   }
 
+  const dedupOutcome = request => {
+    if (request.status === 'resolved') return { action: 'none', status: 'already-resolved', reason: 'anomaly-already-resolved', requestId: request.id, deduplicated: true }
+    return { ...storedOutcome(request), deduplicated: true }
+  }
+
+  /** Direct handoff of deterministic clear anomalies when local patrol is disabled or offline; never simple-correction or periodic Sol patrol. */
+  async function observeAnomaly({ task, findings = [], targetInput = null, review = undefined, intake = undefined, source = 'clear-anomaly' } = {}) {
+    const record = task?.record ?? {}
+    const issueKey = record.issueKey
+    const intakeRecord = intake ?? task?.intake ?? (typeof intakeStore?.listTakeovers === 'function' ? intakeStore.listTakeovers().find(item => item.repoKey + '#' + item.number === issueKey) : null) ?? null
+    const repoKey = record.repoKey ?? intakeRecord?.repoKey
+    const number = record.number ?? intakeRecord?.number
+    const reviewState = review !== undefined ? review : (reviewStore?.getLatestByIssue?.(repoKey, number) ?? null)
+    if (reviewIsActive(reviewState)) return { action: 'none', status: 'withheld', reason: 'independent-review-active', requestId: null }
+    if (isOverallPaused() || isSpacePaused(intakeRecord?.spaceId ?? record.spaceId)) return { action: 'none', status: 'paused', reason: 'overall-paused', requestId: null }
+    const existing = requestsForIssue(issueKey)
+    const active = intakeRecord && intakeRecord.issueState !== 'CLOSED' && intakeRecord.scope?.state !== 'cancelled' && record.status !== 'cancelled' && record.status !== 'settled'
+    if (!active) {
+      let cancelledId = null
+      for (const item of existing) {
+        if (!OPEN_STATUSES.has(item.status)) continue
+        item.status = 'cancelled'
+        item.cancelledAt = iso()
+        item.cancelReason = 'task-not-active'
+        item.updatedAt = iso()
+        saveRequest(item)
+        cancelledId = cancelledId ?? item.id
+      }
+      return { action: 'none', status: 'cancelled', reason: 'task-not-active', requestId: cancelledId }
+    }
+    const list = (Array.isArray(findings) ? findings : []).filter(Boolean).slice(0, MAX_FINDINGS)
+    const summaries = list.map(item => (typeof item === 'string' ? item : String(item?.summary ?? ''))).map(item => item.trim()).filter(Boolean)
+    const findingsKinds = list.map(item => typeof item === 'object' && item !== null && typeof item.kind === 'string' ? item.kind : null).filter(Boolean)
+    if (summaries.length === 0) return { action: 'none', status: 'skipped', reason: 'no-explicit-anomaly', requestId: null }
+    const signature = classificationSignature(summaries)
+    const latest = existing.at(-1) ?? null
+    if (latest && latest.signature === signature && ['escalated', 'fix-requested', 'escalation-pending', 'fix-pending', 'resolved'].includes(latest.status)) return dedupOutcome(latest)
+    if (latest && latest.status === 'awaiting-diagnosis' && latest.signature === signature) {
+      latest.findings = summaries
+      latest.findingsKinds = findingsKinds
+      latest.updatedAt = iso()
+      saveRequest(latest)
+      return diagnose(latest, { task, targetInput })
+    }
+    const classification = { ...classifyDeviation({ findings: summaries, findingsKinds }), level: 'complex' }
+    const sequence = existing.length + 1
+    const request = {
+      id: `${issueKey}/diagnosis/${sequence}`,
+      issueKey, spaceId: record.spaceId ?? intakeRecord?.spaceId ?? null, repoKey, number,
+      sequence, signature, findings: summaries, findingsKinds, classification, source, direct: true,
+      executorSessionId: record.sessionId ?? null,
+      status: 'awaiting-diagnosis', createdAt: iso(), updatedAt: iso(),
+      correction: null, diagnosis: { sessionId: null, verdict: null, attempts: 0, lastAttempt: null }, route: null, escalation: null,
+    }
+    saveRequest(request)
+    return diagnose(request, { task, targetInput })
+  }
+
   async function observeDeviation({ task, result, targetInput = null, review = undefined, intake = undefined } = {}) {
     const record = task?.record ?? {}
     const issueKey = record.issueKey
@@ -387,6 +470,7 @@ export function createDiagnosisService({
     const number = record.number ?? intakeRecord?.number
     const reviewState = review !== undefined ? review : (reviewStore?.getLatestByIssue?.(repoKey, number) ?? null)
     if (reviewIsActive(reviewState)) return { action: 'none', status: 'withheld', reason: 'independent-review-active', requestId: null }
+    if (isOverallPaused() || isSpacePaused(intakeRecord?.spaceId ?? record.spaceId)) return { action: 'none', status: 'paused', reason: 'overall-paused', requestId: null }
     const existing = requestsForIssue(issueKey)
     const active = intakeRecord && intakeRecord.issueState !== 'CLOSED' && intakeRecord.scope?.state !== 'cancelled' && record.status !== 'cancelled' && record.status !== 'settled'
     if (!active) {
@@ -426,6 +510,13 @@ export function createDiagnosisService({
     const findingsKinds = (Array.isArray(result.findings) ? result.findings : []).map(item => typeof item === 'string' ? item : item?.kind).filter(Boolean)
     const signature = classificationSignature(findings)
     const latest = existing.at(-1) ?? null
+    // Cross-path dedup: an anomaly already handed off directly while local patrol
+    // was disabled/offline is not diagnosed again after local patrol recovers
+    // (as long as the deterministic anomaly kinds are still present).
+    if (latest && (latest.direct === true || latest.source) && ['escalated', 'fix-requested', 'escalation-pending', 'fix-pending', 'resolved'].includes(latest.status)) {
+      const resultKinds = (Array.isArray(result.findings) ? result.findings : []).map(item => typeof item === 'string' ? item : item?.kind).filter(Boolean)
+      if ((latest.findingsKinds ?? []).some(kind => resultKinds.includes(kind))) return dedupOutcome(latest)
+    }
     // Already escalated or fix requested for the same deviation: one request, never replay notices.
     if (latest && ['escalated', 'fix-requested', 'escalation-pending', 'fix-pending'].includes(latest.status) && latest.signature === signature) return storedOutcome(latest)
     // A pending request from an unavailable Sol service is retried as the same request with its evidence intact.
@@ -467,7 +558,7 @@ export function createDiagnosisService({
     return diagnose(request, { task, targetInput })
   }
 
-  return { store: ledger, observeDeviation, requests: () => Object.values(ledger.load().requests), request: id => ledger.load().requests[id] ?? null, temporarySessionIds: () => Object.values(ledger.load().requests).map(item => item?.diagnosis?.sessionId).filter(id => typeof id === 'string' && id !== '') }
+  return { store: ledger, observeDeviation, observeAnomaly, requests: () => Object.values(ledger.load().requests), request: id => ledger.load().requests[id] ?? null, temporarySessionIds: () => Object.values(ledger.load().requests).map(item => item?.diagnosis?.sessionId).filter(id => typeof id === 'string' && id !== '') }
 }
 
 export default createDiagnosisService

@@ -837,6 +837,15 @@ export function semanticFindings({ record, intake = null, events = [], tests = [
 }
 
 /**
+ * Deterministic receipt/evidence contradictions that are clear anomalies
+ * without any local patrol model judgement. Used when local supervision is
+ * actively closed or offline so only clear anomalies go directly to Sol.
+ */
+export function explicitSupervisionAnomalies({ record, intake = null, events = [], tests = [] } = {}) {
+  return semanticFindings({ record, intake, events, tests })
+}
+
+/**
  * Effective supervision disposition for one managed target. Valid waits for a
  * user or external result suppress repeated analysis; pause/archive and a
  * finished target stop checks; an active target stays eligible even when

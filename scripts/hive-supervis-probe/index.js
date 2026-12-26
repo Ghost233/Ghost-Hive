@@ -44,11 +44,15 @@ export async function apply(ctx, config = {}) {
         return
       }
       if (req.method === 'POST' && url.pathname === '/prepare') {
-        const existing = registry.list().find(w => pathOf(w) === workspacePath)
-        const workspace = existing ?? await registry.create(workspacePath, 'Synthetic supervision target')
+        const input = await bodyOf(req)
+        const targetDir = typeof input.path === 'string' && input.path !== '' ? input.path : workspacePath
+        const number = Number.isSafeInteger(input.number) ? input.number : 115
+        const anomaly = input.anomaly !== false
+        const existing = registry.list().find(w => pathOf(w) === targetDir)
+        const workspace = existing ?? await registry.create(targetDir, 'Synthetic supervision target ' + number)
         const created = await controller.create({ workspaceId: workspace.id })
         const targetId = created.sessionId
-        await controller.rename({ sessionId: targetId, title: 'Synthetic executor history' })
+        await controller.rename({ sessionId: targetId, title: 'Synthetic executor history ' + number })
         const live = sessions.get(targetId)
         if (live === undefined) throw new Error('target session is not live')
         const existingEvents = await readAll(targetId)
@@ -58,16 +62,19 @@ export async function apply(ctx, config = {}) {
           seeded = true
         }
         const events = await readAll(targetId)
-        const workspacePathReal = fs.realpathSync(workspacePath)
+        const workspacePathReal = fs.realpathSync(targetDir)
         if (fs.realpathSync(pathOf(workspace)) !== workspacePathReal) throw new Error('registered workspace does not match synthetic target directory')
         const repoKey = 'github.com/synthetic/hive-115'
-        const number = 115
         const issueKey = repoKey + '#' + number
-        const branch = 'synthetic/issue-115'
+        const branch = 'synthetic/issue-' + number
         const baseCommit = '0'.repeat(40)
-        const deliveries = [{ id: 'synthetic-delivery-1', sessionId: targetId, status: 'observed', endKind: 'completed', endSeq: events.at(-1)?.seq ?? null }]
-        const record = { id: 'synthetic-execution-115', spaceId: 'synthetic-space', repoKey, number, issueKey, status: 'running', seats: [{ id: 'synthetic-seat', status: 'held' }], sessions: [{ sessionId: targetId, workspaceId: workspace.id }], sessionId: targetId, originalSessionId: targetId, worktreePath: workspacePathReal, branch, baseCommit, deliveries, tests: [], compaction: { count: 0 } }
-        const intake = { id: 'synthetic-intake-115', spaceId: 'synthetic-space', repoKey, number, url: 'https://example.invalid/synthetic/hive/issues/115', title: 'Deliver checkout total with an automated test', issueState: 'OPEN', bodyExcerpt: config.requirement ?? '', bodyTruncated: false }
+        const deliveries = anomaly
+          ? [{ id: 'synthetic-delivery-1', sessionId: targetId, status: 'observed', endKind: 'completed', endSeq: events.at(-1)?.seq ?? null }]
+          : [{ id: 'synthetic-delivery-active', sessionId: targetId, status: 'accepted', endKind: null, endSeq: null }]
+        const store = getHostEntry('dsh-ghost-hive').store
+        const space = store.listSpaces().find(item => item.name === 'Synthetic probe') ?? store.createSpace({ name: 'Synthetic probe' })
+        const record = { id: 'synthetic-execution-' + number, spaceId: space.id, repoKey, number, issueKey, status: 'running', seats: [{ id: 'synthetic-seat', status: 'held' }], sessions: [{ sessionId: targetId, workspaceId: workspace.id }], sessionId: targetId, originalSessionId: targetId, worktreePath: workspacePathReal, branch, baseCommit, deliveries, tests: [], compaction: { count: 0 } }
+        const intake = { id: 'synthetic-intake-' + number, spaceId: space.id, repoKey, number, url: 'https://example.invalid/synthetic/hive/issues/' + number, title: 'Deliver checkout total with an automated test', issueState: 'OPEN', bodyExcerpt: config.requirement ?? '', bodyTruncated: false }
         const worktree = { repoKey, number, path: workspacePathReal, branch, baseCommit, initialization: { status: 'done' } }
         const built = buildManagedSupervisionTarget({ record, intake, worktree, workspaceRegistry: registry })
         if (built.error || !built.target) throw new Error('real registered workspace rejected by managed target builder: ' + built.error)
@@ -132,7 +139,21 @@ export async function apply(ctx, config = {}) {
           checks: entry.checks.length,
         }))
         const settings = hive.supervision.settings
-        send(res, 200, { scan, entries, settings: { fallbackIntervalMs: settings.fallbackIntervalMs, concurrency: settings.concurrency } })
+        const relationCount = Object.keys(hive.supervisionSessions?.store?.load?.()?.relations ?? {}).length
+        send(res, 200, { scan, entries, supervisorRelationCount: relationCount, fallbackScheduled: hive.supervision.fallbackScheduled(), supervisionStatus: hive.supervision.status(), settings: { fallbackIntervalMs: settings.fallbackIntervalMs, concurrency: settings.concurrency } })
+        return
+      }
+      if (req.method === 'POST' && url.pathname === '/pause-capacity') {
+        const input = await bodyOf(req)
+        const hive = getHostEntry('dsh-ghost-hive')
+        if (!hive?.capacityService) { send(res, 503, { error: 'capacity service unavailable' }); return }
+        const snapshot = input.paused === true ? hive.capacityService.pause() : await hive.capacityService.resume()
+        send(res, 200, { paused: snapshot?.paused ?? hive.capacityService.settings()?.paused ?? null })
+        return
+      }
+      if (req.method === 'GET' && url.pathname === '/diagnoses') {
+        const hive = getHostEntry('dsh-ghost-hive')
+        send(res, 200, { requests: hive?.diagnosis?.requests?.() ?? [] })
         return
       }
       if (req.method === 'GET' && url.pathname === '/events') {
