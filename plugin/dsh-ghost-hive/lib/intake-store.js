@@ -529,8 +529,19 @@ export function openIntakeStore(filePath) {
     return adjustment
   }
 
+  // Bind a start request to the exact native user/message and its turn/start
+  // sequence observed by intake.js while the real user turn was open. The
+  // authorization layer never has to rediscover authority from unrelated history.
+  function normalizeStartSource(source) {
+    if (!source || typeof source !== 'object') return null
+    const userSeq = Number.isSafeInteger(source.userSeq) ? source.userSeq : null
+    const turnSeq = Number.isSafeInteger(source.turnSeq) ? source.turnSeq : null
+    const turn = Number.isSafeInteger(source.turn) ? source.turn : null
+    return userSeq === null ? null : { userSeq, turnSeq, turn }
+  }
+
   /** Upsert one intake into a cloned document. Commit-time main-session invariant applies to every record. */
-  function upsert(next, { space, ref, issue, sessionId, model = null, startRequested = false, parentKey = null, directParentKey = null, role = 'root', plan = null, queue = null, claimMainSession = true, standalone = null }) {
+  function upsert(next, { space, ref, issue, sessionId, model = null, startRequested = false, startSource = null, parentKey = null, directParentKey = null, role = 'root', plan = null, queue = null, claimMainSession = true, standalone = null }) {
     const recordedMain = next.intakes.find(record => record.spaceId === space.id && record.mainSessionId)?.mainSessionId
     if (claimMainSession && recordedMain && recordedMain !== sessionId) {
       throw new IntakeStoreError('MAIN_SESSION_MISMATCH', `空间「${space.name}」的总管主会话已记录为 ${recordedMain}，请在该主会话中操作，避免从另一普通会话改认主会话。`)
@@ -542,8 +553,17 @@ export function openIntakeStore(filePath) {
         throw new IntakeStoreError('SPACE_OWNERSHIP_CONFLICT', `工单 ${ref.owner}/${ref.repo}#${ref.number} 已由空间「${existing.spaceName}」接管。`)
       }
       let startRecorded = false
-      if (startRequested && !existing.startIntent.requested) {
-        existing.startIntent = { requested: true, requestedAt: now, sessionId, model }
+      // A fresh explicit user turn may bind a legacy unbound record, or replace an
+      // old binding that was revoked/superseded. Repeating the identical current
+      // turn is idempotent. Without a current native turn source, never invent one
+      // from history; existing stop/forbidden gates remain independent of this field.
+      const source = normalizeStartSource(startSource)
+      const previousSource = existing.startIntent?.source ?? null
+      const sameBoundTurn = existing.startIntent?.requested === true && source !== null && previousSource !== null
+        && existing.startIntent.sessionId === sessionId
+        && previousSource.userSeq === source.userSeq && previousSource.turnSeq === source.turnSeq && previousSource.turn === source.turn
+      if (startRequested && (!existing.startIntent.requested || (source !== null && !sameBoundTurn))) {
+        existing.startIntent = { requested: true, requestedAt: now, sessionId, model, ...(source ? { source } : {}) }
         appendActivity(existing, { type: 'start-requested', at: now, sessionId, model })
         existing.updatedAt = now
         startRecorded = true
@@ -575,6 +595,7 @@ export function openIntakeStore(filePath) {
     }
 
     const snapshot = queueSnapshot(queue, null, now)
+    const boundSource = normalizeStartSource(startSource)
     const record = {
       id: `intake-${randomUUID()}`,
       spaceId: space.id,
@@ -602,7 +623,7 @@ export function openIntakeStore(filePath) {
       ...(snapshot ? { queue: snapshot } : {}),
       takeover: { state: 'taken-over', takenOverAt: now, sessionId, model },
       startIntent: startRequested
-        ? { requested: true, requestedAt: now, sessionId, model }
+        ? { requested: true, requestedAt: now, sessionId, model, ...(boundSource ? { source: boundSource } : {}) }
         : { requested: false, requestedAt: null, sessionId: null, model: null },
       activity: [
         { type: 'takeover', at: now, sessionId, model, id: newActivityId() },
@@ -676,11 +697,11 @@ export function openIntakeStore(filePath) {
       }
       return undefined
     },
-    takeOver({ space, ref, issue, sessionId, model = null, startRequested = false, queue = null, claimMainSession = true, standalone = null }) {
+    takeOver({ space, ref, issue, sessionId, model = null, startRequested = false, startSource = null, queue = null, claimMainSession = true, standalone = null }) {
       // Synchronous commit-time invariant: once a space's main session is recorded, no other
       // session can overwrite it even when two readIssue calls raced before reaching the store.
       const next = structuredClone(document)
-      const result = upsert(next, { space, ref, issue, sessionId, model, startRequested, queue, claimMainSession, standalone })
+      const result = upsert(next, { space, ref, issue, sessionId, model, startRequested, startSource, queue, claimMainSession, standalone })
       commit(next)
       return result
     },
@@ -722,7 +743,7 @@ export function openIntakeStore(filePath) {
       commit(next)
       return { record: structuredClone(target), handoff: structuredClone(normalized) }
     },
-    takeOverPlan({ space, rootRef, rootIssue, plan, included, sessionId, model = null, startRequested = false, claimMainSession = true }) {
+    takeOverPlan({ space, rootRef, rootIssue, plan, included, sessionId, model = null, startRequested = false, startSource = null, claimMainSession = true }) {
       const next = structuredClone(document)
       const now = new Date().toISOString()
       const rootExisting = findIn(next, rootRef)
@@ -734,7 +755,7 @@ export function openIntakeStore(filePath) {
       }
       const rootItem = plan.items?.find(item => item.key === rootRef.key)
       const rootSummary = rootItem?.summary === true || rootItem?.role === 'summary'
-      const root = upsert(next, { space, ref: rootRef, issue: rootIssue, sessionId, model, startRequested: startRequested && !rootSummary, role: 'root', plan, queue: rootItem?.queue ?? null, claimMainSession })
+      const root = upsert(next, { space, ref: rootRef, issue: rootIssue, sessionId, model, startRequested: startRequested && !rootSummary, startSource, role: 'root', plan, queue: rootItem?.queue ?? null, claimMainSession })
       const storedRoot = next.intakes.find(item => item.id === root.record.id)
       const records = [root]
       const ownershipConflicts = []
@@ -765,7 +786,7 @@ export function openIntakeStore(filePath) {
         // first adoption may record it; a conflicting other main never reaches this branch.
         records.push(upsert(next, {
           space, ref: entry.ref, issue: entry.issue, sessionId, model,
-          startRequested: startRequested && !summary,
+          startRequested: startRequested && !summary, startSource,
           role: summary ? 'summary' : 'child',
           parentKey: entry.item.iterationKey ?? rootRef.key,
           directParentKey: entry.item.parentKey ?? rootRef.key,
@@ -776,7 +797,7 @@ export function openIntakeStore(filePath) {
       return {
         record: root.record,
         created: root.created,
-        startRecorded: root.startRecorded,
+        startRecorded: records.some(result => result.startRecorded),
         records: records.map(result => result.record),
         includedKeys: records.map(result => result.record.repoKey + '#' + result.record.number),
         plan: structuredClone(storedRoot.plan),

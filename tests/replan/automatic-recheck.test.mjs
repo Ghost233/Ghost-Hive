@@ -6,6 +6,7 @@ import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { executeTakeover, executeExternalChangeCheck, recheckCompletedDependents } from '../../plugin/dsh-ghost-hive/lib/intake.js'
 import { openIntakeStore } from '../../plugin/dsh-ghost-hive/lib/intake-store.js'
+import { openStartAuthorizationStore } from '../../plugin/dsh-ghost-hive/lib/permission/start-policy-store.js'
 import { openExecutionStore } from '../../plugin/dsh-ghost-hive/lib/execution-store.js'
 import { createCapacityService } from '../../plugin/dsh-ghost-hive/lib/capacity-service.js'
 import { dependencyContentDigest } from '../../plugin/dsh-ghost-hive/lib/artifact-dependency.js'
@@ -369,6 +370,13 @@ test('the actual registered plugin entry recovers missed completions after resta
   const restartedExecutions = openExecutionStore(path.join(f.base.root, 'executions.json'))
   const replansBeforeStartup = openIntakeStore(f.base.file).getTakeover(f.refs[100]).replans.length
   const native = makeNative()
+  const sourceEvents = await fakeAgent('接管 acme-org/service-alpha#100 并开工').session.readEvents()
+  sourceEvents.push({ type: 'turn/end', seq: 3, data: { turn: 1, reason: { kind: 'completed' } } })
+  const executionEvents = native.sessionController.events
+  native.sessionController.events = request => request.address.sessionId === 'session-main-1'
+    ? { records: sourceEvents.map(event => ({ type: 'event', event })), hasMore: false, cursor: 3 }
+    : executionEvents(request)
+  openStartAuthorizationStore({ filePath: path.join(f.base.root, 'start-authorization.json') }).setMode({ scope: 'global' }, 'full')
   const noop = () => {}
   const stubs = {
     tools: { register: noop }, logger: { info: noop, warn: noop, error: noop, debug: noop },

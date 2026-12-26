@@ -95,6 +95,7 @@ export function openCapacityBackfill({
   confirmationOf = null,
   startAuthorizationOf = null,
   isBusinessCandidate = () => true,
+  authorizationOf = null,
 } = {}) {
   if (!intakeStore || typeof intakeStore.listTakeovers !== 'function') throw new SchedulerError('INTAKE_STORE_REQUIRED', '补位入口需要接管存储。')
   if (!executionStore || typeof executionStore.list !== 'function' || typeof executionStore.getByIssue !== 'function') throw new SchedulerError('EXECUTION_STORE_REQUIRED', '补位入口需要执行登记存储。')
@@ -219,6 +220,18 @@ export function openCapacityBackfill({
       }
       if (!resumePlan) {
         if (hasRejectedDelivery(execution)) { skipped.push({ key: entry.key, issueKey: entry.key, reason: 'blocked' }); continue }
+        // #104 start authorization: only NEW starts are gated (resume plans never
+        // re-enter this branch). The callback is read-only: preview and reservation
+        // must neither ask the user nor call the authorization model.
+        if (typeof authorizationOf === 'function') {
+          const decision = authorizationOf(record)
+          if (!decision || decision.effect !== 'allow') {
+            const reason = decision?.effect === 'deny' ? 'authorization-denied'
+              : decision?.effect === 'confirm' ? 'authorization-confirmation-required' : 'authorization-pending'
+            skipped.push({ key: entry.key, issueKey: entry.key, reason, detail: decision?.reason ?? 'not-evaluated' })
+            continue
+          }
+        }
         // Q95: a never-run candidate of an exhausted shared source also waits;
         // an independently verified source proceeds normally. This never overrides
         // the Q91 stops above (auto-resend block, unknown receipts, held seats).

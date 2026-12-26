@@ -1,0 +1,5 @@
+# Ghost Hive #104 probe: Host-only row inserted only into a temporary overlay.
+- insert:
+    - id: hive-start-probe
+      name: '@local/hive-start-probe'
+      config: {}

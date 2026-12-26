@@ -161,6 +161,10 @@ export function createCapacityService(ctx, deps, config = {}) {
   const lifecycleGate = config?.lifecycleGate ?? null
   const gateOpen = () => lifecycleGate === null || typeof lifecycleGate.canAct !== 'function' || lifecycleGate.canAct()
   const block = action => { try { lifecycleGate?.recordBlocked?.(action) } catch { /* evidence trail only */ } }
+  // #104 optional start-authorization layer (wired by the production entry).
+  // Absent in legacy fixtures => dispatch behavior is unchanged. It gates NEW
+  // starts only; automatic resume rounds keep their original authorization.
+  const startAuthorization = config.startAuthorization ?? null
 
   // Completion-driven local replan: refresh only already planned dependents of
   // upstream issues with a really finished successful current round. A released
@@ -390,6 +394,17 @@ export function createCapacityService(ctx, deps, config = {}) {
     if (resume && !gateOpen()) throw skipResume('hive-disabled', 'Hive 已停用，等待人工继续')
     const n = nativeServices()
     let decision = null
+    // Refuse a stale/denied NEW start before any worktree or seat side effect.
+    let startVerdict = null
+    if (!resume && startAuthorization) {
+      startVerdict = await startAuthorization.recheck(intake)
+      if (!startVerdict || startVerdict.effect !== 'allow') {
+        const error = new Error('开工授权未放行：' + String(startVerdict?.reason ?? 'not-evaluated'))
+        error.code = 'START_AUTHORIZATION_BLOCKED'
+        error.authorization = startVerdict ?? null
+        throw error
+      }
+    }
     if (resume) {
       const record = executionStore.getByIssue(intake.repoKey, intake.number)
       if (!record) throw skipResume('missing', '执行登记不存在')
@@ -475,6 +490,21 @@ export function createCapacityService(ctx, deps, config = {}) {
     // veto releases only this round's undelivered seat (idempotent
     // releaseSeat) and never preempts an already-accepted native session.
     const beforePrompt = composeCapacityBeforePrompt({ capacityGate, manualBeforePrompt })
+    // #104 final race-window check: re-evaluate the LATEST effective policy and
+    // native source immediately before the native prompt write. A denial or new
+    // pending question releases only this round's not-yet-delivered seat.
+    const startAwareBeforePrompt = !resume && startAuthorization ? async (freshRecord) => {
+      if (typeof beforePrompt === 'function') {
+        const prior = await beforePrompt(freshRecord)
+        if (prior && prior.proceed === false) return prior
+      }
+      const latest = await startAuthorization.recheck(intake)
+      if (!latest || latest.effect !== 'allow') {
+        return { proceed: false, reason: '开工授权复核未通过：' + String(latest?.reason ?? 'not-evaluated'), evidence: { authorization: latest ?? null } }
+      }
+      startVerdict = latest
+      return { proceed: true }
+    } : beforePrompt
     const record = await dispatchIssueExecution({
       space, intake, slot, intakeStore, worktreeStore: deps.worktreeStore, iterationStore: deps.iterationStore ?? null, executionStore,
       requirement: entry?.iterationKey ? { iterationKey: entry.iterationKey, revision: Number.isSafeInteger(entry.requirementRevision) ? entry.requirementRevision : 1 } : null,
@@ -486,7 +516,7 @@ export function createCapacityService(ctx, deps, config = {}) {
       modelForRole: typeof deps.modelForRole === 'function'
         ? ({ role }) => deps.modelForRole({ role, spaceId: intake.spaceId ?? null, repoKey: intake.repoKey ?? null })
         : null,
-      beforePrompt,
+      beforePrompt: startAwareBeforePrompt,
       // Production role-model resolution comes from the same model-settings store the
       // hive_list_models / hive_configure_model tools expose; failures must fail the
       // dispatch (seat held) instead of silently keeping the Host default.
@@ -510,6 +540,11 @@ export function createCapacityService(ctx, deps, config = {}) {
             next.safeWait.consumedDeliveryId = deliveryId
           }
         })
+      }
+    }
+    if (!resume && startAuthorization && startVerdict && record) {
+      try { await startAuthorization.commitStarted(intake, startVerdict) } catch (error) {
+        try { getSvc('logger')?.warn?.(`dsh-ghost-hive: start authorization evidence not saved: ${String(error?.message ?? error)}`) } catch { /* logger optional */ }
       }
     }
     return record
@@ -553,6 +588,7 @@ export function createCapacityService(ctx, deps, config = {}) {
     verifiedProviders: providerVerifier,
     confirmationOf,
     startAuthorizationOf,
+    authorizationOf: startAuthorization ? (record => startAuthorization.peek(record)) : null,
   }) : null
   if (!capacityBackfill) return { capacityBackfill: null, capacityService: null }
 
@@ -569,11 +605,18 @@ export function createCapacityService(ctx, deps, config = {}) {
     return { ...settings.snapshot(), occupied: snap.occupied, free: snap.free, reservations: snap.reservations, inFlight: snap.inFlight, ...extra }
   }
 
+  async function preflightStartAuthorization() {
+    if (!startAuthorization) return null
+    try { return await startAuthorization.preflight(intakeStore.listTakeovers()) } catch (error) { try { getSvc('logger')?.warn?.(`dsh-ghost-hive: start authorization preflight failed: ${String(error?.message ?? error)}`) } catch { /* optional */ } return null }
+  }
+
   const managedSessions = new Set()
   let listenerInstalled = false
   let syncing = false
   let disposed = false
   let startupPromise = null
+  let startRefreshInFlight = null
+  let authorizationNudgeTimer = null
   const retryTimers = new Set()
   // Reserve+launch synchronously and register every session this run starts, so a
   // settle-triggered backfill also manages the sessions it just dispatched (the
@@ -593,7 +636,43 @@ export function createCapacityService(ctx, deps, config = {}) {
     }
     const { pending, ...summary } = capacityBackfill.start()
     noteStarted(pending)
+    if (startAuthorization && summary.skipped?.some(item => item.reason === 'authorization-pending' && item.detail === 'not-evaluated')) {
+      // Warm decisions for a new candidate/source/policy revision outside the
+      // synchronous reservation path. Settings preview never reaches here.
+      if (!startRefreshInFlight && !disposed) {
+        startRefreshInFlight = Promise.resolve().then(async () => {
+          const outcome = await preflightStartAuthorization()
+          startRefreshInFlight = null
+          if (outcome?.changed && !disposed && gateOpen()) {
+            runTick()
+          }
+        }).catch(() => { startRefreshInFlight = null })
+      }
+    }
     return { ...summary, pending }
+  }
+  function isStartSourceSession(sessionId) {
+    if (!startAuthorization || typeof sessionId !== 'string' || sessionId === '') return false
+    try { return intakeStore.listTakeovers().some(record => record.startIntent?.requested === true && record.startIntent.sessionId === sessionId) } catch { return false }
+  }
+  // Event-driven authorization nudge: a finished real user turn (bound start
+  // source) or an explicit user policy/confirmation command asks the ONE
+  // production capacity path to re-evaluate and refill at most until the
+  // current authorization outcome is satisfied. No test tick is involved.
+  async function runStartAuthorizationNudge() {
+    if (!startAuthorization || disposed || !gateOpen()) return null
+    await preflightStartAuthorization()
+    if (disposed || !gateOpen()) return null
+    return runTick()
+  }
+  function scheduleStartAuthorizationNudge() {
+    if (!startAuthorization || disposed || authorizationNudgeTimer !== null) return false
+    authorizationNudgeTimer = setTimeout(() => {
+      authorizationNudgeTimer = null
+      runStartAuthorizationNudge().catch(() => {})
+    }, 0)
+    authorizationNudgeTimer.unref?.()
+    return true
   }
   async function syncManagedIssue(repoKey, issueNumber) {
     if (!gateOpen()) { block('capacity-sync'); return { released: false, lifted: false, blocked: true } }
@@ -625,6 +704,7 @@ export function createCapacityService(ctx, deps, config = {}) {
     if (released && hasUsableCompletedDelivery(executionStore.getByIssue(repoKey, issueNumber))) {
       await recheckDependents([`${repoKey}#${issueNumber}`])
     }
+    if (startAuthorization && gateOpen() && !disposed && !settings?.paused()) await preflightStartAuthorization()
     const after = runTick()
     const results = await Promise.all(after.pending)
     return { released, lifted, granted: after.granted ?? [], occupied: after.occupied ?? null, results }
@@ -684,7 +764,10 @@ export function createCapacityService(ctx, deps, config = {}) {
     // Settle-relevant activity for managed sessions: session events, agent status,
     // subagent-tree joins and api-session running transitions all feed the same
     // native-barrier sync. Only sessions started this run are ever subscribed.
-    ctx.on('session/event', session => settleManaged(session?.id))
+    ctx.on('session/event', (session, event) => {
+      settleManaged(session?.id)
+      if (event?.type === 'turn/end' && event.data?.reason?.kind === 'completed' && isStartSourceSession(session?.id)) scheduleStartAuthorizationNudge()
+    })
     ctx.on('agent/status', payload => settleManaged(payload?.agent?.id))
     ctx.on('subagent/end', info => { settleManaged(info?.parentSessionId); settleManaged(info?.id) })
     ctx.on('api-session/status', sessionId => settleManaged(sessionId))
@@ -707,6 +790,8 @@ export function createCapacityService(ctx, deps, config = {}) {
   }
   const capacityService = {
     backfill: capacityBackfill,
+    // Called only by the user-owned /hive-start-auth command handler. Never a model-visible tool.
+    notifyStartAuthorizationChanged() { return scheduleStartAuthorizationNudge() },
     start() {
       return runTick()
     },
@@ -745,6 +830,7 @@ export function createCapacityService(ctx, deps, config = {}) {
       // Explicit tick is also the post-restart recovery entry: persisted usable
       // completions re-check only their planned dependents before backfill.
       if (gateOpen() && !disposed && !settings?.paused()) await recheckDependents()
+      if (startAuthorization && gateOpen() && !disposed && !settings?.paused()) await preflightStartAuthorization()
       const { pending, ...summary } = runTick()
       const results = await Promise.all(pending)
       return { ...summary, results }
@@ -778,6 +864,7 @@ export function createCapacityService(ctx, deps, config = {}) {
       pushSettingsToBackfill()
       const after = settings.configuredCapacity()
       if (!settings.paused() && after > before) {
+        if (startAuthorization) await preflightStartAuthorization()
         const { pending, ...summary } = runTick()
         const results = await Promise.all(pending)
         return settingsSnapshot({ granted: summary.granted, results })
@@ -791,6 +878,7 @@ export function createCapacityService(ctx, deps, config = {}) {
       pushSettingsToBackfill()
       const after = settings.configuredCapacity()
       if (!settings.paused() && after > before) {
+        if (startAuthorization) await preflightStartAuthorization()
         const { pending, ...summary } = runTick()
         const results = await Promise.all(pending)
         return settingsSnapshot({ granted: summary.granted, results })
@@ -815,6 +903,7 @@ export function createCapacityService(ctx, deps, config = {}) {
       if (!disposed && gateOpen() && !settings.paused()) await recheckDependents()
       // Resume backfills immediately, but only up to the configured limit:
       // planCapacity grants nothing while occupancy is at or above the cap.
+      if (startAuthorization) await preflightStartAuthorization()
       const { pending, ...summary } = runTick()
       const results = await Promise.all(pending)
       return settingsSnapshot({ granted: summary.granted, results })
@@ -844,6 +933,8 @@ export function createCapacityService(ctx, deps, config = {}) {
       disposed = true
       for (const timer of retryTimers) clearTimeout(timer)
       retryTimers.clear()
+      if (authorizationNudgeTimer !== null) clearTimeout(authorizationNudgeTimer)
+      authorizationNudgeTimer = null
     }, 'dsh-ghost-hive.capacity-settle-timer')
   }
   return { capacityBackfill, capacityService }

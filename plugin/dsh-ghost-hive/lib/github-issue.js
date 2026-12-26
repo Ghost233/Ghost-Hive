@@ -430,20 +430,33 @@ export function analyzeRecoveryInstruction(text, ref) {
   return { kind: 'recovery', reason: null, action, references, errorBasis }
 }
 /** Read the latest real user message belonging to the current turn only (never across an earlier turn boundary). */
-export async function readCurrentTurnUserText(agent, { requireOpen = false } = {}) {
+export async function readCurrentTurnUserEvidence(agent, { requireOpen = false } = {}) {
   const events = await agent?.session?.readEvents?.() ?? []
   for (let index = events.length - 1; index >= 0; index--) {
     const event = events[index]
-    if (requireOpen && event.type === 'turn/end') return ''
-    if (event.type === 'turn/start') return ''
+    if (requireOpen && event.type === 'turn/end') return { text: '', userSeq: null, turnSeq: null, turn: null }
+    if (event.type === 'turn/start') return { text: '', userSeq: null, turnSeq: null, turn: null }
     if (event.type === 'user/message') {
       const message = event.data
       if (message?.role === 'user' && message?.source?.kind === 'user') {
-        return (message.content ?? []).filter(block => block?.type === 'text').map(block => block.text).join('\n')
+        let turnStart = null
+        for (let before = index - 1; before >= 0; before--) {
+          if (events[before]?.type === 'turn/start') { turnStart = events[before]; break }
+        }
+        return {
+          text: (message.content ?? []).filter(block => block?.type === 'text').map(block => block.text).join('\n'),
+          userSeq: Number.isSafeInteger(event.seq) ? event.seq : null,
+          turnSeq: Number.isSafeInteger(turnStart?.seq) ? turnStart.seq : null,
+          turn: Number.isSafeInteger(turnStart?.data?.turn) ? turnStart.data.turn : Number.isSafeInteger(message?.turn) ? message.turn : null,
+        }
       }
     }
   }
-  return ''
+  return { text: '', userSeq: null, turnSeq: null, turn: null }
+}
+
+export async function readCurrentTurnUserText(agent, { requireOpen = false } = {}) {
+  return (await readCurrentTurnUserEvidence(agent, { requireOpen })).text
 }
 
 function normalizeLinkedIssue(node) {

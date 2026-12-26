@@ -8,6 +8,7 @@ import { pathToFileURL } from 'node:url'
 import { registerHooks } from 'node:module'
 import { openHiveStore } from '../plugin/dsh-ghost-hive/lib/store.js'
 import { createDecisionService } from '../plugin/dsh-ghost-hive/lib/decisions.js'
+import { openStartAuthorizationStore } from '../plugin/dsh-ghost-hive/lib/permission/start-policy-store.js'
 
 // The worktree intentionally has no node_modules install; resolve DSH peer packages
 // against the installed Host exactly as the profile-linked plugin does at runtime.
@@ -51,7 +52,7 @@ function harness() {
 
 test('HiveRemoteService exposes valid plain-JS Remote markers for Gateway source-mode discovery', () => {
   const markers = remoteMethods(Object.create(HiveRemoteService.prototype))
-  assert.deepEqual(markers.map(m => m.method), ['snapshot', 'inspectWorkspace', 'branches', 'createSpace', 'updateSpace', 'managerChat', 'deleteSpace', 'enableHomeRepo', 'bindWorkspace', 'setRepoDescriptionInitOnBind', 'updateRepository', 'board', 'capacity', 'setCapacityDefault', 'setCapacityOverride', 'setCapacityPaused', 'stopIssue', 'continueIssue', 'taskDetail', 'adjustTaskPriority', 'inbox', 'handoff', 'inboxDecide', 'inboxMarkRead', 'onboarding', 'completeOnboarding', 'skipOnboarding', 'capabilities', 'markInboxRead'])
+  assert.deepEqual(markers.map(m => m.method), ['snapshot', 'inspectWorkspace', 'branches', 'createSpace', 'updateSpace', 'managerChat', 'deleteSpace', 'enableHomeRepo', 'bindWorkspace', 'setRepoDescriptionInitOnBind', 'updateRepository', 'board', 'capacity', 'setCapacityDefault', 'setCapacityOverride', 'setCapacityPaused', 'stopIssue', 'continueIssue', 'taskDetail', 'adjustTaskPriority', 'inbox', 'handoff', 'inboxDecide', 'inboxMarkRead', 'onboarding', 'completeOnboarding', 'skipOnboarding', 'capabilities', 'markInboxRead', 'actionAuthorization'])
   for (const marker of markers) assert.equal(marker.invocation.kind, 'direct')
 })
 
@@ -401,4 +402,57 @@ test('Remote 绑定初始化集成意外失败时绑定仍已持久化，响应�
   assert.match(bound.initialization.reason, /接线暂时不可用/)
   assert.equal(openHiveStore(path.join(root, 'spaces.json')).getSpace(space.id).repo.displayName, '仍成功')
   assert.equal(store.getSpace(space.id).repoDescriptionInitOnBind, true)
+})
+
+test('actionAuthorization exposes a read-only, revisioned policy and override-chain view without mutating user settings', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-hive-auth-view-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const startAuthorizationStore = openStartAuthorizationStore({ filePath: path.join(root, 'start-authorization.json') })
+  const ctx = { startAuthorizationStore }
+  const repo = 'github.com/acme-org/service-alpha'
+  const issue = `${repo}#18`
+  const space = 'space-a'
+  startAuthorizationStore.setMode({ scope: 'repo', id: repo }, 'full', { action: 'start' })
+  startAuthorizationStore.setMode({ scope: 'repo', id: repo }, 'model')
+  startAuthorizationStore.setForbidden({ scope: 'repo', id: repo }, true, { action: 'start' })
+  startAuthorizationStore.addAllow({ scope: 'space', id: space }, issue, { action: 'start' })
+  startAuthorizationStore.setMode({ scope: 'repo', id: 'github.com/acme-org/service-beta' }, 'full')
+  const fileBefore = fs.readFileSync(startAuthorizationStore.filePath, 'utf8')
+  const revision = startAuthorizationStore.revision()
+  const snapshot = HiveRemoteService.prototype.actionAuthorization.call(ctx, { action: 'start', spaceId: space, repoKey: repo, issueKey: issue })
+  assert.equal(snapshot.readOnly, true)
+  assert.equal(snapshot.revision, revision)
+  assert.deepEqual(snapshot.actions, ['discover', 'takeover', 'start', 'merge', 'publish', 'deploy', 'cleanup'])
+  assert.deepEqual(snapshot.policy, startAuthorizationStore.policy())
+  assert.deepEqual(snapshot.target, { action: 'start', spaceId: space, repoKey: repo, issueKey: issue })
+  assert.equal(snapshot.resolved.forbidden, true)
+  assert.equal(snapshot.resolved.forbiddenSource, 'repo')
+  assert.equal(snapshot.resolved.forbiddenSourceRule, 'repo:action')
+  assert.equal(snapshot.resolved.mode, 'full')
+  assert.equal(snapshot.resolved.modeSourceRule, 'repo:action')
+  const forbiddenIndex = snapshot.chain.findIndex(item => item.status === 'forbidden')
+  assert.equal(forbiddenIndex >= 0, true)
+  assert.equal(snapshot.chain.slice(forbiddenIndex + 1).every(item => item.status === 'skipped'), true, 'layers after the effective prohibition do not claim authority')
+  assert.deepEqual(snapshot.chain.find(item => item.rule === 'repo:default').value.mode, 'model')
+  // Viewing policy never edits it, and unrelated repository settings stay unchanged.
+  assert.equal(fs.readFileSync(startAuthorizationStore.filePath, 'utf8'), fileBefore)
+  const other = HiveRemoteService.prototype.actionAuthorization.call(ctx, { action: 'start', spaceId: 'space-b', repoKey: 'github.com/acme-org/service-beta', issueKey: 'github.com/acme-org/service-beta#18' })
+  assert.equal(other.resolved.forbidden, false)
+  assert.equal(other.resolved.mode, 'full')
+  assert.equal(other.resolved.modeSourceRule, 'repo:default')
+  assert.equal(other.resolved.allowlist.includes(issue), false)
+  assert.equal(other.resolved.forbiddenSourceRule, null)
+  assert.equal(other.revision, revision)
+})
+
+test('actionAuthorization validates lookup queries and fails closed when no user policy store exists', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-hive-auth-view-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const startAuthorizationStore = openStartAuthorizationStore({ filePath: path.join(root, 'start-authorization.json') })
+  const ctx = { startAuthorizationStore }
+  assert.throws(() => HiveRemoteService.prototype.actionAuthorization.call(ctx, {}), error => error.code === 'START_POLICY_TARGET_INVALID')
+  assert.throws(() => HiveRemoteService.prototype.actionAuthorization.call(ctx, { action: 'unknown', repoKey: 'github.com/acme-org/service-alpha' }), error => error.code === 'START_POLICY_ACTION_INVALID')
+  assert.throws(() => HiveRemoteService.prototype.actionAuthorization.call(ctx, { action: 'start', repoKey: 'bad' }), error => error.code === 'START_POLICY_SCOPE_INVALID')
+  assert.throws(() => HiveRemoteService.prototype.actionAuthorization.call(ctx, { action: 'start', spaceId: '', repoKey: 'github.com/acme-org/service-alpha' }), error => error.code === 'START_POLICY_SCOPE_INVALID')
+  assert.throws(() => HiveRemoteService.prototype.actionAuthorization.call({}, { action: 'start', repoKey: 'github.com/acme-org/service-alpha' }), error => error.code === 'START_POLICY_STORE_UNAVAILABLE')
 })

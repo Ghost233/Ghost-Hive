@@ -3,7 +3,7 @@ import { workspaceDirectory } from './workspace.js'
 import path from 'node:path'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
-import { parseIssueReference, analyzeUserInstruction, analyzeScopeAdjustment, readCurrentTurnUserText, readGitHubIssue, readIssueCloseEvents, IssueIntakeError } from './github-issue.js'
+import { parseIssueReference, analyzeUserInstruction, analyzeScopeAdjustment, readCurrentTurnUserText, readCurrentTurnUserEvidence, readGitHubIssue, readIssueCloseEvents, IssueIntakeError } from './github-issue.js'
 import { allSpaceRepos, repositoryKey } from './multi-repo.js'
 import { evaluateArtifactSet, dependencyBlockersOf } from './artifact-dependency.js'
 import { countEffectiveUnlockables } from './ready-queue.js'
@@ -1209,7 +1209,8 @@ export async function executeTakeover({
   deliveryReuse = null,
 }) {
   const ref = parseIssueReference(reference)
-  const userText = await readCurrentTurnUserText(agent)
+  const turnEvidence = await readCurrentTurnUserEvidence(agent)
+  const userText = turnEvidence.text
   const instruction = analyzeUserInstruction(userText)
   const targetMatches = instruction.references.length === 1 && instruction.references[0].key === ref.key
   if (instruction.kind !== 'takeover' || !targetMatches) {
@@ -1283,7 +1284,7 @@ export async function executeTakeover({
     }
     const result = cancelledScope
       ? { record: existingOwned, created: false, startRecorded: false }
-      : intakeStore.takeOver({ space, ref, issue, sessionId, model, startRequested: instruction.startRequested, claimMainSession, queue: null })
+      : intakeStore.takeOver({ space, ref, issue, sessionId, model, startRequested: instruction.startRequested, startSource: turnEvidence, claimMainSession, queue: null })
     const record = result.record ?? intakeStore.getTakeover(ref)
     return {
       ...result,
@@ -1345,6 +1346,7 @@ export async function executeTakeover({
     const result = intakeStore.takeOver({
       space, ref, issue, sessionId, model, startRequested: instruction.startRequested, claimMainSession,
       standalone,
+      startSource: { userSeq: turnEvidence.userSeq, turnSeq: turnEvidence.turnSeq, turn: turnEvidence.turn },
       queue: {
         ready: readiness.readyToStart,
         blockers: readiness.blockers,
@@ -1375,6 +1377,7 @@ export async function executeTakeover({
   const result = intakeStore.takeOverPlan({
     space, rootRef: ref, rootIssue: issue, plan, included, sessionId, model,
     startRequested: instruction.startRequested, claimMainSession,
+    startSource: { userSeq: turnEvidence.userSeq, turnSeq: turnEvidence.turnSeq, turn: turnEvidence.turn },
   })
   const rootItem = plan.items.find(item => item.role === 'root')
   return {

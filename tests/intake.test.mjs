@@ -6,6 +6,7 @@ import path from 'node:path'
 import { parseIssueReference, analyzeUserInstruction, readGitHubIssue, extractRelatedIssueReferences, IssueIntakeError } from '../plugin/dsh-ghost-hive/lib/github-issue.js'
 import { openIntakeStore } from '../plugin/dsh-ghost-hive/lib/intake-store.js'
 import { executeTakeover, executeProgressQuery, findCallerRepos } from '../plugin/dsh-ghost-hive/lib/intake.js'
+import { verifyStartSource } from '../plugin/dsh-ghost-hive/lib/start/source.js'
 
 function tempDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-hive-intake-test-'))
@@ -227,13 +228,15 @@ test('intakeStore deduplicates repeated designation, separates startIntent, and 
   assert.equal(query.found, true)
   assert.equal(query.record.activity.length, 2)
 
-  const started = store.takeOver({ space, ref, issue: openIssue(), sessionId: 'session-main-1', model, startRequested: true })
+  const started = store.takeOver({ space, ref, issue: openIssue(), sessionId: 'session-main-1', model, startRequested: true, startSource: { userSeq: 2, turnSeq: 1, turn: 1, ignored: 'x' } })
   assert.equal(started.created, false)
   assert.equal(started.record.startIntent.requested, true)
+  assert.deepEqual(started.record.startIntent.source, { userSeq: 2, turnSeq: 1, turn: 1 })
   assert.equal(started.record.takeover.takenOverAt, first.record.takeover.takenOverAt)
 
   const reopened = openIntakeStore(file)
   assert.equal(reopened.getTakeover(ref).startIntent.requested, true)
+  assert.deepEqual(reopened.getTakeover(ref).startIntent.source, { userSeq: 2, turnSeq: 1, turn: 1 })
   assert.equal(reopened.listTakeovers()[0].activity.length, 3)
   fs.rmSync(root, { recursive: true, force: true })
 })
@@ -248,6 +251,7 @@ test('executeTakeover derives startIntent from current user instruction even whe
   // Model omits startRequested=false, but user explicitly said 接管并开工
   const started = await executeTakeover({ listSpaces, workspaceRegistry, intakeStore, readIssue: fakeReadIssue, agent: fakeAgent({ text: '接管 acme-org/service-alpha#18 并开工' }), reference: 'acme-org/service-alpha#18', startRequested: false })
   assert.equal(started.record.startIntent.requested, true)
+  assert.deepEqual(started.record.startIntent.source, { userSeq: 2, turnSeq: 1, turn: 1 }, 'startIntent is bound to the exact native user turn, never rediscovered later')
   assert.equal(started.readyToStart, true)
   assert.equal(started.requiresSecondApproval, false)
 
@@ -260,6 +264,136 @@ test('executeTakeover derives startIntent from current user instruction even whe
   const deferred = await executeTakeover({ listSpaces, workspaceRegistry, intakeStore, readIssue: fakeReadIssue, agent: fakeAgent({ text: '接管 acme-org/service-alpha#19，等测试通过以后才能开工。' }), reference: 'acme-org/service-alpha#19', startRequested: true })
   assert.equal(deferred.created, true)
   assert.equal(deferred.record.startIntent.requested, false)
+  fs.rmSync(root, { recursive: true, force: true })
+})
+
+
+test('fresh explicit takeover rebinds legacy unbound start intent to the current native turn, idempotently for that same turn', async () => {
+  const root = tempDir()
+  const intakeStore = openIntakeStore(path.join(root, 'intakes.json'))
+  const space = boundSpace()
+  const listSpaces = () => [space]
+  const workspaceRegistry = registryOf([space])
+  const ref = parseIssueReference('acme-org/service-alpha#18')
+  const issue = openIssue()
+  const legacy = intakeStore.takeOver({ space, ref, issue, sessionId: 'session-main-1', startRequested: true })
+  assert.equal(legacy.record.startIntent.requested, true)
+  assert.equal(legacy.record.startIntent.source, undefined)
+  const events = [
+    { type: 'turn/start', seq: 1, data: { turn: 1 } },
+    { type: 'user/message', seq: 2, data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '接管 acme-org/service-alpha#18 并开工' }] } },
+    { type: 'turn/end', seq: 3, data: { turn: 1, reason: { kind: 'completed' } } },
+    { type: 'turn/start', seq: 4, data: { turn: 2 } },
+    { type: 'user/message', seq: 5, data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '接管 acme-org/service-alpha#18 并开工' }] } },
+    { type: 'turn/end', seq: 6, data: { turn: 2, reason: { kind: 'completed' } } },
+  ]
+  const agent = fakeAgent({ events })
+  const before = intakeStore.getTakeover(ref)
+  assert.equal((await verifyStartSource(before, { readEvents: async () => events })).reason, 'source-unbound')
+  const rebound = await executeTakeover({ listSpaces, workspaceRegistry, intakeStore, readIssue: fakeReadIssue, agent, reference: 'acme-org/service-alpha#18' })
+  assert.equal(rebound.startRecorded, true)
+  assert.deepEqual(rebound.record.startIntent.source, { userSeq: 5, turnSeq: 4, turn: 2 }, 'uses the current turn, not an older matching turn in history')
+  assert.equal(rebound.record.startIntent.requested, true)
+  const verified = await verifyStartSource(rebound.record, { readEvents: async () => events })
+  assert.equal(verified.ok, true)
+  assert.equal(verified.fingerprint.length > 0, true)
+  const afterRebind = intakeStore.getTakeover(ref)
+  const repeat = await executeTakeover({ listSpaces, workspaceRegistry, intakeStore, readIssue: fakeReadIssue, agent, reference: 'acme-org/service-alpha#18' })
+  assert.equal(repeat.startRecorded, false)
+  const afterRepeat = intakeStore.getTakeover(ref)
+  assert.deepEqual(afterRepeat.startIntent, afterRebind.startIntent, 'same current turn is idempotent, requestedAt unchanged')
+  assert.equal(afterRepeat.activity.length, afterRebind.activity.length, 'no duplicate start-requested activity for same turn')
+  fs.rmSync(root, { recursive: true, force: true })
+})
+
+test('revoked or deferred old bound source can be rebound only by a fresh explicit current-turn takeover', async () => {
+  for (const [number, later, expected] of [[19, '停止 acme-org/service-alpha#19 开工，不要执行。', 'source-revoked'], [20, '稍后再开工 acme-org/service-alpha#20。', 'source-superseded']]) {
+    const root = tempDir()
+    const intakeStore = openIntakeStore(path.join(root, 'intakes.json'))
+    const space = boundSpace()
+    const listSpaces = () => [space]
+    const workspaceRegistry = registryOf([space])
+    const ref = parseIssueReference('acme-org/service-alpha#' + number)
+    const issue = openIssue({ number, url: 'https://github.com/acme-org/service-alpha/issues/' + number })
+    const oldStart = '接管 acme-org/service-alpha#' + number + ' 并开工'
+    intakeStore.takeOver({ space, ref, issue, sessionId: 'session-main-1', startRequested: true, startSource: { userSeq: 2, turnSeq: 1, turn: 1 } })
+    const events = [
+      { type: 'turn/start', seq: 1, data: { turn: 1 } },
+      { type: 'user/message', seq: 2, data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: oldStart }] } },
+      { type: 'turn/end', seq: 3, data: { turn: 1, reason: { kind: 'completed' } } },
+      { type: 'turn/start', seq: 4, data: { turn: 2 } },
+      { type: 'user/message', seq: 5, data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: later }] } },
+      { type: 'turn/end', seq: 6, data: { turn: 2, reason: { kind: 'completed' } } },
+      { type: 'turn/start', seq: 7, data: { turn: 3 } },
+      { type: 'user/message', seq: 8, data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: oldStart }] } },
+      { type: 'turn/end', seq: 9, data: { turn: 3, reason: { kind: 'completed' } } },
+    ]
+    const stale = intakeStore.getTakeover(ref)
+    assert.equal((await verifyStartSource(stale, { readEvents: async () => events })).reason, expected)
+    const rebound = await executeTakeover({ listSpaces, workspaceRegistry, intakeStore, readIssue: async () => issue, agent: fakeAgent({ events }), reference: 'acme-org/service-alpha#' + number })
+    assert.equal(rebound.startRecorded, true)
+    assert.deepEqual(rebound.record.startIntent.source, { userSeq: 8, turnSeq: 7, turn: 3 })
+    const verified = await verifyStartSource(rebound.record, { readEvents: async () => events })
+    assert.equal(verified.ok, true, expected + ' old source is replaced by the fresh explicit current turn')
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('fresh takeover rebinds executable children without authorizing their summary root', async () => {
+  const root = tempDir()
+  const intakeStore = openIntakeStore(path.join(root, 'intakes.json'))
+  const space = boundSpace()
+  const listSpaces = () => [space]
+  const workspaceRegistry = registryOf([space])
+  const parentRef = parseIssueReference('acme-org/service-alpha#100')
+  const childRef = parseIssueReference('acme-org/service-alpha#101')
+  const issues = new Map([
+    [parentRef.key, issueFor(parentRef, { title: '主单', subIssues: [{ ...childRef, title: '子单', state: 'OPEN' }] })],
+    [childRef.key, issueFor(childRef, { title: '子单' })],
+  ])
+  const readIssue = async ({ ref }) => issues.get(ref.key)
+  const parentIssue = issueFor(parentRef, { title: '主单', subIssues: [{ ...childRef, title: '子单', state: 'OPEN' }] })
+  const childIssue = issueFor(childRef, { title: '子单' })
+  intakeStore.takeOver({ space, ref: parentRef, issue: parentIssue, sessionId: 'session-main-1', startRequested: true })
+  intakeStore.takeOver({ space, ref: childRef, issue: childIssue, sessionId: 'session-main-1', startRequested: true })
+  const events = [
+    { type: 'turn/start', seq: 1, data: { turn: 1 } },
+    { type: 'user/message', seq: 2, data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '接管 acme-org/service-alpha#100 并开工' }] } },
+    { type: 'turn/end', seq: 3, data: { turn: 1, reason: { kind: 'completed' } } },
+    { type: 'turn/start', seq: 4, data: { turn: 2 } },
+    { type: 'user/message', seq: 5, data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '接管 acme-org/service-alpha#100 并开工' }] } },
+    { type: 'turn/end', seq: 6, data: { turn: 2, reason: { kind: 'completed' } } },
+  ]
+  assert.equal((await verifyStartSource(intakeStore.getTakeover(parentRef), { readEvents: async () => events })).reason, 'source-unbound')
+  assert.equal((await verifyStartSource(intakeStore.getTakeover(childRef), { readEvents: async () => events })).reason, 'source-unbound')
+  const agent = fakeAgent({ events })
+  const result = await executeTakeover({ listSpaces, workspaceRegistry, intakeStore, readIssue, agent, reference: 'acme-org/service-alpha#100' })
+  assert.equal(result.startRecorded, true)
+  assert.equal(result.records.length, 2)
+  assert.equal((await verifyStartSource(intakeStore.getTakeover(parentRef), { readEvents: async () => events })).reason, 'source-unbound')
+  for (const number of [101]) {
+    const record = intakeStore.listTakeovers().find(item => item.number === number)
+    assert.deepEqual(record.startIntent.source, { userSeq: 5, turnSeq: 4, turn: 2 }, 'legacy unbound parent/child #' + number)
+    assert.equal((await verifyStartSource(record, { readEvents: async () => events })).ok, true, 'parent/child #' + number)
+  }
+  // A second genuinely fresh explicit takeover replaces the still-valid old binding on both parent and planned child.
+  events.push(
+    { type: 'turn/start', seq: 7, data: { turn: 3 } },
+    { type: 'user/message', seq: 8, data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '接管 acme-org/service-alpha#100 并开工' }] } },
+    { type: 'turn/end', seq: 9, data: { turn: 3, reason: { kind: 'completed' } } },
+  )
+  const rebound = await executeTakeover({ listSpaces, workspaceRegistry, intakeStore, readIssue, agent, reference: 'acme-org/service-alpha#100' })
+  assert.equal(rebound.startRecorded, true)
+  assert.equal((await verifyStartSource(intakeStore.getTakeover(parentRef), { readEvents: async () => events })).reason, 'source-unbound')
+  for (const number of [101]) {
+    const record = intakeStore.listTakeovers().find(item => item.number === number)
+    assert.deepEqual(record.startIntent.source, { userSeq: 8, turnSeq: 7, turn: 3 }, 'fresh parent/child #' + number)
+    assert.equal((await verifyStartSource(record, { readEvents: async () => events })).ok, true, 'rebound parent/child #' + number)
+  }
+  const before = intakeStore.listTakeovers().map(record => ({ number: record.number, startIntent: record.startIntent, activity: record.activity.length }))
+  const repeat = await executeTakeover({ listSpaces, workspaceRegistry, intakeStore, readIssue, agent, reference: 'acme-org/service-alpha#100' })
+  assert.equal(repeat.startRecorded, false)
+  assert.deepEqual(intakeStore.listTakeovers().map(record => ({ number: record.number, startIntent: record.startIntent, activity: record.activity.length })), before)
   fs.rmSync(root, { recursive: true, force: true })
 })
 

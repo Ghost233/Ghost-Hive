@@ -76,6 +76,10 @@ import { resolveMainTarget as resolveFinalCandidateTarget } from './lib/main-tar
 import { pauseSpace, archiveSpace, resumeSpace, unbindSpace, spaceLifecycleOf } from './lib/lifecycle.js'
 import { registerClearDataCommand } from './lib/clear-data.js'
 import { createDeliveryReuseService } from './lib/reuse/delivery-reuse.js'
+import { openStartAuthorizationStore } from './lib/permission/start-policy-store.js'
+import { createStartAuthorization } from './lib/start/authorization.js'
+import { createStartModelAuthorizer } from './lib/start/model.js'
+import { registerStartAuthorizationCommand } from './lib/start/command.js'
 import { openLifecycleGate, describeInFlight, reconcileDisableWindow, settingsDigest, diffSettings, bindResumeAuthorization, manualResumeWithAuthorization, authorizeGlobalOperator } from './lib/lifecycle-gate.js'
 import { routeStandaloneReviewResult, assertStandaloneOwner, assertStandaloneReviewCaller, buildStandaloneOwnerHandoffInstruction } from './lib/standalone/index.js'
 
@@ -713,6 +717,21 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   }
   const iterationStore = openIterationStore(path.join(stateDir, 'iterations.json'))
   const offlineStore = openOfflineStore(path.join(stateDir, 'offline.json'))
+  // #104 start authorization: user-owned policy, native-source verification and
+  // optional independent authorization model. No model-visible mutation tool.
+  const startAuthorizationStore = openStartAuthorizationStore({ filePath: path.join(stateDir, 'start-authorization.json') })
+  const startAuthorization = createStartAuthorization({
+    store: startAuthorizationStore,
+    readEvents: sessionId => readSessionEvents(svc('sessionController'), sessionId, AbortSignal.timeout(5000)),
+    authorizeModel: createStartModelAuthorizer({
+      llm: () => svc('llm'),
+      getSelection: () => {
+        const selection = config?.startAuthorizationModel
+        return selection && typeof selection === 'object' ? selection : null
+      },
+      timeoutMs: config?.startAuthorizationTimeoutMs,
+    }),
+  })
   const capacity = { capacityBackfill: null, capacityService: null }
   let diagnosticsService = null
   let remoteService = null
@@ -1072,7 +1091,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       offlineStore,
       modelForRole,
       nativeServices: () => ({ sessionController: svc('sessionController'), agents: svc('agents'), subagents: svc('subagents'), jobs: svc('jobs') }),
-    }, { ...config, consult, lifecycleGate: lifecycle, capacitySettingsPath: config?.capacitySettingsPath ?? path.join(stateDir, 'capacity.json') }))
+    }, { ...config, consult, lifecycleGate: lifecycle, capacitySettingsPath: config?.capacitySettingsPath ?? path.join(stateDir, 'capacity.json'), startAuthorization }))
     if (diagnosticsService) diagnosticsService.capacityService = capacity.capacityService
     if (remoteService) remoteService.capacityService = capacity.capacityService
     const service = capacity.capacityService
@@ -1120,13 +1139,17 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   })
   diagnosticsService.capacityService = capacity.capacityService
   registerClearDataCommand(ctx, { store, intakeStore, executionStore, worktreeStore, reminders, consult, repoDescriptions, lifecycle, discovery, deliveryReuse, stateDir })
+  registerStartAuthorizationCommand(ctx, {
+    store: startAuthorizationStore, authorization: startAuthorization, intakeStore,
+    onChanged: () => { capacity.capacityService?.notifyStartAuthorizationChanged?.() },
+  })
 
   remoteService = registerHiveRemote(ctx, {
     store, workspaceRegistry: ctx.workspaceRegistry ?? svc('workspaceRegistry'), intakeStore, executionStore,
     capacityService: capacity.capacityService, onboardingStore, modelSettings, reminders, inboxReads, decisions,
     supervisionConfig: { enabled: supervisionConfigResolved.enabled, provider: supervisionConfigResolved.provider, model: supervisionConfigResolved.model, timeoutMs: supervisionConfigResolved.timeoutMs },
     supervisionEntries: () => supervision.entries(), supervision,
-    candidateStore, mainSettleStore, executionPrStore, reviewStore, mergeStore, repoDescriptions, discovery,
+    candidateStore, mainSettleStore, executionPrStore, reviewStore, mergeStore, repoDescriptions, discovery, startAuthorizationStore,
   })
   // hiveRemote lets trusted Host fixtures exercise the same Remote facade the Web
   // panel uses, without going through the HTTP gateway.
