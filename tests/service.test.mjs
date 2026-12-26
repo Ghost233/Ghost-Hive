@@ -51,7 +51,7 @@ function harness() {
 
 test('HiveRemoteService exposes valid plain-JS Remote markers for Gateway source-mode discovery', () => {
   const markers = remoteMethods(Object.create(HiveRemoteService.prototype))
-  assert.deepEqual(markers.map(m => m.method), ['snapshot', 'inspectWorkspace', 'branches', 'createSpace', 'updateSpace', 'managerChat', 'deleteSpace', 'enableHomeRepo', 'bindWorkspace', 'updateRepository', 'board', 'capacity', 'setCapacityDefault', 'setCapacityOverride', 'setCapacityPaused', 'stopIssue', 'continueIssue', 'taskDetail', 'adjustTaskPriority', 'inbox', 'handoff', 'inboxDecide', 'inboxMarkRead', 'onboarding', 'completeOnboarding', 'skipOnboarding', 'capabilities', 'markInboxRead'])
+  assert.deepEqual(markers.map(m => m.method), ['snapshot', 'inspectWorkspace', 'branches', 'createSpace', 'updateSpace', 'managerChat', 'deleteSpace', 'enableHomeRepo', 'bindWorkspace', 'setRepoDescriptionInitOnBind', 'updateRepository', 'board', 'capacity', 'setCapacityDefault', 'setCapacityOverride', 'setCapacityPaused', 'stopIssue', 'continueIssue', 'taskDetail', 'adjustTaskPriority', 'inbox', 'handoff', 'inboxDecide', 'inboxMarkRead', 'onboarding', 'completeOnboarding', 'skipOnboarding', 'capabilities', 'markInboxRead'])
   for (const marker of markers) assert.equal(marker.invocation.kind, 'direct')
 })
 
@@ -357,4 +357,48 @@ test('inboxDecide records only the addressed item, and read never approves or ex
     assert.equal(after.decisionSummary.pending >= 1, true)
     assert.throws(() => HiveRemoteService.prototype.inboxDecide.call(ctx, 'missing-event', { kind: 'agree' }), /没有该事项/)
   } finally { fs.rmSync(root, { recursive: true, force: true }) }
+})
+
+test('Remote 绑定初始化开关默认关闭、持久化、校验布尔值，真实绑定只调用一次且重复绑定不重复初始化', async t => {
+  const { root, store, ctx, call } = harness()
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const { space } = await call('createSpace', 'Switch Space', false)
+  assert.equal(space.repoDescriptionInitOnBind, false)
+  await assert.rejects(call('setRepoDescriptionInitOnBind', space.id, 'yes'), /布尔/)
+  assert.equal(openHiveStore(path.join(root, 'spaces.json')).getSpace(space.id).repoDescriptionInitOnBind, false)
+  const enabled = await call('setRepoDescriptionInitOnBind', space.id, true)
+  assert.equal(enabled.space.repoDescriptionInitOnBind, true)
+  assert.equal(openHiveStore(path.join(root, 'spaces.json')).getSpace(space.id).repoDescriptionInitOnBind, true, '重开 store 仍保持显式开启')
+  const invocations = []
+  ctx.repoDescriptions = {
+    async initializeRepositoryDescriptionOnBind(args) {
+      invocations.push(structuredClone(args))
+      return { ...args, status: 'pending', updated: false, delivered: true, created: true, trigger: 'binding' }
+    },
+  }
+  const bound = await call('bindWorkspace', space.id, 'ws-1', 'origin/dev')
+  assert.equal(bound.space.repo.workspaceId, 'ws-1')
+  assert.equal(bound.initialization.updated, false, 'pending 投递保留未更新语义')
+  assert.deepEqual(invocations, [{ spaceId: space.id, workspaceId: 'ws-1', repository: 'ws-1' }], '仅绑定成功后按持久开关发起一次目标仓初始化')
+  await assert.rejects(call('bindWorkspace', space.id, 'ws-1', 'origin/dev'), /单仓空间不允许重复绑定/)
+  assert.equal(invocations.length, 1, '重复绑定失败时不再次唤醒')
+  const disabled = await call('setRepoDescriptionInitOnBind', space.id, false)
+  assert.equal(disabled.space.repoDescriptionInitOnBind, false)
+  assert.equal(openHiveStore(path.join(root, 'spaces.json')).getSpace(space.id).repoDescriptionInitOnBind, false)
+})
+
+test('Remote 绑定初始化集成意外失败时绑定仍已持久化，响应明确未更新并保留原因', async t => {
+  const { root, store, ctx, call } = harness()
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const { space } = await call('createSpace', 'Fail Space', false)
+  await call('setRepoDescriptionInitOnBind', space.id, true)
+  ctx.repoDescriptions = { async initializeRepositoryDescriptionOnBind() { throw new Error('初始化接线暂时不可用') } }
+  const bound = await call('bindWorkspace', space.id, 'ws-1', 'origin/dev', '仍成功')
+  assert.equal(bound.space.repo.displayName, '仍成功')
+  assert.equal(bound.repository.workspaceId, 'ws-1')
+  assert.equal(bound.initialization.status, 'failed')
+  assert.equal(bound.initialization.updated, false)
+  assert.match(bound.initialization.reason, /接线暂时不可用/)
+  assert.equal(openHiveStore(path.join(root, 'spaces.json')).getSpace(space.id).repo.displayName, '仍成功')
+  assert.equal(store.getSpace(space.id).repoDescriptionInitOnBind, true)
 })

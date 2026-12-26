@@ -52,9 +52,11 @@ import { openOfflineStore } from './lib/offline-store.js'
 import { registerHostEntry } from './lib/host-registry.js'
 import { registerHiveRemote } from './lib/service.js'
 import { createConsultService, assertOwnerConfigSource } from './lib/consult.js'
+import { createRepoDescriptionService, RepoDescriptionError, resolveBindInitSettingIntent } from './lib/repo/index.js'
+import { matchRepoCheckInstruction, readDirectUserText } from './lib/repo/check-policy.js'
 import { createReminderService } from './lib/reminders.js'
 import { createSupervisionService, resolveSupervisionConfig } from './lib/supervision-service.js'
-import { generateSpaceReport } from './lib/report.js'
+import { generateSpaceReport, authorizeReportCaller } from './lib/report.js'
 import { createPeriodicReportService, normalizeIntervalMinutes, matchPeriodicInstruction, filterStatusForCaller } from './lib/periodic-report.js'
 import { parseIssueReference, readCurrentTurnUserText, readGitHubIssue, analyzeRecoveryInstruction } from './lib/github-issue.js'
 import { openInboxReadStore } from './lib/inbox-reads.js'
@@ -550,6 +552,76 @@ function renderResearchDelivery(value) {
   ].join('\n')
 }
 
+function renderProjectMap(_args, value) {
+  const map = value.map
+  const lines = [`项目地图 · ${map.spaceName}（${map.spaceId}）`]
+  if (map.coordination?.skipped) {
+    lines.push(`协调仓（跳过）：${map.coordination.repoName}${map.coordination.repository && map.coordination.repository !== map.coordination.repoName ? `（${map.coordination.repository}）` : ''} · 不生成仓库说明`)
+  }
+  if (map.repository) {
+    const repo = map.repository
+    lines.push(`${repo.repoName}${repo.repository && repo.repository !== repo.repoName ? `（${repo.repository}）` : ''} · 负责人 ${repo.owner.displayName}`)
+    lines.push(`简介：${repo.description.summary}`)
+    lines.push(`职责：${repo.description.responsibilities}`)
+    lines.push(`边界：${repo.description.boundaries}`)
+    lines.push(`公共契约：${repo.description.contracts}`)
+    lines.push(`关键业务：${repo.description.keyBusiness}`)
+    if (repo.description.resources?.length) lines.push(`资料入口：${repo.description.resources.join('；')}`)
+    if (repo.failure) lines.push(`最近刷新失败：${repo.failure.reason}（仍保留以上有效说明）`)
+    if (repo.pending) lines.push(`刷新状态：正在请求负责人${repo.pending.refresh ? '刷新' : '生成'}；当前仍可读取以上有效说明。`)
+    lines.push(`入口：${repo.entryPoints.workspacePath} · 分支 ${repo.entryPoints.devBranch ?? '未记录'}`)
+    return [{ type: 'text', text: lines.join('\n') }]
+  }
+  if (map.repositories.length === 0) lines.push('暂无业务仓库说明。')
+  for (const repo of map.repositories) {
+    let summary = repo.summary ?? (repo.status === 'pending' ? '生成中…' : repo.status === 'failed' ? `生成失败：${repo.failure?.reason ?? '未知原因'}` : '尚未生成（按需生成）')
+    if (repo.summary && repo.pending) summary += '（刷新中，仍保留有效说明）'
+    if (repo.summary && repo.failure) summary += `（最近刷新失败：${repo.failure.reason}；仍保留有效说明）`
+    lines.push(`· ${repo.repoName}${repo.repoName !== repo.repository && repo.repository ? `（${repo.repository}）` : ''} · 负责人 ${repo.owner.displayName} · ${summary}`)
+  }
+  lines.push('需要展开时传 repository 读取职责、边界、公共契约、关键业务和资料入口。')
+  return [{ type: 'text', text: lines.join('\n') }]
+}
+
+function renderRepoDescriptionRequest(_args, value) {
+  const label = value.status === 'ready'
+    ? '已有有效说明，直接复用（未唤醒负责人）'
+    : value.refresh
+      ? value.duplicate ? '该仓库说明正在按需刷新中（未重复唤醒负责人）' : '已按需请求显式刷新仓库说明'
+      : value.duplicate ? '该仓库说明已在按需生成中（未重复唤醒负责人）' : '已按需请求生成仓库说明'
+  const preservation = value.refresh
+    ? (Number(value.baseRevision) > 0
+      ? `保留：刷新期间继续读取现有有效版本（基准版本 v${value.baseRevision}），新结果到达前不会被覆盖；刷新失败会保留原文并标明原因。`
+      : '本次刷新时尚无有效版本；负责人只读生成的新说明将成为首个有效版本。')
+    : null
+  return [{ type: 'text', text: [
+    `${label}：${value.repoName}`,
+    value.requestId ? `请求：${value.requestId} · 负责人：${value.ownerId}` : `负责人：${value.ownerId ?? '未记录'}`,
+    value.requestId ? `投递：${value.delivered ? '已送达' : '未送达'} · 负责人会话：${value.ownerSessionId}（${value.createdSession ? '本次首次创建' : '复用已有只读会话'}）` : '说明由负责人只读生成并写入本地权威存储；完成后用 hive_read_project_map 查看简介并按需展开。',
+    ...(preservation ? [preservation] : []),
+  ].join('\n') }]
+}
+
+function renderRepoDescriptionBatch(_args, value) {
+  const lines = [`批量初始化仓库说明 · ${value.spaceName}（${value.spaceId}）`]
+  for (const repo of value.skipped ?? []) lines.push(`· ${repo.repoName} · 协调仓已跳过（不生成仓库说明）`)
+  if (value.items.length === 0) lines.push('本次未选择需要初始化的业务仓库。')
+  for (const item of value.items) {
+    const status = item.status === 'ready'
+      ? '已有有效说明，直接复用（未唤醒负责人）'
+      : item.status === 'failed'
+        ? `初始化失败（${item.error?.code ?? 'UNKNOWN'}：${item.error?.message ?? '未知原因'}）`
+        : item.duplicate
+          ? '正在按需生成中（未重复唤醒负责人）'
+          : item.delivered ? '已请求生成并送达负责人' : '已请求生成但尚未确认送达'
+    const session = item.ownerSessionId ? ` · 负责人会话 ${item.ownerSessionId}` : ''
+    lines.push(`· ${item.repoName}${item.repository && item.repository !== item.repoName ? `（${item.repository}）` : ''} · 负责人 ${item.owner?.displayName ?? item.ownerId ?? '未记录'} · ${status}${session}`)
+  }
+  for (const repo of value.outsideScope ?? []) lines.push(`· ${repo.repoName} · 不在当前用户选择范围，已忽略（未唤醒负责人）`)
+  lines.push('逐仓读取简介与详情：使用 hive_read_project_map；单仓刷新另行按需调用。')
+  return [{ type: 'text', text: lines.join('\n') }]
+}
+
 export function apply(ctx, config) {
 const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() !== '' ? config.stateDir.trim() : dshPath('data', 'dsh-ghost-hive')
   const svc = name => (typeof ctx.get === 'function' ? ctx.get(name) : ctx[name])
@@ -608,6 +680,73 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     const space = store.getSpace(spaceId)
     return lifecycle.canAct() && Boolean(space && spaceLifecycleOf(space) === 'active')
   }
+  const currentManagerSessionId = space => {
+    if (!space) return null
+    if (typeof space.managerSessionId === 'string' && space.managerSessionId.trim() !== '') return space.managerSessionId.trim()
+    const historical = intakeStore.listTakeovers()
+      .filter(record => record.spaceId === space.id && typeof record.mainSessionId === 'string' && record.mainSessionId.trim() !== '')
+      .sort((left, right) => {
+        const leftAt = String(left.takeover?.takenOverAt ?? left.updatedAt ?? '')
+        const rightAt = String(right.takeover?.takenOverAt ?? right.updatedAt ?? '')
+        return rightAt.localeCompare(leftAt)
+      })
+    return historical[0]?.mainSessionId.trim() ?? null
+  }
+  const managerInPrimaryWorkspace = (space, managerId) => {
+    if (!space || !managerId) return false
+    const primary = space.homeRepoMode ? space.homeRepo : space.repo
+    const workspace = primary ? svc('workspaceRegistry')?.get?.(primary.workspaceId) : null
+    return Array.isArray(workspace?.sessionIds) && workspace.sessionIds.includes(managerId)
+  }
+  const authorizeProjectMapRead = ({ space, agent }) => {
+    const managerId = currentManagerSessionId(space)
+    // A stored or historical manager id only grants access while that exact
+    // current manager still belongs to the space's primary workspace.
+    const intakes = managerInPrimaryWorkspace(space, managerId)
+      ? [{ spaceId: space.id, mainSessionId: managerId }]
+      : []
+    return authorizeReportCaller({
+      spaceId: space.id,
+      agent,
+      spaces: [space],
+      workspaceRegistry: svc('workspaceRegistry'),
+      intakes,
+      executions: executionStore.list(),
+    })
+  }
+  // Schedule configuration is stricter than project-map reading: a read-authorized
+  // workspace member is not a settings writer. Only the space's current manager
+  // in its primary workspace, on a direct current-turn real user message, may
+  // set overrides. There is intentionally no model-callable global write path.
+  const authorizeRepoCheckWrite = (space, agent) => {
+    const sessionId = typeof agent?.id === 'string' ? agent.id : ''
+    const session = agent?.session
+    if (!sessionId || !session?.id || !session?.header) {
+      throw new RepoDescriptionError('DIRECT_USER_REQUIRED', '需要在原生主会话中由当前真实用户消息直接设置仓库说明定时检查。')
+    }
+    const header = session.header
+    if (header.parentSession || header.origin === 'subagent' || (header.delegationDepth ?? 0) > 0) {
+      throw new RepoDescriptionError('SUBAGENT_FORBIDDEN', '子代理不能修改仓库说明定时检查配置。')
+    }
+    if (header.origin !== undefined && header.origin !== 'user') {
+      throw new RepoDescriptionError('EXTERNAL_SOURCE_FORBIDDEN', '外部来源、定时触发或自动化调用不能修改仓库说明定时检查配置。')
+    }
+    const managerId = currentManagerSessionId(space)
+    if (!managerId || sessionId !== managerId || session.id !== managerId || !managerInPrimaryWorkspace(space, managerId)) {
+      throw new RepoDescriptionError('WRITE_ACCESS_DENIED', '只有该空间当前主管主会话可以设置仓库说明定时检查；读取权限不授予配置写权限。')
+    }
+  }
+  const repoDescriptions = createRepoDescriptionService({
+    ctx, store, stateDir, consult, authorizeRead: authorizeProjectMapRead,
+    assertCoordinator: (spaceId, sessionId) => {
+      const space = store.getSpace(spaceId)
+      const managerId = currentManagerSessionId(space)
+      return managerId !== null && managerId === sessionId && managerInPrimaryWorkspace(space, managerId)
+    },
+    canAct: canActInSpace,
+    ...(typeof config?.repoCheckNow === 'function' ? { now: config.repoCheckNow } : {}),
+    ...(typeof config?.repoCheckReadVersion === 'function' ? { readVersion: config.repoCheckReadVersion } : {}),
+  })
   observeReviewTestRuns({ ctx, executionStore, canRecord: canActInSpace })
   const cleanupAfterSettlement = async (space, intake, settlement) => {
     if (!cleanupStore || !settlement.settled || !canActInSpace(space.id)) return settlement
@@ -763,6 +902,19 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   const PERIODIC_TICK_MS = 30_000
   const periodicTimer = setInterval(() => { periodicReports.tick().catch(() => {}) }, PERIODIC_TICK_MS)
   periodicTimer.unref?.()
+  // #174 scheduled repository-description version checks. This is the plugin's
+  // own unref'd poller, not an OS/cron task. Each tick only reads local config
+  // and deterministic Git HEAD for already-initialized business repositories;
+  // no model is called unless a version actually changed. Disabling the plugin
+  // or stopping the Host clears the timer; persisted config and baselines remain.
+  const configuredPollMs = Number(config?.repoCheckPollMs)
+  const REPO_CHECK_POLL_MS = Number.isFinite(configuredPollMs) && configuredPollMs > 0 ? configuredPollMs : 60_000
+  const repoCheckTimer = setInterval(() => {
+    repoDescriptions.tickRepoChecks().catch(error => {
+      try { svc('logger')?.warn?.('dsh-ghost-hive repo description check tick: ' + (error?.stack ?? error)) } catch { /* logger optional */ }
+    })
+  }, REPO_CHECK_POLL_MS)
+  repoCheckTimer.unref?.()
   // T46b: 30-day history expiry. The first sweep runs synchronously before any
   // Remote/tool can serve a read, so a Host that was down (or a plugin that was
   // disabled/uninstalled) cleans persisted history first and only then displays.
@@ -798,7 +950,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   const startupScan = setTimeout(() => { reminders.scan() }, 1500)
   startupScan.unref?.()
   // 注销插件时取消合并后的回调与定时器（提醒的重试定时器由 dispose 统一清理）。
-  ctx.effect?.(() => () => { clearTimeout(startupScan); clearInterval(periodicTimer); clearInterval(retentionTimer); reminders.dispose(); supervision.dispose() }, 'ghost-hive: reminder, periodic report, retention and supervision timers')
+  ctx.effect?.(() => () => { clearTimeout(startupScan); clearInterval(periodicTimer); clearInterval(retentionTimer); clearInterval(repoCheckTimer); repoDescriptions.dispose(); reminders.dispose(); supervision.dispose() }, 'ghost-hive: reminder, periodic report, repo check, retention and supervision timers')
 
   const connectCapacity = scope => {
     Object.assign(capacity, createCapacityService(scope, {
@@ -846,7 +998,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     nativeServices: () => ({ sessionController: svc('sessionController'), agents: svc('agents'), subagents: svc('subagents'), jobs: svc('jobs') }),
   })
   diagnosticsService.capacityService = capacity.capacityService
-  registerClearDataCommand(ctx, { store, intakeStore, executionStore, worktreeStore, reminders, consult, lifecycle, stateDir })
+  registerClearDataCommand(ctx, { store, intakeStore, executionStore, worktreeStore, reminders, consult, repoDescriptions, lifecycle, stateDir })
 
   // Read-only memory sources for Settings diagnostics: cached lastStatus/overview,
   // persisted consult ledger records and local .openviking config only. Never calls
@@ -862,6 +1014,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     supervisionConfig: { enabled: supervisionConfigResolved.enabled, provider: supervisionConfigResolved.provider, model: supervisionConfigResolved.model, timeoutMs: supervisionConfigResolved.timeoutMs },
     supervisionEntries: () => supervision.entries(), supervision,
     candidateStore, mainSettleStore, executionPrStore, reviewStore, mergeStore, memoryDiagnosticsSource,
+    repoDescriptions,
   })
   // hiveRemote lets trusted Host fixtures exercise the same Remote facade the Web
   // panel uses, without going through the HTTP gateway.
@@ -870,7 +1023,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     mergeStore, settleStore, iterationStore, exchange, reviewStore, executionPrStore, candidateStore, mainSettleStore, finalMergeStore, reworkStore,
     get capacityBackfill() { return capacity.capacityBackfill },
     get capacityService() { return capacity.capacityService },
-    supervision, periodicReports, inboxReads, decisions, consult, lifecycle, stateDir, retention: { sweep },
+    supervision, periodicReports, inboxReads, decisions, consult, repoDescriptions, lifecycle, stateDir, retention: { sweep },
     hiveRemote: remoteService,
   })
 
@@ -928,8 +1081,18 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       devBranch: { type: 'string', required: true, description: 'Existing development branch name (local branch or remote-tracking branch such as origin/dev)' },
     },
     output: {
-      schema: { type: 'object', additionalProperties: false, properties: { space: { ...spaceSchema, required: true } } },
-      render: (_args, value) => [{ type: 'text', text: `绑定成功。\n${renderSpace(value.space)}` }],
+      schema: { type: 'object', additionalProperties: true, properties: { space: { ...spaceSchema, required: true }, repository: { type: 'object', additionalProperties: true }, initialization: { type: 'object', additionalProperties: true } } },
+      render: (_args, value) => {
+        const init = value.initialization
+        let note = ''
+        if (init?.trigger === 'binding') {
+          if (init.status === 'pending' && init.delivered) note = '\n已按空间开关投递目标仓说明请求，等待负责人回复，尚未更新说明。'
+          else if (init.status === 'ready') note = '\n已有有效说明，本次未重复生成。'
+          else if (init.status === 'failed') note = `\n仓库说明未更新：${init.reason ?? init.failure?.reason ?? '生成未完成'}`
+          else note = '\n仓库说明生成中，尚未更新说明。'
+        }
+        return [{ type: 'text', text: `绑定成功。\n${renderSpace(value.space)}${note}` }]
+      },
     },
     async execute(args, exec) {
       const workspace = resolveWorkspace(svc('workspaceRegistry'), args)
@@ -938,7 +1101,19 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       store.assertBindable({ spaceId, workspace })
       const repoFacts = await inspectWorkspaceRepo(workspace, args.devBranch, exec?.signal)
       verifyBindingSnapshot(svc('workspaceRegistry'), workspace)
-      return { space: store.bindWorkspace({ spaceId, workspace, repoFacts }) }
+      const space = store.bindWorkspace({ spaceId, workspace, repoFacts })
+      const repository = allSpaceRepos(space).find(repo => repo.workspaceId === workspace.id) ?? null
+      // Initialization is best effort after the durable bind commit. A missing
+      // optional service or a failed owner turn never rolls back the binding.
+      let initialization = null
+      if (repository && typeof repoDescriptions.initializeRepositoryDescriptionOnBind === 'function') {
+        try {
+          initialization = await repoDescriptions.initializeRepositoryDescriptionOnBind({ spaceId, workspaceId: workspace.id, repository: workspace.id })
+        } catch (error) {
+          initialization = { spaceId, workspaceId: workspace.id, status: 'failed', updated: false, delivered: false, skipped: false, trigger: 'binding', reason: String(error?.message ?? error) }
+        }
+      }
+      return { space, repository, initialization }
     },
   }))
   svc('tools').register(defineTool({
@@ -1018,10 +1193,224 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     },
   }))
   svc('tools').register(defineTool({
-    name: 'hive_update_owner',
-    description: 'Update the permanent repository owner profile in place: display name, short text avatar, responsibility and supplementary prompt. Preserves the owner ID, the existing native owner Session, its read-only permission preset and tool behavior; changes take effect in subsequent consultations. Never creates a Session and never calls image generation.',
+    name: 'hive_read_project_map',
+    description: 'Read the space project map without waking any owner. Overview shows each business repository real name, owner and 30-50 character summary; pass repository to expand one repository on demand into responsibilities, boundaries, public contracts, key business (together <=500 characters), data resources and entry points. The Home Repo coordination repository is skipped. Stored descriptions remain readable when external memory is disabled. Caller identity, current space manager and bound-workspace membership are verified before any project data is returned.',
     parameters: {
       spaceId: { type: 'string', required: true, description: 'Bound space ID returned by hive_create_space or hive_list_spaces' },
+      repository: { type: 'string', description: 'Optional business repository selector (workspaceId, full owner/repo or unambiguous name) to expand its full description. Omit for the overview.' },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: true,
+        properties: { map: { type: 'object', additionalProperties: true, required: true } },
+      },
+      render: renderProjectMap,
+    },
+    async execute(args, exec) {
+      const spaceId = args.spaceId.trim()
+      if (typeof args.repository === 'string' && args.repository.trim() !== '') {
+        return { map: repoDescriptions.readRepositoryDescription({ spaceId, repository: args.repository, agent: exec?.agent }) }
+      }
+      return { map: repoDescriptions.listProjectMap({ spaceId, agent: exec?.agent }) }
+    },
+  }))
+  svc('tools').register(defineTool({
+    name: 'hive_generate_repo_description',
+    description: 'Explicitly request the authoritative description for ONE selected business repository on demand. Reuses or creates that repository owner single read-only session and queues one description request; other repository owners are never woken. By default a valid existing description is reused without waking the owner; pass refresh:true only when a user or the space coordinator explicitly asks to refresh it, which queues one fresh read-only owner review while keeping the valid version readable and recording any failure reason. The Home Repo coordination repository is skipped. Only the current space coordinator or a session in the target repository / coordination workspace may request it; historical main sessions have no authority.',
+    parameters: {
+      spaceId: { type: 'string', required: true, description: 'Bound space ID returned by hive_create_space or hive_list_spaces' },
+      repository: { type: 'string', description: 'Target business repository as workspaceId, full owner/repo or unambiguous name. Required in multi-repo spaces; optional in single-repo spaces.' },
+      requesterLabel: { type: 'string', description: 'Optional requester label for traceability (manager or user)' },
+      refresh: { type: 'boolean', description: 'Explicit manual refresh requested by a user or the current space coordinator. When true, ask the existing read-only owner session to re-check the current repository and queue a fresh authoritative description even though a valid one exists; the valid version stays readable until replaced, and a failed refresh keeps it and records the reason. Default false reuses a valid description without waking the owner.' },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: true,
+        properties: {
+          status: { type: 'string', required: true },
+          created: { type: 'boolean', required: true },
+          duplicate: { type: 'boolean', required: true },
+          delivered: { type: 'boolean', required: true },
+          refresh: { type: 'boolean' },
+          baseRevision: { type: 'number' },
+        },
+      },
+      render: renderRepoDescriptionRequest,
+    },
+    async execute(args, exec) {
+      const fromSessionId = typeof exec.agent?.id === 'string' ? exec.agent.id : ''
+      return repoDescriptions.requestRepositoryDescription({
+        spaceId: args.spaceId,
+        repository: args.repository,
+        fromSessionId,
+        fromLabel: args.requesterLabel ?? null,
+        refresh: args.refresh === true,
+      })
+    },
+  }))
+  svc('tools').register(defineTool({
+    name: 'hive_read_repo_check_status',
+    description: 'Read the repository-description version-check schedule without reading Git or waking any owner. Shows the default (enabled true, daily 1440 minutes unless configured) and effective per-space values. With spaceId, caller access to that space is verified first; without spaceId only spaces the caller is actually authorized to read are returned.',
+    parameters: {
+      spaceId: { type: 'string', description: 'Optional bound space ID to inspect its effective schedule; omit to list only the spaces this caller is authorized to read.' },
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true },
+      render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
+    },
+    async execute(args, exec) {
+      const spaceId = typeof args.spaceId === 'string' && args.spaceId.trim() !== '' ? args.spaceId.trim() : undefined
+      if (spaceId !== undefined) {
+        const space = store.getSpace(spaceId)
+        if (!space) throw new Error(`空间不存在：${spaceId}`)
+        authorizeProjectMapRead({ space, agent: exec?.agent })
+        return repoDescriptions.repoCheckStatus({ spaceId })
+      }
+      const allowed = []
+      for (const space of store.listSpaces()) {
+        try { authorizeProjectMapRead({ space, agent: exec?.agent }); allowed.push(space.id) } catch { /* unauthorized spaces contribute nothing */ }
+      }
+      if (allowed.length === 0) throw new RepoDescriptionError('SPACE_ACCESS_DENIED', '当前会话无权读取任何空间的仓库说明检查配置。')
+      return repoDescriptions.repoCheckStatus({ spaceIds: allowed })
+    },
+  }))
+  svc('tools').register(defineTool({
+    name: 'hive_configure_repo_checks',
+    description: 'Set the repository-description version-check schedule for ONE space, overriding the plugin default (enabled, every 1440 minutes) for that space. Requires the spaceId of the caller-managed space and a CURRENT direct real user message explicitly ordering the same switch/interval; discussion, reported speech, negations, external/scheduled sources, subagents, read-only members and global writes are refused with zero writes. This only controls the plugin internal poller: it never creates OS/cron tasks, never initializes uninitialized repositories, always skips the coordination repository, and never blocks an explicit manual refresh.',
+    parameters: {
+      spaceId: { type: 'string', required: true, description: 'Bound space ID whose effective schedule override is set. Required; there is no model-callable global write.' },
+      enabled: { type: 'boolean', description: 'True resumes scheduled checks, false pauses scheduled checks for this space. Manual refresh is unaffected.' },
+      intervalMinutes: { type: 'number', description: 'Check interval in minutes, integer 1..525600; default 1440 (daily).' },
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true },
+      render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
+    },
+    async execute(args, exec) {
+      const spaceId = typeof args.spaceId === 'string' ? args.spaceId.trim() : ''
+      if (!spaceId) throw new RepoDescriptionError('SPACE_ID_REQUIRED', '必须提供要设置的空间 id；不提供可被模型调用的全局写入。')
+      const space = store.getSpace(spaceId)
+      if (!space) throw new RepoDescriptionError('SPACE_NOT_FOUND', `空间不存在：${spaceId}`)
+      authorizeRepoCheckWrite(space, exec?.agent)
+      if (args.enabled === undefined && args.intervalMinutes === undefined) {
+        throw new RepoDescriptionError('INVALID_CHECK_CONFIG', '至少提供 enabled 或 intervalMinutes。')
+      }
+      const userText = await readDirectUserText(exec?.agent)
+      const match = matchRepoCheckInstruction({
+        userText,
+        spaceId,
+        enabled: args.enabled,
+        intervalMinutes: args.intervalMinutes,
+        spaces: store.listSpaces(),
+      })
+      if (!match.ok) throw new RepoDescriptionError(match.code, match.reason)
+      return repoDescriptions.configureRepoChecks({
+        spaceId,
+        enabled: args.enabled,
+        intervalMinutes: args.intervalMinutes,
+      })
+    },
+  }))
+  svc('tools').register(defineTool({
+    name: 'hive_initialize_repo_descriptions',
+    description: 'Explicitly initialize repository descriptions for MULTIPLE user-selected business repositories in one call. Binding repositories or reading the project map never invokes this batch: only call it after the current native user turn explicitly asks to initialize and names those repositories. The trusted user selection bounds the request: model parameters can narrow it but can never add an unselected repository; labels or notices never authorize work. Each selected repository is handled separately through the same single authoritative description store and serialized read-only owner creation; the Home Repo coordination repository is skipped. Repeated selectors and already generated or pending repositories are reused without waking owners again. All selectors, scope, and caller authority are checked before the first owner is woken; one repository failure is reported on that item without discarding another repository result. Read names, summaries and details per repository with hive_read_project_map.',
+    parameters: {
+      spaceId: { type: 'string', required: true, description: 'Bound space ID returned by hive_create_space or hive_list_spaces' },
+      repositories: { type: 'array', required: true, items: { type: 'string' }, description: 'Explicitly selected business repositories: workspaceId, full owner/repo or unambiguous name. Required even in single-repo spaces.' },
+      requesterLabel: { type: 'string', description: 'Optional requester label for traceability (manager or user)' },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: true,
+        properties: {
+          spaceId: { type: 'string', required: true },
+          items: { type: 'array', required: true, items: { type: 'object', additionalProperties: true } },
+          skipped: { type: 'array', required: true, items: { type: 'object', additionalProperties: true } },
+        },
+      },
+      render: renderRepoDescriptionBatch,
+    },
+    async execute(args, exec) {
+      const fromSessionId = typeof exec?.agent?.id === 'string' ? exec.agent.id : ''
+      // Authorization is the current native user turn observed from the real
+      // session event stream, never args.repositories or args.requesterLabel.
+      const readEvents = exec?.agent?.session?.readEvents
+      let userText = ''
+      if (typeof readEvents === 'function') {
+        try {
+          const raw = await readEvents()
+          if (Array.isArray(raw)) {
+            // Hive delivery receipts are never human authorization, even if a
+            // notification carries a user-like source with a hive rpc id.
+            const events = raw.map(event => {
+              const source = event?.data?.source
+              if (event?.type !== 'user/message' || typeof source?.rpcId !== 'string' || !source.rpcId.startsWith('hive:')) return event
+              return { ...event, data: { ...event.data, source: { ...source, kind: 'rpc' } } }
+            })
+            userText = await readCurrentTurnUserText({ session: { readEvents: async () => events } }, { requireOpen: true })
+          }
+        } catch {
+          userText = ''
+        }
+      }
+      return repoDescriptions.requestRepositoryDescriptions({
+        spaceId: args.spaceId,
+        repositories: args.repositories,
+        fromSessionId,
+        fromLabel: args.requesterLabel ?? null,
+        userText,
+      })
+    },
+  }))
+  svc('tools').register(defineTool({
+    name: 'hive_set_repo_description_bind_init',
+    description: 'Persist the per-space switch that initializes a repository description only when a NEW business repository is bound. Default is OFF. Only call this tool when the CURRENT native user turn explicitly asks to turn this switch on or off for the named space. The trusted user words, not the model parameters, choose the state and bound the target space; negation, questions, discussion, external notices and model-only requests change nothing. Coordination repos always skip. Turning the switch on does not initialize already-bound repos and never creates periodic work. Use hive_read_project_map to read the single existing description record.',
+    parameters: {
+      spaceId: { type: 'string', required: true, description: 'Space whose binding-initialization switch is explicitly requested by the current native user turn' },
+      enabled: { type: 'boolean', required: true, description: 'True to enable initialization on new business bindings; false to disable. Must match the current native user turn.' },
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: false, properties: { spaceId: { type: 'string', required: true }, enabled: { type: 'boolean', required: true } } },
+      render: (_args, value) => [{ type: 'text', text: `空间绑定初始化仓库说明开关已${value.enabled ? '开启：新绑定的业务仓将自动生成' : '关闭：新绑定的业务仓不会唤醒负责人'}。` }],
+    },
+    async execute(args, exec) {
+      const spaceId = typeof args?.spaceId === 'string' ? args.spaceId.trim() : ''
+      if (!spaceId) throw new RepoDescriptionError('SPACE_ID_REQUIRED', '必须提供空间 ID。')
+      const target = store.getSpace(spaceId)
+      if (!target) throw new RepoDescriptionError('SPACE_NOT_FOUND', `空间不存在：${spaceId}`)
+      let userText = ''
+      const readEvents = exec?.agent?.session?.readEvents
+      if (typeof readEvents === 'function') {
+        try {
+          const raw = await readEvents()
+          if (Array.isArray(raw)) {
+            const events = raw.map(event => {
+              const source = event?.data?.source
+              if (event?.type !== 'user/message' || typeof source?.rpcId !== 'string' || !source.rpcId.startsWith('hive:')) return event
+              return { ...event, data: { ...event.data, source: { ...source, kind: 'rpc' } } }
+            })
+            userText = await readCurrentTurnUserText({ session: { readEvents: async () => events } }, { requireOpen: true })
+          }
+        } catch { userText = '' }
+      }
+      const spaces = store.listSpaces({ includeArchived: true })
+      if (!spaces.some(space => space.id === target.id)) spaces.push(target)
+      const resolved = resolveBindInitSettingIntent({ space: target, spaces, text: userText, requested: args?.enabled })
+      store.updateSpace({ spaceId: target.id, repoDescriptionInitOnBind: resolved.enabled })
+      return { spaceId: target.id, enabled: resolved.enabled }
+    },
+  }))
+
+  svc('tools').register(defineTool({
+    name: 'hive_update_owner',
+    description: 'Update one repository\'s permanent owner profile in place: display name, short text avatar, responsibility and supplementary prompt. In Home Repo spaces select the bound repository (for example API-Doc or Proto) with repository; omitting both selectors addresses only the coordination repository entry. Ordinary sessions in the coordination workspace may configure any bound repository; ordinary sessions in a business workspace may configure only their own repository. Managed owner sessions and their descendants are refused. Explicit blank or conflicting selectors fail closed without writing. Preserves each owner ID, existing native owner Session, read-only permission preset and tool behavior; changes take effect in subsequent consultations. Never creates a Session and never calls image generation.',
+    parameters: {
+      spaceId: { type: 'string', required: true, description: 'Bound space ID returned by hive_create_space or hive_list_spaces' },
+      repository: { type: 'string', description: 'Target repository as workspaceId or full owner/repo. Selects one bound repository so sibling owners stay unchanged; explicit blank is invalid.' },
+      workspaceId: { type: 'string', description: 'Backward-compatible workspace ID selector for the target repository. Must match repository when both are supplied; explicit blank is invalid.' },
       displayName: { type: 'string', description: 'New owner display name (1-80 characters). Omit to keep the current name.' },
       avatar: { type: 'string', description: 'Short text avatar such as an emoji or 1-2 characters (max 16). No image is generated. Empty string clears it.' },
       responsibility: { type: 'string', description: 'Responsibility text appended to the owner charter (max 600). Empty string restores the default duty.' },
@@ -1039,9 +1428,11 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       const target = store.getSpace(spaceId)
       if (!target) throw new Error(`空间不存在：${spaceId}`)
       const fromSessionId = typeof exec.agent?.id === 'string' ? exec.agent.id : ''
-      await assertOwnerConfigSource({ ctx, space: target, fromSessionId })
+      await assertOwnerConfigSource({ ctx, space: target, fromSessionId, repository: args.repository, workspaceId: args.workspaceId })
       const space = store.updateOwnerSettings({
         spaceId,
+        repository: args.repository,
+        workspaceId: args.workspaceId,
         displayName: args.displayName,
         avatar: args.avatar,
         responsibility: args.responsibility,

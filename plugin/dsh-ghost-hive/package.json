@@ -15,6 +15,8 @@
     "index.js",
     "client.js",
     "lib/*.js",
+    "lib/repo/*.js",
+    "lib/owner/*.js",
     "cordis.patch.yml",
     "locale/*.json",
     "docs",

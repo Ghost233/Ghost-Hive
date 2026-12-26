@@ -20,7 +20,9 @@ import { matchesBinding } from './workspace.js'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { allSpaceRepos, resolveRepository, repositoryKey } from './multi-repo.js'
+import { resolveOwnerConfigTarget } from './store.js'
 import { assessMemoryScope, memoryCharterText, memoryEnvelope, registerMemoryPolicyResolver } from './memory.js'
+import { spaceLifecycleOf } from './store.js'
 
 export class ConsultError extends Error {
   constructor(code, message) {
@@ -134,19 +136,41 @@ async function isOwnerDescendant(ctx, ownerSessionId, fromSessionId) {
   return false
 }
 
-// Authorize an owner-config edit before any store mutation. A normal native
-// Session in the bound workspace may edit; the owner itself and any of its
-// subagent descendants may not.
-export async function assertOwnerConfigSource({ ctx, space, fromSessionId }) {
+// Authorize an owner-config edit before any store mutation. Target selection is
+// shared with the store mutation. Ordinary sessions in the coordination
+// workspace may configure any bound repository; ordinary sessions in a business
+// workspace may edit only that repository. Cross-space sources, managed owner
+// Sessions, and owner descendants are refused.
+export async function assertOwnerConfigSource({ ctx, space, fromSessionId, repository, workspaceId }) {
+  const repos = allSpaceRepos(space ?? {})
   const primary = space?.homeRepoMode ? space?.homeRepo : space?.repo
-  if (!primary?.owner) throw new ConsultError('SPACE_NOT_BOUND', '空间尚未绑定工作区，无法配置负责人。')
+  if (!primary?.owner || repos.length === 0) throw new ConsultError('SPACE_NOT_BOUND', '空间尚未绑定工作区，无法配置负责人。')
   if (!fromSessionId) throw new ConsultError('INVALID_SOURCE', '缺少原生调用会话身份，无法确认来源工作区。')
-  if (primary.owner.sessionId === fromSessionId) {
-    throw new ConsultError('OWNER_SELF_CONFIG', '负责人不能修改自身配置，避免自调用循环。')
+  let target
+  try { target = resolveOwnerConfigTarget(space, { repository, workspaceId }) } catch (error) {
+    throw new ConsultError(error?.code ?? 'INVALID_OWNER_SETTINGS', error?.message ?? '负责人目标无效。')
   }
-  assertSourceWorkspace(ctx, space, fromSessionId)
-  if (await isOwnerDescendant(ctx, primary.owner.sessionId, fromSessionId)) {
-    throw new ConsultError('OWNER_DESCENDANT_CONFIG', '负责人的下层执行者不能修改负责人配置。')
+  for (const repo of repos) {
+    if (repo.owner?.sessionId === fromSessionId) {
+      throw new ConsultError('OWNER_SELF_CONFIG', '负责人不能修改自身或同空间其他负责人的配置，避免自调用循环。')
+    }
+  }
+  for (const repo of repos) {
+    if (await isOwnerDescendant(ctx, repo.owner?.sessionId, fromSessionId)) {
+      throw new ConsultError('OWNER_DESCENDANT_CONFIG', '负责人的下层执行者不能修改负责人配置。')
+    }
+  }
+  const workspaces = ctx.workspaceRegistry?.list?.() ?? []
+  const sourceWorkspace = workspaces.find(item => Array.isArray(item.sessionIds) && item.sessionIds.includes(fromSessionId))
+  if (!sourceWorkspace) throw new ConsultError('UNKNOWN_SOURCE_WORKSPACE', `发起会话未登记在任何原生工作区：${fromSessionId}`)
+  const sourceRepo = repos.find(repo => matchesBinding(ctx.workspaceRegistry, sourceWorkspace, repo))
+  if (!sourceRepo) {
+    throw new ConsultError('SOURCE_WORKSPACE_MISMATCH', `发起会话所属工作区 ${sourceWorkspace.id} 不是空间「${space.name}」的绑定工作区；跨空间/跨仓授权尚未启用。`)
+  }
+  const coordination = space.homeRepoMode ? space.homeRepo : space.repo
+  if (coordination && matchesBinding(ctx.workspaceRegistry, sourceWorkspace, coordination)) return
+  if (sourceRepo.workspaceId !== target.workspaceId) {
+    throw new ConsultError('SOURCE_WORKSPACE_MISMATCH', `发起会话所属业务仓工作区 ${sourceWorkspace.id} 只能配置本仓负责人，不能改写目标仓库 ${target.workspaceId}。`)
   }
 }
 
@@ -789,6 +813,42 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
       persist()
     },
     submitConsultation(input) { return enqueue(opEpoch => submitConsultationLocked(input, opEpoch)).catch(err => { if (err?.code === 'CLEARED') return { accepted: false, cleared: true, status: 'cleared' }; throw err }) },
+    /**
+     * Internal entry for on-demand repository descriptions (#132): reuse the
+     * space's single read-only owner session through the same serialized owner
+     * creation path as consultations. Never exposed as a model tool.
+     */
+    ensureOwnerForRepo({ spaceId, repository } = {}) {
+      return enqueue(async opEpoch => {
+        const id = typeof spaceId === 'string' ? spaceId.trim() : ''
+        if (!id) throw new ConsultError('SPACE_ID_REQUIRED', '必须提供空间 ID。')
+        const space = store.getSpace(id)
+        if (!space) throw new ConsultError('SPACE_NOT_FOUND', `空间不存在：${id}`)
+        if (spaceLifecycleOf(space) !== 'active') throw new ConsultError('SPACE_NOT_ACTIVE', `空间「${space.name}」当前不可执行操作。`)
+        const repo = targetRepo(space, repository)
+        if (space.homeRepoMode && space.homeRepo && repo.workspaceId === space.homeRepo.workspaceId) {
+          throw new ConsultError('COORDINATION_REPO_SKIPPED', `协调仓库「${repo.repoName ?? repo.workspaceId}」不生成仓库说明。`)
+        }
+        const workspace = ctx.workspaceRegistry.get(repo.workspaceId)
+        if (!workspace || !matchesBinding(ctx.workspaceRegistry, workspace, repo)) {
+          throw new ConsultError('REPOSITORY_WORKSPACE_MISMATCH', `仓库「${repo.repoName ?? repo.workspaceId}」与已绑定工作区不一致，拒绝创建负责人会话。`)
+        }
+        const ensured = await ensureOwnerSessionLocked(space, repo, opEpoch)
+        assertCurrentEpoch(opEpoch)
+        return {
+          ownerId: repo.owner.id,
+          ownerSessionId: ensured.ownerSessionId,
+          createdSession: ensured.createdSession === true,
+          workspaceId: repo.workspaceId,
+          workspacePath: repo.workspacePath,
+          repoName: repo.repoName,
+          ownerDisplayName: repo.owner.displayName,
+        }
+      }).then(result => {
+        if (result && result.accepted === false && result.cleared === true) throw new ConsultError('CLEARED', 'Hive 数据已清除，负责人会话创建已取消。')
+        return result
+      })
+    },
     ensureMemoryEnforcement,
     spaceForOwnerSession(sessionId) { return ownerSpaceBySession.get(String(sessionId ?? '')) ?? null },
     memoryOverview() {

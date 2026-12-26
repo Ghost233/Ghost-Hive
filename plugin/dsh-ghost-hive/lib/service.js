@@ -177,7 +177,7 @@ function supervisionInfoOf(service) {
 export class HiveRemoteService extends TypertRemoteService {
   static inject = ['workspaceRegistry']
 
-  constructor(ctx, { store, workspaceRegistry, intakeStore = null, executionStore = null, capacityService = null, onboardingStore = null, modelSettings = null, supervisionConfig = null, reminders = null, supervisionEntries = null, supervision = null, inboxReads = null, decisions = null, candidateStore = null, mainSettleStore = null, executionPrStore = null, reviewStore = null, mergeStore = null, memoryDiagnosticsSource = null }) {
+  constructor(ctx, { store, workspaceRegistry, intakeStore = null, executionStore = null, capacityService = null, onboardingStore = null, modelSettings = null, supervisionConfig = null, reminders = null, supervisionEntries = null, supervision = null, inboxReads = null, decisions = null, candidateStore = null, mainSettleStore = null, executionPrStore = null, reviewStore = null, mergeStore = null, memoryDiagnosticsSource = null, repoDescriptions = null }) {
     super(ctx, SERVICE_KEY, { namespace: HIVE_REMOTE_NAMESPACE })
     this.ctx = ctx
     this.store = store
@@ -199,6 +199,7 @@ export class HiveRemoteService extends TypertRemoteService {
     this.supervision = supervision
     this.inboxReads = inboxReads
     this.memoryDiagnosticsSource = memoryDiagnosticsSource
+    this.repoDescriptions = repoDescriptions
     hiveServiceInstance = this
   }
 
@@ -704,7 +705,24 @@ export class HiveRemoteService extends TypertRemoteService {
         repoFacts,
         ...(displayName === undefined || displayName === null ? {} : { displayName: String(displayName) }),
       })
-      return { space, repository: allSpaceRepos(space).find(repo => repo.workspaceId === workspace.id) ?? null }
+      const repository = allSpaceRepos(space).find(repo => repo.workspaceId === workspace.id) ?? null
+      let initialization = null
+      if (repository && typeof this.repoDescriptions?.initializeRepositoryDescriptionOnBind === 'function') {
+        try {
+          initialization = await this.repoDescriptions.initializeRepositoryDescriptionOnBind({ spaceId: space.id, workspaceId: workspace.id, repository: workspace.id })
+        } catch (error) {
+          // Binding is already durable and must remain successful even if an optional initialization integration fails unexpectedly.
+          initialization = { spaceId: space.id, workspaceId: workspace.id, status: 'failed', updated: false, delivered: false, skipped: false, trigger: 'binding', reason: String(error?.message ?? error) }
+        }
+      }
+      return { space, repository, initialization }
+    } catch (error) { throw toRemoteError(error) }
+  }
+
+  /** User-facing trusted Remote endpoint: the Web settings control writes this per-space switch directly. */
+  async setRepoDescriptionInitOnBind(spaceId, enabled) {
+    try {
+      return { space: this.store.updateSpace({ spaceId, repoDescriptionInitOnBind: enabled }) }
     } catch (error) { throw toRemoteError(error) }
   }
 
@@ -923,7 +941,7 @@ function collectMemoryCapabilityInputs(source, ctx, spaces) {
   return { adapterConfigured, pluginPresent: Boolean(memoryService), spaces: entries }
 }
 
-const REMOTE_EXPORTS = ['snapshot', 'inspectWorkspace', 'branches', 'createSpace', 'updateSpace', 'managerChat', 'deleteSpace', 'enableHomeRepo', 'bindWorkspace', 'updateRepository', 'board', 'capacity', 'setCapacityDefault', 'setCapacityOverride', 'setCapacityPaused', 'stopIssue', 'continueIssue', 'taskDetail', 'adjustTaskPriority', 'inbox', 'handoff', 'inboxDecide', 'inboxMarkRead', 'onboarding', 'completeOnboarding', 'skipOnboarding', 'capabilities', 'markInboxRead']
+const REMOTE_EXPORTS = ['snapshot', 'inspectWorkspace', 'branches', 'createSpace', 'updateSpace', 'managerChat', 'deleteSpace', 'enableHomeRepo', 'bindWorkspace', 'setRepoDescriptionInitOnBind', 'updateRepository', 'board', 'capacity', 'setCapacityDefault', 'setCapacityOverride', 'setCapacityPaused', 'stopIssue', 'continueIssue', 'taskDetail', 'adjustTaskPriority', 'inbox', 'handoff', 'inboxDecide', 'inboxMarkRead', 'onboarding', 'completeOnboarding', 'skipOnboarding', 'capabilities', 'markInboxRead']
 for (const method of REMOTE_EXPORTS) {
   Remote({ name: method })(HiveRemoteService.prototype[method], {
     name: method,
@@ -933,6 +951,6 @@ for (const method of REMOTE_EXPORTS) {
   })
 }
 
-export function registerHiveRemote(ctx, { store, workspaceRegistry, intakeStore = null, executionStore = null, capacityService = null, onboardingStore = null, modelSettings = null, supervisionConfig = null, reminders = null, supervisionEntries = null, supervision = null, inboxReads = null, decisions = null, candidateStore = null, mainSettleStore = null, executionPrStore = null, reviewStore = null, mergeStore = null, memoryDiagnosticsSource = null }) {
-  return new HiveRemoteService(ctx, { store, workspaceRegistry, intakeStore, executionStore, capacityService, onboardingStore, modelSettings, supervisionConfig, reminders, supervisionEntries, supervision, inboxReads, decisions, candidateStore, mainSettleStore, executionPrStore, reviewStore, mergeStore, memoryDiagnosticsSource })
+export function registerHiveRemote(ctx, { store, workspaceRegistry, intakeStore = null, executionStore = null, capacityService = null, onboardingStore = null, modelSettings = null, supervisionConfig = null, reminders = null, supervisionEntries = null, supervision = null, inboxReads = null, decisions = null, candidateStore = null, mainSettleStore = null, executionPrStore = null, reviewStore = null, mergeStore = null, memoryDiagnosticsSource = null, repoDescriptions = null }) {
+  return new HiveRemoteService(ctx, { store, workspaceRegistry, intakeStore, executionStore, capacityService, onboardingStore, modelSettings, supervisionConfig, reminders, supervisionEntries, supervision, inboxReads, decisions, candidateStore, mainSettleStore, executionPrStore, reviewStore, mergeStore, memoryDiagnosticsSource, repoDescriptions })
 }

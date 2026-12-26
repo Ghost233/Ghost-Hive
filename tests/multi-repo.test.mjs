@@ -35,17 +35,32 @@ test('createSpace keeps the #16 single-repo shape and creates an unbound Home Re
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
   const store = openHiveStore(path.join(root, 'spaces.json'))
   const single = store.createSpace({ name: 'Single' })
-  assert.deepEqual(Object.keys(single).sort(), ['color', 'createdAt', 'homeRepoMode', 'icon', 'id', 'name', 'repo', 'updatedAt'])
+  assert.deepEqual(Object.keys(single).sort(), ['color', 'createdAt', 'homeRepoMode', 'icon', 'id', 'name', 'repo', 'repoDescriptionInitOnBind', 'updatedAt'])
   assert.equal(single.homeRepoMode, false)
+  assert.equal(single.repoDescriptionInitOnBind, false)
   assert.equal(single.icon, 'hive')
   assert.equal(single.color, '#4176e6')
 
   const multi = store.createSpace({ name: 'Multi', homeRepoMode: true })
-  assert.deepEqual(Object.keys(multi).sort(), ['businessRepos', 'color', 'createdAt', 'homeRepo', 'homeRepoMode', 'icon', 'id', 'name', 'repo', 'updatedAt'])
+  assert.deepEqual(Object.keys(multi).sort(), ['businessRepos', 'color', 'createdAt', 'homeRepo', 'homeRepoMode', 'icon', 'id', 'name', 'repo', 'repoDescriptionInitOnBind', 'updatedAt'])
   assert.equal(multi.homeRepoMode, true)
+  assert.equal(multi.repoDescriptionInitOnBind, false)
   assert.equal(multi.homeRepo, null)
   assert.deepEqual(multi.businessRepos, [])
   assert.equal(multi.repo, null)
+
+  // 旧记录没有该字段时仍须可读，缺失字段不能被当成已显式开启。
+  const legacyFile = path.join(root, 'legacy-spaces.json')
+  const legacyDocument = JSON.parse(fs.readFileSync(path.join(root, 'spaces.json'), 'utf8'))
+  for (const space of legacyDocument.spaces) delete space.repoDescriptionInitOnBind
+  fs.writeFileSync(legacyFile, JSON.stringify(legacyDocument, null, 2) + '\n')
+  const legacyStore = openHiveStore(legacyFile)
+  for (const id of [single.id, multi.id]) {
+    const legacy = legacyStore.getSpace(id)
+    assert.equal(Object.prototype.hasOwnProperty.call(legacy, 'repoDescriptionInitOnBind'), false)
+    assert.notEqual(legacy.repoDescriptionInitOnBind, true, '缺失字段保持未开启，不把旧记录误判为已开启')
+  }
+  assert.equal(JSON.parse(fs.readFileSync(legacyFile, 'utf8')).spaces.every(space => !Object.prototype.hasOwnProperty.call(space, 'repoDescriptionInitOnBind')), true, '只读打开旧记录不补写或迁移字段')
 })
 
 test('enableHomeRepo designates a coordination workspace on an unbound space and refuses binding business repos before coordination exists', (t) => {

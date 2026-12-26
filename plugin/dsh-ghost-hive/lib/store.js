@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
-import { allSpaceRepos, repositoryKey } from './multi-repo.js'
+import { allSpaceRepos, repositoryKey, resolveRepository } from './multi-repo.js'
 import { HiveStoreError } from './errors.js'
 import { HISTORY_RETENTION_DAYS, HISTORY_RETENTION_MS, isHistoryExpired } from './retention.js'
 
@@ -104,6 +104,7 @@ function validateDocument(document) {
     if (space.icon !== undefined && !SPACE_ICONS.includes(space.icon)) throw new Error('dsh-ghost-hive: invalid space icon')
     if (space.color !== undefined && !HEX_COLOR_RE.test(space.color)) throw new Error('dsh-ghost-hive: invalid space color')
     if (space.homeRepoMode !== false && space.homeRepoMode !== true) throw new Error('dsh-ghost-hive: invalid homeRepoMode')
+    if (space.repoDescriptionInitOnBind !== undefined && typeof space.repoDescriptionInitOnBind !== 'boolean') throw new Error('dsh-ghost-hive: invalid repoDescriptionInitOnBind')
     if (space.homeRepoMode && (space.repo || !Array.isArray(space.businessRepos))) {
       throw new Error('dsh-ghost-hive: invalid multi-repo space record')
     }
@@ -164,6 +165,29 @@ function normalizeDocument(document) {
     }
   }
   return document
+}
+
+// Resolve one owner-config target for both the store mutation and the native
+// source authorization check. Omitting both selectors keeps the historical
+// coordination/sole-repository entry; any explicit blank selector fails closed
+// instead of silently falling back, and two disagreeing selectors are rejected.
+export function resolveOwnerConfigTarget(space, { repository, workspaceId } = {}) {
+  const primary = space?.homeRepoMode ? space.homeRepo : space.repo
+  if (!primary) throw new HiveStoreError('SPACE_NOT_BOUND', `空间「${space?.name ?? ''}」尚未绑定工作区。`)
+  const selected = []
+  for (const [name, raw] of [['repository', repository], ['workspaceId', workspaceId]]) {
+    if (raw === undefined) continue
+    if (typeof raw !== 'string') throw new HiveStoreError('INVALID_OWNER_SETTINGS', `负责人目标 ${name} 必须是字符串。`)
+    const text = raw.trim()
+    if (text === '') throw new HiveStoreError('INVALID_OWNER_SETTINGS', `负责人目标 ${name} 不能为空。`)
+    selected.push(resolveRepository(space, text))
+  }
+  if (selected.length === 2 && selected[0].workspaceId !== selected[1].workspaceId) {
+    throw new HiveStoreError('INVALID_OWNER_SETTINGS', '负责人目标 repository 与 workspaceId 指向不同仓库。')
+  }
+  const target = selected[0] ?? primary
+  if (!target.owner) throw new HiveStoreError('SPACE_NOT_BOUND', `空间「${space.name}」的目标仓库缺少负责人记录。`)
+  return target
 }
 
 export function openHiveStore(filePath, { now = () => new Date() } = {}) {
@@ -330,6 +354,7 @@ export function openHiveStore(filePath, { now = () => new Date() } = {}) {
         icon: safeIcon,
         color: safeColor,
         homeRepoMode,
+        repoDescriptionInitOnBind: false,
         createdAt: now,
         updatedAt: now,
         repo: null,
@@ -348,7 +373,7 @@ export function openHiveStore(filePath, { now = () => new Date() } = {}) {
       target.updatedAt = new Date().toISOString()
       commit(next)
     },
-    updateSpace({ spaceId, name, icon, color }) {
+    updateSpace({ spaceId, name, icon, color, repoDescriptionInitOnBind }) {
       const space = getSpace(spaceId)
       if (!space) throw new HiveStoreError('SPACE_NOT_FOUND', `空间不存在：${spaceId}`)
       const next = structuredClone(document)
@@ -356,6 +381,12 @@ export function openHiveStore(filePath, { now = () => new Date() } = {}) {
       if (name !== undefined) target.name = normalizeDisplayName(name, '空间名称')
       if (icon !== undefined) target.icon = normalizeSpaceIcon(icon)
       if (color !== undefined) target.color = normalizeSpaceColor(color)
+      if (repoDescriptionInitOnBind !== undefined) {
+        if (typeof repoDescriptionInitOnBind !== 'boolean') {
+          throw new HiveStoreError('INVALID_REPO_DESCRIPTION_INIT_ON_BIND', '绑定初始化仓库说明开关必须是布尔值。')
+        }
+        target.repoDescriptionInitOnBind = repoDescriptionInitOnBind
+      }
       target.updatedAt = new Date().toISOString()
       commit(next)
       return structuredClone(target)
@@ -435,17 +466,17 @@ export function openHiveStore(filePath, { now = () => new Date() } = {}) {
       commit(next)
       return structuredClone(target)
     },
-    updateOwnerSettings({ spaceId, displayName, avatar, responsibility, supplement }) {
+    updateOwnerSettings({ spaceId, repository, workspaceId, displayName, avatar, responsibility, supplement }) {
       const space = getSpace(spaceId)
       if (!space) throw new HiveStoreError('SPACE_NOT_FOUND', `空间不存在：${spaceId}`)
-      const primary = space.homeRepoMode ? space.homeRepo : space.repo
-      if (!primary) throw new HiveStoreError('SPACE_NOT_BOUND', `空间「${space.name}」尚未绑定工作区。`)
       if ([displayName, avatar, responsibility, supplement].every(value => value === undefined)) {
         throw new HiveStoreError('INVALID_OWNER_SETTINGS', '至少提供一项负责人配置：显示名称、头像、职责或补充提示。')
       }
+      const repo = resolveOwnerConfigTarget(space, { repository, workspaceId })
       const next = structuredClone(document)
       const target = next.spaces.find(item => item.id === spaceId)
-      const owner = (target.homeRepoMode ? target.homeRepo : target.repo).owner
+      const targetRepo = allSpaceRepos(target).find(item => item.workspaceId === repo.workspaceId)
+      const owner = targetRepo.owner
       let changed = false
       const apply = (field, raw) => {
         if (raw === undefined) return
