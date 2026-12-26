@@ -90,7 +90,7 @@ import { createDecisionService } from './lib/decisions.js'
 import { executeCoordinateIteration, renderCoordinatePlan } from './lib/coordinate.js'
 import { createExchangeService } from './lib/exchange.js'
 import { recoverIssueExecution } from './lib/recovery.js'
-import { handoverIssueExecution, authorizeHandoverActor } from './lib/handover/index.js'
+import { handoverIssueExecution, authorizeHandoverActor, recoverIssueFromTicket, renderTicketRecoveryBrief } from './lib/handover/index.js'
 import { executeResearchDelivery } from './lib/research-delivery.js'
 import { executeRecordWork, readWorkRecords, recoverWorkRecords, recoverWorkRecordsAutomatically, createWorkRecordRecoveryService, recordActionReceipt, deriveActionReceipt, renderWorkRecordResult, openWorkRecordStore } from './lib/work-record/index.js'
 import { openManagedPollStore } from './lib/poll/store.js'
@@ -3002,6 +3002,22 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     },
   }))
 
+  function assertCurrentHandover(ref, existing, execution, agent, kind) {
+    const current = intakeStore.getTakeover(ref)
+    const live = executionStore.getByIssue(ref.repoKey, ref.number)
+    if (!current || current.id !== existing.id || current.spaceId !== existing.spaceId || !canActInSpace(current.spaceId)
+      || current.issueState === 'CLOSED' || current.scope?.state === 'cancelled' || current.hold?.active || current.queue?.hold
+      || current.startIntent?.revoked || !live || live.id !== execution.id || live.sessionId !== execution.sessionId
+      || live.branch !== execution.branch || live.worktreePath !== execution.worktreePath || live.manualGate?.active || live.authorizationStop?.active) {
+      throw new Error('交接期间工单、执行归属或授权发生变化，未投递接任指令。')
+    }
+    if (!capacity.capacityService?.canContinueHandover(current)) throw new Error('工单缺少有效开工授权、交办确认或当前已暂停，不投递接任指令。')
+    authorizeHandoverActor({
+      listSpaces: () => store.listSpaces(), workspaceRegistry: svc('workspaceRegistry'),
+      intakeStore, agent, existing: current, kind, execution: live,
+    })
+  }
+
   svc('tools').register(defineTool({
     name: 'hive_handover_issue',
     description: '执行者交接（沿用原任务、分支、工作树、候选与审查轮次）。User-designated or owner-organized formal handover of ONE managed issue to a different native executor while preserving the original issue, branch, worktree, candidate and review rounds. Call only when the CURRENT user explicitly designates this handover, or a repository owner/manager has verified the original executor is stopped on this issue (e.g. the old executor already moved on to another issue) and formally transfers the urgent repair. Verifies the original ticket, branch, worktree and progress; accepts a damaged old session but marks unverifiable history as unknown; resolves and applies the latest execution role model; delivers the handover briefing to the target session and switches ownership ONLY after a native accepted/observed receipt. A refused, rejected or unknown target never seizes ownership. The old session is left untouched (never archived or deleted); after success only the target session is the effective executor for this issue, the old session can no longer act on this issue and remains able to continue other issues. Ordinary assistance or chatter never changes ownership.',
@@ -3046,6 +3062,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       if (!canActInSpace(space.id)) throw new Error('该空间已暂停或停用，未执行执行者交接。')
       if (!execution) throw new Error(`工单 ${ref.owner}/${ref.repo}#${ref.number} 尚无受管执行登记，不能交接。`)
       return handoverIssueExecution({
+        assertCurrent: () => assertCurrentHandover(ref, existing, execution, exec.agent, kind),
         space,
         intake: existing,
         intakeStore,
@@ -3065,6 +3082,70 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
           const repo = allSpaceRepos(space).find(candidate => repositoryKey(candidate) === current.repoKey)
           if (!repo) return { state: 'unknown', reason: '未找到绑定仓库' }
           const issue = await readGitHubIssue({ repoPath: repo.workspacePath, originUrl: repo.remote?.url ?? null, ref, env: process.env })
+          return { state: issue.state, title: issue.title, updatedAt: issue.updatedAt ?? null }
+        },
+        signal: exec.signal,
+      })
+    },
+  }))
+
+  svc('tools').register(defineTool({
+    name: 'hive_recover_from_ticket',
+    description: '旧会话丢失后从工单恢复：读回原单正文与评论（识别 #201 工作记录回执）、对照 GitHub PR、审查记录与真实工作树（git status/log/branch/HEAD），定位关键改动、未决事项与有效工作树，把原成果标记为勿重做并将未完成工作交接给接任会话。旧评论绝不授予开工、合入、改需或交付权限；历史与现场不符时以当前真实事实为准。可设 readOnly=true 仅只读核对。',
+    parameters: {
+      reference: { type: 'string', required: true, description: 'Full GitHub issue reference: owner/repo#N or https://github.com/owner/repo/issues/N' },
+      toSessionId: { type: 'string', description: 'Optional successor native session ID; omit to create a new executor session in the original worktree.' },
+      readOnly: { type: 'boolean', description: 'When true, only reads and returns the verified recovery picture without transferring executor or prompting any session.' },
+      reason: { type: 'string', description: 'Optional short reason recorded with the recovery handover evidence.' },
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true, properties: { mode: { type: 'string' }, recovery: { type: 'object', additionalProperties: true, required: true } } },
+      render: (_args, value) => [{ type: 'text', text: renderTicketRecoveryBrief(value.recovery) }],
+    },
+    async execute(args, exec) {
+      if (!lifecycle.canAct()) throw new Error('Hive 已停用或待人工继续：未执行从工单恢复。')
+      const ref = parseIssueReference(args.reference)
+      const existing = intakeStore.getTakeover(ref)
+      if (!existing) throw new Error(`工单 ${ref.owner}/${ref.repo}#${ref.number} 尚未被 Hive 接管，不能从工单恢复。`)
+      const execution = executionStore.getByIssue(ref.repoKey, ref.number)
+      if (!execution) throw new Error(`工单 ${ref.owner}/${ref.repo}#${ref.number} 尚无受管执行登记，不能从工单恢复。`)
+      const { space } = authorizeHandoverActor({
+        listSpaces: () => store.listSpaces(),
+        workspaceRegistry: svc('workspaceRegistry'),
+        intakeStore,
+        agent: exec.agent,
+        existing,
+        kind: 'user-designated',
+        execution,
+      })
+      if (!canActInSpace(space.id)) throw new Error('该空间已暂停或停用，未执行从工单恢复。')
+      const repo = allSpaceRepos(space).find(candidate => repositoryKey(candidate) === existing.repoKey)
+      if (!repo) throw new Error(`工单所属仓库 ${existing.repoKey} 未绑定到当前空间。`)
+      return recoverIssueFromTicket({
+        assertCurrent: () => assertCurrentHandover(ref, existing, execution, exec.agent, 'user-designated'),
+        ref,
+        space,
+        repo,
+        intake: existing,
+        intakeStore,
+        executionStore,
+        reviewStore,
+        worktreeStore,
+        workStore: workRecordStore,
+        prStore: executionPrStore,
+        sessionController: svc('sessionController'),
+        workspaceRegistry: svc('workspaceRegistry'),
+        agents: svc('agents'),
+        subagents: svc('subagents'),
+        jobs: svc('jobs'),
+        targetSessionId: args.toSessionId,
+        readOnly: args.readOnly === true,
+        reason: args.reason ?? '',
+        modelForRole: ({ role = 'execution' }) => modelForRole({ role, spaceId: space.id, repoKey: existing.repoKey }),
+        checkIssueFresh: async current => {
+          const targetRepo = allSpaceRepos(space).find(candidate => repositoryKey(candidate) === current.repoKey)
+          if (!targetRepo) return { state: 'unknown', reason: '未找到绑定仓库' }
+          const issue = await readGitHubIssue({ repoPath: targetRepo.workspacePath, originUrl: targetRepo.remote?.url ?? null, ref, env: process.env })
           return { state: issue.state, title: issue.title, updatedAt: issue.updatedAt ?? null }
         },
         signal: exec.signal,

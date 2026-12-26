@@ -27,6 +27,7 @@ const tests = [
   'tests/handover/handover.test.mjs',
   'tests/handover/authorization.test.mjs',
   'tests/handover/plugin-entry.test.mjs',
+  'tests/handover/ticket-recovery.test.mjs',
   'tests/execution.test.mjs',
   'tests/review.test.mjs',
   'tests/recovery.test.mjs',
@@ -50,7 +51,7 @@ try { packed = JSON.parse(pack.out) } catch { process.stderr.write('cannot parse
 const packEntries = Array.isArray(packed) ? packed : Object.values(packed ?? {})
 const packInfo = packEntries[0] ?? {}
 const files = new Set((packInfo.files ?? []).map(file => file.path))
-const required = ['index.js', 'package.json', 'lib/handover/index.js', 'lib/handover/handover.js', 'lib/execution.js', 'lib/execution-store.js', 'lib/review.js', 'lib/review-store.js']
+const required = ['index.js', 'package.json', 'lib/handover/index.js', 'lib/handover/handover.js', 'lib/handover/ticket-recovery.js', 'lib/execution.js', 'lib/execution-store.js', 'lib/review.js', 'lib/review-store.js']
 const missing = required.filter(file => !files.has(file))
 if (missing.length > 0) {
   process.stderr.write(`package is missing files: ${missing.join(', ')}\n`)

@@ -1059,6 +1059,21 @@ export async function readWorkRecords(options) {
   })
 }
 
+/**
+ * Pure read-only classification of GitHub comments against local work records (#212).
+ * Never saves to workStore and never calls GitHub. Comments never grant authority.
+ */
+export function classifyIssueComments(comments, { ref, workStore, viewer, now = new Date().toISOString() }) {
+  const records = workStore.list({ issueKey: ref.key })
+  const receiptsByAnchor = new Map()
+  for (const record of records) if (record.receipt) receiptsByAnchor.set(record.receipt.commentId, record)
+  return comments.map(comment => ({
+    ...classifyComment(comment, { ref, records, receiptsByAnchor, viewer, now }),
+    authorizes: false,
+    grantsAuthority: false,
+  }))
+}
+
 /** Re-read an existing record without resubmitting its content; never writes to GitHub. */
 export async function reconcileWorkRecord(options) {
   const sessionId = requireSession(options.agent)

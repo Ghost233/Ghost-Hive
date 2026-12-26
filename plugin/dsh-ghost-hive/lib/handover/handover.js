@@ -226,7 +226,11 @@ export async function verifyHandoverScene({ record, intake, worktreeStore = null
   const oldSession = record.sessionId === null
     ? { status: 'none', running: null, pendingInput: null, queue: null, turns: null, lastARequestSeq: null, activeA: null, unknownFields: ['no-executor'], historical: 'unknown' }
     : await readOldSessionFacts({ sessionController, sessionId: record.sessionId, issueKey, requestIds, abort })
-  const oldActive = progress.ledgerActive || oldSession.activeA === true
+  // #212: once the native session is provably gone (not-found), unclosed ledger rows left
+  // behind by that dead session cannot keep it active; surface them as stale deliveries.
+  oldSession.staleOpenDeliveries = oldSession.status === 'not-found' ? progress.openDeliveries : []
+  const ledgerActiveOnLiveSession = progress.ledgerActive && oldSession.status !== 'not-found'
+  const oldActive = ledgerActiveOnLiveSession || oldSession.activeA === true
   oldSession.queueReadable = oldSession.status === 'normal' ? oldSession.queue !== null : null
   oldSession.stoppedOnIssue = oldActive ? false
     : (oldSession.status === 'not-found' ? true
@@ -242,7 +246,7 @@ export async function verifyHandoverScene({ record, intake, worktreeStore = null
   }
 }
 
-function buildHandoverPrompt({ record, intake, verification, latestConfig, handoverId, deliveryId, kind, reason, fromSessionId, toSessionId }) {
+function buildHandoverPrompt({ record, intake, verification, latestConfig, handoverId, deliveryId, kind, reason, fromSessionId, toSessionId, extraInstruction = '' }) {
   const modelText = latestConfig?.model?.selection ? `${latestConfig.model.selection.provider ?? 'unknown'}/${latestConfig.model.selection.model ?? 'unknown'}` : '宿主默认（未指定具体模型）'
   const lines = [
     `[HIVE-HANDOVER issue=${record.issueKey} handover=${handoverId} delivery=${deliveryId} from=${fromSessionId} to=${toSessionId} kind=${kind} worktree=${record.worktreePath} branch=${record.branch}]`,
@@ -256,6 +260,9 @@ function buildHandoverPrompt({ record, intake, verification, latestConfig, hando
     `使用最新配置：执行角色模型 ${modelText}（来源 ${latestConfig?.model?.source ?? 'unknown'}）；权限预设 ${latestConfig?.permission?.status ?? 'unknown'}。长期细节从原单查回，不依赖旧聊天存活。`,
     '完成后在同一工作树、同一分支提交候选并运行原生测试；旧候选的旧测试来源保持不变，你新提交的证据只归新候选。',
   ]
+  if (typeof extraInstruction === 'string' && extraInstruction.trim() !== '') {
+    lines.push('', '【从工单恢复核对简报】', extraInstruction.trim())
+  }
   return lines.join('\n')
 }
 
@@ -353,11 +360,13 @@ export async function handoverIssueExecution(options = {}) {
     const verification = await verifyHandoverScene({
       record, intake, worktreeStore, reviewStore, sessionController, checkIssueFresh: options.checkIssueFresh ?? null, abort,
     })
+    if (verification.issue.fresh?.value?.state === 'CLOSED') throw new HandoverError('ISSUE_CLOSED_ON_GITHUB', '写前核对发现原单已关闭，拒绝交接。')
     if (!verification.scenePreserved) throw new HandoverError('HANDOVER_SCENE_MISMATCH', `原单现场无法沿用：${verification.worktree.reasons.join('；') || '分支或工作树已偏离登记'}。`, { verification })
     if (verification.oldSession.stoppedOnIssue === false) throw new HandoverError('HANDOVER_OLD_EXECUTOR_ACTIVE', `原执行会话 ${fromSessionId} 仍在操作本单（开放投递 ${verification.progress.openDeliveries.join(',') || '无'}；旧会话 A 活动=${String(verification.oldSession.activeA)}）；未转交，保留原归属。`, { verification })
     if (kind === 'owner-transfer' && verification.oldSession.stoppedOnIssue !== true) throw new HandoverError('HANDOVER_OLD_ACTIVITY_UNKNOWN', `无法从原生证据核实原执行会话 ${fromSessionId} 已停止本单；owner-transfer 不抢占，保留原归属。`, { verification })
     if (!requestedTarget && (!workspaceRegistry || typeof workspaceRegistry.create !== 'function')) throw new HandoverError('HANDOVER_WORKSPACE_REQUIRED', '尚未指定可复用的接任会话，且缺少 workspaceRegistry，无法在原工作树创建新会话。')
     if (requestedTarget !== null) await preflightTargetConflicts({ record, reviewRecords, targetSessionId: requestedTarget, sessionController, executionStore, abort })
+    options.assertCurrent?.()
     let targetSessionId = requestedTarget
     let membership = null
     let createdTarget = false
@@ -400,7 +409,8 @@ export async function handoverIssueExecution(options = {}) {
     const index = (record.handovers?.length ?? 0) + 1
     const handoverId = `handover-${record.number}-${index}`
     const deliveryId = `hive-handover-${record.number}-${index}`
-    const instruction = buildHandoverPrompt({ record, intake, verification, latestConfig, handoverId, deliveryId, kind, reason: options.reason ?? '', fromSessionId, toSessionId: targetSessionId })
+    const instruction = buildHandoverPrompt({ record, intake, verification, latestConfig, handoverId, deliveryId, kind, reason: options.reason ?? '', fromSessionId, toSessionId: targetSessionId, extraInstruction: options.extraInstruction })
+    options.assertCurrent?.()
     let promptResult = null
     let promptError = null
     try {

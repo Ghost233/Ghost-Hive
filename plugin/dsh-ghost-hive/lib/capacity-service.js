@@ -1193,6 +1193,12 @@ export function createCapacityService(ctx, deps, config = {}) {
 
   const capacityService = {
     backfill: capacityBackfill,
+    canContinueHandover(record) {
+      if (disposed || !gateOpen() || settings.paused() || startStopReason(record) || record.startIntent?.revoked) return false
+      if (!handoffOf(record)) return record.startIntent?.requested === true
+      const check = confirmationOf?.({ record, records: intakeStore.listTakeovers() })
+      return startAuthorizationOf(record) && check?.allowed === true && check.authorized === true
+    },
     reviewAutoFix,
     reviewAutoRereview,
     // Called only by the user-owned /hive-start-auth command handler. Never a model-visible tool.
