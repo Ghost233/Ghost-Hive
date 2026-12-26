@@ -42,6 +42,9 @@ import { requestFinalPr } from './lib/release.js'
 import { createExecutionPr } from './lib/execution-pr.js'
 import { mergeExecutionPr } from './lib/integration-merge.js'
 import { settleIntegrationMerge } from './lib/integration-settle.js'
+import { authorizeOwnerRepoAction, authorizeRepoToolCall, callerSessionId } from './lib/integration/owner-authority.js'
+import { handbackJointEvidence, resolveJointMain } from './lib/joint/handback.js'
+import { organizeOwnerIntegration } from './lib/integration/owner-organizer.js'
 import { openMergeConflictStore } from './lib/merge-conflict-store.js'
 import { decideMergeConflict, resolveMergeConflict } from './lib/merge-conflict.js'
 import { reviewEvidenceGate } from './lib/review.js'
@@ -2471,13 +2474,15 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       jointId: { type: 'string', required: true, description: 'Stable scenario id within the main issue, e.g. J1' },
       summary: { type: 'string', description: 'What this joint scenario verifies' },
       repos: { type: 'array', items: { type: 'string' }, required: true, description: 'Participating repositories as full identities host/owner/repo; each must be bound to the space' },
+      phase: { type: 'string', enum: ['pre-merge', 'post-delivery', 'unknown'], description: 'When this joint verification applies: pre-merge (must be verified before any repository may be approved/delivered; default), post-delivery (verified after delivery; never blocks an eligible repository from delivering first, but keeps the main issue open until verified), unknown (applicability not yet verified; must be verified first and never passes silently)' },
     },
     output: {
       schema: { type: 'object', additionalProperties: false, properties: { agreement: { type: 'object', additionalProperties: true, required: true } } },
-      render: (_args, value) => [{ type: 'text', text: '联调约定 ' + value.agreement.jointId + ' 已登记（' + value.agreement.id + '）：' + value.agreement.repos.join('、') }],
+      render: (_args, value) => [{ type: 'text', text: '联调约定 ' + value.agreement.jointId + ' 已登记（' + value.agreement.id + '，' + value.agreement.phase + '）：' + value.agreement.repos.join('、') }],
     },
     async execute(args, exec) {
       const target = resolveFinalCandidateTarget({ store, intakeStore, workspaceRegistry: ctx.workspaceRegistry, agent: exec.agent, reference: args.main })
+      if (!canActInSpace(target.space.id)) throw new JointSourceError('SPACE_NOT_ACTIVE', 'Hive 或该空间已暂停或停用，未登记联调约定。')
       const bound = new Set(target.allSpaceRepos().map(repo => target.repositoryKey(repo)))
       const repos = [...new Set((Array.isArray(args.repos) ? args.repos : []).map(item => String(item).trim()).filter(item => item !== ''))]
       if (repos.length === 0) throw new JointSourceError('INVALID_AGREEMENT', '联调约定至少需要一个参与仓库。')
@@ -2485,14 +2490,14 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       if (unbound.length > 0) throw new JointSourceError('REPO_NOT_BOUND', '仓库 ' + unbound.join('、') + ' 未绑定到该空间；已绑定：' + [...bound].join('、'))
       // resolveMainTarget returns only ROOT intakes (it rejects child records), so the main identity is the record itself.
       const main = { key: target.intake.repoKey, number: target.intake.number }
-      const agreement = jointSource.registerAgreement({ spaceId: target.space.id, mainKey: main.key, mainNumber: main.number, jointId: args.jointId, summary: args.summary ?? args.jointId, repos })
+      const agreement = jointSource.registerAgreement({ spaceId: target.space.id, mainKey: main.key, mainNumber: main.number, jointId: args.jointId, summary: args.summary ?? args.jointId, repos, phase: args.phase })
       return { agreement }
     },
   }))
 
   svc('tools').register(defineTool({
     name: 'hive_record_joint_evidence',
-    description: 'Record one verification result of a registered joint scenario for ONE participating repository, bound to the exact commit that was verified. The delivery gate only accepts evidence whose commit equals the pinned candidate of that repository, so stale evidence is kept but never satisfies delivery. Only call from the registered manager main session.',
+    description: 'Record one verification result of a registered joint scenario for ONE participating repository, bound to the exact commit that was verified. The delivery gate only accepts evidence whose commit equals the pinned candidate of that repository, so stale evidence is kept but never satisfies delivery. Call from the registered manager main session, or from the current repository owner for its own repository while the manager session is verifiably idle; an owner may only hand back its own repository current prepared candidate actual result. Joint applicability unknown is verified first rather than defaulted to pass.',
     parameters: {
       main: { type: 'string', required: true, description: 'Main issue reference: owner/repo#N or https://github.com/owner/repo/issues/N' },
       jointId: { type: 'string', required: true, description: 'Registered scenario id' },
@@ -2505,23 +2510,24 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       exchangeRef: { type: 'string', description: 'Optional hive_exchange id this evidence answers; must exist in the same space' },
     },
     output: {
-      schema: { type: 'object', additionalProperties: false, properties: { evidence: { type: 'object', additionalProperties: true, required: true } } },
-      render: (_args, value) => [{ type: 'text', text: '联调证据 ' + value.evidence.jointId + '/' + value.evidence.repoKey + ' 已登记：' + (value.evidence.exitCode === 0 ? '通过' : '失败') + ' · ' + value.evidence.commit }],
+      schema: { type: 'object', additionalProperties: false, properties: { evidence: { type: 'object', additionalProperties: true, required: true }, handback: { type: 'object', additionalProperties: true } } },
+      render: (_args, value) => [{ type: 'text', text: '联调证据 ' + value.evidence.jointId + '/' + value.evidence.repoKey + ' 已登记：' + (value.evidence.exitCode === 0 ? '通过' : '失败') + ' · ' + value.evidence.commit + (value.handback ? ' · ' + value.handback.role + ' 回交 · 时机 ' + value.handback.phase + (value.handback.candidateBound ? ' · 对应当前候选' : ' · 非当前候选（不计入当前交付）') : '') }],
     },
     async execute(args, exec) {
-      const target = resolveFinalCandidateTarget({ store, intakeStore, workspaceRegistry: ctx.workspaceRegistry, agent: exec.agent, reference: args.main })
-      const main = { key: target.intake.repoKey, number: target.intake.number }
+      const target = resolveJointMain({ store, intakeStore, reference: args.main })
+      if (!canActInSpace(target.space.id)) throw new JointSourceError('SPACE_NOT_ACTIVE', 'Hive 或该空间已暂停或停用，未登记联验证据。')
       const exchangeRef = typeof args.exchangeRef === 'string' && args.exchangeRef.trim() !== '' ? args.exchangeRef.trim() : null
-      if (exchangeRef !== null) {
-        const known = exchange.getStatus(target.space.id).exchanges.some(item => item.exchangeId === exchangeRef)
-        if (!known) throw new JointSourceError('EXCHANGE_NOT_FOUND', '交流记录 ' + exchangeRef + ' 不属于该空间；未登记，零写。')
+      const verifyExchangeRef = exchangeRef === null ? null : id => {
+        const known = exchange.getStatus(target.space.id).exchanges.some(item => item.exchangeId === id)
+        if (!known) throw new JointSourceError('EXCHANGE_NOT_FOUND', '交流记录 ' + id + ' 不属于该空间；未登记，零写。')
       }
-      const evidence = jointSource.recordEvidence({
-        spaceId: target.space.id, mainKey: main.key, mainNumber: main.number,
-        jointId: args.jointId, repoKey: String(args.repo).trim(), command: args.command, exitCode: args.exitCode,
-        commit: String(args.commit).trim(), summary: args.summary ?? null, path: args.path ?? null, exchangeRef,
+      return handbackJointEvidence({
+        space: target.space, intake: target.intake, agent: exec.agent,
+        workspaceRegistry: svc('workspaceRegistry'), sessionController: svc('sessionController'), intakeStore,
+        jointSource, candidateStore,
+        repoKey: args.repo, jointId: args.jointId, command: args.command, exitCode: args.exitCode,
+        commit: args.commit, summary: args.summary ?? null, path: args.path ?? null, exchangeRef, verifyExchangeRef, signal: exec.signal,
       })
-      return { evidence }
     },
   }))
 
@@ -2538,6 +2544,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     },
     async execute(args, exec) {
       const target = resolveFinalCandidateTarget({ store, intakeStore, workspaceRegistry: ctx.workspaceRegistry, agent: exec.agent, reference: args.main })
+      if (!canActInSpace(target.space.id)) throw new JointSourceError('SPACE_NOT_ACTIVE', 'Hive 或该空间已暂停或停用，未声明无需联调。')
       const main = { key: target.intake.repoKey, number: target.intake.number }
       const declaration = jointSource.declareNoJoint({ spaceId: target.space.id, mainKey: main.key, mainNumber: main.number, reason: args.reason })
       return { declaration }
@@ -2651,9 +2658,19 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     },
   }))
 
+  // Integration operations act on one executed issue record (a planned child); the root
+  // main ticket stays the iteration owner and is never itself merged or closed here.
+  const resolveExecutedIssueTarget = reference => {
+    const ref = parseIssueReference(reference)
+    const intake = intakeStore.getTakeover(ref)
+    if (!intake) throw new Error(`工单 ${ref.owner}/${ref.repo}#${ref.number} 尚未被 Hive 接管，不能执行集成操作。`)
+    const space = store.getSpace(intake.spaceId)
+    if (!space) throw new Error('工单所属空间不存在，不能执行集成操作。')
+    return { space, intake }
+  }
   svc('tools').register(defineTool({
     name: 'hive_create_execution_pr',
-    description: 'Create the ONE execution PR for a reviewed, settled execution branch into its registered iteration integration branch. Requires a passed independent review and an active iteration; never merges and never targets the official branch. Only call from the registered manager main session of the space that took over the main issue.',
+    description: 'Create the ONE execution PR for a reviewed, settled execution branch into its registered iteration integration branch. Requires a passed independent review and an active iteration; never merges and never targets the official branch. Call from the registered manager main session of the space that took over the main issue, or from the current repository owner for its own repository while the manager session is verifiably idle.',
     parameters: {
       main: { type: 'string', required: true, description: 'Main issue reference: owner/repo#N or https://github.com/owner/repo/issues/N' },
     },
@@ -2662,7 +2679,12 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       render: (_args, value) => [{ type: 'text', text: '执行 PR ' + (value.record?.repoKey ?? '') + (value.record?.pullRequest ? ' #' + value.record.pullRequest.number : ' ' + (value.record?.status ?? '')) }],
     },
     async execute(args, exec) {
-      const target = resolveFinalCandidateTarget({ store, intakeStore, workspaceRegistry: ctx.workspaceRegistry, agent: exec.agent, reference: args.main })
+      const target = resolveExecutedIssueTarget(args.main)
+      if (!canActInSpace(target.space.id)) throw new Error('Hive 或该空间已暂停或停用，未创建执行 PR。')
+      await authorizeRepoToolCall({
+        space: target.space, intake: target.intake, agent: exec.agent, expectedRepoKey: target.intake.repoKey,
+        workspaceRegistry: svc('workspaceRegistry'), sessionController: svc('sessionController'), intakeStore, signal: exec.signal,
+      })
       return createExecutionPr({
         space: target.space,
         intake: target.intake,
@@ -2678,7 +2700,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
 
   svc('tools').register(defineTool({
     name: 'hive_merge_execution_pr',
-    description: 'Merge ONE execution PR into its iteration integration branch through the protected-merge contract (protection rules, checks, trial merge, real merge commit readback). Refused merges are recorded for conflict routing; it never merges into the official branch and never closes issues. Only call from the registered manager main session.',
+    description: 'Merge ONE execution PR into its iteration integration branch through the protected-merge contract (protection rules, checks, trial merge, real merge commit readback). Refused merges are recorded for conflict routing; it never merges into the official branch and never closes issues. Call from the registered manager main session, or from the current repository owner for its own repository while the manager session is verifiably idle.',
     parameters: {
       main: { type: 'string', required: true, description: 'Main issue reference: owner/repo#N or https://github.com/owner/repo/issues/N' },
     },
@@ -2687,7 +2709,12 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       render: (_args, value) => [{ type: 'text', text: '集成合入 ' + (value.record?.repoKey ?? '') + ' ' + (value.record?.status ?? '') }],
     },
     async execute(args, exec) {
-      const target = resolveFinalCandidateTarget({ store, intakeStore, workspaceRegistry: ctx.workspaceRegistry, agent: exec.agent, reference: args.main })
+      const target = resolveExecutedIssueTarget(args.main)
+      if (!canActInSpace(target.space.id)) throw new Error('Hive 或该空间已暂停或停用，未执行受保护合入。')
+      await authorizeRepoToolCall({
+        space: target.space, intake: target.intake, agent: exec.agent, expectedRepoKey: target.intake.repoKey,
+        workspaceRegistry: svc('workspaceRegistry'), sessionController: svc('sessionController'), intakeStore, signal: exec.signal,
+      })
       return mergeExecutionPr({
         space: target.space,
         intake: target.intake,
@@ -2709,7 +2736,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
 
   svc('tools').register(defineTool({
     name: 'hive_settle_integration_merge',
-    description: 'Re-verify ONE protected integration merge against real GitHub state and close the child issue ONLY from the real merge receipt and events. Unknown or mismatched state never closes the issue. Only call from the registered manager main session.',
+    description: 'Re-verify ONE protected integration merge against real GitHub state and close the child issue ONLY from the real merge receipt and events. Unknown or mismatched state never closes the issue. Call from the registered manager main session, or from the current repository owner for its own repository while the manager session is verifiably idle.',
     parameters: {
       main: { type: 'string', required: true, description: 'Main issue reference: owner/repo#N or https://github.com/owner/repo/issues/N' },
       mergeId: { type: 'string', required: true, description: 'Integration merge record id returned by hive_merge_execution_pr' },
@@ -2719,7 +2746,12 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       render: (_args, value) => [{ type: 'text', text: '子单结算 ' + (value.record?.repoKey ?? '') + ' ' + (value.record?.status ?? '') }],
     },
     async execute(args, exec) {
-      const target = resolveFinalCandidateTarget({ store, intakeStore, workspaceRegistry: ctx.workspaceRegistry, agent: exec.agent, reference: args.main })
+      const target = resolveExecutedIssueTarget(args.main)
+      if (!canActInSpace(target.space.id)) throw new Error('Hive 或该空间已暂停或停用，未结算子单。')
+      await authorizeRepoToolCall({
+        space: target.space, intake: target.intake, agent: exec.agent, expectedRepoKey: target.intake.repoKey,
+        workspaceRegistry: svc('workspaceRegistry'), sessionController: svc('sessionController'), intakeStore, signal: exec.signal,
+      })
       return settleIntegrationMerge({
         space: target.space,
         intake: target.intake,
@@ -2733,6 +2765,43 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         exec: execFileAsync,
         env: process.env,
       })
+    },
+  }))
+  svc('tools').register(defineTool({
+    name: 'hive_organize_owner_integration',
+    description: 'Organize in-repository integration for a business ticket that is both a subordinate of an iteration and a repository-level summary: the current repository owner integrates its reviewed, checks-passed lower candidates into the round temporary integration branch in one batch and receives a receipt-backed report. Only the current repository owner may call, only for its own bound repository, and only while the registered manager session is verifiably idle. Failed checks or missing evidence never merge; a blocked integration stops later writes; integration never replaces formal delivery or authorizes the long-lived branch.',
+    parameters: {
+      summary: { type: 'string', required: true, description: 'Business summary issue reference: owner/repo#N or https://github.com/owner/repo/issues/N (must be both a planned subordinate and a summary of lower tickets)' },
+      candidates: { type: 'array', items: { type: 'string' }, description: 'Optional subset of lower execution issue references under this summary in the owner repository; omitted or empty means every eligible lower candidate in plan order.' },
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true, properties: { report: { type: 'object', additionalProperties: true, required: true } } },
+      render: (_args, { report }) => [{ type: 'text', text: [
+        `负责人仓内集成 ${report.summary?.key ?? ''} · ${report.branch?.name ?? '未登记分支'} · 新合入 ${report.integrated?.filter(item => item.status === 'merged').length ?? 0} · 已合入 ${report.integrated?.filter(item => item.status === 'already-integrated').length ?? 0} · 拒绝 ${report.refused?.length ?? 0}`,
+        report.stopped ? `已停止后续合入：${report.stopped.key} · ${report.stopped.code}` : null,
+        report.formalDelivery?.note ?? null,
+      ].filter(Boolean).join('\n') }],
+    },
+    async execute(args, exec) {
+      if (!lifecycle.canAct()) throw new Error('Hive 已停用或待人工继续，未组织负责人仓内集成。')
+      const ref = parseIssueReference(args.summary)
+      const existing = intakeStore.getTakeover(ref)
+      if (!existing) throw new Error(`工单 ${ref.owner}/${ref.repo}#${ref.number} 尚未被 Hive 接管，不能组织负责人仓内集成。`)
+      const space = store.listSpaces().find(item => item.id === existing.spaceId)
+      if (!space) throw new Error('汇总工单所属空间不存在，未组织负责人仓内集成。')
+      if (!canActInSpace(space.id)) throw new Error('该空间已暂停或停用，未组织负责人仓内集成。')
+      const authority = await authorizeOwnerRepoAction({
+        space, agent: exec.agent, workspaceRegistry: svc('workspaceRegistry'), sessionController: svc('sessionController'),
+        intakeStore, intake: existing, expectedRepoKey: existing.repoKey, signal: exec.signal,
+      })
+      const report = await organizeOwnerIntegration({
+        space, summaryIntake: existing, candidates: args.candidates, authority,
+        intakeStore, executionStore, reviewStore, iterationStore,
+        prStore: executionPrStore, mergeStore, conflictStore, reworkStore,
+        mergeAdapter: mergeAdapter(), evidenceGate: reviewEvidenceGate,
+        exec: execFileAsync, env: process.env, signal: exec.signal,
+      })
+      return { report }
     },
   }))
   // #44: executing the planned rework is the only writer that reopens the invalidated
@@ -2874,7 +2943,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         listSpaces: () => store.listSpaces(),
         workspaceRegistry: ctx.workspaceRegistry,
         intakeStore, candidateStore, mainSettleStore,
-        mergeAdapter: mergeAdapter(),
+        mergeAdapter: mergeAdapter(), jointSource,
       })
     },
   }))
@@ -2914,7 +2983,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         return deliverApprovedRepo({
           ...target, intakeStore, repoKey: args.repo.trim(),
           candidateStore, reviewStore, mainSettleStore,
-          mergeAdapter: mergeAdapter(), issueAdapter: issueAdapter(), exec: execFileAsync,
+          mergeAdapter: mergeAdapter(), issueAdapter: issueAdapter(), exec: execFileAsync, jointSource,
         })
       }
       const argMainRef = parseIssueReference(args.main)
@@ -2928,7 +2997,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       return deliverApprovedRepo({
         space, intake, intakeStore, repoKey: directive.basis.repo,
         candidateStore, reviewStore, mainSettleStore,
-        mergeAdapter: mergeAdapter(), issueAdapter: issueAdapter(), exec: execFileAsync,
+        mergeAdapter: mergeAdapter(), issueAdapter: issueAdapter(), exec: execFileAsync, jointSource,
         receiptBasis: directive.basis,
         receiptDeps: {
           store, executionStore,
@@ -2968,7 +3037,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         const { intake, space } = resolveMainTarget({ store, intakeStore, workspaceRegistry: ctx.workspaceRegistry, agent: exec.agent, reference: args.main })
         const settlement = await settleMainIssue({
           space, intake, intakeStore, candidateStore, mainSettleStore,
-          mergeAdapter: mergeAdapter(), issueAdapter: issueAdapter(), exec: execFileAsync,
+          mergeAdapter: mergeAdapter(), issueAdapter: issueAdapter(), exec: execFileAsync, jointSource,
         })
         return cleanupAfterSettlement(space, intake, settlement)
       }
@@ -2982,7 +3051,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       const { intake, space } = resolveMainTarget({ store, intakeStore, workspaceRegistry: ctx.workspaceRegistry, agent, reference: args.main })
       return settleMainIssue({
         space, intake, intakeStore, candidateStore, mainSettleStore,
-        mergeAdapter: mergeAdapter(), issueAdapter: issueAdapter(), exec: execFileAsync,
+        mergeAdapter: mergeAdapter(), issueAdapter: issueAdapter(), exec: execFileAsync, jointSource,
         receiptBasis: directive.basis,
         receiptDeps: {
           store, executionStore,
@@ -3066,6 +3135,9 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       const ref = parseIssueReference(args.reference)
       const existing = intakeStore.getTakeover(ref)
       if (!existing) throw new Error(`工单 ${ref.owner}/${ref.repo}#${ref.number} 尚未被 Hive 接管，不能开始审查。`)
+      const caller = callerSessionId(exec.agent)
+      const candidateSpace = store.listSpaces().find(item => item.id === existing.spaceId)
+      const ownerCaller = candidateSpace && allSpaceRepos(candidateSpace).some(repo => repo?.owner?.sessionId === caller)
       let space
       if (existing.standalone) {
         // A standalone review is launched by its business owner (or explicitly by
@@ -3076,6 +3148,16 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
           agent: exec.agent,
           existing,
         }).space
+      } else if (ownerCaller) {
+        // Current repository owner may initiate an independent review for its own repository
+        // only while the registered manager session is verifiably idle (#180 / M8).
+        const authority = await authorizeOwnerRepoAction({
+          space: candidateSpace, agent: exec.agent, workspaceRegistry: svc('workspaceRegistry'),
+          sessionController: svc('sessionController'), intakeStore, intake: existing,
+          expectedRepoKey: ref.repoKey, signal: exec.signal,
+        })
+        space = candidateSpace
+        if (authority.repoKey !== ref.repoKey) throw new Error('负责人只能为自己绑定的仓库发起独立审查。')
       } else {
         space = assertSpaceManagerSession({
           listSpaces: () => store.listSpaces(),

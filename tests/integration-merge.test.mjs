@@ -7,6 +7,7 @@ import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { openIntegrationMergeStore } from '../plugin/dsh-ghost-hive/lib/integration-merge-store.js'
 import { mergeExecutionPr, IntegrationMergeError, protectedMergeTargetGate, integrationMergeGate } from '../plugin/dsh-ghost-hive/lib/integration-merge.js'
+import { organizeOwnerIntegration } from '../plugin/dsh-ghost-hive/lib/integration/owner-organizer.js'
 import { createGhIntegrationMergeAdapter } from '../plugin/dsh-ghost-hive/lib/integration-merge-adapter.js'
 import { reviewEvidenceGate } from '../plugin/dsh-ghost-hive/lib/review.js'
 import { openIterationStore } from '../plugin/dsh-ghost-hive/lib/iteration-store.js'
@@ -348,6 +349,53 @@ function mergeArgs(scene, overrides = {}) {
 
 async function rejectsWith(promise, code) {
   await assert.rejects(promise, error => error?.code === code)
+}
+
+/** One organizer-facing adapter routes each candidate/PR to its own fixture adapter while sharing one remote tip. */
+function candidateDispatchAdapter(entries) {
+  let last = null
+  const byPr = number => entries.find(entry => entry.prNumber === number)?.adapter
+  const byCandidate = candidateCommit => entries.find(entry => entry.candidateCommit === candidateCommit)?.adapter
+  return {
+    async authenticate(request) { return entries[0].adapter.authenticate(request) },
+    async readPr(request) { return byPr(request.number).readPr(request) },
+    async readProtection(request) { return entries[0].adapter.readProtection(request) },
+    async readCheckConclusions(request) { return byCandidate(request.sha).readCheckConclusions(request) },
+    async inspectIntegrationTip(request) { return entries[0].adapter.inspectIntegrationTip(request) },
+    async trialMerge(request) { return byCandidate(request.candidateCommit).trialMerge(request) },
+    async readMergeParents(request) { return (last ?? entries[0]).adapter.readMergeParents(request) },
+    async merge(request) {
+      const target = byCandidate(request.candidateCommit)
+      const result = await target.merge(request)
+      last = entries.find(entry => entry.adapter === target)
+      return result
+    },
+  }
+}
+
+function ownerHierarchyRecords({ space, first, second }) {
+  const repoKey = first.intake.repoKey
+  const key = number => `${repoKey}#${number}`
+  const items = [
+    { key: key(14), repoKey, number: 14, role: 'root', summary: true, parentKey: null, included: true, title: '协调主单' },
+    { key: key(20), repoKey, number: 20, role: 'summary', summary: true, parentKey: key(14), included: true, title: '业务汇总单' },
+    { key: key(21), repoKey, number: 21, role: 'child', summary: false, parentKey: key(20), included: true, title: first.intake.title },
+    { key: key(22), repoKey, number: 22, role: 'child', summary: false, parentKey: key(20), included: true, title: second.intake.title },
+  ]
+  const base = { spaceId: space.id, repoKey, mainSessionId: 'session-main-1', activity: [] }
+  const root = { ...base, id: `intake-${repoKey}-14`, number: 14, role: 'root', parentKey: null, plan: { version: 1, items }, title: '协调主单' }
+  const summary = { ...base, id: `intake-${repoKey}-20`, number: 20, role: 'summary', parentKey: key(14), directParentKey: key(14), title: '业务汇总单' }
+  const leaf = intake => ({ ...intake, role: 'child', directParentKey: key(20), scope: { state: 'active' } })
+  return { records: [root, summary, leaf(first.intake), leaf(second.intake)], summary, root }
+}
+
+function ownerAuthorityFor(space) {
+  return {
+    kind: 'repo-owner', ownerId: 'owner-1', ownerSessionId: 'session-owner-1', ownerRole: 'repo-owner',
+    repoKey: 'github.com/acme-org/service',
+    repo: { ...space.repo, owner: { ...space.repo.owner, sessionId: 'session-owner-1' } },
+    managerSessionId: 'session-main-1', managerState: 'idle', verifiedAt: '2026-12-25T00:00:00.000Z',
+  }
 }
 
 test('merge store round-trips pending and merged records and rejects invalid documents', () => {
@@ -826,4 +874,90 @@ test('a reverification mark built with the official store API refuses the merge'
   const { adapter } = makeMergeAdapter({ iteration: scene.iteration, branch: scene.prepared.record.branch, candidateCommit: scene.candidateCommit, overrides: { prNumber: scene.prRecord.pr.number } })
   await rejectsWith(mergeExecutionPr(mergeArgs(scene, { mergeAdapter: adapter })), 'REVIEW_REVERIFICATION_PENDING')
   assert.equal(scene.mergeStore.list().length, 0)
+})
+
+test('owner organization integrates reviewed lower candidates into the same temporary branch with target-advance impact rerun and a receipt-backed report', async t => {
+  const scene = await setupReviewedExecution(t, { number: 21, file: 'shared.js', content: 'export const a = 1\n' })
+  const second = await prepareSecondIssue(scene, { number: 22, title: '第二下级候选', file: 'shared.js', content: 'export const a = 1\nexport const b = 2\n' })
+  const devBefore = (await git(scene.fixture.remote, ['rev-parse', 'refs/heads/dev'])).stdout.trim()
+  const mainBefore = (await git(scene.fixture.remote, ['rev-parse', 'refs/heads/main'])).stdout.trim()
+  const checkoutBefore = (await git(scene.fixture.checkout, ['rev-parse', 'HEAD'])).stdout.trim()
+  const firstAdapter = makeMergeAdapter({ iteration: scene.iteration, branch: scene.prepared.record.branch, candidateCommit: scene.candidateCommit, overrides: { prNumber: scene.prRecord.pr.number } })
+  const secondAdapter = makeMergeAdapter({ iteration: scene.iteration, branch: second.prepared.record.branch, candidateCommit: second.candidateCommit, remote: firstAdapter.shared, overrides: { prNumber: second.prRecord.pr.number } })
+  const dispatch = candidateDispatchAdapter([
+    { adapter: firstAdapter.adapter, prNumber: scene.prRecord.pr.number, candidateCommit: scene.candidateCommit },
+    { adapter: secondAdapter.adapter, prNumber: second.prRecord.pr.number, candidateCommit: second.candidateCommit },
+  ])
+  const hierarchy = ownerHierarchyRecords({ space: scene.space, first: { intake: scene.intake }, second: { intake: second.intake } })
+  const report = await organizeOwnerIntegration({
+    space: scene.space, summaryIntake: hierarchy.summary, authority: ownerAuthorityFor(scene.space),
+    intakeStore: { listTakeovers: () => hierarchy.records },
+    executionStore: scene.executionStore, reviewStore: scene.reviewStore, iterationStore: scene.iterationStore,
+    prStore: scene.prStore, mergeStore: scene.mergeStore, mergeAdapter: dispatch,
+    conflictStore: null, reworkStore: null, evidenceGate: reviewEvidenceGate, exec: scene.exec, env: scene.env,
+  })
+  assert.deepEqual(report.selected, ['github.com/acme-org/service#21', 'github.com/acme-org/service#22'])
+  assert.equal(report.refused.length, 0)
+  assert.equal(report.stopped, null)
+  assert.deepEqual(report.integrated.map(item => item.status), ['merged', 'merged'])
+  assert.equal(report.integrated[0].receipt.readBackVerified, true)
+  assert.equal(report.integrated[0].receipt.mergeCommit, report.integrated[0].mergeCommit)
+  assert.equal(report.integrated[0].checks.rerun.length, 0)
+  assert.equal(report.integrated[0].checks.reused.length, 1)
+  assert.equal(report.integrated[1].checks.rerun.length, 1)
+  assert.equal(report.integrated[1].checks.rerun[0].command, 'node --version')
+  assert.equal(report.integrated[1].checks.rerun[0].exitCode, 0)
+  assert.equal(report.integrated[1].checks.affectedBy[0].issueKey, 'github.com/acme-org/service#21')
+  assert.deepEqual(report.integrated[1].checks.affectedBy[0].overlap, ['shared.js'])
+  // Both candidates reuse the one registered temporary iteration branch and advance its tip in order.
+  assert.equal(report.branch.reused, true)
+  assert.equal(report.branch.iterationId, scene.iteration.id)
+  assert.equal(report.branch.name, scene.iteration.branch)
+  assert.equal(report.branch.tipBefore, scene.iteration.integrationCommit)
+  assert.equal(report.branch.tipAfter, report.integrated[1].mergeCommit)
+  assert.equal(report.branch.tipAfter, firstAdapter.shared.tip)
+  assert.equal(report.integrated[1].receipt.baseTipBefore, report.integrated[0].mergeCommit)
+  assert.equal(scene.iterationStore.getById(scene.iteration.id).integrationCommit, report.branch.tipAfter)
+  assert.equal(report.formalDelivery.authorized, false)
+  assert.equal(report.formalDelivery.completed, false)
+  assert.equal(firstAdapter.calls.merge, 1)
+  assert.equal(secondAdapter.calls.merge, 1)
+  assert.equal(scene.mergeStore.list().length, 2)
+  // Formal branches and the local main checkout were not touched by the owner integration.
+  assert.equal((await git(scene.fixture.remote, ['rev-parse', 'refs/heads/dev'])).stdout.trim(), devBefore)
+  assert.equal((await git(scene.fixture.remote, ['rev-parse', 'refs/heads/main'])).stdout.trim(), mainBefore)
+  assert.equal((await git(scene.fixture.checkout, ['rev-parse', 'HEAD'])).stdout.trim(), checkoutBefore)
+  assert.equal((await git(scene.fixture.checkout, ['status', '--porcelain=v1'])).stdout.trim(), '')
+})
+
+test('owner organization refuses an unpassed candidate without merging and still integrates a later passed candidate', async t => {
+  const scene = await setupReviewedExecution(t, { number: 21, file: 'first.js', content: 'export const first = true\n', passReview: false })
+  const second = await prepareSecondIssue(scene, { number: 22, title: '后位通过候选', file: 'second.js', content: 'export const second = true\n' })
+  const firstAdapter = makeMergeAdapter({ iteration: scene.iteration, branch: scene.prepared.record.branch, candidateCommit: scene.candidateCommit, overrides: { prNumber: scene.prRecord.pr.number } })
+  const secondAdapter = makeMergeAdapter({ iteration: scene.iteration, branch: second.prepared.record.branch, candidateCommit: second.candidateCommit, remote: firstAdapter.shared, overrides: { prNumber: second.prRecord.pr.number } })
+  const dispatch = candidateDispatchAdapter([
+    { adapter: firstAdapter.adapter, prNumber: scene.prRecord.pr.number, candidateCommit: scene.candidateCommit },
+    { adapter: secondAdapter.adapter, prNumber: second.prRecord.pr.number, candidateCommit: second.candidateCommit },
+  ])
+  const hierarchy = ownerHierarchyRecords({ space: scene.space, first: { intake: scene.intake }, second: { intake: second.intake } })
+  const report = await organizeOwnerIntegration({
+    space: scene.space, summaryIntake: hierarchy.summary, authority: ownerAuthorityFor(scene.space),
+    intakeStore: { listTakeovers: () => hierarchy.records },
+    executionStore: scene.executionStore, reviewStore: scene.reviewStore, iterationStore: scene.iterationStore,
+    prStore: scene.prStore, mergeStore: scene.mergeStore, mergeAdapter: dispatch,
+    conflictStore: null, reworkStore: null, evidenceGate: reviewEvidenceGate, exec: scene.exec, env: scene.env,
+  })
+  assert.equal(report.integrated.length, 1)
+  assert.equal(report.integrated[0].key, 'github.com/acme-org/service#22')
+  assert.equal(report.integrated[0].status, 'merged')
+  assert.equal(report.refused.length, 1)
+  assert.equal(report.refused[0].key, 'github.com/acme-org/service#21')
+  assert.equal(report.refused[0].code, 'REVIEW_NOT_PASSED')
+  assert.equal(report.refused[0].merged, false)
+  assert.equal(firstAdapter.calls.merge, 0)
+  assert.equal(secondAdapter.calls.merge, 1)
+  assert.equal(scene.mergeStore.list().length, 1)
+  assert.equal(scene.mergeStore.list()[0].issueKey, 'github.com/acme-org/service#22')
+  assert.equal(report.branch.tipAfter, report.integrated[0].mergeCommit)
+  assert.equal(scene.reviewStore.getByExecution(scene.execution.id).status, 'in-review')
 })

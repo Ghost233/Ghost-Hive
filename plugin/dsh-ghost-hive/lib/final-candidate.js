@@ -9,6 +9,9 @@ import { reviewEvidenceGate } from './review.js'
 import { reworkDeliveryGate } from './downstream-rework.js'
 import { repositoryKey } from './multi-repo.js'
 import { mainIssueIdentity } from './worktree.js'
+import { evaluateJointCoverage, jointRepoView, resolvePinnedCommit } from './joint/evaluate.js'
+
+export { resolvePinnedCommit }
 
 const execFileAsync = promisify(execFile)
 const candidateChains = new Map()
@@ -155,106 +158,14 @@ function planFingerprintOf(trusted) {
   return items.join('\n')
 }
 
-/**
- * Joint coverage from the single trusted registry (#34-aligned records). Scenarios come only
- * from REGISTERED agreements of this exact space+main; each agreement's evidence is read bound
- * to that agreement's persistent id, so same-id records from another space/main/round or a
- * cancelled-and-re-registered agreement can never satisfy this round — even at the same SHA.
- * Local evidence must equal the pinned headCommit; another repository's entry is verified
- * against its CURRENT pinned commit obtained through the trusted jointSource with the full
- * space/main scope. A MISSING source cannot prove "no agreement": the result stays unknown and
- * completion is impossible; an explicitly empty registry proves none and direct delivery is
- * allowed.
- */
-/**
- * Resolve another repository's CURRENT pinned commit for one space+main. The host may inject an
- * explicit lookup on the joint source (isolated tests, special environments); otherwise the
- * trusted candidate ledger is queried live. Only a prepared candidate counts as pinned by
- * default: a not-yet-verified candidate is not a trustworthy pin, so the joint gate stays
- * 待核实 instead of silently passing. Records of another space, main or repository never match.
- */
-export async function resolvePinnedCommit({ jointSource = null, candidateStore = null, spaceId, mainKey = null, mainNumber, repoKey, preferPrepared = true }) {
-  if (jointSource && typeof jointSource.pinnedCommit === 'function') {
-    return await jointSource.pinnedCommit({ spaceId, mainKey, mainNumber, repoKey })
-  }
-  const records = typeof candidateStore?.list === 'function' ? candidateStore.list() : []
-  const matches = records.filter(item => item && item.spaceId === spaceId && item.mainNumber === mainNumber && item.repoKey === repoKey)
-  if (matches.length === 0) return null
-  if (!preferPrepared) return matches[matches.length - 1].headCommit
-  const prepared = matches.filter(item => item.status === 'prepared')
-  return prepared.length > 0 ? prepared[prepared.length - 1].headCommit : null
-}
-async function evaluateJoint({ jointSource, candidateStore, spaceId, mainKey, mainNumber, repoKey, headCommit, planRepoKeys }) {
-  if (!jointSource || typeof jointSource.listAgreements !== 'function') {
-    return { expectations: [], complete: false, unknown: true, reason: '联调约定登记入口缺失，无法证明无约定' }
-  }
-  const agreements = jointSource.listAgreements({ spaceId, mainKey, mainNumber })
-  if (agreements.length === 0) {
-    // Zero agreements only means "no joint work" when the trusted plan cannot span repositories,
-    // or when the manager explicitly declared it. Otherwise it is UNKNOWN: an unregistered
-    // joint must never read as verified.
-    const declared = typeof jointSource.listNoJointDeclarations === 'function'
-      ? jointSource.listNoJointDeclarations({ spaceId, mainKey, mainNumber })
-      : []
-    if (declared.length === 0 && planRepoKeys.size > 1) {
-      return { expectations: [], complete: false, unknown: true, reason: '多仓计划尚未登记联调约定，也未明确声明无需联调' }
-    }
-    return { expectations: [], complete: true }
-  }
-  const evaluated = []
-  for (const agreement of agreements) {
-    const expectation = { id: agreement.jointId, summary: agreement.summary, repos: agreement.repos }
-    const inScope = agreement.repos.every(target => planRepoKeys.has(target))
-    if (!inScope) {
-      evaluated.push({ ...expectation, verified: false, covered: false, reason: '超出 #19 可信计划的约定范围' })
-      continue
-    }
-    const evidenceList = typeof jointSource.listEvidence === 'function'
-      ? jointSource.listEvidence({ spaceId, mainKey, mainNumber, agreementId: agreement.id })
-      : []
-    const usable = evidenceList.filter(entry => entry && entry.exitCode === 0 && typeof entry.commit === 'string' && COMMIT_RE.test(entry.commit)
-      && agreement.repos.includes(entry.repoKey))
-    const byRepo = new Map()
-    for (const target of agreement.repos) byRepo.set(target, usable.filter(item => item.repoKey === target))
-    const missing = agreement.repos.filter(target => byRepo.get(target).length === 0)
-    if (missing.length > 0) {
-      evaluated.push({ ...expectation, verified: false, covered: false, reason: '缺少 ' + missing.join(', ') + ' 的联调证据（或未绑定提交）' })
-      continue
-    }
-    let reason = null
-    let verified = true
-    let boundCommit = null
-    for (const target of agreement.repos) {
-      if (target === repoKey) {
-        const hit = byRepo.get(target).find(item => item.commit === headCommit)
-        if (!hit) {
-          verified = false
-          reason = '本仓证据绑定 ' + short(byRepo.get(target)[0].commit) + ' 与固定候选 ' + short(headCommit) + ' 不一致，待核实'
-        } else {
-          boundCommit = hit.commit
-        }
-        continue
-      }
-      const pinned = await resolvePinnedCommit({ jointSource, candidateStore, spaceId, mainKey, mainNumber, repoKey: target })
-      if (pinned === null || typeof pinned !== 'string') {
-        verified = false
-        reason = '尚未取得 ' + target + ' 该场景已固定的当前提交；待核实'
-      } else if (!byRepo.get(target).some(item => item.commit === pinned)) {
-        verified = false
-        reason = target + ' 证据绑定 ' + short(byRepo.get(target)[0].commit) + ' 与其固定候选 ' + short(pinned) + ' 不一致，待核实'
-      }
-    }
-    evaluated.push(verified
-      ? { ...expectation, verified: true, covered: true, boundCommit, reason: null }
-      : { ...expectation, verified: false, covered: false, reason })
-  }
-  return { expectations: evaluated, complete: evaluated.every(item => item.verified) }
-}
+// Joint coverage evaluation lives in ./joint/evaluate.js (#182): per-repository, version-bound,
+// phase-aware (pre-merge / post-delivery / unknown) and shared with main-settle settlement.
 
 function jointCoverageSnapshot(joint) {
   return JSON.stringify({
-    complete: joint.complete, unknown: joint.unknown === true,
-    expectations: joint.expectations.map(({ id, summary, repos, verified, boundCommit }) => ({ id, summary, repos, verified, boundCommit })),
+    complete: joint.complete, preMergeComplete: joint.preMergeComplete, postDeliveryComplete: joint.postDeliveryComplete,
+    allVerified: joint.allVerified, unknown: joint.unknown === true,
+    expectations: joint.expectations.map(({ id, summary, repos, phase, verified, boundCommit }) => ({ id, summary, repos, phase, verified, boundCommit })),
   })
 }
 
@@ -334,10 +245,15 @@ export function buildFinalCandidateBody({ mainRef, repoBinding, iteration, targe
   if (joint.expectations.length === 0 && !joint.unknown) lines.push('- 本范围已登记约定中无联调场景。')
   if (joint.unknown) lines.push('- ' + (joint.reason ? '联调状态待核实：' + joint.reason + '。' : '联调约定登记入口缺失：无法证明无约定，全部联调状态待核实。'))
   for (const expectation of joint.expectations) {
+    const phaseLabel = expectation.phase === 'post-delivery' ? '交付后联验' : expectation.phase === 'unknown' ? '适用性待核实（先核实前置或后置）' : '合入前联验'
     const state = expectation.verified
-      ? '已覆盖（本仓证据绑定固定候选 ' + short(expectation.boundCommit) + '）'
+      ? '已覆盖（' + (expectation.boundCommit ? '本仓证据绑定固定候选 ' + short(expectation.boundCommit) : '各仓证据均绑定对应固定候选') + '）'
       : '待核实（' + expectation.reason + '）'
-    lines.push('- 联调 ' + expectation.id + '：' + expectation.summary + ' → ' + state)
+    lines.push('- ' + phaseLabel + ' ' + expectation.id + '：' + expectation.summary + ' → ' + state)
+  }
+  const postExpectations = joint.expectations.filter(item => item.phase === 'post-delivery')
+  if (postExpectations.length > 0) {
+    lines.push('- 后置联验：' + (joint.postDeliveryComplete === true ? '全部已核实。' : '尚未全部核实；不阻止本仓先交付，但主单在后置联验完成前保持开启。'))
   }
   for (const gap of gaps) lines.push('- 缺口：' + gap)
   if (gaps.length === 0) lines.push('- 计划内执行单全部集成，无缺口。')
@@ -694,7 +610,7 @@ export async function assembleFinalCandidate({
       }
       const remoteDelivery = await readRemoteTip({ exec, worktreePath: repoWorkspace, remote: readUrl, branch: deliveryBranch })
       if (remoteDelivery.sha === plan.newHeadCommit) {
-        const liveJoint = await evaluateJoint({ jointSource, candidateStore, spaceId: space.id, mainKey: main.key, mainNumber: main.number, repoKey, headCommit: plan.newHeadCommit, planRepoKeys: planScopeOf(trusted).repoKeys })
+        const liveJoint = await evaluateJointCoverage({ jointSource, candidateStore, spaceId: space.id, mainKey: main.key, mainNumber: main.number, repoKey, headCommit: plan.newHeadCommit, planRepoKeys: planScopeOf(trusted).repoKeys })
         const reviewsStillUsable = snapshot.sources.every(source => reviewEvidenceGate(reviewStore.getByExecution(source.executionId), { candidate: source.candidateCommit }).usable)
         const reworkStillUsable = snapshot.sources.every(source => reworkGateFor({ reworkStore, space, main, issueKey: source.issueKey, evidenceIds: reworkEvidenceIdsOf(source) }).allowed)
         if (!reviewsStillUsable || !reworkStillUsable || JSON.stringify(liveJoint) !== JSON.stringify(snapshot.joint)) {
@@ -720,7 +636,7 @@ export async function assembleFinalCandidate({
       const liveTip = await readRemoteTip({ exec, worktreePath: repoWorkspace, remote: readUrl, branch: formalTarget })
      if (!liveTip.exists || liveTip.sha !== existing.targetTip) bodySceneShifted = true
       if (!bodySceneShifted) {
-        const currentJoint = await evaluateJoint({ jointSource, candidateStore, spaceId: space.id, mainKey: main.key, mainNumber: main.number, repoKey, headCommit: existing.headCommit, planRepoKeys: planScopeOf(trusted).repoKeys })
+        const currentJoint = await evaluateJointCoverage({ jointSource, candidateStore, spaceId: space.id, mainKey: main.key, mainNumber: main.number, repoKey, headCommit: existing.headCommit, planRepoKeys: planScopeOf(trusted).repoKeys })
         bodySceneShifted = JSON.stringify(currentJoint) !== JSON.stringify(existing.joint)
           || existing.sources.some(source => !reviewEvidenceGate(reviewStore.getByExecution(source.executionId), { candidate: source.candidateCommit }).usable)
           || existing.sources.some(source => !reworkGateFor({ reworkStore, space, main, issueKey: source.issueKey, evidenceIds: reworkEvidenceIdsOf(source) }).allowed)
@@ -807,7 +723,7 @@ export async function assembleFinalCandidate({
       }
       let jointShift = false
       try {
-        const reeval = await evaluateJoint({ jointSource, candidateStore, spaceId: space.id, mainKey: main.key, mainNumber: main.number, repoKey, headCommit: existing.headCommit, planRepoKeys: planScopeOf(trusted).repoKeys })
+        const reeval = await evaluateJointCoverage({ jointSource, candidateStore, spaceId: space.id, mainKey: main.key, mainNumber: main.number, repoKey, headCommit: existing.headCommit, planRepoKeys: planScopeOf(trusted).repoKeys })
         jointShift = jointCoverageSnapshot(reeval) !== jointCoverageSnapshot(existing.joint)
       } catch {
         jointShift = true
@@ -1063,7 +979,7 @@ export async function assembleFinalCandidate({
         risks.push('目标分支已前进：' + (advancedFiles.join(', ') || '（无文件）') + '；已按影响范围复验 ' + verification.rerun.length + ' 条命令，其余证据复用。')
       }
 
-      const jointFor = headCommit => evaluateJoint({
+      const jointFor = headCommit => evaluateJointCoverage({
         jointSource,
         candidateStore,
         spaceId: space.id,
@@ -1084,14 +1000,16 @@ export async function assembleFinalCandidate({
       const snapshotFor = joint => ({
         integrationHead: iteration.integrationCommit, targetTip: drift.targetTip, targetBaseCommit: iteration.baseCommit,
         sources, drift, verification, joint, risks, scene: sceneSpec, planFingerprint: planFingerprintOf(trusted),
-        gaps: [...gaps, ...joint.expectations.filter(item => !item.verified).map(item => `约定的联调场景 ${item.id}（${item.summary}）待核实：${item.reason}；不宣告完成。`)],
+        gaps: [...gaps, ...joint.expectations.filter(item => item.phase !== 'post-delivery' && !item.verified && item.blocksDelivery !== false).map(item => item.phase === 'unknown'
+          ? `联验场景 ${item.id}（${item.summary}）适用性未知：${item.reason}；先核实，不宣告完成。`
+          : `约定的联调场景 ${item.id}（${item.summary}）待核实：${item.reason}；不宣告完成。`)],
         complete: gaps.length === 0 && joint.complete,
       })
       for (const source of sources.filter(item => !item.settled)) {
         risks.push(source.issueKey + ' 的集成合并已登记但子单尚未按回执关闭；最终合入后需补核对。')
       }
       risks.push('最终合入正式分支需用户针对固定候选版本的明确授权（#46）；本候选不携带合入动作。')
-      risks.push('联调证据按仓登记并绑定固定候选提交，跨仓场景需在分仓审批（#47）时合并核对各仓候选。')
+      risks.push('联调证据按仓库和候选版本逐仓登记：合入前联验不足必须等待；交付后联验未完成不阻止本仓先交付，但主单保持开启；适用性未知先核实。')
       const buildBodyFor = (commit, snapshot) => buildFinalCandidateBody({ mainRef, repoBinding: issueRepo, iteration, targetBranch: formalTarget, headBranch: deliveryBranch, headCommit: commit, ...snapshot })
 
       if (existing?.status === 'prepared') {

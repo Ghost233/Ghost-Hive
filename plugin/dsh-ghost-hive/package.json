@@ -24,6 +24,8 @@
     "lib/authorization/*.js",
     "lib/permission/*.js",
     "lib/start/*.js",
+    "lib/integration/*.js",
+    "lib/joint/*.js",
     "cordis.patch.yml",
     "locale/*.json",
     "docs",
