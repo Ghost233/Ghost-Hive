@@ -4761,14 +4761,15 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         throw err
       }
       const verifyPendingRepairs = (space, intake) => {
-        const managerSessionId = exec?.agent?.id
+        const managerSessionId = exec?.agent?.session?.id
         if (typeof managerSessionId !== 'string' || managerSessionId.trim() === '') return []
+        const resolveManager = id => currentManagerSessionId(store.getSpace(id))
         const main = { spaceId: space.id, mainKey: intake.repoKey, mainNumber: intake.number }
         const verified = []
         for (const pending of listPendingPostDeliveryRepairs(postDeliveryRepairStore, main)) {
-          const assessed = assessPostDeliveryRepair({ repairStore: postDeliveryRepairStore, reviewStore, mainSettleStore, jointSource, candidateStore, repairId: pending.repairId, managerSessionId })
+          const assessed = assessPostDeliveryRepair({ repairStore: postDeliveryRepairStore, reviewStore, mainSettleStore, jointSource, candidateStore, repairId: pending.repairId, managerSessionId, resolveManager })
           if (!assessed.ok) continue
-          const done = verifyPostDeliveryRepair({ repairStore: postDeliveryRepairStore, reviewStore, mainSettleStore, jointSource, candidateStore, repairId: pending.repairId, managerSessionId, note: '主管调用整体交付核验时核对新证据版本绑定' })
+          const done = verifyPostDeliveryRepair({ repairStore: postDeliveryRepairStore, reviewStore, mainSettleStore, jointSource, candidateStore, repairId: pending.repairId, managerSessionId, resolveManager, note: '主管调用整体交付核验时核对新证据版本绑定' })
           verified.push(done.repair.id)
         }
         return verified

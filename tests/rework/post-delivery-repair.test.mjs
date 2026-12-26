@@ -263,6 +263,11 @@ test('验收1/2：修复候选、复审通过轮次、新交付候选与后置�
   assert.throws(() => verifyPostDeliveryRepair({ repairStore: scene.repairStore, reviewStore: scene.reviewStore, mainSettleStore: scene.mainSettleStore, jointSource: scene.jointSource, repairId, managerSessionId: MANAGER }), error => error.code === 'REPAIR_EVIDENCE_FAILED')
   const finalEvidence = scene.jointSource.recordEvidence({ ...MAIN, jointId: 'J-POST', repoKey: ALPHA, command: 'npm run joint', exitCode: 0, commit: NEW_CAND, summary: '修复后最终联验通过' })
   assert.throws(() => verifyPostDeliveryRepair({ repairStore: scene.repairStore, reviewStore: scene.reviewStore, mainSettleStore: scene.mainSettleStore, jointSource: scene.jointSource, repairId, managerSessionId: 'intruder-session' }), error => error.code === 'MANAGER_MISMATCH')
+  const successor = 'manager-after-handover'
+  const authority = { repairStore: scene.repairStore, reviewStore: scene.reviewStore, mainSettleStore: scene.mainSettleStore, jointSource: scene.jointSource, repairId, resolveManager: id => id === MAIN.spaceId ? successor : null }
+  assert.throws(() => verifyPostDeliveryRepair({ ...authority, managerSessionId: MANAGER }), { code: 'MANAGER_MISMATCH' })
+  assert.equal(assessPostDeliveryRepair({ ...authority, managerSessionId: successor }).ok, true)
+  assert.equal(assessPostDeliveryRepair({ ...authority, managerSessionId: MANAGER, resolveManager: () => null }).ok, false)
   const verified = verifyPostDeliveryRepair({ repairStore: scene.repairStore, reviewStore: scene.reviewStore, mainSettleStore: scene.mainSettleStore, jointSource: scene.jointSource, repairId, managerSessionId: MANAGER, note: '主管核对四版本一致', at: '2026-12-26T03:00:00.000Z' })
   assert.equal(verified.changed, true)
   const done = verified.repair

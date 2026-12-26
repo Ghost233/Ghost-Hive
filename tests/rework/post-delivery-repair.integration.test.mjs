@@ -362,8 +362,22 @@ test('复审阻断②：修复新最终 PR 回执丢失且列表暂空时不重�
   const alphaEv = await scene.tool('hive_record_joint_evidence').execute({ main: scene.mainRef, jointId: 'J-POST', repo: scene.alphaKey, command: 'npm run joint:post-delivery', exitCode: 0, commit: assembled.record.headCommit, summary: '修复后联验通过' }, mgrExec)
   assert.equal(alphaEv.evidence.exitCode, 0)
   await scene.tool('hive_record_joint_evidence').execute({ main: scene.mainRef, jointId: 'J-POST', repo: scene.betaKey, command: 'npm run joint:post-delivery', exitCode: 0, commit: betaOld.approval.candidateCommit, summary: 'beta 原版本联验' }, mgrExec)
-  const verifiedSettle = await scene.tool('hive_settle_main_issue').execute({ main: scene.mainRef }, mgrExec)
-  assert.equal(verifiedSettle.settled, true, JSON.stringify(verifiedSettle))
+  const successor = 'session-manager-successor'
+  const host = getHostEntry('dsh-ghost-hive')
+  host.store.replaceManagerSession({ spaceId: scene.spaceId, sessionId: successor, expectedSessionId: MANAGER_SESSION })
+  host.intakeStore.reassignMainSession({ spaceId: scene.spaceId, fromSessionId: MANAGER_SESSION, toSessionId: successor })
+  scene.sceneState.managerId = successor
+  scene.native.ensureSession(successor, scene.repos.service.checkout, { origin: 'manager' })
+  const settle = scene.tool('hive_settle_main_issue')
+  await assert.rejects(settle.execute({ main: scene.mainRef }, mgrExec), /主会话|主管|权限|授权/)
+  assert.equal(scene.mainIssueState(), 'open')
+  const replacement = scene.execAs(successor)
+  replacement.agent.session.readEvents = mgrExec.agent.session.readEvents
+  const verifiedSettle = await settle.execute({ main: scene.mainRef }, replacement)
+  assert.equal(verifiedSettle.settled, true, JSON.stringify(verifiedSettle.remainingReasons))
+  const completed = repairs(scene).find(item => item.repoKey === scene.alphaKey)
+  assert.equal(completed.openedBySessionId, MANAGER_SESSION)
+  assert.equal(completed.verification.verifiedBy, successor)
   assert.equal(scene.mainIssueState(), 'closed')
 })
 

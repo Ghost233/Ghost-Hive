@@ -346,7 +346,7 @@ export async function buildPostDeliveryRepairScene(options = {}) {
   const commands = new Map()
   const noop = () => {}
   const sceneState = { managerState: { running: false }, modelDecision: 'allow', modelReason: 'model approve', beforeModelReply: null, revokedSessions: new Set() }
-  const sessionsFor = name => (name === 'service' ? [MANAGER_SESSION] : (OWNER_NAMES[name] ? [OWNER_NAMES[name]] : [])).filter(id => !sceneState.revokedSessions.has(id))
+  const sessionsFor = name => (name === 'service' ? [sceneState.managerId ?? MANAGER_SESSION] : (OWNER_NAMES[name] ? [OWNER_NAMES[name]] : [])).filter(id => !sceneState.revokedSessions.has(id))
   const runtimeWorkspaces = new Map()
   const workspaceObjects = () => {
     const out = []

@@ -234,12 +234,14 @@ export function bindRepairReview({ repairStore, reviewStore, repairId, reviewId,
 }
 
 /** Pure verification against real stores; never trusts caller assertions about review pass or evidence. */
-export function assessPostDeliveryRepair({ repairStore, reviewStore, mainSettleStore, jointSource, candidateStore = null, repairId, managerSessionId = null }) {
+export function assessPostDeliveryRepair({ repairStore, reviewStore, mainSettleStore, jointSource, candidateStore = null, repairId, managerSessionId = null, resolveManager = null }) {
   const repair = repairStore.getById(repairId)
   if (!repair) return { ok: false, code: 'REPAIR_NOT_FOUND', detail: '增量修复记录不存在。' }
   if (repair.status === 'verified') return { ok: true, code: 'VERIFIED', repair }
   if (repair.status === 'cancelled') return { ok: false, code: 'REPAIRED_CANCELLED', detail: '增量修复已取消。' }
-  if (isText(repair.openedBySessionId) && managerSessionId !== null && managerSessionId !== repair.openedBySessionId) return { ok: false, code: 'MANAGER_MISMATCH', detail: '只有登记的空间主管可以核对本次修复的新证据。' }
+  // Keep the opener as history. The live authority is the manager of this space.
+  const manager = resolveManager ? resolveManager(repair.spaceId) : repair.openedBySessionId
+  if (managerSessionId !== null && (!isText(manager) || managerSessionId !== manager)) return { ok: false, code: 'MANAGER_MISMATCH', detail: '只有登记的空间主管可以核对本次修复的新证据。' }
   const candidate = repair.candidate
   if (!candidate) return { ok: false, code: 'CANDIDATE_NOT_BOUND', detail: '增量修复尚未绑定新候选和复审。' }
   const assignee = repair.continuity.assigneeSessionId
@@ -288,9 +290,9 @@ export function assessPostDeliveryRepair({ repairStore, reviewStore, mainSettleS
 }
 
 /** Manager checks version-bound review, new confirmed delivery and post-delivery passing evidence; marks repair verified only then. */
-export function verifyPostDeliveryRepair({ repairStore, reviewStore, mainSettleStore, jointSource, candidateStore = null, repairId, managerSessionId, note = '', at = new Date().toISOString() }) {
+export function verifyPostDeliveryRepair({ repairStore, reviewStore, mainSettleStore, jointSource, candidateStore = null, repairId, managerSessionId, resolveManager = null, note = '', at = new Date().toISOString() }) {
   if (!isText(managerSessionId)) throw new PostDeliveryRepairError('MANAGER_REQUIRED', '主管核对新证据必须带真实主管会话身份。')
-  const assessed = assessPostDeliveryRepair({ repairStore, reviewStore, mainSettleStore, jointSource, candidateStore, repairId, managerSessionId })
+  const assessed = assessPostDeliveryRepair({ repairStore, reviewStore, mainSettleStore, jointSource, candidateStore, repairId, managerSessionId, resolveManager })
   if (!assessed.ok) throw new PostDeliveryRepairError(assessed.code, assessed.detail)
   if (assessed.repair.status === 'verified') return { repair: assessed.repair, changed: false }
   const { repair, review, round, delivery, evidence, deliveryCandidateCommit, finalCandidate } = assessed
