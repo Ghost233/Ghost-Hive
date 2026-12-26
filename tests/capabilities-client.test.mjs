@@ -211,4 +211,3 @@ test('Inbox copies the exact delivery approval instruction', async () => {
   assert.deepEqual(clipboard, [command])
   assert.ok(h.findButton('已复制'))
 })
-

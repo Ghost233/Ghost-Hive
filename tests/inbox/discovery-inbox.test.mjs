@@ -33,4 +33,3 @@ test('inbox without a discovery ledger stays unchanged', () => {
   const snapshot = buildInboxSnapshot({})
   assert.deepEqual(snapshot.events, [])
 })
-

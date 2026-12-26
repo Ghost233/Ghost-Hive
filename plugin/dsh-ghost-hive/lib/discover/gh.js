@@ -65,4 +65,3 @@ export function createGhDiscoveryAdapter({ exec, enabled = () => true } = {}) {
     },
   }
 }
-
