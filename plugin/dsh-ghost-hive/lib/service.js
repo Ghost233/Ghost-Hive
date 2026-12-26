@@ -947,6 +947,18 @@ export class HiveRemoteService extends TypertRemoteService {
     } catch (error) { throw toRemoteError(error) }
   }
 
+  async setReviewCapacityDefault(value, signal) {
+    try {
+      if (!this.capacityService) throw new Error('容量服务未接入。')
+      return { settings: await this.capacityService.setDefaultReviewCapacity(value ?? null) }
+    } catch (error) { throw toRemoteError(error) }
+  }
+  async setReviewCapacityOverride(value, signal) {
+    try {
+      if (!this.capacityService) throw new Error('容量服务未接入。')
+      return { settings: await this.capacityService.setReviewOverrideCapacity(value ?? null) }
+    } catch (error) { throw toRemoteError(error) }
+  }
   async setCapacityPaused(paused, signal) {
     try {
       signal?.throwIfAborted()
@@ -957,7 +969,7 @@ export class HiveRemoteService extends TypertRemoteService {
   }
 }
 
-const REMOTE_EXPORTS = ['snapshot', 'inspectWorkspace', 'branches', 'createSpace', 'updateSpace', 'managerChat', 'deleteSpace', 'enableHomeRepo', 'bindWorkspace', 'setRepoDescriptionInitOnBind', 'updateRepository', 'board', 'capacity', 'setCapacityDefault', 'setCapacityOverride', 'setCapacityPaused', 'stopIssue', 'continueIssue', 'taskDetail', 'adjustTaskPriority', 'inbox', 'handoff', 'inboxDecide', 'inboxMarkRead', 'onboarding', 'completeOnboarding', 'skipOnboarding', 'capabilities', 'markInboxRead', 'actionAuthorization']
+const REMOTE_EXPORTS = ['snapshot', 'inspectWorkspace', 'branches', 'createSpace', 'updateSpace', 'managerChat', 'deleteSpace', 'enableHomeRepo', 'bindWorkspace', 'setRepoDescriptionInitOnBind', 'updateRepository', 'board', 'capacity', 'setCapacityDefault', 'setCapacityOverride', 'setReviewCapacityDefault', 'setReviewCapacityOverride', 'setCapacityPaused', 'stopIssue', 'continueIssue', 'taskDetail', 'adjustTaskPriority', 'inbox', 'handoff', 'inboxDecide', 'inboxMarkRead', 'onboarding', 'completeOnboarding', 'skipOnboarding', 'capabilities', 'markInboxRead', 'actionAuthorization']
 for (const method of REMOTE_EXPORTS) {
   Remote({ name: method })(HiveRemoteService.prototype[method], {
     name: method,

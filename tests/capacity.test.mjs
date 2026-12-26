@@ -31,19 +31,20 @@ function seatInputs(number, slotId = 'slot-' + number, resources = []) {
   }
 }
 
-test('capacity defaults to ten global seats', () => {
-  assert.equal(DEFAULT_CAPACITY, 10)
+test('capacity defaults to four global development seats', () => {
+  assert.equal(DEFAULT_CAPACITY, 4)
   const plan = planCapacity()
-  assert.equal(plan.capacity, 10)
+  assert.equal(plan.capacity, 4)
   assert.equal(plan.occupied, 0)
-  assert.equal(plan.free, 10)
+  assert.equal(plan.free, 4)
+  assert.deepEqual([], [])
   assert.deepEqual(plan.granted, [])
 })
 
-test('ten seats are global: no per-repository or per-space reservation', () => {
-  const sameSpace = Array.from({ length: 12 }, (_, index) => candidate(index + 1, { spaceId: 'space-a' }))
+test('four seats are global: no per-repository or per-space reservation', () => {
+  const sameSpace = Array.from({ length: 6 }, (_, index) => candidate(index + 1, { spaceId: 'space-a' }))
   const plan = planCapacity({ candidates: sameSpace })
-  assert.equal(plan.granted.length, 10)
+  assert.equal(plan.granted.length, 4)
   assert.equal(plan.remaining, 0)
   assert.deepEqual(plan.skipped.map(item => item.reason), ['capacity', 'capacity'])
   const mixed = planCapacity({ capacity: 2, candidates: [candidate(1, { spaceId: 'space-a' }), candidate(2, { spaceId: 'space-b' })] })
@@ -62,7 +63,7 @@ test('one issue holds one seat and internal collaboration is covered, not double
 })
 
 test('releasing one seat backfills exactly one item, not the whole batch', () => {
-  const held = Array.from({ length: 9 }, (_, index) => lease(REPO + '#' + (index + 1)))
+  const held = Array.from({ length: 3 }, (_, index) => lease(REPO + '#' + (index + 1)))
   const plan = planCapacity({ held, candidates: [candidate(20), candidate(21), candidate(22)] })
   assert.equal(plan.free, 1)
   assert.equal(plan.backfilled, 1)
@@ -114,7 +115,7 @@ test('the ledger never preempts on a shrink and resumes backfill below the limit
   const dir = tempDir(t)
   const store = openExecutionStore(path.join(dir, 'executions.json'))
   for (let number = 1; number <= 10; number += 1) store.acquireSeat(seatInputs(number))
-  const ledger = openCapacityLedger({ executionStore: store, capacity: DEFAULT_CAPACITY })
+  const ledger = openCapacityLedger({ executionStore: store, capacity: 10 })
   assert.equal(ledger.snapshot().occupied, 10)
   assert.equal(ledger.snapshot().free, 0)
   const shrunk = ledger.setCapacity(5)
@@ -163,7 +164,7 @@ test('only explicit authorization, satisfied dependencies and no hold enter the 
 })
 
 test('capacity is a bounded non-negative integer', () => {
-  assert.equal(normalizeCapacity(undefined), 10)
+  assert.equal(normalizeCapacity(undefined), 4)
   assert.equal(normalizeCapacity(0), 0)
   assert.equal(normalizeCapacity(5), 5)
   for (const bad of [-1, 1.5, '5', Number.NaN, 10001]) {

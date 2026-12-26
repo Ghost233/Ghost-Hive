@@ -12,6 +12,7 @@ import { openWorktreeStore } from '../plugin/dsh-ghost-hive/lib/worktree-store.j
 import { openLifecycleGate } from '../plugin/dsh-ghost-hive/lib/lifecycle-gate.js'
 import { createReminderService } from '../plugin/dsh-ghost-hive/lib/reminders.js'
 import { createConsultService } from '../plugin/dsh-ghost-hive/lib/consult.js'
+import { openReviewPool } from '../plugin/dsh-ghost-hive/lib/scheduler.js'
 
 function setup() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-hive-clear-'))
@@ -304,5 +305,30 @@ test('in-flight consult delivery and queued work cannot resurrect consults or ro
   assert.deepEqual(onDisk.replies, {})
   assert.deepEqual(onDisk.notices, {})
   assert.deepEqual(onDisk.orphanReplies, [])
+  fs.rmSync(env.root, { recursive: true, force: true })
+})
+
+test('confirmed clear also empties live and persisted review/adjudication occupancy', async () => {
+  const env = setup()
+  const reviewPool = openReviewPool({
+    filePath: path.join(env.stateDir, 'review-pool.json'), capacity: 2,
+    start: async () => ({ accepted: true }),
+  })
+  await reviewPool.submit({ workKey: 'review:github.com/acme/service#1', kind: 'initial-review', spaceId: env.space.id })
+  await reviewPool.submit({ workKey: 'adjudication:github.com/acme/service#2', kind: 'adjudication', spaceId: env.space.id })
+  assert.equal(reviewPool.snapshot().occupancy, 2)
+  const handler = createClearDataHandler({ store: env.store, stateDir: env.stateDir, userQuestions: env.userQuestions, reviewPool })
+  env.answer.value = CONFIRM_CLEAR_LABEL
+  const result = await handler({ rawInput: '', agent: { id: 'agent-1' }, signal: new AbortController().signal })
+  assert.equal(result.kind, 'success')
+  const live = reviewPool.snapshot()
+  assert.equal(live.occupancy, 0)
+  assert.deepEqual(live.entries, [])
+  assert.deepEqual(live.settlements, [])
+  const disk = JSON.parse(fs.readFileSync(path.join(env.stateDir, 'review-pool.json'), 'utf8'))
+  assert.deepEqual(disk.entries, [])
+  assert.deepEqual(disk.settlements, [])
+  assert.equal(disk.sequence, 0)
+  assert.equal(disk.capacity, 2)
   fs.rmSync(env.root, { recursive: true, force: true })
 })

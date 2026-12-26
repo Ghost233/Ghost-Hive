@@ -4,7 +4,9 @@
 // caller supplies the one dispatch entry (dispatchIssueExecution) and the
 // authorized ready queue is re-read from persisted intake records every tick.
 import { collectReadyQueue, partitionReadyQueue, spaceLifecycleHold } from './ready-queue.js'
-import { heldFromExecutions, normalizeCapacity, planCapacity } from './capacity.js'
+import fs from 'node:fs'
+import path from 'node:path'
+import { heldFromExecutions, normalizeCapacity, normalizeReviewCapacity, planCapacity, DEFAULT_CAPACITY, DEFAULT_REVIEW_CAPACITY } from './capacity.js'
 import { modelLimitGateOf, modelLimitEvidenceOf, sharedModelLimitGate, sharedModelLimitStateOf, modelLimitSourceKeyOf } from './model-limits.js'
 import { issueBatchStartAuthorization } from './batch-authorization.js'
 
@@ -82,7 +84,7 @@ export function openCapacityBackfill({
   executionStore,
   dispatch,
   deps = null,
-  capacity = 10,
+  capacity = DEFAULT_CAPACITY,
   paused = false,
   resourcesOf = () => [],
   resolveSpace = record => ({ id: record.spaceId, name: record.spaceName }),
@@ -416,4 +418,295 @@ export function openCapacityBackfill({
     }
   }
   return api
+}
+
+// Issue #218: global review/adjudication pool, separate from development.
+// A review occupies one slot while it is actually running and waiting for its
+// verdict. Adjudication and repair re-reviews outrank new initial reviews at
+// equal readiness; space boundaries never create private quotas. Lowering the
+// limit is non-preemptive: running work stays until its own settle record.
+export const REVIEW_WORK_KINDS = Object.freeze(['adjudication', 're-review', 'initial-review'])
+const REVIEW_PRIORITY = Object.freeze({ adjudication: 0, 're-review': 1, 'initial-review': 2 })
+
+export function reviewRank(kind) {
+  if (!(kind in REVIEW_PRIORITY)) throw new SchedulerError('REVIEW_KIND_INVALID', '未知审查工作类型：' + String(kind))
+  return REVIEW_PRIORITY[kind]
+}
+
+export function planReviewAdmission({ capacity = DEFAULT_REVIEW_CAPACITY, held = [], candidates = [], paused = false } = {}) {
+  const limit = normalizeReviewCapacity(capacity)
+  const active = new Map()
+  for (const lease of Array.isArray(held) ? held : []) {
+    if (!lease || typeof lease.workKey !== 'string' || lease.workKey === '') continue
+    if (lease.status !== undefined && !['running', 'starting', 'held'].includes(lease.status)) continue
+    if (!active.has(lease.workKey)) active.set(lease.workKey, lease)
+  }
+  const eligible = []
+  for (let index = 0; index < (Array.isArray(candidates) ? candidates.length : 0); index++) {
+    const candidate = candidates[index]
+    const workKey = typeof candidate?.workKey === 'string' ? candidate.workKey.trim() : ''
+    if (!workKey || !(candidate?.kind in REVIEW_PRIORITY)) continue
+    if (candidate.ready !== true) continue
+    const rank = reviewRank(candidate.kind)
+    if (active.has(workKey)) continue
+    const blocked = candidate.authorized === false || candidate.reviewBlocked === true || candidate.deferred === true
+    eligible.push({ candidate, workKey, rank, sequence: Number.isFinite(candidate.sequence) ? candidate.sequence : index, index,
+      blocked, blockReason: candidate.deferred === true ? (candidate.deferReasonCode ?? 'reviewer-unavailable') : 'not-authorized' })
+  }
+  // Rank first, then the persisted arrival sequence; Array order is the final
+  // deterministic tie-break. Queue positions are recomputed globally each tick.
+  eligible.sort((a, b) => a.rank - b.rank || a.sequence - b.sequence || a.index - b.index)
+  const free = paused ? 0 : Math.max(0, limit - active.size)
+  const granted = []
+  const waiting = []
+  for (const item of eligible) {
+    if (!item.blocked && granted.length < free) granted.push({ ...item.candidate, workKey: item.workKey, pool: 'review', rank: item.rank })
+    else waiting.push({ ...item.candidate, workKey: item.workKey, pool: 'review', rank: item.rank, reason: item.blocked ? item.blockReason : paused ? 'paused' : 'capacity' })
+  }
+  return { pool: 'review', capacity: limit, active: active.size, free: free - granted.length, paused: paused === true, granted, waiting }
+}
+
+/**
+ * Durable admission/work ledger for the review pool. `start` is the real
+ * side-effect boundary: a queued item becomes running (and occupies a slot)
+ * only after start resolves successfully. `settle` is the native stop record.
+ * Reopening the ledger resumes occupancy from running entries; it never starts
+ * queued work automatically.
+ */
+export function openReviewPool({ filePath = null, capacity = DEFAULT_REVIEW_CAPACITY, start = null, canStart = null } = {}) {
+  let document = { version: 1, sequence: 0, capacity: normalizeReviewCapacity(capacity), entries: [], settlements: [] }
+  if (filePath && fs.existsSync(filePath)) {
+    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'))
+    if (parsed?.version === 1 && Array.isArray(parsed.entries)) document = { ...document, ...parsed, capacity: normalizeReviewCapacity(capacity) }
+  }
+  function persist() {
+    if (!filePath) return
+    fs.mkdirSync(path.dirname(filePath), { recursive: true })
+    const tmp = filePath + '.tmp-' + process.pid
+    fs.writeFileSync(tmp, JSON.stringify(document, null, 2) + '\n')
+    fs.renameSync(tmp, filePath)
+  }
+  // Public snapshots must not expose queued requirements/review payloads.
+  const publicEntry = ({ payload: _payload, ...entry }) => ({ ...entry })
+  const clearDeferral = entry => { delete entry.deferred; delete entry.deferReason; delete entry.deferReasonCode; delete entry.deferDetail }
+  let pumping = Promise.resolve()
+  function plan() {
+    const active = document.entries.filter(entry => entry.status === 'running' || entry.status === 'starting')
+    const queued = document.entries.filter(entry => entry.status === 'queued').map(entry => ({
+      ...entry,
+      authorized: entry.authorized !== false && (typeof canStart === 'function' ? canStart({ ...entry }) === true : true),
+    }))
+    return planReviewAdmission({ capacity: document.capacity, held: active, candidates: queued, paused: document.paused === true })
+  }
+  async function runPump(autoOnly = false) {
+    const started = []
+    while (true) {
+      const granted = plan().granted
+      if (granted.length === 0) break
+      const chosen = granted[0]
+      const entry = document.entries.find(item => item.workKey === chosen.workKey && item.status === 'queued')
+      if (!entry) break
+      // An automatic retry may start auto work only when it is genuinely next
+      // in the shared admission order; it never jumps ahead of manual work.
+      if (autoOnly && entry.auto !== true) break
+      // Reserve synchronously before awaiting the native start so concurrent
+      // pump calls cannot grant the same slot twice.
+      // Occupancy and the durable start intent are written BEFORE the native
+      // side effect. A crash cannot forget a slot or duplicate an ambiguous start.
+      entry.status = 'running'
+      entry.starting = true
+      entry.startedAt = new Date().toISOString()
+      delete entry.error
+      clearDeferral(entry)
+      persist()
+      try {
+        const result = start ? await start({ ...entry }) : { accepted: true }
+        if (result?.deferred === true) {
+          // Conditions are not ready yet (no qualified reviewer, unconfirmed
+          // receipt, candidate not yet verifiable). Keep the durable pending
+          // work queued with its reason instead of burning it as a failed start;
+          // the admission plan skips deferred entries until an explicit retry.
+          entry.status = 'queued'
+          entry.starting = false
+          delete entry.startedAt
+          delete entry.startReceipt
+          entry.deferred = true
+          entry.deferReason = typeof result.reason === 'string' && result.reason !== '' ? result.reason : 'review conditions are not ready'
+          entry.deferReasonCode = typeof result.reasonCode === 'string' && result.reasonCode !== '' ? result.reasonCode : 'reviewer-unavailable'
+          entry.deferDetail = result.detail ?? null
+          // A reviewer created for this pending work but not yet enabled is
+          // recorded on the durable entry, so a later retry reuses it instead
+          // of creating another orphan session.
+          if (typeof result.pendingReviewerSessionId === 'string' && result.pendingReviewerSessionId !== '') entry.pendingReviewerSessionId = result.pendingReviewerSessionId
+          entry.lastAttemptAt = new Date().toISOString()
+        } else if (result?.accepted === false) throw new Error(result.reason || 'start rejected')
+        else if (result?.settle === true) {
+          entry.starting = false
+          entry.status = 'settled'
+          entry.outcome = result.outcome || 'settled'
+          entry.settledAt = new Date().toISOString()
+          document.settlements.push({ workKey: entry.workKey, outcome: entry.outcome, at: entry.settledAt })
+          delete entry.startReceipt
+          delete entry.pendingReviewerSessionId
+        } else {
+          entry.starting = false
+          entry.startReceipt = result ?? null
+          delete entry.pendingReviewerSessionId
+          started.push(entry.workKey)
+        }
+      } catch (error) {
+        entry.status = 'start-failed'
+        entry.starting = false
+        entry.error = String(error?.message ?? error)
+      }
+      persist()
+    }
+    return started
+  }
+  function pump(autoOnly = false) {
+    const next = pumping.then(() => runPump(autoOnly), () => runPump(autoOnly))
+    pumping = next.catch(() => {})
+    return next
+  }
+  return {
+    async submit({ workKey, kind, spaceId = null, ready = true, authorized = true, ...rest } = {}) {
+      if (typeof workKey !== 'string' || workKey === '') throw new SchedulerError('WORK_KEY_REQUIRED', '审查工作缺少 workKey。')
+      reviewRank(kind)
+      const existing = document.entries.find(entry => entry.workKey === workKey && ['queued', 'starting', 'running'].includes(entry.status))
+      if (existing) return { entry: publicEntry(existing), duplicate: true, started: [] }
+      document.sequence += 1
+      const entry = { ...rest, workKey, kind, spaceId, ready, authorized, sequence: document.sequence, status: 'queued', enqueuedAt: new Date().toISOString() }
+      document.entries.push(entry)
+      persist()
+      const started = await pump()
+      // Report this submission's own entry. A same-key retry or a new round may
+      // share the key with older settled/start-failed history; searching the
+      // first array match would return that stale record instead of this one.
+      return { entry: publicEntry(entry), duplicate: false, started }
+    },
+    /**
+     * Replace a STILL-QUEUED automatic candidate with a verified newer one. An
+     * already running/starting review is never replaced, and manual pool work
+     * never enters this path, so old work cannot displace a newer candidate or
+     * an active review.
+     */
+    async replaceQueued({ workKey, kind, spaceId = null, ready = true, authorized = true, ...rest } = {}) {
+      if (typeof workKey !== 'string' || workKey === '') throw new SchedulerError('WORK_KEY_REQUIRED', '审查工作缺少 workKey。')
+      reviewRank(kind)
+      const existing = document.entries.find(entry => entry.workKey === workKey && ['queued', 'starting', 'running'].includes(entry.status))
+      if (!existing) return this.submit({ workKey, kind, spaceId, ready, authorized, ...rest })
+      if (existing.status !== 'queued' || existing.auto !== true) {
+        return { entry: publicEntry(existing), duplicate: true, replaced: false, started: [] }
+      }
+      const sequence = existing.sequence
+      const enqueuedAt = existing.enqueuedAt
+      Object.assign(existing, { ...rest, workKey, kind, spaceId, ready, authorized, sequence, enqueuedAt, status: 'queued', updatedAt: new Date().toISOString() })
+      clearDeferral(existing)
+      delete existing.lastAttemptAt
+      delete existing.startReceipt
+      delete existing.error
+      persist()
+      const started = await pump()
+      return { entry: publicEntry(existing), duplicate: false, replaced: true, started }
+    },
+    /** Clear durable defer markers for queued work before a controlled retry. */
+    retryDeferred({ autoOnly = false, spaceId = null } = {}) {
+      let cleared = 0
+      for (const entry of document.entries) {
+        if (entry.status !== 'queued' || entry.deferred !== true) continue
+        if (autoOnly && entry.auto !== true) continue
+        if (spaceId !== null && entry.spaceId !== spaceId) continue
+        clearDeferral(entry)
+        cleared += 1
+      }
+      if (cleared > 0) persist()
+      return { cleared }
+    },
+    /** Persist a concrete reason for queued automatic work that is not yet runnable. */
+    deferQueued({ workKey, reasonCode = 'reviewer-unavailable', reason = '审查条件暂未满足；保留待审。', detail = null } = {}) {
+      const entry = document.entries.find(item => item.workKey === workKey && item.auto === true && item.status === 'queued')
+      if (!entry) return { entry: null, deferred: false }
+      entry.deferred = true
+      entry.deferReason = typeof reason === 'string' && reason !== '' ? reason : '审查条件暂未满足；保留待审。'
+      entry.deferReasonCode = typeof reasonCode === 'string' && reasonCode !== '' ? reasonCode : 'reviewer-unavailable'
+      entry.deferDetail = detail
+      entry.lastAttemptAt = new Date().toISOString()
+      persist()
+      return { entry: publicEntry(entry), deferred: true }
+    },
+    /** Put one auto entry back into the queue after an unconfirmed crash/start; never adds another round. */
+    requeueAuto(workKey) {
+      const entry = document.entries.find(item => item.workKey === workKey && item.auto === true && ['starting', 'running'].includes(item.status))
+      if (!entry) return null
+      entry.status = 'queued'
+      entry.starting = false
+      delete entry.startedAt
+      delete entry.startReceipt
+      clearDeferral(entry)
+      entry.requeuedAt = new Date().toISOString()
+      persist()
+      return publicEntry(entry)
+    },
+    async settle(workKey, { outcome = 'settled' } = {}) {
+      const entry = document.entries.find(item => item.workKey === workKey && item.status === 'running')
+      if (!entry) return { settled: false, started: [] }
+      entry.status = 'settled'
+      entry.outcome = outcome
+      entry.settledAt = new Date().toISOString()
+      document.settlements.push({ workKey, outcome, at: entry.settledAt })
+      persist()
+      const started = await pump()
+      return { settled: true, record: publicEntry(entry), started }
+    },
+    // Boot/settings synchronization changes admission bounds without pumping:
+    // queued work survives restart but is only started by an explicit control
+    // change, a new submission, or a settle-driven tick.
+    configure({ capacity: nextCapacity = document.capacity, paused = document.paused === true } = {}) {
+      document.capacity = normalizeReviewCapacity(nextCapacity)
+      document.paused = paused === true
+      persist()
+      return { capacity: document.capacity, paused: document.paused }
+    },
+    async setCapacity(value) {
+      document.capacity = normalizeReviewCapacity(value)
+      persist()
+      return { capacity: document.capacity, started: await pump() }
+    },
+    async setPaused(paused) {
+      document.paused = paused === true
+      persist()
+      return { paused: document.paused, started: document.paused ? [] : await pump() }
+    },
+    async tick({ autoOnly = false } = {}) { return { started: await pump(autoOnly === true) } },
+    clearAll() {
+      // Clearing Hive data drops queued and in-flight occupancy and its history
+      // from BOTH live memory and disk; pool configuration (capacity/pause) is
+      // owned by capacity settings and stays intact.
+      document = { version: 1, sequence: 0, capacity: document.capacity, paused: document.paused === true, entries: [], settlements: [] }
+      persist()
+      return this.snapshot()
+    },
+    snapshot() {
+      const planned = plan()
+      return {
+        capacity: document.capacity,
+        paused: document.paused === true,
+        occupancy: document.entries.filter(entry => entry.status === 'running' || entry.status === 'starting').length,
+        entries: document.entries.map(publicEntry),
+        waiting: planned.waiting.map(item => item.workKey),
+        waitingDetail: planned.waiting.map(item => ({
+          workKey: item.workKey, kind: item.kind ?? null, pool: 'review',
+          reasonCode: item.reason === 'capacity' ? 'review-capacity-full' : item.reason === 'paused' ? 'hive-paused' : item.reason,
+          reason: item.deferred === true ? (item.deferReason ?? item.deferReasonCode ?? '审查者暂不可用；保留待审。')
+            : item.reason === 'capacity' ? '审查名额已满；保留待审，名额释放后接续。'
+              : item.reason === 'paused' ? 'Hive 或空间已暂停；保留待审，恢复后接续。'
+                : item.reason === 'not-authorized' ? '当前 Hive 或空间不允许开始审查；保留待审。'
+                  : '等待审查条件恢复；保留待审。',
+          detail: item.deferred === true ? (item.deferDetail ?? null) : null,
+          candidateCommit: item.candidate?.commit ?? item.candidateCommit ?? null,
+        })),
+        settlements: document.settlements.map(item => ({ ...item })),
+      }
+    },
+  }
 }

@@ -2919,7 +2919,15 @@ window.__ModuleLoader__.load({
         needsAttention > 0 ? h('span', { className: 'hive-visually-hidden', role: 'status' }, `${t('notifyPending')} ${needsAttention}`) : null)
     }
 
-    const CAPACITY_PRESETS = [5, 10, 15, 20]
+    const CAPACITY_PRESETS = [1, 2, 4, 8]
+    const REVIEW_CAPACITY_PRESETS = [1, 2, 4]
+    const MAX_CAPACITY = 10000
+    const parseCustomCapacity = raw => {
+      const text = String(raw ?? '').trim()
+      if (!/^\d+$/.test(text)) return null
+      const parsed = Number(text)
+      return Number.isSafeInteger(parsed) && parsed >= 0 && parsed <= MAX_CAPACITY ? parsed : null
+    }
 
     // T44b capacity controls: 5/10/15/20 presets or a custom value, applied as a
     // per-run temporary override or persisted as the default, plus a pause that
@@ -2931,8 +2939,10 @@ window.__ModuleLoader__.load({
       const [error, setError] = useState(null)
       const [notice, setNotice] = useState(null)
       const [busy, setBusy] = useState(false)
-      const [choice, setChoice] = useState('10')
+      const [choice, setChoice] = useState('4')
       const [custom, setCustom] = useState('')
+      const [reviewChoice, setReviewChoice] = useState('2')
+      const [reviewCustom, setReviewCustom] = useState('')
       const load = useCallback(async () => {
         try { const result = await callRemote('capacity', {}); setState(result?.settings ?? null); setError(null) }
         catch (err) { setError(err.message) }
@@ -2943,10 +2953,7 @@ window.__ModuleLoader__.load({
         return () => { cancelled = true }
       }, [callRemote])
       const chosenValue = () => {
-        if (choice === 'custom') {
-          const parsed = Number(custom)
-          return Number.isSafeInteger(parsed) ? parsed : null
-        }
+        if (choice === 'custom') return parseCustomCapacity(custom)
         return Number(choice)
       }
       const run = async (method, args, okNotice) => {
@@ -2963,7 +2970,12 @@ window.__ModuleLoader__.load({
           setBusy(false)
         }
       }
+      const reviewChosenValue = () => {
+        if (reviewChoice === 'custom') return parseCustomCapacity(reviewCustom)
+        return Number(reviewChoice)
+      }
       const invalidCustom = choice === 'custom' && chosenValue() === null
+      const invalidReviewCustom = reviewChoice === 'custom' && reviewChosenValue() === null
       return h('div', { className: 'hive-shell' },
         h('header', { className: 'hive-header' },
           h('div', null, h('h1', { className: 'hive-title' }, t('navSettings')), h('p', { className: 'hive-subtitle' }, t('settingsSubtitle'))),
@@ -2972,8 +2984,8 @@ window.__ModuleLoader__.load({
           h('p', { className: 'hive-error', role: 'alert' }, `${t('capacityLoadFailed')}：${error}`),
           h('div', null, h('button', { type: 'button', className: 'hive-btn', onClick: () => load() }, t('retry')))) : null,
         !state && !error ? h('div', { className: 'hive-panel hive-empty', role: 'status' }, t('loadingBoard')) : null,
-        state ? h('div', { className: 'hive-card' },
-          h('h2', { className: 'hive-card-title' }, t('capacitySection')),
+        state ? h('div', { className: 'hive-shell' }, h('div', { className: 'hive-card', 'aria-label': '全局开发并发池' },
+          h('h2', { className: 'hive-card-title' }, t('capacitySection') + ' · 开发并发池'),
           h('div', { className: 'hive-facts' },
             h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, t('capacityDefaultLabel')), h('span', { className: 'hive-fact-v' }, `${state.defaultCapacity} ${t('seatUnit')}`)),
             h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, t('capacityOverrideLabel')), h('span', { className: 'hive-fact-v' }, state.overrideCapacity != null ? `${state.overrideCapacity} ${t('seatUnit')}` : t('capacityNoOverride'))),
@@ -2992,7 +3004,8 @@ window.__ModuleLoader__.load({
                 h('option', { value: 'custom' }, t('capacityPresetCustom')))),
             choice === 'custom' ? h('div', { className: 'hive-field' },
               h('label', { className: 'hive-label', htmlFor: 'hive-capacity-custom' }, t('capacityCustomLabel')),
-              h('input', { id: 'hive-capacity-custom', className: 'hive-input', inputMode: 'numeric', value: custom, onChange: e => setCustom(e.target.value), required: true, autoComplete: 'off' })) : null,
+              h('input', { id: 'hive-capacity-custom', className: 'hive-input', inputMode: 'numeric', value: custom, onChange: e => setCustom(e.target.value), required: true, autoComplete: 'off', 'aria-describedby': 'hive-capacity-custom-hint', 'aria-invalid': custom !== '' && invalidCustom }),
+              h('small', { id: 'hive-capacity-custom-hint', className: 'hive-muted', role: 'status' }, custom !== '' && invalidCustom ? '请输入 0 到 10000 之间的整数。' : '可填 0 到 10000 的整数。设为 0 将停止新增名额。')) : null,
             h('div', { className: 'hive-owner-actions', style: { marginTop: 4 } },
               h('button', { type: 'button', className: 'hive-btn hive-btn-primary', disabled: busy || invalidCustom, onClick: () => run('setCapacityOverride', { value: chosenValue() }, t('capacitySaved')) }, t('applyOverride')),
               h('button', { type: 'button', className: 'hive-btn', disabled: busy || invalidCustom, onClick: () => run('setCapacityDefault', { value: chosenValue() }, t('capacitySaved')) }, t('setDefault')),
@@ -3001,7 +3014,31 @@ window.__ModuleLoader__.load({
                 type: 'button', className: 'hive-btn', disabled: busy,
                 onClick: () => run('setCapacityPaused', { paused: !state.paused }, state.paused ? t('capacityResumedSaved') : t('capacityPausedSaved')),
               }, state.paused ? t('resumeBackfill') : t('pauseBackfill')))),
-          notice ? h('p', { className: 'hive-notice', role: 'status', style: { margin: '10px 0 0' } }, notice) : null) : null,
+          notice ? h('p', { className: 'hive-notice', role: 'status', style: { margin: '10px 0 0' } }, notice) : null),
+        h('div', { className: 'hive-card', 'aria-label': '审查与仲裁并发池', style: { marginTop: 14 } },
+          h('h2', { className: 'hive-card-title' }, '审查与仲裁并发（合计）'),
+          h('p', { className: 'hive-hint' }, '独立于开发名额的全局池，默认 2：仲裁与复审在同等条件下优先于新初审。下调不打断已开始的工作。'),
+          h('div', { className: 'hive-facts' },
+            h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, '持久默认'), h('span', { className: 'hive-fact-v' }, `${state.review?.defaultCapacity ?? state.defaultReviewCapacity ?? 0} 个名额`)),
+            h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, '本轮临时值'), h('span', { className: 'hive-fact-v' }, state.review?.overrideCapacity != null ? `${state.review.overrideCapacity} 个名额` : '未覆盖')),
+            h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, '当前有效上限'), h('span', { className: 'hive-fact-v' }, `${state.review?.capacity ?? state.effectiveReviewCapacity ?? 0} 个名额`)),
+            h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, '已占用'), h('span', { className: 'hive-fact-v' }, `${state.review?.occupied ?? 0} 个名额`)),
+            h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, '可补位'), h('span', { className: 'hive-fact-v' }, `${state.review?.free ?? 0} 个名额`)),
+            h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, '排队'), h('span', { className: 'hive-fact-v' }, `${(state.review?.waiting ?? []).length} 项`)))
+          , h('div', { className: 'hive-form', style: { marginTop: 14 } },
+            h('div', { className: 'hive-field' },
+              h('label', { className: 'hive-label', htmlFor: 'hive-review-capacity-choice' }, '审查与仲裁名额'),
+              h('select', { id: 'hive-review-capacity-choice', className: 'hive-select', value: reviewChoice, onChange: e => setReviewChoice(e.target.value) },
+                REVIEW_CAPACITY_PRESETS.map(preset => h('option', { key: preset, value: String(preset) }, `${preset} 个名额`)),
+                h('option', { value: 'custom' }, '自定义'))),
+            reviewChoice === 'custom' ? h('div', { className: 'hive-field' },
+              h('label', { className: 'hive-label', htmlFor: 'hive-review-capacity-custom' }, '自定义审查与仲裁名额'),
+              h('input', { id: 'hive-review-capacity-custom', className: 'hive-input', inputMode: 'numeric', value: reviewCustom, onChange: e => setReviewCustom(e.target.value), required: true, autoComplete: 'off', 'aria-describedby': 'hive-review-capacity-custom-hint', 'aria-invalid': reviewCustom !== '' && invalidReviewCustom }),
+              h('small', { id: 'hive-review-capacity-custom-hint', className: 'hive-muted', role: 'status' }, reviewCustom !== '' && invalidReviewCustom ? '请输入 0 到 10000 之间的整数。' : '可填 0 到 10000 的整数。设为 0 将停止新增名额。')) : null,
+            h('div', { className: 'hive-owner-actions', style: { marginTop: 4 } },
+              h('button', { type: 'button', className: 'hive-btn hive-btn-primary', disabled: busy || invalidReviewCustom, onClick: () => run('setReviewCapacityOverride', { value: reviewChosenValue() }, '本轮审查与仲裁名额已应用') }, '仅本轮应用'),
+              h('button', { type: 'button', className: 'hive-btn', disabled: busy || invalidReviewCustom, onClick: () => run('setReviewCapacityDefault', { value: reviewChosenValue() }, '审查与仲裁默认名额已保存') }, '保存为默认'),
+              h('button', { type: 'button', className: 'hive-btn', disabled: busy || state.review?.overrideCapacity == null, onClick: () => run('setReviewCapacityOverride', { value: null }, '已清除本轮的审查与仲裁覆盖') }, '清除本轮覆盖'))))) : null,
         h(CapabilitiesPage, { t, callRemote }))
     }
 

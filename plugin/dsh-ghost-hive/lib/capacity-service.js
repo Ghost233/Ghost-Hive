@@ -11,7 +11,7 @@ import { execFileSync } from 'node:child_process'
 import { dispatchIssueExecution, syncExecution, readSessionEvents } from './execution.js'
 import { openCapacityBackfill } from './scheduler.js'
 import { openCapacitySettings } from './capacity-settings.js'
-import { heldFromExecutions } from './capacity.js'
+import { heldFromExecutions, DEFAULT_CAPACITY } from './capacity.js'
 import { spaceLifecycleOf } from './lifecycle.js'
 import { planResume, resumeDispatchMetadata, planManualGate, summarizeUserTurns, boardContinueAutomaticIds, dependencyPlanStateOf, dependencyWaitStampOf, sameDependencyWaitPlan } from './resume-guidance.js'
 import { readGitHubIssue } from './github-issue.js'
@@ -659,7 +659,7 @@ export function createCapacityService(ctx, deps, config = {}) {
   const capacityBackfill = (hasNative || typeof config.capacityDispatchOverride === 'function') ? openCapacityBackfill({
     intakeStore, isBusinessCandidate,
     executionStore,
-    capacity: Number.isSafeInteger(config.capacity) ? config.capacity : 10,
+    capacity: Number.isSafeInteger(config.capacity) ? config.capacity : DEFAULT_CAPACITY,
     paused: settings ? settings.paused() : false,
     resolveSpace: typeof config.capacityResolveSpace === 'function' ? config.capacityResolveSpace : defaultResolveSpace,
     // A space without any record keeps legacy queue semantics; an existing
@@ -676,16 +676,29 @@ export function createCapacityService(ctx, deps, config = {}) {
   if (!capacityBackfill) return { capacityBackfill: null, capacityService: null }
 
   if (settings) capacityBackfill.setCapacity(settings.configuredCapacity())
+  const reviewPool = config.reviewPool ?? deps?.reviewPool ?? null
+  if (reviewPool && settings) {
+    reviewPool.configure({ capacity: settings.configuredReviewCapacity(), paused: settings.paused() })
+  }
 
   // Settings -> backfill wiring. Boot only moves the limit/pause markers and
   // never dispatches (no auto-resume on restart); control changes may tick.
   function pushSettingsToBackfill() {
     capacityBackfill.setCapacity(settings.configuredCapacity())
     capacityBackfill.setPaused(settings.paused())
+    if (reviewPool) {
+      reviewPool.configure({ capacity: settings.configuredReviewCapacity(), paused: settings.paused() })
+    }
   }
   function settingsSnapshot(extra = {}) {
     const snap = capacityBackfill.snapshot()
-    return { ...settings.snapshot(), occupied: snap.occupied, free: snap.free, reservations: snap.reservations, inFlight: snap.inFlight, ...extra }
+    const review = reviewPool ? reviewPool.snapshot() : null
+    const reviewOccupied = review ? review.occupancy : 0
+    const base = settings.snapshot()
+    const reviewEffective = settings.effectiveReviewCapacity()
+    return { ...base, occupied: snap.occupied, free: snap.free, reservations: snap.reservations, inFlight: snap.inFlight,
+      review: review ? { ...base.pools.review, capacity: reviewEffective, configuredCapacity: settings.configuredReviewCapacity(), paused: settings.paused(), occupied: reviewOccupied, free: Math.max(0, reviewEffective - reviewOccupied), waiting: [...review.waiting], waitingDetail: review.waitingDetail ?? [], entries: review.entries, settlements: review.settlements } : null,
+      ...extra }
   }
 
   async function settleAuthorizationRefresh() {
@@ -965,7 +978,7 @@ export function createCapacityService(ctx, deps, config = {}) {
   // #207 automatic re-review: same lifecycle gate and settle observation as the
   // automatic fix return; no seat is consumed for a reviewer briefing.
   const reviewAutoRereview = reviewStore && typeof reviewStore.list === 'function'
-    ? createReviewAutoRereview({ reviewStore, executionStore, intakeStore, nativeServices, canAct: reviewCanAct })
+    ? createReviewAutoRereview({ reviewPool, reviewStore, executionStore, intakeStore, nativeServices, canAct: reviewCanAct })
     : null
   async function drainReviewQueue() {
     if (disposed || !gateOpen() || settings?.paused()) return
@@ -1091,6 +1104,22 @@ export function createCapacityService(ctx, deps, config = {}) {
       }
       return settingsSnapshot()
     },
+    async setDefaultReviewCapacity(value) {
+      if (!settings || !reviewPool) throw new Error('审查容量设置未接入。')
+      settings.setDefaultReviewCapacity(value)
+      pushSettingsToBackfill()
+      reviewPool.retryDeferred?.({ autoOnly: true })
+      const result = await reviewPool.tick()
+      return settingsSnapshot({ reviewStarted: result.started })
+    },
+    async setReviewOverrideCapacity(value) {
+      if (!settings || !reviewPool) throw new Error('审查容量设置未接入。')
+      settings.setReviewOverrideCapacity(value)
+      pushSettingsToBackfill()
+      reviewPool.retryDeferred?.({ autoOnly: true })
+      const result = await reviewPool.tick()
+      return settingsSnapshot({ reviewStarted: result.started })
+    },
     pause() {
       if (!settings) throw new Error('容量设置未接入。')
       settings.setPaused(true)
@@ -1113,6 +1142,10 @@ export function createCapacityService(ctx, deps, config = {}) {
       if (startAuthorization) await preflightStartAuthorization()
       const { pending, ...summary } = runTick()
       const results = await Promise.all(pending)
+      if (reviewPool) {
+        reviewPool.retryDeferred?.({ autoOnly: true })
+        await reviewPool.tick()
+      }
       return settingsSnapshot({ granted: summary.granted, results })
     },
   }

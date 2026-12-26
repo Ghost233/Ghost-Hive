@@ -88,6 +88,7 @@ async function reviewerIsQualified({ record, execution, targetSessionId, session
 }
 
 export function createReviewAutoRereview({
+  reviewPool = null,
   reviewStore,
   executionStore,
   intakeStore = null,
@@ -172,7 +173,7 @@ export function createReviewAutoRereview({
     }
   }
 
-  async function attempt(reviewId, { signal } = {}) {
+  async function attempt(reviewId, { signal, admitted = false, expectedCommit = null } = {}) {
     const record = reviewStore.getById(reviewId)
     if (!record) return { reviewId, outcome: 'skipped', reason: 'review-missing' }
     if (record.status === 'in-review' && record.currentCandidate.round > 1) return deliverAdvanced(record, { signal })
@@ -220,6 +221,14 @@ export function createReviewAutoRereview({
     const settledAfter = settleGate(executionStore.getById(record.executionId))
     if (!settledAfter.ok) return { reviewId, outcome: 'skipped', reason: settledAfter.reason, round: latest.round, candidateCommit: candidate.head }
 
+    if (expectedCommit && candidate.head !== expectedCommit) return { reviewId, outcome: 'refused', reason: 'candidate-changed' }
+    if (reviewPool && !admitted) {
+      const { entry } = await reviewPool.submit({
+        kind: 're-review', workKey: 'review:' + record.issueKey, spaceId: record.spaceId,
+        payload: { reviewId, automaticRepair: true, candidateCommit: candidate.head, round: latest.round },
+      })
+      return entry.startReceipt?.result ?? { reviewId, outcome: entry.status, reason: entry.error }
+    }
     let advanced
     try {
       advanced = await resubmitForReview({

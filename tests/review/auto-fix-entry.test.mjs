@@ -142,12 +142,14 @@ async function makeEntryScene(t, { beforeApply = null } = {}) {
   fs.symlinkSync('/Applications/Ghost DSH Station.app/Contents/Resources/node_modules', path.join(staged, 'node_modules'), 'dir')
   const { apply } = await import(pathToFileURL(path.join(staged, 'plugin', 'index.js')).href)
   apply(ctx, { stateDir, capacityDispatchOverride: async () => ({ dispatched: false }) })
+  const { getHostEntry } = await import(pathToFileURL(path.join(staged, 'plugin', 'lib', 'host-registry.js')).href)
+  const remote = getHostEntry('dsh-ghost-hive').hiveRemote
   t.after(async () => {
     for (const cleanup of cleanups.reverse()) { try { cleanup() } catch { /* already disposed */ } }
     await new Promise(resolve => setTimeout(resolve, 30))
     fs.rmSync(root, { recursive: true, force: true })
   })
-  return { stateDir, store, space, executionSpace, executionId, reviewId, prompts, sessionController, handlers, captured, axes, submitTool: captured.find(item => item.name === 'hive_submit_review_round'), resumeTool: captured.find(item => item.name === 'hive_resume_space'), pauseTool: captured.find(item => item.name === 'hive_pause_space') }
+  return { remote, stateDir, store, space, executionSpace, executionId, reviewId, prompts, sessionController, handlers, captured, axes, submitTool: captured.find(item => item.name === 'hive_submit_review_round'), resumeTool: captured.find(item => item.name === 'hive_resume_space'), pauseTool: captured.find(item => item.name === 'hive_pause_space') }
 }
 
 test('the real plugin entry auto-returns a failed registered review round to the current executor exactly once', async (t) => {
@@ -254,9 +256,18 @@ test('the real plugin entry auto-advances a committed fix into one real re-revie
   await new Promise(resolve => setTimeout(resolve, 80))
   assert.equal(prompts.length, 1, 'a held executor seat never advances or briefs')
   assert.equal(openReviewStore(path.join(stateDir, 'reviews.json')).getById(reviewId).status, 'fix-requested')
+  await scene.remote.setReviewCapacityOverride(0)
   sessionController.push('session-executor', { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } }, time: '2026-12-26T01:00:03.000Z' })
   // The native settle path releases the seat and marks the round settled; the next sync advances once.
   const deadline = Date.now() + 10000
+  while (Date.now() < deadline && !scene.remote.capacity().settings.review.waiting.length) {
+    handlers['session/event']({ id: 'session-executor' })
+    await new Promise(resolve => setTimeout(resolve, 40))
+  }
+  assert.equal(scene.remote.capacity().settings.review.waiting.length, 1)
+  assert.equal(prompts.length, 1)
+  assert.equal(openReviewStore(path.join(stateDir, 'reviews.json')).getById(reviewId).status, 'fix-requested')
+  await scene.remote.setReviewCapacityOverride(1)
   while (Date.now() < deadline) {
     handlers['session/event']({ id: 'session-executor' })
     await new Promise(resolve => setTimeout(resolve, 40))
@@ -275,6 +286,8 @@ test('the real plugin entry auto-advances a committed fix into one real re-revie
   assert.equal(reopened.currentCandidate.round, 2)
   assert.equal(reopened.currentCandidate.commit, fixedCommit)
   assert.equal(reopened.currentCandidate.ownerSessionId, 'session-executor')
+  const pool = JSON.parse(fs.readFileSync(path.join(stateDir, 'review-pool.json'), 'utf8'))
+  assert.equal(pool.entries.filter(entry => entry.kind === 're-review' && entry.status === 'running').length, 1)
   assert.equal(reopened.briefings.at(-1).outcome, 'accepted')
   assert.equal(reopened.briefings.at(-1).round, 2)
   assert.equal(reopened.manualChanges.at(-1).effect, 'round-advance')

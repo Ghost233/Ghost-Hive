@@ -521,6 +521,36 @@ export async function startIndependentReview({
   return { record, independence, candidate: { commit: candidate.head, branch: candidate.branch, changedFiles } }
 }
 
+/**
+ * Read-only candidate inspection shared by automatic first-candidate delivery.
+ * A candidate is verifiable only when it is a clean named branch on the
+ * registered worktree, still at the registered base lineage, and has advanced
+ * beyond the dispatch base. Refusals return a reason instead of starting a round.
+ */
+export async function inspectReviewCandidate({ execution, exec = execFileAsync }) {
+  if (!execution || typeof execution.worktreePath !== 'string' || execution.worktreePath === ''
+    || typeof execution.branch !== 'string' || execution.branch === ''
+    || typeof execution.baseCommit !== 'string' || execution.baseCommit === '') {
+    return { ok: false, code: 'EXECUTION_SCENE_INCOMPLETE', reason: '执行登记缺少工作树、分支或起点，候选暂不可核验。' }
+  }
+  try {
+    const candidate = await readCandidate({ exec, worktreePath: execution.worktreePath })
+    assertClean(candidate)
+    if (candidate.branch !== execution.branch) {
+      throw new ReviewError('WORKTREE_BRANCH_MISMATCH', `工作树当前分支 ${candidate.branch} 与登记 ${execution.branch} 不一致。`)
+    }
+    await assertDescendsFromBase({ exec, worktreePath: candidate.path, baseCommit: execution.baseCommit, head: candidate.head })
+    if (candidate.head === execution.baseCommit) {
+      throw new ReviewError('CANDIDATE_UNCHANGED', '候选提交仍停在派发起点，尚无已提交候选可审查。')
+    }
+    const changedFiles = await changedFilesBetween(exec, candidate.path, execution.baseCommit, candidate.head)
+    return { ok: true, candidate: { path: candidate.path, commit: candidate.head, branch: candidate.branch, changedFiles } }
+  } catch (error) {
+    if (error?.name === 'ReviewError') return { ok: false, code: error.code, reason: error.message }
+    return { ok: false, code: 'CANDIDATE_UNVERIFIED', reason: String(error?.message ?? error) }
+  }
+}
+
 /** Git-observed change and affected evidence for a repair re-review; unreadable optional details degrade to recorded scope only. */
 async function collectRereviewEvidence({ exec, record }) {
   const { commit, round } = record.currentCandidate

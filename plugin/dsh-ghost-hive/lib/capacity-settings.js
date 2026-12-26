@@ -8,7 +8,7 @@
 // backfill while held seats keep running.
 import fs from 'node:fs'
 import path from 'node:path'
-import { normalizeCapacity, DEFAULT_CAPACITY } from './capacity.js'
+import { normalizeCapacity, normalizeReviewCapacity, DEFAULT_CAPACITY, DEFAULT_REVIEW_CAPACITY } from './capacity.js'
 
 const SETTINGS_VERSION = 1
 
@@ -28,11 +28,15 @@ function readDocument(filePath, fallbackCapacity) {
       return {
         version: SETTINGS_VERSION,
         defaultCapacity: normalizeCapacity(parsed.defaultCapacity),
+        // Existing development settings migrate without losing their value;
+        // the new review pool starts at its own default (2).
+        defaultReviewCapacity: parsed.defaultReviewCapacity === undefined
+          ? DEFAULT_REVIEW_CAPACITY : normalizeReviewCapacity(parsed.defaultReviewCapacity),
         paused: normalizePaused(parsed.paused),
       }
     }
   } catch { /* missing or unreadable file: start from the fallback default */ }
-  return { version: SETTINGS_VERSION, defaultCapacity: normalizeCapacity(fallbackCapacity), paused: false }
+  return { version: SETTINGS_VERSION, defaultCapacity: normalizeCapacity(fallbackCapacity), defaultReviewCapacity: DEFAULT_REVIEW_CAPACITY, paused: false }
 }
 
 /**
@@ -50,6 +54,8 @@ export function openCapacitySettings({ filePath, capacity } = {}) {
   let document = readDocument(filePath, capacity)
   // Per-run only: discarded on restart, never persisted.
   let override = null
+  // Review/adjudication is a separate global pool with its own temporary override.
+  let reviewOverride = null
 
   // Write the candidate document to a temp file and atomically replace the
   // persisted file FIRST; only a successful replace commits the in-memory
@@ -76,6 +82,18 @@ export function openCapacitySettings({ filePath, capacity } = {}) {
       persistDocument(next)
       return next.defaultCapacity
     },
+    /** Separate global review/adjudication pool; persisted across restarts. */
+    defaultReviewCapacity() { return document.defaultReviewCapacity },
+    setDefaultReviewCapacity(value) {
+      const next = { ...document, defaultReviewCapacity: normalizeReviewCapacity(value) }
+      persistDocument(next)
+      return next.defaultReviewCapacity
+    },
+    reviewOverrideCapacity() { return reviewOverride },
+    setReviewOverrideCapacity(value) {
+      reviewOverride = normalizeOverride(value)
+      return reviewOverride
+    },
     /** Temporary in-memory override; null = follow the default. */
     overrideCapacity() { return override },
     setOverrideCapacity(value) {
@@ -97,13 +115,29 @@ export function openCapacitySettings({ filePath, capacity } = {}) {
     effectiveCapacity() { return document.paused ? 0 : (override ?? document.defaultCapacity) },
     /** The configured limit a resume returns to (override ?? default). */
     configuredCapacity() { return override ?? document.defaultCapacity },
+    configuredReviewCapacity() { return reviewOverride ?? document.defaultReviewCapacity },
+    effectiveReviewCapacity() { return document.paused ? 0 : (reviewOverride ?? document.defaultReviewCapacity) },
     snapshot() {
-      return {
+      const development = {
         defaultCapacity: document.defaultCapacity,
         overrideCapacity: override,
-        paused: document.paused,
         configuredCapacity: override ?? document.defaultCapacity,
         effectiveCapacity: document.paused ? 0 : (override ?? document.defaultCapacity),
+      }
+      const review = {
+        defaultCapacity: document.defaultReviewCapacity,
+        overrideCapacity: reviewOverride,
+        configuredCapacity: reviewOverride ?? document.defaultReviewCapacity,
+        effectiveCapacity: document.paused ? 0 : (reviewOverride ?? document.defaultReviewCapacity),
+      }
+      return {
+        ...development,
+        defaultReviewCapacity: review.defaultCapacity,
+        reviewOverrideCapacity: review.overrideCapacity,
+        configuredReviewCapacity: review.configuredCapacity,
+        effectiveReviewCapacity: review.effectiveCapacity,
+        paused: document.paused,
+        pools: { development, review },
       }
     },
   }
