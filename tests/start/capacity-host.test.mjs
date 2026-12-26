@@ -110,8 +110,26 @@ test('isolated Host full authorizes chosen scope; forbidden at repo overrides fu
   h.policyStore.setForbidden({ scope: 'repo', id: REPO }, false)
   h.policyStore.setForbidden({ scope: 'task', id: forbidden.key }, true)
   const second = await h.capacityService.tick()
-  assert.deepEqual(second.granted, [allowed.key])
+  // #107: removing a prohibition is a relaxation; an already denied action is
+  // not re-evaluated or restored automatically.
+  assert.deepEqual(second.granted, [])
+  assert.equal(second.skipped.find(s => s.key === allowed.key)?.reason, 'authorization-denied')
+  assert.equal(second.skipped.find(s => s.key === allowed.key)?.detail, 'forbidden')
   assert.equal(second.skipped.find(s => s.key === forbidden.key)?.detail, 'forbidden')
+  assert.equal(h.controller.calls.prompted.length, 0)
+  assert.equal(h.policyStore.history().length, 0)
+  // A fresh explicit user start turn is new authority and is evaluated normally.
+  const sourceSession = h.controller.sessions.get('session-user-17')
+  sourceSession.events.push(
+    { seq: 4, type: 'turn/start', data: { turn: 2 } },
+    { seq: 5, type: 'user/message', data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: START_17 }] } },
+    { seq: 6, type: 'turn/end', data: { turn: 2, reason: { kind: 'completed' } } },
+  )
+  sourceSession.state.cursor = 6
+  Object.assign(allowed.record.startIntent, { requestedAt: new Date().toISOString(), source: { userSeq: 5, turnSeq: 4, turn: 2 } })
+  const third = await h.capacityService.tick()
+  assert.deepEqual(third.granted, [allowed.key])
+  assert.equal(third.skipped.find(s => s.key === forbidden.key)?.detail, 'forbidden')
   assert.equal(h.controller.calls.prompted.length, 1)
   assert.equal(h.policyStore.history().length, 1)
   assert.equal(h.policyStore.history()[0].decision.reason, 'full-authorization')
@@ -210,27 +228,26 @@ test('isolated Host queue: a pending or denied head is never reserved and the ne
 
 test('isolated Host race window: policy tightened during preparation is rechecked before the native prompt and blocks it', async (t) => {
   let calls = 0
-  let base
   const h = createStartHost(t, {
     mode: 'full',
     decorateAuthorization: authorization => {
-      base = authorization
       return {
         peek: record => authorization.peek(record),
         preflight: records => authorization.preflight(records),
         recheck: async record => {
           calls += 1
-          const decision = await authorization.recheck(record)
-          if (calls === 1) {
-            // The first pre-dispatch check passes; before the native prompt write the user tightens policy.
-            h.policyStore.setForbidden({ scope: 'repo', id: REPO }, true)
-          }
-          return decision
+          return authorization.recheck(record)
         },
         commitStarted: (record, decision) => authorization.commitStarted(record, decision),
       }
     },
   })
+  const create = h.controller.create.bind(h.controller)
+  h.controller.create = async request => {
+    const session = await create(request)
+    h.policyStore.setForbidden({ scope: 'repo', id: REPO }, true)
+    return session
+  }
   const issue = h.addIssue(17, { text: START_17 })
   const result = await h.capacityService.tick()
   assert.equal(calls >= 2, true, 'policy must be rechecked again immediately before the prompt')

@@ -1,4 +1,6 @@
-// User-owned start authorization policy (#104/#106). There is deliberately no model-visible
+// User-owned start authorization policy and genuine refusals (#104/#106/#107).
+// Genuine policy/model refusals live in denials (bound to native source), never
+// in manualDecisions, which are strictly user-made approvals/rejections. There is deliberately no model-visible
 // mutator: only the slash-command handler calls the mutation methods below.
 import fs from 'node:fs'
 import path from 'node:path'
@@ -6,6 +8,7 @@ import { START_MODES, START_ACTIONS, normalizeStartPolicy, normalizeStartScope, 
 
 const VERSION = 1
 const HISTORY_LIMIT = 200
+const PERSISTED_DENIAL_REASONS = Object.freeze(['forbidden', 'model-denied'])
 const error = (code, message) => Object.assign(new Error(message), { code })
 const isPlain = value => Boolean(value) && typeof value === 'object' && !Array.isArray(value)
 const isAllowedTarget = (action, target) => action === 'merge'
@@ -27,6 +30,7 @@ function defaultDocument() {
     revision: 1,
     policy: normalizeStartPolicy(null),
     manualDecisions: {},
+    denials: {},
     history: [],
   }
 }
@@ -50,7 +54,24 @@ function readDocument(filePath) {
       }
     }
     const history = Array.isArray(parsed.history) ? parsed.history.filter(isPlain).slice(-HISTORY_LIMIT) : []
-    return { version: VERSION, revision: parsed.revision, policy, manualDecisions, history }
+    // #107 genuine authorization refusals are persisted separately from human
+    // decisions, keyed to the exact native source binding that was refused.
+    const denials = {}
+    if (isPlain(parsed.denials)) {
+      for (const [issueKey, entry] of Object.entries(parsed.denials)) {
+        if (!isStartAllowTarget(issueKey) || !issueKey.includes('#') || !isPlain(entry)) continue
+        if (typeof entry.bindingKey !== 'string' || entry.bindingKey === '') continue
+        if (!PERSISTED_DENIAL_REASONS.includes(entry.reason)) continue
+        if (entry.fingerprint !== null && (typeof entry.fingerprint !== 'string' || entry.fingerprint === '')) continue
+        denials[issueKey] = {
+          bindingKey: entry.bindingKey,
+          fingerprint: entry.fingerprint ?? null,
+          reason: entry.reason,
+          recordedAt: typeof entry.recordedAt === 'string' ? entry.recordedAt : null,
+        }
+      }
+    }
+    return { version: VERSION, revision: parsed.revision, policy, manualDecisions, denials, history }
   } catch {
     // Missing, unreadable or malformed settings never widen authority: manual is the safe default.
     return defaultDocument()
@@ -200,13 +221,42 @@ export function openStartAuthorizationStore({ filePath } = {}) {
         if (next.history.length > HISTORY_LIMIT) next.history.splice(0, next.history.length - HISTORY_LIMIT)
       })
     },
+    recordDenial({ issueKey, bindingKey, fingerprint = null, reason, recordedAt } = {}) {
+      if (!isStartAllowTarget(issueKey) || !issueKey.includes('#')) throw error('START_POLICY_TARGET_INVALID', '拒绝记录必须对应完整工单标识。')
+      if (typeof bindingKey !== 'string' || bindingKey === '') throw error('START_DENIAL_BINDING_REQUIRED', '拒绝记录必须绑定原生来源。')
+      if (!PERSISTED_DENIAL_REASONS.includes(reason)) throw error('START_DENIAL_REASON_INVALID', '只能持久化策略禁止或模型拒绝。')
+      if (fingerprint !== null && (typeof fingerprint !== 'string' || fingerprint === '')) throw error('START_DENIAL_SOURCE_REQUIRED', '拒绝记录的来源指纹格式无效。')
+      let changed = false
+      const result = mutate(next => {
+        if (!isPlain(next.denials)) next.denials = {}
+        const previous = next.denials[issueKey]
+        if (previous && previous.bindingKey === bindingKey && previous.reason === reason && (previous.fingerprint ?? null) === fingerprint) return false
+        next.denials[issueKey] = {
+          bindingKey,
+          fingerprint,
+          reason,
+          recordedAt: typeof recordedAt === 'string' ? recordedAt : new Date().toISOString(),
+        }
+        changed = true
+      }, { bump: false })
+      return { changed, revision: result.revision }
+    },
+    clearDenial(issueKey) {
+      if (!isPlain(document.denials) || !document.denials[issueKey]) return { changed: false, revision: document.revision }
+      return mutate(next => { delete next.denials[issueKey] }, { bump: false })
+    },
+    readDenial(issueKey) {
+      const entry = isPlain(document.denials) ? document.denials[issueKey] : null
+      return entry ? structuredClone(entry) : null
+    },
+    denials() { return structuredClone(document.denials ?? {}) },
     history(limit = HISTORY_LIMIT) {
       const n = Number.isSafeInteger(limit) && limit > 0 ? Math.min(limit, HISTORY_LIMIT) : HISTORY_LIMIT
       return structuredClone(document.history.slice(-n))
     },
     manualDecisions() { return structuredClone(document.manualDecisions) },
     snapshot() {
-      return { version: document.version, revision: document.revision, policy: structuredClone(document.policy), manualDecisions: structuredClone(document.manualDecisions), history: structuredClone(document.history) }
+      return { version: document.version, revision: document.revision, policy: structuredClone(document.policy), manualDecisions: structuredClone(document.manualDecisions), denials: structuredClone(document.denials ?? {}), history: structuredClone(document.history) }
     },
   }
 }

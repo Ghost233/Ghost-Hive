@@ -165,6 +165,39 @@ export function createCapacityService(ctx, deps, config = {}) {
   // Absent in legacy fixtures => dispatch behavior is unchanged. It gates NEW
   // starts only; automatic resume rounds keep their original authorization.
   const startAuthorization = config.startAuthorization ?? null
+  // Resolve the CURRENT persisted space lifecycle on demand so start preparation
+  // and the scheduler share the same fresh pause/archive/unbind view.
+  const resolveSpaceLifecycle = typeof config.capacitySpaceLifecycle === 'function'
+    ? config.capacitySpaceLifecycle
+    : (typeof deps.store?.getSpace === 'function'
+      ? (spaceId => {
+          const space = deps.store.getSpace(spaceId)
+          if (space) return spaceLifecycleOf(space)
+          return typeof deps.store.isRemovedSpace === 'function' && deps.store.isRemovedSpace(spaceId) ? 'unbound' : null
+        })
+      : () => null)
+  // #107: read a fresh persisted intake record instead of trusting the object
+  // captured before async preparation. Any read failure fails closed for a new start.
+  function freshIntakeOf(intake) {
+    try {
+      if (!intake || !intakeStore || typeof intakeStore.listTakeovers !== 'function') return null
+      return intakeStore.listTakeovers().find(item => item && item.repoKey === intake.repoKey
+        && item.number === intake.number && (item.spaceId ?? null) === (intake.spaceId ?? null)) ?? null
+    } catch { return null }
+  }
+  function startStopReason(intake) {
+    if (!intake) return 'intake-missing'
+    if (intake.startIntent?.requested !== true) return 'no-start-intent'
+    if (intake.issueState === 'CLOSED') return 'issue-closed'
+    if (intake.scope?.state === 'cancelled') return 'scope-cancelled'
+    if (intake.hold?.active === true || intake.queue?.hold) return 'start-held'
+    return null
+  }
+  function pausedSpaceReason(spaceId) {
+    const state = typeof resolveSpaceLifecycle === 'function' ? resolveSpaceLifecycle(spaceId) : null
+    if (state === 'active') return null
+    return '空间已暂停或不可用（' + String(state ?? 'unknown') + '）'
+  }
 
   // Completion-driven local replan: refresh only already planned dependents of
   // upstream issues with a really finished successful current round. A released
@@ -396,7 +429,38 @@ export function createCapacityService(ctx, deps, config = {}) {
     let decision = null
     // Refuse a stale/denied NEW start before any worktree or seat side effect.
     let startVerdict = null
+    const stillAllowed = !resume && startAuthorization ? () => {
+      const current = freshIntakeOf(intake)
+      if (startStopReason(current) || pausedSpaceReason(current.spaceId) || !gateOpen() || disposed || settings?.paused()) return false
+      const decision = startAuthorization.peek(current)
+      return decision?.effect === 'allow' && decision.policyRevision === startVerdict.policyRevision
+        && decision.sourceFingerprint === startVerdict.sourceFingerprint
+    } : null
     if (!resume && startAuthorization) {
+      if (!gateOpen()) {
+        const error = new Error('Hive 已停用，取消本轮新开工')
+        error.code = 'START_AUTHORIZATION_BLOCKED'
+        throw error
+      }
+      const fresh = freshIntakeOf(intake)
+      const stopped = startStopReason(fresh)
+      if (stopped) {
+        const error = new Error('工单已停止或撤销，不能开始：' + stopped)
+        error.code = 'START_AUTHORIZATION_BLOCKED'
+        throw error
+      }
+      const pausedSpace = pausedSpaceReason(fresh.spaceId)
+      if (pausedSpace) {
+        const error = new Error(pausedSpace + '，取消本轮新开工')
+        error.code = 'START_AUTHORIZATION_BLOCKED'
+        throw error
+      }
+      if (fresh.id !== intake.id) throw new Error('原工单接管登记已失效。')
+      const original = verifyStartAuthorization({ space, intake, intakeStore })
+      if (!original.ok || (original.kind === 'batch' && !reissueBatchStartAuthorization(intake, fresh))) {
+        throw new Error(original.message ?? '批次授权已失效。')
+      }
+      intake = fresh
       startVerdict = await startAuthorization.recheck(intake)
       if (!startVerdict || startVerdict.effect !== 'allow') {
         const error = new Error('开工授权未放行：' + String(startVerdict?.reason ?? 'not-evaluated'))
@@ -494,14 +558,30 @@ export function createCapacityService(ctx, deps, config = {}) {
     // native source immediately before the native prompt write. A denial or new
     // pending question releases only this round's not-yet-delivered seat.
     const startAwareBeforePrompt = !resume && startAuthorization ? async (freshRecord) => {
+      // #107: verify stop conditions and authority again on the fresh persisted
+      // state right before the write. Re-read them after the async authorization
+      // check too, so a pause/space stop during that await still wins.
+      const preStop = startStopReason(freshIntakeOf(intake))
+      if (preStop) return { proceed: false, reason: '工单在准备期间已停止：' + preStop, evidence: { stopReason: preStop } }
+      const preSpace = pausedSpaceReason(intake.spaceId)
+      if (preSpace) return { proceed: false, reason: preSpace, evidence: { spacePaused: true } }
+      if (!gateOpen()) return { proceed: false, reason: 'Hive 已停用，取消本轮新开工', evidence: { lifecycleGate: 'closed' } }
+      const fresh = freshIntakeOf(intake)
+      if (!fresh) return { proceed: false, reason: '工单在准备期间已移除，取消本轮新开工', evidence: { stopReason: 'intake-missing' } }
+      const latest = await startAuthorization.recheck(fresh)
+      if (!latest || latest.effect !== 'allow') {
+        return { proceed: false, reason: '开工授权复核未通过：' + String(latest?.reason ?? 'not-evaluated'), evidence: { authorization: latest ?? null } }
+      }
+      const postStop = startStopReason(freshIntakeOf(fresh))
+      if (postStop) return { proceed: false, reason: '工单在授权复核期间已停止：' + postStop, evidence: { stopReason: postStop } }
+      const postSpace = pausedSpaceReason(fresh.spaceId)
+      if (postSpace) return { proceed: false, reason: postSpace, evidence: { spacePaused: true } }
+      if (!gateOpen()) return { proceed: false, reason: 'Hive 已停用，取消本轮新开工', evidence: { lifecycleGate: 'closed' } }
       if (typeof beforePrompt === 'function') {
         const prior = await beforePrompt(freshRecord)
         if (prior && prior.proceed === false) return prior
       }
-      const latest = await startAuthorization.recheck(intake)
-      if (!latest || latest.effect !== 'allow') {
-        return { proceed: false, reason: '开工授权复核未通过：' + String(latest?.reason ?? 'not-evaluated'), evidence: { authorization: latest ?? null } }
-      }
+      if (!gateOpen()) return { proceed: false, reason: 'Hive 已停用，取消本轮新开工', evidence: { lifecycleGate: 'closed' } }
       startVerdict = latest
       return { proceed: true }
     } : beforePrompt
@@ -517,6 +597,7 @@ export function createCapacityService(ctx, deps, config = {}) {
         ? ({ role }) => deps.modelForRole({ role, spaceId: intake.spaceId ?? null, repoKey: intake.repoKey ?? null })
         : null,
       beforePrompt: startAwareBeforePrompt,
+      stillAllowed,
       // Production role-model resolution comes from the same model-settings store the
       // hive_list_models / hive_configure_model tools expose; failures must fail the
       // dispatch (seat held) instead of silently keeping the Host default.
@@ -574,15 +655,7 @@ export function createCapacityService(ctx, deps, config = {}) {
     // A space without any record keeps legacy queue semantics; an existing
     // paused/archived record holds its entries, and a removed (unbound) space is
     // explicitly marked as history and never scheduled again.
-    spaceLifecycle: typeof config.capacitySpaceLifecycle === 'function'
-      ? config.capacitySpaceLifecycle
-      : (typeof deps.store?.getSpace === 'function'
-        ? (spaceId => {
-            const space = deps.store.getSpace(spaceId)
-            if (space) return spaceLifecycleOf(space)
-            return typeof deps.store.isRemovedSpace === 'function' && deps.store.isRemovedSpace(spaceId) ? 'unbound' : null
-          })
-        : () => null),
+    spaceLifecycle: resolveSpaceLifecycle,
     resumeOf: typeof config.capacityResumeOverride === 'function' ? config.capacityResumeOverride : screenResume,
     dispatch: typeof config.capacityDispatchOverride === 'function' ? config.capacityDispatchOverride : dispatchDefault,
     verifiedProviders: providerVerifier,
@@ -606,10 +679,10 @@ export function createCapacityService(ctx, deps, config = {}) {
   }
 
   async function preflightStartAuthorization() {
-    if (!startAuthorization || disposed || !gateOpen() || settings?.paused()) return null
+    if (!startAuthorization || disposed || !gateOpen()) return null
     try {
       const records = intakeStore.listTakeovers().filter(record => recordSpaceActive(record.spaceId))
-      return await startAuthorization.preflight(records)
+      return await startAuthorization.preflight(records, { mayCallModel: () => !settings?.paused() && gateOpen() && !disposed })
     } catch (error) {
       try { getSvc('logger')?.warn?.(`dsh-ghost-hive: start authorization preflight failed: ${String(error?.message ?? error)}`) } catch { /* optional */ }
       return null
@@ -836,7 +909,7 @@ export function createCapacityService(ctx, deps, config = {}) {
       // Explicit tick is also the post-restart recovery entry: persisted usable
       // completions re-check only their planned dependents before backfill.
       if (gateOpen() && !disposed && !settings?.paused()) await recheckDependents()
-      if (startAuthorization && gateOpen() && !disposed && !settings?.paused()) await preflightStartAuthorization()
+      if (startAuthorization) await preflightStartAuthorization()
       const { pending, ...summary } = runTick()
       const results = await Promise.all(pending)
       return { ...summary, results }

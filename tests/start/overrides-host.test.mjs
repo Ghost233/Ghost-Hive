@@ -35,7 +35,7 @@ test('isolated Host: repository action rule widens manual global only for that r
   assert.equal(tightened.policyStore.history().at(-1).decision.modeSourceRule, 'task:action', 'the manual-approval dispatch audits its actual tightened source')
 })
 
-test('isolated Host: action-specific repository prohibition beats full task relaxation and can be removed by the user', async (t) => {
+test('isolated Host: action-specific repository prohibition beats full task relaxation; removing it needs a fresh user start turn (#107)', async (t) => {
   const h = createStartHost(t, { mode: 'full' })
   const issue = h.addIssue(24, { text: '接管 acme/repo#24 并开工。' })
   h.policyStore.setMode({ scope: 'task', id: issue.key }, 'full', { action: 'start' })
@@ -53,7 +53,20 @@ test('isolated Host: action-specific repository prohibition beats full task rela
   assert.equal(h.policyStore.policy().global.mode, 'full')
   assert.equal(h.policyStore.policy().task[issue.key].actions.start.mode, 'full')
   const allowed = await h.capacityService.tick()
-  assert.deepEqual(allowed.granted, [issue.key])
+  assert.deepEqual(allowed.granted, [], 'a denied action is not revived by relaxing the rule that denied it')
+  assert.equal(allowed.skipped.find(item => item.key === issue.key)?.reason, 'authorization-denied')
+  assert.equal(h.controller.calls.prompted.length, 0)
+  // A fresh native user start turn changes the binding and is evaluated under the current policy.
+  const sourceSession = h.controller.sessions.get('session-user-24')
+  sourceSession.events.push(
+    { seq: 4, type: 'turn/start', data: { turn: 2 } },
+    { seq: 5, type: 'user/message', data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '接管 acme/repo#24 并开工。' }] } },
+    { seq: 6, type: 'turn/end', data: { turn: 2, reason: { kind: 'completed' } } },
+  )
+  sourceSession.state.cursor = 6
+  Object.assign(issue.record.startIntent, { requestedAt: new Date().toISOString(), source: { userSeq: 5, turnSeq: 4, turn: 2 } })
+  const rebound = await h.capacityService.tick()
+  assert.deepEqual(rebound.granted, [issue.key])
   assert.equal(h.controller.calls.prompted.length, 1)
   assert.equal(h.policyStore.history().at(-1).decision.modeSourceRule, 'task:action')
 })

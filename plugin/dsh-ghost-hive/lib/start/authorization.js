@@ -1,14 +1,27 @@
-// Start-action authorization orchestration (#104).
+// Start-action authorization orchestration (#104/#107).
 // - Only user-maintained policy/confirmations can change authority.
 // - A synchronous peek() is for the scheduler's read-only preview/reservations.
-// - preflight() warms decisions (including the optional authorization model).
-// - recheck() re-evaluates the latest policy immediately before native dispatch.
+// - preflight() and recheck() share one evaluation path so both agree on
+//   permission-waiting, transient stops and persisted genuine refusals.
 import { resolveStartPolicy, matchStartAllowlist } from '../authorization/start-policy.js'
 import { verifyStartSource } from './source.js'
 
 const START_ERROR = (code, message) => Object.assign(new Error(message), { code })
 const DISPLAY_MODE = { manual: '人工确认', allowlist: '白名单', model: '模型判断', full: '完全授权' }
+// Only genuine refusals bound to a verified native user source are persisted.
+// start-held, closed/cancelled scope, pending/unreadable/missing events and
+// ordinary policy questions stay transient and are always re-evaluated.
+const PERSISTED_DENIAL_REASONS = new Set(['forbidden', 'model-denied'])
 export { DISPLAY_MODE }
+
+function bindingKeyOf(record) {
+  const intent = record?.startIntent ?? {}
+  return [
+    String(record?.repoKey ?? ''), record?.number ?? '', record?.id ?? '', record?.spaceId ?? '',
+    intent.requested === true, intent.requestedAt ?? '', intent.sessionId ?? '',
+    intent.source ? JSON.stringify(intent.source) : '',
+  ].join('|')
+}
 
 export function createStartAuthorization({ store, readEvents, authorizeModel = null, now = () => Date.now() } = {}) {
   if (!store || typeof store.policy !== 'function' || typeof store.revision !== 'function') throw START_ERROR('START_AUTH_STORE_REQUIRED', '开工授权需要持久化策略存储。')
@@ -21,9 +34,11 @@ export function createStartAuthorization({ store, readEvents, authorizeModel = n
     repoKey: record.repoKey,
     spaceId: record.spaceId ?? null,
   })
-  function inputKey(record, revision, sourceFingerprint = '') {
-    const intent = record?.startIntent ?? {}
-    return [targetOf(record).issueKey, record?.id ?? '', record?.spaceId ?? '', intent.requested === true, intent.requestedAt ?? '', intent.sessionId ?? '', revision, sourceFingerprint].join('|')
+  function inputKey(record, revision) {
+    return JSON.stringify([bindingKeyOf(record), revision])
+  }
+  function readStoredDenial(issueKey) {
+    try { return typeof store.readDenial === 'function' ? store.readDenial(issueKey) : null } catch { return null }
   }
   async function callModel(input, cacheKey) {
     let hit = modelCache.get(cacheKey)
@@ -42,8 +57,7 @@ export function createStartAuthorization({ store, readEvents, authorizeModel = n
     modelCache.set(cacheKey, { value })
     return value
   }
-  async function evaluate(record, { ignoreManual = false } = {}) {
-    if (!record || typeof record.repoKey !== 'string' || !Number.isSafeInteger(record.number)) return { effect: 'deny', reason: 'invalid-target', policyRevision: store.revision() }
+  async function evaluateRaw(record, { ignoreManual = false, mayCallModel = () => true } = {}) {
     const target = targetOf(record)
     const revision = store.revision()
     const resolved = resolveStartPolicy(store.policy(), target)
@@ -55,14 +69,26 @@ export function createStartAuthorization({ store, readEvents, authorizeModel = n
         allowlistMatch: null, model: null, manual: null, source: null,
       },
     }
-    if (resolved.forbidden) return { ...base, effect: 'deny', reason: 'forbidden', sourceFingerprint: null }
-    if (record.issueState === 'CLOSED') return { ...base, effect: 'deny', reason: 'issue-closed', sourceFingerprint: null }
-    if (record.scope?.state === 'cancelled') return { ...base, effect: 'deny', reason: 'scope-cancelled', sourceFingerprint: null }
-    if (record.queue?.hold || record.hold?.active === true) return { ...base, effect: 'deny', reason: 'start-held', sourceFingerprint: null }
+    // Verify the native user turn before deciding so a genuine policy refusal
+    // carries its source fingerprint; the decision priority stays forbidden
+    // first, then transient stop/closed/source checks, then mode evaluation.
     const source = await verifyStartSource(record, { readEvents })
     base.evidence.source = source.evidence ? { ...source.evidence, ok: source.ok, pending: source.pending, reason: source.reason } : { ok: source.ok, pending: source.pending, reason: source.reason }
+    const verifiedFingerprint = source.ok && typeof source.fingerprint === 'string' ? source.fingerprint : null
+    if (resolved.forbidden) return { ...base, effect: 'deny', reason: 'forbidden', sourceFingerprint: verifiedFingerprint }
+    if (record.issueState === 'CLOSED') return { ...base, effect: 'deny', reason: 'issue-closed', sourceFingerprint: verifiedFingerprint }
+    if (record.scope?.state === 'cancelled') return { ...base, effect: 'deny', reason: 'scope-cancelled', sourceFingerprint: verifiedFingerprint }
+    if (record.queue?.hold || record.hold?.active === true) return { ...base, effect: 'deny', reason: 'start-held', sourceFingerprint: verifiedFingerprint }
     if (!source.ok) return { ...base, effect: source.pending ? 'pending' : 'deny', reason: source.reason, sourceFingerprint: null }
     base.sourceFingerprint = source.fingerprint
+    // An explicit user rejection belongs to this bound source and stays
+    // effective even if a later policy relaxation switches the target to full.
+    const manual = !ignoreManual ? store.manualDecisions?.()[target.issueKey] ?? null : null
+    const boundManual = manual && manual.usedAt === null && manual.fingerprint === source.fingerprint ? manual : null
+    if (boundManual?.decision === 'rejected') {
+      base.evidence.manual = { decision: 'rejected', recordedAt: boundManual.recordedAt ?? null }
+      return { ...base, effect: 'deny', reason: 'user-rejected' }
+    }
     if (resolved.mode === 'full') return { ...base, effect: 'allow', reason: 'full-authorization' }
     let pendingReason = null
     if (resolved.mode === 'allowlist') {
@@ -79,6 +105,7 @@ export function createStartAuthorization({ store, readEvents, authorizeModel = n
       // user-confirmation revisions: a human fallback must not trigger a duplicate model call.
       const policyKey = JSON.stringify({ mode: resolved.mode, modeSource: resolved.modeSource, forbidden: resolved.forbidden, allowlist: resolved.allowlist })
       const modelKey = [policyKey, target.issueKey, source.fingerprint, record.startIntent?.requestedAt ?? '', record.startIntent?.sessionId ?? ''].join('|')
+      if (!mayCallModel()) return { ...base, effect: 'pending', reason: 'paused' }
       const model = await callModel({ record, policy: resolved, source, target }, modelKey)
       base.evidence.model = { decision: model.decision, reason: model.reason, provider: model.provider ?? null, model: model.model ?? null }
       if (model.decision === 'allow') return { ...base, effect: 'allow', reason: 'model-approved' }
@@ -90,15 +117,61 @@ export function createStartAuthorization({ store, readEvents, authorizeModel = n
       // Unknown persisted values fall back to human confirmation, never automatic allow.
       pendingReason = 'manual-confirmation-required'
     }
-    if (!ignoreManual) {
-      const manual = store.manualDecisions?.()[target.issueKey] ?? null
-      if (manual && manual.usedAt === null && manual.fingerprint === source.fingerprint) {
-        base.evidence.manual = { decision: manual.decision, recordedAt: manual.recordedAt ?? null }
-        if (manual.decision === 'approved') return { ...base, effect: 'allow', reason: 'user-confirmed' }
-        if (manual.decision === 'rejected') return { ...base, effect: 'deny', reason: 'user-rejected' }
-      }
+    if (boundManual) {
+      base.evidence.manual = { decision: boundManual.decision, recordedAt: boundManual.recordedAt ?? null }
+      if (boundManual.decision === 'approved') return { ...base, effect: 'allow', reason: 'user-confirmed' }
+      if (boundManual.decision === 'rejected') return { ...base, effect: 'deny', reason: 'user-rejected' }
     }
     return { ...base, effect: 'confirm', reason: pendingReason }
+  }
+  function persistGenuineDenial(record, decision) {
+    if (typeof store.recordDenial !== 'function') return
+    // Persist only a refusal of an action that was actually awaiting execution.
+    // A held, not-ready, closed/cancelled or source-unverified candidate may
+    // become eligible later and must not be permanently locked by this pass.
+    if (!record || record.startIntent?.requested !== true) return
+    if (record.queue && record.queue.ready !== true) return
+    if (record.queue?.hold || record.hold?.active === true) return
+    if (record.issueState === 'CLOSED' || record.scope?.state === 'cancelled') return
+    if (!decision || decision.effect !== 'deny' || !PERSISTED_DENIAL_REASONS.has(decision.reason)) return
+    if (typeof decision.sourceFingerprint !== 'string' || decision.sourceFingerprint === '') return
+    try {
+      store.recordDenial({
+        issueKey: decision.target.issueKey,
+        bindingKey: bindingKeyOf(record),
+        fingerprint: decision.sourceFingerprint,
+        reason: decision.reason,
+      })
+    } catch { /* persistence failure never widens authority; the next evaluation still re-checks policy */ }
+  }
+  // Single evaluation path shared by preflight(), recheck() and evaluate().
+  async function decide(record, options = {}) {
+    if (!record || typeof record.repoKey !== 'string' || !Number.isSafeInteger(record.number)) return { effect: 'deny', reason: 'invalid-target', policyRevision: store.revision() }
+    const target = targetOf(record)
+    const issueKey = target.issueKey
+    const binding = bindingKeyOf(record)
+    const stored = readStoredDenial(issueKey)
+    if (stored && stored.bindingKey === binding && PERSISTED_DENIAL_REASONS.has(stored.reason)) {
+      const revision = store.revision()
+      const resolved = resolveStartPolicy(store.policy(), target)
+      return {
+        policyRevision: revision, target, mode: resolved.mode, modeSource: resolved.modeSource,
+        modeSourceRule: resolved.modeSourceRule, forbiddenSourceRule: resolved.forbiddenSourceRule,
+        effect: 'deny', reason: stored.reason,
+        sourceFingerprint: typeof stored.fingerprint === 'string' ? stored.fingerprint : null,
+        evidence: {
+          policy: { revision, mode: resolved.mode, modeSource: resolved.modeSource, modeSourceRule: resolved.modeSourceRule, forbidden: resolved.forbidden, forbiddenSource: resolved.forbiddenSource, forbiddenSourceRule: resolved.forbiddenSourceRule },
+          allowlistMatch: null, model: null, manual: null, source: null,
+          persistedDenial: { reason: stored.reason, recordedAt: stored.recordedAt ?? null, sourceBinding: stored.bindingKey },
+        },
+      }
+    }
+    if (stored) { try { store.clearDenial?.(issueKey) } catch { /* stale entry will not match this binding anyway */ } }
+    const decision = await evaluateRaw(record, options)
+    // Confirm/reject validation is a read-only eligibility check, not a decision
+    // to refuse an awaiting action, so it must not persist a refusal latch.
+    if (options.ignoreManual !== true) persistGenuineDenial(record, decision)
+    return decision
   }
   function peek(record) {
     if (!record) return null
@@ -109,7 +182,7 @@ export function createStartAuthorization({ store, readEvents, authorizeModel = n
     if (!entry || entry.baseKey !== expected) return null
     return entry.decision
   }
-  async function preflight(records = []) {
+  async function preflight(records = [], { mayCallModel } = {}) {
     const run = async () => {
       let changed = false
       const active = new Set()
@@ -117,9 +190,9 @@ export function createStartAuthorization({ store, readEvents, authorizeModel = n
         if (!record || record.startIntent?.requested !== true) continue
         const issueKey = targetOf(record).issueKey
         active.add(issueKey)
-        const decision = await evaluate(record)
-        const baseKey = inputKey(record, decision.policyRevision)
         const before = cache.get(issueKey)
+        const decision = await decide(record, { mayCallModel })
+        const baseKey = inputKey(record, decision.policyRevision)
         if (!before || before.baseKey !== baseKey || JSON.stringify(before.decision) !== JSON.stringify(decision)) changed = true
         cache.set(issueKey, { baseKey, decision })
       }
@@ -131,10 +204,11 @@ export function createStartAuthorization({ store, readEvents, authorizeModel = n
     return next
   }
   async function recheck(record) {
-    const decision = await evaluate(record)
+    const decision = await decide(record)
     if (decision.policyRevision === store.revision()) cache.set(targetOf(record).issueKey, { baseKey: inputKey(record, decision.policyRevision), decision })
     return decision
   }
+  async function evaluate(record, options = {}) { return decide(record, options) }
   async function commitStarted(record, decision = null) {
     const current = decision ?? cache.get(targetOf(record).issueKey)?.decision ?? null
     if (!current || current.effect !== 'allow' || typeof current.sourceFingerprint !== 'string') throw START_ERROR('START_NOT_AUTHORIZED', '只有已获准的开工动作才能登记授权依据。')
@@ -150,7 +224,7 @@ export function createStartAuthorization({ store, readEvents, authorizeModel = n
     const record = (Array.isArray(records) ? records : []).find(item => item && `${item.repoKey}#${item.number}` === issueKey)
     if (!record) throw START_ERROR('START_CANDIDATE_NOT_FOUND', `没有找到工单 ${issueKey} 的接管记录。`)
     if (!['approved', 'rejected'].includes(decision)) throw START_ERROR('START_POLICY_DECISION_INVALID', '人工决定只接受确认（confirm）或拒绝（reject）。')
-    const current = await evaluate(record, { ignoreManual: true })
+    const current = await decide(record, { ignoreManual: true })
     if (current.effect === 'allow') throw START_ERROR('START_ALREADY_AUTHORIZED', '当前有效策略已自动允许该开工，无需重复确认。')
     if (current.effect === 'deny' && current.reason === 'forbidden') throw START_ERROR('START_FORBIDDEN', '当前策略明确禁止该工单开工；先解除禁止，人工确认不会覆盖禁止。')
     if (current.effect === 'deny' && (typeof current.sourceFingerprint !== 'string' && (String(current.reason).startsWith('source-') || current.reason === 'no-start-intent' || current.reason === 'invalid-target'))) throw START_ERROR('START_SOURCE_INVALID', `开工来源未通过核实（${current.reason}），不能由人工确认替代原生用户来源。`)

@@ -146,7 +146,43 @@ test('full dispatches without confirmation or model; forbidden always wins, incl
   f.store.setMode({ scope: 'task', id: KEY }, 'full')
   assert.equal((await f.authorization.recheck(f.record)).reason, 'forbidden')
   f.store.setForbidden({ scope: 'repo', id: REPO }, false)
-  assert.equal((await f.authorization.recheck(f.record)).effect, 'allow')
+  const relaxed = await f.authorization.recheck(f.record)
+  assert.deepEqual([relaxed.effect, relaxed.reason], ['deny', 'forbidden'], 'removing the prohibition is relaxation; the genuine refusal stays')
+  const preflight = await f.authorization.preflight([f.record])
+  assert.deepEqual([preflight.decisions[KEY].effect, preflight.decisions[KEY].reason], ['deny', 'forbidden'])
+  assert.deepEqual(f.store.manualDecisions(), {}, 'refusal is not impersonating a human rejection')
+  appendUserTurn(f, '接管 acme/repo#12 并开工。', { turn: 2 })
+  const rebound = { ...f.record, startIntent: { ...f.record.startIntent, requestedAt: '2026-12-25T10:01:00.000Z', source: { userSeq: 5, turnSeq: 4, turn: 2 } } }
+  assert.deepEqual([(await f.authorization.recheck(rebound)).effect, (await f.authorization.recheck(rebound)).reason], ['allow', 'full-authorization'])
+})
+
+test('denial persistence: a model refusal survives relaxation and reopen; recheck/preflight agree; a fresh explicit start turn is allowed', async (t) => {
+  const f = fixture(t, { replies: [{ decision: 'deny', reason: 'outside scope', provider: 'fake', model: 'fake-auth' }] })
+  f.store.setMode({ scope: 'global' }, 'model')
+  const denied = await f.authorization.recheck(f.record)
+  assert.deepEqual([denied.effect, denied.reason], ['deny', 'model-denied'])
+  assert.equal(f.calls(), 1)
+  assert.deepEqual(f.store.manualDecisions(), {})
+  f.store.setMode({ scope: 'global' }, 'full')
+  const reopened = openStartAuthorizationStore({ filePath: f.store.filePath })
+  let restartModelCalls = 0
+  const restarted = createStartAuthorization({
+    store: reopened,
+    readEvents: async sessionId => f.events.get(sessionId) ?? [],
+    authorizeModel: async () => { restartModelCalls += 1; return { decision: 'allow', reason: 'should-not-run' } },
+  })
+  const recheck = await restarted.recheck(f.record)
+  const preflight = await restarted.preflight([f.record])
+  assert.deepEqual([recheck.effect, recheck.reason], ['deny', 'model-denied'])
+  assert.deepEqual([preflight.decisions[KEY].effect, preflight.decisions[KEY].reason], ['deny', 'model-denied'])
+  assert.equal(restartModelCalls, 0)
+  assert.deepEqual(reopened.manualDecisions(), {})
+  assert.deepEqual([(await f.authorization.recheck(f.record)).effect, (await f.authorization.recheck(f.record)).reason], ['deny', 'model-denied'])
+  appendUserTurn(f, '接管 acme/repo#12 并开工。', { turn: 2 })
+  const rebound = { ...f.record, startIntent: { ...f.record.startIntent, requestedAt: '2026-12-25T10:01:00.000Z', source: { userSeq: 5, turnSeq: 4, turn: 2 } } }
+  assert.deepEqual([(await restarted.recheck(rebound)).effect, (await restarted.recheck(rebound)).reason], ['allow', 'full-authorization'])
+  assert.equal((await restarted.preflight([rebound])).decisions[KEY].reason, 'full-authorization')
+  assert.equal(restartModelCalls, 0)
 })
 
 test('source: full mode fails closed for aborted or errored bound turns; completed remains allowed', async (t) => {

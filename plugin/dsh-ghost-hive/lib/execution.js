@@ -651,6 +651,7 @@ export async function dispatchIssueExecution({
   modelForRole = null,
   originalSessionId = null,
   beforePrompt = null,
+  stillAllowed = null,
   verifiedSessionNotFound = false,
 }) {
   if (openNewSession !== null && openNewSession !== 'user-requested') throw new Error('openNewSession 只接受 user-requested。')
@@ -715,6 +716,7 @@ export async function dispatchIssueExecution({
       throw new WorktreePreparationError('START_NOT_REQUESTED', startAuthorization.message)
     }
 
+    if (stillAllowed && !stillAllowed()) throw new WorktreePreparationError('START_NOT_REQUESTED', '开工许可或来源已变更。')
     const { record: acquired } = executionStore.acquireSeat({ space, intake, slot })
     let record = acquired
     const heldSeat = record.seats.at(-1)
@@ -850,8 +852,10 @@ export async function dispatchIssueExecution({
     // evidence read, worktree preparation, session recovery). Re-verify the
     // manual gate on the freshest native log immediately before writing.
     if (typeof beforePrompt === 'function') {
-      const verdict = await beforePrompt(executionStore.getById(record.id))
-      if (verdict && verdict.proceed === false) {
+      let verdict = await beforePrompt(executionStore.getById(record.id))
+      // Run the synchronous policy guard after the final asynchronous callback.
+      if (verdict?.proceed !== false && stillAllowed && !stillAllowed()) verdict = { proceed: false, reason: '开工许可或来源已变更' }
+      if (verdict?.proceed === false) {
         executionStore.releaseSeat(record.id, {
           reason: 'manual-gate-latched-precheck',
           evidence: { ...(verdict.evidence ?? {}), deliveryId: requestedDelivery ?? record.dispatchId },
