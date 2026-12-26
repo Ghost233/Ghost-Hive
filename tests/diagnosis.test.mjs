@@ -629,6 +629,73 @@ for (const change of ['pause', 'handover', 'review']) {
   })
 }
 
+test('recovery retires a never-sent busy correction only after the same takeover has a verified close', async t => {
+  const f = makeHost(t)
+  f.agents.get('exec-session').status = 'running'
+  const result = await f.diagnosis.observeDeviation({ task: f.task, result: f.deviation(), targetInput: f.targetInput })
+  const request = () => f.diagnosis.request(result.requestId)
+  assert.equal(request().correction.error, 'session-busy')
+  const before = request()
+  f.agents.get('exec-session').status = 'idle'
+  const intake = f.base.intake
+  const closedAt = new Date(2000).toISOString()
+  const target = { key: ISSUE_KEY, state: 'CLOSED', hiveCloseAcknowledged: true,
+    close: { source: 'hive-receipt', receiptId: 'settle-22', eventId: '1011', closedAt } }
+  const check = async () => {
+    assert.deepEqual((await f.diagnosis.recoverPending()).cancelled, [])
+    assert.deepEqual(request(), before)
+  }
+  await check()
+  for (const patch of [{ key: REPO + '#23' }, { state: 'OPEN' }, { hiveCloseAcknowledged: false },
+    { close: { ...target.close, source: 'hive-receipt-mismatch' } }, { close: { ...target.close, closedAt: new Date(500).toISOString() } }]) {
+    intake.externalReview = { targets: [{ ...target, ...patch }] }
+    await check()
+  }
+  intake.externalReview = { targets: [target] }
+  intake.spaceId = 'another-space'
+  await check()
+  intake.spaceId = 'space-1'
+  intake.id = 'new-takeover'
+  await check()
+  intake.id = 'intake-1'
+  const sweep = await f.diagnosis.recoverPending()
+  assert.deepEqual(sweep.cancelled, [{ issueKey: ISSUE_KEY, requestId: result.requestId, reason: 'issue-closed' }])
+  assert.equal(request().status, 'cancelled')
+  assert.deepEqual(request().correction, before.correction)
+  const restarted = createDiagnosisService({ stateDir: f.stateDir, intakeStore: { listTakeovers: () => [intake] } })
+  assert.deepEqual((await restarted.recoverPending()).cancelled, [])
+  assert.deepEqual(restarted.request(result.requestId), request())
+  assert.equal(f.calls.injected.length, 0)
+  assert.equal(f.calls.create.length, 0)
+})
+
+test('a paused sweep preserves the busy correction until the registered close can be processed', async t => {
+  let paused = false
+  const f = makeHost(t, { isPaused: () => paused })
+  f.agents.get('exec-session').status = 'running'
+  const result = await f.diagnosis.observeDeviation({ task: f.task, result: f.deviation(), targetInput: f.targetInput })
+  Object.assign(f.base.intake, { issueState: 'CLOSED', issueClosedAt: new Date(2000).toISOString() })
+  paused = true
+  assert.deepEqual((await f.diagnosis.recoverPending()).cancelled, [])
+  assert.equal(f.diagnosis.request(result.requestId).status, 'correction-pending')
+  paused = false
+  assert.equal((await f.diagnosis.recoverPending()).cancelled.length, 1)
+  assert.equal(f.diagnosis.request(result.requestId).status, 'cancelled')
+  assert.equal(f.calls.injected.length, 0)
+})
+
+test('a close cannot discard an attempted correction with missing receipt', async t => {
+  const f = makeHost(t, { injectNoop: true })
+  const result = await f.diagnosis.observeDeviation({ task: f.task, result: f.deviation(), targetInput: f.targetInput })
+  const before = f.diagnosis.request(result.requestId)
+  assert.equal(before.correction.attempts, 1)
+  assert.equal(before.correction.error, 'receipt-not-found')
+  Object.assign(f.base.intake, { issueState: 'CLOSED', issueClosedAt: new Date(2000).toISOString() })
+  assert.deepEqual((await f.diagnosis.recoverPending()).cancelled, [])
+  assert.deepEqual(f.diagnosis.request(result.requestId), before)
+  assert.equal(f.calls.injected.length, 1)
+})
+
 test('correction stays pending without a durable inbox receipt, then retries the same notice and verifies the real delivery', async t => {
   const f = makeHost(t)
   f.options.injectNoop = true

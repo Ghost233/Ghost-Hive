@@ -28,6 +28,18 @@ const RECOVERY_SINGLE_FLIGHT = new Map()
 const NON_OUTAGE_REASONS = new Set(['diagnosis-unverified', 'diagnosis-path-violation'])
 const CONTINUATION_OUTCOMES = new Set(['fix-pending', 'fix-requested'])
 
+// A child intake can retain its original OPEN state after Hive verified its own close.
+function closedAfterCorrection(intake, request) {
+  if (!intake?.id || intake.id !== request.intakeSnapshot?.id || !request.spaceId || intake.spaceId !== request.spaceId
+    || intake.repoKey !== request.repoKey || intake.number !== request.number || request.issueKey !== `${intake.repoKey}#${intake.number}`) return false
+  const created = Date.parse(request.createdAt)
+  if (intake.issueState === 'CLOSED' && Date.parse(intake.issueClosedAt) >= created) return true
+  const target = intake.externalReview?.targets?.find(row => row.key === request.issueKey)
+  const close = target?.close
+  return target?.state === 'CLOSED' && target.hiveCloseAcknowledged === true && close?.source === 'hive-receipt'
+    && !!close.receiptId && !!close.eventId && Date.parse(close.closedAt) >= created
+}
+
 function hasActiveDiagnosisWait(record) {
   return record?.safeWait?.kind === 'diagnosis' && (record.safeWait.active === true || record.safeWait.outcome === 'fix-pending') && !record.safeWait.consumedAt
 }
@@ -921,7 +933,10 @@ export function createDiagnosisService({
     const unsentEscalation = item => item?.status === 'escalation-pending' && item.diagnosis?.grounded === true
       && item.diagnosis.verdict === 'no-solution' && item.escalation?.status === 'pending'
       && item.escalation.error === 'session-busy' && item.escalation.attempts === 0 && !!item.escalation.noticeId
-    const pending = Object.values(state.requests).filter(item => item?.status === 'awaiting-diagnosis' || unsentEscalation(item))
+    const unsentCorrection = item => item?.status === 'correction-pending' && item.classification?.level === 'simple'
+      && item.correction?.status === 'pending' && item.correction.error === 'session-busy'
+      && item.correction.attempts === 0 && !!item.correction.noticeId && !item.correction.receipt && !item.correction.verifiedAt
+    const pending = Object.values(state.requests).filter(item => item?.status === 'awaiting-diagnosis' || unsentEscalation(item) || unsentCorrection(item))
       .sort((a, b) => String(a.createdAt ?? '').localeCompare(String(b.createdAt ?? '')) || (a.sequence ?? 0) - (b.sequence ?? 0))
     const skip = (request, reason) => result.skipped.push({ issueKey: request.issueKey, requestId: request.id, reason })
     const cancel = (request, record, reason) => {
@@ -946,6 +961,16 @@ export function createDiagnosisService({
     for (const request of pending) {
       try {
         if (inFlight.has(request.id)) { skip(request, 'in-flight'); continue }
+        // Never replay ordinary corrections during background recovery.
+        if (request.status === 'correction-pending') {
+          await withIssueLock(request.issueKey, () => {
+            const current = ledger.load().requests[request.id]
+            if (!unsentCorrection(current) || current.updatedAt !== request.updatedAt) return
+            if (isOverallPaused() || isSpacePaused(current.spaceId)) return
+            if (intakeStore?.listTakeovers?.()?.some(row => closedAfterCorrection(row, current))) cancel(current, null, 'issue-closed')
+          })
+          continue
+        }
         const gate = recheckRecoveryGate(request)
         if (gate.action === 'cancel') { cancel(request, executionStore?.getByIssue?.(request.repoKey, request.number), gate.reason); continue }
         if (gate.action !== 'continue') { skip(request, gate.reason); continue }
