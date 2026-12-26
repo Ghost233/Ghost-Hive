@@ -3,7 +3,7 @@
 // own reservations, and the durable seat stays in the execution store. The
 // caller supplies the one dispatch entry (dispatchIssueExecution) and the
 // authorized ready queue is re-read from persisted intake records every tick.
-import { collectReadyQueue, partitionReadyQueue, spaceLifecycleHold } from './ready-queue.js'
+import { collectReadyQueue, orderReadyQueue, partitionReadyQueue, spaceLifecycleHold, withPriorityClass } from './ready-queue.js'
 import fs from 'node:fs'
 import path from 'node:path'
 import { heldFromExecutions, normalizeCapacity, normalizeReviewCapacity, planCapacity, DEFAULT_CAPACITY, DEFAULT_REVIEW_CAPACITY } from './capacity.js'
@@ -144,7 +144,8 @@ export function openCapacityBackfill({
     const byKey = new Map(records.map(record => [record.repoKey + '#' + record.number, record]))
     const candidates = []
     const skipped = []
-    for (const entry of partitionReadyQueue(collectReadyQueue(records, { startAuthorizationOf }), { spaceLifecycle }).dispatchable) {
+    const executionOf = (repoKey, number) => executionStore.getByIssue(repoKey, number)
+    for (const entry of partitionReadyQueue(collectReadyQueue(records, { startAuthorizationOf, executionOf }), { spaceLifecycle }).dispatchable) {
       const record = byKey.get(entry.key)
       if (!record) { skipped.push({ key: entry.key, issueKey: entry.key, reason: 'no-intake-record' }); continue }
       if (!isBusinessCandidate(record)) continue
@@ -306,9 +307,21 @@ export function openCapacityBackfill({
           continue
         }
       }
-      candidates.push({ ...entry, resources: resourcesOf(entry), ...(resumePlan ? { resumePlan } : {}) })
+      // Trusted execution evidence (an actual resumable plan / consumed-free
+      // safeWait release) refines the lane before capacity picks candidates.
+      const laneEntry = resumePlan
+        ? withPriorityClass({
+          ...entry,
+          resume: true,
+          rework: true,
+          waitingRelease: entry.waitingRelease === true || Boolean(execution?.safeWait && execution.safeWait.active === false && execution.safeWait.resolvedAt && !execution.safeWait.consumedAt),
+        })
+        : entry
+      candidates.push({ ...laneEntry, resources: resourcesOf(entry), ...(resumePlan ? { resumePlan } : {}) })
     }
-    return { records, byKey, candidates, skipped }
+    // resumePlan enrichment above can move candidates into higher lanes; re-sort
+    // with the same ordering function so planCapacity sees true lane precedence.
+    return { records, byKey, candidates: orderReadyQueue(candidates), skipped }
   }
 
   function reserve() {

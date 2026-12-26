@@ -18,6 +18,7 @@ import { buildCapabilityDiagnostics, checkSupervisionModel } from './capabilitie
 import { summarizeMaterial } from './timeline.js'
 import { parseIssueReference } from './github-issue.js'
 import { buildActionAuthorizationView } from './authorization/action-authorization-view.js'
+import { queueAdjustmentAuthority } from './ready-queue.js'
 
 const execFileAsync = promisify(execFile)
 const SERVICE_KEY = 'hiveRemote'
@@ -207,12 +208,13 @@ function supervisionInfoOf(service) {
 export class HiveRemoteService extends TypertRemoteService {
   static inject = ['workspaceRegistry']
 
-  constructor(ctx, { store, workspaceRegistry, intakeStore = null, executionStore = null, capacityService = null, onboardingStore = null, modelSettings = null, supervisionConfig = null, reminders = null, supervisionEntries = null, supervision = null, inboxReads = null, decisions = null, candidateStore = null, mainSettleStore = null, executionPrStore = null, reviewStore = null, mergeStore = null, repoDescriptions = null, discovery = null, startAuthorizationStore = null, managerHandover = null, ownerHandover = null, lifecycle = null, canActSpace = null }) {
+  constructor(ctx, { store, workspaceRegistry, intakeStore = null, executionStore = null, capacityService = null, onboardingStore = null, modelSettings = null, supervisionConfig = null, reminders = null, supervisionEntries = null, supervision = null, inboxReads = null, decisions = null, candidateStore = null, mainSettleStore = null, executionPrStore = null, reviewStore = null, mergeStore = null, repoDescriptions = null, discovery = null, startAuthorizationStore = null, managerHandover = null, ownerHandover = null, lifecycle = null, canActSpace = null, queueAuthority = null }) {
     super(ctx, SERVICE_KEY, { namespace: HIVE_REMOTE_NAMESPACE })
     this.managerCoordinator = managerHandover
     this.ownerCoordinator = ownerHandover
     this.lifecycle = lifecycle
     this.canActSpace = canActSpace
+    this.queueAuthority = typeof queueAuthority === 'function' ? queueAuthority : queueAdjustmentAuthority
     this.ctx = ctx
     this.store = store
     this.registry = workspaceRegistry
@@ -614,6 +616,29 @@ export class HiveRemoteService extends TypertRemoteService {
       if (typeof this.intakeStore?.setManualPriority !== 'function') throw new Error('接管台账不可用，无法调整人工优先级。')
       const result = this.intakeStore.setManualPriority({ repoKey: key, number: issueNumber, priority, sessionId: null, model: null })
       return { record: result.record, previousPriority: result.previous, manualPriority: result.manualPriority }
+    } catch (error) { throw toRemoteError(error) }
+  }
+
+  /**
+   * Adjust one ticket's schedule from an authorized manager or repository-owner
+   * session. Scope decides whether the stored order is cross-repository
+   * (manager) or repository-local (owner); callers cannot use owner scope to
+   * reorder another repository. This path never starts, cancels or resumes a task.
+   */
+  async adjustQueueOrder({ repoKey, number, scope, order, sessionId, model = null } = {}) {
+    try {
+      const key = typeof repoKey === 'string' ? repoKey.trim() : ''
+      const issueNumber = Number(number)
+      if (!key || !Number.isSafeInteger(issueNumber) || issueNumber <= 0) throw new Error('请提供完整仓库键 repoKey 与正整数工单编号。')
+      if (scope !== 'manager' && scope !== 'owner') throw new Error('调度顺序范围只能是 manager（主管跨仓）或 owner（负责人仓内）。')
+      if (order !== null && (!Number.isSafeInteger(order) || order <= 0)) throw new Error('调度顺序必须是正整数，或传 null 解除该层安排。')
+      if (typeof this.intakeStore?.setQueueOrder !== 'function') throw new Error('接管台账不支持顺序调整。')
+      const existing = this.intakeStore.getTakeover({ repoKey: key, number: issueNumber })
+      if (!existing) throw new Error('工单 ' + key + '#' + issueNumber + ' 尚未被 Hive 接管。')
+      const authority = this.queueAuthority({ sessionId, record: existing, scope, repoKey: key })
+      if (authority !== scope) throw new Error('没有权限调整该范围的调度顺序：跨仓顺序仅限当前空间主管，仓内顺序仅限本仓负责人。')
+      const result = this.intakeStore.setQueueOrder({ repoKey: key, number: issueNumber, scope, order, sessionId, model })
+      return { repoKey: key, number: issueNumber, scope, order: result.order, previous: result.previous, record: result.record }
     } catch (error) { throw toRemoteError(error) }
   }
 
@@ -1072,6 +1097,6 @@ for (const method of REMOTE_EXPORTS) {
   })
 }
 
-export function registerHiveRemote(ctx, { store, workspaceRegistry, intakeStore = null, executionStore = null, capacityService = null, onboardingStore = null, modelSettings = null, supervisionConfig = null, reminders = null, supervisionEntries = null, supervision = null, inboxReads = null, decisions = null, candidateStore = null, mainSettleStore = null, executionPrStore = null, reviewStore = null, mergeStore = null, repoDescriptions = null, discovery = null, startAuthorizationStore = null, managerHandover = null, ownerHandover = null, lifecycle = null, canActSpace = null }) {
-  return new HiveRemoteService(ctx, { store, workspaceRegistry, intakeStore, executionStore, capacityService, onboardingStore, modelSettings, supervisionConfig, reminders, supervisionEntries, supervision, inboxReads, decisions, candidateStore, mainSettleStore, executionPrStore, reviewStore, mergeStore, repoDescriptions, discovery, startAuthorizationStore, managerHandover, ownerHandover, lifecycle, canActSpace })
+export function registerHiveRemote(ctx, { store, workspaceRegistry, intakeStore = null, executionStore = null, capacityService = null, onboardingStore = null, modelSettings = null, supervisionConfig = null, reminders = null, supervisionEntries = null, supervision = null, inboxReads = null, decisions = null, candidateStore = null, mainSettleStore = null, executionPrStore = null, reviewStore = null, mergeStore = null, repoDescriptions = null, discovery = null, startAuthorizationStore = null, managerHandover = null, ownerHandover = null, lifecycle = null, canActSpace = null, queueAuthority = null }) {
+  return new HiveRemoteService(ctx, { store, workspaceRegistry, intakeStore, executionStore, capacityService, onboardingStore, modelSettings, supervisionConfig, reminders, supervisionEntries, supervision, inboxReads, decisions, candidateStore, mainSettleStore, executionPrStore, reviewStore, mergeStore, repoDescriptions, discovery, startAuthorizationStore, managerHandover, ownerHandover, lifecycle, canActSpace, queueAuthority })
 }

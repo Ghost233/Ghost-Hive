@@ -397,6 +397,11 @@ export function openIntakeStore(filePath) {
       manualPriority,
       unlockCount,
       resume: Boolean(queue.resume || previous?.resume),
+      ...(queue.rework === true || previous?.rework === true ? { rework: true } : {}),
+      ...(queue.blockingDelivery === true || previous?.blockingDelivery === true ? { blockingDelivery: true } : {}),
+      ...(queue.waitingRelease === true || previous?.waitingRelease === true ? { waitingRelease: true } : {}),
+      ...(Number.isSafeInteger(queue.managerOrder) ? { managerOrder: queue.managerOrder } : Number.isSafeInteger(previous?.managerOrder) ? { managerOrder: previous.managerOrder } : {}),
+      ...(Number.isSafeInteger(queue.ownerOrder) ? { ownerOrder: queue.ownerOrder } : Number.isSafeInteger(previous?.ownerOrder) ? { ownerOrder: previous.ownerOrder } : {}),
     }
   }
 
@@ -1368,6 +1373,39 @@ export function openIntakeStore(filePath) {
       }
       if (changed) commit(next)
       return { root: structuredClone(root), added, unchanged }
+    },
+    /**
+     * Apply explicit append/modify/cancel changes to one iteration in a single atomic commit.
+      return { record: structuredClone(target), previous, manualPriority: priority }
+    },
+    /**
+     * Persist a scoped schedule adjustment without changing the ticket's
+     * lifecycle, authorization, readiness, dependencies or any other ticket.
+     * managerOrder arranges across repositories; ownerOrder only arranges within
+     * the owning repository. Passing null clears that scope's adjustment.
+     */
+    setQueueOrder({ repoKey, number, scope, order, sessionId = null, model = null }) {
+      if (typeof repoKey !== 'string' || repoKey.trim() === '' || !Number.isSafeInteger(number) || number <= 0) {
+        throw new IntakeStoreError('INVALID_ISSUE_REF', '必须提供完整仓库键 repoKey 与正整数工单编号。')
+      }
+      if (scope !== 'manager' && scope !== 'owner') throw new IntakeStoreError('INVALID_SCHEDULE_SCOPE', '调度顺序范围只能是 manager 或 owner。')
+      if (order !== null && (!Number.isSafeInteger(order) || order <= 0)) {
+        throw new IntakeStoreError('INVALID_SCHEDULE_ORDER', '调度顺序必须是正整数；解除安排请传 null。')
+      }
+      const existing = find(repoKey.trim(), number)
+      if (!existing) throw new IntakeStoreError('INTAKE_NOT_FOUND', '工单 ' + repoKey.trim() + '#' + number + ' 尚未被 Hive 接管，无法调整调度顺序。')
+      const field = scope === 'manager' ? 'managerOrder' : 'ownerOrder'
+      const previous = Number.isSafeInteger(existing.queue?.[field]) ? existing.queue[field] : null
+      const now = new Date().toISOString()
+      const next = structuredClone(document)
+      const target = next.intakes.find(item => item.id === existing.id)
+      target.queue = target.queue ?? { ready: false, readyAt: null, blockers: [], manualPriority: 0, unlockCount: 0, resume: false }
+      if (order === null) delete target.queue[field]
+      else target.queue[field] = order
+      target.activity.push({ type: 'queue-order-adjusted', at: now, sessionId, model, scope, field, from: previous, to: order })
+      target.updatedAt = now
+      commit(next)
+      return { record: structuredClone(target), previous, order }
     },
     /**
      * Apply explicit append/modify/cancel changes to one iteration in a single atomic commit.

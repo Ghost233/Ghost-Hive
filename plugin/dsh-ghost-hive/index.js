@@ -32,7 +32,7 @@ import { openExecutionPrStore } from './lib/execution-pr-store.js'
 import { openFinalCandidateStore } from './lib/final-candidate-store.js'
 import { openMainSettleStore } from './lib/main-settle-store.js'
 import { JointSourceError, openJointSource } from './lib/joint-source.js'
-import { collectReadyQueue, orderReadyQueue, partitionReadyQueue } from './lib/ready-queue.js'
+import { collectReadyQueue, orderReadyQueue, partitionReadyQueue, queueAdjustmentAuthority, priorityLaneLabel } from './lib/ready-queue.js'
 import { dispatchIssueExecution, syncExecution, readSessionEvents, probeRequest } from './lib/execution.js'
 import { openExecutionStore } from './lib/execution-store.js'
 import { openWorktreeStore } from './lib/worktree-store.js'
@@ -123,6 +123,8 @@ const queueEntrySchema = {
     spaceId: { type: 'string' },
     spaceName: { type: 'string' },
     title: { type: 'string' },
+    priorityClass: { type: 'string' },
+    priorityLane: { type: 'string' },
     manualPriority: { type: 'number', required: true },
     unlockCount: { type: 'number', required: true },
     resume: { type: 'boolean', required: true },
@@ -881,6 +883,24 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     const workspace = primary ? svc('workspaceRegistry')?.get?.(primary.workspaceId) : null
     return Array.isArray(workspace?.sessionIds) && workspace.sessionIds.includes(managerId)
   }
+  const authorizeQueueAdjustment = ({ sessionId, record }) => {
+    if (typeof sessionId !== 'string' || !sessionId || !record) return null
+    const space = store.getSpace(record.spaceId)
+    if (!space || !canActInSpace(space.id)) return null
+    const managerId = currentManagerSessionId(space)
+    const registry = svc('workspaceRegistry')
+    if (sessionId === managerId) {
+      const primary = space.homeRepoMode ? space.homeRepo : space.repo
+      return managerInPrimaryWorkspace(space, managerId) && matchesBinding(registry, registry.get(primary.workspaceId), primary) ? 'manager' : null
+    }
+    const repo = allSpaceRepos(space).find(item => repositoryKey(item) === record.repoKey)
+    if (!repo?.owner || repo.owner.sessionId !== sessionId) return null
+    const workspace = registry?.get?.(repo.workspaceId)
+    if (!workspace?.sessionIds?.includes(sessionId) || !matchesBinding(registry, workspace, repo)) return null
+    const entry = ownerHandoverStore.getRepository({ spaceId: space.id, workspaceId: repo.workspaceId })
+    const ownerSessionId = entry?.current?.sessionId ?? repo.owner.sessionId
+    return queueAdjustmentAuthority({ sessionId, record, managerSessionId: null, ownerSessionId })
+  }
   const authorizeProjectMapRead = ({ space, agent }) => {
     const managerId = currentManagerSessionId(space)
     // A stored or historical manager id only grants access while that exact
@@ -1351,7 +1371,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     supervisionConfig: { enabled: supervisionConfigResolved.enabled, provider: supervisionConfigResolved.provider, model: supervisionConfigResolved.model, timeoutMs: supervisionConfigResolved.timeoutMs },
     supervisionEntries: () => supervision.entries(), supervision,
     candidateStore, mainSettleStore, executionPrStore, reviewStore, mergeStore, repoDescriptions, discovery, startAuthorizationStore,
-    managerHandover, ownerHandover, lifecycle, canActSpace: canActInSpace,
+    managerHandover, ownerHandover, lifecycle, canActSpace: canActInSpace, queueAuthority: authorizeQueueAdjustment,
   })
   // hiveRemote lets trusted Host fixtures exercise the same Remote facade the Web
   // panel uses, without going through the HTTP gateway.
@@ -2037,7 +2057,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
           for (const entry of entries) {
             const label = entry.repoKey + '#' + entry.number
             lines.push('  ' + entry.rank + '. ' + (entry.spaceName ?? entry.spaceId ?? '空间未知') + ' · ' + label + (entry.title ? '「' + entry.title + '」' : ''))
-            lines.push('     人工优先级 ' + entry.manualPriority + ' · 可解锁 ' + entry.unlockCount + ' · ' + (entry.resume ? '续做' : '新单') + ' · 就绪 ' + (entry.readyAt ?? '未知'))
+            lines.push('     档位：' + (entry.priorityLane || priorityLaneLabel(entry.priorityClass)) + ' · 人工优先级 ' + entry.manualPriority + ' · 可解锁 ' + entry.unlockCount + ' · ' + (entry.resume ? '续做' : '新单') + ' · 就绪 ' + (entry.readyAt ?? '未知'))
             lines.push('     理由：' + entry.reason.text)
             if (entry.dispatchReason) lines.push('     不派发：' + entry.dispatchReason)
           }
@@ -2047,11 +2067,35 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       },
     },
     async execute() {
-      return partitionReadyQueue(collectReadyQueue(intakeStore.listTakeovers()), { spaceLifecycle: spaceId => {
+      return partitionReadyQueue(collectReadyQueue(intakeStore.listTakeovers(), {
+        executionOf: (repoKey, number) => executionStore.getByIssue(repoKey, number),
+      }), { spaceLifecycle: spaceId => {
         const space = store.getSpace(spaceId)
         if (space) return spaceLifecycleOf(space)
         return store.isRemovedSpace(spaceId) ? 'unbound' : null
       } })
+    },
+  }))
+  svc('tools').register(defineTool({
+    name: 'hive_adjust_queue_order',
+    description: 'Adjust one already-taken-over issue in the development ready queue: scope="manager" (current space manager main session only) sets cross-repository order, scope="owner" (that repository owner session only) sets order inside that repository. Omit order to clear that layer. Changes only queue scheduling order; never starts, resumes, unpauses, bypasses authorization/dependencies/capacity, or interrupts running work.',
+    parameters: {
+      repoKey: { type: 'string', required: true, description: '完整仓库标识，如 github.com/acme-org/repo。' },
+      number: { type: 'integer', required: true, description: '已接管的工单编号。' },
+      scope: { type: 'string', required: true, enum: ['manager', 'owner'], description: 'manager 仅当前空间主管可设跨仓顺序；owner 仅本仓负责人可设仓内顺序。' },
+      order: { type: 'integer', description: '正整数顺序值；省略则清除该层顺序调整。' },
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true, properties: { repoKey: { type: 'string', required: true } } },
+      render: (_args, value) => [{ type: 'text', text: value.repoKey + '#' + value.number + ' ' + (value.scope === 'manager' ? '跨仓顺序' : '仓内顺序') + '：' + (value.previous ?? '未设置') + ' → ' + (value.order ?? '已清除') + '（仅调整排序，不改变运行中任务或授权状态）' }],
+    },
+    async execute(args, exec) {
+      const sessionId = typeof exec?.agent?.id === 'string' ? exec.agent.id : ''
+      const result = await remoteService.adjustQueueOrder({
+        repoKey: args.repoKey, number: args.number, scope: args.scope,
+        order: args.order ?? null, sessionId,
+      })
+      return { repoKey: result.repoKey, number: result.number, scope: result.scope, order: result.order, previous: result.previous }
     },
   }))
   svc('tools').register(defineTool({
