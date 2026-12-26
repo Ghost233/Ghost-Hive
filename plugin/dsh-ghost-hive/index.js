@@ -75,6 +75,7 @@ import { executeDependencyVerification, renderDependencyVerification } from './l
 import { executeCancellationCoordination, renderCancellationCoordination } from './lib/intake/cancellation-coordination.js'
 import { createReminderService } from './lib/reminders.js'
 import { createSupervisionService, resolveSupervisionConfig } from './lib/supervision-service.js'
+import { registerExecutionWait } from './lib/supervision/handoff.js'
 import { createSupervisionSessionService } from './lib/supervision-session.js'
 import { createDiagnosisService, resolveDiagnosisConfig } from './lib/diagnosis.js'
 import { generateSpaceReport, authorizeReportCaller } from './lib/report.js'
@@ -1168,6 +1169,8 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     reminders,
     supervisionSessions,
     diagnosis,
+    offlineStore,
+    lifecycleGate: lifecycle,
     nativeServices: () => ({ agents: svc('agents'), sessionController: svc('sessionController'), workspaceRegistry: ctx.workspaceRegistry }),
     spaces: store,
     config: {
@@ -1180,6 +1183,9 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     },
     readEvents: sessionId => readSessionEvents(svc('sessionController'), sessionId, AbortSignal.timeout(20000)),
     isPaused: supervisionPaused,
+    requestHandoffRecall: async () => {
+      if (typeof capacity.capacityService?.tick === 'function') await capacity.capacityService.tick()
+    },
     logger: svc('logger'),
   })
   // T52a on-demand report: the optional model summary reuses the configured
@@ -2397,6 +2403,31 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       }
       if (result.waitingRemote || result.offlineReconcile) return value
       return withDownstreamRework(value, { intakeStore, executionStore, reviewStore, executionPrStore, integrationMergeStore: mergeStore, integrationSettleStore: settleStore, reworkStore })
+    },
+  }))
+  svc('tools').register(defineTool({
+    name: 'hive_register_wait',
+    description: '在已登记的受管执行会话中登记真实等待条件（例如外部 CI/上游产物、用户答复）。仅当前有效执行者可以登记；旧执行者、已转交或未登记会话会被拒绝。已有成功工具回执或已登记真实等待时无需重复调用。只登记等待，不改变权限、需求或验收，不伪造完成或自动暂停调度。',
+    parameters: {
+      condition: { type: 'string', required: true, description: '具体的外部等待条件：在等待什么结果或答复，以及为何不能继续。' },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          issueKey: { type: 'string', required: true },
+          sessionId: { type: 'string', required: true },
+          wait: { type: 'object', additionalProperties: true, required: true },
+          handoffRecall: { type: 'object', additionalProperties: true },
+        },
+      },
+      render: (_args, value) => [{ type: 'text', text: `已在当前受管执行会话登记真实等待（${value.issueKey}）：${value.wait?.condition ?? ''}` }],
+    },
+    async execute(args, exec) {
+      const sessionId = exec.agent?.session?.id ?? exec.agent?.id ?? null
+      if (typeof sessionId !== 'string' || sessionId === '') throw new Error('请在已登记的受管执行会话中登记真实等待。')
+      return registerExecutionWait({ executionStore, sessionId, condition: args?.condition })
     },
   }))
 

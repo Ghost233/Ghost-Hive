@@ -98,6 +98,26 @@ function planItemKeyOf(intake) {
   return intake?.repoKey && Number.isSafeInteger(intake?.number) ? intake.repoKey + '#' + intake.number : null
 }
 
+// Real intake records store the iteration plan only on the root record; child
+// records carry parentKey and a queue snapshot. Resolve the plan by the SAME
+// space, SAME root (parentKey) and SAME leaf item key. Missing plan/root/leaf
+// stays missing (unknown evidence), never inherited from another record.
+export function withOwningPlan(intakeRecord, intakeStore) {
+  if (!intakeRecord) return intakeRecord
+  const key = planItemKeyOf(intakeRecord)
+  if (typeof intakeRecord.parentKey === 'string' && intakeRecord.parentKey !== '') {
+    const records = typeof intakeStore?.listTakeovers === 'function' ? intakeStore.listTakeovers() : []
+    const root = records.find(item => item && item.spaceId === intakeRecord.spaceId && planItemKeyOf(item) === intakeRecord.parentKey && item.plan) ?? null
+    if (!root) {
+      const { plan: _unownedPlan, ...withoutPlan } = intakeRecord
+      return { ...withoutPlan, planOwnerKey: null }
+    }
+    return { ...intakeRecord, plan: root.plan, planOwnerKey: planItemKeyOf(root) }
+  }
+  if (intakeRecord.plan) return { ...intakeRecord, planOwnerKey: key }
+  return intakeRecord
+}
+
 function stablePlanText(value) {
   if (Array.isArray(value)) return '[' + value.map(stablePlanText).join(',') + ']'
   if (value && typeof value === 'object') {
@@ -110,7 +130,10 @@ function dependencyBlockersOfItem(item) {
   const blockers = []
   const covered = new Set()
   for (const detail of item?.dependencyDetails ?? []) {
-    if (!detail?.key) continue
+    if (!detail?.key) {
+      blockers.push('前置依赖明细缺少工单标识，无法核对产物')
+      continue
+    }
     covered.add(detail.key)
     if (detail.status === 'ready') continue
     const label = (detail?.repoKey ?? '归属不明') + (detail?.number ? '#' + detail.number : '')
@@ -525,6 +548,11 @@ export function classifyResume({ record, intake, evidence = {} } = {}) {
  * same stable key while every new guidance round gets a fresh one.
  */
 export function planResume({ record, intake, evidence = {} } = {}) {
+  const registeredWait = record?.registeredWait ?? record?.externalWait ?? null
+  if (registeredWait && registeredWait.active === true) {
+    const condition = registeredWait.condition ?? registeredWait.reason ?? registeredWait.blockers?.join?.('；') ?? '外部条件'
+    return { action: 'skip', state: 'waiting-external', reason: '已登记真实等待：' + String(condition).slice(0, 200) + '；等待解除前不自动续做', evidenceSummary: { registeredWait: { active: true, kind: registeredWait.kind ?? null, condition: String(condition).slice(0, 200) } } }
+  }
   const classification = classifyResume({ record, intake, evidence })
   if (classification.state !== 'resumable') {
     return { action: 'skip', ...classification }

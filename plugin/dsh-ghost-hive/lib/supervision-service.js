@@ -7,11 +7,15 @@
 // cancellable on dispose. A confirmed stall may stop automatic advance while
 // the native session and its seat remain intact.
 import path from 'node:path'
+import { execFileSync } from 'node:child_process'
 import { openSupervisorStore, superviseNativeIssue, fallbackTargets, supervisionTargetState, initialStaggerDue, nextStaggerDue, stopAutomaticAdvance, reviewIsActive, analyzeStallConfirmation, noGainRepeats, summarizeSupervisionStatus, explicitSupervisionAnomalies, FALLBACK_INTERVAL_MS } from './supervisor.js'
 import { buildManagedSupervisionTarget } from './supervision-session.js'
 import { selectFormalRoleTargets } from './supervision-targets.js'
 import { noticeMessage } from './reminders.js'
 import { readCurrentTurnUserText } from './github-issue.js'
+import { withOwningPlan, parseAcceptanceItems, planManualGate, summarizeUserTurns, boardContinueAutomaticIds } from './resume-guidance.js'
+import { spaceLifecycleOf } from './store.js'
+import { planHandoffRecall, recallResolved, shouldResolveRecallState } from './supervision/handoff.js'
 
 const DEFAULT_DEBOUNCE_MS = 400
 export const DEFAULT_SUPERVISION_CONCURRENCY = 1
@@ -20,6 +24,7 @@ export function normalizeSupervisionConcurrency(value) {
   const number = Number(value)
   return Number.isSafeInteger(number) && number >= 1 ? number : DEFAULT_SUPERVISION_CONCURRENCY
 }
+const OFFLINE_BLOCKING = new Set(['offline', 'waiting-remote', 'user-decision', 'reconciled-wait'])
 
 /**
  * Unified production supervision model configuration (T60c).
@@ -51,13 +56,16 @@ export function createSupervisionService({
   worktreeStore = null,
   reviewStore = null,
   adjudicationStore = null,
+  offlineStore = null,
   nativeServices = null,
   spaces = null,
   reminders = null,
+  lifecycleGate = null,
   config = {},
   supervisionSessions = null,
   diagnosis = null,
   readEvents = null,
+  requestHandoffRecall = null,
   now = Date.now,
   isPaused = null,
   timers = { setTimeout, clearTimeout },
@@ -89,6 +97,143 @@ export function createSupervisionService({
     try { return isPaused() === true } catch { return true }
   }
   const native = () => (typeof nativeServices === 'function' ? nativeServices() : nativeServices) ?? {}
+
+  function headCommitOf(worktreePath) {
+    if (typeof worktreePath !== 'string' || worktreePath === '') return null
+    try {
+      const head = execFileSync('git', ['-C', worktreePath, 'rev-parse', 'HEAD'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
+      return head === '' ? null : head
+    } catch { return null }
+  }
+
+  function offlineBlockedOf(record) {
+    const episode = offlineStore?.getByIssue?.(record.repoKey, record.number) ?? null
+    return episode !== null && OFFLINE_BLOCKING.has(episode.state)
+  }
+
+  async function readNativeFacts(sessionId) {
+    const controller = native().sessionController
+    if (!controller || typeof controller.state !== 'function' || typeof sessionId !== 'string' || sessionId === '') return { readable: false }
+    try {
+      const state = await controller.state({ sessionId }, AbortSignal.timeout(5000))
+      return {
+        readable: true,
+        running: state?.running === true,
+        pendingInput: Array.isArray(state?.pendingInput) ? state.pendingInput.map(item => String(item)) : [],
+        queueLength: Array.isArray(state?.queue) ? state.queue.length : 0,
+      }
+    } catch { return { readable: false } }
+  }
+
+  // Deterministic omission-handoff reconciliation (#198). It only records a
+  // durable recall marker (or resolves an existing one); the capacity service
+  // owns seat acquisition and the actual delivery to the current executor.
+  async function reconcileHandoffRecall(task, nowMs) {
+    const record = task.record
+    const intake = task.intake
+    if (!record || !intake || !executionStore || typeof executionStore.update !== 'function' || typeof executionStore.getById !== 'function') return null
+    // Automatic recall is itself an automatic action: respect the persisted Hive
+    // disable/stop gate and the target space's lifecycle before any side effect.
+    const blocked = () => {
+      if (disposed || overallPaused() || store.get(record.issueKey)?.enabled === false || lifecycleGate && typeof lifecycleGate.canAct === 'function' && lifecycleGate.canAct() !== true) {
+        return { issueKey: record.issueKey, action: 'skip', state: 'hive-disabled', category: 'real-wait', suppressed: false, reason: 'Hive 生命周期闸门未开放（已停用或暂停），不登记或触发找回' }
+      }
+      const targetSpace = typeof spaces?.getSpace === 'function' ? spaces.getSpace(intake.spaceId ?? record.spaceId) : null
+      if (typeof spaces?.getSpace === 'function' && (!targetSpace || spaceLifecycleOf(targetSpace) !== 'active')) {
+        const lifecycleState = targetSpace ? spaceLifecycleOf(targetSpace) : 'removed'
+        return { issueKey: record.issueKey, action: 'skip', state: 'space-' + lifecycleState, category: 'real-wait', suppressed: false, reason: '目标空间' + lifecycleState + '，不自动找回执行者' }
+      }
+      return null
+    }
+    const initialHold = blocked()
+    if (initialHold) return initialHold
+    const markerBefore = record.handoffRecall ?? null
+    if (markerBefore === null) {
+      if (intake.bodyTruncated === true) return null
+      const items = parseAcceptanceItems(intake.bodyExcerpt ?? '')
+      if (items.length === 0 || items.every(item => item.done)) return null
+    }
+    const latest = executionStore.getById(record.id) ?? record
+    const markerNow = latest.handoffRecall ?? null
+    if (latest.sessionId !== record.sessionId) return { issueKey: latest.issueKey, action: 'skip', state: 'stale', category: 'unknown', suppressed: true, reason: '执行会话在扫描期间已变化' }
+    // Recompute the manual stop/read-only questioning gate from the live native
+    // events as well as the persisted snapshot. A gate that has not been written
+    // yet still suppresses the recall; here it is deliberately NOT persisted so
+    // supervision scanning remains side-effect free for user-held work.
+    const liveEvents = Array.isArray(task.events) ? task.events : []
+    const persistedGate = latest.manualGate ?? null
+    const freshGate = planManualGate({ gate: persistedGate, turns: summarizeUserTurns(liveEvents, (latest.deliveries ?? []).map(delivery => delivery.id), { includeOpen: true, extraAutomaticIds: boardContinueAutomaticIds(latest) }) })
+    const liveManualGate = freshGate.gate ?? persistedGate
+    if (liveManualGate && liveManualGate.active === true) {
+      const label = liveManualGate.reason === 'questioning' ? '用户连续只读提问' : '人工停止/暂停'
+      return { issueKey: latest.issueKey, action: 'skip', state: 'stopped', category: 'real-wait', suppressed: false, reason: label + '门保持有效，不自动找回执行者', manualGate: liveManualGate }
+    }
+    const nativeFacts = await readNativeFacts(latest.sessionId)
+    const changed = blocked()
+    if (changed) return changed
+    if (executionStore.getById(record.id)?.sessionId !== latest.sessionId) return null
+    const evidence = {
+      body: intake.bodyTruncated === true ? undefined : (intake.bodyExcerpt ?? ''),
+      issueState: intake.issueState ?? null,
+      events: liveEvents,
+      eventsReadable: task.eventsReadable === true,
+      headCommit: headCommitOf(latest.worktreePath),
+      manualGate: liveManualGate ?? null,
+      nativeUnreadable: !nativeFacts.readable,
+      nativeRunning: nativeFacts.running === true,
+      queueLength: nativeFacts.queueLength ?? 0,
+      pendingInput: nativeFacts.pendingInput ?? [],
+      offlineBlocked: offlineBlockedOf(latest),
+    }
+    const decision = planHandoffRecall({ record: latest, intake: withOwningPlan(intake, intakeStore), review: reviewStore?.getLatestByIssue?.(latest.repoKey, latest.number) ?? task.review ?? null, evidence, now: nowMs })
+    const issueKey = latest.issueKey
+    if (decision.action === 'request-requeue') {
+      const proposal = decision.proposal
+      let applied = false
+      try {
+        executionStore.update(latest.id, next => {
+          if (next.sessionId !== latest.sessionId) return
+          if (next.seats?.at(-1)?.status !== 'released') return
+          if ((next.deliveries?.at(-1)?.id ?? null) !== (latest.deliveries?.at(-1)?.id ?? null)) return
+          if (JSON.stringify(next.handoffRecall ?? null) !== JSON.stringify(markerBefore)) return
+          next.handoffRecall = proposal
+          applied = true
+        })
+      } catch (error) {
+        logger?.warn?.('dsh-ghost-hive handoff recall request: ' + (error?.stack ?? error))
+        return { issueKey, action: 'error', state: 'store-error', category: decision.category, suppressed: false, reason: String(error?.message ?? error).slice(0, 300) }
+      }
+      if (!applied) return { issueKey, action: 'skip', state: 'stale', category: decision.category, suppressed: true, reason: '执行现场在扫描期间发生变化，未登记找回请求' }
+      let callback = 'no-callback'
+      if (typeof requestHandoffRecall === 'function') {
+        callback = 'queued'
+        try { await requestHandoffRecall({ issueKey, spaceId: intake.spaceId ?? latest.spaceId, marker: proposal, record: executionStore.getById(latest.id) ?? latest, intake }) }
+        catch (error) { callback = 'callback-failed'; logger?.warn?.('dsh-ghost-hive handoff recall callback: ' + (error?.stack ?? error)) }
+      }
+      return { issueKey, action: 'requested', state: decision.state, category: decision.category, deliveryId: proposal.deliveryId, targetSessionId: proposal.targetSessionId, callback, suppressed: false }
+    }
+    if (decision.action === 'resume') {
+      let callback = 'no-callback'
+      if (typeof requestHandoffRecall === 'function') {
+        callback = 'queued'
+        try { await requestHandoffRecall({ issueKey, spaceId: intake.spaceId ?? latest.spaceId, marker: decision.marker, record: latest, intake }) }
+        catch (error) { callback = 'callback-failed'; logger?.warn?.('dsh-ghost-hive handoff recall callback: ' + (error?.stack ?? error)) }
+      }
+      return { issueKey, action: 'queued', state: decision.state, category: decision.category, deliveryId: decision.deliveryId, targetSessionId: decision.targetSessionId, callback, suppressed: false }
+    }
+    if (markerNow && (markerNow.status === 'requested' || markerNow.status === 'delivered') && shouldResolveRecallState(decision.state)) {
+      let applied = false
+      try {
+        executionStore.update(latest.id, next => {
+          if (JSON.stringify(next.handoffRecall ?? null) !== JSON.stringify(markerNow)) return
+          next.handoffRecall = recallResolved({ marker: next.handoffRecall, reason: decision.state + ': ' + decision.reason, at: new Date(nowMs).toISOString() })
+          applied = true
+        })
+      } catch (error) { logger?.warn?.('dsh-ghost-hive handoff recall resolve: ' + (error?.stack ?? error)) }
+      if (applied) return { issueKey, action: 'resolved', state: decision.state, category: decision.category, deliveryId: markerNow.deliveryId ?? null, reason: decision.reason, suppressed: false }
+    }
+    return { issueKey, action: decision.suppressed === true ? 'suppressed' : 'skip', state: decision.state, category: decision.category, deliveryId: decision.deliveryId ?? markerNow?.deliveryId ?? null, suppressed: decision.suppressed === true, reason: decision.reason }
+  }
 
   async function resolveAgent(sessionId) {
     const services = native()
@@ -211,7 +356,7 @@ export function createSupervisionService({
     })
     return selected.targets.map(target => ({
       role: target.role, targetError: target.targetError, targetInput: target.targetError ? { error: target.targetError, target: null } : { error: null, target: target.target },
-      record: target.record, intake: target.intake, worktree: null, review: null, disposition: target.disposition, space: target.space, events: [],
+      record: target.record, intake: target.intake, worktree: null, review: null, disposition: target.disposition, space: target.space,
     }))
   }
   const listTasks = (options = {}) => [...listExecutorTasks(), ...listRoleTasks(options)]
@@ -286,9 +431,11 @@ export function createSupervisionService({
     for (let index = 0; index < managed.length; index += 1) {
       const task = managed[index]
       const { record, intake } = task
-      let events = []
-      if (typeof readEvents === 'function' && typeof record.sessionId === 'string' && record.sessionId !== '') {
-        try { events = await readEvents(record.sessionId) } catch { events = [] }
+      const { events: injectedEvents, eventsReadable: injectedReadable } = task
+      let events = Array.isArray(injectedEvents) ? injectedEvents : []
+      let eventsReadable = Array.isArray(injectedEvents) ? injectedReadable !== false : false
+      if (!Array.isArray(injectedEvents) && typeof readEvents === 'function' && typeof record.sessionId === 'string' && record.sessionId !== '') {
+        try { events = await readEvents(record.sessionId); eventsReadable = Array.isArray(events); if (!eventsReadable) events = [] } catch { events = []; eventsReadable = false }
       }
       const review = task.review !== undefined ? task.review : (reviewStore?.getLatestByIssue?.(record.repoKey, record.number) ?? null)
       const worktree = task.worktree !== undefined ? task.worktree : (worktreeStore?.getByIssue?.(record.repoKey, record.number) ?? null)
@@ -310,7 +457,15 @@ export function createSupervisionService({
         entry = store.setTargetSessionId(record.issueKey, record.sessionId)
         entries.set(record.issueKey, entry)
       }
-      tasks.push({ ...task, role: task.role ?? 'executor', record, intake, worktree, entry, events, review, space, disposition })
+      tasks.push({ ...task, role: task.role ?? 'executor', record, intake, worktree, entry, events, eventsReadable, review, space, disposition })
+    }
+    const recalls = []
+    for (const task of tasks) {
+      if (task.role !== 'executor' || task.entry?.enabled === false || overallPaused()) continue
+      try {
+        const recall = await reconcileHandoffRecall(task, nowMs)
+        if (recall !== null) recalls.push(recall)
+      } catch (error) { logger?.warn?.('dsh-ghost-hive handoff reconcile: ' + (error?.stack ?? error)) }
     }
     // Global patrol switch off: never run local periodic patrol, never schedule
     // Sol as a periodic replacement; hand only deterministic clear anomalies
@@ -362,7 +517,7 @@ export function createSupervisionService({
         }
       }
       await Promise.all(Array.from({ length: Math.min(settings.concurrency, handoffTasks.length) }, () => worker()))
-      lastSummary = { origin, at: new Date(nowMs).toISOString(), managed: managed.length, due: handoffTasks.length, checked: tasks.map(task => itemByKey.get(task.record.issueKey)), skipped: 'global-switch-off' }
+      lastSummary = { origin, at: new Date(nowMs).toISOString(), recalls, managed: managed.length, due: handoffTasks.length, checked: tasks.map(task => itemByKey.get(task.record.issueKey)), skipped: 'global-switch-off' }
       return lastSummary
     }
     const periodic = origin !== 'manual'
@@ -487,7 +642,7 @@ export function createSupervisionService({
     const workers = Math.min(Math.max(1, settings.concurrency), selected.targets.length)
     await Promise.all(Array.from({ length: workers }, () => worker()))
     checked.sort((left, right) => selected.targets.findIndex(target => target.issueKey === left.issueKey) - selected.targets.findIndex(target => target.issueKey === right.issueKey))
-    lastSummary = { origin, at: new Date(nowMs).toISOString(), managed: managed.length, due: selected.due, checked, skipped: selected.skipped }
+    lastSummary = { origin, at: new Date(nowMs).toISOString(), managed: managed.length, due: selected.due, checked, skipped: selected.skipped, recalls }
     if (checked.length > 0 && reminders !== null && typeof reminders.scan === 'function') {
       try { await reminders.scan() } catch (error) { logger?.warn?.('dsh-ghost-hive supervision reminder: ' + (error?.stack ?? error)) }
     }

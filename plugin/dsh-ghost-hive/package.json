@@ -34,6 +34,7 @@
     "lib/artifact/*.js",
     "lib/intake/*.js",
     "lib/skills/*.js",
+    "lib/supervision/*.js",
     "cordis.patch.yml",
     "locale/*.json",
     "docs",

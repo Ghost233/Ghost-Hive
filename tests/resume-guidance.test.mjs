@@ -205,6 +205,27 @@ test('planResume returns a fresh stable delivery key and a three-section prompt'
   assert.equal(advanced.deliveryId, 'hive-resume-7-2')
 })
 
+test('planResume never wakes an executor with an active registered external wait, then resumes after it is released', (t) => {
+  const store = openExecutionStore(path.join(tempDir(t), 'executions.json'))
+  const intake = makeIntake()
+  const record = makeRecord(store, intake)
+  const evidence = { headCommit: HEAD, commitProgress: 'advanced' }
+  const waiting = store.update(record.id, next => {
+    next.registeredWait = { active: true, kind: 'external', condition: '等待外部 CI 结果', sessionId: 'sess-1', issueKey: REPO + '#7', registeredAt: '2026-12-21T01:30:00.000Z', resolvedAt: null }
+  })
+  const blocked = planResume({ record: waiting, intake, evidence })
+  assert.equal(blocked.action, 'skip')
+  assert.equal(blocked.state, 'waiting-external')
+  assert.match(blocked.reason, /等待外部 CI 结果/)
+  assert.equal(blocked.deliveryId, undefined)
+  assert.equal(blocked.instruction, undefined)
+  const released = store.update(record.id, next => { next.registeredWait = { ...next.registeredWait, active: false, resolvedAt: '2026-12-21T01:40:00.000Z' } })
+  const resumed = planResume({ record: released, intake, evidence })
+  assert.equal(resumed.action, 'resume')
+  assert.equal(resumed.state, 'resumable')
+  assert.equal(resumed.deliveryId, 'hive-resume-7-1')
+})
+
 test('buildResumePrompt never claims a test failure without explicit failed-test evidence', (t) => {
   const store = openExecutionStore(path.join(tempDir(t), 'executions.json'))
   const intake = makeIntake({ bodyExcerpt: '## 验收标准\n- [ ] 只有一项', bodyTruncated: false })

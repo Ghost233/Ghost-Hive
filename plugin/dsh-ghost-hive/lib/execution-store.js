@@ -114,6 +114,21 @@ function validateDocument(document) {
         || !isNonEmptyString(resume.deliveryId) || !isNonEmptyString(resume.at)
         || !Number.isSafeInteger(resume.checkedCount) || resume.checkedCount < 0) invalid('invalid resume guidance record')
     }
+    if (record.handoffRecall !== undefined && record.handoffRecall !== null) {
+      const recall = record.handoffRecall
+      if (typeof recall !== 'object' || Array.isArray(recall)
+        || !['requested', 'delivered', 'blocked', 'resolved'].includes(recall.status)
+        || !isNonEmptyString(recall.fingerprint) || !isNonEmptyString(recall.deliveryId)
+        || !isNonEmptyString(recall.targetSessionId) || !Number.isSafeInteger(recall.attempts) || recall.attempts < 0
+        || !isNonEmptyString(recall.requestedAt)) invalid('invalid handoff recall record')
+      if (recall.attempts !== 0 && recall.attempts < 1) invalid('invalid handoff recall record')
+    }
+    if (record.registeredWait !== undefined && record.registeredWait !== null) {
+      const wait = record.registeredWait
+      if (typeof wait !== 'object' || Array.isArray(wait) || typeof wait.active !== 'boolean'
+        || !isNonEmptyString(wait.kind) || !isNonEmptyString(wait.condition)
+        || !isNonEmptyString(wait.sessionId) || !isNonEmptyString(wait.registeredAt)) invalid('invalid registered wait record')
+    }
     const deliveryIds = new Set()
     for (const delivery of record.deliveries) {
       if (!delivery || !isNonEmptyString(delivery.id) || deliveryIds.has(delivery.id)) invalid('missing or duplicate delivery id')

@@ -14,11 +14,12 @@ import { evaluateOwnerArrangement, arrangementHoldOfEntry } from './owner/arrang
 import { openCapacitySettings } from './capacity-settings.js'
 import { heldFromExecutions, DEFAULT_CAPACITY } from './capacity.js'
 import { spaceLifecycleOf } from './lifecycle.js'
-import { planResume, resumeDispatchMetadata, planManualGate, summarizeUserTurns, boardContinueAutomaticIds, dependencyPlanStateOf, dependencyWaitStampOf, sameDependencyWaitPlan } from './resume-guidance.js'
+import { withOwningPlan, planResume, resumeDispatchMetadata, planManualGate, summarizeUserTurns, boardContinueAutomaticIds, dependencyPlanStateOf, dependencyWaitStampOf, sameDependencyWaitPlan } from './resume-guidance.js'
 import { readGitHubIssue, readGitHubSubIssuesPage } from './github-issue.js'
 import { hasUsableCompletedDelivery, recheckCompletedDependents, resumePendingExpansion } from './intake.js'
 import { createReviewAutoFix } from './review/auto-fix.js'
 import { createReviewAutoRereview } from './review/auto-rereview.js'
+import { planHandoffRecall, recallDelivered, recallBlocked, recallResolved, shouldResolveRecallState, HANDOFF_RECALL_KIND } from './supervision/handoff.js'
 import { beginOfflineWork, reconcileReconnect, reconcileOutcome, readWorktreeFacts, receiptsFromExecution, isGithubUnavailable } from './offline.js'
 import { allSpaceRepos, repositoryKey } from './multi-repo.js'
 import { confirmationHoldOfRecord } from './coordinate.js'
@@ -258,32 +259,13 @@ export function createCapacityService(ctx, deps, config = {}) {
     } catch { return null }
   }
   const resumeScreenEvidenceOf = typeof config.capacityResumeScreenEvidence === 'function' ? config.capacityResumeScreenEvidence : () => null
+  const reviewOfIssue = (repoKey, number) => reviewStore?.getLatestByIssue?.(repoKey, number) ?? null
   const sameWaitContext = (wait, record) => wait.sessionId === record.sessionId
     && wait.worktreePath === record.worktreePath
     && wait.branch === record.branch
-  const intakeKeyOf = record => record?.repoKey && Number.isSafeInteger(record?.number) ? record.repoKey + '#' + record.number : null
   const latestDeliveredRound = record => [...(record?.deliveries ?? [])].reverse()
     .find(delivery => delivery?.status === 'observed' || delivery?.status === 'accepted') ?? null
 
-  // Real intake records store the iteration plan only on the root record; child
-  // records carry parentKey and a queue snapshot. Resolve the plan by the SAME
-  // space, SAME root (parentKey) and SAME leaf item key. Missing plan/root/leaf
-  // stays missing (unknown evidence), never inherited from another record.
-  function withOwningPlan(intakeRecord) {
-    if (!intakeRecord) return intakeRecord
-    const key = intakeKeyOf(intakeRecord)
-    if (typeof intakeRecord.parentKey === 'string' && intakeRecord.parentKey !== '') {
-      const records = typeof intakeStore.listTakeovers === 'function' ? intakeStore.listTakeovers() : []
-      const root = records.find(item => item && item.spaceId === intakeRecord.spaceId && intakeKeyOf(item) === intakeRecord.parentKey && item.plan) ?? null
-      if (!root) {
-        const { plan: _unownedPlan, ...withoutPlan } = intakeRecord
-        return { ...withoutPlan, planOwnerKey: null }
-      }
-      return { ...intakeRecord, plan: root.plan, planOwnerKey: intakeKeyOf(root) }
-    }
-    if (intakeRecord.plan) return { ...intakeRecord, planOwnerKey: key }
-    return intakeRecord
-  }
 
   function trackDependencyWait(record, intakeRecord, { readOnly = false } = {}) {
     if (!record?.id || typeof executionStore.update !== 'function') return record
@@ -292,7 +274,7 @@ export function createCapacityService(ctx, deps, config = {}) {
     const commit = mutate => readOnly
       ? (() => { const draft = structuredClone(record); mutate(draft); return draft })()
       : executionStore.update(record.id, mutate)
-    const effective = withOwningPlan(intakeRecord)
+    const effective = withOwningPlan(intakeRecord, intakeStore)
     const gateActive = record.manualGate?.active === true
     const revoked = effective?.scope?.state === 'cancelled' || effective?.issueState === 'CLOSED'
       || effective?.hold?.active === true || Boolean(effective?.queue?.hold)
@@ -336,14 +318,18 @@ export function createCapacityService(ctx, deps, config = {}) {
   }
 
   function screenResume(entry, intakeRecord, executionRecord, { readOnly = false } = {}) {
-    const effectiveIntake = withOwningPlan(intakeRecord)
+    const effectiveIntake = withOwningPlan(intakeRecord, intakeStore)
     const evidence = resumeScreenEvidenceOf(entry, intakeRecord, executionRecord) ?? { headCommit: headCommitOf(executionRecord.worktreePath) }
     const record = trackDependencyWait(executionRecord, effectiveIntake, { readOnly: readOnly === true })
-    return planResume({
-      record,
-      intake: effectiveIntake,
-      evidence,
-    })
+    const base = planResume({ record, intake: effectiveIntake, evidence })
+    if (base.action === 'resume') return base
+    if (base.state !== 'no-evidence') return base
+    // A handoff-omission recall is only dispatched when the supervision loop has
+    // already recorded a durable request marker for this exact fingerprint. The
+    // screener alone never invents a new recall (keeps supervision-off behavior).
+    const recall = planHandoffRecall({ record, intake: effectiveIntake, review: reviewOfIssue(intakeRecord.repoKey, intakeRecord.number), evidence })
+    if (recall.action === 'resume') return recall
+    return { ...recall, action: 'skip' }
   }
 
   // Default fresh-evidence reader for the resume final verify. It only returns
@@ -358,6 +344,15 @@ export function createCapacityService(ctx, deps, config = {}) {
     }
     const state = await n.sessionController.state({ sessionId: record.sessionId }, AbortSignal.timeout(5000))
     if (Array.isArray(state?.pendingInput) && state.pendingInput.length > 0) evidence.pendingInput = state.pendingInput
+    evidence.nativeRunning = state?.running === true
+    evidence.queueLength = Array.isArray(state?.queue) ? state.queue.length : 0
+    try {
+      evidence.events = await readSessionEvents(n.sessionController, record.sessionId, AbortSignal.timeout(5000))
+      evidence.eventsReadable = true
+    } catch {
+      evidence.events = []
+      evidence.eventsReadable = false
+    }
     const repo = space?.repo ?? space?.homeRepo ?? null
     const issue = await readIssue({
       repoPath: repo?.workspacePath ?? record.worktreePath,
@@ -376,6 +371,18 @@ export function createCapacityService(ctx, deps, config = {}) {
     const error = new Error('resume-screen-changed:' + state + (reason ? '：' + reason : ''))
     error.code = 'RESUME_SKIP'
     return error
+  }
+
+  function resolveRecallMarker(recordId, reason) {
+    try {
+      const latest = executionStore.getById?.(recordId)
+      if (!latest?.handoffRecall || !['requested', 'delivered'].includes(latest.handoffRecall.status)) return
+      executionStore.update(recordId, next => {
+        if (next.handoffRecall && ['requested', 'delivered'].includes(next.handoffRecall.status)) {
+          next.handoffRecall = recallResolved({ marker: next.handoffRecall, reason, at: new Date().toISOString() })
+        }
+      })
+    } catch { /* marker resolution is best effort; the supervision loop also resolves it */ }
   }
 
   // T54a: reconnect facts shared by the auto-resume gate and the manual entry.
@@ -500,12 +507,16 @@ export function createCapacityService(ctx, deps, config = {}) {
     const skipBefore = !resume && typeof intakeStore?.getActiveConfirmationSkip === 'function'
       ? intakeStore.getActiveConfirmationSkip({ spaceId: intake.spaceId, issueKey: `${intake.repoKey}#${intake.number}` })
       : null
+    const recall = resume?.kind === HANDOFF_RECALL_KIND || entry?.resumePlan?.kind === HANDOFF_RECALL_KIND
     if (resume) {
       const record = executionStore.getByIssue(intake.repoKey, intake.number)
       if (!record) throw skipResume('missing', '执行登记不存在')
       if (authorizationStopBlocks(record)) throw skipResume('authorization-stopped', '授权收紧已停止该在途动作，不自动续做')
       if (record.seats.at(-1)?.status !== 'released') throw skipResume('seat-reacquired', '席位已被重新占用，跳过本轮续做')
-      if (intake?.queue?.hold) throw skipResume('revoked-or-held', '工单已暂缓或范围已撤销：' + String(intake.queue.hold))
+      if (intake?.queue?.hold) {
+        if (recall) resolveRecallMarker(record.id, 'revoked-or-held')
+        throw skipResume('revoked-or-held', '工单已暂缓或范围已撤销：' + String(intake.queue.hold))
+      }
       await assertOriginalSessionRecoverable(record)
       // T22 最终复核：投递前用最新原生日志重算人工门。门闩（人工停止/连续
       // 只读提问）在准备期间落下时取消本轮续做；读取受阻同样等待，绝不凭
@@ -514,7 +525,10 @@ export function createCapacityService(ctx, deps, config = {}) {
       if (freshEvents === null) throw skipResume('evidence-unreadable', '投递前原生日志不可读，人工门无法复核，等待')
       const freshGate = planManualGate({ gate: record.manualGate ?? null, turns: summarizeUserTurns(freshEvents, record.deliveries.map(delivery => delivery.id), { extraAutomaticIds: boardContinueAutomaticIds(record) }) })
       if (freshGate.changed && freshGate.gate) executionStore.update(record.id, next => { next.manualGate = freshGate.gate })
-      if ((freshGate.gate ?? record.manualGate)?.active === true) throw skipResume('manual-held', '人工停止/只读提问门闩保持中，取消本轮续做')
+      if ((freshGate.gate ?? record.manualGate)?.active === true) {
+        if (recall) resolveRecallMarker(record.id, 'manual-held')
+        throw skipResume('manual-held', '人工停止/只读提问门闩保持中，取消本轮续做')
+      }
 
       // Offline gate: after an offline episode, a live evidence read alone is
       // not enough to trust GitHub again. Reconcile the saved requirement,
@@ -524,6 +538,7 @@ export function createCapacityService(ctx, deps, config = {}) {
       if (episode && episode.state !== 'reconciled-ready') {
         const outcome = (await reconnectEpisode(episode)).outcome
         if (outcome.blocked) {
+          if (recall) resolveRecallMarker(record.id, outcome.state === 'offline' ? 'offline-wait' : 'reconnect-pending')
           throw skipResume(outcome.state === 'offline' ? 'offline' : 'reconnect-pending', outcome.note)
         }
       }
@@ -540,6 +555,7 @@ export function createCapacityService(ctx, deps, config = {}) {
         && item.repoKey === intake.repoKey && item.number === intake.number)
       if (!currentIntake || currentIntake.issueState === 'CLOSED'
         || currentIntake.scope?.state === 'cancelled' || currentIntake.hold?.active === true || currentIntake.queue?.hold) {
+        if (recall) resolveRecallMarker(record.id, 'revoked-or-held')
         throw skipResume('revoked-or-held', '复核期间工单已撤销、关闭、暂缓或失去开工授权')
       }
       // Never downgrade a stale batch proof to an ordinary intent on refresh.
@@ -550,16 +566,44 @@ export function createCapacityService(ctx, deps, config = {}) {
         throw skipResume('revoked-or-held', '复核期间工单已撤销、关闭、暂缓或失去开工授权')
       }
       intake = currentIntake
-      const resumeIntake = withOwningPlan(currentIntake)
-      decision = planResume({ record, intake: resumeIntake, evidence })
-      if (decision.action !== 'resume') throw skipResume(decision.state, decision.reason)
-      deliveryId = decision.deliveryId
-      instruction = decision.instruction
+      const resumeIntake = withOwningPlan(currentIntake, intakeStore)
+      const baseDecision = planResume({ record, intake: resumeIntake, evidence })
+      if (recall) {
+        if (baseDecision.action === 'resume') {
+          resolveRecallMarker(record.id, 'progress-detected')
+          throw skipResume('progress-detected', '复核发现新的可信进展，改由常规续做队列处理')
+        }
+        if (['completed', 'waiting-dependency', 'stopped'].includes(baseDecision.state)) {
+          resolveRecallMarker(record.id, baseDecision.state)
+          throw skipResume(baseDecision.state, baseDecision.reason)
+        }
+        const marker = record.handoffRecall ?? null
+        const recallDecision = planHandoffRecall({ record, intake: resumeIntake, review: reviewOfIssue(intake.repoKey, intake.number), evidence })
+        if (recallDecision.action !== 'resume') {
+          if (marker && ['requested', 'delivered'].includes(marker.status) && shouldResolveRecallState(recallDecision.state)) {
+            resolveRecallMarker(record.id, recallDecision.state)
+          }
+          throw skipResume(recallDecision.state, recallDecision.reason)
+        }
+        decision = recallDecision
+        deliveryId = decision.deliveryId
+        instruction = decision.instruction
+      } else {
+        decision = baseDecision
+        if (decision.action !== 'resume') throw skipResume(decision.state, decision.reason)
+        deliveryId = decision.deliveryId
+        instruction = decision.instruction
+      }
       // 最终异步读取后再检查已保存授权与停止：登记或范围在复核期间被更改
       // （席位被占、会话变更、暂缓/撤销）时绝不投递指令。
       const recheck = executionStore.getByIssue(intake.repoKey, intake.number)
       if (!recheck || recheck.seats.at(-1)?.status !== 'released' || recheck.sessionId !== record.sessionId) {
         throw skipResume('round-invalidated', '复核期间执行登记被更改，取消本轮续做')
+      }
+      if (recall && (!recheck.handoffRecall || recheck.handoffRecall.status !== 'requested'
+        || recheck.handoffRecall.deliveryId !== deliveryId || recheck.handoffRecall.targetSessionId !== record.sessionId
+        || recheck.handoffRecall.fingerprint !== decision.fingerprint)) {
+        throw skipResume('round-invalidated', '找回请求在复核期间被更改或已解析，取消本轮找回')
       }
    }
     // T22 投递前最后一道竞争闸（在 #25 每工单锁内、原生 prompt 写入前执行）：
@@ -637,7 +681,21 @@ export function createCapacityService(ctx, deps, config = {}) {
     if (resume && decision) {
       const current = executionStore.getByIssue(intake.repoKey, intake.number)
       const delivery = current?.deliveries.find(item => item.id === deliveryId)
-      if (current && delivery && (delivery.status === 'accepted' || delivery.status === 'observed')) {
+      if (current && delivery && recall) {
+        if (delivery.status === 'accepted' || delivery.status === 'observed') {
+          executionStore.update(current.id, next => {
+            if (next.handoffRecall && next.handoffRecall.status === 'requested' && next.handoffRecall.deliveryId === deliveryId) {
+              next.handoffRecall = recallDelivered({ marker: next.handoffRecall, decision, at: new Date().toISOString() })
+            }
+          })
+        } else if (delivery.status === 'rejected' || delivery.status === 'unknown') {
+          executionStore.update(current.id, next => {
+            if (next.handoffRecall && next.handoffRecall.status === 'requested' && next.handoffRecall.deliveryId === deliveryId) {
+              next.handoffRecall = recallBlocked({ marker: next.handoffRecall, reason: delivery.status })
+            }
+          })
+        }
+      } else if (current && delivery && (delivery.status === 'accepted' || delivery.status === 'observed')) {
         executionStore.update(current.id, next => {
           next.resume = resumeDispatchMetadata({
             classification: decision,
@@ -651,6 +709,13 @@ export function createCapacityService(ctx, deps, config = {}) {
             next.safeWait.active = false
             next.safeWait.consumedAt = new Date().toISOString()
             next.safeWait.consumedDeliveryId = deliveryId
+          }
+          if (next.handoffRecall && ['requested', 'delivered'].includes(next.handoffRecall.status)) {
+            const resolved = recallResolved({ marker: next.handoffRecall, reason: 'progress-resumed', at: new Date().toISOString() })
+            // The regular resume was justified by NEW progress; pin that fingerprint on the
+            // resolved marker so the following no-progress round is suppressed once, not recalled again.
+            if (typeof decision?.fingerprint === 'string') resolved.fingerprint = decision.fingerprint
+            next.handoffRecall = resolved
           }
         })
       }
