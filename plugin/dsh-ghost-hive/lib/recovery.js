@@ -121,7 +121,7 @@ function registrationOf(record, worktreeStore) {
 // be THE registered worktree — same Git common directory, same branch, execution
 // base still an ancestor of HEAD, uncommitted work readable (and left untouched).
 // A different healthy repository at the same path is a contradiction, not a pass.
-function preservationFacts(record, worktreeStore) {
+export function preservationFacts(record, worktreeStore) {
   const registered = registrationOf(record, worktreeStore)
   const facts = { registered: registered ? { id: registered.id, path: registered.path, repoIdentity: registered.repoIdentity, branch: registered.branch, baseCommit: registered.baseCommit } : null, git: null, reasons: [] }
   if (!registered) {

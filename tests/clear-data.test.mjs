@@ -13,6 +13,9 @@ import { openLifecycleGate } from '../plugin/dsh-ghost-hive/lib/lifecycle-gate.j
 import { createReminderService } from '../plugin/dsh-ghost-hive/lib/reminders.js'
 import { createConsultService } from '../plugin/dsh-ghost-hive/lib/consult.js'
 import { openReviewPool } from '../plugin/dsh-ghost-hive/lib/scheduler.js'
+import { createExchangeService } from '../plugin/dsh-ghost-hive/lib/exchange.js'
+import { openManagerHandoverStore } from '../plugin/dsh-ghost-hive/lib/manager/handover-store.js'
+import { openOwnerHandoverStore } from '../plugin/dsh-ghost-hive/lib/owner/handover-store.js'
 
 function setup() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-hive-clear-'))
@@ -203,7 +206,13 @@ test('confirmed clear resets every connected Hive store in memory and on disk wi
   const worktreeStore = openWorktreeStore(path.join(stateDir, 'worktrees.json'))
   const reminders = createReminderService({ ctx: { get: () => null }, stateDir, intakeStore, executionStore })
   const consult = createConsultService({ ctx: { on: () => {}, logger: { warn() {} } }, store: env.store, stateDir })
+  const exchange = createExchangeService({ ctx: { on: () => {}, logger: { warn() {} } }, store: env.store, stateDir, executionStore })
   const lifecycle = openLifecycleGate(path.join(stateDir, 'lifecycle.json'))
+  const managerHandoverStore = openManagerHandoverStore(path.join(stateDir, 'manager-handover.json'))
+  managerHandoverStore.ensureBaseline({ spaceId: env.space.id, sessionId: 'sess-old', model: null, permissionPreset: 'read-write', supplement: '旧主管提示' })
+  managerHandoverStore.arriveResult({ spaceId: env.space.id, resultId: 'old-pending', summary: '清理前未反馈结果' })
+  const ownerHandoverStore = openOwnerHandoverStore(path.join(stateDir, 'owner-handover.json'))
+  ownerHandoverStore.ensureBaseline({ spaceId: env.space.id, workspaceId: 'ws-clear', sessionId: 'owner-old', permissionPreset: 'read-only', supplement: '旧负责人提示' })
   const beforeClear = lifecycle.beginDisable({ reason: 'fixture-disable', inFlight: [{ issueKey: 'acme/service#1' }], settings: { spaceIds: ['old-space'] } })
   lifecycle.recordReconciliation({ report: { entries: [{ issueKey: 'acme/service#1' }] } })
   lifecycle.recordBlocked('dispatch')
@@ -213,7 +222,7 @@ test('confirmed clear resets every connected Hive store in memory and on disk wi
   fs.writeFileSync(path.join(externalWorktree, 'code.txt'), 'keep worktree')
 
   const handler = createClearDataHandler({
-    store: env.store, intakeStore, executionStore, worktreeStore, reminders, consult, lifecycle, stateDir,
+    store: env.store, intakeStore, executionStore, worktreeStore, reminders, consult, exchange, lifecycle, managerHandoverStore, ownerHandoverStore, stateDir,
     userQuestions: env.userQuestions,
   })
   env.answer.value = CONFIRM_CLEAR_LABEL
@@ -224,6 +233,14 @@ test('confirmed clear resets every connected Hive store in memory and on disk wi
   assert.deepEqual(worktreeStore.list(), [])
   assert.equal(reminders.ledger().size, 0)
   assert.equal(lifecycle.snapshot().history.length, 0)
+  assert.deepEqual(managerHandoverStore.snapshot().spaces, {})
+  assert.deepEqual(managerHandoverStore.listResults(env.space.id), [])
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(stateDir, 'manager-handover.json'), 'utf8')).spaces, {})
+  assert.deepEqual(openManagerHandoverStore(path.join(stateDir, 'manager-handover.json')).snapshot().spaces, {})
+  assert.deepEqual(ownerHandoverStore.snapshot().spaces, {})
+  assert.equal(ownerHandoverStore.getRepository({ spaceId: env.space.id, workspaceId: 'ws-clear' }), null)
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(stateDir, 'owner-handover.json'), 'utf8')).spaces, {})
+  assert.deepEqual(openOwnerHandoverStore(path.join(stateDir, 'owner-handover.json')).snapshot().spaces, {})
   // Closed gate is NOT auto-resumed by clear.
   assert.equal(lifecycle.canAct(), false)
   assert.equal(lifecycle.phase(), 'disabled')
@@ -238,6 +255,7 @@ test('confirmed clear resets every connected Hive store in memory and on disk wi
   assert.equal(JSON.parse(fs.readFileSync(path.join(stateDir, 'executions.json'), 'utf8')).executions.length, 0)
   assert.equal(JSON.parse(fs.readFileSync(path.join(stateDir, 'worktrees.json'), 'utf8')).worktrees.length, 0)
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(stateDir, 'consults.json'), 'utf8')).consults, {})
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(stateDir, 'exchanges.json'), 'utf8')).exchanges, {})
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(stateDir, 'reminders.json'), 'utf8')).reminders, {})
   assert.equal(fs.readFileSync(path.join(externalWorktree, 'code.txt'), 'utf8'), 'keep worktree')
   assert.equal(JSON.parse(fs.readFileSync(path.join(stateDir, 'cache', 'other-app.json'), 'utf8')).keep, true)

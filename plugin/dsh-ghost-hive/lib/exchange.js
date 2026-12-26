@@ -17,6 +17,7 @@ import { matchesBinding, workspaceDirectory, assertExecutionWorkspace } from './
 import path from 'node:path'
 import { randomUUID, createHash } from 'node:crypto'
 import { allSpaceRepos, repositoryKey, resolveRepository } from './multi-repo.js'
+import { describeSessionRoles, isCurrentExchangeTarget, resolveExchangeOriginSession, ticketRef, ticketOfExecution, recordMatchesTicket, refMatchesRecordHost, currentManagerSessionId, coordinationWorkspaceIdOf, findRequestEvidence, findReplyEvidence, classifyInFlight, sameTicketReference } from './routing/index.js'
 
 export class ExchangeError extends Error {
   constructor(code, message) {
@@ -68,32 +69,8 @@ function nonEmpty(value) {
   return typeof value === 'string' && value.trim() !== '' ? value.trim() : null
 }
 
-function ticketRef(value) {
-  const text = nonEmpty(value)
-  if (text === null) return null
-  const match = text.match(/^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)#(\d+)$/)
-  if (match === null) return null
-  const number = Number(match[3])
-  if (!Number.isSafeInteger(number) || number <= 0) return null
-  return { owner: match[1], repo: match[2], number, text: `${match[1]}/${match[2]}#${number}` }
-}
-
 function sameTicket(a, b) {
-  const left = ticketRef(a)
-  const right = ticketRef(b)
-  if (left === null || right === null) return false
-  return left.owner.toLowerCase() === right.owner.toLowerCase() && left.repo.toLowerCase() === right.repo.toLowerCase() && left.number === right.number
-}
-
-function ticketOfExecution(record) {
-  return `${record.owner}/${record.repo}#${record.number}`
-}
-
-function recordMatchesTicket(record, ref) {
-  return record !== null && typeof record === 'object'
-    && String(record.owner ?? '').toLowerCase() === ref.owner.toLowerCase()
-    && String(record.repo ?? '').toLowerCase() === ref.repo.toLowerCase()
-    && record.number === ref.number
+  return sameTicketReference(a, b)
 }
 
 function isInside(root, candidate) {
@@ -108,11 +85,15 @@ function validateLedger(ledger) {
   return ledger
 }
 
-export function createExchangeService({ ctx, store, stateDir, executionStore, intakeStore = null }) {
+export function createExchangeService({ ctx, store, stateDir, executionStore, intakeStore = null, ownerHandoverStore = null, managerHandoverStore = null }) {
   if (!executionStore || typeof executionStore.list !== 'function') throw new Error('exchange requires the execution store')
   fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 })
   const ledgerPath = path.join(stateDir, 'exchanges.json')
-  const ledger = fs.existsSync(ledgerPath)
+  let epoch = 0
+  function assertCurrentEpoch(opEpoch) {
+    if (opEpoch !== epoch) throw new ExchangeError('CLEARED', 'Hive 数据已清除，取消清理前排队的交流操作。')
+  }
+  let ledger = fs.existsSync(ledgerPath)
     ? validateLedger(JSON.parse(fs.readFileSync(ledgerPath, 'utf8')))
     : { version: 1, exchanges: {}, replies: {}, escalations: [], orphanReplies: [] }
   if (!fs.existsSync(ledgerPath)) persist()
@@ -125,12 +106,22 @@ export function createExchangeService({ ctx, store, stateDir, executionStore, in
 
   let tail = Promise.resolve()
   function enqueue(work) {
-    const run = tail.then(work, work)
+    const opEpoch = epoch
+    const run = tail.then(() => {
+      assertCurrentEpoch(opEpoch)
+      return work(opEpoch)
+    }, () => {
+      assertCurrentEpoch(opEpoch)
+      return work(opEpoch)
+    })
     tail = run.then(() => undefined, () => undefined)
     return run
   }
   function schedule(work) {
-    enqueue(work).catch(error => ctx.logger.warn(`dsh-ghost-hive exchange: ${error?.stack ?? error}`))
+    enqueue(work).catch(error => {
+      if (error?.code === 'CLEARED') return
+      ctx.logger.warn(`dsh-ghost-hive exchange: ${error?.stack ?? error}`)
+    })
   }
 
   function spaceById(spaceId) {
@@ -143,91 +134,174 @@ export function createExchangeService({ ctx, store, stateDir, executionStore, in
     return executionStore.list().filter(record => record.spaceId === space.id)
   }
 
-  function belongsToSpace(space, workspace, sessionId) {
-    const execution = allExecutions(space).find(record => record.sessionId === sessionId)
-    if (!execution) {
-      const repos = allSpaceRepos(space)
-      const owner = repos.find(repo => repo.owner?.sessionId === sessionId)
-      return (owner ? [owner] : repos).some(repo => matchesBinding(ctx.workspaceRegistry, workspace, repo))
-    }
-    const expectedId = execution.sessions?.at(-1)?.workspaceId
-    if (!execution.worktreePath || (expectedId && workspace.id !== expectedId)) return false
-    try {
-      assertExecutionWorkspace(ctx.workspaceRegistry, workspace, execution.worktreePath)
-      return true
-    } catch { return false }
+  function executionWorkspaceId(record) {
+    if (!record) return null
+    const own = (record.sessions ?? []).find(entry => entry?.sessionId === record.sessionId)?.workspaceId
+    return own ?? record.sessions?.at(-1)?.workspaceId ?? null
   }
 
-  /** A session is authorized when it belongs to a bound repo workspace or an executor worktree of THIS space. */
-  function sessionWorkspace(space, sessionId) {
+  function workspacesForSession(sessionId) {
+    return ctx.workspaceRegistry.list().filter(item => Array.isArray(item.sessionIds) && item.sessionIds.includes(sessionId))
+  }
+
+  function belongsToSpace(space, workspace, sessionId) {
+    const executions = allExecutions(space)
+    const involved = executions.filter(record => record.sessionId === sessionId
+      || (record.sessions ?? []).some(entry => entry?.sessionId === sessionId))
+    for (const record of involved) {
+      if (!record.worktreePath) continue
+      const entries = (record.sessions ?? []).filter(entry => entry?.sessionId === sessionId)
+      const expectedIds = entries.map(entry => entry?.workspaceId).filter(Boolean)
+      if (expectedIds.length > 0 && !expectedIds.includes(workspace.id)) continue
+      try { assertExecutionWorkspace(ctx.workspaceRegistry, workspace, record.worktreePath); return true } catch { /* try another recorded worktree */ }
+    }
+    const repos = allSpaceRepos(space)
+    const owner = repos.find(repo => repo.owner?.sessionId === sessionId)
+    if (owner) return owner.workspaceId === workspace.id && matchesBinding(ctx.workspaceRegistry, workspace, owner)
+    const managerId = currentManagerSessionId({ store, intakeStore, space })
+    if (managerId === sessionId) {
+      const coord = space.homeRepoMode ? space.homeRepo : space.repo
+      if (coord?.workspaceId === workspace.id) return matchesBinding(ctx.workspaceRegistry, workspace, coord)
+    }
+    return repos.some(repo => repo.workspaceId === workspace.id && matchesBinding(ctx.workspaceRegistry, workspace, repo))
+  }
+
+  /** Pick one live workspace of this session, optionally constrained by recorded workspace id and worktree path. */
+  function sessionWorkspace(space, sessionId, { workspaceId = null, worktreePath = null } = {}) {
     if (!sessionId) throw new ExchangeError('INVALID_SOURCE', '缺少原生调用会话身份，无法确认来源工作区。')
-    const workspace = ctx.workspaceRegistry.list().find(item => Array.isArray(item.sessionIds) && item.sessionIds.includes(sessionId))
-    if (!workspace) throw new ExchangeError('UNKNOWN_SOURCE_WORKSPACE', `发起会话未登记在任何原生工作区：${sessionId}`)
-    if (!belongsToSpace(space, workspace, sessionId)) {
-      throw new ExchangeError('SOURCE_WORKSPACE_MISMATCH', `发起会话所属工作区 ${workspace.id} 不属于空间「${space.name}」。`)
+    const all = workspacesForSession(sessionId)
+    if (all.length === 0) throw new ExchangeError('UNKNOWN_SOURCE_WORKSPACE', `发起会话未登记在任何原生工作区：${sessionId}`)
+    let candidates = all
+    if (workspaceId) candidates = candidates.filter(item => item.id === workspaceId)
+    if (worktreePath) {
+      candidates = candidates.filter(item => {
+        const directory = workspaceDirectory(ctx.workspaceRegistry, item)
+        return Boolean(directory && path.resolve(directory) === path.resolve(worktreePath))
+      })
+    }
+    const workspace = candidates.find(item => belongsToSpace(space, item, sessionId))
+    if (!workspace) {
+      throw new ExchangeError('SOURCE_WORKSPACE_MISMATCH', `发起会话所属工作区不属于空间「${space.name}」或其登记工作树：${sessionId}`)
     }
     return workspace
   }
 
-  function sourceInfo(space, fromSessionId) {
-    const workspace = sessionWorkspace(space, fromSessionId)
-    const execution = allExecutions(space).find(record => record.sessionId === fromSessionId) ?? null
-    if (execution) {
+  function sourceInfo(space, fromSessionId, inputTicket = null) {
+    const roles = describeSessionRoles({ store, executionStore, intakeStore, ownerHandoverStore, managerHandoverStore, space, sessionId: fromSessionId })
+    if (roles.current.length === 0 && roles.retired.length > 0) {
+      throw new ExchangeError('ROLE_RETIRED', `会话 ${fromSessionId} 的原角色已交接，不再以原角色接受或发起新业务交流。`)
+    }
+    const executions = allExecutions(space).filter(record => record.sessionId === fromSessionId)
+    if (executions.length > 0) {
+      const provided = nonEmpty(inputTicket)
+      let execution = null
+      if (provided !== null) {
+        const ref = ticketRef(provided)
+        if (ref === null) throw new ExchangeError('INVALID_TICKET', `必须提供完整工单引用 owner/repo#N、host/owner/repo#N 或 Issue URL：${provided}`)
+        execution = executions.find(record => recordMatchesTicket(record, ref)) ?? null
+        if (!execution) {
+          throw new ExchangeError('TICKET_MISMATCH', `发起执行者当前绑定工单 ${executions.map(ticketOfExecution).join('、')}，不能以 ${provided} 发起交流。`)
+        }
+      } else {
+        if (executions.length > 1) {
+          throw new ExchangeError('TICKET_REQUIRED', `会话同时负责多张工单（${executions.map(ticketOfExecution).join('、')}），发起交流必须显式提供本次工单 ticket。`)
+        }
+        execution = executions[0]
+      }
+      const workspace = sessionWorkspace(space, fromSessionId, { workspaceId: executionWorkspaceId(execution), worktreePath: execution.worktreePath })
       return { kind: 'executor', sessionId: fromSessionId, ticket: ticketOfExecution(execution), repoKey: execution.repoKey, worktreePath: execution.worktreePath, workspaceId: workspace.id, ownerId: null }
     }
     const ownerRepo = allSpaceRepos(space).find(repo => repo.owner?.sessionId === fromSessionId) ?? null
-    if (ownerRepo && ownerRepo.workspaceId !== workspace.id) {
-      throw new ExchangeError('SOURCE_WORKSPACE_MISMATCH', `负责人会话当前登记在工作区 ${workspace.id}，但其仓库绑定工作区为 ${ownerRepo.workspaceId}；拒绝用负责人身份交流。`)
-    }
     if (ownerRepo) {
+      const workspace = sessionWorkspace(space, fromSessionId, { workspaceId: ownerRepo.workspaceId })
       return { kind: 'owner', sessionId: fromSessionId, ticket: null, repoKey: repositoryKey(ownerRepo), worktreePath: null, workspaceId: workspace.id, ownerId: ownerRepo.owner.id }
     }
-    if (intakeStore !== null && typeof intakeStore.listTakeovers === 'function') {
-      const managed = intakeStore.listTakeovers().find(record => record.spaceId === space.id && record.mainSessionId === fromSessionId)
-      if (managed) return { kind: 'manager', sessionId: fromSessionId, ticket: null, repoKey: null, worktreePath: null, workspaceId: workspace.id, ownerId: null }
+    if (roles.current.some(role => role.kind === 'manager')) {
+      const coord = space.homeRepoMode ? space.homeRepo : space.repo
+      const workspace = sessionWorkspace(space, fromSessionId, { workspaceId: coordinationWorkspaceIdOf(space) })
+      if (!coord) throw new ExchangeError('SOURCE_WORKSPACE_MISMATCH', '空间缺少协调工作区，拒绝以主管身份交流。')
+      return { kind: 'manager', sessionId: fromSessionId, ticket: null, repoKey: null, worktreePath: null, workspaceId: workspace.id, ownerId: null }
     }
+    const workspace = sessionWorkspace(space, fromSessionId)
     return { kind: 'member', sessionId: fromSessionId, ticket: null, repoKey: null, worktreePath: null, workspaceId: workspace.id, ownerId: null }
   }
 
-  function findExecutionWorktree(exchange) {
-    const execution = allExecutions(spaceById(exchange.spaceId)).find(record => record.sessionId === exchange.targetSessionId)
-    return execution?.worktreePath ?? null
+  function findTargetExecution(space, exchange) {
+    const executions = allExecutions(space).filter(record => record.sessionId === exchange.targetSessionId)
+    const ref = ticketRef(exchange.targetTicket ?? exchange.ticket)
+    if (ref !== null) return executions.find(record => recordMatchesTicket(record, ref)) ?? null
+    return executions.length === 1 ? executions[0] : null
   }
 
   /** Re-verify a target session through live workspace membership before any send, so a stale record never routes into another space. */
-  function assertTargetLive(space, sessionId, worktreePath, label) {
+  function assertTargetLive(space, sessionId, worktreePath, label, expectedWorkspaceId = null) {
     if (!sessionId) throw new ExchangeError('TARGET_SESSION_UNAVAILABLE', `${label}会话未登记。`)
-    const workspace = ctx.workspaceRegistry.list().find(item => Array.isArray(item.sessionIds) && item.sessionIds.includes(sessionId))
-    if (!workspace) throw new ExchangeError('TARGET_SESSION_UNAVAILABLE', `${label}会话 ${sessionId} 未登记在任何原生工作区；记录可能已过期，拒绝投递。`)
-    const directory = workspaceDirectory(ctx.workspaceRegistry, workspace)
-    if (worktreePath && (!directory || path.resolve(directory) !== path.resolve(worktreePath))) {
-      throw new ExchangeError('TARGET_SESSION_UNAVAILABLE', `${label}会话所在工作区与登记工作树 ${worktreePath} 不一致；拒绝投递。`)
+    const all = workspacesForSession(sessionId)
+    if (all.length === 0) throw new ExchangeError('TARGET_SESSION_UNAVAILABLE', `${label}会话 ${sessionId} 未登记在任何原生工作区；记录可能已过期，拒绝投递。`)
+    let candidates = all
+    if (expectedWorkspaceId) candidates = candidates.filter(item => item.id === expectedWorkspaceId)
+    if (worktreePath) {
+      candidates = candidates.filter(item => {
+        const directory = workspaceDirectory(ctx.workspaceRegistry, item)
+        return Boolean(directory && path.resolve(directory) === path.resolve(worktreePath))
+      })
     }
-    if (!belongsToSpace(space, workspace, sessionId)) throw new ExchangeError('TARGET_SESSION_UNAVAILABLE', `${label}会话 ${sessionId} 当前不属于空间「${space.name}」的绑定工作区；拒绝投递。`)
+    const workspace = candidates.find(item => belongsToSpace(space, item, sessionId))
+    if (!workspace) {
+      throw new ExchangeError('TARGET_SESSION_UNAVAILABLE', `${label}会话 ${sessionId} 不在登记的工作树/工作区${worktreePath ? ` ${worktreePath}` : ''}中；拒绝投递。`)
+    }
     return workspace
   }
 
-  function resolveTarget(space, target, repository) {
+  function retiredExecutionMatches(space, sessionId, ref) {
+    return allExecutions(space).some(record => record.sessionId !== sessionId
+      && ((record.sessions ?? []).some(entry => entry?.sessionId === sessionId) || (record.handovers ?? []).some(entry => entry?.fromSessionId === sessionId))
+      && recordMatchesTicket(record, ref))
+  }
+
+  function resolveTarget(space, target, repository, ticketInput = null) {
     const text = nonEmpty(target)
-    if (text === null) throw new ExchangeError('TARGET_REQUIRED', '必须指定接收方：执行者会话 ID、工单引用 owner/repo#N，或 owner。')
-    const executions = allExecutions(space).filter(record => typeof record.sessionId === 'string' && record.sessionId !== '')
-    const bySession = executions.find(record => record.sessionId === text)
-    if (bySession) {
-      assertTargetLive(space, bySession.sessionId, bySession.worktreePath, '执行者')
-      return { kind: 'executor', sessionId: bySession.sessionId, ticket: ticketOfExecution(bySession), repoKey: bySession.repoKey, worktreePath: bySession.worktreePath, ownerId: null }
+    if (text === null) throw new ExchangeError('TARGET_REQUIRED', '必须指定接收方：执行者会话 ID、工单引用 owner/repo#N、负责人仓库，或 manager/owner。')
+    const inputRef = ticketInput === null ? null : ticketRef(ticketInput)
+    const fresh = store.getSpace(space.id) ?? space
+    const managerId = currentManagerSessionId({ store, intakeStore, space, ticket: ticketInput })
+    if (text === 'manager' || text === 'space-manager' || (managerId !== null && text === managerId)) {
+      if (managerId === null) throw new ExchangeError('TARGET_SESSION_UNAVAILABLE', `空间「${space.name}」尚未登记当前项目主管会话。`)
+      const coord = space.homeRepoMode ? space.homeRepo : space.repo
+      if (!coord?.workspaceId) throw new ExchangeError('TARGET_SESSION_UNAVAILABLE', '空间缺少协调工作区，无法投递给项目主管。')
+      assertTargetLive(space, managerId, null, '主管', coord.workspaceId)
+      return { kind: 'manager', sessionId: managerId, ticket: null, repoKey: null, worktreePath: null, ownerId: null, workspaceId: coord.workspaceId }
     }
-    const repos = allSpaceRepos(space)
+    const executions = allExecutions(space).filter(record => typeof record.sessionId === 'string' && record.sessionId !== '')
+    const bySession = executions.filter(record => record.sessionId === text)
+    const targetRoles = describeSessionRoles({ store, executionStore, intakeStore, ownerHandoverStore, managerHandoverStore, space, sessionId: text })
+    if (targetRoles.current.length === 0 && targetRoles.retired.length > 0) {
+      throw new ExchangeError('TARGET_ROLE_RETIRED', `会话 ${text} 的原角色已交接，请按仓库或完整工单引用联系当前责任人。`)
+    }
+    if (bySession.length > 0) {
+      if (inputRef !== null && retiredExecutionMatches(space, text, inputRef)) {
+        throw new ExchangeError('TARGET_ROLE_RETIRED', `会话 ${text} 已卸任工单 ${inputRef.text}，不能把该工单的新业务投给仅剩其他角色的旧会话。`)
+      }
+      let execution = inputRef !== null ? (bySession.find(record => recordMatchesTicket(record, inputRef)) ?? null) : null
+      if (execution === null) {
+        if (bySession.length > 1) throw new ExchangeError('TICKET_REQUIRED', `接收会话 ${text} 同时负责多张工单（${bySession.map(ticketOfExecution).join('、')}），按会话寻址时必须提交通知工单 ticket。`)
+        execution = bySession[0]
+      }
+      assertTargetLive(space, execution.sessionId, execution.worktreePath, '执行者', executionWorkspaceId(execution))
+      return { kind: 'executor', sessionId: execution.sessionId, ticket: ticketOfExecution(execution), repoKey: execution.repoKey, worktreePath: execution.worktreePath, ownerId: null, workspaceId: executionWorkspaceId(execution) }
+    }
+    const repos = allSpaceRepos(fresh)
     const ownerBySession = repos.find(repo => repo.owner?.sessionId === text)
     if (ownerBySession) {
-      assertTargetLive(space, ownerBySession.owner.sessionId, null, '负责人')
+      assertTargetLive(space, ownerBySession.owner.sessionId, null, '负责人', ownerBySession.workspaceId)
       return { kind: 'owner', sessionId: ownerBySession.owner.sessionId, ticket: null, repoKey: repositoryKey(ownerBySession), worktreePath: null, ownerId: ownerBySession.owner.id, workspaceId: ownerBySession.workspaceId }
     }
     const ref = ticketRef(text)
     if (ref !== null) {
       const execution = executions.find(record => recordMatchesTicket(record, ref))
       if (execution) {
-        assertTargetLive(space, execution.sessionId, execution.worktreePath, '执行者')
-        return { kind: 'executor', sessionId: execution.sessionId, ticket: ticketOfExecution(execution), repoKey: execution.repoKey, worktreePath: execution.worktreePath, ownerId: null }
+        assertTargetLive(space, execution.sessionId, execution.worktreePath, '执行者', executionWorkspaceId(execution))
+        return { kind: 'executor', sessionId: execution.sessionId, ticket: ticketOfExecution(execution), repoKey: execution.repoKey, worktreePath: execution.worktreePath, ownerId: null, workspaceId: executionWorkspaceId(execution) }
       }
     }
     let repo = null
@@ -239,7 +313,7 @@ export function createExchangeService({ ctx, store, stateDir, executionStore, in
     if (repo) {
       if (repo.owner === null) throw new ExchangeError('REPO_OWNER_NOT_APPLICABLE', `仓库 ${repo.displayName ?? repo.repoName} 是协调仓，不设负责人，不能作为交流目标。`)
       if (!repo.owner?.sessionId) throw new ExchangeError('TARGET_SESSION_UNAVAILABLE', `仓库 ${repo.displayName ?? repo.repoName} 的负责人会话尚未创建；请先通过 hive_consult_owner 建立负责人。`)
-      assertTargetLive(space, repo.owner.sessionId, null, '负责人')
+      assertTargetLive(space, repo.owner.sessionId, null, '负责人', repo.workspaceId)
       return { kind: 'owner', sessionId: repo.owner.sessionId, ticket: null, repoKey: repositoryKey(repo), worktreePath: null, ownerId: repo.owner.id, workspaceId: repo.workspaceId }
     }
     throw new ExchangeError('TARGET_NOT_FOUND', `在空间「${space.name}」中找不到接收方：${text}`)
@@ -323,7 +397,21 @@ export function createExchangeService({ ctx, store, stateDir, executionStore, in
       const exchangeRecord = ledger.exchanges[payload.exchangeId] ?? null
       if (exchangeRecord !== null) {
         const space = spaceById(exchangeRecord.spaceId)
-        assertTargetLive(space, sessionId, exchangeRecord.targetKind === 'executor' ? findExecutionWorktree(exchangeRecord) : null, exchangeRecord.targetKind === 'owner' ? '负责人' : '接收方')
+        if (exchangeRecord.targetKind === 'executor') {
+          const execution = findTargetExecution(space, exchangeRecord)
+          if (!execution) throw new ExchangeError('TARGET_SESSION_UNAVAILABLE', `原执行者 ${sessionId} 已不再负责工单 ${exchangeRecord.targetTicket ?? exchangeRecord.ticket}；拒绝投递。`)
+          assertTargetLive(space, sessionId, execution.worktreePath, '执行者', executionWorkspaceId(execution))
+        } else if (exchangeRecord.targetKind === 'owner') {
+          const repo = allSpaceRepos(space).find(item => repositoryKey(item) === exchangeRecord.targetRepoKey)
+          if (!repo || repo.owner?.sessionId !== sessionId) throw new ExchangeError('TARGET_ROLE_RETIRED', `原负责人会话 ${sessionId} 已卸任；拒绝投递。`)
+          assertTargetLive(space, sessionId, null, '负责人', repo.workspaceId)
+        } else if (exchangeRecord.targetKind === 'manager') {
+          if (currentManagerSessionId({ store, intakeStore, space, ticket: exchangeRecord.ticket }) !== sessionId) throw new ExchangeError('TARGET_ROLE_RETIRED', `原主管会话 ${sessionId} 已卸任；拒绝投递。`)
+          const coord = space.homeRepoMode ? space.homeRepo : space.repo
+          assertTargetLive(space, sessionId, null, '主管', coord?.workspaceId ?? null)
+        } else {
+          assertTargetLive(space, sessionId, null, '接收方')
+        }
       }
     }
     const text = `${marker} ${JSON.stringify(payload)}`
@@ -335,26 +423,27 @@ export function createExchangeService({ ctx, store, stateDir, executionStore, in
       if (res?.accepted === true) return { accepted: true, delivered: true, status: 'delivered', note: null, error: null }
       return { accepted: false, delivered: false, status: 'delivery-rejected', note: null, error: 'native sessionController.prompt returned accepted: false' }
     } catch (error) {
-      if (nativeInboxHasRequest(sessionId, requestId)) return { accepted: true, delivered: true, status: 'delivered', note: 'confirmed via durable inbox events after prompt error', error: null }
+      const evidence = await findRequestEvidence({
+        liveSession: ctx.sessions?.get?.(sessionId) ?? null,
+        sessionController: ctx.sessionController,
+        sessionId,
+        requestId,
+      })
+      if (evidence.found || nativeInboxHasRequest(sessionId, requestId)) return { accepted: true, delivered: true, status: 'delivered', note: 'confirmed via durable inbox events after prompt error', error: null }
       return { accepted: false, delivered: false, status: 'delivery-unknown', note: null, error: String(error?.message ?? error) }
     }
   }
 
   /** Escalations only go to a recorded coordination main session that still lives in the coordination workspace; otherwise stay recorded-only. */
   function escalationTarget(space, exchange) {
-    if (intakeStore === null) return null
-    const ref = ticketRef(exchange.ticket)
-    const candidates = intakeStore.listTakeovers().filter(item => item.spaceId === space.id && typeof item.mainSessionId === 'string' && item.mainSessionId !== '')
-    const matches = ref !== null
-      ? candidates.filter(item => item.number === ref.number && String(item.repo ?? '').toLowerCase() === ref.repo.toLowerCase() && String(item.owner ?? '').toLowerCase() === ref.owner.toLowerCase())
-      : candidates
-    const coordinationWorkspaceId = space.homeRepoMode ? space.homeRepo?.workspaceId : space.repo?.workspaceId
-    for (const item of matches) {
-      if (!coordinationWorkspaceId) break
-      const workspace = ctx.workspaceRegistry.get(coordinationWorkspaceId)
-      if (matchesBinding(ctx.workspaceRegistry, workspace, space.homeRepoMode ? space.homeRepo : space.repo) && workspace.sessionIds.includes(item.mainSessionId)) {
-        return { sessionId: item.mainSessionId, role: 'space-manager' }
-      }
+    const sessionId = currentManagerSessionId({ store, intakeStore, space, ticket: exchange.originTicket ?? exchange.ticket })
+    if (!sessionId) return null
+    const coordinationWorkspaceId = coordinationWorkspaceIdOf(space)
+    if (!coordinationWorkspaceId) return null
+    const coordinationRepo = space.homeRepoMode ? space.homeRepo : space.repo
+    const workspace = ctx.workspaceRegistry.get(coordinationWorkspaceId)
+    if (matchesBinding(ctx.workspaceRegistry, workspace, coordinationRepo) && workspace.sessionIds.includes(sessionId)) {
+      return { sessionId, role: 'space-manager' }
     }
     return null
   }
@@ -418,23 +507,29 @@ export function createExchangeService({ ctx, store, stateDir, executionStore, in
     if (ref === null) throw new ExchangeError('INVALID_TICKET', '必须提供完整工单引用 owner/repo#N。')
     if (intakeStore === null || typeof intakeStore.listTakeovers !== 'function') throw new ExchangeError('TICKET_NOT_TAKEN_OVER', `没有接管登记可查，不能替工单 ${provided} 发起交流。`)
     const record = intakeStore.listTakeovers().find(item => item.spaceId === space.id && item.number === ref.number && String(item.repo ?? '').toLowerCase() === ref.repo.toLowerCase() && String(item.owner ?? '').toLowerCase() === ref.owner.toLowerCase())
-    if (!record) throw new ExchangeError('TICKET_NOT_TAKEN_OVER', `工单 ${provided} 未被本空间接管，不能由非执行者发起交流或标记契约。`)
+    if (!record || !refMatchesRecordHost(ref, record)) throw new ExchangeError('TICKET_NOT_TAKEN_OVER', `工单 ${provided} 未被本空间接管（或 host 与登记仓库不一致），不能由非执行者发起交流或标记契约。`)
     if (source.kind === 'owner' && source.repoKey !== null && record.repoKey !== undefined && record.repoKey !== source.repoKey) {
       throw new ExchangeError('TICKET_REPOSITORY_MISMATCH', `负责人身份属于 ${source.repoKey}，不能替工单 ${provided}（${record.repoKey}）发起交流。`)
     }
     return ref.text
   }
 
-  /** Only a request confirmed inside the current native target (by requestId, never by the ledger flag alone) may update the ticket. */
-  function requestDeliveredToTarget(exchange) {
+  /** Only a request confirmed inside the current native target (live or durable log/queue, never by the ledger flag alone) may update the ticket. */
+  async function verifyRequestDeliveredToTarget(exchange, signal) {
     if (exchange.escalation !== null) return false
     if (exchange.status === 'delivery-unverified') return false
     if (exchange.delivered !== true) return false
     try {
-      return nativeInboxHasRequest(exchange.targetSessionId, exchange.requestId)
-    } catch {
-      return false
-    }
+      if (nativeInboxHasRequest(exchange.targetSessionId, exchange.requestId)) return true
+    } catch { /* fall through to durable probe */ }
+    const evidence = await findRequestEvidence({
+      liveSession: ctx.sessions?.get?.(exchange.targetSessionId) ?? null,
+      sessionController: ctx.sessionController,
+      sessionId: exchange.targetSessionId,
+      requestId: exchange.requestId,
+      signal,
+    })
+    return evidence.found === true
   }
 
   function canRecordContract(exchange) {
@@ -448,11 +543,11 @@ export function createExchangeService({ ctx, store, stateDir, executionStore, in
 
   async function submitExchangeLocked(input, scopeAdjustment = null) {
     const space = spaceById(nonEmpty(input.spaceId))
-    const source = sourceInfo(space, nonEmpty(input.fromSessionId))
-    const target = resolveTarget(space, input.target, input.repository)
-    if (target.sessionId === source.sessionId) throw new ExchangeError('SELF_EXCHANGE', '不能向自己的会话发起联调交流。')
+    const source = sourceInfo(space, nonEmpty(input.fromSessionId), input.ticket)
     const ticketText = resolveTicket(space, source, input.ticket)
     const ticket = ticketRef(ticketText).text
+    const target = resolveTarget(space, input.target, input.repository, ticketText)
+    if (target.sessionId === source.sessionId) throw new ExchangeError('SELF_EXCHANGE', '不能向自己的会话发起联调交流。')
     const message = nonEmpty(input.message)
     if (message === null || message.length > MAX_MESSAGE_CHARS) throw new ExchangeError('INVALID_MESSAGE', `message 不能为空且不超过 ${MAX_MESSAGE_CHARS} 个字符。`)
     const kind = nonEmpty(input.kind) ?? 'consult'
@@ -472,7 +567,8 @@ export function createExchangeService({ ctx, store, stateDir, executionStore, in
       }
       if (existing.delivered === true || existing.escalation !== null) return { ...summary(existing), duplicate: true, retried: false }
       const outcome = await deliverLocked(existing)
-      return { ...summary(existing), duplicate: false, retried: true, delivered: outcome.delivered }
+      if (outcome.reconciled === true) return { ...summary(existing), duplicate: true, retried: false, delivered: true, reconciled: true }
+      return { ...summary(existing), duplicate: false, retried: true, delivered: outcome.delivered, ...(outcome.needsVerification ? { needsVerification: true } : {}) }
     }
     if (kind === 'contract-change' && contract === null) throw new ExchangeError('CONTRACT_REQUIRED', 'contract-change 类型必须提供 contractChange。')
     const requestedWrites = normalizedWrites(input)
@@ -508,7 +604,37 @@ export function createExchangeService({ ctx, store, stateDir, executionStore, in
   }
 
   async function deliverLocked(exchange) {
+    const opEpoch = epoch
+    const priorAttemptSameTarget = exchange.lastAttemptSessionId === exchange.targetSessionId && (exchange.attempts ?? 0) > 0
+    if (exchange.status === 'delivery-unknown' || priorAttemptSameTarget || (!exchange.lastAttemptSessionId && (exchange.attempts ?? 0) > 0)) {
+      const evidence = await findRequestEvidence({
+        liveSession: ctx.sessions?.get?.(exchange.targetSessionId) ?? null,
+        sessionController: ctx.sessionController,
+        sessionId: exchange.targetSessionId,
+        requestId: exchange.requestId,
+      })
+      assertCurrentEpoch(opEpoch)
+      if (evidence.found) {
+        exchange.delivered = true
+        exchange.status = 'delivered'
+        exchange.deliveryError = null
+        exchange.deliveryNote = 'confirmed via native request evidence without redelivery'
+        exchange.updatedAt = new Date().toISOString()
+        persist()
+        return { accepted: true, delivered: true, status: 'delivered', reconciled: true, note: exchange.deliveryNote, error: null }
+      }
+      if (evidence.unreadable) {
+        exchange.delivered = false
+        exchange.status = 'delivery-unknown'
+        exchange.deliveryError = evidence.eventsError ?? evidence.stateError ?? 'native request evidence unreadable'
+        exchange.deliveryNote = 'native probe unreadable; redelivery deferred'
+        exchange.updatedAt = new Date().toISOString()
+        persist()
+        return { accepted: false, delivered: false, status: 'delivery-unknown', needsVerification: true, note: exchange.deliveryNote, error: exchange.deliveryError }
+      }
+    }
     exchange.attempts += 1
+    exchange.lastAttemptSessionId = exchange.targetSessionId
     const payload = {
       exchangeId: exchange.exchangeId, requestId: exchange.requestId, spaceId: exchange.spaceId, kind: exchange.kind,
       ticket: exchange.ticket, originTicket: exchange.originTicket, originSessionId: exchange.originSessionId, originLabel: exchange.originLabel,
@@ -518,6 +644,7 @@ export function createExchangeService({ ctx, store, stateDir, executionStore, in
       replyHint: '答复时单独输出一行 HIVE-EXCHANGE-REPLY {"exchangeId":"...","answer":"...","verdict":"accepted|rejected|needs-escalation"}；不要合并多个 exchangeId。',
     }
     const outcome = await deliver(exchange.requestId, exchange.targetSessionId, '[HIVE-EXCHANGE-REQUEST]', payload)
+    assertCurrentEpoch(opEpoch)
     exchange.delivered = outcome.delivered
     exchange.status = outcome.status
     exchange.deliveryError = outcome.error
@@ -539,19 +666,40 @@ export function createExchangeService({ ctx, store, stateDir, executionStore, in
   }
 
   async function routeReplyInner(exchangeId) {
+    const opEpoch = epoch
     const reply = ledger.replies[exchangeId]
     if (reply === undefined) throw new ExchangeError('REPLY_NOT_FOUND', `答复记录不存在：${exchangeId}`)
     if (reply.routed === true) return { accepted: true, duplicate: true, routed: true, exchangeId, status: reply.status }
     const exchange = ledger.exchanges[exchangeId]
     const space = spaceById(exchange.spaceId)
-    if (!requestDeliveredToTarget(exchange)) {
+    if (!(await verifyRequestDeliveredToTarget(exchange))) {
+      assertCurrentEpoch(opEpoch)
       reply.routed = false
       reply.status = 'route-forbidden'
-      reply.routeError = `原请求 ${exchange.requestId} 未在当前原生发起会话中确认，拒绝回投。`
+      reply.routeError = `原请求 ${exchange.requestId} 未在当前原生接收会话中确认，拒绝回投。`
       exchange.status = 'reply-route-forbidden'
       persist()
       return { accepted: false, duplicate: false, routed: false, exchangeId, status: reply.status, error: reply.routeError }
     }
+    if (!isCurrentExchangeTarget({ store, executionStore, intakeStore, space, exchange, sessionId: reply.fromSessionId })) {
+      reply.routed = false
+      reply.status = 'route-forbidden'
+      reply.routeError = `答复会话 ${reply.fromSessionId} 已不再担任原接收角色，拒绝把旧身份答复回投。`
+      exchange.status = 'reply-route-forbidden'
+      persist()
+      return { accepted: false, duplicate: false, routed: false, exchangeId, status: reply.status, error: reply.routeError }
+    }
+    const currentOrigin = resolveExchangeOriginSession({ store, executionStore, intakeStore, space, exchange })
+    if (!currentOrigin) {
+      reply.routed = false
+      reply.status = 'route-forbidden'
+      reply.routeError = `原发起角色已交接且没有当前有效会话，拒绝回投：${reply.toSessionId}`
+      exchange.status = 'reply-route-forbidden'
+      persist()
+      return { accepted: false, duplicate: false, routed: false, exchangeId, status: reply.status, error: reply.routeError }
+    }
+    if (reply.toSessionId !== currentOrigin) reply.reroutedFromSessionId = reply.toSessionId
+    reply.toSessionId = currentOrigin
     let member = false
     try { sessionWorkspace(space, reply.toSessionId); member = true } catch { member = false }
     if (!member || reply.toSessionId === reply.fromSessionId) {
@@ -568,7 +716,38 @@ export function createExchangeService({ ctx, store, stateDir, executionStore, in
       question: exchange.message, answer: reply.answer, verdict: reply.verdict, fromSessionId: reply.fromSessionId, toSessionId: reply.toSessionId,
       contract: exchange.contract, version: exchange.version, evidence: reply.evidence, ownerEventSeq: reply.ownerEventSeq,
     }
+    const priorRouteSameTarget = reply.lastTargetSessionId === reply.toSessionId && (reply.routeAttempts ?? 0) > 0
+    if (reply.status === 'delivery-unknown' || priorRouteSameTarget) {
+      const evidence = await findRequestEvidence({
+        liveSession: ctx.sessions?.get?.(reply.toSessionId) ?? null,
+        sessionController: ctx.sessionController,
+        sessionId: reply.toSessionId,
+        requestId,
+      })
+      assertCurrentEpoch(opEpoch)
+      if (evidence.found) {
+        reply.replyRequestId = requestId
+        reply.routed = true
+        reply.status = 'routed-to-origin'
+        reply.routeError = null
+        reply.routeNote = 'confirmed via native request evidence without redelivery'
+        reply.routedAt = new Date().toISOString()
+        exchange.status = 'reply-routed'
+        persist()
+        return { accepted: true, duplicate: true, routed: true, reconciled: true, exchangeId, status: reply.status, error: null }
+      }
+      if (evidence.unreadable) {
+        reply.routed = false
+        reply.status = 'delivery-unknown'
+        reply.routeError = evidence.eventsError ?? evidence.stateError ?? 'native reply evidence unreadable'
+        persist()
+        return { accepted: false, duplicate: false, routed: false, needsVerification: true, exchangeId, status: reply.status, error: reply.routeError }
+      }
+    }
+    reply.routeAttempts = (reply.routeAttempts ?? 0) + 1
+    reply.lastTargetSessionId = reply.toSessionId
     const outcome = await deliver(requestId, reply.toSessionId, '[HIVE-EXCHANGE-REPLY]', payload)
+    assertCurrentEpoch(opEpoch)
     reply.replyRequestId = requestId
     reply.routed = outcome.delivered
     reply.status = outcome.delivered ? 'routed-to-origin' : outcome.status
@@ -581,27 +760,53 @@ export function createExchangeService({ ctx, store, stateDir, executionStore, in
   }
 
   async function handleTargetAssistant(sessionId, event, envelopes) {
+    const opEpoch = epoch
     for (const envelope of envelopes) {
+      assertCurrentEpoch(opEpoch)
       const exchangeId = typeof envelope.exchangeId === 'string' ? envelope.exchangeId : ''
       const exchange = ledger.exchanges[exchangeId]
-      if (exchange === undefined || exchange.targetSessionId !== sessionId) {
+      if (exchange === undefined || exchange.targetSessionId !== sessionId || !isCurrentExchangeTarget({ store, executionStore, intakeStore, space: spaceById(exchange.spaceId), exchange, sessionId })) {
         ledger.orphanReplies.push({ observedAt: new Date().toISOString(), spaceId: exchange?.spaceId ?? null, targetSessionId: sessionId, exchangeId, ownerEventSeq: event.seq })
         persist()
         continue
       }
-      if (!sessionLiveInSpace(spaceById(exchange.spaceId), sessionId) || !sessionLiveInSpace(spaceById(exchange.spaceId), exchange.originSessionId)) {
+      const exchangeSpace = spaceById(exchange.spaceId)
+      const currentOrigin = resolveExchangeOriginSession({ store, executionStore, intakeStore, space: exchangeSpace, exchange })
+      if (!sessionLiveInSpace(exchangeSpace, sessionId) || !currentOrigin || !sessionLiveInSpace(exchangeSpace, currentOrigin)) {
         ledger.orphanReplies.push({ observedAt: new Date().toISOString(), spaceId: exchange.spaceId, targetSessionId: sessionId, exchangeId, ownerEventSeq: event.seq, staleEnd: true })
         persist()
         continue
       }
+      if (typeof envelope.ticket === 'string' && envelope.ticket.trim() !== '' && !sameTicket(envelope.ticket.trim(), exchange.ticket)) {
+        ledger.orphanReplies.push({ observedAt: new Date().toISOString(), spaceId: exchange.spaceId, targetSessionId: sessionId, exchangeId, ownerEventSeq: event.seq, reason: 'ticket-mismatch' })
+        persist()
+        continue
+      }
+      const replyCommit = typeof envelope.version?.commit === 'string' && envelope.version.commit.trim() !== '' ? envelope.version.commit.trim() : null
+      const expectedCommit = typeof exchange.version?.commit === 'string' && exchange.version.commit.trim() !== '' ? exchange.version.commit.trim() : null
+      if (replyCommit !== null && expectedCommit !== null && replyCommit !== expectedCommit) {
+        ledger.orphanReplies.push({ observedAt: new Date().toISOString(), spaceId: exchange.spaceId, targetSessionId: sessionId, exchangeId, ownerEventSeq: event.seq, reason: 'version-mismatch' })
+        persist()
+        continue
+      }
+      if (typeof envelope.answer !== 'string' || envelope.answer.trim() === '') {
+        ledger.orphanReplies.push({ observedAt: new Date().toISOString(), spaceId: exchange.spaceId, targetSessionId: sessionId, exchangeId, ownerEventSeq: event.seq, reason: 'empty-answer' })
+        persist()
+        continue
+      }
       if (ledger.replies[exchangeId] !== undefined) {
+        if (ledger.replies[exchangeId].fromSessionId !== sessionId) {
+          ledger.orphanReplies.push({ observedAt: new Date().toISOString(), spaceId: exchange.spaceId, targetSessionId: sessionId, exchangeId, ownerEventSeq: event.seq, reason: 'reply-sender-mismatch' })
+          persist()
+          continue
+        }
         if (ledger.replies[exchangeId].routed !== true) await routeReplyInner(exchangeId)
         continue
       }
       const verdict = VERDICTS.has(envelope.verdict) ? envelope.verdict : 'unverifiable'
       const reply = {
         replyId: `reply:${exchangeId}`, exchangeId, spaceId: exchange.spaceId,
-        fromSessionId: sessionId, toSessionId: exchange.originSessionId,
+        fromSessionId: sessionId, toSessionId: currentOrigin,
         answer: typeof envelope.answer === 'string' ? envelope.answer : '',
         verdict, evidence: normalizeEvidence(envelope.evidence),
         ownerEventSeq: event.seq, observedAt: new Date().toISOString(), routed: false, status: 'pending-route',
@@ -613,7 +818,9 @@ export function createExchangeService({ ctx, store, stateDir, executionStore, in
       const compatible = contractStatus === 'pending' || (verdict === 'accepted' && contractStatus === 'accepted') || (verdict === 'rejected' && contractStatus === 'rejected') || verdict === 'needs-escalation'
       // Only a verified request that reached this native target, with both ends still registered,
       // a clear verdict and a compatible contractStatus, may touch the original ticket.
-      const canUpdate = requestDeliveredToTarget(exchange) && sessionLiveInSpace(spaceById(exchange.spaceId), exchange.originSessionId) && verdict !== 'unverifiable' && compatible
+      const verifiedDelivery = await verifyRequestDeliveredToTarget(exchange)
+      assertCurrentEpoch(opEpoch)
+      const canUpdate = verifiedDelivery && sessionLiveInSpace(exchangeSpace, currentOrigin) && verdict !== 'unverifiable' && compatible
       if (exchange.contract !== null) {
         if (!canUpdate) {
           // Keep the evidence but never let an unverifiable/early/stale reply mark the ticket.
@@ -749,11 +956,127 @@ export function createExchangeService({ ctx, store, stateDir, executionStore, in
   }
 
   return {
-    submitExchange(input) { return enqueue(() => submitExchangeLocked(input)) },
-    deliverScopeAdjustmentNotifications(input) { return enqueue(() => deliverScopeAdjustmentNotificationsLocked(input)) },
+    clearAll() {
+      epoch += 1
+      ledger = { version: 1, exchanges: {}, replies: {}, escalations: [], orphanReplies: [] }
+      persist()
+    },
+    async reconcileInFlight({ spaceId, signal } = {}) {
+      const opEpoch = epoch
+      const space = spaceById(spaceId)
+      const exchanges = Object.values(ledger.exchanges).filter(item => item.spaceId === spaceId)
+      const items = []
+      let mutated = false
+      for (const exchange of exchanges) {
+        const evidence = await findRequestEvidence({
+          liveSession: ctx.sessions?.get?.(exchange.targetSessionId) ?? null,
+          sessionController: ctx.sessionController,
+          sessionId: exchange.targetSessionId,
+          requestId: exchange.requestId,
+          signal,
+        })
+        if (opEpoch !== epoch) break
+        if (evidence.found && exchange.delivered !== true) {
+          exchange.delivered = true
+          if (exchange.status !== 'replied' && exchange.status !== 'reply-routed') exchange.status = 'delivered'
+          exchange.deliveryError = null
+          exchange.deliveryNote = 'reconciled via native request evidence'
+          exchange.updatedAt = new Date().toISOString()
+          mutated = true
+        }
+        const targetCurrent = isCurrentExchangeTarget({ store, executionStore, intakeStore, space, exchange, sessionId: exchange.targetSessionId })
+        const currentOrigin = resolveExchangeOriginSession({ store, executionStore, intakeStore, space, exchange })
+        const reply = ledger.replies[exchange.exchangeId] ?? null
+        let replyEvidence = null
+        let observedUnrecordedReply = false
+        if (reply) {
+          const replyReqId = reply.replyRequestId ?? `hive:exchange-reply:${exchange.exchangeId}`
+          replyEvidence = await findRequestEvidence({
+            liveSession: ctx.sessions?.get?.(reply.toSessionId) ?? null,
+            sessionController: ctx.sessionController,
+            sessionId: reply.toSessionId,
+            requestId: replyReqId,
+            signal,
+          })
+          if (opEpoch !== epoch) break
+          if (replyEvidence.found && reply.routed !== true) {
+            reply.replyRequestId = replyReqId
+            reply.routed = true
+            reply.status = 'routed-to-origin'
+            reply.routeError = null
+            reply.routeNote = 'reconciled via native reply evidence'
+            reply.routedAt = reply.routedAt ?? new Date().toISOString()
+            exchange.status = 'reply-routed'
+            mutated = true
+          }
+        } else {
+          const foundReply = await findReplyEvidence({
+            liveSession: ctx.sessions?.get?.(exchange.targetSessionId) ?? null,
+            sessionController: ctx.sessionController,
+            sessionId: exchange.targetSessionId,
+            marker: 'HIVE-EXCHANGE-REPLY',
+            idField: 'exchangeId',
+            idValue: exchange.exchangeId,
+            signal,
+            validate: ({ envelope, event, seq }) => {
+              if (!envelope || typeof envelope !== 'object') return { valid: false, reason: 'invalid-envelope' }
+              if (typeof envelope.answer !== 'string' || envelope.answer.trim() === '') return { valid: false, reason: 'empty-answer' }
+              const replyTicket = typeof envelope.ticket === 'string' ? envelope.ticket.trim() : ''
+              if (replyTicket !== '' && !sameTicket(replyTicket, exchange.ticket)) return { valid: false, reason: 'ticket-mismatch' }
+              const replyCommit = typeof envelope.version?.commit === 'string' && envelope.version.commit.trim() !== '' ? envelope.version.commit.trim() : null
+              const expectedCommit = typeof exchange.version?.commit === 'string' && exchange.version.commit.trim() !== '' ? exchange.version.commit.trim() : null
+              if (replyCommit !== null && expectedCommit !== null && replyCommit !== expectedCommit) return { valid: false, reason: 'version-mismatch' }
+              if (ledger.orphanReplies.some(item => item.exchangeId === exchange.exchangeId && item.ownerEventSeq === (seq ?? event?.seq))) return { valid: false, reason: 'rejected-orphan' }
+              if (!targetCurrent) return { valid: false, reason: 'target-not-current' }
+              return { valid: true }
+            },
+          })
+          observedUnrecordedReply = foundReply.found === true
+        }
+        const deliveryFound = exchange.delivered === true || evidence.found === true
+        const replyFound = Boolean(reply?.routed === true || replyEvidence?.found === true || observedUnrecordedReply)
+        const state = classifyInFlight({
+          deliveryFound,
+          deliveryProvenAbsent: evidence.provenAbsent === true,
+          replyFound,
+        })
+        items.push({
+          kind: 'exchange',
+          id: exchange.exchangeId,
+          ticket: exchange.ticket,
+          requestId: exchange.requestId,
+          replyRequestId: reply ? (reply.replyRequestId ?? `hive:exchange-reply:${exchange.exchangeId}`) : null,
+          originSessionId: exchange.originSessionId,
+          currentOriginSessionId: currentOrigin ?? null,
+          targetSessionId: exchange.targetSessionId,
+          targetCurrent,
+          retiredTarget: !targetCurrent,
+          observedUnrecordedReply,
+          status: exchange.status,
+          ...state,
+          canResend: state.canResend && targetCurrent,
+          evidence,
+          replyEvidence,
+        })
+      }
+      if (mutated && opEpoch === epoch) persist()
+      return {
+        spaceId,
+        checkedAt: new Date().toISOString(),
+        counts: {
+          undelivered: items.filter(i => i.stage === 'undelivered').length,
+          awaitingReply: items.filter(i => i.stage === 'awaiting-reply').length,
+          answered: items.filter(i => i.stage === 'answered').length,
+          needsVerification: items.filter(i => i.needsVerification === true).length,
+        },
+        items,
+      }
+    },
+    submitExchange(input) { return enqueue(() => submitExchangeLocked(input)).catch(err => { if (err?.code === 'CLEARED') return { accepted: false, cleared: true, delivered: false, escalated: false, status: 'cleared' }; throw err }) },
+    deliverScopeAdjustmentNotifications(input) { return enqueue(() => deliverScopeAdjustmentNotificationsLocked(input)).catch(err => { if (err?.code === 'CLEARED') return { cleared: true, delivered: [], errors: [], pending: [] }; throw err }) },
     retryReply({ spaceId, exchangeId }) {
       if (!ledger.exchanges[exchangeId] || ledger.exchanges[exchangeId].spaceId !== spaceId) throw new ExchangeError('REPLY_NOT_FOUND', `答复记录不存在：${exchangeId}`)
-      return enqueue(() => routeReplyInner(exchangeId))
+      return enqueue(() => routeReplyInner(exchangeId)).catch(err => { if (err?.code === 'CLEARED') return { accepted: false, cleared: true, routed: false, status: 'cleared' }; throw err })
     },
     getStatus(spaceId) {
       const space = spaceById(spaceId)

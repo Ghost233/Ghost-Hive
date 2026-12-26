@@ -26,6 +26,7 @@ registerHooks({
 })
 const { HiveRemoteService, listWorkspaceBranches } = await import('../plugin/dsh-ghost-hive/lib/service.js')
 const { remoteMethods } = await import('@deepseek-ai/dsh-typert-protocol')
+const { TypertGatewayService } = await import('@deepseek-ai/dsh-api-gateway')
 
 function makeGitRepo(dir, branch = 'dev') {
   fs.mkdirSync(dir, { recursive: true })
@@ -52,8 +53,23 @@ function harness() {
 
 test('HiveRemoteService exposes valid plain-JS Remote markers for Gateway source-mode discovery', () => {
   const markers = remoteMethods(Object.create(HiveRemoteService.prototype))
-  assert.deepEqual(markers.map(m => m.method), ['snapshot', 'inspectWorkspace', 'branches', 'createSpace', 'updateSpace', 'managerChat', 'deleteSpace', 'enableHomeRepo', 'bindWorkspace', 'setRepoDescriptionInitOnBind', 'updateRepository', 'board', 'capacity', 'setCapacityDefault', 'setCapacityOverride', 'setReviewCapacityDefault', 'setReviewCapacityOverride', 'setCapacityPaused', 'stopIssue', 'continueIssue', 'taskDetail', 'adjustTaskPriority', 'inbox', 'handoff', 'inboxDecide', 'inboxMarkRead', 'onboarding', 'completeOnboarding', 'skipOnboarding', 'capabilities', 'markInboxRead', 'actionAuthorization'])
+  assert.deepEqual(markers.map(m => m.method), ['snapshot', 'inspectWorkspace', 'branches', 'createSpace', 'updateSpace', 'managerChat', 'managerHandoverStatus', 'managerHandover', 'managerConfigure', 'managerBrief', 'managerOldSession', 'managerResultArrive', 'managerResults', 'managerResultDeliver', 'managerRecover', 'managerRecoverSession', 'managerRecoveryStatus', 'ownerHandoverStatus', 'ownerHandover', 'ownerConfigure', 'ownerBrief', 'ownerOldSession', 'ownerConsultations', 'ownerRecover', 'ownerRecoverSession', 'ownerRecoveryStatus', 'deleteSpace', 'enableHomeRepo', 'bindWorkspace', 'setRepoDescriptionInitOnBind', 'updateRepository', 'board', 'capacity', 'setCapacityDefault', 'setCapacityOverride', 'setReviewCapacityDefault', 'setReviewCapacityOverride', 'setCapacityPaused', 'stopIssue', 'continueIssue', 'taskDetail', 'adjustTaskPriority', 'inbox', 'handoff', 'inboxDecide', 'inboxMarkRead', 'onboarding', 'completeOnboarding', 'skipOnboarding', 'capabilities', 'markInboxRead', 'actionAuthorization'])
   for (const marker of markers) assert.equal(marker.invocation.kind, 'direct')
+})
+
+test('real Gateway SRC signature registration accepts every HiveRemoteService Remote method', () => {
+  const service = Object.create(HiveRemoteService.prototype)
+  const gateway = Object.assign(Object.create(TypertGatewayService.prototype), {
+    ctx: { typert: { lookups: { definitions: () => [] }, contexts: { getHost: () => undefined } } },
+  })
+  const binding = { service, serviceKey: 'hiveRemote', namespace: 'hive' }
+  for (const marker of remoteMethods(service)) {
+    const endpoint = `hive/${marker.method}`
+    const descriptor = gateway.srcDescriptor(binding, marker, marker.method, endpoint)
+    assert.equal(descriptor.namespace, 'hive', endpoint)
+    assert.equal(descriptor.method, marker.method, endpoint)
+    assert.equal(descriptor.parameters.every(parameter => parameter.source === 'json'), true, endpoint)
+  }
 })
 
 test('manager chat creates once on coordination workspace and honors prior claims and membership', async () => {

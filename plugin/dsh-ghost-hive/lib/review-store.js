@@ -94,10 +94,11 @@ function validateTests(tests) {
   }
 }
 
-function validateRound(round, index) {
+function validateRound(round, index, lineage) {
   const number = index + 1
   if (!round || round.round !== number) invalid('round sequence')
   if (!isCommit(round.candidateCommit)) invalid('round candidate commit')
+  if (round.executorSessionId !== undefined && (!isNonEmptyString(round.executorSessionId) || !lineage.has(round.executorSessionId))) invalid('round executor session')
   if (!isNonEmptyString(round.reviewedAt)) invalid('round reviewedAt')
   if (!isNonEmptyString(round.reviewerSessionId)) invalid('round reviewer')
   if (!Array.isArray(round.changedFiles)) invalid('round changed files')
@@ -105,6 +106,10 @@ function validateRound(round, index) {
   validateFindings(round.findings)
   validateTests(round.tests)
   if (!Array.isArray(round.skills)) invalid('round skills')
+  for (const entry of round.tests) {
+    if (!lineage.has(entry.native.sessionId)) invalid('test evidence outside executor lineage')
+    if (round.executorSessionId !== undefined && entry.native.sessionId !== round.executorSessionId) invalid('test evidence outside round executor')
+  }
   if (round.verdict !== 'pass' && round.verdict !== 'fail') invalid('round verdict')
   if (round.verdict === 'pass') {
     if (round.findings.length > 0) invalid('pass with findings')
@@ -113,26 +118,30 @@ function validateRound(round, index) {
     if (REVIEW_AXES.some(key => round.axes[key].checked !== true)) invalid('pass with unchecked axis')
   }
   if (!Array.isArray(round.fixAttempts)) invalid('fix attempts')
-  const keys = new Set()
-  let acceptedIndex = -1
-  round.fixAttempts.forEach((attempt, attemptIndex) => {
+  const keyBySession = new Map()
+  const acceptedBySession = new Map()
+  let lastAccepted = null
+  round.fixAttempts.forEach(attempt => {
     if (!attempt || !isNonEmptyString(attempt.at) || !isNonEmptyString(attempt.deliveryId) || !FIX_OUTCOMES.has(attempt.outcome)) invalid('fix attempt')
-    if (!isNonEmptyString(attempt.sessionId)) invalid('fix attempt session')
+    if (!isNonEmptyString(attempt.sessionId) || !lineage.has(attempt.sessionId)) invalid('fix attempt session')
     if (attempt.detail !== null && typeof attempt.detail !== 'string') invalid('fix attempt detail')
-    keys.add(attempt.deliveryId)
+    if (acceptedBySession.has(attempt.sessionId)) invalid('fix attempt after acceptance')
+    const priorKey = keyBySession.get(attempt.sessionId)
+    if (priorKey !== undefined && priorKey !== attempt.deliveryId) invalid('fix delivery key changed within a session')
     if (ACCEPTED_FIX.has(attempt.outcome)) {
-      if (acceptedIndex >= 0) invalid('duplicate accepted fix')
-      acceptedIndex = attemptIndex
+      if (acceptedBySession.has(attempt.sessionId)) invalid('duplicate accepted fix')
+      acceptedBySession.set(attempt.sessionId, attempt.deliveryId)
+      lastAccepted = attempt
+    } else {
+      keyBySession.set(attempt.sessionId, attempt.deliveryId)
     }
   })
-  if (keys.size > 1) invalid('fix delivery key changed within a round')
-  if (acceptedIndex >= 0 && acceptedIndex !== round.fixAttempts.length - 1) invalid('fix attempt after acceptance')
   if (round.fixRequest !== null) {
     const fix = round.fixRequest
     if (!isNonEmptyString(fix.at) || !isNonEmptyString(fix.deliveryId) || !isNonEmptyString(fix.sessionId) || !ACCEPTED_FIX.has(fix.status)) invalid('fix request')
-    const last = round.fixAttempts.at(-1)
-    if (!last || last.deliveryId !== fix.deliveryId || last.outcome !== fix.status || last.sessionId !== fix.sessionId) invalid('fix request without accepted attempt')
-  } else if (acceptedIndex >= 0) {
+    if (!lineage.has(fix.sessionId)) invalid('fix request session')
+    if (!lastAccepted || lastAccepted.deliveryId !== fix.deliveryId || lastAccepted.outcome !== fix.status || lastAccepted.sessionId !== fix.sessionId) invalid('fix request without accepted attempt')
+  } else if (lastAccepted !== null) {
     invalid('accepted fix without request')
   }
   validateAutoFix(round.autoFix)
@@ -166,7 +175,7 @@ function validateAutoFix(autoFix) {
 }
 
 function executorLineupOf(record) {
-  return [record.executorSessionId, ...(record.executorTransfers ?? []).map(entry => entry.toSessionId)]
+  return [...executorLineageOf(record)]
 }
 
 /** All formal reviewers recorded on this review in handoff order (former -> current). */
@@ -211,6 +220,17 @@ function validateManualChange(entry) {
   }
 }
 
+function executorLineageOf(record) {
+  const lineage = new Set([record.executorSessionId])
+  for (const transfer of record.executorTransfers ?? []) { lineage.add(transfer.fromSessionId); lineage.add(transfer.toSessionId) }
+  return lineage
+}
+
+/** The session that owns the current candidate (the pre-handover executor if unset). */
+function candidateOwnerOf(record) {
+  return isNonEmptyString(record?.currentCandidate?.ownerSessionId) ? record.currentCandidate.ownerSessionId : record.executorSessionId
+}
+
 function validateDocument(document) {
   if (!document || document.version !== 1 || !Array.isArray(document.reviews)) invalid('unsupported format')
   const ids = new Set()
@@ -222,6 +242,7 @@ function validateDocument(document) {
     if (record.issueKey !== `${record.repoKey}#${record.number}`) invalid('issue key mismatch')
     if (!isNonEmptyString(record.executionId)) invalid('missing execution id')
     if (!isNonEmptyString(record.executorSessionId)) invalid('missing executor session')
+    const executorLineage = executorLineageOf(record)
     if (!isNonEmptyString(record.worktreePath) || !isNonEmptyString(record.branch) || !isCommit(record.baseCommit)) invalid('missing candidate scene')
     if (!record.requirements || !isNonEmptyString(record.requirements.source) || !isNonEmptyString(record.requirements.title) || !isNonEmptyString(record.requirements.body)) invalid('requirements')
     if (!record.reviewer || !isNonEmptyString(record.reviewer.sessionId)) invalid('reviewer')
@@ -274,14 +295,14 @@ function validateDocument(document) {
     if (!Array.isArray(record.rounds) || record.rounds.length > MAX_REVIEW_ROUNDS) invalid('rounds')
     if (record.executorTransfers !== undefined) {
       if (!Array.isArray(record.executorTransfers)) invalid('executor transfers')
-      const lineup = [record.executorSessionId]
+      const lineup = [record.executorTransfers[0]?.fromSessionId ?? record.executorSessionId]
       for (const transfer of record.executorTransfers) {
         if (!transfer || !isNonEmptyString(transfer.at) || !isNonEmptyString(transfer.fromSessionId) || !isNonEmptyString(transfer.toSessionId)) invalid('executor transfer')
         if (transfer.fromSessionId !== lineup.at(-1) || lineup.includes(transfer.toSessionId)) invalid('executor transfer chain')
         if (!isNonEmptyString(transfer.executionId) || !Array.isArray(transfer.lineage) || transfer.lineage.some(item => !isNonEmptyString(item)) || !transfer.lineage.includes(transfer.toSessionId)) invalid('executor transfer evidence')
         lineup.push(transfer.toSessionId)
       }
-      if (record.activeExecutorSessionId !== lineup.at(-1)) invalid('active executor mismatch')
+      if (record.activeExecutorSessionId !== lineup.at(-1) || record.executorSessionId !== lineup.at(-1)) invalid('active executor mismatch')
     } else if (record.activeExecutorSessionId !== undefined && record.activeExecutorSessionId !== record.executorSessionId) {
       invalid('active executor without transfer')
     }
@@ -296,7 +317,7 @@ function validateDocument(document) {
       if (pending.scope !== null && (!pending.scope || !Array.isArray(pending.scope.staleTests) || !Array.isArray(pending.scope.touchedFindings) || !Array.isArray(pending.scope.untouchedFindings))) invalid('reverification scope')
       if (typeof pending.note !== 'string') invalid('reverification note')
     }
-    record.rounds.forEach(validateRound)
+    record.rounds.forEach((round, index) => validateRound(round, index, executorLineage))
     const executorLineup = executorLineupOf(record)
     if (reviewerLineup.some(id => executorLineup.includes(id))) invalid('reviewer equals executor')
     for (const round of record.rounds) {
@@ -305,9 +326,6 @@ function validateDocument(document) {
       if (round.fixRequest && !executorLineup.includes(round.fixRequest.sessionId)) invalid('fix request outside the registered executor lineup')
       if (round.tests.some(entry => !executorLineup.includes(entry.native.sessionId) || entry.native.cwd !== record.worktreePath)) invalid('test evidence outside the candidate scene')
       if (round.autoFix && !executorLineup.includes(round.autoFix.targetSessionId)) invalid('auto fix outside the registered executor lineup')
-      if (round.fixRequest && round.autoFix && round.autoFix.status === 'started') {
-        // Auto-sent rounds keep the original accepted request alongside started evidence.
-      }
     }
     for (let index = 1; index < record.rounds.length; index += 1) {
       if (record.rounds[index - 1].verdict === 'pass') invalid('round after pass')
@@ -542,6 +560,7 @@ export function openReviewStore(filePath) {
       const round = {
         round: roundNumber,
         candidateCommit: existing.currentCandidate.commit,
+        executorSessionId: candidateOwnerOf(existing),
         changedFiles: [...changedFiles],
         reviewedAt: now,
         reviewerSessionId,
@@ -576,12 +595,13 @@ export function openReviewStore(filePath) {
       const existing = byId(id)
       const round = existing.rounds.at(-1)
       if (!round) throw new ReviewStoreError('REVIEW_ROUND_MISSING', '没有可记录的修复轮次。')
-      if (round.fixRequest !== null) throw new ReviewStoreError('FIX_ALREADY_ACCEPTED', `本轮修复已按 ${round.fixRequest.deliveryId} 交付；同一稳定键不再重送。`)
-      if (!executorLineupOf(existing).includes(sessionId)) throw new ReviewStoreError('FIX_NOT_TO_EXECUTOR', `修复只能交回已登记的执行会话（当前 ${existing.activeExecutorSessionId ?? existing.executorSessionId}），实际 ${sessionId}。`)
+      if (sessionId !== (existing.activeExecutorSessionId ?? existing.executorSessionId)) throw new ReviewStoreError('FIX_NOT_TO_EXECUTOR', `修复只能交回当前执行会话 ${(existing.activeExecutorSessionId ?? existing.executorSessionId)}，实际 ${sessionId}；旧任不能再操作该工单。`)
+      if (round.fixRequest !== null && round.fixRequest.sessionId === sessionId) throw new ReviewStoreError('FIX_ALREADY_ACCEPTED', `本轮修复已按 ${round.fixRequest.deliveryId} 交付；同一稳定键不再重送。`)
       if (!isNonEmptyString(deliveryId)) throw new ReviewStoreError('DELIVERY_REQUIRED', '缺少修复投递的稳定键。')
       if (!FIX_OUTCOMES.has(outcome)) throw new ReviewStoreError('INVALID_FIX_OUTCOME', `未知的修复投递结果：${outcome}`)
-      const prior = round.fixAttempts.at(-1)
-      if (prior && prior.deliveryId !== deliveryId) throw new ReviewStoreError('FIX_DELIVERY_KEY_MISMATCH', `本轮已使用稳定键 ${prior.deliveryId}，不能改用 ${deliveryId}。`)
+      if (round.fixAttempts.some(attempt => attempt.deliveryId === deliveryId && attempt.sessionId !== sessionId)) throw new ReviewStoreError('FIX_DELIVERY_KEY_SUPERSEDED', `稳定键 ${deliveryId} 已属于交接前的执行会话，不能复用为现任投递键。`)
+      const prior = round.fixAttempts.filter(attempt => attempt.sessionId === sessionId).at(-1)
+      if (prior && prior.deliveryId !== deliveryId) throw new ReviewStoreError('FIX_DELIVERY_KEY_MISMATCH', `当前执行会话本轮已使用稳定键 ${prior.deliveryId}，不能改用 ${deliveryId}。`)
       const now = new Date().toISOString()
       const next = structuredClone(document)
       const target = next.reviews.find(item => item.id === id).rounds.at(-1)
@@ -592,7 +612,7 @@ export function openReviewStore(filePath) {
       return structuredClone(next.reviews.find(item => item.id === id))
     },
     /** Record a formal executor handoff proven by the execution session lineage; only the new executor handles later rounds. */
-    recordExecutorTransfer(id, { toSessionId, executionId, lineage }) {
+    recordExecutorTransfer(id, { toSessionId, executionId, lineage, at = new Date().toISOString(), handoverId = null, reason = '' }) {
       const existing = byId(id)
       const current = existing.activeExecutorSessionId ?? existing.executorSessionId
       if (!isNonEmptyString(toSessionId)) throw new ReviewStoreError('EXECUTOR_REQUIRED', '缺少接任执行会话。')
@@ -601,13 +621,14 @@ export function openReviewStore(filePath) {
       if (!isNonEmptyString(executionId) || !Array.isArray(lineage) || !lineage.includes(toSessionId) || !lineage.includes(existing.executorSessionId)) {
         throw new ReviewStoreError('EXECUTOR_TRANSFER_UNVERIFIED', '缺少执行会话血缘证据，不能把修复交给未经核实的接任者。')
       }
-      if (current !== existing.executorSessionId && !lineage.includes(current)) {
-        throw new ReviewStoreError('EXECUTOR_TRANSFER_UNVERIFIED', '接任链未覆盖当前执行会话。')
+      if (executionId !== existing.executionId || lineage.at(-1) !== toSessionId || executorLineageOf(existing).has(toSessionId)) {
+        throw new ReviewStoreError('EXECUTOR_TRANSFER_UNVERIFIED', '接任链与执行登记不匹配。')
       }
-      const now = new Date().toISOString()
+      const now = at
       const next = structuredClone(document)
       const target = next.reviews.find(item => item.id === id)
-      target.executorTransfers = [...(target.executorTransfers ?? []), { at: now, fromSessionId: current, toSessionId, executionId, lineage: [...lineage] }]
+      target.executorTransfers = [...(target.executorTransfers ?? []), { at: now, fromSessionId: current, toSessionId, executionId, lineage: [...lineage], reason: String(reason), ...(handoverId ? { handoverId } : {}) }]
+      target.executorSessionId = toSessionId
       target.activeExecutorSessionId = toSessionId
       target.updatedAt = now
       commit(next)
@@ -793,6 +814,19 @@ export function openReviewStore(filePath) {
       target.updatedAt = now
       commit(next)
       return structuredClone(target)
+    },
+    /**
+     * Transfer only the executor responsibility of ONE review to the verified new
+     * session. The candidate, all rounds and every old test's native source stay
+     * untouched; only the current executor and append-only history change.
+     */
+    transferExecutor(id, { toSessionId, at = new Date().toISOString(), handoverId = null, reason = '', fromSessionId = null }) {
+      const existing = byId(id)
+      if (!isNonEmptyString(toSessionId) || toSessionId === existing.executorSessionId) throw new ReviewStoreError('REVIEW_EXECUTOR_INVALID', '接任执行会话无效或与原执行会话相同。')
+      if (fromSessionId !== null && existing.executorSessionId !== fromSessionId) throw new ReviewStoreError('REVIEW_EXECUTOR_MISMATCH', `审查 ${id} 当前执行会话为 ${existing.executorSessionId}，与交接来源 ${fromSessionId} 不一致。`)
+      return this.recordExecutorTransfer(id, { toSessionId, at, handoverId, reason, executionId: existing.executionId,
+        lineage: [...executorLineageOf(existing), toSessionId],
+      }).record
     },
     /** Accept a fixed candidate for the next review round; never reuses the previous commit. */
     beginNextRound(id, { candidateCommit, ownerSessionId = null }) {

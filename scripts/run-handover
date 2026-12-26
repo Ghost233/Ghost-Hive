@@ -1,0 +1,59 @@
+#!/usr/bin/env node
+// Isolated execution/handover acceptance runner for Ghost Hive #177.
+// Runs the handover fixture suite plus regression suites and verifies that the
+// plugin package actually ships lib/handover modules and the wired entry.
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { execFileSync } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
+
+const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+function run(label, command, args, cwd) {
+  process.stdout.write(`\n== ${label} ==\n`)
+  try {
+    const out = execFileSync(command, args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 300_000, maxBuffer: 16 * 1024 * 1024 })
+    process.stdout.write(out)
+    return { code: 0, out }
+  } catch (error) {
+    process.stdout.write(String(error?.stdout ?? ''))
+    process.stderr.write(String(error?.stderr ?? error?.message ?? error))
+    return { code: typeof error?.status === 'number' ? error.status : 1, out: String(error?.stdout ?? '') }
+  }
+}
+
+const repo = REPO
+const tests = [
+  'tests/handover/handover.test.mjs',
+  'tests/handover/authorization.test.mjs',
+  'tests/handover/plugin-entry.test.mjs',
+  'tests/execution.test.mjs',
+  'tests/review.test.mjs',
+  'tests/recovery.test.mjs',
+]
+const testRun = run('handover + regression tests', process.execPath, ['--test', ...tests], repo)
+if (testRun.code !== 0) process.exit(testRun.code)
+
+const pluginDir = path.join(repo, 'plugin', 'dsh-ghost-hive')
+const npmCache = fs.mkdtempSync(path.join(os.tmpdir(), 'hive-handover-npm-'))
+let pack
+let remaining = 1
+try {
+  pack = run('package dry-run', 'npm', ['pack', '--dry-run', '--json', '--ignore-scripts', '--cache', npmCache], pluginDir)
+  remaining = pack.code
+} finally {
+  fs.rmSync(npmCache, { recursive: true, force: true })
+}
+if (remaining !== 0) process.exit(remaining)
+let packed
+try { packed = JSON.parse(pack.out) } catch { process.stderr.write('cannot parse npm pack output\n'); process.exit(1) }
+const packEntries = Array.isArray(packed) ? packed : Object.values(packed ?? {})
+const packInfo = packEntries[0] ?? {}
+const files = new Set((packInfo.files ?? []).map(file => file.path))
+const required = ['index.js', 'package.json', 'lib/handover/index.js', 'lib/handover/handover.js', 'lib/execution.js', 'lib/execution-store.js', 'lib/review.js', 'lib/review-store.js']
+const missing = required.filter(file => !files.has(file))
+if (missing.length > 0) {
+  process.stderr.write(`package is missing files: ${missing.join(', ')}\n`)
+  process.exit(1)
+}
+process.stdout.write(`\npackage ok: ${packInfo.filename ?? 'dry-run'} contains ${required.length} required handover/execution/review modules\n`)

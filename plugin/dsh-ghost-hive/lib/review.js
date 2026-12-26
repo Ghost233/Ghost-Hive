@@ -10,6 +10,7 @@ import { standaloneReviewSnapshot } from './standalone/model.js'
 import { assertIndependentParticipant } from './review/independence.js'
 import { allSpaceRepos } from './multi-repo.js'
 import { assertReviewContextBound, reviewContextBoundary, reviewerContinuity } from './review/continuity.js'
+import { findRequestEvidence } from './routing/index.js'
 
 const execFileAsync = promisify(execFile)
 const reviewChains = new Map()
@@ -365,12 +366,13 @@ export function observeReviewTestRuns({ ctx, executionStore, canRecord, exec = e
       || (args.workdir !== undefined && typeof args.workdir !== 'string') || args.run_in_background || args.sandbox_permissions) return next()
     if (!args.description?.startsWith?.('[HIVE-TEST] ') && !testCommandMarker.test(args.command)) return next()
     if (testCommandOf(args.command) === '') return next()
-    const execution = executionStore.getBySession(call.agent.id)
-    if (!execution?.worktreePath || !canRecord(execution.spaceId)) return next()
     const cwd = call.agent.session?.header?.cwd
     if (typeof cwd !== 'string') return next()
     const workdir = canonical(path.resolve(cwd, args.workdir ?? cwd))
-    if (!workdir || workdir !== canonical(execution.worktreePath)) return next()
+    if (!workdir) return next()
+    const execution = executionStore.getBySession(call.agent.id, workdir)
+    if (!execution?.worktreePath || !canRecord(execution.spaceId)) return next()
+    if (workdir !== canonical(execution.worktreePath)) return next()
     const rootName = call.parent ? 'run_code' : 'bash'
     const event = call.agent.session.snapshotEvents?.().findLast(entry => entry.type === 'tool/call'
       && entry.data.callId === call.rootCallId && entry.data.name === rootName)
@@ -721,6 +723,10 @@ export async function deliverReviewBriefing({ reviewStore, reviewId, deliver, co
     if (previous?.outcome !== 'unknown') reviewStore.recordBriefing(reviewId, { commit, round, deliveryId, sessionId, outcome: 'unknown', detail: '已登记投递，等待宿主回执。' })
     const receipt = await deliver({ sessionId, deliveryId, instruction, previousOutcome: previous?.outcome, issueKey: record.issueKey, reviewId, round, spaceId: record.spaceId })
     if (receipt?.sessionId !== sessionId) throw new ReviewError('BRIEFING_WRONG_SESSION', '审查简报回执不属于登记的审查者。')
+    const latestAfterBrief = reviewStore.getById(reviewId)
+    if (!latestAfterBrief || latestAfterBrief.currentCandidate.round !== round || latestAfterBrief.currentCandidate.commit !== commit || latestAfterBrief.reviewer.sessionId !== sessionId) {
+      throw new ReviewError('BRIEFING_VERSION_CHANGED', '审查简报投递期间轮次、候选或审查者已变更，已忽略迟到回执。')
+    }
     return reviewStore.recordBriefing(reviewId, { commit, round, deliveryId, sessionId, outcome: receipt.outcome, detail: receipt.detail ?? null })
   })
 }
@@ -759,8 +765,12 @@ export async function submitReviewRound({
       throw new ReviewError('MANUAL_CHANGE_UNACKNOWLEDGED', `审查期间候选从 ${record.currentCandidate.commit} 前进到 ${candidate.head}（${drift.manualCommits.length} 个登记外提交，按人工/来源不明修改保留，未覆盖、未重置）。请先运行 acknowledgeManualChanges 登记人工变更与复验范围，再对新候选提交；失效证据不再使用。`)
     }
     const changedFiles = await changedFilesBetween(exec, candidate.path, record.baseCommit, candidate.head)
+    const latestBeforeSubmit = reviewStore.getById(reviewId)
+    if (!latestBeforeSubmit || latestBeforeSubmit.currentCandidate.commit !== record.currentCandidate.commit || latestBeforeSubmit.currentCandidate.round !== record.currentCandidate.round || latestBeforeSubmit.executorSessionId !== record.executorSessionId) {
+      throw new ReviewError('REVIEW_STATE_CHANGED', '审查轮次提交期间执行者或候选版本已变更，已拒绝沿用旧状态提交。')
+    }
     const continuity = assertReviewContextBound({ reviewStore, record, reviewerSessionId })
-    const resolvedTests = resolveTests({ record, tests, nativeTestRuns })
+    const resolvedTests = resolveTests({ record: latestBeforeSubmit, tests, nativeTestRuns })
     const result = reviewStore.submitRound(reviewId, { reviewerSessionId, axes, findings, tests: resolvedTests, skills, changedFiles })
     const fixInstruction = result.release || result.loopStopped ? null : buildFixInstruction(result.record, result.round)
     return {
@@ -796,16 +806,21 @@ export async function submitReviewRound({
  * recorded as attempts but never settle the round. A stable key that already
  * settled is returned as-is instead of being sent twice.
  */
-export async function requestExecutorFix({ reviewStore, reviewId, deliveryId, deliver }) {
+export async function requestExecutorFix({ reviewStore, reviewId, deliveryId, deliver, sessionController = null, liveSession = null }) {
   return withReviewLock(reviewId, async () => {
     const record = reviewStore.getById(reviewId)
     if (!record) throw new ReviewError('REVIEW_NOT_FOUND', `审查登记不存在：${reviewId}`)
     // A stable key that already settled is returned from its own round, even after later rounds.
     const settled = [...record.rounds].reverse().find(item => item.fixRequest?.deliveryId === deliveryId)
-    if (settled) return { record, fixRequest: settled.fixRequest, resent: false }
+    if (settled) {
+      if (settled.fixRequest.sessionId !== record.executorSessionId) {
+        throw new ReviewError('FIX_DELIVERY_KEY_SUPERSEDED', `稳定键 ${deliveryId} 已属于交接前的执行会话 ${settled.fixRequest.sessionId}；旧任不能再操作该工单，请为新任执行会话 ${record.executorSessionId} 使用新的稳定 deliveryId。`)
+      }
+      return { record, fixRequest: settled.fixRequest, resent: false }
+    }
     const round = record.rounds.at(-1)
     if (!round) throw new ReviewError('REVIEW_ROUND_MISSING', '没有待修复的审查轮次。')
-    if (round.fixRequest !== null) {
+    if (round.fixRequest !== null && round.fixRequest.sessionId === currentExecutorOf(record)) {
       if (round.autoFix && round.autoFix.deliveryId === round.fixRequest.deliveryId) {
         return { record, fixRequest: round.fixRequest, resent: false, auto: true }
       }
@@ -818,35 +833,66 @@ export async function requestExecutorFix({ reviewStore, reviewId, deliveryId, de
     }
     if (record.status !== 'fix-requested') throw new ReviewError('FIX_NOT_REQUESTED', `审查当前状态为 ${record.status}，没有待交付的修复。`)
     if (typeof deliver !== 'function') throw new ReviewError('DELIVER_REQUIRED', '缺少把修复交回原执行会话的投递入口。')
-    const prior = round.fixAttempts.at(-1)
-    if (prior && prior.deliveryId !== deliveryId) throw new ReviewError('FIX_DELIVERY_KEY_MISMATCH', `本轮已使用稳定键 ${prior.deliveryId}，不能改用 ${deliveryId}。`)
+    if (round.fixAttempts.some(attempt => attempt.deliveryId === deliveryId && attempt.sessionId !== record.executorSessionId)) {
+      throw new ReviewError('FIX_DELIVERY_KEY_SUPERSEDED', `稳定键 ${deliveryId} 已属于交接前的执行会话，请为新任执行会话 ${record.executorSessionId} 使用新的稳定 deliveryId。`)
+    }
+    const prior = round.fixAttempts.filter(attempt => attempt.sessionId === record.executorSessionId).at(-1)
+    if (prior && prior.deliveryId !== deliveryId) throw new ReviewError('FIX_DELIVERY_KEY_MISMATCH', `当前执行会话本轮已使用稳定键 ${prior.deliveryId}，不能改用 ${deliveryId}。`)
+    const expectedSessionId = currentExecutorOf(record)
+    const expectedRound = round.round
+    const expectedCandidate = round.candidateCommit
+    if (prior && prior.deliveryId === deliveryId && (prior.outcome === 'unknown' || prior.outcome === 'error') && (sessionController || liveSession)) {
+      const evidence = await findRequestEvidence({ liveSession, sessionController, sessionId: expectedSessionId, requestId: deliveryId })
+      const latestAfterProbe = reviewStore.getById(reviewId)
+      if (!latestAfterProbe || latestAfterProbe.executorSessionId !== expectedSessionId) {
+        throw new ReviewError('FIX_EXECUTOR_CHANGED', `核对期间执行者已从 ${expectedSessionId} 切换为 ${latestAfterProbe?.executorSessionId ?? '未知'}；已拒绝旧会话核对结果。`)
+      }
+      if (evidence.found) {
+        const updated = reviewStore.recordFixAttempt(reviewId, { deliveryId, sessionId: expectedSessionId, outcome: 'observed', detail: 'confirmed via native request evidence without redelivery' })
+        return { record: updated, fixRequest: updated.rounds.at(-1).fixRequest, resent: false, reconciled: true }
+      }
+      if (evidence.unreadable) {
+        throw new ReviewError('FIX_DELIVERY_UNVERIFIED', `修复投递 ${deliveryId} 在原生会话 ${expectedSessionId} 的证据暂不可读，已暂缓重投。`)
+      }
+    }
     const instruction = buildFixInstruction(record, round)
-    const targetSessionId = record.activeExecutorSessionId ?? record.executorSessionId
     let delivered
     try {
       delivered = await deliver({
-        sessionId: targetSessionId,
+        sessionId: expectedSessionId,
         deliveryId,
         instruction,
         issueKey: record.issueKey,
         reviewId,
-        round: round.round,
+        round: expectedRound,
       })
     } catch (error) {
-      reviewStore.recordFixAttempt(reviewId, { deliveryId, sessionId: targetSessionId, outcome: 'error', detail: String(error?.message ?? error).slice(0, 1000) })
+      const latestOnError = reviewStore.getById(reviewId)
+      if (!latestOnError || latestOnError.executorSessionId !== expectedSessionId) {
+        throw new ReviewError('FIX_EXECUTOR_CHANGED', `投递异常期间执行者已从 ${expectedSessionId} 切换为 ${latestOnError?.executorSessionId ?? '未知'}；旧会话回执已忽略。`)
+      }
+      reviewStore.recordFixAttempt(reviewId, { deliveryId, sessionId: expectedSessionId, outcome: 'error', detail: String(error?.message ?? error).slice(0, 1000) })
       throw new ReviewError('FIX_DELIVERY_FAILED', `修复投递异常，未确认落地：${String(error?.message ?? error)}`)
     }
-    if (!delivered || delivered.sessionId !== targetSessionId) {
-      reviewStore.recordFixAttempt(reviewId, { deliveryId, sessionId: targetSessionId, outcome: 'rejected', detail: `actualSession=${delivered?.sessionId ?? 'unknown'}` })
-      throw new ReviewError('FIX_NOT_TO_EXECUTOR', `修复必须交回当前有效执行会话 ${targetSessionId}，实际 ${delivered?.sessionId ?? '未知'}；未视为已交付。`)
+    const latest = reviewStore.getById(reviewId)
+    if (!latest || latest.executorSessionId !== expectedSessionId) {
+      throw new ReviewError('FIX_EXECUTOR_CHANGED', `投递期间执行者已从 ${expectedSessionId} 切换为 ${latest?.executorSessionId ?? '未知'}；旧会话迟到回执已忽略，请为新任使用新的稳定 deliveryId。`)
+    }
+    const latestRound = latest.rounds.at(-1)
+    if (!latestRound || latestRound.round !== expectedRound || latestRound.candidateCommit !== expectedCandidate) {
+      throw new ReviewError('FIX_VERSION_CHANGED', `投递期间审查轮次或候选版本已变化（原第 ${expectedRound} 轮/${expectedCandidate}）；旧回执已忽略。`)
+    }
+    if (!delivered || delivered.sessionId !== expectedSessionId) {
+      reviewStore.recordFixAttempt(reviewId, { deliveryId, sessionId: expectedSessionId, outcome: 'rejected', detail: `actualSession=${delivered?.sessionId ?? 'unknown'}` })
+      throw new ReviewError('FIX_NOT_TO_EXECUTOR', `修复必须交回原执行会话 ${expectedSessionId}，实际 ${delivered?.sessionId ?? '未知'}；未视为已交付。`)
     }
     const outcome = delivered.outcome
     if (outcome !== 'accepted' && outcome !== 'observed') {
       const recorded = ['rejected', 'unknown'].includes(outcome) ? outcome : 'unknown'
-      reviewStore.recordFixAttempt(reviewId, { deliveryId, sessionId: targetSessionId, outcome: recorded, detail: typeof delivered.detail === 'string' ? delivered.detail.slice(0, 1000) : null })
+      reviewStore.recordFixAttempt(reviewId, { deliveryId, sessionId: expectedSessionId, outcome: recorded, detail: typeof delivered.detail === 'string' ? delivered.detail.slice(0, 1000) : null })
       throw new ReviewError('FIX_NOT_ACCEPTED', `修复投递未被原生回执确认（${outcome ?? '无结果'}）；不能进入复审。`)
     }
-    const updated = reviewStore.recordFixAttempt(reviewId, { deliveryId, sessionId: targetSessionId, outcome })
+    const updated = reviewStore.recordFixAttempt(reviewId, { deliveryId, sessionId: expectedSessionId, outcome })
     return { record: updated, fixRequest: updated.rounds.at(-1).fixRequest, resent: true }
   })
 }
@@ -898,6 +944,10 @@ export async function resubmitForReview({ reviewStore, reviewId, exec = execFile
         conflicts: [],
         note: '修复轮候选前进；差异可能含执行者修复提交，也可能混入用户人工提交（不按 Git 作者推定来源），审查者按影响范围复验。',
       })
+    }
+    const latestBeforeAdvance = reviewStore.getById(reviewId)
+    if (!latestBeforeAdvance || (actorSessionId !== null && currentExecutorOf(latestBeforeAdvance) !== actorSessionId) || latestBeforeAdvance.status !== 'fix-requested' || latestBeforeAdvance.rounds.at(-1)?.candidateCommit !== lastCandidate) {
+      throw new ReviewError('REVIEW_EXECUTOR_MISMATCH', '复审提交期间执行者或审查状态已变更，旧身份不得推进轮次。')
     }
     const updated = reviewStore.beginNextRound(reviewId, { candidateCommit: candidate.head, ownerSessionId: currentExecutorOf(record) })
     return { record: updated, round: updated.rounds.length + 1, candidateCommit: candidate.head }

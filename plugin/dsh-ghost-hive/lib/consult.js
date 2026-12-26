@@ -18,6 +18,9 @@ import { randomUUID } from 'node:crypto'
 import { allSpaceRepos, resolveRepository, repositoryKey } from './multi-repo.js'
 import { resolveOwnerConfigTarget, spaceLifecycleOf } from './store.js'
 import { isBusinessRepo } from './standalone/model.js'
+import { describeSessionRoles, resolveCurrentRoleSession, ticketRef, findRequestEvidence, findReplyEvidence, classifyInFlight, sameTicketReference } from './routing/index.js'
+
+const isNonEmptyString = value => typeof value === 'string' && value.trim() !== ''
 
 export class ConsultError extends Error {
   constructor(code, message) {
@@ -140,12 +143,18 @@ async function isOwnerDescendant(ctx, ownerSessionId, fromSessionId) {
 // workspace may configure any bound repository; ordinary sessions in a business
 // workspace may edit only that repository. Cross-space sources, managed owner
 // Sessions, and owner descendants are refused.
-export async function assertOwnerConfigSource({ ctx, space, fromSessionId, repository, workspaceId }) {
+export async function assertOwnerConfigSource({ ctx, space, fromSessionId, ownerHandoverStore = null, repository, workspaceId }) {
   const repos = allSpaceRepos(space ?? {})
   const primary = space?.homeRepoMode ? space?.homeRepo : space?.repo
   if (!primary || repos.length === 0) throw new ConsultError('SPACE_NOT_BOUND', '空间尚未绑定工作区，无法配置负责人。')
   if (repository === undefined && workspaceId === undefined && !primary.owner) {
     throw new ConsultError('OWNER_NOT_APPLICABLE', '协调仓库不设负责人，不能修改负责人配置。')
+  }
+  if (ownerHandoverStore) {
+    const roles = describeSessionRoles({ store: { getSpace: () => space }, ownerHandoverStore, space, sessionId: fromSessionId })
+    if (roles.current.length === 0 && roles.retired.some(item => item.kind === 'owner')) {
+      throw new ConsultError('ROLE_RETIRED', '原负责人已交接，不能再以负责人身份修改配置或发起新业务请求。')
+    }
   }
   if (!fromSessionId) throw new ConsultError('INVALID_SOURCE', '缺少原生调用会话身份，无法确认来源工作区。')
   let target
@@ -187,7 +196,7 @@ function validateLedger(ledger) {
   return ledger
 }
 
-export function createConsultService({ ctx, store, stateDir, assertCoordinator = null }) {
+export function createConsultService({ ctx, store, stateDir, assertCoordinator = null, ownerHandoverStore = null, managerHandoverStore = null, intakeStore = null, executionStore = null }) {
   fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 })
   const ledgerPath = path.join(stateDir, 'consults.json')
   let ledger = fs.existsSync(ledgerPath)
@@ -195,9 +204,9 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
     : { version: 1, consults: {}, replies: {}, notices: {}, orphanReplies: [], ownerCharters: {} }
   if (!fs.existsSync(ledgerPath)) persist()
 
-  function persist() {
+  function persist(value = ledger) {
     const temp = `${ledgerPath}.${process.pid}.tmp`
-    fs.writeFileSync(temp, JSON.stringify(ledger, null, 2) + '\n', { mode: 0o600 })
+    fs.writeFileSync(temp, JSON.stringify(value, null, 2) + '\n', { mode: 0o600 })
     fs.renameSync(temp, ledgerPath)
   }
 
@@ -240,6 +249,7 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
   function schedule(work) {
     enqueue(work).catch(err => { if (err?.code !== 'CLEARED') ctx.logger.warn('dsh-ghost-hive consult: ' + (err?.stack ?? err)) })
   }
+
 
 
   async function ensureLiveAgent(sessionId) {
@@ -286,12 +296,12 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
     const profile = ownerProfile(repo.owner)
     const charterKey = `${space.id}:${repo.workspaceId}`
     const applied = ledger.ownerCharters[charterKey]
-    if (applied?.ownerId === repo.owner.id && applied?.revision === profile.revision) return false
+    if (applied?.ownerId === repo.owner.id && applied?.revision === profile.revision && applied?.ownerSessionId === ownerSessionId) return false
     try {
       const agent = await ensureLiveAgent(ownerSessionId)
       assertCurrentEpoch(opEpoch)
       agent.inject(ownerCharterMessage(space, repo, profile))
-      ledger.ownerCharters[charterKey] = { ownerId: repo.owner.id, revision: profile.revision, appliedAt: new Date().toISOString() }
+      ledger.ownerCharters[charterKey] = { ownerId: repo.owner.id, revision: profile.revision, ownerSessionId, appliedAt: new Date().toISOString() }
       persist()
       return true
     } catch (error) {
@@ -300,6 +310,182 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
       return false
     }
   }
+
+  function listOwnerConsultations({ spaceId, repositoryWorkspaceId } = {}) {
+    return Object.values(ledger.consults)
+      .filter(item => item.spaceId === spaceId && (!repositoryWorkspaceId || item.repositoryWorkspaceId === repositoryWorkspaceId))
+      .sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)))
+      .map(item => structuredClone(item))
+  }
+
+  function buildReassignedEnvelope(record, repo, ownerSessionId) {
+    const envelope = {
+      consultId: record.consultId,
+      spaceId: record.spaceId,
+      repoName: repo.repoName,
+      repositoryWorkspaceId: repo.workspaceId,
+      question: record.question,
+      ticket: record.ticket ?? null,
+      fromSessionId: record.fromSessionId,
+      fromLabel: record.fromLabel,
+      toSessionId: ownerSessionId,
+      ownerId: repo.owner.id,
+    }
+    record.envelope = '[HIVE-CONSULT-REQUEST] ' + JSON.stringify(envelope)
+  }
+
+  /** Preflight before the durable identity commit: an in-flight consult from another owner cannot be silently swept. */
+  function preflightOwnerSessionReassignment({ spaceId, repositoryWorkspaceId, fromSessionId, toSessionId } = {}) {
+    const space = store.getSpace(spaceId)
+    if (!space) throw new ConsultError('SPACE_NOT_FOUND', '空间不存在：' + spaceId)
+    const repo = allSpaceRepos(space).find(item => item.workspaceId === repositoryWorkspaceId)
+    if (!repo) throw new ConsultError('REPOSITORY_NOT_FOUND', '空间未绑定仓库工作区：' + repositoryWorkspaceId)
+    if (repo.owner?.sessionId !== fromSessionId) throw new ConsultError('OWNER_SESSION_CHANGED', '仓库负责人已变化，拒绝交接。')
+    if (!isNonEmptyString(toSessionId) || toSessionId === fromSessionId) throw new ConsultError('OWNER_SESSION_INVALID', '接任负责人会话无效。')
+    for (const record of Object.values(ledger.consults)) {
+      if (record.spaceId !== spaceId || record.repositoryWorkspaceId !== repositoryWorkspaceId) continue
+      if (record.status === 'answered' || record.status === 'reply-pending' || ledger.replies['reply:' + record.consultId] !== undefined) continue
+      if (record.ownerSessionId && record.ownerSessionId !== fromSessionId) {
+        throw new ConsultError('OWNER_REASSIGN_CONFLICT', '未决咨询归属与现任负责人不一致，拒绝交接：' + record.consultId)
+      }
+    }
+    return { ok: true }
+  }
+
+  // Move unanswered consultations and the owner routing map to the new owner in
+  // the same serialized lane as submissions and replies. Delivered questions are
+  // reset so the new owner actually receives them; answered or already-replying
+  // consultations keep their original reply history. Idempotent for recovery.
+  async function adoptOwnerSessionLocked({ spaceId, repositoryWorkspaceId, fromSessionId, toSessionId, handoverId = null }, opEpoch = epoch) {
+    assertCurrentEpoch(opEpoch)
+    const space = store.getSpace(spaceId)
+    if (!space) throw new ConsultError('SPACE_NOT_FOUND', '空间不存在：' + spaceId)
+    const repo = allSpaceRepos(space).find(item => item.workspaceId === repositoryWorkspaceId)
+    if (!repo) throw new ConsultError('REPOSITORY_NOT_FOUND', '空间「' + space.name + '」未绑定仓库工作区 ' + repositoryWorkspaceId + '。')
+    if (repo.owner?.sessionId !== toSessionId) throw new ConsultError('OWNER_NOT_CURRENT', '仓库负责人会话尚未切换到接任会话，拒绝迁移咨询路由。')
+    const resetAt = new Date().toISOString()
+    const next = structuredClone(ledger)
+    const reassigned = []
+    for (const record of Object.values(next.consults)) {
+      if (record.spaceId !== spaceId || record.repositoryWorkspaceId !== repositoryWorkspaceId) continue
+      if (record.status === 'answered' || record.status === 'reply-pending' || ledger.replies['reply:' + record.consultId] !== undefined) continue
+      if (record.ownerSessionId === toSessionId) continue
+      if (record.ownerSessionId !== fromSessionId) {
+        throw new ConsultError('OWNER_REASSIGN_CONFLICT', '未决咨询归属与原负责人不一致，拒绝迁移：' + record.consultId)
+      }
+      record.ownerReassignments = Array.isArray(record.ownerReassignments) ? record.ownerReassignments : []
+      record.ownerReassignments.push({
+        at: resetAt, fromSessionId, toSessionId, handoverId,
+        fromOwnerId: record.ownerId,
+        previous: {
+          ownerId: record.ownerId, delivered: record.delivered === true, deliveredAt: record.deliveredAt ?? null,
+          status: record.status, deliveryError: record.deliveryError ?? null, deliveryNote: record.deliveryNote ?? null,
+        },
+      })
+      record.ownerSessionId = toSessionId
+      record.ownerId = repo.owner.id
+      record.delivered = false
+      record.status = 'queued'
+      delete record.deliveryError
+      delete record.deliveryNote
+      buildReassignedEnvelope(record, repo, toSessionId)
+      reassigned.push(record.consultId)
+    }
+    const oldStillOwner = store.listSpaces().some(item => allSpaceRepos(item).some(bound => bound.owner?.sessionId === fromSessionId))
+    if (!oldStillOwner) {
+      ownerSessions.delete(fromSessionId)
+      ownerSpaceBySession.delete(fromSessionId)
+      ownerRepoBySession.delete(fromSessionId)
+    }
+    ownerSessions.set(toSessionId, spaceId)
+    rememberOwnerSession(toSessionId, spaceId, repo)
+    persist(next)
+    ledger = next
+    return { reassigned, ownerSessionId: toSessionId, ownerId: repo.owner.id }
+  }
+
+  /** Compensate a failed live identity sync; only records moved by this handover are restored. */
+  async function revertOwnerSessionLocked({ spaceId, repositoryWorkspaceId, fromSessionId, toSessionId, handoverId = null }, opEpoch = epoch) {
+    assertCurrentEpoch(opEpoch)
+    const space = store.getSpace(spaceId)
+    if (!space) throw new ConsultError('SPACE_NOT_FOUND', '空间不存在：' + spaceId)
+    const repo = allSpaceRepos(space).find(item => item.workspaceId === repositoryWorkspaceId)
+    if (!repo) throw new ConsultError('REPOSITORY_NOT_FOUND', '空间未绑定仓库工作区：' + repositoryWorkspaceId)
+    if (repo.owner?.sessionId !== fromSessionId) throw new ConsultError('OWNER_NOT_CURRENT', '仓库负责人尚未回滚，无法撤销咨询迁移。')
+    const next = structuredClone(ledger)
+    const reverted = []
+    for (const record of Object.values(next.consults)) {
+      if (record.spaceId !== spaceId || record.repositoryWorkspaceId !== repositoryWorkspaceId) continue
+      if (record.ownerSessionId !== toSessionId) continue
+      const entries = Array.isArray(record.ownerReassignments) ? record.ownerReassignments : []
+      const last = entries.at(-1)
+      if (!last || last.fromSessionId !== fromSessionId || last.toSessionId !== toSessionId || (handoverId && last.handoverId !== handoverId)) continue
+      const previous = last.previous ?? {}
+      record.ownerSessionId = fromSessionId
+      record.ownerId = previous.ownerId ?? last.fromOwnerId ?? repo.owner.id
+      record.delivered = previous.delivered === true
+      if (previous.deliveredAt) record.deliveredAt = previous.deliveredAt; else delete record.deliveredAt
+      record.status = previous.status ?? 'queued'
+      if (previous.deliveryError !== null && previous.deliveryError !== undefined) record.deliveryError = previous.deliveryError; else delete record.deliveryError
+      if (previous.deliveryNote !== null && previous.deliveryNote !== undefined) record.deliveryNote = previous.deliveryNote; else delete record.deliveryNote
+      entries.pop()
+      if (entries.length) record.ownerReassignments = entries; else delete record.ownerReassignments
+      buildReassignedEnvelope(record, repo, fromSessionId)
+      reverted.push(record.consultId)
+    }
+    const newStillOwner = store.listSpaces().some(item => allSpaceRepos(item).some(bound => bound.owner?.sessionId === toSessionId))
+    if (!newStillOwner) {
+      ownerSessions.delete(toSessionId)
+      ownerSpaceBySession.delete(toSessionId)
+      ownerRepoBySession.delete(toSessionId)
+    }
+    ownerSessions.set(fromSessionId, spaceId)
+    rememberOwnerSession(fromSessionId, spaceId, repo)
+    persist(next)
+    ledger = next
+    return { reverted, spaceId, repositoryWorkspaceId, fromSessionId, toSessionId, handoverId }
+  }
+
+  function isDeliverableConsult(record) {
+    return record.status !== 'answered' && record.status !== 'reply-pending'
+      && ledger.replies['reply:' + record.consultId] === undefined && record.delivered !== true
+  }
+
+  async function deliverPendingOwnerConsultationsLocked({ spaceId, repositoryWorkspaceId }, opEpoch = epoch) {
+    assertCurrentEpoch(opEpoch)
+    const space = store.getSpace(spaceId)
+    if (!space) throw new ConsultError('SPACE_NOT_FOUND', '空间不存在：' + spaceId)
+    const repo = allSpaceRepos(space).find(item => item.workspaceId === repositoryWorkspaceId)
+    if (!repo) throw new ConsultError('REPOSITORY_NOT_FOUND', '空间「' + space.name + '」未绑定仓库工作区 ' + repositoryWorkspaceId + '。')
+    const ownerSessionId = repo.owner?.sessionId
+    if (!ownerSessionId) throw new ConsultError('OWNER_SESSION_UNAVAILABLE', '仓库负责人尚未登记现任原生会话，无法投递未决咨询。')
+    const pending = Object.values(ledger.consults)
+      .filter(item => item.spaceId === spaceId && item.repositoryWorkspaceId === repositoryWorkspaceId && item.ownerSessionId === ownerSessionId && isDeliverableConsult(item))
+    if (!pending.length) return { delivered: [], errors: [], pending: 0, ownerSessionId }
+    const workspace = ctx.workspaceRegistry.get(repo.workspaceId)
+    if (!matchesBinding(ctx.workspaceRegistry, workspace, repo)) throw new ConsultError('OWNER_SESSION_UNAVAILABLE', '负责人工作区已变更，拒绝投递未决咨询。')
+    assertCurrentEpoch(opEpoch)
+    await applyOwnerCharter(space, repo, ownerSessionId, { strict: false, opEpoch })
+    assertCurrentEpoch(opEpoch)
+    const delivered = []
+    const errors = []
+    for (const record of pending) {
+      assertCurrentEpoch(opEpoch)
+      record.ownerId = repo.owner.id
+      buildReassignedEnvelope(record, repo, ownerSessionId)
+      try {
+        const outcome = await deliverConsultLocked(record, opEpoch)
+        delivered.push({ consultId: record.consultId, ownerSessionId, status: record.status, accepted: outcome.accepted === true })
+      } catch (error) {
+        if (error?.code === 'CLEARED') throw error
+        errors.push({ consultId: record.consultId, error: String(error?.message ?? error) })
+      }
+    }
+    const remaining = Object.values(ledger.consults)
+      .filter(item => item.spaceId === spaceId && item.repositoryWorkspaceId === repositoryWorkspaceId && item.ownerSessionId === ownerSessionId && isDeliverableConsult(item)).length
+    return { delivered, errors, pending: remaining, ownerSessionId }
+  }
+
 
   function assertAuthorizedSource(space, fromSessionId, repo) {
     if (!fromSessionId) throw new ConsultError('INVALID_SOURCE', '缺少原生调用会话身份，无法确认来源工作区。')
@@ -371,7 +557,33 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
     if (!owner || owner.owner.id !== record.ownerId || owner.workspaceId !== record.repositoryWorkspaceId) {
       throw new ConsultError('OWNER_SESSION_UNAVAILABLE', '负责人工作区或会话归属已变更，拒绝投递。')
     }
+    const priorAttemptSameOwner = record.lastAttemptOwnerSessionId === record.ownerSessionId && (record.attempts ?? 0) > 0
+    if (record.status === 'delivery-unknown' || priorAttemptSameOwner) {
+      const evidence = await findRequestEvidence({
+        liveSession: ctx.sessions?.get?.(record.ownerSessionId) ?? null,
+        sessionController: ctx.sessionController,
+        sessionId: record.ownerSessionId,
+        requestId: record.ownerRequestId,
+      })
+      assertCurrentEpoch(opEpoch)
+      if (evidence.found) {
+        record.delivered = true
+        record.status = record.status === 'answered' || record.status === 'reply-pending' ? record.status : 'delivered-to-owner'
+        record.deliveryNote = 'confirmed via native request evidence without redelivery'
+        delete record.deliveryError
+        persist()
+        return { accepted: true, delivered: true, status: record.status, reconciled: true }
+      }
+      if (evidence.unreadable) {
+        record.delivered = false
+        record.status = 'delivery-unknown'
+        record.deliveryError = evidence.eventsError ?? evidence.stateError ?? 'native request evidence unreadable'
+        persist()
+        throw new ConsultError('DELIVERY_UNVERIFIED', `原请求 ${record.ownerRequestId} 在原生会话 ${record.ownerSessionId} 的投递证据暂不可读，已暂缓重投。`)
+      }
+    }
     record.attempts = (record.attempts ?? 0) + 1
+    record.lastAttemptOwnerSessionId = record.ownerSessionId
     try {
       const res = await ctx.sessionController.prompt(
         { requestId: record.ownerRequestId, sessionId: record.ownerSessionId, mode: 'queue', content: [{ type: 'text', text: record.envelope }] },
@@ -387,7 +599,13 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
         record.deliveryError = 'native sessionController.prompt returned accepted: false'
       }
     } catch (error) {
-      if (nativeInboxHasRequest(record.ownerSessionId, record.ownerRequestId)) {
+      const evidence = await findRequestEvidence({
+        liveSession: ctx.sessions?.get?.(record.ownerSessionId) ?? null,
+        sessionController: ctx.sessionController,
+        sessionId: record.ownerSessionId,
+        requestId: record.ownerRequestId,
+      })
+      if (evidence.found || nativeInboxHasRequest(record.ownerSessionId, record.ownerRequestId)) {
         record.delivered = true
         record.status = 'delivered-to-owner'
         record.deliveryNote = 'confirmed via durable inbox events after prompt error'
@@ -414,6 +632,11 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
     const space = store.getSpace(input.spaceId)
     if (!space) throw new ConsultError('SPACE_NOT_FOUND', `空间不存在：${input.spaceId}`)
     const repo = targetRepo(space, input.repository)
+    const roles = describeSessionRoles({ store, executionStore, intakeStore, ownerHandoverStore, managerHandoverStore, space, sessionId: fromSessionId })
+    if (roles.current.length === 0 && roles.retired.length > 0) {
+      const labels = roles.retired.map(item => item.kind === 'executor' ? `执行者(${item.ticket})` : item.kind === 'owner' ? `负责人(${item.repoKey})` : '主管').join('、')
+      throw new ConsultError('ROLE_RETIRED', `会话 ${fromSessionId} 的原角色已交接（${labels}），不再以旧身份发起新业务咨询。`)
+    }
     if (input.coordinator) assertCoordinatorSource(space, fromSessionId, repo)
     else assertAuthorizedSource(space, fromSessionId, repo)
     const consultId = typeof input.consultId === 'string' && input.consultId.trim() !== '' ? input.consultId.trim() : `consult-${randomUUID()}`
@@ -427,6 +650,9 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
         return { accepted: true, duplicate: true, retried: false, delivered: true, consultId, ownerRequestId: existing.ownerRequestId, ownerSessionId: existing.ownerSessionId, ownerId: existing.ownerId, createdSession: false, status: existing.status, formalSlotUsed: false }
       }
       const outcome = await deliverConsultLocked(existing, opEpoch)
+      if (outcome.reconciled === true) {
+        return { accepted: true, duplicate: true, retried: false, delivered: true, reconciled: true, consultId, ownerRequestId: existing.ownerRequestId, ownerSessionId: existing.ownerSessionId, ownerId: existing.ownerId, createdSession: false, status: existing.status, formalSlotUsed: false }
+      }
       return { ...outcome, duplicate: false, retried: true, consultId, ownerRequestId, ownerSessionId: existing.ownerSessionId, ownerId: existing.ownerId, createdSession: false, status: outcome.status, formalSlotUsed: false }
     }
 
@@ -435,6 +661,37 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
     const sourceWorkspace = ctx.workspaceRegistry.list().find(item => Array.isArray(item.sessionIds) && item.sessionIds.includes(fromSessionId))
     const fromLabel = typeof input.fromLabel === 'string' && input.fromLabel.trim() !== '' ? input.fromLabel.trim() : fromSessionId
     const ticket = typeof input.ticket === 'string' && input.ticket.trim() !== '' ? input.ticket.trim() : null
+    const fromRole = (() => {
+      if (input.coordinator) return { kind: 'manager', sessionId: fromSessionId }
+      const ownerRole = roles.current.find(item => item.kind === 'owner' && item.repoKey === repositoryKey(repo))
+      if (ownerRole) return { kind: 'owner', sessionId: fromSessionId, repoKey: ownerRole.repoKey }
+      const managerRole = roles.current.find(item => item.kind === 'manager')
+      if (managerRole) return { kind: 'manager', sessionId: fromSessionId }
+      const executorRoles = roles.current.filter(item => item.kind === 'executor')
+      if (executorRoles.length > 0) {
+        const provided = ticket
+        if (provided !== null) {
+          const inputRef = ticketRef(provided)
+          const matched = inputRef === null ? null : executorRoles.find(role => {
+            const roleRef = ticketRef(role.ticket)
+            if (roleRef === null) return false
+            if (roleRef.owner.toLowerCase() !== inputRef.owner.toLowerCase() || roleRef.repo.toLowerCase() !== inputRef.repo.toLowerCase() || roleRef.number !== inputRef.number) return false
+            if (inputRef.host !== null && role.repoKey) {
+              const host = String(role.repoKey).split('/')[0]
+              if (host.toLowerCase() !== inputRef.host.toLowerCase()) return false
+            }
+            return true
+          }) ?? null
+          if (matched === null) throw new ConsultError('TICKET_MISMATCH', `会话 ${fromSessionId} 当前不负责工单 ${provided}，不能以该执行者身份发起咨询。`)
+          return { kind: 'executor', sessionId: fromSessionId, ticket: matched.ticket }
+        }
+        if (executorRoles.length > 1) {
+          throw new ConsultError('TICKET_REQUIRED', `会话 ${fromSessionId} 同时负责多张工单（${executorRoles.map(item => item.ticket).join('、')}），发起咨询必须显式提供本次工单 ticket。`)
+        }
+        return { kind: 'executor', sessionId: fromSessionId, ticket: executorRoles[0].ticket }
+      }
+      return { kind: 'member', sessionId: fromSessionId }
+    })()
     const envelope = '[HIVE-CONSULT-REQUEST] ' + JSON.stringify({
       consultId,
       spaceId: space.id,
@@ -449,7 +706,7 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
     })
     const record = {
       consultId, ownerRequestId, spaceId: space.id, ownerId: repo.owner.id, ownerSessionId, repositoryWorkspaceId: repo.workspaceId,
-      targetWorkspaceId: sourceWorkspace?.id ?? repo.workspaceId,
+      targetWorkspaceId: sourceWorkspace?.id ?? repo.workspaceId, fromRole,
       fromSessionId, fromLabel, question, ticket, envelope,
       createdAt: new Date().toISOString(), status: 'queued', delivered: false, attempts: 0, replyId: null,
     }
@@ -474,6 +731,24 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
     }
     const targetWorkspaceId = consultRecord?.targetWorkspaceId ?? reply.repositoryWorkspaceId ?? consultRecord?.repositoryWorkspaceId ?? space?.repo?.workspaceId
     const targetRepo = space && allSpaceRepos(space).find(item => item.workspaceId === targetWorkspaceId)
+    const originRole = reply.fromRole ?? consultRecord?.fromRole ?? null
+    if (originRole && originRole.kind !== 'member') {
+      const currentOrigin = resolveCurrentRoleSession({
+        store, executionStore, intakeStore, space,
+        role: originRole.kind,
+        ticket: originRole.ticket ?? consultRecord?.ticket ?? reply.ticket,
+        repoKey: originRole.repoKey ?? null,
+      })
+      if (!currentOrigin) {
+        reply.routed = false
+        reply.status = 'route-forbidden'
+        reply.routeError = `原发起角色（${originRole.kind}）已交接且没有当前有效会话，拒绝回投。`
+        persist()
+        return { accepted: false, duplicate: false, routed: false, replyId, status: reply.status, error: reply.routeError }
+      }
+      if (reply.toSessionId !== currentOrigin) reply.reroutedFromSessionId = reply.toSessionId
+      reply.toSessionId = currentOrigin
+    }
     const target = targetRepo && ctx.workspaceRegistry.get(targetWorkspaceId)
     const stillMember = matchesBinding(ctx.workspaceRegistry, target, targetRepo) && target.sessionIds?.includes(reply.toSessionId)
     if (!stillMember || reply.toSessionId === reply.fromSessionId) {
@@ -521,6 +796,26 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
       persist()
       return { accepted: true, duplicate: false, routed: true, replyId, status: reply.status }
     }
+    const priorRouteSameTarget = reply.lastTargetSessionId === reply.toSessionId && (reply.routeAttempts ?? 0) > 0
+    if (reply.status === 'route-failed' || priorRouteSameTarget) {
+      const evidence = await findRequestEvidence({
+        liveSession: ctx.sessions?.get?.(reply.toSessionId) ?? null,
+        sessionController: ctx.sessionController,
+        sessionId: reply.toSessionId,
+        requestId: replyRequestId,
+      })
+      assertCurrentEpoch(opEpoch)
+      if (evidence.found) return { ...markRouted('confirmed via native request evidence without redelivery'), duplicate: true, reconciled: true }
+      if (evidence.unreadable) {
+        reply.routed = false
+        reply.status = 'route-failed'
+        reply.routeError = `答复投递 ${replyRequestId} 在原生会话 ${reply.toSessionId} 的证据暂不可读，已暂缓重投。`
+        persist()
+        return { accepted: false, duplicate: false, routed: false, needsVerification: true, replyId, status: reply.status, error: reply.routeError }
+      }
+    }
+    reply.routeAttempts = (reply.routeAttempts ?? 0) + 1
+    reply.lastTargetSessionId = reply.toSessionId
     try {
       const res = await ctx.sessionController.prompt(
         { requestId: replyRequestId, sessionId: reply.toSessionId, mode: 'queue', content: [{ type: 'text', text: envelope }] },
@@ -531,7 +826,13 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
       reply.status = 'route-rejected'
       reply.routeError = 'native sessionController.prompt returned accepted: false'
     } catch (error) {
-      if (nativeInboxHasRequest(reply.toSessionId, replyRequestId)) return markRouted('confirmed via durable inbox events after prompt error')
+      const evidence = await findRequestEvidence({
+        liveSession: ctx.sessions?.get?.(reply.toSessionId) ?? null,
+        sessionController: ctx.sessionController,
+        sessionId: reply.toSessionId,
+        requestId: replyRequestId,
+      })
+      if (evidence.found || nativeInboxHasRequest(reply.toSessionId, replyRequestId)) return markRouted('confirmed via durable inbox events after prompt error')
       reply.routed = false
       reply.status = 'route-failed'
       reply.routeError = String(error?.message ?? error)
@@ -552,6 +853,17 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
       const consult = ledger.consults[consultId]
       if (consult === undefined || consult.ownerSessionId !== sessionId) {
         ledger.orphanReplies.push({ observedAt: new Date().toISOString(), ownerSessionId: sessionId, consultId, ownerEventSeq: event.seq })
+        persist()
+        continue
+      }
+      const replyTicket = typeof envelope.ticket === 'string' ? envelope.ticket.trim() : ''
+      if (replyTicket !== '' && consult.ticket && !sameTicketReference(replyTicket, consult.ticket)) {
+        ledger.orphanReplies.push({ observedAt: new Date().toISOString(), ownerSessionId: sessionId, consultId, ownerEventSeq: event.seq, reason: 'ticket-mismatch' })
+        persist()
+        continue
+      }
+      if (typeof envelope.answer !== 'string' || envelope.answer.trim() === '') {
+        ledger.orphanReplies.push({ observedAt: new Date().toISOString(), ownerSessionId: sessionId, consultId, ownerEventSeq: event.seq, reason: 'empty-answer' })
         persist()
         continue
       }
@@ -704,6 +1016,132 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
     spaceForOwnerSession(sessionId) {
       const id = String(sessionId ?? '')
       return currentOwnerRepo(id) ? ownerSpaceBySession.get(id) ?? null : null
+    },
+    listOwnerConsultations(input) { return listOwnerConsultations(input) },
+    adoptOwnerSession(input) {
+      return enqueue(opEpoch => adoptOwnerSessionLocked(input, opEpoch)).catch(err => {
+        if (err?.code === 'CLEARED') return { cleared: true, reassigned: [], status: 'cleared' }
+        throw err
+      })
+    },
+    preflightOwnerSessionReassignment(input) { return preflightOwnerSessionReassignment(input) },
+    revertOwnerSession(input) {
+      return enqueue(opEpoch => revertOwnerSessionLocked(input, opEpoch)).catch(err => {
+        if (err?.code === 'CLEARED') return { cleared: true, reverted: [], status: 'cleared' }
+        throw err
+      })
+    },
+    deliverPendingOwnerConsultations(input) {
+      return enqueue(opEpoch => deliverPendingOwnerConsultationsLocked(input, opEpoch)).catch(err => {
+        if (err?.code === 'CLEARED') return { cleared: true, delivered: [], errors: [], pending: 0 }
+        throw err
+      })
+    },
+    async reconcileInFlight({ spaceId, signal } = {}) {
+      const opEpoch = epoch
+      const space = store.getSpace(spaceId)
+      if (!space) throw new ConsultError('SPACE_NOT_FOUND', `空间不存在：${spaceId}`)
+      const consults = Object.values(ledger.consults).filter(item => item.spaceId === spaceId)
+      const items = []
+      let mutated = false
+      for (const record of consults) {
+        const evidence = await findRequestEvidence({
+          liveSession: ctx.sessions?.get?.(record.ownerSessionId) ?? null,
+          sessionController: ctx.sessionController,
+          sessionId: record.ownerSessionId,
+          requestId: record.ownerRequestId,
+          signal,
+        })
+        assertCurrentEpoch(opEpoch)
+        if (evidence.found && record.delivered !== true) {
+          record.delivered = true
+          if (record.status !== 'answered' && record.status !== 'reply-pending') record.status = 'delivered-to-owner'
+          record.deliveryNote = 'reconciled via native request evidence'
+          delete record.deliveryError
+          mutated = true
+        }
+        const currentRepo = allSpaceRepos(space).find(item => item.workspaceId === record.repositoryWorkspaceId) ?? null
+        const targetCurrent = Boolean(currentRepo && currentRepo.owner?.sessionId === record.ownerSessionId)
+        const reply = ledger.replies['reply:' + record.consultId] ?? null
+        let replyEvidence = null
+        let observedUnrecordedReply = false
+        if (reply) {
+          const replyReqId = reply.replyRequestId ?? `hive:reply:${record.consultId}`
+          replyEvidence = await findRequestEvidence({
+            liveSession: ctx.sessions?.get?.(reply.toSessionId) ?? null,
+            sessionController: ctx.sessionController,
+            sessionId: reply.toSessionId,
+            requestId: replyReqId,
+            signal,
+          })
+          assertCurrentEpoch(opEpoch)
+          if (replyEvidence.found && reply.routed !== true) {
+            reply.replyRequestId = replyReqId
+            reply.routed = true
+            reply.status = 'routed-to-origin'
+            reply.routeNote = 'reconciled via native reply evidence'
+            reply.routedAt = reply.routedAt ?? new Date().toISOString()
+            delete reply.routeError
+            record.status = 'answered'
+            mutated = true
+          }
+        } else {
+          const foundReply = await findReplyEvidence({
+            liveSession: ctx.sessions?.get?.(record.ownerSessionId) ?? null,
+            sessionController: ctx.sessionController,
+            sessionId: record.ownerSessionId,
+            marker: 'HIVE-REPLY',
+            idField: 'consultId',
+            idValue: record.consultId,
+            signal,
+            validate: ({ envelope, event, seq }) => {
+              if (!envelope || typeof envelope !== 'object') return { valid: false, reason: 'invalid-envelope' }
+              if (typeof envelope.answer !== 'string' || envelope.answer.trim() === '') return { valid: false, reason: 'empty-answer' }
+              const replyTicket = typeof envelope.ticket === 'string' ? envelope.ticket.trim() : ''
+              if (replyTicket !== '' && record.ticket && !sameTicketReference(replyTicket, record.ticket)) return { valid: false, reason: 'ticket-mismatch' }
+              if (ledger.orphanReplies.some(item => item.consultId === record.consultId && item.ownerEventSeq === (seq ?? event?.seq))) return { valid: false, reason: 'rejected-orphan' }
+              if (!targetCurrent) return { valid: false, reason: 'owner-not-current' }
+              return { valid: true }
+            },
+          })
+          observedUnrecordedReply = foundReply.found === true
+        }
+        const deliveryFound = record.delivered === true || evidence.found === true
+        const replyFound = Boolean(reply?.routed === true || replyEvidence?.found === true || observedUnrecordedReply)
+        const state = classifyInFlight({
+          deliveryFound,
+          deliveryProvenAbsent: evidence.provenAbsent === true,
+          replyFound,
+        })
+        items.push({
+          kind: 'consult',
+          id: record.consultId,
+          ticket: record.ticket ?? null,
+          requestId: record.ownerRequestId,
+          replyRequestId: reply ? (reply.replyRequestId ?? `hive:reply:${record.consultId}`) : null,
+          originSessionId: record.fromSessionId,
+          targetSessionId: record.ownerSessionId,
+          targetCurrent,
+          observedUnrecordedReply,
+          status: record.status,
+          ...state,
+          canResend: state.canResend && targetCurrent,
+          evidence,
+          replyEvidence,
+        })
+      }
+      if (mutated) persist()
+      return {
+        spaceId,
+        checkedAt: new Date().toISOString(),
+        counts: {
+          undelivered: items.filter(i => i.stage === 'undelivered').length,
+          awaitingReply: items.filter(i => i.stage === 'awaiting-reply').length,
+          answered: items.filter(i => i.stage === 'answered').length,
+          needsVerification: items.filter(i => i.needsVerification === true).length,
+        },
+        items,
+      }
     },
     retryReply({ spaceId, replyId }) {
       return enqueue(opEpoch => {

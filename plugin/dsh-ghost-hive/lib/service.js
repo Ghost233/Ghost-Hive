@@ -207,8 +207,12 @@ function supervisionInfoOf(service) {
 export class HiveRemoteService extends TypertRemoteService {
   static inject = ['workspaceRegistry']
 
-  constructor(ctx, { store, workspaceRegistry, intakeStore = null, executionStore = null, capacityService = null, onboardingStore = null, modelSettings = null, supervisionConfig = null, reminders = null, supervisionEntries = null, supervision = null, inboxReads = null, decisions = null, candidateStore = null, mainSettleStore = null, executionPrStore = null, reviewStore = null, mergeStore = null, repoDescriptions = null, discovery = null, startAuthorizationStore = null }) {
+  constructor(ctx, { store, workspaceRegistry, intakeStore = null, executionStore = null, capacityService = null, onboardingStore = null, modelSettings = null, supervisionConfig = null, reminders = null, supervisionEntries = null, supervision = null, inboxReads = null, decisions = null, candidateStore = null, mainSettleStore = null, executionPrStore = null, reviewStore = null, mergeStore = null, repoDescriptions = null, discovery = null, startAuthorizationStore = null, managerHandover = null, ownerHandover = null, lifecycle = null, canActSpace = null }) {
     super(ctx, SERVICE_KEY, { namespace: HIVE_REMOTE_NAMESPACE })
+    this.managerCoordinator = managerHandover
+    this.ownerCoordinator = ownerHandover
+    this.lifecycle = lifecycle
+    this.canActSpace = canActSpace
     this.ctx = ctx
     this.store = store
     this.registry = workspaceRegistry
@@ -684,6 +688,94 @@ export class HiveRemoteService extends TypertRemoteService {
     try { return await pending } finally { this.managerOpens.delete(spaceId) }
   }
 
+  /** Manager handover and in-flight result continuation (#102). Delegates to the production handover coordinator. */
+  managerHandoverStatus(spaceId) {
+    try { return this.managerCoordinator.requireSpaceStatus(spaceId) } catch (error) { throw toRemoteError(error) }
+  }
+
+  async managerHandover(spaceId, input) {
+    try { return await this.managerCoordinator.handover(spaceId, input === undefined ? {} : input) } catch (error) { throw toRemoteError(error) }
+  }
+
+  async managerConfigure(spaceId, patch) {
+    try { return await this.managerCoordinator.configure(spaceId, patch === undefined ? {} : patch) } catch (error) { throw toRemoteError(error) }
+  }
+
+  managerBrief(spaceId) {
+    try { return this.managerCoordinator.brief(spaceId) } catch (error) { throw toRemoteError(error) }
+  }
+
+  managerOldSession(spaceId, sessionId) {
+    try { return this.managerCoordinator.readOldSession(spaceId, sessionId) } catch (error) { throw toRemoteError(error) }
+  }
+
+  managerResultArrive(spaceId, input) {
+    try { return this.managerCoordinator.arriveResult(spaceId, input === undefined ? {} : input) } catch (error) { throw toRemoteError(error) }
+  }
+
+  managerResults(spaceId) {
+    try { return this.managerCoordinator.results(spaceId) } catch (error) { throw toRemoteError(error) }
+  }
+
+  async managerResultDeliver(spaceId) {
+    try { return await this.managerCoordinator.deliverPendingResults(spaceId) } catch (error) { throw toRemoteError(error) }
+  }
+
+  async managerRecover() {
+    try { return await this.managerCoordinator.recoverAndDeliver() } catch (error) { throw toRemoteError(error) }
+  }
+
+  async managerRecoverSession(spaceId, input) {
+    try { return await this.managerCoordinator.recoverSession(spaceId, input === undefined ? {} : input) } catch (error) { throw toRemoteError(error) }
+  }
+
+  async managerRecoveryStatus(spaceId) {
+    try { return await this.managerCoordinator.recoveryStatus(spaceId) } catch (error) { throw toRemoteError(error) }
+  }
+
+  /** Repository-owner handover (#175). Each repository has its own identity and generation. */
+  ownerHandoverStatus(spaceId, selector) {
+    try { return this.ownerCoordinator.requireRepositoryStatus(spaceId, selector === undefined ? null : selector) } catch (error) { throw toRemoteError(error) }
+  }
+
+  async ownerHandover(spaceId, input) {
+    try { return await this.ownerCoordinator.handover(spaceId, input === undefined ? {} : input) } catch (error) { throw toRemoteError(error) }
+  }
+
+  async ownerConfigure(spaceId, input) {
+    try { return await this.ownerCoordinator.configure(spaceId, input === undefined ? {} : input) } catch (error) { throw toRemoteError(error) }
+  }
+
+  ownerBrief(spaceId, selector) {
+    try { return this.ownerCoordinator.brief(spaceId, selector === undefined ? null : selector) } catch (error) { throw toRemoteError(error) }
+  }
+
+  ownerOldSession(spaceId, repositoryOrSessionId, maybeSessionId) {
+    try { return this.ownerCoordinator.readOldSession(spaceId, repositoryOrSessionId, maybeSessionId) } catch (error) { throw toRemoteError(error) }
+  }
+
+  ownerConsultations(spaceId, selector) {
+    try { return this.ownerCoordinator.consultations(spaceId, selector === undefined ? null : selector) } catch (error) { throw toRemoteError(error) }
+  }
+
+  async ownerRecover() {
+    try {
+      if (typeof this.lifecycle?.canAct === 'function' && this.lifecycle.canAct() !== true) {
+        return { skipped: 'lifecycle-closed', recovered: [], reconciled: [], briefs: [], deliveries: [] }
+      }
+      const canActSpace = typeof this.canActSpace === 'function' ? this.canActSpace : null
+      return await this.ownerCoordinator.recoverAndDeliver(canActSpace ? { canActSpace } : undefined)
+    } catch (error) { throw toRemoteError(error) }
+  }
+
+  async ownerRecoverSession(spaceId, input) {
+    try { return await this.ownerCoordinator.recoverSession(spaceId, input === undefined ? {} : input) } catch (error) { throw toRemoteError(error) }
+  }
+
+  async ownerRecoveryStatus(spaceId, selector) {
+    try { return await this.ownerCoordinator.recoveryStatus(spaceId, selector === undefined ? null : selector) } catch (error) { throw toRemoteError(error) }
+  }
+
   async deleteSpace(spaceId, confirmedName, updatedAt) {
     try {
       const space = this.store.getSpace(spaceId)
@@ -914,8 +1006,8 @@ export class HiveRemoteService extends TypertRemoteService {
    * Read-only action-authorization view (#106): latest revision, user policy and
    * the complete override chain for one exact target. Never edits policy.
    */
-  actionAuthorization(query = {}) {
-    return buildActionAuthorizationView(this.startAuthorizationStore, query)
+  actionAuthorization(query) {
+    return buildActionAuthorizationView(this.startAuthorizationStore, query ?? {})
   }
 
   /**
@@ -969,7 +1061,7 @@ export class HiveRemoteService extends TypertRemoteService {
   }
 }
 
-const REMOTE_EXPORTS = ['snapshot', 'inspectWorkspace', 'branches', 'createSpace', 'updateSpace', 'managerChat', 'deleteSpace', 'enableHomeRepo', 'bindWorkspace', 'setRepoDescriptionInitOnBind', 'updateRepository', 'board', 'capacity', 'setCapacityDefault', 'setCapacityOverride', 'setReviewCapacityDefault', 'setReviewCapacityOverride', 'setCapacityPaused', 'stopIssue', 'continueIssue', 'taskDetail', 'adjustTaskPriority', 'inbox', 'handoff', 'inboxDecide', 'inboxMarkRead', 'onboarding', 'completeOnboarding', 'skipOnboarding', 'capabilities', 'markInboxRead', 'actionAuthorization']
+const REMOTE_EXPORTS = ['snapshot', 'inspectWorkspace', 'branches', 'createSpace', 'updateSpace', 'managerChat', 'managerHandoverStatus', 'managerHandover', 'managerConfigure', 'managerBrief', 'managerOldSession', 'managerResultArrive', 'managerResults', 'managerResultDeliver', 'managerRecover', 'managerRecoverSession', 'managerRecoveryStatus', 'ownerHandoverStatus', 'ownerHandover', 'ownerConfigure', 'ownerBrief', 'ownerOldSession', 'ownerConsultations', 'ownerRecover', 'ownerRecoverSession', 'ownerRecoveryStatus', 'deleteSpace', 'enableHomeRepo', 'bindWorkspace', 'setRepoDescriptionInitOnBind', 'updateRepository', 'board', 'capacity', 'setCapacityDefault', 'setCapacityOverride', 'setReviewCapacityDefault', 'setReviewCapacityOverride', 'setCapacityPaused', 'stopIssue', 'continueIssue', 'taskDetail', 'adjustTaskPriority', 'inbox', 'handoff', 'inboxDecide', 'inboxMarkRead', 'onboarding', 'completeOnboarding', 'skipOnboarding', 'capabilities', 'markInboxRead', 'actionAuthorization']
 for (const method of REMOTE_EXPORTS) {
   Remote({ name: method })(HiveRemoteService.prototype[method], {
     name: method,
@@ -979,6 +1071,6 @@ for (const method of REMOTE_EXPORTS) {
   })
 }
 
-export function registerHiveRemote(ctx, { store, workspaceRegistry, intakeStore = null, executionStore = null, capacityService = null, onboardingStore = null, modelSettings = null, supervisionConfig = null, reminders = null, supervisionEntries = null, supervision = null, inboxReads = null, decisions = null, candidateStore = null, mainSettleStore = null, executionPrStore = null, reviewStore = null, mergeStore = null, repoDescriptions = null, discovery = null, startAuthorizationStore = null }) {
-  return new HiveRemoteService(ctx, { store, workspaceRegistry, intakeStore, executionStore, capacityService, onboardingStore, modelSettings, supervisionConfig, reminders, supervisionEntries, supervision, inboxReads, decisions, candidateStore, mainSettleStore, executionPrStore, reviewStore, mergeStore, repoDescriptions, discovery, startAuthorizationStore })
+export function registerHiveRemote(ctx, { store, workspaceRegistry, intakeStore = null, executionStore = null, capacityService = null, onboardingStore = null, modelSettings = null, supervisionConfig = null, reminders = null, supervisionEntries = null, supervision = null, inboxReads = null, decisions = null, candidateStore = null, mainSettleStore = null, executionPrStore = null, reviewStore = null, mergeStore = null, repoDescriptions = null, discovery = null, startAuthorizationStore = null, managerHandover = null, ownerHandover = null, lifecycle = null, canActSpace = null }) {
+  return new HiveRemoteService(ctx, { store, workspaceRegistry, intakeStore, executionStore, capacityService, onboardingStore, modelSettings, supervisionConfig, reminders, supervisionEntries, supervision, inboxReads, decisions, candidateStore, mainSettleStore, executionPrStore, reviewStore, mergeStore, repoDescriptions, discovery, startAuthorizationStore, managerHandover, ownerHandover, lifecycle, canActSpace })
 }

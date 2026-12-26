@@ -660,7 +660,7 @@ function sameDirectory(left, right) {
   try { return fs.realpathSync(left) === fs.realpathSync(right) } catch { return false }
 }
 
-async function ensureExecutionWorkspace({ workspaceRegistry, worktreePath, issueKey, workspaceId }) {
+export async function ensureExecutionWorkspace({ workspaceRegistry, worktreePath, issueKey, workspaceId }) {
   if (!workspaceRegistry || typeof workspaceRegistry.create !== 'function') {
     throw new Error('缺少 workspaceRegistry，不能建立可在原生工作区找回的执行会话。')
   }
@@ -677,7 +677,7 @@ async function ensureExecutionWorkspace({ workspaceRegistry, worktreePath, issue
   return workspace
 }
 
-async function assertWorkspaceMembership({ workspaceRegistry, workspace, sessionId, worktreePath }) {
+export async function assertWorkspaceMembership({ workspaceRegistry, workspace, sessionId, worktreePath }) {
   if (!workspace.sessionIds.includes(sessionId)) await workspace.attachSession(sessionId)
   const reread = workspaceRegistry.get(workspace.id)
   if (!reread || !reread.sessionIds.includes(sessionId)) {
@@ -687,7 +687,7 @@ async function assertWorkspaceMembership({ workspaceRegistry, workspace, session
   return { workspaceId: reread.id }
 }
 
-async function createExecutionSession({ sessionController, workspaceRegistry, worktreePath, issueKey }) {
+export async function createExecutionSession({ sessionController, workspaceRegistry, worktreePath, issueKey }) {
   const workspace = await ensureExecutionWorkspace({ workspaceRegistry, worktreePath, issueKey })
   const created = await sessionController.create({ workspaceId: workspace.id })
   return { sessionId: created.sessionId, workspace }
@@ -702,20 +702,27 @@ function assertStableKey({ space, intake, record, delivery }) {
   }
 }
 
+/**
+ * Resolve and apply the CURRENT role model to one existing native session. Handover
+ * uses this before switching ownership so a transferred ticket never inherits the
+ * previous session's stale model/permission context.
+ */
+export async function applyRoleModelToSession({ sessionController, sessionId, modelForRole, space, role = 'execution', label = '执行' }) {
+  const resolved = await modelForRole({ role, space })
+  if (!resolved?.selection) {
+    return { role, label, selection: null, source: resolved?.source ?? 'host-default', sessionId, status: 'applied', appliedAt: new Date().toISOString(), error: null }
+  }
+  const target = typeof sessionController.resolveAgent === 'function' ? await sessionController.resolveAgent(sessionId) : null
+  if (!target?.agent?.model?.select) throw new Error(`执行会话 ${sessionId} 无法取得原生模型选择入口；拒绝静默沿用宿主默认。`)
+  target.agent.model.select(resolved.selection)
+  return { role, label, selection: resolved.selection, source: resolved.source, sessionId, status: 'applied', appliedAt: new Date().toISOString(), error: null }
+}
+
 /** Select the execution role model on a Session that has not received its delivery yet. */
 async function applyExecutionRoleModel({ executionStore, record, sessionController, modelForRole, space }) {
-  const resolved = await modelForRole({ role: 'execution', space })
-  if (!resolved?.selection) {
-    return executionStore.update(record.id, next => {
-      next.model = { role: 'execution', label: '执行', selection: null, source: resolved?.source ?? 'host-default', sessionId: next.sessionId, status: 'applied', appliedAt: new Date().toISOString(), error: null }
-      next.lastError = null
-    })
-  }
-  const target = typeof sessionController.resolveAgent === 'function' ? await sessionController.resolveAgent(record.sessionId) : null
-  if (!target?.agent?.model?.select) throw new Error(`执行会话 ${record.sessionId} 无法取得原生模型选择入口；拒绝静默沿用宿主默认。`)
-  target.agent.model.select(resolved.selection)
+  const model = await applyRoleModelToSession({ sessionController, sessionId: record.sessionId, modelForRole, space })
   return executionStore.update(record.id, next => {
-    next.model = { role: 'execution', label: '执行', selection: resolved.selection, source: resolved.source, sessionId: next.sessionId, status: 'applied', appliedAt: new Date().toISOString(), error: null }
+    next.model = model
     next.lastError = null
   })
 }

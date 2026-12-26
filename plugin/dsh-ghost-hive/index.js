@@ -58,6 +58,10 @@ import { approveRepoDeliveryFromNative, deliverApprovedRepo, settleMainIssue, re
 import { openOfflineStore } from './lib/offline-store.js'
 import { registerHostEntry } from './lib/host-registry.js'
 import { registerHiveRemote } from './lib/service.js'
+import { openManagerHandoverStore } from './lib/manager/handover-store.js'
+import { createManagerHandover } from './lib/manager/handover.js'
+import { openOwnerHandoverStore } from './lib/owner/handover-store.js'
+import { createOwnerHandover } from './lib/owner/handover.js'
 import { createConsultService, assertOwnerConfigSource } from './lib/consult.js'
 import { createRepoDescriptionService, RepoDescriptionError, resolveBindInitSettingIntent } from './lib/repo/index.js'
 import { matchRepoCheckInstruction, readDirectUserText } from './lib/repo/check-policy.js'
@@ -75,6 +79,7 @@ import { createDecisionService } from './lib/decisions.js'
 import { executeCoordinateIteration, renderCoordinatePlan } from './lib/coordinate.js'
 import { createExchangeService } from './lib/exchange.js'
 import { recoverIssueExecution } from './lib/recovery.js'
+import { handoverIssueExecution, authorizeHandoverActor } from './lib/handover/index.js'
 import { executeResearchDelivery } from './lib/research-delivery.js'
 import { openDownstreamReworkStore } from './lib/downstream-rework-store.js'
 import { planReworkFromStores, executeDownstreamRework, downstreamDeliveryGate, completeIncrementalRepair } from './lib/downstream-rework.js'
@@ -704,13 +709,20 @@ export function apply(ctx, config) {
 const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() !== '' ? config.stateDir.trim() : dshPath('data', 'dsh-ghost-hive')
   const svc = name => (typeof ctx.get === 'function' ? ctx.get(name) : ctx[name])
   const store = openHiveStore(path.join(stateDir, 'spaces.json'))
-  const consult = createConsultService({
-    ctx, store, stateDir,
-    assertCoordinator: (spaceId, sessionId) => intakeStore.listTakeovers().some(record => record.spaceId === spaceId && record.mainSessionId === sessionId),
-  })
   const intakeStore = openIntakeStore(path.join(stateDir, 'intakes.json'))
   const executionStore = config?.capacityExecutionStore ?? openExecutionStore(path.join(stateDir, 'executions.json'))
-  const exchange = createExchangeService({ ctx, store, stateDir, executionStore, intakeStore })
+  const managerHandoverStore = openManagerHandoverStore(path.join(stateDir, 'manager-handover.json'))
+  const ownerHandoverStore = openOwnerHandoverStore(path.join(stateDir, 'owner-handover.json'))
+  const consult = createConsultService({
+    ctx, store, stateDir, intakeStore, executionStore, ownerHandoverStore, managerHandoverStore,
+    assertCoordinator: (spaceId, sessionId) => {
+      const space = store.getSpace(spaceId)
+      if (!space) return false
+      if (typeof space.managerSessionId === 'string' && space.managerSessionId.trim() !== '') return space.managerSessionId === sessionId
+      return intakeStore.listTakeovers().some(record => record.spaceId === spaceId && record.mainSessionId === sessionId)
+    },
+  })
+  const exchange = createExchangeService({ ctx, store, stateDir, executionStore, intakeStore, ownerHandoverStore, managerHandoverStore })
   const worktreeStore = openWorktreeStore(path.join(stateDir, 'worktrees.json'))
   // T46a: read receipts bind to the material revision the reader saw. They are
   // not approvals and never extend the event history's retention.
@@ -1135,6 +1147,62 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   // T47a: business decisions live in their own ledger keyed by the stable inbox
   // event id; they never touch task records, capacity or DSH permissions.
   const decisions = createDecisionService({ stateDir, logger: svc('logger') })
+  // #102: project-manager handover, configuration continuity and in-flight result
+  // continuation. Same state directory as the rest of the space ledgers.
+  const handoverRegistry = svc('workspaceRegistry')
+  const listHandoverSessions = async () => (await svc('sessionController').list({}, AbortSignal.timeout(10_000)))?.items ?? []
+  const readHandoverEvents = sessionId => readSessionEvents(svc('sessionController'), sessionId, AbortSignal.timeout(20000))
+  const handoverHosts = {
+    resolveAgent: async sessionId => { const resolved = await svc('sessionController').resolveAgent(sessionId); return resolved?.agent ?? null },
+    inject: (agent, message) => agent.inject(message),
+    setModel: (agent, selection) => agent.model.select(selection),
+    setPermission: (sessionId, preset) => {
+      const live = svc('sessions').get(sessionId)
+      if (live === undefined) throw new Error('受管会话未处于活跃状态。')
+      svc('permissionPresets').set(live, preset)
+    },
+    getPermission: sessionId => {
+      const live = svc('sessions').get(sessionId)
+      if (live === undefined) return null
+      return svc('permissionPresets').current?.(live) ?? null
+    },
+  }
+  const pendingHandoverDecisions = ({ spaceId }) => {
+    try {
+      const snapshot = remoteService?.inbox?.()
+      return (snapshot?.events ?? [])
+        .filter(event => event.spaceId === spaceId && event.decisionEligible === true && !event.decision?.kind)
+        .map(event => ({ id: event.id, issueKey: event.issueKey, type: event.type, title: event.title }))
+    } catch { return [] }
+  }
+  const managerHandover = createManagerHandover({
+    store, intakeStore, executionStore, modelSettings, decisions, handoverStore: managerHandoverStore,
+    workspaceRegistry: handoverRegistry,
+    listSessions: listHandoverSessions,
+    canActSpace: canActInSpace,
+    logger: svc('logger'), readEvents: readHandoverEvents,
+    hosts: handoverHosts,
+    resolveModel: async spaceId => {
+      const space = store.getSpace(spaceId)
+      if (!space) return { source: 'host-default', selection: null }
+      const repo = space.homeRepoMode ? space.homeRepo : space.repo
+      const catalog = await readModelCatalog(svc('llm'))
+      return modelSettings.resolveRole({ role: 'space-manager', spaceId, repoKey: repo ? repositoryKey(repo) : null, catalog })
+    },
+    briefSources: { pendingDecisions: pendingHandoverDecisions },
+  })
+  // #175: repository-owner handover. One durable ledger, independent state per repo.
+  const ownerHandover = createOwnerHandover({
+    store, consult, intakeStore, executionStore, modelSettings, handoverStore: ownerHandoverStore,
+    workspaceRegistry: handoverRegistry, listSessions: listHandoverSessions, readEvents: readHandoverEvents, hosts: handoverHosts,
+    resolveModel: async (spaceId, context = {}) => {
+      const space = store.getSpace(spaceId)
+      if (!space) return { source: 'host-default', selection: null }
+      const catalog = await readModelCatalog(svc('llm'))
+      return modelSettings.resolveRole({ role: 'repo-owner', spaceId, repoKey: context.repositoryKey ?? null, catalog })
+    },
+    briefSources: { pendingDecisions: pendingHandoverDecisions },
+  })
   function hookStoreMutations(store, methods) {
     for (const method of methods) {
       if (typeof store[method] !== 'function') continue
@@ -1238,7 +1306,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     nativeServices: () => ({ sessionController: svc('sessionController'), agents: svc('agents'), subagents: svc('subagents'), jobs: svc('jobs') }),
   })
   diagnosticsService.capacityService = capacity.capacityService
-  registerClearDataCommand(ctx, { store, intakeStore, executionStore, worktreeStore, reminders, consult, repoDescriptions, lifecycle, discovery, deliveryReuse, reviewPool, stateDir })
+  registerClearDataCommand(ctx, { store, intakeStore, executionStore, worktreeStore, reminders, consult, exchange, managerHandoverStore, ownerHandoverStore, repoDescriptions, lifecycle, discovery, deliveryReuse, reviewPool, stateDir })
   registerStartAuthorizationCommand(ctx, {
     store: startAuthorizationStore, authorization: startAuthorization, intakeStore,
     onChanged: () => { capacity.capacityService?.notifyStartAuthorizationChanged?.() },
@@ -1250,9 +1318,12 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     supervisionConfig: { enabled: supervisionConfigResolved.enabled, provider: supervisionConfigResolved.provider, model: supervisionConfigResolved.model, timeoutMs: supervisionConfigResolved.timeoutMs },
     supervisionEntries: () => supervision.entries(), supervision,
     candidateStore, mainSettleStore, executionPrStore, reviewStore, mergeStore, repoDescriptions, discovery, startAuthorizationStore,
+    managerHandover, ownerHandover, lifecycle, canActSpace: canActInSpace,
   })
   // hiveRemote lets trusted Host fixtures exercise the same Remote facade the Web
   // panel uses, without going through the HTTP gateway.
+  let managerHandoverStartup = null
+  let ownerHandoverStartup = null
   registerHostEntry('dsh-ghost-hive', {
     store, intakeStore, executionStore, worktreeStore, reminders, onboardingStore, modelSettings,
     mergeStore, settleStore, iterationStore, exchange, reviewStore, executionPrStore, candidateStore, mainSettleStore, finalMergeStore, reworkStore,
@@ -1262,8 +1333,27 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     get autoReviewCoordinator() { return autoReviewCoordinator },
     supervision, supervisionSessions, diagnosis, periodicReports, discovery, inboxReads, decisions, consult, repoDescriptions, lifecycle, stateDir, retention: { sweep },
     hiveDiagnostics: diagnosticsService,
+    managerHandover, managerHandoverStore, ownerHandover, ownerHandoverStore,
+    get managerHandoverStartup() { return managerHandoverStartup },
+    get ownerHandoverStartup() { return ownerHandoverStartup },
     hiveRemote: remoteService,
   })
+  // #102: automatic restart recovery + pending-result delivery, gated by lifecycle and active spaces.
+  managerHandoverStartup = (async () => {
+    if (!lifecycle.canAct()) return { skipped: 'lifecycle-closed', recovered: [], reconciled: [], briefs: [], deliveries: [] }
+    try { return await managerHandover.recoverAndDeliver({ canActSpace: canActInSpace }) } catch (error) {
+      try { svc('logger')?.warn?.(`dsh-ghost-hive: manager handover recovery failed: ${error?.message ?? error}`) } catch { /* logger unavailable */ }
+      return { error: String(error?.message ?? error), recovered: [], reconciled: [], briefs: [], deliveries: [] }
+    }
+  })()
+  // #175: finish committed owner handovers and re-deliver only still-pending owner consultations.
+  ownerHandoverStartup = (async () => {
+    if (!lifecycle.canAct()) return { skipped: 'lifecycle-closed', recovered: [], reconciled: [], briefs: [], deliveries: [] }
+    try { return await ownerHandover.recoverAndDeliver({ canActSpace: canActInSpace }) } catch (error) {
+      try { svc('logger')?.warn?.(`dsh-ghost-hive: owner handover recovery failed: ${error?.message ?? error}`) } catch { /* logger unavailable */ }
+      return { error: String(error?.message ?? error), recovered: [], reconciled: [], briefs: [], deliveries: [] }
+    }
+  })()
 
   try { svc('logger')?.info?.(`dsh-ghost-hive: loaded ${store.listSpaces().length} space(s)`) } catch { /* logger not ready during early apply */ }
 
@@ -1674,7 +1764,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       const target = store.getSpace(spaceId)
       if (!target) throw new Error(`空间不存在：${spaceId}`)
       const fromSessionId = typeof exec.agent?.id === 'string' ? exec.agent.id : ''
-      await assertOwnerConfigSource({ ctx, space: target, fromSessionId, repository: args.repository, workspaceId: args.workspaceId })
+      await assertOwnerConfigSource({ ctx, space: target, fromSessionId, ownerHandoverStore, repository: args.repository, workspaceId: args.workspaceId })
       const space = store.updateOwnerSettings({
         spaceId,
         repository: args.repository,
@@ -2499,6 +2589,76 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         onReconciled: sessionId => { if (capacity.capacityService) capacity.capacityService.managedSessions.add(sessionId) },
         gate: lifecycle,
         signal: exec?.signal,
+      })
+    },
+  }))
+
+  svc('tools').register(defineTool({
+    name: 'hive_handover_issue',
+    description: '执行者交接（沿用原任务、分支、工作树、候选与审查轮次）。User-designated or owner-organized formal handover of ONE managed issue to a different native executor while preserving the original issue, branch, worktree, candidate and review rounds. Call only when the CURRENT user explicitly designates this handover, or a repository owner/manager has verified the original executor is stopped on this issue (e.g. the old executor already moved on to another issue) and formally transfers the urgent repair. Verifies the original ticket, branch, worktree and progress; accepts a damaged old session but marks unverifiable history as unknown; resolves and applies the latest execution role model; delivers the handover briefing to the target session and switches ownership ONLY after a native accepted/observed receipt. A refused, rejected or unknown target never seizes ownership. The old session is left untouched (never archived or deleted); after success only the target session is the effective executor for this issue, the old session can no longer act on this issue and remains able to continue other issues. Ordinary assistance or chatter never changes ownership.',
+    parameters: {
+      reference: { type: 'string', required: true, description: 'Full GitHub issue reference: owner/repo#N or https://github.com/owner/repo/issues/N' },
+      toSessionId: { type: 'string', description: 'Optional existing native session ID to reuse as the new executor in the original worktree. Omit to create a new session in the same worktree workspace.' },
+      kind: { type: 'string', enum: ['user-designated', 'owner-transfer'], description: 'user-designated (default): user explicitly designated the handover; owner-transfer: repository owner/manager verified the old executor is stopped on this issue and formally transfers an urgent repair while other work continues.' },
+      reason: { type: 'string', description: 'Optional short reason recorded with the handover evidence.' },
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true, properties: { handover: { type: 'object', additionalProperties: true, required: true }, execution: { type: 'object', additionalProperties: true, required: true } } },
+      render: (_args, value) => {
+        const h = value.handover ?? {}
+        const v = h.verification ?? {}
+        return [{
+          type: 'text',
+          text: [
+            `工单 ${value.execution?.issueKey ?? '?'} 执行者交接完成：${h.fromSessionId ?? '?'} → ${h.toSessionId ?? '?'}（${h.kind}）。`,
+            `已核对原单 ${v.issue?.key ?? '?'}（${v.issue?.title ?? 'unknown'}），分支 ${v.branch?.actual ?? 'unknown'}，工作树沿用=${String(v.worktree?.preserved === true)}，候选 ${v.progress?.candidate ?? '无'}，审查轮次 ${v.progress?.roundCount ?? 0}。`,
+            `旧会话核对：${v.oldSession?.status ?? 'unknown'}，本单已停稳=${String(v.oldSession?.stoppedOnIssue)}，历史=${v.oldSession?.historical ?? 'unknown'}；旧会话未被归档或删除，仍可继续其他工单。`,
+            `最新配置：${h.latestConfig?.model?.selection ? `${h.latestConfig.model.selection.provider ?? 'unknown'}/${h.latestConfig.model.selection.model ?? 'unknown'}` : '宿主默认/未指定模型'}；投递回执 ${h.delivery?.outcome ?? 'unknown'} → ${h.delivery?.sessionId ?? '?'}。`,
+          ].join('\n'),
+        }]
+      },
+    },
+    async execute(args, exec) {
+      if (!lifecycle.canAct()) throw new Error('Hive 已停用或待人工继续：未执行执行者交接。')
+      const ref = parseIssueReference(args.reference)
+      const existing = intakeStore.getTakeover(ref)
+      if (!existing) throw new Error(`工单 ${ref.owner}/${ref.repo}#${ref.number} 尚未被 Hive 接管，不能交接。`)
+      const kind = args.kind ?? 'user-designated'
+      const execution = executionStore.getByIssue(ref.repoKey, ref.number)
+      const { space } = authorizeHandoverActor({
+        listSpaces: () => store.listSpaces(),
+        workspaceRegistry: svc('workspaceRegistry'),
+        intakeStore,
+        agent: exec.agent,
+        existing,
+        kind,
+        execution: execution ?? null,
+      })
+      if (!canActInSpace(space.id)) throw new Error('该空间已暂停或停用，未执行执行者交接。')
+      if (!execution) throw new Error(`工单 ${ref.owner}/${ref.repo}#${ref.number} 尚无受管执行登记，不能交接。`)
+      return handoverIssueExecution({
+        space,
+        intake: existing,
+        intakeStore,
+        executionStore,
+        reviewStore,
+        worktreeStore,
+        sessionController: svc('sessionController'),
+        workspaceRegistry: svc('workspaceRegistry'),
+        agents: svc('agents'),
+        subagents: svc('subagents'),
+        jobs: svc('jobs'),
+        targetSessionId: args.toSessionId,
+        kind,
+        reason: args.reason ?? '',
+        modelForRole: ({ role = 'execution' }) => modelForRole({ role, spaceId: space.id, repoKey: existing.repoKey }),
+        checkIssueFresh: async current => {
+          const repo = allSpaceRepos(space).find(candidate => repositoryKey(candidate) === current.repoKey)
+          if (!repo) return { state: 'unknown', reason: '未找到绑定仓库' }
+          const issue = await readGitHubIssue({ repoPath: repo.workspacePath, originUrl: repo.remote?.url ?? null, ref, env: process.env })
+          return { state: issue.state, title: issue.title, updatedAt: issue.updatedAt ?? null }
+        },
+        signal: exec.signal,
       })
     },
   }))
@@ -3631,14 +3791,14 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   }
   svc('tools').register(defineTool({
     name: 'hive_request_review_fix',
-    description: 'Deliver the current review fix instruction back to the ORIGINAL executor Session under one stable deliveryId. Only the registered reviewer Session of that review may call. The outcome comes from the native receipt: unknown or rejected attempts are recorded but never settle the round, and an already settled deliveryId is not sent twice. Never approves, merges or resets rounds.',
+    description: 'Deliver the current review fix instruction back to the CURRENT executor Session (the original executor before handover, or the transferred current executor after handover) under one stable deliveryId. Only the registered reviewer Session of that review may call. The outcome comes from the native receipt: unknown or rejected attempts are recorded but never settle the round, and an already settled deliveryId is not sent twice. After handover the old executor delivery key is superseded and the new executor needs a new stable key. Never approves, merges or resets rounds.',
     parameters: {
       reviewId: { type: 'string', required: true, description: 'Review ID returned by hive_start_issue_review' },
       deliveryId: { type: 'string', required: true, description: 'Stable delivery key for this fix request; reuse the same key for a retry, a new key for a new round' },
     },
     output: {
       schema: { type: 'object', additionalProperties: true, properties: { record: { type: 'object', additionalProperties: true, required: true }, fixRequest: { type: 'object', additionalProperties: true, required: true }, resent: { type: 'boolean', required: true } } },
-      render: (_args, value) => [{ type: 'text', text: '修复指令已交回原执行会话：' + value.fixRequest.deliveryId + ' · 回执 ' + value.fixRequest.outcome + (value.resent ? '' : ' · 稳定键已落定，未重发') }],
+      render: (_args, value) => [{ type: 'text', text: '修复指令已交回当前执行会话：' + value.fixRequest.sessionId + ' · ' + value.fixRequest.deliveryId + ' · 回执 ' + value.fixRequest.outcome + (value.resent ? '' : ' · 稳定键已落定，未重发') }],
     },
     async execute(args, exec) {
       const callerSessionId = typeof exec.agent?.id === 'string' ? exec.agent.id : ''
@@ -3646,14 +3806,14 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       const record = reviewStore.getById(String(args.reviewId).trim())
       if (!record) throw new Error('审查登记不存在：' + args.reviewId)
       if (record.reviewer.sessionId !== callerSessionId) throw new Error('调用者 ' + callerSessionId + ' 不是登记的独立审查者 ' + record.reviewer.sessionId + '。')
-      const result = await requestExecutorFix({ reviewStore, reviewId: record.id, deliveryId: String(args.deliveryId).trim(), deliver: deliverNativeInstruction })
+      const result = await requestExecutorFix({ reviewStore, reviewId: record.id, deliveryId: String(args.deliveryId).trim(), deliver: deliverNativeInstruction, sessionController: svc('sessionController'), liveSession: svc('sessions')?.get?.(record.executorSessionId) ?? null })
       const settled = await reviewPool.settle(reviewWorkKey(record.issueKey), { outcome: 'fix-requested', deliveryId: result.fixRequest.deliveryId })
       return { record: result.record, fixRequest: result.fixRequest, resent: result.resent, released: settled.settled, nextStarted: settled.started }
     },
   }))
   svc('tools').register(defineTool({
     name: 'hive_resubmit_review',
-    description: 'After the executor committed the fix in the SAME worktree and branch, advance the stopped-fix review to the next round bound to the new candidate commit. Only the registered executor Session may call. Refuses dirty trees, branch mismatch and non-descending candidates; a moved candidate records its reverification scope. Never approves, merges or weakens tests.',
+    description: 'After the CURRENT executor committed the fix in the SAME worktree and branch, advance the stopped-fix review to the next round bound to the new candidate commit. Only the current registered executor Session may call; after handover the old executor is refused. Refuses dirty trees, branch mismatch and non-descending candidates; a moved candidate records its reverification scope. A handed-over executor may submit new evidence at the same preserved candidate as a new candidate round. Never approves, merges or weakens tests.',
     parameters: {
       reviewId: { type: 'string', required: true, description: 'Review ID returned by hive_start_issue_review' },
     },

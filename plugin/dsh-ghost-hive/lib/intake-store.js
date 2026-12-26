@@ -1237,5 +1237,32 @@ export function openIntakeStore(filePath) {
       commit(next)
       return { found: true, updated: true, record: structuredClone(target), delivery: structuredClone(entry) }
     },
+    /** Project manager handover: transfer the one recorded main session; prior holder stays in append-only activity. */
+    preflightMainSessionReassignment({ spaceId, fromSessionId, toSessionId }) {
+      if (typeof spaceId !== 'string' || !spaceId.trim() || typeof fromSessionId !== 'string' || !fromSessionId.trim() || typeof toSessionId !== 'string' || !toSessionId.trim()) {
+        throw new IntakeStoreError('HANDOVER_INVALID', '主管交接会话参数无效。')
+      }
+      // Independent orders with another/null main session are valid and intentionally untouched.
+      return { ok: true, transferCount: document.intakes.filter(item => item.spaceId === spaceId && item.mainSessionId === fromSessionId).length }
+    },
+    reassignMainSession({ spaceId, fromSessionId, toSessionId }) {
+      if (!spaceId || !fromSessionId || !toSessionId) throw new IntakeStoreError('HANDOVER_INVALID', '主管交接会话参数无效。')
+      const next = structuredClone(document)
+      const now = new Date().toISOString()
+      let changed = 0
+      for (const record of next.intakes.filter(item => item.spaceId === spaceId)) {
+        // Only records whose recorded main session is the outgoing manager transfer.
+        // Child/independent orders with null or another main session are left intact.
+        if (record.mainSessionId !== fromSessionId) continue
+        if (record.mainSessionId === toSessionId) continue
+        record.mainSessionId = toSessionId
+        if (record.startIntent?.sessionId === fromSessionId) record.startIntent.sessionId = toSessionId
+        record.activity.push({ type: 'main-handover', at: now, id: newActivityId(), fromSessionId, toSessionId })
+        record.updatedAt = now
+        changed += 1
+      }
+      if (changed) commit(next)
+      return { changed, fromSessionId, toSessionId }
+    },
   }
 }

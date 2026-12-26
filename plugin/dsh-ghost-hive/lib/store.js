@@ -412,6 +412,17 @@ export function openHiveStore(filePath, { now = () => new Date() } = {}) {
       target.updatedAt = new Date().toISOString()
       commit(next)
     },
+    /** Explicit manager handover: compare-and-swap the single effective manager session. Old id remains in handover ledger. */
+    replaceManagerSession({ spaceId, sessionId, expectedSessionId }) {
+      const next = structuredClone(document)
+      const target = next.spaces.find(item => item.id === spaceId)
+      if (!target || !sessionId) throw new Error('空间不存在或接任主管会话无效。')
+      if (target.managerSessionId === sessionId) return
+      if (!target.managerSessionId || target.managerSessionId !== expectedSessionId) throw new Error('现任主管会话已变化，拒绝覆盖交接。')
+      target.managerSessionId = sessionId
+      target.updatedAt = new Date().toISOString()
+      commit(next)
+    },
     updateSpace({ spaceId, name, icon, color, repoDescriptionInitOnBind }) {
       const space = getSpace(spaceId)
       if (!space) throw new HiveStoreError('SPACE_NOT_FOUND', `空间不存在：${spaceId}`)
@@ -506,6 +517,7 @@ export function openHiveStore(filePath, { now = () => new Date() } = {}) {
         : space.repo
       if (!repo) throw new HiveStoreError('REPOSITORY_NOT_FOUND', `空间「${space.name}」未绑定工作区 ${workspaceId ?? '(未指定)'}。`)
       if (repo.owner === null) throw new HiveStoreError('OWNER_NOT_APPLICABLE', '该协调仓库不设负责人，不能登记负责人会话。')
+      if (!repo.owner) throw new HiveStoreError('OWNER_NOT_APPLICABLE', '协调仓库不设负责人。')
       const trimmed = typeof sessionId === 'string' ? sessionId.trim() : ''
       if (!trimmed) throw new HiveStoreError('INVALID_OWNER_SESSION', '负责人原生会话 ID 不能为空。')
       const current = repo.owner.sessionId
@@ -523,10 +535,39 @@ export function openHiveStore(filePath, { now = () => new Date() } = {}) {
       commit(next)
       return structuredClone(target)
     },
+    /** Replace the owner session of one repository after a verified handover; idempotent for the expected target. */
+    replaceOwnerSession({ spaceId, workspaceId, sessionId, expectedSessionId }) {
+      const space = getSpace(spaceId)
+      if (!space) throw new HiveStoreError('SPACE_NOT_FOUND', `空间不存在：${spaceId}`)
+      const repos = allSpaceRepos(space)
+      if (repos.length === 0) throw new HiveStoreError('SPACE_NOT_BOUND', `空间「${space.name}」尚未绑定工作区。`)
+      const repo = space.homeRepoMode ? repos.find(item => item.workspaceId === workspaceId) : space.repo
+      if (!repo) throw new HiveStoreError('REPOSITORY_NOT_FOUND', `空间「${space.name}」未绑定工作区 ${workspaceId ?? '(未指定)'}。`)
+      const trimmed = typeof sessionId === 'string' ? sessionId.trim() : ''
+      if (!trimmed) throw new HiveStoreError('INVALID_OWNER_SESSION', '负责人原生会话 ID 不能为空。')
+      const expected = typeof expectedSessionId === 'string' ? expectedSessionId.trim() : ''
+      if (!expected) throw new HiveStoreError('INVALID_OWNER_SESSION', '负责人交接必须核对原原生会话 ID。')
+      const current = repo.owner.sessionId
+      if (current === trimmed) return structuredClone(space)
+      if (current === null || current !== expected) {
+        throw new HiveStoreError('OWNER_SESSION_CONFLICT', `仓库负责人会话与交接记录不一致（当前 ${current ?? '未登记'}），拒绝切换。`)
+      }
+      const next = structuredClone(document)
+      const target = next.spaces.find(item => item.id === spaceId)
+      const targetRepo = target.homeRepoMode
+        ? allSpaceRepos(target).find(item => item.workspaceId === repo.workspaceId)
+        : target.repo
+      targetRepo.owner.sessionId = trimmed
+      target.updatedAt = new Date().toISOString()
+      commit(next)
+      return structuredClone(target)
+    },
     updateOwnerSettings({ spaceId, repository, workspaceId, displayName, avatar, responsibility, supplement }) {
       const space = getSpace(spaceId)
       if (!space) throw new HiveStoreError('SPACE_NOT_FOUND', `空间不存在：${spaceId}`)
-      const primary = space.homeRepoMode ? space.homeRepo : space.repo
+      const primary = workspaceId !== undefined
+        ? allSpaceRepos(space).find(item => item.workspaceId === workspaceId)
+        : (space.homeRepoMode ? space.homeRepo : space.repo)
       if (!primary) throw new HiveStoreError('SPACE_NOT_BOUND', `空间「${space.name}」尚未绑定工作区。`)
       if (repository === undefined && workspaceId === undefined && primary.owner === null) {
         throw new HiveStoreError('OWNER_NOT_APPLICABLE', '该协调仓库不设负责人，不能修改负责人配置。')
