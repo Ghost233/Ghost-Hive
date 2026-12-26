@@ -152,6 +152,12 @@ function buildInboxView(service, allIntakes = service.intakeStore?.listTakeovers
       if (manager.claimCount === 1 && manager.sessionId) managerBySpace.set(space.id, { sessionId: manager.sessionId })
     }
   } catch { /* no trusted manager this run: inbox events simply carry manager: null */ }
+  let suggestions = []
+  try {
+    if (service.suggestionService && typeof service.suggestionService.list === 'function') {
+      suggestions = service.suggestionService.list({ spaceIds: visibleSpaceIds })
+    }
+  } catch { suggestions = [] }
   // Contract disputes that exceeded manager authority reuse the inbox pending projection.
   // Read only visible spaces, and only their own exchange records, so another/archived space never leaks in.
   const exchanges = []
@@ -168,6 +174,7 @@ function buildInboxView(service, allIntakes = service.intakeStore?.listTakeovers
   return buildInboxSnapshot({
     intakes,
     executions,
+    suggestions,
     exchanges,
     spaces: visibleSpaces ?? [],
     supervisionEntries: supervisionEntries ?? [],
@@ -357,7 +364,7 @@ function answerContinuationOf(service) {
 export class HiveRemoteService extends TypertRemoteService {
   static inject = ['workspaceRegistry']
 
-  constructor(ctx, { store, workspaceRegistry, intakeStore = null, executionStore = null, capacityService = null, onboardingStore = null, modelSettings = null, supervisionConfig = null, reminders = null, eventNotifications = null, supervisionEntries = null, supervision = null, diagnosis = null, inboxReads = null, decisions = null, answerContinuation = null, lifecycleGate = null, candidateStore = null, mainSettleStore = null, executionPrStore = null, reviewStore = null, mergeStore = null, repoDescriptions = null, discovery = null, startAuthorizationStore = null, managerHandover = null, ownerHandover = null, managerHandoverStore = null, ownerHandoverStore = null, lifecycle = null, canActSpace = null, queueAuthority = null, workRecordStore = null, exchange = null, coalesce = null }) {
+  constructor(ctx, { store, workspaceRegistry, intakeStore = null, executionStore = null, capacityService = null, onboardingStore = null, modelSettings = null, supervisionConfig = null, reminders = null, eventNotifications = null, supervisionEntries = null, supervision = null, diagnosis = null, inboxReads = null, decisions = null, answerContinuation = null, lifecycleGate = null, candidateStore = null, mainSettleStore = null, executionPrStore = null, reviewStore = null, mergeStore = null, repoDescriptions = null, discovery = null, startAuthorizationStore = null, managerHandover = null, ownerHandover = null, managerHandoverStore = null, ownerHandoverStore = null, lifecycle = null, canActSpace = null, queueAuthority = null, workRecordStore = null, exchange = null, coalesce = null, suggestions = null }) {
     super(ctx, SERVICE_KEY, { namespace: HIVE_REMOTE_NAMESPACE })
     this.managerCoordinator = managerHandover
     this.ownerCoordinator = ownerHandover
@@ -395,6 +402,7 @@ export class HiveRemoteService extends TypertRemoteService {
     this.workRecordStore = workRecordStore
     this.exchange = exchange
     this.coalesce = coalesce
+    this.suggestionService = suggestions
     hiveServiceInstance = this
   }
 
@@ -620,6 +628,27 @@ export class HiveRemoteService extends TypertRemoteService {
       if (!this.eventNotifications || typeof this.eventNotifications.deleteRule !== 'function') throw new Error('事件通知服务未启用。')
       const deleted = this.eventNotifications.deleteRule(id)
       return { ...buildReminderRulesView(this), deleted }
+    } catch (error) { throw toRemoteError(error) }
+  }
+
+  /**
+   * Improvement suggestions derived from real failure/blocker ledgers (#200).
+   * Bare identifier parameter for Typert source-mode descriptor discovery.
+   * Read-only over visible (non-archived) spaces; decision status comes from
+   * the shared inbox-decisions ledger. Never changes config or installs Skills.
+   */
+  suggestions(spaceId) {
+    try {
+      if (!this.suggestionService || typeof this.suggestionService.list !== 'function') throw new Error('改进建议服务未启用。')
+      const visible = visibleSpacesOf(this)
+      let spaceIds = visible === null ? null : new Set(visible.map(space => space.id))
+      if (spaceId !== undefined && spaceId !== null) {
+        if (typeof spaceId !== 'string' || spaceId.trim() === '') throw new Error('spaceId 必须是非空字符串空间 ID；查询全部可见空间请省略或传 null。')
+        const requested = spaceId.trim()
+        if (spaceIds !== null && !spaceIds.has(requested)) throw new Error(`空间不存在或已归档，不返回其改进建议：${requested}`)
+        spaceIds = new Set([requested])
+      }
+      return this.suggestionService.list({ spaceIds })
     } catch (error) { throw toRemoteError(error) }
   }
 
@@ -1567,7 +1596,7 @@ export class HiveRemoteService extends TypertRemoteService {
   }
 }
 
-const REMOTE_EXPORTS = ['inspectionHistory', 'inspectionSession', 'inspectionTargets', 'inspectionSetTargetPaused', 'inspectionCheckNow', 'snapshot', 'inspectWorkspace', 'branches', 'createSpace', 'updateSpace', 'managerChat', 'managerHandoverStatus', 'managerHandover', 'managerConfigure', 'managerBrief', 'managerOldSession', 'managerResultArrive', 'managerResults', 'managerResultDeliver', 'managerRecover', 'managerRecoverSession', 'managerRecoveryStatus', 'ownerHandoverStatus', 'ownerHandover', 'ownerConfigure', 'ownerBrief', 'ownerOldSession', 'ownerConsultations', 'ownerRecover', 'ownerRecoverSession', 'ownerRecoveryStatus', 'deleteSpace', 'enableHomeRepo', 'bindWorkspace', 'setRepoDescriptionInitOnBind', 'updateRepository', 'board', 'capacity', 'setCapacityDefault', 'setCapacityOverride', 'setReviewCapacityDefault', 'setReviewCapacityOverride', 'setCapacityPaused', 'stopIssue', 'continueIssue', 'taskDetail', 'adjustTaskPriority', 'inbox', 'inboxPriority', 'inboxAnswerPending', 'reminderRules', 'saveReminderRule', 'setReminderRuleEnabled', 'deleteReminderRule', 'eventNotificationRules', 'saveEventNotificationRule', 'setEventNotificationRuleEnabled', 'deleteEventNotificationRule', 'handoff', 'inboxDecide', 'inboxMarkRead', 'onboarding', 'completeOnboarding', 'skipOnboarding', 'capabilities', 'markInboxRead', 'actionAuthorization']
+const REMOTE_EXPORTS = ['inspectionHistory', 'inspectionSession', 'inspectionTargets', 'inspectionSetTargetPaused', 'inspectionCheckNow', 'snapshot', 'inspectWorkspace', 'branches', 'createSpace', 'updateSpace', 'managerChat', 'managerHandoverStatus', 'managerHandover', 'managerConfigure', 'managerBrief', 'managerOldSession', 'managerResultArrive', 'managerResults', 'managerResultDeliver', 'managerRecover', 'managerRecoverSession', 'managerRecoveryStatus', 'ownerHandoverStatus', 'ownerHandover', 'ownerConfigure', 'ownerBrief', 'ownerOldSession', 'ownerConsultations', 'ownerRecover', 'ownerRecoverSession', 'ownerRecoveryStatus', 'deleteSpace', 'enableHomeRepo', 'bindWorkspace', 'setRepoDescriptionInitOnBind', 'updateRepository', 'board', 'capacity', 'setCapacityDefault', 'setCapacityOverride', 'setReviewCapacityDefault', 'setReviewCapacityOverride', 'setCapacityPaused', 'stopIssue', 'continueIssue', 'taskDetail', 'adjustTaskPriority', 'inbox', 'suggestions', 'inboxPriority', 'inboxAnswerPending', 'reminderRules', 'saveReminderRule', 'setReminderRuleEnabled', 'deleteReminderRule', 'eventNotificationRules', 'saveEventNotificationRule', 'setEventNotificationRuleEnabled', 'deleteEventNotificationRule', 'handoff', 'inboxDecide', 'inboxMarkRead', 'onboarding', 'completeOnboarding', 'skipOnboarding', 'capabilities', 'markInboxRead', 'actionAuthorization']
 for (const method of REMOTE_EXPORTS) {
   Remote({ name: method })(HiveRemoteService.prototype[method], {
     name: method,
@@ -1577,6 +1606,6 @@ for (const method of REMOTE_EXPORTS) {
   })
 }
 
-export function registerHiveRemote(ctx, { store, workspaceRegistry, intakeStore = null, executionStore = null, capacityService = null, onboardingStore = null, modelSettings = null, supervisionConfig = null, reminders = null, eventNotifications = null, supervisionEntries = null, supervision = null, diagnosis = null, inboxReads = null, decisions = null, answerContinuation = null, lifecycleGate = null, candidateStore = null, mainSettleStore = null, executionPrStore = null, reviewStore = null, mergeStore = null, repoDescriptions = null, discovery = null, startAuthorizationStore = null, managerHandover = null, ownerHandover = null, managerHandoverStore = null, ownerHandoverStore = null, lifecycle = null, canActSpace = null, queueAuthority = null, workRecordStore = null, exchange = null, coalesce = null }) {
-  return new HiveRemoteService(ctx, { store, workspaceRegistry, intakeStore, executionStore, capacityService, onboardingStore, modelSettings, supervisionConfig, reminders, eventNotifications, supervisionEntries, supervision, diagnosis, inboxReads, decisions, answerContinuation, lifecycleGate, candidateStore, mainSettleStore, executionPrStore, reviewStore, mergeStore, repoDescriptions, discovery, startAuthorizationStore, managerHandover, ownerHandover, managerHandoverStore, ownerHandoverStore, lifecycle, canActSpace, queueAuthority, workRecordStore, exchange, coalesce })
+export function registerHiveRemote(ctx, { store, workspaceRegistry, intakeStore = null, executionStore = null, capacityService = null, onboardingStore = null, modelSettings = null, supervisionConfig = null, reminders = null, eventNotifications = null, supervisionEntries = null, supervision = null, diagnosis = null, inboxReads = null, decisions = null, answerContinuation = null, lifecycleGate = null, candidateStore = null, mainSettleStore = null, executionPrStore = null, reviewStore = null, mergeStore = null, repoDescriptions = null, discovery = null, startAuthorizationStore = null, managerHandover = null, ownerHandover = null, managerHandoverStore = null, ownerHandoverStore = null, lifecycle = null, canActSpace = null, queueAuthority = null, workRecordStore = null, exchange = null, coalesce = null, suggestions = null }) {
+  return new HiveRemoteService(ctx, { store, workspaceRegistry, intakeStore, executionStore, capacityService, onboardingStore, modelSettings, supervisionConfig, reminders, eventNotifications, supervisionEntries, supervision, diagnosis, inboxReads, decisions, answerContinuation, lifecycleGate, candidateStore, mainSettleStore, executionPrStore, reviewStore, mergeStore, repoDescriptions, discovery, startAuthorizationStore, managerHandover, ownerHandover, managerHandoverStore, ownerHandoverStore, lifecycle, canActSpace, queueAuthority, workRecordStore, exchange, coalesce, suggestions })
 }

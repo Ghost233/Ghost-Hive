@@ -1,0 +1,24 @@
+#!/usr/bin/env node
+// Runs #200 improvement-suggestion tests plus the related Hive inbox, decision,
+// service, clear-data and real apply() wiring regression suites. Pure local tests:
+// uses temporary state dirs and no ports, GitHub calls or user config writes.
+import { spawnSync } from 'node:child_process'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+const preloader = path.join(root, 'tests/suggestions/host-resolve.mjs')
+const suites = [
+  'tests/suggestions/evidence.test.mjs',
+  'tests/suggestions/suggestions.test.mjs',
+  'tests/suggestions/remote-and-apply.test.mjs',
+  'tests/decisions.test.mjs',
+  'tests/inbox.test.mjs',
+  'tests/service.test.mjs',
+  'tests/clear-data.test.mjs',
+  'tests/wiring-entry.test.mjs',
+]
+const result = spawnSync(process.execPath, ['--test', '--import', preloader, ...suites], {
+  cwd: root, stdio: 'inherit',
+})
+process.exit(result.status ?? 1)

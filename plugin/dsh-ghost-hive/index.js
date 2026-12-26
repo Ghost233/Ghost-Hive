@@ -62,6 +62,9 @@ import { reviewEvidenceGate } from './lib/review.js'
 import { openReleaseStore } from './lib/release-store.js'
 import { approveFinalMergeFromNative, mergeApprovedFinal } from './lib/final-merge.js'
 import { approveRepoDeliveryFromNative, deliverApprovedRepo, settleMainIssue, resolveMainTarget, parseMainReceiptDirective } from './lib/main-settle.js'
+import { openSuggestionStore } from './lib/suggestions/store.js'
+import { createSuggestionService } from './lib/suggestions/service.js'
+import { createSuggestionToolSpecs } from './lib/suggestions/tools.js'
 import { openOfflineStore } from './lib/offline-store.js'
 import { registerHostEntry } from './lib/host-registry.js'
 import { registerHiveRemote } from './lib/service.js'
@@ -1735,6 +1738,11 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   // cumulative batch summaries to the supervisor; consults, major alerts and
   // pending decisions keep their existing channels.
   const taskReturn = createTaskReturnService({ stateDir, store, intakeStore, executionStore, consult, lifecycle, ctx })
+  const suggestionLedger = openSuggestionStore(path.join(stateDir, 'suggestions.json'))
+  const suggestions = createSuggestionService({
+    store, intakeStore, executionStore, reviewStore, offlineStore,
+    decisions, ledger: suggestionLedger, lifecycle, workspaceRegistry: svc('workspaceRegistry') ?? {},
+  })
   function hookStoreMutations(store, methods) {
     for (const method of methods) {
       if (typeof store[method] !== 'function') continue
@@ -1866,6 +1874,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     nativeServices: () => ({ sessionController: svc('sessionController'), agents: svc('agents'), subagents: svc('subagents'), jobs: svc('jobs') }),
   })
   diagnosticsService.capacityService = capacity.capacityService
+  for (const spec of createSuggestionToolSpecs({ suggestions })) svc('tools').register(defineTool(spec))
 
 
   svc('tools').register(defineTool({
@@ -1912,7 +1921,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     },
   }))
 
-  registerClearDataCommand(ctx, { store, intakeStore, executionStore, worktreeStore, reminders, decisions, eventNotifications, consult, workRecordStore, pollStore, prFollowupStore, ciStore, followUpStore, automationStore: automation.store, pollService: managedPoll, exchange, managerHandoverStore, ownerHandoverStore, repoDescriptions, lifecycle, discovery, deliveryReuse, reviewPool, arrangementStore, reporting: keyReporting, taskReturn, coalesce, stateDir })
+  registerClearDataCommand(ctx, { store, intakeStore, executionStore, worktreeStore, reminders, decisions, eventNotifications, consult, workRecordStore, pollStore, prFollowupStore, ciStore, followUpStore, automationStore: automation.store, pollService: managedPoll, exchange, managerHandoverStore, ownerHandoverStore, repoDescriptions, lifecycle, discovery, deliveryReuse, reviewPool, arrangementStore, reporting: keyReporting, taskReturn, coalesce, suggestions, stateDir })
   const toMainIssueRef = value => {
     const match = String(value ?? '').match(/^[^/]+\/([^/]+)\/([^/]+)#([1-9][0-9]*)$/)
     return match ? `${match[1]}/${match[2]}#${match[3]}` : value
@@ -1940,7 +1949,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     supervisionEntries: () => supervision.entries(), supervision, diagnosis,
     candidateStore, mainSettleStore, executionPrStore, reviewStore, mergeStore, repoDescriptions, discovery, startAuthorizationStore,
     managerHandover, ownerHandover, managerHandoverStore, ownerHandoverStore, lifecycle, canActSpace: canActInSpace, queueAuthority: authorizeQueueAdjustment,
-    workRecordStore, exchange, coalesce,
+    workRecordStore, exchange, coalesce, suggestions,
   })
   // hiveRemote lets trusted Host fixtures exercise the same Remote facade the Web
   // panel uses, without going through the HTTP gateway.
@@ -1953,7 +1962,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     get capacityBackfill() { return capacity.capacityBackfill },
     get capacityService() { return capacity.capacityService },
     get autoReviewCoordinator() { return autoReviewCoordinator },
-    supervision, supervisionSessions, diagnosis, periodicReports, discovery, inboxReads, decisions, consult, coalesce, taskReturn, repoDescriptions, lifecycle, stateDir, retention: { sweep },
+    supervision, supervisionSessions, diagnosis, periodicReports, discovery, inboxReads, decisions, consult, coalesce, suggestions, taskReturn, repoDescriptions, lifecycle, stateDir, retention: { sweep },
     hiveDiagnostics: diagnosticsService,
     managerHandover, managerHandoverStore, ownerHandover, ownerHandoverStore,
     get managerHandoverStartup() { return managerHandoverStartup },

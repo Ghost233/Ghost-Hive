@@ -349,6 +349,7 @@ export const DECISION_OPTIONS = {
   'seat-held': [{ key: 'wait', label: '等待交付' }, { key: 'hold', label: '暂缓' }],
   'issue-closed': [{ key: 'settle', label: '核对并收尾' }, { key: 'reopen', label: '保留待核实' }],
   'work-record-gap': [{ key: 'retry', label: '重新尝试写回一次' }, { key: 'hold', label: '暂缓处理' }],
+  'improvement-suggestion': [{ key: 'adopt', label: '采纳建议（仅记录决定）' }, { key: 'decline', label: '不采纳' }],
 }
 
 // 只有真正受正式名额影响的待决事项才显示满额等待原因；工单关闭等事项与容量无关。
@@ -400,7 +401,7 @@ function makeDecorator({ decisions = null, managers = null, capacityFull = false
  * @param nowMs current time in ms
  * @param retentionMs history horizon (default 30 days)
  */
-export function buildInboxSnapshot({ intakes = [], executions = [], exchanges = [], spaces = [], supervisionEntries = [], discovery = null, reminderLedger = null, ruleDeliveries = [], eventDeliveries = [], readLedger = null, alertLedger = null, decisions = null, managerBySpace = null, capacitySnapshot = null, workRecords = [], nowMs = Date.now(), retentionMs = HISTORY_RETENTION_MS } = {}) {
+export function buildInboxSnapshot({ intakes = [], executions = [], suggestions = [], exchanges = [], spaces = [], supervisionEntries = [], discovery = null, reminderLedger = null, ruleDeliveries = [], eventDeliveries = [], readLedger = null, alertLedger = null, decisions = null, managerBySpace = null, capacitySnapshot = null, workRecords = [], nowMs = Date.now(), retentionMs = HISTORY_RETENTION_MS } = {}) {
   const executionByKey = new Map(executions.map(record => [String(record.issueKey), record]))
   const ledger = reminderLedger instanceof Map ? reminderLedger : null
   const managers = managerBySpace instanceof Map ? managerBySpace : null
@@ -492,7 +493,36 @@ export function buildInboxSnapshot({ intakes = [], executions = [], exchanges = 
   const visibleActionIds = new Set(events.filter(event => event.lane === 'action').map(event => event.id))
   // 过期历史消失后仍可独立处理的当前行：复用同一装饰（决定/已读/总管/满额），
   // 但不附提醒视图，也绝不因此回到旧历史或时间线。
+  // 改进建议由 suggestion 台账投影为当前待办行，复用同一装饰（决定/已读/总管）
+  // 与 inboxDecide 决定入口；建议状态仍由 decisionService 的唯一决定记录派生。
+  const suggestionRows = (Array.isArray(suggestions) ? suggestions : []).map(item => ({
+    id: item.id,
+    at: item.createdAt,
+    lane: 'action',
+    current: true,
+    type: 'improvement-suggestion',
+    issueKey: item.issueKey,
+    repoKey: item.repoKey,
+    number: item.number,
+    spaceId: item.spaceId,
+    spaceName: item.spaceName ?? null,
+    sessionId: item.proposedBy?.sessionId ?? null,
+    title: `[${item.categoryLabel}] ${item.title}`,
+    url: item.url ?? null,
+    major: {
+      expectation: '重复失败或阻塞应定位到具体资料、环境、工具或 Skill 缺口，并由用户决定是否采纳改进。',
+      change: `${item.spaceName ?? item.spaceId} · ${item.repoKey}：${item.title}（${item.categoryLabel}缺口，引用 ${item.evidence.length} 条真实证据）`,
+      action: `建议方案：${item.proposal}${item.rationale ? '；依据：' + item.rationale : ''}${item.impact ? '；预期影响：' + item.impact : ''}。采纳或不采纳仅记录用户决定，不会自动修改配置、安装 Skill 或改写业务规则。`,
+      evidence: item.evidence.map(entry => `${entry.source}/${entry.type} ${entry.issueKey}（${entry.key}${entry.at ? '，' + entry.at : ''}）：${entry.summary}`),
+    },
+    suggestion: {
+      id: item.id, category: item.category, categoryLabel: item.categoryLabel,
+      proposal: item.proposal, impact: item.impact ?? null, rationale: item.rationale ?? null,
+      status: item.status, evidenceCount: item.evidence.length, evidence: item.evidence,
+    },
+  }))
   const pending = [
+    ...suggestionRows,
     ...projectPendingActions({ intakes, executions }),
     ...projectWorkRecordGaps({ workRecords, intakes }),
     ...projectPendingUserDecisions({ exchanges, intakes, spaces }),
