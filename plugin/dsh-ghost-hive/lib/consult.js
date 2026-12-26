@@ -199,7 +199,7 @@ function validateLedger(ledger) {
   return ledger
 }
 
-export function createConsultService({ ctx, store, stateDir, assertCoordinator = null, ownerHandoverStore = null, managerHandoverStore = null, intakeStore = null, executionStore = null }) {
+export function createConsultService({ ctx, store, stateDir, assertCoordinator = null, ownerHandoverStore = null, managerHandoverStore = null, intakeStore = null, executionStore = null, onReplyRouted = null }) {
   fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 })
   const ledgerPath = path.join(stateDir, 'consults.json')
   let ledger = fs.existsSync(ledgerPath)
@@ -798,6 +798,12 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
         if (!consult.replyId) consult.replyId = replyId
       }
       persist()
+      // A routed formal receipt is new persisted confirmation evidence even
+      // when the intake record itself was not rewritten. Let production wiring
+      // re-evaluate the same dispatch gate; tests and callers without capacity
+      // observe no extra side effect, and an observer failure never reverses
+      // or duplicates an already routed reply.
+      try { if (reply.planReceipt && typeof onReplyRouted === 'function') onReplyRouted({ replyId, consultId: reply.consultId, routed: true }) } catch { /* notification only */ }
       return { accepted: true, duplicate: false, routed: true, replyId, status: reply.status }
     }
     const priorRouteSameTarget = reply.lastTargetSessionId === reply.toSessionId && (reply.routeAttempts ?? 0) > 0

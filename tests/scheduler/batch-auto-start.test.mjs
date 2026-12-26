@@ -11,6 +11,7 @@ import { openExecutionStore } from '../../plugin/dsh-ghost-hive/lib/execution-st
 import { openWorktreeStore } from '../../plugin/dsh-ghost-hive/lib/worktree-store.js'
 import { openStartAuthorizationStore } from '../../plugin/dsh-ghost-hive/lib/permission/start-policy-store.js'
 import { createStartAuthorization } from '../../plugin/dsh-ghost-hive/lib/start/authorization.js'
+import { createStartAuthorizationCommandHandler } from '../../plugin/dsh-ghost-hive/lib/start/command.js'
 import { verifyBatchStartSource } from '../../plugin/dsh-ghost-hive/lib/start/source.js'
 import { createConsultService } from '../../plugin/dsh-ghost-hive/lib/consult.js'
 import { executeCoordinateIteration } from '../../plugin/dsh-ghost-hive/lib/coordinate.js'
@@ -64,6 +65,7 @@ const issueFor = ref => ({
 function createSessionController() {
   const sessions = new Map()
   const calls = { created: [], prompted: [] }
+  const behavior = { holdCompletion: false, holdFor: null, afterPromptStart: null }
   let counter = 0
   const push = (session, type, data) => {
     const seq = session.events.length === 0 ? 1 : session.events.at(-1).seq + 1
@@ -74,6 +76,18 @@ function createSessionController() {
   }
   return {
     sessions, calls,
+    behavior,
+    finishTurn(sessionId) {
+      const session = sessions.get(sessionId)
+      if (!session || session.openTurn === null) return null
+      const turn = session.openTurn
+      push(session, 'assistant/message', { turn, message: { role: 'assistant', content: [{ type: 'text', text: '已开始开发' }] } })
+      const ended = push(session, 'turn/end', { turn, reason: { kind: 'completed' } })
+      session.openTurn = null
+      session.state = { cursor: ended.seq, active: true, running: false, queue: [], pendingInput: [] }
+      if (typeof this.onFinishTurn === 'function') this.onFinishTurn(sessionId, ended)
+      return ended
+    },
     seedUserTurn(sessionId, text) {
       const session = { id: sessionId, cwd: null, events: [], prompted: new Set(), openTurn: null, deferredPrompts: [], state: { cursor: 0, active: false, running: false, queue: [], pendingInput: [] } }
       sessions.set(sessionId, session)
@@ -102,6 +116,12 @@ function createSessionController() {
       const turn = session.events.filter(e => e.type === 'turn/start').length + 1
       push(session, 'turn/start', { turn })
       push(session, 'user/message', { role: 'user', source: { kind: 'user', rpcId: request.requestId }, content: request.content ?? [{ type: 'text', text: String(request.text ?? '') }] })
+      if (typeof behavior.afterPromptStart === 'function') await behavior.afterPromptStart(request, session)
+      if (behavior.holdCompletion || (typeof behavior.holdFor === 'function' && behavior.holdFor(request, session))) {
+        session.openTurn = turn
+        session.state = { cursor: session.events.at(-1).seq, active: true, running: true, queue: [], pendingInput: [] }
+        return { accepted: true }
+      }
       push(session, 'assistant/message', { turn, message: { role: 'assistant', content: [{ type: 'text', text: '已开始开发' }] } })
       push(session, 'turn/end', { turn, reason: { kind: 'completed' } })
       session.state = { cursor: session.events.at(-1).seq, active: true, running: false, queue: [], pendingInput: [] }
@@ -122,7 +142,7 @@ function createSessionController() {
   }
 }
 
-async function setup(t, { mode = 'full' } = {}) {
+async function setup(t, { mode = 'full', capacity = 5, issues = null } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-hive-98-batch-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
   const store = openHiveStore(path.join(root, 'spaces.json'))
@@ -182,6 +202,11 @@ async function setup(t, { mode = 'full' } = {}) {
   }
 
   const listeners = new Map()
+  const issueData = ref => {
+    const base = issueFor(ref)
+    const extra = typeof issues === 'function' ? issues(ref, base) : (issues?.[ref.number] ?? null)
+    return extra ? { ...base, ...extra } : base
+  }
   const agents = new Map()
   const liveSessions = new Map()
   const ctx = {
@@ -202,6 +227,7 @@ async function setup(t, { mode = 'full' } = {}) {
     const out = await origControllerCreate({ ...request, cwd: request.cwd ?? workspaces.get(request.workspaceId)?.path })
     if (request?.workspaceId && sessionMembers.has(request.workspaceId)) sessionMembers.get(request.workspaceId).add(out.sessionId)
     liveSessions.set(out.sessionId, { id: out.sessionId, snapshotEvents: () => controller.sessions.get(out.sessionId)?.events ?? [] })
+    agents.set(out.sessionId, { id: out.sessionId, get status() { return controller.sessions.get(out.sessionId)?.state.running ? 'running' : 'idle' }, whenIdle: async () => {}, model: { select() {} }, inject() {} })
     return out
   }
   const emit = (sessionId, type, data) => {
@@ -211,14 +237,19 @@ async function setup(t, { mode = 'full' } = {}) {
     for (const listener of listeners.get('session/event') ?? []) listener({ id: sessionId }, event)
     return event
   }
+  controller.onFinishTurn = (sessionId, event) => {
+    for (const listener of listeners.get('session/event') ?? []) listener({ id: sessionId }, event)
+  }
 
   const stateDir = path.join(root, 'state')
   fs.mkdirSync(stateDir, { recursive: true })
   store.setManagerSession({ spaceId: space.id, sessionId: MAIN })
   const intakeStore = openIntakeStore(path.join(root, 'intakes.json'))
   const executionStore = openExecutionStore(path.join(root, 'executions.json'))
+  let capacityService = null
   const consult = createConsultService({
     ctx, store, intakeStore, executionStore, stateDir: path.join(stateDir, 'consult'),
+    onReplyRouted: () => { capacityService?.notifyIntakeMutation?.() },
     assertCoordinator: (spaceId, sessionId) => spaceId === space.id && sessionId === MAIN,
   })
   const worktreeStore = openWorktreeStore(path.join(root, 'worktrees.json'))
@@ -231,13 +262,17 @@ async function setup(t, { mode = 'full' } = {}) {
     getPlanHandoff: ({ spaceId, issueKey } = {}) => intakeStore.getPlanHandoff({ spaceId, issueKey }),
     authorizeModel: async input => { modelCalls.push(input.target.issueKey); return { decision: 'allow', reason: 'fixture-model-allow' } },
   })
-  const { capacityService } = createCapacityService(ctx, {
+  ;({ capacityService } = createCapacityService(ctx, {
     multiRepo: { allSpaceRepos, repositoryKey },
     store, intakeStore, executionStore, worktreeStore,
     nativeServices: () => ({ sessionController: controller, agents: ctx.agents, subagents: ctx.subagents, jobs: null }),
   }, {
-    capacity: 5, capacityConsult: consult, capacitySettingsPath: path.join(stateDir, 'capacity.json'), startAuthorization,
-    capacityReadIssue: async ({ ref }) => issueFor(ref),
+    capacity, capacityConsult: consult, capacitySettingsPath: path.join(stateDir, 'capacity.json'), startAuthorization,
+    capacityReadIssue: async ({ ref }) => issueData(ref),
+  }))
+  const commandHandler = createStartAuthorizationCommandHandler({
+    store: policyStore, authorization: startAuthorization, intakeStore,
+    onChanged: () => { capacityService?.notifyStartAuthorizationChanged?.() },
   })
 
   const runCoordinate = async (refs, text) => {
@@ -260,20 +295,20 @@ async function setup(t, { mode = 'full' } = {}) {
       references: refs,
       intakeStore,
       consult,
-      readIssue: async ({ ref }) => issueFor(ref),
+      readIssue: async ({ ref }) => issueData(ref),
     })
     return { result, turn }
   }
 
   const envelopeOf = (result, name) => result.plan.handoff.ownerEnvelopes.find(item => item.repoKey === fullRepo(name))
-  const speak = async (result, name, answer, results = null) => {
+  const speak = async (result, name, answer, results = null, subset = null) => {
     const envelope = envelopeOf(result, name)
     const delivery = result.deliveries.find(item => item.repoKey === fullRepo(name))
     const sessionId = delivery.ownerSessionId
     const payload = { consultId: envelope.consultId, answer }
     if (results) {
       payload.planReceipt = {
-        repoKey: envelope.repoKey, ownerId: envelope.ownerId, issueKeys: envelope.issueKeys,
+        repoKey: envelope.repoKey, ownerId: envelope.ownerId, issueKeys: subset ?? envelope.issueKeys,
         items: Object.entries(results).map(([num, r]) => ({ issueKey: keyOf(name, Number(num)), ownerId: envelope.ownerId, result: r.result, splitSummary: r.summary ?? ('核对并处理工单 ' + num) })),
       }
     }
@@ -309,7 +344,7 @@ async function setup(t, { mode = 'full' } = {}) {
 
   return {
     root, store, spaceId: space.id, intakeStore, executionStore, worktreeStore, policyStore, startAuthorization,
-    consult, capacityService, controller, modelCalls,
+    consult, capacityService, controller, modelCalls, runCommand: rawInput => commandHandler({ rawInput }),
     runCoordinate, emit,
     completeTurn: (turn, kind = 'completed') => {
       const session = controller.sessions.get(MAIN)
@@ -528,4 +563,228 @@ test('#98 batch source scope: sibling B cannot borrow A mention; verified childr
   const verifyDefer = record => verifyBatchStartSource(record, { readEvents: async sid => deferController.sessions.get(sid)?.events ?? [], getPlanHandoff: () => handoff })
   assert.equal((await verifyDefer({ ...alpha(62), parentKey: root61 })).reason, 'source-superseded', 'later targeted defer of root propagates to verified child')
   assert.equal((await verifyDefer(beta(63))).reason, 'source-unverified', 'defer of root does not mark unborrowed sibling as deferred')
+})
+
+test('#163 late formal owner confirmation auto-starts exactly one executor and repeated requests never add another', async t => {
+  const f = await setup(t, { mode: 'full' })
+  const refs = ['acme-org/service-alpha#71']
+  const batch = await f.runCoordinate(refs, '制定迭代计划：' + refs.join(' ') + '，并开工，协商')
+  assert.deepEqual(f.executionStore.list(), [], 'no executor order is pre-created while the source turn is still open')
+
+  // The source turn ends before the repository owner answers. The completed
+  // source nudge runs, but owner confirmation is still missing.
+  f.completeTurn(batch.turn)
+  await f.settleNudge(300)
+  assert.deepEqual(f.executionStore.list(), [], 'authorized but unconfirmed batch never creates an executor order')
+  assert.deepEqual(f.startedTickets(), [])
+
+  // The owner now returns a real formal receipt. No test tick is called here:
+  // the native owner reply must itself drive the production capacity path.
+  f.controller.behavior.holdFor = request => f.executionStore.list().some(entry => entry.sessionId === request.sessionId)
+  await f.speak(batch.result, 'alpha', 'alpha 正式接单。', { 71: { result: 'accepted' } })
+  await f.waitStarted(['service-alpha#71'])
+
+  const record = f.executionStore.getByIssue(fullRepo('alpha'), 71)
+  const native = { sessionId: record.sessionId }
+  assert.equal(f.executionStore.list().length, 1, 'exactly one execution order')
+  assert.equal(f.controller.calls.created.filter(call => call.id === record.sessionId).length, 1, 'one executor session created')
+  assert.equal(f.controller.calls.prompted.filter(call => call.sessionId === record.sessionId).length, 1, 'one first-action prompt delivered')
+  assert.equal(record.seats.length, 1)
+  assert.equal(record.seats[0].status, 'held')
+  assert.equal(native.sessionId, record.sessionId)
+  const session = f.controller.sessions.get(native.sessionId)
+  assert.ok(session, 'native executor session exists')
+  assert.equal(session.cwd.includes('.worktree'), true, 'isolated worktree handed to the executor session')
+  const firstUser = session.events.find(event => event.type === 'user/message')
+  assert.equal(firstUser.data.source.rpcId, record.deliveries[0].id, 'first native action is the registered delivery')
+  assert.ok(['accepted', 'observed'].includes(record.deliveries[0].status), 'native receipt accepted/observed the first action: ' + record.deliveries[0].status)
+
+  // Repeated formal confirmations and a later completed source turn nudge the
+  // same capacity path again; the held execution remains the only executor.
+  await f.speak(batch.result, 'alpha', 'alpha 再次确认接单。', { 71: { result: 'accepted' } })
+  f.emit(MAIN, 'turn/start', { turn: 99 })
+  f.emit(MAIN, 'user/message', { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '继续推进' }] })
+  f.emit(MAIN, 'turn/end', { turn: 99, reason: { kind: 'completed' } })
+  await f.settleNudge(500)
+  const again = f.executionStore.getByIssue(fullRepo('alpha'), 71)
+  assert.equal(f.controller.calls.created.filter(call => call.id === again.sessionId).length, 1, 'repeat requests never create another executor')
+  assert.equal(f.controller.calls.prompted.filter(call => call.sessionId === again.sessionId).length, 1, 'repeat requests never send another first action')
+  assert.equal(again.id, record.id, 'same execution order')
+  assert.equal(again.sessionId, record.sessionId, 'same incumbent executor')
+  assert.equal(again.seats.length, 1, 'held seat is not re-requested or re-applied')
+  assert.equal(f.executionStore.list().length, 1)
+})
+
+test('#163 authorization gate: owner-confirmed manual batch creates no executor until the real user confirm command, then auto-starts once', async t => {
+  const f = await setup(t, { mode: 'manual' })
+  const refs = ['acme-org/service-alpha#90']
+  const batch = await f.runCoordinate(refs, '制定迭代计划：' + refs[0] + '，并开工，协商')
+  await f.speak(batch.result, 'alpha', 'alpha 正式接单。', { 90: { result: 'accepted' } })
+  f.completeTurn(batch.turn)
+  await f.settleNudge(400)
+  assert.deepEqual(f.executionStore.list(), [], 'owner confirmation alone must not create an executor in manual authorization mode')
+  assert.deepEqual(f.startedTickets(), [])
+
+  const command = await f.runCommand('confirm ' + keyOf('alpha', 90))
+  assert.equal(command.kind, 'success', JSON.stringify(command))
+  await f.waitStarted(['service-alpha#90'])
+  const record = f.executionStore.getByIssue(fullRepo('alpha'), 90)
+  assert.equal(f.executionStore.list().length, 1)
+  assert.equal(f.controller.calls.created.filter(call => call.id === record.sessionId).length, 1, 'one executor session')
+  assert.equal(f.controller.calls.prompted.filter(call => call.sessionId === record.sessionId).length, 1, 'one first action')
+  f.verifyNativeStart(fullRepo('alpha'), 90)
+  assert.ok(['accepted', 'observed'].includes(record.deliveries[0].status))
+
+  // Repeating the authorization command and a fresh completed source turn are
+  // both real re-entry triggers; neither may add an executor or a second seat.
+  await f.runCommand('confirm ' + keyOf('alpha', 90))
+  f.emit(MAIN, 'turn/start', { turn: 120 })
+  f.emit(MAIN, 'user/message', { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '继续推进' }] })
+  f.emit(MAIN, 'turn/end', { turn: 120, reason: { kind: 'completed' } })
+  await f.settleNudge(500)
+  const again = f.executionStore.getByIssue(fullRepo('alpha'), 90)
+  assert.equal(again.id, record.id)
+  assert.equal(again.sessionId, record.sessionId)
+  assert.equal(again.seats.length, 1)
+  assert.equal(f.executionStore.list().length, 1)
+  assert.equal(f.controller.calls.created.filter(call => call.id === record.sessionId).length, 1)
+  assert.equal(f.controller.calls.prompted.filter(call => call.sessionId === record.sessionId).length, 1)
+})
+
+test('#163 named confirmation exception: only the explicitly skipped ticket auto-starts; the un-named ticket still waits for its owner receipt', async t => {
+  const f = await setup(t, { mode: 'full' })
+  const refs = ['acme-org/service-alpha#91', 'acme-org/service-beta#92']
+  const text = '制定迭代计划：' + refs.join(' ') + '，并开工，协商，跳过 ' + refs[0] + ' 的负责人确认'
+  const batch = await f.runCoordinate(refs, text)
+  assert.deepEqual(f.executionStore.list(), [], 'planning and the exception itself never create an executor')
+  assert.deepEqual(f.intakeStore.getActiveConfirmationSkip({ spaceId: f.spaceId, issueKey: keyOf('alpha', 91) }).status, 'active')
+
+  f.completeTurn(batch.turn)
+  await f.waitStarted(['service-alpha#91'])
+  assert.equal(f.executionStore.list().length, 1, 'only the named exception creates an executor order')
+  assert.equal(f.executionStore.getByIssue(fullRepo('beta'), 92) ?? null, null, 'the unnamed ticket never inherits the exception')
+  const alpha = f.executionStore.getByIssue(fullRepo('alpha'), 91)
+  const firstUser = f.verifyNativeStart(fullRepo('alpha'), 91)
+  assert.equal(f.controller.calls.prompted.filter(call => call.sessionId === alpha.sessionId).length, 1)
+  assert.equal(f.intakeStore.getActiveConfirmationSkip({ spaceId: f.spaceId, issueKey: keyOf('alpha', 91) }) ?? null, null, 'exception consumed once against the real delivery')
+  assert.equal(firstUser.sessionId, alpha.sessionId)
+
+  // A late formal receipt for the other ticket is the only new evidence and
+  // must auto-start its single executor without any manual capacity tick.
+  await f.speak(batch.result, 'beta', 'beta 正式接单。', { 92: { result: 'accepted' } })
+  await f.waitStarted(['service-alpha#91', 'service-beta#92'])
+  const beta = f.executionStore.getByIssue(fullRepo('beta'), 92)
+  f.verifyNativeStart(fullRepo('beta'), 92)
+  assert.equal(f.controller.calls.prompted.filter(call => call.sessionId === beta.sessionId).length, 1)
+  assert.equal(f.executionStore.list().length, 2)
+
+  f.emit(MAIN, 'turn/start', { turn: 121 })
+  f.emit(MAIN, 'user/message', { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '再次推进' }] })
+  f.emit(MAIN, 'turn/end', { turn: 121, reason: { kind: 'completed' } })
+  await f.settleNudge(400)
+  assert.equal(f.controller.calls.prompted.filter(call => call.sessionId === alpha.sessionId).length, 1)
+  assert.equal(f.controller.calls.prompted.filter(call => call.sessionId === beta.sessionId).length, 1)
+  assert.equal(f.executionStore.list().length, 2)
+})
+
+test('#163 dependency gate: an authorized confirmed dependent creates no executor while its prerequisite is deferred; a real supplemental acceptance auto-starts each single executor', async t => {
+  const f = await setup(t, { mode: 'full', issues: ref => ref.number === 81 ? { blockedBy: [{ key: keyOf('alpha', 80), number: 80, title: '前置交付' }] } : {} })
+  const upstreamKey = keyOf('alpha', 80)
+  const batch = await f.runCoordinate(['acme-org/service-alpha#80', 'acme-org/service-alpha#81'], '制定迭代计划：acme-org/service-alpha#80 acme-org/service-alpha#81，并开工，协商')
+  // The owner formally accepts the dependent #81 but defers its real
+  // prerequisite #80. Authorization and confirmation for #81 are both present,
+  // yet the dependency gate still blocks creation of any executor.
+  await f.speak(batch.result, 'alpha', '先接 81，前置 80 暂缓。', { 80: { result: 'deferred' }, 81: { result: 'accepted' } })
+  f.completeTurn(batch.turn)
+  await f.settleNudge(500)
+  assert.deepEqual(f.executionStore.list(), [], 'confirmed dependent creates no executor order while prerequisite is deferred')
+  assert.deepEqual(f.startedTickets(), [])
+
+  // A supplemental formal receipt accepts only the prerequisite. The reply
+  // route itself must trigger re-evaluation and dispatch both eligible orders
+  // exactly once, with no manual capacity tick.
+  await f.speak(batch.result, 'alpha', '补充接单前置 80。', { 80: { result: 'accepted' } }, [upstreamKey])
+  await f.waitStarted(['service-alpha#80', 'service-alpha#81'])
+  for (const number of [80, 81]) {
+    const record = f.executionStore.getByIssue(fullRepo('alpha'), number)
+    assert.ok(record?.sessionId, 'executor created for #' + number + ' after dependency satisfied')
+    assert.equal(record.seats.length, 1)
+    assert.equal(f.controller.calls.prompted.filter(call => call.sessionId === record.sessionId).length, 1, 'one first action for #' + number)
+    const firstUser = f.verifyNativeStart(fullRepo('alpha'), number)
+    assert.equal(firstUser.sessionId, record.sessionId)
+  }
+  assert.equal(f.executionStore.list().length, 2)
+})
+test('#163 capacity, idle sessions and re-entry: one held seat caps a capacity-1 pool, idle sessions consume nothing, and recovery re-entry keeps the same incumbent', async t => {
+  const f = await setup(t, { mode: 'full', capacity: 1 })
+  const space = f.store.getSpace(f.spaceId)
+  const alphaRepo = space.businessRepos.find(repo => repo.repoName === 'service-alpha')
+  assert.ok(alphaRepo?.workspacePath)
+  // An unrelated idle native session in the same repository workspace is not a
+  // Hive execution order and must never occupy a development seat.
+  const idle = await f.controller.create({ workspaceId: 'ws-alpha', cwd: alphaRepo.workspacePath })
+  assert.equal(f.executionStore.getByIssue(fullRepo('alpha'), 95) ?? null, null)
+
+  const refs = ['acme-org/service-alpha#95', 'acme-org/service-alpha#96']
+  const batch = await f.runCoordinate(refs, '制定迭代计划：' + refs.join(' ') + '，并开工，协商')
+  // Keep both execution turns open; this makes occupancy observable rather than
+  // letting fast fake turns release before assertions.
+  f.controller.behavior.holdFor = request => f.executionStore.list().some(record => record.sessionId === request.sessionId)
+  await f.speak(batch.result, 'alpha', '两单正式接单。', { 95: { result: 'accepted' }, 96: { result: 'accepted' } })
+  f.completeTurn(batch.turn)
+  await f.waitStarted(['service-alpha#95'])
+  const first = f.executionStore.getByIssue(fullRepo('alpha'), 95)
+  assert.ok(first?.sessionId)
+  assert.equal(first.seats.at(-1).status, 'held')
+  assert.equal(f.executionStore.getByIssue(fullRepo('alpha'), 96) ?? null, null, 'capacity-1 second ticket creates no executor while the only seat is held')
+  assert.equal(f.executionStore.list().length, 1)
+  assert.notEqual(first.sessionId, idle.sessionId, 'idle native session is never adopted as the executor')
+  assert.equal(f.controller.calls.prompted.filter(call => call.sessionId === idle.sessionId).length, 0, 'idle session receives no dispatch')
+
+  // Re-entry through the real one-shot startup recovery path: the incumbent is
+  // still running and validly holds the only seat, so nothing is re-requested,
+  // recreated or re-prompted.
+  await f.capacityService.recoverOnStartup()
+  const recovered = f.executionStore.getByIssue(fullRepo('alpha'), 95)
+  assert.equal(recovered.id, first.id)
+  assert.equal(recovered.sessionId, first.sessionId)
+  assert.equal(recovered.seats.length, 1, 'already-held seat is not re-applied on recovery re-entry')
+  assert.equal(f.executionStore.list().length, 1)
+  assert.equal(f.controller.calls.prompted.filter(call => call.sessionId === first.sessionId).length, 1)
+  assert.equal(f.executionStore.getByIssue(fullRepo('alpha'), 96) ?? null, null)
+
+  // Completing the first native turn releases the seat through the real settle
+  // listener and auto-backfills exactly the waiting second ticket.
+  const ended = f.controller.finishTurn(first.sessionId)
+  assert.ok(ended)
+  await f.waitStarted(['service-alpha#95', 'service-alpha#96'])
+  const releasedFirst = f.executionStore.getByIssue(fullRepo('alpha'), 95)
+  const second = f.executionStore.getByIssue(fullRepo('alpha'), 96)
+  assert.equal(releasedFirst.seats.at(-1).status, 'released')
+  assert.ok(second?.sessionId)
+  assert.equal(second.seats.at(-1).status, 'held')
+  assert.equal(f.executionStore.list().length, 2)
+  assert.equal(f.controller.calls.prompted.filter(call => call.sessionId === first.sessionId).length, 1)
+  assert.equal(f.controller.calls.prompted.filter(call => call.sessionId === second.sessionId).length, 1)
+  assert.equal(f.capacityService.settings().occupied, 1)
+
+  // Repeated source request while second is held creates neither a third order
+  // nor a fresh seat for the incumbent.
+  f.emit(MAIN, 'turn/start', { turn: 122 })
+  f.emit(MAIN, 'user/message', { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '继续推进' }] })
+  f.emit(MAIN, 'turn/end', { turn: 122, reason: { kind: 'completed' } })
+  await f.settleNudge(500)
+  const secondAgain = f.executionStore.getByIssue(fullRepo('alpha'), 96)
+  assert.equal(secondAgain.id, second.id)
+  assert.equal(secondAgain.sessionId, second.sessionId)
+  assert.equal(secondAgain.seats.length, 1)
+  assert.equal(f.executionStore.list().length, 2)
+  assert.equal(f.controller.calls.prompted.filter(call => call.sessionId === second.sessionId).length, 1)
+})
+
+test('#163 production wiring: routed owner replies notify the same capacity service used by intake mutations', () => {
+  const src = fs.readFileSync(new URL('../../plugin/dsh-ghost-hive/index.js', import.meta.url), 'utf8')
+  const match = src.match(/const consult = createConsultService\(\{[\s\S]*?\n  \}\)/)
+  assert.ok(match, 'index.js creates the consult service')
+  assert.match(match[0], /onReplyRouted:\s*\(\)\s*=>\s*\{\s*capacity\.capacityService\?\.notifyIntakeMutation\?\.\(\)\s*\}/, 'late routed receipt nudges the one production capacity service')
 })

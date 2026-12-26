@@ -766,6 +766,11 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   const ownerHandoverStore = openOwnerHandoverStore(path.join(stateDir, 'owner-handover.json'))
   const consult = createConsultService({
     ctx, store, stateDir, intakeStore, executionStore, ownerHandoverStore, managerHandoverStore,
+    // A late formal owner receipt changes persisted confirmation without an
+    // intake-store write. Nudge the same production capacity gate used by
+    // intake mutations, so an already-authorized batch starts without any
+    // manual tick or new user turn; repeat receipts stay idempotent.
+    onReplyRouted: () => { capacity.capacityService?.notifyIntakeMutation?.() },
     assertCoordinator: (spaceId, sessionId) => {
       const space = store.getSpace(spaceId)
       if (!space) return false
