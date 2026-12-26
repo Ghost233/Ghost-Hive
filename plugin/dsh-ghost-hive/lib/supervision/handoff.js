@@ -137,11 +137,11 @@ export function toolReceiptsInRound(events = [], delivery = null, issueKey = nul
 // can supply the failed candidate. Receipts still belong to the latest turn.
 function recalledRepairSource(record, review, latest) {
   const marker = record?.handoffRecall
-  if (!latest || review?.status !== 'fix-requested' || marker?.status !== 'delivered' || marker.kind !== 'omission'
+  if (!latest || !ACTIVE_REVIEW_STATES.has(review?.status) || marker?.status !== 'delivered' || marker.kind !== 'omission'
     || marker.requestedBy !== 'supervision' || marker.targetSessionId !== record.sessionId
     || !nonEmpty(marker.deliveryId) || marker.deliveryId !== latest.id || latest.sessionId !== record.sessionId
     || (latest.status === 'observed' && (!Number.isSafeInteger(latest.userSeq) || !Number.isSafeInteger(latest.endSeq) || latest.endSeq <= latest.userSeq))
-    || marker.headCommit !== review.currentCandidate?.commit || !Number.isSafeInteger(marker.checkedCount)
+    || marker.headCommit !== review.rounds?.at(-1)?.candidateCommit || !Number.isSafeInteger(marker.checkedCount)
     || marker.fingerprint !== fingerprintOf(marker)) return null
   const source = record.deliveries.at(-2)
   if (!source || source.id !== marker.lastRoundId || source.sessionId !== record.sessionId || source.superseded
@@ -150,15 +150,21 @@ function recalledRepairSource(record, review, latest) {
   return source
 }
 
-// Compare fix progress against the exact candidate that failed review.
-function provenReviewFixGap({ record, review, lastRound, currentSessionId, roundSessionId }) {
-  if (!review || review.status !== 'fix-requested') return null
+// The review can advance to the next candidate before supervision sees the repair.
+function provenReviewFixGap({ record, review, lastRound, source, currentSessionId, roundSessionId }) {
+  const delivery = source ?? lastRound
+  if (!review || !ACTIVE_REVIEW_STATES.has(review.status)) return null
   const rounds = Array.isArray(review.rounds) ? review.rounds : []
   const latest = rounds.at(-1) ?? null
   if (!latest || latest.verdict !== 'fail') return null
   if (!record?.id || review.executionId !== record.id || review.issueKey !== record.issueKey) return null
-  if (!nonEmpty(latest.candidateCommit) || latest.candidateCommit !== review.currentCandidate?.commit
-    || latest.round !== rounds.length || latest.round !== review.currentCandidate.round) return null
+  const candidate = review.currentCandidate
+  if (!candidate || !nonEmpty(latest.candidateCommit) || latest.round !== rounds.length) return null
+  if (review.status === 'in-review') {
+    if (!source || candidate.round !== latest.round + 1 || candidate.ownerSessionId !== currentSessionId
+      || candidate.commit === latest.candidateCommit || review.worktreePath !== record.worktreePath
+      || review.branch !== record.branch) return null
+  } else if (latest.candidateCommit !== candidate.commit || latest.round !== candidate.round) return null
   const fix = latest.fixRequest ?? null
   const auto = latest.autoFix ?? null
   if (!fix || !auto) return null
@@ -169,16 +175,16 @@ function provenReviewFixGap({ record, review, lastRound, currentSessionId, round
   if (!nonEmpty(auto.targetSessionId) || fix.sessionId !== auto.targetSessionId) return null
   if (fix.sessionId !== currentSessionId) return null
   if (roundSessionId !== currentSessionId) return null
-  if (!lastRound || !nonEmpty(lastRound.id) || lastRound.id !== fix.deliveryId) return null
-  if (!Number.isSafeInteger(auto.userSeq) || !Number.isSafeInteger(lastRound.userSeq) || auto.userSeq !== lastRound.userSeq) return null
-  if (!Number.isSafeInteger(lastRound.endSeq) || !Number.isSafeInteger(lastRound.userSeq) || lastRound.endSeq <= lastRound.userSeq) return null
+  if (!delivery || !nonEmpty(delivery.id) || delivery.id !== fix.deliveryId) return null
+  if (!Number.isSafeInteger(auto.userSeq) || !Number.isSafeInteger(delivery.userSeq) || auto.userSeq !== delivery.userSeq) return null
+  if (!Number.isSafeInteger(delivery.endSeq) || !Number.isSafeInteger(delivery.userSeq) || delivery.endSeq <= delivery.userSeq) return null
   return {
     deliveryId: fix.deliveryId,
     targetSessionId: fix.sessionId,
     round: latest.round ?? null,
     candidateCommit: latest.candidateCommit,
     userSeq: auto.userSeq,
-    endSeq: lastRound.endSeq,
+    endSeq: delivery.endSeq,
     autoFixStatus: auto.status,
   }
 }
@@ -209,14 +215,15 @@ export function classifyHandoffOmission({ record, intake = null, review = null, 
   const headCommit = nonEmpty(evidence.headCommit) ? evidence.headCommit : null
   const resumeHead = nonEmpty(record?.resume?.headCommit) ? record.resume.headCommit : null
   const source = recalledRepairSource(record, review, lastRound)
-  const reviewFixGap = provenReviewFixGap({ record, review, lastRound: source ?? lastRound, currentSessionId, roundSessionId })
+  const reviewFixGap = provenReviewFixGap({ record, review, lastRound, source, currentSessionId, roundSessionId })
   const baselineHead = reviewFixGap?.candidateCommit ?? resumeHead ?? (nonEmpty(record?.baseCommit) ? record.baseCommit : null)
   const resumeChecked = record?.resume?.checkedCount
   let baselineChecked = null
   if (source && reviewFixGap) baselineChecked = record.handoffRecall.checkedCount
   else if (Number.isSafeInteger(resumeChecked)) baselineChecked = resumeHead !== null ? resumeChecked : Math.min(resumeChecked, checkedCount)
   const newChecks = baselineChecked !== null && checkedCount > baselineChecked
-  const commitProgress = typeof evidence.commitProgress === 'string'
+  const rereview = review?.status === 'in-review' && !!reviewFixGap
+  const commitProgress = !rereview && typeof evidence.commitProgress === 'string'
     ? evidence.commitProgress
     : (!headCommit || !baselineHead ? 'unknown'
       : (record?.worktreePath ? commitProgressOf({ worktreePath: record.worktreePath, from: baselineHead, to: headCommit }) : (headCommit === baselineHead ? 'same' : 'unknown')))
@@ -307,6 +314,12 @@ const finish = (category, state, action, reason, extra = {}) => ({
   if (blockers.length > 0) return finish('real-wait', 'waiting-dependency', 'skip', blockers.join('；'))
 
   if (evidence.eventsReadable === false) return finish('unknown', 'waiting-decision', 'wait', '原生事件不可读，无法核实是否已有工具回执，保持待决')
+  if (rereview) {
+    if (headCommit === review.currentCandidate.commit && commitProgress === 'advanced') {
+      return finish('progress', 'progress', 'skip', '召回后原执行者的新提交已进入复审，仍由审查流程判定结果')
+    }
+    return finish('unknown', 'waiting-decision', 'wait', '复审候选与召回后的提交进展尚未核实，不重复催办')
+  }
   const receipts = toolReceiptsInRound(Array.isArray(evidence.events) ? evidence.events : [], lastRound, record.issueKey)
   if (receipts.count > 0) {
     return finish('receipt', 'receipt-recorded', 'skip', '上一轮已有 ' + receipts.count + ' 条成功工具回执，不要求再次登记', { toolReceipts: receipts, evidenceSummary: { ...evidenceSummary, toolReceipts: receipts.count, receiptTools: receipts.names } })

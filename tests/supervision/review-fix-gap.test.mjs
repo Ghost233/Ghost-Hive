@@ -339,19 +339,21 @@ function makeHarness(t) {
     review.issueKey = current.issueKey
     return { candidate, userSeq, endSeq, turn }
   }
-  return { dir, store, intakes, space, sessions, prompted, recallRequests, eventsOf, recordOf, headOf, capacityService, supervision, settleLatest, commit, addEvent, seedAutoFixRound, setReview: value => { review = value } }
+  return { dir, store, intakes, space, sessions, prompted, recallRequests, eventsOf, recordOf, headOf, capacityService, supervision, settleLatest, commit, addEvent, seedAutoFixRound, reviewOf: () => structuredClone(review), setReview: value => { review = value } }
 }
 
 test('integration: supervision creates one durable recall for a proven review-fix gap and capacity delivers it once to the current executor', async t => {
   const h = makeHarness(t)
   await h.capacityService.tick()
+  // Finish post-dispatch synchronization before seeding later native turns.
+  await new Promise(resolve => setImmediate(resolve))
   h.settleLatest(7)
   h.commit(7, 'candidate for review')
   h.seedAutoFixRound()
   const before = h.prompted.length
   await h.supervision.scan('manual')
   const recalls = h.prompted.slice(before).filter(item => String(item.requestId).startsWith('hive-recall-'))
-  assert.equal(recalls.length, 1, JSON.stringify({ recallRequests: h.recallRequests.length, marker: h.recordOf(7).handoffRecall, prompted: h.prompted.map(item => item.requestId) }))
+  assert.equal(recalls.length, 1, JSON.stringify({ recallRequests: h.recallRequests.map(request => request.tick?.skipped), marker: h.recordOf(7).handoffRecall, prompted: h.prompted.map(item => item.requestId) }))
   assert.equal(recalls[0].requestId, 'hive-recall-7-1')
   assert.equal(recalls[0].sessionId, h.recordOf(7).sessionId)
   assert.match(recalls[0].content[0].text, /返修|审查|下一步|剩余验收/)
@@ -368,23 +370,50 @@ test('integration: supervision creates one durable recall for a proven review-fi
   assert.equal(h.prompted.length, before + 1)
 })
 
-test('integration: a repair recall resolves on a new commit after release, not on delivery', async t => {
+test('integration: a repair recall resolves on a new commit after release, not on delivery', t => checkRepairProgress(t, false))
+
+test('integration: a new candidate entering re-review before the next scan preserves recall progress', t => checkRepairProgress(t, true))
+
+async function checkRepairProgress(t, rereview) {
   const h = makeHarness(t)
   await h.capacityService.tick()
+  await new Promise(resolve => setImmediate(resolve))
   h.settleLatest(7)
   h.commit(7, 'failed candidate')
   h.seedAutoFixRound()
   await h.supervision.scan('manual')
   assert.equal(h.recordOf(7).handoffRecall.status, 'delivered')
-  h.commit(7, 'fixed candidate')
+  const fixed = h.commit(7, 'fixed candidate')
   h.settleLatest(7)
+  if (rereview) {
+    const record = h.recordOf(7)
+    const review = h.reviewOf()
+    review.status = 'in-review'
+    review.worktreePath = record.worktreePath
+    review.branch = record.branch
+    review.currentCandidate = { commit: fixed, round: 2, ownerSessionId: record.sessionId }
+    const plan = (patch, headCommit = fixed) => planHandoffRecall({
+      record, intake: h.intakes[0], review: { ...review, ...patch },
+      evidence: { ...QUIET, headCommit, commitProgress: 'advanced' },
+    })
+    for (const patch of [{ executionId: 'other' }, { branch: 'wrong' }, { worktreePath: '/unrelated' },
+      { currentCandidate: { ...review.currentCandidate, ownerSessionId: 'other' } },
+      { currentCandidate: { ...review.currentCandidate, round: 3 } }]) {
+      assert.equal(plan(patch).state, 'review-active')
+    }
+    assert.equal(plan({}, review.rounds[0].candidateCommit).state, 'waiting-decision')
+    const ancestor = record.baseCommit
+    assert.equal(plan({ currentCandidate: { ...review.currentCandidate, commit: ancestor } }, ancestor).state, 'waiting-decision')
+    assert.equal(plan({}).state, 'progress')
+    h.setReview(review)
+  }
   await h.supervision.scan('manual')
   const marker = h.recordOf(7).handoffRecall
   assert.equal(marker.status, 'resolved')
   assert.match(marker.resolvedReason, /^progress:/)
   assert.equal(h.supervision.followups().length, 0)
   assert.equal(h.recallRequests.length, 1)
-})
+}
 
 test('integration: a registered wait or explicit receipt inside the fix round suppresses recall', async t => {
   const waited = makeHarness(t)
