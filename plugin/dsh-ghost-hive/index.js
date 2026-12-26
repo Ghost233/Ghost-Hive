@@ -1234,7 +1234,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   // new evidence. Its alerts reach the inbox through the same stable event ids.
   let supervision = null
   const reminders = createReminderService({ ctx, stateDir, intakeStore, executionStore, store, inboxReads, logger: svc('logger'), supervisionEntries: () => supervision?.entries() ?? [], canWake: () => lifecycle.canAct(), onWakeBlocked: () => lifecycle.recordBlocked('reminder-wake'), managerHandoverStore, ownerHandoverStore })
-  const eventNotifications = createEventNotificationService({ ctx, stateDir, pollStore, store, intakeStore, logger: svc('logger'), canDeliver: () => lifecycle.canAct() })
+  const eventNotifications = createEventNotificationService({ ctx, stateDir, pollStore, store, intakeStore, executionStore, managerHandoverStore, ownerHandoverStore, logger: svc('logger'), canDeliver: () => lifecycle.canAct() })
   // T60c: one normalized supervision config shared by production supervision, report model selection and Settings diagnostics.
   // Flat supervisor* keys override config.supervision.* when present. Reports do not read supervision.enabled (independent authorization).
   const supervisionConfigResolved = resolveSupervisionConfig(config)

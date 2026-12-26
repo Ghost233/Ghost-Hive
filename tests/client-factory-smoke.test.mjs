@@ -278,6 +278,25 @@ test('InspectionHistoryPage exposes per-target pause, resume and immediate check
   assert.ok(calls.some(call => call.name === 'inspectionSetTargetPaused' && call.payload?.input?.issueKey === 'github.com/acme-org/beta#33' && call.payload?.input?.paused === false), 'clicking resume calls the pause endpoint with paused=false')
 })
 
+test('event rule form submits role targets without stale fixed-session credentials', async () => {
+  const { AutomationPage, runWithStates } = loadClientFactory()
+  const repo = 'github.com/acme/alpha'
+  for (const kind of ['owner', 'executor', 'manager']) {
+    const states = [{ spaces: [{ id: 's', repos: [{ key: repo, label: 'Alpha' }] }] }]
+    states[23] = 's'; states[24] = 'wake'; states[25] = 'inspect'; states[26] = 'old'
+    states[28] = kind; states[29] = repo; states[30] = repo + '#12'
+    let submitted
+    const view = runWithStates(states, () => AutomationPage({ t: k => k, callRemote: async (_, args) => { submitted = args.input; return states[0] } }))
+    function flatten(node) { return [node, ...(node.children ?? []).flatMap(flatten)] }
+    const form = flatten(view).find(node => node.type === 'form' && node.props.onSubmit.name === 'submitEvent')
+    await form.props.onSubmit({ preventDefault() {}, currentTarget: { checkValidity: () => true } })
+    assert.equal(submitted.targetKind, kind)
+    assert.equal(submitted.targetSessionId, null)
+    assert.equal(submitted.targetRepoKey, kind === 'owner' ? repo : null)
+    assert.equal(submitted.targetTicket, kind === 'executor' ? repo + '#12' : null)
+  }
+})
+
 test('Automation and Inbox pages render reminder rule controls and delivered notifications without Chrome', () => {
   const { AutomationPage, InboxPage, runWithStates } = loadClientFactory()
   const t = key => (key === 'reminderRuleRecurringTag' ? '每 {n} 分钟' : key)

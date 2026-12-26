@@ -9,12 +9,13 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
-import { attemptNoticeDelivery, nativeNoticeExists, resolveSpaceManagerTarget, MAX_RULE_TITLE, MAX_RULE_MESSAGE } from '../reminders.js'
+import { attemptNoticeDelivery, nativeNoticeExists, MAX_RULE_TITLE, MAX_RULE_MESSAGE } from '../reminders.js'
 import { HISTORY_RETENTION_MS, isHistoryExpired } from '../retention.js'
 import { parseIssueReference } from '../github-issue.js'
 import { allSpaceRepos, repositoryKey } from '../multi-repo.js'
 import { spaceLifecycleOf } from '../store.js'
 import { readSessionEvents } from '../execution.js'
+import { canonicalTicket, resolveRoleTarget } from '../routing/address.js'
 
 export const EVENT_RULE_PREFIX = '[HIVE-EVENT-RULE] '
 export const EVENT_RULE_SOURCE_KIND = 'hive-event-rule'
@@ -22,6 +23,8 @@ export const EVENT_RULE_KINDS = ['comment', 'self-work-comment', 'comment-remove
 export const MAX_EVENT_ISSUE_FILTER = 300
 export const EVENT_NOTICE_MODE = 'notice'
 export const EVENT_WAKE_MODE = 'wake'
+export const EVENT_TARGET_KINDS = ['session', 'manager', 'owner', 'executor']
+export const EVENT_ROLE_TARGET_KINDS = ['manager', 'owner', 'executor']
 export const MAX_EVENT_PROMPT = 4000
 export const EVENT_WAKE_OBSERVATION_PREFIX = '[HIVE-EVENT-OBSERVATION] '
 const MAX_OBSERVATION_SUMMARY = 12000
@@ -57,6 +60,8 @@ export function normalizeEventIssueFilter(value) {
 }
 
 function canonicalIssueKey(value) {
+  const withHost = canonicalTicket(value)
+  if (withHost !== null) return withHost
   try { return normalizeEventIssueFilter(value) } catch { return null }
 }
 
@@ -139,10 +144,28 @@ function ruleMatchesRow(rule, row, scope = null) {
 }
 
 function isWakeRow(row) { return row?.deliveryMode === EVENT_WAKE_MODE }
+function effectiveTargetKind(entry) {
+  if (typeof entry?.targetKind === 'string' && entry.targetKind !== '') return entry.targetKind
+  if (entry?.deliveryMode === EVENT_WAKE_MODE) return 'session'
+  if (typeof entry?.spaceId === 'string' && entry.spaceId.trim() !== '') return 'manager'
+  return null
+}
+function isRoleTargetKind(kind) { return EVENT_ROLE_TARGET_KINDS.includes(kind) }
+
+function canonicalRepoKeyInput(value) {
+  const raw = typeof value === 'string' ? value.trim() : ''
+  if (raw === '') return null
+  if (raw.startsWith('workspace:')) return raw
+  const match = /^([A-Za-z0-9][A-Za-z0-9.-]*(?::\d+)?)\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)$/.exec(raw)
+  if (!match) return null
+  const host = match[1].toLowerCase()
+  const foldCase = host === 'github.com'
+  return `${host}/${foldCase ? match[2].toLowerCase() : match[2]}/${foldCase ? match[3].toLowerCase() : match[3]}`
+}
 
 /** Stable identity of a rule's wake behavior; any edit invalidates pending wake rows. */
 export function eventRuleFingerprint(rule) {
-  return JSON.stringify([
+  const base = [
     rule?.deliveryMode === EVENT_WAKE_MODE ? EVENT_WAKE_MODE : EVENT_NOTICE_MODE,
     rule?.targetSessionId ?? null,
     rule?.prompt ?? null,
@@ -151,7 +174,12 @@ export function eventRuleFingerprint(rule) {
     rule?.issueKey ?? null,
     rule?.title ?? '',
     rule?.message ?? '',
-  ])
+  ]
+  const kind = effectiveTargetKind(rule)
+  if (isRoleTargetKind(kind)) {
+    base.push(kind, rule?.targetRepoKey ?? null, rule?.targetTicket ?? null)
+  }
+  return JSON.stringify(base)
 }
 
 /** The single native requestId for one event+rule wake; native inbox dedupe and crash probes share it. */
@@ -298,10 +326,13 @@ export function eventRuleEnvelope(row) {
     issueKey: row.issueKey, title: row.title, message: row.message,
     targetedAt: row.scheduledAt ?? null, matchedAt: row.triggeredAt ?? null, spaceId: row.spaceId ?? null,
     deliveryMode: row.deliveryMode === EVENT_WAKE_MODE ? EVENT_WAKE_MODE : EVENT_NOTICE_MODE,
+    targetKind: effectiveTargetKind(row),
+    targetRepoKey: row.targetRepoKey ?? null,
+    targetTicket: row.targetTicket ?? null,
   })
 }
 
-export function createEventNotificationService({ ctx, stateDir, pollStore = null, store = null, intakeStore = null, logger = null, now = () => Date.now(), canDeliver = null } = {}) {
+export function createEventNotificationService({ ctx, stateDir, pollStore = null, store = null, intakeStore = null, executionStore = null, managerHandoverStore = null, ownerHandoverStore = null, logger = null, now = () => Date.now(), canDeliver = null } = {}) {
   if (typeof stateDir !== 'string' || stateDir === '') throw new Error('dsh-ghost-hive: event notifications need a state directory')
   fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 })
   const filePath = path.join(stateDir, 'automation-events.json')
@@ -339,8 +370,10 @@ export function createEventNotificationService({ ctx, stateDir, pollStore = null
     if (!space) throw new Error('唤醒规则的空间不存在：' + spaceId)
     const registry = svc('workspaceRegistry')
     if (!registry || typeof registry.list !== 'function') throw new Error('原生工作区注册表不可用，无法核实固定会话归属。')
-    const owner = registry.list().find(item => Array.isArray(item.sessionIds) && item.sessionIds.includes(sessionId)) ?? null
-    if (!owner || !boundWorkspaceIds(space).has(owner.id)) throw new Error('固定会话不属于所选空间绑定的工作区，不能越界唤醒。')
+    const matchingWorkspaces = registry.list().filter(item => Array.isArray(item?.sessionIds) && item.sessionIds.includes(sessionId))
+    const bound = boundWorkspaceIds(space)
+    const owner = matchingWorkspaces.find(item => bound.has(item.id)) ?? null
+    if (!owner) throw new Error('固定会话不属于所选空间绑定的工作区，不能越界唤醒。')
   }
 
   /** Wake rules may only listen to an explicit issue inside this space's remote-bound repositories. */
@@ -355,6 +388,37 @@ export function createEventNotificationService({ ctx, stateDir, pollStore = null
       throw new Error('唤醒规则的工单范围不属于所选空间绑定的仓库，不能跨空间监听。')
     }
   }
+  function validateOwnerRepoForSave(spaceId, rawRepoKey) {
+    const space = typeof store?.getSpace === 'function' ? store.getSpace(spaceId) : null
+    if (!space) throw new Error('规则所属空间不存在：' + spaceId)
+    const normalized = canonicalRepoKeyInput(rawRepoKey)
+    if (normalized === null) throw new Error('按仓库负责人寻址必须显式指定完整仓库标识（host/owner/repo 或 workspace:id）。')
+    const matches = allSpaceRepos(space).filter(repo => repositoryKey(repo) === normalized)
+    if (matches.length === 0) throw new Error('指定仓库不属于所选空间绑定的仓库：' + normalized)
+    if (matches.length > 1) throw new Error('指定仓库在所选空间内匹配到多个绑定，不能猜测：' + normalized)
+    const homeWorkspaceId = typeof space.homeRepo?.workspaceId === 'string' && space.homeRepo.workspaceId !== '' ? space.homeRepo.workspaceId : null
+    if (space.homeRepoMode === true && homeWorkspaceId !== null && matches[0].workspaceId === homeWorkspaceId) {
+      throw new Error('Home Repo 模式下协调仓没有业务仓负责人，不能作为 owner 目标；请改用主管（manager）寻址或选择业务仓：' + normalized)
+    }
+    return normalized
+  }
+  function validateExecutorTicketForSave(spaceId, rawTicket) {
+    const space = typeof store?.getSpace === 'function' ? store.getSpace(spaceId) : null
+    if (!space) throw new Error('规则所属空间不存在：' + spaceId)
+    const canonical = canonicalTicket(rawTicket)
+    if (canonical === null) throw new Error('按执行者寻址的显式工单必须是完整规范 host/owner/repo#N 引用（不能省略 host）。')
+    const repoPart = repoKeyOfIssueKey(canonical)
+    const ownRemoteRepos = allSpaceRepos(space).filter(hasRemoteInfo)
+    if (ownRemoteRepos.length > 0 && !ownRemoteRepos.some(repo => repositoryKey(repo) === repoPart)) {
+      throw new Error('执行工单不属于所选空间绑定的仓库，不能跨空间监听。')
+    }
+    if (ownRemoteRepos.length === 0 && typeof store?.listSpaces === 'function') {
+      const otherOwns = store.listSpaces({ includeArchived: true })
+        .some(item => item && item.id !== space.id && allSpaceRepos(item).filter(hasRemoteInfo).some(repo => repositoryKey(repo) === repoPart))
+      if (otherOwns) throw new Error('执行工单属于其他空间绑定的仓库，不能跨空间监听。')
+    }
+    return canonical
+  }
   /** Sync target gate evaluated at each trigger and retry; never substitutes another session. */
   function inspectFixedTarget(spaceId, sessionId) {
     const space = typeof store?.getSpace === 'function' ? store.getSpace(spaceId) : null
@@ -364,9 +428,11 @@ export function createEventNotificationService({ ctx, stateDir, pollStore = null
     const registry = svc('workspaceRegistry')
     if (!registry || typeof registry.list !== 'function') return { ok: false, code: 'native-workspace-registry-unavailable', reason: 'native workspace registry unavailable; wake deferred', retryable: true }
     if (!Array.isArray(registry.archivedSessionIds)) return { ok: false, code: 'archive-status-unavailable', reason: 'native archived-session status unavailable; wake deferred', retryable: true }
-    const owner = registry.list().find(item => Array.isArray(item.sessionIds) && item.sessionIds.includes(sessionId)) ?? null
-    if (!owner) return { ok: false, code: 'target-deleted', reason: 'target session ' + sessionId + ' is not registered in any native workspace (deleted or unavailable); never redirected', retryable: false }
-    if (!boundWorkspaceIds(space).has(owner.id)) return { ok: false, code: 'target-outside-space', reason: 'target session ' + sessionId + ' belongs to workspace ' + owner.id + ' outside this space (越界); never redirected', retryable: false }
+    const matchingWorkspaces = registry.list().filter(item => Array.isArray(item?.sessionIds) && item.sessionIds.includes(sessionId))
+    if (matchingWorkspaces.length === 0) return { ok: false, code: 'target-deleted', reason: 'target session ' + sessionId + ' is not registered in any native workspace (deleted or unavailable); never redirected', retryable: false }
+    const bound = boundWorkspaceIds(space)
+    const owner = matchingWorkspaces.find(item => bound.has(item.id)) ?? null
+    if (!owner) return { ok: false, code: 'target-outside-space', reason: 'target session ' + sessionId + ' belongs to workspace ' + matchingWorkspaces.map(item => item.id).join(', ') + ' outside this space (越界); never redirected', retryable: false }
     if (registry.archivedSessionIds.includes(sessionId)) return { ok: false, code: 'target-archived', reason: 'target session ' + sessionId + ' is archived; fixed-session wake skipped and never redirected', retryable: false }
     return { ok: true, sessionId, workspaceId: owner.id, lifecycle }
   }
@@ -387,6 +453,9 @@ export function createEventNotificationService({ ctx, stateDir, pollStore = null
   function wakeRuleMatchesRow(rule, row) {
     if (!isWakeRow(row) || (rule?.deliveryMode !== EVENT_WAKE_MODE)) return false
     if (!ruleMatchesRow(rule, row, ruleEvaluationScope)) return false
+    if (effectiveTargetKind(rule) !== effectiveTargetKind(row)) return false
+    if ((rule.targetRepoKey ?? null) !== (row.targetRepoKey ?? null)) return false
+    if ((rule.targetTicket ?? null) !== (row.targetTicket ?? null)) return false
     if (rule.targetSessionId !== row.targetSessionId || rule.prompt !== row.prompt) return false
     if ((rule.spaceId ?? null) !== (row.spaceId ?? null)) return false
     return typeof row.ruleFingerprint === 'string' && eventRuleFingerprint(rule) === row.ruleFingerprint
@@ -446,35 +515,76 @@ export function createEventNotificationService({ ctx, stateDir, pollStore = null
     if (promptRaw === null || promptRaw === undefined) promptRaw = ''
     if (typeof promptRaw !== 'string') throw new Error('固定会话唤醒的用户提示词必须是文本。')
     let prompt = promptRaw.trim()
-    let targetRaw = source.targetSessionId !== undefined ? source.targetSessionId : (existing?.targetSessionId ?? null)
+    let targetKindRaw = source.targetKind !== undefined ? source.targetKind : (existing ? effectiveTargetKind(existing) : undefined)
+    let targetKind = null
+    if (targetKindRaw === undefined || targetKindRaw === null || targetKindRaw === '') {
+      if (deliveryMode === EVENT_WAKE_MODE) targetKind = 'session'
+      else if (spaceId !== null) targetKind = 'manager'
+      else targetKind = null
+    } else {
+      if (typeof targetKindRaw !== 'string' || !EVENT_TARGET_KINDS.includes(targetKindRaw.trim())) {
+        throw new Error('目标寻址类型无效，只能是固定会话（session）、主管（manager）、负责人（owner）或执行者（executor）。')
+      }
+      targetKind = targetKindRaw.trim()
+    }
+    if (source.targetKind !== undefined && targetKind !== null && spaceId === null) {
+      throw new Error('按角色或固定会话寻址必须选择所属空间，不能只入收件箱。')
+    }
+    const switchingKind = existing !== null && effectiveTargetKind(existing) !== targetKind
+    let targetRaw = source.targetSessionId !== undefined ? source.targetSessionId : (switchingKind ? null : (existing?.targetSessionId ?? null))
     if (targetRaw === null || targetRaw === undefined) targetRaw = ''
     if (typeof targetRaw !== 'string') throw new Error('请选择有效的固定唤醒会话。')
     let targetSessionId = targetRaw.trim()
+    let targetRepoKeyRaw = source.targetRepoKey !== undefined ? source.targetRepoKey : (switchingKind ? null : (existing?.targetRepoKey ?? null))
+    if (targetRepoKeyRaw === null || targetRepoKeyRaw === undefined) targetRepoKeyRaw = ''
+    if (typeof targetRepoKeyRaw !== 'string') throw new Error('请选择有效的目标仓库标识。')
+    let targetRepoKey = targetRepoKeyRaw.trim() || null
+    let targetTicketRaw = source.targetTicket !== undefined ? source.targetTicket : (switchingKind ? null : (existing?.targetTicket ?? null))
+    if (targetTicketRaw === null || targetTicketRaw === undefined) targetTicketRaw = ''
+    if (typeof targetTicketRaw !== 'string') throw new Error('执行工单必须是完整规范 host/owner/repo#N 引用。')
+    let targetTicket = targetTicketRaw.trim() || null
+
     if (deliveryMode === EVENT_WAKE_MODE) {
       if (spaceId === null) throw new Error('按提示词唤醒固定会话必须选择所属空间，不能只入收件箱。')
       if (prompt === '') throw new Error('请填写唤醒固定会话的用户提示词。')
       if (prompt.length > MAX_EVENT_PROMPT) throw new Error('用户提示词不能超过 ' + MAX_EVENT_PROMPT + ' 个字符。')
-      if (targetSessionId === '') throw new Error('请选择要唤醒的固定会话。')
-      if (targetSessionId.length > 200) throw new Error('固定唤醒会话标识过长。')
-      validateWakeTargetForSave(spaceId, targetSessionId)
       validateWakeIssueScopeForSave(spaceId, issueKey)
     } else {
       prompt = null
+    }
+    if (targetKind === 'session') {
+      if (targetSessionId === '') throw new Error('请选择要唤醒或通知的固定会话。')
+      if (targetSessionId.length > 200) throw new Error('固定会话标识过长。')
+      validateWakeTargetForSave(spaceId, targetSessionId)
+      targetRepoKey = null
+      targetTicket = null
+    } else if (targetKind === 'owner') {
+      targetRepoKey = validateOwnerRepoForSave(spaceId, targetRepoKey)
       targetSessionId = null
+      targetTicket = null
+    } else if (targetKind === 'executor') {
+      if (targetTicket !== null) targetTicket = validateExecutorTicketForSave(spaceId, targetTicket)
+      targetSessionId = null
+      targetRepoKey = null
+    } else {
+      // manager or inbox-only (null)
+      targetSessionId = null
+      targetRepoKey = null
+      targetTicket = null
     }
     const enabled = source.enabled === undefined ? (existing?.enabled ?? true) : source.enabled === true
     const rule = {
       ...(existing ?? {}),
       id: existing?.id ?? id ?? randomUUID(),
       title, message, eventTypes, issueKey, spaceId, enabled,
-      deliveryMode, targetSessionId, prompt,
+      deliveryMode, targetKind, targetRepoKey, targetTicket, targetSessionId, prompt,
       createdAt: existing?.createdAt ?? nowIso,
       ...(pollStore ? { pollOffset: pollStore.changeCount() } : {}),
       updatedAt: nowIso,
     }
     document.rules[rule.id] = rule
     if (existing && existing.enabled === true && !enabled) cancelPendingForRule(rule.id, 'rule disabled', nowIso)
-    else if (existing && (existing.deliveryMode === EVENT_WAKE_MODE || rule.deliveryMode === EVENT_WAKE_MODE) && eventRuleFingerprint(existing) !== eventRuleFingerprint(rule)) {
+    else if (existing && eventRuleFingerprint(existing) !== eventRuleFingerprint(rule)) {
       cancelPendingForRule(rule.id, 'rule edited', nowIso)
     }
     persist()
@@ -500,10 +610,29 @@ export function createEventNotificationService({ ctx, stateDir, pollStore = null
     return true
   }
 
-  function resolveRuleTarget(spaceId) {
-    if (typeof spaceId !== 'string' || spaceId === '') return null
-    const intakes = typeof intakeStore?.listTakeovers === 'function' ? intakeStore.listTakeovers() : []
-    return resolveSpaceManagerTarget({ spaceId, intakes, store, workspaceRegistry: svc('workspaceRegistry') })
+  function resolveRuleTargetForEntry(entry, event = null, { requireArchiveCheck = false } = {}) {
+    if (!entry || typeof entry.spaceId !== 'string' || entry.spaceId === '') return null
+    const kind = effectiveTargetKind(entry)
+    if (kind === 'session') {
+      const targetSessionId = typeof entry.targetSessionId === 'string' ? entry.targetSessionId.trim() : ''
+      if (targetSessionId === '') return { ok: false, code: 'target-deleted', reason: 'fixed target session id is missing; never redirected', retryable: false }
+      return inspectFixedTarget(entry.spaceId, targetSessionId)
+    }
+    if (!isRoleTargetKind(kind)) return { ok: false, code: 'target-kind-invalid', reason: 'unsupported target kind: ' + String(kind), retryable: false }
+    return resolveRoleTarget({
+      store,
+      executionStore,
+      intakeStore,
+      managerHandoverStore,
+      ownerHandoverStore,
+      workspaceRegistry: svc('workspaceRegistry'),
+      spaceId: entry.spaceId,
+      role: kind,
+      repoKey: entry.targetRepoKey ?? null,
+      ticket: entry.targetTicket ?? null,
+      event: event ?? (entry.issueKey ? { issueKey: entry.issueKey } : null),
+      requireArchiveCheck,
+    })
   }
 
   async function deliverRow(rowId, { runEpoch }) {
@@ -519,32 +648,37 @@ export function createEventNotificationService({ ctx, stateDir, pollStore = null
     // Always re-resolve the latest space lifecycle and trusted manager target:
     // a paused/archived space never receives an old notice, while a row that
     // previously had no target may pick up a newly ready sessionId here.
-    const target = resolveRuleTarget(row.spaceId)
+    const target = resolveRuleTargetForEntry(row, { issueKey: row.issueKey ?? null }, { requireArchiveCheck: effectiveTargetKind(row) === 'session' })
     if (target?.ok !== true) {
       const current = document.deliveries[rowId]
       if (!current || !['pending', 'unavailable', 'unsupported'].includes(current.noticeStatus)) return
       const status = ['paused', 'archived'].includes(target?.lifecycle) ? 'space-' + target.lifecycle : 'unavailable'
-      document.deliveries[rowId] = { ...current, sessionId: null, noticeStatus: status, noticeError: target?.reason ?? 'no trusted manager target', updatedAt: isoOf(clock()) }
+      document.deliveries[rowId] = { ...current, sessionId: null, noticeStatus: status, noticeError: target?.reason ?? 'no trusted target', noticeErrorCode: target?.code ?? null, updatedAt: isoOf(clock()) }
       persist()
       return
     }
     const fresh = document.deliveries[rowId]
     if (!fresh || !['pending', 'unavailable', 'unsupported'].includes(fresh.noticeStatus)) return
-    const sealed = { ...fresh, sessionId: target.sessionId, noticeStatus: 'sending', noticeAttempts: (fresh.noticeAttempts ?? 0) + 1, noticeError: null, noticeSealedAt: isoOf(clock()), updatedAt: isoOf(clock()) }
+    const sealed = { ...fresh, sessionId: target.sessionId, noticeStatus: 'sending', noticeAttempts: (fresh.noticeAttempts ?? 0) + 1, noticeError: null, noticeErrorCode: null, noticeSealedAt: isoOf(clock()), updatedAt: isoOf(clock()) }
     document.deliveries[rowId] = sealed
     persist()
     if (runEpoch !== epoch) return
     const outcome = await attemptNoticeDelivery({
       sessionId: target.sessionId, envelope: eventRuleEnvelope(sealed), summary: 'Hive 事件通知：' + sealed.title,
       agents: svc('agents'), sessionController: svc('sessionController'), sourceKind: EVENT_RULE_SOURCE_KIND,
-      canInject: () => runEpoch === epoch && deliveryAllowed() && ruleMatchesRow(document.rules[sealed.ruleId], sealed) && document.deliveries[rowId]?.noticeStatus === 'sending' && document.deliveries[rowId]?.sessionId === target.sessionId,
+      canInject: () => {
+        if (runEpoch !== epoch || !deliveryAllowed() || !ruleMatchesRow(document.rules[sealed.ruleId], sealed)
+          || document.deliveries[rowId]?.noticeStatus !== 'sending') return false
+        const live = resolveRuleTargetForEntry(sealed, { issueKey: sealed.issueKey }, { requireArchiveCheck: effectiveTargetKind(sealed) === 'session' })
+        return live?.ok === true && live.sessionId === target.sessionId
+      },
     })
     if (runEpoch !== epoch) return
     const current = document.deliveries[rowId]
     if (!current || current.noticeStatus !== 'sending' || current.sessionId !== target.sessionId) return
     const delivered = outcome.status === 'delivered'
     document.deliveries[rowId] = {
-      ...current, noticeStatus: outcome.status, noticeError: outcome.error ?? null,
+      ...current, noticeStatus: outcome.status === 'cancelled-disabled' ? 'pending' : outcome.status, noticeError: outcome.error ?? null,
       noticeDeliveredAt: delivered ? isoOf(clock()) : (current.noticeDeliveredAt ?? null), updatedAt: isoOf(clock()),
     }
     persist()
@@ -555,11 +689,15 @@ export function createEventNotificationService({ ctx, stateDir, pollStore = null
     const current = document.deliveries[rowId]
     if (!current || !isWakeRow(current) || !WAKE_RETRYABLE.includes(current.noticeStatus)) return
     const status = failure.retryable ? 'unavailable' : failure.code
+    const roleRule = isRoleTargetKind(effectiveTargetKind(current))
+    const sessionId = roleRule
+      ? ((current.noticeAttempts ?? 0) > 0 ? (current.sessionId ?? null) : null)
+      : (current.targetSessionId ?? current.sessionId ?? null)
     document.deliveries[rowId] = {
       ...current,
-      sessionId: current.targetSessionId ?? current.sessionId ?? null,
+      sessionId,
       noticeStatus: status,
-      noticeError: failure.reason ?? failure.code ?? 'fixed target unavailable',
+      noticeError: failure.reason ?? failure.code ?? 'target unavailable',
       noticeErrorCode: failure.code ?? 'target-unavailable',
       noticeCheckedAt: isoOf(clock()),
       updatedAt: isoOf(clock()),
@@ -609,7 +747,9 @@ export function createEventNotificationService({ ctx, stateDir, pollStore = null
     let events
     try {
       if (!controller || typeof controller.events !== 'function') throw new Error('native session events api unavailable')
-      events = await readSessionEvents(controller, row.targetSessionId, AbortSignal.timeout(10_000))
+      const targetSession = row.sessionId ?? row.targetSessionId
+      if (!targetSession) throw new Error('wake delivery has no target session id')
+      events = await readSessionEvents(controller, targetSession, AbortSignal.timeout(10_000))
     } catch (error) {
       if (runEpoch !== epoch) return
       const current = document.deliveries[rowId]
@@ -686,12 +826,21 @@ export function createEventNotificationService({ ctx, stateDir, pollStore = null
     const rule = document.rules[row.ruleId]
     if (!wakeRuleMatchesRow(rule, row)) return
     if (!deliveryAllowed()) return
-    const target = inspectFixedTarget(row.spaceId, row.targetSessionId)
-    if (!target.ok) { applyWakeTargetFailure(rowId, target, runEpoch); return }
     // Every previously attempted row must first prove via read-only native probes
-    // that the earlier request is absent before the same requestId may be retried.
+    // on the EXACT session previously sealed that the earlier request is absent
+    // before any retry (or re-resolution after handover) may proceed.
     if ((row.noticeAttempts ?? 0) > 0) {
-      const probe = await probeWakeRequest(row.targetSessionId, row.wakeRequestId)
+      const priorSessionId = row.sessionId ?? row.targetSessionId
+      if (!priorSessionId) {
+        const nowIso = isoOf(clock())
+        document.deliveries[rowId] = {
+          ...row, noticeError: 'previous wake attempt has no recorded session id; not re-sent',
+          noticeErrorCode: 'probe-unreadable', noticeCheckedAt: nowIso, updatedAt: nowIso,
+        }
+        persist()
+        return
+      }
+      const probe = await probeWakeRequest(priorSessionId, row.wakeRequestId)
       if (runEpoch !== epoch) return
       row = document.deliveries[rowId]
       if (!row || !isWakeRow(row) || !WAKE_RETRYABLE.includes(row.noticeStatus)) return
@@ -700,7 +849,7 @@ export function createEventNotificationService({ ctx, stateDir, pollStore = null
       if (probe.status === 'observed') {
         const nowIso = isoOf(clock())
         document.deliveries[rowId] = {
-          ...row, sessionId: row.targetSessionId, noticeStatus: 'accepted', noticeError: null, noticeErrorCode: null,
+          ...row, sessionId: priorSessionId, noticeStatus: 'accepted', noticeError: null, noticeErrorCode: null,
           noticeDeliveredAt: row.noticeDeliveredAt ?? nowIso,
           noticeDeliveredNote: 'native request observed in durable log/queue before retry; not re-sent',
           workStatus: ['pending', 'running', 'completed', 'failed', 'unverified'].includes(row.workStatus) ? row.workStatus : 'pending',
@@ -721,27 +870,32 @@ export function createEventNotificationService({ ctx, stateDir, pollStore = null
       }
       // not-found: at least one native probe was readable and none saw the request; retry below with the same requestId.
     }
+    const target = resolveRuleTargetForEntry(row, { issueKey: row.issueKey ?? null }, { requireArchiveCheck: true })
+    if (!target || !target.ok) { applyWakeTargetFailure(rowId, target ?? { ok: false, code: 'target-unavailable', reason: 'no target', retryable: false }, runEpoch); return }
+    const candidateSessionId = target.sessionId
     // Async availability check happens BEFORE sealing/sending; re-read every live gate afterwards.
-    const existence = await inspectNativeSession(row.targetSessionId)
+    const existence = await inspectNativeSession(candidateSessionId)
     if (runEpoch !== epoch) return
     row = document.deliveries[rowId]
     if (!row || !isWakeRow(row) || !WAKE_RETRYABLE.includes(row.noticeStatus)) return
     if (!wakeRuleMatchesRow(document.rules[row.ruleId], row)) return
     if (!deliveryAllowed()) return
-    const targetAfterList = inspectFixedTarget(row.spaceId, row.targetSessionId)
-    if (!targetAfterList.ok) { applyWakeTargetFailure(rowId, targetAfterList, runEpoch); return }
+    const targetAfterList = resolveRuleTargetForEntry(row, { issueKey: row.issueKey ?? null }, { requireArchiveCheck: true })
+    if (!targetAfterList || !targetAfterList.ok) { applyWakeTargetFailure(rowId, targetAfterList ?? { ok: false, code: 'target-unavailable', reason: 'no target', retryable: false }, runEpoch); return }
+    if (targetAfterList.sessionId !== candidateSessionId) return
     if (!existence.ok) { applyWakeTargetFailure(rowId, existence, runEpoch); return }
     // Final synchronous fence immediately before the durable seal + native side effect.
     row = document.deliveries[rowId]
     if (!row || !isWakeRow(row) || !WAKE_RETRYABLE.includes(row.noticeStatus)) return
     if (!wakeRuleMatchesRow(document.rules[row.ruleId], row) || !deliveryAllowed()) return
-    const targetFinal = inspectFixedTarget(row.spaceId, row.targetSessionId)
-    if (!targetFinal.ok) { applyWakeTargetFailure(rowId, targetFinal, runEpoch); return }
+    const targetFinal = resolveRuleTargetForEntry(row, { issueKey: row.issueKey ?? null }, { requireArchiveCheck: true })
+    if (!targetFinal || !targetFinal.ok) { applyWakeTargetFailure(rowId, targetFinal ?? { ok: false, code: 'target-unavailable', reason: 'no target', retryable: false }, runEpoch); return }
+    if (targetFinal.sessionId !== candidateSessionId) return
     const nowMs = clock()
     const nowIso = isoOf(nowMs)
     const sealed = {
       ...row,
-      sessionId: row.targetSessionId,
+      sessionId: candidateSessionId,
       noticeStatus: 'sending',
       noticeAttempts: (row.noticeAttempts ?? 0) + 1,
       noticeError: null, noticeErrorCode: null,
@@ -762,7 +916,7 @@ export function createEventNotificationService({ ctx, stateDir, pollStore = null
     try {
       const result = await controller.prompt({
         requestId: sealed.wakeRequestId,
-        sessionId: sealed.targetSessionId,
+        sessionId: sealed.sessionId,
         mode: 'queue',
         // The user's configured prompt is the exact first part; external event facts are never interpolated into it.
         content: [{ type: 'text', text: sealed.prompt }, { type: 'text', text: renderWakeObservation(sealed) }],
@@ -772,13 +926,13 @@ export function createEventNotificationService({ ctx, stateDir, pollStore = null
       else outcome = { status: 'rejected', error: 'native sessionController.prompt returned accepted: false', note: null }
     } catch (error) {
       if (runEpoch !== epoch) return
-      const probe = await probeWakeRequest(sealed.targetSessionId, sealed.wakeRequestId)
+      const probe = await probeWakeRequest(sealed.sessionId, sealed.wakeRequestId)
       if (runEpoch !== epoch) return
       if (probe.status === 'observed') outcome = { status: 'accepted', error: null, note: 'native request observed in durable log/queue after prompt error' }
       else outcome = { status: 'unavailable', error: errorText(error) + (probe.status === 'unreadable' ? '; native receipt probe also unreadable' : ''), note: null }
     }
     const current = document.deliveries[rowId]
-    if (!current || !isWakeRow(current) || current.noticeStatus !== 'sending' || current.sessionId !== sealed.targetSessionId) return
+    if (!current || !isWakeRow(current) || current.noticeStatus !== 'sending' || current.sessionId !== sealed.sessionId) return
     const resultIso = isoOf(clock())
     if (outcome.status === 'accepted') {
       document.deliveries[rowId] = {
@@ -810,7 +964,8 @@ export function createEventNotificationService({ ctx, stateDir, pollStore = null
       if (row?.noticeStatus !== 'sending') continue
       if (isWakeRow(row)) {
         const requestId = row.wakeRequestId ?? wakeRequestId(row.id)
-        const probe = await probeWakeRequest(row.targetSessionId, requestId)
+        const sealedSessionId = row.sessionId ?? row.targetSessionId
+        const probe = sealedSessionId ? await probeWakeRequest(sealedSessionId, requestId) : { status: 'unreadable', error: 'missing sealed session id' }
         if (runEpoch !== epoch) return
         const current = document.deliveries[rowId]
         if (!current || current.noticeStatus !== 'sending') continue
@@ -885,13 +1040,15 @@ export function createEventNotificationService({ ctx, stateDir, pollStore = null
         const rowId = 'event:' + rule.id + '@' + event.id
         if (document.deliveries[rowId]) continue
         if (rule.deliveryMode === EVENT_WAKE_MODE) {
+          const kind = effectiveTargetKind(rule)
           const row = {
             id: rowId, ruleId: rule.id, ruleType: 'event', kind: 'event', intervalMinutes: null, deliveryMode: EVENT_WAKE_MODE,
-            title: rule.title, message: renderMessage(rule, event), prompt: rule.prompt, targetSessionId: rule.targetSessionId,
+            targetKind: kind, targetRepoKey: rule.targetRepoKey ?? null, targetTicket: rule.targetTicket ?? null,
+            title: rule.title, message: renderMessage(rule, event), prompt: rule.prompt, targetSessionId: kind === 'session' ? rule.targetSessionId : null,
             ruleFingerprint: eventRuleFingerprint(rule), wakeRequestId: wakeRequestId(rowId),
             eventId: event.id, eventKind: event.kind ?? null, issueKey: event.issueKey ?? null, eventSummary: event.summary ?? '', sourceSpaceId: event.spaceId ?? null,
             spaceId: rule.spaceId ?? null, scheduledAt: eventAt, eventAt, triggeredAt: nowIso, deliveredAt: nowIso, matchedAt: nowIso,
-            status: 'delivered', sessionId: rule.targetSessionId,
+            status: 'delivered', sessionId: kind === 'session' ? rule.targetSessionId : null,
             noticeStatus: 'pending', noticeAttempts: 0, noticeError: null, noticeErrorCode: null,
             noticeDeliveredAt: null, noticeSealedAt: null, noticeDeliveredNote: null, noticeCheckedAt: null,
             workStatus: 'not-started', workStartedAt: null, workCompletedAt: null, workCheckedAt: null,
@@ -905,40 +1062,27 @@ export function createEventNotificationService({ ctx, stateDir, pollStore = null
           if (deliveryAllowed()) await deliverWakeRow(rowId, { runEpoch })
           continue
         }
-        const target = rule.spaceId ? resolveRuleTarget(rule.spaceId) : null
+        const kind = effectiveTargetKind(rule)
+        const target = rule.spaceId ? resolveRuleTargetForEntry(rule, event, { requireArchiveCheck: kind === 'session' }) : null
         const canNative = target?.ok === true && deliveryAllowed()
         const row = {
           id: rowId, ruleId: rule.id, ruleType: 'event', kind: 'event', intervalMinutes: null, deliveryMode: EVENT_NOTICE_MODE,
+          targetKind: kind, targetRepoKey: rule.targetRepoKey ?? null, targetTicket: rule.targetTicket ?? null, targetSessionId: kind === 'session' ? rule.targetSessionId : null,
           title: rule.title, message: renderMessage(rule, event), eventId: event.id, eventKind: event.kind ?? null,
           issueKey: event.issueKey ?? null, eventSummary: event.summary ?? '', sourceSpaceId: event.spaceId ?? null,
           spaceId: rule.spaceId ?? null, scheduledAt: eventAt, eventAt, triggeredAt: nowIso, deliveredAt: nowIso, matchedAt: nowIso,
           status: 'delivered',
           sessionId: target?.ok === true ? target.sessionId : null,
-          noticeStatus: !rule.spaceId ? 'not-requested' : target?.ok === true ? (canNative ? 'sending' : 'unavailable') : (['paused', 'archived'].includes(target?.lifecycle) ? 'space-' + target.lifecycle : 'unavailable'),
-          noticeAttempts: rule.spaceId ? (canNative ? 1 : 0) : 0,
-          noticeError: !rule.spaceId ? null : canNative ? null : target?.ok === true ? 'Hive lifecycle gate is not active; native notice deferred' : (target?.reason ?? 'no trusted manager target'),
-          noticeDeliveredAt: null, noticeSealedAt: canNative ? nowIso : null,
+          noticeStatus: !rule.spaceId ? 'not-requested' : target?.ok === true ? (canNative ? 'pending' : 'unavailable') : (['paused', 'archived'].includes(target?.lifecycle) ? 'space-' + target.lifecycle : 'unavailable'),
+          noticeAttempts: 0,
+          noticeError: !rule.spaceId ? null : canNative ? null : target?.ok === true ? 'Hive lifecycle gate is not active; native notice deferred' : (target?.reason ?? 'no trusted target'),
+          noticeErrorCode: !rule.spaceId ? null : canNative ? null : target?.ok === true ? 'lifecycle-inactive' : (target?.code ?? null),
+          noticeDeliveredAt: null, noticeSealedAt: null,
           updatedAt: nowIso,
         }
         document.deliveries[rowId] = row
         persist()
-        if (canNative) {
-          if (runEpoch !== epoch) return
-          const outcome = await attemptNoticeDelivery({
-            sessionId: target.sessionId, envelope: eventRuleEnvelope(row), summary: 'Hive 事件通知：' + row.title,
-            agents: svc('agents'), sessionController: svc('sessionController'), sourceKind: EVENT_RULE_SOURCE_KIND,
-            canInject: () => runEpoch === epoch && deliveryAllowed() && ruleMatchesRow(document.rules[rule.id], row) && document.deliveries[rowId]?.noticeStatus === 'sending',
-          })
-          if (runEpoch !== epoch) return
-          const current = document.deliveries[rowId]
-          if (current?.noticeStatus !== 'sending') continue
-          const delivered = outcome.status === 'delivered'
-          document.deliveries[rowId] = {
-            ...current, noticeStatus: outcome.status, noticeError: outcome.error ?? null,
-            noticeDeliveredAt: delivered ? nowIso : null, updatedAt: nowIso,
-          }
-          persist()
-        }
+        if (canNative) await deliverRow(rowId, { runEpoch })
       }
     }
     if (pollStore && runEpoch === epoch && offset < end) {

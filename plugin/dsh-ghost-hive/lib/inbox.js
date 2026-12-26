@@ -49,16 +49,17 @@ export function ruleDeliveryView(row) {
     ...(event ? { eventId: row.eventId ?? null, eventKind: row.eventKind ?? null, issueKey: row.issueKey ?? null, eventSummary: row.eventSummary ?? '', eventAt: row.eventAt ?? null } : {}),
     scheduledAt: row.scheduledAt ?? null, triggeredAt: row.triggeredAt ?? null, deliveredAt: row.deliveredAt ?? null,
     status: row.status ?? 'delivered', mode, spaceId: row.spaceId ?? null,
-    targetKind,
-    targetRole: targetKind === 'role' ? (row.targetRole ?? null) : null,
-    targetRepoKey: targetKind === 'role' ? (row.targetRepoKey ?? null) : null,
-    targetTicket: targetKind === 'role' ? (row.targetTicket ?? null) : null,
+    targetKind: event ? row.targetKind ?? (wake ? 'session' : row.spaceId ? 'manager' : null) : targetKind,
+    ...(event ? { resolvedSessionId: row.sessionId ?? null } : {}),
+    targetRole: event || targetKind === 'role' ? (row.targetRole ?? null) : null,
+    targetRepoKey: event || targetKind === 'role' ? (row.targetRepoKey ?? null) : null,
+    targetTicket: event || targetKind === 'role' ? (row.targetTicket ?? null) : null,
     targetSessionId: mode === 'wake' ? (row.targetSessionId ?? row.sessionId ?? null) : null,
     notice: {
       status: row.noticeStatus ?? 'not-requested',
       deliveredAt: row.noticeDeliveredAt ?? null,
       error: row.noticeError ?? null,
-      ...(wake ? { errorCode: row.noticeErrorCode ?? null, note: row.noticeDeliveredNote ?? null } : {}),
+      ...(wake || row.noticeErrorCode ? { errorCode: row.noticeErrorCode ?? null, note: row.noticeDeliveredNote ?? null } : {}),
     },
     // A native prompt receipt proves inbox admission only. `taskCompletion`
     // stays unknown: this ledger never records model work as completed.
