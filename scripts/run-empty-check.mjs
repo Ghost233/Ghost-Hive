@@ -480,7 +480,7 @@ async function main() {
     const toolSpace = store.spaces.find(s => s.name === 'Work A 多仓空间')
     const toolRepo = toolSpace && toolSpace.homeRepo
     check('E02', 'hive_enable_home_repo binds an empty verified coordination repo without owner or branch',
-      Boolean(toolRepo) && toolSpace.homeRepoMode === true && toolSpace.repo === null && toolRepo.owner === null && toolRepo.devBranch === null && toolRepo.account.status === 'verified' && toolRepo.account.login === 'carol' && toolRepo.remote.owner === 'acme-org' && toolRepo.remote.repo === 'empty-coord-tool' && toolRepo.workspacePath === fs.realpathSync(toolCoordDir) && enabledTool.body.includes('绑定空协调仓库') && enabledTool.body.includes('负责人：不设'),
+      Boolean(toolRepo) && toolSpace.homeRepoMode === true && toolSpace.repo === null && toolRepo.owner === null && toolRepo.devBranch === null && toolRepo.account.status === 'verified' && toolRepo.account.login === 'carol' && toolRepo.remote.owner === 'acme-org' && toolRepo.remote.repo === 'empty-coord-tool' && toolRepo.workspacePath === fs.realpathSync(toolCoordDir) && enabledTool.body.includes('开发分支：不适用（空协调仓无需开发分支）') && enabledTool.body.includes('负责人：不设'),
       { homeRepo: toolRepo && { workspacePath: toolRepo.workspacePath, owner: toolRepo.owner, devBranch: toolRepo.devBranch, login: toolRepo.account.login } })
     const toolMain = await sendPrompt(browser, 'HIVE-MR-RESOLVE-MAIN-A 查询空协调仓主单归属', '主单 #17 归属', 60_000)
     check('E03', 'Main issue resolution returns the empty coordination repo with no owner identity', toolMain.body.includes('acme-org/empty-coord-tool') && toolMain.body.includes('负责人 不设（协调仓）'), { tail: toolMain.body.slice(-600) })
@@ -505,7 +505,7 @@ async function main() {
     snap = await browser.snapshot()
     check('E06', 'UI recognizes the empty verified workspace and offers no development-branch field for coordination binding', !snap.split('\n').some(l => /- (textbox|combobox) "开发分支"/.test(l)) && !(await browser.bodyText()).includes('未配置 origin'), { facts: (await browser.bodyText()).slice(-500) })
     await clickButton(browser, '协调工作区')
-    await waitUntil('ui coordination saved', async () => { const b = await browser.bodyText(); return b.includes('协调仓 1') && b.includes('不设（协调仓只承载主单与关联，无开发席位）') ? b : null }, 30_000)
+    await waitUntil('ui coordination saved', async () => { const b = await browser.bodyText(); return b.includes('协调仓 1') && b.includes('不适用（协调仓无需开发分支）') && b.includes('不设（协调仓只承载主单与关联，不设负责人）') ? b : null }, 30_000)
     store = readStore()
     const uiSpace = store.spaces.find(s => s.name === '空协调界面空间')
     const uiRepo = uiSpace && uiSpace.homeRepo
