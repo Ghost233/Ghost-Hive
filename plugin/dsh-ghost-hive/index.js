@@ -91,6 +91,9 @@ import { createExchangeService } from './lib/exchange.js'
 import { recoverIssueExecution } from './lib/recovery.js'
 import { handoverIssueExecution, authorizeHandoverActor } from './lib/handover/index.js'
 import { executeResearchDelivery } from './lib/research-delivery.js'
+import { executeRecordWork, readWorkRecords, renderWorkRecordResult, openWorkRecordStore } from './lib/work-record/index.js'
+import { openManagedPollStore } from './lib/poll/store.js'
+import { createManagedPollService } from './lib/managed/poll-service.js'
 import { openDownstreamReworkStore } from './lib/downstream-rework-store.js'
 import { planReworkFromStores, executeDownstreamRework, downstreamDeliveryGate, completeIncrementalRepair } from './lib/downstream-rework.js'
 import { createGhDownstreamReworkAdapter } from './lib/downstream-rework-adapter.js'
@@ -179,6 +182,26 @@ const pendingDecisionSchema = {
     question: { type: 'string', required: true, description: 'Decision still needed from the user' },
     basis: { type: 'string', description: 'Why it is undecided, with the conflicting evidence' },
     owner: { type: 'string', description: 'Who must decide, such as the user or a repository owner' },
+  },
+}
+
+const workVerificationSchema = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    command: { type: 'string', description: 'Verification command actually run; secrets are redacted before upload' },
+    result: { type: 'string', required: true, description: 'Observed result summary without credentials or raw logs' },
+    exitCode: { type: 'integer', description: 'Actual exit code 0-255, when known' },
+    passed: { type: 'boolean', description: 'Whether verification passed; must agree with exitCode when both are supplied' },
+  },
+}
+
+const workEvidenceSchema = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    label: { type: 'string', description: 'Short description of the evidence' },
+    url: { type: 'string', required: true, description: 'Public http(s) evidence URL; local paths and credentials are rejected' },
   },
 }
 
@@ -780,6 +803,10 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     },
   })
   const exchange = createExchangeService({ ctx, store, stateDir, executionStore, intakeStore, ownerHandoverStore, managerHandoverStore })
+  // #201 work comments are kept separate from the issue intake body and receipts.
+  const workRecordStore = openWorkRecordStore(path.join(stateDir, 'work-records.json'))
+  // #137 background issue polling keeps its own cursor and registered-change ledger.
+  const pollStore = openManagedPollStore(path.join(stateDir, 'managed-poll.json'))
   const worktreeStore = openWorktreeStore(path.join(stateDir, 'worktrees.json'))
   // T46a: read receipts bind to the material revision the reader saw. They are
   // not approvals and never extend the event history's retention.
@@ -1261,6 +1288,16 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   })
   const configuredDiscoveryMs = Number(process.env.DSH_HIVE_DISCOVERY_INTERVAL_MS)
   const discoveryLoop = startDiscoveryLoop(discovery, { intervalMs: Number.isFinite(configuredDiscoveryMs) && configuredDiscoveryMs > 0 ? configuredDiscoveryMs : 60_000 })
+  // #137: read-only background poll of already-taken-over issues. It runs while the
+  // Web page is closed, persists cursors/changes, never needs a model and never
+  // grants start/approval/requirement-change authority from external text.
+  const managedPoll = createManagedPollService({
+    store, intakeStore, pollStore, workRecordStore,
+    integrationSettleStore: settleStore, integrationMergeStore: mergeStore,
+    exec: execFileAsync, env: process.env, logger: svc('logger'),
+    config, canPoll: () => lifecycle.canAct(), now: config.pollNow,
+  })
+  managedPoll.start()
   // T46b: 30-day history expiry. The first sweep runs synchronously before any
   // Remote/tool can serve a read, so a Host that was down (or a plugin that was
   // disabled/uninstalled) cleans persisted history first and only then displays.
@@ -1364,7 +1401,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   const startupScan = setTimeout(() => { reminders.scan(); resumePendingAdjudications(); resumePendingReviews() }, 1500)
   startupScan.unref?.()
   // 注销插件时取消合并后的回调与定时器（提醒的重试定时器由 dispose 统一清理）。
-  ctx.effect?.(() => () => { clearTimeout(startupScan); clearInterval(periodicTimer); clearInterval(retentionTimer); clearInterval(repoCheckTimer); clearInterval(diagnosisRecoveryTimer); repoDescriptions.dispose(); discoveryLoop.stop(); discovery.dispose(); reminders.dispose(); supervision.dispose() }, 'ghost-hive: reminder, periodic report, repo check, discovery, retention, diagnosis recovery and supervision timers')
+  ctx.effect?.(() => () => { clearTimeout(startupScan); clearInterval(periodicTimer); clearInterval(retentionTimer); clearInterval(repoCheckTimer); clearInterval(diagnosisRecoveryTimer); repoDescriptions.dispose(); discoveryLoop.stop(); discovery.dispose(); managedPoll.dispose(); reminders.dispose(); supervision.dispose() }, 'ghost-hive: reminder, periodic report, repo check, discovery, retention, diagnosis recovery and supervision timers')
 
   const connectCapacity = scope => {
     Object.assign(capacity, createCapacityService(scope, {
@@ -1445,7 +1482,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     nativeServices: () => ({ sessionController: svc('sessionController'), agents: svc('agents'), subagents: svc('subagents'), jobs: svc('jobs') }),
   })
   diagnosticsService.capacityService = capacity.capacityService
-  registerClearDataCommand(ctx, { store, intakeStore, executionStore, worktreeStore, reminders, consult, exchange, managerHandoverStore, ownerHandoverStore, repoDescriptions, lifecycle, discovery, deliveryReuse, reviewPool, arrangementStore, stateDir })
+  registerClearDataCommand(ctx, { store, intakeStore, executionStore, worktreeStore, reminders, consult, workRecordStore, pollStore, pollService: managedPoll, exchange, managerHandoverStore, ownerHandoverStore, repoDescriptions, lifecycle, discovery, deliveryReuse, reviewPool, arrangementStore, stateDir })
   const toMainIssueRef = value => {
     const match = String(value ?? '').match(/^[^/]+\/([^/]+)\/([^/]+)#([1-9][0-9]*)$/)
     return match ? `${match[1]}/${match[2]}#${match[3]}` : value
@@ -4547,6 +4584,68 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       })
     },
   }))
+  // #201: append a bounded, redacted work record to the managed issue only. Explicit
+  // prohibition is host config (workRecordPolicy); the tool schema intentionally has no policy switch.
+  svc('tools').register(defineTool({
+    name: 'hive_record_work',
+    description: 'Append one sanitized, traceable work record comment to this already-managed issue only, then read the same issue back and verify the comment by receipt address, author and exact body. Allowed only for the current executor of this issue or the space manager; paused/archived spaces, explicit host prohibition (workRecordPolicy) and repository/GitHub permissions are checked first. Never edits the issue body, other issues, labels, state, closing or merging, and never posts an independent research/outward deliverable. Same sanitized content is idempotent; an uncertain or missing receipt is verified by reading before any retry and is never automatic proof.',
+    parameters: {
+      reference: { type: 'string', required: true, description: 'Full target issue reference already managed by this Hive space: owner/repo#N or https://github.com/owner/repo/issues/N' },
+      title: { type: 'string', required: true, description: 'Short milestone/work-record title' },
+      summary: { type: 'string', required: true, description: 'Key conclusion or decision summary; secrets are redacted before storage or upload' },
+      role: { type: 'string', description: 'Author role: execution (default), manager, owner, reviewer, arbiter, supervisor or diagnostician' },
+      kind: { type: 'string', description: 'Record kind: milestone (default), note, decision, finding, verification, review, arbitration, handoff or update' },
+      tradeoffs: { type: 'array', items: { type: 'string' }, description: 'Key tradeoffs/choices (execution role requires at least one)' },
+      version: { type: 'object', additionalProperties: false, properties: { branch: { type: 'string' }, commit: { type: 'string', description: '7-64 hex Git SHA' }, label: { type: 'string' } }, description: 'Code/version evidence; execution role requires branch, commit or label' },
+      verification: { type: 'array', items: workVerificationSchema, description: 'Actual verification results; execution role requires at least one' },
+      evidence: { type: 'array', items: workEvidenceSchema, description: 'Necessary public evidence URLs; execution role requires at least one' },
+      nextSteps: { type: 'array', items: { type: 'string' }, description: 'Optional next steps' },
+      blockers: { type: 'array', items: { type: 'string' }, description: 'Optional blockers or pending decisions' },
+      recordId: { type: 'string', description: 'Optional idempotency label when two distinct records share identical content' },
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true, properties: { record: { type: 'object', additionalProperties: true, required: true }, workKey: { type: 'string', required: true }, status: { type: 'string', required: true } } },
+      render: (_args, value) => [{ type: 'text', text: renderWorkRecordResult(value) }],
+    },
+    async execute(args, exec) {
+      // Allowlist model fields first; trusted host policy/runtime objects are assigned last and cannot be overridden by args.
+      const input = {
+        reference: args.reference, title: args.title, summary: args.summary, role: args.role, kind: args.kind,
+        tradeoffs: args.tradeoffs, version: args.version, verification: args.verification, evidence: args.evidence,
+        nextSteps: args.nextSteps, blockers: args.blockers, recordId: args.recordId,
+      }
+      return executeRecordWork({
+        ...input,
+        listSpaces: () => store.listSpaces({ includeArchived: true }),
+        workspaceRegistry: svc('workspaceRegistry'),
+        intakeStore, executionStore, workStore: workRecordStore,
+        policy: config?.workRecordPolicy,
+        exec: execFileAsync, env: process.env,
+        agent: exec?.agent,
+      })
+    },
+  }))
+  svc('tools').register(defineTool({
+    name: 'hive_read_work_records',
+    description: 'Read all comments on one already-managed issue together with local work-record states. Uses the real stored comment receipt (URL anchor), author and exact sanitized body to distinguish automatic records from same-account human comments or copies; a matching marker without a trusted receipt is reported as an unconfirmed candidate, not automatic. Raw human comment bodies are redacted before return. Readback does not write comments.',
+    parameters: {
+      reference: { type: 'string', required: true, description: 'Full target issue reference already managed by this Hive space: owner/repo#N or https://github.com/owner/repo/issues/N' },
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true, properties: { comments: { type: 'array', required: true, items: { type: 'object', additionalProperties: true } }, records: { type: 'array', required: true, items: { type: 'object', additionalProperties: true } } } },
+      render: (_args, value) => [{ type: 'text', text: renderWorkRecordResult(value) }],
+    },
+    async execute(args, exec) {
+      return readWorkRecords({
+        reference: args.reference,
+        listSpaces: () => store.listSpaces({ includeArchived: true }),
+        workspaceRegistry: svc('workspaceRegistry'),
+        intakeStore, executionStore, workStore: workRecordStore,
+        exec: execFileAsync, env: process.env,
+        agent: exec?.agent,
+      })
+    },
+  }))
   svc('tools').register(defineTool({
     name: 'hive_lifecycle',
     description: 'Inspect, reconcile or manually resume the Hive after a disable/re-enable. status reports the persisted disable window and gate without side effects. reconcile (only while the gate is closed) reads the current persisted ledger, native session state and worktree Git facts, records any work that appeared during the window, and keeps the gate closed. resume is the explicit human confirmation that opens the gate; it is refused until a reconciliation exists and never starts any dispatch by itself.',
@@ -4618,5 +4717,5 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     },
   }))
 
-  return Object.assign(capacity, { periodicReports, deliveryReuse, cleanupService, cleanupAfterSettlement })
+  return Object.assign(capacity, { periodicReports, managedPoll, pollHub: managedPoll.hub, deliveryReuse, cleanupService, cleanupAfterSettlement })
 }

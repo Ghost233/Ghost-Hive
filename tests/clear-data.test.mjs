@@ -10,6 +10,8 @@ import { openIntakeStore } from '../plugin/dsh-ghost-hive/lib/intake-store.js'
 import { openExecutionStore } from '../plugin/dsh-ghost-hive/lib/execution-store.js'
 import { openWorktreeStore } from '../plugin/dsh-ghost-hive/lib/worktree-store.js'
 import { openLifecycleGate } from '../plugin/dsh-ghost-hive/lib/lifecycle-gate.js'
+import { openWorkRecordStore } from '../plugin/dsh-ghost-hive/lib/work-record/store.js'
+import { openManagedPollStore } from '../plugin/dsh-ghost-hive/lib/poll/store.js'
 import { createReminderService } from '../plugin/dsh-ghost-hive/lib/reminders.js'
 import { createConsultService } from '../plugin/dsh-ghost-hive/lib/consult.js'
 import { openReviewPool } from '../plugin/dsh-ghost-hive/lib/scheduler.js'
@@ -42,8 +44,15 @@ function setup() {
       return { answers: [{ id: request.questions[0].id, selected: answer.value ? [answer.value] : [] }] }
     },
   }
-  const handler = createClearDataHandler({ store, stateDir, userQuestions })
-  return { root, stateDir, externalDir, store, space, answer, calls, userQuestions, handler }
+  const workRecordStore = openWorkRecordStore(path.join(stateDir, 'work-records.json'))
+  const workKey = 'wr-' + 'a'.repeat(16)
+  workRecordStore.save({ workKey, issueKey: 'github.com/acme/example#1', ref: { key: 'github.com/acme/example#1', repoKey: 'github.com/acme/example' }, status: 'verified', markdown: 'comment\n<!-- ghost-hive-work-record v1 issue=github.com/acme/example#1 key=' + workKey + ' content=' + 'b'.repeat(64) + ' -->', gap: null, receipt: null, candidate: null })
+  const pollStore = openManagedPollStore(path.join(stateDir, 'managed-poll.json'))
+  pollStore.commitTarget({ issueKey: 'github.com/acme/example#1', spaceId: space.id, initializedAt: '2026-12-25T00:00:00Z', lastCheckedAt: '2026-12-25T00:01:00Z', lastSuccessAt: '2026-12-25T00:01:00Z', lastError: null, seenComments: { '100': { status: 'baseline' } }, lastCommentId: '100', lastFactFingerprint: 'facts-before', lastReviewFingerprint: 'review-before', lastDecision: 'continue' }, [{ id: 'github.com/acme/example#1/comment/101', issueKey: 'github.com/acme/example#1', kind: 'comment', at: '2026-12-25T00:01:00Z', summary: '待确认' }])
+  let runtimeResets = 0
+  const pollService = { resetRuntime() { runtimeResets += 1 } }
+  const handler = createClearDataHandler({ store, stateDir, userQuestions, workRecordStore, pollStore, pollService })
+  return { root, stateDir, externalDir, store, space, workRecordStore, pollStore, answer, calls, userQuestions, handler, resetCount: () => runtimeResets }
 }
 
 test('/hive-clear-data rejects paths or extra arguments without asking or clearing', async () => {
@@ -74,15 +83,21 @@ test('/hive-clear-data only clears Hive data and cache after exact human confirm
   const dismissed = await env.handler({ rawInput: '', agent: { id: 'agent-1' }, signal: new AbortController().signal })
   assert.equal(dismissed.kind, 'success')
   assert.match(dismissed.text, /已取消清除/)
+  assert.equal(env.resetCount(), 0, '取消清除不重置轮询内存状态')
 
   env.answer.value = CONFIRM_CLEAR_LABEL
   const confirmed = await env.handler({ rawInput: '', agent: { id: 'agent-1' }, signal: new AbortController().signal })
   assert.equal(confirmed.kind, 'success')
   assert.match(confirmed.text, /已清除 Hive 本机数据/)
   assert.deepEqual(env.store.listSpaces(), [])
+  assert.deepEqual(env.workRecordStore.list(), [], '工作记录台账随 Hive 数据一起清除')
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(env.stateDir, 'work-records.json'), 'utf8')).records, [])
+  assert.deepEqual(env.pollStore.snapshot(), { version: 1, targets: {}, changes: [] }, '后台轮询游标与变更台账随 Hive 数据一起清除')
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(env.stateDir, 'managed-poll.json'), 'utf8')), { version: 1, targets: {}, changes: [] })
   assert.equal(fs.existsSync(path.join(env.stateDir, 'hive-cache')), false)
   assert.equal(fs.existsSync(path.join(env.stateDir, 'spaces.json')), true)
   assert.equal(fs.readFileSync(path.join(env.externalDir, 'note.md'), 'utf8'), 'keep external memory')
+  assert.equal(env.resetCount(), 1, '确认清除后同步重置轮询运行时游标')
   assert.equal(env.calls[0].questions[0].detail.includes('DSH 原生会话'), true)
   fs.rmSync(env.root, { recursive: true, force: true })
 })
@@ -379,5 +394,23 @@ test('confirmed clear also resets owner arrangements in memory and on disk and f
   assert.deepEqual(arrangementStore.list(), [])
   assert.deepEqual(openOwnerArrangementStore(path.join(stateDir, 'owner-arrangements.json')).list(), [])
   assert.equal(JSON.parse(fs.readFileSync(path.join(stateDir, 'owner-arrangements.json'), 'utf8')).arrangements.length, 0)
+})
+
+test('registerClearDataCommand 传递并触发 pollService 运行时重置', async () => {
+  const env = setup()
+  env.answer.value = CONFIRM_CLEAR_LABEL
+  let registered = null
+  let resets = 0
+  const ctx = {
+    inject(deps, fn) {
+      fn({ commands: { register(def) { registered = def } }, userQuestions: env.userQuestions })
+    },
+  }
+  const { registerClearDataCommand } = await import('../plugin/dsh-ghost-hive/lib/clear-data.js')
+  registerClearDataCommand(ctx, { store: env.store, stateDir: env.stateDir, pollStore: env.pollStore, pollService: { resetRuntime() { resets += 1 } } })
+  assert.ok(registered, '命令已注册')
+  const result = await registered.handler({ rawInput: '', agent: { id: 'agent-1' } })
+  assert.equal(result.kind, 'success')
+  assert.equal(resets, 1, '命令确认清除后调用 pollService.resetRuntime')
   fs.rmSync(env.root, { recursive: true, force: true })
 })

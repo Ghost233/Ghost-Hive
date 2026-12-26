@@ -16,6 +16,7 @@ const NEGATION_RE = /(不|禁止|不得|无需|取消|移除|删除|never|not|no
 const TASK_LINE_RE = /^\s*[-*]\s+\[[ xX]\]/
 const EXPLICIT_NOTE_RE = /^\s*(?:参考资料|参考|背景|补充说明|说明|备注|历史|链接|see\s+also|reference|note|background)\s*[:：]/i
 const HEADING_RE = /^\s*#{1,6}\s+(.*)$/
+const EXTERNAL_AUTHORITY_RE = /(?:开工|开始执行|开始开发|启动执行|立即执行|批准|审批|批准合并|同意合入|直接合入|合并|改需|修改需求|变更需求|追加范围|追加子单|新增子单|删除要求|降低验收|跳过验收|approve|merge|start\s+(?:work|execution)|change\s+(?:scope|requirements))/i
 const REF_RE = /https:\/\/github\.com\/([^\s/]+)\/([^\s/]+)\/issues\/(\d+)|(?<![A-Za-z0-9_./-])([A-Za-z0-9][A-Za-z0-9_-]*)\/([A-Za-z0-9_.-]+)#(\d+)/g
 
 function isTaskLine(line) {
@@ -239,6 +240,25 @@ export function classifyBodyChanges({ before, after, truncated = false }) {
   }
   return dedupe(items)
 }
+
+/**
+ * Classify the text of a human/external comment. External prose is only ever
+ * registered and verified: instruction-like wording raises a confirmation item
+ * and never grants start, approval, merging or requirement-change permission.
+ */
+export function classifyCommentChanges({ body }) {
+  const text = String(body ?? '')
+  if (!text.trim()) return [{ kind: 'comment-empty', severity: 'info', summary: '人工评论（无正文）' }]
+  const items = []
+  if (EXTERNAL_AUTHORITY_RE.test(text)) {
+    items.push({ kind: 'external-instruction', severity: 'confirm', summary: '外部评论含开工、审批或改需等指令性字样；只登记核实，不授予权限' })
+  }
+  items.push(...classifyBodyChanges({ before: '', after: text }))
+  if (items.length === 0) return [{ kind: 'comment', severity: 'info', summary: '人工评论（不改变要求）' }]
+  return dedupe(items)
+}
+
+export function decisionOfItems(items) { return decisionOf(items ?? []) }
 
 function explicitRelations(issue) {
   const out = []
