@@ -2,6 +2,31 @@
 // queue. Ordering is pure: the same entries always produce the same order and reasons,
 // and no model is consulted. A task whose dependencies are not satisfied is never queued.
 
+import { allSpaceRepos, repositoryKey } from './multi-repo.js'
+
+export function readyQueueSources(store, intakeStore) {
+  // Keep coordination plans visible to their business children during readiness resolution.
+  function isBusinessCandidate(record) {
+    const space = store?.getSpace?.(record.spaceId)
+    if (!space?.multiRepoMode || !space.coordinationRepo) return true
+    const repo = allSpaceRepos(space).find(candidate => repositoryKey(candidate) === record.repoKey)
+    return !repo || (repo !== space.coordinationRepo && repo.owner !== null)
+  }
+  const handoffOf = record => typeof intakeStore?.getPlanHandoff === 'function'
+    ? intakeStore.getPlanHandoff({ spaceId: record.spaceId, issueKey: `${record.repoKey}#${record.number}` }) ?? null
+    : null
+  function startAuthorizationOf(record) {
+    const handoff = handoffOf(record)
+    const plan = handoff?.plan
+    const issueKey = `${record?.repoKey}#${record?.number}`
+    if (!plan || plan.dispatch?.started !== true || plan.authorization?.mode === 'none') return false
+    if (!Array.isArray(handoff.issueKeys) || !handoff.issueKeys.includes(issueKey)) return false
+    const item = Array.isArray(plan.items) ? plan.items.find(entry => entry?.key === issueKey) : null
+    return Boolean(item && item.included !== false && item.authorization?.authorized === true)
+  }
+  return { isBusinessCandidate, handoffOf, startAuthorizationOf }
+}
+
 function finiteNumber(value, fallback = 0) {
   return typeof value === 'number' && Number.isFinite(value) ? value : fallback
 }
@@ -251,7 +276,7 @@ export function countEffectiveUnlockables(items) {
  * Saved plan items are authoritative for items covered by a plan; a standalone intake
  * falls back to the queue snapshot saved at takeover time.
  */
-export function collectReadyQueue(intakes, { startAuthorizationOf = null, executionOf = null } = {}) {
+export function collectReadyQueue(intakes, { startAuthorizationOf = null, executionOf = null, isBusinessCandidate = null } = {}) {
   const records = (Array.isArray(intakes) ? intakes : [])
     .filter(record => record?.repoKey && Number.isSafeInteger(record.number))
   const recordByKey = new Map()
@@ -293,7 +318,7 @@ export function collectReadyQueue(intakes, { startAuthorizationOf = null, execut
   const unlockCounts = countEffectiveUnlockables([...planItems.values()].filter(item => item.included === true))
   const entries = []
   for (const { record, key, item, authoritativeMissing } of resolved) {
-    if (record.coordinationOnly || record.scope?.state === 'cancelled') continue
+    if (record.coordinationOnly || record.scope?.state === 'cancelled' || (isBusinessCandidate && !isBusinessCandidate(record))) continue
     const saved = record.queue ?? {}
     let handoffAuthorized = false
     if (typeof startAuthorizationOf === 'function') {

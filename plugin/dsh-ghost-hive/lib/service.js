@@ -23,7 +23,7 @@ import { buildCapabilityDiagnostics, checkSupervisionModel } from './capabilitie
 import { summarizeMaterial } from './timeline.js'
 import { parseIssueReference } from './github-issue.js'
 import { buildActionAuthorizationView } from './authorization/action-authorization-view.js'
-import { queueAdjustmentAuthority } from './ready-queue.js'
+import { queueAdjustmentAuthority, readyQueueSources } from './ready-queue.js'
 import { summarizeRawInspectionHistory } from './inspection-history.js'
 import { readSessionEvents } from './execution.js'
 import { isHistoryExpired } from './retention.js'
@@ -481,6 +481,7 @@ export class HiveRemoteService extends TypertRemoteService {
         }
       } catch { sessionStates = null }
       const snapshot = buildBoardSnapshot({
+        queueSources: readyQueueSources(this.store, this.intakeStore),
         spaces: visibleSpaces ?? (typeof this.store?.listSpaces === 'function' ? this.store.listSpaces() : []),
         intakes,
         executions,
@@ -1028,7 +1029,7 @@ export class HiveRemoteService extends TypertRemoteService {
         sessionIds.push(other.mainSessionId, other.takeover?.sessionId)
       }
       const sessionStates = liveSessionStates(this.ctx, sessionIds)
-      const { queueByKey } = boardQueueOf(intakes, executions)
+      const { queueByKey } = boardQueueOf(intakes, executions, readyQueueSources(this.store, this.intakeStore))
       const queueEntry = queueByKey.get(issueKey) ?? null
       return buildTaskDetail({
         spaces: this.store.listSpaces(),

@@ -21,6 +21,7 @@ registerHooks({
 })
 const { apply } = await import('../../plugin/dsh-ghost-hive/index.js')
 const { openHiveStore } = await import('../../plugin/dsh-ghost-hive/lib/store.js')
+const { openIntakeStore } = await import('../../plugin/dsh-ghost-hive/lib/intake-store.js')
 
 function git(dir, args) {
   return execFileSync('git', ['-C', dir, ...args], { encoding: 'utf8' }).trim()
@@ -54,8 +55,8 @@ function boot(stateDir, registry) {
     userQuestions: stubs.userQuestions,
     inject: (_deps, callback) => callback(ctx),
   }
-  apply(ctx, { stateDir })
-  return { tool: name => captured.find(item => item.name === name), captured }
+  const { hiveRemote } = apply(ctx, { stateDir })
+  return { hiveRemote, tool: name => captured.find(item => item.name === name), captured }
 }
 
 test('public hive_enable_multi_repo tool converts a bound non-empty single repo without a branch argument and preserves records', async (t) => {
@@ -108,10 +109,22 @@ test('public hive_enable_multi_repo tool converts a bound non-empty single repo 
   store.setManagerSession({ spaceId, sessionId: 'manager-session' })
   store.setOwnerSession({ spaceId, workspaceId: 'ws-service', sessionId: 'owner-session' })
   const before = store.getSpace(spaceId)
-  const { tool, captured } = boot(stateDir, registry)
+  const intake = openIntakeStore(path.join(stateDir, 'intakes.json'))
+  const ref = { host: 'github.com', owner: 'acme-org', repo: 'service', repoKey: 'github.com/acme-org/service', number: 5, key: 'github.com/acme-org/service#5' }
+  intake.takeOver({ space: before, ref, sessionId: 'manager-session', startRequested: true, queue: { ready: true, blockers: [] },
+    issue: { title: '原业务单', url: 'https://github.com/acme-org/service/issues/5', state: 'OPEN', labels: [], bodyExcerpt: '原任务', bodyTruncated: false } })
+  const original = fs.readFileSync(path.join(stateDir, 'intakes.json'))
+  const { tool, captured, hiveRemote } = boot(stateDir, registry)
   assert.ok(captured.some(item => item.name === 'hive_enable_multi_repo'))
   const exec = { agent: { id: 'manager-session' } }
+  const queue = () => tool('hive_list_ready_queue').execute({}, exec)
+  assert.deepEqual((await queue()).dispatchable.map(row => row.key), [ref.key])
   const result = await tool('hive_enable_multi_repo').execute({ spaceId }, exec)
+  assert.deepEqual((await queue()).dispatchable, [])
+  const history = hiveRemote.board().rows.find(row => row.number === 5)
+  assert.equal(history.queuePartition, null)
+  assert.equal(history.status, 'taken-over')
+  assert.deepEqual(fs.readFileSync(path.join(stateDir, 'intakes.json')), original)
   assert.equal(result.space.multiRepoMode, true)
   assert.equal(result.space.coordinationRepo.workspaceId, 'ws-service')
   assert.equal(result.space.coordinationRepo.owner, null)

@@ -306,7 +306,7 @@ function repoFacts(dir, repoName) {
   }
 }
 
-function bootMultiRepoPlugin(t) {
+function bootMultiRepoPlugin(t, batch = false) {
   const root = tempDir(t, 'hive221-plugin-')
   const stateDir = path.join(root, 'state')
   const seed = openHiveStore(path.join(stateDir, 'spaces.json'))
@@ -327,6 +327,13 @@ function bootMultiRepoPlugin(t) {
   take(intakeSeed, spaceObj, A, 1, { readyAt: '2026-02-01T00:00:00.000Z' })
   take(intakeSeed, spaceObj, A, 2, { readyAt: '2026-01-01T00:00:00.000Z' })
   take(intakeSeed, spaceObj, B, 3, { readyAt: '2026-01-02T00:00:00.000Z' })
+  if (batch) {
+    const item = ref(A, 9)
+    intakeSeed.takeOver({ space: spaceObj, ref: item, issue: issue(item), sessionId: 'session-user', startRequested: false, queue: { ready: true, blockers: [] } })
+    intakeSeed.registerPlanHandoff({ space: spaceObj, entries: [{ ref: item }], sessionId: 'session-user',
+      plan: { version: 1, planId: 'started-plan', handoff: { ownerEnvelopes: [] }, dispatch: { started: true },
+        authorization: { mode: 'explicit' }, items: [{ key: item.key, included: true, authorization: { authorized: true } }] } })
+  }
 
   const noop = () => {}
   const captured = []
@@ -363,9 +370,9 @@ function bootMultiRepoPlugin(t) {
     tools: stubs.tools, commands: stubs.commands, userQuestions: stubs.userQuestions,
     inject: (_deps, callback) => callback(ctx),
   }
-  apply(ctx, { stateDir })
+  const { hiveRemote } = apply(ctx, { stateDir })
   const tool = name => captured.find(item => item.name === name)
-  return { tool, stateDir, members }
+  return { tool, stateDir, members, hiveRemote }
 }
 
 
@@ -434,6 +441,18 @@ test('真实 resumeOf 产出的可续做 resumePlan 进入一般返修档：优�
   assert.equal(calls[1].priorityClass, 'waiting-release')
   void r20
 })
+test('就绪工具沿用已启动批次中当前工单的授权，原接管意图不变', async t => {
+  const { tool, stateDir, hiveRemote } = bootMultiRepoPlugin(t, true)
+  const queue = await tool('hive_list_ready_queue').execute({})
+  const row = hiveRemote.board().rows.find(row => row.number === 9)
+  assert.equal(row.queuePartition, 'dispatchable')
+  assert.equal(row.status, 'queued')
+  assert.ok(queue.dispatchable.some(row => row.key === `${A}#9`))
+  assert.ok(!queue.waitingAuthorization.some(row => row.key === `${A}#9`))
+  const intake = openIntakeStore(path.join(stateDir, 'intakes.json'))
+  assert.equal(intake.getTakeover({ repoKey: A, number: 9 }).startIntent.requested, false)
+})
+
 test('真实插件入口 hive_adjust_queue_order 工具严格区分主管跨仓与负责人仓内权限并更新实际就绪顺序', async (t) => {
   const { tool, stateDir, members } = bootMultiRepoPlugin(t)
   const adjustTool = tool('hive_adjust_queue_order')

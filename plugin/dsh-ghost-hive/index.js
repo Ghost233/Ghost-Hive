@@ -32,7 +32,7 @@ import { openExecutionPrStore } from './lib/execution-pr-store.js'
 import { openFinalCandidateStore } from './lib/final-candidate-store.js'
 import { openMainSettleStore } from './lib/main-settle-store.js'
 import { JointSourceError, openJointSource } from './lib/joint-source.js'
-import { collectReadyQueue, orderReadyQueue, partitionReadyQueue, queueAdjustmentAuthority, priorityLaneLabel } from './lib/ready-queue.js'
+import { readyQueueSources, collectReadyQueue, orderReadyQueue, partitionReadyQueue, queueAdjustmentAuthority, priorityLaneLabel } from './lib/ready-queue.js'
 import { dispatchIssueExecution, syncExecution, readSessionEvents, probeRequest } from './lib/execution.js'
 import { openExecutionStore } from './lib/execution-store.js'
 import { openWorktreeStore } from './lib/worktree-store.js'
@@ -2771,6 +2771,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     },
     async execute() {
       return partitionReadyQueue(collectReadyQueue(intakeStore.listTakeovers(), {
+        ...readyQueueSources(store, intakeStore),
         executionOf: (repoKey, number) => executionStore.getByIssue(repoKey, number),
       }), { spaceLifecycle: spaceId => {
         const space = store.getSpace(spaceId)
@@ -3072,7 +3073,9 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         ownerArrangementSummary = ownerArrangementSummaryForProgress({ arrangementStore, intakeStore, executionStore, reworkStore, ref, record: currentRecord, now: new Date().toISOString() })
       } catch (error) { ownerArrangementSummary = { error: String(error?.message ?? error) } }
       const value = { ...result, execution: summarizeExecutionGate(executionStore.getByIssue(ref.repoKey, ref.number)), ...(ownerArrangementSummary ? { ownerArrangementSummary } : {}) }
-      if (result.record?.spaceId) {
+      if (result.record?.spaceId && !readyQueueSources(store, intakeStore).isBusinessCandidate(result.record)) {
+        value.record = { ...result.record, coordinationOnly: true }
+      } else if (result.record?.spaceId) {
         value.start = await discovery.startStatus({ spaceId: result.record.spaceId, repoKey: ref.repoKey, number: ref.number }).catch(() => null)
       }
       if (result.waitingRemote || result.offlineReconcile) return value

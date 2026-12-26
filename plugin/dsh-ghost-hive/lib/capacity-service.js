@@ -23,7 +23,7 @@ import { createPostDeliveryRepairBackfill } from './integration/post-delivery-re
 import { createReviewAutoRereview } from './review/auto-rereview.js'
 import { planHandoffRecall, recallDelivered, recallBlocked, recallResolved, shouldResolveRecallState, HANDOFF_RECALL_KIND } from './supervision/handoff.js'
 import { beginOfflineWork, reconcileReconnect, reconcileOutcome, readWorktreeFacts, receiptsFromExecution, isGithubUnavailable } from './offline.js'
-import { allSpaceRepos, repositoryKey } from './multi-repo.js'
+import { readyQueueSources } from './ready-queue.js'
 import { confirmationHoldOfRecord } from './coordinate.js'
 import { verifyStartAuthorization, reissueBatchStartAuthorization } from './batch-authorization.js'
 import { createInFlightAuthorizationStop, authorizationStopBlocks } from './start/in-flight-stop.js'
@@ -141,13 +141,9 @@ export function createCapacityService(ctx, deps, config = {}) {
     }
   }
 
-  // Keep coordination plans visible to their business children during readiness resolution.
-  function isBusinessCandidate(record) {
-    const space = deps.store?.getSpace?.(record.spaceId)
-    if (!space?.multiRepoMode || !space.coordinationRepo) return true
-    const repo = allSpaceRepos(space).find(candidate => repositoryKey(candidate) === record.repoKey)
-    return !repo || (repo !== space.coordinationRepo && repo.owner !== null)
-  }
+  const intakeStore = config.capacityIntakeStore ?? deps.intakeStore
+  const sources = readyQueueSources(deps.store, intakeStore)
+  const { isBusinessCandidate, handoffOf } = sources
 
   const nativeServices = deps.nativeServices ?? (() => ({ sessionController: ctx.get('sessionController'), agents: ctx.get('agents'), subagents: ctx.get('subagents'), jobs: ctx.get('jobs') }))
   const executionStore = config.capacityExecutionStore ?? deps.executionStore
@@ -156,20 +152,8 @@ export function createCapacityService(ctx, deps, config = {}) {
   const ownsMessageChannel = typeof config.messageChannel?.sendFormalDispatch !== 'function'
   const messageChannel = ownsMessageChannel ? createMessageChannel({ executionStore }) : config.messageChannel
   const capacityConsult = config.capacityConsult ?? config.consult ?? deps.consult ?? null
-  const handoffOf = record => typeof intakeStore?.getPlanHandoff === 'function'
-    ? intakeStore.getPlanHandoff({ spaceId: record.spaceId, issueKey: `${record.repoKey}#${record.number}` }) ?? null
-    : null
   const startAuthorizationOf = typeof config.capacityStartAuthorizationOverride === 'function'
-    ? config.capacityStartAuthorizationOverride
-    : record => {
-        const handoff = handoffOf(record)
-        const plan = handoff?.plan
-        const issueKey = `${record?.repoKey}#${record?.number}`
-        if (!plan || plan.dispatch?.started !== true || plan.authorization?.mode === 'none') return false
-        if (!Array.isArray(handoff.issueKeys) || !handoff.issueKeys.includes(issueKey)) return false
-        const item = Array.isArray(plan.items) ? plan.items.find(entry => entry?.key === issueKey) : null
-        return Boolean(item && item.included !== false && item.authorization?.authorized === true)
-      }
+    ? config.capacityStartAuthorizationOverride : sources.startAuthorizationOf
   const confirmationOf = typeof config.capacityConfirmationOverride === 'function'
     ? config.capacityConfirmationOverride
     : capacityConsult && typeof capacityConsult.getStatus === 'function'
@@ -195,7 +179,6 @@ export function createCapacityService(ctx, deps, config = {}) {
       : null
   const reviewStore = config.capacityReviewStore ?? deps.reviewStore ?? null
   const capacityGate = settings ? createCapacityGate({ settings, executionStore }) : null
-  const intakeStore = config.capacityIntakeStore ?? deps.intakeStore
   const offlineStore = config.offlineStore ?? deps.offlineStore ?? null
   const arrangementStore = config.capacityArrangementStore ?? deps.arrangementStore ?? deps.ownerArrangementStore ?? null
   const reworkStore = config.capacityReworkStore ?? deps.reworkStore ?? null
