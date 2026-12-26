@@ -495,8 +495,10 @@ async function main() {
     const sNative = await waitUntil('native reminder persisted to manager session log', async () => {
       const next = await snap(host)
       const ids = next.nativeReminders.find(n => n.sessionId === alphaItem.mainSessionId)?.reminderIds ?? []
-      return ids.includes(iid) ? next : null
+      return ids.includes(iid) && next.reminders[iid]?.status === 'delivered' ? next : null
     }, 20_000, 400)
+    // Read the native receipt and delivery ledger from the same post-delivery snapshot.
+    s = sNative
     const alphaNativeRem1 = sNative.nativeReminders.find(n => n.sessionId === alphaItem.mainSessionId)?.reminderIds ?? []
     const inboxI1 = s.inbox.events.find(e => e.type === 'supervision-interruption' && e.id === iid)
     check('J10', 'Unexpected 503 via real event makes global/board/inbox/onboarding offline and delivers one stable reminder to native manager',
