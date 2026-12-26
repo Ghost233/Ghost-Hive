@@ -4,6 +4,8 @@ import { reviewEvidenceGate } from './review.js'
 import { assessBranchProtection } from './branch-protection.js'
 import { evaluateMergePolicy, mergePolicyForbids } from './authorization/merge-policy.js'
 import { findCallerRepos, assertSpaceMainSession } from './intake.js'
+import { directBusinessRepo } from './standalone/model.js'
+import { recheckBusinessDelivery } from './main-target.js'
 import { attributeClose, maxEventId, streamIncomplete } from './integration-settle.js'
 import {
   ReleaseError,
@@ -60,8 +62,8 @@ function assertReviewUsable({ reviewStore, execution, intake, candidateHead, evi
   return { review, passRound: assertReviewReleased(review, candidateHead) }
 }
 
-function assertVerifiedAccount(space) {
-  const account = space?.repo?.account
+function assertVerifiedAccount(repo) {
+  const account = repo?.account
   if (!account || account.status !== 'verified' || typeof account.login !== 'string' || account.login.trim() === '') {
     throw new ReleaseError('ACCOUNT_UNVERIFIED', '绑定仓账号未核实；批准与合入都必须绑定已核实的目标账号。')
   }
@@ -152,11 +154,11 @@ export async function readNativeApprovalTurn(agent) {
   throw new ReleaseError('APPROVAL_SOURCE_REQUIRED', '当前轮次没有真实用户消息；模型自拟或转述的内容不能批准。')
 }
 
-function assertApprovalSource({ userTurn, intake }) {
+function assertApprovalSource({ userTurn, expectedSession }) {
   if (!userTurn || typeof userTurn !== 'object') throw new ReleaseError('APPROVAL_SOURCE_REQUIRED', '批准必须来自当前原生用户回合的事件流；工具参数或模型生成的字面内容不是批准。')
   const { sessionId, seq, at, text, source } = userTurn
   if (typeof sessionId !== 'string' || sessionId.trim() === '') throw new ReleaseError('APPROVAL_SOURCE_REQUIRED', '批准回合缺少会话身份。')
-  if (sessionId !== intake.mainSessionId) throw new ReleaseError('APPROVAL_SOURCE_SESSION_MISMATCH', '批准回合属于 ' + sessionId + '，不是接管该工单的协调主会话 ' + intake.mainSessionId + '；零登记零写。')
+  if (sessionId !== expectedSession) throw new ReleaseError('APPROVAL_SOURCE_SESSION_MISMATCH', '批准回合属于 ' + sessionId + '，不是接管该工单的原生会话 ' + expectedSession + '；零登记零写。')
   if (!Number.isSafeInteger(seq) || seq <= 0) throw new ReleaseError('APPROVAL_SOURCE_REQUIRED', '批准回合缺少有效的原生事件序号。')
   if (typeof at !== 'string' || Number.isNaN(Date.parse(at))) throw new ReleaseError('APPROVAL_SOURCE_REQUIRED', '批准回合缺少有效时间戳。')
   if (typeof text !== 'string' || text.trim() === '') throw new ReleaseError('APPROVAL_SOURCE_REQUIRED', '批准回合缺少原文。')
@@ -169,16 +171,16 @@ function assertApprovalSource({ userTurn, intake }) {
  */
 export async function approveFinalMerge({
   space, intake, intakeStore, executionStore, reviewStore, releaseStore, finalMergeStore, mergeAdapter,
-  userTurn, iterationStore = null, evidenceGate = reviewEvidenceGate, exec = execFileAsync, authorizationStore = null,
+  userTurn, beforeWrite = null, iterationStore = null, evidenceGate = reviewEvidenceGate, exec = execFileAsync, authorizationStore = null,
 }) {
   if (!finalMergeStore || typeof finalMergeStore.approve !== 'function') throw new ReleaseError('FINAL_MERGE_STORE_REQUIRED', '缺少最终合入登记入口。')
   assertMergeAdapterContract(mergeAdapter)
-  const expectedLogin = assertVerifiedAccount(space)
   const repo = assertScopeGates({ space, intake, intakeStore, executionStore, releaseStore, iterationStore })
-  const boundTarget = resolveTargetBinding({ space, targetBranch: space.repo.devBranch?.name ?? '' })
+  const expectedLogin = assertVerifiedAccount(repo)
+  const boundTarget = resolveTargetBinding({ space, repo, targetBranch: repo.devBranch?.name ?? '' })
   const remoteName = typeof repo.remote.name === 'string' && repo.remote.name.trim() !== '' ? repo.remote.name.trim() : 'origin'
   assertMergeNotForbidden(authorizationStore, { space, intake })
-  const source = assertApprovalSource({ userTurn, intake })
+  const source = assertApprovalSource({ userTurn, expectedSession: space.homeRepoMode ? intake.takeover.sessionId : intake.mainSessionId })
   return withFinalMergeLock(issueKeyOf(intake), async () => {
     const execution = assertSettledExecution({ executionStore, space, intake })
     const candidate = await readCandidate({ exec, worktreePath: execution.worktreePath, branch: execution.branch })
@@ -205,6 +207,7 @@ export async function approveFinalMerge({
     if (existing?.pendingWrite) {
       throw new ReleaseError('PREVIOUS_DELIVERY_UNVERIFIED', '上一次合入或关单的结果尚待核实，不能用新的批准替换写入记录。')
     }
+    beforeWrite?.()
     const record = finalMergeStore.approve({
       spaceId: space.id, intake, releaseId: activeRelease.id,
       candidate: { commit: candidate.head },
@@ -252,13 +255,15 @@ export async function approveFinalMergeFromNative({
   const { space } = caller
   const sessionId = agent.session.id
   try {
-    assertSpaceMainSession(intakeStore, space, sessionId)
+    if (!space.homeRepoMode) assertSpaceMainSession(intakeStore, space, sessionId)
   } catch (error) {
     throw new ReleaseError(error?.code ?? 'MAIN_SESSION_MISMATCH', error?.message ?? '不是空间总管主会话。')
   }
   const repoKey = host + '/' + owner + '/' + repoName
   const openTakeovers = intakeStore.listTakeovers().filter(item => item.spaceId === space.id && item.repoKey === repoKey && (item.issueState ?? 'OPEN') !== 'CLOSED')
-  const ownedTakeovers = openTakeovers.filter(item => item.mainSessionId === sessionId)
+  const ownedTakeovers = openTakeovers.filter(item => space.homeRepoMode
+    ? directBusinessRepo(space, item) && item.takeover.sessionId === sessionId
+    : item.mainSessionId === sessionId)
   if (ownedTakeovers.length === 0) {
     if (openTakeovers.length > 0) {
       throw new ReleaseError('MAIN_SESSION_MISMATCH', '批准回合属于 ' + sessionId + '，未接管 ' + repoKey + ' 的任何未关闭工单；零登记零写。')
@@ -289,6 +294,7 @@ export async function approveFinalMergeFromNative({
     space, intake, intakeStore, executionStore, reviewStore, releaseStore, finalMergeStore, mergeAdapter,
     userTurn: { sessionId, seq: turn.seq, at: turn.at, text: turn.text },
     iterationStore, evidenceGate, exec, authorizationStore,
+    beforeWrite: space.homeRepoMode ? () => recheckBusinessDelivery({ listSpaces, workspaceRegistry, agent, intakeStore, intake, repo: caller.repo }) : null,
   })
 }
 
@@ -318,7 +324,7 @@ function policyRevokedError(evaluation, candidateCommit) {
  * created final PR for THIS head can be evaluated. Nothing here reads or fabricates a user turn.
  */
 async function authorizePresetCandidate({
-  space, intake, repo, repoContext, boundTarget, remoteName, execution, candidate, activeRelease,
+  space, intake, repo, repoContext, boundTarget, remoteName, execution, candidate, activeRelease, beforeWrite,
   reviewStore, finalMergeStore, authorizationStore, authorizeMergeModel, mergeAdapter, evidenceGate, exec, existing = null, moved = false,
 }) {
   if (existing?.pendingWrite) throw new ReleaseError('PREVIOUS_DELIVERY_UNVERIFIED', '上一次合入或关单的结果尚待核实，不能用新的策略授权替换写入记录。')
@@ -330,7 +336,7 @@ async function authorizePresetCandidate({
     throw new ReleaseError('RELEASE_CANDIDATE_MISMATCH', '唯一最终 PR 登记与该候选不一致；零写入。')
   }
   const { review, passRound } = assertReviewUsable({ reviewStore, execution, intake, candidateHead: candidate.head, evidenceGate })
-  const expectedLogin = assertVerifiedAccount(space)
+  const expectedLogin = assertVerifiedAccount(repo)
   await assertCommonGitDir({ exec, worktreePath: candidate.path, boundWorkspacePath: repo.workspacePath })
   await assertBoundIdentity({ exec, worktreePath: candidate.path, remoteName, repoBinding: repo })
   const context = { ...repoContext, worktreePath: candidate.path, head: execution.branch }
@@ -348,6 +354,7 @@ async function authorizePresetCandidate({
   })
   if (evaluation.effect !== 'allow') throw policyDenyError(evaluation, { moved })
   const now = new Date().toISOString()
+  beforeWrite?.()
   const record = finalMergeStore.approve({
     spaceId: space.id, intake, releaseId: activeRelease.id,
     candidate: { commit: candidate.head },
@@ -460,13 +467,13 @@ export async function mergeApprovedFinal({
   space, intake, intakeStore, executionStore, reviewStore, releaseStore, finalMergeStore,
   mergeAdapter, issueAdapter, targetBranch, iterationStore = null, evidenceGate = reviewEvidenceGate, exec = execFileAsync,
   authorizationStore = null, authorizeMergeModel = null,
-  beforeMerge = null, beforeClose = null,
+  beforeWrite = null, beforeMerge = null, beforeClose = null,
 }) {
   if (!finalMergeStore || typeof finalMergeStore.getActiveByIssue !== 'function') throw new ReleaseError('FINAL_MERGE_STORE_REQUIRED', '缺少最终合入登记入口。')
   assertMergeAdapterContract(mergeAdapter)
   assertIssueAdapterContract(issueAdapter)
   const repo = assertScopeGates({ space, intake, intakeStore, executionStore, releaseStore, iterationStore })
-  const boundTarget = resolveTargetBinding({ space, targetBranch })
+  const boundTarget = resolveTargetBinding({ space, repo, targetBranch })
   const remoteName = typeof repo.remote.name === 'string' && repo.remote.name.trim() !== '' ? repo.remote.name.trim() : 'origin'
   const repoContext = {
     worktreePath: repo.workspacePath, remoteName, host: repo.remote.host ?? 'github.com',
@@ -507,7 +514,7 @@ export async function mergeApprovedFinal({
       const presetExecution = assertSettledExecution({ executionStore, space, intake })
       const presetCandidate = await readCandidate({ exec, worktreePath: presetExecution.worktreePath, branch: presetExecution.branch })
       const authorized = await authorizePresetCandidate({
-        space, intake, repo, repoContext, boundTarget, remoteName, execution: presetExecution, candidate: presetCandidate, activeRelease,
+        beforeWrite, space, intake, repo, repoContext, boundTarget, remoteName, execution: presetExecution, candidate: presetCandidate, activeRelease,
         reviewStore, finalMergeStore, authorizationStore, authorizeMergeModel, mergeAdapter, evidenceGate, exec,
       })
       record = authorized.record
@@ -519,7 +526,7 @@ export async function mergeApprovedFinal({
     if (candidate.head !== record.approval.candidateCommit) {
       if (!authorizationStore) throw new ReleaseError('CANDIDATE_MOVED_SINCE_APPROVAL', '批准的候选 ' + record.approval.candidateCommit + ' 已前进为 ' + candidate.head + '；不夹带新候选。请先更新证据（复审通过）并重新取得用户明确批准。')
       const authorized = await authorizePresetCandidate({
-        space, intake, repo, repoContext, boundTarget, remoteName, execution, candidate, activeRelease,
+        beforeWrite, space, intake, repo, repoContext, boundTarget, remoteName, execution, candidate, activeRelease,
         reviewStore, finalMergeStore, authorizationStore, authorizeMergeModel, mergeAdapter, evidenceGate, exec,
         existing: record, moved: true,
       })
@@ -664,6 +671,7 @@ export async function mergeApprovedFinal({
           if (lastPolicyEvaluation.evaluation.policyRevision !== record.approval.source.policyRevision) {
             const refreshedEvaluation = lastPolicyEvaluation.evaluation
             const evaluatedAt = new Date().toISOString()
+            beforeWrite?.()
             record = finalMergeStore.approve({
               spaceId: space.id, intake, releaseId: record.releaseId,
               candidate: { commit: candidate.head },
@@ -712,6 +720,7 @@ export async function mergeApprovedFinal({
         }
       }
       // 持久写封条：钉住精确候选 + 原始基准 + PR，崩溃后只读恢复。
+      beforeWrite?.()
       record = finalMergeStore.markPendingWrite(record.id, { phase: 'merge', candidateCommit: candidate.head, base: targetHead, prNumber: activeRelease.pullRequest.number })
       let reply = null
       try {
@@ -825,6 +834,7 @@ export async function mergeApprovedFinal({
         const archiveGate = typeof check?.then === 'function' ? await check : check
         if (archiveGate?.allow === false) return { record, merged: true, closed: false, held: true, reason: archiveGate.reason ?? 'DELIVERY_ARCHIVE_PENDING', readiness: archiveGate.readiness ?? null }
       }
+      beforeWrite?.()
       record = finalMergeStore.markPendingWrite(record.id, { phase: 'close', candidateCommit: record.approval.candidateCommit, base: record.merge.headAfter, prNumber: activeRelease.pullRequest.number, watermark: closeWatermark.watermark })
       let response = null
       try {

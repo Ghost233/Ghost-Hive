@@ -31,6 +31,18 @@ export function standaloneRepoOf(space, intake) {
   return allSpaceRepos(space).find(repo => repositoryKey(repo) === intake.repoKey) ?? null
 }
 
+// Only a recorded business-repository takeover can use direct delivery in a multi-repo space.
+export function directBusinessRepo(space, intake) {
+  const meta = intake?.standalone
+  if (!meta || !space?.homeRepoMode || intake.spaceId !== space.id || intake.parentKey || intake.directParentKey || intake.plan || intake.role !== 'root' || intake.scope?.state === 'cancelled') return null
+  const repo = standaloneRepoOf(space, intake)
+  if (!isBusinessRepo(space, repo) || meta.repoKey !== intake.repoKey || meta.workspaceId !== repo.workspaceId || meta.ownerId !== repo.owner?.id) return null
+  const origin = meta.initiatedBy
+  if (!origin?.sessionId || origin.sessionId !== intake.takeover?.sessionId || origin.workspaceId !== repo.workspaceId) return null
+  if (origin.kind === 'repo-owner' && origin.sessionId !== repo.owner.sessionId) return null
+  return repo
+}
+
 /**
  * Classify an explicit takeover in a Home Repo business repository. A manager
  * takeover in the coordination repo or a single-repo space never becomes standalone,

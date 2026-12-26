@@ -117,7 +117,7 @@ import { createGhCiCheckReader } from './lib/ci/github.js'
 import { openDownstreamReworkStore } from './lib/downstream-rework-store.js'
 import { planReworkFromStores, executeDownstreamRework, downstreamDeliveryGate, completeIncrementalRepair } from './lib/downstream-rework.js'
 import { createGhDownstreamReworkAdapter } from './lib/downstream-rework-adapter.js'
-import { resolveMainTarget as resolveFinalCandidateTarget } from './lib/main-target.js'
+import { recheckBusinessDelivery, resolveMainTarget as resolveFinalCandidateTarget } from './lib/main-target.js'
 import { pauseSpace, archiveSpace, resumeSpace, unbindSpace, spaceLifecycleOf } from './lib/lifecycle.js'
 import { registerClearDataCommand } from './lib/clear-data.js'
 import { createDeliveryReuseService } from './lib/reuse/delivery-reuse.js'
@@ -1217,6 +1217,11 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     }
     return refs
   }
+  const directWriteGuard = (space, intake, repo, agent) => () => {
+    if (!canActInSpace(space.id)) throw new Error('空间已暂停或停用，取消交付写入。')
+    if (space.homeRepoMode) recheckBusinessDelivery({ listSpaces: () => store.listSpaces(), workspaceRegistry: svc('workspaceRegistry'), agent, intakeStore, intake, repo })
+  }
+
   const beforeMergeSingle = ({ intake }) => {
     const references = preMergeRefsForSingle(intake)
     const records = evaluatePreMergeReadiness({ workStore: workRecordStore, references, spaceId: intake?.spaceId ?? null })
@@ -3925,7 +3930,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
 
   svc('tools').register(defineTool({
     name: 'hive_request_direct_final_pr',
-    description: 'Single-repository space direct final PR for ONE specified independent code issue: create its final delivery PR directly from its settled, independently reviewed execution branch into the bound official target branch. Other open issues in the same repository do not block it. Never merges, never accepts an unreviewed or unsettled candidate, and reuses or updates that issue PR on retry. Only call from the registered manager main session of the space that took over the issue.',
+    description: 'Single-repository or standalone business issue direct final PR for ONE specified independent code issue: create its final delivery PR directly from its settled, independently reviewed execution branch into the bound official target branch. Other open issues in the same repository do not block it. Never merges, never accepts an unreviewed or unsettled candidate, and reuses or updates that issue PR on retry. Use the registered manager for single-repository spaces or the original takeover session in the business workspace for standalone issues.',
     parameters: {
       main: { type: 'string', required: true, description: 'Main issue reference: owner/repo#N or https://github.com/owner/repo/issues/N' },
       target: { type: 'string', description: 'Official target branch; defaults to the bound dev branch and must match it when provided' },
@@ -3937,9 +3942,10 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     async execute(args, exec) {
       const target = resolveFinalCandidateTarget({ store, intakeStore, workspaceRegistry: ctx.workspaceRegistry, agent: exec.agent, reference: args.main, requirePlan: false })
       if (!canActInSpace(target.space.id)) throw new Error('Hive 或该空间已暂停或停用，未直提最终 PR。')
-      const requested = typeof args.target === 'string' && args.target.trim() !== '' ? args.target.trim() : (target.space.repo?.devBranch?.name ?? '')
+      const requested = typeof args.target === 'string' && args.target.trim() !== '' ? args.target.trim() : (target.repoBinding?.devBranch?.name ?? '')
       const result = await requestFinalPr({
         space: target.space,
+        beforeWrite: directWriteGuard(target.space, target.intake, target.repoBinding, exec.agent),
         intake: target.intake,
         intakeStore,
         executionStore,
@@ -3952,14 +3958,14 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       })
       // Confirmed create/update of the direct final candidate can now be followed
       // by the background CI refresh. Failures to read protection never undo the PR.
-      await ciFollowUp.trackPullRequest(result, { kind: 'direct-final-pr', originUrl: target.space.repo?.remote?.url ?? null })
+      await ciFollowUp.trackPullRequest(result, { kind: 'direct-final-pr', originUrl: target.repoBinding?.remote?.url ?? null })
       return result
     },
   }))
 
   svc('tools').register(defineTool({
     name: 'hive_approve_final_merge',
-    description: 'Register approval to merge the unique direct final PR for a single-repo issue. The current native user message must be exactly 批准合入 repo=<host/owner/repo> target=<branch> candidate=<full SHA>. The registered coordinator, bound target and reviewed candidate are verified before recording approval. To execute this registered approval use hive_merge_approved_final.',
+    description: 'Register approval to merge the unique direct final PR for a single-repo or standalone business issue. The current native user message must be exactly 批准合入 repo=<host/owner/repo> target=<branch> candidate=<full SHA>. The registered coordinator or original standalone takeover session, bound target and reviewed candidate are verified before recording approval. To execute this registered approval use hive_merge_approved_final.',
     parameters: {},
     output: {
       schema: { type: 'object', additionalProperties: true, properties: { record: { type: 'object', additionalProperties: true, required: true } } },
@@ -3990,13 +3996,13 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       ].filter(Boolean).join(' · ') }],
     },
     async execute(args, exec) {
-      const { space, intake } = resolveFinalCandidateTarget({ store, intakeStore, workspaceRegistry: ctx.workspaceRegistry, agent: exec.agent, reference: args.main, requirePlan: false })
+      const { space, intake, repoBinding } = resolveFinalCandidateTarget({ store, intakeStore, workspaceRegistry: ctx.workspaceRegistry, agent: exec.agent, reference: args.main, requirePlan: false })
       if (!canActInSpace(space.id)) throw new Error('Hive 或该空间已暂停或停用，未执行单仓交付。')
       const result = await mergeApprovedFinal({
         space, intake, intakeStore, executionStore, reviewStore, releaseStore, finalMergeStore,
-        mergeAdapter: mergeAdapter(), issueAdapter: issueAdapter(), targetBranch: space.repo?.devBranch?.name,
+        mergeAdapter: mergeAdapter(), issueAdapter: issueAdapter(), targetBranch: repoBinding?.devBranch?.name,
         iterationStore, exec: execFileAsync, authorizationStore: startAuthorizationStore, authorizeMergeModel: mergeAuthorizationModel,
-        beforeMerge: beforeMergeSingle, beforeClose: beforeCloseSingle,
+        beforeWrite: directWriteGuard(space, intake, repoBinding, exec.agent), beforeMerge: beforeMergeSingle, beforeClose: beforeCloseSingle,
       })
       if (result.merged !== true) return result
       const archived = await archiveHostResult(exec, 'merge', result)
@@ -4004,9 +4010,9 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       if (!mayResumeClose) return archived
       const resumed = await mergeApprovedFinal({
         space, intake, intakeStore, executionStore, reviewStore, releaseStore, finalMergeStore,
-        mergeAdapter: mergeAdapter(), issueAdapter: issueAdapter(), targetBranch: space.repo?.devBranch?.name,
+        mergeAdapter: mergeAdapter(), issueAdapter: issueAdapter(), targetBranch: repoBinding?.devBranch?.name,
         iterationStore, exec: execFileAsync, authorizationStore: startAuthorizationStore, authorizeMergeModel: mergeAuthorizationModel,
-        beforeMerge: beforeMergeSingle, beforeClose: beforeCloseSingle,
+        beforeWrite: directWriteGuard(space, intake, repoBinding, exec.agent), beforeMerge: beforeMergeSingle, beforeClose: beforeCloseSingle,
       })
       return { ...resumed, archive: archived.archive, preMergeReady: true }
     },

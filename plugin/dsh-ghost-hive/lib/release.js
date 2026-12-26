@@ -3,6 +3,7 @@ import path from 'node:path'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { reviewEvidenceGate } from './review.js'
+import { directBusinessRepo } from './standalone/model.js'
 import { verifyPrReadback, assertBoundRemote, assertEffectivePushUrl } from './execution-pr.js'
 
 const execFileAsync = promisify(execFile)
@@ -101,12 +102,12 @@ export async function diffStatBetween(exec, worktreePath, baseCommit, head) {
  * BEFORE any fetch or remote write. Sibling open issues, their in-flight
  * executions and active final-PR releases do not block this issue: each issue
  * is reviewed, delivered and approved independently by its own exact identity.
- * Only multi-repo spaces and active integration branches stay out of direct
- * delivery.
+ * Coordinated work and active integration branches stay out of direct delivery.
  */
 export function assertScopeGates({ space, intake, intakeStore, executionStore, releaseStore, iterationStore }) {
-  if (!space || space.homeRepoMode !== false) throw new ReleaseError('SPACE_NOT_SINGLE_REPO', '直提只适用于单仓空间；多仓或缺绑定的空间不得进入直提。')
-  const repo = space.repo
+  const business = directBusinessRepo(space, intake)
+  if (!business && space?.homeRepoMode !== false) throw new ReleaseError('SPACE_NOT_SINGLE_REPO', '直提仅适用于单仓空间或明确登记的业务仓独立单。')
+  const repo = business ?? space.repo
   if (!repo) throw new ReleaseError('SPACE_NOT_BOUND', '空间尚未绑定工作区，不能直提。')
   if (!repo.remote || typeof repo.remote.url !== 'string' || repo.remote.url.trim() === '') {
     throw new ReleaseError('REMOTE_MISSING', '绑定工作区没有可用的 origin 远端，无法核对目标分支。')
@@ -121,6 +122,7 @@ export function assertScopeGates({ space, intake, intakeStore, executionStore, r
   const trusted = intakeStore.getTakeover({ repoKey: intake.repoKey, number: intake.number })
   if (!trusted) throw new ReleaseError('TRUSTED_INTAKE_REQUIRED', '接管登记中没有 ' + intake.repoKey + '#' + intake.number + '；缺可信唯一证据，不能进入直提。')
   if (trusted.spaceId !== space.id) throw new ReleaseError('ISSUE_MISMATCH', '可信接管登记属于其他空间。')
+  if (business && (!directBusinessRepo(space, trusted) || trusted.takeover.sessionId !== intake.takeover.sessionId || trusted.id !== intake.id)) throw new ReleaseError('ISSUE_MISMATCH', '独立单归属或接管身份已变化。')
   if (iterationStore && typeof iterationStore.list === 'function') {
     const workspace = canonical(repo.workspacePath)
     const activeIterations = iterationStore.list().filter(item => item.status === 'active' && workspace !== null && canonical(item.repoIdentity) === workspace)
@@ -145,8 +147,8 @@ export function repoFactsKey(remote) {
  * equal the branch registered on the space binding (verified configuration).
  * Anything else stays pending for the user to name the target.
  */
-export function resolveTargetBinding({ space, targetBranch }) {
-  const bound = typeof space.repo.devBranch?.name === 'string' ? space.repo.devBranch.name.trim() : ''
+export function resolveTargetBinding({ space, repo = space.repo, targetBranch }) {
+  const bound = typeof repo.devBranch?.name === 'string' ? repo.devBranch.name.trim() : ''
   const requested = typeof targetBranch === 'string' ? targetBranch.trim() : ''
   if (requested === '') throw new ReleaseError('TARGET_BRANCH_AMBIGUOUS', '必须显式给出正式目标分支；不默认 main/dev，也不接受空值。')
   if (bound === '') throw new ReleaseError('TARGET_BRANCH_AMBIGUOUS', '空间绑定未登记可核对的开发分支配置；请用户明确正式目标分支后再直提。')
@@ -345,6 +347,7 @@ export async function requestFinalPr({
   releaseStore,
   deliveryAdapter,
   targetBranch,
+  beforeWrite = null,
   iterationStore = null,
   evidenceGate = reviewEvidenceGate,
   exec = execFileAsync,
@@ -352,7 +355,7 @@ export async function requestFinalPr({
   if (!reviewStore || typeof reviewStore.getLatestByIssue !== 'function') throw new ReleaseError('REVIEW_STORE_REQUIRED', '缺少独立审查登记入口。')
   if (!deliveryAdapter || typeof deliveryAdapter.create !== 'function') throw new ReleaseError('ADAPTER_REQUIRED', '缺少可信的远端递交适配器（复用执行 PR 适配器契约）；本模块不内置真实远端写。')
   const repo = assertScopeGates({ space, intake, intakeStore, executionStore, releaseStore, iterationStore })
-  const boundTarget = resolveTargetBinding({ space, targetBranch })
+  const boundTarget = resolveTargetBinding({ space, repo, targetBranch })
   const remoteName = typeof repo.remote.name === 'string' && repo.remote.name.trim() !== '' ? repo.remote.name.trim() : 'origin'
   const issueKey = intake.repoKey + '#' + intake.number
   return withReleaseLock(issueKey, async () => {
@@ -432,8 +435,10 @@ export async function requestFinalPr({
       } else {
         // 首次更新：先确认原 PR 仍是旧候选，再记录待核实候选并推送。
         if (!prMatched) return { record: active, created: false, resent: false, held: true, reason: 'PR_STATE_UNKNOWN', superseded: false }
+        beforeWrite?.()
         record = releaseStore.markPendingUpdate(record.id, candidate.head)
       }
+      beforeWrite?.()
       const pushed = await deliveryAdapter.pushHead({ ...context, candidateCommit: candidate.head }).then(() => true, () => false)
       if (!pushed) return { record, created: false, resent: false, held: true, reason: 'PUSH_UNCONFIRMED', superseded: false }
       const updatedSnapshot = await readBackMatch({ deliveryAdapter, context, number: record.pullRequest.number, candidateCommit: candidate.head })
@@ -501,6 +506,7 @@ export async function requestFinalPr({
     const body = buildFinalPrBody({ intake, review, passRound, changedFiles, diffStat, target: { branch: boundTarget, head: targetHead }, candidateHead: candidate.head })
     const title = '[' + intake.repoKey.split('/').pop() + '#' + intake.number + '] ' + review.requirements.title
 
+    beforeWrite?.()
     // 持久写相位封条：崩溃后重载可见未知窗口，只读恢复前不得再次创建。
     record = releaseStore.markWritePhase(record.id, 'create')
     let raw

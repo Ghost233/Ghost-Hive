@@ -998,6 +998,47 @@ test('FM-24 原生事件读取：只认当前轮次真实用户消息；模型�
   await assert.rejects(readNativeApprovalTurn({ session: { id: 's', readEvents: async () => null } }), error => error.code === 'APPROVAL_SOURCE_REQUIRED')
 })
 
+test('独立业务单从原工作区直提、精确批准和合入，不取得空间主管权限', async t => {
+  const { classifyStandaloneTakeover } = await import('../plugin/dsh-ghost-hive/lib/standalone/model.js')
+  const { resolveMainTarget } = await import('../plugin/dsh-ghost-hive/lib/main-target.js')
+  const scene = await makeScene(t)
+  const candidate = await commitFile(scene.worktree, 'feature.js', 'export const ok = true\n', 'feat: candidate')
+  await scene.passReviewAt()
+  const repo = scene.space.repo
+  const space = { ...scene.space, homeRepoMode: true, repo: null, managerSessionId: 'coord-manager',
+    homeRepo: { workspaceId: 'coord', workspacePath: scene.root }, businessRepos: [repo] }
+  const intakeStore = openIntakeStore(path.join(scene.root, 'independent.json'))
+  const issue = { ...scene.intake, state: 'OPEN', labels: [] }
+  const standalone = classifyStandaloneTakeover({ space, repo, sessionId: 'session-main-1' })
+  const { record: intake } = intakeStore.takeOver({ space, ref: scene.intake, issue, sessionId: 'session-main-1', claimMainSession: false, standalone, startRequested: true })
+  const workspaceRegistry = { get: id => id === 'ws-1' ? { id, path: scene.repo, sessionIds: ['session-main-1', 'session-intruder'] } : null }
+  const agentFor = sessionId => makeNativeAgent({ sessionId, cwd: scene.repo, events: nativeEvents(scene.approveText(candidate)) })
+  const resolve = id => resolveMainTarget({ store: { getSpace: () => space }, intakeStore, workspaceRegistry, agent: agentFor(id), reference: intake.url, requirePlan: false })
+  assert.throws(() => resolve('session-intruder'))
+  assert.equal(resolve('session-main-1').repoBinding.workspaceId, 'ws-1')
+  const request = value => requestFinalPr({ space, intake: value, intakeStore, executionStore: scene.executionStore, reviewStore: scene.reviewStore, releaseStore: scene.releaseStore,
+    deliveryAdapter: makePrAdapter({ remote: scene.remote, registry: scene.registry }), targetBranch: TARGET, evidenceGate: null, exec: scene.sceneExec })
+  await assert.rejects(request({ ...intake, parentKey: 'github.com/acme-org/coord#1' }))
+  assert.equal((await request(intake)).record.status, 'created')
+  const adapter = scene.adapterFor()
+  const approve = id => approveFinalMergeFromNative({ agent: agentFor(id), listSpaces: () => [space], workspaceRegistry, intakeStore,
+    executionStore: scene.executionStore, reviewStore: scene.reviewStore, releaseStore: scene.releaseStore,
+    finalMergeStore: scene.finalMergeStore, mergeAdapter: adapter, evidenceGate: null, exec: scene.sceneExec })
+  await assert.rejects(approve('session-intruder'), { code: 'MAIN_SESSION_MISMATCH' })
+  const get = workspaceRegistry.get
+  const authenticate = adapter.authenticate
+  adapter.authenticate = async input => { workspaceRegistry.get = () => null; return authenticate(input) }
+  await assert.rejects(approve('session-main-1'), { code: 'MAIN_SESSION_MISMATCH' })
+  assert.equal(scene.finalMergeStore.getActiveByIssue(intake.repoKey, intake.number), undefined)
+  workspaceRegistry.get = get
+  adapter.authenticate = authenticate
+  await approve('session-main-1')
+  const result = await scene.merge(adapter, { overrides: { space, intake, intakeStore } })
+  assert.equal(result.closed, true)
+  assert.equal(intakeStore.listTakeovers()[0].mainSessionId, null)
+  assert.equal(space.managerSessionId, 'coord-manager')
+})
+
 test('FM-25 原生入口：真实事件流 + 原生工作区成员 + 接管台账主会话才登记；非授权会话零登记', async t => {
   const scene = await makeScene(t)
   const candidate = await commitFile(scene.worktree, 'feature.js', 'export const ok = true\n', 'feat: candidate')
