@@ -77,6 +77,32 @@ test('unit: proven auto-fix delivery ended after only a next-step reply is an om
   assert.equal(planHandoffRecall({ record: makeRecord({ handoffRecall: delivered }), intake: makeIntake(), review: makeReview(), evidence: { ...QUIET } }).action, 'skip')
 })
 
+test('a delivered repair recall uses its own checklist and only the immediately preceding verified fix', () => {
+  const record = makeRecord({ resume: null })
+  const review = makeReview()
+  const plan = (evidence = QUIET) => planHandoffRecall({ record, review, intake: makeIntake(), evidence })
+  const marker = { ...plan().proposal, status: 'delivered', attempts: 1, deliveredAt: NOW }
+  record.handoffRecall = marker
+  record.deliveries.push({ ...record.deliveries[0], id: marker.deliveryId, userSeq: 15, endSeq: 22, turn: 3 })
+  assert.equal(plan().state, 'recalled')
+  const receipts = seq => [
+    { seq, type: 'tool/call', data: { callId: 'exchange', name: 'hive_exchange' } },
+    { seq: seq + 1, type: 'tool/result', data: { message: { isError: false, toolCallId: 'exchange' } } },
+  ]
+  assert.equal(plan({ ...QUIET, events: receipts(7) }).state, 'recalled')
+  assert.equal(plan({ ...QUIET, events: receipts(17) }).state, 'receipt-recorded')
+  assert.equal(plan({ ...QUIET, body: BODY.replace('[ ]', '[x]') }).state, 'progress')
+  assert.notEqual(plan({ ...QUIET, body: BODY.replace('[x]', '[ ]') }).action, 'request-requeue')
+  const prior = record.deliveries[0]
+  for (const patch of [{ sessionId: 'elsewhere' }, { id: 'unrelated' }, { endKind: 'aborted' }, { superseded: true }]) {
+    record.deliveries[0] = { ...prior, ...patch }
+    assert.equal(plan().state, 'review-active')
+  }
+  record.deliveries[0] = prior
+  record.deliveries[1].userSeq = prior.endSeq
+  assert.equal(plan().state, 'review-active')
+})
+
 test('unit: unknown, unaccepted, queued or mismatched auto-fix receipts never become recall evidence', () => {
   const cases = [
     { label: 'no autoFix', review: makeReview({ autoFix: null }) },
@@ -333,6 +359,31 @@ test('integration: supervision creates one durable recall for a proven review-fi
   await h.supervision.scan('manual')
   await h.supervision.scan('manual')
   assert.equal(h.prompted.filter(item => String(item.requestId).startsWith('hive-recall-')).length, 1, 'delivered recall must not repeat while there is no new progress')
+  assert.equal(h.recordOf(7).handoffRecall.status, 'delivered', 'active repair is not evidence of recovery')
+  h.settleLatest(7)
+  await h.supervision.scan('manual')
+  await h.supervision.scan('manual')
+  assert.equal(h.recordOf(7).handoffRecall.status, 'delivered')
+  assert.deepEqual(h.supervision.followups().map(row => row.recallDeliveryId), [recalls[0].requestId])
+  assert.equal(h.prompted.length, before + 1)
+})
+
+test('integration: a repair recall resolves on a new commit after release, not on delivery', async t => {
+  const h = makeHarness(t)
+  await h.capacityService.tick()
+  h.settleLatest(7)
+  h.commit(7, 'failed candidate')
+  h.seedAutoFixRound()
+  await h.supervision.scan('manual')
+  assert.equal(h.recordOf(7).handoffRecall.status, 'delivered')
+  h.commit(7, 'fixed candidate')
+  h.settleLatest(7)
+  await h.supervision.scan('manual')
+  const marker = h.recordOf(7).handoffRecall
+  assert.equal(marker.status, 'resolved')
+  assert.match(marker.resolvedReason, /^progress:/)
+  assert.equal(h.supervision.followups().length, 0)
+  assert.equal(h.recallRequests.length, 1)
 })
 
 test('integration: a registered wait or explicit receipt inside the fix round suppresses recall', async t => {

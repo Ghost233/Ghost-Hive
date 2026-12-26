@@ -133,6 +133,23 @@ export function toolReceiptsInRound(events = [], delivery = null, issueKey = nul
   return { count: seqs.length, seqs, names }
 }
 
+// The recall becomes the latest delivery. Only its immediate, completed source
+// can supply the failed candidate. Receipts still belong to the latest turn.
+function recalledRepairSource(record, review, latest) {
+  const marker = record?.handoffRecall
+  if (!latest || review?.status !== 'fix-requested' || marker?.status !== 'delivered' || marker.kind !== 'omission'
+    || marker.requestedBy !== 'supervision' || marker.targetSessionId !== record.sessionId
+    || !nonEmpty(marker.deliveryId) || marker.deliveryId !== latest.id || latest.sessionId !== record.sessionId
+    || (latest.status === 'observed' && (!Number.isSafeInteger(latest.userSeq) || !Number.isSafeInteger(latest.endSeq) || latest.endSeq <= latest.userSeq))
+    || marker.headCommit !== review.currentCandidate?.commit || !Number.isSafeInteger(marker.checkedCount)
+    || marker.fingerprint !== fingerprintOf(marker)) return null
+  const source = record.deliveries.at(-2)
+  if (!source || source.id !== marker.lastRoundId || source.sessionId !== record.sessionId || source.superseded
+    || source.status !== 'observed' || source.endKind !== 'completed' || marker.roundKey !== `${source.id}:${source.endSeq}`
+    || (latest.userSeq != null && (!Number.isSafeInteger(latest.userSeq) || latest.userSeq <= source.endSeq))) return null
+  return source
+}
+
 // Compare fix progress against the exact candidate that failed review.
 function provenReviewFixGap({ record, review, lastRound, currentSessionId, roundSessionId }) {
   if (!review || review.status !== 'fix-requested') return null
@@ -191,9 +208,13 @@ export function classifyHandoffOmission({ record, intake = null, review = null, 
   const headRead = typeof evidence.headCommit === 'string' || evidence.headCommit === null
   const headCommit = nonEmpty(evidence.headCommit) ? evidence.headCommit : null
   const resumeHead = nonEmpty(record?.resume?.headCommit) ? record.resume.headCommit : null
-  const reviewFixGap = provenReviewFixGap({ record, review, lastRound, currentSessionId, roundSessionId })
+  const source = recalledRepairSource(record, review, lastRound)
+  const reviewFixGap = provenReviewFixGap({ record, review, lastRound: source ?? lastRound, currentSessionId, roundSessionId })
   const baselineHead = reviewFixGap?.candidateCommit ?? resumeHead ?? (nonEmpty(record?.baseCommit) ? record.baseCommit : null)
-  const baselineChecked = Number.isSafeInteger(record?.resume?.checkedCount) ? resumeHead !== null ? record.resume.checkedCount : Math.min(record.resume.checkedCount, checkedCount) : null
+  const resumeChecked = record?.resume?.checkedCount
+  let baselineChecked = null
+  if (source && reviewFixGap) baselineChecked = record.handoffRecall.checkedCount
+  else if (Number.isSafeInteger(resumeChecked)) baselineChecked = resumeHead !== null ? resumeChecked : Math.min(resumeChecked, checkedCount)
   const newChecks = baselineChecked !== null && checkedCount > baselineChecked
   const commitProgress = typeof evidence.commitProgress === 'string'
     ? evidence.commitProgress
@@ -294,6 +315,9 @@ const finish = (category, state, action, reason, extra = {}) => ({
   if (!headCommit) return finish('unknown', 'waiting-decision', 'wait', '工作树 HEAD 无法核实，不凭未知证据催促', { evidenceSummary: { ...evidenceSummary, headRead } })
   if (review?.status === 'passed' && review.executionId === record.id && review.currentCandidate?.commit === headCommit) {
     return finish('receipt', 'receipt-recorded', 'skip', '当前执行的同一提交已经独立审查通过，无需再次催交。')
+  }
+  if (source && reviewFixGap && checkedCount < baselineChecked && commitProgress === 'same') {
+    return finish('unknown', 'waiting-decision', 'wait', '召回后验收勾选减少，保持待核实，不重复召回')
   }
   if (newChecks || commitProgress === 'advanced') {
     return finish('progress', 'progress', 'skip', '已有可信新进展（' + (commitProgress === 'advanced' ? '真实提交前进' : '验收勾选增长') + '），交常规续做队列处理')
