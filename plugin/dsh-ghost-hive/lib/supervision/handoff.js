@@ -15,6 +15,8 @@ export const HANDOFF_RECALL_KIND = 'handoff-omission'
 export const HANDOFF_RECALL_PREFIX = 'hive-recall-'
 
 const ACTIVE_REVIEW_STATES = new Set(['in-review', 'fix-requested'])
+const ACCEPTED_RECEIPTS = new Set(['accepted', 'observed'])
+const RECEIVED_AUTO_FIX_STATES = new Set(['received', 'started'])
 const RESOLVING_RECALL_STATES = new Set([
   'completed', 'stopped', 'waiting-answer', 'waiting-dependency', 'waiting-external',
   'waiting-remote', 'receipt-recorded', 'transferred', 'progress', 'review-active',
@@ -128,6 +130,39 @@ export function toolReceiptsInRound(events = [], delivery = null) {
   return { count: seqs.length, seqs, names }
 }
 
+// Compare fix progress against the exact candidate that failed review.
+function provenReviewFixGap({ record, review, lastRound, currentSessionId, roundSessionId }) {
+  if (!review || review.status !== 'fix-requested') return null
+  const rounds = Array.isArray(review.rounds) ? review.rounds : []
+  const latest = rounds.at(-1) ?? null
+  if (!latest || latest.verdict !== 'fail') return null
+  if (!record?.id || review.executionId !== record.id || review.issueKey !== record.issueKey) return null
+  if (!nonEmpty(latest.candidateCommit) || latest.candidateCommit !== review.currentCandidate?.commit
+    || latest.round !== rounds.length || latest.round !== review.currentCandidate.round) return null
+  const fix = latest.fixRequest ?? null
+  const auto = latest.autoFix ?? null
+  if (!fix || !auto) return null
+  if (!nonEmpty(fix.deliveryId) || !nonEmpty(fix.sessionId) || !nonEmpty(auto.deliveryId)) return null
+  if (fix.deliveryId !== auto.deliveryId) return null
+  if (!ACCEPTED_RECEIPTS.has(fix.status) || !ACCEPTED_RECEIPTS.has(auto.receipt)) return null
+  if (!RECEIVED_AUTO_FIX_STATES.has(auto.status) || !nonEmpty(auto.receivedAt)) return null
+  if (!nonEmpty(auto.targetSessionId) || fix.sessionId !== auto.targetSessionId) return null
+  if (fix.sessionId !== currentSessionId) return null
+  if (roundSessionId !== currentSessionId) return null
+  if (!lastRound || !nonEmpty(lastRound.id) || lastRound.id !== fix.deliveryId) return null
+  if (!Number.isSafeInteger(auto.userSeq) || !Number.isSafeInteger(lastRound.userSeq) || auto.userSeq !== lastRound.userSeq) return null
+  if (!Number.isSafeInteger(lastRound.endSeq) || !Number.isSafeInteger(lastRound.userSeq) || lastRound.endSeq <= lastRound.userSeq) return null
+  return {
+    deliveryId: fix.deliveryId,
+    targetSessionId: fix.sessionId,
+    round: latest.round ?? null,
+    candidateCommit: latest.candidateCommit,
+    userSeq: auto.userSeq,
+    endSeq: lastRound.endSeq,
+    autoFixStatus: auto.status,
+  }
+}
+
 /**
  * Classify the latest settled round. Only 'omission' is eligible for the first
  * recall; every wait, receipt, progress, transfer, in-progress round and
@@ -153,7 +188,8 @@ export function classifyHandoffOmission({ record, intake = null, review = null, 
   const headRead = typeof evidence.headCommit === 'string' || evidence.headCommit === null
   const headCommit = nonEmpty(evidence.headCommit) ? evidence.headCommit : null
   const resumeHead = nonEmpty(record?.resume?.headCommit) ? record.resume.headCommit : null
-  const baselineHead = resumeHead ?? (nonEmpty(record?.baseCommit) ? record.baseCommit : null)
+  const reviewFixGap = provenReviewFixGap({ record, review, lastRound, currentSessionId, roundSessionId })
+  const baselineHead = reviewFixGap?.candidateCommit ?? resumeHead ?? (nonEmpty(record?.baseCommit) ? record.baseCommit : null)
   const baselineChecked = Number.isSafeInteger(record?.resume?.checkedCount) ? resumeHead !== null ? record.resume.checkedCount : Math.min(record.resume.checkedCount, checkedCount) : null
   const newChecks = baselineChecked !== null && checkedCount > baselineChecked
   const commitProgress = typeof evidence.commitProgress === 'string'
@@ -202,7 +238,7 @@ const finish = (category, state, action, reason, extra = {}) => ({
   if (roundSessionId !== null && roundSessionId !== currentSessionId) {
     return finish('transferred', 'transferred', 'skip', '最后一轮属于已转交的旧执行者 ' + roundSessionId + '；当前执行者为 ' + currentSessionId + '，不向旧执行者催办', { evidenceSummary: { ...evidenceSummary, previousSessionId: roundSessionId } })
   }
-  if (review && ACTIVE_REVIEW_STATES.has(review.status)) {
+  if (review && ACTIVE_REVIEW_STATES.has(review.status) && !reviewFixGap) {
     return finish('real-wait', 'review-active', 'skip', '独立审查/返修进行中，由审查流程负责，不催原执行者')
   }
 
@@ -263,6 +299,9 @@ const finish = (category, state, action, reason, extra = {}) => ({
     return finish('waiting-capacity', 'waiting-capacity', 'wait-for-seat', '任务需要实际工作但当前等待名额；需先重新排队，不直接催促')
   }
 
+  if (reviewFixGap) {
+    return finish('omission', 'omission', 'recall', '自动送修投递 ' + reviewFixGap.deliveryId + ' 已被当前执行者原生回执确认，但返修回合仅以 completed 结束且无新候选、验收进展、工具回执或真实等待；疑似遗漏交接，请当前有效执行者核实并继续或登记真实等待', { reviewFixGap, evidenceSummary: { ...evidenceSummary, reviewFixGap: { deliveryId: reviewFixGap.deliveryId, round: reviewFixGap.round, userSeq: reviewFixGap.userSeq, endSeq: reviewFixGap.endSeq, autoFixStatus: reviewFixGap.autoFixStatus } } })
+  }
   return finish('omission', 'omission', 'recall', '上一轮已以 completed 结束但未发现新提交/验收勾选、工具回执或真实等待登记，疑似遗漏交接；请当前有效执行者核实并继续或登记真实等待')
 }
 
@@ -304,7 +343,9 @@ export function buildHandoffRecallPrompt({ record, intake = null, classification
     ...(checked.length > 0 ? checked.map(text => '- [x] ' + text) : ['- （暂无已勾选验收）']),
     '剩余验收：',
     ...(remaining.length > 0 ? remaining.map(text => '- [ ] ' + text) : ['- （无剩余验收）']),
-    `上一轮回执：投递 ${classification.lastRoundId ?? '未知'}（结束于 seq ${marker?.roundKey?.split?.(':').at?.(-1) ?? '未知'}）已以 completed 结束，但未发现新提交或验收勾选，也未登记真实等待或交接。`,
+    classification.reviewFixGap
+      ? `上一轮回执：自动送修投递 ${classification.reviewFixGap.deliveryId} 已被原生回执确认（用户事件 seq ${classification.reviewFixGap.userSeq}，结束事件 seq ${classification.reviewFixGap.endSeq}），返修回合以 completed 结束，但未发现新提交或验收勾选，也未登记真实等待或交接。`
+      : `上一轮回执：投递 ${classification.lastRoundId ?? '未知'}（结束于 seq ${marker?.roundKey?.split?.(':').at?.(-1) ?? '未知'}）已以 completed 结束，但未发现新提交或验收勾选，也未登记真实等待或交接。`,
     '请核实现场后自行选择并立即行动：',
     '1. 若任务尚未完成且没有真实等待：直接继续实际工作并补交结果（真实提交或经核实的成果）。',
     '2. 若确在等待外部结果、前置产物或用户答复：登记真实等待（调用 hive_register_wait({ condition: "具体等待条件" }) 或现有登记入口），写明在等什么；已有工具回执或已有真实等待登记的不必重复登记。',

@@ -368,12 +368,17 @@ export function createCapacityService(ctx, deps, config = {}) {
     if (followup) evidence.followup = followup
     const record = trackDependencyWait(executionRecord, effectiveIntake, { readOnly: readOnly === true })
     const base = planResume({ record, intake: effectiveIntake, evidence })
-    if (base.action === 'resume') return base
-    if (base.state !== 'no-evidence') return base
+    const review = reviewOfIssue(intakeRecord.repoKey, intakeRecord.number)
+    // While an independent review or a requested fix owns the issue, the generic
+    // resume lane never wakes the executor on its own: only the supervised
+    // handoff recall (durable request marker + fresh verification below) can.
+    const reviewActive = review !== null && (review.status === 'in-review' || review.status === 'fix-requested')
+    if (base.action === 'resume' && !reviewActive) return base
+    if (base.action !== 'resume' && base.state !== 'no-evidence') return base
     // A handoff-omission recall is only dispatched when the supervision loop has
     // already recorded a durable request marker for this exact fingerprint. The
     // screener alone never invents a new recall (keeps supervision-off behavior).
-    const recall = planHandoffRecall({ record, intake: effectiveIntake, review: reviewOfIssue(intakeRecord.repoKey, intakeRecord.number), evidence })
+    const recall = planHandoffRecall({ record, intake: effectiveIntake, review, evidence })
     if (recall.action === 'resume') return recall
     return { ...recall, action: 'skip' }
   }
@@ -639,7 +644,8 @@ export function createCapacityService(ctx, deps, config = {}) {
       const resumeIntake = withOwningPlan(currentIntake, intakeStore)
       const baseDecision = planResume({ record, intake: resumeIntake, evidence })
       if (recall) {
-        if (baseDecision.action === 'resume') {
+        const recallDecision = planHandoffRecall({ record, intake: resumeIntake, review: reviewOfIssue(intake.repoKey, intake.number), evidence })
+        if (baseDecision.action === 'resume' && !recallDecision.reviewFixGap) {
           resolveRecallMarker(record.id, 'progress-detected')
           throw skipResume('progress-detected', '复核发现新的可信进展，改由常规续做队列处理')
         }
@@ -648,7 +654,6 @@ export function createCapacityService(ctx, deps, config = {}) {
           throw skipResume(baseDecision.state, baseDecision.reason)
         }
         const marker = record.handoffRecall ?? null
-        const recallDecision = planHandoffRecall({ record, intake: resumeIntake, review: reviewOfIssue(intake.repoKey, intake.number), evidence })
         if (recallDecision.action !== 'resume') {
           if (marker && ['requested', 'delivered'].includes(marker.status) && shouldResolveRecallState(recallDecision.state)) {
             resolveRecallMarker(record.id, recallDecision.state)
@@ -659,6 +664,10 @@ export function createCapacityService(ctx, deps, config = {}) {
         deliveryId = decision.deliveryId
         instruction = decision.instruction
       } else {
+        const freshReview = reviewOfIssue(intake.repoKey, intake.number)
+        if (freshReview && (freshReview.status === 'in-review' || freshReview.status === 'fix-requested')) {
+          throw skipResume('review-active', '独立审查/返修进行中，仅经监督找回标记放行，常规续做不唤醒原执行者')
+        }
         decision = baseDecision
         if (decision.action !== 'resume') throw skipResume(decision.state, decision.reason)
         deliveryId = decision.deliveryId

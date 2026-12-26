@@ -11,6 +11,7 @@ import { openReviewStore, REVIEW_AXES, MAX_REVIEW_ROUNDS } from '../../plugin/ds
 import { startIndependentReview, submitReviewRound, requestExecutorFix, resubmitForReview, readReviewTestRuns } from '../../plugin/dsh-ghost-hive/lib/review.js'
 import { createReviewAutoFix } from '../../plugin/dsh-ghost-hive/lib/review/auto-fix.js'
 import { createCapacityService } from '../../plugin/dsh-ghost-hive/lib/capacity-service.js'
+import { planHandoffRecall } from '../../plugin/dsh-ghost-hive/lib/supervision/handoff.js'
 
 const execFileAsync = promisify(execFile)
 const BRANCH = 'issue/135-auto-fix'
@@ -446,6 +447,14 @@ test('capacity service registers an unknown review-fix session for native settle
   assert.equal(reconciled.autoFix.startedAt, '2026-12-25T10:20:03.000Z')
   assert.equal(reconciled.execution.deliveries.length, 1)
   assert.equal(scene.sessionController.prompts.length, 1, 'reconciliation never resends the prompt')
+  const recall = planHandoffRecall({
+    record: reconciled.execution, intake: scene.intake, review: scene.record(reviewId),
+    evidence: { events: scene.sessionController.eventsOf('session-executor'), eventsReadable: true,
+      body: '## 验收标准\n- [ ] 补充失败路径测试', headCommit: await git(scene.worktree, ['rev-parse', 'HEAD']) },
+  })
+  assert.equal(recall.action, 'request-requeue', recall.reason)
+  assert.equal(recall.reviewFixGap.deliveryId, deliveryId)
+  assert.equal(scene.sessionController.prompts.length, 1)
 })
 
 test('capacity service start drains a queued review fix before new-issue backfill can claim the free seat', async (t) => {
