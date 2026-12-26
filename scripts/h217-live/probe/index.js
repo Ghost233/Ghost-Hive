@@ -2,6 +2,13 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { readSessionEvents } from '../../../plugin/dsh-ghost-hive/lib/execution.js'
+import { nativeWorkQueue } from '../../../plugin/dsh-ghost-hive/lib/reuse/executor-reuse.js'
+
+export function queueCounts({ queue, pendingInput }) {
+  const workCount = Array.isArray(queue) ? nativeWorkQueue(queue).length : null
+  const contextCount = workCount === null ? null : queue.length - workCount
+  return { contextCount, workCount, pendingCount: Array.isArray(pendingInput) ? pendingInput.length : null }
+}
 
 export const name = 'live217'
 export const inject = ['hiveRemote', 'workspaceRegistry', 'sessionController', 'sessions', 'permissionPresets', 'tools']
@@ -81,9 +88,9 @@ export function apply(ctx) {
       for (const { sessionId } of rows) {
         const batch = await readSessionEvents(ctl, sessionId, signal())
         events.push(...batch.map(event => ({ ...event, sessionId })))
-        const { running } = await ctl.state({ sessionId }, signal())
+        const state = await ctl.state({ sessionId }, signal())
         const calls = batch.filter(e => e.type === 'tool/call').map(e => e.data.name).slice(-8)
-        summary.push({ sessionId, running, last: batch.at(-1)?.type, seq: batch.at(-1)?.seq, calls })
+        summary.push({ sessionId, running: state.running, ...queueCounts(state), last: batch.at(-1)?.type, seq: batch.at(-1)?.seq, calls })
       }
       fs.writeFileSync(m.nativeEventsPath + '.tmp', events.map(event => JSON.stringify(event)).join('\n') + '\n')
       fs.renameSync(m.nativeEventsPath + '.tmp', m.nativeEventsPath)

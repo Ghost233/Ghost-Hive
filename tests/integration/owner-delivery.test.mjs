@@ -444,7 +444,10 @@ test('验收5: 主管不发言/非空闲时约束——主管忙或待输入拒�
   await expectCode(() => scene.callOrganize({ main }, OWNER_ALPHA), 'MANAGER_NOT_IDLE')
   scene.sceneState.managerState = { running: false, queue: [{ requestId: 'q1' }] }
   await expectCode(() => scene.callOrganize({ main }, OWNER_ALPHA), 'MANAGER_NOT_IDLE')
-  scene.sceneState.managerState = { running: false }
+  const notice = { id: 'joint-ready', placement: 'context', content: [{ type: 'text', text: '[HIVE-KEY-REPORT]' }] }
+  scene.sceneState.managerState = { running: false, queue: [notice, { placement: 'steering' }] }
+  await expectCode(() => scene.callOrganize({ main }, OWNER_ALPHA), 'MANAGER_NOT_IDLE')
+  scene.sceneState.managerState = { running: false, queue: [notice], pendingInput: [] }
 
   await expectCode(() => scene.tool('hive_organize_repo_delivery').execute({ main }, { agent: { id: OWNER_ALPHA, session: { header: { origin: 'subagent' } } }, signal: new AbortController().signal }), 'MAIN_SESSION_REQUIRED')
   await expectCode(() => scene.callOrganize({ main }, 'session-not-current-owner'), 'CALLER_NOT_AUTHORIZED')

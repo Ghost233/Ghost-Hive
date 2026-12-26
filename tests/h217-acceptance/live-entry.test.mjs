@@ -14,6 +14,15 @@ test('live fixture requires an explicit mode before creating a profile or starti
   }
 })
 
+test('passive observation distinguishes context from queued work without retaining message bodies', async () => {
+  const { queueCounts } = await import('../../scripts/h217-live/probe/index.js')
+  const notice = { placement: 'context', content: [{ type: 'text', text: 'private message' }] }
+  assert.deepEqual(queueCounts({ queue: [notice, { placement: 'queued' }, { placement: 'steering' }, {}], pendingInput: ['question'] }),
+    { contextCount: 1, workCount: 3, pendingCount: 1 })
+  assert.deepEqual(queueCounts({ queue: [notice], pendingInput: [] }), { contextCount: 1, workCount: 0, pendingCount: 0 })
+  assert.deepEqual(queueCounts({ queue: null }), { contextCount: null, workCount: null, pendingCount: null })
+})
+
 test('probe only initiates the original handoff and never fills or retries the queue', () => {
   const source = fs.readFileSync(new URL('../../scripts/h217-live/probe/index.js', import.meta.url), 'utf8')
   assert.equal(source.match(/ctl\.prompt\(/g)?.length, 1)

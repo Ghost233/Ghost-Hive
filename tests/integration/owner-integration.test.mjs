@@ -132,6 +132,24 @@ test('manager with pending input or a non-empty queue is not idle and never dele
   assert.equal(authority.managerState, 'idle')
 })
 
+test('only passive host context leaves the manager idle and never consumes the notices', async () => {
+  const notices = Array.from({ length: 5 }, (_, index) => ({ id: 'notice-' + index, placement: 'context' }))
+  const state = { running: false, queue: structuredClone(notices), pendingInput: [] }
+  const f = authorityFixture({ managerState: state })
+  const authorize = () => authorizeOwnerRepoAction({ space: f.space, agent: { id: 'owner-session-1' }, workspaceRegistry: f.workspaceRegistry, sessionController: f.sessionController, intakeStore: f.intakeStore })
+  assert.equal((await authorize()).managerState, 'idle')
+  assert.deepEqual(state.queue, notices)
+  for (const placement of ['queued', 'steering', 'unknown', undefined]) {
+    state.queue = [...notices, { placement, content: [{ type: 'text', text: '[HIVE-KEY-REPORT]' }] }]
+    await assert.rejects(authorize(), { code: 'MANAGER_NOT_IDLE' })
+  }
+  state.queue = notices
+  for (const kind of ['approval', 'question', 'other']) {
+    state.pendingInput = [kind]
+    await assert.rejects(authorize(), { code: 'MANAGER_NOT_IDLE' })
+  }
+})
+
 test('conflicting intake manager claims are refused for owner and manager paths when no authoritative manager is registered', async () => {
   const claims = [
     { spaceId: 'space-1', mainSessionId: 'manager-session-1' },
