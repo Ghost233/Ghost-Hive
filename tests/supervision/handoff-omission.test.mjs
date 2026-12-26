@@ -45,12 +45,31 @@ function makeRecord(overrides = {}) {
 
 const QUIET = { headCommit: BASE, commitProgress: 'same', events: [], eventsReadable: true, pendingInput: [], nativeRunning: false, queueLength: 0, issueState: 'OPEN', body: BODY }
 
+function toolPair(seq, name) {
+  const callId = `call-${seq}`
+  return [
+    { seq, type: 'tool/call', data: { callId, name, turn: 1 } },
+    { seq: seq + 1, type: 'tool/result', data: { turn: 1, message: { toolCallId: callId, isError: false } } },
+  ]
+}
+
+test('unpaired, failed, mismatched and stale results cannot suppress recall', () => {
+  const [call, result] = toolPair(6, 'hive_exchange')
+  for (const events of [
+    [result], [result, call], [{ ...call, seq: 4 }, result],
+    [call, { ...result, data: { ...result.data, error: 'rejected' } }],
+    [call, { ...result, data: { ...result.data, callId: 'other' } }],
+    [call, { ...result, data: { ...result.data, turn: 2 } }],
+    [{ ...result, data: { message: { name: 'hive_exchange', isError: false } } }],
+  ]) assert.equal(toolReceiptsInRound(events, makeRecord().deliveries[0]).count, 0)
+  assert.equal(toolReceiptsInRound([call, result, result], makeRecord().deliveries[0]).count, 1)
+})
+
 test('toolReceiptsInRound counts only successful tool results inside the delivered round', () => {
   const events = [
     { seq: 4, type: 'tool/result', data: { message: { isError: false } } },
     { seq: 6, type: 'tool/result', data: { message: { isError: true } } },
-    { seq: 7, type: 'tool/call', data: { name: 'read' } },
-    { seq: 8, type: 'tool/result', data: { message: { isError: false, name: 'hive_exchange' } } },
+    ...toolPair(7, 'hive_exchange'),
     { seq: 10, type: 'tool/result', data: { message: { isError: false } } },
   ]
   const receipts = toolReceiptsInRound(events, { userSeq: 5, endSeq: 9 })
@@ -70,13 +89,11 @@ test('ordinary read/search/shell/write tool results are not explicit node receip
   assert.equal(omitted.category, 'omission')
   assert.equal(omitted.action, 'recall')
   const explicit = toolReceiptsInRound([
-    { seq: 30, type: 'tool/result', data: { message: { isError: false, name: 'hive_exchange' } } },
-    { seq: 31, type: 'tool/result', data: { message: { isError: false, name: 'hive_register_wait' } } },
-    { seq: 32, type: 'tool/result', data: { message: { isError: false, name: 'ask_user_question' } } },
+    ...toolPair(30, 'hive_exchange'), ...toolPair(32, 'hive_register_wait'), ...toolPair(34, 'ask_user_question'),
   ], { userSeq: 1, endSeq: 99 })
   assert.equal(explicit.count, 3)
   assert.deepEqual(explicit.names, ['hive_exchange', 'hive_register_wait', 'ask_user_question'])
-  const recorded = classifyHandoffOmission({ record: makeRecord(), intake: makeIntake(), evidence: { ...QUIET, events: [{ seq: 8, type: 'tool/result', data: { message: { isError: false, name: 'hive_exchange' } } }] } })
+  const recorded = classifyHandoffOmission({ record: makeRecord(), intake: makeIntake(), evidence: { ...QUIET, events: toolPair(7, 'hive_exchange') } })
   assert.equal(recorded.category, 'receipt')
   assert.equal(recorded.action, 'skip')
 })
@@ -106,7 +123,7 @@ test('ordinary read/query/edit/command tool results are not receipt evidence and
 
 test('only explicit Hive workflow receipts and pending-question receipts count as node receipts', () => {
   const names = ['read', 'hive_exchange', 'hive_register_wait', 'hive_deliver_main_delivery', 'hive_submit_review_round', 'ask_user_question']
-  const events = names.map((name, index) => ({ seq: 6 + index, type: 'tool/result', data: { message: { isError: false, name } } }))
+  const events = names.flatMap((name, index) => toolPair(6 + index * 2, name))
   const receipts = toolReceiptsInRound(events, { userSeq: 5, endSeq: 20 })
   assert.equal(receipts.count, 5)
   assert.deepEqual(receipts.names, ['hive_exchange', 'hive_register_wait', 'hive_deliver_main_delivery', 'hive_submit_review_round', 'ask_user_question'])
@@ -151,7 +168,7 @@ test('classifyHandoffOmission: user pause, pending answer, dependency, external 
 })
 
 test('classifyHandoffOmission: existing successful tool receipts do not require another registration', () => {
-  const events = [{ seq: 7, type: 'tool/result', data: { message: { isError: false, name: 'hive_exchange' } } }]
+  const events = toolPair(6, 'hive_exchange')
   const result = classifyHandoffOmission({ record: makeRecord(), intake: makeIntake(), evidence: { ...QUIET, events } })
   assert.equal(result.category, 'receipt')
   assert.equal(result.state, 'receipt-recorded')

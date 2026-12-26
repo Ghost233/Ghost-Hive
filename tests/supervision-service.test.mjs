@@ -366,7 +366,10 @@ test('a completed round with an existing successful tool receipt requires no wai
   const h = makeHarness(t)
   await h.capacityService.tick()
   const session = h.recordOf(7).sessionId
-  h.settleLatest(7, 'completed', [{ type: 'tool/result', data: { message: { isError: false, name: 'hive_exchange' } } }])
+  h.settleLatest(7, 'completed', [
+    { type: 'tool/call', data: { callId: 'c1', name: 'hive_exchange' } },
+    { type: 'tool/result', data: { message: { toolCallId: 'c1', isError: false } } },
+  ])
   const scan = await h.supervision.scan('manual')
   assert.ok(scan.recalls.some(item => item.state === 'receipt-recorded' && item.action === 'skip'), JSON.stringify(scan.recalls))
   assert.equal(h.recordOf(7).handoffRecall, undefined)

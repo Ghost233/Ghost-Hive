@@ -83,14 +83,29 @@ export function toolReceiptsInRound(events = [], delivery = null) {
   const toSeq = Number.isSafeInteger(delivery?.endSeq) ? delivery.endSeq : null
   const seqs = []
   const names = []
+  const calls = new Map()
   for (const event of list) {
-    if (!event || event.type !== 'tool/result' || !Number.isSafeInteger(event.seq)) continue
+    if (!Number.isSafeInteger(event?.seq)) continue
     if (fromSeq !== null && event.seq <= fromSeq) continue
     if (toSeq !== null && event.seq > toSeq) continue
     const data = event.data ?? {}
-    const message = data.message ?? {}
-    if (data.isError === true || message.isError === true) continue
-    const name = typeof message.name === 'string' ? message.name : (typeof data.name === 'string' ? data.name : null)
+    if (data.turn != null && delivery?.turn != null && data.turn !== delivery.turn) continue
+    if (event.sessionId && delivery?.sessionId && event.sessionId !== delivery.sessionId) continue
+    if (event.type === 'tool/call') {
+      const id = data.callId ?? data.toolCallId
+      if (nonEmpty(id)) calls.set(id, event)
+      continue
+    }
+    if (event.type !== 'tool/result') continue
+    const message = data.message
+    const id = message?.toolCallId ?? data.callId ?? data.toolCallId
+    const call = calls.get(id)
+    if (!call || call.seq >= event.seq) continue
+    calls.delete(id)
+    if ([data.callId, data.toolCallId].some(value => value != null && value !== id)) continue
+    if (data.turn != null && call.data.turn != null && data.turn !== call.data.turn) continue
+    if (!message || data.error || data.isError === true || message.isError === true) continue
+    const name = call.data.name
     if (!isHandoffReceiptTool(name)) continue
     seqs.push(event.seq)
     names.push(name)
