@@ -158,19 +158,19 @@ export async function buildObservedEvidence({ persisted, nativeEvents, spaceId, 
     const recall = observedHandoffRecall(events, a)
     if (recall) scenarios.handoffOmission = recall
     const review = latestExecutionReview(persisted.reviews?.reviews, a)
-    const failed = review?.rounds?.find(round => round.verdict === 'fail' && round.autoFix?.deliveryId)
-    if (!valid || !failed || !review.rounds.some(round => round.round > failed.round && round.verdict === 'pass' && round.candidateCommit !== failed.candidateCommit)) continue
+    if (!valid || !review) continue
     const first = a.seats[0]
-    const repair = a.seats.find(seat => seat.deliveryId === failed.autoFix.deliveryId)
-    if (!repair || Date.parse(failed.reviewedAt) > Date.parse(repair.acquiredAt)) continue
-    for (const b of executions) {
-      const sid = observedRepairSession(observedDelivery, a, b, repair.deliveryId)
-      if (!sid) continue
-      const middle = b.seats[0]
-      if (!(Date.parse(first.releasedAt) <= Date.parse(middle.acquiredAt) && Date.parse(middle.releasedAt) <= Date.parse(repair.acquiredAt))) continue
-      sessionReuse = { taskAIssueKey: a.issueKey, taskBIssueKey: b.issueKey, taskAInitialSessionId: sid,
-        taskBSessionId: sid, taskARepairSessionId: sid, taskAHandedOverAt: first.releasedAt,
-        taskBStartedAt: middle.acquiredAt, taskARepairStartedAt: repair.acquiredAt, repairDeliveryId: repair.deliveryId }
+    for (const repair of a.seats) {
+      if (typeof repair.deliveryId !== 'string' || !repair.deliveryId.startsWith('hive-review-fix-')) continue
+      for (const b of executions) {
+        const sid = observedRepairSession(observedDelivery, a, b, repair, review)
+        if (!sid) continue
+        const middle = b.seats[0]
+        if (!(Date.parse(first.releasedAt) <= Date.parse(middle.acquiredAt) && Date.parse(middle.releasedAt) <= Date.parse(repair.acquiredAt))) continue
+        sessionReuse = { taskAIssueKey: a.issueKey, taskBIssueKey: b.issueKey, taskAInitialSessionId: sid,
+          taskBSessionId: sid, taskARepairSessionId: sid, taskAHandedOverAt: first.releasedAt,
+          taskBStartedAt: middle.acquiredAt, taskARepairStartedAt: repair.acquiredAt, repairDeliveryId: repair.deliveryId }
+      }
     }
   }
   const configuredDevSlots = persisted.capacity?.defaultCapacity

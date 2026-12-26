@@ -527,13 +527,26 @@ export function executionDeliveryLookup(events, persisted, spaceId) {
   }
 }
 
-export function observedRepairSession(lookup, a, b, repairId) {
+export function observedRepairSession(lookup, a, b, repair, review) {
+  const repairId = repair?.deliveryId
   if (a === b || a.repoKey !== b.repoKey || a.spaceId !== b.spaceId || typeof repairId !== 'string' || !repairId.startsWith('hive-review-fix-')) return
   const start = lookup(a, a.seats[0]?.deliveryId, true)
   const next = lookup(b, b.seats[0]?.deliveryId, true)
   const fix = lookup(a, repairId, true)
-  if (start && next && fix && start.sessionId === next.sessionId && next.sessionId === fix.sessionId
-    && start.endSeq < next.userSeq && next.endSeq < fix.userSeq) return start.sessionId
+  const sid = start?.sessionId
+  if (!isNonEmptyString(sid) || next?.sessionId !== sid || fix?.sessionId !== sid
+    || !(start.endSeq < next.userSeq && next.endSeq < fix.userSeq)) return
+  // A delivered fix prompt alone does not prove who supplied the passing candidate.
+  if (!review || review.worktreePath !== a.worktreePath || review.branch !== a.branch) return
+  const failed = review.rounds?.find(round => round.verdict === 'fail' && round.autoFix?.deliveryId === repairId)
+  const passed = review.rounds?.at(-1)
+  const candidate = review.currentCandidate
+  if (!failed || failed.executorSessionId !== sid || failed.fixRequest?.sessionId !== sid
+    || !candidate || (candidate.ownerSessionId ?? review.executorSessionId) !== sid
+    || passed?.verdict !== 'pass' || passed.executorSessionId !== sid || passed.round !== candidate.round
+    || passed.round <= failed.round || passed.candidateCommit !== candidate.commit || candidate.commit === failed.candidateCommit) return
+  const failedAt = parseIsoMs(failed.reviewedAt), acquiredAt = parseIsoMs(repair.acquiredAt), passedAt = parseIsoMs(passed.reviewedAt)
+  if (failedAt !== null && acquiredAt !== null && passedAt !== null && failedAt <= acquiredAt && acquiredAt <= passedAt) return sid
 }
 
 export function observedHandoffRecall(events, row) {
@@ -1090,13 +1103,8 @@ export function verifyH217Evidence(bundle = {}) {
         } else {
           const revA = latestExecutionReview(persistedReviews, taskA)
           const lookup = executionDeliveryLookup(nativeEvents ?? [], persisted, bundle.spaceId)
-          const observed = observedRepairSession(lookup, taskA, taskB, a1.deliveryId)
-          const failedRound = revA?.rounds.find(rnd => rnd.verdict === 'fail'
-            && rnd.autoFix?.deliveryId === a1.deliveryId && rnd.fixRequest?.sessionId === sid)
-          const failMs = parseIsoMs(failedRound?.reviewedAt)
-          if (observed !== sid || a0Rel !== handMs || b0Acq !== bStartMs || a1Acq !== aRepMs || !failedRound || failMs === null || failMs > a1Acq
-            || revA.currentCandidate.commit === failedRound.candidateCommit || !revA.rounds.some(round => round.round > failedRound.round
-              && round.verdict === 'pass' && round.candidateCommit === revA.currentCandidate.commit && parseIsoMs(round.reviewedAt) >= a1Acq)) {
+          const observed = observedRepairSession(lookup, taskA, taskB, a1, revA)
+          if (observed !== sid || a0Rel !== handMs || b0Acq !== bStartMs || a1Acq !== aRepMs) {
             reuseOk = false
             addFailure(failures, 'SESSION_REUSE_UNBACKED', 'Seat times, native handoff turns, failed review, repair or new passing candidate do not match the evidence.')
           }

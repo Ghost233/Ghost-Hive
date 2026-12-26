@@ -642,6 +642,42 @@ test('observed repair requires the failed round, exact native fix prompt and non
     a.seats.splice(1, 0, extra)
     const checked = () => verifyH217Evidence({ ...bundle, sessionReuse: observed.sessionReuse }).checks.sameSessionReuse
     assert.equal(checked(), true, 'the actual fix is identified by its delivery, not by array position')
+    // A first repair before B cannot stand in for the second repair after B.
+    const multi = { ...bundle, nativeEvents: [], persisted: structuredClone(bundle.persisted) }
+    const [taskA, taskB] = [a, b].map(task => multi.persisted.executions.executions.find(row => row.id === task.id))
+    const latest = multi.persisted.reviews.reviews.find(row => row.id === review.id)
+    const [firstFail, finalPass] = latest.rounds
+    const secondFail = structuredClone(firstFail)
+    firstFail.reviewedAt = '2026-12-26T06:02:00.500Z'
+    const secondId = `hive-review-fix-${latest.id}-2`
+    secondFail.round = 2
+    secondFail.candidateCommit = '9'.repeat(40)
+    secondFail.autoFix.deliveryId = secondFail.fixRequest.deliveryId = secondId
+    finalPass.round = latest.currentCandidate.round = 3
+    latest.rounds.splice(1, 0, secondFail)
+    taskA.deliveries = []
+    taskB.deliveries = []
+    recordDelivery(multi.nativeEvents, taskA, taskA.seats[0], taskA.dispatchId, 10)
+    recordDelivery(multi.nativeEvents, taskA, taskA.seats[1], fixId, 15, buildFixInstruction(latest, firstFail, { execution: taskA }))
+    recordDelivery(multi.nativeEvents, taskB, taskB.seats[0], taskB.dispatchId, 20)
+    assert.equal((await buildObservedEvidence(multi)).sessionReuse, undefined)
+    recordDelivery(multi.nativeEvents, taskA, taskA.seats[2], secondId, 30, buildFixInstruction(latest, secondFail, { execution: taskA }))
+    const evidence = await buildObservedEvidence(multi)
+    assert.equal(evidence.sessionReuse?.repairDeliveryId, secondId)
+    assert.equal(verifyH217Evidence({ ...multi, sessionReuse: evidence.sessionReuse }).checks.sameSessionReuse, true)
+    const passed = review.rounds.at(-1)
+    for (const [target, key, wrong] of [
+      [passed, 'executorSessionId', 'replacement'], [review.currentCandidate, 'ownerSessionId', 'replacement'],
+      [failed, 'executorSessionId', 'replacement'], [review, 'worktreePath', b.worktreePath],
+      [review, 'branch', b.branch], [review.currentCandidate, 'round', 3],
+    ]) {
+      const saved = target[key]
+      target[key] = wrong
+      assert.equal(checked(), false, `wrong ${key} cannot prove the original executor repaired A`)
+      assert.equal((await buildObservedEvidence(bundle)).sessionReuse, undefined, `do not project mismatched ${key}`)
+      target[key] = saved
+    }
+    assert.equal(checked(), true)
     observed.sessionReuse.taskARepairStartedAt = '2026-12-26T06:05:06.000Z'
     assert.equal(checked(), false, 'claimed repair time must match the exact seat')
     observed.sessionReuse.taskARepairStartedAt = a.seats[2].acquiredAt
