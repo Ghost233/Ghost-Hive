@@ -5,6 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { createDiagnosisService, openDiagnosisStore } from '../plugin/dsh-ghost-hive/lib/diagnosis.js'
 import { buildManagedSupervisionTarget } from '../plugin/dsh-ghost-hive/lib/supervision-session.js'
+import { explicitSupervisionAnomalies } from '../plugin/dsh-ghost-hive/lib/supervisor.js'
 
 const REPO = 'github.com/acme-org/service'
 const SOL = { provider: 'sol-local', model: 'sol-diagnosis' }
@@ -152,6 +153,38 @@ function release(h, number, overrides = {}) {
   Object.assign(record, overrides)
   return record
 }
+
+test('a direct contradiction retains bounded, redacted evidence across Sol outage recovery', async t => {
+  const h = makeHost(t, { issues: [61] })
+  const task = h.taskOf(61)
+  task.record.status = 'active'
+  Object.assign(task.record.deliveries[0], { status: 'observed', endKind: 'completed', endSeq: 12 })
+  const targetInput = h.targetOf(61)
+  const findings = explicitSupervisionAnomalies(task)
+  assert.equal(findings[0].kind, 'fake-completion')
+  const { summary } = findings[0]
+  findings[0].evidence.push('token=never-expose-me', { raw: 'private' }, 'x'.repeat(5000))
+  const input = { task, targetInput, findings, source: 'supervision-offline' }
+  const first = await h.service().observeAnomaly(input)
+  assert.equal(first.status, 'diagnosis-pending')
+  const prompt = () => h.calls.prompt.at(-1).content[0].text
+  assert.match(prompt(), /最后席位仍为 held：held/)
+  assert.match(prompt(), /执行登记状态仍为 active/)
+  assert.doesNotMatch(prompt(), /never-expose-me|x{1000}/)
+  const saved = openDiagnosisStore(path.join(h.stateDir, 'diagnoses.json')).load().requests[first.requestId]
+  assert.equal(saved.signature, summary)
+  assert.deepEqual(saved.findings, [summary])
+  assert.doesNotMatch(JSON.stringify(saved), /never-expose-me|x{1000}|"raw":"private"/)
+  release(h, 61)
+  h.setSolDown(false)
+  const count = h.outagePrompts()
+  await h.reopen().recoverPending()
+  assert.equal(h.outagePrompts(), count + 1)
+  assert.match(prompt(), /最后席位仍为 held：held/)
+  assert.match(prompt(), /执行登记状态仍为 active/)
+  await h.service().recoverPending()
+  assert.equal(h.outagePrompts(), count + 1)
+})
 
 test('capacity receipts require the exact recovered request and cannot replace the original delivery', async t => {
   const h = makeHost(t, { issues: [61, 62] })
