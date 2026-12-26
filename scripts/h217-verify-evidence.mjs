@@ -609,7 +609,7 @@ export function verifyH217Evidence(bundle = {}) {
       addFailure(failures, 'PR_CANDIDATE_MISMATCH', `Ticket ${ticket.issueKey} PR headSha does not match final candidate.`)
     }
     if (ticket.pr && isPlainObject(ghStore?.prs)) {
-      const storedPr = ghStore.prs[shortKey] ?? Object.values(ghStore.prs).find(p => p?.number === ticket.pr.number && shortKey.startsWith((p?.repo ?? '').toLowerCase()))
+      const storedPr = ghStore.prs[`${shortKey.split('#')[0]}#${ticket.pr.number}`]
       if (storedPr?.head?.sha && storedPr.head.sha !== candidate) {
         traceabilityOk = false
         addFailure(failures, 'PERSISTED_TRACE_MISMATCH', `Ticket ${ticket.issueKey} PR head SHA in gh-store.json does not match final candidate.`)
@@ -688,19 +688,21 @@ export function verifyH217Evidence(bundle = {}) {
       checks.ciFailureAndRecovery = false
       addFailure(failures, 'CI_FAILURE_UNRESOLVED', `${unresolved.length} CI failure(s) were never recovered by a subsequent successful check.`)
     } else {
-      const auditHasBlock = Boolean(ghLog?.some(e => e?.decision === 'blocked-ci-failure'))
-      const storeHasFailAndPass = Boolean(isPlainObject(ghStore?.checkRuns) && failedChecks.every(fail => {
-        const repoPart = shortIssueKey(fail.issueKey).split('#')[0]
-        const runs = Object.entries(ghStore.checkRuns)
-          .filter(([k]) => k.toLowerCase().startsWith(`${repoPart}@`) || k.toLowerCase() === shortIssueKey(fail.issueKey))
-          .flatMap(([, list]) => (Array.isArray(list) ? list : []))
-          .filter(r => r?.name === fail.name)
-        return runs.some(r => r.conclusion === 'failure' || r.conclusion === 'timed_out')
-          && runs.some(r => r.status === 'completed' && r.conclusion === 'success')
-      }))
-      if (!auditHasBlock && !storeHasFailAndPass) {
+      const storeHasFailAndPass = failedChecks.every(fail => {
+        const ticket = tickets.find(row => normalizeIssueKey(row?.issueKey) === normalizeIssueKey(fail.issueKey))
+        if (!ticket || !isCommit(ticket.candidateCommit) || (fail.sha && fail.sha !== ticket.candidateCommit)) return false
+        const key = `${shortIssueKey(fail.issueKey).split('#')[0]}@${ticket.candidateCommit}`
+        const runs = ghStore?.checkHistory?.[key] ?? ghStore?.checkRuns?.[key]
+        if (!Array.isArray(runs)) return false
+        const sameCheck = runs.filter(run => run?.name === fail.name && (!run.head_sha || run.head_sha === ticket.candidateCommit)
+          && (!run.prNumber || run.prNumber === ticket.pr?.number))
+        const failed = sameCheck.findIndex(run => run.conclusion === fail.conclusion && (!run.completed_at || run.completed_at === fail.at))
+        return failed >= 0 && sameCheck.slice(failed + 1).some(run => run.status === 'completed' && run.conclusion === 'success'
+          && (!run.completed_at || parseIsoMs(run.completed_at) > parseIsoMs(fail.at)))
+      })
+      if (!storeHasFailAndPass) {
         checks.ciFailureAndRecovery = false
-        addFailure(failures, 'CI_EVIDENCE_UNBACKED', 'CI failure/recovery claim lacks backing gh-audit.jsonl blocked-ci-failure or gh-store.json checkRuns evidence.')
+        addFailure(failures, 'CI_EVIDENCE_UNBACKED', 'Missing ordered failure and recovery for the same ticket candidate and check.')
       } else {
         checks.ciFailureAndRecovery = true
       }

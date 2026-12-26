@@ -542,6 +542,14 @@ test('counterexample 4: unbacked or missing handoff omission recall fails AC2', 
   })
 })
 
+test('an unrelated blocked merge or another SHA cannot back a CI recovery claim', () => {
+  withRealBundle(bundle => {
+    const key = 'fixture-org/repo-b@' + shaC
+    bundle.ghStore.checkRuns['fixture-org/repo-b@' + shaB] = [bundle.ghStore.checkRuns[key].pop()]
+    assert.equal(verifyH217Evidence(bundle).checks.ciFailureAndRecovery, false)
+  })
+})
+
 test('counterexample 5: unresolved CI failure or missing audit/store backing fails AC2', () => {
   withRealBundle(bundle => {
     bundle.scenarios.ciChecks = [bundle.scenarios.ciChecks[0]]

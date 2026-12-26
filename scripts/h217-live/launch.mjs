@@ -26,7 +26,7 @@ const profile = 'h217'
 const pd = path.join(m.dshHome, 'profiles', profile)
 for (const name of ['user', 'documents', 'tmp']) fs.mkdirSync(path.join(dir, name))
 const state = JSON.parse(fs.readFileSync(m.ghStorePath))
-state.issues['fixture-org/coord#100'].body += '\n两个业务仓独立实现纯函数，分别以本仓 dev 为交付目标。A、B 同仓文件互不重叠，C 独立。联合验证 A 的 normalize 与 C 的 label 组合。按空间预设授权由负责人在主管空闲时逐仓交付。交付范围止于临时裸仓 dev 合入及本地存档，严禁其他操作。只在验收与归档齐备后由主管最终核实汇报。仅在本次隔离的 fixture-org 三仓运行。使用 Hive 注册工具，Git 和 gh 已映射到临时裸仓与模拟服务，不允许提权、外部真实操作、读取凭据、脚本代判或人工催办。'
+state.issues['fixture-org/coord#100'].body += '\n两个业务仓独立实现纯函数，分别以本仓 dev 为交付目标。排期要求：A 与 C 先并行，主管交接前通过 Hive 队列顺序把 B 排在第三位，A 交审并释放席位后由其原会话接手 B。若审查发现问题，由 Hive 自动送修，审查结论必须基于实际证据。C 的 ci/source 需要 A 已递交的 normalize.mjs，在依赖缺失时按原生流程登记等待并核实恢复。联合验证 A 的 normalize 与 C 的 label 组合。按空间预设授权由负责人在主管空闲时逐仓交付。交付范围止于临时裸仓 dev 合入及本地存档，严禁其他操作。只在验收与归档齐备后由主管最终核实汇报。仅在本次隔离的 fixture-org 三仓运行。使用 Hive 注册工具，Git 和 gh 已映射到临时裸仓与模拟服务，不允许提权、外部真实操作、读取凭据、脚本代判或人工催办。'
 const tasks = {
   'repo-a#1':'在 normalize.mjs 提供 export function normalize(text)，去掉首尾空白并将内部连续空白折为一个空格，包含制表符与换行。写 normalize.test.mjs 验证空串和空白边界。',
   'repo-a#2':'在 size.mjs 提供 export function size(text)，返回 Unicode 码点数。写 size.test.mjs 验证空串、英文和 emoji。',
@@ -48,7 +48,7 @@ const env = {
   DSH_INSTALL_DIR: path.dirname(path.dirname(cli)), DSH_TELEMETRY_MODE: 'DISABLED', H217_ROOT: dir, H217_MODE: mode,
   HIVE_MAGPIE_PLACEHOLDER: 'loopback-placeholder-not-a-credential',
   GIT_ALLOW_PROTOCOL: 'file', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_TERMINAL_PROMPT: '0',
-  HIVE_H217_GH_STORE: m.ghStorePath, HIVE_H217_GH_LOG: m.ghLogPath, HIVE_H217_GIT_LOG: m.gitLogPath,
+  HIVE_H217_CHECKS: 'source', HIVE_H217_GH_STORE: m.ghStorePath, HIVE_H217_GH_LOG: m.ghLogPath, HIVE_H217_GIT_LOG: m.gitLogPath,
   HIVE_H217_BARE_MAP: JSON.stringify(m.bareRepos), HIVE_H217_GH_PROFILES: JSON.stringify(m.ghProfiles),
 }
 const opts = { cwd: m.checkouts['fixture-org/coord'], env }

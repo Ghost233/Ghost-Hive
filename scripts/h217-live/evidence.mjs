@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url'
 import { inspectExecutions, loadEvidenceBundleFromDir, verifyH217Evidence } from '../h217-verify-evidence.mjs'
 import { readReviewTestRuns } from '../../plugin/dsh-ghost-hive/lib/review.js'
 
-export async function buildObservedEvidence({ persisted, nativeEvents, spaceId, mainIssue }) {
+export async function buildObservedEvidence({ persisted, nativeEvents, spaceId, mainIssue, ghStore }) {
   const events = nativeEvents ?? []
   const errors = []
   const { rows, valid, peakOverlap } = inspectExecutions(persisted.executions, errors)
@@ -12,6 +12,7 @@ export async function buildObservedEvidence({ persisted, nativeEvents, spaceId, 
   const executionStore = { getById: id => executions.find(row => row.id === id) }
   const sessionController = { events: async ({ address }) => ({ records: events.filter(event => event.sessionId === address.sessionId) }) }
   const tickets = []
+  const scenarios = { ciChecks: [], waits: [] }
   const children = (persisted.intakes?.intakes ?? []).filter(row => row.spaceId === spaceId && row.parentKey === mainIssue)
   for (const intake of children) {
     const issueKey = `${intake.repoKey}#${intake.number}`
@@ -29,6 +30,18 @@ export async function buildObservedEvidence({ persisted, nativeEvents, spaceId, 
       }
     }
     const pr = persisted.executionPrs?.pullRequests?.find(row => row.spaceId === spaceId && row.issueKey === issueKey && row.candidateCommit === candidateCommit)
+    const slug = intake.repoKey.replace(/^github\.com\//, '')
+    const remote = ghStore?.prs?.[`${slug}#${pr?.pr?.number}`]
+    if (pr?.pr && remote?.head?.sha === candidateCommit) {
+      for (const check of ghStore?.checkHistory?.[`${slug}@${candidateCommit}`] ?? []) {
+        if (check.prNumber !== pr.pr.number || check.head_sha !== candidateCommit) continue
+        scenarios.ciChecks.push({ issueKey, sha: candidateCommit, name: check.name, status: check.status, conclusion: check.conclusion, at: check.completed_at })
+      }
+    }
+    if (execution?.registeredWait) {
+      const { active, registeredAt, resolvedAt } = execution.registeredWait
+      scenarios.waits.push({ issueKey, active, registeredAt, resolvedAt })
+    }
     tickets.push({ issueKey, candidateCommit, executionId: execution?.id, tests, pr: pr?.pr ?? null, prStatus: pr?.status,
       reviews: rounds.map(({ round, candidateCommit, executorSessionId, reviewerSessionId, reviewedAt, verdict }) =>
         ({ round, candidateCommit, executorSessionId, reviewerSessionId, reviewedAt, verdict })) })
@@ -79,7 +92,7 @@ export async function buildObservedEvidence({ persisted, nativeEvents, spaceId, 
     return sid && !involved.has(sid) && row.diagnosis.receipt?.prompt?.found === true
       && route?.provider === 'magpie-responses' && route.model === 'codex/gpt-6.2-sol'
   })) models.sol = { sessionId, independent: true }
-  return { spaceId, mainIssue, models, tickets, capacity: { configuredDevSlots, totalTasks: children.length, peakConcurrentDevSlots: peakOverlap, seatEvents },
+  return { spaceId, mainIssue, models, tickets, scenarios, capacity: { configuredDevSlots, totalTasks: children.length, peakConcurrentDevSlots: peakOverlap, seatEvents },
     joint: Array.from(joint, ([id, evidence]) => ({ id, evidence })) }
 }
 

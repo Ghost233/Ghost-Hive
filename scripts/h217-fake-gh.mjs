@@ -242,6 +242,54 @@ function resolveProfileLogin() {
   return { enforced: true, ok: false, cfgDir, login: null }
 }
 
+// Only read pinned Git objects. Syntax checks use stdin and never load or run candidate code.
+const sourceChecks = process.env.HIVE_H217_CHECKS === 'source'
+const requiredCheck = sourceChecks ? 'ci/source' : 'ci/unit'
+function refreshChecks(root, bareMap, store, slug, pr) {
+  if (!sourceChecks || !pr?.head?.repo || pr.merged || pr.state !== 'open') return
+  const { git, branch } = localRepo(root, bareMap, slug)
+  const sha = pr.head.sha
+  const key = `${slug}@${sha}`
+  const checkModule = code => execFileSync(process.execPath, ['--input-type=module', '--check'], { input: code, stdio: 'pipe', timeout: 5000, env: {} })
+  let dependency = null
+  let reason = 'candidate-moved'
+  try {
+    if (branch(pr.head.ref).sha !== sha) throw Error('head changed')
+    reason = 'invalid-source'
+    git('diff', '--check', pr.base.sha, sha, '--')
+    const modules = git('ls-tree', '-r', '--name-only', sha).split('\n').filter(file => file.endsWith('.mjs'))
+    if (!modules.length || modules.length > 40) throw Error('expected fixture modules')
+    for (const file of modules) checkModule(git('show', `${sha}:${file}`))
+    if (slug === 'fixture-org/repo-b') {
+      reason = 'normalize-unavailable'
+      const upstream = 'fixture-org/repo-a'
+      const repo = localRepo(root, bareMap, upstream)
+      const sources = Object.values(store.prs).filter(p => p.head?.repo?.full_name === upstream && (p.merged || p.state === 'open'))
+      for (const candidate of sources.reverse()) {
+        const head = candidate.head
+        try {
+          if (repo.branch(head.ref).sha !== head.sha) continue
+          const text = repo.git('show', `${head.sha}:normalize.mjs`)
+          if (!text) continue
+          checkModule(text)
+          dependency = head.sha
+          break
+        } catch { /* unrelated or invalid upstream candidate */ }
+      }
+      if (!dependency) throw Error('missing upstream module')
+    }
+    reason = null
+  } catch { /* retain the failing step; never treat a missing object as success */ }
+  store.checkHistory ??= {}
+  const history = store.checkHistory[key] ??= []
+  const prior = history.at(-1)
+  if (prior && prior.reason === reason && prior.dependency === dependency) return
+  const run = { name: requiredCheck, status: 'completed', conclusion: reason ? 'failure' : 'success', reason, dependency,
+    head_sha: sha, prNumber: pr.number, databaseId: pr.number, attempt: history.length + 1, completed_at: new Date().toISOString() }
+  history.push(run)
+  store.checkRuns[key] = [run]
+}
+
 function main() {
   const argv = process.argv.slice(2)
   const storePath = process.env.HIVE_H217_GH_STORE
@@ -343,6 +391,7 @@ function main() {
     if (!pr) {
       finish('pr-not-found', 1, { message: 'Not Found' }, { method: 'PR_VIEW', apiPath: `${fullRepo}#${num}`, status: 404 })
     }
+    refreshChecks(root, bareMap, store, fullRepo, pr)
     finish('pr-view', 0, toGraphqlPr(fullRepo, pr, store), { method: 'PR_VIEW', apiPath: `${fullRepo}#${num}` })
   }
 
@@ -466,6 +515,7 @@ function main() {
       const pr = store.prs[prKey]
       if (!pr) finish('pr-not-found', 1, { message: 'Pull request not found' }, { method, apiPath: normalizedPath, status: 404 })
 
+      refreshChecks(root, bareMap, store, fullRepo, pr)
       const checkKey = `${fullRepo}@${pr.head?.sha ?? ''}`
       const checks = store.checkRuns[checkKey] || []
       const failing = checks.filter(c => c.status !== 'completed' || c.conclusion !== 'success')
@@ -482,7 +532,7 @@ function main() {
 
       const rules = store.rules[`${fullRepo}@${pr.base.ref}`] ?? []
       const protectedBase = store.branches[`${fullRepo}@${pr.base.ref}`]?.protected === true
-      if (rules.some(rule => rule.type !== 'required_status_checks' || Object.keys(rule).length !== 1) || ((protectedBase || rules.length) && !checks.some(run => run.name === 'ci/unit'))) {
+      if (rules.some(rule => rule.type !== 'required_status_checks' || Object.keys(rule).length !== 1) || ((sourceChecks || protectedBase || rules.length) && !checks.some(run => run.name === requiredCheck))) {
         finish('blocked-protection', 1, 'Missing check or unsupported rule', { method, apiPath: normalizedPath, status: 405 })
       }
       if (pr.merged || pr.state !== 'open' || fields.merge_method !== 'merge' || fields.sha !== pr.head.sha || repo === 'coord') {
@@ -542,6 +592,7 @@ function main() {
         user: { login: effectiveActor },
       }
       store.prs[prKey] = pr
+      refreshChecks(root, bareMap, store, fullRepo, pr)
       finish('create-pr', 0, pr, { method, apiPath: normalizedPath, status: 201 })
     }
 
@@ -563,6 +614,8 @@ function main() {
     const crMatch = /^([^/]+)\/(check-runs|status)$/.exec(sub)
     if (crMatch && method === 'GET') {
       const [, ref, subKind] = crMatch
+      const pr = Object.values(store.prs).find(p => p.head?.repo?.full_name === fullRepo && p.head.sha === ref && p.state === 'open')
+      if (pr) refreshChecks(root, bareMap, store, fullRepo, pr)
       const runs = store.checkRuns[`${fullRepo}@${ref}`] || []
       if (subKind === 'check-runs') {
         finish('get-check-runs', 0, { total_count: runs.length, check_runs: runs }, { method, apiPath: normalizedPath })
@@ -584,7 +637,7 @@ function main() {
     let branch
     try { branch = { name: ref, commit: { sha: local.branch(ref).sha }, protected: metadata?.protected === true } } catch { /* unknown ref */ }
     if (branch?.protected && sub.endsWith('/protection')) {
-      finish('get-protection', 0, { required_status_checks: { strict: false, contexts: ['ci/unit'] } }, { method, apiPath: normalizedPath })
+      finish('get-protection', 0, { required_status_checks: { strict: false, contexts: [requiredCheck] } }, { method, apiPath: normalizedPath })
     }
     if (sub.endsWith('/protection')) branch = null
     if (!branch) finish('branch-not-found', 1, { message: 'Branch not found' }, { method, apiPath: normalizedPath, status: 404 })

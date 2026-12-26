@@ -100,6 +100,38 @@ test('git wrapper restricts fetch/push/ls-remote origin to mapped local bare rep
   })
 })
 
+test('local PR checks fail without the upstream module and re-check pinned source after publication', async () => {
+  await withFixture(async root => {
+    const m = await createH217MultiRepoFixture({ outDir: path.join(root, 'scene') })
+    const gh = path.join(m.binDir, 'gh')
+    const env = { ...process.env, HIVE_H217_GH_STORE: m.ghStorePath, HIVE_H217_GH_LOG: m.ghLogPath,
+      HIVE_H217_BARE_MAP: JSON.stringify(m.bareRepos), HIVE_H217_GH_PROFILES: JSON.stringify(m.ghProfiles),
+      GH_CONFIG_DIR: m.ghProfiles['fixture-alice'], HIVE_H217_CHECKS: 'source' }
+    const call = (...args) => JSON.parse(execFileSync(gh, args, { env, encoding: 'utf8', stdio: 'pipe' }))
+    function publish(repo, module, source) {
+      const slug = 'fixture-org/' + repo
+      const dir = m.checkouts[slug]
+      const git = (...args) => execFileSync('git', ['-C', dir, ...args], { stdio: 'pipe' })
+      fs.writeFileSync(path.join(dir, module + '.mjs'), source)
+      git('add', '.')
+      git('commit', '-m', module)
+      git('push', m.bareRepos[slug], 'HEAD:refs/heads/' + module)
+      return call('api', `repos/${slug}/pulls`, '-f', 'head=' + module, '-f', 'base=dev-fixture--org-coord-100')
+    }
+    const c = publish('repo-b', 'label', 'export const label = text => text\n')
+    const status = () => call('pr', 'view', String(c.number), '--repo', 'github.com/fixture-org/repo-b', '--json', 'headRefOid,statusCheckRollup')
+    assert.equal(status().statusCheckRollup[0]?.conclusion, 'FAILURE')
+    const a = publish('repo-a', 'normalize', 'export const normalize = text => text.trim()\n')
+    assert.equal(status().headRefOid, c.head.sha)
+    assert.equal(status().statusCheckRollup[0]?.conclusion, 'SUCCESS')
+    const history = JSON.parse(fs.readFileSync(m.ghStorePath)).checkHistory['fixture-org/repo-b@' + c.head.sha]
+    assert.deepEqual(history.map(run => run.conclusion), ['failure', 'success'])
+    assert.equal(history[1].dependency, a.head.sha)
+    const bad = publish('repo-b', 'invalid', 'export const x = ;\n')
+    assert.equal(call('api', `repos/fixture-org/repo-b/commits/${bad.head.sha}/check-runs`).check_runs[0].conclusion, 'failure')
+  })
+})
+
 test('REST payloads bind to a real bare head, preserve concurrent comments and merge both parents', async () => {
   await withFixture(async root => {
     const m = await createH217MultiRepoFixture({ outDir: path.join(root, 'scene') })
