@@ -70,6 +70,7 @@ import { createManagerHandover } from './lib/manager/handover.js'
 import { openOwnerHandoverStore } from './lib/owner/handover-store.js'
 import { createOwnerHandover } from './lib/owner/handover.js'
 import { createConsultService, assertOwnerConfigSource } from './lib/consult.js'
+import { resolveSpaceManagerClaim } from './lib/manager/authority.js'
 import { createRepoDescriptionService, RepoDescriptionError, resolveBindInitSettingIntent } from './lib/repo/index.js'
 import { matchRepoCheckInstruction, readDirectUserText } from './lib/repo/check-policy.js'
 import { executeDependencyVerification, renderDependencyVerification } from './lib/intake/dependency-verification.js'
@@ -813,6 +814,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     // intake mutations, so an already-authorized batch starts without any
     // manual tick or new user turn; repeat receipts stay idempotent.
     onReplyRouted: () => { capacity.capacityService?.notifyIntakeMutation?.() },
+    resolveManagerClaim: space => resolveSpaceManagerClaim(space, intakeStore.listTakeovers()),
     assertCoordinator: (spaceId, sessionId) => {
       const space = store.getSpace(spaceId)
       if (!space) return false
@@ -1991,12 +1993,12 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   }))
   svc('tools').register(defineTool({
     name: 'hive_consult_owner',
-    description: 'Consult a bound repository owner. Creates the owner\'s single native Session on the first consultation inside the bound workspace, then reuses it. Concurrent sources queue individually; duplicate consultIds are idempotent; owner replies route back to the originating session. Investigation/advice only: never uses a formal ticket slot or edits the checkout; formal new work must be taken over by the space manager via GitHub Issue.',
+    description: 'Consult a bound business repository owner explicitly selected by workspaceId or full owner/repo. The unique space manager claim, while in the coordination workspace, may consult any selected business repository; the coordination repository itself has no consultable owner and is refused. Creates the owner\'s single native Session on the first consultation inside the bound workspace, then reuses it. Concurrent sources queue individually; duplicate consultIds are idempotent; original questions and owner replies route back to the originating session. Managers should consult first and may also verify source read-only; authorized investigation, requirements organization and simple non-business code work may be handled directly. Investigation/advice only: never uses a formal ticket slot, never starts development and does not edit the checkout; business development belongs to the selected repository and formal new work must be taken over by the space manager via GitHub Issue.',
     parameters: {
       spaceId: { type: 'string', required: true, description: 'Bound space ID returned by hive_create_space or hive_list_spaces' },
       question: { type: 'string', required: true, description: 'Question or investigation request for the repository owner' },
-      repository: { type: 'string', description: 'Target repository as workspaceId or full owner/repo. Required in Home Repo spaces with several bound repositories; single-repo spaces use their only repository.' },
-      consultId: { type: 'string', description: 'Optional stable idempotency ID; resubmitting the same ID with the same source and question is a no-op' },
+      repository: { type: 'string', description: 'Target business repository as workspaceId or full owner/repo. Required for every consultation in a Home Repo space, including one started by the space manager; the coordination repository is not a consult target. Single-repo spaces use their only repository.' },
+      consultId: { type: 'string', description: 'Optional stable idempotency ID; resubmitting the same ID is a no-op only when space, source session, target repository and question all match. Any other reuse fails with CONSULT_CONFLICT.' },
       ticket: { type: 'string', description: 'Optional related GitHub Issue reference for traceability' },
       requesterLabel: { type: 'string', description: 'Optional caller label (for example 总管 or user); source session identity is always taken from the native tool context' },
     },

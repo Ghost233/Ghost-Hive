@@ -86,16 +86,15 @@ function toRemoteError(error) {
   return new RemoteError(code, error instanceof Error ? error.message : String(error), {})
 }
 
+import { spaceManagerGuidance } from './manager/consult-guidance.js'
+import { resolveSpaceManagerClaim } from './manager/authority.js'
 function resolveSpaceManager(space, intakes, workspaces) {
-  const claims = new Set(intakes.filter(record => record.spaceId === space?.id)
-    .map(record => record.mainSessionId).filter(id => typeof id === 'string' && id.trim() !== ''))
-  if (space?.managerSessionId) claims.add(space.managerSessionId)
-  if (claims.size !== 1) return { claimCount: claims.size, sessionId: null }
-  const [id] = claims
+  const claim = resolveSpaceManagerClaim(space, intakes)
+  if (claim.claimCount !== 1) return claim
   const primary = space.homeRepoMode ? space.homeRepo : space.repo
   const workspace = primary?.workspaceId ? workspaces.find(item => item.id === primary.workspaceId) : null
-  const matches = Array.isArray(workspace?.sessionIds) && workspace.sessionIds.includes(id)
-  return { claimCount: 1, sessionId: matches ? id : null }
+  const matches = Array.isArray(workspace?.sessionIds) && workspace.sessionIds.includes(claim.sessionId)
+  return { claimCount: 1, sessionId: matches ? claim.sessionId : null }
 }
 
 /**
@@ -1147,7 +1146,7 @@ export class HiveRemoteService extends TypertRemoteService {
       const latest = current()
       if (latest.sessionId) return { sessionId: latest.sessionId }
       if (latest.repo.workspaceId !== workspaceId || !latest.workspace.sessionIds?.includes(sessionId)) throw new Error('主管会话不在目标工作区。')
-      const text = `你是 Ghost Hive 项目主管，空间 ID ${spaceId}。用 hive_list_spaces 核对当前绑定，按需用 hive_consult_owner 咨询仓库负责人。可以先讨论需求和规划，无需工单。只有用户明确指定工单并要求接管或开工时才执行对应操作。`
+      const text = spaceManagerGuidance({ spaceId })
       agent.inject({ id: randomUUID(), role: 'user', content: [{ type: 'text', text }], source: { kind: 'hive-status', form: 'notice', summary: 'Hive 项目主管职责' } })
       this.store.setManagerSession({ spaceId, sessionId })
       return { sessionId }

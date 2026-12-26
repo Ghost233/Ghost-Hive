@@ -199,7 +199,7 @@ function validateLedger(ledger) {
   return ledger
 }
 
-export function createConsultService({ ctx, store, stateDir, assertCoordinator = null, ownerHandoverStore = null, managerHandoverStore = null, intakeStore = null, executionStore = null, onReplyRouted = null }) {
+export function createConsultService({ ctx, store, stateDir, assertCoordinator = null, resolveManagerClaim = null, ownerHandoverStore = null, managerHandoverStore = null, intakeStore = null, executionStore = null, onReplyRouted = null }) {
   fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 })
   const ledgerPath = path.join(stateDir, 'consults.json')
   let ledger = fs.existsSync(ledgerPath)
@@ -269,6 +269,11 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
    * Home Repo spaces require an explicit workspaceId/owner-repo selector resolved
    * against this space's own bindings, never another space's.
    */
+  function requireTargetOwner(repo) {
+    if (repo.owner) return repo
+    const label = repo.repoName ?? repo.displayName ?? repo.workspaceId
+    throw new ConsultError('OWNER_NOT_CONFIGURED', `仓库「${label}」缺少有效负责人登记，无法咨询。`)
+  }
   function targetRepo(space, selector) {
     if (!space.homeRepoMode) {
       if (!space.repo) throw new ConsultError('SPACE_NOT_BOUND', `空间「${space.name}」尚未绑定工作区，请先执行 hive_bind_workspace。`)
@@ -278,16 +283,16 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
           throw new ConsultError('TARGET_REPOSITORY_MISMATCH', `空间「${space.name}」仅绑定了 ${space.repo.displayName}，不能咨询其他仓库的负责人。`)
         }
       }
-      return space.repo
+      return requireTargetOwner(space.repo)
     }
     if (typeof selector !== 'string' || selector.trim() === '') {
       throw new ConsultError('TARGET_REPOSITORY_REQUIRED', `Home Repo 空间「${space.name}」咨询负责人时必须指定仓库（workspaceId 或完整 owner/repo）。`)
     }
-    const repo = resolveRepository(space, selector)
-    if (!repo.owner) {
-      throw new ConsultError('REPO_OWNER_NOT_APPLICABLE', `仓库「${repo.displayName}」是协调仓，不设仓库负责人，不能作为咨询目标。`)
+    const target = resolveRepository(space, selector)
+    if (target.workspaceId === space.homeRepo?.workspaceId) {
+      throw new ConsultError(target.owner === null ? 'REPO_OWNER_NOT_APPLICABLE' : 'TARGET_COORDINATION_REPOSITORY', `「${target.repoName ?? target.displayName ?? target.workspaceId}」是空间「${space.name}」的协调仓（主管工作区），没有可咨询的业务负责人；请显式指定一个业务仓库。`)
     }
-    return repo
+    return requireTargetOwner(target)
   }
 
   // Re-inject the owner charter only when the persisted profile revision
@@ -498,9 +503,22 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
     }
     const sourceWorkspace = ctx.workspaceRegistry.list().find(item => Array.isArray(item.sessionIds) && item.sessionIds.includes(fromSessionId))
     if (!sourceWorkspace) throw new ConsultError('UNKNOWN_SOURCE_WORKSPACE', `发起会话未登记在任何原生工作区：${fromSessionId}`)
-    if (!matchesBinding(ctx.workspaceRegistry, sourceWorkspace, repo)) {
-      throw new ConsultError('SOURCE_WORKSPACE_MISMATCH', `发起会话所属工作区 ${sourceWorkspace.id} 与目标仓库工作区 ${repo.workspaceId} 不一致；跨空间/跨仓授权尚未启用。`)
+    if (matchesBinding(ctx.workspaceRegistry, sourceWorkspace, repo)) return
+    // The space manager is registered in spaces.json and pinned to the coordination
+    // workspace at creation. Only that exact live session may consult a selected
+    // business repository; ordinary sessions in the same workspace retain the
+    // single-repository boundary above.
+    const coordination = space.homeRepoMode ? space.homeRepo : null
+    if (coordination && matchesBinding(ctx.workspaceRegistry, sourceWorkspace, coordination)) {
+      const claim = typeof resolveManagerClaim === 'function'
+        ? resolveManagerClaim(space)
+        : (space.managerSessionId ? { claimCount: 1, sessionId: space.managerSessionId } : { claimCount: 0, sessionId: null })
+      if (claim?.claimCount > 1) {
+        throw new ConsultError('MANAGER_SESSION_CONFLICT', `空间「${space.name}」的主管声明冲突（存在多个不同的主管），拒绝跨仓咨询；请先核对唯一主管。`)
+      }
+      if (claim?.claimCount === 1 && claim.sessionId === fromSessionId) return
     }
+    throw new ConsultError('SOURCE_WORKSPACE_MISMATCH', `发起会话所属工作区 ${sourceWorkspace.id} 与目标仓库工作区 ${repo.workspaceId} 不一致；跨空间/跨仓授权尚未启用。`)
   }
 
   /**
@@ -647,8 +665,9 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
     const ownerRequestId = `hive:consult:${consultId}`
     const existing = ledger.consults[consultId]
     if (existing !== undefined) {
-      if (existing.spaceId !== input.spaceId || existing.fromSessionId !== fromSessionId || existing.question !== question) {
-        throw new ConsultError('CONSULT_CONFLICT', `咨询 ID ${consultId} 已被其他来源或问题占用。`)
+      const existingTarget = existing.repositoryWorkspaceId ?? space.repo?.workspaceId ?? null
+      if (existing.spaceId !== input.spaceId || existing.fromSessionId !== fromSessionId || existing.question !== question || existingTarget !== repo.workspaceId) {
+        throw new ConsultError('CONSULT_CONFLICT', `咨询 ID ${consultId} 已被其他来源、目标仓库或问题占用。`)
       }
       if (existing.delivered === true) {
         return { accepted: true, duplicate: true, retried: false, delivered: true, consultId, ownerRequestId: existing.ownerRequestId, ownerSessionId: existing.ownerSessionId, ownerId: existing.ownerId, createdSession: false, status: existing.status, formalSlotUsed: false }
@@ -662,6 +681,14 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
 
     const { ownerSessionId, createdSession } = await ensureOwnerSessionLocked(space, repo, opEpoch)
     assertCurrentEpoch(opEpoch)
+    const currentSpace = store.getSpace(input.spaceId)
+    if (!currentSpace || spaceLifecycleOf(currentSpace) !== 'active') throw new ConsultError('SPACE_NOT_ACTIVE', '咨询期间空间已不可用。')
+    const currentRepo = targetRepo(currentSpace, input.repository)
+    if (currentRepo.workspaceId !== repo.workspaceId || currentRepo.owner.id !== repo.owner.id || currentRepo.owner.sessionId !== ownerSessionId) {
+      throw new ConsultError('OWNER_SESSION_UNAVAILABLE', '咨询期间负责人归属发生变化，取消投递。')
+    }
+    if (input.coordinator) assertCoordinatorSource(currentSpace, fromSessionId, currentRepo)
+    else assertAuthorizedSource(currentSpace, fromSessionId, currentRepo)
     const sourceWorkspace = ctx.workspaceRegistry.list().find(item => Array.isArray(item.sessionIds) && item.sessionIds.includes(fromSessionId))
     const fromLabel = typeof input.fromLabel === 'string' && input.fromLabel.trim() !== '' ? input.fromLabel.trim() : fromSessionId
     const ticket = typeof input.ticket === 'string' && input.ticket.trim() !== '' ? input.ticket.trim() : null
