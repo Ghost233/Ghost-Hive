@@ -164,7 +164,7 @@ async function stopHost(host, timeline) {
 }
 
 function eventText(event) {
-  const content = event?.data?.message?.content
+  const content = event?.data?.message?.content ?? event?.data?.content
   if (typeof content === 'string') return content
   return (Array.isArray(content) ? content : []).filter(block => block?.type === 'text').map(block => block.text).join('')
 }
@@ -385,6 +385,29 @@ async function main() {
     // ---- Owner exchange ----
     mark('owner_exchange_start')
     const owner = await submit({ exchangeId: 'ex-owner', fromSessionId: executorA.sessionId, target: 'owner', message: '模块边界怎么定？' })
+    await waitUntil('owner running', () => fs.existsSync(mockLog) && fs.readFileSync(mockLog, 'utf8').includes('"exchangeId":"ex-owner"'), 10000, 25)
+    const burst = await Promise.all([executorA, executorB].map(executor => submit({
+      exchangeId: 'batch-' + executor.number, fromSessionId: executor.sessionId, target: 'owner', kind: 'integration',
+      message: '核对工单 ' + executor.number, version: { commit: 'rev' + executor.number },
+      evidence: [{ command: 'node --test', exitCode: 0, summary: 'evidence-' + executor.number }],
+    })))
+    const batch = await Promise.all([34, 35].map(number => waitExchange('batch-' + number, record => record.status === 'reply-routed', 'batch reply ' + number, 20000)))
+    const batchId = batch[0].record.coalesceBatch?.requestId
+    const ownerEvents = await getEvents(setup.ownerSessionId)
+    const batchTurns = ownerEvents.filter(event => event.type === 'user/message' && event.data?.source?.rpcId === batchId)
+    // The inbox insertion and its later user/message share the same request ID.
+    // Count actual input turns, so a duplicate turn still fails this check.
+    const replies = await Promise.all([executorA, executorB].map(executor => waitUntil('reply input ' + executor.number, async () => {
+      const turns = (await getEvents(executor.sessionId)).filter(event => event.type === 'user/message' && event.data?.source?.rpcId?.startsWith('hive:exchange-reply:batch-'))
+      return turns.length ? turns.map(event => ({ requestId: event.data.source.rpcId, text: eventText(event) })) : null
+    }, 20000, 100)))
+    const payload = batchTurns.map(eventText).join('\n')
+    const validBatch = Boolean(batchId) && batchTurns.length === 1 && batch[1].record.coalesceBatch?.requestId === batchId
+      && [34, 35].every((n, i) => burst[i].delivered === false && payload.includes('rev' + n) && payload.includes('evidence-' + n)
+        && replies[i].length === 1 && replies[i][0].text.includes('evidence-accepted:核对工单 ' + n) && replies[i][0].requestId === 'hive:exchange-reply:batch-' + n)
+    recordEvidence('busy-owner-batch.json', { burst, batchId, batchTurns, replies, records: batch.map(item => item.record) })
+    check('V14', 'Two tickets share one native owner turn and each reply returns only to its own executor',
+      { turns: 1, routed: 2 }, { turns: batchTurns.length, batchId, replies }, validBatch)
     const ownerSettled = await waitExchange('ex-owner', record => record.status === 'reply-routed', 'owner reply routed')
     const ownerIds = requestIds(await getEvents(setup.ownerSessionId))
     const aOwnerIds = requestIds(await getEvents(executorA.sessionId))

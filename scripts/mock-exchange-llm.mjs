@@ -39,7 +39,12 @@ function classify(body) {
   const userTexts = messages.filter(message => message?.role === 'user').map(message => textOf(message.content))
   // The harness may append a system-reminder as a later user message, so take the
   // most recent user message that carries a Hive marker instead of the literal last one.
-  const markerText = userTexts.filter(text => text.includes('[HIVE-EXCHANGE-')).at(-1) ?? ''
+  const markerText = userTexts.filter(text => text.includes('[HIVE-EXCHANGE-') || text.includes('[HIVE-COALESCE-BATCH ')).at(-1) ?? ''
+  if (markerText.includes('[HIVE-COALESCE-BATCH ')) {
+    const items = markerText.split(/\r?\n/).filter(line => line.startsWith('原请求元数据：')).map(line => envelopeAfter(line, '原请求元数据：')).filter(item => item?.exchangeId)
+    const text = items.map(item => 'HIVE-EXCHANGE-REPLY ' + JSON.stringify({ exchangeId: item.exchangeId, ticket: item.ticket, answer: 'evidence-accepted:' + item.message, verdict: 'accepted' })).join('\n')
+    return { scenario: 'exchange-batch', exchangeId: items.map(item => item.exchangeId).join(','), reply: { kind: 'text', text } }
+  }
   const request = envelopeAfter(markerText, '[HIVE-EXCHANGE-REQUEST]')
   if (request !== null) {
     const reply = { exchangeId: request.exchangeId, answer: `evidence-accepted:${String(request.message ?? '').slice(0, 120)}`, verdict: 'accepted' }
@@ -100,6 +105,8 @@ const server = http.createServer(async (req, res) => {
     const { scenario, exchangeId, reply } = classify(body)
     log({ event: 'request', seq: ++requestSeq, scenario, exchangeId: exchangeId ?? null, authOk, model: body.model ?? null, lastUserText: (Array.isArray(body.messages) ? body.messages.filter(message => message?.role === 'user').map(message => textOf(message.content)).at(-1) : '')?.slice(0, 300) })
     if (!authOk) { res.writeHead(401, { 'content-type': 'application/json' }); res.end(JSON.stringify({ error: { message: 'invalid key' } })); return }
+    // Keep the owner in a real running turn while the probe submits two more questions.
+    if (scenario === 'exchange-request' && exchangeId === 'ex-owner') await new Promise(resolve => setTimeout(resolve, 1800))
     sse(res, body, [{ role: 'assistant', content: reply.text }])
   } catch (error) {
     if (!res.headersSent) { res.writeHead(500, { 'content-type': 'application/json' }); res.end(JSON.stringify({ error: { message: String(error?.message ?? error) } })) } else res.end()
