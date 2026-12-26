@@ -953,7 +953,7 @@ export function createCapacityService(ctx, deps, config = {}) {
       }
   const capacityBackfill = (hasNative || typeof config.capacityDispatchOverride === 'function') ? openCapacityBackfill({
     intakeStore, isBusinessCandidate,
-    executionStore,
+    executionStore, resourcesOf: sources.resourcesOf,
     capacity: Number.isSafeInteger(config.capacity) ? config.capacity : DEFAULT_CAPACITY,
     paused: settings ? settings.paused() : false,
     resolveSpace: resolveSpaceOption,

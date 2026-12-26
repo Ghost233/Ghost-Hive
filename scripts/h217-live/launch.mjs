@@ -44,6 +44,7 @@ const tasks = {
 }
 for (const [key, text] of Object.entries(tasks)) {
   state.issues['fixture-org/' + key].body = [text,
+    ...(key.startsWith('repo-a#') ? ['A 与 B 共用一名文本模块维护者，按主管排期先 A 后 B。', '互斥资源：text-maintainer'] : []),
     '仅使用本次临时仓，代码和测试只在本工单工作树完成。禁止自行合入、访问外网或读取凭据。',
     '本单需正式合入本地临时 dev，仅由负责人按空间预设办理，允许用 Hive 在本次模拟工单留存执行和审查记录。执行者持席期间回交前记录，审查者提交独立结论后记录。不得代签或写入真实远端。',
     '## 验收', '- [ ] ' + text,

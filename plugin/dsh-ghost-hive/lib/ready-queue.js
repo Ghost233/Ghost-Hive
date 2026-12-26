@@ -15,16 +15,24 @@ export function readyQueueSources(store, intakeStore) {
   const handoffOf = record => typeof intakeStore?.getPlanHandoff === 'function'
     ? intakeStore.getPlanHandoff({ spaceId: record.spaceId, issueKey: `${record.repoKey}#${record.number}` }) ?? null
     : null
-  function startAuthorizationOf(record) {
+  function startedItemOf(record) {
     const handoff = handoffOf(record)
     const plan = handoff?.plan
     const issueKey = `${record?.repoKey}#${record?.number}`
-    if (!plan || plan.dispatch?.started !== true || plan.authorization?.mode === 'none') return false
-    if (!Array.isArray(handoff.issueKeys) || !handoff.issueKeys.includes(issueKey)) return false
+    if (!plan || plan.dispatch?.started !== true || plan.authorization?.mode === 'none') return null
+    if (!Array.isArray(handoff.issueKeys) || !handoff.issueKeys.includes(issueKey)) return null
     const item = Array.isArray(plan.items) ? plan.items.find(entry => entry?.key === issueKey) : null
-    return Boolean(item && item.included !== false && item.authorization?.authorized === true)
+    return item && item.included !== false && item.authorization?.authorized === true ? item : null
   }
-  return { isBusinessCandidate, handoffOf, startAuthorizationOf }
+  const startAuthorizationOf = record => startedItemOf(record) !== null
+  function resourcesOf(record) {
+    const resources = startedItemOf(record)?.declarations?.resources
+    // Isolated worktrees need no repo-wide lock. Only explicit declarations
+    // in this space can reserve the same resource across its repositories.
+    return Array.isArray(resources) ? resources.filter(name => typeof name === 'string' && name.trim())
+      .map(name => JSON.stringify([record.spaceId, name.trim()])) : []
+  }
+  return { isBusinessCandidate, handoffOf, startAuthorizationOf, resourcesOf }
 }
 
 function finiteNumber(value, fallback = 0) {

@@ -761,6 +761,29 @@ test('#163 dependency gate: an authorized confirmed dependent creates no executo
   }
   assert.equal(f.executionStore.list().length, 2)
 })
+test('declared exclusive resource serializes only its holders and releases on native settlement', async t => {
+  const f = await setup(t, { capacity: 2, issues: {
+    95: { bodyExcerpt: '互斥资源：text-maintainer' },
+    96: { labels: ['resource:text-maintainer'] },
+    97: { bodyExcerpt: '```\n互斥资源：text-maintainer\n```' },
+  } })
+  const refs = [95, 96, 97].map(n => 'acme-org/service-alpha#' + n)
+  const batch = await f.runCoordinate(refs, '制定迭代计划：' + refs.join(' ') + '，并开工，协商')
+  f.controller.behavior.holdFor = request => f.executionStore.list().some(record => record.sessionId === request.sessionId)
+  const record = number => f.executionStore.getByIssue(fullRepo('alpha'), number)
+  await f.speak(batch.result, 'alpha', '三单正式接单。', { 95: { result: 'accepted' }, 96: { result: 'accepted' }, 97: { result: 'accepted' } })
+  f.completeTurn(batch.turn)
+  await f.waitStarted(['service-alpha#95', 'service-alpha#97'], 5000)
+  assert.equal(record(96) ?? null, null)
+  assert.equal(record(95).seats.at(-1).resources.length, 1)
+  assert.deepEqual(record(97).seats.at(-1).resources, [])
+  assert.ok(f.controller.finishTurn(record(95).sessionId))
+  await f.waitStarted(['service-alpha#95', 'service-alpha#96', 'service-alpha#97'])
+  assert.equal(record(95).seats.at(-1).status, 'released')
+  assert.deepEqual(record(96).seats.at(-1).resources, record(95).seats.at(-1).resources)
+  assert.equal(record(97).seats.at(-1).status, 'held')
+})
+
 test('#163 capacity, idle sessions and re-entry: one held seat caps a capacity-1 pool, idle sessions consume nothing, and recovery re-entry keeps the same incumbent', async t => {
   const f = await setup(t, { mode: 'full', capacity: 1 })
   const space = f.store.getSpace(f.spaceId)
