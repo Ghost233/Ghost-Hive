@@ -10,6 +10,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { parseIssueReference } from './github-issue.js'
+import { summarizeDelivery, summarizeTurns } from './execution.js'
 import { FOLLOWUP_TRIGGER_REASON } from './supervision/followup.js'
 
 const MAX_CHECKS = 20
@@ -817,10 +818,19 @@ export function semanticFindings({ record, intake = null, events = [], tests = [
   if (last && last.status === 'observed' && last.endKind === 'completed') {
     const contradictions = []
     if (last.endSeq === null || last.endSeq === undefined) contradictions.push('投递 ' + last.id + ' 报 completed 但 endSeq 缺失')
-    if (seat?.status === 'held') contradictions.push('最后席位仍为 held：' + seat.status)
-    if (['running', 'active', 'waiting-input'].includes(record.status)) contradictions.push('执行登记状态仍为 ' + record.status)
-    const turnEnds = events.filter(event => event.type === 'turn/end').length
-    if (events.length > 0 && turnEnds === 0) contradictions.push('原生事件中没有任何 turn/end 对应这次完成')
+    // An observed completion belongs to its dispatch turn. The same seat can
+    // still be in use by a later collaboration turn on that native session.
+    const turns = summarizeTurns(events)
+    const receipt = turns.open && seat?.status === 'held' && seat.deliveryId === last.id && record.sessionId === last.sessionId
+      ? summarizeDelivery(events, last.id) : null
+    const laterTurn = receipt?.endKind === 'completed' && receipt.userSeq === last.userSeq && receipt.endSeq === last.endSeq
+      && Number.isSafeInteger(last.turn) && receipt.turn === last.turn && turns.lastStart.turn > last.turn
+      && turns.lastStart.seq > last.endSeq && turns.lastEnd?.seq === last.endSeq
+    if (!laterTurn) {
+      if (seat?.status === 'held') contradictions.push('最后席位仍为 held：' + seat.status)
+      if (['running', 'active', 'waiting-input'].includes(record.status)) contradictions.push('执行登记状态仍为 ' + record.status)
+    }
+    if (events.length > 0 && turns.ends === 0) contradictions.push('原生事件中没有任何 turn/end 对应这次完成')
     if (contradictions.length > 0) add('fake-completion', '完成回执与已登记证据矛盾，可能是假完成', contradictions)
   }
   const unexplained = (record.sessions ?? []).slice(1).filter(session => !['user-requested', 'unrecoverable', 'compaction'].includes(session.reason))

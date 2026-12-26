@@ -381,6 +381,31 @@ test('a long compile checks only with new evidence and never stops the running t
   assert.equal(FALLBACK_INTERVAL_MS, 5 * 60 * 1000)
 })
 
+test('a confirmed delivery can retain its seat during a later native turn without claiming fake completion', () => {
+  const record = makeRecord({ status: 'active' })
+  record.seats[0].status = 'held'
+  record.seats[0].releasedAt = null
+  const events = [
+    { seq: 4, type: 'turn/start', data: { turn: 1 } },
+    { seq: 5, type: 'user/message', data: { source: { rpcId: 'delivery-1' } } },
+    { seq: 9, type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } },
+    { seq: 10, type: 'turn/start', data: { turn: 2 } },
+    { seq: 12, type: 'user/message', data: { source: { rpcId: 'hive:coalesce:later' } } },
+  ]
+  const reports = () => semanticFindings({ record, events }).some(f => f.kind === 'fake-completion')
+  assert.equal(reports(), false)
+  for (const [target, field, bad] of [[events[1].data.source, 'rpcId', 'foreign'], [events[2].data.reason, 'kind', 'aborted'],
+    [record.deliveries[0], 'sessionId', 'foreign'], [record.deliveries[0], 'endSeq', 7], [record.seats[0], 'deliveryId', 'other'],
+    [events[3].data, 'turn', 1]]) {
+    const value = target[field]
+    target[field] = bad
+    assert.equal(reports(), true, field)
+    target[field] = value
+  }
+  events.push({ seq: 13, type: 'turn/end', data: { turn: 2, reason: { kind: 'completed' } } })
+  assert.equal(reports(), true, 'a later closed turn cannot explain a held seat')
+})
+
 test('semantic findings trace fake completion, overreach, deviation and an incomplete streak to concrete evidence', () => {
   const fake = semanticFindings({
     record: makeRecord({ status: 'running', seats: [{ id: 'seat-1', status: 'held', slotId: 'slot-1' }], deliveries: [{ id: 'delivery-1', status: 'observed', endKind: 'completed', endSeq: null }] }),
