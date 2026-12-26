@@ -1089,6 +1089,7 @@ export function trustedScopeOf(trusted) {
   for (const item of Array.isArray(trusted?.plan?.items) ? trusted.plan.items : []) {
     if (item?.role !== 'child' || item.included !== true || item.cancelled === true) continue
     if (typeof item.key !== 'string' || typeof item.repoKey !== 'string' || item.repoKey.trim() === '') continue
+    if (trusted.coordinationOnly && item.repoKey === trusted.repoKey) continue
     items.set(item.key, item)
     repoKeys.add(item.repoKey)
   }

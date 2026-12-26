@@ -579,15 +579,17 @@ function renderIntake(value) {
     `正式开工意图：${record.startIntent.requested ? `已要求开工（${record.startIntent.requestedAt}，开工时模型 ${record.startIntent.model?.model ?? '默认'}）` : '未要求开工'}`,
     `范围摘录：${record.bodyExcerpt || '（正文为空）'}${record.bodyTruncated ? '（已截断）' : ''}`,
     ...(record.plan ? ['', renderPlan(record.plan)] : []),
-    '启动条件：',
-    `  ✅ 单仓工作区已绑定（${record.repoKey}）`,
-    `  ${value.checks.accountVerified ? '✅' : '⚠️'} GitHub 账号：${value.checks.accountVerified ? '已核实' : '未实时核实'}`,
-    `  ${value.checks.devBranchReady ? '✅' : '⚠️'} 开发分支：${value.checks.devBranchReady ? '已确认' : '未确认'}`,
-    `  ✅ 工单状态：OPEN`,
-    '  ⏭️ 外部技能：可选，已跳过（不依赖 Matt Skills）',
-    '  ⏳ 执行派单：未派单（隔离工作树与执行会话由后续阶段建立）',
-    ...(value.dependencyDetails?.length ? ['依赖产物：', ...renderDependencyDetails({ dependencyDetails: value.dependencyDetails })] : []),
-    value.readyToStart ? '启动条件已就绪，可直接进入后续派单。' : `启动条件待满足：${value.blockers.join('；')}`,
+    ...(record.coordinationOnly ? ['协调仓仅管理计划，不进入业务开发队列。'] : [
+      '启动条件：',
+      `  ✅ 单仓工作区已绑定（${record.repoKey}）`,
+      `  ${value.checks.accountVerified ? '✅' : '⚠️'} GitHub 账号：${value.checks.accountVerified ? '已核实' : '未实时核实'}`,
+      `  ${value.checks.devBranchReady ? '✅' : '⚠️'} 开发分支：${value.checks.devBranchReady ? '已确认' : '未确认'}`,
+      `  ✅ 工单状态：OPEN`,
+      '  ⏭️ 外部技能：可选，已跳过（不依赖 Matt Skills）',
+      ...(value.progress?.execution ? [] : ['  ⏳ 执行派单：未派单（隔离工作树与执行会话由后续阶段建立）']),
+      ...(value.dependencyDetails?.length ? ['依赖产物：', ...renderDependencyDetails({ dependencyDetails: value.dependencyDetails })] : []),
+      ...(value.progress?.execution ? [] : [value.readyToStart ? '启动条件已就绪，可直接进入后续派单。' : `启动条件待满足：${value.blockers.join('；')}`]),
+    ]),
   ].join('\n')
 }
 const SOURCE_LABELS = { repository: '仓库独立', global: '全局默认', 'role-default': '角色默认', 'host-default': '宿主默认' }

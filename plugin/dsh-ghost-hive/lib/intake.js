@@ -1874,17 +1874,13 @@ export async function executeTakeover({
         ]),
       ],
     }
-    const result = cancelledScope
-      ? { record: existingOwned, created: false, startRecorded: false }
-      : intakeStore.takeOver({ space, ref, issue, sessionId, model, startRequested: instruction.startRequested, startSource: turnEvidence, claimMainSession, queue: null })
-    const record = result.record ?? intakeStore.getTakeover(ref)
     return {
-      ...result,
+      record: existingOwned, created: false, startRecorded: false,
       ...readiness,
       dependencies: ownerItem?.dependencies ?? [],
       dependencyDetails: ownerItem?.dependencyDetails ?? [],
       ref,
-      ...intakeView(record, { intakeStore, executionStore }),
+      ...intakeView(existingOwned, { intakeStore, executionStore }),
     }
   }
   const scope = instruction.scope ?? { mode: 'all', references: [], excluded: [] }

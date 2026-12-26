@@ -4,6 +4,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { baselineFromIssue, receiptHasEvidence, sameBaselineContent } from './external-change.js'
 import { HISTORY_RETENTION_MS, isHistoryExpired } from './retention.js'
 import { validateStandaloneMetadata, validateStandaloneOwnerHandoff } from './standalone/model.js'
+import { repositoryKey } from './multi-repo.js'
 
 // Activity ids are the stable part of an event id (`repoKey#number/activity/<id>`).
 // Legacy entries were addressed by array index, so the first cleanup persists that
@@ -333,11 +334,17 @@ function adoptStandaloneRecord(record, { rootKey, directParentKey = null, role =
   record.parentKey = rootKey
   record.directParentKey = directParentKey ?? rootKey
   record.role = role
+  const previousStandalone = record.standalone
+  if (previousStandalone) {
+    record.mainSessionId = sessionId
+    delete record.standalone
+  }
   // A single ticket may have a root-only plan (e.g. dependencies). Its own iteration plan is
   // superseded by the owning main's plan so no stale plan can later claim scheduling rights.
   if (record.plan && !planOwnsOtherTickets(record.plan, selfKey)) delete record.plan
   appendActivity(record, {
     type: 'ownership-adopted',
+    ...(previousStandalone ? { previousStandalone } : {}),
     at: now,
     sessionId,
     issueKey: selfKey,
@@ -695,6 +702,7 @@ export function openIntakeStore(filePath) {
       spaceId: space.id,
       spaceName: space.name,
       mainSessionId: claimMainSession ? sessionId : (recordedMain ?? null),
+      ...(space.homeRepoMode && space.homeRepo && repositoryKey(space.homeRepo) === ref.repoKey ? { coordinationOnly: true } : {}),
       repoKey: ref.repoKey,
       host: ref.host,
       owner: ref.owner,
@@ -910,6 +918,10 @@ export function openIntakeStore(filePath) {
       return { record: structuredClone(target), handoff: structuredClone(normalized) }
     },
     takeOverPlan({ space, rootRef, rootIssue, plan, included, sessionId, model = null, startRequested = false, startSource = null, claimMainSession = true }) {
+      if (space.homeRepoMode && space.homeRepo && repositoryKey(space.homeRepo) !== rootRef.repoKey
+        && plan.items?.some(item => item.included && item.repoKey !== rootRef.repoKey)) {
+        throw new IntakeStoreError('COORDINATION_REQUIRED', '跨仓联动须由协调仓主单接管。')
+      }
       const next = structuredClone(document)
       const now = new Date().toISOString()
       const rootExisting = findIn(next, rootRef)

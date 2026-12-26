@@ -293,7 +293,7 @@ export function collectReadyQueue(intakes, { startAuthorizationOf = null, execut
   const unlockCounts = countEffectiveUnlockables([...planItems.values()].filter(item => item.included === true))
   const entries = []
   for (const { record, key, item, authoritativeMissing } of resolved) {
-    if (record.scope?.state === 'cancelled') continue
+    if (record.coordinationOnly || record.scope?.state === 'cancelled') continue
     const saved = record.queue ?? {}
     let handoffAuthorized = false
     if (typeof startAuthorizationOf === 'function') {
