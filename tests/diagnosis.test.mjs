@@ -258,6 +258,21 @@ test('a simple deviation returns to the current effective execution session once
   assert.equal(sha(path.join(f.base.targetPath, 'src/feature.js')), before)
 })
 
+test('diagnosis keeps the request pending if read-only permissions are unavailable or rejected', async t => {
+  for (const presets of [undefined, {}, { set: () => false }, { set: async () => { throw new Error('denied') } }]) {
+    const f = makeHost(t)
+    f.nativeServices.permissionPresets = presets
+    const result = await f.diagnosis.observeDeviation({ task: f.task, result: f.deviation(['REQ-001 missing test', 'REQ-002 missing error handling']), targetInput: f.targetInput })
+    assert.equal(f.calls.selectModel.length, 0)
+    assert.equal(f.calls.prompt.length, 0)
+    assert.equal(f.calls.injected.length, 0)
+    assert.equal(result.status, 'diagnosis-pending')
+    assert.equal(result.reason, 'diagnosis-permission-unavailable')
+    if (!presets?.set) assert.equal(f.calls.create.length, 0)
+    assert.equal(f.diagnosisStore.load().requests[result.requestId].status, 'awaiting-diagnosis')
+  }
+})
+
 test('a complex deviation starts independent read-only Sol, routes an actionable diagnosis to the effective executor and never edits the worktree', async t => {
   const f = makeHost(t)
   const before = sha(path.join(f.base.targetPath, 'src/feature.js'))

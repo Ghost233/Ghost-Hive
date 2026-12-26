@@ -695,6 +695,11 @@ export function createDiagnosisService({
     if (paused()) return defer()
     if (selectedProvider === '' || selectedModel === '') return failPending('diagnosis-model-not-configured', { verdict: null, grounded: false, code: 'diagnosis-model-not-configured', error: { code: 'diagnosis-model-not-configured', message: '未配置独立诊断模型（Sol）。' } })
     if (!targetInput || targetInput.error || !target || !targetPath || typeof controller?.create !== 'function') return failPending('trusted-target-unavailable', { verdict: null, grounded: false, code: 'trusted-target-unavailable', error: { code: 'trusted-target-unavailable', message: '缺少可信受管目标。' } })
+    const permissionUnavailable = () => failPending('diagnosis-permission-unavailable', {
+      verdict: null, grounded: false, code: 'diagnosis-permission-unavailable',
+      error: { code: 'diagnosis-permission-unavailable', message: '无法设置诊断会话的只读权限，保留待诊断请求。' },
+    })
+    if (typeof services.permissionPresets?.set !== 'function') return permissionUnavailable()
     const workspace = workspaceById(registry, target.workspaceId)
     if (!workspace || workspaceDirectoryOf(registry, workspace) !== targetPath || !Array.isArray(workspace.sessionIds)) return failPending('diagnosis-workspace-unavailable', { verdict: null, grounded: false, code: 'diagnosis-workspace-unavailable', error: { code: 'diagnosis-workspace-unavailable', message: '目标工作区不可用。' } })
     let sessionId = typeof request.diagnosis.sessionId === 'string' && request.diagnosis.sessionId !== '' ? request.diagnosis.sessionId : null
@@ -718,7 +723,9 @@ export function createDiagnosisService({
       if (!live) return failPending('diagnosis-session-unavailable', { verdict: null, grounded: false, code: 'diagnosis-session-unavailable', error: { code: 'diagnosis-session-unavailable', message: '诊断会话不可用。' } })
       const agent = await resolveAgent(sessionId)
       if (!agent || (typeof agent.status === 'string' && agent.status !== 'idle')) return failPending('diagnosis-session-busy', { verdict: null, grounded: false, code: 'diagnosis-session-busy', error: { code: 'diagnosis-session-busy', message: '诊断会话正在运行。' } })
-      if (typeof services.permissionPresets?.set === 'function') services.permissionPresets.set(live, 'read-only')
+      try {
+        if (await services.permissionPresets.set(live, 'read-only') === false) return permissionUnavailable()
+      } catch { return permissionUnavailable() }
       let modelValue
       try { modelValue = await controller.selectModel({ sessionId, provider: selectedProvider, model: selectedModel }) } catch (error) { return failPending('diagnosis-model-selection-failed', { verdict: null, grounded: false, code: 'diagnosis-model-selection-failed', error: { code: 'diagnosis-model-selection-failed', message: String(error?.message ?? error).slice(0, 300) } }) }
       if (modelValue?.selected?.provider !== selectedProvider || modelValue?.selected?.model !== selectedModel) return failPending('diagnosis-model-not-applied', { verdict: null, grounded: false, code: 'diagnosis-model-not-applied', error: { code: 'diagnosis-model-not-applied', message: '宿主未应用配置的独立诊断模型。' } })
