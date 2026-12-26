@@ -213,6 +213,9 @@ test('REST payloads bind to a real bare head, preserve concurrent comments and m
     assert.equal(call('issues/1/comments').at(-1).body, 'first line\nsecond line')
     assert.equal(call('issues/1').comments, 9)
     assert.deepEqual(call('pulls/' + pr.number + '/comments'), [])
+    assert.deepEqual(call('pulls/' + pr.number + '/reviews', '--paginate', '--slurp'), [[]])
+    assert.throws(() => call('pulls/999999/reviews'))
+    assert.throws(() => call('pulls/' + pr.number + '/reviews', '-X', 'POST'))
     assert.throws(() => call('pulls/999999/comments'))
     const merge = 'pulls/' + pr.number + '/merge'
     const submit = sha => call(merge, '-X', 'PUT', '-f', 'sha=' + sha, '-f', 'merge_method=merge')

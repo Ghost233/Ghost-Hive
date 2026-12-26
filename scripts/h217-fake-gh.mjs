@@ -527,10 +527,11 @@ function main() {
 
   // pulls & merge protection
   if (kind === 'pulls') {
-    const comments = /^(\d+)\/comments$/.exec(sub)
+    const comments = /^(\d+)\/(comments|reviews)$/.exec(sub)
     if (comments && method === 'GET') {
       const pr = store.prs[`${fullRepo}#${comments[1]}`]
       if (!pr) finish('pr-not-found', 1, 'Not found', { method, apiPath: normalizedPath, status: 404 })
+      if (comments[2] === 'reviews') finish('list-reviews', 0, pr.reviews ?? [], { method, apiPath: normalizedPath })
       finish('list-review-comments', 0, pr.reviewComments ?? [], { method, apiPath: normalizedPath })
     }
     const mergeMatch = /^(\d+)\/merge$/.exec(sub)
