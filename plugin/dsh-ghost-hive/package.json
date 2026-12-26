@@ -10,6 +10,7 @@
     "./package.json": "./package.json",
     "./locale/*.json": "./locale/*.json",
     "./lib/reuse/*": "./lib/reuse/*.js",
+    "./lib/reporting/*": "./lib/reporting/*.js",
     "./icon": "./icon.svg"
   },
   "files": [
@@ -46,6 +47,7 @@
     "lib/intervention/*.js",
     "lib/diagnostics/*.js",
     "lib/collaboration/*.js",
+    "lib/reporting/*.js",
     "cordis.patch.yml",
     "locale/*.json",
     "docs",

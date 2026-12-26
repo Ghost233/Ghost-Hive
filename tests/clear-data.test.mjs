@@ -439,3 +439,26 @@ test('registerClearDataCommand 传递并触发 pollService 运行时重置', asy
   assert.equal(resets, 1, '命令确认清除后调用 pollService.resetRuntime')
   fs.rmSync(env.root, { recursive: true, force: true })
 })
+
+test('/hive-clear-data 在确认后调用 reporting.clearAll 清理关键汇报台账，取消时不调用', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-hive-clear-reporting-'))
+  try {
+    const stateDir = path.join(root, 'hive-state')
+    fs.mkdirSync(stateDir, { recursive: true })
+    const store = openHiveStore(path.join(stateDir, 'spaces.json'))
+    store.createSpace({ name: 'Alpha' })
+    const answer = { value: CANCEL_CLEAR_LABEL }
+    const userQuestions = { ask: async request => ({ answers: [{ id: request.questions[0].id, selected: answer.value ? [answer.value] : [] }] }) }
+    let clearAllCalls = 0
+    const reporting = { clearAll: () => { clearAllCalls += 1 } }
+    const handler = createClearDataHandler({ store, stateDir, userQuestions, reporting })
+    await handler({ rawInput: '', agent: { id: 'agent-1' }, signal: new AbortController().signal })
+    assert.equal(clearAllCalls, 0, '取消时不清理汇报台账')
+    answer.value = CONFIRM_CLEAR_LABEL
+    const result = await handler({ rawInput: '', agent: { id: 'agent-1' }, signal: new AbortController().signal })
+    assert.equal(result.kind, 'success')
+    assert.equal(clearAllCalls, 1, '确认后清理汇报台账')
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})

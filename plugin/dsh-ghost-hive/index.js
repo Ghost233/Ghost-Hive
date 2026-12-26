@@ -124,6 +124,7 @@ import { createMergeModelAuthorizer } from './lib/authorization/merge-model.js'
 import { bindHiveAuthorizationModelSlot, createHiveAuthorizationSelection } from './lib/authorization/model-selection.js'
 import { registerStartAuthorizationCommand } from './lib/start/command.js'
 import { createAnswerContinuation } from './lib/inbox/answer-continuation.js'
+import { createKeyReportingService } from './lib/reporting/key-reporting.js'
 import { openLifecycleGate, describeInFlight, reconcileDisableWindow, settingsDigest, diffSettings, bindResumeAuthorization, manualResumeWithAuthorization, authorizeGlobalOperator } from './lib/lifecycle-gate.js'
 import { routeStandaloneReviewResult, assertStandaloneOwner, assertStandaloneReviewCaller, assertStandaloneRecoveryCaller, resolveStandaloneBinding, buildStandaloneOwnerHandoffInstruction } from './lib/standalone/index.js'
 import { installRoleSkills } from './lib/skills/role-skills.js'
@@ -1409,6 +1410,37 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   let supervision = null
   const reminders = createReminderService({ ctx, stateDir, intakeStore, executionStore, store, inboxReads, logger: svc('logger'), supervisionEntries: () => supervision?.entries() ?? [], lifecycleGate: lifecycle, canActInSpace, canWake: () => lifecycle.canAct(), onWakeBlocked: () => lifecycle.recordBlocked('reminder-wake'), managerHandoverStore, ownerHandoverStore })
   const eventNotifications = createEventNotificationService({ ctx, stateDir, pollStore, store, intakeStore, executionStore, managerHandoverStore, ownerHandoverStore, logger: svc('logger'), canDeliver: () => lifecycle.canAct() })
+
+  // M3 关键事件汇报（#173）：只把关键阻塞、契约分歧、联验就绪、最终交付结论送当前主管。
+  // 投递复用 reminders 的非唤醒 Agent.inject 通道；普通工具过程/日志/中间失败留在执行现场。
+  const keyReporting = createKeyReportingService({
+    ctx, stateDir, store, intakeStore, exchange, jointSource, managerHandoverStore, mainSettleStore, finalMergeStore, candidateStore, lifecycle, logger: svc('logger'),
+  })
+  const KEY_REPORT_TICK_MS = 15_000
+  let keyReportDebounce = null
+  const scheduleKeyReportScan = () => {
+    if (keyReportDebounce !== null || !lifecycle.canAct()) return
+    keyReportDebounce = setTimeout(() => {
+      keyReportDebounce = null
+      keyReporting.scan().catch(() => {})
+    }, 1_000)
+    keyReportDebounce.unref?.()
+  }
+  const onKeyReportSessionEvent = (_session, event) => {
+    if (event?.type === 'assistant/message') scheduleKeyReportScan()
+  }
+  ctx.on('session/event', onKeyReportSessionEvent)
+  const keyReportTimer = setInterval(() => { if (lifecycle.canAct()) keyReporting.scan().catch(() => {}) }, KEY_REPORT_TICK_MS)
+  keyReportTimer.unref?.()
+  const keyReportStartup = setTimeout(() => { if (lifecycle.canAct()) keyReporting.scan().catch(() => {}) }, 3_000)
+  keyReportStartup.unref?.()
+  ctx.effect?.(() => () => {
+    clearInterval(keyReportTimer)
+    clearTimeout(keyReportStartup)
+    if (keyReportDebounce !== null) clearTimeout(keyReportDebounce)
+    if (typeof ctx.off === 'function') ctx.off('session/event', onKeyReportSessionEvent)
+    keyReporting.dispose()
+  }, 'ghost-hive: key reporting timers')
   // T60c: one normalized supervision config shared by production supervision, report model selection and Settings diagnostics.
   // Flat supervisor* keys override config.supervision.* when present. Reports do not read supervision.enabled (independent authorization).
   const supervisionConfigResolved = resolveSupervisionConfig(config)
@@ -1808,7 +1840,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     nativeServices: () => ({ sessionController: svc('sessionController'), agents: svc('agents'), subagents: svc('subagents'), jobs: svc('jobs') }),
   })
   diagnosticsService.capacityService = capacity.capacityService
-  registerClearDataCommand(ctx, { store, intakeStore, executionStore, worktreeStore, reminders, decisions, eventNotifications, consult, workRecordStore, pollStore, prFollowupStore, ciStore, followUpStore, automationStore: automation.store, pollService: managedPoll, exchange, managerHandoverStore, ownerHandoverStore, repoDescriptions, lifecycle, discovery, deliveryReuse, reviewPool, arrangementStore, stateDir })
+  registerClearDataCommand(ctx, { store, intakeStore, executionStore, worktreeStore, reminders, decisions, eventNotifications, consult, workRecordStore, pollStore, prFollowupStore, ciStore, followUpStore, automationStore: automation.store, pollService: managedPoll, exchange, managerHandoverStore, ownerHandoverStore, repoDescriptions, lifecycle, discovery, deliveryReuse, reviewPool, arrangementStore, reporting: keyReporting, stateDir })
   const toMainIssueRef = value => {
     const match = String(value ?? '').match(/^[^/]+\/([^/]+)\/([^/]+)#([1-9][0-9]*)$/)
     return match ? `${match[1]}/${match[2]}#${match[3]}` : value
@@ -5391,5 +5423,5 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     },
   }))
 
-  return Object.assign(capacity, { periodicReports, managedPoll, eventNotifications, reminders, hiveRemote: remoteService, prFollowup, ciFollowUp, executorFollowUps, followUpStore, automation, pollHub: managedPoll.hub, deliveryReuse, cleanupService, cleanupAfterSettlement })
+  return Object.assign(capacity, { periodicReports, keyReporting, managedPoll, eventNotifications, reminders, hiveRemote: remoteService, prFollowup, ciFollowUp, executorFollowUps, followUpStore, automation, pollHub: managedPoll.hub, deliveryReuse, cleanupService, cleanupAfterSettlement })
 }
