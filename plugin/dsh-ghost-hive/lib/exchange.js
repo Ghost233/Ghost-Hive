@@ -81,8 +81,30 @@ export function exchangeReplyPayload(exchange, reply, requestId) {
   return payload
 }
 
+function escalationPayload(exchange, { escalationId, reason, targetRole, detail }) {
+  return {
+    escalationId, exchangeId: exchange.exchangeId, reason, ticket: exchange.ticket, originTicket: exchange.originTicket,
+    originSessionId: exchange.originSessionId, targetSessionId: exchange.targetSessionId, targetRole,
+    requestedWrites: exchange.requestedWrites, contract: exchange.contract, detail,
+    ...(reason === 'contract-dispute'
+      ? { adjudicationHint: '若分歧属于主管授权内，单独输出一行 HIVE-EXCHANGE-ADJUDICATION {"exchangeId":"...","adjudicationId":"...","decision":"accepted|rejected|escalate-user","basis":"裁决依据","evidence":[{"command":"...","exitCode":0}]}；超出授权时选择 escalate-user 交用户。不要合并多个 exchangeId。' }
+      : {}),
+  }
+}
+
 export function withoutExchangeDeliveries(events, ledger, queue, sessionId, spaceId) {
   const sent = new Map()
+  for (const item of Array.isArray(ledger?.escalations) ? ledger.escalations : []) {
+    const row = ledger.exchanges?.[item?.exchangeId]
+    const proof = row?.escalation
+    if (!row || row.spaceId !== spaceId || row.exchangeId !== item.exchangeId || !item.escalationId
+      || proof?.escalationId !== item.escalationId || proof.reason !== item.reason || proof.targetRole !== item.targetRole
+      || item.originSessionId !== row.originSessionId || item.ticket !== row.ticket || !item.toSessionId
+      || proof.toSessionId !== item.toSessionId || item.targetSessionId !== item.toSessionId
+      || proof.delivered !== true || item.delivered !== true || item.status !== 'delivered') continue
+    sent.set(`hive:exchange-escalate:${row.exchangeId}`, { target: item.toSessionId,
+      text: '[HIVE-EXCHANGE-ESCALATION] ' + JSON.stringify(escalationPayload(row, item)) })
+  }
   for (const row of Object.values(ledger?.exchanges ?? {})) {
     if (row?.spaceId !== spaceId || !row?.delivered || row.requestId !== `hive:exchange:${row.exchangeId}`) continue
     if (!row.coalesceBatch) sent.set(row.requestId, { target: row.targetSessionId, text: '[HIVE-EXCHANGE-REQUEST] ' + JSON.stringify(exchangeRequestPayload(row)) })
@@ -730,14 +752,7 @@ export function createExchangeService({ ctx, store, stateDir, coalesce = null, e
     persist()
     if (target) {
       const requestId = `hive:exchange-escalate:${exchange.exchangeId}`
-      const outcome = await deliver(requestId, target.sessionId, '[HIVE-EXCHANGE-ESCALATION]', {
-        escalationId, exchangeId: exchange.exchangeId, reason, ticket: exchange.ticket, originTicket: exchange.originTicket,
-        originSessionId: exchange.originSessionId, targetSessionId: exchange.targetSessionId, targetRole: target.role,
-        requestedWrites: exchange.requestedWrites, contract: exchange.contract, detail,
-        ...(reason === 'contract-dispute'
-          ? { adjudicationHint: '若分歧属于主管授权内，单独输出一行 HIVE-EXCHANGE-ADJUDICATION {"exchangeId":"...","adjudicationId":"...","decision":"accepted|rejected|escalate-user","basis":"裁决依据","evidence":[{"command":"...","exitCode":0}]}；超出授权时选择 escalate-user 交用户。不要合并多个 exchangeId。' }
-          : {}),
-      })
+      const outcome = await deliver(requestId, target.sessionId, '[HIVE-EXCHANGE-ESCALATION]', escalationPayload(exchange, record))
       record.delivered = outcome.delivered
       record.status = outcome.status
       record.deliveryNote = outcome.note

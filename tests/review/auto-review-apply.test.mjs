@@ -80,6 +80,7 @@ test('real plugin entry auto-delivers the settled first candidate without waking
     next.seats.at(-1).deliveryId = 'delivery-1'
   })
   host.executionStore.releaseSeat(record.id, { reason: 'settled:latest-root-turn-ended+no-background-activity+native-quiescence' })
+  assert.equal(host.autoReviewCoordinator.hasPendingCandidate(record), true, 'the review owns this candidate before another capacity tick')
   const review = await waitFor(() => { const found = host.reviewStore.list().find(item => item.executionId === record.id); return found?.briefings?.some(item => item.outcome === 'accepted' || item.outcome === 'observed') ? found : null }, 'auto-started review with confirmed briefing')
   assert.equal(created.length, 1)
   assert.equal(review.status, 'in-review')

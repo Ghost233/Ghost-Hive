@@ -154,6 +154,12 @@ export function createSupervisionService({
     } catch { return { readable: false } }
   }
 
+  function sameExecutionRound(a, b) {
+    return a && b && a.id === b.id && a.sessionId === b.sessionId
+      && a.seats?.at(-1)?.id === b.seats?.at(-1)?.id && a.seats?.at(-1)?.status === b.seats?.at(-1)?.status
+      && a.deliveries?.at(-1)?.id === b.deliveries?.at(-1)?.id && a.deliveries?.at(-1)?.endSeq === b.deliveries?.at(-1)?.endSeq
+  }
+
   // Deterministic omission-handoff reconciliation (#198). It only records a
   // durable recall marker (or resolves an existing one); the capacity service
   // owns seat acquisition and the actual delivery to the current executor.
@@ -185,6 +191,8 @@ export function createSupervisionService({
     const latest = executionStore.getById(record.id) ?? record
     const markerNow = latest.handoffRecall ?? null
     if (latest.sessionId !== record.sessionId) return { issueKey: latest.issueKey, action: 'skip', state: 'stale', category: 'unknown', suppressed: true, reason: '执行会话在扫描期间已变化' }
+    if (Date.parse(markerNow?.requestedAt) > nowMs || JSON.stringify(markerBefore) !== JSON.stringify(markerNow)
+      || !sameExecutionRound(record, latest)) return null
     // Recompute the manual stop/read-only questioning gate from the live native
     // events as well as the persisted snapshot. A gate that has not been written
     // yet still suppresses the recall; here it is deliberately NOT persisted so
@@ -200,7 +208,8 @@ export function createSupervisionService({
     const nativeFacts = await readNativeFacts(latest.sessionId)
     const changed = blocked()
     if (changed) return changed
-    if (executionStore.getById(record.id)?.sessionId !== latest.sessionId) return null
+    const refreshed = executionStore.getById(record.id)
+    if (!sameExecutionRound(refreshed, latest) || JSON.stringify(refreshed.handoffRecall ?? null) !== JSON.stringify(markerNow)) return null
     const evidence = {
       body: intake.bodyTruncated === true ? undefined : (intake.bodyExcerpt ?? ''),
       issueState: intake.issueState ?? null,
@@ -799,10 +808,15 @@ export function createSupervisionService({
         // Sol takeover of routine patrol; only deterministic clear anomalies go
         // directly to independent Sol. Deduplication is persisted by diagnosis.
         try {
-          const explicit = explicitSupervisionAnomalies({ record: task.record, intake: task.intake, events: task.events, tests })
+          // Native supervision may span a seat release or a later round. Never
+          // diagnose the next delivery from events collected for its predecessor.
+          const current = currentExecutorFor(task)
+          const sameRound = current && sameExecutionRound(current.record, task.record)
+          const explicit = sameRound ? explicitSupervisionAnomalies({ record: current.record, intake: current.intake, events: task.events, tests }) : []
           if (explicit.length > 0) {
+            const freshTarget = buildManagedSupervisionTarget({ record: current.record, intake: current.intake, worktree: current.worktree, workspaceRegistry: native().workspaceRegistry ?? null })
             item.diagnosis = await diagnosis.observeAnomaly({
-              task, findings: explicit, targetInput, review: task.review, intake: task.intake, source: 'supervision-offline',
+              task: current, findings: explicit, targetInput: freshTarget, review: current.review, intake: current.intake, source: 'supervision-offline',
             })
           }
         } catch (error) {

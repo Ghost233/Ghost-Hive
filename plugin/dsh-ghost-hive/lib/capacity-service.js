@@ -346,6 +346,11 @@ export function createCapacityService(ctx, deps, config = {}) {
     return record
   }
 
+  function waitingForFirstReview(record, head, decision) {
+    return decision?.ci?.state !== 'investigate' && decision?.followup?.state !== 'ready'
+      && deps.pendingFirstReview?.(record, head) === true
+  }
+
   function screenResume(entry, intakeRecord, executionRecord, { readOnly = false } = {}) {
     if (intakeRecord?.standalone) {
       // Synchronous pre-screen: reserve nothing unless the business workspace,
@@ -373,7 +378,12 @@ export function createCapacityService(ctx, deps, config = {}) {
     // resume lane never wakes the executor on its own: only the supervised
     // handoff recall (durable request marker + fresh verification below) can.
     const reviewActive = review !== null && (review.status === 'in-review' || review.status === 'fix-requested')
-    if (base.action === 'resume' && !reviewActive) return base
+    if (base.action === 'resume' && !reviewActive) {
+      if (!review && waitingForFirstReview(record, head, base)) {
+        return { action: 'skip', state: 'review-pending', reason: '候选正在核验或等候独立首审，暂不重复续做' }
+      }
+      return base
+    }
     if (base.action !== 'resume' && base.state !== 'no-evidence') return base
     // A handoff-omission recall is only dispatched when the supervision loop has
     // already recorded a durable request marker for this exact fingerprint. The
@@ -665,6 +675,9 @@ export function createCapacityService(ctx, deps, config = {}) {
         instruction = decision.instruction
       } else {
         const freshReview = reviewOfIssue(intake.repoKey, intake.number)
+        if (!freshReview && waitingForFirstReview(record, headCommitOf(record.worktreePath), baseDecision)) {
+          throw skipResume('review-pending', '当前候选正在核验或等候首审，取消普通续做')
+        }
         if (freshReview && (freshReview.status === 'in-review' || freshReview.status === 'fix-requested')) {
           throw skipResume('review-active', '独立审查/返修进行中，仅经监督找回标记放行，常规续做不唤醒原执行者')
         }
@@ -701,6 +714,9 @@ export function createCapacityService(ctx, deps, config = {}) {
       if (gate?.active === true) return { proceed: false, reason: '人工门闩在复核期间落下：' + (gate.reason ?? 'stopped'), evidence: { manualGate: gate } }
       const openUserTurn = turns.find(turn => turn.endKind === null && turn.kind === 'user' && turn.userSeq !== null && !turn.hive)
       if (openUserTurn) return { proceed: false, reason: '实时人工回合进行中，不抢占', evidence: { openTurnSeq: openUserTurn.seq } }
+      if (!recall && deps.pendingFirstReview && waitingForFirstReview(freshRecord, headCommitOf(freshRecord.worktreePath), decision)) {
+        return { proceed: false, reason: '当前候选已进入独立首审，取消普通续做' }
+      }
       // CI waits are checked after the native log read (another await crossed):
       // a rerun success or a newer candidate between screening and write cancels
       // this round without consuming its wake identity. Waiting items remain

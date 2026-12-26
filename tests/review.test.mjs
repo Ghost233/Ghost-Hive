@@ -372,6 +372,24 @@ test('a candidate that moves during review is an unacknowledged manual change an
   assert.equal(scene.record(started.record.id).rounds.length, 0)
 })
 
+test('ambiguous native runs identify usable result sequences without choosing a verdict', async t => {
+  const scene = await makeScene(t)
+  await commitFile(scene.worktree, 'feature.js', 'export const value = 1\n', 'feat: candidate')
+  const { record } = await scene.start()
+  const runs = [await scene.nativeRun({ seq: 12, exitCode: 1 }), await scene.nativeRun({ seq: 18 }),
+    await scene.nativeRun({ seq: 999, sessionId: 'other' })]
+  await assert.rejects(scene.submit(record.id, { nativeTestRuns: runs }), error => {
+    assert.equal(error.code, 'TEST_EVIDENCE_AMBIGUOUS')
+    assert.match(error.message, /nativeSeq=12.*退出码 1/)
+    assert.match(error.message, /nativeSeq=18.*退出码 0/)
+    assert.doesNotMatch(error.message, /999/)
+    return true
+  })
+  assert.equal(scene.record(record.id).rounds.length, 0)
+  await scene.submit(record.id, { nativeTestRuns: runs, tests: [{ command: 'node --test', nativeSeq: 12 }] })
+  assert.equal(scene.record(record.id).rounds[0].verdict, 'fail')
+})
+
 test('a model-declared exit code or stale native run is never trusted', async (t) => {
   const scene = await makeScene(t)
   await commitFile(scene.worktree, 'feature.js', 'export const value = 1\n', 'feat: candidate')

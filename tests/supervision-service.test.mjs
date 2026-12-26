@@ -30,7 +30,7 @@ function makeIntake(number) {
   }
 }
 
-function makeHarness(t, { numbers = [7], capacity = 1, lifecycleGate = null } = {}) {
+function makeHarness(t, { numbers = [7], capacity = 1, lifecycleGate = null, pendingFirstReview } = {}) {
   const dir = tempDir(t)
   const checkout = path.join(dir, 'checkout')
   fs.mkdirSync(checkout)
@@ -116,6 +116,7 @@ function makeHarness(t, { numbers = [7], capacity = 1, lifecycleGate = null } = 
     try { return execFileSync('git', ['-C', worktree, 'rev-parse', 'HEAD'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim() } catch { return null }
   }
   const { capacityService } = createCapacityService(ctx, {
+    pendingFirstReview,
     multiRepo: { allSpaceRepos: s => [s.repo], repositoryKey: repo => repo.remote.host + '/' + repo.remote.owner + '/' + repo.remote.repo },
     store: { getSpace: () => space },
     intakeStore: { listTakeovers: () => structuredClone(intakes) },
@@ -258,6 +259,22 @@ test('a completed round that only announces a next step is recalled to the ORIGI
   assert.equal(h.prompted.length, 2)
 })
 
+test('the ordinary resume queue waits for the exact candidate being checked for first review', async t => {
+  let candidate
+  const h = makeHarness(t, { pendingFirstReview: (record, head) => record.number === 7 && head === candidate })
+  await h.capacityService.tick()
+  h.settleLatest(7)
+  candidate = h.commit(7, 'feat: candidate waiting for review')
+  const waiting = await h.capacityService.start()
+  assert.ok(waiting.skipped.some(item => item.reason === 'review-pending'), JSON.stringify(waiting.skipped))
+  assert.equal(h.prompted.length, 1)
+  assert.equal(h.recordOf(7).seats.length, 1)
+  candidate = null
+  const unlocked = await h.capacityService.start()
+  await Promise.all(unlocked.pending)
+  assert.equal(h.prompted[1]?.requestId, 'hive-resume-7-1')
+})
+
 test('a recalled executor that does real work becomes a normal resume round, not another omission recall', async (t) => {
   const h = makeHarness(t)
   await h.capacityService.tick()
@@ -302,6 +319,9 @@ test('a task waiting for a seat is requeued, skipped as capacity (never nudged d
   const heldRecord = h.recordOf(firstNumber)
   assert.equal(heldRecord.handoffRecall.status, 'requested')
   assert.equal(heldRecord.seats.length, 1, 'not holding a seat while waiting for capacity')
+  const before = h.recallRequests.length
+  await h.supervision.scan('manual', { now: Date.parse(heldRecord.handoffRecall.requestedAt) - 20000 })
+  assert.equal(h.recallRequests.length, before, 'a scan started before this request cannot act on it')
   const skipped = await h.capacityService.tick()
   assert.ok(skipped.skipped.some(item => item.key.endsWith('#' + firstNumber) && item.reason === 'capacity'), JSON.stringify(skipped.skipped))
   h.settleLatest(otherNumber)

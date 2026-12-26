@@ -1998,8 +1998,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         supervision?.noteChange()
         if (method === 'releaseSeat' && result?.released === true && result?.record?.id && autoReviewCoordinator) {
           const executionId = result.record.id
-          Promise.resolve()
-            .then(() => autoReviewCoordinator.noteSettled(executionId))
+          autoReviewCoordinator.noteSettled(executionId)
             .then(outcome => {
               if (outcome && ['queued', 'replaced'].includes(outcome.status)) {
                 try { svc('logger')?.info?.(`dsh-ghost-hive: auto review ${outcome.status} for ${outcome.issueKey} candidate ${outcome.candidateCommit ?? outcome.candidate?.commit ?? ''}`) } catch { /* logger optional */ }
@@ -2022,6 +2021,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     Object.assign(capacity, createCapacityService(scope, {
       deliveryReuse,
       reviewPool,
+      pendingFirstReview: (execution, head) => autoReviewCoordinator?.hasPendingCandidate(execution, head) === true,
       multiRepo: { allSpaceRepos, repositoryKey },
       store,
       intakeStore,

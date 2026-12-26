@@ -267,6 +267,15 @@ test('requests outside the receiver write scope are escalated to the manager ins
     assert.ok(escalation)
     assert.equal(escalation.request.sessionId, 'session-manager')
     assert.match(escalation.request.content[0].text, /^\[HIVE-EXCHANGE-ESCALATION\] /)
+    const data = { id: 'manager-message', source: { kind: 'user', rpcId: escalation.request.requestId }, content: structuredClone(escalation.request.content) }
+    const inbox = { type: 'agent/inbox/spliced', seq: 10, data: { inserted: [data] } }
+    const user = { type: 'user/message', seq: 11, data }
+    const filter = (events, target = 'session-manager') => f.service.withoutDeliveries(events, target, f.spaceId)
+    assert.deepEqual(filter([inbox, user]), [inbox])
+    assert.deepEqual(filter([user]), [user])
+    assert.deepEqual(filter([inbox, user], 'session-exec-a'), [inbox, user])
+    data.content[0].text += ' altered'
+    assert.deepEqual(filter([inbox, user]), [inbox, user])
     assert.deepEqual(f.calls.filter(call => call.type === 'preset'), [])
     assert.equal(JSON.stringify({ space: f.store.getSpace(f.spaceId), record: f.execB }), before)
   } finally { fs.rmSync(f.root, { recursive: true, force: true }) }

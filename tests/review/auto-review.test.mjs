@@ -181,6 +181,7 @@ test('a dirty settled worktree keeps durable pending review with its reason and 
   assert.equal(arrived.status, 'queued')
   assert.equal(arrived.deferred, true)
   assert.equal(arrived.reasonCode, 'WORKTREE_DIRTY')
+  assert.equal(f.coordinator.hasPendingCandidate(item.execution, item.second), false, 'an unverified dirty checkout cannot block ordinary work forever')
   const workKey = 'review:' + item.execution.issueKey
   const pending = f.pool.snapshot()
   assert.equal(pending.occupancy, 0)
@@ -391,6 +392,8 @@ test('full review capacity retains pending work with a reason and starts exactly
   assert.equal(snap.occupancy, 1)
   assert.equal(f.reviewStore.list().some(review => review.executionId === f.items[1].execId), false)
   assert.equal(snap.entries.find(entry => entry.executionId === f.items[1].execId).status, 'queued')
+  assert.equal(f.coordinator.hasPendingCandidate(f.items[1].execution, f.items[1].second), true)
+  assert.equal(f.coordinator.hasPendingCandidate(f.items[1].execution, 'a'.repeat(40)), false, 'another commit is not held by an old pending review')
   const waiting = snap.waitingDetail.find(item => item.workKey === 'review:' + f.items[1].execution.issueKey)
   assert.equal(waiting.reasonCode, 'review-capacity-full')
   assert.match(waiting.reason, /审查名额已满/)

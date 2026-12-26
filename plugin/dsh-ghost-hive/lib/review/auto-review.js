@@ -499,5 +499,15 @@ export function createAutoReviewCoordinator({
     return { ok: true, requeued, started }
   }
 
-  return { noteSettled, startEntry, retryPending, resumePending, selectOrCreateReviewer }
+  // noteSettled takes this per-issue lock synchronously, before Git inspection.
+  // An unverified candidate must not permanently hold the ordinary resume lane.
+  function hasPendingCandidate(execution, head) {
+    const workKey = workKeyOf(execution.issueKey)
+    if (locks.has('arrival:' + workKey)) return true
+    return reviewPool.snapshot().entries.some(entry => entry.executionId === execution.id && entry.workKey === workKey
+      && entry.auto === true && ['queued', 'starting', 'running'].includes(entry.status)
+      && entry.candidate?.commit && entry.candidate.commit === head)
+  }
+
+  return { noteSettled, hasPendingCandidate, startEntry, retryPending, resumePending, selectOrCreateReviewer }
 }

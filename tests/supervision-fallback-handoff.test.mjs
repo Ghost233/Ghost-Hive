@@ -228,6 +228,36 @@ test('unit service: active close never calls local patrol, skips periodic timer,
   assert.equal(observeCalls.length, 0)
 })
 
+test('offline supervision rechecks the exact execution round before routing a completion contradiction to Sol', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hive-late-result-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const fx = buildTargetFixture(root, { number: 55 })
+  let current = fx.record
+  let observations = 0
+  const calls = []
+  const service = createSupervisionService({
+    stateDir: path.join(root, 'state'),
+    intakeStore: { listTakeovers: () => [fx.intake] },
+    executionStore: { list: () => [current], getByIssue: () => current },
+    worktreeStore: { getByIssue: () => fx.worktree },
+    spaces: { getSpace: () => ({ id: 'space-1', lifecycle: { state: 'active' } }) },
+    nativeServices: { workspaceRegistry: fx.registry },
+    supervisionSessions: { observe: async () => {
+      observations++
+      current = structuredClone(current)
+      current.status = 'settled'
+      current.seats[0].status = 'released'
+      return { status: 'unavailable', reason: 'target-history-changed-during-compaction' }
+    } },
+    diagnosis: { observeAnomaly: async input => { calls.push(input) } },
+    config: { enabled: true, provider: SUPERVISOR_SELECTION.provider, model: SUPERVISOR_SELECTION.model },
+    timers: { setTimeout: () => ({ unref() {} }), clearTimeout() {} },
+  })
+  await service.scan('manual')
+  assert.equal(observations, 1)
+  assert.equal(calls.length, 0, 'a stale holding-seat observation must not trigger diagnosis after the seat settles')
+})
+
 test('unit service: accidental offline only hands clear anomaly, never periodic Sol patrol, and respects space pause', async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hive119-unit-online-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))

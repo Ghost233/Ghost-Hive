@@ -452,7 +452,13 @@ function resolveTests({ record, tests, nativeTestRuns }) {
     }
     const matches = nativeTestRuns.filter(run => run && run.command === command && (entry.nativeSeq === undefined || run.seq === entry.nativeSeq))
     if (matches.length === 0) throw new ReviewError('TEST_EVIDENCE_UNVERIFIED', `第 ${index + 1} 条测试找不到对应的原生运行：${command}`)
-    if (matches.length > 1) throw new ReviewError('TEST_EVIDENCE_AMBIGUOUS', `第 ${index + 1} 条测试对应多次原生运行，请给出 nativeSeq：${command}`)
+    if (matches.length > 1) {
+      const choices = matches.filter(run => run.sessionId === currentExecutorId && run.head === record.currentCandidate.commit
+        && run.headBefore === run.head && run.statusBefore === '' && canonical(run.cwd) === expectedPath
+        && Number.isSafeInteger(run.seq) && Number.isSafeInteger(run.exitCode) && run.exitCode >= 0 && run.exitCode <= 255)
+        .map(run => `nativeSeq=${run.seq}（退出码 ${run.exitCode}）`)
+      throw new ReviewError('TEST_EVIDENCE_AMBIGUOUS', `第 ${index + 1} 条测试对应多次原生运行，请给出 nativeSeq：${command}。${choices.join('、')}`)
+    }
     const run = matches[0]
     if (run.sessionId !== currentExecutorId) throw new ReviewError('TEST_EVIDENCE_FOREIGN_SESSION', `第 ${index + 1} 条测试来自会话 ${run.sessionId}，不是当前有效执行会话 ${currentExecutorId}。`)
     if (canonical(run.cwd) !== expectedPath) throw new ReviewError('TEST_EVIDENCE_FOREIGN_WORKTREE', `第 ${index + 1} 条测试不在候选工作树运行（${run.cwd}）。`)
