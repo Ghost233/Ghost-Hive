@@ -311,6 +311,10 @@ export function createDiagnosisService({
         await sleep(Math.max(1, Math.min(requestOptions.pollMs, deadline - Date.now())))
       }
       if (!ended) return failPending('diagnosis-turn-timeout', { verdict: null, grounded: false, code: 'diagnosis-turn-timeout', error: { code: 'diagnosis-turn-timeout', message: '诊断会话未在时限内完成。' } })
+      const endKind = fresh.find(event => event.type === 'turn/end')?.data?.reason?.kind
+      if (endKind && endKind !== 'completed') {
+        return failPending('diagnosis-turn-' + endKind, { verdict: null, grounded: false, code: 'diagnosis-turn-' + endKind, error: { code: 'diagnosis-turn-' + endKind, message: '诊断回合未正常完成，保留待诊断请求。' } })
+      }
       const reply = fresh.filter(event => event.type === 'assistant/message').map(event => messageText(event.data?.message ?? event.data)).filter(Boolean).join('\n').slice(-MAX_TEXT)
       const parsed = parseDiagnosisReply(reply)
       const reads = inspectDiagnosisReads(fresh, targetPath)

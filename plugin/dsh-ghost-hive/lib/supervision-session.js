@@ -280,6 +280,10 @@ export function createSupervisionSessionService({ stateDir, services, store = nu
         persist(next => { next.relations[key].updatedAt = at; next.relations[key].lastTurn = { at, requestId: request, status: 'timeout', compressed: false } })
         return { status: 'unavailable', reason: 'supervisor-turn-timeout', sessionId, reused: !created, at, prompted: true }
       }
+      const endKind = fresh.find(event => event.type === 'turn/end')?.data?.reason?.kind
+      if (endKind && endKind !== 'completed') {
+        return { status: 'unavailable', reason: 'supervisor-turn-' + endKind, sessionId, reused: !created, at, prompted: true }
+      }
       const assistantText = fresh.filter(event => event.type === 'assistant/message').map(event => messageText(event.data?.message ?? event.data)).filter(Boolean).join('\n').slice(-MAX_RESPONSE_CHARS)
       const parsed = parseSupervisionReply(assistantText)
       const verified = inspectFileReadEvidence(fresh, targetPath, candidates)

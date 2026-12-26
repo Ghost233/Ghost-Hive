@@ -138,7 +138,7 @@ function makeHost(t, options = {}) {
       }
       const reply = replyFor(kind, kind === 'diagnosis' ? diagnosisAttempt : supervisorAttempt, request)
       append(session, 'assistant/message', { message: { content: [{ type: 'text', text: reply }] } })
-      append(session, 'turn/end')
+      append(session, 'turn/end', { reason: { kind: options.endKind ?? 'completed' } })
       return { accepted: true }
     },
     async rename(request) { calls.rename.push(clone(request)); return { title: request.title, seq: 0 } },
@@ -378,6 +378,13 @@ test('missing Sol model configuration stays pending instead of silently using th
   assert.equal(stored.diagnosis.lastAttempt.code, 'diagnosis-model-not-configured')
   assert.deepEqual(resolveDiagnosisConfig({ supervisorProvider: 'magpie-responses', supervisorModel: 'codex/gpt-6-luna' }), { provider: '', model: '', timeoutMs: undefined })
   assert.deepEqual(resolveDiagnosisConfig({ diagnosis: { provider: 'sol-provider', model: 'sol-model', timeoutMs: 1234 } }), { provider: 'sol-provider', model: 'sol-model', timeoutMs: 1234 })
+})
+
+test('an error after a diagnosis reply must never forward a partial solution', async t => {
+  const f = makeHost(t, { endKind: 'error' })
+  const out = await f.diagnosis.observeDeviation({ task: f.task, result: f.deviation(['one', 'two']), targetInput: f.targetInput })
+  assert.equal(out.status, 'diagnosis-pending')
+  assert.equal(f.calls.injected.length, 0)
 })
 
 test('a Sol reply without grounded successful worktree read evidence is not escalated as a completed no-solution diagnosis', async t => {

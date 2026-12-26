@@ -70,7 +70,7 @@ function makeFixture(options = {}) {
         ? 'VERDICT=deviation\nEVIDENCE=已读目标工作树的实现文件\nFINDING=REQ-001 要求测试证据，但 EVID-001 说明尚没有测试输出。'
         : '继续沿用上一轮判断：VERDICT=deviation\nEVIDENCE=EVID-001 仍未附测试输出\nFINDING=上一轮指出的 REQ-001 对 EVID-001 的偏离仍成立。')
       append(session, 'assistant/message', { message: { content: [{ type: 'text', text: typeof reply === 'function' ? reply(promptCount, request) : reply }] } })
-      append(session, 'turn/end')
+      append(session, 'turn/end', { reason: { kind: options.endKind ?? 'completed' } })
       void target
       return { accepted: true }
     },
@@ -180,6 +180,13 @@ test('an existing supervisor detached from the target workspace is never prompte
   assert.equal(result.reason, 'supervisor-workspace-membership-lost')
   assert.equal(f.calls.prompt.length, 1)
   assert.equal(f.calls.compactNow.length, 1)
+})
+
+test('an aborted supervisor turn cannot report aligned even after reading the file', async t => {
+  const f = makeFixture({ endKind: 'aborted', reply: 'VERDICT=aligned' })
+  t.after(() => fs.rmSync(f.root, { recursive: true, force: true }))
+  const result = await f.service.observe(f.target)
+  assert.equal(result.status, 'unavailable')
 })
 
 test('an aligned claim without successful required file reads is unverifiable, not normal', async t => {

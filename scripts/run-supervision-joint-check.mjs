@@ -186,6 +186,8 @@ function buildOverlay({ stateDir, documents, checkoutAlpha, alphaId, controlToke
     '    supervisorProvider: "hive-dispatch-mock"',
     '    supervisorModel: "mock-b"',
     '    supervisorTimeoutMs: 15000',
+    // Exercise real staggered timers within the integration test window.
+    '    supervisorFallbackMs: 10000',
     '    supervision:',
     '      enabled: ' + (!enabled),
     '      provider: "hive-dispatch-mock"',
@@ -481,7 +483,12 @@ async function main() {
     await setMock({ supervisor: '503' })
     const logBeforeOff = readJsonLines(supervisionLog).length
     await realEvent(alphaItem.issueKey, '意外 503 阶段真实事件 1')
-    s = await waitUntil('offline after 503', async () => { const next = await snap(host); return allEqual(next, 'offline') ? next : null }, 40_000, 400)
+    s = await waitUntil('Alpha offline after 503', async () => {
+      const next = await snap(host)
+      const alpha = next.supervisionLedger.find(entry => entry.issueKey === alphaItem.issueKey)
+      evidence.outage = { statuses: statuses(next), alpha: alpha?.status, error: alpha?.lastError, checks: alpha?.checks?.length }
+      return allEqual(next, 'offline') && alpha?.status === 'unavailable' ? next : null
+    }, 40_000, 400)
     const entryOff1 = s.supervisionLedger.find(e => e.issueKey === alphaItem.issueKey)
     const openIds1 = entryOff1.interruptions.filter(i => i.status === 'open').map(i => i.id)
     const iid = openIds1[0]
