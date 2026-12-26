@@ -79,6 +79,7 @@ import { createDeliveryReuseService } from './lib/reuse/delivery-reuse.js'
 import { openStartAuthorizationStore } from './lib/permission/start-policy-store.js'
 import { createStartAuthorization } from './lib/start/authorization.js'
 import { createStartModelAuthorizer } from './lib/start/model.js'
+import { createMergeModelAuthorizer } from './lib/authorization/merge-model.js'
 import { registerStartAuthorizationCommand } from './lib/start/command.js'
 import { openLifecycleGate, describeInFlight, reconcileDisableWindow, settingsDigest, diffSettings, bindResumeAuthorization, manualResumeWithAuthorization, authorizeGlobalOperator } from './lib/lifecycle-gate.js'
 import { routeStandaloneReviewResult, assertStandaloneOwner, assertStandaloneReviewCaller, buildStandaloneOwnerHandoffInstruction } from './lib/standalone/index.js'
@@ -731,6 +732,14 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       },
       timeoutMs: config?.startAuthorizationTimeoutMs,
     }),
+  })
+  const mergeAuthorizationModel = createMergeModelAuthorizer({
+    llm: () => svc('llm'),
+    getSelection: () => {
+      const selection = config?.startAuthorizationModel
+      return selection && typeof selection === 'object' ? selection : null
+    },
+    timeoutMs: config?.startAuthorizationTimeoutMs,
   })
   const capacity = { capacityBackfill: null, capacityService: null }
   let diagnosticsService = null
@@ -2612,7 +2621,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       return approveFinalMergeFromNative({
         agent: exec.agent, listSpaces: () => store.listSpaces().filter(space => canActInSpace(space.id)),
         workspaceRegistry: ctx.workspaceRegistry, intakeStore, executionStore, reviewStore, releaseStore, finalMergeStore,
-        mergeAdapter: mergeAdapter(), iterationStore, exec: execFileAsync,
+        mergeAdapter: mergeAdapter(), iterationStore, exec: execFileAsync, authorizationStore: startAuthorizationStore,
       })
     },
   }))
@@ -2637,7 +2646,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       return mergeApprovedFinal({
         space, intake, intakeStore, executionStore, reviewStore, releaseStore, finalMergeStore,
         mergeAdapter: mergeAdapter(), issueAdapter: issueAdapter(), targetBranch: space.repo?.devBranch?.name,
-        iterationStore, exec: execFileAsync,
+        iterationStore, exec: execFileAsync, authorizationStore: startAuthorizationStore, authorizeMergeModel: mergeAuthorizationModel,
       })
     },
   }))

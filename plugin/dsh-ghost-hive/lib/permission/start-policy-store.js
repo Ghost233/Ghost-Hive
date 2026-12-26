@@ -2,12 +2,18 @@
 // mutator: only the slash-command handler calls the mutation methods below.
 import fs from 'node:fs'
 import path from 'node:path'
-import { START_MODES, START_ACTIONS, normalizeStartPolicy, normalizeStartScope, isStartAllowTarget, isStartAction } from '../authorization/start-policy.js'
+import { START_MODES, START_ACTIONS, normalizeStartPolicy, normalizeStartScope, isStartAllowTarget, isStartAction, isMergeAllowTarget, isStartRepoKey, isStartTaskKey } from '../authorization/start-policy.js'
 
 const VERSION = 1
 const HISTORY_LIMIT = 200
 const error = (code, message) => Object.assign(new Error(message), { code })
 const isPlain = value => Boolean(value) && typeof value === 'object' && !Array.isArray(value)
+const isAllowedTarget = (action, target) => action === 'merge'
+  ? isMergeAllowTarget(target)
+  : (isStartRepoKey(target) || isStartTaskKey(target))
+const allowInvalidMessage = action => action === 'merge'
+  ? '合入白名单只接受完整 host/owner/repo@目标分支（精确到分支，不含空白或 @）；裸仓名或任务键不授予合入权。'
+  : '开工白名单只接受完整 host/owner/repo 或 host/owner/repo#编号。'
 const actionOf = options => {
   const action = options?.action
   if (action === undefined || action === null) return null
@@ -139,9 +145,9 @@ export function openStartAuthorizationStore({ filePath } = {}) {
       })
     },
     addAllow(position, allowTarget, options = {}) {
-      if (!isStartAllowTarget(allowTarget)) throw error('START_POLICY_ALLOW_INVALID', '开工白名单只接受完整 host/owner/repo 或 host/owner/repo#编号。')
       const { scope, id } = normalizeStartScope(position?.scope, position?.id)
       const action = actionOf(options)
+      if (!isAllowedTarget(action, allowTarget)) throw error('START_POLICY_ALLOW_INVALID', allowInvalidMessage(action))
       return mutate(next => {
         const target = action ? actionRule(next, { scope, id }, action, true) : entryFor(next, { scope, id }, true)
         if (!Array.isArray(target.allowlist)) target.allowlist = []
@@ -150,9 +156,9 @@ export function openStartAuthorizationStore({ filePath } = {}) {
       })
     },
     removeAllow(position, allowTarget, options = {}) {
-      if (!isStartAllowTarget(allowTarget)) throw error('START_POLICY_ALLOW_INVALID', '开工白名单只接受完整 host/owner/repo 或 host/owner/repo#编号。')
       const { scope, id } = normalizeStartScope(position?.scope, position?.id)
       const action = actionOf(options)
+      if (!isAllowedTarget(action, allowTarget)) throw error('START_POLICY_ALLOW_INVALID', allowInvalidMessage(action))
       return mutate(next => {
         let target = null
         if (action) target = actionRule(next, { scope, id }, action, false)
@@ -179,7 +185,7 @@ export function openStartAuthorizationStore({ filePath } = {}) {
       })
     },
     recordManualDecision({ issueKey, fingerprint, decision, recordedAt }) {
-      if (!isStartAllowTarget(issueKey) || !issueKey.includes('#')) throw error('START_POLICY_TARGET_INVALID', '人工决定必须对应完整工单标识。')
+      if (!isStartTaskKey(issueKey)) throw error('START_POLICY_TARGET_INVALID', '人工决定必须对应完整工单标识。')
       if (!['approved', 'rejected'].includes(decision)) throw error('START_POLICY_DECISION_INVALID', '人工决定只接受 approved 或 rejected。')
       if (typeof fingerprint !== 'string' || fingerprint === '') throw error('START_POLICY_SOURCE_REQUIRED', '缺少经核实的用户开工来源。')
       return mutate(next => {

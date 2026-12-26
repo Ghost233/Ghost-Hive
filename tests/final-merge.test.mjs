@@ -13,6 +13,10 @@ import { openFinalMergeStore } from '../plugin/dsh-ghost-hive/lib/final-merge-st
 import { startIndependentReview, submitReviewRound } from '../plugin/dsh-ghost-hive/lib/review.js'
 import { requestFinalPr } from '../plugin/dsh-ghost-hive/lib/release.js'
 import { approveFinalMerge, approveFinalMergeFromNative, mergeApprovedFinal, finalMergeGate, parseApprovalInstruction, parseApprovalFields, readNativeApprovalTurn } from '../plugin/dsh-ghost-hive/lib/final-merge.js'
+import { openStartAuthorizationStore } from '../plugin/dsh-ghost-hive/lib/permission/start-policy-store.js'
+import { createStartAuthorizationCommandHandler } from '../plugin/dsh-ghost-hive/lib/start/command.js'
+import { evaluateMergePolicy, matchMergeAllowlist } from '../plugin/dsh-ghost-hive/lib/authorization/merge-policy.js'
+import { createMergeModelAuthorizer } from '../plugin/dsh-ghost-hive/lib/authorization/merge-model.js'
 
 const execFileAsync = promisify(execFile)
 const BRANCH = 'issue/38-release'
@@ -1136,4 +1140,427 @@ test('FM-31 重开、后续人工关单或候选前进时不会复用历史关�
   assert.equal(scene.finalMergeStore.list().at(-1).id, record.id)
   assert.equal(adapter.calls.merge.length, 1)
   assert.equal(adapter.calls.closeIssue.length, 1)
+})
+
+
+// —— #123: single independent issue delivery authorization by target branch and candidate ——
+function policyHarness(scene) {
+  const store = openStartAuthorizationStore({ filePath: path.join(scene.root, 'state', 'start-authorization.json') })
+  const command = createStartAuthorizationCommandHandler({ store, authorization: { history: () => [], pending: () => [] } })
+  const run = async rawInput => {
+    const result = await command({ rawInput })
+    return result
+  }
+  const ok = async rawInput => {
+    const result = await run(rawInput)
+    assert.equal(result.kind, 'success', result.text)
+    return result
+  }
+  return { store, command, run, ok }
+}
+
+async function readyScene(t) {
+  const scene = await makeScene(t)
+  const candidate = await commitFile(scene.worktree, 'feature.js', 'export const ok = true\n', 'feat: policy candidate')
+  await scene.passReviewAt()
+  const release = await scene.deliverFinalPr()
+  return { scene, candidate, release, adapter: scene.adapterFor() }
+}
+
+const policyOverrides = (docs, extra = {}) => ({ authorizationStore: docs.store, ...extra })
+
+test('FM-P1 manual 档：预设策略为默认人工确认，没有真人逐候选批准不得合入；真人批准仍有效', async t => {
+  const { scene, adapter } = await readyScene(t)
+  const docs = policyHarness(scene)
+  assert.equal(docs.store.policy().global.mode, 'manual')
+  await assert.rejects(scene.merge(adapter, { overrides: policyOverrides(docs) }), error => error.code === 'APPROVAL_REQUIRED')
+  assert.equal(adapter.calls.merge.length, 0)
+  assert.equal(adapter.calls.closeIssue.length, 0)
+  assert.equal(scene.finalMergeStore.list().length, 0)
+  const approved = await scene.approve(adapter)
+  assert.equal(approved.record.approval.source.kind, 'native-user-turn')
+  const merged = await scene.merge(adapter, { overrides: policyOverrides(docs) })
+  assert.equal(merged.merged, true)
+  assert.equal(merged.closed, true)
+  assert.equal(adapter.calls.merge.length, 1)
+})
+
+test('FM-P2 allowlist 精确到仓与目标分支：关页后产生的候选凭有效预设策略自动核权、合入并核实回执，不伪造用户发言', async t => {
+  const { scene, candidate, release, adapter } = await readyScene(t)
+  const docs = policyHarness(scene)
+  await docs.ok('/hive-start-auth set global merge allowlist')
+  await docs.ok('/hive-start-auth allow global merge github.com/acme-org/service@main')
+  assert.deepEqual(docs.store.policy().global.actions.merge.allowlist, ['github.com/acme-org/service@main'])
+  const targetBefore = await scene.remoteTargetHead()
+  const result = await scene.merge(adapter, { overrides: policyOverrides(docs) })
+  assert.equal(result.merged, true)
+  assert.equal(result.closed, true)
+  assert.equal(result.held, false)
+  assert.equal(result.record.mergeAuthorized, false)
+  assert.equal(result.record.approval.candidateCommit, candidate)
+  assert.equal(result.record.approval.targetBranch, TARGET)
+  assert.equal(result.record.approval.source.kind, 'preset-policy')
+  assert.equal(result.record.approval.source.policyRevision, docs.store.revision())
+  assert.equal(result.record.approval.source.mode, 'allowlist')
+  assert.equal(result.record.approval.source.reason, 'allowlist-hit')
+  assert.equal(result.record.approval.source.allowlistMatch.matched, 'github.com/acme-org/service@main')
+  assert.equal(result.record.approval.source.sessionId, undefined, '预设策略授权不得伪装成用户回合')
+  assert.equal(result.record.approval.source.seq, undefined)
+  assert.equal(result.record.approval.source.evidence.releaseId, release.id)
+  assert.equal(result.record.approval.source.evidence.prNumber, release.pullRequest.number)
+  assert.match(result.record.approval.source.evidence.reviewId, /^review-/)
+  assert.equal(result.record.approval.approvedBy, 'alice')
+  const mergeCommit = result.record.merge.headAfter
+  assert.notEqual(mergeCommit, candidate)
+  assert.equal(await scene.remoteTargetHead(), mergeCommit)
+  await git(scene.repo, ['fetch', scene.remote, 'refs/heads/main:refs/remotes/origin/main'])
+  const parents = (await execFileAsync('git', ['-C', scene.repo, 'rev-parse', mergeCommit + '^1', mergeCommit + '^2'])).stdout.trim().split('\n')
+  assert.deepEqual(parents, [targetBefore, candidate])
+  assert.equal(scene.issues.get(scene.intake.number).state, 'closed')
+  assert.equal(adapter.calls.merge.length, 1)
+  assert.equal(adapter.calls.closeIssue.length, 1)
+  assert.ok(result.record.receipts.some(item => item.phase === 'merge' && item.state === 'confirmed' && item.head === mergeCommit))
+  assert.ok(result.record.receipts.some(item => item.phase === 'close' && item.state === 'confirmed'))
+  assert.equal(finalMergeGate(result.record).allowed, false)
+})
+
+test('FM-P3 allowlist 不串用：其他分支、裸仓名、任务键、相似仓名都不命中；分支目标只接受 merge 动作', async t => {
+  const { scene, adapter } = await readyScene(t)
+  const docs = policyHarness(scene)
+  assert.equal((await docs.run('/hive-start-auth allow global start github.com/acme-org/service@main')).kind, 'error', 'start 动作不接受分支限定白名单')
+  assert.equal((await docs.run('/hive-start-auth allow global merge github.com/acme-org/service')).kind, 'error', 'merge 动作必须有目标分支')
+  assert.equal((await docs.run('/hive-start-auth allow global merge github.com/acme-org/service@main@extra')).kind, 'error')
+  assert.throws(() => docs.store.addAllow({ scope: 'global' }, 'github.com/acme-org/service', { action: 'merge' }), error => error.code === 'START_POLICY_ALLOW_INVALID')
+  const repoKey = scene.intake.repoKey
+  const allowlist = [repoKey, repoKey + '#38', 'github.com/acme-org/service@release', 'github.com/acme-org/other@main', 'github.com/acme-org/service@mainline', 'github.com/acme-org/service-other@main']
+  assert.deepEqual(matchMergeAllowlist(repoKey, 'main', allowlist), { hit: false, matched: null, kind: null })
+  assert.deepEqual(matchMergeAllowlist(repoKey, 'main', [...allowlist, 'github.com/acme-org/service@main']), { hit: true, matched: 'github.com/acme-org/service@main', kind: 'branch' })
+  await docs.ok('/hive-start-auth set global merge allowlist')
+  await docs.ok('/hive-start-auth allow global merge github.com/acme-org/service@release')
+  const cross = await evaluateMergePolicy({ store: docs.store, repoKey, issueKey: repoKey + '#38', spaceId: scene.space.id, targetBranch: 'main', candidateCommit: await scene.head() })
+  assert.equal(cross.effect, 'confirm')
+  assert.equal(cross.reason, 'allowlist-miss')
+  assert.equal(cross.evidence.allowlistMatch.hit, false)
+  const release = await evaluateMergePolicy({ store: docs.store, repoKey, issueKey: repoKey + '#38', spaceId: scene.space.id, targetBranch: 'release', candidateCommit: await scene.head() })
+  assert.equal(release.effect, 'allow', '同仓另一目标分支的精确规则只匹配自己的分支')
+  assert.equal(release.reason, 'allowlist-hit')
+  await assert.rejects(scene.merge(adapter, { overrides: policyOverrides(docs) }), error => error.code === 'APPROVAL_REQUIRED')
+  assert.equal(adapter.calls.merge.length, 0)
+  assert.equal(adapter.calls.closeIssue.length, 0)
+  assert.equal(scene.finalMergeStore.list().length, 0)
+})
+
+test('FM-P4 model 档：白名单命中不调模型；未命中由合并授权模型判断，允许才合入、拒绝/不确定/故障交人工', async t => {
+  {
+    const { scene, adapter } = await readyScene(t)
+    const docs = policyHarness(scene)
+    await docs.ok('/hive-start-auth set global merge model')
+    const calls = []
+    const authorizeMergeModel = async input => { calls.push(input); return { decision: 'allow', reason: 'candidate reviewed', provider: 'fixture', model: 'merge-judge' } }
+    const result = await scene.merge(adapter, { overrides: policyOverrides(docs, { authorizeMergeModel }) })
+    assert.equal(result.merged, true)
+    assert.equal(result.closed, true)
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0].repoKey, scene.intake.repoKey)
+    assert.equal(calls[0].targetBranch, TARGET)
+    assert.equal(calls[0].candidateCommit, result.record.approval.candidateCommit)
+    assert.equal(calls[0].policy.mode, 'model')
+    assert.equal(calls[0].evidence.reviewId !== null, true)
+    assert.equal(result.record.approval.source.kind, 'preset-policy')
+    assert.equal(result.record.approval.source.mode, 'model')
+    assert.equal(result.record.approval.source.reason, 'model-approved')
+    assert.deepEqual({ decision: result.record.approval.source.model.decision, provider: result.record.approval.source.model.provider }, { decision: 'allow', provider: 'fixture' })
+  }
+  for (const [name, reply, expectedCode] of [['deny', { decision: 'deny', reason: 'unsafe' }, 'MERGE_POLICY_DENIED'], ['uncertain', { decision: 'uncertain', reason: 'need human' }, 'APPROVAL_REQUIRED'], ['throw', Object.assign(new Error('model broken'), { code: 'llm-error' }), 'APPROVAL_REQUIRED']]) {
+    const { scene, adapter } = await readyScene(t)
+    const docs = policyHarness(scene)
+    await docs.ok('/hive-start-auth set global merge model')
+    const authorizeMergeModel = async () => { if (reply instanceof Error) throw reply; return reply }
+    await assert.rejects(scene.merge(adapter, { overrides: policyOverrides(docs, { authorizeMergeModel }) }), error => error.code === expectedCode, name)
+    assert.equal(adapter.calls.merge.length, 0, name + ' 不得写远端合入')
+    assert.equal(adapter.calls.closeIssue.length, 0, name + ' 不得关单')
+    assert.equal(scene.finalMergeStore.list().length, 0, name + ' 不得登记为已授权')
+  }
+  {
+    const { scene, adapter } = await readyScene(t)
+    const docs = policyHarness(scene)
+    await docs.ok('/hive-start-auth set global merge model')
+    await docs.ok('/hive-start-auth allow global merge github.com/acme-org/service@main')
+    let called = 0
+    const authorizeMergeModel = async () => { called += 1; return { decision: 'deny', reason: 'must not be called' } }
+    const result = await scene.merge(adapter, { overrides: policyOverrides(docs, { authorizeMergeModel }) })
+    assert.equal(called, 0)
+    assert.equal(result.record.approval.source.reason, 'allowlist-hit')
+    assert.equal(result.closed, true)
+  }
+})
+
+test('FM-P5 full 档自动核权，但明确禁止优先且人工确认不能覆盖；其他动作许可与命令白名单都不授予合入权', async t => {
+  {
+    const { scene, adapter } = await readyScene(t)
+    const docs = policyHarness(scene)
+    await docs.ok('/hive-start-auth set global merge full')
+    let called = 0
+    const result = await scene.merge(adapter, { overrides: policyOverrides(docs, { authorizeMergeModel: async () => { called += 1; return { decision: 'deny' } } }) })
+    assert.equal(called, 0)
+    assert.equal(result.merged, true)
+    assert.equal(result.closed, true)
+    assert.equal(result.record.approval.source.reason, 'full-authorization')
+    assert.equal(result.record.approval.source.mode, 'full')
+  }
+  {
+    const { scene, adapter } = await readyScene(t)
+    const docs = policyHarness(scene)
+    const approved = await scene.approve(adapter)
+    assert.equal(approved.record.approval.source.kind, 'native-user-turn')
+    await docs.ok('/hive-start-auth set global merge full')
+    await docs.ok('/hive-start-auth forbid global merge')
+    await assert.rejects(scene.merge(adapter, { overrides: policyOverrides(docs) }), error => error.code === 'MERGE_FORBIDDEN_BY_POLICY')
+    assert.equal(adapter.calls.merge.length, 0)
+    assert.equal(adapter.calls.closeIssue.length, 0)
+  }
+  {
+    const { scene, adapter } = await readyScene(t)
+    const docs = policyHarness(scene)
+    await docs.ok('/hive-start-auth set global merge full')
+    await docs.ok('/hive-start-auth forbid global merge')
+    await assert.rejects(scene.approve(adapter, { overrides: policyOverrides(docs) }), error => error.code === 'MERGE_FORBIDDEN_BY_POLICY')
+    assert.equal(scene.finalMergeStore.list().length, 0, '禁止时不得登记人工批准')
+    await assert.rejects(scene.merge(adapter, { overrides: policyOverrides(docs) }), error => error.code === 'MERGE_FORBIDDEN_BY_POLICY')
+    assert.equal(adapter.calls.merge.length, 0)
+  }
+  {
+    const { scene, adapter } = await readyScene(t)
+    const docs = policyHarness(scene)
+    await docs.ok('/hive-start-auth set global start full')
+    const denied = await scene.merge(adapter, { overrides: policyOverrides(docs, { commandAllowlist: ['git merge', 'gh pr merge'], commandPolicy: { merge: 'allowed' }, commandApproval: { allowed: true } }) })
+      .then(() => null, error => error)
+    assert.equal(denied?.code, 'APPROVAL_REQUIRED')
+    assert.equal(adapter.calls.merge.length, 0)
+  }
+})
+
+test('FM-P6 提交变化废止旧批准：先拒绝夹带，补验并更新最终 PR 后按当前预设策略重新评估；仍为 manual 则继续要真人批准', async t => {
+  const scene = await makeScene(t)
+  const docs = policyHarness(scene)
+  const candidateA = await commitFile(scene.worktree, 'feature.js', 'export const ok = true\n', 'feat: candidate A')
+  await scene.passReviewAt()
+  await scene.deliverFinalPr()
+  const adapter = scene.adapterFor()
+  const approvedA = await scene.approve(adapter, { seq: 910 })
+  assert.equal(approvedA.record.approval.candidateCommit, candidateA)
+  const candidateB = await commitFile(scene.worktree, 'feature.js', 'export const ok = 2\n', 'feat: candidate B')
+  assert.notEqual(candidateB, candidateA)
+  await assert.rejects(scene.merge(adapter, { overrides: policyOverrides(docs) }), error => ['CANDIDATE_MOVED_SINCE_APPROVAL', 'EVIDENCE_NOT_USABLE', 'REVIEW_CANDIDATE_MISMATCH'].includes(error.code))
+  assert.equal(adapter.calls.merge.length, 0)
+  assert.equal(scene.finalMergeStore.getActiveByIssue(scene.intake.repoKey, 38).approval.candidateCommit, candidateA)
+  await scene.passReviewAt()
+  const delivery = makePrAdapter({ remote: scene.remote, registry: scene.registry })
+  const updated = await requestFinalPr({
+    space: scene.space, intake: scene.intake, intakeStore: scene.intakeStore, executionStore: scene.executionStore,
+    reviewStore: scene.reviewStore, releaseStore: scene.releaseStore,
+    deliveryAdapter: delivery, targetBranch: TARGET, evidenceGate: null, exec: scene.sceneExec,
+  })
+  assert.equal(updated.updated, true)
+  const moved = await scene.merge(adapter, { overrides: policyOverrides(docs) }).then(() => null, error => error)
+  assert.equal(moved?.code, 'CANDIDATE_MOVED_SINCE_APPROVAL', 'manual 下新候选不能沿用旧批准')
+  assert.equal(adapter.calls.merge.length, 0)
+  await docs.ok('/hive-start-auth set global merge allowlist')
+  await docs.ok('/hive-start-auth allow global merge github.com/acme-org/service@main')
+  const result = await scene.merge(adapter, { overrides: policyOverrides(docs) })
+  assert.equal(result.merged, true)
+  assert.equal(result.closed, true)
+  assert.equal(result.record.approval.candidateCommit, candidateB)
+  assert.equal(result.record.approval.source.kind, 'preset-policy')
+  const records = scene.finalMergeStore.list()
+  const old = records.find(item => item.id === approvedA.record.id)
+  assert.equal(old.status, 'superseded')
+  assert.equal(old.approval.candidateCommit, candidateA)
+  assert.equal(old.supersededBy, result.record.id)
+  assert.equal(adapter.calls.merge.length, 1)
+})
+
+test('FM-P7 写入前复核：策略在检查期间收紧立即阻止合入（零写），恢复精确许可后才成功', async t => {
+  const { scene, adapter } = await readyScene(t)
+  const docs = policyHarness(scene)
+  await docs.ok('/hive-start-auth set global merge full')
+  const realReadProtection = adapter.readProtection.bind(adapter)
+  let changed = false
+  adapter.readProtection = async request => {
+    if (!changed) { changed = true; await docs.ok('/hive-start-auth set global merge manual') }
+    return realReadProtection(request)
+  }
+  await assert.rejects(scene.merge(adapter, { overrides: policyOverrides(docs) }), error => error.code === 'PRESET_AUTHORITY_REVOKED')
+  assert.equal(adapter.calls.merge.length, 0, '策略收紧后不得进入远端合入写入')
+  assert.equal(adapter.calls.closeIssue.length, 0)
+  const active = scene.finalMergeStore.getActiveByIssue(scene.intake.repoKey, 38)
+  assert.equal(active.status, 'approved')
+  assert.equal(active.pendingWrite, null)
+  assert.equal(active.approval.source.kind, 'preset-policy')
+  await assert.rejects(scene.merge(adapter, { overrides: policyOverrides(docs) }), error => error.code === 'PRESET_AUTHORITY_REVOKED')
+  assert.equal(adapter.calls.merge.length, 0)
+  await docs.ok('/hive-start-auth forbid global merge')
+  await assert.rejects(scene.merge(adapter, { overrides: policyOverrides(docs) }), error => error.code === 'MERGE_FORBIDDEN_BY_POLICY')
+  assert.equal(adapter.calls.merge.length, 0)
+  await docs.ok('/hive-start-auth unforbid global merge')
+  await docs.ok('/hive-start-auth set global merge allowlist')
+  await docs.ok('/hive-start-auth allow global merge github.com/acme-org/service@main')
+  const result = await scene.merge(adapter, { overrides: policyOverrides(docs) })
+  assert.equal(result.merged, true)
+  assert.equal(result.closed, true)
+  assert.equal(adapter.calls.merge.length, 1)
+})
+
+test('FM-P8 full 档下审查失败（测试失败）与检查/保护失败均不合入；通过后才写并核实回执', async t => {
+  {
+    const scene = await makeScene(t)
+    const candidate = await commitFile(scene.worktree, 'feature.js', 'export const ok = true\n', 'feat: failing-test candidate')
+    const started = await startIndependentReview({
+      space: scene.space, intake: scene.intake, executionStore: scene.executionStore, reviewStore: scene.reviewStore,
+      sessionController: scene.sessionController, executionId: scene.executionId,
+      reviewer: { sessionId: 'session-reviewer' }, requirements: scene.requirements,
+    })
+    const failedRun = await scene.nativeRun({ exitCode: 1, command: 'node --test' })
+    const failed = await submitReviewRound({
+      reviewStore: scene.reviewStore, reviewId: started.record.id, reviewerSessionId: 'session-reviewer',
+      axes: completedAxes(), findings: [], tests: [{ command: 'node --test' }], nativeTestRuns: [failedRun], skills: [],
+    })
+    assert.equal(failed.round.verdict, 'fail')
+    assert.notEqual(failed.record.status, 'passed')
+    const delivery = makePrAdapter({ remote: scene.remote, registry: scene.registry })
+    await assert.rejects(requestFinalPr({
+      space: scene.space, intake: scene.intake, intakeStore: scene.intakeStore, executionStore: scene.executionStore,
+      reviewStore: scene.reviewStore, releaseStore: scene.releaseStore,
+      deliveryAdapter: delivery, targetBranch: TARGET, evidenceGate: null, exec: scene.sceneExec,
+    }))
+    assert.equal(scene.registry.length, 0, '测试失败不得创建最终 PR')
+    assert.equal(scene.releaseStore.getActiveByIssue(scene.intake.repoKey, scene.intake.number), undefined)
+    void candidate
+  }
+  {
+    const { scene, adapter } = await readyScene(t)
+    void adapter
+    const docs = policyHarness(scene)
+    await docs.ok('/hive-start-auth set global merge full')
+    const protection = { required_status_checks: { strict: false, contexts: ['ci'] } }
+    const unreadable = scene.adapterFor({ protection: new Error('fixture: rules unavailable') })
+    const heldUnreadable = await scene.merge(unreadable, { overrides: policyOverrides(docs) })
+    assert.equal(heldUnreadable.reason, 'PROTECTION_UNPROVED')
+    assert.equal(unreadable.calls.merge.length, 0)
+    const failing = scene.adapterFor({ protection, checks: [{ name: 'ci', conclusion: 'failure' }] })
+    const heldChecks = await scene.merge(failing, { overrides: policyOverrides(docs) })
+    assert.equal(heldChecks.reason, 'PROTECTION_CHECK_UNSATISFIED')
+    assert.equal(failing.calls.merge.length, 0)
+    assert.equal(failing.calls.closeIssue.length, 0)
+    const passing = scene.adapterFor({ protection, checks: [{ name: 'ci', conclusion: 'success' }] })
+    const done = await scene.merge(passing, { overrides: policyOverrides(docs) })
+    assert.equal(done.merged, true)
+    assert.equal(done.closed, true)
+    assert.equal(passing.calls.merge.length, 1)
+    assert.ok(done.record.receipts.some(item => item.phase === 'merge' && item.state === 'confirmed'))
+    assert.ok(done.record.receipts.some(item => item.phase === 'close' && item.state === 'confirmed'))
+  }
+})
+
+test('FM-P9 合并授权模型适配器：只判断精确仓/目标/候选，返回 allow/deny/uncertain；不可用或畸形回执失败关闭', async () => {
+  const reqs = []
+  const reply = { text: '{"decision":"allow","reason":"reviewed evidence"}' }
+  const client = {
+    async *stream(request) {
+      reqs.push(request)
+      yield { type: 'text-delta', text: reply.text }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    },
+  }
+  const authorizer = createMergeModelAuthorizer({ llm: () => client, getSelection: () => ({ provider: 'fixture-provider', model: 'fixture-model' }) })
+  const input = {
+    repoKey: 'github.com/acme-org/service', issueKey: 'github.com/acme-org/service#38', spaceId: 'space-1',
+    targetBranch: 'main', candidateCommit: 'a'.repeat(40),
+    policy: { mode: 'model', modeSource: 'global', modeSourceRule: 'global:action' },
+    evidence: { reviewId: 'review-1', reviewRound: 1, releaseId: 'release-1', prNumber: 12, targetHead: 'b'.repeat(40) },
+  }
+  const allowed = await authorizer(input)
+  assert.equal(allowed.decision, 'allow')
+  assert.equal(allowed.provider, 'fixture-provider')
+  assert.equal(allowed.model, 'fixture-model')
+  assert.equal(reqs.length, 1)
+  assert.match(reqs[0].system, /MERGE/i)
+  assert.equal(reqs[0].provider, 'fixture-provider')
+  assert.equal(reqs[0].model, 'fixture-model')
+  const prompt = reqs[0].messages[0].content[0].text
+  assert.match(prompt, /github\.com\/acme-org\/service/)
+  assert.match(prompt, /"targetBranch":"main"/)
+  assert.match(prompt, /"candidateCommit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"/)
+  reply.text = '{"decision":"uncertain","reason":"insufficient evidence"}'
+  assert.equal((await authorizer(input)).decision, 'uncertain')
+  reply.text = String.fromCharCode(96).repeat(3) + 'json\n{"decision":"deny","reason":"policy mismatch"}\n' + String.fromCharCode(96).repeat(3)
+  assert.equal((await authorizer(input)).decision, 'deny')
+  reply.text = 'not-json'
+  assert.deepEqual([(await authorizer(input)).decision, (await authorizer(input)).reason], ['uncertain', 'invalid-response'])
+  const unavailable = createMergeModelAuthorizer({ llm: () => null, getSelection: () => null })
+  const off = await unavailable(input)
+  assert.deepEqual([off.decision, off.reason], ['uncertain', 'model-unavailable'])
+})
+
+
+test('FM-P10 模型判定调用中策略被收紧：过期 allow 不得复用，最后一个 await 后同步复核并零远端写入', async t => {
+  const { scene, adapter } = await readyScene(t)
+  const docs = policyHarness(scene)
+  await docs.ok('/hive-start-auth set global merge model')
+  const remoteBefore = await scene.remoteTargetHead()
+  const realReadProtection = adapter.readProtection.bind(adapter)
+  let bumped = false
+  adapter.readProtection = async request => {
+    if (!bumped) {
+      bumped = true
+      // 保持 merge=model 不变，只改动策略修订：迫使写前复核重新调用模型。
+      await docs.ok('/hive-start-auth forbid global merge')
+      await docs.ok('/hive-start-auth unforbid global merge')
+    }
+    return realReadProtection(request)
+  }
+  const calls = []
+  const authorizeMergeModel = async input => {
+    calls.push(input)
+    if (calls.length === 2) await docs.ok('/hive-start-auth set global merge manual')
+    return { decision: 'allow', reason: calls.length === 1 ? 'first allow' : 'stale allow', provider: 'fixture', model: 'merge-judge' }
+  }
+  await assert.rejects(scene.merge(adapter, { overrides: policyOverrides(docs, { authorizeMergeModel }) }), error => error.code === 'PRESET_AUTHORITY_REVOKED')
+  assert.equal(calls.length, 2, '写前复核应重新调用模型，但撤销后的过期 allow 不得被复用')
+  assert.equal(adapter.calls.merge.length, 0, '策略收紧后不得写远端合入')
+  assert.equal(adapter.calls.closeIssue.length, 0, '策略收紧后不得关单')
+  assert.equal(await scene.remoteTargetHead(), remoteBefore, '远端目标分支不得变化')
+  assert.equal(scene.issues.get(scene.intake.number).state, 'open')
+  assert.equal(scene.finalMergeStore.getActiveByIssue(scene.intake.repoKey, 38)?.pendingWrite ?? null, null, '不得留下合入写封条')
+  await assert.rejects(scene.merge(adapter, { overrides: policyOverrides(docs, { authorizeMergeModel }) }), error => error.code === 'PRESET_AUTHORITY_REVOKED')
+  assert.equal(adapter.calls.merge.length, 0)
+})
+
+test('FM-P11 最后一次 Git 读候选期间策略被撤销：写前同步复核禁止与修订，零远端写入', async t => {
+  for (const [name, command, expectedCode] of [
+    ['收紧为 manual', '/hive-start-auth set global merge manual', 'PRESET_AUTHORITY_REVOKED'],
+    ['明确禁止', '/hive-start-auth forbid global merge', 'MERGE_FORBIDDEN_BY_POLICY'],
+  ]) {
+    const { scene, adapter } = await readyScene(t)
+    const docs = policyHarness(scene)
+    await docs.ok('/hive-start-auth set global merge full')
+    const remoteBefore = await scene.remoteTargetHead()
+    const baseExec = scene.sceneExec
+    let headReads = 0
+    const revokingExec = async (file, args, options) => {
+      if (file === 'git' && args.includes('rev-parse') && args.includes('HEAD')) {
+        headReads += 1
+        if (headReads === 3) await docs.ok(command)
+      }
+      return baseExec(file, args, options)
+    }
+    await assert.rejects(scene.merge(adapter, { overrides: policyOverrides(docs, { exec: revokingExec }) }),
+      error => error.code === expectedCode, name + ' 应以 ' + expectedCode + ' 拒绝')
+    assert.equal(headReads, 3, name + ' 必须在最后一次读候选 HEAD 期间撤销')
+    assert.equal(adapter.calls.merge.length, 0, name + ' 不得写远端合入')
+    assert.equal(adapter.calls.closeIssue.length, 0, name + ' 不得关单')
+    assert.equal(await scene.remoteTargetHead(), remoteBefore, name + ' 远端目标分支不得变化')
+    assert.equal(scene.issues.get(scene.intake.number).state, 'open')
+    assert.equal(scene.finalMergeStore.getActiveByIssue(scene.intake.repoKey, 38)?.pendingWrite ?? null, null, name + ' 不得留下合入写封条')
+  }
 })

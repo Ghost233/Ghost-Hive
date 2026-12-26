@@ -21,6 +21,8 @@ const MODES = new Set(START_MODES)
 const ACTIONS = new Set(START_ACTIONS)
 const REPO_RE = /^[A-Za-z0-9.-]+\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/
 const TASK_RE = /^[A-Za-z0-9.-]+\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+#[1-9][0-9]*$/
+// #123 merge allowlists are branch-exact: a repo-only or task-only entry never authorizes a merge.
+const MERGE_ALLOW_RE = /^([A-Za-z0-9.-]+\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)@([^\s@]+)$/
 const NON_EMPTY = value => typeof value === 'string' && value.trim() !== '' && !/\s/.test(value.trim())
 const isPlain = value => Boolean(value) && typeof value === 'object' && !Array.isArray(value)
 const error = (code, message) => Object.assign(new Error(message), { code })
@@ -29,7 +31,15 @@ const DISPLAY_MODE = { manual: '人工确认', allowlist: '白名单', model: '�
 export const isStartAction = value => typeof value === 'string' && ACTIONS.has(value)
 export const isStartRepoKey = value => typeof value === 'string' && REPO_RE.test(value)
 export const isStartTaskKey = value => typeof value === 'string' && TASK_RE.test(value)
-export const isStartAllowTarget = value => isStartRepoKey(value) || isStartTaskKey(value)
+export const isMergeAllowTarget = value => typeof value === 'string' && MERGE_ALLOW_RE.test(value)
+export function mergeAllowTarget(repoKey, targetBranch) {
+  if (!isStartRepoKey(repoKey)) throw error('START_POLICY_ALLOW_INVALID', '合入白名单仓库必须是完整 host/owner/repo 标识。')
+  if (typeof targetBranch !== 'string' || targetBranch === '' || /[\s@]/.test(targetBranch)) throw error('START_POLICY_ALLOW_INVALID', '合入白名单必须写明精确目标分支（不含空白或 @）。')
+  return repoKey + '@' + targetBranch
+}
+// Branch-qualified merge entries are preserved by policy normalization; start matching
+// still only accepts exact issue or repository keys, so a branch entry never grants start.
+export const isStartAllowTarget = value => isStartRepoKey(value) || isStartTaskKey(value) || isMergeAllowTarget(value)
 
 export function normalizeStartScope(scope, id) {
   if (!START_SCOPES.includes(scope)) throw error('START_POLICY_SCOPE_INVALID', `未知开工授权作用域：${scope}`)

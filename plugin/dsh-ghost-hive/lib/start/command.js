@@ -1,7 +1,7 @@
 // Human-only /hive-start-auth entry (#104/#106). Registered as a native slash command,
 // never as a model-visible tool. Agent guidance can only point the user here.
 import { DISPLAY_MODE } from './authorization.js'
-import { ACTION_POLICY_PRIORITY, START_MODES, START_SCOPES, START_ACTIONS, isStartAction, isStartRepoKey, isStartTaskKey, normalizeStartScope, describeActionPolicyResolution } from '../authorization/start-policy.js'
+import { ACTION_POLICY_PRIORITY, START_MODES, START_SCOPES, START_ACTIONS, isStartAction, isStartRepoKey, isStartTaskKey, isMergeAllowTarget, normalizeStartScope, describeActionPolicyResolution } from '../authorization/start-policy.js'
 
 const USAGE = [
   '用法：/hive-start-auth show',
@@ -14,6 +14,7 @@ const USAGE = [
   '　　/hive-start-auth confirm|reject <host/owner/repo#编号>',
   '范围：global、space:<空间ID>、repo:<host/owner/repo>、task:<host/owner/repo#编号>',
   '动作：' + START_ACTIONS.join('、') + '；省略作用对象即该范围的默认设置。',
+  'merge 动作的白名单必须精确到目标分支：<host/owner/repo>@<目标分支>；裸仓名或任务键不授予合入权。',
 ].join('\n')
 
 const labelWhere = position => position.scope === 'global' ? 'global' : `${position.scope}:${position.id}`
@@ -69,16 +70,21 @@ export function parseStartAuthorizationCommand(rawInput) {
       if (rest.length !== 2 && rest.length !== 3) return { error: `格式：/hive-start-auth ${verb} <范围> [动作|default] <host/owner/repo[#编号]>` }
       const position = parsePosition(rest[0])
       let target
+      let policyAction = null
       if (rest.length === 2) target = rest[1]
       else {
-        const policyAction = parseActionOrDefault(rest[1])
+        policyAction = parseActionOrDefault(rest[1])
         if (policyAction === undefined) return { error: `动作只接受 ${START_ACTIONS.join('、')} 或 default。` }
         target = rest[2]
-        if (!isStartRepoKey(target) && !isStartTaskKey(target)) return { error: '白名单目标必须是完整的 host/owner/repo 或 host/owner/repo#编号，不支持前缀或通配符。' }
-        return { action: verb, position, target, policyAction }
       }
-      if (!isStartRepoKey(target) && !isStartTaskKey(target)) return { error: '白名单目标必须是完整的 host/owner/repo 或 host/owner/repo#编号，不支持前缀或通配符。' }
-      return { action: verb, position, target }
+      if (policyAction === 'merge') {
+        if (!isMergeAllowTarget(target)) return { error: '合入白名单目标必须精确到仓与目标分支：<host/owner/repo>@<目标分支>，不支持裸仓名、任务键、前缀或通配符。' }
+      } else if (!isStartRepoKey(target) && !isStartTaskKey(target)) {
+        return { error: policyAction === null
+          ? '白名单目标必须是完整的 host/owner/repo 或 host/owner/repo#编号（merge 动作须写 host/owner/repo@目标分支），不支持前缀或通配符。'
+          : '白名单目标必须是完整的 host/owner/repo 或 host/owner/repo#编号，不支持分支限定、前缀或通配符。' }
+      }
+      return policyAction === null ? { action: verb, position, target } : { action: verb, position, target, policyAction }
     }
     if (verb === 'explain') {
       if (rest.length < 1 || rest.length > 3) return { error: '格式：/hive-start-auth explain [动作] <host/owner/repo#编号> [space:<空间ID>]' }
