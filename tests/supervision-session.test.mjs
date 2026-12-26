@@ -132,6 +132,62 @@ test('creates one read-only supervisor in the target workspace and reports a gro
   assert.equal(f.store.load().relations['executor:executor-1@' + fs.realpathSync(f.targetPath)].turns.length, 1)
 })
 
+for (const verdict of ['aligned', 'deviation']) {
+  test(`unreadable target history after supervisor compaction cannot confirm ${verdict}`, async t => {
+    const f = makeFixture({ reply: `VERDICT=${verdict}\nEVIDENCE=read src/feature.js\nFINDING=missing test` })
+    t.after(() => fs.rmSync(f.root, { recursive: true, force: true }))
+    const read = f.controller.events
+    f.controller.events = async request => {
+      if (request.address.sessionId === f.target.id && f.calls.compactNow.length) throw Error('target unavailable')
+      return read(request)
+    }
+    const result = await f.service.observe(f.target)
+    assert.equal(result.status, 'unverified')
+    assert.equal(result.reason, 'target-history-unavailable-after-compaction')
+    assert.equal(result.rawVerdict, verdict)
+    assert.equal(result.targetUnchangedDuringCompaction, null)
+    assert.equal(result.compression.compacted, true)
+    assert.equal(f.service.relation(result.key).turns.at(-1).status, 'unverified')
+  })
+}
+
+test('a transient target read failure is recoverable only with a matching retry snapshot', async t => {
+  const f = makeFixture()
+  t.after(() => fs.rmSync(f.root, { recursive: true, force: true }))
+  const read = f.controller.events
+  let attempts = 0
+  f.controller.events = async request => {
+    if (request.address.sessionId === f.target.id && f.calls.compactNow.length && ++attempts === 1) throw Error('transient')
+    return read(request)
+  }
+  const result = await f.service.observe(f.target)
+  assert.equal(attempts, 2)
+  assert.equal(result.targetUnchangedDuringCompaction, true)
+  assert.equal(result.status, 'deviation')
+  assert.equal(f.calls.compactNow.length, 1)
+})
+
+test('concurrent target activity is distinguished from rewritten history without accepting stale findings', async t => {
+  const f = makeFixture()
+  t.after(() => fs.rmSync(f.root, { recursive: true, force: true }))
+  const compact = f.services.compaction.compactNow
+  const history = f.sessions.get(f.target.id).events
+  f.services.compaction.compactNow = async (...args) => {
+    const result = await compact(...args)
+    if (f.calls.compactNow.length === 2) history[0].data = { changed: true }
+    const type = f.calls.compactNow.length === 3 ? 'compaction/start' : 'step/start'
+    history.push({ seq: history.at(-1).seq + 1, type, data: {} })
+    return result
+  }
+  for (const reason of ['target-history-advanced-during-compaction', 'target-history-changed-during-compaction', 'target-history-changed-during-compaction']) {
+    const result = await f.service.observe(f.target)
+    assert.equal(result.status, 'unverified')
+    assert.equal(result.reason, reason)
+    assert.equal(result.targetUnchangedDuringCompaction, false)
+    assert.equal(f.service.relation(result.key).turns.at(-1).reason, reason)
+  }
+})
+
 test('the same target in a different space starts a separate supervisor and retains original ownership', async t => {
   const f = makeFixture()
   t.after(() => fs.rmSync(f.root, { recursive: true, force: true }))

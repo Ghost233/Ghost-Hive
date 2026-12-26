@@ -366,10 +366,11 @@ export function createSupervisionSessionService({ stateDir, services, store = nu
       // Compression is a native maintenance operation on the supervisor Agent only.
       let targetBeforeCompaction = null
       let targetAfterCompaction = null
-      let targetUnchanged = null
+      let beforeSnapshot = null
       let compression = { compacted: false, agentSessionId: sessionId, error: null, compactionId: null, startSeq: null, summarySeq: null, endSeq: null }
       try {
         targetBeforeCompaction = target.sessionId ? await eventsOf(controller, target.sessionId) : []
+        beforeSnapshot = JSON.stringify(targetBeforeCompaction)
         const engine = s.compaction ?? s.get?.('compaction') ?? null
         if (!engine || typeof engine.compactNow !== 'function') {
           compression.error = 'native-compaction-unavailable'
@@ -380,16 +381,30 @@ export function createSupervisionSessionService({ stateDir, services, store = nu
           } else compression.error = 'native-compaction-returned-no-result'
         }
         targetAfterCompaction = target.sessionId ? await eventsOf(controller, target.sessionId) : []
-        targetUnchanged = JSON.stringify(targetBeforeCompaction) === JSON.stringify(targetAfterCompaction)
       } catch (error) {
         compression.error = String(error?.message ?? error).slice(0, 300)
-        try { targetAfterCompaction = target.sessionId ? await eventsOf(controller, target.sessionId) : [] ; targetUnchanged = JSON.stringify(targetBeforeCompaction) === JSON.stringify(targetAfterCompaction) } catch { targetUnchanged = null }
+        try { targetAfterCompaction = target.sessionId ? await eventsOf(controller, target.sessionId) : [] }
+        catch { targetAfterCompaction = null }
       }
       const after = await eventsOf(controller, sessionId)
       const compactionObserved = compression.compacted && after.some(event => event.type === 'compaction/end' && event.seq === compression.endSeq)
       if (compression.compacted && !compactionObserved) { compression.compacted = false; compression.error = 'native-compaction-end-not-observed' }
-      if (targetUnchanged === false) { status = 'unverified'; reason = 'target-history-changed-during-compaction' }
-      else if (!compression.compacted || !compactionObserved) { status = 'unverified'; reason = 'supervisor-compaction-unverified' }
+      // Only identical snapshots authorize a verdict. An active target may have
+      // appended work while the supervisor's own context was compacted.
+      const targetUnchanged = beforeSnapshot === null || targetAfterCompaction === null
+        ? null : targetBeforeCompaction.length === targetAfterCompaction.length && beforeSnapshot === JSON.stringify(targetAfterCompaction)
+      if (targetUnchanged === false) {
+        const count = targetBeforeCompaction.length
+        const advanced = targetAfterCompaction.length > count
+          && beforeSnapshot === JSON.stringify(targetAfterCompaction.slice(0, count))
+          && targetAfterCompaction.every((event, i, rows) => i < count || (event.seq > (rows[i - 1]?.seq ?? -1)
+            && !event.type.startsWith('compaction/')))
+        status = 'unverified'
+        reason = advanced ? 'target-history-advanced-during-compaction' : 'target-history-changed-during-compaction'
+      } else if (targetUnchanged === null && compression.compacted) {
+        status = 'unverified'
+        reason = 'target-history-unavailable-after-compaction'
+      } else if (!compression.compacted || !compactionObserved) { status = 'unverified'; reason = 'supervisor-compaction-unverified' }
       const turn = { at, requestId: request, continuation, rawVerdict: parsed.verdict, classification: status === 'unverified' ? (parsed.verdict ?? null) : status, status, reason, response: assistantText, evidence, targetUnchangedDuringCompaction: targetUnchanged, compression, supervisorBaselineSeq: baselineSeq, supervisorAfterSeq: after.reduce((max, event) => Number.isSafeInteger(event.seq) ? Math.max(max, event.seq) : max, 0), targetBeforeSeq: targetBeforeCompaction?.at(-1)?.seq ?? null, targetAfterSeq: targetAfterCompaction?.at(-1)?.seq ?? null }
       persist(next => {
         const saved = next.relations[key]
