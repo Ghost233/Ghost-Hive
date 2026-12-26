@@ -1,6 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
+import path from 'node:path'
+import { openWorkRecordStore } from '../../plugin/dsh-ghost-hive/lib/work-record/store.js'
 import { buildOwnerDeliveryScene, MANAGER_SESSION, OWNER_ALPHA, OWNER_BETA, OWNER_GAMMA } from '../fixtures/owner-delivery-scene.mjs'
 import { openMainSettleStore, MainSettleStoreError } from '../../plugin/dsh-ghost-hive/lib/main-settle-store.js'
 import { authorizeRepoDeliveryByPreset, deliverApprovedRepo, settleMainIssue } from '../../plugin/dsh-ghost-hive/lib/main-settle.js'
@@ -722,4 +724,70 @@ test('验收2+5写前复核: reloadSpace 旧负责人替换、deliverApprovedRep
   assert.equal(scene.closeMainCalls().length, 0)
   assert.equal(scene.mainIssueState(), 'open')
   assert.equal(scene.mergeCallsFor('alpha').length, 1)
+})
+
+
+test('#216 真实注册负责人交付工具：旧已核实记录不掩盖当前必要待补记录，必要记录缺失零合入', { timeout: 240000 }, async t => {
+  let childKey, repoKey, spaceId
+  const scene = await makeScene(t, {
+    businessNames: ['alpha'],
+    beforeApply: ({ repos, space }) => {
+      spaceId = space.id
+      repoKey = repos.alpha.repoKey
+      childKey = repoKey + '#' + repos.alpha.childNumber
+      const temp = path.dirname(repos.alpha.remote)
+      const store = openWorkRecordStore(path.join(temp, 'state', 'work-records.json'))
+      const base = { spaceId, issueKey: childKey, ref: { key: childKey, repoKey }, node: 'execution', role: 'executor', kind: 'execution', title: '交付前执行记录', summary: '当前必要记录。', markdown: 'ghost-hive-work-record v1 issue=' + childKey + '\ncurrent record', createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() }
+      // Seeded fixture already contains an older verified execution record. A newer necessary pending record must win.
+      store.save({ ...base, workKey: 'wr-aaaaaaaaaaaaaaaa', status: 'deferred', gap: { code: 'github-unavailable', message: '当前必要评论尚未写入。' } })
+    },
+  })
+  await allowRepo(scene, 'alpha')
+  const blocked = await scene.callOrganize({ main: scene.mainRef }, OWNER_ALPHA)
+  const blockedRow = rowOf(blocked, repoKey)
+  assert.equal(blockedRow.status, 'held', JSON.stringify(blockedRow))
+  assert.equal(blockedRow.code, 'DELIVERY_RECORDS_REQUIRED')
+  assert.equal(scene.mergeCallsFor('alpha').length, 0, '必要记录待补时真实合入为零')
+  const record = scene.readMainStore().getActiveByRepo({ spaceId, mainKey: 'github.com/acme-org/service', mainNumber: 60, repoKey })
+  assert.ok(!record || record.status === 'approved', '不得留下合入写封条或 delivered 假象')
+})
+
+test('#216 真实注册负责人交付工具：回执写入失败保留真实合入，恢复后只补回执不重放合入', { timeout: 240000 }, async t => {
+  const scene = await makeScene(t, { businessNames: ['alpha'] })
+  await allowRepo(scene, 'alpha')
+  const repoKey = scene.repos.alpha.repoKey
+  const previousMode = process.env.HIVE_FAKE_GH_MODE
+  try {
+    process.env.HIVE_FAKE_GH_MODE = 'comment-fail'
+    const pending = await scene.callOrganize({ main: scene.mainRef }, OWNER_ALPHA)
+    const pendingRow = rowOf(pending, repoKey)
+    assert.equal(pendingRow.status, 'delivered')
+    assert.equal(pendingRow.delivered, true)
+    assert.ok(pendingRow.mergeCommit)
+    assert.equal(pendingRow.archivePending, true)
+    assert.equal(pendingRow.archive.ready, false)
+    assert.equal(pending.overallStatus, 'archive-pending')
+    assert.equal(pending.closed, false)
+    assert.equal(scene.mergeCallsFor('alpha').length, 1)
+    const realRecord = scene.readMainStore().getActiveByRepo({ spaceId: scene.spaceId, mainKey: 'github.com/acme-org/service', mainNumber: 60, repoKey })
+    assert.equal(realRecord.status, 'delivered')
+
+    process.env.HIVE_FAKE_GH_MODE = 'ok'
+    const resumed = await scene.callOrganize({ main: scene.mainRef }, OWNER_ALPHA)
+    const resumedRow = rowOf(resumed, repoKey)
+    assert.equal(resumedRow.status, 'delivered')
+    assert.equal(resumedRow.reused, true)
+    assert.equal(resumedRow.archive.ready, true)
+    assert.equal(resumedRow.archivePending, false)
+    const receipts = openWorkRecordStore(path.join(scene.stateDir, 'work-records.json')).list().filter(row => row.action === 'merge')
+    assert.equal(receipts.length, 1)
+    assert.equal(receipts[0].role, 'owner')
+    assert.equal(receipts[0].createdBy, OWNER_ALPHA)
+    assert.equal(receipts[0].source.binding.repoKey, repoKey)
+    assert.equal(resumed.overallStatus, 'awaiting-manager-acceptance')
+    assert.equal(scene.mergeCallsFor('alpha').length, 1, '补齐回执只读复用真实交付，不重复合入')
+  } finally {
+    if (previousMode === undefined) delete process.env.HIVE_FAKE_GH_MODE
+    else process.env.HIVE_FAKE_GH_MODE = previousMode
+  }
 })

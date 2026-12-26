@@ -1169,6 +1169,35 @@ async function readyScene(t) {
 
 const policyOverrides = (docs, extra = {}) => ({ authorizationStore: docs.store, ...extra })
 
+test('#216 独立单：合入前必要记录待补时零合入，补齐后只合入一次', async t => {
+  const { scene, adapter } = await readyScene(t)
+  await scene.approve(adapter)
+  let mergeGatePayload = null
+  const blocked = await scene.merge(adapter, { overrides: { beforeMerge: async payload => { mergeGatePayload = payload; return { allow: false, reason: 'DELIVERY_RECORDS_MISSING', readiness: { ready: false, pending: [{ kind: 'work-record', node: 'review', status: 'deferred' }] } } } } })
+  assert.equal(mergeGatePayload.intake.repoKey + '#' + mergeGatePayload.intake.number, 'github.com/acme-org/service#38')
+  assert.equal(blocked.merged, false); assert.equal(blocked.held, true); assert.equal(blocked.reason, 'DELIVERY_RECORDS_MISSING'); assert.equal(blocked.readiness.ready, false)
+  assert.equal(blocked.record.status, 'approved'); assert.equal(blocked.record.pendingWrite, null)
+  assert.equal(adapter.calls.merge.length, 0); assert.equal(adapter.calls.closeIssue.length, 0)
+  const completed = await scene.merge(adapter, { overrides: { beforeMerge: async () => ({ allow: true }) } })
+  assert.equal(completed.merged, true); assert.equal(completed.closed, true); assert.equal(adapter.calls.merge.length, 1); assert.equal(adapter.calls.closeIssue.length, 1)
+})
+
+test('#216 独立单：合入后回执待补保留成功事实，只补回执后再关单且绝不重放合入', async t => {
+  const { scene, adapter } = await readyScene(t)
+  await scene.approve(adapter)
+  let closeGatePayload = null
+  const merged = await scene.merge(adapter, { overrides: { beforeClose: async payload => { closeGatePayload = payload; return { allow: false, reason: 'DELIVERY_ARCHIVE_PENDING', readiness: { ready: false, archive: { ready: false, status: 'deferred' } } } } } })
+  assert.equal(closeGatePayload.intake.repoKey + '#' + closeGatePayload.intake.number, 'github.com/acme-org/service#38')
+  assert.equal(closeGatePayload.record.id, merged.record.id)
+  assert.equal(merged.merged, true); assert.equal(merged.closed, false); assert.equal(merged.held, true); assert.equal(merged.reason, 'DELIVERY_ARCHIVE_PENDING'); assert.equal(merged.record.status, 'merged')
+  assert.equal(adapter.calls.merge.length, 1); assert.equal(adapter.calls.closeIssue.length, 0)
+  assert.equal((await scene.finalMergeStore.list())[0].status, 'merged')
+  const resumed = await scene.merge(adapter, { overrides: { beforeClose: async () => ({ allow: true }) } })
+  assert.equal(resumed.merged, true); assert.equal(resumed.closed, true); assert.equal(resumed.record.status, 'closed'); assert.equal(adapter.calls.merge.length, 1); assert.equal(adapter.calls.closeIssue.length, 1)
+  const again = await scene.merge(adapter)
+  assert.equal(again.closed, true); assert.equal(again.reused, true); assert.equal(adapter.calls.merge.length, 1); assert.equal(adapter.calls.closeIssue.length, 1)
+})
+
 test('FM-P1 manual 档：预设策略为默认人工确认，没有真人逐候选批准不得合入；真人批准仍有效', async t => {
   const { scene, adapter } = await readyScene(t)
   const docs = policyHarness(scene)
@@ -1502,6 +1531,20 @@ test('FM-P9 合并授权模型适配器：只判断精确仓/目标/候选，返
   assert.deepEqual([off.decision, off.reason], ['uncertain', 'model-unavailable'])
 })
 
+
+test('#216 核档期间禁止合入时不写封条也不发起合入', async t => {
+  const { scene, adapter } = await readyScene(t)
+  const docs = policyHarness(scene)
+  await docs.ok('/hive-start-auth set global merge full')
+  const beforeMerge = async () => {
+    await docs.ok('/hive-start-auth forbid global merge')
+    return { allow: true }
+  }
+  await assert.rejects(scene.merge(adapter, { overrides: policyOverrides(docs, { beforeMerge }) }), error => error.code === 'MERGE_FORBIDDEN_BY_POLICY')
+  assert.equal(adapter.calls.merge.length, 0)
+  assert.equal(adapter.calls.closeIssue.length, 0)
+  assert.equal(scene.finalMergeStore.getActiveByIssue(scene.intake.repoKey, 38)?.pendingWrite ?? null, null)
+})
 
 test('FM-P10 模型判定调用中策略被收紧：过期 allow 不得复用，最后一个 await 后同步复核并零远端写入', async t => {
   const { scene, adapter } = await readyScene(t)

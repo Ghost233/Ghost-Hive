@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { parseIssueReference } from '../github-issue.js'
 import { workspaceDirectory } from '../workspace.js'
-import { allSpaceRepos } from '../multi-repo.js'
+import { allSpaceRepos, repositoryKey } from '../multi-repo.js'
 
 function parseWorkReference(raw) {
   const text = String(raw ?? '').trim()
@@ -89,8 +89,10 @@ function boundRoleBindings(options, ref, context, sessionId) {
   if (isCurrentExecutor(execution, intake, sessionId)) {
     bindings.push({ role: 'execution', source: { role: 'execution', sessionId, binding: { type: 'execution', spaceId: space.id, executionId: execution.id } } })
   }
-  if (repo?.owner?.sessionId === sessionId) {
-    bindings.push({ role: 'owner', source: { role: 'owner', sessionId, binding: { type: 'owner', spaceId: space.id, repoKey: ref.repoKey, ownerId: repo.owner.id ?? null } } })
+  const ownerKey = context.mergeRepoKey ?? ref.repoKey
+  const ownerRepo = ownerKey === ref.repoKey ? repo : allSpaceRepos(space).find(item => repositoryKey(item) === ownerKey)
+  if (ownerRepo?.owner?.sessionId === sessionId) {
+    bindings.push({ role: 'owner', source: { role: 'owner', sessionId, binding: { type: 'owner', spaceId: space.id, repoKey: ownerKey, ownerId: ownerRepo.owner.id ?? null } } })
   }
   for (const review of [...issueReviews(options, ref, space.id)].reverse()) {
     const rounds = Array.isArray(review.rounds) ? review.rounds : []
@@ -163,15 +165,18 @@ function routeFor(options, ref, repo, selected, context, headerCwd) {
     }
     routeRepoPath = repo.workspacePath
   } else if (selected.role === 'owner') {
-    const workspace = options.workspaceRegistry?.get?.(repo.workspaceId)
+    // Authenticate the owner in the delivered repository. The comment itself belongs to the issue's repository.
+    const ownerRepo = allSpaceRepos(context.space).find(item => repositoryKey(item) === selected.source.binding.repoKey)
+    if (!ownerRepo || ownerRepo.owner?.sessionId !== selected.source.sessionId) throw new WorkRecordError('WORK_RECORD_ROUTE_MISMATCH', '交付仓负责人已变化，不能代写回执。')
+    const workspace = options.workspaceRegistry?.get?.(ownerRepo.workspaceId)
     const directory = workspaceDirectory(options.workspaceRegistry, workspace)
-    if (!directory || !repo.workspacePath || canonicalPath(directory) !== canonicalPath(repo.workspacePath)) {
+    if (!directory || !ownerRepo.workspacePath || canonicalPath(directory) !== canonicalPath(ownerRepo.workspacePath)) {
       throw new WorkRecordError('WORK_RECORD_ROUTE_MISMATCH', '负责人会话来源无法对应目标仓库绑定的真实工作区，拒绝写回。')
     }
     if (!Array.isArray(workspace.sessionIds) || !workspace.sessionIds.includes(selected.source.sessionId)) {
       throw new WorkRecordError('WORK_RECORD_ROUTE_MISMATCH', '负责人会话不属于目标仓库绑定工作区的原生会话，拒绝写回。')
     }
-    if (typeof headerCwd !== 'string' || canonicalPath(headerCwd) !== canonicalPath(repo.workspacePath)) {
+    if (typeof headerCwd !== 'string' || canonicalPath(headerCwd) !== canonicalPath(ownerRepo.workspacePath)) {
       throw new WorkRecordError('WORK_RECORD_ROUTE_MISMATCH', '负责人会话工作目录与目标仓库绑定工作区不一致，拒绝写回。')
     }
     routeRepoPath = repo.workspacePath
@@ -190,6 +195,7 @@ function authorize(options, ref, sessionId, { forWrite, requestedRole = null, tr
   if (!repo) throw new WorkRecordError('WORK_RECORD_ROUTE_MISMATCH', '空间绑定中没有与目标工单匹配的 GitHub 仓库，不能写回。')
   context.repo = repo
   const headerCwd = options.agent?.session?.header?.cwd
+  if (actionReceipt && options.hostActionReceipt?.action === 'merge') context.mergeRepoKey = options.mergeRepoKey
   let selected
   if (trustedActor) {
     if (!['supervisor', 'diagnostician'].includes(trustedActor.role) || !trustedActor.source || trustedActor.source.role !== trustedActor.role) {
@@ -313,7 +319,8 @@ function authorizeHost(options, ref, { forWrite, record = null } = {}) {
         basis = 'executor'
       } else {
         if (!record.createdBy || record.role !== origin.kind || record.source?.sessionId !== record.createdBy) fail('角色记录缺少原始绑定。')
-        const bindings = boundRoleBindings(options, ref, { ...context, repo }, record.createdBy)
+        const mergeRepoKey = record.source?.hostAction?.success && record.action === 'merge' ? record.source.binding?.repoKey : null
+        const bindings = boundRoleBindings(options, ref, { ...context, repo, mergeRepoKey }, record.createdBy)
         const matching = bindings.find(item => item.role === origin.kind && JSON.stringify(item.source.binding) === JSON.stringify(record.source.binding))
         if (!matching) fail('原始角色、审查轮次或仲裁依据已变化，不自动补写。')
         basis = matching
@@ -428,9 +435,10 @@ function recordOrigin(auth, ref, sessionId) {
       worktreePath: route.repoPath,
     }
   }
+  const owner = auth.role === 'owner' ? allSpaceRepos(auth.space).find(item => repositoryKey(item) === auth.source.binding.repoKey) : null
   return {
     kind: auth.role, sessionId, spaceId: intake.spaceId, issueKey: ref.key, repoKey: ref.repoKey,
-    workspacePath: auth.role === 'manager' && auth.space.homeRepoMode ? auth.space.homeRepo?.workspacePath : route.repoPath,
+    workspacePath: auth.role === 'manager' && auth.space.homeRepoMode ? auth.space.homeRepo?.workspacePath : owner?.workspacePath ?? route.repoPath,
   }
 }
 

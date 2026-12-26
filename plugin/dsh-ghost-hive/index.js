@@ -94,6 +94,8 @@ import { recoverIssueExecution } from './lib/recovery.js'
 import { handoverIssueExecution, authorizeHandoverActor, recoverIssueFromTicket, renderTicketRecoveryBrief } from './lib/handover/index.js'
 import { executeResearchDelivery } from './lib/research-delivery.js'
 import { executeRecordWork, readWorkRecords, recoverWorkRecords, recoverWorkRecordsAutomatically, createWorkRecordRecoveryService, recordActionReceipt, deriveActionReceipt, renderWorkRecordResult, openWorkRecordStore } from './lib/work-record/index.js'
+import { evaluatePreMergeReadiness, evaluateReceiptReadiness, outstandingReceiptTargets, buildDeliveryReadiness, renderDeliveryReadiness } from './lib/work-record/delivery-readiness.js'
+import { archiveActionResult } from './lib/delivery-archive.js'
 import { openManagedPollStore } from './lib/poll/store.js'
 import { createManagedPollService } from './lib/managed/poll-service.js'
 import { openPrFollowupStore } from './lib/pr-followup/store.js'
@@ -1130,20 +1132,170 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     keepSessionIds: Array.isArray(config?.cleanupKeepSessionIds) ? config.cleanupKeepSessionIds : [],
     canActInSpace,
   })
-  // #210: after a host-verified successful action, append its own receipt record;
-  // failures remain best-effort and never rewrite or repeat the already successful action.
-  const appendActionReceipt = async (exec, action, result) => {
-    const derived = deriveActionReceipt(action, result)
+  // #210/#216: after a host-verified successful action, write its independent
+  // action receipt. A failure is surfaced by archiveActionResult and never
+  // overwrites, rolls back, or replays the real successful action.
+  const appendActionReceipt = async (exec, action, result, derived = deriveActionReceipt(action, result)) => {
     if (!derived) return null
+    return recordActionReceipt({
+      ...derived,
+      listSpaces: () => store.listSpaces({ includeArchived: true }),
+      workspaceRegistry: svc('workspaceRegistry'), intakeStore, executionStore, reviewStore, adjudicateStore: adjudicationStore, jointSource,
+      workStore: workRecordStore, policy: config?.workRecordPolicy,
+      exec: execFileAsync, env: process.env, agent: exec?.agent,
+      mergeRepoKey: action === 'merge' ? result?.record?.repoKey : undefined,
+    })
+  }
+  const archiveHostResult = async (exec, action, result) => {
+    const checked = await archiveActionResult({ action, result, workStore: workRecordStore, writer: derived => appendActionReceipt(exec, action, result, derived) })
+    return { ...checked.result, archive: checked.archive }
+  }
+  const preMergeRefsForSingle = intake => [{ reference: intake.repoKey + '#' + intake.number, node: 'execution' }, { reference: intake.repoKey + '#' + intake.number, node: 'review' }]
+  const preMergeRefsForIterationRepo = (trusted, repoKey) => {
+    const seen = new Set()
+    const refs = []
+    for (const item of (Array.isArray(trusted?.plan?.items) ? trusted.plan.items : [])) {
+      if (item?.role !== 'child' || item.included !== true || item.cancelled === true || item.repoKey !== repoKey || seen.has(item.key)) continue
+      seen.add(item.key)
+      refs.push({ reference: item.key, node: 'execution' }, { reference: item.key, node: 'review' })
+    }
+    return refs
+  }
+  const preMergeRefsForIteration = trusted => {
+    const seen = new Set()
+    const refs = []
+    for (const item of (Array.isArray(trusted?.plan?.items) ? trusted.plan.items : [])) {
+      if (item?.role !== 'child' || item.included !== true || item.cancelled === true || seen.has(item.key)) continue
+      seen.add(item.key)
+      refs.push({ reference: item.key, node: 'execution' }, { reference: item.key, node: 'review' })
+    }
+    return refs
+  }
+  const beforeMergeSingle = ({ intake }) => {
+    const references = preMergeRefsForSingle(intake)
+    const records = evaluatePreMergeReadiness({ workStore: workRecordStore, references, spaceId: intake?.spaceId ?? null })
+    if (records.ready) return { allow: true, records, readiness: records }
+    return { allow: false, reason: 'DELIVERY_RECORDS_REQUIRED', records, readiness: records, gap: '合入前必要工作记录尚未核实；零合入，补齐后接续。', pending: records.pending }
+  }
+  const beforeMergeIteration = ({ trusted, repoKey }) => {
+    const references = preMergeRefsForIterationRepo(trusted, repoKey)
+    const records = evaluatePreMergeReadiness({ workStore: workRecordStore, references, spaceId: trusted?.spaceId ?? null })
+    if (records.ready) return { allow: true, records, readiness: records }
+    return { allow: false, reason: 'DELIVERY_RECORDS_REQUIRED', records, readiness: records, gap: repoKey + ' 合入前必要工作记录尚未核实；该仓零合入，补齐后接续。', pending: records.pending }
+  }
+  const receiptTargets = (derivedTargets, references, spaceId) => [...new Map([
+    ...derivedTargets.filter(Boolean),
+    ...outstandingReceiptTargets({ workStore: workRecordStore, references, spaceId }),
+  ].map(item => [item.action + '|' + item.receiptId + '|' + item.reference, item])).values()]
+  const beforeCloseSingle = ({ intake, record }) => {
+    const derived = deriveActionReceipt('merge', { merged: true, held: false, record })
+    const targets = receiptTargets(derived ? [{ reference: derived.reference, action: 'merge', receiptId: derived.receiptId, repoKey: record.repoKey }] : [], [intake.repoKey + '#' + intake.number], intake.spaceId)
+    const receipts = evaluateReceiptReadiness({ workStore: workRecordStore, receipts: targets, spaceId: intake.spaceId })
+    if (receipts.ready && targets.length > 0) return { allow: true, receipts, readiness: receipts }
+    if (receipts.ready) return { allow: false, reason: 'DELIVERY_RECEIPT_REQUIRED', receipts, readiness: receipts, gap: '真实合入记录缺少可导出的动作回执标识；保留成功事实，不关单。', pending: [{ kind: 'action-receipt', reference: intake.repoKey + '#' + intake.number, action: 'merge', status: 'missing', gap: '无法从已确认合入记录导出回执标识。' }] }
+    return { allow: false, reason: 'DELIVERY_RECEIPT_REQUIRED', receipts, readiness: receipts, gap: '真实合入已确认，但必要动作回执尚未存档；保留成功事实，不重放合入、不关单，补齐回执后接续。', pending: receipts.pending }
+  }
+  const beforeCloseIteration = ({ trusted }) => {
+    const mainKey = trusted?.repoKey + '#' + trusted?.number
+    const records = mainSettleStore.list().filter(item => item.spaceId === trusted?.spaceId && item.mainKey === trusted?.repoKey && item.mainNumber === trusted?.number && item.status === 'delivered')
+    const targets = []
+    const missingDerived = []
+    for (const record of records) {
+      const derived = deriveActionReceipt('merge', { delivered: true, record })
+      if (derived) targets.push({ reference: derived.reference, action: 'merge', receiptId: derived.receiptId, repoKey: record.repoKey })
+      else missingDerived.push(record)
+    }
+    const unique = receiptTargets(targets, [mainKey], trusted?.spaceId ?? null)
+    const receipts = evaluateReceiptReadiness({ workStore: workRecordStore, receipts: unique, spaceId: trusted?.spaceId ?? null })
+    // Every delivered repository record needs its own derived receipt. One old or
+    // verified receipt can never stand in for another delivered repository.
+    if (records.length === 0 || missingDerived.length > 0 || targets.length !== records.length) return { allow: false, reason: 'DELIVERY_RECEIPT_REQUIRED', receipts, readiness: receipts, gap: '逐仓真实合入记录必须逐条导出并核实各自的动作回执；保留成功事实，不关主单。', pending: [{ kind: 'action-receipt', reference: mainKey, action: 'merge', status: 'missing', gap: '有 ' + String(Math.max(missingDerived.length, records.length - targets.length, records.length === 0 ? 1 : 0)) + ' 条逐仓成功记录缺少独立可核对的回执标识。' }] }
+    if (receipts.ready) return { allow: true, receipts, readiness: receipts }
+    return { allow: false, reason: 'DELIVERY_RECEIPT_REQUIRED', receipts, readiness: receipts, gap: '逐仓真实合入已确认，但必要动作回执尚未存档；保留成功事实，不重放合入、不关主单，补齐回执后接续。', pending: receipts.pending }
+  }
+  // #216 read-only supervisor view. It only reads local ledgers and never
+  // queries or waits for remote issue closure, nor writes or replays delivery.
+  const singleDeliveryReport = (intake, record) => {
+    const reference = intake.repoKey + '#' + intake.number
+    const preMerge = evaluatePreMergeReadiness({ workStore: workRecordStore, references: preMergeRefsForSingle(intake), spaceId: intake.spaceId })
+    const confirmed = Boolean(record && (record.status === 'merged' || record.status === 'closed') && record.merge?.headAfter)
+    const derived = confirmed ? deriveActionReceipt('merge', { merged: true, held: false, record }) : null
+    const targets = receiptTargets(derived ? [{ reference: derived.reference, action: 'merge', receiptId: derived.receiptId, repoKey: record.repoKey }] : [], [reference], intake.spaceId)
+    const receipts = derived ? evaluateReceiptReadiness({ workStore: workRecordStore, receipts: targets, spaceId: intake.spaceId }) : { ready: false, status: 'awaiting-merge', expected: 0, verified: 0, receipts: [], pending: [] }
+    const deliveries = [{
+      reference, repoKey: intake.repoKey, action: 'merge', status: confirmed ? 'merged' : (record?.status ?? 'pending'), recordId: record?.id ?? null,
+      commit: confirmed ? record.merge.headAfter : null, prNumber: confirmed ? (record.merge.prNumber ?? null) : (record?.pendingWrite?.prNumber ?? null), url: confirmed ? (record.merge.prUrl ?? null) : null,
+    }]
+    return { ...buildDeliveryReadiness({ scope: 'single', reference, preMerge, receipts, deliveries, closed: record?.status === 'closed' }), generatedAt: new Date().toISOString() }
+  }
+  const iterationDeliveryReport = (intake, records = mainSettleStore.list().filter(item => item.spaceId === intake.spaceId && item.mainKey === intake.repoKey && item.mainNumber === intake.number)) => {
+    const reference = intake.repoKey + '#' + intake.number
+    const preMerge = evaluatePreMergeReadiness({ workStore: workRecordStore, references: preMergeRefsForIteration(intake), spaceId: intake.spaceId })
+    const active = records.filter(item => item.status === 'delivered' || item.status === 'approved')
+    const targets = []
+    const deliveredRecords = active.filter(record => record.status === 'delivered')
+    for (const record of deliveredRecords) {
+      const derived = deriveActionReceipt('merge', { delivered: true, record })
+      if (derived) targets.push({ reference: derived.reference, action: 'merge', receiptId: derived.receiptId, repoKey: record.repoKey })
+    }
+    const unique = receiptTargets(targets, [reference], intake.spaceId)
+    const expectedByDelivery = deliveredRecords.length
+    const receipts = unique.length > 0 ? evaluateReceiptReadiness({ workStore: workRecordStore, receipts: unique, spaceId: intake.spaceId }) : { ready: false, status: 'awaiting-merge', expected: 0, verified: 0, receipts: [], pending: [] }
+    const plannedRepos = [...new Set((Array.isArray(intake?.plan?.items) ? intake.plan.items : []).filter(item => item?.role === 'child' && item.included === true && item.cancelled !== true && typeof item.repoKey === 'string').map(item => item.repoKey))]
+    const repos = [...new Set([...plannedRepos, ...active.map(record => record.repoKey)])]
+    const deliveries = repos.map(repoKey => {
+      const record = [...active].reverse().find(item => item.repoKey === repoKey) ?? null
+      const delivered = record?.status === 'delivered' && record.delivery
+      return {
+        reference, repoKey, action: 'merge', status: delivered ? 'delivered' : (record?.status ?? 'pending'), recordId: record?.id ?? null,
+        commit: delivered ? record.delivery.headAfter : null, prNumber: delivered ? record.delivery.prNumber : null, url: delivered ? record.delivery.prUrl : null,
+      }
+    })
+    const closed = String(intake.issueState ?? '').toUpperCase() === 'CLOSED'
+    const base = buildDeliveryReadiness({ scope: 'iteration', reference, preMerge, receipts, deliveries, closed })
+    if (expectedByDelivery > 0 && targets.length !== expectedByDelivery) {
+      base.archive.ready = false; base.archive.status = 'pending'; base.ready = false; base.status = 'pending'; base.reason = base.preMerge.ready ? 'DELIVERY_RECEIPT_MISSING' : 'PRE_MERGE_RECORDS_MISSING'
+      base.pending.push({ kind: 'action-receipt', reference, action: 'merge', status: 'missing', gap: '部分逐仓成功结果缺少可导出的回执标识，待核对。' })
+    }
+    return { ...base, generatedAt: new Date().toISOString() }
+  }
+  const authorizeDeliveryReadinessCaller = ({ intake, agent }) => {
+    const space = store.getSpace(intake?.spaceId)
+    if (!space) throw Object.assign(new Error('核档目标工单不属于现有 Hive 空间，拒绝读取。'), { code: 'DELIVERY_READINESS_SPACE_REQUIRED' })
+    const registry = svc('workspaceRegistry')
+    const managerId = currentManagerSessionId(space)
+    const primary = space.homeRepoMode ? space.homeRepo : space.repo
+    const managerWorkspace = primary && registry?.get?.(primary.workspaceId)
+    const validManager = managerId && managerInPrimaryWorkspace(space, managerId) && matchesBinding(registry, managerWorkspace, primary)
     try {
-      return await recordActionReceipt({
-        ...derived,
-        listSpaces: () => store.listSpaces({ includeArchived: true }),
-        workspaceRegistry: svc('workspaceRegistry'), intakeStore, executionStore, reviewStore, adjudicateStore: adjudicationStore, jointSource,
-        workStore: workRecordStore, policy: config?.workRecordPolicy,
-        exec: execFileAsync, env: process.env, agent: exec?.agent,
+      // Reuse the single-space report authorization: only the current manager in
+      // its primary workspace, or a native session whose cwd/membership matches a
+      // workspace bound to THIS space. Executions, other spaces and subagents do not read this archive view.
+      return authorizeReportCaller({
+        spaceId: space.id, agent, spaces: [space], workspaceRegistry: registry,
+        intakes: validManager ? [{ spaceId: space.id, mainSessionId: managerId }] : [],
+        executions: [],
       })
-    } catch { return null }
+    } catch (error) {
+      const denied = new Error('当前会话不是该空间的现任主管或绑定工作区成员，拒绝读取交付核档。')
+      denied.code = error?.code ?? 'DELIVERY_READINESS_ACCESS_DENIED'
+      throw denied
+    }
+  }
+  const readDeliveryReadiness = ({ main, scope = 'auto', agent = null }) => {
+    if (!['auto', 'single', 'iteration'].includes(scope)) throw Object.assign(new Error('核档范围只支持 auto、single 或 iteration。'), { code: 'DELIVERY_READINESS_SCOPE_INVALID' })
+    const ref = parseIssueReference(main)
+    const intake = intakeStore.getTakeover(ref)
+    if (!intake) throw new Error(`工单 ${ref.repoKey}#${ref.number} 尚未被 Hive 接管，无法核档。`)
+    const authority = authorizeDeliveryReadinessCaller({ intake, agent })
+    if (authority.space.id !== intake.spaceId) throw Object.assign(new Error('核档目标与调用者授权的空间不一致，拒绝跨空间读取。'), { code: 'DELIVERY_READINESS_SPACE_MISMATCH' })
+    const records = mainSettleStore.list().filter(item => item.spaceId === intake.spaceId && item.mainKey === intake.repoKey && item.mainNumber === intake.number)
+    const hasChildren = (Array.isArray(intake?.plan?.items) ? intake.plan.items : []).some(item => item?.role === 'child' && item.included === true && item.cancelled !== true)
+    const iteration = hasChildren || records.length > 0 || Boolean(intake.ownerReadOnly || intake.plan?.ownerSplit)
+    if (scope === 'single' && iteration) throw Object.assign(new Error('该主单属于迭代逐仓交付，禁止降级为独立单核档以隐藏其他仓或主项记录。'), { code: 'DELIVERY_READINESS_SCOPE_DOWNGRADE' })
+    if (scope === 'iteration' || iteration) return { ...iterationDeliveryReport(intake, records), scope: 'iteration' }
+    const final = finalMergeStore.list().findLast(entry => entry.spaceId === intake.spaceId && entry.issueKey === intake.repoKey + '#' + intake.number) ?? null
+    return { ...singleDeliveryReport(intake, final), scope: 'single' }
   }
   const cleanupAfterSettlement = async (space, intake, settlement) => {
     if (!cleanupStore || !settlement.settled || !canActInSpace(space.id)) return settlement
@@ -3646,9 +3798,19 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         space, intake, intakeStore, executionStore, reviewStore, releaseStore, finalMergeStore,
         mergeAdapter: mergeAdapter(), issueAdapter: issueAdapter(), targetBranch: space.repo?.devBranch?.name,
         iterationStore, exec: execFileAsync, authorizationStore: startAuthorizationStore, authorizeMergeModel: mergeAuthorizationModel,
+        beforeMerge: beforeMergeSingle, beforeClose: beforeCloseSingle,
       })
-      await appendActionReceipt(exec, 'merge', result)
-      return result
+      if (result.merged !== true) return result
+      const archived = await archiveHostResult(exec, 'merge', result)
+      const mayResumeClose = archived.archive?.ready === true && archived.closed !== true && (archived.reason === 'DELIVERY_RECEIPT_REQUIRED' || (archived.held === false && !archived.reason))
+      if (!mayResumeClose) return archived
+      const resumed = await mergeApprovedFinal({
+        space, intake, intakeStore, executionStore, reviewStore, releaseStore, finalMergeStore,
+        mergeAdapter: mergeAdapter(), issueAdapter: issueAdapter(), targetBranch: space.repo?.devBranch?.name,
+        iterationStore, exec: execFileAsync, authorizationStore: startAuthorizationStore, authorizeMergeModel: mergeAuthorizationModel,
+        beforeMerge: beforeMergeSingle, beforeClose: beforeCloseSingle,
+      })
+      return { ...resumed, archive: archived.archive, preMergeReady: true }
     },
   }))
 
@@ -3729,8 +3891,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         exec: execFileAsync,
         env: process.env,
       })
-      await appendActionReceipt(exec, 'merge', result)
-      return result
+      return archiveHostResult(exec, 'merge', result)
     },
   }))
 
@@ -3752,7 +3913,14 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         space: target.space, intake: target.intake, agent: exec.agent, expectedRepoKey: target.intake.repoKey,
         workspaceRegistry: svc('workspaceRegistry'), sessionController: svc('sessionController'), intakeStore, signal: exec.signal,
       })
-      return settleIntegrationMerge({
+      const mergeRecord = mergeStore.list().find(item => item.id === String(args.mergeId).trim()) ?? null
+      let archive = null
+      const recordArchive = async (record, mergeCommit) => archiveHostResult(exec, 'merge', { merged: true, held: false, record, reverify: { mergeCommit } })
+      if (mergeRecord && mergeRecord.status === 'merged' && mergeRecord.merge?.commit) {
+        const checked = await recordArchive(mergeRecord, mergeRecord.merge.commit)
+        archive = checked.archive
+      }
+      const settlement = await settleIntegrationMerge({
         space: target.space,
         intake: target.intake,
         intakeStore,
@@ -3764,7 +3932,27 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         mergeRecordId: String(args.mergeId).trim(),
         exec: execFileAsync,
         env: process.env,
+        beforeClose: async () => {
+          if (!archive) return { allow: false, reason: 'DELIVERY_RECEIPT_REQUIRED', gap: '真实集成合入成功，但必要动作回执尚未核实；不重放合入、不关子单。' }
+          return archive.ready ? { allow: true, readiness: archive } : { allow: false, reason: 'DELIVERY_RECEIPT_REQUIRED', gap: archive.gap, readiness: archive, pending: [archive] }
+        },
       })
+      return archive ? { ...settlement, archive, archivePending: archive.ready !== true && settlement.held === true } : settlement
+    },
+  }))
+  svc('tools').register(defineTool({
+    name: 'hive_read_delivery_readiness',
+    description: 'Read-only delivery archive readiness for an independent single issue or an iteration. Shows verified pre-merge work records, real merged/delivered facts and missing or unverified action receipts separately. Reads local ledgers only; never waits for the main issue to be closed, never writes, merges, closes, releases or authorizes an action.',
+    parameters: {
+      main: { type: 'string', required: true, description: 'Issue reference: owner/repo#N or https://github.com/owner/repo/issues/N. For an iteration this is the main issue.' },
+      scope: { type: 'string', description: 'Optional auto (default), single, or iteration. Auto follows the plan and existing delivery ledger.' },
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true, properties: { ready: { type: 'boolean', required: true }, archive: { type: 'object', additionalProperties: true, required: true }, pending: { type: 'array', required: true } } },
+      render: (_args, value) => [{ type: 'text', text: renderDeliveryReadiness(value) }],
+    },
+    async execute(args, exec) {
+      return readDeliveryReadiness({ main: args.main, scope: args.scope ?? 'auto', agent: exec?.agent })
     },
   }))
   svc('tools').register(defineTool({
@@ -3856,6 +4044,9 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         candidates: Object.keys(candidates).length > 0 ? candidates : null,
         syncRequired: args.syncRequired,
         incompatibilities: args.incompatibilities ?? null,
+        beforeMerge: beforeMergeIteration,
+        beforeClose: beforeCloseIteration,
+        afterDelivered: async result => archiveHostResult(exec, 'merge', result),
         reloadSpace: spaceId => store.getSpace(spaceId),
         assertActive: async () => {
           if (!lifecycle.canAct()) throw Object.assign(new Error('Hive 已停用或待人工继续；写前复核拒绝，零写入。'), { code: 'SPACE_NOT_ACTIVE' })
@@ -4045,9 +4236,9 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
           ...target, intakeStore, repoKey: args.repo.trim(),
           candidateStore, reviewStore, mainSettleStore,
           mergeAdapter: mergeAdapter(), issueAdapter: issueAdapter(), exec: execFileAsync, jointSource,
+          beforeMerge: beforeMergeIteration,
         })
-        await appendActionReceipt(exec, 'merge', result)
-        return result
+        return result.delivered === true ? archiveHostResult(exec, 'merge', result) : result
       }
       const argMainRef = parseIssueReference(args.main)
       const draftMainRef = parseIssueReference(directive.basis.mainRaw)
@@ -4061,6 +4252,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         space, intake, intakeStore, repoKey: directive.basis.repo,
         candidateStore, reviewStore, mainSettleStore,
         mergeAdapter: mergeAdapter(), issueAdapter: issueAdapter(), exec: execFileAsync, jointSource,
+        beforeMerge: beforeMergeIteration,
         receiptBasis: directive.basis,
         receiptDeps: {
           store, executionStore,
@@ -4071,8 +4263,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
           },
         },
       })
-      await appendActionReceipt(exec, 'merge', result)
-      return result
+      return result.delivered === true ? archiveHostResult(exec, 'merge', result) : result
     },
   }))
 
@@ -4121,8 +4312,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         adapters: releaseAdapters,
         allSpaceRepos,
       })
-      await appendActionReceipt(exec, 'release', result)
-      return result
+      return archiveHostResult(exec, 'release', result)
     },
   }))
   svc('tools').register(defineTool({
@@ -4155,8 +4345,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         adapters: releaseAdapters,
         allSpaceRepos,
       })
-      await appendActionReceipt(exec, 'deploy', result)
-      return result
+      return archiveHostResult(exec, 'deploy', result)
     },
   }))
   svc('tools').register(defineTool({
@@ -4183,11 +4372,15 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       }
       if (!directive.restricted) {
         const { intake, space } = resolveMainTarget({ store, intakeStore, workspaceRegistry: ctx.workspaceRegistry, agent: exec.agent, reference: args.main })
+        const delivered = mainSettleStore.list().filter(item => item.spaceId === space.id && item.mainKey === intake.repoKey && item.mainNumber === intake.number && item.status === 'delivered')
+        const archived = []
+        for (const record of delivered) archived.push(await archiveHostResult(exec, 'merge', { delivered: true, held: false, record }))
         const settlement = await settleMainIssue({
           space, intake, intakeStore, candidateStore, mainSettleStore,
           mergeAdapter: mergeAdapter(), issueAdapter: issueAdapter(), exec: execFileAsync, jointSource,
+          beforeClose: beforeCloseIteration,
         })
-        return cleanupAfterSettlement(space, intake, settlement)
+        return cleanupAfterSettlement(space, intake, archived.some(item => item.archive?.ready === false) ? { ...settlement, archiveReceipts: archived.map(item => item.archive) } : settlement)
       }
       const argMainRef = parseIssueReference(args.main)
       const draftMainRef = parseIssueReference(directive.basis.mainRaw)
@@ -4197,9 +4390,12 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         throw err
       }
       const { intake, space } = resolveMainTarget({ store, intakeStore, workspaceRegistry: ctx.workspaceRegistry, agent, reference: args.main })
+      const delivered = mainSettleStore.list().filter(item => item.spaceId === space.id && item.mainKey === intake.repoKey && item.mainNumber === intake.number && item.status === 'delivered')
+      for (const record of delivered) await archiveHostResult(exec, 'merge', { delivered: true, held: false, record })
       return settleMainIssue({
         space, intake, intakeStore, candidateStore, mainSettleStore,
         mergeAdapter: mergeAdapter(), issueAdapter: issueAdapter(), exec: execFileAsync, jointSource,
+        beforeClose: beforeCloseIteration,
         receiptBasis: directive.basis,
         receiptDeps: {
           store, executionStore,

@@ -398,6 +398,23 @@ test('T77-U04 partial approval: only A approved, B has no record and zero writes
   assert.equal(s.mainSettleStore.getActiveByRepo({ spaceId: s.spaceId, mainKey: s.mainRef.repoKey, mainNumber: s.mainRef.number, repoKey: bKey }), undefined)
 })
 
+for (const phase of ['merge-seal', 'close-main-seal']) {
+  test('#216 写前检查期间出现待补记录 ' + phase, async () => {
+    const s = await makeScene({ label: phase, targetBranch: 'archive-' + phase })
+    await s.approve(s.aRepoKey)
+    let ready = true
+    const assertPreWrite = async step => { if (step.phase === phase) ready = false }
+    const check = () => ({ allow: ready, reason: 'ARCHIVE_CHANGED' })
+    const delivery = await s.deliver(s.aRepoKey, { beforeMerge: check, assertPreWrite })
+    const closing = phase === 'close-main-seal'
+    const blocked = closing ? await s.settle({ beforeClose: check, assertPreWrite }) : delivery
+    assert.equal(ready, false)
+    assert.equal(blocked.reason, 'ARCHIVE_CHANGED')
+    assert.equal(s.mergeCountsByRepo[s.aRepoKey] ?? 0, closing ? 1 : 0)
+    assert.equal(s.remote.closePatchAttempts, 0)
+  })
+}
+
 test('T77-U05 full-scope delivered close succeeds once; settled re-run verifies read-only and never re-closes', async () => {
   const s = await makeScene({ label: 'u05', targetBranch: 't77-u05' })
   await s.approve(s.aRepoKey)

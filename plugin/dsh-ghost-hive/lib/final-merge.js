@@ -460,6 +460,7 @@ export async function mergeApprovedFinal({
   space, intake, intakeStore, executionStore, reviewStore, releaseStore, finalMergeStore,
   mergeAdapter, issueAdapter, targetBranch, iterationStore = null, evidenceGate = reviewEvidenceGate, exec = execFileAsync,
   authorizationStore = null, authorizeMergeModel = null,
+  beforeMerge = null, beforeClose = null,
 }) {
   if (!finalMergeStore || typeof finalMergeStore.getActiveByIssue !== 'function') throw new ReleaseError('FINAL_MERGE_STORE_REQUIRED', '缺少最终合入登记入口。')
   assertMergeAdapterContract(mergeAdapter)
@@ -687,6 +688,12 @@ export async function mergeApprovedFinal({
       if (freshCandidate.head !== candidate.head) {
         throw new ReleaseError('CANDIDATE_MOVED_BEFORE_WRITE', '写前复核发现候选已从 ' + candidate.head + ' 变为 ' + freshCandidate.head + '；放弃本次写入，按新候选补验并重新评估。')
       }
+      // #216：合入前必要工作记录未存档时等待，零封条、零远端写入；已进入写封条的恢复不重走闸门。
+      if (typeof beforeMerge === 'function') {
+        const check = beforeMerge({ phase: 'merge', intake, space, record, candidateCommit: candidate.head, targetHead, prNumber: activeRelease.pullRequest.number })
+        const recordGate = typeof check?.then === 'function' ? await check : check
+        if (recordGate?.allow === false) return { record, merged: false, closed: false, held: true, reason: recordGate.reason ?? 'DELIVERY_RECORDS_MISSING', readiness: recordGate.readiness ?? null }
+      }
       // 最后一个 await 之后、写封条与远端写入之前同步复核：禁止优先；预设策略修订必须仍是判定的修订，
       // 不得复用过期模型/白名单允许结果。同步段不可被策略变更插入。
       if (authorizationStore) {
@@ -811,6 +818,12 @@ export async function mergeApprovedFinal({
       if (!closeWatermark.ok) {
         record = finalMergeStore.hold(record.id, { code: 'ISSUE_EVENTS_UNREADABLE', detail: '首次关单写前必须只读记录事件水位；事件流不可读时不写入，保持待核实。' })
         return { record, merged: true, closed: false, held: true, reason: 'ISSUE_EVENTS_UNREADABLE' }
+      }
+      // #216：真实合入事实已确认。必要动作回执/存档未就绪时保留 merged，零重放合入、零关单；补齐后下一次调用从这里接续。
+      if (typeof beforeClose === 'function') {
+        const check = beforeClose({ phase: 'close', intake, space, record })
+        const archiveGate = typeof check?.then === 'function' ? await check : check
+        if (archiveGate?.allow === false) return { record, merged: true, closed: false, held: true, reason: archiveGate.reason ?? 'DELIVERY_ARCHIVE_PENDING', readiness: archiveGate.readiness ?? null }
       }
       record = finalMergeStore.markPendingWrite(record.id, { phase: 'close', candidateCommit: record.approval.candidateCommit, base: record.merge.headAfter, prNumber: activeRelease.pullRequest.number, watermark: closeWatermark.watermark })
       let response = null

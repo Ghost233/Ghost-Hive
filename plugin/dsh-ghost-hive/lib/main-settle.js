@@ -786,7 +786,7 @@ export async function deliverApprovedRepo({
   space, intake, intakeStore, repoKey, candidateStore, reviewStore = null, mainSettleStore, mergeAdapter, issueAdapter,
   exec = execFileAsync, receiptBasis = null, receiptDeps = null, jointSource = null,
   authorizationStore = null, authorizeMergeModel = null, policyIssueKey = undefined,
-  assertPreWrite = null,
+  assertPreWrite = null, beforeMerge = null,
 }) {
   if (!mainSettleStore || typeof mainSettleStore.getActiveByRepo !== 'function') throw new ReleaseError('MAIN_SETTLE_STORE_REQUIRED', '缺少分仓交付登记入口。')
   assertMergeAdapterContract(mergeAdapter)
@@ -854,6 +854,11 @@ export async function deliverApprovedRepo({
       assertCompletePlan(trustedNow)
       assertRepoSettledScope({ trusted: trustedNow, repoKey, candidate })
       assertUsableCandidate(candidate)
+      // #216：合入前必要工作记录未存档时等待；零封条、零远端写入。已存在写封条时只走只读恢复，不重走闸门。
+      if (typeof beforeMerge === 'function') {
+        const recordGate = await beforeMerge({ phase: 'merge', record, repoKey, mainKey: main.key, mainNumber: main.number, trusted: trustedNow, candidate })
+        if (recordGate?.allow === false) return { record, delivered: false, held: true, reason: recordGate.reason ?? 'DELIVERY_RECORDS_MISSING', readiness: recordGate.readiness ?? null }
+      }
       if (jointSource) {
         const joint = await evaluateJointCoverage({
           jointSource, candidateStore, spaceId: space.id, mainKey: main.key, mainNumber: main.number,
@@ -1000,6 +1005,11 @@ export async function deliverApprovedRepo({
         }
       }
       if (typeof assertPreWrite === 'function') await assertPreWrite({ phase: 'merge-seal', repoKey, candidateCommit: candidate.headCommit, targetBranch: record.approval.targetBranch })
+      if (typeof beforeMerge === 'function') {
+        const check = beforeMerge({ phase: 'merge', record, repoKey, mainKey: main.key, mainNumber: main.number, trusted: intakeStore.getTakeover({ repoKey: intake.repoKey, number: intake.number }), candidate })
+        const recordGate = typeof check?.then === 'function' ? await check : check
+        if (recordGate?.allow === false) return { record, delivered: false, held: true, reason: recordGate.reason ?? 'DELIVERY_RECORDS_MISSING', readiness: recordGate.readiness ?? null }
+      }
       // 以下为同步最终复核（到 markPendingWrite 之间没有 await）：
       const trustedFresh = intakeStore.getTakeover({ repoKey: intake.repoKey, number: intake.number })
       assertTrustedMain({ space, intake, intakeStore })
@@ -1245,7 +1255,7 @@ export async function settleMainIssue({
   space, intake, intakeStore, candidateStore, mainSettleStore, mergeAdapter, issueAdapter,
   issueAdapterFor = null,
   exec = execFileAsync, receiptBasis = null, receiptDeps = null, jointSource = null,
-  assertPreWrite = null,
+  assertPreWrite = null, beforeClose = null,
 }) {
   if (!mainSettleStore || typeof mainSettleStore.getActiveByRepo !== 'function') throw new ReleaseError('MAIN_SETTLE_STORE_REQUIRED', '缺少分仓交付登记入口。')
   assertMergeAdapterContract(mergeAdapter)
@@ -1262,6 +1272,11 @@ export async function settleMainIssue({
     // 异步范围证明之后、任何摘要或关单写入之前：复核当前主管授权与空间/Hive 生命周期。
     if (typeof assertPreWrite === 'function') await assertPreWrite({ phase: 'settle-scope', mainKey: main.key, mainNumber: main.number })
     const persistSummary = () => buildDeliverySummary({ space, intake, trusted, candidateStore, mainSettleStore })
+    // #216：诊断草稿的限定关单也先核存档；只读检查，不落摘要、不关单。
+    if (receiptBasis && remaining.length === 0 && scope.repoKeys.size > 0 && typeof beforeClose === 'function') {
+      const archiveGate = await beforeClose({ phase: 'close', receiptOnly: true, trusted, mainKey: main.key, mainNumber: main.number })
+      if (archiveGate?.allow === false) throw new ReleaseError(archiveGate.reason ?? 'DELIVERY_ARCHIVE_PENDING', '逐仓真实交付已成功，但必要动作回执存档未就绪：' + (archiveGate.detail ?? '待补写或核实后再关主单；零重发合入、零关单。'))
+    }
     // Diagnostic close-attribution draft limit: lock-internal re-verification of
     // native turn, exact summary row id + fingerprint, manualGate, plan, formal
     // attribution AND the scope per-repo proof above. Every refusal throws with
@@ -1344,6 +1359,15 @@ export async function settleMainIssue({
     await assertLiveAccount({ mergeAdapter, context: mainContext, expectedLogin })
     // 水位读取/账号核对都是 await：写封条与关单前复核当前主管授权与空间/Hive 生命周期，并再核最新总计划。
     if (typeof assertPreWrite === 'function') await assertPreWrite({ phase: 'close-main-seal', mainKey: main.key, mainNumber: main.number })
+    // #216：迭代逐仓真实合入事实均保留；必要回执未存档时等待，补齐后下一次调用从这里接续关单，绝不重放合入。
+    if (typeof beforeClose === 'function') {
+      const check = beforeClose({ phase: 'close', receiptOnly: false, trusted: assertTrustedMain({ space, intake, intakeStore }), mainKey: main.key, mainNumber: main.number })
+      const archiveGate = typeof check?.then === 'function' ? await check : check
+      if (archiveGate?.allow === false) {
+        const summary = persistSummary()
+        return { settled: false, closed: false, held: true, reason: archiveGate.reason ?? 'DELIVERY_ARCHIVE_PENDING', readiness: archiveGate.readiness ?? null, remaining: [], remainingReasons: {}, summary }
+      }
+    }
     const trustedFresh = assertTrustedMain({ space, intake, intakeStore })
     assertCompletePlan(trustedFresh)
     // #83 minimal fix: seal LIVE per-repo summary entries instead of a stale partial

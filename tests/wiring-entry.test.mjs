@@ -50,7 +50,7 @@ const WIRED = [
   'hive_register_joint', 'hive_record_joint_evidence', 'hive_declare_no_joint', 'hive_execute_downstream_rework',
   'hive_complete_incremental_repair',
   'hive_assemble_final_candidate', 'hive_approve_main_delivery', 'hive_deliver_main_delivery', 'hive_settle_main_issue',
-  'hive_deliver_research', 'hive_preview_main_cleanup', 'hive_decide_merge_conflict',
+  'hive_deliver_research', 'hive_preview_main_cleanup', 'hive_decide_merge_conflict', 'hive_read_delivery_readiness',
 ]
 
 test('正式入口在真实 defineTool 契约下加载并登记全部工具', () => {

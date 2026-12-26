@@ -234,6 +234,7 @@ function settleCall(scene, overrides = {}) {
       reworkStore: overrides.reworkStore ?? null,
       exec: execFileAsync,
       env: process.env,
+      beforeClose: overrides.beforeClose ?? null,
     }),
   }
 }
@@ -274,6 +275,23 @@ test('settle: verified receipts + attributable close event settle the sub-issue 
   assert.deepEqual(adapter.calls.close, [21])
   const reloaded = openIntegrationSettleStore(path.join(scene.root, 'settles.json'))
   assert.equal(reloaded.findByMerge(result.record.integrationMergeId).status, 'closed')
+})
+
+test('#216 integration: real merge success waits for its archived receipt, then closes once without replaying merge', async t => {
+  const scene = await makeScene(t)
+  let receiptReady = false
+  const { run, merged } = settleCall(scene, { beforeClose: async () => receiptReady ? { allow: true } : { allow: false, reason: 'DELIVERY_RECEIPT_REQUIRED', gap: '回执待补。', readiness: { ready: false } } })
+  const adapter = makeAdapter({ state: { events: [{ id: '1', event: 'labeled', actor: 'alice', at: '2026-12-21T00:00:00Z' }] } })
+  const pending = await run(adapter)
+  assert.equal(pending.held, true); assert.equal(pending.settled, false); assert.equal(pending.closed, false)
+  assert.equal(pending.reason, 'DELIVERY_RECEIPT_REQUIRED'); assert.equal(pending.archivePending, undefined)
+  assert.equal(pending.record.id, merged.id); assert.equal(pending.record.status, 'merged')
+  assert.deepEqual(adapter.calls.close, [])
+  assert.equal(scene.settleStore.findByMerge(merged.id), undefined)
+  receiptReady = true
+  const resumed = await run(adapter)
+  assert.equal(resumed.closed, true); assert.equal(resumed.record.status, 'closed')
+  assert.deepEqual(adapter.calls.close, [21])
 })
 
 test('settle: trusted ledger decides main vs sub — same number in another repo is a sub-issue', async t => {

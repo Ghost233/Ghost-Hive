@@ -293,6 +293,29 @@ async function settleScene() {
   return scene
 }
 
+test('#216 迭代逐仓：合入前必要记录待补时零合入，不回写封条', async () => {
+  const delivery = await deliveryScene({ trustedNow: planTrusted(['github.com/acme-org/service']) })
+  delivery.args.beforeMerge = async () => ({ allow: false, reason: 'DELIVERY_RECORDS_MISSING', readiness: { ready: false, pending: [{ kind: 'work-record', node: 'execution', status: 'deferred' }] } })
+  const blocked = await deliverApprovedRepo(delivery.args)
+  assert.equal(blocked.delivered, false); assert.equal(blocked.held, true); assert.equal(blocked.reason, 'DELIVERY_RECORDS_MISSING')
+  assert.equal(blocked.readiness.ready, false); assert.equal(blocked.record.status, 'approved'); assert.equal(blocked.record.pendingWrite, null)
+  assert.equal(delivery.scene.mergeCalls, 0); assert.equal(delivery.scene.authenticateCalls, 0)
+})
+
+test('#216 迭代逐仓：真实合入成功后回执待补不关主单，补齐后只关单不重放合入', async () => {
+  const scene = await settleScene()
+  scene.store.saveSummary({ ...scene.summary, closeSealAt: null, closeWatermark: null, receipts: [] })
+  const args = { space: scene.space, intake: scene.intake, intakeStore: scene.intakeStore, candidateStore: scene.candidateStore, mainSettleStore: scene.store, mergeAdapter: scene.mergeAdapter, issueAdapter: scene.issueAdapter }
+  const pending = await settleMainIssue({ ...args, beforeClose: async () => ({ allow: false, reason: 'DELIVERY_ARCHIVE_PENDING', detail: '合入回执待补。', readiness: { ready: false, completed: [{ repoKey: 'github.com/acme-org/service', status: 'delivered', commit: SHA_T2 }], archive: { ready: false, status: 'deferred' } } }) })
+  assert.equal(pending.settled, false); assert.equal(pending.closed, false); assert.equal(pending.held, true); assert.equal(pending.reason, 'DELIVERY_ARCHIVE_PENDING')
+  assert.equal(pending.readiness.completed.length, 1); assert.equal(pending.readiness.archive.ready, false)
+  assert.equal(scene.issue.closeCount, 0); assert.equal(scene.store.getSummary({ spaceId: 'space-1', mainKey: 'github.com/acme-org/service', mainNumber: 60 }).status, 'partial')
+  assert.equal(scene.store.getActiveByRepo({ spaceId: 'space-1', mainKey: 'github.com/acme-org/service', mainNumber: 60, repoKey: 'github.com/acme-org/service' }).status, 'delivered')
+  const resumed = await settleMainIssue({ ...args, beforeClose: async () => ({ allow: true }) })
+  assert.equal(resumed.settled, true); assert.equal(resumed.closed, true); assert.equal(scene.issue.closeCount, 1)
+  assert.equal(scene.store.getActiveByRepo({ spaceId: 'space-1', mainKey: 'github.com/acme-org/service', mainNumber: 60, repoKey: 'github.com/acme-org/service' }).status, 'delivered')
+})
+
 test('a close seal without a saved receipt is an unknown result: never resend, whatever the readback says', async () => {
   const scene = await settleScene()
   const open = await scene.settle().catch(error => error)

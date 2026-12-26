@@ -34,7 +34,7 @@ function parseJson(stdout, code, message) {
 /** Read the authenticated login behind the bound repository route. */
 export async function readViewer({ exec, env, ghPath = 'gh', repoPath, originUrl = null, ref, signal = null }) {
   const cleanEnv = await cleanEnvFor({ exec, env, repoPath, originUrl, ref })
-  const stdout = await runGh({ exec, ghPath, args: ['api', '--hostname', ref.host, 'user', '--jq', '.login'], env: cleanEnv, signal })
+  const stdout = await runGh({ exec, ghPath, args: ['api', '--method', 'GET', '--hostname', ref.host, 'user', '--jq', '.login'], env: cleanEnv, signal })
   const login = stdout.trim()
   if (!/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/.test(login)) throw new WorkRecordGitHubError('VIEWER_UNVERIFIED', 'GitHub 未返回可核实的当前登录账号，未写评论。')
   return { login, env: cleanEnv }
@@ -42,7 +42,7 @@ export async function readViewer({ exec, env, ghPath = 'gh', repoPath, originUrl
 
 export async function readRepository({ exec, env, ghPath = 'gh', repoPath, originUrl = null, ref, cleanEnv, signal = null }) {
   const routeEnv = cleanEnv ?? await cleanEnvFor({ exec, env, repoPath, originUrl, ref })
-  const stdout = await runGh({ exec, ghPath, args: ['api', '--hostname', ref.host, 'repos/' + ref.owner + '/' + ref.repo], env: routeEnv, signal })
+  const stdout = await runGh({ exec, ghPath, args: ['api', '--method', 'GET', '--hostname', ref.host, 'repos/' + ref.owner + '/' + ref.repo], env: routeEnv, signal })
   const repo = parseJson(stdout, 'REPO_READ_INVALID', 'GitHub 仓库元数据不是有效 JSON，未写评论。')
   if (!repo || typeof repo !== 'object') throw new WorkRecordGitHubError('REPO_READ_INVALID', 'GitHub 仓库元数据无效，未写评论。', { transient: false })
   const expectedFullName = ref.owner + '/' + ref.repo
@@ -74,7 +74,7 @@ function targetHtmlUrl(raw, ref) {
 export async function readIssueSnapshot({ exec, env, ghPath = 'gh', repoPath, originUrl = null, ref, cleanEnv, signal = null }) {
   const routeEnv = cleanEnv ?? await cleanEnvFor({ exec, env, repoPath, originUrl, ref })
   const issuePath = 'repos/' + ref.owner + '/' + ref.repo + '/issues/' + ref.number
-  const issueStdout = await runGh({ exec, ghPath, env: routeEnv, timeout: 12_000, maxBuffer: 2 * 1024 * 1024, args: ['api', '--hostname', ref.host, issuePath], signal })
+  const issueStdout = await runGh({ exec, ghPath, env: routeEnv, timeout: 12_000, maxBuffer: 2 * 1024 * 1024, args: ['api', '--method', 'GET', '--hostname', ref.host, issuePath], signal })
   const issue = parseJson(issueStdout, 'ISSUE_READ_INVALID', 'GitHub 工单读回结果不是有效 JSON。')
   if (!issue || issue.number !== ref.number || typeof issue.html_url !== 'string' || targetHtmlUrl(issue.html_url, ref) === null) {
     throw new WorkRecordGitHubError('ISSUE_READ_INVALID', 'GitHub 工单读回结构无效或不是目标工单。', { transient: false })
@@ -83,7 +83,7 @@ export async function readIssueSnapshot({ exec, env, ghPath = 'gh', repoPath, or
     throw new WorkRecordGitHubError('ISSUE_READ_INVALID', 'GitHub 工单元数据缺少 locked 或评论总数，无法判断权限与完整性。', { transient: false })
   }
   const commentsPath = issuePath + '/comments?per_page=100'
-  const pagesStdout = await runGh({ exec, ghPath, env: routeEnv, timeout: 20_000, maxBuffer: MAX_COMMENTS_BUFFER, args: ['api', '--hostname', ref.host, '--paginate', '--slurp', commentsPath], signal })
+  const pagesStdout = await runGh({ exec, ghPath, env: routeEnv, timeout: 20_000, maxBuffer: MAX_COMMENTS_BUFFER, args: ['api', '--method', 'GET', '--hostname', ref.host, '--paginate', '--slurp', commentsPath], signal })
   const pages = parseJson(pagesStdout, 'ISSUE_READ_INVALID', 'GitHub 评论分页结果不是有效 JSON。')
   if (!Array.isArray(pages) || pages.some(page => !Array.isArray(page))) {
     throw new WorkRecordGitHubError('ISSUE_READ_INVALID', 'GitHub 评论分页结果不是逐页数组，无法确认列表完整。', { transient: false })

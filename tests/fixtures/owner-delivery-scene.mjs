@@ -24,6 +24,7 @@ import { settleIntegrationMerge } from '../../plugin/dsh-ghost-hive/lib/integrat
 import { createGhIntegrationSettleAdapter } from '../../plugin/dsh-ghost-hive/lib/integration-settle-adapter.js'
 import { assembleFinalCandidate } from '../../plugin/dsh-ghost-hive/lib/final-candidate.js'
 import { openJointSource } from '../../plugin/dsh-ghost-hive/lib/joint-source.js'
+import { openWorkRecordStore } from '../../plugin/dsh-ghost-hive/lib/work-record/store.js'
 import { ensureIterationBranch, prepareIssueWorktree } from '../../plugin/dsh-ghost-hive/lib/worktree.js'
 
 const execFileAsync = promisify(execFile)
@@ -38,24 +39,18 @@ export const OWNER_BETA = 'owner-beta-1'
 export const OWNER_GAMMA = 'owner-gamma-1'
 export const OWNER_NAMES = { alpha: OWNER_ALPHA, beta: OWNER_BETA, gamma: OWNER_GAMMA }
 
-let symlinkRefCount = 0
-let processExitHookInstalled = false
-function ensurePluginSymlink() {
-  const link = path.join(PLUGIN_DIR, 'node_modules')
-  let created = false
-  if (!fs.existsSync(link)) { fs.symlinkSync(path.join(RESOURCES, 'node_modules'), link, 'dir'); created = true }
-  symlinkRefCount += 1
-  if (!processExitHookInstalled) {
-    processExitHookInstalled = true
-    process.on('exit', () => {
-      try { if (symlinkRefCount > 0 && fs.lstatSync(link).isSymbolicLink()) fs.unlinkSync(link) } catch {}
-    })
-  }
-  return () => {
-    symlinkRefCount -= 1
-    if (symlinkRefCount === 0) { try { if (fs.lstatSync(link).isSymbolicLink()) fs.unlinkSync(link) } catch {} }
-  }
-}
+// Resolve Host modules without creating or removing a checkout node_modules link.
+import { registerHooks } from 'node:module'
+const hostBase = pathToFileURL(path.join(RESOURCES, 'node_modules/@deepseek-ai/dsh/package.json')).href
+registerHooks({
+  resolve(specifier, context, next) {
+    if (!specifier.startsWith('@deepseek-ai/')) return next(specifier, context)
+    try { return next(specifier, context) } catch (error) {
+      if (error.code !== 'ERR_MODULE_NOT_FOUND') throw error
+      return next(specifier, { ...context, parentURL: hostBase })
+    }
+  },
+})
 
 async function git(cwd, args, env) {
   return (await execFileAsync('git', ['-C', cwd, ...args], { env, maxBuffer: 8 * 1024 * 1024 })).stdout.trim()
@@ -313,7 +308,6 @@ export async function buildOwnerDeliveryScene(options = {}) {
   }
 
   const checkoutBefore = Object.fromEntries(allNames.map(name => [name, null]))
-  const releaseSymlink = ensurePluginSymlink()
   const { apply } = await import(pathToFileURL(path.join(PLUGIN_DIR, 'index.js')).href)
   const captured = []
   const commands = new Map()
@@ -369,6 +363,22 @@ export async function buildOwnerDeliveryScene(options = {}) {
     const planNow = structuredClone(rootTakeover.plan)
     mutator(planNow, rootTakeover)
     return intakeStore.refreshPlan({ ref: rootRef, sessionId: MANAGER_SESSION, plan: planNow, summary: { recheck: 'owner-delivery fixture plan refresh' } })
+  }
+  // #216 success fixtures begin with verified execution/review work records for every
+  // planned child, so delivery tests exercise real merge + receipt paths rather than
+  // the pre-merge archive gate. Failure tests may remove or defer them via beforeApply.
+  const workRecords = openWorkRecordStore(path.join(stateDir, 'work-records.json'))
+  for (const item of childItems) {
+    for (const node of ['execution', 'review']) {
+      const workKey = 'wr-' + crypto.createHash('sha256').update(space.id + '|' + item.key + '|' + node).digest('hex').slice(0, 16)
+      workRecords.save({
+        workKey, spaceId: space.id, issueKey: item.key, ref: { key: item.key, repoKey: item.repoKey },
+        node, role: node === 'review' ? 'reviewer' : 'executor', kind: node === 'review' ? 'review' : 'execution',
+        status: 'verified', title: 'fixture ' + node, summary: '隔离测试已核实必要工作记录。',
+        markdown: 'ghost-hive-work-record v1 issue=' + item.key + '\nfixture verified ' + node,
+        source: { role: node === 'review' ? 'reviewer' : 'executor', binding: { type: 'fixture' } }, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
+      })
+    }
   }
   await options.beforeApply?.({ space, repos, jointSource, candidateStore, mainSettleStore, intakeStore, policyViaFile: null, refreshPlan })
   apply(ctx, { stateDir, startAuthorizationModel: { provider: 'test-provider', model: 'test-merge-model' } })
@@ -430,7 +440,6 @@ export async function buildOwnerDeliveryScene(options = {}) {
     try {
       for (const dispose of disposers.splice(0).reverse()) { try { await dispose() } catch { /* best effort */ } }
     } finally {
-      try { releaseSymlink() } catch { /* symlink already removed */ }
       for (const key of Object.keys(process.env)) if (!(key in originalEnv)) delete process.env[key]
       Object.assign(process.env, originalEnv)
       if (!options.keepTemp && (temp.startsWith('/tmp/') || temp.startsWith('/private/tmp/'))) fs.rmSync(temp, { recursive: true, force: true })

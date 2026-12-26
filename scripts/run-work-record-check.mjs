@@ -11,6 +11,8 @@ const files = [
   'tests/work-record/recovery-service.test.mjs',
   'tests/inbox/work-record-gap.test.mjs',
   'tests/work-record/plugin.test.mjs',
+  'tests/work-record/delivery-readiness.test.mjs',
+  'tests/delivery-archive.test.mjs',
 ]
 for (const file of files) {
   const run = spawnSync(process.execPath, ['--test', path.join(root, file)], { cwd: root, stdio: 'inherit' })

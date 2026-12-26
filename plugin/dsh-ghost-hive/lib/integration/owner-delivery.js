@@ -228,6 +228,7 @@ export async function organizeRepoFormalDelivery({
   repo = null, candidate = null, candidates = null,
   sync = null, syncRequired = undefined, incompatibilities = null,
   reloadSpace = null, assertActive = null,
+  beforeMerge = null, beforeClose = null, afterDelivered = null,
 }) {
   if (!space || !intake) throw new ReleaseError('ISSUE_MISMATCH', '缺少空间或主单接管登记。')
   const trusted = intakeStore.getTakeover({ repoKey: intake.repoKey, number: intake.number })
@@ -291,6 +292,18 @@ export async function organizeRepoFormalDelivery({
   const callerSyncRequired = syncRequiredForCaller({ sync, syncRequired })
   const receiptMap = new Map()
   const deliveredRepoKeys = new Set()
+  // #216: archive every real delivered result independently. A receipt failure is
+  // surfaced on that repository and never rolls back, replaces, or repeats the merge.
+  const annotateArchive = async result => {
+    if (typeof afterDelivered !== 'function') return result
+    try {
+      const annotated = await afterDelivered(result)
+      return annotated?.archive ? { ...result, archive: annotated.archive } : result
+    } catch (error) {
+      return { ...result, archive: { ready: false, status: 'failed', errorCode: String(error?.code ?? 'ARCHIVE_WRITE_FAILED'), gap: '动作回执存档失败，真实交付事实保留，待补写；不重放合入。' } }
+    }
+  }
+  const archiveFields = annotated => annotated?.archive ? { archive: annotated.archive, archivePending: annotated.archive.ready !== true } : {}
 
   const processRepo = async repoKey => {
     const pin = expectedCommitForRepo(repoKey, candidate, candidates)
@@ -360,11 +373,13 @@ export async function organizeRepoFormalDelivery({
           return
         }
         const record = result.record ?? existing
+        const annotated = await annotateArchive({ ...result, record })
         emit({
           status: 'delivered', code: 'ALREADY_DELIVERED', reused: true, delivered: true,
           candidateCommit: record.approval?.candidateCommit ?? record.delivery?.head,
           deliveryId: record.id, mergeCommit: record.delivery?.headAfter ?? record.delivery?.head ?? null,
-          reason: '本仓已成功交付；只读核实合入事实，不重放。',
+          reason: annotated.archivePending ? '本仓已成功交付且不重放；必要动作回执尚未存档，待补写后再交付验收。' : '本仓已成功交付；只读核实合入事实，不重放。',
+          ...archiveFields(annotated),
         })
         deliveredRepoKeys.add(repoKey)
       } catch (error) {
@@ -471,15 +486,18 @@ export async function organizeRepoFormalDelivery({
         authorizationStore, authorizeMergeModel,
         policyIssueKey: policyIssueKey ?? (main.key + '#' + main.number),
         assertPreWrite: () => preWriteAuthority('merge-seal', repoKey),
+        beforeMerge,
       })
       const record = result.record
       if (result.delivered) {
+        const annotated = await annotateArchive(result)
         emit({
           status: 'delivered', code: result.reused ? 'ALREADY_DELIVERED' : 'DELIVERED',
           delivered: true, reused: Boolean(result.reused),
           candidateCommit: record.approval.candidateCommit, deliveryId: record.id, prNumber: record.pr?.number ?? null,
           mergeCommit: record.delivery?.headAfter ?? record.delivery?.head ?? null,
-          reason: result.reused ? '已合入，读回核实回执，未重放。' : '合入并读回证明通过。',
+          reason: annotated.archivePending ? '真实合入已确认，未重放；必要动作回执尚未存档，待补写后再交付验收。' : (result.reused ? '已合入，读回核实回执，未重放。' : '合入并读回证明通过。'),
+          ...archiveFields(annotated),
         })
         deliveredRepoKeys.add(repoKey)
       } else {
@@ -531,6 +549,7 @@ export async function organizeRepoFormalDelivery({
         space, intake, intakeStore, candidateStore, mainSettleStore, mergeAdapter, issueAdapter,
         exec, jointSource,
         assertPreWrite: () => preWriteAuthority('close-main-seal', null),
+        beforeClose,
       })
     } catch (error) {
       const code = errorCode(error)
@@ -608,6 +627,10 @@ export async function organizeRepoFormalDelivery({
       : (postDeliveryPending && everyRepoDelivered ? 'pending-joint' : (deliveredCount > 0 ? 'partial' : 'pending'))
   }
   const receipts = Object.fromEntries(perRepo.map(entry => [entry.repoKey, entry]))
+  const archivePending = perRepo.some(entry => entry.delivered === true && entry.archive && entry.archive.ready !== true)
+  if (archivePending) overallStatus = 'archive-pending'
+  const acceptanceReady = managerAcceptanceReady && !archivePending
+  const awaitingAcceptance = awaitingManagerAcceptance && !archivePending
 
   return {
     kind: initialAuthority.kind,
@@ -616,8 +639,9 @@ export async function organizeRepoFormalDelivery({
     perRepo,
     receipts,
     overallStatus,
-    managerAcceptanceReady,
-    awaitingManagerAcceptance,
+    managerAcceptanceReady: acceptanceReady,
+    awaitingManagerAcceptance: awaitingAcceptance,
+    archivePending,
     postDeliveryPending,
     settled: Boolean(settlement.settled),
     closed: mainClosed,
@@ -625,7 +649,7 @@ export async function organizeRepoFormalDelivery({
     remainingReasons,
     summary,
     settleError,
-    handoff: initialAuthority.kind === 'repo-owner' ? { to: 'manager', awaitingManagerAcceptance, mainClosed } : null,
+    handoff: initialAuthority.kind === 'repo-owner' ? { to: 'manager', awaitingManagerAcceptance: awaitingAcceptance, mainClosed, ...(archivePending ? { archivePending: true } : {}) } : null,
   }
 }
 

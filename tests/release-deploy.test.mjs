@@ -14,6 +14,8 @@ import { openIntakeStore } from '../plugin/dsh-ghost-hive/lib/intake-store.js'
 import { parseIssueReference } from '../plugin/dsh-ghost-hive/lib/github-issue.js'
 import { openStartAuthorizationStore } from '../plugin/dsh-ghost-hive/lib/permission/start-policy-store.js'
 import { openFinalMergeStore } from '../plugin/dsh-ghost-hive/lib/final-merge-store.js'
+import { openMainSettleStore } from '../plugin/dsh-ghost-hive/lib/main-settle-store.js'
+import { openWorkRecordStore } from '../plugin/dsh-ghost-hive/lib/work-record/store.js'
 import {
   parseOriginalRequirements,
   evaluateReleaseActionPolicy,
@@ -126,7 +128,7 @@ process.on('exit', () => { try { fs.rmSync(STAGE_ROOT, { recursive: true, force:
 
 let mainBody = DEFAULT_MAIN_BODY
 
-function createEnv(t, { policy = null, doubles = null } = {}) {
+function createEnv(t, { policy = null, doubles = null, planItems = null, seed = null } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hive-rd-125-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
   const stateDir = path.join(root, 'state')
@@ -165,7 +167,7 @@ function createEnv(t, { policy = null, doubles = null } = {}) {
   {
     const intakeFile = path.join(stateDir, 'intakes.json')
     const doc = JSON.parse(fs.readFileSync(intakeFile, 'utf8'))
-    for (const item of doc.intakes) item.plan = { version: 1, truncated: false, items: [{ key: MAIN_KEY, role: 'root', included: true }] }
+    for (const item of doc.intakes) item.plan = { version: 1, truncated: false, items: planItems ?? [{ key: MAIN_KEY, role: 'root', included: true }] }
     fs.writeFileSync(intakeFile, JSON.stringify(doc, null, 2))
   }
   const policyStore = openStartAuthorizationStore({ filePath: path.join(stateDir, 'start-authorization.json') })
@@ -192,6 +194,7 @@ const d = doubles ?? createDoubles()
       readEvents: async () => currentEvents,
     },
   }
+  if (seed) seed({ stateDir, store, space, intakeStore, finalMergeStore, mainBody })
   const tools = new Map()
   const noop = () => {}
   const disposers = []
@@ -342,6 +345,67 @@ test('native approval turn parsing is fixed-format and action-specific', () => {
   assert.throws(() => extractReleaseApproval({ ...turn, text: '批准部署 repo=' + REPO + ' target=' + TARGET + ' candidate=' + CANDIDATE }, 'deploy', { repoKey: REPO, targetBranch: TARGET, environment: ENV }), error => error.code === 'RELEASE_APPROVAL_FORMAT_INVALID')
 })
 
+test('#216 只读核档工具对未合入的独立单展示待补必要记录，不等待关单也不触发远端动作', async t => {
+  const env = createEnv(t)
+  const result = await env.run('hive_read_delivery_readiness', { main: MAIN_REF })
+  assert.equal(result.ok, true, result.message)
+  assert.equal(result.value.scope, 'single')
+  assert.equal(result.value.reference, MAIN_KEY)
+  assert.equal(result.value.ready, false)
+  assert.equal(result.value.archive.status, 'awaiting-merge')
+  assert.equal(result.value.archive.ready, false)
+  assert.equal(result.value.delivery.completed, 0)
+  assert.deepEqual(result.value.pending.filter(item => item.kind === 'work-record').map(item => item.node).sort(), ['execution', 'review'])
+  assert.equal(result.value.closed, false)
+  assert.equal(env.doubles.calls.publish.length, 0)
+  assert.equal(env.doubles.calls.deploy.length, 0)
+  assert.equal(env.doubles.calls.readIssue.length, 0)
+  const rendered = env.tools.get('hive_read_delivery_readiness').output.render({}, result.value)[0].text
+  assert.match(rendered, /交付存档核对 · 独立单/)
+  assert.match(rendered, /核档不依赖工单关闭/)
+  assert.match(rendered, /待补事项/)
+})
+
+test('#216 只读核档工具对迭代逐仓分别展示真实交付事实与待补回执/工作记录，不要求主单已关闭', async t => {
+  const childKey = REPO + '#11'
+  const deliveredSha = 'd'.repeat(40)
+  const env = createEnv(t, {
+    planItems: [
+      { key: MAIN_KEY, role: 'root', included: true },
+      { key: childKey, role: 'child', included: true, cancelled: false, repoKey: REPO, number: 11 },
+    ],
+    seed: ({ stateDir, space }) => {
+      const settles = openMainSettleStore(path.join(stateDir, 'main-settles.json'))
+      const approved = settles.approve({
+        spaceId: space.id, mainKey: REPO, mainNumber: 10, repoKey: REPO, candidateId: 'cand-iteration',
+        pr: { number: 77, url: 'https://github.com/acme-org/repo-1/pull/77' },
+        approval: { candidateCommit: deliveredSha, targetBranch: TARGET, approvedBy: 'owner', approvedAt: '2026-12-01T00:00:00.000Z', instruction: '批准交付 main=' + MAIN_KEY + ' repo=' + REPO + ' candidate=' + deliveredSha, source: { kind: 'native-user-turn', sessionId: MAIN, seq: 9, at: '2026-12-01T00:00:00.000Z' } },
+        target: { branch: TARGET, head: 'e'.repeat(40), verifiedAt: '2026-12-01T00:00:00.000Z' },
+      })
+      settles.recordReceipt(approved.id, { state: 'confirmed', phase: 'merge', prNumber: 77, prUrl: 'https://github.com/acme-org/repo-1/pull/77', head: deliveredSha, base: 'e'.repeat(40), detail: '隔离替身真实合并回执。' })
+    },
+  })
+  const result = await env.run('hive_read_delivery_readiness', { main: MAIN_REF })
+  assert.equal(result.ok, true, result.message)
+  assert.equal(result.value.scope, 'iteration')
+  assert.equal(result.value.closed, false)
+  assert.equal(result.value.archive.ready, false)
+  assert.equal(result.value.delivery.completed, 1)
+  assert.equal(result.value.delivery.total, 1)
+  assert.equal(result.value.completed[0].repoKey, REPO)
+  assert.equal(result.value.completed[0].commit, deliveredSha)
+  assert.equal(result.value.completed[0].prNumber, 77)
+  assert.ok(result.value.pending.some(item => item.kind === 'action-receipt' && item.action === 'merge' && item.repoKey === REPO))
+  assert.ok(result.value.pending.some(item => item.kind === 'work-record' && item.reference === childKey))
+  assert.equal(env.doubles.calls.publish.length, 0)
+  assert.equal(env.doubles.calls.deploy.length, 0)
+  assert.equal(env.doubles.calls.readIssue.length, 0)
+  const rendered = env.tools.get('hive_read_delivery_readiness').output.render({}, result.value)[0].text
+  assert.match(rendered, /交付存档核对 · 迭代逐仓/)
+  assert.match(rendered, /真实成功事实/)
+  assert.match(rendered, /待补事项/)
+})
+
 test('AC1: allowing merge (policy full + approved final-merge record + native 批准合入 turn) grants neither publish nor deploy', async t => {
   const env = createEnv(t)
   const pub = await env.run('hive_publish_release', publishArgs())
@@ -366,6 +430,16 @@ test('AC1: publish allowed (policy full) does not authorize deploy; deploy needs
   assert.equal(pub.value.receipt.branch, TARGET)
   assert.equal(pub.value.receipt.candidateCommit, CANDIDATE)
   assert.equal(env.doubles.calls.publish.length, 1)
+  // #216: the real release success is returned independently of its comment receipt.
+  // A receipt failure is surfaced (never swallowed or reported as archived) and
+  // does not repeat the already successful release.
+  assert.ok(pub.value.archive, 'release result must carry archive readiness')
+  assert.equal(pub.value.archive.action, 'release')
+  assert.equal(pub.value.archive.ready, pub.value.archive.status === 'verified')
+  assert.equal(pub.value.archive.ready, false, 'isolated receipt write is not archived')
+  assert.equal(pub.value.archivePending, true)
+  assert.ok(pub.value.archive.gap, 'failure must show a补写 gap instead of being swallowed')
+  assert.equal(pub.value.receipt.tag, TAG, 'real release success fact remains')
 
   // Deploy with the same turn text / repo / candidate is still manual and unauthorized.
   const dep = await env.run('hive_deploy_release', deployArgs())
@@ -848,6 +922,49 @@ test('concurrent identical publish and deploy calls coalesce into a single exter
   assert.equal(store.list().length, 2)
 })
 
+test('#216 真实注册核档工具复用主管与工作区权限，拒绝外部会话、跨空间调用和迭代 scope 降级', async t => {
+  const env = createEnv(t, {
+    planItems: [
+      { key: MAIN_KEY, role: 'root', included: true },
+      { key: REPO + '#11', role: 'child', included: true, cancelled: false, repoKey: REPO, number: 11 },
+    ],
+  })
+  const tool = env.tools.get('hive_read_delivery_readiness')
+  const call = async (args, agent) => { try { return { ok: true, value: await tool.execute(args, { agent }) } } catch (error) { return { ok: false, code: error.code ?? null, message: error.message } } }
+  const manager = await call({ main: MAIN_REF }, env.agent)
+  assert.equal(manager.ok, true, manager.message); assert.equal(manager.value.scope, 'iteration')
+  const downgrade = await call({ main: MAIN_REF, scope: 'single' }, env.agent)
+  assert.equal(downgrade.ok, false); assert.equal(downgrade.code, 'DELIVERY_READINESS_SCOPE_DOWNGRADE')
+  const memberAgent = { session: { id: 'workspace-member', header: { id: 'workspace-member', cwd: env.workspace.path } } }
+  env.workspace.sessionIds.push('workspace-member')
+  const member = await call({ main: MAIN_REF }, memberAgent)
+  assert.equal(member.ok, true, member.message); assert.equal(member.value.scope, 'iteration')
+  const outsider = await call({ main: MAIN_REF }, { session: { id: 'other-space-manager', header: { id: 'other-space-manager', cwd: '/tmp' } } })
+  assert.equal(outsider.ok, false); assert.equal(outsider.code, 'SPACE_ACCESS_DENIED')
+  const subagent = await call({ main: MAIN_REF }, { session: { id: 'sub', header: { id: 'sub', cwd: env.workspace.path, origin: 'subagent', parentSession: MAIN } } })
+  assert.equal(subagent.ok, false); assert.equal(subagent.code, 'MAIN_SESSION_REQUIRED')
+  // A direct issue reference cannot be redirected to another space: only the bound issue's own space is looked up.
+  const missing = await call({ main: 'acme-org/other#1' }, env.agent)
+  assert.equal(missing.ok, false)
+})
+
+test('#216 真实注册核档工具按空间隔离必要记录：旧空间已核实记录不能掩盖本空间当前待补', async t => {
+  const seed = ({ stateDir, space }) => {
+    const store = openWorkRecordStore(path.join(stateDir, 'work-records.json'))
+    const make = (workKey, spaceId, node, status) => ({ workKey, spaceId, issueKey: MAIN_KEY, ref: { key: MAIN_KEY, repoKey: REPO }, node, role: node === 'review' ? 'reviewer' : 'executor', kind: node, status, title: 'fixture', summary: 'fixture', markdown: 'ghost-hive-work-record v1 issue=' + MAIN_KEY + '\n' + status, gap: status === 'verified' ? null : { code: 'github-unavailable', message: '当前空间必要评论待写。' }, createdAt: '2026-12-01T00:00:00Z', updatedAt: '2026-12-01T00:00:00Z' })
+    store.save(make('wr-1111111111111111', 'space-old', 'execution', 'verified'))
+    store.save(make('wr-2222222222222222', 'space-old', 'review', 'verified'))
+    store.save(make('wr-3333333333333333', space.id, 'execution', 'deferred'))
+    store.save(make('wr-4444444444444444', space.id, 'review', 'verified'))
+  }
+  const env = createEnv(t, { seed })
+  const result = await env.run('hive_read_delivery_readiness', { main: MAIN_REF, scope: 'single' })
+  assert.equal(result.ok, true, result.message)
+  const pending = result.value.pending.filter(item => item.kind === 'work-record')
+  assert.deepEqual(pending.map(item => [item.node, item.status]), [['execution', 'deferred']])
+  assert.match(pending[0].gap, /待写/)
+  assert.equal(result.value.preMerge.ready, false)
+})
 test('end-to-end via real tool entry with the REAL gh release adapter against isolated fake gh executable', async t => {
   const { createGhReleasePublishAdapter } = await import('../plugin/dsh-ghost-hive/lib/release-deploy-adapters.js')
   const { execFile } = await import('node:child_process')
