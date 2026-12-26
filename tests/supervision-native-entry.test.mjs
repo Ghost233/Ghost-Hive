@@ -89,6 +89,17 @@ test('a per-issue disabled entry skips the native observer after it was switched
   assert.equal(f.calls.legacyStream.length, 0)
 })
 
+test('native timeout records one interruption and retains the reason', async t => {
+  const f = fixture(t)
+  f.setObservation({ status: 'unavailable', reason: 'supervisor-turn-timeout', sessionId: 'supervisor-1', prompted: true })
+  await f.service.scan('manual')
+  const entry = f.service.store.get(ISSUE_KEY)
+  assert.equal(entry.status, 'unavailable')
+  assert.equal(entry.checks.at(-1).error.code, 'timeout')
+  assert.ok(entry.checks.at(-1).error.message)
+  assert.equal(entry.interruptions.filter(item => item.status === 'open').length, 1)
+})
+
 test('unreadable native supervision stays unavailable rather than being projected as normal', async t => {
   const f = fixture(t)
   f.setObservation({ status: 'unreadable', reason: 'required-read-evidence-missing', sessionId: 'supervisor-1', prompted: true })

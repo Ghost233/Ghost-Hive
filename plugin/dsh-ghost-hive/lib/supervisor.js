@@ -54,6 +54,7 @@ const ACTIVE_REVIEW = new Set(['in-review', 'fix-requested'])
 const STATUS = new Set(['idle', 'online', 'unavailable', 'disabled'])
 const SYSTEM_PROMPT = '你是 Hive 的可选本地监督者。只根据给定证据提出监督建议或简短报告；不得决定开工、权限或放行，也不得写入 Git。你只能建议，不能改变优先级、需求、验收、合并、发布或容量。'
 const ERROR_HINTS = {
+  timeout: '监督模型服务未在时限内响应。',
   'model-unavailable': '当前 Host 未提供可用的模型服务或默认模型选择。',
   NO_ADAPTER: '没有可用的模型服务路由。',
   MISSING_CREDENTIAL: '模型服务缺少凭据。',
@@ -997,7 +998,7 @@ export function buildSupervisionPrompt(evidence, maxChars = DEFAULT_MAX_PROMPT_C
 /** Classify a model-service failure without persisting the provider's raw error body. Shared with the on-demand report so both local-model surfaces degrade the same way. */
 export function classifyLlmError(error, { timedOut, callerAborted }) {
   if (callerAborted) return { code: 'aborted', message: '监督调用已被取消。' }
-  if (timedOut) return { code: 'timeout', message: '监督模型服务未在时限内响应。' }
+  if (timedOut) return { code: 'timeout', message: ERROR_HINTS.timeout }
   const code = isNonEmptyString(error?.code) ? error.code : 'llm-error'
   const status = Number.isInteger(error?.status) ? error.status : null
   const http = /^HTTP_(\d{3})$/i.exec(code)
