@@ -563,7 +563,17 @@ export async function organizeRepoFormalDelivery({
         mergeAdapter, issueAdapter, exec, jointSource,
         authorizationStore, authorizeMergeModel,
         policyIssueKey: policyIssueKey ?? (main.key + '#' + main.number),
-        assertPreWrite: () => preWriteAuthority('merge-seal', repoKey),
+        assertPreWrite: async ({ phase, candidateCommit }) => {
+          try {
+            await preWriteAuthority(phase, repoKey)
+          } catch (error) {
+            if (phase === 'merge-seal' && error?.code === 'MANAGER_NOT_IDLE') {
+              throw new OwnerIntegrationAuthorityError(error.code, error.message +
+                ` ${repoKey} 候选 ${candidateCommit} 已有批准记录，本次未发起合入。主管空闲后，请用同一主单、仓库和候选重新调用 hive_organize_repo_delivery，届时会重新核验权限和候选。`)
+            }
+            throw error
+          }
+        },
         beforeMerge,
       })
       const record = result.record

@@ -432,6 +432,35 @@ test('验收4: 后置联验未完成时各仓先交付但整体保持待验状�
   assert.equal(scene.mergeCallsFor('beta').length, 1)
 })
 
+test('主管在批准后恢复运行时保留候选，空闲后重新核权且只合入一次', { timeout: 240000 }, async t => {
+  const scene = await makeScene(t)
+  await scene.policy('set global merge manual')
+  await allowRepo(scene, 'alpha')
+  const args = { main: scene.mainRef, repo: scene.alphaKey, candidate: scene.repos.alpha.candidate.headCommit }
+  const active = () => scene.readMainStore().getActiveByRepo({
+    spaceId: scene.spaceId, mainKey: scene.repos.service.repoKey, mainNumber: 60, repoKey: scene.alphaKey,
+  })
+  const before = await devTip(scene, 'alpha')
+  let resumed = true
+  Object.defineProperty(scene.sceneState, 'managerState', { get: () => ({ running: resumed && active()?.status === 'approved' }) })
+  const refused = await expectCode(() => scene.callOrganize(args, OWNER_ALPHA), 'MANAGER_NOT_IDLE')
+  assert.equal(active().status, 'approved')
+  assert.equal(active().pendingWrite, null)
+  assert.equal(active().approval.candidateCommit, args.candidate)
+  assert.equal(scene.mergeCallsFor('alpha').length, 0)
+  assert.equal(await devTip(scene, 'alpha'), before)
+  assert.match(refused.message, /批准.*未发起合入/)
+  assert.ok(refused.message.includes(args.candidate))
+  resumed = false
+  const result = await scene.callOrganize(args, OWNER_ALPHA)
+  assert.equal(rowOf(result, scene.alphaKey).status, 'delivered')
+  assert.equal((await scene.callOrganize(args, OWNER_ALPHA)).perRepo[0].reused, true)
+  assert.equal(scene.mergeCallsFor('alpha').length, 1)
+  assert.equal(scene.mergeCallsFor('beta').length, 0)
+  assert.equal(scene.mainIssueState(), 'open')
+  assert.equal(await scene.assertCheckoutReadOnly(), true)
+})
+
 test('验收5: 主管不发言/非空闲时约束——主管忙或待输入拒绝负责人，subagent/非现任会话/跨仓/旧候选均拒绝，主检出只读', { timeout: 240000 }, async t => {
   const scene = await makeScene(t)
   await scene.policy('set global merge manual')
