@@ -162,10 +162,10 @@ function makeHarness(t) {
   }
   const watch = () => ciStore.get(ISSUE_KEY)
   let capacityOnResumeDeliveredHook = null
-  function newFollowUps({ autoStart = false } = {}) {
+  function newFollowUps({ autoStart = false, store = followUpStore } = {}) {
     if (followUps) followUps.dispose()
     followUps = createExecutorFollowUpService({
-      store: followUpStore,
+      store,
       hiveStore: { getSpace: id => id === state.space.id ? state.space : null },
       intakeStore: { listTakeovers: () => [structuredClone(state.intake)] },
       executionStore,
@@ -427,6 +427,66 @@ test('resume guidance exposes a dedicated follow-up prompt and keeps unmet/ready
   assert.match(decision.instruction, /一次性跟进已触发/)
   const waiting = classifyResume({ record, intake, evidence: { headCommit: 'a'.repeat(40), body: BODY, issueState: 'OPEN', ci: { state: 'waiting', reason: '等待检查' }, followup: { state: 'unmet', followupId: 'followup-7-1' } } })
   assert.equal(waiting.state, 'waiting-ci')
+})
+
+async function waitingExecutor(t) {
+  const { registerExecutionWait } = await import('../../plugin/dsh-ghost-hive/lib/supervision/handoff.js')
+  const h = makeHarness(t)
+  await h.service.tick()
+  await new Promise(resolve => setImmediate(resolve))
+  h.settleRound(1)
+  const register = (condition, resolveRegisteredAt) => registerExecutionWait({
+    executionStore: h.executionStore, issueKey: ISSUE_KEY, sessionId: h.record().sessionId,
+    condition, resolveRegisteredAt, at: new Date(h.clock.now).toISOString(),
+  }).wait
+  const schedule = () => h.followUps.schedule({ agent: h.agent(), reference: 'acme-org/service-alpha#7', delaySeconds: 60 }).followUp
+  const wait = register('first check')
+  const first = schedule()
+  h.clock.now += 10_000
+  register(wait.condition, wait.registeredAt)
+  return { h, first, register, schedule }
+}
+
+test('a resolved wait frees the schedule before its deadline, without replacing an active timer', async t => {
+  const { h, first, schedule } = await waitingExecutor(t)
+  const replacement = schedule()
+  assert.notEqual(first.id, replacement.id)
+  assert.equal(h.followUpStore.get(ISSUE_KEY, first.id).status, 'cancelled')
+  assert.throws(schedule, { code: 'FOLLOWUP_ALREADY_SCHEDULED' })
+  h.clock.now += 60_000
+  await Promise.all([h.followUps.tickDue(), h.service.tick()])
+  await h.followUps.flush()
+  assert.equal(h.prompted.length, 2)
+  assert.equal(h.record().deliveries.at(-1).id, replacement.deliveryIdBase)
+})
+
+test('restart cannot apply an old timer to a later registered wait', async t => {
+  const { h, first, register } = await waitingExecutor(t)
+  h.clock.now += 1_000
+  const later = register('first check')
+  h.clock.now += 1_000
+  register(later.condition, later.registeredAt)
+  h.clock.now += 60_000
+  const store = openExecutorFollowUpStore(h.followUpStore.filePath)
+  assert.equal(store.active(ISSUE_KEY).waitRegisteredAt, first.waitRegisteredAt)
+  assert.notEqual(first.waitRegisteredAt, later.registeredAt)
+  const restarted = h.newFollowUps({ store })
+  await restarted.start()
+  await restarted.flush()
+  assert.equal(h.prompted.length, 1)
+  assert.equal(store.get(ISSUE_KEY, first.id).status, 'cancelled')
+})
+
+test('resolving a wait cannot replace a timer whose delivery is unknown', async t => {
+  const { h, first, schedule } = await waitingExecutor(t)
+  h.executionStore.update(h.record().id, row => {
+    row.deliveries.push({ id: first.deliveryIdBase, sessionId: row.sessionId, status: 'unknown', requestedAt: first.requestedAt })
+  })
+  assert.throws(schedule, { code: 'FOLLOWUP_ALREADY_SCHEDULED' })
+  assert.equal(h.followUpStore.active(ISSUE_KEY).id, first.id)
+  await h.newFollowUps().start()
+  assert.equal(h.followUpStore.get(ISSUE_KEY, first.id).status, 'unverified')
+  assert.equal(h.prompted.length, 1)
 })
 
 test('a wait resolved by its executor before follow-up delivery never reacquires a seat', async t => {

@@ -195,6 +195,21 @@ export function createExecutorFollowUpService(options = {}) {
     return { state: 'pending', deliveryId: attempt === 1 ? base : base + '-r' + attempt, attempt }
   }
 
+  // A second wait replaces registeredWait, including when the condition text repeats.
+  function waitEnded(followup, record, nowMs) {
+    const wait = record.registeredWait
+    if (!wait || wait.issueKey !== followup.issueKey || wait.sessionId !== followup.sessionId) return false
+    if (followup.waitRegisteredAt !== undefined) {
+      if (followup.waitRegisteredAt === null) return false
+      if (wait.registeredAt !== followup.waitRegisteredAt) return Date.parse(wait.registeredAt) > Date.parse(followup.waitRegisteredAt)
+      return wait.active === false && Date.parse(wait.resolvedAt) <= nowMs
+    }
+    // Older entries only recorded the schedule time.
+    const requested = Date.parse(followup.requestedAt)
+    return wait.active === false && Date.parse(wait.registeredAt) <= requested
+      && requested < Date.parse(wait.resolvedAt) && Date.parse(wait.resolvedAt) <= nowMs
+  }
+
   function evidenceFor(intakeOrRepoKey, number, record = null, evidenceOptions = {}) {
     const repoKey = typeof intakeOrRepoKey === 'string' ? intakeOrRepoKey : intakeOrRepoKey?.repoKey
     const num = typeof intakeOrRepoKey === 'string' ? number : intakeOrRepoKey?.number
@@ -229,13 +244,7 @@ export function createExecutorFollowUpService(options = {}) {
     if (delivery.state === 'awaiting-verification') {
       return { state: 'awaiting-verification', followupId: followup.id, deliveryId: delivery.deliveryId, reason: '一次性跟进的投递状态为 ' + delivery.receipt?.status + '，结果不明先核实，不盲目重投', deliveryIdBase: followup.deliveryIdBase }
     }
-    // The executor may already have verified recovery while a timer was pending.
-    // Only retire a follow-up scheduled during that same registered wait.
-    const wait = current.registeredWait
-    const requested = Date.parse(followup.requestedAt)
-    if (wait?.active === false && wait.issueKey === followup.issueKey && wait.sessionId === followup.sessionId
-      && Date.parse(wait.registeredAt) <= requested && requested < Date.parse(wait.resolvedAt)
-      && Date.parse(wait.resolvedAt) <= nowMs) {
+    if (waitEnded(followup, current, nowMs)) {
       return { state: 'cancelled', followupId: followup.id, reason: '执行者已解除本次等待，不重复唤醒', deliveryIdBase: followup.deliveryIdBase }
     }
     const early = followup.plannedCiWait === true
@@ -400,14 +409,21 @@ export function createExecutorFollowUpService(options = {}) {
       throw new ExecutorFollowUpError('FOLLOWUP_EXECUTION_HELD', '执行已人工停止、终止或被阻止自动续做，不能安排一次性跟进。')
     }
     const issueKey = ref.key
-    if (store.active(issueKey)) throw new ExecutorFollowUpError('FOLLOWUP_ALREADY_SCHEDULED', '本工单已有待触发的一次性跟进，不能重复安排。')
+    const pending = store.active(issueKey)
+    if (pending && (pending.executionId !== record.id || pending.sessionId !== sessionId
+      || !waitEnded(pending, record, now()) || deliveryStateOf(record, pending.deliveryIdBase).state !== 'pending')) {
+      throw new ExecutorFollowUpError('FOLLOWUP_ALREADY_SCHEDULED', '本工单已有待触发的一次性跟进，不能重复安排。')
+    }
     const ci = readCi({ repoKey: ref.repoKey, number: ref.number, issueKey, executionId: record.id, sessionId }, record)
     if (ci?.stale === true) throw new ExecutorFollowUpError('FOLLOWUP_CI_STALE', '当前候选已过期，不能安排一次性跟进。')
+    if (pending) cancel(issueKey, '先前等待已解除，不重复唤醒')
+    const wait = record.registeredWait
+    const waitRegisteredAt = wait?.active && wait.issueKey === issueKey && wait.sessionId === sessionId ? wait.registeredAt : null
     const id = store.allocateId(ref.number)
     const nowMs = now()
     const deliveryIdBase = 'hive-followup-' + ref.number + '-' + createHash('sha256').update(issueKey + ':' + id).digest('hex').slice(0, 16)
     const followup = {
-      id, issueKey, repoKey: ref.repoKey, number: ref.number, spaceId: intake.spaceId,
+      id, issueKey, repoKey: ref.repoKey, number: ref.number, spaceId: intake.spaceId, waitRegisteredAt,
       executionId: record.id, sessionId, candidateSha: ci?.candidateSha ?? null, prNumber: Number.isSafeInteger(ci?.prNumber) ? ci.prNumber : null,
       plannedCiWait: ci?.state === 'waiting' && isNonEmptyString(ci?.candidateSha) && Number.isSafeInteger(ci?.prNumber)
         && Array.isArray(ci?.remainingChecks) && ci.remainingChecks.length > 0
