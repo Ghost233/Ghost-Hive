@@ -477,6 +477,13 @@ function externalMessages(events, persisted, spaceId) {
   return withoutExecutionDeliveries(withoutQueuedDeliveries(nonConsult, sent), persisted, spaceId)
 }
 
+// The review store appends a fresh review after a later seat submits a new candidate.
+// A pending successor supersedes the earlier pass, even before it has any rounds.
+export function latestExecutionReview(reviews, execution) {
+  if (!execution?.id || !execution.spaceId || !execution.issueKey || !Array.isArray(reviews)) return undefined
+  return reviews.findLast(row => row?.spaceId === execution.spaceId && row.executionId === execution.id && row.issueKey === execution.issueKey)
+}
+
 export function withoutExecutionDeliveries(events, persisted, spaceId) {
   const sent = new Map()
   for (const row of Object.values(persisted.executions?.executions ?? {})) {
@@ -484,7 +491,9 @@ export function withoutExecutionDeliveries(events, persisted, spaceId) {
     for (const receipt of row.deliveries) {
       if (typeof receipt?.id !== 'string' || !receipt.id || !Number.isSafeInteger(receipt.userSeq) || !['accepted', 'observed'].includes(receipt.status)) continue
       if (receipt.id.startsWith('hive-review-fix-')) {
-        const review = persisted.reviews?.reviews?.find(r => r?.executionId === row.id && r.issueKey === row.issueKey && r.spaceId === spaceId)
+        // Historical fix messages still belong to the exact review that sent them.
+        const review = persisted.reviews?.reviews?.find(r => r?.executionId === row.id && r.issueKey === row.issueKey && r.spaceId === spaceId
+          && r.rounds?.some(round => reviewAutoFixDeliveryId(r.id, round.round) === receipt.id))
         const failed = review?.rounds?.find(round => round.verdict === 'fail' && reviewAutoFixDeliveryId(review.id, round.round) === receipt.id)
         if (failed?.fixRequest?.deliveryId !== receipt.id || failed.fixRequest.sessionId !== receipt.sessionId
           || failed.autoFix?.deliveryId !== receipt.id || failed.autoFix.targetSessionId !== receipt.sessionId
@@ -703,7 +712,7 @@ export function verifyH217Evidence(bundle = {}) {
     traceabilityOk = false
     addFailure(failures, 'PERSISTED_TRACE_MISSING', 'Valid persisted intakes.json, executions.json, and reviews.json are required for traceability verification.')
   }
-  const execByIssue = new Map((persistedExecs ?? []).map(row => [normalizeIssueKey(row.issueKey), row]))
+  const execByIssue = new Map((persistedExecs ?? []).filter(row => row.spaceId === bundle.spaceId).map(row => [normalizeIssueKey(row.issueKey), row]))
   for (const ticket of tickets) {
     const normKey = normalizeIssueKey(ticket?.issueKey)
     if (!normKey) {
@@ -736,15 +745,12 @@ export function verifyH217Evidence(bundle = {}) {
       addFailure(failures, 'REVIEW_CANDIDATE_MISMATCH', `Ticket ${ticket.issueKey} passing review commit does not match final candidate.`)
     }
     if (persistedReviews) {
-      const matchingPersistedRev = persistedReviews.filter(r => normalizeIssueKey(r.issueKey) === normKey)
-      const hasPersistedPass = matchingPersistedRev.some(r => {
-        const lastRound = r.rounds.at(-1)
-        return r.status === 'passed'
-          && r.currentCandidate.commit === candidate
-          && lastRound?.verdict === 'pass'
-          && lastRound.candidateCommit === candidate
-          && lastRound.tests.some(t => t.exitCode === 0 && t.native?.head === candidate)
-      })
+      const execution = execByIssue.get(normKey)
+      const current = latestExecutionReview(persistedReviews, execution)
+      const lastRound = current?.rounds.at(-1)
+      const hasPersistedPass = current?.status === 'passed' && current.currentCandidate.commit === candidate
+        && lastRound?.verdict === 'pass' && lastRound.candidateCommit === candidate
+        && lastRound.tests.some(t => t.exitCode === 0 && t.native?.head === candidate)
       if (!hasPersistedPass) {
         traceabilityOk = false
         addFailure(failures, 'PERSISTED_TRACE_MISMATCH', `Ticket ${ticket.issueKey} lacks a passing review bound to ${candidate} (currentCandidate.commit & last round & native test head) in reviews.json.`)
@@ -1025,10 +1031,10 @@ export function verifyH217Evidence(bundle = {}) {
     } else {
       const taskA = reuse.taskAIssueKey
         ? execByIssue.get(normalizeIssueKey(reuse.taskAIssueKey))
-        : persistedExecs.find(e => executionLineageSet(e).has(sid) && e.seats.length >= 2)
+        : persistedExecs.find(e => e.spaceId === bundle.spaceId && executionLineageSet(e).has(sid) && e.seats.length >= 2)
       const taskB = reuse.taskBIssueKey
         ? execByIssue.get(normalizeIssueKey(reuse.taskBIssueKey))
-        : persistedExecs.find(e => e !== taskA && executionLineageSet(e).has(sid) && e.seats.length >= 1)
+        : persistedExecs.find(e => e.spaceId === bundle.spaceId && e !== taskA && executionLineageSet(e).has(sid) && e.seats.length >= 1)
       if (!taskA || !taskB || taskA === taskB || !executionLineageSet(taskA).has(sid) || !executionLineageSet(taskB).has(sid) || taskA.seats.length < 2) {
         reuseOk = false
         addFailure(failures, 'SESSION_REUSE_UNBACKED', 'Expected same session across Task A (single row with >=2 seats) and Task B in executions.json.')
@@ -1048,8 +1054,7 @@ export function verifyH217Evidence(bundle = {}) {
           reuseOk = false
           addFailure(failures, 'SEAT_TIME_INVERTED', 'A.seats[0] -> B.seats[0] -> A.seats[1] timestamps are inverted or overlap on the same session.')
         } else {
-          const normA = normalizeIssueKey(taskA.issueKey)
-          const revA = persistedReviews.find(r => normalizeIssueKey(r.issueKey) === normA)
+          const revA = latestExecutionReview(persistedReviews, taskA)
           const failedRound = revA?.rounds.find(rnd => rnd.verdict === 'fail'
             && (!reuse.repairDeliveryId || (rnd.autoFix?.deliveryId === reuse.repairDeliveryId && rnd.fixRequest?.sessionId === sid)))
           const failMs = parseIsoMs(failedRound?.reviewedAt)

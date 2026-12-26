@@ -540,6 +540,21 @@ test('observed delivery binds fresh owner actions and the manager verification t
     nativeEvents.splice(-5, 0, settle, receipt)
     content[0].text = answer.replace(rows[0].pr.url, rows[0].pr.url + '  ')
     assert.equal((await read()).supervisorReport?.messageSeq, 22)
+    // The periodic key-report scan may first observe the settlement after the readiness read.
+    report.firstSeenAt = iso(21500)
+    assert.equal((await read()).supervisorReport, undefined, 'late scan with no attributable close timestamp')
+    summary.mainCloseAttempt = { number: 100, state: 'closed', closedAt, responseAt: iso(11000) }
+    Object.assign(summary.mainClose, { actor: 'fixture-alice', at: iso(12000) })
+    summary.receipts[0].receivedAt = iso(12001)
+    assert.equal((await read()).supervisorReport?.messageSeq, 22)
+    for (const [row, key, bad] of [[summary.mainClose, 'actor', 'other'], [summary.mainClose, 'at', iso(22000)],
+      [summary.mainCloseAttempt, 'closedAt', iso(11000)], [summary.mainCloseAttempt, 'number', 101],
+      [summary.mainCloseAttempt, 'responseAt', iso(9000)], [summary.receipts[0], 'receivedAt', iso(21500)]]) {
+      const original = row[key]
+      row[key] = bad
+      assert.equal((await read()).supervisorReport, undefined, key)
+      row[key] = original
+    }
     for (const [row, key, bad] of [[splice, 'sessionId', 'other'], [splice, 'seq', 22], [splice, 'time', at + 1000],
       [notice.source, 'kind', 'user'], [notice.content[0], 'text', report.envelope + ' altered'], [report, 'status', 'pending'],
       [report, 'firstSeenAt', iso(22500)], [receipt, 'time', at + 21500], [receipt, 'seq', 21], [receipt.data.message, 'isError', true],
@@ -583,6 +598,11 @@ test('observed repair requires the failed round, exact native fix prompt and non
     const review = reviews.reviews.find(row => row.executionId === a.id)
     a.deliveries = a.deliveries.filter(row => row.id !== a.handoffRecall.deliveryId)
     bundle.nativeEvents = bundle.nativeEvents.filter(e => e.sessionId !== a.sessionId)
+    const previous = structuredClone(review)
+    previous.id = 'previous-pass'
+    previous.currentCandidate.round = 1
+    previous.rounds = [{ ...previous.rounds.at(-1), round: 1 }]
+    reviews.reviews.unshift(previous)
     const failed = review.rounds[0]
     const fixId = `hive-review-fix-${review.id}-${failed.round}`
     failed.autoFix = { deliveryId: fixId, targetSessionId: a.sessionId, status: 'started' }
@@ -640,10 +660,39 @@ test('observed evidence never borrows summary claims or infers backfill without 
     assert.equal(summary.capacity.peakConcurrentDevSlots, 2)
     assert.equal(summary.capacity.seatEvents.some(row => row.action === 'backfill'), false)
     assert.equal(summary.tickets.length, 3)
+    const records = bundle.persisted.reviews.reviews
+    const old = records.find(r => r.number === 3)
+    const commit = '9'.repeat(40)
+    records.push({ ...old, id: 'review-successor', status: 'in-review', rounds: [], currentCandidate: { ...old.currentCandidate, commit } })
+    const other = { spaceId: old.spaceId, issueKey: old.issueKey, executionId: 'other', candidateCommit: commit, pr: { number: 456 } }
+    bundle.persisted.executionPrs = { pullRequests: [other] }
+    const latest = (await buildObservedEvidence(bundle)).tickets.find(t => t.executionId === old.executionId)
+    assert.equal(latest.candidateCommit, commit)
+    assert.deepEqual(latest.reviews, [])
+    assert.equal(latest.pr, null)
+    bundle.persisted.executionPrs.pullRequests.push({ ...other, executionId: old.executionId, pr: { number: 789 } })
+    const matching = (await buildObservedEvidence(bundle)).tickets.find(t => t.executionId === old.executionId)
+    assert.equal(matching.pr.number, 789)
     assert.ok(summary.tickets.every(ticket => ticket.tests.length === 0))
     assert.equal(summary.supervisorReport, undefined)
     assert.equal(summary.sessionReuse, undefined)
   } finally { fs.rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('a later pending review invalidates old passing evidence only for the same execution and space', () => {
+  withRealBundle(bundle => {
+    const records = bundle.persisted.reviews.reviews
+    const old = records.find(r => r.number === 1)
+    const latest = { ...structuredClone(old), id: 'review-successor', status: 'in-review', rounds: [],
+      currentCandidate: { ...old.currentCandidate, round: 1, commit: '9'.repeat(40) } }
+    records.push({ ...latest, id: 'other-space', spaceId: 'elsewhere' }, { ...latest, id: 'other-execution', executionId: 'another' })
+    assert.equal(verifyH217Evidence(bundle).checks.traceability, true)
+    records.push(latest)
+    const report = verifyH217Evidence(bundle)
+    assert.equal(report.checks.traceability, false)
+    assert.equal(report.checks.sameSessionReuse, false)
+    assert.ok(report.summary.failedCodes.includes('PERSISTED_TRACE_MISMATCH'))
+  })
 })
 
 test('positive control: real persisted store APIs roundtrip through loadEvidenceBundleFromDir and pass verifier', () => {

@@ -1,7 +1,7 @@
 // Offline, read-only projection. Never promote an unobserved step to success.
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { observedSolSession, observedHandoffRecall, nativeResults, nativeWaitCycles, inspectExecutions, loadEvidenceBundleFromDir, verifyH217Evidence, withoutExecutionDeliveries } from '../h217-verify-evidence.mjs'
+import { latestExecutionReview, observedSolSession, observedHandoffRecall, nativeResults, nativeWaitCycles, inspectExecutions, loadEvidenceBundleFromDir, verifyH217Evidence, withoutExecutionDeliveries } from '../h217-verify-evidence.mjs'
 import { readReviewTestRuns } from '../../plugin/dsh-ghost-hive/lib/review.js'
 import { evaluateJointCoverage } from '../../plugin/dsh-ghost-hive/lib/joint/evaluate.js'
 import { deriveActionReceipt } from '../../plugin/dsh-ghost-hive/lib/work-record/index.js'
@@ -10,17 +10,30 @@ import { KEY_REPORT_SOURCE_KIND, formatKeyReportEnvelope, formatKeyReportSummary
 
 // A passive key report can only be injected once the manager is idle. In that case
 // prove what the manager knew before speaking independently of the later notice.
-function verifiedBeforeIdleNotice({ events, sessionId, mainIssue, report, verified, end, closedAt, rows }) {
+function verifiedBeforeIdleNotice({ events, sessionId, mainIssue, report, verified, message, end, closing, summary, rows }) {
+  const closedAt = Date.parse(closing.created_at)
   const sealed = Date.parse(report.sealedAt)
   const delivered = Date.parse(report.deliveredAt)
   const seen = Date.parse(report.firstSeenAt)
-  if (report.sessionId !== sessionId || !(closedAt <= seen && seen <= verified.call.time && end.time <= sealed && sealed <= delivered)
+  if (report.sessionId !== sessionId || !(closedAt <= seen && seen <= message.time && end.time <= sealed && sealed <= delivered)
     || report.envelope !== formatKeyReportEnvelope(report) || report.summary !== formatKeyReportSummary(report)) return false
   const settlement = nativeResults(events, sessionId, 'hive_settle_main_issue', mainIssue)
     .findLast(r => r.event.seq < verified.call.seq)
   if (!settlement || !(closedAt <= settlement.event.time && settlement.event.time <= verified.call.time)
     || settlement.lines[0] !== '整体交付：已关主单' || settlement.lines.length !== rows.length + 1
     || !rows.every(r => settlement.lines.includes(`· ${r.repoKey}：delivered · PR #${r.pr.number} · 批准 ${r.approval.candidateCommit} · 实际 ${r.delivery.headAfter}`))) return false
+  // A delayed scan cannot establish earlier readiness. Check the actual confirmed
+  // close against the native settlement result, independently of the scanner.
+  if (seen > verified.call.time || summary.mainClose.actor !== undefined) {
+    const attempt = summary.mainCloseAttempt
+    const response = Date.parse(attempt?.responseAt)
+    const confirmed = Date.parse(summary.mainClose.at)
+    if (summary.mainClose.actor !== closing.actor.login || attempt?.number !== summary.mainNumber
+      || attempt?.state !== 'closed' || attempt.closedAt !== closing.created_at
+      || !(closedAt <= response && response <= confirmed && confirmed <= settlement.event.time)
+      || !summary.receipts.some(r => r.phase === 'close' && r.state === 'confirmed' && r.eventId === summary.mainClose.eventId
+        && confirmed <= Date.parse(r.receivedAt) && Date.parse(r.receivedAt) <= settlement.event.time)) return false
+  }
   return events.some(e => e.sessionId === sessionId && e.type === 'agent/inbox/spliced' && e.seq > end.seq
     && e.time >= sealed && e.time <= delivered && e.data?.target === 'next-step' && Array.isArray(e.data.inserted)
     && e.data.inserted.some(m => m?.role === 'user' && m.source?.kind === KEY_REPORT_SOURCE_KIND && m.source.form === 'notice'
@@ -85,7 +98,7 @@ function observedDeliveryReport({ persisted, events, spaceId, mainIssue, ghStore
   if (end?.data.reason?.kind !== 'completed' || message?.data.message?.role !== 'assistant' || body?.length !== 1 || body[0].type !== 'text'
     || !(message.time >= verified.event.time && message.time <= end.time)) return result
   if (message.time < Date.parse(report.deliveredAt) && !verifiedBeforeIdleNotice({
-    events, sessionId, mainIssue, report, verified, end, closedAt: Date.parse(issue.closed_at), rows: confirmedRows,
+    events, sessionId, mainIssue, report, verified, message, end, closing, summary, rows: confirmedRows,
   })) return result
   const lines = body[0].text.trim().split(/\r?\n/).map(line => line.replace(/ +$/, ''))
   if (lines[0] === `${ticket} 已交付并核实存档` && deliveries.every(d => lines.includes(d.prUrl))) {
@@ -107,7 +120,7 @@ export async function buildObservedEvidence({ persisted, nativeEvents, spaceId, 
   for (const intake of children) {
     const issueKey = `${intake.repoKey}#${intake.number}`
     const execution = executions.find(row => row.issueKey === issueKey)
-    const record = persisted.reviews?.reviews?.find(row => row.spaceId === spaceId && row.issueKey === issueKey && row.executionId === execution?.id)
+    const record = latestExecutionReview(persisted.reviews?.reviews, execution)
     const candidateCommit = record?.currentCandidate?.commit ?? null
     const rounds = record?.rounds ?? []
     const tests = []
@@ -119,7 +132,8 @@ export async function buildObservedEvidence({ persisted, nativeEvents, spaceId, 
         if (run) tests.push({ candidateCommit, command: run.command, exitCode: run.exitCode, sessionId: run.sessionId, seq: run.seq })
       }
     }
-    const pr = persisted.executionPrs?.pullRequests?.find(row => row.spaceId === spaceId && row.issueKey === issueKey && row.candidateCommit === candidateCommit)
+    const pr = persisted.executionPrs?.pullRequests?.find(row => row.spaceId === spaceId && row.issueKey === issueKey
+      && execution?.id && row.executionId === execution.id && candidateCommit && row.candidateCommit === candidateCommit)
     const slug = intake.repoKey.replace(/^github\.com\//, '')
     const remote = ghStore?.prs?.[`${slug}#${pr?.pr?.number}`]
     if (pr?.pr && remote?.head?.sha === candidateCommit) {
@@ -149,7 +163,7 @@ export async function buildObservedEvidence({ persisted, nativeEvents, spaceId, 
   for (const a of executions) {
     const recall = observedHandoffRecall(events, a)
     if (recall) scenarios.handoffOmission = recall
-    const review = persisted.reviews?.reviews?.find(r => r.executionId === a.id && r.spaceId === spaceId)
+    const review = latestExecutionReview(persisted.reviews?.reviews, a)
     const failed = review?.rounds?.find(round => round.verdict === 'fail' && round.autoFix?.deliveryId)
     if (!valid || !failed || !review.rounds.some(round => round.round > failed.round && round.verdict === 'pass' && round.candidateCommit !== failed.candidateCommit)) continue
     const first = a.seats[0]
