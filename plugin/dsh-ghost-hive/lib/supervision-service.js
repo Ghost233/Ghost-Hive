@@ -48,21 +48,33 @@ function isCanonicalDirectory(dir) {
   try { return !!dir && realpathSync(dir) === dir } catch { return false }
 }
 
-async function ownerTestSnapshot(target, tasks) {
+async function ownerTestSnapshot(target, tasks, worktreeStore, readEvents, scanned) {
   const tests = target?.evidenceContext?.tests
   if (!tests?.length || !target.requirement?.complete) return
   const snapshot = []
+  const sessions = new Map()
   for (const test of tests) {
     const task = tasks.find(t => t.role === 'executor' && t.record.issueKey === test.issueKey && t.record.spaceId === target.evidenceContext.spaceId)
     const entry = { ...test }
     snapshot.push(entry)
     if (!task || task.intake.spaceId !== task.record.spaceId) continue
-    const { record, worktree } = task
+    const { record } = task
+    const worktree = worktreeStore?.getByIssue?.(record.repoKey, record.number)
     const run = record.testRuns?.find(r => r.sessionId === record.sessionId && r.cwd === record.worktreePath && r.branch === test.branch
       && r.head === test.head && r.callSeq === test.callSeq && r.exitCode === test.exitCode)
     if (!run || worktree?.spaceId !== record.spaceId || worktree.repoKey !== record.repoKey || worktree.number !== record.number || worktree.branch !== test.branch
       || worktree.path !== record.worktreePath || !isCanonicalDirectory(worktree.path)) continue
-    const range = task.eventsReadable && markedCommandRange(task, run)
+    const prior = scanned.find(t => t.role === 'executor' && t.record.id === record.id && t.record.spaceId === record.spaceId
+      && t.record.sessionId === record.sessionId && t.eventsReadable)
+    let range = prior && markedCommandRange({ intake: task.intake, events: prior.events }, run)
+    if (!range) {
+      if (!sessions.has(record.sessionId)) {
+        let events
+        try { events = await readEvents?.(record.sessionId) } catch { /* no command proof */ }
+        sessions.set(record.sessionId, Array.isArray(events) ? events : [])
+      }
+      range = markedCommandRange({ intake: task.intake, events: sessions.get(record.sessionId) }, run)
+    }
     if (range) entry.markedCommandRange = range
     const checked = await inspectWorktree({ worktreePath: worktree.path, branch: test.branch, candidate: test.head,
       exec: (cwd, args) => execGit('git', ['--no-optional-locks', '-c', 'core.fsmonitor=false', '-c', 'status.showUntrackedFiles=all', ...args],
@@ -796,19 +808,23 @@ export function createSupervisionService({
         if (!task) { selected.skipped.push({ issueKey: target.issueKey, reason: 'target-changed' }); return null }
       }
       if (task.role !== 'executor' && !Array.isArray(options.tasks)) {
-        // Event reads and earlier checks may span a role handover or a space pause.
-        const original = task.targetInput?.target
-        const snapshot = task.role === 'repo-owner' ? await ownerTestSnapshot(original, tasks) : null
-        const current = listRoleTasks({ sessionRows }).find(item => item.record.issueKey === target.issueKey)
-        if (disposed || overallPaused() || store.get(target.issueKey)?.enabled === false
-          || !current?.disposition.checkable || current.record.sessionId !== task.record.sessionId
-          || current.record.spaceId !== task.record.spaceId) {
-          selected.skipped.push({ issueKey: target.issueKey, reason: 'target-changed' })
-          return null
+        // A queued owner can gain new test receipts while earlier roles are inspected.
+        const currentRole = () => {
+          if (disposed || overallPaused() || store.get(target.issueKey)?.enabled === false) return null
+          const row = listRoleTasks({ sessionRows }).find(item => item.record.issueKey === target.issueKey)
+          return row?.disposition.checkable && row.record.sessionId === task.record.sessionId
+            && row.record.spaceId === task.record.spaceId ? row : null
         }
-        if (snapshot && isDeepStrictEqual(original, current.targetInput?.target)) {
-          current.targetInput.target.evidenceContext.tests = snapshot
+        let current = currentRole()
+        const original = current?.targetInput?.target
+        if (task.role === 'repo-owner' && original?.evidenceContext?.tests?.length) {
+          const snapshot = await ownerTestSnapshot(original, listExecutorTasks(), worktreeStore, readEvents, tasks)
+          current = currentRole()
+          if (snapshot && isDeepStrictEqual(original, current?.targetInput?.target)) {
+            current.targetInput.target.evidenceContext.tests = snapshot
+          }
         }
+        if (!current) { selected.skipped.push({ issueKey: target.issueKey, reason: 'target-changed' }); return null }
         task = { ...task, ...current, events: task.events }
       }
       const spaceId = task.intake?.spaceId ?? task.record.spaceId

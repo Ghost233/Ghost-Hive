@@ -263,7 +263,12 @@ test('owner scan binds the native test to the cited requirement and checks the r
   const command = '# [HIVE-TEST]\nnode --test'
   const call = { seq: 51, type: 'tool/call', data: { name: 'bash', callId: 'native', turn: 1, step: 2, arguments: JSON.stringify({ command }) } }
   const result = { seq: 52, type: 'tool/result', data: { turn: 1, step: 2, message: { toolCallId: 'native', isError: false } } }
-  const f = makeProductionFixture(t, async id => id === 'exec-session' ? [call, result] : [])
+  let publishRun = null, duringProof = null
+  const f = makeProductionFixture(t, async id => {
+    if (id === 'owner-session' && publishRun) publishRun()
+    if (id === 'exec-session' && duringProof) duringProof()
+    return id === 'exec-session' && f.record.testRuns?.length ? [call, result] : []
+  })
   f.space.repo.remote = { host: 'github.com', owner: 'acme-org', repo: 'service' }
   Object.assign(f.intake, { role: 'child', takeover: { state: 'taken-over' }, startIntent: { requested: true }, bodyExcerpt: 'Required: node --test。' })
   const cwd = fs.realpathSync(f.record.worktreePath)
@@ -281,10 +286,25 @@ test('owner scan binds the native test to the cited requirement and checks the r
     await f.service.scan('manual', { force: true })
     return f.calls.observe.find(x => x.role === 'repo-owner').evidenceContext.tests[0]
   }
+  // A test lands after the scan selected the owner and read the executor log.
+  const runs = f.record.testRuns
+  f.record.testRuns = []
+  publishRun = () => { f.record.testRuns = runs; publishRun = null }
   const proof = await scan()
   assert.equal(proof.cleanAtScan, true)
   assert.deepEqual(proof.markedCommandRange, [10, 21])
   assert.doesNotMatch(JSON.stringify(proof), /node --test|private/)
+  const checkOwner = async () => {
+    f.calls.observe.length = 0
+    f.temp.value += 5000
+    await f.service.scan('manual', { force: true, immediate: true, issueKeys: ['repo-owner:owner-1'] })
+    return f.calls.observe.find(x => x.role === 'repo-owner')
+  }
+  assert.deepEqual((await checkOwner()).evidenceContext.tests[0].markedCommandRange, [10, 21])
+  duringProof = () => { f.space.repo.owner.sessionId = 'replacement' }
+  assert.equal(await checkOwner(), undefined, 'the old owner is not inspected after replacement')
+  f.space.repo.owner.sessionId = 'owner-session'
+  duringProof = null
   call.sessionId = 'unrelated-session'
   assert.equal((await scan()).markedCommandRange, undefined)
   call.sessionId = f.record.sessionId
