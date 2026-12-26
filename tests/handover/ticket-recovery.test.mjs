@@ -481,7 +481,8 @@ async function createWorld(t, options = {}) {
     fs.symlinkSync(DSH_MODULES, path.join(staged, 'node_modules'), 'dir')
     applyFn = (await import(pathToFileURL(path.join(staged, 'plugin', 'index.js')).href)).apply
   }
-  const app = applyFn(ctx, { stateDir, ...(options.lifecyclePath ? { lifecyclePath: options.lifecyclePath } : {}) })
+  // Background issue polling records external reviews independently of this read-only tool.
+  const app = applyFn(ctx, { stateDir, pollEnabled: false, ...(options.lifecyclePath ? { lifecyclePath: options.lifecyclePath } : {}) })
   const tool = name => captured.find(item => item.name === name)
   // Startup separately records the missing session. Snapshot only after the same one-shot has finished.
   await app.capacityService.recoverOnStartup()
