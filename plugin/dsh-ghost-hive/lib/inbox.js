@@ -15,6 +15,7 @@ import { finalCandidateGate } from './final-candidate.js'
 import { allSpaceRepos, repositoryKey } from './multi-repo.js'
 import { buildTimelines } from './timeline.js'
 import { HISTORY_RETENTION_MS, filterHistoryEvents } from './retention.js'
+import { discoveryEvents } from './discover/index.js'
 
 export const INBOX_FILTERS = ['all', 'action', 'major', 'delivery', 'system']
 
@@ -167,7 +168,7 @@ function makeDecorator({ decisions = null, managers = null, capacityFull = false
  * @param nowMs current time in ms
  * @param retentionMs history horizon (default 30 days)
  */
-export function buildInboxSnapshot({ intakes = [], executions = [], supervisionEntries = [], reminderLedger = null, readLedger = null, alertLedger = null, decisions = null, managerBySpace = null, capacitySnapshot = null, nowMs = Date.now(), retentionMs = HISTORY_RETENTION_MS } = {}) {
+export function buildInboxSnapshot({ intakes = [], executions = [], supervisionEntries = [], discovery = null, reminderLedger = null, readLedger = null, alertLedger = null, decisions = null, managerBySpace = null, capacitySnapshot = null, nowMs = Date.now(), retentionMs = HISTORY_RETENTION_MS } = {}) {
   const executionByKey = new Map(executions.map(record => [String(record.issueKey), record]))
   const ledger = reminderLedger instanceof Map ? reminderLedger : null
   const managers = managerBySpace instanceof Map ? managerBySpace : null
@@ -218,6 +219,13 @@ export function buildInboxSnapshot({ intakes = [], executions = [], supervisionE
       decorateEvent(event)
       events.push(event)
     }
+  }
+  // #103 discover-only notices are user-visible major events only after the
+  // native inject receipt is recorded; pending sends never assert delivery.
+  for (const event of filterHistoryEvents(discoveryEvents(discovery ?? {}), nowMs, retentionMs)) {
+    event.major = majorFactsOf(event)
+    decorateEvent(event)
+    events.push(event)
   }
   for (const event of events) {
     // A merged aggregate carries the summed evidence: re-derive its facts so

@@ -52,7 +52,7 @@ function clearHiveCache(stateDir, rmSync) {
 
 export function createClearDataHandler({
   store, intakeStore = null, executionStore = null, worktreeStore = null,
-  reminders = null, consult = null, repoDescriptions = null, lifecycle = null, stateDir, userQuestions, rmSync = fs.rmSync,
+  reminders = null, consult = null, repoDescriptions = null, lifecycle = null, discovery = null, stateDir, userQuestions, rmSync = fs.rmSync,
 }) {
   return async function handleClearData({ agent, rawInput, signal }) {
     if (typeof rawInput === 'string' && rawInput.trim() !== '') {
@@ -70,7 +70,7 @@ export function createClearDataHandler({
           id: QUESTION_ID,
           header: 'Ghost Hive 数据清除',
           question: '确认清除 Ghost Hive 本机数据？',
-          detail: `将永久清除：${spaces.length} 个空间、${boundCount} 个工作区绑定、接管/执行/咨询/提醒/仓库说明记录与历史流水、Hive 路由台账及可确认归属的 Hive 缓存。此操作不影响 DSH 原生会话、Git 仓库、分支、工作树、GitHub Issue/PR 或外部记忆。`,
+          detail: `将永久清除：${spaces.length} 个空间、${boundCount} 个工作区绑定、接管/执行/咨询/提醒/仓库说明记录与历史流水、仅发现通知配置与记录、Hive 路由台账及可确认归属的 Hive 缓存。此操作不影响 DSH 原生会话、Git 仓库、分支、工作树、GitHub Issue/PR 或外部记忆。`,
           options: [
             { label: CANCEL_CLEAR_LABEL, description: '保留全部 Hive 数据' },
             { label: CONFIRM_CLEAR_LABEL, description: '仅清除当前 DSH_HOME 下可确认归属的 Ghost Hive 自有数据' },
@@ -99,6 +99,7 @@ export function createClearDataHandler({
     // open Host immediately re-reads empty data and a later mutation cannot
     // write a stale pre-clear snapshot back over cleared files.
     try {
+      discovery?.clearAll?.()
       intakeStore?.clearAll?.()
       executionStore?.clearAll?.()
       worktreeStore?.clearAll?.()
@@ -113,18 +114,18 @@ export function createClearDataHandler({
     const cacheNote = cacheResult.removed ? '及 Hive 缓存' : cacheResult.skipped ? '；未确认归属的缓存目录已保留未动' : ''
     return {
       kind: 'success',
-      text: `已清除 Hive 本机数据（${spaces.length} 个空间、${boundCount} 个工作区绑定、接管/执行/咨询/提醒/仓库说明记录及历史流水${cacheNote}）。DSH 原生会话、Git 仓库、分支、工作树、GitHub Issue/PR 和外部记忆均未改动。`,
+      text: `已清除 Hive 本机数据（${spaces.length} 个空间、${boundCount} 个工作区绑定、接管/执行/咨询/提醒/仓库说明/仅发现通知记录及历史流水${cacheNote}）。DSH 原生会话、Git 仓库、分支、工作树、GitHub Issue/PR 和外部记忆均未改动。`,
     }
   }
 }
 
-export function registerClearDataCommand(ctx, { store, intakeStore = null, executionStore = null, worktreeStore = null, reminders = null, consult = null, repoDescriptions = null, lifecycle = null, stateDir }) {
+export function registerClearDataCommand(ctx, { store, intakeStore = null, executionStore = null, worktreeStore = null, reminders = null, consult = null, repoDescriptions = null, lifecycle = null, discovery = null, stateDir }) {
   return ctx.inject(['commands', 'userQuestions'], scope => {
     scope.commands.register({
       name: 'hive-clear-data',
       description: 'Clear Ghost Hive local spaces, bindings, history and owned cache after confirmation',
       recordInput: false,
-      handler: createClearDataHandler({ store, intakeStore, executionStore, worktreeStore, reminders, consult, repoDescriptions, lifecycle, stateDir, userQuestions: scope.userQuestions }),
+      handler: createClearDataHandler({ store, intakeStore, executionStore, worktreeStore, reminders, consult, repoDescriptions, lifecycle, discovery, stateDir, userQuestions: scope.userQuestions }),
     })
   })
 }

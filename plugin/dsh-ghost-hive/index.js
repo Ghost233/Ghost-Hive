@@ -58,6 +58,7 @@ import { createReminderService } from './lib/reminders.js'
 import { createSupervisionService, resolveSupervisionConfig } from './lib/supervision-service.js'
 import { generateSpaceReport, authorizeReportCaller } from './lib/report.js'
 import { createPeriodicReportService, normalizeIntervalMinutes, matchPeriodicInstruction, filterStatusForCaller } from './lib/periodic-report.js'
+import { createDiscoveryService, createGhDiscoveryAdapter, matchDiscoveryInstruction, startDiscoveryLoop } from './lib/discover/index.js'
 import { parseIssueReference, readCurrentTurnUserText, readGitHubIssue, analyzeRecoveryInstruction } from './lib/github-issue.js'
 import { openInboxReadStore } from './lib/inbox-reads.js'
 import { RETENTION_SWEEP_MS, sweepHistory } from './lib/retention.js'
@@ -953,6 +954,15 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     })
   }, REPO_CHECK_POLL_MS)
   repoCheckTimer.unref?.()
+  // #103 per-repo discover-only notices: default OFF. The unref'd loop only
+  // polls repos the user explicitly enabled; it never takes over or starts work.
+  const discovery = createDiscoveryService({
+    stateDir, store, intakeStore, workspaceRegistry: ctx.workspaceRegistry,
+    adapter: createGhDiscoveryAdapter({ exec: execFileAsync }),
+    nativeServices: () => ({ agents: ctx.get('agents'), sessionController: ctx.get('sessionController') }),
+  })
+  const configuredDiscoveryMs = Number(process.env.DSH_HIVE_DISCOVERY_INTERVAL_MS)
+  const discoveryLoop = startDiscoveryLoop(discovery, { intervalMs: Number.isFinite(configuredDiscoveryMs) && configuredDiscoveryMs > 0 ? configuredDiscoveryMs : 60_000 })
   // T46b: 30-day history expiry. The first sweep runs synchronously before any
   // Remote/tool can serve a read, so a Host that was down (or a plugin that was
   // disabled/uninstalled) cleans persisted history first and only then displays.
@@ -988,7 +998,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   const startupScan = setTimeout(() => { reminders.scan() }, 1500)
   startupScan.unref?.()
   // 注销插件时取消合并后的回调与定时器（提醒的重试定时器由 dispose 统一清理）。
-  ctx.effect?.(() => () => { clearTimeout(startupScan); clearInterval(periodicTimer); clearInterval(retentionTimer); clearInterval(repoCheckTimer); repoDescriptions.dispose(); reminders.dispose(); supervision.dispose() }, 'ghost-hive: reminder, periodic report, repo check, retention and supervision timers')
+  ctx.effect?.(() => () => { clearTimeout(startupScan); clearInterval(periodicTimer); clearInterval(retentionTimer); clearInterval(repoCheckTimer); repoDescriptions.dispose(); discoveryLoop.stop(); discovery.dispose(); reminders.dispose(); supervision.dispose() }, 'ghost-hive: reminder, periodic report, repo check, discovery, retention and supervision timers')
 
   const connectCapacity = scope => {
     Object.assign(capacity, createCapacityService(scope, {
@@ -1036,14 +1046,14 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     nativeServices: () => ({ sessionController: svc('sessionController'), agents: svc('agents'), subagents: svc('subagents'), jobs: svc('jobs') }),
   })
   diagnosticsService.capacityService = capacity.capacityService
-  registerClearDataCommand(ctx, { store, intakeStore, executionStore, worktreeStore, reminders, consult, repoDescriptions, lifecycle, stateDir })
+  registerClearDataCommand(ctx, { store, intakeStore, executionStore, worktreeStore, reminders, consult, repoDescriptions, lifecycle, discovery, stateDir })
 
   remoteService = registerHiveRemote(ctx, {
     store, workspaceRegistry: ctx.workspaceRegistry ?? svc('workspaceRegistry'), intakeStore, executionStore,
     capacityService: capacity.capacityService, onboardingStore, modelSettings, reminders, inboxReads, decisions,
     supervisionConfig: { enabled: supervisionConfigResolved.enabled, provider: supervisionConfigResolved.provider, model: supervisionConfigResolved.model, timeoutMs: supervisionConfigResolved.timeoutMs },
     supervisionEntries: () => supervision.entries(), supervision,
-    candidateStore, mainSettleStore, executionPrStore, reviewStore, mergeStore, repoDescriptions,
+    candidateStore, mainSettleStore, executionPrStore, reviewStore, mergeStore, repoDescriptions, discovery,
   })
   // hiveRemote lets trusted Host fixtures exercise the same Remote facade the Web
   // panel uses, without going through the HTTP gateway.
@@ -1052,7 +1062,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     mergeStore, settleStore, iterationStore, exchange, reviewStore, executionPrStore, candidateStore, mainSettleStore, finalMergeStore, reworkStore,
     get capacityBackfill() { return capacity.capacityBackfill },
     get capacityService() { return capacity.capacityService },
-    supervision, periodicReports, inboxReads, decisions, consult, repoDescriptions, lifecycle, stateDir, retention: { sweep },
+    supervision, periodicReports, discovery, inboxReads, decisions, consult, repoDescriptions, lifecycle, stateDir, retention: { sweep },
     hiveRemote: remoteService,
   })
 
@@ -2116,6 +2126,67 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         executions: executionStore.list(),
       })
       return { status }
+    },
+  }))
+  svc('tools').register(defineTool({
+    name: 'hive_configure_discovery',
+    description: 'Explicitly enable or disable per-repo discover-only notifications for ONE already-bound repository in ONE space. Only call when the CURRENT real user message itself contains a direct switch directive naming that space and repository (e.g. 「为 Alpha 空间 的 owner/repo 启用仅发现通知」 or 「关闭 Alpha 空间 的 owner/repo 仅发现通知」); discussion, questions, reported speech, negation and model-fabricated calls are rejected with zero writes. Default OFF. When enabled, first enable baselines existing issues (no backfill); only a later newly created external issue is injected once as a non-waking native notice and shown once in the inbox. It never takes over, starts work, or admits an unbound/unenabled source into the space.',
+    parameters: {
+      spaceId: { type: 'string', required: true, description: 'Target space ID named by the current user message.' },
+      repoKey: { type: 'string', required: true, description: 'Repository bound to that space, e.g. owner/repo or full GitHub repository key.' },
+      enabled: { type: 'boolean', required: true, description: 'true = enable discover-only notices; false = disable polling and delivery for this repo.' },
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true, properties: { config: { type: 'object', additionalProperties: true, required: true } } },
+      render: (_args, value) => {
+        const config = value.config ?? {}
+        if (config.enabled !== true) return [{ type: 'text', text: '已关闭「' + (config.spaceId ?? '') + '」中 ' + (config.repoKey ?? '') + ' 的仅发现通知：不再轮询或投递；已展示的历史记录保留，可再次显式启用。' }]
+        return [{ type: 'text', text: [
+          '已启用仅发现通知（默认本为关闭）：',
+          '空间：' + config.spaceId + ' · 仓库：' + config.repoKey + ' · 启用时刻 ' + config.enabledAt,
+          '行为：启用前已存在的单不倒灌；启用后同一外部新单只通知并展示一次；不接管、不开工。',
+        ].join('\n') }]
+      },
+    },
+    async execute(args, exec) {
+      const userText = await readCurrentTurnUserText(exec.agent)
+      const match = matchDiscoveryInstruction({ spaces: store.listSpaces() })({ userText, spaceId: args.spaceId, repoKey: args.repoKey })
+      if (!match || match.enabled !== args.enabled) throw new Error('当前消息没有与该空间、仓库和开关完全一致的直接仅发现通知指令；不做任何写入。请明确说明空间、已绑定仓库和启用或关闭。')
+      const config = await discovery.configure({ spaceId: match.spaceId, repoKey: match.repoKey, enabled: match.enabled, agent: exec.agent })
+      return { config }
+    },
+  }))
+  svc('tools').register(defineTool({
+    name: 'hive_discovery_status',
+    description: 'Read-only status of per-repo discover-only notification settings, recent notices and delivery evidence. Lists only spaces the current caller is authorized for; an explicit spaceId for an unauthorized space is refused with zero data. Never changes discovery settings, never polls GitHub and never notifies.',
+    parameters: {
+      spaceId: { type: 'string', description: 'Optional authorized space ID to narrow the view.' },
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true, properties: { status: { type: 'object', additionalProperties: true, required: true } } },
+      render: (_args, value) => {
+        const status = value.status ?? {}
+        const lines = ['仅发现通知台账（默认全部关闭）：']
+        const entries = Object.entries(status.spaces ?? {})
+        if (entries.length === 0) lines.push('  尚未配置任何空间或仓库。')
+        for (const [spaceId, config] of entries) {
+          for (const [repoKey, entry] of Object.entries(config.repos ?? {})) {
+            lines.push('  ' + spaceId + ' · ' + repoKey + '：' + (entry.enabled === true ? '启用中' : '已关闭') + ' · 启用时刻 ' + entry.enabledAt + ' · 最近结果 ' + (entry.lastOutcome ?? '尚未轮询') + (entry.lastError ? '（' + entry.lastError + '）' : ''))
+          }
+        }
+        for (const notice of (status.notices ?? []).slice(-5)) lines.push('  · ' + notice.repoKey + '#' + notice.number + ' ' + notice.title + ' · ' + notice.status + (notice.lastError ? '（' + notice.lastError + '）' : ''))
+        return [{ type: 'text', text: lines.join('\n') }]
+      },
+    },
+    async execute(args, exec) {
+      const spaceId = typeof args.spaceId === 'string' && args.spaceId.trim() !== '' ? args.spaceId.trim() : null
+      const all = discovery.status()
+      const scoped = filterStatusForCaller({
+        status: { ...all, runs: [] }, agent: exec.agent, spaceId, spaces: store.listSpaces(),
+        workspaceRegistry: svc('workspaceRegistry'), intakes: intakeStore.listTakeovers(), executions: executionStore.list(),
+      })
+      const allowed = spaceId !== null ? [spaceId] : Object.keys(all.spaces).filter(id => Object.prototype.hasOwnProperty.call(scoped.spaces, id))
+      return { status: discovery.statusForViewer({ allowedSpaceIds: allowed }) }
     },
   }))
   svc('tools').register(defineTool({

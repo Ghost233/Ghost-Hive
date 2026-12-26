@@ -114,6 +114,12 @@ function buildInboxView(service, allIntakes = service.intakeStore?.listTakeovers
   try { reminderLedger = typeof service.reminders?.ledger === 'function' ? service.reminders.ledger() : null } catch { reminderLedger = null }
   let alertLedger = null
   try { alertLedger = typeof service.reminders?.timelineAlerts === 'function' ? service.reminders.timelineAlerts() : null } catch { alertLedger = null }
+  let discoveryLedger = null
+  try {
+    if (service.discovery && typeof service.discovery.statusForViewer === 'function') {
+      discoveryLedger = visibleSpaceIds === null ? service.discovery.status() : service.discovery.statusForViewer({ allowedSpaceIds: [...visibleSpaceIds] })
+    }
+  } catch { discoveryLedger = null }
   const readLedger = typeof service.inboxReads?.list === 'function' ? service.inboxReads.list() : null
   // T60c：监督事件与 #86 的收件箱投影共用同一事件流，不另开第二套来源。
   const allSupervision = typeof service.supervisionEntries === 'function' ? service.supervisionEntries() ?? [] : []
@@ -134,6 +140,7 @@ function buildInboxView(service, allIntakes = service.intakeStore?.listTakeovers
     intakes,
     executions,
     supervisionEntries: supervisionEntries ?? [],
+    discovery: discoveryLedger,
     reminderLedger,
     readLedger,
     alertLedger,
@@ -205,7 +212,7 @@ function supervisionInfoOf(service) {
 export class HiveRemoteService extends TypertRemoteService {
   static inject = ['workspaceRegistry']
 
-  constructor(ctx, { store, workspaceRegistry, intakeStore = null, executionStore = null, capacityService = null, onboardingStore = null, modelSettings = null, supervisionConfig = null, reminders = null, supervisionEntries = null, supervision = null, inboxReads = null, decisions = null, candidateStore = null, mainSettleStore = null, executionPrStore = null, reviewStore = null, mergeStore = null, repoDescriptions = null }) {
+  constructor(ctx, { store, workspaceRegistry, intakeStore = null, executionStore = null, capacityService = null, onboardingStore = null, modelSettings = null, supervisionConfig = null, reminders = null, supervisionEntries = null, supervision = null, inboxReads = null, decisions = null, candidateStore = null, mainSettleStore = null, executionPrStore = null, reviewStore = null, mergeStore = null, repoDescriptions = null, discovery = null }) {
     super(ctx, SERVICE_KEY, { namespace: HIVE_REMOTE_NAMESPACE })
     this.ctx = ctx
     this.store = store
@@ -227,6 +234,7 @@ export class HiveRemoteService extends TypertRemoteService {
     this.supervision = supervision
     this.inboxReads = inboxReads
     this.repoDescriptions = repoDescriptions
+    this.discovery = discovery
     hiveServiceInstance = this
   }
 
@@ -957,6 +965,6 @@ for (const method of REMOTE_EXPORTS) {
   })
 }
 
-export function registerHiveRemote(ctx, { store, workspaceRegistry, intakeStore = null, executionStore = null, capacityService = null, onboardingStore = null, modelSettings = null, supervisionConfig = null, reminders = null, supervisionEntries = null, supervision = null, inboxReads = null, decisions = null, candidateStore = null, mainSettleStore = null, executionPrStore = null, reviewStore = null, mergeStore = null, repoDescriptions = null }) {
-  return new HiveRemoteService(ctx, { store, workspaceRegistry, intakeStore, executionStore, capacityService, onboardingStore, modelSettings, supervisionConfig, reminders, supervisionEntries, supervision, inboxReads, decisions, candidateStore, mainSettleStore, executionPrStore, reviewStore, mergeStore, repoDescriptions })
+export function registerHiveRemote(ctx, { store, workspaceRegistry, intakeStore = null, executionStore = null, capacityService = null, onboardingStore = null, modelSettings = null, supervisionConfig = null, reminders = null, supervisionEntries = null, supervision = null, inboxReads = null, decisions = null, candidateStore = null, mainSettleStore = null, executionPrStore = null, reviewStore = null, mergeStore = null, repoDescriptions = null, discovery = null }) {
+  return new HiveRemoteService(ctx, { store, workspaceRegistry, intakeStore, executionStore, capacityService, onboardingStore, modelSettings, supervisionConfig, reminders, supervisionEntries, supervision, inboxReads, decisions, candidateStore, mainSettleStore, executionPrStore, reviewStore, mergeStore, repoDescriptions, discovery })
 }
