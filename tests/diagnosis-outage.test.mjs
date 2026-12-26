@@ -11,7 +11,7 @@ const SOL = { provider: 'sol-local', model: 'sol-diagnosis' }
 const SUPERVISOR = { provider: 'magpie-responses', model: 'codex/gpt-6-luna' }
 const clone = value => JSON.parse(JSON.stringify(value))
 
-function makeHost(t, { issues = [22, 23], solDown = true } = {}) {
+function makeHost(t, { issues = [22, 23], solDown = true, now = Date.now } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hive226-unit-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
   const stateDir = path.join(root, 'state')
@@ -122,7 +122,7 @@ function makeHost(t, { issues = [22, 23], solDown = true } = {}) {
   const makeService = (extra = {}) => createDiagnosisService({
     stateDir, intakeStore, executionStore, worktreeStore, reviewStore: { getLatestByIssue: () => null },
     spaces: { getSpace: id => spaces.get(id) ?? null }, nativeServices, store: ledger,
-    selection: SOL, timeoutMs: 500, pollMs: 2,
+    now, selection: SOL, timeoutMs: 500, pollMs: 2,
     continuation: async ({ continuations }) => { calls.continuation.push({ continuations: clone(continuations) }); return { ticked: true } },
     ...extra,
   })
@@ -359,13 +359,15 @@ test('settled task with an active diagnosis wait is not cancelled as inactive; u
   assert.equal(paused.outage().unavailable, false)
 })
 test('revocation or cancellation during an in-flight Sol recovery prevents resume after Sol answers; attemptedSince avoids same-scan double attempts', async t => {
-  const h = makeHost(t, { issues: [51, 52] })
+  let clock = Date.now()
+  const h = makeHost(t, { issues: [51, 52], now: () => clock })
   const p51 = await h.observeAnomaly(51)
   const p52 = await h.observeAnomaly(52)
   release(h, 51); release(h, 52)
   // Same scan: perform a failing Sol probe inside a scan window and verify attemptedSince skips it.
-  const scanStartedAt = Date.now()
-  await new Promise(resolve => setTimeout(resolve, 5))
+  // The two initial outages precede this scan. Attempts exactly at its start count as this scan.
+  clock += 1
+  const scanStartedAt = clock
   const downSweep = await h.service().recoverPending({ attemptedSince: scanStartedAt })
   assert.equal(downSweep.recovered.length, 0)
   assert.equal(h.outagePrompts(), 4, 'two requests each attempted Sol once in this scan window')
