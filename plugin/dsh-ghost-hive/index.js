@@ -105,7 +105,7 @@ import { createInterventionService, parseInterventionReference } from './lib/int
 import { recoverIssueExecution } from './lib/recovery.js'
 import { handoverIssueExecution, authorizeHandoverActor, recoverIssueFromTicket, renderTicketRecoveryBrief } from './lib/handover/index.js'
 import { executeResearchDelivery, verifiedReportReceipt } from './lib/research-delivery.js'
-import { originalDeliveryOriginal, parseDeliveryRequirements } from './lib/delivery-requirements.js'
+import { originalDeliveryOriginal, parseDeliveryRequirements, combinedDeliveryLevel } from './lib/delivery-requirements.js'
 import { executeRecordWork, readWorkRecords, recoverWorkRecords, recoverWorkRecordsAutomatically, createWorkRecordRecoveryService, recordActionReceipt, deriveActionReceipt, renderWorkRecordResult, openWorkRecordStore } from './lib/work-record/index.js'
 import { evaluatePreMergeReadiness, evaluateReceiptReadiness, outstandingReceiptTargets, buildDeliveryReadiness, renderDeliveryReadiness } from './lib/work-record/delivery-readiness.js'
 import { archiveActionResult } from './lib/delivery-archive.js'
@@ -1309,9 +1309,14 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     return verifiedReportReceipt(found, issueKey)
   }
   const reportPostedFor = (record, issueKey) => reportReceiptFor(record, issueKey).verified
+  const unclearDelivery = (scope, reference) => ({
+    ...buildDeliveryReadiness({ scope, reference, remaining: [{ kind: 'delivery', reference, status: 'pending', gap: '原单交付要求不明确，需先核实交付范围。' }] }),
+    reason: 'REQUIREMENT_AMBIGUOUS', deliverable: 'unspecified', generatedAt: new Date().toISOString(),
+  })
   const singleDeliveryReport = (intake, record) => {
     const reference = intake.repoKey + '#' + intake.number
     const requirement = snapshotRequirementOf(intake)
+    if (requirement?.deliverable === 'unspecified') return unclearDelivery('single', reference)
     if (requirement?.deliverable === 'report') {
       const receipt = reportReceiptFor(intake, reference)
       const posted = receipt.verified
@@ -1348,14 +1353,19 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         return { key: item.key, requirement: snapshotRequirementOf(snap ?? item) }
       })
       if (parsed.some(entry => !entry.requirement)) return { deliverable: 'merge', parsed }
-      const levels = parsed.map(entry => entry.requirement.deliverable)
-      const deliverable = levels.includes('merge') ? 'merge' : levels.includes('pr') ? 'pr' : 'report'
-      return { deliverable, parsed }
+      const requirements = parsed.map(entry => entry.requirement)
+      if (plannedRepos.length === 1) {
+        const main = snapshotRequirementOf(intake)
+        if (main) requirements.push(main)
+      }
+      return { deliverable: combinedDeliveryLevel(requirements), parsed }
     }
-    if (plannedRepos.length > 0 && plannedRepos.every(repoKey => repoRequirement(repoKey).deliverable !== 'merge')) {
+    const requirements = new Map(plannedRepos.map(repoKey => [repoKey, repoRequirement(repoKey)]))
+    if (plannedRepos.some(key => requirements.get(key).deliverable === 'unspecified')) return unclearDelivery('iteration', reference)
+    if (plannedRepos.length > 0 && plannedRepos.every(key => requirements.get(key).deliverable !== 'merge')) {
       const candidates = candidateStore.list().filter(item => item.spaceId === intake.spaceId && item.mainKey === intake.repoKey && item.mainNumber === intake.number)
       const deliveries = plannedRepos.map(repoKey => {
-        const requirement = repoRequirement(repoKey)
+        const requirement = requirements.get(repoKey)
         if (requirement.deliverable === 'report') {
           const receipts = requirement.parsed.map(entry => reportReceiptFor(null, entry.key))
           const posted = receipts.every(receipt => receipt.verified)

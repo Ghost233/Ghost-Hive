@@ -7,7 +7,7 @@ import { allSpaceRepos, repositoryKey } from './multi-repo.js'
 import { finalCandidateGate } from './final-candidate.js'
 import { proveIntegrationState } from './final-merge.js'
 import { evaluateReleaseActionPolicy } from './release-deploy.js'
-import { parseDeliveryRequirements, deliveryObligationLines, stricterDeliverable, originalDeliveryOriginal } from './delivery-requirements.js'
+import { parseDeliveryRequirements, deliveryObligationLines, combinedDeliveryLevel, originalDeliveryOriginal } from './delivery-requirements.js'
 import { verifiedReportReceipt } from './research-delivery.js'
 
 function bindingOf(space, repoKey) {
@@ -164,6 +164,7 @@ function scopeMainBodyForRepo({ mainBody, repoKey, planRepoKeys, childExplicitLe
       try { clauseReq = parseDeliveryRequirements(clause) } catch (error) {
         return { ok: false, reason: 'requirement-invalid', detail: String(error?.message ?? error) }
       }
+      if (clauseReq.deliverable === 'unspecified') return { ok: false, reason: 'requirement-ambiguous', detail: '跨仓交付限制缺少适用仓库或明确交付物。' }
       if (clauseReq.publish.required || clauseReq.deploy.required) {
         return { ok: false, reason: 'requirement-ambiguous', detail: '跨仓主单存在未指定目标仓的明确发布/部署义务（' + clause + '）；无法确定适用仓库，保持待核实。' }
       }
@@ -216,9 +217,10 @@ export async function resolveRepoRequirements({ space, trusted, repoKey, intakeS
     mainIssue = { issueKey: mainIssueKey, number: trusted.number, title: mainOriginal.title, body: scoped.scopedBody, requirements: mainRequirements }
   }
   const governing = mainIssue ? [...parsedIssues, mainIssue] : parsedIssues
-  const explicitLevels = governing.map(item => item.requirements.explicitDeliverable).filter(level => level !== null)
-  const anyNoCode = governing.some(item => item.requirements.cues?.noCode === true)
-  const deliverable = explicitLevels.length > 0 ? stricterDeliverable(explicitLevels) : (anyNoCode ? 'report' : 'merge')
+  const deliverable = combinedDeliveryLevel(governing.map(item => item.requirements))
+  if (deliverable === 'unspecified') {
+    return { repoKey, issues: parsedIssues, mainIssue, invalid: true, reason: 'requirement-ambiguous', detail: '原单限制了交付方式，无法据此确定可合入的范围。请先核实交付要求。' }
+  }
   const publishIssues = governing.filter(item => item.requirements.publish.required)
   const deployIssues = governing.filter(item => item.requirements.deploy.required)
   const publishTargets = new Set(publishIssues.map(item => item.requirements.publish.target))
