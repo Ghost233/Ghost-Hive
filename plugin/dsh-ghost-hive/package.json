@@ -77,12 +77,12 @@
     }
   },
   "engines": {
-    "dsh": "^0.3.0-rc.4 || 0.4.0-alpha.1 || 0.4.0-alpha.2"
+    "dsh": "^0.3.0-rc.4 || 0.4.0-alpha.1 || 0.4.0-alpha.2 || 0.4.0-rc.1"
   },
   "peerDependencies": {
-    "@deepseek-ai/dsh-auxiliary-model": "^0.3.0-rc.4 || 0.4.0-alpha.1 || 0.4.0-alpha.2",
-    "@deepseek-ai/dsh-tools": "^0.3.0-rc.4 || 0.4.0-alpha.1 || 0.4.0-alpha.2",
-    "@deepseek-ai/dsh-home-paths": "^0.3.0-rc.4 || 0.4.0-alpha.1 || 0.4.0-alpha.2",
-    "@deepseek-ai/dsh-typert-protocol": "^0.3.0-rc.4 || 0.4.0-alpha.1 || 0.4.0-alpha.2"
+    "@deepseek-ai/dsh-auxiliary-model": "^0.3.0-rc.4 || 0.4.0-alpha.1 || 0.4.0-alpha.2 || 0.4.0-rc.1",
+    "@deepseek-ai/dsh-tools": "^0.3.0-rc.4 || 0.4.0-alpha.1 || 0.4.0-alpha.2 || 0.4.0-rc.1",
+    "@deepseek-ai/dsh-home-paths": "^0.3.0-rc.4 || 0.4.0-alpha.1 || 0.4.0-alpha.2 || 0.4.0-rc.1",
+    "@deepseek-ai/dsh-typert-protocol": "^0.3.0-rc.4 || 0.4.0-alpha.1 || 0.4.0-alpha.2 || 0.4.0-rc.1"
   }
 }
