@@ -606,8 +606,14 @@ export function createCapacityService(ctx, deps, config = {}) {
   }
 
   async function preflightStartAuthorization() {
-    if (!startAuthorization) return null
-    try { return await startAuthorization.preflight(intakeStore.listTakeovers()) } catch (error) { try { getSvc('logger')?.warn?.(`dsh-ghost-hive: start authorization preflight failed: ${String(error?.message ?? error)}`) } catch { /* optional */ } return null }
+    if (!startAuthorization || disposed || !gateOpen() || settings?.paused()) return null
+    try {
+      const records = intakeStore.listTakeovers().filter(record => recordSpaceActive(record.spaceId))
+      return await startAuthorization.preflight(records)
+    } catch (error) {
+      try { getSvc('logger')?.warn?.(`dsh-ghost-hive: start authorization preflight failed: ${String(error?.message ?? error)}`) } catch { /* optional */ }
+      return null
+    }
   }
 
   const managedSessions = new Set()
