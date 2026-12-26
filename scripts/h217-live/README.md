@@ -38,4 +38,4 @@ node --import ./scripts/h217-resolve-hooks.mjs scripts/h217-live/evidence.mjs "$
 
 同一执行会话的每次等待都需要原生登记和解除回执。重复登记相同条件保留原时间，变更条件先核实并解除原等待。CI 恢复本身不解除执行者登记的其他等待。
 
-实测模式的 `ci/source` 在裸仓精确提交上运行 `git diff --check` 和 `node --check`，不会执行候选代码。C 还检查 A 的实际 PR 候选是否提供可解析的 `normalize.mjs`。依赖不可用时检查失败，后续查询会复查。结果按提交和检查次数保存，不能代替原执行者的单元测试和跨仓联验。
+实测模式的 `ci/source` 在裸仓精确提交上运行 `git diff --check` 和 `node --check`，不会执行候选代码。C 还必须通过独立的 `ci/upstream-normalize` 检查。它核实 A 的实际 PR 候选是否提供可解析的 `normalize.mjs`。上游不可用时仅依赖检查因此失败，后续查询会复查。两项检查分别计次，合入必须全部通过。结果按提交和检查次数保存，不能代替原执行者的单元测试和跨仓联验。

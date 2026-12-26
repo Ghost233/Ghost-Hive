@@ -244,14 +244,17 @@ function resolveProfileLogin() {
 
 // Only read pinned Git objects. Syntax checks use stdin and never load or run candidate code.
 const sourceChecks = process.env.HIVE_H217_CHECKS === 'source'
-const requiredCheck = sourceChecks ? 'ci/source' : 'ci/unit'
+const dependencyCheck = 'ci/upstream-normalize'
+function requiredChecks(slug) {
+  if (!sourceChecks) return ['ci/unit']
+  return slug === 'fixture-org/repo-b' ? ['ci/source', dependencyCheck] : ['ci/source']
+}
 function refreshChecks(root, bareMap, store, slug, pr) {
   if (!sourceChecks || !pr?.head?.repo || pr.merged || pr.state !== 'open') return
   const { git, branch } = localRepo(root, bareMap, slug)
   const sha = pr.head.sha
   const key = `${slug}@${sha}`
   const checkModule = code => execFileSync(process.execPath, ['--input-type=module', '--check'], { input: code, stdio: 'pipe', timeout: 5000, env: {} })
-  let dependency = null
   let reason = 'candidate-moved'
   try {
     if (branch(pr.head.ref).sha !== sha) throw Error('head changed')
@@ -260,8 +263,22 @@ function refreshChecks(root, bareMap, store, slug, pr) {
     const modules = git('ls-tree', '-r', '--name-only', sha).split('\n').filter(file => file.endsWith('.mjs'))
     if (!modules.length || modules.length > 40) throw Error('expected fixture modules')
     for (const file of modules) checkModule(git('show', `${sha}:${file}`))
-    if (slug === 'fixture-org/repo-b') {
-      reason = 'normalize-unavailable'
+    reason = null
+  } catch { /* keep the failed source check */ }
+  store.checkHistory ??= {}
+  const history = store.checkHistory[key] ??= []
+  const observe = (name, failure, dependency = null) => {
+    const prior = history.findLast(run => run.name === name && run.prNumber === pr.number)
+    if (prior && prior.reason === failure && prior.dependency === dependency) return prior
+    const run = { name, status: 'completed', conclusion: failure ? 'failure' : 'success', reason: failure, dependency,
+      head_sha: sha, prNumber: pr.number, databaseId: pr.number, attempt: (prior?.attempt ?? 0) + 1, completed_at: new Date().toISOString() }
+    history.push(run)
+    return run
+  }
+  const runs = [observe('ci/source', reason)]
+  if (requiredChecks(slug).includes(dependencyCheck)) {
+    let dependency = null
+    try {
       const upstream = 'fixture-org/repo-a'
       const repo = localRepo(root, bareMap, upstream)
       const sources = Object.values(store.prs).filter(p => p.head?.repo?.full_name === upstream && (p.merged || p.state === 'open'))
@@ -276,18 +293,10 @@ function refreshChecks(root, bareMap, store, slug, pr) {
           break
         } catch { /* unrelated or invalid upstream candidate */ }
       }
-      if (!dependency) throw Error('missing upstream module')
-    }
-    reason = null
-  } catch { /* retain the failing step; never treat a missing object as success */ }
-  store.checkHistory ??= {}
-  const history = store.checkHistory[key] ??= []
-  const prior = history.at(-1)
-  if (prior && prior.reason === reason && prior.dependency === dependency) return
-  const run = { name: requiredCheck, status: 'completed', conclusion: reason ? 'failure' : 'success', reason, dependency,
-    head_sha: sha, prNumber: pr.number, databaseId: pr.number, attempt: history.length + 1, completed_at: new Date().toISOString() }
-  history.push(run)
-  store.checkRuns[key] = [run]
+    } catch { /* an unavailable upstream is not a source syntax failure */ }
+    runs.push(observe(dependencyCheck, dependency ? null : 'normalize-unavailable', dependency))
+  }
+  store.checkRuns[key] = runs
 }
 
 function main() {
@@ -557,7 +566,7 @@ function main() {
 
       const rules = store.rules[`${fullRepo}@${pr.base.ref}`] ?? []
       const protectedBase = store.branches[`${fullRepo}@${pr.base.ref}`]?.protected === true
-      if (rules.some(rule => rule.type !== 'required_status_checks' || Object.keys(rule).length !== 1) || ((sourceChecks || protectedBase || rules.length) && !checks.some(run => run.name === requiredCheck))) {
+      if (rules.some(rule => rule.type !== 'required_status_checks' || Object.keys(rule).length !== 1) || ((sourceChecks || protectedBase || rules.length) && !requiredChecks(fullRepo).every(name => checks.some(run => run.name === name)))) {
         finish('blocked-protection', 1, 'Missing check or unsupported rule', { method, apiPath: normalizedPath, status: 405 })
       }
       if (pr.merged || pr.state !== 'open' || fields.merge_method !== 'merge' || fields.sha !== pr.head.sha || repo === 'coord') {
@@ -673,7 +682,7 @@ function main() {
     let branch
     try { branch = { name: ref, commit: { sha: local.branch(ref).sha }, protected: metadata?.protected === true } } catch { /* unknown ref */ }
     if (branch?.protected && sub.endsWith('/protection')) {
-      finish('get-protection', 0, { required_status_checks: { strict: false, contexts: [requiredCheck] } }, { method, apiPath: normalizedPath })
+      finish('get-protection', 0, { required_status_checks: { strict: false, contexts: requiredChecks(fullRepo) } }, { method, apiPath: normalizedPath })
     }
     if (sub.endsWith('/protection')) branch = null
     if (!branch) finish('branch-not-found', 1, { message: 'Branch not found' }, { method, apiPath: normalizedPath, status: 404 })
