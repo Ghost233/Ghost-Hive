@@ -1539,6 +1539,11 @@ function currentRoundDelivery(execution) {
 
 /** Only a really finished successful round of the current iteration can prove completion; a released seat alone never can. */
 export function hasUsableCompletedDelivery(execution) {
+  // #226: a diagnosis wait is a parked/suspended round, not an accepted completion
+  // that may satisfy downstream dependents — even after its solution is found but
+  // before the original session actually consumes it in a new resumed round.
+  if (execution?.status === 'cancelled') return false
+  if (execution?.safeWait?.kind === 'diagnosis' && !execution.safeWait.consumedAt) return false
   return deliveryIsUsable(currentRoundDelivery(execution))
 }
 

@@ -611,6 +611,12 @@ window.__ModuleLoader__.load({
         supOnline: '正常',
         supRecovered: '已恢复',
         trailSupervision: '监督',
+        diagOutageTitle: '独立诊断模型不可用（Sol）',
+        diagOutageBody: '待诊断请求与现场已保留并释放名额；不会用监督模型代诊，也不会自动重放已解决、暂停、取消或撤权的请求。恢复后仅有效请求会自动核实并接续一次。',
+        diagOutageReason: '原因',
+        diagOutageModel: '诊断模型',
+        diagOutageSince: '首次发现',
+        diagOutageAffected: '受影响项',
         supCurrentLabel: '监督当前状态',
         occupancySeatsOnly: '按已登记席位计数，容量上限未知',
         filterSpace: '空间',
@@ -1077,6 +1083,12 @@ window.__ModuleLoader__.load({
         supOnline: 'Healthy',
         supRecovered: 'Recovered',
         trailSupervision: 'Sup',
+        diagOutageTitle: 'Independent diagnosis unavailable (Sol)',
+        diagOutageBody: 'Pending diagnosis requests and their scene are retained and seats released; the supervisor model never substitutes. Resolved, paused, cancelled or revoked requests are never replayed; only still-valid requests are verified and resumed once after recovery.',
+        diagOutageReason: 'Reason',
+        diagOutageModel: 'Diagnosis model',
+        diagOutageSince: 'Since',
+        diagOutageAffected: 'Affected',
         supCurrentLabel: 'Supervision',
         occupancySeatsOnly: 'Counted from registered seats; capacity limit unknown',
         filterSpace: 'Space',
@@ -2570,6 +2582,7 @@ window.__ModuleLoader__.load({
               type: 'button', className: 'hive-btn', disabled: unclaimedBusy || !unclaimedRef.trim(),
               onClick: () => onUnclaimed(),
             }, unclaimedBusy ? t('saving') : t('handoffUnclaimedSubmit')))) : null,
+        h(DiagnosisOutageBanner, { t, outage: board?.supervision?.diagnosisOutage ?? null, onOpenIssue: issueKey => { setDrawerKey(issueKey); setDrawerOpen(true) } }),
         board ? h(BoardMetrics, { t, metrics: board.metrics, supervision: board.supervision ?? null }) : null,
         board ? h('div', { className: 'hive-card' },
           h('div', { className: 'hive-filters' },
@@ -3058,6 +3071,7 @@ window.__ModuleLoader__.load({
                 h('span', { className: 'hive-cell-sub' }, entry.issueKey),
                 h('span', { className: 'hive-flow-time' }, formatTime(entry.at) ?? entry.at ?? '—'),
                 reminderBadgeOf(entry.reminder, t)))))) : null,
+        h(DiagnosisOutageBanner, { t, outage: inbox?.supervision?.diagnosisOutage ?? null, onOpenIssue: issueKey => locateTask?.(issueKey) }),
         inbox?.supervision ? h('p', { className: 'hive-hint', 'data-supervision': inbox.supervision.status, style: { margin: '0 0 6px' } }, `${t('supCurrentLabel')}：${supervisionLabelOf(inbox.supervision, t)}${inbox.supervision.detail ? ' · ' + inbox.supervision.detail : ''}`) : null,
         inbox?.delivery && inbox.delivery.items.length > 0 ? h('section', { className: 'hive-card', 'aria-label': t('deliveryAuthTitle') },
           h('div', { className: 'hive-card-head' },
@@ -3400,6 +3414,32 @@ window.__ModuleLoader__.load({
         h('span', { className: 'hive-trail-chip' }, `${t('trailOccupancy')} ${text(occupied)}`),
         h('span', { className: 'hive-trail-chip hive-trail-chip-pending' }, `${t('trailPending')} ${text(pending)}`),
         h('span', { className: 'hive-trail-chip hive-trail-chip-supervision' }, `${t('trailSupervision')} ${supLabel}`))
+    }
+
+    // #226 Central, read-only banner for an independent diagnosis (Sol) outage.
+    // Polite live region per accessibility guidance; semantic heading + list of affected items.
+    function DiagnosisOutageBanner({ t, outage, onOpenIssue }) {
+      if (!outage || outage.status !== 'unavailable' || outage.unavailable !== true) return null
+      const affected = Array.isArray(outage.affected) ? outage.affected : []
+      const modelLabel = outage.model ? (outage.provider ? outage.provider + '/' + outage.model : outage.model) : t('modelUnknown')
+      return h('section', {
+        className: 'hive-card', role: 'status', 'aria-live': 'polite', 'aria-label': t('diagOutageTitle'),
+        'data-diagnosis-outage': 'unavailable', 'data-outage-code': outage.code ?? '',
+        style: { borderColor: 'var(--dsw-alias-state-warning-primary,#d97706)' },
+      },
+        h('div', { className: 'hive-card-head' },
+          h('h2', { className: 'hive-card-title' }, t('diagOutageTitle')),
+          h('span', { className: 'hive-badge hive-badge-warn' }, `${t('diagOutageAffected')} ${outage.affectedCount ?? affected.length}`)),
+        h('p', { className: 'hive-hint', style: { margin: 0 } }, t('diagOutageBody')),
+        h('p', { className: 'hive-cell-text', style: { margin: 0 } }, `${t('diagOutageReason')}：${outage.detail ?? outage.reason ?? '—'}`),
+        h('p', { className: 'hive-meta', style: { margin: 0 } }, `${t('diagOutageModel')}：${modelLabel} · ${t('diagOutageSince')}：${formatTime(outage.since) ?? outage.since ?? '—'}`),
+        affected.length > 0 ? h('div', { style: { marginTop: 4 } },
+          h('strong', { className: 'hive-cell-text' }, t('diagOutageAffected')),
+          h('ul', { style: { margin: '4px 0 0', paddingLeft: 20 } },
+            affected.map(item => h('li', { key: item.requestId ?? item.issueKey },
+              typeof onOpenIssue === 'function'
+                ? h('button', { type: 'button', className: 'hive-rowlink', onClick: () => onOpenIssue(item.issueKey) }, item.issueKey)
+                : h('span', { className: 'hive-mono' }, item.issueKey))))) : null)
     }
 
     const HIVE_TABS = [['board', 'navBoard'], ['inbox', 'navInbox'], ['spaces', 'navSpaces'], ['settings', 'navSettings']]

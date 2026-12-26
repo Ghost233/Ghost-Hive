@@ -12,12 +12,24 @@ import { allSpaceRepos, repositoryKey } from './multi-repo.js'
 import { roleSkillPrompt } from './role-skills.js'
 import { inspectFileReadEvidence } from './file-read-evidence.js'
 import { eventContainsRequest } from './routing/inflight.js'
+import { buildManagedSupervisionTarget } from './supervision-session.js'
+import { withOwningPlan } from './resume-guidance.js'
 
 const RECORD_VERSION = 1
 const MAX_TEXT = 16_000
 const MAX_FINDINGS = 24
 const COMPLEX_KINDS = new Set(['fake-completion', 'overreach', 'deviation', 'consecutive-incomplete', 'stall-analysis-needed', 'stall-confirmed', 'unproductive-repeat'])
 const OPEN_STATUSES = new Set(['awaiting-diagnosis', 'corrected', 'correction-pending', 'fix-requested', 'fix-pending', 'escalated', 'escalation-pending'])
+// Single-flight per persisted diagnosis ledger directory: overlapping triggers
+// (periodic timer, supervision scan end, second plugin instance during reload)
+// share one recovery sweep instead of double-prompting Sol for one request.
+const RECOVERY_SINGLE_FLIGHT = new Map()
+const NON_OUTAGE_REASONS = new Set(['diagnosis-unverified', 'diagnosis-path-violation'])
+const CONTINUATION_OUTCOMES = new Set(['fix-pending', 'fix-requested'])
+
+function hasActiveDiagnosisWait(record) {
+  return record?.safeWait?.kind === 'diagnosis' && (record.safeWait.active === true || record.safeWait.outcome === 'fix-pending') && !record.safeWait.consumedAt
+}
 
 export function openDiagnosisStore(filePath) {
   if (typeof filePath !== 'string' || filePath === '') throw new Error('dsh-ghost-hive: diagnosis store needs a path')
@@ -26,7 +38,15 @@ export function openDiagnosisStore(filePath) {
     const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'))
     if (parsed && parsed.version === RECORD_VERSION && parsed.requests && typeof parsed.requests === 'object' && !Array.isArray(parsed.requests)) state = parsed
   } catch (error) { if (error?.code !== 'ENOENT') throw error }
-  const load = () => JSON.parse(JSON.stringify(state))
+  const load = () => {
+    // Re-read the persisted file on every load so another store instance on the
+    // same stateDir never overwrites newer state with an older memory snapshot.
+    try {
+      const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'))
+      if (parsed && parsed.version === RECORD_VERSION && parsed.requests && typeof parsed.requests === 'object' && !Array.isArray(parsed.requests)) state = parsed
+    } catch (error) { if (error?.code !== 'ENOENT') throw error }
+    return JSON.parse(JSON.stringify(state))
+  }
   const save = next => {
     fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 })
     const tmp = `${filePath}.${process.pid}.${randomUUID()}.tmp`
@@ -224,6 +244,7 @@ export function createDiagnosisService({
   stateDir,
   intakeStore = null,
   executionStore = null,
+  worktreeStore = null,
   reviewStore = null,
   spaces = null,
   nativeServices = null,
@@ -234,6 +255,7 @@ export function createDiagnosisService({
   now = Date.now,
   isPaused = null,
   requestId = () => `hive:diagnosis:${randomUUID()}`,
+  continuation = null,
   logger = null,
 } = {}) {
   if (typeof stateDir !== 'string' || stateDir === '') throw new Error('dsh-ghost-hive: diagnosis service needs a state directory')
@@ -265,6 +287,181 @@ export function createDiagnosisService({
 
   const saveRequest = request => { const state = ledger.load(); state.requests[request.id] = request; ledger.save(state) }
   const requestsForIssue = issueKey => Object.values(ledger.load().requests).filter(item => item?.issueKey === issueKey).sort((a, b) => (a.sequence ?? 0) - (b.sequence ?? 0))
+  const clone = value => value === undefined || value === null ? null : JSON.parse(JSON.stringify(value))
+  const inFlight = new Set()
+  const continuationInFlight = new Set()
+
+  function sceneContext(task, target) {
+    const record = task?.record ?? {}
+    const worktree = task?.worktree ?? null
+    return {
+      sessionId: record.sessionId ?? null,
+      worktreePath: record.worktreePath ?? worktree?.path ?? null,
+      branch: record.branch ?? worktree?.branch ?? null,
+      workspaceId: target?.workspaceId ?? null,
+      targetPath: target?.path ?? record.worktreePath ?? null,
+    }
+  }
+
+  function captureScene(request, { task, targetInput } = {}) {
+    const target = targetInput?.target ?? null
+    if (target) request.target = clone(target)
+    if (task?.record) {
+      const context = sceneContext(task, target ?? request.target)
+      if (context.sessionId || context.worktreePath || context.workspaceId) request.context = context
+    }
+    if (task?.intake) request.intakeSnapshot = clone(task.intake)
+  }
+
+  function markDiagnosisWait(recordRef, request, fields = {}) {
+    if (!executionStore || typeof executionStore.update !== 'function' || !recordRef) return false
+    try {
+      const latest = (typeof executionStore.getByIssue === 'function' ? executionStore.getByIssue(recordRef.repoKey, recordRef.number) : null) ?? recordRef
+      if (!latest?.id) return false
+      const previous = latest.safeWait?.kind === 'diagnosis' ? latest.safeWait : null
+      const wait = {
+        ...(previous ?? {}), kind: 'diagnosis',
+        issueKey: request?.issueKey ?? latest.issueKey ?? null,
+        requestId: request?.id ?? previous?.requestId ?? null,
+        ...fields,
+        updatedAt: iso(),
+      }
+      executionStore.update(latest.id, draft => { draft.safeWait = wait })
+      return true
+    } catch { return false }
+  }
+
+  function markWaitActive(request, task) {
+    const record = task?.record ?? null
+    markDiagnosisWait(record, request, {
+      active: true, reason: request.outage?.reason ?? 'diagnosis-pending', since: request.outage?.since ?? request.createdAt ?? iso(),
+      seatId: record?.seats?.at?.(-1)?.id ?? null, sessionId: record?.sessionId ?? null,
+      worktreePath: record?.worktreePath ?? request.target?.path ?? null, branch: record?.branch ?? null,
+      resolvedAt: null, consumedAt: null, consumedDeliveryId: null, outcome: null,
+      cause: null, actions: [], evidence: [], reply: null,
+    })
+  }
+
+  // Re-check after Sol answers: authorization may have been revoked, scope cancelled
+  // or user paused while the independent model was running. Never resume in that case.
+  function recheckRecoveryGate(request) {
+    let intakes = []
+    try { if (typeof intakeStore?.listTakeovers === 'function') intakes = intakeStore.listTakeovers() ?? [] } catch { return { action: 'hold', reason: 'intake-unreadable' } }
+    const intake = withOwningPlan(intakes.find(item => item?.repoKey === request.repoKey && item?.number === request.number) ?? null, intakeStore)
+    const record = executionStore?.getByIssue?.(request.repoKey, request.number) ?? null
+    if (intakeStore && !intake) return { action: 'cancel', reason: 'intake-missing' }
+    if (intake?.scope?.state === 'cancelled') return { action: 'cancel', reason: 'scope-cancelled' }
+    if (intake?.issueState === 'CLOSED') return { action: 'cancel', reason: 'issue-closed' }
+    if (record?.status === 'cancelled') return { action: 'cancel', reason: 'record-cancelled' }
+    if (record?.authorizationStop?.active || intake?.startIntent && intake.startIntent.requested !== true) return { action: 'cancel', reason: 'authorization-revoked' }
+    const plan = intake?.plan ?? null
+    const item = plan?.items?.find(entry => entry?.key === request.issueKey || (entry?.repoKey === request.repoKey && entry?.number === request.number)) ?? null
+    if (intake?.parentKey && !item) return { action: 'hold', reason: 'plan-missing' }
+    if (plan?.authorization?.mode === 'none' || item?.authorization?.authorized === false || item?.included === false || item?.executableScope === 'excluded') {
+      return { action: 'cancel', reason: 'authorization-revoked' }
+    }
+    if (isOverallPaused()) return { action: 'hold', reason: 'overall-paused' }
+    if (isSpacePaused(request.spaceId ?? intake?.spaceId)) return { action: 'hold', reason: 'space-paused' }
+    if (intake?.hold?.active === true || intake?.queue?.hold === true || intake?.queue?.hold?.active === true || intake?.scope?.state === 'paused' || record?.manualGate?.active === true || record?.status === 'waiting-input') {
+      return { action: 'hold', reason: 'user-paused' }
+    }
+    if (reviewIsActive(reviewStore?.getLatestByIssue?.(request.repoKey, request.number))) return { action: 'hold', reason: 'independent-review-active' }
+    if (!record || record.seats?.at?.(-1)?.status !== 'released') return { action: 'hold', reason: 'not-settled' }
+    const expected = request.context ?? null
+    if (expected) {
+      const changed = (expected.sessionId && expected.sessionId !== record.sessionId)
+        || (expected.worktreePath && record.worktreePath && canonical(record.worktreePath) !== canonical(expected.worktreePath))
+        || (expected.branch && expected.branch !== record.branch)
+        || (intake?.spaceId && request.spaceId && intake.spaceId !== request.spaceId)
+      if (changed) return { action: 'hold', reason: 'context-changed' }
+    }
+    return { action: 'continue', reason: null, record, intake }
+  }
+
+  function markWaitResolved(request, task, outcome, extra = {}) {
+    const record = task?.record ?? (executionStore?.getByIssue?.(request.repoKey, request.number) ?? null)
+    const resolvedAt = iso()
+    markDiagnosisWait(record, request, {
+      active: false, resolvedAt, outcome,
+      seatId: record?.seats?.at?.(-1)?.id ?? null, sessionId: record?.sessionId ?? null,
+      worktreePath: record?.worktreePath ?? request.target?.path ?? null, branch: record?.branch ?? null,
+      ...extra,
+    })
+    return resolvedAt
+  }
+
+  function clearAllOutages(reason) {
+    const state = ledger.load()
+    let changed = false
+    for (const item of Object.values(state.requests)) {
+      if (item?.outage?.active !== true) continue
+      item.outage = { ...item.outage, active: false, clearedAt: iso(), clearedReason: reason }
+      changed = true
+    }
+    if (changed) ledger.save(state)
+    return changed
+  }
+
+  function outageStatus({ spaceIds = null } = {}) {
+    const state = ledger.load()
+    const filter = Array.isArray(spaceIds) ? new Set(spaceIds) : null
+    const items = Object.values(state.requests).filter(item => !filter || filter.has(item.spaceId))
+    const active = items.filter(item => item?.outage?.active === true)
+    const affected = active.map(item => ({
+      issueKey: item.issueKey, requestId: item.id, spaceId: item.spaceId ?? null, status: item.status,
+      since: item.outage.since ?? item.createdAt ?? null, lastAttemptAt: item.outage.lastAttemptAt ?? null,
+      attempts: item.diagnosis?.attempts ?? 0, reason: item.outage.reason ?? 'diagnosis-unavailable',
+      code: item.outage.code ?? null, detail: item.outage.detail ?? null,
+      provider: item.outage.provider ?? selectedProvider ?? null, model: item.outage.model ?? selectedModel ?? null,
+    }))
+    if (affected.length > 0) {
+      const latest = [...affected].sort((a, b) => String(b.lastAttemptAt ?? b.since ?? '').localeCompare(String(a.lastAttemptAt ?? a.since ?? '')))[0]
+      const since = affected.map(item => item.since).filter(Boolean).sort()[0] ?? null
+      const lastAttemptAt = affected.map(item => item.lastAttemptAt).filter(Boolean).sort().at(-1) ?? null
+      return {
+        status: 'unavailable', unavailable: true, reason: latest.reason, code: latest.code,
+        detail: `独立诊断模型 Sol（${latest.provider ?? '未配置'}/${latest.model ?? '未配置'}）不可用：${latest.detail ?? latest.reason}`,
+        since, lastAttemptAt, provider: latest.provider ?? selectedProvider ?? null, model: latest.model ?? selectedModel ?? null,
+        affectedCount: affected.length, affectedIssueKeys: [...new Set(affected.map(item => item.issueKey))].sort(), affected,
+        recoveredAt: null,
+      }
+    }
+    const cleared = items.filter(item => item?.outage && item.outage.active !== true && typeof item.outage.clearedAt === 'string').sort((a, b) => String(b.outage.clearedAt).localeCompare(String(a.outage.clearedAt)))
+    const lastCleared = cleared[0]?.outage ?? null
+    return {
+      status: 'ok', unavailable: false, reason: null, code: null,
+      detail: `独立诊断模型 Sol 可用（${selectedProvider || lastCleared?.provider || '未配置'}/${selectedModel || lastCleared?.model || '未配置'}）。`,
+      since: null, lastAttemptAt: lastCleared?.lastAttemptAt ?? null,
+      provider: selectedProvider || lastCleared?.provider || null, model: selectedModel || lastCleared?.model || null,
+      affectedCount: 0, affectedIssueKeys: [], affected: [], recoveredAt: lastCleared?.clearedAt ?? null,
+    }
+  }
+
+  function markContinuationDelivered({ issueKey = null, requestId: requestKey = null, deliveryId = null } = {}) {
+    const state = ledger.load()
+    const target = state.requests[requestKey]
+    if (!target || target.issueKey !== issueKey || target.status !== 'fix-pending'
+      || target.route?.channel !== 'capacity-resume' || typeof deliveryId !== 'string' || !deliveryId.trim()) return null
+    const wait = executionStore?.getByIssue?.(target.repoKey, target.number)?.safeWait
+    if (!wait || wait.kind !== 'diagnosis' || wait.requestId !== target.id || wait.active
+      || (wait.consumedDeliveryId && wait.consumedDeliveryId !== deliveryId)) return null
+    target.route = { ...(target.route ?? {}), status: 'delivered', channel: 'capacity-resume', deliveryId, at: iso() }
+    target.status = 'fix-requested'
+    target.updatedAt = iso()
+    state.requests[target.id] = target
+    ledger.save(state)
+    if (executionStore?.getByIssue && typeof executionStore.update === 'function') {
+      try {
+        const latest = executionStore.getByIssue(target.repoKey, target.number)
+        if (latest && latest.safeWait?.kind === 'diagnosis' && (!latest.safeWait.requestId || latest.safeWait.requestId === target.id)) {
+          executionStore.update(latest.id, draft => {
+            draft.safeWait = { ...draft.safeWait, active: false, resolvedAt: draft.safeWait.resolvedAt ?? iso(), consumedAt: draft.safeWait.consumedAt ?? iso(), consumedDeliveryId: deliveryId ?? draft.safeWait.consumedDeliveryId ?? null }
+          })
+        }
+      } catch { /* execution store may be an older fake without update */ }
+    }
+    return target.id
+  }
 
   async function resolveAgent(sessionId) {
     const services = native()
@@ -412,6 +609,7 @@ export function createDiagnosisService({
   const unavailableDelivery = (previous, reason) => ({ ...(previous ?? {}), status: 'unavailable', error: reason, receipt: null, verifiedAt: null, at: iso(), updatedAt: iso() })
 
   async function retryPendingDelivery(request, { task, targetInput }) {
+    if (request.route?.channel === 'capacity-resume') return storedOutcome(request)
     const target = targetInput?.target ?? null
     if (request.status === 'correction-pending') {
       const executor = target ? await currentExecutor(task, target) : { ok: false, reason: 'trusted-target-unavailable', sessionId: null }
@@ -460,17 +658,31 @@ export function createDiagnosisService({
     request.updatedAt = iso()
   }
 
-  async function diagnose(request, { task, targetInput }) {
+  async function diagnoseRequest(request, { task, targetInput, recovery = false }) {
     const services = native()
     const controller = services.sessionController
     const registry = services.workspaceRegistry
     const target = targetInput?.target ?? null
     const targetPath = canonical(target?.path)
     request.diagnosis = request.diagnosis ?? { sessionId: null, verdict: null, attempts: 0, lastAttempt: null }
+    captureScene(request, { task, targetInput })
     const failPending = (reason, attempt) => {
       markAttempt(request, attempt)
       request.status = 'awaiting-diagnosis'
+      const at = iso()
+      if (!NON_OUTAGE_REASONS.has(reason)) {
+        const previous = request.outage?.active === true ? request.outage : null
+        request.outage = {
+          active: true, reason, code: attempt?.code ?? reason, detail: attempt?.error?.message ?? reason,
+          since: previous?.since ?? at, lastAttemptAt: at, attempts: request.diagnosis.attempts,
+          provider: selectedProvider || null, model: selectedModel || null,
+        }
+      } else {
+        if (request.outage) request.outage = { ...request.outage, active: false, clearedAt: at, clearedReason: 'diagnosis-responded' }
+        clearAllOutages('diagnosis-responded')
+      }
       saveRequest(request)
+      markWaitActive(request, task)
       return pendingOutcome(request, reason)
     }
     const paused = () => isOverallPaused() || isSpacePaused(request.spaceId)
@@ -517,6 +729,7 @@ export function createDiagnosisService({
       const promptText = buildDiagnosisPrompt({ target, request })
       const rid = requestId()
       if (paused()) return defer()
+      if (recovery && recheckRecoveryGate(request).action !== 'continue') return pendingOutcome(request, 'recovery-held')
       let receipt
       try { receipt = await controller.prompt({ requestId: rid, sessionId, mode: 'queue', content: [{ type: 'text', text: promptText }] }, signalFor(timeout)) } catch (error) {
         const code = typeof error?.code === 'string' && error.code !== '' ? error.code : 'diagnosis-unavailable'
@@ -566,8 +779,42 @@ export function createDiagnosisService({
       request.diagnosis.grounded = true
       request.updatedAt = iso()
       if (paused()) return defer()
+      request.target = clone(target)
+      if (request.outage?.active === true) request.outage = { ...request.outage, active: false, clearedAt: iso(), clearedReason: 'diagnosis-responded' }
+      clearAllOutages('diagnosis-responded')
+      if (recovery) {
+        const gate = recheckRecoveryGate(request)
+        if (gate.action === 'cancel') {
+          request.status = 'cancelled'
+          request.cancelledAt = iso()
+          request.cancelReason = gate.reason
+          saveRequest(request)
+          markDiagnosisWait(task?.record ?? null, request, { active: false, resolvedAt: iso(), consumedAt: iso(), outcome: 'cancelled', cause: gate.reason })
+          return { action: 'cancelled', status: 'cancelled', reason: gate.reason, requestId: request.id }
+        }
+        if (gate.action === 'hold') {
+          request.status = 'awaiting-diagnosis'
+          request.updatedAt = iso()
+          saveRequest(request)
+          markDiagnosisWait(task?.record ?? null, request, {
+            active: true, reason: gate.reason, since: request.outage?.since ?? request.createdAt ?? iso(),
+            resolvedAt: null, consumedAt: null, consumedDeliveryId: null, outcome: null,
+          })
+          return { action: 'diagnosis', status: 'diagnosis-pending', reason: gate.reason, requestId: request.id }
+        }
+      }
       const findings = request.findings ?? []
       if (parsed.verdict === 'solution') {
+        if (recovery) {
+          request.status = 'fix-pending'
+          request.route = { status: 'pending', channel: 'capacity-resume', at: iso(), error: null }
+          saveRequest(request)
+          markWaitResolved(request, task, 'fix-pending', {
+            cause: parsed.cause ?? '', actions: parsed.actions ?? [], evidence: parsed.evidence ?? [],
+            reply: reply.slice(0, 4000), resultStatus: 'solution', consumedAt: null, consumedDeliveryId: null,
+          })
+          return { action: 'diagnosis', status: 'fix-pending', reason: null, requestId: request.id, diagnosis: { ...request.diagnosis, verdict: 'solution' }, route: request.route, continuation: { issueKey: request.issueKey, requestId: request.id, outcome: 'fix-pending' } }
+        }
         const executor = await currentExecutor(task, target)
         if (paused()) return defer()
         if (!executor.ok) {
@@ -592,6 +839,10 @@ export function createDiagnosisService({
         request.escalation = escalation
         request.status = 'escalation-pending'
         saveRequest(request)
+        markWaitResolved(request, task, 'escalation-pending', {
+          cause: parsed.cause ?? '', actions: [], evidence: parsed.evidence ?? [],
+          reply: reply.slice(0, 4000), resultStatus: 'no-solution', consumedAt: null, consumedDeliveryId: null,
+        })
         return { action: 'diagnosis', status: 'escalation-pending', reason: escalation.error, requestId: request.id, diagnosis: { ...request.diagnosis, verdict: 'no-solution' }, escalation }
       }
       const text = escalationNoticeText(request, targetOwner.role)
@@ -602,6 +853,11 @@ export function createDiagnosisService({
       request.escalation = delivered
       request.status = delivered.status === 'delivered' ? 'escalated' : 'escalation-pending'
       saveRequest(request)
+      markWaitResolved(request, task, request.status, {
+        cause: parsed.cause ?? '', actions: [], evidence: parsed.evidence ?? [],
+        reply: reply.slice(0, 4000), resultStatus: 'no-solution',
+        consumedAt: delivered.status === 'delivered' ? iso() : null, consumedDeliveryId: null,
+      })
       return { action: 'diagnosis', status: request.status, reason: request.status === 'escalated' ? null : delivered.error, requestId: request.id, diagnosis: { ...request.diagnosis, verdict: 'no-solution' }, escalation: request.escalation }
     } catch (error) {
       try { logger?.warn?.('dsh-ghost-hive diagnosis: ' + (error?.stack ?? error)) } catch { /* optional */ }
@@ -609,9 +865,160 @@ export function createDiagnosisService({
     }
   }
 
+  async function diagnose(request, options = {}) {
+    if (inFlight.has(request.id)) return pendingOutcome(request, 'diagnosis-in-flight')
+    inFlight.add(request.id)
+    try { return await diagnoseRequest(request, options) } finally { inFlight.delete(request.id) }
+  }
+
+  /** Retry pending independent diagnosis only for still-authorized, still-settled, unchanged scenes; resume each recovered request once. */
+  async function recoverPending(options = {}) {
+    const lockKey = String(stateDir ?? '')
+    const existing = RECOVERY_SINGLE_FLIGHT.get(lockKey)
+    if (existing) return existing
+    const run = recoverPendingSweep(options)
+    RECOVERY_SINGLE_FLIGHT.set(lockKey, run)
+    try { return await run } finally { if (RECOVERY_SINGLE_FLIGHT.get(lockKey) === run) RECOVERY_SINGLE_FLIGHT.delete(lockKey) }
+  }
+
+  async function recoverPendingSweep({ attemptedSince = null, onContinuation = null } = {}) {
+    const result = { checked: [], skipped: [], recovered: [], cancelled: [], continuations: [], continuationResult: null, errors: [] }
+    const attemptedSinceMs = Number.isFinite(attemptedSince) ? attemptedSince : (typeof attemptedSince === 'string' && attemptedSince !== '' ? Date.parse(attemptedSince) : NaN)
+    const state = ledger.load()
+    const pending = Object.values(state.requests).filter(item => item?.status === 'awaiting-diagnosis')
+      .sort((a, b) => String(a.createdAt ?? '').localeCompare(String(b.createdAt ?? '')) || (a.sequence ?? 0) - (b.sequence ?? 0))
+    const skip = (request, reason) => result.skipped.push({ issueKey: request.issueKey, requestId: request.id, reason })
+    const cancel = (request, record, reason) => {
+      const current = ledger.load()
+      const item = current.requests[request.id]
+      if (!item || item.status !== 'awaiting-diagnosis') return
+      item.status = 'cancelled'
+      item.cancelledAt = iso()
+      item.cancelReason = reason
+      item.updatedAt = iso()
+      if (item.outage) item.outage = { ...item.outage, active: false, clearedAt: iso(), clearedReason: reason }
+      current.requests[item.id] = item
+      ledger.save(current)
+      markWaitResolved(item, { record }, 'cancelled', { cause: reason, consumedAt: iso(), consumedDeliveryId: null })
+      result.cancelled.push({ issueKey: item.issueKey, requestId: item.id, reason })
+    }
+    const samePath = (left, right) => {
+      if (left == null || left === '') return right == null || right === ''
+      if (right == null || right === '') return false
+      return canonical(left) === canonical(right)
+    }
+    for (const request of pending) {
+      try {
+        if (inFlight.has(request.id)) { skip(request, 'in-flight'); continue }
+        const gate = recheckRecoveryGate(request)
+        if (gate.action === 'cancel') { cancel(request, executionStore?.getByIssue?.(request.repoKey, request.number), gate.reason); continue }
+        if (gate.action !== 'continue') { skip(request, gate.reason); continue }
+        if (Number.isFinite(attemptedSinceMs) && request.diagnosis?.lastAttempt?.at && Date.parse(request.diagnosis.lastAttempt.at) >= attemptedSinceMs) { skip(request, 'attempted-this-scan'); continue }
+        const { record, intake } = gate
+        const worktree = worktreeStore?.getByIssue?.(request.repoKey, request.number) ?? null
+        const expected = request.context ?? null
+        if (expected) {
+          const sessionId = record.sessionId ?? null
+          const worktreePath = record.worktreePath ?? worktree?.path ?? null
+          const branch = record.branch ?? worktree?.branch ?? null
+          const workspaceId = record.sessions?.at?.(-1)?.workspaceId ?? null
+          const changed = (expected.sessionId && expected.sessionId !== sessionId)
+            || (expected.worktreePath && !samePath(worktreePath, expected.worktreePath))
+            || (expected.branch && expected.branch !== branch)
+            || (expected.workspaceId && workspaceId && expected.workspaceId !== workspaceId)
+            || (request.spaceId && record.spaceId && request.spaceId !== record.spaceId)
+            || (intake?.spaceId && request.spaceId && intake.spaceId !== request.spaceId)
+          if (changed) { skip(request, 'context-changed'); continue }
+        }
+        const task = { record, intake, worktree }
+        let targetInput = { target: request.target ?? null, error: request.target ? null : 'trusted-target-unavailable' }
+        if (worktreeStore && worktree) targetInput = buildManagedSupervisionTarget({ record, intake, worktree, workspaceRegistry: native().workspaceRegistry })
+        if (!targetInput?.target || targetInput.error) { skip(request, 'context-changed'); continue }
+        const outcome = await withIssueLock(request.issueKey, async () => {
+          const current = ledger.load().requests[request.id]
+          if (current?.status !== 'awaiting-diagnosis' || current.updatedAt !== request.updatedAt) return null
+          return diagnose(current, { task, targetInput, recovery: true })
+        })
+        if (!outcome) { skip(request, 'request-changed'); continue }
+        result.checked.push({ issueKey: request.issueKey, requestId: request.id, reason: outcome?.reason ?? outcome?.status ?? null })
+        if (outcome?.status === 'cancelled') {
+          result.cancelled.push({ issueKey: request.issueKey, requestId: request.id, reason: outcome.reason })
+          continue
+        }
+        const latestRequest = ledger.load().requests[request.id]
+        if (latestRequest?.status === 'fix-pending' && outcome?.continuation && outcome.continuation.outcome === 'fix-pending') {
+          result.recovered.push({ issueKey: request.issueKey, requestId: request.id })
+          result.continuations.push(outcome.continuation)
+        } else if (latestRequest?.status === 'awaiting-diagnosis') {
+          skip(request, outcome?.reason ?? 'diagnosis-pending')
+        }
+      } catch (error) {
+        result.errors.push({ issueKey: request.issueKey, requestId: request.id, message: String(error?.message ?? error).slice(0, 300) })
+      }
+    }
+    // Previously recovered waits whose capacity continuation has not been consumed yet
+    // are re-offered (without a second Sol diagnosis). Once delivered or consumed,
+    // consumedAt is set and they are never offered again.
+    const offered = new Set(result.continuations.map(item => item.requestId))
+    let records = []
+    try { records = typeof executionStore?.list === 'function' ? (executionStore.list() ?? []) : [] } catch { records = [] }
+    const freshState = ledger.load().requests
+    for (const record of records) {
+      const wait = record?.safeWait
+      if (wait?.kind !== 'diagnosis' || wait.active === true || !wait.resolvedAt || wait.consumedAt || wait.outcome !== 'fix-pending') continue
+      const request = freshState[wait.requestId]
+      if (!request || request.issueKey !== record.issueKey || offered.has(request.id) || request.status !== 'fix-pending'
+        || request.route?.channel !== 'capacity-resume' || recheckRecoveryGate(request).action !== 'continue') continue
+      const expected = request.context ?? null
+      if (expected) {
+        const worktree = worktreeStore?.getByIssue?.(request.repoKey, request.number) ?? null
+        const branch = record.branch ?? worktree?.branch ?? null
+        const worktreePath = record.worktreePath ?? worktree?.path ?? null
+        if ((expected.sessionId && expected.sessionId !== record.sessionId) || (expected.worktreePath && worktreePath && !samePath(worktreePath, expected.worktreePath)) || (expected.branch && branch !== expected.branch)) continue
+      }
+      offered.add(request.id)
+      result.continuations.push({ issueKey: request.issueKey, requestId: request.id, outcome: 'fix-pending' })
+    }
+    if (result.continuations.length > 0) {
+      const deliver = typeof onContinuation === 'function' ? onContinuation : (typeof continuation === 'function' ? continuation : null)
+      if (deliver) {
+        if (!continuationInFlight.has('recovery-batch')) {
+          continuationInFlight.add('recovery-batch')
+          try {
+            result.continuationResult = await deliver({ continuations: result.continuations })
+          } catch (error) {
+            result.errors.push({ message: String(error?.message ?? error).slice(0, 300) })
+          } finally {
+            continuationInFlight.delete('recovery-batch')
+          }
+        }
+      } else {
+        result.continuationResult = { skipped: 'continuation-unwired' }
+      }
+    }
+    return result
+  }
+
   const dedupOutcome = request => {
     if (request.status === 'resolved') return { action: 'none', status: 'already-resolved', reason: 'anomaly-already-resolved', requestId: request.id, deduplicated: true }
     return { ...storedOutcome(request), deduplicated: true }
+  }
+
+  const closeOpenRequests = (items, status, reasonField, reason, task) => {
+    let lastId = null
+    for (const item of items) {
+      if (!OPEN_STATUSES.has(item.status)) continue
+      item.status = status
+      item[reasonField] = reason
+      if (status === 'cancelled') item.cancelledAt = iso()
+      if (status === 'resolved') item.resolvedAt = iso()
+      item.updatedAt = iso()
+      if (item.outage?.active === true) item.outage = { ...item.outage, active: false, clearedAt: iso(), clearedReason: reason }
+      saveRequest(item)
+      markWaitResolved(item, task, status, { cause: reason, outcome: status, consumedAt: iso(), consumedDeliveryId: null })
+      lastId = lastId ?? item.id
+    }
+    return lastId
   }
 
   /** Direct handoff of deterministic clear anomalies when local patrol is disabled or offline; never simple-correction or periodic Sol patrol. */
@@ -625,18 +1032,9 @@ export function createDiagnosisService({
     if (reviewIsActive(reviewState)) return { action: 'none', status: 'withheld', reason: 'independent-review-active', requestId: null }
     if (isOverallPaused() || isSpacePaused(intakeRecord?.spaceId ?? record.spaceId)) return { action: 'none', status: 'paused', reason: 'overall-paused', requestId: null }
     const existing = requestsForIssue(issueKey)
-    const active = intakeRecord && intakeRecord.issueState !== 'CLOSED' && intakeRecord.scope?.state !== 'cancelled' && record.status !== 'cancelled' && record.status !== 'settled'
+    const active = intakeRecord && intakeRecord.issueState !== 'CLOSED' && intakeRecord.scope?.state !== 'cancelled' && record.status !== 'cancelled' && (record.status !== 'settled' || hasActiveDiagnosisWait(record))
     if (!active) {
-      let cancelledId = null
-      for (const item of existing) {
-        if (!OPEN_STATUSES.has(item.status)) continue
-        item.status = 'cancelled'
-        item.cancelledAt = iso()
-        item.cancelReason = 'task-not-active'
-        item.updatedAt = iso()
-        saveRequest(item)
-        cancelledId = cancelledId ?? item.id
-      }
+      const cancelledId = closeOpenRequests(existing, 'cancelled', 'cancelReason', 'task-not-active', task)
       return { action: 'none', status: 'cancelled', reason: 'task-not-active', requestId: cancelledId }
     }
     const list = (Array.isArray(findings) ? findings : []).filter(Boolean).slice(0, MAX_FINDINGS)
@@ -645,12 +1043,15 @@ export function createDiagnosisService({
     if (summaries.length === 0) return { action: 'none', status: 'skipped', reason: 'no-explicit-anomaly', requestId: null }
     const signature = classificationSignature(summaries)
     const latest = existing.at(-1) ?? null
+    if (latest && hasActiveDiagnosisWait(record) && record.safeWait.requestId === latest.id
+      && record.seats?.at(-1)?.status === 'released') return storedOutcome(latest)
     if (latest && latest.signature === signature && ['fix-pending', 'escalation-pending'].includes(latest.status)) return retryPendingDelivery(latest, { task, targetInput })
-    if (latest && latest.signature === signature && ['escalated', 'fix-requested', 'resolved'].includes(latest.status)) return dedupOutcome(latest)
+    if (latest && latest.signature === signature && ['escalated', 'fix-requested', 'escalation-pending', 'fix-pending', 'resolved'].includes(latest.status)) return dedupOutcome(latest)
     if (latest && latest.status === 'awaiting-diagnosis' && latest.signature === signature) {
       latest.findings = summaries
       latest.findingsKinds = findingsKinds
       latest.updatedAt = iso()
+      captureScene(latest, { task, targetInput })
       saveRequest(latest)
       return diagnose(latest, { task, targetInput })
     }
@@ -664,6 +1065,7 @@ export function createDiagnosisService({
       status: 'awaiting-diagnosis', createdAt: iso(), updatedAt: iso(),
       correction: null, diagnosis: { sessionId: null, verdict: null, attempts: 0, lastAttempt: null }, route: null, escalation: null,
     }
+    captureScene(request, { task, targetInput })
     saveRequest(request)
     return diagnose(request, { task, targetInput })
   }
@@ -678,33 +1080,15 @@ export function createDiagnosisService({
     if (reviewIsActive(reviewState)) return { action: 'none', status: 'withheld', reason: 'independent-review-active', requestId: null }
     if (isOverallPaused() || isSpacePaused(intakeRecord?.spaceId ?? record.spaceId)) return { action: 'none', status: 'paused', reason: 'overall-paused', requestId: null }
     const existing = requestsForIssue(issueKey)
-    const active = intakeRecord && intakeRecord.issueState !== 'CLOSED' && intakeRecord.scope?.state !== 'cancelled' && record.status !== 'cancelled' && record.status !== 'settled'
+    const active = intakeRecord && intakeRecord.issueState !== 'CLOSED' && intakeRecord.scope?.state !== 'cancelled' && record.status !== 'cancelled' && (record.status !== 'settled' || hasActiveDiagnosisWait(record))
     if (!active) {
-      let cancelledId = null
-      for (const item of existing) {
-        if (!OPEN_STATUSES.has(item.status)) continue
-        item.status = 'cancelled'
-        item.cancelledAt = iso()
-        item.cancelReason = 'task-not-active'
-        item.updatedAt = iso()
-        saveRequest(item)
-        cancelledId = cancelledId ?? item.id
-      }
+      const cancelledId = closeOpenRequests(existing, 'cancelled', 'cancelReason', 'task-not-active', task)
       return { action: 'none', status: 'cancelled', reason: 'task-not-active', requestId: cancelledId }
     }
     const nativeResult = result?.native ?? null
     if (result?.status !== 'online' || !nativeResult) return { action: 'none', status: 'skipped', reason: 'not-deviation-observation', requestId: null }
     if (nativeResult.status === 'aligned') {
-      let resolvedId = null
-      for (const item of existing) {
-        if (!OPEN_STATUSES.has(item.status)) continue
-        item.status = 'resolved'
-        item.resolvedAt = iso()
-        item.resolvedReason = 'supervision-aligned'
-        item.updatedAt = iso()
-        saveRequest(item)
-        resolvedId = resolvedId ?? item.id
-      }
+      const resolvedId = closeOpenRequests(existing, 'resolved', 'resolvedReason', 'supervision-aligned', task)
       return resolvedId ? { action: 'none', status: 'resolved', requestId: resolvedId } : { action: 'none', status: 'skipped', reason: 'no-open-request', requestId: null }
     }
     if (nativeResult.status !== 'deviation') return { action: 'none', status: 'skipped', reason: 'not-deviation', requestId: null }
@@ -716,6 +1100,8 @@ export function createDiagnosisService({
     const findingsKinds = (Array.isArray(result.findings) ? result.findings : []).map(item => typeof item === 'string' ? item : item?.kind).filter(Boolean)
     const signature = classificationSignature(findings)
     const latest = existing.at(-1) ?? null
+    if (latest && hasActiveDiagnosisWait(record) && record.safeWait.requestId === latest.id
+      && record.seats?.at(-1)?.status === 'released') return storedOutcome(latest)
     if (latest && latest.signature === signature && ['correction-pending', 'fix-pending', 'escalation-pending'].includes(latest.status)) return retryPendingDelivery(latest, { task, targetInput })
     // Cross-path dedup: an anomaly already handed off directly while local patrol
     // was disabled/offline is not diagnosed again after local patrol recovers
@@ -733,6 +1119,7 @@ export function createDiagnosisService({
     if (latest && latest.status === 'awaiting-diagnosis' && latest.signature === signature) {
       latest.findings = findings
       latest.updatedAt = iso()
+      captureScene(latest, { task, targetInput })
       saveRequest(latest)
       return diagnose(latest, { task, targetInput })
     }
@@ -747,6 +1134,7 @@ export function createDiagnosisService({
       status: 'classifying', createdAt: iso(), updatedAt: iso(),
       correction: null, diagnosis: { sessionId: null, verdict: null, attempts: 0, lastAttempt: null }, route: null, escalation: null,
     }
+    captureScene(request, { task, targetInput })
     if (classification.level === 'simple') {
       const target = targetInput?.target ?? null
       const executor = target ? await currentExecutor(task, target) : { ok: false, reason: 'trusted-target-unavailable', sessionId: null }
@@ -776,7 +1164,7 @@ export function createDiagnosisService({
   const observeAnomaly = (input = {}) => withIssueLock(input?.task?.record?.issueKey, () => observeAnomalyInner(input))
   const observeDeviation = (input = {}) => withIssueLock(input?.task?.record?.issueKey, () => observeDeviationInner(input))
 
-  return { store: ledger, observeDeviation, observeAnomaly, requests: () => Object.values(ledger.load().requests), request: id => ledger.load().requests[id] ?? null, temporarySessionIds: () => Object.values(ledger.load().requests).map(item => item?.diagnosis?.sessionId).filter(id => typeof id === 'string' && id !== '') }
+  return { store: ledger, observeDeviation, observeAnomaly, recoverPending, outage: outageStatus, status: outageStatus, markContinuationDelivered, requests: () => Object.values(ledger.load().requests), request: id => ledger.load().requests[id] ?? null, temporarySessionIds: () => Object.values(ledger.load().requests).map(item => item?.diagnosis?.sessionId).filter(id => typeof id === 'string' && id !== '') }
 }
 
 export default createDiagnosisService

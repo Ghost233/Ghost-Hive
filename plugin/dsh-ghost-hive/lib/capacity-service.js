@@ -269,6 +269,9 @@ export function createCapacityService(ctx, deps, config = {}) {
 
   function trackDependencyWait(record, intakeRecord, { readOnly = false } = {}) {
     if (!record?.id || typeof executionStore.update !== 'function') return record
+    // #226: an unconsumed diagnosis wait has its own lifecycle (recovery/pause/cancel
+    // in diagnosis.js); dependency tracking must never overwrite or clear it.
+    if (record.safeWait?.kind === 'diagnosis' && !record.safeWait.consumedAt) return record
     // A read-only screen (preview / settings / paused / disabled) computes the
     // same next wait state on a private copy and never touches the store or disk.
     const commit = mutate => readOnly
@@ -718,6 +721,11 @@ export function createCapacityService(ctx, deps, config = {}) {
             next.handoffRecall = resolved
           }
         })
+        if (typeof config.capacityOnResumed === 'function') {
+          try {
+            await config.capacityOnResumed({ record: executionStore.getByIssue(intake.repoKey, intake.number) ?? current, decision, deliveryId })
+          } catch { /* bookkeeping never undoes an already-delivered prompt */ }
+        }
       }
     }
     if (!resume && startAuthorization && startVerdict && record) {

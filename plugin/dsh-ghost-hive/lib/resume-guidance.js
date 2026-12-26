@@ -455,6 +455,38 @@ export function classifyResume({ record, intake, evidence = {} } = {}) {
     return { state: 'stopped', reason: label + '，自动续做保持停止，等待明确继续', acceptance, fingerprint, evidenceSummary: { headCommit, manualGate: gate } }
   }
 
+  // #226 独立诊断等待：未完成的诊断绝不续做；诊断恢复后给出的可执行方案
+  // 在核对了同一原会话/工作树/分支且席位已释放后，才允许走一次容量续做。
+  const diagnosisWait = record?.safeWait?.kind === 'diagnosis' ? record.safeWait : null
+  let diagnosisGuidance = null
+  let diagnosisClearedReason = null
+  if (diagnosisWait !== null) {
+    const intact = diagnosisWait.sessionId === record?.sessionId
+      && diagnosisWait.worktreePath === record?.worktreePath
+      && diagnosisWait.branch === record?.branch
+      && record?.seats?.at(-1)?.status === 'released'
+    if (!intact) {
+      return { state: 'waiting-decision', reason: '独立诊断等待的原会话、工作树、分支或释放席位已不一致，待人工核对现场', acceptance, fingerprint, evidenceSummary: { headCommit, safeWait: diagnosisWait } }
+    }
+    if (diagnosisWait.active === true || !diagnosisWait.resolvedAt) {
+      return { state: 'waiting-diagnosis', reason: '独立诊断（Sol）尚未给出核实结论，任务保持停稳等待且不占用名额', acceptance, fingerprint, evidenceSummary: { headCommit, safeWait: diagnosisWait } }
+    }
+    if (!diagnosisWait.consumedAt) {
+      const outcome = diagnosisWait.outcome ?? null
+      if (outcome === 'fix-pending' || outcome === 'fix-requested' || outcome === 'solution') {
+        diagnosisGuidance = {
+          requestId: diagnosisWait.requestId ?? null,
+          cause: typeof diagnosisWait.cause === 'string' ? diagnosisWait.cause : '',
+          actions: Array.isArray(diagnosisWait.actions) ? diagnosisWait.actions.filter(item => typeof item === 'string' && item !== '') : [],
+          evidence: Array.isArray(diagnosisWait.evidence) ? diagnosisWait.evidence.filter(item => typeof item === 'string' && item !== '') : [],
+        }
+        diagnosisClearedReason = '独立诊断（Sol）已恢复并提供可执行方案，原会话、工作树与分支核对一致'
+      } else {
+        return { state: 'waiting-decision', reason: '独立诊断结论为 ' + String(outcome ?? '未知') + '，不自动续做执行，等待负责人/用户处置', acceptance, fingerprint, evidenceSummary: { headCommit, safeWait: diagnosisWait } }
+      }
+    }
+  }
+
   // 3) 待依赖：本工单计划项仍有未满足的前置产物（真实外部条件，持久化在
   //    已保存计划中）。等待期间不续做；只有名额已释放且登记过的同一现场等待
   //    在条件真正解除后才重新排队。计划缺失、条目缺失、计划条件变更或未知
@@ -531,7 +563,10 @@ export function classifyResume({ record, intake, evidence = {} } = {}) {
     return { state: 'waiting-decision', reason: '工作树提交谱系无法核实（回退/重写/证据未知），该轮保持待核实', acceptance, fingerprint, evidenceSummary: { headCommit, commitProgress } }
   }
   const progressed = commitProgress === 'advanced' || newChecks
-  if (!progressed && clearedWait === null) {
+  const effectiveClearedWait = diagnosisClearedReason !== null && clearedWait !== null
+    ? clearedWait + '；' + diagnosisClearedReason
+    : (diagnosisClearedReason ?? clearedWait)
+  if (!progressed && effectiveClearedWait === null) {
     return { state: 'no-evidence', reason: '无新的可信成果证据（提交未前进、无验收勾选增长），不重复催促', acceptance, fingerprint, evidenceSummary: { headCommit, commitProgress } }
   }
 
@@ -539,7 +574,7 @@ export function classifyResume({ record, intake, evidence = {} } = {}) {
   if (items.length === 0) {
     return { state: 'waiting-decision', reason: '工单正文无验收清单，无法推导明确下一步，待用户/总管补充', acceptance, fingerprint, evidenceSummary: { headCommit } }
   }
-  return { state: 'resumable', reason: clearedWait ? clearedWait + '，剩余 ' + remaining.length + ' 项验收' : '存在新可信成果与 ' + remaining.length + ' 项剩余验收', acceptance, fingerprint, evidenceSummary: { headCommit } }
+  return { state: 'resumable', reason: effectiveClearedWait ? effectiveClearedWait + '，剩余 ' + remaining.length + ' 项验收' : '存在新可信成果与 ' + remaining.length + ' 项剩余验收', ...(diagnosisGuidance ? { diagnosis: diagnosisGuidance } : {}), acceptance, fingerprint, evidenceSummary: { headCommit } }
 }
 
 /**
@@ -599,6 +634,13 @@ export function buildResumePrompt({ record, intake, classification, deliveryId }
   for (const item of acceptance.remaining) lines.push('- ☐ ' + item)
   if (acceptance.remaining.length === 0) lines.push('- （无）')
   lines.push('', '阻塞：')
+  if (classification.diagnosis) {
+    const d = classification.diagnosis
+    lines.push('- 独立诊断（Sol）已恢复并核实方案（CAUSE）：' + (d.cause || '见行动与证据'))
+    for (const action of d.actions ?? []) lines.push('- 诊断行动（ACTION）：' + action)
+    for (const item of d.evidence ?? []) lines.push('- 诊断证据（EVIDENCE）：' + item)
+    if ((d.actions ?? []).length === 0) lines.push('- 诊断行动（ACTION）：按工单剩余验收补全并核实当前偏离项')
+  }
   const blockers = dependencyBlockersOf(intake)
   if (blockers.length === 0) lines.push('- 无')
   else for (const blocker of blockers) lines.push('- ' + blocker)

@@ -411,6 +411,16 @@ export function createSupervisionService({
 
   async function performScan(origin, options = {}) {
     if (disposed) return { origin, managed: 0, due: 0, checked: [], skipped: 'disposed' }
+    const scanStartedAt = Date.now()
+    const recoverDiagnosis = async attemptedSinceMs => {
+      if (!diagnosis || typeof diagnosis.recoverPending !== 'function' || disposed) return null
+      try {
+        return await diagnosis.recoverPending(attemptedSinceMs === null ? {} : { attemptedSince: attemptedSinceMs })
+      } catch (error) {
+        logger?.warn?.('dsh-ghost-hive diagnosis recovery: ' + (error?.stack ?? error))
+        return null
+      }
+    }
     let sessionRows = []
     const nativeController = native().sessionController
     if (!Array.isArray(options.tasks) && typeof nativeController?.list === 'function') {
@@ -419,6 +429,7 @@ export function createSupervisionService({
     const managed = Array.isArray(options.tasks) ? options.tasks : listTasks({ sessionRows })
     if (managed.length === 0) {
       disarmFallback()
+      await recoverDiagnosis(null)
       return { origin, managed: 0, due: 0, checked: [], skipped: 'no-managed-tasks' }
     }
     if (overallPaused()) {
@@ -518,6 +529,7 @@ export function createSupervisionService({
       }
       await Promise.all(Array.from({ length: Math.min(settings.concurrency, handoffTasks.length) }, () => worker()))
       lastSummary = { origin, at: new Date(nowMs).toISOString(), recalls, managed: managed.length, due: handoffTasks.length, checked: tasks.map(task => itemByKey.get(task.record.issueKey)), skipped: 'global-switch-off' }
+      await recoverDiagnosis(scanStartedAt)
       return lastSummary
     }
     const periodic = origin !== 'manual'
@@ -646,6 +658,7 @@ export function createSupervisionService({
     if (checked.length > 0 && reminders !== null && typeof reminders.scan === 'function') {
       try { await reminders.scan() } catch (error) { logger?.warn?.('dsh-ghost-hive supervision reminder: ' + (error?.stack ?? error)) }
     }
+    await recoverDiagnosis(scanStartedAt)
     armFallback()
     return lastSummary
   }
@@ -706,7 +719,11 @@ export function createSupervisionService({
     // Read-only current status for board, global entry, inbox and onboarding: never polls a model or creates reminders.
     status: () => {
       const managedKeys = listExecutorTasks().map(task => task.record.issueKey)
-      return summarizeSupervisionStatus({ hasService: true, enabled: settings.enabled, provider: settings.provider, model: settings.model, entries: store.list(), managedIssueKeys: managedKeys })
+      const summary = summarizeSupervisionStatus({ hasService: true, enabled: settings.enabled, provider: settings.provider, model: settings.model, entries: store.list(), managedIssueKeys: managedKeys })
+      if (diagnosis && typeof diagnosis.outage === 'function') {
+        try { summary.diagnosisOutage = diagnosis.outage() } catch { summary.diagnosisOutage = null }
+      }
+      return summary
     },
     fallbackScheduled: () => fallbackTimer !== null,
   }

@@ -1148,6 +1148,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     stateDir,
     intakeStore,
     executionStore,
+    worktreeStore,
     reviewStore,
     spaces: store,
     selection: { provider: diagnosisConfigResolved.provider, model: diagnosisConfigResolved.model },
@@ -1157,8 +1158,24 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       sessionController: svc('sessionController'), sessions: svc('sessions'), agents: svc('agents'),
       permissionPresets: svc('permissionPresets'), workspaceRegistry: svc('workspaceRegistry'),
     }),
+    continuation: async () => {
+      const service = capacity.capacityService
+      if (!service || typeof service.tick !== 'function') return null
+      await service.tick()
+      return { ticked: true }
+    },
     logger: svc('logger'),
   })
+  // #226 Independent diagnosis (Sol) recovery poll: unref'd and cancellable; each
+  // sweep only verifies still-pending requests and re-offers unconsumed waits.
+  const configuredDiagnosisRecoveryMs = Number(config?.diagnosisRecoveryMs ?? process.env.DSH_HIVE_DIAGNOSIS_RECOVERY_MS)
+  const DIAGNOSIS_RECOVERY_MS = Number.isFinite(configuredDiagnosisRecoveryMs) && configuredDiagnosisRecoveryMs > 0 ? configuredDiagnosisRecoveryMs : 10_000
+  const diagnosisRecoveryTimer = setInterval(() => {
+    diagnosis.recoverPending().catch(error => {
+      try { svc('logger')?.warn?.('dsh-ghost-hive diagnosis recovery timer: ' + (error?.stack ?? error)) } catch { /* logger optional */ }
+    })
+  }, DIAGNOSIS_RECOVERY_MS)
+  diagnosisRecoveryTimer.unref?.()
   supervision = createSupervisionService({
     stateDir,
     intakeStore,
@@ -1341,7 +1358,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   const startupScan = setTimeout(() => { reminders.scan(); resumePendingAdjudications(); resumePendingReviews() }, 1500)
   startupScan.unref?.()
   // 注销插件时取消合并后的回调与定时器（提醒的重试定时器由 dispose 统一清理）。
-  ctx.effect?.(() => () => { clearTimeout(startupScan); clearInterval(periodicTimer); clearInterval(retentionTimer); clearInterval(repoCheckTimer); repoDescriptions.dispose(); discoveryLoop.stop(); discovery.dispose(); reminders.dispose(); supervision.dispose() }, 'ghost-hive: reminder, periodic report, repo check, discovery, retention and supervision timers')
+  ctx.effect?.(() => () => { clearTimeout(startupScan); clearInterval(periodicTimer); clearInterval(retentionTimer); clearInterval(repoCheckTimer); clearInterval(diagnosisRecoveryTimer); repoDescriptions.dispose(); discoveryLoop.stop(); discovery.dispose(); reminders.dispose(); supervision.dispose() }, 'ghost-hive: reminder, periodic report, repo check, discovery, retention, diagnosis recovery and supervision timers')
 
   const connectCapacity = scope => {
     Object.assign(capacity, createCapacityService(scope, {
@@ -1359,7 +1376,10 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       reworkStore,
       modelForRole,
       nativeServices: () => ({ sessionController: svc('sessionController'), agents: svc('agents'), subagents: svc('subagents'), jobs: svc('jobs') }),
-    }, { ...config, consult, lifecycleGate: lifecycle, capacitySettingsPath: config?.capacitySettingsPath ?? path.join(stateDir, 'capacity.json'), startAuthorization }))
+    }, { ...config, startAuthorization, consult, lifecycleGate: lifecycle, capacitySettingsPath: config?.capacitySettingsPath ?? path.join(stateDir, 'capacity.json'),
+      capacityOnResumed: config?.capacityOnResumed ?? (({ record, deliveryId }) => {
+        diagnosis.markContinuationDelivered({ issueKey: record.issueKey, requestId: record.safeWait?.requestId ?? null, deliveryId })
+      }) }))
     if (diagnosticsService) diagnosticsService.capacityService = capacity.capacityService
     if (remoteService) remoteService.capacityService = capacity.capacityService
     const service = capacity.capacityService
@@ -1444,7 +1464,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     store, workspaceRegistry: ctx.workspaceRegistry ?? svc('workspaceRegistry'), intakeStore, executionStore,
     capacityService: capacity.capacityService, onboardingStore, modelSettings, reminders, inboxReads, decisions,
     supervisionConfig: { enabled: supervisionConfigResolved.enabled, provider: supervisionConfigResolved.provider, model: supervisionConfigResolved.model, timeoutMs: supervisionConfigResolved.timeoutMs },
-    supervisionEntries: () => supervision.entries(), supervision,
+    supervisionEntries: () => supervision.entries(), supervision, diagnosis,
     candidateStore, mainSettleStore, executionPrStore, reviewStore, mergeStore, repoDescriptions, discovery, startAuthorizationStore,
     managerHandover, ownerHandover, lifecycle, canActSpace: canActInSpace, queueAuthority: authorizeQueueAdjustment,
   })
