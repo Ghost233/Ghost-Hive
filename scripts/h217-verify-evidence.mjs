@@ -510,6 +510,32 @@ export function withoutExecutionDeliveries(events, persisted, spaceId) {
   return withoutQueuedDeliveries(events, sent)
 }
 
+export function executionDeliveryLookup(events, persisted, spaceId) {
+  const other = new Set(withoutExecutionDeliveries(events, persisted, spaceId))
+  const acknowledged = events.filter(event => !other.has(event))
+  return (row, id, completed = false) => {
+    const delivery = row.deliveries?.find(item => item.id === id)
+    if (!delivery || delivery.superseded || !acknowledged.some(event => event.sessionId === delivery.sessionId
+      && event.seq === delivery.userSeq && event.data.source.rpcId === id)) return null
+    if (completed) {
+      const end = events.find(e => e.sessionId === delivery.sessionId && e.seq > delivery.userSeq
+        && (e.type === 'turn/end' || e.type === 'turn/start'))
+      if (delivery.endKind !== 'completed' || end?.type !== 'turn/end' || end.seq !== delivery.endSeq
+        || end.data?.reason?.kind !== 'completed') return null
+    }
+    return delivery
+  }
+}
+
+export function observedRepairSession(lookup, a, b, repairId) {
+  if (a === b || a.repoKey !== b.repoKey || a.spaceId !== b.spaceId || typeof repairId !== 'string' || !repairId.startsWith('hive-review-fix-')) return
+  const start = lookup(a, a.seats[0]?.deliveryId, true)
+  const next = lookup(b, b.seats[0]?.deliveryId, true)
+  const fix = lookup(a, repairId, true)
+  if (start && next && fix && start.sessionId === next.sessionId && next.sessionId === fix.sessionId
+    && start.endSeq < next.userSeq && next.endSeq < fix.userSeq) return start.sessionId
+}
+
 export function observedHandoffRecall(events, row) {
   const recall = row?.handoffRecall
   if (recall?.requestedBy !== 'supervision' || recall.kind !== 'omission' || recall.status !== 'resolved'
@@ -1055,14 +1081,16 @@ export function verifyH217Evidence(bundle = {}) {
           addFailure(failures, 'SEAT_TIME_INVERTED', 'A.seats[0] -> B.seats[0] -> A.seats[1] timestamps are inverted or overlap on the same session.')
         } else {
           const revA = latestExecutionReview(persistedReviews, taskA)
+          const lookup = executionDeliveryLookup(nativeEvents ?? [], persisted, bundle.spaceId)
+          const observed = observedRepairSession(lookup, taskA, taskB, a1.deliveryId)
           const failedRound = revA?.rounds.find(rnd => rnd.verdict === 'fail'
-            && (!reuse.repairDeliveryId || (rnd.autoFix?.deliveryId === reuse.repairDeliveryId && rnd.fixRequest?.sessionId === sid)))
+            && rnd.autoFix?.deliveryId === a1.deliveryId && rnd.fixRequest?.sessionId === sid)
           const failMs = parseIsoMs(failedRound?.reviewedAt)
-          if (a0Rel !== handMs || b0Acq !== bStartMs || a1Acq !== aRepMs || !failedRound || failMs === null || failMs > a1Acq
+          if (observed !== sid || a0Rel !== handMs || b0Acq !== bStartMs || a1Acq !== aRepMs || !failedRound || failMs === null || failMs > a1Acq
             || revA.currentCandidate.commit === failedRound.candidateCommit || !revA.rounds.some(round => round.round > failedRound.round
               && round.verdict === 'pass' && round.candidateCommit === revA.currentCandidate.commit && parseIsoMs(round.reviewedAt) >= a1Acq)) {
             reuseOk = false
-            addFailure(failures, 'SESSION_REUSE_UNBACKED', 'Seat times or the failed review, repair and new passing candidate do not match the persisted records.')
+            addFailure(failures, 'SESSION_REUSE_UNBACKED', 'Seat times, native handoff turns, failed review, repair or new passing candidate do not match the evidence.')
           }
         }
       }

@@ -18,7 +18,7 @@ import { openJointSource } from '../../plugin/dsh-ghost-hive/lib/joint-source.js
 import { mergeAllowTarget } from '../../plugin/dsh-ghost-hive/lib/authorization/start-policy.js'
 import { openIntakeStore } from '../../plugin/dsh-ghost-hive/lib/intake-store.js'
 import { openExecutionStore } from '../../plugin/dsh-ghost-hive/lib/execution-store.js'
-import { reviewBriefingDeliveryId } from '../../plugin/dsh-ghost-hive/lib/review.js'
+import { buildFixInstruction, reviewBriefingDeliveryId } from '../../plugin/dsh-ghost-hive/lib/review.js'
 import { reviewContextBoundary } from '../../plugin/dsh-ghost-hive/lib/review/continuity.js'
 import { openReviewStore, REVIEW_AXES } from '../../plugin/dsh-ghost-hive/lib/review-store.js'
 import { openWorkRecordStore } from '../../plugin/dsh-ghost-hive/lib/work-record/store.js'
@@ -78,6 +78,16 @@ function waitEvents(issueKey, seq, condition, registeredAt, resolvedAt) {
     { seq, sessionId, time, type: 'tool/call', data: { turn: 1, callId, name: 'hive_register_wait', arguments: JSON.stringify(args) } },
     { seq: seq + 1, sessionId, time: time + 1, type: 'tool/result', data: { turn: 1, message: { role: 'tool', source: { kind: 'tool', callId }, content: [{ type: 'text', text }] } } },
   ]
+}
+
+function recordDelivery(events, row, seat, id, seq, text) {
+  const sessionId = row.sessionId
+  const content = text ?? `[HIVE-DISPATCH issue=${row.issueKey} dispatch=${row.dispatchId} delivery=${id} worktree=${row.worktreePath} branch=${row.branch}]`
+  const data = { id: 'message-' + id, role: 'user', source: { kind: 'user', rpcId: id }, content: [{ type: 'text', text: content }] }
+  seat.deliveryId = id
+  row.deliveries.push({ id, sessionId, status: 'observed', userSeq: seq, endSeq: seq + 1, endKind: 'completed' })
+  events.push({ sessionId, seq: seq - 1, type: 'agent/inbox/spliced', data: { inserted: [structuredClone(data)] } },
+    { sessionId, seq, type: 'user/message', data }, { sessionId, seq: seq + 1, type: 'turn/end', data: { reason: { kind: 'completed' } } })
 }
 
 // Write a complete positive bundle strictly through real Ghost-Hive store APIs.
@@ -179,7 +189,9 @@ function writeRealPositiveRunDir(dir) {
     findings: [{ category: 'requirement-omission', summary: 'missing check', evidence: 'ev-1' }],
     tests: [{ command: 'node --test', exitCode: 1, summary: 'fail', native: { sessionId: 'exec-session-1', seq: 11, head: shaA, cwd: wtA1 } }],
   })
-  reviewStore.recordFixAttempt(rvA1.id, { deliveryId: 'fix-a1-1', sessionId: 'exec-session-1', outcome: 'accepted' })
+  const fixId = reviewStore.beginAutoFix(rvA1.id, 1, {}).autoFix.deliveryId
+  reviewStore.recordFixAttempt(rvA1.id, { deliveryId: fixId, sessionId: 'exec-session-1', outcome: 'accepted' })
+  reviewStore.updateAutoFix(rvA1.id, 1, { status: 'sent', receipt: 'accepted', sentAt: '2026-12-26T06:05:06.000Z' })
   reviewStore.beginNextRound(rvA1.id, { candidateCommit: shaAFix, ownerSessionId: 'exec-session-1' })
   reviewStore.submitRound(rvA1.id, {
     reviewerSessionId: 'rev-1', axes: checkedAxes(), findings: [],
@@ -309,6 +321,15 @@ function writeRealPositiveRunDir(dir) {
   const recalled = execStore.update(exA1Init.record.id, row => {
     row.deliveries.push({ id: row.handoffRecall.deliveryId, sessionId: row.sessionId, status: 'observed', userSeq: 6, endSeq: 7, endKind: 'completed' })
   })
+  const initial = [], second = [], repair = []
+  const reviewA = revDoc.reviews.find(r => r.id === rvA1.id)
+  execStore.update(exA1Init.record.id, row => {
+    recordDelivery(initial, row, row.seats[0], row.dispatchId, 3)
+    recordDelivery(repair, row, row.seats[1], fixId, 30, buildFixInstruction(reviewA, reviewA.rounds[0], { execution: row }))
+  })
+  execStore.update(exA2Init.record.id, row => {
+    recordDelivery(second, row, row.seats[0], row.dispatchId, 20)
+  })
   const recallId = recalled.handoffRecall.deliveryId
   const dispatch = `[HIVE-DISPATCH issue=${recalled.issueKey} dispatch=${recalled.dispatchId} delivery=${recallId} worktree=${wtA1} branch=${recalled.branch}]`
   const instruction = `[HIVE-RECALL issue=${recalled.issueKey} recall=${recallId} worktree=${wtA1} branch=${recalled.branch} executor=${recalled.sessionId}]`
@@ -327,9 +348,11 @@ function writeRealPositiveRunDir(dir) {
     { seq: 4, sessionId: 'rev-1', type: 'user/message', time: t0 + 2, data: reviewMessage },
     { seq: 0, sessionId: recalled.sessionId, type: 'permission/preset', data: { preset: 'workspace-write' } },
     { seq: 1, sessionId: recalled.sessionId, type: 'approval/policy', data: { policy: 'ask' } },
+    ...initial,
     { seq: 5, sessionId: recalled.sessionId, type: 'agent/inbox/spliced', data: { inserted: [message] } },
     { seq: 6, sessionId: recalled.sessionId, type: 'user/message', data: message },
     { seq: 7, sessionId: recalled.sessionId, type: 'turn/end', data: { reason: { kind: 'completed' } } },
+    ...second, ...repair,
     { seq: 0, sessionId: 'sol-diag-1', type: 'permission/preset', data: { preset: 'read-only' } },
     { seq: 1, sessionId: 'sol-diag-1', type: 'approval/policy', data: { policy: 'ask' } },
     { seq: 3, sessionId: 'sol-diag-1', type: 'agent/inbox/spliced', data: { inserted: [diagnosis] } },
@@ -432,7 +455,7 @@ function writeRealPositiveRunDir(dir) {
       ],
     },
     sessionReuse: {
-      taskAIssueKey: refA1.key, taskBIssueKey: refA2.key,
+      taskAIssueKey: refA1.key, taskBIssueKey: refA2.key, repairDeliveryId: fixId,
       taskAInitialSessionId: 'exec-session-1', taskBSessionId: 'exec-session-1', taskARepairSessionId: 'exec-session-1',
       taskAHandedOverAt: '2026-12-26T06:02:00.000Z', taskBStartedAt: '2026-12-26T06:02:05.000Z', taskARepairStartedAt: '2026-12-26T06:05:05.000Z',
     },
@@ -587,7 +610,6 @@ test('observed delivery binds fresh owner actions and the manager verification t
 
 test('observed repair requires the failed round, exact native fix prompt and non-overlapping seat deliveries', async () => {
   const { buildObservedEvidence } = await import('../../scripts/h217-live/evidence.mjs')
-  const { buildFixInstruction } = await import('../../plugin/dsh-ghost-hive/lib/review.js')
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'h217-repair-'))
   try {
     writeRealPositiveRunDir(dir)
@@ -596,7 +618,8 @@ test('observed repair requires the failed round, exact native fix prompt and non
     for (const row of intakes.intakes) if (row.repo !== 'coord') row.parentKey = bundle.mainIssue
     const [a, b] = [1, 2].map(n => executions.executions.find(row => row.number === n && row.repo === 'repo-a'))
     const review = reviews.reviews.find(row => row.executionId === a.id)
-    a.deliveries = a.deliveries.filter(row => row.id !== a.handoffRecall.deliveryId)
+    a.deliveries = []
+    b.deliveries = []
     bundle.nativeEvents = bundle.nativeEvents.filter(e => e.sessionId !== a.sessionId)
     const previous = structuredClone(review)
     previous.id = 'previous-pass'
@@ -607,15 +630,7 @@ test('observed repair requires the failed round, exact native fix prompt and non
     const fixId = `hive-review-fix-${review.id}-${failed.round}`
     failed.autoFix = { deliveryId: fixId, targetSessionId: a.sessionId, status: 'started' }
     failed.fixRequest.deliveryId = fixId
-    const send = (row, seat, id, seq, text) => {
-      const sessionId = row.sessionId
-      const content = text ?? `[HIVE-DISPATCH issue=${row.issueKey} dispatch=${row.dispatchId} delivery=${id} worktree=${row.worktreePath} branch=${row.branch}]`
-      const data = { id: 'message-' + id, role: 'user', source: { kind: 'user', rpcId: id }, content: [{ type: 'text', text: content }] }
-      seat.deliveryId = id
-      row.deliveries.push({ id, sessionId, status: 'observed', userSeq: seq, endSeq: seq + 1, endKind: 'completed' })
-      bundle.nativeEvents.push({ sessionId, seq: seq - 1, type: 'agent/inbox/spliced', data: { inserted: [structuredClone(data)] } },
-        { sessionId, seq, type: 'user/message', data }, { sessionId, seq: seq + 1, type: 'turn/end', data: { reason: { kind: 'completed' } } })
-    }
+    const send = (...args) => recordDelivery(bundle.nativeEvents, ...args)
     send(a, a.seats[0], a.dispatchId, 10)
     send(b, b.seats[0], b.dispatchId, 20)
     send(a, a.seats[1], fixId, 30, buildFixInstruction(review, failed, { execution: a }))
@@ -630,8 +645,20 @@ test('observed repair requires the failed round, exact native fix prompt and non
     observed.sessionReuse.taskARepairStartedAt = '2026-12-26T06:05:06.000Z'
     assert.equal(checked(), false, 'claimed repair time must match the exact seat')
     observed.sessionReuse.taskARepairStartedAt = a.seats[2].acquiredAt
+    const messages = bundle.nativeEvents
+    for (const seq of [10, 20, 30]) {
+      bundle.nativeEvents = messages.filter(e => e.sessionId !== a.sessionId || e.seq !== seq)
+      assert.equal(checked(), false, `summary cannot replace native message ${seq}`)
+      assert.equal((await buildObservedEvidence(bundle)).sessionReuse, undefined)
+    }
+    bundle.nativeEvents = messages
+    messages.at(-1).data.reason.kind = 'aborted'
+    assert.equal(checked(), false, 'an aborted repair cannot prove a completed return')
+    assert.equal((await buildObservedEvidence(bundle)).sessionReuse, undefined)
+    messages.at(-1).data.reason.kind = 'completed'
     bundle.nativeEvents.at(-2).data.content[0].text += ' edited'
     assert.equal((await buildObservedEvidence(bundle)).sessionReuse, undefined)
+    assert.equal(checked(), false, 'an edited repair prompt invalidates the claim')
     const recalled = { ...a.seats[1], id: 'supervision-return', acquiredAt: '2026-12-26T06:07:00.000Z', releasedAt: '2026-12-26T06:08:00.000Z' }
     a.seats.push(recalled)
     Object.assign(a.handoffRecall, { requestedBy: 'supervision', deliveredAt: recalled.acquiredAt, resolvedAt: recalled.releasedAt })
@@ -656,6 +683,7 @@ test('observed evidence never borrows summary claims or infers backfill without 
     for (const row of bundle.persisted.intakes.intakes) {
       if (row.repo !== 'coord') row.parentKey = bundle.mainIssue
     }
+    bundle.nativeEvents = bundle.nativeEvents.filter(e => e.sessionId !== 'exec-session-1')
     const summary = await buildObservedEvidence(bundle)
     assert.equal(summary.capacity.peakConcurrentDevSlots, 2)
     assert.equal(summary.capacity.seatEvents.some(row => row.action === 'backfill'), false)
@@ -740,16 +768,13 @@ test('only an exact delivered Hive consultation with a prior native inbox entry 
 test('dispatch and supervision require matching session, ledger sequence and native insertion', () => {
   withRealBundle(bundle => {
     const exec = bundle.persisted.executions.executions[0]
-    const delivery = { id: exec.dispatchId }
-    exec.deliveries.push(delivery)
+    const delivery = exec.deliveries.find(item => item.id === exec.dispatchId)
     const relation = Object.values(bundle.persisted.supervisionSessions.relations)[0]
     const append = (sessionId, seq, rpcId, text) => {
       const data = { id: 'native-' + rpcId, role: 'user', source: { kind: 'user', rpcId }, content: [{ type: 'text', text }] }
       bundle.nativeEvents.push({ sessionId, seq: seq - 1, type: 'agent/inbox/spliced', data: { inserted: [structuredClone(data)] } },
         { sessionId, seq, type: 'user/message', data })
     }
-    Object.assign(delivery, { sessionId: exec.sessionId, userSeq: 8, status: 'observed' })
-    append(exec.sessionId, 8, delivery.id, `[HIVE-DISPATCH issue=${exec.issueKey} dispatch=${exec.dispatchId} delivery=${delivery.id} worktree=${exec.worktreePath} branch=${exec.branch}]`)
     relation.turns = [{ requestId: 'hive:supervision:test', supervisorBaselineSeq: 5, supervisorAfterSeq: 12 }]
     append(relation.sessionId, 9, relation.turns[0].requestId, '[HIVE-SUPERVISION]\nreview')
     const check = () => verifyH217Evidence(bundle).failures.some(f => f.code === 'FORBIDDEN_INTERVENTION')
@@ -831,7 +856,9 @@ test('a resolved marker alone or an unrelated completed turn cannot prove a supe
     assert.equal(verified(), false)
     bundle.nativeEvents = events
     assert.equal(verified(), true)
-    const end = events.find(e => e.sessionId === 'exec-session-1' && e.type === 'turn/end')
+    const execution = bundle.persisted.executions.executions[0]
+    const receipt = execution.deliveries.find(item => item.id === execution.handoffRecall.deliveryId)
+    const end = events.find(e => e.sessionId === receipt.sessionId && e.seq === receipt.endSeq && e.type === 'turn/end')
     end.data.reason.kind = 'aborted'
     assert.equal(verified(), false)
     end.data.reason.kind = 'completed'
@@ -843,8 +870,9 @@ test('a resolved marker alone or an unrelated completed turn cannot prove a supe
     recall.resolvedReason = 'stopped: 人工停止'
     assert.equal(verified(), false)
     recall.resolvedReason = 'progress-resumed'
-    const message = events.find(e => e.sessionId === 'exec-session-1' && e.type === 'user/message')
-    const inbox = events.find(e => e.sessionId === 'exec-session-1' && e.type === 'agent/inbox/spliced')
+    const message = events.find(e => e.sessionId === receipt.sessionId && e.seq === receipt.userSeq && e.type === 'user/message')
+    const inbox = events.find(e => e.sessionId === receipt.sessionId && e.type === 'agent/inbox/spliced'
+      && e.data.inserted.some(item => item.id === message.data.id))
     const original = message.data.content[0].text
     message.data.content[0].text += ' edited'
     assert.equal(verified(), false)
@@ -853,7 +881,7 @@ test('a resolved marker alone or an unrelated completed turn cannot prove a supe
     message.data.content[0].text = inbox.data.inserted[0].content[0].text = original
     assert.equal(verified(), true)
     end.seq = 9
-    bundle.persisted.executions.executions[0].deliveries[0].endSeq = 9
+    receipt.endSeq = 9
     events.splice(events.indexOf(end), 0, { sessionId: end.sessionId, type: 'turn/start', seq: 8, data: { turn: 2 } })
     assert.equal(verified(), false, 'a later turn cannot complete a missing receipt')
   })

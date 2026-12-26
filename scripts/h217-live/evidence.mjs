@@ -1,7 +1,7 @@
 // Offline, read-only projection. Never promote an unobserved step to success.
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { latestExecutionReview, observedSolSession, observedHandoffRecall, nativeResults, nativeWaitCycles, inspectExecutions, loadEvidenceBundleFromDir, verifyH217Evidence, withoutExecutionDeliveries } from '../h217-verify-evidence.mjs'
+import { latestExecutionReview, observedSolSession, observedHandoffRecall, nativeResults, nativeWaitCycles, inspectExecutions, loadEvidenceBundleFromDir, verifyH217Evidence, executionDeliveryLookup, observedRepairSession } from '../h217-verify-evidence.mjs'
 import { readReviewTestRuns } from '../../plugin/dsh-ghost-hive/lib/review.js'
 import { evaluateJointCoverage } from '../../plugin/dsh-ghost-hive/lib/joint/evaluate.js'
 import { deriveActionReceipt } from '../../plugin/dsh-ghost-hive/lib/work-record/index.js'
@@ -152,13 +152,7 @@ export async function buildObservedEvidence({ persisted, nativeEvents, spaceId, 
       reviews: rounds.map(({ round, candidateCommit, executorSessionId, reviewerSessionId, reviewedAt, verdict }) =>
         ({ round, candidateCommit, executorSessionId, reviewerSessionId, reviewedAt, verdict })) })
   }
-  const other = new Set(withoutExecutionDeliveries(events, persisted, spaceId))
-  const acknowledged = events.filter(event => !other.has(event))
-  const observedDelivery = (row, id) => {
-    const delivery = row.deliveries.find(item => item.id === id)
-    if (!delivery || !acknowledged.some(event => event.sessionId === delivery.sessionId && event.seq === delivery.userSeq && event.data.source.rpcId === id)) return null
-    return delivery
-  }
+  const observedDelivery = executionDeliveryLookup(events, persisted, spaceId)
   let sessionReuse
   for (const a of executions) {
     const recall = observedHandoffRecall(events, a)
@@ -169,17 +163,13 @@ export async function buildObservedEvidence({ persisted, nativeEvents, spaceId, 
     const first = a.seats[0]
     const repair = a.seats.find(seat => seat.deliveryId === failed.autoFix.deliveryId)
     if (!repair || Date.parse(failed.reviewedAt) > Date.parse(repair.acquiredAt)) continue
-    const start = observedDelivery(a, first.deliveryId)
-    const fix = observedDelivery(a, repair.deliveryId)
-    if (!start || !fix || start.sessionId !== fix.sessionId) continue
     for (const b of executions) {
-      if (a === b || a.repoKey !== b.repoKey) continue
+      const sid = observedRepairSession(observedDelivery, a, b, repair.deliveryId)
+      if (!sid) continue
       const middle = b.seats[0]
-      const next = observedDelivery(b, middle.deliveryId)
-      if (!next || next.sessionId !== start.sessionId || !(start.userSeq < next.userSeq && next.userSeq < fix.userSeq)) continue
       if (!(Date.parse(first.releasedAt) <= Date.parse(middle.acquiredAt) && Date.parse(middle.releasedAt) <= Date.parse(repair.acquiredAt))) continue
-      sessionReuse = { taskAIssueKey: a.issueKey, taskBIssueKey: b.issueKey, taskAInitialSessionId: start.sessionId,
-        taskBSessionId: next.sessionId, taskARepairSessionId: fix.sessionId, taskAHandedOverAt: first.releasedAt,
+      sessionReuse = { taskAIssueKey: a.issueKey, taskBIssueKey: b.issueKey, taskAInitialSessionId: sid,
+        taskBSessionId: sid, taskARepairSessionId: sid, taskAHandedOverAt: first.releasedAt,
         taskBStartedAt: middle.acquiredAt, taskARepairStartedAt: repair.acquiredAt, repairDeliveryId: repair.deliveryId }
     }
   }
