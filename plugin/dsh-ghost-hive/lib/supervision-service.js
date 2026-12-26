@@ -10,6 +10,7 @@ import path from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { openSupervisorStore, superviseNativeIssue, fallbackTargets, supervisionTargetState, initialStaggerDue, nextStaggerDue, stopAutomaticAdvance, reviewIsActive, analyzeStallConfirmation, noGainRepeats, summarizeSupervisionStatus, explicitSupervisionAnomalies, FALLBACK_INTERVAL_MS } from './supervisor.js'
 import { buildManagedSupervisionTarget } from './supervision-session.js'
+import { openInspectionHistoryStore } from './inspection-history.js'
 import { selectFormalRoleTargets } from './supervision-targets.js'
 import { noticeMessage } from './reminders.js'
 import { readCurrentTurnUserText } from './github-issue.js'
@@ -74,6 +75,9 @@ export function createSupervisionService({
 } = {}) {
   if (typeof stateDir !== 'string' || stateDir === '') throw new Error('dsh-ghost-hive: supervision needs a state directory')
   const store = openSupervisorStore(path.join(stateDir, 'supervision.json'))
+  // #120: bounded per-space inspection history. The native session itself is
+  // owned by the Host and is never shortened or deleted by this ledger.
+  const inspectionHistory = openInspectionHistoryStore(path.join(stateDir, 'inspection-history.json'))
   const settings = {
     enabled: config.enabled !== false,
     provider: typeof config.provider === 'string' ? config.provider : '',
@@ -570,17 +574,23 @@ export function createSupervisionService({
       const nextDueAt = nextStaggerDue({ dueAt: previousSlot, now: nowMs, intervalMs: settings.fallbackIntervalMs })
       const result = await superviseNativeIssue({
         record: task.record, intake: task.intake, config: settings, store,
-        observer, targetInput, supervisionSelection: selection(), events: task.events, tests, managedIssueKeys,
+        observer, targetInput: targetInput?.target ? { ...targetInput, target: { ...targetInput.target, spaceId } } : targetInput, supervisionSelection: selection(), events: task.events, tests, managedIssueKeys,
         review: task.role === 'executor' ? task.review : null,
         nextDueAt, scanReasons: target.reasons, now: () => new Date(nowMs).toISOString(),
       })
       const item = {
         issueKey: task.record.issueKey,
+        spaceId: task.intake?.spaceId ?? task.record.spaceId ?? null,
         role: task.role ?? 'executor',
         status: result.status,
+        at: result.checkedAt ?? new Date(nowMs).toISOString(),
         reason: result.error?.reason ?? result.error?.code ?? result.reason ?? null,
         native: result.native ?? null,
         advice: typeof result.advice === 'string' ? result.advice.slice(0, 2000) : null,
+        adviceFull: typeof result.advice === 'string' ? result.advice.slice(0, 4000) : null,
+        error: result.error ? { code: result.error.code ?? null, message: String(result.error.message ?? '').slice(0, 500) } : null,
+        changes: Array.isArray(result.changes) ? result.changes.slice(0, 24) : [],
+        selection: result.service ?? null,
         triggers: result.triggers ?? [],
         findings: (result.findings ?? []).map(finding => finding.kind),
         suggestions: (result.suggestions ?? []).map(suggestion => suggestion.kind + ':' + suggestion.status),
@@ -654,6 +664,11 @@ export function createSupervisionService({
     const workers = Math.min(Math.max(1, settings.concurrency), selected.targets.length)
     await Promise.all(Array.from({ length: workers }, () => worker()))
     checked.sort((left, right) => selected.targets.findIndex(target => target.issueKey === left.issueKey) - selected.targets.findIndex(target => target.issueKey === right.issueKey))
+    // Persist every completed patrol outcome in the bounded cross-space ledger.
+    // A ledger write failure must never turn a completed patrol into a failure.
+    if (checked.length > 0) {
+      try { inspectionHistory.appendMany(checked) } catch (error) { logger?.warn?.('dsh-ghost-hive inspection history: ' + (error?.stack ?? error)) }
+    }
     lastSummary = { origin, at: new Date(nowMs).toISOString(), managed: managed.length, due: selected.due, checked, skipped: selected.skipped, recalls }
     if (checked.length > 0 && reminders !== null && typeof reminders.scan === 'function') {
       try { await reminders.scan() } catch (error) { logger?.warn?.('dsh-ghost-hive supervision reminder: ' + (error?.stack ?? error)) }
@@ -688,6 +703,7 @@ export function createSupervisionService({
 
   return {
     store,
+    inspectionHistory,
     settings,
     selection,
     scan: (origin, options) => runScan(origin ?? 'manual', options),
@@ -716,6 +732,16 @@ export function createSupervisionService({
     dispose,
     summary: () => lastSummary,
     entries: () => store.list(),
+    inspectionSessionIds: (spaceIds = null) => {
+      const observer = typeof supervisionSessions === 'function' ? supervisionSessions() : supervisionSessions
+      try {
+        const loaded = observer?.store?.load?.() ?? null
+        if (!loaded || typeof loaded !== 'object') return []
+        return [...Object.values(loaded.relations ?? {}), ...(Array.isArray(loaded.retired) ? loaded.retired : [])]
+          .filter(item => !spaceIds || spaceIds.includes(item.spaceId))
+          .map(item => item?.sessionId ?? item?.supervisorSessionId ?? null).filter(id => typeof id === 'string' && id !== '')
+      } catch { return [] }
+    },
     // Read-only current status for board, global entry, inbox and onboarding: never polls a model or creates reminders.
     status: () => {
       const managedKeys = listExecutorTasks().map(task => task.record.issueKey)

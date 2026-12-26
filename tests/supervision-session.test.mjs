@@ -130,6 +130,19 @@ test('creates one read-only supervisor in the target workspace and reports a gro
   assert.equal(f.store.load().relations['executor:executor-1@' + fs.realpathSync(f.targetPath)].turns.length, 1)
 })
 
+test('the same target in a different space starts a separate supervisor and retains original ownership', async t => {
+  const f = makeFixture()
+  t.after(() => fs.rmSync(f.root, { recursive: true, force: true }))
+  const first = await f.service.observe({ ...f.target, spaceId: 'space-a' })
+  const second = await f.service.observe({ ...f.target, spaceId: 'space-b' })
+  assert.equal(second.status, 'deviation')
+  assert.notEqual(first.sessionId, second.sessionId)
+  const state = f.store.load()
+  assert.equal(state.retired[0].spaceId, 'space-a')
+  assert.equal(state.retired[0].supervisorSessionId, first.sessionId)
+  assert.equal(Object.values(state.relations)[0].spaceId, 'space-b')
+})
+
 test('reuses the same supervisor across two rounds and compresses only that supervisor after each turn', async t => {
   const f = makeFixture()
   t.after(() => fs.rmSync(f.root, { recursive: true, force: true }))

@@ -179,6 +179,31 @@ export async function apply(ctx, config = {}) {
         send(res, 200, { ...scan, relation })
         return
       }
+      if (req.method === 'POST' && url.pathname === '/inspection-history') {
+        const hive = getHostEntry('dsh-ghost-hive')
+        if (!hive?.hiveRemote) { send(res, 503, { error: 'hive remote unavailable' }); return }
+        send(res, 200, hive.hiveRemote.inspectionHistory(await bodyOf(req)))
+        return
+      }
+      if (req.method === 'POST' && url.pathname === '/inspection-session') {
+        const hive = getHostEntry('dsh-ghost-hive')
+        if (!hive?.hiveRemote) { send(res, 503, { error: 'hive remote unavailable' }); return }
+        send(res, 200, await hive.hiveRemote.inspectionSession(await bodyOf(req)))
+        return
+      }
+      if (req.method === 'POST' && url.pathname === '/append-inspection-history') {
+        const hive = getHostEntry('dsh-ghost-hive')
+        if (!hive?.supervision?.inspectionHistory) { send(res, 503, { error: 'inspection history unavailable' }); return }
+        const input = await bodyOf(req)
+        send(res, 200, { results: hive.supervision.inspectionHistory.appendMany(input.items ?? []) })
+        return
+      }
+      if (req.method === 'GET' && url.pathname === '/inspection-file') {
+        const hive = getHostEntry('dsh-ghost-hive')
+        const file = hive?.supervision?.inspectionHistory?.filePath ?? null
+        send(res, 200, { file, exists: Boolean(file && fs.existsSync(file)) })
+        return
+      }
       send(res, 404, { error: 'not-found' })
     } catch (error) { send(res, 500, { error: String(error?.message ?? error) }) }
   })

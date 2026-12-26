@@ -592,6 +592,91 @@ window.__ModuleLoader__.load({
         navInbox: '收件箱',
         navSpaces: '项目空间',
         navSettings: '设置',
+        navInspections: '巡检结果',
+        inspTitle: '巡检结果',
+        inspSubtitle: '跨空间核实监督巡检：每个空间独立保留最近 1000 条结果，第 1001 条只淘汰本空间最早记录；摘要淘汰不会删除或改写原生监督会话，原始历史仍从宿主原生会话按需读取。',
+        inspUnavailable: '生产监督服务未接入，当前没有可读取的巡检历史。',
+        inspError: '加载巡检结果失败',
+        inspRetry: '重试',
+        inspSummaryTitle: '各空间保留情况',
+        inspSpaceAll: '全部可见空间',
+        inspSpaceLabel: '空间',
+        inspStatusLabel: '巡检状态',
+        inspStatusAll: '全部状态',
+        inspStatusOnline: '已完成',
+        inspStatusUnavailable: '不可用',
+        inspRoleLabel: '巡检角色',
+        inspRoleAll: '全部角色',
+        inspRoleExecutor: '执行者',
+        inspRoleReview: '审查',
+        inspRoleManager: '空间总管',
+        inspRoleOwner: '仓库负责人',
+        inspRoleArbitration: '仲裁',
+        inspKeywordLabel: '筛选巡检内容',
+        inspKeywordPlaceholder: '工单、会话、结论、发现或建议',
+        inspApply: '筛选',
+        inspReset: '重置筛选',
+        inspLoading: '读取巡检结果…',
+        inspEmpty: '暂无巡检结果',
+        inspEmptyHint: '生产监督完成一次真实检查后，结果会按空间保留并出现在这里。',
+        inspNoMatch: '没有符合筛选条件的巡检结果',
+        inspNoMatchHint: '可清空关键词或切换空间、状态与角色；切换筛选不会修改或删除记录。',
+        inspColTime: '时间',
+        inspColSpace: '空间',
+        inspColIssue: '工单 / 角色',
+        inspColResult: '结论 / 状态',
+        inspColSummary: '发现与建议摘要',
+        inspColActions: '操作',
+        inspOpenRaw: '原始历史',
+        inspRetained: '已保留',
+        inspEvicted: '已淘汰最早',
+        inspCapacity: '容量',
+        inspUnit: '条',
+        inspPrev: '上一页',
+        inspNext: '下一页',
+        inspPage: '第 {page} / {pages} 页 · 共 {total} 条',
+        inspDetailTitle: '巡检详情与原始历史',
+        inspDetailHint: '摘要来自本地巡检台账；“定位监督会话”和“继续追问”只作用于该结果记录的真实原生监督会话。',
+        inspCloseDetail: '收起详情',
+        inspFieldStatus: '巡检状态',
+        inspFieldVerdict: '监督结论',
+        inspFieldReason: '原因',
+        inspFieldRole: '巡检角色',
+        inspFieldSession: '原生监督会话',
+        inspFieldSelection: '监督模型',
+        inspFieldAdvice: '监督建议原文',
+        inspFieldFindings: '有依据的发现',
+        inspFieldEvidence: '读取证据摘要',
+        inspFieldError: '失败信息',
+        inspFieldChanges: '检查到的变化',
+        inspNone: '未记录',
+        inspNoAdvice: '本次没有可读监督建议。',
+        inspNoEvidence: '未记录读取证据。',
+        inspLocate: '定位监督会话',
+        inspLocateHint: '打开该结果关联的原生监督会话，不发送消息、不接管任务。',
+        inspLocateRequested: '已定位到原生监督会话（仅跳转，不发送消息）。',
+        inspLocateUnavailable: '原始历史尚未成功读取，暂不能定位。',
+        inspFollowUp: '在监督会话继续追问',
+        inspFollowUpBusy: '正在追加草稿…',
+        inspFollowUpHint: '把带工单与巡检结论引用的追问模板追加到该原生监督会话的未发送草稿（保留已有文字与附件），再定位到会话；不会自动发送或执行修复。',
+        inspFollowupLead: '请在同一次巡检的原生监督会话里继续只读核验，并先接续你上一轮的结论与依据。',
+        inspFollowupIssue: '巡检目标',
+        inspFollowupResult: '上一轮结果',
+        inspFollowupQuestion: '本轮追问',
+        inspFollowupQuestionPlaceholder: '<在此填写要追问的问题>',
+        inspFollowupRule: '约束：仍只读报告，不修改文件、不执行修复，也不改变审批、授权或交付。',
+        inspFollowupApplied: '追问模板已追加到原生监督会话的未发送草稿并定位；请检查后由你手动发送。',
+        inspFollowupPending: '定位监督会话超时，草稿可能已追加；请打开该监督会话核对后再决定是否重试。',
+        inspFollowupFailed: '追问草稿未追加',
+        inspFollowupUnavailable: '原生草稿能力不可用，请先打开监督会话并手动输入追问。',
+        inspRawTitle: '原生原始历史（只读）',
+        inspRawLoading: '读取原生原始历史…',
+        inspRawError: '无法读取原生原始历史',
+        inspRawEmpty: '原生会话中没有可读的用户或监督回复消息。',
+        inspRawUser: '用户',
+        inspRawAssistant: '监督会话',
+        inspRawTools: '本轮只读工具调用',
+        inspRawMeta: '原生事件 {events} 条 · 消息 {messages} 条',
         boardSubtitle: '默认展示全部空间的受管工单，按空间、迭代、仓库、工单展开；普通 DSH 会话不计入。所有数字均来自已接入证据，无证据时如实显示未知，不推算百分比。',
         refresh: '刷新',
         loadingBoard: '读取任务看板…',
@@ -1064,6 +1149,91 @@ window.__ModuleLoader__.load({
         navInbox: 'Inbox',
         navSpaces: 'Spaces',
         navSettings: 'Settings',
+        navInspections: 'Inspections',
+        inspTitle: 'Inspection results',
+        inspSubtitle: 'Verified supervision patrols across spaces. Each space independently keeps its latest 1000 results; the 1001st evicts only its own earliest record. Evicting a summary never deletes or rewrites a native supervision session, and original history is read on demand from the Host.',
+        inspUnavailable: 'Production supervision is not connected, so no inspection history is available.',
+        inspError: 'Failed to load inspection results',
+        inspRetry: 'Retry',
+        inspSummaryTitle: 'Retention by space',
+        inspSpaceAll: 'All visible spaces',
+        inspSpaceLabel: 'Space',
+        inspStatusLabel: 'Patrol status',
+        inspStatusAll: 'All statuses',
+        inspStatusOnline: 'Completed',
+        inspStatusUnavailable: 'Unavailable',
+        inspRoleLabel: 'Patrol role',
+        inspRoleAll: 'All roles',
+        inspRoleExecutor: 'Executor',
+        inspRoleReview: 'Review',
+        inspRoleManager: 'Space manager',
+        inspRoleOwner: 'Repository owner',
+        inspRoleArbitration: 'Arbitration',
+        inspKeywordLabel: 'Filter inspection content',
+        inspKeywordPlaceholder: 'Issue, session, verdict, finding or advice',
+        inspApply: 'Filter',
+        inspReset: 'Reset filters',
+        inspLoading: 'Loading inspection results…',
+        inspEmpty: 'No inspection results yet',
+        inspEmptyHint: 'Once production supervision completes a real check, its result is retained by space and appears here.',
+        inspNoMatch: 'No inspection results match the filters',
+        inspNoMatchHint: 'Clear the keyword or switch space, status and role; filtering never modifies or deletes records.',
+        inspColTime: 'Time',
+        inspColSpace: 'Space',
+        inspColIssue: 'Issue / role',
+        inspColResult: 'Verdict / status',
+        inspColSummary: 'Findings and advice summary',
+        inspColActions: 'Actions',
+        inspOpenRaw: 'Raw history',
+        inspRetained: 'Retained',
+        inspEvicted: 'Earliest evicted',
+        inspCapacity: 'Capacity',
+        inspUnit: 'records',
+        inspPrev: 'Previous',
+        inspNext: 'Next',
+        inspPage: 'Page {page} / {pages} · {total} total',
+        inspDetailTitle: 'Inspection detail and raw history',
+        inspDetailHint: 'The summary comes from the local patrol ledger. Locate and follow-up act only on the real native supervision session recorded by this result.',
+        inspCloseDetail: 'Close detail',
+        inspFieldStatus: 'Patrol status',
+        inspFieldVerdict: 'Supervision verdict',
+        inspFieldReason: 'Reason',
+        inspFieldRole: 'Patrol role',
+        inspFieldSession: 'Native supervision session',
+        inspFieldSelection: 'Supervision model',
+        inspFieldAdvice: 'Original supervision advice',
+        inspFieldFindings: 'Grounded findings',
+        inspFieldEvidence: 'Read evidence summary',
+        inspFieldError: 'Failure detail',
+        inspFieldChanges: 'Observed changes',
+        inspNone: 'Not recorded',
+        inspNoAdvice: 'No readable supervision advice for this check.',
+        inspNoEvidence: 'No read evidence recorded.',
+        inspLocate: 'Locate supervision session',
+        inspLocateHint: 'Open this result’s native supervision session without sending a message or taking over work.',
+        inspLocateRequested: 'Located the native supervision session (navigation only, nothing sent).',
+        inspLocateUnavailable: 'Raw history has not loaded successfully, so locating is unavailable.',
+        inspFollowUp: 'Continue asking in supervision session',
+        inspFollowUpBusy: 'Appending draft…',
+        inspFollowUpHint: 'Appends a follow-up template with the issue and patrol verdict to that native supervision session’s UNSENT draft (keeping existing text and attachments), then locates the session. It never auto-sends or executes a fix.',
+        inspFollowupLead: 'Continue read-only verification in the same native supervision session and first restate your previous verdict and its basis.',
+        inspFollowupIssue: 'Patrol target',
+        inspFollowupResult: 'Previous result',
+        inspFollowupQuestion: 'Follow-up question',
+        inspFollowupQuestionPlaceholder: '<type your follow-up question here>',
+        inspFollowupRule: 'Constraint: still report read-only; do not edit files, execute fixes or change approval, authorization or delivery.',
+        inspFollowupApplied: 'Follow-up template appended to the native supervision session’s unsent draft and located; review and send it yourself.',
+        inspFollowupPending: 'Locating the supervision session timed out; the draft may have landed. Open that session to verify before retrying.',
+        inspFollowupFailed: 'Follow-up draft was not appended',
+        inspFollowupUnavailable: 'Native draft append is unavailable; open the supervision session and type your follow-up manually.',
+        inspRawTitle: 'Raw native history (read-only)',
+        inspRawLoading: 'Loading raw native history…',
+        inspRawError: 'Unable to read raw native history',
+        inspRawEmpty: 'The native session has no readable user or supervision reply messages.',
+        inspRawUser: 'User',
+        inspRawAssistant: 'Supervision session',
+        inspRawTools: 'Read-only tool calls in this transcript',
+        inspRawMeta: '{events} native events · {messages} messages',
         boardSubtitle: 'Shows managed issues from all spaces by space, iteration, repository and issue. Ordinary DSH sessions never appear. Every number comes from connected evidence; when there is no evidence the board says unknown instead of inventing a percentage.',
         refresh: 'Refresh',
         loadingBoard: 'Loading the task board…',
@@ -3442,9 +3612,241 @@ window.__ModuleLoader__.load({
                 : h('span', { className: 'hive-mono' }, item.issueKey))))) : null)
     }
 
-    const HIVE_TABS = [['board', 'navBoard'], ['inbox', 'navInbox'], ['spaces', 'navSpaces'], ['settings', 'navSettings']]
+    const INSPECTION_CSS = [
+      '.hive-insp-section-title { margin: 0 0 8px; font-size: 13px; font-weight: 700; }',
+      '.hive-insp-summary { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 10px; }',
+      '.hive-insp-space { border: 1px solid var(--dsw-alias-border-l2); border-radius: 10px; background: var(--dsw-alias-bg-layer-1); padding: 12px 14px; display: flex; flex-direction: column; gap: 4px; }',
+      '.hive-insp-space-name { font-size: 13px; font-weight: 700; overflow-wrap: anywhere; }',
+      '.hive-insp-space-stats { display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 12px; color: var(--dsw-alias-label-secondary); }',
+      '.hive-insp-space-stats strong { color: var(--dsw-alias-label-primary); }',
+      '.hive-insp-card { background: var(--dsw-alias-bg-layer-1); border: 1px solid var(--dsw-alias-border-l2); border-radius: 12px; padding: 14px; display: flex; flex-direction: column; gap: 12px; }',
+      '.hive-insp-filters { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 10px; }',
+      '.hive-insp-filters .hive-filter { display: flex; flex-direction: column; gap: 4px; min-width: 140px; }',
+      '.hive-insp-filters .hive-filter-keyword { flex: 1 1 220px; min-width: 200px; }',
+      '.hive-insp-filter-actions { display: flex; gap: 8px; flex-wrap: wrap; }',
+      '.hive-insp-table-wrap { overflow: auto; max-height: min(520px, 65vh); border: 1px solid var(--dsw-alias-border-l2); border-radius: 10px; container-type: inline-size; }',
+      '.hive-insp-table { width: 100%; border-collapse: separate; border-spacing: 0; font-size: 12.5px; }',
+      '.hive-insp-table th, .hive-insp-table td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--dsw-alias-border-l1); vertical-align: top; overflow-wrap: anywhere; }',
+      '.hive-insp-table thead th { position: sticky; top: 0; z-index: 1; background: var(--dsw-alias-bg-layer-2, var(--dsw-alias-bg-layer-1)); font-size: 12px; color: var(--dsw-alias-label-secondary); white-space: nowrap; }',
+      '.hive-insp-table tbody tr:last-child td { border-bottom: 0; }',
+      '.hive-insp-table tbody tr[data-selected="true"] { background: var(--dsw-alias-interactive-bg-hover); }',
+      '.hive-insp-mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; }',
+      '.hive-insp-muted { color: var(--dsw-alias-label-secondary); }',
+      '.hive-insp-status { display: inline-flex; align-items: center; gap: 4px; font-weight: 600; }',
+      '.hive-insp-status::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--dsw-alias-state-success-primary, #2e7d32); }',
+      '.hive-insp-status[data-status="unavailable"]::before { background: var(--dsw-alias-state-error-primary, #c62828); }',
+      '.hive-insp-summary-text { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; line-height: 1.45; }',
+      '.hive-insp-pager { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; font-size: 12px; color: var(--dsw-alias-label-secondary); }',
+      '.hive-insp-detail { border: 1px solid var(--dsw-alias-border-l2); border-radius: 12px; background: var(--dsw-alias-bg-layer-1); padding: 16px; display: flex; flex-direction: column; gap: 12px; }',
+      '.hive-insp-detail-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; flex-wrap: wrap; }',
+      '.hive-insp-detail-title { margin: 0; font-size: 15px; font-weight: 700; overflow-wrap: anywhere; }',
+      '.hive-insp-facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 8px 16px; margin: 0; }',
+      '.hive-insp-fact { display: flex; flex-direction: column; gap: 2px; min-width: 0; }',
+      '.hive-insp-fact dt { font-size: 11.5px; color: var(--dsw-alias-label-secondary); }',
+      '.hive-insp-fact dd { margin: 0; font-size: 12.5px; overflow-wrap: anywhere; }',
+      '.hive-insp-block { border-top: 1px solid var(--dsw-alias-border-l1); padding-top: 10px; display: flex; flex-direction: column; gap: 5px; }',
+      '.hive-insp-block h4 { margin: 0; font-size: 12.5px; font-weight: 700; }',
+      '.hive-insp-pre { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font-family: inherit; font-size: 12.5px; line-height: 1.55; }',
+      '.hive-insp-json { margin: 0; max-height: 220px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; background: var(--dsw-alias-bg-l2, var(--dsw-alias-bg-layer-2)); padding: 8px 10px; border-radius: 8px; }',
+      '.hive-insp-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }',
+      '.hive-insp-raw { display: flex; flex-direction: column; gap: 8px; }',
+      '.hive-insp-raw-meta { font-size: 12px; color: var(--dsw-alias-label-secondary); }',
+      '.hive-insp-messages { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; max-height: 360px; overflow: auto; }',
+      '.hive-insp-message { border: 1px solid var(--dsw-alias-border-l1); border-radius: 9px; padding: 9px 11px; background: var(--dsw-alias-bg-l2, transparent); }',
+      '.hive-insp-message-role { font-size: 11.5px; font-weight: 700; color: var(--dsw-alias-label-secondary); margin-bottom: 4px; }',
+      '.hive-insp-message-text { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12.5px; line-height: 1.55; }',
+      '.hive-insp-note { margin: 0; font-size: 12px; color: var(--dsw-alias-label-secondary); line-height: 1.5; }',
+      '@container (width < 720px) { .hive-insp-table thead { display: none; } .hive-insp-table, .hive-insp-table tbody, .hive-insp-table tr, .hive-insp-table td { display: block; } .hive-insp-table tr { border-bottom: 1px solid var(--dsw-alias-border-l2); padding: 6px 0; } .hive-insp-table td { border: 0; padding: 4px 10px; } .hive-insp-table td::before { content: attr(data-label) "："; font-weight: 700; color: var(--dsw-alias-label-secondary); } }',
+    ].join('\n')
 
-    function HivePanel({ t, callRemote, openSession, startConsult, discuss, statusStore, handoffUnclaimed, prepareDraft, entryClicks }) {
+    function InspectionHistoryPage({ t, callRemote, openSession, continueInspection }) {
+      const PAGE_LIMIT = 20
+      const [snapshot, setSnapshot] = useState(null)
+      const [loading, setLoading] = useState(true)
+      const [error, setError] = useState(null)
+      const [spaceId, setSpaceId] = useState('')
+      const [status, setStatus] = useState('')
+      const [role, setRole] = useState('')
+      const [keyword, setKeyword] = useState('')
+      const [appliedKeyword, setAppliedKeyword] = useState('')
+      const [offset, setOffset] = useState(0)
+      const [refreshKey, setRefreshKey] = useState(0)
+      const [selected, setSelected] = useState(null)
+      const [raw, setRaw] = useState(null)
+      const [rawState, setRawState] = useState('idle')
+      const [rawError, setRawError] = useState(null)
+      const [busy, setBusy] = useState(null)
+      const [receipt, setReceipt] = useState(null)
+      const rawToken = useRef(0)
+      useEffect(() => {
+        let cancelled = false
+        setLoading(true)
+        setError(null)
+        callRemote('inspectionHistory', { input: { spaceId, status, role, query: appliedKeyword, limit: PAGE_LIMIT, offset } }).then(value => {
+          if (cancelled) return
+          setSnapshot(value && typeof value === 'object' ? value : { available: false, spaces: [], records: [], total: 0, totalRetained: 0, capacity: 0, pageLimit: PAGE_LIMIT, offset: 0 })
+          setLoading(false)
+        }, failure => {
+          if (cancelled) return
+          setError(failure?.message ?? String(failure))
+          setLoading(false)
+        })
+        return () => { cancelled = true }
+      }, [callRemote, spaceId, status, role, appliedKeyword, offset, refreshKey])
+      const applyKeyword = event => {
+        if (event?.preventDefault) event.preventDefault()
+        setAppliedKeyword(keyword.trim())
+        setOffset(0)
+        setRefreshKey(value => value + 1)
+      }
+      const resetFilters = () => { setSpaceId(''); setStatus(''); setRole(''); setKeyword(''); setAppliedKeyword(''); setOffset(0); setRefreshKey(value => value + 1) }
+      const selectRecord = record => {
+        const token = rawToken.current + 1
+        rawToken.current = token
+        setSelected(record)
+        setRaw(null)
+        setRawError(null)
+        setReceipt(null)
+        if (!record?.sessionId) { setRawState('idle'); return }
+        setRawState('loading')
+        callRemote('inspectionSession', { input: { id: record.id } }).then(value => {
+          if (rawToken.current !== token) return
+          setRaw(value)
+          setRawState('ok')
+        }, failure => {
+          if (rawToken.current !== token) return
+          setRawError(failure?.message ?? String(failure))
+          setRawState('error')
+        })
+      }
+      const closeDetail = () => { rawToken.current += 1; setSelected(null); setRaw(null); setRawState('idle'); setRawError(null); setReceipt(null) }
+      const roleLabel = value => ({ executor: t('inspRoleExecutor'), review: t('inspRoleReview'), 'space-manager': t('inspRoleManager'), 'repo-owner': t('inspRoleOwner'), arbitration: t('inspRoleArbitration') }[value] ?? value ?? t('inspNone'))
+      const statusLabel = value => value === 'online' ? t('inspStatusOnline') : value === 'unavailable' ? t('inspStatusUnavailable') : t('inspNone')
+      const resultText = record => {
+        const verdict = record.verdict ? record.verdict : t('inspNone')
+        return record.status === 'online' ? verdict : `${verdict}${record.reason ? ' · ' + record.reason : ''}`
+      }
+      const summaryOf = record => Array.isArray(record.findings) && record.findings.length > 0 ? record.findings.join(' · ') : (record.error?.message ?? record.reason ?? record.advice ?? t('inspNone'))
+      const locate = async () => {
+        if (rawState !== 'ok' || !raw?.sessionId || typeof openSession !== 'function') { setReceipt({ tone: 'error', text: t('inspLocateUnavailable') }); return }
+        try { await openSession(raw.sessionId); setReceipt({ tone: 'ok', text: t('inspLocateRequested') }) } catch (failure) { setReceipt({ tone: 'error', text: String(failure?.message ?? failure) }) }
+      }
+      const followUp = async () => {
+        if (!selected || rawState !== 'ok' || typeof continueInspection !== 'function') return
+        setBusy('followup')
+        setReceipt(null)
+        try {
+          const result = await continueInspection(selected)
+          if (result?.ok) setReceipt({ tone: 'ok', text: t('inspFollowupApplied') })
+          else if (result?.pending) setReceipt({ tone: 'warn', text: t('inspFollowupPending') })
+          else setReceipt({ tone: 'error', text: result?.message ?? t('inspFollowupFailed') })
+        } catch (failure) { setReceipt({ tone: 'error', text: `${t('inspFollowupFailed')}：${String(failure?.message ?? failure)}` }) }
+        setBusy(null)
+      }
+      const spaces = Array.isArray(snapshot?.spaces) ? snapshot.spaces : []
+      const records = Array.isArray(snapshot?.records) ? snapshot.records : []
+      const total = Number.isFinite(snapshot?.total) ? snapshot.total : 0
+      const pages = Math.max(1, Math.ceil(total / PAGE_LIMIT))
+      const page = Math.min(pages, Math.floor(offset / PAGE_LIMIT) + 1)
+      const detail = selected
+      const rawMessages = Array.isArray(raw?.raw?.messages) ? raw.raw.messages : []
+      return h('div', { className: 'hive-insp-page', 'data-inspection-page': 'true' },
+        h('style', null, INSPECTION_CSS),
+        h('div', { className: 'hive-header' },
+          h('div', null, h('h1', { className: 'hive-title' }, t('inspTitle')), h('p', { className: 'hive-subtitle' }, t('inspSubtitle')))),
+        snapshot?.available === false
+          ? h('div', { className: 'hive-card' }, h('p', { className: 'hive-hint', style: { margin: 0 }, role: 'status' }, t('inspUnavailable')))
+          : null,
+        error
+          ? h('div', { className: 'hive-card' }, h('p', { className: 'hive-error', role: 'alert' }, `${t('inspError')}：${error}`), h('button', { type: 'button', className: 'hive-btn', onClick: () => setRefreshKey(value => value + 1) }, t('inspRetry')))
+          : null,
+        spaces.length > 0
+          ? h('div', { className: 'hive-insp-summary-wrap' }, h('h2', { className: 'hive-insp-section-title' }, t('inspSummaryTitle')), h('section', { className: 'hive-insp-summary', 'aria-label': t('inspSummaryTitle') }, spaces.map(space => h('div', { key: space.id, className: 'hive-insp-space', 'data-space-id': space.id },
+              h('div', { className: 'hive-insp-space-name' }, space.name),
+              h('div', { className: 'hive-insp-space-stats' },
+                h('span', null, `${t('inspRetained')} `, h('strong', null, `${space.retained} / ${space.capacity}`), ` ${t('inspUnit')}`),
+                h('span', null, `${t('inspEvicted')} `, h('strong', null, String(space.evicted ?? 0)), ` ${t('inspUnit')}`))))))
+          : null,
+        h('div', { className: 'hive-insp-card' },
+          h('form', { className: 'hive-insp-filters', onSubmit: applyKeyword, role: 'search', 'aria-label': t('inspKeywordLabel') },
+            h('div', { className: 'hive-filter' }, h('label', { className: 'hive-label', htmlFor: 'hive-insp-space' }, t('inspSpaceLabel')),
+              h('select', { id: 'hive-insp-space', className: 'hive-select', value: spaceId, onChange: event => { setSpaceId(event.target.value); setOffset(0) } },
+                h('option', { value: '' }, t('inspSpaceAll')), spaces.map(space => h('option', { key: space.id, value: space.id }, space.name)))),
+            h('div', { className: 'hive-filter' }, h('label', { className: 'hive-label', htmlFor: 'hive-insp-status' }, t('inspStatusLabel')),
+              h('select', { id: 'hive-insp-status', className: 'hive-select', value: status, onChange: event => { setStatus(event.target.value); setOffset(0) } },
+                h('option', { value: '' }, t('inspStatusAll')), h('option', { value: 'online' }, t('inspStatusOnline')), h('option', { value: 'unavailable' }, t('inspStatusUnavailable')))),
+            h('div', { className: 'hive-filter' }, h('label', { className: 'hive-label', htmlFor: 'hive-insp-role' }, t('inspRoleLabel')),
+              h('select', { id: 'hive-insp-role', className: 'hive-select', value: role, onChange: event => { setRole(event.target.value); setOffset(0) } },
+                h('option', { value: '' }, t('inspRoleAll')), ['executor', 'review', 'space-manager', 'repo-owner', 'arbitration'].map(value => h('option', { key: value, value }, roleLabel(value))))),
+            h('div', { className: 'hive-filter hive-filter-keyword' }, h('label', { className: 'hive-label', htmlFor: 'hive-insp-keyword' }, t('inspKeywordLabel')),
+              h('input', { id: 'hive-insp-keyword', className: 'hive-input', type: 'search', value: keyword, placeholder: t('inspKeywordPlaceholder'), onChange: event => setKeyword(event.target.value) })),
+            h('div', { className: 'hive-insp-filter-actions' },
+              h('button', { type: 'submit', className: 'hive-btn hive-btn-primary' }, t('inspApply')),
+              h('button', { type: 'button', className: 'hive-btn', onClick: resetFilters }, t('inspReset')))),
+          loading ? h('p', { className: 'hive-hint', role: 'status', 'aria-live': 'polite', style: { margin: 0 } }, t('inspLoading')) : null,
+          !loading && !error && snapshot && snapshot.available !== false && records.length === 0
+            ? h('div', { className: 'hive-empty', role: 'status' }, h('div', { style: { fontWeight: 700, marginBottom: 4 } }, total === 0 && !spaceId && !status && !role && !appliedKeyword ? t('inspEmpty') : t('inspNoMatch')), h('p', { className: 'hive-hint', style: { margin: 0 } }, total === 0 && !spaceId && !status && !role && !appliedKeyword ? t('inspEmptyHint') : t('inspNoMatchHint')))
+            : null,
+          records.length > 0
+            ? h('div', { className: 'hive-insp-table-wrap', role: 'region', 'aria-label': t('inspTitle'), tabIndex: 0 },
+                h('table', { className: 'hive-insp-table' },
+                  h('caption', { style: { position: 'absolute', width: 1, height: 1, overflow: 'hidden', clip: 'rect(0 0 0 0)' } }, `${t('inspTitle')} · ${t('inspPage').replace('{page}', String(page)).replace('{pages}', String(pages)).replace('{total}', String(total))}`),
+                  h('thead', null, h('tr', null, ['inspColTime', 'inspColSpace', 'inspColIssue', 'inspColResult', 'inspColSummary', 'inspColActions'].map(key => h('th', { key, scope: 'col' }, t(key))))),
+                  h('tbody', null, records.map(record => h('tr', { key: record.id, 'data-inspection-id': record.id, 'data-selected': detail?.id === record.id ? 'true' : 'false' },
+                    h('td', { 'data-label': t('inspColTime') }, h('span', { className: 'hive-insp-mono' }, String(record.at ?? '').replace('T', ' ').slice(0, 19))),
+                    h('td', { 'data-label': t('inspColSpace') }, record.spaceName ?? record.spaceId),
+                    h('td', { 'data-label': t('inspColIssue') }, h('div', { className: 'hive-insp-mono' }, record.issueKey), h('div', { className: 'hive-insp-muted' }, roleLabel(record.role))),
+                    h('td', { 'data-label': t('inspColResult') }, h('span', { className: 'hive-insp-status', 'data-status': record.status }, statusLabel(record.status)), h('div', { className: 'hive-insp-muted' }, resultText(record))),
+                    h('td', { 'data-label': t('inspColSummary') }, h('div', { className: 'hive-insp-summary-text' }, summaryOf(record))),
+                    h('td', { 'data-label': t('inspColActions') }, h('button', { type: 'button', className: 'hive-btn', 'aria-pressed': detail?.id === record.id, onClick: () => selectRecord(record) }, t('inspOpenRaw'))))))))
+            : null,
+          records.length > 0 || (total > 0 && !loading && !error)
+            ? h('div', { className: 'hive-insp-pager' },
+                h('span', null, t('inspPage').replace('{page}', String(page)).replace('{pages}', String(pages)).replace('{total}', String(total))),
+                h('div', { className: 'hive-insp-filter-actions' },
+                  h('button', { type: 'button', className: 'hive-btn', disabled: offset <= 0 || loading, onClick: () => setOffset(Math.max(0, offset - PAGE_LIMIT)) }, t('inspPrev')),
+                  h('button', { type: 'button', className: 'hive-btn', disabled: offset + PAGE_LIMIT >= total || loading, onClick: () => setOffset(offset + PAGE_LIMIT) }, t('inspNext'))))
+            : null),
+        detail
+          ? h('section', { className: 'hive-insp-detail', 'aria-label': t('inspDetailTitle'), 'data-inspection-detail': detail.id },
+              h('div', { className: 'hive-insp-detail-head' },
+                h('div', null, h('h3', { className: 'hive-insp-detail-title' }, `${t('inspDetailTitle')} · ${detail.issueKey}`), h('p', { className: 'hive-insp-note' }, t('inspDetailHint'))),
+                h('button', { type: 'button', className: 'hive-btn', onClick: closeDetail }, t('inspCloseDetail'))),
+              h('dl', { className: 'hive-insp-facts' },
+                h('div', { className: 'hive-insp-fact' }, h('dt', null, t('inspFieldStatus')), h('dd', null, h('span', { className: 'hive-insp-status', 'data-status': detail.status }, statusLabel(detail.status)))),
+                h('div', { className: 'hive-insp-fact' }, h('dt', null, t('inspFieldVerdict')), h('dd', null, detail.verdict ?? t('inspNone'))),
+                h('div', { className: 'hive-insp-fact' }, h('dt', null, t('inspFieldRole')), h('dd', null, roleLabel(detail.role))),
+                h('div', { className: 'hive-insp-fact' }, h('dt', null, t('inspFieldReason')), h('dd', null, detail.reason ?? detail.error?.code ?? t('inspNone'))),
+                h('div', { className: 'hive-insp-fact' }, h('dt', null, t('inspFieldSession')), h('dd', { className: 'hive-insp-mono' }, detail.sessionId ?? t('inspNone'))),
+                h('div', { className: 'hive-insp-fact' }, h('dt', null, t('inspFieldSelection')), h('dd', null, detail.selection ? `${detail.selection.provider}/${detail.selection.model}` : t('inspNone')))),
+              detail.advice ? h('div', { className: 'hive-insp-block' }, h('h4', null, t('inspFieldAdvice')), h('pre', { className: 'hive-insp-pre' }, detail.advice)) : null,
+              Array.isArray(detail.findings) && detail.findings.length > 0 ? h('div', { className: 'hive-insp-block' }, h('h4', null, t('inspFieldFindings')), h('ul', { className: 'hive-insp-pre', style: { paddingLeft: 18, margin: 0 } }, detail.findings.map((finding, index) => h('li', { key: index }, finding)))) : null,
+              detail.error?.message ? h('div', { className: 'hive-insp-block' }, h('h4', null, t('inspFieldError')), h('pre', { className: 'hive-insp-pre' }, `${detail.error.code ?? ''} · ${detail.error.message}`)) : null,
+              detail.evidence ? h('div', { className: 'hive-insp-block' }, h('h4', null, t('inspFieldEvidence')), h('pre', { className: 'hive-insp-json' }, JSON.stringify(detail.evidence, null, 2))) : null,
+              Array.isArray(detail.changes) && detail.changes.length > 0 ? h('div', { className: 'hive-insp-block' }, h('h4', null, t('inspFieldChanges')), h('ul', { className: 'hive-insp-pre', style: { paddingLeft: 18, margin: 0 } }, detail.changes.map((change, index) => h('li', { key: index }, change)))) : null,
+              h('div', { className: 'hive-insp-block' },
+                h('h4', null, t('inspRawTitle')),
+                h('div', { className: 'hive-insp-actions' },
+                  h('button', { type: 'button', className: 'hive-btn', disabled: rawState !== 'ok' || !raw?.sessionId, onClick: locate }, t('inspLocate')),
+                  h('button', { type: 'button', className: 'hive-btn hive-btn-primary', disabled: rawState !== 'ok' || busy === 'followup' || typeof continueInspection !== 'function', onClick: followUp }, busy === 'followup' ? t('inspFollowUpBusy') : t('inspFollowUp'))),
+                h('p', { className: 'hive-insp-note' }, `${t('inspLocateHint')} ${t('inspFollowUpHint')}`),
+                receipt ? h('p', { className: receipt.tone === 'error' ? 'hive-error' : 'hive-hint', role: receipt.tone === 'error' ? 'alert' : 'status', 'data-inspection-receipt': receipt.tone }, receipt.text) : null,
+                h('div', { className: 'hive-insp-raw', 'data-raw-state': rawState },
+                  !detail.sessionId ? h('p', { className: 'hive-insp-note' }, t('inspLocateUnavailable')) : null,
+                  rawState === 'loading' ? h('p', { className: 'hive-hint', role: 'status', style: { margin: 0 } }, t('inspRawLoading')) : null,
+                  rawState === 'error' ? h('p', { className: 'hive-error', role: 'alert' }, `${t('inspRawError')}：${rawError ?? ''}`) : null,
+                  rawState === 'ok' ? h('div', { className: 'hive-insp-raw', 'data-raw-session': raw.sessionId ?? '' },
+                    h('div', { className: 'hive-insp-raw-meta' }, t('inspRawMeta').replace('{events}', String(raw.raw?.eventCount ?? 0)).replace('{messages}', String(rawMessages.length))),
+                    rawMessages.length > 0 ? h('ol', { className: 'hive-insp-messages' }, rawMessages.map((message, index) => h('li', { key: `${message.seq ?? index}-${message.role}`, className: 'hive-insp-message', 'data-message-role': message.role },
+                        h('div', { className: 'hive-insp-message-role' }, `${message.role === 'user' ? t('inspRawUser') : t('inspRawAssistant')}${message.seq != null ? ' · #' + message.seq : ''}`),
+                        h('p', { className: 'hive-insp-message-text' }, message.text)))) : h('p', { className: 'hive-insp-note' }, t('inspRawEmpty')),
+                    Array.isArray(raw.raw?.toolCalls) && raw.raw.toolCalls.length > 0 ? h('p', { className: 'hive-insp-note' }, `${t('inspRawTools')}：${raw.raw.toolCalls.map(call => call.name).join('、')}`) : null)
+                    : null)))
+              : null)
+    }
+    const HIVE_TABS = [['board', 'navBoard'], ['inbox', 'navInbox'], ['inspections', 'navInspections'], ['spaces', 'navSpaces'], ['settings', 'navSettings']]
+
+    function HivePanel({ t, callRemote, openSession, startConsult, discuss, statusStore, handoffUnclaimed, prepareDraft, continueInspection, entryClicks }) {
       const [tab, setTab] = useState('board')
       // undefined = loading, null = failed (board opens), object = onboarding payload.
       const [onboarding, setOnboarding] = useState(undefined)
@@ -3524,6 +3926,7 @@ window.__ModuleLoader__.load({
                   h('div', { role: 'tabpanel', id: `hive-panel-${tab}`, 'aria-labelledby': `hive-tab-${tab}` },
                     tab === 'board' ? h(BoardPage, { t, callRemote, openSession, startConsult, discuss, statusStore, handoffUnclaimed })
                       : tab === 'inbox' ? h(InboxPage, { t, callRemote, locateTask, openSession, discuss, prepareDraft })
+                      : tab === 'inspections' ? h(InspectionHistoryPage, { t, callRemote, openSession, continueInspection })
                       : tab === 'spaces' ? h(SpacesPage, { t, callRemote, openSession, startConsult })
                       : h(SettingsPage, { t, callRemote })),
                   wizardVisible && wizardMinimized
@@ -3616,6 +4019,47 @@ window.__ModuleLoader__.load({
           if (nav?.openSession) nav.openSession(target)
           return { ok: true }
         }
+        // #120: continue asking inside the SAME native supervision session. The
+        // server resolves and verifies the session from the retained inspection
+        // record; only an UNSENT native draft is appended, then the session is
+        // located. Nothing is auto-sent and existing draft content is preserved.
+        const continueInspection = async item => {
+          if (!item || typeof item.id !== 'string' || item.id.trim() === '') return { ok: false, message: t('inspFollowupFailed') }
+          let resolved
+          try { resolved = await callRemote('inspectionSession', { input: { id: item.id } }) } catch (error) {
+            return { ok: false, message: `${t('inspFollowupFailed')}：${String(error?.message ?? error).slice(0, 300)}` }
+          }
+          const target = resolved?.sessionId
+          if (typeof target !== 'string' || target.trim() === '') return { ok: false, message: t('inspFollowupFailed') }
+          const sessions = ctx.get('sessions')
+          const conversation = ctx.get('conversation')
+          if (!sessions || typeof sessions.using !== 'function' || !conversation?.input || typeof conversation.input.requestDraftInitialization !== 'function') {
+            return { ok: false, message: t('inspFollowupUnavailable') }
+          }
+          const prompt = [
+            `[HIVE-INSPECTION-FOLLOWUP] ${t('inspFollowupLead')}`,
+            `- ${t('inspFollowupIssue')}：${item.issueKey}${item.role ? '（' + item.role + '）' : ''}`,
+            `- ${t('inspFollowupResult')}：${String(item.at ?? '').replace('T', ' ').slice(0, 19)} · ${item.verdict ?? item.status}${item.reason ? ' · ' + item.reason : ''}`,
+            `- ${t('inspFollowupQuestion')}：${t('inspFollowupQuestionPlaceholder')}`,
+            t('inspFollowupRule'),
+          ].join('\n')
+          let result
+          try {
+            await withTimeout(sessions.using(target, { source: 'ghost-hive-inspection-followup' }, reference => {
+              result = conversation.input.requestDraftInitialization(reference.binding, {
+                prompt,
+                whenDraftExists: 'append',
+              })
+            }), 15_000, 'inspection-followup-timeout')
+          } catch (error) {
+            if (String(error?.message ?? error) === 'inspection-followup-timeout') return { pending: true, message: t('inspFollowupPending') }
+            return { ok: false, message: `${t('inspFollowupFailed')}：${String(error?.message ?? error).slice(0, 300)}` }
+          }
+          if (result !== 'applied') return { ok: false, message: `${t('inspFollowupFailed')}：draft not appended (${String(result)})` }
+          const nav = ctx.get('uiWorkspace')
+          if (nav?.openSession) nav.openSession(target)
+          return { ok: true, sessionId: target }
+        }
         const discussWithManager = async (row) => {
           if (!row?.manager?.sessionId) {
             return { ok: false, message: t('handoffNoTarget').replace('{space}', row?.spaceName ?? row?.spaceId ?? '') }
@@ -3692,7 +4136,7 @@ window.__ModuleLoader__.load({
           ctx.effect(() => ctx.on('connection/reset', () => statusStore.kick()), 'ghost-hive: refresh on reconnect')
         }
         ctx.effect(() => ctx.slots.inject('main', () => ctx.slots.register({
-          name: 'main', key: PANEL_ID, locale: NS, inject: () => ({ t, callRemote, openSession, startConsult, discuss: discussWithManager, statusStore, handoffUnclaimed, prepareDraft, entryClicks }),
+          name: 'main', key: PANEL_ID, locale: NS, inject: () => ({ t, callRemote, openSession, startConsult, discuss: discussWithManager, statusStore, handoffUnclaimed, prepareDraft, continueInspection, entryClicks }),
         }, HivePanel)), 'ghost-hive: main panel')
         ctx.effect(() => ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
           name: 'sidebar.panellist', id: PANEL_ID, order: 20, label: () => t('panel'), locale: NS,

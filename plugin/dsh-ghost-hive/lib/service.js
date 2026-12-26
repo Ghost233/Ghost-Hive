@@ -19,6 +19,8 @@ import { summarizeMaterial } from './timeline.js'
 import { parseIssueReference } from './github-issue.js'
 import { buildActionAuthorizationView } from './authorization/action-authorization-view.js'
 import { queueAdjustmentAuthority } from './ready-queue.js'
+import { summarizeRawInspectionHistory } from './inspection-history.js'
+import { readSessionEvents } from './execution.js'
 
 const execFileAsync = promisify(execFile)
 const SERVICE_KEY = 'hiveRemote'
@@ -496,6 +498,78 @@ export class HiveRemoteService extends TypertRemoteService {
     } catch (error) { throw toRemoteError(error) }
   }
 
+  /** #120 read-only cross-space inspection history from the bounded per-space ledger. */
+  inspectionHistory(input) {
+    try {
+      input = input && typeof input === 'object' && !Array.isArray(input) ? input : {}
+      const history = this.supervision?.inspectionHistory ?? null
+      if (!history || typeof history.query !== 'function') {
+        return { available: false, capacity: 0, spaces: [], records: [], total: 0, totalRetained: 0, countsBySpace: {}, evictedBySpace: {}, limit: 0, pageLimit: 0, offset: 0 }
+      }
+      const visible = visibleSpacesOf(this)
+      const storeList = visible ?? (typeof this.store?.listSpaces === 'function' ? this.store.listSpaces() : [])
+      const names = new Map((Array.isArray(storeList) ? storeList : []).map(space => [space.id, space.name]))
+      const allowedSpaceIds = visible === null ? null : visible.map(space => space.id)
+      const result = history.query({
+        spaceId: input.spaceId, status: input.status, verdict: input.verdict, role: input.role, query: input.query,
+        from: input.from, to: input.to, limit: input.limit, offset: input.offset, allowedSpaceIds,
+      })
+      const evictedBySpace = result.evictedBySpace ?? {}
+      const spaces = (Array.isArray(storeList) ? storeList : [])
+        .filter(space => allowedSpaceIds === null || allowedSpaceIds.includes(space.id))
+        .map(space => ({ id: space.id, name: space.name, retained: result.countsBySpace?.[space.id] ?? 0, evicted: evictedBySpace[space.id] ?? 0, capacity: result.limit }))
+      return {
+        available: true, capacity: result.limit, spaces,
+        ...result,
+        records: result.records.map(record => ({ ...record, spaceName: names.get(record.spaceId) ?? record.spaceId })),
+      }
+    } catch (error) { throw toRemoteError(error) }
+  }
+
+  /** #120 locate one inspection's native supervisor session and read its original transcript on demand. */
+  async inspectionSession(input, signal) {
+    try {
+      const request = typeof input === 'string' ? { id: input } : (input && typeof input === 'object' ? input : {})
+      const history = this.supervision?.inspectionHistory ?? null
+      const id = typeof request.id === 'string' ? request.id.trim() : ''
+      const requestedSessionId = typeof request.sessionId === 'string' ? request.sessionId.trim() : ''
+      let record = null
+      if (id !== '') {
+        record = typeof history?.get === 'function' ? history.get(id) : undefined
+        if (!record) { const error = new Error(`巡检记录不存在或已被本空间淘汰：${id}`); error.code = 'inspection-not-found'; throw error }
+      }
+      if (requestedSessionId !== '' && record && record.sessionId !== requestedSessionId) { const error = new Error('所请求的会话不是该巡检记录的原生监督会话。'); error.code = 'session-mismatch'; throw error }
+      const sessionId = record?.sessionId ?? requestedSessionId
+      if (sessionId === '') { const error = new Error('该巡检结果没有关联的原生监督会话。'); error.code = 'inspection-session-missing'; throw error }
+      const assertVisible = () => {
+        const known = new Set(typeof this.supervision?.inspectionSessionIds === 'function' ? this.supervision.inspectionSessionIds() : [])
+        if (!known.has(sessionId)) { const error = new Error('所请求的会话不是已登记的原生监督会话，拒绝读取或定位。'); error.code = 'inspection-session-unverified'; throw error }
+        const visible = visibleSpacesOf(this)?.map(space => space.id) ?? []
+        const scope = record ? visible.filter(spaceId => spaceId === record.spaceId) : visible
+        if (!scope.length || !this.supervision.inspectionSessionIds(scope).includes(sessionId)) {
+          const error = new Error('该监督会话所属空间不在当前视图。')
+          error.code = 'inspection-not-found'
+          throw error
+        }
+      }
+      assertVisible()
+      const controller = typeof this.ctx?.get === 'function' ? this.ctx.get('sessionController') : this.ctx?.sessionController
+      if (!controller || typeof controller.events !== 'function') { const error = new Error('宿主原生会话服务不可用，无法读取原始历史。'); error.code = 'session-unavailable'; throw error }
+      let events
+      try {
+        const timeout = AbortSignal.timeout(20_000)
+        const combined = signal && typeof AbortSignal.any === 'function' ? AbortSignal.any([signal, timeout]) : timeout
+        events = await readSessionEvents(controller, sessionId, combined)
+      } catch (error) {
+        const unavailable = new Error('原生监督会话不可用或已无法读取：' + String(error?.message ?? error).slice(0, 200))
+        unavailable.code = 'session-unavailable'
+        throw unavailable
+      }
+      assertVisible()
+      const raw = summarizeRawInspectionHistory(events)
+      return { ok: true, recordId: record?.id ?? null, sessionId, spaceId: record?.spaceId ?? null, issueKey: record?.issueKey ?? null, role: record?.role ?? null, raw }
+    } catch (error) { throw toRemoteError(error) }
+  }
   /**
    * Read-only task detail (T43a). Derives one managed issue's detail from the same
    * durable evidence as the board: intake record (requirement excerpt, saved plan,
@@ -1095,7 +1169,7 @@ export class HiveRemoteService extends TypertRemoteService {
   }
 }
 
-const REMOTE_EXPORTS = ['snapshot', 'inspectWorkspace', 'branches', 'createSpace', 'updateSpace', 'managerChat', 'managerHandoverStatus', 'managerHandover', 'managerConfigure', 'managerBrief', 'managerOldSession', 'managerResultArrive', 'managerResults', 'managerResultDeliver', 'managerRecover', 'managerRecoverSession', 'managerRecoveryStatus', 'ownerHandoverStatus', 'ownerHandover', 'ownerConfigure', 'ownerBrief', 'ownerOldSession', 'ownerConsultations', 'ownerRecover', 'ownerRecoverSession', 'ownerRecoveryStatus', 'deleteSpace', 'enableHomeRepo', 'bindWorkspace', 'setRepoDescriptionInitOnBind', 'updateRepository', 'board', 'capacity', 'setCapacityDefault', 'setCapacityOverride', 'setReviewCapacityDefault', 'setReviewCapacityOverride', 'setCapacityPaused', 'stopIssue', 'continueIssue', 'taskDetail', 'adjustTaskPriority', 'inbox', 'handoff', 'inboxDecide', 'inboxMarkRead', 'onboarding', 'completeOnboarding', 'skipOnboarding', 'capabilities', 'markInboxRead', 'actionAuthorization']
+const REMOTE_EXPORTS = ['inspectionHistory', 'inspectionSession', 'snapshot', 'inspectWorkspace', 'branches', 'createSpace', 'updateSpace', 'managerChat', 'managerHandoverStatus', 'managerHandover', 'managerConfigure', 'managerBrief', 'managerOldSession', 'managerResultArrive', 'managerResults', 'managerResultDeliver', 'managerRecover', 'managerRecoverSession', 'managerRecoveryStatus', 'ownerHandoverStatus', 'ownerHandover', 'ownerConfigure', 'ownerBrief', 'ownerOldSession', 'ownerConsultations', 'ownerRecover', 'ownerRecoverSession', 'ownerRecoveryStatus', 'deleteSpace', 'enableHomeRepo', 'bindWorkspace', 'setRepoDescriptionInitOnBind', 'updateRepository', 'board', 'capacity', 'setCapacityDefault', 'setCapacityOverride', 'setReviewCapacityDefault', 'setReviewCapacityOverride', 'setCapacityPaused', 'stopIssue', 'continueIssue', 'taskDetail', 'adjustTaskPriority', 'inbox', 'handoff', 'inboxDecide', 'inboxMarkRead', 'onboarding', 'completeOnboarding', 'skipOnboarding', 'capabilities', 'markInboxRead', 'actionAuthorization']
 for (const method of REMOTE_EXPORTS) {
   Remote({ name: method })(HiveRemoteService.prototype[method], {
     name: method,

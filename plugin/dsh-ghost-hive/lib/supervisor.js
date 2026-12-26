@@ -1138,7 +1138,7 @@ export async function superviseIssue({
       findings: Array.isArray(observed.findings) ? observed.findings.slice(0, 8) : [],
       evidence: observed.evidence ?? null, compression: observed.compression ?? null,
       targetUnchangedDuringCompaction: observed.targetUnchangedDuringCompaction ?? null,
-      sessionId: observed.sessionId ?? null, reused: observed.reused ?? null,
+      sessionId: observed.sessionId ?? null, reused: observed.reused ?? null, key: observed.key ?? null,
     }
     if (observed.status !== 'deviation' && observed.status !== 'aligned') {
       const reason = typeof observed.reason === 'string' ? observed.reason : ''

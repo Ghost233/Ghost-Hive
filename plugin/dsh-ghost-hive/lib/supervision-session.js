@@ -40,7 +40,7 @@ export function openSupervisionSessionStore(filePath) {
 // Retained as an audit receipt so a replaced target cannot reuse the old patrol.
 function retireRelation(next, key, relation, reason, at) {
   if (!Array.isArray(next.retired)) next.retired = []
-  next.retired.push({ key, role: relation.role ?? null, targetId: relation.targetId ?? null, targetSessionId: typeof relation.targetSessionId === 'string' ? relation.targetSessionId : null, supervisorSessionId: relation.sessionId ?? null, workspaceId: relation.workspaceId ?? null, workspacePath: relation.workspacePath ?? null, createdAt: relation.createdAt ?? null, retiredAt: at, reason, turns: Array.isArray(relation.turns) ? relation.turns.length : 0 })
+  next.retired.push({ key, spaceId: relation.spaceId ?? null, role: relation.role ?? null, targetId: relation.targetId ?? null, targetSessionId: typeof relation.targetSessionId === 'string' ? relation.targetSessionId : null, supervisorSessionId: relation.sessionId ?? null, workspaceId: relation.workspaceId ?? null, workspacePath: relation.workspacePath ?? null, createdAt: relation.createdAt ?? null, retiredAt: at, reason, turns: Array.isArray(relation.turns) ? relation.turns.length : 0 })
   if (next.retired.length > 200) next.retired = next.retired.slice(-200)
   delete next.relations[key]
 }
@@ -233,9 +233,10 @@ export function createSupervisionSessionService({ stateDir, services, store = nu
     // Verify the incumbent before any reuse. A relation created for a previous
     // session (or a legacy relation whose incumbent was never recorded) is
     // retired; a new supervisor is created for the new incumbent below.
-    if (relation !== null && (typeof relation.targetSessionId !== 'string' || relation.targetSessionId !== target.sessionId)) {
+    const spaceChanged = Boolean(relation && target.spaceId && relation.spaceId !== target.spaceId)
+    if (relation !== null && (spaceChanged || typeof relation.targetSessionId !== 'string' || relation.targetSessionId !== target.sessionId)) {
       const stale = relation
-      const reason = typeof stale.targetSessionId === 'string' ? 'target-replaced' : 'incumbent-unverified'
+      const reason = spaceChanged ? 'space-changed' : typeof stale.targetSessionId === 'string' ? 'target-replaced' : 'incumbent-unverified'
       persist(next => { retireRelation(next, key, stale, reason, at) })
       relation = null
     }
@@ -246,7 +247,7 @@ export function createSupervisionSessionService({ stateDir, services, store = nu
         const sessionId = createdValue?.sessionId
         if (typeof sessionId !== 'string' || sessionId === '') return { status: 'unavailable', reason: 'supervisor-session-not-created', at }
         if (sessionId === target.sessionId) return { status: 'unavailable', reason: 'supervisor-session-not-independent', at, sessionId, prompted: false }
-        relation = { key, role: target.role, targetId: target.id, targetSessionId: target.sessionId ?? null, workspaceId: workspace.id, workspacePath: targetPath, sessionId, createdAt: at, updatedAt: at, turns: [], compactions: [] }
+        relation = { key, spaceId: target.spaceId ?? null, role: target.role, targetId: target.id, targetSessionId: target.sessionId ?? null, workspaceId: workspace.id, workspacePath: targetPath, sessionId, createdAt: at, updatedAt: at, turns: [], compactions: [] }
         created = true
         persist(next => { next.relations[key] = relation })
       }

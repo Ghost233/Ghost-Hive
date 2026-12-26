@@ -100,6 +100,15 @@ Remote 端点（同一 HiveRemoteService，纯插件状态，不经 Git/gh）：
 | `hive/completeOnboarding` | 标记完成；重复完成幂等，保留首次完成时间。 |
 | `hive/skipOnboarding` | 标记跳过；之后随时可再完成（跳过可后补），完成态不被跳过覆盖。 |
 
+### 跨空间巡检结果（#120）
+
+| 端点 | 用途 |
+| --- | --- |
+| `hive/inspectionHistory` | 只读分页查询可见空间的巡检摘要台账（按空间独立保留最近 1000 条），支持空间/状态/结论/角色/关键词/时间筛选并返回各空间保留、容量与淘汰数。 |
+| `hive/inspectionSession` | 按留存记录 id 或已登记监督会话 id 读取该结果的原生监督会话与原始消息（只读、不落盘）；未知记录、非监督会话、会话不匹配或原生不可用均明确失败。 |
+
+台账持久化在 `inspection-history.json`；原生原始历史仍归 Host 会话日志，淘汰摘要不触碰原生会话。Web「巡检结果」页签支持查看各空间保留情况、筛选、打开原始历史、定位原生监督会话以及在同一次原生监督会话中继续追问（只追加未发送草稿并跳转，不自动发送）。
+
 首次与跳过标记持久化在插件 stateDir 的 `onboarding.json`（仅 version/status/completedAt/skippedAt 四个字段）；模型、监督与绑定状态仍各自留在 models.json、监督存储与 spaces.json，向导不复制配置。端到端验证：`node scripts/run-onboarding-check.mjs`（隔离 Host，默认证据 `docs/evidence/onboarding`）。
 
 ## Web 任务看板转交主会话（T43b）

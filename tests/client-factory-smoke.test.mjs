@@ -22,7 +22,7 @@ function loadClientFactory() {
   let code = fs.readFileSync(clientPath, 'utf8')
   const anchor = "    return {\n      inject: ['slots', 'layout', 'connection', 'locale'],"
   assert.ok(code.includes(anchor), 'factory return anchor present')
-  code = code.replace(anchor, '    window.__testCapture({ TaskDetailDrawer, HivePanel, IssueHive })\n' + anchor)
+  code = code.replace(anchor, '    window.__testCapture({ TaskDetailDrawer, HivePanel, IssueHive, InspectionHistoryPage })\n' + anchor)
   vm.runInNewContext(code, sandbox, { filename: clientPath })
   assert.ok(registration && registration.id === 'dsh-ghost-hive' && typeof registration.factory === 'function', 'ModuleLoader.load registered dsh-ghost-hive factory')
 
@@ -135,4 +135,27 @@ test('client.js passes node --check, registers factory, applies slots and render
   assert.ok(failJoined.includes('测试未全通过') && failJoined.includes('request-changes'), 'drawer renders failed test ratio and real verdict')
   assert.ok(!failJoined.includes('审查通过'), 'drawer never renders 审查通过 for non-pass review')
   assert.ok(!failJoined.includes('#1004 · prepared'), 'unmerged child never claims main final PR')
+})
+test('InspectionHistoryPage renders retained cross-space rows, filters and raw-history actions without Chrome', () => {
+  const { InspectionHistoryPage, runWithStates } = loadClientFactory()
+  const t = key => key
+  const snapshot = {
+    available: true, capacity: 1000, total: 2, totalRetained: 2, pageLimit: 20, offset: 0,
+    spaces: [{ id: 'space-a', name: '工作', retained: 1000, evicted: 1, capacity: 1000 }, { id: 'space-b', name: '个人', retained: 500, evicted: 0, capacity: 1000 }],
+    records: [
+      { id: 'inspection-102', seq: 102, at: '2026-12-21T12:00:00.000Z', spaceId: 'space-a', spaceName: '工作', issueKey: 'github.com/acme-org/alpha#22', role: 'executor', status: 'online', verdict: 'aligned', reason: null, advice: 'aligned advice', error: null, findings: [], sessionId: 'supervisor-a' },
+      { id: 'inspection-101', seq: 101, at: '2026-12-21T11:00:00.000Z', spaceId: 'space-b', spaceName: '个人', issueKey: 'github.com/acme-org/beta#33', role: 'review', status: 'unavailable', verdict: 'unavailable', reason: 'supervisor-turn-timeout', advice: null, error: { code: 'timeout', message: 'timed out' }, findings: [], sessionId: 'supervisor-b' },
+    ],
+  }
+  const states = [snapshot, false, null, '', '', '', '', '', 0, 0, null, null, 'idle', null, null, null]
+  const tree = runWithStates(states, () => InspectionHistoryPage({ t, callRemote: async () => snapshot, openSession: () => {}, continueInspection: async () => ({ ok: true }) }))
+  const text = allStrings(tree).join(' | ')
+  assert.ok(text.includes('inspTitle'), 'title renders')
+  assert.ok(text.includes('工作') && text.includes('个人'), 'both space summaries render')
+  assert.ok(text.includes('1000 / 1000') && text.includes('500 / 1000'), 'retained and capacity per space render')
+  assert.ok(text.includes('github.com/acme-org/alpha#22') && text.includes('github.com/acme-org/beta#33'), 'records from both spaces render')
+  assert.ok(text.includes('inspOpenRaw') && text.includes('inspApply') && text.includes('inspReset'), 'raw-history and filter actions render')
+  assert.ok(text.includes('inspColTime') && text.includes('inspColSpace') && text.includes('inspColResult'), 'semantic table headers render')
+  assert.ok(!text.includes('[object Object]'), 'no object formatting leaks')
+  assert.ok(!allStrings(tree).includes('undefined'), 'no undefined leak')
 })
