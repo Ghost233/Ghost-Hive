@@ -20,6 +20,13 @@ function canonicalPath(value) {
   try { return fs.realpathSync(value) } catch { try { return path.resolve(value) } catch { return null } }
 }
 
+// Emit native test metadata only for the registered execution identity.
+export function supervisedTestRuns(record) {
+  if (!record?.sessionId || !record.worktreePath || !record.branch || !Array.isArray(record.testRuns)) return []
+  return record.testRuns.filter(run => run?.sessionId === record.sessionId && run.cwd === record.worktreePath && run.branch === record.branch)
+    .slice(-8).map(({ callSeq, head, exitCode }) => ({ callSeq, head, exitCode }))
+}
+
 function bounded(text, fallback) {
   const raw = String(text ?? '').trim() || String(fallback ?? '').trim()
   return { text: raw.slice(0, MAX_REQUIREMENT_CHARS), complete: raw.length > 0 && raw.length <= MAX_REQUIREMENT_CHARS }
@@ -137,6 +144,7 @@ export function selectFormalRoleTargets({
     const key = repositoryKey(repo)
     const protocol = manager ? managerProtocolLines() : ownerProtocolLines()
     let text = [description || fallback, ...protocol].join('\n')
+    const tests = []
     let complete = true, hasIssue = false
     for (const item of Array.isArray(intakes) ? intakes : []) {
       if (item?.spaceId !== space.id || item.repoKey !== key || item.takeover?.state !== 'taken-over'
@@ -147,13 +155,17 @@ export function selectFormalRoleTargets({
       if (!body || item.bodyTruncated === true) complete = false
       const execution = manager ? null : currentExecution(space.id, key, item.number)
       const stage = execution?.status ? `执行状态=${execution.status}` : '已接管'
+      if (tests.length < 8 && execution?.issueKey === `${key}#${item.number}`) {
+        const run = supervisedTestRuns(execution).at(-1)
+        if (run) tests.push({ issueKey: execution.issueKey, branch: execution.branch, ...run })
+      }
       hasIssue = true
       text += `\n${key}#${item.number} · ${stage} · ${body || '需求正文缺失'}`
       if (text.length > MAX_REQUIREMENT_CHARS) break
     }
     const result = bounded(text)
     result.complete &&= complete && (hasIssue || (!manager && !!description))
-    return result
+    return { ...result, tests }
   }
 
   function pushTarget({ role, id, targetKey, sessionId, declaredWorkspaceId, rawPath, requirement, intake = null, space = null, recordFields = {}, disposition = null, evidenceContext = {} }) {
@@ -235,7 +247,8 @@ export function selectFormalRoleTargets({
         role: 'repo-owner', id: ownerId, targetKey: 'repo-owner:' + ownerId, sessionId: owner.sessionId,
         declaredWorkspaceId: repo.workspaceId, rawPath: repo.workspacePath, requirement, space,
         recordFields: { branch: repo.devBranch ?? null, baseCommit: null },
-        evidenceContext: { spaceId: space.id, repoName: repo.repoName ?? repo.displayName ?? null, ownerId, revision: owner.revision ?? null },
+        evidenceContext: { spaceId: space.id, repoName: repo.repoName ?? repo.displayName ?? null, ownerId, revision: owner.revision ?? null,
+          ...(boundedReq.tests.length ? { tests: boundedReq.tests } : {}) },
       })
     }
   }

@@ -4,11 +4,33 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { createSupervisionService } from '../plugin/dsh-ghost-hive/lib/supervision-service.js'
-import { openSupervisionSessionStore, createSupervisionSessionService } from '../plugin/dsh-ghost-hive/lib/supervision-session.js'
+import { openSupervisionSessionStore, createSupervisionSessionService, buildSupervisionPrompt } from '../plugin/dsh-ghost-hive/lib/supervision-session.js'
 import { FORMAL_SUPERVISION_ROLES, classifySupervisionSession, selectFormalRoleTargets } from '../plugin/dsh-ghost-hive/lib/supervision-targets.js'
 
 const REPO = 'github.com/acme-org/service'
 const clone = value => JSON.parse(JSON.stringify(value))
+
+test('owner supervision gets scoped native test receipts, never raw commands or another checkout', () => {
+  const workspace = { id: 'w', path: process.cwd(), sessionIds: ['owner'] }
+  const repo = { workspaceId: 'w', workspacePath: workspace.path, remote: { host: 'github.com', owner: 'acme-org', repo: 'service' }, owner: { id: 'o', sessionId: 'owner' } }
+  const issue = { spaceId: 'here', repoKey: REPO, number: 22, issueState: 'OPEN', takeover: { state: 'taken-over' },
+    startIntent: { requested: true }, role: 'child', bodyExcerpt: 'Run tests' }
+  const run = { sessionId: 'worker', branch: 'issue/22', cwd: '/private/work', head: 'a'.repeat(40), callSeq: 51, exitCode: 1, command: 'private' }
+  const execution = { ...issue, issueKey: REPO + '#22', sessionId: run.sessionId, branch: run.branch, worktreePath: run.cwd, status: 'active',
+    testRuns: [run, ...[{ sessionId: 'old' }, { cwd: 'other' }, { branch: 'other' }].map(diff => ({ ...run, ...diff, exitCode: 0 }))] }
+  const evidence = (diff = {}) => selectFormalRoleTargets({ spaces: [{ id: 'here', repo }], intakes: [issue], executions: [{ ...execution, ...diff }],
+    workspaceRegistry: { list: () => [workspace], get: () => workspace } }).targets[0].target.evidenceContext
+  assert.deepEqual(evidence().tests, [{ issueKey: execution.issueKey, branch: run.branch, head: run.head, callSeq: 51, exitCode: 1 }])
+  const prompt = buildSupervisionPrompt({ target: { role: 'repo-owner', evidenceContext: evidence() } })
+  assert.match(prompt, /原生前台测试登记摘要.*不证明具体命令/)
+  assert.match(prompt, /角色绑定的仓库工作区/)
+  assert.doesNotMatch(prompt, /当前目标工作目录就是实际受管执行工作树/)
+  assert.match(prompt, /"exitCode":1/)
+  assert.doesNotMatch(JSON.stringify(evidence()), /private/)
+  for (const diff of [{ spaceId: 'elsewhere' }, { number: 23 }, { issueKey: REPO + '#23' }, { testRuns: [] }]) {
+    assert.equal(evidence(diff).tests?.length ?? 0, 0)
+  }
+})
 
 test('role supervision uses only current managed requirements from its exact space and repository', () => {
   const repo = { workspaceId: 'ws', workspacePath: process.cwd(), remote: { host: 'github.com', owner: 'Acme-Org', repo: 'Service' },
