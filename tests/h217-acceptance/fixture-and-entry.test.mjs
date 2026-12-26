@@ -214,6 +214,41 @@ test('REST payloads bind to a real bare head, preserve concurrent comments and m
   })
 })
 
+test('fixture close is attributable through the production issue adapter only once per transition', async () => {
+  const { createGhIntegrationSettleAdapter } = await import('../../plugin/dsh-ghost-hive/lib/integration-settle-adapter.js')
+  const { readCloseWatermark, verifyCloseAttribution } = await import('../../plugin/dsh-ghost-hive/lib/final-merge.js')
+  await withFixture(async root => {
+    const m = await createH217MultiRepoFixture({ outDir: path.join(root, 'scene') })
+    const tmp = path.join(m.root, 'tmp')
+    fs.mkdirSync(tmp, { recursive: true })
+    const env = { ...process.env, TMPDIR: tmp, HIVE_H217_GH_STORE: m.ghStorePath, HIVE_H217_GH_LOG: m.ghLogPath,
+      HIVE_H217_BARE_MAP: JSON.stringify(m.bareRepos), HIVE_H217_GH_PROFILES: JSON.stringify(m.ghProfiles) }
+    const ghPath = path.join(m.binDir, 'gh')
+    const issueAdapter = createGhIntegrationSettleAdapter({ env, ghPath })
+    const context = { host: 'github.com', owner: 'fixture-org', repo: 'coord', worktreePath: m.checkouts['fixture-org/coord'], originUrl: 'https://github.com/fixture-org/coord.git' }
+    const request = { ...context, number: 100 }
+    const intake = await issueAdapter.readIssue(request)
+    const { login } = await issueAdapter.authenticate(request)
+    assert.equal(login, 'fixture-alice')
+    const prior = await readCloseWatermark({ issueAdapter, context, intake })
+    assert.deepEqual(prior, { ok: true, watermark: null })
+    const old = process.env.TMPDIR
+    try {
+      process.env.TMPDIR = tmp
+      const attempt = await issueAdapter.closeIssue(request)
+      const check = (expectedLogin, watermark = null) => verifyCloseAttribution({ issueAdapter, context, intake, attempt, watermark, expectedLogin })
+      const verdict = await check(login)
+      assert.equal(verdict.state, 'attributed')
+      assert.equal(verdict.eventAt, attempt.closedAt)
+      assert.equal((await check('other')).state, 'unattributed')
+      assert.equal((await check(login, verdict.eventId)).state, 'unattributed')
+      assert.deepEqual(await issueAdapter.closeIssue(request), attempt)
+      assert.equal((await issueAdapter.readIssueEvents(request)).length, 1)
+      await assert.rejects(issueAdapter.readIssueEvents({ ...request, number: 404 }))
+    } finally { if (old === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = old }
+  })
+})
+
 test('controllable local fake gh enforces profile, host, repo allowlist, CI block, and audit log', async () => {
   await withFixture(async root => {
     const manifest = await createH217MultiRepoFixture({ outDir: path.join(root, 'scene') })

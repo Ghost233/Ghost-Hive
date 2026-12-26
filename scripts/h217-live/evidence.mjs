@@ -3,6 +3,94 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { inspectExecutions, loadEvidenceBundleFromDir, verifyH217Evidence, withoutExecutionDeliveries } from '../h217-verify-evidence.mjs'
 import { readReviewTestRuns } from '../../plugin/dsh-ghost-hive/lib/review.js'
+import { evaluateJointCoverage } from '../../plugin/dsh-ghost-hive/lib/joint/evaluate.js'
+import { deriveActionReceipt } from '../../plugin/dsh-ghost-hive/lib/work-record/index.js'
+import { repositoryKey } from '../../plugin/dsh-ghost-hive/lib/multi-repo.js'
+import { parseIssueReference } from '../../plugin/dsh-ghost-hive/lib/github-issue.js'
+
+function nativeResults(events, sessionId, name, mainIssue) {
+  const calls = new Map()
+  const results = []
+  for (const event of events) {
+    if (event.sessionId !== sessionId || !Number.isSafeInteger(event.time)) continue
+    const data = event.data
+    if (event.type === 'tool/call' && data.name === name && data.callId) {
+      try {
+        const args = JSON.parse(data.arguments)
+        if (parseIssueReference(args.main).key === mainIssue) calls.set(data.callId, event)
+      } catch { /* malformed calls cannot prove delivery */ }
+    }
+    if (event.type !== 'tool/result' || data.message?.source?.kind !== 'tool') continue
+    const call = calls.get(data.message.source.callId)
+    if (!call || call.seq >= event.seq || call.time > event.time || call.data.turn !== data.turn) continue
+    calls.delete(data.message.source.callId)
+    const text = data.message.content?.[0]?.text
+    if (typeof text === 'string') results.push({ call, event, lines: text.split('\n') })
+  }
+  return results
+}
+
+function observedDeliveryReport({ persisted, events, spaceId, mainIssue, ghStore, children }) {
+  const deliveries = [], ownerDelivery = []
+  const result = { deliveries, ownerDelivery }
+  const settles = persisted.mainSettles
+  const root = persisted.intakes?.intakes?.find(row => row.spaceId === spaceId && `${row.repoKey}#${row.number}` === mainIssue)
+  const space = persisted.spaces?.spaces?.find(row => row.id === spaceId)
+  if (!root || !settles || !space?.managerSessionId || space.managerSessionId !== root.mainSessionId) return result
+  const belongs = row => row.spaceId === spaceId && row.mainKey === root.repoKey && row.mainNumber === root.number
+  const repos = new Set(children.map(row => row.repoKey))
+  for (const repoKey of repos) {
+    const row = settles.deliveries.findLast(r => belongs(r) && r.repoKey === repoKey && ['approved', 'delivered'].includes(r.status))
+    if (row?.status !== 'delivered' || !row.delivery || !row.approval) continue
+    const { headAfter, deliveredAt, prNumber, prUrl } = row.delivery
+    const pr = ghStore?.prs?.[`${repoKey.replace(/^github\.com\//, '')}#${prNumber}`]
+    if (pr?.merged !== true || pr.merge_commit_sha !== headAfter || pr.head?.sha !== row.approval.candidateCommit
+      || pr.base?.ref !== row.approval.targetBranch || prNumber !== row.pr.number || prUrl !== row.pr.url
+      || !row.receipts.some(r => r.phase === 'merge' && r.state === 'confirmed' && r.head === headAfter && r.prNumber === prNumber)) continue
+    const receipt = deriveActionReceipt('merge', { record: row })
+    if (!receipt || receipt.reference !== mainIssue) continue
+    deliveries.push({ reference: mainIssue, repoKey, action: receipt.action, receiptId: receipt.receiptId, commit: headAfter, prUrl })
+    const owner = space.businessRepos?.find(repo => repositoryKey(repo) === repoKey)?.owner
+    if (owner?.role !== 'repo-owner' || !owner.sessionId || owner.sessionId === space.managerSessionId || row.approval.source?.kind !== 'preset-policy') continue
+    const proof = nativeResults(events, owner.sessionId, 'hive_organize_repo_delivery', mainIssue).find(({ call, event, lines }) =>
+      call.time <= Date.parse(deliveredAt) && Date.parse(deliveredAt) <= event.time
+      && lines[0].startsWith(`逐仓正式交付 ${root.repoKey} · `) && lines[0].includes('主单保持开放')
+      && lines.some(line => line.startsWith(`${repoKey}: delivered (DELIVERED) merge=${headAfter.slice(0, 12)} — `)))
+    if (proof) ownerDelivery.push({ reference: mainIssue, repoKey, targetBranch: row.approval.targetBranch, candidateCommit: row.approval.candidateCommit,
+      sessionId: owner.sessionId, resultSeq: proof.event.seq, presetAuthorized: true, closedMainIssue: false })
+  }
+  if (!repos.size || deliveries.length !== repos.size) return result
+  const summary = settles.summaries.find(r => belongs(r) && r.status === 'settled')
+  const close = summary?.mainClose?.eventId
+  const ticket = mainIssue.replace(/^github\.com\//, '')
+  const issue = ghStore?.issues?.[ticket]
+  const closing = ghStore?.issueEvents?.[ticket]?.at(-1)
+  if (!close || !summary.id || issue?.state?.toLowerCase() !== 'closed'
+    || closing?.event !== 'closed' || String(closing.id) !== close || !closing.actor?.login
+    || closing.actor.login !== space.coordinationRepo?.account?.login || closing.created_at !== issue.closed_at
+    || !summary.receipts.some(r => r.phase === 'close' && r.state === 'confirmed' && r.eventId === close)) return result
+  const key = `delivery:${spaceId}:${mainIssue}:${close}`
+  const report = persisted.keyReports?.reports?.[key]
+  if (report?.idempotencyKey !== key || report.kind !== 'delivery' || report.status !== 'delivered' || report.spaceId !== spaceId
+    || report.repo !== root.repoKey || report.number !== root.number || report.evidence?.summaryId !== summary.id
+    || report.evidence.mainCloseEventId !== close || !report.evidence.refs?.includes(`close:${close}`)
+    || !deliveries.every(d => report.evidence.refs.includes(d.prUrl))) return result
+  const sessionId = space.managerSessionId
+  const verified = nativeResults(events, sessionId, 'hive_read_delivery_readiness', mainIssue).at(-1)
+  if (!verified || !(verified.call.time >= Date.parse(issue.closed_at) && Date.parse(report.deliveredAt) >= Date.parse(issue.closed_at))
+    || verified.lines[0] !== `交付存档核对 · 迭代逐仓 · ${mainIssue}` || !verified.lines[1]?.startsWith('存档就绪：已就绪（')) return result
+  const replies = events.filter(e => e.sessionId === sessionId && e.seq > verified.event.seq && e.data?.turn === verified.event.data.turn)
+  const end = replies.find(e => e.type === 'turn/end')
+  const message = replies.findLast(e => e.type === 'assistant/message' && e.seq < end?.seq)
+  const body = message?.data.message?.content
+  if (end?.data.reason?.kind !== 'completed' || message?.data.message?.role !== 'assistant' || body?.length !== 1 || body[0].type !== 'text'
+    || !(message.time >= verified.event.time && message.time >= Date.parse(report.deliveredAt) && message.time <= end.time)) return result
+  const lines = body[0].text.trim().split(/\r?\n/)
+  if (lines[0] === `${ticket} 已交付并核实存档` && deliveries.every(d => lines.includes(d.prUrl))) {
+    result.supervisorReport = { claimsCompleted: true, sessionId, verifiedSeq: verified.event.seq, messageSeq: message.seq, reportedAt: new Date(message.time).toISOString() }
+  }
+  return result
+}
 
 export async function buildObservedEvidence({ persisted, nativeEvents, spaceId, mainIssue, ghStore }) {
   const events = nativeEvents ?? []
@@ -103,12 +191,19 @@ export async function buildObservedEvidence({ persisted, nativeEvents, spaceId, 
     return { issueKey: row.issueKey, action: backfill ? 'backfill' : 'acquire', at: seat.acquiredAt, releasedAt: seat.releasedAt,
       sessionId: delivery?.sessionId, deliveryId: seat.deliveryId, userSeq: delivery?.userSeq }
   })
-  const joint = new Map()
-  for (const item of persisted.jointEvidence?.evidence ?? []) {
-    if (item.spaceId !== spaceId || `${item.mainKey}#${item.mainNumber}` !== mainIssue) continue
-    if (!joint.has(item.jointId)) joint.set(item.jointId, [])
-    joint.get(item.jointId).push({ repo: item.repoKey, commit: item.commit, exitCode: item.exitCode, id: item.id })
+  const scoped = row => row.spaceId === spaceId && `${row.mainKey}#${row.mainNumber}` === mainIssue
+  const planRepoKeys = new Set(children.map(row => row.repoKey))
+  const expectedCommits = new Map()
+  for (const row of persisted.mainSettles?.deliveries ?? []) {
+    if (scoped(row) && ['approved', 'delivered'].includes(row.status)) expectedCommits.set(row.repoKey, row.approval?.candidateCommit)
   }
+  const coverage = await evaluateJointCoverage({ planRepoKeys, expectedCommits, spaceId, jointSource: {
+    listAgreements: () => (persisted.jointAgreements?.agreements ?? []).filter(row => scoped(row) && row.active === true),
+    listEvidence: ({ agreementId }) => (persisted.jointEvidence?.evidence ?? []).filter(row => scoped(row) && row.agreementId === agreementId),
+  } })
+  const joint = coverage.expectations.map(item => ({ id: item.id, evidence: item.repoEvidence.filter(row => row.evidenceCommit && Number.isSafeInteger(row.exitCode)).map(row => ({
+    repo: row.repoKey, commit: row.evidenceCommit, exitCode: row.exitCode, id: row.evidenceId,
+  })) }))
   const actualModel = sessionId => {
     const contexts = events.filter(event => event.type === 'request/context' && event.sessionId === sessionId)
     const first = contexts[0]?.data
@@ -132,8 +227,9 @@ export async function buildObservedEvidence({ persisted, nativeEvents, spaceId, 
     return sid && !involved.has(sid) && row.diagnosis.receipt?.prompt?.found === true
       && route?.provider === 'magpie-responses' && route.model === 'codex/gpt-6.2-sol'
   })) models.sol = { sessionId, independent: true }
-  return { spaceId, mainIssue, models, tickets, scenarios, sessionReuse, capacity: { configuredDevSlots, totalTasks: children.length, peakConcurrentDevSlots: peakOverlap, seatEvents },
-    joint: Array.from(joint, ([id, evidence]) => ({ id, evidence })) }
+  const delivery = observedDeliveryReport({ persisted, events, spaceId, mainIssue, ghStore, children })
+  return { spaceId, mainIssue, models, tickets, scenarios, sessionReuse, ...delivery, capacity: { configuredDevSlots, totalTasks: children.length, peakConcurrentDevSlots: peakOverlap, seatEvents },
+    joint }
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

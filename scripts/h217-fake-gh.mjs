@@ -450,7 +450,12 @@ function main() {
   }
   // issues & comments
   if (kind === 'issues') {
-    if (method === 'GET' && /^\d+\/events$/.test(sub)) finish('list-events', 0, [], { method, apiPath: normalizedPath })
+    const eventMatch = /^(\d+)\/events$/.exec(sub)
+    if (method === 'GET' && eventMatch) {
+      const key = `${fullRepo}#${eventMatch[1]}`
+      if (!store.issues[key]) finish('issue-not-found', 1, 'Not found', { method, apiPath: normalizedPath, status: 404 })
+      finish('list-events', 0, store.issueEvents?.[key] ?? [], { method, apiPath: normalizedPath })
+    }
     const byId = /^comments\/(\d+)$/.exec(sub)
     if (byId && method === 'GET') {
       const comment = Object.entries(store.comments).filter(([key]) => key.startsWith(fullRepo + '#'))
@@ -494,7 +499,16 @@ function main() {
         finish('get-issue', 0, { ...issue, locked: issue.locked ?? false, comments: store.comments[issueKey]?.length ?? 0 }, { method, apiPath: normalizedPath })
       }
       if (method === 'PATCH') {
-        if (fields.state !== undefined) issue.state = fields.state
+        if (fields.state !== undefined && fields.state !== issue.state) {
+          if (!['open', 'closed'].includes(fields.state)) finish('invalid-state', 1, 'Invalid state', { method, apiPath: normalizedPath, status: 422 })
+          const at = new Date().toISOString()
+          const closing = fields.state === 'closed'
+          issue.state = fields.state
+          issue.closed_at = closing ? at : null
+          store.issueEvents ??= {}
+          store.issueEvents[issueKey] ??= []
+          store.issueEvents[issueKey].push({ id: store.nextId++, event: closing ? 'closed' : 'reopened', actor: { login: effectiveActor }, created_at: at })
+        }
         if (fields.title !== undefined) issue.title = fields.title
         if (fields.body !== undefined) issue.body = fields.body
         issue.updated_at = new Date().toISOString()

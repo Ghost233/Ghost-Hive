@@ -614,11 +614,25 @@ export function verifyH217Evidence(bundle = {}) {
       }
     }
   }
-  for (const joint of Array.isArray(bundle.joint) ? bundle.joint : []) {
+  const expectedRepos = new Set(tickets.map(ticket => normalizeIssueKey(ticket?.issueKey).split('#')[0]).filter(Boolean))
+  const jointRows = Array.isArray(bundle.joint) ? bundle.joint : []
+  const scoped = row => row?.spaceId === bundle.spaceId && `${row.mainKey}#${row.mainNumber}` === bundle.mainIssue
+  const agreements = (persisted.jointAgreements?.agreements ?? []).filter(row => scoped(row) && row.active === true)
+  const matchesRepo = raw => String(raw ?? '').toLowerCase().replace(/^(?!github\.com\/)/, 'github.com/')
+  if (expectedRepos.size < 2 || !agreements.some(a => Array.isArray(a.repos) && [...expectedRepos].every(repo => a.repos.includes(repo)))
+    || agreements.some(a => !['pre-merge', 'post-delivery'].includes(a.phase) || !Array.isArray(a.repos) || !a.repos.length
+      || !jointRows.some(j => j.id === a.jointId && a.repos.every(repo => j.evidence?.some(e => matchesRepo(e.repo) === repo))))) {
+    traceabilityOk = false
+    addFailure(failures, 'JOINT_EVIDENCE_MISSING', 'An active, fully evidenced cross-repository agreement is required.')
+  }
+  for (const joint of jointRows) {
+    const agreement = agreements.find(a => a.jointId === joint.id)
     for (const ev of joint.evidence ?? []) {
-      const normRepo = String(ev.repo ?? '').toLowerCase().replace(/^(?!github\.com\/)/, 'github.com/')
-      const matching = tickets.find(t => normalizeIssueKey(t.issueKey).startsWith(`${normRepo}#`))
-      if (matching && ev.commit !== matching.candidateCommit) {
+      const normRepo = matchesRepo(ev.repo)
+      const pinned = mainSettles?.deliveries.findLast(r => scoped(r) && r.repoKey === normRepo && ['approved', 'delivered'].includes(r.status))?.approval?.candidateCommit
+      const source = persisted.jointEvidence?.evidence?.find(r => scoped(r) && r.agreementId === agreement?.id && r.jointId === joint.id
+        && r.repoKey === normRepo && r.commit === ev.commit && r.exitCode === ev.exitCode && (!ev.id || ev.id === r.id) && r.command?.trim())
+      if (!expectedRepos.has(normRepo) || !agreement?.repos?.includes(normRepo) || !source || !isCommit(pinned) || ev.commit !== pinned) {
         traceabilityOk = false
         addFailure(failures, 'JOINT_CANDIDATE_MISMATCH', `Joint ${joint.id} evidence for ${ev.repo} commit does not match pinned candidate.`)
       }
@@ -895,12 +909,16 @@ export function verifyH217Evidence(bundle = {}) {
   checks.sameSessionReuse = reuseOk
 
   const ownerDeliveries = Array.isArray(bundle.ownerDelivery) ? bundle.ownerDelivery : []
-  let ownerOk = ownerDeliveries.length > 0
+
+  const ownerRepo = row => row.repoKey ? matchesRepo(row.repoKey) : normalizeIssueKey(row.reference).split('#')[0]
+  const observedRepos = new Set(ownerDeliveries.map(ownerRepo))
+  let ownerOk = expectedRepos.size > 0 && observedRepos.size === expectedRepos.size && [...expectedRepos].every(repo => observedRepos.has(repo))
+  if (!ownerOk && ownerDeliveries.length) addFailure(failures, 'OWNER_DELIVERY_MISSING', 'Owner delivery records do not match all participating repositories.')
   if (ownerDeliveries.length === 0) {
     addFailure(failures, 'OWNER_DELIVERY_MISSING', 'No owner delivery evidence was recorded.')
   }
   for (const od of ownerDeliveries) {
-    const repoKey = od.repoKey ? String(od.repoKey).replace(/^(?!github\.com\/)/, 'github.com/') : normalizeIssueKey(od.reference).split('#')[0]
+    const repoKey = ownerRepo(od)
     const issueKey = od.reference ? normalizeIssueKey(od.reference) : null
     if (od.presetAuthorized !== true) {
       ownerOk = false
@@ -908,7 +926,9 @@ export function verifyH217Evidence(bundle = {}) {
     } else if (!isActionAuthorizedByPolicy(startAuth, { spaceId: bundle.spaceId, repoKey, targetBranch: od.targetBranch, issueKey, action: 'merge' })) {
       ownerOk = false
       addFailure(failures, 'OWNER_AUTH_UNBACKED', `Owner delivery for ${repoKey} is not authorized by persisted start-authorization.json policy (merge allowlist/full, not forbidden/denied).`)
-    } else if (mainSettles && !mainSettles.deliveries.some(d => d.repoKey === repoKey && d.status === 'delivered' && d.approval?.source?.kind === 'preset-policy' && (!od.candidateCommit || d.approval.candidateCommit === od.candidateCommit))) {
+    } else if (!mainSettles?.deliveries.some(d => d.repoKey === repoKey && d.spaceId === bundle.spaceId
+      && normalizeIssueKey(`${d.mainKey}#${d.mainNumber}`) === normalizeIssueKey(bundle.mainIssue) && d.status === 'delivered'
+      && d.approval?.source?.kind === 'preset-policy' && d.approval.targetBranch === od.targetBranch && d.approval.candidateCommit === od.candidateCommit)) {
       ownerOk = false
       addFailure(failures, 'OWNER_DELIVERY_UNBACKED', `Owner delivery for ${repoKey} lacks a delivered preset-policy entry in main-settles.json.`)
     }
@@ -1134,6 +1154,7 @@ export function loadEvidenceBundleFromDir(dir) {
   // Strictly read-only: only open real store validators when the file already exists on disk.
   // Summary claims cannot replace missing ledgers.
   const persisted = {
+    jointAgreements: readJsonStrict(path.join(stateDir, 'joint-agreements.json'), storeErrors),
     jointEvidence: readJsonStrict(path.join(stateDir, 'joint-evidence.json'), storeErrors),
     executionPrs: readJsonStrict(path.join(stateDir, 'execution-prs.json'), storeErrors),
     consultLedger: readJsonStrict(path.join(stateDir, 'consults.json'), storeErrors),

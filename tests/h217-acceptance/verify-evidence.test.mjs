@@ -14,6 +14,7 @@ import {
   REQUIRED_SUPERVISION_MODEL,
 } from '../../scripts/h217-verify-evidence.mjs'
 import { parseIssueReference } from '../../plugin/dsh-ghost-hive/lib/github-issue.js'
+import { openJointSource } from '../../plugin/dsh-ghost-hive/lib/joint-source.js'
 import { mergeAllowTarget } from '../../plugin/dsh-ghost-hive/lib/authorization/start-policy.js'
 import { openIntakeStore } from '../../plugin/dsh-ghost-hive/lib/intake-store.js'
 import { openExecutionStore } from '../../plugin/dsh-ghost-hive/lib/execution-store.js'
@@ -229,6 +230,12 @@ function writeRealPositiveRunDir(dir) {
   }
   recordPresetDelivery(refA1.repoKey, 'cand-a-1', 1, shaAFix, rvA1.id, 2, 'fixture-bob', 'evt-merge-a')
   recordPresetDelivery(refB3.repoKey, 'cand-b-3', 3, shaC, rvB3.id, 1, 'fixture-carol', 'evt-merge-b')
+  const jointSource = openJointSource({ agreementsFile: path.join(stateDir, 'joint-agreements.json'), evidenceFile: path.join(stateDir, 'joint-evidence.json') })
+  const scope = { spaceId, mainKey: refMain.repoKey, mainNumber: 100, jointId: 'joint-1' }
+  jointSource.registerAgreement({ ...scope, repos: [refA1.repoKey, refB3.repoKey], phase: 'pre-merge' })
+  for (const [repoKey, commit] of [[refA1.repoKey, shaAFix], [refB3.repoKey, shaC]]) {
+    jointSource.recordEvidence({ ...scope, repoKey, commit, command: 'node --test joint.test.mjs', exitCode: 0 })
+  }
 
   // 7) capacity.json, models.json, supervision-sessions.json, diagnoses.json, supervision-followups.json, key-reports.json
   openCapacitySettings({ filePath: path.join(stateDir, 'capacity.json'), capacity: 2 }).setDefaultCapacity(2)
@@ -383,6 +390,88 @@ function withRealBundle(fn) {
     return fn(loadEvidenceBundleFromDir(dir), dir)
   })
 }
+
+test('observed delivery binds fresh owner actions and the manager verification to this closed iteration', async () => {
+  const { buildObservedEvidence } = await import('../../scripts/h217-live/evidence.mjs')
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'h217-delivery-'))
+  try {
+    writeRealPositiveRunDir(dir)
+    const bundle = loadEvidenceBundleFromDir(dir)
+    const { persisted, mainIssue, nativeEvents, ghStore } = bundle
+    const rows = persisted.mainSettles.deliveries
+    for (const row of persisted.intakes.intakes) if (row.repo !== 'coord') row.parentKey = mainIssue
+    const at = Date.parse('2026-12-26T06:07:40.000Z')
+    const manager = 'mgr-1'
+    const call = (sessionId, name, text, time) => {
+      const callId = 'call-' + sessionId
+      nativeEvents.push({ sessionId, time, type: 'tool/call', seq: 20, data: { turn: 2, name, callId, arguments: JSON.stringify({ main: 'fixture-org/coord#100' }) } },
+        { sessionId, time: time + 10, type: 'tool/result', seq: 21, data: { turn: 2, message: { role: 'tool', source: { kind: 'tool', callId }, content: [{ type: 'text', text }] } } })
+    }
+    const businessRepos = rows.map((row, i) => {
+      const sessionId = 'owner-' + i
+      const repo = row.repoKey.split('/').at(-1)
+      row.delivery.deliveredAt = new Date(at + 5).toISOString()
+      const sha = row.delivery.headAfter
+      Object.assign(ghStore.prs[`fixture-org/${repo}#${row.pr.number}`], { merged: true, merge_commit_sha: sha, base: { ref: 'dev' } })
+      call(sessionId, 'hive_organize_repo_delivery', `逐仓正式交付 github.com/fixture-org/coord · partial · 主单保持开放\n${row.repoKey}: delivered (DELIVERED) merge=${sha.slice(0, 12)} — 合入并读回证明通过。`, at)
+      return { remote: { host: 'github.com', owner: 'fixture-org', repo }, owner: { role: 'repo-owner', sessionId } }
+    })
+    persisted.spaces = { spaces: [{ id: spaceId, managerSessionId: manager, businessRepos }] }
+    const read = () => buildObservedEvidence(bundle)
+    const first = await read()
+    assert.deepEqual(first.deliveries?.map(r => r.receiptId), rows.map(r => r.id + ':' + r.delivery.headAfter))
+    assert.equal(first.ownerDelivery?.length, 2)
+    assert.equal(first.supervisorReport, undefined)
+    const result = nativeEvents.at(-1).data.message
+    const original = result.content[0].text
+    result.content[0].text = original.replace('(DELIVERED)', '(ALREADY_DELIVERED)')
+    assert.equal((await read()).ownerDelivery.length, 1)
+    result.content[0].text = original
+    businessRepos[1].owner.sessionId = manager
+    assert.equal((await read()).ownerDelivery.length, 1)
+    businessRepos[1].owner.sessionId = 'owner-1'
+    const close = 'evt-close-1'
+    const summary = { id: 'summary', spaceId, mainKey: rows[0].mainKey, mainNumber: 100, status: 'settled', mainClose: { eventId: close }, receipts: [{ phase: 'close', state: 'confirmed', eventId: close }] }
+    persisted.mainSettles.summaries.push(summary)
+    const closedAt = new Date(at + 10000).toISOString()
+    Object.assign(ghStore.issues['fixture-org/coord#100'], { state: 'closed', closed_at: closedAt })
+    ghStore.issueEvents = { 'fixture-org/coord#100': [{ id: close, event: 'closed', actor: { login: 'fixture-alice' }, created_at: closedAt }] }
+    persisted.spaces.spaces[0].coordinationRepo = { account: { login: 'fixture-alice' } }
+    const report = Object.values(persisted.keyReports.reports)[0]
+    Object.assign(report.evidence, { summaryId: summary.id, mainCloseEventId: close, refs: ['close:' + close, ...rows.map(r => r.pr.url)] })
+    call(manager, 'hive_read_delivery_readiness', `交付存档核对 · 迭代逐仓 · ${mainIssue}\n存档就绪：已就绪（合入前必要记录与已成功交付的动作回执均已核实）`, at + 21000)
+    assert.equal((await read()).supervisorReport, undefined)
+    const content = [{ type: 'text', text: 'fixture-org/coord#100 已交付并核实存档\n' + rows.map(r => r.pr.url).join('\n') }]
+    nativeEvents.push({ sessionId: manager, time: at + 22000, type: 'assistant/message', seq: 22, data: { turn: 2, message: { role: 'assistant', content } } },
+      { sessionId: manager, time: at + 23000, type: 'turn/end', seq: 23, data: { turn: 2, reason: { kind: 'completed' } } })
+    const projected = await read()
+    assert.equal(projected.supervisorReport?.claimsCompleted, true)
+    const verify = () => verifyH217Evidence({ ...bundle, ...projected }).checks
+    assert.equal(verify().supervisorReport, false, 'a ready response alone cannot replace archived merge receipts')
+    projected.deliveries.forEach((r, i) => persistRealWorkRecord(bundle.workRecordStore, 9 + i, r.reference, 'delivery', 'merge', r.receiptId, r.commit))
+    assert.equal(verify().supervisorReport, true)
+    assert.equal(verify().ownerDelivery, true)
+    const closing = ghStore.issueEvents['fixture-org/coord#100'][0]
+    closing.actor.login = 'fixture-bob'
+    assert.equal((await read()).supervisorReport, undefined)
+    closing.actor.login = 'fixture-alice'
+    const answer = content[0].text
+    content[0].text = '仍待核实'
+    assert.equal((await read()).supervisorReport, undefined)
+    content[0].text = answer
+    nativeEvents.at(-3).data.message.source.callId = 'unmatched'
+    assert.equal((await read()).supervisorReport, undefined)
+    nativeEvents.at(-3).data.message.source.callId = 'call-' + manager
+    nativeEvents.at(-1).data.reason.kind = 'aborted'
+    assert.equal((await read()).supervisorReport, undefined)
+    nativeEvents.at(-1).data.reason.kind = 'completed'
+    report.evidence.mainCloseEventId = 'foreign'
+    assert.equal((await read()).supervisorReport, undefined)
+    report.evidence.mainCloseEventId = close
+    rows[1].receipts[0].head = shaBase
+    assert.equal((await read()).supervisorReport, undefined)
+  } finally { fs.rmSync(dir, { recursive: true, force: true }) }
+})
 
 test('observed repair requires the failed round, exact native fix prompt and non-overlapping seat deliveries', async () => {
   const { buildObservedEvidence } = await import('../../scripts/h217-live/evidence.mjs')
@@ -645,6 +734,29 @@ test('counterexample 7: supervisor claiming completed with deferred archive or a
   })
 })
 
+test('joint verification requires one active agreement covering both repos at their approved versions', async () => {
+  const { buildObservedEvidence } = await import('../../scripts/h217-live/evidence.mjs')
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'h217-joint-'))
+  try {
+    writeRealPositiveRunDir(dir)
+    const bundle = loadEvidenceBundleFromDir(dir)
+    const { persisted } = bundle
+    for (const row of persisted.intakes.intakes) if (row.repo !== 'coord') row.parentKey = bundle.mainIssue
+    const trace = joint => verifyH217Evidence({ ...bundle, joint }).checks.traceability
+    assert.equal(trace([]), false)
+    assert.equal(trace([{ ...bundle.joint[0], evidence: bundle.joint[0].evidence.slice(0, 1) }]), false)
+    const projected = async () => (await buildObservedEvidence(bundle)).joint
+    const rows = persisted.mainSettles.deliveries
+    rows[0].approval.candidateCommit = shaB
+    assert.equal(trace(await projected()), false)
+    const source = persisted.jointEvidence.evidence[0]
+    persisted.jointEvidence.evidence.push({ ...source, id: 'new-version', commit: shaB })
+    assert.equal(trace(await projected()), true)
+    persisted.jointAgreements.agreements[0].active = false
+    assert.equal(trace(await projected()), false)
+  } finally { fs.rmSync(dir, { recursive: true, force: true }) }
+})
+
 test('counterexample 8: candidate SHA drift between review currentCandidate/rounds, tests, joint, and PR fails AC1', () => {
   withRealBundle(bundle => {
     bundle.tickets[0].pr.headSha = shaA
@@ -720,6 +832,10 @@ test('counterexample 12: auto initial review while manager not idle fails AC4', 
 })
 
 test('counterexample 13: manual start-authorization policy or missing main-settles preset-policy fails AC4', () => {
+  withRealBundle(bundle => {
+    bundle.ownerDelivery.pop()
+    assert.equal(verifyH217Evidence(bundle).checks.ownerDelivery, false, 'one owner cannot cover both repositories')
+  })
   withRealBundle(bundle => {
     bundle.persisted.startAuthorization.policy = { global: { mode: 'manual' }, spaces: {}, repos: {}, tasks: {} }
     const r1 = verifyH217Evidence(bundle)
