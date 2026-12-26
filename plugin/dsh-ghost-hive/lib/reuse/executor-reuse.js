@@ -90,6 +90,11 @@ async function nativeAgent({ agents, sessionController, sessionId, signal }) {
   return agent
 }
 
+// Host context items carry no runnable work. Unknown, steering and queued items still block.
+export function nativeWorkQueue(queue) {
+  return Array.isArray(queue) ? queue.filter(item => item?.placement !== 'context') : []
+}
+
 /** Native idle evidence: agent status plus the live session queue/pending input. */
 async function readNativeIdle({ agents, sessionController, sessionId, signal }) {
   const agent = await nativeAgent({ agents, sessionController, sessionId, signal })
@@ -100,9 +105,7 @@ async function readNativeIdle({ agents, sessionController, sessionId, signal }) 
   try { state = await sessionController.state({ sessionId }, signal ?? AbortSignal.timeout(20_000)) } catch { return { ok: false, reason: 'native-state-unreadable', agent } }
   if (!state || typeof state !== 'object') return { ok: false, reason: 'native-state-unreadable', agent }
   if (state.running === true) return { ok: false, reason: 'native-session-running', agent, state }
-  // workingDirectory.set emits placement:"context" cwd notices into the native queue.
-  // Those system notices carry no user work; queued/steering and unclassified items still block reuse.
-  const workQueue = Array.isArray(state.queue) ? state.queue.filter(item => item?.placement !== 'context') : []
+  const workQueue = nativeWorkQueue(state.queue)
   if (workQueue.length > 0) return { ok: false, reason: 'native-queue-not-empty', agent, state }
   if (Array.isArray(state.pendingInput) && state.pendingInput.length > 0) return { ok: false, reason: 'native-pending-input', agent, state }
   return { ok: true, agent, state }

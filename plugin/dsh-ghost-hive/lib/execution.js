@@ -6,7 +6,7 @@ import { planManualGate, summarizeUserTurns, boardContinueAutomaticIds } from '.
 import { redactSensitiveText } from './redact.js'
 import { structuredFailureOf } from './model-limits.js'
 import { executorWakeLines, executorContextBoundaryLines } from './skills/executor-protocol.js'
-import { inspectWorktree, prepareDispatchReuse, reusedSessionGuard } from './reuse/executor-reuse.js'
+import { inspectWorktree, prepareDispatchReuse, reusedSessionGuard, nativeWorkQueue } from './reuse/executor-reuse.js'
 import { assertStandaloneScene } from './standalone/scene.js'
 
 const dispatchChains = new Map()
@@ -325,7 +325,8 @@ async function gatherGate({ sessionController, agents, subagents, jobs, sessionI
     if (!state.active) failures.push('state-inactive')
     if (Array.isArray(state.pendingInput) && state.pendingInput.length > 0) failures.push(`pending-input:${state.pendingInput.join(',')}`)
     if (state.queue === null) failures.push('queue-unreadable')
-    else if (Array.isArray(state.queue) && state.queue.length > 0) failures.push(`queue:${state.queue.length}`)
+    const pending = nativeWorkQueue(state.queue)
+    if (pending.length) failures.push(`queue:${pending.length}`)
   } catch (error) {
     failures.push(`native-state-error:${String(error?.message ?? error).slice(0, 120)}`)
   }
@@ -568,6 +569,14 @@ export async function syncExecution({
     const round = roundForSeat(record)
     if (!round) return executionStore.getById(executionId)
     const { delivery } = round
+    // Awaiting native quiescence can overlap an independent release and reservation.
+    // Never use the previous delivery to settle a newer seat on the same issue.
+    const releaseRound = options => {
+      const latest = executionStore.getById(executionId)
+      const current = roundForSeat(latest)
+      if (!current || current.seat.id !== round.seat.id || current.delivery.id !== delivery.id || latest.sessionId !== record.sessionId) return latest
+      return executionStore.releaseSeat(executionId, options).record
+    }
     if (delivery.status === 'unknown') {
       executionStore.update(executionId, next => { if (next.seats.at(-1)?.status === 'held') next.status = 'waiting-verification' })
       return executionStore.getById(executionId)
@@ -580,11 +589,10 @@ export async function syncExecution({
       if (!barrier.available) return executionStore.getById(executionId)
       const after = await gatherGate({ sessionController, agents, subagents, jobs, sessionId: record.sessionId, signal: abort })
       if (hasUnsettledActivity(after)) return executionStore.getById(executionId)
-      const release = executionStore.releaseSeat(executionId, {
+      return releaseRound({
         reason: 'prompt-rejected-confirmed-no-native-activity',
         evidence: { barrier, gate: after, deliveryId: delivery.id },
       })
-      return release.record
     }
 
     if (delivery.userSeq === null) return executionStore.getById(executionId)
@@ -598,12 +606,10 @@ export async function syncExecution({
       if (!after.settled) return executionStore.getById(executionId)
       if (after.evidence.turns.lastEnd.seq <= delivery.userSeq) return executionStore.getById(executionId)
       if (barrier.joined) continue
-      const release = executionStore.releaseSeat(executionId, {
+      return releaseRound({
         reason: delivery.superseded ? 'superseded-requirement' : 'settled:latest-root-turn-ended+no-background-activity+native-quiescence',
         evidence: { attempt, barrier, gate: after, turns: after.evidence.turns, deliveryId: delivery.id, superseded: delivery.superseded ?? null },
       })
-      // A stale round never counts as completion evidence, but it also does not
-      // block the ticket from running again under the new requirement.
     }
     return executionStore.getById(executionId)
   })

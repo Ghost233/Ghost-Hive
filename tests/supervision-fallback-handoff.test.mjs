@@ -165,6 +165,20 @@ function createNativeHost() {
   }
 }
 
+test('managed supervision includes native test receipts only from this session, worktree and branch', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sup-test-receipts-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const { record, registry, intake, worktree } = buildTargetFixture(root)
+  const run = { sessionId: record.sessionId, branch: record.branch, cwd: record.worktreePath, rootCallId: 'call-1',
+    commandDigest: 'a'.repeat(64), head: 'b'.repeat(40), callSeq: 12, exitCode: 0 }
+  record.testRuns = [run, { ...run, sessionId: 'other' }, { ...run, cwd: root }, { ...run, branch: 'other' },
+    { ...run, callSeq: 15, rootCallId: 'call-2', exitCode: 1 }]
+  const { target } = buildManagedSupervisionTarget({ record, intake, worktree, workspaceRegistry: registry })
+  const tests = target.evidenceContext.progress.tests
+  assert.deepEqual(tests.map(item => [item.callSeq, item.head, item.exitCode]), [[12, run.head, 0], [15, run.head, 1]])
+  assert.ok(tests.every(item => !Object.hasOwn(item, 'commandDigest')))
+})
+
 test('explicitSupervisionAnomalies selects deterministic receipt contradictions, not ordinary active work', t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hive119-explicit-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))

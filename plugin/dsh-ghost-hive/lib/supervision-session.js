@@ -122,7 +122,12 @@ export function buildManagedSupervisionTarget({ record, intake = null, worktree 
     progress: {
       status: record.status ?? null,
       deliveries: (Array.isArray(record.deliveries) ? record.deliveries : []).slice(-8).map(item => ({ id: item?.id ?? null, status: item?.status ?? null, endKind: item?.endKind ?? null, endSeq: item?.endSeq ?? null })),
-      tests: (Array.isArray(record.tests) ? record.tests : []).slice(-8).map(item => ({ name: item?.name ?? null, status: item?.status ?? item?.outcome ?? null })),
+      // Keep the candidate and native sequence visible to supervision and Sol.
+      // A previous executor or another checkout cannot substantiate this work.
+      tests: Array.isArray(record.testRuns)
+        ? record.testRuns.filter(run => run.sessionId === record.sessionId && run.cwd === record.worktreePath && run.branch === record.branch)
+          .slice(-8).map(({ callSeq, head, exitCode }) => ({ callSeq, head, exitCode }))
+        : (Array.isArray(record.tests) ? record.tests : []).slice(-8).map(item => ({ name: item?.name ?? null, status: item?.status ?? item?.outcome ?? null })),
     },
   }
   return { error: null, target: { id: record.issueKey, role: 'executor', sessionId: record.sessionId, workspaceId: workspace.id, path: rootReal, requirement, evidenceContext } }

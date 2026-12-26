@@ -351,6 +351,46 @@ test('a workspace that cannot account the session fails the dispatch instead of 
   assert.equal(record.seats.at(-1).status, 'held')
 })
 
+test('a passive context notice does not hold a completed seat, queued and steering work still do', async t => {
+  const deps = makeDeps(t)
+  const controller = deps.sessionController
+  controller.setNextPromptMode('hold')
+  const record = await deps.dispatch()
+  controller.finishTurn(record.sessionId)
+  const session = controller.sessions.get(record.sessionId)
+  const context = { id: 'diagnosis', placement: 'context', content: [{ type: 'text', text: 'notice' }] }
+  for (const placement of ['queued', 'steering', 'unknown']) {
+    session.state.queue = [context, { id: 'work', placement }]
+    assert.equal((await deps.sync()).seats.at(-1).status, 'held')
+  }
+  session.state.queue = [context]
+  const seat = (await deps.sync()).seats.at(-1)
+  assert.equal(seat.status, 'released')
+  assert.equal((await deps.sync()).seats.at(-1).releaseCount, 1)
+  assert.deepEqual(session.state.queue, [context])
+})
+
+test('a settled delivery stops after one release and cannot release a replacement seat during the barrier', async t => {
+  for (const replace of [false, true]) {
+    const deps = makeDeps(t)
+    deps.sessionController.setNextPromptMode('hold')
+    const row = await deps.dispatch()
+    deps.sessionController.finishTurn(row.sessionId)
+    let joins = 0
+    deps.subagents.waitForTreeWork = async () => {
+      if (++joins === 1 && replace) {
+        deps.executionStore.releaseSeat(row.id, { reason: 'released elsewhere' })
+        deps.executionStore.acquireSeat({ space: deps.space, intake: deps.intake, slot: deps.slotFor('slot-next') })
+      }
+      return false
+    }
+    const result = await deps.sync()
+    assert.equal(result.seats.at(-1).status, replace ? 'held' : 'released')
+    assert.equal(result.seats[0].duplicateReleaseAttempts, 0)
+    assert.equal(joins, 1)
+  }
+})
+
 test('a pending answer keeps the seat; the completed turn releases it exactly once', async (t) => {
   const deps = makeDeps(t)
   deps.sessionController.setNextPromptMode('hold')
