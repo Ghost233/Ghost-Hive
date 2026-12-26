@@ -7,7 +7,7 @@ import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { Remote, RemoteError, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import { allSpaceRepos, repositoryKey } from './multi-repo.js'
-import { inspectRepository, validateDevBranch } from './inspect.js'
+import { assertWorkspaceRoot, inspectRepository, validateDevBranch } from './inspect.js'
 import { SPACE_COLORS, SPACE_ICONS } from './store.js'
 import { boardQueueOf, buildBoardSnapshot, BOARD_SUPERVISION_UNAVAILABLE } from './board.js'
 import { stopManagedIssue, continueManagedIssue } from './board-control.js'
@@ -165,9 +165,7 @@ async function inspectWorkspaceForBinding(workspace, devBranch, signal) {
     listWorkspaceBranches(workspace.path),
   ])
   signal?.throwIfAborted()
-  if (gitFacts.gitRoot !== fs.realpathSync(workspace.path)) {
-    throw new Error(`工作区必须位于 Git 仓库根目录：${gitFacts.gitRoot}`)
-  }
+  assertWorkspaceRoot(workspace, gitFacts)
   return { ...gitFacts, branches, devBranch: branch }
 }
 
@@ -178,9 +176,7 @@ async function inspectWorkspaceForCoordination(workspace, devBranch, signal) {
     listWorkspaceBranches(workspace.path),
   ])
   signal?.throwIfAborted()
-  if (gitFacts.gitRoot !== fs.realpathSync(workspace.path)) {
-    throw new Error(`工作区必须位于 Git 仓库根目录：${gitFacts.gitRoot}`)
-  }
+  assertWorkspaceRoot(workspace, gitFacts)
   if (gitFacts.empty) return { ...gitFacts, branches, devBranch: null }
   if (typeof devBranch !== 'string' || devBranch.trim() === '') {
     throw new Error('已有提交的协调工作区仍必须提供已有开发分支 devBranch；只有空仓库可免分支绑定。')
@@ -194,9 +190,7 @@ async function inspectWorkspaceForPromotion(workspace, signal) {
   signal?.throwIfAborted()
   const gitFacts = await inspectRepository(workspace.path)
   signal?.throwIfAborted()
-  if (gitFacts.gitRoot !== fs.realpathSync(workspace.path)) {
-    throw new Error(`工作区必须位于 Git 仓库根目录：${gitFacts.gitRoot}`)
-  }
+  assertWorkspaceRoot(workspace, gitFacts)
   return gitFacts
 }
 
@@ -627,9 +621,7 @@ export class HiveRemoteService extends TypertRemoteService {
         listWorkspaceBranches(workspace.path),
       ])
       signal?.throwIfAborted()
-      if (gitFacts.gitRoot !== fs.realpathSync(workspace.path)) {
-        throw new Error(`工作区必须位于 Git 仓库根目录：${gitFacts.gitRoot}`)
-      }
+      assertWorkspaceRoot(workspace, gitFacts)
       return { ...gitFacts, branches }
     } catch (error) { throw toRemoteError(error) }
   }

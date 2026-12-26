@@ -261,6 +261,12 @@ export async function validateDevBranch(repoPath, branchName, { exec = execFileA
   throw new InspectionError('DEV_BRANCH_NOT_FOUND', `本地和已有远端跟踪分支中都不存在开发分支「${name}」。`)
 }
 
+export function assertWorkspaceRoot(workspace, gitFacts) {
+  if (gitFacts.gitRoot !== fs.realpathSync(workspace.path)) {
+    throw new Error(`工作区必须位于 Git 仓库根目录：${gitFacts.gitRoot}`)
+  }
+}
+
 export async function inspectRepository(repoPath, { exec = execFileAsync, env = process.env, ghPath = 'gh' } = {}) {
   const top = await gitText(exec, repoPath, ['rev-parse', '--show-toplevel'])
   if (!top.ok || !top.stdout) throw new InspectionError('NOT_A_GIT_REPOSITORY', `工作区不是 Git 仓库：${repoPath}`)

@@ -6,7 +6,7 @@ import { promisify } from 'node:util'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { dshPath } from '@deepseek-ai/dsh-home-paths'
 import { openHiveStore } from './lib/store.js'
-import { inspectRepository, validateDevBranch, resolveGitHubCommandEnv } from './lib/inspect.js'
+import { assertWorkspaceRoot, inspectRepository, validateDevBranch, resolveGitHubCommandEnv } from './lib/inspect.js'
 import { displayRepository, resolveIssueOwner, allSpaceRepos, repositoryKey } from './lib/multi-repo.js'
 import { openIntakeStore } from './lib/intake-store.js'
 import { executeTakeover, executeProgressQuery, analyzeModelConfigurationIntent, assertModelConfigurationAuthority, assertSpaceManagerSession, assertSpaceMainSession, findCallerRepos, assertMainSessionHeader, executeScopeAdjustment, executeExternalChangeCheck } from './lib/intake.js'
@@ -281,18 +281,14 @@ async function inspectWorkspaceRepo(workspace, devBranch, signal) {
     validateDevBranch(workspace.path, devBranch),
   ])
   signal?.throwIfAborted()
-  if (gitFacts.gitRoot !== fs.realpathSync(workspace.path)) {
-    throw new Error(`工作区必须位于 Git 仓库根目录：${gitFacts.gitRoot}`)
-  }
+  assertWorkspaceRoot(workspace, gitFacts)
   return { ...gitFacts, devBranch: branch }
 }
 async function inspectCoordinationWorkspaceRepo(workspace, devBranch, signal) {
   signal?.throwIfAborted()
   const gitFacts = await inspectRepository(workspace.path)
   signal?.throwIfAborted()
-  if (gitFacts.gitRoot !== fs.realpathSync(workspace.path)) {
-    throw new Error(`工作区必须位于 Git 仓库根目录：${gitFacts.gitRoot}`)
-  }
+  assertWorkspaceRoot(workspace, gitFacts)
   if (gitFacts.empty) return { ...gitFacts, devBranch: null }
   if (typeof devBranch !== 'string' || devBranch.trim() === '') {
     throw new Error('已有提交的协调工作区仍必须提供已有开发分支 devBranch；只有空仓库可免分支绑定。')
@@ -305,9 +301,7 @@ async function inspectPromotedWorkspaceRepo(workspace, signal) {
   signal?.throwIfAborted()
   const gitFacts = await inspectRepository(workspace.path)
   signal?.throwIfAborted()
-  if (gitFacts.gitRoot !== fs.realpathSync(workspace.path)) {
-    throw new Error(`工作区必须位于 Git 仓库根目录：${gitFacts.gitRoot}`)
-  }
+  assertWorkspaceRoot(workspace, gitFacts)
   return gitFacts
 }
 function renderDependencyDetails(item) {

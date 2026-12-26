@@ -861,13 +861,7 @@ export function createRepoDescriptionService({
     const skipped = []
     for (const repo of effective) {
       if (space.homeRepoMode && space.homeRepo && repo.workspaceId === space.homeRepo.workspaceId) {
-        skipped.push({
-          ...baseView(space, repo),
-          owner: ownerView(repo),
-          status: 'skipped',
-          skipped: true,
-          reason: '协调仓不生成仓库说明。',
-        })
+        skipped.push(coordinationView(space))
         continue
       }
       assertAuthorizedSource(space, repo, fromSessionId)

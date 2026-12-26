@@ -80,15 +80,7 @@ function versionOf(clause) {
   return null
 }
 
-/**
- * Read explicit delivery conditions from the original issue body.
- * Only lines/clauses that name a real blockedBy reference and a blocking condition are used;
- * plain collaboration/integration mentions are never inferred as blockers.
- */
-export function parseDependencyConditions(body, { baseRef = null, dependencies = [] } = {}) {
-  const dependencyKeys = new Set(dependencies)
-  const conditions = []
-  const seen = new Set()
+function* unfencedLines(body) {
   let fence = null
   for (const rawLine of String(body ?? '').split(/\r?\n/)) {
     const fenceMatch = FENCE_RE.exec(rawLine)
@@ -99,6 +91,20 @@ export function parseDependencyConditions(body, { baseRef = null, dependencies =
       continue
     }
     if (fence) continue
+    yield rawLine
+  }
+}
+
+/**
+ * Read explicit delivery conditions from the original issue body.
+ * Only lines/clauses that name a real blockedBy reference and a blocking condition are used;
+ * plain collaboration/integration mentions are never inferred as blockers.
+ */
+export function parseDependencyConditions(body, { baseRef = null, dependencies = [] } = {}) {
+  const dependencyKeys = new Set(dependencies)
+  const conditions = []
+  const seen = new Set()
+  for (const rawLine of unfencedLines(body)) {
     // Hive-Artifact / Hive-Requires are structured declarations parsed separately by
     // parseArtifactMetadata. Their lines are never natural-language delivery conditions.
     if (DECLARATION_RE.test(rawLine) || REQUIREMENT_RE.test(rawLine)) continue
@@ -201,16 +207,7 @@ export function parseArtifactMetadata(body) {
   const declarations = []
   const requirements = []
   const errors = []
-  let fence = null
-  for (const line of String(body ?? '').split(/\r?\n/)) {
-    const fenceMatch = FENCE_RE.exec(line)
-    if (fenceMatch) {
-      const marker = fenceMatch[1][0]
-      if (!fence) fence = marker
-      else if (fence === marker) fence = null
-      continue
-    }
-    if (fence) continue
+  for (const line of unfencedLines(body)) {
     const declaration = DECLARATION_RE.exec(line)
     if (declaration) {
       const { fields, bad } = parseFields(declaration[1])
@@ -437,19 +434,10 @@ const REQUIRED_ACCEPTANCE_SECTION_RE = /验收|交付条件|完成条件|definit
 
 /** Only unchecked items inside explicit required acceptance sections are unmet delivery gates. */
 function uncheckedRequiredAcceptance(body) {
-  let fence = null
   let optionalLevel = null
   let requiredLevel = 0
   const unchecked = []
-  for (const rawLine of String(body ?? '').split(/\r?\n/)) {
-    const fenceMatch = FENCE_RE.exec(rawLine)
-    if (fenceMatch) {
-      const marker = fenceMatch[1][0]
-      if (!fence) fence = marker
-      else if (fence === marker) fence = null
-      continue
-    }
-    if (fence) continue
+  for (const rawLine of unfencedLines(body)) {
     const heading = /^(#{1,6})\s+(.+?)\s*#*\s*$/.exec(rawLine)
     if (heading) {
       const level = heading[1].length
