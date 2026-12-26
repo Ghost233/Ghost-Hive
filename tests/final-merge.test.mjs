@@ -75,6 +75,7 @@ function makeIntake(overrides = {}) {
     number: 38,
     url: 'https://github.com/acme-org/service/issues/38',
     title: 'T37 deliver approved final candidate',
+    bodyExcerpt: '完成后要求正式合入。', bodyTruncated: false,
     labels: ['hive', 'release'],
     takeover: { state: 'taken-over', takenOverAt: '2026-12-21T10:00:00.000Z', sessionId: 'session-main-1', model: null },
     startIntent: { requested: true, requestedAt: '2026-12-21T10:00:01.000Z', sessionId: 'session-main-1', model: null },
@@ -305,7 +306,7 @@ async function makeScene(t, { adapterOptions = {} } = {}) {
   intakeStore.takeOver({
     space,
     ref: { repoKey: intake.repoKey, host: intake.host, owner: intake.owner, repo: intake.repo, number: intake.number },
-    issue: { url: intake.url, title: intake.title, state: 'OPEN', labels: intake.labels, bodyExcerpt: '', bodyTruncated: false, updatedAt: null },
+    issue: { url: intake.url, title: intake.title, state: 'OPEN', labels: intake.labels, bodyExcerpt: intake.bodyExcerpt, bodyTruncated: false, updatedAt: null },
     sessionId: 'session-main-1',
     startRequested: true,
   })
@@ -454,6 +455,22 @@ function makePrAdapter({ remote, registry }) {
     },
   }
 }
+test('direct approval and merge always enforce the original deliverable', async t => {
+  const scene = await makeScene(t)
+  await commitFile(scene.worktree, 'feature.js', 'export const ok = true\n', 'feat: candidate')
+  await scene.passReviewAt()
+  await scene.deliverFinalPr()
+  const adapter = scene.adapterFor()
+  for (const body of ['仅需 PR。', '仅需调研报告。', '禁止直接合入。', '']) {
+    const overrides = { intake: { ...scene.intake, baseline: { body, bodyTruncated: false } } }
+    const code = body ? 'MERGE_NOT_REQUIRED_BY_REQUIREMENT' : 'ORIGINAL_REQUIREMENT_UNREADABLE'
+    await assert.rejects(scene.approve(adapter, { overrides }), { code })
+    await assert.rejects(scene.merge(adapter, { overrides }), { code })
+  }
+  assert.equal(adapter.calls.merge.length, 0)
+  assert.equal(adapter.calls.closeIssue.length, 0)
+})
+
 test('FM-1 明确批准绑定精确候选与正式目标（原生用户回合 + 已核实账号）；重复批准幂等复用', async t => {
   const scene = await makeScene(t)
   const candidate = await commitFile(scene.worktree, 'feature.js', 'export const ok = true\n', 'feat: candidate')

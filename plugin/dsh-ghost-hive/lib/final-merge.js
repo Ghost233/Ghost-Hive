@@ -7,6 +7,7 @@ import { findCallerRepos, assertSpaceMainSession } from './intake.js'
 import { directBusinessRepo } from './standalone/model.js'
 import { recheckBusinessDelivery } from './main-target.js'
 import { attributeClose, maxEventId, streamIncomplete } from './integration-settle.js'
+import { parseDeliveryRequirements, originalDeliveryOriginal } from './delivery-requirements.js'
 import {
   ReleaseError,
   readCandidate,
@@ -21,6 +22,51 @@ import {
 
 const execFileAsync = promisify(execFile)
 const finalMergeChains = new Map()
+
+/**
+ * Read one intake's confirmed ORIGINAL requirement text (takeover baseline). Live
+ * edits never replace it. Missing/truncated/empty snapshots fail closed.
+ */
+export function singleOriginalRequirement(intake) {
+  const original = originalDeliveryOriginal(intake)
+  if (!original) return { ok: false, reason: 'ORIGINAL_REQUIREMENT_UNREADABLE', gap: '原单原始正文快照缺失、截断或为空，无法核实交付要求；缺失或不可读不越权合入或关单。', requirement: null }
+  let requirement
+  try { requirement = parseDeliveryRequirements(original.body) } catch (error) {
+    return { ok: false, reason: 'ORIGINAL_REQUIREMENT_UNREADABLE', gap: '原单交付要求解析失败（' + String(error?.message ?? error).slice(0, 160) + '）；不越权合入或关单。', requirement: null }
+  }
+  if (!requirement || typeof requirement !== 'object' || !requirement.merge || typeof requirement.merge.required !== 'boolean') {
+    return { ok: false, reason: 'ORIGINAL_REQUIREMENT_UNREADABLE', gap: '原单交付要求解析结果不完整，无法确认验收类型；不越权合入或关单。', requirement: null }
+  }
+  return { ok: true, requirement, requirementBody: original.body }
+}
+
+/** Formal merge whitelist: only an explicit merge deliverable on the original issue may be merged/closed via the merge path. */
+export function singleMergeRequirementCheck(intake) {
+  const parsed = singleOriginalRequirement(intake)
+  if (!parsed.ok) return { allow: false, reason: parsed.reason, gap: parsed.gap, requirement: null }
+  const requirement = parsed.requirement
+  if (requirement.deliverable === 'merge' && requirement.merge.required === true) return { allow: true, requirement }
+  const gap = requirement.deliverable === 'report'
+    ? '原单仅要求调研报告，不要求正式合入；零合入、不关单。'
+    : requirement.deliverable === 'pr'
+      ? '原单仅要求 PR，不要求正式合入；零合入、不关单。'
+      : '原单未要求正式合入（验收类型 ' + String(requirement.deliverable ?? '未明确') + '）；零合入、不关单。'
+  return { allow: false, reason: 'MERGE_NOT_REQUIRED_BY_REQUIREMENT', gap, requirement }
+}
+
+/** Direct final PR is only for code deliverables (PR or formal merge). Report-only or unclear originals are refused. */
+export function singleDirectPrRequirementCheck(intake) {
+  const parsed = singleOriginalRequirement(intake)
+  if (!parsed.ok) return { allow: false, reason: parsed.reason, gap: parsed.gap, requirement: null }
+  const requirement = parsed.requirement
+  const mergeOk = requirement.deliverable === 'merge' && requirement.merge.required === true
+  const prOk = requirement.deliverable === 'pr' && requirement.pr?.required === true && requirement.merge.required !== true
+  if (mergeOk || prOk) return { allow: true, requirement }
+  const gap = requirement.deliverable === 'report'
+    ? '原单仅要求调研报告，无需代码 PR；不直提最终 PR。'
+    : '原单未要求 PR 或正式合入（验收类型 ' + String(requirement.deliverable ?? '未明确') + '）；不直提最终 PR。'
+  return { allow: false, reason: 'DIRECT_PR_NOT_REQUIRED_BY_REQUIREMENT', gap, requirement }
+}
 
 export const APPROVAL_FORMAT_TEXT = '批准合入 repo=<host/owner/repo> target=<branch> candidate=<完整40或64位SHA>'
 
@@ -175,6 +221,8 @@ export async function approveFinalMerge({
 }) {
   if (!finalMergeStore || typeof finalMergeStore.approve !== 'function') throw new ReleaseError('FINAL_MERGE_STORE_REQUIRED', '缺少最终合入登记入口。')
   assertMergeAdapterContract(mergeAdapter)
+  const requirementGate = singleMergeRequirementCheck(intake)
+  if (!requirementGate.allow) throw new ReleaseError(requirementGate.reason, requirementGate.gap)
   const repo = assertScopeGates({ space, intake, intakeStore, executionStore, releaseStore, iterationStore })
   const expectedLogin = assertVerifiedAccount(repo)
   const boundTarget = resolveTargetBinding({ space, repo, targetBranch: repo.devBranch?.name ?? '' })
@@ -472,6 +520,8 @@ export async function mergeApprovedFinal({
   if (!finalMergeStore || typeof finalMergeStore.getActiveByIssue !== 'function') throw new ReleaseError('FINAL_MERGE_STORE_REQUIRED', '缺少最终合入登记入口。')
   assertMergeAdapterContract(mergeAdapter)
   assertIssueAdapterContract(issueAdapter)
+  const requirementGate = singleMergeRequirementCheck(intake)
+  if (!requirementGate.allow) throw new ReleaseError(requirementGate.reason, requirementGate.gap)
   const repo = assertScopeGates({ space, intake, intakeStore, executionStore, releaseStore, iterationStore })
   const boundTarget = resolveTargetBinding({ space, repo, targetBranch })
   const remoteName = typeof repo.remote.name === 'string' && repo.remote.name.trim() !== '' ? repo.remote.name.trim() : 'origin'

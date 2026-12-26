@@ -76,6 +76,7 @@ function makeIntake(overrides = {}) {
     number: 38,
     url: 'https://github.com/acme-org/service/issues/38',
     title: 'T37 deliver approved final candidate',
+    bodyExcerpt: '完成后要求正式合入。', bodyTruncated: false,
     labels: ['hive', 'release'],
     takeover: { state: 'taken-over', takenOverAt: '2026-12-21T10:00:00.000Z', sessionId: 'session-main-1', model: null },
     startIntent: { requested: true, requestedAt: '2026-12-21T10:00:01.000Z', sessionId: 'session-main-1', model: null },
@@ -306,7 +307,7 @@ async function makeScene(t, { adapterOptions = {} } = {}) {
   intakeStore.takeOver({
     space,
     ref: { repoKey: intake.repoKey, host: intake.host, owner: intake.owner, repo: intake.repo, number: intake.number },
-    issue: { url: intake.url, title: intake.title, state: 'OPEN', labels: intake.labels, bodyExcerpt: '', bodyTruncated: false, updatedAt: null },
+    issue: { url: intake.url, title: intake.title, state: 'OPEN', labels: intake.labels, bodyExcerpt: intake.bodyExcerpt, bodyTruncated: false, updatedAt: null },
     sessionId: 'session-main-1',
     startRequested: true,
   })
@@ -504,7 +505,7 @@ async function addIssue(scene, t, { number = 39, branch = 'issue/39-release', st
   scene.intakeStore.takeOver({
     space: scene.space,
     ref: { repoKey: intake.repoKey, host: intake.host, owner: intake.owner, repo: intake.repo, number },
-    issue: { url: intake.url, title: intake.title, state: 'OPEN', labels: intake.labels, bodyExcerpt: '', bodyTruncated: false, updatedAt: null },
+    issue: { url: intake.url, title: intake.title, state: 'OPEN', labels: intake.labels, bodyExcerpt: intake.bodyExcerpt, bodyTruncated: false, updatedAt: null },
     sessionId: 'session-main-1',
     startRequested: true,
   })

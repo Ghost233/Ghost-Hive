@@ -264,7 +264,7 @@ function readPolicySafely(policyStore) {
   } catch { return null }
 }
 
-function verifyReleaseRecords({ releaseDeployStore, policyStore, space, repoKey, mainKey, boundTarget, reqIssueKeys, allowedCommits, action, target }) {
+export function verifyReleaseRecords({ releaseDeployStore, policyStore, space, repoKey, mainKey, boundTarget, reqIssueKeys, allowedCommits, action, target }) {
   if (target === null || target === undefined || String(target).trim() === '') return { ok: false, reason: action + '-target-unresolved' }
   const targetBranch = String(boundTarget ?? '').trim()
   if (targetBranch === '') return { ok: false, reason: action + '-target-branch-missing' }

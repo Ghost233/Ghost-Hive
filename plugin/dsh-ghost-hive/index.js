@@ -63,7 +63,8 @@ import { openMergeConflictStore } from './lib/merge-conflict-store.js'
 import { decideMergeConflict, resolveMergeConflict } from './lib/merge-conflict.js'
 import { reviewEvidenceGate } from './lib/review.js'
 import { openReleaseStore } from './lib/release-store.js'
-import { approveFinalMergeFromNative, mergeApprovedFinal } from './lib/final-merge.js'
+import { approveFinalMergeFromNative, mergeApprovedFinal, singleMergeRequirementCheck, singleDirectPrRequirementCheck } from './lib/final-merge.js'
+import { verifyReleaseRecords } from './lib/main-acceptance.js'
 import { approveRepoDeliveryFromNative, deliverApprovedRepo, settleMainIssue, resolveMainTarget, parseMainReceiptDirective } from './lib/main-settle.js'
 import { openSuggestionStore } from './lib/suggestions/store.js'
 import { createSuggestionService } from './lib/suggestions/service.js'
@@ -1246,9 +1247,13 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   }
 
   const beforeMergeSingle = ({ intake }) => {
+    // #184 review #3: an independent issue may only enter the formal merge path when its
+    // ORIGINAL requirement asks for formal merge. PR-only / report-only / unreadable never merge.
+    const requirementGate = singleMergeRequirementCheck(intake)
+    if (!requirementGate.allow) return { allow: false, reason: requirementGate.reason, gap: requirementGate.gap, requirement: requirementGate.requirement ?? null }
     const references = preMergeRefsForSingle(intake)
     const records = evaluatePreMergeReadiness({ workStore: workRecordStore, references, spaceId: intake?.spaceId ?? null })
-    if (records.ready) return { allow: true, records, readiness: records }
+    if (records.ready) return { allow: true, records, readiness: records, requirement: requirementGate.requirement }
     return { allow: false, reason: 'DELIVERY_RECORDS_REQUIRED', records, readiness: records, gap: '合入前必要工作记录尚未核实；零合入，补齐后接续。', pending: records.pending }
   }
   const beforeMergeIteration = ({ trusted, repoKey }) => {
@@ -1261,13 +1266,70 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     ...derivedTargets.filter(Boolean),
     ...outstandingReceiptTargets({ workStore: workRecordStore, references, spaceId }),
   ].map(item => [item.action + '|' + item.receiptId + '|' + item.reference, item])).values()]
-  const beforeCloseSingle = ({ intake, record }) => {
+  // #183/#184: before closing a standalone formal merge, verify every publish/deploy action
+  // the ORIGINAL issue required against a real verified release/deploy record for the merged
+  // candidate and current authorization. Missing, stale, forbidden or unapproved actions
+  // keep the main issue open (fail closed); report/PR issues never gain these conditions.
+  const singleReleaseGate = (intake, record, requirement, fallbackSpace = null) => {
+    const mainKey = intake.repoKey + '#' + intake.number
+    const space = fallbackSpace ?? store.getSpace(intake.spaceId)
+    const repoBinding = space ? allSpaceRepos(space).find(item => repositoryKey(item) === intake.repoKey) ?? null : null
+    const boundTarget = String(repoBinding?.devBranch?.name ?? '').trim()
+    const allowedCommits = new Set([record?.approval?.candidateCommit, record?.merge?.headAfter].filter(value => typeof value === 'string' && /^[a-f0-9]{40,64}$/.test(value)))
+    const plannedKeys = (Array.isArray(intake?.plan?.items) ? intake.plan.items : [])
+      .filter(item => item?.role === 'child' && item.included === true && item.cancelled !== true && item.repoKey === intake.repoKey && typeof item.key === 'string')
+      .map(item => item.key)
+    const reqIssueKeys = new Set([mainKey, ...plannedKeys])
+    const obligations = []
+    for (const action of ['publish', 'deploy']) {
+      const required = action === 'publish' ? requirement?.publish : requirement?.deploy
+      if (!required?.required) continue
+      const target = required.target ?? null
+      const checked = verifyReleaseRecords({
+        releaseDeployStore, policyStore: startAuthorizationStore, space, repoKey: intake.repoKey, mainKey, boundTarget, reqIssueKeys, allowedCommits, action, target,
+      })
+      if (!checked.ok) {
+        const what = action === 'publish' ? '发布标签为 ' + String(target ?? '（未写明）') + ' 的 Release' : '部署到 ' + String(target ?? '（未写明）') + ' 环境'
+        return {
+          ok: false, reason: checked.reason,
+          gap: '原单要求' + what + '，但尚未取得与已合入候选匹配的已核实回执或当前授权未就绪（' + checked.reason + '）；保留合入事实，不关单。',
+          release: { action, target, reason: checked.reason },
+          pending: [{ kind: 'release-receipt', reference: mainKey, repoKey: intake.repoKey, action, target, status: 'missing', detail: checked.reason, gap: what + ' 缺少已核实回执或当前授权（' + checked.reason + '）。' }],
+        }
+      }
+      obligations.push({ action, target: checked.target, recordId: checked.recordId, candidateCommit: checked.candidateCommit, receipt: checked.receipt })
+    }
+    return { ok: true, obligations }
+  }
+  const singleReceiptTargets = (intake, record, derived, obligations) => {
+    const reference = intake.repoKey + '#' + intake.number
+    const targets = []
+    if (derived) targets.push({ reference: derived.reference, action: 'merge', receiptId: derived.receiptId, repoKey: record.repoKey })
+    for (const obligation of obligations) {
+      const action = obligation.action === 'publish' ? 'release' : 'deploy'
+      const releaseDerived = deriveActionReceipt(action, {
+        ok: true, state: 'verified', action: obligation.action, operationId: obligation.recordId, receipt: obligation.receipt,
+        requirement: { issueKey: obligation.receipt.issueKey, required: true, target: obligation.target },
+      })
+      targets.push({ reference: releaseDerived?.reference ?? reference, action, receiptId: releaseDerived?.receiptId, repoKey: intake.repoKey })
+    }
+    return receiptTargets(targets, [reference], intake.spaceId)
+  }
+  const beforeCloseSingle = ({ intake, record, space = null }) => {
+    const reference = intake.repoKey + '#' + intake.number
+    const requirementGate = singleMergeRequirementCheck(intake)
+    if (!requirementGate.allow) return { allow: false, reason: requirementGate.reason, gap: requirementGate.gap, requirement: requirementGate.requirement ?? null }
+    const releaseGate = singleReleaseGate(intake, record, requirementGate.requirement, space)
+    if (!releaseGate.ok) return { allow: false, reason: releaseGate.reason, gap: releaseGate.gap, release: releaseGate.release, pending: releaseGate.pending, readiness: { ready: false, status: 'pending', expected: 0, verified: 0, receipts: [], pending: releaseGate.pending, release: releaseGate.release } }
     const derived = deriveActionReceipt('merge', { merged: true, held: false, record })
-    const targets = receiptTargets(derived ? [{ reference: derived.reference, action: 'merge', receiptId: derived.receiptId, repoKey: record.repoKey }] : [], [intake.repoKey + '#' + intake.number], intake.spaceId)
-    const receipts = evaluateReceiptReadiness({ workStore: workRecordStore, receipts: targets, spaceId: intake.spaceId })
-    if (receipts.ready && targets.length > 0) return { allow: true, receipts, readiness: receipts }
-    if (receipts.ready) return { allow: false, reason: 'DELIVERY_RECEIPT_REQUIRED', receipts, readiness: receipts, gap: '真实合入记录缺少可导出的动作回执标识；保留成功事实，不关单。', pending: [{ kind: 'action-receipt', reference: intake.repoKey + '#' + intake.number, action: 'merge', status: 'missing', gap: '无法从已确认合入记录导出回执标识。' }] }
-    return { allow: false, reason: 'DELIVERY_RECEIPT_REQUIRED', receipts, readiness: receipts, gap: '真实合入已确认，但必要动作回执尚未存档；保留成功事实，不重放合入、不关单，补齐回执后接续。', pending: receipts.pending }
+    if (!derived) {
+      const receipts = evaluateReceiptReadiness({ workStore: workRecordStore, receipts: [], spaceId: intake.spaceId })
+      return { allow: false, reason: 'DELIVERY_RECEIPT_REQUIRED', receipts, readiness: receipts, gap: '真实合入记录缺少可导出的动作回执标识；保留成功事实，不关单。', pending: [{ kind: 'action-receipt', reference, action: 'merge', status: 'missing', gap: '无法从已确认合入记录导出回执标识。' }] }
+    }
+    const unique = singleReceiptTargets(intake, record, derived, releaseGate.obligations)
+    const receipts = evaluateReceiptReadiness({ workStore: workRecordStore, receipts: unique, spaceId: intake.spaceId })
+    if (receipts.ready && unique.length > 0) return { allow: true, receipts, readiness: receipts }
+    return { allow: false, reason: 'DELIVERY_RECEIPT_REQUIRED', receipts, readiness: receipts, gap: '真实交付已确认，但必要动作回执（合入/发布/部署）尚未存档；保留成功事实，不重放动作、不关单，补齐回执后接续。', pending: receipts.pending }
   }
   const beforeCloseIteration = ({ trusted, acceptanceByRepo = null }) => {
     const mainKey = trusted?.repoKey + '#' + trusted?.number
@@ -1347,14 +1409,40 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     }
     const preMerge = evaluatePreMergeReadiness({ workStore: workRecordStore, references: preMergeRefsForSingle(intake), spaceId: intake.spaceId })
     const confirmed = Boolean(record && (record.status === 'merged' || record.status === 'closed') && record.merge?.headAfter)
+    // #184 review #3: the shared archive view used by delivery readiness and keyReporting
+    // must also verify original requirement + current publish/deploy authorization & receipts,
+    // so a historical stale merge proof never reports the standalone delivery as ready.
+    const requirementGate = singleMergeRequirementCheck(intake)
+    const remaining = []
+    const releaseObligations = []
+    let releaseOk = true
+    if (requirementGate.allow) {
+      const releaseGate = singleReleaseGate(intake, record, requirementGate.requirement, store.getSpace(intake.spaceId))
+      if (!releaseGate.ok) {
+        releaseOk = false
+        remaining.push(...(releaseGate.pending ?? []))
+      } else releaseObligations.push(...releaseGate.obligations)
+    } else {
+      releaseOk = false
+      remaining.push({ kind: 'requirement', reference, status: 'missing', gap: requirementGate.gap })
+    }
     const derived = confirmed ? deriveActionReceipt('merge', { merged: true, held: false, record }) : null
-    const targets = receiptTargets(derived ? [{ reference: derived.reference, action: 'merge', receiptId: derived.receiptId, repoKey: record.repoKey }] : [], [reference], intake.spaceId)
-    const receipts = derived ? evaluateReceiptReadiness({ workStore: workRecordStore, receipts: targets, spaceId: intake.spaceId }) : { ready: false, status: 'awaiting-merge', expected: 0, verified: 0, receipts: [], pending: [] }
+    const unique = singleReceiptTargets(intake, record, derived, releaseObligations)
+    let receipts = derived || unique.length > 0
+      ? evaluateReceiptReadiness({ workStore: workRecordStore, receipts: unique, spaceId: intake.spaceId })
+      : { ready: false, status: 'awaiting-merge', expected: 0, verified: 0, receipts: [], pending: [] }
+    if (!releaseOk || remaining.length > 0) {
+      receipts = {
+        ...receipts,
+        ready: false,
+        pending: [...(receipts.pending ?? []), ...remaining.filter(item => item.kind === 'release-receipt')],
+      }
+    }
     const deliveries = [{
       reference, repoKey: intake.repoKey, action: 'merge', status: confirmed ? 'merged' : (record?.status ?? 'pending'), recordId: record?.id ?? null,
       commit: confirmed ? record.merge.headAfter : null, prNumber: confirmed ? (record.merge.prNumber ?? null) : (record?.pendingWrite?.prNumber ?? null), url: confirmed ? (record.merge.prUrl ?? null) : null,
     }]
-    return { ...buildDeliveryReadiness({ scope: 'single', reference, preMerge, receipts, deliveries, closed: record?.status === 'closed' }), generatedAt: new Date().toISOString() }
+    return { ...buildDeliveryReadiness({ scope: 'single', reference, preMerge, receipts, deliveries, closed: record?.status === 'closed', remaining: remaining.filter(item => item.kind === 'requirement') }), generatedAt: new Date().toISOString(), deliverable: requirementGate.allow ? 'merge' : (requirement?.deliverable ?? 'unreadable') }
   }
   const iterationDeliveryReport = (intake, records = mainSettleStore.list().filter(item => item.spaceId === intake.spaceId && item.mainKey === intake.repoKey && item.mainNumber === intake.number)) => {
     const reference = intake.repoKey + '#' + intake.number
@@ -4158,6 +4246,9 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     async execute(args, exec) {
       const target = resolveFinalCandidateTarget({ store, intakeStore, workspaceRegistry: ctx.workspaceRegistry, agent: exec.agent, reference: args.main, requirePlan: false })
       if (!canActInSpace(target.space.id)) throw new Error('Hive 或该空间已暂停或停用，未直提最终 PR。')
+      // #184 review #3: report-only or unreadable original requirements never enter the code final-PR path.
+      const directGate = singleDirectPrRequirementCheck(target.intake)
+      if (!directGate.allow) throw Object.assign(new Error(directGate.gap), { code: directGate.reason })
       const requested = typeof args.target === 'string' && args.target.trim() !== '' ? args.target.trim() : (target.repoBinding?.devBranch?.name ?? '')
       const result = await requestFinalPr({
         space: target.space,
