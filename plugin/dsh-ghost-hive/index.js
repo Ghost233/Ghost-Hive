@@ -91,7 +91,7 @@ import { createExchangeService } from './lib/exchange.js'
 import { recoverIssueExecution } from './lib/recovery.js'
 import { handoverIssueExecution, authorizeHandoverActor } from './lib/handover/index.js'
 import { executeResearchDelivery } from './lib/research-delivery.js'
-import { executeRecordWork, readWorkRecords, renderWorkRecordResult, openWorkRecordStore } from './lib/work-record/index.js'
+import { executeRecordWork, readWorkRecords, recordActionReceipt, deriveActionReceipt, renderWorkRecordResult, openWorkRecordStore } from './lib/work-record/index.js'
 import { openManagedPollStore } from './lib/poll/store.js'
 import { createManagedPollService } from './lib/managed/poll-service.js'
 import { openDownstreamReworkStore } from './lib/downstream-rework-store.js'
@@ -1064,6 +1064,21 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     keepSessionIds: Array.isArray(config?.cleanupKeepSessionIds) ? config.cleanupKeepSessionIds : [],
     canActInSpace,
   })
+  // #210: after a host-verified successful action, append its own receipt record;
+  // failures remain best-effort and never rewrite or repeat the already successful action.
+  const appendActionReceipt = async (exec, action, result) => {
+    const derived = deriveActionReceipt(action, result)
+    if (!derived) return null
+    try {
+      return await recordActionReceipt({
+        ...derived,
+        listSpaces: () => store.listSpaces({ includeArchived: true }),
+        workspaceRegistry: svc('workspaceRegistry'), intakeStore, executionStore, reviewStore, adjudicateStore: adjudicationStore, jointSource,
+        workStore: workRecordStore, policy: config?.workRecordPolicy,
+        exec: execFileAsync, env: process.env, agent: exec?.agent,
+      })
+    } catch { return null }
+  }
   const cleanupAfterSettlement = async (space, intake, settlement) => {
     if (!cleanupStore || !settlement.settled || !canActInSpace(space.id)) return settlement
     try {
@@ -3409,11 +3424,13 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     async execute(args, exec) {
       const { space, intake } = resolveFinalCandidateTarget({ store, intakeStore, workspaceRegistry: ctx.workspaceRegistry, agent: exec.agent, reference: args.main, requirePlan: false })
       if (!canActInSpace(space.id)) throw new Error('Hive 或该空间已暂停或停用，未执行单仓交付。')
-      return mergeApprovedFinal({
+      const result = await mergeApprovedFinal({
         space, intake, intakeStore, executionStore, reviewStore, releaseStore, finalMergeStore,
         mergeAdapter: mergeAdapter(), issueAdapter: issueAdapter(), targetBranch: space.repo?.devBranch?.name,
         iterationStore, exec: execFileAsync, authorizationStore: startAuthorizationStore, authorizeMergeModel: mergeAuthorizationModel,
       })
+      await appendActionReceipt(exec, 'merge', result)
+      return result
     },
   }))
 
@@ -3474,7 +3491,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         space: target.space, intake: target.intake, agent: exec.agent, expectedRepoKey: target.intake.repoKey,
         workspaceRegistry: svc('workspaceRegistry'), sessionController: svc('sessionController'), intakeStore, signal: exec.signal,
       })
-      return mergeExecutionPr({
+      const result = await mergeExecutionPr({
         space: target.space,
         intake: target.intake,
         executionStore,
@@ -3490,6 +3507,8 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         exec: execFileAsync,
         env: process.env,
       })
+      await appendActionReceipt(exec, 'merge', result)
+      return result
     },
   }))
 
@@ -3739,11 +3758,13 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
           if (error?.code === 'PLAN_INCOMPLETE') error.message += ' 已批准的单仓直提 PR 请用 hive_merge_approved_final，main 填原工单。'
           throw error
         }
-        return deliverApprovedRepo({
+        const result = await deliverApprovedRepo({
           ...target, intakeStore, repoKey: args.repo.trim(),
           candidateStore, reviewStore, mainSettleStore,
           mergeAdapter: mergeAdapter(), issueAdapter: issueAdapter(), exec: execFileAsync, jointSource,
         })
+        await appendActionReceipt(exec, 'merge', result)
+        return result
       }
       const argMainRef = parseIssueReference(args.main)
       const draftMainRef = parseIssueReference(directive.basis.mainRaw)
@@ -3753,7 +3774,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         throw err
       }
       const { intake, space } = resolveMainTarget({ store, intakeStore, workspaceRegistry: ctx.workspaceRegistry, agent, reference: args.main })
-      return deliverApprovedRepo({
+      const result = await deliverApprovedRepo({
         space, intake, intakeStore, repoKey: directive.basis.repo,
         candidateStore, reviewStore, mainSettleStore,
         mergeAdapter: mergeAdapter(), issueAdapter: issueAdapter(), exec: execFileAsync, jointSource,
@@ -3767,6 +3788,8 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
           },
         },
       })
+      await appendActionReceipt(exec, 'merge', result)
+      return result
     },
   }))
 
@@ -3803,7 +3826,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     async execute(args, exec) {
       const agent = exec?.agent
       const resolved = releaseContext(args, agent)
-      return runReleaseAction({
+      const result = await runReleaseAction({
         action: 'publish', checkCurrent: resolved.checkCurrent,
         args,
         space: resolved.space,
@@ -3815,6 +3838,8 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         adapters: releaseAdapters,
         allSpaceRepos,
       })
+      await appendActionReceipt(exec, 'release', result)
+      return result
     },
   }))
   svc('tools').register(defineTool({
@@ -3835,7 +3860,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     async execute(args, exec) {
       const agent = exec?.agent
       const resolved = releaseContext(args, agent)
-      return runReleaseAction({
+      const result = await runReleaseAction({
         action: 'deploy', checkCurrent: resolved.checkCurrent,
         args,
         space: resolved.space,
@@ -3847,6 +3872,8 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         adapters: releaseAdapters,
         allSpaceRepos,
       })
+      await appendActionReceipt(exec, 'deploy', result)
+      return result
     },
   }))
   svc('tools').register(defineTool({
@@ -4588,13 +4615,16 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   // prohibition is host config (workRecordPolicy); the tool schema intentionally has no policy switch.
   svc('tools').register(defineTool({
     name: 'hive_record_work',
-    description: 'Append one sanitized, traceable work record comment to this already-managed issue only, then read the same issue back and verify the comment by receipt address, author and exact body. Allowed only for the current executor of this issue or the space manager; paused/archived spaces, explicit host prohibition (workRecordPolicy) and repository/GitHub permissions are checked first. Never edits the issue body, other issues, labels, state, closing or merging, and never posts an independent research/outward deliverable. Same sanitized content is idempotent; an uncertain or missing receipt is verified by reading before any retry and is never automatic proof.',
+    description: 'Append one sanitized, traceable role work record comment to this already-managed issue only, then read the same issue back and verify the comment by receipt address, author and exact body. Role identity is bound by host state: space manager, bound repository owner, current executor, reviewer with a submitted review round, or arbiter with a concluded adjudication. Each role has fixed duties and nodes (allocation/review/delivery/execution/oversight); every record needs public evidence as basis. Supervision/diagnostics anomalies and merge/release/deploy receipts are host-attested only and cannot be self-declared here. Paused/archived spaces, explicit host prohibition (workRecordPolicy) and repository/GitHub permissions are checked first. The comment never grants permission, changes requirements or redispatches work. Same sanitized content is idempotent; an uncertain or missing receipt is verified by reading before any retry and is never automatic proof.',
     parameters: {
       reference: { type: 'string', required: true, description: 'Full target issue reference already managed by this Hive space: owner/repo#N or https://github.com/owner/repo/issues/N' },
       title: { type: 'string', required: true, description: 'Short milestone/work-record title' },
       summary: { type: 'string', required: true, description: 'Key conclusion or decision summary; secrets are redacted before storage or upload' },
-      role: { type: 'string', description: 'Author role: execution (default), manager, owner, reviewer, arbiter, supervisor or diagnostician' },
-      kind: { type: 'string', description: 'Record kind: milestone (default), note, decision, finding, verification, review, arbitration, handoff or update' },
+      role: { type: 'string', description: 'Host-bound author role: manager, owner, execution, reviewer or arbiter (omitted = role bound to this session). supervisor/diagnostician cannot be self-declared; host records their verified anomalies only' },
+      kind: { type: 'string', description: 'Role duty kind: manager/owner may write milestone, note, decision, verification, handoff, update; execution milestone, note, decision, finding, verification, update, handoff; reviewer review, decision, finding, verification, note; arbiter arbitration, decision, review, verification, note. anomaly and receipt are host-only kinds' },
+      node: { type: 'string', description: 'Optional placement node within the role duty: allocation or delivery for manager/owner; review for reviewer/arbiter; execution for executor' },
+      reviewId: { type: 'string', description: 'Optional reviewer binding check: the review this issue actually recorded for this reviewer' },
+      adjudicationId: { type: 'string', description: 'Optional arbiter binding check: the adjudication this issue actually recorded for this arbiter' },
       tradeoffs: { type: 'array', items: { type: 'string' }, description: 'Key tradeoffs/choices (execution role requires at least one)' },
       version: { type: 'object', additionalProperties: false, properties: { branch: { type: 'string' }, commit: { type: 'string', description: '7-64 hex Git SHA' }, label: { type: 'string' } }, description: 'Code/version evidence; execution role requires branch, commit or label' },
       verification: { type: 'array', items: workVerificationSchema, description: 'Actual verification results; execution role requires at least one' },
@@ -4610,7 +4640,8 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     async execute(args, exec) {
       // Allowlist model fields first; trusted host policy/runtime objects are assigned last and cannot be overridden by args.
       const input = {
-        reference: args.reference, title: args.title, summary: args.summary, role: args.role, kind: args.kind,
+        reference: args.reference, title: args.title, summary: args.summary, role: args.role, kind: args.kind, node: args.node,
+        reviewId: args.reviewId, adjudicationId: args.adjudicationId,
         tradeoffs: args.tradeoffs, version: args.version, verification: args.verification, evidence: args.evidence,
         nextSteps: args.nextSteps, blockers: args.blockers, recordId: args.recordId,
       }
@@ -4618,7 +4649,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         ...input,
         listSpaces: () => store.listSpaces({ includeArchived: true }),
         workspaceRegistry: svc('workspaceRegistry'),
-        intakeStore, executionStore, workStore: workRecordStore,
+        intakeStore, executionStore, reviewStore, adjudicateStore: adjudicationStore, jointSource, workStore: workRecordStore,
         policy: config?.workRecordPolicy,
         exec: execFileAsync, env: process.env,
         agent: exec?.agent,
@@ -4627,7 +4658,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   }))
   svc('tools').register(defineTool({
     name: 'hive_read_work_records',
-    description: 'Read all comments on one already-managed issue together with local work-record states. Uses the real stored comment receipt (URL anchor), author and exact sanitized body to distinguish automatic records from same-account human comments or copies; a matching marker without a trusted receipt is reported as an unconfirmed candidate, not automatic. Raw human comment bodies are redacted before return. Readback does not write comments.',
+    description: 'Read all comments on one already-managed issue together with local work-record states, grouped by host-bound role/node placement (allocation, review, delivery, execution, oversight). Returns each record source and basis, pre-merge development/review/applicable joint-verification evidence, and separate merge/release/deploy receipts. Uses the real stored comment receipt (URL anchor), author and exact sanitized body to distinguish automatic records from same-account human comments or copies; a matching marker without a trusted receipt is reported as an unconfirmed candidate, not automatic. Reading comments never grants permission or redispatches work. Raw human comment bodies are redacted before return. Readback does not write comments.',
     parameters: {
       reference: { type: 'string', required: true, description: 'Full target issue reference already managed by this Hive space: owner/repo#N or https://github.com/owner/repo/issues/N' },
     },
@@ -4640,7 +4671,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         reference: args.reference,
         listSpaces: () => store.listSpaces({ includeArchived: true }),
         workspaceRegistry: svc('workspaceRegistry'),
-        intakeStore, executionStore, workStore: workRecordStore,
+        intakeStore, executionStore, reviewStore, adjudicateStore: adjudicationStore, jointSource, workStore: workRecordStore,
         exec: execFileAsync, env: process.env,
         agent: exec?.agent,
       })

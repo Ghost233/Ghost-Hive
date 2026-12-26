@@ -610,6 +610,7 @@ test('success records real receipts per action independently; an already-verifie
   assert.equal(pub.value.receipt.releaseId, 'rel-1')
   assert.equal(pub.value.receipt.commit, CANDIDATE)
   assert.equal(pub.value.receipt.url, env.doubles.publishTarget.releaseUrl)
+  assert.equal(pub.value.receipt.issueKey, MAIN_KEY)
 
   // replaying the same operation never calls the publish target again.
   const replay = await env.run('hive_publish_release', publishArgs())
@@ -624,6 +625,7 @@ test('success records real receipts per action independently; an already-verifie
   assert.equal(pubAgainForDeploy.value.receipt.deploymentId, 'dep-1')
   assert.equal(pubAgainForDeploy.value.receipt.environment, ENV)
   assert.equal(pubAgainForDeploy.value.receipt.candidateCommit, CANDIDATE)
+  assert.equal(pubAgainForDeploy.value.receipt.issueKey, MAIN_KEY)
   assert.equal(env.doubles.calls.deploy.length, 1)
   const depReplay = await env.run('hive_deploy_release', deployArgs())
   assert.equal(depReplay.ok, true)

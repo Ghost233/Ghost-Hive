@@ -401,7 +401,7 @@ async function executeReleaseAction({
       fail('PUBLISH_RECEIPT_UNVERIFIED', '发布后读回的标签、标签提交或回执与本次获准操作不一致；结果待核实。')
     }
     const tagCommit = back.tagCommit ?? back.commit
-    receipt = { kind: 'publish', repoKey: args.repo, target: opTarget, tag: opTarget, branch: args.target, candidateCommit: tagCommit, commit: tagCommit, releaseId: raw.id ?? back.releaseId ?? null, releaseUrl: raw.url ?? back.releaseUrl ?? null, url: raw.url ?? back.releaseUrl ?? null, verifiedAt: new Date().toISOString(), observed: { exists: back.exists ?? null, tagCommit, releaseTag: back.releaseTag, releaseId: back.releaseId ?? null, releaseUrl: back.releaseUrl ?? null } }
+    receipt = { kind: 'publish', issueKey: reqKey, repoKey: args.repo, target: opTarget, tag: opTarget, branch: args.target, candidateCommit: tagCommit, commit: tagCommit, releaseId: raw.id ?? back.releaseId ?? null, releaseUrl: raw.url ?? back.releaseUrl ?? null, url: raw.url ?? back.releaseUrl ?? null, verifiedAt: new Date().toISOString(), observed: { exists: back.exists ?? null, tagCommit, releaseTag: back.releaseTag, releaseId: back.releaseId ?? null, releaseUrl: back.releaseUrl ?? null } }
   } else {
     let back
     try {
@@ -416,7 +416,7 @@ async function executeReleaseAction({
       recordStore.markUncertain(record.id, { code: 'DEPLOY_RECEIPT_UNVERIFIED', detail: 'readback did not match the requested deploy environment/candidate' })
       fail('DEPLOY_RECEIPT_UNVERIFIED', '部署后读回的环境、候选或部署编号与本次获准操作不一致；结果待核实。')
     }
-    receipt = { kind: 'deploy', repoKey: args.repo, target: args.target, environment: args.environment, candidateCommit: back.candidateCommit, deploymentId: raw.deploymentId, url: raw.url ?? back.url ?? null, previousCommit: remote?.candidateCommit ?? null, verifiedAt: new Date().toISOString(), observed: { deploymentId: back.deploymentId ?? null, url: back.url ?? null } }
+    receipt = { kind: 'deploy', issueKey: reqKey, repoKey: args.repo, target: args.target, environment: args.environment, candidateCommit: back.candidateCommit, deploymentId: raw.deploymentId, url: raw.url ?? back.url ?? null, previousCommit: remote?.candidateCommit ?? null, verifiedAt: new Date().toISOString(), observed: { deploymentId: back.deploymentId ?? null, url: back.url ?? null } }
   }
   recordStore.markVerified(record.id, { receipt, approval })
   return { ok: true, state: 'verified', action, replayed: false, operationId: record.id, receipt, approval, requirement: { issueKey: reqKey, required: true, target: opTarget } }

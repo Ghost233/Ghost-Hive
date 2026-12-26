@@ -1,11 +1,11 @@
 #!/usr/bin/env node
-// Focused #201 verification: isolated module scenarios plus the real registered tool path.
+// Focused #201/#210 verification: isolated module scenarios, role/receipt ledger and the real registered tool path.
 import { spawnSync } from 'node:child_process'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
-const files = ['tests/work-record/service.test.mjs', 'tests/work-record/plugin.test.mjs']
+const files = ['tests/work-record/service.test.mjs', 'tests/work-record/roles.test.mjs', 'tests/work-record/plugin.test.mjs']
 for (const file of files) {
   const run = spawnSync(process.execPath, ['--test', path.join(root, file)], { cwd: root, stdio: 'inherit' })
   if (run.error) {

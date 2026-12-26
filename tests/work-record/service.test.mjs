@@ -341,17 +341,18 @@ test('跨空间读回同样拒绝；子代理或侧会话不得写回；输入�
   } finally { scene.cleanup() }
 })
 
-test('执行授权门：仅接管未开工、人工停止、授权撤销/暂缓、执行终止与转交均拒绝且不触达 GitHub', async () => {
+test('执行授权门：仅接管未开工、人工停止、授权撤销/暂缓对所有角色拒绝；执行终止与席位释放仅拒绝执行者', async () => {
   const cases = [
-    ['仅接管未开工', s => { s.intakes[0].startIntent.requested = false }, 'WORK_RECORD_NOT_STARTED'],
-    ['人工停止', s => { s.executions.get(REF.key).manualGate = { active: true, reason: 'stopped' } }, 'WORK_RECORD_MANUALLY_STOPPED'],
-    ['整单 hold 撤销', s => { s.intakes[0].hold = { active: true, code: 'scope-revoked', reason: '授权撤销' } }, 'WORK_RECORD_AUTHORIZATION_REVOKED'],
-    ['队列 hold 撤销', s => { s.intakes[0].queue = { hold: 'scope-revoked' } }, 'WORK_RECORD_AUTHORIZATION_REVOKED'],
-    ['执行已终止', s => { s.executions.get(REF.key).status = 'settled' }, 'WORK_RECORD_EXECUTION_INACTIVE'],
-    ['席位已释放', s => { s.executions.get(REF.key).seats[0].status = 'released' }, 'WORK_RECORD_EXECUTION_INACTIVE'],
+    ['仅接管未开工', s => { s.intakes[0].startIntent.requested = false }, 'WORK_RECORD_NOT_STARTED', 'both'],
+    ['人工停止', s => { s.executions.get(REF.key).manualGate = { active: true, reason: 'stopped' } }, 'WORK_RECORD_MANUALLY_STOPPED', 'both'],
+    ['整单 hold 撤销', s => { s.intakes[0].hold = { active: true, code: 'scope-revoked', reason: '授权撤销' } }, 'WORK_RECORD_AUTHORIZATION_REVOKED', 'both'],
+    ['队列 hold 撤销', s => { s.intakes[0].queue = { hold: 'scope-revoked' } }, 'WORK_RECORD_AUTHORIZATION_REVOKED', 'both'],
+    ['执行已终止', s => { s.executions.get(REF.key).status = 'settled' }, 'WORK_RECORD_EXECUTION_INACTIVE', 'executor'],
+    ['席位已释放', s => { s.executions.get(REF.key).seats[0].status = 'released' }, 'WORK_RECORD_EXECUTION_INACTIVE', 'executor'],
   ]
-  for (const [name, mutate, code] of cases) {
+  for (const [name, mutate, code, scope] of cases) {
     for (const identity of ['exec-1', 'main-1']) {
+      if (scope === 'executor' && identity !== 'exec-1') continue
       const scene = makeScene()
       try {
         mutate(scene)

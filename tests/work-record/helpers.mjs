@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { openWorkRecordStore, executeRecordWork, readWorkRecords } from '../../plugin/dsh-ghost-hive/lib/work-record/index.js'
+import { openWorkRecordStore, executeRecordWork, readWorkRecords, recordActionReceipt, recordVerifiedAnomaly } from '../../plugin/dsh-ghost-hive/lib/work-record/index.js'
 
 export const REPO = 'github.com/acme/example'
 export const REF = { host: 'github.com', owner: 'acme', repo: 'example', number: 1, repoKey: REPO, key: REPO + '#1', url: 'https://github.com/acme/example/issues/1' }
@@ -131,6 +131,7 @@ export function makeScene({ spaceOverrides = {}, extraRefs = [], viewer = 'alice
     workspaceId: 'ws-1', workspaceTitle: 'example', workspacePath, repoName: 'example', displayName: 'example',
     remote: { name: 'origin', url: 'https://github.com/acme/example.git', host: 'github.com', owner: 'acme', repo: 'example' },
     account: { status: 'verified', login: viewer, host: 'github.com' },
+    owner: { id: 'owner-1', displayName: '仓库负责人', sessionId: 'owner-1' },
     devBranch: { name: 'dev', source: 'remote', ref: 'refs/remotes/origin/dev', remote: 'origin' },
   }
   const spaces = [{ id: 'space-1', name: '演示空间', managerSessionId: 'main-1', lifecycle: { state: 'active', since: '2026-12-25T00:00:00Z', reason: null }, homeRepoMode: false, repo: binding, ...spaceOverrides }]
@@ -147,7 +148,7 @@ export function makeScene({ spaceOverrides = {}, extraRefs = [], viewer = 'alice
     sessions: [{ sessionId: 'exec-' + number, replaces: null }],
   })
   const executions = new Map([[REF.key, baseExecution(1)], [REF2.key, baseExecution(2)]])
-  const workspaceRegistry = { get(id) { return id === 'ws-1' ? { id: 'ws-1', title: 'example', path: workspacePath, sessionIds: ['main-1'] } : undefined } }
+  const workspaceRegistry = { get(id) { return id === 'ws-1' ? { id: 'ws-1', title: 'example', path: workspacePath, sessionIds: ['main-1', 'owner-1'] } : undefined } }
   const workStore = openWorkRecordStore(path.join(root, 'work-records.json'))
   const listSpaces = () => clone(spaces)
   const intakeStore = {
@@ -158,11 +159,26 @@ export function makeScene({ spaceOverrides = {}, extraRefs = [], viewer = 'alice
     getByIssue(repoKey, number) { const found = executions.get(`${repoKey}#${number}`); return found ? clone(found) : undefined },
     getBySession(sessionId) { for (const record of executions.values()) if (record.sessionId === sessionId) return clone(record); return undefined },
   }
+  const reviews = []
+  const adjudications = []
+  const joint = { agreements: [], evidence: [] }
+  const reviewStore = {
+    list() { return clone(reviews) },
+    getById(id) { const found = reviews.find(item => item.id === id); return found ? clone(found) : undefined },
+  }
+  const adjudicateStore = {
+    list() { return clone(adjudications) },
+    getById(id) { const found = adjudications.find(item => item.id === id); return found ? clone(found) : undefined },
+  }
+  const jointSource = {
+    listAgreements() { return clone(joint.agreements) },
+    listEvidence({ agreementId }) { return clone(joint.evidence.filter(item => !agreementId || item.agreementId === agreementId)) },
+  }
   const agent = (id = 'exec-1', cwd = undefined) => ({
-    session: { id, header: { cwd: cwd ?? (id === 'main-1' ? workspacePath : worktreePath) } },
+    session: { id, header: { cwd: cwd ?? (id === 'main-1' || id === 'owner-1' ? workspacePath : worktreePath) } },
   })
-  const deps = { listSpaces, workspaceRegistry, intakeStore, executionStore, workStore, exec: gh.exec, env: { PATH: process.env.PATH }, ghPath: 'gh', workspacePath, worktreePath }
-  return { root, workspacePath, worktreePath, gh, spaces, intakes, executions, workStore, deps, agent, cleanup: () => fs.rmSync(root, { recursive: true, force: true }) }
+  const deps = { listSpaces, workspaceRegistry, intakeStore, executionStore, reviewStore, adjudicateStore, jointSource, workStore, exec: gh.exec, env: { PATH: process.env.PATH }, ghPath: 'gh', workspacePath, worktreePath }
+  return { root, workspacePath, worktreePath, gh, spaces, intakes, executions, reviews, adjudications, joint, reviewStore, adjudicateStore, jointSource, workStore, deps, agent, cleanup: () => fs.rmSync(root, { recursive: true, force: true }) }
 }
 
 export const TITLE = '里程碑：写回边界与读回证据'
@@ -185,4 +201,32 @@ export async function submit(deps, input, agent) {
 export async function read(deps, agent, reference = REF.key) {
   return readWorkRecords({ ...deps, agent: agent ?? { session: { id: 'main-1', header: { cwd: deps.workspacePath } } }, reference })
 }
-export { executeRecordWork, readWorkRecords }
+export async function submitReceipt(deps, options, agent) {
+  return recordActionReceipt({ ...deps, ...options, agent })
+}
+/** Re-shape the default single-repo scene into a Home Repo space with a separate coordination workspace. */
+export function enableHomeRepo(scene) {
+  const homePath = path.join(scene.root, 'home-workspace')
+  fs.mkdirSync(homePath, { recursive: true })
+  const space = scene.spaces[0]
+  const business = space.repo
+  const homeRepo = {
+    ...business, workspaceId: 'ws-home', workspacePath: homePath, repoName: 'home', displayName: 'home',
+    remote: { name: 'origin', url: 'https://github.com/acme/home.git', host: 'github.com', owner: 'acme', repo: 'home' },
+  }
+  space.homeRepoMode = true
+  space.homeRepo = homeRepo
+  space.businessRepos = [business]
+  delete space.repo
+  const registry = scene.deps.workspaceRegistry
+  const previousGet = registry.get
+  registry.get = id => id === 'ws-home'
+    ? { id: 'ws-home', title: 'home', path: homePath, sessionIds: ['main-1'] }
+    : previousGet(id)
+  scene.homePath = homePath
+  return homePath
+}
+export async function submitAnomaly(deps, options) {
+  return recordVerifiedAnomaly({ ...deps, ...options })
+}
+export { executeRecordWork, readWorkRecords, recordActionReceipt, recordVerifiedAnomaly }

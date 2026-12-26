@@ -59,7 +59,15 @@ export function sanitizeEvidenceUrl(raw) {
   for (const key of [...url.searchParams.keys()]) {
     if (SENSITIVE_QUERY_KEY.test(key)) url.searchParams.delete(key)
   }
+  // Public commit/release object ids in a URL path are traceability evidence, not
+  // opaque credentials (same rationale as version commit SHAs in format.js).
+  const pathShas = []
+  url.pathname = url.pathname.replace(/\/([0-9a-f]{40}|[0-9a-f]{64})(?=\/|$)/g, (_whole, sha) => {
+    pathShas.push(sha)
+    return '/git-sha-placeholder-' + (pathShas.length - 1)
+  })
   let result = scrub(url.toString())
+  for (let index = 0; index < pathShas.length; index += 1) result = result.replace('git-sha-placeholder-' + index, pathShas[index])
   if (/[?&](token|secret|password)=[^&]*/i.test(result)) result = result.replace(/([?&])[^=?&#]*(token|secret|password)[^=]*=[^&#]*/gi, '$1[redacted]')
   return result.replace(/\/$/, '')
 }

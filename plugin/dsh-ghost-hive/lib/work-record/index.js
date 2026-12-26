@@ -15,7 +15,8 @@ function parseWorkReference(raw) {
   }
 }
 import { spaceLifecycleOf } from '../store.js'
-import { prepareWorkRecord, normalizeBody, parseWorkMarker, WorkRecordError, ROLE_LABELS, KIND_LABELS } from './format.js'
+import { prepareWorkRecord, normalizeRoleToken, normalizeBody, parseWorkMarker, WorkRecordError, ROLE_LABELS, KIND_LABELS } from './format.js'
+import { ROLE_ORDER, NODE_LABELS, ACTION_LABELS, normalizeReceiptAction, defaultNodeFor, originLabel } from './roles.js'
 import { sanitizeRecordText, sanitizeReadbackBody } from './sanitize.js'
 import { readGitHubForRecord, readIssueWithViewer, readIssueSnapshot, postIssueComment, targetCommentUrl, WorkRecordGitHubError } from './github.js'
 
@@ -63,42 +64,151 @@ function isCurrentExecutor(execution, intake, sessionId) {
   return true
 }
 
-function authorize(options, ref, sessionId, { forWrite }) {
-  const context = managedContext(options, ref)
-  const { intake, space, execution } = context
-  const managerSessionId = space.managerSessionId || intake.mainSessionId || null
-  const manager = managerSessionId === sessionId
-  const executor = isCurrentExecutor(execution, intake, sessionId)
-  if (!manager && !executor) throw new WorkRecordError('WORK_RECORD_ACCESS_DENIED', `会话 ${sessionId} 不是 ${ref.owner}/${ref.repo}#${ref.number} 的当前执行者或空间总管，不能写回或读回本单工作记录。`)
+function issueReviews(options, ref, spaceId) {
+  try {
+    const list = typeof options.reviewStore?.list === 'function' ? options.reviewStore.list() : []
+    return Array.isArray(list) ? list.filter(item => item && item.spaceId === spaceId && item.repoKey === ref.repoKey && item.number === ref.number) : []
+  } catch { return [] }
+}
 
-  const repo = boundRepoFor(space, ref)
-  if (!repo) throw new WorkRecordError('WORK_RECORD_ROUTE_MISMATCH', '空间绑定中没有与目标工单匹配的 GitHub 仓库，不能写回。')
-  const headerCwd = options.agent?.session?.header?.cwd
-  let routeRepoPath
-  if (executor) {
-    if (typeof execution.worktreePath !== 'string' || !execution.worktreePath || typeof headerCwd !== 'string' || canonicalPath(headerCwd) !== canonicalPath(execution.worktreePath)) {
-      throw new WorkRecordError('WORK_RECORD_ROUTE_MISMATCH', '执行会话工作目录与登记的执行工作树不一致，拒绝写回。')
-    }
-    routeRepoPath = execution.worktreePath
-  } else {
-    const workspace = options.workspaceRegistry?.get?.(repo.workspaceId)
-    const directory = workspaceDirectory(options.workspaceRegistry, workspace)
-    if (!directory || !repo.workspacePath || canonicalPath(directory) !== canonicalPath(repo.workspacePath)) {
-      throw new WorkRecordError('WORK_RECORD_ROUTE_MISMATCH', '总管会话来源无法对应空间绑定的真实工作区，拒绝写回。')
-    }
-    if (!Array.isArray(workspace.sessionIds) || !workspace.sessionIds.includes(sessionId)) {
-      throw new WorkRecordError('WORK_RECORD_ROUTE_MISMATCH', '总管会话不属于该绑定工作区的原生会话，拒绝写回。')
-    }
-    if (typeof headerCwd !== 'string' || canonicalPath(headerCwd) !== canonicalPath(repo.workspacePath)) {
-      throw new WorkRecordError('WORK_RECORD_ROUTE_MISMATCH', '总管会话工作目录与绑定工作区不一致，拒绝写回。')
-    }
-    routeRepoPath = repo.workspacePath
+function issueAdjudications(options, ref, spaceId) {
+  try {
+    const list = typeof options.adjudicateStore?.list === 'function' ? options.adjudicateStore.list() : []
+    return Array.isArray(list) ? list.filter(item => item && item.spaceId === spaceId && item.repoKey === ref.repoKey && item.number === ref.number) : []
+  } catch { return [] }
+}
+
+// Role identity comes only from host bindings, never from a comment, marker or model-claimed role.
+function boundRoleBindings(options, ref, context, sessionId) {
+  const { intake, space, execution, repo } = context
+  const bindings = []
+  const managerSessionId = space.managerSessionId || intake.mainSessionId || null
+  if (managerSessionId === sessionId) {
+    bindings.push({ role: 'manager', source: { role: 'manager', sessionId, binding: { type: 'manager', spaceId: space.id } } })
   }
+  if (isCurrentExecutor(execution, intake, sessionId)) {
+    bindings.push({ role: 'execution', source: { role: 'execution', sessionId, binding: { type: 'execution', spaceId: space.id, executionId: execution.id } } })
+  }
+  if (repo?.owner?.sessionId === sessionId) {
+    bindings.push({ role: 'owner', source: { role: 'owner', sessionId, binding: { type: 'owner', spaceId: space.id, repoKey: ref.repoKey, ownerId: repo.owner.id ?? null } } })
+  }
+  for (const review of [...issueReviews(options, ref, space.id)].reverse()) {
+    const rounds = Array.isArray(review.rounds) ? review.rounds : []
+    const own = [...rounds].reverse().find(round => round && round.reviewerSessionId === sessionId)
+    if (own) {
+      bindings.push({ role: 'reviewer', source: { role: 'reviewer', sessionId, binding: { type: 'review', reviewId: review.id, round: own.round ?? null, candidateCommit: own.candidateCommit ?? null, verdict: own.verdict ?? null } } })
+      break
+    }
+  }
+  for (const adjudication of [...issueAdjudications(options, ref, space.id)].reverse()) {
+    if (adjudication.adjudicator?.sessionId === sessionId && adjudication.status !== 'in-progress' && adjudication.conclusion) {
+      bindings.push({ role: 'arbiter', source: { role: 'arbiter', sessionId, binding: { type: 'arbitration', adjudicationId: adjudication.id, reviewId: adjudication.reviewId ?? null, conclusion: adjudication.conclusion } } })
+      break
+    }
+  }
+  return bindings
+}
+
+function selectRoleBinding(bindings, requestedRole, options, ref) {
+  if (requestedRole === 'supervisor' || requestedRole === 'diagnostician') {
+    throw new WorkRecordError('WORK_RECORD_ROLE_ATTESTATION_REQUIRED', '监督者与诊断者只能由宿主对已核实的重要异常生成留档，模型不能自行声明该角色。')
+  }
+  if (requestedRole && !bindings.some(item => item.role === requestedRole)) {
+    throw new WorkRecordError('WORK_RECORD_ROLE_MISMATCH', `会话身份与所填角色「${ROLE_LABELS[requestedRole] ?? requestedRole}」不一致，不能按该角色留档。`)
+  }
+  const ordered = [...bindings].sort((a, b) => ROLE_ORDER.indexOf(a.role) - ROLE_ORDER.indexOf(b.role))
+  const selected = requestedRole ? ordered.find(item => item.role === requestedRole) : ordered[0]
+  if (!selected) throw new WorkRecordError('WORK_RECORD_ACCESS_DENIED', `会话 ${options.sessionId ?? ''} 未绑定为 ${ref.owner}/${ref.repo}#${ref.number} 的当前主管、负责人、执行者、审查者或仲裁者，不能留档或读回本单工作记录。`)
+  if (options.reviewId !== undefined && options.reviewId !== null && String(options.reviewId).trim() !== '') {
+    if (selected.source.binding.type !== 'review' || selected.source.binding.reviewId !== String(options.reviewId).trim()) {
+      throw new WorkRecordError('WORK_RECORD_ROLE_MISMATCH', '填写的 reviewId 不是该审查者在本单实际提交过轮次的审查登记。')
+    }
+  }
+  if (options.adjudicationId !== undefined && options.adjudicationId !== null && String(options.adjudicationId).trim() !== '') {
+    if (selected.source.binding.type !== 'arbitration' || selected.source.binding.adjudicationId !== String(options.adjudicationId).trim()) {
+      throw new WorkRecordError('WORK_RECORD_ROLE_MISMATCH', '填写的 adjudicationId 不是该仲裁者在本单实际形成的裁定登记。')
+    }
+  }
+  return selected
+}
+
+function routeFor(options, ref, repo, selected, context, headerCwd) {
+  const { execution } = context
   const account = repo.account
   if (!account || account.status !== 'verified' || typeof account.login !== 'string' || !account.login.trim()
     || (account.host && account.host.toLowerCase() !== ref.host.toLowerCase())) {
     throw new WorkRecordError('WORK_RECORD_ACCOUNT_MISMATCH', '仓库绑定账号未核实或与当前 GitHub 主机不符，拒绝写回。')
   }
+  let routeRepoPath
+  if (selected.role === 'execution') {
+    if (typeof execution.worktreePath !== 'string' || !execution.worktreePath || typeof headerCwd !== 'string' || canonicalPath(headerCwd) !== canonicalPath(execution.worktreePath)) {
+      throw new WorkRecordError('WORK_RECORD_ROUTE_MISMATCH', '执行会话工作目录与登记的执行工作树不一致，拒绝写回。')
+    }
+    routeRepoPath = execution.worktreePath
+  } else if (selected.role === 'manager') {
+    // In Home Repo mode the space manager works from the coordination repo; in a
+    // single-repo space the primary binding is that repo. GitHub credentials still
+    // route through the target issue's bound repo below.
+    const primary = context.space.homeRepoMode ? context.space.homeRepo : context.space.repo
+    const workspace = options.workspaceRegistry?.get?.(primary?.workspaceId)
+    const directory = workspaceDirectory(options.workspaceRegistry, workspace)
+    if (!primary || !directory || typeof primary.workspacePath !== 'string' || !primary.workspacePath || canonicalPath(directory) !== canonicalPath(primary.workspacePath)) {
+      throw new WorkRecordError('WORK_RECORD_ROUTE_MISMATCH', '主管会话来源无法对应空间主仓（或协调仓）的真实工作区，拒绝写回。')
+    }
+    if (!Array.isArray(workspace.sessionIds) || !workspace.sessionIds.includes(selected.source.sessionId)) {
+      throw new WorkRecordError('WORK_RECORD_ROUTE_MISMATCH', '主管会话不属于空间主仓（或协调仓）工作区的原生会话，拒绝写回。')
+    }
+    if (typeof headerCwd !== 'string' || canonicalPath(headerCwd) !== canonicalPath(primary.workspacePath)) {
+      throw new WorkRecordError('WORK_RECORD_ROUTE_MISMATCH', '主管会话工作目录与空间主仓（或协调仓）工作区不一致，拒绝写回。')
+    }
+    routeRepoPath = repo.workspacePath
+  } else if (selected.role === 'owner') {
+    const workspace = options.workspaceRegistry?.get?.(repo.workspaceId)
+    const directory = workspaceDirectory(options.workspaceRegistry, workspace)
+    if (!directory || !repo.workspacePath || canonicalPath(directory) !== canonicalPath(repo.workspacePath)) {
+      throw new WorkRecordError('WORK_RECORD_ROUTE_MISMATCH', '负责人会话来源无法对应目标仓库绑定的真实工作区，拒绝写回。')
+    }
+    if (!Array.isArray(workspace.sessionIds) || !workspace.sessionIds.includes(selected.source.sessionId)) {
+      throw new WorkRecordError('WORK_RECORD_ROUTE_MISMATCH', '负责人会话不属于目标仓库绑定工作区的原生会话，拒绝写回。')
+    }
+    if (typeof headerCwd !== 'string' || canonicalPath(headerCwd) !== canonicalPath(repo.workspacePath)) {
+      throw new WorkRecordError('WORK_RECORD_ROUTE_MISMATCH', '负责人会话工作目录与目标仓库绑定工作区不一致，拒绝写回。')
+    }
+    routeRepoPath = repo.workspacePath
+  } else {
+    // Reviewer and arbiter identities are bound by host review/adjudication records;
+    // their independent workspace is not the implementation tree.
+    routeRepoPath = repo.workspacePath
+  }
+  return { repoPath: routeRepoPath, expectedLogin: account.login }
+}
+
+function authorize(options, ref, sessionId, { forWrite, requestedRole = null, trustedActor = null, actionReceipt = false }) {
+  const context = managedContext(options, ref)
+  const { intake, space, execution } = context
+  const repo = boundRepoFor(space, ref)
+  if (!repo) throw new WorkRecordError('WORK_RECORD_ROUTE_MISMATCH', '空间绑定中没有与目标工单匹配的 GitHub 仓库，不能写回。')
+  context.repo = repo
+  const headerCwd = options.agent?.session?.header?.cwd
+  let selected
+  if (trustedActor) {
+    if (!['supervisor', 'diagnostician'].includes(trustedActor.role) || !trustedActor.source || trustedActor.source.role !== trustedActor.role) {
+      throw new WorkRecordError('WORK_RECORD_ROLE_ATTESTATION_REQUIRED', '仅监督与诊断的主机核实异常可由可信宿主代入留档。')
+    }
+    if (requestedRole && requestedRole !== trustedActor.role) throw new WorkRecordError('WORK_RECORD_ROLE_MISMATCH', '宿主核实的异常角色与填写角色不一致。')
+    selected = { role: trustedActor.role, source: trustedActor.source }
+  } else {
+    selected = selectRoleBinding(boundRoleBindings(options, ref, context, sessionId), requestedRole, { ...options, sessionId }, ref)
+  }
+  const route = trustedActor
+    ? (() => {
+        const account = repo.account
+        if (!account || account.status !== 'verified' || typeof account.login !== 'string' || !account.login.trim() || (account.host && account.host.toLowerCase() !== ref.host.toLowerCase())) {
+          throw new WorkRecordError('WORK_RECORD_ACCOUNT_MISMATCH', '仓库绑定账号未核实或与当前 GitHub 主机不符，拒绝写回。')
+        }
+        return { repoPath: repo.workspacePath, expectedLogin: account.login }
+      })()
+    : routeFor(options, ref, repo, selected, context, headerCwd)
 
   if (forWrite) {
     const state = spaceLifecycleOf(space)
@@ -112,12 +222,15 @@ function authorize(options, ref, sessionId, { forWrite }) {
       if (execution.manualGate?.active === true) throw new WorkRecordError('WORK_RECORD_MANUALLY_STOPPED', '工单处于人工停止或人工提问门闩，禁止写回工作评论。')
       const activeStatuses = new Set(['active', 'waiting-input', 'waiting-verification'])
       const seat = Array.isArray(execution.seats) ? execution.seats.at(-1) : null
-      if (!activeStatuses.has(execution.status) || !seat || seat.status !== 'held') {
+      // Only the current executor depends on a live held seat. Reviewers, arbiters,
+      // managers and owners record decisions after the execution settles and its
+      // seat is released; they still pass lifecycle, start/hold and manual-gate checks.
+      if (!trustedActor && !actionReceipt && selected.role === 'execution' && (!activeStatuses.has(execution.status) || !seat || seat.status !== 'held')) {
         throw new WorkRecordError('WORK_RECORD_EXECUTION_INACTIVE', '执行尚未进入活动阶段、已终止或席位已释放，禁止写回工作评论。')
       }
     }
   }
-  return { ...context, route: { repoPath: routeRepoPath, expectedLogin: account.login } }
+  return { ...context, role: selected.role, source: selected.source, route }
 }
 
 const POLICY_ACTIONS = new Set(['work-comment', 'append-work-comment', 'comment', 'work-record', '*'])
@@ -174,14 +287,19 @@ function matchProhibition(policy, ref) {
 function gapOf(code, message) { return { code, message } }
 
 function resultFor(status, { verified, reused, wrote, record, gap, redacted }) {
-  return { status, verified: verified === true, reused: reused === true, wrote: wrote === true, redacted: redacted === true, workKey: record.workKey, record, gap: gap ?? null }
+  return {
+    status, verified: verified === true, reused: reused === true, wrote: wrote === true, redacted: redacted === true,
+    workKey: record.workKey, role: record.role, node: record.node ?? defaultNodeFor(record.role, record.kind), action: record.action ?? null,
+    record, gap: gap ?? null, effects: { grantsPermission: false, redispatches: false },
+  }
 }
 
 function newRecord(ref, intake, prepared, sessionId, now) {
   return {
     workKey: prepared.workKey, issueKey: ref.key,
     ref: { host: ref.host, owner: ref.owner, repo: ref.repo, number: ref.number, repoKey: ref.repoKey, key: ref.key, url: `https://${ref.host}/${ref.owner}/${ref.repo}/issues/${ref.number}` },
-    spaceId: intake.spaceId, role: prepared.role, kind: prepared.kind,
+    spaceId: intake.spaceId, role: prepared.role, kind: prepared.kind, node: prepared.node, source: prepared.source,
+    action: prepared.action, receiptId: prepared.receiptId,
     title: prepared.title, summary: prepared.summary, tradeoffs: prepared.tradeoffs, version: prepared.version,
     verification: prepared.verification, evidence: prepared.evidence, nextSteps: prepared.nextSteps, blockers: prepared.blockers,
     markdown: prepared.markdown, digest: prepared.digest, contentDigest: prepared.contentDigest, redacted: prepared.redacted,
@@ -260,16 +378,21 @@ function safeErrorCode(error) {
 }
 
 export async function executeRecordWork(options) {
-  const sessionId = requireSession(options.agent)
+  const trustedActor = options.trustedActor ?? null
+  const sessionId = trustedActor ? null : requireSession(options.agent)
   const ref = parseWorkReference(options.reference)
   const policy = normalizePolicy(options.policy)
-  const prepared = prepareWorkRecord(ref, options)
-  const initialAuth = authorize(options, ref, sessionId, { forWrite: true })
+  const requestedRole = normalizeRoleToken(options.role)
+  if (options.role !== undefined && options.role !== null && options.role !== '' && !requestedRole) throw new WorkRecordError('INVALID_WORK_RECORD', '未知的工作记录角色：' + String(options.role).slice(0, 40))
+  const hostActionReceipt = options.hostActionReceipt && options.hostResult?.success === true ? { ...options.hostActionReceipt } : null
+  const initialAuth = authorize(options, ref, sessionId, { forWrite: true, requestedRole, trustedActor, actionReceipt: Boolean(hostActionReceipt) })
+  const source = { ...initialAuth.source, ...(hostActionReceipt ? { hostAction: { action: hostActionReceipt.action, receiptId: hostActionReceipt.receiptId, observedAt: options.hostActionReceipt.observedAt ?? null, success: true } } : {}) }
+  const prepared = prepareWorkRecord(ref, options, { role: initialAuth.role, source, hostActionReceipt })
   const ghOptions = { exec: options.exec, env: options.env ?? process.env, ghPath: options.ghPath ?? 'gh', repoPath: initialAuth.route.repoPath, expectedLogin: initialAuth.route.expectedLogin, originUrl: options.originUrl ?? null, ref }
   const now = () => new Date().toISOString()
 
   return withIssueLock(ref.key, async () => {
-    const { intake } = authorize(options, ref, sessionId, { forWrite: true })
+    const { intake } = authorize(options, ref, sessionId, { forWrite: true, requestedRole, trustedActor, actionReceipt: Boolean(hostActionReceipt) })
     let record = options.workStore.get(ref.key, prepared.workKey)
     const createdAt = now()
     if (!record) record = newRecord(ref, intake, prepared, sessionId, createdAt)
@@ -374,7 +497,7 @@ export async function executeRecordWork(options) {
       options.workStore.save(record)
       return resultFor('deferred', { record, gap, redacted: record.redacted })
     }
-    const lateAuth = authorize(options, ref, sessionId, { forWrite: true })
+    const lateAuth = authorize(options, ref, sessionId, { forWrite: true, requestedRole, trustedActor, actionReceipt: Boolean(hostActionReceipt) })
     if (canonicalPath(lateAuth.route.repoPath) !== canonicalPath(ghOptions.repoPath)) throw new WorkRecordError('WORK_RECORD_ROUTE_MISMATCH', '写前复核发现工作区/执行工作树路由已改变，未写入评论。')
     if (lateAuth.route.expectedLogin.toLowerCase() !== fresh.viewer.toLowerCase()) throw new WorkRecordError('WORK_RECORD_ACCOUNT_MISMATCH', '写前复核发现 GitHub 登录身份与绑定账号不一致，未写入评论。')
     preflight = fresh
@@ -517,6 +640,56 @@ function classifyComment(comment, { ref, records, receiptsByAnchor, viewer, now 
   return { ...base, source: 'human', receiptVerified: false, contentMatches: false, needsVerification: false, recordKey: null }
 }
 
+function placedRecord(record) {
+  const node = record.node ?? defaultNodeFor(record.role, record.kind)
+  return {
+    ...record, node, source: record.source ?? null, action: record.action ?? null, receiptId: record.receiptId ?? null,
+    basis: { summary: record.summary ?? '', tradeoffs: record.tradeoffs ?? [], verification: record.verification ?? [], evidence: record.evidence ?? [] },
+  }
+}
+
+function jointSummary(options, spaceId, ref) {
+  const source = options.jointSource
+  if (!source || typeof source.listAgreements !== 'function') return { available: false, agreements: [], evidence: [] }
+  try {
+    const agreements = source.listAgreements({ spaceId, mainKey: ref.key, mainNumber: ref.number }) ?? []
+    const evidence = []
+    for (const agreement of agreements) {
+      if (typeof source.listEvidence === 'function') {
+        const rows = source.listEvidence({ spaceId, mainKey: ref.key, mainNumber: ref.number, agreementId: agreement.id }) ?? []
+        for (const row of rows) evidence.push({ agreementId: agreement.id, id: row.id ?? null, repoKey: row.repoKey ?? row.repo ?? null, commit: row.commit ?? null, command: row.command ?? null, exitCode: row.exitCode ?? null, summary: row.summary ?? null })
+      }
+    }
+    return { available: true, agreements: agreements.map(item => ({ id: item.id, summary: item.summary ?? null, repos: item.repos ?? [] })), evidence }
+  } catch { return { available: false, agreements: [], evidence: [] } }
+}
+
+function placementLedger(options, ref, spaceId, records) {
+  const placed = records.map(placedRecord)
+  const nodes = { allocation: [], execution: [], review: [], delivery: [], oversight: [] }
+  for (const record of placed) {
+    if (!nodes[record.node]) continue
+    nodes[record.node].push({
+      workKey: record.workKey, role: record.role, kind: record.kind, node: record.node, title: record.title,
+      status: record.status, source: record.source, basis: record.basis, version: record.version ?? null, action: record.action, receiptId: record.receiptId,
+    })
+  }
+  const receipts = { merge: [], release: [], deploy: [] }
+  for (const record of placed) {
+    if (record.kind !== 'receipt' || !record.action || !receipts[record.action]) continue
+    receipts[record.action].push({
+      workKey: record.workKey, action: record.action, receiptId: record.receiptId, status: record.status,
+      source: record.source, basis: record.basis, version: record.version ?? null, createdAt: record.createdAt ?? null,
+    })
+  }
+  const preMerge = {
+    development: placed.filter(record => record.node === 'execution' && record.status === 'verified').map(record => ({ workKey: record.workKey, role: record.role, kind: record.kind, title: record.title, status: record.status, version: record.version ?? null, verification: record.basis.verification, evidence: record.basis.evidence, source: record.source })),
+    review: placed.filter(record => record.node === 'review' && record.status === 'verified').map(record => ({ workKey: record.workKey, role: record.role, kind: record.kind, title: record.title, status: record.status, source: record.source, basis: record.basis })),
+    joint: jointSummary(options, spaceId, ref),
+  }
+  return { records: placed, nodes, receipts, preMerge }
+}
+
 export async function readWorkRecords(options) {
   const sessionId = requireSession(options.agent)
   const ref = parseWorkReference(options.reference)
@@ -554,12 +727,17 @@ export async function readWorkRecords(options) {
     }
     const comments = preflight.issue.comments.map(comment => classifyComment(comment, { ref, records, receiptsByAnchor, viewer, now }))
     const gaps = records.map(gapFromRecord).filter(Boolean)
+    const ledger = placementLedger(options, ref, access.space.id, records)
+    const placedByKey = new Map(ledger.records.map(record => [record.workKey, record]))
+    for (const comment of comments) if (comment.recordKey && placedByKey.has(comment.recordKey)) { const record = placedByKey.get(comment.recordKey); comment.role = record.role; comment.node = record.node; comment.action = record.action }
     return {
       issue: {
         reference: `${ref.owner}/${ref.repo}#${ref.number}`, url: preflight.issue.url, number: preflight.issue.number,
         title: preflight.issue.title, state: preflight.issue.state, locked: preflight.issue.locked,
       },
-      viewer: { login: viewer }, comments, records, gaps,
+      viewer: { login: viewer }, comments, records: ledger.records, gaps,
+      nodes: ledger.nodes, receipts: ledger.receipts, preMerge: ledger.preMerge,
+      effects: { grantsPermission: false, redispatches: false },
     }
   })
 }
@@ -598,11 +776,121 @@ export async function reconcileWorkRecord(options) {
   })
 }
 
+/** Host-only: create one independent receipt after a verified successful action (merge/release/deploy). */
+export function deriveActionReceipt(action, result) {
+  if (action === 'release' || action === 'deploy') {
+    const kind = action === 'release' ? 'publish' : 'deploy'
+    const { receipt, requirement, operationId } = result ?? {}
+    const target = kind === 'publish' ? receipt?.tag : receipt?.environment
+    const id = kind === 'publish' ? receipt?.releaseId : receipt?.deploymentId
+    if (result?.ok !== true || result.state !== 'verified' || result.action !== kind || receipt?.kind !== kind
+      || !operationId || !receipt.verifiedAt || !target || (!id && !receipt.url) || !requirement?.required
+      || target !== requirement.target || receipt.issueKey !== requirement.issueKey
+      || !receipt.issueKey?.startsWith(receipt.repoKey + '#') || !/^[a-f0-9]{40,64}$/.test(receipt.candidateCommit)) return null
+    const sha = receipt.candidateCommit
+    return {
+      reference: receipt.issueKey, action, receiptId: operationId + ":" + sha,
+      receiptUrl: receipt.url || 'https://' + receipt.repoKey + '/commit/' + sha,
+      summary: `宿主已核实${ACTION_LABELS[action]}成功，目标 ${target}，版本 ${sha}，回执 ${id ?? operationId}。`,
+      version: { commit: sha },
+      hostResult: { success: true, observedAt: receipt.verifiedAt, sourceRecordId: operationId },
+    }
+  }
+  if (!result || !result.record) return null
+  const record = result.record
+  const merged = result.merged === true || result.delivered === true || record.status === 'delivered'
+  if (!merged) return null
+  const sha = action === 'merge'
+    ? (result.reverify?.mergeCommit ?? record.merge?.headAfter ?? record.prMerge?.sha ?? record.delivery?.headAfter
+      ?? (Array.isArray(record.receipts) ? [...record.receipts].reverse().find(item => item.phase === 'merge' && item.state === 'confirmed')?.head : null))
+    : null
+  if (typeof sha !== 'string' || !/^[0-9a-f]{40,64}$/.test(sha)) return null
+  const targetRepoKey = typeof record.repoKey === 'string' && record.repoKey.includes('/') ? record.repoKey : null
+  let referenceRepoKey = targetRepoKey
+  let number = Number.isSafeInteger(record.number) ? record.number : null
+  if (number === null && typeof record.mainKey === 'string' && record.mainKey.includes('/') && Number.isSafeInteger(record.mainNumber)) {
+    referenceRepoKey = record.mainKey
+    number = record.mainNumber
+  }
+  if (!targetRepoKey || !referenceRepoKey || !Number.isSafeInteger(number)) return null
+  return {
+    reference: referenceRepoKey + '#' + number,
+    action,
+    receiptId: String(record.id ?? sha) + ':' + sha,
+    receiptUrl: 'https://' + targetRepoKey + '/commit/' + sha,
+    summary: `宿主已核实${ACTION_LABELS[action] ?? action}成功；目标仓库 ${targetRepoKey} 提交 ${sha}。`,
+    version: { commit: sha },
+    hostResult: { success: true, observedAt: new Date().toISOString(), sourceRecordId: record.id ?? null },
+  }
+}
+
+export async function recordActionReceipt(options) {
+  const ref = parseWorkReference(options.reference)
+  const action = normalizeReceiptAction(options.action)
+  if (!action) throw new WorkRecordError('INVALID_ACTION_RECEIPT', '动作回执只支持 merge、release 或 deploy。')
+  if (!options.hostResult || options.hostResult.success !== true) throw new WorkRecordError('ACTION_NOT_SUCCEEDED', '只有宿主已核实成功的动作才能生成回执；未成功或未核实的动作不生成完成回执。')
+  const receiptId = options.receiptId ?? options.hostResult.receiptId ?? options.hostResult.id
+  if (typeof receiptId !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._:#/-]{0,127}$/.test(receiptId)) throw new WorkRecordError('INVALID_ACTION_RECEIPT', '动作回执缺少有效的宿主回执标识。')
+  const receiptUrl = options.receiptUrl ?? options.hostResult.receiptUrl ?? options.hostResult.url
+  try {
+    const parsed = new URL(String(receiptUrl ?? '').trim())
+    if (!['http:', 'https:'].includes(parsed.protocol) || !parsed.hostname) throw new Error('bad')
+  } catch { throw new WorkRecordError('INVALID_ACTION_RECEIPT', '动作回执必须带公开的 http(s) 回执地址作为已核实成功的依据。') }
+  const observedAt = typeof options.observedAt === 'string' && options.observedAt ? options.observedAt : (typeof options.hostResult.observedAt === 'string' && options.hostResult.observedAt ? options.hostResult.observedAt : new Date().toISOString())
+  const actionLabel = ACTION_LABELS[action]
+  const verification = Array.isArray(options.verification) && options.verification.length > 0
+    ? options.verification
+    : [{ command: action + ' receipt', result: `${actionLabel}成功回执已由宿主动作结果核实`, passed: true }]
+  const evidence = [{ label: actionLabel + '回执', url: String(receiptUrl).trim() }, ...(Array.isArray(options.evidence) ? options.evidence : [])]
+  return executeRecordWork({
+    ...options,
+    reference: options.reference,
+    kind: 'receipt',
+    title: options.title ?? `${actionLabel}回执 · ${ref.owner}/${ref.repo}#${ref.number}`,
+    summary: options.summary ?? `宿主动作已核实为${actionLabel}成功；独立回执标识 ${receiptId}，回执地址见必要证据。`,
+    tradeoffs: options.tradeoffs ?? [],
+    version: options.version ?? null,
+    verification, evidence,
+    nextSteps: options.nextSteps ?? [], blockers: options.blockers ?? [], recordId: options.recordId,
+    hostActionReceipt: { action, receiptId, observedAt },
+    hostResult: { success: true },
+  })
+}
+
+/** Host-only: supervision/diagnostics may leave only host-verified, important anomalies. */
+export async function recordVerifiedAnomaly(options) {
+  const attestation = options.attestation
+  const role = attestation?.role
+  if (role !== 'supervisor' && role !== 'diagnostician') throw new WorkRecordError('WORK_RECORD_ROLE_ATTESTATION_REQUIRED', '监督与诊断留档需要宿主核实异常的身份凭据。')
+  if ((attestation.source === 'supervision') !== (role === 'supervisor') || (attestation.source === 'diagnostics') !== (role === 'diagnostician')) {
+    throw new WorkRecordError('WORK_RECORD_ROLE_ATTESTATION_REQUIRED', '监督/诊断来源与角色不一致。')
+  }
+  if (attestation.verified !== true || attestation.important !== true || typeof attestation.id !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(attestation.id) || typeof attestation.verifiedAt !== 'string' || !attestation.verifiedAt) {
+    throw new WorkRecordError('WORK_RECORD_ANOMALY_UNVERIFIED', '监督与诊断只记录宿主已核实且有长期价值的重要异常；未核实或日常进展不留档。')
+  }
+  const source = { role, sessionId: null, binding: { type: 'anomaly', attestationId: attestation.id, source: attestation.source, verifiedAt: attestation.verifiedAt, important: true } }
+  return executeRecordWork({
+    ...options,
+    role, kind: 'anomaly', node: 'oversight',
+    title: options.title, summary: options.summary,
+    tradeoffs: options.tradeoffs ?? [], version: options.version ?? null,
+    verification: options.verification, evidence: options.evidence,
+    nextSteps: options.nextSteps ?? [], blockers: options.blockers ?? [], recordId: options.recordId,
+    trustedActor: { role, source },
+  })
+}
+
 const SOURCE_LABELS = { automatic: '自动记录（回执已核实）', 'automatic-edited': '自动记录（被改动，待核实）', unconfirmed: '待核实候选（同账号，回执不明）', human: '人工评论' }
 
 export function renderWorkRecordResult(value) {
   if (value?.comments && value?.issue && value?.viewer) {
     const lines = [`读回 ${value.issue.reference}：${value.comments.length} 条评论 · ${value.records.length} 条本地工作记录`, `当前 GitHub 账号：${value.viewer.login}`]
+    if (value.nodes) lines.push('留档归位：' + Object.entries(value.nodes).map(([node, items]) => `${NODE_LABELS[node] ?? node} ${items.length}`).join(' · '))
+    if (value.preMerge) {
+      const joint = value.preMerge.joint
+      lines.push(`合入前已有记录：开发 ${value.preMerge.development.length} · 审查 ${value.preMerge.review.length} · 适用联验 ${joint.available ? joint.agreements.length + ' 场景/' + joint.evidence.length + ' 证据' : '未接入'}`)
+    }
+    if (value.receipts) lines.push('动作回执（按动作分别生成）：' + Object.entries(value.receipts).map(([action, items]) => `${ACTION_LABELS[action] ?? action} ${items.length}`).join(' · '))
     for (const comment of value.comments) {
       let label = SOURCE_LABELS[comment.source] ?? comment.source
       if (comment.source === 'human') label += comment.sameAccount ? '（同账号）' : '（其他账号）'
@@ -620,7 +908,9 @@ export function renderWorkRecordResult(value) {
   }
   const record = value?.record ?? {}
   const statusLabels = { verified: '已写入并读回核实', unverified: '回执未确认，保留待核实（不重复写入）', deferred: 'GitHub 暂不可用，已暂存待写', 'needs-decision': '权限或仓库只读，未写入，需人工处理', prohibited: '明确禁止，未写入' }
-  const lines = [`${statusLabels[value.status] ?? value.status}：${record.issueKey ?? ''}`, `工作记录：${value.workKey} · ${ROLE_LABELS[record.role] ?? record.role ?? ''} · ${KIND_LABELS[record.kind] ?? record.kind ?? ''}`, `本次写入：${value.wrote ? '是' : '否'} · 复用已核实记录：${value.reused ? '是' : '否'} · 已脱敏：${value.redacted ? '是' : '否'}`]
+  const node = record.node ?? (record.role ? defaultNodeFor(record.role, record.kind) : null)
+  const lines = [`${statusLabels[value.status] ?? value.status}：${record.issueKey ?? ''}`, `工作记录：${value.workKey} · ${ROLE_LABELS[record.role] ?? record.role ?? ''} · ${KIND_LABELS[record.kind] ?? record.kind ?? ''}`, `归位节点：${NODE_LABELS[node] ?? node ?? '未注明'}${record.source ? ' · 来源：' + originLabel(record.role, node, record.source) : ''}`, `本次写入：${value.wrote ? '是' : '否'} · 复用已核实记录：${value.reused ? '是' : '否'} · 已脱敏：${value.redacted ? '是' : '否'}`, '留档效果：仅追加本单评论；不授予权限、不改变需求、不重新派单或触发合入。']
+  if (record.action) lines.push(`动作回执：${ACTION_LABELS[record.action] ?? record.action} · ${record.receiptId ?? ''}`)
   if (record.receipt) lines.push(`评论回执：${record.receipt.url} · 作者 ${record.receipt.authorLogin}${value.verified ? ' · 已读回核对地址、作者、正文' : ' · 待读回核对'}`)
   if (record.candidate && !value.verified) lines.push(`同账号候选：${record.candidate.url} · 作者 ${record.candidate.authorLogin} · 回执不明，需人工核实，不冒充自动记录`)
   if (value.gap) lines.push(`缺口 [${value.gap.code}]：${value.gap.message}`)
@@ -634,4 +924,5 @@ export { WorkRecordError }
 export { classifyComment }
 export { openWorkRecordStore } from './store.js'
 export { prepareWorkRecord, parseWorkMarker, normalizeBody }
+export { NODE_LABELS, ACTION_LABELS, ROLE_DUTIES } from './roles.js'
 export { sanitizeRecordText, sanitizeReadbackBody }

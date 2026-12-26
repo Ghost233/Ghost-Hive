@@ -1,5 +1,6 @@
 import crypto from 'node:crypto'
 import { sanitizeRecordText, sanitizeEvidenceUrl } from './sanitize.js'
+import { dutyFor, allowedNode, originLabel, ACTION_LABELS, NODE_LABELS, normalizeReceiptAction } from './roles.js'
 
 const ROLE_ALIASES = new Map([
   ['execution', 'execution'], ['executor', 'execution'], ['执行', 'execution'], ['执行者', 'execution'],
@@ -10,7 +11,7 @@ const ROLE_ALIASES = new Map([
   ['supervisor', 'supervisor'], ['监督者', 'supervisor'], ['diagnostician', 'diagnostician'], ['诊断者', 'diagnostician'],
 ])
 const ROLE_LABELS = { execution: '执行者', manager: '主管', owner: '仓库负责人', reviewer: '审查者', arbiter: '仲裁者', supervisor: '监督者', diagnostician: '诊断者' }
-const KIND_LABELS = { milestone: '阶段成果', note: '工作记录', decision: '决定与取舍', finding: '调查发现', verification: '验证结果', review: '审查结论', arbitration: '仲裁结论', handoff: '交接记录', update: '进展更新' }
+const KIND_LABELS = { milestone: '阶段成果', note: '工作记录', decision: '决定与取舍', finding: '调查发现', verification: '验证结果', review: '审查结论', arbitration: '仲裁结论', handoff: '交接记录', update: '进展更新', anomaly: '已核实异常', receipt: '动作回执' }
 const KINDS = new Set(Object.keys(KIND_LABELS))
 const LIMITS = { title: 160, summary: 8000, items: 20, tradeoff: 1200, next: 1200, blocker: 1200, branch: 255, label: 300, command: 1000, result: 4000, evidenceLabel: 200, evidenceUrl: 2000 }
 
@@ -106,12 +107,12 @@ function normalizeVerification(value, required) {
 
 function normalizeEvidence(value, required) {
   if (value === undefined || value === null) {
-    if (required) throw new WorkRecordError('INCOMPLETE_WORK_RECORD', '执行者阶段成果必须提供必要证据链接。')
+    if (required) throw new WorkRecordError('INCOMPLETE_WORK_RECORD', '角色留档必须提供至少一条可作为依据的公开证据链接。')
     return []
   }
   if (!Array.isArray(value)) throw new WorkRecordError('INVALID_WORK_RECORD', '证据必须是数组。')
   if (value.length > LIMITS.items) throw new WorkRecordError('INVALID_WORK_RECORD', '证据过多（上限 ' + LIMITS.items + ' 条）。')
-  if (required && value.length === 0) throw new WorkRecordError('INCOMPLETE_WORK_RECORD', '执行者阶段成果必须提供必要证据链接。')
+  if (required && value.length === 0) throw new WorkRecordError('INCOMPLETE_WORK_RECORD', '角色留档必须提供至少一条可作为依据的公开证据链接。')
   return value.map((item, index) => {
     const raw = typeof item === 'string' ? { url: item } : requiredObject(item)
     if (typeof raw.url !== 'string' || raw.url.length > LIMITS.evidenceUrl) throw new WorkRecordError('INVALID_WORK_RECORD', '证据 ' + (index + 1) + ' 缺少有效的 http(s) 链接。')
@@ -123,21 +124,46 @@ function normalizeEvidence(value, required) {
 }
 
 /** Validate, redact and normalize a submission. Nothing here touches disk or GitHub. */
-export function prepareWorkRecord(ref, input) {
+export function normalizeRoleToken(raw) {
+  if (raw === undefined || raw === null || raw === '') return null
+  return ROLE_ALIASES.get(String(raw).trim().toLowerCase()) ?? null
+}
+
+export function prepareWorkRecord(ref, input, context = {}) {
   const raw = requiredObject(input)
-  const roleToken = raw.role === undefined ? 'execution' : String(raw.role).trim().toLowerCase()
-  const role = ROLE_ALIASES.get(roleToken)
+  const requestedRole = raw.role === undefined ? null : ROLE_ALIASES.get(String(raw.role).trim().toLowerCase())
+  if (raw.role !== undefined && !requestedRole) throw new WorkRecordError('INVALID_WORK_RECORD', '未知的工作记录角色：' + String(raw.role).slice(0, 40))
+  const role = context.role ?? requestedRole ?? 'execution'
   if (!role) throw new WorkRecordError('INVALID_WORK_RECORD', '未知的工作记录角色：' + String(raw.role).slice(0, 40))
   const kind = raw.kind === undefined ? 'milestone' : String(raw.kind).trim().toLowerCase()
   if (!KINDS.has(kind)) throw new WorkRecordError('INVALID_WORK_RECORD', '未知的工作记录类型：' + kind.slice(0, 40))
+  const hostReceipt = context.hostActionReceipt ?? null
+  const duty = dutyFor(role)
+  if (!duty) throw new WorkRecordError('INVALID_WORK_RECORD', '未知的工作记录角色：' + role)
+  if (kind === 'receipt' && !hostReceipt) throw new WorkRecordError('WORK_RECORD_HOST_ATTESTATION_REQUIRED', '动作回执只能由宿主在动作成功后生成，模型提交不能自建合入、发布或部署回执。')
+  if (!hostReceipt && !duty.kinds.includes(kind)) throw new WorkRecordError('WORK_RECORD_ROLE_DUTY', `角色「${ROLE_LABELS[role] ?? role}」不能提交「${KIND_LABELS[kind] ?? kind}」类型的工作记录。`)
+  const node = allowedNode(role, hostReceipt ? 'receipt' : kind, raw.node, { hostReceipt: Boolean(hostReceipt) })
+  if (!node) throw new WorkRecordError('WORK_RECORD_ROLE_DUTY', `角色「${ROLE_LABELS[role] ?? role}」的记录不能归到节点「${String(raw.node ?? '').slice(0, 40) || '默认'}」；可归入：${duty.nodes.join('、')}。`)
   const executor = role === 'execution'
+  let action = null
+  let receiptId = null
+  if (hostReceipt) {
+    action = normalizeReceiptAction(hostReceipt.action)
+    if (!action) throw new WorkRecordError('INVALID_WORK_RECORD', '动作回执 action 只接受 merge、release 或 deploy。')
+    if (typeof hostReceipt.receiptId !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._:#/-]{0,127}$/.test(hostReceipt.receiptId)) throw new WorkRecordError('INVALID_WORK_RECORD', '动作回执缺少有效的宿主回执标识。')
+    receiptId = hostReceipt.receiptId
+  }
   const title = textField(raw.title, '标题', LIMITS.title, { required: true })
   const summary = textField(raw.summary, '关键结论', LIMITS.summary, { required: true })
   const tradeoffs = stringList(raw.tradeoffs, '关键取舍', LIMITS.tradeoff)
   if (executor && tradeoffs.length === 0) throw new WorkRecordError('INCOMPLETE_WORK_RECORD', '执行者阶段成果必须写明至少一条关键取舍。')
   const version = normalizeVersion(raw.version, executor)
   const verification = normalizeVerification(raw.verification, executor)
-  const evidence = normalizeEvidence(raw.evidence, executor)
+  const evidence = normalizeEvidence(raw.evidence, true)
+  if (role === 'supervisor' || role === 'diagnostician') {
+    if (verification.length === 0) throw new WorkRecordError('WORK_RECORD_ANOMALY_UNVERIFIED', '监督与诊断只记录经核实的重要异常，必须提供实际验证结果。')
+    if (verification.some(item => item.passed === false) || !verification.some(item => item.passed === true)) throw new WorkRecordError('WORK_RECORD_ANOMALY_UNVERIFIED', '监督与诊断异常必须由通过的实际核实验证，不记录未核实或失败猜测。')
+  }
   const nextSteps = stringList(raw.nextSteps, '下一步', LIMITS.next)
   const blockers = stringList(raw.blockers, '阻塞或待决', LIMITS.blocker)
   let recordId = null
@@ -145,8 +171,9 @@ export function prepareWorkRecord(ref, input) {
     if (typeof raw.recordId !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(raw.recordId)) throw new WorkRecordError('INVALID_WORK_RECORD', 'recordId 只允许 1–64 位字母、数字及 . _ -。')
     recordId = raw.recordId
   }
-  const fields = { role, kind, title, summary, tradeoffs, version, verification, evidence, nextSteps, blockers, recordId }
-  const canonical = JSON.stringify({ issue: ref.key, ...fields })
+  const source = context.source && typeof context.source === 'object' ? context.source : null
+  const fields = { role, kind, node, title, summary, tradeoffs, version, verification, evidence, nextSteps, blockers, recordId, source, action, receiptId }
+  const canonical = JSON.stringify({ issue: ref.key, role, kind, title, summary, tradeoffs, version, verification, evidence, nextSteps, blockers, recordId, ...(action ? { action, receiptId } : {}) })
   const workKey = 'wr-' + crypto.createHash('sha256').update(canonical).digest('hex').slice(0, 16)
   const changedList = (input, output) => Array.isArray(input) && input.some((item, i) => typeof item === 'string' ? item !== output[i] : false)
   const verificationChanged = Array.isArray(raw.verification) && raw.verification.some((item, i) => {
@@ -178,6 +205,8 @@ export function renderMarkdown(ref, fields) {
   lines.push('### ' + fields.title)
   lines.push('')
   lines.push('**工作记录**：' + (ROLE_LABELS[fields.role] ?? fields.role) + ' · ' + (KIND_LABELS[fields.kind] ?? fields.kind) + ' · ' + fields.workKey)
+  if (fields.source || fields.node) lines.push('**留档来源**：' + (fields.source ? originLabel(fields.role, fields.node, fields.source) : (NODE_LABELS[fields.node] ?? fields.node ?? '')))
+  if (fields.action) lines.push('**动作回执**：' + (ACTION_LABELS[fields.action] ?? fields.action) + ' · ' + fields.receiptId)
   lines.push('')
   lines.push('**关键结论**')
   lines.push(fields.summary)
@@ -242,7 +271,7 @@ export function parseWorkMarker(body, targetKey) {
 
 export function summarizePrepared(prepared) {
   return {
-    workKey: prepared.workKey, role: prepared.role, kind: prepared.kind, title: prepared.title,
+    workKey: prepared.workKey, role: prepared.role, kind: prepared.kind, node: prepared.node, source: prepared.source, action: prepared.action, receiptId: prepared.receiptId, title: prepared.title,
     summary: prepared.summary, tradeoffs: prepared.tradeoffs, version: prepared.version,
     verification: prepared.verification, evidence: prepared.evidence,
     nextSteps: prepared.nextSteps, blockers: prepared.blockers,

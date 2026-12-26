@@ -72,7 +72,7 @@ function intakeOf(fx) {
 }
 
 function recordFor(fx, receiptCommentId, body) {
-  const prepared = prepareWorkRecord(REF, { role: 'manager', kind: 'note', title: '轮询记录', summary: '后台轮询已登记。' })
+  const prepared = prepareWorkRecord(REF, { role: 'manager', kind: 'note', evidence: [{ label: '版本', url: 'https://github.com/acme/example/commit/' + 'a'.repeat(40) }], title: '轮询记录', summary: '后台轮询已登记。' })
   const authorLogin = 'alice'
   const url = ISSUE_URL + '#issuecomment-' + receiptCommentId
   const record = {
@@ -220,7 +220,7 @@ test('Web 关闭/模型离线语义：显式轮询入口不依赖页面或模型
 test('同账号：已核实工作记录为自写；人工补充与复制正文归人工正常核实；无回执被改/来源未知先核实', async () => {
   const initialComments = [comment(100, 'bob', '已有评论。', '2026-12-24T00:00:00Z')]
   const fx = setup({ comments: initialComments })
-  const prepared = prepareWorkRecord(REF, { role: 'manager', kind: 'note', title: '轮询记录', summary: '后台轮询已登记。' })
+  const prepared = prepareWorkRecord(REF, { role: 'manager', kind: 'note', evidence: [{ label: '版本', url: 'https://github.com/acme/example/commit/' + 'a'.repeat(40) }], title: '轮询记录', summary: '后台轮询已登记。' })
   const record = recordFor(fx, 1000, prepared.markdown)
   const svc = fx.service()
   await svc.tick()
@@ -355,7 +355,7 @@ test('错账号/未核验账号失败关闭：透传 expectedLogin，保留原�
   svc.dispose()
 
   const unverified = setup({ account: { status: 'unverified', login: 'alice', host: 'github.com' }, comments: [comment(100, 'bob', '已有评论。', '2026-12-24T00:00:00Z')] })
-  const prepared = prepareWorkRecord(REF, { role: 'manager', kind: 'note', title: '未核验账号记录', summary: '后台轮询记录。' })
+  const prepared = prepareWorkRecord(REF, { role: 'manager', kind: 'note', evidence: [{ label: '版本', url: 'https://github.com/acme/example/commit/' + 'a'.repeat(40) }], title: '未核验账号记录', summary: '后台轮询记录。' })
   recordFor(unverified, 1000, prepared.markdown)
   const svc2 = unverified.service()
   await svc2.tick()
@@ -371,7 +371,7 @@ test('错账号/未核验账号失败关闭：透传 expectedLogin，保留原�
 
 test('工作记录标记来源未知、无本地回执或摘要被改先核实；数字/字符串回执与可信复制仍按 #201 契约', async () => {
   const fx = setup({ comments: [comment(100, 'bob', '已有评论。', '2026-12-24T00:00:00Z')] })
-  const prepared = prepareWorkRecord(REF, { role: 'manager', kind: 'note', title: '轮询记录', summary: '后台轮询已登记。' })
+  const prepared = prepareWorkRecord(REF, { role: 'manager', kind: 'note', evidence: [{ label: '版本', url: 'https://github.com/acme/example/commit/' + 'a'.repeat(40) }], title: '轮询记录', summary: '后台轮询已登记。' })
   recordFor(fx, 1000, prepared.markdown)
   let svc = fx.service()
   await svc.tick()
@@ -380,7 +380,7 @@ test('工作记录标记来源未知、无本地回执或摘要被改先核实�
   const unknownKeyBody = unknownContent + '\n<!-- ghost-hive-work-record v1 issue=' + REF.key + ' key=wr-0123456789abcdef content=' + hash(unknownContent) + ' -->\n'
   const tamperedBody = prepared.markdown.replace(/content=[0-9a-f]{64}/, 'content=' + 'b'.repeat(64))
   assert.notEqual(tamperedBody, prepared.markdown)
-  const noReceiptPrepared = prepareWorkRecord(REF, { role: 'manager', kind: 'note', title: '无回执记录', summary: '这份记录没有本地回执。' })
+  const noReceiptPrepared = prepareWorkRecord(REF, { role: 'manager', kind: 'note', evidence: [{ label: '版本', url: 'https://github.com/acme/example/commit/' + 'a'.repeat(40) }], title: '无回执记录', summary: '这份记录没有本地回执。' })
   fx.workRecords.save({
     workKey: noReceiptPrepared.workKey, issueKey: REF.key, spaceId: fx.space.id,
     ref: { key: REF.key, repoKey: 'github.com/acme/example', host: 'github.com', owner: 'acme', repo: 'example', number: 1, url: ISSUE_URL },
