@@ -321,6 +321,7 @@ async function readVerifiedPr({ mergeAdapter, context, number, candidateCommit, 
 export async function approveRepoDelivery({
   space, intake, intakeStore, repoKey, candidateCommit, candidateStore, mainSettleStore, mergeAdapter,
   userTurn, exec = execFileAsync, jointSource = null,
+  authorizationStore = null, policyIssueKey = null, assertPreWrite = null,
 }) {
   if (!mainSettleStore || typeof mainSettleStore.approve !== 'function') throw new ReleaseError('MAIN_SETTLE_STORE_REQUIRED', '缺少分仓交付登记入口。')
   assertMergeAdapterContract(mergeAdapter)
@@ -331,6 +332,19 @@ export async function approveRepoDelivery({
   const expectedLogin = assertVerifiedAccount(repoBinding)
   const source = assertApprovalSource({ userTurn, intake })
   return withMainSettleLock(mainRefOf(main.key, main.number), async () => {
+    const policyIssue = policyIssueKey ?? (main.key + '#' + main.number)
+    const assertNotForbidden = (phaseText) => {
+      if (!authorizationStore) return
+      const forbids = mergePolicyForbids({ store: authorizationStore, repoKey, issueKey: policyIssue, spaceId: space.id })
+      if (forbids.forbidden) {
+        throw new ReleaseError('MERGE_FORBIDDEN_BY_POLICY', '写前策略复核（' + phaseText + '）：当前预设授权策略明确禁止合入 ' + repoKey + '（来源：' + String(forbids.source) + '）；禁止优先，人工确认不能覆盖；零登记零写入。')
+      }
+    }
+    const assertAuthority = async (phase) => {
+      if (typeof assertPreWrite === 'function') await assertPreWrite({ phase, spaceId: space.id, repoKey, candidateCommit, targetBranch: null })
+    }
+    assertNotForbidden('批准入口')
+    await assertAuthority('approve-entry')
     const candidate = findMainCandidate(candidateStore, space, main.key, main.number, repoKey)
     assertUsableCandidate(candidate)
     if (candidateCommit !== candidate.headCommit) {
@@ -362,6 +376,10 @@ export async function approveRepoDelivery({
     if (existing?.pendingWrite) {
       throw new ReleaseError('PREVIOUS_DELIVERY_UNVERIFIED', repoKey + ' 上一次合入的结果尚待核实，不能用新的批准替换写入记录。')
     }
+    // 异步核实（账号/目标读取）之后、批准写入之前：复核生命周期/主管授权与禁止优先策略。
+    assertNotForbidden('批准写入前')
+    await assertAuthority('approve-seal')
+    assertNotForbidden('批准同步复核')
     const record = mainSettleStore.approve({
       spaceId: space.id, mainKey: main.key, mainNumber: main.number, repoKey,
       candidateId: candidate.id, pr: { number: candidate.pr.number, url: candidate.pr.url },
@@ -450,7 +468,7 @@ export async function authorizeRepoDeliveryByPreset({
         throw new ReleaseError(code, '预设策略未允许 ' + repoKey + ' 合入候选 ' + candidate.headCommit.slice(0, 12) + '（effect=' + evaluation.effect + '，reason=' + evaluation.reason + '）；未产生分仓批准，零写入。')
       }
       // 异步核实（账号/目标读取、模型判定）之后、写批准之前：复核当前授权、空间/Hive 生命周期与最新策略。
-      if (typeof assertPreWrite === 'function') await assertPreWrite({ phase: 'approve', repoKey, candidateCommit: candidate.headCommit, targetBranch })
+      if (typeof assertPreWrite === 'function') await assertPreWrite({ phase: 'approve', spaceId: space.id, repoKey, candidateCommit: candidate.headCommit, targetBranch })
       // 以下为同步最终复核（到 approve 写入之间没有 await）：禁止优先、策略修订一致、候选与范围未变。
       const forbidsNow = mergePolicyForbids({ store: authorizationStore, repoKey, issueKey: policyIssue, spaceId: space.id })
       if (forbidsNow.forbidden) {
@@ -510,7 +528,7 @@ export async function authorizeRepoDeliveryByPreset({
  */
 export async function approveRepoDeliveryFromNative({
   agent, listSpaces, workspaceRegistry, intakeStore, candidateStore, mainSettleStore, mergeAdapter,
-  exec = execFileAsync, jointSource = null,
+  exec = execFileAsync, jointSource = null, authorizationStore = null, policyIssueKey = null, assertPreWrite = null,
 }) {
   if (!intakeStore || typeof intakeStore.getTakeover !== 'function' || typeof listSpaces !== 'function') {
     throw new ReleaseError('APPROVAL_SOURCE_REQUIRED', '缺少原生接管台账或空间入口；不能核对批准来源。')
@@ -549,6 +567,7 @@ export async function approveRepoDeliveryFromNative({
     space, intake: trusted, intakeStore, repoKey: fields.repo, candidateCommit: fields.candidateCommit,
     candidateStore, mainSettleStore, mergeAdapter, jointSource,
     userTurn: { sessionId, seq: turn.seq, at: turn.at, text: turn.text }, exec,
+    authorizationStore, policyIssueKey, assertPreWrite,
   })
 }
 
@@ -802,8 +821,16 @@ export async function deliverApprovedRepo({
       throw new ReleaseError('APPROVAL_REQUIRED', '主单 ' + mainRefOf(main.key, main.number) + ' 的 ' + repoKey + ' 没有用户明确批准（仓库 + 精确候选）的交付登记；检查通过不授予发布权限。')
     }
     const context = adapterContextOf({ repoBinding, repoKey, targetBranch: record.approval.targetBranch, headBranch: null })
-    // Diagnostic receipt draft limit: re-verify native turn + fingerprint + row +
-    // manualGate + candidate + integration proof inside the main-settle lock.
+    const checkReceiptWrite = async () => {
+      if (typeof assertPreWrite === 'function') await assertPreWrite({ phase: 'merge-receipt', spaceId: space.id, repoKey, candidateCommit: record.approval.candidateCommit, targetBranch: record.approval.targetBranch })
+      if (authorizationStore) {
+        const forbidsReceipt = mergePolicyForbids({ store: authorizationStore, repoKey, issueKey: policyIssueKey !== undefined ? policyIssueKey : (main.key + '#' + main.number), spaceId: space.id })
+        if (forbidsReceipt.forbidden) {
+          throw new ReleaseError('MERGE_FORBIDDEN_BY_POLICY', '回执写前策略复核：当前预设授权策略明确禁止合入 ' + repoKey + '（来源：' + String(forbidsReceipt.source) + '）；零本地回执写入。')
+        }
+      }
+    }
+    // Re-verify the native turn, fingerprint, row, manual gate and merge proof inside the lock.
     // Only seal/delivered reuse or proven local receipt completion is reachable;
     // every refusal throws BEFORE any local or remote write and never enters merge.
     if (receiptBasis) {
@@ -829,6 +856,7 @@ export async function deliverApprovedRepo({
       if (!proof) throw new ReleaseError('MERGE_UNCONFIRMED', '锁内合入证明缺失；零远端写零本地写。')
       if (typeof receiptDeps?.verifyTurn === 'function') await receiptDeps.verifyTurn()
       if (record.status === 'delivered') return { record, delivered: true, reused: true, proof, receiptOnly: true }
+      await checkReceiptWrite()
       const updated = mainSettleStore.recordReceipt(record.id, {
         state: 'confirmed', phase: 'merge', prNumber: record.pr.number, prUrl: record.pr.url,
         head: verdict.mergeCommit, base: verdict.base,
@@ -894,6 +922,7 @@ export async function deliverApprovedRepo({
       if (pr.merged === true && typeof pr.mergeCommitSha === 'string' && pr.mergeCommitSha.trim() !== '') {
         proofResult = await proveIntegrationState({ issueAdapter, context, targetBranch: record.approval.targetBranch, mergeCommit: pr.mergeCommitSha.trim(), baseTip: record.pendingWrite.base, candidateCommit: record.pendingWrite.candidateCommit })
         if (proofResult.proved) {
+          await checkReceiptWrite()
           record = mainSettleStore.recordReceipt(record.id, {
             state: 'confirmed', phase: 'merge', prNumber: record.pr.number, prUrl: record.pr.url,
             head: pr.mergeCommitSha.trim(), base: record.pendingWrite.base,
@@ -917,6 +946,7 @@ export async function deliverApprovedRepo({
         record = mainSettleStore.hold(record.id, { code: proof.reason, detail: repoKey + ' 的 PR 已合并标记读回，但合并提交父节点/目标包含证明未过；不视为本次交付，保持待核实。' })
         return { record, delivered: false, held: true, reason: proof.reason }
       }
+      await checkReceiptWrite()
       record = mainSettleStore.recordReceipt(record.id, {
         state: 'confirmed', phase: 'merge', prNumber: record.pr.number, prUrl: record.pr.url,
         head: pr.mergeCommitSha.trim(), base: recordedBase,
@@ -987,31 +1017,35 @@ export async function deliverApprovedRepo({
     let sealEvaluation = null
     const sealPolicyIssue = policyIssueKey !== undefined ? policyIssueKey : (main.key + '#' + main.number)
     for (let attempt = 0; attempt < 3 && !sealVerified; attempt += 1) {
+      // 先核对写前授权/生命周期与禁止优先策略，再做会 await 的模型复评和记录门复核，
+      // 最后在其后同步再查一次；这样异步期间的禁止/改档/换任/暂停都不会产生封条。
       if (authorizationStore) {
         const forbids = mergePolicyForbids({ store: authorizationStore, repoKey, issueKey: sealPolicyIssue, spaceId: space.id })
         if (forbids.forbidden) {
           throw new ReleaseError('MERGE_FORBIDDEN_BY_POLICY', '写前策略复核：当前预设授权策略明确禁止合入 ' + repoKey + '（来源：' + String(forbids.source) + '）；禁止优先，零封条零写入。')
         }
-        if (record.approval.source?.kind === 'preset-policy') {
-          sealEvaluation = await evaluateMergePolicy({
-            store: authorizationStore, repoKey, issueKey: sealPolicyIssue, spaceId: space.id,
-            targetBranch: record.approval.targetBranch, candidateCommit: candidate.headCommit,
-            authorizeModel: authorizeMergeModel,
-            evidence: { ...(record.approval.source.evidence ?? {}), candidateCommit: candidate.headCommit, targetBranch: record.approval.targetBranch, targetHead: freshHead },
-          })
-          if (sealEvaluation.effect !== 'allow') {
-            const code = sealEvaluation.forbidden || sealEvaluation.effect === 'deny' || sealEvaluation.reason === 'forbidden'
-              ? 'MERGE_FORBIDDEN_BY_POLICY' : 'MERGE_POLICY_CONFIRM_REQUIRED'
-            throw new ReleaseError(code, '写前策略复核：预设策略已变更（修订 ' + sealEvaluation.policyRevision + '），对 ' + repoKey + ' 候选 ' + candidate.headCommit.slice(0, 12) + ' 当前判定为 ' + sealEvaluation.effect + '（' + sealEvaluation.reason + '）；必须重新核权，零封条零写入。')
-          }
-        }
       }
-      if (typeof assertPreWrite === 'function') await assertPreWrite({ phase: 'merge-seal', repoKey, candidateCommit: candidate.headCommit, targetBranch: record.approval.targetBranch })
+      if (typeof assertPreWrite === 'function') await assertPreWrite({ phase: 'merge-seal', spaceId: space.id, repoKey, candidateCommit: candidate.headCommit, targetBranch: record.approval.targetBranch })
       if (typeof beforeMerge === 'function') {
         const check = beforeMerge({ phase: 'merge', record, repoKey, mainKey: main.key, mainNumber: main.number, trusted: intakeStore.getTakeover({ repoKey: intake.repoKey, number: intake.number }), candidate })
         const recordGate = typeof check?.then === 'function' ? await check : check
         if (recordGate?.allow === false) return { record, delivered: false, held: true, reason: recordGate.reason ?? 'DELIVERY_RECORDS_MISSING', readiness: recordGate.readiness ?? null }
       }
+      if (authorizationStore && record.approval.source?.kind === 'preset-policy') {
+        sealEvaluation = await evaluateMergePolicy({
+          store: authorizationStore, repoKey, issueKey: sealPolicyIssue, spaceId: space.id,
+          targetBranch: record.approval.targetBranch, candidateCommit: candidate.headCommit,
+          authorizeModel: authorizeMergeModel,
+          evidence: { ...(record.approval.source.evidence ?? {}), candidateCommit: candidate.headCommit, targetBranch: record.approval.targetBranch, targetHead: freshHead },
+        })
+        if (sealEvaluation.effect !== 'allow') {
+          const code = sealEvaluation.forbidden || sealEvaluation.effect === 'deny' || sealEvaluation.reason === 'forbidden'
+            ? 'MERGE_FORBIDDEN_BY_POLICY' : 'MERGE_POLICY_CONFIRM_REQUIRED'
+          throw new ReleaseError(code, '写前策略复核：预设策略已变更（修订 ' + sealEvaluation.policyRevision + '），对 ' + repoKey + ' 候选 ' + candidate.headCommit.slice(0, 12) + ' 当前判定为 ' + sealEvaluation.effect + '（' + sealEvaluation.reason + '）；必须重新核权，零封条零写入。')
+        }
+      }
+      // 以上模型复评/记录门均可能 await：其后再次核对写前授权、生命周期、现任主管，零封条拒绝异步撤权。
+      if (typeof assertPreWrite === 'function') await assertPreWrite({ phase: 'merge-seal', spaceId: space.id, repoKey, candidateCommit: candidate.headCommit, targetBranch: record.approval.targetBranch })
       // 以下为同步最终复核（到 markPendingWrite 之间没有 await）：
       const trustedFresh = intakeStore.getTakeover({ repoKey: intake.repoKey, number: intake.number })
       assertTrustedMain({ space, intake, intakeStore })
@@ -1317,7 +1351,7 @@ export async function settleMainIssue({
     // Formal scope proof gate runs for BOTH normal settlement and receipt drafts.
     const { scope, candidates, remaining, remainingReasons, acceptanceByRepo } = await proveScopeDeliveriesReadOnly({ space, trusted, mainKey: main.key, mainSettleStore, candidateStore, issueAdapter, issueAdapterFor, jointSource, intakeStore, releaseDeployStore, policyStore, issueReader, mergeAdapter, useAcceptance: true })
     // 异步范围证明之后、任何摘要或关单写入之前：复核当前主管授权与空间/Hive 生命周期。
-    if (typeof assertPreWrite === 'function') await assertPreWrite({ phase: 'settle-scope', mainKey: main.key, mainNumber: main.number })
+    if (typeof assertPreWrite === 'function') await assertPreWrite({ phase: 'settle-scope', spaceId: space.id, mainKey: main.key, mainNumber: main.number })
     const persistSummary = () => buildDeliverySummary({ space, intake, trusted, candidateStore, mainSettleStore, acceptanceByRepo })
     // #216：诊断草稿的限定关单也先核存档；只读检查，不落摘要、不关单。
     if (receiptBasis && remaining.length === 0 && scope.repoKeys.size > 0 && typeof beforeClose === 'function') {
@@ -1369,6 +1403,8 @@ export async function settleMainIssue({
         throw new ReleaseError(code, code + '：关单回执归因限定未通过（' + verdict.outcome + '）：' + verdict.reason + ' 未关远端，未写本地摘要。')
       }
       if (typeof receiptDeps?.verifyTurn === 'function') await receiptDeps.verifyTurn()
+      // 原生回合复核可能 await：写回关单回执事实之前再次核对授权/生命周期，异步撤权零本地回执。
+      if (typeof assertPreWrite === 'function') await assertPreWrite({ phase: 'settle-receipt', spaceId: space.id, mainKey: main.key, mainNumber: main.number })
       return finishCloseFromVerdict({ mainSettleStore, summary: summaryNow, verdict: verdict.closeVerdict, remaining: [] })
     }
     const summaryBefore = mainSettleStore.getSummary({ spaceId: space.id, mainKey: main.key, mainNumber: main.number })
@@ -1423,7 +1459,7 @@ export async function settleMainIssue({
     if (!closeWatermark.ok) throw new ReleaseError('ISSUE_EVENTS_UNREADABLE', '首次关主单写前必须只读记录事件水位；事件流不可读时不写入，保持待核实。')
     await assertLiveAccount({ mergeAdapter, context: mainContext, expectedLogin })
     // 水位读取/账号核对都是 await：写封条与关单前复核当前主管授权与空间/Hive 生命周期，并再核最新总计划。
-    if (typeof assertPreWrite === 'function') await assertPreWrite({ phase: 'close-main-seal', mainKey: main.key, mainNumber: main.number })
+    if (typeof assertPreWrite === 'function') await assertPreWrite({ phase: 'close-main-seal', spaceId: space.id, mainKey: main.key, mainNumber: main.number })
     // #216：迭代逐仓真实合入事实均保留；必要回执未存档时等待，补齐后下一次调用从这里接续关单，绝不重放合入。
     if (typeof beforeClose === 'function') {
       const check = beforeClose({ phase: 'close', receiptOnly: false, trusted: assertTrustedMain({ space, intake, intakeStore }), mainKey: main.key, mainNumber: main.number, acceptanceByRepo })
@@ -1433,6 +1469,8 @@ export async function settleMainIssue({
         return { settled: false, closed: false, held: true, reason: archiveGate.reason ?? 'DELIVERY_ARCHIVE_PENDING', readiness: archiveGate.readiness ?? null, remaining: [], remainingReasons: {}, summary }
       }
     }
+    // beforeClose 存档门可能 await：保存关单封条前最后一次同步复核授权/生命周期，异步撤权零封条。
+    if (typeof assertPreWrite === 'function') await assertPreWrite({ phase: 'close-main-seal', spaceId: space.id, mainKey: main.key, mainNumber: main.number })
     const trustedFresh = assertTrustedMain({ space, intake, intakeStore })
     assertCompletePlan(trustedFresh)
     const lateRepair = holdPendingRepairs()

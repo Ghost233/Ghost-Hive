@@ -354,7 +354,12 @@ test('deliver receipt draft: existing seal succeeds with local receipt only, zer
   const fp = fpOf(h, { code: 'MERGE_WRITE_UNVERIFIED', issueKey: MAIN_KEY + '#25', deliveryId: 'd-1' })
   assert.equal(fp.length, 16)
   let turnChecks = 0
-  const res = await deliverApprovedRepo(deliverArgs(h, MAIN_KEY, { code: 'MERGE_WRITE_UNVERIFIED', recordId: 'd-1', fingerprint: fp, mainRaw: 'ghost233/fixture-receipt-test#25', repo: MAIN_KEY }, async () => { turnChecks++ }))
+  const args = deliverArgs(h, MAIN_KEY, { code: 'MERGE_WRITE_UNVERIFIED', recordId: 'd-1', fingerprint: fp, mainRaw: 'ghost233/fixture-receipt-test#25', repo: MAIN_KEY }, async () => { turnChecks++ })
+  const res = await deliverApprovedRepo({ ...args, assertPreWrite: guard => {
+    assert.equal(guard.phase, 'merge-receipt')
+    assert.equal(guard.spaceId, h.space.id)
+    assert.equal(guard.candidateCommit, h.doc.deliveries[0].approval.candidateCommit)
+  } })
   assert.equal(res.delivered, true)
   assert.equal(res.receiptOnly, true)
   assert.equal(res.record.status, 'delivered')

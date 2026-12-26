@@ -53,7 +53,7 @@ import { requestFinalPr } from './lib/release.js'
 import { createExecutionPr } from './lib/execution-pr.js'
 import { mergeExecutionPr } from './lib/integration-merge.js'
 import { settleIntegrationMerge } from './lib/integration-settle.js'
-import { authorizeOwnerRepoAction, authorizeRepoToolCall, callerSessionId } from './lib/integration/owner-authority.js'
+import { authorizeManagerSession, authorizeOwnerRepoAction, authorizeRepoToolCall, callerSessionId } from './lib/integration/owner-authority.js'
 import { handbackJointEvidence, resolveJointMain } from './lib/joint/handback.js'
 import { organizeOwnerIntegration } from './lib/integration/owner-organizer.js'
 import { organizeRepoFormalDelivery } from './lib/integration/owner-delivery.js'
@@ -1087,6 +1087,14 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     const primary = space.multiRepoMode ? space.coordinationRepo : space.repo
     const workspace = primary ? svc('workspaceRegistry')?.get?.(primary.workspaceId) : null
     return Array.isArray(workspace?.sessionIds) && workspace.sessionIds.includes(managerId)
+  }
+  // Resolve the live binding on every write, including after asynchronous evidence checks.
+  const assertMainDeliveryWriteAuthority = ({ agent, spaceId }) => {
+    const space = store.getSpace(spaceId)
+    if (!lifecycle.canAct() || !space || spaceLifecycleOf(space) !== 'active') {
+      throw Object.assign(new Error('Hive 或该空间已停用、暂停或解绑，本次写入已取消。'), { code: 'SPACE_NOT_ACTIVE' })
+    }
+    return authorizeManagerSession({ space, agent, workspaceRegistry: ctx.workspaceRegistry, intakeStore })
   }
   const authorizeQueueAdjustment = ({ sessionId, record }) => {
     if (typeof sessionId !== 'string' || !sessionId || !record) return null
@@ -4704,12 +4712,16 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       render: (_args, value) => renderDelivery(value),
     },
     async execute(_args, exec) {
+      const writeGuard = payload => assertMainDeliveryWriteAuthority({ agent: exec.agent, spaceId: payload?.spaceId ?? payload?.space?.id, phase: payload?.phase })
       return approveRepoDeliveryFromNative({
         agent: exec.agent,
         listSpaces: () => store.listSpaces(),
         workspaceRegistry: ctx.workspaceRegistry,
         intakeStore, candidateStore, mainSettleStore,
         mergeAdapter: mergeAdapter(), jointSource,
+        authorizationStore: startAuthorizationStore,
+        authorizeMergeModel: mergeAuthorizationModel,
+        assertPreWrite: writeGuard,
       })
     },
   }))
@@ -4731,6 +4743,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       // A malformed/foreign main-settle marker or main/repo mismatch refuses with
       // zero remote and zero local writes. Without any marker, normal delivery runs.
       const agent = exec?.agent
+      const writeGuard = payload => assertMainDeliveryWriteAuthority({ agent, spaceId: payload?.spaceId ?? payload?.space?.id, phase: payload?.phase })
       const userText = agent ? await readCurrentTurnUserText(agent, { requireOpen: true }) : ''
       const directive = parseMainReceiptDirective(userText, 'deliver')
       if (!directive.ok) {
@@ -4746,11 +4759,15 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
           if (error?.code === 'PLAN_INCOMPLETE') error.message += ' 已批准的单仓直提 PR 请用 hive_merge_approved_final，main 填原工单。'
           throw error
         }
+        writeGuard({ spaceId: target.space.id })
         const result = await deliverApprovedRepo({
           ...target, intakeStore, repoKey: args.repo.trim(),
           candidateStore, reviewStore, mainSettleStore,
           mergeAdapter: mergeAdapter(), issueAdapter: issueAdapter(), exec: execFileAsync, jointSource,
           beforeMerge: beforeMergeIteration,
+          authorizationStore: startAuthorizationStore, authorizeMergeModel: mergeAuthorizationModel,
+          policyIssueKey: target.intake.repoKey + '#' + target.intake.number,
+          assertPreWrite: writeGuard,
         })
         return result.delivered === true ? archiveHostResult(exec, 'merge', result) : result
       }
@@ -4767,6 +4784,9 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         candidateStore, reviewStore, mainSettleStore,
         mergeAdapter: mergeAdapter(), issueAdapter: issueAdapter(), exec: execFileAsync, jointSource,
         beforeMerge: beforeMergeIteration,
+        authorizationStore: startAuthorizationStore, authorizeMergeModel: mergeAuthorizationModel,
+        policyIssueKey: intake.repoKey + '#' + intake.number,
+        assertPreWrite: writeGuard,
         receiptBasis: directive.basis,
         receiptDeps: {
           store, executionStore,
@@ -4877,6 +4897,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       // a close draft can ONLY reach lock-verified attributed close settlement,
       // never a fresh close write or S2 close write.
       const agent = exec?.agent
+      const writeGuard = payload => assertMainDeliveryWriteAuthority({ agent, spaceId: payload?.spaceId ?? payload?.space?.id, phase: payload?.phase })
       const userText = agent ? await readCurrentTurnUserText(agent, { requireOpen: true }) : ''
       const directive = parseMainReceiptDirective(userText, 'settle')
       if (!directive.ok) {
@@ -4900,6 +4921,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       }
       if (!directive.restricted) {
         const { intake, space } = resolveMainTarget({ store, intakeStore, workspaceRegistry: ctx.workspaceRegistry, agent: exec.agent, reference: args.main })
+        await writeGuard({ spaceId: space.id, phase: 'settle-entry' })
         verifyPendingRepairs(space, intake)
         const delivered = mainSettleStore.list().filter(item => item.spaceId === space.id && item.mainKey === intake.repoKey && item.mainNumber === intake.number && item.status === 'delivered')
         const archived = []
@@ -4909,6 +4931,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
           mergeAdapter: mergeAdapter(), issueAdapter: issueAdapter(), exec: execFileAsync, jointSource, repairStore: postDeliveryRepairStore,
           beforeClose: beforeCloseIteration,
           releaseDeployStore, policyStore: startAuthorizationStore,
+          assertPreWrite: writeGuard,
         })
         return cleanupAfterSettlement(space, intake, archived.some(item => item.archive?.ready === false) ? { ...settlement, archiveReceipts: archived.map(item => item.archive) } : settlement)
       }
@@ -4920,6 +4943,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         throw err
       }
       const { intake, space } = resolveMainTarget({ store, intakeStore, workspaceRegistry: ctx.workspaceRegistry, agent, reference: args.main })
+      await writeGuard({ spaceId: space.id, phase: 'settle-receipt-entry' })
       verifyPendingRepairs(space, intake)
       const delivered = mainSettleStore.list().filter(item => item.spaceId === space.id && item.mainKey === intake.repoKey && item.mainNumber === intake.number && item.status === 'delivered')
       for (const record of delivered) await archiveHostResult(exec, 'merge', { delivered: true, held: false, record })
@@ -4928,6 +4952,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         mergeAdapter: mergeAdapter(), issueAdapter: issueAdapter(), exec: execFileAsync, jointSource, repairStore: postDeliveryRepairStore,
         beforeClose: beforeCloseIteration,
         releaseDeployStore, policyStore: startAuthorizationStore,
+        assertPreWrite: writeGuard,
         receiptBasis: directive.basis,
         receiptDeps: {
           store, executionStore,
