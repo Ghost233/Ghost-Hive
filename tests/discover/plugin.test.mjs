@@ -99,7 +99,8 @@ test('real plugin: default OFF, explicit user tool enables, fake gh background t
     inject: (_deps, callback) => callback(ctx),
   }
   const stateDir = path.join(root, 'state')
-  apply(ctx, { stateDir })
+  // The fixture counts only discovery API calls. Already-managed issue polling uses separate endpoints.
+  apply(ctx, { stateDir, pollEnabled: false })
   t.after(() => { for (const dispose of disposers.reverse()) { try { dispose() } catch {} } })
   const host = getHostEntry('dsh-ghost-hive')
   const tool = name => captured.find(item => item.name === name)
