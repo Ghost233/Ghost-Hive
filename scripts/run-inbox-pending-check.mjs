@@ -270,6 +270,14 @@ async function main() {
     const seedMarker = "      if (req.method === 'POST' && url.pathname === '/intake/seed') {"
     if (!probeIndex.includes(seedMarker)) throw new Error('probe seed marker missing')
     const titleRoute = [
+      "      if (req.method === 'POST' && url.pathname === '/execution/flow-fixture') {",
+      "        const record = entry.executionStore.list().find(item => item.number === 40)",
+      "        entry.executionStore.update(record.id, next => {",
+      "          for (const status of ['rejected', 'unknown']) next.deliveries.push({ id: 'fixture-' + status, sessionId: next.sessionId, requestedAt: new Date().toISOString(), status, error: status === 'rejected' ? '模拟目标拒绝' : '模拟回执缺失' })",
+      "        })",
+      "        sendJson(res, 200, { ok: true })",
+      "        return",
+      "      }",
       "      if (req.method === 'POST' && url.pathname === '/execution/title') {",
       "        const body = await readBody(req)",
       "        const record = entry.executionStore.list().find(item => item.number === Number(body?.number ?? 40))",
@@ -444,6 +452,24 @@ async function main() {
     const results = afterEvents.filter(e => e.type === 'user/message' && e.data?.source?.kind === 'user-question-reply' && e.data.source.callId === callId)
     check('P11', 'Native question answered exactly once with the selected label', results.length === 1 && JSON.parse(results[0].data.content[0].text).answers[0].selected[0] === EXPECT.options[1].label, { results: results.length })
     await browser.screenshot(path.join(shotsDir, '04-reselected.png'))
+    // Synthetic outcomes are confined to the disposable Host, after all native answer checks.
+    await probeApi('POST', '/execution/flow-fixture', {})
+    await browser.evalJs("[...document.querySelectorAll('button,[role=treeitem],[role=button],a')].find(b=>b.textContent.trim().startsWith('接管 acme-org/service-alpha'))?.click()")
+    await sleep(500)
+    await browser.raw(['press', 'Meta+Alt+,'])
+    const visible = async code => (await browser.evalJs(code)).trim() === 'true'
+    await waitUntil('Hive settings', () => visible("[...document.querySelectorAll('button')].some(b=>b.textContent.trim()==='Ghost Hive 诊断')"), 12000)
+    await browser.evalJs("[...document.querySelectorAll('button')].find(b=>b.textContent.trim()==='Ghost Hive 诊断').click()")
+    const flowPanel = "document.querySelector('#hive-message-flow-panel')"
+    await waitUntil('message flow', () => visible(flowPanel + "?.innerText.includes('模拟目标拒绝')"), 15000)
+    const flowText = JSON.parse(await browser.evalJs(flowPanel + '.innerText'))
+    check('D01', 'Real dispatch and synthetic rejection / unknown are distinct', ['模拟目标拒绝', '模拟回执缺失', '不代表任务'].every(text => flowText.includes(text)), {})
+    await browser.evalJs("[...document.querySelectorAll('.hive-flow-status-btn')].find(b=>b.textContent.startsWith('未送达')).click()")
+    await waitUntil('filtered failure', () => visible("document.querySelector('.hive-flow-item[data-status=undelivered]') !== null && !document.querySelector('.hive-flow-item:not([data-status=undelivered])')"), 5000)
+    const failure = JSON.parse(await browser.evalJs("[...document.querySelectorAll('.hive-flow-item')].map(el=>el.innerText).join(' ')"))
+    check('D02', 'Failed delivery identifies ticket, recipient and reason', ['service-alpha#40','执行','模拟目标拒绝'].every(text=>failure.includes(text)) && !failure.includes(execSessionId), {})
+    await browser.evalJs(flowPanel + ".scrollIntoView({block:'center'})")
+    await browser.screenshot(path.join(shotsDir, '05-message-flow.png'))
     const rawEvidence = { runId, spaceId: space.id, managerId, executionSessionId: execSessionId, callId, checks, decision: row, nativeEvents: afterEvents.length }
     fs.writeFileSync(path.join(rawDir, 'evidence.json'), JSON.stringify(rawEvidence, null, 2) + '\n')
     exitCode = checks.every(c => c.pass) ? 0 : 1

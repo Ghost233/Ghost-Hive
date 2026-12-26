@@ -44,6 +44,7 @@
     "lib/ci/*.js",
     "lib/inbox/*.js",
     "lib/intervention/*.js",
+    "lib/diagnostics/*.js",
     "cordis.patch.yml",
     "locale/*.json",
     "docs",

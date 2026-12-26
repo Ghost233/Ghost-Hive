@@ -25,8 +25,9 @@ registerHooks({
   },
 })
 const { HiveRemoteService, listWorkspaceBranches } = await import('../plugin/dsh-ghost-hive/lib/service.js')
-const { remoteMethods } = await import('@deepseek-ai/dsh-typert-protocol')
+const { remoteMethods, bindTypertRemote } = await import('@deepseek-ai/dsh-typert-protocol')
 const { TypertGatewayService } = await import('@deepseek-ai/dsh-api-gateway')
+const { HiveDiagnosticsService } = await import('../plugin/dsh-ghost-hive/lib/diagnostics-service.js')
 
 function makeGitRepo(dir, branch = 'dev') {
   fs.mkdirSync(dir, { recursive: true })
@@ -548,4 +549,66 @@ test('自动化页事件视图暴露固定会话候选、归档标记与唤醒�
     status: 'completed', startedAt: '2026-12-25T10:01:02.000Z', completedAt: '2026-12-25T10:01:05.000Z', checkedAt: '2026-12-25T10:01:06.000Z',
     turn: 1, endSeq: 7, endKind: 'completed', error: null,
   })
+})
+
+test('diagnostics messageFlow is a bare-parameter Remote invocable through real Gateway invoke and never writes ledgers', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-hive-msgflow-gw-'))
+  try {
+    const stateDir = path.join(root, 'state')
+    fs.mkdirSync(stateDir)
+    const noticePath = path.join(stateDir, 'consults.json')
+    fs.writeFileSync(noticePath, JSON.stringify({ version: 1, notices: { n1: { noticeId: 'n1', sessionId: 'owner-b', text: '仅入箱', createdAt: '2026-12-25T00:00:00.000Z' } } }))
+    const beforeBytes = fs.readFileSync(noticePath, 'utf8')
+    const beforeMtime = fs.statSync(noticePath).mtimeMs
+    const spaces = [
+      { id: 'space-a', name: 'A空间', repo: { workspaceId: 'ws-a', workspacePath: '/tmp/ws-a', owner: { sessionId: 'owner-a' } } },
+      { id: 'space-b', name: 'B空间', repo: { workspaceId: 'ws-b', workspacePath: '/tmp/ws-b', owner: { sessionId: 'owner-b' } } },
+    ]
+    const workspaces = [{ id: 'ws-a', path: '/tmp/ws-a', sessionIds: ['viewer-a', 'owner-a'] }, { id: 'ws-b', path: '/tmp/ws-b', sessionIds: ['viewer-b', 'owner-b'] }]
+    let statusReads = 0
+    const reminders = { ledger: () => new Map([
+      ['r-ok', { id: 'r-ok', spaceId: 'space-a', status: 'delivered', sessionId: 'viewer-a' }],
+      ['r-bad', { id: 'r-bad', spaceId: 'space-a', status: 'unavailable', error: '目标会话已消失', sessionId: 'viewer-a' }],
+      ['r-pend', { id: 'r-pend', spaceId: 'space-a', status: 'pending', sessionId: 'viewer-a' }],
+      ['r-other', { id: 'r-other', spaceId: 'space-b', status: 'unavailable', error: 'B空间私密原因', sessionId: 'owner-b' }],
+    ]) }
+    const consult = { getStatus: spaceId => { statusReads += 1; return { consults: [], replies: [], spaceId } } }
+    const exchange = { getStatus: spaceId => { statusReads += 1; return { exchanges: [], escalations: [], spaceId } } }
+    const service = Object.assign(Object.create(HiveDiagnosticsService.prototype), {
+      store: { listSpaces: () => spaces }, executionStore: { list: () => [] },
+      worktreeStore: { list: () => [] }, workspaceRegistry: { list: () => workspaces },
+      reviewStore: { list: () => [] }, conflictStore: { list: () => [] },
+      stateDir, reminders, consult, exchange,
+    })
+    service.typertRemote = bindTypertRemote(service, 'hiveDiagnostics', { namespace: 'hive' })
+    const fakeContext = {
+      typert: { local: { get: () => undefined, hasSeen: () => false }, lookups: { definitions: () => [] } },
+      reflect: { props: { hiveDiagnostics: { type: 'service' } } },
+      get: key => key === 'hiveDiagnostics' ? service : undefined,
+      extend: () => ({ get: () => service }),
+    }
+    const gateway = Object.assign(Object.create(TypertGatewayService.prototype), { ctx: fakeContext })
+    const call = (viewerSessionId, extra = {}) => gateway.invoke({
+      namespace: 'hive', method: 'messageFlow', args: { viewerSessionId, ...extra },
+      peer: { principal: { kind: 'owner' }, signal: new AbortController().signal },
+    })
+
+    const viewA = await call('viewer-a')
+    assert.equal(viewA.viewerResolved, true)
+    assert.deepEqual(viewA.scope.spaces.map(item => item.id), ['space-a'])
+    const statuses = new Set(viewA.messages.map(item => item.status))
+    assert.deepEqual([...statuses].sort(), ['delivered', 'undelivered', 'unknown'])
+    assert.ok(viewA.messages.every(item => item.businessOutcome === 'not-evaluated'))
+    assert.equal(JSON.stringify(viewA).includes('B空间私密原因'), false)
+    assert.equal(JSON.stringify(viewA).includes('viewer-a'), false)
+
+    const readsBeforeGuessed = statusReads
+    const guessed = await call('guessed-session')
+    assert.equal(guessed.viewerResolved, false)
+    assert.deepEqual(guessed.messages, [])
+    assert.equal(statusReads, readsBeforeGuessed)
+    await assert.rejects(call('viewer-a', { unexpected: true }), error => error?.code === 'gateway/arguments-invalid')
+    assert.equal(fs.readFileSync(noticePath, 'utf8'), beforeBytes)
+    assert.equal(fs.statSync(noticePath).mtimeMs, beforeMtime)
+  } finally { fs.rmSync(root, { recursive: true, force: true }) }
 })

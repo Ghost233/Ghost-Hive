@@ -1796,6 +1796,12 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     candidateStore,
     mergeAdapterFactory: mergeAdapter,
     issueAdapterFactory: issueAdapter,
+    stateDir,
+    reminders,
+    consult,
+    exchange,
+    reviewStore,
+    conflictStore,
     nativeServices: () => ({ sessionController: svc('sessionController'), agents: svc('agents'), subagents: svc('subagents'), jobs: svc('jobs') }),
   })
   diagnosticsService.capacityService = capacity.capacityService

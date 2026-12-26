@@ -9,7 +9,7 @@ import { buildTaskDetail } from '../plugin/dsh-ghost-hive/lib/task-detail.js'
 
 const clientPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../plugin/dsh-ghost-hive/client.js')
 
-function loadClientFactory() {
+function loadClientFactory(options = {}) {
   execFileSync(process.execPath, ['--check', clientPath], { stdio: 'pipe' })
   let registration = null
   let captured = null
@@ -22,7 +22,7 @@ function loadClientFactory() {
   let code = fs.readFileSync(clientPath, 'utf8')
   const anchor = "    return {\n      inject: ['slots', 'layout', 'connection', 'locale'],"
   assert.ok(code.includes(anchor), 'factory return anchor present')
-  code = code.replace(anchor, '    window.__testCapture({ TaskDetailDrawer, HivePanel, IssueHive, InspectionHistoryPage, AutomationPage, InboxPage })\n' + anchor)
+  code = code.replace(anchor, '    window.__testCapture({ TaskDetailDrawer, HivePanel, IssueHive, InspectionHistoryPage, AutomationPage, InboxPage, DiagnosticsSection, DIAG_DICTS, viewerSessionFromList, observableValue, filterFlowMessages, MessageFlowPanel })\n' + anchor)
   vm.runInNewContext(code, sandbox, { filename: clientPath })
   assert.ok(registration && registration.id === 'dsh-ghost-hive' && typeof registration.factory === 'function', 'ModuleLoader.load registered dsh-ghost-hive factory')
 
@@ -35,8 +35,9 @@ function loadClientFactory() {
     useState(init) {
       const idx = hookIndex++
       const fallback = typeof init === 'function' ? init() : init
-      const value = idx < hookQueue.length && hookQueue[idx] !== undefined ? hookQueue[idx] : fallback
-      return [value, () => {}]
+      const targetQueue = hookQueue
+      const value = idx < targetQueue.length && targetQueue[idx] !== undefined ? targetQueue[idx] : fallback
+      return [value, next => { targetQueue[idx] = typeof next === 'function' ? next(targetQueue[idx]) : next }]
     },
     useEffect: () => {},
     useMemo: fn => fn(),
@@ -54,17 +55,24 @@ function loadClientFactory() {
     effect: fn => { fn() },
     locale: { register: () => {}, bind: () => key => String(key) },
     slots: { inject: (_name, fn) => fn(), register: (desc, component) => { registered.push({ desc, component }) } },
-    connection: { rpc: { call: async () => ({ ok: true, value: {} }) } },
-    get: () => null,
+    connection: { rpc: { call: async (...args) => options.rpcCall ? options.rpcCall(...args) : ({ ok: true, value: {} }) } },
+    get: key => options.get ? options.get(key) : null,
   })
   const mainReg = registered.find(item => item.desc?.key === 'ghost-hive' || item.desc?.name === 'main')
   assert.ok(mainReg && typeof mainReg.component === 'function', 'apply registered main panel component')
   const runWithStates = (states, fn) => {
     const prevQueue = hookQueue, prevIndex = hookIndex
-    hookQueue = states.slice(); hookIndex = 0
+    hookQueue = states; hookIndex = 0
     try { return fn() } finally { hookQueue = prevQueue; hookIndex = prevIndex }
   }
-  return { ...captured, runWithStates }
+  return { ...captured, runWithStates, registered }
+}
+
+function expandComponents(node) {
+  if (node == null || typeof node !== 'object') return node
+  if (Array.isArray(node)) return node.map(expandComponents)
+  if (typeof node.type === 'function') return expandComponents(node.type({ ...node.props, children: node.children }))
+  return { ...node, children: (node.children ?? []).map(expandComponents) }
 }
 
 function allStrings(node, out = []) {
@@ -443,4 +451,110 @@ test('Automation and Inbox render fixed-session wake target, receipt-only status
   assert.ok(inboxText.includes('reminderRuleWakeTargetMeta') && inboxText.includes('worker-1'))
   assert.ok(inboxText.includes('reminderRuleWakeUnavailable') && inboxText.includes('fixed target session worker-1 is unavailable'))
   assert.ok(!inboxText.includes('reminderRuleNoticeNotRequested'), 'inbox wake notifications use the wake contract, not an ordinary notice label')
+})
+
+
+
+function findNodes(node, predicate, out = []) {
+  if (!node || typeof node !== 'object') return out
+  if (predicate(node)) out.push(node)
+  for (const child of node.children ?? []) findNodes(child, predicate, out)
+  return out
+}
+
+test('message flow client resolves current viewer, filters three states and invokes matching Remote args', async () => {
+  const viewerList = {
+    byId: {
+      'child-sub': { id: 'child-sub', origin: 'subagent', parentSessionId: 'viewer-root' },
+      'viewer-root': { id: 'viewer-root', retainedBy: { mainView: 1 } },
+    },
+  }
+  const { viewerSessionFromList, observableValue, filterFlowMessages, DIAG_DICTS, registered } = loadClientFactory({
+    get: key => key === 'sessions' ? { list: { getSnapshot: () => viewerList } } : null,
+    rpcCall: async () => ({ ok: true, value: { messages: [], denied: false } }),
+  })
+  const settings = registered.find(item => item.desc?.name === 'settings.section' && item.desc?.id === 'ghost-hive')
+  assert.ok(settings, 'settings.section registered')
+  const injected = settings.desc.inject()
+  const injectedAgain = settings.desc.inject()
+  for (const key of ['refresh', 'copy', 'appendDraft', 'messageFlow', 'resolveViewerSessionId', 'recheck', 'retryPlan']) {
+    assert.equal(settings.desc.inject()[key], injectedAgain[key], 'settings inject keeps stable function reference for ' + key)
+  }
+  assert.equal(injected.resolveViewerSessionId(), 'viewer-root')
+  const response = await injected.messageFlow('viewer-root')
+  assert.equal(response.denied, false)
+  // Inspect through a fresh factory with explicit rpc capture to verify exact wire args.
+  const calls = []
+  const capturedFactory = loadClientFactory({
+    get: key => key === 'sessions' ? { list: { getSnapshot: () => viewerList } } : null,
+    rpcCall: async (endpoint, method, payload) => { calls.push({ endpoint, method, payload }); return { ok: true, value: { messages: [], denied: false } } },
+  })
+  const capturedSettings = capturedFactory.registered.find(item => item.desc?.name === 'settings.section' && item.desc?.id === 'ghost-hive').desc.inject()
+  await capturedSettings.messageFlow(capturedSettings.resolveViewerSessionId())
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)), [{ endpoint: '/api', method: 'hive/messageFlow', payload: { args: { viewerSessionId: 'viewer-root' } } }])
+
+  const messages = [
+    { id: 'm1', channel: 'reminder', spaceId: 's1', status: 'delivered', source: '总管', recipient: '负责人A', targetLabel: '负责人A', issueKey: 'org/r#1', reason: '已注入', at: '2026-12-25T09:00:00Z' },
+    { id: 'm2', channel: 'consult-request', spaceId: 's1', status: 'undelivered', source: '负责人A', recipient: '负责人B', targetLabel: '负责人B', issueKey: 'org/r#1', reason: '路由拒绝', at: '2026-12-25T10:00:00Z' },
+    { id: 'm3', channel: 'exchange-request', spaceId: 's2', status: 'unknown', source: '总管', recipient: '总管', targetLabel: '总管', issueKey: 'org/r#2', reason: '待核实', at: '2026-12-25T11:00:00Z' },
+  ]
+  assert.deepEqual(filterFlowMessages(messages, { status: 'all', channel: 'all', spaceId: 'all', query: '' }).map(item => item.id), ['m1', 'm2', 'm3'])
+  assert.deepEqual(filterFlowMessages(messages, { status: 'undelivered', channel: 'all', space: 'all', query: 'org/r#1' }).map(item => item.id), ['m2'])
+  for (const locale of Object.values(DIAG_DICTS)) {
+    assert.equal(typeof locale.flowLocate, 'string')
+    assert.ok(locale.messageFlowSubtitle.includes(locale.flowLocate), 'subtitle names the exact button label: ' + locale.messageFlowSubtitle)
+  }
+})
+
+test('diagnostics page locates message flow from a failure record and shows target, reason and receipt-only status', async () => {
+  const flow = {
+    denied: false, summary: { total: 2, delivered: 1, undelivered: 1, unknown: 0 },
+    messages: [
+      { id: 'message-0001', channel: 'consult-request', channelLabel: '负责人咨询', spaceId: 'space-a', spaceName: '甲空间', status: 'delivered', statusLabel: '已送达', source: '总管', recipient: '负责人（负责人甲）', targetLabel: '负责人甲', issueKey: 'github.com/acme/a#1', reason: '原生咨询入口已接收；仅证明入箱。', completionNote: '仅代表投递结果，不代表业务完成。', at: '2026-12-25T10:00:00Z' },
+      { id: 'message-0002', channel: 'reminder', channelLabel: '提醒', spaceId: 'space-a', spaceName: '甲空间', status: 'undelivered', statusLabel: '未送达', source: '提醒', recipient: '总管', targetLabel: '总管', issueKey: 'github.com/acme/a#1', reason: '会话不在线', completionNote: '仅代表投递结果，不代表业务完成。', at: '2026-12-25T10:01:00Z' },
+    ],
+  }
+  const { DiagnosticsSection, runWithStates } = loadClientFactory()
+  const snapshot = {
+    generatedAt: '2026-12-25T10:02:00Z',
+    summary: { ok: 0, degraded: 1, unavailable: 0, unknown: 0 },
+    capabilities: [], log: [], sources: [], mainSettlements: [],
+    recentErrors: [{ at: '2026-12-25T10:01:00Z', source: '提醒', code: 'delivery', message: '通知失败', impact: '仅该工单', key: 'delivery|reminder|github.com/acme/a#1', target: { kind: 'issue', issueKey: 'github.com/acme/a#1' }, action: { recheck: true } }],
+  }
+  const states = [null, false, {}, null, { phase: 'ready', snapshot: flow, error: null }, 'all', 'all', 'all', '']
+  const t = key => key
+  const render = () => runWithStates(states, () => DiagnosticsSection({
+    t, useDiagnostics: selector => selector({ snapshot, phase: 'ready', error: null }), refresh: async () => ({}), copy: async () => {},
+    recheck: async () => ({}), retryPlan: async () => ({}), appendDraft: async () => ({}),
+    messageFlow: async () => flow, resolveViewerSessionId: () => 'viewer-1',
+  }))
+  let view = expandComponents(render())
+  const locateButtons = findNodes(view, node => node.type === 'button' && node.children.includes('flowLocate'))
+  assert.equal(locateButtons.length, 1, 'failure record exposes locate message button: ' + allStrings(view).join(' | '))
+  runWithStates(states, () => locateButtons[0].props.onClick())
+  view = expandComponents(render())
+  const searchInput = findNodes(view, node => node.type === 'input' && node.props?.className === 'hive-flow-input')[0]
+  assert.equal(searchInput.props.value, 'github.com/acme/a#1', 'locate fills issue filter')
+  const cards = findNodes(view, node => typeof node.props?.className === 'string' && node.props.className === 'hive-flow-item')
+  assert.equal(cards.length, 2, 'matching issue shows both delivered and undelivered message receipts')
+  const panelText = allStrings(view).join(' | ')
+  assert.ok(panelText.includes('负责人甲') && panelText.includes('会话不在线') && panelText.includes('已送达') && panelText.includes('未送达'))
+  assert.ok(panelText.includes('仅代表投递结果，不代表业务完成。'))
+  assert.ok(!panelText.includes('业务已完成'))
+
+  // Rejected Remote read renders a visible error, never an empty-success projection.
+  const failingStates = [null, false, {}, null, { phase: 'ready', snapshot: flow, error: null }, 'all', 'all', 'all', '']
+  const renderFailing = () => expandComponents(runWithStates(failingStates, () => DiagnosticsSection({
+    t, useDiagnostics: selector => selector({ snapshot, phase: 'ready', error: null }), refresh: async () => ({}), copy: async () => {},
+    recheck: async () => ({}), retryPlan: async () => ({}), appendDraft: async () => ({}),
+    messageFlow: async () => { throw new Error('upstream token=raw-secret-987 at /Users/alice/private/hive.json') }, resolveViewerSessionId: () => 'viewer-1',
+  })))
+  const errorView = renderFailing()
+  const panelRefresh = findNodes(errorView, node => node.type === 'button' && node.props?.className === 'hive-btn' && node.children[0] === 'refresh').at(-1)
+  await runWithStates(failingStates, () => panelRefresh.props.onClick())
+  const errored = renderFailing()
+  const errorText = allStrings(errored).join(' | ')
+  assert.ok(errorText.includes('flowLoadFailed'), 'Remote read failure still shows a visible safe failure alert')
+  assert.ok(!errorText.includes('负责人甲'), 'a failed refresh cannot display a previously authorized message')
+  assert.ok(!errorText.includes('raw-secret-987') && !errorText.includes('/Users/alice/private') && !errorText.includes('upstream token='), 'Remote failure never leaks raw exception, path or credential text')
 })
