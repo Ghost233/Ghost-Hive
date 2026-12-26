@@ -4,7 +4,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import crypto from 'node:crypto'
-import { parseArtifactMetadata, compareVersions, evaluateArtifactSet, dependencyBlockersOf, dependencyContentDigest } from '../plugin/dsh-ghost-hive/lib/artifact-dependency.js'
+import { parseArtifactMetadata, parseDependencyConditions, compareVersions, evaluateArtifactSet, dependencyBlockersOf, dependencyContentDigest } from '../plugin/dsh-ghost-hive/lib/artifact-dependency.js'
 import { openIntakeStore } from '../plugin/dsh-ghost-hive/lib/intake-store.js'
 import { executeTakeover, executeProgressQuery } from '../plugin/dsh-ghost-hive/lib/intake.js'
 
@@ -94,6 +94,28 @@ test('fenced examples never activate artifact declarations or requirements', () 
   assert.equal(requirements[0].name, 'hive-contract')
 })
 
+test('artifact metadata lines are not reinterpreted as prose conditions; real prose conditions and format errors remain', () => {
+  const baseRef = { owner: 'acme-org', repo: 'service-alpha', repoKey: 'github.com/acme-org/service-alpha' }
+  const dependencyKey = 'github.com/acme-org/service-alpha#99'
+  const metadata = [
+    'Hive-Artifact: name=hive-contract path=contracts/hive.json digest=sha256:' + 'a'.repeat(64),
+    'Hive-Requires: acme-org/service-alpha#99 hive-contract@1.2.0#planReadiness',
+    'Hive-Requires: #99 broken@',
+  ]
+  const metadataOnly = parseDependencyConditions(metadata.join('\n'), { baseRef, dependencies: [dependencyKey] })
+  assert.deepEqual(metadataOnly, [])
+  const { errors } = parseArtifactMetadata(metadata.join('\n'))
+  assert.equal(errors.length, 1)
+  assert.match(errors[0], /产物需为 name@version/)
+
+  const withCompletion = parseDependencyConditions([...metadata, '等待 #99 完成后开始'].join('\n'), { baseRef, dependencies: [dependencyKey] })
+  assert.deepEqual(withCompletion.map(item => [item.kind, item.inferred, item.basis]), [['completion', false, '等待 #99 完成后开始']])
+  const withMerge = parseDependencyConditions([...metadata, '等待 #99 合入 main 后开始'].join('\n'), { baseRef, dependencies: [dependencyKey] })
+  assert.deepEqual(withMerge.map(item => [item.kind, item.branch, item.basis]), [['merge', 'main', '等待 #99 合入 main 后开始']])
+  const nativeOnly = parseDependencyConditions('纯原生阻塞，无其他说明', { baseRef, dependencies: [dependencyKey] })
+  assert.deepEqual(nativeOnly, [])
+})
+
 test('content digest ignores published artifact declarations but changes with substantive content', () => {
   const title = '契约单'
   const substantive = '## 要求\n- 提供 planReadiness\n- 保持只读'
@@ -179,7 +201,11 @@ test('missing file, symlink escape, directory, oversized file, hidden metadata, 
   const unbound = evaluate({ root, upstreamIssue: upstream(), repoMissing: true })
   assert.equal(unbound.details[0].status, 'unknown')
   const noRequirement = evaluate({ root, upstreamIssue: upstream(), requirements: [] })
-  assert.equal(dependencyBlockersOf(noRequirement).some(line => line.includes('未声明所需产物版本')), true)
+  assert.equal(dependencyBlockersOf(noRequirement).some(line => line.includes('未完成')), true)
+  const declaredWithoutRequirement = evaluate({ root, upstreamIssue: upstream({ artifactDeclarations: [declaration({ digest: 'a'.repeat(64) })] }), requirements: [] })
+  assert.equal(declaredWithoutRequirement.details[0].status, 'waiting')
+  assert.equal(dependencyBlockersOf(declaredWithoutRequirement).some(line => line.includes('未声明所需产物版本')), false)
+  assert.equal(dependencyBlockersOf(declaredWithoutRequirement).some(line => line.includes('未完成')), true)
   fs.rmSync(root, { recursive: true, force: true })
 })
 

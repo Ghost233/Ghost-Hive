@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import { allSpaceRepos, repositoryKey, displayRepository } from './multi-repo.js'
-import { parseIssueReference, readGitHubIssue, extractReferences, hasImmediateStartIntent, readCurrentTurnUserText, analyzeUserInstruction } from './github-issue.js'
+import { parseIssueReference, readGitHubIssue, extractReferences, extractRelatedIssueReferences, hasImmediateStartIntent, readCurrentTurnUserText, analyzeUserInstruction } from './github-issue.js'
+import { parseDependencyConditions } from './artifact-dependency.js'
 import { assertMainSessionHeader, findCallerRepos } from './intake.js'
 
 // Ghost Hive iteration coordination (T27 / #33).
@@ -263,6 +264,125 @@ function repoMapOf(space) {
   return map
 }
 
+// Reuse #157's negation gate so a plain reference denied as collaboration is not inferred.
+// This is only the read-only evidence classifier; it never evaluates release conditions.
+const NEGATED_REFERENCE_RE = /无需|无须|不必|不用|不需(?:要)?|不要求|没有要求|未要求|并非必须|不必须|不再(?:需要|等待|依赖)|不等待|不等|不合入|不合并|不阻塞|不依赖|无阻塞|无依赖|无前置|不构成(?:阻塞|依赖|前置)?|不作为(?:阻塞|依赖|前置)|非阻塞|不额外阻塞|不会阻塞|不需合入/
+const NATIVE_BLOCK_BASIS = 'GitHub 原生 blockedBy（原单未明示其他交付条件）'
+
+function evidenceText(value) {
+  return typeof value === 'string' ? value.trim() : ''
+}
+
+function explicitEvidence(issueKey, dependencyKey, condition, origin, nativeBlockedBy) {
+  const evidence = {
+    issueKey,
+    dependencyKey,
+    kind: condition.kind ?? 'completion',
+    source: 'explicit',
+    origin,
+    blocking: true,
+    nativeBlockedBy,
+    basis: evidenceText(condition.basis) || (origin === 'native-block' ? NATIVE_BLOCK_BASIS : '原单既有结构化条件'),
+  }
+  for (const field of ['branch', 'version', 'operator', 'interfaceName', 'error', 'reason', 'inferred']) {
+    if (condition[field] !== undefined) evidence[field] = condition[field]
+  }
+  return evidence
+}
+
+function requirementEvidence(issueKey, requirement, nativeSet) {
+  const dependencyKey = requirement.dependencyKey ?? null
+  const nativeBlockedBy = Boolean(dependencyKey && nativeSet.has(dependencyKey))
+  const invalid = Boolean(requirement.error)
+  const evidence = {
+    issueKey,
+    dependencyKey,
+    kind: 'requirement',
+    source: 'explicit',
+    origin: 'hive-requires',
+    blocking: !invalid && nativeBlockedBy,
+    nativeBlockedBy,
+    status: invalid ? 'invalid' : nativeBlockedBy ? 'declared' : 'non-native',
+    basis: 'Hive-Requires',
+    name: requirement.name ?? null,
+    version: requirement.version ?? null,
+    export: requirement.export ?? null,
+  }
+  if (invalid) evidence.error = requirement.error
+  return evidence
+}
+
+/** Separate original/native conditions from non-blocking plain-reference clues; never adds edges. */
+function collectDependencyEvidence({ item, ref, issue }) {
+  const explicit = []
+  const inferred = []
+  const nativeKeys = (issue.blockedBy ?? []).map(dep => dep?.key).filter(Boolean)
+  const nativeSet = new Set(nativeKeys)
+  const body = String(issue.body || issue.bodyExcerpt || '')
+  const declared = Array.isArray(issue.dependencyConditions) ? issue.dependencyConditions : null
+  const conditions = declared ?? parseDependencyConditions(body, { baseRef: ref, dependencies: nativeKeys })
+  const requirementKeys = new Set()
+  for (const requirement of issue.artifactRequirements ?? []) {
+    const evidence = requirementEvidence(item.key, requirement, nativeSet)
+    explicit.push(evidence)
+    if (evidence.dependencyKey) requirementKeys.add(evidence.dependencyKey)
+  }
+  const conditionKeys = new Set()
+  for (const condition of conditions) {
+    if (!condition?.dependencyKey) continue
+    conditionKeys.add(condition.dependencyKey)
+    explicit.push(explicitEvidence(item.key, condition.dependencyKey, condition, declared ? 'structured-condition' : 'original-text', nativeSet.has(condition.dependencyKey)))
+  }
+  for (const dependencyKey of nativeKeys) {
+    if (conditionKeys.has(dependencyKey) || requirementKeys.has(dependencyKey)) continue
+    explicit.push(explicitEvidence(item.key, dependencyKey, { kind: 'completion' }, 'native-block', true))
+  }
+
+  // Only plain prose references become clues. Native/task-list relations and anything already
+  // declared by the original issue stay untouched; inference is never used for blocking.
+  const explicitDependencyKeys = new Set(explicit.map(entry => entry.dependencyKey))
+  const seenInBody = new Set()
+  const inferredKeys = new Set()
+  const addInferred = (dependencyKey, basis) => {
+    if (!dependencyKey || dependencyKey === item.key || explicitDependencyKeys.has(dependencyKey) || inferredKeys.has(dependencyKey)) return
+    inferredKeys.add(dependencyKey)
+    inferred.push({
+      issueKey: item.key,
+      dependencyKey,
+      kind: 'reference',
+      source: 'inferred',
+      origin: 'plain-reference',
+      blocking: false,
+      basis,
+    })
+  }
+  let fence = null
+  for (const rawLine of body.split(/\r?\n/)) {
+    const fenceMatch = /^\s*(`{3,}|~{3,})/.exec(rawLine)
+    if (fenceMatch) {
+      const marker = fenceMatch[1][0]
+      if (!fence) fence = marker
+      else if (fence === marker) fence = null
+      continue
+    }
+    if (fence) continue
+    for (const rawClause of rawLine.split(/[。！？!?，,；;]+/)) {
+      const clause = rawClause.trim()
+      if (!clause) continue
+      const plainRefs = extractRelatedIssueReferences(clause, ref).plain
+      for (const dependency of plainRefs) seenInBody.add(dependency.key)
+      if (NEGATED_REFERENCE_RE.test(clause)) continue
+      const basis = clause.length > 300 ? clause.slice(0, 299) + '…' : clause
+      for (const dependency of plainRefs) addInferred(dependency.key, basis)
+    }
+  }
+  for (const dependency of issue.related?.plain ?? []) {
+    if (!dependency?.key || seenInBody.has(dependency.key)) continue
+    addInferred(dependency.key, '原单正文普通引用（正文片段未提供原文）')
+  }
+  return { explicit, inferred }
+}
+
 /**
  * Build one iteration plan from an already-collected batch.
  * entries: [{ ref, repo, issue }] where issue is the normalised read result.
@@ -294,6 +414,7 @@ export function analyzeIteration({
       title: issue?.title ?? null, state: issue?.state ?? null,
       ownerId: repo?.owner?.id ?? null,
       role: 'issue', included: false, missing: [],
+      ownership: null,
       declarations: issue ? collectIssueDeclarations(issue) : { businessChanges: [], technicalAdjustments: [], resources: [], files: [] },
       dependencies: [], externalDependencies: [],
     }
@@ -313,6 +434,16 @@ export function analyzeIteration({
     // Only intake evidence belonging to THIS space and THIS coordination session, with a
     // start intent that is still in force (not a closed/revoked record), may authorize.
     const intake = intakes.find(record => record.repoKey === ref.repoKey && record.number === ref.number && record.spaceId === space.id)
+    // Read-only ownership projection: the persisted parent decides the owner, never batch order.
+    base.ownership = intake
+      ? {
+          ticketKey: ref.key,
+          ownerKey: intake.parentKey ?? ref.key,
+          parentKey: intake.parentKey ?? null,
+          kind: intake.parentKey ? 'iteration-child' : 'standalone',
+          spaceId: intake.spaceId,
+        }
+      : null
     const revoked = Boolean(intake && intakeRevoked(intake, intakes))
     const registeredStart = !revoked && intake?.startIntent?.requested === true
       && (intake.mainSessionId ?? intake.startIntent.sessionId) === currentSessionId
@@ -343,6 +474,35 @@ export function analyzeIteration({
       : registeredCount === included.length
         ? 'registered-intake'
         : 'mixed'
+  // Q77: an execution ticket has one owning main. A legacy second plan that still lists it
+  // is a manager-verifiable conflict, independent of the intakes array read order.
+  const ownershipConflicts = []
+  for (const item of included) {
+    const intake = intakes.find(record => record.repoKey === item.repoKey && record.number === item.number && record.spaceId === space.id)
+    if (!intake?.parentKey) continue
+    const recordKey = record => `${record.repoKey}#${record.number}`
+    const conflictingPlanKeys = [...new Set(intakes
+      .filter(record => record.spaceId === space.id
+        && recordKey(record) !== intake.parentKey
+        && record !== intake
+        && Array.isArray(record.plan?.items)
+        && record.plan.items.some(other => other?.key === item.key && other.included === true && other.cancelled !== true))
+      .map(recordKey))].sort()
+    if (conflictingPlanKeys.length === 0) continue
+    const conflict = {
+      code: 'OWNERSHIP_CONFLICT',
+      kind: 'shared-plan',
+      key: item.key,
+      declaredOwnerKey: intake.parentKey,
+      conflictingPlanKeys,
+      requiresManagerVerification: true,
+      reason: `工单 ${item.key} 已归属主单 ${intake.parentKey}，但计划 ${conflictingPlanKeys.join('、')} 仍宣称纳入；不得重派或复制权限，需管理者核实。`,
+    }
+    ownershipConflicts.push(conflict)
+    item.ownershipConflict = conflict
+    item.authorization.authorized = false
+    item.authorization.ownershipBlocked = true
+  }
   const participantMap = new Map()
   for (const item of included) {
     const repo = repoMap.get(item.repoKey)
@@ -363,8 +523,11 @@ export function analyzeIteration({
 
   const spaceRepoKeys = new Set(repoMap.keys())
   const dependencyEdges = []
+  const entriesByKey = new Map(entries.filter(entry => entry.ref?.key).map(entry => [entry.ref.key, entry]))
+  const dependencyEvidence = { explicit: [], inferred: [] }
   for (const item of included) {
-    const issue = entries.find(entry => entry.ref?.key === item.key)?.issue
+    const entry = entriesByKey.get(item.key)
+    const issue = entry?.issue
     for (const dependency of issue?.blockedBy ?? []) {
       if (!dependency?.key) {
         item.missing.push(`前置节点 #${dependency?.number ?? '?'} 缺少完整仓库身份，需核实`)
@@ -376,6 +539,11 @@ export function analyzeIteration({
     }
     if (issue?.blockedByTruncated || (issue?.blockedByTotal ?? 0) > (issue?.blockedBy?.length ?? 0)) {
       item.missing.push(`前置工单列表不完整（只返回 ${issue?.blockedBy?.length ?? 0}/${issue?.blockedByTotal ?? '?'}），其余不可见，需核实`)
+    }
+    if (issue) {
+      const evidence = collectDependencyEvidence({ item, ref: entry.ref, issue })
+      dependencyEvidence.explicit.push(...evidence.explicit)
+      dependencyEvidence.inferred.push(...evidence.inferred)
     }
   }
   const cycles = cycleSearch(dependencyEdges, batchKeys)
@@ -481,18 +649,21 @@ export function analyzeIteration({
   // Start intent is honored only with evidence: either the current user turn demands an
   // immediate start, or every included issue already carries a registered start intent
   // for this main session. Without item authorization the whole plan stays read-only.
-  const effectiveStartRequested = allAuthorized && startRequested
+  const effectiveStartRequested = allAuthorized && ownershipConflicts.length === 0 && startRequested
   const blockedBy = []
   if (!allAuthorized) blockedBy.push(...unauthorizedKeys.map(key => `unauthorized:${key}`))
+  if (ownershipConflicts.length > 0) blockedBy.push(...ownershipConflicts.map(conflict => `ownership-conflict:${conflict.key}`))
   if (cycles.length > 0) blockedBy.push(...cycles.map(cycle => `cycle:${cycle.join('->')}`))
   blockedBy.push(...unapprovedBusinessChanges.map(change => change.id))
   const dispatchState = !allAuthorized
     ? 'read-only-discussion'
-    : cycles.length > 0
-      ? 'blocked-dependency-cycle'
-      : unapprovedBusinessChanges.length > 0
-        ? 'blocked-user-confirmation'
-        : effectiveStartRequested ? 'ready-for-dispatch' : 'waiting-for-start'
+    : ownershipConflicts.length > 0
+      ? 'blocked-ownership-conflict'
+      : cycles.length > 0
+        ? 'blocked-dependency-cycle'
+        : unapprovedBusinessChanges.length > 0
+          ? 'blocked-user-confirmation'
+          : effectiveStartRequested ? 'ready-for-dispatch' : 'waiting-for-start'
 
   // Plan identity = batch + content versions: same batch with unchanged content dedups
   // to the same plan, while any substantive external change produces a genuinely new
@@ -537,7 +708,9 @@ export function analyzeIteration({
     },
     items,
     dependencies: { edges: dependencyEdges, cycles },
+    dependencyEvidence,
     resourceConflicts: conflicts,
+    ownershipConflicts,
     jointVerification,
     businessChanges,
     technicalAdjustments: adjustments,
@@ -686,6 +859,32 @@ export function renderCoordinatePlan(plan) {
   for (const gap of gaps) lines.push(`  · ${gap.role === 'evidence' ? '证据' : '缺口'} ${gap.key}：${gap.missing.join('；')}`)
   if (plan.dependencies.edges.length > 0) lines.push('依赖：' + plan.dependencies.edges.map(edge => `${edge.from} → ${edge.to}`).join('；'))
   if (plan.dependencies.cycles.length > 0) lines.push('依赖环：' + plan.dependencies.cycles.map(cycle => cycle.join(' → ')).join('；'))
+  const explicitOrigin = {
+    'original-text': '原文',
+    'structured-condition': '原文（既有结构化声明）',
+    'native-block': 'GitHub 原生阻塞',
+    'hive-requires': '原文（Hive-Requires 结构化要求）',
+  }
+  for (const evidence of plan.dependencyEvidence?.explicit ?? []) {
+    const status = evidence.status === 'invalid' ? '格式无效' : evidence.status === 'non-native' ? '非原生关系，不建依赖边' : ''
+    const artifact = evidence.kind === 'requirement' ? [
+      `产物 ${evidence.name ?? '（名称未解析）'}`,
+      `版本 ${evidence.version ?? '（版本未解析）'}`,
+      evidence.export ? `导出 ${evidence.export}` : '导出（未声明）',
+    ] : []
+    const detail = [
+      ...artifact,
+      evidence.branch ? `分支 ${evidence.branch}` : '',
+      evidence.kind !== 'requirement' && evidence.version ? `版本 ${evidence.operator ?? ''} ${evidence.version}`.trim() : '',
+      evidence.interfaceName ? `接口 ${evidence.interfaceName}` : '',
+      evidence.error ? `${evidence.status === 'invalid' ? '格式无效' : '未核实'}：${evidence.error}` : '',
+      evidence.reason ? `说明：${evidence.reason}` : '',
+    ].filter(Boolean).join('；')
+    lines.push(`明示条件${status ? `（${status}）` : ''}：${evidence.issueKey} ← ${evidence.dependencyKey ?? '(未指明前置)'} · ${evidence.kind} · ${explicitOrigin[evidence.origin] ?? evidence.origin} · 依据「${evidence.basis}」${detail ? ' · ' + detail : ''}`)
+  }
+  for (const evidence of plan.dependencyEvidence?.inferred ?? []) {
+    lines.push(`推断依赖（不阻塞）：${evidence.issueKey} ⇢ ${evidence.dependencyKey} · 正文普通引用 · 依据「${evidence.basis}」`)
+  }
   for (const conflict of plan.resourceConflicts) {
     lines.push(`资源冲突 ${conflict.id}：${conflict.kind} ${conflict.resource} · ${conflict.holders.join(', ')} · ${conflict.resolution} · 负责人 ${conflict.ownerIds.join(', ') || '未知'}`)
   }

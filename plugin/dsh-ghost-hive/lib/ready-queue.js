@@ -131,7 +131,7 @@ export function countEffectiveUnlockables(items) {
   const counts = new Map()
   for (const item of Array.isArray(items) ? items : []) {
     if (!item?.key || item.included === false || item.cancelled === true) continue
-    if (item.executableScope === 'ready') continue
+    if (item.executableScope === 'ready' || item.summary === true || item.role === 'summary') continue
     if ((item.dependenciesMissing?.length ?? 0) > 0) continue
     const unresolved = unresolvedDependencies(item)
     if (unresolved.length !== 1) continue
@@ -146,21 +146,54 @@ export function countEffectiveUnlockables(items) {
  * falls back to the queue snapshot saved at takeover time.
  */
 export function collectReadyQueue(intakes) {
-  const records = Array.isArray(intakes) ? intakes : []
-  const planItems = new Map()
+  const records = (Array.isArray(intakes) ? intakes : [])
+    .filter(record => record?.repoKey && Number.isSafeInteger(record.number))
+  const recordByKey = new Map()
+  for (const record of records) recordByKey.set(`${record.repoKey}#${record.number}`, record)
+
+  function ownerOf(record, key) {
+    if (record.parentKey) return recordByKey.get(record.parentKey) ?? null
+    return record
+  }
+  function planItemFor(record, key, owner) {
+    const items = owner?.plan?.items
+    if (!Array.isArray(items)) return undefined
+    let picked
+    for (const item of items) {
+      if (item?.key !== key) continue
+      if (picked === undefined || item.included === true) picked = item
+    }
+    return picked
+  }
+
+  // Resolve each ticket against its persisted owning record only. Reading the same records in
+  // another order (or a legacy losing plan that still lists the ticket) never changes the owner.
+  const resolved = records.map(record => {
+    const key = `${record.repoKey}#${record.number}`
+    const owner = ownerOf(record, key)
+    const item = planItemFor(record, key, owner)
+    const ownerPlanHasItems = Boolean(record.parentKey && Array.isArray(owner?.plan?.items))
+    return { record, key, item, authoritativeMissing: ownerPlanHasItems && item === undefined }
+  })
+  const planItems = new Map(resolved.filter(entry => entry.item).map(entry => [entry.key, entry.item]))
+  // Legacy records without parentKey may still carry the root's plan items for their own
+  // tickets. Add only keys that have no owner-resolved item so a losing plan can never
+  // override the persisted owner's inclusion or conflict state.
   for (const record of records) {
     for (const item of record?.plan?.items ?? []) {
-      if (item?.included && item.key) planItems.set(item.key, item)
+      if (item?.key && !planItems.has(item.key)) planItems.set(item.key, item)
     }
   }
-  const unlockCounts = countEffectiveUnlockables([...planItems.values()])
+  const unlockCounts = countEffectiveUnlockables([...planItems.values()].filter(item => item.included === true))
   const entries = []
-  for (const record of records) {
-    if (!record?.repoKey || !Number.isSafeInteger(record.number)) continue
-    const key = `${record.repoKey}#${record.number}`
-    const item = planItems.get(key)
+  for (const { record, key, item, authoritativeMissing } of resolved) {
     const saved = record.queue ?? {}
-    const ready = item ? item.executableScope === 'ready' && !item.replanBlocked : saved.ready === true
+    // A saved plan is authoritative even after its item leaves the included set:
+    // cancellation must not fall back to the record's earlier ready snapshot.
+    const ready = item
+      ? item.included === true && item.summary !== true && item.role !== 'summary'
+        && item.executableScope === 'ready' && !item.replanBlocked
+      : !authoritativeMissing && saved.ready === true && record.role !== 'summary'
     if (!ready) continue
     entries.push({
       key,
@@ -168,8 +201,8 @@ export function collectReadyQueue(intakes) {
       spaceName: record.spaceName ?? null,
       repoKey: record.repoKey,
       number: record.number,
-      // Trusted plan identity: the same issue number in another iteration is a different unit.
-      iterationKey: item?.iterationKey ?? null,
+      // Trusted plan identity: the owning record decides which iteration may dispatch it.
+      iterationKey: item?.iterationKey ?? record.parentKey ?? null,
       requirementRevision: Number.isSafeInteger(item?.requirementRevision) ? item.requirementRevision : null,
       title: item?.title ?? record.title ?? null,
       manualPriority: finiteNumber(saved.manualPriority, finiteNumber(item?.queue?.manualPriority, 0)),

@@ -52,7 +52,7 @@ function clearHiveCache(stateDir, rmSync) {
 
 export function createClearDataHandler({
   store, intakeStore = null, executionStore = null, worktreeStore = null,
-  reminders = null, consult = null, repoDescriptions = null, lifecycle = null, discovery = null, stateDir, userQuestions, rmSync = fs.rmSync,
+  reminders = null, consult = null, repoDescriptions = null, lifecycle = null, discovery = null, deliveryReuse = null, stateDir, userQuestions, rmSync = fs.rmSync,
 }) {
   return async function handleClearData({ agent, rawInput, signal }) {
     if (typeof rawInput === 'string' && rawInput.trim() !== '') {
@@ -106,6 +106,7 @@ export function createClearDataHandler({
       reminders?.clearAll?.()
       consult?.clearAll?.()
       repoDescriptions?.clearAll?.()
+      deliveryReuse?.clearAll?.()
       store.clearAll()
       lifecycle?.clearHistory?.()
     } catch (error) {
@@ -119,13 +120,13 @@ export function createClearDataHandler({
   }
 }
 
-export function registerClearDataCommand(ctx, { store, intakeStore = null, executionStore = null, worktreeStore = null, reminders = null, consult = null, repoDescriptions = null, lifecycle = null, discovery = null, stateDir }) {
+export function registerClearDataCommand(ctx, { store, intakeStore = null, executionStore = null, worktreeStore = null, reminders = null, consult = null, repoDescriptions = null, lifecycle = null, discovery = null, deliveryReuse = null, stateDir }) {
   return ctx.inject(['commands', 'userQuestions'], scope => {
     scope.commands.register({
       name: 'hive-clear-data',
       description: 'Clear Ghost Hive local spaces, bindings, history and owned cache after confirmation',
       recordInput: false,
-      handler: createClearDataHandler({ store, intakeStore, executionStore, worktreeStore, reminders, consult, repoDescriptions, lifecycle, discovery, stateDir, userQuestions: scope.userQuestions }),
+      handler: createClearDataHandler({ store, intakeStore, executionStore, worktreeStore, reminders, consult, repoDescriptions, lifecycle, discovery, deliveryReuse, stateDir, userQuestions: scope.userQuestions }),
     })
   })
 }

@@ -410,6 +410,9 @@ function assertStartState({ space, intake, repo }) {
   if (intake.startIntent?.requested !== true) {
     throw new WorktreePreparationError('START_NOT_REQUESTED', '工单尚未形成正式开工意图；排队阶段不预建工作树。')
   }
+  if (intake.scope?.state === 'cancelled') {
+    throw new WorktreePreparationError('SCOPE_CANCELLED', '工单在当前迭代范围已取消或被替换，保留原现场但不再据此新建工作树。')
+  }
   const remote = repo.remote
   if (!remote?.owner || !remote?.repo) {
     throw new WorktreePreparationError('REMOTE_REQUIRED', '空间缺少可核对的 GitHub 远端。')
@@ -513,11 +516,19 @@ async function repositoryIdentity(exec, repoPath) {
   return canonical(path.resolve(repoPath, commonDir))
 }
 
-/** Full main-issue identity of an intake: its parent plan root, or itself when it is the main issue. */
+/** Full main-issue identity of an intake: an explicit plan root, its owning iteration, or itself. */
 export function mainIssueIdentity(intake) {
+  // Q77: a persisted parent ownership is authoritative even if an adopted single record
+  // still carries a legacy root-only plan. Only a record without parentKey is its own main.
   const parent = typeof intake?.parentKey === 'string' ? intake.parentKey.trim() : ''
   const match = parent.match(/^(.+)#(\d+)$/)
   if (match) return { key: match[1], number: Number(match[2]) }
+  const planRoot = Array.isArray(intake?.plan?.items)
+    ? intake.plan.items.find(item => item?.role === 'root')
+    : null
+  if (typeof planRoot?.repoKey === 'string' && Number.isSafeInteger(planRoot.number)) {
+    return { key: planRoot.repoKey, number: planRoot.number }
+  }
   return { key: intake?.repoKey, number: intake?.number }
 }
 

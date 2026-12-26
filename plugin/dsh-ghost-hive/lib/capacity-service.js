@@ -15,6 +15,7 @@ import { heldFromExecutions } from './capacity.js'
 import { spaceLifecycleOf } from './lifecycle.js'
 import { planResume, resumeDispatchMetadata, planManualGate, summarizeUserTurns, boardContinueAutomaticIds } from './resume-guidance.js'
 import { readGitHubIssue } from './github-issue.js'
+import { hasUsableCompletedDelivery, recheckCompletedDependents } from './intake.js'
 import { beginOfflineWork, reconcileReconnect, reconcileOutcome, readWorktreeFacts, receiptsFromExecution, isGithubUnavailable } from './offline.js'
 import { allSpaceRepos, repositoryKey } from './multi-repo.js'
 
@@ -137,6 +138,21 @@ export function createCapacityService(ctx, deps, config = {}) {
   const lifecycleGate = config?.lifecycleGate ?? null
   const gateOpen = () => lifecycleGate === null || typeof lifecycleGate.canAct !== 'function' || lifecycleGate.canAct()
   const block = action => { try { lifecycleGate?.recordBlocked?.(action) } catch { /* evidence trail only */ } }
+
+  // Completion-driven local replan: refresh only already planned dependents of
+  // upstream issues with a really finished successful current round. A released
+  // seat, rejected/aborted round or failed read is never delivery evidence, and a
+  // per-plan failure is contained so unrelated ready work keeps its own path.
+  async function recheckDependents(completedKeys = null) {
+    try {
+      return await recheckCompletedDependents({
+        listSpaces: () => typeof deps.store?.listSpaces === 'function' ? deps.store.listSpaces() : [],
+        intakeStore, executionStore, completedKeys, readIssue,
+      })
+    } catch (error) {
+      return { checked: [], replans: [], errors: [{ message: error?.message ?? String(error) }] }
+    }
+  }
 
   // T21 resume-from-evidence (deterministic, model-free, supervision-off identical):
   // the sync screener re-examines every settled round inside reserve(); before any
@@ -436,6 +452,7 @@ export function createCapacityService(ctx, deps, config = {}) {
   let listenerInstalled = false
   let syncing = false
   let disposed = false
+  let startupPromise = null
   const retryTimers = new Set()
   // Reserve+launch synchronously and register every session this run starts, so a
   // settle-triggered backfill also manages the sessions it just dispatched (the
@@ -475,9 +492,34 @@ export function createCapacityService(ctx, deps, config = {}) {
     const lifted = gateAfter !== null && gateAfter.active !== true
       && (gateBefore?.active === true || horizonOf(gateAfter) > horizonOf(gateBefore))
     if (!released && !lifted) return { released: false, lifted: false }
+    // Re-check before the backfill tick so a newly verified dependent competes in
+    // normal queue order for the freed seat. Seat release alone never qualifies.
+    if (released && hasUsableCompletedDelivery(executionStore.getByIssue(repoKey, issueNumber))) {
+      await recheckDependents([`${repoKey}#${issueNumber}`])
+    }
     const after = runTick()
     const results = await Promise.all(after.pending)
     return { released, lifted, granted: after.granted ?? [], occupied: after.occupied ?? null, results }
+  }
+  // Explicit tick also closes the restart gap: rounds whose completion event was
+  // emitted while this Host was away are verified from the native log before any
+  // backfill. A failed read leaves that record untouched and never blocks others.
+  function recordSpaceActive(spaceId) {
+    if (typeof deps.store?.getSpace !== 'function') return true
+    const space = deps.store.getSpace(spaceId)
+    return Boolean(space) && spaceLifecycleOf(space) === 'active'
+  }
+  async function recoverHeldExecutions() {
+    for (const record of executionStore.list()) {
+      if (!record.sessionId || record.seats.at(-1)?.status !== 'held') continue
+      // Paused, archived or unbound spaces stay frozen during recovery.
+      if (!recordSpaceActive(record.spaceId)) continue
+      try {
+        await syncManagedIssue(record.repoKey, record.number)
+      } catch {
+        // Unknown evidence keeps the seat and dependent waiting for the next check.
+      }
+    }
   }
   const sessionManaged = sessionId => typeof sessionId === 'string' && managedSessions.has(sessionId)
   function isManagedRecord(record) {
@@ -521,10 +563,12 @@ export function createCapacityService(ctx, deps, config = {}) {
   }
   function noteStarted(pending) {
     for (const promise of pending) {
-      promise.then(item => {
+      promise.then(async item => {
         if (!item?.ok || typeof item.sessionId !== 'string') return
         // A fast round may already have settled before dispatch returns its session ID.
         if (item.seat === 'released') {
+          const record = executionStore.list().find(entry => `${entry.repoKey}#${entry.number}` === item.issueKey)
+          if (!disposed && gateOpen() && hasUsableCompletedDelivery(record)) await recheckDependents([item.issueKey])
           runTick()
           return
         }
@@ -538,7 +582,41 @@ export function createCapacityService(ctx, deps, config = {}) {
     start() {
       return runTick()
     },
+    /** One-shot restart recovery for the production entry: verify missed
+     * completions and refill only active, already-authorized ready work. It is
+     * never a resume command, periodic poll or a way to lift a stopped gate. */
+    recoverOnStartup() {
+      if (startupPromise) return startupPromise
+      if (disposed) return Promise.resolve({ skipped: [{ reason: 'disposed' }], results: [] })
+      if (!gateOpen()) {
+        block('capacity-startup')
+        startupPromise = Promise.resolve({ skipped: [{ reason: 'hive-disabled' }], results: [] })
+        return startupPromise
+      }
+      startupPromise = (async () => {
+        try {
+          if (disposed || !gateOpen()) return { skipped: [{ reason: disposed ? 'disposed' : 'hive-disabled' }], results: [] }
+          // First verify completions whose seats were already released before the
+          // restart; then sync held rounds, each of which rechecks only when it
+          // turns out to have a usable completion. Avoid a redundant second pass.
+          await recheckDependents()
+          if (disposed || !gateOpen()) return { skipped: [{ reason: disposed ? 'disposed' : 'hive-disabled' }], results: [] }
+          await recoverHeldExecutions()
+          if (disposed) return { skipped: [{ reason: 'disposed' }], results: [] }
+          const { pending, ...summary } = runTick()
+          const results = await Promise.all(pending)
+          return { ...summary, results }
+        } catch (error) {
+          return { skipped: [], results: [], error: error?.message ?? String(error) }
+        }
+      })()
+      return startupPromise
+    },
     async tick() {
+      if (gateOpen() && !disposed) await recoverHeldExecutions()
+      // Explicit tick is also the post-restart recovery entry: persisted usable
+      // completions re-check only their planned dependents before backfill.
+      if (gateOpen() && !disposed) await recheckDependents()
       const { pending, ...summary } = runTick()
       const results = await Promise.all(pending)
       return { ...summary, results }

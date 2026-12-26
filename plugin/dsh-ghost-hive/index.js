@@ -73,6 +73,7 @@ import { createGhDownstreamReworkAdapter } from './lib/downstream-rework-adapter
 import { resolveMainTarget as resolveFinalCandidateTarget } from './lib/main-target.js'
 import { pauseSpace, archiveSpace, resumeSpace, unbindSpace, spaceLifecycleOf } from './lib/lifecycle.js'
 import { registerClearDataCommand } from './lib/clear-data.js'
+import { createDeliveryReuseService } from './lib/reuse/delivery-reuse.js'
 import { openLifecycleGate, describeInFlight, reconcileDisableWindow, settingsDigest, diffSettings, bindResumeAuthorization, manualResumeWithAuthorization, authorizeGlobalOperator } from './lib/lifecycle-gate.js'
 import { routeStandaloneReviewResult, assertStandaloneOwner, assertStandaloneReviewCaller, buildStandaloneOwnerHandoffInstruction } from './lib/standalone/index.js'
 
@@ -459,8 +460,34 @@ function renderIntake(value) {
     : value.startRecorded
       ? `已接管 ${short}（复用原接管记录；已记录正式开工意图，无需二次审批）`
       : `已接管 ${short}（重复指定，复用原接管记录，未重复接管）`
+  const ownershipLines = []
+  if (value.ownership) {
+    const owner = value.ownership
+    ownershipLines.push(`现任：${owner.ownerKey}${owner.ownerTitle ? `「${owner.ownerTitle}」` : ''}（${owner.kind}；工单 ${owner.ticketKey}；接管会话 ${owner.takenOverBy ?? '未记录'}）`)
+  }
+  if (value.progress) {
+    const progress = value.progress
+    const execution = progress.execution
+      ? `执行=${progress.execution.status ?? '未知'}，席位=${progress.execution.seat ?? '无'}，测试=${progress.execution.testRuns}，交付=${progress.execution.deliveries}`
+      : '执行=尚未登记'
+    ownershipLines.push(`进度：工单=${progress.issueState ?? '未知'}；开工意图=${progress.startRequested ? '已记录' : '未记录'}；范围=${progress.scopeState}；流水=${progress.activityCount} 条；${execution}`)
+  }
+  if (value.result) {
+    const outcome = value.result
+    const delivery = outcome.delivery
+      ? `最近交付=${outcome.delivery.id ?? '未知'}/${outcome.delivery.status ?? '未知'}/${outcome.delivery.acceptedAt ?? '无时间'}`
+      : '尚无交付回执'
+    ownershipLines.push(`结果：${delivery}；执行=${outcome.executionStatus ?? '尚未登记'}；测试=${outcome.testRuns}；工单=${outcome.issueState ?? '未知'}${outcome.replacementKey ? '；替换为=' + outcome.replacementKey : ''}`)
+  }
+  if (Array.isArray(value.ownershipConflicts) && value.ownershipConflicts.length > 0) {
+    ownershipLines.push('', '归属冲突（未重派、未复制权限、未新建工作树，需管理者核实）：')
+    for (const conflict of value.ownershipConflicts) {
+      ownershipLines.push(`  · ${conflict.key} 现任 ${conflict.ownerKey}${conflict.ownerTitle ? `「${conflict.ownerTitle}」` : ''}（空间 ${conflict.ownerSpaceName ?? conflict.ownerSpaceId ?? '未知'}）；请求主单 ${conflict.requestedBy}；${conflict.code}`)
+    }
+  }
   return [
     heading,
+    ...ownershipLines,
     `工单：${record.title}`,
     `链接：${record.url}`,
     `标签：${record.labels.length ? record.labels.join(', ') : '无'}`,
@@ -786,6 +813,11 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     ...(typeof config?.repoCheckNow === 'function' ? { now: config.repoCheckNow } : {}),
     ...(typeof config?.repoCheckReadVersion === 'function' ? { readVersion: config.repoCheckReadVersion } : {}),
   })
+  const deliveryReuse = createDeliveryReuseService({
+    stateDir, store, listSpaces: () => store.listSpaces(), workspaceRegistry: () => svc('workspaceRegistry'),
+    intakeStore, lifecycle,
+    integrationSettleStore: settleStore, integrationMergeStore: mergeStore, finalMergeStore,
+  })
   observeReviewTestRuns({ ctx, executionStore, canRecord: canActInSpace })
   const cleanupAfterSettlement = async (space, intake, settlement) => {
     if (!cleanupStore || !settlement.settled || !canActInSpace(space.id)) return settlement
@@ -1014,6 +1046,18 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     }, { ...config, lifecycleGate: lifecycle, capacitySettingsPath: config?.capacitySettingsPath ?? path.join(stateDir, 'capacity.json') }))
     if (diagnosticsService) diagnosticsService.capacityService = capacity.capacityService
     if (remoteService) remoteService.capacityService = capacity.capacityService
+    const service = capacity.capacityService
+    if (service && typeof service.recoverOnStartup === 'function') {
+      // Actual plugin registration is the only automatic restart trigger. It is
+      // one-shot and obeys the lifecycle gate, space pause, manual-stop and scope
+      // state; a restart never acts as a resend or user continue command.
+      Promise.resolve().then(() => {
+        if (capacity.capacityService !== service) return null
+        return service.recoverOnStartup()
+      }).catch(error => {
+        try { svc('logger')?.warn?.('dsh-ghost-hive: startup capacity recovery failed: ' + String(error?.message ?? error)) } catch { /* logger optional */ }
+      })
+    }
   }
   if (typeof ctx.inject === 'function' && typeof config?.capacityDispatchOverride !== 'function') {
     // Read tools can load on their own. Native capacity must wait for the
@@ -1046,7 +1090,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     nativeServices: () => ({ sessionController: svc('sessionController'), agents: svc('agents'), subagents: svc('subagents'), jobs: svc('jobs') }),
   })
   diagnosticsService.capacityService = capacity.capacityService
-  registerClearDataCommand(ctx, { store, intakeStore, executionStore, worktreeStore, reminders, consult, repoDescriptions, lifecycle, discovery, stateDir })
+  registerClearDataCommand(ctx, { store, intakeStore, executionStore, worktreeStore, reminders, consult, repoDescriptions, lifecycle, discovery, deliveryReuse, stateDir })
 
   remoteService = registerHiveRemote(ctx, {
     store, workspaceRegistry: ctx.workspaceRegistry ?? svc('workspaceRegistry'), intakeStore, executionStore,
@@ -1060,6 +1104,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   registerHostEntry('dsh-ghost-hive', {
     store, intakeStore, executionStore, worktreeStore, reminders, onboardingStore, modelSettings,
     mergeStore, settleStore, iterationStore, exchange, reviewStore, executionPrStore, candidateStore, mainSettleStore, finalMergeStore, reworkStore,
+    deliveryReuse,
     get capacityBackfill() { return capacity.capacityBackfill },
     get capacityService() { return capacity.capacityService },
     supervision, periodicReports, discovery, inboxReads, decisions, consult, repoDescriptions, lifecycle, stateDir, retention: { sweep },
@@ -1743,6 +1788,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         executionStore,
         agent: exec.agent,
         reference: args.reference,
+        deliveryReuse,
       })
       if (!taken.standalone) return taken
       let standaloneOwner = null
@@ -3383,5 +3429,5 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     },
   }))
 
-  return Object.assign(capacity, { periodicReports })
+  return Object.assign(capacity, { periodicReports, deliveryReuse })
 }

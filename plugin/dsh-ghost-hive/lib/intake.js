@@ -7,12 +7,15 @@ import { parseIssueReference, analyzeUserInstruction, analyzeScopeAdjustment, re
 import { allSpaceRepos, repositoryKey } from './multi-repo.js'
 import { evaluateArtifactSet, dependencyBlockersOf } from './artifact-dependency.js'
 import { countEffectiveUnlockables } from './ready-queue.js'
+import { spaceLifecycleOf } from './store.js'
 import { isGithubUnavailable, reconcileOutcome } from './offline.js'
 import { classifyTarget, deriveLedgerCloseReceipt, buildReview, summaryOf } from './external-change.js'
-import { dependencyClosure, dependencyKeysOf, hasFreshDelivery, mergeReplanBlocks, refreshedPatch, replanBlockReason, requirementDigestOf, revisionOf, staleDeliveryIds, substantiveTargets } from './replan.js'
 import { classifyStandaloneTakeover, hasNonStandaloneOwnership, isBusinessRepo } from './standalone/model.js'
+import { assessDeliveryReuse, extractNewScope } from './reuse/delivery-reuse.js'
+import { deliveryIsUsable, dependencyClosure, dependencyKeysOf, hasFreshDelivery, mergeReplanBlocks, refreshedPatch, replanBlockReason, requirementDigestOf, revisionOf, staleDeliveryIds, substantiveTargets } from './replan.js'
 
 const execFileAsync = promisify(execFile)
+const recheckQueues = new WeakMap()
 const MAX_EXPANDED_ISSUES = 50
 const MAX_EXPANSION_DEPTH = 10
 const MAX_IGNORED_REFERENCES = 20
@@ -314,7 +317,9 @@ function identifyDependency(issue, node) {
   }
 }
 
-async function readDependency({ node, repo, readIssue, env, ghPath, exec, cache, abortOnUnavailable = false }) {
+const MAX_DEPENDENCY_GRAPH_DEPTH = 8
+
+async function readDependency({ space, node, repo, readIssue, env, ghPath, exec, cache, abortOnUnavailable = false, resolveGraph = false, stack = new Set(), depth = 0 }) {
   if (!repo) return { issue: node, repoMissing: true }
   let dependencyIssue
   if (cache?.has(node.key)) dependencyIssue = cache.get(node.key)
@@ -330,35 +335,70 @@ async function readDependency({ node, repo, readIssue, env, ghPath, exec, cache,
     }
   }
   if (!dependencyIssue) return { issue: node, repoPath: repo.workspacePath, readError: '只读查询未返回工单数据' }
-  return { issue: identifyDependency(dependencyIssue, node), repoPath: repo.workspacePath }
+  const identified = identifyDependency(dependencyIssue, node)
+  if (resolveGraph && !dependencyIssue.blockedByTruncated && Array.isArray(dependencyIssue.blockedBy) && dependencyIssue.blockedBy.length > 0) {
+    const nextStack = new Set(stack)
+    nextStack.add(identified.key)
+    const resolved = []
+    for (const childNode of dependencyIssue.blockedBy) {
+      if (!childNode?.key) {
+        resolved.push({ issue: childNode, repoPath: repo.workspacePath, readError: '前置节点缺少完整仓库身份，需核实' })
+        continue
+      }
+      if (depth >= MAX_DEPENDENCY_GRAPH_DEPTH) {
+        resolved.push({ issue: childNode, repoPath: repo.workspacePath, readError: '依赖链超过最大核验深度' })
+        continue
+      }
+      if (nextStack.has(childNode.key)) {
+        resolved.push({ issue: childNode, repoPath: repo.workspacePath, readError: '检测到循环依赖，无法核实完成' })
+        continue
+      }
+      resolved.push(await readDependency({
+        space, node: childNode, repo: repoForKey(space, childNode.repoKey), readIssue, env, ghPath, exec, cache,
+        abortOnUnavailable, resolveGraph: true, stack: nextStack, depth: depth + 1,
+      }))
+    }
+    identified.resolvedBlockedBy = resolved
+  }
+  return { issue: identified, repoPath: repo.workspacePath }
 }
 
 /**
- * Read the given blockedBy nodes and evaluate artifact release.
+ * Read the given blockedBy nodes and evaluate their original delivery conditions.
  * A cached read is shared between parent expansion, takeover and progress re-checks.
  */
-async function evaluateDependencyNodes({ space, nodes, requirements, readIssue, env, ghPath, exec, cache, abortOnUnavailable = false, identityByKey = null }) {
+async function evaluateDependencyNodes({ space, nodes, requirements, conditions = [], readIssue, env, ghPath, exec, cache, abortOnUnavailable = false, identityByKey = null }) {
+  const requirementsByKey = new Map()
+  for (const requirement of requirements ?? []) {
+    if (!requirement?.dependencyKey) continue
+    if (!requirementsByKey.has(requirement.dependencyKey)) requirementsByKey.set(requirement.dependencyKey, [])
+    requirementsByKey.get(requirement.dependencyKey).push(requirement)
+  }
+  const conditionsByKey = new Map()
+  for (const condition of conditions ?? []) {
+    if (!condition?.dependencyKey) continue
+    if (!conditionsByKey.has(condition.dependencyKey)) conditionsByKey.set(condition.dependencyKey, [])
+    conditionsByKey.get(condition.dependencyKey).push(condition)
+  }
   const entries = []
   for (const node of nodes ?? []) {
     if (!node?.key) continue
-    entries.push(await readDependency({ node, repo: repoForKey(space, node.repoKey), readIssue, env, ghPath, exec, cache, abortOnUnavailable }))
+    const own = requirementsByKey.get(node.key) ?? []
+    const ownConditions = conditionsByKey.get(node.key) ?? []
+    const needsCompletion = ownConditions.some(item => item?.kind === 'completion') || (own.length === 0 && ownConditions.length === 0)
+    entries.push(await readDependency({
+      space, node, repo: repoForKey(space, node.repoKey), readIssue, env, ghPath, exec, cache, abortOnUnavailable,
+      resolveGraph: needsCompletion,
+    }))
   }
-  const artifactResult = evaluateArtifactSet({ dependencies: entries, requirements: requirements ?? [], identityByKey })
-  for (const entry of entries.filter(item => item.readError)) {
-    artifactResult.details.unshift({
-      key: entry.issue.key, repoKey: entry.issue.repoKey ?? null, number: entry.issue.number ?? null,
-      title: entry.issue.title ?? null, state: entry.issue.state ?? null, url: entry.issue.url ?? null,
-      status: 'unknown', requirements: [], artifacts: [],
-      blockers: ['前置 ' + (entry.issue.repoKey ?? '归属不明') + (entry.issue.number ? '#' + entry.issue.number : '') + ' 只读读取失败：' + entry.readError],
-    })
-  }
+  const artifactResult = evaluateArtifactSet({ dependencies: entries, requirements: requirements ?? [], conditions: conditions ?? [], identityByKey })
   return artifactResult
 }
 
 async function evaluateIssueDependencies({ space, issue, readIssue, env, ghPath, exec, cache, identityByKey = null }) {
   const info = dependencyInfo(issue)
   const artifactResult = await evaluateDependencyNodes({
-    space, nodes: issue?.blockedBy ?? [], requirements: issue?.artifactRequirements ?? [], readIssue, env, ghPath, exec, cache, identityByKey,
+    space, nodes: issue?.blockedBy ?? [], requirements: issue?.artifactRequirements ?? [], conditions: issue?.dependencyConditions ?? [], readIssue, env, ghPath, exec, cache, identityByKey,
   })
   return {
     dependencies: info.dependencies,
@@ -372,13 +412,12 @@ function planItemForKey(plan, key) {
   return plan?.items?.find(item => item.key === key) ?? null
 }
 
-function planItemFromIssue({ targetRef, issue, repo }) {
-  const deps = dependencyInfo(issue)
+async function planItemFromIssue({ targetRef, issue, repo, space, readIssue, env, ghPath, exec, cache }) {
+  const deps = await evaluateIssueDependencies({ space, issue, readIssue, env, ghPath, exec, cache })
   const readiness = evaluateStartConditions(repo, issue)
-  if (deps.dependencies.length > 0 || deps.missing.length > 0) {
-    readiness.blockers.push('存在前置工单，待产物核对后再开工（T17）')
-    readiness.readyToStart = false
-  }
+  const baseBlockers = [...readiness.blockers]
+  applyDependencyReadiness(readiness, deps)
+  const summary = hasSubordinateReferences(issue)
   return {
     key: targetRef.key,
     repoKey: targetRef.repoKey,
@@ -390,14 +429,20 @@ function planItemFromIssue({ targetRef, issue, repo }) {
     state: issue.state,
     url: issue.url,
     ownerIdentity: ownerIdentity(repo),
-    role: 'child',
+    role: summary ? 'summary' : 'child',
+    summary,
     included: true,
     readiness,
-    missing: [...readiness.blockers, ...deps.missing],
+    missing: [...readiness.blockers],
     reason: null,
     dependencies: deps.dependencies,
-    dependenciesMissing: deps.missing,
-    executableScope: readiness.readyToStart ? 'ready' : 'takeover-blocked',
+    dependenciesMissing: deps.dependenciesMissing,
+    dependencyDetails: deps.details,
+    dependencyBlockers: deps.blockers,
+    baseBlockers,
+    artifactRequirements: issue.artifactRequirements ?? [],
+    dependencyConditions: issue.dependencyConditions ?? [],
+    executableScope: summary ? 'summary' : (readiness.readyToStart ? 'ready' : 'takeover-blocked'),
     requirementRevision: 1,
     requirementDigest: null,
   }
@@ -413,8 +458,17 @@ async function readTargetIssue({ ref, space, readIssue, env, ghPath, exec }) {
 
 const RELATION_PRIORITY = { native: 0, 'task-list': 1, 'child-keyword': 2 }
 
+// A parent owns subordinate tickets, so it summarizes them instead of executing.
+// Truncated native listings still prove there are unseen subordinates.
+function hasSubordinateReferences(issue) {
+  return (issue?.subIssues?.length ?? 0) > 0
+    || (issue?.related?.explicit?.length ?? 0) > 0
+    || issue?.subIssuesTruncated === true
+    || (issue?.subIssuesTotal ?? 0) > (issue?.subIssues?.length ?? 0)
+}
+
 /** Breadth-first expansion of explicitly related sub-issues, bounded by depth and item count. */
-async function expandIssueTree({ space, rootRef, rootIssue, readIssue, env, ghPath, exec, cache }) {
+async function expandIssueTree({ space, rootRef, rootIssue, readIssue, env, ghPath, exec, cache, intakeStore = null, deliveryReuse = null }) {
   const items = []
   const ignored = []
   const issuesByKey = new Map([[rootRef.key, rootIssue]])
@@ -442,6 +496,7 @@ async function expandIssueTree({ space, rootRef, rootIssue, readIssue, env, ghPa
     if (issue.subIssuesTruncated || (issue.subIssuesTotal ?? 0) > (issue.subIssues?.length ?? 0)) {
       items.push({
         key: 'truncated:' + ref.key + ':subIssues', repoKey: ref.repoKey, owner: ref.owner, repo: ref.repo, number: null,
+        parentKey: ref.key,
         relation: 'native', title: null, state: null, ownerIdentity: ownerIdentity(repoForKey(space, ref.repoKey)),
         readiness: null, missing: ['原生子单列表不完整（只返回 ' + (issue.subIssues?.length ?? 0) + '/' + (issue.subIssuesTotal ?? '?') + '），其余不可见，需核实'],
         reason: '关联列表截断', role: 'gap', included: false,
@@ -453,6 +508,7 @@ async function expandIssueTree({ space, rootRef, rootIssue, readIssue, env, ghPa
       if (!candidate.repoKey) {
         items.push({
           key: candidate.key, repoKey: null, owner: null, repo: null, number: candidate.number ?? null,
+          parentKey: ref.key,
           relation: candidate.relation, title: candidate.title ?? null, state: candidate.state ?? null,
           ownerIdentity: null, readiness: null, missing: [candidate.missing ?? 'GitHub 节点缺少完整仓库身份'],
           reason: '归属不明，需核实', role: 'gap', included: false,
@@ -462,6 +518,7 @@ async function expandIssueTree({ space, rootRef, rootIssue, readIssue, env, ghPa
       const repo = repoForKey(space, candidate.repoKey)
       const base = {
         key: candidate.key,
+        parentKey: ref.key,
         repoKey: candidate.repoKey,
         owner: candidate.owner,
         repo: candidate.repo,
@@ -493,19 +550,40 @@ async function expandIssueTree({ space, rootRef, rootIssue, readIssue, env, ghPa
       cache?.set(candidate.key, childIssue)
       const normalized = { ...base, title: childIssue.title, state: childIssue.state, url: childIssue.url }
       if (childIssue.state === 'CLOSED') {
-        items.push({ ...normalized, role: 'evidence', included: false, reason: '已关闭，作为证据，不派发' })
+        const record = intakeStore?.getTakeover?.({ repoKey: candidate.repoKey, number: candidate.number }) ?? null
+        const requirements = (rootIssue.artifactRequirements ?? []).filter(r => r?.dependencyKey === candidate.key)
+        const conditions = (rootIssue.dependencyConditions ?? []).filter(c => c?.dependencyKey === candidate.key)
+        const newScope = extractNewScope(rootIssue.body)
+        const reuseInput = {
+          issue: { ...childIssue, key: candidate.key, repoKey: candidate.repoKey },
+          item: { ...normalized }, record, requirements, conditions, newScope,
+          repoPath: repo.workspacePath ?? null,
+        }
+        const reuse = typeof deliveryReuse?.inspectItem === 'function'
+          ? deliveryReuse.inspectItem(reuseInput)
+          : assessDeliveryReuse({
+              ...reuseInput,
+              integrationSettleStore: deliveryReuse?.integrationSettleStore ?? null,
+              integrationMergeStore: deliveryReuse?.integrationMergeStore ?? null,
+              finalMergeStore: deliveryReuse?.finalMergeStore ?? null,
+            })
+        const reason = reuse.reusable
+          ? '已核对交付版本、证据与需求一致，直接复用，不重开旧单'
+          : '已关闭但交付证据或版本存在缺口，不假定已满足、不重开旧单、不派发'
+        items.push({ ...normalized, role: 'evidence', included: false, reason, missing: [...reuse.gaps], reuse })
         continue
       }
+      const summary = hasSubordinateReferences(childIssue)
       const deps = await evaluateIssueDependencies({ space, issue: childIssue, readIssue, env, ghPath, exec, cache })
       const baseReadiness = evaluateStartConditions(repo, childIssue)
       const baseBlockers = [...baseReadiness.blockers]
       const readiness = applyDependencyReadiness(baseReadiness, deps)
       const item = {
-        ...normalized, role: 'child', included: true, readiness,
+        ...normalized, role: summary ? 'summary' : 'child', summary, included: true, readiness,
         missing: [...readiness.blockers],
         dependencies: deps.dependencies, dependenciesMissing: deps.dependenciesMissing,
         dependencyDetails: deps.details, dependencyBlockers: deps.blockers,
-        artifactRequirements: childIssue.artifactRequirements ?? [], baseBlockers,
+        artifactRequirements: childIssue.artifactRequirements ?? [], dependencyConditions: childIssue.dependencyConditions ?? [], baseBlockers,
       }
       if (depth + 1 < MAX_EXPANSION_DEPTH) {
         queue.push({ ref: candidate, issue: childIssue, depth: depth + 1 })
@@ -524,6 +602,7 @@ function executableScopeOf(item) {
     if (item.role === 'gap') return 'unresolved'
     return 'not-selected'
   }
+  if (item.summary === true || item.role === 'summary') return 'summary'
   return item.readiness?.readyToStart ? 'ready' : 'takeover-blocked'
 }
 
@@ -531,14 +610,15 @@ function buildPlan({ rootRef, rootIssue, rootRepo, expansion, scope, rootDepende
   const rootBaseReadiness = evaluateStartConditions(rootRepo, rootIssue)
   const rootBaseBlockers = [...rootBaseReadiness.blockers]
   const rootReadiness = applyDependencyReadiness(rootBaseReadiness, rootDependency)
+  const rootSummary = hasSubordinateReferences(rootIssue)
   const items = [{
     key: rootRef.key, repoKey: rootRef.repoKey, owner: rootRef.owner, repo: rootRef.repo, number: rootRef.number,
     relation: 'root', title: rootIssue.title, state: rootIssue.state, url: rootIssue.url,
-    ownerIdentity: ownerIdentity(rootRepo), role: 'root', included: true, readiness: rootReadiness,
+    ownerIdentity: ownerIdentity(rootRepo), role: 'root', summary: rootSummary, parentKey: null, included: true, readiness: rootReadiness,
     missing: [...rootReadiness.blockers], reason: null,
     dependencies: rootDependency.dependencies, dependenciesMissing: rootDependency.dependenciesMissing,
     dependencyDetails: rootDependency.details, dependencyBlockers: rootDependency.blockers,
-    artifactRequirements: rootIssue.artifactRequirements ?? [], baseBlockers: rootBaseBlockers,
+    artifactRequirements: rootIssue.artifactRequirements ?? [], dependencyConditions: rootIssue.dependencyConditions ?? [], baseBlockers: rootBaseBlockers,
   }, ...expansion.items]
   const only = new Set(scope.references.map(ref => ref.key))
   const excluded = new Set(scope.excluded.map(ref => ref.key))
@@ -629,6 +709,7 @@ export async function refreshPlanDependencies({ space, plan, readIssue = readGit
       if (Array.isArray(update.dependencies)) item.dependencies = [...update.dependencies]
       if (Array.isArray(update.dependenciesMissing)) item.dependenciesMissing = [...update.dependenciesMissing]
       if (Array.isArray(update.artifactRequirements)) item.artifactRequirements = structuredClone(update.artifactRequirements)
+      if (Array.isArray(update.dependencyConditions)) item.dependencyConditions = structuredClone(update.dependencyConditions)
     }
   }
   for (const item of next.items) {
@@ -639,7 +720,7 @@ export async function refreshPlanDependencies({ space, plan, readIssue = readGit
     summary.checked += 1
     const nodes = (item.dependencies ?? []).map(refFromDependencyKey).filter(Boolean)
     const artifactResult = await evaluateDependencyNodes({
-      space, nodes, requirements: item.artifactRequirements ?? [], readIssue, env, ghPath, exec, cache, abortOnUnavailable, identityByKey,
+      space, nodes, requirements: item.artifactRequirements ?? [], conditions: item.dependencyConditions ?? [], readIssue, env, ghPath, exec, cache, abortOnUnavailable, identityByKey,
     })
     const previous = item.dependencyBlockers ?? []
     const base = item.baseBlockers ?? (item.readiness?.blockers ?? []).filter(blocker => !previous.includes(blocker))
@@ -690,13 +771,16 @@ function refOfPlanItem(item) {
  */
 export async function replanIteration({
   space, rootRef, intakeStore, executionStore = null, sessionId,
-  claimMainSession = false, review = null, directKeys = [], reason = null,
+  claimMainSession = false, review = null, directKeys = [], refreshKeys = [], reason = null,
   readIssue = readGitHubIssue, env = process.env, ghPath = 'gh', exec = execFileAsync, cache = new Map(), now = new Date(),
 }) {
   const rootRecord = intakeStore.getTakeover(rootRef)
   if (!rootRecord?.plan) return { found: false, changed: false, reason: 'iteration plan missing' }
   const iterationKey = rootRef.key
   const plan = rootRecord.plan
+  // Optimistic guard: async requirement reads must not overwrite a concurrent
+  // scope adjustment or another replan that committed while this one waited.
+  const expectedPlan = JSON.stringify(plan)
   const byKey = new Map(plan.items.filter(item => item?.key).map(item => [item.key, item]))
   const seeds = new Map()
   for (const target of substantiveTargets(review)) {
@@ -710,10 +794,16 @@ export async function replanIteration({
     if (!seeds.has(key)) seeds.set(key, { reason: reason ?? '迭代范围已变更', decision: null })
   }
   const blockedKeys = plan.items.filter(item => (item.replanBlocked?.length ?? 0) > 0).map(item => item.key)
-  if (seeds.size === 0 && blockedKeys.length === 0) return { found: true, changed: false, unchanged: plan.items.map(item => item.key) }
+  const requestedRefresh = refreshKeys.filter(key => byKey.has(key))
+  if (seeds.size === 0 && blockedKeys.length === 0 && requestedRefresh.length === 0) return { found: true, changed: false, unchanged: plan.items.map(item => item.key) }
 
-  const closure = dependencyClosure(plan, [...seeds.keys(), ...blockedKeys])
+  // An explicit refresh stays inside that affected closure; a requirement/change
+  // review also revisits every previously replan-blocked dependent in the plan.
+  const closure = dependencyClosure(plan, requestedRefresh.length > 0
+    ? [...seeds.keys(), ...requestedRefresh]
+    : [...seeds.keys(), ...blockedKeys])
   const closureSet = new Set(closure)
+  const refreshOnly = new Set(requestedRefresh.filter(key => closureSet.has(key) && !seeds.has(key)))
   const nowIso = now instanceof Date ? now.toISOString() : String(now)
   // Only the directly changed issues are re-read; dependents keep their saved relations.
   const updates = {}
@@ -732,6 +822,7 @@ export async function replanIteration({
         dependencies: [...new Set((issue.blockedBy ?? []).map(node => node?.key).filter(Boolean))],
         dependenciesMissing: info.missing,
         artifactRequirements: issue.artifactRequirements ?? [],
+        dependencyConditions: issue.dependencyConditions ?? [],
       }
     } catch (error) {
       // A failed read keeps the saved requirement snapshot; the invalidation below still holds the item.
@@ -782,8 +873,10 @@ export async function replanIteration({
     const execution = executionStore && upstreamItem ? executionStore.getByIssue(upstreamItem.repoKey, upstreamItem.number) : null
     const fresh = hasFreshDelivery({ execution, iterationKey, revision: requiredRevision })
     const detail = (item.dependencyDetails ?? []).find(entry => entry.key === upstreamKey)
-    const artifactOk = Boolean(detail) && detail.status === 'ready' && (detail.artifacts ?? []).length > 0
-      && detail.artifacts.every(artifact => artifact.digestVerified === true && artifact.iterationVerified === true && artifact.revisionVerified === true)
+    // Completion and merge conditions are proved by their own verified evidence.
+    // Only real artifact declarations must also match this iteration and revision.
+    const artifactOk = Boolean(detail) && detail.status === 'ready'
+      && (detail.artifacts ?? []).every(artifact => artifact.digestVerified === true && artifact.iterationVerified === true && artifact.revisionVerified === true)
     return fresh && artifactOk
   }
   const blockedByKey = new Map()
@@ -828,10 +921,17 @@ export async function replanIteration({
           queue: { ...(item.queue ?? {}), ready: false, readyAt: null },
         },
       })
-    } else if ((item.replanBlocked?.length ?? 0) > 0) {
-      entries.push({ key, replanBlocked: null, patch: refreshedPatch(item) })
+    } else if ((item.replanBlocked?.length ?? 0) > 0 || refreshOnly.has(key)) {
+      const patch = refreshedPatch(item)
+      const prior = refreshedPatch(byKey.get(key))
+      // A repeated completion event that changes nothing must not append another replan record.
+      if ((item.replanBlocked?.length ?? 0) > 0 || JSON.stringify(patch) !== JSON.stringify(prior)) {
+        entries.push({ key, replanBlocked: null, patch })
+      }
     }
   }
+  // A repeated event or no-op refresh must not write an empty replan record.
+  if (entries.length === 0) return { found: true, changed: false, supersededDeliveries: [], direct: [], dependents: [], unchanged: plan.items.map(item => item.key) }
   const supersededDeliveries = []
   if (executionStore) {
     for (const entry of direct) {
@@ -847,22 +947,266 @@ export async function replanIteration({
     space, rootRef, sessionId, claimMainSession,
     reviewFingerprint: review?.fingerprint ?? null,
     decision: review?.decision ?? null,
-    items: entries,
+    items: entries, expectedPlan,
     summary: { direct: direct.map(entry => entry.key), dependents, supersededDeliveries, unchanged },
   })
   return { found: true, changed: entries.length > 0, ...applied, supersededDeliveries, direct: direct.map(entry => entry.key), dependents, unchanged }
+}
+
+function currentRoundDelivery(execution) {
+  const seat = execution?.seats?.at(-1)
+  return (execution?.deliveries ?? []).find(delivery => delivery?.id === seat?.deliveryId) ?? execution?.deliveries?.at(-1) ?? null
+}
+
+/** Only a really finished successful round of the current iteration can prove completion; a released seat alone never can. */
+export function hasUsableCompletedDelivery(execution) {
+  return deliveryIsUsable(currentRoundDelivery(execution))
+}
+
+/**
+ * Re-check only the already planned dependents of upstream issues whose current
+ * round really finished successfully. Used by completion events and by an
+ * explicit capacity tick after a restart; failed reads stay conservative and
+ * never block other plans or dispatch unrelated work.
+ */
+function emptyRecheckResult(keys = []) {
+  return { checked: [...keys], replans: [], errors: [] }
+}
+
+async function processCompletedRecheck(keys, {
+  listSpaces, intakeStore, executionStore, sessionId,
+  readIssue, env, ghPath, exec, cache, now,
+}) {
+  const result = emptyRecheckResult(keys)
+  const keySet = new Set(keys)
+  const spaces = typeof listSpaces === 'function' ? (listSpaces() ?? []) : []
+  const seen = new Set()
+  for (const record of intakeStore.listTakeovers()) {
+    if (!record?.plan || !Array.isArray(record.plan.items)) continue
+    const rootKey = `${record.repoKey}#${record.number}`
+    if (seen.has(rootKey)) continue
+    // Always select affected items from the latest persisted plan at processing time.
+    const affected = record.plan.items.filter(item => item?.included && item.cancelled !== true
+      && ([...dependencyKeysOf(item)].some(key => keySet.has(key))
+        || (item.replanBlocked ?? []).some(block => block?.upstreamKey && keySet.has(block.upstreamKey))))
+      .map(item => item.key)
+    if (affected.length === 0) continue
+    seen.add(rootKey)
+    const space = spaces.find(item => item.id === record.spaceId)
+    if (!space) { result.errors.push({ rootKey, message: '空间不存在或未绑定，无法重核依赖。' }); continue }
+    // Paused/archived spaces are frozen: completion events never mutate their
+    // plan, queue or execution records until an explicit resume.
+    if (spaceLifecycleOf(space) !== 'active') continue
+    try {
+      const replanned = await replanIteration({
+        space, rootRef: recordRef(record), intakeStore, executionStore,
+        sessionId: sessionId ?? record.mainSessionId ?? 'capacity-recheck',
+        review: null, directKeys: [], refreshKeys: affected,
+        readIssue, env, ghPath, exec, cache, now,
+      })
+      if (replanned.changed) result.replans.push({ rootKey, direct: replanned.direct, dependents: replanned.dependents })
+    } catch (error) {
+      result.errors.push({ rootKey, message: error?.message ?? String(error) })
+    }
+  }
+  return result
+}
+
+async function runRecheckQueue(intakeStore, state) {
+  try {
+    while (state.queue.length > 0) {
+      const entry = state.queue.shift()
+      for (const key of entry.keys) state.pending.delete(key)
+      state.active = new Set(entry.keys)
+      let result
+      try {
+        result = await processCompletedRecheck(entry.keys, entry.context)
+      } catch (error) {
+        result = emptyRecheckResult(entry.keys)
+        result.errors.push({ message: error?.message ?? String(error) })
+      }
+      for (const key of entry.keys) {
+        state.active.delete(key)
+        state.done.add(key)
+      }
+      const settled = []
+      for (const waiter of state.waiters) {
+        if (waiter.entry === entry) {
+          waiter.result.replans.push(...result.replans)
+          waiter.result.errors.push(...result.errors)
+        }
+        if ([...waiter.all].every(key => state.done.has(key))) {
+          settled.push(waiter)
+          waiter.resolve(waiter.result)
+        }
+      }
+      if (settled.length > 0) state.waiters = state.waiters.filter(waiter => !settled.includes(waiter))
+    }
+    for (const waiter of state.waiters) waiter.resolve(waiter.result)
+    state.waiters = []
+  } finally {
+    if (state.queue.length === 0 && recheckQueues.get(intakeStore) === state) recheckQueues.delete(intakeStore)
+  }
+}
+
+/**
+ * Serialize completion rechecks per intake store. Different completed keys for
+ * the same plan queue behind the running pass and are re-selected from the
+ * latest plan; an identical event arriving while its key is in flight coalesces
+ * onto that pass instead of writing twice. Callers await their queued pass so
+ * capacity backfill only runs after all of their affected dependents were checked.
+ */
+function scheduleCompletedRecheck(intakeStore, keys, context) {
+  let state = recheckQueues.get(intakeStore)
+  if (!state) {
+    state = { active: new Set(), pending: new Set(), done: new Set(), queue: [], waiters: [] }
+    recheckQueues.set(intakeStore, state)
+  }
+  const all = [...new Set(keys)]
+  if (all.every(key => state.done.has(key))) return Promise.resolve(emptyRecheckResult(all))
+  const newKeys = []
+  for (const key of all) {
+    if (state.active.has(key) || state.pending.has(key) || state.done.has(key)) continue
+    state.pending.add(key)
+    newKeys.push(key)
+  }
+  // An identical event already active/pending/done coalesces with that pass:
+  // no second write is scheduled and the duplicate caller is not blocked on it.
+  if (newKeys.length === 0) return Promise.resolve(emptyRecheckResult(all))
+  let resolve
+  const promise = new Promise(done => { resolve = done })
+  const waiter = { all: new Set(all), entry: null, result: emptyRecheckResult(all), resolve }
+  if (newKeys.length > 0) {
+    const entry = { keys: newKeys, context }
+    waiter.entry = entry
+    state.queue.push(entry)
+  }
+  state.waiters.push(waiter)
+  if (!state.running) state.running = runRecheckQueue(intakeStore, state)
+  return promise
+}
+
+export async function recheckCompletedDependents({
+  listSpaces, intakeStore, executionStore, completedKeys = null, sessionId = null,
+  readIssue = readGitHubIssue, env = process.env, ghPath = 'gh', exec = execFileAsync, cache = new Map(), now = new Date(),
+}) {
+  const result = emptyRecheckResult()
+  if (!intakeStore || typeof intakeStore.listTakeovers !== 'function' || !executionStore || typeof executionStore.list !== 'function') return result
+  const keys = new Set(completedKeys ?? executionStore.list()
+    .filter(record => hasUsableCompletedDelivery(executionStore.getByIssue(record.repoKey, record.number)))
+    .map(record => `${record.repoKey}#${record.number}`))
+  result.checked = [...keys]
+  if (keys.size === 0) return result
+  return scheduleCompletedRecheck(intakeStore, keys, {
+    listSpaces, intakeStore, executionStore, sessionId, readIssue, env, ghPath, exec, cache, now,
+  })
+}
+
+function executionOf(executionStore, record) {
+  if (!executionStore || typeof executionStore.getByIssue !== 'function') return null
+  try {
+    return executionStore.getByIssue(record.repoKey, record.number) ?? null
+  } catch {
+    return null
+  }
+}
+
+function ownershipView(record, intakeStore) {
+  const key = record.repoKey + '#' + record.number
+  const all = typeof intakeStore?.listTakeovers === 'function' ? intakeStore.listTakeovers() : []
+  const parent = record.parentKey
+    ? all.find(item => item.spaceId === record.spaceId && item.repoKey + '#' + item.number === record.parentKey) ?? null
+    : null
+  const ownsOtherTickets = Array.isArray(record.plan?.items) && record.plan.items.some(item =>
+    item?.key && item.key !== key && item.role !== 'root' && item.role !== 'gap' && item.role !== 'evidence')
+  const ownerKey = record.parentKey ?? key
+  return {
+    ticketKey: key,
+    kind: record.parentKey ? 'iteration-child' : ownsOtherTickets ? 'iteration-main' : 'standalone',
+    ownerKey,
+    ownerTitle: parent?.title ?? (ownerKey === key ? record.title ?? null : null),
+    parentKey: record.parentKey ?? null,
+    spaceId: record.spaceId ?? null,
+    spaceName: record.spaceName ?? null,
+    takenOverBy: record.takeover?.sessionId ?? null,
+    ownerSessionId: parent?.takeover?.sessionId ?? record.takeover?.sessionId ?? null,
+  }
+}
+
+function progressView(record, executionStore) {
+  const execution = executionOf(executionStore, record)
+  const lastActivity = Array.isArray(record.activity) ? record.activity.at(-1) : null
+  const planItems = Array.isArray(record.plan?.items) ? record.plan.items : null
+  return {
+    issueState: record.issueState ?? null,
+    issueUpdatedAt: record.issueUpdatedAt ?? null,
+    takeoverAt: record.takeover?.takenOverAt ?? null,
+    startRequested: record.startIntent?.requested === true,
+    startRequestedAt: record.startIntent?.requestedAt ?? null,
+    scopeState: record.scope?.state ?? 'active',
+    activityCount: Array.isArray(record.activity) ? record.activity.length : 0,
+    lastActivity: lastActivity ? { type: lastActivity.type ?? null, at: lastActivity.at ?? null } : null,
+    ...(planItems ? {
+      plan: {
+        total: planItems.length,
+        included: planItems.filter(item => item?.included === true && item?.cancelled !== true).length,
+        ready: planItems.filter(item => item?.included === true && item?.cancelled !== true && item.executableScope === 'ready').length,
+        cancelled: planItems.filter(item => item?.cancelled === true).length,
+      },
+    } : {}),
+    execution: execution ? {
+      status: execution.status ?? null,
+      sessionId: execution.sessionId ?? null,
+      seat: Array.isArray(execution.seats) ? execution.seats.at(-1)?.status ?? null : null,
+      deliveries: Array.isArray(execution.deliveries) ? execution.deliveries.length : 0,
+      testRuns: Array.isArray(execution.testRuns) ? execution.testRuns.length : 0,
+    } : null,
+  }
+}
+
+function resultView(record, executionStore) {
+  const execution = executionOf(executionStore, record)
+  const deliveries = Array.isArray(execution?.deliveries) ? execution.deliveries : []
+  const latest = deliveries.at(-1) ?? null
+  return {
+    issueState: record.issueState ?? null,
+    scopeState: record.scope?.state ?? 'active',
+    replacementKey: record.scope?.replacementKey ?? null,
+    executionStatus: execution?.status ?? null,
+    sessionId: execution?.sessionId ?? null,
+    delivery: latest ? {
+      id: latest.id ?? null,
+      status: latest.status ?? null,
+      acceptedAt: latest.acceptedAt ?? null,
+      endKind: latest.endKind ?? null,
+      error: latest.error ?? null,
+    } : null,
+    deliveries: deliveries.length,
+    testRuns: Array.isArray(execution?.testRuns) ? execution.testRuns.length : 0,
+    lastError: execution?.lastError ?? null,
+  }
+}
+
+function intakeView(record, { intakeStore, executionStore }) {
+  return {
+    ownership: ownershipView(record, intakeStore),
+    progress: progressView(record, executionStore),
+    result: resultView(record, executionStore),
+  }
 }
 
 export async function executeTakeover({
   listSpaces,
   workspaceRegistry,
   intakeStore,
+  executionStore = null,
   agent,
   reference,
   readIssue = readGitHubIssue,
   env = process.env,
   ghPath = 'gh',
   exec = execFileAsync,
+  deliveryReuse = null,
 }) {
   const ref = parseIssueReference(reference)
   const userText = await readCurrentTurnUserText(agent)
@@ -906,6 +1250,50 @@ export async function executeTakeover({
   if (issue.state === 'CLOSED') {
     throw new IssueIntakeError('ISSUE_CLOSED', `${ref.owner}/${ref.repo}#${ref.number} 已关闭，不能作为待开工工单接管；如需继续请重开或新建关联单。`)
   }
+  // Q77: once a ticket is owned by a main iteration, a standalone takeover command only
+  // returns the incumbent, progress and result. It never detaches, re-expands sub-issues,
+  // grants a second main access, or rewrites a cancelled/replaced record.
+  const existingOwned = intakeStore.getTakeover(ref)
+  if (existingOwned && (existingOwned.spaceId !== space.id || existingOwned.parentKey)) {
+    if (existingOwned.spaceId !== space.id) {
+      // Keep the established cross-space refusal code and zero-write atomicity.
+      intakeStore.takeOver({ space, ref, issue, sessionId, model, startRequested: instruction.startRequested, claimMainSession })
+    }
+    const stillBound = findCallerRepos({ listSpaces, workspaceRegistry, agent }).some(entry =>
+      entry.space.id === space.id && entry.repo.workspaceId === rootRepo.workspaceId && repoMatchesReference(entry.repo, ref),
+    )
+    if (!stillBound) throw new IssueIntakeError('WORKSPACE_MISMATCH', '核对期间原工作区绑定已失效，请重新确认。')
+    const baseReadiness = evaluateStartConditions(rootRepo, issue)
+    const savedQueue = existingOwned.queue ?? null
+    const cancelledScope = existingOwned.scope?.state === 'cancelled'
+    const ownerRecord = existingOwned.parentKey
+      ? intakeStore.listTakeovers().find(record => record.spaceId === existingOwned.spaceId && record.repoKey + '#' + record.number === existingOwned.parentKey) ?? null
+      : null
+    const ownerItem = ownerRecord?.plan?.items?.find(item => item?.key === ref.key) ?? null
+    const readiness = {
+      ...baseReadiness,
+      readyToStart: cancelledScope ? false : baseReadiness.readyToStart && (savedQueue ? savedQueue.ready === true : true),
+      blockers: [
+        ...new Set([
+          ...(savedQueue?.blockers ?? []),
+          ...baseReadiness.blockers,
+          ...(cancelledScope ? ['范围已取消或被替换，等待原主单或管理者核实'] : []),
+        ]),
+      ],
+    }
+    const result = cancelledScope
+      ? { record: existingOwned, created: false, startRecorded: false }
+      : intakeStore.takeOver({ space, ref, issue, sessionId, model, startRequested: instruction.startRequested, claimMainSession, queue: null })
+    const record = result.record ?? intakeStore.getTakeover(ref)
+    return {
+      ...result,
+      ...readiness,
+      dependencies: ownerItem?.dependencies ?? [],
+      dependencyDetails: ownerItem?.dependencyDetails ?? [],
+      ref,
+      ...intakeView(record, { intakeStore, executionStore }),
+    }
+  }
   const scope = instruction.scope ?? { mode: 'all', references: [], excluded: [] }
   const existingIntakes = intakeStore.listTakeovers()
   const previousQueue = new Map()
@@ -918,12 +1306,22 @@ export async function executeTakeover({
   const rootDependency = await evaluateIssueDependencies({ space, issue, readIssue, env, ghPath, exec, cache: dependencyCache })
   const expansion = scope.mode === 'parent-only'
     ? { items: [], ignored: [], issuesByKey: new Map(), truncated: false }
-    : await expandIssueTree({ space, rootRef: ref, rootIssue: issue, readIssue, env, ghPath, exec, cache: dependencyCache })
+    : await expandIssueTree({ space, rootRef: ref, rootIssue: issue, readIssue, env, ghPath, exec, cache: dependencyCache, intakeStore, deliveryReuse })
   const plan = buildPlan({ rootRef: ref, rootIssue: issue, rootRepo, expansion, scope, rootDependency, previousQueue })
   // Dependency-only work is still one independent business issue. Only an actual
   // batch/plan shape (children, selection, truncation) keeps the legacy plan path.
   const structuralPlan = plan.items.some(item => item.role !== 'root') || plan.ignored.length > 0 || plan.scope.mode !== 'all' || plan.truncated
   const hasDependencies = rootDependency.dependencies.length > 0 || rootDependency.dependenciesMissing.length > 0
+  const closedReuseItems = plan.items.filter(item => item.role !== 'root' && item.reuse)
+  const rootNewScope = extractNewScope(issue.body)
+  const reuseSummary = {
+    reusedKeys: closedReuseItems.filter(item => item.reuse.reusable).map(item => item.key),
+    gapKeys: closedReuseItems.filter(item => !item.reuse.reusable).map(item => item.key),
+    newScope: rootNewScope,
+    newScopeAction: rootNewScope.length > 0 ? 'separate' : 'none',
+  }
+  const rootPlanItem = plan.items.find(item => item.role === 'root')
+  if (rootPlanItem && (closedReuseItems.length > 0 || rootNewScope.length > 0)) rootPlanItem.reuse = reuseSummary
   const hasPlan = structuralPlan || hasDependencies
   const stillBound = findCallerRepos({ listSpaces, workspaceRegistry, agent }).some(entry =>
     entry.space.id === space.id && entry.repo.workspaceId === rootRepo.workspaceId && repoMatchesReference(entry.repo, ref),
@@ -955,7 +1353,16 @@ export async function executeTakeover({
         unlockCount: existing?.queue?.unlockCount ?? 0,
       },
     })
-    return { ...result, ...readiness, dependencies: rootDependency.dependencies, dependencyDetails: rootDependency.details, ref, standalone: result.record.standalone ?? null }
+    return {
+      ...result,
+      ...readiness,
+      dependencies: rootDependency.dependencies,
+      dependencyDetails: rootDependency.details,
+      ref,
+      standalone: result.record.standalone ?? null,
+      reuse: rootPlanItem?.reuse ?? null,
+      ...intakeView(result.record, { intakeStore, executionStore }),
+    }
   }
   const included = plan.items.filter(item => item.included).map(item => ({
     item,
@@ -973,7 +1380,7 @@ export async function executeTakeover({
   return {
     ...result,
     checks: rootItem.readiness.checks,
-    readyToStart: rootItem.readiness.readyToStart,
+    readyToStart: rootItem.executableScope === 'ready',
     requiresSecondApproval: false,
     externalSkillsRequired: false,
     dispatchState: 'not-dispatched',
@@ -981,6 +1388,9 @@ export async function executeTakeover({
     dependencies: rootDependency.dependencies,
     dependencyDetails: rootDependency.details,
     ref,
+    reuse: rootPlanItem?.reuse ?? null,
+    ...intakeView(result.record, { intakeStore, executionStore }),
+    recordsView: result.records.map(record => intakeView(record, { intakeStore, executionStore })),
   }
 }
 
@@ -1096,11 +1506,16 @@ export async function executeScopeAdjustment({
   }
   const model = agent.model?.current?.() ?? null
   const changes = []
+  const scopeCache = new Map()
   for (const operation of instruction.operations) {
     if (operation.action === 'append') {
       for (const target of operation.refs) {
         const { repo, issue } = await readTargetIssue({ ref: target, space, readIssue, env, ghPath, exec })
-        changes.push({ action: 'append', ref: target, issue, repo, owner: ownerIdentity(repo), item: planItemFromIssue({ targetRef: target, issue, repo }) })
+        const existingItem = planItemForKey(rootRecord.plan, target.key)
+        const item = await planItemFromIssue({ targetRef: target, issue, repo, space, readIssue, env, ghPath, exec, cache: scopeCache })
+        item.iterationKey = ref.key
+        item.parentKey = existingItem?.parentKey ?? ref.key
+        changes.push({ action: 'append', ref: target, issue, repo, owner: ownerIdentity(repo), item })
       }
     } else if (operation.action === 'cancel') {
       for (const target of operation.refs) {
@@ -1115,21 +1530,24 @@ export async function executeScopeAdjustment({
         const toItem = planItemForKey(rootRecord.plan, pair.to.key)
         if (toItem?.included) throw new IssueIntakeError('TARGET_ALREADY_IN_SCOPE', `${pair.to.key} 已在当前迭代中，无需替换。`)
         const { repo, issue } = await readTargetIssue({ ref: pair.to, space, readIssue, env, ghPath, exec })
-        changes.push({ action: 'modify', from: pair.from, to: pair.to, issue, repo, owner: ownerIdentity(repo), item: planItemFromIssue({ targetRef: pair.to, issue, repo }) })
+        const item = await planItemFromIssue({ targetRef: pair.to, issue, repo, space, readIssue, env, ghPath, exec, cache: scopeCache })
+        item.iterationKey = ref.key
+        item.parentKey = fromItem.role === 'root' ? null : (fromItem.parentKey ?? ref.key)
+        changes.push({ action: 'modify', from: pair.from, to: pair.to, issue, repo, owner: ownerIdentity(repo), item })
       }
     }
   }
   const result = intakeStore.adjustScope({ space, rootRef: ref, changes, sessionId, model, claimMainSession })
-  const directKeys = []
-  for (const change of changes) {
-    if (change.action === 'modify') directKeys.push(change.from.key, change.to.key)
-    else directKeys.push(change.ref.key)
-  }
   // An adjustment that changed nothing (repeated append, rejected replacement) must not replan.
   const changed = result.adjustments.some(adjustment => adjustment.changed === true)
-  const replan = changed ? await replanIteration({
+  // Appending/replacing scope is not a requirement change: the new item keeps its
+  // first revision and nothing is invalidated. Only these keys and their dependents
+  // are re-evaluated, so unrelated items keep their queue order and receipts.
+  const refreshKeys = changed ? result.adjustments.flatMap(adjustment => adjustment.changed !== true ? []
+    : adjustment.action === 'modify' ? [adjustment.from, adjustment.to] : adjustment.targets.map(target => target.key)) : []
+  const replan = changed && refreshKeys.length > 0 ? await replanIteration({
     space, rootRef: ref, intakeStore, executionStore, sessionId, claimMainSession,
-    directKeys, reason: '迭代范围已调整', readIssue, env, ghPath, exec,
+    directKeys: [], refreshKeys, reason: '迭代范围已调整', readIssue, env, ghPath, exec,
   }) : null
   return { ...result, ref, space: { id: space.id, name: space.name }, replan: replan?.changed ? { direct: replan.direct, dependents: replan.dependents, supersededDeliveries: replan.supersededDeliveries } : null }
 }

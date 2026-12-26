@@ -1,11 +1,11 @@
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { resolveGitHubCommandEnv, sanitizeRemoteUrl } from './inspect.js'
-import { parseArtifactMetadata, dependencyContentDigest } from './artifact-dependency.js'
+import { parseArtifactMetadata, parseDependencyConditions, dependencyContentDigest, pullRequestEvidence } from './artifact-dependency.js'
 import { classifyGithubFailure } from './offline.js'
 
 const execFileAsync = promisify(execFile)
-const ISSUE_JSON_FIELDS = 'number,title,body,state,labels,url,author,updatedAt,closedAt,subIssues,parent,blockedBy'
+const ISSUE_JSON_FIELDS = 'number,title,body,state,stateReason,labels,url,author,updatedAt,closedAt,subIssues,parent,blockedBy,closedByPullRequestsReferences'
 const MAX_BODY_EXCERPT = 2000
 const REF_PATTERN = /https:\/\/github\.com\/([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))\/([A-Za-z0-9_.-]+)\/issues\/(\d+)(?!\d)|(?<![A-Za-z0-9_./-])([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))\/([A-Za-z0-9_.-]+)#(\d+)(?!\d)/g
 const REF_SRC = '(?:https://github\\.com/([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))\\/([A-Za-z0-9_.-]+)\\/issues\\/(\\d+)(?!\\d)|([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))\\/([A-Za-z0-9_.-]+)#(\\d+)(?!\\d))'
@@ -468,6 +468,97 @@ function linkedCollection(value) {
   const totalCount = Number.isSafeInteger(value?.totalCount) && value.totalCount >= 0 ? value.totalCount : items.length
   return { items, totalCount, truncated: totalCount > items.length }
 }
+
+function parsePullRequestUrl(raw) {
+  if (typeof raw !== 'string' || !raw.trim()) return null
+  let url
+  try { url = new URL(raw) } catch { return null }
+  if (url.protocol !== 'https:' || url.hostname.toLowerCase() !== 'github.com' || url.port || url.username || url.password) return null
+  const match = /^\/([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))\/([A-Za-z0-9_.-]+)\/pull\/(\d+)\/?$/.exec(url.pathname)
+  if (!match) return null
+  const number = normalizeNumber(match[3])
+  if (!number) return null
+  const repoKey = `github.com/${match[1].toLowerCase()}/${match[2].toLowerCase()}`
+  return { host: 'github.com', owner: match[1].toLowerCase(), repo: match[2].toLowerCase(), repoKey, number, url: `https://${repoKey}/pull/${number}` }
+}
+
+function pullRequestIdentity(node) {
+  const fromUrl = parsePullRequestUrl(node?.url)
+  const declaredNumber = normalizeNumber(node?.number)
+  if (declaredNumber && fromUrl && declaredNumber !== fromUrl.number) return { error: 'PR 引用编号与链接不一致' }
+  const number = declaredNumber ?? fromUrl?.number ?? null
+  let repoKey = fromUrl?.repoKey ?? null
+  const repository = node?.repository
+  if (repository && typeof repository === 'object') {
+    let full = null
+    if (typeof repository.nameWithOwner === 'string' && repository.nameWithOwner.includes('/')) full = repository.nameWithOwner
+    else if (typeof repository.owner?.login === 'string' && typeof repository.name === 'string') full = repository.owner.login + '/' + repository.name
+    if (full) {
+      const declaredKey = 'github.com/' + full.toLowerCase()
+      if (repoKey && repoKey !== declaredKey) return { error: 'PR 引用的仓库与链接不一致' }
+      repoKey = repoKey ?? declaredKey
+    }
+  }
+  if (!number || !repoKey || !/^github\.com\/[^/]+\/[^/]+$/.test(repoKey)) return { error: 'PR 引用缺少可核实的仓库或编号' }
+  const [, owner, repo] = repoKey.split('/')
+  return { host: 'github.com', owner, repo, repoKey, number, url: fromUrl?.url ?? null }
+}
+
+async function enrichPullRequests({ references, exec, env, ghPath }) {
+  const nodes = Array.isArray(references) ? references : []
+  const results = []
+  for (const node of nodes) {
+    if (!node || typeof node !== 'object') continue
+    const identity = pullRequestIdentity(node)
+    const fallback = {
+      id: node.id === undefined || node.id === null ? null : String(node.id),
+      number: normalizeNumber(node.number) ?? identity.number ?? null,
+      url: identity.url ?? (typeof node.url === 'string' ? sanitizeRemoteUrl(node.url) : null),
+      repoKey: identity.repoKey ?? null,
+      state: null, merged: false, mergedAt: null, baseRefName: null, verified: false,
+    }
+    if (identity.error) { results.push({ ...fallback, error: identity.error }); continue }
+    let response
+    try {
+      response = await exec(ghPath, ['pr', 'view', String(identity.number), '--repo', `${identity.host}/${identity.owner}/${identity.repo}`, '--json', 'number,state,mergedAt,baseRefName,url'], {
+        env, timeout: 10_000, maxBuffer: 256 * 1024,
+      })
+    } catch {
+      results.push({ ...fallback, error: '只读查询 PR 失败，身份或合入状态未核实' })
+      continue
+    }
+    if (response?.code) {
+      results.push({ ...fallback, error: `只读查询 PR 失败（gh 退出码 ${response.code}），身份或合入状态未核实` })
+      continue
+    }
+    let parsed
+    try { parsed = JSON.parse(String(response.stdout ?? '')) } catch { parsed = null }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      results.push({ ...fallback, error: '只读查询 PR 返回无效 JSON，身份或合入状态未核实' })
+      continue
+    }
+    const resultNumber = normalizeNumber(parsed.number)
+    const resultUrl = parsePullRequestUrl(parsed.url)
+    if (!resultNumber || !resultUrl || resultNumber !== identity.number || resultUrl.repoKey !== identity.repoKey || resultUrl.number !== identity.number) {
+      results.push({ ...fallback, error: 'PR 返回的仓库、编号或链接与引用身份不一致，拒绝采用' })
+      continue
+    }
+    const state = typeof parsed.state === 'string' ? parsed.state.toUpperCase() : null
+    const mergedAt = typeof parsed.mergedAt === 'string' && parsed.mergedAt ? parsed.mergedAt : null
+    const baseRefName = typeof parsed.baseRefName === 'string' && parsed.baseRefName.trim() ? parsed.baseRefName.trim().replace(/^refs\/heads\//, '') : null
+    if (!['OPEN', 'CLOSED', 'MERGED'].includes(state) || !baseRefName || (state === 'MERGED' && !mergedAt)) {
+      results.push({ ...fallback, error: 'PR 状态、合并时间或目标分支未核实，拒绝采用' })
+      continue
+    }
+    results.push({
+      id: node.id === undefined || node.id === null ? null : String(node.id),
+      number: resultNumber, url: resultUrl.url, repoKey: resultUrl.repoKey,
+      state, merged: state === 'MERGED' && mergedAt !== null, mergedAt, baseRefName, verified: true,
+    })
+  }
+  return results
+}
+
 /** Read one GitHub issue through the host-trusted gh CLI with sanitized credentials and redacted errors. */
 export async function readGitHubIssue({ exec = execFileAsync, repoPath, originUrl = null, ref, env = process.env, ghPath = 'gh' }) {
   const { env: cleanEnv, route, helperConfigured } = await resolveGitHubCommandEnv({ exec, repoPath, host: ref.host, originUrl, env })
@@ -518,6 +609,8 @@ export async function readGitHubIssue({ exec = execFileAsync, repoPath, originUr
   const labels = Array.isArray(parsed.labels) ? parsed.labels.map(item => typeof item === 'string' ? item : item?.name).filter(name => typeof name === 'string' && name.length > 0) : []
   const subIssues = linkedCollection(parsed.subIssues)
   const blockedBy = linkedCollection(parsed.blockedBy)
+  const dependencyConditions = parseDependencyConditions(body, { baseRef: ref, dependencies: blockedBy.items.map(item => item.key).filter(Boolean) })
+  const stateReason = typeof parsed.stateReason === 'string' && parsed.stateReason.trim() ? parsed.stateReason.trim().toUpperCase() : null
   return {
     number: parsed.number,
     title: parsed.title.trim(),
@@ -525,6 +618,7 @@ export async function readGitHubIssue({ exec = execFileAsync, repoPath, originUr
     bodyExcerpt: body.length > MAX_BODY_EXCERPT ? `${body.slice(0, MAX_BODY_EXCERPT - 1)}…` : body,
     bodyTruncated: body.length > MAX_BODY_EXCERPT,
     state: parsed.state,
+    stateReason,
     labels,
     url: canonicalUrl,
     author: typeof parsed.author?.login === 'string' ? parsed.author.login : null,
@@ -536,10 +630,12 @@ export async function readGitHubIssue({ exec = execFileAsync, repoPath, originUr
     blockedBy: blockedBy.items,
     blockedByTotal: blockedBy.totalCount,
     blockedByTruncated: blockedBy.truncated,
+    closedByPullRequestsReferences: await enrichPullRequests({ references: parsed.closedByPullRequestsReferences, exec, env: cleanEnv, ghPath }),
     parent: normalizeLinkedIssue(parsed.parent),
     related: extractRelatedIssueReferences(body, ref),
     artifactDeclarations: artifactMetadata.declarations,
     artifactRequirements: artifactMetadata.requirements,
+    dependencyConditions,
     contentDigest,
   }
 }

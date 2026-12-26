@@ -9,6 +9,7 @@
     "./client": "./client.js",
     "./package.json": "./package.json",
     "./locale/*.json": "./locale/*.json",
+    "./lib/reuse/*": "./lib/reuse/*.js",
     "./icon": "./icon.svg"
   },
   "files": [
@@ -19,6 +20,7 @@
     "lib/owner/*.js",
     "lib/standalone/*.js",
     "lib/discover/*.js",
+    "lib/reuse/*.js",
     "cordis.patch.yml",
     "locale/*.json",
     "docs",

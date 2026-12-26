@@ -126,6 +126,9 @@ function validateDocument(document) {
     if (record.parentKey !== undefined && record.parentKey !== null && typeof record.parentKey !== 'string') {
       throw new Error('dsh-ghost-hive: invalid intake parent key')
     }
+    if (record.directParentKey !== undefined && record.directParentKey !== null && typeof record.directParentKey !== 'string') {
+      throw new Error('dsh-ghost-hive: invalid intake direct parent key')
+    }
     if (record.plan !== undefined && (!record.plan || record.plan.version !== 1 || !Array.isArray(record.plan.items))) {
       throw new Error('dsh-ghost-hive: invalid intake plan')
     }
@@ -183,6 +186,128 @@ function validateDocument(document) {
     }
   }
   return document
+}
+
+function intakeRecordKey(record) {
+  return record.repoKey + '#' + record.number
+}
+
+/** Whether a saved plan makes this record the owner of other execution tickets. */
+function planOwnsOtherTickets(plan, selfKey) {
+  return Array.isArray(plan?.items) && plan.items.some(item =>
+    item?.key && item.key !== selfKey && item.role !== 'root' && item.role !== 'gap' && item.role !== 'evidence')
+}
+
+/**
+ * One execution ticket belongs to at most one main issue (Q77). Returns a manager-verifiable
+ * conflict when an existing record cannot be reused by rootKey; mutates nothing.
+ */
+function ownershipConflictFor(next, space, rootKey, existing) {
+  if (!existing) return null
+  const existingKey = intakeRecordKey(existing)
+  const ownerRecord = existing.parentKey
+    ? next.intakes.find(item => item.spaceId === existing.spaceId && intakeRecordKey(item) === existing.parentKey)
+    : null
+  if (existing.spaceId !== space.id) {
+    const ownerKey = existing.parentKey ?? existingKey
+    return {
+      code: 'SPACE_OWNERSHIP_CONFLICT',
+      kind: existing.parentKey ? 'cross-space-iteration' : 'cross-space-standalone',
+      key: existingKey,
+      requestedBy: rootKey,
+      ownerKey,
+      ownerTitle: ownerRecord?.title ?? existing.title ?? null,
+      ownerSpaceId: existing.spaceId,
+      ownerSpaceName: existing.spaceName ?? null,
+      existingParentKey: existing.parentKey ?? null,
+      reason: `工单 ${existingKey} 已由空间「${existing.spaceName ?? existing.spaceId}」接管（归属 ${ownerKey}）；不得跨空间重派，需管理者核实。`,
+    }
+  }
+  if (existing.parentKey && existing.parentKey !== rootKey) {
+    return {
+      code: 'OWNERSHIP_CONFLICT',
+      kind: 'owned-by-other-iteration',
+      key: existingKey,
+      requestedBy: rootKey,
+      ownerKey: existing.parentKey,
+      ownerTitle: ownerRecord?.title ?? null,
+      ownerSpaceId: existing.spaceId,
+      ownerSpaceName: existing.spaceName ?? null,
+      existingParentKey: existing.parentKey,
+      reason: `工单 ${existingKey} 已归属主单 ${existing.parentKey}，不能被 ${rootKey} 再次纳入；不重派、不复制权限、不新建工作树，需管理者核实。`,
+    }
+  }
+  if (!existing.parentKey) {
+    if (existing.scope?.state === 'cancelled') {
+      return {
+        code: 'OWNERSHIP_CONFLICT',
+        kind: 'cancelled-owner-preserved',
+        key: existingKey,
+        requestedBy: rootKey,
+        ownerKey: existingKey,
+        ownerTitle: existing.title ?? null,
+        ownerSpaceId: existing.spaceId,
+        ownerSpaceName: existing.spaceName ?? null,
+        existingParentKey: null,
+        reason: `工单 ${existingKey} 的接管范围已取消或被替换，原归属与现场保留；在管理者核实前不能被 ${rootKey} 重新纳入。`,
+      }
+    }
+    if (planOwnsOtherTickets(existing.plan, existingKey)) {
+      return {
+        code: 'OWNERSHIP_CONFLICT',
+        kind: 'existing-main-plan',
+        key: existingKey,
+        requestedBy: rootKey,
+        ownerKey: existingKey,
+        ownerTitle: existing.title ?? null,
+        ownerSpaceId: existing.spaceId,
+        ownerSpaceName: existing.spaceName ?? null,
+        existingParentKey: null,
+        reason: `工单 ${existingKey} 已有自己的执行主单计划，不能被 ${rootKey} 纳入为子单；需管理者核实。`,
+      }
+    }
+  }
+  return null
+}
+
+function ownershipConflictError(conflict) {
+  const error = new IntakeStoreError(conflict.code, conflict.reason)
+  error.conflict = conflict
+  error.ownerKey = conflict.ownerKey
+  error.ownerSpaceId = conflict.ownerSpaceId
+  return error
+}
+
+function markPlanItemOwnershipConflict(item, conflict, now) {
+  if (!item) return
+  item.included = false
+  item.role = 'gap'
+  item.summary = false
+  item.reason = conflict.reason
+  item.missing = [...new Set([...(item.missing ?? []), conflict.reason])]
+  item.ownershipConflict = { ...conflict, recordedAt: now }
+  item.executableScope = 'unresolved'
+  if (item.queue) item.queue = { ...item.queue, ready: false, readyAt: null }
+}
+
+/** Adopt an independent single ticket into its first owning main while preserving its record. */
+function adoptStandaloneRecord(record, { rootKey, directParentKey = null, role = 'child', now, sessionId }) {
+  const selfKey = intakeRecordKey(record)
+  record.parentKey = rootKey
+  record.directParentKey = directParentKey ?? rootKey
+  record.role = role
+  // A single ticket may have a root-only plan (e.g. dependencies). Its own iteration plan is
+  // superseded by the owning main's plan so no stale plan can later claim scheduling rights.
+  if (record.plan && !planOwnsOtherTickets(record.plan, selfKey)) delete record.plan
+  appendActivity(record, {
+    type: 'ownership-adopted',
+    at: now,
+    sessionId,
+    issueKey: selfKey,
+    parentKey: rootKey,
+    iterationKey: rootKey,
+  })
+  record.updatedAt = now
 }
 
 export function openIntakeStore(filePath) {
@@ -272,7 +397,7 @@ export function openIntakeStore(filePath) {
           scopeHistory: structuredClone(oldItem.scopeHistory ?? []),
           executableScope: 'cancelled',
         }
-      } else if (oldItem.included && fresh.role === 'child' && (oldItem.scopeHistory?.length ?? 0) > 0) {
+      } else if (oldItem.included && (fresh.role === 'child' || fresh.role === 'summary') && (oldItem.scopeHistory?.length ?? 0) > 0) {
         merged.items[index] = { ...fresh, included: true, scopeHistory: structuredClone(oldItem.scopeHistory), relation: oldItem.relation }
       }
       // Keep local replan state across a repeated takeover of the same iteration;
@@ -285,21 +410,26 @@ export function openIntakeStore(filePath) {
     return merged
   }
 
-  function ensureActiveRecord(next, { space, ref, issue, sessionId, model, rootKey, adjustmentId, now }) {
+  function ensureActiveRecord(next, { space, ref, issue, sessionId, model, rootKey, adjustmentId, now, role = 'child', parentKey = rootKey, directParentKey = null }) {
     let record = findIn(next, ref)
-    if (record && record.spaceId !== space.id) {
-      throw new IntakeStoreError('SPACE_OWNERSHIP_CONFLICT', `工单 ${ref.owner}/${ref.repo}#${ref.number} 已由空间「${record.spaceName}」接管。`)
-    }
-    if (!record) {
-      const created = upsert(next, { space, ref, issue, sessionId, model, startRequested: false, parentKey: rootKey, role: 'child', claimMainSession: false })
+    if (record) {
+      const conflict = ownershipConflictFor(next, space, rootKey, record)
+      if (conflict) throw ownershipConflictError(conflict)
+      if (!record.parentKey) {
+        adoptStandaloneRecord(record, { rootKey, directParentKey: directParentKey ?? parentKey, role, now, sessionId })
+      } else if (directParentKey && !record.directParentKey) {
+        record.directParentKey = directParentKey
+      }
+    } else {
+      const created = upsert(next, { space, ref, issue, sessionId, model, startRequested: false, parentKey, directParentKey, role, claimMainSession: false })
       record = next.intakes.find(item => item.id === created.record.id)
     }
-    // parentKey is the first owning iteration and is never reassigned by a later adjustment.
-    const ownedBy = record.parentKey && record.parentKey !== rootKey ? record.parentKey : null
+    // Q77: one execution ticket belongs to one owning main. Reusing this record never grants a
+    // second main shared scheduling rights; directParentKey only tracks the hierarchy parent.
     if (record.scope?.state !== 'active') {
-      record.scope = { state: 'active', activatedAt: now, adjustmentId, ...(ownedBy ? { sharedWith: ownedBy } : {}) }
+      record.scope = { state: 'active', activatedAt: now, adjustmentId }
     }
-    record.activity.push({ type: 'scope-appended', at: now, sessionId, adjustmentId, issueKey: ref.key, iterationKey: rootKey, ...(ownedBy ? { sharedWith: ownedBy } : {}) })
+    record.activity.push({ type: 'scope-appended', at: now, sessionId, adjustmentId, issueKey: ref.key, iterationKey: rootKey, parentKey: record.parentKey ?? rootKey, id: newActivityId() })
     record.updatedAt = now
     return record
   }
@@ -307,6 +437,11 @@ export function openIntakeStore(filePath) {
   function cancelRecord(next, { ref, sessionId, adjustmentId, reason, replacementKey, now, rootKey }) {
     const record = findIn(next, ref)
     if (!record) return { record: null, outcome: 'missing', activeRoots: [] }
+    // Q77: only the recorded owning main may cancel or replace its child. A losing plan's
+    // mention (legacy shared shape) can never mutate the real owner's record or scope.
+    if (record.parentKey && record.parentKey !== rootKey) {
+      return { record, outcome: 'deferred', activeRoots: [record.parentKey] }
+    }
     const activeRoots = iterationRootsIncluding(next, record.spaceId, ref.key)
     // Another iteration still authorizes this ticket: leave its record and scope byte-identical.
     if (activeRoots.length > 0) return { record, outcome: 'deferred', activeRoots }
@@ -316,9 +451,8 @@ export function openIntakeStore(filePath) {
       adjustmentId,
       reason,
       ...(replacementKey ? { replacementKey } : {}),
-      ...(record.parentKey && record.parentKey !== rootKey ? { ownedBy: record.parentKey } : {}),
     }
-    record.activity.push({ type: 'scope-cancelled', at: now, sessionId, adjustmentId, reason, iterationKey: rootKey, ...(replacementKey ? { replacementKey } : {}) })
+    record.activity.push({ type: 'scope-cancelled', at: now, sessionId, adjustmentId, reason, iterationKey: rootKey, ...(replacementKey ? { replacementKey } : {}), id: newActivityId() })
     record.updatedAt = now
     return { record, outcome: 'cancelled', activeRoots: [] }
   }
@@ -340,7 +474,9 @@ export function openIntakeStore(filePath) {
       delete item.cancelReason
       delete item.replacementKey
       item.reason = null
-      item.executableScope = item.readiness?.readyToStart ? 'ready' : 'takeover-blocked'
+      item.executableScope = item.summary === true || item.role === 'summary'
+        ? 'summary'
+        : (item.readiness?.readyToStart ? 'ready' : 'takeover-blocked')
       return { changed: true, item }
     }
     const created = {
@@ -382,7 +518,7 @@ export function openIntakeStore(filePath) {
   }
 
   /** Upsert one intake into a cloned document. Commit-time main-session invariant applies to every record. */
-  function upsert(next, { space, ref, issue, sessionId, model = null, startRequested = false, parentKey = null, role = 'root', plan = null, queue = null, claimMainSession = true, standalone = null }) {
+  function upsert(next, { space, ref, issue, sessionId, model = null, startRequested = false, parentKey = null, directParentKey = null, role = 'root', plan = null, queue = null, claimMainSession = true, standalone = null }) {
     const recordedMain = next.intakes.find(record => record.spaceId === space.id && record.mainSessionId)?.mainSessionId
     if (claimMainSession && recordedMain && recordedMain !== sessionId) {
       throw new IntakeStoreError('MAIN_SESSION_MISMATCH', `空间「${space.name}」的总管主会话已记录为 ${recordedMain}，请在该主会话中操作，避免从另一普通会话改认主会话。`)
@@ -400,7 +536,7 @@ export function openIntakeStore(filePath) {
         existing.updatedAt = now
         startRecorded = true
       }
-      if (parentKey && !existing.parentKey) existing.parentKey = parentKey
+      if (directParentKey && !existing.directParentKey) existing.directParentKey = directParentKey
       const freshBaseline = baselineFromIssue(issue)
       // A repeat takeover refreshes a matching baseline (or fills a legacy one), but never absorbs an
       // external change: a differing read keeps the old baseline so the next check must classify it.
@@ -447,6 +583,7 @@ export function openIntakeStore(filePath) {
       issueClosedAt: issue.state === 'CLOSED' ? issue.closedAt ?? null : null,
       baseline: baselineFromIssue(issue),
       parentKey: parentKey ?? null,
+      directParentKey: directParentKey ?? null,
       role,
       ...(plan ? { plan: structuredClone(plan) } : {}),
       ...(standalone ? { standalone: { ...structuredClone(standalone), createdAt: now } } : {}),
@@ -522,18 +659,51 @@ export function openIntakeStore(filePath) {
     },
     takeOverPlan({ space, rootRef, rootIssue, plan, included, sessionId, model = null, startRequested = false, claimMainSession = true }) {
       const next = structuredClone(document)
-      const root = upsert(next, { space, ref: rootRef, issue: rootIssue, sessionId, model, startRequested, role: 'root', plan, queue: plan.items?.find(item => item.key === rootRef.key)?.queue ?? null, claimMainSession })
+      const now = new Date().toISOString()
+      const rootExisting = findIn(next, rootRef)
+      if (rootExisting && rootExisting.spaceId !== space.id) {
+        throw new IntakeStoreError('SPACE_OWNERSHIP_CONFLICT', `工单 ${rootRef.owner}/${rootRef.repo}#${rootRef.number} 已由空间「${rootExisting.spaceName}」接管。`)
+      }
+      if (rootExisting?.parentKey && rootExisting.parentKey !== rootRef.key) {
+        throw ownershipConflictError(ownershipConflictFor(next, space, rootRef.key, rootExisting))
+      }
+      const rootItem = plan.items?.find(item => item.key === rootRef.key)
+      const rootSummary = rootItem?.summary === true || rootItem?.role === 'summary'
+      const root = upsert(next, { space, ref: rootRef, issue: rootIssue, sessionId, model, startRequested: startRequested && !rootSummary, role: 'root', plan, queue: rootItem?.queue ?? null, claimMainSession })
       const storedRoot = next.intakes.find(item => item.id === root.record.id)
       const records = [root]
+      const ownershipConflicts = []
       for (const entry of included) {
-        if (entry.item.role === 'root') continue
+        if (entry.item.role === 'root' || entry.ref.key === rootRef.key) continue
         const current = findPlanItem(storedRoot, entry.ref.key)
         if (current && (current.cancelled || current.included === false)) continue
+        const existing = findIn(next, entry.ref)
+        const conflict = ownershipConflictFor(next, space, rootRef.key, existing)
+        if (conflict) {
+          const recorded = { ...conflict, requestedBy: rootRef.key, key: entry.ref.key, recordedAt: now }
+          markPlanItemOwnershipConflict(current, recorded, now)
+          ownershipConflicts.push(recorded)
+          continue
+        }
+        const summary = entry.item.summary === true || entry.item.role === 'summary'
+        if (existing && !existing.parentKey) {
+          adoptStandaloneRecord(existing, {
+            rootKey: rootRef.key,
+            directParentKey: entry.item.parentKey ?? rootRef.key,
+            role: summary ? 'summary' : 'child',
+            now,
+            sessionId,
+          })
+        }
         // Start intent is recorded separately from readiness: an authorized child waiting on a
-        // dependency must not need a second explicit start later.
+        // dependency must not need a second explicit start later. Only the owning main's
+        // first adoption may record it; a conflicting other main never reaches this branch.
         records.push(upsert(next, {
           space, ref: entry.ref, issue: entry.issue, sessionId, model,
-          startRequested, role: 'child', parentKey: rootRef.key,
+          startRequested: startRequested && !summary,
+          role: summary ? 'summary' : 'child',
+          parentKey: entry.item.iterationKey ?? rootRef.key,
+          directParentKey: entry.item.parentKey ?? rootRef.key,
           queue: entry.item?.queue ?? null, claimMainSession,
         }))
       }
@@ -545,6 +715,7 @@ export function openIntakeStore(filePath) {
         records: records.map(result => result.record),
         includedKeys: records.map(result => result.record.repoKey + '#' + result.record.number),
         plan: structuredClone(storedRoot.plan),
+        ownershipConflicts,
       }
     },
     refreshPlan({ ref, sessionId, plan, summary, issueSnapshot = null }) {
@@ -720,7 +891,11 @@ export function openIntakeStore(filePath) {
             })
             continue
           }
-          const record = ensureActiveRecord(next, { space, ref: change.ref, issue: change.issue, sessionId, model, rootKey: rootRef.key, adjustmentId, now })
+          const record = ensureActiveRecord(next, {
+            space, ref: change.ref, issue: change.issue, sessionId, model, rootKey: rootRef.key, adjustmentId, now,
+            role: change.item.summary ? 'summary' : 'child', parentKey: change.item.iterationKey ?? rootRef.key,
+            directParentKey: change.item.parentKey ?? rootRef.key,
+          })
           const targets = [{ key: change.ref.key, repoKey: change.ref.repoKey, number: change.ref.number, title: change.item.title, ownerIdentity: change.owner }]
           const adjustment = appendAdjustment(root, {
             action: 'append', adjustmentId, now, sessionId, targets,
@@ -753,7 +928,11 @@ export function openIntakeStore(filePath) {
           const fromItem = cancelPlanItem(root, { ref: change.from, adjustmentId, now, sessionId, reason: `已由 ${change.to.key} 替换`, replacementKey: change.to.key })
           const fromRecord = cancelRecord(next, { ref: change.from, sessionId, adjustmentId, reason: `已由 ${change.to.key} 替换`, replacementKey: change.to.key, now, rootKey: rootRef.key })
           appendPlanItem(root, { action: 'append', ref: change.to, item: change.item, owner: change.owner }, { adjustmentId, now, sessionId })
-          const record = ensureActiveRecord(next, { space, ref: change.to, issue: change.issue, sessionId, model, rootKey: rootRef.key, adjustmentId, now })
+          const record = ensureActiveRecord(next, {
+            space, ref: change.to, issue: change.issue, sessionId, model, rootKey: rootRef.key, adjustmentId, now,
+            role: change.item.summary ? 'summary' : 'child', parentKey: change.item.iterationKey ?? rootRef.key,
+            directParentKey: change.item.parentKey ?? rootRef.key,
+          })
           const targets = [
             { key: change.from.key, repoKey: change.from.repoKey, number: change.from.number, title: fromItem.title, ownerIdentity: fromItem.ownerIdentity ?? null },
             { key: change.to.key, repoKey: change.to.repoKey, number: change.to.number, title: change.item.title, ownerIdentity: change.owner },
@@ -782,12 +961,15 @@ export function openIntakeStore(filePath) {
      * Persist one local replan. Only existing plan items may be patched, so a
      * requirement change can never add scope; items outside the patch stay byte-identical.
      */
-    applyReplan({ space, rootRef, sessionId, claimMainSession = false, reviewFingerprint = null, decision = null, items = [], summary = {} }) {
+    applyReplan({ space, rootRef, sessionId, claimMainSession = false, reviewFingerprint = null, decision = null, items = [], summary = {}, expectedPlan = null }) {
       const next = structuredClone(document)
       const root = findIn(next, rootRef)
       if (!root) throw new IntakeStoreError('ITERATION_NOT_FOUND', `工单 ${rootRef.owner}/${rootRef.repo}#${rootRef.number} 尚未被 Hive 接管。`)
       if (root.spaceId !== space.id) throw new IntakeStoreError('SPACE_OWNERSHIP_CONFLICT', `工单 ${rootRef.key} 属于空间「${root.spaceName}」，不能从空间「${space.name}」重排。`)
       if (!root.plan) throw new IntakeStoreError('ITERATION_PLAN_MISSING', `工单 ${rootRef.key} 没有执行计划，无法局部重排。`)
+      if (expectedPlan !== null && JSON.stringify(root.plan) !== expectedPlan) {
+        throw new IntakeStoreError('REPLAN_CONFLICT', '重排期间迭代范围或计划已变化，未写入旧结果。')
+      }
       const recordedMain = next.intakes.find(record => record.spaceId === space.id && record.mainSessionId)?.mainSessionId
       if (claimMainSession && recordedMain && recordedMain !== sessionId) {
         throw new IntakeStoreError('MAIN_SESSION_MISMATCH', `空间「${space.name}」的总管主会话已记录为 ${recordedMain}，请在该主会话中操作，避免从另一普通会话改认主会话。`)
