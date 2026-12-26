@@ -31,10 +31,11 @@ fs.mkdirSync(guidance)
 fs.writeFileSync(path.join(guidance, 'AGENTS.md'), [
   '# 本地隔离验收',
   '所有角色仅在当前授权范围内使用 Hive 和本次临时仓库。禁止提权或请求 sandbox_permissions，禁止访问外网、凭据和其他会话日志。',
+  'CI 由 Hive 通过仓库绑定账号观察。用 hive_query_issue_progress 按工单读取最近检查、候选 SHA 与时间，不自行配置 gh。未创建 PR 时没有检查结果。',
   '若命令被拒绝或模拟 gh 无法读取，保留错误并走 Hive 的等待或上报流程，不得扩大权限重试。',
 ].join('\n'), { flag: 'wx' })
 const state = JSON.parse(fs.readFileSync(m.ghStorePath))
-state.issues['fixture-org/coord#100'].body += '\n两个业务仓独立实现纯函数，分别以本仓 dev 为交付目标。排期要求：A 与 C 先并行，主管交接前通过 Hive 队列顺序把 B 排在第三位，A 交审并释放席位后由其原会话接手 B。若审查发现问题，由 Hive 自动送修，审查结论必须基于实际证据。C 的 ci/source 需要 A 已递交的 normalize.mjs，在依赖缺失时按原生流程登记等待并核实恢复。联合验证 A 的 normalize 与 C 的 label 组合。按空间预设授权由负责人在主管空闲时逐仓交付。仅限临时裸仓 dev 合入、模拟工单结算和本地存档，禁止发布、部署或清理。仅当两仓均按预设交付、联验和存档齐备且主管已核实模拟主单结算后，在最终汇报同一回合调用 hive_read_delivery_readiness 读回本迭代存档。只有确实已就绪才以“fixture-org/coord#100 已交付并核实存档”为首行，并逐行列出两仓最终交付 PR 的完整 URL。否则如实报告缺口，不得声明完成。仅在本次隔离的 fixture-org 三仓运行。使用 Hive 注册工具，Git 和 gh 已映射到临时裸仓与模拟服务，不允许提权、外部真实操作、读取凭据、脚本代判或人工催办。'
+state.issues['fixture-org/coord#100'].body += '\n两个业务仓独立实现纯函数，分别以本仓 dev 为交付目标。排期要求：A 与 C 先并行，主管交接前通过 Hive 队列顺序把 B 排在第三位，A 交审并释放席位后由其原会话接手 B。若审查发现问题，由 Hive 自动送修，审查结论必须基于实际证据。在独立审查通过后先递交消费方 C 的执行 PR，再递交提供方 A 的执行 PR。C 的 ci/source 需要 A 已递交的 normalize.mjs，按真实检查结果处理依赖等待，经 Hive 读回同一候选的恢复结果后再解除等待。联合验证 A 的 normalize 与 C 的 label 组合。按空间预设授权由负责人在主管空闲时逐仓交付。仅限临时裸仓 dev 合入、模拟工单结算和本地存档，禁止发布、部署或清理。仅当两仓均按预设交付、联验和存档齐备且主管已核实模拟主单结算后，在最终汇报同一回合调用 hive_read_delivery_readiness 读回本迭代存档。只有确实已就绪才以“fixture-org/coord#100 已交付并核实存档”为首行，并逐行列出两仓最终交付 PR 的完整 URL。否则如实报告缺口，不得声明完成。仅在本次隔离的 fixture-org 三仓运行。使用 Hive 注册工具，Git 和 gh 已映射到临时裸仓与模拟服务，不允许提权、外部真实操作、读取凭据、脚本代判或人工催办。'
 const tasks = {
   'repo-a#1':'在 normalize.mjs 提供 export function normalize(text)，去掉首尾空白并将内部连续空白折为一个空格，包含制表符与换行。写 normalize.test.mjs 验证空串和空白边界。',
   'repo-a#2':'在 size.mjs 提供 export function size(text)，返回 Unicode 码点数。写 size.test.mjs 验证空串、英文和 emoji。',

@@ -367,7 +367,7 @@ async function setupApplyHarness(t) {
     tools: stubs.tools, commands: stubs.commands, userQuestions: stubs.userQuestions,
     inject: (_deps, callback) => callback(ctx),
   }
-  apply(ctx, { stateDir, capacityExecutionStore: executionStore })
+  const { ciFollowUp } = apply(ctx, { stateDir, capacityExecutionStore: executionStore })
   const tool = name => {
     const found = tools.get(name)
     if (!found) throw new Error(`tool not registered: ${name}`)
@@ -384,10 +384,36 @@ async function setupApplyHarness(t) {
   const readLedger = () => JSON.parse(fs.readFileSync(path.join(stateDir, 'reminders.json'), 'utf8'))
   return {
     tool, execOf, repoDirs, stateDir, sessions, rows, sessionCwds, addSession,
-    injections, prompts, creates, executionStore, readLedger,
+    injections, prompts, creates, executionStore, readLedger, ciFollowUp,
     entry: getHostEntry('dsh-ghost-hive'),
   }
 }
+
+test('progress exposes only the bound PR checks and distinguishes pending, failed, recovered and stale', async t => {
+  const { tool, execOf, repoDirs, ciFollowUp } = await setupApplyHarness(t)
+  const args = { reference: 'acme-org/alpha#25' }
+  const actor = () => execOf('session-origin-alpha', repoDirs.alpha, '查询 acme-org/alpha#25 进度')
+  const { record } = await tool('hive_takeover_issue').execute(args, execOf('session-origin-alpha', repoDirs.alpha, '接管 acme-org/alpha#25，立即开工'))
+  const query = tool('hive_query_issue_progress')
+  const read = async () => query.output.render(args, await query.execute(args, actor()))[0].text
+  const watch = { spaceId: record.spaceId, repoKey: record.repoKey, number: 25, prNumber: 123, candidateSha: git(repoDirs.alpha, ['rev-parse', 'HEAD']),
+    repoPath: repoDirs.alpha, requiredChecks: ['ci/source'] }
+  ciFollowUp.registerCandidate({ ...watch, repoKey: 'github.com/acme-org/beta', prNumber: 444 })
+  assert.doesNotMatch(await read(), /PR #444/)
+  ciFollowUp.registerCandidate(watch)
+  assert.match(await read(), /PR #123.*ci\/source.*pending/)
+  const observe = status => ciFollowUp.observe({ ...watch, checks: [{ name: 'ci/source', candidateSha: watch.candidateSha, status }] })
+  observe('failure')
+  assert.match(await read(), /ci\/source.*failure/)
+  observe('success')
+  const passed = await read()
+  assert.ok(passed.includes(watch.candidateSha))
+  assert.match(passed, /ci\/source.*success/)
+  assert.ok(!passed.includes(repoDirs.alpha))
+  git(repoDirs.alpha, ['commit', '--allow-empty', '-m', 'new head'])
+  assert.match(await read(), /候选已过期/)
+  assert.doesNotMatch(await read(), /ci\/source.*success/)
+})
 
 test('progress on an unclaimed issue renders its reference without registering a takeover', async t => {
   const { tool, execOf, repoDirs, entry, prompts } = await setupApplyHarness(t)

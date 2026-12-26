@@ -557,5 +557,24 @@ export function createCiFollowUpService(options = {}) {
     return backgroundRun
   }
 
-  return { store, registerCandidate, observe, refresh, evidenceFor, noteResumeDelivered, trackPullRequest, backgroundTick, flush, scheduleTick }
+  // Progress queries read persisted observations only, never trigger CI or expose the account route.
+  function progressFor(intake) {
+    if (!intake?.spaceId) return null
+    const { repoKey, number, spaceId } = intake
+    const watch = store.get(issueKeyOf(repoKey, number))
+    if (!watch || watch.spaceId !== spaceId || watch.repoKey !== repoKey || watch.number !== number) return null
+    const { candidateSha, prNumber } = watch
+    const record = executionStore?.getByIssue(repoKey, number)
+    if (record && record.spaceId !== spaceId) return null
+    const head = readHeadCommit(record?.worktreePath ?? watch.repoPath)
+    if (!head) return { candidateSha, prNumber, state: 'unverified' }
+    if (staleInfoOf(watch, record, head).stale) return { candidateSha, prNumber, state: 'stale' }
+    const checks = watch.requiredChecks.map(name => {
+      const { status, observedAt, attempt } = watch.checks[name]
+      return { name, status, observedAt, attempt }
+    })
+    return { candidateSha, prNumber, state: 'observed', checks }
+  }
+
+  return { store, registerCandidate, observe, refresh, progressFor, evidenceFor, noteResumeDelivered, trackPullRequest, backgroundTick, flush, scheduleTick }
 }

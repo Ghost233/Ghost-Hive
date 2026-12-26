@@ -60,6 +60,17 @@ test('正式入口在真实 defineTool 契约下加载并登记全部工具', ()
   for (const name of WIRED) assert.ok(names.includes(name), `缺少工具 ${name}`)
 })
 
+test('执行 PR 返回受审提交、真实编号和 CI 记录，避免把 created 当作编号', () => {
+  const { tool } = boot()
+  const record = { status: 'created', repoKey: 'github.com/acme/app', candidateCommit: 'a'.repeat(40), pr: { number: 73, url: 'https://github.com/acme/app/pull/73' } }
+  const ci = { state: 'observed', candidateSha: record.candidateCommit, prNumber: 73, checks: [{ name: 'ci/source', status: 'failure', observedAt: '2026-12-26T06:00:00.000Z' }] }
+  const text = tool('hive_create_execution_pr').output.render({}, { record, ci })[0].text
+  assert.ok(text.includes(record.pr.url))
+  assert.ok(text.includes(record.candidateCommit))
+  assert.match(text, /PR #73.*ci\/source failure/)
+  assert.doesNotMatch(tool('hive_create_execution_pr').output.render({}, { record })[0].text, /success/)
+})
+
 test('集成合入结果给出子单结算需要的登记编号与实际提交', () => {
   const { tool } = boot()
   const record = { id: 'integration-merge-123', repoKey: 'github.com/acme/app', status: 'merged', merge: { commit: 'b'.repeat(40) } }

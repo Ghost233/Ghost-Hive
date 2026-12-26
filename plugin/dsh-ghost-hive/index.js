@@ -511,6 +511,14 @@ function renderExternalChange(value) {
   return lines.join('\n')
 }
 
+function renderCiProgress(ci) {
+  if (!ci) return []
+  const label = `CI 最近记录 · PR #${ci.prNumber} · ${ci.candidateSha}`
+  if (ci.state === 'stale') return [label + ' · 候选已过期，不沿用旧检查结果']
+  if (ci.state !== 'observed') return [label + ' · 工作树提交未核实']
+  return [label + ' · ' + ci.checks.map(check => `${check.name} ${check.status}（${check.observedAt ?? '等待首次读取'}）`).join('、')]
+}
+
 function renderIntake(value) {
   const { record, ref } = value
   const short = `${ref.owner}/${ref.repo}#${ref.number}`
@@ -543,6 +551,7 @@ function renderIntake(value) {
           ? [`离线核对：${value.offlineReconcile.note}`, ...(value.report?.notes ?? []), `核对结果（${value.report?.state ?? '未知'}）已回读，未做任何远端写入。`]
           : [`已更新关联流水（共 ${record.activity.length} 条），未新建工单。`]),
       ...(value.execution ? renderExecutionGateSummary(value.execution) : []),
+      ...renderCiProgress(value.ci),
     ].join('\n')
   }
   const heading = value.created
@@ -3181,7 +3190,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   }))
   svc('tools').register(defineTool({
     name: 'hive_query_issue_progress',
-    description: 'Read the intake status and associated activity of an already-taken-over GitHub issue by full reference (owner/repo#N or full GitHub issue URL). For an explicit current-user request such as 核对 owner/repo#N 的离线现场, compare the saved requirement, authorization, worktree and receipts with the current records without triggering recovery. Ordinary queries keep their usual activity log. Never creates a space, ticket, intake record, or session.',
+    description: 'Read the intake status, latest recorded required CI checks for its PR and candidate, and associated activity of an already-taken-over GitHub issue by full reference (owner/repo#N or full GitHub issue URL). For an explicit current-user request such as 核对 owner/repo#N 的离线现场, compare the saved requirement, authorization, worktree and receipts with the current records without triggering recovery. Ordinary queries keep their usual activity log. Never creates a space, ticket, intake record, or session.',
     parameters: {
       reference: { type: 'string', required: true, description: 'Full GitHub issue reference: owner/repo#N or https://github.com/owner/repo/issues/N' },
     },
@@ -3211,6 +3220,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       } else if (result.record?.spaceId) {
         value.start = await discovery.startStatus({ spaceId: result.record.spaceId, repoKey: ref.repoKey, number: ref.number }).catch(() => null)
       }
+      if (result.found === true && result.record?.spaceId) value.ci = ciFollowUp.progressFor(result.record)
       if (result.waitingRemote || result.offlineReconcile) return value
       return withDownstreamRework(value, { intakeStore, executionStore, reviewStore, executionPrStore, integrationMergeStore: mergeStore, integrationSettleStore: settleStore, reworkStore })
     },
@@ -4360,7 +4370,11 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     },
     output: {
       schema: { type: 'object', additionalProperties: true, properties: { record: { type: 'object', additionalProperties: true, required: true } } },
-      render: (_args, value) => [{ type: 'text', text: '执行 PR ' + (value.record?.repoKey ?? '') + (value.record?.pullRequest ? ' #' + value.record.pullRequest.number : ' ' + (value.record?.status ?? '')) }],
+      render: (_args, { record, ci }) => [{ type: 'text', text: [
+        `执行 PR ${record.repoKey} ${record.status}`,
+        ...(record.pr ? [`PR #${record.pr.number} · ${record.pr.url} · 候选 ${record.candidateCommit}`] : []),
+        ...renderCiProgress(ci),
+      ].join('\n') }],
     },
     async execute(args, exec) {
       const target = resolveExecutedIssueTarget(args.main)
@@ -4381,8 +4395,15 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       })
       // A confirmed execution PR carries the current reviewed candidate; link
       // it to the durable CI watch when readable protection names required checks.
-      await ciFollowUp.trackPullRequest(result, { kind: 'execution-pr', originUrl: target.space.repo?.remote?.url ?? null })
-      return result
+      const tracked = await ciFollowUp.trackPullRequest(result, { kind: 'execution-pr', originUrl: repoOf(target.intake)?.remote?.url ?? null })
+      if (!tracked.registered) return result
+      // Read the first result before the periodic poll can miss a short-lived failure.
+      // A failed read never undoes or resubmits an already confirmed PR.
+      if (tracked.changed && canActInSpace(target.space.id)) {
+        await ciFollowUp.refresh(target.intake).catch(error => svc('logger')?.warn?.('Hive CI initial read: ' + String(error?.code ?? 'unavailable')))
+      }
+      const ci = ciFollowUp.progressFor(target.intake)
+      return ci?.candidateSha === result.record.candidateCommit && ci.prNumber === result.record.pr.number ? { ...result, ci } : result
     },
   }))
 

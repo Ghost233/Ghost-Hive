@@ -267,6 +267,7 @@ export async function createH217MultiRepoFixture({ outDir } = {}) {
   const bareRepos = {}
   const checkouts = {}
   const baseCommits = {}
+  const iterationBranches = {}
   const ghProfiles = {}
   for (const { name, login } of repoSpecs) {
     const fullRepo = `fixture-org/${name}`
@@ -278,6 +279,7 @@ export async function createH217MultiRepoFixture({ outDir } = {}) {
     // Hive still owns local iteration creation, candidate pushes and all merges.
     if (name !== 'coord') {
       const branch = iterationBranchName('github.com/fixture-org/coord', 100)
+      iterationBranches[`${fullRepo}@${branch}`] = { name: branch, protected: true }
       git(realGit, bareDir, ['update-ref', 'refs/heads/' + branch, baseCommits[fullRepo], ''], gitEnv)
     }
     bareRepos[fullRepo] = bareDir
@@ -352,15 +354,14 @@ export async function createH217MultiRepoFixture({ outDir } = {}) {
       ],
     },
     branches: {
+      ...iterationBranches,
       'fixture-org/coord@dev': { name: 'dev', commit: { sha: baseCommits['fixture-org/coord'] }, protected: true },
       'fixture-org/repo-a@dev': { name: 'dev', commit: { sha: baseCommits['fixture-org/repo-a'] }, protected: true },
       'fixture-org/repo-b@dev': { name: 'dev', commit: { sha: headC }, protected: true },
     },
-    rules: {
-      'fixture-org/coord@dev': [{ type: 'required_status_checks' }],
-      'fixture-org/repo-a@dev': [{ type: 'required_status_checks' }],
-      'fixture-org/repo-b@dev': [{ type: 'required_status_checks' }],
-    },
+    // Required checks are classic branch protection. An additional active
+    // ruleset is a distinct, unsupported constraint and must still block.
+    rules: {},
     events: [],
   }
   fs.writeFileSync(ghStorePath, JSON.stringify(initialGhStore, null, 2))
