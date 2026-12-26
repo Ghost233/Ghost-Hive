@@ -103,7 +103,7 @@ function aligned() {
   }
 }
 
-function createFixture(t, { count = 2, config = {}, observer = makeObserver(), timers = undefined, now = () => T0 } = {}) {
+function createFixture(t, { count = 2, config = {}, observer = makeObserver(), diagnosis = null, timers = undefined, now = () => T0 } = {}) {
   const root = tempRoot(t)
   const stateDir = path.join(root, 'state')
   const spaceStates = new Map()
@@ -139,6 +139,7 @@ function createFixture(t, { count = 2, config = {}, observer = makeObserver(), t
     nativeServices: { workspaceRegistry: { list: () => workspaces, get: id => workspaces.find(workspace => workspace.id === id) ?? null } },
     spaces,
     supervisionSessions: observer,
+    diagnosis,
     readEvents: () => [],
     config: { enabled: true, provider: 'host-provider', model: 'host-model', fallbackIntervalMs: INTERVAL, concurrency: 1, ...config },
     timers,
@@ -352,6 +353,46 @@ function advancedHistory() {
     reason: 'target-history-advanced-during-compaction', targetUnchangedDuringCompaction: false,
     compression: { compacted: true } }
 }
+
+test('only a same-commit test append in the open delivery reaches a fresh patrol and diagnosis', async t => {
+  for (const change of ['ended', 'rewrite', 'commit', 'duplicate', 'requirement', 'old', 'append', 'rollover']) {
+    const refresh = change === 'append' || change === 'rollover'
+    const observed = [], diagnosed = []
+    const diagnosis = { observeDeviation: async ({ targetInput }) => diagnosed.push(targetInput.target) }
+    const observer = makeObserver(target => {
+      observed.push(target)
+      if (observed.length > 1) return aligned()
+      const next = { ...run, callSeq: 115, exitCode: 1 }
+      if (change === 'old') next.callSeq = 94
+      if (change === 'commit') next.head = 'c'.repeat(40)
+      if (change === 'duplicate') next.callSeq = 60
+      if (change === 'requirement') intakes[0].bodyExcerpt = 'Different work'
+      const previous = change === 'rewrite' ? { ...run, exitCode: 1 } : run
+      const deliveries = change === 'ended' ? [{ ...record.deliveries[0], endSeq: 128 }] : record.deliveries
+      records[0] = { ...record, deliveries, testRuns: [...earlier, previous, next] }
+      return advancedHistory()
+    })
+    const { service, records, intakes } = createFixture(t, { count: 1, observer, diagnosis })
+    const record = records[0]
+    const run = { sessionId: record.sessionId, cwd: record.worktreePath, branch: record.branch,
+      callSeq: 60, head: 'b'.repeat(40), exitCode: 0 }
+    const earlier = change === 'rollover' ? Array.from({ length: 7 }, (_, i) => ({ ...run, callSeq: 50 + i })) : []
+    record.testRuns = [...earlier, run]
+    record.deliveries[0].userSeq = 95
+    const scan = await service.scan('fallback')
+    assert.equal(observed.length, refresh ? 2 : 1, change)
+    if (!refresh) {
+      assert.equal(diagnosed.length, 0, change)
+      continue
+    }
+    assert.equal(scan.checked.length, 1)
+    assert.equal(observed[0].evidenceContext.progress.tests.length, earlier.length + 1)
+    const tests = observed[1].evidenceContext.progress.tests
+    assert.equal(tests.length, Math.min(8, earlier.length + 2))
+    assert.deepEqual(tests.slice(-2).map(r => [r.callSeq, r.exitCode]), [[60, 0], [115, 1]])
+    assert.deepEqual(diagnosed, [observed[1]])
+  }
+})
 
 test('a periodic executor patrol refreshes an advanced history once without counting a second stall round', async t => {
   const observer = makeObserver(() => observer.calls.length === 1 ? advancedHistory() : aligned())

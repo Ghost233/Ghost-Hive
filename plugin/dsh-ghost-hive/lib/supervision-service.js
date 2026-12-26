@@ -15,7 +15,7 @@ import { testCommandDigest } from './review.js'
 import { openSupervisorStore, superviseNativeIssue, fallbackTargets, supervisionTargetState, initialStaggerDue, nextStaggerDue, stopAutomaticAdvance, reviewIsActive, analyzeStallConfirmation, noGainRepeats, summarizeSupervisionStatus, explicitSupervisionAnomalies, FALLBACK_INTERVAL_MS } from './supervisor.js'
 import { buildManagedSupervisionTarget } from './supervision-session.js'
 import { openInspectionHistoryStore } from './inspection-history.js'
-import { selectFormalRoleTargets } from './supervision-targets.js'
+import { MAX_SUPERVISED_TEST_RUNS, selectFormalRoleTargets } from './supervision-targets.js'
 import { noticeMessage } from './reminders.js'
 import { readCurrentTurnUserText } from './github-issue.js'
 import { withOwningPlan, parseAcceptanceItems, planManualGate, summarizeUserTurns, boardContinueAutomaticIds } from './resume-guidance.js'
@@ -223,6 +223,28 @@ export function createSupervisionService({
         queueLength: Array.isArray(state?.queue) ? state.queue.length : 0,
       }
     } catch { return { readable: false } }
+  }
+
+  // Only the bounded native test list may advance. Rebuild the expected window
+  // so edits to previous receipts or any other target field still veto a refresh.
+  function canRefreshExecutor(previous, fresh, delivery) {
+    if (!fresh) return false
+    if (isDeepStrictEqual(previous, fresh)) return true
+    const progress = previous.evidenceContext.progress
+    const last = progress.tests.at(-1)
+    if (!last?.head || !Number.isSafeInteger(last.callSeq) || !Number.isSafeInteger(delivery?.userSeq) || delivery.endSeq != null) return false
+    const tests = fresh.evidenceContext.progress.tests
+    const index = tests.findIndex(test => test.callSeq === last.callSeq)
+    if (index < 0 || index === tests.length - 1) return false
+    let seq = Math.max(last.callSeq, delivery.userSeq)
+    const added = tests.slice(index + 1)
+    for (const test of added) {
+      if (test.head !== last.head || !Number.isSafeInteger(test.callSeq) || test.callSeq <= seq) return false
+      seq = test.callSeq
+    }
+    const expected = structuredClone(previous)
+    expected.evidenceContext.progress.tests = [...progress.tests, ...added].slice(-MAX_SUPERVISED_TEST_RUNS)
+    return isDeepStrictEqual(expected, fresh)
   }
 
   function sameExecutionRound(a, b) {
@@ -845,7 +867,7 @@ export function createSupervisionService({
         : []
       const executorTarget = current => buildManagedSupervisionTarget({ record: current.record, intake: current.intake,
         worktree: current.worktree, workspaceRegistry: native().workspaceRegistry ?? null })
-      const targetInput = task.role === 'executor' ? executorTarget(task) : task.targetInput
+      let targetInput = task.role === 'executor' ? executorTarget(task) : task.targetInput
       const observer = typeof supervisionSessions === 'function' ? supervisionSessions() : supervisionSessions
       // One patrol and one stall assessment. The native ledger keeps both turns,
       // but only the fresh observation can supply a verdict after an append.
@@ -859,10 +881,11 @@ export function createSupervisionService({
         const current = currentExecutorFor(task)
         if (!current || !sameExecutionRound(current.record, task.record) || reviewIsActive(current.review)) return first
         const fresh = executorTarget(current)
-        if (!fresh.target || !isDeepStrictEqual(fresh.target, targetInput.target)) return first
+        if (!canRefreshExecutor(targetInput.target, fresh.target, current.record.deliveries?.at(-1))) return first
         const timeoutMs = deadline - Date.now()
         if (timeoutMs <= 0) return first
-        return observer.observe({ ...fresh.target, spaceId }, { ...limits, timeoutMs })
+        targetInput = { ...fresh, target: { ...fresh.target, spaceId } }
+        return observer.observe(targetInput.target, { ...limits, timeoutMs })
       } }
       const previousSlot = Number.isSafeInteger(task.entry?.nextDueAt)
         ? task.entry.nextDueAt

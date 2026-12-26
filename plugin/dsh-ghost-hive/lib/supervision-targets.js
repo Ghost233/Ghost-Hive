@@ -14,6 +14,7 @@ import { managerProtocolLines, ownerProtocolLines } from './skills/role-protocol
 export const FORMAL_SUPERVISION_ROLES = Object.freeze(['space-manager', 'repo-owner', 'executor', 'execution', 'review', 'arbitration'])
 export const TEMPORARY_SUPERVISION_ROLES = Object.freeze(['diagnostician', 'supervisor', 'subagent', 'ordinary'])
 const MAX_REQUIREMENT_CHARS = 6000
+export const MAX_SUPERVISED_TEST_RUNS = 8
 
 function canonicalPath(value) {
   if (typeof value !== 'string' || value.trim() === '') return null
@@ -24,7 +25,7 @@ function canonicalPath(value) {
 export function supervisedTestRuns(record) {
   if (!record?.sessionId || !record.worktreePath || !record.branch || !Array.isArray(record.testRuns)) return []
   return record.testRuns.filter(run => run?.sessionId === record.sessionId && run.cwd === record.worktreePath && run.branch === record.branch)
-    .slice(-8).map(({ callSeq, head, exitCode }) => ({ callSeq, head, exitCode }))
+    .slice(-MAX_SUPERVISED_TEST_RUNS).map(({ callSeq, head, exitCode }) => ({ callSeq, head, exitCode }))
 }
 
 function bounded(text, fallback) {
