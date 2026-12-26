@@ -501,6 +501,69 @@ export function withoutExecutionDeliveries(events, persisted, spaceId) {
   return withoutQueuedDeliveries(events, sent)
 }
 
+export function observedHandoffRecall(events, row) {
+  const recall = row?.handoffRecall
+  if (recall?.requestedBy !== 'supervision' || recall.kind !== 'omission' || recall.status !== 'resolved'
+    || !Number.isSafeInteger(recall.attempts) || recall.attempts < 1 || !isNonEmptyString(recall.deliveryId)
+    || !/^(?:progress-resumed|progress|completed|receipt-recorded|wait-registered)(?::|$)/.test(recall.resolvedReason ?? '')) return
+  const times = [recall.requestedAt, recall.deliveredAt, recall.resolvedAt].map(parseIsoMs)
+  if (times.includes(null) || times[0] > times[1] || times[1] > times[2]) return
+  if (!Array.isArray(row.deliveries) || !executionLineageSet(row).has(recall.targetSessionId)) return
+  const delivery = row.deliveries.find(d => d?.id === recall.deliveryId)
+  if (!delivery || delivery.superseded || delivery.sessionId !== recall.targetSessionId || delivery.endKind !== 'completed'
+    || !Number.isSafeInteger(delivery.endSeq) || delivery.endSeq <= delivery.userSeq) return
+  const session = events.filter(e => e.sessionId === delivery.sessionId)
+  const message = session.find(e => e.seq === delivery.userSeq && e.type === 'user/message')
+  const instruction = `[HIVE-RECALL issue=${row.issueKey} recall=${delivery.id} worktree=${row.worktreePath} branch=${row.branch} executor=${delivery.sessionId}]`
+  const text = message?.data?.content?.[0]?.text
+  if (message?.data?.source?.rpcId !== delivery.id || typeof text !== 'string' || !text.split('\n').includes(instruction)) return
+  const other = withoutExecutionDeliveries(session, { executions: { executions: [row] } }, row.spaceId)
+  if (other.includes(message)) return
+  const end = session.find(e => e.seq > delivery.userSeq && (e.type === 'turn/end' || e.type === 'turn/start'))
+  if (end?.type !== 'turn/end' || end.seq !== delivery.endSeq || end.data?.reason?.kind !== 'completed') return
+  return { issueKey: row.issueKey, occurred: true, recallTriggeredBy: 'hive-supervision',
+    recallId: delivery.id, recovered: true, resolvedAt: recall.resolvedAt }
+}
+
+// A simple correction goes to the executor and never launches a diagnostician.
+export function observedSolSession(events, persisted, spaceId) {
+  const rows = Object.values(persisted.diagnoses?.requests ?? {}).filter(row => row?.spaceId === spaceId
+    && !(row.status === 'corrected' && row.classification?.level === 'simple' && row.correction?.status === 'delivered'
+      && row.diagnosis?.attempts === 0 && row.diagnosis.sessionId === null))
+  if (!rows.length) return
+  if (!Array.isArray(persisted.executions?.executions) || !Array.isArray(persisted.reviews?.reviews)) return
+  const involved = new Set(Object.values(persisted.supervisionSessions?.relations ?? {}).map(row => row?.sessionId))
+  const space = persisted.spaces?.spaces?.find(row => row.id === spaceId)
+  involved.add(space?.managerSessionId)
+  for (const repo of space?.businessRepos ?? []) involved.add(repo?.owner?.sessionId)
+  for (const review of persisted.reviews.reviews) {
+    if (!review || !Array.isArray(review.rounds)) return
+    for (const id of reviewerLineupSet(review)) involved.add(id)
+    for (const round of review.rounds ?? []) involved.add(round.reviewerSessionId)
+  }
+  const issues = new Set()
+  for (const exec of persisted.executions?.executions ?? []) {
+    if (exec?.spaceId === spaceId) issues.add(exec.issueKey)
+    for (const id of executionLineageSet(exec)) involved.add(id)
+  }
+  for (const row of rows) {
+    const diagnosis = row.diagnosis, sid = diagnosis?.sessionId
+    const receipt = diagnosis?.receipt, prompt = receipt?.prompt
+    if (!issues.has(row.issueKey) || !isNonEmptyString(sid) || sid === row.executorSessionId || involved.has(sid) || diagnosis.grounded !== true
+      || !['solution', 'no-solution'].includes(diagnosis.verdict) || !prompt?.found || !isNonEmptyString(prompt.rpcId)) return
+    const session = events.filter(e => e.sessionId === sid)
+    const external = externalMessages(session, { diagnoses: { requests: [row] } }, spaceId)
+    const message = session.find(e => e.type === 'user/message' && e.data?.source?.rpcId === prompt.rpcId)
+    if (!message || external.includes(message)) return
+    const end = session.find(e => e.seq > message.seq && (e.type === 'turn/end' || e.type === 'turn/start'))
+    if (end?.type !== 'turn/end' || end.seq !== receipt.turnEndSeq || end.data?.reason?.kind !== 'completed') return
+    const contexts = session.filter(e => e.type === 'request/context')
+    if (!contexts.some(e => e.seq > message.seq && e.seq < end.seq)
+      || !contexts.every(e => e.data?.provider === 'magpie-responses' && e.data.model === 'codex/gpt-6.2-sol')) return
+  }
+  return rows[0].diagnosis.sessionId
+}
+
 export function verifyH217Evidence(bundle = {}) {
   const failures = []
   const checks = {}
@@ -524,7 +587,7 @@ export function verifyH217Evidence(bundle = {}) {
   inspectModelSettings(persisted.models, failures)
   const supRelations = inspectObjectMapStore(persisted.supervisionSessions, 'relations', 'supervision-sessions.json', failures)
   const diagnosisRequests = inspectObjectMapStore(persisted.diagnoses, 'requests', 'diagnoses.json', failures)
-  const followupEpisodes = inspectObjectMapStore(persisted.supervisionFollowups, 'episodes', 'supervision-followups.json', failures)
+  inspectObjectMapStore(persisted.supervisionFollowups, 'episodes', 'supervision-followups.json', failures)
 
   // 1) Single initial handoff & anti-nudge / anti-substitution (AC2) backed by native events
   const initialHandoffs = Array.isArray(bundle.initialHandoffs) ? bundle.initialHandoffs : null
@@ -712,29 +775,11 @@ export function verifyH217Evidence(bundle = {}) {
   } else {
     const normOmitKey = normalizeIssueKey(handoffOmission.issueKey)
     const execRow = normOmitKey ? execByIssue.get(normOmitKey) : null
-    const recall = execRow?.handoffRecall ?? null
-    const reqMs = parseIsoMs(recall?.requestedAt)
-    const resMs = parseIsoMs(recall?.resolvedAt)
-    const backedByRecall = Boolean(
-      recall
-      && recall.status === 'resolved'
-      && (!handoffOmission.recallId || recall.deliveryId === handoffOmission.recallId)
-      && reqMs !== null && resMs !== null && resMs >= reqMs
-      && Number.isSafeInteger(recall.attempts) && recall.attempts >= 1,
-    )
-    const backedByEpisode = Boolean(followupEpisodes && Object.values(followupEpisodes).some(ep =>
-      ep?.status === 'verified'
-      && (!normOmitKey || normalizeIssueKey(ep.issueKey) === normOmitKey),
-    ))
-    const backedByNative = Boolean(nativeEvents?.some(e => e?.type === 'hive/handoff-recall' || e?.data?.source?.kind === 'hive-recall'))
-    if (!backedByRecall && !backedByEpisode) {
-      checks.handoffOmissionRecovered = false
-      addFailure(failures, 'HANDOFF_OMISSION_UNBACKED', 'Handoff omission claim lacks backing executions[].handoffRecall (resolved, attempts>=1) or verified supervision-followups episode.')
-    } else if (!backedByRecall && !backedByNative) {
-      checks.handoffOmissionRecovered = false
-      addFailure(failures, 'HANDOFF_OMISSION_UNBACKED', 'Handoff omission episode lacks backing handoffRecall marker or native recall event.')
-    } else {
-      checks.handoffOmissionRecovered = true
+    const proof = execRow?.spaceId === bundle.spaceId && tickets.some(t => normalizeIssueKey(t.issueKey) === normOmitKey)
+      ? observedHandoffRecall(nativeEvents ?? [], execRow) : undefined
+    checks.handoffOmissionRecovered = Boolean(proof && proof.recallId === handoffOmission.recallId && proof.resolvedAt === handoffOmission.resolvedAt)
+    if (!checks.handoffOmissionRecovered) {
+      addFailure(failures, 'HANDOFF_OMISSION_UNBACKED', 'Missing matching native supervision recall, completed turn and recovery for this issue.')
     }
   }
 
@@ -1044,17 +1089,12 @@ export function verifyH217Evidence(bundle = {}) {
   for (const row of persistedExecs ?? []) {
     for (const id of executionLineageSet(row)) execSessionIds.add(id)
   }
-  const diagBacked = Boolean(diagnosisRequests && Object.values(diagnosisRequests).some(req => {
-    const sid = req?.diagnosis?.sessionId
-    return isNonEmptyString(sid) && !execSessionIds.has(sid) && (!solSessionId || sid === solSessionId)
-  })) || Boolean(supRelations && Object.values(supRelations).some(rel => {
-    const sid = rel?.sessionId
-    return isNonEmptyString(sid) && !execSessionIds.has(sid) && sid !== rel?.targetSessionId && (!solSessionId || sid === solSessionId)
-  }))
+  const diagBacked = Boolean(diagnosisRequests && isNonEmptyString(solSessionId) && !execSessionIds.has(solSessionId)
+    && observedSolSession(nativeEvents ?? [], persisted, bundle.spaceId) === solSessionId)
   if (!solIndependentFlag) {
     addFailure(failures, 'SOL_NOT_INDEPENDENT', 'Sol diagnosis model/session independence was not established.')
   } else if (!diagBacked) {
-    addFailure(failures, 'SOL_INDEPENDENCE_UNBACKED', 'Sol independence claim lacks backing diagnoses.json request.diagnosis.sessionId or supervision-sessions.json relation.sessionId distinct from executors.')
+    addFailure(failures, 'SOL_INDEPENDENCE_UNBACKED', 'Sol requires a distinct diagnostic session, matching model, native prompt and completed grounded diagnosis.')
   }
   let reviewerIndepOk = true
   for (const rev of bundle.models?.reviewers ?? []) {

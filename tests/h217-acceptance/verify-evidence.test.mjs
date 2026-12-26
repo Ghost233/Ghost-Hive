@@ -134,7 +134,7 @@ function writeRealPositiveRunDir(dir) {
     handoffRecall: {
       status: 'resolved',
       kind: 'omission',
-      fingerprint: 'fp-a1',
+      fingerprint: 'fp-a1', requestedBy: 'supervision',
       deliveryId: 'hive-recall-1',
       targetSessionId: 'exec-session-1',
       attempts: 1,
@@ -267,8 +267,9 @@ function writeRealPositiveRunDir(dir) {
     version: 1,
     requests: {
       'hive:diagnosis:1': {
-        id: 'hive:diagnosis:1', status: 'escalated',
-        diagnosis: { sessionId: 'sol-diag-1', verdict: 'no-solution', attempts: 1, lastAttempt: null },
+        id: 'hive:diagnosis:1', spaceId, issueKey: refA1.key, status: 'escalated',
+        diagnosis: { sessionId: 'sol-diag-1', verdict: 'no-solution', attempts: 1, grounded: true, lastAttempt: null,
+          receipt: { prompt: { found: true, source: 'durable-log', rpcId: 'diagnostic-request', seq: 3, eventType: 'agent/inbox/spliced' }, turnEndSeq: 6 } },
       },
     },
   })
@@ -288,12 +289,31 @@ function writeRealPositiveRunDir(dir) {
     },
   }, null, 2) + '\n')
 
+  const recalled = execStore.update(exA1Init.record.id, row => {
+    row.deliveries.push({ id: row.handoffRecall.deliveryId, sessionId: row.sessionId, status: 'observed', userSeq: 6, endSeq: 7, endKind: 'completed' })
+  })
+  const recallId = recalled.handoffRecall.deliveryId
+  const dispatch = `[HIVE-DISPATCH issue=${recalled.issueKey} dispatch=${recalled.dispatchId} delivery=${recallId} worktree=${wtA1} branch=${recalled.branch}]`
+  const instruction = `[HIVE-RECALL issue=${recalled.issueKey} recall=${recallId} worktree=${wtA1} branch=${recalled.branch} executor=${recalled.sessionId}]`
+  const message = { id: 'native-recall', role: 'user', source: { kind: 'user', rpcId: recallId }, content: [{ type: 'text', text: dispatch + '\n' + instruction }] }
+  const diagnosis = { id: 'diagnostic-message', role: 'user', source: { kind: 'user', rpcId: 'diagnostic-request' },
+    content: [{ type: 'text', text: '[HIVE-DIAGNOSIS]\n请求标识：hive:diagnosis:1\n' }] }
   fs.writeFileSync(path.join(dir, 'native-events.jsonl'), [
     { seq: 0, sessionId: 'mgr-1', type: 'permission/preset', data: { preset: 'workspace-write' } },
     { seq: 1, sessionId: 'mgr-1', type: 'approval/policy', data: { policy: 'ask' } },
     { seq: 2, sessionId: 'mgr-1', type: 'turn/start', data: { turn: 1 } },
     { seq: 3, sessionId: 'mgr-1', type: 'user/message', data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '接管 fixture-org/coord#100 并开工' }] } },
-    { seq: 4, sessionId: 'mgr-1', type: 'hive/handoff-recall', data: { issueKey: refA1.key, recallId: 'hive-recall-1' } },
+    { seq: 0, sessionId: recalled.sessionId, type: 'permission/preset', data: { preset: 'workspace-write' } },
+    { seq: 1, sessionId: recalled.sessionId, type: 'approval/policy', data: { policy: 'ask' } },
+    { seq: 5, sessionId: recalled.sessionId, type: 'agent/inbox/spliced', data: { inserted: [message] } },
+    { seq: 6, sessionId: recalled.sessionId, type: 'user/message', data: message },
+    { seq: 7, sessionId: recalled.sessionId, type: 'turn/end', data: { reason: { kind: 'completed' } } },
+    { seq: 0, sessionId: 'sol-diag-1', type: 'permission/preset', data: { preset: 'read-only' } },
+    { seq: 1, sessionId: 'sol-diag-1', type: 'approval/policy', data: { policy: 'ask' } },
+    { seq: 3, sessionId: 'sol-diag-1', type: 'agent/inbox/spliced', data: { inserted: [diagnosis] } },
+    { seq: 4, sessionId: 'sol-diag-1', type: 'user/message', data: diagnosis },
+    { seq: 5, sessionId: 'sol-diag-1', type: 'request/context', data: { provider: 'magpie-responses', model: 'codex/gpt-6.2-sol' } },
+    { seq: 6, sessionId: 'sol-diag-1', type: 'turn/end', data: { reason: { kind: 'completed' } } },
     { seq: 0, sessionId: 'exec-session-2', type: 'permission/preset', data: { preset: 'workspace-write' } },
     { seq: 1, sessionId: 'exec-session-2', type: 'approval/policy', data: { policy: 'ask' } },
     ...waitEvents(refB3.key, 10, 'CI check completion', '2026-12-26T06:02:00.000Z'),
@@ -502,6 +522,8 @@ test('observed repair requires the failed round, exact native fix prompt and non
     for (const row of intakes.intakes) if (row.repo !== 'coord') row.parentKey = bundle.mainIssue
     const [a, b] = [1, 2].map(n => executions.executions.find(row => row.number === n && row.repo === 'repo-a'))
     const review = reviews.reviews.find(row => row.executionId === a.id)
+    a.deliveries = a.deliveries.filter(row => row.id !== a.handoffRecall.deliveryId)
+    bundle.nativeEvents = bundle.nativeEvents.filter(e => e.sessionId !== a.sessionId)
     const failed = review.rounds[0]
     const fixId = `hive-review-fix-${review.id}-${failed.round}`
     failed.autoFix = { deliveryId: fixId, targetSessionId: a.sessionId, status: 'started' }
@@ -534,7 +556,8 @@ test('observed repair requires the failed round, exact native fix prompt and non
     const recalled = { ...a.seats[1], id: 'supervision-return', acquiredAt: '2026-12-26T06:07:00.000Z', releasedAt: '2026-12-26T06:08:00.000Z' }
     a.seats.push(recalled)
     Object.assign(a.handoffRecall, { requestedBy: 'supervision', deliveredAt: recalled.acquiredAt, resolvedAt: recalled.releasedAt })
-    send(a, recalled, a.handoffRecall.deliveryId, 40)
+    const recallId = a.handoffRecall.deliveryId
+    send(a, recalled, recallId, 40, `[HIVE-DISPATCH issue=${a.issueKey} dispatch=${a.dispatchId} delivery=${recallId} worktree=${a.worktreePath} branch=${a.branch}]\n[HIVE-RECALL issue=${a.issueKey} recall=${recallId} worktree=${a.worktreePath} branch=${a.branch} executor=${a.sessionId}]`)
     assert.equal((await buildObservedEvidence(bundle)).scenarios.handoffOmission?.recovered, true)
     a.handoffRecall.resolvedReason = 'stopped: 人工停止'
     assert.equal((await buildObservedEvidence(bundle)).scenarios.handoffOmission, undefined)
@@ -689,6 +712,42 @@ test('counterexample 3: script-substituted judgment fails gate', () => {
     const report = verifyH217Evidence(bundle)
     assert.equal(report.checks.noForbiddenInterventions, false)
     assert.ok(report.failures.some(f => f.code === 'FORBIDDEN_INTERVENTION'))
+  })
+})
+
+test('a resolved marker alone or an unrelated completed turn cannot prove a supervision recall', () => {
+  withRealBundle(bundle => {
+    const verified = () => verifyH217Evidence(bundle).checks.handoffOmissionRecovered
+    const events = bundle.nativeEvents
+    bundle.nativeEvents = events.filter(e => e.sessionId !== 'exec-session-1')
+    assert.equal(verified(), false)
+    bundle.nativeEvents = events
+    assert.equal(verified(), true)
+    const end = events.find(e => e.sessionId === 'exec-session-1' && e.type === 'turn/end')
+    end.data.reason.kind = 'aborted'
+    assert.equal(verified(), false)
+    end.data.reason.kind = 'completed'
+    const claim = bundle.scenarios.handoffOmission
+    claim.resolvedAt = '2026-12-26T06:01:41.000Z'
+    assert.equal(verified(), false)
+    claim.resolvedAt = '2026-12-26T06:01:40.000Z'
+    const recall = bundle.persisted.executions.executions[0].handoffRecall
+    recall.resolvedReason = 'stopped: 人工停止'
+    assert.equal(verified(), false)
+    recall.resolvedReason = 'progress-resumed'
+    const message = events.find(e => e.sessionId === 'exec-session-1' && e.type === 'user/message')
+    const inbox = events.find(e => e.sessionId === 'exec-session-1' && e.type === 'agent/inbox/spliced')
+    const original = message.data.content[0].text
+    message.data.content[0].text += ' edited'
+    assert.equal(verified(), false)
+    message.data.content[0].text = inbox.data.inserted[0].content[0].text = original.split('\n')[0]
+    assert.equal(verified(), false, 'an ordinary dispatch does not prove a recall')
+    message.data.content[0].text = inbox.data.inserted[0].content[0].text = original
+    assert.equal(verified(), true)
+    end.seq = 9
+    bundle.persisted.executions.executions[0].deliveries[0].endSeq = 9
+    events.splice(events.indexOf(end), 0, { sessionId: end.sessionId, type: 'turn/start', seq: 8, data: { turn: 2 } })
+    assert.equal(verified(), false, 'a later turn cannot complete a missing receipt')
   })
 })
 
@@ -908,6 +967,45 @@ test('counterexample 13: manual start-authorization policy or missing main-settl
     assert.equal(r3.checks.ownerDelivery, false)
     assert.ok(r3.failures.some(f => f.code === 'OWNER_CLOSED_MAIN_ISSUE'))
   })
+})
+
+test('a supervisor notice cannot stand in for independent Sol diagnosis, or mask a separate verified diagnosis', async () => {
+  const { buildObservedEvidence } = await import('../../scripts/h217-live/evidence.mjs')
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'h217-sol-'))
+  try {
+    writeRealPositiveRunDir(dir)
+    const bundle = loadEvidenceBundleFromDir(dir)
+    const { persisted, nativeEvents, spaceId } = bundle
+    const requests = persisted.diagnoses.requests
+    const sol = requests['hive:diagnosis:1']
+    const check = () => verifyH217Evidence(bundle).checks.independence
+    const correction = { spaceId, classification: { level: 'simple', reason: 'ordinary-omission' }, status: 'corrected', correction: { status: 'delivered' }, diagnosis: { sessionId: null, attempts: 0 } }
+    persisted.diagnoses.requests = { correction }
+    bundle.models.sol.sessionId = 'sup-session-1'
+    assert.equal(check(), false)
+    assert.equal((await buildObservedEvidence(bundle)).models.sol, undefined)
+    persisted.diagnoses.requests.sol = sol
+    bundle.models.sol.sessionId = 'sol-diag-1'
+    assert.equal(check(), true)
+    assert.equal((await buildObservedEvidence(bundle)).models.sol?.sessionId, 'sol-diag-1')
+    const reviewer = persisted.reviews.reviews[0].reviewer
+    const prior = reviewer.sessionId
+    reviewer.sessionId = 'sol-diag-1'
+    assert.equal(check(), false)
+    reviewer.sessionId = prior
+    sol.spaceId = 'other'
+    assert.equal(check(), false)
+    sol.spaceId = spaceId
+    sol.diagnosis.grounded = false
+    assert.equal(check(), false)
+    sol.diagnosis.grounded = true
+    const context = nativeEvents.find(e => e.sessionId === 'sol-diag-1' && e.type === 'request/context')
+    context.data.model = 'codex/gpt-6-luna'
+    assert.equal(check(), false)
+    context.data.model = 'codex/gpt-6.2-sol'
+    sol.diagnosis.receipt.turnEndSeq++
+    assert.equal(check(), false)
+  } finally { fs.rmSync(dir, { recursive: true, force: true }) }
 })
 
 test('counterexample 14: wrong supervision model, unknown models.json role, and reviewer/Sol overlap fail', () => {

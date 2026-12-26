@@ -1,7 +1,7 @@
 // Offline, read-only projection. Never promote an unobserved step to success.
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { nativeResults, nativeWaitCycles, inspectExecutions, loadEvidenceBundleFromDir, verifyH217Evidence, withoutExecutionDeliveries } from '../h217-verify-evidence.mjs'
+import { observedSolSession, observedHandoffRecall, nativeResults, nativeWaitCycles, inspectExecutions, loadEvidenceBundleFromDir, verifyH217Evidence, withoutExecutionDeliveries } from '../h217-verify-evidence.mjs'
 import { readReviewTestRuns } from '../../plugin/dsh-ghost-hive/lib/review.js'
 import { evaluateJointCoverage } from '../../plugin/dsh-ghost-hive/lib/joint/evaluate.js'
 import { deriveActionReceipt } from '../../plugin/dsh-ghost-hive/lib/work-record/index.js'
@@ -122,18 +122,8 @@ export async function buildObservedEvidence({ persisted, nativeEvents, spaceId, 
   }
   let sessionReuse
   for (const a of executions) {
-    const recall = a.handoffRecall
-    if (recall?.requestedBy === 'supervision' && recall.kind === 'omission' && recall.status === 'resolved' && recall.attempts > 0) {
-      const delivered = observedDelivery(a, recall.deliveryId)
-      const recovered = /^(?:progress-resumed|progress|completed|receipt-recorded|wait-registered)(?::|$)/.test(recall.resolvedReason ?? '')
-      if (recovered && delivered?.endKind === 'completed' && delivered.sessionId === recall.targetSessionId
-        && Date.parse(recall.requestedAt) <= Date.parse(recall.deliveredAt) && Date.parse(recall.deliveredAt) <= Date.parse(recall.resolvedAt)
-        && events.some(e => e.sessionId === delivered.sessionId && e.seq === delivered.endSeq && e.seq > delivered.userSeq
-          && e.type === 'turn/end' && e.data?.reason?.kind === 'completed')) {
-        scenarios.handoffOmission = { issueKey: a.issueKey, occurred: true, recallTriggeredBy: 'hive-supervision',
-          recallId: recall.deliveryId, recovered: true, resolvedAt: recall.resolvedAt }
-      }
-    }
+    const recall = observedHandoffRecall(events, a)
+    if (recall) scenarios.handoffOmission = recall
     const review = persisted.reviews?.reviews?.find(r => r.executionId === a.id && r.spaceId === spaceId)
     const failed = review?.rounds?.find(round => round.verdict === 'fail' && round.autoFix?.deliveryId)
     if (!valid || !failed || !review.rounds.some(round => round.round > failed.round && round.verdict === 'pass' && round.candidateCommit !== failed.candidateCommit)) continue
@@ -196,16 +186,8 @@ export async function buildObservedEvidence({ persisted, nativeEvents, spaceId, 
     const actual = actualModel(row.sessionId)
     return actual?.provider === supervision.provider && actual.model === supervision.model
   })) models.supervision = supervision
-  const involved = new Set([...executions.flatMap(row => row.sessions.map(item => item.sessionId)),
-    ...relations.map(row => row.sessionId), ...tickets.flatMap(ticket => ticket.reviews.map(round => round.reviewerSessionId))])
-  const diagnoses = Object.values(persisted.diagnoses?.requests ?? {}).filter(row => row.spaceId === spaceId)
-  const sessionId = diagnoses[0]?.diagnosis?.sessionId
-  if (sessionId && diagnoses.every(row => {
-    const sid = row.diagnosis?.sessionId
-    const route = actualModel(sid)
-    return sid && !involved.has(sid) && row.diagnosis.receipt?.prompt?.found === true
-      && route?.provider === 'magpie-responses' && route.model === 'codex/gpt-6.2-sol'
-  })) models.sol = { sessionId, independent: true }
+  const sessionId = observedSolSession(events, persisted, spaceId)
+  if (sessionId) models.sol = { sessionId, independent: true }
   const delivery = observedDeliveryReport({ persisted, events, spaceId, mainIssue, ghStore, children })
   return { spaceId, mainIssue, models, tickets, scenarios, sessionReuse, ...delivery, capacity: { configuredDevSlots, totalTasks: children.length, peakConcurrentDevSlots: peakOverlap, seatEvents },
     joint }
