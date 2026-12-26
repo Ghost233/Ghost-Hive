@@ -574,6 +574,95 @@ export class HiveRemoteService extends TypertRemoteService {
       return { ok: true, recordId: record?.id ?? null, sessionId, spaceId: record?.spaceId ?? null, issueKey: record?.issueKey ?? null, role: record?.role ?? null, raw }
     } catch (error) { throw toRemoteError(error) }
   }
+
+  /** #121 per-target patrol controls, scoped to the same visible spaces as inspection history. */
+  inspectionTargets() {
+    try {
+      const supervision = this.supervision
+      if (!supervision || typeof supervision.inspectionTargets !== 'function') return { available: false, targets: [], settings: null }
+      const visible = visibleSpacesOf(this)
+      const storeList = visible ?? (typeof this.store?.listSpaces === 'function' ? this.store.listSpaces() : [])
+      const names = new Map((Array.isArray(storeList) ? storeList : []).map(space => [space.id, space.name]))
+      const allowedSpaceIds = visible === null ? null : visible.map(space => space.id)
+      const result = supervision.inspectionTargets({ allowedSpaceIds })
+      const targets = (Array.isArray(result?.targets) ? result.targets : [])
+        .filter(target => allowedSpaceIds === null || allowedSpaceIds.includes(target.spaceId))
+        .map(target => ({ ...target, spaceName: names.get(target.spaceId) ?? target.spaceId }))
+      return { available: true, ...result, targets }
+    } catch (error) { throw toRemoteError(error) }
+  }
+
+  /** #121 pause or resume patrol for one visible managed target only. */
+  async inspectionSetTargetPaused(input, signal) {
+    try {
+      signal?.throwIfAborted()
+      const request = input && typeof input === 'object' && !Array.isArray(input) ? input : {}
+      const issueKey = typeof request.issueKey === 'string' ? request.issueKey.trim() : ''
+      if (typeof request.paused !== 'boolean') {
+        const error = new Error('巡检暂停状态必须是布尔值。')
+        error.code = 'inspection-invalid-input'
+        throw error
+      }
+      const supervision = this.supervision
+      if (!supervision || typeof supervision.setTargetPaused !== 'function') {
+        const error = new Error('生产监督服务未接入，无法控制目标巡检。')
+        error.code = 'supervision-unavailable'
+        throw error
+      }
+      const current = this.inspectionTargets().targets.find(target => target.issueKey === issueKey)
+      if (issueKey === '' || !current) {
+        const error = new Error('巡检目标不存在或所属空间不在当前视图。')
+        error.code = 'inspection-not-found'
+        throw error
+      }
+      await supervision.setTargetPaused(issueKey, request.paused)
+      const updated = this.inspectionTargets().targets.find(target => target.issueKey === issueKey)
+      if (!updated) {
+        const error = new Error('巡检目标在操作期间已不可见。')
+        error.code = 'inspection-not-found'
+        throw error
+      }
+      return { ok: true, target: updated }
+    } catch (error) { throw toRemoteError(error) }
+  }
+
+  /** #121 immediate check for one visible enabled target; shares in-flight and concurrency guards with periodic patrol. */
+  async inspectionCheckNow(input, signal) {
+    try {
+      signal?.throwIfAborted()
+      const request = input && typeof input === 'object' && !Array.isArray(input) ? input : {}
+      const issueKey = typeof request.issueKey === 'string' ? request.issueKey.trim() : ''
+      const supervision = this.supervision
+      if (!supervision || typeof supervision.checkTargetNow !== 'function') {
+        const error = new Error('生产监督服务未接入，无法立即巡检。')
+        error.code = 'supervision-unavailable'
+        throw error
+      }
+      const current = this.inspectionTargets().targets.find(target => target.issueKey === issueKey)
+      if (issueKey === '' || !current) {
+        const error = new Error('巡检目标不存在或所属空间不在当前视图。')
+        error.code = 'inspection-not-found'
+        throw error
+      }
+      const summary = await supervision.checkTargetNow(issueKey)
+      const checkedList = Array.isArray(summary?.checked) ? summary.checked.filter(Boolean) : []
+      const checked = checkedList.find(item => item.issueKey === issueKey) ?? null
+      let skipped = null
+      if (Array.isArray(summary?.skipped)) skipped = summary.skipped.find(item => item?.issueKey === issueKey) ?? null
+      else if (typeof summary?.skipped === 'string') skipped = { issueKey, reason: summary.skipped }
+      const updated = this.inspectionTargets().targets.find(target => target.issueKey === issueKey)
+      if (!updated) {
+        const error = new Error('巡检目标在检查期间已不可见。')
+        error.code = 'inspection-not-found'
+        throw error
+      }
+      return {
+        ok: true, issueKey, started: checked !== null, checked, skipped,
+        target: updated,
+        summary: { origin: summary?.origin ?? null, at: summary?.at ?? null, managed: summary?.managed ?? 0, due: summary?.due ?? 0 },
+      }
+    } catch (error) { throw toRemoteError(error) }
+  }
   /**
    * Read-only task detail (T43a). Derives one managed issue's detail from the same
    * durable evidence as the board: intake record (requirement excerpt, saved plan,
@@ -1173,7 +1262,7 @@ export class HiveRemoteService extends TypertRemoteService {
   }
 }
 
-const REMOTE_EXPORTS = ['inspectionHistory', 'inspectionSession', 'snapshot', 'inspectWorkspace', 'branches', 'createSpace', 'updateSpace', 'managerChat', 'managerHandoverStatus', 'managerHandover', 'managerConfigure', 'managerBrief', 'managerOldSession', 'managerResultArrive', 'managerResults', 'managerResultDeliver', 'managerRecover', 'managerRecoverSession', 'managerRecoveryStatus', 'ownerHandoverStatus', 'ownerHandover', 'ownerConfigure', 'ownerBrief', 'ownerOldSession', 'ownerConsultations', 'ownerRecover', 'ownerRecoverSession', 'ownerRecoveryStatus', 'deleteSpace', 'enableHomeRepo', 'bindWorkspace', 'setRepoDescriptionInitOnBind', 'updateRepository', 'board', 'capacity', 'setCapacityDefault', 'setCapacityOverride', 'setReviewCapacityDefault', 'setReviewCapacityOverride', 'setCapacityPaused', 'stopIssue', 'continueIssue', 'taskDetail', 'adjustTaskPriority', 'inbox', 'handoff', 'inboxDecide', 'inboxMarkRead', 'onboarding', 'completeOnboarding', 'skipOnboarding', 'capabilities', 'markInboxRead', 'actionAuthorization']
+const REMOTE_EXPORTS = ['inspectionHistory', 'inspectionSession', 'inspectionTargets', 'inspectionSetTargetPaused', 'inspectionCheckNow', 'snapshot', 'inspectWorkspace', 'branches', 'createSpace', 'updateSpace', 'managerChat', 'managerHandoverStatus', 'managerHandover', 'managerConfigure', 'managerBrief', 'managerOldSession', 'managerResultArrive', 'managerResults', 'managerResultDeliver', 'managerRecover', 'managerRecoverSession', 'managerRecoveryStatus', 'ownerHandoverStatus', 'ownerHandover', 'ownerConfigure', 'ownerBrief', 'ownerOldSession', 'ownerConsultations', 'ownerRecover', 'ownerRecoverSession', 'ownerRecoveryStatus', 'deleteSpace', 'enableHomeRepo', 'bindWorkspace', 'setRepoDescriptionInitOnBind', 'updateRepository', 'board', 'capacity', 'setCapacityDefault', 'setCapacityOverride', 'setReviewCapacityDefault', 'setReviewCapacityOverride', 'setCapacityPaused', 'stopIssue', 'continueIssue', 'taskDetail', 'adjustTaskPriority', 'inbox', 'handoff', 'inboxDecide', 'inboxMarkRead', 'onboarding', 'completeOnboarding', 'skipOnboarding', 'capabilities', 'markInboxRead', 'actionAuthorization']
 for (const method of REMOTE_EXPORTS) {
   Remote({ name: method })(HiveRemoteService.prototype[method], {
     name: method,

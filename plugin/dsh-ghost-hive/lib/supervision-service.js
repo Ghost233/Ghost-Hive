@@ -97,6 +97,29 @@ export function createSupervisionService({
   let disposed = false
   let lastSummary = null
   const activeChecks = new Set()
+  // #121: one global slot pool shared by every overlapping scan (periodic,
+  // immediate, event). A reserved target holds its activeChecks entry until
+  // its slot finishes, so neither a second scan nor a queued worker can enter
+  // the same target twice or exceed the configured concurrency.
+  const checkSlots = { running: 0, waiters: [] }
+  function makeRelease() {
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      const next = checkSlots.waiters.shift()
+      if (next) next(makeRelease())
+      else checkSlots.running = Math.max(0, checkSlots.running - 1)
+    }
+  }
+  function acquireCheckSlot() {
+    const limit = Math.max(1, settings.concurrency)
+    if (checkSlots.running < limit) {
+      checkSlots.running += 1
+      return Promise.resolve(makeRelease())
+    }
+    return new Promise(resolve => checkSlots.waiters.push(resolve))
+  }
 
   const overallPaused = () => {
     if (typeof isPaused !== 'function') return false
@@ -378,6 +401,101 @@ export function createSupervisionService({
   }
   const listTasks = (options = {}) => [...listExecutorTasks(), ...listRoleTasks(options)]
 
+  // #121 per-target control snapshot. It only reads the supervision ledger and
+  // managed-task registrations; it never calls a model, writes execution state
+  // or changes a development session.
+  function targetControlOf(task, entry) {
+    const record = task.record
+    const intake = task.intake ?? null
+    const spaceId = intake?.spaceId ?? record.spaceId ?? null
+    const space = typeof spaceId === 'string' && spaceId !== '' ? (spaces?.getSpace?.(spaceId) ?? null) : null
+    const disposition = task.disposition ?? supervisionTargetState({ record, intake, space })
+    const enabled = entry ? entry.enabled !== false : true
+    const paused = !enabled || entry?.status === 'disabled'
+    return {
+      issueKey: record.issueKey,
+      role: task.role ?? 'executor',
+      spaceId,
+      title: typeof intake?.title === 'string' && intake.title !== '' ? intake.title : null,
+      paused,
+      enabled,
+      inFlight: activeChecks.has(record.issueKey),
+      checkable: !paused && settings.enabled !== false && !overallPaused() && disposition.checkable,
+      state: paused ? 'paused' : disposition.state,
+      reason: paused ? 'paused' : (settings.enabled === false ? 'global-switch-off' : disposition.reason),
+      status: entry?.status ?? 'waiting',
+      lastCheckedAt: entry?.lastCheckedAt ?? null,
+      nextDueAt: entry?.nextDueAt ?? null,
+      targetSessionId: typeof record.sessionId === 'string' && record.sessionId !== '' ? record.sessionId : null,
+    }
+  }
+  function listTargetControls({ allowedSpaceIds = null } = {}) {
+    const allowed = Array.isArray(allowedSpaceIds) ? new Set(allowedSpaceIds) : null
+    const entries = new Map(store.list().map(entry => [entry.issueKey, entry]))
+    const controls = []
+    for (const task of listTasks()) {
+      const record = task.record
+      if (!record || typeof record.issueKey !== 'string') continue
+      const spaceId = task.intake?.spaceId ?? record.spaceId ?? null
+      if (allowed !== null && !allowed.has(spaceId)) continue
+      controls.push(targetControlOf(task, entries.get(record.issueKey) ?? null))
+    }
+    return controls
+  }
+  function findManagedTask(issueKey) {
+    return listTasks().find(task => task.record?.issueKey === issueKey) ?? null
+  }
+  /**
+   * Pause or resume patrol for exactly one managed target. Only the
+   * supervision ledger changes: development seats, execution records and
+   * other targets are untouched. Resume keeps the watermark and the target's
+   * existing supervision relation so the same supervisor session is reused.
+   */
+  function setTargetPaused(issueKey, paused) {
+    if (typeof issueKey !== 'string' || issueKey.trim() === '') {
+      const error = new Error('dsh-ghost-hive: a managed issue key is required')
+      error.code = 'target-not-found'
+      throw error
+    }
+    if (typeof paused !== 'boolean') {
+      const error = new Error('dsh-ghost-hive: paused must be a boolean')
+      error.code = 'invalid-input'
+      throw error
+    }
+    const task = findManagedTask(issueKey)
+    if (!task) {
+      const error = new Error('dsh-ghost-hive: no managed patrol target for ' + issueKey)
+      error.code = 'target-not-found'
+      throw error
+    }
+    const entry = store.setEnabled(issueKey, !paused)
+    if (!paused) {
+      const nowMs = now()
+      if (entry.nextDueAt === null || entry.nextDueAt === undefined || entry.nextDueAt < nowMs) store.setNextDueAt(issueKey, nowMs)
+    }
+    // Re-arm from persisted state so pausing one target never delays or stops
+    // another target's staggered slot.
+    disarmFallback()
+    armFallback()
+    return targetControlOf(task, store.get(issueKey) ?? null)
+  }
+  /** Run one immediate check for exactly one enabled target through the shared slot pool. */
+  async function checkTargetNow(issueKey, options = {}) {
+    if (typeof issueKey !== 'string' || issueKey.trim() === '') {
+      const error = new Error('dsh-ghost-hive: a managed issue key is required')
+      error.code = 'target-not-found'
+      throw error
+    }
+    if (!findManagedTask(issueKey)) {
+      const error = new Error('dsh-ghost-hive: no managed patrol target for ' + issueKey)
+      error.code = 'target-not-found'
+      throw error
+    }
+    const scanOptions = { issueKeys: [issueKey], force: true, immediate: true }
+    if (Number.isSafeInteger(options.now)) scanOptions.now = options.now
+    return runScan('manual', scanOptions)
+  }
+
   // Arm for the earliest staggered active slot instead of blindly sleeping a
   // full period: two active targets at 0/half phases must actually be checked
   // at half-period intervals. Disabled/global-off/waiting/paused/completed and
@@ -443,10 +561,16 @@ export function createSupervisionService({
     if (!Array.isArray(options.tasks) && typeof nativeController?.list === 'function') {
       try { const listed = await nativeController.list({}, AbortSignal.timeout(5000)); sessionRows = Array.isArray(listed?.items) ? listed.items : [] } catch { sessionRows = [] }
     }
-    const managed = Array.isArray(options.tasks) ? options.tasks : listTasks({ sessionRows })
+    const allManaged = Array.isArray(options.tasks) ? options.tasks : listTasks({ sessionRows })
+    // An immediate check narrows the same managed-task pipeline to one target;
+    // it still goes through disable/wait/completion disposition and the shared
+    // in-flight reservation and concurrency slots below.
+    const managed = Array.isArray(options.issueKeys) && options.issueKeys.length > 0
+      ? allManaged.filter(task => options.issueKeys.includes(task.record.issueKey))
+      : allManaged
     if (managed.length === 0) {
-      disarmFallback()
-      await recoverDiagnosis(null)
+      if (!options.immediate) disarmFallback()
+      if (!options.immediate) await recoverDiagnosis(null)
       return { origin, managed: 0, due: 0, checked: [], skipped: 'no-managed-tasks' }
     }
     if (overallPaused()) {
@@ -454,6 +578,9 @@ export function createSupervisionService({
       return { origin, managed: managed.length, due: 0, checked: [], skipped: 'overall-paused' }
     }
     const nowMs = Number.isSafeInteger(options.now) ? options.now : now()
+    if (options.immediate === true && settings.enabled === false) {
+      return { origin, at: new Date(nowMs).toISOString(), managed: managed.length, due: 0, checked: [], skipped: managed.map(task => ({ issueKey: task.record.issueKey, reason: 'global-switch-off' })) }
+    }
     const entries = new Map(store.list().map(entry => [entry.issueKey, entry]))
     const tasks = []
     for (let index = 0; index < managed.length; index += 1) {
@@ -487,8 +614,25 @@ export function createSupervisionService({
       }
       tasks.push({ ...task, role: task.role ?? 'executor', record, intake, worktree, entry, events, eventsReadable, review, space, disposition })
     }
+    function currentExecutorFor(task) {
+      if (disposed || overallPaused() || store.get(task.record.issueKey)?.enabled === false) return null
+      if (Array.isArray(options.tasks)) return task
+      const current = listExecutorTasks().find(item => item.record.issueKey === task.record.issueKey)
+      if (!current || current.record.sessionId !== task.record.sessionId || current.record.spaceId !== task.record.spaceId
+          || current.intake.spaceId !== task.intake.spaceId || current.record.id !== task.record.id) return null
+      const space = spaces?.getSpace?.(current.intake.spaceId) ?? null
+      if (typeof spaces?.getSpace === 'function' && !space) return null
+      const disposition = supervisionTargetState({ ...current, space })
+      const followup = task.followupId && current.record.status === 'settled' && disposition.state === 'completed'
+        && current.intake.issueState !== 'CLOSED' && current.record.handoffRecall?.deliveryId === task.record.handoffRecall?.deliveryId
+      if (!disposition.checkable && !followup) return null
+      const { repoKey, number } = current.record
+      const worktree = worktreeStore?.getByIssue?.(repoKey, number) ?? null
+      const review = reviewStore?.getLatestByIssue?.(repoKey, number) ?? null
+      return { ...task, ...current, space, disposition, worktree, review }
+    }
     const recalls = []
-    for (const task of tasks) {
+    for (const task of options.immediate ? [] : tasks) {
       if (task.role !== 'executor' || task.entry?.enabled === false || overallPaused()) continue
       try {
         const recall = await reconcileHandoffRecall(task, nowMs)
@@ -503,15 +647,18 @@ export function createSupervisionService({
         issueKey: task.record.issueKey, status: 'disabled', reason: 'global-switch-off', native: null,
         findings: [], suggestions: [], alerts: [], diagnosis: null,
       }]))
-      const handoffTasks = tasks.filter(task => {
-        if (task.role !== 'executor') return false
+      const handoffTasks = []
+      for (const task of tasks) {
+        if (task.role !== 'executor') continue
         const disposition = supervisionTargetState(task)
-        return task.entry?.enabled !== false && disposition.checkable && task.space?.lifecycle?.state !== 'paused'
-      })
+        if (!(task.entry?.enabled !== false && disposition.checkable && task.space?.lifecycle?.state !== 'paused')) continue
+        if (activeChecks.has(task.record.issueKey)) continue
+        activeChecks.add(task.record.issueKey)
+        handoffTasks.push(task)
+      }
       let cursor = 0
       const handoffOne = async task => {
         const issueKey = task.record.issueKey
-        activeChecks.add(issueKey)
         try {
           const tests = task.worktree?.initialization
             ? [{ name: 'worktree-initialization', outcome: task.worktree.initialization.status }]
@@ -532,35 +679,60 @@ export function createSupervisionService({
               logger?.warn?.('dsh-ghost-hive direct anomaly handoff: ' + (error?.stack ?? error))
             }
           }
-        } finally {
-          activeChecks.delete(issueKey)
-        }
+        } finally { /* reservation is released by the worker after the slot returns */ }
       }
       const worker = async () => {
         while (true) {
           const index = cursor
           cursor += 1
           if (index >= handoffTasks.length) return
-          await handoffOne(handoffTasks[index])
+          const task = handoffTasks[index]
+          const releaseSlot = await acquireCheckSlot()
+          try {
+            const live = currentExecutorFor(task)
+            if (live) await handoffOne(live)
+          } finally {
+            releaseSlot()
+            activeChecks.delete(task.record.issueKey)
+          }
         }
       }
       await Promise.all(Array.from({ length: Math.min(settings.concurrency, handoffTasks.length) }, () => worker()))
-      lastSummary = { origin, at: new Date(nowMs).toISOString(), recalls, managed: managed.length, due: handoffTasks.length, checked: tasks.map(task => itemByKey.get(task.record.issueKey)), skipped: 'global-switch-off' }
+      const summary = { origin, at: new Date(nowMs).toISOString(), recalls, managed: managed.length, due: handoffTasks.length, checked: tasks.map(task => itemByKey.get(task.record.issueKey)), skipped: 'global-switch-off' }
       await recoverDiagnosis(scanStartedAt)
-      return lastSummary
+      lastSummary = summary
+      return summary
     }
     const periodic = origin !== 'manual'
     const selected = fallbackTargets({
       tasks, now: nowMs,
       intervalMs: periodic ? settings.fallbackIntervalMs : 0,
       inFlight: [...activeChecks],
+      force: options.force === true,
     })
+    // Reserve every selected target synchronously before the first await.
+    // Two overlapping scans therefore cannot both select the same target.
+    const reserved = []
+    for (const target of selected.targets) {
+      if (activeChecks.has(target.issueKey)) {
+        selected.skipped.push({ issueKey: target.issueKey, reason: 'in-flight' })
+        continue
+      }
+      activeChecks.add(target.issueKey)
+      reserved.push(target)
+    }
+    selected.targets = reserved
+    selected.due = reserved.length
     const checked = []
     const followupVerifications = []
     let nextTarget = 0
     async function checkOne(target) {
       let task = tasks.find(item => item.record.issueKey === target.issueKey)
-      if (!task || disposed) return null
+      if (!task || disposed || overallPaused()) return null
+      if (task.role === 'executor') {
+        task = currentExecutorFor(task)
+        if (!task) { selected.skipped.push({ issueKey: target.issueKey, reason: 'target-changed' }); return null }
+      }
       if (task.role !== 'executor' && !Array.isArray(options.tasks)) {
         // Event reads and earlier checks may span a role handover or a space pause.
         const current = listRoleTasks({ sessionRows }).find(item => item.record.issueKey === target.issueKey)
@@ -712,13 +884,22 @@ export function createSupervisionService({
         nextTarget += 1
         if (index >= selected.targets.length) return
         const target = selected.targets[index]
-        activeChecks.add(target.issueKey)
+        // Wait for one global slot before entering the target. The reservation
+        // stays held while queued, so a periodic scan cannot pick it up again.
+        const releaseSlot = await acquireCheckSlot()
         try {
+          if (disposed) { selected.skipped.push({ issueKey: target.issueKey, reason: 'disposed' }); continue }
+          const latestEntry = store.get(target.issueKey)
+          if (latestEntry?.enabled === false || latestEntry?.status === 'disabled') {
+            selected.skipped.push({ issueKey: target.issueKey, reason: 'disabled' })
+            continue
+          }
           const item = await checkOne(target)
           if (item !== null) checked.push(item)
         } catch (error) {
           logger?.warn?.('dsh-ghost-hive supervision check: ' + (error?.stack ?? error))
         } finally {
+          releaseSlot()
           activeChecks.delete(target.issueKey)
         }
       }
@@ -731,13 +912,14 @@ export function createSupervisionService({
     if (checked.length > 0) {
       try { inspectionHistory.appendMany(checked) } catch (error) { logger?.warn?.('dsh-ghost-hive inspection history: ' + (error?.stack ?? error)) }
     }
-    lastSummary = { origin, at: new Date(nowMs).toISOString(), managed: managed.length, due: selected.due, checked, skipped: selected.skipped, recalls, followups: followupVerifications }
-    if (checked.length > 0 && reminders !== null && typeof reminders.scan === 'function') {
+    const summary = { origin, at: new Date(nowMs).toISOString(), managed: managed.length, due: selected.due, checked, skipped: selected.skipped, recalls, followups: followupVerifications }
+    if (!options.immediate && checked.length > 0 && reminders !== null && typeof reminders.scan === 'function') {
       try { await reminders.scan() } catch (error) { logger?.warn?.('dsh-ghost-hive supervision reminder: ' + (error?.stack ?? error)) }
     }
-    await recoverDiagnosis(scanStartedAt)
+    if (!options.immediate) await recoverDiagnosis(scanStartedAt)
     armFallback()
-    return lastSummary
+    lastSummary = summary
+    return summary
   }
 
   function runScan(origin = 'manual', options) {
@@ -761,6 +943,7 @@ export function createSupervisionService({
     disposed = true
     disarmFallback()
     if (debounceTimer !== null) { timers.clearTimeout(debounceTimer); debounceTimer = null }
+    for (const waiter of checkSlots.waiters.splice(0)) waiter(() => {})
   }
 
   return {
@@ -769,6 +952,12 @@ export function createSupervisionService({
     settings,
     selection,
     scan: (origin, options) => runScan(origin ?? 'manual', options),
+    inspectionTargets: (options = {}) => ({
+      targets: listTargetControls(options),
+      settings: { enabled: settings.enabled !== false, overallPaused: overallPaused(), concurrency: settings.concurrency, intervalMs: settings.fallbackIntervalMs },
+    }),
+    setTargetPaused,
+    checkTargetNow,
     /** The registered manager confirms the reviewed stall in the current user turn. */
     confirmStall: async ({ issueKey, verdict, by, evidence, userInstruction, at, executorSessionId = null }) => {
       const split = issueKey.lastIndexOf('#')

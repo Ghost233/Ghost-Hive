@@ -159,3 +159,121 @@ test('InspectionHistoryPage renders retained cross-space rows, filters and raw-h
   assert.ok(!text.includes('[object Object]'), 'no object formatting leaks')
   assert.ok(!allStrings(tree).includes('undefined'), 'no undefined leak')
 })
+
+test('InspectionHistoryPage renders per-target patrol controls and wires pause, resume and immediate check', async () => {
+  const { InspectionHistoryPage, runWithStates } = loadClientFactory()
+  const t = key => key
+  const snapshot = { available: true, capacity: 1000, total: 0, totalRetained: 0, pageLimit: 20, offset: 0, spaces: [{ id: 'space-a', name: '工作', retained: 0, evicted: 0, capacity: 1000 }], records: [] }
+  const targetA = { issueKey: 'github.com/acme-org/alpha#22', role: 'executor', spaceId: 'space-a', spaceName: '工作', paused: false, enabled: true, checkable: true, inFlight: false, state: 'active', reason: null, status: 'online' }
+  const targetB = { issueKey: 'github.com/acme-org/beta#33', role: 'executor', spaceId: 'space-a', spaceName: '工作', paused: true, enabled: false, checkable: false, inFlight: false, state: 'paused', reason: 'paused', status: 'disabled' }
+  const controls = { available: true, settings: { enabled: true, overallPaused: false, concurrency: 1, intervalMs: 300000 }, targets: [targetA, targetB] }
+  const calls = []
+  const callRemote = async (method, args) => {
+    calls.push({ method, args })
+    if (method === 'inspectionSetTargetPaused') {
+      const target = controls.targets.find(item => item.issueKey === args.input.issueKey)
+      return { ok: true, target: { ...target, paused: args.input.paused, enabled: !args.input.paused, checkable: !args.input.paused, state: args.input.paused ? 'paused' : 'active' } }
+    }
+    if (method === 'inspectionCheckNow') return { ok: true, started: true, checked: { issueKey: args.input.issueKey, status: 'online' }, skipped: null, target: targetA }
+    return snapshot
+  }
+  const states = [snapshot, false, null, '', '', '', '', '', 0, 0, null, null, 'idle', null, null, null, controls, false, null, null, null]
+  const tree = runWithStates(states, () => InspectionHistoryPage({ t, callRemote, openSession: () => {}, continueInspection: async () => ({ ok: true }) }))
+  const text = allStrings(tree).join(' | ')
+  assert.ok(text.includes('inspTargetsTitle') && text.includes('inspTargetsHint'), 'target control heading and explanation render')
+  assert.ok(text.includes('github.com/acme-org/alpha#22') && text.includes('github.com/acme-org/beta#33'), 'both managed targets render')
+  assert.ok(text.includes('inspTargetActiveLabel') && text.includes('inspTargetPausedLabel'), 'per-target patrol states render')
+  assert.ok(text.includes('inspPause') && text.includes('inspResume') && text.includes('inspCheckNow'), 'pause, resume and immediate actions render')
+  assert.ok(!text.includes('[object Object]') && !allStrings(tree).includes('undefined'), 'no object or undefined leaks')
+  const buttons = []
+  const walk = node => {
+    if (node == null || typeof node !== 'object') return
+    if (Array.isArray(node)) { for (const item of node) walk(item); return }
+    if (node.props && node.props['data-target-action']) buttons.push(node)
+    if (node.children) walk(node.children)
+  }
+  walk(tree)
+  assert.equal(buttons.length, 4, 'two actions per target')
+  const rowOf = issueKey => {
+    let found = null
+    const visit = node => {
+      if (found || node == null || typeof node !== 'object') return
+      if (Array.isArray(node)) { for (const item of node) visit(item); return }
+      if (node.props && node.props['data-target-issue'] === issueKey) { found = node; return }
+      if (node.children) visit(node.children)
+    }
+    visit(tree)
+    return found
+  }
+  const activeRow = rowOf(targetA.issueKey)
+  const pausedRow = rowOf(targetB.issueKey)
+  assert.ok(activeRow && pausedRow, 'target rows carry their issue key')
+  const activeControls = []
+  const pausedControls = []
+  const controlWalk = (node, out) => { if (!node || typeof node !== 'object') return; if (Array.isArray(node)) { for (const item of node) controlWalk(item, out); return } if (node.props?.['data-target-action']) out.push(node); if (node.children) controlWalk(node.children, out) }
+  controlWalk(activeRow, activeControls)
+  controlWalk(pausedRow, pausedControls)
+  const activeToggle = activeControls.find(button => button.props['data-target-action'] === 'toggle')
+  const activeCheck = activeControls.find(button => button.props['data-target-action'] === 'check-now')
+  const pausedToggle = pausedControls.find(button => button.props['data-target-action'] === 'toggle')
+  const pausedCheck = pausedControls.find(button => button.props['data-target-action'] === 'check-now')
+  assert.equal(activeToggle.children.includes('inspPause'), true)
+  assert.equal(activeToggle.props['data-issue-key'], targetA.issueKey)
+  assert.equal(pausedToggle.children.includes('inspResume'), true)
+  assert.equal(pausedToggle.props['data-issue-key'], targetB.issueKey)
+  assert.equal(activeCheck.props.disabled, false)
+  assert.equal(pausedCheck.props.disabled, true, 'immediate check is disabled while that target is paused')
+  await activeToggle.props.onClick()
+  await pausedToggle.props.onClick()
+  await activeCheck.props.onClick()
+  assert.deepEqual(JSON.parse(JSON.stringify(calls.filter(call => call.method === 'inspectionSetTargetPaused').map(call => call.args.input))), [
+    { issueKey: targetA.issueKey, paused: true },
+    { issueKey: targetB.issueKey, paused: false },
+  ])
+  assert.deepEqual(JSON.parse(JSON.stringify(calls.filter(call => call.method === 'inspectionCheckNow').map(call => call.args.input))), [{ issueKey: targetA.issueKey }])
+})
+
+test('InspectionHistoryPage exposes per-target pause, resume and immediate check controls', () => {
+  const { InspectionHistoryPage, runWithStates } = loadClientFactory()
+  const t = key => key
+  const snapshot = {
+    available: true, capacity: 1000, total: 0, totalRetained: 0, pageLimit: 20, offset: 0, spaces: [], records: [],
+  }
+  const controls = {
+    available: true,
+    targets: [
+      { issueKey: 'github.com/acme-org/alpha#22', spaceId: 'space-a', spaceName: '工作', role: 'executor', title: 'Alpha', paused: false, enabled: true, inFlight: false, checkable: true, state: 'active', status: 'online', lastCheckedAt: null, nextDueAt: null },
+      { issueKey: 'github.com/acme-org/beta#33', spaceId: 'space-b', spaceName: '个人', role: 'review', title: 'Beta', paused: true, enabled: false, inFlight: false, checkable: false, state: 'paused', status: 'disabled', lastCheckedAt: null, nextDueAt: null },
+    ],
+  }
+  const calls = []
+  const callRemote = async (name, payload) => {
+    calls.push({ name, payload })
+    if (name === 'inspectionTargets') return controls
+    return snapshot
+  }
+  const states = [snapshot, false, null, '', '', '', '', '', 0, 0, null, null, 'idle', null, null, null, controls, null, null]
+  const tree = runWithStates(states, () => InspectionHistoryPage({ t, callRemote, openSession: () => {}, continueInspection: async () => ({ ok: true }) }))
+  const text = allStrings(tree).join(' | ')
+  assert.ok(text.includes('inspTargetsTitle'), 'target control section renders')
+  assert.ok(text.includes('github.com/acme-org/alpha#22') && text.includes('github.com/acme-org/beta#33'), 'both managed targets render')
+  assert.ok(text.includes('inspPause') && text.includes('inspResume'), 'pause and resume controls render for the matching states')
+  assert.ok(text.includes('inspCheckNow'), 'immediate check control renders')
+  assert.ok(!text.includes('[object Object]'), 'no object formatting leaks')
+  const findButtons = (node, out = []) => {
+    if (node == null || typeof node !== 'object') return out
+    if (Array.isArray(node)) { for (const item of node) findButtons(item, out); return out }
+    if (node.type === 'button') out.push(node)
+    if (node.children) findButtons(node.children, out)
+    return out
+  }
+  const buttons = findButtons(tree)
+  const inspectAlpha = buttons.find(button => allStrings(button).includes('inspCheckNow') && button.props['data-issue-key'] === 'github.com/acme-org/alpha#22')
+  assert.ok(inspectAlpha, 'immediate check button is bound to its target key')
+  inspectAlpha.props.onClick()
+  assert.ok(calls.some(call => call.name === 'inspectionCheckNow' && call.payload?.input?.issueKey === 'github.com/acme-org/alpha#22'), 'clicking immediate check calls the bound target endpoint')
+  const resumeBeta = buttons.find(button => allStrings(button).includes('inspResume') && button.props['data-issue-key'] === 'github.com/acme-org/beta#33')
+  assert.ok(resumeBeta, 'resume button is bound to its target key')
+  resumeBeta.props.onClick()
+  assert.ok(calls.some(call => call.name === 'inspectionSetTargetPaused' && call.payload?.input?.issueKey === 'github.com/acme-org/beta#33' && call.payload?.input?.paused === false), 'clicking resume calls the pause endpoint with paused=false')
+})

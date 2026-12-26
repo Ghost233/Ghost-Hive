@@ -677,6 +677,23 @@ window.__ModuleLoader__.load({
         inspRawAssistant: '监督会话',
         inspRawTools: '本轮只读工具调用',
         inspRawMeta: '原生事件 {events} 条 · 消息 {messages} 条',
+        inspTargetsTitle: '目标巡检控制',
+        inspTargetsHint: '仅控制监督巡检：暂停只停止该目标的周期与立即巡检，不取消正在运行的回合，不暂停开发会话、席位或其他工单；恢复后沿用同一原生监督会话。立即巡检与周期巡检共用并发上限，同一目标正在检查时不会重复发起。',
+        inspTargetsLoading: '读取受管目标…',
+        inspTargetsError: '加载目标巡检控制失败',
+        inspTargetsUnavailable: '生产监督服务未接入，当前不能控制目标巡检。',
+        inspTargetsEmpty: '当前可见空间没有受管巡检目标。',
+        inspTargetActiveLabel: '巡检中可用',
+        inspTargetPausedLabel: '已暂停巡检',
+        inspTargetRunningLabel: '检查进行中',
+        inspPause: '暂停巡检',
+        inspResume: '恢复巡检',
+        inspCheckNow: '立即巡检',
+        inspTargetBusy: '处理中…',
+        inspTargetPausedReceipt: '已暂停 {target} 的巡检；其他目标与开发不受影响。',
+        inspTargetResumedReceipt: '已恢复 {target} 的巡检；下次检查沿用原监督会话。',
+        inspTargetCheckedReceipt: '已完成 {target} 的立即巡检，结果已写入巡检结果。',
+        inspTargetSkippedReceipt: '{target} 本次未发起检查：{reason}',
         boardSubtitle: '默认展示全部空间的受管工单，按空间、迭代、仓库、工单展开；普通 DSH 会话不计入。所有数字均来自已接入证据，无证据时如实显示未知，不推算百分比。',
         refresh: '刷新',
         loadingBoard: '读取任务看板…',
@@ -1234,6 +1251,23 @@ window.__ModuleLoader__.load({
         inspRawAssistant: 'Supervision session',
         inspRawTools: 'Read-only tool calls in this transcript',
         inspRawMeta: '{events} native events · {messages} messages',
+        inspTargetsTitle: 'Target patrol controls',
+        inspTargetsHint: 'Controls supervision patrol only: pausing skips periodic and immediate checks for that target without cancelling an in-flight turn, pausing development sessions, seats or other issues; resuming reuses the same native supervision session. Immediate and periodic checks share the concurrency limit, and a target already being checked is never started twice.',
+        inspTargetsLoading: 'Loading managed targets…',
+        inspTargetsError: 'Failed to load target patrol controls',
+        inspTargetsUnavailable: 'The production supervision service is not connected, so target patrol controls are unavailable.',
+        inspTargetsEmpty: 'No managed patrol targets exist in the currently visible spaces.',
+        inspTargetActiveLabel: 'Patrol available',
+        inspTargetPausedLabel: 'Patrol paused',
+        inspTargetRunningLabel: 'Check in progress',
+        inspPause: 'Pause patrol',
+        inspResume: 'Resume patrol',
+        inspCheckNow: 'Inspect now',
+        inspTargetBusy: 'Working…',
+        inspTargetPausedReceipt: 'Patrol paused for {target}; other targets and development are unaffected.',
+        inspTargetResumedReceipt: 'Patrol resumed for {target}; the next check reuses the same supervision session.',
+        inspTargetCheckedReceipt: 'Immediate patrol check completed for {target}; the result is saved in inspection results.',
+        inspTargetSkippedReceipt: '{target} was not started this time: {reason}',
         boardSubtitle: 'Shows managed issues from all spaces by space, iteration, repository and issue. Ordinary DSH sessions never appear. Every number comes from connected evidence; when there is no evidence the board says unknown instead of inventing a percentage.',
         refresh: 'Refresh',
         loadingBoard: 'Loading the task board…',
@@ -3656,6 +3690,14 @@ window.__ModuleLoader__.load({
       '.hive-insp-message-role { font-size: 11.5px; font-weight: 700; color: var(--dsw-alias-label-secondary); margin-bottom: 4px; }',
       '.hive-insp-message-text { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12.5px; line-height: 1.55; }',
       '.hive-insp-note { margin: 0; font-size: 12px; color: var(--dsw-alias-label-secondary); line-height: 1.5; }',
+      '.hive-insp-controls { background: var(--dsw-alias-bg-layer-1); border: 1px solid var(--dsw-alias-border-l2); border-radius: 12px; padding: 14px; display: flex; flex-direction: column; gap: 10px; }',
+      '.hive-insp-targets { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }',
+      '.hive-insp-target { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; border: 1px solid var(--dsw-alias-border-l1); border-radius: 9px; padding: 9px 11px; }',
+      '.hive-insp-target[data-target-paused="true"] { background: var(--dsw-alias-bg-l2, var(--dsw-alias-bg-layer-2)); }',
+      '.hive-insp-target-main { display: flex; flex-direction: column; gap: 3px; min-width: 0; }',
+      '.hive-insp-target-meta { display: flex; flex-wrap: wrap; gap: 4px 10px; font-size: 12px; color: var(--dsw-alias-label-secondary); }',
+      '.hive-insp-target-state { font-weight: 600; color: var(--dsw-alias-label-primary); }',
+      '.hive-insp-target-state[data-target-state="paused"] { color: var(--dsw-alias-state-warning-primary, #b26a00); }',
       '@container (width < 720px) { .hive-insp-table thead { display: none; } .hive-insp-table, .hive-insp-table tbody, .hive-insp-table tr, .hive-insp-table td { display: block; } .hive-insp-table tr { border-bottom: 1px solid var(--dsw-alias-border-l2); padding: 6px 0; } .hive-insp-table td { border: 0; padding: 4px 10px; } .hive-insp-table td::before { content: attr(data-label) "："; font-weight: 700; color: var(--dsw-alias-label-secondary); } }',
     ].join('\n')
 
@@ -3677,6 +3719,12 @@ window.__ModuleLoader__.load({
       const [rawError, setRawError] = useState(null)
       const [busy, setBusy] = useState(null)
       const [receipt, setReceipt] = useState(null)
+      // Added after the pre-existing hooks so existing test state queues keep their positions.
+      const [targets, setTargets] = useState(null)
+      const [targetsLoading, setTargetsLoading] = useState(true)
+      const [targetsError, setTargetsError] = useState(null)
+      const [targetBusy, setTargetBusy] = useState(null)
+      const [targetReceipt, setTargetReceipt] = useState(null)
       const rawToken = useRef(0)
       useEffect(() => {
         let cancelled = false
@@ -3693,6 +3741,21 @@ window.__ModuleLoader__.load({
         })
         return () => { cancelled = true }
       }, [callRemote, spaceId, status, role, appliedKeyword, offset, refreshKey])
+      useEffect(() => {
+        let cancelled = false
+        setTargetsLoading(true)
+        setTargetsError(null)
+        callRemote('inspectionTargets', { input: {} }).then(value => {
+          if (cancelled) return
+          setTargets(value && typeof value === 'object' ? value : { available: false, targets: [], settings: null })
+          setTargetsLoading(false)
+        }, failure => {
+          if (cancelled) return
+          setTargetsError(failure?.message ?? String(failure))
+          setTargetsLoading(false)
+        })
+        return () => { cancelled = true }
+      }, [callRemote, refreshKey])
       const applyKeyword = event => {
         if (event?.preventDefault) event.preventDefault()
         setAppliedKeyword(keyword.trim())
@@ -3743,8 +3806,45 @@ window.__ModuleLoader__.load({
         } catch (failure) { setReceipt({ tone: 'error', text: `${t('inspFollowupFailed')}：${String(failure?.message ?? failure)}` }) }
         setBusy(null)
       }
+      const updateTarget = updated => {
+        if (!updated) return
+        setTargets(previous => previous && Array.isArray(previous.targets)
+          ? { ...previous, targets: previous.targets.map(item => item.issueKey === updated.issueKey ? updated : item) }
+          : previous)
+      }
+      const toggleTarget = async target => {
+        if (targetBusy !== null) return
+        const paused = !target.paused
+        setTargetBusy(target.issueKey)
+        setTargetReceipt(null)
+        try {
+          const result = await callRemote('inspectionSetTargetPaused', { input: { issueKey: target.issueKey, paused } })
+          updateTarget(result?.target)
+          setTargetReceipt({ tone: 'ok', text: t(paused ? 'inspTargetPausedReceipt' : 'inspTargetResumedReceipt').replace('{target}', target.issueKey) })
+          setRefreshKey(value => value + 1)
+        } catch (failure) {
+          setTargetReceipt({ tone: 'error', text: String(failure?.message ?? failure) })
+        }
+        setTargetBusy(null)
+      }
+      const checkTargetNow = async target => {
+        if (targetBusy !== null) return
+        setTargetBusy(target.issueKey)
+        setTargetReceipt(null)
+        try {
+          const result = await callRemote('inspectionCheckNow', { input: { issueKey: target.issueKey } })
+          updateTarget(result?.target)
+          if (result?.started) setTargetReceipt({ tone: 'ok', text: t('inspTargetCheckedReceipt').replace('{target}', target.issueKey) })
+          else setTargetReceipt({ tone: 'warn', text: t('inspTargetSkippedReceipt').replace('{target}', target.issueKey).replace('{reason}', result?.skipped?.reason ?? t('inspNone')) })
+          setRefreshKey(value => value + 1)
+        } catch (failure) {
+          setTargetReceipt({ tone: 'error', text: String(failure?.message ?? failure) })
+        }
+        setTargetBusy(null)
+      }
       const spaces = Array.isArray(snapshot?.spaces) ? snapshot.spaces : []
       const records = Array.isArray(snapshot?.records) ? snapshot.records : []
+      const targetRows = Array.isArray(targets?.targets) ? targets.targets : []
       const total = Number.isFinite(snapshot?.total) ? snapshot.total : 0
       const pages = Math.max(1, Math.ceil(total / PAGE_LIMIT))
       const page = Math.min(pages, Math.floor(offset / PAGE_LIMIT) + 1)
@@ -3760,6 +3860,31 @@ window.__ModuleLoader__.load({
         error
           ? h('div', { className: 'hive-card' }, h('p', { className: 'hive-error', role: 'alert' }, `${t('inspError')}：${error}`), h('button', { type: 'button', className: 'hive-btn', onClick: () => setRefreshKey(value => value + 1) }, t('inspRetry')))
           : null,
+        h('section', { className: 'hive-insp-controls', 'aria-label': t('inspTargetsTitle'), 'data-inspection-controls': 'true' },
+          h('div', null, h('h2', { className: 'hive-insp-section-title' }, t('inspTargetsTitle')), h('p', { className: 'hive-insp-note' }, t('inspTargetsHint'))),
+          targetsError
+            ? h('div', null, h('p', { className: 'hive-error', role: 'alert' }, `${t('inspTargetsError')}：${targetsError}`), h('button', { type: 'button', className: 'hive-btn', onClick: () => setRefreshKey(value => value + 1) }, t('inspRetry')))
+            : null,
+          targetsLoading && targets === null ? h('p', { className: 'hive-hint', role: 'status', 'aria-live': 'polite', style: { margin: 0 } }, t('inspTargetsLoading')) : null,
+          targets && targets.available === false ? h('p', { className: 'hive-hint', role: 'status', style: { margin: 0 } }, t('inspTargetsUnavailable')) : null,
+          targets && targets.available !== false && !targetsLoading && targetRows.length === 0 ? h('p', { className: 'hive-hint', role: 'status', style: { margin: 0 } }, t('inspTargetsEmpty')) : null,
+          targetRows.length > 0
+            ? h('ul', { className: 'hive-insp-targets' }, targetRows.map(target => {
+                const targetState = target.paused ? 'paused' : target.inFlight ? 'in-flight' : (target.checkable ? 'active' : (target.reason ?? target.state ?? 'waiting'))
+                const targetLabel = target.paused ? t('inspTargetPausedLabel') : target.inFlight ? t('inspTargetRunningLabel') : (target.checkable ? t('inspTargetActiveLabel') : (target.reason ?? target.state ?? statusLabel(target.status)))
+                const working = targetBusy === target.issueKey
+                return h('li', { key: target.issueKey, className: 'hive-insp-target', 'data-target-issue': target.issueKey, 'data-target-paused': target.paused ? 'true' : 'false' },
+                  h('div', { className: 'hive-insp-target-main' },
+                    h('div', { className: 'hive-insp-mono' }, target.issueKey),
+                    h('div', { className: 'hive-insp-target-meta' },
+                      target.spaceName ? h('span', null, target.spaceName) : null,
+                      h('span', { className: 'hive-insp-target-state', 'data-target-state': targetState }, targetLabel))),
+                  h('div', { className: 'hive-insp-actions' },
+                    h('button', { type: 'button', className: 'hive-btn', disabled: targetBusy !== null, 'aria-pressed': target.paused === true, 'data-issue-key': target.issueKey, 'data-target-action': 'toggle', onClick: () => toggleTarget(target) }, target.paused ? t('inspResume') : t('inspPause')),
+                    h('button', { type: 'button', className: 'hive-btn hive-btn-primary', disabled: targetBusy !== null || target.paused === true || target.checkable !== true, 'data-issue-key': target.issueKey, 'data-target-action': 'check-now', onClick: () => checkTargetNow(target) }, working ? t('inspTargetBusy') : t('inspCheckNow'))))
+              }))
+            : null,
+          targetReceipt ? h('p', { className: targetReceipt.tone === 'error' ? 'hive-error' : 'hive-hint', role: targetReceipt.tone === 'error' ? 'alert' : 'status', 'data-target-receipt': targetReceipt.tone }, targetReceipt.text) : null),
         spaces.length > 0
           ? h('div', { className: 'hive-insp-summary-wrap' }, h('h2', { className: 'hive-insp-section-title' }, t('inspSummaryTitle')), h('section', { className: 'hive-insp-summary', 'aria-label': t('inspSummaryTitle') }, spaces.map(space => h('div', { key: space.id, className: 'hive-insp-space', 'data-space-id': space.id },
               h('div', { className: 'hive-insp-space-name' }, space.name),

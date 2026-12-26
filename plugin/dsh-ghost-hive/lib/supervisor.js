@@ -888,7 +888,7 @@ export function nextStaggerDue({ dueAt, now, intervalMs = FALLBACK_INTERVAL_MS }
  * completed targets are skipped; in-flight targets never re-enter. Pure: it
  * never dispatches, cancels or writes.
  */
-export function fallbackTargets({ tasks = [], now = Date.now(), intervalMs = FALLBACK_INTERVAL_MS, longRunMs = LONG_RUN_MS, inFlight = [], limit = null, respectNextDue = false } = {}) {
+export function fallbackTargets({ tasks = [], now = Date.now(), intervalMs = FALLBACK_INTERVAL_MS, longRunMs = LONG_RUN_MS, inFlight = [], limit = null, respectNextDue = false, force = false } = {}) {
   if (!Array.isArray(tasks) || tasks.length === 0) return { due: 0, intervalMs, targets: [], skipped: [] }
   const busy = new Set(Array.isArray(inFlight) ? inFlight : [])
   const targets = []
@@ -922,8 +922,10 @@ export function fallbackTargets({ tasks = [], now = Date.now(), intervalMs = FAL
       // Anomalies may preempt their routine slot; normal active work waits for it.
       if (dueAt !== null && dueAt > now && !anomaly) { skipped.push({ issueKey, reason: 'not-due' }); continue }
     }
-    if (!triggers.newInformation && !reviewChanged && !followupPending && intervalMs <= 0) { skipped.push({ issueKey, reason: 'no-new-information' }); continue }
-    if (reasons.length === 0) reasons.push('periodic-active')
+    // An explicit immediate check (#121) of one enabled target never depends on
+    // new evidence; ordinary manual/event scans keep requiring new information.
+    if (force !== true && !triggers.newInformation && !reviewChanged && !followupPending && intervalMs <= 0) { skipped.push({ issueKey, reason: 'no-new-information' }); continue }
+    if (reasons.length === 0) reasons.push(force === true ? 'immediate' : 'periodic-active')
     targets.push({
       issueKey,
       reasons,

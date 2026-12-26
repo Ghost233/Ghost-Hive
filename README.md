@@ -91,6 +91,12 @@ T31 的独立裁定是内部接口（`lib/adjudicate.js`、`lib/adjudicate-store
 
 验证：`node --test tests/inspection-history.test.mjs tests/inspection-history-remote.test.mjs`；隔离真实 Host + Web 端到端检查见 `scripts/run-inspection-history-check.mjs`。
 
+### 单目标巡检控制（#121）
+
+「巡检结果」页签顶部列出当前可见空间的受管巡检目标，每个目标可单独暂停/恢复巡检或立即巡检，经 `hive/inspectionTargets`、`hive/inspectionSetTargetPaused`、`hive/inspectionCheckNow` 落到生产监督服务。暂停只跳过该目标的周期、事件与立即巡检，不改执行登记、开发会话、席位或其他工单；恢复保留水位线与监督会话关系，下一次检查沿用原原生监督会话。所有重叠的周期、事件与立即巡检共享同一并发槽池：选中后先同步预留目标，同一目标在检查或排队期间不会被第二次发起，全局同时进行的检查数不超过监督并发上限；全局巡检关闭时立即巡检不会发起模型请求。目标列表、暂停与立即巡检均沿用巡检历史的可见空间范围，归档/移除空间的目标不可见也不可控制。
+
+验证：`node --import <host-resolve-hooks> --test tests/inspection-control.test.mjs tests/client-factory-smoke.test.mjs`。
+
 T50b 起，模型只提出结构化建议（单独一行 `[HIVE-SUGGESTION]`，散文不当指令）。Hive 按已保存证据逐条核实：遗漏依赖只对照接管记录已声明的前置，重复执行只认同一登记内的重复身份（同一投递已占席或已成功时保留原回执，由既有稳定投递键守卫阻止第二次投递）；已核实项只交负责人走既有复核路径，优先级、需求、验收、合并、发布与扩容建议只转交负责人或用户，不自动变更任何一项。
 
 ## 全局状态入口（T42b）
