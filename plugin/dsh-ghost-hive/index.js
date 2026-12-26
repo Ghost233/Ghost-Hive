@@ -23,6 +23,7 @@ import { startIndependentReview, deliverReviewBriefing, submitReviewRound, reque
 import { createReviewAutoFix } from './lib/review/auto-fix.js'
 import { startAdjudication, submitAdjudication, createAdjudicationCoordinator, reconcilePendingAdjudications } from './lib/adjudicate.js'
 import { createAutoReviewCoordinator } from './lib/review/auto-review.js'
+import { ReviewContinuityError, assertNativeReviewContextBound, assertReviewContextBound, readReviewOutcome, reviewerContinuity } from './lib/review/continuity.js'
 import { openAdjudicationStore } from './lib/adjudicate-store.js'
 import { openExecutionPrStore } from './lib/execution-pr-store.js'
 import { openFinalCandidateStore } from './lib/final-candidate-store.js'
@@ -3386,6 +3387,9 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       if (!record) throw new Error('审查登记不存在：' + args.reviewId)
       if (record.reviewer.sessionId !== reviewerSessionId) throw new Error('本轮提交者 ' + reviewerSessionId + ' 不是登记的独立审查者 ' + record.reviewer.sessionId + '。')
       if (!canActInSpace(record.spaceId)) throw new Error('Hive 或该空间已暂停，未登记审查轮次。')
+      const reviewContext = assertReviewContextBound({ reviewStore, record, reviewerSessionId })
+      const nativeReviewerEvents = reviewContext.required ? await readSessionEvents(svc('sessionController'), reviewerSessionId, exec.signal) : []
+      const contextBoundary = assertNativeReviewContextBound({ reviewStore, record, reviewerSessionId, events: nativeReviewerEvents })
       const nativeTestRuns = await readReviewTestRuns({ record, tests: args.tests, executionStore,
         sessionController: svc('sessionController'), signal: exec.signal,
       })
@@ -3425,7 +3429,104 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
           value.resultRouting = { standalone: true, reviewId: record.id, deliveries: [], error: String(error?.message ?? error).slice(0, 500) }
         }
       }
-      return { ...value, released: settled.settled, nextStarted: settled.started }
+      return { ...value, continuity: { ...result.continuity, nativeEventConfirmed: contextBoundary.nativeEventConfirmed, nativeSeq: contextBoundary.nativeSeq }, released: settled.settled, nextStarted: settled.started }
+    },
+  }))
+  const canonicalReadPath = value => {
+    if (typeof value !== 'string' || value === '') return null
+    try { return fs.realpathSync(value) } catch { return null }
+  }
+  const reviewReadDenied = () => new ReviewContinuityError('REVIEW_READ_DENIED', '当前会话未获该审查所属真实空间、仓库与本单任务的读取授权，未返回审查内容。')
+  // Reuse the real persisted space, active repository binding, Host session
+  // listing and workspace membership. A guessed id, a caller from another
+  // space/workspace, a removed session or a same-space bystander receives the
+  // same denial without any requirement, candidate, round or briefing data.
+  const authorizeReviewRead = async (record, agent, readerStore, readerExecutionStore) => {
+    const callerSessionId = typeof agent?.id === 'string' ? agent.id : ''
+    if (callerSessionId === '' || agent?.session?.id !== callerSessionId || !agent?.session?.header) throw reviewReadDenied()
+    const space = store.getSpace(record.spaceId)
+    if (!space) throw reviewReadDenied()
+    const repo = allSpaceRepos(space).find(binding => repositoryKey(binding) === record.repoKey)
+    if (!repo) throw reviewReadDenied()
+    let listed
+    try { listed = await svc('sessionController').list({}, AbortSignal.timeout(30_000)) } catch { throw reviewReadDenied() }
+    if (!Array.isArray(listed?.items) || !listed.items.some(row => row.sessionId === callerSessionId)) throw reviewReadDenied()
+    const workspaceRegistry = svc('workspaceRegistry')
+    let authorizedBy = null
+    const intake = intakeStore.getTakeover({ repoKey: record.repoKey, number: record.number })
+    if (intake?.spaceId === record.spaceId && intake.mainSessionId === callerSessionId) {
+      try {
+        assertSpaceManagerSession({ listSpaces: () => store.listSpaces({ includeArchived: true }), workspaceRegistry, intakeStore, agent, existing: intake })
+        authorizedBy = 'manager'
+      } catch { /* another participant role may still authorize this read */ }
+    }
+    if (authorizedBy === null) {
+      const role = callerSessionId === record.reviewer.sessionId ? 'reviewer' : callerSessionId === record.executorSessionId ? 'executor' : null
+      if (role === null) throw reviewReadDenied()
+      const cwd = canonicalReadPath(agent.session.header.cwd)
+      if (cwd === null) throw reviewReadDenied()
+      const targetDirs = new Set(allSpaceRepos(space).map(binding => canonicalReadPath(binding.workspacePath)).filter(Boolean))
+      // Reuse all real worktree registrations belonging to this same space. A
+      // reviewer session created in one task worktree may be reused for a later
+      // task in the same space, while sessions attached only to another space
+      // or to arbitrary workspaces never enter this set.
+      const execution = readerExecutionStore.getById(record.executionId)
+      for (const item of readerExecutionStore.list().filter(entry => entry.spaceId === space.id)) {
+        const dir = canonicalReadPath(item.worktreePath)
+        if (dir !== null) targetDirs.add(dir)
+      }
+      for (const pathValue of [record.worktreePath, execution?.worktreePath]) {
+        const dir = canonicalReadPath(pathValue)
+        if (dir !== null) targetDirs.add(dir)
+      }
+      const workspaces = typeof workspaceRegistry?.list === 'function' ? workspaceRegistry.list() : []
+      const member = workspaces.some(ws => {
+        if (!Array.isArray(ws.sessionIds) || !ws.sessionIds.includes(callerSessionId)) return false
+        const dir = canonicalReadPath(workspaceDirectory(workspaceRegistry, ws))
+        return dir !== null && dir === cwd && targetDirs.has(dir)
+      })
+      if (!member) throw reviewReadDenied()
+      authorizedBy = role
+    }
+    const visibleReviewIds = readerStore.list().filter(item => item.spaceId === record.spaceId
+      && (authorizedBy === 'manager' || item.reviewer.sessionId === callerSessionId || item.executorSessionId === callerSessionId))
+      .map(item => item.id)
+    return { authorizedBy, callerSessionId, visibleReviewIds }
+  }
+  svc('tools').register(defineTool({
+    name: 'hive_read_review',
+    description: 'Read back exactly one registered review result by reviewId or by one explicit issue. Read-only and isolated: prior or later reviews of the same reviewer session are never merged into this result. Never grants merge authorization.',
+    parameters: {
+      reviewId: { type: 'string', description: 'Review ID returned by hive_start_issue_review; selects exactly this registration' },
+      reference: { type: 'string', description: 'Full GitHub issue reference owner/repo#N; selects that issue\'s latest review, never another issue\'s result' },
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true, properties: { review: { type: 'object', additionalProperties: true, required: true }, continuity: { type: 'object', additionalProperties: true, required: true } } },
+      render: (_args, value) => [{
+        type: 'text',
+        text: `审查结果 ${value.review.reviewId} · ${value.review.issueKey} · 候选 ${value.review.currentCandidate.commit} · 状态 ${value.review.status} · 结论 ${value.review.verdict ?? '未提交'} · 审查者 ${value.review.reviewerSessionId} · 原执行者 ${value.review.executorSessionId}。${value.continuity.reused ? '同一审查会话曾审查其他工单，仅本条登记结果有效。' : ''}`,
+      }],
+    },
+    async execute(args, exec) {
+      const hasReviewId = typeof args.reviewId === 'string' && args.reviewId.trim() !== ''
+      const hasReference = typeof args.reference === 'string' && args.reference.trim() !== ''
+      if (!hasReviewId && !hasReference) throw new Error('读回审查结果必须指定 reviewId 或 reference。')
+      const ref = hasReference ? parseIssueReference(args.reference) : null
+      // Read through the persisted ledger so a read sees the latest committed
+      // registration even when the review loop runs in an isolated peer with a
+      // shared state directory. This is still the same real Hive store file.
+      const readerStore = openReviewStore(path.join(stateDir, 'reviews.json'))
+      const readerExecutionStore = openExecutionStore(path.join(stateDir, 'executions.json'))
+      const selected = hasReviewId ? readerStore.getById(args.reviewId.trim()) : readerStore.getLatestByIssue(ref.repoKey, ref.number)
+      if (!selected) throw reviewReadDenied()
+      const access = await authorizeReviewRead(selected, exec?.agent, readerStore, readerExecutionStore)
+      const review = readReviewOutcome(readerStore, {
+        reviewId: selected.id,
+        repoKey: ref?.repoKey ?? null,
+        number: ref?.number ?? null,
+      })
+      const continuity = reviewerContinuity(readerStore, readerStore.getById(review.reviewId), { visibleReviewIds: access.visibleReviewIds })
+      return { review, continuity }
     },
   }))
   // Native instruction delivery for the review/adjudication loop: the stable

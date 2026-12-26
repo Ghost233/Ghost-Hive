@@ -9,6 +9,7 @@ import { readSessionEvents } from './execution.js'
 import { standaloneReviewSnapshot } from './standalone/model.js'
 import { assertIndependentParticipant } from './review/independence.js'
 import { allSpaceRepos } from './multi-repo.js'
+import { assertReviewContextBound, reviewContextBoundary, reviewerContinuity } from './review/continuity.js'
 
 const execFileAsync = promisify(execFile)
 const reviewChains = new Map()
@@ -508,7 +509,7 @@ export async function startIndependentReview({
     && existing.branch === execution.branch && existing.baseCommit === execution.baseCommit
     && existing.currentCandidate.commit === candidate.head
     && ['source', 'title', 'body'].every(key => existing.requirements[key] === requirements[key])) {
-    return { record: existing, independence, candidate: { commit: candidate.head, branch: candidate.branch, changedFiles } }
+    return { record: existing, independence, continuity: reviewerContinuity(reviewStore, existing), candidate: { commit: candidate.head, branch: candidate.branch, changedFiles } }
   }
 
   const record = reviewStore.start({
@@ -518,7 +519,7 @@ export async function startIndependentReview({
     standalone: intake.standalone ? standaloneReviewSnapshot(intake) : null,
     getAdjudicationByReview: adjudicationStore ? reviewId => adjudicationStore.getByReview(reviewId) : undefined,
   })
-  return { record, independence, candidate: { commit: candidate.head, branch: candidate.branch, changedFiles } }
+  return { record, independence, continuity: reviewerContinuity(reviewStore, record), candidate: { commit: candidate.head, branch: candidate.branch, changedFiles } }
 }
 
 /**
@@ -647,6 +648,7 @@ function reviewInstructionLines(record, evidence) {
   const takeoverLines = takeoverHistoryLines(record)
   const lines = [
     `[HIVE-REVIEW] 工单 ${record.issueKey}，审查登记 ${record.id}，第 ${round} 轮${evidence ? '（复审）' : ''}。`,
+    ...reviewContextBoundary(record),
     `候选 ${commit}，起点 ${record.baseCommit}，分支 ${record.branch}，工作树 ${record.worktreePath}。`,
   ]
   if (takeoverLines.length > 0) {
@@ -757,11 +759,13 @@ export async function submitReviewRound({
       throw new ReviewError('MANUAL_CHANGE_UNACKNOWLEDGED', `审查期间候选从 ${record.currentCandidate.commit} 前进到 ${candidate.head}（${drift.manualCommits.length} 个登记外提交，按人工/来源不明修改保留，未覆盖、未重置）。请先运行 acknowledgeManualChanges 登记人工变更与复验范围，再对新候选提交；失效证据不再使用。`)
     }
     const changedFiles = await changedFilesBetween(exec, candidate.path, record.baseCommit, candidate.head)
+    const continuity = assertReviewContextBound({ reviewStore, record, reviewerSessionId })
     const resolvedTests = resolveTests({ record, tests, nativeTestRuns })
     const result = reviewStore.submitRound(reviewId, { reviewerSessionId, axes, findings, tests: resolvedTests, skills, changedFiles })
     const fixInstruction = result.release || result.loopStopped ? null : buildFixInstruction(result.record, result.round)
     return {
       ...result,
+      continuity,
       fixInstruction,
       remainingRepairRounds: Math.max(0, MAX_REVIEW_ROUNDS - result.round.round),
       adjudication: result.loopStopped
