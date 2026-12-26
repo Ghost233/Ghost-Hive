@@ -17,6 +17,8 @@ import { classifyTarget, deriveLedgerCloseReceipt, buildReview, summaryOf } from
 import { classifyStandaloneTakeover, hasNonStandaloneOwnership, isBusinessRepo } from './standalone/model.js'
 import { assessDeliveryReuse, extractNewScope } from './reuse/delivery-reuse.js'
 import { deliveryIsUsable, dependencyClosure, dependencyKeysOf, hasFreshDelivery, mergeReplanBlocks, refreshedPatch, replanBlockReason, requirementDigestOf, revisionOf, staleDeliveryIds, substantiveTargets } from './replan.js'
+import { assertStandaloneRecoveryCaller } from './standalone/authority.js'
+import { assertStandaloneScene } from './standalone/scene.js'
 
 const execFileAsync = promisify(execFile)
 const recheckQueues = new WeakMap()
@@ -2234,16 +2236,37 @@ export async function executeProgressQuery({
   const ref = parseIssueReference(reference)
   const existing = intakeStore.getTakeover(ref)
   if (!existing) return { found: false, ref }
-  const callerRepos = findCallerRepos({ listSpaces, workspaceRegistry, agent })
-  const caller = callerRepos.find(entry => entry.space.id === existing.spaceId)
-  if (!caller) {
-    throw new IssueIntakeError('SPACE_ACCESS_DENIED', `当前会话不属于接管 ${ref.owner}/${ref.repo}#${ref.number} 的来源空间，拒绝跨空间查询或追加流水。`)
+  let caller
+  if (existing.standalone) {
+    // #138: a standalone issue is queryable only from its own business-repo
+    // owner / recorded originator workspace or its current execution worktree.
+    // The coordination manager/homeRepo identity is rejected before any
+    // offline reconnect or progress-query ledger write.
+    const execution = executionStore?.getByIssue?.(ref.repoKey, ref.number) ?? null
+    const actor = assertStandaloneRecoveryCaller({ listSpaces, workspaceRegistry, agent, existing, execution })
+    caller = { space: actor.space, repo: actor.repo }
+    await assertStandaloneScene({ space: actor.space, intake: existing, execution, workspaceRegistry, env, exec })
+  } else {
+    const callerRepos = findCallerRepos({ listSpaces, workspaceRegistry, agent })
+    caller = callerRepos.find(entry => entry.space.id === existing.spaceId)
+    if (!caller) {
+      throw new IssueIntakeError('SPACE_ACCESS_DENIED', `当前会话不属于接管 ${ref.owner}/${ref.repo}#${ref.number} 的来源空间，拒绝跨空间查询或追加流水。`)
+    }
   }
   // The explicit offline-reconcile command takes the same read-only path for
   // every plan shape: dependency re-check never runs before the saved episode
-  // has been reconciled.
-  const offlineResult = await runOfflineReconcile({ offline, agent, ref, intake: existing })
+  // has been reconciled. Standalone offline reconciliation additionally needs
+  // the CURRENT open native user turn, never a closed or relayed message.
+  const offlineResult = await runOfflineReconcile({ offline, agent, ref, intake: existing, requireOpen: Boolean(existing.standalone) })
   if (offlineResult) return offlineResult
+  if (existing.standalone) {
+    // A standalone offline command found only in a closed/relayed turn must not
+    // fall through into the ordinary progress-query ledger write either.
+    const rawTurnText = await readCurrentTurnUserText(agent)
+    if (matchOfflineReconcileCommand(rawTurnText, existing.repoKey + '#' + existing.number)) {
+      throw new IssueIntakeError('CURRENT_USER_TURN_REQUIRED', '独立单离线核对只接受当前未结束回合的真实用户指令；未重连、未写入进度。')
+    }
+  }
   // Best-effort live refresh of the issue lifecycle state through the existing read-only
   // entry; a failed read never blocks the read-only query itself.
   const readLiveIssueSnapshot = async () => {
@@ -2542,9 +2565,9 @@ export function incompleteExpansionNotice(plan) {
 }
 
 /** 显式离线核对（当前回合明确指令）：只读核对需求、绑定、提交与回执，不自动推进。 */
-async function runOfflineReconcile({ offline, agent, ref, intake }) {
+async function runOfflineReconcile({ offline, agent, ref, intake, requireOpen = false }) {
   if (typeof offline?.reconnect !== 'function') return null
-  const text = await readCurrentTurnUserText(agent)
+  const text = await readCurrentTurnUserText(agent, { requireOpen })
   if (!matchOfflineReconcileCommand(text, intake.repoKey + '#' + intake.number)) return null
   const report = await offline.reconnect(intake.repoKey, intake.number)
   if (!report || report.state === 'none') return null

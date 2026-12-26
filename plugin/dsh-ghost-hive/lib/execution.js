@@ -6,6 +6,7 @@ import { planManualGate, summarizeUserTurns, boardContinueAutomaticIds } from '.
 import { redactSensitiveText } from './redact.js'
 import { structuredFailureOf } from './model-limits.js'
 import { executorWakeLines } from './skills/executor-protocol.js'
+import { assertStandaloneScene } from './standalone/scene.js'
 
 const dispatchChains = new Map()
 const syncChains = new Map()
@@ -778,6 +779,54 @@ async function applyExecutionRoleModel({ executionStore, record, sessionControll
   })
 }
 
+
+/** #138: never push a second prompt while the original execution is still active. */
+async function assertOriginalExecutionQuiet({ sessionController, record, originalSessionId, signal }) {
+  const unsettled = (record?.deliveries ?? []).filter(delivery => delivery.status === 'requested' || delivery.status === 'unknown'
+    || (delivery.status !== 'rejected' && !delivery.endKind && (delivery.endSeq === null || delivery.endSeq === undefined)))
+  if (unsettled.length > 0) {
+    const error = new Error('原执行仍有未闭合投递（' + unsettled.map(item => item.id).join(', ') + '），拒绝重复派发。')
+    error.code = 'ORIGINAL_EXECUTION_UNSETTLED'
+    throw error
+  }
+  let state = null
+  try {
+    state = await sessionController.state({ sessionId: originalSessionId }, signal)
+  } catch (error) {
+    if (isSessionNotFound(error)) return
+    const wrapped = new Error('原执行会话状态不可读，无法排除仍在执行；拒绝重复派发：' + String(error?.message ?? error).slice(0, 200))
+    wrapped.code = 'ORIGINAL_EXECUTION_UNVERIFIED'
+    throw wrapped
+  }
+  if (state?.running === true) {
+    const error = new Error('原执行会话仍在运行，拒绝重复派发。')
+    error.code = 'ORIGINAL_EXECUTION_ACTIVE'
+    throw error
+  }
+  if (Array.isArray(state?.pendingInput) && state.pendingInput.length > 0) {
+    const error = new Error('原执行仍在等待回答（' + state.pendingInput.join(',') + '），拒绝重复派发。')
+    error.code = 'ORIGINAL_EXECUTION_PENDING'
+    throw error
+  }
+  if (Array.isArray(state?.queue) && state.queue.length > 0) {
+    const error = new Error('原执行会话仍有 ' + state.queue.length + ' 条排队请求，拒绝重复派发。')
+    error.code = 'ORIGINAL_EXECUTION_QUEUED'
+    throw error
+  }
+  let events = null
+  try { events = await readSessionEvents(sessionController, originalSessionId, signal) } catch (error) {
+    if (isSessionNotFound(error)) return
+    const wrapped = new Error('原执行会话日志不可读，无法排除未闭合回合；拒绝重复派发：' + String(error?.message ?? error).slice(0, 200))
+    wrapped.code = 'ORIGINAL_EXECUTION_UNVERIFIED'
+    throw wrapped
+  }
+  if (summarizeTurns(events).open === true) {
+    const error = new Error('原执行日志仍有未闭合回合，拒绝重复派发。')
+    error.code = 'ORIGINAL_EXECUTION_ROUND_OPEN'
+    throw error
+  }
+}
+
 /**
  * Dispatch one issue to a native execution Session in its registered worktree.
  * One issue dispatches serially: a retry with the same stable delivery key
@@ -852,6 +901,16 @@ export async function dispatchIssueExecution({
     }
     if (requestedDelivery === null && hasPriorDeliveries) {
       throw new Error(`省略 deliveryId 仅可重试原首条投递（${priorRecord.dispatchId}）；后续轮次必须提供新的稳定 deliveryId。`)
+    }
+    // #138: re-verify the standalone business-repo scene under the issue lock
+    // before any seat/session/prompt side effect. Unless the user explicitly
+    // requested a new session, never push onto an original execution that is
+    // still live, queued, waiting for input, open or holding unsettled deliveries.
+    if (intake?.standalone) {
+      await assertStandaloneScene({ space, intake, execution: priorRecord, workspaceRegistry, env })
+      if (!explicitNew && priorRecord?.sessionId) {
+        await assertOriginalExecutionQuiet({ sessionController, record: priorRecord, originalSessionId: originalSessionId ?? priorRecord.sessionId, signal: abort })
+      }
     }
     if (explicitNew && priorRecord?.sessionId) {
       const current = await gatherGate({ sessionController, agents, subagents, jobs, sessionId: priorRecord.sessionId, signal: abort })

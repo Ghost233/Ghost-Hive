@@ -123,7 +123,7 @@ import { bindHiveAuthorizationModelSlot, createHiveAuthorizationSelection } from
 import { registerStartAuthorizationCommand } from './lib/start/command.js'
 import { createAnswerContinuation } from './lib/inbox/answer-continuation.js'
 import { openLifecycleGate, describeInFlight, reconcileDisableWindow, settingsDigest, diffSettings, bindResumeAuthorization, manualResumeWithAuthorization, authorizeGlobalOperator } from './lib/lifecycle-gate.js'
-import { routeStandaloneReviewResult, assertStandaloneOwner, assertStandaloneReviewCaller, buildStandaloneOwnerHandoffInstruction } from './lib/standalone/index.js'
+import { routeStandaloneReviewResult, assertStandaloneOwner, assertStandaloneReviewCaller, assertStandaloneRecoveryCaller, resolveStandaloneBinding, buildStandaloneOwnerHandoffInstruction } from './lib/standalone/index.js'
 import { installRoleSkills } from './lib/skills/role-skills.js'
 import { installExecutorSkills } from './lib/skills/executor-skills.js'
 import { managerProjectMapGuidance } from './lib/manager/role-guidance.js'
@@ -3208,9 +3208,19 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       assertMainSessionHeader(agent)
       const sessionId = agent.session.id
       const registry = svc('workspaceRegistry')
+      const intakeOf = current => intakeStore.getTakeover?.({ repoKey: current.repoKey, number: current.number })
+        ?? intakeStore.listTakeovers().find(item => item.repoKey === current.repoKey && item.number === current.number) ?? null
       const spaceFor = current => {
         const space = store.getSpace(current.spaceId)
-        const repo = space && allSpaceRepos(space).find(candidate => repositoryKey(candidate) === current.repoKey)
+        if (!space) throw new Error('执行登记的空间或目标仓绑定已失效。')
+        const intake = intakeOf(current)
+        if (intake?.standalone) {
+          // Standalone recovery always resolves the bound business repo, never
+          // the coordination homeRepo or its manager identity.
+          const binding = resolveStandaloneBinding(space, intake, registry)
+          return { ...space, repo: binding.repo }
+        }
+        const repo = allSpaceRepos(space).find(candidate => repositoryKey(candidate) === current.repoKey)
         if (!repo) throw new Error('执行登记的空间或目标仓绑定已失效。')
         return { ...space, repo }
       }
@@ -3219,6 +3229,21 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
           throw new Error('原生恢复指令所在回合已变化。')
         }
         const scope = spaceFor(current)
+        const intake = intakeOf(current)
+        if (intake?.standalone) {
+          // #138: business-repo owner/origin in the exact business workspace, or
+          // the CURRENT registered execution session inside its own worktree.
+          // Space must remain active and Hive lifecycle gate was checked above.
+          const actor = assertStandaloneRecoveryCaller({
+            listSpaces: () => [store.getSpace(current.spaceId)].filter(Boolean),
+            workspaceRegistry: registry,
+            agent,
+            existing: intake,
+            execution: current,
+          })
+          if (actor.space.id !== current.spaceId) throw new Error('独立单恢复上下文与空间不一致。')
+          return { space: scope, actor }
+        }
         const primary = scope.homeRepoMode ? scope.homeRepo : scope.repo
         const managerIds = new Set(intakeStore.listTakeovers().filter(record => record.spaceId === current.spaceId && record.mainSessionId).map(record => record.mainSessionId))
         const matchingCallers = findCallerRepos({ listSpaces: () => [store.getSpace(current.spaceId)], workspaceRegistry: registry, agent })

@@ -29,6 +29,7 @@ import { execFileSync } from 'node:child_process'
 import { syncExecution, readSessionEvents, summarizeDelivery, summarizeTurns, activeJobsFor } from './execution.js'
 import { dispatchIssueExecution } from './execution.js'
 import { errorFingerprint } from './diagnostics.js'
+import { assertStandaloneScene } from './standalone/scene.js'
 
 export const RECOVERY_STATES = new Set([
   'stopped',
@@ -572,6 +573,35 @@ async function recoverIssueLocked({
   if (!intake) throw new Error('工单 ' + repoKey + '#' + number + ' 的接管记录缺失，拒绝恢复。')
   if (verifyCaller) await verifyCaller(initial)
 
+  // #138: a standalone issue is verified against its OWN business-repo workspace,
+  // bound remote and worktree before any recovery step. The coordination homeRepo
+  // or manager identity can never stand in for it. A failed scene blocks redispatch/
+  // reopen before any ledger/native mutation; inspect degrades read-only to
+  // needs-verification without sync, cancel or release.
+  let standaloneScene = null
+  if (intake.standalone) {
+    try {
+      if (typeof resolveSpace !== 'function') throw new Error('恢复动作需要业务仓空间解析器。')
+      standaloneScene = await assertStandaloneScene({
+        space: resolveSpace(initial), intake, execution: initial, workspaceRegistry, env,
+      })
+    } catch (error) {
+      if (action !== 'inspect') throw error
+      const reason = slice(error?.message ?? String(error))
+      return {
+        action,
+        issueKey: initial.issueKey,
+        standalone: { ok: false, code: error?.code ?? 'STANDALONE_SCENE_UNVERIFIED', reason },
+        classification: { state: 'needs-verification', reason: '独立单业务仓现场核对未通过：' + reason },
+        syncError: null,
+        zombieTurnRecovered: false,
+        dormantAgentRelease: false,
+        worktree: gitFacts(initial.worktreePath),
+        record: summarizeRecord(initial),
+      }
+    }
+  }
+
   // 1-3) 停稳同步、真实原生输入与回执核对复用 reconcileIssueExecution
   //      （T58b 单项错误重查与正式恢复是同一核对核心，证据口径一致）。
   const reconciled = await reconcileIssueExecution({ repoKey, number, executionStore, sessionController, agents, subagents, jobs, signal: abort })
@@ -585,6 +615,7 @@ async function recoverIssueLocked({
     dormantAgentRelease: reconciled.dormantAgentRelease,
     worktree,
     record: summarizeRecord(record),
+    ...(standaloneScene ? { standalone: standaloneScene } : {}),
   }
   if (action === 'inspect') return result
 
@@ -647,6 +678,14 @@ async function recoverIssueLocked({
   const recoverySlot = { slotId: seat.slotId, status: 'granted', spaceId: space.id, issueKey, resources: seat.resources ?? [], expiresAt: null }
 
   if (action === 'redispatch') {
+    // #138: a non-empty native queue means work is still pending; never push a
+    // second prompt on top of it even when a persisted receipt looks rejected.
+    if (intake.standalone && Array.isArray(session.queue) && session.queue.length > 0) {
+      const error = new Error('原执行会话仍有 ' + session.queue.length + ' 条排队请求，拒绝重投（已有执行仍在排队）。')
+      error.code = 'RECOVERY_EXECUTION_PENDING'
+      error.result = result
+      throw error
+    }
     // 5a) 仅持久化的原生拒绝/撤回（从未受理）可经授权重投：旧键原样保留（已关闭，
     // 永不重发），席位带证释放后用新稳定键补投；#25/#26 的原会话约束随锁传递，
     // 同步窗口内会话被替换时拒绝投递而不是自动另开。

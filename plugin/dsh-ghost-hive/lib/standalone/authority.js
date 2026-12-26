@@ -1,6 +1,10 @@
+import fs from 'node:fs'
+import path from 'node:path'
 import { assertMainSessionHeader, findCallerRepos } from '../intake.js'
 import { allSpaceRepos, repositoryKey } from '../multi-repo.js'
+import { workspaceDirectory } from '../workspace.js'
 import { StandaloneError, isBusinessRepo } from './model.js'
+import { resolveStandaloneBinding } from './scene.js'
 
 /**
  * Resolve a standalone business-repo issue to its owner authority. Management
@@ -57,4 +61,51 @@ export function assertStandaloneOwner({ listSpaces, workspaceRegistry, agent, ex
 /** Owner manages the review; the recorded ordinary initiator may also explicitly launch it for the same standalone issue. */
 export function assertStandaloneReviewCaller({ listSpaces, workspaceRegistry, agent, existing }) {
   return resolveStandaloneActor({ listSpaces, workspaceRegistry, agent, existing, allowInitiator: true })
+}
+/**
+ * Recovery/query/resume caller identity for one standalone issue. Owner and the
+ * recorded ordinary originator must still be members of the exact business-repo
+ * workspace; the registered current execution session may act only inside its
+ * own registered worktree. The coordination homeRepo session is never accepted.
+ */
+export function assertStandaloneRecoveryCaller({ listSpaces, workspaceRegistry, agent, existing, execution = null }) {
+  assertMainSessionHeader(agent)
+  if (!existing?.standalone) {
+    throw new StandaloneError('NOT_STANDALONE', '该工单不是业务仓独立单，不能按业务仓独立单路径恢复或查询。')
+  }
+  const space = listSpaces().find(item => item.id === existing.spaceId) ?? null
+  const binding = resolveStandaloneBinding(space, existing, workspaceRegistry)
+  const sessionId = agent?.session?.id
+  if (execution && typeof execution.sessionId === 'string' && execution.sessionId !== '' && execution.sessionId === sessionId) {
+    if (execution.spaceId !== existing.spaceId || execution.repoKey !== existing.repoKey || execution.number !== existing.number) {
+      throw new StandaloneError('STANDALONE_BINDING_INVALID', '执行登记与独立单业务仓 / 空间身份不一致，不能沿用原执行会话的恢复权限。')
+    }
+    const worktreePath = execution.worktreePath
+    if (typeof worktreePath !== 'string' || worktreePath.trim() === '') {
+      throw new StandaloneError('STANDALONE_WORKTREE_UNREADABLE', '当前执行会话没有登记的工作树路径，无法确认独立单现场。')
+    }
+    let canonicalWorktree = null
+    try { canonicalWorktree = fs.realpathSync(worktreePath) } catch { canonicalWorktree = null }
+    if (!canonicalWorktree) throw new StandaloneError('STANDALONE_WORKTREE_UNREADABLE', '登记工作树路径不存在或不可读，不能按当前执行会话恢复。')
+    const callerCwd = agent?.session?.header?.cwd
+    if (typeof callerCwd === 'string' && callerCwd.trim() !== '' && comparablePath(callerCwd) !== canonicalWorktree) {
+      throw new StandaloneError('STANDALONE_WORKTREE_MISMATCH', '当前执行会话的工作目录不是该独立单登记的独立工作树，拒绝恢复。')
+    }
+    const workspace = workspaceRegistry?.list?.().find(item => item.sessionIds?.includes(sessionId)) ?? null
+    const directory = workspace ? workspaceDirectory(workspaceRegistry, workspace) : null
+    if (!workspace || !directory || comparablePath(directory) !== canonicalWorktree) {
+      throw new StandaloneError('STANDALONE_WORKTREE_MISMATCH', '当前执行会话所在原生工作区不是该独立单登记的独立工作树，拒绝恢复。')
+    }
+    const recordedWorkspaceId = execution.sessions?.at(-1)?.workspaceId
+    if (recordedWorkspaceId && recordedWorkspaceId !== workspace.id) {
+      throw new StandaloneError('STANDALONE_WORKTREE_MISMATCH', '执行登记的原生工作区已变更，无法确认原工单现场。')
+    }
+    return { space: binding.space, repo: binding.repo, role: 'execution-session', sessionId, ownerId: binding.meta.ownerId, ownerSessionId: binding.meta.ownerSessionId ?? null }
+  }
+  const actor = resolveStandaloneActor({ listSpaces: () => [space], workspaceRegistry, agent, existing, allowInitiator: true })
+  return { ...actor, space: binding.space, repo: binding.repo }
+}
+
+function comparablePath(value) {
+  try { return fs.realpathSync(value) } catch { return path.resolve(value) }
 }

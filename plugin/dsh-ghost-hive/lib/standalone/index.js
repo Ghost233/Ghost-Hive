@@ -15,5 +15,6 @@ export {
   validateStandaloneOwnerHandoff,
   validateStandaloneDelivery,
 } from './model.js'
-export { resolveStandaloneActor, assertStandaloneOwner, assertStandaloneReviewCaller } from './authority.js'
+export { resolveStandaloneActor, assertStandaloneOwner, assertStandaloneReviewCaller, assertStandaloneRecoveryCaller } from './authority.js'
+export { resolveStandaloneBinding, assertStandaloneScene, assertStandaloneSceneSync } from './scene.js'
 export { resolveStandaloneResultRecipients, buildStandaloneOwnerHandoffInstruction, buildStandaloneResultInstruction, routeStandaloneReviewResult } from './result.js'

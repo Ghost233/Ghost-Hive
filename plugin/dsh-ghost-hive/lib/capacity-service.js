@@ -8,7 +8,7 @@
 // init/restart. When the native barrier provably releases a held seat, exactly one
 // waiting order is backfilled.
 import { execFileSync } from 'node:child_process'
-import { dispatchIssueExecution, syncExecution, readSessionEvents } from './execution.js'
+import { dispatchIssueExecution, syncExecution, readSessionEvents, summarizeTurns } from './execution.js'
 import { openCapacityBackfill } from './scheduler.js'
 import { evaluateOwnerArrangement, arrangementHoldOfEntry } from './owner/arrangement.js'
 import { openCapacitySettings } from './capacity-settings.js'
@@ -26,6 +26,7 @@ import { confirmationHoldOfRecord } from './coordinate.js'
 import { verifyStartAuthorization, reissueBatchStartAuthorization } from './batch-authorization.js'
 import { createInFlightAuthorizationStop, authorizationStopBlocks } from './start/in-flight-stop.js'
 import { createMessageChannel } from './messages/channel.js'
+import { resolveStandaloneBinding, assertStandaloneScene, assertStandaloneSceneSync } from './standalone/scene.js'
 
 /**
  * T44b pre-prompt capacity gate (reuses the accepted #22/T26 beforePrompt
@@ -108,6 +109,12 @@ export function createCapacityService(ctx, deps, config = {}) {
     const { allSpaceRepos, repositoryKey } = deps.multiRepo
     const space = deps.store.getSpace(record.spaceId)
     if (!space) throw new Error(`空间不存在：${record.spaceId}`)
+    if (record.standalone) {
+      // #138: standalone continuation always binds to its business repo, never
+      // the coordination homeRepo; active/owner/workspace are rechecked here too.
+      const binding = resolveStandaloneBinding(space, record, getSvc('workspaceRegistry'))
+      return { ...space, repo: binding.repo }
+    }
     const repo = allSpaceRepos(space).find(candidate => repositoryKey(candidate) === record.repoKey)
     if (!repo) throw new Error(`空间「${space.name}」未绑定工单仓库 ${record.repoKey}。`)
     if (space.homeRepoMode && (repo === space.homeRepo || repo.owner === null)) {
@@ -116,6 +123,20 @@ export function createCapacityService(ctx, deps, config = {}) {
       throw error
     }
     return { ...space, repo }
+  }
+  const resolveSpaceOption = typeof config.capacityResolveSpace === 'function' ? config.capacityResolveSpace : defaultResolveSpace
+  const boundRepoOf = (space, intake) => {
+    if (intake?.standalone) return resolveStandaloneBinding(space, intake, getSvc('workspaceRegistry')).repo
+    return space?.repo ?? space?.homeRepo ?? null
+  }
+  const assertStandaloneResumeScene = async (intake, record) => {
+    try {
+      const space = resolveSpaceOption(intake)
+      await assertStandaloneScene({ space, intake, execution: record, workspaceRegistry: getSvc('workspaceRegistry'), env: process.env })
+      return space
+    } catch (error) {
+      throw skipResume('standalone-scene-invalid', String(error?.message ?? error).slice(0, 300))
+    }
   }
 
   // Keep coordination plans visible to their business children during readiness resolution.
@@ -341,6 +362,16 @@ export function createCapacityService(ctx, deps, config = {}) {
   }
 
   function screenResume(entry, intakeRecord, executionRecord, { readOnly = false } = {}) {
+    if (intakeRecord?.standalone) {
+      // Synchronous pre-screen: reserve nothing unless the business workspace,
+      // bound remote and registered worktree still verify for this standalone issue.
+      try {
+        const space = resolveSpaceOption(intakeRecord)
+        assertStandaloneSceneSync({ space, intake: intakeRecord, execution: executionRecord, workspaceRegistry: getSvc('workspaceRegistry'), env: process.env })
+      } catch (error) {
+        return { action: 'skip', state: 'standalone-scene-invalid', reason: String(error?.message ?? error).slice(0, 300) }
+      }
+    }
     const effectiveIntake = withOwningPlan(intakeRecord, intakeStore)
     const evidence = {
       ...(resumeScreenEvidenceOf(entry, intakeRecord, executionRecord) ?? { headCommit: headCommitOf(executionRecord.worktreePath) }),
@@ -383,7 +414,7 @@ export function createCapacityService(ctx, deps, config = {}) {
       evidence.events = []
       evidence.eventsReadable = false
     }
-    const repo = space?.repo ?? space?.homeRepo ?? null
+    const repo = boundRepoOf(space, intake)
     const issue = await readIssue({
       repoPath: repo?.workspacePath ?? record.worktreePath,
       originUrl: repo?.remote?.url ?? null,
@@ -424,7 +455,7 @@ export function createCapacityService(ctx, deps, config = {}) {
     let remote
     try {
       const space = intake ? defaultResolveSpace(intake) : null
-      const bound = space?.repo ?? space?.homeRepo ?? null
+      const bound = boundRepoOf(space, intake)
       const [host, owner, repoName] = episode.repoKey.split('/')
       const issue = await readIssue({
         repoPath: bound?.workspacePath ?? execution?.worktreePath,
@@ -472,9 +503,16 @@ export function createCapacityService(ctx, deps, config = {}) {
   // skips this round (the reservation is freed by the caller's per-item cleanup);
   // notably a missing session NEVER falls through to dispatchIssueExecution's
   // 'unrecoverable' new-session path — explicit user recovery belongs to #27.
-  async function assertOriginalSessionRecoverable(record) {
+  async function assertOriginalSessionRecoverable(record, intake) {
     const n = nativeServices()
+    const standalone = Boolean(intake?.standalone)
     if (!record.sessionId || !n.sessionController) throw skipResume('session-unrecoverable', '原执行会话不可找回，不另开新会话，等待用户恢复（#27）')
+    if (standalone) {
+      if (record.manualGate?.active === true) throw skipResume('manual-held', '人工停止门闩保持中，不自动续做')
+      const unsettled = (record.deliveries ?? []).filter(delivery => delivery.status === 'requested' || delivery.status === 'unknown'
+        || (delivery.status !== 'rejected' && !delivery.endKind && (delivery.endSeq === null || delivery.endSeq === undefined)))
+      if (unsettled.length > 0) throw skipResume('execution-unsettled', '原执行仍有未闭合投递：' + unsettled.map(item => item.id).join(', '))
+    }
     let state = null
     try {
       state = await n.sessionController.state({ sessionId: record.sessionId }, AbortSignal.timeout(5000))
@@ -482,6 +520,8 @@ export function createCapacityService(ctx, deps, config = {}) {
       throw skipResume('session-unrecoverable', '原执行会话状态不可读：' + String(error?.message ?? error).slice(0, 200))
     }
     if (state?.running) throw skipResume('session-active', '原执行会话仍在运行')
+    if (standalone && Array.isArray(state?.pendingInput) && state.pendingInput.length > 0) throw skipResume('waiting-decision', '原执行仍在等待回答：' + state.pendingInput.join(','))
+    if (standalone && Array.isArray(state?.queue) && state.queue.length > 0) throw skipResume('execution-queued', '原执行会话仍有 ' + state.queue.length + ' 条排队请求')
     const listed = await n.sessionController.list({}, AbortSignal.timeout(5000))
     const row = (listed?.items ?? []).find(item => item.sessionId === record.sessionId)
     if (!row) throw skipResume('session-unrecoverable', '原生列表找不到原执行会话')
@@ -553,12 +593,14 @@ export function createCapacityService(ctx, deps, config = {}) {
         if (recall) resolveRecallMarker(record.id, 'revoked-or-held')
         throw skipResume('revoked-or-held', '工单已暂缓或范围已撤销：' + String(intake.queue.hold))
       }
-      await assertOriginalSessionRecoverable(record)
+      if (intake?.standalone) space = await assertStandaloneResumeScene(intake, record)
+      await assertOriginalSessionRecoverable(record, intake)
       // T22 最终复核：投递前用最新原生日志重算人工门。门闩（人工停止/连续
       // 只读提问）在准备期间落下时取消本轮续做；读取受阻同样等待，绝不凭
       // 旧门状态投递。
       const freshEvents = await readSessionEvents(n.sessionController, record.sessionId, AbortSignal.timeout(5000)).catch(() => null)
       if (freshEvents === null) throw skipResume('evidence-unreadable', '投递前原生日志不可读，人工门无法复核，等待')
+      if (intake?.standalone && summarizeTurns(freshEvents).open === true) throw skipResume('round-open', '原执行日志仍有未闭合回合，取消本轮续做')
       const freshGate = planManualGate({ gate: record.manualGate ?? null, turns: summarizeUserTurns(freshEvents, record.deliveries.map(delivery => delivery.id), { extraAutomaticIds: boardContinueAutomaticIds(record) }) })
       if (freshGate.changed && freshGate.gate) executionStore.update(record.id, next => { next.manualGate = freshGate.gate })
       if ((freshGate.gate ?? record.manualGate)?.active === true) {
@@ -648,7 +690,7 @@ export function createCapacityService(ctx, deps, config = {}) {
         || recheck.handoffRecall.fingerprint !== decision.fingerprint)) {
         throw skipResume('round-invalidated', '找回请求在复核期间被更改或已解析，取消本轮找回')
       }
-   }
+    }
     // T22 投递前最后一道竞争闸（在 #25 每工单锁内、原生 prompt 写入前执行）：
     // 用最新原生日志重算人工门，并识别进行中的实时人工回合；门闩落下或
     // 用户正在驾驶时取消本轮——本调度占有的席位随即释放，已运行的原生
@@ -777,7 +819,15 @@ export function createCapacityService(ctx, deps, config = {}) {
         ? ({ role }) => deps.modelForRole({ role, spaceId: intake.spaceId ?? null, repoKey: intake.repoKey ?? null })
         : null,
       beforePrompt: startAwareBeforePrompt,
-      stillAllowed,
+      stillAllowed: resume && intake.standalone ? () => {
+        const current = freshIntakeOf(intake)
+        const execution = executionStore.getByIssue(intake.repoKey, intake.number)
+        if (!current?.standalone || !execution?.branch || !execution.worktreePath || !gateOpen() || disposed || settings?.paused()) return false
+        try {
+          assertStandaloneSceneSync({ space: resolveSpaceOption(current), intake: current, execution, workspaceRegistry: getSvc('workspaceRegistry') })
+          return true
+        } catch { return false }
+      } : stillAllowed,
       // Production role-model resolution comes from the same model-settings store the
       // hive_list_models / hive_configure_model tools expose; failures must fail the
       // dispatch (seat held) instead of silently keeping the Host default.
@@ -885,7 +935,7 @@ export function createCapacityService(ctx, deps, config = {}) {
     executionStore,
     capacity: Number.isSafeInteger(config.capacity) ? config.capacity : DEFAULT_CAPACITY,
     paused: settings ? settings.paused() : false,
-    resolveSpace: typeof config.capacityResolveSpace === 'function' ? config.capacityResolveSpace : defaultResolveSpace,
+    resolveSpace: resolveSpaceOption,
     // A space without any record keeps legacy queue semantics; an existing
     // paused/archived record holds its entries, and a removed (unbound) space is
     // explicitly marked as history and never scheduled again.
