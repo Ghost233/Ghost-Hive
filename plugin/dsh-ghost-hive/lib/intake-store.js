@@ -3,6 +3,7 @@ import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { baselineFromIssue, receiptHasEvidence, sameBaselineContent } from './external-change.js'
 import { HISTORY_RETENTION_MS, isHistoryExpired } from './retention.js'
+import { validateStandaloneMetadata, validateStandaloneOwnerHandoff } from './standalone/model.js'
 
 // Activity ids are the stable part of an event id (`repoKey#number/activity/<id>`).
 // Legacy entries were addressed by array index, so the first cleanup persists that
@@ -128,6 +129,7 @@ function validateDocument(document) {
     if (record.plan !== undefined && (!record.plan || record.plan.version !== 1 || !Array.isArray(record.plan.items))) {
       throw new Error('dsh-ghost-hive: invalid intake plan')
     }
+    if (record.standalone !== undefined) validateStandaloneMetadata(record.standalone, { repoKey: record.repoKey })
     if (record.adjustments !== undefined) {
       if (!Array.isArray(record.adjustments)) throw new Error('dsh-ghost-hive: invalid intake adjustments')
       for (const adjustment of record.adjustments) {
@@ -380,7 +382,7 @@ export function openIntakeStore(filePath) {
   }
 
   /** Upsert one intake into a cloned document. Commit-time main-session invariant applies to every record. */
-  function upsert(next, { space, ref, issue, sessionId, model = null, startRequested = false, parentKey = null, role = 'root', plan = null, queue = null, claimMainSession = true }) {
+  function upsert(next, { space, ref, issue, sessionId, model = null, startRequested = false, parentKey = null, role = 'root', plan = null, queue = null, claimMainSession = true, standalone = null }) {
     const recordedMain = next.intakes.find(record => record.spaceId === space.id && record.mainSessionId)?.mainSessionId
     if (claimMainSession && recordedMain && recordedMain !== sessionId) {
       throw new IntakeStoreError('MAIN_SESSION_MISMATCH', `空间「${space.name}」的总管主会话已记录为 ${recordedMain}，请在该主会话中操作，避免从另一普通会话改认主会话。`)
@@ -412,6 +414,14 @@ export function openIntakeStore(filePath) {
         existing.issueClosedAt = issue.state === 'CLOSED' ? issue.closedAt ?? null : null
       }
       if (plan) existing.plan = mergePlan(existing.plan, plan)
+      // The first handoff keeps its initiator; only the current owner-session
+      // snapshot may be refreshed for the same owner identity.
+      if (existing.standalone && standalone && standalone.repoKey === existing.standalone.repoKey
+        && standalone.ownerId === existing.standalone.ownerId && standalone.ownerSessionId
+        && standalone.ownerSessionId !== existing.standalone.ownerSessionId) {
+        existing.standalone.ownerSessionId = standalone.ownerSessionId
+        delete existing.standalone.ownerHandoff
+      }
       if (queue) existing.queue = queueSnapshot(queue, existing.queue ?? null, now)
       return { record: structuredClone(existing), created: false, startRecorded }
     }
@@ -439,6 +449,7 @@ export function openIntakeStore(filePath) {
       parentKey: parentKey ?? null,
       role,
       ...(plan ? { plan: structuredClone(plan) } : {}),
+      ...(standalone ? { standalone: { ...structuredClone(standalone), createdAt: now } } : {}),
       ...(snapshot ? { queue: snapshot } : {}),
       takeover: { state: 'taken-over', takenOverAt: now, sessionId, model },
       startIntent: startRequested
@@ -463,13 +474,51 @@ export function openIntakeStore(filePath) {
       const record = find(ref.repoKey, ref.number)
       return record ? structuredClone(record) : undefined
     },
-    takeOver({ space, ref, issue, sessionId, model = null, startRequested = false, queue = null, claimMainSession = true }) {
+    takeOver({ space, ref, issue, sessionId, model = null, startRequested = false, queue = null, claimMainSession = true, standalone = null }) {
       // Synchronous commit-time invariant: once a space's main session is recorded, no other
       // session can overwrite it even when two readIssue calls raced before reaching the store.
       const next = structuredClone(document)
-      const result = upsert(next, { space, ref, issue, sessionId, model, startRequested, queue, claimMainSession })
+      const result = upsert(next, { space, ref, issue, sessionId, model, startRequested, queue, claimMainSession, standalone })
       commit(next)
       return result
+    },
+    /** Bind the owner's real native session after handoff without changing who initiated the standalone issue. */
+    bindStandaloneOwner({ ref, ownerId, ownerSessionId }) {
+      const existing = find(ref.repoKey, ref.number)
+      if (!existing) throw new IntakeStoreError('NOT_TAKEN_OVER', `工单 ${ref.owner}/${ref.repo}#${ref.number} 尚未被 Hive 接管。`)
+      if (!existing.standalone) throw new IntakeStoreError('NOT_STANDALONE', '该工单不是业务仓独立单，不能绑定独立单负责人会话。')
+      if (existing.standalone.ownerId !== ownerId) throw new IntakeStoreError('OWNER_IDENTITY_CHANGED', '负责人身份与独立单登记不一致，未绑定会话。')
+      if (typeof ownerSessionId !== 'string' || ownerSessionId.trim() === '') {
+        throw new IntakeStoreError('INVALID_OWNER_SESSION', '负责人原生会话 ID 不能为空。')
+      }
+      if (existing.standalone.ownerSessionId === ownerSessionId) {
+        return { changed: false, record: structuredClone(existing) }
+      }
+      const now = new Date().toISOString()
+      const next = structuredClone(document)
+      const target = next.intakes.find(item => item.id === existing.id)
+      target.standalone.ownerSessionId = ownerSessionId
+      delete target.standalone.ownerHandoff
+      appendActivity(target, { type: 'standalone-owner-bound', at: now, sessionId: ownerSessionId, ownerId, repoKey: target.repoKey })
+      target.updatedAt = now
+      commit(next)
+      return { changed: true, record: structuredClone(target) }
+    },
+    /** Persist the latest attempt/receipt for the single owner handoff under its stable native request key. */
+    recordStandaloneOwnerHandoff({ ref, receipt }) {
+      const existing = find(ref.repoKey, ref.number)
+      if (!existing) throw new IntakeStoreError('NOT_TAKEN_OVER', `工单 ${ref.owner}/${ref.repo}#${ref.number} 尚未被 Hive 接管。`)
+      if (!existing.standalone) throw new IntakeStoreError('NOT_STANDALONE', '该工单不是业务仓独立单，不能登记负责人移交回执。')
+      if (receipt?.ownerId !== existing.standalone.ownerId) throw new IntakeStoreError('OWNER_IDENTITY_CHANGED', '负责人身份与独立单登记不一致，未登记移交回执。')
+      if (existing.standalone.ownerSessionId !== receipt?.sessionId) throw new IntakeStoreError('INVALID_OWNER_SESSION', '移交回执的会话不是当前已绑定的业务仓负责人会话。')
+      const now = new Date().toISOString()
+      const normalized = validateStandaloneOwnerHandoff({ version: 1, ...structuredClone(receipt), at: typeof receipt?.at === 'string' && receipt.at !== '' ? receipt.at : now })
+      const next = structuredClone(document)
+      const target = next.intakes.find(item => item.id === existing.id)
+      target.standalone.ownerHandoff = normalized
+      target.updatedAt = now
+      commit(next)
+      return { record: structuredClone(target), handoff: structuredClone(normalized) }
     },
     takeOverPlan({ space, rootRef, rootIssue, plan, included, sessionId, model = null, startRequested = false, claimMainSession = true }) {
       const next = structuredClone(document)

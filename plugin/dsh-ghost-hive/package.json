@@ -17,6 +17,7 @@
     "lib/*.js",
     "lib/repo/*.js",
     "lib/owner/*.js",
+    "lib/standalone/*.js",
     "cordis.patch.yml",
     "locale/*.json",
     "docs",

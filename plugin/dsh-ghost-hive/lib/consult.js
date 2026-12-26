@@ -17,6 +17,7 @@ import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { allSpaceRepos, resolveRepository, repositoryKey } from './multi-repo.js'
 import { resolveOwnerConfigTarget, spaceLifecycleOf } from './store.js'
+import { isBusinessRepo } from './standalone/model.js'
 
 export class ConsultError extends Error {
   constructor(code, message) {
@@ -89,7 +90,10 @@ function ownerCharterMessage(space, repo, profile) {
   }
   const duty = profile.responsibility || '回答需求与技术咨询、分析模块边界与测试策略；可委派临时子代理做只读调查。'
   const supplement = profile.supplement ? `\n补充提示：${profile.supplement}` : ''
-  const text = `[HIVE-OWNER-CHARTER] ${JSON.stringify(charter)}\n你是仓库「${repo.repoName}」的永久负责人（同一原生会话），显示名「${profile.displayName}」。职责：${duty}${supplement}\n不直接承担正式开发、不修改主检出、不占用正式工单名额；正式新增开发工作须交空间总管通过 GitHub Issue 接管。答复每条咨询时单独输出一行 HIVE-REPLY {"consultId":"...","answer":"..."}。`
+  const standaloneDuty = isBusinessRepo(space, repo)
+    ? '本仓独立单可经用户明确指令交办：你可在本仓工作区接管该单，以业务仓负责人身份管理并发起独立审查，结果回到你；无需协调主单，不接替空间主管，也不取得其他仓库操作权。其他正式新增开发工作仍须交空间总管通过 GitHub Issue 接管。'
+    : '正式新增开发工作须交空间总管通过 GitHub Issue 接管。'
+  const text = `[HIVE-OWNER-CHARTER] ${JSON.stringify(charter)}\n你是仓库「${repo.repoName}」的永久负责人（同一原生会话），显示名「${profile.displayName}」。职责：${duty}${supplement}\n不直接承担正式开发、不修改主检出、不占用正式工单名额；${standaloneDuty}答复每条咨询时单独输出一行 HIVE-REPLY {"consultId":"...","answer":"..."}。`
   return noticeMessage(
     [{ type: 'text', text }],
     { kind: STATUS_KIND, form: 'notice', summary: `Hive 负责人身份与咨询边界：${repo.repoName}` },
@@ -641,6 +645,28 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
         if (result && result.accepted === false && result.cleared === true) throw new ConsultError('CLEARED', 'Hive 数据已清除，负责人会话创建已取消。')
         return result
       })
+    },
+    /**
+     * Ensure the permanent native owner session exists in a bound business repo
+     * before a standalone handoff is assigned to that owner. Reuses the same
+     * single-session creation, read-only preset and charter path as consultations;
+     * it never consults, dispatches work or grants development permissions.
+     */
+    ensureStandaloneOwnerSession(input) {
+      return enqueue(async opEpoch => {
+        const space = store.getSpace(input?.spaceId)
+        if (!space) throw new ConsultError('SPACE_NOT_FOUND', `空间不存在：${input?.spaceId}`)
+        const repo = allSpaceRepos(space).find(item => item.workspaceId === input?.workspaceId)
+        if (!repo || !isBusinessRepo(space, repo)) throw new ConsultError('NOT_BUSINESS_REPO', '只有已绑定的业务仓负责人可接管业务仓独立单。')
+        const { ownerSessionId, createdSession } = await ensureOwnerSessionLocked(space, repo, opEpoch)
+        rememberOwnerSession(ownerSessionId, space.id, repo)
+        assertCurrentEpoch(opEpoch)
+        persist()
+        return {
+          accepted: true, ownerSessionId, createdSession, ownerId: repo.owner.id,
+          spaceId: space.id, workspaceId: repo.workspaceId, formalSlotUsed: false,
+        }
+      }).catch(err => { if (err?.code === 'CLEARED') return { accepted: false, cleared: true, status: 'cleared' }; throw err })
     },
     spaceForOwnerSession(sessionId) {
       const id = String(sessionId ?? '')

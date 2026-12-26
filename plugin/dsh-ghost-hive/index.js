@@ -73,6 +73,7 @@ import { resolveMainTarget as resolveFinalCandidateTarget } from './lib/main-tar
 import { pauseSpace, archiveSpace, resumeSpace, unbindSpace, spaceLifecycleOf } from './lib/lifecycle.js'
 import { registerClearDataCommand } from './lib/clear-data.js'
 import { openLifecycleGate, describeInFlight, reconcileDisableWindow, settingsDigest, diffSettings, bindResumeAuthorization, manualResumeWithAuthorization, authorizeGlobalOperator } from './lib/lifecycle-gate.js'
+import { routeStandaloneReviewResult, assertStandaloneOwner, assertStandaloneReviewCaller, buildStandaloneOwnerHandoffInstruction } from './lib/standalone/index.js'
 
 export const name = 'dsh-ghost-hive'
 export const inject = ['tools', 'workspaceRegistry', 'sessionController', 'sessions', 'agents', 'permissionPresets', 'llm']
@@ -422,6 +423,15 @@ function renderExternalChange(value) {
 function renderIntake(value) {
   const { record, ref } = value
   const short = `${ref.owner}/${ref.repo}#${ref.number}`
+  const standaloneLine = record.standalone || value.standalone
+    ? `业务仓独立单：本仓负责人 ${(record.standalone ?? value.standalone).ownerId} 负责管理；来源 ${(record.standalone ?? value.standalone).initiatedBy.kind === 'repo-owner' ? '业务负责人' : '普通原生主会话'}（${(record.standalone ?? value.standalone).initiatedBy.sessionId}）；不接替空间主管，不取得其他仓库操作权。`
+    : null
+  const ownerHandoff = value.standaloneOwner ?? null
+  const ownerHandoffLine = ownerHandoff?.error
+    ? `业务仓负责人交接：未完成（${ownerHandoff.error}）`
+    : ownerHandoff?.delivery
+      ? `业务仓负责人交接：${ownerHandoff.ownerSessionId} · 回执 ${ownerHandoff.delivery.outcome}（尝试 ${ownerHandoff.delivery.attempts} 次${ownerHandoff.reused ? '；复用已有回执，未重发' : ''}）。`
+      : null
   if (value.found !== undefined) {
     if (!value.found) return `工单 ${short} 尚未被 Hive 接管；仅查询进度不创建工单或接管记录。`
     const start = record.startIntent.requested ? `已要求开工（${record.startIntent.requestedAt}）` : '未要求开工'
@@ -429,6 +439,8 @@ function renderIntake(value) {
     return [
       `工单 ${short}「${record.title}」进度：接管状态=已接管；正式开工意图=${start}。`,
       ...(record.hold?.active ? [`外部变更暂停：${record.hold.reason}（${record.hold.at}）`] : []),
+      ...(standaloneLine ? [standaloneLine] : []),
+      ...(ownerHandoffLine ? [ownerHandoffLine] : []),
       ...(record.externalReview ? [`最近外部变更核对：${record.externalReview.summary ?? record.externalReview.decision}（${record.externalReview.checkedAt}）`] : []),
       ...(record.plan ? ['', renderPlan(record.plan)] : []),
       ...(recheck ? [`依赖复核：检查 ${recheck.checked} 项，可用 ${recheck.ready}，等待 ${recheck.waiting}，无法核对 ${recheck.unknown}（只更新可用性，未扩大接管范围、未重新请求开工）。`] : []),
@@ -452,6 +464,8 @@ function renderIntake(value) {
     `链接：${record.url}`,
     `标签：${record.labels.length ? record.labels.join(', ') : '无'}`,
     `接管状态：已接管（${record.takeover.takenOverAt}，主会话 ${record.takeover.sessionId}，模型 ${record.takeover.model?.model ?? '默认'}）`,
+    ...(standaloneLine ? [standaloneLine] : []),
+    ...(ownerHandoffLine ? [ownerHandoffLine] : []),
     `正式开工意图：${record.startIntent.requested ? `已要求开工（${record.startIntent.requestedAt}，开工时模型 ${record.startIntent.model?.model ?? '默认'}）` : '未要求开工'}`,
     `范围摘录：${record.bodyExcerpt || '（正文为空）'}${record.bodyTruncated ? '（已截断）' : ''}`,
     ...(record.plan ? ['', renderPlan(record.plan)] : []),
@@ -1712,7 +1726,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       render: (_args, value) => [{ type: 'text', text: renderIntake(value) }],
     },
     async execute(args, exec) {
-      return executeTakeover({
+      const taken = await executeTakeover({
         listSpaces: () => store.listSpaces(),
         workspaceRegistry: svc('workspaceRegistry'),
         intakeStore,
@@ -1720,6 +1734,126 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         agent: exec.agent,
         reference: args.reference,
       })
+      if (!taken.standalone) return taken
+      let standaloneOwner = null
+      try {
+        // Standalone work is managed by this business repo's own owner, never by
+        // the coordination main. Gate owner creation and handoff on the same
+        // lifecycle/space check used by review start and result delivery.
+        if (!canActInSpace(taken.record.spaceId)) {
+          standaloneOwner = {
+            ownerId: taken.standalone.ownerId,
+            ownerSessionId: taken.standalone.ownerSessionId ?? null,
+            createdSession: false,
+            bound: false,
+            delivery: null,
+            reused: false,
+            gated: true,
+            error: '空间已暂停或 Hive 已停用：未创建业务仓负责人会话，也未发送移交指令；恢复后重新接管可继续移交。',
+          }
+          return { ...taken, standaloneOwner }
+        }
+        // Provision the business owner's real native session, bind it to the
+        // intake, then hand only ordinary-main originations to that owner.
+        const ensured = await consult.ensureStandaloneOwnerSession({
+          spaceId: taken.record.spaceId,
+          workspaceId: taken.standalone.workspaceId,
+        })
+        if (ensured?.accepted !== true || typeof ensured.ownerSessionId !== 'string' || ensured.ownerSessionId.trim() === '') {
+          throw new Error('业务仓负责人原生会话尚未建立，独立单暂未移交给负责人。')
+        }
+        const bound = intakeStore.bindStandaloneOwner({
+          ref: taken.ref,
+          ownerId: taken.standalone.ownerId,
+          ownerSessionId: ensured.ownerSessionId,
+        })
+        taken.record = bound.record
+        const standalone = bound.record.standalone
+        standaloneOwner = {
+          ownerId: standalone.ownerId,
+          ownerSessionId: ensured.ownerSessionId,
+          createdSession: ensured.createdSession === true,
+          bound: bound.changed,
+          delivery: null,
+          reused: false,
+        }
+        if (standalone.initiatedBy.kind === 'ordinary-main' && standalone.initiatedBy.sessionId !== ensured.ownerSessionId) {
+          const deliveryId = 'hive-standalone-owner-handoff-' + bound.record.id
+          const prior = standalone.ownerHandoff ?? null
+          const sameOwnerSession = prior?.deliveryId === deliveryId && prior?.sessionId === ensured.ownerSessionId
+          const confirmed = sameOwnerSession && (prior.outcome === 'accepted' || prior.outcome === 'observed')
+          if (confirmed) {
+            standaloneOwner.delivery = prior
+            standaloneOwner.reused = true
+          } else {
+            let observed = null
+            // Before any resend, check the durable native log/queue for the same
+            // stable request key. A receipt already observed is never duplicated.
+            if (sameOwnerSession) {
+              const proof = await probeRequest({
+                sessionController: svc('sessionController'),
+                sessionId: ensured.ownerSessionId,
+                requestId: deliveryId,
+                signal: AbortSignal.timeout(10_000),
+              })
+              if (proof.inLog || proof.inQueue) observed = prior
+            }
+            if (observed) {
+              const receipt = intakeStore.recordStandaloneOwnerHandoff({
+                ref: taken.ref,
+                receipt: {
+                  version: 1, deliveryId, ownerId: standalone.ownerId, sessionId: ensured.ownerSessionId,
+                  outcome: 'observed', detail: '确认原生会话已收到移交；复用已有回执，不重发。', attempts: observed.attempts ?? 1,
+                },
+              }).handoff
+              standaloneOwner.delivery = receipt
+              standaloneOwner.reused = true
+            } else {
+              const attempts = sameOwnerSession ? (prior.attempts ?? 0) + 1 : 1
+              // Persist the in-flight attempt before the external write; an abrupt
+              // exit leaves an unknown receipt that a later takeover probes first.
+              intakeStore.recordStandaloneOwnerHandoff({
+                ref: taken.ref,
+                receipt: {
+                  version: 1, deliveryId, ownerId: standalone.ownerId, sessionId: ensured.ownerSessionId,
+                  outcome: 'unknown', detail: '已登记移交投递，等待宿主回执。', attempts,
+                },
+              })
+              const instruction = buildStandaloneOwnerHandoffInstruction({
+                record: bound.record,
+                ownerId: standalone.ownerId,
+                ownerSessionId: ensured.ownerSessionId,
+              })
+              let delivery
+              try {
+                delivery = await deliverNativeInstruction({
+                  sessionId: ensured.ownerSessionId,
+                  deliveryId,
+                  instruction,
+                  signal: exec.signal,
+                })
+              } catch (error) {
+                delivery = { sessionId: ensured.ownerSessionId, outcome: 'unknown', detail: String(error?.message ?? error).slice(0, 500) }
+              }
+              standaloneOwner.delivery = intakeStore.recordStandaloneOwnerHandoff({
+                ref: taken.ref,
+                receipt: {
+                  version: 1, deliveryId, ownerId: standalone.ownerId, sessionId: ensured.ownerSessionId,
+                  outcome: delivery.outcome, detail: delivery.detail ?? null, attempts,
+                },
+              }).handoff
+            }
+          }
+        }
+      } catch (error) {
+        standaloneOwner = {
+          ...(standaloneOwner ?? {}),
+          ownerId: taken.standalone.ownerId,
+          ownerSessionId: taken.standalone.ownerSessionId ?? null,
+          error: String(error?.message ?? error).slice(0, 500),
+        }
+      }
+      return { ...taken, standaloneOwner }
     },
   }))
   svc('tools').register(defineTool({
@@ -2754,13 +2888,25 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       const ref = parseIssueReference(args.reference)
       const existing = intakeStore.getTakeover(ref)
       if (!existing) throw new Error(`工单 ${ref.owner}/${ref.repo}#${ref.number} 尚未被 Hive 接管，不能开始审查。`)
-      const { space } = assertSpaceManagerSession({
-        listSpaces: () => store.listSpaces(),
-        workspaceRegistry: svc('workspaceRegistry'),
-        intakeStore,
-        agent: exec.agent,
-        existing,
-      })
+      let space
+      if (existing.standalone) {
+        // A standalone review is launched by its business owner (or explicitly by
+        // the original ordinary initiator); the space-manager session is untouched.
+        space = assertStandaloneReviewCaller({
+          listSpaces: () => store.listSpaces(),
+          workspaceRegistry: svc('workspaceRegistry'),
+          agent: exec.agent,
+          existing,
+        }).space
+      } else {
+        space = assertSpaceManagerSession({
+          listSpaces: () => store.listSpaces(),
+          workspaceRegistry: svc('workspaceRegistry'),
+          intakeStore,
+          agent: exec.agent,
+          existing,
+        }).space
+      }
       if (!canActInSpace(space.id)) throw new Error('该空间已暂停或停用，未开始审查。')
       const execution = executionStore.getByIssue(ref.repoKey, ref.number)
       if (!execution) throw new Error(`工单 ${ref.owner}/${ref.repo}#${ref.number} 尚无受管执行登记，不能开始审查。`)
@@ -2795,10 +2941,20 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     },
     output: {
       schema: { type: 'object', additionalProperties: true, properties: { record: { type: 'object', additionalProperties: true, required: true }, verdict: { type: 'string', required: true } } },
-      render: (_args, value) => [{
-        type: 'text',
-        text: '审查轮次已登记：' + value.record.id + ' · 第 ' + value.round.round + ' 轮 · 结论 ' + value.verdict + ' · 剩余修复复审 ' + value.remainingRepairRounds + (value.adjudication ? ' · 已停止循环，等待独立裁定。' : value.verdict === 'pass' ? ' · 审查通过；仍需仓库规则与用户对固定候选的明确批准才能合入。' : ' · 已退回原执行者修复。'),
-      }],
+      render: (_args, value) => {
+        const routing = value.resultRouting
+        const routed = routing?.standalone
+          ? routing.error
+            ? ' · 结果回传失败：' + routing.error
+            : routing.deliveries?.length
+              ? ' · 结果回传：' + routing.deliveries.map(entry => entry.audience + '=' + entry.outcome).join('，')
+              : ' · 本轮结果未回传（' + (routing.reason ?? '无回执') + '）'
+          : ''
+        return [{
+          type: 'text',
+          text: '审查轮次已登记：' + value.record.id + ' · 第 ' + value.round.round + ' 轮 · 结论 ' + value.verdict + ' · 剩余修复复审 ' + value.remainingRepairRounds + (value.adjudication ? ' · 已停止循环，等待独立裁定。' : value.verdict === 'pass' ? ' · 审查通过；仍需仓库规则与用户对固定候选的明确批准才能合入。' : ' · 已退回原执行者修复。') + routed,
+        }]
+      },
     },
     async execute(args, exec) {
       const reviewerSessionId = typeof exec.agent?.id === 'string' ? exec.agent.id : ''
@@ -2820,7 +2976,21 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         nativeTestRuns,
         skills: Array.isArray(args.skills) ? args.skills : [],
       })
-      return { record: result.record, round: result.round, verdict: result.round.verdict, remainingRepairRounds: result.remainingRepairRounds, adjudication: result.adjudication ?? null }
+      const value = { record: result.record, round: result.round, verdict: result.round.verdict, remainingRepairRounds: result.remainingRepairRounds, adjudication: result.adjudication ?? null }
+      if (result.record.standalone) {
+        try {
+          value.resultRouting = await routeStandaloneReviewResult({
+            reviewStore,
+            listSpaces: () => store.listSpaces(),
+            workspaceRegistry: svc('workspaceRegistry'),
+            reviewId: record.id,
+            deliver: deliverStandaloneResult,
+          })
+        } catch (error) {
+          value.resultRouting = { standalone: true, reviewId: record.id, deliveries: [], error: String(error?.message ?? error).slice(0, 500) }
+        }
+      }
+      return value
     },
   }))
   // Native instruction delivery for the review/adjudication loop: the stable
@@ -2848,6 +3018,16 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   }
   const deliverNativeHandoff = ({ sessionId, role, instruction, adjudicationId }) =>
     deliverNativeInstruction({ sessionId, deliveryId: 'hive-handoff-' + adjudicationId + '-' + role, instruction })
+  // Standalone review outcomes persist and retry through stable deliveryIds. An
+  // unconfirmed prior attempt is probed in the native session before resending.
+  const deliverStandaloneResult = async ({ sessionId, deliveryId, instruction, previousOutcome, spaceId }) => {
+    if (previousOutcome === 'unknown') {
+      const proof = await probeRequest({ sessionController: svc('sessionController'), sessionId, requestId: deliveryId, signal: AbortSignal.timeout(10_000) })
+      if (proof.inLog || proof.inQueue) return { sessionId, outcome: 'observed', detail: '确认原生会话已收到回传。' }
+    }
+    if (!canActInSpace(spaceId)) return { sessionId, outcome: 'rejected', detail: 'Hive 或该空间已暂停或停用。' }
+    return deliverNativeInstruction({ sessionId, deliveryId, instruction, signal: AbortSignal.timeout(120_000) })
+  }
   const sendReviewBriefing = (reviewId, spaceId) => deliverReviewBriefing({
     reviewStore, reviewId,
     async deliver({ sessionId, deliveryId, instruction, previousOutcome }) {
@@ -2906,7 +3086,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   }))
   svc('tools').register(defineTool({
     name: 'hive_start_adjudication',
-    description: 'Open the independent adjudication for ONE stopped review (initial review plus three repair re-reviews all failed). Only the space manager Session may call. The adjudicator is checked against the native session lineage for independence from BOTH the original executor and reviewer. Never releases the result, merges, resets rounds or changes requirements.',
+    description: 'Open the independent adjudication for ONE stopped review (initial review plus three repair re-reviews all failed). The space manager Session may call, or for a business-repo standalone issue its registered repository owner. The adjudicator is checked against the native session lineage for independence from BOTH the original executor and reviewer. Never releases the result, merges, resets rounds or changes requirements.',
     parameters: {
       reference: { type: 'string', required: true, description: 'Full GitHub issue reference: owner/repo#N or https://github.com/owner/repo/issues/N' },
       reviewId: { type: 'string', required: true, description: 'Stopped review ID (status adjudication-required)' },
@@ -2920,14 +3100,27 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       const ref = parseIssueReference(args.reference)
       const existing = intakeStore.getTakeover(ref)
       if (!existing) throw new Error('工单 ' + ref.owner + '/' + ref.repo + '#' + ref.number + ' 尚未被 Hive 接管，不能开始裁定。')
-      assertSpaceManagerSession({
-        listSpaces: () => store.listSpaces(),
-        workspaceRegistry: svc('workspaceRegistry'),
-        intakeStore,
-        agent: exec.agent,
-        existing,
-      })
-      const target = resolveFinalCandidateTarget({ store, intakeStore, workspaceRegistry: svc('workspaceRegistry'), agent: exec.agent, reference: args.reference })
+      let target
+      if (existing.standalone) {
+        // Standalone review has no coordination main or saved root plan; only
+        // this business repo's current owner may open its adjudication.
+        const actor = assertStandaloneOwner({
+          listSpaces: () => store.listSpaces(),
+          workspaceRegistry: svc('workspaceRegistry'),
+          agent: exec.agent,
+          existing,
+        })
+        target = { space: actor.space, intake: existing }
+      } else {
+        assertSpaceManagerSession({
+          listSpaces: () => store.listSpaces(),
+          workspaceRegistry: svc('workspaceRegistry'),
+          intakeStore,
+          agent: exec.agent,
+          existing,
+        })
+        target = resolveFinalCandidateTarget({ store, intakeStore, workspaceRegistry: svc('workspaceRegistry'), agent: exec.agent, reference: args.reference })
+      }
       const started = await startAdjudication({
         space: target.space,
         intake: target.intake,

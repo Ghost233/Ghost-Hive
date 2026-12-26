@@ -10,6 +10,7 @@ import { countEffectiveUnlockables } from './ready-queue.js'
 import { isGithubUnavailable, reconcileOutcome } from './offline.js'
 import { classifyTarget, deriveLedgerCloseReceipt, buildReview, summaryOf } from './external-change.js'
 import { dependencyClosure, dependencyKeysOf, hasFreshDelivery, mergeReplanBlocks, refreshedPatch, replanBlockReason, requirementDigestOf, revisionOf, staleDeliveryIds, substantiveTargets } from './replan.js'
+import { classifyStandaloneTakeover, hasNonStandaloneOwnership, isBusinessRepo } from './standalone/model.js'
 
 const execFileAsync = promisify(execFile)
 const MAX_EXPANDED_ISSUES = 50
@@ -919,17 +920,33 @@ export async function executeTakeover({
     ? { items: [], ignored: [], issuesByKey: new Map(), truncated: false }
     : await expandIssueTree({ space, rootRef: ref, rootIssue: issue, readIssue, env, ghPath, exec, cache: dependencyCache })
   const plan = buildPlan({ rootRef: ref, rootIssue: issue, rootRepo, expansion, scope, rootDependency, previousQueue })
-  const hasPlan = plan.items.some(item => item.role !== 'root') || plan.ignored.length > 0 || plan.scope.mode !== 'all' || plan.truncated
-    || rootDependency.dependencies.length > 0 || rootDependency.dependenciesMissing.length > 0
+  // Dependency-only work is still one independent business issue. Only an actual
+  // batch/plan shape (children, selection, truncation) keeps the legacy plan path.
+  const structuralPlan = plan.items.some(item => item.role !== 'root') || plan.ignored.length > 0 || plan.scope.mode !== 'all' || plan.truncated
+  const hasDependencies = rootDependency.dependencies.length > 0 || rootDependency.dependenciesMissing.length > 0
+  const hasPlan = structuralPlan || hasDependencies
   const stillBound = findCallerRepos({ listSpaces, workspaceRegistry, agent }).some(entry =>
     entry.space.id === space.id && entry.repo.workspaceId === rootRepo.workspaceId && repoMatchesReference(entry.repo, ref),
   )
   if (!stillBound) throw new IssueIntakeError('WORKSPACE_MISMATCH', '核对期间原工作区绑定已失效，请重新确认。')
-  if (!hasPlan) {
+  const existing = intakeStore.getTakeover(ref)
+  const businessRepo = isBusinessRepo(space, rootRepo)
+  const parent = issue?.parent ?? null
+  const preservesExistingOwnership = hasNonStandaloneOwnership(existing)
+  if (businessRepo && parent && !preservesExistingOwnership) {
+    const parentLabel = typeof parent === 'string' ? parent : (parent?.key ?? parent?.url ?? (parent?.owner && parent?.repo && parent?.number ? `${parent.owner}/${parent.repo}#${parent.number}` : '身份不完整'))
+    throw new IssueIntakeError('STANDALONE_PARENT_REQUIRES_MANAGER', `业务仓工单 ${ref.key} 带父单（${parentLabel}）；子单须沿用主单归属，未接管父单或协调仓父单须由空间主管核实归属，不能按业务仓独立单接管或移交负责人。本次未接管、未写入任何记录。`)
+  }
+  const standalone = classifyStandaloneTakeover({ space, repo: rootRepo, sessionId, hasPlan: structuralPlan, hasParent: Boolean(parent), existing })
+  const directStandalone = Boolean(standalone) && !structuralPlan
+  if (!hasPlan || directStandalone) {
     const readiness = applyDependencyReadiness(evaluateStartConditions(rootRepo, issue), rootDependency)
-    const existing = intakeStore.getTakeover(ref)
+    // Home Repo business-repo handoffs are standalone: no coordination main or
+    // planned ownership is created. Existing non-standalone ownership is kept as-is,
+    // and a dependency-only independent issue stays on this direct path.
     const result = intakeStore.takeOver({
       space, ref, issue, sessionId, model, startRequested: instruction.startRequested, claimMainSession,
+      standalone,
       queue: {
         ready: readiness.readyToStart,
         blockers: readiness.blockers,
@@ -938,7 +955,7 @@ export async function executeTakeover({
         unlockCount: existing?.queue?.unlockCount ?? 0,
       },
     })
-    return { ...result, ...readiness, dependencies: rootDependency.dependencies, dependencyDetails: rootDependency.details, ref }
+    return { ...result, ...readiness, dependencies: rootDependency.dependencies, dependencyDetails: rootDependency.details, ref, standalone: result.record.standalone ?? null }
   }
   const included = plan.items.filter(item => item.included).map(item => ({
     item,

@@ -6,6 +6,7 @@ import { promisify } from 'node:util'
 import { REVIEW_AXES, MAX_REPAIR_ROUNDS, MAX_REVIEW_ROUNDS } from './review-store.js'
 import { inspectSceneDrift, planReverification, pausedManualChange } from './manual-change.js'
 import { readSessionEvents } from './execution.js'
+import { standaloneReviewSnapshot } from './standalone/model.js'
 
 const execFileAsync = promisify(execFile)
 const reviewChains = new Map()
@@ -308,6 +309,7 @@ export async function startIndependentReview({
     space, intake, executionId, executorSessionId: execution.sessionId,
     worktreePath: candidate.path, branch: execution.branch, baseCommit: execution.baseCommit,
     requirements, reviewer, candidateCommit: candidate.head,
+    standalone: intake.standalone ? standaloneReviewSnapshot(intake) : null,
     getAdjudicationByReview: adjudicationStore ? reviewId => adjudicationStore.getByReview(reviewId) : undefined,
   })
   return { record, independence, candidate: { commit: candidate.head, branch: candidate.branch, changedFiles } }

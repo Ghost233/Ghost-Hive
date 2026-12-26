@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
+import { validateStandaloneReviewSnapshot, validateStandaloneDelivery } from './standalone/model.js'
 
 export class ReviewStoreError extends Error {
   constructor(code, message) {
@@ -179,6 +180,17 @@ function validateDocument(document) {
     if (!record.requirements || !isNonEmptyString(record.requirements.source) || !isNonEmptyString(record.requirements.title) || !isNonEmptyString(record.requirements.body)) invalid('requirements')
     if (!record.reviewer || !isNonEmptyString(record.reviewer.sessionId)) invalid('reviewer')
     if (record.reviewer.sessionId === record.executorSessionId) invalid('reviewer equals executor')
+    if (record.standalone !== undefined) validateStandaloneReviewSnapshot(record.standalone, { repoKey: record.repoKey })
+    if (record.resultDeliveries !== undefined) {
+      if (!Array.isArray(record.resultDeliveries)) invalid('result deliveries')
+      if (!record.standalone && record.resultDeliveries.length > 0) invalid('result deliveries without standalone')
+      const deliveryIds = new Set()
+      for (const delivery of record.resultDeliveries) {
+        validateStandaloneDelivery(delivery)
+        if (deliveryIds.has(delivery.deliveryId)) invalid('duplicate result delivery')
+        deliveryIds.add(delivery.deliveryId)
+      }
+    }
     if (record.briefings !== undefined) {
       if (!Array.isArray(record.briefings)) invalid('review briefings')
       for (const briefing of record.briefings) {
@@ -328,7 +340,7 @@ export function openReviewStore(filePath) {
      * rounds and failing-test history stay untouched.
      */
     start(input) {
-      const { space, intake, executionId, executorSessionId, worktreePath, branch, baseCommit, requirements, reviewer, candidateCommit, getAdjudicationByReview } = input
+      const { space, intake, executionId, executorSessionId, worktreePath, branch, baseCommit, requirements, reviewer, candidateCommit, getAdjudicationByReview, standalone = null } = input
       if (!isNonEmptyString(executorSessionId)) throw new ReviewStoreError('EXECUTOR_REQUIRED', '缺少原执行会话，不能建立独立审查。')
       if (!reviewer || !isNonEmptyString(reviewer.sessionId)) throw new ReviewStoreError('REVIEWER_REQUIRED', '缺少独立审查者会话。')
       if (reviewer.sessionId === executorSessionId) throw new ReviewStoreError('REVIEWER_NOT_INDEPENDENT', '审查者不能是原执行会话。')
@@ -336,6 +348,7 @@ export function openReviewStore(filePath) {
         throw new ReviewStoreError('REQUIREMENTS_REQUIRED', '独立审查必须携带原始需求（来源、标题与正文），不能只凭摘要放行。')
       }
       if (!isCommit(candidateCommit)) throw new ReviewStoreError('CANDIDATE_REQUIRED', '缺少待审候选提交。')
+      if (standalone !== null) validateStandaloneReviewSnapshot(standalone, { repoKey: intake.repoKey })
       const existing = document.reviews.find(item => item.executionId === executionId && (item.status === 'in-review' || item.status === 'fix-requested'))
       if (existing) throw new ReviewStoreError('REVIEW_ALREADY_ACTIVE', `执行 ${executionId} 已有进行中的审查 ${existing.id}（${existing.status}）。`)
       const active = document.reviews.find(item => item.issueKey === `${intake.repoKey}#${intake.number}` && (item.status === 'in-review' || item.status === 'fix-requested'))
@@ -371,6 +384,7 @@ export function openReviewStore(filePath) {
         manualChanges: [],
         reverification: null,
         mergeAuthorized: false,
+        ...(standalone !== null ? { standalone: structuredClone(standalone), resultDeliveries: [] } : {}),
         createdAt: now,
         updatedAt: now,
       }
@@ -390,6 +404,24 @@ export function openReviewStore(filePath) {
       const receipt = { commit: candidateCommit, round, deliveryId, sessionId, outcome, detail, at }
       target.briefings = [...(target.briefings ?? []).filter(item => item.deliveryId !== deliveryId), receipt]
       target.updatedAt = at
+      commit(next)
+      return structuredClone(receipt)
+    },
+    /** Persist one standalone result-delivery receipt under its stable native request key. */
+    recordResultDelivery(id, entry) {
+      const existing = byId(id)
+      if (!existing.standalone) throw new ReviewStoreError('REVIEW_NOT_STANDALONE', '该审查不是业务仓独立单审查，不能登记独立单结果回传。')
+      const now = new Date().toISOString()
+      const receipt = validateStandaloneDelivery({
+        version: 1,
+        ...structuredClone(entry),
+        at: typeof entry?.at === 'string' && entry.at !== '' ? entry.at : now,
+      })
+      const next = structuredClone(document)
+      const target = next.reviews.find(item => item.id === id)
+      if (!Array.isArray(target.resultDeliveries)) target.resultDeliveries = []
+      target.resultDeliveries = [...target.resultDeliveries.filter(item => item.deliveryId !== receipt.deliveryId), receipt]
+      target.updatedAt = now
       commit(next)
       return structuredClone(receipt)
     },
