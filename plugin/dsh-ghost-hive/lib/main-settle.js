@@ -15,6 +15,7 @@ import { errorFingerprint, projectMainSettleRows } from './diagnostics.js'
 import { evaluateMergePolicy, mergePolicyForbids } from './authorization/merge-policy.js'
 import { assessJointForSettlement, evaluateJointCoverage, jointDeliveryBlocker, jointHasUnknownApplicability } from './joint/evaluate.js'
 import { verifyRepoAcceptance } from './main-acceptance.js'
+import { listPendingPostDeliveryRepairs } from './integration/post-delivery-repair.js'
 
 const execFileAsync = promisify(execFile)
 const mainSettleChains = new Map()
@@ -1300,7 +1301,7 @@ export async function settleMainIssue({
   space, intake, intakeStore, candidateStore, mainSettleStore, mergeAdapter, issueAdapter,
   issueAdapterFor = null,
   exec = execFileAsync, receiptBasis = null, receiptDeps = null, jointSource = null,
-  assertPreWrite = null, beforeClose = null,
+  assertPreWrite = null, beforeClose = null, repairStore = null,
   releaseDeployStore = null, policyStore = null, issueReader = null,
 }) {
   if (!mainSettleStore || typeof mainSettleStore.getActiveByRepo !== 'function') throw new ReleaseError('MAIN_SETTLE_STORE_REQUIRED', '缺少分仓交付登记入口。')
@@ -1323,6 +1324,22 @@ export async function settleMainIssue({
       const archiveGate = await beforeClose({ phase: 'close', receiptOnly: true, trusted, mainKey: main.key, mainNumber: main.number, acceptanceByRepo })
       if (archiveGate?.allow === false) throw new ReleaseError(archiveGate.reason ?? 'DELIVERY_ARCHIVE_PENDING', '逐仓真实交付已成功，但必要动作回执存档未就绪：' + (archiveGate.detail ?? '待补写或核实后再关主单；零重发合入、零关单。'))
     }
+    // #215: a post-delivery joint failure opens one targeted incremental repair. Until the manager verifies
+    // the new version-bound candidate/review/delivery/joint evidence, the main issue MUST stay open even if
+    // other scope checks would otherwise look complete. Original receipts are never rewritten here.
+    const holdPendingRepairs = () => {
+      const pendingRepairs = listPendingPostDeliveryRepairs(repairStore, { spaceId: space.id, mainKey: main.key, mainNumber: main.number })
+      if (!pendingRepairs.length) return null
+      const detail = pendingRepairs.map(item => item.repoKey + ' ' + item.jointId + '（' + item.status + '）').join('、')
+      if (receiptBasis) throw new ReleaseError('POST_DELIVERY_REPAIR_PENDING', 'POST_DELIVERY_REPAIR_PENDING：后置联验失败增量修复尚未经主管核对（' + detail + '）；主单保持开启，不落关单回执。')
+      const summary = persistSummary()
+      const remainingWithRepairs = [...new Set([...remaining, ...pendingRepairs.map(item => item.repoKey)])]
+      const reasons = { ...remainingReasons }
+      for (const item of pendingRepairs) reasons[item.repoKey] = 'post-delivery-repair:' + item.status
+      return { settled: false, closed: false, remaining: remainingWithRepairs, remainingReasons: reasons, pendingRepairs, summary }
+    }
+    const repairHold = holdPendingRepairs()
+    if (repairHold) return repairHold
     // Diagnostic close-attribution draft limit: lock-internal re-verification of
     // native turn, exact summary row id + fingerprint, manualGate, plan, formal
     // attribution AND the scope per-repo proof above. Every refusal throws with
@@ -1418,6 +1435,8 @@ export async function settleMainIssue({
     }
     const trustedFresh = assertTrustedMain({ space, intake, intakeStore })
     assertCompletePlan(trustedFresh)
+    const lateRepair = holdPendingRepairs()
+    if (lateRepair) return lateRepair
     // #83 minimal fix: seal LIVE per-repo summary entries instead of a stale partial
     // summary's old repos/remaining; preserve prior receipts/seal lineage, one seal save.
     const liveSummary = buildDeliverySummary({ space, intake, trusted: trustedFresh, candidateStore, mainSettleStore, persist: false, acceptanceByRepo })

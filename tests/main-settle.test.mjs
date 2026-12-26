@@ -306,6 +306,26 @@ test('#216 迭代逐仓：合入前必要记录待补时零合入，不回写封
   assert.equal(delivery.scene.mergeCalls, 0); assert.equal(delivery.scene.authenticateCalls, 0)
 })
 
+test('#215 核档期间新增后置联验失败，不写关单封条，修复核实后可继续', async () => {
+  const scene = await settleScene()
+  scene.store.saveSummary({ ...scene.summary, closeSealAt: null, closeWatermark: null, receipts: [] })
+  const args = { space: scene.space, intake: scene.intake, intakeStore: scene.intakeStore, candidateStore: scene.candidateStore, mainSettleStore: scene.store, mergeAdapter: scene.mergeAdapter, issueAdapter: scene.issueAdapter }
+  const repairs = []
+  const repairStore = { listByMain: () => repairs }
+  const pending = await settleMainIssue({ ...args, repairStore, beforeClose: async () => {
+    repairs.push({ id: 'urgent', repoKey: scene.intake.repoKey, status: 'repair-sent', jointId: 'J-late' })
+    return { allow: true }
+  } })
+  assert.equal(scene.issue.closeCount, 0)
+  assert.equal(pending.closed, false)
+  assert.equal(pending.pendingRepairs[0].repairId, 'urgent')
+  assert.equal(pending.summary.closeSealAt, null)
+  repairs.length = 0
+  const resumed = await settleMainIssue({ ...args, repairStore })
+  assert.equal(resumed.closed, true)
+  assert.equal(scene.issue.closeCount, 1)
+})
+
 test('#216 迭代逐仓：真实合入成功后回执待补不关主单，补齐后只关单不重放合入', async () => {
   const scene = await settleScene()
   scene.store.saveSummary({ ...scene.summary, closeSealAt: null, closeWatermark: null, receipts: [] })

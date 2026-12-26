@@ -19,6 +19,7 @@ import { withOwningPlan, planResume, resumeDispatchMetadata, planManualGate, sum
 import { readGitHubIssue, readGitHubSubIssuesPage } from './github-issue.js'
 import { hasUsableCompletedDelivery, recheckCompletedDependents, resumePendingExpansion } from './intake.js'
 import { createReviewAutoFix } from './review/auto-fix.js'
+import { createPostDeliveryRepairBackfill } from './integration/post-delivery-repair.js'
 import { createReviewAutoRereview } from './review/auto-rereview.js'
 import { planHandoffRecall, recallDelivered, recallBlocked, recallResolved, shouldResolveRecallState, HANDOFF_RECALL_KIND } from './supervision/handoff.js'
 import { beginOfflineWork, reconcileReconnect, reconcileOutcome, readWorktreeFacts, receiptsFromExecution, isGithubUnavailable } from './offline.js'
@@ -234,12 +235,12 @@ export function createCapacityService(ctx, deps, config = {}) {
         && item.number === intake.number && (item.spaceId ?? null) === (intake.spaceId ?? null)) ?? null
     } catch { return null }
   }
-  function startStopReason(intake) {
+  function startStopReason(intake, verifiedRepair = false) {
     if (!intake) return 'intake-missing'
     if (intake.startIntent?.requested !== true) {
       try { if (!startAuthorizationOf(intake)) return 'no-start-intent' } catch { return 'batch-unverified' }
     }
-    if (intake.issueState === 'CLOSED') return 'issue-closed'
+    if (!verifiedRepair && intake.issueState === 'CLOSED') return 'issue-closed'
     if (intake.scope?.state === 'cancelled') return 'scope-cancelled'
     if (intake.hold?.active === true || intake.queue?.hold) return 'start-held'
     return null
@@ -1216,6 +1217,7 @@ export function createCapacityService(ctx, deps, config = {}) {
     // #135: a queued review fix has priority for the newly freed seat and is
     // sent at most once; only afterward does new-issue backfill see free seats.
     if (reviewAutoFix) await reviewAutoFix.processQueue().catch(() => {})
+    if (postDeliveryRepairBackfill) await postDeliveryRepairBackfill.processQueue().catch(() => {})
     const after = runTick()
     const results = await Promise.all(after.pending)
     return { released, lifted, granted: after.granted ?? [], occupied: after.occupied ?? null, results }
@@ -1363,16 +1365,40 @@ export function createCapacityService(ctx, deps, config = {}) {
   const reviewAutoRereview = reviewStore && typeof reviewStore.list === 'function'
     ? createReviewAutoRereview({ reviewPool, reviewStore, executionStore, intakeStore, nativeServices, canAct: reviewCanAct })
     : null
+  // #215 incremental post-delivery repair backfill: same real capacity snapshot/plan, lifecycle
+  // gate and settle observation. Queued repairs resume automatically when capacity frees or start
+  // authorization is restored; never re-record failures or bypass planCapacity/intake/path gates.
+  const postDeliveryRepairBackfill = deps.postDeliveryRepairStore && typeof deps.postDeliveryRepairStore.list === 'function'
+    ? createPostDeliveryRepairBackfill({
+        repairStore: deps.postDeliveryRepairStore,
+        verifiedRepairClose: deps.verifiedRepairClose,
+        executionStore,
+        intakeStore,
+        worktreeStore: deps.worktreeStore ?? null,
+        startAuthorizationStore: deps.startAuthorizationStore ?? config.startAuthorizationStore ?? null,
+        nativeServices,
+        capacityBackfill,
+        paused: () => settings?.paused() === true,
+        canAct: reviewCanAct,
+        onTrackSession: sessionId => { managedSessions.add(sessionId) },
+        onDelivered: ({ sessionId }) => {
+          if (typeof sessionId !== 'string' || sessionId === '') return
+          managedSessions.add(sessionId)
+          if (hasNative) settleManaged(sessionId)
+        },
+      })
+    : null
   async function drainReviewQueue() {
     if (disposed || !gateOpen() || settings?.paused()) return
     if (reviewAutoFix) await reviewAutoFix.processQueue().catch(() => {})
+    if (postDeliveryRepairBackfill) await postDeliveryRepairBackfill.processQueue().catch(() => {})
     if (reviewAutoRereview && !disposed && gateOpen() && !settings?.paused()) await reviewAutoRereview.processPending().catch(() => {})
   }
 
   const capacityService = {
     backfill: capacityBackfill,
-    canContinueHandover(record) {
-      if (disposed || !gateOpen() || settings.paused() || startStopReason(record) || record.startIntent?.revoked) return false
+    canContinueHandover(record, verifiedRepair = false) {
+      if (disposed || !gateOpen() || settings.paused() || startStopReason(record, verifiedRepair) || record.startIntent?.revoked) return false
       if (!handoffOf(record)) return record.startIntent?.requested === true
       const check = confirmationOf?.({ record, records: intakeStore.listTakeovers() })
       return startAuthorizationOf(record) && check?.allowed === true && check.authorized === true
@@ -1380,6 +1406,7 @@ export function createCapacityService(ctx, deps, config = {}) {
     messageChannel,
     reviewAutoFix,
     reviewAutoRereview,
+    postDeliveryRepairBackfill,
     // Called only by the user-owned /hive-start-auth command handler. Never a model-visible tool.
     notifyStartAuthorizationChanged() {
       const stopScheduled = scheduleStartAuthorizationStop()

@@ -226,6 +226,7 @@ export async function organizeRepoFormalDelivery({
   space, intake, intakeStore, candidateStore, reviewStore = null, mainSettleStore, mergeAdapter, issueAdapter,
   exec = execFileAsync, agent, workspaceRegistry, sessionController, signal = undefined,
   authorizationStore = null, authorizeMergeModel = null, policyIssueKey = null, jointSource = null,
+  repairStore = null,
   repo = null, candidate = null, candidates = null,
   sync = null, syncRequired = undefined, incompatibilities = null,
   reloadSpace = null, assertActive = null,
@@ -426,9 +427,32 @@ export async function organizeRepoFormalDelivery({
       return
     }
 
-    // Already-delivered repository: never re-approve or replay; read-only proof via deliverApprovedRepo.
+    // Already-delivered repository: normally prove read-only and never replay. #215 exception: ONLY when
+    // this repo has an active post-delivery repair whose passed re-review produced a changed source
+    // candidate, the current prepared final candidate is a NEW PR (old merged PR retained), and a fresh
+    // authorization/policy evaluation succeeds below, this repo alone may be delivered again.
     const existing = mainSettleStore.getActiveByRepo({ spaceId: space.id, mainKey: main.key, mainNumber: main.number, repoKey })
-    if (existing?.status === 'delivered' && !existing.pendingWrite) {
+    let repairRedelivery = null
+    if (existing?.status === 'delivered' && !existing.pendingWrite && repairStore && typeof repairStore.list === 'function') {
+      const deliveredOld = mainSettleStore.getById?.(existing.id) ?? existing
+      if (candidateRecord?.status === 'prepared' && candidateRecord.headCommit !== existing.approval?.candidateCommit
+        && candidateRecord.pr?.number && candidateRecord.pr.number !== existing.pr?.number) {
+        for (const repair of repairStore.list()) {
+          if (repair.spaceId !== space.id || repair.mainKey !== main.key || repair.mainNumber !== main.number || repair.repoKey !== repoKey) continue
+          if (repair.status !== 'review-passed') continue
+          const reviewedCommit = repair.candidate?.commit ?? null
+          if (!reviewedCommit || reviewedCommit === repair.original?.candidateCommit) continue
+          const source = (candidateRecord.sources ?? []).find(item => item.candidateCommit === reviewedCommit && (repair.review?.reviewId ? item.reviewId === repair.review.reviewId : false))
+          if (!source) continue
+          const sourceReview = reviewStore?.getById?.(source.reviewId) ?? null
+          if (!sourceReview || sourceReview.status !== 'passed' || sourceReview.currentCandidate?.commit !== reviewedCommit) continue
+          if (repair.review?.reviewId && sourceReview.id !== repair.review.reviewId) continue
+          repairRedelivery = { repair, sourceReview, oldDeliveryId: existing.id, oldPrNumber: existing.pr?.number ?? null }
+          break
+        }
+      }
+    }
+    if (existing?.status === 'delivered' && !existing.pendingWrite && !repairRedelivery) {
       try {
         const result = await deliverApprovedRepo({
           space, intake, intakeStore, repoKey, candidateStore, reviewStore, mainSettleStore,
@@ -557,7 +581,8 @@ export async function organizeRepoFormalDelivery({
           deliveredRepoKeys.add(repoKey)
         } else emit({
           status: 'delivered', code: result.reused ? 'ALREADY_DELIVERED' : 'DELIVERED',
-          delivered: true, reused: Boolean(result.reused),
+          delivered: true, reused: Boolean(result.reused), repairRedelivery: Boolean(repairRedelivery),
+          previousDeliveryId: repairRedelivery?.oldDeliveryId ?? null, previousPrNumber: repairRedelivery?.oldPrNumber ?? null,
           candidateCommit: record.approval.candidateCommit, deliveryId: record.id, prNumber: record.pr?.number ?? null,
           mergeCommit: record.delivery?.headAfter ?? record.delivery?.head ?? null, deliveryKind: 'merge',
           reason: annotated.archivePending ? '真实合入已确认，未重放；必要动作回执尚未存档，待补写后再交付验收。' : (result.reused ? '已合入，读回核实回执，未重放。' : '合入并读回证明通过。'),
@@ -574,7 +599,7 @@ export async function organizeRepoFormalDelivery({
     } catch (error) {
       const code = errorCode(error)
       if (AUTHORITY_STOP_CODES.has(code)) throw error
-      if ((code === 'MERGE_FORBIDDEN_BY_POLICY' || code === 'MERGE_POLICY_CONFIRM_REQUIRED') && existing?.status === 'approved') {
+      if ((code === 'MERGE_FORBIDDEN_BY_POLICY' || code === 'MERGE_POLICY_CONFIRM_REQUIRED') && existing?.status === 'approved' && !repairRedelivery) {
         mainSettleStore.hold(existing.id, { code, detail: String(error?.message ?? error).slice(0, 500) })
       }
       emit({
@@ -611,7 +636,7 @@ export async function organizeRepoFormalDelivery({
       await preWriteAuthority('settle-pre', null)
       settlement = await settleMainIssue({
         space, intake, intakeStore, candidateStore, mainSettleStore, mergeAdapter, issueAdapter,
-        exec, jointSource, releaseDeployStore, policyStore, issueReader,
+        exec, jointSource, repairStore, releaseDeployStore, policyStore, issueReader,
         assertPreWrite: () => preWriteAuthority('close-main-seal', null),
         beforeClose,
       })

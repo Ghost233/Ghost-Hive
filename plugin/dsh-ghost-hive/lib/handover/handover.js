@@ -360,7 +360,7 @@ export async function handoverIssueExecution(options = {}) {
     const verification = await verifyHandoverScene({
       record, intake, worktreeStore, reviewStore, sessionController, checkIssueFresh: options.checkIssueFresh ?? null, abort,
     })
-    if (verification.issue.fresh?.value?.state === 'CLOSED') throw new HandoverError('ISSUE_CLOSED_ON_GITHUB', '写前核对发现原单已关闭，拒绝交接。')
+    if (verification.issue.fresh?.value?.state === 'CLOSED' && !verification.issue.fresh.value.repairId) throw new HandoverError('ISSUE_CLOSED_ON_GITHUB', '写前核对发现原单已关闭，拒绝交接。')
     if (!verification.scenePreserved) throw new HandoverError('HANDOVER_SCENE_MISMATCH', `原单现场无法沿用：${verification.worktree.reasons.join('；') || '分支或工作树已偏离登记'}。`, { verification })
     if (verification.oldSession.stoppedOnIssue === false) throw new HandoverError('HANDOVER_OLD_EXECUTOR_ACTIVE', `原执行会话 ${fromSessionId} 仍在操作本单（开放投递 ${verification.progress.openDeliveries.join(',') || '无'}；旧会话 A 活动=${String(verification.oldSession.activeA)}）；未转交，保留原归属。`, { verification })
     if (kind === 'owner-transfer' && verification.oldSession.stoppedOnIssue !== true) throw new HandoverError('HANDOVER_OLD_ACTIVITY_UNKNOWN', `无法从原生证据核实原执行会话 ${fromSessionId} 已停止本单；owner-transfer 不抢占，保留原归属。`, { verification })

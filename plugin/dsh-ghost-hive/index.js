@@ -56,6 +56,8 @@ import { authorizeOwnerRepoAction, authorizeRepoToolCall, callerSessionId } from
 import { handbackJointEvidence, resolveJointMain } from './lib/joint/handback.js'
 import { organizeOwnerIntegration } from './lib/integration/owner-organizer.js'
 import { organizeRepoFormalDelivery } from './lib/integration/owner-delivery.js'
+import { openPostDeliveryRepairStore } from './lib/integration/post-delivery-repair-store.js'
+import { openPostDeliveryRepair, assessPostDeliveryRepair, verifyPostDeliveryRepair, listPendingPostDeliveryRepairs, dispatchPostDeliveryRepair, syncPostDeliveryRepairsAfterHandover, syncPostDeliveryRepairReviews } from './lib/integration/post-delivery-repair.js'
 import { openMergeConflictStore } from './lib/merge-conflict-store.js'
 import { decideMergeConflict, resolveMergeConflict } from './lib/merge-conflict.js'
 import { reviewEvidenceGate } from './lib/review.js'
@@ -92,7 +94,8 @@ import { createDiagnosisService, resolveDiagnosisConfig } from './lib/diagnosis.
 import { generateSpaceReport, authorizeReportCaller } from './lib/report.js'
 import { createPeriodicReportService, normalizeIntervalMinutes, matchPeriodicInstruction, filterStatusForCaller } from './lib/periodic-report.js'
 import { createDiscoveryService, createGhDiscoveryAdapter, matchDiscoveryInstruction, matchDiscoveryModeInstruction, startDiscoveryLoop } from './lib/discover/index.js'
-import { parseIssueReference, readCurrentTurnUserText, readGitHubIssue, createGitHubIssue, closeGitHubIssue, analyzeRecoveryInstruction } from './lib/github-issue.js'
+import { parseIssueReference, readCurrentTurnUserText, readGitHubIssue, readIssueCloseEvents, createGitHubIssue, closeGitHubIssue, analyzeRecoveryInstruction } from './lib/github-issue.js'
+import { classifyClose, deriveLedgerCloseReceipt } from './lib/external-change.js'
 import { openInboxReadStore } from './lib/inbox-reads.js'
 import { RETENTION_SWEEP_MS, sweepHistory } from './lib/retention.js'
 import { createDecisionService } from './lib/decisions.js'
@@ -998,6 +1001,8 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   const executionPrStore = openExecutionPrStore(path.join(stateDir, 'execution-prs.json'))
   const candidateStore = openFinalCandidateStore(path.join(stateDir, 'final-candidates.json'))
   const mainSettleStore = openMainSettleStore(path.join(stateDir, 'main-settles.json'))
+  // #215 local post-delivery incremental repair ledger (append-only; original delivery receipts stay untouched).
+  const postDeliveryRepairStore = openPostDeliveryRepairStore(path.join(stateDir, 'post-delivery-repairs.json'))
   const finalMergeStore = openFinalMergeStore(path.join(stateDir, 'final-merges.json'))
   const releaseStore = openReleaseStore(path.join(stateDir, 'release-prs.json'))
   const jointSource = openJointSource({ agreementsFile: path.join(stateDir, 'joint-agreements.json'), evidenceFile: path.join(stateDir, 'joint-evidence.json') })
@@ -1890,6 +1895,8 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       executionStore,
       reviewStore,
       worktreeStore,
+      postDeliveryRepairStore, verifiedRepairClose,
+      startAuthorizationStore,
       iterationStore,
       offlineStore,
       arrangementStore,
@@ -2063,7 +2070,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   let ownerHandoverStartup = null
   registerHostEntry('dsh-ghost-hive', {
     store, intakeStore, executionStore, worktreeStore, reminders, eventNotifications, onboardingStore, modelSettings,
-    mergeStore, settleStore, iterationStore, exchange, reviewStore, executionPrStore, candidateStore, mainSettleStore, finalMergeStore, reworkStore,
+    mergeStore, settleStore, iterationStore, exchange, reviewStore, executionPrStore, candidateStore, mainSettleStore, finalMergeStore, reworkStore, postDeliveryRepairStore,
     deliveryReuse,
     get capacityBackfill() { return capacity.capacityBackfill },
     get capacityService() { return capacity.capacityService },
@@ -3552,16 +3559,38 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     },
   }))
 
-  function assertCurrentHandover(ref, existing, execution, agent, kind) {
+  async function verifiedRepairClose(record, repair, issue = null) {
+    if (!repair || repair.spaceId !== record.spaceId || repair.repoKey !== record.repoKey || repair.responsibility.executionId !== record.id) return false
+    const receipt = deriveLedgerCloseReceipt({ record, integrationSettleStore: settleStore, integrationMergeStore: mergeStore })
+    if (!receipt) return false
+    const repo = allSpaceRepos(store.getSpace(record.spaceId)).find(item => repositoryKey(item) === record.repoKey)
+    if (!repo) return false
+    const ref = parseIssueReference('https://' + record.repoKey + '/issues/' + record.number)
+    const args = { repoPath: repo.workspacePath, originUrl: repo.remote?.url ?? null, ref }
+    const current = issue ?? await readGitHubIssue(args)
+    if (current.state !== 'CLOSED' || !current.closedAt) return false
+    const events = await readIssueCloseEvents(args)
+    if (classifyClose({ key: record.issueKey, current, events, receipt }).source !== 'hive-receipt') return false
+    return repairIsCurrent(record, repair)
+  }
+  function repairIsCurrent(record, repair) {
+    if (!repair) return false
+    const main = intakeStore.getTakeover({ repoKey: repair.mainKey, number: repair.mainNumber })
+    return main?.spaceId === record.spaceId && main.issueState === 'OPEN' && !main.hold?.active && !main.queue?.hold
+      && listPendingPostDeliveryRepairs(postDeliveryRepairStore, repair).some(item => item.repairId === repair.id)
+  }
+
+  function assertCurrentHandover(ref, existing, execution, agent, kind, closedRepair = null) {
+    const repairActive = repairIsCurrent(execution, closedRepair)
     const current = intakeStore.getTakeover(ref)
     const live = executionStore.getByIssue(ref.repoKey, ref.number)
     if (!current || current.id !== existing.id || current.spaceId !== existing.spaceId || !canActInSpace(current.spaceId)
-      || current.issueState === 'CLOSED' || current.scope?.state === 'cancelled' || current.hold?.active || current.queue?.hold
+      || (current.issueState === 'CLOSED' && !repairActive) || current.scope?.state === 'cancelled' || current.hold?.active || current.queue?.hold
       || current.startIntent?.revoked || !live || live.id !== execution.id || live.sessionId !== execution.sessionId
       || live.branch !== execution.branch || live.worktreePath !== execution.worktreePath || live.manualGate?.active || live.authorizationStop?.active) {
       throw new Error('交接期间工单、执行归属或授权发生变化，未投递接任指令。')
     }
-    if (!capacity.capacityService?.canContinueHandover(current)) throw new Error('工单缺少有效开工授权、交办确认或当前已暂停，不投递接任指令。')
+    if (!capacity.capacityService?.canContinueHandover(current, repairActive)) throw new Error('工单缺少有效开工授权、交办确认或当前已暂停，不投递接任指令。')
     authorizeHandoverActor({
       listSpaces: () => store.listSpaces(), workspaceRegistry: svc('workspaceRegistry'),
       intakeStore, agent, existing: current, kind, execution: live,
@@ -3611,8 +3640,9 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       })
       if (!canActInSpace(space.id)) throw new Error('该空间已暂停或停用，未执行执行者交接。')
       if (!execution) throw new Error(`工单 ${ref.owner}/${ref.repo}#${ref.number} 尚无受管执行登记，不能交接。`)
-      return handoverIssueExecution({
-        assertCurrent: () => assertCurrentHandover(ref, existing, execution, exec.agent, kind),
+      let closedRepair = null
+      const moved = await handoverIssueExecution({
+        assertCurrent: () => assertCurrentHandover(ref, existing, execution, exec.agent, kind, closedRepair),
         space,
         intake: existing,
         intakeStore,
@@ -3632,10 +3662,31 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
           const repo = allSpaceRepos(space).find(candidate => repositoryKey(candidate) === current.repoKey)
           if (!repo) return { state: 'unknown', reason: '未找到绑定仓库' }
           const issue = await readGitHubIssue({ repoPath: repo.workspacePath, originUrl: repo.remote?.url ?? null, ref, env: process.env })
-          return { state: issue.state, title: issue.title, updatedAt: issue.updatedAt ?? null }
+          if (issue.state === 'CLOSED') {
+            const repair = postDeliveryRepairStore.list().find(item => item.responsibility.executionId === current.id && repairIsCurrent(current, item))
+            if (repair && await verifiedRepairClose(current, repair, issue).catch(() => false)) closedRepair = repair
+          }
+          return { state: issue.state, title: issue.title, updatedAt: issue.updatedAt ?? null, repairId: closedRepair?.id ?? null }
         },
         signal: exec.signal,
       })
+      // #215: an accepted formal handover moves active post-delivery repairs with the execution and
+      // immediately delivers the repair instruction to the new executor when its native session is available.
+      const repairResults = []
+      try {
+        const synced = syncPostDeliveryRepairsAfterHandover({ repairStore: postDeliveryRepairStore, execution: moved.execution, handover: moved.handover, reviewIds: (moved.reviews ?? []).map(review => review.id), at: moved.handover.at })
+        for (const repair of synced) {
+          const dispatched = await dispatchPostDeliveryRepair({
+            repairStore: postDeliveryRepairStore, executionStore, sessionController: svc('sessionController'), repairId: repair.id, signal: exec.signal,
+            intakeStore, worktreeStore, startAuthorizationStore, verifiedRepairClose, capacityBackfill: capacity.capacityBackfill, capacityPaused: () => capacity.capacityService?.settings?.()?.paused === true,
+            at: new Date().toISOString(), canAct: () => canActInSpace(space.id) ? { allowed: true } : { allowed: false, reason: 'space-not-active' },
+          })
+          repairResults.push({ repairId: repair.id, status: dispatched.repair.status, dispatched: dispatched.dispatched === true, queued: dispatched.queued === true, blocked: dispatched.blocked === true, deliveryId: dispatched.deliveryId ?? null, reason: dispatched.reason ?? null })
+        }
+      } catch (error) {
+        repairResults.push({ error: error?.code ?? 'REPAIR_HANDOVER_SYNC_FAILED', detail: String(error?.message ?? error).slice(0, 300) })
+      }
+      return { ...moved, postDeliveryRepair: repairResults }
     },
   }))
 
@@ -3955,10 +4006,11 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       summary: { type: 'string', description: 'Short result summary' },
       path: { type: 'string', description: 'Evidence file or log path, if any' },
       exchangeRef: { type: 'string', description: 'Optional hive_exchange id this evidence answers; must exist in the same space' },
+      repairUrgency: { type: 'string', enum: ['normal', 'urgent'], description: 'Optional scheduling urgency when a post-delivery failure opens an incremental repair (default normal: blocking-rework lane).' },
     },
     output: {
-      schema: { type: 'object', additionalProperties: false, properties: { evidence: { type: 'object', additionalProperties: true, required: true }, handback: { type: 'object', additionalProperties: true } } },
-      render: (_args, value) => [{ type: 'text', text: '联调证据 ' + value.evidence.jointId + '/' + value.evidence.repoKey + ' 已登记：' + (value.evidence.exitCode === 0 ? '通过' : '失败') + ' · ' + value.evidence.commit + (value.handback ? ' · ' + value.handback.role + ' 回交 · 时机 ' + value.handback.phase + (value.handback.candidateBound ? ' · 对应当前候选' : ' · 非当前候选（不计入当前交付）') : '') }],
+      schema: { type: 'object', additionalProperties: false, properties: { evidence: { type: 'object', additionalProperties: true, required: true }, handback: { type: 'object', additionalProperties: true }, repair: { type: 'object', additionalProperties: true } } },
+      render: (_args, value) => [{ type: 'text', text: '联调证据 ' + value.evidence.jointId + '/' + value.evidence.repoKey + ' 已登记：' + (value.evidence.exitCode === 0 ? '通过' : '失败') + ' · ' + value.evidence.commit + (value.handback ? ' · ' + value.handback.role + ' 回交 · 时机 ' + value.handback.phase + (value.handback.candidateBound ? ' · 对应当前候选' : ' · 非当前候选（不计入当前交付）') : '') + (value.repair ? ' · 后置增量修复 ' + (value.repair.id ?? '未打开') + '（' + value.repair.status + '）' : '') }],
     },
     async execute(args, exec) {
       const target = resolveJointMain({ store, intakeStore, reference: args.main })
@@ -3968,13 +4020,38 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         const known = exchange.getStatus(target.space.id).exchanges.some(item => item.exchangeId === id)
         if (!known) throw new JointSourceError('EXCHANGE_NOT_FOUND', '交流记录 ' + id + ' 不属于该空间；未登记，零写。')
       }
-      return handbackJointEvidence({
+      const result = await handbackJointEvidence({
         space: target.space, intake: target.intake, agent: exec.agent,
         workspaceRegistry: svc('workspaceRegistry'), sessionController: svc('sessionController'), intakeStore,
         jointSource, candidateStore,
         repoKey: args.repo, jointId: args.jointId, command: args.command, exitCode: args.exitCode,
         commit: args.commit, summary: args.summary ?? null, path: args.path ?? null, exchangeRef, verifyExchangeRef, signal: exec.signal,
       })
+      // #215: a recorded post-delivery joint failure targets only its responsible delivered repo.
+      // The evidence write stays successful even when automatic repair opening cannot locate a real binding.
+      if (result?.evidence && Number.isSafeInteger(result.evidence.exitCode) && result.evidence.exitCode !== 0) {
+        const main = { spaceId: target.space.id, mainKey: target.intake.repoKey, mainNumber: target.intake.number }
+        const agreement = jointSource.listAgreements(main).find(item => item.id === result.evidence.agreementId)
+        if (agreement?.phase === 'post-delivery') {
+          try {
+            const opened = openPostDeliveryRepair({
+              repairStore: postDeliveryRepairStore, mainSettleStore, jointSource, executionStore, candidateStore,
+              evidence: result.evidence, main, openedBySessionId: currentManagerSessionId(target.space),
+              availability: { urgency: args.repairUrgency === 'urgent' ? 'urgent' : 'normal' },
+            })
+            const dispatched = await dispatchPostDeliveryRepair({
+              repairStore: postDeliveryRepairStore, executionStore, sessionController: svc('sessionController'), repairId: opened.repair.id, signal: exec.signal,
+              intakeStore, worktreeStore, startAuthorizationStore, verifiedRepairClose, capacityBackfill: capacity.capacityBackfill, capacityPaused: () => capacity.capacityService?.settings?.()?.paused === true,
+              at: new Date().toISOString(), canAct: () => canActInSpace(target.space.id) ? { allowed: true } : { allowed: false, reason: 'space-not-active' },
+            })
+            const repair = dispatched.repair
+            return { ...result, repair: { id: repair.id, repoKey: repair.repoKey, status: repair.status, mode: repair.continuity?.mode ?? null, reused: opened.reused === true, queuePosition: repair.queue?.position ?? opened.queue?.position ?? null, dispatched: dispatched.dispatched === true, queued: dispatched.queued === true, blocked: dispatched.blocked === true, deliveryId: dispatched.deliveryId ?? repair.dispatch?.deliveryId ?? null, reason: dispatched.reason ?? null } }
+          } catch (error) {
+            return { ...result, repair: { id: null, status: 'not-opened', code: error?.code ?? 'REPAIR_OPEN_FAILED', detail: String(error?.message ?? error).slice(0, 500) } }
+          }
+        }
+      }
+      return result
     },
   }))
 
@@ -4028,6 +4105,8 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         exec: execFileAsync,
         env: process.env,
         reworkStore,
+        repairStore: postDeliveryRepairStore,
+        mainSettleStore,
       })
     },
   }))
@@ -4349,6 +4428,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         releaseDeployStore,
         policyIssueKey: existing.repoKey + '#' + existing.number,
         jointSource,
+        repairStore: postDeliveryRepairStore,
         repo: args.repo ?? null,
         candidate: args.candidate ?? null,
         candidates: Object.keys(candidates).length > 0 ? candidates : null,
@@ -4680,14 +4760,28 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         err.code = directive.code ?? 'MAIN_RECEIPT_DIRECTIVE_INVALID'
         throw err
       }
+      const verifyPendingRepairs = (space, intake) => {
+        const managerSessionId = exec?.agent?.id
+        if (typeof managerSessionId !== 'string' || managerSessionId.trim() === '') return []
+        const main = { spaceId: space.id, mainKey: intake.repoKey, mainNumber: intake.number }
+        const verified = []
+        for (const pending of listPendingPostDeliveryRepairs(postDeliveryRepairStore, main)) {
+          const assessed = assessPostDeliveryRepair({ repairStore: postDeliveryRepairStore, reviewStore, mainSettleStore, jointSource, candidateStore, repairId: pending.repairId, managerSessionId })
+          if (!assessed.ok) continue
+          const done = verifyPostDeliveryRepair({ repairStore: postDeliveryRepairStore, reviewStore, mainSettleStore, jointSource, candidateStore, repairId: pending.repairId, managerSessionId, note: '主管调用整体交付核验时核对新证据版本绑定' })
+          verified.push(done.repair.id)
+        }
+        return verified
+      }
       if (!directive.restricted) {
         const { intake, space } = resolveMainTarget({ store, intakeStore, workspaceRegistry: ctx.workspaceRegistry, agent: exec.agent, reference: args.main })
+        verifyPendingRepairs(space, intake)
         const delivered = mainSettleStore.list().filter(item => item.spaceId === space.id && item.mainKey === intake.repoKey && item.mainNumber === intake.number && item.status === 'delivered')
         const archived = []
         for (const record of delivered) archived.push(await archiveHostResult(exec, 'merge', { delivered: true, held: false, record }))
         const settlement = await settleMainIssue({
           space, intake, intakeStore, candidateStore, mainSettleStore,
-          mergeAdapter: mergeAdapter(), issueAdapter: issueAdapter(), exec: execFileAsync, jointSource,
+          mergeAdapter: mergeAdapter(), issueAdapter: issueAdapter(), exec: execFileAsync, jointSource, repairStore: postDeliveryRepairStore,
           beforeClose: beforeCloseIteration,
           releaseDeployStore, policyStore: startAuthorizationStore,
         })
@@ -4701,11 +4795,12 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         throw err
       }
       const { intake, space } = resolveMainTarget({ store, intakeStore, workspaceRegistry: ctx.workspaceRegistry, agent, reference: args.main })
+      verifyPendingRepairs(space, intake)
       const delivered = mainSettleStore.list().filter(item => item.spaceId === space.id && item.mainKey === intake.repoKey && item.mainNumber === intake.number && item.status === 'delivered')
       for (const record of delivered) await archiveHostResult(exec, 'merge', { delivered: true, held: false, record })
       return settleMainIssue({
         space, intake, intakeStore, candidateStore, mainSettleStore,
-        mergeAdapter: mergeAdapter(), issueAdapter: issueAdapter(), exec: execFileAsync, jointSource,
+        mergeAdapter: mergeAdapter(), issueAdapter: issueAdapter(), exec: execFileAsync, jointSource, repairStore: postDeliveryRepairStore,
         beforeClose: beforeCloseIteration,
         releaseDeployStore, policyStore: startAuthorizationStore,
         receiptBasis: directive.basis,
@@ -4989,7 +5084,11 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
           value.resultRouting = { standalone: true, reviewId: record.id, deliveries: [], error: String(error?.message ?? error).slice(0, 500) }
         }
       }
-      return { ...value, continuity: { ...result.continuity, nativeEventConfirmed: contextBoundary.nativeEventConfirmed, nativeSeq: contextBoundary.nativeSeq }, released: settled.settled, nextStarted: settled.started }
+      // #215: a real review round submitted through the registered tool automatically binds the
+      // repair's new candidate and passed review version; no separate internal binding call is needed.
+      let postDeliveryRepair = null
+      try { postDeliveryRepair = syncPostDeliveryRepairReviews({ repairStore: postDeliveryRepairStore, reviewStore, executionId: record.executionId, reviewId: record.id, at: new Date().toISOString() }) } catch (error) { postDeliveryRepair = [{ error: error?.code ?? 'REPAIR_REVIEW_SYNC_FAILED', detail: String(error?.message ?? error).slice(0, 300) }] }
+      return { ...value, postDeliveryRepair, continuity: { ...result.continuity, nativeEventConfirmed: contextBoundary.nativeEventConfirmed, nativeSeq: contextBoundary.nativeSeq }, released: settled.settled, nextStarted: settled.started }
     },
   }))
   const canonicalReadPath = value => {

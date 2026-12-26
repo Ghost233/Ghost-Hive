@@ -642,6 +642,7 @@ export async function deliverReviewFix({
   sessionController,
   signal,
   beforeWrite = null,
+  allowAutoResendBlocked = false,
 }) {
   const abort = defaultSignal(signal)
   let record = executionStore.getById(executionId)
@@ -664,7 +665,9 @@ export async function deliverReviewFix({
     throw reviewFixError('REVIEW_FIX_STATE_CHANGED', '投递前执行登记或席位已变更，取消本轮修复投递。')
   }
   const gate = executionGate(record)
-  if (gate.blocked) {
+  // #215: a recorded post-delivery failure explicitly opens one incremental repair; autoResendBlocked
+  // only forbids silently re-sending the original completed task, not this new authorized repair delivery.
+  if (gate.blocked && !(allowAutoResendBlocked === true && gate.reason === 'auto-resend-blocked')) {
     const error = reviewFixError('REVIEW_FIX_BLOCKED', gate.reason)
     error.blocked = gate
     throw error
