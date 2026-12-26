@@ -322,6 +322,15 @@ function adoptStandaloneRecord(record, { rootKey, directParentKey = null, role =
   record.updatedAt = now
 }
 
+/** Store-level guard for research drafts and publish receipts: recorded main session, or standalone initiator/bound owner. */
+function canDeliverResearch(existing, sessionId) {
+  if (typeof sessionId !== 'string' || !sessionId.trim()) return false
+  const standalone = existing.standalone
+  if (!standalone) return existing.mainSessionId === sessionId
+  if (standalone.ownerSessionId === sessionId) return true
+  return standalone.initiatedBy?.kind === 'ordinary-main' && standalone.initiatedBy.sessionId === sessionId
+}
+
 export function openIntakeStore(filePath) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 })
   let document
@@ -1147,8 +1156,8 @@ export function openIntakeStore(filePath) {
       if (!existing) {
         throw new IntakeStoreError('NOT_TAKEN_OVER', `工单 ${ref.owner}/${ref.repo}#${ref.number} 尚未被 Hive 接管，不能交付调研。`)
       }
-      if (existing.mainSessionId !== sessionId) {
-        throw new IntakeStoreError('MAIN_SESSION_MISMATCH', `工单 ${ref.owner}/${ref.repo}#${ref.number} 的总管主会话已记录为 ${existing.mainSessionId}，请在该主会话中交付。`)
+      if (!canDeliverResearch(existing, sessionId)) {
+        throw new IntakeStoreError('MAIN_SESSION_MISMATCH', `工单 ${ref.owner}/${ref.repo}#${ref.number} 只能由记录的总管主会话、独立单原接管会话或已绑定负责人会话交付调研。`)
       }
       const duplicate = (existing.researchDeliveries ?? []).find(item => item.digest === delivery.digest)
       if (duplicate) {
@@ -1185,8 +1194,8 @@ export function openIntakeStore(filePath) {
       }
       const existing = find(ref.repoKey, ref.number)
       if (!existing) throw new IntakeStoreError('NOT_TAKEN_OVER', `工单 ${ref.owner}/${ref.repo}#${ref.number} 尚未被 Hive 接管。`)
-      if (existing.mainSessionId !== sessionId) {
-        throw new IntakeStoreError('MAIN_SESSION_MISMATCH', `工单 ${ref.owner}/${ref.repo}#${ref.number} 的总管主会话已记录为 ${existing.mainSessionId}。`)
+      if (!canDeliverResearch(existing, sessionId)) {
+        throw new IntakeStoreError('MAIN_SESSION_MISMATCH', `工单 ${ref.owner}/${ref.repo}#${ref.number} 只能由记录的总管主会话、独立单原接管会话或已绑定负责人会话登记调研回执。`)
       }
       const recorded = (existing.researchDeliveries ?? []).find(item => item.digest === digest)
       if (!recorded) throw new IntakeStoreError('DELIVERY_NOT_FOUND', '未找到对应的本地调研交付记录。')
@@ -1211,7 +1220,7 @@ export function openIntakeStore(filePath) {
     markResearchDeliveryUnverified({ ref, digest, sessionId, reason, attemptedCommentUrl = null }) {
       const existing = find(ref.repoKey, ref.number)
       if (!existing) throw new IntakeStoreError('NOT_TAKEN_OVER', `工单 ${ref.owner}/${ref.repo}#${ref.number} 尚未被 Hive 接管。`)
-      if (existing.mainSessionId !== sessionId) throw new IntakeStoreError('MAIN_SESSION_MISMATCH', '只能由记录的总管主会话标记发布状态。')
+      if (!canDeliverResearch(existing, sessionId)) throw new IntakeStoreError('MAIN_SESSION_MISMATCH', '只能由记录的总管主会话或独立单授权交付会话标记发布状态。')
       const recorded = (existing.researchDeliveries ?? []).find(item => item.digest === digest)
       if (!recorded) throw new IntakeStoreError('DELIVERY_NOT_FOUND', '未找到对应的本地调研交付记录。')
       if (recorded.remote.state === 'posted') {
