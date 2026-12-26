@@ -23,6 +23,48 @@ test('passive observation distinguishes context from queued work without retaini
   assert.deepEqual(queueCounts({ queue: null }), { contextCount: null, workCount: null, pendingCount: null })
 })
 
+test('stop waits for fresh, idle, unchanged sessions including the accepted manager', async () => {
+  const { confirmIdle } = await import('../../scripts/h217-live/probe/index.js')
+  const row = { sessionId: 'manager', running: false, workCount: 0, pendingCount: 0, seq: 7, cursor: 7 }
+  const state = { running: false, queue: [{ placement: 'context' }], pendingInput: [], cursor: 7 }
+  const ctl = { list: async () => ({ items: [row] }), state: async () => state }
+  const check = (before = row, current = () => true) => confirmIdle(ctl, [before], 'manager', current)
+  assert.equal(await check(), true)
+  for (const diff of [{ running: true }, { workCount: null }, { pendingCount: 1 }, { sessionId: 'other' }, { seq: 6 }]) {
+    assert.equal(await check({ ...row, ...diff }), false)
+  }
+  for (const diff of [{ running: true }, { running: null }, { queue: null }, { queue: [{}] }, { pendingInput: ['ask'] }, { cursor: 8 }]) {
+    ctl.state = async () => ({ ...state, ...diff })
+    assert.equal(await check(), false)
+  }
+  ctl.state = async () => { throw Error('unavailable') }
+  await assert.rejects(check(), /unavailable/)
+  let current = true
+  ctl.state = async () => { current = false; return state }
+  assert.equal(await check(row, () => current), false)
+  ctl.list = async () => ({ items: [row, { sessionId: 'new' }] })
+  assert.equal(await check(), false)
+})
+
+test('stop requires the actual queued supervision message and its durable receipt in the same space', async () => {
+  const { supervisionRecorded } = await import('../../scripts/h217-live/probe/index.js')
+  const requestId = 'hive:supervision:late'
+  const data = { id: 'msg', source: { kind: 'user', rpcId: requestId }, content: [{ type: 'text', text: '[HIVE-SUPERVISION]\ncheck' }] }
+  const inbox = { sessionId: 's', seq: 115, type: 'agent/inbox/spliced', data: { inserted: [data] } }
+  const user = { sessionId: 's', seq: 117, type: 'user/message', data }
+  const turn = { requestId, supervisorBaselineSeq: 111, supervisorAfterSeq: 132 }
+  const check = (diff, row, events = [inbox, user]) => supervisionRecorded(events, 'space', { relations: { r: { spaceId: 'space', sessionId: 's', turns: [{ ...turn, ...diff }], ...row } } })
+  assert.equal(check(), true)
+  assert.equal(check({}, { turns: [] }), false)
+  assert.equal(check({}, { spaceId: 'other' }), false)
+  assert.equal(check({}, { sessionId: 'other' }), false)
+  assert.equal(check({ supervisorAfterSeq: 111 }), false)
+  assert.equal(check({ supervisorBaselineSeq: 115 }), false)
+  assert.equal(check({ requestId: 'hive:supervision:other' }), false)
+  assert.equal(check({}, {}, [user]), false)
+  assert.equal(check({}, {}, [inbox, user, { ...user, seq: 118 }]), false)
+})
+
 test('probe only initiates the original handoff and never fills or retries the queue', () => {
   const source = fs.readFileSync(new URL('../../scripts/h217-live/probe/index.js', import.meta.url), 'utf8')
   assert.equal(source.match(/ctl\.prompt\(/g)?.length, 1)

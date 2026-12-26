@@ -3,11 +3,41 @@ import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { readSessionEvents } from '../../../plugin/dsh-ghost-hive/lib/execution.js'
 import { nativeWorkQueue } from '../../../plugin/dsh-ghost-hive/lib/reuse/executor-reuse.js'
+import { withoutQueuedDeliveries } from '../../../plugin/dsh-ghost-hive/lib/consult.js'
+import { openSupervisionSessionStore } from '../../../plugin/dsh-ghost-hive/lib/supervision-session.js'
 
 export function queueCounts({ queue, pendingInput }) {
   const workCount = Array.isArray(queue) ? nativeWorkQueue(queue).length : null
   const contextCount = workCount === null ? null : queue.length - workCount
   return { contextCount, workCount, pendingCount: Array.isArray(pendingInput) ? pendingInput.length : null }
+}
+
+const idle = row => row.running === false && row.workCount === 0 && row.pendingCount === 0
+
+export async function confirmIdle(ctl, summary, manager, current) {
+  const ids = new Set(summary.map(row => row.sessionId))
+  if (!manager || !ids.has(manager) || ids.size !== summary.length) return false
+  const signal = AbortSignal.timeout(5000)
+  for (const row of summary) {
+    if (!idle(row) || !Number.isSafeInteger(row.seq) || row.seq !== row.cursor) return false
+    const state = await ctl.state({ sessionId: row.sessionId }, signal)
+    if (!idle({ running: state.running, ...queueCounts(state) }) || state.cursor !== row.cursor) return false
+  }
+  const { items } = await ctl.list({}, signal)
+  return items.every(item => ids.delete(item.sessionId)) && ids.size === 0 && current()
+}
+
+export function supervisionRecorded(events, spaceId, ledger) {
+  const sent = new Map()
+  for (const row of Object.values(ledger.relations)) {
+    if (row.spaceId !== spaceId) continue
+    for (const turn of row.turns) {
+      if (!Number.isSafeInteger(turn.supervisorBaselineSeq) || !Number.isSafeInteger(turn.supervisorAfterSeq)) continue
+      sent.set(turn.requestId, { target: row.sessionId, after: turn.supervisorBaselineSeq, through: turn.supervisorAfterSeq,
+        matches: text => typeof text === 'string' && text.startsWith('[HIVE-SUPERVISION]\n') })
+    }
+  }
+  return !withoutQueuedDeliveries(events, sent).some(e => e.type === 'user/message' && e.data?.source?.rpcId?.startsWith('hive:supervision:'))
 }
 
 export async function sampleReviewStart(ctl, managerSessionId, reviewerSessionId, event) {
@@ -37,8 +67,11 @@ export function apply(ctx) {
     fs.writeFileSync(file + '.tmp', JSON.stringify(value, null, 2))
     fs.renameSync(file + '.tmp', file)
   }
+  let generation = 0, accepted = false
+  const stopRequested = () => mode === '--live' && accepted && fs.existsSync(path.join(root, 'stop'))
   const reviewStarts = []
   ctx.on('session/event', (session, event) => {
+    generation++
     if (mode !== '--live' || event?.type !== 'user/message') return
     sampleReviewStart(ctl, m.managerSessionId, session.id, event).then(sample => {
       if (!sample) return
@@ -86,7 +119,9 @@ export function apply(ctx) {
     if (ctx.permissionPresets.current(ctx.sessions.get(sessionId)) !== 'workspace-write') throw Error('Unexpected manager preset')
     if (typeof ctx.get('compaction')?.compactNow !== 'function') throw Error('Native compaction unavailable')
     if (mode === '--check-host') {
+      if (!await observe()) throw Error('Preflight idle observation failed')
       save('host-checked.json', { sessionId, repos, compaction: true, capacity: remote.capacity() })
+      fs.writeSync(3, 'C')
       return
     }
     fs.writeFileSync(path.join(root, 'handoff.lock'), sessionId, { flag: 'wx' })
@@ -96,6 +131,7 @@ export function apply(ctx) {
     const result = await ctl.prompt({ requestId, sessionId, mode: 'queue', content: [{ type: 'text', text }] }, signal())
     if (result?.accepted !== true) throw Error('Handoff rejected')
     save('accepted.json', { sessionId, requestId })
+    accepted = true
     progress('accepted')
   }
   let reading = false
@@ -103,6 +139,7 @@ export function apply(ctx) {
     if (reading) return
     reading = true
     try {
+      const stopping = stopRequested(), start = generation
       const rows = (await ctl.list({}, signal())).items
       const events = [], summary = []
       for (const { sessionId } of rows) {
@@ -110,17 +147,25 @@ export function apply(ctx) {
         events.push(...batch.map(event => ({ ...event, sessionId })))
         const state = await ctl.state({ sessionId }, signal())
         const calls = batch.filter(e => e.type === 'tool/call').map(e => e.data.name).slice(-8)
-        summary.push({ sessionId, running: state.running, ...queueCounts(state), last: batch.at(-1)?.type, seq: batch.at(-1)?.seq, calls })
+        summary.push({ sessionId, cursor: state.cursor, running: state.running, ...queueCounts(state), last: batch.at(-1)?.type, seq: batch.at(-1)?.seq, calls })
       }
       fs.writeFileSync(m.nativeEventsPath + '.tmp', events.map(event => JSON.stringify(event)).join('\n') + '\n')
       fs.renameSync(m.nativeEventsPath + '.tmp', m.nativeEventsPath)
       save('observed.json', summary)
       save('capacity.json', remote.capacity())
+      if (!stopping && mode !== '--check-host') return
+      if (!await confirmIdle(ctl, summary, m.managerSessionId, () => generation === start)) return false
+      if (mode === '--check-host') return true
+      const ledger = openSupervisionSessionStore(path.join(m.stateDir, 'supervision-sessions.json')).load()
+      if (start === generation && stopRequested() && supervisionRecorded(events, m.spaceId, ledger)) {
+        progress('idle after stop request')
+        fs.writeSync(3, 'S')
+      }
     } finally { reading = false }
   }
   ctx.effect(() => {
     const start = setTimeout(() => prepare().catch(e => save('error.json', { message: String(e.message) })), 1800)
-    const timer = setInterval(() => observe().catch(e => progress('observe ' + e.message)), 6000)
+    const timer = mode === '--live' && setInterval(() => observe().catch(e => progress('observe ' + e.message)), 6000)
     return () => { clearInterval(timer); clearTimeout(start) }
   })
 }

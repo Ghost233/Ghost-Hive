@@ -90,7 +90,7 @@ const { port } = server.address()
 server.close()
 const fd = fs.openSync(dir + '/host.log', 'wx')
 const child = spawn(node, [cli, '--profile', profile, '--patch', overlay, '--host', '127.0.0.1', '--port', String(port), '--no-open'],
-  { ...opts, stdio: ['ignore', fd, fd] })
+  { ...opts, stdio: ['ignore', fd, fd, 'pipe'] })
 fs.closeSync(fd)
 const exists = name => fs.existsSync(path.join(dir, name))
 const deadline = Date.now() + (mode === '--live' ? 1200000 : 90000)
@@ -100,12 +100,18 @@ function stop() {
   child.kill('SIGTERM')
   setTimeout(() => { if (child.exitCode === null) child.kill('SIGKILL') }, 9000).unref()
 }
+// Only the probe can acknowledge a fresh observation over the inherited pipe.
+let checked = false
+child.stdio[3].on('data', chunk => {
+  if (mode === '--check-host' && chunk.toString() === 'C' && exists('host-checked.json')) checked = true
+  if (checked || (mode === '--live' && chunk.toString() === 'S' && exists('stop'))) stop()
+})
 const timer = setInterval(() => {
-  if (Date.now() > deadline || exists('stop') || exists('error.json') || exists('host-checked.json')) stop()
+  if (Date.now() >= deadline || exists('error.json') || (mode === '--check-host' && exists('stop'))) stop()
 }, 1500)
 process.once('SIGTERM', stop)
 process.once('SIGINT', stop)
 const [code] = await once(child, 'exit')
 clearInterval(timer)
-const ready = mode === '--live' ? exists('handoff.lock') && exists('accepted.json') : exists('host-checked.json') && !exists('handoff.lock')
+const ready = mode === '--live' ? exists('handoff.lock') && exists('accepted.json') : checked && !exists('handoff.lock')
 if (!ready || exists('error.json') || code !== 0) process.exitCode = 1
