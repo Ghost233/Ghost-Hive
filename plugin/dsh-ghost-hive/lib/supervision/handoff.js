@@ -371,21 +371,35 @@ export function summarizeHandoffRecall(record) {
  * session. A stale/transferred/unknown session is rejected. Registering the
  * wait resolves any pending recall marker so the same wait is never nudged.
  */
-export function registerExecutionWait({ executionStore, sessionId, condition, at = new Date().toISOString() } = {}) {
+export function registerExecutionWait({ executionStore, sessionId, condition, cwd = null, issueKey, resolveRegisteredAt, at = new Date().toISOString() } = {}) {
   if (!executionStore || typeof executionStore.getBySession !== 'function' || typeof executionStore.update !== 'function') {
     throw new Error('dsh-ghost-hive: 登记真实等待需要执行登记存储。')
   }
   if (!nonEmpty(sessionId)) throw new Error('dsh-ghost-hive: 登记真实等待需要当前有效执行会话。')
   const raw = typeof condition === 'string' ? condition.trim() : ''
   if (raw === '') throw new Error('dsh-ghost-hive: 登记真实等待需要填写具体等待条件。')
-  const found = executionStore.getBySession(sessionId)
+  if (!cwd && executionStore.list?.().filter(record => record.sessionId === sessionId).length > 1) {
+    throw new Error('同一会话关联多张工单，无法核实当前工作树，拒绝变更等待。')
+  }
+  const found = executionStore.getBySession(sessionId, cwd)
   if (!found) throw new Error('dsh-ghost-hive: 只有当前登记的受管执行会话可以登记真实等待；旧执行者、已转交或未登记会话不生效。')
   const text = redactSensitiveText(raw).trim().slice(0, 500) || raw.slice(0, 500)
   let wait = null
   let marker = null
   const updated = executionStore.update(found.id, next => {
     if (next.sessionId !== sessionId) throw new Error('dsh-ghost-hive: 当前有效执行者已变化，拒绝旧会话登记等待。')
-    wait = { active: true, kind: 'external', condition: text, sessionId, issueKey: next.issueKey, registeredAt: at, resolvedAt: null }
+    if (issueKey !== undefined && issueKey !== next.issueKey) throw new Error('等待工单与当前工作树不符。')
+    const current = next.registeredWait
+    if (resolveRegisteredAt !== undefined) {
+      if (!nonEmpty(resolveRegisteredAt) || current?.active !== true || current.sessionId !== sessionId
+        || current.issueKey !== issueKey || current.registeredAt !== resolveRegisteredAt || current.condition !== text) {
+        throw new Error('等待登记已变化，请核实当前工单、登记时间与等待条件。')
+      }
+      wait = { ...current, active: false, resolvedAt: at }
+    } else {
+      const registeredAt = current?.registeredAt >= at ? new Date(Date.parse(current.registeredAt) + 1).toISOString() : at
+      wait = { active: true, kind: 'external', condition: text, sessionId, issueKey: next.issueKey, registeredAt, resolvedAt: null }
+    }
     next.registeredWait = wait
     if (next.handoffRecall && (next.handoffRecall.status === 'requested' || next.handoffRecall.status === 'delivered')) {
       next.handoffRecall = recallResolved({ marker: next.handoffRecall, reason: 'wait-registered', at })

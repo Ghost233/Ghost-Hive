@@ -21,7 +21,7 @@ const { apply } = await import('../../plugin/dsh-ghost-hive/index.js')
 
 const REPO = 'github.com/acme-org/service-alpha'
 
-function boot(t) {
+function boot(t, getCwd = null) {
   const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hive-wait-entry-'))
   t.after(() => fs.rmSync(stateDir, { recursive: true, force: true }))
   const store = openExecutionStore(path.join(stateDir, 'executions.json'))
@@ -32,10 +32,21 @@ function boot(t) {
     next.sessionId = 'session-managed'; next.originalSessionId = 'session-managed'
     next.sessions = [{ sessionId: 'session-managed', replaces: null, reason: 'initial' }]
   })
+  if (getCwd) {
+    const other = store.acquireSeat({ space, intake: { ...intake, number: 8 },
+      slot: { slotId: 'slot-8', status: 'granted', spaceId: space.id, issueKey: REPO + '#8' } }).record
+    for (const item of [record, other]) store.update(item.id, next => {
+      next.sessionId = next.originalSessionId = 'session-managed'
+      next.sessions = [{ sessionId: next.sessionId, replaces: null, reason: 'initial' }]
+      next.worktreePath = path.join(stateDir, String(item.number))
+      fs.mkdirSync(next.worktreePath)
+    })
+  }
   const captured = []
   const noop = () => {}
   const stubs = {
     tools: { register: def => captured.push(def) },
+    workingDirectory: { get: getCwd },
     logger: { info: noop, warn: noop, error: noop, debug: noop },
     workspaceRegistry: {}, sessionController: {}, sessions: {}, agents: {}, permissionPresets: {},
     llm: {}, jobs: {}, subagents: {}, commands: { register: noop }, userQuestions: {},
@@ -77,4 +88,41 @@ test('hive_register_wait accepts only the current managed session and writes the
   const reread = openExecutionStore(h.file).getByIssue(REPO, 7)
   assert.equal(reread.registeredWait.sessionId, 'session-managed')
   assert.equal(reread.registeredWait.condition, '等待外部 CI 结果')
+})
+
+test('只解除当前任务本次登记的等待，过期回执不得覆盖下一次等待', async t => {
+  const h = boot(t)
+  const exec = { agent: { session: { id: 'session-managed' } } }
+  const condition = '等待外部 CI 结果'
+  const result = await h.tool.execute({ condition }, exec)
+  const resolve = { condition, resolveRegisteredAt: result.wait.registeredAt, issueKey: result.issueKey }
+  const before = fs.readFileSync(h.file)
+  await assert.rejects(h.tool.execute({ ...resolve, issueKey: REPO + '#8' }, exec), /等待/)
+  await assert.rejects(h.tool.execute({ ...resolve, resolveRegisteredAt: '' }, exec), /等待/)
+  await assert.rejects(h.tool.execute({ ...resolve, condition: '另一项等待' }, exec), /等待/)
+  assert.deepEqual(fs.readFileSync(h.file), before)
+  const resolved = await h.tool.execute(resolve, exec)
+  assert.equal(resolved.wait.active, false)
+  assert.ok(resolved.wait.resolvedAt)
+  assert.match(h.tool.output.render({}, resolved)[0].text, /已解除/)
+  await h.tool.execute({ condition: '等待上游发布' }, exec)
+  await assert.rejects(h.tool.execute(resolve, exec), /等待/)
+  const current = openExecutionStore(h.file).getByIssue(REPO, 7).registeredWait
+  assert.equal(current.active, true)
+  assert.equal(current.condition, '等待上游发布')
+})
+
+test('同一执行会话按原生当前目录区分两张工单，切换后不解除上一单等待', async t => {
+  let cwd = null
+  const h = boot(t, () => cwd)
+  const exec = { agent: { session: { id: 'session-managed' } } }
+  const condition = '等待外部 CI'
+  await assert.rejects(h.tool.execute({ condition }, exec), /工作树/)
+  cwd = path.join(h.stateDir, '7')
+  const first = await h.tool.execute({ condition }, exec)
+  cwd = path.join(h.stateDir, '8')
+  const second = await h.tool.execute({ condition }, exec)
+  assert.equal(second.issueKey, REPO + '#8')
+  await assert.rejects(h.tool.execute({ condition, issueKey: first.issueKey, resolveRegisteredAt: first.wait.registeredAt }, exec), /等待/)
+  assert.equal(openExecutionStore(h.file).getByIssue(REPO, 7).registeredWait.active, true)
 })
