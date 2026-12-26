@@ -12,11 +12,11 @@
 
 
 - `hive_create_space({ name, homeRepoMode? })`：创建单仓空间（默认）或显式 Home Repo 多仓空间；不扫描目录、不自动绑定工作区。
-- `hive_enable_home_repo({ spaceId, workspaceId | workspacePath?, devBranch? })`：指定协调工作区并启用 Home Repo 模式；已绑定单仓的空间可直接将原仓升级为协调仓，保留原负责人身份与开发分支。
+- `hive_enable_home_repo({ spaceId, workspaceId | workspacePath?, devBranch? })`：指定协调工作区并启用 Home Repo 模式；已绑定单仓的空间可直接将原仓升级为协调仓，保留原任务和会话历史，解除原业务负责人及开发分支绑定。
 - `hive_bind_workspace({ spaceId, workspaceId | workspacePath, devBranch })`：按已存在工作区 ID 或已登记的精确路径手动绑定；单仓空间仅允许一仓，Home Repo 空间在指定协调仓后可追加多个目录外的业务仓。读取 `origin` 远端，经现有只读认证入口核对 GitHub 账号，校验并保留已有本地或远端跟踪开发分支（不切换主检出分支），首次纳入建立唯一仓库负责人身份且不创建会话。
 - `hive_resolve_issue_owner({ spaceId, issueNumber, kind, repository? })`：只读解析主单（归协调仓）与业务单（归显式指定的目标仓）的完整归属；按 `spaceId` + 完整仓身份（`host/owner/repo`）+ 工单号隔离，同名仓或同号工单不串空间，不持久化工单表。
 - `hive_list_spaces()`：只读返回全部空间及协调仓（主会话归属）、业务仓、持久化绑定信息与负责人原生会话入口，不重新发起认证或唤醒模型。
-- `hive_consult_owner({ spaceId, question, consultId?, ticket?, requesterLabel? })`：仅接受目标空间绑定工作区内的原生会话发起（拒绝缺失/未知/跨空间来源与负责人自咨询）。首次咨询时在绑定工作区内创建唯一仓库负责人原生会话并固定为宿主 `read-only` 权限预设（此后及 Host 重启后均复用同一 `sessionId`）；多个来源经原生 inbox 排队，同一 `consultId` 同来源同问题幂等去重（内部原生幂等键使用 `hive:consult:` / `hive:reply:` 命名空间）；负责人行首 `HIVE-REPLY` 答复单独回投原发起会话。仅用于调查分析，不占正式工单名额；正式新增开发仍须由空间总管通过 GitHub Issue 接管。
+- `hive_consult_owner({ spaceId, repository?, question, consultId?, ticket?, requesterLabel? })` 在多仓协作空间需要用工作区 ID 或完整 `owner/repo` 指定业务仓。主管可以从协调工作区咨询业务仓负责人。首次咨询创建只读会话，后续复用。忙碌时可集中接收多项普通请求，每条答复按原请求分别回投。咨询不占开发名额，也不会启动开发。
 
 - `hive_list_ready_queue()`：只读查看所有空间共享的就绪队列及每项排序理由，并分开可派发项、未授权就绪项和已暂缓项；依赖未满足的工单不在队列中，排序不调用模型。
 - `hive_takeover_issue({ reference })`：在绑定工作区的原生主会话中，按完整引用（`owner/repo#N` 或 `https://github.com/owner/repo/issues/N`）接管一张 GitHub Issue，展示范围与启动条件；接管状态与正式开工意图分开记录（仅由当前用户直接指令推导），同一工单去重，明确开工无需二次审批。父单默认展开明确关联且未完成的各级子单（原生 sub-issues、正文任务清单、明确标注的子单行），按完整仓库标识 + 编号去重；已关单只作证据，正文普通引用不派发，未绑定或归属不明项列入缺口待核实。用户可在同一指令中用「只处理 #N」「排除 #N」「只接管主单」限定范围；单仓空间无需启用 Home Repo。
@@ -29,7 +29,7 @@
 - `hive_unbind_space({ spaceId })`：按当前用户明确指令「解除绑定空间 X，<在途工单去向>」解除绑定（移除空间登记）。在途工单去向未明确时拒绝执行，去向只取当前用户指令句原话、不由模型补写；去向记录逐单持久化并读回校验后才移除空间登记（失败保留空间可重试）。移除后仅空间登记消失：原生会话、Git 分支、工作树目录、工单、执行登记与工作树登记一律保留，不做任何自动资源清理；队列视图将已移除空间标注为「已解除绑定，不再调度（仅保留历史记录）」；释放的工作区可重新绑定到新空间。四个变更工具都要求当前回合直接指令指名动作与目标空间，且调用会话为绑定工作区内的原生主会话；转述、疑问、条件句或模型改指目标均拒绝且零写入。
 - `hive_list_models({ spaceId? })`：只读列出宿主已有模型与推理强度，以及各角色（空间总管、仓库负责人、执行、独立审查、技术裁定）的有效模型来源。
 - `hive_configure_model({ role, spaceId?, followGlobal?, provider?, model?, reasoningEffort? })`：仅在当前用户消息明确要求时设置全局默认或仓库独立模型值；仓库可重新跟随全局。不会切换任何原生会话的模型。
-- `hive_update_owner({ spaceId, displayName?, avatar?, responsibility?, supplement? })`：原位编辑永久负责人的显示名称、短文本头像、职责与补充提示；保留负责人 ID、已有原生会话、`read-only` 权限与工具行为，不创建会话、不调用生图。新配置在后续咨询中通过负责人章程生效。仅接受目标空间绑定工作区内的原生会话调用，拒绝无来源、其他空间来源、负责人自身及其下层执行者。
+- `hive_update_owner({ spaceId, repository?, displayName?, avatar?, responsibility?, supplement? })`：原位编辑永久负责人的显示名称、短文本头像、职责与补充提示；保留负责人 ID、已有原生会话、`read-only` 权限与工具行为，不创建会话、不调用生图。新配置在后续咨询中通过负责人章程生效。协调工作区的普通主会话可按 `repository` 选择目标业务仓。业务仓工作区的普通主会话只能配置本仓，拒绝无来源、其他空间来源、负责人自身及其下层执行者。
 
 模型配置复用宿主已有模型与推理强度目录：默认空间总管为 Astra，其余角色为 Sol；仓库可跟随全局或保留独立值，全局变化只影响跟随者。执行角色模型只在新执行会话创建时应用，原生主会话保留用户手选，不按难度自动选型。
 - `hive_assemble_final_candidate({ main, repo })`：为指定主单的一个仓库组装唯一最终交付 PR（复用有效证据，目标前进时只复验受影响部分）；只准备候选，不合入正式分支。
@@ -52,13 +52,27 @@
 
 绑定数据持久化在 `$DSH_HOME/data/dsh-ghost-hive/spaces.json`，单工单接管记录在同目录的 `intakes.json`，执行会话记录在同目录的 `executions.json`，独立审查登记在同目录的 `reviews.json`，工作树记录在同目录的 `worktrees.json`；收件箱提醒投递状态在 `reminders.json`，业务决定在 `inbox-decisions.json`，整条事项时间线的已读版本在 `inbox-reads.json`。存储使用原子写入（测试可通过插件 `stateDir` 覆盖）。Home Repo 空间以 `homeRepo` 和 `businessRepos` 保存协调仓和业务仓，旧版单仓记录仍可读取。
 
-T30 的独立审查按六轴核对原需求与原生测试证据，把问题交回原执行会话修复复审。初审之外最多三轮修复复审，第三轮修复复审仍未通过即等待独立裁定。原执行会话在干净候选上用前台 Bash 运行验收测试。命令首行可写 `# [HIVE-TEST]`，也可将 `description` 设为以 `[HIVE-TEST] ` 开头。审查引用测试命令即可。宿主记录 Bash 退出码、执行前后一致的提交与对应的原生调用。审查者用 `hive_submit_review_round` 引用命令，同一命令的多次运行以原生结果事件序号 `nativeSeq` 区分。候选变更后使用新候选的测试证据。合入仍需用户批准固定候选。
+T30 的独立审查按六轴核对原需求与原生测试证据，把问题交回原执行会话修复复审。初审之外最多三轮修复复审，第三轮修复复审仍未通过即等待独立裁定。原执行会话在干净候选上用前台 Bash 运行验收测试。命令首行可写 `# [HIVE-TEST]`，也可将 `description` 设为以 `[HIVE-TEST] ` 开头。审查引用测试命令即可。宿主记录 Bash 退出码、执行前后一致的提交与对应的原生调用。审查者用 `hive_submit_review_round` 引用命令，同一命令的多次运行以原生结果事件序号 `nativeSeq` 区分。候选变更后使用新候选的测试证据。合入仍需对固定候选单独核权。
 
-T32a 的单仓直提最终 PR 也是内部接口（`lib/release.js`、`lib/release-store.js`），不新增模型可见工具：单仓且唯一独立代码工单在测试与独立审查通过后，由 `requestFinalPr` 从隔离执行分支向正式目标分支递交恰好一个最终 PR（正文注明目标、工单、变更、证据与风险）。每次调用都重新核对目标分支最新提交，`git merge-tree` 只读检测冲突——目标前进冲突时登记保持待处理并要求解决后按影响复验、重新审查，不沿用失效证据；新候选原子取代旧登记，重复请求幂等复用，不创建中间集成分支或二次 PR。远端递交经可替换 `deliveryAdapter`（复用可信执行 PR 适配器契约：推精确已审 SHA、读回唯一匹配回执后才确认创建）；创建、审查通过与递交都不授予合入权限（`mergeAuthorized` 恒为 `false`），不合入、不关单。多单/跨仓与缺明确归属的工单在门禁处拒绝。直提前所有门禁先核对可信接管/执行/最终 PR 登记与绑定远端身份（读取与写入地址），零 fetch/写前置拒绝；正式目标分支以空间绑定登记为准。回执丢失只做只读恢复（分页检索 + 按号读回），不重复写远端；已创建的 PR 保持唯一号码——目标前进无冲突复用、冲突保持待处置、新候选按同 PR 推新 SHA 并读回核对后更新（候选历史留痕），不开第二张 PR、不回退不关闭。可注入 #76 的 `reviewEvidenceGate` 作为递交前证据门禁。
+### 独立工单的直提与交付
 
-T37 的单仓直提交付使用 `hive_approve_final_merge` 登记精确批准，由 `hive_merge_approved_final` 合入和核实关单。交付完成后的重复调用须核对当前 PR 登记和候选，并读回原单及最新关单事件后才复用回执。底层 `approveFinalMergeFromNative` 从当前真实协调 agent/session 的原生事件流读出当前轮次用户消息（旧轮次、转述/引用、模型自拟文本与对象一律不构成批准，复用 intake.js 工作区成员/主会话台账校验与 github-issue.js 当前用户读取口径），指令须整串匹配可核对格式「批准合入 repo=<host/owner/repo> target=<branch> candidate=<完整40或64位SHA>」且每个字段与现场实际一致；`approveFinalMerge` 把该批准持久绑定（已核实账号 + 原生回合会话/事件序号/时间 + 精确候选 + 当时核对的目标头）；否定、只说「批准」、非主会话回合、文本与现场不符一律零登记零写。`mergeApprovedFinal` 复用 GitHub PR 适配器的 `authenticate/readPr/readProtection/readCheckConclusions/merge`，从可信登记、真实工作树、唯一最终 PR 登记、实时账号和绑定远端身份核对前置条件。GitHub 确认目标是普通分支时，无需配置保护。其他目标先核对生效规则和候选的必需检查，最后只读复核当前 base/head。合入只推批准的精确 SHA，写前持久封条钉住候选+基准+PR（封条存在一律只读恢复，仅远端 409 可信拒绝清封条）；合入确认以合并提交精确双父 [登记基准, 候选] 及其包含于正式目标为准，单独的祖先或 merged/closed 字符串不构成回执。合入读回要求 PR mergeable 明确为 true（未知零写）。关单直用真实 #42 settle 适配器（createGhIntegrationSettleAdapter）且与 #42（20e43437）同一边界：写前只读记录事件水位并复用其 attributeClose 归因（演员取自水位后唯一、最新且时间与回执匹配的只读事件，须等于已核实账号），成功后立即持久保存本次操作回执（准确仓号/服务端关闭时间）；确认 = 只读状态 closed + 身份一致 + 归因事件匹配；无本次归因只记「远端已关闭，来源待核实」，零重发、不假装系统已关；首次关单前以 #42 readIntegrationState 复核正式目标仍包含该精确合并提交（恰好双亲、候选改动留存），分支被改写或部分撤销即拒绝（INTEGRATION_STATE_DRIFTED）。批准后现场候选移动一律拒绝夹带（冲突解决产生的新候选须重跑测试、独立复审通过并重新取得批准，新批准原子取代旧批准并留痕）；正式目标新增冲突时暂停合入；`mergeAuthorized` 恒为 `false`，`finalMergeGate` 对任何登记（含已关闭）都拒绝授予发布权限。
+`hive_request_direct_final_pr({ main, target? })` 为指定工单递交一个最终 PR。单仓空间由登记的主管会话操作。多仓协作空间里的独立业务单由原接管会话在该业务仓的绑定工作区操作。工单纳入主单后改走主单的集成流程。同仓可以并行处理多张独立单，每张分别核对原始需求、测试、独立审查、目标分支和候选提交。
 
-T38 的分仓批准与整体关单也是内部接口（`lib/main-settle.js`、`lib/main-settle-store.js`），不新增模型可见工具：主会话原生用户回合按可核对格式「批准交付 main=<host/owner/repo#N> repo=<host/owner/repo> candidate=<完整40或64位SHA>」整串明确点名主单、一个仓库与精确候选（复用 #46 原生回合读取与账号核实口径；协调主会话按「空间已登记工作区成员 + 该仓绑定在本空间」核对，批准只覆盖点名的这一仓）。`approveRepoDelivery` 把批准持久绑定（已核实账号 + 原生回合 seq/time + 精确候选 + 当时核对的正式目标头）；候选未递交/失效、指令 SHA 与现场不符、点名子单或否定/问句一律零登记零写。`deliverApprovedRepo` 只交付有批准登记的仓：复用 #41 受保护合入契约与 #42 单一集成状态证明，写前封条钉住候选+基准+PR，合并提交必须恰好双亲 [登记基准, 候选] 且候选改动留存于正式目标；候选在批准后变更即拒绝夹带（Q111：仅受影响仓按新版本复验并重新取得批准，原子取代旧批准并留痕），另一仓、旧候选与无授权不能受益。`settleMainIssue` 逐仓 fresh 复核实际合入与成果可用性：部分交付只更新交付摘要（各仓 PR、实际版本、重要变化、剩余风险，供收件箱 #34 使用）且主单保持 OPEN；全部仓核实可用才按 #42 归因边界（预写事件水位 + 本次成功回执 + 稳定关闭事件演员=已核实账号）关闭主单，零重发、幂等复用。`mergeAuthorized` 恒为 `false`，`mainSettleGate` 对任何登记都拒绝授予合入权限。
+直提以绑定的开发分支为目标。Hive 核对仓库的读取和推送地址，读取最新目标提交，再用 `git merge-tree` 检查冲突。存在冲突时暂停递交，解决后重新验证受影响的内容。更新候选沿用原 PR 编号，保留历史，并读回新提交。创建结果未知时先只读核实，避免重复递交。
+
+直提和审查通过都不授予合入权限。默认由用户在原生会话中给出完整指令 `批准合入 repo=<host/owner/repo> target=<branch> candidate=<完整 SHA>`，由 `hive_approve_final_merge` 登记。口头转述、旧回合和不完整的候选号均无效。若用户已设置允许自动合入的策略，Hive 按当前仓库、目标分支和候选重新核权。明确禁止优先。候选改变时，旧批准失效。
+
+`hive_merge_approved_final` 在写入前复核账号、目标、候选、分支保护、必需检查和工作记录。合入后读回合并提交的两个父提交及目标分支状态。关单前需核实合入回执已存档，且交付内容仍在目标分支。关单事件的账号、时间与本次操作必须一致。结果不明时保留现场并优先只读核实。合入批准不包含发布或部署许可。
+
+### 逐仓交付与主管验收
+
+`hive_assemble_final_candidate` 按主单和仓库汇总候选。`hive_organize_repo_delivery` 逐仓检查范围、依赖、联验、工作记录与用户授权。某仓需要补证时，符合条件的其他仓库可以先行。
+
+人工批准时，在主管会话中完整输入 `批准交付 main=<host/owner/repo#N> repo=<host/owner/repo> candidate=<完整 SHA>`。`hive_approve_main_delivery` 只为指定仓库和候选登记批准。`hive_deliver_main_delivery` 交付已批准的版本，候选变化时重新核实受影响的内容和授权。
+
+`hive_settle_main_issue` 核对各仓实际结果和适用联验。只完成部分交付时，摘要保留各仓 PR、版本和待处理事项，主单保持开启。成功合入的仓库保留原回执，不重复合入。
+
+### 交付后清理
 
 T39 的交付后安全清理由回收内核（`lib/cleanup.js`、`lib/cleanup-store.js`）与只读入口 `hive_preview_main_cleanup` 组成：`planDeliveredCleanup` 只读核对本轮登记的归属、活动与成果，逐项给出回收/保留/已不存在与原因；`reclaimDeliveredResources` 只执行已证明安全的回收，每步写前从原登记复核活动/席位/审查/交付/会话集合与目标，工作树先于迭代分支；范围只能来自可信接管计划，调用参数不能扩大；整体交付复用完整计划与摘要指纹核对，执行前重新读取可信范围，范围变化则零删除。只有交付已整体核实、登记与绑定仓库一致、无未提交改动或占用、会话恢复有可复查证据、分支提交已在本地交付目标内时才回收；任一条件不能证明即保留并说明。`git worktree remove` 不带 `--force`，不切换/重置/清理主检出，不触碰远端分支、GitHub 或原生用户数据。忽略文件未证明可再生产、stash 不可读、存在原生会话但没有 `sessionRecovery` 适配器证据时均保留（见 Q51 的目录删除后会话恢复限制）；分支按刚核实的旧值条件删除，核对后移动的分支不会被强删。多轮之间按空间 + 工单范围隔离，其他轮次资源不动。
 
