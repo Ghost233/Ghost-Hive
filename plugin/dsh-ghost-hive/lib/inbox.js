@@ -14,7 +14,7 @@ import { trustedScopeOf, assertRepoSettledScope, assertCompletePlan, planFingerp
 import { finalCandidateGate } from './final-candidate.js'
 import { allSpaceRepos, repositoryKey } from './multi-repo.js'
 import { buildTimelines } from './timeline.js'
-import { HISTORY_RETENTION_MS, filterHistoryEvents } from './retention.js'
+import { HISTORY_RETENTION_MS, filterHistoryEvents, isHistoryExpired } from './retention.js'
 import { discoveryEvents } from './discover/index.js'
 
 export const INBOX_FILTERS = ['all', 'action', 'major', 'delivery', 'system']
@@ -28,6 +28,43 @@ function reminderView(reminder) {
     deliveredAt: reminder.deliveredAt ?? null,
     attempts: reminder.attempts ?? 0,
     error: reminder.error ?? null,
+  }
+}
+
+/**
+ * Public view of ONE timed rule occurrence. Both the inbox projection and the
+ * Automation Remote endpoint return this exact shape: the optional native
+ * notice state is nested under `notice`, and the occurrence keeps its own
+ * interval snapshot so deleting a rule never erases historical meaning.
+ */
+export function ruleDeliveryView(row) {
+  const mode = row.mode === 'wake' ? 'wake' : 'reminder'
+  const targetKind = mode === 'wake' ? (row.targetKind === 'role' ? 'role' : 'session') : null
+  return {
+    id: row.id, ruleId: row.ruleId ?? null, kind: row.kind ?? null, intervalMinutes: row.intervalMinutes ?? null,
+    title: row.title ?? '', message: row.message ?? '',
+    scheduledAt: row.scheduledAt ?? null, triggeredAt: row.triggeredAt ?? null, deliveredAt: row.deliveredAt ?? null,
+    status: row.status ?? 'delivered', mode, spaceId: row.spaceId ?? null,
+    targetKind,
+    targetRole: targetKind === 'role' ? (row.targetRole ?? null) : null,
+    targetRepoKey: targetKind === 'role' ? (row.targetRepoKey ?? null) : null,
+    targetTicket: targetKind === 'role' ? (row.targetTicket ?? null) : null,
+    targetSessionId: mode === 'wake' ? (row.targetSessionId ?? row.sessionId ?? null) : null,
+    notice: {
+      status: row.noticeStatus ?? 'not-requested',
+      deliveredAt: row.noticeDeliveredAt ?? null,
+      error: row.noticeError ?? null,
+    },
+    // A native prompt receipt proves inbox admission only. `taskCompletion`
+    // stays unknown: this ledger never records model work as completed.
+    wake: mode === 'wake' ? {
+      status: row.wakeStatus ?? 'unverified',
+      sessionId: row.targetSessionId ?? row.sessionId ?? null,
+      receiptAt: row.wakeAcceptedAt ?? null,
+      error: row.wakeError ?? null,
+      evidence: row.wakeEvidence ?? null,
+      taskCompletion: 'unknown',
+    } : null,
   }
 }
 
@@ -238,7 +275,7 @@ function makeDecorator({ decisions = null, managers = null, capacityFull = false
  * @param nowMs current time in ms
  * @param retentionMs history horizon (default 30 days)
  */
-export function buildInboxSnapshot({ intakes = [], executions = [], supervisionEntries = [], discovery = null, reminderLedger = null, readLedger = null, alertLedger = null, decisions = null, managerBySpace = null, capacitySnapshot = null, workRecords = [], nowMs = Date.now(), retentionMs = HISTORY_RETENTION_MS } = {}) {
+export function buildInboxSnapshot({ intakes = [], executions = [], supervisionEntries = [], discovery = null, reminderLedger = null, ruleDeliveries = [], readLedger = null, alertLedger = null, decisions = null, managerBySpace = null, capacitySnapshot = null, workRecords = [], nowMs = Date.now(), retentionMs = HISTORY_RETENTION_MS } = {}) {
   const executionByKey = new Map(executions.map(record => [String(record.issueKey), record]))
   const ledger = reminderLedger instanceof Map ? reminderLedger : null
   const managers = managerBySpace instanceof Map ? managerBySpace : null
@@ -316,6 +353,15 @@ export function buildInboxSnapshot({ intakes = [], executions = [], supervisionE
   for (const event of events) {
     if (Object.prototype.hasOwnProperty.call(filters, event.lane)) filters[event.lane] += 1
   }
+  // #139: timed user reminders are ordinary inbox notifications, never task
+  // events. They keep their own stable occurrence id and obey the same horizon;
+  // they never enter issue timelines, pending decisions or reminder re-alerts.
+  const notifications = (Array.isArray(ruleDeliveries) ? ruleDeliveries : [])
+    .filter(row => row && typeof row.id === 'string' && row.id !== '' && !isHistoryExpired(row.scheduledAt ?? row.triggeredAt ?? row.deliveredAt, nowMs, retentionMs))
+    .map(ruleDeliveryView)
+    .sort((a, b) => String(b.scheduledAt ?? '').localeCompare(String(a.scheduledAt ?? '')) || String(a.id).localeCompare(String(b.id)))
+  filters.all += notifications.length
+  filters.system += notifications.length
   // 待我处理 = 30 天内行动事件 + 当前仍未决任务的独立投影。全部动态仍只含
   // 历史事件，待办行不会伪装成今天发生的历史。
   const visibleActionIds = new Set(events.filter(event => event.lane === 'action').map(event => event.id))
@@ -402,6 +448,7 @@ export function buildInboxSnapshot({ intakes = [], executions = [], supervisionE
     pending,
     reminders,
     reminderSummary: summary,
+    notifications,
     decisionSummary,
   }
 }

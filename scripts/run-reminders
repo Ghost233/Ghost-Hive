@@ -1,0 +1,217 @@
+#!/usr/bin/env node
+// #139/#166 isolated reminder and fixed-session wake verification. No DSH
+// profile, plugin install, real schedule, GitHub or external model is touched.
+// A loopback HTTP model endpoint counts any attempted model call and MUST stay
+// at zero; wake turns are counted only by the in-process native controller stub.
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import http from 'node:http'
+import { pathToFileURL } from 'node:url'
+import { registerHooks } from 'node:module'
+import assert from 'node:assert/strict'
+import { createReminderService } from '../plugin/dsh-ghost-hive/lib/reminders.js'
+import { createPeriodicReportService } from '../plugin/dsh-ghost-hive/lib/periodic-report.js'
+
+const RESOURCES = process.env.DSH_STATION_RESOURCES ?? '/Applications/Ghost DSH Station.app/Contents/Resources'
+const hostAnchor = pathToFileURL(path.join(RESOURCES, 'node_modules/@deepseek-ai/dsh/package.json')).href
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier.startsWith('@deepseek-ai/')) {
+      try { return nextResolve(specifier, context) } catch { return nextResolve(specifier, { ...context, parentURL: hostAnchor }) }
+    }
+    return nextResolve(specifier, context)
+  },
+})
+const { HiveRemoteService } = await import('../plugin/dsh-ghost-hive/lib/service.js')
+
+const T0 = Date.parse('2026-12-25T10:00:00.000Z')
+const MIN = 60_000
+const SESSION = 'isolated-reminder-manager'
+const WORKER = 'isolated-reminder-worker'
+const HANDOFF = 'isolated-reminder-handoff'
+const SPACE = { id: 'isolated-alpha', name: 'Alpha 隔离空间', homeRepoMode: false, repo: { workspaceId: 'isolated-ws', workspacePath: '/repo/isolated-alpha' } }
+const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hive-run-reminders-'))
+let loopbackHits = 0
+let llmCalls = 0
+const server = http.createServer((req, res) => { loopbackHits += 1; req.resume(); res.writeHead(500, { 'content-type': 'text/plain' }); res.end('model endpoint must not be reached by timed reminders') })
+await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+const modelUrl = 'http://127.0.0.1:' + server.address().port + '/v1/chat/completions'
+const checks = []
+const check = (name, condition, detail) => { assert.ok(condition, name + (detail ? ': ' + detail : '')); checks.push({ name, ok: true, ...(detail === undefined ? {} : { detail }) }) }
+
+function makeHarness(stateDir, nowRef) {
+  const injected = []
+  const prompted = []
+  const startedTurns = []
+  const unavailable = new Set()
+  const agent = { id: SESSION, status: 'idle', inject(message) { injected.push(message) } }
+  const worker = { id: WORKER, status: 'idle', inject() { throw new Error('wake must use native prompt, not inject') } }
+  const agentsMap = new Map([[SESSION, agent], [WORKER, worker]])
+  const workspace = { id: 'isolated-ws', path: '/repo/isolated-alpha', sessionIds: [SESSION, WORKER, HANDOFF] }
+  const registry = { get: id => (id === workspace.id ? workspace : undefined), list: () => [workspace] }
+  const eventsLog = []
+  const agents = { get: id => agentsMap.get(id) }
+  const sessionController = {
+    resolveAgent: async id => {
+      if (unavailable.has(id) || !agentsMap.has(id)) {
+        const error = new Error('session not found: ' + id)
+        error.code = 'session/not-found'
+        return { error }
+      }
+      return { agent: agentsMap.get(id) }
+    },
+    events: async () => ({ records: eventsLog }),
+    prompt: async request => {
+      prompted.push(structuredClone(request))
+      const found = await sessionController.resolveAgent(request.sessionId)
+      if (found.error) throw found.error
+      eventsLog.push({ sessionId: request.sessionId, type: 'agent/inbox/spliced', data: { inserted: [{ role: 'user', source: { kind: 'user', rpcId: request.requestId }, content: request.content }] } })
+      startedTurns.push({ sessionId: request.sessionId, requestId: request.requestId })
+      found.agent.status = 'running'
+      return { accepted: true }
+    },
+  }
+  const ctxGet = name => ({ agents, sessionController, workspaceRegistry: registry, logger: { warn: () => {} } })[name]
+  const reminders = createReminderService({
+    ctx: { get: ctxGet }, stateDir,
+    intakeStore: { listTakeovers: () => [{ spaceId: SPACE.id, mainSessionId: SESSION }], clearAll() {} },
+    executionStore: { list: () => [], clearAll() {} },
+    store: { listSpaces: () => [SPACE], getSpace: id => (id === SPACE.id ? SPACE : null) },
+    now: () => nowRef.value,
+  })
+  const remoteCtx = {
+    reminders, registry, store: { listSpaces: () => [SPACE], getSpace: id => (id === SPACE.id ? SPACE : null) },
+    intakeStore: { listTakeovers: () => [{ spaceId: SPACE.id, mainSessionId: SESSION }] },
+    executionStore: { list: () => [] }, inboxReads: null, decisions: null,
+    capacityService: { backfill: { snapshot: () => null } }, supervisionEntries: () => [],
+    mainSettleStore: null, candidateStore: null,
+  }
+  return { reminders, injected, prompted, startedTurns, unavailable, agent, worker, agentsMap, remoteCtx, call: (method, ...args) => HiveRemoteService.prototype[method].call(remoteCtx, ...args), eventsLog }
+}
+
+try {
+  const nowRef = { value: T0 }
+  let harness = makeHarness(root, nowRef)
+  const { call } = harness
+  const snapshot0 = call('reminderRules')
+  check('initial snapshot is empty and readable', snapshot0.rules.length === 0 && snapshot0.deliveries.length === 0)
+  check('selectable space exposes trusted manager target', snapshot0.spaces.find(space => space.id === SPACE.id)?.managerSessionId === SESSION)
+
+  const created = call('saveReminderRule', { title: '每周发提醒', message: '无新活动也按时送达', kind: 'recurring', startAt: new Date(T0 + MIN).toISOString(), intervalMinutes: 5, spaceId: SPACE.id })
+  const ruleId = created.rule.id
+  check('rule added and observable', created.rules.length === 1 && created.rules[0].id === ruleId && created.rules[0].enabled === true)
+
+  // Real periodic report service on the same isolated directory, explicitly
+  // enabled for the one space. Its LLM is a loopback-dependent stream that MUST
+  // never be invoked when there is zero activity.
+  const periodic = createPeriodicReportService({
+    stateDir: root,
+    store: { listSpaces: () => [SPACE], getSpace: id => (id === SPACE.id ? SPACE : null) },
+    intakeStore: { listTakeovers: () => [] }, executionStore: { list: () => [] },
+    workspaceRegistry: { get: id => (id === 'isolated-ws' ? { id: 'isolated-ws', path: '/repo/isolated-alpha', sessionIds: [SESSION] } : undefined), list: () => [{ id: 'isolated-ws', path: '/repo/isolated-alpha', sessionIds: [SESSION] }] },
+    llm: { async *stream(req) { llmCalls += 1; await fetch(modelUrl, { method: 'POST', body: JSON.stringify(req ?? {}) }).catch(() => {}); yield { type: 'text-delta', text: 'unexpected' }; yield { type: 'finish', reason: { kind: 'stop' } } } },
+    selection: () => ({ provider: 'isolated-loopback', model: 'must-not-run' }), timeoutMs: 2000,
+    now: () => nowRef.value,
+    nativeServices: () => ({ agents: harness.remoteCtx.agents, sessionController: { resolveAgent: async () => ({ agent: undefined }), events: async () => ({ records: [] }) } }),
+  })
+  periodic.configure({ spaceId: SPACE.id, agent: { session: { id: SESSION, header: { cwd: '/repo/isolated-alpha' } } }, enabled: true, intervalMinutes: 1 })
+  check('periodic work report explicitly enabled for isolation check', periodic.status(SPACE.id).spaces[SPACE.id].enabled === true)
+
+  // Not due yet: nothing happens.
+  nowRef.value = T0 + 30_000
+  await harness.reminders.scan()
+  check('not due yet sends nothing', harness.injected.length === 0 && call('inbox').notifications.length === 0)
+
+  // Due: no activity, but reminder reaches inbox and the non-waking manager channel.
+  nowRef.value = T0 + MIN
+  await harness.reminders.scan()
+  const inbox1 = call('inbox')
+  check('due reminder delivered to inbox with no activity', inbox1.notifications.length === 1 && inbox1.notifications[0].title === '每周发提醒', JSON.stringify(inbox1.notifications))
+  check('delivered notice is non-waking and carries stable occurrence envelope', harness.injected.length === 1 && harness.injected[0].source.form === 'notice' && /\[HIVE-REMINDER-RULE\] /.test(harness.injected[0].content[0].text))
+  check('no model endpoint hit', loopbackHits === 0 && llmCalls === 0)
+
+  // Repeated scans and a real service restart at the same instant: same trigger never duplicates.
+  await harness.reminders.scan()
+  await harness.reminders.scan()
+  check('repeated tick never duplicates the occurrence', call('inbox').notifications.length === 1 && harness.injected.length === 1)
+  harness.reminders.dispose()
+  harness = makeHarness(root, nowRef)
+  await harness.reminders.scan()
+  check('restart at same trigger never duplicates', harness.call('inbox').notifications.length === 1 && harness.injected.length === 0 && harness.call('reminderRules').deliveries.length === 1)
+
+  // Edit title: current occurrence stays once.
+  harness.call('saveReminderRule', { id: ruleId, title: '每周发提醒（已编辑）' })
+  await harness.reminders.scan()
+  check('edit is observable without duplicating current occurrence', harness.call('reminderRules').rules[0].title === '每周发提醒（已编辑）' && harness.call('reminderRules').deliveries.length === 1)
+
+  // Disable: due time passes silently. Resume: no backfill; next future occurrence fires once.
+  harness.call('setReminderRuleEnabled', ruleId, false)
+  nowRef.value = T0 + 6 * MIN + 30_000
+  await harness.reminders.scan()
+  check('disabled rule does not trigger', harness.call('reminderRules').deliveries.length === 1 && harness.injected.length === 0)
+  harness.call('setReminderRuleEnabled', ruleId, true)
+  check('resume is observable and schedules next future occurrence', harness.call('reminderRules').rules[0].enabled === true && harness.call('reminderRules').rules[0].nextDueAt === new Date(T0 + 11 * MIN).toISOString())
+  await harness.reminders.scan()
+  check('resume never backfills missed reminders', harness.call('reminderRules').deliveries.length === 1)
+  nowRef.value = T0 + 16 * MIN
+  await harness.reminders.scan()
+  const afterResume = harness.call('reminderRules')
+  check('next occurrence fires with edited title', afterResume.deliveries.length === 2 && afterResume.deliveries.some(row => row.title === '每周发提醒（已编辑）'))
+
+  // Periodic reports at due instants with no new activity remain silent; no model call.
+  await periodic.tick(T0 + 2 * MIN)
+  await periodic.tick(T0 + 16 * MIN)
+  const pstatus = periodic.status(SPACE.id)
+  check('periodic work report with zero activity never calls the model', llmCalls === 0 && loopbackHits === 0)
+  check('periodic work report records only skipped-no-activity runs and sends no notice', pstatus.runs.length > 0 && pstatus.runs.every(run => run.status === 'skipped-no-activity'), JSON.stringify(pstatus.runs))
+  check('timed reminders do not increment periodic cursors or create report runs', !pstatus.runs.some(run => String(run.runId).includes('rule:') || String(run.runId).includes('reminder')))
+  check('optional native notices from reminders remain non-waking, zero model endpoint hit', loopbackHits === 0 && llmCalls === 0 && harness.injected.length === 1)
+
+  // Delete: future schedule stops; inbox history remains.
+  harness.call('deleteReminderRule', ruleId)
+  nowRef.value = T0 + 30 * MIN
+  await harness.reminders.scan()
+  check('deleted rule stops future triggers while history remains', harness.call('reminderRules').rules.length === 0 && harness.call('inbox').notifications.length === 2 && harness.injected.length === 1)
+
+  // #166 timed wake of a fixed session: ordinary reminders above never called
+  // native prompt; a wake occurrence does, targeting the stored session only.
+  const wakeStart = T0 + 31 * MIN
+  const wakeCreated = harness.call('saveReminderRule', { title: '固定会话唤醒', message: '请检查当前工作并继续', kind: 'recurring', startAt: new Date(wakeStart).toISOString(), intervalMinutes: 5, mode: 'wake', targetSessionId: WORKER })
+  const wakeId = wakeCreated.rule.id
+  check('wake rule stores one explicit fixed target and lists selectable sessions', wakeCreated.rule.mode === 'wake' && wakeCreated.rule.targetSessionId === WORKER && wakeCreated.sessions.some(session => session.id === WORKER))
+  nowRef.value = wakeStart
+  await harness.reminders.scan()
+  check('timed wake invokes native prompt only in the fixed target and starts a turn', harness.prompted.length === 1 && harness.prompted[0].sessionId === WORKER && harness.startedTurns.length === 1 && harness.startedTurns[0].sessionId === WORKER && harness.injected.length === 1, JSON.stringify({ prompted: harness.prompted.map(p => p.sessionId), turns: harness.startedTurns }))
+  check('ordinary manager reminder stayed non-waking while wake started worker turn', harness.agent.status === 'idle' && harness.worker.status === 'running')
+  const wakeRow1 = harness.call('reminderRules').deliveries.find(row => row.ruleId === wakeId)
+  check('wake receipt is separate from inbox delivery and task completion', wakeRow1.mode === 'wake' && wakeRow1.wake.status === 'accepted' && Boolean(wakeRow1.wake.receiptAt) && wakeRow1.wake.taskCompletion === 'unknown' && wakeRow1.notice.status === 'not-requested')
+
+  // Role handoff after saving the rule does not retarget the fixed session.
+  harness.remoteCtx.intakeStore.listTakeovers = () => [{ spaceId: SPACE.id, mainSessionId: HANDOFF }]
+  nowRef.value = T0 + 36 * MIN
+  await harness.reminders.scan()
+  check('role handoff never retargets or switches channel for the saved wake rule', harness.prompted.length === 2 && harness.prompted.every(call => call.sessionId === WORKER) && harness.startedTurns.map(turn => turn.sessionId).join(',') === [WORKER, WORKER].join(',') && harness.injected.length === 1)
+
+  // Fixed target invalid: record failure, never fall back to the valid manager or new handoff.
+  harness.unavailable.add(WORKER)
+  nowRef.value = T0 + 41 * MIN
+  await harness.reminders.scan()
+  const wakeRowFailed = harness.call('reminderRules').deliveries.find(row => row.ruleId === wakeId && row.scheduledAt === new Date(T0 + 41 * MIN).toISOString())
+  check('invalid fixed target fails without rerouting to manager or handoff session', wakeRowFailed.mode === 'wake' && wakeRowFailed.wake.status === 'unavailable' && wakeRowFailed.wake.sessionId === WORKER && harness.startedTurns.length === 2 && harness.agent.status === 'idle' && harness.injected.length === 1, JSON.stringify(wakeRowFailed))
+  harness.unavailable.delete(WORKER)
+  harness.call('deleteReminderRule', wakeId)
+  nowRef.value = T0 + 46 * MIN
+  await harness.reminders.scan()
+  check('deleted wake rule stops later prompts while its receipts remain', harness.prompted.length === 3 && harness.startedTurns.length === 2 && harness.call('reminderRules').deliveries.filter(row => row.ruleId === wakeId).length === 3)
+  harness.reminders.clearAll()
+  check('explicit clear removes rules and deliveries', harness.call('reminderRules').rules.length === 0 && harness.call('reminderRules').deliveries.length === 0)
+  harness.reminders.dispose()
+  console.log(JSON.stringify({ ok: true, isolatedRoot: root, loopbackHits, llmCalls, checks }, null, 2))
+} catch (error) {
+  console.error('FAILED', error?.stack ?? error)
+  process.exitCode = 1
+} finally {
+  server.close()
+  fs.rmSync(root, { recursive: true, force: true })
+}

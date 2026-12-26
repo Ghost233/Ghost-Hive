@@ -1237,7 +1237,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   // records, and only checks on a real trigger or the five-minute fallback with
   // new evidence. Its alerts reach the inbox through the same stable event ids.
   let supervision = null
-  const reminders = createReminderService({ ctx, stateDir, intakeStore, executionStore, store, inboxReads, logger: svc('logger'), supervisionEntries: () => supervision?.entries() ?? [] })
+  const reminders = createReminderService({ ctx, stateDir, intakeStore, executionStore, store, inboxReads, logger: svc('logger'), supervisionEntries: () => supervision?.entries() ?? [], canWake: () => lifecycle.canAct(), onWakeBlocked: () => lifecycle.recordBlocked('reminder-wake'), managerHandoverStore, ownerHandoverStore })
   // T60c: one normalized supervision config shared by production supervision, report model selection and Settings diagnostics.
   // Flat supervisor* keys override config.supervision.* when present. Reports do not read supervision.enabled (independent authorization).
   const supervisionConfigResolved = resolveSupervisionConfig(config)
@@ -1334,6 +1334,9 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   // T52b optional periodic reports: default OFF everywhere. The slow unref'd timer
   // only drives cheap due checks; with no enabled space a tick is a pure no-op
   // (no model call, no delivery, no proactive trigger), and disposing clears it.
+  // #139: this SAME existing tick also checks user timed reminder rules; no second
+  // scheduler is created. A due ordinary reminder writes only the inbox ledger and
+  // optionally uses the existing non-waking inject channel, never a model turn.
   const periodicReports = createPeriodicReportService({
     stateDir, store, intakeStore, executionStore, workspaceRegistry: ctx.workspaceRegistry,
     llm: () => svc('llm'), selection: reportSelection, timeoutMs: reportConfig.timeoutMs,
@@ -1342,6 +1345,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   })
   const PERIODIC_TICK_MS = 30_000
   const periodicTimer = setInterval(() => {
+    reminders.scan().catch(() => {})
     periodicReports.tick().catch(() => {})
     // Recovery of deferred first-candidate reviews is a controlled retry of
     // queued work only; it never touches manual pool entries or wakes managers.
@@ -1638,7 +1642,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     supervisionConfig: { enabled: supervisionConfigResolved.enabled, provider: supervisionConfigResolved.provider, model: supervisionConfigResolved.model, timeoutMs: supervisionConfigResolved.timeoutMs },
     supervisionEntries: () => supervision.entries(), supervision, diagnosis,
     candidateStore, mainSettleStore, executionPrStore, reviewStore, mergeStore, repoDescriptions, discovery, startAuthorizationStore,
-    managerHandover, ownerHandover, lifecycle, canActSpace: canActInSpace, queueAuthority: authorizeQueueAdjustment,
+    managerHandover, ownerHandover, managerHandoverStore, ownerHandoverStore, lifecycle, canActSpace: canActInSpace, queueAuthority: authorizeQueueAdjustment,
     workRecordStore,
   })
   // hiveRemote lets trusted Host fixtures exercise the same Remote facade the Web

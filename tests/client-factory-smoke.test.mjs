@@ -22,7 +22,7 @@ function loadClientFactory() {
   let code = fs.readFileSync(clientPath, 'utf8')
   const anchor = "    return {\n      inject: ['slots', 'layout', 'connection', 'locale'],"
   assert.ok(code.includes(anchor), 'factory return anchor present')
-  code = code.replace(anchor, '    window.__testCapture({ TaskDetailDrawer, HivePanel, IssueHive, InspectionHistoryPage })\n' + anchor)
+  code = code.replace(anchor, '    window.__testCapture({ TaskDetailDrawer, HivePanel, IssueHive, InspectionHistoryPage, AutomationPage, InboxPage })\n' + anchor)
   vm.runInNewContext(code, sandbox, { filename: clientPath })
   assert.ok(registration && registration.id === 'dsh-ghost-hive' && typeof registration.factory === 'function', 'ModuleLoader.load registered dsh-ghost-hive factory')
 
@@ -276,4 +276,99 @@ test('InspectionHistoryPage exposes per-target pause, resume and immediate check
   assert.ok(resumeBeta, 'resume button is bound to its target key')
   resumeBeta.props.onClick()
   assert.ok(calls.some(call => call.name === 'inspectionSetTargetPaused' && call.payload?.input?.issueKey === 'github.com/acme-org/beta#33' && call.payload?.input?.paused === false), 'clicking resume calls the pause endpoint with paused=false')
+})
+
+test('Automation and Inbox pages render reminder rule controls and delivered notifications without Chrome', () => {
+  const { AutomationPage, InboxPage, runWithStates } = loadClientFactory()
+  const t = key => (key === 'reminderRuleRecurringTag' ? '每 {n} 分钟' : key)
+  const snapshot = {
+    rules: [{ id: 'r1', title: '定时提醒标题', message: '正文', kind: 'recurring', intervalMinutes: 15, startAt: '2026-12-25T10:01:00.000Z', nextDueAt: '2026-12-25T10:16:00.000Z', enabled: true, spaceId: null, completedAt: null }],
+    deliveries: [{ id: 'rule:r1@2026-12-25T10:01:00.000Z', ruleId: 'r1', title: '定时提醒标题', message: '正文', kind: 'recurring', intervalMinutes: 15, scheduledAt: '2026-12-25T10:01:00.000Z', triggeredAt: '2026-12-25T10:01:00.000Z', deliveredAt: '2026-12-25T10:01:00.000Z', status: 'delivered', spaceId: null, notice: { status: 'not-requested', deliveredAt: null, error: null } }],
+    summary: { rules: 1, active: 1, delivered: 1, noticePending: 0, noticeUnavailable: 0 },
+    spaces: [{ id: 's1', name: 'Alpha', managerSessionId: 'manager-1' }],
+  }
+  const automation = runWithStates([snapshot], () => AutomationPage({ t, callRemote: async () => snapshot }))
+  const automationText = allStrings(automation).join(' | ')
+  assert.ok(automationText.includes('reminderRuleNew') && automationText.includes('reminderRuleSubmit'))
+  assert.ok(automationText.includes('reminderRuleOnce') && automationText.includes('reminderRuleRecurring'))
+  assert.ok(automationText.includes('reminderRuleSpaceInboxOnly'))
+  assert.ok(automationText.includes('定时提醒标题') && automationText.includes('reminderRuleDelete') && automationText.includes('reminderRulePause'))
+  assert.ok(automationText.includes('rule:r1@2026-12-25T10:01:00.000Z'), 'delivered occurrence is visible with its stable id')
+  assert.ok(automationText.includes('reminderRuleNoticeNotRequested'))
+
+  const deletedSnapshot = {
+    ...snapshot,
+    rules: [],
+    deliveries: [{
+      ...snapshot.deliveries[0], ruleId: 'deleted-rule', title: '已删除规则的提醒', intervalMinutes: 7,
+      notice: { status: 'unavailable', deliveredAt: null, error: 'manager session has no live agent' },
+    }],
+    summary: { rules: 0, active: 0, delivered: 1, noticePending: 0, noticeUnavailable: 1 },
+  }
+  const deletedAutomation = runWithStates([deletedSnapshot], () => AutomationPage({ t, callRemote: async () => deletedSnapshot }))
+  const deletedText = allStrings(deletedAutomation).join(' | ')
+  assert.ok(deletedText.includes('每 7 分钟'), 'deleted rule history must render its stored intervalMinutes directly, never reverse lookup')
+  assert.ok(!deletedText.includes('每 ? 分钟'))
+  assert.ok(deletedText.includes('reminderRuleNoticeUnavailable'), 'unavailable notice status must render instead of the inbox-only default')
+  assert.ok(deletedText.includes('manager session has no live agent'), 'real notice error must remain visible')
+  assert.ok(!deletedText.includes('reminderRuleNoticeNotRequested'), 'deleted rule history must not mislabel a failed notice as inbox-only')
+
+  const inboxSnapshot = {
+    filters: { all: 1, action: 0, major: 0, delivery: 0, system: 1 }, events: [], timelines: [], reminders: [], reminderSummary: { delivered: 0, pending: 0, unverified: 0, unavailable: 0, unsupported: 0, total: 0 },
+    notifications: snapshot.deliveries.map(row => ({ ...row, notice: { status: 'delivered', deliveredAt: row.deliveredAt, error: null } })),
+    delivery: { items: [], counts: { total: 0, awaiting: 0, approved: 0, delivered: 0, blocked: 0 } }, pending: [], supervision: null,
+  }
+  const inbox = runWithStates([inboxSnapshot, null, false, 'all'], () => InboxPage({ t, callRemote: async () => inboxSnapshot, locateTask: () => {}, openSession: () => {}, discuss: async () => ({}), prepareDraft: async () => ({}) }))
+  const inboxText = allStrings(inbox).join(' | ')
+  assert.ok(inboxText.includes('reminderRuleDeliveriesTitle') && inboxText.includes('定时提醒标题'))
+  assert.ok(inboxText.includes('data-hive-notification') || inboxText.includes('reminderRuleNoticeDelivered'))
+  assert.ok(!inboxText.includes('emptyInbox'), 'a delivered reminder keeps the inbox non-empty even when no issue timelines exist')
+})
+
+test('Automation and Inbox render fixed-session wake target, receipt-only status and non-completion caveat', () => {
+  const { AutomationPage, InboxPage, runWithStates } = loadClientFactory()
+  const t = key => key
+  const accepted = {
+    id: 'rule:w1@2026-12-25T10:01:00.000Z', ruleId: 'w1', title: '固定唤醒', message: '检查当前工作并继续', kind: 'recurring', intervalMinutes: 15,
+    scheduledAt: '2026-12-25T10:01:00.000Z', triggeredAt: '2026-12-25T10:01:00.000Z', deliveredAt: '2026-12-25T10:01:00.000Z', status: 'delivered',
+    mode: 'wake', targetSessionId: 'worker-1',
+    notice: { status: 'not-requested', deliveredAt: null, error: null },
+    wake: { status: 'accepted', sessionId: 'worker-1', receiptAt: '2026-12-25T10:01:01.000Z', error: null, evidence: 'native-prompt-receipt', taskCompletion: 'unknown' },
+  }
+  const unavailable = {
+    ...accepted, id: 'rule:w1@2026-12-25T10:16:00.000Z', scheduledAt: '2026-12-25T10:16:00.000Z', triggeredAt: '2026-12-25T10:16:00.000Z', deliveredAt: '2026-12-25T10:16:00.000Z',
+    wake: { status: 'unavailable', sessionId: 'worker-1', receiptAt: null, error: 'fixed target session worker-1 is unavailable: session not found', evidence: null, taskCompletion: 'unknown' },
+  }
+  const snapshot = {
+    rules: [{ id: 'w1', title: '固定唤醒', message: '检查当前工作并继续', kind: 'recurring', intervalMinutes: 15, startAt: '2026-12-25T10:01:00.000Z', nextDueAt: '2026-12-25T10:31:00.000Z', enabled: true, mode: 'wake', targetSessionId: 'worker-1', spaceId: null, completedAt: null }],
+    deliveries: [accepted, unavailable],
+    summary: { rules: 1, active: 1, delivered: 2, noticePending: 0, noticeUnavailable: 0 },
+    spaces: [{ id: 's1', name: 'Alpha', managerSessionId: 'manager-1' }],
+    sessions: [{ id: 'worker-1', workspaceId: 'ws1', workspaceName: 'Alpha workspace' }, { id: 'manager-1', workspaceId: 'ws1', workspaceName: 'Alpha workspace' }],
+  }
+  // useState order: snapshot,error,notice,busy,editingId,title,message,kind,startAt,interval,spaceId,mode,targetSessionId
+  const states = [snapshot, undefined, undefined, undefined, 'w1', undefined, undefined, undefined, undefined, undefined, '', 'wake', 'worker-1']
+  const automation = runWithStates(states, () => AutomationPage({ t, callRemote: async () => snapshot }))
+  const automationText = allStrings(automation).join(' | ')
+  assert.ok(automationText.includes('reminderRuleModeNotice') && automationText.includes('reminderRuleModeWake'), 'form offers ordinary reminder and fixed-session wake modes')
+  assert.ok(automationText.includes('reminderRuleWakeTarget') && automationText.includes('reminderRuleWakeTargetHint'), 'wake mode exposes fixed target field and handoff/no-reroute explanation')
+  assert.ok(automationText.includes('Alpha workspace · worker-1'), 'fixed target options and rule rows show the stored session label')
+  assert.ok(automationText.includes('reminderRuleWakeReceiptHint') && automationText.includes('reminderRuleWakeNotCompletion'), 'receipt is visibly distinguished from task completion')
+  assert.ok(automationText.includes('reminderRuleWakeAccepted') && automationText.includes('reminderRuleWakeReceiptAt'), 'accepted wake receipt status and time render')
+  assert.ok(automationText.includes('reminderRuleWakeUnavailable') && automationText.includes('fixed target session worker-1 is unavailable'), 'invalid fixed target failure renders without reroute claim')
+  assert.ok(!automationText.includes('reminderRuleNoticeNotRequested'), 'wake deliveries never render as ordinary inbox-only notices')
+  assert.ok(!automationText.includes('reminderRuleSpaceHint'), 'wake form does not offer a role-relative space notice target')
+  assert.ok(!automationText.includes('reminderRuleCompleted'), 'accepted prompt receipt never renders as task completion')
+
+  const inboxSnapshot = {
+    filters: { all: 2, action: 0, major: 0, delivery: 0, system: 2 }, events: [], timelines: [], reminders: [], reminderSummary: { delivered: 0, pending: 0, unverified: 0, unavailable: 0, unsupported: 0, total: 0 },
+    notifications: [accepted, unavailable],
+    delivery: { items: [], counts: { total: 0, awaiting: 0, approved: 0, delivered: 0, blocked: 0 } }, pending: [], supervision: null,
+  }
+  const inbox = runWithStates([inboxSnapshot, null, false, 'all'], () => InboxPage({ t, callRemote: async () => inboxSnapshot, locateTask: () => {}, openSession: () => {}, discuss: async () => ({}), prepareDraft: async () => ({}) }))
+  const inboxText = allStrings(inbox).join(' | ')
+  assert.ok(inboxText.includes('reminderRuleModeTagWake') && inboxText.includes('reminderRuleWakeAccepted') && inboxText.includes('reminderRuleWakeNotCompletion'))
+  assert.ok(inboxText.includes('reminderRuleWakeTargetMeta') && inboxText.includes('worker-1'))
+  assert.ok(inboxText.includes('reminderRuleWakeUnavailable') && inboxText.includes('fixed target session worker-1 is unavailable'))
+  assert.ok(!inboxText.includes('reminderRuleNoticeNotRequested'), 'inbox wake notifications use the wake contract, not an ordinary notice label')
 })

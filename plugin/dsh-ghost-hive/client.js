@@ -1091,6 +1091,109 @@ window.__ModuleLoader__.load({
         actionNotDone: '未执行',
         actionStopQuiescencePending: '；回合真实停稳仍待原生证据核实',
         actionFailed: '看板操作失败',
+        navAutomation: '自动化',
+        automationTitle: '自动化',
+        automationSubtitle: '管理一次性及周期性提醒。普通提醒只写入收件箱并按需发送不唤醒通知；定时唤醒固定会话会启动 Agent 回合。两者与周期工作报告相互独立，互不替代。',
+        reminderRuleNew: '新建提醒',
+        reminderRuleEditTitle: '编辑提醒',
+        reminderRuleEmpty: '尚无定时提醒规则',
+        reminderRuleEmptyHint: '创建一次性或周期性提醒，即使没有新活动也会按设置送达收件箱。',
+        reminderRuleTitle: '提醒标题',
+        reminderRuleTitlePlaceholder: '例如：提醒团队发周报',
+        reminderRuleMessage: '提醒正文',
+        reminderRuleMessagePlaceholder: '可选，提醒中要展示的内容',
+        reminderRuleKind: '提醒类型',
+        reminderRuleOnce: '一次性',
+        reminderRuleRecurring: '周期性',
+        reminderRuleTime: '提醒时间',
+        reminderRuleTimeHint: '按本机时区填写；修改时间或间隔会重新排程。',
+        reminderRuleInterval: '重复间隔（分钟）',
+        reminderRuleIntervalHint: '最少 1 分钟；每日为 1440 分钟。',
+        reminderRuleSpace: '额外通知',
+        reminderRuleSpaceInboxOnly: '仅 Hive 收件箱（不启动模型）',
+        reminderRuleSpaceOption: '{name} · 总管会话（不唤醒）',
+        reminderRuleSpaceInactiveOption: '{name} · 空间已暂停或归档（仅入收件箱）',
+        reminderRuleSpaceHint: '仅入收件箱已经送达；选择空间会额外尝试宿主原生非唤醒通知。会话繁忙时同一触发安静重试，不换会话、不启动模型。',
+        reminderRuleMode: '触发方式',
+        reminderRuleModeNotice: '普通提醒（收件箱，不唤醒）',
+        reminderRuleModeWake: '定时唤醒会话或角色',
+        reminderRuleWakeKind: '唤醒目标类型',
+        reminderRuleWakeKindSession: '固定会话（交接不改投）',
+        reminderRuleWakeKindRole: '当前角色（到期解析现任）',
+        reminderRuleWakeRole: '目标角色',
+        reminderRuleWakeRoleManager: '空间主管',
+        reminderRuleWakeRoleOwner: '业务仓负责人',
+        reminderRuleWakeRoleExecutor: '工单执行者',
+        reminderRuleWakeRoleSpace: '所属空间',
+        reminderRuleWakeRoleSpacePlaceholder: '选择项目空间',
+        reminderRuleWakeRepo: '目标仓库',
+        reminderRuleWakeRepoPlaceholder: '选择已绑定仓库',
+        reminderRuleWakeTicket: '完整工单引用',
+        reminderRuleWakeTicketPlaceholder: 'host/owner/repo#12',
+        reminderRuleWakeRoleHint: '到期时按角色解析现任会话；空间暂停/归档、角色不唯一或找不到现任时记录失败，不猜测改投。',
+        reminderRuleWakeRoleMeta: '当前角色',
+        reminderRuleWakeTarget: '固定目标会话',
+        reminderRuleWakeTargetPlaceholder: '选择固定会话',
+        reminderRuleWakeTargetHint: '触发时向此固定会话发送原生提示并启动 Agent 回合；会话失效时记录失败，不改投其他会话。之后角色交接不会改变此目标。',
+        reminderRuleWakeNoSessions: '没有可选的固定会话',
+        reminderRuleWakeReceiptHint: '回执只表示目标会话的原生收件箱已接受提示，不代表任务完成；请以实际回合和工作结果为准。',
+        reminderRuleModeTagNotice: '普通提醒',
+        reminderRuleModeTagWake: '定时唤醒',
+        reminderRuleWakeTargetMeta: '固定会话',
+        reminderRuleWakeNotCompletion: '仅投递回执 · 任务完成未知',
+        reminderRuleWakeSending: '唤醒已封存（等待回执）',
+        reminderRuleWakeAccepted: '目标会话已接受提示（仅回执）',
+        reminderRuleWakeUnavailable: '目标无法确定或已失效，未改投',
+        reminderRuleWakeSpacePaused: '空间已暂停，未唤醒',
+        reminderRuleWakeSpaceArchived: '空间已归档，未唤醒',
+        reminderRuleWakeRejected: '目标会话拒绝提示',
+        reminderRuleWakeUnverified: '唤醒回执待核实（不重发）',
+        reminderRuleWakeCancelled: '目标会话唤醒已取消',
+        reminderRuleWakeReceiptAt: '回执时间',
+        reminderRuleSubmit: '保存提醒',
+        reminderRuleUpdateSubmit: '保存修改',
+        reminderRuleCancelEdit: '取消编辑',
+        reminderRuleCancelDelete: '取消',
+        reminderRuleSaveFailed: '保存提醒失败',
+        reminderRuleSaved: '提醒规则已保存。',
+        reminderRuleDeleted: '提醒规则已删除。',
+        reminderRuleDeleteConfirm: '确认删除',
+        reminderRuleDeleteHint: '删除后不再触发；已经送达的收件箱记录保留。',
+        reminderRuleDelete: '删除',
+        reminderRulePause: '停用',
+        reminderRuleResume: '恢复',
+        reminderRulePaused: '提醒规则已停用，不再触发。',
+        reminderRuleResumed: '提醒规则已恢复。',
+        reminderRuleActionFailed: '规则操作失败',
+        reminderRuleEditAction: '编辑',
+        reminderRuleCompleted: '已完成',
+        reminderRuleActive: '启用中',
+        reminderRuleInactive: '已停用',
+        reminderRuleOnceTag: '一次性',
+        reminderRuleRecurringTag: '每 {n} 分钟',
+        reminderRuleNextDue: '下次触发',
+        reminderRuleNoNext: '无后续触发',
+        reminderRuleOnceCompleted: '一次性提醒已完成',
+        reminderRuleRulesTitle: '提醒规则',
+        reminderRuleDeliveriesTitle: '最近送达的提醒',
+        reminderRuleDeliveriesEmpty: '还没有送达记录',
+        reminderRuleDeliveryInbox: '已入收件箱',
+        reminderRuleNoticeDelivered: '总管通知已送达',
+        reminderRuleNoticePending: '总管通知待重试',
+        reminderRuleNoticeUnavailable: '总管通知未送达',
+        reminderRuleNoticeUnsupported: '宿主不支持非唤醒通知',
+        reminderRuleNoticeUnverified: '总管通知待核实（不重发）',
+        reminderRuleNoticeNotRequested: '仅入收件箱',
+        reminderRuleNoticeCancelled: '总管通知已取消',
+        reminderRuleNoticeSpacePaused: '空间已暂停，额外通知未发送',
+        reminderRuleNoticeSpaceArchived: '空间已归档，额外通知未发送',
+        reminderRuleScheduledAt: '计划时间',
+        reminderRuleTriggeredAt: '送达时间',
+        reminderRuleCount: '{active} 启用 / {total} 规则 · {delivered} 次提醒',
+        reminderRuleRefresh: '刷新',
+        reminderRuleLoading: '读取提醒规则…',
+        reminderRuleLoadFailed: '读取提醒规则失败',
+        reminderRuleNoActivityHint: '零活动也会按设置触发；只有固定会话唤醒会启动模型回合，普通提醒不会。',
       },
       en: {
         panel: 'Spaces',
@@ -1665,6 +1768,109 @@ window.__ModuleLoader__.load({
         actionNotDone: 'Not executed',
         actionStopQuiescencePending: '; actual round settling is still awaiting native evidence',
         actionFailed: 'Board action failed',
+        navAutomation: 'Automation',
+        automationTitle: 'Automation',
+        automationSubtitle: 'Manage one-time and recurring reminders. An ordinary reminder writes the inbox and optionally sends a non-waking notice; a timed wake starts an Agent turn in a fixed session. Both stay independent of the periodic work report.',
+        reminderRuleNew: 'New reminder',
+        reminderRuleEditTitle: 'Edit reminder',
+        reminderRuleEmpty: 'No timed reminders yet',
+        reminderRuleEmptyHint: 'Create a one-time or recurring reminder; it is delivered to the inbox on schedule even when there is no new activity.',
+        reminderRuleTitle: 'Title',
+        reminderRuleTitlePlaceholder: 'e.g. Remind the team to send the weekly report',
+        reminderRuleMessage: 'Message',
+        reminderRuleMessagePlaceholder: 'Optional text shown with the reminder',
+        reminderRuleKind: 'Type',
+        reminderRuleOnce: 'One-time',
+        reminderRuleRecurring: 'Recurring',
+        reminderRuleTime: 'Remind at',
+        reminderRuleTimeHint: 'Local time. Editing the time or interval reschedules the rule.',
+        reminderRuleInterval: 'Repeat every (minutes)',
+        reminderRuleIntervalHint: 'Minimum 1 minute; daily is 1440 minutes.',
+        reminderRuleSpace: 'Extra notice',
+        reminderRuleSpaceInboxOnly: 'Hive inbox only (no model turn)',
+        reminderRuleSpaceOption: '{name} · manager session (non-waking)',
+        reminderRuleSpaceInactiveOption: '{name} · space paused/archived (inbox only)',
+        reminderRuleSpaceHint: 'The inbox delivery already happens; a chosen space also tries the host-native non-waking notice. A busy session retries the same occurrence quietly, never switches sessions and never starts a model.',
+        reminderRuleMode: 'Delivery mode',
+        reminderRuleModeNotice: 'Ordinary reminder (inbox, non-waking)',
+        reminderRuleModeWake: 'Timed wake of a session or current role',
+        reminderRuleWakeKind: 'Wake target type',
+        reminderRuleWakeKindSession: 'Fixed session (handoff does not retarget)',
+        reminderRuleWakeKindRole: 'Current role (resolved when due)',
+        reminderRuleWakeRole: 'Target role',
+        reminderRuleWakeRoleManager: 'Space manager',
+        reminderRuleWakeRoleOwner: 'Repository owner',
+        reminderRuleWakeRoleExecutor: 'Issue executor',
+        reminderRuleWakeRoleSpace: 'Space',
+        reminderRuleWakeRoleSpacePlaceholder: 'Choose a space',
+        reminderRuleWakeRepo: 'Repository',
+        reminderRuleWakeRepoPlaceholder: 'Choose a bound repository',
+        reminderRuleWakeTicket: 'Full issue reference',
+        reminderRuleWakeTicketPlaceholder: 'host/owner/repo#12',
+        reminderRuleWakeRoleHint: 'Resolves the current holder when due. Paused/archived spaces, ambiguous roles or missing sessions record a failure without guessing or rerouting.',
+        reminderRuleWakeRoleMeta: 'Current role',
+        reminderRuleWakeTarget: 'Fixed target session',
+        reminderRuleWakeTargetPlaceholder: 'Choose a fixed session',
+        reminderRuleWakeTargetHint: 'Sends a native prompt to this fixed session and starts an Agent turn when due. If the session is gone the failure is recorded and never rerouted; later role handoffs do not change this target.',
+        reminderRuleWakeNoSessions: 'No fixed session is available',
+        reminderRuleWakeReceiptHint: 'A receipt only means the target session accepted the prompt into its native inbox; it does not prove task completion. Check the actual turn and work result.',
+        reminderRuleModeTagNotice: 'Ordinary reminder',
+        reminderRuleModeTagWake: 'Timed wake',
+        reminderRuleWakeTargetMeta: 'Fixed session',
+        reminderRuleWakeNotCompletion: 'Delivery receipt only · task completion unknown',
+        reminderRuleWakeSending: 'Wake sealed (awaiting receipt)',
+        reminderRuleWakeAccepted: 'Target session accepted the prompt (receipt only)',
+        reminderRuleWakeUnavailable: 'Target unavailable or ambiguous; not rerouted',
+        reminderRuleWakeSpacePaused: 'Space paused; not woken',
+        reminderRuleWakeSpaceArchived: 'Space archived; not woken',
+        reminderRuleWakeRejected: 'Target session rejected the prompt',
+        reminderRuleWakeUnverified: 'Wake receipt unverified (not re-sent)',
+        reminderRuleWakeCancelled: 'Target session wake cancelled',
+        reminderRuleWakeReceiptAt: 'Receipt time',
+        reminderRuleSubmit: 'Save reminder',
+        reminderRuleUpdateSubmit: 'Save changes',
+        reminderRuleCancelEdit: 'Cancel edit',
+        reminderRuleCancelDelete: 'Cancel',
+        reminderRuleSaveFailed: 'Failed to save the reminder',
+        reminderRuleSaved: 'Reminder rule saved.',
+        reminderRuleDeleted: 'Reminder rule deleted.',
+        reminderRuleDeleteConfirm: 'Confirm delete',
+        reminderRuleDeleteHint: 'Deleting stops future triggers; delivered inbox records are kept.',
+        reminderRuleDelete: 'Delete',
+        reminderRulePause: 'Disable',
+        reminderRuleResume: 'Resume',
+        reminderRulePaused: 'Reminder rule disabled; it will not trigger.',
+        reminderRuleResumed: 'Reminder rule resumed.',
+        reminderRuleActionFailed: 'Reminder rule action failed',
+        reminderRuleEditAction: 'Edit',
+        reminderRuleCompleted: 'Completed',
+        reminderRuleActive: 'Active',
+        reminderRuleInactive: 'Disabled',
+        reminderRuleOnceTag: 'One-time',
+        reminderRuleRecurringTag: 'Every {n} minutes',
+        reminderRuleNextDue: 'Next trigger',
+        reminderRuleNoNext: 'No further trigger',
+        reminderRuleOnceCompleted: 'One-time reminder completed',
+        reminderRuleRulesTitle: 'Reminder rules',
+        reminderRuleDeliveriesTitle: 'Recent reminder deliveries',
+        reminderRuleDeliveriesEmpty: 'No deliveries yet',
+        reminderRuleDeliveryInbox: 'In inbox',
+        reminderRuleNoticeDelivered: 'Manager notice delivered',
+        reminderRuleNoticePending: 'Manager notice retrying',
+        reminderRuleNoticeUnavailable: 'Manager notice unavailable',
+        reminderRuleNoticeUnsupported: 'Host does not support non-waking notice',
+        reminderRuleNoticeUnverified: 'Manager notice unverified (not re-sent)',
+        reminderRuleNoticeNotRequested: 'Inbox only',
+        reminderRuleNoticeCancelled: 'Manager notice cancelled',
+        reminderRuleNoticeSpacePaused: 'Space paused; extra notice not sent',
+        reminderRuleNoticeSpaceArchived: 'Space archived; extra notice not sent',
+        reminderRuleScheduledAt: 'Scheduled',
+        reminderRuleTriggeredAt: 'Delivered',
+        reminderRuleCount: '{active} active / {total} rules · {delivered} deliveries',
+        reminderRuleRefresh: 'Refresh',
+        reminderRuleLoading: 'Loading reminder rules…',
+        reminderRuleLoadFailed: 'Failed to load reminder rules',
+        reminderRuleNoActivityHint: 'Triggers on schedule even with zero activity; only a fixed-session wake starts a model turn, ordinary reminders never do.',
       },
     }
 
@@ -3225,6 +3431,9 @@ window.__ModuleLoader__.load({
           .map(timeline => ({ timeline, entries: timeline.entries.filter(event => event.lane === filter) }))
           .filter(item => item.entries.length > 0)
       }, [inbox, filter])
+      // #139: ordinary timed reminders live on the same inbox page, but never
+      // enter issue timelines or business decisions. All and System show them.
+      const notifications = useMemo(() => (filter === 'all' || filter === 'system') ? (inbox?.notifications ?? []) : [], [inbox, filter])
       const markRead = useCallback(async timeline => {
         setReadBusy(timeline.issueKey)
         try {
@@ -3295,8 +3504,31 @@ window.__ModuleLoader__.load({
             key: id, type: 'button', id: `hive-filter-${id}`, className: 'hive-filter-tab', 'aria-pressed': filter === id,
             onClick: () => setFilter(id),
           }, t(labelKey), h('span', { className: 'hive-count' }, String(inbox.filters[id === 'all' ? 'all' : id] ?? 0))))) : null,
+        notifications.length > 0 ? h('section', { className: 'hive-card', 'aria-label': t('reminderRuleDeliveriesTitle') },
+          h('div', { className: 'hive-card-head' },
+            h('h2', { className: 'hive-card-title' }, t('reminderRuleDeliveriesTitle')),
+            h('span', { className: 'hive-badge hive-badge-ok' }, t('reminderRuleDeliveryInbox') + ' ' + notifications.length)),
+          h('div', { className: 'hive-event-list' }, notifications.map(item => h('article', { key: item.id, className: 'hive-event', 'data-hive-notification': item.id },
+            h('div', { className: 'hive-event-head' },
+              h('span', { className: 'hive-badge hive-badge-ok' }, t('reminderRuleDeliveryInbox')),
+              h('span', { className: 'hive-badge hive-badge-info' }, t(item.mode === 'wake' ? 'reminderRuleModeTagWake' : 'reminderRuleModeTagNotice')),
+              h('span', { className: 'hive-badge hive-badge-info' }, item.kind === 'recurring' ? t('reminderRuleRecurringTag').replace('{n}', String(item.intervalMinutes ?? '?')) : t('reminderRuleOnceTag')),
+              h('span', { className: 'hive-cell-title hive-event-title' }, item.title ?? ''),
+              item.mode === 'wake'
+                ? h('span', { className: reminderWakeTone(item.wake?.status) }, t(RULE_WAKE_LABEL[item.wake?.status] ?? 'reminderRuleWakeUnverified'))
+                : h('span', { className: reminderNoticeTone(item.notice?.status) }, t(RULE_NOTICE_LABEL[item.notice?.status] ?? 'reminderRuleNoticeNotRequested'))),
+            item.message ? h('p', { className: 'hive-card-desc', style: { margin: '0 0 4px' } }, item.message) : null,
+            h('div', { className: 'hive-event-meta' },
+              h('span', { className: 'hive-flow-time' }, t('reminderRuleScheduledAt') + ' ' + (formatTime(item.scheduledAt) ?? item.scheduledAt ?? '—')),
+              item.mode === 'wake'
+                ? h('span', { className: 'hive-cell-sub' }, t('reminderRuleWakeReceiptAt') + ' ' + (formatTime(item.wake?.receiptAt) ?? item.wake?.receiptAt ?? '—'))
+                : h('span', { className: 'hive-cell-sub' }, t('reminderRuleTriggeredAt') + ' ' + (formatTime(item.deliveredAt ?? item.triggeredAt) ?? item.deliveredAt ?? '—')),
+              item.mode === 'wake' && item.targetSessionId ? h('span', { className: 'hive-cell-sub' }, t('reminderRuleWakeTargetMeta') + ' · ' + item.targetSessionId) : null,
+              item.mode === 'wake' ? h('span', { className: 'hive-cell-sub' }, t('reminderRuleWakeNotCompletion')) : null,
+              item.mode === 'wake' && item.wake?.error ? h('span', { className: 'hive-cell-sub' }, item.wake.error) : null,
+              item.mode !== 'wake' && item.notice?.error ? h('span', { className: 'hive-cell-sub' }, item.notice.error) : null))))) : null,
         !inbox && !error ? h('div', { className: 'hive-panel hive-empty', role: 'status' }, t('loadingInbox')) : null,
-        inbox && timelines.length === 0 ? h('div', { className: 'hive-panel hive-empty' },
+        inbox && timelines.length === 0 && notifications.length === 0 ? h('div', { className: 'hive-panel hive-empty' },
           h('p', { style: { margin: '0 0 6px', fontWeight: 600, color: 'var(--dsw-alias-label-primary)' } }, t('emptyInbox')),
           h('p', { style: { margin: 0 } }, t('emptyInboxHint'))) : null,
         inbox && timelines.length > 0 ? h('div', { className: 'hive-timeline-list' },
@@ -3305,6 +3537,322 @@ window.__ModuleLoader__.load({
             ? h(InboxEventRow, { key: 'pending:' + item.event.id, t, event: item.event, onLocate: locateTask, onDecide: decide, onRead: markItemRead, onDiscuss: discussEvent, onOpenSession: openSession, busy })
             : h(TimelineCard, { key: item.timeline.issueKey, t, timeline: item.timeline, entries: item.entries, onLocate: locateTask, onMarkRead: markRead, readBusy: readBusy === item.timeline.issueKey, onDecide: decide, onRead: markItemRead, onDiscuss: discussEvent, onOpenSession: openSession, busy }))) : null,
         needsAttention > 0 ? h('span', { className: 'hive-visually-hidden', role: 'status' }, `${t('notifyPending')} ${needsAttention}`) : null)
+    }
+
+    const RULE_NOTICE_LABEL = {
+      delivered: 'reminderRuleNoticeDelivered', pending: 'reminderRuleNoticePending',
+      unavailable: 'reminderRuleNoticeUnavailable', unsupported: 'reminderRuleNoticeUnsupported',
+      unverified: 'reminderRuleNoticeUnverified', 'not-requested': 'reminderRuleNoticeNotRequested',
+      cancelled: 'reminderRuleNoticeCancelled', sending: 'reminderRuleNoticePending',
+      'space-paused': 'reminderRuleNoticeSpacePaused', 'space-archived': 'reminderRuleNoticeSpaceArchived',
+    }
+    const RULE_WAKE_LABEL = {
+      sending: 'reminderRuleWakeSending', accepted: 'reminderRuleWakeAccepted',
+      unavailable: 'reminderRuleWakeUnavailable', 'space-paused': 'reminderRuleWakeSpacePaused',
+      'space-archived': 'reminderRuleWakeSpaceArchived', rejected: 'reminderRuleWakeRejected',
+      unverified: 'reminderRuleWakeUnverified', cancelled: 'reminderRuleWakeCancelled',
+    }
+    function localRuleTime(iso) {
+      const date = new Date(iso)
+      if (Number.isNaN(date.getTime())) return ''
+      const pad = value => String(value).padStart(2, '0')
+      return date.getFullYear() + '-' + pad(date.getMonth() + 1) + '-' + pad(date.getDate()) + 'T' + pad(date.getHours()) + ':' + pad(date.getMinutes()) + ':' + pad(date.getSeconds())
+    }
+    function reminderNoticeTone(status) {
+      if (status === 'delivered') return 'hive-badge hive-badge-ok'
+      if (['pending', 'sending', 'space-paused', 'space-archived'].includes(status)) return 'hive-badge hive-badge-warn'
+      if (['unavailable', 'unsupported', 'unverified'].includes(status)) return 'hive-badge hive-badge-danger'
+      return 'hive-badge hive-badge-muted'
+    }
+    function reminderWakeTone(status) {
+      if (status === 'accepted') return 'hive-badge hive-badge-ok'
+      if (['sending', 'space-paused', 'space-archived'].includes(status)) return 'hive-badge hive-badge-warn'
+      if (['unavailable', 'rejected', 'unverified'].includes(status)) return 'hive-badge hive-badge-danger'
+      return 'hive-badge hive-badge-muted'
+    }
+
+    // #139: user-managed timed inbox reminders. All writes go through the
+    // reminder service's own ledger; this page never dispatches a session or a model.
+    function AutomationPage({ t, callRemote }) {
+      const [snapshot, setSnapshot] = useState(null)
+      const [error, setError] = useState(null)
+      const [notice, setNotice] = useState(null)
+      const [busy, setBusy] = useState(null)
+      const [editingId, setEditingId] = useState(null)
+      const [title, setTitle] = useState('')
+      const [message, setMessage] = useState('')
+      const [kind, setKind] = useState('once')
+      const [startAt, setStartAt] = useState(() => localRuleTime(new Date(Date.now() + 10 * 60_000).toISOString()))
+      const [intervalMinutes, setIntervalMinutes] = useState('60')
+      const [spaceId, setSpaceId] = useState('')
+      const [mode, setMode] = useState('reminder')
+      const [targetSessionId, setTargetSessionId] = useState('')
+      const [wakeTargetKind, setWakeTargetKind] = useState('session')
+      const [targetRole, setTargetRole] = useState('manager')
+      const [targetRepoKey, setTargetRepoKey] = useState('')
+      const [targetTicket, setTargetTicket] = useState('')
+      const [confirmDeleteId, setConfirmDeleteId] = useState(null)
+      const titleId = useId()
+      const messageId = useId()
+      const kindId = useId()
+      const timeId = useId()
+      const intervalId = useId()
+      const spaceIdField = useId()
+      const modeId = useId()
+      const targetSessionField = useId()
+      const wakeKindField = useId()
+      const targetRoleField = useId()
+      const targetRepoField = useId()
+      const targetTicketField = useId()
+      const load = useCallback(async () => {
+        try { setSnapshot(await callRemote('reminderRules', {})); setError(null) }
+        catch (err) { setError(err?.message ?? String(err)) }
+      }, [callRemote])
+      useEffect(() => {
+        let live = true
+        callRemote('reminderRules', {}).then(next => { if (live) { setSnapshot(next); setError(null) } }, err => { if (live) setError(err?.message ?? String(err)) })
+        return () => { live = false }
+      }, [callRemote])
+      const resetForm = () => {
+        setEditingId(null); setTitle(''); setMessage(''); setKind('once')
+        setStartAt(localRuleTime(new Date(Date.now() + 10 * 60_000).toISOString()))
+        setIntervalMinutes('60'); setSpaceId(''); setMode('reminder'); setTargetSessionId('')
+        setWakeTargetKind('session'); setTargetRole('manager'); setTargetRepoKey(''); setTargetTicket('')
+      }
+      const startEdit = rule => {
+        setEditingId(rule.id); setTitle(rule.title); setMessage(rule.message ?? '')
+        setKind(rule.kind); setStartAt(localRuleTime(rule.startAt))
+        setIntervalMinutes(String(rule.intervalMinutes ?? 60)); setSpaceId(rule.spaceId ?? '')
+        setMode(rule.mode === 'wake' ? 'wake' : 'reminder'); setTargetSessionId(rule.targetSessionId ?? '')
+        setWakeTargetKind(rule.targetKind === 'role' ? 'role' : 'session')
+        setTargetRole(rule.targetRole ?? 'manager'); setTargetRepoKey(rule.targetRepoKey ?? ''); setTargetTicket(rule.targetTicket ?? '')
+        setNotice(null); setConfirmDeleteId(null)
+      }
+      const submit = async event => {
+        event.preventDefault()
+        if (!event.currentTarget.checkValidity()) { event.currentTarget.reportValidity(); return }
+        setBusy('save'); setNotice(null)
+        try {
+          const parsed = new Date(startAt)
+          if (Number.isNaN(parsed.getTime())) throw new Error(t('reminderRuleTime'))
+          const input = {
+            title: title.trim(), message: message.trim(), kind,
+            startAt: parsed.toISOString(),
+            ...(kind === 'recurring' ? { intervalMinutes: Number(intervalMinutes) } : {}),
+            mode,
+            ...(mode === 'wake'
+              ? (wakeTargetKind === 'role'
+                ? {
+                    targetKind: 'role', targetSessionId: null, spaceId, targetRole,
+                    targetRepoKey: targetRole === 'owner' ? targetRepoKey : null,
+                    targetTicket: targetRole === 'executor' ? targetTicket.trim() : null,
+                  }
+                : { targetKind: 'session', targetSessionId, spaceId: null, targetRole: null, targetRepoKey: null, targetTicket: null })
+              : { spaceId: spaceId === '' ? null : spaceId, targetSessionId: null, targetKind: null, targetRole: null, targetRepoKey: null, targetTicket: null }),
+            ...(editingId ? { id: editingId } : {}),
+          }
+          const next = await callRemote('saveReminderRule', { input })
+          setSnapshot(next)
+          setNotice({ tone: 'ok', text: t('reminderRuleSaved') })
+          resetForm()
+        } catch (err) {
+          setNotice({ tone: 'error', text: t('reminderRuleSaveFailed') + '：' + (err?.message ?? String(err)) })
+        } finally { setBusy(null) }
+      }
+      const setEnabled = async (rule, enabled) => {
+        setBusy(rule.id); setNotice(null)
+        try {
+          const next = await callRemote('setReminderRuleEnabled', { id: rule.id, enabled })
+          setSnapshot(next)
+          setNotice({ tone: 'ok', text: t(enabled ? 'reminderRuleResumed' : 'reminderRulePaused') })
+        } catch (err) {
+          setNotice({ tone: 'error', text: t('reminderRuleActionFailed') + '：' + (err?.message ?? String(err)) })
+        } finally { setBusy(null) }
+      }
+      const removeRule = async rule => {
+        setBusy(rule.id); setNotice(null)
+        try {
+          const next = await callRemote('deleteReminderRule', { id: rule.id })
+          setSnapshot(next)
+          setConfirmDeleteId(null)
+          if (editingId === rule.id) resetForm()
+          setNotice({ tone: 'ok', text: t('reminderRuleDeleted') })
+        } catch (err) {
+          setNotice({ tone: 'error', text: t('reminderRuleActionFailed') + '：' + (err?.message ?? String(err)) })
+        } finally { setBusy(null) }
+      }
+      const rules = snapshot?.rules ?? []
+      const allSpaces = snapshot?.spaces ?? []
+      const spaces = allSpaces.filter(space => space.managerSessionId || space.id === spaceId)
+      const selectedRoleSpace = allSpaces.find(space => space.id === spaceId) ?? null
+      const roleRepos = selectedRoleSpace?.repos ?? []
+      const roleLabelOf = role => t(role === 'owner' ? 'reminderRuleWakeRoleOwner' : role === 'executor' ? 'reminderRuleWakeRoleExecutor' : 'reminderRuleWakeRoleManager')
+      const roleTargetText = item => {
+        const base = t('reminderRuleWakeRoleMeta') + ' · ' + roleLabelOf(item.targetRole)
+        if (item.targetRole === 'owner' && item.targetRepoKey) return base + ' · ' + item.targetRepoKey
+        if (item.targetRole === 'executor' && item.targetTicket) return base + ' · ' + item.targetTicket
+        const sp = allSpaces.find(space => space.id === item.spaceId)?.name ?? item.spaceId
+        return sp ? base + ' · ' + sp : base
+      }
+      const sessions = snapshot?.sessions ?? []
+      const targetChoices = sessions.some(session => session.id === targetSessionId) || targetSessionId === ''
+        ? sessions
+        : [...sessions, { id: targetSessionId, workspaceName: null }]
+      const sessionLabel = id => {
+        const found = sessions.find(session => session.id === id)
+        return found?.workspaceName ? found.workspaceName + ' · ' + id : id
+      }
+      const deliveries = [...(snapshot?.deliveries ?? [])]
+        .sort((a, b) => String(b.scheduledAt ?? '').localeCompare(String(a.scheduledAt ?? '')) || String(b.id).localeCompare(String(a.id)))
+        .slice(0, 20)
+      const summary = snapshot?.summary ?? null
+      return h('div', { className: 'hive-shell' },
+        h('header', { className: 'hive-header' },
+          h('div', null, h('h1', { className: 'hive-title' }, t('automationTitle')), h('p', { className: 'hive-subtitle' }, t('automationSubtitle'))),
+          h('button', { type: 'button', className: 'hive-btn', onClick: () => load(), disabled: busy !== null }, t('reminderRuleRefresh'))),
+        error ? h('div', { className: 'hive-card' }, h('p', { className: 'hive-error', role: 'alert' }, t('reminderRuleLoadFailed') + '：' + error), h('button', { type: 'button', className: 'hive-btn', onClick: () => load() }, t('retry'))) : null,
+        summary ? h('p', { className: 'hive-hint', style: { margin: 0 } }, t('reminderRuleCount').replace('{active}', String(summary.active ?? 0)).replace('{total}', String(summary.rules ?? 0)).replace('{delivered}', String(summary.delivered ?? 0)) + ' · ' + t('reminderRuleNoActivityHint')) : null,
+        notice ? h('p', { className: notice.tone === 'error' ? 'hive-error' : 'hive-hint', role: notice.tone === 'error' ? 'alert' : 'status', style: { margin: 0 } }, notice.text) : null,
+        h('section', { className: 'hive-card', 'aria-labelledby': titleId + '-form' },
+          h('h2', { className: 'hive-card-title', id: titleId + '-form' }, editingId ? t('reminderRuleEditTitle') : t('reminderRuleNew')),
+          h('form', { className: 'hive-form', onSubmit: submit },
+            h('div', { className: 'hive-field' },
+              h('label', { className: 'hive-label', htmlFor: titleId }, t('reminderRuleTitle')),
+              h('input', { id: titleId, className: 'hive-input', required: true, maxLength: 120, value: title, placeholder: t('reminderRuleTitlePlaceholder'), onChange: event => setTitle(event.target.value) })),
+            h('div', { className: 'hive-field' },
+              h('label', { className: 'hive-label', htmlFor: messageId }, t('reminderRuleMessage')),
+              h('textarea', { id: messageId, className: 'hive-input', rows: 2, maxLength: 2000, value: message, placeholder: t('reminderRuleMessagePlaceholder'), onChange: event => setMessage(event.target.value) })),
+            h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(190px, 1fr))', gap: '12px' } },
+              h('div', { className: 'hive-field' },
+                h('label', { className: 'hive-label', htmlFor: kindId }, t('reminderRuleKind')),
+                h('select', { id: kindId, className: 'hive-select', value: kind, onChange: event => setKind(event.target.value) },
+                  h('option', { value: 'once' }, t('reminderRuleOnce')),
+                  h('option', { value: 'recurring' }, t('reminderRuleRecurring')))),
+              h('div', { className: 'hive-field' },
+                h('label', { className: 'hive-label', htmlFor: timeId }, t('reminderRuleTime')),
+                h('input', { id: timeId, className: 'hive-input', type: 'datetime-local', step: 1, required: true, value: startAt, onChange: event => setStartAt(event.target.value) })),
+              kind === 'recurring' ? h('div', { className: 'hive-field' },
+                h('label', { className: 'hive-label', htmlFor: intervalId }, t('reminderRuleInterval')),
+                h('input', { id: intervalId, className: 'hive-input', type: 'number', min: 1, max: 525600, step: 1, required: true, value: intervalMinutes, onChange: event => setIntervalMinutes(event.target.value) })) : null),
+            h('p', { className: 'hive-hint', style: { margin: 0 } }, kind === 'recurring' ? t('reminderRuleIntervalHint') + ' ' + t('reminderRuleTimeHint') : t('reminderRuleTimeHint')),
+            h('div', { className: 'hive-field' },
+              h('label', { className: 'hive-label', htmlFor: modeId }, t('reminderRuleMode')),
+              h('select', { id: modeId, className: 'hive-select', value: mode, onChange: event => setMode(event.target.value) },
+                h('option', { value: 'reminder' }, t('reminderRuleModeNotice')),
+                h('option', { value: 'wake' }, t('reminderRuleModeWake')))),
+            mode === 'wake'
+              ? h(React.Fragment, null,
+                  h('div', { className: 'hive-field' },
+                    h('label', { className: 'hive-label', htmlFor: wakeKindField }, t('reminderRuleWakeKind')),
+                    h('select', { id: wakeKindField, className: 'hive-select', value: wakeTargetKind, onChange: event => setWakeTargetKind(event.target.value) },
+                      h('option', { value: 'session' }, t('reminderRuleWakeKindSession')),
+                      h('option', { value: 'role' }, t('reminderRuleWakeKindRole')))),
+                  wakeTargetKind === 'role'
+                    ? h(React.Fragment, null,
+                        h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(190px, 1fr))', gap: '12px' } },
+                          h('div', { className: 'hive-field' },
+                            h('label', { className: 'hive-label', htmlFor: spaceIdField }, t('reminderRuleWakeRoleSpace')),
+                            h('select', { id: spaceIdField, className: 'hive-select', value: spaceId, required: true, onChange: event => { setSpaceId(event.target.value); setTargetRepoKey('') } },
+                              h('option', { value: '' }, t('reminderRuleWakeRoleSpacePlaceholder')),
+                              allSpaces.map(space => h('option', { key: space.id, value: space.id }, (space.name ?? space.id) + (space.lifecycle && space.lifecycle !== 'active' ? ' (' + space.lifecycle + ')' : ''))))),
+                          h('div', { className: 'hive-field' },
+                            h('label', { className: 'hive-label', htmlFor: targetRoleField }, t('reminderRuleWakeRole')),
+                            h('select', { id: targetRoleField, className: 'hive-select', value: targetRole, onChange: event => setTargetRole(event.target.value) },
+                              h('option', { value: 'manager' }, t('reminderRuleWakeRoleManager')),
+                              h('option', { value: 'owner' }, t('reminderRuleWakeRoleOwner')),
+                              h('option', { value: 'executor' }, t('reminderRuleWakeRoleExecutor'))))),
+                        targetRole === 'owner' ? h('div', { className: 'hive-field' },
+                          h('label', { className: 'hive-label', htmlFor: targetRepoField }, t('reminderRuleWakeRepo')),
+                          h('select', { id: targetRepoField, className: 'hive-select', value: targetRepoKey, required: true, onChange: event => setTargetRepoKey(event.target.value) },
+                            h('option', { value: '' }, t('reminderRuleWakeRepoPlaceholder')),
+                            roleRepos.map(repo => h('option', { key: repo.key, value: repo.key }, repo.label + ' · ' + repo.key)))) : null,
+                        targetRole === 'executor' ? h('div', { className: 'hive-field' },
+                          h('label', { className: 'hive-label', htmlFor: targetTicketField }, t('reminderRuleWakeTicket')),
+                          h('input', { id: targetTicketField, className: 'hive-input', required: true, value: targetTicket, placeholder: t('reminderRuleWakeTicketPlaceholder'), onChange: event => setTargetTicket(event.target.value) })) : null,
+                        h('p', { className: 'hive-hint', style: { margin: 0 } }, t('reminderRuleWakeRoleHint')),
+                        h('p', { className: 'hive-hint', style: { margin: 0 } }, t('reminderRuleWakeReceiptHint')))
+                    : h(React.Fragment, null,
+                        h('div', { className: 'hive-field' },
+                          h('label', { className: 'hive-label', htmlFor: targetSessionField }, t('reminderRuleWakeTarget')),
+                          h('select', { id: targetSessionField, className: 'hive-select', value: targetSessionId, required: true, onChange: event => setTargetSessionId(event.target.value) },
+                            h('option', { value: '' }, t('reminderRuleWakeTargetPlaceholder')),
+                            targetChoices.map(session => h('option', { key: session.id, value: session.id }, sessionLabel(session.id))))),
+                        targetChoices.length === 0 ? h('p', { className: 'hive-hint', role: 'status', style: { margin: 0 } }, t('reminderRuleWakeNoSessions')) : null,
+                        h('p', { className: 'hive-hint', style: { margin: 0 } }, t('reminderRuleWakeTargetHint')),
+                        h('p', { className: 'hive-hint', style: { margin: 0 } }, t('reminderRuleWakeReceiptHint'))))
+              : h(React.Fragment, null,
+                  h('div', { className: 'hive-field' },
+                    h('label', { className: 'hive-label', htmlFor: spaceIdField }, t('reminderRuleSpace')),
+                    h('select', { id: spaceIdField, className: 'hive-select', value: spaceId, onChange: event => setSpaceId(event.target.value) },
+                      h('option', { value: '' }, t('reminderRuleSpaceInboxOnly')),
+                      spaces.map(space => h('option', { key: space.id, value: space.id }, t(space.lifecycle && space.lifecycle !== 'active' ? 'reminderRuleSpaceInactiveOption' : 'reminderRuleSpaceOption').replace('{name}', space.name ?? space.id))))),
+                  h('p', { className: 'hive-hint', style: { margin: 0 } }, t('reminderRuleSpaceHint'))),
+            h('div', { className: 'hive-actions' },
+              h('button', { type: 'submit', className: 'hive-btn hive-btn-primary', disabled: busy !== null }, busy === 'save' ? t('saving') : (editingId ? t('reminderRuleUpdateSubmit') : t('reminderRuleSubmit'))),
+              editingId ? h('button', { type: 'button', className: 'hive-btn', onClick: resetForm, disabled: busy !== null }, t('reminderRuleCancelEdit')) : null))),
+        h('section', { 'aria-label': t('reminderRuleRulesTitle') },
+          h('div', { className: 'hive-card-head' },
+            h('h2', { className: 'hive-card-title' }, t('reminderRuleRulesTitle')),
+            h('div', { className: 'hive-actions' },
+              h('span', { className: 'hive-badge hive-badge-info' }, String(summary?.active ?? 0) + ' / ' + String(summary?.rules ?? rules.length)),
+              snapshot && rules.length > 0 ? h('button', { type: 'button', className: 'hive-btn hive-btn-sm', onClick: resetForm }, t('reminderRuleNew')) : null)),
+          !snapshot && !error ? h('p', { className: 'hive-hint', role: 'status' }, t('reminderRuleLoading')) : null,
+          snapshot && rules.length === 0 ? h('div', { className: 'hive-card' }, h('p', { style: { margin: '0 0 4px', fontWeight: 600 } }, t('reminderRuleEmpty')), h('p', { className: 'hive-hint', style: { margin: 0 } }, t('reminderRuleEmptyHint'))) : null,
+          rules.length > 0 ? h('div', { className: 'hive-form' }, rules.map(rule => {
+            const completed = rule.kind === 'once' && rule.completedAt
+            const rowBusy = busy === rule.id
+            const wakeMode = rule.mode === 'wake'
+            const kindText = rule.kind === 'once' ? t('reminderRuleOnceTag') : t('reminderRuleRecurringTag').replace('{n}', String(rule.intervalMinutes))
+            return h('article', { key: rule.id, className: 'hive-card', 'data-hive-rule': rule.id },
+              h('div', { className: 'hive-card-head' },
+                h('div', null, h('h3', { className: 'hive-card-title' }, rule.title),
+                  rule.message ? h('p', { className: 'hive-card-desc', style: { margin: '4px 0 0' } }, rule.message) : null),
+                h('div', { className: 'hive-actions' },
+                  h('span', { className: wakeMode ? 'hive-badge hive-badge-warn' : 'hive-badge hive-badge-muted' }, t(wakeMode ? 'reminderRuleModeTagWake' : 'reminderRuleModeTagNotice')),
+                  h('span', { className: 'hive-badge hive-badge-info' }, kindText),
+                  h('span', { className: completed ? 'hive-badge hive-badge-ok' : rule.enabled ? 'hive-badge hive-badge-ok' : 'hive-badge hive-badge-muted' }, completed ? t('reminderRuleCompleted') : rule.enabled ? t('reminderRuleActive') : t('reminderRuleInactive')))),
+              h('div', { className: 'hive-event-meta' },
+                h('span', { className: 'hive-cell-sub' }, t('reminderRuleNextDue') + '：' + (rule.enabled && rule.nextDueAt ? (formatTime(rule.nextDueAt) ?? rule.nextDueAt) : (completed ? t('reminderRuleOnceCompleted') : t('reminderRuleNoNext')))),
+                wakeMode
+                  ? h('span', { className: 'hive-cell-sub' }, rule.targetKind === 'role' ? roleTargetText(rule) : (t('reminderRuleWakeTargetMeta') + ' · ' + (rule.targetSessionId ? sessionLabel(rule.targetSessionId) : '—')))
+                  : h('span', { className: 'hive-cell-sub' }, rule.spaceId ? t('reminderRuleSpace') + ' · ' + (snapshot?.spaces?.find(space => space.id === rule.spaceId)?.name ?? rule.spaceId) : t('reminderRuleSpaceInboxOnly'))),
+              wakeMode
+                ? h(React.Fragment, null, h('p', { className: 'hive-hint', style: { margin: 0 } }, t(rule.targetKind === 'role' ? 'reminderRuleWakeRoleHint' : 'reminderRuleWakeTargetHint')), h('p', { className: 'hive-hint', style: { margin: 0 } }, t('reminderRuleWakeReceiptHint')))
+                : (rule.spaceId ? h('p', { className: 'hive-hint', style: { margin: 0 } }, t('reminderRuleSpaceHint')) : null),
+              h('div', { className: 'hive-actions' },
+                h('button', { type: 'button', className: 'hive-btn hive-btn-sm', disabled: rowBusy, onClick: () => startEdit(rule) }, t('reminderRuleEditAction')),
+                completed ? null : h('button', { type: 'button', className: 'hive-btn hive-btn-sm', disabled: rowBusy, onClick: () => setEnabled(rule, !rule.enabled) }, rule.enabled ? t('reminderRulePause') : t('reminderRuleResume')),
+                confirmDeleteId === rule.id
+                  ? h(React.Fragment, null,
+                      h('button', { type: 'button', className: 'hive-btn hive-btn-sm', disabled: rowBusy, onClick: () => removeRule(rule) }, t('reminderRuleDeleteConfirm')),
+                      h('button', { type: 'button', className: 'hive-btn hive-btn-sm', disabled: rowBusy, onClick: () => setConfirmDeleteId(null) }, t('reminderRuleCancelDelete')))
+                  : h('button', { type: 'button', className: 'hive-btn hive-btn-sm', disabled: rowBusy, onClick: () => setConfirmDeleteId(rule.id) }, t('reminderRuleDelete'))),
+              confirmDeleteId === rule.id ? h('p', { className: 'hive-hint', style: { margin: 0 } }, t('reminderRuleDeleteHint')) : null)
+          })) : null),
+        h('section', { className: 'hive-card', 'aria-label': t('reminderRuleDeliveriesTitle') },
+          h('div', { className: 'hive-card-head' },
+            h('h2', { className: 'hive-card-title' }, t('reminderRuleDeliveriesTitle')),
+            h('span', { className: 'hive-badge hive-badge-ok' }, t('reminderRuleDeliveryInbox') + ' ' + String(deliveries.length))),
+          deliveries.length === 0 ? h('p', { className: 'hive-hint', style: { margin: 0 } }, t('reminderRuleDeliveriesEmpty')) : h('div', { className: 'hive-event-list' }, deliveries.map(item => h('article', { key: item.id, className: 'hive-event', 'data-hive-notification': item.id },
+            h('div', { className: 'hive-event-head' },
+              h('span', { className: 'hive-badge hive-badge-ok' }, t('reminderRuleDeliveryInbox')),
+              h('span', { className: 'hive-badge hive-badge-info' }, t(item.mode === 'wake' ? 'reminderRuleModeTagWake' : 'reminderRuleModeTagNotice')),
+              h('span', { className: 'hive-badge hive-badge-info' }, item.kind === 'recurring' ? t('reminderRuleRecurringTag').replace('{n}', String(item.intervalMinutes ?? '?')) : t('reminderRuleOnceTag')),
+              h('span', { className: 'hive-cell-title hive-event-title' }, item.title ?? ''),
+              item.mode === 'wake'
+                ? h('span', { className: reminderWakeTone(item.wake?.status) }, t(RULE_WAKE_LABEL[item.wake?.status] ?? 'reminderRuleWakeUnverified'))
+                : h('span', { className: reminderNoticeTone(item.notice?.status) }, t(RULE_NOTICE_LABEL[item.notice?.status] ?? 'reminderRuleNoticeNotRequested'))),
+            item.message ? h('p', { className: 'hive-card-desc', style: { margin: '0 0 4px' } }, item.message) : null,
+            h('div', { className: 'hive-event-meta' },
+              h('span', { className: 'hive-flow-time' }, t('reminderRuleScheduledAt') + ' ' + (formatTime(item.scheduledAt) ?? item.scheduledAt ?? '—')),
+              item.mode === 'wake'
+                ? h('span', { className: 'hive-cell-sub' }, t('reminderRuleWakeReceiptAt') + ' ' + (formatTime(item.wake?.receiptAt) ?? item.wake?.receiptAt ?? '—'))
+                : h('span', { className: 'hive-cell-sub' }, t('reminderRuleTriggeredAt') + ' ' + (formatTime(item.deliveredAt ?? item.triggeredAt) ?? item.deliveredAt ?? '—')),
+              item.mode === 'wake' && item.targetKind === 'role' ? h('span', { className: 'hive-cell-sub' }, roleTargetText(item)) : null,
+              item.mode === 'wake' && item.targetSessionId ? h('span', { className: 'hive-cell-sub' }, t(item.targetKind === 'role' ? 'reminderRuleWakeRoleMeta' : 'reminderRuleWakeTargetMeta') + ' · ' + sessionLabel(item.targetSessionId)) : null,
+              item.mode === 'wake' ? h('span', { className: 'hive-cell-sub' }, t('reminderRuleWakeNotCompletion')) : null,
+              item.mode === 'wake' && item.wake?.error ? h('span', { className: 'hive-cell-sub' }, item.wake.error) : null,
+              item.mode !== 'wake' && item.notice?.error ? h('span', { className: 'hive-cell-sub' }, item.notice.error) : null))))))
     }
 
     const CAPACITY_PRESETS = [1, 2, 4, 8]
@@ -3969,7 +4517,7 @@ window.__ModuleLoader__.load({
                     : null)))
               : null)
     }
-    const HIVE_TABS = [['board', 'navBoard'], ['inbox', 'navInbox'], ['inspections', 'navInspections'], ['spaces', 'navSpaces'], ['settings', 'navSettings']]
+    const HIVE_TABS = [['board', 'navBoard'], ['inbox', 'navInbox'], ['inspections', 'navInspections'], ['automation', 'navAutomation'], ['spaces', 'navSpaces'], ['settings', 'navSettings']]
 
     function HivePanel({ t, callRemote, openSession, startConsult, discuss, statusStore, handoffUnclaimed, prepareDraft, continueInspection, entryClicks }) {
       const [tab, setTab] = useState('board')
@@ -4052,6 +4600,7 @@ window.__ModuleLoader__.load({
                     tab === 'board' ? h(BoardPage, { t, callRemote, openSession, startConsult, discuss, statusStore, handoffUnclaimed })
                       : tab === 'inbox' ? h(InboxPage, { t, callRemote, locateTask, openSession, discuss, prepareDraft })
                       : tab === 'inspections' ? h(InspectionHistoryPage, { t, callRemote, openSession, continueInspection })
+                      : tab === 'automation' ? h(AutomationPage, { t, callRemote })
                       : tab === 'spaces' ? h(SpacesPage, { t, callRemote, openSession, startConsult })
                       : h(SettingsPage, { t, callRemote })),
                   wizardVisible && wizardMinimized
