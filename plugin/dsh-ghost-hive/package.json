@@ -48,6 +48,8 @@
     "lib/diagnostics/*.js",
     "lib/collaboration/*.js",
     "lib/reporting/*.js",
+
+    "lib/task-return/*.js",
     "cordis.patch.yml",
     "locale/*.json",
     "docs",

@@ -462,3 +462,20 @@ test('/hive-clear-data 在确认后调用 reporting.clearAll 清理关键汇报�
     fs.rmSync(root, { recursive: true, force: true })
   }
 })
+
+test('/hive-clear-data also clears the formal task-return ledger', async () => {
+  const env = setup()
+  const ledgerFile = path.join(env.stateDir, 'task-return.json')
+  fs.writeFileSync(ledgerFile, JSON.stringify({ version: 1, receipts: { r1: { summary: 'x' } }, byIssue: { 'a#1': {} } }))
+  let cleared = 0
+  const handler = createClearDataHandler({
+    store: env.store, stateDir: env.stateDir, userQuestions: env.userQuestions,
+    taskReturn: { clearAll() { cleared += 1; fs.rmSync(ledgerFile, { force: true }) } },
+  })
+  env.answer.value = CONFIRM_CLEAR_LABEL
+  const result = await handler({ rawInput: '', agent: { id: 'agent-1' }, signal: new AbortController().signal })
+  assert.equal(result.kind, 'success')
+  assert.equal(cleared, 1)
+  assert.equal(fs.existsSync(ledgerFile), false)
+  fs.rmSync(env.root, { recursive: true, force: true })
+})

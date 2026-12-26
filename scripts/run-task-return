@@ -1,0 +1,10 @@
+#!/usr/bin/env node
+// Run the isolated #196 task-return checks (unit, integration, and offline packed plugin).
+import { spawnSync } from 'node:child_process'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..")
+const files = ['tests/task-return/service.test.mjs', 'tests/task-return/edge-cases.test.mjs', 'tests/task-return/entry.test.mjs', 'tests/coordinate.test.mjs', 'tests/consult.test.mjs', 'tests/clear-data.test.mjs']
+const result = spawnSync(process.execPath, ['--test', ...files], { cwd: root, stdio: 'inherit' })
+process.exit(result.status ?? 1)

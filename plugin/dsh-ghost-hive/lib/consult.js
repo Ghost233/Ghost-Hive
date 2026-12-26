@@ -1222,12 +1222,13 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
         orphanReplyCount: ledger.orphanReplies.length,
       }
     },
-    async injectStatus({ sessionId, noticeId, text }) {
+    async injectStatus({ sessionId, noticeId, text, beforeInject = null }) {
       const opEpoch = epoch
       const id = typeof noticeId === 'string' && noticeId.trim() !== '' ? noticeId.trim() : `notice-${randomUUID()}`
       if (ledger.notices[id] !== undefined) return { accepted: true, duplicate: true, waking: false, sessionId, noticeId: id }
       const agent = await ensureLiveAgent(sessionId)
       assertCurrentEpoch(opEpoch)
+      beforeInject?.()
       const payload = { noticeId: id, text: String(text ?? '') }
       agent.inject(noticeMessage(
         [{ type: 'text', text: `[HIVE-STATUS] ${JSON.stringify(payload)}` }],

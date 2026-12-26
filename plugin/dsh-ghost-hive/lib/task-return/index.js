@@ -1,0 +1,366 @@
+import fs from 'node:fs'
+import path from 'node:path'
+import { createHash } from 'node:crypto'
+import { parseIssueReference } from '../github-issue.js'
+import { spaceLifecycleOf } from '../store.js'
+import { allSpaceRepos, repositoryKey } from '../multi-repo.js'
+
+export const TASK_RETURN_NOTICE_KIND = 'hive-status'
+
+export class TaskReturnError extends Error {
+  constructor(code, message, details = undefined) {
+    super(message)
+    this.name = 'TaskReturnError'
+    this.code = code
+    if (details !== undefined) this.details = details
+  }
+}
+
+function nonEmptyString(value) {
+  return typeof value === 'string' && value.trim() !== ''
+}
+
+function shortHash(text) {
+  return createHash('sha256').update(text).digest('hex').slice(0, 24)
+}
+
+function readDocument(filePath) {
+  if (!fs.existsSync(filePath)) return { version: 1, receipts: {}, byIssue: {} }
+  const doc = JSON.parse(fs.readFileSync(filePath, 'utf8'))
+  if (!doc || doc.version !== 1 || typeof doc.receipts !== 'object' || doc.receipts === null
+    || typeof doc.byIssue !== 'object' || doc.byIssue === null) {
+    throw new TaskReturnError('CORRUPT_LEDGER', `回传台账结构无效：${filePath}`)
+  }
+  return doc
+}
+
+function isSubagentAgent(agent) {
+  if (!agent || typeof agent !== 'object') return false
+  const header = agent.session?.header ?? agent.header ?? null
+  if (header && (header.parentSession || header.origin === 'subagent' || (header.delegationDepth ?? 0) > 0)) return true
+  return agent.origin === 'subagent' || agent.isSubagent === true
+}
+
+function isCancelledIntake(intake) {
+  return intake?.scope?.state === 'cancelled' || intake?.cancelled === true
+}
+
+function sessionIdOfAgent(agent) {
+  const id = agent?.session?.id ?? agent?.id
+  return nonEmptyString(id) ? id.trim() : null
+}
+
+function managerSessionFor(store, intakeStore, spaceId, fallback = null) {
+  const space = store.getSpace(spaceId)
+  const recorded = (intakeStore?.listTakeovers?.() ?? []).find(item => item.spaceId === spaceId && item.mainSessionId)?.mainSessionId
+  return space?.managerSessionId ?? recorded ?? fallback
+}
+
+/**
+ * Formal task return ledger (#196).
+ *
+ * A managed issue's formal result is routed once to the session that actually
+ * manages or requested it (space manager for coordination tasks; the initiating
+ * requester session for independently initiated business tasks), and the space
+ * manager receives a cumulative batch progress/result summary with evidence.
+ *
+ * Delivery reuses the non-waking `consult.injectStatus` status channel. Temporary
+ * consultations stay in `consult`'s own ledger; major anomalies and pending
+ * decisions stay on `reminders.js`'s existing lanes. Tool logs are never read here.
+ */
+export function createTaskReturnService({ stateDir, store, intakeStore, executionStore = null, consult = null, lifecycle = null, ctx = null }) {
+  const filePath = path.join(stateDir, 'task-return.json')
+  let doc = readDocument(filePath)
+
+  function persist(next) {
+    fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 })
+    const temp = filePath + '.' + process.pid + '.tmp'
+    fs.writeFileSync(temp, JSON.stringify(next, null, 2) + '\n', { mode: 0o600 })
+    fs.renameSync(temp, filePath)
+  }
+
+  function assertCanAct(spaceId) {
+    if (lifecycle && lifecycle.canAct() !== true) {
+      throw new TaskReturnError('HIVE_DISABLED', 'Hive 当前处于停用窗口或未启用状态，回传操作已拒绝且未写入。')
+    }
+    const space = store.getSpace(spaceId)
+    if (!space) throw new TaskReturnError('SPACE_NOT_FOUND', `空间不存在：${spaceId}`)
+    if (spaceLifecycleOf(space) !== 'active') {
+      throw new TaskReturnError('SPACE_INACTIVE', `空间「${space.name}」已暂停或归档，回传操作已拒绝且未写入。`)
+    }
+    return space
+  }
+
+  function findIntake(reference) {
+    if (!nonEmptyString(reference)) throw new TaskReturnError('REFERENCE_REQUIRED', '必须提供正式工单引用（如 owner/repo#123）。')
+    const ref = parseIssueReference(reference.trim())
+    if (!ref) throw new TaskReturnError('REFERENCE_INVALID', `无法解析工单引用：${reference}`)
+    const record = intakeStore?.getTakeover?.({ repoKey: ref.repoKey, number: ref.number })
+    if (!record) throw new TaskReturnError('TASK_NOT_MANAGED', `工单 ${ref.key} 未被 Hive 接管，正式回传仅接受已受管任务。`)
+    return record
+  }
+
+  function resolveRecipient(space, intake, intakes) {
+    const spaceManager = managerSessionFor(store, intakeStore, space.id, intake.mainSessionId)
+    if (intake.role === 'child' || intake.parentKey) {
+      const parent = intake.parentKey ? intakes.find(item => item.repoKey + '#' + item.number === intake.parentKey) : null
+      const parentManager = space.managerSessionId ?? parent?.mainSessionId ?? spaceManager
+      return { sessionId: parentManager, route: 'manager' }
+    }
+    const initiator = intake.takeover?.sessionId ?? intake.mainSessionId
+    if (spaceManager && initiator && initiator !== spaceManager) {
+      return { sessionId: initiator, route: 'requester' }
+    }
+    return { sessionId: spaceManager ?? initiator, route: 'manager' }
+  }
+
+  function assertCallerAuthorized({ space, intake, recipientSessionId, fromSessionId, agent, isSubagent }) {
+    if (!nonEmptyString(fromSessionId)) throw new TaskReturnError('SESSION_REQUIRED', '必须提供发起回传的原生会话 sessionId。')
+    if (isSubagent === true || isSubagentAgent(agent)) {
+      throw new TaskReturnError('UNAUTHORIZED_SESSION', '子代理或侧会话不能发起正式任务回传。')
+    }
+    const managerSession = managerSessionFor(store, intakeStore, space.id, intake.mainSessionId)
+    if (fromSessionId === recipientSessionId || fromSessionId === managerSession) return
+    const execution = executionStore?.getByIssue?.(intake.repoKey, intake.number)
+    if (execution?.sessionId === fromSessionId) return
+    const coordination = space.homeRepoMode ? space.homeRepo : space.repo
+    const coordinationKey = coordination ? repositoryKey(coordination) : null
+    const targetRepo = allSpaceRepos(space).find(repo => repositoryKey(repo) === intake.repoKey)
+    if (targetRepo && repositoryKey(targetRepo) !== coordinationKey && targetRepo.owner?.sessionId === fromSessionId) return
+    throw new TaskReturnError('UNAUTHORIZED_SESSION', `会话 ${fromSessionId} 不是工单 ${intake.repoKey}#${intake.number} 的当前执行者、本仓负责人、实际管理者或发起方，拒绝回传。`)
+  }
+
+  function assertBatchReaderAuthorized(space, { agent, sessionId, isSubagent }) {
+    const fromSessionId = (nonEmptyString(sessionId) ? sessionId.trim() : null) ?? sessionIdOfAgent(agent)
+    if (!fromSessionId) throw new TaskReturnError('UNAUTHORIZED_SESSION', '缺少原生主会话身份，拒绝读取批次汇总。')
+    if (isSubagent === true || isSubagentAgent(agent)) {
+      throw new TaskReturnError('UNAUTHORIZED_SESSION', '子代理或侧会话不能读取空间批次汇总。')
+    }
+    const intakes = (intakeStore?.listTakeovers?.() ?? []).filter(item => item.spaceId === space.id)
+    const managerSession = managerSessionFor(store, intakeStore, space.id, null)
+    if (managerSession && fromSessionId === managerSession) return
+    if (allSpaceRepos(space).some(repo => repo.owner?.sessionId === fromSessionId)) return
+    if (intakes.some(item => !isCancelledIntake(item) && (item.takeover?.sessionId === fromSessionId || item.mainSessionId === fromSessionId))) return
+    if (intakes.some(item => !isCancelledIntake(item) && executionStore?.getByIssue?.(item.repoKey, item.number)?.sessionId === fromSessionId)) return
+    const registry = ctx?.workspaceRegistry
+    if (registry && typeof registry.get === 'function') {
+      for (const repo of allSpaceRepos(space)) {
+        const ws = registry.get(repo.workspaceId)
+        if (ws && Array.isArray(ws.sessionIds) && ws.sessionIds.includes(fromSessionId)) return
+      }
+    }
+    throw new TaskReturnError('SPACE_ACCESS_DENIED', `会话 ${fromSessionId} 不属于空间「${space.name}」，拒绝读取批次汇总。`)
+  }
+
+  function batchSummary(spaceId) {
+    const space = store.getSpace(spaceId)
+    const intakes = (intakeStore?.listTakeovers?.() ?? []).filter(item => item.spaceId === spaceId)
+    const activeIntakes = intakes.filter(item => !isCancelledIntake(item))
+    const items = activeIntakes
+      .slice()
+      .sort((a, b) => (a.createdAt < b.createdAt ? -1 : a.createdAt > b.createdAt ? 1 : a.number - b.number))
+      .map(item => {
+        const issueKey = item.repoKey + '#' + item.number
+        const receipt = doc.byIssue[issueKey]
+        return receipt
+          ? { issueKey, title: item.title, status: 'returned', summary: receipt.summary, evidence: [...receipt.evidence], recipientSessionId: receipt.recipientSessionId, route: receipt.route, returnedAt: receipt.at }
+          : { issueKey, title: item.title, status: 'pending' }
+      })
+    const returnedCount = items.filter(item => item.status === 'returned').length
+    return {
+      spaceId, spaceName: space?.name ?? '',
+      totalManaged: items.length, returnedCount, pendingCount: items.length - returnedCount,
+      cancelledCount: intakes.length - activeIntakes.length,
+      items,
+    }
+  }
+
+  function batchNoticeIdFor(spaceId, batch) {
+    return 'tr-batch-' + shortHash(spaceId + ':' + batch.items.map(item => item.issueKey + ':' + item.status + ':' + (item.returnedAt ?? '')).join(','))
+  }
+
+  function itemNoticeText(receipt) {
+    return [
+      '[Hive 正式回传] ' + receipt.issueKey + '（' + receipt.title + '）',
+      '来源会话：' + receipt.sourceSessionId + '（' + receipt.sourceKind + '）',
+      '接收方：' + receipt.recipientSessionId + '（' + (receipt.route === 'requester' ? '任务发起方' : '空间主管') + '）',
+      '结果：' + receipt.summary,
+      '证据入口：',
+      ...receipt.evidence.map(entry => '- ' + entry),
+    ].join('\n')
+  }
+
+  function batchNoticeText(batch) {
+    const lines = batch.items.map((item, index) => {
+      if (item.status !== 'returned') return (index + 1) + '. ' + item.issueKey + '（待回传）'
+      const who = item.route === 'requester' ? '发起方 ' + item.recipientSessionId : '主管 ' + item.recipientSessionId
+      return (index + 1) + '. ' + item.issueKey + ' → ' + who + '：' + item.summary + '（证据：' + item.evidence.join('、') + '）'
+    })
+    return [
+      '[Hive 批次汇总] 空间「' + batch.spaceName + '」正式任务进度 ' + batch.returnedCount + '/' + batch.totalManaged + '（已回传 ' + batch.returnedCount + '，待回传 ' + batch.pendingCount + '）',
+      ...lines,
+    ].join('\n')
+  }
+
+  const pending = new Map()
+  let epoch = 0
+  async function returnResult(input = {}) {
+    const intake = findIntake(input.reference)
+    const keys = ['space:' + intake.spaceId]
+    if (nonEmptyString(input.receiptId)) keys.push('receipt:' + input.receiptId.trim())
+    const version = epoch
+    const run = Promise.allSettled(keys.map(key => pending.get(key))).then(() => {
+      if (version !== epoch) throw new TaskReturnError('CLEARED', '回传数据已清除。')
+      return returnLocked(input, version)
+    })
+    for (const key of keys) pending.set(key, run)
+    try { return await run } finally {
+      for (const key of keys) if (pending.get(key) === run) pending.delete(key)
+    }
+  }
+
+  async function returnLocked(input, version) {
+    const intake = findIntake(input.reference)
+    const space = assertCanAct(intake.spaceId)
+    if (isCancelledIntake(intake)) {
+      throw new TaskReturnError('TASK_CANCELLED', `工单 ${intake.repoKey}#${intake.number} 已取消，不接受正式回传且未写入。`)
+    }
+    const summary = typeof input.summary === 'string' ? input.summary.trim() : ''
+    if (!summary) throw new TaskReturnError('SUMMARY_REQUIRED', '正式回传必须提供非空结果摘要 summary。')
+    if (!Array.isArray(input.evidence) || input.evidence.length === 0 || input.evidence.some(item => !nonEmptyString(item))) {
+      throw new TaskReturnError('EVIDENCE_REQUIRED', '正式回传必须提供非空证据入口 evidence 列表（URL、commit 或本地证据路径）。')
+    }
+    const cleanEvidence = [...new Set(input.evidence.map(item => item.trim()))]
+    const intakes = intakeStore.listTakeovers()
+    const recipient = resolveRecipient(space, intake, intakes)
+    if (!recipient.sessionId) throw new TaskReturnError('RECIPIENT_UNRESOLVED', `工单 ${intake.repoKey}#${intake.number} 无法确定接收方会话。`)
+    const fromSessionId = typeof input.sessionId === 'string' ? input.sessionId.trim() : ''
+    assertCallerAuthorized({ space, intake, recipientSessionId: recipient.sessionId, fromSessionId, agent: input.agent, isSubagent: input.isSubagent })
+    const notify = async (sessionId, noticeId, text, batch = false) => {
+      const beforeInject = () => {
+        if (epoch !== version) throw new TaskReturnError('CLEARED', '回传数据已清除。')
+        const live = assertCanAct(space.id)
+        const latest = findIntake(input.reference)
+        if (latest.spaceId !== space.id || latest.id !== intake.id || isCancelledIntake(latest)) throw new TaskReturnError('TASK_CANCELLED', '工单已取消或变更。')
+        const destination = resolveRecipient(live, latest, intakeStore.listTakeovers())
+        assertCallerAuthorized({ space: live, intake: latest, recipientSessionId: destination.sessionId, fromSessionId, agent: input.agent, isSubagent: input.isSubagent })
+        const actual = batch ? managerSessionFor(store, intakeStore, space.id, latest.mainSessionId) : destination.sessionId
+        if (actual !== sessionId) throw new TaskReturnError('RECIPIENT_UNRESOLVED', '投递期间接收人已改变。')
+      }
+      beforeInject()
+      const sent = await consult.injectStatus({ sessionId, noticeId, text, beforeInject })
+      if (epoch !== version || sent?.accepted !== true) throw new TaskReturnError('STATUS_CHANNEL_UNAVAILABLE', '未取得正式回传的送达回执。')
+    }
+
+    const issueKey = intake.repoKey + '#' + intake.number
+    const explicitReceiptId = nonEmptyString(input.receiptId) ? input.receiptId.trim() : null
+    const receiptId = explicitReceiptId ?? 'receipt-' + shortHash(issueKey)
+    const existingByReceipt = doc.receipts[receiptId]
+    const existingByIssue = doc.byIssue[issueKey]
+    if (existingByReceipt && existingByReceipt.issueKey !== issueKey) {
+      throw new TaskReturnError('RECEIPT_CONFLICT', `回执 ${receiptId} 已用于工单 ${existingByReceipt.issueKey}，不能用于 ${issueKey}。`)
+    }
+    if (existingByReceipt || existingByIssue) {
+      const existing = existingByIssue ?? existingByReceipt
+      const batch = batchSummary(intake.spaceId)
+      let batchDelivered = Boolean(existing.batchNoticeId)
+      let batchNoticeError = null
+      if (!existing.batchNoticeId) {
+        const managerSessionId = managerSessionFor(store, intakeStore, space.id, intake.mainSessionId)
+        if (managerSessionId) {
+          if (!consult || typeof consult.injectStatus !== 'function') {
+            throw new TaskReturnError('STATUS_CHANNEL_UNAVAILABLE', '正式回传状态通道（consult.injectStatus）未就绪，未补发批次汇总。')
+          }
+          const batchNoticeId = batchNoticeIdFor(space.id, batch)
+          try {
+            await notify(managerSessionId, batchNoticeId, batchNoticeText(batch), true)
+            const saved = structuredClone(doc)
+            if (saved.byIssue[existing.issueKey]) saved.byIssue[existing.issueKey].batchNoticeId = batchNoticeId
+            if (saved.receipts[existing.receiptId]) saved.receipts[existing.receiptId].batchNoticeId = batchNoticeId
+            persist(saved)
+            doc = saved
+            batchDelivered = true
+          } catch (error) {
+            batchNoticeError = String(error?.message ?? error)
+          }
+        }
+      }
+      return {
+        accepted: true, duplicate: true, counted: false, batchDelivered,
+        ...(batchNoticeError !== null ? { batchNoticeError } : {}),
+        delivery: structuredClone(doc.byIssue[existing.issueKey] ?? existing),
+        batch,
+      }
+    }
+
+    const noticeId = 'tr-item-' + shortHash(receiptId + ':' + issueKey)
+    const noticeText = itemNoticeText({
+      issueKey, title: intake.title, summary, evidence: cleanEvidence,
+      sourceSessionId: fromSessionId, sourceKind: 'formal-task-result', recipientSessionId: recipient.sessionId, route: recipient.route,
+    })
+    if (!consult || typeof consult.injectStatus !== 'function') {
+      throw new TaskReturnError('STATUS_CHANNEL_UNAVAILABLE', '正式回传状态通道（consult.injectStatus）未就绪，未写入台账。')
+    }
+
+    // Deliver first; only commit the ledger once native delivery succeeded (or was already recorded).
+    await notify(recipient.sessionId, noticeId, noticeText)
+
+    const now = new Date().toISOString()
+    const record = {
+      receiptId, issueKey, spaceId: space.id, title: intake.title,
+      summary, evidence: cleanEvidence,
+      sourceSessionId: fromSessionId, sourceKind: 'formal-task-result',
+      recipientSessionId: recipient.sessionId, route: recipient.route,
+      noticeId, at: now,
+    }
+    const next = structuredClone(doc)
+    next.receipts[receiptId] = structuredClone(record)
+    next.byIssue[issueKey] = structuredClone(record)
+    persist(next)
+    doc = next
+
+    const batch = batchSummary(intake.spaceId)
+    const managerSessionId = managerSessionFor(store, intakeStore, space.id, intake.mainSessionId)
+    let batchDelivered = false
+    let batchNoticeError = null
+    if (managerSessionId) {
+      const batchNoticeId = batchNoticeIdFor(space.id, batch)
+      try {
+        await notify(managerSessionId, batchNoticeId, batchNoticeText(batch), true)
+        const saved = structuredClone(doc)
+        saved.byIssue[issueKey].batchNoticeId = batchNoticeId
+        saved.receipts[receiptId].batchNoticeId = batchNoticeId
+        persist(saved)
+        doc = saved
+        batchDelivered = true
+      } catch (error) {
+        batchNoticeError = String(error?.message ?? error)
+      }
+    }
+
+    return { accepted: true, duplicate: false, counted: true, batchDelivered, ...(batchNoticeError !== null ? { batchNoticeError } : {}), delivery: structuredClone(doc.byIssue[issueKey]), batch }
+  }
+
+  return {
+    returnResult,
+    async getBatchSummary({ spaceId, agent = null, sessionId = null, isSubagent = false } = {}) {
+      if (!nonEmptyString(spaceId)) throw new TaskReturnError('SPACE_REQUIRED', '必须提供 spaceId。')
+      const space = store.getSpace(spaceId)
+      if (!space) throw new TaskReturnError('SPACE_NOT_FOUND', `空间不存在：${spaceId}`)
+      assertBatchReaderAuthorized(space, { agent, sessionId, isSubagent })
+      return batchSummary(spaceId)
+    },
+    async listReturns({ spaceId = null } = {}) {
+      return Object.values(doc.byIssue).filter(item => !spaceId || item.spaceId === spaceId).map(item => structuredClone(item))
+    },
+    clearAll() {
+      epoch += 1
+      const empty = { version: 1, receipts: {}, byIssue: {} }
+      persist(empty)
+      doc = empty
+      return { cleared: true }
+    },
+  }
+}
+
+export default createTaskReturnService

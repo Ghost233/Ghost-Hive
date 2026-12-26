@@ -78,6 +78,8 @@ import { executeCancellationCoordination, renderCancellationCoordination } from 
 import { executeMisassignmentReassignment, renderMisassignmentReassignment } from './lib/intake/misassignment.js'
 import { createReminderService } from './lib/reminders.js'
 import { createEventNotificationService } from './lib/automation/event-rules.js'
+
+import { createTaskReturnService } from './lib/task-return/index.js'
 import { createSupervisionService, resolveSupervisionConfig } from './lib/supervision-service.js'
 import { registerExecutionWait } from './lib/supervision/handoff.js'
 import { createSupervisionSessionService } from './lib/supervision-session.js'
@@ -1709,6 +1711,11 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     },
     briefSources: { pendingDecisions: pendingHandoverDecisions },
   })
+
+  // #196: formal task returns route to the actual manager/requester and report
+  // cumulative batch summaries to the supervisor; consults, major alerts and
+  // pending decisions keep their existing channels.
+  const taskReturn = createTaskReturnService({ stateDir, store, intakeStore, executionStore, consult, lifecycle, ctx })
   function hookStoreMutations(store, methods) {
     for (const method of methods) {
       if (typeof store[method] !== 'function') continue
@@ -1840,7 +1847,52 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     nativeServices: () => ({ sessionController: svc('sessionController'), agents: svc('agents'), subagents: svc('subagents'), jobs: svc('jobs') }),
   })
   diagnosticsService.capacityService = capacity.capacityService
-  registerClearDataCommand(ctx, { store, intakeStore, executionStore, worktreeStore, reminders, decisions, eventNotifications, consult, workRecordStore, pollStore, prFollowupStore, ciStore, followUpStore, automationStore: automation.store, pollService: managedPoll, exchange, managerHandoverStore, ownerHandoverStore, repoDescriptions, lifecycle, discovery, deliveryReuse, reviewPool, arrangementStore, reporting: keyReporting, stateDir })
+
+  svc('tools').register(defineTool({
+    name: 'hive_return_task_result',
+    description: 'Return a completed Hive-managed formal task result once to its actual manager or initiating requester session, and update the supervisor batch summary with evidence entries. Idempotent per task/receiptId (duplicates never double count). Only for formal managed task outcomes: temporary consultations stay on hive_consult_owner; major anomalies and pending decisions keep existing notifications. Never report daily tool logs. Obey active space and lifecycle gates.',
+    parameters: {
+      reference: { type: 'string', required: true, description: 'Managed issue reference (owner/repo#N or full GitHub issue URL)' },
+      summary: { type: 'string', required: true, description: 'Verified outcome summary (no raw tool logs)' },
+      evidence: { type: 'array', items: { type: 'string' }, required: true, description: 'Non-empty evidence entries: URLs, commit SHAs or local evidence paths' },
+      receiptId: { type: 'string', description: 'Optional explicit idempotency receipt ID; must not be reused across different issues' },
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true, properties: { accepted: { type: 'boolean', required: true }, duplicate: { type: 'boolean' } } },
+      render: (_args, value) => [{
+        type: 'text',
+        text: (value.duplicate ? '重复回执已去重（未重复计数）。' : '正式任务回传已投递并登记。')
+          + '\n工单：' + value.delivery.issueKey
+          + '\n接收方：' + value.delivery.recipientSessionId + '（' + (value.delivery.route === 'requester' ? '发起方' : '主管') + '）'
+          + '\n批次进度：' + value.batch.returnedCount + '/' + value.batch.totalManaged,
+      }],
+    },
+    async execute(args, exec) {
+      const sessionId = exec?.agent?.session?.id ?? exec?.agent?.id ?? null
+      return taskReturn.returnResult({ reference: args.reference, summary: args.summary, evidence: args.evidence, receiptId: args.receiptId, sessionId, agent: exec?.agent ?? null })
+    },
+  }))
+
+  svc('tools').register(defineTool({
+    name: 'hive_task_return_batch',
+    description: 'Read-only batch progress/result summary for managed tasks in one space: each managed issue status (pending or returned), recipient, result summary and evidence entries. Duplicates are not double counted. Does not include temporary consultations or daily tool logs.',
+    parameters: {
+      spaceId: { type: 'string', required: true, description: 'Space ID whose formal task batch summary to read' },
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true, properties: { spaceId: { type: 'string', required: true }, returnedCount: { type: 'number' } } },
+      render: (_args, value) => [{
+        type: 'text',
+        text: '空间「' + value.spaceName + '」正式任务批次：已回传 ' + value.returnedCount + '/' + value.totalManaged + '\n'
+          + value.items.map(item => item.issueKey + ' [' + item.status + '] ' + (item.summary ?? '') + (item.evidence ? ' 证据：' + item.evidence.join('、') : '')).join('\n'),
+      }],
+    },
+    async execute(args, exec) {
+      return taskReturn.getBatchSummary({ spaceId: args.spaceId, agent: exec?.agent ?? null })
+    },
+  }))
+
+  registerClearDataCommand(ctx, { store, intakeStore, executionStore, worktreeStore, reminders, decisions, eventNotifications, consult, workRecordStore, pollStore, prFollowupStore, ciStore, followUpStore, automationStore: automation.store, pollService: managedPoll, exchange, managerHandoverStore, ownerHandoverStore, repoDescriptions, lifecycle, discovery, deliveryReuse, reviewPool, arrangementStore, reporting: keyReporting, taskReturn, stateDir })
   const toMainIssueRef = value => {
     const match = String(value ?? '').match(/^[^/]+\/([^/]+)\/([^/]+)#([1-9][0-9]*)$/)
     return match ? `${match[1]}/${match[2]}#${match[3]}` : value
@@ -1881,7 +1933,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     get capacityBackfill() { return capacity.capacityBackfill },
     get capacityService() { return capacity.capacityService },
     get autoReviewCoordinator() { return autoReviewCoordinator },
-    supervision, supervisionSessions, diagnosis, periodicReports, discovery, inboxReads, decisions, consult, repoDescriptions, lifecycle, stateDir, retention: { sweep },
+    supervision, supervisionSessions, diagnosis, periodicReports, discovery, inboxReads, decisions, consult, taskReturn, repoDescriptions, lifecycle, stateDir, retention: { sweep },
     hiveDiagnostics: diagnosticsService,
     managerHandover, managerHandoverStore, ownerHandover, ownerHandoverStore,
     get managerHandoverStartup() { return managerHandoverStartup },
