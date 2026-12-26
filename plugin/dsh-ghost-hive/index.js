@@ -906,7 +906,9 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   }
   const startAuthorization = createStartAuthorization({
     store: startAuthorizationStore,
-    readEvents: sessionId => readSessionEvents(svc('sessionController'), sessionId, AbortSignal.timeout(5000)),
+    readEvents: async sessionId => consult.withoutDeliveries(
+      await readSessionEvents(svc('sessionController'), sessionId, AbortSignal.timeout(5000)), sessionId,
+    ),
     getPlanHandoff: ({ spaceId, issueKey } = {}) => intakeStore.getPlanHandoff({ spaceId, issueKey }),
     getTakeover: ref => intakeStore.getTakeover(ref),
     authorizeModel: createStartModelAuthorizer({

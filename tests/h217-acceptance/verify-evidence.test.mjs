@@ -392,6 +392,40 @@ test('positive control: real persisted store APIs roundtrip through loadEvidence
   })
 })
 
+test('only an exact delivered Hive consultation with a prior native inbox entry is internal', () => {
+  withRealBundle(bundle => {
+    const ownerSessionId = 'owner-1'
+    const consultId = 'coord-test'
+    const ownerRequestId = 'hive:consult:' + consultId
+    const envelope = '[HIVE-CONSULT-REQUEST] ' + JSON.stringify({ consultId, spaceId, toSessionId: ownerSessionId })
+    const row = { consultId, spaceId, ownerRequestId, ownerSessionId, fromSessionId: 'mgr-1', delivered: true, envelope }
+    bundle.persisted.consultLedger = { consults: { [consultId]: row }, replies: {} }
+    const data = { id: 'queued-id', role: 'user', source: { kind: 'user', rpcId: ownerRequestId }, content: [{ type: 'text', text: envelope }] }
+    const inbox = { sessionId: ownerSessionId, seq: 4, type: 'agent/inbox/spliced', data: { inserted: [structuredClone(data)] } }
+    const native = { sessionId: ownerSessionId, seq: 6, type: 'user/message', data }
+    bundle.nativeEvents.unshift(inbox, native)
+    const replyId = 'reply:' + consultId
+    const replyRequestId = 'hive:' + replyId
+    const response = { replyId, replyRequestId, consultId, originRequestId: ownerRequestId, spaceId, question: '安排', ticket: null,
+      answer: '等待确认后继续原单', fromSessionId: ownerSessionId, toSessionId: 'mgr-1', ownerEventSeq: 10 }
+    bundle.persisted.consultLedger.replies[replyId] = { ...response, routed: true, status: 'routed-to-origin' }
+    const reply = { id: 'reply-id', role: 'user', source: { kind: 'user', rpcId: replyRequestId },
+      content: [{ type: 'text', text: '[HIVE-CONSULT-REPLY] ' + JSON.stringify(response) }] }
+    bundle.nativeEvents.push({ sessionId: 'mgr-1', seq: 11, type: 'agent/inbox/spliced', data: { inserted: [structuredClone(reply)] } },
+      { sessionId: 'mgr-1', seq: 12, type: 'user/message', data: reply })
+    assert.equal(verifyH217Evidence(bundle).ok, true)
+    for (const mutate of [b => { b.nativeEvents[0].seq = 7 }, b => { b.nativeEvents[1].sessionId = 'another' },
+      b => { b.nativeEvents[1].data.content[0].text += ' 不要开工' }, b => { b.nativeEvents.push({ ...native, seq: 7 }) },
+      b => { b.persisted.consultLedger.replies[replyId].answer = 'another answer' },
+      b => { b.persisted.consultLedger.replies[replyId].routed = false },
+      b => { b.persisted.consultLedger.consults[consultId].delivered = false }]) {
+      const b = { ...bundle, persisted: { ...bundle.persisted, consultLedger: structuredClone(bundle.persisted.consultLedger) }, nativeEvents: structuredClone(bundle.nativeEvents) }
+      mutate(b)
+      assert.ok(verifyH217Evidence(b).failures.some(f => f.code === 'FORBIDDEN_INTERVENTION'))
+    }
+  })
+})
+
 test('counterexample 1: empty pre-run fixture honestly fails with missing evidence gaps', () => {
   const report = verifyH217Evidence({ spaceId, tickets: [], interventions: [], scenarios: {} })
   assert.equal(report.ok, false)

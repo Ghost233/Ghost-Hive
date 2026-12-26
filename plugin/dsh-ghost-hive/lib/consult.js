@@ -11,6 +11,7 @@
 // - Consultations are investigation/advice only: they never take a formal ticket
 //   slot or modify the repository checkout; formal new work goes to the space manager.
 
+import { isDeepStrictEqual } from 'node:util'
 import fs from 'node:fs'
 import { matchesBinding } from './workspace.js'
 import path from 'node:path'
@@ -197,6 +198,63 @@ function validateLedger(ledger) {
     throw new Error('dsh-ghost-hive: unsupported owner charter ledger')
   }
   return ledger
+}
+
+function replyEnvelope(reply, consultRecord, replyId, replyRequestId) {
+  return '[HIVE-CONSULT-REPLY] ' + JSON.stringify({
+    replyId,
+    replyRequestId,
+    consultId: reply.consultId,
+    originRequestId: consultRecord?.ownerRequestId ?? `hive:consult:${reply.consultId}`,
+    spaceId: reply.spaceId,
+    question: reply.question,
+    ticket: reply.ticket,
+    answer: reply.answer,
+    fromSessionId: reply.fromSessionId,
+    toSessionId: reply.toSessionId,
+    ownerEventSeq: reply.ownerEventSeq,
+    ...(reply.planReceipt ? { planReceipt: structuredClone(reply.planReceipt) } : {}),
+  })
+}
+
+// Native queued prompts use source.kind=user too. Exclude exactly one observed
+// message per durable delivery, never a prefix, an entire turn or a session.
+export function withoutConsultDeliveries(events, ledger, sessionId, spaceId) {
+  if (!ledger || !Array.isArray(events)) return events
+  const sent = new Map()
+  for (const row of Object.values(ledger.consults ?? {})) {
+    if (row?.delivered !== true || (spaceId && row.spaceId !== spaceId)) continue
+    if (row.ownerRequestId !== `hive:consult:${row.consultId}` || !row.envelope) continue
+    sent.set(row.ownerRequestId, { target: row.ownerSessionId, text: row.envelope })
+  }
+  for (const reply of Object.values(ledger.replies ?? {})) {
+    const row = ledger.consults?.[reply?.consultId]
+    if (!row || row.delivered !== true || reply.routed !== true || reply.status !== 'routed-to-origin'
+      || row.spaceId !== reply.spaceId || (spaceId && row.spaceId !== spaceId)
+      || reply.fromSessionId !== row.ownerSessionId || reply.toSessionId !== row.fromSessionId
+      || !Number.isSafeInteger(reply.ownerEventSeq) || reply.replyRequestId !== `hive:${reply.replyId}`) continue
+    sent.set(reply.replyRequestId, { target: reply.toSessionId, text: replyEnvelope(reply, row, reply.replyId, reply.replyRequestId) })
+  }
+  const queued = new Map()
+  return events.filter(event => {
+    const target = event?.sessionId ?? sessionId
+    if (!target || (sessionId && sessionId !== target) || !Number.isSafeInteger(event.seq)) return true
+    if (event.type === 'agent/inbox/spliced' && Array.isArray(event.data?.inserted)) {
+      for (const message of event.data.inserted) {
+        const delivery = sent.get(message?.source?.rpcId)
+        if (delivery?.target === target && message.id && message.content?.length === 1
+          && message.content[0]?.type === 'text' && message.content[0].text === delivery.text) {
+          queued.set(message.id, { seq: event.seq, message })
+        }
+      }
+    }
+    if (event.type !== 'user/message' || event.data?.source?.kind !== 'user') return true
+    const id = event.data.source.rpcId
+    const entry = queued.get(event.data.id)
+    if (sent.get(id)?.target !== target || !entry || entry.seq >= event.seq || !isDeepStrictEqual(entry.message, event.data)) return true
+    sent.delete(id)
+    return false
+  })
 }
 
 export function createConsultService({ ctx, store, stateDir, coalesce = null, assertCoordinator = null, resolveManagerClaim = null, ownerHandoverStore = null, managerHandoverStore = null, intakeStore = null, executionStore = null, onReplyRouted = null, assertSpaceActive = null }) {
@@ -837,20 +895,7 @@ export function createConsultService({ ctx, store, stateDir, coalesce = null, as
     const legacyReplyId = `reply:${reply.consultId}`
     const replyRequestId = reply.replyRequestId
       ?? (replyId === legacyReplyId ? `hive:reply:${reply.consultId}` : `hive:${replyId}`)
-    const envelope = '[HIVE-CONSULT-REPLY] ' + JSON.stringify({
-      replyId,
-      replyRequestId,
-      consultId: reply.consultId,
-      originRequestId: consultRecord?.ownerRequestId ?? `hive:consult:${reply.consultId}`,
-      spaceId: reply.spaceId,
-      question: reply.question,
-      ticket: reply.ticket,
-      answer: reply.answer,
-      fromSessionId: reply.fromSessionId,
-      toSessionId: reply.toSessionId,
-      ownerEventSeq: reply.ownerEventSeq,
-      ...(reply.planReceipt ? { planReceipt: structuredClone(reply.planReceipt) } : {}),
-    })
+    const envelope = replyEnvelope(reply, consultRecord, replyId, replyRequestId)
     const markRouted = note => {
       assertCurrentEpoch(opEpoch)
       reply.replyRequestId = replyRequestId
@@ -1031,6 +1076,7 @@ export function createConsultService({ ctx, store, stateDir, coalesce = null, as
 
 
   return {
+    withoutDeliveries: (events, sessionId) => withoutConsultDeliveries(events, ledger, sessionId),
     /**
      * Explicit human-confirmed clear: resets ledger and owner session routing map
      * in memory and on disk, and invalidates queued/in-flight pre-clear jobs.

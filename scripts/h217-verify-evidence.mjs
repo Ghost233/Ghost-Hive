@@ -10,6 +10,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { analyzeUserInstruction, parseIssueReference } from '../plugin/dsh-ghost-hive/lib/github-issue.js'
+import { withoutConsultDeliveries } from '../plugin/dsh-ghost-hive/lib/consult.js'
 import { isCommit } from '../plugin/dsh-ghost-hive/lib/release.js'
 import { resolveActionPolicy, matchStartAllowlist, mergeAllowTarget } from '../plugin/dsh-ghost-hive/lib/authorization/start-policy.js'
 import {
@@ -405,7 +406,8 @@ export function verifyH217Evidence(bundle = {}) {
   // 1) Single initial handoff & anti-nudge / anti-substitution (AC2) backed by native events
   const initialHandoffs = Array.isArray(bundle.initialHandoffs) ? bundle.initialHandoffs : null
   const userEvents = nativeEvents
-    ? nativeEvents.filter(e => e?.type === 'user/message' && e?.data?.source?.kind === 'user')
+    ? withoutConsultDeliveries(nativeEvents, persisted.consultLedger, null, bundle.spaceId)
+      .filter(e => e?.type === 'user/message' && e?.data?.source?.kind === 'user')
     : []
   let handoffOk = true
   if (userEvents.length === 1) {
@@ -1048,6 +1050,7 @@ export function loadEvidenceBundleFromDir(dir) {
   // Strictly read-only: only open real store validators when the file already exists on disk.
   // Summary claims cannot replace missing ledgers.
   const persisted = {
+    consultLedger: readJsonStrict(path.join(stateDir, 'consults.json'), storeErrors),
     spaces: readJsonStrict(path.join(stateDir, 'spaces.json'), storeErrors),
     intakes: loadViaStore(path.join(stateDir, 'intakes.json'), openIntakeStore, storeErrors),
     executions: loadViaStore(path.join(stateDir, 'executions.json'), openExecutionStore, storeErrors),
