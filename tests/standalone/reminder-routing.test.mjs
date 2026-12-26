@@ -390,7 +390,7 @@ async function setupApplyHarness(t) {
   }
 }
 
-test('iteration executor can read only its current worktree CI without logging a progress query', async t => {
+async function setupChildProgress(t) {
   const { tool, execOf, repoDirs, stateDir, executionStore, ciFollowUp, sessionCwds } = await setupApplyHarness(t)
   const file = path.join(process.env.FAKE_GH_DIR, 'coord-77.json')
   const doc = JSON.parse(fs.readFileSync(file))
@@ -408,6 +408,11 @@ test('iteration executor can read only its current worktree CI without logging a
   sessionCwds.set('worker', checkout)
   const args = { reference: 'acme-org/alpha#25' }, query = tool('hive_query_issue_progress')
   const agent = execOf('worker', checkout, '查询本单')
+  return { tool, execOf, repoDirs, stateDir, executionStore, ciFollowUp, sessionCwds, checkout, record, issueKey, spaceId, repoKey, number, args, query, agent }
+}
+
+test('iteration executor can read only its current worktree CI without logging a progress query', async t => {
+  const { tool, execOf, repoDirs, stateDir, executionStore, ciFollowUp, sessionCwds, checkout, record, issueKey, spaceId, repoKey, number, args, query, agent } = await setupChildProgress(t)
   const before = fs.readFileSync(path.join(stateDir, 'intakes.json'))
   const read = async () => query.execute(args, agent)
   assert.match(query.output.render(args, await read())[0].text, /暂无.*CI/)
@@ -460,6 +465,21 @@ test('iteration executor can read only its current worktree CI without logging a
   })
   await assert.rejects(read(), { code: 'SPACE_ACCESS_DENIED' })
   assert.deepEqual(fs.readFileSync(path.join(stateDir, 'intakes.json')), before)
+})
+
+test('manager progress shows registered wait and release without leaking condition or clearing it on read', async t => {
+  const { tool, execOf, repoDirs, executionStore, record, issueKey, args, query, agent: worker } = await setupChildProgress(t)
+  const actor = () => execOf('session-coord-main', repoDirs.coord, '查询 acme-org/alpha#25 进度')
+  const wait = tool('hive_register_wait')
+  const condition = 'private dependency detail'
+  const pending = await wait.execute({ condition, issueKey }, worker)
+  const view = async () => query.output.render(args, await query.execute(args, actor()))[0].text
+  const active = await view()
+  assert.match(active, /登记等待仍有效/)
+  assert.ok(!active.includes(condition))
+  assert.deepEqual(executionStore.getById(record.id).registeredWait, pending.wait)
+  await wait.execute({ condition, issueKey, resolveRegisteredAt: pending.wait.registeredAt }, worker)
+  assert.match(await view(), /登记等待已解除/)
 })
 
 test('progress exposes only the bound PR checks and distinguishes pending, failed, recovered and stale', async t => {
