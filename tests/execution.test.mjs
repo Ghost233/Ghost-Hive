@@ -867,6 +867,73 @@ test('builds a dispatch envelope that names the issue, delivery, worktree and br
   assert.match(prompt, /worktree=\/repo\/\.worktree\/issue-22/)
   assert.match(prompt, /完成验收。/)
 })
+test('dispatch prompt embeds the original ticket snapshot verbatim and grants bounded autonomy', () => {
+  const body = '## 验收标准\n- [ ] 实现功能 A\n- [ ] 提供可复现测试\n\n原文中的接口约束：GET /v1/items 返回 {items: []}。'
+  const intake = makeIntake({
+    title: '原始工单标题',
+    baseline: { version: 1, capturedAt: '2026-12-21T10:00:00.000Z', title: '原始工单标题', body, bodyTruncated: false, state: 'OPEN', labels: [], subIssues: [] },
+  })
+  const prompt = buildDispatchPrompt({
+    record: { issueKey: 'acme/service#22', dispatchId: 'dispatch-1', worktreePath: '/repo/.worktree/issue-22', branch: 'issue/22-x' },
+    deliveryId: 'delivery-1', instruction: '开始本单。', intake,
+  })
+  assert.match(prompt, /^\[HIVE-DISPATCH issue=acme\/service#22 dispatch=dispatch-1 delivery=delivery-1 /)
+  assert.ok(prompt.includes(body), '原始正文必须逐字进入提示词')
+  assert.ok(prompt.includes('https://github.com/acme-org/service/issues/22'))
+  assert.match(prompt, /原始工单快照/)
+  assert.match(prompt, /可随时从该工单引用只读核对最新原文/)
+  assert.match(prompt, /AGENTS\.md/)
+  assert.match(prompt, /公共契约/)
+  assert.match(prompt, /自主决定是否使用临时子代理、使用多少个以及如何分工/)
+  assert.match(prompt, /亲自核实其改动与证据、复跑关键测试、处理冲突并整合/)
+  assert.match(prompt, /不取得正式工单归属/)
+  assert.match(prompt, /不替代 Hive 的正式独立审查/)
+  assert.match(prompt, /新增正式任务/)
+  assert.match(prompt, /调整他人范围/)
+  assert.match(prompt, /变更跨仓契约/)
+  assert.match(prompt, /hive_exchange/)
+  assert.match(prompt, /scope-request/)
+  assert.match(prompt, /contract-change/)
+  assert.match(prompt, /不等于批准/)
+  assert.ok(prompt.indexOf(body) < prompt.indexOf('执行者自主工作指引'))
+  assert.ok(prompt.trim().endsWith('开始本单。'))
+})
+test('dispatch prompt flags a truncated ticket snapshot and directs the executor to read the full original', () => {
+  const prompt = buildDispatchPrompt({
+    record: { issueKey: 'acme/service#22', dispatchId: 'dispatch-1', worktreePath: '/repo/.worktree/issue-22', branch: 'issue/22-x' },
+    deliveryId: 'delivery-1',
+    intake: makeIntake({ baseline: { version: 1, capturedAt: '2026-12-21T10:00:00.000Z', title: '长工单', body: '正文前段…', bodyTruncated: true, state: 'OPEN', labels: [], subIssues: [] } }),
+  })
+  assert.match(prompt, /正文快照已截断/)
+  assert.match(prompt, /直接从上述工单只读获取完整正文和验收标准/)
+  assert.match(prompt, /不得用截断快照代替原始要求/)
+})
+test('dispatch prompt states that a missing ticket body must be read before work starts', () => {
+  const prompt = buildDispatchPrompt({
+    record: { issueKey: 'acme/service#22', dispatchId: 'dispatch-1', worktreePath: '/repo/.worktree/issue-22', branch: 'issue/22-x' },
+    deliveryId: 'delivery-1', intake: makeIntake(),
+  })
+  assert.match(prompt, /未随派发快照提供/)
+  assert.match(prompt, /直接从上述工单只读获取原始正文与验收标准/)
+})
+test('the native dispatch prompt actually carries the original ticket and autonomy guidance', async (t) => {
+  const body = '## 验收标准\n- [ ] 执行者按原始工单自主实现\n- [ ] 边界交负责人协调'
+  const intake = makeIntake({
+    title: '自主执行工单',
+    baseline: { version: 1, capturedAt: '2026-12-21T10:00:00.000Z', title: '自主执行工单', body, bodyTruncated: false, state: 'OPEN', labels: [], subIssues: [] },
+  })
+  const deps = makeDeps(t, { intake })
+  const record = await deps.dispatch({ instruction: '完成本单。' })
+  assert.equal(record.deliveries[0].status, 'observed')
+  const text = deps.sessionController.calls.prompted[0].content[0].text
+  assert.ok(text.includes(body))
+  assert.match(text, /原始工单快照/)
+  assert.match(text, /AGENTS\.md/)
+  assert.match(text, /自主决定是否使用临时子代理/)
+  assert.match(text, /不替代 Hive 的正式独立审查/)
+  assert.match(text, /hive_exchange/)
+  assert.ok(text.trim().endsWith('完成本单。'))
+})
 test('a late round superseded by a requirement change releases as stale and never counts as completion', async (t) => {
   const deps = makeDeps(t)
   deps.sessionController.setNextPromptMode('hold')

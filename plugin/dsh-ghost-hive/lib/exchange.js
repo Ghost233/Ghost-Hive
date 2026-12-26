@@ -18,6 +18,9 @@ import path from 'node:path'
 import { randomUUID, createHash } from 'node:crypto'
 import { allSpaceRepos, repositoryKey, resolveRepository } from './multi-repo.js'
 import { describeSessionRoles, isCurrentExchangeTarget, resolveExchangeOriginSession, ticketRef, ticketOfExecution, recordMatchesTicket, refMatchesRecordHost, currentManagerSessionId, coordinationWorkspaceIdOf, findRequestEvidence, findReplyEvidence, classifyInFlight, sameTicketReference } from './routing/index.js'
+import { EXECUTOR_ROLE_SKILL, executorRolePointer } from './skills/executor-protocol.js'
+import { MANAGER_ROLE_SKILL, OWNER_ROLE_SKILL } from './skills/role-names.js'
+import { roleSkillPointer } from './skills/role-protocol.js'
 
 export class ExchangeError extends Error {
   constructor(code, message) {
@@ -31,6 +34,14 @@ const REQUEST_KINDS = new Set(['consult', 'integration', 'contract-change', 'sco
 const VERDICTS = new Set(['accepted', 'rejected', 'needs-escalation'])
 const MAX_MESSAGE_CHARS = 4000
 const MAX_EVIDENCE_ITEMS = 20
+
+/** Role Skill guidance for the session receiving a Hive exchange wake-up (#206). */
+function roleGuidanceFor(kind) {
+  if (kind === 'executor') return { skill: EXECUTOR_ROLE_SKILL, pointer: executorRolePointer() }
+  if (kind === 'owner') return { skill: OWNER_ROLE_SKILL, pointer: roleSkillPointer('owner') }
+  if (kind === 'manager') return { skill: MANAGER_ROLE_SKILL, pointer: roleSkillPointer('manager') }
+  return { skill: null, pointer: null }
+}
 
 function messageText(message) {
   const content = message?.content
@@ -635,13 +646,18 @@ export function createExchangeService({ ctx, store, stateDir, executionStore, in
     }
     exchange.attempts += 1
     exchange.lastAttemptSessionId = exchange.targetSessionId
+    const recipientRole = roleGuidanceFor(exchange.targetKind)
     const payload = {
       exchangeId: exchange.exchangeId, requestId: exchange.requestId, spaceId: exchange.spaceId, kind: exchange.kind,
       ticket: exchange.ticket, originTicket: exchange.originTicket, originSessionId: exchange.originSessionId, originLabel: exchange.originLabel,
       targetSessionId: exchange.targetSessionId, targetKind: exchange.targetKind, targetTicket: exchange.targetTicket,
       version: exchange.version, evidence: exchange.evidence, contract: exchange.contract, requestedWrites: exchange.requestedWrites,
       message: exchange.message,
+      roleSkill: recipientRole.skill, rolePointer: recipientRole.pointer,
       replyHint: '答复时单独输出一行 HIVE-EXCHANGE-REPLY {"exchangeId":"...","answer":"...","verdict":"accepted|rejected|needs-escalation"}；不要合并多个 exchangeId。',
+    }
+    if (exchange.targetKind === 'executor') {
+      payload.roleNote = '执行者交流：只按本单 ' + exchange.ticket + ' 与本 exchangeId 核对来件版本和证据，并按 replyHint 回复；不为咨询启动开发；对方未开工、等待资源或已完成，或需范围/契约决定时转询本仓负责人（hive_exchange target=owner）；前一单或其他工单的临时要求不得串入。'
     }
     const outcome = await deliver(exchange.requestId, exchange.targetSessionId, '[HIVE-EXCHANGE-REQUEST]', payload)
     assertCurrentEpoch(opEpoch)
@@ -711,10 +727,13 @@ export function createExchangeService({ ctx, store, stateDir, executionStore, in
       return { accepted: false, duplicate: false, routed: false, exchangeId, status: reply.status, error: reply.routeError }
     }
     const requestId = `hive:exchange-reply:${exchangeId}`
+    const recipientRole = roleGuidanceFor(exchange.originKind)
     const payload = {
       exchangeId, replyId: reply.replyId, requestId, spaceId: exchange.spaceId, ticket: exchange.ticket, originTicket: exchange.originTicket,
       question: exchange.message, answer: reply.answer, verdict: reply.verdict, fromSessionId: reply.fromSessionId, toSessionId: reply.toSessionId,
       contract: exchange.contract, version: exchange.version, evidence: reply.evidence, ownerEventSeq: reply.ownerEventSeq,
+      roleSkill: recipientRole.skill, rolePointer: recipientRole.pointer,
+      replyNote: '只按本 exchangeId 与原请求核对来件版本、证据和结论；前一单或其他工单的临时要求、授权与答复不得串入，不合并多个 exchangeId。',
     }
     const priorRouteSameTarget = reply.lastTargetSessionId === reply.toSessionId && (reply.routeAttempts ?? 0) > 0
     if (reply.status === 'delivery-unknown' || priorRouteSameTarget) {

@@ -16,6 +16,7 @@ import { matchesBinding } from './workspace.js'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { allSpaceRepos, resolveRepository, repositoryKey } from './multi-repo.js'
+import { ownerCharterRoleLines, OWNER_ROLE_GUIDANCE_VERSION } from './owner/role-guidance.js'
 import { resolveOwnerConfigTarget, spaceLifecycleOf } from './store.js'
 import { isBusinessRepo } from './standalone/model.js'
 import { describeSessionRoles, resolveCurrentRoleSession, ticketRef, findRequestEvidence, findReplyEvidence, classifyInFlight, sameTicketReference } from './routing/index.js'
@@ -92,13 +93,15 @@ function ownerCharterMessage(space, repo, profile) {
     workspaceId: repo.workspaceId,
     devBranch: repo.devBranch?.name ?? null,
     formalSlotUsed: false,
+    roleSkill: 'hive-repo-owner',
+    roleGuidanceVersion: OWNER_ROLE_GUIDANCE_VERSION,
   }
   const duty = profile.responsibility || '回答需求与技术咨询、分析模块边界与测试策略；可委派临时子代理做只读调查。'
   const supplement = profile.supplement ? `\n补充提示：${profile.supplement}` : ''
   const standaloneDuty = isBusinessRepo(space, repo)
     ? '本仓独立单可经用户明确指令交办：你可在本仓工作区接管该单，以业务仓负责人身份管理并发起独立审查，结果回到你；无需协调主单，不接替空间主管，也不取得其他仓库操作权。其他正式新增开发工作仍须交空间总管通过 GitHub Issue 接管。'
     : '正式新增开发工作须交空间总管通过 GitHub Issue 接管。'
-  const text = `[HIVE-OWNER-CHARTER] ${JSON.stringify(charter)}\n你是仓库「${repo.repoName}」的永久负责人（同一原生会话），显示名「${profile.displayName}」。职责：${duty}${supplement}\n不直接承担正式开发、不修改主检出、不占用正式工单名额；${standaloneDuty}答复每条咨询时单独输出一行 HIVE-REPLY {"consultId":"...","answer":"..."}。`
+  const text = `[HIVE-OWNER-CHARTER] ${JSON.stringify(charter)}\n你是仓库「${repo.repoName}」的永久负责人（同一原生会话），显示名「${profile.displayName}」。职责：${duty}${supplement}\n不直接承担正式开发、不修改主检出、不占用正式工单名额；${standaloneDuty}\n${ownerCharterRoleLines().join('\n')}\n答复每条咨询时单独输出一行 HIVE-REPLY {"consultId":"...","answer":"..."}。`
   return noticeMessage(
     [{ type: 'text', text }],
     { kind: STATUS_KIND, form: 'notice', summary: `Hive 负责人身份与咨询边界：${repo.repoName}` },
@@ -296,12 +299,13 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
     const profile = ownerProfile(repo.owner)
     const charterKey = `${space.id}:${repo.workspaceId}`
     const applied = ledger.ownerCharters[charterKey]
-    if (applied?.ownerId === repo.owner.id && applied?.revision === profile.revision && applied?.ownerSessionId === ownerSessionId) return false
+    if (applied?.ownerId === repo.owner.id && applied?.revision === profile.revision && applied?.ownerSessionId === ownerSessionId
+      && applied.roleGuidanceVersion === OWNER_ROLE_GUIDANCE_VERSION) return false
     try {
       const agent = await ensureLiveAgent(ownerSessionId)
       assertCurrentEpoch(opEpoch)
       agent.inject(ownerCharterMessage(space, repo, profile))
-      ledger.ownerCharters[charterKey] = { ownerId: repo.owner.id, revision: profile.revision, ownerSessionId, appliedAt: new Date().toISOString() }
+      ledger.ownerCharters[charterKey] = { ownerId: repo.owner.id, revision: profile.revision, roleGuidanceVersion: OWNER_ROLE_GUIDANCE_VERSION, ownerSessionId, appliedAt: new Date().toISOString() }
       persist()
       return true
     } catch (error) {

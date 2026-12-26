@@ -22,6 +22,7 @@
 import crypto from 'node:crypto'
 import { execFileSync } from 'node:child_process'
 import { modelLimitEvidenceOf, planModelLimitWait } from './model-limits.js'
+import { executorReentryLines } from './skills/executor-protocol.js'
 
 export const RESUME_STATES = new Set([
   'completed',
@@ -539,16 +540,21 @@ export function planResume({ record, intake, evidence = {} } = {}) {
 }
 
 /**
- * Build the resume prompt. By contract it contains ONLY three sections:
- * verified outcomes (有效成果), remaining acceptance (剩余验收) and blockers
- * (阻塞). It never asserts test failures or unverified claims — the prompt is
- * only ever delivered back into the original execution session.
+ * Build the resume prompt. By contract it contains ONLY three evidence
+ * sections: verified outcomes (有效成果), remaining acceptance (剩余验收) and
+ * blockers (阻塞). The header also carries the #206 executor re-entry checklist
+ * (purpose, original entry, cwd/branch, candidate, evidence, recipient and
+ * isolation from a previous ticket's temporary terms). It never asserts test
+ * failures or unverified claims — the prompt is only ever delivered back into
+ * the original execution session.
  */
 export function buildResumePrompt({ record, intake, classification, deliveryId }) {
   const { acceptance, evidenceSummary } = classification
   const lines = [
     '[HIVE-RESUME issue=' + record.issueKey + ' resume=' + deliveryId + ' worktree=' + record.worktreePath + ' branch=' + record.branch + ']',
     '按工单验收与现场证据生成本轮续做提示（仅含有效成果、剩余验收与阻塞）：',
+    '',
+    ...executorReentryLines({ record, intake, classification }),
     '',
     '有效成果：',
   ]

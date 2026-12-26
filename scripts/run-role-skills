@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# Run the isolated #205 role-Skill registration, handoff and packaging checks.
+set -euo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+exec node --test tests/skills/*.test.mjs "$@"

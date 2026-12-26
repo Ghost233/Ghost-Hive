@@ -33,6 +33,7 @@
     "lib/routing/*.js",
     "lib/artifact/*.js",
     "lib/intake/*.js",
+    "lib/skills/*.js",
     "cordis.patch.yml",
     "locale/*.json",
     "docs",

@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Run the isolated #206 executor-Skill pickup, re-entry, exchange and packaging checks.
+set -euo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+exec node --test \
+  tests/skills/executor-role.test.mjs \
+  tests/skills/executor-packaging.test.mjs \
+  tests/skills/entry-registration.test.mjs \
+  tests/execution/executor-handoff.test.mjs \
+  tests/resume-guidance.test.mjs \
+  tests/exchange.test.mjs \
+  "$@"

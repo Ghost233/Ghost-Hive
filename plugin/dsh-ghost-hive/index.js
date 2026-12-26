@@ -103,6 +103,9 @@ import { createMergeModelAuthorizer } from './lib/authorization/merge-model.js'
 import { registerStartAuthorizationCommand } from './lib/start/command.js'
 import { openLifecycleGate, describeInFlight, reconcileDisableWindow, settingsDigest, diffSettings, bindResumeAuthorization, manualResumeWithAuthorization, authorizeGlobalOperator } from './lib/lifecycle-gate.js'
 import { routeStandaloneReviewResult, assertStandaloneOwner, assertStandaloneReviewCaller, buildStandaloneOwnerHandoffInstruction } from './lib/standalone/index.js'
+import { installRoleSkills } from './lib/skills/role-skills.js'
+import { installExecutorSkills } from './lib/skills/executor-skills.js'
+import { managerProjectMapGuidance } from './lib/manager/role-guidance.js'
 
 export const name = 'dsh-ghost-hive'
 export const inject = ['tools', 'workspaceRegistry', 'sessionController', 'sessions', 'agents', 'permissionPresets', 'llm']
@@ -677,6 +680,7 @@ function renderProjectMap(_args, value) {
     if (repo.failure) lines.push(`最近刷新失败：${repo.failure.reason}（仍保留以上有效说明）`)
     if (repo.pending) lines.push(`刷新状态：正在请求负责人${repo.pending.refresh ? '刷新' : '生成'}；当前仍可读取以上有效说明。`)
     lines.push(`入口：${repo.entryPoints.workspacePath} · 分支 ${repo.entryPoints.devBranch ?? '未记录'}`)
+    lines.push(...managerProjectMapGuidance({ expanded: true }))
     return [{ type: 'text', text: lines.join('\n') }]
   }
   if (map.repositories.length === 0) lines.push('暂无业务仓库说明。')
@@ -687,6 +691,7 @@ function renderProjectMap(_args, value) {
     lines.push(`· ${repo.repoName}${repo.repoName !== repo.repository && repo.repository ? `（${repo.repository}）` : ''} · 负责人 ${repo.owner.displayName} · ${summary}`)
   }
   lines.push('需要展开时传 repository 读取职责、边界、公共契约、关键业务和资料入口。')
+  lines.push(...managerProjectMapGuidance({ expanded: false }))
   return [{ type: 'text', text: lines.join('\n') }]
 }
 
@@ -743,6 +748,11 @@ export function apply(ctx, config) {
 const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() !== '' ? config.stateDir.trim() : dshPath('data', 'dsh-ghost-hive')
   const svc = name => (typeof ctx.get === 'function' ? ctx.get(name) : ctx[name])
   const store = openHiveStore(path.join(stateDir, 'spaces.json'))
+  // M3 #205: register manager/owner role Skills through the native DSH skill
+  // registry when available (optional service; core Hive never requires it).
+  installRoleSkills(ctx, { logger: svc('logger') })
+  // M3 #206: register the executor role Skill through the same native service.
+  installExecutorSkills(ctx, { logger: svc('logger') })
   const intakeStore = openIntakeStore(path.join(stateDir, 'intakes.json'))
   const executionStore = config?.capacityExecutionStore ?? openExecutionStore(path.join(stateDir, 'executions.json'))
   const managerHandoverStore = openManagerHandoverStore(path.join(stateDir, 'manager-handover.json'))
@@ -1865,10 +1875,10 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
 
   svc('tools').register(defineTool({
     name: 'hive_exchange',
-    description: 'Exchange a version and integration evidence directly with another executor or the repository owner in the same space (no manager relay). Every request and reply stays bound to one exchangeId, the sender\'s complete ticket and the two native sessions. Contract changes keep the original ticket and are traced into its intake activity. Requested writes outside the receiver\'s own worktree (or any write to the read-only owner) are escalated instead of delivered. This tool only sends messages: it never changes a workspace, permission preset, seat or checkout.',
+    description: 'Exchange a version and integration evidence directly with another executor or the repository owner in the same space (no manager relay). Every request and reply stays bound to one exchangeId, the sender\'s complete ticket and the two native sessions. Executor handoff: final candidates go to Hive review; use hive_exchange for peer evidence/receipts and owner consultation/escalation. If the peer ticket has not started, is waiting for resources, or is already complete, ask the repository owner instead; consultations never create or start execution. Contract changes keep the original ticket and are traced into its intake activity. Requested writes outside the receiver\'s own worktree (or any write to the read-only owner) are escalated instead of delivered. This tool only sends messages: it never changes a workspace, permission preset, seat or checkout.',
     parameters: {
       spaceId: { type: 'string', required: true, description: 'Space ID owning both sessions' },
-      target: { type: 'string', required: true, description: 'Receiver: an executor session ID, a full ticket owner/repo#N, a repository selector, or owner' },
+      target: { type: 'string', required: true, description: 'Receiver: an executor session ID, a full ticket owner/repo#N (the active executor for that ticket), a repository selector, or owner. For a peer ticket that has not started, is waiting for resources, or is already complete, target the repository owner (owner or repository selector); consultations never create or start execution.' },
       message: { type: 'string', required: true, description: 'Question, integration note or requested change' },
       ticket: { type: 'string', description: 'Related full ticket owner/repo#N. Executors default to and must keep their own ticket' },
       exchangeId: { type: 'string', description: 'Optional stable idempotency ID; same ID with a different source/target/ticket/message is rejected' },

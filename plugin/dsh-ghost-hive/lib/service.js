@@ -625,7 +625,8 @@ export class HiveRemoteService extends TypertRemoteService {
    * (manager) or repository-local (owner); callers cannot use owner scope to
    * reorder another repository. This path never starts, cancels or resumes a task.
    */
-  async adjustQueueOrder({ repoKey, number, scope, order, sessionId, model = null } = {}) {
+  async adjustQueueOrder(input) {
+    const { repoKey, number, scope, order, sessionId, model = null } = input ?? {}
     try {
       const key = typeof repoKey === 'string' ? repoKey.trim() : ''
       const issueNumber = Number(number)
