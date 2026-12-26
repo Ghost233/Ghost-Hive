@@ -10,7 +10,11 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { analyzeUserInstruction, parseIssueReference } from '../plugin/dsh-ghost-hive/lib/github-issue.js'
-import { withoutConsultDeliveries } from '../plugin/dsh-ghost-hive/lib/consult.js'
+import { withoutConsultDeliveries, withoutQueuedDeliveries } from '../plugin/dsh-ghost-hive/lib/consult.js'
+import { reviewBriefingDeliveryId } from '../plugin/dsh-ghost-hive/lib/review.js'
+import { reviewContextBoundary } from '../plugin/dsh-ghost-hive/lib/review/continuity.js'
+import { buildCoalescePrompt } from '../plugin/dsh-ghost-hive/lib/coalesce/service.js'
+import { exchangeRequestPayload, exchangeReplyPayload } from '../plugin/dsh-ghost-hive/lib/exchange.js'
 import { isCommit } from '../plugin/dsh-ghost-hive/lib/release.js'
 import { resolveActionPolicy, matchStartAllowlist, mergeAllowTarget } from '../plugin/dsh-ghost-hive/lib/authorization/start-policy.js'
 import {
@@ -378,6 +382,70 @@ function findNodeModulesSymlinks(rootDir) {
   return found
 }
 
+function externalMessages(events, persisted, spaceId) {
+  const sent = new Map()
+  const ledger = persisted.exchangeLedger
+  for (const row of Object.values(ledger?.exchanges ?? {})) {
+    if (row?.spaceId !== spaceId || !row?.delivered || row.requestId !== `hive:exchange:${row.exchangeId}`) continue
+    if (!row.coalesceBatch) sent.set(row.requestId, { target: row.targetSessionId, text: '[HIVE-EXCHANGE-REQUEST] ' + JSON.stringify(exchangeRequestPayload(row)) })
+    const reply = ledger.replies?.[row.exchangeId]
+    const id = `hive:exchange-reply:${row.exchangeId}`
+    if (reply?.routed === true && reply.replyId === row.replyId && reply.status === 'routed-to-origin' && reply.replyRequestId === id
+      && reply.exchangeId === row.exchangeId && reply.spaceId === spaceId && Number.isSafeInteger(reply.ownerEventSeq)
+      && reply.toSessionId === row.originSessionId && reply.fromSessionId === row.targetSessionId) {
+      sent.set(id, { target: reply.toSessionId, text: '[HIVE-EXCHANGE-REPLY] ' + JSON.stringify(exchangeReplyPayload(row, reply, id)) })
+    }
+  }
+  const queue = persisted.coalesceLedger
+  for (const batch of Object.values(queue?.batches ?? {})) {
+    if (batch?.status !== 'delivered' || !Array.isArray(batch.itemIds) || !batch.itemIds.length || batch.requestId !== `hive:coalesce:${batch.batchId}`) continue
+    const items = batch.itemIds.map(id => queue.items?.[id])
+    if (!items.every(item => item && item.status === 'batched' && item.spaceId === spaceId && item.batchId === batch.batchId && item.toSessionId === batch.toSessionId)) continue
+    sent.set(batch.requestId, { target: batch.toSessionId, text: buildCoalescePrompt({ batchId: batch.batchId, items }) })
+  }
+  for (const row of Object.values(persisted.reviews?.reviews ?? {})) {
+    if (!row || row.spaceId !== spaceId || !Array.isArray(row.briefings)) continue
+    for (const brief of row.briefings) {
+      if (!brief?.deliveryId || !['accepted', 'observed'].includes(brief.outcome) || !isCommit(brief.commit)
+        || !Number.isSafeInteger(brief.round) || brief.sessionId === row.executorSessionId) continue
+      const transfers = Array.isArray(row.reviewerTransfers) ? row.reviewerTransfers : []
+      const sessions = [...transfers.map(transfer => transfer.fromSessionId), row.reviewer?.sessionId]
+      if (!sessions.some((session, index) => session === brief.sessionId && brief.deliveryId === reviewBriefingDeliveryId(row.id, brief.round, brief.commit, index))) continue
+      const candidate = { ...row, currentCandidate: { commit: brief.commit, round: brief.round } }
+      const boundary = reviewContextBoundary(candidate)[0]
+      sent.set(brief.deliveryId, { target: brief.sessionId, matches: text => typeof text === 'string' && text.split('\n', 2)[1] === boundary })
+    }
+  }
+  for (const request of Object.values(persisted.diagnoses?.requests ?? {})) {
+    const diagnosis = request?.diagnosis
+    const receipt = diagnosis?.receipt ?? diagnosis?.lastAttempt?.receipt
+    const prompt = receipt?.prompt
+    if (request?.spaceId !== spaceId || !diagnosis?.sessionId || !prompt?.rpcId || prompt.found !== true
+      || prompt.source !== 'durable-log' || !Number.isSafeInteger(prompt.seq) || !Number.isSafeInteger(receipt.turnEndSeq)) continue
+    const position = prompt.eventType === 'agent/inbox/spliced' ? { inboxSeq: prompt.seq } : prompt.eventType === 'user/message' ? { userSeq: prompt.seq } : null
+    if (position) sent.set(prompt.rpcId, { target: diagnosis.sessionId, ...position, after: 0, through: receipt.turnEndSeq,
+      matches: text => typeof text === 'string' && text.startsWith('[HIVE-DIAGNOSIS]\n') && text.includes(`\n请求标识：${request.id}\n`) })
+  }
+  for (const row of Object.values(persisted.supervisionSessions?.relations ?? {})) {
+    if (!row || row.spaceId !== spaceId || !Array.isArray(row.turns)) continue
+    for (const turn of row.turns) {
+      if (typeof turn?.requestId !== 'string' || !turn.requestId.startsWith('hive:supervision:') || !Number.isSafeInteger(turn.supervisorBaselineSeq) || !Number.isSafeInteger(turn.supervisorAfterSeq)) continue
+      sent.set(turn.requestId, { target: row.sessionId, after: turn.supervisorBaselineSeq, through: turn.supervisorAfterSeq,
+        matches: text => typeof text === 'string' && text.startsWith('[HIVE-SUPERVISION]\n') })
+    }
+  }
+  for (const row of Object.values(persisted.executions?.executions ?? {})) {
+    if (!row || row.spaceId !== spaceId || !Array.isArray(row.deliveries)) continue
+    for (const receipt of row.deliveries) {
+      if (!receipt?.id || !Number.isSafeInteger(receipt.userSeq) || !['accepted', 'observed'].includes(receipt.status)) continue
+      const header = `[HIVE-DISPATCH issue=${row.issueKey} dispatch=${row.dispatchId} delivery=${receipt.id} worktree=${row.worktreePath} branch=${row.branch}]`
+      sent.set(receipt.id, { target: receipt.sessionId, userSeq: receipt.userSeq,
+        matches: text => typeof text === 'string' && text.split('\n', 1)[0] === header })
+    }
+  }
+  return withoutQueuedDeliveries(withoutConsultDeliveries(events, persisted.consultLedger, null, spaceId), sent)
+}
+
 export function verifyH217Evidence(bundle = {}) {
   const failures = []
   const checks = {}
@@ -406,7 +474,7 @@ export function verifyH217Evidence(bundle = {}) {
   // 1) Single initial handoff & anti-nudge / anti-substitution (AC2) backed by native events
   const initialHandoffs = Array.isArray(bundle.initialHandoffs) ? bundle.initialHandoffs : null
   const userEvents = nativeEvents
-    ? withoutConsultDeliveries(nativeEvents, persisted.consultLedger, null, bundle.spaceId)
+    ? externalMessages(nativeEvents, persisted, bundle.spaceId)
       .filter(e => e?.type === 'user/message' && e?.data?.source?.kind === 'user')
     : []
   let handoffOk = true
@@ -1051,6 +1119,8 @@ export function loadEvidenceBundleFromDir(dir) {
   // Summary claims cannot replace missing ledgers.
   const persisted = {
     consultLedger: readJsonStrict(path.join(stateDir, 'consults.json'), storeErrors),
+    exchangeLedger: readJsonStrict(path.join(stateDir, 'exchanges.json'), storeErrors),
+    coalesceLedger: readJsonStrict(path.join(stateDir, 'coalesce.json'), storeErrors),
     spaces: readJsonStrict(path.join(stateDir, 'spaces.json'), storeErrors),
     intakes: loadViaStore(path.join(stateDir, 'intakes.json'), openIntakeStore, storeErrors),
     executions: loadViaStore(path.join(stateDir, 'executions.json'), openExecutionStore, storeErrors),

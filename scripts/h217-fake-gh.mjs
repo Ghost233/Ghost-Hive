@@ -86,13 +86,19 @@ function lockStore(file) {
   process.once('exit', () => fs.rmdirSync(lock))
 }
 
-function readPayload(root, file) {
+function readInput(root, file, comment = false) {
   const target = fs.realpathSync(file)
   const relative = path.relative(root, target)
-  if (!/^tmp\/ghost-hive-(?:exec-pr(?:-update)?|merge|settle-close|work-record)-[a-zA-Z0-9]+\/payload\.json$/.test(relative)) throw Error('invalid fixture input path')
+  const allowed = comment ? /^tmp\/ghost-hive-work-record-[a-zA-Z0-9]+\/comment\.md$/
+    : /^tmp\/ghost-hive-(?:exec-pr(?:-update)?|merge|settle-close)-[a-zA-Z0-9]+\/payload\.json$/
+  if (!allowed.test(relative)) throw Error('invalid fixture input path')
   const stat = fs.statSync(target)
   if (!stat.isFile() || stat.nlink !== 1 || stat.size > 1024 * 1024) throw Error('invalid fixture payload')
-  const value = JSON.parse(fs.readFileSync(target, 'utf8'))
+  return fs.readFileSync(target, 'utf8')
+}
+
+function readPayload(root, file) {
+  const value = JSON.parse(readInput(root, file))
   if (!value || Array.isArray(value) || typeof value !== 'object') throw Error('invalid fixture JSON')
   return value
 }
@@ -340,6 +346,17 @@ function main() {
     finish('pr-view', 0, toGraphqlPr(fullRepo, pr, store), { method: 'PR_VIEW', apiPath: `${fullRepo}#${num}` })
   }
 
+  const commentCli = argv[0] === 'issue' && argv[1] === 'comment'
+  let bodyFile
+  if (commentCli) {
+    const slug = parseRepoSlug(parseFlagMap(argv.slice(2)).repo)
+    const flag = argv.indexOf('--body-file')
+    if (slug?.host !== ALLOWED_HOST || slug.owner !== ALLOWED_OWNER || !/^\d+$/.test(argv[2]) || flag < 0) {
+      finish('invalid-comment', 2, 'Invalid fixture comment', { apiPath: 'issue comment' })
+    }
+    bodyFile = argv[flag + 1]
+    argv.splice(0, argv.length, 'api', '-X', 'POST', `repos/${slug.owner}/${slug.repo}/issues/${argv[2]}/comments`)
+  }
   if (argv[0] !== 'api') {
     finish('refused-unsupported-command', 2, `h217-fake-gh: unsupported command: ${argv.join(' ')}`)
   }
@@ -390,6 +407,10 @@ function main() {
     const commentMatch = /^(\d+)\/comments$/.exec(sub)
     if (commentMatch) {
       const issueKey = `${fullRepo}#${commentMatch[1]}`
+      if (!store.issues[issueKey] && !store.prs[issueKey]) finish('issue-not-found', 1, 'Not found', { method, apiPath: normalizedPath, status: 404 })
+      if (commentCli) {
+        try { fields.body = readInput(root, bodyFile, true) } catch { finish('invalid-comment-file', 2, 'Invalid fixture comment path', { method, apiPath: normalizedPath }) }
+      }
       store.comments[issueKey] = store.comments[issueKey] || []
       if (method === 'GET') {
         finish('list-comments', 0, store.comments[issueKey], { method, apiPath: normalizedPath })
@@ -404,7 +425,7 @@ function main() {
           html_url: `https://github.com/${fullRepo}/issues/${commentMatch[1]}#issuecomment-${id}`,
         }
         store.comments[issueKey].push(comment)
-        finish('create-comment', 0, comment, { method, apiPath: normalizedPath, status: 201 })
+        finish('create-comment', 0, commentCli ? comment.html_url + '\n' : comment, { method, apiPath: normalizedPath, status: 201 })
       }
     }
 
@@ -417,7 +438,7 @@ function main() {
         finish('issue-not-found', 1, { message: 'Not Found' }, { method, apiPath: normalizedPath, status: 404 })
       }
       if (method === 'GET') {
-        finish('get-issue', 0, issue, { method, apiPath: normalizedPath })
+        finish('get-issue', 0, { ...issue, locked: issue.locked ?? false, comments: store.comments[issueKey]?.length ?? 0 }, { method, apiPath: normalizedPath })
       }
       if (method === 'PATCH') {
         if (fields.state !== undefined) issue.state = fields.state

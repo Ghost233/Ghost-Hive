@@ -235,6 +235,10 @@ export function withoutConsultDeliveries(events, ledger, sessionId, spaceId) {
       || !Number.isSafeInteger(reply.ownerEventSeq) || reply.replyRequestId !== `hive:${reply.replyId}`) continue
     sent.set(reply.replyRequestId, { target: reply.toSessionId, text: replyEnvelope(reply, row, reply.replyId, reply.replyRequestId) })
   }
+  return withoutQueuedDeliveries(events, sent, sessionId)
+}
+
+export function withoutQueuedDeliveries(events, sent, sessionId) {
   const queued = new Map()
   return events.filter(event => {
     const target = event?.sessionId ?? sessionId
@@ -243,7 +247,7 @@ export function withoutConsultDeliveries(events, ledger, sessionId, spaceId) {
       for (const message of event.data.inserted) {
         const delivery = sent.get(message?.source?.rpcId)
         if (delivery?.target === target && message.id && message.content?.length === 1
-          && message.content[0]?.type === 'text' && message.content[0].text === delivery.text) {
+          && message.content[0]?.type === 'text' && (delivery.matches ? delivery.matches(message.content[0].text) : message.content[0].text === delivery.text)) {
           queued.set(message.id, { seq: event.seq, message })
         }
       }
@@ -252,6 +256,10 @@ export function withoutConsultDeliveries(events, ledger, sessionId, spaceId) {
     const id = event.data.source.rpcId
     const entry = queued.get(event.data.id)
     if (sent.get(id)?.target !== target || !entry || entry.seq >= event.seq || !isDeepStrictEqual(entry.message, event.data)) return true
+    const proof = sent.get(id)
+    if (proof.inboxSeq !== undefined && proof.inboxSeq !== entry.seq) return true
+    if (proof.userSeq !== undefined && proof.userSeq !== event.seq) return true
+    if (proof.after !== undefined && !(entry.seq > proof.after && event.seq <= proof.through)) return true
     sent.delete(id)
     return false
   })

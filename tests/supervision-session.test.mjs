@@ -286,6 +286,12 @@ test('after a timed-out turn the still-running supervisor is busy and accepts no
   const [first, second] = await Promise.all([f.service.observe(f.target), f.service.observe(f.target)])
   assert.equal(first.status, 'unavailable')
   assert.equal(first.reason, 'supervisor-turn-timeout')
+  const { lastTurn, turns } = Object.values(f.store.load().relations)[0]
+  assert.equal(lastTurn.requestId, f.calls.prompt[0].requestId)
+  assert.ok(Number.isSafeInteger(lastTurn.supervisorBaselineSeq) && lastTurn.supervisorAfterSeq > lastTurn.supervisorBaselineSeq)
+  assert.deepEqual(turns, [lastTurn], 'a subsequent observation must not erase the timeout receipt')
+  assert.equal(turns[0].status, 'timeout')
+  assert.equal(turns[0].rawVerdict, undefined)
   assert.equal(second.reason, 'supervision-turn-in-flight')
   assert.equal(f.calls.create.length, 1)
   assert.equal(f.calls.prompt.length, 1)

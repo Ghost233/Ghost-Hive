@@ -28,6 +28,10 @@ test('isolated multi-repo fixture creates 3 local bare remotes, credential.helpe
     assert.equal(manifest.models.supervision.model, 'codex/gpt-6-luna')
     assert.equal(manifest.models.sol.independent, true)
     assert.equal(Object.keys(manifest.bareRepos).length, 3)
+    for (const slug of ['fixture-org/repo-a', 'fixture-org/repo-b']) {
+      const tip = execFileSync('git', ['-C', manifest.bareRepos[slug], 'rev-parse', '--verify', 'refs/heads/dev-fixture--org-coord-100'], { encoding: 'utf8', stdio: 'pipe' })
+      assert.equal(tip.trim(), manifest.baseCommits[slug])
+    }
     for (const barePath of Object.values(manifest.bareRepos)) {
       assert.ok(fs.existsSync(path.join(barePath, 'HEAD')))
     }
@@ -126,6 +130,17 @@ test('REST payloads bind to a real bare head, preserve concurrent comments and m
     const [comments] = call('issues/1/comments?per_page=100', '--paginate', '--slurp')
     assert.equal(new Set(comments.map(c => c.id)).size, 8)
     assert.equal(call('issues/comments/' + comments[0].id).body, comments[0].body)
+    const issue = call('issues/1')
+    assert.equal(issue.locked, false)
+    assert.equal(issue.comments, 8)
+    const body = path.join(fs.mkdtempSync(path.join(tmp, 'ghost-hive-work-record-')), 'comment.md')
+    fs.writeFileSync(body, 'first line\nsecond line')
+    const comment = file => execFileSync(gh, ['issue', 'comment', '1', '--repo', 'github.com/' + slug, '--body-file', file], { env, encoding: 'utf8', stdio: 'pipe' }).trim()
+    assert.throws(() => comment(m.ghStorePath))
+    const target = comment(body)
+    assert.ok(target.startsWith(issue.html_url + '#issuecomment-'))
+    assert.equal(call('issues/1/comments').at(-1).body, 'first line\nsecond line')
+    assert.equal(call('issues/1').comments, 9)
     const merge = 'pulls/' + pr.number + '/merge'
     const submit = sha => call(merge, '-X', 'PUT', '-f', 'sha=' + sha, '-f', 'merge_method=merge')
     assert.throws(() => submit(head), 'protected dev needs actual check evidence')

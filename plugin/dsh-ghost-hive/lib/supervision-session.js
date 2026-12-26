@@ -36,6 +36,13 @@ export function openSupervisionSessionStore(filePath) {
   return { filePath, load, save }
 }
 
+function rememberTurn(relation, turn) {
+  relation.updatedAt = turn.at
+  relation.lastTurn = turn
+  relation.turns.push(turn)
+  if (relation.turns.length > MAX_REMEMBERED_TURNS) relation.turns = relation.turns.slice(-MAX_REMEMBERED_TURNS)
+}
+
 // Retire a stale relation without ever addressing its old supervisor again.
 // Retained as an audit receipt so a replaced target cannot reuse the old patrol.
 function retireRelation(next, key, relation, reason, at) {
@@ -279,7 +286,7 @@ export function createSupervisionSessionService({ stateDir, services, store = nu
       const before = await eventsOf(controller, sessionId)
       const endCount = before.filter(event => event.type === 'turn/end').length
       const baselineSeq = before.reduce((max, event) => Number.isSafeInteger(event.seq) ? Math.max(max, event.seq) : max, 0)
-      const continuation = relation.turns.length > 0 || options.followUp === true
+      const continuation = relation.turns.some(turn => turn.status !== 'timeout') || options.followUp === true
       const promptText = buildSupervisionPrompt({ target, continuation, candidates })
       const request = requestId()
       let receipt
@@ -298,7 +305,10 @@ export function createSupervisionSessionService({ stateDir, services, store = nu
         await sleep(Math.max(1, Math.min(pollMs, deadline - Date.now())))
       }
       if (!ended) {
-        persist(next => { next.relations[key].updatedAt = at; next.relations[key].lastTurn = { at, requestId: request, status: 'timeout', compressed: false } })
+        const supervisorAfterSeq = fresh.reduce((max, event) => Math.max(max, event.seq), baselineSeq)
+        persist(next => rememberTurn(next.relations[key], {
+          at, requestId: request, status: 'timeout', compressed: false, supervisorBaselineSeq: baselineSeq, supervisorAfterSeq,
+        }))
         return { status: 'unavailable', reason: 'supervisor-turn-timeout', sessionId, reused: !created, at, prompted: true }
       }
       const endKind = fresh.find(event => event.type === 'turn/end')?.data?.reason?.kind
@@ -349,13 +359,10 @@ export function createSupervisionSessionService({ stateDir, services, store = nu
       const turn = { at, requestId: request, continuation, rawVerdict: parsed.verdict, classification: status === 'unverified' ? (parsed.verdict ?? null) : status, status, reason, response: assistantText, evidence, targetUnchangedDuringCompaction: targetUnchanged, compression, supervisorBaselineSeq: baselineSeq, supervisorAfterSeq: after.reduce((max, event) => Number.isSafeInteger(event.seq) ? Math.max(max, event.seq) : max, 0), targetBeforeSeq: targetBeforeCompaction?.at(-1)?.seq ?? null, targetAfterSeq: targetAfterCompaction?.at(-1)?.seq ?? null }
       persist(next => {
         const saved = next.relations[key]
-        saved.updatedAt = at
+        rememberTurn(saved, turn)
         saved.selection = { provider: selectedProvider, model: selectedModel }
-        saved.turns.push(turn)
-        if (saved.turns.length > MAX_REMEMBERED_TURNS) saved.turns = saved.turns.slice(-MAX_REMEMBERED_TURNS)
         if (compression.compacted) saved.compactions.push({ at, compactionId: compression.compactionId, startSeq: compression.startSeq, summarySeq: compression.summarySeq, endSeq: compression.endSeq, agentSessionId: sessionId })
         if (saved.compactions.length > MAX_REMEMBERED_COMPACTIONS) saved.compactions = saved.compactions.slice(-MAX_REMEMBERED_COMPACTIONS)
-        saved.lastTurn = turn
       })
       return { status, reason, rawVerdict: parsed.verdict, findings: parsed.findings, response: assistantText, evidence, pathViolation, requirementComplete: target.requirement.complete === true, sessionId, reused: !created, prompted: true, at, compression, targetUnchangedDuringCompaction: targetUnchanged, key }
     } catch (error) {

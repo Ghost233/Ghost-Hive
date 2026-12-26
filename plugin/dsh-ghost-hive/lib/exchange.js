@@ -49,6 +49,36 @@ function roleGuidanceFor(kind) {
   return { skill: null, pointer: null }
 }
 
+export function exchangeRequestPayload(exchange) {
+  const recipientRole = roleGuidanceFor(exchange.targetKind)
+  const payload = {
+    exchangeId: exchange.exchangeId, requestId: exchange.requestId, spaceId: exchange.spaceId, kind: exchange.kind,
+    ticket: exchange.ticket, originTicket: exchange.originTicket, targetTicket: exchange.targetTicket ?? null, fallbackReason: exchange.fallbackReason ?? null, originSessionId: exchange.originSessionId, originLabel: exchange.originLabel,
+    targetSessionId: exchange.targetSessionId, targetKind: exchange.targetKind,
+    version: exchange.version, evidence: exchange.evidence, contract: exchange.contract, requestedWrites: exchange.requestedWrites,
+    message: exchange.message,
+    roleSkill: recipientRole.skill, rolePointer: recipientRole.pointer,
+    replyHint: '答复时单独输出一行 HIVE-EXCHANGE-REPLY {"exchangeId":"...","answer":"...","verdict":"accepted|rejected|needs-escalation"}；核实契约时可加 contractStatus（accepted|rejected|pending）、contractScope（public-contract|internal-implementation）、contractRef（公开契约依据）、requiresUserDecision（超出主管授权时 true）、evidence；不要合并多个 exchangeId。',
+  }
+  if (exchange.targetKind === 'executor') {
+    payload.roleNote = '执行者交流：只按本单 ' + (exchange.targetTicket ?? exchange.ticket) + ' 与本 exchangeId 核对来件版本和证据，并按 replyHint 回复；不为咨询启动开发；对方未开工、等待资源或已完成，或需范围/契约决定时转询本仓负责人（hive_exchange target=owner）；前一单或其他工单的临时要求不得串入。'
+  }
+  return payload
+}
+
+export function exchangeReplyPayload(exchange, reply, requestId) {
+  const { exchangeId } = exchange
+  const recipientRole = roleGuidanceFor(exchange.originKind)
+  const payload = {
+    exchangeId, replyId: reply.replyId, requestId, originRequestId: exchange.requestId, spaceId: exchange.spaceId, ticket: exchange.ticket, originTicket: exchange.originTicket, targetTicket: exchange.targetTicket ?? null,
+    question: exchange.message, answer: reply.answer, verdict: reply.verdict, fromSessionId: reply.fromSessionId, toSessionId: reply.toSessionId,
+    contract: exchange.contract, version: exchange.version, evidence: reply.evidence, ownerEventSeq: reply.ownerEventSeq,
+    roleSkill: recipientRole.skill, rolePointer: recipientRole.pointer,
+    replyNote: '只按本 exchangeId 与原请求核对来件版本、证据和结论；前一单或其他工单的临时要求、授权与答复不得串入，不合并多个 exchangeId。',
+  }
+  return payload
+}
+
 function messageText(message) {
   const content = message?.content
   if (typeof content === 'string') return content
@@ -914,19 +944,7 @@ export function createExchangeService({ ctx, store, stateDir, coalesce = null, e
     }
     exchange.attempts += 1
     exchange.lastAttemptSessionId = exchange.targetSessionId
-    const recipientRole = roleGuidanceFor(exchange.targetKind)
-    const payload = {
-      exchangeId: exchange.exchangeId, requestId: exchange.requestId, spaceId: exchange.spaceId, kind: exchange.kind,
-      ticket: exchange.ticket, originTicket: exchange.originTicket, targetTicket: exchange.targetTicket ?? null, fallbackReason: exchange.fallbackReason ?? null, originSessionId: exchange.originSessionId, originLabel: exchange.originLabel,
-      targetSessionId: exchange.targetSessionId, targetKind: exchange.targetKind,
-      version: exchange.version, evidence: exchange.evidence, contract: exchange.contract, requestedWrites: exchange.requestedWrites,
-      message: exchange.message,
-      roleSkill: recipientRole.skill, rolePointer: recipientRole.pointer,
-      replyHint: '答复时单独输出一行 HIVE-EXCHANGE-REPLY {"exchangeId":"...","answer":"...","verdict":"accepted|rejected|needs-escalation"}；核实契约时可加 contractStatus（accepted|rejected|pending）、contractScope（public-contract|internal-implementation）、contractRef（公开契约依据）、requiresUserDecision（超出主管授权时 true）、evidence；不要合并多个 exchangeId。',
-    }
-    if (exchange.targetKind === 'executor') {
-      payload.roleNote = '执行者交流：只按本单 ' + (exchange.targetTicket ?? exchange.ticket) + ' 与本 exchangeId 核对来件版本和证据，并按 replyHint 回复；不为咨询启动开发；对方未开工、等待资源或已完成，或需范围/契约决定时转询本仓负责人（hive_exchange target=owner）；前一单或其他工单的临时要求不得串入。'
-    }
+    const payload = exchangeRequestPayload(exchange)
     const outcome = await deliver(exchange.requestId, exchange.targetSessionId, '[HIVE-EXCHANGE-REQUEST]', payload)
     assertCurrentEpoch(opEpoch)
     exchange.delivered = outcome.delivered
@@ -997,14 +1015,7 @@ export function createExchangeService({ ctx, store, stateDir, coalesce = null, e
       return { accepted: false, duplicate: false, routed: false, exchangeId, status: reply.status, error: reply.routeError }
     }
     const requestId = `hive:exchange-reply:${exchangeId}`
-    const recipientRole = roleGuidanceFor(exchange.originKind)
-    const payload = {
-      exchangeId, replyId: reply.replyId, requestId, originRequestId: exchange.requestId, spaceId: exchange.spaceId, ticket: exchange.ticket, originTicket: exchange.originTicket, targetTicket: exchange.targetTicket ?? null,
-      question: exchange.message, answer: reply.answer, verdict: reply.verdict, fromSessionId: reply.fromSessionId, toSessionId: reply.toSessionId,
-      contract: exchange.contract, version: exchange.version, evidence: reply.evidence, ownerEventSeq: reply.ownerEventSeq,
-      roleSkill: recipientRole.skill, rolePointer: recipientRole.pointer,
-      replyNote: '只按本 exchangeId 与原请求核对来件版本、证据和结论；前一单或其他工单的临时要求、授权与答复不得串入，不合并多个 exchangeId。',
-    }
+    const payload = exchangeReplyPayload(exchange, reply, requestId)
     const priorRouteSameTarget = reply.lastTargetSessionId === reply.toSessionId && (reply.routeAttempts ?? 0) > 0
     if (reply.status === 'delivery-unknown' || priorRouteSameTarget) {
       const evidence = await findRequestEvidence({

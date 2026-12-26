@@ -426,6 +426,31 @@ test('only an exact delivered Hive consultation with a prior native inbox entry 
   })
 })
 
+test('dispatch and supervision require matching session, ledger sequence and native insertion', () => {
+  withRealBundle(bundle => {
+    const exec = bundle.persisted.executions.executions[0]
+    const delivery = { id: exec.dispatchId }
+    exec.deliveries.push(delivery)
+    const relation = Object.values(bundle.persisted.supervisionSessions.relations)[0]
+    const append = (sessionId, seq, rpcId, text) => {
+      const data = { id: 'native-' + rpcId, role: 'user', source: { kind: 'user', rpcId }, content: [{ type: 'text', text }] }
+      bundle.nativeEvents.push({ sessionId, seq: seq - 1, type: 'agent/inbox/spliced', data: { inserted: [structuredClone(data)] } },
+        { sessionId, seq, type: 'user/message', data })
+    }
+    Object.assign(delivery, { sessionId: exec.sessionId, userSeq: 8, status: 'observed' })
+    append(exec.sessionId, 8, delivery.id, `[HIVE-DISPATCH issue=${exec.issueKey} dispatch=${exec.dispatchId} delivery=${delivery.id} worktree=${exec.worktreePath} branch=${exec.branch}]`)
+    relation.turns = [{ requestId: 'hive:supervision:test', supervisorBaselineSeq: 5, supervisorAfterSeq: 12 }]
+    append(relation.sessionId, 9, relation.turns[0].requestId, '[HIVE-SUPERVISION]\nreview')
+    const check = () => verifyH217Evidence(bundle).failures.some(f => f.code === 'FORBIDDEN_INTERVENTION')
+    assert.equal(check(), false)
+    delivery.userSeq++
+    assert.equal(check(), true)
+    delivery.userSeq--
+    relation.turns[0].supervisorAfterSeq = 8
+    assert.equal(check(), true)
+  })
+})
+
 test('counterexample 1: empty pre-run fixture honestly fails with missing evidence gaps', () => {
   const report = verifyH217Evidence({ spaceId, tickets: [], interventions: [], scenarios: {} })
   assert.equal(report.ok, false)

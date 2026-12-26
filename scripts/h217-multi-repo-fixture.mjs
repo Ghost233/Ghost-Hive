@@ -13,6 +13,7 @@ import path from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { loadEvidenceBundleFromDir } from './h217-verify-evidence.mjs'
+import { iterationBranchName } from '../plugin/dsh-ghost-hive/lib/worktree.js'
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const FAKE_GH_SCRIPT = path.join(REPO, 'scripts', 'h217-fake-gh.mjs')
@@ -273,6 +274,12 @@ export async function createH217MultiRepoFixture({ outDir } = {}) {
     const checkoutDir = path.join(workspaceDir, name)
     const profileDir = path.join(ghProfilesDir, login)
     baseCommits[fullRepo] = initLocalRepo({ realGit, bareDir, checkoutDir, name, login, profileDir, gitEnv })
+    // The simulated service hosts an empty PR target before the initial handoff.
+    // Hive still owns local iteration creation, candidate pushes and all merges.
+    if (name !== 'coord') {
+      const branch = iterationBranchName('github.com/fixture-org/coord', 100)
+      git(realGit, bareDir, ['update-ref', 'refs/heads/' + branch, baseCommits[fullRepo], ''], gitEnv)
+    }
     bareRepos[fullRepo] = bareDir
     checkouts[fullRepo] = checkoutDir
     ghProfiles[login] = profileDir
