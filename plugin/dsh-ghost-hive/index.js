@@ -55,6 +55,7 @@ import { settleIntegrationMerge } from './lib/integration-settle.js'
 import { authorizeOwnerRepoAction, authorizeRepoToolCall, callerSessionId } from './lib/integration/owner-authority.js'
 import { handbackJointEvidence, resolveJointMain } from './lib/joint/handback.js'
 import { organizeOwnerIntegration } from './lib/integration/owner-organizer.js'
+import { organizeRepoFormalDelivery } from './lib/integration/owner-delivery.js'
 import { openMergeConflictStore } from './lib/merge-conflict-store.js'
 import { decideMergeConflict, resolveMergeConflict } from './lib/merge-conflict.js'
 import { reviewEvidenceGate } from './lib/review.js'
@@ -3598,6 +3599,67 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         prStore: executionPrStore, mergeStore, conflictStore, reworkStore,
         mergeAdapter: mergeAdapter(), evidenceGate: reviewEvidenceGate,
         exec: execFileAsync, env: process.env, signal: exec.signal,
+      })
+      return { report }
+    },
+  }))
+  svc('tools').register(defineTool({
+    name: 'hive_organize_repo_delivery',
+    description: 'Organize per-repository formal delivery of one trusted main issue (multi-repo iteration). Current repository owners may deliver ONLY their own bound repository while the manager session is verifiably idle; the registered manager main session may deliver one or all planned repositories. Each repository is checked separately across ALL its trusted plan items for current authority, candidate pin, dependency/synchronization/incompatibility gates, #182 pre-delivery joint evidence and #123 merge policy; compatible independently authorized repositories deliver first while blocked ones wait. Synchronization satisfaction is never accepted from tool parameters: only persisted trusted-plan flags, persisted partner delivery receipts or verified #182 joint evidence bound to the current candidate count. Already delivered repositories are proved read-only and never replayed. Repository owners never settle or close the main issue: when the whole scope and all joint gates (including post-delivery) are satisfied an owner call only reports a read-only awaiting-manager-acceptance handoff; only the registered manager may settle and close the main issue once the entire scope passes, and partial deliveries keep it open with per-repository receipts. Former owner, policy tightening and paused/disabled space or Hive are re-checked after async verification immediately before every persistent write. Writes only via the protected merge adapter into the repository official target branch; never mutates local checkout working trees or bypasses merge policy.',
+    parameters: {
+      main: { type: 'string', required: true, description: 'Main issue reference: owner/repo#N or https://github.com/owner/repo/issues/N' },
+      repo: { type: 'string', description: 'Optional single target repository: owner/repo or full host/owner/repo. Owners may omit (defaults to own repo) and are refused if naming another repository.' },
+      candidate: { type: 'string', description: 'Optional exact candidate commit SHA that this delivery request pins (stale candidate is refused with zero writes).' },
+      candidatePins: { type: 'array', items: { type: 'string' }, description: 'Optional per-repo exact candidate pins formatted repoKey=commitSha (host/owner/repo=40-hex-sha); stale candidates are refused per repository.' },
+      syncRequired: { type: 'boolean', description: 'Optional explicit synchronization requirement (stricter only): when true, target repositories wait unless persisted evidence proves synchronization is satisfied; tool parameters can never attest satisfaction.' },
+      incompatibilities: { type: 'array', items: { type: 'string' }, description: 'Optional repositories with unresolved incompatibility (repoKey strings); those repos wait until cleared.' },
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true, properties: { report: { type: 'object', additionalProperties: true, required: true } } },
+      render: (_args, { report }) => [{ type: 'text', text: [
+        '逐仓正式交付 ' + (report.main?.key ?? '') + ' · ' + (report.overallStatus ?? '') + ' · 主单' + (report.closed ? '已关闭（进入主管验收）' : (report.awaitingManagerAcceptance ? '保持开放（整体待主管验收）' : '保持开放')),
+        ...(report.perRepo ?? []).map(item => item.repoKey + ': ' + item.status + (item.code ? ' (' + item.code + ')' : '') + (item.mergeCommit ? ' merge=' + String(item.mergeCommit).slice(0, 12) : '') + (item.reason ? ' — ' + item.reason : '')),
+        (report.remaining ?? []).length > 0 ? '剩余范围：' + report.remaining.join(', ') : null,
+      ].filter(Boolean).join('\n') }],
+    },
+    async execute(args, exec) {
+      if (!lifecycle.canAct()) throw new Error('Hive 已停用或待人工继续，未组织逐仓正式交付。')
+      const { intake: existing, space } = resolveJointMain({ store, intakeStore, reference: args.main })
+      if (!canActInSpace(space.id)) throw new Error('该空间已暂停或停用，未组织逐仓正式交付。')
+      const candidates = {}
+      for (const pin of args.candidatePins ?? []) {
+        const eq = String(pin).lastIndexOf('=')
+        if (eq <= 0 || eq === String(pin).length - 1) throw new Error('candidatePins 元素必须是 repoKey=commitSha 格式：' + pin)
+        candidates[String(pin).slice(0, eq)] = String(pin).slice(eq + 1)
+      }
+      const report = await organizeRepoFormalDelivery({
+        space,
+        intake: existing,
+        intakeStore,
+        candidateStore,
+        reviewStore,
+        mainSettleStore,
+        mergeAdapter: mergeAdapter(),
+        issueAdapter: issueAdapter(),
+        exec: execFileAsync,
+        agent: exec.agent,
+        workspaceRegistry: svc('workspaceRegistry'),
+        sessionController: svc('sessionController'),
+        signal: exec.signal,
+        authorizationStore: startAuthorizationStore,
+        authorizeMergeModel: mergeAuthorizationModel,
+        policyIssueKey: existing.repoKey + '#' + existing.number,
+        jointSource,
+        repo: args.repo ?? null,
+        candidate: args.candidate ?? null,
+        candidates: Object.keys(candidates).length > 0 ? candidates : null,
+        syncRequired: args.syncRequired,
+        incompatibilities: args.incompatibilities ?? null,
+        reloadSpace: spaceId => store.getSpace(spaceId),
+        assertActive: async () => {
+          if (!lifecycle.canAct()) throw Object.assign(new Error('Hive 已停用或待人工继续；写前复核拒绝，零写入。'), { code: 'SPACE_NOT_ACTIVE' })
+          if (!canActInSpace(space.id)) throw Object.assign(new Error('该空间已暂停、归档或解除绑定；写前复核拒绝，零写入。'), { code: 'SPACE_NOT_ACTIVE' })
+        },
       })
       return { report }
     },

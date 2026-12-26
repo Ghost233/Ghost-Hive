@@ -45,6 +45,15 @@ function authorityFixture({ running = false, stateError = null, ownerInWorkspace
   return { space, workspaceRegistry, sessionController, intakeStore }
 }
 
+test('owner membership removed during the manager idle check invalidates the call', async () => {
+  const f = authorityFixture()
+  f.sessionController.state = async () => {
+    f.workspaceRegistry.list()[0].sessionIds.splice(0, 1)
+    return { running: false }
+  }
+  await assert.rejects(authorizeOwnerRepoAction({ ...f, agent: { id: 'owner-session-1' } }), { code: 'OWNER_WORKSPACE_MISMATCH' })
+})
+
 test('current repo owner is authorized for its own repo while the registered manager is idle', async () => {
   const f = authorityFixture()
   const authority = await authorizeOwnerRepoAction({

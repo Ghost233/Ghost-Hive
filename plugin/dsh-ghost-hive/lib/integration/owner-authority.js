@@ -117,6 +117,10 @@ export async function authorizeOwnerRepoAction({
   if (state?.running === true) throw new OwnerIntegrationAuthorityError('MANAGER_NOT_IDLE', `主管会话 ${managerSessionId} 正在运行，不由负责人代行组织集成。`)
   if (hasQueuedWork(state?.pendingInput) || hasQueuedWork(state?.queue)) throw new OwnerIntegrationAuthorityError('MANAGER_NOT_IDLE', `主管会话 ${managerSessionId} 仍有待处理输入或排队请求，不视为空闲，不由负责人代行组织集成。`)
   if (state?.running !== false) throw new OwnerIntegrationAuthorityError('MANAGER_STATE_UNKNOWN', `主管会话 ${managerSessionId} 未返回明确的空闲状态（running=${String(state?.running)}）；不接管集成。`)
+  if (!findBoundWorkspace(workspaceRegistry, caller, repo)) throw new OwnerIntegrationAuthorityError('OWNER_WORKSPACE_MISMATCH', '读取主管状态期间负责人已离开工作区，拒绝授权。')
+  if (currentManagerSessionId({ space, intake, intakeStore }) !== managerSessionId || !findBoundWorkspace(workspaceRegistry, managerSessionId, primaryBinding(space))) {
+    throw new OwnerIntegrationAuthorityError('MANAGER_UNVERIFIED', '读取期间主管登记或工作区归属发生变化，拒绝授权。')
+  }
   return {
     kind: 'repo-owner',
     spaceId: space.id,
