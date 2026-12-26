@@ -303,6 +303,36 @@ export function summarizeCleanupPlan(plan) {
   }
 }
 
+function cleanupDelivery(options, space, main, trustedIntake, planFingerprint, inScope) {
+  const completeScope = trustedIntake?.plan?.items?.length ? trustedScopeOf(trustedIntake) : null
+  const requiredRepos = [...new Set([...(completeScope ? [...completeScope.repoKeys] : []), ...inScope.map(record => record.repoKey)])].sort()
+  const requiredIssues = [...new Map([
+    ...(completeScope ? [
+      { repoKey: trustedIntake.repoKey, number: trustedIntake.number },
+      ...[...completeScope.items.values()].map(item => {
+        const match = String(item.key).match(/^(.+)#(\d+)$/)
+        return match ? { repoKey: match[1], number: Number(match[2]) } : { repoKey: item.repoKey, number: item.issueNumber ?? item.number }
+      }),
+    ] : []),
+    ...inScope.map(record => ({ repoKey: record.repoKey, number: record.number })),
+  ].filter(item => isNonEmptyString(item.repoKey) && Number.isSafeInteger(item.number)).map(item => [issueKeyOf(item.repoKey, item.number), item])).values()]
+  const delivery = resolveDelivery({ space, main, requiredRepos, requiredIssues, trusted: trustedIntake, planFingerprint, mainSettleStore: options.mainSettleStore ?? null, finalMergeStore: options.finalMergeStore ?? null })
+  return { delivery, requiredRepos }
+}
+
+export function cleanupDeliveryCurrent(plan, { stores, space, intakeStore }) {
+  if (!plan.delivery.settled || space?.id !== plan.spaceId) return false
+  const main = { key: plan.mainKey, number: plan.mainNumber }
+  const current = intakeStore.getTakeover({ repoKey: main.key, number: main.number })
+  if (!current || current.spaceId !== space.id) return false
+  const fingerprint = current.plan?.items?.length ? planFingerprintOf(current) : null
+  if (fingerprint !== plan.planFingerprint) return false
+  const keys = new Set(plan.scope.map(item => issueKeyOf(item.repoKey, item.number)))
+  const included = stores.worktreeStore.list().filter(item => item.spaceId === space.id && keys.has(issueKeyOf(item.repoKey, item.number)))
+  const { delivery } = cleanupDelivery(stores, space, main, current, fingerprint, included)
+  return delivery.settled && JSON.stringify(delivery) === JSON.stringify(plan.delivery)
+}
+
 export async function planDeliveredCleanup(options = {}) {
   const { space, worktreeStore } = options
   const exec = options.exec ?? execFileAsync
@@ -340,19 +370,7 @@ export async function planDeliveredCleanup(options = {}) {
   const allWorktrees = worktreeStore.list()
   const inScope = allWorktrees.filter(record => record.spaceId === space.id && scopeKeys.has(issueKeyOf(record.repoKey, record.number)))
   const untouched = allWorktrees.filter(record => record.spaceId === space.id && !scopeKeys.has(issueKeyOf(record.repoKey, record.number)))
-  const completeScope = trustedIntake?.plan?.items?.length ? trustedScopeOf(trustedIntake) : null
-  const requiredRepos = [...new Set([...(completeScope ? [...completeScope.repoKeys] : []), ...inScope.map(record => record.repoKey)])].sort()
-  const requiredIssues = [...new Map([
-    ...(completeScope ? [
-      { repoKey: trustedIntake.repoKey, number: trustedIntake.number },
-      ...[...completeScope.items.values()].map(item => {
-        const match = String(item.key).match(/^(.+)#(\d+)$/)
-        return match ? { repoKey: match[1], number: Number(match[2]) } : { repoKey: item.repoKey, number: item.issueNumber ?? item.number }
-      }),
-    ] : []),
-    ...inScope.map(record => ({ repoKey: record.repoKey, number: record.number })),
-  ].filter(item => isNonEmptyString(item.repoKey) && Number.isSafeInteger(item.number)).map(item => [issueKeyOf(item.repoKey, item.number), item])).values()]
-  const delivery = resolveDelivery({ space, main, requiredRepos, requiredIssues, trusted: trustedIntake, planFingerprint, mainSettleStore: options.mainSettleStore ?? null, finalMergeStore: options.finalMergeStore ?? null })
+  const { delivery, requiredRepos } = cleanupDelivery(options, space, main, trustedIntake, planFingerprint, inScope)
   const deliveryByRepo = new Map(delivery.repos.map(item => [item.repoKey, item]))
   const mainCheckouts = []
   const seenCheckouts = new Set()

@@ -39,8 +39,11 @@ import { openWorktreeStore } from './lib/worktree-store.js'
 import { createCapacityService } from './lib/capacity-service.js'
 import { registerHiveDiagnosticsRemote } from './lib/diagnostics-service.js'
 import { openFinalMergeStore } from './lib/final-merge-store.js'
-import { planDeliveredCleanup, reclaimDeliveredResources, summarizeCleanupPlan } from './lib/cleanup.js'
 import { openCleanupStore } from './lib/cleanup-store.js'
+import { openCleanupAuthStore } from './lib/permission/cleanup-auth-store.js'
+import { createCleanupService } from './lib/cleanup-service.js'
+import { createCleanupModelAuthorizer } from './lib/authorization/cleanup-model.js'
+import { registerCleanupAuthorizationCommand } from './lib/authorization/cleanup-command.js'
 import { createGhExecutionPrAdapter } from './lib/execution-pr-adapter.js'
 import { createGhIntegrationMergeAdapter } from './lib/integration-merge-adapter.js'
 import { createGhIntegrationSettleAdapter } from './lib/integration-settle-adapter.js'
@@ -284,6 +287,9 @@ function renderCleanupPreview(preview, autoCleanup) {
     ...preview.reclaimable.map(item => '· 回收 ' + item.kind + ' ' + item.issueKey + (item.branch ? '（' + item.branch + '）' : '')),
     ...preview.preserved.map(item => '· 保留 ' + item.kind + ' ' + item.issueKey + '：' + item.reasons.map(reason => reason.code).join(', ')),
     preview.untouched.length > 0 ? '其他轮次未触碰：' + preview.untouched.length : null,
+    preview.authorization ? '独立清理核权预览：' + preview.authorization.effect + '（' + preview.authorization.reason + '，模式 ' + (preview.authorization.mode ?? 'manual') + '）；merge/start 许可不替代清理授权。' : null,
+    preview.sessions ? '长期空闲可归档会话：' + preview.sessions.archivable.length + ' 个 · 会话候选保留：' + preview.sessions.preserved.length + ' 个（原生归档保留历史，排除置顶、等待中与普通会话）' : null,
+    Array.isArray(preview.receipts) && preview.receipts.length > 0 ? '最近独立清理回执：' + preview.receipts.at(-1).phase + ' ' + preview.receipts.at(-1).effect + '（' + preview.receipts.at(-1).reason + '）' : null,
     '依据：' + (preview.delivery.settled ? '已落盘交付摘要 + 当前真实工作区登记逐项核对。' : '交付未整体核实，全部保留。'),
   ].filter(Boolean)
   return [{ type: 'text', text: lines.join('\n') }]
@@ -901,8 +907,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   const lifecyclePath = typeof config?.lifecyclePath === 'string' && config.lifecyclePath.trim() !== '' ? config.lifecyclePath.trim() : path.join(stateDir, 'lifecycle.json')
   const lifecycle = openLifecycleGate(lifecyclePath)
   const cleanupStore = config?.autoCleanup === true ? openCleanupStore(path.join(stateDir, 'cleanup.json')) : null
-  const cleanupStores = { worktreeStore, iterationStore, executionStore, reviewStore, mainSettleStore, finalMergeStore }
-  const cleanupInProgress = new Map()
+  const cleanupStores = { worktreeStore, iterationStore, executionStore, reviewStore, adjudicationStore, mainSettleStore, finalMergeStore }
   const canActInSpace = spaceId => {
     const space = store.getSpace(spaceId)
     return lifecycle.canAct() && Boolean(space && spaceLifecycleOf(space) === 'active')
@@ -998,31 +1003,38 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     integrationSettleStore: settleStore, integrationMergeStore: mergeStore, finalMergeStore,
   })
   observeReviewTestRuns({ ctx, executionStore, canRecord: canActInSpace })
+  // #126 post-delivery cleanup is independently authorized by the user-owned
+  // 'cleanup' action policy. Merge/start permission never authorizes cleanup.
+  const cleanupAuthStore = openCleanupAuthStore({ filePath: path.join(stateDir, 'cleanup-authorization.json') })
+  const cleanupAuthorizationModel = createCleanupModelAuthorizer({
+    llm: () => svc('llm'),
+    getSelection: () => {
+      const selection = config?.cleanupAuthorizationModel ?? config?.startAuthorizationModel
+      return selection && typeof selection === 'object' ? selection : null
+    },
+    timeoutMs: config?.startAuthorizationTimeoutMs,
+  })
+  const cleanupWorkspaceRegistry = () => ctx.workspaceRegistry ?? svc('workspaceRegistry')
+  const cleanupService = createCleanupService({
+    getSpace: id => store.getSpace(id),
+    exec: execFileAsync, stores: cleanupStores, cleanupStore, intakeStore,
+    authorizationStore: startAuthorizationStore, grantStore: cleanupAuthStore,
+    authorizeModel: cleanupAuthorizationModel, workspaceRegistry: cleanupWorkspaceRegistry(), agents: svc('agents'),
+    readEvents: async sessionId => {
+      const controller = svc('sessionController')
+      if (!controller) throw new Error('sessionController unavailable')
+      return readSessionEvents(controller, sessionId, AbortSignal.timeout(5000), { maxMessages: 200 })
+    },
+    sessionRecovery: typeof config?.sessionRecovery === 'function' ? config.sessionRecovery : null,
+    idleMs: config?.cleanupSessionIdleMs,
+    keepSessionIds: Array.isArray(config?.cleanupKeepSessionIds) ? config.cleanupKeepSessionIds : [],
+    canActInSpace,
+  })
   const cleanupAfterSettlement = async (space, intake, settlement) => {
     if (!cleanupStore || !settlement.settled || !canActInSpace(space.id)) return settlement
-    const key = JSON.stringify([space.id, intake.repoKey, intake.number])
-    if (!cleanupInProgress.has(key)) {
-      const run = (async () => {
-        const plan = await planDeliveredCleanup({ ...cleanupStores, space, intake, exec: execFileAsync })
-        const previous = cleanupStore.latestByMain(plan)
-        if (settlement.reused && plan.reclaimable.length === 0 && previous?.completedAt
-          && previous.delivery.summaryId === plan.delivery.summaryId
-          && previous.resources.length === plan.resources.length
-          && plan.resources.every(item => previous.resources.some(saved => saved.id === item.id
-            && saved.outcome.state === (item.action === 'absent' ? 'absent' : 'preserved')
-            && JSON.stringify(saved.reasons) === JSON.stringify(item.reasons)))) {
-          return { id: previous.id, status: previous.status, reclaimed: 0, preserved: plan.preserved.length }
-        }
-        const result = await reclaimDeliveredResources(plan, {
-          exec: execFileAsync, cleanupStore, stores: cleanupStores, space, intakeStore,
-          canReclaim: () => canActInSpace(space.id),
-        })
-        return { id: result.round?.id, status: result.status, reclaimed: result.reclaimed.length, preserved: result.preserved.length }
-      })().finally(() => cleanupInProgress.delete(key))
-      cleanupInProgress.set(key, run)
-    }
     try {
-      return { ...settlement, cleanup: await cleanupInProgress.get(key) }
+      const cleanup = await cleanupService.afterSettlement({ space, intake, settlement })
+      return cleanup ? { ...settlement, cleanup } : settlement
     } catch (error) {
       return { ...settlement, cleanup: { status: 'needs-review', detail: String(error?.message ?? error) } }
     }
@@ -1402,6 +1414,21 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   })
   diagnosticsService.capacityService = capacity.capacityService
   registerClearDataCommand(ctx, { store, intakeStore, executionStore, worktreeStore, reminders, consult, exchange, managerHandoverStore, ownerHandoverStore, repoDescriptions, lifecycle, discovery, deliveryReuse, reviewPool, arrangementStore, stateDir })
+  const toMainIssueRef = value => {
+    const match = String(value ?? '').match(/^[^/]+\/([^/]+)\/([^/]+)#([1-9][0-9]*)$/)
+    return match ? `${match[1]}/${match[2]}#${match[3]}` : value
+  }
+  registerCleanupAuthorizationCommand(ctx, {
+    store: startAuthorizationStore, grantStore: cleanupAuthStore,
+    previewForReference: async ({ reference, agent }) => {
+      const { intake, space } = resolveMainTarget({ store, intakeStore, workspaceRegistry: cleanupWorkspaceRegistry(), agent, reference: toMainIssueRef(reference) })
+      return cleanupService.previewMain({ space, intake })
+    },
+    executeForReference: async ({ reference, agent }) => {
+      const { intake, space } = resolveMainTarget({ store, intakeStore, workspaceRegistry: cleanupWorkspaceRegistry(), agent, reference: toMainIssueRef(reference) })
+      return cleanupService.executeMain({ space, intake, agent, trigger: 'command' })
+    },
+  })
   registerStartAuthorizationCommand(ctx, {
     store: startAuthorizationStore, authorization: startAuthorization, intakeStore,
     onChanged: () => { capacity.capacityService?.notifyStartAuthorizationChanged?.() },
@@ -4374,7 +4401,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
 
   ctx.tools.register(defineTool({
     name: 'hive_preview_main_cleanup',
-    description: 'Read-only preview of post-delivery cleanup for one main issue. It reuses the native main-session resolution and space membership check, reads the persisted delivery summary and the real worktree/iteration/execution/review registrations, and reports which worktrees and iteration branches could be reclaimed and which are preserved (dirty, occupied, unowned, delivery not settled, session recovery unproven). It never deletes anything and never enables automatic cleanup.',
+    description: 'Read-only preview of post-delivery cleanup for one main issue, including independent cleanup policy decision, preview digest and long-idle role session archive candidates (excluding pinned, waiting and ordinary sessions). It never deletes anything, never archives sessions and never enables automatic cleanup.',
     parameters: {
       main: { type: 'string', required: true, description: 'Main issue reference: owner/repo#N or https://github.com/owner/repo/issues/N' },
     },
@@ -4383,12 +4410,9 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       render: (_args, value) => renderCleanupPreview(value.preview, Boolean(cleanupStore)),
     },
     async execute(args, exec) {
-      const { intake, space } = resolveMainTarget({ store, intakeStore, workspaceRegistry: ctx.workspaceRegistry, agent: exec.agent, reference: args.main })
-      const plan = await planDeliveredCleanup({
-        ...cleanupStores, space, intake,
-        exec: execFileAsync,
-      })
-      return { preview: summarizeCleanupPlan(plan) }
+      const { intake, space } = resolveMainTarget({ store, intakeStore, workspaceRegistry: cleanupWorkspaceRegistry(), agent: exec.agent, reference: args.main })
+      const result = await cleanupService.previewMain({ space, intake })
+      return { preview: result.summary }
     },
   }))
 
@@ -4491,5 +4515,5 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     },
   }))
 
-  return Object.assign(capacity, { periodicReports, deliveryReuse })
+  return Object.assign(capacity, { periodicReports, deliveryReuse, cleanupService, cleanupAfterSettlement })
 }

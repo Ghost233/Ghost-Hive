@@ -39,7 +39,8 @@
 - `hive_adjust_inflight_scope({ reference })`：在总管主会话中明确追加、修改（替换）或取消当前迭代的工单。只认直接用户指令（`owner/repo#主单 追加 #N`、`… 取消 #N`、`… 修改 #N 为 #M`），讨论、条件、否定、转述、工单正文和模型参数都不授权。取消只标记指定范围，保留原接管记录、开工意图和已完成成果；记录受影响负责人与通知意图（实际送达由 T59b/#83 联验），不写 GitHub。
 - `hive_check_external_changes({ reference })`：对已接管工单（含已纳入计划的子单）重新只读核对 GitHub。错字和不改变要求的补充可参考；外部新增子单、扩需、删功能或降低验收要求进入待确认；同账号人工关单或来源不明的关单暂停该工单核实，只有与真实仓、工单、最新关单事件 ID、操作者和时间匹配的已保存 Hive 关单回执才不误报。验收/接口/权限等上下文的小改、前置依赖增删也按待确认处理。不自动扩大范围，也不自动恢复工作。可信变更只使受影响的计划项失效，旧回合结果不放行，相关迭代继续。
 - `hive_exchange({ spaceId, target, message, ticket?, kind?, version?, evidence?, contractChange?, requestedWrites? })`：与同空间的其他执行者或仓库负责人直接交换版本与联调证据，不等待总管逐层转发。交流与答复按 `exchangeId`、完整工单和两个原生会话绑定；并发答复不串单，契约变更追溯到原单的接管流水；越界写入、跨仓契约或需用户决定的范围请求交给已登记的总管，缺少总管时登记待处理。只发送消息，不改变接收方工作区、权限、席位或开工状态。
-- `hive_preview_main_cleanup({ main })`：读取已落盘的交付摘要和工作区登记，列出可回收、保留和已不存在的执行工作树与迭代分支，以及各自的依据。
+- `hive_preview_main_cleanup({ main })`：只读读取已落盘的交付摘要和工作区登记，列出可回收、保留和已不存在的执行工作树与迭代分支及依据，并附带当前 `cleanup` 动作独立核权判定（不调用模型）、预览摘要指纹 `planDigest`、长期空闲可归档会话候选与最近独立清理回执。
+- 人专用命令 `/hive-cleanup-auth show|pending|preview|approve|execute|reject|revoke <host/owner/repo#编号>`（不注册为模型工具，模型不能改策略或代替确认）：先只读预览，`approve` 仅绑定当前 `planDigest` 与策略修订记录一次性限时授权（默认 30 分钟）；`execute` 执行前重算现场，策略或预览变化、明确禁止时一律拒绝。
 - `hive_start_issue_review({ reference, reviewer })`：由已登记的总管主会话指定独立审查者，从 GitHub 读取工单原文并将固定候选、原文及六项审查要求送到该审查者的原生会话。简报回执写入 `reviews.json`。结果未知时，重复调用查找原生回执。
 - `hive_deliver_research({ reference, summary, findings, pendingDecisions, publish? })`：复用已有接管身份，为无代码调研工单记录带摘要的交付正文、证据条目（工作区文件附 sha256）和未决事项；按内容摘要去重并保留修订。默认只生成并保存本地草稿；仅当当前用户消息本身是明确发布指令时才发布已有备稿版本的一条评论并读回回执，发布不会新建或替换报告，不创建 PR/集成分支。
 
@@ -61,7 +62,9 @@ T38 的分仓批准与整体关单也是内部接口（`lib/main-settle.js`、`l
 
 T39 的交付后安全清理由回收内核（`lib/cleanup.js`、`lib/cleanup-store.js`）与只读入口 `hive_preview_main_cleanup` 组成：`planDeliveredCleanup` 只读核对本轮登记的归属、活动与成果，逐项给出回收/保留/已不存在与原因；`reclaimDeliveredResources` 只执行已证明安全的回收，每步写前从原登记复核活动/席位/审查/交付/会话集合与目标，工作树先于迭代分支；范围只能来自可信接管计划，调用参数不能扩大；整体交付复用完整计划与摘要指纹核对，执行前重新读取可信范围，范围变化则零删除。只有交付已整体核实、登记与绑定仓库一致、无未提交改动或占用、会话恢复有可复查证据、分支提交已在本地交付目标内时才回收；任一条件不能证明即保留并说明。`git worktree remove` 不带 `--force`，不切换/重置/清理主检出，不触碰远端分支、GitHub 或原生用户数据。忽略文件未证明可再生产、stash 不可读、存在原生会话但没有 `sessionRecovery` 适配器证据时均保留（见 Q51 的目录删除后会话恢复限制）；分支按刚核实的旧值条件删除，核对后移动的分支不会被强删。多轮之间按空间 + 工单范围隔离，其他轮次资源不动。
 
-在 `dsh-ghost-hive` 的 overlay 中设置 `autoCleanup: true`，可在 `hive_settle_main_issue` 核实完整交付后按上述条件自动回收。默认关闭，每轮结果记录到 `cleanup.json`。
+在 `dsh-ghost-hive` 的 overlay 中设置 `autoCleanup: true`，可在 `hive_settle_main_issue` 核实完整交付后进入自动清理流程，但仍须按 `cleanup` 动作独立策略核权（支持 `manual`/`allowlist`/`model`/`full` 四档与禁止优先，独立于开工、合入及命令许可，沿用 `/hive-start-auth` 设置）：未获独立授权时状态为 `unauthorized` 并完整保留现场；获准后也只回收已核实可清理资源。默认关闭，每轮结果记录到 `cleanup.json`，清理授权与执行回执独立记录到 `cleanup-authorization.json`。
+
+清理获准后，只有所有关联执行（`settled`、无持席、无未确认投递）、审查（`passed`）、仲裁（`concluded`）工作全部结束且原生事件最后活动距今超过 `cleanupSessionIdleMs`（默认 24 小时）的执行/审查/仲裁会话，才会经原生 `workspaceRegistry.archiveSession(sessionId)`（不带 `stopActivity`）归档：保留会话历史与工作区席位记录；等待中、回合未结束、用户置顶（pinned）、`cleanupKeepSessionIds` 指定保留、其他空间/未结束工作仍引用的会话与普通会话一律排除。
 
 T55b 的人工变更识别是内部接口（`lib/manual-change.js` 与审查登记的 `manualChanges` 流水）：它对照登记的执行分支、起点与候选提交读取真实工作树，识别未提交改动、登记外提交（不按 Git 作者推定来源）与远端已保存变化（先核验 `git remote get-url --all` 的**生效读取地址**全部匹配登记身份——原始 URL 正确但生效地址被 url 重写改到错误仓同样拒绝——再 `ls-remote` 只读观察，不取回、不重置；不符、不可解析或信息不足时零误连、结果待核实）。未提交文件、人工提交与引用一律原样保留；可解释的候选前进经 `acknowledgeManualChanges` 登记复验范围（失效的原生测试与被触及的审查结论）后重绑定候选；冲突或意图不明时只暂停该工单审查并通知（无真实送达回执时通知保持待送达），不继续使用失效证据，现场恢复后解除暂停并留痕。审查通过后再出现未提交、已提交或远端-only 变化时，同一检查把该候选结论标记为待复验（`reverification`）：旧轮次与 Git 历史不动、不自动开新轮、不假称重新通过，现有交付门禁阻止旧证据继续使用；远端-only 变化只暂停受影响远端递交，本地只读复验不受影响。下游递交消费者经证据可用性入口 `reviewEvidenceGate` 核对：暂停、待复验或候选不一致即阻止并记录原因。
 
