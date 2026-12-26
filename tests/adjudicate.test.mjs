@@ -8,8 +8,9 @@ import { promisify } from 'node:util'
 import { openExecutionStore } from '../plugin/dsh-ghost-hive/lib/execution-store.js'
 import { openReviewStore, REVIEW_AXES, MAX_REVIEW_ROUNDS } from '../plugin/dsh-ghost-hive/lib/review-store.js'
 import { openAdjudicationStore, ADJUDICATION_CONCLUSIONS } from '../plugin/dsh-ghost-hive/lib/adjudicate-store.js'
+import { openIterationStore } from '../plugin/dsh-ghost-hive/lib/iteration-store.js'
 import { startIndependentReview, submitReviewRound, requestExecutorFix, resubmitForReview } from '../plugin/dsh-ghost-hive/lib/review.js'
-import { startAdjudication, submitAdjudication, buildAdjudicationReturn } from '../plugin/dsh-ghost-hive/lib/adjudicate.js'
+import { startAdjudication, submitAdjudication, buildAdjudicationReturn, arrangeIndependentAdjudication, createReadOnlyAdjudicatorSession, createAdjudicationCoordinator } from '../plugin/dsh-ghost-hive/lib/adjudicate.js'
 
 const execFileAsync = promisify(execFile)
 const BRANCH = 'issue/36-review'
@@ -141,14 +142,15 @@ async function makeScene(t, { number = 36 } = {}) {
     async startReview(extra = {}) {
       return startIndependentReview({ space, intake, executionStore, reviewStore, adjudicationStore, sessionController, executionId, reviewer, requirements, ...extra })
     },
-    async runToAdjudication(reviewId) {
+    async runToAdjudication(reviewId, { onLoopStopped = null, reviewerSessionId = reviewer.sessionId, executorSessionId = 'session-executor' } = {}) {
       let result = null
       for (let round = 1; round <= MAX_REVIEW_ROUNDS; round += 1) {
         result = await submitReviewRound({
-          reviewStore, reviewId, reviewerSessionId: reviewer.sessionId, axes: completedAxes(),
+          reviewStore, reviewId, reviewerSessionId, axes: completedAxes(),
           findings: [{ id: `finding-r${round}-f1`, category: 'requirement-omission', summary: `第 ${round} 轮仍有需求遗漏`, evidence: '对照工单验收项，候选未覆盖。', location: 'feature.js:1' }],
           tests: [{ command: 'node --test' }],
-          nativeTestRuns: [await this.nativeRun()],
+          nativeTestRuns: [await this.nativeRun({ sessionId: executorSessionId })],
+          ...(onLoopStopped ? { onLoopStopped } : {}),
         })
         if (round < MAX_REVIEW_ROUNDS) {
           await requestExecutorFix({ reviewStore, reviewId, deliveryId: `fix-${round}`, deliver: async ({ sessionId }) => ({ sessionId, outcome: 'accepted' }) })
@@ -212,6 +214,120 @@ test('the adjudicator is independent from BOTH original parties per the Host lin
   await assert.rejects(scene.startAdjudication({ sessionController: gap }), (error) => error.code === 'ADJUDICATOR_LINEAGE_UNVERIFIED' && /session-missing/.test(error.message))
   const ok = await scene.startAdjudication()
   assert.equal(ok.independence.lineageCheckedFromHost, true)
+})
+
+test('adjudication excludes earlier formal reviewers and their chain on the same issue, while a qualified adjudicator can still start and conclude', async (t) => {
+  const scene = await makeScene(t)
+  await scene.runToAdjudication(scene.reviewId)
+  scene.sessionController.rows.push({ sessionId: 'session-adjudicator-first', parentSessionId: undefined })
+  const first = await scene.startAdjudication({ adjudicator: { sessionId: 'session-adjudicator-first' } })
+  const firstConclusion = await submitAdjudication({
+    space: scene.space, adjudicationStore: scene.adjudicationStore, reviewStore: scene.reviewStore,
+    adjudicationId: first.record.id, adjudicatorSessionId: 'session-adjudicator-first',
+    conclusion: 'misjudged', items: misjudgedItems(), evidence: '对照工单正文与四轮审查台账，原审查意见不成立。',
+  })
+  assert.equal(firstConclusion.record.status, 'concluded')
+
+  await commitFile(scene.worktree, 'feature.js', 'export const value = 5\n', 'feat: new scene reviewed by another session')
+  scene.sessionController.rows.push(
+    { sessionId: 'session-reviewer-2', parentSessionId: undefined },
+    { sessionId: 'session-prior-review-root', parentSessionId: undefined },
+    { sessionId: 'session-prior-review-helper', parentSessionId: 'session-reviewer' },
+    { sessionId: 'session-current-review-helper', parentSessionId: 'session-reviewer-2' },
+  )
+  scene.sessionController.rows.find(row => row.sessionId === 'session-reviewer').parentSessionId = 'session-prior-review-root'
+  const secondReview = await scene.startReview({ reviewer: { sessionId: 'session-reviewer-2' } })
+  assert.notEqual(secondReview.record.id, scene.reviewId)
+  await scene.runToAdjudication(secondReview.record.id, { reviewerSessionId: 'session-reviewer-2' })
+
+  const refused = [
+    ['session-reviewer', 'session-reviewer'],
+    ['session-reviewer-2', 'session-reviewer-2'],
+    ['session-prior-review-root', 'session-reviewer'],
+    ['session-prior-review-helper', 'session-reviewer'],
+    ['session-current-review-helper', 'session-reviewer-2'],
+  ]
+  for (const [sessionId, participant] of refused) {
+    await assert.rejects(
+      scene.startAdjudication({ reviewId: secondReview.record.id, adjudicator: { sessionId } }),
+      error => error.code === 'ADJUDICATOR_NOT_INDEPENDENT' && error.message.includes(sessionId) && error.message.includes(participant) && error.message.includes('正式审查参与者'),
+    )
+  }
+  assert.equal(scene.adjudicationStore.list().length, 1)
+  assert.equal(scene.adjudicationStore.list()[0].status, 'concluded')
+
+  const opened = await scene.startAdjudication({ reviewId: secondReview.record.id })
+  assert.equal(opened.record.reviewId, secondReview.record.id)
+  assert.equal(opened.record.adjudicator.sessionId, 'session-adjudicator')
+  const concluded = await submitAdjudication({
+    space: scene.space, adjudicationStore: scene.adjudicationStore, reviewStore: scene.reviewStore,
+    adjudicationId: opened.record.id, adjudicatorSessionId: 'session-adjudicator',
+    conclusion: 'misjudged', items: misjudgedItems(), evidence: '第二份审查台账的四轮拦截项同样不成立。',
+  })
+  assert.equal(concluded.record.status, 'concluded')
+  assert.equal(concluded.record.conclusion, 'misjudged')
+})
+
+test('adjudication excludes the current and former developers and helper subagents from every replacement in the execution history', async (t) => {
+  const scene = await makeScene(t)
+  await scene.runToAdjudication(scene.reviewId)
+  scene.executionStore.update(scene.executionId, next => {
+    next.sessionId = 'session-executor-3'
+    next.sessions.push({ sessionId: 'session-executor-2', openedAt: '2026-12-21T11:00:00.000Z', reason: 'user-requested', replaces: 'session-executor', verifiedAt: '2026-12-21T11:00:01.000Z', workspaceId: 'ws-1' })
+    next.sessions.push({ sessionId: 'session-executor-3', openedAt: '2026-12-21T12:00:00.000Z', reason: 'user-requested', replaces: 'session-executor-2', verifiedAt: '2026-12-21T12:00:01.000Z', workspaceId: 'ws-1' })
+  })
+  scene.sessionController.rows.push(
+    { sessionId: 'session-executor-2', parentSessionId: undefined },
+    { sessionId: 'session-executor-3', parentSessionId: undefined },
+    { sessionId: 'session-old-dev-root', parentSessionId: undefined },
+    { sessionId: 'session-mid-dev-root', parentSessionId: undefined },
+    { sessionId: 'session-old-helper', parentSessionId: 'session-executor' },
+    { sessionId: 'session-mid-helper', parentSessionId: 'session-executor-2' },
+    { sessionId: 'session-current-helper', parentSessionId: 'session-executor-3' },
+  )
+  scene.sessionController.rows.find(row => row.sessionId === 'session-executor').parentSessionId = 'session-old-dev-root'
+  scene.sessionController.rows.find(row => row.sessionId === 'session-executor-2').parentSessionId = 'session-mid-dev-root'
+  const refused = [
+    ['session-executor-3', '现任开发者'],
+    ['session-executor-2', '历任开发者'],
+    ['session-executor', '历任开发者'],
+    ['session-old-helper', '历任开发者'],
+    ['session-mid-helper', '历任开发者'],
+    ['session-current-helper', '现任开发者'],
+    ['session-old-dev-root', '历任开发者'],
+    ['session-mid-dev-root', '历任开发者'],
+  ]
+  for (const [sessionId, reason] of refused) {
+    await assert.rejects(
+      scene.startAdjudication({ adjudicator: { sessionId } }),
+      error => error.code === 'ADJUDICATOR_NOT_INDEPENDENT' && error.message.includes(sessionId) && error.message.includes(reason),
+    )
+  }
+  assert.equal(scene.adjudicationStore.list().length, 0)
+  const opened = await scene.startAdjudication()
+  assert.equal(opened.record.adjudicator.sessionId, 'session-adjudicator')
+  assert.equal(scene.adjudicationStore.list().length, 1)
+})
+
+test('adjudication fails closed when an intermediate historical developer record is missing and accepts again after restoration', async (t) => {
+  const scene = await makeScene(t)
+  await scene.runToAdjudication(scene.reviewId)
+  scene.executionStore.update(scene.executionId, next => {
+    next.sessionId = 'session-executor-3'
+    next.sessions.push({ sessionId: 'session-executor-2', openedAt: '2026-12-21T11:00:00.000Z', reason: 'user-requested', replaces: 'session-executor', verifiedAt: '2026-12-21T11:00:01.000Z', workspaceId: 'ws-1' })
+    next.sessions.push({ sessionId: 'session-executor-3', openedAt: '2026-12-21T12:00:00.000Z', reason: 'user-requested', replaces: 'session-executor-2', verifiedAt: '2026-12-21T12:00:01.000Z', workspaceId: 'ws-1' })
+  })
+  scene.sessionController.rows.push({ sessionId: 'session-executor-2', parentSessionId: undefined }, { sessionId: 'session-executor-3', parentSessionId: undefined })
+  const middleIndex = scene.sessionController.rows.findIndex(row => row.sessionId === 'session-executor-2')
+  const [removed] = scene.sessionController.rows.splice(middleIndex, 1)
+  await assert.rejects(
+    scene.startAdjudication(),
+    error => error.code === 'ADJUDICATOR_LINEAGE_UNVERIFIED' && error.message.includes('session-executor-2') && error.message.includes('历任开发者'),
+  )
+  assert.equal(scene.adjudicationStore.list().length, 0)
+  scene.sessionController.rows.splice(middleIndex, 0, removed)
+  const opened = await scene.startAdjudication()
+  assert.equal(opened.record.adjudicator.sessionId, 'session-adjudicator')
 })
 
 function misjudgedItems() {
@@ -522,4 +638,372 @@ test('adjudication records persist and fail closed on tampering', async (t) => {
   fs.writeFileSync(file, JSON.stringify(emptyItems))
   assert.throws(() => openAdjudicationStore(file), /invalid adjudication store/)
   assert.ok(ADJUDICATION_CONCLUSIONS.includes('misjudged') && ADJUDICATION_CONCLUSIONS.includes('undecidable'))
+})
+
+/** Isolated native-session stand-in for automatic adjudication: creation is recorded, never touches a real Host. */
+function installAutomaticAdjudicatorHost(scene, { parentSessionId = undefined, selection = { provider: 'mock', model: 'mock-sol' } } = {}) {
+  let serial = 0
+  const created = []
+  const renames = []
+  const permissions = []
+  const modelCalls = []
+  const modelSelections = []
+  const seenRepos = []
+  const liveSessions = new Map()
+  const agents = new Map()
+  const controller = scene.sessionController
+  controller.create = async ({ workspaceId }) => {
+    serial += 1
+    const sessionId = `session-adjudicator-auto-${serial}`
+    controller.rows.push({ sessionId, parentSessionId })
+    liveSessions.set(sessionId, { sessionId })
+    agents.set(sessionId, { sessionId, agent: { model: { select: value => modelSelections.push({ sessionId, value }) } } })
+    created.push({ sessionId, workspaceId })
+    return { sessionId }
+  }
+  controller.rename = async args => { renames.push(args) }
+  controller.resolveAgent = async sessionId => agents.get(sessionId) ?? null
+  const modelForRole = async args => {
+    modelCalls.push(args)
+    return { role: args.role, source: 'role-default', selection }
+  }
+  const createAdjudicator = async ({ space, review, repo }) => {
+    seenRepos.push({ reviewId: review.id, repo })
+    return createReadOnlyAdjudicatorSession({
+      space, review, repo, modelForRole, sessionController: controller,
+      liveSessions: { get: id => liveSessions.get(id) }, setPermission: (live, preset) => permissions.push({ sessionId: live.sessionId, preset }),
+    })
+  }
+  const arrange = ({ deliver, confirmUnknown = null, canSchedule = null } = {}) => arrangeIndependentAdjudication({
+    space: scene.space, reviewStore: scene.reviewStore, executionStore: scene.executionStore,
+    adjudicationStore: scene.adjudicationStore, sessionController: controller, reviewId: scene.reviewId,
+    createAdjudicator, deliver, confirmUnknown, canSchedule,
+  })
+  return { arrange, created, renames, permissions, modelCalls, modelSelections, seenRepos }
+}
+
+test('automatic adjudication follows the fourth failed round: one read-only independent adjudicator receives pinned evidence and only it may conclude', async (t) => {
+  const scene = await makeScene(t)
+  const host = installAutomaticAdjudicatorHost(scene)
+  let deliverCount = 0
+  const deliveries = []
+  const deliver = async args => {
+    deliverCount += 1
+    deliveries.push(args)
+    return { sessionId: args.sessionId, outcome: 'accepted', detail: null }
+  }
+  const invokedRounds = []
+  const stopped = await scene.runToAdjudication(scene.reviewId, {
+    onLoopStopped: async judged => {
+      invokedRounds.push(judged.round.round)
+      return host.arrange({ deliver })
+    },
+  })
+  assert.deepEqual(invokedRounds, [4])
+  assert.equal(host.created.length, 1)
+  const autoSessionId = host.created[0].sessionId
+  assert.equal(host.created[0].workspaceId, 'ws-1')
+  assert.equal(host.permissions[0].sessionId, autoSessionId)
+  assert.equal(host.permissions[0].preset, 'read-only')
+  assert.match(host.renames[0].title, /独立仲裁.*github\.com\/acme-org\/service#36/)
+  assert.deepEqual(host.modelCalls, [{ role: 'arbitration', spaceId: 'space-1', repoKey: 'github.com/acme-org/service' }])
+  assert.deepEqual(host.modelSelections, [{ sessionId: autoSessionId, value: { provider: 'mock', model: 'mock-sol' } }])
+  assert.equal(deliverCount, 1)
+  assert.equal(deliveries[0].sessionId, autoSessionId)
+  assert.equal(deliveries[0].previousOutcome, null)
+  assert.match(deliveries[0].instruction, /\[HIVE-ADJUDICATION\]/)
+  assert.match(deliveries[0].instruction, new RegExp(`只依据受验版本与四轮审查台账：最后一轮候选 ${stopped.record.currentCandidate.commit}`))
+  assert.match(deliveries[0].instruction, new RegExp(`git show <候选提交>:<路径>`))
+  for (const round of [1, 2, 3, 4]) assert.ok(deliveries[0].instruction.includes(`[finding-r${round}-f1]`))
+  assert.ok(deliveries[0].instruction.includes(scene.requirements.body))
+  assert.match(deliveries[0].instruction, /不放行结果、不授权合入、不重置轮次、不改需求/)
+  assert.equal(stopped.record.status, 'adjudication-required')
+  assert.equal(stopped.record.rounds.length, 4)
+  assert.equal(stopped.record.mergeAuthorized, false)
+  assert.equal(stopped.adjudication.required, true)
+  assert.equal(stopped.adjudication.status, 'handled')
+  assert.equal(stopped.adjudication.createdSession, true)
+  assert.equal(stopped.adjudication.record.adjudicator.sessionId, autoSessionId)
+  const record = scene.adjudicationStore.getByReview(scene.reviewId)
+  assert.equal(record.status, 'in-progress')
+  assert.equal(record.trigger.kind, 'review-rounds-exhausted')
+  assert.equal(record.trigger.failedRounds, 4)
+  assert.equal(record.trigger.candidateCommit, stopped.record.currentCandidate.commit)
+  assert.deepEqual(record.briefings.map(item => [item.deliveryId, item.sessionId, item.outcome]), [[`hive-adjudication-${record.id}`, autoSessionId, 'unknown'], [`hive-adjudication-${record.id}`, autoSessionId, 'accepted']])
+  assert.equal(record.releaseAuthorized, false)
+  assert.equal(record.mergeAuthorized, false)
+  const reloaded = openAdjudicationStore(path.join(scene.root, 'state', 'adjudications.json')).getById(record.id)
+  assert.equal(reloaded.trigger.failedRounds, 4)
+  assert.equal(reloaded.adjudicator.sessionId, autoSessionId)
+  const again = await host.arrange({ deliver })
+  assert.equal(again.status, 'handled')
+  assert.equal(again.reused, true)
+  assert.equal(again.createdSession, false)
+  assert.equal(again.record.id, record.id)
+  assert.equal(again.independence.lineageCheckedFromHost, true)
+  assert.equal(host.created.length, 1)
+  assert.equal(deliverCount, 1)
+  await assert.rejects(submitAdjudication({
+    space: scene.space, adjudicationStore: scene.adjudicationStore, reviewStore: scene.reviewStore,
+    adjudicationId: record.id, adjudicatorSessionId: scene.reviewer.sessionId,
+    conclusion: 'misjudged', items: misjudgedItems(), evidence: '试图由原审查者认领仲裁结论。',
+  }), error => error.code === 'ADJUDICATOR_MISMATCH')
+  const concluded = await submitAdjudication({
+    space: scene.space, adjudicationStore: scene.adjudicationStore, reviewStore: scene.reviewStore,
+    adjudicationId: record.id, adjudicatorSessionId: autoSessionId,
+    conclusion: 'misjudged', items: misjudgedItems(), evidence: '对照工单正文与四轮审查台账，拦截项不成立，只记录纠正依据。',
+  })
+  assert.equal(concluded.record.status, 'concluded')
+  assert.equal(concluded.record.conclusion, 'misjudged')
+  assert.equal(concluded.record.adjudicator.sessionId, autoSessionId)
+  assert.equal(concluded.releaseAuthorized, false)
+  assert.equal(concluded.mergeAuthorized, false)
+  assert.equal(concluded.review.status, 'adjudication-required')
+  assert.equal(concluded.review.rounds.length, 4)
+  const afterConclusion = await host.arrange({ deliver })
+  assert.equal(afterConclusion.status, 'already-concluded')
+  assert.equal(afterConclusion.createdSession, false)
+  assert.equal(host.created.length, 1)
+  assert.equal(deliverCount, 1)
+})
+
+test('automatic handoff never resends an unknown briefing: only a read-only native probe can confirm it, keeping the same adjudicator and stable key', async (t) => {
+  const scene = await makeScene(t)
+  const host = installAutomaticAdjudicatorHost(scene)
+  await scene.runToAdjudication(scene.reviewId)
+  const calls = []
+  const deliver = async args => {
+    calls.push(args)
+    return { sessionId: args.sessionId, outcome: 'unknown', detail: '宿主回执尚未确认。' }
+  }
+  const pending = await host.arrange({ deliver })
+  assert.equal(pending.status, 'pending')
+  assert.match(pending.reason, /保持待处理/)
+  assert.equal(pending.record.status, 'in-progress')
+  assert.equal(pending.record.adjudicator.sessionId, host.created[0].sessionId)
+  assert.ok(pending.record.briefings.length >= 1 && pending.record.briefings.every(item => item.outcome === 'unknown'))
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].previousOutcome, null)
+  const probes = []
+  const stillUnknown = await host.arrange({
+    deliver: async () => { throw new Error('must not resend an unknown delivery') },
+    confirmUnknown: async args => { probes.push(args); return { sessionId: args.sessionId, outcome: 'unknown', detail: '只读核对仍无回执。' } },
+  })
+  assert.equal(stillUnknown.status, 'pending')
+  assert.equal(calls.length, 1)
+  assert.equal(probes.length, 1)
+  assert.equal(probes[0].deliveryId, calls[0].deliveryId)
+  assert.equal(probes[0].sessionId, host.created[0].sessionId)
+  const handled = await host.arrange({
+    deliver: async () => { throw new Error('must not resend an unknown delivery') },
+    confirmUnknown: async args => { probes.push(args); return { sessionId: args.sessionId, outcome: 'observed', detail: '原生事件中已看到该稳定投递键。' } },
+  })
+  assert.equal(handled.status, 'handled')
+  assert.equal(handled.reused, true)
+  assert.equal(handled.record.id, pending.record.id)
+  assert.equal(handled.record.adjudicator.sessionId, host.created[0].sessionId)
+  assert.equal(calls.length, 1)
+  assert.equal(probes.length, 2)
+  assert.equal(probes[1].deliveryId, calls[0].deliveryId)
+  assert.equal(probes[1].sessionId, host.created[0].sessionId)
+  assert.equal(handled.record.briefings.at(-1).outcome, 'observed')
+  assert.ok(handled.record.briefings.every(item => item.deliveryId === calls[0].deliveryId && item.sessionId === calls[0].sessionId))
+  assert.equal(host.created.length, 1)
+  assert.equal((await host.arrange({ deliver })).status, 'handled')
+  assert.equal(calls.length, 1)
+})
+
+test('automatic and manual adjudication both refuse a forged trigger that is not four same-reviewer failed rounds', async (t) => {
+  const scene = await makeScene(t)
+  await scene.runToAdjudication(scene.reviewId)
+  const base = scene.reviewStore.getById(scene.reviewId)
+  const forgedPass = { getById: () => ({ ...base, rounds: base.rounds.map((round, index) => index === 1 ? { ...round, verdict: 'pass' } : round) }) }
+  const forgedReviewer = { getById: () => ({ ...base, rounds: base.rounds.map((round, index) => index === 2 ? { ...round, reviewerSessionId: 'other-reviewer' } : round) }) }
+  const forgedShort = { getById: () => ({ ...base, rounds: base.rounds.slice(0, 3) }) }
+  const host = installAutomaticAdjudicatorHost(scene)
+  let created = 0
+  const createAdjudicator = async () => { created += 1; throw new Error('must not create an adjudicator for an invalid trigger') }
+  const attempt = reviewStore => arrangeIndependentAdjudication({
+    space: scene.space, reviewStore, executionStore: scene.executionStore, adjudicationStore: scene.adjudicationStore,
+    sessionController: scene.sessionController, reviewId: scene.reviewId, createAdjudicator, deliver: async () => ({ outcome: 'accepted' }),
+  })
+  await assert.rejects(attempt(forgedPass), error => error.code === 'REVIEW_TRIGGER_INVALID')
+  await assert.rejects(attempt(forgedReviewer), error => error.code === 'REVIEW_TRIGGER_INVALID')
+  await assert.rejects(attempt(forgedShort), error => error.code === 'ADJUDICATION_NOT_REQUIRED')
+  await assert.rejects(scene.startAdjudication({ reviewStore: forgedPass }), error => error.code === 'REVIEW_TRIGGER_INVALID')
+  assert.equal(created, 0)
+  assert.equal(scene.adjudicationStore.list().length, 0)
+  assert.equal(host.created.length, 0)
+})
+
+test('automatic handoff refuses a new adjudicator inside the executor lineage and leaves no adjudication registered', async (t) => {
+  const scene = await makeScene(t)
+  await scene.runToAdjudication(scene.reviewId)
+  const host = installAutomaticAdjudicatorHost(scene, { parentSessionId: 'session-executor' })
+  await assert.rejects(host.arrange({ deliver: async args => ({ sessionId: args.sessionId, outcome: 'accepted' }) }), error => error.code === 'ADJUDICATOR_NOT_INDEPENDENT')
+  assert.equal(scene.adjudicationStore.list().length, 0)
+  assert.equal(scene.reviewStore.getById(scene.reviewId).status, 'adjudication-required')
+})
+
+test('automatic handoff creates no adjudicator while Hive or its space is paused', async (t) => {
+  const scene = await makeScene(t)
+  await scene.runToAdjudication(scene.reviewId)
+  const host = installAutomaticAdjudicatorHost(scene)
+  let delivered = 0
+  const result = await host.arrange({ canSchedule: async () => false, deliver: async args => { delivered += 1; return { sessionId: args.sessionId, outcome: 'accepted' } } })
+  assert.equal(result.status, 'pending')
+  assert.match(result.reason, /暂停或停用/)
+  assert.equal(result.record, null)
+  assert.equal(host.created.length, 0)
+  assert.equal(delivered, 0)
+})
+
+test('automatic adjudication locates the reviewed issue repository for a single-repo independent issue, a multi-repo business issue and an iteration child without creating a main issue', async (t) => {
+  const repoKey = 'github.com/acme-org/service'
+  for (const topology of ['single-repo-independent', 'multi-repo-business-independent', 'iteration-child']) {
+    await t.test(topology, async (sub) => {
+      const scene = await makeScene(sub)
+      await scene.runToAdjudication(scene.reviewId)
+      const target = scene.space.repo
+      let iterationStore = null
+      let planBefore = null
+      if (topology === 'multi-repo-business-independent') {
+        scene.space.homeRepoMode = true
+        scene.space.homeRepo = { ...target, workspaceId: 'ws-home', displayName: 'coordination', remote: { ...target.remote, repo: 'coordination' } }
+        scene.space.businessRepos = [target, { ...target, workspaceId: 'ws-other', displayName: 'sibling', remote: { ...target.remote, repo: 'sibling' } }]
+      } else if (topology === 'iteration-child') {
+        scene.space.homeRepoMode = true
+        scene.space.homeRepo = { ...target, workspaceId: 'ws-home', displayName: 'coordination', remote: { ...target.remote, repo: 'coordination' } }
+        scene.space.businessRepos = [target]
+        iterationStore = openIterationStore(path.join(scene.root, 'state', 'iterations.json'))
+        const identity = fs.realpathSync(scene.repo)
+        iterationStore.register({
+          spaceId: scene.space.id, mainKey: `${repoKey}#7`, mainNumber: 7, repoKey,
+          repoIdentity: identity, path: identity, branch: 'iteration/7', baseRef: 'refs/heads/dev',
+          baseCommit: scene.base, integrationCommit: scene.base,
+        })
+        planBefore = JSON.stringify(iterationStore.list())
+      }
+      const spaceBefore = JSON.stringify(scene.space)
+      const host = installAutomaticAdjudicatorHost(scene)
+      const deliveries = []
+      const result = await host.arrange({ deliver: async args => { deliveries.push(args); return { sessionId: args.sessionId, outcome: 'accepted' } } })
+      assert.equal(result.status, 'handled')
+      assert.equal(result.repository.workspaceId, target.workspaceId)
+      assert.equal(result.repository.repoKey, repoKey)
+      assert.deepEqual(host.created.map(item => item.workspaceId), [target.workspaceId])
+      assert.equal(host.seenRepos.length, 1)
+      assert.equal(host.seenRepos[0].repo.workspaceId, target.workspaceId)
+      assert.equal(host.seenRepos[0].repo.remote.repo, 'service')
+      assert.equal(deliveries.length, 1)
+      assert.equal(deliveries[0].sessionId, host.created[0].sessionId)
+      assert.equal(result.record.issueKey, `${repoKey}#36`)
+      assert.equal(result.record.status, 'in-progress')
+      assert.equal(result.record.mergeAuthorized, false)
+      assert.equal(scene.reviewStore.getById(scene.reviewId).status, 'adjudication-required')
+      assert.equal(scene.reviewStore.getById(scene.reviewId).rounds.length, 4)
+      assert.equal(scene.reviewStore.list().length, 1)
+      assert.equal(scene.adjudicationStore.list().length, 1)
+      assert.equal(JSON.stringify(scene.space), spaceBefore)
+      if (iterationStore) assert.equal(JSON.stringify(iterationStore.list()), planBefore)
+      const persisted = openAdjudicationStore(path.join(scene.root, 'state', 'adjudications.json')).getByReview(scene.reviewId)
+      assert.equal(persisted.adjudicator.sessionId, host.created[0].sessionId)
+      assert.equal(persisted.trigger.failedRounds, 4)
+      assert.equal(persisted.briefings.at(-1).outcome, 'accepted')
+    })
+  }
+})
+/** Isolated fixture coordinator with the same production binding, native registry stand-in only. */
+function lifecycleCoordinator(scene, { canActInSpace, deliver, confirmUnknown = null, failFirst = false }) {
+  const live = new Map()
+  const permissions = []
+  let serial = 0
+  let fail = failFirst
+  const controller = scene.sessionController
+  controller.rename = async () => {}
+  controller.resolveAgent = async sessionId => ({ sessionId, agent: { model: { select() {}, }, }, })
+  controller.create = async () => {
+    if (fail) { fail = false; throw new Error('native session create temporarily unavailable') }
+    serial += 1
+    const sessionId = `session-lifecycle-adjudicator-${serial}`
+    controller.rows.push({ sessionId, parentSessionId: undefined })
+    live.set(sessionId, { sessionId })
+    return { sessionId }
+  }
+  const coordinator = createAdjudicationCoordinator({
+    store: { getSpace: id => id === scene.space.id ? scene.space : null },
+    reviewStore: scene.reviewStore, executionStore: scene.executionStore, adjudicationStore: scene.adjudicationStore,
+    sessionController: controller, liveSessions: { get: id => live.get(id) },
+    workspaceRegistry: { list: () => [{ id: 'ws-1', path: scene.worktree }] },
+    setPermission: (session, preset) => permissions.push({ sessionId: session.sessionId, preset }),
+    modelForRole: null, canActInSpace, deliver, confirmUnknown,
+  })
+  return { coordinator, permissions, createdCount: () => serial }
+}
+
+test('lifecycle reconciliation defers paused spaces, schedules once on resume/restart, and never replaces an existing adjudicator', async (t) => {
+  const scene = await makeScene(t)
+  await scene.runToAdjudication(scene.reviewId)
+  let open = false
+  const deliveries = []
+  const wiring = lifecycleCoordinator(scene, {
+    canActInSpace: () => open,
+    deliver: async args => { deliveries.push(args); return { sessionId: args.sessionId, outcome: 'accepted' } },
+  })
+  const paused = await wiring.coordinator.resumePending()
+  assert.equal(paused.checked, 1)
+  assert.equal(paused.items[0].status, 'deferred')
+  assert.equal(wiring.createdCount(), 0)
+  assert.equal(deliveries.length, 0)
+  assert.equal(scene.adjudicationStore.list().length, 0)
+  open = true
+  const resumed = await wiring.coordinator.resumePending(scene.space.id)
+  assert.equal(resumed.items[0].status, 'handled')
+  assert.equal(resumed.items[0].createdSession, true)
+  assert.equal(wiring.createdCount(), 1)
+  assert.equal(deliveries.length, 1)
+  const first = scene.adjudicationStore.list()[0]
+  assert.equal(first.status, 'in-progress')
+  assert.equal(first.adjudicator.sessionId, 'session-lifecycle-adjudicator-1')
+  assert.equal(first.briefings.at(-1).outcome, 'accepted')
+  assert.deepEqual(wiring.permissions, [{ sessionId: 'session-lifecycle-adjudicator-1', preset: 'read-only' }])
+  assert.equal(scene.reviewStore.getById(scene.reviewId).rounds.length, 4)
+  assert.equal(scene.reviewStore.getById(scene.reviewId).mergeAuthorized, false)
+  const restarted = await wiring.coordinator.resumePending()
+  assert.equal(restarted.items[0].status, 'handled')
+  assert.equal(restarted.items[0].reused, true)
+  assert.equal(wiring.createdCount(), 1)
+  assert.equal(deliveries.length, 1)
+  assert.equal(scene.adjudicationStore.list().length, 1)
+})
+
+test('lifecycle reconciliation retries failed native creation on the next cycle and keeps an unknown delivery pending without resending it', async (t) => {
+  const scene = await makeScene(t)
+  await scene.runToAdjudication(scene.reviewId)
+  const deliveries = []
+  const probes = []
+  const wiring = lifecycleCoordinator(scene, {
+    canActInSpace: () => true, failFirst: true,
+    deliver: async args => { deliveries.push(args); return { sessionId: args.sessionId, outcome: 'unknown', detail: '尚未确认' } },
+    confirmUnknown: async args => { probes.push(args); return { sessionId: args.sessionId, outcome: 'unknown' } },
+  })
+  const failed = await wiring.coordinator.resumePending()
+  assert.equal(failed.items[0].status, 'pending')
+  assert.match(failed.items[0].reason, /temporarily unavailable/)
+  assert.equal(scene.adjudicationStore.list().length, 0)
+  assert.equal(deliveries.length, 0)
+  assert.equal(scene.reviewStore.getById(scene.reviewId).status, 'adjudication-required')
+  assert.equal(scene.reviewStore.getById(scene.reviewId).rounds.length, 4)
+  const recovered = await wiring.coordinator.resumePending()
+  assert.equal(recovered.items[0].status, 'pending')
+  assert.equal(recovered.items[0].createdSession, true)
+  assert.equal(scene.adjudicationStore.list().length, 1)
+  assert.equal(deliveries.length, 1)
+  const stillPending = await wiring.coordinator.resumePending()
+  assert.equal(stillPending.items[0].status, 'pending')
+  assert.equal(stillPending.items[0].reused, true)
+  assert.equal(deliveries.length, 1, 'unknown delivery must not be sent again')
+  assert.equal(probes.length, 1)
+  assert.equal(wiring.createdCount(), 1)
+  assert.equal(scene.adjudicationStore.list()[0].briefings.at(-1).outcome, 'unknown')
 })

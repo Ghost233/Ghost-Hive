@@ -240,6 +240,9 @@ test('the same candidate review retries its briefing and never resends an accept
   assert.equal(deliveries[0].sessionId, scene.reviewer.sessionId)
   assert.ok(deliveries[0].instruction.includes(scene.requirements.body))
   assert.ok(deliveries[0].instruction.includes(await scene.head()))
+  assert.match(deliveries[0].instruction, new RegExp(`只依据受验版本 ${await scene.head()}`))
+  assert.match(deliveries[0].instruction, new RegExp(`git show ${await scene.head()}:<路径>`))
+  assert.match(deliveries[0].instruction, /不要依据工作树中未提交或后续提交的内容/)
   const reopened = openReviewStore(path.join(scene.root, 'state', 'reviews.json'))
   assert.deepEqual(await deliverReviewBriefing({ ...request, reviewStore: reopened }), confirmed)
   assert.equal(deliveries.length, 2)
@@ -270,6 +273,75 @@ test('reviewer independence comes from the Host session lineage, not a passed pa
   // A caller-supplied parent id is ignored: the Host says this reviewer has no parent.
   const accepted = await scene.start({ reviewer: { sessionId: 'session-reviewer', parentSessionId: 'session-executor' } })
   assert.equal(accepted.independence.lineageCheckedFromHost, true)
+})
+
+test('formal review excludes current, former and helper developers after replacement, and refusal leaves room for a genuine independent reviewer', async (t) => {
+  const scene = await makeScene(t)
+  await commitFile(scene.worktree, 'feature.js', 'export const value = 1\n', 'feat: candidate')
+  // The user-requested replacement keeps the previous executor in the execution history.
+  scene.executionStore.update(scene.executionId, next => {
+    next.sessionId = 'session-executor-2'
+    next.sessions.push({ sessionId: 'session-executor-2', openedAt: '2026-12-21T11:00:00.000Z', reason: 'user-requested', replaces: 'session-executor', verifiedAt: '2026-12-21T11:00:01.000Z', workspaceId: 'ws-1' })
+  })
+  scene.sessionController.rows.push(
+    { sessionId: 'session-executor-2', parentSessionId: undefined },
+    { sessionId: 'session-dev-root', parentSessionId: undefined },
+    { sessionId: 'session-old-helper', parentSessionId: 'session-executor' },
+    { sessionId: 'session-old-helper-child', parentSessionId: 'session-old-helper' },
+    { sessionId: 'session-new-helper', parentSessionId: 'session-executor-2' },
+  )
+  scene.sessionController.rows.find(row => row.sessionId === 'session-executor').parentSessionId = 'session-dev-root'
+  const refused = [
+    ['session-executor-2', '现任开发者'],
+    ['session-executor', '历任开发者'],
+    ['session-old-helper', '历任开发者'],
+    ['session-old-helper-child', '历任开发者'],
+    ['session-new-helper', '现任开发者'],
+    ['session-dev-root', '历任开发者'],
+  ]
+  for (const [sessionId, reason] of refused) {
+    await assert.rejects(scene.start({ reviewer: { sessionId } }), error => error.code === 'REVIEWER_NOT_INDEPENDENT' && error.message.includes(sessionId) && error.message.includes(reason))
+  }
+  assert.equal(scene.reviewStore.list().length, 0)
+
+  const started = await scene.start()
+  assert.equal(started.record.reviewer.sessionId, 'session-reviewer')
+  assert.equal(scene.reviewStore.list().length, 1)
+  const delivered = await deliverReviewBriefing({
+    reviewStore: scene.reviewStore, reviewId: started.record.id,
+    deliver: async ({ sessionId }) => ({ sessionId, outcome: 'accepted' }),
+  })
+  assert.equal(delivered.outcome, 'accepted')
+  assert.equal(delivered.sessionId, 'session-reviewer')
+  // The current developer cannot turn its own internal check into a formal verdict.
+  const ownTest = await scene.nativeRun({ sessionId: 'session-executor-2' })
+  await assert.rejects(
+    scene.submit(started.record.id, { reviewerSessionId: 'session-executor-2', nativeTestRuns: [ownTest] }),
+    error => error.code === 'REVIEWER_MISMATCH',
+  )
+  const result = await scene.submit(started.record.id, { nativeTestRuns: [await scene.nativeRun({ sessionId: 'session-executor-2' })] })
+  assert.equal(result.round.verdict, 'pass')
+  assert.equal(result.round.reviewerSessionId, 'session-reviewer')
+})
+
+test('review fails closed when a historical developer session is missing from the Host list, and recovers once the record is restored', async (t) => {
+  const scene = await makeScene(t)
+  await commitFile(scene.worktree, 'feature.js', 'export const value = 1\n', 'feat: candidate')
+  scene.executionStore.update(scene.executionId, next => {
+    next.sessionId = 'session-executor-2'
+    next.sessions.push({ sessionId: 'session-executor-2', openedAt: '2026-12-21T11:00:00.000Z', reason: 'user-requested', replaces: 'session-executor', verifiedAt: '2026-12-21T11:00:01.000Z', workspaceId: 'ws-1' })
+  })
+  scene.sessionController.rows.push({ sessionId: 'session-executor-2', parentSessionId: undefined })
+  const oldIndex = scene.sessionController.rows.findIndex(row => row.sessionId === 'session-executor')
+  const [removed] = scene.sessionController.rows.splice(oldIndex, 1)
+  await assert.rejects(
+    scene.start({ reviewer: { sessionId: 'session-reviewer' } }),
+    error => error.code === 'REVIEWER_LINEAGE_UNVERIFIED' && error.message.includes('session-executor') && error.message.includes('历任开发者'),
+  )
+  assert.equal(scene.reviewStore.list().length, 0)
+  scene.sessionController.rows.splice(oldIndex, 0, removed)
+  const accepted = await scene.start({ reviewer: { sessionId: 'session-reviewer' } })
+  assert.equal(accepted.record.reviewer.sessionId, 'session-reviewer')
 })
 
 test('starting requires a released seat, a session, a clean matching worktree and the original requirements', async (t) => {

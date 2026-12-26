@@ -15,10 +15,11 @@ import { openWorktreeStore } from '../../plugin/dsh-ghost-hive/lib/worktree-stor
 import { openReviewStore } from '../../plugin/dsh-ghost-hive/lib/review-store.js'
 import { startIndependentReview, submitReviewRound, requestExecutorFix, resubmitForReview } from '../../plugin/dsh-ghost-hive/lib/review.js'
 import { openAdjudicationStore } from '../../plugin/dsh-ghost-hive/lib/adjudicate-store.js'
-import { startAdjudication, submitAdjudication } from '../../plugin/dsh-ghost-hive/lib/adjudicate.js'
+import { startAdjudication, submitAdjudication, createAdjudicationCoordinator } from '../../plugin/dsh-ghost-hive/lib/adjudicate.js'
+import { workspaceDirectory } from '../../plugin/dsh-ghost-hive/lib/workspace.js'
 
 export const name = 'hive-review-probe'
-export const inject = ['tools', 'sessionController', 'workspaceRegistry', 'sessions']
+export const inject = ['tools', 'sessionController', 'workspaceRegistry', 'sessions', 'permissionPresets']
 
 const execFileAsync = promisify(execFile)
 const MAX_BODY_BYTES = 128 * 1024
@@ -105,7 +106,40 @@ export function apply(ctx, config) {
       owner: { id: 'owner-probe', role: 'repo-owner', displayName: 'Probe Owner', sessionId: null },
     },
   }
-  const scenarioState = { reviewer2: null, adjudicator2: null, ownerSession: null, coordinatorSession: null, round: 0 }
+  const scenarioState = { reviewer2: null, ownerSession: null, coordinatorSession: null, round: 0, autoArrangements: new Map(), negativesDone: false, suppressAuto: false, legacyIssue: null }
+
+  const briefingSeen = async (sessionId, deliveryId) => {
+    const events = await readSessionEvents(ctx.sessionController, sessionId, AbortSignal.timeout(30_000))
+    return events.some(event => event.type === 'user/message' && event.data?.source?.rpcId === deliveryId)
+      || events.some(event => event.type === 'agent/inbox/spliced' && Array.isArray(event.data?.inserted)
+        && event.data.inserted.some(message => message?.source?.rpcId === deliveryId))
+  }
+  const deliverAdjudicationBriefingNative = async ({ sessionId, deliveryId, instruction }) => {
+    try {
+      const response = await ctx.sessionController.prompt({
+        requestId: deliveryId, sessionId, mode: 'queue', content: [{ type: 'text', text: instruction }],
+      }, AbortSignal.timeout(120_000))
+      if (response?.accepted === true) return { sessionId, outcome: 'accepted', detail: null }
+      return { sessionId, outcome: 'rejected', detail: 'native prompt accepted=false' }
+    } catch (error) {
+      if (await briefingSeen(sessionId, deliveryId).catch(() => false)) return { sessionId, outcome: 'observed', detail: 'native event confirmed after prompt error' }
+      return { sessionId, outcome: 'unknown', detail: compact(error?.message ?? error, 500) }
+    }
+  }
+  const confirmAdjudicationBriefingNative = async ({ sessionId, deliveryId }) => {
+    if (await briefingSeen(sessionId, deliveryId).catch(() => false)) return { sessionId, outcome: 'observed', detail: 'stable requestId found in native events' }
+    return { sessionId, outcome: 'unknown', detail: 'native events do not confirm delivery yet' }
+  }
+  const adjudicationCoordinator = createAdjudicationCoordinator({
+    store: { getSpace: id => id === space.id ? space : null },
+    reviewStore, executionStore, adjudicationStore,
+    sessionController: ctx.sessionController, liveSessions: { get: id => ctx.sessions.get(id) },
+    workspaceRegistry: ctx.workspaceRegistry,
+    setPermission: (live, preset) => ctx.permissionPresets.set(live, preset),
+    modelForRole: null, canActInSpace: () => true,
+    deliver: deliverAdjudicationBriefingNative, confirmUnknown: confirmAdjudicationBriefingNative,
+    logger: ctx.logger,
+  })
 
   function intakeFor(number) {
     return {
@@ -140,7 +174,7 @@ export function apply(ctx, config) {
   }
 
   function issueNumberOf(value) {
-    return Number.isSafeInteger(value) ? value : issueNumber
+    return Number.isSafeInteger(value) ? value : (Number.isSafeInteger(scenarioState.legacyIssue) ? scenarioState.legacyIssue : issueNumber)
   }
 
   function worktreeOf(value) {
@@ -197,6 +231,22 @@ export function apply(ctx, config) {
       await sleep(300)
     }
     throw new Error(`timeout waiting for turn end in ${sessionId}`)
+  }
+
+  // DSH 0.4 ordinary session forks are independent roots; the native fork
+  // subagent provider is the lineage-preserving fork (direct parentSessionId).
+  async function nativeLineageFork(parentSessionId) {
+    const parent = ctx.get('agents')?.get(parentSessionId) ?? ctx.agents?.get(parentSessionId)
+    const service = ctx.get('subagents') ?? ctx.subagents
+    if (!parent || typeof service?.startActivation !== 'function') throw new Error('native fork provider is unavailable for lineage negative')
+    const activation = await service.startActivation({
+      provider: 'fork', label: 'adjudication-lineage-negative',
+      prompt: [{ type: 'text', text: tagTask('handoff', 'LINEAGE-FORK-NEGATIVE') }],
+      parent, signal: AbortSignal.timeout(120_000), delivery: 'caller',
+    })
+    await activation.result.catch(() => {})
+    note({ kind: 'lineage-fork', parentSessionId, childId: activation.childId })
+    return activation
   }
 
   async function lastSeq(sessionId) {
@@ -348,11 +398,27 @@ export function apply(ctx, config) {
       const result = await submitReviewRound({
         reviewStore, reviewId: record.id, reviewerSessionId: record.reviewer.sessionId,
         axes: args.axes, findings: args.findings ?? [], tests: args.tests ?? [], nativeTestRuns: runs, skills: args.skills ?? [],
+        onLoopStopped: async () => {
+          let arranged
+          if (scenarioState.suppressAuto) {
+            // Eligibility probe: keep this real stopped review unadjudicated until
+            // the explicit legal appointment below; earlier scenarios auto-arrange.
+            arranged = { status: 'pending', required: true, createdSession: false, reason: 'eligibility probe defers automatic arrangement for a manual legal appointment' }
+          } else try {
+            arranged = await adjudicationCoordinator.arrange(record.id)
+          } catch (error) {
+            arranged = { status: 'pending', code: error?.code ?? null, reason: String(error?.message ?? error) }
+          }
+          scenarioState.autoArrangements.set(record.id, arranged)
+          note({ kind: 'auto-adjudication', reviewId: record.id, status: arranged.status, createdSession: arranged.createdSession, adjudicationId: arranged.record?.id ?? null, sessionId: arranged.record?.adjudicator?.sessionId ?? null, code: arranged.code ?? null, reason: arranged.reason ?? null })
+          return arranged
+        },
       })
       note({ kind: 'review-submit', review: record.id, round: result.round.round, verdict: result.round.verdict, status: result.record.status })
       return {
         round: result.round.round, verdict: result.round.verdict, release: result.release, status: result.record.status,
         mergeAuthorized: result.mergeAuthorized, loopStopped: result.loopStopped,
+        adjudication: result.adjudication ?? null,
         tests: result.round.tests, nativeRuns: runs.map(run => ({ seq: run.seq, command: run.command, exitCode: run.exitCode, head: run.head })),
       }
     },
@@ -508,7 +574,7 @@ export function apply(ctx, config) {
     const execution = executionStore.getByIssue(intake.repoKey, intake.number)
     if (!execution?.sessionId) throw new Error('executor session missing; dispatch first')
     if (execution.seats.at(-1)?.status !== 'released') throw new Error('executor seat is not released')
-    const workspace = ctx.workspaceRegistry.list().find(item => item.path === execution.worktreePath)
+    const workspace = ctx.workspaceRegistry.list().find(item => workspaceDirectory(ctx.workspaceRegistry, item) === execution.worktreePath)
     if (!workspace) throw new Error('executor workspace is missing')
 
     const side = await ctx.sessionController.fork({ sessionId: execution.sessionId, origin: 'side' })
@@ -571,7 +637,7 @@ export function apply(ctx, config) {
     const execution = executionStore.getByIssue(target.repoKey, number)
     if (!execution?.sessionId) throw new Error('executor session missing; dispatch first')
     if (execution.seats.at(-1)?.status !== 'released') throw new Error('executor seat is not released')
-    const workspace = ctx.workspaceRegistry.list().find(item => item.path === execution.worktreePath)
+    const workspace = ctx.workspaceRegistry.list().find(item => workspaceDirectory(ctx.workspaceRegistry, item) === execution.worktreePath)
     if (!workspace) throw new Error('executor workspace is missing')
 
     // 已登记交接目标：仓库负责人会话与总管主会话（同空间真实原生会话）。
@@ -600,12 +666,30 @@ export function apply(ctx, config) {
     const reviewFinal = reviewStore.getById(started.record.id)
     if (reviewFinal.status !== 'adjudication-required') throw new Error(`expected adjudication-required, got ${reviewFinal.status}`)
 
+    const autoRecord = adjudicationStore.getByReview(started.record.id)
+    if (!autoRecord) throw new Error('automatic adjudication was not scheduled after the fourth failed round: ' + JSON.stringify(scenarioState.autoArrangements.get(started.record.id) ?? null))
+    const autoArrangement = scenarioState.autoArrangements.get(started.record.id) ?? null
+    const adjudicator2 = { sessionId: autoRecord.adjudicator.sessionId }
+    // Wait for the automatic only-read briefing turn to settle before the mock submits its conclusion.
+    let autoBriefingSeen = false
+    const briefDeadline = Date.now() + 120_000
+    while (Date.now() < briefDeadline) {
+      const events = await readSessionEvents(ctx.sessionController, adjudicator2.sessionId, AbortSignal.timeout(30_000))
+      autoBriefingSeen = events.some(event => event.type === 'user/message' && /HIVE-ADJUDICATION/.test(textOfContent(event.data.content)))
+      const state = await ctx.sessionController.state({ sessionId: adjudicator2.sessionId }, AbortSignal.timeout(20_000))
+      if (autoBriefingSeen && state.running === false) break
+      await sleep(300)
+    }
+    if (!autoBriefingSeen) throw new Error(`automatic adjudication briefing did not land in ${adjudicator2.sessionId}`)
     let negativesAdjudicator = null
-    if (!scenarioState.adjudicator2) {
-      const sideExec = await ctx.sessionController.fork({ sessionId: execution.sessionId, origin: 'side' })
-      const sideRev = await ctx.sessionController.fork({ sessionId: reviewer2.sessionId, origin: 'side' })
+    let replacementAttempt = null
+    let repeatArrangement = null
+    let adjudicationPromptCount = null
+    if (!scenarioState.negativesDone) {
+      const sideExec = await nativeLineageFork(execution.sessionId)
+      const sideRev = await nativeLineageFork(reviewer2.sessionId)
       negativesAdjudicator = {}
-      for (const [label, who] of [['executor-fork', sideExec.sessionId], ['reviewer-fork', sideRev.sessionId]]) {
+      for (const [label, who] of [['executor-fork', sideExec.childId], ['reviewer-fork', sideRev.childId]]) {
         try {
           await startAdjudication({ space, intake: target, executionStore, reviewStore, adjudicationStore, sessionController: ctx.sessionController, reviewId: started.record.id, adjudicator: { sessionId: who } })
           negativesAdjudicator[label] = 'accepted'
@@ -613,14 +697,23 @@ export function apply(ctx, config) {
           negativesAdjudicator[label] = error.code
         }
       }
-      scenarioState.adjudicator2 = await ctx.sessionController.create({ workspaceId: workspace.id })
+      await sideExec.dispose().catch(() => {})
+      await sideRev.dispose().catch(() => {})
+      const fresh = await ctx.sessionController.create({ workspaceId: workspace.id })
+      try {
+        await startAdjudication({ space, intake: target, executionStore, reviewStore, adjudicationStore, sessionController: ctx.sessionController, reviewId: started.record.id, adjudicator: { sessionId: fresh.sessionId } })
+        replacementAttempt = { code: 'accepted', sessionId: fresh.sessionId }
+      } catch (error) {
+        replacementAttempt = { code: error.code, sessionId: fresh.sessionId }
+      }
+      const countBriefing = async () => (await readSessionEvents(ctx.sessionController, adjudicator2.sessionId, AbortSignal.timeout(30_000))).filter(event => event.type === 'user/message' && /HIVE-ADJUDICATION/.test(textOfContent(event.data.content))).length
+      const beforeRepeat = await countBriefing()
+      repeatArrangement = await adjudicationCoordinator.arrange(started.record.id)
+      const afterRepeat = await countBriefing()
+      adjudicationPromptCount = { before: beforeRepeat, after: afterRepeat }
+      scenarioState.negativesDone = true
     }
-    const adjudicator2 = scenarioState.adjudicator2
-    const opened = await startAdjudication({
-      space, intake: target, executionStore, reviewStore, adjudicationStore, sessionController: ctx.sessionController,
-      reviewId: started.record.id, adjudicator: { sessionId: adjudicator2.sessionId },
-    })
-    activeAdjudications.set(number, opened.record.id)
+    activeAdjudications.set(number, autoRecord.id)
     const beforeAdj = await lastSeq(adjudicator2.sessionId)
     await ctx.sessionController.prompt({
       requestId: `adjudicator-task-${randomUUID()}`,
@@ -629,7 +722,7 @@ export function apply(ctx, config) {
       content: [{ type: 'text', text: tagTask(`adjudicate-${number}-${conclusion}`, `ADJUDICATOR-TASK ADJUDICATE:${conclusion} ${target.repoKey}#${number}：初审与三轮修复复审均未通过，循环已停止；请对照审查台账与原生测试证据做出独立裁定。`) }],
     }, AbortSignal.timeout(30_000))
     await waitTurnEnd(adjudicator2.sessionId, beforeAdj, 240_000)
-    const final = adjudicationStore.getById(opened.record.id)
+    const final = adjudicationStore.getById(autoRecord.id)
     const rows = (await ctx.sessionController.list({}, AbortSignal.timeout(20_000))).items.map(item => ({ sessionId: item.sessionId, parentSessionId: item.parentSessionId ?? null, origin: item.origin ?? null, cwd: item.cwd ?? null }))
     return {
       issueKey: `${target.repoKey}#${number}`,
@@ -639,7 +732,11 @@ export function apply(ctx, config) {
       ownerSessionId: scenarioState.ownerSession.sessionId,
       coordinatorSessionId: scenarioState.coordinatorSession.sessionId,
       negativesAdjudicator,
-      independence: opened.independence,
+      replacementAttempt,
+      repeatArrangement: repeatArrangement === null ? null : { status: repeatArrangement.status, createdSession: repeatArrangement.createdSession, reused: repeatArrangement.reused, adjudicationId: repeatArrangement.record?.id ?? null, adjudicatorSessionId: repeatArrangement.record?.adjudicator?.sessionId ?? null },
+      adjudicationPromptCount,
+      autoArrangement: autoArrangement === null ? null : { status: autoArrangement.status, createdSession: autoArrangement.createdSession, adjudicationId: autoArrangement.record?.id ?? null, adjudicatorSessionId: autoArrangement.record?.adjudicator?.sessionId ?? null },
+      independence: autoArrangement?.independence ?? null,
       review: reviewStore.getById(started.record.id),
       adjudication: final,
       rows,
@@ -647,6 +744,154 @@ export function apply(ctx, config) {
       executorEvents: (await readSessionEvents(ctx.sessionController, execution.sessionId, AbortSignal.timeout(30_000))).map(event => ({ seq: event.seq, type: event.type, name: event.data?.name ?? null, text: event.type === 'user/message' ? compact(textOfContent(event.data.content), 400) : undefined })),
       log: [...log],
     }
+  }
+
+  // #219: on a fresh synthetic issue, use genuine native sessions and the real
+  // Agent tool loop. Replace the executor through dispatch, seed one real formal
+  // review participant from native evidence, then refuse developers/helpers and
+  // formal reviewers. A separate legal reviewer and adjudicator do real work.
+  async function eligibilityScenario() {
+    const number = issueNumber + 2
+    const target = intakeFor(number)
+    const requirements = { source: target.url, title: target.title, body: '不得添加需求未要求的上限；失败时必须保留现场；必须覆盖既有导出；测试必须真实断言。' }
+    // Real dispatch on the fresh issue; the legacy no-token fix route creates a
+    // genuine passing candidate and native test evidence in the FIRST new session.
+    scenarioState.legacyIssue = number
+    let replaced
+    try {
+      replaced = await dispatchFor(number, {
+        deliveryId: 'eligibility-replace-1', slotId: 'slot-eligibility-replace-1',
+        instruction: `[HIVE-REVIEW-FIX issue=${target.repoKey}#${number} review=eligibility-initial round=1 executor=pending]
+请接手该工单，修复实现并运行真实测试。`,
+      })
+    } finally {
+      scenarioState.legacyIssue = null
+    }
+    const previousExecutorId = replaced.sessionId
+    if (!previousExecutorId) throw new Error('eligibility initial executor session missing')
+    if (replaced.seats.at(-1)?.status !== 'released') throw new Error('replacement executor did not settle')
+    const executionBefore = executionStore.getById(replaced.id)
+    const worktreePath = executionBefore.worktreePath
+    const freshCandidate = (await gitIn(worktreePath, ['rev-parse', 'HEAD'])).trim()
+    const currentRuns = (await collectNativeRuns(previousExecutorId)).filter(run => run.head === freshCandidate && run.exitCode === 0 && run.command === TEST_COMMAND)
+    if (currentRuns.length === 0) throw new Error('new executor did not produce passing native evidence at the candidate')
+    const freshWorkspace = ctx.workspaceRegistry.list().find(item => workspaceDirectory(ctx.workspaceRegistry, item) === worktreePath)
+    if (!freshWorkspace) throw new Error('eligibility fresh worktree workspace is missing')
+    // A real user-requested replacement of that just-created first session.
+    const replacedAgain = await dispatchFor(number, {
+      deliveryId: 'eligibility-replace-2', slotId: 'slot-eligibility-replace-2', openNewSession: 'user-requested',
+      instruction: tagTask(`refresh-${number}-1`, 'CANDIDATE-REFRESH：接手该工单并提交新的修复尝试与测试。'),
+    })
+    const currentExecutorId = replacedAgain.sessionId
+    if (!currentExecutorId || currentExecutorId === previousExecutorId) throw new Error('executor replacement did not yield a new native session')
+    if (replacedAgain.seats.at(-1)?.status !== 'released') throw new Error('current executor did not settle')
+    const replacementCandidate = (await gitIn(worktreePath, ['rev-parse', 'HEAD'])).trim()
+    const replacementRuns = (await collectNativeRuns(currentExecutorId)).filter(run => run.head === replacementCandidate)
+    if (replacementRuns.length === 0) throw new Error('current executor did not produce native evidence at the candidate')
+    const oldHelper = await nativeLineageFork(previousExecutorId)
+    const newHelper = await nativeLineageFork(currentExecutorId)
+    // Genuine prior formal-review participant of THIS issue, backed by the real
+    // native passing test executed above. The ledger seed keeps it terminal so a
+    // new legal review can be opened; Host lineage is still used for exclusion.
+    const priorFormalReviewer = await ctx.sessionController.create({ workspaceId: freshWorkspace.id })
+    const priorRun = currentRuns.at(-1)
+    const priorRecord = reviewStore.start({
+      space, intake: target, executionId: executionBefore.id, executorSessionId: previousExecutorId,
+      worktreePath, branch: executionBefore.branch, baseCommit: executionBefore.baseCommit, requirements,
+      reviewer: { sessionId: priorFormalReviewer.sessionId }, candidateCommit: freshCandidate,
+    })
+    const priorPassed = reviewStore.submitRound(priorRecord.id, {
+      reviewerSessionId: priorFormalReviewer.sessionId,
+      axes: Object.fromEntries(['requirements', 'scope', 'acceptance-evidence', 'standards', 'duplicate-implementation', 'regression'].map(key => [key, { checked: true, evidence: `${key} checked against the original requirements and passing native test.` }])),
+      findings: [], tests: [{ command: priorRun.command, exitCode: priorRun.exitCode, native: { sessionId: priorRun.sessionId, seq: priorRun.seq, head: priorRun.head, cwd: priorRun.cwd } }],
+    })
+    if (priorPassed.record.status !== 'passed' || priorPassed.round.verdict !== 'pass') throw new Error('prior formal review fixture did not pass with native evidence')
+    const refusedReview = {}
+    for (const [label, sessionId] of [['currentExecutor', currentExecutorId], ['formerExecutor', previousExecutorId], ['formerHelper', oldHelper.childId], ['currentHelper', newHelper.childId]]) {
+      try {
+        await startIndependentReview({ space, intake: target, executionStore, reviewStore, sessionController: ctx.sessionController, executionId: executionBefore.id, reviewer: { sessionId }, requirements })
+        refusedReview[label] = { code: 'accepted', sessionId }
+      } catch (error) {
+        refusedReview[label] = { code: error.code, sessionId, message: String(error.message) }
+      }
+    }
+    const legalReviewer = await ctx.sessionController.create({ workspaceId: freshWorkspace.id })
+    const started = await startIndependentReview({
+      space, intake: target, executionStore, reviewStore, sessionController: ctx.sessionController, executionId: executionBefore.id,
+      reviewer: { sessionId: legalReviewer.sessionId }, requirements,
+    })
+    activeReviews.set(number, started.record.id)
+    // A genuine legal review loop with four native-evidence rounds. Auto handoff
+    // is deferred only for this fixture so the adjudicator refusals below occur
+    // before the legal manual appointment; earlier scenarios still auto-arrange.
+    scenarioState.suppressAuto = true
+    try {
+      const beforeLegal = await lastSeq(legalReviewer.sessionId)
+      await ctx.sessionController.prompt({
+        requestId: `eligibility-reviewer-${randomUUID()}`, sessionId: legalReviewer.sessionId, mode: 'queue',
+        content: [{ type: 'text', text: tagTask(`reviewer-loop-${number}-5`, `REVIEWER-LOOP-TASK LOOP-SET:5 ${target.repoKey}#${number}：对该工单候选执行独立审查；每次未通过都交当前执行者修复并复审，直到循环停止。`) }],
+      }, AbortSignal.timeout(30_000))
+      await waitTurnEnd(legalReviewer.sessionId, beforeLegal, 420_000)
+    } finally {
+      scenarioState.suppressAuto = false
+    }
+    const formalReview = reviewStore.getById(started.record.id)
+    if (formalReview.status !== 'adjudication-required' || formalReview.rounds.length !== 4) throw new Error(`eligibility legal reviewer did not work through four rounds: ${formalReview.status}/${formalReview.rounds.length}`)
+    const formalReviewEvents = await readSessionEvents(ctx.sessionController, legalReviewer.sessionId, AbortSignal.timeout(30_000))
+    const formalReviewToolCalls = formalReviewEvents.filter(event => event.type === 'tool/call').map(event => event.data?.name ?? null)
+    if (!formalReviewToolCalls.includes('hive_review_submit')) throw new Error('legal reviewer did not call the review tool')
+    if (adjudicationStore.getByReview(started.record.id)) throw new Error('eligibility loop unexpectedly auto-arranged adjudication')
+    const priorReviewerHelper = await nativeLineageFork(priorFormalReviewer.sessionId)
+    const refusedAdjudicator = {}
+    for (const [label, sessionId] of [
+      ['currentExecutor', currentExecutorId], ['formerExecutor', previousExecutorId], ['formerHelper', oldHelper.childId], ['currentHelper', newHelper.childId],
+      ['priorFormalReviewer', priorFormalReviewer.sessionId], ['currentFormalReviewer', legalReviewer.sessionId], ['priorReviewerHelper', priorReviewerHelper.childId],
+    ]) {
+      try {
+        await startAdjudication({ space, intake: target, executionStore, reviewStore, adjudicationStore, sessionController: ctx.sessionController, reviewId: started.record.id, adjudicator: { sessionId } })
+        refusedAdjudicator[label] = { code: 'accepted', sessionId }
+      } catch (error) {
+        refusedAdjudicator[label] = { code: error.code, sessionId, message: String(error.message) }
+      }
+    }
+    // The real reviewer of OTHER earlier issues is a qualified adjudicator here:
+    // issue-local history must exclude without contaminating unrelated work.
+    const legalAdjudicator = scenarioState.reviewer2
+    if (!legalAdjudicator?.sessionId) throw new Error('unrelated-issue native reviewer is unavailable')
+    const opened = await startAdjudication({ space, intake: target, executionStore, reviewStore, adjudicationStore, sessionController: ctx.sessionController, reviewId: started.record.id, adjudicator: { sessionId: legalAdjudicator.sessionId } })
+    activeAdjudications.set(number, opened.record.id)
+    const beforeAdjudicator = await lastSeq(legalAdjudicator.sessionId)
+    await ctx.sessionController.prompt({
+      requestId: `eligibility-adjudicator-${randomUUID()}`, sessionId: legalAdjudicator.sessionId, mode: 'queue',
+      content: [{ type: 'text', text: tagTask(`adjudicate-${number}-undecidable`, `ADJUDICATOR-TASK ADJUDICATE:undecidable ${target.repoKey}#${number}：对照已核实的四轮审查台账与原生测试证据独立裁定。`) }],
+    }, AbortSignal.timeout(30_000))
+    await waitTurnEnd(legalAdjudicator.sessionId, beforeAdjudicator, 240_000)
+    const concluded = adjudicationStore.getById(opened.record.id)
+    const adjudicatorEvents = await readSessionEvents(ctx.sessionController, legalAdjudicator.sessionId, AbortSignal.timeout(30_000))
+    const executionAfter = executionStore.getById(executionBefore.id)
+    const rows = (await ctx.sessionController.list({}, AbortSignal.timeout(20_000))).items.map(item => ({ sessionId: item.sessionId, parentSessionId: item.parentSessionId ?? null }))
+    return {
+      issueNumber: number, previousExecutorId, currentExecutorId,
+      retainedSessionIds: [...new Set([executionBefore.originalSessionId, ...(executionAfter.sessions ?? []).map(item => item.sessionId)])],
+      oldHelperId: oldHelper.childId, newHelperId: newHelper.childId,
+      priorFormalReviewerId: priorFormalReviewer.sessionId, priorReviewerHelperId: priorReviewerHelper.childId,
+      unrelatedReviewerId: legalAdjudicator.sessionId,
+      freshCandidate: replacementCandidate, currentRuns: replacementRuns, refusedReview,
+      legalReview: { sessionId: legalReviewer.sessionId, reviewId: started.record.id, final: formalReview, toolCalls: formalReviewToolCalls },
+      refusedAdjudicator,
+      legalAdjudication: { sessionId: legalAdjudicator.sessionId, adjudicationId: opened.record.id, final: concluded, toolCalls: adjudicatorEvents.filter(event => event.type === 'tool/call').map(event => event.data?.name ?? null) },
+      rows, log: [...log],
+    }
+  }
+
+  async function reconciliationScenario() {
+    const rowsOf = async () => (await ctx.sessionController.list({}, AbortSignal.timeout(20_000))).items.map(item => item.sessionId).sort()
+    const beforeRows = await rowsOf()
+    const before = adjudicationStore.list().map(item => ({ id: item.id, status: item.status, adjudicatorSessionId: item.adjudicator.sessionId, briefings: item.briefings?.length ?? 0 }))
+    const result = await adjudicationCoordinator.resumePending()
+    const afterRows = await rowsOf()
+    const after = adjudicationStore.list().map(item => ({ id: item.id, status: item.status, adjudicatorSessionId: item.adjudicator.sessionId, briefings: item.briefings?.length ?? 0 }))
+    return { result, beforeRows, afterRows, before, after }
   }
 
   const controlToken = typeof config.controlToken === 'string' && config.controlToken !== '' ? config.controlToken : randomUUID()
@@ -689,6 +934,11 @@ export function apply(ctx, config) {
         // 需求歧义必须使用独立已登记合成工单：同工单上 escalated 不再允许重新开审。
         if (secondIssueNumber === null) { sendJson(res, 500, { error: 'secondIssueNumber is required for the isolated ambiguous scenario' }); return }
         sendJson(res, 200, await adjudicationScenario({ conclusion: 'ambiguous', reviewRound: 1, issue: secondIssueNumber }))
+        return
+      }
+      if (req.method === 'POST' && url.pathname === '/eligibility/run') { sendJson(res, 200, await eligibilityScenario()); return }
+      if (req.method === 'POST' && url.pathname === '/adjudication/reconcile') {
+        sendJson(res, 200, await reconciliationScenario())
         return
       }
       sendJson(res, 404, { error: 'not found' })

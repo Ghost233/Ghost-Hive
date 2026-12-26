@@ -16,6 +16,8 @@ import { spaceLifecycleOf } from './lifecycle.js'
 import { planResume, resumeDispatchMetadata, planManualGate, summarizeUserTurns, boardContinueAutomaticIds, dependencyPlanStateOf, dependencyWaitStampOf, sameDependencyWaitPlan } from './resume-guidance.js'
 import { readGitHubIssue } from './github-issue.js'
 import { hasUsableCompletedDelivery, recheckCompletedDependents } from './intake.js'
+import { createReviewAutoFix } from './review/auto-fix.js'
+import { createReviewAutoRereview } from './review/auto-rereview.js'
 import { beginOfflineWork, reconcileReconnect, reconcileOutcome, readWorktreeFacts, receiptsFromExecution, isGithubUnavailable } from './offline.js'
 import { allSpaceRepos, repositoryKey } from './multi-repo.js'
 import { confirmationHoldOfRecord } from './coordinate.js'
@@ -152,6 +154,7 @@ export function createCapacityService(ctx, deps, config = {}) {
           return confirmationHoldOfRecord({ record, handoff, consultStatus, mainSessionId: record.mainSessionId ?? null })
         }
       : null
+  const reviewStore = config.capacityReviewStore ?? deps.reviewStore ?? null
   const capacityGate = settings ? createCapacityGate({ settings, executionStore }) : null
   const intakeStore = config.capacityIntakeStore ?? deps.intakeStore
   const offlineStore = config.offlineStore ?? deps.offlineStore ?? null
@@ -762,6 +765,12 @@ export function createCapacityService(ctx, deps, config = {}) {
       executionStore, executionId: record.id, sessionController: n.sessionController,
       agents: n.agents, subagents: n.subagents, jobs: n.jobs,
     })
+    // #135: reconcile per-round review fix evidence (received / started) from
+    // the same native log even before the seat releases.
+    if (reviewAutoFix) await reviewAutoFix.sync({ executionId: record.id }).catch(() => {})
+    // #207: once the current executor committed a clean, forward fix candidate,
+    // advance its real re-review round and brief the qualified reviewer once.
+    if (reviewAutoRereview) await reviewAutoRereview.processPending({ executionId: record.id }).catch(() => {})
     const released = record.seats.at(-1)?.status === 'held' && synced?.seats?.at(-1)?.status === 'released'
     if (released) {
       // Register a real dependency wait at the exact settle transition, even when
@@ -784,6 +793,9 @@ export function createCapacityService(ctx, deps, config = {}) {
       await recheckDependents([`${repoKey}#${issueNumber}`])
     }
     if (startAuthorization && gateOpen() && !disposed && !settings?.paused()) await preflightStartAuthorization()
+    // #135: a queued review fix has priority for the newly freed seat and is
+    // sent at most once; only afterward does new-issue backfill see free seats.
+    if (reviewAutoFix) await reviewAutoFix.processQueue().catch(() => {})
     const after = runTick()
     const results = await Promise.all(after.pending)
     return { released, lifted, granted: after.granted ?? [], occupied: after.occupied ?? null, results }
@@ -867,11 +879,72 @@ export function createCapacityService(ctx, deps, config = {}) {
       }).catch(() => {})
     }
   }
+  // #135 automatic review-fix queue: one shared instance uses this service's
+  // capacity accounting, lifecycle gate and managed-session settle observer.
+  const reviewCanAct = spaceId => {
+    if (!gateOpen()) return { allowed: false, paused: true, reason: 'hive-disabled' }
+    if (settings?.paused()) return { allowed: false, paused: true, reason: 'capacity-paused' }
+    const state = resolveSpaceLifecycle(spaceId)
+    if (state !== null && state !== undefined && state !== 'active' && state !== 'remove-requested') return { allowed: false, paused: true, reason: 'space-' + state }
+    return { allowed: true }
+  }
+  const reviewAutoFix = reviewStore && typeof reviewStore.list === 'function'
+    ? createReviewAutoFix({
+        reviewStore,
+        executionStore,
+        intakeStore,
+        nativeServices,
+        canAct: reviewCanAct,
+        capacity: () => {
+          if (settings?.paused()) return { allowed: false, reason: 'capacity-paused' }
+          const snap = capacityBackfill.snapshot()
+          if (snap.free <= 0) return { allowed: false, reason: 'capacity' }
+          return { allowed: true }
+        },
+        acquireSeat: ({ review, round }) => {
+          if (!gateOpen()) return { granted: false, reason: 'hive-disabled', paused: true }
+          if (settings?.paused()) return { granted: false, reason: 'capacity-paused', paused: true }
+          const state = resolveSpaceLifecycle(review.spaceId)
+          if (state !== null && state !== undefined && state !== 'active' && state !== 'remove-requested') return { granted: false, reason: 'space-' + state, paused: false }
+          if (capacityBackfill.snapshot().free <= 0) return { granted: false, reason: 'capacity', retryable: true }
+          try {
+            const acquired = executionStore.acquireSeat({
+              space: { id: review.spaceId },
+              intake: { repoKey: review.repoKey, number: review.number },
+              slot: { slotId: 'review-fix-' + review.id + '-' + round.round, status: 'granted', spaceId: review.spaceId, issueKey: review.issueKey, resources: [] },
+            })
+            return { granted: true, seatId: acquired.seat?.id ?? null }
+          } catch (error) {
+            if (error?.code === 'SEAT_CONFLICT') return { granted: false, reason: 'seat-held', retryable: true }
+            return { granted: false, reason: error?.code ?? 'seat-acquisition-failed' }
+          }
+        },
+        onDelivered: ({ sessionId }) => {
+          if (typeof sessionId !== 'string' || sessionId === '') return
+          managedSessions.add(sessionId)
+          if (hasNative) settleManaged(sessionId)
+        },
+      })
+    : null
+  // #207 automatic re-review: same lifecycle gate and settle observation as the
+  // automatic fix return; no seat is consumed for a reviewer briefing.
+  const reviewAutoRereview = reviewStore && typeof reviewStore.list === 'function'
+    ? createReviewAutoRereview({ reviewStore, executionStore, intakeStore, nativeServices, canAct: reviewCanAct })
+    : null
+  async function drainReviewQueue() {
+    if (disposed || !gateOpen() || settings?.paused()) return
+    if (reviewAutoFix) await reviewAutoFix.processQueue().catch(() => {})
+    if (reviewAutoRereview && !disposed && gateOpen() && !settings?.paused()) await reviewAutoRereview.processPending().catch(() => {})
+  }
+
   const capacityService = {
     backfill: capacityBackfill,
+    reviewAutoFix,
+    reviewAutoRereview,
     // Called only by the user-owned /hive-start-auth command handler. Never a model-visible tool.
     notifyStartAuthorizationChanged() { return scheduleStartAuthorizationNudge() },
     start() {
+      if (reviewAutoFix || reviewAutoRereview) return drainReviewQueue().then(() => runTick())
       return runTick()
     },
     /** One-shot restart recovery for the production entry: verify missed
@@ -894,6 +967,7 @@ export function createCapacityService(ctx, deps, config = {}) {
           if (!settings?.paused()) await recheckDependents()
           if (disposed || !gateOpen()) return { skipped: [{ reason: disposed ? 'disposed' : 'hive-disabled' }], results: [] }
           if (!settings?.paused()) await recoverHeldExecutions()
+          await drainReviewQueue()
           if (disposed) return { skipped: [{ reason: 'disposed' }], results: [] }
           const { pending, ...summary } = runTick()
           const results = await Promise.all(pending)
@@ -910,6 +984,7 @@ export function createCapacityService(ctx, deps, config = {}) {
       // completions re-check only their planned dependents before backfill.
       if (gateOpen() && !disposed && !settings?.paused()) await recheckDependents()
       if (startAuthorization) await preflightStartAuthorization()
+      await drainReviewQueue()
       const { pending, ...summary } = runTick()
       const results = await Promise.all(pending)
       return { ...summary, results }
@@ -943,6 +1018,7 @@ export function createCapacityService(ctx, deps, config = {}) {
       pushSettingsToBackfill()
       const after = settings.configuredCapacity()
       if (!settings.paused() && after > before) {
+        await drainReviewQueue()
         if (startAuthorization) await preflightStartAuthorization()
         const { pending, ...summary } = runTick()
         const results = await Promise.all(pending)
@@ -957,6 +1033,7 @@ export function createCapacityService(ctx, deps, config = {}) {
       pushSettingsToBackfill()
       const after = settings.configuredCapacity()
       if (!settings.paused() && after > before) {
+        await drainReviewQueue()
         if (startAuthorization) await preflightStartAuthorization()
         const { pending, ...summary } = runTick()
         const results = await Promise.all(pending)
@@ -980,6 +1057,7 @@ export function createCapacityService(ctx, deps, config = {}) {
       // Reconcile completions missed while restart recovery was paused.
       if (!disposed && gateOpen()) await recoverHeldExecutions()
       if (!disposed && gateOpen() && !settings.paused()) await recheckDependents()
+      await drainReviewQueue()
       // Resume backfills immediately, but only up to the configured limit:
       // planCapacity grants nothing while occupancy is at or above the cap.
       if (startAuthorization) await preflightStartAuthorization()

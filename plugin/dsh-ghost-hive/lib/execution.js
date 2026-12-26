@@ -553,6 +553,91 @@ export async function syncExecution({
   })
 }
 
+function reviewFixError(code, message) {
+  const error = new Error(message)
+  error.code = code
+  return error
+}
+
+/**
+ * Deliver one review-fix round to the CURRENT registered executor on an
+ * already-held development seat. The stable deliveryId is the Host requestId;
+ * one delivery is appended to the execution record so native settlement can
+ * observe receipt, the executor's turn and the seat release exactly as for a
+ * normal dispatch. Existing delivery keys are never sent twice.
+ */
+export async function deliverReviewFix({
+  executionStore,
+  executionId,
+  deliveryId,
+  sessionId,
+  instruction,
+  sessionController,
+  signal,
+  beforeWrite = null,
+}) {
+  const abort = defaultSignal(signal)
+  let record = executionStore.getById(executionId)
+  if (!record) throw reviewFixError('EXECUTION_NOT_FOUND', `执行登记不存在：${executionId}`)
+  if (record.sessionId !== sessionId) throw reviewFixError('EXECUTOR_CHANGED', `当前有效执行会话已不是 ${sessionId}，拒绝投递给旧任。`)
+  const existing = record.deliveries.find(item => item.id === deliveryId)
+  if (existing) return { record, outcome: existing.status, probe: null, duplicate: true }
+  if (record.seats.at(-1)?.status !== 'held') throw reviewFixError('SEAT_NOT_HELD', '执行席位尚未持有，不能投递修复。')
+  if (record.seats.at(-1)?.deliveryId !== null && record.seats.at(-1)?.deliveryId !== undefined) throw reviewFixError('SEAT_BUSY', `当前席位已绑定投递 ${record.seats.at(-1).deliveryId}。`)
+  if (typeof beforeWrite === 'function') {
+    const verdict = await beforeWrite(record)
+    if (verdict && verdict.proceed === false) {
+      const error = reviewFixError('REVIEW_FIX_BLOCKED', '投递前闸门拒绝修复：' + String(verdict.reason ?? 'blocked'))
+      error.blocked = verdict
+      throw error
+    }
+  }
+  record = executionStore.getById(executionId)
+  if (!record || record.sessionId !== sessionId || record.seats.at(-1)?.status !== 'held' || record.seats.at(-1)?.deliveryId !== null) {
+    throw reviewFixError('REVIEW_FIX_STATE_CHANGED', '投递前执行登记或席位已变更，取消本轮修复投递。')
+  }
+  const already = record.deliveries.find(item => item.id === deliveryId)
+  if (already) return { record, outcome: already.status, probe: null, duplicate: true }
+  record = executionStore.update(executionId, next => {
+    next.deliveries.push({ id: deliveryId, sessionId, requestedAt: new Date().toISOString(), acceptedAt: null, userSeq: null, turn: null, endSeq: null, endKind: null, endError: null, modelFailure: null, provider: null, model: null, status: 'requested', error: null, iteration: null })
+    next.seats.at(-1).deliveryId = deliveryId
+  })
+  let promptResult = null
+  let promptError = null
+  try {
+    promptResult = await sessionController.prompt({
+      requestId: deliveryId,
+      sessionId,
+      mode: 'queue',
+      content: [{ type: 'text', text: instruction }],
+    }, abort)
+  } catch (error) {
+    promptError = error
+  }
+  const probe = await probeRequest({ sessionController, sessionId, requestId: deliveryId, signal: abort }).catch(error => ({ requestId: deliveryId, inLog: false, inQueue: false, eventsReadable: false, stateReadable: false, error: String(error?.message ?? error) }))
+  let outcome
+  if (probe.inLog || probe.inQueue) outcome = 'accepted'
+  else if (promptError !== null) outcome = 'unknown'
+  else if (promptResult?.accepted === true) outcome = 'accepted'
+  else if (promptResult?.accepted === false) outcome = 'rejected'
+  else outcome = 'unknown'
+  record = executionStore.update(executionId, next => {
+    const delivery = next.deliveries.find(item => item.id === deliveryId)
+    if (delivery) {
+      delivery.status = outcome
+      if (outcome === 'accepted') delivery.acceptedAt = new Date().toISOString()
+      if (outcome === 'unknown') delivery.error = redactSensitiveText(String(promptError?.message ?? '原生投递结果未知，保留待核实')).slice(0, 1000)
+      if (outcome === 'rejected') delivery.error = redactSensitiveText(String(promptResult?.reason ?? promptResult?.message ?? '原生投递被明确拒绝')).slice(0, 1000)
+    }
+    next.lastPrompt = { outcome, at: new Date().toISOString(), probe, error: promptError === null ? null : redactSensitiveText(String(promptError.message)).slice(0, 1000) }
+    if (outcome === 'unknown') {
+      next.status = 'waiting-verification'
+      next.lastError = { phase: 'prompt-unknown', message: redactSensitiveText(String(promptError?.message ?? '原生投递结果未知，保留待核实')).slice(0, 1000), code: promptError?.code ?? null, at: new Date().toISOString(), pendingVerification: true }
+    }
+  })
+  return { record, outcome, probe, duplicate: false }
+}
+
 function sameDirectory(left, right) {
   if (!left || !right) return false
   try { return fs.realpathSync(left) === fs.realpathSync(right) } catch { return false }

@@ -468,7 +468,7 @@ test('real apply: ordinary main can launch review while an owner-initiated pass 
 test('real apply: standalone owner may start adjudication after four failed rounds; all other callers are denied', async t => {
   const h = bootRealApply(t, { ownerSession: true })
   h.setIssue(20, { title: '四轮未过后独立裁定' })
-  const owner = h.agent('session-owner', h.bizDir, '接管 acme-org/alpha#20')
+  const owner = h.agent('session-owner', h.bizDir, '接管 acme-org/alpha#20 并开工')
   const taken = await h.tool('hive_takeover_issue').execute({ reference: 'acme-org/alpha#20' }, h.execOf(owner))
   const executionId = h.prepareExecution(taken.record)
   const started = await h.tool('hive_start_issue_review').execute({ reference: 'acme-org/alpha#20', reviewer: 'session-reviewer' }, h.execOf(owner))
@@ -479,8 +479,10 @@ test('real apply: standalone owner may start adjudication after four failed roun
     last = await h.tool('hive_submit_review_round').execute({ reviewId: started.record.id, axes: axes(), findings: finding(round), tests: [] }, h.execOf(reviewer))
     assert.equal(last.verdict, 'fail')
     if (round < 4) {
-      const fix = await h.tool('hive_request_review_fix').execute({ reviewId: started.record.id, deliveryId: `fix-round-${round}` }, h.execOf(reviewer))
-      assert.equal(fix.fixRequest.status, 'accepted')
+      assert.equal(last.autoFix.receipt, 'accepted', JSON.stringify(last.autoFix))
+      assert.equal(last.autoFix.targetSessionId, executor.session.id)
+      assert.equal(h.prompts.filter(p => p.requestId === last.autoFix.deliveryId).length, 1)
+      h.executionStore.releaseSeat(executionId, { reason: 'fixture executor completed the repair', evidence: { deliveryId: last.autoFix.deliveryId } })
       h.commitNextCandidate(`fix round ${round + 1}`)
       const next = await h.tool('hive_resubmit_review').execute({ reviewId: started.record.id }, h.execOf(executor))
       assert.equal(next.round, round + 1)
