@@ -133,7 +133,7 @@ Remote 端点（同一 HiveRemoteService，纯插件状态，不经 Git/gh）：
 
 仓库条目显示负责人身份并提供「咨询负责人」。负责人原生会话已建立（`owner.sessionId` 非空）时直接打开该会话；否则在绑定仓库工作区打开新会话并预填 `hive_consult_owner` 指令（不自动发送、不预建负责人），由该工具在用户发送后创建并复用唯一负责人会话。
 
-约束：不扫描目录，不重复收集凭据；远端 URL 会剥离凭据、query 和 fragment；单仓空间拒绝追加第二仓，同一工作区只能绑定一个空间，同一空间内同一远端仓身份（`host/owner/repo`）只能绑定一次。账号仅对 `github.com` 通过宿主可信 `gh api user` 实时确认时标记「已核实」（仓库配置仅提取受支持的 `GH_CONFIG_DIR`，不执行其指定程序，也不继承 Enterprise token 或外来 `GH_CONFIG_DIR`）；非 `github.com` 远端不发起认证请求，显示「配置值未验证」或「未知」。首次绑定只建立负责人身份，不创建会话。工单接管与父单子集由 `hive_takeover_issue` 处理；就绪队列由 `hive_list_ready_queue` 只读查看；执行会话派发与容量补位由插件返回的 `capacityService` / `capacityBackfill` 提供。分组任务看板通过只读 Remote 端点显示受管工单。
+约束：不扫描目录，不重复收集凭据；远端 URL 会剥离凭据、query 和 fragment；单仓空间拒绝追加第二仓，同一工作区只能绑定一个空间，同一空间内同一远端仓身份（`host/owner/repo`）只能绑定一次。账号仅对 `github.com` 通过宿主可信 `gh api user` 实时确认时标记「已核实」（仓库配置仅提取受支持的 `GH_CONFIG_DIR`，不执行其指定程序，也不继承 Enterprise token 或外来 `GH_CONFIG_DIR`）；非 `github.com` 远端不发起认证请求，显示「配置值未验证」或「未知」。首次绑定只建立负责人身份，不创建会话。工单接管与父单子集由 `hive_takeover_issue` 处理；就绪队列由 `hive_list_ready_queue` 只读查看；执行会话派发与容量补位由插件返回的 `capacityService` / `capacityBackfill` 提供。正式派单经内置消息通道（不依赖任何用户自定义自动化规则）：首次与续做均以稳定事件键去重，未授权、未就绪、暂停、Hive 停用或空间不可用时不调用投递；沿用执行登记的 `deliveryId` 与原生日志回执，不另建审计或回执库，也不改动 DSH 内部子代理通信。分组任务看板通过只读 Remote 端点显示受管工单。
 模型配置复用宿主目录与推理强度：仓库可选择跟随全局或保留独立值，全局变化只影响跟随者；Hive 只在新执行会话创建时应用执行角色模型，原生主会话的用户手选模型不会被切换。
 
 

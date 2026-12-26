@@ -25,6 +25,7 @@ import { allSpaceRepos, repositoryKey } from './multi-repo.js'
 import { confirmationHoldOfRecord } from './coordinate.js'
 import { verifyStartAuthorization, reissueBatchStartAuthorization } from './batch-authorization.js'
 import { createInFlightAuthorizationStop, authorizationStopBlocks } from './start/in-flight-stop.js'
+import { createMessageChannel } from './messages/channel.js'
 
 /**
  * T44b pre-prompt capacity gate (reuses the accepted #22/T26 beforePrompt
@@ -127,6 +128,10 @@ export function createCapacityService(ctx, deps, config = {}) {
 
   const nativeServices = deps.nativeServices ?? (() => ({ sessionController: ctx.get('sessionController'), agents: ctx.get('agents'), subagents: ctx.get('subagents'), jobs: ctx.get('jobs') }))
   const executionStore = config.capacityExecutionStore ?? deps.executionStore
+  // #144 built-in formal-dispatch message channel: present without any user
+  // automation rule; uses the execution delivery ledger as the only receipt.
+  const ownsMessageChannel = typeof config.messageChannel?.sendFormalDispatch !== 'function'
+  const messageChannel = ownsMessageChannel ? createMessageChannel({ executionStore }) : config.messageChannel
   const capacityConsult = config.capacityConsult ?? config.consult ?? deps.consult ?? null
   const handoffOf = record => typeof intakeStore?.getPlanHandoff === 'function'
     ? intakeStore.getPlanHandoff({ spaceId: record.spaceId, issueKey: `${record.repoKey}#${record.number}` }) ?? null
@@ -664,7 +669,37 @@ export function createCapacityService(ctx, deps, config = {}) {
       startVerdict = latest
       return { proceed: true }
     } : beforePrompt
-    const record = await dispatchIssueExecution({
+    // Every formal dispatch, new or resumed, crosses the same built-in message
+    // channel. The stable event id coalesces duplicate triggers; the existing
+    // delivery key remains the native request id and receipt. Authorization,
+    // readiness, pause and lifecycle are re-checked immediately before sending.
+    const issueKey = `${intake.repoKey}#${intake.number}`
+    const priorRound = (executionStore.getByIssue(intake.repoKey, intake.number)?.deliveries?.length ?? 0) + 1
+    const eventId = resume
+      ? `formal-resume:${issueKey}:${deliveryId ?? decision?.deliveryId ?? ''}`
+      : `formal-dispatch:${issueKey}:start:${priorRound}`
+    const channelOutcome = await messageChannel.sendFormalDispatch({
+      eventId,
+      messageId: deliveryId ?? executionStore.getByIssue(intake.repoKey, intake.number)?.dispatchId ?? '',
+      issueKey,
+      spaceId: intake.spaceId ?? space.id,
+      resume: resume === true,
+      admit: () => {
+        if (!gateOpen()) return { allowed: false, reason: 'hive-disabled' }
+        if (settings?.paused()) return { allowed: false, reason: 'capacity-paused' }
+        const spaceState = typeof resolveSpaceLifecycle === 'function' ? resolveSpaceLifecycle(intake.spaceId) : null
+        if (spaceState !== null && spaceState !== undefined && spaceState !== 'active' && spaceState !== 'remove-requested') return { allowed: false, reason: 'space-' + spaceState }
+        const fresh = freshIntakeOf(intake)
+        if (!fresh && startAuthorization) return { allowed: false, reason: resume ? 'not-ready' : 'unauthorized' }
+        const current = fresh ?? intake
+        if (current?.queue?.ready === false || current?.queue?.hold || current?.hold?.active === true) return { allowed: false, reason: 'not-ready' }
+        if (!resume && startAuthorization) {
+          const decision = startAuthorization.peek(current)
+          if (!decision || decision.effect !== 'allow') return { allowed: false, reason: 'unauthorized' }
+        }
+        return { allowed: true }
+      },
+    }, () => dispatchIssueExecution({
       space, intake, slot, intakeStore, worktreeStore: deps.worktreeStore, iterationStore: deps.iterationStore ?? null, executionStore,
       requirement: entry?.iterationKey ? { iterationKey: entry.iterationKey, revision: Number.isSafeInteger(entry.requirementRevision) ? entry.requirementRevision : 1 } : null,
       sessionController: n.sessionController, workspaceRegistry: getSvc('workspaceRegistry'),
@@ -680,7 +715,14 @@ export function createCapacityService(ctx, deps, config = {}) {
       // Production role-model resolution comes from the same model-settings store the
       // hive_list_models / hive_configure_model tools expose; failures must fail the
       // dispatch (seat held) instead of silently keeping the Host default.
-    })
+    }))
+    if (channelOutcome?.skipped === true) {
+      const error = new Error('正式派单消息通道未放行：' + String(channelOutcome.reason ?? 'not-admitted'))
+      error.code = 'MESSAGE_CHANNEL_SKIPPED'
+      error.reason = channelOutcome.reason ?? 'not-admitted'
+      throw error
+    }
+    const record = channelOutcome.record
     if (resume && decision) {
       const current = executionStore.getByIssue(intake.repoKey, intake.number)
       const delivery = current?.deliveries.find(item => item.id === deliveryId)
@@ -1199,6 +1241,7 @@ export function createCapacityService(ctx, deps, config = {}) {
       const check = confirmationOf?.({ record, records: intakeStore.listTakeovers() })
       return startAuthorizationOf(record) && check?.allowed === true && check.authorized === true
     },
+    messageChannel,
     reviewAutoFix,
     reviewAutoRereview,
     // Called only by the user-owned /hive-start-auth command handler. Never a model-visible tool.
@@ -1422,6 +1465,7 @@ export function createCapacityService(ctx, deps, config = {}) {
       authorizationNudgeTimer = null
       if (authorizationStopTimer !== null) clearTimeout(authorizationStopTimer)
       authorizationStopTimer = null
+      if (ownsMessageChannel) messageChannel.dispose?.()
     }, 'dsh-ghost-hive.capacity-settle-timer')
   }
   return { capacityBackfill, capacityService }
