@@ -354,6 +354,40 @@ function advancedHistory() {
     compression: { compacted: true } }
 }
 
+test('first native receipts can refresh only the current open delivery on one commit', async t => {
+  for (const change of ['old', 'mixed', 'reordered', 'ended', 'foreign', 'requirement', 'first', 'batch']) {
+    const observed = []
+    const observer = makeObserver(target => {
+      observed.push(target)
+      if (observed.length > 1) return aligned()
+      const run = { sessionId: record.sessionId, cwd: record.worktreePath, branch: record.branch,
+        callSeq: change === 'old' ? 102 : 140, head: 'b'.repeat(40), exitCode: 1 }
+      const testRuns = [run]
+      if (change === 'batch') testRuns.push({ ...run, callSeq: 144, exitCode: 0 })
+      if (change === 'mixed') testRuns.push({ ...run, callSeq: 144, head: 'c'.repeat(40) })
+      if (change === 'reordered') testRuns.push({ ...run, callSeq: 139 })
+      if (change === 'requirement') intakes[0].bodyExcerpt = 'Changed'
+      const delivery = { ...record.deliveries[0] }
+      if (change === 'ended') delivery.endSeq = 164
+      if (change === 'foreign') delivery.sessionId = 'other'
+      records[0] = { ...record, deliveries: [delivery], testRuns }
+      return advancedHistory()
+    })
+    const { service, records, intakes } = createFixture(t, { count: 1, observer })
+    const record = records[0]
+    record.deliveries[0].userSeq = 102
+    const result = await service.scan('fallback')
+    const refresh = change === 'first' || change === 'batch'
+    assert.equal(observed.length, refresh ? 2 : 1, change)
+    assert.equal(result.checked[0].status, refresh ? 'online' : 'unavailable', change)
+    if (refresh) {
+      assert.deepEqual(observed[0].evidenceContext.progress.tests, [])
+      assert.deepEqual(observed[1].evidenceContext.progress.tests.map(r => [r.callSeq, r.exitCode]),
+        change === 'batch' ? [[140, 1], [144, 0]] : [[140, 1]])
+    }
+  }
+})
+
 test('only a same-commit test append in the open delivery reaches a fresh patrol and diagnosis', async t => {
   for (const change of ['ended', 'rewrite', 'commit', 'duplicate', 'requirement', 'old', 'append', 'rollover']) {
     const refresh = change === 'append' || change === 'rollover'

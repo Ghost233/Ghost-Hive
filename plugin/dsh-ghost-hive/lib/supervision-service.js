@@ -231,15 +231,19 @@ export function createSupervisionService({
     if (!fresh) return false
     if (isDeepStrictEqual(previous, fresh)) return true
     const progress = previous.evidenceContext.progress
-    const last = progress.tests.at(-1)
-    if (!last?.head || !Number.isSafeInteger(last.callSeq) || !Number.isSafeInteger(delivery?.userSeq) || delivery.endSeq != null) return false
+    if (delivery?.status !== 'accepted' || delivery.sessionId !== previous.sessionId
+      || !Number.isSafeInteger(delivery.userSeq) || delivery.endSeq != null) return false
     const tests = fresh.evidenceContext.progress.tests
-    const index = tests.findIndex(test => test.callSeq === last.callSeq)
-    if (index < 0 || index === tests.length - 1) return false
-    let seq = Math.max(last.callSeq, delivery.userSeq)
-    const added = tests.slice(index + 1)
+    const last = progress.tests.at(-1)
+    // With no earlier receipt, the first native run anchors the commit for this batch.
+    const head = last ? last.head : tests[0]?.head
+    if (!head || (last && !Number.isSafeInteger(last.callSeq))) return false
+    const start = last ? tests.findIndex(test => test.callSeq === last.callSeq) + 1 : 0
+    if ((last && start === 0) || start === tests.length) return false
+    let seq = Math.max(last?.callSeq ?? 0, delivery.userSeq)
+    const added = tests.slice(start)
     for (const test of added) {
-      if (test.head !== last.head || !Number.isSafeInteger(test.callSeq) || test.callSeq <= seq) return false
+      if (test.head !== head || !Number.isSafeInteger(test.callSeq) || test.callSeq <= seq) return false
       seq = test.callSeq
     }
     const expected = structuredClone(previous)
