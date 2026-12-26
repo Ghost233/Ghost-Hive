@@ -39,6 +39,15 @@ function makeRecord() {
   }
 }
 
+test('exchange routing uses the current execution space, never the previous ticket or a guessed ID', () => {
+  const prompt = record => buildDispatchPrompt({ record: { ...makeRecord(), ...record }, deliveryId: 'delivery-space', intake: makeIntake() })
+  const current = prompt({ spaceId: 'space-current', lastReuse: { fromIssueKey: 'acme-org/service#21', spaceId: 'space-previous' } })
+  assert.match(current, /hive_exchange.*spaceId=space-current/)
+  assert.doesNotMatch(current, /spaceId=space-previous|spaceId=space-206/)
+  assert.match(prompt({}), /hive_list_spaces.*spaceId/)
+  assert.doesNotMatch(prompt({}), /spaceId=(?:null|undefined|space-206)/)
+})
+
 test('#206 dispatch wake envelope lets the executor locate original ticket, worktree, evidence entry, recipient and role Skill', () => {
   const intake = makeIntake()
   const prompt = buildDispatchPrompt({ record: makeRecord(), deliveryId: 'delivery-206', instruction: '开始本单。', intake })
