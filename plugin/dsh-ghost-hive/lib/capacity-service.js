@@ -1266,8 +1266,13 @@ export function createCapacityService(ctx, deps, config = {}) {
   // Sync every managed record (not just the one that fired) so the native barrier,
   // which settles slightly after turn/end, is reliably observed. A short delayed
   // retry catches the join after the last event of a round without any daemon.
+  // Coalesce activity that arrives during a scan. The captured state may predate
+  // the final turn/end even after the delayed retry has fired.
+  let syncPending = false
   function syncAllManaged() {
-    if (syncing) return
+    if (disposed || !gateOpen()) return
+    if (syncing) { syncPending = true; return }
+    syncPending = false
     syncing = true
     ;(async () => {
       try {
@@ -1276,6 +1281,7 @@ export function createCapacityService(ctx, deps, config = {}) {
         }
       } finally {
         syncing = false
+        if (syncPending) syncAllManaged()
       }
     })().catch(() => {})
   }
@@ -1283,7 +1289,7 @@ export function createCapacityService(ctx, deps, config = {}) {
     if (disposed || !gateOpen()) { if (!gateOpen()) block('capacity-settle'); return }
     if (!sessionManaged(sessionId)) return
     syncAllManaged()
-    const timer = setTimeout(() => { retryTimers.delete(timer); if (!disposed && !syncing) syncAllManaged() }, 400)
+    const timer = setTimeout(() => { retryTimers.delete(timer); syncAllManaged() }, 400)
     retryTimers.add(timer)
     timer.unref?.()
   }

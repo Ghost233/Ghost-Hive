@@ -761,6 +761,35 @@ test('#163 dependency gate: an authorized confirmed dependent creates no executo
   }
   assert.equal(f.executionStore.list().length, 2)
 })
+test('a turn ending during a slow seat scan gets one fresh quiescence check after the retry window', async t => {
+  const f = await setup(t, { capacity: 1 })
+  const refs = ['acme-org/service-alpha#95']
+  const batch = await f.runCoordinate(refs, '制定迭代计划：' + refs.join(' ') + '，并开工，协商')
+  f.controller.behavior.holdFor = request => f.executionStore.list().some(record => record.sessionId === request.sessionId)
+  await f.speak(batch.result, 'alpha', '正式接单。', { 95: { result: 'accepted' } })
+  f.completeTurn(batch.turn)
+  await f.waitStarted(['service-alpha#95'])
+  const read = () => f.executionStore.getByIssue(fullRepo('alpha'), 95)
+  const { sessionId } = read()
+  const state = f.controller.state.bind(f.controller)
+  let blocked = false
+  f.controller.state = async request => {
+    const snapshot = await state(request)
+    if (!blocked && request.sessionId === sessionId && snapshot.running) {
+      blocked = true
+      assert.ok(f.controller.finishTurn(sessionId))
+      await sleep(650) // the stale read outlives both the event and its 400ms retry
+    }
+    return snapshot
+  }
+  f.emit(sessionId, 'step/end', { turn: 1, step: 1 })
+  for (let i = 0; i < 40 && read().seats.at(-1).status === 'held'; i++) await sleep(100)
+  assert.equal(blocked, true)
+  assert.equal(read().seats.at(-1).status, 'released')
+  assert.equal(read().seats.at(-1).releaseCount, 1)
+  assert.equal(f.controller.calls.prompted.filter(p => p.sessionId === sessionId).length, 1)
+})
+
 test('declared exclusive resource serializes only its holders and releases on native settlement', async t => {
   const f = await setup(t, { capacity: 2, issues: {
     95: { bodyExcerpt: '互斥资源：text-maintainer' },
