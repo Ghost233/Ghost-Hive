@@ -70,14 +70,21 @@ function makeHost(t, options = {}) {
   const agents = new Map()
   const calls = { create: [], selectModel: [], prompt: [], preset: [], injected: [], compactNow: [], rename: [] }
   let sessionCounter = 0
+  const sessions = new Map([['exec-session', { id: 'exec-session', events: [{ seq: 1, type: 'turn/start', data: {} }, { seq: 2, type: 'turn/end', data: {} }] }]])
+  const append = (session, type, data = {}) => { const seq = (session.events.at(-1)?.seq ?? 0) + 1; session.events.push({ seq, type, data }) }
   const addAgent = (id, status = 'idle') => {
-    const agent = { id, session: { id }, status, inject(message) { calls.injected.push({ sessionId: id, message: clone(message) }) } }
+    const agent = { id, session: { id }, status, inject(message) {
+      calls.injected.push({ sessionId: id, message: clone(message) })
+      if (options.injectNoop === true) return
+      if (typeof options.dropInjectEvent === 'function' && options.dropInjectEvent(calls.injected.length, id, message)) return
+      if (!sessions.has(id)) sessions.set(id, { id, events: [] })
+      append(sessions.get(id), 'agent/inbox/spliced', { inserted: [clone(message)] })
+    } }
     agents.set(id, agent)
+    if (!sessions.has(id)) sessions.set(id, { id, events: [] })
     return agent
   }
   for (const id of ['exec-session', 'exec-current', 'owner-session', 'manager-session', 'reviewer-session']) addAgent(id)
-  const sessions = new Map([['exec-session', { id: 'exec-session', events: [{ seq: 1, type: 'turn/start', data: {} }, { seq: 2, type: 'turn/end', data: {} }] }]])
-  const append = (session, type, data = {}) => { const seq = (session.events.at(-1)?.seq ?? 0) + 1; session.events.push({ seq, type, data }) }
   let diagnosisAttempt = 0
   let supervisorAttempt = 0
   const replyFor = (kind, attempt, request) => {
@@ -104,6 +111,8 @@ function makeHost(t, options = {}) {
       return { selected: { provider: request.provider, model: request.model } }
     },
     async events({ address: { sessionId } }) {
+      const eventsFailure = typeof options.eventsFail === 'function' ? options.eventsFail({ sessionId }) : options.eventsFail
+      if (eventsFailure) throw new Error('session log unavailable')
       const session = sessions.get(sessionId)
       if (!session) throw Object.assign(new Error('session not found'), { code: 'session/not-found' })
       return { records: clone(session.events).map(event => ({ type: 'event', event })), hasMore: false }
@@ -114,6 +123,9 @@ function makeHost(t, options = {}) {
       const kind = text.includes('[HIVE-DIAGNOSIS]') ? 'diagnosis' : text.includes('[HIVE-SUPERVISION]') ? 'supervision' : 'other'
       const session = sessions.get(request.sessionId)
       const agent = agents.get(request.sessionId)
+      if (options.omitPromptReceipt !== true) {
+        append(session, 'agent/inbox/spliced', { inserted: [{ id: 'prompt-' + calls.prompt.length, role: 'user', content: request.content, source: { kind: 'user', rpcId: request.requestId } }] })
+      }
       if (kind === 'diagnosis') {
         diagnosisAttempt += 1
         append(session, 'turn/start')
@@ -181,13 +193,14 @@ function makeHost(t, options = {}) {
     timeoutMs: options.timeoutMs ?? 500,
     pollMs: 2,
     now: () => 1000,
+    isPaused: options.isPaused,
   })
   const deviation = (findings = ['REQ-001 requires a test but src/feature.js has none.'], extra = {}) => ({
     ok: true, status: 'online', advice: 'VERDICT=deviation', findings: [], ...extra,
     native: { status: 'deviation', rawVerdict: 'deviation', findings, response: 'VERDICT=deviation', sessionId: 'supervisor-1', ...(extra.native ?? {}) },
   })
   const aligned = () => ({ ok: true, status: 'online', advice: 'VERDICT=aligned', findings: [], native: { status: 'aligned', rawVerdict: 'aligned', findings: [], response: 'VERDICT=aligned', sessionId: 'supervisor-1' } })
-  return { root, stateDir, base, workspace, registry, agents, calls, controller, nativeServices, executionStore, reviewStore, hiveStore, diagnosisStore, diagnosis, targetInput: base.targetInput, task: base.task, deviation, aligned, setLatestExecution: value => { latestExecution = value }, setReview: value => { review = value }, setSpace: value => { space = value } }
+  return { root, stateDir, options, base, workspace, registry, agents, calls, controller, nativeServices, executionStore, reviewStore, hiveStore, diagnosisStore, diagnosis, targetInput: base.targetInput, task: base.task, deviation, aligned, addAgent, setLatestExecution: value => { latestExecution = value }, setReview: value => { review = value }, setSpace: value => { space = value } }
 }
 
 test('supervisor and Sol diagnostician use separate read-only role skills and never claim authority to write or approve', () => {
@@ -303,6 +316,9 @@ test('an ineffective correction escalates a completed no-solution diagnosis to t
   assert.equal(stored.classification.reason, 'correction-ineffective')
   assert.equal(stored.diagnosis.verdict, 'no-solution')
   assert.equal(stored.escalation.status, 'delivered')
+  assert.equal(stored.escalation.receipt.found, true)
+  assert.equal(stored.escalation.receipt.source, 'durable-log')
+  assert.equal(typeof stored.escalation.receipt.seq, 'number')
   assert.equal(sha(path.join(f.base.targetPath, 'src/feature.js')), before)
   // A repeated scan never duplicates an already delivered escalation.
   const third = await f.diagnosis.observeDeviation({ task: f.task, result: f.deviation(), targetInput: f.targetInput })
@@ -321,6 +337,10 @@ test('when the owner session is unavailable escalation falls back to the registe
   assert.equal(out.escalation.sessionId, 'manager-session')
   assert.equal(f.calls.injected.length, 1)
   assert.equal(f.calls.injected[0].sessionId, 'manager-session')
+  const managerStored = f.diagnosisStore.load().requests[out.requestId]
+  assert.equal(managerStored.escalation.status, 'delivered')
+  assert.equal(managerStored.escalation.receipt.found, true)
+  assert.equal(managerStored.escalation.receipt.source, 'durable-log')
   const target = resolveEscalationTarget({ store: f.hiveStore, spaceId: 'space-1', repoKey: REPO, intake: f.base.intake, intakes: [f.base.intake], workspaceRegistry: f.registry })
   assert.equal(target.role, 'space-manager')
 })
@@ -474,14 +494,19 @@ test('the production supervision scan wires native deviation into correction and
   const agents = new Map()
   const calls = { create: [], selectModel: [], prompt: [], preset: [], injected: [], compactNow: [] }
   let sessionCounter = 0
+  const sessions = new Map([['exec-session', { id: 'exec-session', events: [{ seq: 1, type: 'turn/start', data: {} }, { seq: 2, type: 'turn/end', data: {} }] }]])
+  const append = (session, type, data = {}) => { const seq = (session.events.at(-1)?.seq ?? 0) + 1; session.events.push({ seq, type, data }) }
   const addAgent = id => {
-    const agent = { id, session: { id }, status: 'idle', inject(message) { calls.injected.push({ sessionId: id, message: clone(message) }) } }
+    const agent = { id, session: { id }, status: 'idle', inject(message) {
+      calls.injected.push({ sessionId: id, message: clone(message) })
+      if (!sessions.has(id)) sessions.set(id, { id, events: [] })
+      append(sessions.get(id), 'agent/inbox/spliced', { inserted: [clone(message)] })
+    } }
     agents.set(id, agent)
+    if (!sessions.has(id)) sessions.set(id, { id, events: [] })
     return agent
   }
   for (const id of ['exec-session', 'owner-session', 'manager-session']) addAgent(id)
-  const sessions = new Map([['exec-session', { id: 'exec-session', events: [{ seq: 1, type: 'turn/start', data: {} }, { seq: 2, type: 'turn/end', data: {} }] }]])
-  const append = (session, type, data = {}) => { const seq = (session.events.at(-1)?.seq ?? 0) + 1; session.events.push({ seq, type, data }) }
   const controller = {
     async create(request) {
       calls.create.push(clone(request))
@@ -497,6 +522,7 @@ test('the production supervision scan wires native deviation into correction and
       calls.prompt.push(clone(request))
       const text = request.content?.[0]?.text ?? ''
       const session = sessions.get(request.sessionId)
+      append(session, 'agent/inbox/spliced', { inserted: [{ id: 'prompt-' + calls.prompt.length, role: 'user', content: request.content, source: { kind: 'user', rpcId: request.requestId } }] })
       append(session, 'turn/start')
       const kind = text.includes('[HIVE-DIAGNOSIS]') ? 'diagnosis' : 'supervision'
       append(session, 'tool/call', { callId: 'call-' + calls.prompt.length, name: 'read', arguments: { file_path: 'src/feature.js' } })
@@ -567,6 +593,248 @@ test('the production supervision scan wires native deviation into correction and
   assert.equal(calls.injected[0].sessionId, 'exec-session')
   assert.match(calls.injected[0].message.content[0].text, /\[HIVE-DIAGNOSIS-FIX/)
   assert.equal(sha(path.join(base.targetPath, 'src/feature.js')), base.feature)
+})
+
+for (const change of ['pause', 'handover', 'review']) {
+  test(`correction checks ${change} again after resolving the target agent`, async t => {
+    let paused = false
+    const f = makeHost(t, { isPaused: () => paused })
+    const get = f.agents.get.bind(f.agents)
+    f.agents.get = id => {
+      if (id === 'exec-session') {
+        if (change === 'pause') paused = true
+        if (change === 'handover') f.setLatestExecution({ ...f.base.record, sessionId: 'exec-current' })
+        if (change === 'review') f.setReview({ status: 'in-review' })
+      }
+      return get(id)
+    }
+    const result = await f.diagnosis.observeDeviation({ task: f.task, result: f.deviation(), targetInput: f.targetInput })
+    assert.equal(f.calls.injected.some(call => call.sessionId === 'exec-session'), false)
+    assert.equal(result.status, 'correction-pending')
+  })
+}
+
+test('correction stays pending without a durable inbox receipt, then retries the same notice and verifies the real delivery', async t => {
+  const f = makeHost(t)
+  f.options.injectNoop = true
+  const findings = ['REQ-001 requires a test but src/feature.js has none.']
+  const first = await f.diagnosis.observeDeviation({ task: f.task, result: f.deviation(), targetInput: f.targetInput })
+  assert.equal(first.action, 'correction')
+  assert.equal(first.status, 'correction-pending')
+  assert.equal(first.reason, 'receipt-not-found')
+  assert.equal(f.calls.injected.length, 1)
+  assert.equal(f.calls.create.length, 0)
+  assert.equal(f.calls.prompt.length, 0)
+  assert.equal(f.calls.selectModel.length, 0, 'an ordinary correction notice must not start a model turn')
+  const pending = f.diagnosisStore.load().requests[first.requestId]
+  assert.equal(pending.status, 'correction-pending')
+  assert.equal(pending.correction.status, 'pending')
+  assert.equal(pending.correction.error, 'receipt-not-found')
+  assert.equal(pending.correction.receipt.found, false)
+  const noticeId = pending.correction.noticeId
+  assert.ok(noticeId)
+
+  f.options.injectNoop = false
+  const second = await f.diagnosis.observeDeviation({ task: f.task, result: f.deviation(findings), targetInput: f.targetInput })
+  assert.equal(second.requestId, first.requestId, 'retry keeps the same logical request')
+  assert.equal(second.status, 'corrected')
+  assert.equal(f.calls.injected.length, 2)
+  assert.equal(f.calls.injected[1].sessionId, 'exec-session')
+  assert.equal(f.calls.injected[1].message.id, noticeId, 'retry reuses the notice identity instead of creating a second logical notice')
+  assert.equal(f.calls.create.length, 0)
+  assert.equal(f.calls.prompt.length, 0)
+  const stored = f.diagnosisStore.load().requests[first.requestId]
+  assert.equal(stored.correction.status, 'delivered')
+  assert.equal(stored.correction.receipt.found, true)
+  assert.equal(stored.correction.receipt.source, 'durable-log')
+  assert.equal(typeof stored.correction.receipt.seq, 'number')
+  assert.ok(stored.correction.verifiedAt)
+})
+
+test('correction whose native log cannot be read stays pending, then reconciles the original receipt without reinjecting', async t => {
+  const f = makeHost(t, { eventsFail: ({ sessionId }) => sessionId === 'exec-session' })
+  const first = await f.diagnosis.observeDeviation({ task: f.task, result: f.deviation(), targetInput: f.targetInput })
+  assert.equal(first.status, 'correction-pending')
+  assert.equal(first.reason, 'receipt-unreadable')
+  assert.equal(f.calls.injected.length, 1)
+  const pending = f.diagnosisStore.load().requests[first.requestId]
+  const noticeId = pending.correction.noticeId
+  assert.equal(pending.correction.receipt.found, false)
+  assert.equal(pending.correction.receipt.unreadable, true)
+
+  f.options.eventsFail = null
+  const second = await f.diagnosis.observeDeviation({ task: f.task, result: f.deviation(), targetInput: f.targetInput })
+  assert.equal(second.status, 'corrected')
+  assert.equal(f.calls.injected.length, 1, 'the already injected notice is reconciled from the real log, never sent twice')
+  const stored = f.diagnosisStore.load().requests[first.requestId]
+  assert.equal(stored.correction.noticeId, noticeId)
+  assert.equal(stored.correction.receipt.found, true)
+  assert.equal(stored.correction.receipt.source, 'durable-log')
+})
+
+test('complex deviation records the native prompt, turn and read receipts; concurrent duplicate requests reuse one independent Sol session', async t => {
+  const f = makeHost(t)
+  const findings = ['REQ-001 missing test', 'REQ-002 error handling is absent']
+  const request = () => ({ task: f.task, result: f.deviation(findings), targetInput: f.targetInput })
+  const [first, second] = await Promise.all([f.diagnosis.observeDeviation(request()), f.diagnosis.observeDeviation(request())])
+  assert.equal(first.status, 'fix-requested')
+  assert.equal(second.status, 'fix-requested')
+  assert.equal(second.requestId, first.requestId)
+  assert.equal(f.calls.create.length, 1, 'duplicate requests must never start a second Sol session')
+  assert.equal(f.calls.prompt.length, 1, 'duplicate requests must never send a second diagnosis prompt')
+  assert.equal(f.calls.injected.length, 1)
+  assert.equal(f.calls.injected[0].sessionId, 'exec-session')
+  const solSession = f.calls.prompt[0].sessionId
+  assert.notEqual(solSession, 'exec-session')
+  assert.notEqual(solSession, 'owner-session')
+  assert.notEqual(solSession, 'manager-session')
+  assert.ok(!f.calls.prompt.some(item => item.sessionId === 'exec-session'), 'diagnosis never replaces execution')
+  const stored = f.diagnosisStore.load().requests[first.requestId]
+  assert.equal(stored.diagnosis.sessionId, solSession)
+  assert.equal(stored.diagnosis.lastAttempt.receipt.prompt.found, true)
+  assert.equal(stored.diagnosis.lastAttempt.receipt.prompt.source, 'durable-log')
+  assert.equal(stored.diagnosis.lastAttempt.receipt.prompt.rpcId, f.calls.prompt[0].requestId)
+  assert.equal(typeof stored.diagnosis.lastAttempt.receipt.prompt.seq, 'number')
+  assert.equal(typeof stored.diagnosis.lastAttempt.receipt.turnEndSeq, 'number')
+  assert.ok(stored.diagnosis.lastAttempt.receipt.turnEndSeq > stored.diagnosis.lastAttempt.receipt.prompt.seq)
+  assert.deepEqual(stored.diagnosis.evidenceFiles, ['src/feature.js'])
+  assert.equal(stored.route.status, 'delivered')
+  assert.equal(stored.route.receipt.found, true)
+  assert.equal(stored.route.receipt.source, 'durable-log')
+  assert.equal(stored.route.noticeId, f.calls.injected[0].message.id)
+})
+
+test('a completed-looking diagnosis turn without its real native prompt receipt is never accepted', async t => {
+  const f = makeHost(t, { omitPromptReceipt: true })
+  const out = await f.diagnosis.observeDeviation({ task: f.task, result: f.deviation(['REQ-001 missing test', 'REQ-002 error handling is absent']), targetInput: f.targetInput })
+  assert.equal(out.action, 'diagnosis')
+  assert.equal(out.status, 'diagnosis-pending')
+  assert.equal(out.reason, 'diagnosis-prompt-receipt-unverified')
+  assert.equal(f.calls.injected.length, 0, 'an unverified diagnosis cannot be routed or escalated')
+  assert.equal(f.calls.create.length, 1)
+  assert.equal(f.calls.prompt.length, 1)
+  const stored = f.diagnosisStore.load().requests[out.requestId]
+  assert.equal(stored.status, 'awaiting-diagnosis')
+  assert.equal(stored.diagnosis.lastAttempt.verdict, null)
+  assert.equal(stored.diagnosis.lastAttempt.receipt.prompt.found, false)
+  assert.equal(stored.escalation, null)
+  assert.equal(stored.route, null)
+})
+
+test('a completed solution stays fix-pending while the executor cannot receive it, then delivers with a real receipt without restarting Sol', async t => {
+  const f = makeHost(t)
+  const findings = ['REQ-001 missing test', 'REQ-002 error handling is absent']
+  const call = () => f.diagnosis.observeDeviation({ task: f.task, result: f.deviation(findings), targetInput: f.targetInput })
+  f.agents.get('exec-session').status = 'running'
+  const first = await call()
+  assert.equal(first.status, 'fix-pending')
+  assert.equal(first.reason, 'session-busy')
+  assert.equal(f.calls.create.length, 1)
+  assert.equal(f.calls.prompt.length, 1)
+  assert.equal(f.calls.injected.length, 0)
+  let stored = f.diagnosisStore.load().requests[first.requestId]
+  assert.equal(stored.status, 'fix-pending')
+  assert.equal(stored.route.status, 'pending')
+  assert.equal(stored.route.error, 'session-busy')
+  assert.equal(stored.diagnosis.verdict, 'solution')
+
+  const stillBusy = await call()
+  assert.equal(stillBusy.status, 'fix-pending')
+  assert.equal(f.calls.create.length, 1)
+  assert.equal(f.calls.prompt.length, 1)
+
+  f.agents.get('exec-session').status = 'idle'
+  const delivered = await call()
+  assert.equal(delivered.requestId, first.requestId)
+  assert.equal(delivered.status, 'fix-requested')
+  assert.equal(f.calls.create.length, 1, 'retrying conclusion delivery never starts another Sol session')
+  assert.equal(f.calls.prompt.length, 1, 'retrying conclusion delivery never sends another diagnosis prompt')
+  assert.equal(f.calls.injected.length, 1)
+  assert.equal(f.calls.injected[0].sessionId, 'exec-session')
+  stored = f.diagnosisStore.load().requests[first.requestId]
+  assert.equal(stored.route.status, 'delivered')
+  assert.equal(stored.route.receipt.found, true)
+  assert.equal(stored.route.receipt.source, 'durable-log')
+  assert.equal(stored.route.noticeId, f.calls.injected[0].message.id)
+
+  const again = await call()
+  assert.equal(again.status, 'fix-requested')
+  assert.equal(f.calls.injected.length, 1, 'already delivered conclusions are never replayed')
+  assert.equal(f.calls.prompt.length, 1)
+})
+
+test('no-solution escalation stays pending until the owner receives a durable receipt, then retries the same logical notice exactly once', async t => {
+  const f = makeHost(t, {
+    diagnosisReply: 'DIAGNOSIS=no-solution\nCAUSE=Product contract is contradictory.\nEVIDENCE=read src/feature.js',
+    dropInjectEvent: count => count === 1,
+  })
+  const findings = ['REQ-001 missing test', 'REQ-002 error handling is absent']
+  const call = () => f.diagnosis.observeDeviation({ task: f.task, result: f.deviation(findings), targetInput: f.targetInput })
+  const first = await call()
+  assert.equal(first.status, 'escalation-pending')
+  assert.equal(first.reason, 'receipt-not-found')
+  assert.equal(f.calls.injected.length, 1)
+  assert.equal(f.calls.injected[0].sessionId, 'owner-session')
+  const pending = f.diagnosisStore.load().requests[first.requestId]
+  const noticeId = pending.escalation.noticeId
+  assert.ok(noticeId)
+  assert.equal(pending.escalation.targetRole, 'repo-owner')
+  assert.equal(pending.escalation.status, 'pending')
+  assert.equal(pending.escalation.receipt.found, false)
+  assert.equal(pending.route, null)
+
+  const second = await call()
+  assert.equal(second.requestId, first.requestId)
+  assert.equal(second.status, 'escalated')
+  assert.equal(f.calls.create.length, 1)
+  assert.equal(f.calls.prompt.length, 1)
+  assert.equal(f.calls.injected.length, 2)
+  assert.equal(f.calls.injected[1].sessionId, 'owner-session')
+  assert.equal(f.calls.injected[1].message.id, noticeId)
+  const stored = f.diagnosisStore.load().requests[first.requestId]
+  assert.equal(stored.escalation.status, 'delivered')
+  assert.equal(stored.escalation.targetRole, 'repo-owner')
+  assert.equal(stored.escalation.sessionId, 'owner-session')
+  assert.equal(stored.escalation.receipt.found, true)
+  assert.equal(stored.escalation.receipt.source, 'durable-log')
+  assert.equal(typeof stored.escalation.receipt.seq, 'number')
+
+  const third = await call()
+  assert.equal(third.status, 'escalated')
+  assert.equal(f.calls.injected.length, 2, 'the owner escalation is never duplicated after verified delivery')
+  assert.equal(f.calls.prompt.length, 1, 'repeated observation never restarts Sol')
+  assert.equal(f.calls.create.length, 1)
+})
+
+test('overall pause and paused spaces block correction and diagnosis before any model call or notice', async t => {
+  let paused = true
+  const f = makeHost(t, { isPaused: () => paused })
+  const findings = ['REQ-001 missing test', 'REQ-002 error handling is absent']
+  const call = () => f.diagnosis.observeDeviation({ task: f.task, result: f.deviation(findings), targetInput: f.targetInput })
+  const overall = await call()
+  assert.equal(overall.status, 'paused')
+  assert.equal(overall.action, 'none')
+  assert.equal(f.calls.create.length, 0)
+  assert.equal(f.calls.prompt.length, 0)
+  assert.equal(f.calls.injected.length, 0)
+  assert.equal(Object.keys(f.diagnosisStore.load().requests).length, 0)
+
+  paused = false
+  const active = f.hiveStore.getSpace('space-1')
+  f.setSpace({ ...active, lifecycle: { state: 'paused', since: '2026-12-21T10:00:00.000Z', reason: 'user' } })
+  const spacePaused = await call()
+  assert.equal(spacePaused.status, 'paused')
+  assert.equal(spacePaused.action, 'none')
+  assert.equal(f.calls.create.length, 0)
+  assert.equal(f.calls.prompt.length, 0)
+  assert.equal(f.calls.injected.length, 0)
+  assert.equal(Object.keys(f.diagnosisStore.load().requests).length, 0)
+
+  f.setSpace(active)
+  const resumed = await call()
+  assert.equal(resumed.status, 'fix-requested')
+  assert.equal(f.calls.create.length, 1)
+  assert.equal(f.calls.prompt.length, 1)
 })
 
 function evidenceFixture(t) {

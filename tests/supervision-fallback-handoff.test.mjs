@@ -7,6 +7,7 @@ import { apply } from '../plugin/dsh-ghost-hive/index.js'
 import { getHostEntry } from '../plugin/dsh-ghost-hive/lib/host-registry.js'
 import { createSupervisionService } from '../plugin/dsh-ghost-hive/lib/supervision-service.js'
 import { createDiagnosisService } from '../plugin/dsh-ghost-hive/lib/diagnosis.js'
+import { buildManagedSupervisionTarget } from '../plugin/dsh-ghost-hive/lib/supervision-session.js'
 import { resumeFixture } from '../scripts/hive-supervis-probe/resume-fixture.mjs'
 import { explicitSupervisionAnomalies } from '../plugin/dsh-ghost-hive/lib/supervisor.js'
 
@@ -61,10 +62,20 @@ function createNativeHost() {
   const calls = { create: [], selectModel: [], prompt: [], preset: [], injected: [] }
   let counter = 0
   let supervisionResponder = null
+  let diagnosisResponder = null
+  const append = (session, type, data = {}) => {
+    const seq = (session.events.at(-1)?.seq ?? 0) + 1
+    session.events.push({ seq, type, data })
+  }
   const addWorkspace = workspace => { workspaceList.push(workspace); return workspace }
   const addAgent = id => {
-    const agent = { id, session: { id }, status: 'idle', inject(message) { calls.injected.push({ sessionId: id, message: clone(message) }) } }
+    const agent = { id, session: { id }, status: 'idle', inject(message) {
+      calls.injected.push({ sessionId: id, message: clone(message) })
+      if (!sessions.has(id)) sessions.set(id, { id, events: [] })
+      append(sessions.get(id), 'agent/inbox/spliced', { inserted: [clone(message)] })
+    } }
     agents.set(id, agent)
+    if (!sessions.has(id)) sessions.set(id, { id, events: [] })
     return agent
   }
   const addSession = (id, workspace) => {
@@ -76,10 +87,6 @@ function createNativeHost() {
   }
   addAgent('owner-session')
   addAgent('manager-session')
-  const append = (session, type, data = {}) => {
-    const seq = (session.events.at(-1)?.seq ?? 0) + 1
-    session.events.push({ seq, type, data })
-  }
   const emitRead = (session, callId, text) => {
     append(session, 'tool/call', { callId, name: 'read', arguments: { file_path: 'src/feature.js' } })
     append(session, 'tool/result', { callId, message: { toolCallId: callId, isError: false, content: [{ type: 'text', text }] } })
@@ -105,6 +112,7 @@ function createNativeHost() {
       const session = sessions.get(request.sessionId)
       const workspace = workspaceList.find(item => item.sessionIds.includes(request.sessionId))
       const source = fs.readFileSync(path.join(workspace.path, 'src/feature.js'), 'utf8')
+      append(session, 'agent/inbox/spliced', { inserted: [{ id: 'prompt-' + calls.prompt.length, role: 'user', content: request.content, source: { kind: 'user', rpcId: request.requestId } }] })
       if (text.includes('[HIVE-SUPERVISION]')) {
         if (supervisionResponder) {
           const decision = await supervisionResponder({ sessionId: request.sessionId, text })
@@ -119,6 +127,15 @@ function createNativeHost() {
         emitRead(session, 'sup-read-' + calls.prompt.length, source)
         append(session, 'assistant/message', { message: { content: [{ type: 'text', text: 'VERDICT=deviation\nEVIDENCE=read src/feature.js\nFINDING=REQ-001 still lacks test evidence.' }] } })
         append(session, 'turn/end')
+        return { accepted: true }
+      }
+      if (diagnosisResponder) {
+        const decision = await diagnosisResponder({ sessionId: request.sessionId, text })
+        if (decision?.throwError) throw decision.throwError
+        append(session, 'turn/start')
+        emitRead(session, 'diag-read-' + calls.prompt.length, source)
+        append(session, 'assistant/message', { message: { content: [{ type: 'text', text: decision.reply }] } })
+        append(session, 'turn/end', { reason: { kind: decision.endKind ?? 'completed' } })
         return { accepted: true }
       }
       append(session, 'turn/start')
@@ -144,6 +161,7 @@ function createNativeHost() {
   return {
     workspaceList, registry, agents, sessions, calls, addWorkspace, addSession, services, controller,
     setSupervisionResponder: fn => { supervisionResponder = fn },
+    setDiagnosisResponder: fn => { diagnosisResponder = fn },
   }
 }
 
@@ -422,4 +440,179 @@ test('production entry: accidental offline hands only clear anomaly to Sol, Sol 
   const solPrompt = boot.host.calls.prompt.find(item => item.content?.[0]?.text?.includes('[HIVE-DIAGNOSIS]'))
   assert.equal(boot.host.calls.selectModel.find(item => item.sessionId === solPrompt.sessionId).provider, SOL_SELECTION.provider)
   assert.ok(boot.host.calls.selectModel.some(item => item.sessionId !== solPrompt.sessionId && item.provider === SUPERVISOR_SELECTION.provider && item.model === SUPERVISOR_SELECTION.model))
+})
+
+test('production entry: ordinary deviation correction reaches the original executor with a real inbox receipt and never starts Sol', async t => {
+  const boot = bootProduction(t, {
+    supervisorEnabled: true, supervisorProvider: SUPERVISOR_SELECTION.provider, supervisorModel: SUPERVISOR_SELECTION.model,
+    supervisorTimeoutMs: 1500, diagnosisTimeoutMs: 1500,
+    diagnosisProvider: SOL_SELECTION.provider, diagnosisModel: SOL_SELECTION.model,
+  })
+  const fx = buildTargetFixture(boot.root, { number: 91, anomaly: false })
+  boot.attach(fx)
+  boot.host.setSupervisionResponder(async () => ({ reply: 'VERDICT=deviation\nEVIDENCE=read src/feature.js\nFINDING=REQ-001 still lacks test evidence.' }))
+
+  boot.entry.capacityService.pause()
+  const paused = await boot.entry.supervision.scan('manual', { tasks: [fx.task] })
+  assert.equal(paused.skipped, 'overall-paused')
+  assert.equal(boot.host.calls.prompt.length, 0, 'overall pause blocks both patrol and diagnosis model calls')
+  assert.equal(boot.host.calls.injected.length, 0)
+  assert.equal(boot.entry.diagnosis.requests().length, 0)
+  await boot.entry.capacityService.resume()
+
+  const scan = await boot.entry.supervision.scan('manual', { tasks: [fx.task] })
+  assert.equal(scan.checked[0].status, 'online')
+  assert.equal(scan.checked[0].diagnosis.action, 'correction')
+  assert.equal(scan.checked[0].diagnosis.status, 'corrected')
+  assert.equal(countPrompts(boot.host.calls, '[HIVE-DIAGNOSIS]'), 0, 'ordinary omission never starts independent Sol')
+  assert.equal(countPrompts(boot.host.calls, '[HIVE-SUPERVISION]'), 1)
+  assert.equal(boot.host.calls.create.length, 1, 'only the read-only supervisor session is created')
+  assert.equal(boot.host.calls.selectModel.length, 1)
+  assert.equal(boot.host.calls.selectModel[0].provider, SUPERVISOR_SELECTION.provider)
+  assert.equal(boot.host.calls.selectModel[0].model, SUPERVISOR_SELECTION.model)
+  assert.equal(boot.host.calls.selectModel.some(item => item.model === SOL_SELECTION.model), false)
+  assert.equal(boot.host.calls.preset.some(item => item.sessionId === fx.record.sessionId), false, 'correction does not change executor permissions')
+  assert.equal(boot.host.calls.injected.length, 1)
+  assert.equal(boot.host.calls.injected[0].sessionId, fx.record.sessionId)
+  const injected = boot.host.calls.injected[0].message
+  assert.ok(injected.source.kind === 'hive-deviation-correction')
+  assert.match(injected.content[0].text, /\[HIVE-DEVIATION-CORRECT/)
+  const execEvents = boot.host.sessions.get(fx.record.sessionId).events
+  const spliced = execEvents.find(event => event.type === 'agent/inbox/spliced' && event.data?.inserted?.some(message => message.id === injected.id))
+  assert.ok(spliced, 'the executor native log holds the durable inbox splice receipt')
+  assert.equal(execEvents.some(event => event.type === 'turn/start' || event.type === 'user/message'), false, 'notice is non-waking and does not replace execution')
+  const stored = boot.entry.diagnosis.requests().find(item => item.issueKey === fx.record.issueKey)
+  assert.equal(stored.status, 'corrected')
+  assert.equal(stored.correction.status, 'delivered')
+  assert.equal(stored.correction.noticeId, injected.id)
+  assert.equal(stored.correction.receipt.found, true)
+  assert.equal(stored.correction.receipt.source, 'durable-log')
+  assert.equal(stored.correction.receipt.seq, spliced.seq)
+})
+
+test('production entry: complex deviation records real Sol prompt/turn/read receipts, delivers fix to the executor, and duplicate scans never restart Sol', async t => {
+  const boot = bootProduction(t, {
+    supervisorEnabled: true, supervisorProvider: SUPERVISOR_SELECTION.provider, supervisorModel: SUPERVISOR_SELECTION.model,
+    supervisorTimeoutMs: 1500, diagnosisTimeoutMs: 1500,
+    diagnosisProvider: SOL_SELECTION.provider, diagnosisModel: SOL_SELECTION.model,
+  })
+  const fx = buildTargetFixture(boot.root, { number: 92, anomaly: false })
+  boot.attach(fx)
+  const original = fs.readFileSync(path.join(fx.targetPath, 'src/feature.js'), 'utf8')
+  boot.host.setSupervisionResponder(async () => ({ reply: 'VERDICT=deviation\nEVIDENCE=read src/feature.js\nFINDING=REQ-001 still lacks test evidence.\nFINDING=REQ-002 error handling is absent.' }))
+
+  const first = await boot.entry.supervision.scan('manual', { tasks: [fx.task] })
+  assert.equal(first.checked[0].diagnosis.status, 'fix-requested')
+  assert.equal(countPrompts(boot.host.calls, '[HIVE-DIAGNOSIS]'), 1)
+  assert.equal(countPrompts(boot.host.calls, '[HIVE-SUPERVISION]'), 1)
+  assert.equal(boot.host.calls.create.length, 2, 'one supervisor session plus one independent Sol session')
+  const solPrompt = boot.host.calls.prompt.find(item => item.content?.[0]?.text?.includes('[HIVE-DIAGNOSIS]'))
+  const supervisorPrompt = boot.host.calls.prompt.find(item => item.content?.[0]?.text?.includes('[HIVE-SUPERVISION]'))
+  assert.notEqual(solPrompt.sessionId, supervisorPrompt.sessionId)
+  assert.notEqual(solPrompt.sessionId, fx.record.sessionId)
+  assert.notEqual(solPrompt.sessionId, 'owner-session')
+  assert.ok(boot.host.calls.preset.some(item => item.sessionId === solPrompt.sessionId && item.preset === 'read-only'))
+  assert.ok(boot.host.calls.selectModel.some(item => item.sessionId === solPrompt.sessionId && item.provider === SOL_SELECTION.provider && item.model === SOL_SELECTION.model))
+  assert.ok(boot.host.calls.selectModel.some(item => item.sessionId === supervisorPrompt.sessionId && item.provider === SUPERVISOR_SELECTION.provider && item.model === SUPERVISOR_SELECTION.model))
+  assert.equal(boot.host.calls.injected.length, 1)
+  assert.equal(boot.host.calls.injected[0].sessionId, fx.record.sessionId)
+  const injected = boot.host.calls.injected[0].message
+  assert.match(injected.content[0].text, /\[HIVE-DIAGNOSIS-FIX/)
+  const execEvents = boot.host.sessions.get(fx.record.sessionId).events
+  const spliced = execEvents.find(event => event.type === 'agent/inbox/spliced' && event.data?.inserted?.some(message => message.id === injected.id))
+  assert.ok(spliced)
+  assert.equal(execEvents.some(event => event.type === 'turn/start' || event.type === 'user/message'), false, 'routing a conclusion does not take over execution')
+  const stored = boot.entry.diagnosis.requests().find(item => item.issueKey === fx.record.issueKey)
+  assert.equal(stored.status, 'fix-requested')
+  assert.equal(stored.diagnosis.sessionId, solPrompt.sessionId)
+  assert.equal(stored.diagnosis.lastAttempt.receipt.prompt.found, true)
+  assert.equal(stored.diagnosis.lastAttempt.receipt.prompt.source, 'durable-log')
+  assert.equal(stored.diagnosis.lastAttempt.receipt.prompt.rpcId, solPrompt.requestId)
+  assert.equal(typeof stored.diagnosis.lastAttempt.receipt.turnEndSeq, 'number')
+  assert.ok(stored.diagnosis.lastAttempt.receipt.turnEndSeq > stored.diagnosis.lastAttempt.receipt.prompt.seq)
+  assert.deepEqual(stored.diagnosis.evidenceFiles, ['src/feature.js'])
+  assert.equal(stored.route.status, 'delivered')
+  assert.equal(stored.route.noticeId, injected.id)
+  assert.equal(stored.route.receipt.found, true)
+  assert.equal(stored.route.receipt.source, 'durable-log')
+  assert.equal(stored.route.receipt.seq, spliced.seq)
+
+  const second = await boot.entry.supervision.scan('manual', { tasks: [fx.task] })
+  assert.equal(second.checked[0].diagnosis.status, 'fix-requested')
+  assert.equal(countPrompts(boot.host.calls, '[HIVE-DIAGNOSIS]'), 1, 'duplicate scan never restarts the Sol session or prompt')
+  assert.equal(boot.host.calls.create.length, 2)
+  assert.equal(boot.host.calls.injected.length, 1, 'the correction conclusion is never replayed')
+  assert.equal(boot.entry.diagnosis.requests().filter(item => item.issueKey === fx.record.issueKey).length, 1)
+  assert.equal(fs.readFileSync(path.join(fx.targetPath, 'src/feature.js'), 'utf8'), original, 'diagnosis never edits the executor worktree')
+})
+
+test('production entry: completed no-solution escalates to the registered owner with a durable receipt and duplicate scans do not restart Sol', async t => {
+  const boot = bootProduction(t, {
+    supervisorEnabled: true, supervisorProvider: SUPERVISOR_SELECTION.provider, supervisorModel: SUPERVISOR_SELECTION.model,
+    supervisorTimeoutMs: 1500, diagnosisTimeoutMs: 1500,
+    diagnosisProvider: SOL_SELECTION.provider, diagnosisModel: SOL_SELECTION.model,
+  })
+  const fx = buildTargetFixture(boot.root, { number: 93, anomaly: false })
+  boot.attach(fx)
+  const space = boot.entry.store.listSpaces()[0]
+  boot.entry.store.bindWorkspace({
+    spaceId: space.id, workspace: fx.workspace,
+    repoFacts: {
+      gitRoot: fx.targetPath, repoName: 'service',
+      remote: { name: 'origin', url: 'https://github.com/acme-org/service.git', host: 'github.com', owner: 'acme-org', repo: 'service' },
+      devBranch: { name: 'dev', source: 'remote', ref: 'refs/remotes/origin/dev', remote: 'origin' },
+      account: { status: 'verified', login: 'alice', host: 'github.com' },
+    },
+  })
+  boot.entry.store.setOwnerSession({ spaceId: space.id, sessionId: 'owner-session', workspaceId: fx.workspace.id })
+  boot.host.addSession('owner-session', fx.workspace)
+  boot.host.setSupervisionResponder(async () => ({ reply: 'VERDICT=deviation\nEVIDENCE=read src/feature.js\nFINDING=REQ-001 still lacks test evidence.\nFINDING=REQ-002 error handling is absent.' }))
+  boot.host.setDiagnosisResponder(async () => ({ reply: 'DIAGNOSIS=no-solution\nCAUSE=The product contract contradicts itself and needs an owner decision.\nEVIDENCE=read src/feature.js' }))
+
+  const first = await boot.entry.supervision.scan('manual', { tasks: [fx.task] })
+  assert.equal(first.checked[0].diagnosis.status, 'escalated')
+  assert.equal(first.checked[0].diagnosis.escalation.targetRole, 'repo-owner')
+  assert.equal(first.checked[0].diagnosis.escalation.sessionId, 'owner-session')
+  assert.equal(countPrompts(boot.host.calls, '[HIVE-DIAGNOSIS]'), 1)
+  assert.equal(boot.host.calls.injected.length, 1)
+  assert.equal(boot.host.calls.injected[0].sessionId, 'owner-session')
+  const injected = boot.host.calls.injected[0].message
+  assert.equal(injected.source.kind, 'hive-diagnosis-escalation')
+  assert.match(injected.content[0].text, /\[HIVE-DIAGNOSIS-ESCALATION/)
+  assert.match(injected.content[0].text, /targetRole=repo-owner/)
+  const ownerEvents = boot.host.sessions.get('owner-session').events
+  const spliced = ownerEvents.find(event => event.type === 'agent/inbox/spliced' && event.data?.inserted?.some(message => message.id === injected.id))
+  assert.ok(spliced, 'the escalation recipient native log holds the durable inbox splice receipt')
+  assert.equal(ownerEvents.some(event => event.type === 'turn/start' || event.type === 'user/message'), false, 'escalation is a non-waking notice, not an automatic model turn')
+  assert.equal(boot.host.calls.prompt.some(item => item.sessionId === 'owner-session'), false)
+  const stored = boot.entry.diagnosis.requests().find(item => item.issueKey === fx.record.issueKey)
+  assert.equal(stored.status, 'escalated')
+  assert.equal(stored.diagnosis.verdict, 'no-solution')
+  assert.equal(stored.escalation.targetRole, 'repo-owner')
+  assert.equal(stored.escalation.sessionId, 'owner-session')
+  assert.equal(stored.escalation.status, 'delivered')
+  assert.equal(stored.escalation.noticeId, injected.id)
+  assert.equal(stored.escalation.receipt.found, true)
+  assert.equal(stored.escalation.receipt.source, 'durable-log')
+  assert.equal(stored.escalation.receipt.seq, spliced.seq)
+  assert.equal(stored.route, null)
+
+  const targetInput = buildManagedSupervisionTarget({ record: fx.record, intake: fx.intake, worktree: fx.worktree, workspaceRegistry: boot.host.registry })
+  const repeatedResult = { ok: true, status: 'online', native: { status: 'deviation', rawVerdict: 'deviation', sessionId: first.checked[0].native.sessionId, findings: ['REQ-001 still lacks test evidence.', 'REQ-002 error handling is absent.'] } }
+  const second = await boot.entry.diagnosis.observeDeviation({ task: fx.task, result: repeatedResult, targetInput, review: null, intake: fx.intake })
+  assert.equal(second.status, 'escalated')
+  assert.equal(second.requestId, stored.id)
+  const reboot = bootProduction(t, {
+    supervisorEnabled: true, supervisorProvider: SUPERVISOR_SELECTION.provider, supervisorModel: SUPERVISOR_SELECTION.model,
+    supervisorTimeoutMs: 1500, diagnosisTimeoutMs: 1500,
+    diagnosisProvider: SOL_SELECTION.provider, diagnosisModel: SOL_SELECTION.model,
+  }, { root: boot.root, host: boot.host })
+  await resumeFixture(reboot.entry.lifecycle)
+  const afterRestart = await reboot.entry.diagnosis.observeDeviation({ task: fx.task, result: repeatedResult, targetInput, review: null, intake: fx.intake })
+  assert.equal(afterRestart.status, 'escalated')
+  assert.equal(afterRestart.requestId, stored.id)
+  assert.equal(countPrompts(boot.host.calls, '[HIVE-DIAGNOSIS]'), 1, 'duplicate scan never restarts Sol')
+  assert.equal(boot.host.calls.create.length, 2)
+  assert.equal(boot.host.calls.injected.length, 1, 'the owner escalation is never replayed after verified delivery')
+  assert.equal(boot.entry.diagnosis.requests().filter(item => item.issueKey === fx.record.issueKey).length, 1)
 })

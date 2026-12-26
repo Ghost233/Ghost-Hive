@@ -11,12 +11,13 @@ import { reviewIsActive } from './supervisor.js'
 import { allSpaceRepos, repositoryKey } from './multi-repo.js'
 import { roleSkillPrompt } from './role-skills.js'
 import { inspectFileReadEvidence } from './file-read-evidence.js'
+import { eventContainsRequest } from './routing/inflight.js'
 
 const RECORD_VERSION = 1
 const MAX_TEXT = 16_000
 const MAX_FINDINGS = 24
 const COMPLEX_KINDS = new Set(['fake-completion', 'overreach', 'deviation', 'consecutive-incomplete', 'stall-analysis-needed', 'stall-confirmed', 'unproductive-repeat'])
-const OPEN_STATUSES = new Set(['awaiting-diagnosis', 'corrected', 'fix-requested', 'escalated', 'escalation-pending'])
+const OPEN_STATUSES = new Set(['awaiting-diagnosis', 'corrected', 'correction-pending', 'fix-requested', 'fix-pending', 'escalated', 'escalation-pending'])
 
 export function openDiagnosisStore(filePath) {
   if (typeof filePath !== 'string' || filePath === '') throw new Error('dsh-ghost-hive: diagnosis store needs a path')
@@ -113,6 +114,62 @@ function messageText(message) {
   if (typeof content === 'string') return content
   if (!Array.isArray(content)) return ''
   return content.map(part => typeof part === 'string' ? part : (part?.type === 'text' ? part.text : '')).join('')
+}
+
+function noticeMatchesMessage(message, noticeId) {
+  if (!message || typeof message !== 'object' || !noticeId) return false
+  return message.id === noticeId || message.source?.rpcId === noticeId || message.source?.noticeId === noticeId
+}
+
+function findNoticeReceiptEvent(events, noticeId) {
+  for (const event of Array.isArray(events) ? events : []) {
+    if (event?.type === 'agent/inbox/spliced' && Array.isArray(event.data?.inserted) && event.data.inserted.some(message => noticeMatchesMessage(message, noticeId))) {
+      return event
+    }
+    if (event?.type === 'user/message') {
+      const candidates = [event.data, event.data?.message].filter(value => value && typeof value === 'object')
+      if (candidates.some(message => noticeMatchesMessage(message, noticeId))) return event
+    }
+  }
+  return null
+}
+
+function correctionNoticeText(request) {
+  const findings = Array.isArray(request?.findings) ? request.findings : []
+  return [
+    `[HIVE-DEVIATION-CORRECT issue=${request.issueKey} request=${request.id}]`,
+    '监督核实到普通遗漏，请原执行会话在当前工作树先纠偏（不改变原需求、权限或审查结论）：',
+    ...findings.slice(0, 8).map(item => `FINDING=${item}`),
+    '请重新核对验收标准与现场，落实修复并在完成后报告证据。',
+  ].join('\n')
+}
+
+function solutionNoticeText(request) {
+  const diagnosis = request?.diagnosis ?? {}
+  const actions = Array.isArray(diagnosis.actions) ? diagnosis.actions : []
+  const evidence = Array.isArray(diagnosis.evidence) ? diagnosis.evidence : []
+  const findings = Array.isArray(request?.findings) ? request.findings : []
+  return [
+    `[HIVE-DIAGNOSIS-FIX issue=${request.issueKey} request=${request.id} diagnosis=solution]`,
+    '独立只读诊断已完成，请当前有效执行会话核对并落实修复（诊断本身不改代码、授权或批准交付）：',
+    `CAUSE=${diagnosis.cause || '见诊断证据'}`,
+    `ACTION=${actions.join('; ') || diagnosis.action || ''}`,
+    `EVIDENCE=${evidence.join('; ') || (diagnosis.evidenceFiles ?? []).join(', ')}`,
+    ...findings.slice(0, 8).map(item => `FINDING=${item}`),
+  ].join('\n')
+}
+
+function escalationNoticeText(request, targetRole) {
+  const diagnosis = request?.diagnosis ?? {}
+  const evidence = Array.isArray(diagnosis.evidence) ? diagnosis.evidence : []
+  const findings = Array.isArray(request?.findings) ? request.findings : []
+  return [
+    `[HIVE-DIAGNOSIS-ESCALATION issue=${request.issueKey} request=${request.id} targetRole=${targetRole} diagnosis=no-solution]`,
+    '独立只读诊断已完成但无解（no-solution）。请负责人或主管核对并决定下一步；业务决定与授权交用户，诊断与监督不改代码、授权或批准交付。',
+    `CAUSE=${diagnosis.cause || '见诊断证据'}`,
+    `EVIDENCE=${evidence.join('; ') || (diagnosis.evidenceFiles ?? []).join(', ')}`,
+    ...findings.slice(0, 8).map(item => `FINDING=${item}`),
+  ].join('\n')
 }
 
 function canonical(value) {
@@ -235,24 +292,165 @@ export function createDiagnosisService({
     return { ok: true, sessionId, agent: await resolveAgent(sessionId) }
   }
 
-  async function injectNotice(sessionId, text, source) {
-    if (!sessionId) return { status: 'unavailable', error: 'session-unavailable', sessionId: null, at: iso() }
-    try {
-      const agent = await resolveAgent(sessionId)
-      if (!agent || typeof agent.inject !== 'function') return { status: 'unavailable', error: 'session-unavailable', sessionId, at: iso() }
-      if (typeof agent.status === 'string' && agent.status !== 'idle') return { status: 'pending', error: 'session-busy', sessionId, at: iso() }
-      agent.inject(noticeMessage([{ type: 'text', text }], source))
-      return { status: 'delivered', error: null, sessionId, at: iso() }
-    } catch (error) { return { status: 'unavailable', error: String(error?.message ?? error).slice(0, 500), sessionId, at: iso() } }
+  async function noticeReceipt(sessionId, noticeId, agent = null) {
+    const sessionRecord = servicesSession(sessionId)
+    const liveSession = agent?.session && typeof agent.session.snapshotEvents === 'function' ? agent.session : (sessionRecord && typeof sessionRecord.snapshotEvents === 'function' ? sessionRecord : null)
+    let liveReadable = false
+    if (liveSession) {
+      try {
+        const liveEvents = liveSession.snapshotEvents()
+        if (Array.isArray(liveEvents)) {
+          liveReadable = true
+          const hit = findNoticeReceiptEvent(liveEvents, noticeId)
+          if (hit) return { found: true, source: 'live-events', seq: hit.seq ?? null, checkedAt: iso() }
+        }
+      } catch { liveReadable = false }
+    }
+    const controller = native().sessionController
+    if (typeof controller?.events === 'function') {
+      try {
+        const events = await readSessionEvents(controller, sessionId, signalFor(Math.min(requestOptions.timeoutMs, 10_000)))
+        const hit = findNoticeReceiptEvent(events, noticeId)
+        if (hit) return { found: true, source: 'durable-log', seq: hit.seq ?? null, checkedAt: iso() }
+        return { found: false, readable: true, unreadable: false, liveReadable, checkedAt: iso() }
+      } catch {
+        return { found: false, readable: liveReadable, unreadable: !liveReadable, liveReadable, checkedAt: iso() }
+      }
+    }
+    return { found: false, readable: liveReadable, unreadable: !liveReadable, liveReadable, checkedAt: iso() }
+  }
+
+  function servicesSession(sessionId) {
+    try { return native().sessions?.get?.(sessionId) ?? null } catch { return null }
+  }
+
+  function noticeHold(request, field, sessionId) {
+    const { spaceId, repoKey, number } = request
+    if (isOverallPaused() || isSpacePaused(spaceId)) return 'paused'
+    if (reviewIsActive(reviewStore?.getLatestByIssue?.(repoKey, number))) return 'independent-review-active'
+    const live = executionStore?.getByIssue?.(repoKey, number)
+    if (live?.manualGate?.active || live?.authorizationStop?.active) return 'execution-stopped'
+    if (field !== 'escalation') {
+      const current = live ? live.sessionId ?? live.sessions?.at(-1)?.sessionId : request.executorSessionId
+      return current === sessionId ? null : 'executor-changed'
+    }
+    const intakes = intakeStore?.listTakeovers?.() ?? []
+    const intake = intakes.find(item => item.spaceId === spaceId && item.repoKey === repoKey && item.number === number)
+    const target = resolveEscalationTarget({ store: spacesStore, spaceId, repoKey, intake, intakes, workspaceRegistry: native().workspaceRegistry })
+    return target.ok && target.sessionId === sessionId ? null : 'escalation-target-changed'
+  }
+
+  // Non-waking Agent.inject notice whose outcome is only "delivered" once the
+  // target session's native events contain the exact notice identity. Unreadable
+  // or missing receipts stay pending and never duplicate Sol diagnosis.
+  async function deliverTrackedNotice({ request, field, sessionId = null, text, source, extra = {} }) {
+    const previous = request[field] && typeof request[field] === 'object' ? request[field] : null
+    const noticeId = previous?.noticeId ?? randomUUID()
+    const base = {
+      ...extra,
+      status: previous?.status ?? 'pending',
+      error: previous?.error ?? null,
+      sessionId: sessionId ?? previous?.sessionId ?? null,
+      noticeId,
+      attempts: previous?.attempts ?? 0,
+      receipt: previous?.receipt ?? null,
+      verifiedAt: previous?.verifiedAt ?? null,
+      at: previous?.at ?? iso(),
+      updatedAt: iso(),
+    }
+    if (previous?.status === 'delivered' && previous?.receipt?.found === true) return previous
+    if (previous?.noticeId && previous?.sessionId) {
+      const priorAgent = await resolveAgent(previous.sessionId)
+      const check = await noticeReceipt(previous.sessionId, previous.noticeId, priorAgent)
+      if (check.found && previous.sessionId === sessionId) {
+        return {
+          ...base, ...extra, status: 'delivered', error: null,
+          sessionId: previous.sessionId,
+          receipt: check, verifiedAt: iso(), updatedAt: iso(),
+        }
+      }
+      if (check.unreadable) {
+        return {
+          ...base, ...extra, status: 'pending', error: 'receipt-unreadable',
+          sessionId: previous.sessionId, receipt: check, verifiedAt: null, updatedAt: iso(),
+        }
+      }
+    }
+    if (!sessionId) return { ...base, status: 'unavailable', error: 'session-unavailable', sessionId: null, receipt: null, verifiedAt: null, updatedAt: iso() }
+    const agent = await resolveAgent(sessionId)
+    if (!agent || typeof agent.inject !== 'function') return { ...base, status: 'unavailable', error: 'session-unavailable', sessionId, receipt: null, verifiedAt: null, updatedAt: iso() }
+    if (typeof agent.status === 'string' && agent.status !== 'idle') return { ...base, status: 'pending', error: 'session-busy', sessionId, updatedAt: iso() }
+    const hold = noticeHold(request, field, sessionId)
+    if (hold) return { ...base, status: 'pending', error: hold, updatedAt: iso() }
+    const sending = {
+      ...base, ...extra, status: 'sending', error: null, sessionId, noticeId,
+      attempts: (previous?.attempts ?? 0) + 1, at: iso(), updatedAt: iso(), verifiedAt: null, receipt: null,
+    }
+    request[field] = sending
+    saveRequest(request)
+    const message = { ...noticeMessage([{ type: 'text', text }], { ...source, rpcId: noticeId }), id: noticeId }
+    try { agent.inject(message) } catch (error) {
+      return { ...sending, status: 'unavailable', error: String(error?.message ?? error).slice(0, 500), updatedAt: iso() }
+    }
+    const check = await noticeReceipt(sessionId, noticeId, agent)
+    if (check.found) return { ...sending, status: 'delivered', error: null, receipt: check, verifiedAt: iso(), updatedAt: iso() }
+    return { ...sending, status: 'pending', error: check.unreadable ? 'receipt-unreadable' : 'receipt-not-found', receipt: check, verifiedAt: null, updatedAt: iso() }
   }
 
   const pendingOutcome = (request, reason) => ({ action: 'diagnosis', status: 'diagnosis-pending', reason, requestId: request.id, sessionId: request.diagnosis?.sessionId ?? null, diagnosis: request.diagnosis?.lastAttempt ?? null })
 
   const storedOutcome = request => {
-    if (request.status === 'escalated') return { action: 'diagnosis', status: 'escalated', requestId: request.id, diagnosis: request.diagnosis ?? null, escalation: request.escalation ?? null }
-    if (request.status === 'fix-requested') return { action: 'diagnosis', status: 'fix-requested', requestId: request.id, diagnosis: request.diagnosis ?? null, route: request.route ?? null }
+    if (request.status === 'corrected') return { action: 'correction', status: 'corrected', reason: null, requestId: request.id, correction: request.correction ?? null, classification: request.classification ?? null }
+    if (request.status === 'correction-pending') return { action: 'correction', status: 'correction-pending', reason: request.correction?.error ?? 'correction-pending', requestId: request.id, correction: request.correction ?? null, classification: request.classification ?? null }
+    if (request.status === 'escalated') return { action: 'diagnosis', status: 'escalated', reason: null, requestId: request.id, diagnosis: request.diagnosis ?? null, escalation: request.escalation ?? null }
+    if (request.status === 'fix-requested') return { action: 'diagnosis', status: 'fix-requested', reason: null, requestId: request.id, diagnosis: request.diagnosis ?? null, route: request.route ?? null }
+    if (request.status === 'fix-pending') return { action: 'diagnosis', status: 'fix-pending', reason: request.route?.error ?? 'fix-pending', requestId: request.id, diagnosis: request.diagnosis ?? null, route: request.route ?? null }
     if (request.status === 'escalation-pending') return { action: 'diagnosis', status: 'escalation-pending', reason: request.escalation?.error ?? 'escalation-pending', requestId: request.id, diagnosis: request.diagnosis ?? null, escalation: request.escalation ?? null }
     return pendingOutcome(request, request.diagnosis?.lastAttempt?.code ?? 'diagnosis-pending')
+  }
+
+  const unavailableDelivery = (previous, reason) => ({ ...(previous ?? {}), status: 'unavailable', error: reason, receipt: null, verifiedAt: null, at: iso(), updatedAt: iso() })
+
+  async function retryPendingDelivery(request, { task, targetInput }) {
+    const target = targetInput?.target ?? null
+    if (request.status === 'correction-pending') {
+      const executor = target ? await currentExecutor(task, target) : { ok: false, reason: 'trusted-target-unavailable', sessionId: null }
+      request.correction = executor.ok
+        ? await deliverTrackedNotice({ request, field: 'correction', sessionId: executor.sessionId, text: correctionNoticeText(request), source: { kind: 'hive-deviation-correction', form: 'notice', summary: '监督偏差纠偏' } })
+        : unavailableDelivery(request.correction, executor.reason)
+      request.status = request.correction.status === 'delivered' ? 'corrected' : 'correction-pending'
+      request.updatedAt = iso()
+      saveRequest(request)
+      return storedOutcome(request)
+    }
+    if (request.status === 'fix-pending') {
+      const executor = target ? await currentExecutor(task, target) : { ok: false, reason: 'trusted-target-unavailable', sessionId: null }
+      request.route = executor.ok
+        ? await deliverTrackedNotice({ request, field: 'route', sessionId: executor.sessionId, text: solutionNoticeText(request), source: { kind: 'hive-diagnosis-fix', form: 'notice', summary: '独立诊断修复建议' } })
+        : unavailableDelivery(request.route, executor.reason)
+      request.status = request.route.status === 'delivered' ? 'fix-requested' : 'fix-pending'
+      request.updatedAt = iso()
+      saveRequest(request)
+      return storedOutcome(request)
+    }
+    if (request.status === 'escalation-pending') {
+      const intakes = typeof intakeStore?.listTakeovers === 'function' ? intakeStore.listTakeovers() : []
+      const targetOwner = resolveEscalationTarget({ store: spacesStore, spaceId: task.intake?.spaceId ?? task.record?.spaceId, repoKey: task.record?.repoKey, intake: task.intake, intakes, workspaceRegistry: native().workspaceRegistry })
+      if (!targetOwner.ok) {
+        request.escalation = { ...unavailableDelivery(request.escalation, targetOwner.reason ?? 'no-escalation-target'), targetRole: targetOwner.role ?? request.escalation?.targetRole ?? null, sessionId: targetOwner.sessionId ?? null }
+      } else {
+        request.escalation = await deliverTrackedNotice({
+          request, field: 'escalation', sessionId: targetOwner.sessionId, extra: { targetRole: targetOwner.role },
+          text: escalationNoticeText(request, targetOwner.role),
+          source: { kind: 'hive-diagnosis-escalation', form: 'notice', summary: '独立诊断无解升级' },
+        })
+      }
+      request.status = request.escalation.status === 'delivered' ? 'escalated' : 'escalation-pending'
+      request.updatedAt = iso()
+      saveRequest(request)
+      return storedOutcome(request)
+    }
+    return storedOutcome(request)
   }
 
   function markAttempt(request, attempt) {
@@ -296,6 +494,8 @@ export function createDiagnosisService({
         if (typeof sessionId !== 'string' || sessionId === '') return failPending('diagnosis-session-not-created', { verdict: null, grounded: false, code: 'diagnosis-session-not-created', error: { code: 'diagnosis-session-not-created', message: '诊断会话未创建。' } })
         created = true
         request.diagnosis.sessionId = sessionId
+        request.updatedAt = iso()
+        saveRequest(request)
       }
       const executor = await currentExecutor(task, target)
       if (sessionId === target.sessionId || (executor.ok && sessionId === executor.sessionId) || sessionId === 'supervisor-1') return failPending('diagnosis-session-not-independent', { verdict: null, grounded: false, code: 'diagnosis-session-not-independent', error: { code: 'diagnosis-session-not-independent', message: '诊断会话必须独立于执行者与监督者。' } })
@@ -338,10 +538,19 @@ export function createDiagnosisService({
       if (endKind && endKind !== 'completed') {
         return failPending('diagnosis-turn-' + endKind, { verdict: null, grounded: false, code: 'diagnosis-turn-' + endKind, error: { code: 'diagnosis-turn-' + endKind, message: '诊断回合未正常完成，保留待诊断请求。' } })
       }
+      const promptEvent = fresh.find(event => eventContainsRequest(event, rid)) ?? null
+      const turnEndEvent = fresh.find(event => event.type === 'turn/end') ?? null
+      const promptReceipt = promptEvent
+        ? { found: true, source: 'durable-log', rpcId: rid, seq: Number.isSafeInteger(promptEvent.seq) ? promptEvent.seq : null, eventType: promptEvent.type }
+        : { found: false, rpcId: rid }
+      const receiptInfo = { prompt: promptReceipt, turnEndSeq: turnEndEvent && Number.isSafeInteger(turnEndEvent.seq) ? turnEndEvent.seq : null }
+      if (!promptEvent) {
+        return failPending('diagnosis-prompt-receipt-unverified', { verdict: null, grounded: false, receipt: receiptInfo, code: 'diagnosis-prompt-receipt-unverified', error: { code: 'diagnosis-prompt-receipt-unverified', message: '诊断会话原生事件中未确认本次提示投递回执。' } })
+      }
       const reply = fresh.filter(event => event.type === 'assistant/message').map(event => messageText(event.data?.message ?? event.data)).filter(Boolean).join('\n').slice(-MAX_TEXT)
       const parsed = parseDiagnosisReply(reply)
       const reads = inspectDiagnosisReads(fresh, targetPath)
-      const baseAttempt = { verdict: parsed.verdict, grounded: reads.grounded, pathViolation: reads.pathViolation, evidenceFiles: reads.files, cause: parsed.cause, actions: parsed.actions, evidence: parsed.evidence, sessionId, reply: reply.slice(0, 4000) }
+      const baseAttempt = { verdict: parsed.verdict, grounded: reads.grounded, pathViolation: reads.pathViolation, evidenceFiles: reads.files, cause: parsed.cause, actions: parsed.actions, evidence: parsed.evidence, sessionId, receipt: receiptInfo, reply: reply.slice(0, 4000) }
       if (reads.pathViolation) return failPending('diagnosis-path-violation', { ...baseAttempt, code: 'diagnosis-path-violation', error: { code: 'diagnosis-path-violation', message: '诊断读取越出目标工作树。' } })
       if (!reads.grounded || parsed.verdict === null) return failPending('diagnosis-unverified', { ...baseAttempt, code: 'diagnosis-unverified', error: { code: 'diagnosis-unverified', message: '诊断缺少目标工作树内的成功只读证据。' } })
       if (parsed.verdict === 'solution' && parsed.action === '') return failPending('diagnosis-unverified', { ...baseAttempt, code: 'diagnosis-action-missing', error: { code: 'diagnosis-action-missing', message: '诊断解决方案缺少可执行 ACTION。' } })
@@ -352,6 +561,7 @@ export function createDiagnosisService({
       request.diagnosis.actions = parsed.actions
       request.diagnosis.evidence = parsed.evidence
       request.diagnosis.evidenceFiles = reads.files
+      request.diagnosis.receipt = receiptInfo
       request.diagnosis.reply = reply.slice(0, MAX_TEXT)
       request.diagnosis.grounded = true
       request.updatedAt = iso()
@@ -360,20 +570,18 @@ export function createDiagnosisService({
       if (parsed.verdict === 'solution') {
         const executor = await currentExecutor(task, target)
         if (paused()) return defer()
-        if (!executor.ok) { request.status = 'fix-pending'; request.route = { status: 'pending', error: executor.reason, at: iso() }; saveRequest(request); return { action: 'diagnosis', status: 'fix-pending', reason: executor.reason, requestId: request.id, diagnosis: request.diagnosis } }
-        const text = [
-          `[HIVE-DIAGNOSIS-FIX issue=${request.issueKey} request=${request.id} diagnosis=solution]`,
-          '独立只读诊断已完成，请当前有效执行会话核对并落实修复（诊断本身不改代码、授权或批准交付）：',
-          `CAUSE=${parsed.cause || '见诊断证据'}`,
-          `ACTION=${parsed.actions.join('; ') || parsed.action}`,
-          `EVIDENCE=${parsed.evidence.join('; ') || reads.files.join(', ')}`,
-          ...findings.slice(0, 8).map(item => `FINDING=${item}`),
-        ].join('\n')
-        const delivered = await injectNotice(executor.sessionId, text, { kind: 'hive-diagnosis-fix', form: 'notice', summary: '独立诊断修复建议' })
+        if (!executor.ok) {
+          request.status = 'fix-pending'
+          request.route = { status: 'pending', error: executor.reason, sessionId: executor.sessionId ?? null, noticeId: null, attempts: 0, receipt: null, verifiedAt: null, at: iso(), updatedAt: iso() }
+          saveRequest(request)
+          return { action: 'diagnosis', status: 'fix-pending', reason: executor.reason, requestId: request.id, diagnosis: request.diagnosis, route: request.route }
+        }
+        const text = solutionNoticeText(request)
+        const delivered = await deliverTrackedNotice({ request, field: 'route', sessionId: executor.sessionId, text, source: { kind: 'hive-diagnosis-fix', form: 'notice', summary: '独立诊断修复建议' } })
         request.route = delivered
         request.status = delivered.status === 'delivered' ? 'fix-requested' : 'fix-pending'
         saveRequest(request)
-        return { action: 'diagnosis', status: request.status, requestId: request.id, diagnosis: { ...request.diagnosis, verdict: 'solution' }, route: delivered }
+        return { action: 'diagnosis', status: request.status, reason: request.status === 'fix-requested' ? null : delivered.error, requestId: request.id, diagnosis: { ...request.diagnosis, verdict: 'solution' }, route: delivered }
       }
       // Completed no-solution diagnosis: this is not a service outage. Escalate to owner or manager.
       const intakes = typeof intakeStore?.listTakeovers === 'function' ? intakeStore.listTakeovers() : []
@@ -386,15 +594,12 @@ export function createDiagnosisService({
         saveRequest(request)
         return { action: 'diagnosis', status: 'escalation-pending', reason: escalation.error, requestId: request.id, diagnosis: { ...request.diagnosis, verdict: 'no-solution' }, escalation }
       }
-      const text = [
-        `[HIVE-DIAGNOSIS-ESCALATION issue=${request.issueKey} request=${request.id} targetRole=${targetOwner.role} diagnosis=no-solution]`,
-        '独立只读诊断已完成但无解（no-solution）。请负责人或主管核对并决定下一步；业务决定与授权交用户，诊断与监督不改代码、授权或批准交付。',
-        `CAUSE=${parsed.cause || '见诊断证据'}`,
-        `EVIDENCE=${parsed.evidence.join('; ') || reads.files.join(', ')}`,
-        ...findings.slice(0, 8).map(item => `FINDING=${item}`),
-      ].join('\n')
-      const delivered = await injectNotice(targetOwner.sessionId, text, { kind: 'hive-diagnosis-escalation', form: 'notice', summary: '独立诊断无解升级' })
-      request.escalation = { ...escalation, ...delivered, targetRole: targetOwner.role }
+      const text = escalationNoticeText(request, targetOwner.role)
+      const delivered = await deliverTrackedNotice({
+        request, field: 'escalation', sessionId: targetOwner.sessionId, extra: { targetRole: targetOwner.role },
+        text, source: { kind: 'hive-diagnosis-escalation', form: 'notice', summary: '独立诊断无解升级' },
+      })
+      request.escalation = delivered
       request.status = delivered.status === 'delivered' ? 'escalated' : 'escalation-pending'
       saveRequest(request)
       return { action: 'diagnosis', status: request.status, reason: request.status === 'escalated' ? null : delivered.error, requestId: request.id, diagnosis: { ...request.diagnosis, verdict: 'no-solution' }, escalation: request.escalation }
@@ -410,7 +615,7 @@ export function createDiagnosisService({
   }
 
   /** Direct handoff of deterministic clear anomalies when local patrol is disabled or offline; never simple-correction or periodic Sol patrol. */
-  async function observeAnomaly({ task, findings = [], targetInput = null, review = undefined, intake = undefined, source = 'clear-anomaly' } = {}) {
+  async function observeAnomalyInner({ task, findings = [], targetInput = null, review = undefined, intake = undefined, source = 'clear-anomaly' } = {}) {
     const record = task?.record ?? {}
     const issueKey = record.issueKey
     const intakeRecord = intake ?? task?.intake ?? (typeof intakeStore?.listTakeovers === 'function' ? intakeStore.listTakeovers().find(item => item.repoKey + '#' + item.number === issueKey) : null) ?? null
@@ -440,7 +645,8 @@ export function createDiagnosisService({
     if (summaries.length === 0) return { action: 'none', status: 'skipped', reason: 'no-explicit-anomaly', requestId: null }
     const signature = classificationSignature(summaries)
     const latest = existing.at(-1) ?? null
-    if (latest && latest.signature === signature && ['escalated', 'fix-requested', 'escalation-pending', 'fix-pending', 'resolved'].includes(latest.status)) return dedupOutcome(latest)
+    if (latest && latest.signature === signature && ['fix-pending', 'escalation-pending'].includes(latest.status)) return retryPendingDelivery(latest, { task, targetInput })
+    if (latest && latest.signature === signature && ['escalated', 'fix-requested', 'resolved'].includes(latest.status)) return dedupOutcome(latest)
     if (latest && latest.status === 'awaiting-diagnosis' && latest.signature === signature) {
       latest.findings = summaries
       latest.findingsKinds = findingsKinds
@@ -462,7 +668,7 @@ export function createDiagnosisService({
     return diagnose(request, { task, targetInput })
   }
 
-  async function observeDeviation({ task, result, targetInput = null, review = undefined, intake = undefined } = {}) {
+  async function observeDeviationInner({ task, result, targetInput = null, review = undefined, intake = undefined } = {}) {
     const record = task?.record ?? {}
     const issueKey = record.issueKey
     const intakeRecord = intake ?? task?.intake ?? (typeof intakeStore?.listTakeovers === 'function' ? intakeStore.listTakeovers().find(item => item.repoKey + '#' + item.number === issueKey) : null) ?? null
@@ -510,15 +716,19 @@ export function createDiagnosisService({
     const findingsKinds = (Array.isArray(result.findings) ? result.findings : []).map(item => typeof item === 'string' ? item : item?.kind).filter(Boolean)
     const signature = classificationSignature(findings)
     const latest = existing.at(-1) ?? null
+    if (latest && latest.signature === signature && ['correction-pending', 'fix-pending', 'escalation-pending'].includes(latest.status)) return retryPendingDelivery(latest, { task, targetInput })
     // Cross-path dedup: an anomaly already handed off directly while local patrol
     // was disabled/offline is not diagnosed again after local patrol recovers
     // (as long as the deterministic anomaly kinds are still present).
     if (latest && (latest.direct === true || latest.source) && ['escalated', 'fix-requested', 'escalation-pending', 'fix-pending', 'resolved'].includes(latest.status)) {
       const resultKinds = (Array.isArray(result.findings) ? result.findings : []).map(item => typeof item === 'string' ? item : item?.kind).filter(Boolean)
-      if ((latest.findingsKinds ?? []).some(kind => resultKinds.includes(kind))) return dedupOutcome(latest)
+      if ((latest.findingsKinds ?? []).some(kind => resultKinds.includes(kind))) {
+        if (['fix-pending', 'escalation-pending'].includes(latest.status)) return retryPendingDelivery(latest, { task, targetInput })
+        return dedupOutcome(latest)
+      }
     }
     // Already escalated or fix requested for the same deviation: one request, never replay notices.
-    if (latest && ['escalated', 'fix-requested', 'escalation-pending', 'fix-pending'].includes(latest.status) && latest.signature === signature) return storedOutcome(latest)
+    if (latest && ['escalated', 'fix-requested'].includes(latest.status) && latest.signature === signature) return storedOutcome(latest)
     // A pending request from an unavailable Sol service is retried as the same request with its evidence intact.
     if (latest && latest.status === 'awaiting-diagnosis' && latest.signature === signature) {
       latest.findings = findings
@@ -540,13 +750,9 @@ export function createDiagnosisService({
     if (classification.level === 'simple') {
       const target = targetInput?.target ?? null
       const executor = target ? await currentExecutor(task, target) : { ok: false, reason: 'trusted-target-unavailable', sessionId: null }
-      const text = [
-        `[HIVE-DEVIATION-CORRECT issue=${issueKey} request=${request.id}]`,
-        '监督核实到普通遗漏，请原执行会话在当前工作树先纠偏（不改变原需求、权限或审查结论）：',
-        ...findings.slice(0, 8).map(item => `FINDING=${item}`),
-        '请重新核对验收标准与现场，落实修复并在完成后报告证据。',
-      ].join('\n')
-      const delivered = executor.ok ? await injectNotice(executor.sessionId, text, { kind: 'hive-deviation-correction', form: 'notice', summary: '监督偏差纠偏' }) : { status: 'unavailable', error: executor.reason, sessionId: executor.sessionId ?? null, at: iso() }
+      const delivered = executor.ok
+        ? await deliverTrackedNotice({ request, field: 'correction', sessionId: executor.sessionId, text: correctionNoticeText(request), source: { kind: 'hive-deviation-correction', form: 'notice', summary: '监督偏差纠偏' } })
+        : { ...unavailableDelivery(null, executor.reason), sessionId: executor.sessionId ?? null }
       request.correction = delivered
       request.status = delivered.status === 'delivered' ? 'corrected' : 'correction-pending'
       request.updatedAt = iso()
@@ -557,6 +763,18 @@ export function createDiagnosisService({
     saveRequest(request)
     return diagnose(request, { task, targetInput })
   }
+
+  const locks = new Map()
+  function withIssueLock(issueKey, work) {
+    const key = issueKey ?? '__unknown__'
+    const previous = locks.get(key) ?? Promise.resolve()
+    const run = previous.catch(() => {}).then(work)
+    const done = run.then(() => {}, () => {})
+    locks.set(key, done)
+    return run.finally(() => { if (locks.get(key) === done) locks.delete(key) })
+  }
+  const observeAnomaly = (input = {}) => withIssueLock(input?.task?.record?.issueKey, () => observeAnomalyInner(input))
+  const observeDeviation = (input = {}) => withIssueLock(input?.task?.record?.issueKey, () => observeDeviationInner(input))
 
   return { store: ledger, observeDeviation, observeAnomaly, requests: () => Object.values(ledger.load().requests), request: id => ledger.load().requests[id] ?? null, temporarySessionIds: () => Object.values(ledger.load().requests).map(item => item?.diagnosis?.sessionId).filter(id => typeof id === 'string' && id !== '') }
 }
