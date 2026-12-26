@@ -231,13 +231,13 @@ export function createReviewAutoFix({
         sessionController,
         signal: signal ?? AbortSignal.timeout(120_000),
         beforeWrite: async () => {
+          if (repairReuseVerify && !(await repairReuseVerify())) return { proceed: false, reason: 'session-reuse-unsafe', paused: false }
           const nowAct = canAct(record.spaceId)
           if (!nowAct?.allowed) return { proceed: false, reason: nowAct?.reason ?? 'not-allowed', paused: nowAct?.paused === true }
           const authorizedNow = authorizedIntake(reviewStore.getById(reviewId))
           if (authorizedNow !== true) return { proceed: false, reason: authorizedNow, paused: false }
           const currentExecution = executionStore.getById(record.executionId)
           if (!currentExecution || currentExecution.sessionId !== targetSessionId) return { proceed: false, reason: 'executor-changed', paused: false }
-          if (repairReuseVerify && !(await repairReuseVerify())) return { proceed: false, reason: 'session-reuse-unsafe', paused: false }
           return { proceed: true }
         },
       })
@@ -272,16 +272,24 @@ export function createReviewAutoFix({
     } catch (error) {
       const blocked = error?.code === 'REVIEW_FIX_BLOCKED' ? (error.blocked ?? {}) : null
       if (seatAcquired) releaseAcquiredSeat(record.executionId, deliveryId, 'review-fix-precheck-cancelled', { deliveryId, reason: error?.code ?? String(error?.message ?? error).slice(0, 200) })
-      const reason = blocked?.reason ?? error?.code ?? 'delivery-failed'
-      const paused = blocked?.paused === true
+      const rawReason = blocked?.reason ?? error?.code ?? 'delivery-failed'
+      const reason = rawReason === 'EXECUTOR_CHANGED' ? 'executor-changed' : rawReason
+      // These pre-write verdicts prove that no delivery was appended or sent.
+      // A late handoff or an invalidated reuse check must not stop the round
+      // forever: release the unbound seat and leave it queued so the next drain
+      // re-resolves the current executor, permissions, capacity and reuse again.
+      const unsentRace = blocked
+        ? blocked.reason === 'executor-changed' || blocked.reason === 'session-reuse-unsafe'
+        : error?.code === 'EXECUTOR_CHANGED' || error?.code === 'REVIEW_FIX_STATE_CHANGED'
+      const retryable = unsentRace || blocked?.paused === true
       let autoFix
       try {
-        autoFix = patchAutoFix(reviewId, roundNumber, paused ? { reason } : { status: 'stopped', reason })
+        autoFix = patchAutoFix(reviewId, roundNumber, retryable ? { reason } : { status: 'stopped', reason })
       } catch {
         const current = reviewStore.getById(reviewId)
         autoFix = latestRound(current, roundNumber)?.autoFix ?? null
       }
-      return { reviewId, round: roundNumber, sent: false, queued: paused, stopped: !paused, reason, autoFix }
+      return { reviewId, round: roundNumber, sent: false, queued: retryable, stopped: !retryable, reason, autoFix }
     }
   }
 

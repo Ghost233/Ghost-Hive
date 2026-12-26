@@ -675,3 +675,231 @@ test('native test evidence is read from the transferred current executor session
   // Evidence claimed from the old executor is not accepted after the formal handoff.
   assert.deepEqual(await readReviewTestRuns({ record: { ...current, activeExecutorSessionId: 'session-executor', currentCandidate: { ...current.currentCandidate, ownerSessionId: 'session-executor' } }, tests: [{ command: 'node --test' }], executionStore: scene.executionStore, sessionController: scene.sessionController }), [])
 })
+
+function handoffToSuccessor(scene) {
+  scene.executionStore.update(scene.executionId, next => {
+    next.sessions.push({ sessionId: 'session-executor-new', openedAt: '2026-12-25T10:40:00.000Z', reason: 'user-requested', replaces: 'session-executor', verifiedAt: '2026-12-25T10:40:01.000Z', workspaceId: 'ws-1' })
+    next.sessionId = 'session-executor-new'
+    next.status = 'settled'
+  })
+}
+
+test('late executor handoff before the delivery write requeues, releases the old seat and delivers only to the successor', async t => {
+  for (const timing of ['before beforeWrite check', 'before delivery entry', 'during session reuse verification']) {
+    await t.test(timing, async t2 => {
+      const scene = await makeScene(t2)
+      await commitFile(scene.worktree, 'feature.js', 'export const value = 1\n', 'feat: candidate')
+      const started = await scene.start()
+      const reviewId = started.record.id
+      await scene.failRound(reviewId, '缺少失败路径')
+      let canActCalls = 0
+      let raceInjected = false
+      const autoFix = scene.autoFix(timing === 'before beforeWrite check' ? {
+        canAct() {
+          canActCalls += 1
+          // The late handoff lands after deliverReviewFix checked the old executor,
+          // during the permission re-check immediately before the write.
+          if (canActCalls === 2) handoffToSuccessor(scene)
+          return { allowed: true }
+        },
+      } : timing === 'before delivery entry' ? {
+        acquireSeat({ review, round }) {
+          const acquiredSeat = scene.executionStore.acquireSeat({ space: { id: review.spaceId }, intake: { repoKey: review.repoKey, number: review.number }, slot: { slotId: 'review-fix-' + review.id + '-' + round.round, status: 'granted', spaceId: review.spaceId, issueKey: review.issueKey, resources: [] } })
+          // The formal handoff lands while the repair seat is already held, before
+          // deliverReviewFix makes its first pre-write executor check.
+          if (!raceInjected) {
+            raceInjected = true
+            handoffToSuccessor(scene)
+          }
+          return { granted: true, seatId: acquiredSeat.seat.id }
+        },
+      } : {
+        sessionReuse({ targetSessionId }) {
+          return {
+            action: 'continue',
+            sessionId: targetSessionId,
+            async verify() {
+              if (!raceInjected) {
+                raceInjected = true
+                // The handoff lands inside the async reuse verification; returning
+                // true reaches deliverReviewFix's final pre-write state re-check.
+                handoffToSuccessor(scene)
+              }
+              return true
+            },
+          }
+        },
+      })
+      const first = await autoFix.trigger({ reviewId, roundNumber: 1 })
+      assert.equal(first.sent, false, timing)
+      assert.equal(first.queued, true, timing)
+      assert.equal(first.stopped, false, timing)
+      assert.match(first.reason, /^executor-changed$|^EXECUTOR_CHANGED$|^REVIEW_FIX_STATE_CHANGED$/, timing)
+      assert.equal(first.autoFix.status, 'queued', timing)
+      assert.equal(scene.sessionController.prompts.length, 0, 'the old executor receives zero delivery')
+      let execution = scene.executionStore.getById(scene.executionId)
+      assert.equal(execution.deliveries.length, 0, 'no delivery was recorded before the write')
+      assert.equal(execution.seats.at(-1).status, 'released', 'the unbound repair seat is released for the next attempt')
+      assert.equal((scene.record(reviewId).executorTransfers ?? []).length, 0, 'the late handoff is verified on the next attempt')
+
+      const drained = await autoFix.processQueue()
+      assert.equal(drained.results[0].sent, true, timing)
+      assert.equal(scene.sessionController.prompts.length, 1, timing)
+      assert.equal(scene.sessionController.prompts[0].sessionId, 'session-executor-new', timing)
+      assert.equal(scene.sessionController.prompts.some(prompt => prompt.sessionId === 'session-executor'), false, timing)
+      execution = scene.executionStore.getById(scene.executionId)
+      assert.deepEqual(execution.deliveries.map(delivery => delivery.sessionId), ['session-executor-new'])
+      assert.equal(execution.seats.at(-1).status, 'held')
+      assert.equal(execution.seats.at(-1).deliveryId, first.autoFix.deliveryId)
+      const handed = scene.record(reviewId)
+      assert.equal(handed.activeExecutorSessionId, 'session-executor-new')
+      assert.equal(handed.executorTransfers.length, 1)
+      assert.equal(handed.rounds[0].autoFix.targetSessionId, 'session-executor-new')
+      assert.equal(handed.rounds[0].fixRequest.sessionId, 'session-executor-new')
+      const repeated = await autoFix.processQueue()
+      assert.equal(repeated.processed, 0)
+      assert.equal(scene.sessionController.prompts.length, 1, 'the successor receives the stable delivery exactly once')
+    })
+  }
+})
+
+test('session-reuse-unsafe before write requeues and rechecks permission, capacity and seat before the current executor receives it once', async t => {
+  const scene = await makeScene(t)
+  await commitFile(scene.worktree, 'feature.js', 'export const value = 1\n', 'feat: candidate')
+  const started = await scene.start()
+  const reviewId = started.record.id
+  await scene.failRound(reviewId, '缺少失败路径')
+  let allowed = true
+  let room = true
+  let verifySafe = false
+  let reusePlans = 0
+  let verifyCalls = 0
+  const autoFix = scene.autoFix({
+    canAct: () => allowed ? { allowed: true } : { allowed: false, paused: true, reason: 'capacity-paused' },
+    capacity: () => room ? { allowed: true } : { allowed: false, reason: 'capacity' },
+    sessionReuse({ targetSessionId }) {
+      reusePlans += 1
+      return {
+        action: 'continue',
+        sessionId: targetSessionId,
+        async verify() {
+          verifyCalls += 1
+          return verifySafe
+        },
+      }
+    },
+  })
+  const first = await autoFix.trigger({ reviewId, roundNumber: 1 })
+  assert.equal(first.sent, false)
+  assert.equal(first.queued, true)
+  assert.equal(first.stopped, false)
+  assert.equal(first.reason, 'session-reuse-unsafe')
+  assert.equal(first.autoFix.status, 'queued')
+  assert.equal(first.autoFix.reason, 'session-reuse-unsafe')
+  assert.equal(reusePlans, 1)
+  assert.equal(verifyCalls, 1)
+  assert.equal(scene.sessionController.prompts.length, 0)
+  assert.equal(scene.executionStore.getById(scene.executionId).deliveries.length, 0)
+  assert.equal(scene.executionStore.getById(scene.executionId).seats.at(-1).status, 'released')
+
+  verifySafe = true
+  allowed = false
+  const paused = await autoFix.processQueue()
+  assert.equal(paused.results[0].queued, true)
+  assert.equal(paused.results[0].autoFix.status, 'queued')
+  assert.equal(paused.results[0].reason, 'capacity-paused')
+  assert.equal(scene.sessionController.prompts.length, 0, 'a queued race retry obeys a pause')
+  assert.equal(reusePlans, 1, 'paused retry does not plan or touch the native session')
+  assert.equal(scene.executionStore.getById(scene.executionId).seats.at(-1).status, 'released')
+
+  allowed = true
+  room = false
+  const full = await autoFix.processQueue()
+  assert.equal(full.results[0].queued, true)
+  assert.equal(full.results[0].autoFix.status, 'queued')
+  assert.equal(full.results[0].reason, 'capacity')
+  assert.equal(scene.sessionController.prompts.length, 0, 'a queued race retry obeys capacity')
+  assert.equal(reusePlans, 1, 'full capacity retry does not plan or touch the native session')
+  assert.equal(scene.executionStore.getById(scene.executionId).seats.at(-1).status, 'released')
+
+  room = true
+  scene.executionStore.acquireSeat({ space: { id: scene.space.id }, intake: { repoKey: scene.intake.repoKey, number: scene.intake.number }, slot: { slotId: 'other-work', status: 'granted', spaceId: scene.space.id, issueKey: scene.intake.repoKey + '#' + scene.intake.number, resources: [] } })
+  const heldByOther = await autoFix.processQueue()
+  assert.equal(heldByOther.results[0].queued, true)
+  assert.equal(heldByOther.results[0].autoFix.status, 'queued')
+  assert.equal(heldByOther.results[0].reason, 'seat-held')
+  assert.equal(scene.sessionController.prompts.length, 0, 'a queued race retry never steals a held seat')
+  assert.equal(reusePlans, 1, 'seat-held retry does not plan or touch the native session')
+  assert.equal(scene.executionStore.getById(scene.executionId).seats.at(-1).deliveryId, null)
+  scene.executionStore.releaseSeat(scene.executionId, { reason: 'other-work-finished' })
+
+  const delivered = await autoFix.processQueue()
+  assert.equal(delivered.results[0].sent, true)
+  assert.equal(reusePlans, 2, 'the retry plans reuse again')
+  assert.equal(verifyCalls, 2, 'the retry re-verifies session reuse before writing')
+  assert.equal(scene.sessionController.prompts.length, 1)
+  assert.equal(scene.sessionController.prompts[0].sessionId, 'session-executor')
+  const execution = scene.executionStore.getById(scene.executionId)
+  const autoFixRecord = scene.record(reviewId).rounds[0].autoFix
+  assert.equal(autoFixRecord.status, 'sent')
+  assert.equal(execution.deliveries.length, 1)
+  assert.equal(execution.seats.at(-1).status, 'held')
+  assert.equal(execution.seats.at(-1).deliveryId, autoFixRecord.deliveryId)
+  const repeated = await autoFix.processQueue()
+  assert.equal(repeated.processed, 0)
+  assert.equal(scene.sessionController.prompts.length, 1)
+})
+
+test('revoking start during the last asynchronous reuse check prevents delivery', async t => {
+  const scene = await makeScene(t)
+  await commitFile(scene.worktree, 'feature.js', 'export const value = 1\n', 'feat: candidate')
+  const started = await scene.start()
+  const reviewId = started.record.id
+  await scene.failRound(reviewId, '缺少失败路径')
+  const autoFix = scene.autoFix({
+    sessionReuse({ targetSessionId }) {
+      return { action: 'continue', sessionId: targetSessionId, async verify() { scene.intake.startIntent.requested = false; return true } }
+    },
+  })
+  const result = await autoFix.trigger({ reviewId, roundNumber: 1 })
+  assert.equal(scene.sessionController.prompts.length, 0)
+  assert.equal(result.reason, 'unauthorized')
+  assert.equal(result.stopped, true)
+  const current = scene.executionStore.getById(scene.executionId)
+  assert.equal(current.deliveries.length, 0)
+  assert.equal(current.seats.at(-1).status, 'released')
+})
+
+test('a queued pre-write race rechecks intake authorization before any delivery', async t => {
+  const scene = await makeScene(t)
+  await commitFile(scene.worktree, 'feature.js', 'export const value = 1\n', 'feat: candidate')
+  const started = await scene.start()
+  const reviewId = started.record.id
+  await scene.failRound(reviewId, '缺少失败路径')
+  let reusePlans = 0
+  const autoFix = scene.autoFix({
+    sessionReuse({ targetSessionId }) {
+      reusePlans += 1
+      return { action: 'continue', sessionId: targetSessionId, async verify() { return false } }
+    },
+  })
+  const first = await autoFix.trigger({ reviewId, roundNumber: 1 })
+  assert.equal(first.queued, true)
+  assert.equal(first.autoFix.status, 'queued')
+  assert.equal(first.reason, 'session-reuse-unsafe')
+  assert.equal(scene.sessionController.prompts.length, 0)
+  assert.equal(scene.executionStore.getById(scene.executionId).seats.at(-1).status, 'released')
+
+  scene.intake.startIntent.requested = false
+  const denied = await autoFix.processQueue()
+  assert.equal(denied.results[0].stopped, true)
+  assert.equal(denied.results[0].queued, undefined)
+  assert.equal(denied.results[0].reason, 'unauthorized')
+  assert.equal(denied.results[0].autoFix.status, 'stopped')
+  assert.equal(scene.sessionController.prompts.length, 0, 'revoked intake authorization blocks the retry')
+  assert.equal(reusePlans, 1, 'unauthorized retry never plans reuse or touches the native session')
+  assert.equal(scene.executionStore.getById(scene.executionId).deliveries.length, 0)
+  const repeated = await autoFix.processQueue()
+  assert.equal(repeated.processed, 0)
+  assert.equal(scene.sessionController.prompts.length, 0)
+})
