@@ -38,6 +38,7 @@
     "lib/work-record/*.js",
     "lib/poll/*.js",
     "lib/managed/*.js",
+    "lib/pr-followup/*.js",
     "cordis.patch.yml",
     "locale/*.json",
     "docs",

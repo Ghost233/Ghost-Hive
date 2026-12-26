@@ -263,6 +263,7 @@ export function createManagedPollService(options = {}) {
   let startupHandle = null
   let chain = Promise.resolve()
   let lastSummary = null
+  let nextPrPoll = 0
   const initialRateLimits = {}
   const initialLastSuccessAt = {}
   const noteRepoLimit = (repoKey, entry) => {
@@ -581,6 +582,20 @@ export function createManagedPollService(options = {}) {
     if (disposed) { summary.skippedReason = 'disposed'; return summary }
     if (!resolved.enabled) { summary.skippedReason = 'disabled'; return summary }
     if (!canPoll()) { summary.skippedReason = 'inactive'; return summary }
+    // #154: associated-PR review follow-up shares this background tick and its
+    // lifecycle/space gates; it never starts a model or writes to GitHub itself.
+    const prFollowup = typeof options.prFollowup === 'function' ? options.prFollowup() : options.prFollowup
+    const scanTime = Number(new Date(clock()))
+    if (prFollowup && typeof prFollowup.tick === 'function' && (!tickOptions.scheduled || scanTime >= nextPrPoll)) {
+      nextPrPoll = scanTime + resolved.intervalMs
+      try { summary.prFollowup = await prFollowup.tick() }
+      catch (error) {
+        const reason = 'pr-followup-failed: ' + String(error?.message ?? error).slice(0, 300)
+        summary.prFollowup = { checked: 0, notificationsSent: 0, errors: 1, error: reason, handoffs: [], watches: [] }
+        try { logger?.warn?.('dsh-ghost-hive ' + reason) } catch { /* logger optional */ }
+      }
+    }
+    if (disposed) { summary.skippedReason = 'disposed'; return summary }
     const records = [...(intakeStore.listTakeovers?.() ?? [])]
       .filter(record => record && typeof record.repoKey === 'string')
       .sort((a, b) => (a.repoKey + '#' + a.number).localeCompare(b.repoKey + '#' + b.number))
@@ -710,6 +725,7 @@ export function createManagedPollService(options = {}) {
   }
 
   function resetRuntime() {
+    nextPrPoll = 0
     hub.resetRuntime?.()
     hub.clearRateLimits()
   }

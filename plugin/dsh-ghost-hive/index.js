@@ -95,6 +95,8 @@ import { executeResearchDelivery } from './lib/research-delivery.js'
 import { executeRecordWork, readWorkRecords, recoverWorkRecords, recoverWorkRecordsAutomatically, createWorkRecordRecoveryService, recordActionReceipt, deriveActionReceipt, renderWorkRecordResult, openWorkRecordStore } from './lib/work-record/index.js'
 import { openManagedPollStore } from './lib/poll/store.js'
 import { createManagedPollService } from './lib/managed/poll-service.js'
+import { openPrFollowupStore } from './lib/pr-followup/store.js'
+import { createPrFollowupService } from './lib/pr-followup/service.js'
 import { openDownstreamReworkStore } from './lib/downstream-rework-store.js'
 import { planReworkFromStores, executeDownstreamRework, downstreamDeliveryGate, completeIncrementalRepair } from './lib/downstream-rework.js'
 import { createGhDownstreamReworkAdapter } from './lib/downstream-rework-adapter.js'
@@ -808,6 +810,8 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   const workRecordStore = openWorkRecordStore(path.join(stateDir, 'work-records.json'))
   // #137 background issue polling keeps its own cursor and registered-change ledger.
   const pollStore = openManagedPollStore(path.join(stateDir, 'managed-poll.json'))
+  // #154 associated-PR review/merge follow-up keeps its own durable seen/handoff ledger.
+  const prFollowupStore = openPrFollowupStore(path.join(stateDir, 'pr-followup.json'))
   const worktreeStore = openWorktreeStore(path.join(stateDir, 'worktrees.json'))
   // T46a: read receipts bind to the material revision the reader saw. They are
   // not approvals and never extend the event history's retention.
@@ -1307,9 +1311,11 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   // #137: read-only background poll of already-taken-over issues. It runs while the
   // Web page is closed, persists cursors/changes, never needs a model and never
   // grants start/approval/requirement-change authority from external text.
+  let prFollowup = null
   const managedPoll = createManagedPollService({
     store, intakeStore, pollStore, workRecordStore,
     integrationSettleStore: settleStore, integrationMergeStore: mergeStore,
+    prFollowup: () => prFollowup,
     exec: execFileAsync, env: process.env, logger: svc('logger'),
     config, canPoll: () => lifecycle.canAct(), now: config.pollNow,
   })
@@ -1517,7 +1523,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     nativeServices: () => ({ sessionController: svc('sessionController'), agents: svc('agents'), subagents: svc('subagents'), jobs: svc('jobs') }),
   })
   diagnosticsService.capacityService = capacity.capacityService
-  registerClearDataCommand(ctx, { store, intakeStore, executionStore, worktreeStore, reminders, consult, workRecordStore, pollStore, pollService: managedPoll, exchange, managerHandoverStore, ownerHandoverStore, repoDescriptions, lifecycle, discovery, deliveryReuse, reviewPool, arrangementStore, stateDir })
+  registerClearDataCommand(ctx, { store, intakeStore, executionStore, worktreeStore, reminders, consult, workRecordStore, pollStore, prFollowupStore, pollService: managedPoll, exchange, managerHandoverStore, ownerHandoverStore, repoDescriptions, lifecycle, discovery, deliveryReuse, reviewPool, arrangementStore, stateDir })
   const toMainIssueRef = value => {
     const match = String(value ?? '').match(/^[^/]+\/([^/]+)\/([^/]+)#([1-9][0-9]*)$/)
     return match ? `${match[1]}/${match[2]}#${match[3]}` : value
@@ -4506,6 +4512,32 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     if (!canActInSpace(spaceId)) return { sessionId, outcome: 'rejected', detail: 'Hive 或该空间已暂停或停用。' }
     return deliverNativeInstruction({ sessionId, deliveryId, instruction, signal: AbortSignal.timeout(120_000) })
   }
+  // #154: same background poll cadence, no model. Valid new PR review comments go
+  // only to the current valid executor Session; verified remote merges only create
+  // a pending-verification handoff for the existing settle/final-merge flow.
+  prFollowup = createPrFollowupService({
+    store: prFollowupStore,
+    listSpaces: () => store.listSpaces({ includeArchived: true }),
+    executionStore, executionPrStore, candidateStore, releaseStore,
+    intakeStore, workRecordStore,
+    integrationMergeStore: mergeStore,
+    exec: execFileAsync, env: process.env, ghPath: 'gh',
+    canAct: () => lifecycle.canAct(),
+    spaceLifecycle: spaceId => {
+      const space = store.getSpace(spaceId)
+      return space ? spaceLifecycleOf(space) : 'missing'
+    },
+    deliver: async payload => {
+      if (!lifecycle.canAct()) return { sessionId: payload.sessionId, outcome: 'rejected', detail: 'Hive 已停用或待人工继续。' }
+      if (!canActInSpace(payload.spaceId)) return { sessionId: payload.sessionId, outcome: 'rejected', detail: '该空间已暂停或停用。' }
+      return deliverNativeInstruction({ sessionId: payload.sessionId, deliveryId: payload.deliveryId, instruction: payload.instruction, signal: AbortSignal.timeout(120_000) })
+    },
+    probe: async ({ sessionId, deliveryId }) => {
+      const proof = await probeRequest({ sessionController: svc('sessionController'), sessionId, requestId: deliveryId, signal: AbortSignal.timeout(10_000) })
+      return { inLog: proof.inLog === true, inQueue: proof.inQueue === true }
+    },
+    logger: svc('logger'),
+  })
   const sendReviewBriefing = (reviewId, spaceId) => deliverReviewBriefing({
     reviewStore, reviewId, deliver: args => deliverBriefingNative({ ...args, spaceId }),
   })
@@ -4938,5 +4970,5 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     },
   }))
 
-  return Object.assign(capacity, { periodicReports, managedPoll, pollHub: managedPoll.hub, deliveryReuse, cleanupService, cleanupAfterSettlement })
+  return Object.assign(capacity, { periodicReports, managedPoll, prFollowup, pollHub: managedPoll.hub, deliveryReuse, cleanupService, cleanupAfterSettlement })
 }

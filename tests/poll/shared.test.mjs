@@ -205,6 +205,20 @@ test('并发轮询同源合并为单次在途请求；普通 403 权限错误不
   svc.dispose()
 })
 
+test('错峰调度只在完整轮询周期到期后再次检查关联 PR', async t => {
+  const fx = setup()
+  let scans = 0
+  const svc = fx.service({ intervalMs: 300000, staggerSlots: 6, prFollowup: { tick: async () => { scans++ } } })
+  t.after(() => svc.dispose())
+  for (let i = 0; i < 6; i++) {
+    await svc.tick({ scheduled: true })
+    fx.nowRef.ms += 50000
+  }
+  assert.equal(scans, 1)
+  await svc.tick({ scheduled: true })
+  assert.equal(scans, 2)
+})
+
 test('不同仓库按周期错峰调度；模拟 429 限流在 Retry-After 前不请求、之后从游标续查不漏不重', async () => {
   let nowMs = baseNow
   const fx = setup({ repos: [REF_A, REF_B], nowRef: { get ms() { return nowMs }, set ms(v) { nowMs = v } } })

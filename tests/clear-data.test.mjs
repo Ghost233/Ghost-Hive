@@ -12,6 +12,7 @@ import { openWorktreeStore } from '../plugin/dsh-ghost-hive/lib/worktree-store.j
 import { openLifecycleGate } from '../plugin/dsh-ghost-hive/lib/lifecycle-gate.js'
 import { openWorkRecordStore } from '../plugin/dsh-ghost-hive/lib/work-record/store.js'
 import { openManagedPollStore } from '../plugin/dsh-ghost-hive/lib/poll/store.js'
+import { openPrFollowupStore } from '../plugin/dsh-ghost-hive/lib/pr-followup/store.js'
 import { createReminderService } from '../plugin/dsh-ghost-hive/lib/reminders.js'
 import { createConsultService } from '../plugin/dsh-ghost-hive/lib/consult.js'
 import { openReviewPool } from '../plugin/dsh-ghost-hive/lib/scheduler.js'
@@ -49,10 +50,16 @@ function setup() {
   workRecordStore.save({ workKey, issueKey: 'github.com/acme/example#1', ref: { key: 'github.com/acme/example#1', repoKey: 'github.com/acme/example' }, status: 'verified', markdown: 'comment\n<!-- ghost-hive-work-record v1 issue=github.com/acme/example#1 key=' + workKey + ' content=' + 'b'.repeat(64) + ' -->', gap: null, receipt: null, candidate: null })
   const pollStore = openManagedPollStore(path.join(stateDir, 'managed-poll.json'))
   pollStore.commitTarget({ issueKey: 'github.com/acme/example#1', spaceId: space.id, initializedAt: '2026-12-25T00:00:00Z', lastCheckedAt: '2026-12-25T00:01:00Z', lastSuccessAt: '2026-12-25T00:01:00Z', lastError: null, seenComments: { '100': { status: 'baseline' } }, lastCommentId: '100', lastFactFingerprint: 'facts-before', lastReviewFingerprint: 'review-before', lastDecision: 'continue' }, [{ id: 'github.com/acme/example#1/comment/101', issueKey: 'github.com/acme/example#1', kind: 'comment', at: '2026-12-25T00:01:00Z', summary: '待确认' }])
+  const prFollowupStore = openPrFollowupStore(path.join(stateDir, 'pr-followup.json'))
+  prFollowupStore.mutate(next => {
+    next.watches['github.com/acme/example/pull/7'] = { key: 'github.com/acme/example/pull/7', prNumber: 7, lastCheckedAt: '2026-12-25T00:01:00Z' }
+    next.events['github.com/acme/example/pull/7|review|601'] = { key: 'github.com/acme/example/pull/7|review|601', prKey: 'github.com/acme/example/pull/7', status: 'notified' }
+    next.handoffs['github.com/acme/example/pull/7|merge|' + 'c'.repeat(40)] = { key: 'github.com/acme/example/pull/7|merge|' + 'c'.repeat(40), prKey: 'github.com/acme/example/pull/7', candidateCommit: 'a'.repeat(40), mergeCommitSha: 'c'.repeat(40), targetFlow: 'integration-settle', state: 'pending-verification' }
+  })
   let runtimeResets = 0
   const pollService = { resetRuntime() { runtimeResets += 1 } }
-  const handler = createClearDataHandler({ store, stateDir, userQuestions, workRecordStore, pollStore, pollService })
-  return { root, stateDir, externalDir, store, space, workRecordStore, pollStore, answer, calls, userQuestions, handler, resetCount: () => runtimeResets }
+  const handler = createClearDataHandler({ store, stateDir, userQuestions, workRecordStore, pollStore, prFollowupStore, pollService })
+  return { root, stateDir, externalDir, store, space, workRecordStore, pollStore, prFollowupStore, answer, calls, userQuestions, handler, resetCount: () => runtimeResets }
 }
 
 test('/hive-clear-data rejects paths or extra arguments without asking or clearing', async () => {
@@ -94,6 +101,8 @@ test('/hive-clear-data only clears Hive data and cache after exact human confirm
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(env.stateDir, 'work-records.json'), 'utf8')).records, [])
   assert.deepEqual(env.pollStore.snapshot(), { version: 1, targets: {}, changes: [] }, '后台轮询游标与变更台账随 Hive 数据一起清除')
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(env.stateDir, 'managed-poll.json'), 'utf8')), { version: 1, targets: {}, changes: [] })
+  assert.deepEqual(env.prFollowupStore.snapshot(), { version: 1, watches: {}, events: {}, handoffs: {} }, 'PR 跟进游标、已通知事件与合入转交随 Hive 数据一起清除')
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(env.stateDir, 'pr-followup.json'), 'utf8')), { version: 1, watches: {}, events: {}, handoffs: {} })
   assert.equal(fs.existsSync(path.join(env.stateDir, 'hive-cache')), false)
   assert.equal(fs.existsSync(path.join(env.stateDir, 'spaces.json')), true)
   assert.equal(fs.readFileSync(path.join(env.externalDir, 'note.md'), 'utf8'), 'keep external memory')
