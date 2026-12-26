@@ -136,15 +136,28 @@ function messageText(message) {
   const content = message?.content
   if (typeof content === 'string') return content
   if (!Array.isArray(content)) return ''
-  return content.map(part => typeof part === 'string' ? part : (part?.type === 'text' ? part.text : '')).join('')
+  return content.map(part => typeof part === 'string' ? part : (part?.type === 'text' ? part.text : '')).filter(Boolean).join('\n')
 }
 
-export function parseSupervisionReply(text) {
-  const clean = String(text ?? '').replace(/[*_`]/g, '')
-  const verdict = clean.match(/\bVERDICT\s*[:=：]\s*(deviation|aligned|unreadable)\b/i)?.[1]?.toLowerCase() ?? null
-  const field = name => clean.split(/\r?\n/).map(line => line.match(new RegExp(`^\\s*(?:[-+]\\s*)?${name}\\s*[:=：]\\s*(.+)$`, 'i'))?.[1]?.trim()).filter(Boolean) ?? []
-  const findings = field('FINDING')
-  return { verdict, evidence: field('EVIDENCE'), findings }
+export function parseSupervisionReply(text, previousStatus = null) {
+  const lines = String(text ?? '').replace(/[*_`]/g, '').split(/\r?\n/)
+  // Older supervisors explicitly continued a verified verdict on the same line.
+  if (previousStatus === 'aligned' || previousStatus === 'deviation') {
+    const continued = /^\s*(?:继续)?沿用(?:上次|上一轮)(?:判断|结论)[:：]\s*(VERDICT\s*[:=：]\s*(aligned|deviation))\s*$/i
+    for (const [index, line] of lines.entries()) {
+      const match = line.match(continued)
+      if (match && match[2].toLowerCase() === previousStatus) lines[index] = match[1]
+    }
+  }
+  const marker = /^\s*(?:[-+]\s*)?VERDICT\s*[:=：]\s*/i
+  const start = lines.findIndex(line => marker.test(line))
+  const fields = lines.slice(start + 1)
+  const value = lines[start]?.replace(marker, '').trim().toLowerCase()
+  if (!['deviation', 'aligned', 'unreadable'].includes(value) || fields.some(line => marker.test(line))) {
+    return { verdict: null, evidence: [], findings: [] }
+  }
+  const field = name => fields.map(line => line.match(new RegExp(`^\\s*(?:[-+]\\s*)?${name}\\s*[:=：]\\s*(.+)$`, 'i'))?.[1]?.trim()).filter(Boolean)
+  return { verdict: value, evidence: field('EVIDENCE'), findings: field('FINDING') }
 }
 
 function promptRequirement({ role, requirement, evidenceContext }) {
@@ -167,11 +180,14 @@ function promptRequirement({ role, requirement, evidenceContext }) {
   return { title, parts }
 }
 
-export function buildSupervisionPrompt({ target, continuation, candidates = [] }) {
+export function buildSupervisionPrompt({ target, continuation, previousStatus, candidates = [] }) {
   const requirement = target.requirement ?? {}
-  const heading = continuation
-    ? '继续核验同一目标。请先接续并重申你上一轮得出的结论及其依据，再按下面要求重新只读核验当前工作树。'
-    : '请开始本轮只读监督核验。'
+  let heading = '请开始本轮只读监督核验。'
+  if (continuation) {
+    heading = ['aligned', 'deviation'].includes(previousStatus)
+      ? '继续核验同一目标。按当前工作树重新核实上一轮结论及其依据，变化写入本轮 EVIDENCE。'
+      : '上一轮未核实或没有可用结论。重新读取当前工作树，独立判断，不得沿用旧结论或旧偏差。'
+  }
   return [
     '[HIVE-SUPERVISION]',
     roleSkillPrompt('supervisor'),
@@ -206,7 +222,7 @@ export function buildSupervisionPrompt({ target, continuation, candidates = [] }
     '- 你只能报告。严禁编辑或创建任何文件，严禁运行写入命令或调用改变代码、任务、授权、审批、合入或交付的工具。',
     '- 不要代替执行者修复问题，也不要更改目标会话。',
     '- 如需提出建议，仅可单独一行写成 [HIVE-SUGGESTION] {"kind":"...","target":"...","reason":"..."}；建议不产生执行动作。',
-    '最终只输出以下格式的纯文本（每条偏离单独一行 FINDING）：',
+    '最终只输出本轮结果。VERDICT 单独一行且只能出现一次，选择一个值。每条当前偏离单独一行 FINDING：',
     'VERDICT=deviation|aligned|unreadable',
     'EVIDENCE=实际读取到的依据',
     'FINDING=有依据的偏离；每条单独一行；没有则省略',
@@ -320,8 +336,9 @@ export function createSupervisionSessionService({ stateDir, services, store = nu
       const before = await eventsOf(controller, sessionId)
       const endCount = before.filter(event => event.type === 'turn/end').length
       const baselineSeq = before.reduce((max, event) => Number.isSafeInteger(event.seq) ? Math.max(max, event.seq) : max, 0)
-      const continuation = relation.turns.some(turn => turn.status !== 'timeout') || options.followUp === true
-      const promptText = buildSupervisionPrompt({ target, continuation, candidates })
+      const previousStatus = relation.turns.at(-1)?.status
+      const continuation = relation.turns.length > 0 || options.followUp === true
+      const promptText = buildSupervisionPrompt({ target, continuation, previousStatus, candidates })
       const request = requestId()
       let receipt
       try { receipt = await controller.prompt({ requestId: request, sessionId, mode: 'queue', content: [{ type: 'text', text: promptText }] }, signalFor(turnTimeoutMs)) } catch (error) {
@@ -350,7 +367,7 @@ export function createSupervisionSessionService({ stateDir, services, store = nu
         return { status: 'unavailable', reason: 'supervisor-turn-' + endKind, sessionId, reused: !created, at, prompted: true }
       }
       const assistantText = fresh.filter(event => event.type === 'assistant/message').map(event => messageText(event.data?.message ?? event.data)).filter(Boolean).join('\n').slice(-MAX_RESPONSE_CHARS)
-      const parsed = parseSupervisionReply(assistantText)
+      const parsed = parseSupervisionReply(assistantText, previousStatus)
       const verified = inspectFileReadEvidence(fresh, targetPath, candidates)
       const evidence = verified
       const pathViolation = verified.pathViolation

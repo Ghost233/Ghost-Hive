@@ -26,7 +26,6 @@ function makeFixture(options = {}) {
   const workspace = { id: 'ws-target', path: targetPath, sessionIds: [targetId] }
   const registry = { list: () => [workspace], get: id => id === workspace.id ? workspace : undefined }
   const agents = new Map([[targetId, { id: targetId, status: 'idle', session: { id: targetId } }]])
-  let promptCount = 0
   const append = (session, type, data = {}) => { const seq = (session.events.at(-1)?.seq ?? 0) + 1; session.events.push({ seq, type, data }) }
   const controller = {
     async create(request) {
@@ -49,7 +48,7 @@ function makeFixture(options = {}) {
     },
     async prompt(request) {
       calls.prompt.push(clone(request))
-      promptCount += 1
+      const promptCount = calls.prompt.filter(call => call.sessionId === request.sessionId).length
       const session = sessions.get(request.sessionId)
       const target = sessions.get(targetId)
       const readMode = options.readMode ?? 'both'
@@ -69,7 +68,8 @@ function makeFixture(options = {}) {
       const reply = options.reply ?? (promptCount === 1
         ? 'VERDICT=deviation\nEVIDENCE=已读目标工作树的实现文件\nFINDING=REQ-001 要求测试证据，但 EVID-001 说明尚没有测试输出。'
         : '继续沿用上一轮判断：VERDICT=deviation\nEVIDENCE=EVID-001 仍未附测试输出\nFINDING=上一轮指出的 REQ-001 对 EVID-001 的偏离仍成立。')
-      append(session, 'assistant/message', { message: { content: [{ type: 'text', text: typeof reply === 'function' ? reply(promptCount, request) : reply }] } })
+      const value = typeof reply === 'function' ? reply(promptCount, request) : reply
+      append(session, 'assistant/message', { message: { content: [value].flat().map(text => ({ type: 'text', text })) } })
       append(session, 'turn/end', { reason: { kind: options.endKind ?? 'completed' } })
       void target
       return { accepted: true }
@@ -103,6 +103,53 @@ test('parses only explicit verdicts and never treats prose as aligned', () => {
   const parsed = parseSupervisionReply('VERDICT: deviation\nFINDING: REQ-001 conflicts with EVID-001\nFINDING: second grounded deviation')
   assert.equal(parsed.verdict, 'deviation')
   assert.equal(parsed.findings.length, 2)
+})
+
+test('only a single explicit current verdict can authorize a supervision result', () => {
+  const current = parseSupervisionReply('上一轮 VERDICT=deviation\nFINDING=旧问题\nVERDICT=aligned\nEVIDENCE=已复核')
+  assert.equal(current.verdict, 'aligned')
+  assert.deepEqual(current.findings, [])
+  assert.deepEqual(current.evidence, ['已复核'])
+  const legacy = '继续沿用上一轮判断：VERDICT=aligned'
+  assert.equal(parseSupervisionReply(legacy, 'aligned').verdict, 'aligned')
+  assert.equal(parseSupervisionReply(legacy, 'unverified').verdict, null)
+  assert.equal(parseSupervisionReply(legacy, 'deviation').verdict, null)
+  for (const text of ['EVIDENCE=previous VERDICT=aligned', 'VERDICT=aligned\nVERDICT=unreadable',
+    'VERDICT=deviation|aligned|unreadable', 'VERDICT=aligned\nVERDICT=unknown']) {
+    assert.equal(parseSupervisionReply(text).verdict, null, text)
+  }
+})
+
+test('an unverified deviation is not reaffirmed on the next stable observation', async t => {
+  const f = makeFixture({ reply: count => count === 1
+    ? 'VERDICT=deviation\nEVIDENCE=old snapshot\nFINDING=obsolete finding'
+    : 'VERDICT=aligned\nEVIDENCE=verified fresh read' })
+  t.after(() => fs.rmSync(f.root, { recursive: true, force: true }))
+  const compact = f.services.compaction.compactNow
+  f.services.compaction.compactNow = async (...args) => {
+    const result = await compact(...args)
+    if (f.calls.compactNow.length === 1) f.sessions.get(f.target.id).events.push({ seq: 4, type: 'step/start', data: {} })
+    return result
+  }
+  const first = await f.service.observe(f.target)
+  assert.equal(first.status, 'unverified')
+  assert.equal(first.rawVerdict, 'deviation')
+  const second = await f.service.observe(f.target, { followUp: true })
+  assert.equal(second.sessionId, first.sessionId)
+  assert.equal(second.status, 'aligned')
+  assert.deepEqual(second.findings, [])
+  const prompt = f.calls.prompt[1].content[0].text
+  assert.match(prompt, /上一轮.*未核实/)
+  assert.doesNotMatch(prompt, /重申|obsolete finding/)
+  assert.deepEqual(f.service.relation(first.key).turns.map(turn => turn.status), ['unverified', 'aligned'])
+})
+
+test('a native text block starting the verdict stays separate from progress prose', async t => {
+  const f = makeFixture({ reply: ['我会复核当前文件。', 'VERDICT=deviation\nEVIDENCE=本轮读取\nFINDING=缺测试'] })
+  t.after(() => fs.rmSync(f.root, { recursive: true, force: true }))
+  const result = await f.service.observe(f.target)
+  assert.equal(result.status, 'deviation')
+  assert.deepEqual(result.findings, ['缺测试'])
 })
 
 test('creates one read-only supervisor in the target workspace and reports a grounded deviation', async t => {
@@ -195,6 +242,8 @@ test('the same target in a different space starts a separate supervisor and reta
   const second = await f.service.observe({ ...f.target, spaceId: 'space-b' })
   assert.equal(second.status, 'deviation')
   assert.notEqual(first.sessionId, second.sessionId)
+  assert.match(f.calls.prompt[1].content[0].text, /请开始本轮只读监督核验/)
+  assert.doesNotMatch(second.response, /沿用上一轮/)
   const state = f.store.load()
   assert.equal(state.retired[0].spaceId, 'space-a')
   assert.equal(state.retired[0].supervisorSessionId, first.sessionId)
