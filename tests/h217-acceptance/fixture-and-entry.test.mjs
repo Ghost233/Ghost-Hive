@@ -43,6 +43,15 @@ test('isolated multi-repo fixture creates 3 local bare remotes, credential.helpe
       assert.ok(helper.endsWith('/nonexistent/repo-config/gh auth git-credential'))
     }
     assert.ok(fs.existsSync(manifest.ghStorePath))
+    const { issues, prs } = JSON.parse(fs.readFileSync(manifest.ghStorePath, 'utf8'))
+    const main = issues['fixture-org/coord#100']
+    for (const key of ['fixture-org/repo-a#1', 'fixture-org/repo-a#2', 'fixture-org/repo-b#3']) {
+      assert.ok(main.body.includes(key))
+      assert.ok(issues[key].title)
+    }
+    for (const row of [...Object.values(issues), ...Object.values(prs)]) {
+      assert.doesNotMatch([row.title, row.body].join('\n'), /review fail|auto-fix|rereview|CI failure|-> pass/i)
+    }
     assert.ok(fs.existsSync(path.join(manifest.binDir, 'gh')))
     assert.ok(fs.existsSync(path.join(manifest.binDir, 'git')))
 

@@ -304,16 +304,16 @@ export async function createH217MultiRepoFixture({ outDir } = {}) {
         state: 'open',
         body: [
           'Synthetic isolated acceptance main issue (NOT a real GitHub issue).',
-          '- [ ] fixture-org/repo-a#1 (Task A: review fail -> auto-fix -> rereview -> handback)',
-          '- [ ] fixture-org/repo-a#2 (Task B: reuse executor session after A handover)',
-          '- [ ] fixture-org/repo-b#3 (Task C: backfill + CI failure -> wait -> recovery -> pass)',
+          '- [ ] fixture-org/repo-a#1 (Task A: normalize whitespace)',
+          '- [ ] fixture-org/repo-a#2 (Task B: count Unicode code points)',
+          '- [ ] fixture-org/repo-b#3 (Task C: label normalized text)',
         ].join('\n'),
         user: { login: 'hive-user-fixture' },
         html_url: 'https://github.com/fixture-org/coord/issues/100',
       },
       'fixture-org/repo-a#1': {
         number: 1,
-        title: 'Task A (review fail -> auto-fix -> rereview)',
+        title: 'Task A: normalize whitespace',
         state: 'open',
         body: 'Synthetic Task A.',
         user: { login: 'hive-user-fixture' },
@@ -321,7 +321,7 @@ export async function createH217MultiRepoFixture({ outDir } = {}) {
       },
       'fixture-org/repo-a#2': {
         number: 2,
-        title: 'Task B (same-session reuse after A handover)',
+        title: 'Task B: count Unicode code points',
         state: 'open',
         body: 'Synthetic Task B.',
         user: { login: 'hive-user-fixture' },
@@ -329,7 +329,7 @@ export async function createH217MultiRepoFixture({ outDir } = {}) {
       },
       'fixture-org/repo-b#3': {
         number: 3,
-        title: 'Task C (slot backfill + CI failure -> wait -> recovery)',
+        title: 'Task C: label normalized text',
         state: 'open',
         body: 'Synthetic Task C.',
         user: { login: 'hive-user-fixture' },
@@ -340,7 +340,7 @@ export async function createH217MultiRepoFixture({ outDir } = {}) {
     prs: {
       'fixture-org/repo-b#3': {
         number: 3,
-        title: 'PR for Task C (CI failure fixture)',
+        title: 'Task C: add label formatting',
         state: 'open',
         merged: false,
         head: { ref: 'issue/3-task-c', sha: headC },

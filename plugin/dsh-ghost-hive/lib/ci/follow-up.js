@@ -142,6 +142,7 @@ export function buildCiInvestigationPrompt({ record, intake, classification, del
     '关联 PR #' + (ci.prNumber ?? '?') + ' 的当前候选 ' + (ci.candidateSha ?? '') + ' 有必需检查失败：' + failed.join('、') + '。',
     `先用 hive_query_issue_progress 查询 ${record.issueKey}，比对 PR、候选提交、检查名与最近观察时间。未观测、过期或其他候选的结果不得当作通过。`,
     '若同一候选仍失败，请在当前有效执行现场实际排查，读取可用日志，定位原因并按权限修复、重跑或说明阻塞。',
+    '仅在查明外部依赖仍阻塞本单且尚未登记等待时，立即用 hive_register_wait 的 condition 登记所缺结果、PR、提交、检查名和阻塞原因，保留登记时间。可自行修复、原因不明或已恢复时不要补登记。',
     '若已恢复，核实自己登记的具体等待条件是否满足。仅在满足时用 hive_register_wait 传原 condition、issueKey 和 resolveRegisteredAt 解除对应等待，保留其他阻塞。',
   ]
   if (waits.length > 0) lines.push('仍需等待的必需检查（成功只解除各自等待）：' + waits.join('、') + '。')

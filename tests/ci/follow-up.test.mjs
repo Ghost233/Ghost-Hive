@@ -145,6 +145,8 @@ test('existing blockers remain effective while CI failure is pending and the wak
   assert.equal(ready.deliveryId, evidence.deliveryId)
   assert.match(ready.instruction, /\[HIVE-CI-FOLLOWUP issue=github\.com\/acme-org\/service-alpha#155/)
   assert.match(ready.instruction, /hive_query_issue_progress.*service-alpha#155.*PR.*候选.*时间/)
+  assert.match(ready.instruction, /外部依赖.*仍阻塞.*hive_register_wait.*condition.*登记/)
+  assert.match(ready.instruction, /可自行修复.*已恢复.*不要.*登记/)
   assert.match(ready.instruction, /核实.*hive_register_wait.*resolveRegisteredAt/)
   assert.match(ready.instruction, /未观测.*过期.*不得/)
   assert.match(ready.instruction, /build/)
