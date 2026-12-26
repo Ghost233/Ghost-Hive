@@ -228,35 +228,55 @@ test('unit service: active close never calls local patrol, skips periodic timer,
   assert.equal(observeCalls.length, 0)
 })
 
-test('offline supervision rechecks the exact execution round before routing a completion contradiction to Sol', async t => {
+test('offline supervision rechecks the exact execution round before routing a completion contradiction to Sol', t => checkLateObservation(t, 'offline'))
+
+for (const change of ['new delivery', 'seat released', 'in-review', 'fix-requested', 'unchanged']) {
+  test('online supervision rechecks the executor before diagnosis: ' + change, t => checkLateObservation(t, change))
+}
+
+async function checkLateObservation(t, change) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hive-late-result-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
   const fx = buildTargetFixture(root, { number: 55 })
   let current = fx.record
+  let review = null
   let observations = 0
   const calls = []
   const service = createSupervisionService({
     stateDir: path.join(root, 'state'),
     intakeStore: { listTakeovers: () => [fx.intake] },
     executionStore: { list: () => [current], getByIssue: () => current },
+    reviewStore: { getLatestByIssue: () => review },
     worktreeStore: { getByIssue: () => fx.worktree },
     spaces: { getSpace: () => ({ id: 'space-1', lifecycle: { state: 'active' } }) },
     nativeServices: { workspaceRegistry: fx.registry },
     supervisionSessions: { observe: async () => {
       observations++
       current = structuredClone(current)
-      current.status = 'settled'
-      current.seats[0].status = 'released'
+      if (change === 'offline' || change === 'seat released') {
+        current.status = 'settled'
+        current.seats[0].status = 'released'
+      }
+      if (change === 'new delivery') current.deliveries.push({ ...current.deliveries[0], id: 'next' })
+      if (change === 'in-review' || change === 'fix-requested') review = { status: change }
+      if (change !== 'offline') return { status: 'deviation', rawVerdict: 'deviation', sessionId: 'observer',
+        evidence: ['read src/feature.js'], findings: ['Missing test evidence'],
+        response: 'VERDICT=deviation\nEVIDENCE=read src/feature.js\nFINDING=Missing test evidence' }
       return { status: 'unavailable', reason: 'target-history-changed-during-compaction' }
     } },
-    diagnosis: { observeAnomaly: async input => { calls.push(input) } },
+    diagnosis: { observeDeviation: async input => { calls.push(input) }, observeAnomaly: async input => { calls.push(input) } },
     config: { enabled: true, provider: SUPERVISOR_SELECTION.provider, model: SUPERVISOR_SELECTION.model },
     timers: { setTimeout: () => ({ unref() {} }), clearTimeout() {} },
   })
-  await service.scan('manual')
+  const scan = await service.scan('manual')
+  if (change !== 'offline') assert.equal(scan.checked[0].status, 'online')
   assert.equal(observations, 1)
-  assert.equal(calls.length, 0, 'a stale holding-seat observation must not trigger diagnosis after the seat settles')
-})
+  assert.equal(calls.length, change === 'unchanged' ? 1 : 0, change)
+  if (change !== 'offline' && change !== 'unchanged') {
+    assert.equal(scan.checked[0].native.status, 'deviation')
+    assert.equal(scan.checked[0].diagnosis.reason, review ? 'independent-review-active' : 'target-changed')
+  }
+}
 
 test('unit service: accidental offline only hands clear anomaly, never periodic Sol patrol, and respects space pause', async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hive119-unit-online-'))

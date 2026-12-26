@@ -877,6 +877,20 @@ export function createSupervisionService({
         interruption: result.interruption?.status ?? null,
         stall: result.stall ? { stage: result.stall.stage, rounds: result.stall.rounds, reviewActive: result.stall.reviewActive } : null,
       }
+      // The model can finish after a new delivery, seat release or review start.
+      // Preserve the observation without acting on a superseded execution round.
+      if (task.role === 'executor' && result.status === 'online') {
+        const current = currentExecutorFor(task)
+        if (!current || !sameExecutionRound(current.record, task.record)) {
+          item.diagnosis = { action: 'none', status: 'withheld', reason: 'target-changed' }
+          return item
+        }
+        if (reviewIsActive(current.review)) {
+          item.diagnosis = { action: 'none', status: 'withheld', reason: 'independent-review-active' }
+          return item
+        }
+        task = current
+      }
       // #118: verified deviations go back to the original effective session, or
       // escalate to the independent read-only Sol diagnostician when complex or
       // when correction was ineffective. Only successful observations enter it.
