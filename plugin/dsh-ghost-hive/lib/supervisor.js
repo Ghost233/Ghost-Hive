@@ -58,6 +58,10 @@ const ERROR_HINTS = {
   RATE_LIMIT: '模型服务限流。',
   CONTEXT_WINDOW_EXCEEDED: '证据超出模型上下文窗口。',
   'invalid-response': '监督模型响应缺少可读文本。',
+  'trusted-target-unavailable': '受管任务缺少可信需求或真实证据目录，未发起监督。',
+  'unreadable': '监督者无权读取或未取得实际证据，不能报告正常。',
+  'supervision-busy': '该目标的监督会话正忙，未叠加发送。',
+  'supervision-unverified': '监督回合未完成核验或独立压缩，未记为正常。',
 }
 
 function isNonEmptyString(value) {
@@ -946,6 +950,8 @@ export async function superviseIssue({
   config = {},
   store,
   llm,
+  observer = null,
+  targetInput = null,
   supervisionSelection,
   events = [],
   tests = [],
@@ -1000,16 +1006,47 @@ export async function superviseIssue({
       alerts: newInterruption && saved.interruption ? [{ id: saved.interruption.id, kind: 'interruption', status: 'open', openedAt: saved.interruption.since }] : [],
     }
   }
-  if (!llm || typeof llm.stream !== 'function' || provider === '' || model === '') {
-    return fail({ code: 'model-unavailable', message: ERROR_HINTS['model-unavailable'], at })
+  const useNative = observer !== null && observer !== undefined
+  if (provider === '' || model === '') return fail({ code: 'model-unavailable', message: ERROR_HINTS['model-unavailable'], at })
+  if (useNative && typeof observer.observe !== 'function') return fail({ code: 'model-unavailable', message: ERROR_HINTS['model-unavailable'], at })
+  if (!useNative && (!llm || typeof llm.stream !== 'function')) return fail({ code: 'model-unavailable', message: ERROR_HINTS['model-unavailable'], at })
+  if (useNative && (!targetInput || targetInput.error || !targetInput.target)) {
+    return fail({ code: 'trusted-target-unavailable', message: ERROR_HINTS['trusted-target-unavailable'], reason: targetInput?.error ?? 'managed-target-missing', at })
   }
 
-  const evidence = buildSupervisionEvidence({ record, intake, changes, events, tests, triggers: triggers.reasons, stall })
-  const prompt = buildSupervisionPrompt(evidence, maxPromptChars)
   const timeoutSignal = AbortSignal.timeout(timeoutMs)
   const requestSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal
   let iterator = null
   let advice = ''
+  let native = null
+  if (useNative) {
+    let observed
+    try {
+      observed = await observer.observe(targetInput.target, { timeoutMs, signal: requestSignal })
+    } catch (caught) {
+      const classified = classifyLlmError(caught, { timedOut: timeoutSignal.aborted, callerAborted: Boolean(signal?.aborted) })
+      return fail({ ...classified, at })
+    }
+    if (!observed || typeof observed !== 'object') return fail({ code: 'invalid-response', message: ERROR_HINTS['invalid-response'], at })
+    native = {
+      status: observed.status ?? null, verdict: observed.rawVerdict ?? null, reason: observed.reason ?? null,
+      findings: Array.isArray(observed.findings) ? observed.findings.slice(0, 8) : [],
+      evidence: observed.evidence ?? null, compression: observed.compression ?? null,
+      targetUnchangedDuringCompaction: observed.targetUnchangedDuringCompaction ?? null,
+      sessionId: observed.sessionId ?? null, reused: observed.reused ?? null,
+    }
+    if (observed.status !== 'deviation' && observed.status !== 'aligned') {
+      const reason = typeof observed.reason === 'string' ? observed.reason : ''
+      const code = reason === 'supervisor-turn-timeout' ? 'timeout'
+        : observed.status === 'unreadable' ? 'unreadable'
+        : /busy|in-flight/.test(reason) ? 'supervision-busy' : 'supervision-unverified'
+      return { ...fail({ code, message: ERROR_HINTS[code], reason: reason || null, at }), native }
+    }
+    if (!isNonEmptyString(observed.response)) return { ...fail({ code: 'invalid-response', message: ERROR_HINTS['invalid-response'], at }), native }
+    advice = observed.response
+  } else {
+  const evidence = buildSupervisionEvidence({ record, intake, changes, events, tests, triggers: triggers.reasons, stall })
+  const prompt = buildSupervisionPrompt(evidence, maxPromptChars)
   try {
     const stream = llm.stream({
       provider,
@@ -1040,6 +1077,7 @@ export async function superviseIssue({
     const classified = classifyLlmError(caught, { timedOut: timeoutSignal.aborted, callerAborted: Boolean(signal?.aborted) })
     return fail({ ...classified, at })
   }
+  }
 
   if (!isNonEmptyString(advice)) return fail({ code: 'invalid-response', message: ERROR_HINTS['invalid-response'], at })
   const trimmed = advice.trim().slice(0, MAX_ADVICE)
@@ -1060,7 +1098,13 @@ export async function superviseIssue({
     triggers: triggers.reasons, findings, alerts, suggestions, suggestionAlerts,
     stall, correction,
     interruption: saved.interruption ?? null,
+    ...(native ? { native } : {}),
   }
+}
+
+/** Production read-only native supervision entry. Only this form is wired into the normal supervision scan. */
+export async function superviseNativeIssue(args = {}) {
+  return superviseIssue({ ...args, llm: null })
 }
 
 /**

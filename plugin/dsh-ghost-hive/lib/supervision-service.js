@@ -6,7 +6,8 @@
 // task exists and are cancellable on dispose. A confirmed stall may stop
 // automatic advance while the native session and its seat remain intact.
 import path from 'node:path'
-import { openSupervisorStore, superviseIssue, fallbackTargets, stopAutomaticAdvance, reviewIsActive, analyzeStallConfirmation, noGainRepeats, summarizeSupervisionStatus, FALLBACK_INTERVAL_MS } from './supervisor.js'
+import { openSupervisorStore, superviseNativeIssue, fallbackTargets, stopAutomaticAdvance, reviewIsActive, analyzeStallConfirmation, noGainRepeats, summarizeSupervisionStatus, FALLBACK_INTERVAL_MS } from './supervisor.js'
+import { buildManagedSupervisionTarget } from './supervision-session.js'
 import { noticeMessage } from './reminders.js'
 import { readCurrentTurnUserText } from './github-issue.js'
 
@@ -43,7 +44,7 @@ export function createSupervisionService({
   spaces = null,
   reminders = null,
   config = {},
-  llm = null,
+  supervisionSessions = null,
   readEvents = null,
   now = Date.now,
   timers = { setTimeout, clearTimeout },
@@ -192,7 +193,8 @@ export function createSupervisionService({
         try { events = await readEvents(record.sessionId) } catch { events = [] }
       }
       const review = reviewStore?.getLatestByIssue?.(record.repoKey, record.number) ?? null
-      tasks.push({ record, intake, entry: entries.get(record.issueKey) ?? null, events, review })
+      const worktree = worktreeStore?.getByIssue?.(record.repoKey, record.number) ?? null
+      tasks.push({ record, intake, worktree, entry: entries.get(record.issueKey) ?? null, events, review })
     }
     const nowMs = Number.isSafeInteger(options.now) ? options.now : now()
     const selected = fallbackTargets({ tasks, now: nowMs, intervalMs: origin === 'fallback' ? settings.fallbackIntervalMs : 0 })
@@ -204,18 +206,26 @@ export function createSupervisionService({
       const managedIssueKeys = typeof spaceId === 'string' && spaceId !== ''
         ? managed.filter(item => (item.intake?.spaceId ?? item.record.spaceId) === spaceId).map(item => item.record.issueKey)
         : []
-      const tests = worktreeStore?.getByIssue?.(task.intake?.repoKey, task.intake?.number)?.initialization
-        ? [{ name: 'worktree-initialization', outcome: worktreeStore.getByIssue(task.intake.repoKey, task.intake.number).initialization.status }]
+      const tests = task.worktree?.initialization
+        ? [{ name: 'worktree-initialization', outcome: task.worktree.initialization.status }]
         : []
-      const result = await superviseIssue({
+      const observer = typeof supervisionSessions === 'function' ? supervisionSessions() : supervisionSessions
+      const targetInput = buildManagedSupervisionTarget({
+        record: task.record, intake: task.intake, worktree: task.worktree,
+        workspaceRegistry: native().workspaceRegistry ?? null,
+      })
+      const result = await superviseNativeIssue({
         record: task.record, intake: task.intake, config: settings, store,
-        llm: typeof llm === 'function' ? llm() : llm, supervisionSelection: selection(), events: task.events, tests, managedIssueKeys,
+        observer, targetInput, supervisionSelection: selection(), events: task.events, tests, managedIssueKeys,
         review: task.review,
         now: () => new Date(nowMs).toISOString(),
       })
       const item = {
         issueKey: task.record.issueKey,
         status: result.status,
+        reason: result.error?.reason ?? result.error?.code ?? result.reason ?? null,
+        native: result.native ?? null,
+        advice: typeof result.advice === 'string' ? result.advice.slice(0, 2000) : null,
         triggers: result.triggers ?? [],
         findings: (result.findings ?? []).map(finding => finding.kind),
         suggestions: (result.suggestions ?? []).map(suggestion => suggestion.kind + ':' + suggestion.status),

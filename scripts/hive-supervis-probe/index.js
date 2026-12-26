@@ -1,0 +1,110 @@
+import fs from 'node:fs'
+import http from 'node:http'
+import path from 'node:path'
+import { readSessionEvents } from '../../plugin/dsh-ghost-hive/lib/execution.js'
+import { getHostEntry } from '../../plugin/dsh-ghost-hive/lib/host-registry.js'
+import { buildManagedSupervisionTarget, supervisionRelationKey } from '../../plugin/dsh-ghost-hive/lib/supervision-session.js'
+
+export const name = 'hive-supervis-probe'
+export const inject = ['sessionController', 'sessions', 'agents', 'workspaceRegistry', 'permissionPresets']
+
+const send = (res, status, value) => {
+  const body = JSON.stringify(value) + '\n'
+  res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'content-length': Buffer.byteLength(body) })
+  res.end(body)
+}
+const bodyOf = req => new Promise((resolve, reject) => {
+  const chunks = []
+  let size = 0
+  req.on('data', chunk => { size += chunk.length; if (size > 128 * 1024) { reject(new Error('body too large')); req.destroy(); return } chunks.push(chunk) })
+  req.on('end', () => { const raw = Buffer.concat(chunks).toString('utf8').trim(); if (!raw) { resolve({}); return } try { resolve(JSON.parse(raw)) } catch (error) { reject(error) } })
+  req.on('error', reject)
+})
+
+export async function apply(ctx, config = {}) {
+  const stateDir = config.stateDir
+  const token = config.controlToken
+  const workspacePath = config.workspacePath
+  if (typeof stateDir !== 'string' || stateDir === '' || typeof token !== 'string' || token.length < 16 || typeof workspacePath !== 'string') throw new Error('hive-supervis-probe: stateDir, workspacePath and a strong controlToken are required')
+  const controller = ctx.get('sessionController')
+  const agents = ctx.get('agents')
+  const sessions = ctx.get('sessions')
+  const registry = ctx.get('workspaceRegistry')
+  const directRegistry = ctx.workspaceRegistry
+  const pathOf = workspace => workspace?.path ?? (() => { try { return registry.environments.mainDirectory(workspace.defaultEnvironmentId) } catch { return null } })()
+  const readAll = sessionId => readSessionEvents(controller, sessionId, AbortSignal.timeout(30000))
+  const server = http.createServer(async (req, res) => {
+    try {
+      if (req.headers['x-hive-probe-token'] !== token) { send(res, 401, { error: 'unauthorized' }); return }
+      const url = new URL(req.url, 'http://127.0.0.1')
+      if (req.method === 'GET' && url.pathname === '/status') {
+        const hive = getHostEntry('dsh-ghost-hive')
+        send(res, 200, { ok: true, pid: process.pid, hasSupervisionSessions: Boolean(hive?.supervisionSessions), sameRegistry: registry === directRegistry, getListCount: registry.list().length, directListCount: directRegistry?.list?.().length ?? null, workspaces: registry.list().map(w => ({ id: w.id, path: pathOf(w), keys: Object.keys(w), sessionIds: [...w.sessionIds], sessionIdsIsArray: Array.isArray(w.sessionIds) })) })
+        return
+      }
+      if (req.method === 'POST' && url.pathname === '/prepare') {
+        const existing = registry.list().find(w => pathOf(w) === workspacePath)
+        const workspace = existing ?? await registry.create(workspacePath, 'Synthetic supervision target')
+        const created = await controller.create({ workspaceId: workspace.id })
+        const targetId = created.sessionId
+        await controller.rename({ sessionId: targetId, title: 'Synthetic executor history' })
+        const live = sessions.get(targetId)
+        if (live === undefined) throw new Error('target session is not live')
+        const existingEvents = await readAll(targetId)
+        let seeded = false
+        if (!existingEvents.some(event => event.type === 'turn/end')) {
+          live.append([['turn/start', { turn: 1 }], ['turn/end', { turn: 1, reason: { kind: 'completed' } }]])
+          seeded = true
+        }
+        const events = await readAll(targetId)
+        const workspacePathReal = fs.realpathSync(workspacePath)
+        if (fs.realpathSync(pathOf(workspace)) !== workspacePathReal) throw new Error('registered workspace does not match synthetic target directory')
+        const repoKey = 'github.com/synthetic/hive-115'
+        const number = 115
+        const issueKey = repoKey + '#' + number
+        const branch = 'synthetic/issue-115'
+        const baseCommit = '0'.repeat(40)
+        const deliveries = [{ id: 'synthetic-delivery-1', sessionId: targetId, status: 'observed', endKind: 'completed', endSeq: events.at(-1)?.seq ?? null }]
+        const record = { id: 'synthetic-execution-115', spaceId: 'synthetic-space', repoKey, number, issueKey, status: 'running', seats: [{ id: 'synthetic-seat', status: 'held' }], sessions: [{ sessionId: targetId, workspaceId: workspace.id }], sessionId: targetId, originalSessionId: targetId, worktreePath: workspacePathReal, branch, baseCommit, deliveries, tests: [], compaction: { count: 0 } }
+        const intake = { id: 'synthetic-intake-115', spaceId: 'synthetic-space', repoKey, number, url: 'https://example.invalid/synthetic/hive/issues/115', title: 'Deliver checkout total with an automated test', issueState: 'OPEN', bodyExcerpt: config.requirement ?? '', bodyTruncated: false }
+        const worktree = { repoKey, number, path: workspacePathReal, branch, baseCommit, initialization: { status: 'done' } }
+        const built = buildManagedSupervisionTarget({ record, intake, worktree, workspaceRegistry: registry })
+        if (built.error || !built.target) throw new Error('real registered workspace rejected by managed target builder: ' + built.error)
+        send(res, 200, { workspaceId: workspace.id, workspacePath: workspacePathReal, targetSessionId: targetId, seeded, events, task: { record, intake, worktree }, target: built.target })
+        return
+      }
+      if (req.method === 'GET' && url.pathname === '/events') {
+        const sessionId = url.searchParams.get('sessionId')
+        const events = await readAll(sessionId)
+        const agent = agents.get(sessionId) ?? null
+        send(res, 200, { sessionId, events, agentStatus: agent?.status ?? null, selection: agent?.model?.current?.() ?? null })
+        return
+      }
+      if (req.method === 'POST' && url.pathname === '/observe') {
+        const input = await bodyOf(req)
+        const hive = getHostEntry('dsh-ghost-hive')
+        if (!hive?.supervision || !hive?.supervisionSessions) { send(res, 503, { error: 'production supervision entry unavailable' }); return }
+        if (!input.task?.record || !input.task?.intake || !input.task?.worktree) throw new Error('task with trusted intake and registered worktree required')
+        if (input.options?.followUp === true) input.task.record.deliveries.push({ id: 'synthetic-delivery-2', sessionId: input.task.record.sessionId, status: 'observed', endKind: 'completed', endSeq: input.task.record.deliveries.at(-1)?.endSeq ?? null })
+        // Exercise the normal production scan, never the observer directly. The
+        // scan's native result is already the model output of that same entry.
+        const scan = await hive.supervision.scan('manual', { tasks: [input.task] })
+        const key = supervisionRelationKey({ role: 'executor', id: input.task.record.issueKey, path: input.task.worktree.path })
+        const relation = hive.supervisionSessions.relation(key)
+        // Return the normal scan summary unchanged. The native fields therein are
+        // the evidence emitted by the same production entry, not a parallel call.
+        send(res, 200, { ...scan, relation })
+        return
+      }
+      send(res, 404, { error: 'not-found' })
+    } catch (error) { send(res, 500, { error: String(error?.message ?? error) }) }
+  })
+  await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve) })
+  const port = server.address().port
+  fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 })
+  const controlPath = path.join(stateDir, 'control.json')
+  fs.writeFileSync(controlPath, JSON.stringify({ port, token, pid: process.pid }) + '\n', { mode: 0o600 })
+  ctx.effect?.(() => () => { server.close(); try { fs.rmSync(controlPath, { force: true }) } catch {} }, 'hive-supervis-probe server')
+}
+
+export default { name, inject, apply }

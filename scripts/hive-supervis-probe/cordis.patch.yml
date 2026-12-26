@@ -1,0 +1,5 @@
+# Isolated Host-only probe bundle; the launcher supplies config via a temporary --patch overlay.
+- insert:
+    - id: hive-supervis-probe
+      name: '@local/hive-supervis-probe'
+      config: {}

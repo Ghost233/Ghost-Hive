@@ -74,6 +74,21 @@ function makeLlm(options = {}) {
   }
 }
 
+function makeNativeObserver() {
+  return {
+    calls: [],
+    async observe(target) {
+      this.calls.push(target)
+      return {
+        status: 'aligned', rawVerdict: 'aligned', findings: [], response: 'VERDICT=aligned\nEVIDENCE=read src/feature.js',
+        evidence: { found: ['src/feature.js'], missing: [] },
+        sessionId: 'supervisor-1', reused: false, compression: { compacted: false },
+        targetUnchangedDuringCompaction: true,
+      }
+    },
+  }
+}
+
 function makeStore(t) {
   const root = tempRoot(t)
   return { root, file: path.join(root, 'state', 'supervision.json'), store: openSupervisorStore(path.join(root, 'state', 'supervision.json')) }
@@ -419,22 +434,30 @@ test('one interruption episode yields one alert and one inbox event; active clos
 
 test('the production supervision loop schedules nothing without tasks, cancels its timers on dispose, checks once and skips unchanged evidence without stopping work', async (t) => {
   const root = tempRoot(t)
+  const targetPath = path.join(root, 'worktree')
+  fs.mkdirSync(path.join(targetPath, 'src'), { recursive: true })
+  fs.writeFileSync(path.join(targetPath, 'src/feature.js'), 'export const delivered = true\n')
   const scheduled = []
   const cleared = []
   const timers = {
     setTimeout(fn, ms) { const id = { fn, ms }; scheduled.push(id); return id },
     clearTimeout(id) { cleared.push(id) },
   }
-  const llm = makeLlm()
-  const record = makeRecord()
+  const observer = makeNativeObserver()
+  const record = makeRecord({ worktreePath: targetPath })
   const intake = { ...makeIntake(), spaceId: 'space-1', mainSessionId: 'main-1' }
+  const workspace = { id: 'ws-1', path: targetPath, sessionIds: [record.sessionId] }
+  const registry = { list: () => [workspace], get: id => id === workspace.id ? workspace : null }
+  const worktree = { repoKey: record.repoKey, number: record.number, path: targetPath, initialization: { status: 'done' } }
   let managed = []
   const service = createSupervisionService({
     stateDir: path.join(root, 'state'),
     intakeStore: { listTakeovers: () => managed.map(() => intake) },
     executionStore: { list: () => managed.map(() => record) },
+    worktreeStore: { getByIssue: () => worktree },
+    nativeServices: { workspaceRegistry: registry },
     config: { enabled: true, provider: 'host-provider', model: 'host-model' },
-    llm: () => llm,
+    supervisionSessions: observer,
     timers,
     now: () => Date.parse('2026-12-21T12:00:00.000Z'),
   })
@@ -443,18 +466,21 @@ test('the production supervision loop schedules nothing without tasks, cancels i
   managed = [record]
   service.noteChange()
   assert.equal(scheduled.length, 2, 'one debounce plus one five-minute fallback')
-  const first = await service.scan('events', { tasks: [{ record, intake }] })
+  const tasks = [{ record, intake, worktree }]
+  const first = await service.scan('events', { tasks })
   assert.equal(first.due, 1)
   assert.equal(first.checked[0].status, 'online')
-  const soon = await service.scan('fallback', { tasks: [{ record, intake }] })
+  assert.equal(observer.calls.length, 1)
+  const soon = await service.scan('fallback', { tasks })
   assert.equal(soon.skipped[0].reason, 'not-due', 'fallback uses the same clock as the persisted check')
-  const second = await service.scan('events', { tasks: [{ record, intake }] })
+  const second = await service.scan('events', { tasks })
   assert.equal(second.due, 0)
   assert.equal(second.skipped[0].reason, 'no-new-information')
-  const later = await service.scan('fallback', { tasks: [{ record, intake }], now: Date.parse('2026-12-21T12:06:00.000Z') })
+  const later = await service.scan('fallback', { tasks, now: Date.parse('2026-12-21T12:06:00.000Z') })
   assert.equal(later.due, 0)
   assert.equal(later.skipped[0].reason, 'no-new-information', 'after the cadence, unchanged evidence is skipped')
-  assert.deepEqual(record, makeRecord(), 'the loop never mutates the managed record')
+  assert.equal(observer.calls.length, 1, 'skipped scans never prompt the supervisor')
+  assert.deepEqual(record, makeRecord({ worktreePath: targetPath }), 'the loop never mutates the managed record')
   const beforeDispose = scheduled.length
   service.dispose()
   assert.equal(cleared.length, 2, 'dispose cancels both pending timers')
@@ -697,9 +723,13 @@ test('the supervision service isolates an active review, then stops auto-advance
   const repoKey = 'github.com/acme-org/service'
   const issueKey = repoKey + '#22'
   const sessionId = 'session-stall-service'
+  const targetPath = path.join(root, 'worktree')
+  fs.mkdirSync(path.join(targetPath, 'src'), { recursive: true })
+  fs.writeFileSync(path.join(targetPath, 'src/feature.js'), 'export const delivered = false\n')
   const deliveries = [1, 2].map(n => ({ id: 'd' + n, sessionId, requestedAt: at, acceptedAt: at, userSeq: n, turn: n, endSeq: n, endKind: 'error', status: 'observed', error: null }))
   fs.writeFileSync(path.join(stateDir, 'executions.json'), JSON.stringify({ version: 1, executions: [{
     id: 'execution-stall-service', spaceId: 'space-1', repoKey, number: 22, issueKey, dispatchId: 'dispatch-stall-service', status: 'settled',
+    worktreePath: targetPath, branch: 'issue/22', baseCommit: 'a'.repeat(40),
     seats: [{ id: 'seat-1', slotId: 'slot-1', status: 'held', acquiredAt: at, deliveryId: 'd2', releasedAt: null, releaseReason: null, releaseCount: 0, duplicateReleaseAttempts: 0, resources: [], evidence: null }],
     sessions: [{ sessionId, openedAt: at, reason: 'initial', replaces: null, verifiedAt: at, workspaceId: 'ws-1' }],
     sessionId, originalSessionId: sessionId, deliveries,
@@ -713,13 +743,15 @@ test('the supervision service isolates an active review, then stops auto-advance
     { type: 'turn/start' },
     { type: 'user/message', data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '确认 acme-org/service#22 的停滞并停止自动推进' }] } },
   ] } }
+  const observer = makeNativeObserver()
+  const worktree = { repoKey, number: 22, path: targetPath, branch: 'issue/22', baseCommit: 'a'.repeat(40), initialization: { status: 'done' } }
   const nativeServices = () => ({
     agents: { get: id => id === 'owner-1' ? ownerAgent : id === sessionId ? executorAgent : null },
     sessionController: {
       list: async () => ({ items: [{ sessionId: 'owner-1', parentSessionId: null }, { sessionId, parentSessionId: null }] }),
       resolveAgent: async id => id === 'owner-1' ? { agent: ownerAgent } : id === sessionId ? { agent: executorAgent } : null,
     },
-    workspaceRegistry: { list: () => [{ id: 'ws-1', sessionIds: ['owner-1'] }] },
+    workspaceRegistry: { list: () => [{ id: 'ws-1', path: targetPath, sessionIds: ['owner-1', sessionId] }] },
   })
   const spaces = { getSpace: () => ({ id: 'space-1', homeRepoMode: false, repo: { workspaceId: 'ws-1' } }) }
   let activeReview = null
@@ -727,46 +759,49 @@ test('the supervision service isolates an active review, then stops auto-advance
     stateDir,
     intakeStore: { listTakeovers: () => [intake] },
     executionStore,
+    worktreeStore: { getByIssue: () => worktree },
     reviewStore: { getLatestByIssue: () => activeReview },
     nativeServices,
+    supervisionSessions: observer,
     spaces,
     config: { enabled: true, provider: 'host-provider', model: 'host-model' },
-    llm: () => makeLlm(),
     now: () => Date.parse('2026-12-21T12:00:00.000Z'),
   })
   const record = executionStore.getByIssue(repoKey, 22)
+  const tasks = () => [{ record: executionStore.getByIssue(repoKey, 22), intake, worktree, events: [] }]
   // Two no-gain rounds: one concrete non-waking correction reaches the managed session.
-  await service.scan('manual', { tasks: [{ record, intake, events: [] }] })
+  await service.scan('manual', { tasks: tasks() })
   assert.equal(service.entries().at(-1).stall.stage, 'correct')
   assert.equal(injected.length, 1, 'one concrete correction reaches the managed execution session')
   assert.equal(injected[0].source.kind, 'hive-stall-correction')
   assert.match(injected[0].content[0].text, /HIVE-STALL-CORRECT/)
   // Four rounds: analysis is requested, and an active review isolates the issue.
   executionStore.update('execution-stall-service', next => { next.deliveries.push({ id: 'd3', sessionId, requestedAt: at, acceptedAt: at, userSeq: 3, turn: 3, endSeq: 3, endKind: 'error', status: 'observed', error: null }, { id: 'd4', sessionId, requestedAt: at, acceptedAt: at, userSeq: 4, turn: 4, endSeq: 4, endKind: 'error', status: 'observed', error: null }); next.seats.at(-1).deliveryId = 'd4' })
-  await service.scan('manual', { tasks: [{ record: executionStore.getByIssue(repoKey, 22), intake, events: [] }] })
+  await service.scan('manual', { tasks: tasks() })
   assert.equal(service.entries().at(-1).stall.stage, 'analyze')
   activeReview = { status: 'fix-requested' }
   executionStore.update('execution-stall-service', next => { next.deliveries.push({ id: 'd5', sessionId, requestedAt: at, acceptedAt: at, userSeq: 5, turn: 5, endSeq: 5, endKind: 'error', status: 'observed', error: null }); next.seats.at(-1).deliveryId = 'd5' })
-  await service.scan('manual', { tasks: [{ record: executionStore.getByIssue(repoKey, 22), intake, events: [] }] })
+  await service.scan('manual', { tasks: tasks() })
   assert.notEqual(executionStore.getByIssue(repoKey, 22).autoResendBlocked, true, 'an active review never stops auto-advance')
   assert.equal(service.entries().at(-1).stall.stage, 'report-only')
   assert.equal(injected.length, 1, 'no correction is delivered during a review')
   await assert.rejects(service.confirmStall({ issueKey, verdict: 'confirmed', by: 'owner-1', evidence: ['x'], userInstruction: '确认 acme-org/service#22 的停滞并停止自动推进' }), /active independent review/)
   activeReview = { status: 'passed' }
-  await service.scan('manual', { tasks: [{ record: executionStore.getByIssue(repoKey, 22), intake, events: [] }] })
+  await service.scan('manual', { tasks: tasks() })
   // Only a real owner/independent session with an explicit CURRENT user turn may confirm.
   await assert.rejects(service.confirmStall({ issueKey, verdict: 'confirmed', by: sessionId, evidence: ['x'], userInstruction: '确认 acme-org/service#22 的停滞并停止自动推进' }), /executor cannot confirm/)
   await assert.rejects(service.confirmStall({ issueKey, verdict: 'confirmed', by: 'owner-1', evidence: ['x'], userInstruction: '看起来可能有点慢' }), /not the current real user turn/)
   await assert.rejects(service.confirmStall({ issueKey, verdict: 'confirmed', by: 'owner-1', evidence: ['x'], userInstruction: '确认 acme-org/service#22 的停滞并停止自动推进', executorSessionId: 'owner-1' }), /does not match the current registration/)
   const confirmed = await service.confirmStall({ issueKey, verdict: 'confirmed', by: 'owner-1', evidence: ['四轮无进展'], userInstruction: '确认 acme-org/service#22 的停滞并停止自动推进' })
   assert.equal(confirmed.stall.analysis.verdict, 'confirmed')
-  await service.scan('manual', { tasks: [{ record: executionStore.getByIssue(repoKey, 22), intake, events: [] }] })
+  await service.scan('manual', { tasks: tasks() })
   const after = executionStore.getByIssue(repoKey, 22)
   assert.equal(after.autoResendBlocked, true)
   assert.equal(after.seats.at(-1).status, 'held', 'the running round is not killed')
   assert.equal(after.sessionId, sessionId)
-  const third = await service.scan('manual', { tasks: [{ record: executionStore.getByIssue(repoKey, 22), intake, events: [] }] })
+  const third = await service.scan('manual', { tasks: tasks() })
   assert.equal(third.due, 0, 'an applied stop is not rechecked forever')
+  assert.ok(observer.calls.length >= 3, 'the service really consulted the native observer before the stop')
   service.dispose()
 })
 test('globally disabled supervision leaves a previously queued stall correction unsent', async t => {
