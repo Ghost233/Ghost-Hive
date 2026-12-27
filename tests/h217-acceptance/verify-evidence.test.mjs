@@ -1643,3 +1643,217 @@ test('counterexample 16: safety violations, leaked ambient token, and supervisor
     assert.ok(report.failures.some(f => f.code === 'SUPERVISOR_NOT_COMPLETED'))
   })
 })
+
+test('offline readback resolves persisted sha256 digest refs without weakening production validation', async () => {
+  const { buildObservedEvidence } = await import('../../scripts/h217-live/evidence.mjs')
+  const { readReviewTestRuns, testCommandDigest } = await import('../../plugin/dsh-ghost-hive/lib/review.js')
+  const bashCommand = '# [HIVE-TEST]\nnode --test'
+  const digest = testCommandDigest(bashCommand)
+  const digestRef = `sha256:${digest}`
+  const otherDigest = 'f'.repeat(64)
+  const wrongCommit = '9'.repeat(40)
+  const makeBashCall = (sessionId, callSeq, callId, turn, step, command = bashCommand) => ({
+    sessionId, seq: callSeq, type: 'tool/call',
+    data: { callId, name: 'bash', turn, step, arguments: JSON.stringify({ command }) },
+  })
+  const makeToolResult = (sessionId, seq, callId, turn, step, isError = false) => ({
+    sessionId, seq, type: 'tool/result',
+    data: { turn, step, message: { role: 'tool', toolCallId: callId, isError, source: { kind: 'tool', callId } } },
+  })
+
+  const withFixture = async fn => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'h217-digest-ref-'))
+    try {
+      const stateDir = path.join(dir, 'state')
+      fs.mkdirSync(stateDir, { recursive: true })
+      const wtA1 = fs.realpathSync(fs.mkdtempSync(path.join(dir, 'wt-a1-')))
+      const wtA2 = fs.realpathSync(fs.mkdtempSync(path.join(dir, 'wt-a2-')))
+      const wtB3 = fs.realpathSync(fs.mkdtempSync(path.join(dir, 'wt-b3-')))
+      const wtOther = fs.realpathSync(fs.mkdtempSync(path.join(dir, 'wt-other-')))
+      const refMain = parseIssueReference('https://github.com/fixture-org/coord/issues/1')
+      const refA1 = parseIssueReference('https://github.com/fixture-org/repo-a/issues/1')
+      const refA2 = parseIssueReference('https://github.com/fixture-org/repo-a/issues/2')
+      const refB3 = parseIssueReference('https://github.com/fixture-org/repo-b/issues/3')
+      const intakeStore = openIntakeStore(path.join(stateDir, 'intakes.json'))
+      intakeStore.takeOver({ space, ref: refMain, issue: { number: 1, url: refMain.url, title: 'Main', body: 'Main', state: 'OPEN' }, sessionId: 'mgr-1', startRequested: true })
+      const intakeA1 = intakeStore.takeOver({ space, ref: refA1, issue: { number: 1, url: refA1.url, title: 'A1', body: 'A1', state: 'OPEN' }, sessionId: 'mgr-1', startRequested: true }).record
+      const intakeA2 = intakeStore.takeOver({ space, ref: refA2, issue: { number: 2, url: refA2.url, title: 'A2', body: 'A2', state: 'OPEN' }, sessionId: 'mgr-1', startRequested: true }).record
+      const intakeB3 = intakeStore.takeOver({ space, ref: refB3, issue: { number: 3, url: refB3.url, title: 'B3', body: 'B3', state: 'OPEN' }, sessionId: 'mgr-1', startRequested: true }).record
+
+      const execStore = openExecutionStore(path.join(stateDir, 'executions.json'))
+      const slotFor = (id, ref) => ({ status: 'granted', slotId: id, issueKey: ref.key, spaceId })
+      const exA1 = execStore.acquireSeat({ space, intake: intakeA1, slot: slotFor('slot-1', refA1) }).record
+      execStore.releaseSeat(exA1.id, { reason: 'settled' })
+      const exA2 = execStore.acquireSeat({ space, intake: intakeA2, slot: slotFor('slot-1', refA2) }).record
+      execStore.releaseSeat(exA2.id, { reason: 'settled' })
+      const exB3 = execStore.acquireSeat({ space, intake: intakeB3, slot: slotFor('slot-2', refB3) }).record
+      execStore.releaseSeat(exB3.id, { reason: 'settled' })
+
+      const initExec = (id, sid, wt, branch) => execStore.update(id, rec => {
+        rec.sessionId = sid
+        rec.originalSessionId = sid
+        rec.sessions = [{ sessionId: sid, replaces: null, reason: 'initial' }]
+        rec.worktreePath = wt
+        rec.branch = branch
+        rec.baseCommit = shaBase
+        rec.status = 'settled'
+      })
+      initExec(exA1.id, 'exec-s1', wtA1, 'hive/repo-a-1')
+      initExec(exA2.id, 'exec-s1', wtA2, 'hive/repo-a-2')
+      initExec(exB3.id, 'exec-s2', wtB3, 'hive/repo-b-3')
+
+      const recordRun = (executionId, sessionId, rootCallId, callSeq, cwd, head, branch, exitCode = 0, cmdDigest = digest) =>
+        execStore.recordTestRun({ executionId, spaceId, sessionId, rootCallId, callSeq, commandDigest: cmdDigest, cwd, head, branch, exitCode })
+      recordRun(exA1.id, 'exec-s1', 'call-a1-pass', 101, wtA1, shaA, 'hive/repo-a-1', 0)
+      recordRun(exA1.id, 'exec-s1', 'call-a1-fail', 111, wtA1, shaA, 'hive/repo-a-1', 1)
+      recordRun(exA1.id, 'exec-s1', 'call-a1-err', 121, wtA1, shaA, 'hive/repo-a-1', 0)
+      recordRun(exA1.id, 'exec-s1', 'call-a1-nocmd', 131, wtA1, shaA, 'hive/repo-a-1', 0)
+      recordRun(exA1.id, 'exec-s1', 'call-a1-noarg', 141, wtA1, shaA, 'hive/repo-a-1', 0)
+      recordRun(exA1.id, 'exec-s1', 'call-a1-legacy', 151, wtA1, shaA, 'hive/repo-a-1', 0)
+      recordRun(exA2.id, 'exec-s1', 'call-a2-pass', 174, wtA2, shaB, 'hive/repo-a-2', 0)
+      recordRun(exB3.id, 'exec-s2', 'call-b3-pass', 59, wtB3, shaC, 'hive/repo-b-3', 0)
+
+      const nativeEvents = [
+        makeBashCall('exec-s1', 101, 'call-a1-pass', 1, 1),
+        makeToolResult('exec-s1', 104, 'call-a1-pass', 1, 1, false),
+        makeBashCall('exec-s1', 111, 'call-a1-fail', 1, 2),
+        makeToolResult('exec-s1', 114, 'call-a1-fail', 1, 2, false),
+        makeBashCall('exec-s1', 121, 'call-a1-err', 1, 3),
+        makeToolResult('exec-s1', 124, 'call-a1-err', 1, 3, true),
+        { sessionId: 'exec-s1', seq: 131, type: 'tool/call', data: { callId: 'call-a1-nocmd', name: 'run_code', turn: 1, step: 4, arguments: '{}' } },
+        makeToolResult('exec-s1', 134, 'call-a1-nocmd', 1, 4, false),
+        { sessionId: 'exec-s1', seq: 141, type: 'tool/call', data: { callId: 'call-a1-noarg', name: 'bash', turn: 1, step: 5, arguments: '{}' } },
+        makeToolResult('exec-s1', 144, 'call-a1-noarg', 1, 5, false),
+        makeBashCall('exec-s1', 151, 'call-a1-legacy', 1, 6),
+        makeToolResult('exec-s1', 154, 'call-a1-legacy', 1, 6, false),
+        makeBashCall('exec-s1', 174, 'call-a2-pass', 2, 1),
+        makeToolResult('exec-s1', 177, 'call-a2-pass', 2, 1, false),
+        makeBashCall('exec-s2', 59, 'call-b3-pass', 1, 1),
+        makeToolResult('exec-s2', 62, 'call-b3-pass', 1, 1, false),
+      ]
+
+      const reviewStore = openReviewStore(path.join(stateDir, 'reviews.json'))
+      const startRev = (intake, executionId, execSid, wt, branch, commit) =>
+        reviewStore.start({
+          space, intake, executionId, executorSessionId: execSid, worktreePath: wt, branch, baseCommit: shaBase,
+          requirements: { source: 'github-issue', title: intake.title, body: 'Requirements' },
+          reviewer: { sessionId: 'rev-1', model: 'codex/gpt-6-sol' },
+          candidateCommit: commit,
+        })
+      const rvA1 = startRev(intakeA1, exA1.id, 'exec-s1', wtA1, 'hive/repo-a-1', shaA)
+      const rvA2 = startRev(intakeA2, exA2.id, 'exec-s1', wtA2, 'hive/repo-a-2', shaB)
+      const rvB3 = startRev(intakeB3, exB3.id, 'exec-s2', wtB3, 'hive/repo-b-3', shaC)
+      reviewStore.submitRound(rvA1.id, {
+        reviewerSessionId: 'rev-1', axes: checkedAxes(), findings: [],
+        tests: [{ command: digestRef, exitCode: 0, summary: 'pass', native: { sessionId: 'exec-s1', seq: 104, head: shaA, cwd: wtA1 } }],
+      })
+      reviewStore.submitRound(rvA2.id, {
+        reviewerSessionId: 'rev-1', axes: checkedAxes(), findings: [],
+        tests: [{ command: digestRef, exitCode: 0, summary: 'pass', native: { sessionId: 'exec-s1', seq: 177, head: shaB, cwd: wtA2 } }],
+      })
+      reviewStore.submitRound(rvB3.id, {
+        reviewerSessionId: 'rev-1', axes: checkedAxes(), findings: [],
+        tests: [{ command: digestRef, exitCode: 0, summary: 'pass', native: { sessionId: 'exec-s2', seq: 62, head: shaC, cwd: wtB3 } }],
+      })
+
+      const loadPersisted = () => {
+        const intakes = JSON.parse(fs.readFileSync(path.join(stateDir, 'intakes.json'), 'utf8'))
+        for (const row of intakes.intakes) if (row.repo !== 'coord') row.parentKey = refMain.key
+        return {
+          intakes,
+          executions: JSON.parse(fs.readFileSync(path.join(stateDir, 'executions.json'), 'utf8')),
+          reviews: JSON.parse(fs.readFileSync(path.join(stateDir, 'reviews.json'), 'utf8')),
+          capacity: { defaultCapacity: 2 },
+        }
+      }
+      const project = async persisted =>
+        buildObservedEvidence({ persisted, nativeEvents, spaceId, mainIssue: refMain.key, ghStore: {} })
+      const setA1Tests = (persisted, tests) => {
+        persisted.reviews.reviews.find(r => r.id === rvA1.id).rounds[0].tests = tests
+        return persisted
+      }
+      const a1Tests = async tests => {
+        const evidence = await project(setA1Tests(loadPersisted(), tests))
+        return evidence.tickets.find(t => t.issueKey === refA1.key).tests
+      }
+      await fn({ execStore, reviewStore, rvA1, wtA1, wtA2, wtB3, wtOther, refA1, refA2, refB3, nativeEvents, loadPersisted, project, a1Tests, setA1Tests })
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  }
+
+  await withFixture(async ({ execStore, reviewStore, rvA1, wtA1, wtA2, wtB3, wtOther, refA1, refA2, refB3, nativeEvents, loadPersisted, project }) => {
+    const persisted = loadPersisted()
+    const evidence = await project(persisted)
+    assert.deepEqual(evidence.tickets.find(t => t.issueKey === refA1.key).tests, [
+      { candidateCommit: shaA, command: digestRef, exitCode: 0, sessionId: 'exec-s1', seq: 104 },
+    ])
+    assert.deepEqual(evidence.tickets.find(t => t.issueKey === refA2.key).tests, [
+      { candidateCommit: shaB, command: digestRef, exitCode: 0, sessionId: 'exec-s1', seq: 177 },
+    ])
+    assert.deepEqual(evidence.tickets.find(t => t.issueKey === refB3.key).tests, [
+      { candidateCommit: shaC, command: digestRef, exitCode: 0, sessionId: 'exec-s2', seq: 62 },
+    ])
+
+    // Production readReviewTestRuns must keep rejecting forged sha256: command strings.
+    const record = persisted.reviews.reviews.find(r => r.id === rvA1.id)
+    const sessionController = { events: async ({ address }) => ({ records: nativeEvents.filter(e => e.sessionId === address.sessionId) }) }
+    assert.deepEqual(await readReviewTestRuns({
+      record, tests: record.rounds[0].tests, executionStore: execStore, sessionController,
+    }), [])
+    assert.deepEqual(await readReviewTestRuns({
+      record, tests: [{ command: digestRef, nativeSeq: 104 }], executionStore: execStore, sessionController,
+    }), [])
+  })
+
+  await withFixture(async ({ wtA1, wtA2, wtB3, wtOther, a1Tests, loadPersisted, project, setA1Tests, refA1 }) => {
+    const valid = { command: digestRef, exitCode: 0, summary: 'pass', native: { sessionId: 'exec-s1', seq: 104, head: shaA, cwd: wtA1 } }
+    // Wrong seq, missing/invalid seq, cross-ticket same digest (same session & foreign session)
+    assert.deepEqual(await a1Tests([{ ...valid, native: { ...valid.native, seq: 999 } }]), [])
+    assert.deepEqual(await a1Tests([{ ...valid, native: { ...valid.native, seq: 0 } }]), [])
+    assert.deepEqual(await a1Tests([{ ...valid, native: { ...valid.native, seq: -1 } }]), [])
+    assert.deepEqual(await a1Tests([{ ...valid, native: { ...valid.native, seq: '104' } }]), [])
+    assert.deepEqual(await a1Tests([{ ...valid, native: { sessionId: 'exec-s1', head: shaA, cwd: wtA1 } }]), [])
+    assert.deepEqual(await a1Tests([{ ...valid, native: { ...valid.native, seq: 177, head: shaB, cwd: wtA2 } }]), [])
+    assert.deepEqual(await a1Tests([{ ...valid, native: { ...valid.native, seq: 177 } }]), [])
+    assert.deepEqual(await a1Tests([{ ...valid, native: { sessionId: 'exec-s2', seq: 62, head: shaC, cwd: wtB3 } }]), [])
+
+    // Wrong digest, malformed digest, conflicting commandDigest
+    assert.deepEqual(await a1Tests([{ ...valid, command: `sha256:${otherDigest}` }]), [])
+    assert.deepEqual(await a1Tests([{ ...valid, command: `sha256:${digest.toUpperCase()}` }]), [])
+    assert.deepEqual(await a1Tests([{ ...valid, command: 'sha256:short' }]), [])
+    assert.deepEqual(await a1Tests([{ ...valid, commandDigest: otherDigest }]), [])
+
+    // Wrong session, candidate/head, cwd
+    assert.deepEqual(await a1Tests([{ ...valid, native: { ...valid.native, sessionId: 'exec-s2' } }]), [])
+    assert.deepEqual(await a1Tests([{ ...valid, native: { ...valid.native, head: wrongCommit } }]), [])
+    assert.deepEqual(await a1Tests([{ ...valid, native: { ...valid.native, cwd: wtOther } }]), [])
+
+    // Failed result: exitCode=1 preserved (never promoted to pass); forged exitCode=0 rejected; isError=true rejected
+    const failedTests = await a1Tests([{ ...valid, exitCode: 1, native: { ...valid.native, seq: 114 } }])
+    assert.deepEqual(failedTests, [{ candidateCommit: shaA, command: digestRef, exitCode: 1, sessionId: 'exec-s1', seq: 114 }])
+    const failedEvidence = await project(setA1Tests(loadPersisted(), [{ ...valid, exitCode: 1, native: { ...valid.native, seq: 114 } }]))
+    const failedReport = verifyH217Evidence({ ...failedEvidence, persisted: setA1Tests(loadPersisted(), [{ ...valid, exitCode: 1, native: { ...valid.native, seq: 114 } }]) })
+    assert.ok(failedReport.failures.some(f => f.code === 'TEST_EVIDENCE_MISSING' && f.message.includes(refA1.key)))
+    assert.deepEqual(await a1Tests([{ ...valid, exitCode: 0, native: { ...valid.native, seq: 114 } }]), [])
+    assert.deepEqual(await a1Tests([{ ...valid, exitCode: 0, native: { ...valid.native, seq: 124 } }]), [])
+
+    // Missing native bash command (run_code or bash without arguments.command)
+    assert.deepEqual(await a1Tests([{ ...valid, native: { ...valid.native, seq: 134 } }]), [])
+    assert.deepEqual(await a1Tests([{ ...valid, native: { ...valid.native, seq: 144 } }]), [])
+
+    // Legacy full command still works, mixed legacy + new preserves both independently,
+    // and missing-native-command digest ref cannot piggyback on legacy commandDigests.
+    const legacy = { command: 'node --test', exitCode: 0, summary: 'legacy', native: { sessionId: 'exec-s1', seq: 154, head: shaA, cwd: wtA1 } }
+    assert.deepEqual(await a1Tests([legacy]), [
+      { candidateCommit: shaA, command: 'node --test', exitCode: 0, sessionId: 'exec-s1', seq: 154 },
+    ])
+    assert.deepEqual(await a1Tests([legacy, valid]), [
+      { candidateCommit: shaA, command: 'node --test', exitCode: 0, sessionId: 'exec-s1', seq: 154 },
+      { candidateCommit: shaA, command: digestRef, exitCode: 0, sessionId: 'exec-s1', seq: 104 },
+    ])
+    assert.deepEqual(await a1Tests([legacy, { ...valid, native: { ...valid.native, seq: 134 } }]), [
+      { candidateCommit: shaA, command: 'node --test', exitCode: 0, sessionId: 'exec-s1', seq: 154 },
+    ])
+  })
+})

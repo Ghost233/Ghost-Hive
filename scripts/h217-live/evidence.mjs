@@ -107,6 +107,21 @@ function observedDeliveryReport({ persisted, events, spaceId, mainIssue, ghStore
   return result
 }
 
+const PERSISTED_DIGEST_REF_RE = /^sha256:([0-9a-f]{64})$/
+
+function toReadbackTestRef(test) {
+  if (!test || typeof test !== 'object') return null
+  if (typeof test.command === 'string') {
+    const match = PERSISTED_DIGEST_REF_RE.exec(test.command)
+    if (match) {
+      if (!Number.isSafeInteger(test.native?.seq) || test.native.seq <= 0) return null
+      if (test.commandDigest !== undefined && test.commandDigest !== match[1]) return null
+      return { commandDigest: match[1], nativeSeq: test.native.seq }
+    }
+  }
+  return test
+}
+
 export async function buildObservedEvidence({ persisted, nativeEvents, spaceId, mainIssue, ghStore }) {
   const events = nativeEvents ?? []
   const errors = []
@@ -125,8 +140,10 @@ export async function buildObservedEvidence({ persisted, nativeEvents, spaceId, 
     const rounds = record?.rounds ?? []
     const tests = []
     for (const round of rounds.filter(row => row.candidateCommit === candidateCommit)) {
-      const runs = await readReviewTestRuns({ record, tests: round.tests, executionStore, sessionController })
       for (const test of round.tests ?? []) {
+        const ref = toReadbackTestRef(test)
+        if (!ref) continue
+        const runs = await readReviewTestRuns({ record, tests: [ref], executionStore, sessionController })
         const run = runs.find(item => item.sessionId === test.native?.sessionId && item.seq === test.native?.seq
           && item.head === test.native?.head && item.cwd === test.native?.cwd && item.exitCode === test.exitCode && item.command === test.command)
         if (run) tests.push({ candidateCommit, command: run.command, exitCode: run.exitCode, sessionId: run.sessionId, seq: run.seq })
