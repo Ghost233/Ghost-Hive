@@ -759,6 +759,36 @@ test('a later pending review invalidates old passing evidence only for the same 
   })
 })
 
+test('one event stream can prove repair, subsequent recall and independent diagnosis without borrowing summaries', async () => {
+  const { buildObservedEvidence } = await import('../../scripts/h217-live/evidence.mjs')
+  const bundle = withRealBundle(input => input)
+  const a = bundle.persisted.executions.executions.find(row => row.number === 1 && row.repo === 'repo-a')
+  const review = bundle.persisted.reviews.reviews.find(row => row.executionId === a.id)
+  const recall = a.handoffRecall
+  const seat = { ...a.seats[1], id: 'recall-after-fix', deliveryId: recall.deliveryId,
+    acquiredAt: '2026-12-26T06:06:32.000Z', releasedAt: '2026-12-26T06:06:38.000Z' }
+  a.seats.push(seat)
+  Object.assign(recall, { requestedAt: '2026-12-26T06:06:31.000Z', deliveredAt: seat.acquiredAt, resolvedAt: seat.releasedAt })
+  const original = a.deliveries.find(item => item.id === recall.deliveryId)
+  const message = bundle.nativeEvents.find(e => e.sessionId === a.sessionId && e.seq === original.userSeq)
+  const events = bundle.nativeEvents.filter(e => e.sessionId !== a.sessionId || e.seq < original.userSeq - 1 || e.seq > original.endSeq)
+  a.deliveries = a.deliveries.filter(item => item !== original)
+  recordDelivery(events, a, seat, recall.deliveryId, 40, message.data.content[0].text)
+  assert.ok(Date.parse(review.rounds.at(-1).reviewedAt) > Date.parse(seat.releasedAt))
+  const check = async (session, seq) => {
+    const input = { ...bundle, nativeEvents: events.filter(e => e.sessionId !== session || e.seq !== seq) }
+    const observed = await buildObservedEvidence(input)
+    const { checks } = verifyH217Evidence({ ...input, sessionReuse: observed.sessionReuse,
+      scenarios: { ...input.scenarios, handoffOmission: observed.scenarios.handoffOmission },
+      models: { ...input.models, sol: observed.models.sol } })
+    return [checks.sameSessionReuse, checks.handoffOmissionRecovered, checks.independence]
+  }
+  assert.deepEqual(await check(), [true, true, true])
+  assert.deepEqual(await check(a.sessionId, 30), [false, true, true])
+  assert.deepEqual(await check(a.sessionId, 40), [true, false, true])
+  assert.deepEqual(await check('sol-diag-1', 5), [true, true, false])
+})
+
 test('positive control: real persisted store APIs roundtrip through loadEvidenceBundleFromDir and pass verifier', () => {
   withRealBundle(bundle => {
     const report = verifyH217Evidence(bundle)
