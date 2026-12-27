@@ -46,24 +46,65 @@ function unsentExecutorNotice(item) {
 
 export function isRetiredBusyCorrection(item, intakes) {
   return item?.status === 'cancelled' && item.cancelReason === 'issue-closed' && unsentBusyCorrection(item)
-    && Array.isArray(intakes) && intakes.some(row => closedAfterRequest(row, item, Date.parse(item.cancelledAt)))
+    && closedAfterRequest(intakes, item, Date.parse(item.cancelledAt))
 }
 
 // A child intake can retain its original OPEN state after Hive verified its own close.
-function closedAfterRequest(intake, request, through = Infinity) {
-  if (!intake?.id || intake.id !== request.intakeSnapshot?.id || !request.spaceId || intake.spaceId !== request.spaceId
-    || intake.repoKey !== request.repoKey || intake.number !== request.number || request.issueKey !== `${intake.repoKey}#${intake.number}`) return false
+// The same close receipt may instead be recorded on the owning main issue's review targets;
+// both recovery and isRetiredBusyCorrection share this exact association.
+function closedAfterRequest(intakes, request, through = Infinity) {
+  if (!Array.isArray(intakes) || !request?.spaceId || !request?.repoKey || !Number.isFinite(Date.parse(request.createdAt))) return false
   const created = Date.parse(request.createdAt)
   const inWindow = value => {
     const at = Date.parse(value)
     return at >= created && at <= through
   }
-  if (intake.issueState === 'CLOSED' && inWindow(intake.issueClosedAt)) return true
-  const targets = intake.externalReview?.targets
-  const target = Array.isArray(targets) && targets.find(row => row?.key === request.issueKey)
-  const close = target?.close
-  return target?.state === 'CLOSED' && target.hiveCloseAcknowledged === true && close?.source === 'hive-receipt'
-    && !!close.receiptId && !!close.eventId && inWindow(close.closedAt)
+  const verifiedClose = (review, issueKey) => {
+    const targets = review?.targets
+    const target = Array.isArray(targets) && targets.find(row => row?.key === issueKey)
+    const close = target?.close
+    return target?.state === 'CLOSED' && target.hiveCloseAcknowledged === true && close?.source === 'hive-receipt'
+      && !!close.receiptId && !!close.eventId && inWindow(close.closedAt) ? Date.parse(close.closedAt) : null
+  }
+  const issueKey = request.issueKey
+  const rows = intakes.filter(intake => intake?.id && intake.id === request.intakeSnapshot?.id
+    && !!request.spaceId && intake.spaceId === request.spaceId
+    && intake.repoKey === request.repoKey && intake.number === request.number
+    && issueKey === `${intake.repoKey}#${intake.number}`)
+  return rows.some((intake) => {
+    if (intake.issueState === 'CLOSED' && inWindow(intake.issueClosedAt)) return true
+    if (verifiedClose(intake.externalReview, issueKey) !== null) return true
+    if (!unsentBusyCorrection(request)) return false
+    const parentKey = intake.parentKey
+    if (typeof parentKey !== 'string' || !parentKey || parentKey === issueKey || request.intakeSnapshot?.parentKey !== parentKey) return false
+    const sessionId = request.intakeSnapshot?.mainSessionId
+    if (typeof sessionId !== 'string' || !sessionId || intake.mainSessionId !== sessionId) return false
+    if (intake.takeover?.sessionId !== undefined && intake.takeover.sessionId !== sessionId) return false
+    const childTaken = intake.takeover?.takenOverAt === undefined ? null : Date.parse(intake.takeover.takenOverAt)
+    if (childTaken !== null && (!Number.isFinite(childTaken) || childTaken > through)) return false
+    return intakes.some((main) => {
+      if (!main?.id || main.id === intake.id || main.spaceId !== intake.spaceId || `${main.repoKey}#${main.number}` !== parentKey) return false
+      if (main.mainSessionId !== sessionId) return false
+      const review = main.externalReview
+      const closedAt = verifiedClose(review, issueKey)
+      if (closedAt === null || review?.requestedKey !== parentKey || review.hiveCloseAcknowledged !== true || !inWindow(review.checkedAt)) return false
+      const reviewAt = Date.parse(review.checkedAt)
+      if (reviewAt < closedAt) return false
+      const mainCreated = Date.parse(main.createdAt)
+      if (!Number.isFinite(mainCreated) || mainCreated > created) return false
+      const mainTakeover = main.takeover
+      if (!mainTakeover || typeof mainTakeover !== 'object' || mainTakeover.state !== 'taken-over') return false
+      if (typeof mainTakeover.sessionId !== 'string' || !mainTakeover.sessionId || mainTakeover.sessionId !== sessionId) return false
+      const takenAt = Date.parse(mainTakeover.takenOverAt)
+      if (!Number.isFinite(takenAt) || takenAt > created) return false
+      if (childTaken !== null && childTaken > closedAt) return false
+      const issueUpdated = Date.parse(intake.issueUpdatedAt)
+      if (intake.issueState !== 'CLOSED' && Number.isFinite(issueUpdated) && issueUpdated > reviewAt) return false
+      const childReviewed = Date.parse(intake.externalReview?.checkedAt)
+      if (Number.isFinite(childReviewed) && childReviewed > reviewAt) return false
+      return true
+    })
+  })
 }
 
 function hasActiveDiagnosisWait(record) {
@@ -990,7 +1031,7 @@ export function createDiagnosisService({
             const current = ledger.load().requests[request.id]
             if (!unsentExecutorNotice(current) || current.status !== request.status || current.updatedAt !== request.updatedAt) return
             if (isOverallPaused() || isSpacePaused(current.spaceId)) return
-            if (intakeStore?.listTakeovers?.()?.some(row => closedAfterRequest(row, current))) cancel(current, null, 'issue-closed')
+            if (closedAfterRequest(intakeStore?.listTakeovers?.() ?? [], current, now())) cancel(current, null, 'issue-closed')
           })
           continue
         }

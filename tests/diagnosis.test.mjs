@@ -6,6 +6,7 @@ import path from 'node:path'
 import {
   openDiagnosisStore, classifyDeviation, parseDiagnosisReply, buildDiagnosisPrompt,
   resolveDiagnosisConfig, createDiagnosisService, resolveEscalationTarget, inspectDiagnosisReads,
+  isRetiredBusyCorrection,
 } from '../plugin/dsh-ghost-hive/lib/diagnosis.js'
 import { loadRoleSkill, ROLE_SKILLS, roleSkillPrompt } from '../plugin/dsh-ghost-hive/lib/role-skills.js'
 import { buildSupervisionPrompt, createSupervisionSessionService, openSupervisionSessionStore } from '../plugin/dsh-ghost-hive/lib/supervision-session.js'
@@ -183,7 +184,7 @@ function makeHost(t, options = {}) {
   const diagnosisStore = openDiagnosisStore(path.join(stateDir, 'diagnoses.json'))
   const diagnosis = createDiagnosisService({
     stateDir,
-    intakeStore: { listTakeovers: () => [base.intake] },
+    intakeStore: { listTakeovers: () => options.intakeRows ?? [base.intake] },
     executionStore,
     reviewStore,
     spaces: hiveStore,
@@ -192,7 +193,7 @@ function makeHost(t, options = {}) {
     selection: options.selection ?? DIAGNOSIS_SELECTION,
     timeoutMs: options.timeoutMs ?? 500,
     pollMs: 2,
-    now: () => 1000,
+    now: options.now ?? (() => 1000),
     isPaused: options.isPaused,
   })
   const deviation = (findings = ['REQ-001 requires a test but src/feature.js has none.'], extra = {}) => ({
@@ -643,7 +644,8 @@ for (const change of ['pause', 'handover', 'review']) {
 }
 
 test('recovery retires a never-sent busy correction only after the same takeover has a verified close', async t => {
-  const f = makeHost(t)
+  let clock = 1000
+  const f = makeHost(t, { now: () => clock })
   f.agents.get('exec-session').status = 'running'
   const result = await f.diagnosis.observeDeviation({ task: f.task, result: f.deviation(), targetInput: f.targetInput })
   const request = () => f.diagnosis.request(result.requestId)
@@ -652,6 +654,7 @@ test('recovery retires a never-sent busy correction only after the same takeover
   f.agents.get('exec-session').status = 'idle'
   const intake = f.base.intake
   const closedAt = new Date(2000).toISOString()
+  clock = 3000
   const target = { key: ISSUE_KEY, state: 'CLOSED', hiveCloseAcknowledged: true,
     close: { source: 'hive-receipt', receiptId: 'settle-22', eventId: '1011', closedAt } }
   const check = async () => {
@@ -682,13 +685,262 @@ test('recovery retires a never-sent busy correction only after the same takeover
   assert.equal(f.calls.create.length, 0)
 })
 
+const MAIN_ISSUE_KEY = 'github.com/acme-org/coord#100'
+
+// Trial #49 shape: child intake still says OPEN with an older review, while the owning
+// main issue's confirmed review round carries the child's hive-receipt close target.
+async function makeMainClosedChild(t, options = {}) {
+  const intakeRows = []
+  let clock = Date.parse('2026-12-27T09:31:47.652Z')
+  const f = makeHost(t, { intakeRows, ...options, now: options.now ?? (() => clock) })
+  f.agents.get('exec-session').status = 'running'
+  const child = f.base.intake
+  child.parentKey = MAIN_ISSUE_KEY
+  child.directParentKey = MAIN_ISSUE_KEY
+  child.mainSessionId = 'main-issue-session'
+  child.issueUpdatedAt = '2026-12-26T00:00:00.000Z'
+  const { requestId } = await f.diagnosis.observeDeviation({ task: f.task, result: f.deviation(options.findings), targetInput: f.targetInput })
+  const request = () => f.diagnosis.request(requestId)
+  const createdMs = Date.parse(request().createdAt)
+  child.issueState = 'OPEN'
+  child.issueClosedAt = null
+  child.externalReview = {
+    requestedKey: ISSUE_KEY, checkedAt: new Date(createdMs - 30_000).toISOString(),
+    decision: 'continue', hiveCloseAcknowledged: false,
+    targets: [{ key: ISSUE_KEY, state: 'OPEN', hiveCloseAcknowledged: false }],
+  }
+  const closeAt = new Date(createdMs + 60_000).toISOString()
+  const mainIntake = {
+    id: 'intake-main-100', spaceId: child.spaceId, repoKey: 'github.com/acme-org/coord', number: 100,
+    issueState: 'OPEN', mainSessionId: child.mainSessionId,
+    createdAt: new Date(createdMs - 149_000).toISOString(),
+    takeover: { state: 'taken-over', takenOverAt: new Date(createdMs - 149_000).toISOString(), sessionId: child.mainSessionId },
+    externalReview: {
+      requestedKey: MAIN_ISSUE_KEY, checkedAt: new Date(createdMs + 120_000).toISOString(),
+      decision: 'continue', hiveCloseAcknowledged: true,
+      targets: [
+        { key: ISSUE_KEY, state: 'CLOSED', hiveCloseAcknowledged: true,
+          close: { source: 'hive-receipt', receiptId: 'settle-22', eventId: '1009', closedAt: closeAt } },
+        { key: MAIN_ISSUE_KEY, state: 'CLOSED', hiveCloseAcknowledged: true,
+          close: { source: 'hive-receipt', receiptId: 'settle-100', eventId: '1010', closedAt: closeAt } },
+      ],
+    },
+  }
+  intakeRows.push(child, mainIntake)
+  f.agents.get('exec-session').status = 'idle'
+  clock = Date.parse(mainIntake.externalReview.checkedAt) + 19_000
+  return { f, child, mainIntake, intakeRows, requestId, request, getClock: () => clock, setClock: ms => { clock = ms } }
+}
+
+test('main close receipt path rejects main re-takeover, newer open child state, future review, and replaced session identity', async t => {
+  const asRetired = (request, mainIntake) => ({
+    ...request(), status: 'cancelled', cancelReason: 'issue-closed', cancelledAt: mainIntake.externalReview.checkedAt,
+  })
+  // Baseline sanity on an untouched fixture with the same clock.
+  {
+    const base = await makeMainClosedChild(t)
+    assert.deepEqual((await base.f.diagnosis.recoverPending()).cancelled.map(x => x.reason), ['issue-closed'], 'baseline recovery retires')
+  }
+
+  // 1. Main intake was created / taken over after both the request and the close receipt.
+  {
+    const s = await makeMainClosedChild(t)
+    const retired = asRetired(s.request, s.mainIntake)
+    const lateTakeover = new Date(Date.parse(s.request().createdAt) + 18_132_000).toISOString()
+    s.mainIntake.createdAt = lateTakeover
+    s.mainIntake.takeover = { ...s.mainIntake.takeover, takenOverAt: lateTakeover }
+    assert.deepEqual((await s.f.diagnosis.recoverPending()).cancelled, [], '1: recovery must not cancel after late main takeover')
+    assert.equal(isRetiredBusyCorrection(retired, s.intakeRows), false, '1: retired check rejects late main takeover')
+  }
+
+  // 2a. Child issue was updated after main confirmation while still OPEN.
+  {
+    const s = await makeMainClosedChild(t)
+    const retired = asRetired(s.request, s.mainIntake)
+    s.child.issueUpdatedAt = new Date(Date.parse(s.mainIntake.externalReview.checkedAt) + 9_000).toISOString()
+    assert.deepEqual((await s.f.diagnosis.recoverPending()).cancelled, [], '2a: recovery rejects newer child issueUpdatedAt')
+    assert.equal(isRetiredBusyCorrection(retired, s.intakeRows), false, '2a: retired check rejects newer child issueUpdatedAt')
+  }
+
+  // 2b. Child external review is newer than main confirmation and its latest target is still OPEN.
+  {
+    const s = await makeMainClosedChild(t)
+    const retired = asRetired(s.request, s.mainIntake)
+    s.child.externalReview = { ...s.child.externalReview, checkedAt: new Date(Date.parse(s.mainIntake.externalReview.checkedAt) + 9_000).toISOString() }
+    assert.deepEqual((await s.f.diagnosis.recoverPending()).cancelled, [], '2b: recovery rejects newer OPEN child externalReview')
+    assert.equal(isRetiredBusyCorrection(retired, s.intakeRows), false, '2b: retired check rejects newer OPEN child externalReview')
+  }
+
+  // 3. Main review confirmation timestamp is in the future relative to recovery now().
+  {
+    const s = await makeMainClosedChild(t)
+    const futureReview = new Date(s.getClock() + 3_900_000).toISOString() // 09:55:00-style future vs current clock
+    s.mainIntake.externalReview.checkedAt = futureReview
+    const retired = { ...s.request(), status: 'cancelled', cancelReason: 'issue-closed', cancelledAt: new Date(s.getClock()).toISOString() }
+    assert.deepEqual((await s.f.diagnosis.recoverPending()).cancelled, [], '3: recovery must bound close evidence by current now()')
+    assert.equal(isRetiredBusyCorrection(retired, s.intakeRows), false, '3: retired check also rejects future confirmation')
+  }
+
+  // 4. Both intakes' mainSessionId were replaced after the request snapshot was captured.
+  {
+    const s = await makeMainClosedChild(t)
+    const retired = asRetired(s.request, s.mainIntake)
+    s.mainIntake.mainSessionId = 'replacement-main-session'
+    s.child.mainSessionId = 'replacement-main-session'
+    assert.equal(s.request().intakeSnapshot.mainSessionId, 'main-issue-session')
+    assert.deepEqual((await s.f.diagnosis.recoverPending()).cancelled, [], '4: recovery rejects replaced mainSessionId')
+    assert.equal(isRetiredBusyCorrection(retired, s.intakeRows), false, '4: retired check rejects replaced mainSessionId')
+  }
+})
+
+const mainReceiptAsRetired = (request, mainIntake) => ({
+  ...request(), status: 'cancelled', cancelReason: 'issue-closed', cancelledAt: mainIntake.externalReview.checkedAt,
+})
+
+test('main close receipt path does not cancel a grounded fix-pending busy route while direct close still does', async t => {
+  // A grounded fix-pending item with an unsent busy route is not retired by the parent main receipt,
+  // while its direct child-close evidence still retires it as before.
+  const s = await makeMainClosedChild(t, { findings: ['REQ-001 missing test', 'REQ-002 error handling is absent'] })
+  assert.equal(s.request().status, 'fix-pending')
+  assert.equal(s.request().route.error, 'session-busy')
+  assert.equal(s.request().diagnosis.grounded, true)
+  assert.equal(s.request().diagnosis.verdict, 'solution')
+  assert.deepEqual((await s.f.diagnosis.recoverPending()).cancelled, [], 'fix-pending busy route is not cancelled by main receipt')
+  assert.equal(s.request().status, 'fix-pending')
+  assert.equal(isRetiredBusyCorrection(mainReceiptAsRetired(s.request, s.mainIntake), s.intakeRows), false)
+
+  s.child.issueState = 'CLOSED'
+  s.child.issueClosedAt = new Date(Date.parse(s.request().createdAt) + 30_000).toISOString()
+  assert.deepEqual((await s.f.diagnosis.recoverPending()).cancelled.map(x => x.reason), ['issue-closed'], 'direct child close still retires fix-pending')
+})
+
+test('main close receipt path rejects a replacement main intake taken over after the request before the close', async t => {
+  const s = await makeMainClosedChild(t)
+  const created = Date.parse(s.request().createdAt)
+  const midRound = new Date(created + 30_000).toISOString() // after request, before closeAt (created + 60s)
+  s.mainIntake.id = 'intake-main-100-new-round'
+  s.mainIntake.createdAt = midRound
+  s.mainIntake.takeover = { ...s.mainIntake.takeover, takenOverAt: midRound }
+  assert.deepEqual((await s.f.diagnosis.recoverPending()).cancelled, [], 'recovery rejects main taken over after request')
+  assert.equal(s.request().status, 'correction-pending')
+  assert.equal(isRetiredBusyCorrection(mainReceiptAsRetired(s.request, s.mainIntake), s.intakeRows), false)
+})
+
+test('main close receipt path requires an explicit taken-over main record with sessionId and takenOverAt', async t => {
+  for (const [label, clearTakeover] of [
+    ['missing main takeover object', m => { delete m.takeover }],
+    ['missing main takenOverAt', m => { delete m.takeover.takenOverAt }],
+    ['missing main takeover sessionId', m => { delete m.takeover.sessionId }],
+  ]) {
+    const s = await makeMainClosedChild(t)
+    clearTakeover(s.mainIntake)
+    assert.deepEqual((await s.f.diagnosis.recoverPending()).cancelled, [], label)
+    assert.equal(s.request().status, 'correction-pending', label)
+    assert.equal(isRetiredBusyCorrection(mainReceiptAsRetired(s.request, s.mainIntake), s.intakeRows), false, label)
+  }
+})
+
+test('recovery and isRetiredBusyCorrection share the owning main confirmed close receipt for an unsent busy correction', async t => {
+  const { f, child, mainIntake, intakeRows, requestId, request } = await makeMainClosedChild(t)
+  assert.equal(request().status, 'correction-pending')
+  assert.equal(request().correction.error, 'session-busy')
+  assert.equal(request().correction.attempts, 0)
+  assert.equal(child.issueState, 'OPEN')
+  assert.equal(child.externalReview.targets[0].state, 'OPEN')
+
+  const sweep = await f.diagnosis.recoverPending()
+  assert.deepEqual(sweep.cancelled, [{ issueKey: ISSUE_KEY, requestId, reason: 'issue-closed' }])
+  assert.equal(request().status, 'cancelled')
+  assert.equal(request().cancelReason, 'issue-closed')
+  assert.deepEqual(request().diagnosis.attempts, 0)
+  assert.equal(request().diagnosis.sessionId, null)
+
+  const retired = { ...request(), cancelledAt: mainIntake.externalReview.checkedAt }
+  assert.equal(isRetiredBusyCorrection(retired, intakeRows), true)
+  assert.equal(isRetiredBusyCorrection({ ...retired, status: 'correction-pending' }, intakeRows), false)
+  assert.equal(isRetiredBusyCorrection({ ...retired, cancelReason: 'task-not-active' }, intakeRows), false)
+  assert.equal(isRetiredBusyCorrection(retired, undefined), false)
+  const badNotice = [
+    { ...retired.correction, status: 'delivered' },
+    { ...retired.correction, attempts: 1 },
+    { ...retired.correction, error: 'inject-failed' },
+    { ...retired.correction, receipt: { id: 'r-1' } },
+  ]
+  for (const correction of badNotice) assert.equal(isRetiredBusyCorrection({ ...retired, correction }, intakeRows), false)
+  assert.equal(f.calls.injected.length, 0)
+  assert.equal(f.calls.create.length, 0)
+})
+
+test('main close receipt association rejects reopen, cross-space, wrong batch or target, out-of-window, wrong ownership and takeover', async t => {
+  const { f, child, mainIntake, intakeRows, requestId, request } = await makeMainClosedChild(t)
+  const sweepCancelled = await f.diagnosis.recoverPending()
+  const retired = { ...request(), cancelledAt: mainIntake.externalReview.checkedAt }
+  assert.equal(isRetiredBusyCorrection(retired, intakeRows), true)
+
+  const mainTarget = () => mainIntake.externalReview.targets.find(item => item.key === ISSUE_KEY)
+  const cases = [
+    ['reopened on main target', () => { mainTarget().state = 'OPEN' }],
+    ['main target not acknowledged', () => { mainTarget().hiveCloseAcknowledged = false }],
+    ['main review not acknowledged', () => { mainIntake.externalReview.hiveCloseAcknowledged = false }],
+    ['non hive-receipt source', () => { mainTarget().close.source = 'external-event' }],
+    ['only main issue itself closed, target swapped', () => { mainTarget().key = 'github.com/acme-org/coord#101' }],
+    ['close before request createdAt', () => { mainTarget().close.closedAt = new Date(Date.parse(retired.createdAt) - 1).toISOString() }],
+    ['review round predates close receipt (different batch)', () => { mainIntake.externalReview.checkedAt = new Date(Date.parse(mainTarget().close.closedAt) - 1).toISOString() }],
+    ['close after retired cancelledAt window', () => { mainTarget().close.closedAt = new Date(Date.parse(retired.cancelledAt) + 1).toISOString() }],
+    ['review requested for child instead of main', () => { mainIntake.externalReview.requestedKey = ISSUE_KEY }],
+    ['child cross-space', () => { child.spaceId = 'another-space' }],
+    ['main cross-space', () => { mainIntake.spaceId = 'another-space' }],
+    ['child intake id does not match request takeover snapshot', () => { child.id = 'intake-2' }],
+    ['child repo number changed', () => { child.number = 23 }],
+    ['request intakeSnapshot parent differs from current child parent (reparented)', () => { child.parentKey = 'github.com/acme-org/coord#101' }],
+    ['child main session belongs to another main round', () => { mainIntake.mainSessionId = 'other-main-session' }],
+  ]
+  for (const [label, mutate] of cases) {
+    const savedChild = clone(child)
+    const savedMain = clone(mainIntake)
+    mutate()
+    assert.equal(isRetiredBusyCorrection(retired, intakeRows), false, label)
+    // Recovery must likewise refuse to retire the busy correction on any of these mismatches.
+    f.diagnosisStore.save({ ...f.diagnosisStore.load(), requests: { ...f.diagnosisStore.load().requests, [requestId]: { ...request(), status: 'correction-pending', cancelReason: null, cancelledAt: null } } })
+    assert.deepEqual((await f.diagnosis.recoverPending()).cancelled, [], label)
+    assert.equal(request().status, 'correction-pending', label)
+    Object.assign(child, savedChild)
+    for (const k of Object.keys(child)) if (!(k in savedChild)) delete child[k]
+    Object.assign(mainIntake, savedMain)
+    for (const k of Object.keys(mainIntake)) if (!(k in savedMain)) delete mainIntake[k]
+  }
+
+  // Main confirmation after cancelledAt is also outside the retired-cancellation window (recovery uses no upper bound).
+  mainIntake.externalReview.checkedAt = new Date(Date.parse(retired.cancelledAt) + 1).toISOString()
+  assert.equal(isRetiredBusyCorrection(retired, intakeRows), false)
+  mainIntake.externalReview.checkedAt = retired.cancelledAt
+
+  // Restore the valid main receipt and confirm recovery still retires it once unpaused.
+  f.diagnosisStore.save({ ...f.diagnosisStore.load(), requests: { ...f.diagnosisStore.load().requests, [requestId]: { ...request(), status: 'correction-pending', cancelReason: null, cancelledAt: null } } })
+  assert.equal((await f.diagnosis.recoverPending()).cancelled.length, 1)
+  assert.equal(request().status, 'cancelled')
+})
+
+test('a paused space keeps a main-close-receipt busy correction pending until unpaused', async t => {
+  let paused = false
+  const { f, request } = await makeMainClosedChild(t, { isPaused: () => paused })
+  paused = true
+  assert.deepEqual((await f.diagnosis.recoverPending()).cancelled, [])
+  assert.equal(request().status, 'correction-pending')
+  paused = false
+  assert.equal((await f.diagnosis.recoverPending()).cancelled.length, 1)
+  assert.equal(request().status, 'cancelled')
+})
+
 test('a paused sweep preserves the busy correction until the registered close can be processed', async t => {
   let paused = false
-  const f = makeHost(t, { isPaused: () => paused })
+  let clock = 1000
+  const f = makeHost(t, { isPaused: () => paused, now: () => clock })
   f.agents.get('exec-session').status = 'running'
   const result = await f.diagnosis.observeDeviation({ task: f.task, result: f.deviation(), targetInput: f.targetInput })
   Object.assign(f.base.intake, { issueState: 'CLOSED', issueClosedAt: new Date(2000).toISOString() })
   paused = true
+  clock = 3000
   assert.deepEqual((await f.diagnosis.recoverPending()).cancelled, [])
   assert.equal(f.diagnosis.request(result.requestId).status, 'correction-pending')
   paused = false
