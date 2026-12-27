@@ -37,12 +37,14 @@ function eventEntries(page) {
 }
 
 /** Read the durable Session log through the native cold-safe history API, oldest first, bounded. */
-export async function readSessionEvents(sessionController, sessionId, signal, { maxMessages = 500 } = {}) {
+export async function readSessionEvents(sessionController, sessionId, signal, { maxMessages = 500, parentSessionId } = {}) {
+  const address = parentSessionId === undefined ? { kind: 'session', sessionId }
+    : { kind: 'subagent', parentSessionId, childSessionId: sessionId, mode: 'unknown' }
   const events = []
   let beforeSeq
   let previousFirst = null
   for (let page = 0; page < MAX_EVENT_PAGES; page += 1) {
-    const request = { address: { kind: 'session', sessionId }, maxMessages }
+    const request = { address, maxMessages }
     if (beforeSeq !== undefined) request.beforeSeq = beforeSeq
     const result = await sessionController.events(request, signal)
     const entries = eventEntries(result)

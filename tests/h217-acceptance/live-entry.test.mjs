@@ -51,6 +51,31 @@ test('passive observation distinguishes context from queued work without retaini
   assert.deepEqual(queueCounts({ queue: null }), { contextCount: null, workCount: null, pendingCount: null })
 })
 
+test('observation keeps direct child histories, page addresses and child state in the idle check', async () => {
+  const { observeSessions, confirmIdle } = await import('../../scripts/h217-live/probe/index.js')
+  const items = [{ sessionId: 'manager' }, { sessionId: 'child', origin: 'subagent', parentSessionId: 'manager' },
+    { sessionId: 'fork', origin: 'fork', parentSessionId: 'manager' }]
+  const addresses = []
+  const ctl = {
+    list: async () => ({ items }),
+    events: async ({ address, beforeSeq }) => {
+      addresses.push(address)
+      if (address.sessionId === 'child') throw Error('subagent Sessions require their durable parent address')
+      const seq = beforeSeq === undefined ? 2 : 1
+      return { records: [{ type: 'event', event: { seq, type: 'turn/end' } }], hasMore: seq === 2 }
+    },
+    state: async ({ sessionId }) => ({ running: sessionId === 'child', cursor: 2, queue: [], pendingInput: [] }),
+  }
+  const { events, summary } = await observeSessions(ctl, () => AbortSignal.timeout(1000))
+  const child = { kind: 'subagent', parentSessionId: 'manager', childSessionId: 'child', mode: 'unknown' }
+  assert.deepEqual(addresses.filter(a => a.kind === 'subagent'), [child, child])
+  assert.deepEqual(addresses.at(-1), { kind: 'session', sessionId: 'fork' })
+  assert.deepEqual(events.map(e => [e.sessionId, e.seq]), items.flatMap(r => [[r.sessionId, 1], [r.sessionId, 2]]))
+  assert.equal(await confirmIdle(ctl, summary, 'manager', () => true), false)
+  delete items[1].parentSessionId
+  await assert.rejects(observeSessions(ctl, () => AbortSignal.timeout(1000)), /parent/)
+})
+
 test('stop waits for fresh, idle, unchanged sessions including the accepted manager', async () => {
   const { confirmIdle } = await import('../../scripts/h217-live/probe/index.js')
   const row = { sessionId: 'manager', running: false, workCount: 0, pendingCount: 0, seq: 7, cursor: 7 }

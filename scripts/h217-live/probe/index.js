@@ -51,6 +51,20 @@ export async function sampleReviewStart(ctl, managerSessionId, reviewerSessionId
     running: state.running, cursor: state.cursor, ...queueCounts(state) }
 }
 
+export async function observeSessions(ctl, signal) {
+  const rows = (await ctl.list({}, signal())).items
+  const events = [], summary = []
+  for (const { sessionId, origin, parentSessionId } of rows) {
+    if (origin === 'subagent' && !parentSessionId) throw Error('Missing subagent parent address')
+    const batch = await readSessionEvents(ctl, sessionId, signal(), origin === 'subagent' ? { parentSessionId } : {})
+    events.push(...batch.map(event => ({ ...event, sessionId })))
+    const state = await ctl.state({ sessionId }, signal())
+    const calls = batch.filter(e => e.type === 'tool/call').map(e => e.data.name).slice(-8)
+    summary.push({ sessionId, cursor: state.cursor, running: state.running, ...queueCounts(state), last: batch.at(-1)?.type, seq: batch.at(-1)?.seq, calls })
+  }
+  return { events, summary }
+}
+
 export const name = 'live217'
 export const inject = ['hiveRemote', 'workspaceRegistry', 'sessionController', 'sessions', 'permissionPresets', 'tools']
 export function apply(ctx) {
@@ -140,15 +154,7 @@ export function apply(ctx) {
     reading = true
     try {
       const stopping = stopRequested(), start = generation
-      const rows = (await ctl.list({}, signal())).items
-      const events = [], summary = []
-      for (const { sessionId } of rows) {
-        const batch = await readSessionEvents(ctl, sessionId, signal())
-        events.push(...batch.map(event => ({ ...event, sessionId })))
-        const state = await ctl.state({ sessionId }, signal())
-        const calls = batch.filter(e => e.type === 'tool/call').map(e => e.data.name).slice(-8)
-        summary.push({ sessionId, cursor: state.cursor, running: state.running, ...queueCounts(state), last: batch.at(-1)?.type, seq: batch.at(-1)?.seq, calls })
-      }
+      const { events, summary } = await observeSessions(ctl, signal)
       fs.writeFileSync(m.nativeEventsPath + '.tmp', events.map(event => JSON.stringify(event)).join('\n') + '\n')
       fs.renameSync(m.nativeEventsPath + '.tmp', m.nativeEventsPath)
       save('observed.json', summary)
