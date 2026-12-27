@@ -724,8 +724,9 @@ export function createSupervisionService({
       if (disposed || overallPaused() || store.get(task.record.issueKey)?.enabled === false) return null
       if (Array.isArray(options.tasks)) return task
       const current = listExecutorTasks().find(item => item.record.issueKey === task.record.issueKey)
-      if (!current || current.record.sessionId !== task.record.sessionId || current.record.spaceId !== task.record.spaceId
-          || current.intake.spaceId !== task.intake.spaceId || current.record.id !== task.record.id) return null
+      // A queued check owns the events of one delivery, even when the next one reuses the session.
+      if (!current || !sameExecutionRound(current.record, task.record) || current.record.spaceId !== task.record.spaceId
+          || current.intake.spaceId !== task.intake.spaceId) return null
       const space = spaces?.getSpace?.(current.intake.spaceId) ?? null
       if (typeof spaces?.getSpace === 'function' && !space) return null
       const disposition = supervisionTargetState({ ...current, space })
@@ -883,7 +884,7 @@ export function createSupervisionService({
         if (first?.status !== 'unverified' || first.reason !== 'target-history-advanced-during-compaction'
           || first.compression?.compacted !== true || first.pathViolation || limits.signal.aborted) return first
         const current = currentExecutorFor(task)
-        if (!current || !sameExecutionRound(current.record, task.record) || reviewIsActive(current.review)) return first
+        if (!current || reviewIsActive(current.review)) return first
         const fresh = executorTarget(current)
         if (!canRefreshExecutor(targetInput.target, fresh.target, current.record.deliveries?.at(-1))) return first
         const timeoutMs = deadline - Date.now()
@@ -925,7 +926,7 @@ export function createSupervisionService({
       // Preserve the observation without acting on a superseded execution round.
       if (task.role === 'executor' && result.status === 'online') {
         const current = currentExecutorFor(task)
-        if (!current || !sameExecutionRound(current.record, task.record)) {
+        if (!current) {
           item.diagnosis = { action: 'none', status: 'withheld', reason: 'target-changed' }
           return item
         }
@@ -953,8 +954,7 @@ export function createSupervisionService({
           // Native supervision may span a seat release or a later round. Never
           // diagnose the next delivery from events collected for its predecessor.
           const current = currentExecutorFor(task)
-          const sameRound = current && sameExecutionRound(current.record, task.record)
-          const explicit = sameRound ? explicitSupervisionAnomalies({ record: current.record, intake: current.intake, events: task.events, tests }) : []
+          const explicit = current ? explicitSupervisionAnomalies({ record: current.record, intake: current.intake, events: task.events, tests }) : []
           if (explicit.length > 0) {
             const freshTarget = buildManagedSupervisionTarget({ record: current.record, intake: current.intake, worktree: current.worktree, workspaceRegistry: native().workspaceRegistry ?? null })
             item.diagnosis = await diagnosis.observeAnomaly({

@@ -234,6 +234,41 @@ for (const change of ['new delivery', 'seat released', 'in-review', 'fix-request
   test('online supervision rechecks the executor before diagnosis: ' + change, t => checkLateObservation(t, change))
 }
 
+for (const enabled of [true, false]) {
+  test(`queued checks discard a replaced delivery in the same executor session (patrol ${enabled})`, async t => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hive-queued-round-'))
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+    const first = buildTargetFixture(root, { number: 51 })
+    const second = buildTargetFixture(root, { number: 52 })
+    const records = [first.record, second.record]
+    const calls = []
+    const enter = key => {
+      calls.push(key)
+      if (key !== first.record.issueKey) return
+      const next = structuredClone(second.record)
+      next.deliveries.push({ ...next.deliveries[0], id: 'replacement', endSeq: 24 })
+      records[1] = next
+    }
+    const service = createSupervisionService({
+      stateDir: path.join(root, 'state'),
+      intakeStore: { listTakeovers: () => [first.intake, second.intake] },
+      executionStore: { list: () => records, getById: id => records.find(r => r.id === id) },
+      worktreeStore: { getByIssue: (_, n) => n === 51 ? first.worktree : second.worktree },
+      nativeServices: { workspaceRegistry: { list: () => [first.workspace, second.workspace] } },
+      supervisionSessions: { observe: async target => { enter(target.id); return { status: 'aligned', response: 'VERDICT=aligned' } } },
+      diagnosis: { observeAnomaly: async ({ task }) => enter(task.record.issueKey) },
+      config: { enabled, ...SUPERVISOR_SELECTION, concurrency: 1 },
+      timers: { setTimeout: () => ({ unref() {} }), clearTimeout() {} },
+    })
+    t.after(() => service.dispose())
+    const scan = await service.scan('manual', { force: true })
+    assert.deepEqual(calls, [first.record.issueKey])
+    if (enabled) assert.ok(scan.skipped.some(s => s.issueKey === second.record.issueKey && s.reason === 'target-changed'))
+    await service.scan('manual', { force: true, issueKeys: [second.record.issueKey] })
+    assert.deepEqual(calls, [first.record.issueKey, second.record.issueKey])
+  })
+}
+
 async function checkLateObservation(t, change) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hive-late-result-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
