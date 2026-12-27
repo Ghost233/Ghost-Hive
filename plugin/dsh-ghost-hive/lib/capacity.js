@@ -4,7 +4,10 @@
 // limit never preempts running work. This module plans; the durable seat record
 // stays in the execution store.
 
-export const DEFAULT_CAPACITY = 10
+// Issue #218 separates global development and review/adjudication capacity.
+export const DEFAULT_DEVELOPMENT_CAPACITY = 4
+export const DEFAULT_REVIEW_CAPACITY = 2
+export const DEFAULT_CAPACITY = DEFAULT_DEVELOPMENT_CAPACITY
 export const MAX_CAPACITY = 10000
 
 export class CapacityError extends Error {
@@ -15,12 +18,16 @@ export class CapacityError extends Error {
   }
 }
 
-export function normalizeCapacity(value) {
-  if (value === undefined || value === null) return DEFAULT_CAPACITY
+export function normalizeCapacity(value, fallback = DEFAULT_CAPACITY) {
+  if (value === undefined || value === null) return fallback
   if (!Number.isSafeInteger(value) || value < 0 || value > MAX_CAPACITY) {
     throw new CapacityError('CAPACITY_INVALID', '容量必须是 0 到 ' + MAX_CAPACITY + ' 的整数：' + String(value))
   }
   return value
+}
+
+export function normalizeReviewCapacity(value) {
+  return normalizeCapacity(value, DEFAULT_REVIEW_CAPACITY)
 }
 
 function textOf(value) {

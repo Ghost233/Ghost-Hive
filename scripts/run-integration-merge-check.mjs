@@ -106,7 +106,7 @@ function makeSpace({ checkout, owner, repo, spaceId }) {
   return {
     id: spaceId,
     name: `${repo} 空间`,
-    homeRepoMode: false,
+    multiRepoMode: false,
     repo: {
       workspaceId: `ws-${spaceId}`,
       workspaceTitle: `${repo}-checkout`,

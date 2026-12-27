@@ -1,0 +1,159 @@
+#!/usr/bin/env node
+// Isolated acceptance for #103: real background timer + real read-only GitHub
+// adapter command boundary with a fake gh executable, isolated state dir and
+// in-memory native agent. No real GitHub or DSH notification is touched.
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
+import { fileURLToPath } from 'node:url'
+import { createDiscoveryService, createGhDiscoveryAdapter, startDiscoveryLoop } from '../plugin/dsh-ghost-hive/lib/discover/index.js'
+import { buildInboxSnapshot } from '../plugin/dsh-ghost-hive/lib/inbox.js'
+
+const execFileAsync = promisify(execFile)
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
+const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hive-103-discover-'))
+const results = []
+function check(id, pass, detail = {}) {
+  results.push({ id, pass: Boolean(pass), ...detail })
+  process.stdout.write((pass ? 'PASS ' : 'FAIL ') + id + (detail.summary ? ' — ' + detail.summary : '') + '\n')
+}
+const oldPath = process.env.PATH
+const oldScenario = process.env.FAKE_GH_103_SCENARIO
+const oldLog = process.env.FAKE_GH_103_LOG
+let loop = null
+let loop2 = null
+try {
+  const bin = path.join(root, 'bin')
+  fs.mkdirSync(bin)
+  const scenario = path.join(root, 'scenario.json')
+  const log = path.join(root, 'gh.log')
+  const gh = [
+    '#!/usr/bin/env node',
+    "const fs = require('node:fs')",
+    "const args = process.argv.slice(2)",
+    "fs.appendFileSync(process.env.FAKE_GH_103_LOG, JSON.stringify(args) + '\\n')",
+    "if (args[0] !== 'api' || args[1] !== '--method' || args[2] !== 'GET') { process.stderr.write('fake gh: mutations are forbidden'); process.exit(2) }",
+    "const endpoint = args[args.length - 1]",
+    "const match = /^repos\\/([^/]+)\\/([^/]+)\\/issues\\?/.exec(endpoint)",
+    "if (!match || !args.includes('--paginate') || !args.includes('--slurp')) { process.stderr.write('fake gh: unsupported endpoint'); process.exit(2) }",
+    "const repo = decodeURIComponent(match[1]) + '/' + decodeURIComponent(match[2])",
+    "const params = new URLSearchParams(endpoint.split('?')[1] || '')",
+    "const since = params.get('since')",
+    "const perPage = Number(params.get('per_page') || '100')",
+    "const data = JSON.parse(fs.readFileSync(process.env.FAKE_GH_103_SCENARIO, 'utf8'))",
+    "const all = data[repo] || []",
+    "const filtered = since ? all.filter(item => Date.parse(item.updated_at) >= Date.parse(since)) : all",
+    "const pages = []",
+    "for (let i = 0; i < filtered.length; i += perPage) pages.push(filtered.slice(i, i + perPage))",
+    'process.stdout.write(JSON.stringify(pages))',
+  ].join('\n')
+  fs.writeFileSync(path.join(bin, 'gh'), gh, { mode: 0o755 })
+  process.env.PATH = bin + path.delimiter + oldPath
+  process.env.FAKE_GH_103_SCENARIO = scenario
+  process.env.FAKE_GH_103_LOG = log
+  const ALPHA = 'github.com/acme-org/service-alpha'
+  const BETA = 'github.com/acme-org/service-beta'
+  const alphaIssue = (n, createdAt, title = '新单 ' + n) => ({ number: n, title, html_url: `https://github.com/acme-org/service-alpha/issues/${n}`, created_at: new Date(createdAt).toISOString(), updated_at: new Date(createdAt).toISOString(), state: 'OPEN', user: { login: 'external' } })
+  const betaIssue = (n, createdAt, title) => ({ ...alphaIssue(n, createdAt, title), html_url: `https://github.com/acme-org/service-beta/issues/${n}` })
+  fs.writeFileSync(scenario, JSON.stringify({ 'acme-org/service-alpha': [alphaIssue(1, Date.now() - 60_000, '启用前旧单')], 'acme-org/service-beta': [] }))
+  const spaces = [
+    { id: 'space-alpha', name: 'Alpha 空间', multiRepoMode: false, repo: { workspaceId: 'ws-alpha', workspacePath: '/repo/alpha', remote: { host: 'github.com', owner: 'acme-org', repo: 'service-alpha' } } },
+    { id: 'space-beta', name: 'Beta 空间', multiRepoMode: false, repo: { workspaceId: 'ws-beta', workspacePath: '/repo/beta', remote: { host: 'github.com', owner: 'acme-org', repo: 'service-beta' } } },
+  ]
+  const registry = {
+    get: id => ({ 'ws-alpha': { id: 'ws-alpha', path: '/repo/alpha', sessionIds: ['session-main-alpha'] }, 'ws-beta': { id: 'ws-beta', path: '/repo/beta', sessionIds: ['session-main-beta'] } }[id]),
+    list: () => [{ id: 'ws-alpha', path: '/repo/alpha', sessionIds: ['session-main-alpha'] }, { id: 'ws-beta', path: '/repo/beta', sessionIds: ['session-main-beta'] }],
+  }
+  const intakes = [
+    { id: 'intake-a', spaceId: 'space-alpha', mainSessionId: 'session-main-alpha', repoKey: ALPHA, number: 1 },
+    { id: 'intake-b', spaceId: 'space-beta', mainSessionId: 'session-main-beta', repoKey: BETA, number: 2 },
+  ]
+  const store = { listSpaces: () => spaces, getSpace: id => spaces.find(space => space.id === id) ?? null }
+  const injected = []
+  let prompts = 0
+  const agents = new Map()
+  const sessions = new Map()
+  function installAgent(sessionId) {
+    sessions.set(sessionId, [])
+    const agent = { session: { id: sessionId }, status: 'idle', inject(message) { injected.push({ sessionId, message }); sessions.get(sessionId).push({ type: 'event', event: { type: 'agent/inbox/spliced', data: { inserted: [message] } } }) } }
+    agents.set(sessionId, agent)
+  }
+  installAgent('session-main-alpha')
+  installAgent('session-main-beta')
+  const sessionController = { resolveAgent: async id => agents.get(id) ?? null, events: async ({ address }) => ({ records: sessions.get(address.sessionId) ?? [] }), prompt: async () => { prompts += 1; throw new Error('must not wake') } }
+  const stateDir = path.join(root, 'state')
+  const make = () => createDiscoveryService({
+    stateDir, store, intakeStore: { listTakeovers: () => intakes }, workspaceRegistry: registry,
+    adapter: createGhDiscoveryAdapter({ exec: execFileAsync }), nativeServices: () => ({ agents, sessionController }),
+  })
+  const ghCalls = () => fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line)) : []
+  const waitFor = async (predicate, timeoutMs = 2500) => { const start = Date.now(); while (!predicate()) { if (Date.now() - start > timeoutMs) return false; await sleep(15) } return true }
+  const agent = sessionId => ({ session: { id: sessionId, header: { cwd: '/repo' } } })
+
+  const service = make()
+  loop = startDiscoveryLoop(service, { intervalMs: 30 })
+  await sleep(140)
+  check('default-off', ghCalls().length === 0 && injected.length === 0 && prompts === 0 && Object.keys(service.status().spaces).length === 0, { summary: 'default OFF with background loop running: zero gh calls, zero notices' })
+
+  await service.configure({ spaceId: 'space-alpha', repoKey: 'acme-org/service-alpha', enabled: true, agent: agent('session-main-alpha') })
+  check('unbound-and-unauthorized', await service.configure({ spaceId: 'space-alpha', repoKey: BETA, enabled: true, agent: agent('session-main-alpha') }).then(() => false, error => /未绑定/.test(error.message)) && await service.configure({ spaceId: 'space-alpha', repoKey: ALPHA, enabled: true, agent: agent('session-main-beta') }).then(() => false, error => /授权/.test(error.message)), { summary: 'rejected with zero new config entries' })
+  check('baseline-poll', await waitFor(() => ghCalls().length >= 1) && injected.length === 0, { summary: 'first enable polls once; existing issue not backfilled', calls: ghCalls().length })
+  fs.writeFileSync(scenario, JSON.stringify({ 'acme-org/service-alpha': [alphaIssue(1, Date.now() - 60_000, '启用前旧单'), alphaIssue(3, Date.now() + 20, '外部新单 C')], 'acme-org/service-beta': [betaIssue(2, Date.now() + 20, '未开放 Beta 新单')] }))
+  const delivered = await waitFor(() => injected.length === 1)
+  check('background-new-issue', delivered && injected[0]?.sessionId === 'session-main-alpha', { summary: 'real setInterval loop observed fake gh result and injected once into alpha manager', calls: ghCalls().length })
+  const payload = delivered ? JSON.parse(injected[0].message.content[0].text.slice('[HIVE-DISCOVERY] '.length)) : {}
+  check('notice-content', /^\[HIVE-DISCOVERY\] /.test(injected[0]?.message.content[0].text ?? '') && payload.noticeId === 'discovery:space-alpha:' + ALPHA + '#3' && /外部新单 C/.test(payload.text) && /未接管、未开工/.test(payload.text), { summary: 'non-waking envelope names notice id, issue, discover-only boundary', payload })
+  const callsBeforeRepeat = ghCalls()
+  check('read-only-and-isolated', callsBeforeRepeat.length >= 2 && callsBeforeRepeat.every(args => args[0] === 'api' && args[1] === '--method' && args[2] === 'GET' && args.includes('--paginate') && args.includes('--slurp') && /^repos\/acme-org\/service-alpha\/issues\?/.test(args[args.length - 1]) && !args.some(arg => ['POST', 'PATCH', 'PUT', 'DELETE', 'create', 'comment', 'edit', 'close', 'reopen', 'delete'].includes(arg))), { summary: 'fake gh received only paged read-only GET for enabled alpha repo; beta source never polled', calls: callsBeforeRepeat.length })
+  await sleep(150)
+  check('dedupe-repeat-ticks', injected.length === 1 && ghCalls().length >= callsBeforeRepeat.length + 2, { summary: 'same issue observed by many later background ticks still delivers once', calls: ghCalls().length })
+  check('no-takeover-or-start', intakes.length === 2 && prompts === 0, { summary: 'intake records unchanged; no session prompt' })
+  const visibleAlpha = service.statusForViewer({ allowedSpaceIds: ['space-alpha'] })
+  const inboxAlpha = buildInboxSnapshot({ discovery: visibleAlpha, nowMs: Date.now() })
+  const rows = inboxAlpha.events.filter(event => event.type === 'discovered-issue')
+  check('inbox-user-visible', rows.length === 1 && rows[0].spaceId === 'space-alpha' && rows[0].title === '外部新单 C' && rows[0].lane === 'major' && visibleAlpha.notices[0].status === 'delivered', { summary: 'one delivered major row in the authorized alpha inbox', rowId: rows[0]?.id })
+  const betaView = service.statusForViewer({ allowedSpaceIds: ['space-beta'] })
+  check('cross-space-view', Object.keys(betaView.spaces).length === 0 && betaView.notices.length === 0 && buildInboxSnapshot({ discovery: betaView, nowMs: Date.now() }).events.length === 0, { summary: 'beta viewer sees no alpha settings or notices' })
+  const ledgerPath = path.join(stateDir, 'discovery.json')
+  check('persisted-ledger', JSON.parse(fs.readFileSync(ledgerPath, 'utf8')).notices.length === 1, { summary: 'isolated discovery.json holds exactly one notice' })
+
+  loop.stop()
+  service.dispose()
+  const restarted = make()
+  loop2 = startDiscoveryLoop(restarted, { intervalMs: 30 })
+  const callsAtRestart = ghCalls().length
+  await sleep(130)
+  check('restart-dedupe', injected.length === 1 && ghCalls().length > callsAtRestart && restarted.status().notices.length === 1 && restarted.status().notices[0].status === 'delivered', { summary: 'restarted service resumes background polling without resending the old notice' })
+  fs.writeFileSync(scenario, JSON.stringify({ 'acme-org/service-alpha': [alphaIssue(3, Date.now() - 100, '外部新单 C'), alphaIssue(4, Date.now() + 20, '重启后新单 D')], 'acme-org/service-beta': [] }))
+  const secondDelivered = await waitFor(() => injected.length === 2)
+  check('restart-new-issue', secondDelivered && JSON.parse(injected[1].message.content[0].text.slice('[HIVE-DISCOVERY] '.length)).number === 4, { summary: 'after restart a genuinely new issue arrives via background loop' })
+
+  await restarted.configure({ spaceId: 'space-alpha', repoKey: ALPHA, enabled: false, agent: agent('session-main-alpha') })
+  // Let any gh child already spawned before disable finish writing its log entry;
+  // only requests started after disable are forbidden.
+  await sleep(80)
+  const callsDisabled = ghCalls().length
+  await sleep(170)
+  check('disabled-stops-loop', ghCalls().length === callsDisabled && injected.length === 2, { summary: 'explicit disable stops further background polling and notifications', calls: callsDisabled })
+
+  const pagedIssues = Array.from({ length: 101 }, (_, index) => alphaIssue(index + 1, Date.now() - 1000, '分页新单 ' + (index + 1)))
+  fs.writeFileSync(scenario, JSON.stringify({ 'acme-org/service-alpha': pagedIssues, 'acme-org/service-beta': [] }))
+  const pagedRows = await createGhDiscoveryAdapter({ exec: execFileAsync }).listIssues(ALPHA, { enabledAt: new Date(Date.now() - 60_000).toISOString() })
+  check('paged-complete-window', pagedRows.length === 101 && pagedRows.some(row => row.number === 101), { summary: 'fake gh served two pages; adapter returned all 101 issues in the enabled window', count: pagedRows.length })
+
+  const pass = results.every(item => item.pass)
+  process.stdout.write(JSON.stringify({ ok: pass, worktree: path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'), checks: results, isolatedStateDir: stateDir, note: 'fake gh executable + in-memory native agent; no real GitHub or user notification used' }, null, 2) + '\n')
+  if (!pass) process.exitCode = 1
+} catch (error) {
+  process.stdout.write(JSON.stringify({ ok: false, error: String(error?.stack ?? error), checks: results }, null, 2) + '\n')
+  process.exitCode = 1
+} finally {
+  loop?.stop()
+  loop2?.stop()
+  process.env.PATH = oldPath
+  if (oldScenario === undefined) delete process.env.FAKE_GH_103_SCENARIO; else process.env.FAKE_GH_103_SCENARIO = oldScenario
+  if (oldLog === undefined) delete process.env.FAKE_GH_103_LOG; else process.env.FAKE_GH_103_LOG = oldLog
+  try { fs.rmSync(root, { recursive: true, force: true }) } catch {}
+}

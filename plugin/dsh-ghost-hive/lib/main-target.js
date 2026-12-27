@@ -5,6 +5,21 @@
 import { parseIssueReference, IssueIntakeError } from './github-issue.js'
 import { findCallerRepos, assertSpaceMainSession } from './intake.js'
 import { allSpaceRepos, repositoryKey } from './multi-repo.js'
+import { directBusinessRepo } from './standalone/model.js'
+
+// Resolve again after asynchronous Git and account checks, just before a write.
+export function recheckBusinessDelivery({ listSpaces, workspaceRegistry, agent, intakeStore, intake, repo }) {
+  const live = listSpaces().find(item => item.id === intake.spaceId)
+  const latest = intakeStore.getTakeover({ repoKey: intake.repoKey, number: intake.number })
+  const current = directBusinessRepo(live, latest)
+  if (!current || latest.id !== intake.id || latest.takeover.sessionId !== agent.session.id
+    || current.workspaceId !== repo.workspaceId || current.workspacePath !== repo.workspacePath
+    || current.remote?.url !== repo.remote?.url || current.devBranch?.name !== repo.devBranch?.name
+    || current.account?.status !== 'verified' || current.account?.login !== repo.account?.login
+    || !findCallerRepos({ listSpaces: () => [live], workspaceRegistry, agent }).some(item => item.repo.workspaceId === current.workspaceId)) {
+    throw new IssueIntakeError('MAIN_SESSION_MISMATCH', '独立单接管会话、工作区或交付目标已变化，停止写入。')
+  }
+}
 
 function missingMainSessionHeader(agent) {
   return typeof agent?.session?.id !== 'string' || agent.session.id.trim() === '' || !agent.session.header
@@ -47,6 +62,14 @@ export function resolveMainTarget({ store, intakeStore, workspaceRegistry, agent
   if (intake.parentKey) throw new IssueIntakeError('MAIN_IDENTITY_MISMATCH', '该引用 ' + ref.key + ' 是子单；最终交付候选只以主单为对象。')
   const space = store.getSpace(intake.spaceId)
   if (!space) throw new IssueIntakeError('ISSUE_MISMATCH', '主单所属空间不存在：' + intake.spaceId)
+  if (!requirePlan && space.multiRepoMode) {
+    const business = directBusinessRepo(space, intake)
+    const callers = findCallerRepos({ listSpaces: () => [space], workspaceRegistry, agent })
+    if (!business || agent.session.id !== intake.takeover.sessionId || !callers.some(entry => entry.repo.workspaceId === business.workspaceId)) {
+      throw new IssueIntakeError('MAIN_SESSION_MISMATCH', '独立业务单只允许原接管会话在本仓工作区直提。')
+    }
+    return { intake, space, repoBinding: business, callers }
+  }
   if (typeof intake.mainSessionId !== 'string' || intake.mainSessionId !== agent.session.id) {
     throw new IssueIntakeError('MAIN_SESSION_MISMATCH', '当前会话 ' + agent.session.id + ' 不是接管该主单登记的协调主会话 ' + String(intake.mainSessionId) + '；零写。')
   }

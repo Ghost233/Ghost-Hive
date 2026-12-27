@@ -162,19 +162,28 @@ async function makeScene({ label, extraRepoNames = [], targetBranch = 't77-targe
     keys[name] = repoKey
   }
   const hiveStore = openHiveStore(path.join(rootDir, 'state', 'spaces.json'))
-  const created = hiveStore.createSpace({ name: 'T77 ' + label, homeRepoMode: true })
+  const created = hiveStore.createSpace({ name: 'T77 ' + label, multiRepoMode: true })
   const factsFor = (b) => ({ repoName: b.repo, gitRoot: b.checkout, remote: { name: 'origin', url: b.checkoutRemoteUrl ?? gitByRepo[b.repoKey].url, host: b.host, owner: b.owner, repo: b.repo }, account: { status: 'verified', login: b.login, host: b.host }, devBranch: { name: targetBranch, source: 'local', ref: 'refs/heads/' + targetBranch, remote: null } })
-  hiveStore.enableHomeRepo({ spaceId: created.id, workspace: { id: 'ws-a-' + seqCounter, path: gitByRepo[aRepoKey].checkout, title: 'A checkout' }, repoFacts: factsFor(bindings[0]) })
+  hiveStore.enableMultiRepo({ spaceId: created.id, workspace: { id: 'ws-a-' + seqCounter, path: gitByRepo[aRepoKey].checkout, title: 'A checkout' }, repoFacts: factsFor(bindings[0]) })
   for (const b of bindings.slice(1)) hiveStore.bindWorkspace({ spaceId: created.id, workspace: { id: 'ws-' + b.repo, path: b.checkout, title: b.repo }, repoFacts: factsFor(b) })
   const space = hiveStore.getSpace(created.id)
   spaceId = space.id
   // use actual space id everywhere
   const items = [planItem(mainRef, 'root'), ...Object.values(childRefs).map(ref => planItem(ref, 'child'))]
   const plan = { version: 1, generatedAt: new Date().toISOString(), scope: { mode: 'all', selected: [], excluded: [] }, items, ignored: [], ignoredTotal: 0 }
-  const rootTakeover = { ...mainRef, spaceId, spaceName: space.name, mainSessionId, title: facts(mainRef).title, url: mainRef.url, issueState: 'OPEN', parentKey: null, takeover: { state: 'taken-over' }, plan }
+  const requirementBody = '完成后需要正式合入，不要求发布或部署。'
+  const withBaseline = record => ({ ...record, bodyExcerpt: requirementBody, bodyTruncated: false, baseline: { version: 1, capturedAt: new Date().toISOString(), title: record.title, body: requirementBody, bodyTruncated: false, state: 'OPEN', labels: [], subIssues: [] } })
+  const rootTakeover = withBaseline({ ...mainRef, spaceId, spaceName: space.name, mainSessionId, title: facts(mainRef).title, url: mainRef.url, issueState: 'OPEN', parentKey: null, takeover: { state: 'taken-over' }, plan })
+  const recordsByNumber = new Map([[mainRef.number, rootTakeover]])
+  for (const item of items) {
+    if (!recordsByNumber.has(item.number)) recordsByNumber.set(item.number, withBaseline({ repoKey: item.repoKey, number: item.number, title: item.title, url: item.url }))
+  }
   const intakeStore = {
     listTakeovers: () => [rootTakeover],
-    getTakeover: ({ repoKey, number }) => (repoKey === mainRef.repoKey && number === mainRef.number ? rootTakeover : undefined),
+    getTakeover: ({ repoKey, number } = {}) => {
+      const rec = recordsByNumber.get(Number(number))
+      return rec && (!repoKey || rec.repoKey === repoKey) ? rec : undefined
+    },
   }
   const stateDir = path.join(rootDir, 'state')
   fs.mkdirSync(stateDir, { recursive: true })
@@ -250,7 +259,7 @@ async function makeScene({ label, extraRepoNames = [], targetBranch = 't77-targe
       }
       return { number: mainNumber, state: 'closed', closedAt: remote.issue.closedAt }
     },
-    readIssue: async () => { if (remote.unreadableIssue) throw new Error('issue unreadable'); return { number: mainNumber, url: mainRef.url, state: remote.issue.state } },
+    readIssue: async ({ number } = {}) => { if (remote.unreadableIssue) throw new Error('issue unreadable'); const n = Number(number) || mainNumber; const rec = recordsByNumber.get(n); return { number: n, url: rec?.url ?? mainRef.url, title: rec?.title ?? rootTakeover.title, body: rec?.bodyExcerpt ?? requirementBody, state: n === mainNumber ? remote.issue.state : 'open' } },
     readIssueEvents: async () => { if (remote.unreadableEvents) throw new Error('events unreadable'); return structuredClone(remote.events) }
       ,
     readIntegrationState: async req => {
@@ -397,6 +406,23 @@ test('T77-U04 partial approval: only A approved, B has no record and zero writes
   assert.equal(s.remote.issue.state, 'open')
   assert.equal(s.mainSettleStore.getActiveByRepo({ spaceId: s.spaceId, mainKey: s.mainRef.repoKey, mainNumber: s.mainRef.number, repoKey: bKey }), undefined)
 })
+
+for (const phase of ['merge-seal', 'close-main-seal']) {
+  test('#216 写前检查期间出现待补记录 ' + phase, async () => {
+    const s = await makeScene({ label: phase, targetBranch: 'archive-' + phase })
+    await s.approve(s.aRepoKey)
+    let ready = true
+    const assertPreWrite = async step => { if (step.phase === phase) ready = false }
+    const check = () => ({ allow: ready, reason: 'ARCHIVE_CHANGED' })
+    const delivery = await s.deliver(s.aRepoKey, { beforeMerge: check, assertPreWrite })
+    const closing = phase === 'close-main-seal'
+    const blocked = closing ? await s.settle({ beforeClose: check, assertPreWrite }) : delivery
+    assert.equal(ready, false)
+    assert.equal(blocked.reason, 'ARCHIVE_CHANGED')
+    assert.equal(s.mergeCountsByRepo[s.aRepoKey] ?? 0, closing ? 1 : 0)
+    assert.equal(s.remote.closePatchAttempts, 0)
+  })
+}
 
 test('T77-U05 full-scope delivered close succeeds once; settled re-run verifies read-only and never re-closes', async () => {
   const s = await makeScene({ label: 'u05', targetBranch: 't77-u05' })

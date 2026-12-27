@@ -49,8 +49,8 @@ export function apply(ctx, config) {
   const service = createMergeConflictService({ conflictStore, sessionController: ctx.sessionController })
 
   const space = {
-    id: 'space-mc-probe', name: 'service 空间', homeRepoMode: true,
-    homeRepo: {
+    id: 'space-mc-probe', name: 'service 空间', multiRepoMode: true,
+    coordinationRepo: {
       workspaceId: 'ws-service', workspacePath, repoName: repo, displayName: repo,
       remote: { name: 'origin', url: `https://github.com/${owner}/${repo}.git`, host: 'github.com', owner, repo },
       account: { status: 'verified', login: 'alice', host: 'github.com' },
@@ -117,7 +117,7 @@ export function apply(ctx, config) {
     async registerDesign() {
       const s = await ensureSessions();
       // Bind the registered owner identity to the real owner session, then route a design conflict to it.
-      space.homeRepo.owner.sessionId = s.owner.sessionId;
+      space.coordinationRepo.owner.sessionId = s.owner.sessionId;
       const intake = makeIntake(62, '设计调整', s.main.sessionId);
       const execution = { id: 'exec-62', sessionId: s.executor.sessionId, worktreePath: workspacePath, branch: 'issue/62-dev', baseCommit: 'a'.repeat(40) };
       const { record } = recordMergeConflict({

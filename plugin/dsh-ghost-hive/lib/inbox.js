@@ -14,7 +14,8 @@ import { trustedScopeOf, assertRepoSettledScope, assertCompletePlan, planFingerp
 import { finalCandidateGate } from './final-candidate.js'
 import { allSpaceRepos, repositoryKey } from './multi-repo.js'
 import { buildTimelines } from './timeline.js'
-import { HISTORY_RETENTION_MS, filterHistoryEvents } from './retention.js'
+import { HISTORY_RETENTION_MS, filterHistoryEvents, isHistoryExpired } from './retention.js'
+import { discoveryEvents } from './discover/index.js'
 
 export const INBOX_FILTERS = ['all', 'action', 'major', 'delivery', 'system']
 
@@ -27,6 +28,63 @@ function reminderView(reminder) {
     deliveredAt: reminder.deliveredAt ?? null,
     attempts: reminder.attempts ?? 0,
     error: reminder.error ?? null,
+  }
+}
+
+/**
+ * Public view of ONE timed rule occurrence. Both the inbox projection and the
+ * Automation Remote endpoint return this exact shape: the optional native
+ * notice state is nested under `notice`, and the occurrence keeps its own
+ * interval snapshot so deleting a rule never erases historical meaning.
+ */
+export function ruleDeliveryView(row) {
+  const mode = row.mode === 'wake' ? 'wake' : 'reminder'
+  const targetKind = mode === 'wake' ? (row.targetKind === 'role' ? 'role' : 'session') : null
+  const event = row.ruleType === 'event' || row.kind === 'event'
+  const wake = row.deliveryMode === 'wake'
+  return {
+    id: row.id, ruleId: row.ruleId ?? null, ruleType: event ? 'event' : 'timed', kind: row.kind ?? null, intervalMinutes: row.intervalMinutes ?? null,
+    title: row.title ?? '', message: row.message ?? '',
+    deliveryMode: wake ? 'wake' : 'notice',
+    ...(event ? { eventId: row.eventId ?? null, eventKind: row.eventKind ?? null, issueKey: row.issueKey ?? null, eventSummary: row.eventSummary ?? '', eventAt: row.eventAt ?? null } : {}),
+    scheduledAt: row.scheduledAt ?? null, triggeredAt: row.triggeredAt ?? null, deliveredAt: row.deliveredAt ?? null,
+    status: row.status ?? 'delivered', mode, spaceId: row.spaceId ?? null,
+    targetKind: event ? row.targetKind ?? (wake ? 'session' : row.spaceId ? 'manager' : null) : targetKind,
+    ...(event ? { resolvedSessionId: row.sessionId ?? null } : {}),
+    targetRole: event || targetKind === 'role' ? (row.targetRole ?? null) : null,
+    targetRepoKey: event || targetKind === 'role' ? (row.targetRepoKey ?? null) : null,
+    targetTicket: event || targetKind === 'role' ? (row.targetTicket ?? null) : null,
+    targetSessionId: mode === 'wake' ? (row.targetSessionId ?? row.sessionId ?? null) : null,
+    notice: {
+      status: row.noticeStatus ?? 'not-requested',
+      deliveredAt: row.noticeDeliveredAt ?? null,
+      error: row.noticeError ?? null,
+      ...(wake || row.noticeErrorCode ? { errorCode: row.noticeErrorCode ?? null, note: row.noticeDeliveredNote ?? null } : {}),
+    },
+    // A native prompt receipt proves inbox admission only. `taskCompletion`
+    // stays unknown: this ledger never records model work as completed.
+    wake: mode === 'wake' ? {
+      status: row.wakeStatus ?? 'unverified',
+      sessionId: row.targetSessionId ?? row.sessionId ?? null,
+      receiptAt: row.wakeAcceptedAt ?? null,
+      error: row.wakeError ?? null,
+      evidence: row.wakeEvidence ?? null,
+      taskCompletion: 'unknown',
+    } : null,
+    ...(wake ? {
+      targetSessionId: row.targetSessionId ?? row.sessionId ?? null,
+      prompt: row.prompt ?? null,
+      work: {
+        status: row.workStatus ?? 'not-started',
+        startedAt: row.workStartedAt ?? null,
+        completedAt: row.workCompletedAt ?? null,
+        checkedAt: row.workCheckedAt ?? null,
+        turn: row.workTurn ?? null,
+        endSeq: row.workEndSeq ?? null,
+        endKind: row.workEndKind ?? null,
+        error: row.workError ?? null,
+      },
+    } : {}),
   }
 }
 
@@ -106,6 +164,180 @@ export function projectPendingActions({ intakes = [], executions = [] } = {}) {
   })
 }
 
+function workRecordCompleted(record) {
+  return {
+    title: record.title ?? null,
+    summary: record.summary ?? null,
+    tradeoffs: Array.isArray(record.tradeoffs) ? [...record.tradeoffs] : [],
+    version: record.version ? structuredClone(record.version) : null,
+    verification: structuredClone(record.verification ?? []),
+    evidence: structuredClone(record.evidence ?? []),
+  }
+}
+
+/**
+ * Current user-pending work-record gaps join the SAME inbox projection as
+ * other actionable rows. They are durable until the underlying record changes;
+ * a decision here never releases a prohibition or retries a write by itself.
+ */
+export function projectWorkRecordGaps({ workRecords = [], intakes = [] } = {}) {
+  const intakeByKey = new Map(intakes.map(record => [record.repoKey + '#' + record.number, record]))
+  const items = []
+  for (const record of Array.isArray(workRecords) ? workRecords : []) {
+    if (!record || !['prohibited', 'needs-decision'].includes(record.status) || !record.gap) continue
+    const issueKey = record.issueKey
+    if (typeof issueKey !== 'string' || typeof record.workKey !== 'string') continue
+    const intake = intakeByKey.get(issueKey) ?? null
+    const completed = workRecordCompleted(record)
+    const version = [record.version?.branch, record.version?.commit, record.version?.label].filter(Boolean).join(' · ')
+    const evidence = [
+      '缺口 ' + record.gap.code,
+      '记录 ' + record.workKey + ' · ' + record.status,
+      '已完成：' + (record.title ?? issueKey),
+    ]
+    if (record.summary) evidence.push('摘要：' + record.summary)
+    if (version) evidence.push('版本：' + version)
+    if (record.verification?.length) evidence.push('验证：' + record.verification.map(entry => (entry.command ? entry.command + ' → ' : '') + entry.result).join('；'))
+    items.push({
+      id: issueKey + '/work-record/' + record.workKey,
+      at: record.updatedAt ?? record.createdAt ?? null,
+      lane: 'action',
+      current: true,
+      type: 'work-record-gap',
+      issueKey,
+      repoKey: record.ref?.repoKey ?? intake?.repoKey ?? null,
+      number: record.ref?.number ?? intake?.number ?? null,
+      spaceId: record.spaceId ?? intake?.spaceId ?? null,
+      spaceName: intake?.spaceName ?? null,
+      title: record.title ?? intake?.title ?? null,
+      url: record.ref?.url ?? intake?.url ?? null,
+      sessionId: null,
+      model: null,
+      major: {
+        expectation: '已完成的工作成果按有效权限留档到受管工单',
+        change: '工作记录未写入（' + record.status + '）：' + record.gap.message,
+        action: '集中处理此缺口或重新提交；待决不会自动绕过禁止、权限或不可用等待',
+        evidence,
+      },
+      workRecord: {
+        workKey: record.workKey,
+        status: record.status,
+        gap: { ...record.gap },
+        completed,
+      },
+    })
+  }
+  return items.sort((a, b) => {
+    const byAt = String(b.at ?? '').localeCompare(String(a.at ?? ''))
+    return byAt !== 0 ? byAt : String(a.id).localeCompare(String(b.id))
+  })
+}
+
+function evidenceLine(item) {
+  if (item !== null && typeof item === 'object') {
+    const exit = Number.isSafeInteger(item.exitCode) ? 'exit ' + item.exitCode : ''
+    return [item.command, exit, item.summary].filter(Boolean).join(' · ')
+  }
+  return String(item ?? '')
+}
+
+function awaitingUserContract(exchange) {
+  const contract = exchange?.contract
+  const escalation = exchange?.escalation
+  if (!contract || contract.scope === 'internal-implementation' || contract.status === 'implementation-only') return false
+  if (!escalation || escalation.disposition !== 'user') return false
+  if (exchange.dispute?.status === 'awaiting-user') return true
+  return contract.status === 'pending' && (escalation.status === 'awaiting-user' || exchange.status === 'awaiting-user')
+    && (contract.changesRequirements === true || contract.requiresUserDecision === true)
+}
+
+/**
+ * User-visible pending rows for contract disputes that exceeded manager authority.
+ * They reuse the inbox's current-action projection and stay read-only: the row has
+ * no decision options, so neither a click nor a read can authorize a contract change.
+ */
+export function projectPendingUserDecisions({ exchanges = [], intakes = [], spaces = [] } = {}) {
+  const bySpace = new Map((Array.isArray(spaces) ? spaces : []).map(space => [space.id, space]))
+  const items = []
+  for (const exchange of Array.isArray(exchanges) ? exchanges : []) {
+    if (!awaitingUserContract(exchange)) continue
+    if (bySpace.size > 0 && !bySpace.has(exchange.spaceId)) continue
+    const match = String(exchange.ticket ?? '').match(/^([^/]+)\/([^#]+)#(\d+)$/)
+    const ticket = match ? { owner: match[1].toLowerCase(), repo: match[2].toLowerCase(), number: Number(match[3]) } : null
+    const record = ticket === null ? null : intakes.find(item => item && item.spaceId === exchange.spaceId
+      && item.number === ticket.number
+      && String(item.repoKey ?? '').toLowerCase().endsWith('/' + ticket.owner + '/' + ticket.repo)) ?? null
+    const repoKey = record?.repoKey ?? (ticket ? 'github.com/' + ticket.owner + '/' + ticket.repo : 'unknown')
+    const number = record?.number ?? ticket?.number ?? null
+    const contract = exchange.contract
+    const proposer = exchange.dispute?.positions?.proposer ?? {
+      sessionId: exchange.originSessionId, role: exchange.originKind ?? 'executor',
+      message: exchange.message, contract, evidence: exchange.evidence,
+    }
+    const responder = exchange.dispute?.positions?.responder ?? null
+    const escalation = exchange.escalation
+    const referral = exchange.dispute?.userReferral ?? null
+    const evidence = []
+    const proposalContract = proposer.contract ?? contract
+    evidence.push('提案方 ' + (proposer.sessionId ?? '未知') + '（' + (proposer.role ?? '未知') + '）：'
+      + (proposalContract.field ?? '未命名约定') + ' ' + (proposalContract.from ?? '未指定') + ' → ' + (proposalContract.to ?? '未指定'))
+    if (proposalContract.reason) evidence.push('提案理由：' + proposalContract.reason)
+    if (proposalContract.contractRef) evidence.push('提案公共依据：' + proposalContract.contractRef)
+    if (proposer.message) evidence.push('提案说明：' + String(proposer.message).slice(0, 1000))
+    for (const item of Array.isArray(proposer.evidence) ? proposer.evidence : []) evidence.push('提案方证据：' + evidenceLine(item))
+    if (responder !== null) {
+      evidence.push('接收方 ' + (responder.sessionId ?? '未知') + '（' + (responder.role ?? '未知') + '）：'
+        + (responder.verdict ?? '未表态') + (responder.contractStatus ? ' · 契约结论 ' + responder.contractStatus : ''))
+      if (responder.answer) evidence.push('接收方答复：' + String(responder.answer).slice(0, 1000))
+      if (responder.contractRef) evidence.push('接收方公共依据：' + responder.contractRef)
+      for (const item of Array.isArray(responder.evidence) ? responder.evidence : []) evidence.push('接收方证据：' + evidenceLine(item))
+    }
+    if (escalation?.reason === 'beyond-manager-authority') {
+      const flags = []
+      if (contract.changesRequirements === true) flags.push('提案要求改变原需求或验收范围')
+      if (contract.requiresUserDecision === true) flags.push('提案标记需用户决定')
+      if (responder?.requiresUserDecision === true || referral?.requiresUserDecision === true) flags.push('接收方标记需用户决定')
+      const detail = referral?.basis ?? escalation.detail?.answer ?? contract.reason ?? '超出主管授权'
+      evidence.push('越权原因（超出主管授权）：' + [detail, ...flags].filter(Boolean).join('；'))
+    } else if (escalation?.reason === 'manager-referred-to-user') {
+      evidence.push('越权原因（主管转交用户）：' + (referral?.basis ?? escalation.detail?.basis ?? '主管判断超出授权'))
+    } else {
+      evidence.push('交用户原因：' + (referral?.basis ?? escalation?.reason ?? '待用户决定'))
+    }
+    for (const item of Array.isArray(referral?.evidence) ? referral.evidence : []) evidence.push('主管转交依据：' + evidenceLine(item))
+    const at = referral?.at ?? escalation?.at ?? escalation?.createdAt ?? exchange.updatedAt ?? exchange.createdAt ?? null
+    items.push({
+      id: 'exchange/' + exchange.spaceId + '/' + exchange.exchangeId + '/user-decision',
+      at: typeof at === 'string' && at !== '' ? at : null,
+      lane: 'action',
+      current: true,
+      type: 'contract-dispute-awaiting-user',
+      issueKey: number !== null ? repoKey + '#' + number : String(exchange.ticket ?? exchange.exchangeId),
+      repoKey,
+      number,
+      spaceId: exchange.spaceId ?? null,
+      spaceName: bySpace.get(exchange.spaceId)?.name ?? record?.spaceName ?? exchange.spaceName ?? null,
+      title: record?.title ?? ('契约分歧 · ' + (exchange.ticket ?? exchange.exchangeId)),
+      url: record?.url ?? null,
+      sessionId: referral?.bySessionId ?? proposer.sessionId ?? exchange.originSessionId ?? null,
+      model: null,
+      exchangeId: exchange.exchangeId,
+      major: {
+        expectation: '公共契约分歧由主管在授权内裁决；超出授权交用户决定',
+        change: '契约分歧待用户决定：' + (contract.field ?? '未命名约定') + '（' + (contract.from ?? '未指定') + ' → ' + (contract.to ?? '未指定') + '）',
+        action: '由用户作出业务决定；收件箱只展示双方依据与越权原因，不授予权限、不修改契约或原工单范围',
+        evidence,
+      },
+    })
+  }
+  const unique = new Map()
+  for (const item of items) if (!unique.has(item.id)) unique.set(item.id, item)
+  return [...unique.values()].sort((a, b) => {
+    const byAt = String(b.at ?? '').localeCompare(String(a.at ?? ''))
+    return byAt !== 0 ? byAt : String(a.id).localeCompare(String(b.id))
+  })
+}
+
 // 简单明确的事项提供固定的业务方案；它们只是记录用户的选择，不会授予
 // DSH 工具权限、不会扩容，也不会自行执行。复杂事项仍可打开来源会话/工单或
 // 带草稿找总管讨论。
@@ -116,6 +348,8 @@ export const DECISION_OPTIONS = {
   'start-requested': [{ key: 'dispatch', label: '继续派发' }, { key: 'hold', label: '暂缓' }],
   'seat-held': [{ key: 'wait', label: '等待交付' }, { key: 'hold', label: '暂缓' }],
   'issue-closed': [{ key: 'settle', label: '核对并收尾' }, { key: 'reopen', label: '保留待核实' }],
+  'work-record-gap': [{ key: 'retry', label: '重新尝试写回一次' }, { key: 'hold', label: '暂缓处理' }],
+  'improvement-suggestion': [{ key: 'adopt', label: '采纳建议（仅记录决定）' }, { key: 'decline', label: '不采纳' }],
 }
 
 // 只有真正受正式名额影响的待决事项才显示满额等待原因；工单关闭等事项与容量无关。
@@ -167,7 +401,7 @@ function makeDecorator({ decisions = null, managers = null, capacityFull = false
  * @param nowMs current time in ms
  * @param retentionMs history horizon (default 30 days)
  */
-export function buildInboxSnapshot({ intakes = [], executions = [], supervisionEntries = [], reminderLedger = null, readLedger = null, alertLedger = null, decisions = null, managerBySpace = null, capacitySnapshot = null, nowMs = Date.now(), retentionMs = HISTORY_RETENTION_MS } = {}) {
+export function buildInboxSnapshot({ intakes = [], executions = [], suggestions = [], exchanges = [], spaces = [], supervisionEntries = [], discovery = null, reminderLedger = null, ruleDeliveries = [], eventDeliveries = [], readLedger = null, alertLedger = null, decisions = null, managerBySpace = null, capacitySnapshot = null, workRecords = [], nowMs = Date.now(), retentionMs = HISTORY_RETENTION_MS } = {}) {
   const executionByKey = new Map(executions.map(record => [String(record.issueKey), record]))
   const ledger = reminderLedger instanceof Map ? reminderLedger : null
   const managers = managerBySpace instanceof Map ? managerBySpace : null
@@ -219,6 +453,13 @@ export function buildInboxSnapshot({ intakes = [], executions = [], supervisionE
       events.push(event)
     }
   }
+  // #103 discover-only notices are user-visible major events only after the
+  // native inject receipt is recorded; pending sends never assert delivery.
+  for (const event of filterHistoryEvents(discoveryEvents(discovery ?? {}), nowMs, retentionMs)) {
+    event.major = majorFactsOf(event)
+    decorateEvent(event)
+    events.push(event)
+  }
   for (const event of events) {
     // A merged aggregate carries the summed evidence: re-derive its facts so
     // the displayed occurrence count matches the merged row.
@@ -238,14 +479,60 @@ export function buildInboxSnapshot({ intakes = [], executions = [], supervisionE
   for (const event of events) {
     if (Object.prototype.hasOwnProperty.call(filters, event.lane)) filters[event.lane] += 1
   }
+  // #139: timed user reminders are ordinary inbox notifications, never task
+  // events. They keep their own stable occurrence id and obey the same horizon;
+  // they never enter issue timelines, pending decisions or reminder re-alerts.
+  const notifications = [...(Array.isArray(ruleDeliveries) ? ruleDeliveries : []), ...(Array.isArray(eventDeliveries) ? eventDeliveries : [])]
+    .filter(row => row && typeof row.id === 'string' && row.id !== '' && !isHistoryExpired(row.scheduledAt ?? row.triggeredAt ?? row.deliveredAt, nowMs, retentionMs))
+    .map(ruleDeliveryView)
+    .sort((a, b) => String(b.scheduledAt ?? '').localeCompare(String(a.scheduledAt ?? '')) || String(a.id).localeCompare(String(b.id)))
+  filters.all += notifications.length
+  filters.system += notifications.length
   // 待我处理 = 30 天内行动事件 + 当前仍未决任务的独立投影。全部动态仍只含
   // 历史事件，待办行不会伪装成今天发生的历史。
   const visibleActionIds = new Set(events.filter(event => event.lane === 'action').map(event => event.id))
   // 过期历史消失后仍可独立处理的当前行：复用同一装饰（决定/已读/总管/满额），
   // 但不附提醒视图，也绝不因此回到旧历史或时间线。
-  const pending = projectPendingActions({ intakes, executions })
+  // 改进建议由 suggestion 台账投影为当前待办行，复用同一装饰（决定/已读/总管）
+  // 与 inboxDecide 决定入口；建议状态仍由 decisionService 的唯一决定记录派生。
+  const suggestionRows = (Array.isArray(suggestions) ? suggestions : []).map(item => ({
+    id: item.id,
+    at: item.createdAt,
+    lane: 'action',
+    current: true,
+    type: 'improvement-suggestion',
+    issueKey: item.issueKey,
+    repoKey: item.repoKey,
+    number: item.number,
+    spaceId: item.spaceId,
+    spaceName: item.spaceName ?? null,
+    sessionId: item.proposedBy?.sessionId ?? null,
+    title: `[${item.categoryLabel}] ${item.title}`,
+    url: item.url ?? null,
+    major: {
+      expectation: '重复失败或阻塞应定位到具体资料、环境、工具或 Skill 缺口，并由用户决定是否采纳改进。',
+      change: `${item.spaceName ?? item.spaceId} · ${item.repoKey}：${item.title}（${item.categoryLabel}缺口，引用 ${item.evidence.length} 条真实证据）`,
+      action: `建议方案：${item.proposal}${item.rationale ? '；依据：' + item.rationale : ''}${item.impact ? '；预期影响：' + item.impact : ''}。采纳或不采纳仅记录用户决定，不会自动修改配置、安装 Skill 或改写业务规则。`,
+      evidence: item.evidence.map(entry => `${entry.source}/${entry.type} ${entry.issueKey}（${entry.key}${entry.at ? '，' + entry.at : ''}）：${entry.summary}`),
+    },
+    suggestion: {
+      id: item.id, category: item.category, categoryLabel: item.categoryLabel,
+      proposal: item.proposal, impact: item.impact ?? null, rationale: item.rationale ?? null,
+      status: item.status, evidenceCount: item.evidence.length, evidence: item.evidence,
+    },
+  }))
+  const pending = [
+    ...suggestionRows,
+    ...projectPendingActions({ intakes, executions }),
+    ...projectWorkRecordGaps({ workRecords, intakes }),
+    ...projectPendingUserDecisions({ exchanges, intakes, spaces }),
+  ]
     .filter(item => !visibleActionIds.has(item.id))
     .map(item => decorateEvent(item))
+    .sort((a, b) => {
+      const byAt = String(b.at ?? '').localeCompare(String(a.at ?? ''))
+      return byAt !== 0 ? byAt : String(a.id).localeCompare(String(b.id))
+    })
   filters.action += pending.length
 
   // 提醒历史：重大/待办事件各自的首次提醒状态。已处理的重大事件仍保留在
@@ -320,6 +607,7 @@ export function buildInboxSnapshot({ intakes = [], executions = [], supervisionE
     pending,
     reminders,
     reminderSummary: summary,
+    notifications,
     decisionSummary,
   }
 }

@@ -12,6 +12,10 @@ import { mainIssueIdentity } from './worktree.js'
 import { parseIssueReference } from './github-issue.js'
 import { assessBranchProtection } from './branch-protection.js'
 import { errorFingerprint, projectMainSettleRows } from './diagnostics.js'
+import { evaluateMergePolicy, mergePolicyForbids } from './authorization/merge-policy.js'
+import { assessJointForSettlement, evaluateJointCoverage, jointDeliveryBlocker, jointHasUnknownApplicability } from './joint/evaluate.js'
+import { verifyRepoAcceptance } from './main-acceptance.js'
+import { listPendingPostDeliveryRepairs } from './integration/post-delivery-repair.js'
 
 const execFileAsync = promisify(execFile)
 const mainSettleChains = new Map()
@@ -128,7 +132,7 @@ function candidatesForMain(candidateStore, space, mainKey, mainNumber) {
   return candidateStore.list().filter(item => item.spaceId === space.id && item.mainKey === mainKey && item.mainNumber === mainNumber)
 }
 
-function findMainCandidate(candidateStore, space, mainKey, mainNumber, repoKey) {
+export function findMainCandidate(candidateStore, space, mainKey, mainNumber, repoKey) {
   const candidates = candidatesForMain(candidateStore, space, mainKey, mainNumber).filter(item => item.repoKey === repoKey)
   if (candidates.length === 0) throw new ReleaseError('CANDIDATE_NOT_FOUND', '主单 ' + mainRefOf(mainKey, mainNumber) + ' 在 ' + repoKey + ' 没有最终交付候选登记；先完成各仓候选递交。')
   if (candidates.length > 1) throw new ReleaseError('CANDIDATE_AMBIGUOUS', '主单 ' + mainRefOf(mainKey, mainNumber) + ' 在 ' + repoKey + ' 有 ' + candidates.length + ' 条候选登记；批准对象必须唯一明确。')
@@ -316,7 +320,8 @@ async function readVerifiedPr({ mergeAdapter, context, number, candidateCommit, 
  */
 export async function approveRepoDelivery({
   space, intake, intakeStore, repoKey, candidateCommit, candidateStore, mainSettleStore, mergeAdapter,
-  userTurn, exec = execFileAsync,
+  userTurn, exec = execFileAsync, jointSource = null,
+  authorizationStore = null, policyIssueKey = null, assertPreWrite = null,
 }) {
   if (!mainSettleStore || typeof mainSettleStore.approve !== 'function') throw new ReleaseError('MAIN_SETTLE_STORE_REQUIRED', '缺少分仓交付登记入口。')
   assertMergeAdapterContract(mergeAdapter)
@@ -327,6 +332,19 @@ export async function approveRepoDelivery({
   const expectedLogin = assertVerifiedAccount(repoBinding)
   const source = assertApprovalSource({ userTurn, intake })
   return withMainSettleLock(mainRefOf(main.key, main.number), async () => {
+    const policyIssue = policyIssueKey ?? (main.key + '#' + main.number)
+    const assertNotForbidden = (phaseText) => {
+      if (!authorizationStore) return
+      const forbids = mergePolicyForbids({ store: authorizationStore, repoKey, issueKey: policyIssue, spaceId: space.id })
+      if (forbids.forbidden) {
+        throw new ReleaseError('MERGE_FORBIDDEN_BY_POLICY', '写前策略复核（' + phaseText + '）：当前预设授权策略明确禁止合入 ' + repoKey + '（来源：' + String(forbids.source) + '）；禁止优先，人工确认不能覆盖；零登记零写入。')
+      }
+    }
+    const assertAuthority = async (phase) => {
+      if (typeof assertPreWrite === 'function') await assertPreWrite({ phase, spaceId: space.id, repoKey, candidateCommit, targetBranch: null })
+    }
+    assertNotForbidden('批准入口')
+    await assertAuthority('approve-entry')
     const candidate = findMainCandidate(candidateStore, space, main.key, main.number, repoKey)
     assertUsableCandidate(candidate)
     if (candidateCommit !== candidate.headCommit) {
@@ -336,6 +354,16 @@ export async function approveRepoDelivery({
     const trustedNow = intakeStore.getTakeover({ repoKey: intake.repoKey, number: intake.number })
     assertCompletePlan(trustedNow)
     assertRepoSettledScope({ trusted: trustedNow, repoKey, candidate })
+    if (jointSource) {
+      const joint = await evaluateJointCoverage({
+        jointSource, candidateStore, spaceId: space.id, mainKey: main.key, mainNumber: main.number,
+        repoKey, headCommit: candidate.headCommit, planRepoKeys: trustedScopeOf(trustedNow).repoKeys,
+      })
+      if (joint.complete !== true) {
+        throw new ReleaseError(jointHasUnknownApplicability(joint) ? 'JOINT_APPLICABILITY_UNKNOWN' : 'JOINT_EVIDENCE_REQUIRED',
+          '批准前复核联验证据未通过，' + repoKey + ' 候选 ' + candidate.headCommit.slice(0, 12) + ' 必须等待：' + jointDeliveryBlocker(joint))
+      }
+    }
     const targetBranch = resolveOfficialTarget(repoBinding, candidate)
     const context = adapterContextOf({ repoBinding, repoKey, targetBranch, headBranch: candidate.headBranch })
     const login = await assertLiveAccount({ mergeAdapter, context, expectedLogin })
@@ -348,6 +376,10 @@ export async function approveRepoDelivery({
     if (existing?.pendingWrite) {
       throw new ReleaseError('PREVIOUS_DELIVERY_UNVERIFIED', repoKey + ' 上一次合入的结果尚待核实，不能用新的批准替换写入记录。')
     }
+    // 异步核实（账号/目标读取）之后、批准写入之前：复核生命周期/主管授权与禁止优先策略。
+    assertNotForbidden('批准写入前')
+    await assertAuthority('approve-seal')
+    assertNotForbidden('批准同步复核')
     const record = mainSettleStore.approve({
       spaceId: space.id, mainKey: main.key, mainNumber: main.number, repoKey,
       candidateId: candidate.id, pr: { number: candidate.pr.number, url: candidate.pr.url },
@@ -367,6 +399,126 @@ export async function approveRepoDelivery({
 }
 
 /**
+ * Preset-policy authorization for ONE repository's exact pinned candidate of a main issue
+ * (#123 merge-policy -> preset-policy approval in main-settle ledger). Never synthesizes a
+ * human user turn; re-runs fresh policy evaluation against current candidate and target.
+ */
+export async function authorizeRepoDeliveryByPreset({
+  space, intake, intakeStore, repoKey, candidateCommit = null, candidateStore, reviewStore, mainSettleStore, mergeAdapter,
+  authorizationStore, authorizeMergeModel = null, policyIssueKey = null, jointSource = null, exec = execFileAsync,
+  assertPreWrite = null,
+}) {
+  if (!mainSettleStore || typeof mainSettleStore.approve !== 'function') throw new ReleaseError('MAIN_SETTLE_STORE_REQUIRED', '缺少分仓交付登记入口。')
+  if (!authorizationStore || typeof authorizationStore.policy !== 'function' || typeof authorizationStore.revision !== 'function') {
+    throw new ReleaseError('MERGE_POLICY_STORE_REQUIRED', '预设策略分仓核权需要用户维护的授权策略存储。')
+  }
+  assertMergeAdapterContract(mergeAdapter)
+  assertTrustedMain({ space, intake, intakeStore })
+  const main = mainIssueIdentity(intake)
+  if (intake.parentKey) throw new ReleaseError('MAIN_IDENTITY_MISMATCH', '批准的 ' + intake.repoKey + '#' + intake.number + ' 是子单；分仓批准必须点名主单。')
+  const policyIssue = policyIssueKey ?? (main.key + '#' + main.number)
+  const repoBinding = resolveBoundRepo(space, repoKey)
+  const expectedLogin = assertVerifiedAccount(repoBinding)
+  return withMainSettleLock(mainRefOf(main.key, main.number), async () => {
+    const candidate = findMainCandidate(candidateStore, space, main.key, main.number, repoKey)
+    assertUsableCandidate(candidate)
+    if (candidateCommit !== null && candidateCommit !== candidate.headCommit) {
+      throw new ReleaseError('APPROVAL_CANDIDATE_MISMATCH', '请求核权的候选 ' + candidateCommit + ' 与 ' + repoKey + ' 当前固定候选 ' + candidate.headCommit + ' 不一致（旧候选拒绝）；零登记零写。')
+    }
+    const trustedNow = intakeStore.getTakeover({ repoKey: intake.repoKey, number: intake.number })
+    assertCompletePlan(trustedNow)
+    assertRepoSettledScope({ trusted: trustedNow, repoKey, candidate })
+    if (jointSource) {
+      const joint = await evaluateJointCoverage({
+        jointSource, candidateStore, spaceId: space.id, mainKey: main.key, mainNumber: main.number,
+        repoKey, headCommit: candidate.headCommit, planRepoKeys: trustedScopeOf(trustedNow).repoKeys,
+      })
+      if (joint.complete !== true) {
+        throw new ReleaseError(jointHasUnknownApplicability(joint) ? 'JOINT_APPLICABILITY_UNKNOWN' : 'JOINT_EVIDENCE_REQUIRED',
+          '预设策略核权前复核联验证据未通过，' + repoKey + ' 候选 ' + candidate.headCommit.slice(0, 12) + ' 必须等待：' + jointDeliveryBlocker(joint))
+      }
+    }
+    const reviews = assertCandidateReviewEvidence({ reviewStore, candidate })
+    const targetBranch = resolveOfficialTarget(repoBinding, candidate)
+    const context = adapterContextOf({ repoBinding, repoKey, targetBranch, headBranch: candidate.headBranch })
+    const login = await assertLiveAccount({ mergeAdapter, context, expectedLogin })
+    const targetHead = await verifyTargetHead({ exec, worktreePath: repoBinding.workspacePath, remoteName: context.remoteName, targetBranch })
+    const existing = mainSettleStore.getActiveByRepo({ spaceId: space.id, mainKey: main.key, mainNumber: main.number, repoKey })
+    if (existing?.pendingWrite) {
+      throw new ReleaseError('PREVIOUS_DELIVERY_UNVERIFIED', repoKey + ' 上一次合入的结果尚待核实，不能用新的策略授权替换写入记录。')
+    }
+    const review = reviews[0]
+    const lastRound = Array.isArray(review.rounds) ? review.rounds.filter(item => Number.isSafeInteger(item?.round)).at(-1) : null
+    const testsPassing = Array.isArray(lastRound?.tests) ? lastRound.tests.length > 0 && lastRound.tests.every(entry => entry.exitCode === 0) : true
+    const evidence = {
+      reviewId: review.id, reviewRound: lastRound?.round ?? 1, reviewStatus: review.status, testsPassing,
+      releaseId: candidate.id, prNumber: candidate.pr.number, targetHead,
+      candidateCommit: candidate.headCommit, targetBranch, sourceVerified: true,
+    }
+    let evaluation = null
+    let policyVerified = false
+    for (let attempt = 0; attempt < 3 && !policyVerified; attempt += 1) {
+      evaluation = await evaluateMergePolicy({
+        store: authorizationStore, repoKey, issueKey: policyIssue, spaceId: space.id,
+        targetBranch, candidateCommit: candidate.headCommit, authorizeModel: authorizeMergeModel, evidence,
+      })
+      if (evaluation.effect !== 'allow') {
+        const code = evaluation.forbidden || evaluation.effect === 'deny' || evaluation.reason === 'forbidden'
+          ? 'MERGE_FORBIDDEN_BY_POLICY' : 'MERGE_POLICY_CONFIRM_REQUIRED'
+        throw new ReleaseError(code, '预设策略未允许 ' + repoKey + ' 合入候选 ' + candidate.headCommit.slice(0, 12) + '（effect=' + evaluation.effect + '，reason=' + evaluation.reason + '）；未产生分仓批准，零写入。')
+      }
+      // 异步核实（账号/目标读取、模型判定）之后、写批准之前：复核当前授权、空间/Hive 生命周期与最新策略。
+      if (typeof assertPreWrite === 'function') await assertPreWrite({ phase: 'approve', spaceId: space.id, repoKey, candidateCommit: candidate.headCommit, targetBranch })
+      // 以下为同步最终复核（到 approve 写入之间没有 await）：禁止优先、策略修订一致、候选与范围未变。
+      const forbidsNow = mergePolicyForbids({ store: authorizationStore, repoKey, issueKey: policyIssue, spaceId: space.id })
+      if (forbidsNow.forbidden) {
+        throw new ReleaseError('MERGE_FORBIDDEN_BY_POLICY', '写前策略复核：当前预设授权策略明确禁止合入 ' + repoKey + '（来源：' + String(forbidsNow.source) + '）；禁止优先，零登记零写入。')
+      }
+      if (authorizationStore.revision() !== evaluation.policyRevision) continue
+      const freshCandidate = findMainCandidate(candidateStore, space, main.key, main.number, repoKey)
+      assertUsableCandidate(freshCandidate)
+      if (freshCandidate.id !== candidate.id || freshCandidate.headCommit !== candidate.headCommit || freshCandidate.targetBranch !== targetBranch) {
+        throw new ReleaseError('CANDIDATE_MOVED_SINCE_APPROVAL', '写前复核：' + repoKey + ' 的固定候选在核权期间变化，旧核权不得沿用；零登记零写入。')
+      }
+      const freshTrusted = intakeStore.getTakeover({ repoKey: intake.repoKey, number: intake.number })
+      assertCompletePlan(freshTrusted)
+      assertRepoSettledScope({ trusted: freshTrusted, repoKey, candidate: freshCandidate })
+      policyVerified = true
+    }
+    if (!policyVerified) {
+      throw new ReleaseError('MERGE_POLICY_CONFIRM_REQUIRED', '写前策略复核：策略修订在核实期间持续变化，未产生分仓批准，零写入；请按最新策略重新发起。')
+    }
+    if (existing && existing.status === 'delivered' && existing.approval.candidateCommit === candidate.headCommit) {
+      return { record: existing, superseded: false, reused: true, evaluation }
+    }
+    if (existing && existing.status === 'approved' && !existing.holdReason && existing.candidateId === candidate.id
+      && existing.approval.candidateCommit === candidate.headCommit && existing.target.branch === targetBranch
+      && existing.approval.source?.kind === 'preset-policy' && existing.approval.source.policyRevision === evaluation.policyRevision) {
+      return { record: existing, superseded: false, reused: true, evaluation }
+    }
+    const now = new Date().toISOString()
+    const record = mainSettleStore.approve({
+      spaceId: space.id, mainKey: main.key, mainNumber: main.number, repoKey,
+      candidateId: candidate.id, pr: { number: candidate.pr.number, url: candidate.pr.url },
+      approval: {
+        candidateCommit: candidate.headCommit, targetBranch, approvedBy: login, approvedAt: now,
+        instruction: '预设策略授权分仓交付（策略判定，不是用户发言）：main=' + main.key + '#' + main.number + ' repo=' + repoKey + ' target=' + targetBranch + ' candidate=' + candidate.headCommit + '；策略修订 ' + evaluation.policyRevision + ' · ' + evaluation.mode + ' · ' + evaluation.reason,
+        source: {
+          kind: 'preset-policy', policyRevision: evaluation.policyRevision, mode: evaluation.mode,
+          modeSource: evaluation.modeSource, modeSourceRule: evaluation.modeSourceRule,
+          reason: evaluation.reason, evaluatedAt: now,
+          allowlistMatch: evaluation.evidence.allowlistMatch, model: evaluation.evidence.model,
+          evidence: { ...evidence, policyRevision: evaluation.policyRevision },
+        },
+      },
+      target: { branch: targetBranch, head: targetHead, verifiedAt: now },
+      supersedes: existing ? existing.id : null,
+    })
+    return { record, superseded: existing !== undefined, reused: false, evaluation }
+  })
+}
+
+/**
  * FORMAL native entry: approve one exact pinned candidate of ONE repository for
  * the named main issue from the current real coordinator agent/session. Reads
  * the current-turn human user message (seq/time/source/text) from the native
@@ -376,7 +528,7 @@ export async function approveRepoDelivery({
  */
 export async function approveRepoDeliveryFromNative({
   agent, listSpaces, workspaceRegistry, intakeStore, candidateStore, mainSettleStore, mergeAdapter,
-  exec = execFileAsync,
+  exec = execFileAsync, jointSource = null, authorizationStore = null, policyIssueKey = null, assertPreWrite = null,
 }) {
   if (!intakeStore || typeof intakeStore.getTakeover !== 'function' || typeof listSpaces !== 'function') {
     throw new ReleaseError('APPROVAL_SOURCE_REQUIRED', '缺少原生接管台账或空间入口；不能核对批准来源。')
@@ -413,8 +565,9 @@ export async function approveRepoDeliveryFromNative({
   }
   return approveRepoDelivery({
     space, intake: trusted, intakeStore, repoKey: fields.repo, candidateCommit: fields.candidateCommit,
-    candidateStore, mainSettleStore, mergeAdapter,
+    candidateStore, mainSettleStore, mergeAdapter, jointSource,
     userTurn: { sessionId, seq: turn.seq, at: turn.at, text: turn.text }, exec,
+    authorizationStore, policyIssueKey, assertPreWrite,
   })
 }
 
@@ -499,6 +652,7 @@ export async function assessMainSettleRow({
   store = null, intakeStore = null, executionStore = null, candidateStore = null,
   readMainSettles = null, mergeAdapter = null, issueAdapter = null,
   expectedMode = null, expectedRepoKey = null, expectedSpaceId = null, skipScopeProof = false,
+  jointSource = null,
 } = {}) {
   const target = parseMainIssueKeyText(issueKey)
   if (!target) return { outcome: 'stale-version', reason: '主单标识不是完整的 host/owner/repo#N，未匹配任何可投影待核实行。' }
@@ -614,7 +768,7 @@ export async function assessMainSettleRow({
   if (!summary.mainCloseAttempt || !nonEmptyText(summary.mainCloseAttempt.closedAt)) {
     return { outcome: 'unclear', reason: '关单写封条在盘但本次成功响应回执缺失；即使远端显示 closed 也不证明本次来源，永不重关、不提供重试草稿。' }
   }
-  const mainRepoBinding = allSpaceRepos(space).find(item => repositoryKey(item) === mainRepoKey) ?? (space.homeRepoMode ? space.homeRepo : space.repo)
+  const mainRepoBinding = allSpaceRepos(space).find(item => repositoryKey(item) === mainRepoKey) ?? (space.multiRepoMode ? space.coordinationRepo : space.repo)
   if (!mainRepoBinding) return { outcome: 'blocked', reason: '主仓未绑定在当前空间内，不生成重试草稿。' }
   if (typeof issueAdapter?.readIssue !== 'function' || typeof issueAdapter?.readIssueEvents !== 'function' || typeof mergeAdapter?.authenticate !== 'function') {
     return { outcome: 'unclear', reason: '只读适配器不完整（需要 readIssue/readIssueEvents/authenticate），不生成重试草稿。' }
@@ -637,7 +791,7 @@ export async function assessMainSettleRow({
   if (!skipScopeProof) {
     // Consistency with formal settleMainIssue: attribution alone is not enough while the
     // trusted scope's per-repo formal delivery proof (target containment/parents/candidate) fails.
-    const scopeCheck = await proveScopeDeliveriesReadOnly({ space, trusted, mainKey: mainRepoKey, mainSettlesDoc: doc, mainSettleStore: null, candidateStore, issueAdapter })
+    const scopeCheck = await proveScopeDeliveriesReadOnly({ space, trusted, mainKey: mainRepoKey, mainSettlesDoc: doc, mainSettleStore: null, candidateStore, issueAdapter, jointSource })
     if (scopeCheck.remaining.length > 0 || scopeCheck.scope.repoKeys.size === 0) {
       const detail = scopeCheck.remaining.map(repoKey => repoKey + ':' + String(scopeCheck.remainingReasons[repoKey] ?? 'unproved')).join(', ')
       return { outcome: 'unclear', reason: '关单归因通过但正式范围逐仓交付证明未通过（' + (detail || 'empty-scope') + '）；整体交付不可证，不提供重试草稿。' }
@@ -651,7 +805,9 @@ export async function assessMainSettleRow({
 
 export async function deliverApprovedRepo({
   space, intake, intakeStore, repoKey, candidateStore, reviewStore = null, mainSettleStore, mergeAdapter, issueAdapter,
-  exec = execFileAsync, receiptBasis = null, receiptDeps = null,
+  exec = execFileAsync, receiptBasis = null, receiptDeps = null, jointSource = null,
+  authorizationStore = null, authorizeMergeModel = null, policyIssueKey = undefined,
+  assertPreWrite = null, beforeMerge = null,
 }) {
   if (!mainSettleStore || typeof mainSettleStore.getActiveByRepo !== 'function') throw new ReleaseError('MAIN_SETTLE_STORE_REQUIRED', '缺少分仓交付登记入口。')
   assertMergeAdapterContract(mergeAdapter)
@@ -665,8 +821,16 @@ export async function deliverApprovedRepo({
       throw new ReleaseError('APPROVAL_REQUIRED', '主单 ' + mainRefOf(main.key, main.number) + ' 的 ' + repoKey + ' 没有用户明确批准（仓库 + 精确候选）的交付登记；检查通过不授予发布权限。')
     }
     const context = adapterContextOf({ repoBinding, repoKey, targetBranch: record.approval.targetBranch, headBranch: null })
-    // Diagnostic receipt draft limit: re-verify native turn + fingerprint + row +
-    // manualGate + candidate + integration proof inside the main-settle lock.
+    const checkReceiptWrite = async () => {
+      if (typeof assertPreWrite === 'function') await assertPreWrite({ phase: 'merge-receipt', spaceId: space.id, repoKey, candidateCommit: record.approval.candidateCommit, targetBranch: record.approval.targetBranch })
+      if (authorizationStore) {
+        const forbidsReceipt = mergePolicyForbids({ store: authorizationStore, repoKey, issueKey: policyIssueKey !== undefined ? policyIssueKey : (main.key + '#' + main.number), spaceId: space.id })
+        if (forbidsReceipt.forbidden) {
+          throw new ReleaseError('MERGE_FORBIDDEN_BY_POLICY', '回执写前策略复核：当前预设授权策略明确禁止合入 ' + repoKey + '（来源：' + String(forbidsReceipt.source) + '）；零本地回执写入。')
+        }
+      }
+    }
+    // Re-verify the native turn, fingerprint, row, manual gate and merge proof inside the lock.
     // Only seal/delivered reuse or proven local receipt completion is reachable;
     // every refusal throws BEFORE any local or remote write and never enters merge.
     if (receiptBasis) {
@@ -692,6 +856,7 @@ export async function deliverApprovedRepo({
       if (!proof) throw new ReleaseError('MERGE_UNCONFIRMED', '锁内合入证明缺失；零远端写零本地写。')
       if (typeof receiptDeps?.verifyTurn === 'function') await receiptDeps.verifyTurn()
       if (record.status === 'delivered') return { record, delivered: true, reused: true, proof, receiptOnly: true }
+      await checkReceiptWrite()
       const updated = mainSettleStore.recordReceipt(record.id, {
         state: 'confirmed', phase: 'merge', prNumber: record.pr.number, prUrl: record.pr.url,
         head: verdict.mergeCommit, base: verdict.base,
@@ -719,6 +884,21 @@ export async function deliverApprovedRepo({
       assertCompletePlan(trustedNow)
       assertRepoSettledScope({ trusted: trustedNow, repoKey, candidate })
       assertUsableCandidate(candidate)
+      // #216：合入前必要工作记录未存档时等待；零封条、零远端写入。已存在写封条时只走只读恢复，不重走闸门。
+      if (typeof beforeMerge === 'function') {
+        const recordGate = await beforeMerge({ phase: 'merge', record, repoKey, mainKey: main.key, mainNumber: main.number, trusted: trustedNow, candidate })
+        if (recordGate?.allow === false) return { record, delivered: false, held: true, reason: recordGate.reason ?? 'DELIVERY_RECORDS_MISSING', readiness: recordGate.readiness ?? null }
+      }
+      if (jointSource) {
+        const joint = await evaluateJointCoverage({
+          jointSource, candidateStore, spaceId: space.id, mainKey: main.key, mainNumber: main.number,
+          repoKey, headCommit: candidate.headCommit, planRepoKeys: trustedScopeOf(trustedNow).repoKeys,
+        })
+        if (joint.complete !== true) {
+          throw new ReleaseError(jointHasUnknownApplicability(joint) ? 'JOINT_APPLICABILITY_UNKNOWN' : 'JOINT_EVIDENCE_REQUIRED',
+            '合入前复核联验证据未通过，' + repoKey + ' 候选 ' + candidate.headCommit.slice(0, 12) + ' 必须等待：' + jointDeliveryBlocker(joint))
+        }
+      }
       // 未建写封条的新递交路径：在拉取远端分支引用或触碰写前，按生产 reviewStore
       // 复核已登记的来源证据；已写封条/已交付仍走只读恢复。
       assertCandidateReviewEvidence({ reviewStore, candidate })
@@ -742,6 +922,7 @@ export async function deliverApprovedRepo({
       if (pr.merged === true && typeof pr.mergeCommitSha === 'string' && pr.mergeCommitSha.trim() !== '') {
         proofResult = await proveIntegrationState({ issueAdapter, context, targetBranch: record.approval.targetBranch, mergeCommit: pr.mergeCommitSha.trim(), baseTip: record.pendingWrite.base, candidateCommit: record.pendingWrite.candidateCommit })
         if (proofResult.proved) {
+          await checkReceiptWrite()
           record = mainSettleStore.recordReceipt(record.id, {
             state: 'confirmed', phase: 'merge', prNumber: record.pr.number, prUrl: record.pr.url,
             head: pr.mergeCommitSha.trim(), base: record.pendingWrite.base,
@@ -765,6 +946,7 @@ export async function deliverApprovedRepo({
         record = mainSettleStore.hold(record.id, { code: proof.reason, detail: repoKey + ' 的 PR 已合并标记读回，但合并提交父节点/目标包含证明未过；不视为本次交付，保持待核实。' })
         return { record, delivered: false, held: true, reason: proof.reason }
       }
+      await checkReceiptWrite()
       record = mainSettleStore.recordReceipt(record.id, {
         state: 'confirmed', phase: 'merge', prNumber: record.pr.number, prUrl: record.pr.url,
         head: pr.mergeCommitSha.trim(), base: recordedBase,
@@ -829,9 +1011,63 @@ export async function deliverApprovedRepo({
       return { record, delivered: false, held: true, reason: 'HEAD_MOVED' }
     }
     // 持久写封条：钉住精确候选 + 原始基准 + PR，崩溃后只读恢复。
-    // 远端证明期间范围可能已被撤销：写封条前用最新总计划再核对一次。
-    assertRepoSettledScope({ trusted: intakeStore.getTakeover({ repoKey: intake.repoKey, number: intake.number }), repoKey, candidate })
-    assertCandidateReviewEvidence({ reviewStore, candidate })
+    // 写前最后复核（异步核实之后、任何持久写入之前）：范围、审查证据、写前授权/生命周期、
+    // 禁止优先与预设策略修订；策略/授权在异步期间被收紧或更换则零封条零合入。
+    let sealVerified = false
+    let sealEvaluation = null
+    const sealPolicyIssue = policyIssueKey !== undefined ? policyIssueKey : (main.key + '#' + main.number)
+    for (let attempt = 0; attempt < 3 && !sealVerified; attempt += 1) {
+      // 先核对写前授权/生命周期与禁止优先策略，再做会 await 的模型复评和记录门复核，
+      // 最后在其后同步再查一次；这样异步期间的禁止/改档/换任/暂停都不会产生封条。
+      if (authorizationStore) {
+        const forbids = mergePolicyForbids({ store: authorizationStore, repoKey, issueKey: sealPolicyIssue, spaceId: space.id })
+        if (forbids.forbidden) {
+          throw new ReleaseError('MERGE_FORBIDDEN_BY_POLICY', '写前策略复核：当前预设授权策略明确禁止合入 ' + repoKey + '（来源：' + String(forbids.source) + '）；禁止优先，零封条零写入。')
+        }
+      }
+      if (typeof assertPreWrite === 'function') await assertPreWrite({ phase: 'merge-seal', spaceId: space.id, repoKey, candidateCommit: candidate.headCommit, targetBranch: record.approval.targetBranch })
+      if (typeof beforeMerge === 'function') {
+        const check = beforeMerge({ phase: 'merge', record, repoKey, mainKey: main.key, mainNumber: main.number, trusted: intakeStore.getTakeover({ repoKey: intake.repoKey, number: intake.number }), candidate })
+        const recordGate = typeof check?.then === 'function' ? await check : check
+        if (recordGate?.allow === false) return { record, delivered: false, held: true, reason: recordGate.reason ?? 'DELIVERY_RECORDS_MISSING', readiness: recordGate.readiness ?? null }
+      }
+      if (authorizationStore && record.approval.source?.kind === 'preset-policy') {
+        sealEvaluation = await evaluateMergePolicy({
+          store: authorizationStore, repoKey, issueKey: sealPolicyIssue, spaceId: space.id,
+          targetBranch: record.approval.targetBranch, candidateCommit: candidate.headCommit,
+          authorizeModel: authorizeMergeModel,
+          evidence: { ...(record.approval.source.evidence ?? {}), candidateCommit: candidate.headCommit, targetBranch: record.approval.targetBranch, targetHead: freshHead },
+        })
+        if (sealEvaluation.effect !== 'allow') {
+          const code = sealEvaluation.forbidden || sealEvaluation.effect === 'deny' || sealEvaluation.reason === 'forbidden'
+            ? 'MERGE_FORBIDDEN_BY_POLICY' : 'MERGE_POLICY_CONFIRM_REQUIRED'
+          throw new ReleaseError(code, '写前策略复核：预设策略已变更（修订 ' + sealEvaluation.policyRevision + '），对 ' + repoKey + ' 候选 ' + candidate.headCommit.slice(0, 12) + ' 当前判定为 ' + sealEvaluation.effect + '（' + sealEvaluation.reason + '）；必须重新核权，零封条零写入。')
+        }
+      }
+      // 以上模型复评/记录门均可能 await：其后再次核对写前授权、生命周期、现任主管，零封条拒绝异步撤权。
+      if (typeof assertPreWrite === 'function') await assertPreWrite({ phase: 'merge-seal', spaceId: space.id, repoKey, candidateCommit: candidate.headCommit, targetBranch: record.approval.targetBranch })
+      // 以下为同步最终复核（到 markPendingWrite 之间没有 await）：
+      const trustedFresh = intakeStore.getTakeover({ repoKey: intake.repoKey, number: intake.number })
+      assertTrustedMain({ space, intake, intakeStore })
+      assertCompletePlan(trustedFresh)
+      assertRepoSettledScope({ trusted: trustedFresh, repoKey, candidate })
+      assertCandidateReviewEvidence({ reviewStore, candidate })
+      const freshCandidate = findMainCandidate(candidateStore, space, main.key, main.number, repoKey)
+      if (freshCandidate.id !== candidate.id || freshCandidate.headCommit !== candidate.headCommit) {
+        throw new ReleaseError('CANDIDATE_MOVED_SINCE_APPROVAL', repoKey + ' 批准的候选 ' + candidate.headCommit + ' 已是旧候选（当前 ' + freshCandidate.headCommit + '）；零封条零合入。')
+      }
+      if (authorizationStore) {
+        const forbidsNow = mergePolicyForbids({ store: authorizationStore, repoKey, issueKey: sealPolicyIssue, spaceId: space.id })
+        if (forbidsNow.forbidden) {
+          throw new ReleaseError('MERGE_FORBIDDEN_BY_POLICY', '写前策略复核：当前预设授权策略明确禁止合入 ' + repoKey + '（来源：' + String(forbidsNow.source) + '）；禁止优先，零封条零写入。')
+        }
+        if (record.approval.source?.kind === 'preset-policy' && (!sealEvaluation || authorizationStore.revision() !== sealEvaluation.policyRevision)) continue
+      }
+      sealVerified = true
+    }
+    if (!sealVerified) {
+      throw new ReleaseError('MERGE_POLICY_CONFIRM_REQUIRED', '写前策略复核：策略修订在核实期间持续变化，零封条零合入；请重新发起。')
+    }
     record = mainSettleStore.markPendingWrite(record.id, { phase: 'merge', candidateCommit: candidate.headCommit, base: targetHead, prNumber: record.pr.number })
     let reply = null
     try {
@@ -889,6 +1125,7 @@ export function trustedScopeOf(trusted) {
   for (const item of Array.isArray(trusted?.plan?.items) ? trusted.plan.items : []) {
     if (item?.role !== 'child' || item.included !== true || item.cancelled === true) continue
     if (typeof item.key !== 'string' || typeof item.repoKey !== 'string' || item.repoKey.trim() === '') continue
+    if (trusted.coordinationOnly && item.repoKey === trusted.repoKey) continue
     items.set(item.key, item)
     repoKeys.add(item.repoKey)
   }
@@ -955,17 +1192,43 @@ function summaryEntry({ trusted, repoKey, repoBinding, candidate, record }) {
  * gaps, plus the remaining scope with reasons. Partial deliveries keep the
  * summary status 'partial' and the main issue OPEN.
  */
-export function buildDeliverySummary({ space, intake, trusted = intake, candidateStore, mainSettleStore, persist = true }) {
+export function buildDeliverySummary({ space, intake, trusted = intake, candidateStore, mainSettleStore, persist = true, acceptanceByRepo = null }) {
   const main = mainIssueIdentity(intake)
   const scope = trustedScopeOf(trusted)
   const candidates = candidatesForMain(candidateStore, space, main.key, main.number)
-  const repos = [...scope.repoKeys].sort().map(repoKey => summaryEntry({
-    trusted,
-    repoKey,
-    repoBinding: repoBindingOf(space, repoKey),
-    candidate: latestCandidateFor(candidates, repoKey),
-    record: mainSettleStore.getActiveByRepo({ spaceId: space.id, mainKey: main.key, mainNumber: main.number, repoKey }) ?? null,
-  }))
+  const repos = [...scope.repoKeys].sort().map(repoKey => {
+    const base = summaryEntry({
+      trusted,
+      repoKey,
+      repoBinding: repoBindingOf(space, repoKey),
+      candidate: latestCandidateFor(candidates, repoKey),
+      record: mainSettleStore.getActiveByRepo({ spaceId: space.id, mainKey: main.key, mainNumber: main.number, repoKey }) ?? null,
+    })
+    const acceptance = acceptanceByRepo instanceof Map ? acceptanceByRepo.get(repoKey) : acceptanceByRepo?.[repoKey] ?? null
+    if (!acceptance) return base
+    const deliverable = acceptance.requirements?.deliverable ?? null
+    const reqFacts = acceptance.requirements ? {
+      deliverable,
+      publish: acceptance.requirements.publish,
+      deploy: acceptance.requirements.deploy,
+    } : null
+    if (acceptance.status === 'delivered') {
+      return {
+        ...base, status: 'delivered', deliverable, requirements: reqFacts,
+        deliveredVersion: acceptance.mergeCommit ?? acceptance.commit ?? null,
+        acceptance: { kind: acceptance.kind ?? deliverable, commit: acceptance.commit ?? null, mergeCommit: acceptance.mergeCommit ?? null, evidence: acceptance.evidence ?? null },
+        gaps: [], detail: null,
+      }
+    }
+    const status = (deliverable && deliverable !== 'merge')
+      ? 'held'
+      : (acceptance.reason === 'CANDIDATE_EVIDENCE_STALE' ? 'candidate-incomplete' : ['awaiting-approval', 'missing-candidate', 'candidate-stale', 'candidate-incomplete', 'candidate-mismatch', 'approved', 'delivered', 'held'].includes(acceptance.reason) ? acceptance.reason : 'held')
+    return {
+      ...base, status, reason: acceptance.reason ?? null, deliverable, requirements: reqFacts,
+      detail: acceptance.detail ?? base.detail,
+      gaps: [...new Set([...(base.gaps ?? []), ...(acceptance.detail ? [acceptance.detail] : [])])],
+    }
+  })
   const remaining = repos.filter(repo => repo.status !== 'delivered').map(repo => repo.repoKey)
   const prior = mainSettleStore.getSummary ? mainSettleStore.getSummary({ spaceId: space.id, mainKey: main.key, mainNumber: main.number }) : undefined
   const summary = {
@@ -1003,11 +1266,13 @@ export function buildDeliverySummary({ space, intake, trusted = intake, candidat
  * Single gate reused by normal settlement, diagnostic S3 assessment and the
  * receipt-draft lock guard — never duplicated.
  */
-async function proveScopeDeliveriesReadOnly({ space, trusted, mainKey, mainSettlesDoc = null, mainSettleStore = null, candidateStore, issueAdapter, issueAdapterFor = null }) {
+async function proveScopeDeliveriesReadOnly({ space, trusted, mainKey, mainSettlesDoc = null, mainSettleStore = null, candidateStore, issueAdapter, issueAdapterFor = null, jointSource = null, intakeStore = null, releaseDeployStore = null, policyStore = null, issueReader = null, mergeAdapter = null, useAcceptance = false }) {
   const scope = trustedScopeOf(trusted)
   const candidates = candidatesForMain(candidateStore, space, mainKey, trusted.number)
   const remaining = []
   const remainingReasons = {}
+  const acceptanceByRepo = new Map()
+  const expectedCommits = new Map()
   const keep = (repoKey, reason) => { remaining.push(repoKey); remainingReasons[repoKey] = reason }
   const activeByRepo = repoKey => {
     if (mainSettleStore && typeof mainSettleStore.getActiveByRepo === 'function') {
@@ -1017,6 +1282,22 @@ async function proveScopeDeliveriesReadOnly({ space, trusted, mainKey, mainSettl
     return deliveries.find(item => item?.spaceId === space.id && item?.mainKey === mainKey && item?.mainNumber === trusted.number && item?.repoKey === repoKey && (item.status === 'approved' || item.status === 'delivered'))
   }
   for (const repoKey of [...scope.repoKeys].sort()) {
+    if (useAcceptance && intakeStore) {
+      const repoIssueAdapter = typeof issueAdapterFor === 'function' ? issueAdapterFor(repoKey) : issueAdapter
+      let acceptance
+      try {
+        acceptance = await verifyRepoAcceptance({
+          space, trusted, repoKey, mainKey, intakeStore, candidateStore, mainSettleStore: mainSettlesDoc ? null : mainSettleStore,
+          releaseDeployStore, policyStore, issueReader, issueAdapter: repoIssueAdapter, mergeAdapter,
+        })
+      } catch (error) {
+        acceptance = { status: 'pending', repoKey, reason: error?.code ?? 'acceptance-unreadable', detail: String(error?.message ?? error) }
+      }
+      acceptanceByRepo.set(repoKey, acceptance)
+      if (acceptance.status !== 'delivered') { keep(repoKey, acceptance.reason ?? 'not-delivered'); continue }
+      if (acceptance.commit) expectedCommits.set(repoKey, acceptance.commit)
+      continue
+    }
     const candidate = latestCandidateFor(candidates, repoKey)
     if (!candidate) { keep(repoKey, 'missing-candidate'); continue }
     try { assertUsableCandidate(candidate) } catch { keep(repoKey, 'candidate-incomplete'); continue }
@@ -1026,6 +1307,7 @@ async function proveScopeDeliveriesReadOnly({ space, trusted, mainKey, mainSettl
     if (record.status !== 'delivered') { keep(repoKey, 'not-delivered'); continue }
     if (record.approval.candidateCommit !== candidate.headCommit) { keep(repoKey, 'candidate-moved'); continue }
     if (record.pr.number !== candidate.pr.number) { keep(repoKey, 'pr-mismatch'); continue }
+    expectedCommits.set(repoKey, record.approval.candidateCommit)
     const repoBinding = resolveBoundRepo(space, repoKey)
     const boundTarget = String(repoBinding?.devBranch?.name ?? '').trim()
     if (boundTarget !== '' && record.approval.targetBranch !== boundTarget) { keep(repoKey, 'target-changed'); continue }
@@ -1037,13 +1319,24 @@ async function proveScopeDeliveriesReadOnly({ space, trusted, mainKey, mainSettl
     }).catch(() => ({ proved: false, reason: 'INTEGRATION_STATE_UNREADABLE' }))
     if (!proof.proved) keep(repoKey, proof.reason ?? 'integration-state')
   }
-  return { scope, candidates, remaining, remainingReasons }
+  if (jointSource && scope.repoKeys.size > 0) {
+    const settlementJoint = await assessJointForSettlement({
+      jointSource, spaceId: space.id, mainKey, mainNumber: trusted.number,
+      planRepoKeys: scope.repoKeys, expectedCommits,
+    })
+    for (const [repoKey, reason] of [...settlementJoint.reasons.entries()].sort()) {
+      if (!remaining.includes(repoKey)) keep(repoKey, reason)
+    }
+  }
+  return { scope, candidates, remaining, remainingReasons, acceptanceByRepo }
 }
 
 export async function settleMainIssue({
   space, intake, intakeStore, candidateStore, mainSettleStore, mergeAdapter, issueAdapter,
   issueAdapterFor = null,
-  exec = execFileAsync, receiptBasis = null, receiptDeps = null,
+  exec = execFileAsync, receiptBasis = null, receiptDeps = null, jointSource = null,
+  assertPreWrite = null, beforeClose = null, repairStore = null,
+  releaseDeployStore = null, policyStore = null, issueReader = null,
 }) {
   if (!mainSettleStore || typeof mainSettleStore.getActiveByRepo !== 'function') throw new ReleaseError('MAIN_SETTLE_STORE_REQUIRED', '缺少分仓交付登记入口。')
   assertMergeAdapterContract(mergeAdapter)
@@ -1056,8 +1349,31 @@ export async function settleMainIssue({
     assertCompletePlan(trusted)
     const planNow = planFingerprintOf(trusted)
     // Formal scope proof gate runs for BOTH normal settlement and receipt drafts.
-    const { scope, candidates, remaining, remainingReasons } = await proveScopeDeliveriesReadOnly({ space, trusted, mainKey: main.key, mainSettleStore, candidateStore, issueAdapter, issueAdapterFor })
-    const persistSummary = () => buildDeliverySummary({ space, intake, trusted, candidateStore, mainSettleStore })
+    const { scope, candidates, remaining, remainingReasons, acceptanceByRepo } = await proveScopeDeliveriesReadOnly({ space, trusted, mainKey: main.key, mainSettleStore, candidateStore, issueAdapter, issueAdapterFor, jointSource, intakeStore, releaseDeployStore, policyStore, issueReader, mergeAdapter, useAcceptance: true })
+    // 异步范围证明之后、任何摘要或关单写入之前：复核当前主管授权与空间/Hive 生命周期。
+    if (typeof assertPreWrite === 'function') await assertPreWrite({ phase: 'settle-scope', spaceId: space.id, mainKey: main.key, mainNumber: main.number })
+    const persistSummary = () => buildDeliverySummary({ space, intake, trusted, candidateStore, mainSettleStore, acceptanceByRepo })
+    // #216：诊断草稿的限定关单也先核存档；只读检查，不落摘要、不关单。
+    if (receiptBasis && remaining.length === 0 && scope.repoKeys.size > 0 && typeof beforeClose === 'function') {
+      const archiveGate = await beforeClose({ phase: 'close', receiptOnly: true, trusted, mainKey: main.key, mainNumber: main.number, acceptanceByRepo })
+      if (archiveGate?.allow === false) throw new ReleaseError(archiveGate.reason ?? 'DELIVERY_ARCHIVE_PENDING', '逐仓真实交付已成功，但必要动作回执存档未就绪：' + (archiveGate.detail ?? '待补写或核实后再关主单；零重发合入、零关单。'))
+    }
+    // #215: a post-delivery joint failure opens one targeted incremental repair. Until the manager verifies
+    // the new version-bound candidate/review/delivery/joint evidence, the main issue MUST stay open even if
+    // other scope checks would otherwise look complete. Original receipts are never rewritten here.
+    const holdPendingRepairs = () => {
+      const pendingRepairs = listPendingPostDeliveryRepairs(repairStore, { spaceId: space.id, mainKey: main.key, mainNumber: main.number })
+      if (!pendingRepairs.length) return null
+      const detail = pendingRepairs.map(item => item.repoKey + ' ' + item.jointId + '（' + item.status + '）').join('、')
+      if (receiptBasis) throw new ReleaseError('POST_DELIVERY_REPAIR_PENDING', 'POST_DELIVERY_REPAIR_PENDING：后置联验失败增量修复尚未经主管核对（' + detail + '）；主单保持开启，不落关单回执。')
+      const summary = persistSummary()
+      const remainingWithRepairs = [...new Set([...remaining, ...pendingRepairs.map(item => item.repoKey)])]
+      const reasons = { ...remainingReasons }
+      for (const item of pendingRepairs) reasons[item.repoKey] = 'post-delivery-repair:' + item.status
+      return { settled: false, closed: false, remaining: remainingWithRepairs, remainingReasons: reasons, pendingRepairs, summary }
+    }
+    const repairHold = holdPendingRepairs()
+    if (repairHold) return repairHold
     // Diagnostic close-attribution draft limit: lock-internal re-verification of
     // native turn, exact summary row id + fingerprint, manualGate, plan, formal
     // attribution AND the scope per-repo proof above. Every refusal throws with
@@ -1087,14 +1403,17 @@ export async function settleMainIssue({
         throw new ReleaseError(code, code + '：关单回执归因限定未通过（' + verdict.outcome + '）：' + verdict.reason + ' 未关远端，未写本地摘要。')
       }
       if (typeof receiptDeps?.verifyTurn === 'function') await receiptDeps.verifyTurn()
+      // 原生回合复核可能 await：写回关单回执事实之前再次核对授权/生命周期，异步撤权零本地回执。
+      if (typeof assertPreWrite === 'function') await assertPreWrite({ phase: 'settle-receipt', spaceId: space.id, mainKey: main.key, mainNumber: main.number })
       return finishCloseFromVerdict({ mainSettleStore, summary: summaryNow, verdict: verdict.closeVerdict, remaining: [] })
     }
-    if (remaining.length > 0 || scope.repoKeys.size === 0) {
+    const summaryBefore = mainSettleStore.getSummary({ spaceId: space.id, mainKey: main.key, mainNumber: main.number })
+    const inFlightCloseSeal = Boolean(summaryBefore?.closeSealAt && !summaryBefore.mainCloseAttempt && summaryBefore.planFingerprint === planNow)
+    if ((remaining.length > 0 || scope.repoKeys.size === 0) && !inFlightCloseSeal) {
       const summary = persistSummary()
       return { settled: false, closed: false, remaining, remainingReasons, summary }
     }
     const expectedLogin = assertVerifiedAccount(mainRepo)
-    const summaryBefore = mainSettleStore.getSummary({ spaceId: space.id, mainKey: main.key, mainNumber: main.number })
     if (summaryBefore?.status === 'settled') {
       if (summaryBefore.planFingerprint !== planNow) throw new ReleaseError('MAIN_STATE_UNVERIFIED', '登记的 settled 摘要与当前总计划不一致（计划已变化）；不重用，零重发，待人工核对。')
       // 重用前真实核清：当前主单仍 closed，且稳定关闭事件仍是登记的那一条。
@@ -1128,6 +1447,7 @@ export async function settleMainIssue({
       })
       return finishCloseFromVerdict({ mainSettleStore, summary: summaryBefore, verdict, remaining: [] })
     }
+
     const issue = await issueAdapter.readIssue({ ...mainContext, number: intake.number }).catch(() => null)
     if (!issue) throw new ReleaseError('ISSUE_UNREADABLE', '关主单前只读读回失败；未知窗口保持待核实，不首次写入。')
     if (!issueIdentityOk(issue, intake)) throw new ReleaseError('ISSUE_IDENTITY_MISMATCH', '读回主单身份（号/标题/链接）与登记的 ' + mainRefOf(intake.repoKey, intake.number) + ' 不一致；拒绝关单。')
@@ -1138,12 +1458,26 @@ export async function settleMainIssue({
     const closeWatermark = await readCloseWatermark({ issueAdapter, context: mainContext, intake })
     if (!closeWatermark.ok) throw new ReleaseError('ISSUE_EVENTS_UNREADABLE', '首次关主单写前必须只读记录事件水位；事件流不可读时不写入，保持待核实。')
     await assertLiveAccount({ mergeAdapter, context: mainContext, expectedLogin })
-    // 水位读取是 await：写前用最新完整总计划再核一次，防止跨过范围撤销/新增。
+    // 水位读取/账号核对都是 await：写封条与关单前复核当前主管授权与空间/Hive 生命周期，并再核最新总计划。
+    if (typeof assertPreWrite === 'function') await assertPreWrite({ phase: 'close-main-seal', spaceId: space.id, mainKey: main.key, mainNumber: main.number })
+    // #216：迭代逐仓真实合入事实均保留；必要回执未存档时等待，补齐后下一次调用从这里接续关单，绝不重放合入。
+    if (typeof beforeClose === 'function') {
+      const check = beforeClose({ phase: 'close', receiptOnly: false, trusted: assertTrustedMain({ space, intake, intakeStore }), mainKey: main.key, mainNumber: main.number, acceptanceByRepo })
+      const archiveGate = typeof check?.then === 'function' ? await check : check
+      if (archiveGate?.allow === false) {
+        const summary = persistSummary()
+        return { settled: false, closed: false, held: true, reason: archiveGate.reason ?? 'DELIVERY_ARCHIVE_PENDING', readiness: archiveGate.readiness ?? null, remaining: [], remainingReasons: {}, summary }
+      }
+    }
+    // beforeClose 存档门可能 await：保存关单封条前最后一次同步复核授权/生命周期，异步撤权零封条。
+    if (typeof assertPreWrite === 'function') await assertPreWrite({ phase: 'close-main-seal', spaceId: space.id, mainKey: main.key, mainNumber: main.number })
     const trustedFresh = assertTrustedMain({ space, intake, intakeStore })
     assertCompletePlan(trustedFresh)
+    const lateRepair = holdPendingRepairs()
+    if (lateRepair) return lateRepair
     // #83 minimal fix: seal LIVE per-repo summary entries instead of a stale partial
     // summary's old repos/remaining; preserve prior receipts/seal lineage, one seal save.
-    const liveSummary = buildDeliverySummary({ space, intake, trusted: trustedFresh, candidateStore, mainSettleStore, persist: false })
+    const liveSummary = buildDeliverySummary({ space, intake, trusted: trustedFresh, candidateStore, mainSettleStore, persist: false, acceptanceByRepo })
     let summary = { ...liveSummary, receipts: summaryBefore?.receipts ?? liveSummary.receipts }
     if (planFingerprintOf(trustedFresh) !== planNow) holdPlanChanged({ mainSettleStore, summary, planNow: planFingerprintOf(trustedFresh), stage: '（关单写前）' })
     summary = { ...summary, closeWatermark: closeWatermark.watermark, closeSealAt: new Date().toISOString(), planFingerprint: planNow }
@@ -1208,7 +1542,7 @@ async function finishCloseFromVerdict({ mainSettleStore, summary, verdict, remai
       ...summary,
       status: 'settled',
       generatedAt: new Date().toISOString(),
-      mainClose: { at: new Date().toISOString(), eventId: verdict.eventId },
+      mainClose: { at: new Date().toISOString(), eventId: verdict.eventId, actor: verdict.actor },
       receipts: [...(summary.receipts ?? []), {
         state: 'confirmed', eventId: verdict.eventId, phase: 'close', prNumber: null, prUrl: null, head: null, base: null,
         detail: '关主单读回核实：本次成功回执 #' + summary.mainCloseAttempt.number + ' closed_at=' + summary.mainCloseAttempt.closedAt + '，事件演员 ' + verdict.actor + ' 与已核实账号一致，稳定关闭事件 id=' + verdict.eventId + ' 完全匹配；整体交付完成。',

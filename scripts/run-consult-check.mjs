@@ -534,7 +534,7 @@ async function main() {
     storeWithCross.spaces.push({
       id: crossSpaceId,
       name: 'Beta 交叉空间',
-      homeRepoMode: false,
+      multiRepoMode: false,
       createdAt: crossTime,
       updatedAt: crossTime,
       repo: {

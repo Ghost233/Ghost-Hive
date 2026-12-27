@@ -1,0 +1,168 @@
+#!/usr/bin/env node
+'use strict'
+
+// 宿主验收脚本（issue #204）：核验并复用已有交付版本。
+// 用法：node scripts/run-reuse [--json <输出文件>]
+// 所有台账与临时文件写入 mktemp 隔离目录，不触碰真实 GitHub 或用户配置。
+
+const fs = require('node:fs')
+const os = require('node:os')
+const path = require('node:path')
+const assert = require('node:assert/strict')
+const { pathToFileURL } = require('node:url')
+
+const repoRoot = path.resolve(__dirname, '..')
+const pluginDir = path.join(repoRoot, 'plugin', 'dsh-ghost-hive')
+const imp = (rel) => import(pathToFileURL(path.join(pluginDir, rel)).href)
+
+async function main() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hive-reuse-check-'))
+  const cases = []
+  const runCase = async (name, fn) => {
+    try {
+      await fn()
+      cases.push({ name, ok: true })
+    } catch (error) {
+      cases.push({ name, ok: false, error: String(error?.stack ?? error?.message ?? error) })
+    }
+  }
+
+  try {
+    const { assessDeliveryReuse, createDeliveryReuseService, DeliveryReuseError } = await imp('lib/reuse/delivery-reuse.js')
+    const { openIntakeStore } = await imp('lib/intake-store.js')
+    const { openExecutionStore } = await imp('lib/execution-store.js')
+    const { openLifecycleGate } = await imp('lib/lifecycle-gate.js')
+    const { executeTakeover } = await imp('lib/intake.js')
+
+    const C1 = '1234567890abcdef1234567890abcdef12345678'
+    const C2 = 'abcdef1234567890abcdef1234567890abcdef12'
+    const REPO = 'github.com/acme-org/service'
+    const refOf = (n) => ({ key: REPO + '#' + n, repoKey: REPO, number: n, owner: 'acme-org', repo: 'service', url: 'https://github.com/acme-org/service/issues/' + n })
+    const mergedPr = (n) => ({ number: n, url: 'https://github.com/acme-org/service/pull/' + n, state: 'MERGED', merged: true, mergedAt: '2026-01-01T00:00:00.000Z', baseRefName: 'main', verified: true })
+    const deliveredIssue = (n, over = {}) => ({
+      ...refOf(n), title: '已交付能力 ' + n, state: 'CLOSED', stateReason: 'COMPLETED', body: '交付完成',
+      closedByPullRequestsReferences: [mergedPr(n + 100)],
+      ...over,
+    })
+
+    await runCase('证据与交付版本一致时直接复用（已核实合入 PR）', () => {
+      const r = assessDeliveryReuse({ issue: deliveredIssue(42) })
+      assert.equal(r.reusable, true, JSON.stringify(r.gaps))
+      assert.equal(r.delivered.pullRequests.length, 1)
+    })
+
+    await runCase('Hive 集成结算台账候选版本匹配与不匹配核验', () => {
+      const issue = deliveredIssue(42, { closedByPullRequestsReferences: [] })
+      const record = { repoKey: REPO, number: 42, spaceId: 's-ledger' }
+      const settle = { id: 'settle-1', status: 'closed', spaceId: 's-ledger', issueKey: REPO + '#42', repoKey: REPO, number: 42, integrationMergeId: 'im-1', iterationId: 'it-1', executionPrId: 'epr-1', candidateCommit: C1, mergeCommit: C2, branch: 'main', close: { state: 'closed', eventId: '99', actor: 'bot', closedAt: '2026-01-02T00:00:00.000Z', readBackAt: '2026-01-02T00:00:01.000Z' } }
+      const merge = { id: 'im-1', status: 'merged', merge: { commit: C2 }, spaceId: 's-ledger', iterationId: 'it-1', executionPrId: 'epr-1', baseBranch: 'main', candidateCommit: C1, issueKey: REPO + '#42', repoKey: REPO, number: 42 }
+      const integrationSettleStore = { list: () => [settle] }
+      const integrationMergeStore = { list: () => [merge] }
+      const ok = assessDeliveryReuse({ issue, record, expectedCommit: C1, integrationSettleStore, integrationMergeStore })
+      assert.equal(ok.reusable, true, JSON.stringify(ok.gaps))
+      const bad = assessDeliveryReuse({ issue, record, expectedCommit: 'f'.repeat(40), integrationSettleStore, integrationMergeStore })
+      assert.equal(bad.reusable, false)
+      assert.ok(bad.gaps.some(g => g.includes('f'.repeat(40))))
+    })
+
+    await runCase('关闭原因不明或证据不足时明确列出缺口，不假定已满足', () => {
+      const r1 = assessDeliveryReuse({ issue: deliveredIssue(42, { stateReason: 'NOT_PLANNED', closedByPullRequestsReferences: [] }) })
+      assert.equal(r1.reusable, false)
+      assert.ok(r1.gaps.some(g => g.includes('NOT_PLANNED')))
+      const r2 = assessDeliveryReuse({ issue: deliveredIssue(42, { closedByPullRequestsReferences: [] }) })
+      assert.equal(r2.reusable, false)
+      assert.ok(r2.gaps.length > 0)
+    })
+
+    const mainPath = path.join(root, 'main')
+    fs.mkdirSync(mainPath, { recursive: true })
+    const repo = { workspaceId: 'ws-1', workspacePath: mainPath, repoName: 'service', remote: { name: 'origin', url: 'https://github.com/acme-org/service.git', host: 'github.com', owner: 'acme-org', repo: 'service' }, account: { status: 'verified', login: 'alice', host: 'github.com' }, devBranch: { name: 'origin/dev', source: 'remote', ref: 'refs/remotes/origin/dev', remote: 'origin' }, owner: { id: 'owner-1', role: 'repo-owner', sessionId: null } }
+    const space = { id: 'space-1', name: '复用验收空间', multiRepoMode: false, managerSessionId: 'main-session', lifecycle: { state: 'active' }, repo, repos: [repo] }
+    const listSpaces = () => [space]
+    const workspaceRegistry = { get: id => (id === 'ws-1' ? { id: 'ws-1', path: mainPath, sessionIds: ['main-session'] } : undefined), list: () => [{ id: 'ws-1', path: mainPath, sessionIds: ['main-session'] }] }
+    const store = { getSpace: id => (id === space.id ? space : null), listSpaces }
+    const intakeStore = openIntakeStore(path.join(root, 'intakes.json'))
+    const executionStore = openExecutionStore(path.join(root, 'exec.json'))
+    const lifecycle = openLifecycleGate(path.join(root, 'lifecycle.json'))
+    const makeAgent = (sessionId) => ({
+      session: {
+        id: sessionId, header: { id: sessionId, cwd: mainPath },
+        readEvents: async () => [
+          { type: 'turn/start', seq: 1, data: { turn: 1 } },
+          { type: 'user/message', seq: 2, data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '接管 acme-org/service#600 并开工' }] } },
+        ],
+      },
+    })
+    const agent = makeAgent('main-session')
+    const deliveryReuse = createDeliveryReuseService({ stateDir: root, store, listSpaces, workspaceRegistry, intakeStore, executionStore, lifecycle })
+
+    await runCase('新增范围另行办理且不改写原工单事实', () => {
+      intakeStore.takeOver({ space, ref: refOf(42), issue: deliveredIssue(42), sessionId: 'old-owner-session', startRequested: true, claimMainSession: false })
+      const before = intakeStore.getTakeover(refOf(42))
+      const res = deliveryReuse.verifyAndRecord({
+        spaceId: space.id, agent, consumerKey: REPO + '#500',
+        issue: deliveredIssue(42),
+        newScope: ['支持新的批量导出参数'],
+      })
+      assert.equal(res.recorded, true, JSON.stringify(res.gaps))
+      assert.equal(res.newScopeAction, 'separate')
+      assert.deepEqual(intakeStore.getTakeover(refOf(42)), before)
+      assert.equal(deliveryReuse.list({ spaceId: space.id }).length, 1)
+    })
+
+    await runCase('原工单唯一归属：禁止调度原执行者或继承权限', () => {
+      for (const action of ['schedule-source', 'dispatch-source', 'reopen-source', 'modify-source', 'change-source-scope', 'inherit-source-permissions', 'use-source-session', 'use-source-worktree']) {
+        assert.equal(deliveryReuse.authorizeConsumerAction({ consumerKey: REPO + '#500', sourceKey: REPO + '#42', action, sessionId: 'main-session' }).allowed, false, action)
+      }
+      assert.equal(deliveryReuse.authorizeConsumerAction({ consumerKey: REPO + '#500', sourceKey: REPO + '#42', action: 'read-evidence' }).allowed, true)
+    })
+
+    await runCase('空间 active/lifecycle 与调用者授权门禁', () => {
+      space.lifecycle = { state: 'paused' }
+      assert.throws(() => deliveryReuse.verifyAndRecord({ spaceId: space.id, agent, consumerKey: REPO + '#501', issue: deliveredIssue(42) }), (e) => e instanceof DeliveryReuseError && e.code === 'SPACE_NOT_ACTIVE')
+      space.lifecycle = { state: 'active' }
+      lifecycle.beginDisable({ reason: 'run-reuse' })
+      assert.throws(() => deliveryReuse.verifyAndRecord({ spaceId: space.id, agent, consumerKey: REPO + '#502', issue: deliveredIssue(42) }), (e) => e instanceof DeliveryReuseError && e.code === 'LIFECYCLE_INACTIVE')
+      lifecycle.recordReconciliation({ report: { entries: [] } })
+      lifecycle.manualResume({ note: 'run-reuse' })
+      assert.throws(() => deliveryReuse.verifyAndRecord({ spaceId: space.id, agent: makeAgent('stranger'), consumerKey: REPO + '#503', issue: deliveredIssue(42) }), (e) => e instanceof DeliveryReuseError && e.code === 'SPACE_ACCESS_DENIED')
+    })
+
+    await runCase('接管链路对已关闭子单核验复用且不重复开发', async () => {
+      const mainIssue = { ...refOf(600), title: '新主工单', body: '## 新增范围\n- 额外导出报表', state: 'OPEN', labels: ['ready-for-agent'], subIssues: [refOf(601)], subIssuesTotal: 1, related: { explicit: [], plain: [] }, artifactRequirements: [], dependencyConditions: [] }
+      const closedChild = { ...deliveredIssue(601), body: '' }
+      const map = new Map([[mainIssue.key, mainIssue], [closedChild.key, closedChild]])
+      const fakeExec = async () => ({ stdout: '[]', stderr: '' })
+      const result = await executeTakeover({
+        listSpaces, workspaceRegistry, intakeStore, executionStore, agent,
+        reference: 'acme-org/service#600',
+        readIssue: async ({ ref: r }) => map.get(r.key) ?? closedChild,
+        exec: fakeExec, deliveryReuse,
+      })
+      assert.equal(result.dispatchState, 'not-dispatched')
+      const item601 = result.plan.items.find((i) => i.number === 601)
+      assert.equal(item601.included, false)
+      assert.equal(item601.role, 'evidence')
+      assert.ok(item601.reuse, '关闭子项必须携带复用核验结果')
+      assert.equal(intakeStore.getTakeover(refOf(601)), undefined, '已关闭子单不得创建接管记录')
+      assert.ok(result.reuse && Array.isArray(result.reuse.reusedKeys))
+    })
+
+    const passed = cases.filter((c) => c.ok).length
+    const failed = cases.length - passed
+    const summary = { ok: failed === 0, passed, failed, cases }
+    const jsonIdx = process.argv.indexOf('--json')
+    if (jsonIdx !== -1 && process.argv[jsonIdx + 1]) {
+      fs.writeFileSync(process.argv[jsonIdx + 1], JSON.stringify(summary, null, 2) + '\n')
+    }
+    console.log(JSON.stringify(summary, null, 2))
+    process.exitCode = failed === 0 ? 0 : 1
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+}
+
+main().catch((error) => {
+  console.error(error?.stack ?? error)
+  process.exitCode = 1
+})

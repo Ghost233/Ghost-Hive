@@ -1,8 +1,10 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { baselineFromIssue, receiptHasEvidence, sameBaselineContent } from './external-change.js'
 import { HISTORY_RETENTION_MS, isHistoryExpired } from './retention.js'
+import { validateStandaloneMetadata, validateStandaloneOwnerHandoff } from './standalone/model.js'
+import { repositoryKey } from './multi-repo.js'
 
 // Activity ids are the stable part of an event id (`repoKey#number/activity/<id>`).
 // Legacy entries were addressed by array index, so the first cleanup persists that
@@ -125,8 +127,15 @@ function validateDocument(document) {
     if (record.parentKey !== undefined && record.parentKey !== null && typeof record.parentKey !== 'string') {
       throw new Error('dsh-ghost-hive: invalid intake parent key')
     }
+    if (record.directParentKey !== undefined && record.directParentKey !== null && typeof record.directParentKey !== 'string') {
+      throw new Error('dsh-ghost-hive: invalid intake direct parent key')
+    }
     if (record.plan !== undefined && (!record.plan || record.plan.version !== 1 || !Array.isArray(record.plan.items))) {
       throw new Error('dsh-ghost-hive: invalid intake plan')
+    }
+    if (record.standalone !== undefined) validateStandaloneMetadata(record.standalone, { repoKey: record.repoKey })
+    if (record.dependencyVerifications !== undefined && !Array.isArray(record.dependencyVerifications)) {
+      throw new Error('dsh-ghost-hive: invalid intake dependency verifications')
     }
     if (record.adjustments !== undefined) {
       if (!Array.isArray(record.adjustments)) throw new Error('dsh-ghost-hive: invalid intake adjustments')
@@ -180,7 +189,178 @@ function validateDocument(document) {
       }
     }
   }
+  if (document.planHandoffs !== undefined) {
+    if (!Array.isArray(document.planHandoffs)) throw new Error('dsh-ghost-hive: invalid plan handoff ledger')
+    const planIds = new Set()
+    for (const handoff of document.planHandoffs) {
+      if (!handoff || typeof handoff.planId !== 'string' || typeof handoff.spaceId !== 'string'
+        || typeof handoff.registeredAt !== 'string' || typeof handoff.mainSessionId !== 'string'
+        || !handoff.plan || handoff.plan.version !== 1 || !Array.isArray(handoff.plan.items)
+        || !Array.isArray(handoff.issueKeys) || handoff.issueKeys.some(key => typeof key !== 'string')
+        || planIds.has(handoff.planId)) throw new Error('dsh-ghost-hive: invalid plan handoff ledger')
+      planIds.add(handoff.planId)
+    }
+  }
+  if (document.confirmationSkips !== undefined) {
+    if (!Array.isArray(document.confirmationSkips)) throw new Error('dsh-ghost-hive: invalid confirmation skip ledger')
+    const ids = new Set()
+    for (const skip of document.confirmationSkips) {
+      if (!skip || typeof skip.id !== 'string' || skip.id === '' || ids.has(skip.id)
+        || typeof skip.spaceId !== 'string' || skip.spaceId === ''
+        || typeof skip.issueKey !== 'string' || !/^[^/\s#]+\/[^/\s#]+\/[^/\s#]+#[1-9]\d*$/.test(skip.issueKey)
+        || (skip.planId !== null && typeof skip.planId !== 'string')
+        || typeof skip.mainSessionId !== 'string' || skip.mainSessionId === ''
+        || !skip.source || skip.source.kind !== 'native-user-turn'
+        || !Number.isSafeInteger(skip.source.userSeq) || skip.source.userSeq <= 0
+        || typeof skip.source.sessionId !== 'string' || skip.source.sessionId !== skip.mainSessionId
+        || typeof skip.source.text !== 'string' || typeof skip.source.registeredAt !== 'string'
+        || !['active', 'consumed', 'superseded'].includes(skip.status)
+        || typeof skip.registeredAt !== 'string'
+        || (skip.status === 'consumed' && typeof skip.consumedAt !== 'string')
+        || (skip.status === 'superseded' && typeof skip.supersededAt !== 'string')) {
+        throw new Error('dsh-ghost-hive: invalid confirmation skip ledger')
+      }
+      ids.add(skip.id)
+    }
+  }
   return document
+}
+
+function intakeRecordKey(record) {
+  return record.repoKey + '#' + record.number
+}
+
+/** Whether a saved plan makes this record the owner of other execution tickets. */
+function planOwnsOtherTickets(plan, selfKey) {
+  return Array.isArray(plan?.items) && plan.items.some(item =>
+    item?.key && item.key !== selfKey && item.role !== 'root' && item.role !== 'gap' && item.role !== 'evidence')
+}
+
+/**
+ * One execution ticket belongs to at most one main issue (Q77). Returns a manager-verifiable
+ * conflict when an existing record cannot be reused by rootKey; mutates nothing.
+ */
+function ownershipConflictFor(next, space, rootKey, existing) {
+  if (!existing) return null
+  const existingKey = intakeRecordKey(existing)
+  const ownerRecord = existing.parentKey
+    ? next.intakes.find(item => item.spaceId === existing.spaceId && intakeRecordKey(item) === existing.parentKey)
+    : null
+  if (existing.spaceId !== space.id) {
+    const ownerKey = existing.parentKey ?? existingKey
+    return {
+      code: 'SPACE_OWNERSHIP_CONFLICT',
+      kind: existing.parentKey ? 'cross-space-iteration' : 'cross-space-standalone',
+      key: existingKey,
+      requestedBy: rootKey,
+      ownerKey,
+      ownerTitle: ownerRecord?.title ?? existing.title ?? null,
+      ownerSpaceId: existing.spaceId,
+      ownerSpaceName: existing.spaceName ?? null,
+      existingParentKey: existing.parentKey ?? null,
+      reason: `工单 ${existingKey} 已由空间「${existing.spaceName ?? existing.spaceId}」接管（归属 ${ownerKey}）；不得跨空间重派，需管理者核实。`,
+    }
+  }
+  if (existing.parentKey && existing.parentKey !== rootKey) {
+    return {
+      code: 'OWNERSHIP_CONFLICT',
+      kind: 'owned-by-other-iteration',
+      key: existingKey,
+      requestedBy: rootKey,
+      ownerKey: existing.parentKey,
+      ownerTitle: ownerRecord?.title ?? null,
+      ownerSpaceId: existing.spaceId,
+      ownerSpaceName: existing.spaceName ?? null,
+      existingParentKey: existing.parentKey,
+      reason: `工单 ${existingKey} 已归属主单 ${existing.parentKey}，不能被 ${rootKey} 再次纳入；不重派、不复制权限、不新建工作树，需管理者核实。`,
+    }
+  }
+  if (!existing.parentKey) {
+    if (existing.scope?.state === 'cancelled') {
+      return {
+        code: 'OWNERSHIP_CONFLICT',
+        kind: 'cancelled-owner-preserved',
+        key: existingKey,
+        requestedBy: rootKey,
+        ownerKey: existingKey,
+        ownerTitle: existing.title ?? null,
+        ownerSpaceId: existing.spaceId,
+        ownerSpaceName: existing.spaceName ?? null,
+        existingParentKey: null,
+        reason: `工单 ${existingKey} 的接管范围已取消或被替换，原归属与现场保留；在管理者核实前不能被 ${rootKey} 重新纳入。`,
+      }
+    }
+    if (planOwnsOtherTickets(existing.plan, existingKey)) {
+      return {
+        code: 'OWNERSHIP_CONFLICT',
+        kind: 'existing-main-plan',
+        key: existingKey,
+        requestedBy: rootKey,
+        ownerKey: existingKey,
+        ownerTitle: existing.title ?? null,
+        ownerSpaceId: existing.spaceId,
+        ownerSpaceName: existing.spaceName ?? null,
+        existingParentKey: null,
+        reason: `工单 ${existingKey} 已有自己的执行主单计划，不能被 ${rootKey} 纳入为子单；需管理者核实。`,
+      }
+    }
+  }
+  return null
+}
+
+function ownershipConflictError(conflict) {
+  const error = new IntakeStoreError(conflict.code, conflict.reason)
+  error.conflict = conflict
+  error.ownerKey = conflict.ownerKey
+  error.ownerSpaceId = conflict.ownerSpaceId
+  return error
+}
+
+function markPlanItemOwnershipConflict(item, conflict, now) {
+  if (!item) return
+  item.included = false
+  item.role = 'gap'
+  item.summary = false
+  item.reason = conflict.reason
+  item.missing = [...new Set([...(item.missing ?? []), conflict.reason])]
+  item.ownershipConflict = { ...conflict, recordedAt: now }
+  item.executableScope = 'unresolved'
+  if (item.queue) item.queue = { ...item.queue, ready: false, readyAt: null }
+}
+
+/** Adopt an independent single ticket into its first owning main while preserving its record. */
+function adoptStandaloneRecord(record, { rootKey, directParentKey = null, role = 'child', now, sessionId }) {
+  const selfKey = intakeRecordKey(record)
+  record.parentKey = rootKey
+  record.directParentKey = directParentKey ?? rootKey
+  record.role = role
+  const previousStandalone = record.standalone
+  if (previousStandalone) {
+    record.mainSessionId = sessionId
+    delete record.standalone
+  }
+  // A single ticket may have a root-only plan (e.g. dependencies). Its own iteration plan is
+  // superseded by the owning main's plan so no stale plan can later claim scheduling rights.
+  if (record.plan && !planOwnsOtherTickets(record.plan, selfKey)) delete record.plan
+  appendActivity(record, {
+    type: 'ownership-adopted',
+    ...(previousStandalone ? { previousStandalone } : {}),
+    at: now,
+    sessionId,
+    issueKey: selfKey,
+    parentKey: rootKey,
+    iterationKey: rootKey,
+  })
+  record.updatedAt = now
+}
+
+/** Store-level guard for research drafts and publish receipts: recorded main session, or standalone initiator/bound owner. */
+function canDeliverResearch(existing, sessionId) {
+  if (typeof sessionId !== 'string' || !sessionId.trim()) return false
+  const standalone = existing.standalone
+  if (!standalone) return existing.mainSessionId === sessionId
+  if (standalone.ownerSessionId === sessionId) return true
+  return standalone.initiatedBy?.kind === 'ordinary-main' && standalone.initiatedBy.sessionId === sessionId
 }
 
 export function openIntakeStore(filePath) {
@@ -224,6 +404,11 @@ export function openIntakeStore(filePath) {
       manualPriority,
       unlockCount,
       resume: Boolean(queue.resume || previous?.resume),
+      ...(queue.rework === true || previous?.rework === true ? { rework: true } : {}),
+      ...(queue.blockingDelivery === true || previous?.blockingDelivery === true ? { blockingDelivery: true } : {}),
+      ...(queue.waitingRelease === true || previous?.waitingRelease === true ? { waitingRelease: true } : {}),
+      ...(Number.isSafeInteger(queue.managerOrder) ? { managerOrder: queue.managerOrder } : Number.isSafeInteger(previous?.managerOrder) ? { managerOrder: previous.managerOrder } : {}),
+      ...(Number.isSafeInteger(queue.ownerOrder) ? { ownerOrder: queue.ownerOrder } : Number.isSafeInteger(previous?.ownerOrder) ? { ownerOrder: previous.ownerOrder } : {}),
     }
   }
 
@@ -251,6 +436,11 @@ export function openIntakeStore(filePath) {
   function mergePlan(previous, incoming) {
     if (!previous || previous.version !== 1 || !Array.isArray(previous.items)) return structuredClone(incoming)
     const merged = structuredClone(incoming)
+    // Owner-split grants and real Hive split receipts are local plan state and must survive
+    // repeated takeovers / expansion continuation that rebuild the GitHub-derived items.
+    for (const field of ['ownerSplitAuthorization', 'ownerSplitAuthorizations', 'ownerSplits']) {
+      if (merged[field] === undefined && previous[field] !== undefined) merged[field] = structuredClone(previous[field])
+    }
     const indexByKey = new Map(merged.items.map((item, index) => [item.key, index]))
     for (const oldItem of previous.items) {
       if (!oldItem?.key) continue
@@ -270,7 +460,7 @@ export function openIntakeStore(filePath) {
           scopeHistory: structuredClone(oldItem.scopeHistory ?? []),
           executableScope: 'cancelled',
         }
-      } else if (oldItem.included && fresh.role === 'child' && (oldItem.scopeHistory?.length ?? 0) > 0) {
+      } else if (oldItem.included && (fresh.role === 'child' || fresh.role === 'summary') && (oldItem.scopeHistory?.length ?? 0) > 0) {
         merged.items[index] = { ...fresh, included: true, scopeHistory: structuredClone(oldItem.scopeHistory), relation: oldItem.relation }
       }
       // Keep local replan state across a repeated takeover of the same iteration;
@@ -279,25 +469,44 @@ export function openIntakeStore(filePath) {
       for (const field of ['requirementRevision', 'requirementDigest', 'invalidated', 'replanBlocked']) {
         if (oldItem[field] !== undefined) merged.items[index][field] = structuredClone(oldItem[field])
       }
+      // Local execution->summary kind conversion is a Hive ledger fact and must
+      // survive a GitHub-derived plan rebuild (before sub-issues exist on GitHub).
+      if (oldItem.convertedKind === 'summary' && oldItem.cancelled !== true) {
+        const cur = merged.items[index]
+        merged.items[index] = {
+          ...cur,
+          summary: true,
+          role: cur.role === 'root' ? 'root' : 'summary',
+          executableScope: 'summary',
+          queue: { ...(cur.queue ?? {}), ready: false, readyAt: null },
+          convertedKind: 'summary',
+          kindBefore: structuredClone(oldItem.kindBefore ?? null),
+        }
+      }
     }
     return merged
   }
 
-  function ensureActiveRecord(next, { space, ref, issue, sessionId, model, rootKey, adjustmentId, now }) {
+  function ensureActiveRecord(next, { space, ref, issue, sessionId, model, rootKey, adjustmentId, now, role = 'child', parentKey = rootKey, directParentKey = null }) {
     let record = findIn(next, ref)
-    if (record && record.spaceId !== space.id) {
-      throw new IntakeStoreError('SPACE_OWNERSHIP_CONFLICT', `工单 ${ref.owner}/${ref.repo}#${ref.number} 已由空间「${record.spaceName}」接管。`)
-    }
-    if (!record) {
-      const created = upsert(next, { space, ref, issue, sessionId, model, startRequested: false, parentKey: rootKey, role: 'child', claimMainSession: false })
+    if (record) {
+      const conflict = ownershipConflictFor(next, space, rootKey, record)
+      if (conflict) throw ownershipConflictError(conflict)
+      if (!record.parentKey) {
+        adoptStandaloneRecord(record, { rootKey, directParentKey: directParentKey ?? parentKey, role, now, sessionId })
+      } else if (directParentKey && !record.directParentKey) {
+        record.directParentKey = directParentKey
+      }
+    } else {
+      const created = upsert(next, { space, ref, issue, sessionId, model, startRequested: false, parentKey, directParentKey, role, claimMainSession: false })
       record = next.intakes.find(item => item.id === created.record.id)
     }
-    // parentKey is the first owning iteration and is never reassigned by a later adjustment.
-    const ownedBy = record.parentKey && record.parentKey !== rootKey ? record.parentKey : null
+    // Q77: one execution ticket belongs to one owning main. Reusing this record never grants a
+    // second main shared scheduling rights; directParentKey only tracks the hierarchy parent.
     if (record.scope?.state !== 'active') {
-      record.scope = { state: 'active', activatedAt: now, adjustmentId, ...(ownedBy ? { sharedWith: ownedBy } : {}) }
+      record.scope = { state: 'active', activatedAt: now, adjustmentId }
     }
-    record.activity.push({ type: 'scope-appended', at: now, sessionId, adjustmentId, issueKey: ref.key, iterationKey: rootKey, ...(ownedBy ? { sharedWith: ownedBy } : {}) })
+    record.activity.push({ type: 'scope-appended', at: now, sessionId, adjustmentId, issueKey: ref.key, iterationKey: rootKey, parentKey: record.parentKey ?? rootKey, id: newActivityId() })
     record.updatedAt = now
     return record
   }
@@ -305,6 +514,11 @@ export function openIntakeStore(filePath) {
   function cancelRecord(next, { ref, sessionId, adjustmentId, reason, replacementKey, now, rootKey }) {
     const record = findIn(next, ref)
     if (!record) return { record: null, outcome: 'missing', activeRoots: [] }
+    // Q77: only the recorded owning main may cancel or replace its child. A losing plan's
+    // mention (legacy shared shape) can never mutate the real owner's record or scope.
+    if (record.parentKey && record.parentKey !== rootKey) {
+      return { record, outcome: 'deferred', activeRoots: [record.parentKey] }
+    }
     const activeRoots = iterationRootsIncluding(next, record.spaceId, ref.key)
     // Another iteration still authorizes this ticket: leave its record and scope byte-identical.
     if (activeRoots.length > 0) return { record, outcome: 'deferred', activeRoots }
@@ -314,9 +528,8 @@ export function openIntakeStore(filePath) {
       adjustmentId,
       reason,
       ...(replacementKey ? { replacementKey } : {}),
-      ...(record.parentKey && record.parentKey !== rootKey ? { ownedBy: record.parentKey } : {}),
     }
-    record.activity.push({ type: 'scope-cancelled', at: now, sessionId, adjustmentId, reason, iterationKey: rootKey, ...(replacementKey ? { replacementKey } : {}) })
+    record.activity.push({ type: 'scope-cancelled', at: now, sessionId, adjustmentId, reason, iterationKey: rootKey, ...(replacementKey ? { replacementKey } : {}), id: newActivityId() })
     record.updatedAt = now
     return { record, outcome: 'cancelled', activeRoots: [] }
   }
@@ -338,7 +551,9 @@ export function openIntakeStore(filePath) {
       delete item.cancelReason
       delete item.replacementKey
       item.reason = null
-      item.executableScope = item.readiness?.readyToStart ? 'ready' : 'takeover-blocked'
+      item.executableScope = item.summary === true || item.role === 'summary'
+        ? 'summary'
+        : (item.readiness?.readyToStart ? 'ready' : 'takeover-blocked')
       return { changed: true, item }
     }
     const created = {
@@ -379,8 +594,54 @@ export function openIntakeStore(filePath) {
     return adjustment
   }
 
+  /** Persist direct-user owner-split grants per (repoKey, grantedForKey), keeping legacy fields readable. */
+  function storeOwnerSplitGrant(record, grant) {
+    if (!record || !grant || typeof grant !== 'object') return false
+    let changed = false
+    const sameSlot = value => Boolean(value && value.repoKey === grant.repoKey && value.grantedForKey === grant.grantedForKey)
+    for (const target of [record.plan, record].filter(Boolean)) {
+      if (target.plan && target.plan !== record.plan) continue
+      const list = Array.isArray(target.ownerSplitAuthorizations) ? structuredClone(target.ownerSplitAuthorizations) : []
+      const legacy = target.ownerSplitAuthorization ?? null
+      if (legacy && !list.some(grantEntry => grantEntry?.id === legacy.id || sameSlot(grantEntry))) list.push(structuredClone(legacy))
+      const index = list.findIndex(sameSlot)
+      if (index >= 0) {
+        if (list[index]?.id !== grant.id || JSON.stringify(list[index]) !== JSON.stringify(grant)) {
+          list[index] = structuredClone(grant)
+          changed = true
+        }
+      } else {
+        list.push(structuredClone(grant))
+        changed = true
+      }
+      if (JSON.stringify(target.ownerSplitAuthorizations) !== JSON.stringify(list)) {
+        target.ownerSplitAuthorizations = list
+        changed = true
+      }
+      if (!target.ownerSplitAuthorization) {
+        target.ownerSplitAuthorization = structuredClone(grant)
+        changed = true
+      } else if (sameSlot(target.ownerSplitAuthorization) && target.ownerSplitAuthorization.id !== grant.id) {
+        target.ownerSplitAuthorization = structuredClone(grant)
+        changed = true
+      }
+    }
+    return changed
+  }
+
+  // Bind a start request to the exact native user/message and its turn/start
+  // sequence observed by intake.js while the real user turn was open. The
+  // authorization layer never has to rediscover authority from unrelated history.
+  function normalizeStartSource(source) {
+    if (!source || typeof source !== 'object') return null
+    const userSeq = Number.isSafeInteger(source.userSeq) ? source.userSeq : null
+    const turnSeq = Number.isSafeInteger(source.turnSeq) ? source.turnSeq : null
+    const turn = Number.isSafeInteger(source.turn) ? source.turn : null
+    return userSeq === null ? null : { userSeq, turnSeq, turn }
+  }
+
   /** Upsert one intake into a cloned document. Commit-time main-session invariant applies to every record. */
-  function upsert(next, { space, ref, issue, sessionId, model = null, startRequested = false, parentKey = null, role = 'root', plan = null, queue = null, claimMainSession = true }) {
+  function upsert(next, { space, ref, issue, sessionId, model = null, startRequested = false, startSource = null, startSessionId = sessionId, parentKey = null, directParentKey = null, role = 'root', plan = null, queue = null, claimMainSession = true, standalone = null, ownerSplitAuthorization = null, origin = null }) {
     const recordedMain = next.intakes.find(record => record.spaceId === space.id && record.mainSessionId)?.mainSessionId
     if (claimMainSession && recordedMain && recordedMain !== sessionId) {
       throw new IntakeStoreError('MAIN_SESSION_MISMATCH', `空间「${space.name}」的总管主会话已记录为 ${recordedMain}，请在该主会话中操作，避免从另一普通会话改认主会话。`)
@@ -392,13 +653,22 @@ export function openIntakeStore(filePath) {
         throw new IntakeStoreError('SPACE_OWNERSHIP_CONFLICT', `工单 ${ref.owner}/${ref.repo}#${ref.number} 已由空间「${existing.spaceName}」接管。`)
       }
       let startRecorded = false
-      if (startRequested && !existing.startIntent.requested) {
-        existing.startIntent = { requested: true, requestedAt: now, sessionId, model }
-        appendActivity(existing, { type: 'start-requested', at: now, sessionId, model })
+      // A fresh explicit user turn may bind a legacy unbound record, or replace an
+      // old binding that was revoked/superseded. Repeating the identical current
+      // turn is idempotent. Without a current native turn source, never invent one
+      // from history; existing stop/forbidden gates remain independent of this field.
+      const source = normalizeStartSource(startSource)
+      const previousSource = existing.startIntent?.source ?? null
+      const sameBoundTurn = existing.startIntent?.requested === true && source !== null && previousSource !== null
+        && existing.startIntent.sessionId === startSessionId
+        && previousSource.userSeq === source.userSeq && previousSource.turnSeq === source.turnSeq && previousSource.turn === source.turn
+      if (startRequested && (!existing.startIntent.requested || (source !== null && !sameBoundTurn))) {
+        existing.startIntent = { requested: true, requestedAt: now, sessionId: startSessionId, model, ...(source ? { source } : {}) }
+        appendActivity(existing, { type: 'start-requested', at: now, sessionId: startSessionId, model })
         existing.updatedAt = now
         startRecorded = true
       }
-      if (parentKey && !existing.parentKey) existing.parentKey = parentKey
+      if (directParentKey && !existing.directParentKey) existing.directParentKey = directParentKey
       const freshBaseline = baselineFromIssue(issue)
       // A repeat takeover refreshes a matching baseline (or fills a legacy one), but never absorbs an
       // external change: a differing read keeps the old baseline so the next check must classify it.
@@ -412,16 +682,27 @@ export function openIntakeStore(filePath) {
         existing.issueClosedAt = issue.state === 'CLOSED' ? issue.closedAt ?? null : null
       }
       if (plan) existing.plan = mergePlan(existing.plan, plan)
+      // The first handoff keeps its initiator; only the current owner-session
+      // snapshot may be refreshed for the same owner identity.
+      if (existing.standalone && standalone && standalone.repoKey === existing.standalone.repoKey
+        && standalone.ownerId === existing.standalone.ownerId && standalone.ownerSessionId
+        && standalone.ownerSessionId !== existing.standalone.ownerSessionId) {
+        existing.standalone.ownerSessionId = standalone.ownerSessionId
+        delete existing.standalone.ownerHandoff
+      }
+      if (ownerSplitAuthorization) storeOwnerSplitGrant(existing, ownerSplitAuthorization)
       if (queue) existing.queue = queueSnapshot(queue, existing.queue ?? null, now)
       return { record: structuredClone(existing), created: false, startRecorded }
     }
 
     const snapshot = queueSnapshot(queue, null, now)
+    const boundSource = normalizeStartSource(startSource)
     const record = {
       id: `intake-${randomUUID()}`,
       spaceId: space.id,
       spaceName: space.name,
       mainSessionId: claimMainSession ? sessionId : (recordedMain ?? null),
+      ...(space.multiRepoMode && space.coordinationRepo && repositoryKey(space.coordinationRepo) === ref.repoKey ? { coordinationOnly: true } : {}),
       repoKey: ref.repoKey,
       host: ref.host,
       owner: ref.owner,
@@ -437,20 +718,24 @@ export function openIntakeStore(filePath) {
       issueClosedAt: issue.state === 'CLOSED' ? issue.closedAt ?? null : null,
       baseline: baselineFromIssue(issue),
       parentKey: parentKey ?? null,
+      directParentKey: directParentKey ?? null,
       role,
       ...(plan ? { plan: structuredClone(plan) } : {}),
+      ...(standalone ? { standalone: { ...structuredClone(standalone), createdAt: now } } : {}),
       ...(snapshot ? { queue: snapshot } : {}),
+      ...(origin && typeof origin === 'object' ? { origin: structuredClone(origin) } : {}),
       takeover: { state: 'taken-over', takenOverAt: now, sessionId, model },
       startIntent: startRequested
-        ? { requested: true, requestedAt: now, sessionId, model }
+        ? { requested: true, requestedAt: now, sessionId: startSessionId, model, ...(boundSource ? { source: boundSource } : {}) }
         : { requested: false, requestedAt: null, sessionId: null, model: null },
       activity: [
         { type: 'takeover', at: now, sessionId, model, id: newActivityId() },
-        ...(startRequested ? [{ type: 'start-requested', at: now, sessionId, model, id: newActivityId() }] : []),
+        ...(startRequested ? [{ type: 'start-requested', at: now, sessionId: startSessionId, model, id: newActivityId() }] : []),
       ],
       createdAt: now,
       updatedAt: now,
     }
+    if (ownerSplitAuthorization) storeOwnerSplitGrant(record, ownerSplitAuthorization)
     next.intakes.push(record)
     return { record: structuredClone(record), created: true, startRecorded: Boolean(startRequested) }
   }
@@ -463,28 +748,231 @@ export function openIntakeStore(filePath) {
       const record = find(ref.repoKey, ref.number)
       return record ? structuredClone(record) : undefined
     },
-    takeOver({ space, ref, issue, sessionId, model = null, startRequested = false, queue = null, claimMainSession = true }) {
+    /**
+     * Persist the confirmation evidence for a real per-repository handoff separately
+     * from intake ownership. Only absent ticket records are created, each as an
+     * independent root. Existing roots/children, their real plans and start consents
+     * are left byte-identical; confirmation never rewrites the ownership tree.
+     */
+    registerPlanHandoff({ space, plan, entries = [], sessionId, model = null, startSource = null }) {
+      if (!space?.id || !plan?.planId || !Array.isArray(plan.items) || !Array.isArray(plan.handoff?.ownerEnvelopes)) {
+        throw new IntakeStoreError('INVALID_PLAN_HANDOFF', '缺少真实按仓交办计划，无法登记确认依据。')
+      }
+      const next = structuredClone(document)
+      const recordedMain = next.intakes.find(record => record.spaceId === space.id && record.mainSessionId)?.mainSessionId
+      if (recordedMain && recordedMain !== sessionId) {
+        throw new IntakeStoreError('MAIN_SESSION_MISMATCH', `空间「${space.name}」的总管主会话已记录为 ${recordedMain}。`)
+      }
+      const now = new Date().toISOString()
+      const issueKeys = [...new Set(entries.map(entry => entry.ref.key))].sort()
+      const boundSource = normalizeStartSource(startSource)
+      const handoff = {
+        planId: plan.planId, spaceId: space.id, mainSessionId: sessionId,
+        registeredAt: now, issueKeys, plan: structuredClone(plan),
+        ...(boundSource ? { source: boundSource } : {}),
+      }
+      next.planHandoffs = [...(next.planHandoffs ?? []).filter(item => item.planId !== plan.planId), handoff]
+      const records = []
+      const createdKeys = []
+      const existingKeys = []
+      const foreignKeys = []
+      for (const { ref, issue } of entries) {
+        const existing = next.intakes.find(item => item.repoKey === ref.repoKey && item.number === ref.number)
+        if (existing) {
+          if (existing.spaceId === space.id) { existingKeys.push(ref.key); records.push(structuredClone(existing)) }
+          else foreignKeys.push(ref.key)
+          continue
+        }
+        if (!issue) throw new IntakeStoreError('ISSUE_REQUIRED', `缺少 ${ref.key} 的工单快照，无法登记交办。`)
+        const result = upsert(next, {
+          space, ref, issue, sessionId, model, startRequested: true,
+          queue: { ready: true, blockers: [] }, claimMainSession: true,
+        })
+        createdKeys.push(ref.key)
+        records.push(result.record)
+      }
+      commit(next)
+      return { handoff: structuredClone(handoff), records, createdKeys, existingKeys, foreignKeys }
+    },
+    /** Latest handoff containing this ticket in this space; evidence only, never ownership. */
+    getPlanHandoff({ spaceId, issueKey } = {}) {
+      const handoffs = document.planHandoffs ?? []
+      for (let index = handoffs.length - 1; index >= 0; index -= 1) {
+        const handoff = handoffs[index]
+        if (handoff?.spaceId === spaceId && handoff.issueKeys?.includes(issueKey)) return structuredClone(handoff)
+      }
+      return undefined
+    },
+    /** #146: persisted one-shot skip of owner confirmation for an explicitly named ticket in the current native user turn. */
+    registerConfirmationSkip({ spaceId, issueKey, planId = null, mainSessionId, userSeq, turnSeq = null, turn = null, text = '' } = {}) {
+      if (typeof spaceId !== 'string' || spaceId === '' || typeof issueKey !== 'string'
+        || !/^[^/\s#]+\/[^/\s#]+\/[^/\s#]+#[1-9]\d*$/.test(issueKey)
+        || typeof mainSessionId !== 'string' || mainSessionId === ''
+        || !Number.isSafeInteger(userSeq) || userSeq <= 0) {
+        throw new IntakeStoreError('CONFIRMATION_SKIP_SOURCE_INVALID', '跳过负责人确认必须绑定当前原生用户回合来源、空间与完整工单标识。')
+      }
+      const hashAt = issueKey.lastIndexOf('#')
+      const repoKey = issueKey.slice(0, hashAt)
+      const number = Number(issueKey.slice(hashAt + 1))
+      const next = structuredClone(document)
+      const target = next.intakes.find(item => item.spaceId === spaceId && item.repoKey === repoKey && item.number === number)
+      if (!target || target.takeover?.state !== 'taken-over' || target.issueState === 'CLOSED'
+        || target.scope?.state === 'cancelled' || target.hold?.active === true || target.queue?.hold) {
+        throw new IntakeStoreError('CONFIRMATION_SKIP_NOT_ALLOWED', `工单 ${issueKey} 当前不可跳过负责人确认（未接管、已关闭、范围已取消或存在人工暂缓）。`)
+      }
+      const boundPlanId = planId ?? null
+      const list = next.confirmationSkips ?? []
+      const prior = [...list].reverse().find(item => item.spaceId === spaceId && item.issueKey === issueKey && item.mainSessionId === mainSessionId && item.planId === boundPlanId && item.source.userSeq === userSeq) ?? null
+      if (prior) {
+        return { changed: false, record: structuredClone(prior) }
+      }
+      const now = new Date().toISOString()
+      for (const item of list) {
+        if (item.spaceId === spaceId && item.issueKey === issueKey && item.status === 'active') {
+          item.status = 'superseded'
+          item.supersededAt = now
+          item.consumedAt = null
+        }
+      }
+      const record = {
+        id: 'cskip-' + createHash('sha256').update([spaceId, issueKey, boundPlanId ?? '', mainSessionId, String(userSeq)].join('\n')).digest('hex').slice(0, 20),
+        spaceId, issueKey, planId: boundPlanId, mainSessionId,
+        source: { kind: 'native-user-turn', sessionId: mainSessionId, userSeq, turnSeq: Number.isSafeInteger(turnSeq) ? turnSeq : null, turn: Number.isSafeInteger(turn) ? turn : null, text: String(text ?? ''), registeredAt: now },
+        status: 'active', registeredAt: now, consumedAt: null, supersededAt: null,
+        consumedDeliveryId: null, executionId: null, sessionId: null, worktreePath: null,
+      }
+      next.confirmationSkips = [...list, record]
+      commit(next)
+      return { changed: true, record: structuredClone(record) }
+    },
+    /** Pure read of the active skip for one ticket in one space. */
+    getActiveConfirmationSkip({ spaceId, issueKey } = {}) {
+      const list = document.confirmationSkips ?? []
+      for (let index = list.length - 1; index >= 0; index -= 1) {
+        const skip = list[index]
+        if (skip.spaceId === spaceId && skip.issueKey === issueKey && skip.status === 'active') return structuredClone(skip)
+      }
+      return null
+    },
+    listConfirmationSkips({ spaceId = null } = {}) {
+      return (document.confirmationSkips ?? []).filter(item => spaceId === null || item.spaceId === spaceId).map(item => structuredClone(item))
+    },
+    /** Consume one active skip on the real first delivery and bind session/worktree evidence. */
+    consumeConfirmationSkip({ spaceId, issueKey, skipId, executionId = null, sessionId = null, worktreePath = null, deliveryId = null } = {}) {
+      const next = structuredClone(document)
+      const target = (next.confirmationSkips ?? []).find(item => item.id === skipId && item.spaceId === spaceId && item.issueKey === issueKey)
+      if (!target || target.status !== 'active') return { changed: false, record: target ? structuredClone(target) : null }
+      target.status = 'consumed'
+      target.consumedAt = new Date().toISOString()
+      target.executionId = executionId ?? null
+      target.sessionId = sessionId ?? null
+      target.worktreePath = worktreePath ?? null
+      target.consumedDeliveryId = deliveryId ?? null
+      commit(next)
+      return { changed: true, record: structuredClone(target) }
+    },
+    takeOver({ space, ref, issue, sessionId, model = null, startRequested = false, startSource = null, queue = null, claimMainSession = true, standalone = null, ownerSplitAuthorization = null, origin = null }) {
       // Synchronous commit-time invariant: once a space's main session is recorded, no other
       // session can overwrite it even when two readIssue calls raced before reaching the store.
       const next = structuredClone(document)
-      const result = upsert(next, { space, ref, issue, sessionId, model, startRequested, queue, claimMainSession })
+      const result = upsert(next, { space, ref, issue, sessionId, model, startRequested, startSource, queue, claimMainSession, standalone, ownerSplitAuthorization, origin })
       commit(next)
       return result
     },
-    takeOverPlan({ space, rootRef, rootIssue, plan, included, sessionId, model = null, startRequested = false, claimMainSession = true }) {
+    /** Bind the owner's real native session after handoff without changing who initiated the standalone issue. */
+    bindStandaloneOwner({ ref, ownerId, ownerSessionId }) {
+      const existing = find(ref.repoKey, ref.number)
+      if (!existing) throw new IntakeStoreError('NOT_TAKEN_OVER', `工单 ${ref.owner}/${ref.repo}#${ref.number} 尚未被 Hive 接管。`)
+      if (!existing.standalone) throw new IntakeStoreError('NOT_STANDALONE', '该工单不是业务仓独立单，不能绑定独立单负责人会话。')
+      if (existing.standalone.ownerId !== ownerId) throw new IntakeStoreError('OWNER_IDENTITY_CHANGED', '负责人身份与独立单登记不一致，未绑定会话。')
+      if (typeof ownerSessionId !== 'string' || ownerSessionId.trim() === '') {
+        throw new IntakeStoreError('INVALID_OWNER_SESSION', '负责人原生会话 ID 不能为空。')
+      }
+      if (existing.standalone.ownerSessionId === ownerSessionId) {
+        return { changed: false, record: structuredClone(existing) }
+      }
+      const now = new Date().toISOString()
       const next = structuredClone(document)
-      const root = upsert(next, { space, ref: rootRef, issue: rootIssue, sessionId, model, startRequested, role: 'root', plan, queue: plan.items?.find(item => item.key === rootRef.key)?.queue ?? null, claimMainSession })
+      const target = next.intakes.find(item => item.id === existing.id)
+      target.standalone.ownerSessionId = ownerSessionId
+      delete target.standalone.ownerHandoff
+      appendActivity(target, { type: 'standalone-owner-bound', at: now, sessionId: ownerSessionId, ownerId, repoKey: target.repoKey })
+      target.updatedAt = now
+      commit(next)
+      return { changed: true, record: structuredClone(target) }
+    },
+    /** Persist the latest attempt/receipt for the single owner handoff under its stable native request key. */
+    recordStandaloneOwnerHandoff({ ref, receipt }) {
+      const existing = find(ref.repoKey, ref.number)
+      if (!existing) throw new IntakeStoreError('NOT_TAKEN_OVER', `工单 ${ref.owner}/${ref.repo}#${ref.number} 尚未被 Hive 接管。`)
+      if (!existing.standalone) throw new IntakeStoreError('NOT_STANDALONE', '该工单不是业务仓独立单，不能登记负责人移交回执。')
+      if (receipt?.ownerId !== existing.standalone.ownerId) throw new IntakeStoreError('OWNER_IDENTITY_CHANGED', '负责人身份与独立单登记不一致，未登记移交回执。')
+      if (existing.standalone.ownerSessionId !== receipt?.sessionId) throw new IntakeStoreError('INVALID_OWNER_SESSION', '移交回执的会话不是当前已绑定的业务仓负责人会话。')
+      const now = new Date().toISOString()
+      const normalized = validateStandaloneOwnerHandoff({ version: 1, ...structuredClone(receipt), at: typeof receipt?.at === 'string' && receipt.at !== '' ? receipt.at : now })
+      const next = structuredClone(document)
+      const target = next.intakes.find(item => item.id === existing.id)
+      target.standalone.ownerHandoff = normalized
+      target.updatedAt = now
+      commit(next)
+      return { record: structuredClone(target), handoff: structuredClone(normalized) }
+    },
+    takeOverPlan({ space, rootRef, rootIssue, plan, included, sessionId, model = null, startRequested = false, startSource = null, claimMainSession = true }) {
+      if (!claimMainSession && space.multiRepoMode && space.coordinationRepo && repositoryKey(space.coordinationRepo) !== rootRef.repoKey
+        && plan.items?.some(item => item.included && item.repoKey !== rootRef.repoKey)) {
+        throw new IntakeStoreError('COORDINATION_REQUIRED', '跨仓联动须由协调仓主单接管。')
+      }
+      const next = structuredClone(document)
+      const now = new Date().toISOString()
+      const rootExisting = findIn(next, rootRef)
+      if (rootExisting && rootExisting.spaceId !== space.id) {
+        throw new IntakeStoreError('SPACE_OWNERSHIP_CONFLICT', `工单 ${rootRef.owner}/${rootRef.repo}#${rootRef.number} 已由空间「${rootExisting.spaceName}」接管。`)
+      }
+      if (rootExisting?.parentKey && rootExisting.parentKey !== rootRef.key) {
+        throw ownershipConflictError(ownershipConflictFor(next, space, rootRef.key, rootExisting))
+      }
+      const rootItem = plan.items?.find(item => item.key === rootRef.key)
+      const rootSummary = rootItem?.summary === true || rootItem?.role === 'summary'
+      const root = upsert(next, { space, ref: rootRef, issue: rootIssue, sessionId, model, startRequested: startRequested && !rootSummary, startSource, role: 'root', plan, queue: rootItem?.queue ?? null, claimMainSession })
       const storedRoot = next.intakes.find(item => item.id === root.record.id)
+      const auth = findPlanItem(storedRoot, rootRef.key)?.authorization
+      if (auth && startRequested && normalizeStartSource(startSource)) {
+        auth.startSource = normalizeStartSource(startSource)
+        auth.sessionId = sessionId
+      }
       const records = [root]
+      const ownershipConflicts = []
       for (const entry of included) {
-        if (entry.item.role === 'root') continue
+        if (entry.item.role === 'root' || entry.ref.key === rootRef.key) continue
         const current = findPlanItem(storedRoot, entry.ref.key)
         if (current && (current.cancelled || current.included === false)) continue
+        const existing = findIn(next, entry.ref)
+        const conflict = ownershipConflictFor(next, space, rootRef.key, existing)
+        if (conflict) {
+          const recorded = { ...conflict, requestedBy: rootRef.key, key: entry.ref.key, recordedAt: now }
+          markPlanItemOwnershipConflict(current, recorded, now)
+          ownershipConflicts.push(recorded)
+          continue
+        }
+        const summary = entry.item.summary === true || entry.item.role === 'summary'
+        if (existing && !existing.parentKey) {
+          adoptStandaloneRecord(existing, {
+            rootKey: rootRef.key,
+            directParentKey: entry.item.parentKey ?? rootRef.key,
+            role: summary ? 'summary' : 'child',
+            now,
+            sessionId,
+          })
+        }
         // Start intent is recorded separately from readiness: an authorized child waiting on a
-        // dependency must not need a second explicit start later.
+        // dependency must not need a second explicit start later. Only the owning main's
+        // first adoption may record it; a conflicting other main never reaches this branch.
         records.push(upsert(next, {
           space, ref: entry.ref, issue: entry.issue, sessionId, model,
-          startRequested, role: 'child', parentKey: rootRef.key,
+          startRequested: startRequested && !summary, startSource,
+          role: summary ? 'summary' : 'child',
+          parentKey: entry.item.iterationKey ?? rootRef.key,
+          directParentKey: entry.item.parentKey ?? rootRef.key,
           queue: entry.item?.queue ?? null, claimMainSession,
         }))
       }
@@ -492,10 +980,11 @@ export function openIntakeStore(filePath) {
       return {
         record: root.record,
         created: root.created,
-        startRecorded: root.startRecorded,
+        startRecorded: records.some(result => result.startRecorded),
         records: records.map(result => result.record),
         includedKeys: records.map(result => result.record.repoKey + '#' + result.record.number),
         plan: structuredClone(storedRoot.plan),
+        ownershipConflicts,
       }
     },
     refreshPlan({ ref, sessionId, plan, summary, issueSnapshot = null }) {
@@ -507,6 +996,30 @@ export function openIntakeStore(filePath) {
       target.plan = structuredClone(plan)
       appendActivity(target, { type: 'progress-query', at: now, sessionId, recheck: summary })
       applyIssueSnapshot(target, issueSnapshot, { now, sessionId })
+      target.updatedAt = now
+      commit(next)
+      return { found: true, record: structuredClone(target) }
+    },
+    /** Persist verification evidence for a standalone taken-over ticket without inventing a plan. */
+    recordStandaloneDependencyVerification({ ref, sessionId, verifications, ready = false, blockers = [], summary = null }) {
+      const existing = find(ref.repoKey, ref.number)
+      if (!existing) return { found: false }
+      const now = new Date().toISOString()
+      const next = structuredClone(document)
+      const target = next.intakes.find(item => item.id === existing.id)
+      target.dependencyVerifications = structuredClone(verifications)
+      const previous = target.queue ?? {}
+      const isReady = ready === true
+      target.queue = {
+        ...previous,
+        ready: isReady,
+        readyAt: isReady ? (previous.ready === true && previous.readyAt ? previous.readyAt : now) : null,
+        blockers: [...(blockers ?? [])],
+        manualPriority: previous.manualPriority ?? 0,
+        unlockCount: previous.unlockCount ?? 0,
+        resume: previous.resume === true,
+      }
+      appendActivity(target, { type: 'progress-query', at: now, sessionId, recheck: summary })
       target.updatedAt = now
       commit(next)
       return { found: true, record: structuredClone(target) }
@@ -639,10 +1152,313 @@ export function openIntakeStore(filePath) {
       return { record: structuredClone(target), previous, manualPriority: priority }
     },
     /**
+     * Atomically apply an already-authorized repo-owner split: persist the trusted
+     * grant (first time only), append formal children under one included parent,
+     * promote a split leaf parent to a summary, and create records that inherit the
+     * original in-scope start permission. Existing independent ownership is never overwritten.
+     */
+    /**
+     * Atomically convert a ticket between execution and summary kind (#213).
+     * Preserves the original start grant, queue snapshot and verified Git worktree
+     * baseline on the record ledger; never mutates any child record's scope,
+     * cancellation or start intent (cancelled children are never revived here).
+     */
+    applyOwnerConvert({ space, ref, targetKind, sessionId, evidence = {}, remaining = null, now = null }) {
+      if (targetKind !== 'summary' && targetKind !== 'execution') {
+        throw new IntakeStoreError('OWNER_CONVERT_KIND_INVALID', '转换目标类型只能是 summary 或 execution。')
+      }
+      const at = now ?? new Date().toISOString()
+      const targetKey = ref.key ?? (ref.repoKey + '#' + ref.number)
+      const next = structuredClone(document)
+      const record = findIn(next, ref)
+      if (!record) throw new IntakeStoreError('ITERATION_NOT_FOUND', '工单 ' + targetKey + ' 尚未被 Hive 接管。')
+      if (record.spaceId !== space.id) throw new IntakeStoreError('SPACE_OWNERSHIP_CONFLICT', '工单 ' + targetKey + ' 不属于空间「' + space.name + '」。')
+
+      if (targetKind === 'summary') {
+        if (record.role === 'summary' && record.kindConversion?.state === 'summary') {
+          return { changed: false, record: structuredClone(record), root: structuredClone(record) }
+        }
+        const fromRole = record.role ?? (record.directParentKey ? 'child' : 'root')
+        const { worktreeBaseline = null, ...extraEvidence } = evidence
+        const queueBefore = structuredClone(record.queue ?? null)
+        record.kindConversion = {
+          state: 'summary', from: fromRole, to: 'summary', at, bySessionId: sessionId,
+          originalStartRequested: record.startIntent?.requested === true,
+          queueBefore, worktreeBaseline: structuredClone(worktreeBaseline),
+          evidence: structuredClone(extraEvidence),
+        }
+        record.role = 'summary'
+        record.queue = { ...(record.queue ?? {}), ready: false, readyAt: null }
+        record.startIntent = { ...(record.startIntent ?? {}), requested: false }
+        record.updatedAt = at
+        appendActivity(record, { type: 'kind-converted', at, sessionId, from: fromRole, to: 'summary' })
+
+        for (const docRecord of next.intakes) {
+          if (docRecord.spaceId !== space.id || !Array.isArray(docRecord.plan?.items)) continue
+          for (const item of docRecord.plan.items) {
+            if (item?.key !== targetKey || item.cancelled === true || item.included === false) continue
+            if (item.convertedKind !== 'summary' || !item.kindBefore) {
+              item.kindBefore = {
+                role: item.role ?? null, summary: item.summary === true,
+                executableScope: item.executableScope ?? null, queue: structuredClone(item.queue ?? null),
+              }
+            }
+            item.summary = true
+            if (item.role !== 'root') item.role = 'summary'
+            item.executableScope = 'summary'
+            item.queue = { ...(item.queue ?? {}), ready: false, readyAt: null }
+            item.convertedKind = 'summary'
+          }
+          if (docRecord.id !== record.id && docRecord.plan.items.some(item => item?.key === targetKey && item.convertedKind === 'summary')) {
+            docRecord.updatedAt = at
+          }
+        }
+        commit(next)
+        const root = next.intakes.find(candidate => candidate.spaceId === space.id && candidate.plan?.items?.some(item => item?.key === targetKey)) ?? record
+        return { changed: true, record: structuredClone(record), root: structuredClone(root) }
+      }
+
+      const isSummaryRecord = record.role === 'summary' || record.kindConversion?.state === 'summary' || (record.plan?.items ?? []).some(item => item?.key === targetKey && item.summary === true)
+      if (!isSummaryRecord) throw new IntakeStoreError('OWNER_CONVERT_NOT_SUMMARY', '工单 ' + targetKey + ' 不是汇总单，不能转回执行单。')
+      const conversion = record.kindConversion ?? {}
+      const queueBefore = conversion.queueBefore ?? null
+      const fromRole = conversion.from && conversion.from !== 'summary' ? conversion.from : (record.directParentKey ? 'child' : 'root')
+      const preservedStart = conversion.originalStartRequested === true || record.startIntent?.requested === true || (record.plan?.items ?? []).some(item => item?.key === targetKey && (item.authorization?.startRequested === true || item.authorization?.requested === true))
+      let restoredPlanReady = false
+      let sawPlanItem = false
+      for (const docRecord of next.intakes) {
+        if (docRecord.spaceId !== space.id || !Array.isArray(docRecord.plan?.items)) continue
+        let touched = false
+        for (const item of docRecord.plan.items) {
+          if (item?.key !== targetKey || (item.convertedKind !== 'summary' && item.summary !== true)) continue
+          touched = true
+          sawPlanItem = true
+          const kindBefore = item.kindBefore ?? {}
+          item.summary = kindBefore.summary === true
+          item.role = kindBefore.role ?? (item.parentKey ? 'child' : 'root')
+          const ready = item.included !== false && item.cancelled !== true && !item.replanBlocked
+            && (item.readiness ? item.readiness.readyToStart === true : (kindBefore.queue?.ready === true || queueBefore?.ready === true || preservedStart))
+          item.executableScope = (item.cancelled === true || item.included === false) ? 'cancelled' : (ready ? 'ready' : 'takeover-blocked')
+          item.queue = { ...(item.queue ?? {}), ...(kindBefore.queue ?? {}), ready, readyAt: ready ? (kindBefore.queue?.readyAt ?? queueBefore?.readyAt ?? at) : null }
+          delete item.convertedKind
+          delete item.kindBefore
+          if (ready) restoredPlanReady = true
+        }
+        if (touched) docRecord.updatedAt = at
+      }
+      const restoredReady = record.scope?.state !== 'cancelled' && record.issueState !== 'CLOSED' && (restoredPlanReady || (!sawPlanItem && (queueBefore?.ready === true || preservedStart)))
+      record.role = fromRole
+      record.queue = { ...(record.queue ?? {}), ...(queueBefore ?? {}), ready: restoredReady, readyAt: restoredReady ? (queueBefore?.readyAt ?? at) : null }
+      record.startIntent = { ...(record.startIntent ?? {}), requested: preservedStart }
+      const auth = findPlanItem(record, targetKey)?.authorization
+      if (preservedStart && auth?.startRequested && auth.sessionId && normalizeStartSource(auth.startSource)) {
+        record.startIntent.sessionId = auth.sessionId
+        record.startIntent.source = normalizeStartSource(auth.startSource)
+      }
+      record.kindConversion = {
+        state: 'execution', from: 'summary', to: 'execution', at, bySessionId: sessionId,
+        originalStartRequested: preservedStart,
+        worktreeBaseline: structuredClone(conversion.worktreeBaseline ?? null),
+        previousSummaryAt: conversion.at ?? null,
+      }
+      if (remaining !== null) record.remainingWork = structuredClone(remaining)
+      record.updatedAt = at
+      appendActivity(record, { type: 'kind-converted', at, sessionId, from: 'summary', to: 'execution', cancelledChildKeys: remaining?.cancelledChildKeys ?? [] })
+      commit(next)
+      const root = next.intakes.find(candidate => candidate.spaceId === space.id && candidate.plan?.items?.some(item => item?.key === targetKey)) ?? record
+      return { changed: true, record: structuredClone(record), root: structuredClone(root) }
+    },
+    applyOwnerSplit({ space, rootRef, parentKey, grant = null, entries = [], sessionId, model = null, now = null }) {
+      const next = structuredClone(document)
+      const root = findIn(next, rootRef)
+      if (!root) throw new IntakeStoreError('ITERATION_NOT_FOUND', `工单 ${rootRef.owner}/${rootRef.repo}#${rootRef.number} 尚未被 Hive 接管。`)
+      if (root.spaceId !== space.id) throw new IntakeStoreError('SPACE_OWNERSHIP_CONFLICT', `工单 ${rootRef.key} 属于空间「${root.spaceName}」，不能从空间「${space.name}」拆分。`)
+      const at = now ?? new Date().toISOString()
+      let changed = false
+      if (!root.plan) {
+        if (parentKey !== rootRef.key) throw new IntakeStoreError('ITERATION_PLAN_MISSING', `工单 ${rootRef.key} 没有执行计划，无法按授权拆分。`)
+        // An independent leaf business ticket has no plan yet. Upgrading it to a summary plan
+        // keeps every original takeover field, startIntent and activity entry intact.
+        const takenAt = root.takeover?.takenOverAt ?? at
+        const rootItem = {
+          key: rootRef.key, repoKey: rootRef.repoKey, owner: rootRef.owner, repo: rootRef.repo, number: rootRef.number,
+          relation: 'root', title: root.title, state: root.issueState ?? null, url: root.url,
+          role: 'root', summary: false, parentKey: null, included: true,
+          readiness: null, missing: [...(root.queue?.blockers ?? [])], reason: null,
+          dependencies: [], dependenciesMissing: [], dependencyDetails: [], dependencyBlockers: [],
+          artifactRequirements: [], dependencyConditions: [], baseBlockers: [...(root.queue?.blockers ?? [])],
+          authorization: { source: 'direct-takeover-user-turn', baselineAt: takenAt, createdAt: null, startRequested: root.startIntent?.requested === true || root.kindConversion?.originalStartRequested === true },
+          iterationKey: rootRef.key, requirementRevision: 1, requirementDigest: null,
+          executableScope: 'takeover-blocked',
+          queue: root.queue ? structuredClone(root.queue) : { ready: false, readyAt: null, blockers: [], manualPriority: 0, unlockCount: 0, resume: false },
+        }
+        root.plan = {
+          version: 1, generatedAt: at, scope: { mode: 'all', selected: [], excluded: [] },
+          items: [rootItem], ignored: [], ignoredTotal: 0, truncated: false,
+        }
+        changed = true
+      }
+      const parent = findPlanItem(root, parentKey)
+      if (!parent || !parent.included || parent.cancelled === true) throw new IntakeStoreError('OWNER_SPLIT_PARENT_NOT_IN_SCOPE', `父级工单 ${parentKey} 不在当前迭代的执行范围内，不能拆分。`)
+      if (grant && storeOwnerSplitGrant(root, grant)) changed = true
+      const rootAuth = findPlanItem(root, rootRef.key)?.authorization
+      const origin = rootAuth?.startSource ? { sessionId: rootAuth.sessionId, source: rootAuth.startSource } : root.startIntent
+      const added = []
+      const unchanged = []
+      for (const entry of entries) {
+        const item = findPlanItem(root, entry.ref.key)
+        if (item?.included && item.cancelled !== true) {
+          unchanged.push({ key: entry.ref.key, title: item.title ?? entry.issue?.title ?? null, alreadyInScope: true })
+          continue
+        }
+        const existingRecord = findIn(next, entry.ref)
+        if (existingRecord) {
+          if (existingRecord.spaceId !== space.id) throw new IntakeStoreError('SPACE_OWNERSHIP_CONFLICT', `工单 ${entry.ref.key} 已由空间「${existingRecord.spaceName}」接管。`)
+          if (existingRecord.plan || existingRecord.role === 'root' || (existingRecord.parentKey && existingRecord.parentKey !== rootRef.key)) {
+            throw new IntakeStoreError('TICKET_OWNERSHIP_CONFLICT', `工单 ${entry.ref.key} 已有独立归属，不能并入 ${rootRef.key} 的拆分范围。`)
+          }
+          if (!item || !item.included) throw new IntakeStoreError('TICKET_OWNERSHIP_CONFLICT', `工单 ${entry.ref.key} 已存在接管记录但不在本次拆分计划中，需核实归属。`)
+        }
+        root.plan.items.push(structuredClone({
+          ...entry.item,
+          iterationKey: rootRef.key,
+          parentKey,
+          relation: 'owner-split',
+          ownerSplit: true,
+          inheritedStart: entry.inheritedStart === true,
+          requirementRevision: Number.isSafeInteger(entry.item.requirementRevision) ? entry.item.requirementRevision : 1,
+          requirementDigest: entry.item.requirementDigest ?? null,
+        }))
+        const child = upsert(next, {
+          space, ref: entry.ref, issue: entry.issue, sessionId, model,
+          startRequested: entry.inheritedStart === true && entry.item.summary !== true,
+          startSource: origin?.source, startSessionId: origin?.sessionId ?? null,
+          parentKey: rootRef.key, directParentKey: parentKey,
+          role: entry.item.summary === true ? 'summary' : 'child',
+          queue: entry.item.queue ?? null, claimMainSession: false,
+        })
+        const storedChild = next.intakes.find(record => record.id === child.record.id)
+        const appliedGrantId = entry.item.authorization?.grantedBy?.grantId ?? grant?.id ?? root.plan.ownerSplitAuthorization?.id ?? null
+        if (storedChild && !existingRecord) {
+          storedChild.activity.push({ type: 'owner-split-added', at, sessionId, parentKey, rootKey: rootRef.key, grantId: appliedGrantId })
+        }
+        root.plan.ownerSplits = [...(root.plan.ownerSplits ?? []), {
+          key: entry.ref.key, parentKey, relation: 'owner-split',
+          title: entry.item.title ?? null,
+          authorization: structuredClone(entry.item.authorization ?? null),
+          grantId: appliedGrantId,
+          inheritedStart: entry.inheritedStart === true,
+          createdAt: entry.issue?.createdAt ?? null,
+          relationAddedAt: entry.item.relationAddedAt ?? at,
+          addedBy: entry.item.addedBy ?? null,
+          created: entry.created === true,
+          at, sessionId,
+        }]
+        added.push({ key: entry.ref.key, title: entry.item.title ?? null, inheritedStart: entry.inheritedStart === true, created: entry.created === true, summary: entry.item.summary === true })
+        changed = true
+      }
+      if ((!parent.summary || parent.role === 'child')) {
+        parent.summary = true
+        if (parent.role === 'child') parent.role = 'summary'
+        parent.executableScope = 'summary'
+        parent.queue = { ...(parent.queue ?? {}), ready: false, readyAt: null }
+        const parentRecord = parent.repoKey && Number.isSafeInteger(parent.number) ? findIn(next, { repoKey: parent.repoKey, number: parent.number }) : null
+        if (parentRecord) {
+          if (parentRecord.id !== root.id) {
+            parentRecord.role = 'summary'
+            if (parentRecord.queue) { parentRecord.queue.ready = false; parentRecord.queue.readyAt = null }
+            parentRecord.updatedAt = at
+            parentRecord.activity.push({ type: 'owner-split-promoted-parent', at, sessionId, rootKey: rootRef.key })
+          } else {
+            // The formerly independent leaf is now its own summary root; keep its startIntent
+            // and takeover ledger, only stop the execution queue.
+            parentRecord.queue = { ...(parentRecord.queue ?? {}), ready: false, readyAt: null }
+            parentRecord.updatedAt = at
+          }
+        }
+        changed = true
+      }
+      if (changed) {
+        root.plan.generatedAt = at
+        root.activity.push({ type: 'owner-split', at, sessionId, parentKey, added: added.map(entry => entry.key), unchanged: unchanged.map(entry => entry.key), grantId: grant?.id ?? root.plan.ownerSplitAuthorization?.id ?? null })
+        root.updatedAt = at
+      }
+      if (changed) commit(next)
+      return { root: structuredClone(root), added, unchanged }
+    },
+    /**
+     * Apply explicit append/modify/cancel changes to one iteration in a single atomic commit.
+      return { record: structuredClone(target), previous, manualPriority: priority }
+    },
+    /**
+     * Persist a scoped schedule adjustment without changing the ticket's
+     * lifecycle, authorization, readiness, dependencies or any other ticket.
+     * managerOrder arranges across repositories; ownerOrder only arranges within
+     * the owning repository. Passing null clears that scope's adjustment.
+     */
+    setQueueOrder({ repoKey, number, scope, order, sessionId = null, model = null }) {
+      if (typeof repoKey !== 'string' || repoKey.trim() === '' || !Number.isSafeInteger(number) || number <= 0) {
+        throw new IntakeStoreError('INVALID_ISSUE_REF', '必须提供完整仓库键 repoKey 与正整数工单编号。')
+      }
+      if (scope !== 'manager' && scope !== 'owner') throw new IntakeStoreError('INVALID_SCHEDULE_SCOPE', '调度顺序范围只能是 manager 或 owner。')
+      if (order !== null && (!Number.isSafeInteger(order) || order <= 0)) {
+        throw new IntakeStoreError('INVALID_SCHEDULE_ORDER', '调度顺序必须是正整数；解除安排请传 null。')
+      }
+      const existing = find(repoKey.trim(), number)
+      if (!existing) throw new IntakeStoreError('INTAKE_NOT_FOUND', '工单 ' + repoKey.trim() + '#' + number + ' 尚未被 Hive 接管，无法调整调度顺序。')
+      const field = scope === 'manager' ? 'managerOrder' : 'ownerOrder'
+      const previous = Number.isSafeInteger(existing.queue?.[field]) ? existing.queue[field] : null
+      const now = new Date().toISOString()
+      const next = structuredClone(document)
+      const target = next.intakes.find(item => item.id === existing.id)
+      target.queue = target.queue ?? { ready: false, readyAt: null, blockers: [], manualPriority: 0, unlockCount: 0, resume: false }
+      if (order === null) delete target.queue[field]
+      else target.queue[field] = order
+      target.activity.push({ type: 'queue-order-adjusted', at: now, sessionId, model, scope, field, from: previous, to: order })
+      target.updatedAt = now
+      commit(next)
+      return { record: structuredClone(target), previous, order }
+    },
+    /**
      * Apply explicit append/modify/cancel changes to one iteration in a single atomic commit.
      * Cancellation only changes the named scope: the intake record, its takeover, start intent,
      * plan and activity stay on disk, marked cancelled instead of deleted.
      */
+    /** Atomic CAS write for misassignment hold/resolution records and newly linked target-repo child tickets. */
+    applyMisassignmentReassignment({ space, rootRef, sessionId, expectedPlan = null, nextPlan, children = [], summary = {} }) {
+      const next = structuredClone(document)
+      const root = findIn(next, rootRef)
+      if (!root) throw new IntakeStoreError('ITERATION_NOT_FOUND', `工单 ${rootRef.key} 尚未被 Hive 接管。`)
+      if (root.spaceId !== space.id) throw new IntakeStoreError('SPACE_OWNERSHIP_CONFLICT', `工单 ${rootRef.key} 属于空间「${root.spaceName}」，不能跨空间重分配。`)
+      if (!root.plan) throw new IntakeStoreError('ITERATION_PLAN_MISSING', `工单 ${rootRef.key} 没有执行计划。`)
+      if (expectedPlan !== null && JSON.stringify(root.plan) !== expectedPlan) {
+        throw new IntakeStoreError('MISASSIGNMENT_PLAN_CONFLICT', '错派重分配期间计划已变化，未写入旧结果，请重新读取核实。')
+      }
+      const at = new Date().toISOString()
+      root.plan = structuredClone(nextPlan)
+      root.activity.push({ type: 'misassignment-update', at, sessionId, summary: structuredClone(summary), id: newActivityId() })
+      root.updatedAt = at
+      const added = []
+      for (const child of children) {
+        const existingRecord = findIn(next, child.ref)
+        if (existingRecord && (existingRecord.spaceId !== space.id || (existingRecord.parentKey && existingRecord.parentKey !== rootRef.key) || existingRecord.plan || existingRecord.role === 'root')) {
+          throw new IntakeStoreError('TICKET_OWNERSHIP_CONFLICT', `工单 ${child.ref.key} 已有独立归属，不能并入错派承接范围。`)
+        }
+        upsert(next, {
+          space, ref: child.ref, issue: child.issue, sessionId, model: null,
+          startRequested: child.inheritedStart === true, startSource: child.startSource ?? null, startSessionId: sessionId,
+          parentKey: rootRef.key, directParentKey: child.parentKey ?? rootRef.key,
+          role: 'child', queue: child.item.queue ?? null, claimMainSession: false,
+        })
+        const stored = findIn(next, child.ref)
+        if (stored && !existingRecord) {
+          stored.activity.push({ type: 'misassignment-added', at, sessionId, requestId: child.requestId ?? null, sourceIssueKey: child.sourceIssueKey ?? null, rootKey: rootRef.key, id: newActivityId() })
+          added.push(child.ref.key)
+        }
+      }
+      commit(next)
+      return { root: structuredClone(root), added }
+    },
     adjustScope({ space, rootRef, changes, sessionId, model = null, claimMainSession = true }) {
       const next = structuredClone(document)
       const root = findIn(next, rootRef)
@@ -671,7 +1487,11 @@ export function openIntakeStore(filePath) {
             })
             continue
           }
-          const record = ensureActiveRecord(next, { space, ref: change.ref, issue: change.issue, sessionId, model, rootKey: rootRef.key, adjustmentId, now })
+          const record = ensureActiveRecord(next, {
+            space, ref: change.ref, issue: change.issue, sessionId, model, rootKey: rootRef.key, adjustmentId, now,
+            role: change.item.summary ? 'summary' : 'child', parentKey: change.item.iterationKey ?? rootRef.key,
+            directParentKey: change.item.parentKey ?? rootRef.key,
+          })
           const targets = [{ key: change.ref.key, repoKey: change.ref.repoKey, number: change.ref.number, title: change.item.title, ownerIdentity: change.owner }]
           const adjustment = appendAdjustment(root, {
             action: 'append', adjustmentId, now, sessionId, targets,
@@ -704,7 +1524,11 @@ export function openIntakeStore(filePath) {
           const fromItem = cancelPlanItem(root, { ref: change.from, adjustmentId, now, sessionId, reason: `已由 ${change.to.key} 替换`, replacementKey: change.to.key })
           const fromRecord = cancelRecord(next, { ref: change.from, sessionId, adjustmentId, reason: `已由 ${change.to.key} 替换`, replacementKey: change.to.key, now, rootKey: rootRef.key })
           appendPlanItem(root, { action: 'append', ref: change.to, item: change.item, owner: change.owner }, { adjustmentId, now, sessionId })
-          const record = ensureActiveRecord(next, { space, ref: change.to, issue: change.issue, sessionId, model, rootKey: rootRef.key, adjustmentId, now })
+          const record = ensureActiveRecord(next, {
+            space, ref: change.to, issue: change.issue, sessionId, model, rootKey: rootRef.key, adjustmentId, now,
+            role: change.item.summary ? 'summary' : 'child', parentKey: change.item.iterationKey ?? rootRef.key,
+            directParentKey: change.item.parentKey ?? rootRef.key,
+          })
           const targets = [
             { key: change.from.key, repoKey: change.from.repoKey, number: change.from.number, title: fromItem.title, ownerIdentity: fromItem.ownerIdentity ?? null },
             { key: change.to.key, repoKey: change.to.repoKey, number: change.to.number, title: change.item.title, ownerIdentity: change.owner },
@@ -726,6 +1550,9 @@ export function openIntakeStore(filePath) {
         }
         root.updatedAt = now
       }
+      // A scope change supersedes any expansion snapshot. An old background
+      // checkpoint must never rewrite this new scope or resurrect cancelled work.
+      if (root.plan?.expansionCheckpoint) delete root.plan.expansionCheckpoint
       commit(next)
       return { root: structuredClone(root), adjustments }
     },
@@ -733,12 +1560,15 @@ export function openIntakeStore(filePath) {
      * Persist one local replan. Only existing plan items may be patched, so a
      * requirement change can never add scope; items outside the patch stay byte-identical.
      */
-    applyReplan({ space, rootRef, sessionId, claimMainSession = false, reviewFingerprint = null, decision = null, items = [], summary = {} }) {
+    applyReplan({ space, rootRef, sessionId, claimMainSession = false, reviewFingerprint = null, decision = null, items = [], summary = {}, expectedPlan = null }) {
       const next = structuredClone(document)
       const root = findIn(next, rootRef)
       if (!root) throw new IntakeStoreError('ITERATION_NOT_FOUND', `工单 ${rootRef.owner}/${rootRef.repo}#${rootRef.number} 尚未被 Hive 接管。`)
       if (root.spaceId !== space.id) throw new IntakeStoreError('SPACE_OWNERSHIP_CONFLICT', `工单 ${rootRef.key} 属于空间「${root.spaceName}」，不能从空间「${space.name}」重排。`)
       if (!root.plan) throw new IntakeStoreError('ITERATION_PLAN_MISSING', `工单 ${rootRef.key} 没有执行计划，无法局部重排。`)
+      if (expectedPlan !== null && JSON.stringify(root.plan) !== expectedPlan) {
+        throw new IntakeStoreError('REPLAN_CONFLICT', '重排期间迭代范围或计划已变化，未写入旧结果。')
+      }
       const recordedMain = next.intakes.find(record => record.spaceId === space.id && record.mainSessionId)?.mainSessionId
       if (claimMainSession && recordedMain && recordedMain !== sessionId) {
         throw new IntakeStoreError('MAIN_SESSION_MISMATCH', `空间「${space.name}」的总管主会话已记录为 ${recordedMain}，请在该主会话中操作，避免从另一普通会话改认主会话。`)
@@ -825,13 +1655,44 @@ export function openIntakeStore(filePath) {
       commit(next)
       return { found: true, record: structuredClone(target) }
     },
+    /** Persist one objective post-intervention recheck snapshot (idempotent by fingerprint). */
+    recordInterventionCheck({ repoKey, number, check }) {
+      const existing = find(repoKey, number)
+      if (!existing) return { found: false, created: false }
+      const now = new Date().toISOString()
+      const next = structuredClone(document)
+      const target = next.intakes.find(item => item.id === existing.id)
+      target.interventionChecks ??= []
+      const latest = target.interventionChecks.at(-1)
+      if (latest && latest.fingerprint === check.fingerprint) {
+        return { found: true, created: false, record: structuredClone(existing), check: structuredClone(latest) }
+      }
+      target.interventionChecks = [...target.interventionChecks, structuredClone(check)].slice(-50)
+      target.activity.push({ type: 'intervention-recheck', at: now, sessionId: null, detail: { fingerprint: check.fingerprint, verdict: check.judgement?.verdict ?? null, contractChanged: check.contractChange?.changed === true } })
+      target.updatedAt = now
+      commit(next)
+      return { found: true, created: true, record: structuredClone(target), check: structuredClone(check) }
+    },
+    /** Update delivery receipts of a recorded intervention recheck by fingerprint. */
+    recordInterventionNotifications({ repoKey, number, fingerprint, notifications }) {
+      const existing = find(repoKey, number)
+      if (!existing) return { found: false }
+      const next = structuredClone(document)
+      const target = next.intakes.find(item => item.id === existing.id)
+      const entry = (target.interventionChecks ?? []).findLast(item => item.fingerprint === fingerprint)
+      if (!entry) return { found: false }
+      entry.notifications = structuredClone(notifications)
+      target.updatedAt = new Date().toISOString()
+      commit(next)
+      return { found: true, check: structuredClone(entry) }
+    },
     recordResearchDelivery({ ref, sessionId, model = null, delivery }) {
       const existing = find(ref.repoKey, ref.number)
       if (!existing) {
         throw new IntakeStoreError('NOT_TAKEN_OVER', `工单 ${ref.owner}/${ref.repo}#${ref.number} 尚未被 Hive 接管，不能交付调研。`)
       }
-      if (existing.mainSessionId !== sessionId) {
-        throw new IntakeStoreError('MAIN_SESSION_MISMATCH', `工单 ${ref.owner}/${ref.repo}#${ref.number} 的总管主会话已记录为 ${existing.mainSessionId}，请在该主会话中交付。`)
+      if (!canDeliverResearch(existing, sessionId)) {
+        throw new IntakeStoreError('MAIN_SESSION_MISMATCH', `工单 ${ref.owner}/${ref.repo}#${ref.number} 只能由记录的总管主会话、独立单原接管会话或已绑定负责人会话交付调研。`)
       }
       const duplicate = (existing.researchDeliveries ?? []).find(item => item.digest === delivery.digest)
       if (duplicate) {
@@ -868,8 +1729,8 @@ export function openIntakeStore(filePath) {
       }
       const existing = find(ref.repoKey, ref.number)
       if (!existing) throw new IntakeStoreError('NOT_TAKEN_OVER', `工单 ${ref.owner}/${ref.repo}#${ref.number} 尚未被 Hive 接管。`)
-      if (existing.mainSessionId !== sessionId) {
-        throw new IntakeStoreError('MAIN_SESSION_MISMATCH', `工单 ${ref.owner}/${ref.repo}#${ref.number} 的总管主会话已记录为 ${existing.mainSessionId}。`)
+      if (!canDeliverResearch(existing, sessionId)) {
+        throw new IntakeStoreError('MAIN_SESSION_MISMATCH', `工单 ${ref.owner}/${ref.repo}#${ref.number} 只能由记录的总管主会话、独立单原接管会话或已绑定负责人会话登记调研回执。`)
       }
       const recorded = (existing.researchDeliveries ?? []).find(item => item.digest === digest)
       if (!recorded) throw new IntakeStoreError('DELIVERY_NOT_FOUND', '未找到对应的本地调研交付记录。')
@@ -894,7 +1755,7 @@ export function openIntakeStore(filePath) {
     markResearchDeliveryUnverified({ ref, digest, sessionId, reason, attemptedCommentUrl = null }) {
       const existing = find(ref.repoKey, ref.number)
       if (!existing) throw new IntakeStoreError('NOT_TAKEN_OVER', `工单 ${ref.owner}/${ref.repo}#${ref.number} 尚未被 Hive 接管。`)
-      if (existing.mainSessionId !== sessionId) throw new IntakeStoreError('MAIN_SESSION_MISMATCH', '只能由记录的总管主会话标记发布状态。')
+      if (!canDeliverResearch(existing, sessionId)) throw new IntakeStoreError('MAIN_SESSION_MISMATCH', '只能由记录的总管主会话或独立单授权交付会话标记发布状态。')
       const recorded = (existing.researchDeliveries ?? []).find(item => item.digest === digest)
       if (!recorded) throw new IntakeStoreError('DELIVERY_NOT_FOUND', '未找到对应的本地调研交付记录。')
       if (recorded.remote.state === 'posted') {
@@ -910,6 +1771,33 @@ export function openIntakeStore(filePath) {
       target.updatedAt = now
       commit(next)
       return { found: true, updated: true, record: structuredClone(target), delivery: structuredClone(entry) }
+    },
+    /** Project manager handover: transfer the one recorded main session; prior holder stays in append-only activity. */
+    preflightMainSessionReassignment({ spaceId, fromSessionId, toSessionId }) {
+      if (typeof spaceId !== 'string' || !spaceId.trim() || typeof fromSessionId !== 'string' || !fromSessionId.trim() || typeof toSessionId !== 'string' || !toSessionId.trim()) {
+        throw new IntakeStoreError('HANDOVER_INVALID', '主管交接会话参数无效。')
+      }
+      // Independent orders with another/null main session are valid and intentionally untouched.
+      return { ok: true, transferCount: document.intakes.filter(item => item.spaceId === spaceId && item.mainSessionId === fromSessionId).length }
+    },
+    reassignMainSession({ spaceId, fromSessionId, toSessionId }) {
+      if (!spaceId || !fromSessionId || !toSessionId) throw new IntakeStoreError('HANDOVER_INVALID', '主管交接会话参数无效。')
+      const next = structuredClone(document)
+      const now = new Date().toISOString()
+      let changed = 0
+      for (const record of next.intakes.filter(item => item.spaceId === spaceId)) {
+        // Only records whose recorded main session is the outgoing manager transfer.
+        // Child/independent orders with null or another main session are left intact.
+        if (record.mainSessionId !== fromSessionId) continue
+        if (record.mainSessionId === toSessionId) continue
+        record.mainSessionId = toSessionId
+        if (record.startIntent?.sessionId === fromSessionId) record.startIntent.sessionId = toSessionId
+        record.activity.push({ type: 'main-handover', at: now, id: newActivityId(), fromSessionId, toSessionId })
+        record.updatedAt = now
+        changed += 1
+      }
+      if (changed) commit(next)
+      return { changed, fromSessionId, toSessionId }
     },
   }
 }

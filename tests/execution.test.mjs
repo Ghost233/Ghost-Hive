@@ -18,7 +18,7 @@ function makeSpace(worktreePath, id = 'space-1') {
   return {
     id,
     name: 'Alpha 单仓空间',
-    homeRepoMode: false,
+    multiRepoMode: false,
     repo: {
       workspaceId: 'ws-1',
       workspaceTitle: 'checkout',
@@ -278,11 +278,22 @@ test('execution store fails closed on corrupt or duplicate registrations', (t) =
   assert.throws(() => openExecutionStore(file), /invalid execution store/)
 })
 
+test('协调仓主单直接请求派单时，名额、工作树、会话均不创建', async t => {
+  const deps = makeDeps(t)
+  const space = { ...deps.space, multiRepoMode: true, coordinationRepo: deps.space.repo, repo: null, businessRepos: [] }
+  let prepared = false
+  await assert.rejects(deps.dispatch({ space, prepareWorktree: async () => { prepared = true; return deps.prepareWorktree() } }), { code: 'COORDINATION_REPO_NOT_BUSINESS' })
+  assert.equal(prepared, false)
+  assert.equal(deps.executionStore.list().length, 0)
+  assert.equal(deps.sessionController.calls.created.length, 0)
+})
+
 test('dispatches into one native session and retries reuse it without a second prompt', async (t) => {
   const deps = makeDeps(t)
   const first = await deps.dispatch()
   assert.equal(deps.sessionController.calls.created.length, 1)
   assert.equal(deps.sessionController.calls.prompted.length, 1)
+  assert.match(deps.sessionController.calls.prompted[0].content[0].text, /API-Doc.*Proto.*内部实现/)
   assert.equal(first.sessionId, deps.sessionController.calls.created[0].id)
   assert.equal(first.deliveries[0].status, 'observed')
   assert.equal(first.seats.at(-1).status, 'released')
@@ -338,6 +349,84 @@ test('a workspace that cannot account the session fails the dispatch instead of 
   const record = deps.record()
   assert.ok(record.sessionId)
   assert.equal(record.seats.at(-1).status, 'held')
+})
+
+test('a passive context notice does not hold a completed seat, queued and steering work still do', async t => {
+  const deps = makeDeps(t)
+  const controller = deps.sessionController
+  controller.setNextPromptMode('hold')
+  const record = await deps.dispatch()
+  controller.finishTurn(record.sessionId)
+  const session = controller.sessions.get(record.sessionId)
+  const context = { id: 'diagnosis', placement: 'context', content: [{ type: 'text', text: 'notice' }] }
+  for (const placement of ['queued', 'steering', 'unknown']) {
+    session.state.queue = [context, { id: 'work', placement }]
+    assert.equal((await deps.sync()).seats.at(-1).status, 'held')
+  }
+  session.state.queue = [context]
+  const seat = (await deps.sync()).seats.at(-1)
+  assert.equal(seat.status, 'released')
+  assert.equal((await deps.sync()).seats.at(-1).releaseCount, 1)
+  assert.deepEqual(session.state.queue, [context])
+})
+
+test('a native end between receipt scan and idle check is persisted before releasing for reuse', async t => {
+  const deps = makeDeps(t)
+  const ctl = deps.sessionController
+  ctl.setNextPromptMode('hold')
+  const execution = await deps.dispatch()
+  const read = ctl.events.bind(ctl)
+  let ended = false
+  ctl.events = async (...args) => {
+    const page = await read(...args)
+    if (!ended) { ended = true; ctl.finishTurn(execution.sessionId) }
+    return page
+  }
+  const synced = await deps.sync()
+  assert.equal(synced.seats.at(-1).status, 'released')
+  assert.equal(synced.deliveries.at(-1).status, 'observed')
+  assert.equal(synced.deliveries.at(-1).endKind, 'completed')
+  assert.equal(synced.deliveries.at(-1).endSeq, synced.seats.at(-1).evidence.turns.lastEnd.seq)
+  assert.equal(synced.status, 'settled')
+  assert.equal(deps.record().seats.at(-1).releaseCount, 1)
+})
+
+test('a settled delivery stops after one release and cannot release a replacement seat during the barrier', async t => {
+  for (const replace of [false, true]) {
+    const deps = makeDeps(t)
+    deps.sessionController.setNextPromptMode('hold')
+    const row = await deps.dispatch()
+    deps.sessionController.finishTurn(row.sessionId)
+    let joins = 0
+    deps.subagents.waitForTreeWork = async () => {
+      if (++joins === 1 && replace) {
+        deps.executionStore.releaseSeat(row.id, { reason: 'released elsewhere' })
+        deps.executionStore.acquireSeat({ space: deps.space, intake: deps.intake, slot: deps.slotFor('slot-next') })
+      }
+      return false
+    }
+    const result = await deps.sync()
+    assert.equal(result.seats.at(-1).status, replace ? 'held' : 'released')
+    assert.equal(result.seats[0].duplicateReleaseAttempts, 0)
+    assert.equal(joins, 1)
+  }
+})
+
+test('only authenticated automatic replies avoid the consecutive read-only user gate', async t => {
+  for (const kind of ['verified', 'manual', 'aborted']) {
+    const deps = makeDeps(t)
+    const controller = deps.sessionController
+    const record = await deps.dispatch()
+    const replies = new Set()
+    for (const turn of [2, 3]) {
+      controller.append(record.sessionId, 'turn/start', { turn })
+      const message = controller.append(record.sessionId, 'user/message', { role: 'user', source: { kind: 'user', rpcId: 'hive:exchange-reply:' + turn }, content: [{ type: 'text', text: '确认联验进度' }] })
+      if (kind !== 'manual') replies.add(message)
+      controller.append(record.sessionId, 'turn/end', { turn, reason: { kind: kind === 'aborted' ? 'aborted' : 'completed' } })
+    }
+    const updated = await deps.sync({ userEvents: events => events.filter(event => !replies.has(event)) })
+    assert.equal(updated.manualGate?.reason ?? null, kind === 'verified' ? null : kind === 'aborted' ? 'stopped' : 'questioning')
+  }
 })
 
 test('a pending answer keeps the seat; the completed turn releases it exactly once', async (t) => {
@@ -866,6 +955,73 @@ test('builds a dispatch envelope that names the issue, delivery, worktree and br
   assert.match(prompt, /delivery=delivery-1/)
   assert.match(prompt, /worktree=\/repo\/\.worktree\/issue-22/)
   assert.match(prompt, /完成验收。/)
+})
+test('dispatch prompt embeds the original ticket snapshot verbatim and grants bounded autonomy', () => {
+  const body = '## 验收标准\n- [ ] 实现功能 A\n- [ ] 提供可复现测试\n\n原文中的接口约束：GET /v1/items 返回 {items: []}。'
+  const intake = makeIntake({
+    title: '原始工单标题',
+    baseline: { version: 1, capturedAt: '2026-12-21T10:00:00.000Z', title: '原始工单标题', body, bodyTruncated: false, state: 'OPEN', labels: [], subIssues: [] },
+  })
+  const prompt = buildDispatchPrompt({
+    record: { issueKey: 'acme/service#22', dispatchId: 'dispatch-1', worktreePath: '/repo/.worktree/issue-22', branch: 'issue/22-x' },
+    deliveryId: 'delivery-1', instruction: '开始本单。', intake,
+  })
+  assert.match(prompt, /^\[HIVE-DISPATCH issue=acme\/service#22 dispatch=dispatch-1 delivery=delivery-1 /)
+  assert.ok(prompt.includes(body), '原始正文必须逐字进入提示词')
+  assert.ok(prompt.includes('https://github.com/acme-org/service/issues/22'))
+  assert.match(prompt, /原始工单快照/)
+  assert.match(prompt, /可随时从该工单引用只读核对最新原文/)
+  assert.match(prompt, /AGENTS\.md/)
+  assert.match(prompt, /公共契约/)
+  assert.match(prompt, /自主决定是否使用临时子代理、使用多少个以及如何分工/)
+  assert.match(prompt, /亲自核实其改动与证据、复跑关键测试、处理冲突并整合/)
+  assert.match(prompt, /不取得正式工单归属/)
+  assert.match(prompt, /不替代 Hive 的正式独立审查/)
+  assert.match(prompt, /新增正式任务/)
+  assert.match(prompt, /调整他人范围/)
+  assert.match(prompt, /变更跨仓契约/)
+  assert.match(prompt, /hive_exchange/)
+  assert.match(prompt, /scope-request/)
+  assert.match(prompt, /contract-change/)
+  assert.match(prompt, /不等于批准/)
+  assert.ok(prompt.indexOf(body) < prompt.indexOf('执行者自主工作指引'))
+  assert.ok(prompt.trim().endsWith('开始本单。'))
+})
+test('dispatch prompt flags a truncated ticket snapshot and directs the executor to read the full original', () => {
+  const prompt = buildDispatchPrompt({
+    record: { issueKey: 'acme/service#22', dispatchId: 'dispatch-1', worktreePath: '/repo/.worktree/issue-22', branch: 'issue/22-x' },
+    deliveryId: 'delivery-1',
+    intake: makeIntake({ baseline: { version: 1, capturedAt: '2026-12-21T10:00:00.000Z', title: '长工单', body: '正文前段…', bodyTruncated: true, state: 'OPEN', labels: [], subIssues: [] } }),
+  })
+  assert.match(prompt, /正文快照已截断/)
+  assert.match(prompt, /直接从上述工单只读获取完整正文和验收标准/)
+  assert.match(prompt, /不得用截断快照代替原始要求/)
+})
+test('dispatch prompt states that a missing ticket body must be read before work starts', () => {
+  const prompt = buildDispatchPrompt({
+    record: { issueKey: 'acme/service#22', dispatchId: 'dispatch-1', worktreePath: '/repo/.worktree/issue-22', branch: 'issue/22-x' },
+    deliveryId: 'delivery-1', intake: makeIntake(),
+  })
+  assert.match(prompt, /未随派发快照提供/)
+  assert.match(prompt, /直接从上述工单只读获取原始正文与验收标准/)
+})
+test('the native dispatch prompt actually carries the original ticket and autonomy guidance', async (t) => {
+  const body = '## 验收标准\n- [ ] 执行者按原始工单自主实现\n- [ ] 边界交负责人协调'
+  const intake = makeIntake({
+    title: '自主执行工单',
+    baseline: { version: 1, capturedAt: '2026-12-21T10:00:00.000Z', title: '自主执行工单', body, bodyTruncated: false, state: 'OPEN', labels: [], subIssues: [] },
+  })
+  const deps = makeDeps(t, { intake })
+  const record = await deps.dispatch({ instruction: '完成本单。' })
+  assert.equal(record.deliveries[0].status, 'observed')
+  const text = deps.sessionController.calls.prompted[0].content[0].text
+  assert.ok(text.includes(body))
+  assert.match(text, /原始工单快照/)
+  assert.match(text, /AGENTS\.md/)
+  assert.match(text, /自主决定是否使用临时子代理/)
+  assert.match(text, /不替代 Hive 的正式独立审查/)
+  assert.match(text, /hive_exchange/)
+  assert.ok(text.trim().endsWith('完成本单。'))
 })
 test('a late round superseded by a requirement change releases as stale and never counts as completion', async (t) => {
   const deps = makeDeps(t)

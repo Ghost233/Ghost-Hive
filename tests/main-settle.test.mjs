@@ -4,7 +4,9 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { openMainSettleStore } from '../plugin/dsh-ghost-hive/lib/main-settle-store.js'
-import { parseRepoDeliveryFields, mainSettleGate, REPO_DELIVERY_FORMAT_TEXT, buildDeliverySummary, settleMainIssue, deliverApprovedRepo, resolveMainTarget, planFingerprintOf } from '../plugin/dsh-ghost-hive/lib/main-settle.js'
+import { deriveLedgerCloseReceipt, classifyClose, buildReview } from '../plugin/dsh-ghost-hive/lib/external-change.js'
+import { openJointSource } from '../plugin/dsh-ghost-hive/lib/joint-source.js'
+import { parseRepoDeliveryFields, mainSettleGate, REPO_DELIVERY_FORMAT_TEXT, buildDeliverySummary, approveRepoDelivery, settleMainIssue, deliverApprovedRepo, resolveMainTarget, planFingerprintOf } from '../plugin/dsh-ghost-hive/lib/main-settle.js'
 
 const SHA_A = 'a'.repeat(40)
 const SHA_B = 'b'.repeat(40)
@@ -154,7 +156,7 @@ function spaceBinding(repoKey, checkout) {
   const [host, owner, repo] = repoKey.split('/')
   return {
     id: 'space-1',
-    homeRepoMode: false,
+    multiRepoMode: false,
     repo: {
       workspaceId: 'ws-1', workspacePath: checkout, repoName: repo, displayName: repo,
       remote: { name: 'origin', url: 'https://' + repoKey + '.git', host, owner, repo },
@@ -249,9 +251,12 @@ async function settleScene() {
   const intake = {
     repoKey: 'github.com/acme-org/service', number: 60, spaceId: 'space-1', mainSessionId: 'session-main-1',
     title: 'main issue', url: 'https://github.com/acme-org/service/issues/60', issueState: 'OPEN', takeover: { state: 'taken-over' },
+    bodyExcerpt: '完成后需要正式合入，不要求发布或部署。', bodyTruncated: false,
+    baseline: { version: 1, capturedAt: NOW, title: 'main issue', body: '完成后需要正式合入，不要求发布或部署。', bodyTruncated: false, state: 'OPEN', labels: [], subIssues: [] },
   }
   const trusted = planTrusted(['github.com/acme-org/service'])
-  const intakeStore = { getTakeover: () => ({ ...intake, ...trusted }) }
+  const intakeFor = (n = 60, base = trusted) => ({ ...intake, ...base, number: n, url: 'https://github.com/acme-org/service/issues/' + n })
+  const intakeStore = { getTakeover: ({ number } = {}) => intakeFor(Number(number) || 60) }
   const candidateStore = { list: () => [candidateRecord()] }
   const mergeAdapter = {
     authenticate: async () => ({ login: 'alice' }),
@@ -260,13 +265,14 @@ async function settleScene() {
     readCheckConclusions: async () => [],
     merge: async () => ({ merged: true, sha: SHA_T2 }),
   }
-  const scene = { store, space, intake, intakeStore, candidateStore, mergeAdapter, checkout }
+  const scene = { store, space, intake, intakeStore, intakeFor, candidateStore, mergeAdapter, checkout }
   scene.issue = { state: 'open', events: [], unreadable: false, closeCount: 0 }
   scene.issueAdapter = {
     readIntegrationState: async () => ({ containsMerge: true, parents: [SHA_T1, SHA_A], affectedPaths: [{ path: 'a.js' }], revertedPaths: [], modifiedPaths: [] }),
-    readIssue: async () => {
+    readIssue: async ({ number } = {}) => {
       if (scene.issue.unreadable) throw new Error('gh: Internal Server Error (HTTP 500)')
-      return { number: 60, url: intake.url, title: intake.title, state: scene.issue.state }
+      const n = Number(number) || 60
+      return { number: n, url: 'https://github.com/acme-org/service/issues/' + n, title: intake.title, body: intake.bodyExcerpt, state: scene.issue.state }
     },
     readIssueEvents: async () => scene.issue.events,
     closeIssue: async () => {
@@ -292,6 +298,49 @@ async function settleScene() {
   return scene
 }
 
+test('#216 迭代逐仓：合入前必要记录待补时零合入，不回写封条', async () => {
+  const delivery = await deliveryScene({ trustedNow: planTrusted(['github.com/acme-org/service']) })
+  delivery.args.beforeMerge = async () => ({ allow: false, reason: 'DELIVERY_RECORDS_MISSING', readiness: { ready: false, pending: [{ kind: 'work-record', node: 'execution', status: 'deferred' }] } })
+  const blocked = await deliverApprovedRepo(delivery.args)
+  assert.equal(blocked.delivered, false); assert.equal(blocked.held, true); assert.equal(blocked.reason, 'DELIVERY_RECORDS_MISSING')
+  assert.equal(blocked.readiness.ready, false); assert.equal(blocked.record.status, 'approved'); assert.equal(blocked.record.pendingWrite, null)
+  assert.equal(delivery.scene.mergeCalls, 0); assert.equal(delivery.scene.authenticateCalls, 0)
+})
+
+test('#215 核档期间新增后置联验失败，不写关单封条，修复核实后可继续', async () => {
+  const scene = await settleScene()
+  scene.store.saveSummary({ ...scene.summary, closeSealAt: null, closeWatermark: null, receipts: [] })
+  const args = { space: scene.space, intake: scene.intake, intakeStore: scene.intakeStore, candidateStore: scene.candidateStore, mainSettleStore: scene.store, mergeAdapter: scene.mergeAdapter, issueAdapter: scene.issueAdapter }
+  const repairs = []
+  const repairStore = { listByMain: () => repairs }
+  const pending = await settleMainIssue({ ...args, repairStore, beforeClose: async () => {
+    repairs.push({ id: 'urgent', repoKey: scene.intake.repoKey, status: 'repair-sent', jointId: 'J-late' })
+    return { allow: true }
+  } })
+  assert.equal(scene.issue.closeCount, 0)
+  assert.equal(pending.closed, false)
+  assert.equal(pending.pendingRepairs[0].repairId, 'urgent')
+  assert.equal(pending.summary.closeSealAt, null)
+  repairs.length = 0
+  const resumed = await settleMainIssue({ ...args, repairStore })
+  assert.equal(resumed.closed, true)
+  assert.equal(scene.issue.closeCount, 1)
+})
+
+test('#216 迭代逐仓：真实合入成功后回执待补不关主单，补齐后只关单不重放合入', async () => {
+  const scene = await settleScene()
+  scene.store.saveSummary({ ...scene.summary, closeSealAt: null, closeWatermark: null, receipts: [] })
+  const args = { space: scene.space, intake: scene.intake, intakeStore: scene.intakeStore, candidateStore: scene.candidateStore, mainSettleStore: scene.store, mergeAdapter: scene.mergeAdapter, issueAdapter: scene.issueAdapter }
+  const pending = await settleMainIssue({ ...args, beforeClose: async () => ({ allow: false, reason: 'DELIVERY_ARCHIVE_PENDING', detail: '合入回执待补。', readiness: { ready: false, completed: [{ repoKey: 'github.com/acme-org/service', status: 'delivered', commit: SHA_T2 }], archive: { ready: false, status: 'deferred' } } }) })
+  assert.equal(pending.settled, false); assert.equal(pending.closed, false); assert.equal(pending.held, true); assert.equal(pending.reason, 'DELIVERY_ARCHIVE_PENDING')
+  assert.equal(pending.readiness.completed.length, 1); assert.equal(pending.readiness.archive.ready, false)
+  assert.equal(scene.issue.closeCount, 0); assert.equal(scene.store.getSummary({ spaceId: 'space-1', mainKey: 'github.com/acme-org/service', mainNumber: 60 }).status, 'partial')
+  assert.equal(scene.store.getActiveByRepo({ spaceId: 'space-1', mainKey: 'github.com/acme-org/service', mainNumber: 60, repoKey: 'github.com/acme-org/service' }).status, 'delivered')
+  const resumed = await settleMainIssue({ ...args, beforeClose: async () => ({ allow: true }) })
+  assert.equal(resumed.settled, true); assert.equal(resumed.closed, true); assert.equal(scene.issue.closeCount, 1)
+  assert.equal(scene.store.getActiveByRepo({ spaceId: 'space-1', mainKey: 'github.com/acme-org/service', mainNumber: 60, repoKey: 'github.com/acme-org/service' }).status, 'delivered')
+})
+
 test('a close seal without a saved receipt is an unknown result: never resend, whatever the readback says', async () => {
   const scene = await settleScene()
   const open = await scene.settle().catch(error => error)
@@ -308,6 +357,15 @@ test('a close seal without a saved receipt is an unknown result: never resend, w
   assert.equal(unreadable.code, 'CLOSE_UNCONFIRMED')
   assert.equal(scene.issue.closeCount, 0)
 })
+test('a verified child close cannot acknowledge a manually closed main issue', () => {
+  const main = { key: 'github.com/acme-org/service#60', decision: 'pause-verify', hiveCloseAcknowledged: false }
+  const child = { key: 'github.com/acme-org/service#61', decision: 'continue', hiveCloseAcknowledged: true }
+  const result = buildReview({ requestedKey: main.key, targets: [main, child] })
+  assert.equal(result.decision, 'pause-verify')
+  assert.equal(result.hiveCloseAcknowledged, false)
+  assert.equal(result.targets[1].hiveCloseAcknowledged, true)
+})
+
 
 test('a saved close receipt is attributed read-only and settles without a second write', async () => {
   const scene = await settleScene()
@@ -318,13 +376,26 @@ test('a saved close receipt is attributed read-only and settles without a second
   assert.equal(result.settled, true)
   assert.equal(scene.issue.closeCount, 0)
   assert.equal(result.summary.mainClose.eventId, '6')
+  const { spaceId, mainKey: repoKey, mainNumber: number } = result.summary
+  const record = { spaceId, repoKey, number }
+  const receipt = deriveLedgerCloseReceipt({ record, mainSettleStore: scene.store })
+  assert.equal(receipt?.actorLogin, 'alice')
+  const event = { event: 'closed', id: '6', actorLogin: 'alice', createdAt: NOW }
+  const check = update => classifyClose({ key: repoKey + '#' + number, current: { closedAt: NOW }, events: [{ ...event, ...update }], receipt })
+  assert.equal(check({}).source, 'hive-receipt')
+  for (const update of [{ id: '7' }, { actorLogin: 'bob' }, { event: 'reopened' }]) assert.equal(check(update).severity, 'pause')
+  for (const update of [{ receipts: [] }, { mainCloseAttempt: null }, { spaceId: 'other' }, { mainNumber: number + 1 },
+    { status: 'pending' }, { mainClose: { ...result.summary.mainClose, actor: undefined } }]) {
+    const mainSettleStore = { getSummary: () => ({ ...result.summary, ...update }) }
+    assert.equal(deriveLedgerCloseReceipt({ record, mainSettleStore }), null)
+  }
 })
 
 test('closed delivery of an old source set does not settle after adding a member of the same repository', async () => {
   const scene = await settleScene()
   const original = scene.intakeStore.getTakeover()
   const trusted = planTrusted(['github.com/acme-org/service', 'github.com/acme-org/service'])
-  scene.intakeStore.getTakeover = () => ({ ...original, ...trusted })
+  scene.intakeStore.getTakeover = ({ number } = {}) => ({ ...scene.intakeFor(Number(number) || 60, trusted) })
   const result = await scene.settle()
   assert.equal(result.settled, false)
   assert.equal(result.remainingReasons['github.com/acme-org/service'], 'CANDIDATE_EVIDENCE_STALE')
@@ -379,7 +450,7 @@ function mergeAdapterStub(scene) {
   }
 }
 
-async function deliveryScene({ trustedNow, candidateOverrides = {}, reviewOverrides = {} }) {
+async function deliveryScene({ trustedNow, candidateOverrides = {}, reviewOverrides = {}, preapproved = true }) {
   const store = openMainSettleStore(tempStorePath())
   const checkout = fs.mkdtempSync(path.join(os.tmpdir(), 'hive-main-settle-ws-'))
   const space = spaceBinding('github.com/acme-org/service', checkout)
@@ -391,7 +462,7 @@ async function deliveryScene({ trustedNow, candidateOverrides = {}, reviewOverri
     sources: [{ issueKey: 'github.com/acme-org/service#61', executionId: 'exec-61', reviewId: 'review-61', candidateCommit: SHA_A, changedFiles: ['a.js'] }],
     ...candidateOverrides,
   })
-  store.approve(approvalInput())
+  if (preapproved) store.approve(approvalInput())
   const scene = { store, space, intake, authenticateCalls: 0, prReads: 0, mergeCalls: 0 }
   const review = {
     id: 'review-61', spaceId: 'space-1', issueKey: 'github.com/acme-org/service#61', executionId: 'exec-61',
@@ -502,4 +573,94 @@ test('resolveMainTarget requires a real session, the recorded main session and w
   assert.throws(() => resolveMainTarget({ store, intakeStore, workspaceRegistry, agent: { session: {} }, reference: 'acme-org/service#60' }), error => error.code === 'SESSION_REQUIRED')
   assert.throws(() => resolveMainTarget({ store, intakeStore, workspaceRegistry, agent: { session: { id: 'session-other', header: { cwd: checkout } } }, reference: 'acme-org/service#60' }), error => error.code === 'MAIN_SESSION_MISMATCH')
   assert.throws(() => resolveMainTarget({ store, intakeStore, workspaceRegistry: { get: () => ({ path: checkout, sessionIds: [] }) }, agent, reference: 'acme-org/service#60' }), error => error.code === 'WORKSPACE_MISMATCH')
+})
+
+function jointFor(phase, jointId = 'J-' + phase) {
+  const jointSource = openJointSource({ agreementsFile: tempStorePath('joint-agreements.json'), evidenceFile: tempStorePath('joint-evidence.json') })
+  const agreement = jointSource.registerAgreement({
+    spaceId: 'space-1', mainKey: 'github.com/acme-org/service', mainNumber: 60,
+    jointId, summary: phase + ' 联验', repos: ['github.com/acme-org/service'], phase,
+  })
+  return { jointSource, agreement }
+}
+
+test('approveRepoDelivery and deliverApprovedRepo wait for missing pre-merge evidence before any remote write path', async () => {
+  const { jointSource } = jointFor('pre-merge')
+  const approvalScene = await deliveryScene({ trustedNow: planTrusted(['github.com/acme-org/service']), preapproved: false })
+  approvalScene.args.jointSource = jointSource
+  approvalScene.args.exec = async () => ({ stdout: SHA_T1 + '\n' })
+  approvalScene.args.candidateCommit = SHA_A
+  approvalScene.args.userTurn = { sessionId: 'session-main-1', seq: 1, at: NOW, text: '批准交付 main=github.com/acme-org/service#60 repo=github.com/acme-org/service candidate=' + SHA_A }
+  const refused = await approveRepoDelivery(approvalScene.args).catch(error => error)
+  assert.equal(refused.code, 'JOINT_EVIDENCE_REQUIRED')
+  assert.match(refused.message, /J-pre-merge/)
+  assert.equal(approvalScene.scene.authenticateCalls, 0)
+  assert.equal(approvalScene.scene.prReads, 0)
+  assert.equal(approvalScene.scene.mergeCalls, 0)
+
+  const delivery = await deliveryScene({ trustedNow: planTrusted(['github.com/acme-org/service']) })
+  delivery.args.jointSource = jointSource
+  const blocked = await deliverApprovedRepo(delivery.args).catch(error => error)
+  assert.equal(blocked.code, 'JOINT_EVIDENCE_REQUIRED')
+  assert.equal(delivery.scene.authenticateCalls, 0)
+  assert.equal(delivery.scene.mergeCalls, 0)
+})
+
+test('post-delivery joint pending does not block approval or delivery of an eligible repository', async () => {
+  const { jointSource } = jointFor('post-delivery')
+  const approvalScene = await deliveryScene({ trustedNow: planTrusted(['github.com/acme-org/service']), preapproved: false })
+  approvalScene.args.jointSource = jointSource
+  approvalScene.args.exec = async () => ({ stdout: SHA_T1 + '\n' })
+  approvalScene.args.candidateCommit = SHA_A
+  approvalScene.args.userTurn = { sessionId: 'session-main-1', seq: 1, at: NOW, text: '批准交付 main=github.com/acme-org/service#60 repo=github.com/acme-org/service candidate=' + SHA_A }
+  const approved = await approveRepoDelivery(approvalScene.args)
+  assert.equal(approved.record.approval.candidateCommit, SHA_A)
+  assert.equal(approvalScene.scene.authenticateCalls, 1)
+
+  const delivery = await deliveryScene({ trustedNow: planTrusted(['github.com/acme-org/service']) })
+  delivery.args.jointSource = jointSource
+  const passedGate = await deliverApprovedRepo(delivery.args)
+  assert.equal(passedGate.reason, 'PR_STATE_UNKNOWN')
+  assert.equal(delivery.scene.authenticateCalls, 1)
+  assert.equal(delivery.scene.mergeCalls, 0)
+})
+
+test('settlement stays open for pending post-delivery evidence and closes only after current-candidate proof arrives', async () => {
+  const { jointSource } = jointFor('post-delivery')
+  const scene = await settleScene()
+  scene.summary.closeSealAt = null
+  scene.summary.closeWatermark = null
+  scene.store.saveSummary(scene.summary)
+  scene.settle = () => settleMainIssue({
+    space: scene.space, intake: scene.intake, intakeStore: scene.intakeStore, candidateStore: scene.candidateStore, mainSettleStore: scene.store,
+    mergeAdapter: scene.mergeAdapter, issueAdapter: scene.issueAdapter, jointSource,
+  })
+  const held = await scene.settle()
+  assert.equal(held.settled, false)
+  assert.equal(held.remainingReasons['github.com/acme-org/service'], 'joint-post-delivery-pending')
+  assert.equal(scene.issue.closeCount, 0)
+
+  jointSource.recordEvidence({
+    spaceId: 'space-1', mainKey: 'github.com/acme-org/service', mainNumber: 60, jointId: 'J-post-delivery',
+    repoKey: 'github.com/acme-org/service', command: 'node scripts/joint-post-check.mjs', exitCode: 0, commit: SHA_A,
+    summary: 'actual post-delivery pass',
+  })
+  const settled = await scene.settle()
+  assert.equal(settled.settled, true)
+  assert.equal(scene.issue.closeCount, 1)
+})
+
+test('settlement refuses to close when pre-merge joint evidence is missing for a delivered candidate', async () => {
+  const { jointSource } = jointFor('pre-merge')
+  const scene = await settleScene()
+  scene.summary.closeSealAt = null
+  scene.summary.closeWatermark = null
+  scene.store.saveSummary(scene.summary)
+  const result = await settleMainIssue({
+    space: scene.space, intake: scene.intake, intakeStore: scene.intakeStore, candidateStore: scene.candidateStore, mainSettleStore: scene.store,
+    mergeAdapter: scene.mergeAdapter, issueAdapter: scene.issueAdapter, jointSource,
+  })
+  assert.equal(result.settled, false)
+  assert.equal(result.remainingReasons['github.com/acme-org/service'], 'joint-pre-merge-pending')
+  assert.equal(scene.issue.closeCount, 0)
 })

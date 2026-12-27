@@ -95,8 +95,8 @@ async function main() {
     const unused = makeRepo(path.join(temp, 'repos/unused-tool'), UNUSED)
     const stateDir = path.join(temp, 'hive-state')
     const store = openHiveStore(path.join(stateDir, 'spaces.json'))
-    const created = store.createSpace({ name: '迭代协调演示空间', homeRepoMode: true })
-    store.enableHomeRepo({
+    const created = store.createSpace({ name: '迭代协调演示空间', multiRepoMode: true })
+    store.enableMultiRepo({
       spaceId: created.id,
       workspace: { id: 'ws-coord', path: coord.dir, title: 'hive-coord' },
       repoFacts: repoFacts(coord.dir, COORD),
@@ -107,7 +107,7 @@ async function main() {
       repoFacts: repoFacts(service.dir, SERVICE),
     })
     const space = store.getSpace(created.id)
-    const coordOwner = space.homeRepo.owner
+    const coordOwner = space.coordinationRepo.owner
     const serviceOwner = space.businessRepos[0].owner
 
     const fixtures = new Map([
@@ -162,8 +162,8 @@ async function main() {
     const common = (text, refs = references) => ({ listSpaces: () => store.listSpaces(), workspaceRegistry, agent: makeAgent(text), spaceId: space.id, references: refs, readIssue })
 
     check('C01', 'Two repositories are really bound in the isolated Hive store and every owner session is still null',
-      space.homeRepoMode && space.businessRepos.length === 1 && coordOwner.sessionId === null && serviceOwner.sessionId === null,
-      { homeRepo: space.homeRepo.workspacePath, businessRepo: space.businessRepos[0].workspacePath, coordOwner: coordOwner.sessionId, serviceOwner: serviceOwner.sessionId })
+      space.multiRepoMode && space.businessRepos.length === 1 && coordOwner.sessionId === null && serviceOwner.sessionId === null,
+      { coordinationRepo: space.coordinationRepo.workspacePath, businessRepo: space.businessRepos[0].workspacePath, coordOwner: coordOwner.sessionId, serviceOwner: serviceOwner.sessionId })
 
     const discussion = await executeCoordinateIteration(common(discussionText))
     const plan = discussion.plan
@@ -241,7 +241,7 @@ async function main() {
       mode: 'isolated planner demo (real store + real Git repos + real coordination module; fixture issue reads and workspace registry; no Host, model or owner session)',
       checks,
       failures,
-      space: { id: space.id, homeRepo: space.homeRepo.workspacePath, businessRepos: space.businessRepos.map(item => item.workspacePath), ownerSessionIds: [coordOwner.sessionId, serviceOwner.sessionId] },
+      space: { id: space.id, coordinationRepo: space.coordinationRepo.workspacePath, businessRepos: space.businessRepos.map(item => item.workspacePath), ownerSessionIds: [coordOwner.sessionId, serviceOwner.sessionId] },
       outputs: {
         first: { planId: plan.planId, participants: plan.participants.map(item => ({ repoKey: item.repoKey, ownerId: item.owner.id, issueKeys: item.issueKeys })), dispatch: plan.dispatch, businessChange: plan.businessChanges[0], notifications: plan.notifications },
         second: { planId: second.plan.planId, dispatch: second.plan.dispatch },

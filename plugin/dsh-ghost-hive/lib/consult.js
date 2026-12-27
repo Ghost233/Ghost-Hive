@@ -10,17 +10,19 @@
 // - Non-waking status notices reuse native Agent.inject (next-step inbox).
 // - Consultations are investigation/advice only: they never take a formal ticket
 //   slot or modify the repository checkout; formal new work goes to the space manager.
-// - External memory is gated per space: no adapter-attested scope exists, so a
-//   managed owner session is always pinned to `off` (resolver plus verified
-//   override) and the consultation says long-term memory is degraded. Hive
-//   never implements a memory store of its own.
 
+import { isDeepStrictEqual } from 'node:util'
 import fs from 'node:fs'
 import { matchesBinding } from './workspace.js'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { allSpaceRepos, resolveRepository, repositoryKey } from './multi-repo.js'
-import { assessMemoryScope, memoryCharterText, memoryEnvelope, registerMemoryPolicyResolver } from './memory.js'
+import { ownerCharterRoleLines, OWNER_ROLE_GUIDANCE_VERSION } from './owner/role-guidance.js'
+import { resolveOwnerConfigTarget, spaceLifecycleOf } from './store.js'
+import { isBusinessRepo } from './standalone/model.js'
+import { describeSessionRoles, resolveCurrentRoleSession, ticketRef, findRequestEvidence, findReplyEvidence, classifyInFlight, sameTicketReference } from './routing/index.js'
+
+const isNonEmptyString = value => typeof value === 'string' && value.trim() !== ''
 
 export class ConsultError extends Error {
   constructor(code, message) {
@@ -31,7 +33,9 @@ export class ConsultError extends Error {
 }
 
 const STATUS_KIND = 'hive-status'
-const MAX_QUESTION_CHARS = 4000
+// Per-repository plan handoffs carry per-issue scope plus the receipt contract, so the
+// existing consultation channel accepts a larger structured handoff (still bounded).
+const MAX_QUESTION_CHARS = 32000
 
 function messageText(message) {
   const content = message?.content
@@ -76,7 +80,7 @@ function ownerProfile(owner) {
   }
 }
 
-function ownerCharterMessage(space, repo, profile, memory) {
+function ownerCharterMessage(space, repo, profile) {
   const charter = {
     spaceId: space.id,
     ownerId: repo.owner.id,
@@ -90,11 +94,15 @@ function ownerCharterMessage(space, repo, profile, memory) {
     workspaceId: repo.workspaceId,
     devBranch: repo.devBranch?.name ?? null,
     formalSlotUsed: false,
-    memory: memoryEnvelope(memory.assessment, memory.enforcement),
+    roleSkill: 'hive-repo-owner',
+    roleGuidanceVersion: OWNER_ROLE_GUIDANCE_VERSION,
   }
   const duty = profile.responsibility || '回答需求与技术咨询、分析模块边界与测试策略；可委派临时子代理做只读调查。'
   const supplement = profile.supplement ? `\n补充提示：${profile.supplement}` : ''
-  const text = `[HIVE-OWNER-CHARTER] ${JSON.stringify(charter)}\n你是仓库「${repo.repoName}」的永久负责人（同一原生会话），显示名「${profile.displayName}」。职责：${duty}${supplement}\n不直接承担正式开发、不修改主检出、不占用正式工单名额；正式新增开发工作须交空间总管通过 GitHub Issue 接管。${memoryCharterText(memory.assessment, memory.enforcement)}答复每条咨询时单独输出一行 HIVE-REPLY {"consultId":"...","answer":"..."}。`
+  const standaloneDuty = isBusinessRepo(space, repo)
+    ? '本仓独立单可经用户明确指令交办：你可在本仓工作区接管该单，以业务仓负责人身份管理并发起独立审查，结果回到你；无需协调主单，不接替空间主管，也不取得其他仓库操作权。其他正式新增开发工作仍须交空间总管通过 GitHub Issue 接管。'
+    : '正式新增开发工作须交空间总管通过 GitHub Issue 接管。'
+  const text = `[HIVE-OWNER-CHARTER] ${JSON.stringify(charter)}\n你是仓库「${repo.repoName}」的永久负责人（同一原生会话），显示名「${profile.displayName}」。职责：${duty}${supplement}\n不直接承担正式开发、不修改主检出、不占用正式工单名额；${standaloneDuty}\n${ownerCharterRoleLines().join('\n')}\n答复每条咨询时单独输出一行 HIVE-REPLY {"consultId":"...","answer":"..."}。`
   return noticeMessage(
     [{ type: 'text', text }],
     { kind: STATUS_KIND, form: 'notice', summary: `Hive 负责人身份与咨询边界：${repo.repoName}` },
@@ -105,7 +113,7 @@ function ownerCharterMessage(space, repo, profile, memory) {
 // the workspace bound to this space. Used by consultations and owner config.
 export function assertSourceWorkspace(ctx, space, fromSessionId) {
   if (!fromSessionId) throw new ConsultError('INVALID_SOURCE', '缺少原生调用会话身份，无法确认来源工作区。')
-  const primary = space.homeRepoMode ? space.homeRepo : space.repo
+  const primary = space.multiRepoMode ? space.coordinationRepo : space.repo
   if (!primary) throw new ConsultError('SPACE_NOT_BOUND', `空间「${space.name}」尚未绑定工作区。`)
   const sourceWorkspace = ctx.workspaceRegistry.list().find(item => Array.isArray(item.sessionIds) && item.sessionIds.includes(fromSessionId))
   if (!sourceWorkspace) throw new ConsultError('UNKNOWN_SOURCE_WORKSPACE', `发起会话未登记在任何原生工作区：${fromSessionId}`)
@@ -134,19 +142,50 @@ async function isOwnerDescendant(ctx, ownerSessionId, fromSessionId) {
   return false
 }
 
-// Authorize an owner-config edit before any store mutation. A normal native
-// Session in the bound workspace may edit; the owner itself and any of its
-// subagent descendants may not.
-export async function assertOwnerConfigSource({ ctx, space, fromSessionId }) {
-  const primary = space?.homeRepoMode ? space?.homeRepo : space?.repo
-  if (!primary?.owner) throw new ConsultError('SPACE_NOT_BOUND', '空间尚未绑定工作区，无法配置负责人。')
-  if (!fromSessionId) throw new ConsultError('INVALID_SOURCE', '缺少原生调用会话身份，无法确认来源工作区。')
-  if (primary.owner.sessionId === fromSessionId) {
-    throw new ConsultError('OWNER_SELF_CONFIG', '负责人不能修改自身配置，避免自调用循环。')
+// Authorize an owner-config edit before any store mutation. Target selection is
+// shared with the store mutation. Ordinary sessions in the coordination
+// workspace may configure any bound repository; ordinary sessions in a business
+// workspace may edit only that repository. Cross-space sources, managed owner
+// Sessions, and owner descendants are refused.
+export async function assertOwnerConfigSource({ ctx, space, fromSessionId, ownerHandoverStore = null, repository, workspaceId }) {
+  const repos = allSpaceRepos(space ?? {})
+  const primary = space?.multiRepoMode ? space?.coordinationRepo : space?.repo
+  if (!primary || repos.length === 0) throw new ConsultError('SPACE_NOT_BOUND', '空间尚未绑定工作区，无法配置负责人。')
+  if (repository === undefined && workspaceId === undefined && !primary.owner) {
+    throw new ConsultError('OWNER_NOT_APPLICABLE', '协调仓库不设负责人，不能修改负责人配置。')
   }
-  assertSourceWorkspace(ctx, space, fromSessionId)
-  if (await isOwnerDescendant(ctx, primary.owner.sessionId, fromSessionId)) {
-    throw new ConsultError('OWNER_DESCENDANT_CONFIG', '负责人的下层执行者不能修改负责人配置。')
+  if (ownerHandoverStore) {
+    const roles = describeSessionRoles({ store: { getSpace: () => space }, ownerHandoverStore, space, sessionId: fromSessionId })
+    if (roles.current.length === 0 && roles.retired.some(item => item.kind === 'owner')) {
+      throw new ConsultError('ROLE_RETIRED', '原负责人已交接，不能再以负责人身份修改配置或发起新业务请求。')
+    }
+  }
+  if (!fromSessionId) throw new ConsultError('INVALID_SOURCE', '缺少原生调用会话身份，无法确认来源工作区。')
+  let target
+  try { target = resolveOwnerConfigTarget(space, { repository, workspaceId }) } catch (error) {
+    throw new ConsultError(error?.code ?? 'INVALID_OWNER_SETTINGS', error?.message ?? '负责人目标无效。')
+  }
+  for (const repo of repos) {
+    if (repo.owner?.sessionId === fromSessionId) {
+      throw new ConsultError('OWNER_SELF_CONFIG', '负责人不能修改自身或同空间其他负责人的配置，避免自调用循环。')
+    }
+  }
+  for (const repo of repos) {
+    if (await isOwnerDescendant(ctx, repo.owner?.sessionId, fromSessionId)) {
+      throw new ConsultError('OWNER_DESCENDANT_CONFIG', '负责人的下层执行者不能修改负责人配置。')
+    }
+  }
+  const workspaces = ctx.workspaceRegistry?.list?.() ?? []
+  const sourceWorkspace = workspaces.find(item => Array.isArray(item.sessionIds) && item.sessionIds.includes(fromSessionId))
+  if (!sourceWorkspace) throw new ConsultError('UNKNOWN_SOURCE_WORKSPACE', `发起会话未登记在任何原生工作区：${fromSessionId}`)
+  const sourceRepo = repos.find(repo => matchesBinding(ctx.workspaceRegistry, sourceWorkspace, repo))
+  if (!sourceRepo) {
+    throw new ConsultError('SOURCE_WORKSPACE_MISMATCH', `发起会话所属工作区 ${sourceWorkspace.id} 不是空间「${space.name}」的绑定工作区；跨空间/跨仓授权尚未启用。`)
+  }
+  const coordination = space.multiRepoMode ? space.coordinationRepo : space.repo
+  if (coordination && matchesBinding(ctx.workspaceRegistry, sourceWorkspace, coordination)) return
+  if (sourceRepo.workspaceId !== target.workspaceId) {
+    throw new ConsultError('SOURCE_WORKSPACE_MISMATCH', `发起会话所属业务仓工作区 ${sourceWorkspace.id} 只能配置本仓负责人，不能改写目标仓库 ${target.workspaceId}。`)
   }
 }
 
@@ -161,33 +200,102 @@ function validateLedger(ledger) {
   return ledger
 }
 
-export function createConsultService({ ctx, store, stateDir, assertCoordinator = null, memoryServiceProvider = () => null, memoryAdapter = null }) {
+function replyEnvelope(reply, consultRecord, replyId, replyRequestId) {
+  return '[HIVE-CONSULT-REPLY] ' + JSON.stringify({
+    replyId,
+    replyRequestId,
+    consultId: reply.consultId,
+    originRequestId: consultRecord?.ownerRequestId ?? `hive:consult:${reply.consultId}`,
+    spaceId: reply.spaceId,
+    question: reply.question,
+    ticket: reply.ticket,
+    answer: reply.answer,
+    fromSessionId: reply.fromSessionId,
+    toSessionId: reply.toSessionId,
+    ownerEventSeq: reply.ownerEventSeq,
+    ...(reply.planReceipt ? { planReceipt: structuredClone(reply.planReceipt) } : {}),
+  })
+}
+
+// Native queued prompts use source.kind=user too. Exclude exactly one observed
+// message per durable delivery, never a prefix, an entire turn or a session.
+export function withoutConsultDeliveries(events, ledger, sessionId, spaceId) {
+  if (!ledger || !Array.isArray(events)) return events
+  const sent = new Map()
+  for (const row of Object.values(ledger.consults ?? {})) {
+    if (row?.delivered !== true || (spaceId && row.spaceId !== spaceId)) continue
+    if (row.ownerRequestId !== `hive:consult:${row.consultId}` || !row.envelope) continue
+    sent.set(row.ownerRequestId, { target: row.ownerSessionId, text: row.envelope })
+  }
+  for (const reply of Object.values(ledger.replies ?? {})) {
+    const row = ledger.consults?.[reply?.consultId]
+    if (!row || row.delivered !== true || reply.routed !== true || reply.status !== 'routed-to-origin'
+      || row.spaceId !== reply.spaceId || (spaceId && row.spaceId !== spaceId)
+      || reply.fromSessionId !== row.ownerSessionId || reply.toSessionId !== row.fromSessionId
+      || !Number.isSafeInteger(reply.ownerEventSeq) || reply.replyRequestId !== `hive:${reply.replyId}`) continue
+    sent.set(reply.replyRequestId, { target: reply.toSessionId, text: replyEnvelope(reply, row, reply.replyId, reply.replyRequestId) })
+  }
+  return withoutQueuedDeliveries(events, sent, sessionId)
+}
+
+export function withoutQueuedDeliveries(events, sent, sessionId) {
+  const queued = new Map()
+  return events.filter(event => {
+    const target = event?.sessionId ?? sessionId
+    if (!target || (sessionId && sessionId !== target) || !Number.isSafeInteger(event.seq)) return true
+    if (event.type === 'agent/inbox/spliced' && Array.isArray(event.data?.inserted)) {
+      for (const message of event.data.inserted) {
+        const delivery = sent.get(message?.source?.rpcId)
+        if (delivery?.target === target && message.id && message.content?.length === 1
+          && message.content[0]?.type === 'text' && (delivery.matches ? delivery.matches(message.content[0].text) : message.content[0].text === delivery.text)) {
+          queued.set(message.id, { seq: event.seq, message })
+        }
+      }
+    }
+    if (event.type !== 'user/message' || event.data?.source?.kind !== 'user') return true
+    const id = event.data.source.rpcId
+    const entry = queued.get(event.data.id)
+    if (sent.get(id)?.target !== target || !entry || entry.seq >= event.seq || !isDeepStrictEqual(entry.message, event.data)) return true
+    const proof = sent.get(id)
+    if (proof.inboxSeq !== undefined && proof.inboxSeq !== entry.seq) return true
+    if (proof.userSeq !== undefined && proof.userSeq !== event.seq) return true
+    if (proof.after !== undefined && !(entry.seq > proof.after && event.seq <= proof.through)) return true
+    sent.delete(id)
+    return false
+  })
+}
+
+export function createConsultService({ ctx, store, stateDir, coalesce = null, assertCoordinator = null, resolveManagerClaim = null, ownerHandoverStore = null, managerHandoverStore = null, intakeStore = null, executionStore = null, onReplyRouted = null, assertSpaceActive = null }) {
+  function assertSpaceCanConsult(space) {
+    if (spaceLifecycleOf(space) !== 'active' || (typeof assertSpaceActive === 'function' && assertSpaceActive(space.id) !== true)) {
+      throw new ConsultError('SPACE_INACTIVE', `空间「${space.name}」未处于 active 状态或 Hive 生命周期门禁未开放，拒绝发起负责人咨询。`)
+    }
+  }
   fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 })
   const ledgerPath = path.join(stateDir, 'consults.json')
   let ledger = fs.existsSync(ledgerPath)
     ? validateLedger(JSON.parse(fs.readFileSync(ledgerPath, 'utf8')))
-    : { version: 1, consults: {}, replies: {}, notices: {}, orphanReplies: [], ownerCharters: {}, memory: {} }
-  if (ledger.memory === undefined || ledger.memory === null) ledger.memory = {}
+    : { version: 1, consults: {}, replies: {}, notices: {}, orphanReplies: [], ownerCharters: {} }
   if (!fs.existsSync(ledgerPath)) persist()
 
-  function persist() {
+  function persist(value = ledger) {
     const temp = `${ledgerPath}.${process.pid}.tmp`
-    fs.writeFileSync(temp, JSON.stringify(ledger, null, 2) + '\n', { mode: 0o600 })
+    fs.writeFileSync(temp, JSON.stringify(value, null, 2) + '\n', { mode: 0o600 })
     fs.renameSync(temp, ledgerPath)
   }
 
   const ownerSessions = new Map()
   const ownerSpaceBySession = new Map()
   const ownerRepoBySession = new Map()
-  let ownerMappingVersion = 0
   function rememberOwnerSession(sessionId, spaceId, repo = null) {
     if (repo) ownerRepoBySession.set(sessionId, repositoryKey(repo))
-    if (ownerSpaceBySession.get(sessionId) === spaceId) return
     ownerSpaceBySession.set(sessionId, spaceId)
-    ownerMappingVersion += 1
   }
-  function primaryMemoryRepo(space) {
-    return space.repo ?? space.homeRepo ?? allSpaceRepos(space)[0] ?? null
+  function forgetOwnerSession(sessionId) {
+    const id = String(sessionId ?? '')
+    ownerSessions.delete(id)
+    ownerSpaceBySession.delete(id)
+    ownerRepoBySession.delete(id)
   }
   for (const space of store.listSpaces()) {
     for (const repo of allSpaceRepos(space)) {
@@ -216,149 +324,7 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
     enqueue(work).catch(err => { if (err?.code !== 'CLEARED') ctx.logger.warn('dsh-ghost-hive consult: ' + (err?.stack ?? err)) })
   }
 
-  function currentMemoryService() {
-    // Resolved lazily: the optional memory plugin may mount after Hive.
-    return typeof memoryServiceProvider === 'function' ? memoryServiceProvider() : memoryServiceProvider
-  }
 
-  let policyResolver = null
-  // Overrides Hive wrote (or found) per owner session, so scope exit can restore
-  // the previous own policy instead of leaving an off override behind.
-  const enforcedOverrides = new Map()
-  // Managed owner sessions are always `off`: there is no adapter-attested scope,
-  // and a previous ledger value must never relax this after a restart. Ordinary
-  // sessions are left untouched.
-  function resolveOwnerPolicy(sessionId) {
-    return ownerSpaceBySession.has(String(sessionId ?? '')) ? 'off' : 'normal'
-  }
-  // policy.mjs getOwnPolicy checks overrides BEFORE resolvers, so an existing
-  // normal/read-only override for the owner would mask the resolver's off.
-  // Verify the effective policy and, when needed, use the plugin's own
-  // setSessionPolicy, verifying the result took effect.
-  function enforceOwnerPolicies(memoryService) {
-    const ownerIds = [...ownerSpaceBySession.keys()]
-    if (ownerIds.length === 0) return { applied: true, via: policyResolver?.via ?? null, mode: 'resolver' }
-    if (typeof memoryService.getSessionPolicy !== 'function') {
-      return { applied: false, via: policyResolver?.via ?? null, mode: 'degraded', error: '记忆服务无法读取实际会话策略，不能确认 off 生效' }
-    }
-    const blocked = []
-    let overridden = 0
-    for (const sessionId of ownerIds) {
-      let effective
-      try { effective = memoryService.getSessionPolicy(sessionId) } catch (error) { blocked.push({ sessionId, error: String(error?.message ?? error) }); continue }
-      if (effective === 'off') continue
-      if (typeof memoryService.setSessionPolicy !== 'function') { blocked.push({ sessionId, effective, error: '不支持 setSessionPolicy' }); continue }
-      if (!enforcedOverrides.has(sessionId)) {
-        const previous = typeof memoryService.getOwnSessionPolicy === 'function'
-          ? memoryService.getOwnSessionPolicy(sessionId)
-          : memoryService.getPolicySnapshot?.()?.overrides?.[sessionId] ?? null
-        enforcedOverrides.set(sessionId, previous ?? null)
-      }
-      let returned
-      try { returned = memoryService.setSessionPolicy(sessionId, 'off') } catch (error) { blocked.push({ sessionId, effective, error: String(error?.message ?? error) }); continue }
-      let after
-      try { after = memoryService.getSessionPolicy(sessionId) } catch (error) { blocked.push({ sessionId, effective, error: String(error?.message ?? error) }); continue }
-      if (after !== 'off') blocked.push({ sessionId, effective, returned, after, error: '覆盖后实际策略仍不是 off' })
-      else overridden += 1
-    }
-    if (blocked.length > 0) {
-      return { applied: false, via: policyResolver?.via ?? null, mode: 'degraded', error: blocked.map(item => `${item.sessionId}: ${item.error}`).join('; '), blocked }
-    }
-    const via = [policyResolver?.applied ? 'registerPolicyResolver' : null, overridden > 0 ? 'setSessionPolicy' : null].filter(Boolean).join('+') || null
-    return { applied: true, via, mode: 'enforced', overridden }
-  }
-  function ensureMemoryEnforcement() {
-    const memoryService = currentMemoryService()
-    if (!memoryService) return { applied: false, via: null, mode: 'unavailable' }
-    if (!(policyResolver?.service === memoryService && policyResolver.applied && policyResolver.version === ownerMappingVersion)) {
-      // A changed owner map needs a fresh registration so the plugin re-evaluates
-      // live agents and (re)installs its policy guard for the new owner session.
-      if (policyResolver?.dispose) { try { policyResolver.dispose() } catch { /* ignore */ } }
-      const registered = registerMemoryPolicyResolver({ memoryService, resolve: resolveOwnerPolicy })
-      policyResolver = { service: memoryService, version: ownerMappingVersion, ...registered }
-    }
-    const enforced = enforceOwnerPolicies(memoryService)
-    return {
-      ...enforced,
-      ...(policyResolver?.applied ? { resolverApplied: true } : { resolverApplied: false, resolverError: policyResolver?.error ?? null }),
-    }
-  }
-
-  // Disposer follows the Hive plugin scope: restore any own policy Hive changed.
-  if (typeof ctx.effect === 'function') {
-    ctx.effect(() => () => {
-      if (policyResolver?.dispose) { try { policyResolver.dispose() } catch { /* ignore */ } }
-      policyResolver = null
-      const memoryService = currentMemoryService()
-      if (memoryService) {
-        for (const [sessionId, previous] of enforcedOverrides) {
-          try {
-            if (previous === null) memoryService.clearSessionPolicy?.(sessionId)
-            else memoryService.setSessionPolicy?.(sessionId, previous)
-          } catch { /* best effort on scope exit */ }
-        }
-      }
-      enforcedOverrides.clear()
-    }, 'dsh-ghost-hive.memoryPolicy()')
-  }
-
-  // One decision per consultation: diagnose the external memory plugin's
-  // workspace configuration, require adapter-attested scope, then enforce the
-  // owner session policy through the plugin's own service. Kept in the ledger
-  // so the choice is auditable later. Fails closed when a mounted memory plugin
-  // cannot be constrained, so no turn can recall a shared user root.
-  const spaceMemoryState = {} // spaceId -> { adapterRecall: boolean, verdict, lastRecall }
-
-  async function evaluateSpaceMemory(space, { sessionId = null, writeLedger = true, repo = null, opEpoch = epoch } = {}) {
-    const memoryService = currentMemoryService()
-    const targetRepo = repo ?? primaryMemoryRepo(space)
-    const workspacePath = targetRepo?.workspacePath ?? process.cwd()
-    let assessment = assessMemoryScope({ workspacePath, memoryService })
-    if (memoryAdapter && assessment.verdict !== 'memory-disabled') {
-      const adapterScope = memoryAdapter.configured ? await memoryAdapter.statusForSpace(space) : { verdict: 'unconfigured' }
-      assessment = assessMemoryScope({ workspacePath, memoryService, adapterScope })
-    }
-    assertCurrentEpoch(opEpoch)
-    if (sessionId) rememberOwnerSession(sessionId, space.id, targetRepo)
-    let enforcement = { applied: false, via: null, mode: assessment.policyMode }
-    if (assessment.policyMode) {
-      // ensureMemoryEnforcement verifies the EFFECTIVE policy (override included)
-      // and fails closed when the official plugin policy cannot be pinned to off.
-      const enforced = ensureMemoryEnforcement()
-      enforcement = { applied: enforced.applied === true, via: enforced.via ?? null, mode: assessment.policyMode }
-      if (!enforced.applied) enforcement.error = [enforced.error, enforced.resolverError].filter(Boolean).join('; ') || '无法确认负责人会话记忆策略为 off'
-    } else if (assessment.adapterRecall === true) {
-      // No official plugin mounted: nothing to configure on it; the adapter is
-      // the verified memory path.
-      enforcement = { applied: true, via: 'hive-memory-adapter', mode: assessment.policyMode }
-    }
-    const record = {
-      at: new Date().toISOString(),
-      verdict: assessment.verdict,
-      isolation: assessment.isolation,
-      adapterRecall: assessment.adapterRecall === true,
-      policyMode: assessment.policyMode,
-      policyApplied: enforcement.applied === true,
-      policyVia: enforcement.via ?? null,
-      ...(enforcement.error ? { policyError: enforcement.error } : {}),
-      reason: assessment.reason,
-      ...(assessment.adapterScope ? { adapterScope: assessment.adapterScope, scopeProbes: assessment.scopeProbes ?? null } : {}),
-      diagnosticPeerId: assessment.diagnosticPeerId,
-      diagnosticRecallPeerScope: assessment.diagnosticRecallPeerScope,
-      sharedUserRootRisk: assessment.sharedUserRootRisk,
-      configFiles: assessment.configFiles,
-    }
-    spaceMemoryState[space.id] = { ...(spaceMemoryState[space.id] ?? {}), adapterRecall: record.adapterRecall && record.policyApplied === true, verdict: record.verdict, at: record.at, ...(assessment.adapterScope ? { peerId: assessment.adapterScope.peerId } : {}) }
-    if (writeLedger) {
-      ledger.memory[space.id] = record
-      persist()
-    }
-    if (assessment.policyMode && enforcement.applied !== true) {
-      throw new ConsultError('MEMORY_POLICY_UNAVAILABLE', `无法将负责人会话的记忆策略设为 ${assessment.policyMode}：${enforcement.error ?? '未知原因'}。已停止可能召回共享根记忆的咨询路径。`)
-    }
-    return { assessment, enforcement, record }
-  }
-  const memoryDecision = (space, sessionId, repo, opEpoch) => evaluateSpaceMemory(space, { sessionId, writeLedger: true, repo, opEpoch })
 
   async function ensureLiveAgent(sessionId) {
     const live = ctx.agents.get(sessionId)
@@ -371,11 +337,16 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
 
   /**
    * Pick the repo whose owner is consulted. Single-repo spaces keep the sole repo;
-   * Home Repo spaces require an explicit workspaceId/owner-repo selector resolved
+   * multi-repo spaces require an explicit workspaceId/owner-repo selector resolved
    * against this space's own bindings, never another space's.
    */
+  function requireTargetOwner(repo) {
+    if (repo.owner) return repo
+    const label = repo.repoName ?? repo.displayName ?? repo.workspaceId
+    throw new ConsultError('OWNER_NOT_CONFIGURED', `仓库「${label}」缺少有效负责人登记，无法咨询。`)
+  }
   function targetRepo(space, selector) {
-    if (!space.homeRepoMode) {
+    if (!space.multiRepoMode) {
       if (!space.repo) throw new ConsultError('SPACE_NOT_BOUND', `空间「${space.name}」尚未绑定工作区，请先执行 hive_bind_workspace。`)
       if (typeof selector === 'string' && selector.trim() !== '') {
         const picked = resolveRepository(space, selector)
@@ -383,29 +354,34 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
           throw new ConsultError('TARGET_REPOSITORY_MISMATCH', `空间「${space.name}」仅绑定了 ${space.repo.displayName}，不能咨询其他仓库的负责人。`)
         }
       }
-      return space.repo
+      return requireTargetOwner(space.repo)
     }
     if (typeof selector !== 'string' || selector.trim() === '') {
-      throw new ConsultError('TARGET_REPOSITORY_REQUIRED', `Home Repo 空间「${space.name}」咨询负责人时必须指定仓库（workspaceId 或完整 owner/repo）。`)
+      throw new ConsultError('TARGET_REPOSITORY_REQUIRED', `多仓协作空间「${space.name}」咨询负责人时必须指定仓库（workspaceId 或完整 owner/repo）。`)
     }
-    return resolveRepository(space, selector)
+    const target = resolveRepository(space, selector)
+    if (target.workspaceId === space.coordinationRepo?.workspaceId) {
+      throw new ConsultError(target.owner === null ? 'REPO_OWNER_NOT_APPLICABLE' : 'TARGET_COORDINATION_REPOSITORY', `「${target.repoName ?? target.displayName ?? target.workspaceId}」是空间「${space.name}」的协调仓（主管工作区），没有可咨询的业务负责人；请显式指定一个业务仓库。`)
+    }
+    return requireTargetOwner(target)
   }
 
   // Re-inject the owner charter only when the persisted profile revision
   // changed. The ledger, not spaces.json, records what was applied so ordinary
-  // consultations never rewrite the space binding. Home Repo spaces key the
+  // consultations never rewrite the space binding. multi-repo spaces key the
   // ledger per repository workspace so each repository owner charter is
   // tracked separately.
-  async function applyOwnerCharter(space, repo, ownerSessionId, { strict, memory, opEpoch }) {
+  async function applyOwnerCharter(space, repo, ownerSessionId, { strict, opEpoch }) {
     const profile = ownerProfile(repo.owner)
     const charterKey = `${space.id}:${repo.workspaceId}`
     const applied = ledger.ownerCharters[charterKey]
-    if (applied?.ownerId === repo.owner.id && applied?.revision === profile.revision) return false
+    if (applied?.ownerId === repo.owner.id && applied?.revision === profile.revision && applied?.ownerSessionId === ownerSessionId
+      && applied.roleGuidanceVersion === OWNER_ROLE_GUIDANCE_VERSION) return false
     try {
       const agent = await ensureLiveAgent(ownerSessionId)
       assertCurrentEpoch(opEpoch)
-      agent.inject(ownerCharterMessage(space, repo, profile, memory))
-      ledger.ownerCharters[charterKey] = { ownerId: repo.owner.id, revision: profile.revision, appliedAt: new Date().toISOString() }
+      agent.inject(ownerCharterMessage(space, repo, profile))
+      ledger.ownerCharters[charterKey] = { ownerId: repo.owner.id, revision: profile.revision, roleGuidanceVersion: OWNER_ROLE_GUIDANCE_VERSION, ownerSessionId, appliedAt: new Date().toISOString() }
       persist()
       return true
     } catch (error) {
@@ -415,16 +391,208 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
     }
   }
 
+  function listOwnerConsultations({ spaceId, repositoryWorkspaceId } = {}) {
+    return Object.values(ledger.consults)
+      .filter(item => item.spaceId === spaceId && (!repositoryWorkspaceId || item.repositoryWorkspaceId === repositoryWorkspaceId))
+      .sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)))
+      .map(item => structuredClone(item))
+  }
+
+  function buildReassignedEnvelope(record, repo, ownerSessionId) {
+    const envelope = {
+      consultId: record.consultId,
+      spaceId: record.spaceId,
+      repoName: repo.repoName,
+      repositoryWorkspaceId: repo.workspaceId,
+      question: record.question,
+      ticket: record.ticket ?? null,
+      fromSessionId: record.fromSessionId,
+      fromLabel: record.fromLabel,
+      toSessionId: ownerSessionId,
+      ownerId: repo.owner.id,
+    }
+    record.envelope = '[HIVE-CONSULT-REQUEST] ' + JSON.stringify(envelope)
+  }
+
+  /** Preflight before the durable identity commit: an in-flight consult from another owner cannot be silently swept. */
+  function preflightOwnerSessionReassignment({ spaceId, repositoryWorkspaceId, fromSessionId, toSessionId } = {}) {
+    const space = store.getSpace(spaceId)
+    if (!space) throw new ConsultError('SPACE_NOT_FOUND', '空间不存在：' + spaceId)
+    const repo = allSpaceRepos(space).find(item => item.workspaceId === repositoryWorkspaceId)
+    if (!repo) throw new ConsultError('REPOSITORY_NOT_FOUND', '空间未绑定仓库工作区：' + repositoryWorkspaceId)
+    if (repo.owner?.sessionId !== fromSessionId) throw new ConsultError('OWNER_SESSION_CHANGED', '仓库负责人已变化，拒绝交接。')
+    if (!isNonEmptyString(toSessionId) || toSessionId === fromSessionId) throw new ConsultError('OWNER_SESSION_INVALID', '接任负责人会话无效。')
+    for (const record of Object.values(ledger.consults)) {
+      if (record.spaceId !== spaceId || record.repositoryWorkspaceId !== repositoryWorkspaceId) continue
+      if (record.status === 'answered' || record.status === 'reply-pending' || ledger.replies['reply:' + record.consultId] !== undefined) continue
+      if (record.ownerSessionId && record.ownerSessionId !== fromSessionId) {
+        throw new ConsultError('OWNER_REASSIGN_CONFLICT', '未决咨询归属与现任负责人不一致，拒绝交接：' + record.consultId)
+      }
+    }
+    return { ok: true }
+  }
+
+  // Move unanswered consultations and the owner routing map to the new owner in
+  // the same serialized lane as submissions and replies. Delivered questions are
+  // reset so the new owner actually receives them; answered or already-replying
+  // consultations keep their original reply history. Idempotent for recovery.
+  async function adoptOwnerSessionLocked({ spaceId, repositoryWorkspaceId, fromSessionId, toSessionId, handoverId = null }, opEpoch = epoch) {
+    assertCurrentEpoch(opEpoch)
+    const space = store.getSpace(spaceId)
+    if (!space) throw new ConsultError('SPACE_NOT_FOUND', '空间不存在：' + spaceId)
+    const repo = allSpaceRepos(space).find(item => item.workspaceId === repositoryWorkspaceId)
+    if (!repo) throw new ConsultError('REPOSITORY_NOT_FOUND', '空间「' + space.name + '」未绑定仓库工作区 ' + repositoryWorkspaceId + '。')
+    if (repo.owner?.sessionId !== toSessionId) throw new ConsultError('OWNER_NOT_CURRENT', '仓库负责人会话尚未切换到接任会话，拒绝迁移咨询路由。')
+    const resetAt = new Date().toISOString()
+    const next = structuredClone(ledger)
+    const reassigned = []
+    for (const record of Object.values(next.consults)) {
+      if (record.spaceId !== spaceId || record.repositoryWorkspaceId !== repositoryWorkspaceId) continue
+      if (record.status === 'answered' || record.status === 'reply-pending' || ledger.replies['reply:' + record.consultId] !== undefined) continue
+      if (record.ownerSessionId === toSessionId) continue
+      if (record.ownerSessionId !== fromSessionId) {
+        throw new ConsultError('OWNER_REASSIGN_CONFLICT', '未决咨询归属与原负责人不一致，拒绝迁移：' + record.consultId)
+      }
+      record.ownerReassignments = Array.isArray(record.ownerReassignments) ? record.ownerReassignments : []
+      record.ownerReassignments.push({
+        at: resetAt, fromSessionId, toSessionId, handoverId,
+        fromOwnerId: record.ownerId,
+        previous: {
+          ownerId: record.ownerId, delivered: record.delivered === true, deliveredAt: record.deliveredAt ?? null,
+          coalesceBatch: record.coalesceBatch, status: record.status, deliveryError: record.deliveryError ?? null, deliveryNote: record.deliveryNote ?? null,
+        },
+      })
+      record.ownerSessionId = toSessionId
+      record.ownerId = repo.owner.id
+      delete record.coalesceBatch
+      record.delivered = false
+      record.status = 'queued'
+      delete record.deliveryError
+      delete record.deliveryNote
+      buildReassignedEnvelope(record, repo, toSessionId)
+      reassigned.push(record.consultId)
+    }
+    const oldStillOwner = store.listSpaces().some(item => allSpaceRepos(item).some(bound => bound.owner?.sessionId === fromSessionId))
+    if (!oldStillOwner) {
+      ownerSessions.delete(fromSessionId)
+      ownerSpaceBySession.delete(fromSessionId)
+      ownerRepoBySession.delete(fromSessionId)
+    }
+    ownerSessions.set(toSessionId, spaceId)
+    rememberOwnerSession(toSessionId, spaceId, repo)
+    persist(next)
+    ledger = next
+    return { reassigned, ownerSessionId: toSessionId, ownerId: repo.owner.id }
+  }
+
+  /** Compensate a failed live identity sync; only records moved by this handover are restored. */
+  async function revertOwnerSessionLocked({ spaceId, repositoryWorkspaceId, fromSessionId, toSessionId, handoverId = null }, opEpoch = epoch) {
+    assertCurrentEpoch(opEpoch)
+    const space = store.getSpace(spaceId)
+    if (!space) throw new ConsultError('SPACE_NOT_FOUND', '空间不存在：' + spaceId)
+    const repo = allSpaceRepos(space).find(item => item.workspaceId === repositoryWorkspaceId)
+    if (!repo) throw new ConsultError('REPOSITORY_NOT_FOUND', '空间未绑定仓库工作区：' + repositoryWorkspaceId)
+    if (repo.owner?.sessionId !== fromSessionId) throw new ConsultError('OWNER_NOT_CURRENT', '仓库负责人尚未回滚，无法撤销咨询迁移。')
+    const next = structuredClone(ledger)
+    const reverted = []
+    for (const record of Object.values(next.consults)) {
+      if (record.spaceId !== spaceId || record.repositoryWorkspaceId !== repositoryWorkspaceId) continue
+      if (record.ownerSessionId !== toSessionId) continue
+      const entries = Array.isArray(record.ownerReassignments) ? record.ownerReassignments : []
+      const last = entries.at(-1)
+      if (!last || last.fromSessionId !== fromSessionId || last.toSessionId !== toSessionId || (handoverId && last.handoverId !== handoverId)) continue
+      const previous = last.previous ?? {}
+      record.ownerSessionId = fromSessionId
+      record.ownerId = previous.ownerId ?? last.fromOwnerId ?? repo.owner.id
+      record.delivered = previous.delivered === true
+      if (previous.deliveredAt) record.deliveredAt = previous.deliveredAt; else delete record.deliveredAt
+      record.status = previous.status ?? 'queued'
+      if (previous.coalesceBatch) record.coalesceBatch = previous.coalesceBatch; else delete record.coalesceBatch
+      if (previous.deliveryError !== null && previous.deliveryError !== undefined) record.deliveryError = previous.deliveryError; else delete record.deliveryError
+      if (previous.deliveryNote !== null && previous.deliveryNote !== undefined) record.deliveryNote = previous.deliveryNote; else delete record.deliveryNote
+      entries.pop()
+      if (entries.length) record.ownerReassignments = entries; else delete record.ownerReassignments
+      buildReassignedEnvelope(record, repo, fromSessionId)
+      reverted.push(record.consultId)
+    }
+    const newStillOwner = store.listSpaces().some(item => allSpaceRepos(item).some(bound => bound.owner?.sessionId === toSessionId))
+    if (!newStillOwner) {
+      ownerSessions.delete(toSessionId)
+      ownerSpaceBySession.delete(toSessionId)
+      ownerRepoBySession.delete(toSessionId)
+    }
+    ownerSessions.set(fromSessionId, spaceId)
+    rememberOwnerSession(fromSessionId, spaceId, repo)
+    persist(next)
+    ledger = next
+    return { reverted, spaceId, repositoryWorkspaceId, fromSessionId, toSessionId, handoverId }
+  }
+
+  function isDeliverableConsult(record) {
+    return record.status !== 'answered' && record.status !== 'reply-pending' && record.status !== 'coalesce-queued'
+      && ledger.replies['reply:' + record.consultId] === undefined && record.delivered !== true
+  }
+
+  async function deliverPendingOwnerConsultationsLocked({ spaceId, repositoryWorkspaceId }, opEpoch = epoch) {
+    assertCurrentEpoch(opEpoch)
+    const space = store.getSpace(spaceId)
+    if (!space) throw new ConsultError('SPACE_NOT_FOUND', '空间不存在：' + spaceId)
+    const repo = allSpaceRepos(space).find(item => item.workspaceId === repositoryWorkspaceId)
+    if (!repo) throw new ConsultError('REPOSITORY_NOT_FOUND', '空间「' + space.name + '」未绑定仓库工作区 ' + repositoryWorkspaceId + '。')
+    const ownerSessionId = repo.owner?.sessionId
+    if (!ownerSessionId) throw new ConsultError('OWNER_SESSION_UNAVAILABLE', '仓库负责人尚未登记现任原生会话，无法投递未决咨询。')
+    const pending = Object.values(ledger.consults)
+      .filter(item => item.spaceId === spaceId && item.repositoryWorkspaceId === repositoryWorkspaceId && item.ownerSessionId === ownerSessionId && isDeliverableConsult(item))
+    if (!pending.length) return { delivered: [], errors: [], pending: 0, ownerSessionId }
+    const workspace = ctx.workspaceRegistry.get(repo.workspaceId)
+    if (!matchesBinding(ctx.workspaceRegistry, workspace, repo)) throw new ConsultError('OWNER_SESSION_UNAVAILABLE', '负责人工作区已变更，拒绝投递未决咨询。')
+    assertCurrentEpoch(opEpoch)
+    await applyOwnerCharter(space, repo, ownerSessionId, { strict: false, opEpoch })
+    assertCurrentEpoch(opEpoch)
+    const delivered = []
+    const errors = []
+    for (const record of pending) {
+      assertCurrentEpoch(opEpoch)
+      record.ownerId = repo.owner.id
+      buildReassignedEnvelope(record, repo, ownerSessionId)
+      try {
+        const outcome = await deliverConsultLocked(record, opEpoch)
+        delivered.push({ consultId: record.consultId, ownerSessionId, status: record.status, accepted: outcome.accepted === true })
+      } catch (error) {
+        if (error?.code === 'CLEARED') throw error
+        errors.push({ consultId: record.consultId, error: String(error?.message ?? error) })
+      }
+    }
+    const remaining = Object.values(ledger.consults)
+      .filter(item => item.spaceId === spaceId && item.repositoryWorkspaceId === repositoryWorkspaceId && item.ownerSessionId === ownerSessionId && isDeliverableConsult(item)).length
+    return { delivered, errors, pending: remaining, ownerSessionId }
+  }
+
+
   function assertAuthorizedSource(space, fromSessionId, repo) {
     if (!fromSessionId) throw new ConsultError('INVALID_SOURCE', '缺少原生调用会话身份，无法确认来源工作区。')
-    if (repo.owner.sessionId === fromSessionId) {
+    if (repo.owner?.sessionId === fromSessionId) {
       throw new ConsultError('OWNER_SELF_CONSULT', '负责人不能对自身发起咨询，避免自调用循环。')
     }
-    const sourceWorkspace = ctx.workspaceRegistry.list().find(item => Array.isArray(item.sessionIds) && item.sessionIds.includes(fromSessionId))
+    const sources = ctx.workspaceRegistry.list().filter(item => Array.isArray(item.sessionIds) && item.sessionIds.includes(fromSessionId))
+    const sourceWorkspace = sources.find(item => matchesBinding(ctx.workspaceRegistry, item, repo)) ?? sources.find(item => matchesBinding(ctx.workspaceRegistry, item, space.coordinationRepo)) ?? sources[0]
     if (!sourceWorkspace) throw new ConsultError('UNKNOWN_SOURCE_WORKSPACE', `发起会话未登记在任何原生工作区：${fromSessionId}`)
-    if (!matchesBinding(ctx.workspaceRegistry, sourceWorkspace, repo)) {
-      throw new ConsultError('SOURCE_WORKSPACE_MISMATCH', `发起会话所属工作区 ${sourceWorkspace.id} 与目标仓库工作区 ${repo.workspaceId} 不一致；跨空间/跨仓授权尚未启用。`)
+    if (matchesBinding(ctx.workspaceRegistry, sourceWorkspace, repo)) return
+    // The space manager is registered in spaces.json and pinned to the coordination
+    // workspace at creation. Only that exact live session may consult a selected
+    // business repository; ordinary sessions in the same workspace retain the
+    // single-repository boundary above.
+    const coordination = space.multiRepoMode ? space.coordinationRepo : null
+    if (coordination && matchesBinding(ctx.workspaceRegistry, sourceWorkspace, coordination)) {
+      const claim = typeof resolveManagerClaim === 'function'
+        ? resolveManagerClaim(space)
+        : (space.managerSessionId ? { claimCount: 1, sessionId: space.managerSessionId } : { claimCount: 0, sessionId: null })
+      if (claim?.claimCount > 1) {
+        throw new ConsultError('MANAGER_SESSION_CONFLICT', `空间「${space.name}」的主管声明冲突（存在多个不同的主管），拒绝跨仓咨询；请先核对唯一主管。`)
+      }
+      if (claim?.claimCount === 1 && claim.sessionId === fromSessionId) return
     }
+    throw new ConsultError('SOURCE_WORKSPACE_MISMATCH', `发起会话所属工作区 ${sourceWorkspace.id} 与目标仓库工作区 ${repo.workspaceId} 不一致；跨空间/跨仓授权尚未启用。`)
   }
 
   /**
@@ -435,7 +603,7 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
    */
   function assertCoordinatorSource(space, fromSessionId, repo) {
     if (!fromSessionId) throw new ConsultError('INVALID_SOURCE', '缺少原生调用会话身份，无法确认来源工作区。')
-    if (repo.owner.sessionId === fromSessionId) {
+    if (repo.owner?.sessionId === fromSessionId) {
       throw new ConsultError('OWNER_SELF_CONSULT', '负责人不能对自身发起咨询，避免自调用循环。')
     }
     if (!assertCoordinator || assertCoordinator(space.id, fromSessionId) !== true) {
@@ -444,6 +612,7 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
   }
 
   async function ensureOwnerSessionLocked(space, repo, opEpoch = epoch) {
+    if (!repo?.owner?.id) throw new ConsultError('OWNER_NOT_CONFIGURED', `仓库「${repo?.displayName ?? repo?.repoName ?? repo?.workspaceId ?? '未知'}」未配置负责人（owner 为空），拒绝创建或恢复负责人会话。`)
     const spaceId = space.id
     const workspace = ctx.workspaceRegistry.get(repo.workspaceId)
     if (!matchesBinding(ctx.workspaceRegistry, workspace, repo)) throw new ConsultError('SOURCE_WORKSPACE_MISMATCH', '负责人工作区已变更，请核对仓库绑定。')
@@ -451,9 +620,9 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
     if (existing !== null) {
       if (!workspace.sessionIds?.includes(existing)) throw new ConsultError('OWNER_SESSION_UNAVAILABLE', '负责人会话已不属于绑定工作区，请先核对。')
       ownerSessions.set(existing, spaceId)
-      const memory = await memoryDecision(space, existing, repo, opEpoch)
-      await applyOwnerCharter(space, repo, existing, { strict: false, memory, opEpoch })
-      return { space, ownerSessionId: existing, createdSession: false, memory }
+      rememberOwnerSession(existing, spaceId, repo)
+      await applyOwnerCharter(space, repo, existing, { strict: false, opEpoch })
+      return { space, ownerSessionId: existing, createdSession: false }
     }
     const created = await ctx.sessionController.create({ workspaceId: repo.workspaceId })
     assertCurrentEpoch(opEpoch)
@@ -463,12 +632,12 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
     const liveSession = ctx.sessions.get(ownerSessionId)
     if (liveSession === undefined) throw new ConsultError('OWNER_SESSION_UNAVAILABLE', `新建负责人会话未处于活跃状态：${ownerSessionId}`)
     ctx.permissionPresets.set(liveSession, 'read-only')
-    const memory = await memoryDecision(space, ownerSessionId, repo, opEpoch)
-    await applyOwnerCharter(space, repo, ownerSessionId, { strict: true, memory, opEpoch })
+    await applyOwnerCharter(space, repo, ownerSessionId, { strict: true, opEpoch })
     store.setOwnerSession({ spaceId, sessionId: ownerSessionId, workspaceId: repo.workspaceId })
     ownerSessions.set(ownerSessionId, spaceId)
+    rememberOwnerSession(ownerSessionId, spaceId, repo)
     persist()
-    return { space, ownerSessionId, createdSession: true, memory }
+    return { space, ownerSessionId, createdSession: true }
   }
 
   function nativeInboxHasRequest(sessionId, requestId) {
@@ -482,10 +651,36 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
 
   async function deliverConsultLocked(record, opEpoch = epoch) {
     const owner = currentOwnerRepo(record.ownerSessionId)
-    if (!owner || owner.owner.id !== record.ownerId || owner.workspaceId !== record.repositoryWorkspaceId) {
+    if (!owner || owner.owner?.id !== record.ownerId || owner.workspaceId !== record.repositoryWorkspaceId) {
       throw new ConsultError('OWNER_SESSION_UNAVAILABLE', '负责人工作区或会话归属已变更，拒绝投递。')
     }
+    const priorAttemptSameOwner = record.lastAttemptOwnerSessionId === record.ownerSessionId && (record.attempts ?? 0) > 0
+    if (record.status === 'delivery-unknown' || priorAttemptSameOwner) {
+      const evidence = await findRequestEvidence({
+        liveSession: ctx.sessions?.get?.(record.ownerSessionId) ?? null,
+        sessionController: ctx.sessionController,
+        sessionId: record.ownerSessionId,
+        requestId: record.ownerRequestId,
+      })
+      assertCurrentEpoch(opEpoch)
+      if (evidence.found) {
+        record.delivered = true
+        record.status = record.status === 'answered' || record.status === 'reply-pending' ? record.status : 'delivered-to-owner'
+        record.deliveryNote = 'confirmed via native request evidence without redelivery'
+        delete record.deliveryError
+        persist()
+        return { accepted: true, delivered: true, status: record.status, reconciled: true }
+      }
+      if (evidence.unreadable) {
+        record.delivered = false
+        record.status = 'delivery-unknown'
+        record.deliveryError = evidence.eventsError ?? evidence.stateError ?? 'native request evidence unreadable'
+        persist()
+        throw new ConsultError('DELIVERY_UNVERIFIED', `原请求 ${record.ownerRequestId} 在原生会话 ${record.ownerSessionId} 的投递证据暂不可读，已暂缓重投。`)
+      }
+    }
     record.attempts = (record.attempts ?? 0) + 1
+    record.lastAttemptOwnerSessionId = record.ownerSessionId
     try {
       const res = await ctx.sessionController.prompt(
         { requestId: record.ownerRequestId, sessionId: record.ownerSessionId, mode: 'queue', content: [{ type: 'text', text: record.envelope }] },
@@ -501,7 +696,13 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
         record.deliveryError = 'native sessionController.prompt returned accepted: false'
       }
     } catch (error) {
-      if (nativeInboxHasRequest(record.ownerSessionId, record.ownerRequestId)) {
+      const evidence = await findRequestEvidence({
+        liveSession: ctx.sessions?.get?.(record.ownerSessionId) ?? null,
+        sessionController: ctx.sessionController,
+        sessionId: record.ownerSessionId,
+        requestId: record.ownerRequestId,
+      })
+      if (evidence.found || nativeInboxHasRequest(record.ownerSessionId, record.ownerRequestId)) {
         record.delivered = true
         record.status = 'delivered-to-owner'
         record.deliveryNote = 'confirmed via durable inbox events after prompt error'
@@ -519,6 +720,33 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
     return { accepted: record.delivered, delivered: record.delivered, status: record.status }
   }
 
+  // Normal (non-coordinator) consults may be buffered by the coalesce service so a
+  // busy owner receives one consolidated batch turn instead of many separate
+  // prompts. Reply routing is unchanged: each HIVE-REPLY still routes by consultId.
+  async function deliverConsultViaCoalesce(record) {
+    const submitted = await coalesce.submit({
+      kind: 'consult', id: record.consultId, consultId: record.consultId,
+      toSessionId: record.ownerSessionId, fromSessionId: record.fromSessionId, fromLabel: record.fromLabel,
+      ticket: record.ticket, question: record.question, spaceId: record.spaceId,
+      repositoryWorkspaceId: record.repositoryWorkspaceId,
+    })
+    record.status = submitted.status === 'queued' ? 'coalesce-queued' : submitted.status
+    record.delivered = false
+    persist()
+    return { accepted: true, delivered: false, status: record.status }
+  }
+
+  function markCoalescedDelivery(consultId, info) {
+    const record = ledger.consults[consultId]
+    if (!record || (info?.toSessionId && record.ownerSessionId !== info.toSessionId) || !info?.batchId) return false
+    record.delivered = true
+    record.status = 'delivered-to-owner'
+    record.coalesceBatch = { batchId: info.batchId, requestId: info.requestId ?? null, deliveredAt: info.deliveredAt ?? new Date().toISOString() }
+    delete record.deliveryError
+    persist()
+    return true
+  }
+
   async function submitConsultationLocked(input, opEpoch = epoch) {
     const question = typeof input.question === 'string' ? input.question.trim() : ''
     if (!question || question.length > MAX_QUESTION_CHARS) {
@@ -527,28 +755,78 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
     const fromSessionId = typeof input.fromSessionId === 'string' ? input.fromSessionId.trim() : ''
     const space = store.getSpace(input.spaceId)
     if (!space) throw new ConsultError('SPACE_NOT_FOUND', `空间不存在：${input.spaceId}`)
+    assertSpaceCanConsult(space)
     const repo = targetRepo(space, input.repository)
+    const roles = describeSessionRoles({ store, executionStore, intakeStore, ownerHandoverStore, managerHandoverStore, space, sessionId: fromSessionId })
+    if (roles.current.length === 0 && roles.retired.length > 0) {
+      const labels = roles.retired.map(item => item.kind === 'executor' ? `执行者(${item.ticket})` : item.kind === 'owner' ? `负责人(${item.repoKey})` : '主管').join('、')
+      throw new ConsultError('ROLE_RETIRED', `会话 ${fromSessionId} 的原角色已交接（${labels}），不再以旧身份发起新业务咨询。`)
+    }
     if (input.coordinator) assertCoordinatorSource(space, fromSessionId, repo)
     else assertAuthorizedSource(space, fromSessionId, repo)
     const consultId = typeof input.consultId === 'string' && input.consultId.trim() !== '' ? input.consultId.trim() : `consult-${randomUUID()}`
     const ownerRequestId = `hive:consult:${consultId}`
     const existing = ledger.consults[consultId]
     if (existing !== undefined) {
-      if (existing.spaceId !== input.spaceId || existing.fromSessionId !== fromSessionId || existing.question !== question) {
-        throw new ConsultError('CONSULT_CONFLICT', `咨询 ID ${consultId} 已被其他来源或问题占用。`)
+      const existingTarget = existing.repositoryWorkspaceId ?? space.repo?.workspaceId ?? null
+      if ((existing.ticket ?? null) !== (input.ticket?.trim() || null) || existing.spaceId !== input.spaceId || existing.fromSessionId !== fromSessionId || existing.question !== question || existingTarget !== repo.workspaceId) {
+        throw new ConsultError('CONSULT_CONFLICT', `咨询 ID ${consultId} 已被其他来源、目标仓库或问题占用。`)
       }
       if (existing.delivered === true) {
         return { accepted: true, duplicate: true, retried: false, delivered: true, consultId, ownerRequestId: existing.ownerRequestId, ownerSessionId: existing.ownerSessionId, ownerId: existing.ownerId, createdSession: false, status: existing.status, formalSlotUsed: false }
       }
-      const outcome = await deliverConsultLocked(existing, opEpoch)
+      const outcome = !input.coordinator && !existing.lastAttemptOwnerSessionId && coalesce?.shouldQueue('consult', consultId, existing.ownerSessionId) ? await deliverConsultViaCoalesce(existing) : await deliverConsultLocked(existing, opEpoch)
+      if (outcome.reconciled === true) {
+        return { accepted: true, duplicate: true, retried: false, delivered: true, reconciled: true, consultId, ownerRequestId: existing.ownerRequestId, ownerSessionId: existing.ownerSessionId, ownerId: existing.ownerId, createdSession: false, status: existing.status, formalSlotUsed: false }
+      }
       return { ...outcome, duplicate: false, retried: true, consultId, ownerRequestId, ownerSessionId: existing.ownerSessionId, ownerId: existing.ownerId, createdSession: false, status: outcome.status, formalSlotUsed: false }
     }
 
-    const { ownerSessionId, createdSession, memory } = await ensureOwnerSessionLocked(space, repo, opEpoch)
+    const { ownerSessionId, createdSession } = await ensureOwnerSessionLocked(space, repo, opEpoch)
     assertCurrentEpoch(opEpoch)
-    const sourceWorkspace = ctx.workspaceRegistry.list().find(item => Array.isArray(item.sessionIds) && item.sessionIds.includes(fromSessionId))
+    const currentSpace = store.getSpace(input.spaceId)
+    if (!currentSpace || spaceLifecycleOf(currentSpace) !== 'active') throw new ConsultError('SPACE_NOT_ACTIVE', '咨询期间空间已不可用。')
+    const currentRepo = targetRepo(currentSpace, input.repository)
+    if (currentRepo.workspaceId !== repo.workspaceId || currentRepo.owner.id !== repo.owner.id || currentRepo.owner.sessionId !== ownerSessionId) {
+      throw new ConsultError('OWNER_SESSION_UNAVAILABLE', '咨询期间负责人归属发生变化，取消投递。')
+    }
+    if (input.coordinator) assertCoordinatorSource(currentSpace, fromSessionId, currentRepo)
+    else assertAuthorizedSource(currentSpace, fromSessionId, currentRepo)
+    const memberships = ctx.workspaceRegistry.list().filter(item => Array.isArray(item.sessionIds) && item.sessionIds.includes(fromSessionId))
+    const sourceWorkspace = memberships.find(item => matchesBinding(ctx.workspaceRegistry, item, repo)) ?? memberships.find(item => matchesBinding(ctx.workspaceRegistry, item, currentSpace.coordinationRepo))
     const fromLabel = typeof input.fromLabel === 'string' && input.fromLabel.trim() !== '' ? input.fromLabel.trim() : fromSessionId
     const ticket = typeof input.ticket === 'string' && input.ticket.trim() !== '' ? input.ticket.trim() : null
+    const fromRole = (() => {
+      if (input.coordinator) return { kind: 'manager', sessionId: fromSessionId }
+      const ownerRole = roles.current.find(item => item.kind === 'owner' && item.repoKey === repositoryKey(repo))
+      if (ownerRole) return { kind: 'owner', sessionId: fromSessionId, repoKey: ownerRole.repoKey }
+      const managerRole = roles.current.find(item => item.kind === 'manager')
+      if (managerRole) return { kind: 'manager', sessionId: fromSessionId }
+      const executorRoles = roles.current.filter(item => item.kind === 'executor')
+      if (executorRoles.length > 0) {
+        const provided = ticket
+        if (provided !== null) {
+          const inputRef = ticketRef(provided)
+          const matched = inputRef === null ? null : executorRoles.find(role => {
+            const roleRef = ticketRef(role.ticket)
+            if (roleRef === null) return false
+            if (roleRef.owner.toLowerCase() !== inputRef.owner.toLowerCase() || roleRef.repo.toLowerCase() !== inputRef.repo.toLowerCase() || roleRef.number !== inputRef.number) return false
+            if (inputRef.host !== null && role.repoKey) {
+              const host = String(role.repoKey).split('/')[0]
+              if (host.toLowerCase() !== inputRef.host.toLowerCase()) return false
+            }
+            return true
+          }) ?? null
+          if (matched === null) throw new ConsultError('TICKET_MISMATCH', `会话 ${fromSessionId} 当前不负责工单 ${provided}，不能以该执行者身份发起咨询。`)
+          return { kind: 'executor', sessionId: fromSessionId, ticket: matched.ticket }
+        }
+        if (executorRoles.length > 1) {
+          throw new ConsultError('TICKET_REQUIRED', `会话 ${fromSessionId} 同时负责多张工单（${executorRoles.map(item => item.ticket).join('、')}），发起咨询必须显式提供本次工单 ticket。`)
+        }
+        return { kind: 'executor', sessionId: fromSessionId, ticket: executorRoles[0].ticket }
+      }
+      return { kind: 'member', sessionId: fromSessionId }
+    })()
     const envelope = '[HIVE-CONSULT-REQUEST] ' + JSON.stringify({
       consultId,
       spaceId: space.id,
@@ -560,18 +838,16 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
       fromLabel,
       toSessionId: ownerSessionId,
       ownerId: repo.owner.id,
-      memory: memoryEnvelope(memory.assessment, memory.enforcement),
     })
     const record = {
       consultId, ownerRequestId, spaceId: space.id, ownerId: repo.owner.id, ownerSessionId, repositoryWorkspaceId: repo.workspaceId,
-      targetWorkspaceId: sourceWorkspace?.id ?? repo.workspaceId,
+      targetWorkspaceId: sourceWorkspace?.id ?? repo.workspaceId, fromRole,
       fromSessionId, fromLabel, question, ticket, envelope,
       createdAt: new Date().toISOString(), status: 'queued', delivered: false, attempts: 0, replyId: null,
-      memory: { verdict: memory.record.verdict, isolation: memory.record.isolation, policyMode: memory.record.policyMode, policyApplied: memory.record.policyApplied, adapterRecall: memory.record.adapterRecall === true, sharedUserRootRisk: memory.record.sharedUserRootRisk ?? null },
     }
     ledger.consults[consultId] = record
     persist()
-    const outcome = await deliverConsultLocked(record, opEpoch)
+    const outcome = !input.coordinator && !record.lastAttemptOwnerSessionId && coalesce?.shouldQueue('consult', consultId, record.ownerSessionId) ? await deliverConsultViaCoalesce(record) : await deliverConsultLocked(record, opEpoch)
     return { ...outcome, duplicate: false, retried: false, consultId, ownerRequestId, ownerSessionId, ownerId: record.ownerId, createdSession, status: outcome.status, formalSlotUsed: false }
   }
 
@@ -583,10 +859,36 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
     // Older pending replies predate repositoryWorkspaceId; the consult record is authoritative.
     // Coordinator handoffs (#33) reply to the calling coordination workspace, not the consulted repo's.
     const consultRecord = ledger.consults[reply.consultId]
+    const replyingOwner = currentOwnerRepo(reply.fromSessionId)
+    if (!replyingOwner || (consultRecord?.ownerId && replyingOwner.owner?.id !== consultRecord.ownerId)
+      || (consultRecord?.repositoryWorkspaceId && replyingOwner.workspaceId !== consultRecord.repositoryWorkspaceId)) {
+      throw new ConsultError('OWNER_SESSION_UNAVAILABLE', '原负责人会话已失效或其仓库归属已变化，拒绝路由答复。')
+    }
     const targetWorkspaceId = consultRecord?.targetWorkspaceId ?? reply.repositoryWorkspaceId ?? consultRecord?.repositoryWorkspaceId ?? space?.repo?.workspaceId
     const targetRepo = space && allSpaceRepos(space).find(item => item.workspaceId === targetWorkspaceId)
+    const originRole = reply.fromRole ?? consultRecord?.fromRole ?? null
+    if (originRole && originRole.kind !== 'member') {
+      const currentOrigin = resolveCurrentRoleSession({
+        store, executionStore, intakeStore, space,
+        role: originRole.kind,
+        ticket: originRole.ticket ?? consultRecord?.ticket ?? reply.ticket,
+        repoKey: originRole.repoKey ?? null,
+      })
+      if (!currentOrigin) {
+        reply.routed = false
+        reply.status = 'route-forbidden'
+        reply.routeError = `原发起角色（${originRole.kind}）已交接且没有当前有效会话，拒绝回投。`
+        persist()
+        return { accepted: false, duplicate: false, routed: false, replyId, status: reply.status, error: reply.routeError }
+      }
+      if (reply.toSessionId !== currentOrigin) reply.reroutedFromSessionId = reply.toSessionId
+      reply.toSessionId = currentOrigin
+    }
     const target = targetRepo && ctx.workspaceRegistry.get(targetWorkspaceId)
-    const stillMember = matchesBinding(ctx.workspaceRegistry, target, targetRepo) && target.sessionIds?.includes(reply.toSessionId)
+    const liveWorkspaces = ctx.workspaceRegistry.list().filter(item => Array.isArray(item.sessionIds) && item.sessionIds.includes(reply.toSessionId))
+    const boundRepos = space ? allSpaceRepos(space) : []
+    const stillMember = (matchesBinding(ctx.workspaceRegistry, target, targetRepo) && target.sessionIds?.includes(reply.toSessionId))
+      || liveWorkspaces.some(liveW => boundRepos.some(repo => matchesBinding(ctx.workspaceRegistry, liveW, repo)))
     if (!stillMember || reply.toSessionId === reply.fromSessionId) {
       reply.routed = false
       reply.status = 'route-forbidden'
@@ -594,19 +896,14 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
       persist()
       return { accepted: false, duplicate: false, routed: false, replyId, status: reply.status, error: reply.routeError }
     }
-    const replyRequestId = `hive:reply:${reply.consultId}`
-    const envelope = '[HIVE-CONSULT-REPLY] ' + JSON.stringify({
-      replyId,
-      replyRequestId,
-      consultId: reply.consultId,
-      spaceId: reply.spaceId,
-      question: reply.question,
-      ticket: reply.ticket,
-      answer: reply.answer,
-      fromSessionId: reply.fromSessionId,
-      toSessionId: reply.toSessionId,
-      ownerEventSeq: reply.ownerEventSeq,
-    })
+    // The first reply keeps the legacy id/key. Genuine later replies on the same
+    // consult (a late formal receipt after an ordinary answer, or a supplement)
+    // each have their own durable replyId and native inbox key, so adding history
+    // never collides with or retries an already routed earlier reply.
+    const legacyReplyId = `reply:${reply.consultId}`
+    const replyRequestId = reply.replyRequestId
+      ?? (replyId === legacyReplyId ? `hive:reply:${reply.consultId}` : `hive:${replyId}`)
+    const envelope = replyEnvelope(reply, consultRecord, replyId, replyRequestId)
     const markRouted = note => {
       assertCurrentEpoch(opEpoch)
       reply.replyRequestId = replyRequestId
@@ -616,10 +913,41 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
       delete reply.routeError
       if (note) reply.routeNote = note
       const consult = ledger.consults[reply.consultId]
-      if (consult) consult.status = 'answered'
+      if (consult) {
+        consult.status = 'answered'
+        const ids = Array.isArray(consult.replyIds) ? consult.replyIds : (consult.replyId ? [consult.replyId] : [])
+        if (!ids.includes(replyId)) consult.replyIds = [...ids, replyId]
+        if (!consult.replyId) consult.replyId = replyId
+      }
       persist()
+      // A routed formal receipt is new persisted confirmation evidence even
+      // when the intake record itself was not rewritten. Let production wiring
+      // re-evaluate the same dispatch gate; tests and callers without capacity
+      // observe no extra side effect, and an observer failure never reverses
+      // or duplicates an already routed reply.
+      try { if (reply.planReceipt && typeof onReplyRouted === 'function') onReplyRouted({ replyId, consultId: reply.consultId, routed: true }) } catch { /* notification only */ }
       return { accepted: true, duplicate: false, routed: true, replyId, status: reply.status }
     }
+    const priorRouteSameTarget = reply.lastTargetSessionId === reply.toSessionId && (reply.routeAttempts ?? 0) > 0
+    if (reply.status === 'route-failed' || priorRouteSameTarget) {
+      const evidence = await findRequestEvidence({
+        liveSession: ctx.sessions?.get?.(reply.toSessionId) ?? null,
+        sessionController: ctx.sessionController,
+        sessionId: reply.toSessionId,
+        requestId: replyRequestId,
+      })
+      assertCurrentEpoch(opEpoch)
+      if (evidence.found) return { ...markRouted('confirmed via native request evidence without redelivery'), duplicate: true, reconciled: true }
+      if (evidence.unreadable) {
+        reply.routed = false
+        reply.status = 'route-failed'
+        reply.routeError = `答复投递 ${replyRequestId} 在原生会话 ${reply.toSessionId} 的证据暂不可读，已暂缓重投。`
+        persist()
+        return { accepted: false, duplicate: false, routed: false, needsVerification: true, replyId, status: reply.status, error: reply.routeError }
+      }
+    }
+    reply.routeAttempts = (reply.routeAttempts ?? 0) + 1
+    reply.lastTargetSessionId = reply.toSessionId
     try {
       const res = await ctx.sessionController.prompt(
         { requestId: replyRequestId, sessionId: reply.toSessionId, mode: 'queue', content: [{ type: 'text', text: envelope }] },
@@ -630,7 +958,13 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
       reply.status = 'route-rejected'
       reply.routeError = 'native sessionController.prompt returned accepted: false'
     } catch (error) {
-      if (nativeInboxHasRequest(reply.toSessionId, replyRequestId)) return markRouted('confirmed via durable inbox events after prompt error')
+      const evidence = await findRequestEvidence({
+        liveSession: ctx.sessions?.get?.(reply.toSessionId) ?? null,
+        sessionController: ctx.sessionController,
+        sessionId: reply.toSessionId,
+        requestId: replyRequestId,
+      })
+      if (evidence.found || nativeInboxHasRequest(reply.toSessionId, replyRequestId)) return markRouted('confirmed via durable inbox events after prompt error')
       reply.routed = false
       reply.status = 'route-failed'
       reply.routeError = String(error?.message ?? error)
@@ -641,7 +975,11 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
   }
 
   async function handleOwnerAssistant(sessionId, event, envelopes, opEpoch = epoch) {
-    for (const envelope of envelopes) {
+    if (!currentOwnerRepo(sessionId)) {
+      forgetOwnerSession(sessionId)
+      return
+    }
+    for (const [envelopeIndex, envelope] of envelopes.entries()) {
       assertCurrentEpoch(opEpoch)
       const consultId = typeof envelope.consultId === 'string' ? envelope.consultId : ''
       const consult = ledger.consults[consultId]
@@ -650,23 +988,63 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
         persist()
         continue
       }
-      const replyId = `reply:${consultId}`
-      if (ledger.replies[replyId] !== undefined) {
-        if (ledger.replies[replyId].routed !== true) await routeReplyLocked(replyId, opEpoch)
+      if (consult.status === 'coalesce-queued' || consult.coalesceBatch) {
+        const requestId = consult.coalesceBatch?.requestId
+        const proof = requestId && await findRequestEvidence({ liveSession: ctx.sessions?.get?.(sessionId), sessionController: ctx.sessionController, sessionId, requestId })
+        assertCurrentEpoch(opEpoch)
+        if (!proof?.found || !currentOwnerRepo(sessionId)) {
+          ledger.orphanReplies.push({ observedAt: new Date().toISOString(), ownerSessionId: sessionId, consultId, ownerEventSeq: event.seq, reason: 'batch-not-confirmed' })
+          persist()
+          continue
+        }
+      }
+      const replyTicket = typeof envelope.ticket === 'string' ? envelope.ticket.trim() : ''
+      if (replyTicket !== '' && consult.ticket && !sameTicketReference(replyTicket, consult.ticket)) {
+        ledger.orphanReplies.push({ observedAt: new Date().toISOString(), ownerSessionId: sessionId, consultId, ownerEventSeq: event.seq, reason: 'ticket-mismatch' })
+        persist()
+        continue
+      }
+      if (typeof envelope.answer !== 'string' || envelope.answer.trim() === '') {
+        ledger.orphanReplies.push({ observedAt: new Date().toISOString(), ownerSessionId: sessionId, consultId, ownerEventSeq: event.seq, reason: 'empty-answer' })
+        persist()
+        continue
+      }
+      const answer = typeof envelope.answer === 'string' ? envelope.answer : ''
+      const receipt = envelope.planReceipt !== null && typeof envelope.planReceipt === 'object' && !Array.isArray(envelope.planReceipt)
+        ? structuredClone(envelope.planReceipt)
+        : null
+      const samePriorReply = Object.values(ledger.replies).find(item => item.consultId === consultId
+        && item.fromSessionId === sessionId && item.answer === answer
+        && JSON.stringify(item.planReceipt ?? null) === JSON.stringify(receipt))
+      if (samePriorReply) {
+        // Native events can be replayed after reconnect/recovery. The same owner
+        // answer is one durable consultation reply; only an actual new answer or
+        // a changed formal receipt becomes the next history entry.
+        if (samePriorReply.routed !== true) await routeReplyLocked(samePriorReply.replyId, opEpoch)
         assertCurrentEpoch(opEpoch)
         continue
       }
+      const legacyReplyId = `reply:${consultId}`
+      // Each consult independently owns its legacy first-reply id. A single owner
+      // turn may carry replies for several consults in any envelope order.
+      const replyId = ledger.replies[legacyReplyId] === undefined
+        ? legacyReplyId
+        : `reply:${consultId}:event:${event.seq}:${envelopeIndex}`
       const reply = {
         replyId, consultId, spaceId: consult.spaceId,
         fromSessionId: sessionId, toSessionId: consult.fromSessionId,
         question: consult.question, ticket: consult.ticket,
         repositoryWorkspaceId: consult.repositoryWorkspaceId ?? null,
-        answer: typeof envelope.answer === 'string' ? envelope.answer : '',
+        answer,
+        ...(receipt ? { planReceipt: receipt } : {}),
         ownerEventSeq: event.seq, observedAt: new Date().toISOString(), routed: false, status: 'pending-route',
       }
       ledger.replies[replyId] = reply
       consult.status = 'reply-pending'
+      // Keep insertion history immutable; replyId/replyIds point to the latest
+      // recorded reply for compatibility, never replace an earlier ledger row.
       consult.replyId = replyId
+      consult.replyIds = [...(Array.isArray(consult.replyIds) ? consult.replyIds : []), replyId]
       persist()
       await routeReplyLocked(replyId, opEpoch)
       assertCurrentEpoch(opEpoch)
@@ -676,130 +1054,250 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
   ctx.on('session/event', (session, event) => {
     const spaceId = ownerSessions.get(session.id)
     if (spaceId === undefined || event.type !== 'assistant/message') return
+    if (!currentOwnerRepo(session.id)) {
+      forgetOwnerSession(session.id)
+      return
+    }
     const text = messageText(event.data?.message)
     if (!text.includes('HIVE-REPLY')) return
     const envelopes = parseEnvelopes(text, 'HIVE-REPLY')
     if (envelopes.length > 0) schedule(opEpoch => handleOwnerAssistant(session.id, event, envelopes, opEpoch))
   })
 
-  const seenRecallPrompts = new Map() // sessionId -> last recalled prompt text
   function currentOwnerRepo(sessionId) {
     const space = store.getSpace(ownerSpaceBySession.get(sessionId))
-    if (!space) return null
+    if (!space) { forgetOwnerSession(sessionId); return null }
     const repos = allSpaceRepos(space)
     const byKey = ownerRepoBySession.get(sessionId)
     const repo = repos.find(item => byKey && repositoryKey(item) === byKey) ?? repos.find(item => item.owner?.sessionId === sessionId)
-    if (!repo || repo.owner?.sessionId !== sessionId) return null
+    // While a newly created owner session is still being prepared, its profile
+    // exists before setOwnerSession persists the native ID. A converted or
+    // removed owner has no owner profile at all and is always invalid.
+    if (!repo?.owner || (repo.owner.sessionId !== null && repo.owner.sessionId !== sessionId)) { forgetOwnerSession(sessionId); return null }
     const workspace = ctx.workspaceRegistry.get(repo.workspaceId)
-    return matchesBinding(ctx.workspaceRegistry, workspace, repo) && workspace.sessionIds?.includes(sessionId) ? repo : null
-  }
-  function currentOwnerSpace(sessionId) {
-    return currentOwnerRepo(sessionId) ? store.getSpace(ownerSpaceBySession.get(sessionId)) : null
-  }
-
-  function promptTextOf(messages) {
-    return (Array.isArray(messages) ? messages : [])
-      .filter(m => m?.role === 'user')
-      .map(m => (Array.isArray(m.content) ? m.content : []).filter(b => b?.type === 'text' && typeof b.text === 'string').map(b => b.text).join(''))
-      .filter(t => t && !t.includes('<hive-memory-context>') && !t.includes('<system-reminder>'))
-      .join('\n')
-      .trim()
-  }
-
-  // Verified scoped recall only: `<hive-memory-context>` is added by Hive's
-  // adapter, never by the official plugin (whose owner policy stays `off`).
-  // Every failure path leaves `decision` unchanged so the ordinary consultation
-  // still runs.
-  ctx.on('agent/pre-step', async ({ agent, messages }, next) => {
-    const opEpoch = epoch
-    const decision = await next()
-    try {
-      if (opEpoch !== epoch || decision?.kind !== 'enter' || !memoryAdapter) return decision
-      const sessionId = String(agent?.session?.id ?? '')
-      const spaceId = ownerSpaceBySession.get(sessionId)
-      if (spaceId === undefined) return decision
-      const promptText = promptTextOf(messages)
-      if (!promptText || seenRecallPrompts.get(sessionId) === promptText) return decision
-      seenRecallPrompts.set(sessionId, promptText)
-      const space = currentOwnerSpace(sessionId)
-      const repo = currentOwnerRepo(sessionId)
-      if (!space || !repo) return decision
-      const evaluated = await evaluateSpaceMemory(space, { sessionId, writeLedger: false, repo, opEpoch })
-      if (evaluated.assessment.adapterRecall !== true) return decision
-      const result = await memoryAdapter.recall(spaceId, promptText)
-      if (opEpoch !== epoch || currentOwnerSpace(sessionId)?.id !== spaceId) return decision
-      if (!result.ok) {
-        spaceMemoryState[spaceId] = { ...(spaceMemoryState[spaceId] ?? {}), adapterRecall: false, lastRecall: { at: new Date().toISOString(), ok: false, reason: result.reason } }
-        return decision
-      }
-      spaceMemoryState[spaceId] = { ...(spaceMemoryState[spaceId] ?? {}), lastRecall: { at: new Date().toISOString(), ok: true, entryCount: result.entryCount } }
-      const peer = evaluated.assessment.adapterScope?.peerId ?? ''
-      const body = [
-        `<hive-memory-context space="${spaceId}" peer="${peer}" count="${result.entryCount}">`,
-        '以下记忆来自本空间已核实作用域的外部记忆（共享用户根已排除）。历史结论仅作线索，与当前仓库证据冲突时以当前仓库为准。',
-        result.rendered || '（本空间暂无匹配记忆条目）',
-        '</hive-memory-context>',
-      ].join('\n')
-      const injected = deepFreeze({
-        id: randomUUID(),
-        role: 'user',
-        content: [{ type: 'text', text: body }],
-        source: { kind: 'hive-memory', form: 'recall', plugin: 'dsh-ghost-hive' },
-      })
-      return { ...decision, messages: [...(decision.messages ?? []), injected] }
-    } catch (error) {
-      if (error?.code !== 'CLEARED') ctx.logger.warn(`dsh-ghost-hive: scoped memory recall skipped (${String(error?.message ?? error)})`)
-      return decision
+    if (!matchesBinding(ctx.workspaceRegistry, workspace, repo) || !workspace.sessionIds?.includes(sessionId)) {
+      forgetOwnerSession(sessionId)
+      return null
     }
-  }, { prepend: true })
-
-  async function searchOwnerMemory({ sessionId, query }) {
-    const opEpoch = epoch
-    const repo = currentOwnerRepo(sessionId)
-    const space = repo ? store.getSpace(ownerSpaceBySession.get(sessionId)) : null
-    const spaceId = space?.id ?? null
-    if (!spaceId) return { ok: false, spaceId: null, entries: [], reason: '仅负责人原生会话可使用本空间记忆检索；普通会话不使用此工具。' }
-    if (!space || !memoryAdapter?.configured) return { ok: false, spaceId, entries: [], reason: '外部记忆适配器未配置。' }
-    try {
-      const evaluated = await evaluateSpaceMemory(space, { sessionId, writeLedger: false, repo, opEpoch })
-      if (evaluated.assessment.adapterRecall !== true) return { ok: false, spaceId, entries: [], reason: evaluated.assessment.reason }
-      const result = await memoryAdapter.recall(spaceId, String(query ?? ''))
-      assertCurrentEpoch(opEpoch)
-      if (currentOwnerSpace(sessionId)?.id !== spaceId) return { ok: false, spaceId: null, entries: [], reason: '负责人会话归属已变化。' }
-      return { ...result, spaceId }
-    } catch (error) {
-      return { ok: false, spaceId, entries: [], reason: String(error?.message ?? error) }
-    }
+    return repo
   }
+
 
   return {
+    withoutDeliveries: (events, sessionId) => withoutConsultDeliveries(events, ledger, sessionId),
     /**
      * Explicit human-confirmed clear: resets ledger and owner session routing map
      * in memory and on disk, and invalidates queued/in-flight pre-clear jobs.
      */
     clearAll() {
       epoch += 1
-      ledger = { version: 1, consults: {}, replies: {}, notices: {}, orphanReplies: [], ownerCharters: {}, memory: {} }
+      ledger = { version: 1, consults: {}, replies: {}, notices: {}, orphanReplies: [], ownerCharters: {} }
       ownerSessions.clear()
       ownerSpaceBySession.clear()
       ownerRepoBySession.clear()
-      seenRecallPrompts.clear()
-      for (const spaceId of Object.keys(spaceMemoryState)) delete spaceMemoryState[spaceId]
-      ownerMappingVersion += 1
       persist()
     },
     submitConsultation(input) { return enqueue(opEpoch => submitConsultationLocked(input, opEpoch)).catch(err => { if (err?.code === 'CLEARED') return { accepted: false, cleared: true, status: 'cleared' }; throw err }) },
-    ensureMemoryEnforcement,
-    spaceForOwnerSession(sessionId) { return ownerSpaceBySession.get(String(sessionId ?? '')) ?? null },
-    memoryOverview() {
+    validateItem(item) {
+      const record = ledger.consults[item.consultId]
+      const space = store.getSpace(item.spaceId)
+      if (!record || !space || record.delivered || record.spaceId !== space.id || record.ownerSessionId !== item.toSessionId || record.fromSessionId !== item.fromSessionId) return false
+      assertSpaceCanConsult(space)
+      const repo = currentOwnerRepo(item.toSessionId)
+      if (!repo || repo.owner.id !== record.ownerId || repo.workspaceId !== record.repositoryWorkspaceId || repo.owner.sessionId !== item.toSessionId) return false
+      assertAuthorizedSource(space, record.fromSessionId, repo)
+      const role = record.fromRole
+      return role?.kind === 'member' || resolveCurrentRoleSession({ store, executionStore, intakeStore, space, role: role?.kind, ticket: role?.ticket ?? record.ticket, repoKey: role?.repoKey }) === record.fromSessionId
+    },
+    markCoalescedDelivery,
+    /**
+     * Internal entry for on-demand repository descriptions (#132): reuse the
+     * space's single read-only owner session through the same serialized owner
+     * creation path as consultations. Never exposed as a model tool.
+     */
+    ensureOwnerForRepo({ spaceId, repository } = {}) {
+      return enqueue(async opEpoch => {
+        const id = typeof spaceId === 'string' ? spaceId.trim() : ''
+        if (!id) throw new ConsultError('SPACE_ID_REQUIRED', '必须提供空间 ID。')
+        const space = store.getSpace(id)
+        if (!space) throw new ConsultError('SPACE_NOT_FOUND', `空间不存在：${id}`)
+        if (spaceLifecycleOf(space) !== 'active') throw new ConsultError('SPACE_NOT_ACTIVE', `空间「${space.name}」当前不可执行操作。`)
+        const repo = targetRepo(space, repository)
+        if (space.multiRepoMode && space.coordinationRepo && repo.workspaceId === space.coordinationRepo.workspaceId) {
+          throw new ConsultError('COORDINATION_REPO_SKIPPED', `协调仓库「${repo.repoName ?? repo.workspaceId}」不生成仓库说明。`)
+        }
+        const workspace = ctx.workspaceRegistry.get(repo.workspaceId)
+        if (!workspace || !matchesBinding(ctx.workspaceRegistry, workspace, repo)) {
+          throw new ConsultError('REPOSITORY_WORKSPACE_MISMATCH', `仓库「${repo.repoName ?? repo.workspaceId}」与已绑定工作区不一致，拒绝创建负责人会话。`)
+        }
+        const ensured = await ensureOwnerSessionLocked(space, repo, opEpoch)
+        assertCurrentEpoch(opEpoch)
+        return {
+          ownerId: repo.owner.id,
+          ownerSessionId: ensured.ownerSessionId,
+          createdSession: ensured.createdSession === true,
+          workspaceId: repo.workspaceId,
+          workspacePath: repo.workspacePath,
+          repoName: repo.repoName,
+          ownerDisplayName: repo.owner.displayName,
+        }
+      }).then(result => {
+        if (result && result.accepted === false && result.cleared === true) throw new ConsultError('CLEARED', 'Hive 数据已清除，负责人会话创建已取消。')
+        return result
+      })
+    },
+    /**
+     * Ensure the permanent native owner session exists in a bound business repo
+     * before a standalone handoff is assigned to that owner. Reuses the same
+     * single-session creation, read-only preset and charter path as consultations;
+     * it never consults, dispatches work or grants development permissions.
+     */
+    ensureStandaloneOwnerSession(input) {
+      return enqueue(async opEpoch => {
+        const space = store.getSpace(input?.spaceId)
+        if (!space) throw new ConsultError('SPACE_NOT_FOUND', `空间不存在：${input?.spaceId}`)
+        const repo = allSpaceRepos(space).find(item => item.workspaceId === input?.workspaceId)
+        if (!repo || !isBusinessRepo(space, repo)) throw new ConsultError('NOT_BUSINESS_REPO', '只有已绑定的业务仓负责人可接管业务仓独立单。')
+        const { ownerSessionId, createdSession } = await ensureOwnerSessionLocked(space, repo, opEpoch)
+        rememberOwnerSession(ownerSessionId, space.id, repo)
+        assertCurrentEpoch(opEpoch)
+        persist()
+        return {
+          accepted: true, ownerSessionId, createdSession, ownerId: repo.owner.id,
+          spaceId: space.id, workspaceId: repo.workspaceId, formalSlotUsed: false,
+        }
+      }).catch(err => { if (err?.code === 'CLEARED') return { accepted: false, cleared: true, status: 'cleared' }; throw err })
+    },
+    spaceForOwnerSession(sessionId) {
+      const id = String(sessionId ?? '')
+      return currentOwnerRepo(id) ? ownerSpaceBySession.get(id) ?? null : null
+    },
+    listOwnerConsultations(input) { return listOwnerConsultations(input) },
+    adoptOwnerSession(input) {
+      return enqueue(opEpoch => adoptOwnerSessionLocked(input, opEpoch)).catch(err => {
+        if (err?.code === 'CLEARED') return { cleared: true, reassigned: [], status: 'cleared' }
+        throw err
+      })
+    },
+    preflightOwnerSessionReassignment(input) { return preflightOwnerSessionReassignment(input) },
+    revertOwnerSession(input) {
+      return enqueue(opEpoch => revertOwnerSessionLocked(input, opEpoch)).catch(err => {
+        if (err?.code === 'CLEARED') return { cleared: true, reverted: [], status: 'cleared' }
+        throw err
+      })
+    },
+    deliverPendingOwnerConsultations(input) {
+      return enqueue(opEpoch => deliverPendingOwnerConsultationsLocked(input, opEpoch)).catch(err => {
+        if (err?.code === 'CLEARED') return { cleared: true, delivered: [], errors: [], pending: 0 }
+        throw err
+      })
+    },
+    async reconcileInFlight({ spaceId, signal } = {}) {
+      const opEpoch = epoch
+      const space = store.getSpace(spaceId)
+      if (!space) throw new ConsultError('SPACE_NOT_FOUND', `空间不存在：${spaceId}`)
+      const consults = Object.values(ledger.consults).filter(item => item.spaceId === spaceId)
+      const items = []
+      let mutated = false
+      for (const record of consults) {
+        const evidence = await findRequestEvidence({
+          liveSession: ctx.sessions?.get?.(record.ownerSessionId) ?? null,
+          sessionController: ctx.sessionController,
+          sessionId: record.ownerSessionId,
+          requestId: record.coalesceBatch?.requestId ?? record.ownerRequestId,
+          signal,
+        })
+        assertCurrentEpoch(opEpoch)
+        if (evidence.found && record.delivered !== true) {
+          record.delivered = true
+          if (record.status !== 'answered' && record.status !== 'reply-pending') record.status = 'delivered-to-owner'
+          record.deliveryNote = 'reconciled via native request evidence'
+          delete record.deliveryError
+          mutated = true
+        }
+        const currentRepo = allSpaceRepos(space).find(item => item.workspaceId === record.repositoryWorkspaceId) ?? null
+        const targetCurrent = Boolean(currentRepo && currentRepo.owner?.sessionId === record.ownerSessionId)
+        const reply = ledger.replies['reply:' + record.consultId] ?? null
+        let replyEvidence = null
+        let observedUnrecordedReply = false
+        if (reply) {
+          const replyReqId = reply.replyRequestId ?? `hive:reply:${record.consultId}`
+          replyEvidence = await findRequestEvidence({
+            liveSession: ctx.sessions?.get?.(reply.toSessionId) ?? null,
+            sessionController: ctx.sessionController,
+            sessionId: reply.toSessionId,
+            requestId: replyReqId,
+            signal,
+          })
+          assertCurrentEpoch(opEpoch)
+          if (replyEvidence.found && reply.routed !== true) {
+            reply.replyRequestId = replyReqId
+            reply.routed = true
+            reply.status = 'routed-to-origin'
+            reply.routeNote = 'reconciled via native reply evidence'
+            reply.routedAt = reply.routedAt ?? new Date().toISOString()
+            delete reply.routeError
+            record.status = 'answered'
+            mutated = true
+          }
+        } else {
+          const foundReply = await findReplyEvidence({
+            liveSession: ctx.sessions?.get?.(record.ownerSessionId) ?? null,
+            sessionController: ctx.sessionController,
+            sessionId: record.ownerSessionId,
+            marker: 'HIVE-REPLY',
+            idField: 'consultId',
+            idValue: record.consultId,
+            signal,
+            validate: ({ envelope, event, seq }) => {
+              if (!envelope || typeof envelope !== 'object') return { valid: false, reason: 'invalid-envelope' }
+              if (typeof envelope.answer !== 'string' || envelope.answer.trim() === '') return { valid: false, reason: 'empty-answer' }
+              const replyTicket = typeof envelope.ticket === 'string' ? envelope.ticket.trim() : ''
+              if (replyTicket !== '' && record.ticket && !sameTicketReference(replyTicket, record.ticket)) return { valid: false, reason: 'ticket-mismatch' }
+              if (ledger.orphanReplies.some(item => item.consultId === record.consultId && item.ownerEventSeq === (seq ?? event?.seq))) return { valid: false, reason: 'rejected-orphan' }
+              if (!targetCurrent) return { valid: false, reason: 'owner-not-current' }
+              return { valid: true }
+            },
+          })
+          observedUnrecordedReply = foundReply.found === true
+        }
+        const deliveryFound = record.delivered === true || evidence.found === true
+        const replyFound = Boolean(reply?.routed === true || replyEvidence?.found === true || observedUnrecordedReply)
+        const state = classifyInFlight({
+          deliveryFound,
+          deliveryProvenAbsent: evidence.provenAbsent === true,
+          replyFound,
+        })
+        items.push({
+          kind: 'consult',
+          id: record.consultId,
+          ticket: record.ticket ?? null,
+          requestId: record.ownerRequestId,
+          replyRequestId: reply ? (reply.replyRequestId ?? `hive:reply:${record.consultId}`) : null,
+          originSessionId: record.fromSessionId,
+          targetSessionId: record.ownerSessionId,
+          targetCurrent,
+          observedUnrecordedReply,
+          status: record.status,
+          ...state,
+          canResend: state.canResend && targetCurrent,
+          evidence,
+          replyEvidence,
+        })
+      }
+      if (mutated) persist()
       return {
-        adapterConfigured: memoryAdapter?.configured === true,
-        spaces: structuredClone(spaceMemoryState),
-        adapterLastStatus: memoryAdapter?.lastStatus ?? {},
-        ledgerMemory: structuredClone(ledger.memory ?? {}),
+        spaceId,
+        checkedAt: new Date().toISOString(),
+        counts: {
+          undelivered: items.filter(i => i.stage === 'undelivered').length,
+          awaitingReply: items.filter(i => i.stage === 'awaiting-reply').length,
+          answered: items.filter(i => i.stage === 'answered').length,
+          needsVerification: items.filter(i => i.needsVerification === true).length,
+        },
+        items,
       }
     },
-    searchOwnerMemory,
     retryReply({ spaceId, replyId }) {
       return enqueue(opEpoch => {
         const reply = ledger.replies[replyId]
@@ -812,7 +1310,7 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
       if (!space) throw new ConsultError('SPACE_NOT_FOUND', `空间不存在：${spaceId}`)
       const consults = Object.values(ledger.consults).filter(item => item.spaceId === spaceId)
       const replies = Object.values(ledger.replies).filter(item => item.spaceId === spaceId)
-      const primary = space.homeRepoMode ? space.homeRepo : space.repo
+      const primary = space.multiRepoMode ? space.coordinationRepo : space.repo
       return {
         spaceId,
         ownerId: primary?.owner?.id ?? null,
@@ -820,22 +1318,22 @@ export function createConsultService({ ctx, store, stateDir, assertCoordinator =
         owner: primary?.owner
           ? { id: primary.owner.id, sessionId: primary.owner.sessionId, ...ownerProfile(primary.owner) }
           : null,
-        repositories: allSpaceRepos(space).map(repo => ({ workspaceId: repo.workspaceId, displayName: repo.displayName, ownerId: repo.owner.id, ownerSessionId: repo.owner.sessionId })),
+        repositories: allSpaceRepos(space).map(repo => ({ workspaceId: repo.workspaceId, displayName: repo.displayName, ownerId: repo.owner?.id ?? null, ownerSessionId: repo.owner?.sessionId ?? null })),
         formalSlotUsed: false,
         pendingCount: consults.filter(item => item.status !== 'answered').length,
         pendingReplyCount: replies.filter(item => item.routed !== true).length,
         consults: structuredClone(consults),
         replies: structuredClone(replies),
-        memory: ledger.memory[spaceId] ? structuredClone(ledger.memory[spaceId]) : null,
         orphanReplyCount: ledger.orphanReplies.length,
       }
     },
-    async injectStatus({ sessionId, noticeId, text }) {
+    async injectStatus({ sessionId, noticeId, text, beforeInject = null }) {
       const opEpoch = epoch
       const id = typeof noticeId === 'string' && noticeId.trim() !== '' ? noticeId.trim() : `notice-${randomUUID()}`
       if (ledger.notices[id] !== undefined) return { accepted: true, duplicate: true, waking: false, sessionId, noticeId: id }
       const agent = await ensureLiveAgent(sessionId)
       assertCurrentEpoch(opEpoch)
+      beforeInject?.()
       const payload = { noticeId: id, text: String(text ?? '') }
       agent.inject(noticeMessage(
         [{ type: 'text', text: `[HIVE-STATUS] ${JSON.stringify(payload)}` }],

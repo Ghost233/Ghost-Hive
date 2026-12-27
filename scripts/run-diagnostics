@@ -1,0 +1,47 @@
+#!/usr/bin/env node
+// Reproducible verification entry for Hive #141 message-flow diagnostics.
+// All browser/evidence output stays in /tmp and is removed before exit.
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { spawnSync } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
+
+const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+const args = process.argv.slice(2)
+const skipBrowser = args.includes('--skip-browser')
+const run = (label, command, commandArgs, options = {}) => {
+  process.stdout.write('\n== ' + label + ' ==\n')
+  const result = spawnSync(command, commandArgs, { cwd: options.cwd ?? repo, encoding: 'utf8', env: { ...process.env, AGENT_BROWSER_BIN: process.env.AGENT_BROWSER_BIN ?? '/Users/ghost233/.local/bin/agent-browser' }, maxBuffer: 32 * 1024 * 1024 })
+  if (result.stdout && !options.quiet) process.stdout.write(result.stdout)
+  if (result.stderr) process.stderr.write(result.stderr)
+  if (result.error || result.status !== 0) {
+    process.stderr.write(label + ' failed (exit ' + String(result.status ?? 'spawn') + ')\n')
+    process.exit(result.status || 1)
+  }
+  return result.stdout
+}
+
+run('message-flow / Gateway / client tests', process.execPath, ['--test', 'tests/diagnostics/message-flow.test.mjs', 'tests/service.test.mjs', 'tests/client-factory-smoke.test.mjs'])
+
+if (!skipBrowser) {
+  const out = fs.mkdtempSync(path.join(os.tmpdir(), 'hive141-diagnostics-evidence-'))
+  try {
+    run('isolated Host Web diagnostics entry', process.execPath, ['scripts/run-diagnostics-check.mjs', '--out', out])
+    const acceptance = JSON.parse(fs.readFileSync(path.join(out, 'acceptance.json'), 'utf8'))
+    if (acceptance.summary?.failed?.length !== 0) { process.stderr.write('Browser checks reported failures.\n'); process.exit(1) }
+  } finally {
+    fs.rmSync(out, { recursive: true, force: true })
+  }
+}
+
+const packCache = fs.mkdtempSync(path.join(os.tmpdir(), 'hive141-npm-cache-'))
+let packOutput
+	try { packOutput = run('offline npm pack dry-run', 'npm', ['pack', '--offline', '--dry-run', '--json', '--cache', packCache], { cwd: path.join(repo, 'plugin/dsh-ghost-hive'), quiet: true }) }
+finally { fs.rmSync(packCache, { recursive: true, force: true }) }
+const parsedPack = JSON.parse(packOutput)
+const pack = Array.isArray(parsedPack) ? parsedPack[0] : Object.values(parsedPack)[0]
+const files = (pack?.files ?? []).map(entry => entry.path)
+if (!files.includes('lib/diagnostics/message-flow.js')) { process.stderr.write('Packed files miss lib/diagnostics/message-flow.js.\n'); process.exit(1) }
+if (fs.existsSync(path.join(repo, 'plugin/dsh-ghost-hive', pack?.filename ?? ''))) { process.stderr.write('npm pack created a tarball in the worktree.\n'); process.exit(1) }
+process.stdout.write('\nPASS: tests, Web diagnostics entry and offline npm pack (' + files.length + ' files).\n')

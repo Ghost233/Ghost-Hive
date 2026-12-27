@@ -28,7 +28,7 @@ function makeRepoFixture() {
   })
   const repoA = repoOf('ws-a', wsA, REPO_A, 'owner-a', 'session-owner-a')
   const repoB = repoOf('ws-b', wsB, REPO_B, 'owner-b', 'session-owner-b')
-  const space = { id: 'space-c83', name: 'C83 双仓空间', homeRepoMode: true, homeRepo: repoA, businessRepos: [repoB] }
+  const space = { id: 'space-c83', name: 'C83 双仓空间', multiRepoMode: true, coordinationRepo: repoA, businessRepos: [repoB] }
   const store = { getSpace: id => (id === space.id ? space : null), listSpaces: () => [space] }
   const executionStore = openExecutionStore(path.join(root, 'executions.json'))
   const intakeStore = openIntakeStore(path.join(root, 'intakes.json'))

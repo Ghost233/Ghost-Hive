@@ -1,0 +1,19 @@
+{
+  "name": "@local/hive-start-probe",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Isolated #104 start-authorization probe: drives real native slash commands, real user turns and production capacity auto-backfill without manual tick.",
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "engines": {
+    "dsh": "^0.3.0-rc.4 || ^0.4.0-alpha.1"
+  }
+}

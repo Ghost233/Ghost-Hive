@@ -9,9 +9,68 @@ import { mainIssueIdentity } from './worktree.js'
 import { assessBranchProtection, BranchProtectionError } from './branch-protection.js'
 import { recordMergeConflict, resubmissionGate } from './merge-conflict.js'
 import { reworkDeliveryGate } from './downstream-rework.js'
+import { testCommandDigest } from './review.js'
+import { runIsolatedReviewTest } from './review/isolated-rerun.js'
 
 const execFileAsync = promisify(execFile)
 const mergeChains = new Map()
+const COMMAND_DIGEST_REF_RE = /^sha256:([0-9a-f]{64})$/
+const SAFE_ERROR_CODE_RE = /^[A-Z0-9_]+$/
+
+function createPhysicalTempDir(prefix, code = 'TRIAL_FAILED') {
+  let root = null
+  try {
+    const tmpRoot = fs.realpathSync(os.tmpdir())
+    root = fs.mkdtempSync(path.join(tmpRoot, prefix))
+    const realRoot = fs.realpathSync(root)
+    const stat = fs.lstatSync(realRoot)
+    if (realRoot !== root || stat.isSymbolicLink() || !stat.isDirectory()) {
+      throw new IntegrationMergeError(code, '无法建立隔离的物理临时目录；拒绝复跑。')
+    }
+    return realRoot
+  } catch (error) {
+    if (root) {
+      try { fs.rmSync(root, { recursive: true, force: true }) } catch {}
+    }
+    if (error instanceof IntegrationMergeError) throw error
+    throw new IntegrationMergeError(code, '无法建立隔离的物理临时目录；拒绝复跑。')
+  }
+}
+
+function formatRerunFailure(error) {
+  const code = error?.code
+  if (typeof code === 'number' && Number.isInteger(code)) return `退出码 ${code}`
+  if (typeof code === 'string' && SAFE_ERROR_CODE_RE.test(code)) return `错误码 ${code}`
+  return '异常'
+}
+
+/** Resolve a digest-referenced test command only through the injected controlled resolver; never store or leak raw scripts. */
+async function resolveVerificationCommand({ resolveTestCommand, review, test }) {
+  const rawCommand = typeof test?.command === 'string' ? test.command : String(test?.command ?? '')
+  const command = rawCommand.trim()
+  if (command === '') throw new IntegrationMergeError('EVIDENCE_GAP', '审查测试证据缺少可复验的命令；证据不全不合。')
+  if (!/^sha256:/i.test(command)) return { command, execCommand: rawCommand, isDigestRef: false }
+  const match = COMMAND_DIGEST_REF_RE.exec(command)
+  if (!match) {
+    throw new IntegrationMergeError('EVIDENCE_GAP', '审查测试命令摘要标识格式无效（必须为 sha256:<64位小写十六进制>）；复验前拒绝合入。')
+  }
+  if (typeof resolveTestCommand !== 'function') {
+    throw new IntegrationMergeError('EVIDENCE_GAP', `审查测试命令仅登记摘要标识 ${command}，缺少受控命令解析器（resolveTestCommand）；复验前拒绝合入。`)
+  }
+  let resolved
+  try {
+    resolved = await resolveTestCommand({ record: review, test })
+  } catch {
+    throw new IntegrationMergeError('EVIDENCE_GAP', `审查测试命令摘要标识 ${command} 解析失败；复验前拒绝合入。`)
+  }
+  if (typeof resolved !== 'string' || resolved.trim() === '') {
+    throw new IntegrationMergeError('EVIDENCE_GAP', `审查测试命令摘要标识 ${command} 未返回有效命令；复验前拒绝合入。`)
+  }
+  if (testCommandDigest(resolved) !== match[1]) {
+    throw new IntegrationMergeError('EVIDENCE_GAP', `审查测试命令摘要标识 ${command} 与解析返回命令摘要不一致；复验前拒绝合入。`)
+  }
+  return { command, execCommand: resolved, isDigestRef: true }
+}
 
 export class IntegrationMergeError extends Error {
   constructor(code, message) {
@@ -182,6 +241,30 @@ export function protectedMergeTargetGate({ iteration, repoBinding }) {
   return { allowed: true, reason: '目标是已登记的本轮迭代集成分支。' }
 }
 
+// A verified remote write remains successful if local synchronization is unsafe.
+// Never touch a checked-out branch, symbolic ref, or a tip moved by another writer.
+async function advanceLocalIntegration({ exec, mergeAdapter, iterationStore, iteration, issueRepo, baseRequest, merge }) {
+  if (!mergeAdapter.fetchIntegrationCommit) return null
+  const ref = `refs/heads/${iteration.branch}`
+  const cwd = issueRepo.workspacePath
+  const inspect = async () => {
+    const current = iterationStore.getById(iteration.id)
+    if (!protectedMergeTargetGate({ iteration: current, repoBinding: issueRepo }).allowed || current.branch !== iteration.branch
+      || current.integrationCommit !== merge.commit) return false
+    const state = await git(exec, cwd, ['for-each-ref', '--format=%(refname):%(objectname):%(symref):%(worktreepath)', ref])
+    return state.ok && state.stdout.trim() === `${ref}:${merge.baseTipBefore}::`
+  }
+  try {
+    if (!await inspect()) return false
+    const readUrl = await assertBoundReadUrl({ exec, worktreePath: cwd, repoBinding: issueRepo })
+    if (readUrl !== baseRequest.readUrl) return false
+    await mergeAdapter.fetchIntegrationCommit({ ...baseRequest, worktreePath: cwd, branch: iteration.branch })
+    const parent = await git(exec, cwd, ['--no-replace-objects', 'rev-parse', '--verify', `${merge.commit}^1`])
+    if (!parent.ok || parent.stdout.trim() !== merge.baseTipBefore || !await inspect()) return false
+    return (await git(exec, cwd, ['update-ref', '--no-deref', ref, merge.commit, merge.baseTipBefore])).ok
+  } catch { return false }
+}
+
 /** The settled merge is integration into the iteration branch only; it never authorizes anything on the formal branch. */
 export function integrationMergeGate(record) {
   if (!record) return { integrated: false, allowed: false, reason: '没有受保护合并登记。' }
@@ -287,7 +370,7 @@ export async function mergeExecutionPr({
   mergeStore,
   mergeAdapter,
   exec = execFileAsync,
-  env = process.env,
+  signal = undefined,
   // Optional read-only evidence gate (e.g. #76 reviewEvidenceGate) consulted when the joint tree
   // provides it; it never writes state and never grants merge authority.
   evidenceGate = null,
@@ -303,6 +386,8 @@ export async function mergeExecutionPr({
   // Optional persistent downstream-rework gate: invalidated #35 evidence must
   // not reach a merge even when the review record itself still looks passed.
   reworkStore = null,
+  // Optional entry-proxy resolver for sha256:<64-hex> test command refs, called only when impact re-verification executes.
+  resolveTestCommand = null,
 }) {
   if (!mergeStore || typeof mergeStore.register !== 'function') throw new IntegrationMergeError('MERGE_STORE_REQUIRED', '缺少受保护合并登记存储。')
   if (!iterationStore || typeof iterationStore.getById !== 'function') throw new IntegrationMergeError('ITERATION_STORE_REQUIRED', '缺少迭代集成分支登记存储。')
@@ -550,8 +635,9 @@ export async function mergeExecutionPr({
       // T34: with a conflict ledger wired, probe the refusal for real conflicted files and
       // record the routing decision; the refusal itself is unchanged.
       if (conflictStore) {
-        const probeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ghost-hive-conflict-probe-'))
+        let probeDir = null
         try {
+          probeDir = createPhysicalTempDir('ghost-hive-conflict-probe-', 'CONFLICT_PROBE_FAILED')
           const probe = await mergeAdapter.trialMerge({ ...baseRequest, branch: iteration.branch, candidateCommit, dir: probeDir })
           const conflictedFiles = extractConflictFiles(probe.stderr)
           if (conflictedFiles.length > 0) {
@@ -565,7 +651,7 @@ export async function mergeExecutionPr({
         } catch {
           // The probe only feeds bookkeeping; the refusal below must stand on its own.
         } finally {
-          fs.rmSync(probeDir, { recursive: true, force: true })
+          if (probeDir) fs.rmSync(probeDir, { recursive: true, force: true })
         }
       }
       throw new IntegrationMergeError('CONFLICT_SUSPECTED', `远端报告候选 ${candidateCommit} 与集成分支存在冲突；拒绝合入。`)
@@ -597,7 +683,11 @@ export async function mergeExecutionPr({
     let rerun = []
     let reused = []
     if (affectedBy.length > 0) {
-      const trialDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ghost-hive-merge-trial-'))
+      const verificationCommands = []
+      for (const test of round.tests) {
+        verificationCommands.push(await resolveVerificationCommand({ resolveTestCommand, review, test }))
+      }
+      const trialDir = createPhysicalTempDir('ghost-hive-merge-trial-', 'TRIAL_FAILED')
       try {
         const trial = await mergeAdapter.trialMerge({ ...baseRequest, branch: iteration.branch, candidateCommit, dir: trialDir })
         if (!trial.ok || trial.conflict) {
@@ -615,15 +705,13 @@ export async function mergeExecutionPr({
         if (trial.tip !== tip.sha) {
           throw new IntegrationMergeError('ITERATION_TIP_DIVERGED', `试合并基准 ${trial.tip} 与远端 tip ${tip.sha} 不一致；停止合入等待核对。`)
         }
-        for (const test of round.tests) {
-          const command = String(test.command ?? '').trim()
-          if (command === '') throw new IntegrationMergeError('EVIDENCE_GAP', '审查测试证据缺少可复验的命令；证据不全不合。')
+        for (const { command, execCommand, isDigestRef } of verificationCommands) {
           try {
-            const run = await exec('/bin/sh', ['-c', command], { cwd: trialDir, env, timeout: 120_000, maxBuffer: 8 * 1024 * 1024 })
+            const run = await runIsolatedReviewTest(execCommand, { cwd: trialDir, signal })
             rerun.push({ command, exitCode: typeof run?.code === 'number' ? run.code : 0, ranAt: new Date().toISOString(), trialTip: trial.tip })
           } catch (error) {
-            const code = typeof error?.code === 'number' ? error.code : null
-            throw new IntegrationMergeError('CHECK_RERUN_FAILED', `按影响复验失败：\`${command}\` 在实际集成分支 tip ${trial.tip} 上退出码 ${code ?? '异常'}（${clip(error?.stderr ?? error?.message ?? error, 200)}）；拒绝合入。`)
+            const label = isDigestRef ? `\`${command}\`` : '已登记测试命令'
+            throw new IntegrationMergeError('CHECK_RERUN_FAILED', `按影响复验失败：${label} 在实际集成分支 tip ${trial.tip} 上${formatRerunFailure(error)}；拒绝合入。`)
           }
         }
       } finally {
@@ -722,8 +810,10 @@ export async function mergeExecutionPr({
       next.integrationCommit = receipt.sha
       next.lastSync = new Date().toISOString()
     })
+    const localAdvanced = await advanceLocalIntegration({ exec, mergeAdapter, iterationStore, iteration, issueRepo, baseRequest, merge: settled.merge })
     return {
       record: settled,
+      localAdvanced,
       merged: true,
       settled: true,
       reverify: {

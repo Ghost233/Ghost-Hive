@@ -104,7 +104,7 @@ function serviceHarness(t) {
 
 test('onboarding endpoint composes existing stores read-only and reports supervision as unavailable', async (t) => {
   const { ctx, call } = serviceHarness(t)
-  const space = ctx.store.createSpace({ name: '现有空间', homeRepoMode: false })
+  const space = ctx.store.createSpace({ name: '现有空间', multiRepoMode: false })
   ctx.modelSettings.setGlobal({ role: 'execution', selection: { provider: 'p', model: 'm', reasoningEffort: 'low' } })
   const result = await call('onboarding')
   assert.equal(result.state.status, 'pending')
@@ -121,7 +121,7 @@ test('onboarding endpoint composes existing stores read-only and reports supervi
 
 test('onboarding endpoint reflects persisted model settings and existing space bindings', async (t) => {
   const { ctx, call, repoDir } = serviceHarness(t)
-  const space = ctx.store.createSpace({ name: '绑定空间', homeRepoMode: false })
+  const space = ctx.store.createSpace({ name: '绑定空间', multiRepoMode: false })
   const workspace = ctx.registry.list()[0]
   const repoFacts = {
     gitRoot: fs.realpathSync(repoDir), remote: { name: 'origin', url: 'https://github.com/acme-org/demo.git', host: 'github.com', owner: 'acme-org', repo: 'demo' },

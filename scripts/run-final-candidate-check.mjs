@@ -120,7 +120,7 @@ function makeSpace({ checkout, owner, repo, spaceId }) {
   return {
     id: spaceId,
     name: repo + ' 空间',
-    homeRepoMode: false,
+    multiRepoMode: false,
     repo: {
       workspaceId: 'ws-' + spaceId,
       workspaceTitle: repo + '-checkout',
@@ -633,7 +633,7 @@ async function main() {
         && allCandidates.every(record => record.complete === false && record.joint.complete === false
           && record.gaps.length > 0 && record.body.includes('不宣告完成'))
         && allCandidates.every(record => record.repoKey === web.repoKey
-          ? record.gaps.some(gap => gap.includes('J2'))
+          ? record.gaps.some(gap => gap.includes('J3')) && !record.gaps.some(gap => gap.includes('J2'))
           : record.gaps.some(gap => gap.includes('J2'))))
 
     mark('round 8: 候选生成后现场再变化 — 旧候选立即失效、按影响复验、同一 PR 身份保持')
@@ -702,7 +702,9 @@ async function main() {
       webFilled.rechecked === true
         && webFilled.record.pr.number === webCandidate.pr.number
         && webFilled.record.joint.expectations.find(item => item.id === 'J3').verified === true
-        && webFilled.record.complete === false)
+        && webFilled.record.joint.complete === true
+        && webFilled.record.gaps.length === 0
+        && webFilled.record.complete === true)
 
     mark('round 8: 受影响既有功能核对 — 主单保持开放、绑定工作区未被触碰、既有登记链完好')
     const checkoutAfter = {

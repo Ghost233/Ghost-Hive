@@ -39,17 +39,48 @@ function classify(body) {
   const userTexts = messages.filter(message => message?.role === 'user').map(message => textOf(message.content))
   // The harness may append a system-reminder as a later user message, so take the
   // most recent user message that carries a Hive marker instead of the literal last one.
-  const markerText = userTexts.filter(text => text.includes('[HIVE-EXCHANGE-')).at(-1) ?? ''
+  const markerText = userTexts.filter(text => text.includes('[HIVE-EXCHANGE-') || text.includes('[HIVE-COALESCE-BATCH ')).at(-1) ?? ''
+  if (markerText.includes('[HIVE-COALESCE-BATCH ')) {
+    const items = markerText.split(/\r?\n/).filter(line => line.startsWith('原请求元数据：')).map(line => envelopeAfter(line, '原请求元数据：')).filter(item => item?.exchangeId)
+    const text = items.map(item => 'HIVE-EXCHANGE-REPLY ' + JSON.stringify({ exchangeId: item.exchangeId, ticket: item.ticket, answer: 'evidence-accepted:' + item.message, verdict: 'accepted' })).join('\n')
+    return { scenario: 'exchange-batch', exchangeId: items.map(item => item.exchangeId).join(','), reply: { kind: 'text', text } }
+  }
   const request = envelopeAfter(markerText, '[HIVE-EXCHANGE-REQUEST]')
   if (request !== null) {
     const reply = { exchangeId: request.exchangeId, answer: `evidence-accepted:${String(request.message ?? '').slice(0, 120)}`, verdict: 'accepted' }
-    if (request.contract) reply.contractStatus = 'accepted'
+    if (request.contract) {
+      reply.contractStatus = 'accepted'
+      if (request.contract.contractRef) reply.contractRef = request.contract.contractRef
+      if (String(request.message ?? '').includes('[MOCK-INTERNAL]')) {
+        reply.answer = 'owner-classified-internal-implementation'
+        reply.contractScope = 'internal-implementation'
+        reply.contractRef = 'src/retry.js#L20'
+      } else if (String(request.message ?? '').includes('[MOCK-REJECT]')) {
+        reply.answer = 'rejected: 公共契约仍规定原类型，修改会破坏兼容性'
+        reply.verdict = 'rejected'
+        reply.contractStatus = 'rejected'
+        reply.contractRef = request.contract.contractRef ?? 'docs/public-api.md'
+        reply.evidence = [{ command: 'node scripts/check-contract.mjs orders', exitCode: 1, summary: '公开契约字段类型不一致' }]
+      }
+    }
     return { scenario: 'exchange-request', exchangeId: request.exchangeId, reply: { kind: 'text', text: `HIVE-EXCHANGE-REPLY ${JSON.stringify(reply)}` } }
   }
   const routed = envelopeAfter(markerText, '[HIVE-EXCHANGE-REPLY]')
   if (routed !== null) return { scenario: 'exchange-reply-ack', exchangeId: routed.exchangeId, reply: { kind: 'text', text: `EXCHANGE-ACK ${routed.exchangeId}` } }
   const escalation = envelopeAfter(markerText, '[HIVE-EXCHANGE-ESCALATION]')
-  if (escalation !== null) return { scenario: 'exchange-escalation-ack', exchangeId: escalation.exchangeId, reply: { kind: 'text', text: `ESCALATION-ACK ${escalation.exchangeId}` } }
+  if (escalation !== null) {
+    if (escalation.reason === 'contract-dispute' && typeof escalation.adjudicationHint === 'string') {
+      const proposerReason = String(escalation.detail?.dispute?.positions?.proposer?.contract?.reason ?? '')
+      const decision = proposerReason.includes('[MOCK-USER-REFERRAL]') ? 'escalate-user' : 'accepted'
+      const adjudication = {
+        exchangeId: escalation.exchangeId, adjudicationId: `adj-mock-${escalation.exchangeId}`, decision,
+        basis: decision === 'accepted' ? '依据公共契约兼容承诺裁决接受，不扩大原工单授权。' : '涉及公共契约版本与业务取舍，超出主管授权，交用户决定。',
+        evidence: [{ command: 'git show dev:docs/public-api.md', exitCode: 0, summary: '核对公开契约与授权范围' }],
+      }
+      return { scenario: 'exchange-adjudication', exchangeId: escalation.exchangeId, reply: { kind: 'text', text: `HIVE-EXCHANGE-ADJUDICATION ${JSON.stringify(adjudication)}` } }
+    }
+    return { scenario: 'exchange-escalation-ack', exchangeId: escalation.exchangeId, reply: { kind: 'text', text: `ESCALATION-ACK ${escalation.exchangeId}` } }
+  }
   return { scenario: 'plain', reply: { kind: 'text', text: 'EXCHANGE-OK' } }
 }
 
@@ -74,6 +105,8 @@ const server = http.createServer(async (req, res) => {
     const { scenario, exchangeId, reply } = classify(body)
     log({ event: 'request', seq: ++requestSeq, scenario, exchangeId: exchangeId ?? null, authOk, model: body.model ?? null, lastUserText: (Array.isArray(body.messages) ? body.messages.filter(message => message?.role === 'user').map(message => textOf(message.content)).at(-1) : '')?.slice(0, 300) })
     if (!authOk) { res.writeHead(401, { 'content-type': 'application/json' }); res.end(JSON.stringify({ error: { message: 'invalid key' } })); return }
+    // Keep the owner in a real running turn while the probe submits two more questions.
+    if (scenario === 'exchange-request' && exchangeId === 'ex-owner') await new Promise(resolve => setTimeout(resolve, 1800))
     sse(res, body, [{ role: 'assistant', content: reply.text }])
   } catch (error) {
     if (!res.headersSent) { res.writeHead(500, { 'content-type': 'application/json' }); res.end(JSON.stringify({ error: { message: String(error?.message ?? error) } })) } else res.end()

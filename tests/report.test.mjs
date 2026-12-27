@@ -1,6 +1,6 @@
 // Unit tests for Ghost-Hive T52a: on-demand single-space work reports
 // (Q80, Q83) - real-record statistics, strict space/time isolation, and a
-// Qwen4 summary that degrades without ever switching models.
+// model summary that degrades without ever switching models.
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { buildSpaceReport, summarizeReport, buildReportPrompt, normalizeReportRange, REPORT_NOTICE, authorizeReportCaller, generateSpaceReport, ReportAccessError } from '../plugin/dsh-ghost-hive/lib/report.js'
@@ -10,8 +10,8 @@ const BETA_KEY = 'github.com/acme-org/service-beta'
 const SELECTION = { provider: 'hive-dispatch-mock', model: 'mock-b' }
 
 const SPACES = [
-  { id: 'space-alpha', name: 'Alpha 空间', homeRepoMode: false },
-  { id: 'space-beta', name: 'Beta 空间', homeRepoMode: false },
+  { id: 'space-alpha', name: 'Alpha 空间', multiRepoMode: false },
+  { id: 'space-beta', name: 'Beta 空间', multiRepoMode: false },
 ]
 
 function intake({ repoKey = ALPHA_KEY, number = 40, spaceId = 'space-alpha', activity = [], closed = false, closedAt = null } = {}) {
@@ -158,6 +158,7 @@ test('the summary uses exactly the explicit local selection and a single-space p
   assert.equal(llm.calls.length, 1)
   assert.equal(llm.calls[0].provider, SELECTION.provider)
   assert.equal(llm.calls[0].model, SELECTION.model)
+  assert.doesNotMatch(llm.calls[0].system, /Qwen4/i)
   const prompt = userPrompt(llm.calls[0])
   assert.match(prompt, /\[HIVE-REPORT space=space-alpha/)
   assert.ok(!prompt.includes('space-beta'))
@@ -169,6 +170,7 @@ test('a missing model or selection is unavailable with the exact notice, without
     const result = await summarizeReport({ stats, ...options })
     assert.equal(result.status, 'unavailable')
     assert.equal(result.summary, null)
+    assert.equal(result.notice, '报告模型不可用，当前仅显示基础统计')
     assert.equal(result.notice, REPORT_NOTICE)
     assert.equal(result.retryable, true)
     assert.equal(options.llm?.calls.length ?? 0, 0)
@@ -205,8 +207,8 @@ test('a stream-level failure or empty answer is unavailable, never a silent succ
 // ---- caller authorization (reuses #19/#27 identity rules) --------------------
 
 const ACCESS_SPACES = [
-  { id: 'space-alpha', name: 'Alpha 空间', homeRepoMode: false, repo: { workspaceId: 'ws-alpha', workspacePath: '/repo/alpha' } },
-  { id: 'space-beta', name: 'Beta 空间', homeRepoMode: false, repo: null },
+  { id: 'space-alpha', name: 'Alpha 空间', multiRepoMode: false, repo: { workspaceId: 'ws-alpha', workspacePath: '/repo/alpha' } },
+  { id: 'space-beta', name: 'Beta 空间', multiRepoMode: false, repo: null },
 ]
 const ACCESS_REGISTRY = { get: id => (id === 'ws-alpha' ? { id: 'ws-alpha', path: '/repo/alpha', sessionIds: ['session-member', 'session-main'] } : undefined) }
 const agentFixture = (sessionId, { cwd = '/repo/alpha', parentSession = null, origin = 'user', delegationDepth = 0 } = {}) => ({

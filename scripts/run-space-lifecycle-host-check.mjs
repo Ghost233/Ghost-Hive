@@ -87,8 +87,8 @@ function seedStores(stateDir, alphaDir, betaDir, wtDir) {
   // entry (no workspace-membership approval); bound-space membership is covered by
   // unit tests against the real #19 findCallerRepos path.
   fs.writeFileSync(spacesPath, JSON.stringify({ version: 1, spaces: [
-    { id: 'space-work', name: '工作', homeRepoMode: false, createdAt: '2026-12-22T00:00:00.000Z', updatedAt: '2026-12-22T00:00:00.000Z', repo: null },
-    { id: 'space-personal', name: '个人', homeRepoMode: false, createdAt: '2026-12-22T00:00:00.000Z', updatedAt: '2026-12-22T00:00:00.000Z', repo: null },
+    { id: 'space-work', name: '工作', multiRepoMode: false, createdAt: '2026-12-22T00:00:00.000Z', updatedAt: '2026-12-22T00:00:00.000Z', repo: null },
+    { id: 'space-personal', name: '个人', multiRepoMode: false, createdAt: '2026-12-22T00:00:00.000Z', updatedAt: '2026-12-22T00:00:00.000Z', repo: null },
   ] }, null, 2) + '\n', { mode: 0o600 })
   const intakeStore = openIntakeStore(path.join(stateDir, 'intakes.json'))
   const executionStore = openExecutionStore(path.join(stateDir, 'executions.json'))

@@ -38,6 +38,39 @@ function withStoreLock(fn) {
 const log = entry => fs.appendFileSync(logPath, JSON.stringify(entry) + '\n')
 const fail = (message, code = 2) => { process.stderr.write(message + '\n'); process.exit(code) }
 
+// #216 isolated work-record receipt path: support gh issue comment + REST comments/repo reads.
+if (argv[0] === 'issue' && argv[1] === 'comment') {
+  if (mode === 'comment-fail') { process.stderr.write('gh: comment endpoint unavailable (isolated fault)\n'); process.exit(1) }
+  const issueNumber = Number(argv[2]);
+  const repoIdx = argv.indexOf('--repo');
+  const bodyIdx = argv.indexOf('--body-file');
+  const repoFull = repoIdx >= 0 ? argv[repoIdx + 1] : '';
+  const bodyFile = bodyIdx >= 0 ? argv[bodyIdx + 1] : '';
+  const parts = repoFull.split('/');
+  const issueStorePath = process.env.HIVE_FAKE_GH_ISSUE_STORE;
+  if (!Number.isSafeInteger(issueNumber) || parts.length !== 3 || parts[0] !== 'github.com' || !bodyFile || !issueStorePath) fail('fake gh: invalid issue comment invocation: ' + argv.join(' '));
+  const body = fs.readFileSync(bodyFile, 'utf8');
+  const lock = issueStorePath + '.lock';
+  const started = Date.now();
+  for (;;) { try { fs.mkdirSync(lock); break } catch { if (Date.now() - started > 10_000) fail('fake gh: comment lock timeout'); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5) } }
+  let id, url;
+  try {
+    const doc = JSON.parse(fs.readFileSync(issueStorePath, 'utf8'));
+    if (!doc.nextCommentId) doc.nextCommentId = 900000;
+    const issue = doc.issues.find(item => item.number === issueNumber && item.repo === parts[2]);
+    if (!issue) fail('fake gh: comment issue not found');
+    if (!Array.isArray(issue.comments)) issue.comments = [];
+    id = doc.nextCommentId++;
+    const now = new Date().toISOString();
+    url = 'https://github.com/' + parts[1] + '/' + parts[2] + '/issues/' + issueNumber + '#issuecomment-' + id;
+    issue.comments.push({ id, body, user: { login: 'alice' }, html_url: url, created_at: now, updated_at: now });
+    fs.writeFileSync(issueStorePath, JSON.stringify(doc, null, 2));
+  } finally { try { fs.rmdirSync(lock) } catch {} }
+  log({ api: 'issue-comment', repo: parts[2], number: issueNumber, id });
+  process.stdout.write(url + '\n');
+  process.exit(0);
+}
+
 function gitBare(args, allowFail = false) {
   try {
     return execFileSync('git', ['-C', bare, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
@@ -93,8 +126,16 @@ if (pathIndex < 0 && rest.includes('user')) {
 }
 
 if (pathIndex < 0) fail('fake gh: unsupported api invocation: ' + argv.join(' '))
-const pathArg = rest[pathIndex]
-const match = /^repos\/([^/]+)\/([^/]+)\/(pulls(?:\/(\d+)(?:\/merge)?)?|branches\/([^/]+)\/protection|commits\/([0-9a-f]+)\/check-runs|rules\/branches\/([^/]+)|issues\/(\d+)(?:\/events)?)$/.exec(pathArg)
+const pathArg = rest[pathIndex].split('?')[0]
+// Work-record receipt read: repository capability metadata.
+if (/^repos\/[^/]+\/[^/]+$/.test(pathArg)) {
+  if (method !== 'GET' || inputFile || Object.keys(fields).length > 0) fail('fake gh: repository metadata is a plain GET')
+  const seg = pathArg.split('/')
+  log({ api: 'repo-view', repo: seg[2], mode })
+  process.stdout.write(JSON.stringify({ full_name: seg[1] + '/' + seg[2], archived: false, has_issues: true, permissions: { pull: true, push: true, admin: false } }))
+  process.exit(0)
+}
+const match = /^repos\/([^/]+)\/([^/]+)\/(pulls(?:\/(\d+)(?:\/merge)?)?|branches\/([^/]+)\/protection|commits\/([0-9a-f]+)\/check-runs|rules\/branches\/([^/]+)|issues\/(\d+)(?:\/(events|comments))?)$/.exec(pathArg)
 if (!match) fail('fake gh: unsupported REST path: ' + pathArg)
 const baseOwner = match[1]
 const baseRepo = match[2]
@@ -105,6 +146,7 @@ const checkSha = match[6] || null
 const rulesBranch = match[7] || null
 const issueNumber = match[8] ? Number(match[8]) : null
 const issueEventsPath = issueNumber !== null && /\/events$/.test(pathArg)
+const issueCommentsPath = issueNumber !== null && /\/comments$/.test(pathArg)
 
 if (rulesBranch) {
   if (method !== 'GET' || !paginate || !slurp || inputFile) fail('fake gh: active branch rules require paginated GET with slurp')
@@ -139,7 +181,7 @@ if (issueNumber !== null) {
   const loadIssueDoc = () => {
     const doc = JSON.parse(fs.readFileSync(issueStorePath, 'utf8'))
     if (!doc.nextEventId) doc.nextEventId = 1
-    for (const issue of doc.issues) if (!Array.isArray(issue.events)) issue.events = []
+    for (const issue of doc.issues) { if (!Array.isArray(issue.events)) issue.events = []; if (!Array.isArray(issue.comments)) issue.comments = [] }
     return doc
   }
   const restIssue = issue => ({
@@ -147,9 +189,21 @@ if (issueNumber !== null) {
     html_url: 'https://github.com/' + baseOwner + '/' + baseRepo + '/issues/' + issue.number,
     state: issue.state,
     closed_at: issue.closedAt || null,
+    locked: false,
+    comments: Array.isArray(issue.comments) ? issue.comments.length : 0,
+    title: issue.title || 'issue',
     // per-issue flag set by the check script to prove the adapter rejects PR-typed numbers
     ...(issue.isPullRequest ? { pull_request: { url: 'https://github.com/' + baseOwner + '/' + baseRepo + '/pull/' + issue.number } } : {}),
   })
+  if (method === 'GET' && issueCommentsPath) {
+    if (inputFile || Object.keys(fields).some(key => key !== 'per_page') || !paginate || !slurp) fail('fake gh: issue comments require paginated GET with slurp')
+    const issue = loadIssueDoc().issues.find(item => item.number === issueNumber && item.repo === baseRepo)
+    if (!issue) { process.stderr.write('gh: Not Found (HTTP 404)\n'); process.exit(1) }
+    const comments = issue.comments ?? []
+    log({ api: 'issue-comments', repo: baseRepo, number: issueNumber, count: comments.length, mode })
+    process.stdout.write(JSON.stringify([comments]))
+    process.exit(0)
+  }
   if (method === 'GET' && !issueEventsPath) {
     if (inputFile || Object.keys(fields).length > 0) fail('fake gh: issue view requires an explicit GET without body or fields')
     const issue = loadIssueDoc().issues.find(item => item.number === issueNumber && item.repo === baseRepo)

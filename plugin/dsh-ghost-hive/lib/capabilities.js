@@ -10,7 +10,6 @@ const LABELS = {
   executionModel: '执行模型',
   workspace: '工作区',
   supervision: '监督',
-  memory: '外部记忆',
 }
 
 function rollupSpaceStatus(entries) {
@@ -140,185 +139,18 @@ function buildSupervision(input = {}) {
   }
 }
 
-const MEMORY_STATE_LABELS = {
-  verified: '已核实（空间作用域）',
-  'not-checked': '未检查',
-  offline: '离线',
-  unconfigured: '未配置',
-  'service-absent': '外部服务缺席',
-  unverified: '未核实（降级）',
-  'disabled-by-config': '已关闭（工作区配置）',
-}
-
-function memoryRemedyFor(memoryState, pluginPresent) {
-  switch (memoryState) {
-    case 'verified':
-      return '无需修复：适配器服务端凭据与隔离探针均已通过。若需关闭，可将 memoryAdapter.enabled 设为 false 或在仓库 .openviking 配置 recall.enabled=false。'
-    case 'not-checked':
-      return '尚未有该空间的记忆尝试记录。需要核实作用域时发起一次负责人咨询（或调用 hive_space_memory_search 触发检查）后再点重新检查；只读诊断不会主动开通账户、发探针或召回。'
-    case 'offline':
-      return '检查 OpenViking 服务进程、端口与 memoryAdapter.endpoint/adminKey（个人凭据）是否恢复可达；服务恢复后发起一次负责人咨询或记忆检索完成重新核实，再点重新检查。断连期间无需停业务。'
-    case 'unconfigured':
-      return '无需记忆可保持默认关闭；如需已核实的跨次记忆，在插件 overlay 配置 memoryAdapter: { endpoint, adminKey }（指向 api_key 模式 OpenViking）后重启宿主。'
-    case 'service-absent':
-      return pluginPresent
-        ? '如需已核实记忆，恢复 memoryAdapter 配置并重启宿主，再发起一次咨询或检索核实；不需要记忆可保持关闭。'
-        : '如需外部记忆，重新挂载官方 OpenViking 记忆插件或恢复 memoryAdapter 配置并重启宿主；不需要记忆可忽略，Hive 不会另建替代记忆库。'
-    case 'unverified':
-      return '将 OpenViking 服务切换为强制 api_key 隔离的服务端模式并确认个人 key 有效（当前服务未拒绝跨 peer/跨用户负向探针），然后发起一次咨询或检索重新核实。'
-    case 'disabled-by-config':
-      return '工作区配置主动关闭（安全 opt-out）。如需恢复记忆，移除 .openviking/config*.json 中的 recall.enabled=false，并确保 memoryAdapter 已核实后再重新检查。'
-    default:
-      return '检查 memoryAdapter 配置与外部 OpenViking 服务状态。'
-  }
-}
-
-function classifySpaceMemory(entry, adapterConfigured, pluginPresent) {
-  const assessment = entry.assessment ?? {}
-  const ls = entry.lastStatus ?? null
-  const ledger = entry.ledger ?? null
-  const inMemory = entry.inMemory ?? null
-  const base = {
-    spaceId: entry.spaceId,
-    spaceName: entry.spaceName,
-    repoKey: entry.repoKey ?? null,
-    workspaceId: entry.workspaceId ?? null,
-    diagnosticPeerId: assessment.diagnosticPeerId ?? null,
-    diagnosticRecallPeerScope: assessment.diagnosticRecallPeerScope ?? null,
-    recallEnabled: assessment.recallEnabled ?? null,
-  }
-  if (assessment.verdict === 'memory-disabled' || assessment.recallEnabled === false) {
-    return {
-      ...base,
-      memoryState: 'disabled-by-config',
-      status: 'disabled',
-      stateLabel: MEMORY_STATE_LABELS['disabled-by-config'],
-      policyMode: assessment.policyMode ?? (pluginPresent ? 'off' : null),
-      adapterRecall: false,
-      sharedUserRootRisk: 'cannot-rule-out',
-      attemptAt: ledger?.at ?? null,
-      detail: '工作区 .openviking 配置 recall.enabled=false，已显式关闭长期记忆召回（安全 opt-out）。',
-      remedy: memoryRemedyFor('disabled-by-config', pluginPresent),
-    }
-  }
-  const lastRecall = inMemory?.lastRecall ?? null
-  let memoryState, status, attemptAt = ls?.at ?? ledger?.at ?? null, stateReason = ''
-  const probes = ls?.probes ?? ledger?.scopeProbes ?? null
-  let adapterScope = ledger?.adapterScope ?? null
-  if (!adapterConfigured) {
-    if (!ls && !ledger && !inMemory) {
-      memoryState = 'unconfigured'
-      status = 'disabled'
-      stateReason = pluginPresent
-        ? '未配置外部记忆适配器（默认关闭）；已挂载官方记忆插件，负责人会话官方策略固定为 off，不召回共享用户根。'
-        : '未配置外部记忆适配器且宿主未挂载官方记忆插件（无外部记忆入口的默认关闭态）；无外部记忆召回。'
-    } else {
-      memoryState = 'service-absent'
-      status = pluginPresent ? 'degraded' : 'unavailable'
-      stateReason = pluginPresent
-        ? `外部服务缺席/已停用：memoryAdapter 当前未配置或已禁用（lastStatus=${ls?.state ?? 'none'}，ledger=${ledger?.verdict ?? 'none'}）；适配器召回已关闭，官方策略固定为 off。`
-        : `外部服务缺席：memoryAdapter 当前未配置/已禁用且官方记忆插件未挂载（上次状态 lastStatus=${ls?.state ?? 'none'}，ledger=${ledger?.verdict ?? 'none'}）。`
-    }
-  } else if (ls?.state === 'unavailable' || (ls?.state === 'verified' && lastRecall && lastRecall.ok === false && Date.parse(lastRecall.at) > (Date.parse(ls.at) || 0))) {
-    memoryState = 'offline'
-    status = 'unavailable'
-    attemptAt = lastRecall && lastRecall.ok === false && ls?.state !== 'unavailable' ? lastRecall.at : ls?.at
-    stateReason = `离线：OpenViking 服务不可达或鉴权/绑定读取失败（${ls?.reason ?? lastRecall?.reason ?? '连接失败'}）。普通咨询不注入召回并照常进行。`
-  } else if (ls?.state === 'unverified') {
-    memoryState = 'unverified'
-    status = 'degraded'
-    stateReason = `作用域探针未通过（HTTP own=${probes?.own ?? '?'} crossPeer=${probes?.crossPeer ?? '?'} crossUser=${probes?.crossUserWithSpoofedHeaders ?? '?'}）：${ls.reason ?? '服务器未强制空间隔离'}。召回保持关闭。`
-  } else if (ls?.state === 'verified' || (!ls && ledger?.verdict === 'space-scoped-adapter' && ledger?.adapterRecall === true)) {
-    memoryState = 'verified'
-    status = 'ok'
-    attemptAt = ls?.at ?? ledger?.at ?? null
-    adapterScope = adapterScope ?? (ls ? { peerId: ls.peerId, accountId: ls.accountId, userId: ls.userId } : null)
-    stateReason = `已核实：api_key 个人凭据绑定 (account=${adapterScope?.accountId ?? ls?.accountId ?? '?'}, user=${adapterScope?.userId ?? ls?.userId ?? '?'}, peer=${adapterScope?.peerId ?? '?'})，peer_scope=actor 且 exclude_uris 排除共享用户根；官方 openvikingMemory 策略保持 off。`
-  } else if (!ls && ledger) {
-    memoryState = ledger.verdict === 'memory-unavailable' ? 'service-absent' : 'unverified'
-    status = memoryState === 'service-absent' ? (pluginPresent ? 'degraded' : 'unavailable') : 'degraded'
-    stateReason = ledger.reason ?? '最近一次咨询记忆评估未核实适配器作用域，召回保持关闭。'
-  } else {
-    memoryState = 'not-checked'
-    status = 'unknown'
-    attemptAt = null
-    stateReason = '未检查：适配器已配置，但该空间还没有任何核实或召回尝试记录；诊断只读取已有尝试事实，不主动初始化账户或发请求。'
-  }
-  return {
-    ...base,
-    memoryState,
-    status,
-    stateLabel: MEMORY_STATE_LABELS[memoryState],
-    policyMode: pluginPresent ? 'off' : null,
-    adapterRecall: memoryState === 'verified',
-    isolation: memoryState === 'verified' ? 'server-enforced-peer-scope' : 'unverified',
-    sharedUserRootRisk: memoryState === 'verified' ? 'excluded-from-recall-query' : 'cannot-rule-out',
-    attemptAt: attemptAt ?? null,
-    probes,
-    detail: `[${MEMORY_STATE_LABELS[memoryState]}] ${stateReason}`,
-    remedy: memoryRemedyFor(memoryState, pluginPresent),
-  }
-}
-
-function rollupMemoryStatus(entries) {
-  if (!entries.length) return 'disabled'
-  if (entries.every(entry => entry.status === 'disabled')) return 'disabled'
-  const active = entries.filter(entry => entry.status !== 'disabled')
-  if (active.every(entry => entry.status === 'ok')) return 'ok'
-  if (active.every(entry => entry.status === 'unavailable')) return 'unavailable'
-  if (active.every(entry => entry.status === 'unknown')) return 'unknown'
-  return 'degraded'
-}
-
-function buildMemory(input = {}) {
-  const adapterConfigured = input.adapterConfigured === true
-  const pluginPresent = input.pluginPresent === true
-  const spaces = (input.spaces ?? []).map(entry => classifySpaceMemory(entry, adapterConfigured, pluginPresent))
-  const status = rollupMemoryStatus(spaces)
-  const affected = status === 'ok'
-    ? []
-    : ['已核实空间作用域的长期记忆召回（<hive-memory-context> 注入）', 'hive_space_memory_search 已核实记忆检索（降级/离线时返回不可用原因，不返回共享根内容）']
-  const policyCaveat = pluginPresent
-    ? '官方 openvikingMemory 在负责人会话上的策略固定为 off（官方策略若无法固定为 off，该次负责人咨询按 #32 报 MEMORY_POLICY_UNAVAILABLE 失败关闭以防共享根召回，不影响其他空间与基础执行）。'
-    : '当前未挂载官方记忆插件，不存在官方插件自动注入共享根上下文的路径。'
-  const impact = status === 'ok'
-    ? '各空间记忆均处于已核实空间作用域（个人 key 绑定、peer_scope=actor、排除共享用户根、官方插件策略 off）或已按配置安全关闭；跨空间共享根不会被召回。'
-    : `外部记忆状态分布：${spaces.length ? spaces.map(s => `${s.spaceName}：${s.stateLabel}`).join('；') : '无已绑定空间'}。仅上述长期记忆召回/记忆检索受限或关闭，普通负责人咨询在无记忆上下文时照常送达与回投。Hive 不自建替代记忆库，仓库内 peer.id/peer_scope 配置从不作为授权依据。${policyCaveat}`
-  const remedies = [...new Set(spaces.filter(s => s.memoryState !== 'verified' && s.memoryState !== 'disabled-by-config').map(s => s.remedy))]
-  const remedy = status === 'ok'
-    ? '无需修复（已核实作用域由服务端凭据强制；如需关闭可设 memoryAdapter.enabled=false 或工作区 recall.enabled=false）。'
-    : remedies.length ? remedies.join(' ') : '无需修复（记忆按工作区配置关闭，普通咨询照常）。'
-  const detail = `适配器${adapterConfigured ? '已配置' : '未配置/未启用'}，官方记忆插件${pluginPresent ? '已挂载（负责人策略 off）' : '未挂载'}；诊断仅读取本地配置、lastStatus 缓存与已持久化评估记录，未初始化账户、未调模型、未发起检索召回。`
-  return {
-    id: 'memory',
-    label: LABELS.memory,
-    status,
-    optional: true,
-    required: false,
-    adapterConfigured,
-    pluginPresent,
-    affectedActions: affected,
-    unaffectedActions: ['无长期记忆时的普通负责人咨询与答复回投', '正式工单接管与进度查看', '执行派单与原生模型回合执行', '任务看板与空间绑定快照查看'],
-    impact,
-    remedy,
-    detail,
-    spaces,
-  }
-}
-
-export function buildCapabilityDiagnostics({ checkedAt, externalSkills, githubAuth = [], executionModel = [], workspace = [], supervision, memory } = {}) {
+export function buildCapabilityDiagnostics({ checkedAt, externalSkills, githubAuth = [], executionModel = [], workspace = [], supervision } = {}) {
   const capabilities = [
     buildExternalSkills(externalSkills),
     buildGithubAuth(githubAuth),
     buildExecutionModel(executionModel),
     buildWorkspace(workspace),
     buildSupervision(supervision),
-    buildMemory(memory),
   ]
   const degraded = capabilities.filter(item => item.status !== 'ok' && item.status !== 'disabled')
   const overall = degraded.length === 0 ? 'ok' : 'degraded'
   const summary = degraded.length === 0
-    ? '外部技能、GitHub 授权、执行模型、工作区、监督与外部记忆当前检查均正常（监督或记忆关闭亦不影响基础执行与普通咨询）。'
+    ? '外部技能、GitHub 授权、执行模型、工作区与监督当前检查均正常（监督关闭亦不影响基础执行）。'
     : `受影响能力：${degraded.map(item => item.label).join('、')}。各项影响范围与修复办法见下，未列出的能力及空间不受限制。`
   return { version: 1, checkedAt: checkedAt ?? new Date().toISOString(), overall, summary, capabilities }
 }

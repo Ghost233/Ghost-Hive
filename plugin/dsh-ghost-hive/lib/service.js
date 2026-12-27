@@ -6,18 +6,28 @@ import path from 'node:path'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { Remote, RemoteError, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
-import { allSpaceRepos, repositoryKey } from './multi-repo.js'
-import { inspectRepository, validateDevBranch } from './inspect.js'
-import { SPACE_COLORS, SPACE_ICONS } from './store.js'
+import { allSpaceRepos, repositoryKey, displayRepository } from './multi-repo.js'
+import { assertWorkspaceRoot, inspectRepository, validateDevBranch } from './inspect.js'
+import { SPACE_COLORS, SPACE_ICONS, spaceLifecycleOf } from './store.js'
 import { boardQueueOf, buildBoardSnapshot, BOARD_SUPERVISION_UNAVAILABLE } from './board.js'
 import { stopManagedIssue, continueManagedIssue } from './board-control.js'
 import { readModelCatalog } from './model-settings.js'
 import { buildTaskDetail } from './task-detail.js'
-import { buildInboxSnapshot, buildDeliveryInbox } from './inbox.js'
+import { buildInboxSnapshot, buildDeliveryInbox, ruleDeliveryView } from './inbox.js'
+import { resolveSpaceManagerTarget } from './reminders.js'
+import { collectNativePendingQuestions, managedQuestionTargets } from './inbox/native-questions.js'
+import { buildUserPendingView } from './inbox/user-pending.js'
+import { pendingBindingEventOf, pendingVersionOf, pendingStaleError, matchesPendingVersion } from './inbox/pending-binding.js'
+import { createAnswerContinuation } from './inbox/answer-continuation.js'
 import { buildCapabilityDiagnostics, checkSupervisionModel } from './capabilities.js'
 import { summarizeMaterial } from './timeline.js'
 import { parseIssueReference } from './github-issue.js'
-import { assessMemoryScope } from './memory.js'
+import { buildActionAuthorizationView } from './authorization/action-authorization-view.js'
+import { queueAdjustmentAuthority, readyQueueSources } from './ready-queue.js'
+import { summarizeRawInspectionHistory } from './inspection-history.js'
+import { readSessionEvents } from './execution.js'
+import { isHistoryExpired } from './retention.js'
+import { MAX_EVENT_PROMPT } from './automation/event-rules.js'
 
 const execFileAsync = promisify(execFile)
 const SERVICE_KEY = 'hiveRemote'
@@ -76,16 +86,15 @@ function toRemoteError(error) {
   return new RemoteError(code, error instanceof Error ? error.message : String(error), {})
 }
 
+import { spaceManagerGuidance } from './manager/consult-guidance.js'
+import { resolveSpaceManagerClaim } from './manager/authority.js'
 function resolveSpaceManager(space, intakes, workspaces) {
-  const claims = new Set(intakes.filter(record => record.spaceId === space?.id)
-    .map(record => record.mainSessionId).filter(id => typeof id === 'string' && id.trim() !== ''))
-  if (space?.managerSessionId) claims.add(space.managerSessionId)
-  if (claims.size !== 1) return { claimCount: claims.size, sessionId: null }
-  const [id] = claims
-  const primary = space.homeRepoMode ? space.homeRepo : space.repo
+  const claim = resolveSpaceManagerClaim(space, intakes)
+  if (claim.claimCount !== 1) return claim
+  const primary = space.multiRepoMode ? space.coordinationRepo : space.repo
   const workspace = primary?.workspaceId ? workspaces.find(item => item.id === primary.workspaceId) : null
-  const matches = Array.isArray(workspace?.sessionIds) && workspace.sessionIds.includes(id)
-  return { claimCount: 1, sessionId: matches ? id : null }
+  const matches = Array.isArray(workspace?.sessionIds) && workspace.sessionIds.includes(claim.sessionId)
+  return { claimCount: 1, sessionId: matches ? claim.sessionId : null }
 }
 
 /**
@@ -108,13 +117,25 @@ function visibleSpacesOf(service) {
 
 function buildInboxView(service, allIntakes = service.intakeStore?.listTakeovers?.() ?? [], visibleSpaces = visibleSpacesOf(service)) {
   const allExecutions = typeof service.executionStore?.list === 'function' ? service.executionStore.list() : []
+  const allWorkRecords = typeof service.workRecordStore?.list === 'function' ? service.workRecordStore.list() : []
   const visibleSpaceIds = visibleSpaces === null ? null : new Set(visibleSpaces.map(space => space.id))
   const intakes = visibleSpaceIds === null ? allIntakes : allIntakes.filter(record => visibleSpaceIds.has(record.spaceId))
   const executions = visibleSpaceIds === null ? allExecutions : allExecutions.filter(record => visibleSpaceIds.has(record.spaceId))
+  const workRecords = visibleSpaceIds === null ? allWorkRecords : allWorkRecords.filter(record => visibleSpaceIds.has(record.spaceId))
   let reminderLedger = null
   try { reminderLedger = typeof service.reminders?.ledger === 'function' ? service.reminders.ledger() : null } catch { reminderLedger = null }
   let alertLedger = null
   try { alertLedger = typeof service.reminders?.timelineAlerts === 'function' ? service.reminders.timelineAlerts() : null } catch { alertLedger = null }
+  let discoveryLedger = null
+  try {
+    if (service.discovery && typeof service.discovery.statusForViewer === 'function') {
+      discoveryLedger = visibleSpaceIds === null ? service.discovery.status() : service.discovery.statusForViewer({ allowedSpaceIds: [...visibleSpaceIds] })
+    }
+  } catch { discoveryLedger = null }
+  let ruleDeliveries = []
+  try { ruleDeliveries = typeof service.reminders?.ruleDeliveries === 'function' ? service.reminders.ruleDeliveries() : [] } catch { ruleDeliveries = [] }
+  let eventDeliveries = []
+  try { eventDeliveries = typeof service.eventNotifications?.deliveries === 'function' ? service.eventNotifications.deliveries() : [] } catch { eventDeliveries = [] }
   const readLedger = typeof service.inboxReads?.list === 'function' ? service.inboxReads.list() : null
   // T60c：监督事件与 #86 的收件箱投影共用同一事件流，不另开第二套来源。
   const allSupervision = typeof service.supervisionEntries === 'function' ? service.supervisionEntries() ?? [] : []
@@ -131,17 +152,129 @@ function buildInboxView(service, allIntakes = service.intakeStore?.listTakeovers
       if (manager.claimCount === 1 && manager.sessionId) managerBySpace.set(space.id, { sessionId: manager.sessionId })
     }
   } catch { /* no trusted manager this run: inbox events simply carry manager: null */ }
+  let suggestions = []
+  try {
+    if (service.suggestionService && typeof service.suggestionService.list === 'function') {
+      suggestions = service.suggestionService.list({ spaceIds: visibleSpaceIds })
+    }
+  } catch { suggestions = [] }
+  // Contract disputes that exceeded manager authority reuse the inbox pending projection.
+  // Read only visible spaces, and only their own exchange records, so another/archived space never leaks in.
+  const exchanges = []
+  if (visibleSpaces !== null && typeof service.exchange?.getStatus === 'function') {
+    for (const space of visibleSpaces) {
+      try {
+        const status = service.exchange.getStatus(space.id)
+        for (const exchange of status?.exchanges ?? []) {
+          if (exchange?.spaceId === space.id) exchanges.push({ ...exchange, spaceName: exchange.spaceName ?? space.name })
+        }
+      } catch { /* an unreadable exchange ledger never blocks unrelated inbox items */ }
+    }
+  }
   return buildInboxSnapshot({
     intakes,
     executions,
+    suggestions,
+    exchanges,
+    spaces: visibleSpaces ?? [],
     supervisionEntries: supervisionEntries ?? [],
+    discovery: discoveryLedger,
     reminderLedger,
+    ruleDeliveries,
+    eventDeliveries,
     readLedger,
     alertLedger,
     decisions: service.decisions,
     managerBySpace,
     capacitySnapshot,
+    workRecords,
   })
+}
+
+function buildReminderRulesView(service) {
+  if (!service.reminders || typeof service.reminders.listRules !== 'function') throw new Error('定时提醒服务未启用。')
+  const intakes = typeof service.intakeStore?.listTakeovers === 'function' ? service.intakeStore.listTakeovers() : []
+  const spaces = (typeof service.store?.listSpaces === 'function' ? service.store.listSpaces({ includeArchived: true }) : []).map(space => {
+    const target = resolveSpaceManagerTarget({ spaceId: space.id, intakes, store: service.store, workspaceRegistry: service.registry, managerHandoverStore: service.managerHandoverStore })
+    return {
+      id: space.id,
+      name: space.name ?? space.id,
+      managerSessionId: target.ok === true ? target.sessionId : null,
+      lifecycle: spaceLifecycleOf(space),
+      repos: allSpaceRepos(space).map(repo => ({
+        key: repositoryKey(repo),
+        label: displayRepository(repo),
+        workspaceId: repo.workspaceId,
+        isCoordinationRepo: Boolean(space.multiRepoMode && space.coordinationRepo?.workspaceId === repo.workspaceId),
+        ownerSessionId: repo.owner?.sessionId ?? null,
+      })),
+    }
+  })
+  // Selectable fixed targets for timed wake. Only a starting-point listing:
+  // a saved rule keeps its stored session id and never resolves it by role.
+  const sessions = []
+  const seenSessions = new Set()
+  try {
+    for (const workspace of typeof service.registry?.list === 'function' ? service.registry.list() : []) {
+      for (const sessionId of Array.isArray(workspace?.sessionIds) ? workspace.sessionIds : []) {
+        if (typeof sessionId !== 'string' || sessionId === '' || seenSessions.has(sessionId)) continue
+        seenSessions.add(sessionId)
+        sessions.push({ id: sessionId, workspaceId: workspace.id ?? null, workspaceName: workspace.name ?? workspace.path ?? workspace.id ?? null })
+      }
+    }
+  } catch { /* no trusted registry listing this run: fixed target selection stays empty */ }
+  const nowMs = Date.now()
+  const eventRules = typeof service.eventNotifications?.listRules === 'function'
+    ? service.eventNotifications.listRules().map(rule => ({ deliveryMode: 'notice', targetSessionId: null, prompt: null, ...rule }))
+    : []
+  const eventDeliveries = typeof service.eventNotifications?.deliveries === 'function'
+    ? service.eventNotifications.deliveries()
+      .filter(row => row && typeof row.id === 'string' && row.id !== '' && !isHistoryExpired(row.scheduledAt ?? row.triggeredAt ?? row.deliveredAt, nowMs))
+      .map(ruleDeliveryView)
+    : []
+  const archivedSessionIds = new Set(Array.isArray(service.registry?.archivedSessionIds) ? service.registry.archivedSessionIds : [])
+  const eventSessions = (typeof service.registry?.list === 'function' ? service.registry.list() : []).flatMap(workspace => {
+    const spaceIds = spaces.filter(space => {
+      const record = typeof service.store?.getSpace === 'function' ? service.store.getSpace(space.id) : null
+      return Boolean(record) && allSpaceRepos(record).some(repo => repo?.workspaceId === workspace.id)
+    }).map(space => space.id)
+    return (Array.isArray(workspace.sessionIds) ? workspace.sessionIds : []).map(sessionId => ({
+      sessionId, workspaceId: workspace.id, workspaceTitle: workspace.title ?? workspace.id,
+      archived: archivedSessionIds.has(sessionId), spaceIds,
+    }))
+  })
+  return {
+    rules: service.reminders.listRules(),
+    deliveries: service.reminders.ruleDeliveries().map(ruleDeliveryView),
+    summary: service.reminders.ruleSummary?.() ?? null,
+    // #158: event notifications are user-configured rules over already-polled
+    // source events, separate from timed reminders and managed-task follow-up.
+    eventRules,
+    eventDeliveries,
+    eventSummary: service.eventNotifications?.summary?.() ?? { rules: 0, active: 0, deliveries: 0, delivered: 0, noticePending: 0, noticeUnavailable: 0 },
+    eventKinds: ['all', 'comment', 'self-work-comment', 'comment-removed', 'issue-facts'],
+    eventSessions,
+    eventPromptMax: MAX_EVENT_PROMPT,
+    spaces,
+    sessions,
+    now: new Date(nowMs).toISOString(),
+  }
+}
+
+/** #122: one user-pending read over the same visible spaces as inbox(); native
+ * sessions are read-only and failures degrade to a source entry, never throw. */
+async function inboxPriorityViewOf(service, signal) {
+  const spaces = visibleSpacesOf(service)
+  const allIntakes = typeof service.intakeStore?.listTakeovers === 'function' ? service.intakeStore.listTakeovers() : []
+  const allExecutions = typeof service.executionStore?.list === 'function' ? service.executionStore.list() : []
+  const visibleIds = spaces === null ? null : new Set(spaces.map(space => space.id))
+  const intakes = visibleIds === null ? allIntakes : allIntakes.filter(record => visibleIds.has(record.spaceId))
+  const executions = visibleIds === null ? allExecutions : allExecutions.filter(record => visibleIds.has(record.spaceId))
+  const inbox = buildInboxView(service, intakes, spaces)
+  const sessionController = typeof service.ctx?.get === 'function' ? service.ctx.get('sessionController') : service.ctx?.sessionController
+  const targets = managedQuestionTargets({ intakes, executions })
+  const nativeSessions = targets.length === 0 ? [] : await collectNativePendingQuestions({ sessionController, sessions: targets, timeoutMs: 8000, signal })
+  return buildUserPendingView({ inbox, nativeSessions, decisions: service.decisions })
 }
 
 function resolveRegisteredWorkspace(registry, workspaceId) {
@@ -159,10 +292,33 @@ async function inspectWorkspaceForBinding(workspace, devBranch, signal) {
     listWorkspaceBranches(workspace.path),
   ])
   signal?.throwIfAborted()
-  if (gitFacts.gitRoot !== fs.realpathSync(workspace.path)) {
-    throw new Error(`工作区必须位于 Git 仓库根目录：${gitFacts.gitRoot}`)
-  }
+  assertWorkspaceRoot(workspace, gitFacts)
   return { ...gitFacts, branches, devBranch: branch }
+}
+
+async function inspectWorkspaceForCoordination(workspace, devBranch, signal) {
+  signal?.throwIfAborted()
+  const [gitFacts, branches] = await Promise.all([
+    inspectRepository(workspace.path),
+    listWorkspaceBranches(workspace.path),
+  ])
+  signal?.throwIfAborted()
+  assertWorkspaceRoot(workspace, gitFacts)
+  if (gitFacts.empty) return { ...gitFacts, branches, devBranch: null }
+  if (typeof devBranch !== 'string' || devBranch.trim() === '') {
+    throw new Error('已有提交的协调工作区仍必须提供已有开发分支 devBranch；只有空仓库可免分支绑定。')
+  }
+  const branch = await validateDevBranch(workspace.path, devBranch)
+  signal?.throwIfAborted()
+  return { ...gitFacts, branches, devBranch: branch }
+}
+
+async function inspectWorkspaceForPromotion(workspace, signal) {
+  signal?.throwIfAborted()
+  const gitFacts = await inspectRepository(workspace.path)
+  signal?.throwIfAborted()
+  assertWorkspaceRoot(workspace, gitFacts)
+  return gitFacts
 }
 
 /**
@@ -171,14 +327,52 @@ async function inspectWorkspaceForBinding(workspace, devBranch, signal) {
  * without a generated Typert build step.
  */
 function supervisionInfoOf(service) {
-  if (typeof service?.supervision?.status === 'function') return service.supervision.status()
+  if (typeof service?.supervision?.status === 'function') {
+    const info = service.supervision.status()
+    if (info && info.diagnosisOutage === undefined && typeof service?.diagnosis?.outage === 'function') {
+      try { return { ...info, diagnosisOutage: service.diagnosis.outage() } } catch { return info }
+    }
+    return info
+  }
   return { status: BOARD_SUPERVISION_UNAVAILABLE, label: '未接入', reason: 'no-production-service', detail: '生产监督服务未接入' }
+}
+
+function nativeServicesOf(service) {
+  const ctx = service.ctx
+  const get = name => (typeof ctx?.get === 'function' ? ctx.get(name) : ctx?.[name])
+  return { sessionController: get('sessionController'), agents: get('agents'), subagents: get('subagents'), jobs: get('jobs'), userQuestions: get('userQuestions') }
+}
+
+// Plain function form so trusted fixtures calling the Remote prototype directly
+// use the same continuation wiring as an instance.
+function answerContinuationOf(service) {
+  if (service.answerContinuation) return service.answerContinuation
+  const ctx = service.ctx
+  const get = name => (typeof ctx?.get === 'function' ? ctx.get(name) : ctx?.[name])
+  const gate = service.lifecycleGate ?? get('lifecycleGate') ?? ctx?.lifecycleGate ?? ctx?.lifecycle ?? null
+  service.answerContinuation = createAnswerContinuation({
+    decisions: service.decisions,
+    executionStore: service.executionStore,
+    intakeStore: service.intakeStore,
+    store: service.store,
+    getNativeServices: () => nativeServicesOf(service),
+    getCapacityService: () => service.capacityService ?? null,
+    lifecycleGate: gate,
+  })
+  return service.answerContinuation
 }
 export class HiveRemoteService extends TypertRemoteService {
   static inject = ['workspaceRegistry']
 
-  constructor(ctx, { store, workspaceRegistry, intakeStore = null, executionStore = null, capacityService = null, onboardingStore = null, modelSettings = null, supervisionConfig = null, reminders = null, supervisionEntries = null, supervision = null, inboxReads = null, decisions = null, candidateStore = null, mainSettleStore = null, executionPrStore = null, reviewStore = null, mergeStore = null, memoryDiagnosticsSource = null }) {
+  constructor(ctx, { store, workspaceRegistry, intakeStore = null, executionStore = null, capacityService = null, onboardingStore = null, modelSettings = null, supervisionConfig = null, reminders = null, eventNotifications = null, supervisionEntries = null, supervision = null, diagnosis = null, inboxReads = null, decisions = null, answerContinuation = null, lifecycleGate = null, candidateStore = null, mainSettleStore = null, executionPrStore = null, reviewStore = null, mergeStore = null, repoDescriptions = null, discovery = null, startAuthorizationStore = null, managerHandover = null, ownerHandover = null, managerHandoverStore = null, ownerHandoverStore = null, lifecycle = null, canActSpace = null, queueAuthority = null, workRecordStore = null, exchange = null, coalesce = null, suggestions = null }) {
     super(ctx, SERVICE_KEY, { namespace: HIVE_REMOTE_NAMESPACE })
+    this.managerCoordinator = managerHandover
+    this.ownerCoordinator = ownerHandover
+    this.managerHandoverStore = managerHandoverStore
+    this.ownerHandoverStore = ownerHandoverStore
+    this.lifecycle = lifecycle
+    this.canActSpace = canActSpace
+    this.queueAuthority = typeof queueAuthority === 'function' ? queueAuthority : queueAdjustmentAuthority
     this.ctx = ctx
     this.store = store
     this.registry = workspaceRegistry
@@ -188,7 +382,10 @@ export class HiveRemoteService extends TypertRemoteService {
     this.onboardingStore = onboardingStore
     this.modelSettings = modelSettings
     this.reminders = reminders
+    this.eventNotifications = eventNotifications
     this.decisions = decisions
+    this.answerContinuation = answerContinuation
+    this.lifecycleGate = lifecycleGate
     this.candidateStore = candidateStore
     this.mainSettleStore = mainSettleStore
     this.executionPrStore = executionPrStore
@@ -197,8 +394,15 @@ export class HiveRemoteService extends TypertRemoteService {
     this.supervisionConfig = supervisionConfig
     this.supervisionEntries = supervisionEntries
     this.supervision = supervision
+    this.diagnosis = diagnosis
     this.inboxReads = inboxReads
-    this.memoryDiagnosticsSource = memoryDiagnosticsSource
+    this.repoDescriptions = repoDescriptions
+    this.discovery = discovery
+    this.startAuthorizationStore = startAuthorizationStore
+    this.workRecordStore = workRecordStore
+    this.exchange = exchange
+    this.coalesce = coalesce
+    this.suggestionService = suggestions
     hiveServiceInstance = this
   }
 
@@ -221,7 +425,7 @@ export class HiveRemoteService extends TypertRemoteService {
             spaceName: space.name,
             displayName: repo.displayName ?? repo.repoName,
             repositoryKey: repositoryKey(repo),
-            role: space.homeRepoMode ? (repo.workspaceId === space.homeRepo?.workspaceId ? 'coordination' : 'business') : 'single',
+            role: space.multiRepoMode ? (repo.workspaceId === space.coordinationRepo?.workspaceId ? 'coordination' : 'business') : 'single',
           })
         }
       }
@@ -277,6 +481,7 @@ export class HiveRemoteService extends TypertRemoteService {
         }
       } catch { sessionStates = null }
       const snapshot = buildBoardSnapshot({
+        queueSources: readyQueueSources(this.store, this.intakeStore),
         spaces: visibleSpaces ?? (typeof this.store?.listSpaces === 'function' ? this.store.listSpaces() : []),
         intakes,
         executions,
@@ -360,6 +565,91 @@ export class HiveRemoteService extends TypertRemoteService {
         mainSummaries,
       })
       return { ...buildInboxView(this, intakes, spaces), delivery, supervision: supervisionInfoOf(this) }
+    } catch (error) { throw toRemoteError(error) }
+  }
+
+  /** Read-only timed reminder rules, delivered inbox occurrences and selectable spaces. */
+  reminderRules() {
+    try { return buildReminderRulesView(this) } catch (error) { throw toRemoteError(error) }
+  }
+
+  /** Add or edit one user-managed timed reminder rule (ordinary inbox notification, no model). */
+  saveReminderRule(input) {
+    try {
+      if (!this.reminders || typeof this.reminders.saveRule !== 'function') throw new Error('定时提醒服务未启用。')
+      const rule = this.reminders.saveRule(input)
+      return { ...buildReminderRulesView(this), rule }
+    } catch (error) { throw toRemoteError(error) }
+  }
+
+  /** Pause or resume one timed reminder rule; disabling stops future triggers and pending notices. */
+  setReminderRuleEnabled(id, enabled) {
+    try {
+      if (!this.reminders || typeof this.reminders.setRuleEnabled !== 'function') throw new Error('定时提醒服务未启用。')
+      const rule = this.reminders.setRuleEnabled(id, enabled)
+      return { ...buildReminderRulesView(this), rule }
+    } catch (error) { throw toRemoteError(error) }
+  }
+
+  /** Delete one timed reminder rule; delivered inbox history is retained. */
+  deleteReminderRule(id) {
+    try {
+      if (!this.reminders || typeof this.reminders.deleteRule !== 'function') throw new Error('定时提醒服务未启用。')
+      const deleted = this.reminders.deleteRule(id)
+      return { ...buildReminderRulesView(this), deleted }
+    } catch (error) { throw toRemoteError(error) }
+  }
+
+  /** Read-only event notification rules over the shared managed-poll event stream. */
+  eventNotificationRules() {
+    try { return buildReminderRulesView(this) } catch (error) { throw toRemoteError(error) }
+  }
+
+  /** Add or edit one ordinary event notification rule; never starts a model turn. */
+  saveEventNotificationRule(input) {
+    try {
+      if (!this.eventNotifications || typeof this.eventNotifications.saveRule !== 'function') throw new Error('事件通知服务未启用。')
+      const eventRule = this.eventNotifications.saveRule(input)
+      return { ...buildReminderRulesView(this), eventRule }
+    } catch (error) { throw toRemoteError(error) }
+  }
+
+  /** Pause or resume one event notification rule without touching other rules or managed follow-up. */
+  setEventNotificationRuleEnabled(id, enabled) {
+    try {
+      if (!this.eventNotifications || typeof this.eventNotifications.setRuleEnabled !== 'function') throw new Error('事件通知服务未启用。')
+      const eventRule = this.eventNotifications.setRuleEnabled(id, enabled)
+      return { ...buildReminderRulesView(this), eventRule }
+    } catch (error) { throw toRemoteError(error) }
+  }
+
+  /** Delete one event notification rule; delivered inbox history is retained. */
+  deleteEventNotificationRule(id) {
+    try {
+      if (!this.eventNotifications || typeof this.eventNotifications.deleteRule !== 'function') throw new Error('事件通知服务未启用。')
+      const deleted = this.eventNotifications.deleteRule(id)
+      return { ...buildReminderRulesView(this), deleted }
+    } catch (error) { throw toRemoteError(error) }
+  }
+
+  /**
+   * Improvement suggestions derived from real failure/blocker ledgers (#200).
+   * Bare identifier parameter for Typert source-mode descriptor discovery.
+   * Read-only over visible (non-archived) spaces; decision status comes from
+   * the shared inbox-decisions ledger. Never changes config or installs Skills.
+   */
+  suggestions(spaceId) {
+    try {
+      if (!this.suggestionService || typeof this.suggestionService.list !== 'function') throw new Error('改进建议服务未启用。')
+      const visible = visibleSpacesOf(this)
+      let spaceIds = visible === null ? null : new Set(visible.map(space => space.id))
+      if (spaceId !== undefined && spaceId !== null) {
+        if (typeof spaceId !== 'string' || spaceId.trim() === '') throw new Error('spaceId 必须是非空字符串空间 ID；查询全部可见空间请省略或传 null。')
+        const requested = spaceId.trim()
+        if (spaceIds !== null && !spaceIds.has(requested)) throw new Error(`空间不存在或已归档，不返回其改进建议：${requested}`)
+        spaceIds = new Set([requested])
+      }
+      return this.suggestionService.list({ spaceIds })
     } catch (error) { throw toRemoteError(error) }
   }
 
@@ -451,6 +741,243 @@ export class HiveRemoteService extends TypertRemoteService {
     } catch (error) { throw toRemoteError(error) }
   }
 
+  /** #120 read-only cross-space inspection history from the bounded per-space ledger. */
+  inspectionHistory(input) {
+    try {
+      input = input && typeof input === 'object' && !Array.isArray(input) ? input : {}
+      const history = this.supervision?.inspectionHistory ?? null
+      if (!history || typeof history.query !== 'function') {
+        return { available: false, capacity: 0, spaces: [], records: [], total: 0, totalRetained: 0, countsBySpace: {}, evictedBySpace: {}, limit: 0, pageLimit: 0, offset: 0 }
+      }
+      const visible = visibleSpacesOf(this)
+      const storeList = visible ?? (typeof this.store?.listSpaces === 'function' ? this.store.listSpaces() : [])
+      const names = new Map((Array.isArray(storeList) ? storeList : []).map(space => [space.id, space.name]))
+      const allowedSpaceIds = visible === null ? null : visible.map(space => space.id)
+      const result = history.query({
+        spaceId: input.spaceId, status: input.status, verdict: input.verdict, role: input.role, query: input.query,
+        from: input.from, to: input.to, limit: input.limit, offset: input.offset, allowedSpaceIds,
+      })
+      const evictedBySpace = result.evictedBySpace ?? {}
+      const spaces = (Array.isArray(storeList) ? storeList : [])
+        .filter(space => allowedSpaceIds === null || allowedSpaceIds.includes(space.id))
+        .map(space => ({ id: space.id, name: space.name, retained: result.countsBySpace?.[space.id] ?? 0, evicted: evictedBySpace[space.id] ?? 0, capacity: result.limit }))
+      return {
+        available: true, capacity: result.limit, spaces,
+        ...result,
+        records: result.records.map(record => ({ ...record, spaceName: names.get(record.spaceId) ?? record.spaceId })),
+      }
+    } catch (error) { throw toRemoteError(error) }
+  }
+
+  /** #120 locate one inspection's native supervisor session and read its original transcript on demand. */
+  async inspectionSession(input, signal) {
+    try {
+      const request = typeof input === 'string' ? { id: input } : (input && typeof input === 'object' ? input : {})
+      const history = this.supervision?.inspectionHistory ?? null
+      const id = typeof request.id === 'string' ? request.id.trim() : ''
+      const requestedSessionId = typeof request.sessionId === 'string' ? request.sessionId.trim() : ''
+      let record = null
+      if (id !== '') {
+        record = typeof history?.get === 'function' ? history.get(id) : undefined
+        if (!record) { const error = new Error(`巡检记录不存在或已被本空间淘汰：${id}`); error.code = 'inspection-not-found'; throw error }
+      }
+      if (requestedSessionId !== '' && record && record.sessionId !== requestedSessionId) { const error = new Error('所请求的会话不是该巡检记录的原生监督会话。'); error.code = 'session-mismatch'; throw error }
+      const sessionId = record?.sessionId ?? requestedSessionId
+      if (sessionId === '') { const error = new Error('该巡检结果没有关联的原生监督会话。'); error.code = 'inspection-session-missing'; throw error }
+      const assertVisible = () => {
+        const known = new Set(typeof this.supervision?.inspectionSessionIds === 'function' ? this.supervision.inspectionSessionIds() : [])
+        if (!known.has(sessionId)) { const error = new Error('所请求的会话不是已登记的原生监督会话，拒绝读取或定位。'); error.code = 'inspection-session-unverified'; throw error }
+        const visible = visibleSpacesOf(this)?.map(space => space.id) ?? []
+        const scope = record ? visible.filter(spaceId => spaceId === record.spaceId) : visible
+        if (!scope.length || !this.supervision.inspectionSessionIds(scope).includes(sessionId)) {
+          const error = new Error('该监督会话所属空间不在当前视图。')
+          error.code = 'inspection-not-found'
+          throw error
+        }
+      }
+      assertVisible()
+      const controller = typeof this.ctx?.get === 'function' ? this.ctx.get('sessionController') : this.ctx?.sessionController
+      if (!controller || typeof controller.events !== 'function') { const error = new Error('宿主原生会话服务不可用，无法读取原始历史。'); error.code = 'session-unavailable'; throw error }
+      let events
+      try {
+        const timeout = AbortSignal.timeout(20_000)
+        const combined = signal && typeof AbortSignal.any === 'function' ? AbortSignal.any([signal, timeout]) : timeout
+        events = await readSessionEvents(controller, sessionId, combined)
+      } catch (error) {
+        const unavailable = new Error('原生监督会话不可用或已无法读取：' + String(error?.message ?? error).slice(0, 200))
+        unavailable.code = 'session-unavailable'
+        throw unavailable
+      }
+      assertVisible()
+      const raw = summarizeRawInspectionHistory(events)
+      return { ok: true, recordId: record?.id ?? null, sessionId, spaceId: record?.spaceId ?? null, issueKey: record?.issueKey ?? null, role: record?.role ?? null, raw }
+    } catch (error) { throw toRemoteError(error) }
+  }
+
+  /** #121 per-target patrol controls, scoped to the same visible spaces as inspection history. */
+  inspectionTargets() {
+    try {
+      const supervision = this.supervision
+      if (!supervision || typeof supervision.inspectionTargets !== 'function') return { available: false, targets: [], settings: null }
+      const visible = visibleSpacesOf(this)
+      const storeList = visible ?? (typeof this.store?.listSpaces === 'function' ? this.store.listSpaces() : [])
+      const names = new Map((Array.isArray(storeList) ? storeList : []).map(space => [space.id, space.name]))
+      const allowedSpaceIds = visible === null ? null : visible.map(space => space.id)
+      const result = supervision.inspectionTargets({ allowedSpaceIds })
+      const targets = (Array.isArray(result?.targets) ? result.targets : [])
+        .filter(target => allowedSpaceIds === null || allowedSpaceIds.includes(target.spaceId))
+        .map(target => ({ ...target, spaceName: names.get(target.spaceId) ?? target.spaceId }))
+      return { available: true, ...result, targets }
+    } catch (error) { throw toRemoteError(error) }
+  }
+
+  /** #121 pause or resume patrol for one visible managed target only. */
+  async inspectionSetTargetPaused(input, signal) {
+    try {
+      signal?.throwIfAborted()
+      const request = input && typeof input === 'object' && !Array.isArray(input) ? input : {}
+      const issueKey = typeof request.issueKey === 'string' ? request.issueKey.trim() : ''
+      if (typeof request.paused !== 'boolean') {
+        const error = new Error('巡检暂停状态必须是布尔值。')
+        error.code = 'inspection-invalid-input'
+        throw error
+      }
+      const supervision = this.supervision
+      if (!supervision || typeof supervision.setTargetPaused !== 'function') {
+        const error = new Error('生产监督服务未接入，无法控制目标巡检。')
+        error.code = 'supervision-unavailable'
+        throw error
+      }
+      const current = this.inspectionTargets().targets.find(target => target.issueKey === issueKey)
+      if (issueKey === '' || !current) {
+        const error = new Error('巡检目标不存在或所属空间不在当前视图。')
+        error.code = 'inspection-not-found'
+        throw error
+      }
+      await supervision.setTargetPaused(issueKey, request.paused)
+      const updated = this.inspectionTargets().targets.find(target => target.issueKey === issueKey)
+      if (!updated) {
+        const error = new Error('巡检目标在操作期间已不可见。')
+        error.code = 'inspection-not-found'
+        throw error
+      }
+      return { ok: true, target: updated }
+    } catch (error) { throw toRemoteError(error) }
+  }
+
+  /** #121 immediate check for one visible enabled target; shares in-flight and concurrency guards with periodic patrol. */
+  async inspectionCheckNow(input, signal) {
+    try {
+      signal?.throwIfAborted()
+      const request = input && typeof input === 'object' && !Array.isArray(input) ? input : {}
+      const issueKey = typeof request.issueKey === 'string' ? request.issueKey.trim() : ''
+      const supervision = this.supervision
+      if (!supervision || typeof supervision.checkTargetNow !== 'function') {
+        const error = new Error('生产监督服务未接入，无法立即巡检。')
+        error.code = 'supervision-unavailable'
+        throw error
+      }
+      const current = this.inspectionTargets().targets.find(target => target.issueKey === issueKey)
+      if (issueKey === '' || !current) {
+        const error = new Error('巡检目标不存在或所属空间不在当前视图。')
+        error.code = 'inspection-not-found'
+        throw error
+      }
+      const summary = await supervision.checkTargetNow(issueKey)
+      const checkedList = Array.isArray(summary?.checked) ? summary.checked.filter(Boolean) : []
+      const checked = checkedList.find(item => item.issueKey === issueKey) ?? null
+      let skipped = null
+      if (Array.isArray(summary?.skipped)) skipped = summary.skipped.find(item => item?.issueKey === issueKey) ?? null
+      else if (typeof summary?.skipped === 'string') skipped = { issueKey, reason: summary.skipped }
+      const updated = this.inspectionTargets().targets.find(target => target.issueKey === issueKey)
+      if (!updated) {
+        const error = new Error('巡检目标在检查期间已不可见。')
+        error.code = 'inspection-not-found'
+        throw error
+      }
+      return {
+        ok: true, issueKey, started: checked !== null, checked, skipped,
+        target: updated,
+        summary: { origin: summary?.origin ?? null, at: summary?.at ?? null, managed: summary?.managed ?? 0, due: summary?.due ?? 0 },
+      }
+    } catch (error) { throw toRemoteError(error) }
+  }
+
+  /** #122: user-pending inbox projection. Native session questions are read
+   * verbatim through the session controller (never answered or approved here);
+   * team-handled technical items and ordinary progress stay in separate
+   * sections so only business authorization choices enter 待你决定. */
+  async inboxPriority(signal) {
+    try {
+      return await inboxPriorityViewOf(this, signal)
+    } catch (error) { throw toRemoteError(error) }
+  }
+
+  /** Record this answer and route it only to the verified current recipient. Native approvals stay in DSH. */
+  async inboxAnswerPending(itemId, input) {
+    try {
+      if (!this.decisions) throw new Error('决策记录服务未启用。')
+      if (typeof itemId !== 'string' || itemId.trim() === '') throw new Error('请提供待决事项 itemId。')
+      const view = await inboxPriorityViewOf(this)
+      const item = (view.userPending ?? []).find(row => row.id === itemId)
+      const payload = input !== null && typeof input === 'object' ? input : {}
+      const seen = typeof payload.bindingVersion === 'string' ? payload.bindingVersion : ''
+      const storedBefore = this.decisions.view().decisions[itemId] ?? null
+      const kind = payload.kind
+      const option = kind === 'choose' && typeof payload.option === 'string' ? payload.option.trim() : null
+      const note = typeof payload.note === 'string' ? payload.note.trim() : ''
+      const sameStoredAnswer = storedBefore !== null && seen !== '' && storedBefore.bindingVersion === seen && ['choose', 'agree', 'reject', 'supplement'].includes(kind) && (
+        kind === 'supplement'
+          ? storedBefore.history?.at(-1)?.kind === 'supplement' && storedBefore.history.at(-1).note === note && storedBefore.note === note
+          : storedBefore.kind === kind && (kind === 'choose' ? storedBefore.option === option : true) && (note === '' || storedBefore.note === note)
+      )
+      const storedDelivery = storedBefore ? this.decisions.deliveryFor(itemId) : null
+      const alreadyDelivered = storedDelivery?.status === 'accepted' || storedDelivery?.status === 'observed' || storedDelivery?.status === 'delivered'
+      // #209: after an accepted delivery the native call may close (or briefly
+      // re-project without the closed call). An exact retry reads the receipt,
+      // never writes again or executes a second native steer. A different answer
+      // or stale version still falls through to the binding/stale checks below.
+      if (sameStoredAnswer && alreadyDelivered) {
+        return { ok: true, duplicate: true, decision: storedBefore, itemId, bindingVersion: seen, nativeApproval: false, deliveredToSession: true, delivery: storedDelivery, continuation: { status: storedDelivery?.status ?? null, reason: storedDelivery?.reason ?? null } }
+      }
+      if (!item) {
+        if (sameStoredAnswer) {
+          return { ok: true, duplicate: true, decision: storedBefore, itemId, bindingVersion: seen, nativeApproval: false, deliveredToSession: false, delivery: storedDelivery, continuation: { status: storedDelivery?.status ?? null, reason: storedDelivery?.reason ?? null } }
+        }
+        throw pendingStaleError('收件箱中没有该待决事项，或已过期/不属于当前空间，未记录。请刷新后重新核对并选择。')
+      }
+      if (item.nativeApproval) throw new Error('原生审批不在收件箱处理，请打开来源会话使用 DSH 原生审批。')
+      // The event is rebuilt only from the live server item. The client submits
+      // the opaque version it actually displayed; any change to source, original
+      // text, option content/descriptions, availability or basis changes that version.
+      const event = pendingBindingEventOf(item)
+      const expectedVersion = pendingVersionOf(event)
+      const seenVersion = seen
+      if (seenVersion === '') {
+        throw pendingStaleError('该待决事项缺少所见版本标识，未记录。请刷新后重新核对并选择。')
+      }
+      if (!matchesPendingVersion(seenVersion, expectedVersion)) {
+        throw pendingStaleError('该待决事项的来源、原文或选项已变化，未记录刚才的选择。请刷新后重新核对并选择。')
+      }
+      if (!item.answerable) throw new Error('该事项缺少可核对的原文或方案，请打开来源入口处理。')
+      if (!['choose', 'agree', 'reject', 'supplement'].includes(kind)) throw new Error(`未知的决定类型：${String(kind)}`)
+      if (kind === 'supplement' && typeof payload.note === 'string' && payload.note.trim() === '') throw new Error('补充意见不能为空。')
+      const result = this.decisions.decide(event, { ...payload, bindingVersion: expectedVersion })
+      const continuation = await answerContinuationOf(this).continueAfterAnswer({ item, event, decision: result.decision, viewer: view })
+      const decision = continuation.decision ?? result.decision
+      return {
+        ...result,
+        decision,
+        itemId: item.id,
+        bindingVersion: expectedVersion,
+        nativeApproval: false,
+        deliveredToSession: continuation.deliveredToSession === true,
+        delivery: continuation.delivery ?? null,
+        continuation: { status: continuation.status ?? null, reason: continuation.reason ?? null },
+      }
+    } catch (error) { throw toRemoteError(error) }
+  }
+
   /**
    * Read-only task detail (T43a). Derives one managed issue's detail from the same
    * durable evidence as the board: intake record (requirement excerpt, saved plan,
@@ -502,7 +1029,7 @@ export class HiveRemoteService extends TypertRemoteService {
         sessionIds.push(other.mainSessionId, other.takeover?.sessionId)
       }
       const sessionStates = liveSessionStates(this.ctx, sessionIds)
-      const { queueByKey } = boardQueueOf(intakes, executions)
+      const { queueByKey } = boardQueueOf(intakes, executions, readyQueueSources(this.store, this.intakeStore))
       const queueEntry = queueByKey.get(issueKey) ?? null
       return buildTaskDetail({
         spaces: this.store.listSpaces(),
@@ -521,10 +1048,10 @@ export class HiveRemoteService extends TypertRemoteService {
     } catch (error) { throw toRemoteError(error) }
   }
 
-  nativeServices() {
-    const get = name => (typeof this.ctx?.get === 'function' ? this.ctx.get(name) : this.ctx?.[name])
-    return { sessionController: get('sessionController'), agents: get('agents'), subagents: get('subagents'), jobs: get('jobs') }
-  }
+  nativeServices() { return nativeServicesOf(this) }
+
+  /** #209: build once over the same ledger/stores when a fixture did not wire one. */
+  answerContinuationFor() { return answerContinuationOf(this) }
 
   /**
    * T43c native stop from the task board: cancels the managed session's active
@@ -535,8 +1062,28 @@ export class HiveRemoteService extends TypertRemoteService {
   async stopIssue(repoKey, number, signal) {
     try {
       signal?.throwIfAborted()
+      // Buffered normal messages for a stopped ticket must never fire later;
+      // native stop/cancel itself is never routed through or delayed by coalesce.
+      try { this.coalesce?.cancelByIssue(repoKey, number) } catch { /* never block native stop */ }
       return await stopManagedIssue({ executionStore: this.executionStore, intakeStore: this.intakeStore, ...this.nativeServices(), repoKey, number, signal })
     } catch (error) { throw toRemoteError(error) }
+  }
+
+  // Coalesce inspection/drain/cancel helpers. Kept off REMOTE_EXPORTS so the Web
+  // gateway marker list stays unchanged; parameters are bare identifiers without defaults.
+  async coalesceStatus(sessionId) {
+    try { return this.coalesce?.status(sessionId ?? null) ?? { enabled: false, items: [], batches: [] } }
+    catch (error) { throw toRemoteError(error) }
+  }
+
+  async coalesceFlush(sessionId) {
+    try { return (await this.coalesce?.flush(sessionId ?? null)) ?? { deliveredBatches: 0, deliveredItems: 0, failedBatches: 0 } }
+    catch (error) { throw toRemoteError(error) }
+  }
+
+  async coalesceCancelTicket(repoKey, number) {
+    try { return this.coalesce?.cancelByIssue(repoKey, number) ?? { cancelled: [] } }
+    catch (error) { throw toRemoteError(error) }
   }
 
   /**
@@ -581,6 +1128,30 @@ export class HiveRemoteService extends TypertRemoteService {
     } catch (error) { throw toRemoteError(error) }
   }
 
+  /**
+   * Adjust one ticket's schedule from an authorized manager or repository-owner
+   * session. Scope decides whether the stored order is cross-repository
+   * (manager) or repository-local (owner); callers cannot use owner scope to
+   * reorder another repository. This path never starts, cancels or resumes a task.
+   */
+  async adjustQueueOrder(input) {
+    const { repoKey, number, scope, order, sessionId, model = null } = input ?? {}
+    try {
+      const key = typeof repoKey === 'string' ? repoKey.trim() : ''
+      const issueNumber = Number(number)
+      if (!key || !Number.isSafeInteger(issueNumber) || issueNumber <= 0) throw new Error('请提供完整仓库键 repoKey 与正整数工单编号。')
+      if (scope !== 'manager' && scope !== 'owner') throw new Error('调度顺序范围只能是 manager（主管跨仓）或 owner（负责人仓内）。')
+      if (order !== null && (!Number.isSafeInteger(order) || order <= 0)) throw new Error('调度顺序必须是正整数，或传 null 解除该层安排。')
+      if (typeof this.intakeStore?.setQueueOrder !== 'function') throw new Error('接管台账不支持顺序调整。')
+      const existing = this.intakeStore.getTakeover({ repoKey: key, number: issueNumber })
+      if (!existing) throw new Error('工单 ' + key + '#' + issueNumber + ' 尚未被 Hive 接管。')
+      const authority = this.queueAuthority({ sessionId, record: existing, scope, repoKey: key })
+      if (authority !== scope) throw new Error('没有权限调整该范围的调度顺序：跨仓顺序仅限当前空间主管，仓内顺序仅限本仓负责人。')
+      const result = this.intakeStore.setQueueOrder({ repoKey: key, number: issueNumber, scope, order, sessionId, model })
+      return { repoKey: key, number: issueNumber, scope, order: result.order, previous: result.previous, record: result.record }
+    } catch (error) { throw toRemoteError(error) }
+  }
+
   /** Read-only Git remote, account and branch inspection for one registered workspace. */
   async inspectWorkspace(workspaceId, signal) {
     try {
@@ -591,9 +1162,7 @@ export class HiveRemoteService extends TypertRemoteService {
         listWorkspaceBranches(workspace.path),
       ])
       signal?.throwIfAborted()
-      if (gitFacts.gitRoot !== fs.realpathSync(workspace.path)) {
-        throw new Error(`工作区必须位于 Git 仓库根目录：${gitFacts.gitRoot}`)
-      }
+      assertWorkspaceRoot(workspace, gitFacts)
       return { ...gitFacts, branches }
     } catch (error) { throw toRemoteError(error) }
   }
@@ -606,9 +1175,9 @@ export class HiveRemoteService extends TypertRemoteService {
     } catch (error) { throw toRemoteError(error) }
   }
 
-  async createSpace(name, homeRepoMode, icon, color) {
+  async createSpace(name, multiRepoMode, icon, color) {
     try {
-      return { space: this.store.createSpace({ name, homeRepoMode: homeRepoMode ?? false, icon, color }) }
+      return { space: this.store.createSpace({ name, multiRepoMode: multiRepoMode ?? false, icon, color }) }
     } catch (error) { throw toRemoteError(error) }
   }
 
@@ -618,7 +1187,7 @@ export class HiveRemoteService extends TypertRemoteService {
     const open = async () => {
       const current = () => {
         const space = this.store.getSpace(spaceId)
-        const repo = space?.homeRepoMode ? space.homeRepo : space?.repo
+        const repo = space?.multiRepoMode ? space.coordinationRepo : space?.repo
         const workspaces = this.registry.list()
         const workspace = workspaces.find(item => item.id === repo?.workspaceId)
         if (!matchesBinding(this.registry, workspace, repo)) throw new Error('请先核对并绑定主管工作区。')
@@ -644,7 +1213,7 @@ export class HiveRemoteService extends TypertRemoteService {
       const latest = current()
       if (latest.sessionId) return { sessionId: latest.sessionId }
       if (latest.repo.workspaceId !== workspaceId || !latest.workspace.sessionIds?.includes(sessionId)) throw new Error('主管会话不在目标工作区。')
-      const text = `你是 Ghost Hive 项目主管，空间 ID ${spaceId}。用 hive_list_spaces 核对当前绑定，按需用 hive_consult_owner 咨询仓库负责人。可以先讨论需求和规划，无需工单。只有用户明确指定工单并要求接管或开工时才执行对应操作。`
+      const text = spaceManagerGuidance({ spaceId })
       agent.inject({ id: randomUUID(), role: 'user', content: [{ type: 'text', text }], source: { kind: 'hive-status', form: 'notice', summary: 'Hive 项目主管职责' } })
       this.store.setManagerSession({ spaceId, sessionId })
       return { sessionId }
@@ -652,6 +1221,94 @@ export class HiveRemoteService extends TypertRemoteService {
     const pending = open().catch(error => { throw toRemoteError(error) })
     this.managerOpens.set(spaceId, pending)
     try { return await pending } finally { this.managerOpens.delete(spaceId) }
+  }
+
+  /** Manager handover and in-flight result continuation (#102). Delegates to the production handover coordinator. */
+  managerHandoverStatus(spaceId) {
+    try { return this.managerCoordinator.requireSpaceStatus(spaceId) } catch (error) { throw toRemoteError(error) }
+  }
+
+  async managerHandover(spaceId, input) {
+    try { return await this.managerCoordinator.handover(spaceId, input === undefined ? {} : input) } catch (error) { throw toRemoteError(error) }
+  }
+
+  async managerConfigure(spaceId, patch) {
+    try { return await this.managerCoordinator.configure(spaceId, patch === undefined ? {} : patch) } catch (error) { throw toRemoteError(error) }
+  }
+
+  managerBrief(spaceId) {
+    try { return this.managerCoordinator.brief(spaceId) } catch (error) { throw toRemoteError(error) }
+  }
+
+  managerOldSession(spaceId, sessionId) {
+    try { return this.managerCoordinator.readOldSession(spaceId, sessionId) } catch (error) { throw toRemoteError(error) }
+  }
+
+  managerResultArrive(spaceId, input) {
+    try { return this.managerCoordinator.arriveResult(spaceId, input === undefined ? {} : input) } catch (error) { throw toRemoteError(error) }
+  }
+
+  managerResults(spaceId) {
+    try { return this.managerCoordinator.results(spaceId) } catch (error) { throw toRemoteError(error) }
+  }
+
+  async managerResultDeliver(spaceId) {
+    try { return await this.managerCoordinator.deliverPendingResults(spaceId) } catch (error) { throw toRemoteError(error) }
+  }
+
+  async managerRecover() {
+    try { return await this.managerCoordinator.recoverAndDeliver() } catch (error) { throw toRemoteError(error) }
+  }
+
+  async managerRecoverSession(spaceId, input) {
+    try { return await this.managerCoordinator.recoverSession(spaceId, input === undefined ? {} : input) } catch (error) { throw toRemoteError(error) }
+  }
+
+  async managerRecoveryStatus(spaceId) {
+    try { return await this.managerCoordinator.recoveryStatus(spaceId) } catch (error) { throw toRemoteError(error) }
+  }
+
+  /** Repository-owner handover (#175). Each repository has its own identity and generation. */
+  ownerHandoverStatus(spaceId, selector) {
+    try { return this.ownerCoordinator.requireRepositoryStatus(spaceId, selector === undefined ? null : selector) } catch (error) { throw toRemoteError(error) }
+  }
+
+  async ownerHandover(spaceId, input) {
+    try { return await this.ownerCoordinator.handover(spaceId, input === undefined ? {} : input) } catch (error) { throw toRemoteError(error) }
+  }
+
+  async ownerConfigure(spaceId, input) {
+    try { return await this.ownerCoordinator.configure(spaceId, input === undefined ? {} : input) } catch (error) { throw toRemoteError(error) }
+  }
+
+  ownerBrief(spaceId, selector) {
+    try { return this.ownerCoordinator.brief(spaceId, selector === undefined ? null : selector) } catch (error) { throw toRemoteError(error) }
+  }
+
+  ownerOldSession(spaceId, repositoryOrSessionId, maybeSessionId) {
+    try { return this.ownerCoordinator.readOldSession(spaceId, repositoryOrSessionId, maybeSessionId) } catch (error) { throw toRemoteError(error) }
+  }
+
+  ownerConsultations(spaceId, selector) {
+    try { return this.ownerCoordinator.consultations(spaceId, selector === undefined ? null : selector) } catch (error) { throw toRemoteError(error) }
+  }
+
+  async ownerRecover() {
+    try {
+      if (typeof this.lifecycle?.canAct === 'function' && this.lifecycle.canAct() !== true) {
+        return { skipped: 'lifecycle-closed', recovered: [], reconciled: [], briefs: [], deliveries: [] }
+      }
+      const canActSpace = typeof this.canActSpace === 'function' ? this.canActSpace : null
+      return await this.ownerCoordinator.recoverAndDeliver(canActSpace ? { canActSpace } : undefined)
+    } catch (error) { throw toRemoteError(error) }
+  }
+
+  async ownerRecoverSession(spaceId, input) {
+    try { return await this.ownerCoordinator.recoverSession(spaceId, input === undefined ? {} : input) } catch (error) { throw toRemoteError(error) }
+  }
+
+  async ownerRecoveryStatus(spaceId, selector) {
+    try { return await this.ownerCoordinator.recoveryStatus(spaceId, selector === undefined ? null : selector) } catch (error) { throw toRemoteError(error) }
   }
 
   async deleteSpace(spaceId, confirmedName, updatedAt) {
@@ -675,17 +1332,25 @@ export class HiveRemoteService extends TypertRemoteService {
     } catch (error) { throw toRemoteError(error) }
   }
 
-  async enableHomeRepo(spaceId, workspaceId, devBranch, signal) {
+  async enableMultiRepo(spaceId, workspaceId, devBranch, signal) {
     try {
       const spaceIdText = String(spaceId ?? '').trim()
       const space = this.store.getSpace(spaceIdText)
       if (!space) throw new Error(`空间不存在：${spaceIdText}`)
-      if (space.repo && !workspaceId) return { space: this.store.enableHomeRepo({ spaceId: spaceIdText }) }
+      if (space.multiRepoMode && space.coordinationRepo) this.store.assertCoordinationRepoBindable({ spaceId: spaceIdText })
+      if (space.repo) {
+        const boundWorkspaceId = typeof workspaceId === 'string' && workspaceId.trim() !== '' ? workspaceId.trim() : space.repo.workspaceId
+        const workspace = resolveRegisteredWorkspace(this.registry, boundWorkspaceId)
+        this.store.assertCoordinationRepoBindable({ spaceId: spaceIdText, workspace })
+        const repoFacts = await inspectWorkspaceForPromotion(workspace, signal)
+        verifyBindingSnapshot(this.registry, workspace)
+        return { space: this.store.enableMultiRepo({ spaceId: spaceIdText, workspace, repoFacts }) }
+      }
       const workspace = resolveRegisteredWorkspace(this.registry, workspaceId)
-      this.store.assertHomeRepoBindable({ spaceId: spaceIdText, workspace })
-      const repoFacts = await inspectWorkspaceForBinding(workspace, devBranch, signal)
+      this.store.assertCoordinationRepoBindable({ spaceId: spaceIdText, workspace })
+      const repoFacts = await inspectWorkspaceForCoordination(workspace, devBranch, signal)
       verifyBindingSnapshot(this.registry, workspace)
-      return { space: this.store.enableHomeRepo({ spaceId: spaceIdText, workspace, repoFacts }) }
+      return { space: this.store.enableMultiRepo({ spaceId: spaceIdText, workspace, repoFacts }) }
     } catch (error) { throw toRemoteError(error) }
   }
 
@@ -704,7 +1369,24 @@ export class HiveRemoteService extends TypertRemoteService {
         repoFacts,
         ...(displayName === undefined || displayName === null ? {} : { displayName: String(displayName) }),
       })
-      return { space, repository: allSpaceRepos(space).find(repo => repo.workspaceId === workspace.id) ?? null }
+      const repository = allSpaceRepos(space).find(repo => repo.workspaceId === workspace.id) ?? null
+      let initialization = null
+      if (repository && typeof this.repoDescriptions?.initializeRepositoryDescriptionOnBind === 'function') {
+        try {
+          initialization = await this.repoDescriptions.initializeRepositoryDescriptionOnBind({ spaceId: space.id, workspaceId: workspace.id, repository: workspace.id })
+        } catch (error) {
+          // Binding is already durable and must remain successful even if an optional initialization integration fails unexpectedly.
+          initialization = { spaceId: space.id, workspaceId: workspace.id, status: 'failed', updated: false, delivered: false, skipped: false, trigger: 'binding', reason: String(error?.message ?? error) }
+        }
+      }
+      return { space, repository, initialization }
+    } catch (error) { throw toRemoteError(error) }
+  }
+
+  /** User-facing trusted Remote endpoint: the Web settings control writes this per-space switch directly. */
+  async setRepoDescriptionInitOnBind(spaceId, enabled) {
+    try {
+      return { space: this.store.updateSpace({ spaceId, repoDescriptionInitOnBind: enabled }) }
     } catch (error) { throw toRemoteError(error) }
   }
 
@@ -716,6 +1398,9 @@ export class HiveRemoteService extends TypertRemoteService {
       if (!space) throw new Error(`空间不存在：${spaceIdText}`)
       const current = allSpaceRepos(space).find(repo => repo.workspaceId === workspaceId)
       if (!current) throw new Error(`空间「${space.name}」未绑定工作区 ${workspaceId}。`)
+      if (current.owner === null && typeof devBranch === 'string' && devBranch.trim() !== '') {
+        throw new Error('协调仓库没有开发分支，不能设置开发分支。')
+      }
       let branchFacts
       if (typeof devBranch === 'string' && devBranch.trim() !== '' && devBranch.trim() !== current.devBranch?.name) {
         signal?.throwIfAborted()
@@ -761,10 +1446,7 @@ export class HiveRemoteService extends TypertRemoteService {
    * Read-only capability degradation diagnostics for Settings (T53b). Inspects live
    * GitHub read-only auth per bound repo, workspace registration/path presence,
    * execution model catalog membership, external skills service and a bounded
-   * supervision model probe. Memory diagnostics read ONLY cached attempt facts
-   * (adapter lastStatus, consult memoryOverview/ledger records) and local .openviking
-   * config: never call statusForSpace/recall (account provisioning or search probes)
-   * and never call a model for memory. Never mutates stores or blocks unrelated actions.
+   * supervision model probe. Never mutates stores or blocks unrelated actions.
    */
   async capabilities() {
     try {
@@ -829,7 +1511,6 @@ export class HiveRemoteService extends TypertRemoteService {
       } else {
         supervision = { state: 'unavailable', detail: '未配置监督模型 provider/model（监督未接入或尚未配置）' }
       }
-      const memory = collectMemoryCapabilityInputs(this.memoryDiagnosticsSource ?? null, this.ctx, spaces)
       return buildCapabilityDiagnostics({
         checkedAt: new Date().toISOString(),
         externalSkills: { available: Boolean(skillsService), skillCount },
@@ -837,7 +1518,6 @@ export class HiveRemoteService extends TypertRemoteService {
         executionModel: modelEntries,
         workspace: workspaceEntries,
         supervision,
-        memory,
       })
     } catch (error) { throw toRemoteError(error) }
   }
@@ -857,6 +1537,14 @@ export class HiveRemoteService extends TypertRemoteService {
       return { state: this.onboardingStore.skip() }
     } catch (error) { throw toRemoteError(error) }
   }
+  /**
+   * Read-only action-authorization view (#106): latest revision, user policy and
+   * the complete override chain for one exact target. Never edits policy.
+   */
+  actionAuthorization(query) {
+    return buildActionAuthorizationView(this.startAuthorizationStore, query ?? {})
+  }
+
   /**
    * Capacity controls (T44b / #58), driven from the kanban settings page. The
    * persistent default survives restarts; the temporary override and the pause
@@ -886,44 +1574,30 @@ export class HiveRemoteService extends TypertRemoteService {
     } catch (error) { throw toRemoteError(error) }
   }
 
+  async setReviewCapacityDefault(value, signal) {
+    try {
+      if (!this.capacityService) throw new Error('容量服务未接入。')
+      return { settings: await this.capacityService.setDefaultReviewCapacity(value ?? null) }
+    } catch (error) { throw toRemoteError(error) }
+  }
+  async setReviewCapacityOverride(value, signal) {
+    try {
+      if (!this.capacityService) throw new Error('容量服务未接入。')
+      return { settings: await this.capacityService.setReviewOverrideCapacity(value ?? null) }
+    } catch (error) { throw toRemoteError(error) }
+  }
   async setCapacityPaused(paused, signal) {
     try {
       signal?.throwIfAborted()
       if (!this.capacityService || typeof this.capacityService.pause !== 'function') throw new Error('容量控制入口未接入。')
       const settings = paused === true ? this.capacityService.pause() : await this.capacityService.resume()
+      this.supervision?.noteChange?.()
       return { settings }
     } catch (error) { throw toRemoteError(error) }
   }
 }
 
-function collectMemoryCapabilityInputs(source, ctx, spaces) {
-  const adapter = source?.adapter ?? null
-  const adapterConfigured = adapter ? adapter.configured === true : false
-  let lastStatus = {}
-  try { lastStatus = (adapter ? adapter.lastStatus : {}) ?? {} } catch { lastStatus = {} }
-  let overview = { spaces: {}, ledgerMemory: {} }
-  try { if (typeof source?.overview === 'function') overview = source.overview() ?? overview } catch { overview = { spaces: {}, ledgerMemory: {} } }
-  let memoryService = null
-  try { memoryService = typeof source?.serviceProvider === 'function' ? source.serviceProvider() : (typeof ctx?.get === 'function' ? ctx.get('openvikingMemory') : null) } catch { memoryService = null }
-  const entries = spaces.map(space => {
-    const repo = space.repo ?? space.homeRepo ?? allSpaceRepos(space)[0] ?? null
-    const workspacePath = repo?.workspacePath ?? path.join(path.sep, '__hive_unbound_space_memory__')
-    const assessment = assessMemoryScope({ workspacePath, memoryService, adapterScope: undefined })
-    return {
-      spaceId: space.id,
-      spaceName: space.name,
-      repoKey: repo ? repositoryKey(repo) : null,
-      workspaceId: repo?.workspaceId ?? null,
-      assessment,
-      lastStatus: lastStatus[space.id] ?? null,
-      inMemory: overview.spaces?.[space.id] ?? null,
-      ledger: overview.ledgerMemory?.[space.id] ?? null,
-    }
-  })
-  return { adapterConfigured, pluginPresent: Boolean(memoryService), spaces: entries }
-}
-
-const REMOTE_EXPORTS = ['snapshot', 'inspectWorkspace', 'branches', 'createSpace', 'updateSpace', 'managerChat', 'deleteSpace', 'enableHomeRepo', 'bindWorkspace', 'updateRepository', 'board', 'capacity', 'setCapacityDefault', 'setCapacityOverride', 'setCapacityPaused', 'stopIssue', 'continueIssue', 'taskDetail', 'adjustTaskPriority', 'inbox', 'handoff', 'inboxDecide', 'inboxMarkRead', 'onboarding', 'completeOnboarding', 'skipOnboarding', 'capabilities', 'markInboxRead']
+const REMOTE_EXPORTS = ['inspectionHistory', 'inspectionSession', 'inspectionTargets', 'inspectionSetTargetPaused', 'inspectionCheckNow', 'snapshot', 'inspectWorkspace', 'branches', 'createSpace', 'updateSpace', 'managerChat', 'managerHandoverStatus', 'managerHandover', 'managerConfigure', 'managerBrief', 'managerOldSession', 'managerResultArrive', 'managerResults', 'managerResultDeliver', 'managerRecover', 'managerRecoverSession', 'managerRecoveryStatus', 'ownerHandoverStatus', 'ownerHandover', 'ownerConfigure', 'ownerBrief', 'ownerOldSession', 'ownerConsultations', 'ownerRecover', 'ownerRecoverSession', 'ownerRecoveryStatus', 'deleteSpace', 'enableMultiRepo', 'bindWorkspace', 'setRepoDescriptionInitOnBind', 'updateRepository', 'board', 'capacity', 'setCapacityDefault', 'setCapacityOverride', 'setReviewCapacityDefault', 'setReviewCapacityOverride', 'setCapacityPaused', 'stopIssue', 'continueIssue', 'taskDetail', 'adjustTaskPriority', 'inbox', 'suggestions', 'inboxPriority', 'inboxAnswerPending', 'reminderRules', 'saveReminderRule', 'setReminderRuleEnabled', 'deleteReminderRule', 'eventNotificationRules', 'saveEventNotificationRule', 'setEventNotificationRuleEnabled', 'deleteEventNotificationRule', 'handoff', 'inboxDecide', 'inboxMarkRead', 'onboarding', 'completeOnboarding', 'skipOnboarding', 'capabilities', 'markInboxRead', 'actionAuthorization']
 for (const method of REMOTE_EXPORTS) {
   Remote({ name: method })(HiveRemoteService.prototype[method], {
     name: method,
@@ -933,6 +1607,6 @@ for (const method of REMOTE_EXPORTS) {
   })
 }
 
-export function registerHiveRemote(ctx, { store, workspaceRegistry, intakeStore = null, executionStore = null, capacityService = null, onboardingStore = null, modelSettings = null, supervisionConfig = null, reminders = null, supervisionEntries = null, supervision = null, inboxReads = null, decisions = null, candidateStore = null, mainSettleStore = null, executionPrStore = null, reviewStore = null, mergeStore = null, memoryDiagnosticsSource = null }) {
-  return new HiveRemoteService(ctx, { store, workspaceRegistry, intakeStore, executionStore, capacityService, onboardingStore, modelSettings, supervisionConfig, reminders, supervisionEntries, supervision, inboxReads, decisions, candidateStore, mainSettleStore, executionPrStore, reviewStore, mergeStore, memoryDiagnosticsSource })
+export function registerHiveRemote(ctx, { store, workspaceRegistry, intakeStore = null, executionStore = null, capacityService = null, onboardingStore = null, modelSettings = null, supervisionConfig = null, reminders = null, eventNotifications = null, supervisionEntries = null, supervision = null, diagnosis = null, inboxReads = null, decisions = null, answerContinuation = null, lifecycleGate = null, candidateStore = null, mainSettleStore = null, executionPrStore = null, reviewStore = null, mergeStore = null, repoDescriptions = null, discovery = null, startAuthorizationStore = null, managerHandover = null, ownerHandover = null, managerHandoverStore = null, ownerHandoverStore = null, lifecycle = null, canActSpace = null, queueAuthority = null, workRecordStore = null, exchange = null, coalesce = null, suggestions = null }) {
+  return new HiveRemoteService(ctx, { store, workspaceRegistry, intakeStore, executionStore, capacityService, onboardingStore, modelSettings, supervisionConfig, reminders, eventNotifications, supervisionEntries, supervision, diagnosis, inboxReads, decisions, answerContinuation, lifecycleGate, candidateStore, mainSettleStore, executionPrStore, reviewStore, mergeStore, repoDescriptions, discovery, startAuthorizationStore, managerHandover, ownerHandover, managerHandoverStore, ownerHandoverStore, lifecycle, canActSpace, queueAuthority, workRecordStore, exchange, coalesce, suggestions })
 }

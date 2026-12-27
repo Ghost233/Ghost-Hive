@@ -13,7 +13,8 @@ export class ExecutionStoreError extends Error {
 
 const EXECUTION_STATUS = new Set(['preparing', 'prepared', 'dispatched', 'active', 'waiting-input', 'waiting-verification', 'settled', 'failed'])
 const SEAT_STATUS = new Set(['held', 'released'])
-const SESSION_REASON = new Set(['initial', 'user-requested', 'unrecoverable'])
+const SESSION_REASON = new Set(['initial', 'user-requested', 'unrecoverable', 'handover', 'reused', 'unsafe-switch-fallback'])
+const HANDOVER_KINDS = new Set(['user-designated', 'owner-transfer'])
 const DELIVERY_STATUS = new Set(['requested', 'accepted', 'observed', 'rejected', 'unknown'])
 
 function invalid(reason) {
@@ -54,7 +55,6 @@ function validateDocument(document) {
   const ids = new Set()
   const issueKeys = new Set()
   const dispatchIds = new Set()
-  const sessionIds = new Set()
   for (const record of document.executions) {
     if (!record || !isNonEmptyString(record.id) || ids.has(record.id)) invalid('missing or duplicate id')
     if (!isNonEmptyString(record.spaceId)) invalid('missing space id')
@@ -69,6 +69,7 @@ function validateDocument(document) {
     const held = record.seats.filter(seat => seat.status === 'held')
     if (held.length > 1 || (held.length === 1 && record.seats.at(-1) !== held[0])) invalid('invalid held seat position')
     if (!Array.isArray(record.sessions)) invalid('missing sessions')
+    const recordSessions = new Set()
     if (record.sessionId !== null) {
       if (record.sessions.length === 0) invalid('session without lineage')
       const first = record.sessions[0]
@@ -84,11 +85,26 @@ function validateDocument(document) {
           invalid('broken lineage chain')
         }
         if (!SESSION_REASON.has(entry.reason)) invalid('invalid lineage reason')
-        if (sessionIds.has(entry.sessionId)) invalid('duplicate session ownership')
-        sessionIds.add(entry.sessionId)
+        if (recordSessions.has(entry.sessionId)) invalid('duplicate session in one lineage')
+        recordSessions.add(entry.sessionId)
       }
     } else if (record.sessions.length !== 0) {
       invalid('lineage without current session')
+    }
+    if (record.handovers !== undefined) {
+      if (!Array.isArray(record.handovers)) invalid('handovers')
+      const handoverIds = new Set()
+      for (const handover of record.handovers) {
+        if (!handover || !isNonEmptyString(handover.id) || handoverIds.has(handover.id)) invalid('handover id')
+        if (!isNonEmptyString(handover.at)) invalid('handover at')
+        if (!HANDOVER_KINDS.has(handover.kind)) invalid('handover kind')
+        if (!isNonEmptyString(handover.fromSessionId) || !isNonEmptyString(handover.toSessionId)) invalid('handover session')
+        if (!isNonEmptyString(handover.deliveryId)) invalid('handover delivery')
+        if (typeof handover.reason !== 'string') invalid('handover reason')
+        if (handover.verification !== undefined && (typeof handover.verification !== 'object' || handover.verification === null)) invalid('handover verification')
+        if (handover.latestConfig !== undefined && (typeof handover.latestConfig !== 'object' || handover.latestConfig === null)) invalid('handover config')
+        handoverIds.add(handover.id)
+      }
     }
     if (record.autoResendBlocked !== undefined && record.autoResendBlocked !== null && typeof record.autoResendBlocked !== 'boolean') invalid('invalid auto resend block')
     if (record.resume !== undefined && record.resume !== null) {
@@ -97,6 +113,21 @@ function validateDocument(document) {
         || !Number.isSafeInteger(resume.attempts) || resume.attempts < 0
         || !isNonEmptyString(resume.deliveryId) || !isNonEmptyString(resume.at)
         || !Number.isSafeInteger(resume.checkedCount) || resume.checkedCount < 0) invalid('invalid resume guidance record')
+    }
+    if (record.handoffRecall !== undefined && record.handoffRecall !== null) {
+      const recall = record.handoffRecall
+      if (typeof recall !== 'object' || Array.isArray(recall)
+        || !['requested', 'delivered', 'blocked', 'resolved'].includes(recall.status)
+        || !isNonEmptyString(recall.fingerprint) || !isNonEmptyString(recall.deliveryId)
+        || !isNonEmptyString(recall.targetSessionId) || !Number.isSafeInteger(recall.attempts) || recall.attempts < 0
+        || !isNonEmptyString(recall.requestedAt)) invalid('invalid handoff recall record')
+      if (recall.attempts !== 0 && recall.attempts < 1) invalid('invalid handoff recall record')
+    }
+    if (record.registeredWait !== undefined && record.registeredWait !== null) {
+      const wait = record.registeredWait
+      if (typeof wait !== 'object' || Array.isArray(wait) || typeof wait.active !== 'boolean'
+        || !isNonEmptyString(wait.kind) || !isNonEmptyString(wait.condition)
+        || !isNonEmptyString(wait.sessionId) || !isNonEmptyString(wait.registeredAt)) invalid('invalid registered wait record')
     }
     const deliveryIds = new Set()
     for (const delivery of record.deliveries) {
@@ -150,6 +181,11 @@ export function openExecutionStore(filePath) {
     return document.executions.find(item => item.repoKey === repoKey && item.number === number)
   }
 
+  function canonicalDirectory(directory) {
+    if (!isNonEmptyString(directory)) return null
+    try { return fs.realpathSync(directory) } catch { return null }
+  }
+
   return {
     list() {
       return structuredClone(document.executions)
@@ -162,14 +198,23 @@ export function openExecutionStore(filePath) {
       const record = document.executions.find(item => item.id === id)
       return record ? structuredClone(record) : undefined
     },
-    getBySession(sessionId) {
-      const record = document.executions.find(item => item.sessionId === sessionId)
+    /** Current execution lookup; when cwd is supplied, match the canonical worktree exactly (one session may own issues in several worktrees). */
+    getBySession(sessionId, cwd = null) {
+      let expected = null
+      if (cwd !== null && cwd !== undefined) {
+        const raw = typeof cwd === 'object' ? (cwd.cwd ?? cwd.workdir ?? null) : cwd
+        expected = canonicalDirectory(raw)
+        if (expected === null) return undefined
+      }
+      const record = document.executions.find(item => item.sessionId === sessionId
+        && (expected === null || canonicalDirectory(item.worktreePath) === expected))
       return record ? structuredClone(record) : undefined
     },
     recordTestRun({ executionId, spaceId, sessionId, rootCallId, callSeq, commandDigest, cwd, head, branch, exitCode }) {
       const next = structuredClone(document)
       const record = next.executions.find(item => item.id === executionId)
       if (!record || record.spaceId !== spaceId || record.sessionId !== sessionId || record.branch !== branch) return
+      if (isNonEmptyString(record.worktreePath) && canonicalDirectory(record.worktreePath) !== canonicalDirectory(cwd)) return
       const runs = record.testRuns ?? []
       record.testRuns = [...runs.slice(-49), { sessionId, rootCallId, callSeq, commandDigest, cwd, head, branch, exitCode }]
       commit(next)
@@ -182,6 +227,12 @@ export function openExecutionStore(filePath) {
     acquireSeat({ space, intake, slot }) {
       if (!slot || slot.status !== 'granted' || !isNonEmptyString(slot.slotId)) {
         throw new ExecutionStoreError('SLOT_REQUIRED', '未取得正式任务名额，不登记执行会话。')
+      }
+      if (intake?.role === 'summary' || intake?.executableScope === 'summary' || intake?.summary === true) {
+        throw new ExecutionStoreError('SUMMARY_EXECUTION_FORBIDDEN', '汇总单不建执行者，不能占用执行名额。')
+      }
+      if (intake?.scope?.state === 'cancelled' || intake?.cancelled === true) {
+        throw new ExecutionStoreError('EXECUTION_SCOPE_CANCELLED', '工单已取消当前执行范围，不能占用执行名额。')
       }
       const issueKey = `${intake.repoKey}#${intake.number}`
       const resources = slotResources(slot)
@@ -268,9 +319,31 @@ export function openExecutionStore(filePath) {
       seat.releaseReason = reason
       seat.releaseCount = 1
       seat.evidence = evidence
+      if (reason.startsWith('settled:') && evidence?.gate?.settled === true && evidence.deliveryId === seat.deliveryId) target.status = 'settled'
       target.updatedAt = now
       commit(next)
       return { released: true, seat: structuredClone(seat), record: structuredClone(target) }
+    },
+    /**
+     * Atomically hand one issue's executor ownership from its current session to a
+     * verified target. History is append-only: the old session stays in the lineage
+     * and is never deleted or archived here. No caller-side mutation precedes this.
+     */
+    transferExecutor({ id, fromSessionId, toSessionId, at = new Date().toISOString(), handover, workspaceId = null }) {
+      const existing = document.executions.find(item => item.id === id)
+      if (!existing) throw new ExecutionStoreError('EXECUTION_NOT_FOUND', `执行登记不存在：${id}`)
+      if (existing.sessionId !== fromSessionId) throw new ExecutionStoreError('EXECUTOR_MISMATCH', `工单当前执行会话为 ${existing.sessionId ?? '无'}，不是 ${fromSessionId}；拒绝切换。`)
+      if (!isNonEmptyString(toSessionId) || toSessionId === fromSessionId) throw new ExecutionStoreError('HANDOVER_TARGET_INVALID', '接任会话无效或与原执行会话相同。')
+      if (!handover || !HANDOVER_KINDS.has(handover.kind) || !isNonEmptyString(handover.deliveryId) || !isNonEmptyString(handover.id)) throw new ExecutionStoreError('HANDOVER_INVALID', '交接记录缺少稳定身份或有效类别。')
+      if (existing.sessions.some(entry => entry.sessionId === toSessionId)) throw new ExecutionStoreError('HANDOVER_TARGET_USED', `会话 ${toSessionId} 已在该工单历史中，不能重复接任。`)
+      const next = structuredClone(document)
+      const target = next.executions.find(item => item.id === id)
+      target.sessions.push({ sessionId: toSessionId, openedAt: at, reason: 'handover', replaces: fromSessionId, verifiedAt: at, workspaceId, handoverId: handover.id })
+      target.sessionId = toSessionId
+      target.handovers = [...(target.handovers ?? []), { ...structuredClone(handover), at }]
+      target.updatedAt = at
+      commit(next)
+      return structuredClone(target)
     },
     /** Apply one controlled transition to an existing registration. Identity and lineage are preserved by callers. */
     update(id, mutate) {

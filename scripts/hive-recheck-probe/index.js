@@ -100,7 +100,7 @@ export function apply(ctx, config) {
           owner: { id: 'owner-recheck', role: 'repo-owner', displayName: 'Recheck Owner', createdAt: now, sessionId: null },
           boundAt: now,
         }
-        const seeded = { version: 1, spaces: [{ id: config.spaceId, name: 'Hive Recheck Probe Space', homeRepoMode: false, createdAt: now, updatedAt: now, repo: binding }] }
+        const seeded = { version: 1, spaces: [{ id: config.spaceId, name: 'Hive Recheck Probe Space', multiRepoMode: false, createdAt: now, updatedAt: now, repo: binding }] }
         fs.writeFileSync(spacesFile, JSON.stringify(seeded, null, 2) + '\n', { mode: 0o600 })
       }
       spaceStore = openHiveStore(spacesFile)

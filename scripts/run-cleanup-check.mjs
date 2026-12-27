@@ -119,11 +119,11 @@ function repoBinding(fixture, id) {
 }
 
 function singleSpace(fixture) {
-  return { id: 'space-1', name: 'Alpha 单仓空间', homeRepoMode: false, repo: repoBinding(fixture, 'ws-1') }
+  return { id: 'space-1', name: 'Alpha 单仓空间', multiRepoMode: false, repo: repoBinding(fixture, 'ws-1') }
 }
 
 function multiSpace(home, business) {
-  return { id: 'space-1', name: 'Home Repo 空间', homeRepoMode: true, homeRepo: repoBinding(home, 'ws-1'), businessRepos: [repoBinding(business, 'ws-2')] }
+  return { id: 'space-1', name: '多仓协作空间', multiRepoMode: true, coordinationRepo: repoBinding(home, 'ws-1'), businessRepos: [repoBinding(business, 'ws-2')] }
 }
 
 function intake({ space, repoKey, number, parentKey = null, plan = null, id = 'intake-' + number }) {

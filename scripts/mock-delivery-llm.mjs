@@ -83,7 +83,7 @@ function pickTool(userText, seen) {
     return null
   }
   if (seen !== 0) return null
-  if (text.includes('创建空间')) return { name: 'hive_create_space', arguments: { name: 'Delivery 单仓空间', homeRepoMode: false } }
+  if (text.includes('创建空间')) return { name: 'hive_create_space', arguments: { name: 'Delivery 单仓空间', multiRepoMode: false } }
   if (text.startsWith('绑定空间 ')) {
     const spaceId = /^绑定空间 (\S+) /u.exec(text)?.[1] ?? ''
     return { name: 'hive_bind_workspace', arguments: { spaceId, workspacePath, devBranch: 'main' } }

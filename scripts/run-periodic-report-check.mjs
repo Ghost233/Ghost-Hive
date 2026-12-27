@@ -6,7 +6,7 @@ import os from 'node:os'
 // Default is OFF: nothing is generated or sent without an explicit native user
 // turn enabling the space. A report runs only when the interval is due AND new
 // derived activity exists; zero activity sends nothing; disabling stops every
-// proactive trigger; the report facts and Qwen4 degradation are the exact T52a
+// proactive trigger; the report facts and model degradation are the exact T52a
 // paths; a sealed-but-unverified send is never repeated after a restart.
 import fs from 'node:fs'
 import net from 'node:net'
@@ -27,7 +27,7 @@ const NODE = process.env.PROBE_NODE ?? path.join(RESOURCES, 'node')
 const CLI = path.join(RESOURCES, 'node_modules/@deepseek-ai/dsh/lib/bin.js')
 const INSTALL_DIR = path.join(RESOURCES, 'node_modules/@deepseek-ai/dsh')
 const PROFILE = 'hive-periodic-probe'
-const NOTICE = 'Qwen4 不可用，当前仅显示基础统计'
+const NOTICE = '报告模型不可用，当前仅显示基础统计'
 const PREFIX = '[HIVE-PERIODIC-REPORT] '
 const MIN = 60_000
 const HOUR = 3600_000
@@ -179,8 +179,8 @@ function readJsonLines(file) {
 /** Fixture windows are relative to the real check start so the run is deterministic. */
 function seedStores(stateDir, S) {
   const spaceStore = openHiveStore(path.join(stateDir, 'spaces.json'))
-  const alpha = spaceStore.createSpace({ name: 'Alpha 空间', homeRepoMode: false })
-  const beta = spaceStore.createSpace({ name: 'Beta 空间', homeRepoMode: false })
+  const alpha = spaceStore.createSpace({ name: 'Alpha 空间', multiRepoMode: false })
+  const beta = spaceStore.createSpace({ name: 'Beta 空间', multiRepoMode: false })
   const alphaKey = 'github.com/acme-org/service-alpha'
   const betaKey = 'github.com/acme-org/service-beta'
   const execution = {

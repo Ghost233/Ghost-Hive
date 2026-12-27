@@ -22,8 +22,8 @@ function repo(workspaceId, path, fullName, ownerId) {
 
 function space(overrides = {}) {
   return {
-    id: 'space-1', name: '迭代协调空间', homeRepoMode: true,
-    homeRepo: repo('ws-coord', '/repo/coord', COORD, 'owner-coord'),
+    id: 'space-1', name: '迭代协调空间', multiRepoMode: true,
+    coordinationRepo: repo('ws-coord', '/repo/coord', COORD, 'owner-coord'),
     businessRepos: [repo('ws-service', '/repo/service', SERVICE, 'owner-service')],
     ...overrides,
   }
@@ -43,7 +43,7 @@ function dep(reference) { return { ...parseIssueReference(reference), title: '�
 
 function entry(reference, issueOverrides = {}, boundSpace = space()) {
   const ref = parseIssueReference(reference)
-  const all = [boundSpace.homeRepo, ...(boundSpace.businessRepos ?? [])].filter(Boolean)
+  const all = [boundSpace.coordinationRepo, ...(boundSpace.businessRepos ?? [])].filter(Boolean)
   const target = all.find(item => item.remote && `github.com/${item.remote.owner}/${item.remote.repo}` === ref.repoKey) ?? null
   return { ref, repo: target, issue: issue({ number: ref.number, url: ref.url, ...issueOverrides }) }
 }
@@ -61,7 +61,7 @@ function planOf(entries, options = {}) {
 
 function registryOf(boundSpace) {
   const rows = []
-  for (const item of [boundSpace.homeRepo, ...(boundSpace.businessRepos ?? [])].filter(Boolean)) {
+  for (const item of [boundSpace.coordinationRepo, ...(boundSpace.businessRepos ?? [])].filter(Boolean)) {
     rows.push({ id: item.workspaceId, path: item.workspacePath, title: item.repoName, sessionIds: ['session-main'] })
   }
   return { get: id => rows.find(row => row.id === id), list: () => rows }

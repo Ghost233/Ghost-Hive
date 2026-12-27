@@ -157,7 +157,7 @@ test('the read store persists only reading facts and reloads them', () => {
 })
 
 function managerFixtures() {
-  const space = { id: 'space-alpha', name: 'Alpha 空间', homeRepoMode: false, repo: { workspaceId: 'ws-alpha' } }
+  const space = { id: 'space-alpha', name: 'Alpha 空间', multiRepoMode: false, repo: { workspaceId: 'ws-alpha' } }
   return { space, store: { getSpace: id => (id === 'space-alpha' ? space : undefined) }, workspaceRegistry: { list: () => [{ id: 'ws-alpha', sessionIds: ['session-manager'] }] } }
 }
 

@@ -90,7 +90,7 @@ const server = http.createServer(async (req, res) => {
     const decision = classify(body)
     const seq = ++requestSeq
     const toolNames = Array.isArray(body.tools) ? body.tools.map(item => item?.function?.name ?? item?.name) : []
-    log({ event: 'request', seq, scenario: decision.scenario, preview: decision.preview ?? null, toolName: decision.toolName ?? null, authOk, model: body.model ?? null, stream: body.stream === true, toolNames: toolNames.slice(0, 60) })
+    log({ event: 'request', seq, scenario: decision.scenario, preview: decision.preview ?? null, toolName: decision.toolName ?? null, authOk, model: body.model ?? null, stream: body.stream === true, toolNames: toolNames.filter(name => typeof name === 'string' && name.startsWith('hive_')) })
     if (!authOk) { res.writeHead(401, { 'content-type': 'application/json' }); res.end(JSON.stringify({ error: { message: 'invalid key' } })); return }
     if (decision.reply === 'tool') {
       toolSeq += 1

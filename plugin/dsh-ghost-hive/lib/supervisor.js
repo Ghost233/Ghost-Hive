@@ -10,6 +10,8 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { parseIssueReference } from './github-issue.js'
+import { summarizeDelivery, summarizeTurns } from './execution.js'
+import { FOLLOWUP_TRIGGER_REASON } from './supervision/followup.js'
 
 const MAX_CHECKS = 20
 const MAX_CHANGES = 24
@@ -20,6 +22,10 @@ const DEFAULT_MAX_PROMPT_CHARS = 4000
 // checks a managed task that has new evidence, and does nothing at all when no
 // task is managed.
 export const FALLBACK_INTERVAL_MS = 5 * 60 * 1000
+// Anomaly triggers preempt routine periodic checks when both are due. Recurring
+// completion-report/human-request flags are not anomalies: completed targets
+// stop being checked and valid waits suppress checks entirely.
+const ANOMALY_REASONS = new Set(['major-change', 'consecutive-incomplete', 'stall-confirmed', 'stall-correction-pending', 'new-completion-receipt'])
 // Three settled rounds in a row without a completed end is a real signal.
 export const INCOMPLETE_STREAK_LIMIT = 3
 // A long compile is not an anomaly by itself; new evidence during it is what
@@ -50,6 +56,7 @@ const ACTIVE_REVIEW = new Set(['in-review', 'fix-requested'])
 const STATUS = new Set(['idle', 'online', 'unavailable', 'disabled'])
 const SYSTEM_PROMPT = '你是 Hive 的可选本地监督者。只根据给定证据提出监督建议或简短报告；不得决定开工、权限或放行，也不得写入 Git。你只能建议，不能改变优先级、需求、验收、合并、发布或容量。'
 const ERROR_HINTS = {
+  timeout: '监督模型服务未在时限内响应。',
   'model-unavailable': '当前 Host 未提供可用的模型服务或默认模型选择。',
   NO_ADAPTER: '没有可用的模型服务路由。',
   MISSING_CREDENTIAL: '模型服务缺少凭据。',
@@ -58,6 +65,10 @@ const ERROR_HINTS = {
   RATE_LIMIT: '模型服务限流。',
   CONTEXT_WINDOW_EXCEEDED: '证据超出模型上下文窗口。',
   'invalid-response': '监督模型响应缺少可读文本。',
+  'trusted-target-unavailable': '受管任务缺少可信需求或真实证据目录，未发起监督。',
+  'unreadable': '监督者无权读取或未取得实际证据，不能报告正常。',
+  'supervision-busy': '该目标的监督会话正忙，未叠加发送。',
+  'supervision-unverified': '监督回合未完成核验或独立压缩，未记为正常。',
 }
 
 function isNonEmptyString(value) {
@@ -84,6 +95,7 @@ function validateDocument(document) {
     if (!STATUS.has(entry.status)) throw new Error('dsh-ghost-hive: invalid supervisor status')
     if (!Array.isArray(entry.checks)) throw new Error('dsh-ghost-hive: invalid supervisor checks')
     if (entry.suggestions !== undefined && !Array.isArray(entry.suggestions)) throw new Error('dsh-ghost-hive: invalid supervisor suggestions')
+    if (entry.nextDueAt !== undefined && entry.nextDueAt !== null && (!Number.isSafeInteger(entry.nextDueAt) || entry.nextDueAt < 0)) throw new Error('dsh-ghost-hive: invalid supervisor next due time')
     if (entry.stall !== undefined && entry.stall !== null) {
       if (typeof entry.stall !== 'object' || Array.isArray(entry.stall)) throw new Error('dsh-ghost-hive: invalid stall record')
       if (typeof entry.stall.repeatKey !== 'string' || typeof entry.stall.stage !== 'string') throw new Error('dsh-ghost-hive: invalid stall episode')
@@ -94,12 +106,13 @@ function validateDocument(document) {
   return document
 }
 
-function newEntry(issueKey, enabled, at) {
+function newEntry(issueKey, enabled, at, nextDueAt = null) {
   return {
     issueKey,
     enabled,
     status: enabled ? 'idle' : 'disabled',
     lastCheckedAt: null,
+    nextDueAt: Number.isSafeInteger(nextDueAt) && nextDueAt >= 0 ? nextDueAt : null,
     lastAdvice: null,
     lastError: null,
     watermark: null,
@@ -153,11 +166,11 @@ export function openSupervisorStore(filePath) {
     return structuredClone(next.issues[index])
   }
 
-  function ensure(issueKey, { enabled = true } = {}) {
+  function ensure(issueKey, { enabled = true, nextDueAt = null } = {}) {
     const existing = find(issueKey)
     if (existing) return structuredClone(existing)
     const next = structuredClone(document)
-    next.issues.push(newEntry(issueKey, enabled, nowIso()))
+    next.issues.push(newEntry(issueKey, enabled, nowIso(), nextDueAt))
     commit(next)
     return structuredClone(next.issues.at(-1))
   }
@@ -169,6 +182,37 @@ export function openSupervisorStore(filePath) {
       return entry ? structuredClone(entry) : undefined
     },
     ensure,
+    // A reservation that never ran must not advance the inspection watermark or schedule.
+    recordQueuedSkip(issueKey, skip) {
+      const entry = find(issueKey)
+      if (!entry || entry.targetSessionId !== skip.sessionId) return
+      return mutate(issueKey, current => { current.lastQueuedSkip = skip })
+    },
+    /** Persist the next staggered periodic slot without checking the target. */
+    setNextDueAt(issueKey, nextDueAt) {
+      if (!Number.isSafeInteger(nextDueAt) || nextDueAt < 0) throw new Error('dsh-ghost-hive: invalid supervisor next due time')
+      return mutate(issueKey, entry => { entry.nextDueAt = nextDueAt })
+    },
+    /** Append a deferred check and update the schedule without changing the effective status, watermark or interruptions. */
+    recordDeferral(issueKey, { at, reason, selection = null, nextDueAt = null }) {
+      return mutate(issueKey, entry => {
+        if (Number.isSafeInteger(nextDueAt) && nextDueAt >= 0) entry.nextDueAt = nextDueAt
+        entry.checks.push({ at, status: 'deferred', reason, selection })
+        const lastEffective = entry.checks.findLast(check => check?.status !== 'deferred')
+        let nextChecks = entry.checks.slice(-MAX_CHECKS)
+        if (lastEffective && !nextChecks.includes(lastEffective)) nextChecks = [lastEffective, ...nextChecks.slice(1)]
+        entry.checks = nextChecks
+      })
+    },
+    /** Bind the checked target key to its current incumbent session; a replacement rechecks as new information. */
+    setTargetSessionId(issueKey, sessionId) {
+      if (!isNonEmptyString(sessionId)) return find(issueKey)
+      return mutate(issueKey, entry => {
+        if (entry.targetSessionId === sessionId) return
+        entry.targetSessionId = sessionId
+        entry.watermark = null
+      })
+    },
     /** The per-issue switch; disabling never deletes the watermark, so a later re-enable can recheck. */
     setEnabled(issueKey, enabled) {
       const existing = find(issueKey)
@@ -207,7 +251,7 @@ export function openSupervisorStore(filePath) {
       commit(next)
       return { closed: openCount }
     },
-    recordSuccess(issueKey, { at, advice, watermark, changes, eventSeq = null, triggers = [], findings = [], suggestions = [], selection = null }) {
+    recordSuccess(issueKey, { at, advice, watermark, changes, eventSeq = null, triggers = [], findings = [], suggestions = [], selection = null, nextDueAt = null }) {
       return mutate(issueKey, entry => {
         const recoveredFrom = entry.status === 'unavailable' ? 'unavailable' : null
         for (const interruption of entry.interruptions ?? []) {
@@ -217,6 +261,7 @@ export function openSupervisorStore(filePath) {
         }
         entry.status = 'online'
         entry.lastCheckedAt = at
+        if (Number.isSafeInteger(nextDueAt) && nextDueAt >= 0) entry.nextDueAt = nextDueAt
         entry.lastAdvice = advice
         entry.lastError = null
         entry.watermark = watermark
@@ -228,9 +273,10 @@ export function openSupervisorStore(filePath) {
         entry.checks = entry.checks.slice(-MAX_CHECKS)
       })
     },
-    recordFailure(issueKey, { at, error, pendingRecheck, triggers = [], selection = null }) {
+    recordFailure(issueKey, { at, error, pendingRecheck, triggers = [], selection = null, nextDueAt = null }) {
       return mutate(issueKey, entry => {
         entry.status = 'unavailable'
+        if (Number.isSafeInteger(nextDueAt) && nextDueAt >= 0) entry.nextDueAt = nextDueAt
         entry.lastError = error
         entry.interruptions = Array.isArray(entry.interruptions) ? entry.interruptions : []
         if (!entry.interruptions.some(interruption => interruption.status === 'open')) {
@@ -716,8 +762,9 @@ export function verifySuggestions({ suggestions = [], record = null, intake = nu
 
 /**
  * Why one managed task deserves a supervision check now. Every reason is
- * derived from saved evidence, and `newInformation` is the single gate the
- * five-minute fallback uses: unchanged tasks are skipped, never force-checked.
+ * derived from saved evidence. `newInformation` gates event-triggered checks;
+ * a still-active target is also checked on its own periodic slot even when its
+ * evidence is unchanged, while valid waits, pause and completion stop checks.
  * Long work is only interesting when it produced new events; this function
  * never stops, cancels or changes any task.
  */
@@ -788,10 +835,19 @@ export function semanticFindings({ record, intake = null, events = [], tests = [
   if (last && last.status === 'observed' && last.endKind === 'completed') {
     const contradictions = []
     if (last.endSeq === null || last.endSeq === undefined) contradictions.push('投递 ' + last.id + ' 报 completed 但 endSeq 缺失')
-    if (seat?.status === 'held') contradictions.push('最后席位仍为 held：' + seat.status)
-    if (['running', 'active', 'waiting-input'].includes(record.status)) contradictions.push('执行登记状态仍为 ' + record.status)
-    const turnEnds = events.filter(event => event.type === 'turn/end').length
-    if (events.length > 0 && turnEnds === 0) contradictions.push('原生事件中没有任何 turn/end 对应这次完成')
+    // An observed completion belongs to its dispatch turn. The same seat can
+    // still be in use by a later collaboration turn on that native session.
+    const turns = summarizeTurns(events)
+    const receipt = turns.open && seat?.status === 'held' && seat.deliveryId === last.id && record.sessionId === last.sessionId
+      ? summarizeDelivery(events, last.id) : null
+    const laterTurn = receipt?.endKind === 'completed' && receipt.userSeq === last.userSeq && receipt.endSeq === last.endSeq
+      && Number.isSafeInteger(last.turn) && receipt.turn === last.turn && turns.lastStart.turn > last.turn
+      && turns.lastStart.seq > last.endSeq && turns.lastEnd?.seq === last.endSeq
+    if (!laterTurn) {
+      if (seat?.status === 'held') contradictions.push('最后席位仍为 held：' + seat.status)
+      if (['running', 'active', 'waiting-input'].includes(record.status)) contradictions.push('执行登记状态仍为 ' + record.status)
+    }
+    if (events.length > 0 && turns.ends === 0) contradictions.push('原生事件中没有任何 turn/end 对应这次完成')
     if (contradictions.length > 0) add('fake-completion', '完成回执与已登记证据矛盾，可能是假完成', contradictions)
   }
   const unexplained = (record.sessions ?? []).slice(1).filter(session => !['user-requested', 'unrecoverable', 'compaction'].includes(session.reason))
@@ -809,29 +865,119 @@ export function semanticFindings({ record, intake = null, events = [], tests = [
 }
 
 /**
- * The five-minute fallback selection. No managed task means no check at all; a
- * managed task is selected only when it is enabled, due, and has new evidence.
- * Pure: it never dispatches, cancels or writes.
+ * Deterministic receipt/evidence contradictions that are clear anomalies
+ * without any local patrol model judgement. Used when local supervision is
+ * actively closed or offline so only clear anomalies go directly to Sol.
  */
-export function fallbackTargets({ tasks = [], now = Date.now(), intervalMs = FALLBACK_INTERVAL_MS, longRunMs = LONG_RUN_MS } = {}) {
+export function explicitSupervisionAnomalies({ record, intake = null, events = [], tests = [] } = {}) {
+  return semanticFindings({ record, intake, events, tests })
+}
+
+/**
+ * Effective supervision disposition for one managed target. Valid waits for a
+ * user or external result suppress repeated analysis; pause/archive and a
+ * finished target stop checks; an active target stays eligible even when
+ * nothing changed. A paused state, finished status or waiting status without
+ * the matching held seat is not a valid reason to skip real evidence.
+ */
+export function supervisionTargetState({ record, intake = null, space = null } = {}) {
+  const lifecycle = space?.lifecycle?.state ?? 'active'
+  if (lifecycle === 'paused') return { state: 'paused', checkable: false, reason: 'paused' }
+  if (lifecycle === 'archived') return { state: 'archived', checkable: false, reason: 'archived' }
+  const status = record?.status ?? null
+  const held = record?.seats?.at?.(-1)?.status === 'held'
+  if ((status === 'settled' || status === 'failed') && !held) return { state: 'completed', checkable: false, reason: 'completed' }
+  if (intake?.issueState === 'CLOSED') return { state: 'completed', checkable: false, reason: 'completed' }
+  // Seat reservation precedes the first native session. Its registration emits
+  // another change, so start the stagger clock only once there is a target.
+  if ((status === 'preparing' || status === 'prepared') && !record.sessionId && !record.originalSessionId) {
+    return { state: 'preparing', checkable: false, reason: 'preparing' }
+  }
+  if (status === 'waiting-input' && held) return { state: 'waiting-user', checkable: false, reason: 'waiting-user' }
+  if (status === 'waiting-verification' && held) return { state: 'waiting-external', checkable: false, reason: 'waiting-external' }
+  return { state: 'active', checkable: true, reason: null }
+}
+
+/** Initial stagger slot for a target: spread active targets across one period. */
+export function initialStaggerDue({ now, index = 0, count = 1, intervalMs = FALLBACK_INTERVAL_MS } = {}) {
+  const total = Number.isSafeInteger(count) && count > 0 ? count : 1
+  const position = Number.isSafeInteger(index) && index > 0 ? index : 0
+  const safeInterval = Number.isSafeInteger(intervalMs) && intervalMs > 0 ? intervalMs : FALLBACK_INTERVAL_MS
+  return now + Math.floor((position * safeInterval) / total)
+}
+
+/** Next future periodic slot that keeps a target's stagger phase stable. */
+export function nextStaggerDue({ dueAt, now, intervalMs = FALLBACK_INTERVAL_MS } = {}) {
+  const safeInterval = Number.isSafeInteger(intervalMs) && intervalMs > 0 ? intervalMs : FALLBACK_INTERVAL_MS
+  let next = Number.isFinite(dueAt) ? dueAt : now
+  if (next <= now) next += (Math.floor((now - next) / safeInterval) + 1) * safeInterval
+  return next
+}
+
+/**
+ * Periodic active-task selection with stagger and anomaly priority. Each active
+ * target gets its own phase across the five-minute period; waiting, paused and
+ * completed targets are skipped; in-flight targets never re-enter. Pure: it
+ * never dispatches, cancels or writes.
+ */
+export function fallbackTargets({ tasks = [], now = Date.now(), intervalMs = FALLBACK_INTERVAL_MS, longRunMs = LONG_RUN_MS, inFlight = [], limit = null, respectNextDue = false, force = false } = {}) {
   if (!Array.isArray(tasks) || tasks.length === 0) return { due: 0, intervalMs, targets: [], skipped: [] }
+  const busy = new Set(Array.isArray(inFlight) ? inFlight : [])
   const targets = []
   const skipped = []
-  for (const task of tasks) {
+  for (let index = 0; index < tasks.length; index += 1) {
+    const task = tasks[index]
     const issueKey = task?.record?.issueKey ?? task?.issueKey ?? 'unknown'
     const entry = task?.entry ?? null
     if (entry?.enabled === false || entry?.status === 'disabled') { skipped.push({ issueKey, reason: 'disabled' }); continue }
+    const disposition = supervisionTargetState(task)
+    const releasedFollowup = task.followupPending && task.followupId && task.record?.status === 'settled'
+      && task.record.seats?.at(-1)?.status === 'released' && task.intake?.issueState !== 'CLOSED'
+      && disposition.state === 'completed'
+    if (!disposition.checkable && !releasedFollowup) { skipped.push({ issueKey, reason: disposition.reason }); continue }
+    if (busy.has(issueKey)) { skipped.push({ issueKey, reason: 'in-flight' }); continue }
     const lastCheck = Date.parse(entry?.lastCheckedAt ?? entry?.lastCheckAt ?? '')
-    if (intervalMs > 0 && Number.isFinite(lastCheck) && now - lastCheck < intervalMs) { skipped.push({ issueKey, reason: 'not-due' }); continue }
     const triggers = supervisionTriggers({ ...task, entry, now, longRunMs })
     const reviewChanged = entry?.stall?.rounds > 0 && entry.stall.reviewActive !== reviewIsActive(task.review)
-    if (!triggers.newInformation && !reviewChanged) { skipped.push({ issueKey, reason: 'no-new-information' }); continue }
+    const reasons = [...triggers.reasons]
+    const followupPending = task.followupPending === true
+    if (followupPending) reasons.push(FOLLOWUP_TRIGGER_REASON)
+    if (reviewChanged) reasons.push('review-changed')
+    const anomaly = reasons.some(reason => ANOMALY_REASONS.has(reason) || reason === 'review-changed') || followupPending
+    let dueAt = null
+    if (intervalMs > 0 || respectNextDue === true) {
+      if (Number.isSafeInteger(entry?.nextDueAt) && entry.nextDueAt >= 0) dueAt = entry.nextDueAt
+      else if (intervalMs > 0 && Number.isFinite(lastCheck)) {
+        if (now - lastCheck < intervalMs) { skipped.push({ issueKey, reason: 'not-due' }); continue }
+        dueAt = lastCheck + intervalMs
+      } else if (intervalMs > 0) dueAt = initialStaggerDue({ now, index, count: tasks.length, intervalMs })
+      // Anomalies may preempt their routine slot; normal active work waits for it.
+      if (dueAt !== null && dueAt > now && !anomaly) { skipped.push({ issueKey, reason: 'not-due' }); continue }
+    }
+    // An explicit immediate check (#121) of one enabled target never depends on
+    // new evidence; ordinary manual/event scans keep requiring new information.
+    if (force !== true && !triggers.newInformation && !reviewChanged && !followupPending && intervalMs <= 0) { skipped.push({ issueKey, reason: 'no-new-information' }); continue }
+    if (reasons.length === 0) reasons.push(force === true ? 'immediate' : 'periodic-active')
     targets.push({
       issueKey,
-      reasons: triggers.reasons.length > 0 ? triggers.reasons : ['fallback-new-information'],
+      reasons,
       changes: triggers.changes,
       eventSeq: triggers.maxEventSeq,
+      priority: anomaly ? 'anomaly' : 'routine',
+      dueAt: dueAt ?? now,
+      order: index,
     })
+  }
+  targets.sort((left, right) => {
+    const rank = target => target.priority === 'anomaly' ? 0 : 1
+    return rank(left) - rank(right)
+      || (left.dueAt - right.dueAt)
+      || (left.order - right.order)
+      || String(left.issueKey).localeCompare(String(right.issueKey))
+  })
+  const cap = Number.isSafeInteger(limit) && limit > 0 ? limit : null
+  if (cap !== null && targets.length > cap) {
+    for (const deferred of targets.splice(cap)) skipped.push({ issueKey: deferred.issueKey, reason: 'concurrency-limit' })
   }
   return { due: targets.length, intervalMs, targets, skipped }
 }
@@ -910,7 +1056,7 @@ export function buildSupervisionPrompt(evidence, maxChars = DEFAULT_MAX_PROMPT_C
 /** Classify a model-service failure without persisting the provider's raw error body. Shared with the on-demand report so both local-model surfaces degrade the same way. */
 export function classifyLlmError(error, { timedOut, callerAborted }) {
   if (callerAborted) return { code: 'aborted', message: '监督调用已被取消。' }
-  if (timedOut) return { code: 'timeout', message: '监督模型服务未在时限内响应。' }
+  if (timedOut) return { code: 'timeout', message: ERROR_HINTS.timeout }
   const code = isNonEmptyString(error?.code) ? error.code : 'llm-error'
   const status = Number.isInteger(error?.status) ? error.status : null
   const http = /^HTTP_(\d{3})$/i.exec(code)
@@ -930,6 +1076,18 @@ export function nextWithSignal(iterator, signal) {
   })
 }
 
+// Only these exact unverified reasons report an external target change while reading or an expired
+// native verdict; defer them to the scheduled slot without recording offline, recovery or correction,
+// while still appending one deferred check record via recordDeferral.
+const COMPACTION_TARGET_DEFER_REASONS = new Set([
+  'target-history-advanced-during-compaction',
+  'target-history-changed-during-compaction',
+  'target-tests-changed',
+  'supervisor-context-changed-deferred',
+])
+// A busy or already-running supervisor session is not an outage: defer the slot without overwriting status or lastError.
+const BUSY_DEFER_REASONS = new Set(['supervisor-busy', 'supervision-turn-in-flight'])
+
 /**
  * Run one on-demand supervision check for a managed issue through the Host's
  * own LLM service and an explicit supervision model selection, so a change to
@@ -946,6 +1104,8 @@ export async function superviseIssue({
   config = {},
   store,
   llm,
+  observer = null,
+  targetInput = null,
   supervisionSelection,
   events = [],
   tests = [],
@@ -953,6 +1113,8 @@ export async function superviseIssue({
   review = null,
   gate = null,
   signal,
+  nextDueAt = null,
+  scanReasons = [],
   now = nowIso,
 }) {
   if (!record || !isNonEmptyString(record.issueKey)) throw new Error('监督需要一张已受管工单的执行登记。')
@@ -968,13 +1130,14 @@ export async function superviseIssue({
   // The global switch wins over any stored per-issue switch, and needs no
   // address, model or credential to decide.
   if (config?.enabled === false) return disabled
-  const entry = store.get(issueKey) ?? store.ensure(issueKey, { enabled: true })
+  const entry = store.get(issueKey) ?? store.ensure(issueKey, { enabled: true, nextDueAt })
   if (!entry.enabled) return disabled
   const entryBefore = structuredClone(entry)
 
   const { timeoutMs, maxPromptChars } = limits(config)
   const at = now()
   const triggers = supervisionTriggers({ record, intake, entry, events, now: Date.parse(at) })
+  const triggerReasons = [...new Set([...triggers.reasons, ...(Array.isArray(scanReasons) ? scanReasons : [])])]
   const stall = assessStall({ record, entry, events, review, now: Date.parse(at) })
   store.recordStall(issueKey, stall)
   const findings = [...semanticFindings({ record, intake, events, tests }), ...stallFindings(stall)]
@@ -989,27 +1152,72 @@ export async function superviseIssue({
   const model = isNonEmptyString(supervisionSelection?.model) ? supervisionSelection.model : ''
   const selection = provider && model ? { provider, model } : null
   const fail = error => {
-    const saved = store.recordFailure(issueKey, { at, error, pendingRecheck, triggers: triggers.reasons, selection })
+    const saved = store.recordFailure(issueKey, { at, error, pendingRecheck, triggers: triggerReasons, selection, nextDueAt })
     const newInterruption = entryBefore.interruption?.id !== saved.interruption?.id
     return {
       ok: false, status: 'unavailable', skipped: false, advice: null, error, changes,
       recheck: null, service: selection, checkedAt: at, suggestions: [], suggestionAlerts: [],
-      triggers: triggers.reasons, findings,
+      triggers: triggerReasons, findings,
       stall, correction,
       interruption: saved.interruption ?? null,
       alerts: newInterruption && saved.interruption ? [{ id: saved.interruption.id, kind: 'interruption', status: 'open', openedAt: saved.interruption.since }] : [],
     }
   }
-  if (!llm || typeof llm.stream !== 'function' || provider === '' || model === '') {
-    return fail({ code: 'model-unavailable', message: ERROR_HINTS['model-unavailable'], at })
+  const useNative = observer !== null && observer !== undefined
+  if (provider === '' || model === '') return fail({ code: 'model-unavailable', message: ERROR_HINTS['model-unavailable'], at })
+  if (useNative && typeof observer.observe !== 'function') return fail({ code: 'model-unavailable', message: ERROR_HINTS['model-unavailable'], at })
+  if (!useNative && (!llm || typeof llm.stream !== 'function')) return fail({ code: 'model-unavailable', message: ERROR_HINTS['model-unavailable'], at })
+  if (useNative && (!targetInput || targetInput.error || !targetInput.target)) {
+    return fail({ code: 'trusted-target-unavailable', message: ERROR_HINTS['trusted-target-unavailable'], reason: targetInput?.error ?? 'managed-target-missing', at })
   }
 
-  const evidence = buildSupervisionEvidence({ record, intake, changes, events, tests, triggers: triggers.reasons, stall })
-  const prompt = buildSupervisionPrompt(evidence, maxPromptChars)
   const timeoutSignal = AbortSignal.timeout(timeoutMs)
   const requestSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal
   let iterator = null
   let advice = ''
+  let native = null
+  if (useNative) {
+    let observed
+    try {
+      // Only caller cancellation is an external abort signal. The session observer
+      // enforces its own turn budget from timeoutMs, so outer budget expiry is
+      // reported as supervisor-turn-timeout rather than supervisor-aborted.
+      const observeSignal = signal ?? new AbortController().signal
+      observed = await observer.observe(targetInput.target, { timeoutMs, signal: observeSignal })
+    } catch (caught) {
+      const classified = classifyLlmError(caught, { timedOut: timeoutSignal.aborted, callerAborted: Boolean(signal?.aborted) })
+      return fail({ ...classified, at })
+    }
+    if (!observed || typeof observed !== 'object') return fail({ code: 'invalid-response', message: ERROR_HINTS['invalid-response'], at })
+    native = {
+      status: observed.status ?? null, verdict: observed.rawVerdict ?? null, reason: observed.reason ?? null,
+      findings: Array.isArray(observed.findings) ? observed.findings.slice(0, 8) : [],
+      evidence: observed.evidence ?? null, compression: observed.compression ?? null,
+      targetUnchangedDuringCompaction: observed.targetUnchangedDuringCompaction ?? null,
+      sessionId: observed.sessionId ?? null, reused: observed.reused ?? null, key: observed.key ?? null,
+    }
+    if (observed.status !== 'deviation' && observed.status !== 'aligned') {
+      const reason = typeof observed.reason === 'string' ? observed.reason : ''
+      const code = reason === 'supervisor-turn-timeout' ? 'timeout'
+        : reason === 'supervisor-aborted' || signal?.aborted ? 'aborted'
+        : observed.status === 'unreadable' ? 'unreadable'
+        : /busy|in-flight/.test(reason) ? 'supervision-busy' : 'supervision-unverified'
+      if ((observed.status === 'unverified' && COMPACTION_TARGET_DEFER_REASONS.has(reason)) || BUSY_DEFER_REASONS.has(reason)) {
+        store.recordDeferral(issueKey, { at, reason, selection, nextDueAt })
+        return {
+          ok: false, status: 'unavailable', deferred: true, error: null, reason, checkedAt: at,
+          watermark: entry.watermark ?? null, advice: null, changes: [], findings: [],
+          suggestions: [], correction: null, triggers: triggerReasons, alerts: [],
+          interruption: entry.interruption ?? null, stall, native,
+        }
+      }
+      return { ...fail({ code, message: code === 'aborted' ? '监督调用已被取消。' : ERROR_HINTS[code], reason: reason || null, at }), native }
+    }
+    if (!isNonEmptyString(observed.response)) return { ...fail({ code: 'invalid-response', message: ERROR_HINTS['invalid-response'], at }), native }
+    advice = observed.response
+  } else {
+  const evidence = buildSupervisionEvidence({ record, intake, changes, events, tests, triggers: triggers.reasons, stall })
+  const prompt = buildSupervisionPrompt(evidence, maxPromptChars)
   try {
     const stream = llm.stream({
       provider,
@@ -1040,6 +1248,7 @@ export async function superviseIssue({
     const classified = classifyLlmError(caught, { timedOut: timeoutSignal.aborted, callerAborted: Boolean(signal?.aborted) })
     return fail({ ...classified, at })
   }
+  }
 
   if (!isNonEmptyString(advice)) return fail({ code: 'invalid-response', message: ERROR_HINTS['invalid-response'], at })
   const trimmed = advice.trim().slice(0, MAX_ADVICE)
@@ -1048,7 +1257,7 @@ export async function superviseIssue({
   // re-derived against saved receipts, and even a verified one only becomes an
   // owner-facing notice: nothing here writes the queue or user authority.
   const suggestions = verifySuggestions({ suggestions: parseSupervisionSuggestions(trimmed), record, intake, managedIssueKeys })
-  const saved = store.recordSuccess(issueKey, { at, advice: trimmed, watermark: current, changes, eventSeq: triggers.maxEventSeq, triggers: triggers.reasons, findings, suggestions, selection })
+  const saved = store.recordSuccess(issueKey, { at, advice: trimmed, watermark: current, changes, eventSeq: triggers.maxEventSeq, triggers: triggerReasons, findings, suggestions, selection, nextDueAt })
   const knownAlerts = new Set((entryBefore.alerts ?? []).map(alert => alert.id))
   const alerts = (saved.alerts ?? []).filter(alert => alert.status === 'open' && !knownAlerts.has(alert.id))
   const knownSuggestions = new Set((entryBefore.suggestions ?? []).map(suggestion => suggestion.id))
@@ -1057,10 +1266,16 @@ export async function superviseIssue({
     ok: true, status: 'online', skipped: false, advice: trimmed, error: null, changes,
     recheck: recoveredFrom ? { recoveredFrom, changed: changes } : null,
     service: selection, checkedAt: at,
-    triggers: triggers.reasons, findings, alerts, suggestions, suggestionAlerts,
+    triggers: triggerReasons, findings, alerts, suggestions, suggestionAlerts,
     stall, correction,
     interruption: saved.interruption ?? null,
+    ...(native ? { native } : {}),
   }
+}
+
+/** Production read-only native supervision entry. Only this form is wired into the normal supervision scan. */
+export async function superviseNativeIssue(args = {}) {
+  return superviseIssue({ ...args, llm: null })
 }
 
 /**
@@ -1089,7 +1304,7 @@ export function summarizeSupervisionStatus({
   const scopedAll = Array.isArray(managedIssueKeys) ? list.filter(item => managedIssueKeys.includes(item?.issueKey)) : list
   const scoped = scopedAll.filter(item => item && item.enabled !== false)
   const matchesSelection = check => check?.selection?.provider === p && check.selection.model === m
-  const lastChecks = scoped.map(item => ({ item, check: item.checks?.at(-1) }))
+  const lastChecks = scoped.map(item => ({ item, check: item.checks?.findLast(check => check?.status !== 'deferred') }))
     .filter(({ item, check }) => matchesSelection(check) && item.status === check.status)
     .sort((a, b) => String(b.check.at ?? '').localeCompare(String(a.check.at ?? '')))
   const latest = lastChecks[0]?.check ?? null

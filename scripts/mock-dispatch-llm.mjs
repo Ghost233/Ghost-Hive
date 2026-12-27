@@ -71,7 +71,7 @@ function classify(body, tools = []) {
   const messages = Array.isArray(body.messages) ? body.messages : []
   const users = messages.map((message, index) => ({ index, text: message?.role === 'user' ? textOf(message.content) : null })).filter(entry => entry.text !== null)
   // System reminders may follow the real user text, so find the latest message that carries a marker instead of trusting order.
-  const marker = [...users].reverse().find(entry => /TOOL-CALL|ASK-DISPATCH|CAP-HOLD|HIVE-SUPERVISE|CONTEXT CHECKPOINT COMPACTION/.test(entry.text)) ?? users.at(-1) ?? null
+  const marker = [...users].reverse().find(entry => /TOOL-CALL|ASK-DISPATCH|CAP-HOLD|HIVE-SUPERVISE|HIVE-SUPERVISION|CONTEXT CHECKPOINT COMPACTION/.test(entry.text)) ?? users.at(-1) ?? null
   const text = marker?.text ?? ''
   const toolAfterMarker = marker === null ? false : messages.slice(marker.index + 1).some(message => message?.role === 'tool')
   const userTexts = messages.filter(message => message?.role === 'user').map(message => textOf(message.content))
@@ -128,6 +128,13 @@ function classify(body, tools = []) {
   }
   if (lastUser.includes('[HIVE-REPORT')) {
     return { scenario: 'report', reply: { kind: 'text', text: 'REPORT-OK：范围内的主要变化与风险已总结。' } }
+  }
+  if (text.includes('[HIVE-SUPERVISION]')) {
+    if (!toolAfterMarker && supervisorMode === 'ok') {
+      return { scenario: 'supervisor-read', reply: { kind: 'tool', id: 'call_read_' + requestSeq, name: 'read', arguments: { file_path: 'README.md' } } }
+    }
+    const suggestions = supervisorSuggestions.map(item => '[HIVE-SUGGESTION] ' + JSON.stringify(item))
+    return { scenario: 'supervise', reply: { kind: 'text', text: ['VERDICT=aligned', 'EVIDENCE=README.md', ...suggestions].join('\n') } }
   }
   if (text.includes('[HIVE-SUPERVISE')) {
     const issue = text.match(/\[HIVE-SUPERVISE issue=([^\]\s]+)\]/)?.[1] ?? 'unknown'

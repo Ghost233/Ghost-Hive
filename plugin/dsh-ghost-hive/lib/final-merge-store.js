@@ -72,8 +72,23 @@ function validateDocument(document) {
       || !isNonEmptyString(approval.approvedBy) || !isNonEmptyString(approval.approvedAt) || !isNonEmptyString(approval.instruction)) {
       invalid('approval')
     }
-    if (!approval.source || approval.source.kind !== 'native-user-turn' || !isNonEmptyString(approval.source.sessionId)
-      || !Number.isSafeInteger(approval.source.seq) || approval.source.seq <= 0 || !isIso(approval.source.at)) {
+    const approvalSource = approval.source
+    if (!approvalSource || typeof approvalSource !== 'object' || Array.isArray(approvalSource)) invalid('approval source')
+    if (approvalSource.kind === 'native-user-turn') {
+      if (!isNonEmptyString(approvalSource.sessionId) || !Number.isSafeInteger(approvalSource.seq) || approvalSource.seq <= 0 || !isIso(approvalSource.at)) invalid('approval source')
+    } else if (approvalSource.kind === 'preset-policy') {
+      if (!Number.isSafeInteger(approvalSource.policyRevision) || approvalSource.policyRevision < 1) invalid('preset approval revision')
+      if (!['manual', 'allowlist', 'model', 'full'].includes(approvalSource.mode)) invalid('preset approval mode')
+      if (!isNonEmptyString(approvalSource.reason) || !isIso(approvalSource.evaluatedAt)) invalid('preset approval reason')
+      if ('sessionId' in approvalSource || 'seq' in approvalSource || 'at' in approvalSource) invalid('preset approval must not carry a user turn')
+      const evidence = approvalSource.evidence
+      if (!evidence || typeof evidence !== 'object' || Array.isArray(evidence) || !isNonEmptyString(evidence.releaseId)
+        || !Number.isSafeInteger(evidence.prNumber) || evidence.prNumber <= 0 || !isNonEmptyString(evidence.reviewId)
+        || !Number.isSafeInteger(evidence.reviewRound) || evidence.reviewRound <= 0) invalid('preset approval evidence')
+      if (evidence.candidateCommit !== approval.candidateCommit || evidence.targetBranch !== approval.targetBranch) invalid('preset approval evidence mismatch')
+      if (approvalSource.allowlistMatch !== null && (typeof approvalSource.allowlistMatch !== 'object' || Array.isArray(approvalSource.allowlistMatch))) invalid('preset approval allowlist')
+      if (approvalSource.model !== null && (typeof approvalSource.model !== 'object' || Array.isArray(approvalSource.model))) invalid('preset approval model')
+    } else {
       invalid('approval source')
     }
     if (!record.target || !isNonEmptyString(record.target.branch) || !isCommit(record.target.head) || !isNonEmptyString(record.target.verifiedAt)) invalid('target')
@@ -207,8 +222,36 @@ export function openFinalMergeStore(filePath) {
       if (!target || !isNonEmptyString(target.branch) || !isCommit(target.head) || !isNonEmptyString(target.verifiedAt)) throw new FinalMergeStoreError('TARGET_REQUIRED', '缺少已核对的正式目标分支头。')
       if (!isNonEmptyString(approvedBy)) throw new FinalMergeStoreError('APPROVER_REQUIRED', '缺少已核实批准账号；系统不代替用户批准。')
       if (!isNonEmptyString(instruction)) throw new FinalMergeStoreError('INSTRUCTION_REQUIRED', '缺少明确的批准指令摘录；表述含糊时不批准。')
-      if (!source || source.kind !== 'native-user-turn' || !isNonEmptyString(source.sessionId) || !Number.isSafeInteger(source.seq) || source.seq <= 0 || !isIso(source.at)) {
-        throw new FinalMergeStoreError('APPROVAL_SOURCE_REQUIRED', '批准必须绑定当前原生用户回合（会话 + 事件序号 + 时间）；工具参数或模型生成的字面内容不构成批准。')
+      let normalizedSource
+      if (source?.kind === 'native-user-turn') {
+        if (!isNonEmptyString(source.sessionId) || !Number.isSafeInteger(source.seq) || source.seq <= 0 || !isIso(source.at)) {
+          throw new FinalMergeStoreError('APPROVAL_SOURCE_REQUIRED', '批准必须绑定当前原生用户回合（会话 + 事件序号 + 时间）；工具参数或模型生成的字面内容不构成批准。')
+        }
+        normalizedSource = { kind: 'native-user-turn', sessionId: source.sessionId, seq: source.seq, at: source.at }
+      } else if (source?.kind === 'preset-policy') {
+        const bad = detail => new FinalMergeStoreError('APPROVAL_SOURCE_REQUIRED', '预设策略合入授权登记无效：' + detail)
+        if (!Number.isSafeInteger(source.policyRevision) || source.policyRevision < 1) throw bad('策略修订号')
+        if (!['manual', 'allowlist', 'model', 'full'].includes(source.mode)) throw bad('策略档位')
+        if (!isNonEmptyString(source.reason) || !isIso(source.evaluatedAt)) throw bad('判定依据')
+        if ('sessionId' in source || 'seq' in source || 'at' in source) throw bad('预设策略授权不得伪装成用户回合')
+        const evidence = source.evidence
+        if (!evidence || typeof evidence !== 'object' || Array.isArray(evidence) || !isNonEmptyString(evidence.releaseId)
+          || !Number.isSafeInteger(evidence.prNumber) || evidence.prNumber <= 0 || !isNonEmptyString(evidence.reviewId)
+          || !Number.isSafeInteger(evidence.reviewRound) || evidence.reviewRound <= 0) throw bad('候选来源证据')
+        if (evidence.candidateCommit !== candidate.commit || evidence.targetBranch !== target.branch) throw bad('证据与候选/目标不一致')
+        if (source.allowlistMatch !== null && (typeof source.allowlistMatch !== 'object' || Array.isArray(source.allowlistMatch))) throw bad('白名单命中记录')
+        if (source.model !== null && (typeof source.model !== 'object' || Array.isArray(source.model))) throw bad('模型判定记录')
+        normalizedSource = {
+          kind: 'preset-policy', policyRevision: source.policyRevision, mode: source.mode,
+          modeSource: typeof source.modeSource === 'string' ? source.modeSource : null,
+          modeSourceRule: typeof source.modeSourceRule === 'string' ? source.modeSourceRule : null,
+          reason: String(source.reason).slice(0, 500), evaluatedAt: source.evaluatedAt,
+          allowlistMatch: source.allowlistMatch ? structuredClone(source.allowlistMatch) : null,
+          model: source.model ? structuredClone(source.model) : null,
+          evidence: structuredClone(evidence),
+        }
+      } else {
+        throw new FinalMergeStoreError('APPROVAL_SOURCE_REQUIRED', '批准必须来自当前原生用户回合，或来自用户有效预设策略对精确仓/目标分支/候选的允许判定；其他来源不构成批准。')
       }
       const active = document.merges.find(item => item.issueKey === intake.repoKey + '#' + intake.number && (item.status === 'approved' || item.status === 'merged'))
       const supersedes = input.supersedes ?? null
@@ -228,7 +271,7 @@ export function openFinalMergeStore(filePath) {
           approvedBy,
           approvedAt: now,
           instruction: String(instruction).slice(0, 1000),
-          source: { kind: 'native-user-turn', sessionId: source.sessionId, seq: source.seq, at: source.at },
+          source: normalizedSource,
         },
         target: { branch: target.branch, head: target.head, verifiedAt: target.verifiedAt },
         status: 'approved',

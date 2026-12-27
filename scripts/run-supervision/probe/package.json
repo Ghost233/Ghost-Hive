@@ -1,0 +1,19 @@
+{
+  "name": "@local/hive-supervision-probe",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Isolated Ghost Hive #198 probe: drives real production capacity + supervision services over a real DSH Host.",
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "engines": {
+    "dsh": "^0.3.0-rc.4 || 0.4.0-alpha.1"
+  }
+}

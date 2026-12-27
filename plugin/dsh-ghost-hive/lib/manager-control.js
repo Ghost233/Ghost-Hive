@@ -39,8 +39,13 @@ export function summarizeExecutionGate(record) {
   }
   const seat = Array.isArray(record.seats) && record.seats.length > 0 ? record.seats.at(-1) : null
   const gate = record.manualGate ?? null
+  const wait = record.registeredWait
+  const registeredWait = wait?.issueKey && wait.issueKey === record.issueKey && wait.sessionId === record.sessionId
+    && Number.isFinite(Date.parse(wait.registeredAt)) && (wait.active === true || (wait.active === false && Date.parse(wait.resolvedAt) >= Date.parse(wait.registeredAt)))
+    ? { active: wait.active, registeredAt: wait.registeredAt, resolvedAt: wait.active ? null : wait.resolvedAt } : null
   return {
     present: true,
+    ...(registeredWait ? { registeredWait } : {}),
     sessionId: record.sessionId ?? null,
     seat: seat?.status ?? null,
     gateActive: gate?.active === true,
@@ -58,6 +63,9 @@ export function renderExecutionGateSummary(execution) {
       : (execution.gateReason ?? '无')
   return [
     `执行登记（只读）：原生会话=${execution.sessionId ?? '未知'}；席位=${execution.seat ?? '未知'}${execution.continueStatus ? '；最近继续投递状态=' + execution.continueStatus : ''}。`,
+    ...(execution.registeredWait ? [execution.registeredWait.active
+      ? `登记等待仍有效（${execution.registeredWait.registeredAt}），须由执行者核实原条件后解除。CI 成功不会自动解除。`
+      : `登记等待已解除（${execution.registeredWait.resolvedAt}）。`] : []),
     execution.gateActive
       ? `执行门状态：人工门闩保持停止（原因=${reasonLabel}）。普通提问、解释和只读进度查询均不解除停止；只有明确继续才恢复。`
       : '执行门状态：人工门闩未落栓（当前不处于人工停止保持状态）。',

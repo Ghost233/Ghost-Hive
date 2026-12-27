@@ -5,6 +5,7 @@ import { promisify } from 'node:util'
 import { createHash } from 'node:crypto'
 import { parseRemoteUrl, sanitizeRemoteUrl } from './inspect.js'
 import { allSpaceRepos, repositoryKey } from './multi-repo.js'
+import { verifyStartAuthorization } from './batch-authorization.js'
 
 const execFileAsync = promisify(execFile)
 const MAX_HOOK_OUTPUT = 4000
@@ -396,18 +397,26 @@ function assertSlot({ slot, intake, space }) {
   }
 }
 
-function assertStartState({ space, intake, repo }) {
+function assertStartState({ space, intake, repo, intakeStore = null }) {
   if (!repo || typeof repo.workspacePath !== 'string') {
     throw new WorktreePreparationError('SPACE_NOT_BOUND', '空间尚未绑定工作区，不能准备工作树。')
   }
+  assertBusinessDevelopmentRepo(space, repo)
   if (!intake || intake.spaceId !== space.id || intake.takeover?.state !== 'taken-over') {
     throw new WorktreePreparationError('INTAKE_REQUIRED', '工单尚未由该空间接管，不能准备工作树。')
   }
   if (!Number.isSafeInteger(intake.number) || intake.number <= 0) {
     throw new WorktreePreparationError('INTAKE_REQUIRED', '工单编号无效，不能准备工作树。')
   }
-  if (intake.startIntent?.requested !== true) {
-    throw new WorktreePreparationError('START_NOT_REQUESTED', '工单尚未形成正式开工意图；排队阶段不预建工作树。')
+  // A persisted start intent remains the normal standalone path. A batch
+  // handoff candidate's in-process proof is re-checked at every checkpoint and
+  // can never be bypassed by a persisted start intent.
+  const authorization = verifyStartAuthorization({ space, intake, intakeStore })
+  if (!authorization.ok) {
+    throw new WorktreePreparationError('START_NOT_REQUESTED', authorization.message)
+  }
+  if (intake.scope?.state === 'cancelled') {
+    throw new WorktreePreparationError('SCOPE_CANCELLED', '工单在当前迭代范围已取消或被替换，保留原现场但不再据此新建工作树。')
   }
   const remote = repo.remote
   if (!remote?.owner || !remote?.repo) {
@@ -500,16 +509,37 @@ function resolveIssueRepo(space, intake) {
   return match
 }
 
+export function assertBusinessIssue(space, intake, repo = null) {
+  const binding = repo ?? resolveIssueRepo(space, intake)
+  assertBusinessDevelopmentRepo(space, binding)
+  return binding
+}
+
+/** A coordination repo owns the main issue but never a business worktree or iteration branch. */
+function assertBusinessDevelopmentRepo(space, repo) {
+  if (space?.multiRepoMode && (repo === space.coordinationRepo || repo.workspaceId === space.coordinationRepo?.workspaceId || repo.owner === null)) {
+    throw new WorktreePreparationError('COORDINATION_REPO_NOT_BUSINESS', `协调仓 ${repo.displayName ?? repo.repoName ?? repo.workspaceId} 不承担业务开发，不能准备工作树或迭代分支；未写入 Git 或工作树。`)
+  }
+}
+
 async function repositoryIdentity(exec, repoPath) {
   const commonDir = await gitOrThrow(exec, repoPath, ['rev-parse', '--git-common-dir'], 'WORKSPACE_NOT_ROOT', '无法读取目标仓库公共 Git 目录')
   return canonical(path.resolve(repoPath, commonDir))
 }
 
-/** Full main-issue identity of an intake: its parent plan root, or itself when it is the main issue. */
+/** Full main-issue identity of an intake: an explicit plan root, its owning iteration, or itself. */
 export function mainIssueIdentity(intake) {
+  // Q77: a persisted parent ownership is authoritative even if an adopted single record
+  // still carries a legacy root-only plan. Only a record without parentKey is its own main.
   const parent = typeof intake?.parentKey === 'string' ? intake.parentKey.trim() : ''
   const match = parent.match(/^(.+)#(\d+)$/)
   if (match) return { key: match[1], number: Number(match[2]) }
+  const planRoot = Array.isArray(intake?.plan?.items)
+    ? intake.plan.items.find(item => item?.role === 'root')
+    : null
+  if (typeof planRoot?.repoKey === 'string' && Number.isSafeInteger(planRoot.number)) {
+    return { key: planRoot.repoKey, number: planRoot.number }
+  }
   return { key: intake?.repoKey, number: intake?.number }
 }
 
@@ -602,7 +632,7 @@ export async function ensureIterationBranch({
   space, intake, store, exec = execFileAsync, env = process.env, repo = null, startPoint = undefined,
 }) {
   if (!store || typeof store.find !== 'function') throw new WorktreePreparationError('ITERATION_STORE_REQUIRED', '缺少迭代登记存储，不能准备集成分支。')
-  const targetRepo = repo ?? resolveIssueRepo(space, intake)
+  const targetRepo = assertBusinessIssue(space, intake, repo)
   const repoPath = canonical(targetRepo.workspacePath)
   const top = await gitOrThrow(exec, repoPath, ['rev-parse', '--show-toplevel'], 'WORKSPACE_NOT_ROOT', '工作区不是 Git 仓库根目录')
   if (canonical(top) !== repoPath) throw new WorktreePreparationError('WORKSPACE_NOT_ROOT', `工作区必须是 Git 仓库根目录：${repoPath}`)
@@ -662,7 +692,7 @@ export async function ensureIterationBranch({
  */
 export async function syncIterationBranch({ space, intake, store, exec = execFileAsync, env = process.env, repo = null }) {
   if (!store || typeof store.find !== 'function') throw new WorktreePreparationError('ITERATION_STORE_REQUIRED', '缺少迭代登记存储，不能同步集成分支。')
-  const targetRepo = repo ?? resolveIssueRepo(space, intake)
+  const targetRepo = assertBusinessIssue(space, intake, repo)
   const repoPath = canonical(targetRepo.workspacePath)
   const repoIdentity = await repositoryIdentity(exec, repoPath)
   const main = mainIssueIdentity(intake)
@@ -1040,14 +1070,19 @@ async function prepareRegistered({
  * resume that does not recreate the worktree or repeat a completed initialization.
  */
 export async function prepareIssueWorktree(options) {
-  const { space, intake, slot } = options
+  const { space, intake, slot, intakeStore = null } = options
   const repo = resolveIssueRepo(space, intake)
-  assertStartState({ space, intake, repo })
+  assertStartState({ space, intake, repo, intakeStore })
   assertSlot({ slot, intake, space })
   if (iterationContextRequired(intake) && !options.iterationStore) {
     throw new WorktreePreparationError('ITERATION_STORE_REQUIRED', '该工单属于已接管主单的迭代计划，缺少迭代集成分支登记存储；拒绝直接取正式开发分支，未创建工作树。')
   }
-  return withPreparationLock(`${intake.repoKey}#${intake.number}`, () => prepareIssueWorktreeLocked(options))
+  return withPreparationLock(`${intake.repoKey}#${intake.number}`, () => {
+    // Re-check inside the preparation lock before any Git mutation: a revocation
+    // that landed while this call waited must not create or resume a worktree.
+    assertStartState({ space, intake, repo, intakeStore })
+    return prepareIssueWorktreeLocked(options)
+  })
 }
 
 async function prepareIssueWorktreeLocked({

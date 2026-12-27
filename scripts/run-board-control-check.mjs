@@ -424,7 +424,7 @@ async function main() {
       spaces: [{
         id: 'space-manual-probe',
         name: 'Hive Board Control Space',
-        homeRepoMode: false,
+        multiRepoMode: false,
         createdAt: '2026-12-22T00:00:00.000Z',
         updatedAt: '2026-12-22T00:00:00.000Z',
         repo: {

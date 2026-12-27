@@ -5,14 +5,92 @@ import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { resolveIssueRepo, assertBoundReadUrl } from './integration-merge.js'
 import { verifyPrReadback, assertEffectivePushUrl } from './execution-pr.js'
-import { reviewEvidenceGate } from './review.js'
+import { reviewEvidenceGate, testCommandDigest } from './review.js'
 import { reworkDeliveryGate } from './downstream-rework.js'
 import { repositoryKey } from './multi-repo.js'
 import { mainIssueIdentity } from './worktree.js'
+import { evaluateJointCoverage, jointRepoView, resolvePinnedCommit } from './joint/evaluate.js'
+import { runIsolatedReviewTest } from './review/isolated-rerun.js'
+
+export { resolvePinnedCommit }
 
 const execFileAsync = promisify(execFile)
 const candidateChains = new Map()
 const COMMIT_RE = /^[0-9a-f]{40,64}$/
+const TEST_COMMAND_DIGEST_REF_RE = /^sha256:([0-9a-f]{64})$/
+const TEST_COMMAND_DIGEST_PREFIX_RE = /^sha256:/i
+
+function parseTestCommandDigestRef(command) {
+  const match = TEST_COMMAND_DIGEST_REF_RE.exec(command)
+  return match ? match[1] : null
+}
+
+function hasValidNativeTestRef(test, expectedHead) {
+  const native = test?.native
+  return Boolean(
+    native && typeof native === 'object'
+    && typeof native.sessionId === 'string' && native.sessionId.trim() !== ''
+    && Number.isSafeInteger(native.seq) && native.seq > 0
+    && typeof native.head === 'string' && native.head.trim() !== ''
+    && (expectedHead == null || native.head === expectedHead)
+    && typeof native.cwd === 'string' && native.cwd.trim() !== '',
+  )
+}
+
+function sameNativeTestRef(a, b) {
+  return a.native.sessionId === b.native.sessionId
+    && a.native.seq === b.native.seq
+    && a.native.head === b.native.head
+    && a.native.cwd === b.native.cwd
+}
+
+/**
+ * Resolve a persisted sha256:<64 hex> command identifier only when impact
+ * re-verification actually needs to run it. Locates the original test entry
+ * from the verified current source review's last round, verifies the resolved
+ * command matches the digest, and never leaks raw scripts or stderr.
+ */
+async function resolveRerunCommand({ command, source, reviewSource, resolveTestCommand }) {
+  if (!TEST_COMMAND_DIGEST_PREFIX_RE.test(command)) return { digest: null, executable: command }
+  const digest = parseTestCommandDigestRef(command)
+  if (!digest) {
+    throw new FinalCandidateError('TEST_COMMAND_UNRESOLVED', '复验命令标识格式无效，无法按摘要解析；拒绝执行标识。')
+  }
+  if (typeof resolveTestCommand !== 'function') {
+    throw new FinalCandidateError('TEST_COMMAND_UNRESOLVED', "复验命令标识 '" + command + "' 缺少 resolveTestCommand 解析入口；拒绝执行标识。")
+  }
+  const review = reviewSource?.review ?? null
+  const roundTests = Array.isArray(reviewSource?.roundTests) ? reviewSource.roundTests : null
+  if (!review || !roundTests) {
+    throw new FinalCandidateError('TEST_COMMAND_UNRESOLVED', "复验命令标识 '" + command + "' 缺少已核实的当前来源审查记录；拒绝执行标识。")
+  }
+  const validMatches = roundTests.filter(entry => {
+    if (!entry || typeof entry !== 'object') return false
+    if (typeof entry.command !== 'string' || entry.command.trim() !== command) return false
+    if (entry.commandDigest !== undefined && entry.commandDigest !== digest) return false
+    return hasValidNativeTestRef(entry, source.candidateCommit)
+  })
+  if (validMatches.length === 0) {
+    throw new FinalCandidateError('TEST_COMMAND_UNRESOLVED', "复验命令标识 '" + command + "' 在已核实的当前来源 round.tests 中没有可信原生对应；拒绝执行标识。")
+  }
+  const matchedTest = validMatches[0]
+  if (validMatches.some(entry => !sameNativeTestRef(entry, matchedTest))) {
+    throw new FinalCandidateError('TEST_COMMAND_UNRESOLVED', "复验命令标识 '" + command + "' 在当前来源 round.tests 中存在多个不同的原生对应；拒绝执行标识。")
+  }
+  let resolved
+  try {
+    resolved = await resolveTestCommand({ record: review, test: matchedTest })
+  } catch {
+    throw new FinalCandidateError('TEST_COMMAND_UNRESOLVED', "复验命令标识 '" + command + "' 解析失败；拒绝执行标识。")
+  }
+  if (typeof resolved !== 'string' || resolved.trim() === '') {
+    throw new FinalCandidateError('TEST_COMMAND_UNRESOLVED', "复验命令标识 '" + command + "' 未解析出有效命令；拒绝执行标识。")
+  }
+  if (testCommandDigest(resolved) !== digest) {
+    throw new FinalCandidateError('TEST_COMMAND_UNRESOLVED', "复验命令标识 '" + command + "' 与解析结果摘要不匹配；拒绝执行标识。")
+  }
+  return { digest, executable: resolved }
+}
 
 /** Complete evidence ids a final candidate actually cites for one source. */
 function reworkEvidenceIdsOf(source = {}) {
@@ -155,106 +233,14 @@ function planFingerprintOf(trusted) {
   return items.join('\n')
 }
 
-/**
- * Joint coverage from the single trusted registry (#34-aligned records). Scenarios come only
- * from REGISTERED agreements of this exact space+main; each agreement's evidence is read bound
- * to that agreement's persistent id, so same-id records from another space/main/round or a
- * cancelled-and-re-registered agreement can never satisfy this round — even at the same SHA.
- * Local evidence must equal the pinned headCommit; another repository's entry is verified
- * against its CURRENT pinned commit obtained through the trusted jointSource with the full
- * space/main scope. A MISSING source cannot prove "no agreement": the result stays unknown and
- * completion is impossible; an explicitly empty registry proves none and direct delivery is
- * allowed.
- */
-/**
- * Resolve another repository's CURRENT pinned commit for one space+main. The host may inject an
- * explicit lookup on the joint source (isolated tests, special environments); otherwise the
- * trusted candidate ledger is queried live. Only a prepared candidate counts as pinned by
- * default: a not-yet-verified candidate is not a trustworthy pin, so the joint gate stays
- * 待核实 instead of silently passing. Records of another space, main or repository never match.
- */
-export async function resolvePinnedCommit({ jointSource = null, candidateStore = null, spaceId, mainKey = null, mainNumber, repoKey, preferPrepared = true }) {
-  if (jointSource && typeof jointSource.pinnedCommit === 'function') {
-    return await jointSource.pinnedCommit({ spaceId, mainKey, mainNumber, repoKey })
-  }
-  const records = typeof candidateStore?.list === 'function' ? candidateStore.list() : []
-  const matches = records.filter(item => item && item.spaceId === spaceId && item.mainNumber === mainNumber && item.repoKey === repoKey)
-  if (matches.length === 0) return null
-  if (!preferPrepared) return matches[matches.length - 1].headCommit
-  const prepared = matches.filter(item => item.status === 'prepared')
-  return prepared.length > 0 ? prepared[prepared.length - 1].headCommit : null
-}
-async function evaluateJoint({ jointSource, candidateStore, spaceId, mainKey, mainNumber, repoKey, headCommit, planRepoKeys }) {
-  if (!jointSource || typeof jointSource.listAgreements !== 'function') {
-    return { expectations: [], complete: false, unknown: true, reason: '联调约定登记入口缺失，无法证明无约定' }
-  }
-  const agreements = jointSource.listAgreements({ spaceId, mainKey, mainNumber })
-  if (agreements.length === 0) {
-    // Zero agreements only means "no joint work" when the trusted plan cannot span repositories,
-    // or when the manager explicitly declared it. Otherwise it is UNKNOWN: an unregistered
-    // joint must never read as verified.
-    const declared = typeof jointSource.listNoJointDeclarations === 'function'
-      ? jointSource.listNoJointDeclarations({ spaceId, mainKey, mainNumber })
-      : []
-    if (declared.length === 0 && planRepoKeys.size > 1) {
-      return { expectations: [], complete: false, unknown: true, reason: '多仓计划尚未登记联调约定，也未明确声明无需联调' }
-    }
-    return { expectations: [], complete: true }
-  }
-  const evaluated = []
-  for (const agreement of agreements) {
-    const expectation = { id: agreement.jointId, summary: agreement.summary, repos: agreement.repos }
-    const inScope = agreement.repos.every(target => planRepoKeys.has(target))
-    if (!inScope) {
-      evaluated.push({ ...expectation, verified: false, covered: false, reason: '超出 #19 可信计划的约定范围' })
-      continue
-    }
-    const evidenceList = typeof jointSource.listEvidence === 'function'
-      ? jointSource.listEvidence({ spaceId, mainKey, mainNumber, agreementId: agreement.id })
-      : []
-    const usable = evidenceList.filter(entry => entry && entry.exitCode === 0 && typeof entry.commit === 'string' && COMMIT_RE.test(entry.commit)
-      && agreement.repos.includes(entry.repoKey))
-    const byRepo = new Map()
-    for (const target of agreement.repos) byRepo.set(target, usable.filter(item => item.repoKey === target))
-    const missing = agreement.repos.filter(target => byRepo.get(target).length === 0)
-    if (missing.length > 0) {
-      evaluated.push({ ...expectation, verified: false, covered: false, reason: '缺少 ' + missing.join(', ') + ' 的联调证据（或未绑定提交）' })
-      continue
-    }
-    let reason = null
-    let verified = true
-    let boundCommit = null
-    for (const target of agreement.repos) {
-      if (target === repoKey) {
-        const hit = byRepo.get(target).find(item => item.commit === headCommit)
-        if (!hit) {
-          verified = false
-          reason = '本仓证据绑定 ' + short(byRepo.get(target)[0].commit) + ' 与固定候选 ' + short(headCommit) + ' 不一致，待核实'
-        } else {
-          boundCommit = hit.commit
-        }
-        continue
-      }
-      const pinned = await resolvePinnedCommit({ jointSource, candidateStore, spaceId, mainKey, mainNumber, repoKey: target })
-      if (pinned === null || typeof pinned !== 'string') {
-        verified = false
-        reason = '尚未取得 ' + target + ' 该场景已固定的当前提交；待核实'
-      } else if (!byRepo.get(target).some(item => item.commit === pinned)) {
-        verified = false
-        reason = target + ' 证据绑定 ' + short(byRepo.get(target)[0].commit) + ' 与其固定候选 ' + short(pinned) + ' 不一致，待核实'
-      }
-    }
-    evaluated.push(verified
-      ? { ...expectation, verified: true, covered: true, boundCommit, reason: null }
-      : { ...expectation, verified: false, covered: false, reason })
-  }
-  return { expectations: evaluated, complete: evaluated.every(item => item.verified) }
-}
+// Joint coverage evaluation lives in ./joint/evaluate.js (#182): per-repository, version-bound,
+// phase-aware (pre-merge / post-delivery / unknown) and shared with main-settle settlement.
 
 function jointCoverageSnapshot(joint) {
   return JSON.stringify({
-    complete: joint.complete, unknown: joint.unknown === true,
-    expectations: joint.expectations.map(({ id, summary, repos, verified, boundCommit }) => ({ id, summary, repos, verified, boundCommit })),
+    complete: joint.complete, preMergeComplete: joint.preMergeComplete, postDeliveryComplete: joint.postDeliveryComplete,
+    allVerified: joint.allVerified, unknown: joint.unknown === true,
+    expectations: joint.expectations.map(({ id, summary, repos, phase, verified, boundCommit }) => ({ id, summary, repos, phase, verified, boundCommit })),
   })
 }
 
@@ -334,10 +320,15 @@ export function buildFinalCandidateBody({ mainRef, repoBinding, iteration, targe
   if (joint.expectations.length === 0 && !joint.unknown) lines.push('- 本范围已登记约定中无联调场景。')
   if (joint.unknown) lines.push('- ' + (joint.reason ? '联调状态待核实：' + joint.reason + '。' : '联调约定登记入口缺失：无法证明无约定，全部联调状态待核实。'))
   for (const expectation of joint.expectations) {
+    const phaseLabel = expectation.phase === 'post-delivery' ? '交付后联验' : expectation.phase === 'unknown' ? '适用性待核实（先核实前置或后置）' : '合入前联验'
     const state = expectation.verified
-      ? '已覆盖（本仓证据绑定固定候选 ' + short(expectation.boundCommit) + '）'
+      ? '已覆盖（' + (expectation.boundCommit ? '本仓证据绑定固定候选 ' + short(expectation.boundCommit) : '各仓证据均绑定对应固定候选') + '）'
       : '待核实（' + expectation.reason + '）'
-    lines.push('- 联调 ' + expectation.id + '：' + expectation.summary + ' → ' + state)
+    lines.push('- ' + phaseLabel + ' ' + expectation.id + '：' + expectation.summary + ' → ' + state)
+  }
+  const postExpectations = joint.expectations.filter(item => item.phase === 'post-delivery')
+  if (postExpectations.length > 0) {
+    lines.push('- 后置联验：' + (joint.postDeliveryComplete === true ? '全部已核实。' : '尚未全部核实；不阻止本仓先交付，但主单在后置联验完成前保持开启。'))
   }
   for (const gap of gaps) lines.push('- 缺口：' + gap)
   if (gaps.length === 0) lines.push('- 计划内执行单全部集成，无缺口。')
@@ -380,6 +371,134 @@ export function finalCandidateGate(record) {
   }
 }
 
+const O_NOFOLLOW = fs.constants.O_NOFOLLOW ?? 0
+
+function makeTreeWritableForRemoval(targetPath) {
+  let stat
+  try {
+    stat = fs.lstatSync(targetPath)
+  } catch {
+    return
+  }
+  if (stat.isSymbolicLink()) return
+  if (!stat.isDirectory()) return
+  if ((stat.mode & 0o700) !== 0o700) {
+    try { fs.chmodSync(targetPath, 0o700) } catch {}
+  }
+  let names
+  try {
+    names = fs.readdirSync(targetPath)
+  } catch {
+    return
+  }
+  for (const name of names) {
+    makeTreeWritableForRemoval(path.join(targetPath, name))
+  }
+}
+
+function safeRemoveDir(dir) {
+  if (typeof dir !== 'string' || dir === '') return
+  try {
+    makeTreeWritableForRemoval(dir)
+    fs.rmSync(dir, { recursive: true, force: true })
+  } catch {
+    // Best-effort cleanup; never mask the primary error.
+  }
+}
+
+function copyRegularFileNoFollow(srcPath, dstPath, expectedStat) {
+  let srcFd = null
+  let dstFd = null
+  try {
+    srcFd = fs.openSync(srcPath, fs.constants.O_RDONLY | O_NOFOLLOW)
+    const fdStat = fs.fstatSync(srcFd)
+    if (!fdStat.isFile() || fdStat.dev !== expectedStat.dev || fdStat.ino !== expectedStat.ino) {
+      throw new FinalCandidateError('TEST_RERUN_SANDBOX_REQUIRED', '复跑源文件在复制期间发生变化；拒绝复跑。')
+    }
+    dstFd = fs.openSync(dstPath, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | O_NOFOLLOW, 0o600)
+    const buf = Buffer.allocUnsafe(64 * 1024)
+    while (true) {
+      const read = fs.readSync(srcFd, buf, 0, buf.length, null)
+      if (read === 0) break
+      let written = 0
+      while (written < read) {
+        written += fs.writeSync(dstFd, buf, written, read - written, null)
+      }
+    }
+    fs.fchmodSync(dstFd, expectedStat.mode & 0o777)
+  } finally {
+    if (srcFd !== null) try { fs.closeSync(srcFd) } catch {}
+    if (dstFd !== null) try { fs.closeSync(dstFd) } catch {}
+  }
+}
+
+function copyTreeWithoutGit(srcDir, dstDir, dirMode) {
+  fs.mkdirSync(dstDir, { mode: 0o700 })
+  for (const name of fs.readdirSync(srcDir)) {
+    if (name === '.git') continue
+    const srcPath = path.join(srcDir, name)
+    const dstPath = path.join(dstDir, name)
+    const stat = fs.lstatSync(srcPath)
+    if (stat.isSymbolicLink()) {
+      throw new FinalCandidateError('TEST_RERUN_SANDBOX_REQUIRED', '复跑工作树包含符号链接，拒绝跟随或复制；拒绝复跑。')
+    }
+    if (stat.isDirectory()) {
+      copyTreeWithoutGit(srcPath, dstPath, stat.mode & 0o777)
+    } else if (stat.isFile()) {
+      copyRegularFileNoFollow(srcPath, dstPath, stat)
+    } else {
+      throw new FinalCandidateError('TEST_RERUN_SANDBOX_REQUIRED', '复跑工作树包含非常规文件，拒绝复制；拒绝复跑。')
+    }
+  }
+  fs.chmodSync(dstDir, dirMode & 0o777)
+}
+
+/**
+ * Copy a controlled scene working tree into a fresh disposable physical temp
+ * directory for one rerun command: preserves contents and permissions, excludes
+ * .git metadata at every depth, never follows symlinks, never shares hardlinks,
+ * never writes back, and removes the copy on success, error, or cancellation.
+ */
+async function withIsolatedRerunCopy(sourceDir, fn) {
+  let root = null
+  let workDir = null
+  try {
+    const srcStat = fs.lstatSync(sourceDir)
+    if (srcStat.isSymbolicLink() || !srcStat.isDirectory()) {
+      throw new FinalCandidateError('TEST_RERUN_SANDBOX_REQUIRED', '复跑源现场不是受控物理目录；拒绝复跑。')
+    }
+    const realSource = fs.realpathSync(sourceDir)
+    if (realSource !== sourceDir) {
+      throw new FinalCandidateError('TEST_RERUN_SANDBOX_REQUIRED', '复跑源现场不是规范物理目录；拒绝复跑。')
+    }
+    const tmpRoot = fs.realpathSync(os.tmpdir())
+    root = fs.mkdtempSync(path.join(tmpRoot, 'ghost-hive-final-rerun-'))
+    fs.chmodSync(root, 0o700)
+    const realRoot = fs.realpathSync(root)
+    const rootStat = fs.lstatSync(realRoot)
+    if (realRoot !== root || rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+      throw new FinalCandidateError('TEST_RERUN_SANDBOX_REQUIRED', '无法建立隔离的复跑物理临时副本；拒绝复跑。')
+    }
+    const dstDir = path.join(realRoot, 'work')
+    copyTreeWithoutGit(realSource, dstDir, srcStat.mode & 0o777)
+    const realWork = fs.realpathSync(dstDir)
+    const workStat = fs.lstatSync(realWork)
+    if (realWork !== dstDir || workStat.isSymbolicLink() || !workStat.isDirectory()) {
+      throw new FinalCandidateError('TEST_RERUN_SANDBOX_REQUIRED', '无法建立隔离的复跑物理临时副本；拒绝复跑。')
+    }
+    workDir = realWork
+  } catch (error) {
+    if (root) safeRemoveDir(root)
+    if (error instanceof FinalCandidateError) throw error
+    throw new FinalCandidateError('TEST_RERUN_SANDBOX_REQUIRED', '无法建立隔离的复跑物理临时副本；拒绝复跑。')
+  }
+  try {
+    return await fn(workDir)
+  } finally {
+    safeRemoveDir(root)
+  }
+}
+
 /**
  * A controlled, throwaway preparation scene: a clone of the verified read
  * address. The bound workspace is never touched. After use the scene is deleted;
@@ -387,14 +506,14 @@ export function finalCandidateGate(record) {
  * spec (content-addressed Git evidence), never a temp path.
  */
 async function withControlledScene({ exec, env, readUrl, fn }) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ghost-hive-final-scene-'))
+  const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'ghost-hive-final-scene-'))
   const dir = root + '-repo'
   try {
     await gitOrThrow(exec, root, ['clone', '--quiet', '--no-hardlinks', readUrl, dir], 'CLONE_FAILED', '隔离克隆目标仓失败')
     return await fn(dir)
   } finally {
-    fs.rmSync(root, { recursive: true, force: true })
-    fs.rmSync(dir, { recursive: true, force: true })
+    safeRemoveDir(root)
+    safeRemoveDir(dir)
   }
 }
 
@@ -496,6 +615,11 @@ export async function assembleFinalCandidate({
   jointSource = null,
   conflictResolutions = null,
   reworkStore = null,
+  repairStore = null,
+  mainSettleStore = null,
+  resolveTestCommand = null,
+  runIsolatedTest = runIsolatedReviewTest,
+  signal = null,
 }) {
   if (!candidateStore || typeof candidateStore.register !== 'function') throw new FinalCandidateError('CANDIDATE_STORE_REQUIRED', '缺少最终交付候选登记存储。')
   if (!iterationStore || typeof iterationStore.find !== 'function') throw new FinalCandidateError('ITERATION_STORE_REQUIRED', '缺少迭代集成分支登记存储。')
@@ -552,12 +676,49 @@ export async function assembleFinalCandidate({
     if (!head.exists || head.sha !== iteration.integrationCommit) {
       throw new FinalCandidateError('INTEGRATION_HEAD_NOT_FIXED', '唯一正式集成头未固定：远端 ' + iteration.branch + ' 当前为 ' + (head.sha ?? '不存在') + '，登记固定头为 ' + iteration.integrationCommit + '；不递交。')
     }
-    const merges = mergeStore.listByIteration(iteration.id).filter(item => item.repoKey === repoKey)
-    const pendingMerge = merges.find(item => item.status !== 'merged')
+    const allRepoMerges = mergeStore.listByIteration(iteration.id).filter(item => item.repoKey === repoKey)
+    const pendingMerge = allRepoMerges.find(item => item.status !== 'merged')
     if (pendingMerge) throw new FinalCandidateError('INTEGRATION_HEAD_NOT_FIXED', '迭代 ' + iteration.id + ' 的合并登记 ' + pendingMerge.id + ' 状态为 ' + pendingMerge.status + '；唯一正式集成头固定前不生成最终 PR。')
+    // #215: a post-delivery incremental repair produces a NEW merge for the same issue on the same
+    // iteration. Only the latest merged candidate per issue is the effective delivery chain; earlier
+    // merge records stay append-only audit/history and must not be compared against the new review.
+    const latestByIssue = new Map()
+    for (const item of allRepoMerges) latestByIssue.set(item.issueKey ?? item.executionId, item)
+    const merges = [...latestByIssue.values()]
     if (merges.length === 0) throw new FinalCandidateError('NOTHING_TO_DELIVER', '迭代 ' + iteration.id + ' 在 ' + repoKey + ' 没有已集成的执行候选；没有可递交内容。')
 
     const existing = candidateStore.findByIterationRepo(iteration.id, repoKey)
+    // #215: after a post-delivery joint failure the responsible repo may have ONE active incremental
+    // repair whose independently reviewed candidate is newer than the delivered final candidate. That
+    // old final PR is already merged and must stay untouched, so the repair publishes a NEW final PR
+    // on a NEW delivery branch. This is strictly limited to: active repair + passed re-review matching
+    // the latest merged source + changed candidate + an already-delivered old final candidate.
+    let repairPlan = null
+    if (repairStore && typeof repairStore.list === 'function' && mainSettleStore && typeof mainSettleStore.getActiveByRepo === 'function'
+      && existing?.status === 'prepared' && existing.pr) {
+      const oldDelivery = mainSettleStore.getActiveByRepo({ spaceId: space.id, mainKey: main.key, mainNumber: main.number, repoKey })
+      if (oldDelivery?.status === 'delivered' && oldDelivery.candidateId === existing.id) {
+        for (const repair of repairStore.list()) {
+          if (repair.spaceId !== space.id || repair.mainKey !== main.key || repair.mainNumber !== main.number || repair.repoKey !== repoKey) continue
+          if (repair.status !== 'review-passed') continue
+          const reviewedCommit = repair.candidate?.commit ?? null
+          if (!reviewedCommit || reviewedCommit === repair.original?.candidateCommit) continue
+          const reviewed = reviewStore.getById?.(repair.review?.reviewId) ?? null
+          if (!reviewed || reviewed.status !== 'passed' || reviewed.currentCandidate?.commit !== reviewedCommit || reviewed.id !== repair.review?.reviewId) continue
+          const repairIssueKey = reviewed.issueKey ?? null
+          const latestMerge = merges.find(item => item.issueKey === repairIssueKey)
+          if (!latestMerge || latestMerge.candidateCommit !== reviewedCommit || latestMerge.executionId !== reviewed.executionId) continue
+          const oldSource = (existing.sources ?? []).find(item => item.issueKey === repairIssueKey)
+          if (!oldSource || oldSource.candidateCommit === reviewedCommit) continue
+          repairPlan = {
+            repairId: repair.id, repair, issueKey: repairIssueKey, reviewedCommit,
+            oldDeliveryId: oldDelivery.id, oldCandidateId: existing.id, oldPr: { number: existing.pr.number, url: existing.pr.url },
+            newHeadBranch: existing.headBranch + '-repair-' + String(repair.id).replace(/^pd-repair-/, '').replace(/[^a-zA-Z0-9]/g, '').slice(0, 12),
+          }
+          break
+        }
+      }
+    }
     const mainRef = main.key + '#' + main.number
     const title = '[最终交付候选] ' + mainRef + ' -> ' + formalTarget + '（' + identity.owner + '/' + identity.repo + '）'
 
@@ -636,6 +797,8 @@ export async function assembleFinalCandidate({
     }
 
     const requestOf = (record) => ({
+      // The controlled clone owns the candidate objects, not the account route.
+      repoPath: repoWorkspace,
       worktreePath: repoWorkspace,
       host: identity.host,
       owner: identity.owner,
@@ -650,6 +813,21 @@ export async function assembleFinalCandidate({
       pushUrl,
     })
 
+    // Once the active delivery for THIS exact final candidate is verified delivered, assembling again
+    // is a read-only idempotent check: never rebuild onto a target tip that already contains the
+    // candidate's own merge and never touch the merged PR. New repairs are handled by repairPlan above.
+    if (!repairPlan && !existing?.pendingRepair && existing?.status === 'prepared' && existing.pr && mainSettleStore && typeof mainSettleStore.getActiveByRepo === 'function') {
+      const delivered = mainSettleStore.getActiveByRepo({ spaceId: space.id, mainKey: main.key, mainNumber: main.number, repoKey })
+      if (delivered?.status === 'delivered' && delivered.candidateId === existing.id && delivered.approval?.candidateCommit === existing.headCommit) {
+        const observed = await prAdapter.read({ ...requestOf(existing), number: existing.pr.number })
+        const verified = verifyPrReadback(observed, {
+          number: existing.pr.number, host: identity.host, owner: identity.owner, repo: identity.repo,
+          baseBranch: formalTarget, headBranch: existing.headBranch, candidateCommit: existing.headCommit,
+        })
+        const record = candidateStore.update(existing.id, next => { next.prReadback = verified; next.lastError = null })
+        return { record, created: false, rechecked: false, alreadyDelivered: true }
+      }
+    }
     const settle = async (record, receipt) => {
       const readExpected = {
         number: receipt.number,
@@ -694,7 +872,7 @@ export async function assembleFinalCandidate({
       }
       const remoteDelivery = await readRemoteTip({ exec, worktreePath: repoWorkspace, remote: readUrl, branch: deliveryBranch })
       if (remoteDelivery.sha === plan.newHeadCommit) {
-        const liveJoint = await evaluateJoint({ jointSource, candidateStore, spaceId: space.id, mainKey: main.key, mainNumber: main.number, repoKey, headCommit: plan.newHeadCommit, planRepoKeys: planScopeOf(trusted).repoKeys })
+        const liveJoint = await evaluateJointCoverage({ jointSource, candidateStore, spaceId: space.id, mainKey: main.key, mainNumber: main.number, repoKey, headCommit: plan.newHeadCommit, planRepoKeys: planScopeOf(trusted).repoKeys })
         const reviewsStillUsable = snapshot.sources.every(source => reviewEvidenceGate(reviewStore.getByExecution(source.executionId), { candidate: source.candidateCommit }).usable)
         const reworkStillUsable = snapshot.sources.every(source => reworkGateFor({ reworkStore, space, main, issueKey: source.issueKey, evidenceIds: reworkEvidenceIdsOf(source) }).allowed)
         if (!reviewsStillUsable || !reworkStillUsable || JSON.stringify(liveJoint) !== JSON.stringify(snapshot.joint)) {
@@ -720,7 +898,7 @@ export async function assembleFinalCandidate({
       const liveTip = await readRemoteTip({ exec, worktreePath: repoWorkspace, remote: readUrl, branch: formalTarget })
      if (!liveTip.exists || liveTip.sha !== existing.targetTip) bodySceneShifted = true
       if (!bodySceneShifted) {
-        const currentJoint = await evaluateJoint({ jointSource, candidateStore, spaceId: space.id, mainKey: main.key, mainNumber: main.number, repoKey, headCommit: existing.headCommit, planRepoKeys: planScopeOf(trusted).repoKeys })
+        const currentJoint = await evaluateJointCoverage({ jointSource, candidateStore, spaceId: space.id, mainKey: main.key, mainNumber: main.number, repoKey, headCommit: existing.headCommit, planRepoKeys: planScopeOf(trusted).repoKeys })
         bodySceneShifted = JSON.stringify(currentJoint) !== JSON.stringify(existing.joint)
           || existing.sources.some(source => !reviewEvidenceGate(reviewStore.getByExecution(source.executionId), { candidate: source.candidateCommit }).usable)
           || existing.sources.some(source => !reworkGateFor({ reworkStore, space, main, issueKey: source.issueKey, evidenceIds: reworkEvidenceIdsOf(source) }).allowed)
@@ -782,7 +960,7 @@ export async function assembleFinalCandidate({
       throw new FinalCandidateError('PR_BODY_UNPROVABLE', '远端正文不可读，无法证明是否已更新；保持待核实，只读观察原号。')
     }
 
-    if (existing?.status === 'prepared') {
+    if (existing?.status === 'prepared' && !existing.pendingRepair) {
       // Re-entry: detect every change that could invalidate the pinned version — integration
       // head, target tip, review evidence (#76), joint coverage, and trusted-plan membership
       // or cancellations. No change stays idempotent; any change immediately makes the old
@@ -807,7 +985,7 @@ export async function assembleFinalCandidate({
       }
       let jointShift = false
       try {
-        const reeval = await evaluateJoint({ jointSource, candidateStore, spaceId: space.id, mainKey: main.key, mainNumber: main.number, repoKey, headCommit: existing.headCommit, planRepoKeys: planScopeOf(trusted).repoKeys })
+        const reeval = await evaluateJointCoverage({ jointSource, candidateStore, spaceId: space.id, mainKey: main.key, mainNumber: main.number, repoKey, headCommit: existing.headCommit, planRepoKeys: planScopeOf(trusted).repoKeys })
         jointShift = jointCoverageSnapshot(reeval) !== jointCoverageSnapshot(existing.joint)
       } catch {
         jointShift = true
@@ -883,6 +1061,7 @@ export async function assembleFinalCandidate({
       throw new FinalCandidateError('OUT_OF_PLAN_INTEGRATION', '集成成果 ' + outOfPlan.map(merge => merge.issueKey).join(', ') + ' 不在 #19 可信计划的已纳入范围（或已被取消/移出）；不得悄然作为已核实交付，明确阻塞，零写。')
     }
     const sources = []
+    const verifiedReviewSources = new Map()
     for (const merge of merges) {
       const item = scope.items.get(merge.issueKey)
       if (merge.spaceId !== space.id || merge.repoKey !== repoKey || merge.issueKey !== item.key || merge.number !== item.number) {
@@ -936,6 +1115,7 @@ export async function assembleFinalCandidate({
         review: { id: review.id, round: round.round, verdict: round.verdict, tests },
         settled: settleRecord?.status === 'closed',
       })
+      verifiedReviewSources.set(merge.id, { review, roundTests: round.tests })
     }
     sources.sort((a, b) => a.number - b.number)
 
@@ -1050,20 +1230,55 @@ export async function assembleFinalCandidate({
             reuseAllOf(source, '目标前进未触及该候选影响范围；')
             continue
           }
+          const reviewSource = verifiedReviewSources.get(source.integrationMergeId)
           for (const command of rerunCommandsOf(source)) {
+            const { digest, executable } = await resolveRerunCommand({
+              command,
+              source,
+              reviewSource,
+              resolveTestCommand,
+            })
+            const commandLabel = digest !== null ? command : 'sha256:' + testCommandDigest(command)
+            if (typeof runIsolatedTest !== 'function') {
+              throw new FinalCandidateError('TEST_RERUN_SANDBOX_REQUIRED', "目标前进后按影响复验缺少隔离沙箱执行器：'" + commandLabel + "' 无法降级到宿主执行；拒绝递交。")
+            }
+            if (signal?.aborted) {
+              throw new FinalCandidateError('TEST_RERUN_ABORTED', "目标前进后按影响复验已取消：'" + commandLabel + "'；拒绝递交。")
+            }
             try {
-              const run = await exec('/bin/sh', ['-c', command], { cwd: sceneDir, env, timeout: 120_000, maxBuffer: 8 * 1024 * 1024 })
-              verification.rerun.push({ command, exitCode: typeof run?.code === 'number' ? run.code : 0, ranAt: new Date().toISOString(), scene: 'delivery-trial' })
+              const run = await withIsolatedRerunCopy(sceneDir, async rerunDir => {
+                const rerunOptions = signal != null ? { cwd: rerunDir, signal } : { cwd: rerunDir }
+                return runIsolatedTest(executable, rerunOptions)
+              })
+              if (!run || run.code !== 0) {
+                const exitError = new Error('Isolated review test exited non-zero')
+                exitError.code = typeof run?.code === 'number' ? run.code : null
+                throw exitError
+              }
+              verification.rerun.push({ command, exitCode: 0, ranAt: new Date().toISOString(), scene: 'delivery-trial' })
             } catch (error) {
+              if (error instanceof FinalCandidateError) throw error
+              if (error?.code === 'TEST_RERUN_SANDBOX_REQUIRED') {
+                throw new FinalCandidateError('TEST_RERUN_SANDBOX_REQUIRED', "目标前进后按影响复验需要隔离沙箱：'" + commandLabel + "' 无法降级到宿主执行；拒绝递交。")
+              }
+              if (error?.code === 'TEST_RERUN_ABORTED') {
+                throw new FinalCandidateError('TEST_RERUN_ABORTED', "目标前进后按影响复验已取消：'" + commandLabel + "'；拒绝递交。")
+              }
+              if (error?.code === 'TEST_RERUN_TIMEOUT') {
+                throw new FinalCandidateError('TEST_RERUN_TIMEOUT', "目标前进后按影响复验超时：'" + commandLabel + "'；拒绝递交。")
+              }
+              if (error?.code === 'TEST_RERUN_SIGNALED') {
+                throw new FinalCandidateError('TEST_RERUN_SIGNALED', "目标前进后按影响复验异常终止：'" + commandLabel + "'；拒绝递交。")
+              }
               const code = typeof error?.code === 'number' ? error.code : null
-              throw new FinalCandidateError('CHECK_RERUN_FAILED', "目标前进后按影响复验失败：'" + command + "' 退出码 " + (code ?? '异常') + '（' + clip(error?.stderr ?? error?.message ?? error, 200) + '）；拒绝递交。')
+              throw new FinalCandidateError('CHECK_RERUN_FAILED', "目标前进后按影响复验失败：'" + commandLabel + "' 退出码 " + (code ?? '异常') + '；拒绝递交。')
             }
           }
         }
         risks.push('目标分支已前进：' + (advancedFiles.join(', ') || '（无文件）') + '；已按影响范围复验 ' + verification.rerun.length + ' 条命令，其余证据复用。')
       }
 
-      const jointFor = headCommit => evaluateJoint({
+      const jointFor = headCommit => evaluateJointCoverage({
         jointSource,
         candidateStore,
         spaceId: space.id,
@@ -1084,15 +1299,131 @@ export async function assembleFinalCandidate({
       const snapshotFor = joint => ({
         integrationHead: iteration.integrationCommit, targetTip: drift.targetTip, targetBaseCommit: iteration.baseCommit,
         sources, drift, verification, joint, risks, scene: sceneSpec, planFingerprint: planFingerprintOf(trusted),
-        gaps: [...gaps, ...joint.expectations.filter(item => !item.verified).map(item => `约定的联调场景 ${item.id}（${item.summary}）待核实：${item.reason}；不宣告完成。`)],
+        gaps: [...gaps, ...joint.expectations.filter(item => item.phase !== 'post-delivery' && !item.verified && item.blocksDelivery !== false).map(item => item.phase === 'unknown'
+          ? `联验场景 ${item.id}（${item.summary}）适用性未知：${item.reason}；先核实，不宣告完成。`
+          : `约定的联调场景 ${item.id}（${item.summary}）待核实：${item.reason}；不宣告完成。`)],
         complete: gaps.length === 0 && joint.complete,
       })
       for (const source of sources.filter(item => !item.settled)) {
         risks.push(source.issueKey + ' 的集成合并已登记但子单尚未按回执关闭；最终合入后需补核对。')
       }
       risks.push('最终合入正式分支需用户针对固定候选版本的明确授权（#46）；本候选不携带合入动作。')
-      risks.push('联调证据按仓登记并绑定固定候选提交，跨仓场景需在分仓审批（#47）时合并核对各仓候选。')
-      const buildBodyFor = (commit, snapshot) => buildFinalCandidateBody({ mainRef, repoBinding: issueRepo, iteration, targetBranch: formalTarget, headBranch: deliveryBranch, headCommit: commit, ...snapshot })
+      risks.push('联调证据按仓库和候选版本逐仓登记：合入前联验不足必须等待；交付后联验未完成不阻止本仓先交付，但主单保持开启；适用性未知先核实。')
+      const buildBodyFor = (commit, snapshot) => buildFinalCandidateBody({ mainRef, repoBinding: issueRepo, iteration, targetBranch: formalTarget, headBranch: repairPlan?.newHeadBranch ?? existing?.pendingRepair?.newHeadBranch ?? deliveryBranch, headCommit: commit, ...snapshot })
+
+      if ((repairPlan || existing?.pendingRepair) && existing?.status === 'prepared') {
+        // #215 repair-aware NEW final PR: never move or update the already-merged old PR.
+        // Unknown create outcomes are recovered READ-ONLY via persisted pendingRepair: once a create
+        // attempt has been planned/attempted, re-entry NEVER calls create again; it only resumes after
+        // finding and verifying the exact landed PR for the same branch and fixed candidate commit.
+        const priorPending = existing.pendingRepair ?? null
+        if (priorPending && repairPlan && repairPlan.repairId !== priorPending.repairId) {
+          throw new FinalCandidateError('REPAIR_PENDING_CONFLICT', '已有另一项增量修复的待核实最终 PR 计划；拒绝混写或新建。')
+        }
+        const oldPrInfo = priorPending?.oldPr ?? repairPlan?.oldPr
+        const newBranch = priorPending?.newHeadBranch ?? repairPlan.newHeadBranch
+        const finalCommit = priorPending?.newHeadCommit ?? headCommit
+        if (priorPending && finalCommit !== priorPending.newHeadCommit) {
+          throw new FinalCandidateError('FINAL_PR_UNVERIFIED_PENDING', 'FINAL_PR_UNVERIFIED_PENDING：当前候选与待核实修复 PR 的固定候选不一致；保持只读待核对。')
+        }
+        const pendingShape = { ...existing, headBranch: newBranch, headCommit: finalCommit }
+        const findLandedRepairPr = async () => {
+          let remoteNew = null
+          try { remoteNew = await readRemoteTip({ exec, worktreePath: sceneDir, remote: readUrl, branch: newBranch }) } catch (error) {
+            if (error instanceof FinalCandidateError) throw error
+            throw new FinalCandidateError('FINAL_PR_UNVERIFIED_PENDING', 'FINAL_PR_UNVERIFIED_PENDING：只读查询修复分支远端引用失败（' + clip(error?.message ?? error, 200) + '）；不重发创建。')
+          }
+          if (remoteNew.exists && remoteNew.sha !== finalCommit) throw new FinalCandidateError('FINAL_PR_REMOTE_HEAD_DIVERGED', '修复交付分支 ' + newBranch + ' 已存在且指向 ' + remoteNew.sha + '，与固定候选 ' + finalCommit + ' 不一致；不覆盖旧 PR/分支。')
+          let matches = null
+          try { matches = await prAdapter.find({ ...requestOf(pendingShape), head: newBranch, base: formalTarget }) } catch (error) {
+            throw new FinalCandidateError('FINAL_PR_UNVERIFIED_PENDING', 'FINAL_PR_UNVERIFIED_PENDING：远端 PR 列表暂不可读（' + clip(error?.message ?? error, 200) + '）；保持 pendingRepair 只读待核对，不重复创建。')
+          }
+          const exact = (Array.isArray(matches) ? matches : []).filter(item => item.headRefName === newBranch && item.baseRefName === formalTarget)
+          if (exact.length > 1) throw new FinalCandidateError('FINAL_PR_REMOTE_AMBIGUOUS', '修复交付分支检索到多个最终 PR；保持待核实，不重复创建。')
+          return exact.length === 1 ? { number: exact[0].number, url: exact[0].url } : null
+        }
+        if (!priorPending) {
+          const freshRepair = repairStore.getById?.(repairPlan.repairId) ?? repairStore.list().find(item => item.id === repairPlan.repairId)
+          if (!freshRepair || freshRepair.status !== 'review-passed' || freshRepair.candidate?.commit !== repairPlan.reviewedCommit) {
+            throw new FinalCandidateError('REPAIR_NOT_ELIGIBLE', '增量修复已不再处于已复审待交付的同一候选，不能创建新最终 PR。')
+          }
+          const freshOld = mainSettleStore.getActiveByRepo({ spaceId: space.id, mainKey: main.key, mainNumber: main.number, repoKey })
+          if (!freshOld || freshOld.status !== 'delivered' || freshOld.id !== repairPlan.oldDeliveryId || freshOld.candidateId !== repairPlan.oldCandidateId) {
+            throw new FinalCandidateError('REPAIR_OLD_DELIVERY_CHANGED', '已有更新的交付登记或旧回执不再匹配；保留旧 PR，拒绝重复创建修复 PR。')
+          }
+        }
+        const snapshot = snapshotFor(await jointFor(finalCommit))
+        const finalBody = buildBodyFor(finalCommit, snapshot)
+        let receipt = await findLandedRepairPr()
+        if (!receipt) {
+          if (priorPending) {
+            // Zero local and zero remote writes on repeated unverified retries: only throw to remain pending.
+            throw new FinalCandidateError('FINAL_PR_UNVERIFIED_PENDING', 'FINAL_PR_UNVERIFIED_PENDING：增量修复最终 PR 已持久登记创建计划但远端暂未检索到（分支 ' + newBranch + '，固定候选 ' + short(finalCommit) + '）；未知结果不重发，保持 pendingRepair 只读待核对。')
+          }
+          candidateStore.update(existing.id, next => {
+            next.pendingRepair = {
+              repairId: repairPlan.repairId, oldPr: repairPlan.oldPr, newHeadBranch: newBranch, newHeadCommit: finalCommit,
+              reviewedCommit: repairPlan.reviewedCommit, plannedBody: finalBody, integrationHead: iteration.integrationCommit,
+              targetTip: drift.targetTip, at: new Date().toISOString(),
+            }
+            next.lastWritePhase = 'create'
+          })
+          pushHistory(candidateStore, existing.id, 'repair-pr-planned', '增量修复新最终 PR 待创建：保留旧 PR #' + repairPlan.oldPr.number + ' 只读留存；新分支 ' + newBranch + '，固定候选 ' + short(finalCommit) + '（复审源提交 ' + short(repairPlan.reviewedCommit) + '）。')
+          try {
+            receipt = await prAdapter.create({ ...requestOf(pendingShape), title, body: finalBody, worktreePath: sceneDir })
+          } catch (error) {
+            markAttempt(candidateStore, existing.id, error)
+            if (error?.phase === 'auth') {
+              candidateStore.update(existing.id, next => { next.lastWritePhase = null; next.pendingRepair = null })
+              throw new FinalCandidateError(error.code ?? 'FINAL_PR_CREATION_FAILED', '修复最终 PR 递交前置校验失败：' + clip(error?.message ?? error, 500))
+            }
+            throw new FinalCandidateError('FINAL_PR_UNVERIFIED_PENDING', 'FINAL_PR_UNVERIFIED_PENDING：修复最终 PR 创建结果未知（' + clip(error?.message ?? error, 200) + '）；保留旧 PR 与 pendingRepair，不重复创建。')
+          }
+        }
+        if (!receipt || !Number.isSafeInteger(receipt.number) || receipt.number <= 0 || typeof receipt.url !== 'string' || receipt.url.trim() === '') {
+          throw new FinalCandidateError('FINAL_PR_UNVERIFIED_PENDING', 'FINAL_PR_UNVERIFIED_PENDING：修复最终 PR 创建回执缺少有效 number/url；保留 pendingRepair 只读核对。')
+        }
+        if (receipt.number === oldPrInfo?.number) throw new FinalCandidateError('REPAIR_PR_REUSED_OLD', '修复交付不得复用旧已合并 PR 编号；零状态改写。')
+        let readback = null
+        try { readback = await prAdapter.read({ ...requestOf(pendingShape), number: receipt.number }) } catch (error) {
+          throw new FinalCandidateError('FINAL_PR_UNVERIFIED_PENDING', 'FINAL_PR_UNVERIFIED_PENDING：修复最终 PR #' + receipt.number + ' 读回暂失败（' + clip(error?.message ?? error, 200) + '）；不重复创建。')
+        }
+        const verified = verifyPrReadback(readback, {
+          number: receipt.number, host: identity.host, owner: identity.owner, repo: identity.repo,
+          baseBranch: formalTarget, headBranch: newBranch, candidateCommit: finalCommit,
+        })
+        const previous = {
+          pr: oldPrInfo, headBranch: existing.headBranch, headCommit: existing.headCommit,
+          integrationHead: existing.integrationHead, sources: existing.sources, retainedAt: new Date().toISOString(),
+          retainedReason: '交付后联验失败增量修复：旧最终 PR 已合入，保持只读不更新、不移动其分支。',
+        }
+        const updated = candidateStore.update(existing.id, next => {
+          Object.assign(next, snapshot)
+          next.previousFinalPrs = [...(existing.previousFinalPrs ?? []), previous]
+          next.pr = { number: receipt.number, url: receipt.url.trim() }
+          next.headBranch = newBranch
+          next.headCommit = finalCommit
+          next.title = title
+          next.body = finalBody
+          next.status = 'prepared'
+          next.prReadback = verified
+          next.stale = false
+          next.integrationHead = iteration.integrationCommit
+          next.targetTip = drift.targetTip
+          next.targetBaseCommit = iteration.baseCommit
+          next.bodySync = 'synced'
+          next.pendingBody = null
+          next.pendingPush = null
+          next.pendingRepair = null
+          next.lastWritePhase = null
+          next.lastError = null
+          next.repairId = repairPlan?.repairId ?? priorPending?.repairId
+          next.repairSourceCandidateCommit = repairPlan?.reviewedCommit ?? priorPending?.reviewedCommit
+          next.repairPreviousFinalPr = previous
+        })
+        const withHistory = pushHistory(candidateStore, updated.id, 'repair-pr-created', '增量修复新最终 PR #' + receipt.number + ' 已读回核验并指向固定候选 ' + short(finalCommit) + '（复审源提交 ' + short(repairPlan?.reviewedCommit ?? priorPending?.reviewedCommit) + '）；旧 PR #' + (oldPrInfo?.number ?? '') + ' 与其回执原样留存。')
+        return { record: withHistory, created: !priorPending, repairRedelivery: true, previousPr: oldPrInfo }
+      }
 
       if (existing?.status === 'prepared') {
         // Re-check update: same unique record, same PR number. The new pinned SHA fast-forwards
@@ -1217,6 +1548,7 @@ function planScopeOf(trusted) {
   for (const item of Array.isArray(trusted?.plan?.items) ? trusted.plan.items : []) {
     if (item?.role !== 'child' || item.included !== true || item.cancelled === true) continue
     if (typeof item.key !== 'string' || typeof item.repoKey !== 'string') continue
+    if (trusted.coordinationOnly && item.repoKey === trusted.repoKey) continue
     items.set(item.key, item)
     repoKeys.add(item.repoKey)
   }

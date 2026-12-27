@@ -1,0 +1,19 @@
+{
+  "name": "@local/hive-supervis-probe",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Isolated Host probe for persistent Qwen4 supervision sessions; never installed into a user profile.",
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "engines": {
+    "dsh": "^0.4.0-alpha.1"
+  }
+}

@@ -444,9 +444,9 @@ async function main() {
     })
     const space = {
       id: 'space-main',
-      name: 'Alpha Home Repo 空间',
-      homeRepoMode: true,
-      homeRepo: service.binding,
+      name: 'Alpha 多仓协作空间',
+      multiRepoMode: true,
+      coordinationRepo: service.binding,
       businessRepos: [other.binding],
     }
     const mainSettleStore = openMainSettleStore(path.join(stateDir, 'main-settles.json'))
@@ -923,7 +923,7 @@ async function main() {
     const evidence = {
       runId, generatedAt: new Date().toISOString(),
       repo: 'Ghost-Hive', issue: 'Ghost-Hive#47', task: 'T38', round: 'r1-per-repo-approval-and-main-settle',
-      space: { id: space.id, homeRepo: service.repoKey, businessRepos: [other.repoKey] },
+      space: { id: space.id, coordinationRepo: service.repoKey, businessRepos: [other.repoKey] },
       main: { ref: 'github.com/acme-org/service#60', state: issueState(60) },
       candidates: {
         service: { pr: serviceCandidate.pr, headCommit: serviceCandidate.headCommit, mergeCommit: serviceMerge.headAfter },

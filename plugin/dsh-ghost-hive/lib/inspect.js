@@ -261,16 +261,35 @@ export async function validateDevBranch(repoPath, branchName, { exec = execFileA
   throw new InspectionError('DEV_BRANCH_NOT_FOUND', `本地和已有远端跟踪分支中都不存在开发分支「${name}」。`)
 }
 
+export function assertWorkspaceRoot(workspace, gitFacts) {
+  if (gitFacts.gitRoot !== fs.realpathSync(workspace.path)) {
+    throw new Error(`工作区必须位于 Git 仓库根目录：${gitFacts.gitRoot}`)
+  }
+}
+
 export async function inspectRepository(repoPath, { exec = execFileAsync, env = process.env, ghPath = 'gh' } = {}) {
   const top = await gitText(exec, repoPath, ['rev-parse', '--show-toplevel'])
   if (!top.ok || !top.stdout) throw new InspectionError('NOT_A_GIT_REPOSITORY', `工作区不是 Git 仓库：${repoPath}`)
   const gitRoot = fs.realpathSync(top.stdout)
-  const current = await gitText(exec, repoPath, ['branch', '--show-current'])
-  const rawRemote = await gitText(exec, repoPath, ['config', '--get', 'remote.origin.url'])
+  const [current, rawRemote, headCommit] = await Promise.all([
+    gitText(exec, repoPath, ['branch', '--show-current']),
+    gitText(exec, repoPath, ['config', '--get', 'remote.origin.url']),
+    gitText(exec, repoPath, ['rev-parse', '--verify', '--quiet', 'HEAD^{commit}']),
+  ])
+  // An unborn repository has a symbolic HEAD branch but no commit object at all.
+  // Report it explicitly so binding never invents a development branch.
+  const empty = !(headCommit.ok && Boolean(headCommit.stdout))
   const sanitized = rawRemote.ok ? sanitizeRemoteUrl(rawRemote.stdout) : ''
   const parsed = sanitized ? parseRemoteUrl(sanitized) : null
   const remote = sanitized ? { name: 'origin', url: sanitized, ...(parsed ?? { host: null, owner: null, repo: null }) } : null
   const repoName = remote?.repo ?? path.basename(gitRoot)
   const account = await verifyAccount({ exec, repoPath: gitRoot, host: remote?.host ?? null, originUrl: sanitized, env, ghPath, now: () => new Date().toISOString() })
-  return { gitRoot, currentBranch: current.ok && current.stdout ? current.stdout : null, remote, repoName, account }
+  return {
+    gitRoot,
+    currentBranch: !empty && current.ok && current.stdout ? current.stdout : null,
+    remote,
+    repoName,
+    account,
+    empty,
+  }
 }

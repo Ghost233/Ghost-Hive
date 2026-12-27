@@ -14,7 +14,9 @@
 import fs from 'node:fs'
 import { Remote, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import { collectDiagnostics } from './diagnostics.js'
+import { collectMessageFlow } from './diagnostics/message-flow.js'
 import { parseErrorKey, recheckDiagnosticError, planRetryHandoff } from './recheck.js'
+import { collectApprovalStats } from './approval-stats.js'
 
 const SERVICE_KEY = 'hiveDiagnostics'
 export const HIVE_DIAGNOSTICS_NAMESPACE = 'hive'
@@ -24,7 +26,7 @@ const RECHECK_TIMEOUT_MS = 90_000
 function messageOf(error) { return String(error?.message ?? error).slice(0, 300) }
 
 export class HiveDiagnosticsService extends TypertRemoteService {
-  constructor(ctx, { store, executionStore, worktreeStore, supervisionPath = null, capacityService = null, nativeServices, intakeStore = null, workspaceRegistry = null, mainSettlesPath = null, candidateStore = null, mergeAdapterFactory = null, issueAdapterFactory = null }) {
+  constructor(ctx, { store, executionStore, worktreeStore, supervisionPath = null, capacityService = null, nativeServices, intakeStore = null, workspaceRegistry = null, mainSettlesPath = null, candidateStore = null, mergeAdapterFactory = null, issueAdapterFactory = null, stateDir = null, reminders = null, consult = null, exchange = null, reviewStore = null, conflictStore = null }) {
     super(ctx, SERVICE_KEY, { namespace: HIVE_DIAGNOSTICS_NAMESPACE })
     this.store = store
     this.executionStore = executionStore
@@ -38,6 +40,12 @@ export class HiveDiagnosticsService extends TypertRemoteService {
     this.candidateStore = candidateStore
     this.mergeAdapterFactory = mergeAdapterFactory
     this.issueAdapterFactory = issueAdapterFactory
+    this.stateDir = stateDir
+    this.reminders = reminders
+    this.consult = consult
+    this.exchange = exchange
+    this.reviewStore = reviewStore
+    this.conflictStore = conflictStore
   }
 
   nativeSessionServices() {
@@ -111,6 +119,33 @@ export class HiveDiagnosticsService extends TypertRemoteService {
     })
   }
 
+  /**
+   * Read-only projection of message receipts in spaces the viewer currently
+   * belongs to. No native prompt/inject is invoked and no ledger is written.
+   * A guessed or revoked session yields the same empty, closed result.
+   */
+  async messageFlow(viewerSessionId) {
+    const read = (fn, fallback = []) => { try { return fn() ?? fallback } catch { return fallback } }
+    const spaces = read(() => this.store.listSpaces({ includeArchived: true }))
+    const executions = read(() => this.executionStore.list())
+    const workspaces = read(() => this.workspaceRegistry?.list?.())
+    const reviews = read(() => this.reviewStore?.list?.())
+    const conflicts = read(() => this.conflictStore?.list?.())
+    const reminders = read(() => this.reminders?.ledger?.())
+    let consultNotices = []
+    if (this.stateDir) {
+      try {
+        const file = JSON.parse(fs.readFileSync(this.stateDir + '/consults.json', 'utf8'))
+        consultNotices = file && typeof file.notices === 'object' && file.notices !== null && !Array.isArray(file.notices) ? Object.values(file.notices) : []
+      } catch { /* absent or unreadable ledger: no notices, never create it */ }
+    }
+    return collectMessageFlow({
+      now: new Date().toISOString(), viewerSessionId, spaces, executions, workspaces,
+      reminders, consult: this.consult, exchange: this.exchange, reviews, conflicts, consultNotices,
+      workspaceRegistry: this.workspaceRegistry,
+    })
+  }
+
   async recheck(key, fingerprint, deliveryId) {
     const parsed = parseErrorKey(key)
     if (!parsed) throw new Error('无法识别的诊断错误键；请在设置页对具体错误项操作。')
@@ -131,6 +166,22 @@ export class HiveDiagnosticsService extends TypertRemoteService {
       ...this.mainSettleAdapters(),
       sessionController: services.sessionController,
       signal: AbortSignal.timeout(RECHECK_TIMEOUT_MS),
+    })
+  }
+
+  /** Recent command/approval statistics, strictly read-only from native session logs. */
+  async approvalStats(options, signal) {
+    const input = options && typeof options === 'object' && !Array.isArray(options) ? options : {}
+    const added = input.added === undefined || input.added === null ? undefined : input.added
+    if (added !== undefined && !Array.isArray(added)) throw new TypeError('approval stats added must be an array of command keys')
+    const services = this.nativeServices()
+    if (!services?.sessionController) throw new Error('原生会话服务不可用，无法读取审批统计。')
+    return collectApprovalStats({
+      sessionController: services.sessionController,
+      signal,
+      ...(input.window !== undefined ? { window: input.window } : {}),
+      ...(input.sort !== undefined ? { sort: input.sort } : {}),
+      ...(added !== undefined ? { added: added.filter(item => typeof item === 'string').slice(0, 500) } : {}),
     })
   }
 
@@ -163,7 +214,7 @@ export function registerHiveDiagnosticsRemote(ctx, deps) {
   return new HiveDiagnosticsService(ctx, deps)
 }
 
-const REMOTE_EXPORTS = ['diagnostics', 'recheck', 'retryPlan']
+const REMOTE_EXPORTS = ['diagnostics', 'messageFlow', 'recheck', 'retryPlan', 'approvalStats']
 for (const method of REMOTE_EXPORTS) {
   Remote({ name: method })(HiveDiagnosticsService.prototype[method], {
     name: method,

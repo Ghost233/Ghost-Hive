@@ -28,7 +28,7 @@ function singleSpace() {
   return {
     id: 'space-1',
     name: 'Alpha 单仓空间',
-    homeRepoMode: false,
+    multiRepoMode: false,
     repo: repoOf({ workspaceId: 'ws-alpha', workspacePath: '/repo/service-alpha', owner: 'acme-org', repo: 'service-alpha', ownerId: 'owner-alpha', displayName: 'service-alpha 仓库负责人' }),
   }
 }
@@ -37,15 +37,15 @@ function homeSpace() {
   return {
     id: 'space-home',
     name: 'Home 空间',
-    homeRepoMode: true,
+    multiRepoMode: true,
     repo: null,
-    homeRepo: repoOf({ workspaceId: 'ws-coord', workspacePath: '/repo/coord', owner: 'acme-org', repo: 'coord', ownerId: 'owner-coord', displayName: 'coord 仓库负责人' }),
+    coordinationRepo: repoOf({ workspaceId: 'ws-coord', workspacePath: '/repo/coord', owner: 'acme-org', repo: 'coord', ownerId: 'owner-coord', displayName: 'coord 仓库负责人' }),
     businessRepos: [repoOf({ workspaceId: 'ws-biz', workspacePath: '/repo/business', owner: 'acme-org', repo: 'service', ownerId: 'owner-biz', displayName: 'service 仓库负责人' })],
   }
 }
 
 function registryFor(space, sessionIds = ['session-main-1']) {
-  const repos = space.homeRepoMode ? [space.homeRepo, ...space.businessRepos] : [space.repo]
+  const repos = space.multiRepoMode ? [space.coordinationRepo, ...space.businessRepos] : [space.repo]
   const byId = new Map(repos.map(repo => [repo.workspaceId, { id: repo.workspaceId, path: repo.workspacePath, title: repo.repoName, sessionIds: [...sessionIds] }]))
   return { get: id => byId.get(id), list: () => [...byId.values()] }
 }
@@ -306,7 +306,7 @@ test('single-repo iteration can append a same-repo ticket and rejects a root wit
   fs.rmSync(root, { recursive: true, force: true })
 })
 
-test("two iterations in one space sharing a child never overwrite each other's record, plan or evidence", async () => {
+test("two iterations in one space cannot share a child: the first owner stays fixed and the second records a manager conflict", async () => {
   const root = tempDir()
   const store = openIntakeStore(path.join(root, 'intakes.json'))
   const space = singleSpace()
@@ -325,36 +325,28 @@ test("two iterations in one space sharing a child never overwrite each other's r
   const readIssue = reader(issues)
   const agent = text => fakeAgent({ text, cwd: '/repo/service-alpha' })
   await executeTakeover({ listSpaces, workspaceRegistry, intakeStore: store, readIssue, agent: agent('接管 acme-org/service-alpha#100 并开工'), reference: 'acme-org/service-alpha#100' })
-  await executeTakeover({ listSpaces, workspaceRegistry, intakeStore: store, readIssue, agent: agent('接管 acme-org/service-alpha#110'), reference: 'acme-org/service-alpha#110' })
-
-  const sharedBefore = store.getTakeover(shared)
-  assert.equal(sharedBefore.parentKey, parentA.key)
-  const planBBefore = JSON.stringify(store.getTakeover(parentB).plan)
-  const recordBBefore = JSON.stringify(store.getTakeover(parentB))
-
-  const cancelledInA = await executeScopeAdjustment({
-    listSpaces, workspaceRegistry, intakeStore: store, readIssue,
-    agent: agent('acme-org/service-alpha#100 取消 acme-org/service-alpha#101'), reference: 'acme-org/service-alpha#100',
-  })
-  assert.equal(cancelledInA.adjustments[0].recordOutcome, 'deferred')
-  assert.deepEqual(cancelledInA.adjustments[0].stillActiveIn, [parentB.key])
-  assert.equal(JSON.stringify(store.getTakeover(shared)), JSON.stringify(sharedBefore))
-  assert.equal(JSON.stringify(store.getTakeover(parentB).plan), planBBefore)
-  assert.equal(JSON.stringify(store.getTakeover(parentB)), recordBBefore)
-  assert.equal(store.getTakeover(parentA).plan.items.find(item => item.key === shared.key).cancelled, true)
-
-  const cancelledInB = await executeScopeAdjustment({
-    listSpaces, workspaceRegistry, intakeStore: store, readIssue,
-    agent: agent('acme-org/service-alpha#110 取消 acme-org/service-alpha#101'), reference: 'acme-org/service-alpha#110',
-  })
-  assert.equal(cancelledInB.adjustments[0].recordOutcome, 'cancelled')
-  const sharedAfter = store.getTakeover(shared)
-  assert.equal(sharedAfter.parentKey, parentA.key)
-  assert.equal(sharedAfter.scope.state, 'cancelled')
-  assert.equal(sharedAfter.scope.ownedBy, parentA.key)
-  assert.equal(store.getTakeover(parentA).plan.items.find(item => item.key === shared.key).cancelled, true)
-  assert.equal(store.getTakeover(parentB).plan.items.find(item => item.key === shared.key).cancelled, true)
+  const sharedBefore = JSON.stringify(store.getTakeover(shared))
+  assert.equal(store.getTakeover(shared).parentKey, parentA.key)
+  const second = await executeTakeover({ listSpaces, workspaceRegistry, intakeStore: store, readIssue, agent: agent('接管 acme-org/service-alpha#110 并开工'), reference: 'acme-org/service-alpha#110' })
+  assert.equal(second.created, true)
+  assert.equal(second.ownershipConflicts.length, 1)
+  assert.equal(second.ownershipConflicts[0].key, shared.key)
+  assert.equal(second.ownershipConflicts[0].ownerKey, parentA.key)
+  assert.equal(second.plan.items.find(item => item.key === shared.key).included, false)
+  assert.equal(second.includedKeys.includes(shared.key), false)
+  assert.equal(JSON.stringify(store.getTakeover(shared)), sharedBefore)
+  assert.equal(store.listTakeovers().filter(record => record.repoKey === shared.repoKey && record.number === shared.number).length, 1)
   assert.equal(store.getTakeover(parentB).plan.items.find(item => item.key === otherB.key).included, true)
+  assert.equal(store.getTakeover(otherB).parentKey, parentB.key)
+  // B cannot cancel A's ticket because it is not in B's effective scope; A's record stays untouched.
+  await assert.rejects(
+    executeScopeAdjustment({
+      listSpaces, workspaceRegistry, intakeStore: store, readIssue,
+      agent: agent('acme-org/service-alpha#110 取消 acme-org/service-alpha#101'), reference: 'acme-org/service-alpha#110',
+    }),
+    error => error.code === 'TARGET_NOT_IN_SCOPE',
+  )
+  assert.equal(JSON.stringify(store.getTakeover(shared)), sharedBefore)
   fs.rmSync(root, { recursive: true, force: true })
 })
 
