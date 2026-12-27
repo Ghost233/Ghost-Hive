@@ -1814,3 +1814,317 @@ test('default real runIsolatedReviewTest runs digest and legacy impact reruns in
     assert.equal(scene.finalPrAdapter.calls.create, 0)
   })
 })
+
+test('impact reruns execute in fresh disposable physical copies per command without exposing .git, sharing hardlinks, following symlinks, or writing back to sceneDir', async t => {
+  await t.test('per-command-copy-permissions-no-git-and-no-writeback', async t => {
+    const scene = await setupScene(t, { childNumbers: [21, 22] })
+    const p21 = await prepareMergedIssue(scene, { number: 21, file: 'a.txt', content: 'base a\nissue 21 line\n', testCommand: 'printf "check-21"' })
+    const p22 = await prepareMergedIssue(scene, { number: 22, file: 'b.txt', content: 'issue 22 header\nb line two\nb line three\n', testCommand: 'printf "check-22"' })
+    await mergePreparedIssue(scene, p21)
+    await mergePreparedIssue(scene, p22)
+    await advanceRemoteDev(scene, [
+      { file: 'a.txt', content: 'base a\nissue 21 line (target)\n' },
+      { file: 'b.txt', content: 'b line one\nb line two\nb line three (target)\n' },
+    ])
+
+    let trackedSceneDir = null
+    let trackedRealSceneDir = null
+    let sceneSnapshot = null
+    const baseExec = scene.exec
+    const execWithSceneProbe = async (file, args, options) => {
+      const result = await baseExec(file, args, options)
+      if (file === 'git' && args[0] === '-C' && args[2] === 'rev-parse' && args[3] === 'HEAD^1' && args[4] === 'HEAD^2') {
+        trackedSceneDir = args[1]
+        trackedRealSceneDir = fs.realpathSync(trackedSceneDir)
+        fs.mkdirSync(path.join(trackedSceneDir, 'scripts'), { recursive: true })
+        fs.writeFileSync(path.join(trackedSceneDir, 'scripts', 'check.sh'), '#!/bin/sh\nexit 0\n')
+        fs.chmodSync(path.join(trackedSceneDir, 'scripts', 'check.sh'), 0o755)
+        fs.mkdirSync(path.join(trackedSceneDir, 'nested'), { recursive: true })
+        fs.writeFileSync(path.join(trackedSceneDir, 'nested', 'readonly.txt'), 'RO_CONTENT\n')
+        fs.chmodSync(path.join(trackedSceneDir, 'nested', 'readonly.txt'), 0o444)
+        fs.mkdirSync(path.join(trackedSceneDir, 'nested', '.git'), { recursive: true })
+        fs.writeFileSync(path.join(trackedSceneDir, 'nested', '.git', 'marker'), 'NESTED_GIT_METADATA\n')
+        fs.mkdirSync(path.join(trackedSceneDir, 'ro-dir'), { mode: 0o755 })
+        fs.writeFileSync(path.join(trackedSceneDir, 'ro-dir', 'keep.txt'), 'RO_DIR_CONTENT\n')
+        fs.chmodSync(path.join(trackedSceneDir, 'ro-dir', 'keep.txt'), 0o444)
+        fs.chmodSync(path.join(trackedSceneDir, 'ro-dir'), 0o555)
+        sceneSnapshot = {
+          bContent: fs.readFileSync(path.join(trackedSceneDir, 'b.txt'), 'utf8'),
+          bIno: fs.lstatSync(path.join(trackedSceneDir, 'b.txt')).ino,
+          bDev: fs.lstatSync(path.join(trackedSceneDir, 'b.txt')).dev,
+        }
+      }
+      return result
+    }
+
+    const baseCreate = scene.finalPrAdapter.create
+    let adapterSceneState = null
+    const adapter = {
+      ...scene.finalPrAdapter,
+      async create(request) {
+        const dir = request.worktreePath
+        adapterSceneState = {
+          dir,
+          realDir: fs.realpathSync(dir),
+          hasMarker: fs.existsSync(path.join(dir, 'marker-from-cmd-1.txt')),
+          hasExtra: fs.existsSync(path.join(dir, 'nested', 'extra.txt')),
+          hasGit: fs.existsSync(path.join(dir, '.git')),
+          bContent: fs.readFileSync(path.join(dir, 'b.txt'), 'utf8'),
+        }
+        return baseCreate(request)
+      },
+    }
+
+    const seen = []
+    const result = await assembleFinalCandidate(assembleArgs(scene, {
+      exec: execWithSceneProbe,
+      prAdapter: adapter,
+      conflictResolutions: { 'a.txt': 'theirs' },
+      runIsolatedTest: async (command, options) => {
+        const cwd = options.cwd
+        const realCwd = fs.realpathSync(cwd)
+        const bStat = fs.lstatSync(path.join(cwd, 'b.txt'))
+        const entry = {
+          command,
+          cwd,
+          realCwd,
+          hasGit: fs.existsSync(path.join(cwd, '.git')),
+          hasNestedGit: fs.existsSync(path.join(cwd, 'nested', '.git')),
+          bContentBefore: fs.readFileSync(path.join(cwd, 'b.txt'), 'utf8'),
+          bSharesInode: bStat.dev === sceneSnapshot.bDev && bStat.ino === sceneSnapshot.bIno,
+          bNlink: bStat.nlink,
+          scriptMode: fs.lstatSync(path.join(cwd, 'scripts', 'check.sh')).mode & 0o777,
+          readonlyMode: fs.lstatSync(path.join(cwd, 'nested', 'readonly.txt')).mode & 0o777,
+          readonlyContent: fs.readFileSync(path.join(cwd, 'nested', 'readonly.txt'), 'utf8'),
+          roDirMode: fs.lstatSync(path.join(cwd, 'ro-dir')).mode & 0o777,
+          roDirFileMode: fs.lstatSync(path.join(cwd, 'ro-dir', 'keep.txt')).mode & 0o777,
+          hasCmd1MarkerBefore: fs.existsSync(path.join(cwd, 'marker-from-cmd-1.txt')),
+          prevCopyExists: seen.length > 0 ? fs.existsSync(seen[seen.length - 1].cwd) : false,
+        }
+        if (seen.length === 0) {
+          // Mutate copy 1 in harmless synthetic ways; copy 2 and sceneDir must never see them.
+          fs.writeFileSync(path.join(cwd, 'marker-from-cmd-1.txt'), 'HARMLESS_MARKER_1\n')
+          fs.writeFileSync(path.join(cwd, 'nested', 'extra.txt'), 'EXTRA_1\n')
+          fs.appendFileSync(path.join(cwd, 'b.txt'), 'MUTATED_BY_CMD_1\n')
+        }
+        seen.push(entry)
+        return { code: 0 }
+      },
+    }))
+
+    assert.equal(result.created, true)
+    assert.ok(trackedSceneDir)
+    assert.equal(seen.length, 2)
+    assert.notEqual(seen[0].cwd, seen[1].cwd)
+    assert.equal(seen[0].cwd, seen[0].realCwd)
+    assert.equal(seen[1].cwd, seen[1].realCwd)
+    assert.notEqual(seen[0].cwd, trackedRealSceneDir)
+    assert.notEqual(seen[1].cwd, trackedRealSceneDir)
+    assert.notEqual(seen[0].cwd, adapterSceneState.realDir)
+    assert.notEqual(seen[1].cwd, adapterSceneState.realDir)
+    for (const entry of seen) {
+      assert.equal(entry.hasGit, false)
+      assert.equal(entry.hasNestedGit, false)
+      assert.equal(entry.bSharesInode, false)
+      assert.equal(entry.bNlink, 1)
+      assert.equal(entry.bContentBefore, sceneSnapshot.bContent)
+      assert.equal(entry.scriptMode, 0o755)
+      assert.equal(entry.readonlyMode, 0o444)
+      assert.equal(entry.readonlyContent, 'RO_CONTENT\n')
+      assert.equal(entry.roDirMode, 0o555)
+      assert.equal(entry.roDirFileMode, 0o444)
+      assert.equal(entry.prevCopyExists, false)
+      assert.equal(fs.existsSync(entry.cwd), false)
+    }
+    assert.equal(seen[1].hasCmd1MarkerBefore, false)
+    assert.equal(adapterSceneState.hasMarker, false)
+    assert.equal(adapterSceneState.hasExtra, false)
+    assert.equal(adapterSceneState.hasGit, true)
+    assert.equal(adapterSceneState.bContent, sceneSnapshot.bContent)
+  })
+
+  await t.test('hardlink-is-copied-without-sharing-inode-and-symlink-is-refused-without-following', async t => {
+    // Part 1: hardlink inside sceneDir is copied as an independent file (no shared inode).
+    const hlScene = await setupScene(t, { childNumbers: [22] })
+    const hlP22 = await prepareMergedIssue(hlScene, { number: 22, file: 'b.txt', content: 'issue 22 header\nb line two\nb line three\n', testCommand: 'printf "hl"' })
+    await mergePreparedIssue(hlScene, hlP22)
+    await advanceRemoteDev(hlScene, [{ file: 'b.txt', content: 'b line one\nb line two\nb line three (target)\n' }])
+    const outsideSource = path.join(fs.realpathSync(hlScene.fixture.root), 'harmless-hl-source.txt')
+    fs.writeFileSync(outsideSource, 'HARMLESS_HL_ORIGIN\n')
+    const baseHlExec = hlScene.exec
+    let hlCopyCheck = null
+    await assembleFinalCandidate(assembleArgs(hlScene, {
+      exec: async (file, args, options) => {
+        const result = await baseHlExec(file, args, options)
+        if (file === 'git' && args[0] === '-C' && args[2] === 'rev-parse' && args[3] === 'HEAD^1' && args[4] === 'HEAD^2') {
+          fs.linkSync(outsideSource, path.join(args[1], 'hardlinked.txt'))
+        }
+        return result
+      },
+      runIsolatedTest: async (_command, options) => {
+        const target = path.join(options.cwd, 'hardlinked.txt')
+        const originStat = fs.lstatSync(outsideSource)
+        const copyStat = fs.lstatSync(target)
+        fs.writeFileSync(target, 'HARMLESS_HL_COPY_MODIFIED\n')
+        hlCopyCheck = {
+          sharesInode: copyStat.dev === originStat.dev && copyStat.ino === originStat.ino,
+          copyNlink: copyStat.nlink,
+          originContentAfter: fs.readFileSync(outsideSource, 'utf8'),
+        }
+        return { code: 0 }
+      },
+    }))
+    assert.deepEqual(hlCopyCheck, {
+      sharesInode: false,
+      copyNlink: 1,
+      originContentAfter: 'HARMLESS_HL_ORIGIN\n',
+    })
+
+    // Part 2: symlink inside sceneDir pointing outside is refused without following or leaking target.
+    const slScene = await setupScene(t, { childNumbers: [22] })
+    const slP22 = await prepareMergedIssue(slScene, { number: 22, file: 'b.txt', content: 'issue 22 header\nb line two\nb line three\n', testCommand: 'printf "sl"' })
+    await mergePreparedIssue(slScene, slP22)
+    await advanceRemoteDev(slScene, [{ file: 'b.txt', content: 'b line one\nb line two\nb line three (target)\n' }])
+    const outsideSecret = path.join(fs.realpathSync(slScene.fixture.root), 'harmless-outside-target.txt')
+    fs.writeFileSync(outsideSecret, 'HARMLESS_SYMLINK_TARGET_MARKER\n')
+    const baseSlExec = slScene.exec
+    let runnerCalled = false
+    await assert.rejects(
+      assembleFinalCandidate(assembleArgs(slScene, {
+        exec: async (file, args, options) => {
+          const result = await baseSlExec(file, args, options)
+          if (file === 'git' && args[0] === '-C' && args[2] === 'rev-parse' && args[3] === 'HEAD^1' && args[4] === 'HEAD^2') {
+            fs.symlinkSync(outsideSecret, path.join(args[1], 'harmless-link.txt'))
+          }
+          return result
+        },
+        runIsolatedTest: async () => {
+          runnerCalled = true
+          return { code: 0 }
+        },
+      })),
+      error => {
+        assert.equal(error instanceof FinalCandidateError, true)
+        assert.equal(error.code, 'TEST_RERUN_SANDBOX_REQUIRED')
+        assert.equal(error.message.includes('HARMLESS_SYMLINK_TARGET_MARKER'), false)
+        assert.equal(error.message.includes('harmless-outside-target.txt'), false)
+        return true
+      },
+    )
+    assert.equal(runnerCalled, false)
+    assert.equal(slScene.candidateStore.list().length, 0)
+    assert.equal(slScene.finalPrAdapter.calls.create, 0)
+  })
+
+  await t.test('cleanup-on-failure-and-abort', async t => {
+    for (const mode of ['exit-error', 'abort-error', 'pre-aborted']) {
+      await t.test(mode, async t => {
+        const scene = await setupScene(t, { childNumbers: [22] })
+        const p22 = await prepareMergedIssue(scene, { number: 22, file: 'b.txt', content: 'issue 22 header\nb line two\nb line three\n', testCommand: 'printf "clean"' })
+        await mergePreparedIssue(scene, p22)
+        await advanceRemoteDev(scene, [{ file: 'b.txt', content: 'b line one\nb line two\nb line three (target)\n' }])
+        const controller = new AbortController()
+        if (mode === 'pre-aborted') controller.abort()
+        let capturedCwd = null
+        await assert.rejects(
+          assembleFinalCandidate(assembleArgs(scene, {
+            signal: controller.signal,
+            runIsolatedTest: async (_command, options) => {
+              capturedCwd = options.cwd
+              fs.writeFileSync(path.join(capturedCwd, 'temp-marker.txt'), 'CLEAN_ME\n')
+              const error = new Error('synthetic failure')
+              error.code = mode === 'abort-error' ? 'TEST_RERUN_ABORTED' : 5
+              throw error
+            },
+          })),
+          error => {
+            assert.equal(error instanceof FinalCandidateError, true)
+            assert.equal(error.code, mode === 'exit-error' ? 'CHECK_RERUN_FAILED' : 'TEST_RERUN_ABORTED')
+            return true
+          },
+        )
+        if (mode === 'pre-aborted') {
+          assert.equal(capturedCwd, null)
+        } else {
+          assert.ok(capturedCwd)
+          assert.equal(fs.existsSync(capturedCwd), false)
+        }
+      })
+    }
+  })
+
+  await t.test('conflict-resolution-content-reaches-copy-without-writeback', async t => {
+    const scene = await setupScene(t, { childNumbers: [21] })
+    const p21 = await prepareMergedIssue(scene, { number: 21, file: 'a.txt', content: 'base a\nissue 21 line\n', testCommand: 'printf "resolved"' })
+    await mergePreparedIssue(scene, p21)
+    await advanceRemoteDev(scene, [{ file: 'a.txt', content: 'target rewrite of line one\n' }], 'target rewrites a')
+    let observedContent = null
+    let copyCwd = null
+    const result = await assembleFinalCandidate(assembleArgs(scene, {
+      conflictResolutions: { 'a.txt': { content: 'RESOLVED_SYNTHETIC_CONTENT\n' } },
+      runIsolatedTest: async (_command, options) => {
+        copyCwd = options.cwd
+        observedContent = fs.readFileSync(path.join(copyCwd, 'a.txt'), 'utf8')
+        fs.writeFileSync(path.join(copyCwd, 'a.txt'), 'MUTATED_AFTER_RESOLUTION\n')
+        return { code: 0 }
+      },
+    }))
+    assert.equal(observedContent, 'RESOLVED_SYNTHETIC_CONTENT\n')
+    assert.equal(fs.existsSync(copyCwd), false)
+    const verifyDir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'dsh-hive-verify-resolved-'))
+    try {
+      await execFileAsync('git', ['clone', '--quiet', scene.fixture.remote, verifyDir])
+      const deliveredContent = (await execFileAsync('git', ['-C', verifyDir, 'show', result.record.headCommit + ':a.txt'])).stdout
+      assert.equal(deliveredContent, 'RESOLVED_SYNTHETIC_CONTENT\n')
+    } finally {
+      fs.rmSync(verifyDir, { recursive: true, force: true })
+    }
+  })
+
+  await t.test('real-sandbox-consecutive-reruns-see-clean-copies-and-no-git', async t => {
+    const scene = await setupScene(t, { childNumbers: [21, 22] })
+    const cmd21 = 'test ! -e .git && printf MARKER_21 > cmd21-marker.txt && printf MUTATED_21 > b.txt'
+    const cmd22 = 'test ! -e .git && test ! -e cmd21-marker.txt && grep -q "issue 22 header" b.txt && ! grep -q MUTATED_21 b.txt'
+    const p21 = await prepareMergedIssue(scene, { number: 21, file: 'a.txt', content: 'base a\nissue 21 line\n', testCommand: cmd21 })
+    const p22 = await prepareMergedIssue(scene, { number: 22, file: 'b.txt', content: 'issue 22 header\nb line two\nb line three\n', testCommand: cmd22 })
+    await mergePreparedIssue(scene, p21)
+    await mergePreparedIssue(scene, p22)
+    await advanceRemoteDev(scene, [
+      { file: 'a.txt', content: 'base a\nissue 21 line (target)\n' },
+      { file: 'b.txt', content: 'b line one\nb line two\nb line three (target)\n' },
+    ])
+
+    const baseCreate = scene.finalPrAdapter.create
+    let sceneCheck = null
+    const adapter = {
+      ...scene.finalPrAdapter,
+      async create(request) {
+        const dir = request.worktreePath
+        sceneCheck = {
+          hasMarker21: fs.existsSync(path.join(dir, 'cmd21-marker.txt')),
+          hasGit: fs.existsSync(path.join(dir, '.git')),
+          bContent: fs.readFileSync(path.join(dir, 'b.txt'), 'utf8'),
+        }
+        return baseCreate(request)
+      },
+    }
+    const cwds = []
+    const result = await assembleFinalCandidate(assembleArgs(scene, {
+      prAdapter: adapter,
+      conflictResolutions: { 'a.txt': 'theirs' },
+      runIsolatedTest: (command, options) => {
+        cwds.push(options.cwd)
+        return runIsolatedReviewTest(command, options)
+      },
+    }))
+    assert.equal(result.created, true)
+    assert.equal(cwds.length, 2)
+    assert.notEqual(cwds[0], cwds[1])
+    assert.equal(fs.existsSync(cwds[0]), false)
+    assert.equal(fs.existsSync(cwds[1]), false)
+    assert.equal(sceneCheck.hasMarker21, false)
+    assert.equal(sceneCheck.hasGit, true)
+    assert.equal(sceneCheck.bContent.includes('MUTATED_21'), false)
+    assert.equal(sceneCheck.bContent.includes('issue 22 header'), true)
+  })
+})

@@ -371,6 +371,134 @@ export function finalCandidateGate(record) {
   }
 }
 
+const O_NOFOLLOW = fs.constants.O_NOFOLLOW ?? 0
+
+function makeTreeWritableForRemoval(targetPath) {
+  let stat
+  try {
+    stat = fs.lstatSync(targetPath)
+  } catch {
+    return
+  }
+  if (stat.isSymbolicLink()) return
+  if (!stat.isDirectory()) return
+  if ((stat.mode & 0o700) !== 0o700) {
+    try { fs.chmodSync(targetPath, 0o700) } catch {}
+  }
+  let names
+  try {
+    names = fs.readdirSync(targetPath)
+  } catch {
+    return
+  }
+  for (const name of names) {
+    makeTreeWritableForRemoval(path.join(targetPath, name))
+  }
+}
+
+function safeRemoveDir(dir) {
+  if (typeof dir !== 'string' || dir === '') return
+  try {
+    makeTreeWritableForRemoval(dir)
+    fs.rmSync(dir, { recursive: true, force: true })
+  } catch {
+    // Best-effort cleanup; never mask the primary error.
+  }
+}
+
+function copyRegularFileNoFollow(srcPath, dstPath, expectedStat) {
+  let srcFd = null
+  let dstFd = null
+  try {
+    srcFd = fs.openSync(srcPath, fs.constants.O_RDONLY | O_NOFOLLOW)
+    const fdStat = fs.fstatSync(srcFd)
+    if (!fdStat.isFile() || fdStat.dev !== expectedStat.dev || fdStat.ino !== expectedStat.ino) {
+      throw new FinalCandidateError('TEST_RERUN_SANDBOX_REQUIRED', '复跑源文件在复制期间发生变化；拒绝复跑。')
+    }
+    dstFd = fs.openSync(dstPath, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | O_NOFOLLOW, 0o600)
+    const buf = Buffer.allocUnsafe(64 * 1024)
+    while (true) {
+      const read = fs.readSync(srcFd, buf, 0, buf.length, null)
+      if (read === 0) break
+      let written = 0
+      while (written < read) {
+        written += fs.writeSync(dstFd, buf, written, read - written, null)
+      }
+    }
+    fs.fchmodSync(dstFd, expectedStat.mode & 0o777)
+  } finally {
+    if (srcFd !== null) try { fs.closeSync(srcFd) } catch {}
+    if (dstFd !== null) try { fs.closeSync(dstFd) } catch {}
+  }
+}
+
+function copyTreeWithoutGit(srcDir, dstDir, dirMode) {
+  fs.mkdirSync(dstDir, { mode: 0o700 })
+  for (const name of fs.readdirSync(srcDir)) {
+    if (name === '.git') continue
+    const srcPath = path.join(srcDir, name)
+    const dstPath = path.join(dstDir, name)
+    const stat = fs.lstatSync(srcPath)
+    if (stat.isSymbolicLink()) {
+      throw new FinalCandidateError('TEST_RERUN_SANDBOX_REQUIRED', '复跑工作树包含符号链接，拒绝跟随或复制；拒绝复跑。')
+    }
+    if (stat.isDirectory()) {
+      copyTreeWithoutGit(srcPath, dstPath, stat.mode & 0o777)
+    } else if (stat.isFile()) {
+      copyRegularFileNoFollow(srcPath, dstPath, stat)
+    } else {
+      throw new FinalCandidateError('TEST_RERUN_SANDBOX_REQUIRED', '复跑工作树包含非常规文件，拒绝复制；拒绝复跑。')
+    }
+  }
+  fs.chmodSync(dstDir, dirMode & 0o777)
+}
+
+/**
+ * Copy a controlled scene working tree into a fresh disposable physical temp
+ * directory for one rerun command: preserves contents and permissions, excludes
+ * .git metadata at every depth, never follows symlinks, never shares hardlinks,
+ * never writes back, and removes the copy on success, error, or cancellation.
+ */
+async function withIsolatedRerunCopy(sourceDir, fn) {
+  let root = null
+  let workDir = null
+  try {
+    const srcStat = fs.lstatSync(sourceDir)
+    if (srcStat.isSymbolicLink() || !srcStat.isDirectory()) {
+      throw new FinalCandidateError('TEST_RERUN_SANDBOX_REQUIRED', '复跑源现场不是受控物理目录；拒绝复跑。')
+    }
+    const realSource = fs.realpathSync(sourceDir)
+    if (realSource !== sourceDir) {
+      throw new FinalCandidateError('TEST_RERUN_SANDBOX_REQUIRED', '复跑源现场不是规范物理目录；拒绝复跑。')
+    }
+    const tmpRoot = fs.realpathSync(os.tmpdir())
+    root = fs.mkdtempSync(path.join(tmpRoot, 'ghost-hive-final-rerun-'))
+    fs.chmodSync(root, 0o700)
+    const realRoot = fs.realpathSync(root)
+    const rootStat = fs.lstatSync(realRoot)
+    if (realRoot !== root || rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+      throw new FinalCandidateError('TEST_RERUN_SANDBOX_REQUIRED', '无法建立隔离的复跑物理临时副本；拒绝复跑。')
+    }
+    const dstDir = path.join(realRoot, 'work')
+    copyTreeWithoutGit(realSource, dstDir, srcStat.mode & 0o777)
+    const realWork = fs.realpathSync(dstDir)
+    const workStat = fs.lstatSync(realWork)
+    if (realWork !== dstDir || workStat.isSymbolicLink() || !workStat.isDirectory()) {
+      throw new FinalCandidateError('TEST_RERUN_SANDBOX_REQUIRED', '无法建立隔离的复跑物理临时副本；拒绝复跑。')
+    }
+    workDir = realWork
+  } catch (error) {
+    if (root) safeRemoveDir(root)
+    if (error instanceof FinalCandidateError) throw error
+    throw new FinalCandidateError('TEST_RERUN_SANDBOX_REQUIRED', '无法建立隔离的复跑物理临时副本；拒绝复跑。')
+  }
+  try {
+    return await fn(workDir)
+  } finally {
+    safeRemoveDir(root)
+  }
+}
+
 /**
  * A controlled, throwaway preparation scene: a clone of the verified read
  * address. The bound workspace is never touched. After use the scene is deleted;
@@ -384,8 +512,8 @@ async function withControlledScene({ exec, env, readUrl, fn }) {
     await gitOrThrow(exec, root, ['clone', '--quiet', '--no-hardlinks', readUrl, dir], 'CLONE_FAILED', '隔离克隆目标仓失败')
     return await fn(dir)
   } finally {
-    fs.rmSync(root, { recursive: true, force: true })
-    fs.rmSync(dir, { recursive: true, force: true })
+    safeRemoveDir(root)
+    safeRemoveDir(dir)
   }
 }
 
@@ -1114,9 +1242,14 @@ export async function assembleFinalCandidate({
             if (typeof runIsolatedTest !== 'function') {
               throw new FinalCandidateError('TEST_RERUN_SANDBOX_REQUIRED', "目标前进后按影响复验缺少隔离沙箱执行器：'" + commandLabel + "' 无法降级到宿主执行；拒绝递交。")
             }
+            if (signal?.aborted) {
+              throw new FinalCandidateError('TEST_RERUN_ABORTED', "目标前进后按影响复验已取消：'" + commandLabel + "'；拒绝递交。")
+            }
             try {
-              const rerunOptions = signal != null ? { cwd: sceneDir, signal } : { cwd: sceneDir }
-              const run = await runIsolatedTest(executable, rerunOptions)
+              const run = await withIsolatedRerunCopy(sceneDir, async rerunDir => {
+                const rerunOptions = signal != null ? { cwd: rerunDir, signal } : { cwd: rerunDir }
+                return runIsolatedTest(executable, rerunOptions)
+              })
               if (!run || run.code !== 0) {
                 const exitError = new Error('Isolated review test exited non-zero')
                 exitError.code = typeof run?.code === 'number' ? run.code : null
@@ -1124,6 +1257,7 @@ export async function assembleFinalCandidate({
               }
               verification.rerun.push({ command, exitCode: 0, ranAt: new Date().toISOString(), scene: 'delivery-trial' })
             } catch (error) {
+              if (error instanceof FinalCandidateError) throw error
               if (error?.code === 'TEST_RERUN_SANDBOX_REQUIRED') {
                 throw new FinalCandidateError('TEST_RERUN_SANDBOX_REQUIRED', "目标前进后按影响复验需要隔离沙箱：'" + commandLabel + "' 无法降级到宿主执行；拒绝递交。")
               }
