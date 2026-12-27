@@ -22,7 +22,7 @@ import { openIntegrationMergeStore } from './lib/integration-merge-store.js'
 import { openIntegrationSettleStore } from './lib/integration-settle-store.js'
 import { openReviewStore } from './lib/review-store.js'
 import { openReviewPool } from './lib/scheduler.js'
-import { startIndependentReview, deliverReviewBriefing, submitReviewRound, requestExecutorFix, resubmitForReview, replaceReviewer, observeReviewTestRuns, readReviewTestRuns } from './lib/review.js'
+import { ReviewError, startIndependentReview, deliverReviewBriefing, submitReviewRound, requestExecutorFix, resubmitForReview, replaceReviewer, observeReviewTestRuns, readReviewTestRuns, readReviewTestRunRefs, formatSafeTestRunRef } from './lib/review.js'
 import { createReviewAutoFix } from './lib/review/auto-fix.js'
 import { startAdjudication, submitAdjudication, createAdjudicationCoordinator, reconcilePendingAdjudications } from './lib/adjudicate.js'
 import { createAutoReviewCoordinator } from './lib/review/auto-review.js'
@@ -5265,7 +5265,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       reviewId: { type: 'string', required: true, description: 'Review ID returned by hive_start_issue_review' },
       axes: { type: 'object', required: true, additionalProperties: true, description: 'Object keyed by requirements/scope/acceptance-evidence/standards/duplicate-implementation/regression, each { checked: boolean, evidence: string }' },
       findings: { type: 'array', required: true, items: { type: 'object', additionalProperties: true }, description: 'Findings { category, summary, evidence, location? }; category: requirement-omission/over-restriction/invalid-test/regression/spec-deviation/duplicate-implementation/standards/other' },
-      tests: { type: 'array', required: true, items: { type: 'object', additionalProperties: true }, description: 'References to native test runs { command, nativeSeq?, summary? }. The host must supply the recorded exit code and candidate identity.' },
+      tests: { type: 'array', required: true, items: { type: 'object', additionalProperties: true }, description: 'References to native test runs { command?, commandDigest?, nativeSeq?, summary? }. Supply either the exact full command or the complete { commandDigest, nativeSeq } pair from hive_read_review or failure feedback. The host verifies executor, worktree, branch, candidate, native call/result pairing, full command digest, non-mutation command, and exit code.' },
       skills: { type: 'array', items: { type: 'string' }, description: 'Optional external skills used during the review' },
     },
     output: {
@@ -5298,17 +5298,34 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       const nativeTestRuns = await readReviewTestRuns({ record, tests: args.tests, executionStore,
         sessionController: svc('sessionController'), signal: exec.signal,
       })
-      const result = await submitReviewRound({
-        reviewStore,
-        reviewId: record.id,
-        reviewerSessionId,
-        axes: args.axes,
-        findings: args.findings,
-        tests: args.tests,
-        nativeTestRuns,
-        skills: Array.isArray(args.skills) ? args.skills : [],
-        onLoopStopped: () => arrangeNativeAdjudication(record.id),
-      })
+      let result
+      try {
+        result = await submitReviewRound({
+          reviewStore,
+          reviewId: record.id,
+          reviewerSessionId,
+          axes: args.axes,
+          findings: args.findings,
+          tests: args.tests,
+          nativeTestRuns,
+          skills: Array.isArray(args.skills) ? args.skills : [],
+          onLoopStopped: () => arrangeNativeAdjudication(record.id),
+        })
+      } catch (error) {
+        if (error instanceof ReviewError && (error.code === 'TEST_EVIDENCE_UNVERIFIED' || error.code === 'TEST_EVIDENCE_AMBIGUOUS' || error.code === 'INVALID_TEST')) {
+          const latest = reviewStore.getById(record.id)
+          if (latest && latest.status === 'in-review' && latest.reviewer.sessionId === reviewerSessionId && !error.message.includes('本候选已核验原生测试引用：')) {
+            let refs = []
+            try {
+              refs = await readReviewTestRunRefs({ record: latest, executionStore, sessionController: svc('sessionController'), signal: exec.signal })
+            } catch { refs = [] }
+            if (refs.length > 0) {
+              throw new ReviewError(error.code, `${error.message} 本候选已核验原生测试引用：${refs.map(formatSafeTestRunRef).join('；')}。请核对后使用 { commandDigest, nativeSeq } 或完整精确 command 提交。`)
+            }
+          }
+        }
+        throw error
+      }
       // The reviewer stops occupying a review slot once the round verdict is
       // durably recorded, regardless of pass/fix/stopped-loop outcome.
       const settled = await reviewPool.settle(reviewWorkKey(record.issueKey), { outcome: result.round.verdict })
@@ -5413,7 +5430,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       schema: { type: 'object', additionalProperties: true, properties: { review: { type: 'object', additionalProperties: true, required: true }, continuity: { type: 'object', additionalProperties: true, required: true } } },
       render: (_args, value) => [{
         type: 'text',
-        text: `审查结果 ${value.review.reviewId} · ${value.review.issueKey} · 候选 ${value.review.currentCandidate.commit} · 状态 ${value.review.status} · 结论 ${value.review.verdict ?? '未提交'} · 审查者 ${value.review.reviewerSessionId} · 原执行者 ${value.review.executorSessionId}。${value.continuity.reused ? '同一审查会话曾审查其他工单，仅本条登记结果有效。' : ''}`,
+        text: `审查结果 ${value.review.reviewId} · ${value.review.issueKey} · 候选 ${value.review.currentCandidate.commit} · 状态 ${value.review.status} · 结论 ${value.review.verdict ?? '未提交'} · 审查者 ${value.review.reviewerSessionId} · 原执行者 ${value.review.executorSessionId}。${value.continuity.reused ? '同一审查会话曾审查其他工单，仅本条登记结果有效。' : ''}${Array.isArray(value.review.candidateTestRuns) && value.review.candidateTestRuns.length > 0 ? ` 本候选已核验原生测试引用：${value.review.candidateTestRuns.map(formatSafeTestRunRef).join('；')}。` : ''}`,
       }],
     },
     async execute(args, exec) {
@@ -5435,7 +5452,11 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         number: ref?.number ?? null,
       })
       const continuity = reviewerContinuity(readerStore, readerStore.getById(review.reviewId), { visibleReviewIds: access.visibleReviewIds })
-      return { review, continuity }
+      let candidateTestRuns = []
+      try {
+        candidateTestRuns = await readReviewTestRunRefs({ record: selected, executionStore: readerExecutionStore, sessionController: svc('sessionController'), signal: exec?.signal })
+      } catch { candidateTestRuns = [] }
+      return { review: { ...review, candidateTestRuns }, continuity }
     },
   }))
   // Native instruction delivery for the review/adjudication loop: the stable

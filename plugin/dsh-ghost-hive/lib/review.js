@@ -355,6 +355,27 @@ export async function replaceReviewer({
 const testCommandMarker = /^# \[HIVE-TEST\]\r?\n/u
 const testCommandOf = command => command.replace(testCommandMarker, '').trim()
 export const testCommandDigest = command => createHash('sha256').update(testCommandOf(command)).digest('hex')
+const COMMAND_DIGEST_RE = /^[0-9a-f]{64}$/
+const GIT_MUTATION_COMMAND_RE = /^\s*git\s+(commit|push|merge|rebase|reset|checkout|switch|apply|am|cherry-pick)\b/
+const isGitMutationCommand = command => GIT_MUTATION_COMMAND_RE.test(command)
+const normalizeCommandDigest = value => (typeof value === 'string' && COMMAND_DIGEST_RE.test(value) ? value : null)
+const isValidNativeSeq = value => Number.isSafeInteger(value) && value > 0
+const commandDigestRef = digest => `sha256:${digest}`
+function parseToolArguments(value) {
+  if (value && typeof value === 'object') return value
+  if (typeof value !== 'string') return null
+  try {
+    const parsed = JSON.parse(value)
+    return parsed && typeof parsed === 'object' ? parsed : null
+  } catch {
+    return null
+  }
+}
+
+/** Format one verified native test run reference without exposing raw command scripts. */
+export function formatSafeTestRunRef(ref) {
+  return `nativeSeq=${ref.nativeSeq} commandDigest=${ref.commandDigest} exitCode=${ref.exitCode}`
+}
 
 /** Observe the ordinary sandboxed Bash call from its native executor turn. */
 export function observeReviewTestRuns({ ctx, executionStore, canRecord, exec = execFileAsync }) {
@@ -366,7 +387,8 @@ export function observeReviewTestRuns({ ctx, executionStore, canRecord, exec = e
       || typeof args?.command !== 'string'
       || (args.workdir !== undefined && typeof args.workdir !== 'string') || args.run_in_background || args.sandbox_permissions) return next()
     if (!args.description?.startsWith?.('[HIVE-TEST] ') && !testCommandMarker.test(args.command)) return next()
-    if (testCommandOf(args.command) === '') return next()
+    const normalizedCommand = testCommandOf(args.command)
+    if (normalizedCommand === '' || isGitMutationCommand(normalizedCommand)) return next()
     const cwdService = typeof ctx.get === 'function' ? ctx.get('workingDirectory') : ctx.workingDirectory
     let cwd = call.agent.session?.header?.cwd
     if (cwdService && typeof cwdService.get === 'function' && call.agent.session) {
@@ -409,28 +431,102 @@ export function observeReviewTestRuns({ ctx, executionStore, canRecord, exec = e
   })
 }
 
-/** Join a recorded Bash outcome to its committed root tool result in the original session. */
-export async function readReviewTestRuns({ record, tests, executionStore, sessionController, signal }) {
-  if (!Array.isArray(tests) || tests.length === 0) return []
-  const commands = new Map(tests.filter(item => typeof item?.command === 'string')
-    .map(item => [testCommandDigest(item.command), testCommandOf(item.command)]))
+async function readVerifiedCandidateTestRuns({ record, executionStore, sessionController, signal, digests = null }) {
+  if (!record || !executionStore || !sessionController) return []
+  const expectedPath = canonical(record.worktreePath)
+  const expectedCommit = record.currentCandidate?.commit
   const currentExecutorId = candidateOwnerOf(record)
-  const candidates = (executionStore.getById(record.executionId)?.testRuns ?? []).filter(run =>
-    run.sessionId === currentExecutorId && run.head === record.currentCandidate.commit
-    && run.branch === record.branch && run.cwd === record.worktreePath && commands.has(run.commandDigest))
+  if (!expectedPath || !expectedCommit || !currentExecutorId || !record.branch) return []
+  const execution = executionStore.getById(record.executionId)
+  if (!execution || execution.spaceId !== record.spaceId || execution.issueKey !== record.issueKey) return []
+  const candidates = (execution.testRuns ?? []).filter(run =>
+    run && run.sessionId === currentExecutorId && run.head === expectedCommit
+    && run.branch === record.branch && canonical(run.cwd) === expectedPath
+    && normalizeCommandDigest(run.commandDigest) !== null
+    && Number.isSafeInteger(run.exitCode) && run.exitCode >= 0 && run.exitCode <= 255
+    && (digests === null || digests.has(run.commandDigest)))
   if (candidates.length === 0) return []
   const events = await readSessionEvents(sessionController, currentExecutorId, signal)
   const calls = new Map(events.filter(event => event.type === 'tool/call').map(event => [event.seq, event]))
-  const results = events.filter(event => event.type === 'tool/result' && event.data.message && event.data.message.isError !== true)
+  const results = events.filter(event => event.type === 'tool/result' && event.data?.message && event.data.message.isError !== true)
   return candidates.flatMap(run => {
     const call = calls.get(run.callSeq)
-    if (call?.data.callId !== run.rootCallId) return []
+    if (call?.data?.callId !== run.rootCallId) return []
+    if (call.data.name !== undefined && call.data.name !== 'bash' && call.data.name !== 'run_code') return []
+    let commandVerified = false
+    if (call.data.name === 'bash') {
+      const callArgs = parseToolArguments(call.data.arguments)
+      if (callArgs?.run_in_background) return []
+      if (typeof callArgs?.command === 'string') {
+        const rawCommand = testCommandOf(callArgs.command)
+        if (rawCommand === '' || isGitMutationCommand(rawCommand)) return []
+        if (testCommandDigest(callArgs.command) !== run.commandDigest) return []
+        commandVerified = true
+      }
+    }
     const result = results.find(event => event.seq > call.seq && event.data.message.toolCallId === run.rootCallId
-      && event.data.turn === call.data.turn && event.data.step === call.data.step)
-    if (!result) return []
-    return [{ sessionId: run.sessionId, seq: result.seq, command: commands.get(run.commandDigest),
-      exitCode: run.exitCode, cwd: run.cwd, head: run.head, headBefore: run.head, statusBefore: '' }]
+      && event.data.turn === call.data.turn && event.data.step === call.data.step
+      && (!event.data.message.source || (event.data.message.source.kind === 'tool' && event.data.message.source.callId === run.rootCallId)))
+    if (!result || !isValidNativeSeq(result.seq)) return []
+    return [{ run, seq: result.seq, commandVerified }]
   })
+}
+
+/** List paired, verified native test run references for the current candidate without exposing raw command scripts. */
+export async function readReviewTestRunRefs({ record, executionStore, sessionController, signal }) {
+  const verified = await readVerifiedCandidateTestRuns({ record, executionStore, sessionController, signal })
+  return verified
+    .filter(entry => entry.commandVerified)
+    .map(({ run, seq }) => ({
+      nativeSeq: seq,
+      commandDigest: run.commandDigest,
+      exitCode: run.exitCode,
+    }))
+}
+
+/** Join a recorded Bash outcome to its committed root tool result in the original session. */
+export async function readReviewTestRuns({ record, tests, executionStore, sessionController, signal }) {
+  if (!Array.isArray(tests) || tests.length === 0) return []
+  const commands = new Map()
+  const digests = new Set()
+  const commandDigests = new Set()
+  const safeRefPairs = new Set()
+  for (const item of tests) {
+    if (!item || typeof item !== 'object') continue
+    const rawCommand = typeof item.command === 'string' ? testCommandOf(item.command) : ''
+    const hasCommand = rawCommand !== ''
+    const digest = normalizeCommandDigest(item.commandDigest)
+    if (item.commandDigest !== undefined && digest === null) continue
+    if (hasCommand) {
+      const cmdDigest = testCommandDigest(item.command)
+      if (digest !== null && digest !== cmdDigest) continue
+      commands.set(cmdDigest, rawCommand)
+      commandDigests.add(cmdDigest)
+      digests.add(cmdDigest)
+    } else if (digest !== null && isValidNativeSeq(item.nativeSeq)) {
+      safeRefPairs.add(`${digest}:${item.nativeSeq}`)
+      digests.add(digest)
+    }
+  }
+  if (digests.size === 0) return []
+  const verified = await readVerifiedCandidateTestRuns({ record, executionStore, sessionController, signal, digests })
+  return verified
+    .filter(({ run, seq, commandVerified }) =>
+      commandDigests.has(run.commandDigest)
+      || (commandVerified && safeRefPairs.has(`${run.commandDigest}:${seq}`)))
+    .map(({ run, seq, commandVerified }) => ({
+      sessionId: run.sessionId,
+      seq,
+      command: commands.get(run.commandDigest) ?? commandDigestRef(run.commandDigest),
+      commandDigest: run.commandDigest,
+      commandVerified,
+      exitCode: run.exitCode,
+      cwd: run.cwd,
+      branch: run.branch,
+      head: run.head,
+      headBefore: run.head,
+      statusBefore: '',
+    }))
 }
 
 function resolveTests({ record, tests, nativeTestRuns }) {
@@ -442,26 +538,57 @@ function resolveTests({ record, tests, nativeTestRuns }) {
   const expectedPath = canonical(record.worktreePath)
   const currentExecutorId = candidateOwnerOf(record)
   return tests.map((entry, index) => {
-    if (!entry || typeof entry.command !== 'string' || entry.command.trim() === '') throw new ReviewError('INVALID_TEST', `第 ${index + 1} 条测试缺少命令。`)
+    if (!entry || typeof entry !== 'object') throw new ReviewError('INVALID_TEST', `第 ${index + 1} 条测试缺少命令或完整 commandDigest 引用。`)
     if ('exitCode' in entry) throw new ReviewError('MODEL_EXIT_CODE_NOT_TRUSTED', `第 ${index + 1} 条测试自带退出码；退出码只能来自原生运行证据。`)
-    const command = testCommandOf(entry.command)
-    if (command === '') throw new ReviewError('INVALID_TEST', `第 ${index + 1} 条测试缺少命令。`)
-    // Git mutation actions execute work, but they never constitute a test run.
-    if (/^\s*git\s+(commit|push|merge|rebase|reset|checkout|switch|apply|am|cherry-pick)\b/.test(command)) {
-      throw new ReviewError('TEST_EVIDENCE_UNTRUSTED_COMMAND', `第 ${index + 1} 条测试命令是 Git 变更动作（${command}），不能充当测试证据。`)
+    if (entry.nativeSeq !== undefined && !isValidNativeSeq(entry.nativeSeq)) {
+      throw new ReviewError('INVALID_TEST', `第 ${index + 1} 条测试的 nativeSeq 必须是正整数。`)
     }
-    const matches = nativeTestRuns.filter(run => run && run.command === command && (entry.nativeSeq === undefined || run.seq === entry.nativeSeq))
-    if (matches.length === 0) throw new ReviewError('TEST_EVIDENCE_UNVERIFIED', `第 ${index + 1} 条测试找不到对应的原生运行：${command}`)
+    const digest = normalizeCommandDigest(entry.commandDigest)
+    if (entry.commandDigest !== undefined && digest === null) {
+      throw new ReviewError('INVALID_TEST', `第 ${index + 1} 条测试的 commandDigest 必须是完整 64 位小写十六进制 SHA-256 摘要。`)
+    }
+    const command = typeof entry.command === 'string' ? testCommandOf(entry.command) : ''
+    const hasCommand = command !== ''
+    if (!hasCommand && digest === null) throw new ReviewError('INVALID_TEST', `第 ${index + 1} 条测试缺少命令或完整 commandDigest 引用。`)
+    if (!hasCommand && !isValidNativeSeq(entry.nativeSeq)) {
+      throw new ReviewError('INVALID_TEST', `第 ${index + 1} 条测试使用 commandDigest 引用时必须同时提供正整数 nativeSeq。`)
+    }
+    if (hasCommand) {
+      // Git mutation actions execute work, but they never constitute a test run.
+      if (isGitMutationCommand(command)) {
+        throw new ReviewError('TEST_EVIDENCE_UNTRUSTED_COMMAND', `第 ${index + 1} 条测试命令是 Git 变更动作（${command}），不能充当测试证据。`)
+      }
+      if (digest !== null && testCommandDigest(entry.command) !== digest) {
+        throw new ReviewError('TEST_EVIDENCE_UNVERIFIED', `第 ${index + 1} 条测试提供的 command 与 commandDigest 不一致。`)
+      }
+    }
+    const expectedDigest = digest ?? testCommandDigest(entry.command)
+    const matches = nativeTestRuns.filter(run => {
+      if (!run || (entry.nativeSeq !== undefined && run.seq !== entry.nativeSeq)) return false
+      if (hasCommand) {
+        if (run.command !== command) return false
+        return run.commandDigest === undefined || normalizeCommandDigest(run.commandDigest) === expectedDigest
+      }
+      return run.commandVerified === true && normalizeCommandDigest(run.commandDigest) === expectedDigest
+    })
+    const refLabel = `commandDigest=${expectedDigest}${entry.nativeSeq !== undefined ? ` nativeSeq=${entry.nativeSeq}` : ''}`
+    if (matches.length === 0) throw new ReviewError('TEST_EVIDENCE_UNVERIFIED', `第 ${index + 1} 条测试找不到对应的原生运行（${refLabel}）。`)
     if (matches.length > 1) {
       const choices = matches.filter(run => run.sessionId === currentExecutorId && run.head === record.currentCandidate.commit
+        && (run.branch === undefined || run.branch === record.branch)
         && run.headBefore === run.head && run.statusBefore === '' && canonical(run.cwd) === expectedPath
         && Number.isSafeInteger(run.seq) && Number.isSafeInteger(run.exitCode) && run.exitCode >= 0 && run.exitCode <= 255)
-        .map(run => `nativeSeq=${run.seq}（退出码 ${run.exitCode}）`)
-      throw new ReviewError('TEST_EVIDENCE_AMBIGUOUS', `第 ${index + 1} 条测试对应多次原生运行，请给出 nativeSeq：${command}。${choices.join('、')}`)
+        .map(run => {
+          const choiceDigest = normalizeCommandDigest(run.commandDigest)
+          return choiceDigest ? `nativeSeq=${run.seq}（commandDigest=${choiceDigest}，退出码 ${run.exitCode}）` : `nativeSeq=${run.seq}（退出码 ${run.exitCode}）`
+        })
+      const hint = hasCommand ? '请给出 nativeSeq' : '同一引用对应多条记录，请核对原生记录或使用完整精确 command'
+      throw new ReviewError('TEST_EVIDENCE_AMBIGUOUS', `第 ${index + 1} 条测试对应多次原生运行，${hint}（${refLabel}）。${choices.join('、')}`)
     }
     const run = matches[0]
     if (run.sessionId !== currentExecutorId) throw new ReviewError('TEST_EVIDENCE_FOREIGN_SESSION', `第 ${index + 1} 条测试来自会话 ${run.sessionId}，不是当前有效执行会话 ${currentExecutorId}。`)
     if (canonical(run.cwd) !== expectedPath) throw new ReviewError('TEST_EVIDENCE_FOREIGN_WORKTREE', `第 ${index + 1} 条测试不在候选工作树运行（${run.cwd}）。`)
+    if (run.branch !== undefined && run.branch !== record.branch) throw new ReviewError('TEST_EVIDENCE_FOREIGN_WORKTREE', `第 ${index + 1} 条测试不在候选分支运行（${run.branch}）。`)
     // Trusted binding: the same commit before and after the run, on a clean
     // worktree. Git commit actions are recorded separately and never here.
     if (typeof run.headBefore !== 'string' || !/^[0-9a-f]{7,64}$/i.test(run.headBefore)) throw new ReviewError('TEST_EVIDENCE_UNVERIFIED', `第 ${index + 1} 条测试缺少运行前候选绑定（headBefore）。`)
@@ -470,7 +597,7 @@ function resolveTests({ record, tests, nativeTestRuns }) {
     if (run.head !== record.currentCandidate.commit) throw new ReviewError('TEST_EVIDENCE_STALE', `第 ${index + 1} 条测试运行于 ${run.head}，不是当前候选 ${record.currentCandidate.commit}。`)
     if (!Number.isSafeInteger(run.exitCode) || run.exitCode < 0 || run.exitCode > 255) throw new ReviewError('TEST_EVIDENCE_UNVERIFIED', `第 ${index + 1} 条测试缺少有效原生退出码。`)
     return {
-      command,
+      command: hasCommand ? command : commandDigestRef(expectedDigest),
       exitCode: run.exitCode,
       summary: typeof entry.summary === 'string' ? entry.summary : null,
       native: { sessionId: run.sessionId, seq: run.seq, head: run.head, cwd: run.cwd },
