@@ -53,16 +53,20 @@ export async function sampleReviewStart(ctl, managerSessionId, reviewerSessionId
 
 export async function observeSessions(ctl, signal) {
   const rows = (await ctl.list({}, signal())).items
-  const events = [], summary = []
+  const events = [], summary = [], errors = []
   for (const { sessionId, origin, parentSessionId } of rows) {
     if (origin === 'subagent' && !parentSessionId) throw Error('Missing subagent parent address')
-    const batch = await readSessionEvents(ctl, sessionId, signal(), origin === 'subagent' ? { parentSessionId } : {})
-    events.push(...batch.map(event => ({ ...event, sessionId })))
-    const state = await ctl.state({ sessionId }, signal())
-    const calls = batch.filter(e => e.type === 'tool/call').map(e => e.data.name).slice(-8)
-    summary.push({ sessionId, cursor: state.cursor, running: state.running, ...queueCounts(state), last: batch.at(-1)?.type, seq: batch.at(-1)?.seq, calls })
+    try {
+      const batch = await readSessionEvents(ctl, sessionId, signal(), origin === 'subagent' ? { parentSessionId } : {})
+      const state = await ctl.state({ sessionId }, signal())
+      events.push(...batch.map(event => ({ ...event, sessionId })))
+      const calls = batch.filter(e => e.type === 'tool/call').map(e => e.data.name).slice(-8)
+      summary.push({ sessionId, cursor: state.cursor, running: state.running, ...queueCounts(state), last: batch.at(-1)?.type, seq: batch.at(-1)?.seq, calls })
+    } catch (error) {
+      errors.push({ sessionId, message: String(error?.message ?? error).slice(0, 300) })
+    }
   }
-  return { events, summary }
+  return { events, summary, errors }
 }
 
 export const name = 'live217'
@@ -154,11 +158,17 @@ export function apply(ctx) {
     reading = true
     try {
       const stopping = stopRequested(), start = generation
-      const { events, summary } = await observeSessions(ctl, signal)
+      const { events, summary, errors } = await observeSessions(ctl, signal)
+      if (errors.length > 0) {
+        save('observation-partial.json', { at: new Date().toISOString(), errors, summary, events })
+        progress('observe partial ' + errors.length)
+        return false
+      }
       fs.writeFileSync(m.nativeEventsPath + '.tmp', events.map(event => JSON.stringify(event)).join('\n') + '\n')
       fs.renameSync(m.nativeEventsPath + '.tmp', m.nativeEventsPath)
       save('observed.json', summary)
       save('capacity.json', remote.capacity())
+      fs.rmSync(path.join(root, 'observation-partial.json'), { force: true })
       if (!stopping && mode !== '--check-host') return
       if (!await confirmIdle(ctl, summary, m.managerSessionId, () => generation === start)) return false
       if (mode === '--check-host') return true
@@ -167,6 +177,10 @@ export function apply(ctx) {
         progress('idle after stop request')
         fs.writeSync(3, 'S')
       }
+    } catch (error) {
+      const file = path.join(root, 'observation-partial.json')
+      if (!fs.existsSync(file)) save('observation-partial.json', { at: new Date().toISOString(), errors: [{ sessionId: null, message: String(error?.message ?? error).slice(0, 300) }] })
+      throw error
     } finally { reading = false }
   }
   ctx.effect(() => {

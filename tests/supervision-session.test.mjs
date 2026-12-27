@@ -53,6 +53,7 @@ function makeFixture(options = {}) {
       const target = sessions.get(targetId)
       const readMode = options.readMode ?? 'both'
       append(session, 'turn/start')
+      append(session, 'user/message', { id: `msg-${promptCount}`, role: 'user', source: { kind: 'user', rpcId: request.requestId }, content: request.content })
       if (options.hangPrompt === true) {
         agents.get(request.sessionId).status = 'running'
         return { accepted: true }
@@ -463,6 +464,7 @@ function scriptedSupervisor(f, script) {
     const session = f.sessions.get(request.sessionId)
     const append = (type, data = {}) => { const seq = (session.events.at(-1)?.seq ?? 0) + 1; session.events.push({ seq, type, data }) }
     append('turn/start')
+    append('user/message', { id: 'msg-scripted-' + attempt, role: 'user', source: { kind: 'user', rpcId: request.requestId }, content: request.content })
     script({ append, attempt, request })
     append('turn/end')
     return { accepted: true }
@@ -607,4 +609,567 @@ test('short files need a real read whose content matches the file, not merely an
   const matched = await positive.service.observe(positive.target)
   assert.equal(matched.status, 'aligned')
   assert.deepEqual(matched.evidence.found, ['short.txt'])
+})
+
+test('a prompt written natively before a client timeout is traced and recovered without re-prompting', async t => {
+  for (const completeBeforeThrow of [true, false]) {
+    const f = makeFixture()
+    t.after(() => fs.rmSync(f.root, { recursive: true, force: true }))
+    let nativeUserSeq = null
+    const source = fs.readFileSync(path.join(f.targetPath, 'src/feature.js'), 'utf8')
+    f.controller.prompt = async (request, signal) => {
+      f.calls.prompt.push(clone(request))
+      const session = f.sessions.get(request.sessionId)
+      const append = (type, data = {}) => { const seq = (session.events.at(-1)?.seq ?? 0) + 1; session.events.push({ seq, type, data }); return seq }
+      append('turn/start', { turn: 1 })
+      nativeUserSeq = append('user/message', { id: 'native-u-1', role: 'user', source: { kind: 'user', rpcId: request.requestId }, content: request.content })
+      append('tool/call', { callId: 'c-1', name: 'read', arguments: { file_path: 'src/feature.js' } })
+      append('tool/result', { callId: 'c-1', message: { toolCallId: 'c-1', content: [{ type: 'text', text: source }] } })
+      const finish = () => {
+        append('assistant/message', { message: { content: [{ type: 'text', text: 'VERDICT=deviation\nEVIDENCE=src/feature.js 已读取\nFINDING=REQ-001 缺测试输出' }] } })
+        append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+      }
+      if (completeBeforeThrow) finish()
+      else setTimeout(finish, 30)
+      const error = new Error('prompt client timed out')
+      error.name = 'TimeoutError'
+      throw error
+    }
+    const result = await f.service.observe(f.target, { timeoutMs: 500 })
+    assert.equal(result.status, 'deviation')
+    assert.equal(f.calls.prompt.length, 1, 'a natively written prompt must never be sent twice')
+    assert.equal(result.prompted, true)
+    const { turns } = f.service.relation('executor:' + f.target.id + '@' + fs.realpathSync(f.targetPath))
+    assert.equal(turns.length, 1)
+    assert.equal(turns[0].requestId, f.calls.prompt[0].requestId)
+    assert.ok(turns[0].supervisorAfterSeq >= nativeUserSeq)
+  }
+})
+
+test('a budget-expired prompt timeout keeps a window and later recovers the native turn without re-prompting', async t => {
+  const f = makeFixture()
+  t.after(() => fs.rmSync(f.root, { recursive: true, force: true }))
+  let nativeUserSeq = null
+  let finished = false
+  const source = fs.readFileSync(path.join(f.targetPath, 'src/feature.js'), 'utf8')
+  f.controller.prompt = async (request, signal) => {
+    f.calls.prompt.push(clone(request))
+    const session = f.sessions.get(request.sessionId)
+    const append = (type, data = {}) => { const seq = (session.events.at(-1)?.seq ?? 0) + 1; session.events.push({ seq, type, data }); return seq }
+    append('turn/start', { turn: 1 })
+    nativeUserSeq = append('user/message', { id: 'native-u-slow', role: 'user', source: { kind: 'user', rpcId: request.requestId }, content: request.content })
+    append('tool/call', { callId: 'c-slow', name: 'read', arguments: { file_path: 'src/feature.js' } })
+    append('tool/result', { callId: 'c-slow', message: { toolCallId: 'c-slow', content: [{ type: 'text', text: source }] } })
+    setTimeout(() => {
+      finished = true
+      append('assistant/message', { message: { content: [{ type: 'text', text: 'VERDICT=deviation\nEVIDENCE=src/feature.js 已读取\nFINDING=REQ-001 缺测试输出' }] } })
+      append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+    }, 140)
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => resolve({ accepted: true }), 1000)
+      signal?.addEventListener('abort', () => { clearTimeout(timer); reject(signal.reason ?? new Error('aborted')) }, { once: true })
+    })
+  }
+  const first = await f.service.observe(f.target, { timeoutMs: 60 })
+  assert.equal(finished, false)
+  assert.equal(first.status, 'unavailable')
+  assert.equal(first.reason, 'supervisor-turn-timeout')
+  const key = 'executor:' + f.target.id + '@' + fs.realpathSync(f.targetPath)
+  const timeoutTurns = f.service.relation(key).turns
+  assert.equal(timeoutTurns.length, 1)
+  assert.equal(timeoutTurns[0].requestId, f.calls.prompt[0].requestId)
+  assert.equal(timeoutTurns[0].status, 'timeout')
+  assert.equal(timeoutTurns[0].rawVerdict, undefined)
+  assert.ok(timeoutTurns[0].supervisorAfterSeq < nativeUserSeq, 'budget-expired prompt must not read past abort to advance the cursor')
+  assert.equal(f.calls.compactNow.length, 0)
+
+  await new Promise(resolve => setTimeout(resolve, 120))
+  assert.equal(finished, true)
+  const second = await f.service.observe(f.target, { followUp: true, timeoutMs: 500 })
+  assert.equal(second.status, 'deviation')
+  assert.equal(f.calls.prompt.length, 1, 'recovery must read the native window rather than prompt again')
+  const afterTurns = f.service.relation(key).turns
+  assert.equal(afterTurns.length, 1)
+  assert.equal(afterTurns[0].requestId, timeoutTurns[0].requestId)
+  assert.equal(f.calls.compactNow.length, 1)
+})
+
+test('an accepted prompt with a transient first history read failure recovers within budget without re-prompting', async t => {
+  const f = makeFixture()
+  t.after(() => fs.rmSync(f.root, { recursive: true, force: true }))
+  const originalEvents = f.controller.events
+  let failedOnce = false
+  f.controller.events = async (request, signal) => {
+    if (!failedOnce && f.calls.prompt.length > 0 && request.address.sessionId === 'supervisor-1') {
+      failedOnce = true
+      throw Error('transient first read failure')
+    }
+    return originalEvents(request, signal)
+  }
+  const result = await f.service.observe(f.target, { timeoutMs: 500 })
+  assert.equal(failedOnce, true)
+  assert.equal(result.status, 'deviation')
+  assert.equal(f.calls.prompt.length, 1)
+  const { turns } = f.service.relation('executor:' + f.target.id + '@' + fs.realpathSync(f.targetPath))
+  assert.equal(turns.length, 1)
+  assert.equal(turns[0].status, 'deviation')
+})
+
+test('a persistent post-accept read outage leaves a traceable unverified window and later recovers natively without re-prompting', async t => {
+  const f = makeFixture()
+  t.after(() => fs.rmSync(f.root, { recursive: true, force: true }))
+  const originalEvents = f.controller.events
+  let outage = true
+  f.controller.events = async (request, signal) => {
+    if (outage && f.calls.prompt.length > 0 && request.address.sessionId === 'supervisor-1') throw Error('history outage')
+    return originalEvents(request, signal)
+  }
+  const first = await f.service.observe(f.target, { timeoutMs: 40, pollMs: 5 })
+  assert.equal(first.status, 'unavailable')
+  assert.equal(f.calls.prompt.length, 1)
+  const key = 'executor:' + f.target.id + '@' + fs.realpathSync(f.targetPath)
+  const pending = f.service.relation(key).turns
+  assert.equal(pending.length, 1)
+  assert.equal(pending[0].requestId, f.calls.prompt[0].requestId)
+  assert.ok(Number.isSafeInteger(pending[0].supervisorBaselineSeq))
+  assert.equal(pending[0].supervisorAfterSeq, pending[0].supervisorBaselineSeq, 'unread native history must not fabricate a message cursor')
+  assert.equal(pending[0].rawVerdict, undefined)
+  assert.equal(pending[0].response, undefined)
+  outage = false
+  const second = await f.service.observe(f.target, { followUp: true, timeoutMs: 500 })
+  assert.equal(second.status, 'deviation')
+  assert.equal(f.calls.prompt.length, 1, 'native window already exists; do not send a duplicate prompt')
+  const after = f.service.relation(key).turns
+  assert.equal(after.length, 1)
+  assert.equal(after[0].requestId, pending[0].requestId)
+})
+
+test('an earlier turn after baseline but before the native request message never ends or grounds this request', async t => {
+  const f = makeFixture()
+  t.after(() => fs.rmSync(f.root, { recursive: true, force: true }))
+  f.controller.prompt = async request => {
+    f.calls.prompt.push(clone(request))
+    const session = f.sessions.get(request.sessionId)
+    session.events.push(
+      { seq: 1, type: 'turn/start', data: { turn: 99 } },
+      { seq: 2, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'VERDICT=aligned\nEVIDENCE=stale other turn' }] } } },
+      { seq: 3, type: 'turn/end', data: { turn: 99, reason: { kind: 'completed' } } },
+      { seq: 4, type: 'turn/start', data: { turn: 100 } },
+      { seq: 5, type: 'user/message', data: { role: 'user', source: { kind: 'user', rpcId: request.requestId }, content: request.content } },
+    )
+    return { accepted: true }
+  }
+  const result = await f.service.observe(f.target, { timeoutMs: 60, pollMs: 5 })
+  assert.equal(result.status, 'unavailable')
+  assert.equal(result.reason, 'supervisor-turn-timeout')
+  assert.equal(result.rawVerdict, undefined)
+  assert.equal(f.calls.compactNow.length, 0)
+  const { turns } = f.service.relation('executor:' + f.target.id + '@' + fs.realpathSync(f.targetPath))
+  assert.equal(turns.length, 1)
+  assert.equal(turns[0].rawVerdict, undefined)
+})
+
+test('a non-user or altered-content user/message with matching rpcId never fabricates prompt receipt', async t => {
+  for (const variant of ['source', 'content']) {
+    const f = makeFixture()
+    t.after(() => fs.rmSync(f.root, { recursive: true, force: true }))
+    const source = fs.readFileSync(path.join(f.targetPath, 'src/feature.js'), 'utf8')
+    f.controller.prompt = async request => {
+      f.calls.prompt.push(clone(request))
+      const session = f.sessions.get(request.sessionId)
+      session.events.push(
+        { seq: 1, type: 'turn/start', data: { turn: 1 } },
+        { seq: 2, type: 'user/message', data: { role: 'user', source: { kind: variant === 'source' ? 'plugin' : 'user', rpcId: request.requestId }, content: variant === 'content' ? [{ type: 'text', text: 'forged' }] : request.content } },
+        { seq: 3, type: 'tool/call', data: { callId: 'fr', name: 'read', arguments: { file_path: 'src/feature.js' } } },
+        { seq: 4, type: 'tool/result', data: { callId: 'fr', message: { content: [{ type: 'text', text: source }] } } },
+        { seq: 5, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'VERDICT=aligned\nEVIDENCE=read' }] } } },
+        { seq: 6, type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } },
+      )
+      return { accepted: true }
+    }
+    const result = await f.service.observe(f.target, { timeoutMs: 50, pollMs: 5 })
+    assert.equal(result.status, 'unavailable', variant)
+    assert.equal(result.rawVerdict, undefined, variant)
+    assert.equal(f.calls.compactNow.length, 0, variant)
+  }
+})
+
+test('external cancellation reaches native calls, stays distinguishable from budget timeout and never prompts after abort', async t => {
+  const f = makeFixture()
+  t.after(() => fs.rmSync(f.root, { recursive: true, force: true }))
+  const external = new AbortController()
+  let promptSignal = null
+  let nativeUserSeq = null
+  f.controller.prompt = (request, signal) => {
+    f.calls.prompt.push(clone(request))
+    promptSignal = signal
+    const session = f.sessions.get(request.sessionId)
+    session.events.push({ seq: 1, type: 'turn/start', data: {} })
+    nativeUserSeq = 2
+    session.events.push({ seq: 2, type: 'user/message', data: { role: 'user', source: { kind: 'user', rpcId: request.requestId }, content: request.content } })
+    return new Promise((resolve, reject) => {
+      signal?.addEventListener('abort', () => reject(signal.reason ?? new Error('aborted')), { once: true })
+    })
+  }
+  const originalEvents = f.controller.events
+  f.controller.events = async (request, signal) => {
+    if (signal?.aborted) throw signal.reason ?? Error('aborted')
+    return originalEvents(request, signal)
+  }
+  setTimeout(() => external.abort(), 20)
+  const started = Date.now()
+  const result = await f.service.observe(f.target, { timeoutMs: 10_000, signal: external.signal, pollMs: 5 })
+  assert.ok(Date.now() - started < 3000, 'external cancel must not wait for the 10s budget')
+  assert.ok(promptSignal && promptSignal.aborted, 'combined signal must abort controller.prompt on external abort')
+  assert.equal(result.status, 'unavailable')
+  assert.equal(result.reason, 'supervisor-aborted')
+  assert.equal(f.calls.compactNow.length, 0)
+  const key = 'executor:' + f.target.id + '@' + fs.realpathSync(f.targetPath)
+  const { turns } = f.service.relation(key)
+  assert.equal(turns.length, 1)
+  assert.equal(turns[0].reason, 'supervisor-aborted')
+  assert.equal(turns[0].rawVerdict, undefined)
+  assert.ok(turns[0].supervisorAfterSeq < nativeUserSeq, 'cursor stays at last known position without a post-abort read')
+  const promptCount = f.calls.prompt.length
+  const pre = new AbortController()
+  pre.abort()
+  const preResult = await f.service.observe(f.target, { timeoutMs: 10_000, signal: pre.signal })
+  assert.equal(preResult.reason, 'supervisor-aborted')
+  assert.equal(f.calls.prompt.length, promptCount, 'already-aborted caller signal must not prompt')
+})
+
+test('prompt, polling and compaction share one time budget instead of resetting timeoutMs per phase', async t => {
+  const f = makeFixture()
+  t.after(() => fs.rmSync(f.root, { recursive: true, force: true }))
+  const delay = (ms, signal) => new Promise((resolve, reject) => {
+    const timer = setTimeout(resolve, ms)
+    signal?.addEventListener('abort', () => { clearTimeout(timer); reject(signal.reason ?? Error('aborted')) }, { once: true })
+  })
+  const originalPrompt = f.controller.prompt
+  f.controller.prompt = async (request, signal) => {
+    await delay(120, signal)
+    return originalPrompt(request, signal)
+  }
+  let compactSignal = null
+  f.services.compaction.compactNow = async (agent, signal) => {
+    compactSignal = signal
+    await delay(180, signal)
+    return { compacted: true }
+  }
+  const started = Date.now()
+  await f.service.observe(f.target, { timeoutMs: 200 })
+  const elapsed = Date.now() - started
+  assert.ok(compactSignal instanceof AbortSignal, 'compactNow must receive an AbortSignal')
+  assert.ok(elapsed < 265, 'single budget must cap compaction to remaining time, observed ' + elapsed + 'ms')
+})
+test('a prior timed-out turn whose native turn already ended aborted is not re-polled forever and does not block a fresh prompt', async t => {
+  const f = makeFixture({ timeoutMs: 60 })
+  t.after(() => fs.rmSync(f.root, { recursive: true, force: true }))
+  const nativePrompt = f.controller.prompt
+  const promptIds = []
+  f.controller.prompt = async (request, signal) => {
+    promptIds.push(request.requestId)
+    if (promptIds.length === 1) {
+      const session = f.sessions.get(request.sessionId)
+      session.events.push(
+        { seq: 1, type: 'turn/start', data: { turn: 1 } },
+        { seq: 2, type: 'user/message', data: { role: 'user', source: { kind: 'user', rpcId: request.requestId }, content: request.content } }
+      )
+      await new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }))
+    }
+    return nativePrompt(request, signal)
+  }
+  const timedOut = await f.service.observe(f.target)
+  assert.equal(timedOut.reason, 'supervisor-turn-timeout')
+  f.agents.get('supervisor-1').status = 'idle'
+  const session = f.sessions.get('supervisor-1')
+  session.events.push({ seq: 3, type: 'turn/end', data: { turn: 1, reason: { kind: 'aborted' } } })
+  const fresh = await f.service.observe(f.target, { followUp: true, timeoutMs: 500 })
+  assert.equal(fresh.status, 'deviation')
+  assert.equal(promptIds.length, 2, 'ended aborted turn may be followed by a fresh request')
+  assert.equal(f.calls.prompt.length, 1, 'one real fixture prompt ran after the aborted window')
+  assert.notEqual(f.service.relation(fresh.key).turns.at(-1).requestId, session.events[1].data.source.rpcId)
+})
+test('an accepted prompt without turn end keeps one prior requestId and window across timeout observations', async t => {
+  const f = makeFixture()
+  t.after(() => fs.rmSync(f.root, { recursive: true, force: true }))
+  f.controller.prompt = async request => {
+    f.calls.prompt.push(clone(request))
+    const session = f.sessions.get(request.sessionId)
+    session.events.push(
+      { seq: 1, type: 'turn/start', data: { turn: 1 } },
+      { seq: 2, type: 'user/message', data: { role: 'user', source: { kind: 'user', rpcId: request.requestId }, content: request.content } }
+    )
+    return { accepted: true }
+  }
+  const first = await f.service.observe(f.target, { timeoutMs: 30, pollMs: 2 })
+  assert.equal(first.reason, 'supervisor-turn-timeout')
+  const key = 'executor:' + f.target.id + '@' + fs.realpathSync(f.targetPath)
+  const second = await f.service.observe(f.target, { followUp: true, timeoutMs: 30, pollMs: 2 })
+  assert.equal(second.reason, 'supervisor-turn-timeout')
+  assert.equal(f.calls.prompt.length, 1, 'open prior turn must not be prompted again')
+  const turns = f.service.relation(key).turns
+  assert.equal(turns.length, 1, 'prior identity and window must be updated in place')
+  assert.deepEqual(turns.map(turn => turn.requestId), [f.calls.prompt[0].requestId])
+})
+
+test('cross-round recovery binds original prompt and target snapshot and never adopts an obsolete verdict', async t => {
+  const f = makeFixture()
+  t.after(() => fs.rmSync(f.root, { recursive: true, force: true }))
+  const source = fs.readFileSync(path.join(f.targetPath, 'src/feature.js'), 'utf8')
+  f.controller.prompt = async (request, signal) => {
+    f.calls.prompt.push(clone(request))
+    const session = f.sessions.get(request.sessionId)
+    session.events.push(
+      { seq: 1, type: 'turn/start', data: { turn: 1 } },
+      { seq: 2, type: 'user/message', data: { role: 'user', source: { kind: 'user', rpcId: request.requestId }, content: request.content } },
+      { seq: 3, type: 'tool/call', data: { callId: 'old-read', name: 'read', arguments: { file_path: 'src/feature.js' } } },
+      { seq: 4, type: 'tool/result', data: { callId: 'old-read', message: { content: [{ type: 'text', text: source }] } } }
+    )
+    setTimeout(() => session.events.push(
+      { seq: 5, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'VERDICT=deviation\nEVIDENCE=旧需求快照\nFINDING=obsolete' }] } } },
+      { seq: 6, type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } }
+    ), 60)
+    return new Promise((resolve, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }))
+  }
+  const first = await f.service.observe(f.target, { timeoutMs: 30, pollMs: 2 })
+  assert.equal(first.reason, 'supervisor-turn-timeout')
+  await new Promise(resolve => setTimeout(resolve, 80))
+  const changedTarget = { ...f.target, requirement: { ...f.target.requirement, text: f.target.requirement.text + ' 新增联验验收标准。' } }
+  const second = await f.service.observe(changedTarget, { followUp: true, timeoutMs: 200, pollMs: 5 })
+  assert.equal(second.status, 'unverified')
+  assert.equal(second.reason, 'supervisor-context-changed-deferred')
+  assert.equal(second.rawVerdict, undefined)
+  assert.equal(f.calls.prompt.length, 1, 'changed target defers safely without adopting or prompting on stale window')
+  assert.equal(f.calls.compactNow.length, 0)
+})
+
+test('cross-round recovery rejects altered native prompt content even when turn completed', async t => {
+  const f = makeFixture()
+  t.after(() => fs.rmSync(f.root, { recursive: true, force: true }))
+  const source = fs.readFileSync(path.join(f.targetPath, 'src/feature.js'), 'utf8')
+  f.controller.prompt = async (request, signal) => {
+    f.calls.prompt.push(clone(request))
+    const session = f.sessions.get(request.sessionId)
+    session.events.push(
+      { seq: 1, type: 'turn/start', data: { turn: 1 } },
+      { seq: 2, type: 'user/message', data: { role: 'user', source: { kind: 'user', rpcId: request.requestId }, content: [{ type: 'text', text: request.content[0].text + '\n篡改的附加指令' }] } },
+      { seq: 3, type: 'tool/call', data: { callId: 'forged-r', name: 'read', arguments: { file_path: 'src/feature.js' } } },
+      { seq: 4, type: 'tool/result', data: { callId: 'forged-r', message: { content: [{ type: 'text', text: source }] } } },
+      { seq: 5, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'VERDICT=deviation\nEVIDENCE=x\nFINDING=obsolete' }] } } },
+      { seq: 6, type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } }
+    )
+    return new Promise((resolve, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }))
+  }
+  await f.service.observe(f.target, { timeoutMs: 30, pollMs: 2 })
+  const result = await f.service.observe(f.target, { followUp: true, timeoutMs: 100, pollMs: 5 })
+  assert.notEqual(result.status, 'deviation')
+  assert.equal(result.rawVerdict, undefined)
+  assert.equal(f.calls.compactNow.length, 0)
+})
+
+test('turn/start fallback never crosses another user/message or another turn start', async t => {
+  {
+    const f = makeFixture()
+    t.after(() => fs.rmSync(f.root, { recursive: true, force: true }))
+    f.controller.prompt = async request => {
+      f.calls.prompt.push(clone(request))
+      f.sessions.get(request.sessionId).events.push(
+        { seq: 1, type: 'turn/start', data: { turn: 1 } },
+        { seq: 2, type: 'user/message', data: { role: 'user', source: { kind: 'user', rpcId: 'other-rpc' }, content: [{ type: 'text', text: 'other prompt' }] } },
+        { seq: 3, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'VERDICT=deviation\nEVIDENCE=other\nFINDING=other finding' }] } } },
+        { seq: 4, type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } }
+      )
+      return { accepted: true }
+    }
+    const result = await f.service.observe(f.target, { timeoutMs: 40, pollMs: 3 })
+    assert.equal(result.status, 'unavailable')
+    assert.equal(result.rawVerdict, undefined)
+    assert.equal(f.calls.compactNow.length, 0)
+  }
+  {
+    const f = makeFixture()
+    t.after(() => fs.rmSync(f.root, { recursive: true, force: true }))
+    const source = fs.readFileSync(path.join(f.targetPath, 'src/feature.js'), 'utf8')
+    f.controller.prompt = async request => {
+      f.calls.prompt.push(clone(request))
+      f.sessions.get(request.sessionId).events.push(
+        { seq: 1, type: 'turn/start', data: {} },
+        { seq: 2, type: 'user/message', data: { role: 'user', source: { kind: 'user', rpcId: request.requestId }, content: request.content } },
+        { seq: 3, type: 'turn/start', data: {} },
+        { seq: 4, type: 'tool/call', data: { callId: 'next-r', name: 'read', arguments: { file_path: 'src/feature.js' } } },
+        { seq: 5, type: 'tool/result', data: { callId: 'next-r', message: { content: [{ type: 'text', text: source }] } } },
+        { seq: 6, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'VERDICT=aligned\nEVIDENCE=next turn' }] } } },
+        { seq: 7, type: 'turn/end', data: { reason: { kind: 'completed' } } }
+      )
+      return { accepted: true }
+    }
+    const result = await f.service.observe(f.target, { timeoutMs: 40, pollMs: 3 })
+    assert.equal(result.status, 'unavailable')
+    assert.equal(result.rawVerdict, undefined)
+    assert.equal(f.calls.compactNow.length, 0)
+  }
+})
+
+test('an accepted prompt whose native message appears late is never sent again on the next observation', async t => {
+  const f = makeFixture()
+  t.after(() => fs.rmSync(f.root, { recursive: true, force: true }))
+  f.controller.prompt = async request => {
+    f.calls.prompt.push(clone(request))
+    const session = f.sessions.get(request.sessionId)
+    setTimeout(() => {
+      session.events.push(
+        { seq: 1, type: 'turn/start', data: { turn: 1 } },
+        { seq: 2, type: 'user/message', data: { role: 'user', source: { kind: 'user', rpcId: request.requestId }, content: request.content } }
+      )
+    }, 90)
+    return { accepted: true }
+  }
+  const first = await f.service.observe(f.target, { timeoutMs: 30, pollMs: 2 })
+  assert.equal(first.reason, 'supervisor-turn-timeout')
+  await new Promise(resolve => setTimeout(resolve, 15))
+  const second = await f.service.observe(f.target, { followUp: true, timeoutMs: 30, pollMs: 2 })
+  assert.equal(f.calls.prompt.length, 1, 'accepted prompt whose message has not appeared yet must not be re-prompted')
+  const key = 'executor:' + f.target.id + '@' + fs.realpathSync(f.targetPath)
+  assert.deepEqual(f.service.relation(key).turns.map(turn => turn.requestId), [f.calls.prompt[0].requestId])
+})
+
+test('budget expiry after a late native completion never starts a grace read window or trusts post-timeout results', async t => {
+  const f = makeFixture()
+  t.after(() => fs.rmSync(f.root, { recursive: true, force: true }))
+  const source = fs.readFileSync(path.join(f.targetPath, 'src/feature.js'), 'utf8')
+  f.controller.prompt = async (request, signal) => {
+    f.calls.prompt.push(clone(request))
+    const session = f.sessions.get(request.sessionId)
+    return new Promise((resolve, reject) => signal.addEventListener('abort', () => {
+      session.events.push(
+        { seq: 1, type: 'turn/start', data: { turn: 1 } },
+        { seq: 2, type: 'user/message', data: { role: 'user', source: { kind: 'user', rpcId: request.requestId }, content: request.content } },
+        { seq: 3, type: 'tool/call', data: { callId: 'late-r', name: 'read', arguments: { file_path: 'src/feature.js' } } },
+        { seq: 4, type: 'tool/result', data: { callId: 'late-r', message: { content: [{ type: 'text', text: source }] } } },
+        { seq: 5, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'VERDICT=deviation\nEVIDENCE=late\nFINDING=post-timeout' }] } } },
+        { seq: 6, type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } }
+      )
+      reject(signal.reason ?? new Error('aborted'))
+    }, { once: true }))
+  }
+  const result = await f.service.observe(f.target, { timeoutMs: 30, pollMs: 2 })
+  assert.equal(result.status, 'unavailable')
+  assert.equal(result.reason, 'supervisor-turn-timeout')
+  assert.equal(result.rawVerdict, undefined)
+  assert.equal(f.calls.compactNow.length, 0)
+})
+
+test('context-change deferral keeps the prior window recoverable when the target requirement returns', async t => {
+  const f = makeFixture()
+  t.after(() => fs.rmSync(f.root, { recursive: true, force: true }))
+  const source = fs.readFileSync(path.join(f.targetPath, 'src/feature.js'), 'utf8')
+  let gateOpen = false
+  f.controller.prompt = async (request, signal) => {
+    f.calls.prompt.push(clone(request))
+    const session = f.sessions.get(request.sessionId)
+    session.events.push(
+      { seq: 1, type: 'turn/start', data: { turn: 1 } },
+      { seq: 2, type: 'user/message', data: { role: 'user', source: { kind: 'user', rpcId: request.requestId }, content: request.content } }
+    )
+    const timer = setInterval(() => {
+      if (!gateOpen) return
+      if (session.events.some(event => event.type === 'turn/end')) { clearInterval(timer); return }
+      session.events.push(
+        { seq: 3, type: 'tool/call', data: { callId: 'orig-r', name: 'read', arguments: { file_path: 'src/feature.js' } } },
+        { seq: 4, type: 'tool/result', data: { callId: 'orig-r', message: { content: [{ type: 'text', text: source }] } } },
+        { seq: 5, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'VERDICT=deviation\nEVIDENCE=orig\nFINDING=orig-window-recovered' }] } } },
+        { seq: 6, type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } }
+      )
+    }, 5)
+    timer.unref()
+    return new Promise((resolve, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }))
+  }
+  const first = await f.service.observe(f.target, { timeoutMs: 30, pollMs: 2 })
+  assert.equal(first.reason, 'supervisor-turn-timeout')
+  const changed = structuredClone(f.target)
+  changed.requirement.text = '临时变更的需求'
+  const deferred = await f.service.observe(changed, { timeoutMs: 60, pollMs: 3 })
+  assert.equal(deferred.status, 'unverified')
+  assert.equal(deferred.reason, 'supervisor-context-changed-deferred')
+  assert.equal(f.calls.prompt.length, 1)
+  gateOpen = true
+  const recovered = await f.service.observe(f.target, { timeoutMs: 200, pollMs: 5 })
+  assert.equal(recovered.status, 'deviation')
+  assert.equal(f.calls.prompt.length, 1, 'original native turn still grounds the relation after deferral')
+  assert.equal(f.service.relation(recovered.key).turns.at(-1).requestId, f.calls.prompt[0].requestId)
+})
+
+test('a context-changed prior window that already ended is closed unadopted and next observe sends a fresh request', async t => {
+  const f = makeFixture()
+  t.after(() => fs.rmSync(f.root, { recursive: true, force: true }))
+  const source = fs.readFileSync(path.join(f.targetPath, 'src/feature.js'), 'utf8')
+  f.controller.prompt = async (request) => {
+    f.calls.prompt.push(clone(request))
+    const session = f.sessions.get(request.sessionId)
+    const push = (type, data) => session.events.push({ seq: (session.events.at(-1)?.seq ?? 0) + 1, type, data })
+    const turn = session.events.filter(event => event.type === 'turn/start').length + 1
+    push('turn/start', { turn })
+    push('user/message', { role: 'user', source: { kind: 'user', rpcId: request.requestId }, content: request.content })
+    if (f.calls.prompt.length > 1) {
+      push('tool/call', { callId: 'fresh-r', name: 'read', arguments: { file_path: 'src/feature.js' } })
+      push('tool/result', { callId: 'fresh-r', message: { content: [{ type: 'text', text: source }] } })
+      push('assistant/message', { message: { content: [{ type: 'text', text: 'VERDICT=deviation\nEVIDENCE=新需求已重读\nFINDING=fresh-target-verdict' }] } })
+      push('turn/end', { turn, reason: { kind: 'completed' } })
+    }
+    return { accepted: true }
+  }
+  const first = await f.service.observe(f.target, { timeoutMs: 30, pollMs: 2 })
+  assert.equal(first.reason, 'supervisor-turn-timeout')
+  const firstRequestId = f.calls.prompt[0].requestId
+  const session = f.sessions.get(first.sessionId)
+  session.events.push(
+    { seq: session.events.at(-1).seq + 1, type: 'tool/call', data: { callId: 'old-r', name: 'read', arguments: { file_path: 'src/feature.js' } } },
+    { seq: session.events.at(-1).seq + 2, type: 'tool/result', data: { callId: 'old-r', message: { content: [{ type: 'text', text: source }] } } },
+    { seq: session.events.at(-1).seq + 3, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'VERDICT=deviation\nEVIDENCE=旧快照\nFINDING=must-not-apply' }] } } },
+    { seq: session.events.at(-1).seq + 4, type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } }
+  )
+  const changed = structuredClone(f.target)
+  changed.requirement.text = 'REQ-001 永久变更为另一份需求'
+  const deferred = await f.service.observe(changed, { timeoutMs: 60, pollMs: 2 })
+  assert.equal(deferred.status, 'unverified')
+  assert.equal(deferred.reason, 'supervisor-context-changed-deferred')
+  assert.equal(deferred.rawVerdict, undefined)
+  assert.equal(f.calls.prompt.length, 1, 'do not prompt in the same call that discovers the ended prior window')
+  const key = 'executor:' + f.target.id + '@' + fs.realpathSync(f.targetPath)
+  const closed = f.service.relation(key).turns.at(-1)
+  assert.equal(closed.requestId, firstRequestId)
+  assert.equal(closed.status, 'unverified')
+  for (let index = 0; index < 3; index += 1) {
+    const next = await f.service.observe(changed, { timeoutMs: 100, pollMs: 2 })
+    assert.notEqual(next.reason, 'supervisor-context-changed-deferred')
+  }
+  assert.equal(f.calls.prompt.length, 4)
+  assert.notEqual(f.calls.prompt[1].requestId, firstRequestId)
+  assert.ok(!f.calls.prompt.slice(1).some(call => call.requestId === firstRequestId))
+})
+
+test('prompt abort followed by throw performs no history read after the signal aborted', async t => {
+  const f = makeFixture()
+  t.after(() => fs.rmSync(f.root, { recursive: true, force: true }))
+  const ext = new AbortController()
+  const baseEvents = f.controller.events.bind(f.controller)
+  let promptAborted = false
+  let readsAfterAbort = 0
+  f.controller.events = async (...args) => {
+    if (promptAborted) readsAfterAbort += 1
+    return baseEvents(...args)
+  }
+  f.controller.prompt = async (request, signal) => {
+    f.calls.prompt.push(clone(request))
+    return new Promise((resolve, reject) => signal.addEventListener('abort', () => {
+      promptAborted = true
+      reject(signal.reason ?? new Error('aborted'))
+    }, { once: true }))
+  }
+  setTimeout(() => ext.abort(new Error('caller-cancel')), 15)
+  const result = await f.service.observe(f.target, { timeoutMs: 500, signal: ext.signal, pollMs: 2 })
+  assert.equal(result.status, 'unavailable')
+  assert.equal(result.reason, 'supervisor-aborted')
+  assert.equal(readsAfterAbort, 0, 'aborted prompt must not trigger an extra out-of-budget events read')
 })

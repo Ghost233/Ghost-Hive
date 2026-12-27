@@ -6,7 +6,7 @@
 // to a normal verdict.
 import fs from 'node:fs'
 import path from 'node:path'
-import { randomUUID } from 'node:crypto'
+import { randomUUID, createHash } from 'node:crypto'
 import { readSessionEvents } from './execution.js'
 import { roleSkillPrompt } from './role-skills.js'
 import { discoverReadEvidence, inspectFileReadEvidence } from './file-read-evidence.js'
@@ -36,11 +36,13 @@ export function openSupervisionSessionStore(filePath) {
   return { filePath, load, save }
 }
 
+const hashText = value => createHash('sha256').update(String(value)).digest('hex')
+
 function rememberTurn(relation, turn) {
   relation.updatedAt = turn.at
   relation.lastTurn = turn
   const previous = relation.turns.at(-1)
-  if (previous?.reason === 'supervisor-turn-pending' && previous.requestId === turn.requestId) relation.turns[relation.turns.length - 1] = turn
+  if (previous?.requestId === turn.requestId) relation.turns[relation.turns.length - 1] = turn
   else relation.turns.push(turn)
   if (relation.turns.length > MAX_REMEMBERED_TURNS) relation.turns = relation.turns.slice(-MAX_REMEMBERED_TURNS)
 }
@@ -248,8 +250,38 @@ export function createSupervisionSessionService({ stateDir, services, store = nu
     relationStore.save(next)
   }
 
-  async function eventsOf(controller, sessionId, timeout = timeoutMs) {
-    return readSessionEvents(controller, sessionId, signalFor(timeout))
+  async function eventsOf(controller, sessionId, signal = signalFor(timeoutMs)) {
+    return readSessionEvents(controller, sessionId, signal)
+  }
+
+  // One exact native user/message anchors the turn window; nothing before it or
+  // after its matching turn/end (or after a newer turn/start) grounds its verdict.
+  function findRequestWindow(events, { requestId: id, baselineSeq, promptText = null, promptHash = null, allowTurnStart = false }) {
+    const messageIndex = events.findIndex(event => {
+      if (event.type !== 'user/message' || !Number.isSafeInteger(event.seq) || event.seq <= baselineSeq) return false
+      const data = event.data
+      if (data?.source?.kind !== 'user' || data.source.rpcId !== id) return false
+      if (!Array.isArray(data.content) || data.content.length !== 1 || data.content[0]?.type !== 'text') return false
+      if (promptHash !== null) return hashText(data.content[0].text) === promptHash
+      return promptText !== null ? data.content[0].text === promptText : data.content[0].text.startsWith('[HIVE-SUPERVISION]\n')
+    })
+    const afterSeq = events.reduce((max, event) => Number.isSafeInteger(event.seq) && event.seq > baselineSeq ? Math.max(max, event.seq) : max, baselineSeq)
+    const hasRpcMessage = events.some(event => event.type === 'user/message' && Number.isSafeInteger(event.seq) && event.seq > baselineSeq && event.data?.source?.rpcId === id)
+    const hasOtherUserMessage = events.some(event => event.type === 'user/message' && Number.isSafeInteger(event.seq) && event.seq > baselineSeq && event.data?.source?.rpcId !== id)
+    let startIndex = messageIndex
+    if (startIndex < 0 && allowTurnStart && !hasRpcMessage && !hasOtherUserMessage) startIndex = events.findIndex(event => event.type === 'turn/start' && Number.isSafeInteger(event.seq) && event.seq > baselineSeq)
+    if (startIndex < 0) return { message: null, endIndex: -1, events: [], afterSeq }
+    const message = messageIndex >= 0 ? events[messageIndex] : null
+    let turn = null
+    for (let index = startIndex; index >= 0; index -= 1) {
+      if (events[index].type === 'turn/start') { turn = events[index].data?.turn ?? null; break }
+    }
+    let endIndex = -1
+    for (let index = startIndex + 1; index < events.length; index += 1) {
+      if (events[index].type === 'turn/start') break
+      if (events[index].type === 'turn/end' && (turn === null || events[index].data?.turn === turn)) { endIndex = index; break }
+    }
+    return { message, endIndex, events: endIndex < 0 ? [] : events.slice(startIndex + 1, endIndex + 1), afterSeq }
   }
 
   const inFlight = new Map()
@@ -276,6 +308,11 @@ export function createSupervisionSessionService({ stateDir, services, store = nu
     if (!FORMAL_SUPERVISION_ROLES.includes(target.role)) return { status: 'unavailable', reason: 'unsupported-supervision-role', at }
     if (!target.requirement || typeof target.requirement !== 'object' || typeof target.requirement.text !== 'string' || target.requirement.text.trim() === '' || typeof target.requirement.source !== 'string' || target.requirement.source.trim() === '') return { status: 'unavailable', reason: 'trusted-requirement-missing', at, prompted: false }
     const turnTimeoutMs = Number.isSafeInteger(options.timeoutMs) && options.timeoutMs > 0 ? options.timeoutMs : timeoutMs
+    const externalSignal = options.signal && typeof options.signal.aborted === 'boolean' ? options.signal : null
+    const deadline = Date.now() + turnTimeoutMs
+    const timeoutSignal = typeof AbortSignal?.timeout === 'function' ? AbortSignal.timeout(turnTimeoutMs) : signalFor(turnTimeoutMs)
+    const signal = externalSignal && typeof AbortSignal?.any === 'function' ? AbortSignal.any([externalSignal, timeoutSignal]) : timeoutSignal
+    if (externalSignal?.aborted) return { status: 'unavailable', reason: 'supervisor-aborted', at, prompted: false }
     const s = native()
     const controller = s.sessionController
     const registry = s.workspaceRegistry
@@ -336,55 +373,154 @@ export function createSupervisionSessionService({ stateDir, services, store = nu
       const agentSessionId = agent.session?.id ?? agent.sessionId ?? agent.id ?? null
       if (agentSessionId !== sessionId) return { status: 'unavailable', reason: 'supervisor-agent-identity-mismatch', sessionId, at }
       if (typeof agent.status === 'string' && agent.status !== 'idle') return { status: 'unavailable', reason: 'supervisor-busy', sessionId, agentStatus: agent.status, at }
-      const before = await eventsOf(controller, sessionId)
-      const endCount = before.filter(event => event.type === 'turn/end').length
-      const baselineSeq = before.reduce((max, event) => Number.isSafeInteger(event.seq) ? Math.max(max, event.seq) : max, 0)
+      const before = await eventsOf(controller, sessionId, signal)
+      let baselineSeq = before.reduce((max, event) => Number.isSafeInteger(event.seq) ? Math.max(max, event.seq) : max, 0)
       const previousStatus = relation.turns.at(-1)?.status
       const continuation = relation.turns.length > 0 || options.followUp === true
       const promptText = buildSupervisionPrompt({ target, continuation, previousStatus, candidates })
-      const request = requestId()
-      let receipt
-      try { receipt = await controller.prompt({ requestId: request, sessionId, mode: 'queue', content: [{ type: 'text', text: promptText }] }, signalFor(turnTimeoutMs)) } catch (error) {
-        return { status: 'unavailable', reason: 'supervisor-prompt-failed', detail: String(error?.message ?? error).slice(0, 300), sessionId, reused: !created, at }
-      }
-      if (receipt?.accepted !== true) return { status: 'unavailable', reason: 'supervisor-prompt-rejected', sessionId, reused: !created, at }
-      const deadline = Date.now() + turnTimeoutMs
-      let fresh = []
+      let promptHash = hashText(promptText)
+      const targetHash = hashText(JSON.stringify({ sessionId: target.sessionId ?? null, requirement: promptRequirement(target), evidenceContext: target.evidenceContext ?? null, candidatePaths: candidates.map(item => item.path) }))
+      let request = requestId()
+      let all = before
+      let message = null
       let ended = false
-      let recorded = false
-      while (true) {
-        const all = await eventsOf(controller, sessionId)
-        fresh = all.filter(event => Number.isSafeInteger(event.seq) && event.seq > baselineSeq)
-        // Keep the observed request window even if the host stops before the turn ends.
-        if (!recorded) {
-          const message = fresh.find(event => event.type === 'user/message' && event.data?.source?.kind === 'user'
-            && event.data.source.rpcId === request && event.data.content?.length === 1
-            && event.data.content[0]?.type === 'text' && event.data.content[0].text === promptText)
-          if (message) {
-            persist(next => rememberTurn(next.relations[key], {
-              at, requestId: request, status: 'unverified', reason: 'supervisor-turn-pending', compressed: false,
-              supervisorBaselineSeq: baselineSeq, supervisorAfterSeq: message.seq,
-            }))
-            recorded = true
+      let accepted = false
+      let turnAt = at
+      let window = null
+      const recordWindow = extra => persist(next => {
+        const saved = next.relations[key]
+        if (saved) rememberTurn(saved, {
+          at: turnAt, requestId: request, status: 'unverified', reason: 'supervisor-turn-pending', compressed: false, promptHash, targetHash, promptAccepted: accepted,
+          supervisorBaselineSeq: baselineSeq, supervisorAfterSeq: baselineSeq, ...extra,
+        })
+      })
+
+      // Recover an unfinished window from a prior client timeout / read failure.
+      // Native user/message bound to original prompt+target hash and its own turn/end
+      // decide; never adopt a stale-context verdict or prompt an accepted window twice.
+      const prior = relationStore.load().relations[key]?.turns.at(-1) ?? null
+      let resumePriorWindow = false
+      if (prior && Number.isSafeInteger(prior.supervisorBaselineSeq) && (prior.status === 'timeout' || prior.reason === 'supervisor-turn-pending' || prior.reason === 'supervisor-aborted')) {
+        const contextMismatch = typeof prior.targetHash === 'string' && prior.targetHash !== targetHash
+        if (contextMismatch) {
+          const priorWindow = findRequestWindow(before, { requestId: prior.requestId, baselineSeq: prior.supervisorBaselineSeq, promptHash: prior.promptHash ?? null, allowTurnStart: prior.promptAccepted === true })
+          request = prior.requestId
+          baselineSeq = prior.supervisorBaselineSeq
+          turnAt = prior.at ?? at
+          // Match the native prior window first. An ended turn closes as an
+          // unadopted terminal record (outside recovery reasons) so the next
+          // observe can send a fresh requestId; an unfinished/unproven window
+          // keeps its pending recovery marker and is never re-delivered.
+          recordWindow({
+            reason: priorWindow.endIndex >= 0 ? 'supervisor-context-changed-deferred' : 'supervisor-turn-pending',
+            promptHash: prior.promptHash ?? promptHash,
+            targetHash: prior.targetHash ?? targetHash,
+            promptAccepted: true,
+            supervisorAfterSeq: Math.max(priorWindow.afterSeq, prior.supervisorAfterSeq ?? baselineSeq),
+          })
+          return { status: 'unverified', reason: 'supervisor-context-changed-deferred', sessionId, reused: !created, at, prompted: false }
+        }
+        const candidate = findRequestWindow(before, { requestId: prior.requestId, baselineSeq: prior.supervisorBaselineSeq, promptHash: prior.promptHash ?? null, allowTurnStart: prior.promptAccepted === true })
+        const candidateEndKind = candidate.endIndex >= 0 ? before[candidate.endIndex]?.data?.reason?.kind : undefined
+        if (candidate.endIndex >= 0 && (!candidateEndKind || candidateEndKind === 'completed')) {
+          request = prior.requestId
+          baselineSeq = prior.supervisorBaselineSeq
+          turnAt = prior.at ?? at
+          message = candidate.message
+          promptHash = prior.promptHash ?? promptHash
+          window = candidate
+          ended = true
+          accepted = true
+        } else if (candidate.endIndex < 0 && (prior.promptAccepted === true || Boolean(candidate.message))) {
+          request = prior.requestId
+          baselineSeq = prior.supervisorBaselineSeq
+          turnAt = prior.at ?? at
+          message = candidate.message
+          promptHash = prior.promptHash ?? promptHash
+          window = candidate
+          accepted = true
+          resumePriorWindow = true
+          recordWindow({ promptAccepted: true, supervisorAfterSeq: Math.max(candidate.afterSeq, candidate.message?.seq ?? baselineSeq) })
+        }
+      }
+
+      if (!ended) {
+        let promptThrew = false
+        if (!resumePriorWindow) try {
+          const receipt = await controller.prompt({ requestId: request, sessionId, mode: 'queue', content: [{ type: 'text', text: promptText }] }, signal)
+          accepted = receipt?.accepted === true
+          if (!accepted) {
+            const reason = externalSignal?.aborted ? 'supervisor-aborted' : timeoutSignal.aborted ? 'supervisor-turn-timeout' : 'supervisor-prompt-rejected'
+            recordWindow({ status: 'unavailable', reason })
+            return { status: 'unavailable', reason, sessionId, reused: !created, at, prompted: false }
+          }
+        } catch (error) {
+          promptThrew = true
+        }
+
+        if (promptThrew) {
+          if (signal.aborted) {
+            // Budget expiry / abort: never read past the budget or open a grace
+            // window. Keep the last known cursor; next observe recovers from it.
+            window = { message: null, endIndex: -1, events: [], afterSeq: baselineSeq }
+            recordWindow({ status: externalSignal?.aborted ? 'unavailable' : 'timeout', reason: externalSignal?.aborted ? 'supervisor-aborted' : 'supervisor-turn-timeout', supervisorAfterSeq: baselineSeq })
+          } else {
+            try { all = await eventsOf(controller, sessionId, signal) } catch { /* keep last known events */ }
+            const found = findRequestWindow(all, { requestId: request, baselineSeq, promptHash, allowTurnStart: accepted && !promptThrew })
+            window = found
+            if (found.message) {
+              message = found.message
+              recordWindow({ supervisorAfterSeq: message.seq })
+            } else {
+              recordWindow()
+            }
+            if (found.endIndex >= 0) ended = true
           }
         }
-        if (fresh.filter(event => event.type === 'turn/end').length > 0 && all.filter(event => event.type === 'turn/end').length > endCount) { ended = true; break }
-        if (Date.now() >= deadline) break
-        await sleep(Math.max(1, Math.min(pollMs, deadline - Date.now())))
+
+        while (!ended && !externalSignal?.aborted && !signal.aborted && Date.now() < deadline) {
+          let readFailed = false
+          try {
+            all = await eventsOf(controller, sessionId, signal)
+          } catch (error) {
+            readFailed = true
+            if (externalSignal?.aborted) break
+            // A confirmed request window survives transient history read errors
+            // without losing its durable trace or re-sending the prompt.
+            if (message) return { status: 'unavailable', reason: 'supervisor-session-error', detail: String(error?.message ?? error).slice(0, 300), sessionId, reused: !created, at, prompted: true }
+            recordWindow()
+          }
+          if (!readFailed) {
+            window = findRequestWindow(all, { requestId: request, baselineSeq, promptHash, allowTurnStart: accepted && !promptThrew })
+            if (window.message && !message) {
+              message = window.message
+              recordWindow({ supervisorAfterSeq: message.seq })
+            }
+            if (window.endIndex >= 0) { ended = true; break }
+          }
+          if (Date.now() >= deadline || signal.aborted) break
+          await sleep(Math.max(1, Math.min(pollMs, deadline - Date.now())))
+        }
+        if (!window) window = findRequestWindow(all, { requestId: request, baselineSeq, promptHash, allowTurnStart: accepted && !promptThrew })
       }
-      const endKind = fresh.find(event => event.type === 'turn/end')?.data?.reason?.kind
+
+      if (externalSignal?.aborted) {
+        recordWindow({ status: 'unavailable', reason: 'supervisor-aborted', supervisorAfterSeq: window.afterSeq })
+        return { status: 'unavailable', reason: 'supervisor-aborted', sessionId, reused: !created, at, prompted: accepted || Boolean(message) }
+      }
+      const endKind = ended && window.endIndex >= 0 ? all[window.endIndex]?.data?.reason?.kind : undefined
       if (!ended || (endKind && endKind !== 'completed')) {
         const reason = ended ? 'supervisor-turn-' + endKind : 'supervisor-turn-timeout'
-        const supervisorAfterSeq = fresh.reduce((max, event) => Math.max(max, event.seq), baselineSeq)
         persist(next => rememberTurn(next.relations[key], {
-          at, requestId: request, status: ended ? 'unavailable' : 'timeout', reason, compressed: false,
-          supervisorBaselineSeq: baselineSeq, supervisorAfterSeq,
+          at: turnAt, requestId: request, status: ended ? 'unavailable' : 'timeout', reason, compressed: false, promptHash, targetHash, promptAccepted: accepted || Boolean(message),
+          supervisorBaselineSeq: baselineSeq, supervisorAfterSeq: Math.max(window.afterSeq, message?.seq ?? baselineSeq),
         }))
-        return { status: 'unavailable', reason, sessionId, reused: !created, at, prompted: true }
+        return { status: 'unavailable', reason, sessionId, reused: !created, at, prompted: accepted || Boolean(message) }
       }
-      const assistantText = fresh.filter(event => event.type === 'assistant/message').map(event => messageText(event.data?.message ?? event.data)).filter(Boolean).join('\n').slice(-MAX_RESPONSE_CHARS)
+      const windowEvents = window.events
+      const assistantText = windowEvents.filter(event => event.type === 'assistant/message').map(event => messageText(event.data?.message ?? event.data)).filter(Boolean).join('\n').slice(-MAX_RESPONSE_CHARS)
       const parsed = parseSupervisionReply(assistantText, previousStatus)
-      const verified = inspectFileReadEvidence(fresh, targetPath, candidates)
+      const verified = inspectFileReadEvidence(windowEvents, targetPath, candidates)
       const evidence = verified
       const pathViolation = verified.pathViolation
       let status = 'unverified'
@@ -402,24 +538,24 @@ export function createSupervisionSessionService({ stateDir, services, store = nu
       let beforeSnapshot = null
       let compression = { compacted: false, agentSessionId: sessionId, error: null, compactionId: null, startSeq: null, summarySeq: null, endSeq: null }
       try {
-        targetBeforeCompaction = target.sessionId ? await eventsOf(controller, target.sessionId) : []
+        targetBeforeCompaction = target.sessionId ? await eventsOf(controller, target.sessionId, signal) : []
         beforeSnapshot = JSON.stringify(targetBeforeCompaction)
         const engine = s.compaction ?? s.get?.('compaction') ?? null
         if (!engine || typeof engine.compactNow !== 'function') {
           compression.error = 'native-compaction-unavailable'
         } else {
-          const result = await engine.compactNow(agent, signalFor(turnTimeoutMs))
+          const result = await engine.compactNow(agent, signal)
           if (result && Number.isSafeInteger(result.startSeq) && Number.isSafeInteger(result.summarySeq) && Number.isSafeInteger(result.endSeq)) {
             compression = { compacted: true, agentSessionId: sessionId, error: null, compactionId: result.compactionId ?? null, startSeq: result.startSeq, summarySeq: result.summarySeq, endSeq: result.endSeq, shadowedSeqs: Array.isArray(result.shadowedSeqs) ? result.shadowedSeqs : [] }
           } else compression.error = 'native-compaction-returned-no-result'
         }
-        targetAfterCompaction = target.sessionId ? await eventsOf(controller, target.sessionId) : []
+        targetAfterCompaction = target.sessionId ? await eventsOf(controller, target.sessionId, signal) : []
       } catch (error) {
         compression.error = String(error?.message ?? error).slice(0, 300)
-        try { targetAfterCompaction = target.sessionId ? await eventsOf(controller, target.sessionId) : [] }
+        try { targetAfterCompaction = target.sessionId ? await eventsOf(controller, target.sessionId, signal) : [] }
         catch { targetAfterCompaction = null }
       }
-      const after = await eventsOf(controller, sessionId)
+      const after = await eventsOf(controller, sessionId, signal).catch(() => all)
       const compactionObserved = compression.compacted && after.some(event => event.type === 'compaction/end' && event.seq === compression.endSeq)
       if (compression.compacted && !compactionObserved) { compression.compacted = false; compression.error = 'native-compaction-end-not-observed' }
       // Only identical snapshots authorize a verdict. An active target may have
@@ -438,7 +574,7 @@ export function createSupervisionSessionService({ stateDir, services, store = nu
         status = 'unverified'
         reason = 'target-history-unavailable-after-compaction'
       } else if (!compression.compacted || !compactionObserved) { status = 'unverified'; reason = 'supervisor-compaction-unverified' }
-      const turn = { at, requestId: request, continuation, rawVerdict: parsed.verdict, classification: status === 'unverified' ? (parsed.verdict ?? null) : status, status, reason, response: assistantText, evidence, targetUnchangedDuringCompaction: targetUnchanged, compression, supervisorBaselineSeq: baselineSeq, supervisorAfterSeq: after.reduce((max, event) => Number.isSafeInteger(event.seq) ? Math.max(max, event.seq) : max, 0), targetBeforeSeq: targetBeforeCompaction?.at(-1)?.seq ?? null, targetAfterSeq: targetAfterCompaction?.at(-1)?.seq ?? null }
+      const turn = { at: turnAt, requestId: request, promptHash, targetHash, continuation, rawVerdict: parsed.verdict, classification: status === 'unverified' ? (parsed.verdict ?? null) : status, status, reason, response: assistantText, evidence, targetUnchangedDuringCompaction: targetUnchanged, compression, supervisorBaselineSeq: baselineSeq, supervisorAfterSeq: after.reduce((max, event) => Number.isSafeInteger(event.seq) ? Math.max(max, event.seq) : max, 0), targetBeforeSeq: targetBeforeCompaction?.at(-1)?.seq ?? null, targetAfterSeq: targetAfterCompaction?.at(-1)?.seq ?? null }
       persist(next => {
         const saved = next.relations[key]
         rememberTurn(saved, turn)

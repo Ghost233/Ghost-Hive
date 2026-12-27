@@ -797,6 +797,30 @@ test('positive control: real persisted store APIs roundtrip through loadEvidence
   })
 })
 
+test('observation-partial marker fails closed via storeErrors until removed after recovery', () => {
+  withRealBundle((_, dir) => {
+    const partialPath = path.join(dir, 'observation-partial.json')
+    const check = () => verifyH217Evidence(loadEvidenceBundleFromDir(dir))
+    assert.equal(check().ok, true)
+
+    fs.writeFileSync(partialPath, JSON.stringify({ at: '2026-12-27T04:00:00.000Z', errors: [{ sessionId: 'child', message: 'events down' }], summary: [], events: [] }))
+    const marked = check()
+    assert.equal(marked.ok, false)
+    assert.equal(marked.failures.some(f => f.code === 'PERSISTED_STORE_INVALID' && JSON.stringify(f).includes('observation-partial.json')), true)
+
+    for (const corrupt of ['{"errors":[', '{}', 'null']) {
+      fs.writeFileSync(partialPath, corrupt)
+      const rejected = check()
+      assert.equal(rejected.ok, false, corrupt)
+      assert.equal(rejected.failures.some(f => f.code === 'PERSISTED_STORE_INVALID' && JSON.stringify(f).includes('observation-partial.json')), true)
+    }
+
+    fs.rmSync(partialPath)
+    const recovered = check()
+    assert.equal(recovered.ok, true, JSON.stringify(recovered.failures, null, 2))
+  })
+})
+
 test('only an exact delivered Hive consultation with a prior native inbox entry is internal', () => {
   withRealBundle(bundle => {
     const ownerSessionId = 'owner-1'

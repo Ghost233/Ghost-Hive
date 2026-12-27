@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import fs from 'node:fs'
+import path from 'node:path'
 
 const entry = fileURLToPath(new URL('../../scripts/h217-live/launch.mjs', import.meta.url))
 test('live fixture requires an explicit mode before creating a profile or starting models', () => {
@@ -76,6 +77,40 @@ test('observation keeps direct child histories, page addresses and child state i
   await assert.rejects(observeSessions(ctl, () => AbortSignal.timeout(1000)), /parent/)
 })
 
+test('observation continues after single-session read or state failures and returns partial evidence with errors', async () => {
+  const { observeSessions } = await import('../../scripts/h217-live/probe/index.js')
+  const items = [
+    { sessionId: 'manager' },
+    { sessionId: 'child-read-fail', origin: 'subagent', parentSessionId: 'manager' },
+    { sessionId: 'exec-state-fail' },
+    { sessionId: 'other-child', origin: 'subagent', parentSessionId: 'manager' },
+  ]
+  const addresses = []
+  const ctl = {
+    list: async () => ({ items }),
+    events: async ({ address }) => {
+      addresses.push(address)
+      if ((address.sessionId ?? address.childSessionId) === 'child-read-fail') throw Error('subagent descriptor is unavailable')
+      return { records: [{ type: 'event', event: { seq: 3, type: 'turn/end' } }], hasMore: false }
+    },
+    state: async ({ sessionId }) => {
+      if (sessionId === 'exec-state-fail') throw Error('state unavailable')
+      return { running: false, cursor: 3, queue: [], pendingInput: [] }
+    },
+  }
+  const result = await observeSessions(ctl, () => AbortSignal.timeout(1000))
+  assert.deepEqual(result.errors, [
+    { sessionId: 'child-read-fail', message: 'subagent descriptor is unavailable' },
+    { sessionId: 'exec-state-fail', message: 'state unavailable' },
+  ])
+  assert.deepEqual(result.summary.map(row => row.sessionId), ['manager', 'other-child'])
+  assert.deepEqual(result.events.map(e => [e.sessionId, e.seq]), [['manager', 3], ['other-child', 3]])
+  assert.deepEqual(addresses.filter(a => a.kind === 'subagent'), [
+    { kind: 'subagent', parentSessionId: 'manager', childSessionId: 'child-read-fail', mode: 'unknown' },
+    { kind: 'subagent', parentSessionId: 'manager', childSessionId: 'other-child', mode: 'unknown' },
+  ])
+})
+
 test('stop waits for fresh, idle, unchanged sessions including the accepted manager', async () => {
   const { confirmIdle } = await import('../../scripts/h217-live/probe/index.js')
   const row = { sessionId: 'manager', running: false, workCount: 0, pendingCount: 0, seq: 7, cursor: 7 }
@@ -146,4 +181,217 @@ test('only an actual first review message samples manager state, without copying
   message.data.content[0].text = message.data.content[0].text.replace('round=1', 'round=2')
   assert.equal(await observe(message), undefined)
   assert.equal(reads, 1)
+})
+
+async function makeProbeHarness(t, mode) {
+  const base = fs.mkdtempSync('/tmp/hive217-live-')
+  const root = path.join(base, 'trial')
+  const workspace = Object.fromEntries(['fixture-org/coord', 'fixture-org/repo-a', 'fixture-org/repo-b'].map(slug => {
+    const dir = path.join(root, 'workspace', slug.split('/')[1])
+    fs.mkdirSync(dir, { recursive: true })
+    return [slug, dir]
+  }))
+  const manifest = {
+    checkouts: workspace,
+    nativeEventsPath: path.join(root, 'native-events.jsonl'),
+    stateDir: path.join(root, 'state'),
+  }
+  fs.writeFileSync(path.join(root, 'fixture-manifest.json'), JSON.stringify(manifest))
+
+  const prevRoot = process.env.H217_ROOT, prevMode = process.env.H217_MODE
+  process.env.H217_ROOT = root
+  process.env.H217_MODE = mode
+  t.after(() => {
+    if (prevRoot === undefined) delete process.env.H217_ROOT; else process.env.H217_ROOT = prevRoot
+    if (prevMode === undefined) delete process.env.H217_MODE; else process.env.H217_MODE = prevMode
+    fs.rmSync(base, { recursive: true, force: true })
+  })
+
+  const acks = []
+  const realWriteSync = fs.writeSync.bind(fs)
+  t.mock.method(fs, 'writeSync', (fd, data, ...rest) => {
+    if (fd === 3) { acks.push(String(data)); return String(data).length }
+    return realWriteSync(fd, data, ...rest)
+  })
+  const timeoutFns = [], intervalFns = []
+  t.mock.method(globalThis, 'setTimeout', fn => { timeoutFns.push(fn); return 1 })
+  t.mock.method(globalThis, 'setInterval', fn => { intervalFns.push(fn); return 2 })
+
+  const items = [{ sessionId: 'manager' }, { sessionId: 'child', origin: 'subagent', parentSessionId: 'manager' }, { sessionId: 'other' }]
+  const seqs = { manager: 1, child: 1, other: 1 }
+  const failEvents = new Set(), failState = new Set(), runningIds = new Set(), listErrors = []
+  let promptCount = 0
+  const ctl = {
+    list: async () => { if (listErrors.length) throw Error(listErrors[0]); return { items } },
+    prompt: async () => { promptCount++; return { accepted: true } },
+    events: async ({ address, beforeSeq }) => {
+      const id = address.sessionId ?? address.childSessionId
+      if (failEvents.has(id)) throw Error('events down for ' + id)
+      const events = beforeSeq === undefined ? [{ seq: seqs[id], type: 'turn/end' }] : []
+      return { records: events.map(event => ({ type: 'event', event })), hasMore: false }
+    },
+    state: async ({ sessionId }) => {
+      if (failState.has(sessionId)) throw Error('state down for ' + sessionId)
+      return { running: runningIds.has(sessionId), cursor: seqs[sessionId], queue: [], pendingInput: [] }
+    },
+  }
+  const remote = {
+    createSpace: async () => ({ space: { id: 'space-1' } }),
+    enableMultiRepo: async () => {},
+    bindWorkspace: async () => {},
+    startAuthorizationStore: { setMode() {}, addAllow() {}, setForbidden() {} },
+    modelSettings: { setGlobal() {} },
+    setCapacityDefault: async () => {},
+    managerChat: async () => ({ sessionId: 'manager' }),
+    capacity: () => ({ seats: 2 }),
+  }
+  const { apply } = await import('../../scripts/h217-live/probe/index.js')
+  apply({
+    on() {},
+    tools: { guard() {} },
+    effect(fn) { fn() },
+    hiveRemote: remote,
+    sessionController: ctl,
+    workspaceRegistry: { create: async () => ({ id: 'ws' }) },
+    sessions: { get: () => ({}) },
+    permissionPresets: { current: () => 'workspace-write' },
+    get: name => name === 'compaction' ? { compactNow() {} } : null,
+  })
+  return {
+    root, manifest, acks, remote,
+    runTimeout: () => timeoutFns[0](),
+    runInterval: () => intervalFns[0](),
+    seqs, failEvents, failState, runningIds, listErrors,
+    observedPath: path.join(root, 'observed.json'),
+    partialPath: path.join(root, 'observation-partial.json'),
+    promptCount: () => promptCount,
+  }
+}
+
+test('live rounds keep last complete snapshot on partial failure, never confirm idle, and recover cleanly', async t => {
+  const h = await makeProbeHarness(t, '--live')
+  await h.runTimeout()
+  assert.ok(fs.existsSync(path.join(h.root, 'accepted.json')))
+  await h.runInterval()
+
+  const snapBefore = fs.readFileSync(h.observedPath, 'utf8')
+  const eventsBefore = fs.readFileSync(h.manifest.nativeEventsPath, 'utf8')
+  assert.equal(JSON.parse(snapBefore).length, 3)
+
+  fs.writeFileSync(path.join(h.root, 'stop'), '')
+  h.failEvents.add('child')
+  h.failState.add('other')
+  h.seqs.manager = 2
+  await h.runInterval()
+
+  assert.equal(fs.readFileSync(h.observedPath, 'utf8'), snapBefore)
+  assert.equal(fs.readFileSync(h.manifest.nativeEventsPath, 'utf8'), eventsBefore)
+  assert.deepEqual(h.acks, [])
+  assert.equal(fs.readFileSync(path.join(h.root, 'steps.log'), 'utf8').includes('idle after stop request'), false)
+
+  const partial = JSON.parse(fs.readFileSync(h.partialPath, 'utf8'))
+  assert.deepEqual(partial.errors, [
+    { sessionId: 'child', message: 'events down for child' },
+    { sessionId: 'other', message: 'state down for other' },
+  ])
+  assert.deepEqual(partial.summary.map(row => row.sessionId), ['manager'])
+  assert.deepEqual(partial.events.map(e => [e.sessionId, e.seq]), [['manager', 2]])
+  assert.equal(h.promptCount(), 1)
+
+  h.failEvents.clear()
+  h.failState.clear()
+  h.seqs.child = 2
+  h.seqs.other = 2
+
+  const workingCapacity = h.remote.capacity
+  h.remote.capacity = () => { throw Error('capacity write fail') }
+  await h.runInterval()
+  assert.equal(fs.existsSync(h.partialPath), true)
+  assert.deepEqual(h.acks, [])
+  assert.ok(fs.readFileSync(path.join(h.root, 'steps.log'), 'utf8').includes('observe capacity write fail'))
+  h.remote.capacity = workingCapacity
+
+  await h.runInterval()
+
+  assert.equal(fs.existsSync(h.partialPath), false)
+  assert.deepEqual(JSON.parse(fs.readFileSync(h.observedPath, 'utf8')).map(row => [row.sessionId, row.seq]),
+    [['manager', 2], ['child', 2], ['other', 2]])
+  assert.notEqual(fs.readFileSync(h.manifest.nativeEventsPath, 'utf8'), eventsBefore)
+  assert.deepEqual(h.acks, ['S'])
+  assert.equal(h.promptCount(), 1)
+})
+
+test('live list failure after complete round writes failure marker without overwriting detailed partial and recovers', async t => {
+  const h = await makeProbeHarness(t, '--live')
+  await h.runTimeout()
+  await h.runInterval()
+  assert.equal(fs.existsSync(h.partialPath), false)
+
+  h.listErrors.push('list unavailable')
+  await h.runInterval()
+  const fromListError = JSON.parse(fs.readFileSync(h.partialPath, 'utf8'))
+  assert.equal(fromListError.errors.length, 1)
+  assert.equal(fromListError.errors[0].message, 'list unavailable')
+  assert.deepEqual(h.acks, [])
+  assert.ok(fs.readFileSync(path.join(h.root, 'steps.log'), 'utf8').includes('observe list unavailable'))
+
+  h.listErrors.length = 0
+  h.failState.add('child')
+  await h.runInterval()
+  const detailedBefore = fs.readFileSync(h.partialPath, 'utf8')
+  assert.deepEqual(JSON.parse(detailedBefore).errors.map(e => e.sessionId), ['child'])
+
+  h.listErrors.push('list unavailable again')
+  await h.runInterval()
+  assert.equal(fs.readFileSync(h.partialPath, 'utf8'), detailedBefore)
+
+  h.failState.clear()
+  h.listErrors.length = 0
+  fs.writeFileSync(path.join(h.root, 'stop'), '')
+  await h.runInterval()
+  assert.equal(fs.existsSync(h.partialPath), false)
+  assert.deepEqual(h.acks, ['S'])
+})
+
+test('live capacity failure after complete round writes failure marker while normal non-idle check does not', async t => {
+  const h = await makeProbeHarness(t, '--live')
+  await h.runTimeout()
+  await h.runInterval()
+  assert.equal(fs.existsSync(h.partialPath), false)
+  fs.writeFileSync(path.join(h.root, 'stop'), '')
+
+  h.runningIds.add('manager')
+  await h.runInterval()
+  assert.equal(fs.existsSync(h.partialPath), false)
+  assert.deepEqual(h.acks, [])
+
+  h.runningIds.clear()
+  h.remote.capacity = () => { throw Error('capacity write failed') }
+  await h.runInterval()
+  assert.equal(fs.existsSync(h.partialPath), true)
+  const partial = JSON.parse(fs.readFileSync(h.partialPath, 'utf8'))
+  assert.equal(partial.errors.length, 1)
+  assert.equal(partial.errors[0].message, 'capacity write failed')
+  assert.deepEqual(h.acks, [])
+  assert.ok(fs.readFileSync(path.join(h.root, 'steps.log'), 'utf8').includes('observe capacity write failed'))
+
+  h.remote.capacity = () => ({ seats: 2 })
+  await h.runInterval()
+  assert.equal(fs.existsSync(h.partialPath), false)
+  assert.deepEqual(h.acks, ['S'])
+})
+
+test('host preflight rejects partial observation without writing complete snapshot, host-checked or C', async t => {
+  const h = await makeProbeHarness(t, '--check-host')
+  h.failState.add('child')
+  await h.runTimeout()
+
+  const error = JSON.parse(fs.readFileSync(path.join(h.root, 'error.json'), 'utf8'))
+  assert.equal(error.message, 'Preflight idle observation failed')
+  assert.equal(fs.existsSync(h.observedPath), false)
+  assert.equal(fs.existsSync(h.manifest.nativeEventsPath), false)
+  assert.equal(fs.existsSync(path.join(h.root, 'host-checked.json')), false)
+  assert.deepEqual(h.acks, [])
+  assert.deepEqual(JSON.parse(fs.readFileSync(h.partialPath, 'utf8')).errors,
+    [{ sessionId: 'child', message: 'state down for child' }])
 })

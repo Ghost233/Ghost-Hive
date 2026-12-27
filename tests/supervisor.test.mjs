@@ -5,6 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { openSupervisorStore, superviseIssue, progressSnapshot, diffProgress, buildSupervisionEvidence, buildSupervisionPrompt, supervisionTriggers, semanticFindings, fallbackTargets, consecutiveIncomplete, parseSupervisionSuggestions, verifySuggestions, declaredDependencies, FALLBACK_INTERVAL_MS, LONG_RUN_MS, assessStall, noGainRepeats, buildStallCorrection, stallFindings, stopAutomaticAdvance, reviewIsActive, analyzeStallConfirmation, STALL_CORRECTION_AFTER, STALL_ANALYSIS_AFTER } from '../plugin/dsh-ghost-hive/lib/supervisor.js'
 import { buildInboxSnapshot } from '../plugin/dsh-ghost-hive/lib/inbox.js'
+import { supervisionEvents } from '../plugin/dsh-ghost-hive/lib/events.js'
 import { createSupervisionService } from '../plugin/dsh-ghost-hive/lib/supervision-service.js'
 import { openExecutionStore } from '../plugin/dsh-ghost-hive/lib/execution-store.js'
 
@@ -877,4 +878,195 @@ test('only an explicit current user confirmation authorizes a stall stop', () =>
   assert.equal(analyzeStallConfirmation('看起来可能有点慢 #22', ISSUE_KEY).authorized, false)
   assert.equal(analyzeStallConfirmation('确认停滞并停止自动推进 #99', ISSUE_KEY).authorized, false)
   assert.equal(analyzeStallConfirmation('', ISSUE_KEY).authorized, false)
+})
+
+const COMPACTION_DEFER_REASONS = [
+  'target-history-advanced-during-compaction',
+  'target-history-changed-during-compaction',
+  'target-tests-changed',
+  'supervisor-context-changed-deferred',
+]
+
+function alignedObservation() {
+  return {
+    status: 'aligned', rawVerdict: 'aligned', findings: [], response: 'VERDICT=aligned\nEVIDENCE=read src/feature.js',
+    evidence: { found: ['src/feature.js'], missing: [] },
+    sessionId: 'supervisor-1', reused: true, compression: { compacted: false },
+    targetUnchangedDuringCompaction: true,
+  }
+}
+
+test('compaction target-change unverified defers on the scheduled slot appending a deferred check without touching effective state', async (t) => {
+  for (const reason of COMPACTION_DEFER_REASONS) {
+    const { store } = makeStore(t)
+    const first = await superviseIssue({
+      record: makeRecord(), intake: makeIntake(), config: { enabled: true },
+      observer: { observe: async () => alignedObservation() },
+      targetInput: { target: { id: ISSUE_KEY } },
+      store, llm: null, supervisionSelection: SELECTION, nextDueAt: 1000,
+      now: () => '2026-12-21T10:00:00.000Z',
+    })
+    assert.equal(first.status, 'online')
+    const baseline = store.get(ISSUE_KEY)
+    const scheduledNext = Date.parse('2026-12-21T10:10:00.000Z')
+    const result = await superviseIssue({
+      record: makeRecord({ compaction: { count: 1, lastAt: '2026-12-21T10:04:00.000Z' } }),
+      intake: makeIntake(), config: { enabled: true },
+      observer: { observe: async () => ({ status: 'unverified', reason, sessionId: 'supervisor-1', compression: { compacted: true } }) },
+      targetInput: { target: { id: ISSUE_KEY } },
+      store, llm: null, supervisionSelection: SELECTION, nextDueAt: scheduledNext,
+      now: () => '2026-12-21T10:05:00.000Z',
+    })
+    const entry = store.get(ISSUE_KEY)
+    assert.equal(result.deferred, true, reason + ' must report deferred')
+    assert.equal(entry.status, 'online', reason + ' must not mark the entry offline')
+    assert.equal(entry.nextDueAt, scheduledNext, reason + ' must keep the original scheduled nextDueAt')
+    assert.equal(entry.checks.length, baseline.checks.length + 1, reason + ' appends one check per patrol')
+    assert.deepEqual(entry.checks.at(-1), {
+      at: '2026-12-21T10:05:00.000Z', status: 'deferred', reason, selection: SELECTION,
+    })
+    assert.deepEqual(entry.checks.slice(0, -1), baseline.checks, reason + ' keeps prior effective checks unchanged')
+    assert.equal(entry.lastCheckedAt, baseline.lastCheckedAt)
+    assert.deepEqual(entry.watermark, baseline.watermark, reason + ' must not advance watermark')
+    assert.equal(entry.lastError, null)
+    assert.deepEqual(entry.interruptions ?? [], [], reason + ' must not open an interruption')
+    assert.deepEqual(
+      supervisionEvents(entry).filter(item => item.type === 'supervision-interruption'),
+      [],
+      reason + ' must not emit offline or recovery events',
+    )
+    assert.deepEqual(result.alerts, [])
+  }
+})
+
+test('deferring a compaction target change keeps an existing offline failure and still recovers on a later real check', async (t) => {
+  const { store } = makeStore(t)
+  await superviseIssue({
+    record: makeRecord(), intake: makeIntake(), config: { enabled: true },
+    observer: { observe: async () => ({ status: 'unavailable', reason: 'supervisor-turn-timeout' }) },
+    targetInput: { target: { id: ISSUE_KEY } },
+    store, llm: null, supervisionSelection: SELECTION, nextDueAt: 1000,
+    now: () => '2026-12-21T10:00:00.000Z',
+  })
+  const before = store.get(ISSUE_KEY)
+  assert.equal(before.status, 'unavailable')
+  const beforeEvents = supervisionEvents(before)
+  const scheduledNext = Date.parse('2026-12-21T10:10:00.000Z')
+  for (const [index, reason] of COMPACTION_DEFER_REASONS.entries()) {
+    await superviseIssue({
+      record: makeRecord(), intake: makeIntake(), config: { enabled: true },
+      observer: { observe: async () => ({ status: 'unverified', reason }) },
+      targetInput: { target: { id: ISSUE_KEY } },
+      store, llm: null, supervisionSelection: SELECTION, nextDueAt: scheduledNext + index * 1000,
+      now: () => '2026-12-21T10:0' + (5 + index) + ':00.000Z',
+    })
+  }
+  const deferred = store.get(ISSUE_KEY)
+  assert.equal(deferred.status, 'unavailable')
+  assert.equal(deferred.lastError?.code, 'timeout')
+  assert.deepEqual(deferred.lastError, before.lastError)
+  assert.equal(deferred.checks.length, before.checks.length + COMPACTION_DEFER_REASONS.length)
+  assert.deepEqual(deferred.checks.slice(0, before.checks.length), before.checks)
+  assert.deepEqual(deferred.checks.slice(before.checks.length).map(c => [c.status, c.reason]),
+    COMPACTION_DEFER_REASONS.map(reason => ['deferred', reason]))
+  assert.equal(deferred.lastCheckedAt, before.lastCheckedAt)
+  assert.deepEqual(deferred.interruptions, before.interruptions, 'open interruption is neither closed nor duplicated')
+  assert.deepEqual(deferred.interruption, before.interruption)
+  assert.deepEqual(supervisionEvents(deferred), beforeEvents, 'no recovery event and no duplicate offline event')
+  assert.equal(deferred.nextDueAt, scheduledNext + (COMPACTION_DEFER_REASONS.length - 1) * 1000)
+
+  // Deferring after a real recovery must not mask the recovered conclusion either.
+  await superviseIssue({
+    record: makeRecord(), intake: makeIntake(), config: { enabled: true },
+    observer: { observe: async () => alignedObservation() },
+    targetInput: { target: { id: ISSUE_KEY } },
+    store, llm: null, supervisionSelection: SELECTION, nextDueAt: 2000,
+    now: () => '2026-12-21T10:10:00.000Z',
+  })
+  const recovered = store.get(ISSUE_KEY)
+  assert.equal(recovered.status, 'online')
+  assert.equal(recovered.interruptions.filter(item => item.status === 'open').length, 0)
+  assert.equal(recovered.checks.at(-1).status, 'online')
+  assert.equal(recovered.checks.at(-1).recoveredFrom, 'unavailable')
+  await superviseIssue({
+    record: makeRecord(), intake: makeIntake(), config: { enabled: true },
+    observer: { observe: async () => ({ status: 'unverified', reason: 'target-tests-changed' }) },
+    targetInput: { target: { id: ISSUE_KEY } },
+    store, llm: null, supervisionSelection: SELECTION, nextDueAt: 3000,
+    now: () => '2026-12-21T10:11:00.000Z',
+  })
+  const after = store.get(ISSUE_KEY)
+  assert.equal(after.status, 'online')
+  assert.equal(after.checks.at(-1).status, 'deferred')
+  assert.equal(after.checks.at(-1).reason, 'target-tests-changed')
+  assert.equal(after.checks.findLast(c => c.status !== 'deferred')?.recoveredFrom, 'unavailable')
+  assert.equal(after.interruptions.filter(item => item.status === 'open').length, 0)
+})
+
+test('continuous deferrals beyond MAX_CHECKS stay capped and retain the latest effective check', async (t) => {
+  for (const seed of ['online', 'unavailable']) {
+    const { store } = makeStore(t)
+    await superviseIssue({
+      record: makeRecord(), intake: makeIntake(), config: { enabled: true },
+      observer: { observe: async () => seed === 'online' ? alignedObservation() : ({ status: 'unavailable', reason: 'supervisor-turn-timeout' }) },
+      targetInput: { target: { id: ISSUE_KEY } },
+      store, llm: null, supervisionSelection: SELECTION, nextDueAt: 1000,
+      now: () => '2026-12-21T10:00:00.000Z',
+    })
+    const baseline = store.get(ISSUE_KEY)
+    const baselineEvents = supervisionEvents(baseline)
+    for (let i = 0; i < 26; i += 1) {
+      const reason = COMPACTION_DEFER_REASONS[i % COMPACTION_DEFER_REASONS.length]
+      await superviseIssue({
+        record: makeRecord(), intake: makeIntake(), config: { enabled: true },
+        observer: { observe: async () => ({ status: 'unverified', reason }) },
+        targetInput: { target: { id: ISSUE_KEY } },
+        store, llm: null, supervisionSelection: SELECTION, nextDueAt: 10000 + i,
+        now: () => new Date(Date.parse('2026-12-21T10:01:00.000Z') + i * 1000).toISOString(),
+      })
+      const entry = store.get(ISSUE_KEY)
+      assert.ok(entry.checks.length <= 20, seed + ' round ' + i + ' must respect MAX_CHECKS')
+      assert.equal(entry.status, seed)
+    }
+    const entry = store.get(ISSUE_KEY)
+    assert.equal(entry.checks.length, 20)
+    const effective = entry.checks.filter(c => c.status !== 'deferred')
+    assert.equal(effective.length, 1, seed + ' must retain exactly the latest effective check')
+    assert.equal(effective[0].status, seed)
+    assert.equal(effective[0].at, baseline.checks.at(-1).at)
+    assert.equal(entry.lastCheckedAt, baseline.lastCheckedAt)
+    assert.equal(entry.checks.at(-1).status, 'deferred')
+    assert.deepEqual(supervisionEvents(entry), baselineEvents, '26 deferrals must not add offline or recovery events')
+    assert.equal(entry.nextDueAt, 10025)
+  }
+})
+
+test('other unverified reasons and other statuses with a listed reason still record offline and are not widened', async (t) => {
+  const cases = [
+    { status: 'unverified', reason: 'target-changed' },
+    { status: 'unverified', reason: 'supervisor-compaction-unverified' },
+    { status: 'unverified', reason: 'target-history-advanced-during-compaction-later' },
+    { status: 'unverified', reason: 'target-history-other' },
+    { status: 'unverified', reason: '' },
+    { status: 'unavailable', reason: 'target-tests-changed' },
+    { status: 'unreadable', reason: 'target-tests-changed' },
+    { status: 'unavailable', reason: 'supervisor-context-changed-deferred' },
+    { status: 'unreadable', reason: 'supervisor-context-changed-deferred' },
+    { status: 'unverified', reason: 'supervisor-context-changed-deferred-later' },
+  ]
+  for (const observed of cases) {
+    const { store } = makeStore(t)
+    const result = await superviseIssue({
+      record: makeRecord(), intake: makeIntake(), config: { enabled: true },
+      observer: { observe: async () => ({ ...observed, sessionId: 'supervisor-1' }) },
+      targetInput: { target: { id: ISSUE_KEY } },
+      store, llm: null, supervisionSelection: SELECTION, nextDueAt: 5000,
+      now: () => '2026-12-21T10:05:00.000Z',
+    })
+    const entry = store.get(ISSUE_KEY)
+    assert.equal(result.status, 'unavailable', JSON.stringify(observed))
+    assert.equal(entry.status, 'unavailable', JSON.stringify(observed))
+    assert.equal(entry.checks.at(-1).status, 'unavailable')
+    assert.equal(entry.interruptions.filter(item => item.status === 'open').length, 1, JSON.stringify(observed))
+  }
 })

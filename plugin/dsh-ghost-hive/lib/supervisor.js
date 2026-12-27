@@ -193,6 +193,17 @@ export function openSupervisorStore(filePath) {
       if (!Number.isSafeInteger(nextDueAt) || nextDueAt < 0) throw new Error('dsh-ghost-hive: invalid supervisor next due time')
       return mutate(issueKey, entry => { entry.nextDueAt = nextDueAt })
     },
+    /** Append a deferred check and update the schedule without changing the effective status, watermark or interruptions. */
+    recordDeferral(issueKey, { at, reason, selection = null, nextDueAt = null }) {
+      return mutate(issueKey, entry => {
+        if (Number.isSafeInteger(nextDueAt) && nextDueAt >= 0) entry.nextDueAt = nextDueAt
+        entry.checks.push({ at, status: 'deferred', reason, selection })
+        const lastEffective = entry.checks.findLast(check => check?.status !== 'deferred')
+        let nextChecks = entry.checks.slice(-MAX_CHECKS)
+        if (lastEffective && !nextChecks.includes(lastEffective)) nextChecks = [lastEffective, ...nextChecks.slice(1)]
+        entry.checks = nextChecks
+      })
+    },
     /** Bind the checked target key to its current incumbent session; a replacement rechecks as new information. */
     setTargetSessionId(issueKey, sessionId) {
       if (!isNonEmptyString(sessionId)) return find(issueKey)
@@ -1065,6 +1076,16 @@ export function nextWithSignal(iterator, signal) {
   })
 }
 
+// Only these exact unverified reasons report an external target change while reading or an expired
+// native verdict; defer them to the scheduled slot without recording offline, recovery or correction,
+// while still appending one deferred check record via recordDeferral.
+const COMPACTION_TARGET_DEFER_REASONS = new Set([
+  'target-history-advanced-during-compaction',
+  'target-history-changed-during-compaction',
+  'target-tests-changed',
+  'supervisor-context-changed-deferred',
+])
+
 /**
  * Run one on-demand supervision check for a managed issue through the Host's
  * own LLM service and an explicit supervision model selection, so a change to
@@ -1174,6 +1195,15 @@ export async function superviseIssue({
       const code = reason === 'supervisor-turn-timeout' ? 'timeout'
         : observed.status === 'unreadable' ? 'unreadable'
         : /busy|in-flight/.test(reason) ? 'supervision-busy' : 'supervision-unverified'
+      if (observed.status === 'unverified' && COMPACTION_TARGET_DEFER_REASONS.has(reason)) {
+        store.recordDeferral(issueKey, { at, reason, selection, nextDueAt })
+        return {
+          ok: false, status: 'unavailable', deferred: true, error: null, reason, checkedAt: at,
+          watermark: entry.watermark ?? null, advice: null, changes: [], findings: [],
+          suggestions: [], correction: null, triggers: triggerReasons, alerts: [],
+          interruption: entry.interruption ?? null, stall, native,
+        }
+      }
       return { ...fail({ code, message: ERROR_HINTS[code], reason: reason || null, at }), native }
     }
     if (!isNonEmptyString(observed.response)) return { ...fail({ code: 'invalid-response', message: ERROR_HINTS['invalid-response'], at }), native }
@@ -1267,7 +1297,7 @@ export function summarizeSupervisionStatus({
   const scopedAll = Array.isArray(managedIssueKeys) ? list.filter(item => managedIssueKeys.includes(item?.issueKey)) : list
   const scoped = scopedAll.filter(item => item && item.enabled !== false)
   const matchesSelection = check => check?.selection?.provider === p && check.selection.model === m
-  const lastChecks = scoped.map(item => ({ item, check: item.checks?.at(-1) }))
+  const lastChecks = scoped.map(item => ({ item, check: item.checks?.findLast(check => check?.status !== 'deferred') }))
     .filter(({ item, check }) => matchesSelection(check) && item.status === check.status)
     .sort((a, b) => String(b.check.at ?? '').localeCompare(String(a.check.at ?? '')))
   const latest = lastChecks[0]?.check ?? null

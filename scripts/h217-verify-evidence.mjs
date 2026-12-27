@@ -1430,6 +1430,17 @@ function readGitConfigRemoteUrls(checkouts = {}) {
 
 export function loadEvidenceBundleFromDir(dir) {
   const storeErrors = []
+  const partialPath = path.join(dir, 'observation-partial.json')
+  if (fs.existsSync(partialPath)) {
+    let detail = 'present'
+    try {
+      const marker = JSON.parse(fs.readFileSync(partialPath, 'utf8'))
+      detail = Array.isArray(marker?.errors) ? marker.errors.length + ' session error(s)' : 'malformed marker'
+    } catch (error) {
+      detail = 'corrupt marker: ' + String(error?.message ?? error).slice(0, 120)
+    }
+    storeErrors.push({ file: 'observation-partial.json', message: 'Incomplete observation marker: ' + detail })
+  }
   const manifest = readJsonStrict(path.join(dir, 'fixture-manifest.json'), storeErrors) ?? {}
   const stateDir = manifest.stateDir ?? path.join(dir, 'state')
   const extra = readJsonStrict(path.join(dir, 'evidence.json'), storeErrors) ?? {}
