@@ -1288,8 +1288,8 @@ test('compaction abort or missing receipt takes precedence over file changes dur
       return result
     }
     const result = await f.service.observe(f.target, { signal: ext.signal })
-    assert.equal(result.status, 'unverified')
-    assert.equal(result.reason, 'supervisor-compaction-unverified')
+    assert.equal(result.status, 'unavailable')
+    assert.equal(result.reason, 'supervisor-aborted')
   }
   {
     const f = makeFixture()
@@ -1363,6 +1363,64 @@ test('same-size edits and edits after 16 KiB during compaction defer with bounde
   }
 })
 
+
+test('caller cancellation while compactNow rejects saves supervisor-aborted marker and resumes without re-prompting', async t => {
+  const f = makeFixture()
+  t.after(() => fs.rmSync(f.root, { recursive: true, force: true }))
+  const ext = new AbortController()
+  const nativeCompact = f.services.compaction.compactNow
+  let cancelledCompacts = 0
+  f.services.compaction.compactNow = async (agent, signal) => {
+    cancelledCompacts += 1
+    ext.abort(new Error('caller-cancel-during-compact'))
+    throw signal?.reason ?? new Error('compaction aborted')
+  }
+  const key = 'executor:' + f.target.id + '@' + fs.realpathSync(f.targetPath)
+  const cancelled = await f.service.observe(f.target, { signal: ext.signal })
+  assert.equal(cancelled.status, 'unavailable')
+  assert.equal(cancelled.reason, 'supervisor-aborted')
+  assert.equal(cancelledCompacts, 1)
+  assert.equal(f.calls.prompt.length, 1)
+  const saved = f.service.relation(key).turns.at(-1)
+  assert.equal(saved.status, 'unavailable')
+  assert.equal(saved.reason, 'supervisor-aborted')
+  assert.equal(saved.requestId, f.calls.prompt[0].requestId)
+  const targetSeqBeforeRecovery = f.sessions.get(f.target.id).events.length
+
+  f.services.compaction.compactNow = nativeCompact
+  const recovered = await f.service.observe(f.target)
+  assert.equal(recovered.status, 'deviation')
+  assert.equal(f.calls.prompt.length, 1, 'recovering after compaction cancel must not resend the prompt')
+  assert.equal(f.calls.create.length, 1, 'recovery reuses the same supervisor session')
+  assert.equal(f.sessions.get(f.target.id).events.length, targetSeqBeforeRecovery, 'target history is never compacted during recovery')
+})
+
+test('caller cancellation while compactNow returns normally still saves supervisor-aborted marker and does not adopt verdict', async t => {
+  const f = makeFixture()
+  t.after(() => fs.rmSync(f.root, { recursive: true, force: true }))
+  const ext = new AbortController()
+  const nativeCompact = f.services.compaction.compactNow
+  f.services.compaction.compactNow = async (agent, signal) => {
+    const result = await nativeCompact(agent, signal)
+    ext.abort(new Error('caller-cancel-after-compact'))
+    return result
+  }
+  const key = 'executor:' + f.target.id + '@' + fs.realpathSync(f.targetPath)
+  const cancelled = await f.service.observe(f.target, { signal: ext.signal })
+  assert.equal(cancelled.status, 'unavailable')
+  assert.equal(cancelled.reason, 'supervisor-aborted')
+  assert.equal(f.calls.prompt.length, 1)
+  const saved = f.service.relation(key).turns.at(-1)
+  assert.equal(saved.status, 'unavailable')
+  assert.equal(saved.reason, 'supervisor-aborted')
+  assert.equal(saved.requestId, f.calls.prompt[0].requestId)
+
+  f.services.compaction.compactNow = nativeCompact
+  const recovered = await f.service.observe(f.target)
+  assert.equal(recovered.status, 'deviation')
+  assert.equal(f.calls.prompt.length, 1, 'recovering after normal-returning compactNow under cancel must not resend')
+  assert.equal(f.calls.create.length, 1)
+})
 test('compaction budget expiry is recorded as timeout and the completed window stays recoverable without re-prompting', async t => {
   const f = makeFixture()
   t.after(() => fs.rmSync(f.root, { recursive: true, force: true }))

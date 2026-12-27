@@ -597,6 +597,10 @@ export function createSupervisionSessionService({ stateDir, services, store = nu
       // appended work while the supervisor's own context was compacted.
       const targetUnchanged = beforeSnapshot === null || targetAfterCompaction === null
         ? null : targetBeforeCompaction.length === targetAfterCompaction.length && beforeSnapshot === JSON.stringify(targetAfterCompaction)
+      if (externalSignal?.aborted) {
+        recordWindow({ status: 'unavailable', reason: 'supervisor-aborted', supervisorAfterSeq: window.afterSeq })
+        return { status: 'unavailable', reason: 'supervisor-aborted', sessionId, reused: !created, at, prompted: true }
+      }
       if (!externalSignal?.aborted && (timeoutSignal.aborted || signal.aborted)) {
         status = 'timeout'
         reason = 'supervisor-turn-timeout'
