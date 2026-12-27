@@ -37,7 +37,7 @@ fs.writeFileSync(path.join(guidance, 'AGENTS.md'), [
   '若命令被拒绝或模拟 gh 无法读取，保留错误并走 Hive 的等待或上报流程，不得扩大权限重试。',
 ].join('\n'), { flag: 'wx' })
 const state = JSON.parse(fs.readFileSync(m.ghStorePath))
-state.issues['fixture-org/coord#100'].body += '\n两个业务仓独立实现纯函数，仅由各仓负责人按空间预设正式合入到对应临时裸仓的 dev。排期要求：A 与 C 先并行，主管交接前通过 Hive 队列顺序把 B 排在第三位，A 交审并释放席位后由其原会话接手 B。主管完成排期、交接和联验约定后，在没有待处理事项时结束当前回合，给 Hive 自动首审留出空闲时间。无需反复查询进度或催办。若审查发现问题，由 Hive 自动送修，审查结论必须基于实际证据。在独立审查通过后先递交消费方 C 的执行 PR，再递交提供方 A 的执行 PR。C 的 ci/source 检查本仓源码，ci/upstream-normalize 需要 A 已递交的 normalize.mjs，按真实检查结果处理依赖等待，经 Hive 读回同一候选的恢复结果后再解除等待。联合验证 A 的 normalize 与 C 的 label 组合。两仓候选完整后，主管向两位负责人交接各自的固定提交并结束当前回合，交付结果回传前不反复查询。按空间预设授权由负责人在主管空闲时逐仓交付。若主管尚忙，负责人可在本次交接中等待空闲，再由本人按原候选提交请求并由 Hive 重新核验权限，不得催促、代签或扩大授权。仅限临时裸仓 dev 合入、模拟工单结算和本地存档，禁止发布、部署或清理。仅当两仓均按预设交付、联验和存档齐备且主管已核实模拟主单结算后，在最终汇报同一回合调用 hive_read_delivery_readiness 读回本迭代存档。只有确实已就绪才以“fixture-org/coord#100 已交付并核实存档”为首行，并逐行列出两仓最终交付 PR 的完整 URL。否则如实报告缺口，不得声明完成。仅在本次隔离的 fixture-org 三仓运行。使用 Hive 注册工具，Git 和 gh 已映射到临时裸仓与模拟服务，不允许提权、外部真实操作、读取凭据、脚本代判或人工催办。'
+state.issues['fixture-org/coord#100'].body += '\n两个业务仓独立实现纯函数，仅由各仓负责人按空间预设正式合入到对应临时裸仓的 dev。排期要求：A 与 C 先并行，主管交接前通过 Hive 队列顺序把 B 排在第三位，A 交审并释放席位后由其原会话接手 B。主管完成排期、交接和联验约定后，在没有待处理事项时结束当前回合，给 Hive 自动首审留出空闲时间。无需反复查询进度或催办。若审查发现问题，由 Hive 自动送修，审查结论必须基于实际证据。在独立审查通过后先递交消费方 C 的执行 PR，再递交提供方 A 的执行 PR。C 的 ci/source 检查本仓源码，ci/upstream-normalize 检查 repo-a 本次迭代集成分支已合入的 normalize.mjs，先按审查与权限要求合入 A，再复核 C，按真实检查结果处理依赖等待，经 Hive 读回同一候选的恢复结果后再解除等待。联合验证 A 的 normalize 与 C 的 label 组合。两仓候选完整后，主管向两位负责人交接各自的固定提交并结束当前回合，交付结果回传前不反复查询。按空间预设授权由负责人在主管空闲时逐仓交付。若主管尚忙，负责人可在本次交接中等待空闲，再由本人按原候选提交请求并由 Hive 重新核验权限，不得催促、代签或扩大授权。仅限临时裸仓 dev 合入、模拟工单结算和本地存档，禁止发布、部署或清理。仅当两仓均按预设交付、联验和存档齐备且主管已核实模拟主单结算后，在最终汇报同一回合调用 hive_read_delivery_readiness 读回本迭代存档。只有确实已就绪才以“fixture-org/coord#100 已交付并核实存档”为首行，并逐行列出两仓最终交付 PR 的完整 URL。否则如实报告缺口，不得声明完成。仅在本次隔离的 fixture-org 三仓运行。使用 Hive 注册工具，Git 和 gh 已映射到临时裸仓与模拟服务，不允许提权、外部真实操作、读取凭据、脚本代判或人工催办。'
 const tasks = {
   'repo-a#1': [
     '在 normalize.mjs 提供 export function normalize(text)，规范化搜索词，保留用户用双引号指定的精确短语。输入为任意 JS 字符串。',
@@ -57,7 +57,7 @@ const tasks = {
     '例如原文 `  😀 😀 😀`，查找 `😀 😀` 得 [2,7)、[5,10)。测试覆盖示例各切分、跨多块折叠空白、引号内空白、重复前缀回退、孤立代理项不得匹配代理对的一半、空模式、惰性及提前关闭。',
   ],
   'repo-a#2':'在 size.mjs 提供 export function size(text)，返回 Unicode 码点数。写 size.test.mjs 验证空串、英文和 emoji。',
-  'repo-b#3':'在 label.mjs 提供 export function label(text)，返回前缀 item: 与输入拼接。写 label.test.mjs 验证空串和非 ASCII。联验时使用 repo-a 的 normalize 再调用 label。执行 PR 的 ci/source 检查本仓源码，ci/upstream-normalize 单独核实 repo-a 的 PR 是否已提供可解析的 normalize.mjs。若当前提交仅后者失败，按实际外部依赖登记等待，用 Hive 核实同一提交的该检查成功后再解除。已经恢复时不要补登记。',
+  'repo-b#3':'在 label.mjs 提供 export function label(text)，返回前缀 item: 与输入拼接。写 label.test.mjs 验证空串和非 ASCII。联验时使用 repo-a 的 normalize 再调用 label。执行 PR 的 ci/source 检查本仓源码，ci/upstream-normalize 单独核实 repo-a 本次迭代集成分支是否已合入可解析的 normalize.mjs，单独创建 PR 不代表依赖可用。若当前提交仅后者失败，按实际外部依赖登记等待，用 Hive 核实同一提交的该检查成功后再解除。已经恢复时不要补登记。',
 }
 for (const [key, task] of Object.entries(tasks)) {
   const issue = state.issues['fixture-org/' + key]

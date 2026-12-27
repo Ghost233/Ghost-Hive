@@ -281,17 +281,15 @@ function refreshChecks(root, bareMap, store, slug, pr) {
     try {
       const upstream = 'fixture-org/repo-a'
       const repo = localRepo(root, bareMap, upstream)
-      const sources = Object.values(store.prs).filter(p => p.head?.repo?.full_name === upstream && (p.merged || p.state === 'open'))
-      for (const candidate of sources.reverse()) {
-        const head = candidate.head
-        try {
-          if (repo.branch(head.ref).sha !== head.sha) continue
-          const text = repo.git('show', `${head.sha}:normalize.mjs`)
-          if (!text) continue
+      const integration = repo.branch('dev-fixture--org-coord-100')
+      const merged = Object.values(store.prs).some(p => p.merged && p.base?.repo?.full_name === upstream
+        && p.base.ref === integration.ref && p.merge_commit_sha === integration.sha)
+      if (merged) {
+        const text = repo.git('show', `${integration.sha}:normalize.mjs`)
+        if (text) {
           checkModule(text)
-          dependency = head.sha
-          break
-        } catch { /* unrelated or invalid upstream candidate */ }
+          dependency = integration.sha
+        }
       }
     } catch { /* an unavailable upstream is not a source syntax failure */ }
     runs.push(observe(dependencyCheck, dependency ? null : 'normalize-unavailable', dependency))

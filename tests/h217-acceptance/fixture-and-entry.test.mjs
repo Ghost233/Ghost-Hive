@@ -109,7 +109,7 @@ test('git wrapper restricts fetch/push/ls-remote origin to mapped local bare rep
   })
 })
 
-test('local PR checks fail without the upstream module and re-check pinned source after publication', async () => {
+test('local PR checks require the upstream module on the iteration branch and re-check the pinned consumer', async () => {
   await withFixture(async root => {
     const m = await createH217MultiRepoFixture({ outDir: path.join(root, 'scene') })
     const gh = path.join(m.binDir, 'gh')
@@ -153,6 +153,17 @@ test('local PR checks fail without the upstream module and re-check pinned sourc
     assert.deepEqual(service.evidenceFor(repoKey, 3).failedChecks, [dependencyCheck])
     const a = publish('repo-a', 'normalize', 'export const normalize = text => text.trim()\n')
     assert.equal(status().headRefOid, c.head.sha)
+    const mergeA = pr => call('api', `repos/fixture-org/repo-a/pulls/${pr.number}/merge`, '-X', 'PUT', '-f', 'merge_method=merge', '-f', 'sha=' + pr.head.sha)
+    const blocked = [['ci/source', 'SUCCESS'], [dependencyCheck, 'FAILURE']]
+    assert.deepEqual(checks(), blocked, 'an open upstream PR is not integrated')
+    const other = call('api', 'repos/fixture-org/repo-a/pulls', '-f', 'head=normalize', '-f', 'base=dev')
+    assert.equal(mergeA(other).merged, true)
+    assert.deepEqual(checks(), blocked, 'a different base cannot satisfy this iteration')
+    await service.refresh({ repoKey, number: 3 })
+    assert.equal(service.evidenceFor(repoKey, 3).state, 'investigate')
+    const integrated = mergeA(a)
+    assert.equal(integrated.merged, true)
+    assert.equal(status().headRefOid, c.head.sha)
     assert.deepEqual(checks(), [['ci/source', 'SUCCESS'], [dependencyCheck, 'SUCCESS']])
     await service.refresh({ repoKey, number: 3 })
     const watch = service.store.get(repoKey + '#3')
@@ -170,7 +181,13 @@ test('local PR checks fail without the upstream module and re-check pinned sourc
     await assert.rejects(readProtection({ ...record, branch: 'dev', originUrl: 'https://' + repoKey + '.git' }), { code: 'PROTECTION_RULE_UNSUPPORTED' })
     const history = JSON.parse(fs.readFileSync(m.ghStorePath)).checkHistory['fixture-org/repo-b@' + c.head.sha]
     assert.deepEqual(history.map(run => [run.name, run.conclusion]), [['ci/source', 'success'], [dependencyCheck, 'failure'], [dependencyCheck, 'success']])
-    assert.equal(history[2].dependency, a.head.sha)
+    assert.equal(history[2].dependency, integrated.sha)
+    const sibling = mergeA(publish('repo-a', 'size', 'export const size = text => text.length\n'))
+    assert.notEqual(sibling.sha, integrated.sha)
+    assert.deepEqual(checks(), [['ci/source', 'SUCCESS'], [dependencyCheck, 'SUCCESS']])
+    const updated = JSON.parse(fs.readFileSync(m.ghStorePath)).checkHistory['fixture-org/repo-b@' + c.head.sha]
+    assert.equal(updated.at(-1).dependency, sibling.sha)
+    assert.equal(updated.filter(run => run.name === 'ci/source').length, 1)
     const bad = publish('repo-b', 'invalid', 'export const x = ;\n')
     const runs = call('api', `repos/fixture-org/repo-b/commits/${bad.head.sha}/check-runs`).check_runs
     assert.deepEqual(runs.map(r => [r.name, r.conclusion]), [['ci/source', 'failure'], [dependencyCheck, 'success']])
