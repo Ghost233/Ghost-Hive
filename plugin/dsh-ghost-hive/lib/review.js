@@ -356,8 +356,197 @@ const testCommandMarker = /^# \[HIVE-TEST\]\r?\n/u
 const testCommandOf = command => command.replace(testCommandMarker, '').trim()
 export const testCommandDigest = command => createHash('sha256').update(testCommandOf(command)).digest('hex')
 const COMMAND_DIGEST_RE = /^[0-9a-f]{64}$/
-const GIT_MUTATION_COMMAND_RE = /^\s*git\s+(commit|push|merge|rebase|reset|checkout|switch|apply|am|cherry-pick)\b/
-const isGitMutationCommand = command => GIT_MUTATION_COMMAND_RE.test(command)
+const GIT_MUTATION_SUBCOMMANDS = new Set([
+  'commit', 'push', 'merge', 'rebase', 'reset', 'checkout', 'switch', 'apply', 'am', 'cherry-pick',
+])
+const GIT_VALUE_OPTIONS = new Set([
+  '-C', '-c', '--git-dir', '--work-tree', '--namespace', '--config-env', '--super-prefix', '--attr-source',
+])
+const SHELL_COMMAND_PREFIXES = new Set(['!', '{', '(', ')', '}', 'then', 'do', 'else', 'elif', 'if', 'while', 'until'])
+const ENV_ASSIGNMENT_RE = /^[A-Za-z_][A-Za-z0-9_]*=/
+
+/**
+ * Split a shell command string into simple command token lists for limited
+ * git-mutation screening. Quote/comment/heredoc aware; does not evaluate shell
+ * expansions or claim to detect arbitrary shell side effects.
+ */
+function splitShellCommands(command) {
+  const segments = []
+  const heredocs = []
+  let tokens = []
+  let current = ''
+  let hasToken = false
+  let quote = null
+
+  const pushToken = () => {
+    if (!hasToken) return
+    tokens.push(current)
+    current = ''
+    hasToken = false
+  }
+  const pushSegment = () => {
+    pushToken()
+    if (tokens.length > 0) {
+      segments.push(tokens)
+      tokens = []
+    }
+  }
+  const consumeHeredocs = pos => {
+    let cursor = pos
+    if (command[cursor] === '\r' && command[cursor + 1] === '\n') cursor += 1
+    while (heredocs.length > 0 && cursor < command.length) {
+      const { delim, stripTabs } = heredocs.shift()
+      while (cursor + 1 < command.length) {
+        const lineStart = cursor + 1
+        let lineEnd = lineStart
+        while (lineEnd < command.length && command[lineEnd] !== '\n' && command[lineEnd] !== '\r') lineEnd += 1
+        const line = command.slice(lineStart, lineEnd)
+        cursor = lineEnd
+        if (command[cursor] === '\r' && command[cursor + 1] === '\n') cursor += 1
+        if ((stripTabs ? line.replace(/^\t+/, '') : line) === delim) break
+      }
+    }
+    return cursor
+  }
+
+  for (let i = 0; i < command.length; i += 1) {
+    const ch = command[i]
+    const next = command[i + 1]
+
+    if (quote === "'") {
+      if (ch === "'") quote = null
+      else current += ch
+      continue
+    }
+    if (quote === '"') {
+      if (ch === '\\' && next !== undefined) {
+        if (next === '\n') { i += 1; continue }
+        if (next === '\r' && command[i + 2] === '\n') { i += 2; continue }
+        current += next
+        i += 1
+      } else if (ch === '"') {
+        quote = null
+      } else {
+        current += ch
+      }
+      continue
+    }
+
+    if (ch === '\\' && next !== undefined) {
+      if (next === '\n') { i += 1; continue }
+      if (next === '\r' && command[i + 2] === '\n') { i += 2; continue }
+      current += next
+      hasToken = true
+      i += 1
+      continue
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch
+      hasToken = true
+      continue
+    }
+    if (ch === '#' && !hasToken) {
+      while (i < command.length && command[i] !== '\n' && command[i] !== '\r') i += 1
+      pushSegment()
+      i = consumeHeredocs(i)
+      continue
+    }
+    if (ch === '\n' || ch === '\r') {
+      pushSegment()
+      i = consumeHeredocs(i)
+      continue
+    }
+    if (ch === ' ' || ch === '\t' || ch === '\f' || ch === '\v') {
+      pushToken()
+      continue
+    }
+    if (ch === ';' || ch === '(' || ch === ')') {
+      pushSegment()
+      continue
+    }
+    if (ch === '|' || ch === '&') {
+      const prev = i > 0 ? command[i - 1] : ''
+      if (ch === '&' && (prev === '>' || prev === '<' || next === '>')) {
+        current += ch
+        hasToken = true
+        continue
+      }
+      if (next === ch) i += 1
+      pushSegment()
+      continue
+    }
+    if (ch === '<' && next === '<') {
+      if (command[i + 2] === '<') {
+        current += '<<<'
+        hasToken = true
+        i += 2
+        continue
+      }
+      current += '<<'
+      hasToken = true
+      i += 1
+      let stripTabs = false
+      let j = i + 1
+      if (command[j] === '-') { stripTabs = true; j += 1 }
+      while (j < command.length && (command[j] === ' ' || command[j] === '\t')) j += 1
+      let delim = ''
+      let delimQuote = null
+      while (j < command.length) {
+        const dc = command[j]
+        if (delimQuote) {
+          if (dc === delimQuote) { delimQuote = null; j += 1; break }
+          delim += dc
+          j += 1
+          continue
+        }
+        if (dc === "'" || dc === '"') { delimQuote = dc; j += 1; continue }
+        if (dc === '\\' && command[j + 1] !== undefined && command[j + 1] !== '\n') { delim += command[j + 1]; j += 2; continue }
+        if (/\s|[;&|()<>]/.test(dc)) break
+        delim += dc
+        j += 1
+      }
+      if (delim !== '') heredocs.push({ delim, stripTabs })
+      continue
+    }
+    current += ch
+    hasToken = true
+  }
+  pushSegment()
+  return segments
+}
+
+/**
+ * Check directly recognized Git mutation commands across compound lines and
+ * global git options. Intentionally limited; does not claim to detect
+ * arbitrary shell indirection or side effects.
+ */
+function isGitMutationCommand(command) {
+  if (typeof command !== 'string' || command === '') return false
+  for (const tokens of splitShellCommands(command)) {
+    let i = 0
+    while (i < tokens.length && (SHELL_COMMAND_PREFIXES.has(tokens[i]) || ENV_ASSIGNMENT_RE.test(tokens[i]))) i += 1
+    if (tokens[i] !== 'git') continue
+    i += 1
+    while (i < tokens.length) {
+      const token = tokens[i]
+      if (token === '--') {
+        i += 1
+        break
+      }
+      if (GIT_VALUE_OPTIONS.has(token)) {
+        i += 2
+        continue
+      }
+      if (token.startsWith('-')) {
+        i += 1
+        continue
+      }
+      break
+    }
+    if (i < tokens.length && GIT_MUTATION_SUBCOMMANDS.has(tokens[i])) return true
+  }
+  return false
+}
 const normalizeCommandDigest = value => (typeof value === 'string' && COMMAND_DIGEST_RE.test(value) ? value : null)
 const isValidNativeSeq = value => Number.isSafeInteger(value) && value > 0
 const commandDigestRef = digest => `sha256:${digest}`

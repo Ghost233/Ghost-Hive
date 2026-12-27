@@ -536,3 +536,102 @@ test('ref50 real entry: git mutation commands cannot be recorded or referenced b
   assert.equal(legacyPass.round.tests[0].command, 'node --test')
   assert.equal(legacyPass.round.tests[0].native.seq, nestedResult.seq)
 })
+
+test('git87 real entry: compound/option/commented git mutation commands are rejected across record, read-back, and submit without rejecting read-only git, comments, or printed args', async t => {
+  const h = makeHarness(t)
+  const a = await h.registerIssueReview({ number: 101, title: 'Issue A', body: 'Accept A', wt: h.wtA, reviewerSessionId: REVIEWER_A, worktreeId: 'wt-a' })
+  const spaceId = h.host.reviewStore.getById(a.reviewId).spaceId
+  const headBefore = git(h.wtA.path, ['rev-parse', 'HEAD'])
+  const countBefore = (h.host.executionStore.getById(a.execId).testRuns ?? []).length
+
+  // Tool schema description must not overclaim arbitrary shell side-effect detection.
+  const testsParam = h.tool('hive_submit_review_round').input?.schema?.properties?.tests ?? h.tool('hive_submit_review_round').parameters?.properties?.tests ?? h.tool('hive_submit_review_round').parameters?.tests
+  const testsDesc = String(testsParam?.description ?? '')
+  assert.doesNotMatch(testsDesc, /non-mutation command/i)
+  assert.match(testsDesc, /Git mutation/i)
+
+  const blockedMutations = [
+    '# [HIVE-TEST]\n# comment\ngit push origin main',
+    '# [HIVE-TEST]\ngit -C . push origin main',
+    '# [HIVE-TEST]\necho ok && git push origin main',
+    '# [HIVE-TEST]\ngit -c foo=bar commit --allow-empty -m probe',
+    '# [HIVE-TEST]\necho ok; git reset --hard HEAD',
+    '# [HIVE-TEST]\nfalse || git switch main',
+    '# [HIVE-TEST]\ngit --git-dir=.git --work-tree=. push origin main',
+    '# [HIVE-TEST]\nFOO=1 git -C . -c core.hooksPath=/dev/null commit -m probe',
+    '# [HIVE-TEST]\necho ok 2>&1 & git push origin main',
+    '# [HIVE-TEST]\nnode --test\ngit merge --no-ff dev',
+    '# [HIVE-TEST]\necho ok | git apply patch.diff',
+    '# [HIVE-TEST]\ncat <<\'EOF\'\nhello\nEOF\ngit push origin main',
+    '# [HIVE-TEST]\n# comment <<EOF\ngit push origin main',
+    '# [HIVE-TEST]\nnode --test <<< input\ngit push origin main',
+  ]
+
+  // 1) Registration path refuses every reachable git mutation form.
+  for (const cmd of blockedMutations) {
+    await h.runNativeTest({ cwd: h.wtA.path, command: cmd, exitCode: 0 })
+  }
+  assert.equal((h.host.executionStore.getById(a.execId).testRuns ?? []).length, countBefore)
+
+  // 2) Submit path rejects direct command submission without running real git mutations.
+  for (const cmd of blockedMutations) {
+    await assert.rejects(h.tool('hive_submit_review_round').execute({
+      reviewId: a.reviewId, axes: completedAxes(), findings: [],
+      tests: [{ command: cmd }], skills: [],
+    }, h.execAs(REVIEWER_A)), error => error.code === 'TEST_EVIDENCE_UNTRUSTED_COMMAND')
+  }
+
+  // 3) Historical direct bash records with those mutation commands are hidden from read-back and rejected by digest pair.
+  const histRefs = []
+  for (let i = 0; i < blockedMutations.length; i += 1) {
+    const cmd = blockedMutations[i]
+    const callId = `hist-git87-${i}`
+    const callEv = h.pushEvent(SHARED_EXEC, 'tool/call', {
+      callId, turn: `turn-git87-${i}`, step: 1, name: 'bash',
+      arguments: { command: cmd, workdir: h.wtA.path },
+    })
+    const resEv = h.pushEvent(SHARED_EXEC, 'tool/result', {
+      turn: `turn-git87-${i}`, step: 1, message: { toolCallId: callId, isError: false },
+    })
+    const digest = testCommandDigest(cmd)
+    h.host.executionStore.recordTestRun({
+      executionId: a.execId, spaceId, sessionId: SHARED_EXEC, rootCallId: callId, callSeq: callEv.seq,
+      commandDigest: digest, cwd: h.wtA.path, head: h.wtA.head, branch: h.wtA.branch, exitCode: 0,
+    })
+    histRefs.push({ commandDigest: digest, nativeSeq: resEv.seq })
+  }
+  const readAfterHist = await h.tool('hive_read_review').execute({ reviewId: a.reviewId }, h.execAs(REVIEWER_A))
+  assert.deepEqual(readAfterHist.review.candidateTestRuns, [])
+  for (const ref of histRefs) {
+    await assert.rejects(h.tool('hive_submit_review_round').execute({
+      reviewId: a.reviewId, axes: completedAxes(), findings: [], tests: [ref], skills: [],
+    }, h.execAs(REVIEWER_A)), error => error.code === 'TEST_EVIDENCE_UNVERIFIED')
+  }
+
+  // 4) Read-only git, comments, quoted/printed args, and heredoc text must NOT be falsely rejected.
+  const allowedCommands = [
+    '# [HIVE-TEST]\n# git push origin main\ngit -C . status\ngit -c core.pager=cat diff --stat\nnode --version',
+    '# [HIVE-TEST]\necho "git push && git commit" && printf \'%s\\n\' \'git -C . reset\'',
+    '# [HIVE-TEST]\nnode --test # git commit -m comment-only',
+    '# [HIVE-TEST]\ncat <<\'EOF\'\ngit push origin main\nEOF',
+    '# [HIVE-TEST]\ngit -C commit status',
+    '# [HIVE-TEST]\nnode --test <<< \'git push origin main\'\ngit -C . status',
+  ]
+  const allowedRuns = []
+  for (const cmd of allowedCommands) {
+    const run = await h.runNativeTest({ cwd: h.wtA.path, command: cmd, exitCode: 0 })
+    allowedRuns.push(run)
+  }
+  const readAllowed = await h.tool('hive_read_review').execute({ reviewId: a.reviewId }, h.execAs(REVIEWER_A))
+  assert.deepEqual(
+    readAllowed.review.candidateTestRuns.map(item => item.commandDigest),
+    allowedRuns.map(run => run.digest),
+  )
+  const pass = await h.tool('hive_submit_review_round').execute({
+    reviewId: a.reviewId, axes: completedAxes(), findings: [],
+    tests: allowedRuns.map(run => ({ commandDigest: run.digest, nativeSeq: run.resultEvent.seq })), skills: [],
+  }, h.execAs(REVIEWER_A))
+  assert.equal(pass.verdict, 'pass')
+  assert.equal(git(h.wtA.path, ['rev-parse', 'HEAD']), headBefore)
+  assert.equal(git(h.wtA.path, ['status', '--porcelain']), '')
+})
