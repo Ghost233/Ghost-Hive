@@ -13,6 +13,7 @@ import { openIterationStore } from '../plugin/dsh-ghost-hive/lib/iteration-store
 import { openWorktreeStore } from '../plugin/dsh-ghost-hive/lib/worktree-store.js'
 import { openExecutionStore } from '../plugin/dsh-ghost-hive/lib/execution-store.js'
 import { openReviewStore, REVIEW_AXES } from '../plugin/dsh-ghost-hive/lib/review-store.js'
+import { testCommandDigest } from '../plugin/dsh-ghost-hive/lib/review.js'
 import { openExecutionPrStore } from '../plugin/dsh-ghost-hive/lib/execution-pr-store.js'
 import { openIntegrationMergeStore } from '../plugin/dsh-ghost-hive/lib/integration-merge-store.js'
 import { openIntakeStore } from '../plugin/dsh-ghost-hive/lib/intake-store.js'
@@ -1290,4 +1291,199 @@ test('生产固定提交查询：宿主未注入 pinnedCommit 时从候选台账
   // 宿主显式注入的查询优先（隔离测试与特殊环境），台账不覆盖它。
   const explicit = { pinnedCommit: async ({ repoKey }) => repoKey === 'github.com/acme-org/other' ? '9'.repeat(40) : null }
   assert.equal(await resolvePinnedCommit({ jointSource: explicit, candidateStore, ...id, repoKey: 'github.com/acme-org/other' }), '9'.repeat(40))
+})
+
+function digestRefOf(command) {
+  return 'sha256:' + testCommandDigest(command)
+}
+
+function spyShellExec(baseExec) {
+  const shellCommands = []
+  const exec = async (file, args, options) => {
+    if (file === '/bin/sh' && args[0] === '-c') shellCommands.push(args[1])
+    return baseExec(file, args, options)
+  }
+  return { exec, shellCommands }
+}
+
+test('digest test commands reuse without resolving on no drift, and resolve only affected source on target advance without leaking raw scripts', async t => {
+  const scene = await setupScene(t, { childNumbers: [21, 22] })
+  const raw21 = 'printf "SECRET_CMD_21" >> "$HIVE_TRACE"'
+  const raw22 = 'printf "SECRET_CMD_22" >> "$HIVE_TRACE"'
+  const ref21 = digestRefOf(raw21)
+  const ref22 = digestRefOf(raw22)
+  const p21 = await prepareMergedIssue(scene, { number: 21, file: 'a.txt', content: 'base a\nissue 21 line\n', testCommand: ref21 })
+  const p22 = await prepareMergedIssue(scene, { number: 22, file: 'b.txt', content: 'issue 22 header\nb line two\nb line three\n', testCommand: ref22 })
+  await mergePreparedIssue(scene, p21)
+  await mergePreparedIssue(scene, p22)
+
+  // 目标未前进：完全复用，不调用 resolveTestCommand，不执行任何 shell 命令。
+  const noDriftSpy = spyShellExec(scene.exec)
+  const noDrift = await assembleFinalCandidate(assembleArgs(scene, {
+    exec: noDriftSpy.exec,
+    resolveTestCommand: async () => { throw new Error('must not resolve when no drift') },
+  }))
+  assert.equal(noDrift.created, true)
+  assert.equal(noDriftSpy.shellCommands.length, 0)
+  assert.equal(noDrift.record.verification.rerun.length, 0)
+  assert.equal(noDrift.record.body.includes('SECRET_CMD_21'), false)
+  assert.equal(noDrift.record.body.includes('SECRET_CMD_22'), false)
+
+  // 目标仅前进 b.txt：仅 #22 受影响，只解析并复验 #22，#21 原样复用；台账、正文与输出仅存 sha256: 标识。
+  const traceBefore = scene.traceCount()
+  await advanceRemoteDev(scene, [{ file: 'b.txt', content: 'b line one\nb line two\nb line three (target)\n' }])
+  const seenCalls = []
+  const driftSpy = spyShellExec(scene.exec)
+  const rechecked = await assembleFinalCandidate(assembleArgs(scene, {
+    exec: driftSpy.exec,
+    resolveTestCommand: async ({ record, test }) => {
+      seenCalls.push({ reviewId: record.id, test })
+      assert.equal(record.id, p22.review.id)
+      assert.equal(test.command, ref22)
+      assert.deepEqual(test.native, {
+        sessionId: 'session-executor-22',
+        seq: 22,
+        head: p22.candidateCommit,
+        cwd: p22.worktreePath,
+      })
+      return raw22
+    },
+  }))
+  assert.equal(seenCalls.length, 1)
+  assert.deepEqual(driftSpy.shellCommands, [raw22])
+  assert.equal(scene.traceCount(), traceBefore + 'SECRET_CMD_22')
+  assert.equal(rechecked.record.verification.rerun.length, 1)
+  assert.equal(rechecked.record.verification.rerun[0].command, ref22)
+  assert.equal(rechecked.record.body.includes(ref22), true)
+  assert.equal(rechecked.record.body.includes('SECRET_CMD_21'), false)
+  assert.equal(rechecked.record.body.includes('SECRET_CMD_22'), false)
+  const persistedRaw = fs.readFileSync(path.join(scene.stateDir, 'final-candidates.json'), 'utf8')
+  assert.equal(persistedRaw.includes('SECRET_CMD_21'), false)
+  assert.equal(persistedRaw.includes('SECRET_CMD_22'), false)
+  assert.equal(persistedRaw.includes(ref22), true)
+})
+
+test('failed rerun of resolved digest command reports only identifier and exit code without leaking script or stderr', async t => {
+  const scene = await setupScene(t, { childNumbers: [22] })
+  const secretScript = 'echo SECRET_STDERR_MARKER >&2; echo SECRET_SCRIPT_TOKEN >/dev/null; exit 7'
+  const ref = digestRefOf(secretScript)
+  const p22 = await prepareMergedIssue(scene, { number: 22, file: 'b.txt', content: 'issue 22 header\nb line two\nb line three\n', testCommand: ref })
+  await mergePreparedIssue(scene, p22)
+  await advanceRemoteDev(scene, [{ file: 'b.txt', content: 'b line one\nb line two\nb line three (target)\n' }])
+  const spy = spyShellExec(scene.exec)
+
+  await assert.rejects(
+    assembleFinalCandidate(assembleArgs(scene, {
+      exec: spy.exec,
+      resolveTestCommand: async () => secretScript,
+    })),
+    error => {
+      assert.equal(error instanceof FinalCandidateError, true)
+      assert.equal(error.code, 'CHECK_RERUN_FAILED')
+      assert.ok(error.message.includes(ref))
+      assert.ok(error.message.includes('7'))
+      assert.equal(error.message.includes('SECRET_STDERR_MARKER'), false)
+      assert.equal(error.message.includes('SECRET_SCRIPT_TOKEN'), false)
+      assert.equal(error.message.includes(secretScript), false)
+      return true
+    },
+  )
+  assert.deepEqual(spy.shellCommands, [secretScript])
+  assert.equal(scene.candidateStore.list().length, 0)
+  assert.equal(scene.finalPrAdapter.calls.create, 0)
+})
+
+test('digest command rerun refuses missing resolver, bad digest, resolver failure, malformed ref, and untrusted round.tests without executing identifier', async t => {
+  const raw = 'printf "SAFE_OK" >> "$HIVE_TRACE"'
+  const ref = digestRefOf(raw)
+
+  for (const mode of ['missing-resolver', 'digest-mismatch', 'empty-resolved', 'resolver-throws', 'malformed-ref', 'missing-round-match', 'bad-native-head', 'missing-native-cwd', 'command-digest-mismatch', 'ambiguous-native']) {
+    await t.test(mode, async t => {
+      const scene = await setupScene(t, { childNumbers: [22] })
+      const storedCmd = mode === 'malformed-ref' ? 'sha256:NOT_VALID_SECRET_REF' : ref
+      const p22 = await prepareMergedIssue(scene, { number: 22, file: 'b.txt', content: 'issue 22 header\nb line two\nb line three\n', testCommand: storedCmd })
+      const merged = await mergePreparedIssue(scene, p22)
+      await advanceRemoteDev(scene, [{ file: 'b.txt', content: 'b line one\nb line two\nb line three (target)\n' }])
+
+      let reviewStore = scene.reviewStore
+      const wrapReview = mutate => {
+        reviewStore = {
+          ...scene.reviewStore,
+          getByExecution(executionId) {
+            const record = scene.reviewStore.getByExecution(executionId)
+            if (!record || record.id !== p22.review.id) return record
+            const clone = structuredClone(record)
+            mutate(clone)
+            return clone
+          },
+        }
+      }
+      if (mode === 'missing-round-match') {
+        // 清空当前 review round.tests，仅保留 merge.checks 中的 sha256 标识。
+        wrapReview(next => { next.rounds.at(-1).tests = [] })
+        scene.mergeStore.update(merged.merge.id, next => { next.checks.reused = [{ command: ref, reason: 'stale merge entry' }] })
+      } else if (mode === 'bad-native-head') {
+        wrapReview(next => { next.rounds.at(-1).tests[0].native.head = 'f'.repeat(40) })
+      } else if (mode === 'missing-native-cwd') {
+        wrapReview(next => { delete next.rounds.at(-1).tests[0].native.cwd })
+      } else if (mode === 'command-digest-mismatch') {
+        wrapReview(next => { next.rounds.at(-1).tests[0].commandDigest = '0'.repeat(64) })
+      } else if (mode === 'ambiguous-native') {
+        wrapReview(next => {
+          const first = next.rounds.at(-1).tests[0]
+          next.rounds.at(-1).tests.push({ ...first, native: { ...first.native, seq: first.native.seq + 1 } })
+        })
+      }
+
+      let resolverCalls = 0
+      const resolver = mode === 'missing-resolver' ? undefined : async () => {
+        resolverCalls += 1
+        if (mode === 'digest-mismatch') return 'echo WRONG_SECRET_CMD'
+        if (mode === 'empty-resolved') return '   '
+        if (mode === 'resolver-throws') throw new Error('THROWN_SECRET_DETAIL')
+        return raw
+      }
+      const spy = spyShellExec(scene.exec)
+      await assert.rejects(
+        assembleFinalCandidate(assembleArgs(scene, {
+          reviewStore,
+          exec: spy.exec,
+          ...(resolver ? { resolveTestCommand: resolver } : {}),
+        })),
+        error => {
+          assert.equal(error instanceof FinalCandidateError, true)
+          assert.equal(error.code, 'TEST_COMMAND_UNRESOLVED')
+          assert.equal(error.message.includes('WRONG_SECRET_CMD'), false)
+          assert.equal(error.message.includes('THROWN_SECRET_DETAIL'), false)
+          assert.equal(error.message.includes('NOT_VALID_SECRET_REF'), false)
+          return true
+        },
+      )
+      assert.equal(spy.shellCommands.length, 0)
+      if (['malformed-ref', 'missing-round-match', 'bad-native-head', 'missing-native-cwd', 'command-digest-mismatch', 'ambiguous-native'].includes(mode)) {
+        assert.equal(resolverCalls, 0)
+      }
+      assert.equal(scene.candidateStore.list().length, 0)
+      assert.equal(scene.finalPrAdapter.calls.create, 0)
+    })
+  }
+})
+
+test('legacy raw command still reruns directly without invoking resolveTestCommand', async t => {
+  const scene = await setupScene(t, { childNumbers: [22] })
+  const raw = 'printf "LEGACY_22" >> "$HIVE_TRACE"'
+  const p22 = await prepareMergedIssue(scene, { number: 22, file: 'b.txt', content: 'issue 22 header\nb line two\nb line three\n', testCommand: raw })
+  await mergePreparedIssue(scene, p22)
+  const traceBefore = scene.traceCount()
+  await advanceRemoteDev(scene, [{ file: 'b.txt', content: 'b line one\nb line two\nb line three (target)\n' }])
+  const spy = spyShellExec(scene.exec)
+
+  const result = await assembleFinalCandidate(assembleArgs(scene, {
+    exec: spy.exec,
+    resolveTestCommand: async () => { throw new Error('must not resolve legacy command') },
+  }))
+  assert.equal(result.created, true)
+  assert.deepEqual(spy.shellCommands, [raw])
+  assert.equal(scene.traceCount(), traceBefore + 'LEGACY_22')
+  assert.equal(result.record.verification.rerun[0].command, raw)
 })

@@ -9,7 +9,7 @@ import { openIntegrationMergeStore } from '../plugin/dsh-ghost-hive/lib/integrat
 import { mergeExecutionPr, IntegrationMergeError, protectedMergeTargetGate, integrationMergeGate } from '../plugin/dsh-ghost-hive/lib/integration-merge.js'
 import { organizeOwnerIntegration } from '../plugin/dsh-ghost-hive/lib/integration/owner-organizer.js'
 import { createGhIntegrationMergeAdapter } from '../plugin/dsh-ghost-hive/lib/integration-merge-adapter.js'
-import { reviewEvidenceGate } from '../plugin/dsh-ghost-hive/lib/review.js'
+import { reviewEvidenceGate, testCommandDigest } from '../plugin/dsh-ghost-hive/lib/review.js'
 import { openIterationStore } from '../plugin/dsh-ghost-hive/lib/iteration-store.js'
 import { openWorktreeStore } from '../plugin/dsh-ghost-hive/lib/worktree-store.js'
 import { openExecutionStore } from '../plugin/dsh-ghost-hive/lib/execution-store.js'
@@ -960,4 +960,181 @@ test('owner organization refuses an unpassed candidate without merging and still
   assert.equal(scene.mergeStore.list()[0].issueKey, 'github.com/acme-org/service#22')
   assert.equal(report.branch.tipAfter, report.integrated[0].mergeCommit)
   assert.equal(scene.reviewStore.getByExecution(scene.execution.id).status, 'in-review')
+})
+
+function trackShellExec(baseExec) {
+  const shellCalls = []
+  const exec = async (file, args, options) => {
+    if (file === '/bin/sh') shellCalls.push({ file, args })
+    return baseExec(file, args, options)
+  }
+  return { exec, shellCalls }
+}
+
+test('resolves sha256 test command only on overlap, verifies digest, and persists only the digest ref', async t => {
+  const scene = await setupReviewedExecution(t, { number: 21, file: 'shared.js', content: 'export const a = 1\n' })
+  const secretScript = '# [HIVE-TEST]\nnode -e "if (process.env.NOPE) console.log(1)" # SECRET_MERGE90_SCRIPT'
+  const digestRef = `sha256:${testCommandDigest(secretScript)}`
+  const second = await prepareSecondIssue(scene, { number: 22, title: '摘要命令重叠复验', file: 'shared.js', content: 'export const a = 1\nexport const b = 2\n', testCommand: digestRef })
+  const { adapter: adapter1, shared } = makeMergeAdapter({ iteration: scene.iteration, branch: scene.prepared.record.branch, candidateCommit: scene.candidateCommit, overrides: { prNumber: scene.prRecord.pr.number } })
+  const first = await mergeExecutionPr(mergeArgs(scene, { mergeAdapter: adapter1 }))
+  assert.equal(first.merged, true)
+
+  const resolvedCalls = []
+  const tracked = trackShellExec(scene.exec)
+  const { adapter: adapter2, calls: calls2 } = makeMergeAdapter({
+    iteration: scene.iteration, branch: second.prepared.record.branch, candidateCommit: second.candidateCommit, remote: shared, overrides: { prNumber: second.prRecord.pr.number },
+  })
+  const merged2 = await mergeExecutionPr(mergeArgs({ ...scene, intake: second.intake }, {
+    mergeAdapter: adapter2,
+    exec: tracked.exec,
+    resolveTestCommand: async ({ record, test: entry }) => {
+      resolvedCalls.push({ reviewId: record.id, test: entry })
+      return secretScript
+    },
+  }))
+  assert.equal(merged2.merged, true)
+  assert.equal(resolvedCalls.length, 1)
+  assert.equal(resolvedCalls[0].reviewId, second.review.id)
+  assert.equal(resolvedCalls[0].test.command, digestRef)
+  assert.deepEqual(resolvedCalls[0].test.native, {
+    sessionId: 'session-executor-22', seq: 22, head: second.candidateCommit, cwd: second.worktreePath,
+  })
+  assert.equal(tracked.shellCalls.length, 1)
+  assert.equal(calls2.trialMerge, 1)
+  assert.equal(merged2.reverify.rerun.length, 1)
+  assert.equal(merged2.reverify.rerun[0].command, digestRef)
+  assert.equal(merged2.reverify.reused.length, 0)
+  const stored = scene.mergeStore.list().find(item => item.id === merged2.record.id)
+  assert.ok(stored)
+  const serialized = JSON.stringify(stored)
+  assert.equal(serialized.includes(digestRef), true)
+  assert.equal(serialized.includes('SECRET_MERGE90_SCRIPT'), false)
+  assert.equal(serialized.includes('HIVE-TEST'), false)
+})
+
+test('reuses sha256 test command on non-overlap without invoking resolveTestCommand or shell', async t => {
+  const scene = await setupReviewedExecution(t, { number: 21, file: 'alpha.js', content: 'export const a = 1\n' })
+  const digestRef = `sha256:${testCommandDigest('node --version')}`
+  const second = await prepareSecondIssue(scene, { number: 22, title: '摘要命令无重叠复用', file: 'beta.js', content: 'export const b = 2\n', testCommand: digestRef })
+  const { adapter: adapter1, shared } = makeMergeAdapter({ iteration: scene.iteration, branch: scene.prepared.record.branch, candidateCommit: scene.candidateCommit, overrides: { prNumber: scene.prRecord.pr.number } })
+  await mergeExecutionPr(mergeArgs(scene, { mergeAdapter: adapter1 }))
+
+  let resolverCalled = 0
+  const tracked = trackShellExec(scene.exec)
+  const { adapter: adapter2, calls: calls2 } = makeMergeAdapter({
+    iteration: scene.iteration, branch: second.prepared.record.branch, candidateCommit: second.candidateCommit, remote: shared, overrides: { prNumber: second.prRecord.pr.number },
+  })
+  const merged2 = await mergeExecutionPr(mergeArgs({ ...scene, intake: second.intake }, {
+    mergeAdapter: adapter2,
+    exec: tracked.exec,
+    resolveTestCommand: async () => { resolverCalled += 1; throw new Error('should not resolve on reuse') },
+  }))
+  assert.equal(merged2.merged, true)
+  assert.equal(resolverCalled, 0)
+  assert.equal(tracked.shellCalls.length, 0)
+  assert.equal(calls2.trialMerge, 0)
+  assert.equal(merged2.reverify.rerun.length, 0)
+  assert.equal(merged2.reverify.reused.length, 1)
+  assert.equal(merged2.reverify.reused[0].command, digestRef)
+})
+
+test('refuses sha256 test command before trial/shell when resolver is missing, invalid, mismatched, throwing, or ref malformed', async t => {
+  const scene = await setupReviewedExecution(t, { number: 21, file: 'shared.js', content: 'export const a = 1\n' })
+  const validScript = 'node --version # VALID_REF_SCRIPT'
+  const digestRef = `sha256:${testCommandDigest(validScript)}`
+  const second = await prepareSecondIssue(scene, { number: 22, title: '摘要命令拒绝', file: 'shared.js', content: 'export const a = 1\nexport const b = 2\n', testCommand: digestRef })
+  const third = await prepareSecondIssue(scene, { number: 23, title: '畸形摘要标识', file: 'shared.js', content: 'export const a = 1\nexport const c = 3\n', testCommand: 'sha256:not-a-digest-SECRET_MALFORMED' })
+  const { adapter: adapter1, shared } = makeMergeAdapter({ iteration: scene.iteration, branch: scene.prepared.record.branch, candidateCommit: scene.candidateCommit, overrides: { prNumber: scene.prRecord.pr.number } })
+  await mergeExecutionPr(mergeArgs(scene, { mergeAdapter: adapter1 }))
+
+  const cases = [
+    { name: 'missing resolver', resolveTestCommand: null, forbidden: 'VALID_REF_SCRIPT' },
+    { name: 'empty return', resolveTestCommand: async () => '   ', forbidden: 'VALID_REF_SCRIPT' },
+    { name: 'non-string return', resolveTestCommand: async () => ({ command: validScript }), forbidden: 'VALID_REF_SCRIPT' },
+    { name: 'digest mismatch', resolveTestCommand: async () => 'echo MISMATCH_SECRET_90', forbidden: 'MISMATCH_SECRET_90' },
+    { name: 'resolver throws', resolveTestCommand: async () => { throw new Error('THROW_SECRET_90') }, forbidden: 'THROW_SECRET_90' },
+  ]
+  for (const item of cases) {
+    const tracked = trackShellExec(scene.exec)
+    const { adapter, calls } = makeMergeAdapter({
+      iteration: scene.iteration, branch: second.prepared.record.branch, candidateCommit: second.candidateCommit, remote: shared, overrides: { prNumber: second.prRecord.pr.number },
+    })
+    await assert.rejects(
+      () => mergeExecutionPr(mergeArgs({ ...scene, intake: second.intake }, { mergeAdapter: adapter, exec: tracked.exec, resolveTestCommand: item.resolveTestCommand })),
+      error => error?.code === 'EVIDENCE_GAP' && !String(error.message).includes(item.forbidden),
+      item.name,
+    )
+    assert.equal(tracked.shellCalls.length, 0, `${item.name}: shell must not run`)
+    assert.equal(calls.trialMerge, 0, `${item.name}: trialMerge must not run`)
+    assert.equal(calls.merge, 0, `${item.name}: merge must not run`)
+  }
+
+  // Malformed sha256: prefix is rejected without calling resolver or shell.
+  let malformedResolverCalls = 0
+  const trackedMalformed = trackShellExec(scene.exec)
+  const { adapter: adapter3, calls: calls3 } = makeMergeAdapter({
+    iteration: scene.iteration, branch: third.prepared.record.branch, candidateCommit: third.candidateCommit, remote: shared, overrides: { prNumber: third.prRecord.pr.number },
+  })
+  await assert.rejects(
+    () => mergeExecutionPr(mergeArgs({ ...scene, intake: third.intake }, {
+      mergeAdapter: adapter3,
+      exec: trackedMalformed.exec,
+      resolveTestCommand: async () => { malformedResolverCalls += 1; return validScript },
+    })),
+    error => error?.code === 'EVIDENCE_GAP' && !String(error.message).includes('SECRET_MALFORMED'),
+  )
+  assert.equal(malformedResolverCalls, 0)
+  assert.equal(trackedMalformed.shellCalls.length, 0)
+  assert.equal(calls3.trialMerge, 0)
+  assert.equal(calls3.merge, 0)
+})
+
+test('failing rerun of sha256 test command does not leak script or stderr', async t => {
+  const scene = await setupReviewedExecution(t, { number: 21, file: 'shared.js', content: 'export const a = 1\n' })
+  const failingScript = 'echo SECRET_STDERR_90 >&2; exit 7 # SECRET_SCRIPT_90'
+  const digestRef = `sha256:${testCommandDigest(failingScript)}`
+  const second = await prepareSecondIssue(scene, { number: 22, title: '摘要命令复验失败脱敏', file: 'shared.js', content: 'export const a = 1\nexport const b = 2\n', testCommand: digestRef })
+  const { adapter: adapter1, shared } = makeMergeAdapter({ iteration: scene.iteration, branch: scene.prepared.record.branch, candidateCommit: scene.candidateCommit, overrides: { prNumber: scene.prRecord.pr.number } })
+  await mergeExecutionPr(mergeArgs(scene, { mergeAdapter: adapter1 }))
+
+  let resolvedCalls = 0
+  const tracked = trackShellExec(scene.exec)
+  const { adapter: adapter2, calls: calls2 } = makeMergeAdapter({
+    iteration: scene.iteration, branch: second.prepared.record.branch, candidateCommit: second.candidateCommit, remote: shared, overrides: { prNumber: second.prRecord.pr.number },
+  })
+  await assert.rejects(
+    () => mergeExecutionPr(mergeArgs({ ...scene, intake: second.intake }, {
+      mergeAdapter: adapter2,
+      exec: tracked.exec,
+      resolveTestCommand: async () => { resolvedCalls += 1; return failingScript },
+    })),
+    error => error?.code === 'CHECK_RERUN_FAILED'
+      && String(error.message).includes(digestRef)
+      && String(error.message).includes('退出码 7')
+      && !String(error.message).includes('SECRET_STDERR_90')
+      && !String(error.message).includes('SECRET_SCRIPT_90'),
+  )
+  assert.equal(resolvedCalls, 1)
+  assert.equal(tracked.shellCalls.length, 1)
+  assert.equal(calls2.merge, 0)
+})
+
+test('legacy plaintext test command keeps executing on overlap without invoking resolveTestCommand', async t => {
+  const scene = await setupReviewedExecution(t, { number: 21, file: 'shared.js', content: 'export const a = 1\n' })
+  const second = await prepareSecondIssue(scene, { number: 22, title: '旧明文命令路径', file: 'shared.js', content: 'export const a = 1\nexport const b = 2\n', testCommand: 'node --version' })
+  const { adapter: adapter1, shared } = makeMergeAdapter({ iteration: scene.iteration, branch: scene.prepared.record.branch, candidateCommit: scene.candidateCommit, overrides: { prNumber: scene.prRecord.pr.number } })
+  await mergeExecutionPr(mergeArgs(scene, { mergeAdapter: adapter1 }))
+
+  let resolverCalled = 0
+  const { adapter: adapter2 } = makeMergeAdapter({
+    iteration: scene.iteration, branch: second.prepared.record.branch, candidateCommit: second.candidateCommit, remote: shared, overrides: { prNumber: second.prRecord.pr.number },
+  })
+  const merged2 = await mergeExecutionPr(mergeArgs({ ...scene, intake: second.intake }, {
+    mergeAdapter: adapter2,
+    resolveTestCommand: async () => { resolverCalled += 1; throw new Error('must not be called for legacy command') },
+  }))
+  assert.equal(merged2.merged, true)
+  assert.equal(resolverCalled, 0)
+  assert.equal(merged2.reverify.rerun[0].command, 'node --version')
 })

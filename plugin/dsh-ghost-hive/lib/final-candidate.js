@@ -5,7 +5,7 @@ import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { resolveIssueRepo, assertBoundReadUrl } from './integration-merge.js'
 import { verifyPrReadback, assertEffectivePushUrl } from './execution-pr.js'
-import { reviewEvidenceGate } from './review.js'
+import { reviewEvidenceGate, testCommandDigest } from './review.js'
 import { reworkDeliveryGate } from './downstream-rework.js'
 import { repositoryKey } from './multi-repo.js'
 import { mainIssueIdentity } from './worktree.js'
@@ -16,6 +16,79 @@ export { resolvePinnedCommit }
 const execFileAsync = promisify(execFile)
 const candidateChains = new Map()
 const COMMIT_RE = /^[0-9a-f]{40,64}$/
+const TEST_COMMAND_DIGEST_REF_RE = /^sha256:([0-9a-f]{64})$/
+
+function parseTestCommandDigestRef(command) {
+  const match = TEST_COMMAND_DIGEST_REF_RE.exec(command)
+  return match ? match[1] : null
+}
+
+function hasValidNativeTestRef(test, expectedHead) {
+  const native = test?.native
+  return Boolean(
+    native && typeof native === 'object'
+    && typeof native.sessionId === 'string' && native.sessionId.trim() !== ''
+    && Number.isSafeInteger(native.seq) && native.seq > 0
+    && typeof native.head === 'string' && native.head.trim() !== ''
+    && (expectedHead == null || native.head === expectedHead)
+    && typeof native.cwd === 'string' && native.cwd.trim() !== '',
+  )
+}
+
+function sameNativeTestRef(a, b) {
+  return a.native.sessionId === b.native.sessionId
+    && a.native.seq === b.native.seq
+    && a.native.head === b.native.head
+    && a.native.cwd === b.native.cwd
+}
+
+/**
+ * Resolve a persisted sha256:<64 hex> command identifier only when impact
+ * re-verification actually needs to run it. Locates the original test entry
+ * from the verified current source review's last round, verifies the resolved
+ * command matches the digest, and never leaks raw scripts or stderr.
+ */
+async function resolveRerunCommand({ command, source, reviewSource, resolveTestCommand }) {
+  if (!command.startsWith('sha256:')) return { digest: null, executable: command }
+  const digest = parseTestCommandDigestRef(command)
+  if (!digest) {
+    throw new FinalCandidateError('TEST_COMMAND_UNRESOLVED', '复验命令标识格式无效，无法按摘要解析；拒绝执行标识。')
+  }
+  if (typeof resolveTestCommand !== 'function') {
+    throw new FinalCandidateError('TEST_COMMAND_UNRESOLVED', "复验命令标识 '" + command + "' 缺少 resolveTestCommand 解析入口；拒绝执行标识。")
+  }
+  const review = reviewSource?.review ?? null
+  const roundTests = Array.isArray(reviewSource?.roundTests) ? reviewSource.roundTests : null
+  if (!review || !roundTests) {
+    throw new FinalCandidateError('TEST_COMMAND_UNRESOLVED', "复验命令标识 '" + command + "' 缺少已核实的当前来源审查记录；拒绝执行标识。")
+  }
+  const validMatches = roundTests.filter(entry => {
+    if (!entry || typeof entry !== 'object') return false
+    if (typeof entry.command !== 'string' || entry.command.trim() !== command) return false
+    if (entry.commandDigest !== undefined && entry.commandDigest !== digest) return false
+    return hasValidNativeTestRef(entry, source.candidateCommit)
+  })
+  if (validMatches.length === 0) {
+    throw new FinalCandidateError('TEST_COMMAND_UNRESOLVED', "复验命令标识 '" + command + "' 在已核实的当前来源 round.tests 中没有可信原生对应；拒绝执行标识。")
+  }
+  const matchedTest = validMatches[0]
+  if (validMatches.some(entry => !sameNativeTestRef(entry, matchedTest))) {
+    throw new FinalCandidateError('TEST_COMMAND_UNRESOLVED', "复验命令标识 '" + command + "' 在当前来源 round.tests 中存在多个不同的原生对应；拒绝执行标识。")
+  }
+  let resolved
+  try {
+    resolved = await resolveTestCommand({ record: review, test: matchedTest })
+  } catch {
+    throw new FinalCandidateError('TEST_COMMAND_UNRESOLVED', "复验命令标识 '" + command + "' 解析失败；拒绝执行标识。")
+  }
+  if (typeof resolved !== 'string' || resolved.trim() === '') {
+    throw new FinalCandidateError('TEST_COMMAND_UNRESOLVED', "复验命令标识 '" + command + "' 未解析出有效命令；拒绝执行标识。")
+  }
+  if (testCommandDigest(resolved) !== digest) {
+    throw new FinalCandidateError('TEST_COMMAND_UNRESOLVED', "复验命令标识 '" + command + "' 与解析结果摘要不匹配；拒绝执行标识。")
+  }
+  return { digest, executable: resolved }
+}
 
 /** Complete evidence ids a final candidate actually cites for one source. */
 function reworkEvidenceIdsOf(source = {}) {
@@ -414,6 +487,7 @@ export async function assembleFinalCandidate({
   reworkStore = null,
   repairStore = null,
   mainSettleStore = null,
+  resolveTestCommand = null,
 }) {
   if (!candidateStore || typeof candidateStore.register !== 'function') throw new FinalCandidateError('CANDIDATE_STORE_REQUIRED', '缺少最终交付候选登记存储。')
   if (!iterationStore || typeof iterationStore.find !== 'function') throw new FinalCandidateError('ITERATION_STORE_REQUIRED', '缺少迭代集成分支登记存储。')
@@ -855,6 +929,7 @@ export async function assembleFinalCandidate({
       throw new FinalCandidateError('OUT_OF_PLAN_INTEGRATION', '集成成果 ' + outOfPlan.map(merge => merge.issueKey).join(', ') + ' 不在 #19 可信计划的已纳入范围（或已被取消/移出）；不得悄然作为已核实交付，明确阻塞，零写。')
     }
     const sources = []
+    const verifiedReviewSources = new Map()
     for (const merge of merges) {
       const item = scope.items.get(merge.issueKey)
       if (merge.spaceId !== space.id || merge.repoKey !== repoKey || merge.issueKey !== item.key || merge.number !== item.number) {
@@ -908,6 +983,7 @@ export async function assembleFinalCandidate({
         review: { id: review.id, round: round.round, verdict: round.verdict, tests },
         settled: settleRecord?.status === 'closed',
       })
+      verifiedReviewSources.set(merge.id, { review, roundTests: round.tests })
     }
     sources.sort((a, b) => a.number - b.number)
 
@@ -1022,13 +1098,21 @@ export async function assembleFinalCandidate({
             reuseAllOf(source, '目标前进未触及该候选影响范围；')
             continue
           }
+          const reviewSource = verifiedReviewSources.get(source.integrationMergeId)
           for (const command of rerunCommandsOf(source)) {
+            const { digest, executable } = await resolveRerunCommand({
+              command,
+              source,
+              reviewSource,
+              resolveTestCommand,
+            })
             try {
-              const run = await exec('/bin/sh', ['-c', command], { cwd: sceneDir, env, timeout: 120_000, maxBuffer: 8 * 1024 * 1024 })
+              const run = await exec('/bin/sh', ['-c', executable], { cwd: sceneDir, env, timeout: 120_000, maxBuffer: 8 * 1024 * 1024 })
               verification.rerun.push({ command, exitCode: typeof run?.code === 'number' ? run.code : 0, ranAt: new Date().toISOString(), scene: 'delivery-trial' })
             } catch (error) {
               const code = typeof error?.code === 'number' ? error.code : null
-              throw new FinalCandidateError('CHECK_RERUN_FAILED', "目标前进后按影响复验失败：'" + command + "' 退出码 " + (code ?? '异常') + '（' + clip(error?.stderr ?? error?.message ?? error, 200) + '）；拒绝递交。')
+              const detail = digest !== null ? '' : '（' + clip(error?.stderr ?? error?.message ?? error, 200) + '）'
+              throw new FinalCandidateError('CHECK_RERUN_FAILED', "目标前进后按影响复验失败：'" + command + "' 退出码 " + (code ?? '异常') + detail + '；拒绝递交。')
             }
           }
         }

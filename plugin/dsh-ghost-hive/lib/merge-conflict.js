@@ -17,6 +17,7 @@ import { allSpaceRepos, repositoryKey } from './multi-repo.js'
 import { probeRequest, readSessionEvents } from './execution.js'
 
 const execFileAsync = promisify(execFile)
+const COMMAND_DIGEST_REF_RE = /^sha256:([0-9a-f]{64})$/
 
 export class MergeConflictError extends Error {
   constructor(code, message) {
@@ -679,6 +680,13 @@ export async function assertOrdinaryResolution({
     // Affected re-verification of prior work (#43 验收：不覆盖前序成果，受影响项复验): every
     // recorded verification command of a previously merged candidate is re-run on the resolved
     // trial tree; a resolution that drops prior work fails here with the real exit code.
+    for (const entry of priorTests) {
+      const command = String(entry?.command ?? '').trim()
+      if (command.startsWith('sha256:')) {
+        const ref = COMMAND_DIGEST_REF_RE.test(command) ? command : 'sha256:（格式无效）'
+        throw new MergeConflictError('PRIOR_TEST_UNRESOLVED', `前序成果复验无法执行：${entry?.issueKey ?? '未知工单'} 仅登记摘要标识 ${ref}，冲突复验无绑定原生命令数据，拒绝交给 shell。`)
+      }
+    }
     const priorRerun = []
     for (const entry of priorTests) {
       const command = String(entry?.command ?? '').trim()

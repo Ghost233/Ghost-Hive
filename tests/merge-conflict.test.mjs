@@ -344,3 +344,44 @@ test('resubmissionGate: resolved blocks independent C; stale target blocks; clos
   const afterClose = resubmissionGate({ conflictStore: store, review: reviewPass('c'.repeat(40)), executionPrId: 'pr-1', executionId: 'exec-1', candidateCommit: 'c'.repeat(40), currentTip: 'e'.repeat(40) })
   assert.equal(afterClose.queued, true)
 })
+
+test('assertOrdinaryResolution refuses sha256 digest refs in priorTests without invoking shell', async () => {
+  const scene = await seedScene()
+  await assert.rejects(() => git(scene.repo, ['merge', '--no-edit', scene.tip]))
+  fs.writeFileSync(path.join(scene.repo, 'shared.txt'), 'prior work\nmine\n')
+  await git(scene.repo, ['add', '.'])
+  await execFileAsync('git', ['-C', scene.repo, 'commit', '--no-edit', '-m', 'resolve integration conflict'], { maxBuffer: 8 * 1024 * 1024 })
+  const resolution = await git(scene.repo, ['rev-parse', 'HEAD'])
+  const changedFilesOf = async commit => git2(scene.repo, ['diff', '--name-only', scene.base, commit]).then(out => out === '' ? [] : out.split('\n'))
+  const conflict = {
+    id: 'mc-digest', candidateCommit: scene.candidate,
+    conflict: { files: ['shared.txt'], overlap: [], source: 'trial', at: new Date().toISOString() },
+  }
+  const executionScene = { worktreePath: scene.repo, branch: 'issue/22-dev', baseCommit: scene.base, id: 'exec-1' }
+  const priors = [{ id: 'm-21', issueKey: 'github.com/acme/service#21', merge: { commit: scene.tip }, checks: { affectedFiles: ['shared.txt', 'prior.txt'] } }]
+  const validRef = `sha256:${'a'.repeat(64)}`
+  const malformedRef = 'sha256:bad-SECRET_MC_90'
+
+  for (const priorTests of [
+    [{ issueKey: 'github.com/acme/service#21', command: validRef }],
+    [{ issueKey: 'github.com/acme/service#21', command: malformedRef }],
+    [
+      { issueKey: 'github.com/acme/service#20', command: 'grep -q "prior work" shared.txt' },
+      { issueKey: 'github.com/acme/service#21', command: validRef },
+    ],
+  ]) {
+    let shellCalls = 0
+    const run = async (file, args, opts) => {
+      if (file === '/bin/sh') shellCalls += 1
+      return execFileAsync(file, args, opts)
+    }
+    await assert.rejects(
+      () => assertOrdinaryResolution({
+        exec: run, execution: executionScene, conflictRecord: conflict, priorMerged: priors,
+        newCandidateCommit: resolution, tipSha: scene.tip, changedFilesOf, priorTests,
+      }),
+      error => error?.code === 'PRIOR_TEST_UNRESOLVED' && !String(error.message).includes('SECRET_MC_90'),
+    )
+    assert.equal(shellCalls, 0)
+  }
+})

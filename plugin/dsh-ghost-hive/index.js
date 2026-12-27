@@ -22,7 +22,7 @@ import { openIntegrationMergeStore } from './lib/integration-merge-store.js'
 import { openIntegrationSettleStore } from './lib/integration-settle-store.js'
 import { openReviewStore } from './lib/review-store.js'
 import { openReviewPool } from './lib/scheduler.js'
-import { ReviewError, startIndependentReview, deliverReviewBriefing, submitReviewRound, requestExecutorFix, resubmitForReview, replaceReviewer, observeReviewTestRuns, readReviewTestRuns, readReviewTestRunRefs, formatSafeTestRunRef } from './lib/review.js'
+import { ReviewError, startIndependentReview, deliverReviewBriefing, submitReviewRound, requestExecutorFix, resubmitForReview, replaceReviewer, observeReviewTestRuns, readReviewTestRuns, readReviewTestRunRefs, formatSafeTestRunRef, resolveReviewRerunCommand } from './lib/review.js'
 import { createReviewAutoFix } from './lib/review/auto-fix.js'
 import { startAdjudication, submitAdjudication, createAdjudicationCoordinator, reconcilePendingAdjudications } from './lib/adjudicate.js'
 import { createAutoReviewCoordinator } from './lib/review/auto-review.js'
@@ -4316,6 +4316,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         reworkStore,
         repairStore: postDeliveryRepairStore,
         mainSettleStore,
+        resolveTestCommand: ({ record, test }) => resolveReviewRerunCommand({ record, test, executionStore, sessionController: svc('sessionController'), signal: exec.signal }),
       })
     },
   }))
@@ -4509,6 +4510,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         reworkStore,
         exec: execFileAsync,
         env: process.env,
+        resolveTestCommand: ({ record, test }) => resolveReviewRerunCommand({ record, test, executionStore, sessionController: svc('sessionController'), signal: exec.signal }),
       })
       return archiveHostResult(exec, 'merge', result)
     },

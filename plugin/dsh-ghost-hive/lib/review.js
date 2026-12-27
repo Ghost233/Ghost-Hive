@@ -356,6 +356,7 @@ const testCommandMarker = /^# \[HIVE-TEST\]\r?\n/u
 const testCommandOf = command => command.replace(testCommandMarker, '').trim()
 export const testCommandDigest = command => createHash('sha256').update(testCommandOf(command)).digest('hex')
 const COMMAND_DIGEST_RE = /^[0-9a-f]{64}$/
+const COMMAND_DIGEST_REF_RE = /^sha256:([0-9a-f]{64})$/
 const GIT_MUTATION_SUBCOMMANDS = new Set([
   'commit', 'push', 'merge', 'rebase', 'reset', 'checkout', 'switch', 'apply', 'am', 'cherry-pick',
 ])
@@ -636,13 +637,22 @@ async function readVerifiedCandidateTestRuns({ record, executionStore, sessionCo
     && (digests === null || digests.has(run.commandDigest)))
   if (candidates.length === 0) return []
   const events = await readSessionEvents(sessionController, currentExecutorId, signal)
-  const calls = new Map(events.filter(event => event.type === 'tool/call').map(event => [event.seq, event]))
+  const callCounts = new Map()
+  const calls = new Map()
+  for (const event of events) {
+    if (event.type !== 'tool/call') continue
+    callCounts.set(event.seq, (callCounts.get(event.seq) ?? 0) + 1)
+    calls.set(event.seq, event)
+  }
   const results = events.filter(event => event.type === 'tool/result' && event.data?.message && event.data.message.isError !== true)
   return candidates.flatMap(run => {
+    if (!isValidNativeSeq(run.callSeq) || callCounts.get(run.callSeq) !== 1) return []
     const call = calls.get(run.callSeq)
     if (call?.data?.callId !== run.rootCallId) return []
     if (call.data.name !== undefined && call.data.name !== 'bash' && call.data.name !== 'run_code') return []
     let commandVerified = false
+    let rerunCommand = null
+    let rerunSafe = false
     if (call.data.name === 'bash') {
       const callArgs = parseToolArguments(call.data.arguments)
       if (callArgs?.run_in_background) return []
@@ -651,14 +661,121 @@ async function readVerifiedCandidateTestRuns({ record, executionStore, sessionCo
         if (rawCommand === '' || isGitMutationCommand(rawCommand)) return []
         if (testCommandDigest(callArgs.command) !== run.commandDigest) return []
         commandVerified = true
+        const hasMarker = testCommandMarker.test(callArgs.command) || callArgs.description?.startsWith?.('[HIVE-TEST] ') === true
+        const workdirOk = callArgs.workdir === undefined
+          || (typeof callArgs.workdir === 'string' && callArgs.workdir !== '' && (
+            path.isAbsolute(callArgs.workdir)
+              ? canonical(callArgs.workdir) === expectedPath
+              : path.posix.normalize(callArgs.workdir) === '.'
+          ))
+        const noEscalation = (callArgs.sandbox_permissions === undefined || callArgs.sandbox_permissions === null || callArgs.sandbox_permissions === false)
+          && !call.data.host
+        const hasTurnStep = call.data.turn != null && call.data.step != null
+        if (hasMarker && workdirOk && noEscalation && hasTurnStep) {
+          rerunCommand = callArgs.command
+          rerunSafe = true
+        }
       }
     }
-    const result = results.find(event => event.seq > call.seq && event.data.message.toolCallId === run.rootCallId
+    const matchedResults = results.filter(event => event.seq > call.seq && event.data.message.toolCallId === run.rootCallId
       && event.data.turn === call.data.turn && event.data.step === call.data.step
       && (!event.data.message.source || (event.data.message.source.kind === 'tool' && event.data.message.source.callId === run.rootCallId)))
-    if (!result || !isValidNativeSeq(result.seq)) return []
-    return [{ run, seq: result.seq, commandVerified }]
+    if (matchedResults.length !== 1 || !isValidNativeSeq(matchedResults[0].seq)) return []
+    const result = matchedResults[0]
+    const sameSession = event => event.sessionId == null || event.sessionId === run.sessionId
+    if (!sameSession(call) || !sameSession(result)) return []
+    return [{
+      run,
+      seq: result.seq,
+      commandVerified,
+      rerunCommand,
+      rerunSafe: rerunSafe && result.data.message.isError === false,
+    }]
   })
+}
+
+/**
+ * Resolve one persisted review test digest reference back to its raw direct
+ * foreground bash command (preserving original comment markers so callers
+ * normalize exactly once via testCommandDigest) strictly for controlled rerun
+ * verification. Never include raw command text in errors, logs, or persisted
+ * records.
+ */
+export async function resolveReviewRerunCommand({ record, test, executionStore, sessionController, signal }) {
+  const reject = (code, message) => { throw new ReviewError(code, message) }
+  if (!record || typeof record !== 'object' || !test || typeof test !== 'object' || !executionStore || !sessionController) {
+    reject('TEST_RERUN_UNVERIFIED', '缺少核实测试复验所需的登记或原生会话接口，拒绝复验。')
+  }
+  const digestMatch = typeof test.command === 'string' ? COMMAND_DIGEST_REF_RE.exec(test.command) : null
+  if (!digestMatch) {
+    reject('TEST_RERUN_UNVERIFIED', '测试证据缺少受核验的持久化摘要引用，拒绝按原文或未知命令复验。')
+  }
+  if (test.exitCode !== 0) {
+    reject('TEST_RERUN_UNVERIFIED', '测试证据退出码不是 0，拒绝作为受控复验依据。')
+  }
+  const expectedDigest = digestMatch[1]
+  const expectedPath = canonical(record.worktreePath)
+  const expectedCommit = record.currentCandidate?.commit
+  const expectedExecutorId = candidateOwnerOf(record)
+  const expectedBranch = record.branch
+  if (!expectedPath || typeof expectedCommit !== 'string' || expectedCommit === ''
+    || typeof expectedExecutorId !== 'string' || expectedExecutorId === ''
+    || typeof expectedBranch !== 'string' || expectedBranch === '') {
+    reject('TEST_RERUN_UNVERIFIED', '当前审查候选缺少完整的执行者、分支、提交或工作树身份，拒绝复验。')
+  }
+  const native = test.native
+  if (!native || typeof native !== 'object'
+    || typeof native.sessionId !== 'string' || native.sessionId !== expectedExecutorId
+    || !isValidNativeSeq(native.seq)
+    || typeof native.head !== 'string' || native.head !== expectedCommit
+    || typeof native.cwd !== 'string' || canonical(native.cwd) !== expectedPath) {
+    reject('TEST_RERUN_UNVERIFIED', '测试证据的原生引用字段不完整或与当前候选不匹配，拒绝复验。')
+  }
+  const execution = typeof executionStore.getById === 'function' ? executionStore.getById(record.executionId) : null
+  if (!execution || execution.spaceId !== record.spaceId || execution.issueKey !== record.issueKey
+    || execution.branch !== expectedBranch || canonical(execution.worktreePath) !== expectedPath) {
+    reject('TEST_RERUN_UNVERIFIED', '测试证据对应的执行登记与当前工单、分支或工作树不一致，拒绝复验。')
+  }
+  const verified = await readVerifiedCandidateTestRuns({
+    record,
+    executionStore,
+    sessionController,
+    signal,
+    digests: new Set([expectedDigest]),
+  })
+  const matches = verified.filter(entry =>
+    entry.run.commandDigest === expectedDigest
+    && entry.seq === native.seq
+    && entry.run.sessionId === native.sessionId
+    && entry.run.head === native.head
+    && entry.run.branch === expectedBranch
+    && canonical(entry.run.cwd) === expectedPath)
+  if (matches.length > 1) {
+    reject('TEST_RERUN_AMBIGUOUS', '受控复验对应的原生测试记录不唯一，拒绝复验。')
+  }
+  if (matches.length === 0) {
+    reject('TEST_RERUN_UNVERIFIED', '无法在原生会话中核实该测试证据对应的唯一直接前台命令，拒绝复验。')
+  }
+  const match = matches[0]
+  if (match.commandVerified !== true || match.rerunSafe !== true
+    || typeof match.rerunCommand !== 'string' || match.rerunCommand === '') {
+    reject('TEST_RERUN_UNVERIFIED', '原生测试记录不是可安全重放的直接前台测试命令，拒绝复验。')
+  }
+  if (match.run.exitCode !== 0) {
+    reject('TEST_RERUN_FAILED_SOURCE', '原生测试记录退出码非 0，不能作为受控复验通过依据。')
+  }
+  const normalizedCommand = testCommandOf(match.rerunCommand)
+  const lowerNormalized = normalizedCommand.toLowerCase()
+  if (normalizedCommand === '' || COMMAND_DIGEST_REF_RE.test(lowerNormalized) || COMMAND_DIGEST_RE.test(lowerNormalized)) {
+    reject('TEST_RERUN_UNVERIFIED', '原生测试命令正文为空或仅为摘要标识，拒绝复验。')
+  }
+  if (isGitMutationCommand(normalizedCommand)) {
+    reject('TEST_RERUN_UNTRUSTED_COMMAND', '原生测试命令包含 Git 变更动作，拒绝复验。')
+  }
+  if (testCommandDigest(match.rerunCommand) !== expectedDigest) {
+    reject('TEST_RERUN_UNVERIFIED', '原生测试命令摘要与持久化摘要不一致，拒绝复验。')
+  }
+  return match.rerunCommand
 }
 
 /** List paired, verified native test run references for the current candidate without exposing raw command scripts. */

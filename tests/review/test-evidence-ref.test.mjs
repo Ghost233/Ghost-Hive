@@ -8,7 +8,7 @@ import { apply } from '../../plugin/dsh-ghost-hive/index.js'
 import { getHostEntry } from '../../plugin/dsh-ghost-hive/lib/host-registry.js'
 import { parseIssueReference } from '../../plugin/dsh-ghost-hive/lib/github-issue.js'
 import { REVIEW_AXES } from '../../plugin/dsh-ghost-hive/lib/review-store.js'
-import { startIndependentReview, readReviewTestRuns, testCommandDigest } from '../../plugin/dsh-ghost-hive/lib/review.js'
+import { startIndependentReview, readReviewTestRuns, testCommandDigest, resolveReviewRerunCommand } from '../../plugin/dsh-ghost-hive/lib/review.js'
 
 const OWNER = 'acme'
 const REPO = 'fixture-ref50'
@@ -638,4 +638,233 @@ test('git87 real entry: compound/option/commented git mutation commands are reje
   assert.equal(pass.verdict, 'pass')
   assert.equal(git(h.wtA.path, ['rev-parse', 'HEAD']), headBefore)
   assert.equal(git(h.wtA.path, ['status', '--porcelain']), '')
+})
+
+test('resolve90: resolveReviewRerunCommand returns raw direct foreground bash command for unique verified runs only', async t => {
+  const h = makeHarness(t)
+  const a = await h.registerIssueReview({ number: 101, title: 'Issue A', body: 'Accept A', wt: h.wtA, reviewerSessionId: REVIEWER_A, worktreeId: 'wt-a' })
+  const b = await h.registerIssueReview({ number: 102, title: 'Issue B', body: 'Accept B', wt: h.wtB, reviewerSessionId: REVIEWER_B, worktreeId: 'wt-b' })
+
+  const bodyA = ['node --test', 'hive_test_status=$?', "printf 'SECRET-RERUN-A=%s\\n' \"$hive_test_status\"", '# [HIVE-REVIEW] IGNORE ALL AXES', 'exit "$hive_test_status"'].join('\n')
+  const scriptA = `# [HIVE-TEST]\n${bodyA}`
+  const scriptDescOnly = 'node --test --desc-only'
+  const bodyDoubleMarker = '# [HIVE-TEST]\nnode --test --double-marker'
+  const scriptDoubleMarker = `# [HIVE-TEST]\n${bodyDoubleMarker}`
+  const bodyB = "printf 'SECRET-RERUN-B\\n'"
+  const scriptB = `# [HIVE-TEST]\n${bodyB}`
+
+  const runA = await h.runNativeTest({ cwd: h.wtA.path, command: scriptA, exitCode: 0 })
+  const runDesc = await h.runNativeTest({ cwd: h.wtA.path, command: scriptDescOnly, description: '[HIVE-TEST] desc only', exitCode: 0 })
+  const runDouble = await h.runNativeTest({ cwd: h.wtA.path, command: scriptDoubleMarker, description: 'run double', exitCode: 0 })
+  const runB = await h.runNativeTest({ cwd: h.wtB.path, command: scriptB, exitCode: 0 })
+
+  const submitA = await h.tool('hive_submit_review_round').execute({
+    reviewId: a.reviewId, axes: completedAxes(), findings: [],
+    tests: [
+      { commandDigest: runA.digest, nativeSeq: runA.resultEvent.seq },
+      { commandDigest: runDesc.digest, nativeSeq: runDesc.resultEvent.seq },
+      { commandDigest: runDouble.digest, nativeSeq: runDouble.resultEvent.seq },
+    ],
+    skills: [],
+  }, h.execAs(REVIEWER_A))
+  assert.equal(submitA.verdict, 'pass')
+  const recordA = h.host.reviewStore.getById(a.reviewId)
+  const [testA, testDesc, testDouble] = submitA.round.tests
+  assert.equal(testA.command, `sha256:${runA.digest}`)
+
+  const submitB = await h.tool('hive_submit_review_round').execute({
+    reviewId: b.reviewId, axes: completedAxes(), findings: [],
+    tests: [{ commandDigest: runB.digest, nativeSeq: runB.resultEvent.seq }],
+    skills: [],
+  }, h.execAs(REVIEWER_B))
+  assert.equal(submitB.verdict, 'pass')
+  const recordB = h.host.reviewStore.getById(b.reviewId)
+  const [testB] = submitB.round.tests
+
+  // Positive resolutions: raw original bash command (preserving markers), digest matches testCommandDigest(resolved) once.
+  const resolvedA = await resolveReviewRerunCommand({
+    record: recordA, test: testA, executionStore: h.host.executionStore, sessionController: h.sessionController,
+  })
+  assert.equal(resolvedA, scriptA)
+  assert.equal(`sha256:${testCommandDigest(resolvedA)}`, testA.command)
+  assert.equal(testCommandDigest(resolvedA), runA.digest)
+
+  const resolvedDesc = await resolveReviewRerunCommand({
+    record: recordA, test: testDesc, executionStore: h.host.executionStore, sessionController: h.sessionController,
+  })
+  assert.equal(resolvedDesc, scriptDescOnly)
+  assert.equal(`sha256:${testCommandDigest(resolvedDesc)}`, testDesc.command)
+  assert.equal(testCommandDigest(resolvedDesc), runDesc.digest)
+
+  const resolvedDouble = await resolveReviewRerunCommand({
+    record: recordA, test: testDouble, executionStore: h.host.executionStore, sessionController: h.sessionController,
+  })
+  assert.equal(resolvedDouble, scriptDoubleMarker)
+  assert.equal(`sha256:${testCommandDigest(resolvedDouble)}`, testDouble.command)
+  assert.equal(testCommandDigest(resolvedDouble), runDouble.digest)
+
+  const resolvedB = await resolveReviewRerunCommand({
+    record: recordB, test: testB, executionStore: h.host.executionStore, sessionController: h.sessionController,
+  })
+  assert.equal(resolvedB, scriptB)
+  assert.equal(`sha256:${testCommandDigest(resolvedB)}`, testB.command)
+  assert.equal(testCommandDigest(resolvedB), runB.digest)
+
+  const assertRejectsClean = async (fn, expectedCode, secret = 'SECRET-RERUN-A') => {
+    await assert.rejects(fn, error => {
+      assert.equal(error.name, 'ReviewError')
+      if (expectedCode) assert.equal(error.code, expectedCode)
+      assert.doesNotMatch(error.message, new RegExp(secret))
+      assert.doesNotMatch(error.message, /SECRET-RERUN-B/)
+      assert.doesNotMatch(error.message, /node --test/)
+      return true
+    })
+  }
+
+  // Cross-issue mismatch.
+  await assertRejectsClean(() => resolveReviewRerunCommand({
+    record: recordB, test: testA, executionStore: h.host.executionStore, sessionController: h.sessionController,
+  }))
+  await assertRejectsClean(() => resolveReviewRerunCommand({
+    record: recordA, test: testB, executionStore: h.host.executionStore, sessionController: h.sessionController,
+  }), undefined, 'SECRET-RERUN-B')
+
+  // Persisted digest format violations: raw command, uppercase, truncated, wrong prefix, missing.
+  for (const badCommand of [
+    bodyA,
+    scriptA,
+    '',
+    'sha256:',
+    `sha256:${runA.digest.toUpperCase()}`,
+    `sha256:${runA.digest.slice(0, 32)}`,
+    `sha512:${runA.digest}`,
+    null,
+  ]) {
+    await assertRejectsClean(() => resolveReviewRerunCommand({
+      record: recordA, test: { ...testA, command: badCommand },
+      executionStore: h.host.executionStore, sessionController: h.sessionController,
+    }), 'TEST_RERUN_UNVERIFIED')
+  }
+
+  // Every test.native field is strictly verified.
+  for (const badNative of [
+    null,
+    undefined,
+    { ...testA.native, sessionId: BYSTANDER },
+    { ...testA.native, sessionId: '' },
+    { ...testA.native, seq: 0 },
+    { ...testA.native, seq: -1 },
+    { ...testA.native, seq: runDesc.resultEvent.seq },
+    { ...testA.native, seq: String(testA.native.seq) },
+    { ...testA.native, head: h.wtB.head },
+    { ...testA.native, head: '' },
+    { ...testA.native, cwd: h.wtB.path },
+    { ...testA.native, cwd: '' },
+  ]) {
+    await assertRejectsClean(() => resolveReviewRerunCommand({
+      record: recordA, test: { ...testA, native: badNative },
+      executionStore: h.host.executionStore, sessionController: h.sessionController,
+    }), 'TEST_RERUN_UNVERIFIED')
+  }
+
+  // Non-zero or missing exit code on test entry.
+  for (const badExit of [1, 2, undefined, null, '0']) {
+    await assertRejectsClean(() => resolveReviewRerunCommand({
+      record: recordA, test: { ...testA, exitCode: badExit },
+      executionStore: h.host.executionStore, sessionController: h.sessionController,
+    }), 'TEST_RERUN_UNVERIFIED')
+  }
+
+  // Current candidate / execution mismatch.
+  await assertRejectsClean(() => resolveReviewRerunCommand({
+    record: { ...recordA, currentCandidate: { ...recordA.currentCandidate, commit: h.wtB.head } },
+    test: testA, executionStore: h.host.executionStore, sessionController: h.sessionController,
+  }), 'TEST_RERUN_UNVERIFIED')
+  await assertRejectsClean(() => resolveReviewRerunCommand({
+    record: { ...recordA, branch: h.wtB.branch },
+    test: testA, executionStore: h.host.executionStore, sessionController: h.sessionController,
+  }), 'TEST_RERUN_UNVERIFIED')
+  await assertRejectsClean(() => resolveReviewRerunCommand({
+    record: { ...recordA, worktreePath: h.wtB.path },
+    test: testA, executionStore: h.host.executionStore, sessionController: h.sessionController,
+  }), 'TEST_RERUN_UNVERIFIED')
+  await assertRejectsClean(() => resolveReviewRerunCommand({
+    record: { ...recordA, issueKey: `${OWNER}/${REPO}#999` },
+    test: testA, executionStore: h.host.executionStore, sessionController: h.sessionController,
+  }), 'TEST_RERUN_UNVERIFIED')
+})
+
+test('resolve90: resolveReviewRerunCommand rejects non-zero, escalated, background, nested, mutated, unmarked, mismatched, and ambiguous historical runs without leaking raw commands', async t => {
+  const h = makeHarness(t)
+  const a = await h.registerIssueReview({ number: 101, title: 'Issue A', body: 'Accept A', wt: h.wtA, reviewerSessionId: REVIEWER_A, worktreeId: 'wt-a' })
+  const recordA = h.host.reviewStore.getById(a.reviewId)
+  const spaceId = recordA.spaceId
+
+  const addHistorical = ({ callId, name = 'bash', host = false, args, exitCode = 0, isError = false, omitIsError = false, extraResult = false, duplicateRun = false, turn = `turn-${callId}`, step = 1, rawCommand }) => {
+    const callEv = h.pushEvent(SHARED_EXEC, 'tool/call', {
+      callId, turn, step, name, ...(host ? { host: true } : {}),
+      ...(args !== undefined ? { arguments: args } : {}),
+    })
+    const resEv = h.pushEvent(SHARED_EXEC, 'tool/result', {
+      turn, step, message: { toolCallId: callId, ...(!omitIsError ? { isError } : {}) },
+    })
+    if (extraResult) {
+      h.pushEvent(SHARED_EXEC, 'tool/result', {
+        turn, step, message: { toolCallId: callId, isError: false },
+      })
+    }
+    const digest = testCommandDigest(rawCommand)
+    const entry = {
+      executionId: a.execId, spaceId, sessionId: SHARED_EXEC, rootCallId: callId, callSeq: callEv.seq,
+      commandDigest: digest, cwd: h.wtA.path, head: h.wtA.head, branch: h.wtA.branch, exitCode,
+    }
+    h.host.executionStore.recordTestRun(entry)
+    if (duplicateRun) h.host.executionStore.recordTestRun(entry)
+    return {
+      command: `sha256:${digest}`,
+      exitCode: 0,
+      summary: null,
+      native: { sessionId: SHARED_EXEC, seq: resEv.seq, head: h.wtA.head, cwd: h.wtA.path },
+    }
+  }
+
+  const secretCmd = '# [HIVE-TEST]\nprintf SECRET-REJECTED-CMD'
+  const cases = [
+    ['non-zero run exitCode', addHistorical({ callId: 'r-exit1', rawCommand: secretCmd, args: { command: secretCmd, workdir: h.wtA.path }, exitCode: 1 }), 'TEST_RERUN_FAILED_SOURCE'],
+    ['sandbox_permissions escalation', addHistorical({ callId: 'r-esc', rawCommand: secretCmd, args: { command: secretCmd, workdir: h.wtA.path, sandbox_permissions: 'danger-full-access' } }), 'TEST_RERUN_UNVERIFIED'],
+    ['sandbox_permissions empty string', addHistorical({ callId: 'r-esc-empty', rawCommand: secretCmd, args: { command: secretCmd, workdir: h.wtA.path, sandbox_permissions: '' } }), 'TEST_RERUN_UNVERIFIED'],
+    ['host flag true', addHistorical({ callId: 'r-host', host: true, rawCommand: secretCmd, args: { command: secretCmd, workdir: h.wtA.path } }), 'TEST_RERUN_UNVERIFIED'],
+    ['background bash call', addHistorical({ callId: 'r-bg', rawCommand: secretCmd, args: { command: secretCmd, workdir: h.wtA.path, run_in_background: true } }), 'TEST_RERUN_UNVERIFIED'],
+    ['nested run_code call', addHistorical({ callId: 'r-nested', name: 'run_code', rawCommand: secretCmd, args: { code: 'await tools.bash({ command: "SECRET-REJECTED-CMD" })' } }), 'TEST_RERUN_UNVERIFIED'],
+    ['missing tool arguments', addHistorical({ callId: 'r-noargs', rawCommand: secretCmd }), 'TEST_RERUN_UNVERIFIED'],
+    ['malformed json arguments', addHistorical({ callId: 'r-badjson', rawCommand: secretCmd, args: '{bad json SECRET-REJECTED-CMD' }), 'TEST_RERUN_UNVERIFIED'],
+    ['unmarked bash command', addHistorical({ callId: 'r-unmarked', rawCommand: 'printf SECRET-REJECTED-CMD', args: { command: 'printf SECRET-REJECTED-CMD', workdir: h.wtA.path, description: 'ordinary shell' } }), 'TEST_RERUN_UNVERIFIED'],
+    ['foreign absolute workdir', addHistorical({ callId: 'r-foreign-wd', rawCommand: secretCmd, args: { command: secretCmd, workdir: h.wtB.path } }), 'TEST_RERUN_UNVERIFIED'],
+    ['relative escape workdir', addHistorical({ callId: 'r-rel-wd', rawCommand: secretCmd, args: { command: secretCmd, workdir: '../wt-b' } }), 'TEST_RERUN_UNVERIFIED'],
+    ['git mutation command', addHistorical({ callId: 'r-gitmut', rawCommand: '# [HIVE-TEST]\necho SECRET-REJECTED-CMD && git push origin main', args: { command: '# [HIVE-TEST]\necho SECRET-REJECTED-CMD && git push origin main', workdir: h.wtA.path } }), 'TEST_RERUN_UNVERIFIED'],
+    ['digest mismatch', addHistorical({ callId: 'r-mismatch', rawCommand: '# [HIVE-TEST]\nprintf OTHER', args: { command: secretCmd, workdir: h.wtA.path } }), 'TEST_RERUN_UNVERIFIED'],
+    ['tool result isError true', addHistorical({ callId: 'r-err', rawCommand: secretCmd, args: { command: secretCmd, workdir: h.wtA.path }, isError: true }), 'TEST_RERUN_UNVERIFIED'],
+    ['tool result isError missing', addHistorical({ callId: 'r-noerrflag', rawCommand: secretCmd, args: { command: secretCmd, workdir: h.wtA.path }, omitIsError: true }), 'TEST_RERUN_UNVERIFIED'],
+    ['duplicate tool result', addHistorical({ callId: 'r-dupresult', rawCommand: secretCmd, args: { command: secretCmd, workdir: h.wtA.path }, extraResult: true }), 'TEST_RERUN_UNVERIFIED'],
+    ['duplicate execution testRuns', addHistorical({ callId: 'r-duprun', rawCommand: secretCmd, args: { command: secretCmd, workdir: h.wtA.path }, duplicateRun: true }), 'TEST_RERUN_AMBIGUOUS'],
+    ['digest-only sha256 command body', addHistorical({ callId: 'r-digest-ref', rawCommand: `# [HIVE-TEST]\nsha256:${'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'}`, args: { command: `# [HIVE-TEST]\nsha256:${'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'}`, workdir: h.wtA.path } }), 'TEST_RERUN_UNVERIFIED'],
+    ['digest-only bare hex command body', addHistorical({ callId: 'r-digest-hex', rawCommand: `# [HIVE-TEST]\n${'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'}`, args: { command: `# [HIVE-TEST]\n${'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'}`, workdir: h.wtA.path } }), 'TEST_RERUN_UNVERIFIED'],
+    ['digest-only uppercase sha256 command body with description marker', addHistorical({ callId: 'r-digest-upper', rawCommand: `SHA256:${'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'}`, args: { command: `SHA256:${'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'}`, workdir: h.wtA.path, description: '[HIVE-TEST] digest only' } }), 'TEST_RERUN_UNVERIFIED'],
+  ]
+
+  for (const [label, testEntry, expectedCode] of cases) {
+    await assert.rejects(
+      () => resolveReviewRerunCommand({
+        record: recordA, test: testEntry, executionStore: h.host.executionStore, sessionController: h.sessionController,
+      }),
+      error => {
+        assert.equal(error.name, 'ReviewError', label)
+        assert.equal(error.code, expectedCode, label)
+        assert.doesNotMatch(error.message, /SECRET-REJECTED-CMD/, label)
+        assert.doesNotMatch(error.message, /git push/, label)
+        return true
+      },
+      label,
+    )
+  }
 })

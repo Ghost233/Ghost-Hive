@@ -9,9 +9,38 @@ import { mainIssueIdentity } from './worktree.js'
 import { assessBranchProtection, BranchProtectionError } from './branch-protection.js'
 import { recordMergeConflict, resubmissionGate } from './merge-conflict.js'
 import { reworkDeliveryGate } from './downstream-rework.js'
+import { testCommandDigest } from './review.js'
 
 const execFileAsync = promisify(execFile)
 const mergeChains = new Map()
+const COMMAND_DIGEST_REF_RE = /^sha256:([0-9a-f]{64})$/
+
+/** Resolve a digest-referenced test command only through the injected controlled resolver; never store or leak raw scripts. */
+async function resolveVerificationCommand({ resolveTestCommand, review, test }) {
+  const command = String(test?.command ?? '').trim()
+  if (command === '') throw new IntegrationMergeError('EVIDENCE_GAP', '审查测试证据缺少可复验的命令；证据不全不合。')
+  if (!command.startsWith('sha256:')) return { command, execCommand: command, isDigestRef: false }
+  const match = COMMAND_DIGEST_REF_RE.exec(command)
+  if (!match) {
+    throw new IntegrationMergeError('EVIDENCE_GAP', '审查测试命令摘要标识格式无效（必须为 sha256:<64位小写十六进制>）；复验前拒绝合入。')
+  }
+  if (typeof resolveTestCommand !== 'function') {
+    throw new IntegrationMergeError('EVIDENCE_GAP', `审查测试命令仅登记摘要标识 ${command}，缺少受控命令解析器（resolveTestCommand）；复验前拒绝合入。`)
+  }
+  let resolved
+  try {
+    resolved = await resolveTestCommand({ record: review, test })
+  } catch {
+    throw new IntegrationMergeError('EVIDENCE_GAP', `审查测试命令摘要标识 ${command} 解析失败；复验前拒绝合入。`)
+  }
+  if (typeof resolved !== 'string' || resolved.trim() === '') {
+    throw new IntegrationMergeError('EVIDENCE_GAP', `审查测试命令摘要标识 ${command} 未返回有效命令；复验前拒绝合入。`)
+  }
+  if (testCommandDigest(resolved) !== match[1]) {
+    throw new IntegrationMergeError('EVIDENCE_GAP', `审查测试命令摘要标识 ${command} 与解析返回命令摘要不一致；复验前拒绝合入。`)
+  }
+  return { command, execCommand: resolved.trim(), isDigestRef: true }
+}
 
 export class IntegrationMergeError extends Error {
   constructor(code, message) {
@@ -327,6 +356,8 @@ export async function mergeExecutionPr({
   // Optional persistent downstream-rework gate: invalidated #35 evidence must
   // not reach a merge even when the review record itself still looks passed.
   reworkStore = null,
+  // Optional entry-proxy resolver for sha256:<64-hex> test command refs, called only when impact re-verification executes.
+  resolveTestCommand = null,
 }) {
   if (!mergeStore || typeof mergeStore.register !== 'function') throw new IntegrationMergeError('MERGE_STORE_REQUIRED', '缺少受保护合并登记存储。')
   if (!iterationStore || typeof iterationStore.getById !== 'function') throw new IntegrationMergeError('ITERATION_STORE_REQUIRED', '缺少迭代集成分支登记存储。')
@@ -621,6 +652,10 @@ export async function mergeExecutionPr({
     let rerun = []
     let reused = []
     if (affectedBy.length > 0) {
+      const verificationCommands = []
+      for (const test of round.tests) {
+        verificationCommands.push(await resolveVerificationCommand({ resolveTestCommand, review, test }))
+      }
       const trialDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ghost-hive-merge-trial-'))
       try {
         const trial = await mergeAdapter.trialMerge({ ...baseRequest, branch: iteration.branch, candidateCommit, dir: trialDir })
@@ -639,15 +674,14 @@ export async function mergeExecutionPr({
         if (trial.tip !== tip.sha) {
           throw new IntegrationMergeError('ITERATION_TIP_DIVERGED', `试合并基准 ${trial.tip} 与远端 tip ${tip.sha} 不一致；停止合入等待核对。`)
         }
-        for (const test of round.tests) {
-          const command = String(test.command ?? '').trim()
-          if (command === '') throw new IntegrationMergeError('EVIDENCE_GAP', '审查测试证据缺少可复验的命令；证据不全不合。')
+        for (const { command, execCommand, isDigestRef } of verificationCommands) {
           try {
-            const run = await exec('/bin/sh', ['-c', command], { cwd: trialDir, env, timeout: 120_000, maxBuffer: 8 * 1024 * 1024 })
+            const run = await exec('/bin/sh', ['-c', execCommand], { cwd: trialDir, env, timeout: 120_000, maxBuffer: 8 * 1024 * 1024 })
             rerun.push({ command, exitCode: typeof run?.code === 'number' ? run.code : 0, ranAt: new Date().toISOString(), trialTip: trial.tip })
           } catch (error) {
             const code = typeof error?.code === 'number' ? error.code : null
-            throw new IntegrationMergeError('CHECK_RERUN_FAILED', `按影响复验失败：\`${command}\` 在实际集成分支 tip ${trial.tip} 上退出码 ${code ?? '异常'}（${clip(error?.stderr ?? error?.message ?? error, 200)}）；拒绝合入。`)
+            const detail = isDigestRef ? '' : `（${clip(error?.stderr ?? error?.message ?? error, 200)}）`
+            throw new IntegrationMergeError('CHECK_RERUN_FAILED', `按影响复验失败：\`${command}\` 在实际集成分支 tip ${trial.tip} 上退出码 ${code ?? '异常'}${detail}；拒绝合入。`)
           }
         }
       } finally {
