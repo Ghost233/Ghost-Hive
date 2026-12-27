@@ -10,6 +10,7 @@ import { openIterationStore } from '../plugin/dsh-ghost-hive/lib/iteration-store
 import { createCapacityService } from '../plugin/dsh-ghost-hive/lib/capacity-service.js'
 import { createSupervisionService, resolveSupervisionConfig } from '../plugin/dsh-ghost-hive/lib/supervision-service.js'
 import { registerExecutionWait, summarizeHandoffRecall } from '../plugin/dsh-ghost-hive/lib/supervision/handoff.js'
+import { observedHandoffRecall } from '../scripts/h217-verify-evidence.mjs'
 
 const REPO = 'github.com/acme-org/service-alpha'
 const BODY = ['## 验收标准', '', '- [x] 第一项已完成', '- [ ] 第二项待做', '- [ ] 第三项待做'].join('\n')
@@ -289,6 +290,105 @@ test('the ordinary resume queue waits for the exact candidate being checked for 
   const unlocked = await h.capacityService.start()
   await Promise.all(unlocked.pending)
   assert.equal(h.prompted[1]?.requestId, 'hive-resume-7-1')
+})
+
+
+test('a delivered and resolved recall stays provable after a second recall request overwrites the marker', async t => {
+  const h = makeHarness(t)
+  const settleNative = deliveryId => {
+    const record = h.recordOf(7)
+    const delivery = record.deliveries.find(item => item.id === deliveryId)
+    const promptText = h.prompted.find(item => item.requestId === deliveryId)?.content?.[0]?.text ?? ''
+    const turn = delivery.turn ?? record.deliveries.length
+    const msg = { id: 'msg-' + deliveryId, role: 'user', source: { kind: 'user', rpcId: deliveryId }, content: [{ type: 'text', text: promptText }] }
+    h.addEvent(record.sessionId, { sessionId: record.sessionId, type: 'turn/start', data: { turn } })
+    h.addEvent(record.sessionId, { sessionId: record.sessionId, type: 'agent/inbox/spliced', data: { inserted: [structuredClone(msg)] } })
+    const userSeq = h.eventsOf(record.sessionId).at(-1).seq + 1
+    h.addEvent(record.sessionId, { sessionId: record.sessionId, type: 'user/message', data: msg })
+    const endSeq = h.eventsOf(record.sessionId).at(-1).seq + 1
+    h.addEvent(record.sessionId, { sessionId: record.sessionId, type: 'turn/end', data: { turn, reason: { kind: 'completed' } } })
+    h.store.update(record.id, next => {
+      const target = next.deliveries.find(item => item.id === deliveryId)
+      target.status = 'observed'
+      target.endKind = 'completed'
+      target.userSeq = userSeq
+      target.endSeq = endSeq
+      target.turn = turn
+    })
+    h.store.releaseSeat(record.id, { reason: 'test-settled' })
+  }
+  const reloadRow = () => openExecutionStore(path.join(h.dir, 'executions.json')).getByIssue(REPO, 7)
+
+  await h.capacityService.tick()
+  settleNative(h.recordOf(7).deliveries.at(-1).id)
+  await h.supervision.scan('manual')
+  const recalled1 = h.recordOf(7).handoffRecall
+  assert.equal(recalled1.status, 'delivered')
+  assert.equal(recalled1.deliveryId, 'hive-recall-7-1')
+  settleNative(recalled1.deliveryId)
+
+  const resolved1At = new Date(Date.parse(recalled1.deliveredAt) + 5000).toISOString()
+  const waited = registerExecutionWait({
+    executionStore: h.store, sessionId: recalled1.targetSessionId, issueKey: recalled1.issueKey ?? h.recordOf(7).issueKey,
+    cwd: h.recordOf(7).worktreePath, condition: '外部 CI 结果返回', at: resolved1At,
+  })
+  assert.equal(waited.handoffRecall.status, 'resolved')
+  assert.equal(waited.handoffRecall.resolvedReason, 'wait-registered')
+  const events = h.eventsOf(recalled1.targetSessionId)
+  const provenBefore = observedHandoffRecall(events, reloadRow())
+  assert.equal(provenBefore?.recallId, 'hive-recall-7-1', 'the first settled recall is provable before the second request')
+
+  registerExecutionWait({
+    executionStore: h.store, sessionId: recalled1.targetSessionId, issueKey: h.recordOf(7).issueKey,
+    cwd: h.recordOf(7).worktreePath, condition: '外部 CI 结果返回', resolveRegisteredAt: waited.wait.registeredAt,
+    at: new Date(Date.parse(resolved1At) + 5000).toISOString(),
+  })
+
+  // Second omission: the supervision loop registers request #2 before capacity dispatches it.
+  const realTick = h.capacityService.tick
+  h.capacityService.tick = async () => ({ results: [], skipped: [] })
+  let scan2
+  try { scan2 = await h.supervision.scan('manual') } finally { h.capacityService.tick = realTick }
+  const secondMarker = h.recordOf(7).handoffRecall
+  assert.ok(scan2.recalls.some(item => item.action === 'requested'), JSON.stringify(scan2.recalls))
+  assert.equal(secondMarker.status, 'requested', 'second recall has not been delivered yet')
+  assert.notEqual(secondMarker.deliveryId, recalled1.deliveryId)
+
+  const reloadedAfter = reloadRow()
+  const persistedProof = reloadedAfter.deliveries.find(d => d.id === recalled1.deliveryId)?.handoffRecallProof
+  assert.equal(persistedProof?.deliveryId, recalled1.deliveryId)
+  assert.equal(persistedProof?.issueKey, reloadedAfter.issueKey)
+  const provenAfter = observedHandoffRecall(events, reloadedAfter)
+  assert.equal(provenAfter?.recallId, recalled1.deliveryId, 'overwriting the marker with an undelivered second request must not erase the settled first recall')
+  assert.equal(provenAfter?.resolvedAt, resolved1At)
+
+  // Superseded delivery retention must never count as a live recall receipt.
+  h.store.update(h.recordOf(7).id, next => {
+    const old = next.deliveries.find(item => item.id === recalled1.deliveryId)
+    old.superseded = { at: resolved1At, byRevision: 2, reason: '需求更新替代' }
+  })
+  assert.equal(observedHandoffRecall(events, reloadRow()), undefined, 'a superseded recall delivery cannot prove recovery')
+  h.store.update(h.recordOf(7).id, next => {
+    delete next.deliveries.find(item => item.id === recalled1.deliveryId).superseded
+  })
+
+  // Once the second recall is delivered, settled and resolved itself, the current valid marker wins.
+  for (let i = 0; i < 40 && h.recordOf(7).handoffRecall?.status !== 'delivered'; i++) {
+    await h.capacityService.tick()
+    if (h.recordOf(7).handoffRecall?.status !== 'delivered') await new Promise(r => setTimeout(r, 25))
+  }
+  assert.equal(h.recordOf(7).handoffRecall.status, 'delivered')
+  const recalled2 = h.recordOf(7).handoffRecall
+  assert.ok(h.prompted.some(item => item.requestId === recalled2.deliveryId), 'the second recall was genuinely dispatched to the executor session')
+  settleNative(recalled2.deliveryId)
+  const resolved2At = new Date(Date.parse(recalled2.deliveredAt) + 5000).toISOString()
+  registerExecutionWait({
+    executionStore: h.store, sessionId: recalled2.targetSessionId, issueKey: h.recordOf(7).issueKey,
+    cwd: h.recordOf(7).worktreePath, condition: '第二次外部 CI 返回', at: resolved2At,
+  })
+  const provenCurrent = observedHandoffRecall(events, reloadRow())
+  assert.equal(provenCurrent?.recallId, recalled2.deliveryId, 'a fully proven current marker takes priority over retained history')
+  assert.equal(provenCurrent?.resolvedAt, resolved2At)
 })
 
 test('a recalled executor that does real work becomes a normal resume round, not another omission recall', async (t) => {

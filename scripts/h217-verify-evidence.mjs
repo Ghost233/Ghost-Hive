@@ -549,8 +549,7 @@ export function observedRepairSession(lookup, a, b, repair, review) {
   if (failedAt !== null && acquiredAt !== null && passedAt !== null && failedAt <= acquiredAt && acquiredAt <= passedAt) return sid
 }
 
-export function observedHandoffRecall(events, row) {
-  const recall = row?.handoffRecall
+function provenRecallCandidate(events, row, recall) {
   if (recall?.requestedBy !== 'supervision' || recall.kind !== 'omission' || recall.status !== 'resolved'
     || !Number.isSafeInteger(recall.attempts) || recall.attempts < 1 || !isNonEmptyString(recall.deliveryId)
     || !/^(?:progress-resumed|progress|completed|receipt-recorded|wait-registered)(?::|$)/.test(recall.resolvedReason ?? '')) return
@@ -571,6 +570,21 @@ export function observedHandoffRecall(events, row) {
   if (end?.type !== 'turn/end' || end.seq !== delivery.endSeq || end.data?.reason?.kind !== 'completed') return
   return { issueKey: row.issueKey, occurred: true, recallTriggeredBy: 'hive-supervision',
     recallId: delivery.id, recovered: true, resolvedAt: recall.resolvedAt }
+}
+
+export function observedHandoffRecall(events, row) {
+  const current = provenRecallCandidate(events, row, row?.handoffRecall)
+  if (current) return current
+  const deliveries = Array.isArray(row?.deliveries) ? row.deliveries : []
+  for (let i = deliveries.length - 1; i >= 0; i--) {
+    const delivery = deliveries[i]
+    const proof = delivery?.handoffRecallProof
+    if (!delivery || typeof proof !== 'object' || proof === null) continue
+    if (proof.deliveryId !== delivery.id || proof.issueKey !== row.issueKey || delivery.superseded) continue
+    const retained = provenRecallCandidate(events, row, { ...proof, deliveryId: delivery.id })
+    if (retained) return retained
+  }
+  return undefined
 }
 
 // Only completed ordinary corrections with no diagnostic activity are outside the Sol audit.

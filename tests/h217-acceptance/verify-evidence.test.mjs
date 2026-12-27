@@ -10,6 +10,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
   verifyH217Evidence,
+  observedHandoffRecall,
   loadEvidenceBundleFromDir,
   REQUIRED_SUPERVISION_MODEL,
 } from '../../scripts/h217-verify-evidence.mjs'
@@ -1017,6 +1018,136 @@ test('counterexample 4: unbacked or missing handoff omission recall fails AC2', 
     assert.equal(report.checks.handoffOmissionRecovered, false)
     assert.ok(report.failures.some(f => f.code === 'HANDOFF_OMISSION_UNBACKED'))
   })
+})
+
+
+test('a settled recall retained on its delivery survives a second request across storage reload and both verifier paths', async () => {
+  const { buildObservedEvidence } = await import('../../scripts/h217-live/evidence.mjs')
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'h217-recall-retention-'))
+  try {
+    writeRealPositiveRunDir(dir)
+    const execPath = path.join(dir, 'state', 'executions.json')
+    const nativePath = path.join(dir, 'native-events.jsonl')
+    const store = openExecutionStore(execPath)
+    const initial = store.list().find(row => row.number === 1 && row.repo === 'repo-a')
+    const firstRecall = structuredClone(initial.handoffRecall)
+    const firstProof = {
+      deliveryId: firstRecall.deliveryId, issueKey: initial.issueKey,
+      status: firstRecall.status, kind: firstRecall.kind, requestedBy: firstRecall.requestedBy,
+      targetSessionId: firstRecall.targetSessionId, attempts: firstRecall.attempts,
+      requestedAt: firstRecall.requestedAt, deliveredAt: firstRecall.deliveredAt,
+      resolvedAt: firstRecall.resolvedAt, resolvedReason: firstRecall.resolvedReason,
+    }
+    // A new, not-yet-delivered recall request overwrites row.handoffRecall on disk.
+    const secondId = 'hive-recall-1-second'
+    store.update(initial.id, row => {
+      const d1 = row.deliveries.find(d => d.id === firstRecall.deliveryId)
+      d1.handoffRecallProof = firstProof
+      d1.requestedAt = firstRecall.requestedAt
+      d1.acceptedAt = firstRecall.deliveredAt
+      row.handoffRecall = {
+        status: 'requested', kind: 'omission', requestedBy: 'supervision', fingerprint: 'fp-a1-second',
+        deliveryId: secondId, targetSessionId: firstRecall.targetSessionId, attempts: 1,
+        requestedAt: '2026-12-26T06:03:00.000Z',
+      }
+    })
+
+    const reloaded1 = loadEvidenceBundleFromDir(dir)
+    assert.deepEqual(reloaded1.storeErrors, [])
+    const row1 = reloaded1.persisted.executions.executions.find(r => r.id === initial.id)
+    const proof1 = observedHandoffRecall(reloaded1.nativeEvents, row1)
+    assert.equal(proof1?.recallId, firstRecall.deliveryId, 'historical settled delivery proves the first recall')
+    assert.equal(proof1?.resolvedAt, firstRecall.resolvedAt)
+    const observed1 = await buildObservedEvidence(reloaded1)
+    assert.equal(observed1.scenarios.handoffOmission?.recallId, firstRecall.deliveryId)
+    assert.equal(verifyH217Evidence({ ...reloaded1, scenarios: { ...reloaded1.scenarios, handoffOmission: observed1.scenarios.handoffOmission } }).checks.handoffOmissionRecovered, true)
+
+    // Negative controls: none of these may pass for the historical fallback.
+    const summaryFor = (id, resolvedAt) => ({ issueKey: initial.issueKey, occurred: true, recallTriggeredBy: 'hive-supervision', recallId: id, recovered: true, resolvedAt })
+    const withRow = (fn, b = reloaded1) => {
+      const mutated = structuredClone(b.persisted.executions.executions.find(r => r.id === initial.id))
+      fn(mutated)
+      return { ...b, persisted: { ...b.persisted, executions: { ...b.persisted.executions, executions: b.persisted.executions.executions.map(r => r.id === initial.id ? mutated : r) } } }
+    }
+    const verifyClaim = (b, claim, events = b.nativeEvents) => verifyH217Evidence({ ...b, nativeEvents: events, scenarios: { ...b.scenarios, handoffOmission: claim } }).checks.handoffOmissionRecovered
+    const findRow = b => b.persisted.executions.executions.find(r => r.id === initial.id)
+    // Name alone (no proof on the delivery)
+    const nameOnly = withRow(mutated => { delete mutated.deliveries.find(d => d.id === firstRecall.deliveryId).handoffRecallProof })
+    assert.equal(observedHandoffRecall(nameOnly.nativeEvents, findRow(nameOnly)), undefined)
+    assert.equal(verifyClaim(nameOnly, summaryFor(firstRecall.deliveryId, firstRecall.resolvedAt)), false)
+
+    // Disallowed resolution reasons (waiting / manual stop) never count as recovery
+    for (const badReason of ['waiting-external: 仍在等待', 'stopped: 人工停止']) {
+      const bad = withRow(mutated => { mutated.deliveries.find(d => d.id === firstRecall.deliveryId).handoffRecallProof.resolvedReason = badReason })
+      assert.equal(observedHandoffRecall(bad.nativeEvents, findRow(bad)), undefined, badReason)
+    }
+
+    // Time inversion in retained proof
+    const inverted = withRow(mutated => { mutated.deliveries.find(d => d.id === firstRecall.deliveryId).handoffRecallProof.resolvedAt = firstRecall.requestedAt })
+    assert.equal(observedHandoffRecall(inverted.nativeEvents, findRow(inverted)), undefined, 'resolvedAt before deliveredAt is rejected')
+
+    // Native turn / inbox / session cross-checks
+    for (const removeSeq of [5, 6, 7]) {
+      const missing = reloaded1.nativeEvents.filter(e => !(e.sessionId === initial.sessionId && e.seq === removeSeq))
+      assert.equal(observedHandoffRecall(missing, row1), undefined, 'missing native event seq ' + removeSeq)
+      assert.equal(verifyClaim(reloaded1, summaryFor(firstRecall.deliveryId, firstRecall.resolvedAt), missing), false)
+    }
+    const crossSession = withRow(mutated => { mutated.deliveries.find(d => d.id === firstRecall.deliveryId).handoffRecallProof.targetSessionId = 'exec-session-2' })
+    assert.equal(observedHandoffRecall(crossSession.nativeEvents, findRow(crossSession)), undefined, 'another session cannot back this recall')
+
+    // Superseded (replaced) delivery never counts
+    const replaced = withRow(mutated => { mutated.deliveries.find(d => d.id === firstRecall.deliveryId).superseded = { at: firstRecall.resolvedAt, byRevision: 2, reason: '需求更新' } })
+    assert.equal(observedHandoffRecall(replaced.nativeEvents, findRow(replaced)), undefined)
+    assert.equal(verifyClaim(replaced, summaryFor(firstRecall.deliveryId, firstRecall.resolvedAt)), false)
+
+    // Proof moved onto another delivery of the same session/task, or bound to another issue, never counts.
+    const otherDelivery = row1.deliveries.find(d => d.id !== firstRecall.deliveryId)
+    const moved = withRow(mutated => {
+      const source = mutated.deliveries.find(d => d.id === firstRecall.deliveryId)
+      delete source.handoffRecallProof
+      mutated.deliveries.find(d => d.id === otherDelivery.id).handoffRecallProof = { ...firstProof }
+    })
+    assert.equal(observedHandoffRecall(moved.nativeEvents, findRow(moved)), undefined, 'proof moved to another delivery must not be borrowed')
+    assert.equal(verifyClaim(moved, summaryFor(otherDelivery.id, firstRecall.resolvedAt)), false)
+
+    const foreignIssue = withRow(mutated => { mutated.deliveries.find(d => d.id === firstRecall.deliveryId).handoffRecallProof.issueKey = 'github.com/fixture-org/repo-a#2' })
+    assert.equal(observedHandoffRecall(foreignIssue.nativeEvents, findRow(foreignIssue)), undefined, 'proof bound to another issueKey must fail')
+
+    const wrongInnerId = withRow(mutated => { mutated.deliveries.find(d => d.id === firstRecall.deliveryId).handoffRecallProof.deliveryId = otherDelivery.id })
+    assert.equal(observedHandoffRecall(wrongInnerId.nativeEvents, findRow(wrongInnerId)), undefined, 'proof carrying a mismatched deliveryId must fail')
+
+    // When the second recall itself is delivered, settled and resolved, current marker wins.
+    const baseSeq = Math.max(0, ...reloaded1.nativeEvents.filter(e => e.sessionId === initial.sessionId).map(e => e.seq ?? 0)) + 10
+    store.update(initial.id, row => {
+      row.deliveries.push({ id: secondId, sessionId: initial.sessionId, status: 'observed', userSeq: baseSeq + 1, endSeq: baseSeq + 2, endKind: 'completed' })
+      row.handoffRecall = {
+        status: 'resolved', kind: 'omission', requestedBy: 'supervision', fingerprint: 'fp-a1-second',
+        deliveryId: secondId, targetSessionId: initial.sessionId, attempts: 2,
+        requestedAt: '2026-12-26T06:03:00.000Z', deliveredAt: '2026-12-26T06:03:01.000Z',
+        resolvedAt: '2026-12-26T06:03:30.000Z', resolvedReason: 'completed: 已完成交接',
+      }
+    })
+    const r2Msg = { id: 'native-recall-2', role: 'user', source: { kind: 'user', rpcId: secondId }, content: [{ type: 'text', text:
+      '[HIVE-DISPATCH issue=' + initial.issueKey + ' dispatch=' + initial.dispatchId + ' delivery=' + secondId + ' worktree=' + initial.worktreePath + ' branch=' + initial.branch + ']\n[HIVE-RECALL issue=' + initial.issueKey + ' recall=' + secondId + ' worktree=' + initial.worktreePath + ' branch=' + initial.branch + ' executor=' + initial.sessionId + ']' }] }
+    fs.appendFileSync(nativePath, [
+      { sessionId: initial.sessionId, seq: baseSeq, type: 'agent/inbox/spliced', time: Date.parse('2026-12-26T06:03:00.500Z'), data: { inserted: [structuredClone(r2Msg)] } },
+      { sessionId: initial.sessionId, seq: baseSeq + 1, type: 'user/message', time: Date.parse('2026-12-26T06:03:01.000Z'), data: r2Msg },
+      { sessionId: initial.sessionId, seq: baseSeq + 2, type: 'turn/end', time: Date.parse('2026-12-26T06:03:20.000Z'), data: { turn: 3, reason: { kind: 'completed' } } },
+    ].map(o => JSON.stringify(o)).join('\n') + '\n')
+    const reloaded2 = loadEvidenceBundleFromDir(dir)
+    const observed2 = await buildObservedEvidence(reloaded2)
+    assert.equal(observed2.scenarios.handoffOmission?.recallId, secondId, 'current resolved marker takes priority over historical delivery proof')
+    assert.equal(verifyH217Evidence({ ...reloaded2, scenarios: { ...reloaded2.scenarios, handoffOmission: observed2.scenarios.handoffOmission } }).checks.handoffOmissionRecovered, true)
+
+    // Expiry: once the first delivery is pruned, its retained proof expires with it.
+    openExecutionStore(execPath).pruneHistory({ nowMs: Date.parse('2027-01-01T00:00:00.000Z'), retentionMs: 86400000 })
+    const afterPrune = loadEvidenceBundleFromDir(dir)
+    const prunedRow = afterPrune.persisted.executions.executions.find(r => r.id === initial.id)
+    assert.ok(!prunedRow.deliveries.some(d => d.id === firstRecall.deliveryId), 'old settled delivery is evicted by retention')
+    // Remove current resolved marker to prove nothing historical is still resurrected from nowhere
+    const currentInvalid = { ...prunedRow, handoffRecall: { ...prunedRow.handoffRecall, status: 'requested' } }
+    assert.equal(observedHandoffRecall(afterPrune.nativeEvents, currentInvalid), undefined)
+  } finally { fs.rmSync(dir, { recursive: true, force: true }) }
 })
 
 test('an unrelated blocked merge or another SHA cannot back a CI recovery claim', () => {

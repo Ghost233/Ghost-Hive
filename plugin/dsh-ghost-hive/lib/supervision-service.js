@@ -344,6 +344,19 @@ export function createSupervisionService({
           if (next.seats?.at(-1)?.status !== 'released') return
           if ((next.deliveries?.at(-1)?.id ?? null) !== (latest.deliveries?.at(-1)?.id ?? null)) return
           if (JSON.stringify(next.handoffRecall ?? null) !== JSON.stringify(markerBefore)) return
+          const previous = next.handoffRecall
+          if (previous?.status === 'resolved' && previous.deliveryId && previous.deliveredAt && previous.attempts >= 1) {
+            const settled = next.deliveries?.find(item => item?.id === previous.deliveryId && item.sessionId === previous.targetSessionId && !item.superseded)
+            if (settled) {
+              settled.handoffRecallProof = {
+                deliveryId: previous.deliveryId, issueKey: next.issueKey,
+                status: previous.status, kind: previous.kind, requestedBy: previous.requestedBy,
+                targetSessionId: previous.targetSessionId, attempts: previous.attempts,
+                requestedAt: previous.requestedAt, deliveredAt: previous.deliveredAt,
+                resolvedAt: previous.resolvedAt, resolvedReason: previous.resolvedReason,
+              }
+            }
+          }
           next.handoffRecall = proposal
           applied = true
         })
