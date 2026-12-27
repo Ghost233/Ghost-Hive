@@ -782,6 +782,7 @@ export function createDiscoveryService({ stateDir, store, intakeStore, workspace
             const nextObserved = { ...prevObserved }
             const enabledAtMs = Date.parse(after.entry.enabledAt)
             let takenHere = 0
+            let eventRateLimited = false
             let closedSkipped = 0
             let unmatchedSkipped = 0
             let failed = 0
@@ -824,12 +825,14 @@ export function createDiscoveryService({ stateDir, store, intakeStore, workspace
                   added = currentLabels.filter(label => !known.has(label.toLowerCase()))
                 } else if (Date.parse(raw.updatedAt) > enabledAtMs && typeof adapter.addedLabelsSince === 'function' &&
                     matchDiscoveryRule(after.entry, raw, new Set(currentLabels.map(label => label.toLowerCase())))) {
+                  if (eventRateLimited) continue
                   // An edit alone cannot distinguish a newly labeled issue from matching stock.
                   try {
                     added = await adapter.addedLabelsSince(repoKey, number, after.entry.enabledAt)
                   } catch (error) {
                     failed += 1
                     after.entry.lastError = String(error?.message ?? error).slice(0, 500)
+                    eventRateLimited = error?.code === 'DISCOVERY_RATE_LIMITED'
                     continue // Leave this issue unobserved so a later scan retries the event read.
                   }
                   const current = scanEligibility(spaceId, repoKey, capturedEntry, epoch)

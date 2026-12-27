@@ -71,14 +71,16 @@ function makeHarness({ adapterOverride = null, nowFn = () => T0 + 60_000, initia
 function discoveryIntakes(h) { return h.intakeStore.listTakeovers().filter(r => r.origin?.kind === 'discovery') }
 
 test('#152 first observation verifies label events after enable, retries incomplete reads and ignores edits', async t => {
-  const issues = [40, 41, 42].map(n => ghIssue(n, { author: 'alice', labels: ['Bug'], updatedAt: nowIso(T0 + 90000) }))
+  const reads = []
+  const issues = [40, 41, 42, 43].map(n => ghIssue(n, { author: 'alice', labels: ['Bug'], updatedAt: nowIso(T0 + 90000) }))
   let limited = true
   const adapter = createGhDiscoveryAdapter({ exec: async (_, args) => {
     const endpoint = args.at(-1)
     if (!endpoint.includes('/events?')) return { stdout: JSON.stringify([issues]) }
     const n = Number(endpoint.split('/').at(-2))
+    reads.push(n)
     if (n === 41 && limited) throw new Error('HTTP 403 rate limit')
-    const event = { event: 'labeled', label: { name: 'bug' }, created_at: nowIso(T0 + (n === 42 ? 1000 : 90000)) }
+    const event = { event: 'labeled', label: { name: 'bug' }, created_at: nowIso(T0 + (n === 42 ? 1000 : n === 43 ? 60000 : 90000)) }
     return { stdout: JSON.stringify([[], [event]]) }
   } })
   const h = makeHarness({ adapterOverride: adapter })
@@ -87,10 +89,12 @@ test('#152 first observation verifies label events after enable, retries incompl
   const first = await h.service.tick()
   assert.deepEqual(discoveryIntakes(h).map(i => i.number), [40])
   assert.equal(first.results[0].ok, false)
+  assert.deepEqual(reads, [40, 41], 'stop requesting events once throttled')
   limited = false
   await h.service.tick()
   await h.service.tick()
-  assert.deepEqual(discoveryIntakes(h).map(i => i.number), [40, 41])
+  assert.deepEqual(discoveryIntakes(h).map(i => i.number), [40, 41], 'equal timestamps cannot prove an addition after enable')
+  assert.deepEqual(reads, [40, 41, 41, 42, 43])
 })
 
 test('#152 only the matching rule can trigger and own an added label', async t => {
