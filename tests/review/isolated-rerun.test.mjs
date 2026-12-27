@@ -45,8 +45,21 @@ async function waitForExit(pid, timeoutMs = 3000) {
   return !isProcessAlive(pid)
 }
 
-function snapshotRunDirs() {
-  return new Set(fs.readdirSync('/private/tmp').filter(name => name.startsWith('hive-rerun-')))
+function readRunDirs(filePath) {
+  const [homeDir, tmpDir] = fs.readFileSync(filePath, 'utf8').trim().split('\n')
+  assert.ok(homeDir && tmpDir, 'expected recorded isolated HOME and TMPDIR paths')
+  return { homeDir, tmpDir }
+}
+
+function assertRunDirsCleaned(homeDir, tmpDir) {
+  assert.ok(homeDir.startsWith('/private/tmp/hive-rerun-'), 'HOME must live under isolated run dir')
+  assert.ok(tmpDir.startsWith('/private/tmp/hive-rerun-'), 'TMPDIR must live under isolated run dir')
+  const homeRoot = path.dirname(homeDir)
+  const tmpRoot = path.dirname(tmpDir)
+  assert.equal(homeRoot, tmpRoot, 'HOME and TMPDIR must share one isolated run root')
+  assert.equal(fs.existsSync(homeDir), false, 'isolated HOME must be cleaned up')
+  assert.equal(fs.existsSync(tmpDir), false, 'isolated TMPDIR must be cleaned up')
+  assert.equal(fs.existsSync(homeRoot), false, 'isolated run root must be cleaned up')
 }
 
 function assertSafeError(error, forbidden = []) {
@@ -62,10 +75,10 @@ function assertSafeError(error, forbidden = []) {
 
 test('runs node test command in physical temp dir and returns strictly { code: 0 }', async t => {
   const cwd = makeTempDir(t)
-  const beforeRuns = snapshotRunDirs()
+  const runDirsFile = path.join(cwd, 'run-dirs.txt')
   fs.writeFileSync(
     path.join(cwd, 'a.test.mjs'),
-    "import test from 'node:test'; import assert from 'node:assert/strict'; test('a', () => assert.equal(2 + 2, 4));\n",
+    "import test from 'node:test'; import assert from 'node:assert/strict'; import fs from 'node:fs'; test('a', () => { fs.writeFileSync('run-dirs.txt', process.env.HOME + '\\n' + process.env.TMPDIR + '\\n'); assert.equal(2 + 2, 4); });\n",
   )
   fs.writeFileSync(
     path.join(cwd, 'b.test.mjs'),
@@ -74,7 +87,8 @@ test('runs node test command in physical temp dir and returns strictly { code: 0
   const result = await runIsolatedReviewTest('node --test a.test.mjs b.test.mjs', { cwd })
   assert.deepEqual(result, { code: 0 })
   assert.deepEqual(Object.keys(result), ['code'])
-  assert.deepEqual(snapshotRunDirs(), beforeRuns)
+  const { homeDir, tmpDir } = readRunDirs(runDirsFile)
+  assertRunDirsCleaned(homeDir, tmpDir)
 })
 
 test('accepts real physical temp dir under os.tmpdir() Darwin T directory', async t => {
@@ -133,7 +147,9 @@ test('rejects non-temp roots, system roots, relative paths, missing dirs, and sy
   const ancestorLinkChild = path.join(leafLink, 'sub')
 
   const tmpSymlinkPath = '/tmp/' + path.basename(realDir)
-  const repoRoot = path.resolve(process.cwd())
+  const nonTempDir = '/Users/Shared'
+  assert.equal(fs.lstatSync(nonTempDir).isDirectory(), true)
+  assert.equal(fs.lstatSync(nonTempDir).isSymbolicLink(), false)
   const realOsTmp = fs.realpathSync(os.tmpdir())
 
   const invalidCwds = [
@@ -156,7 +172,7 @@ test('rejects non-temp roots, system roots, relative paths, missing dirs, and sy
     '/bin',
     '/etc',
     '/var',
-    repoRoot,
+    nonTempDir,
     leafLink,
     ancestorLinkChild,
     tmpSymlinkPath,
@@ -347,12 +363,13 @@ test('already-aborted signal rejects without executing command', async t => {
 
 test('aborting an active run reaps the entire process group including grandchildren', async t => {
   const cwd = makeTempDir(t)
-  const beforeRuns = snapshotRunDirs()
+  const runDirsFile = path.join(cwd, 'run-dirs.txt')
   const grandchildPidFile = path.join(cwd, 'grandchild.pid')
   fs.writeFileSync(path.join(cwd, 'spawn.cjs'), [
     "const fs = require('node:fs');",
     "const { spawn } = require('node:child_process');",
     "const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });",
+    'fs.writeFileSync(' + JSON.stringify(runDirsFile) + ', process.env.HOME + \'\\n\' + process.env.TMPDIR + \'\\n\');',
     'fs.writeFileSync(' + JSON.stringify(grandchildPidFile) + ', String(child.pid));',
     'setInterval(() => {}, 1000);',
   ].join('\n'))
@@ -373,17 +390,19 @@ test('aborting an active run reaps the entire process group including grandchild
   assert.ok(caught)
   assertSafeError(caught, [command, cwd, grandchildPidFile])
   assert.equal(await waitForExit(grandchildPid), true, 'grandchild process must be reaped')
-  assert.deepEqual(snapshotRunDirs(), beforeRuns)
+  const { homeDir, tmpDir } = readRunDirs(runDirsFile)
+  assertRunDirsCleaned(homeDir, tmpDir)
 })
 
 test('aborting escalates to SIGKILL when a grandchild ignores SIGTERM', async t => {
   const cwd = makeTempDir(t)
-  const beforeRuns = snapshotRunDirs()
+  const runDirsFile = path.join(cwd, 'run-dirs.txt')
   const grandchildPidFile = path.join(cwd, 'stubborn.pid')
   fs.writeFileSync(path.join(cwd, 'stubborn.cjs'), [
     "const fs = require('node:fs');",
     "const { spawn } = require('node:child_process');",
     "const child = spawn(process.execPath, ['-e', \"process.on('SIGTERM', () => {}); setInterval(() => {}, 1000)\"], { stdio: 'ignore' });",
+    'fs.writeFileSync(' + JSON.stringify(runDirsFile) + ', process.env.HOME + \'\\n\' + process.env.TMPDIR + \'\\n\');',
     'fs.writeFileSync(' + JSON.stringify(grandchildPidFile) + ', String(child.pid));',
     'setInterval(() => {}, 1000);',
   ].join('\n'))
@@ -395,7 +414,8 @@ test('aborting escalates to SIGKILL when a grandchild ignores SIGTERM', async t 
   controller.abort()
   await assert.rejects(runPromise)
   assert.equal(await waitForExit(grandchildPid), true, 'SIGTERM-ignoring grandchild must be killed')
-  assert.deepEqual(snapshotRunDirs(), beforeRuns)
+  const { homeDir, tmpDir } = readRunDirs(runDirsFile)
+  assertRunDirsCleaned(homeDir, tmpDir)
 })
 
 test('error message and code never leak when AbortSignal.timeout fires', async t => {
@@ -414,23 +434,24 @@ test('error message and code never leak when AbortSignal.timeout fires', async t
 
 test('reaps detached-stdio background subshell on exit 0 before late file is written', async t => {
   const cwd = makeTempDir(t)
-  const beforeRuns = snapshotRunDirs()
+  const runDirsFile = path.join(cwd, 'run-dirs.txt')
   const lateFile = path.join(cwd, 'late')
   const result = await runIsolatedReviewTest(
-    '(sleep 0.4; printf probe > late) </dev/null >/dev/null 2>&1 &\nexit 0',
+    'printf \'%s\\n%s\\n\' "$HOME" "$TMPDIR" > run-dirs.txt\n(sleep 0.4; printf probe > late) </dev/null >/dev/null 2>&1 &\nexit 0',
     { cwd },
   )
   assert.deepEqual(result, { code: 0 })
+  const { homeDir, tmpDir } = readRunDirs(runDirsFile)
+  assertRunDirsCleaned(homeDir, tmpDir)
   await new Promise(resolve => setTimeout(resolve, 750))
   assert.equal(fs.existsSync(lateFile), false, 'background subshell must be reaped after exit 0')
-  assert.deepEqual(snapshotRunDirs(), beforeRuns)
 })
 
 test('reaps detached-stdio background subshell on non-zero exit while preserving exit code', async t => {
   const cwd = makeTempDir(t)
-  const beforeRuns = snapshotRunDirs()
+  const runDirsFile = path.join(cwd, 'run-dirs.txt')
   const lateFile = path.join(cwd, 'late')
-  const command = '(sleep 0.4; printf probe > late) </dev/null >/dev/null 2>&1 &\nexit 7'
+  const command = 'printf \'%s\\n%s\\n\' "$HOME" "$TMPDIR" > run-dirs.txt\n(sleep 0.4; printf probe > late) </dev/null >/dev/null 2>&1 &\nexit 7'
   let caught
   try {
     await runIsolatedReviewTest(command, { cwd })
@@ -441,16 +462,17 @@ test('reaps detached-stdio background subshell on non-zero exit while preserving
   assert.equal(caught.code, 7)
   assert.equal(typeof caught.code, 'number')
   assertSafeError(caught, [command, cwd, lateFile])
+  const { homeDir, tmpDir } = readRunDirs(runDirsFile)
+  assertRunDirsCleaned(homeDir, tmpDir)
   await new Promise(resolve => setTimeout(resolve, 750))
   assert.equal(fs.existsSync(lateFile), false, 'background subshell must be reaped after exit 7')
-  assert.deepEqual(snapshotRunDirs(), beforeRuns)
 })
 
 test('reaps detached-stdio background subshell on abnormal signaled termination', async t => {
   const cwd = makeTempDir(t)
-  const beforeRuns = snapshotRunDirs()
+  const runDirsFile = path.join(cwd, 'run-dirs.txt')
   const lateFile = path.join(cwd, 'late')
-  const command = '(sleep 0.4; printf probe > late) </dev/null >/dev/null 2>&1 &\nkill -TERM $$'
+  const command = 'printf \'%s\\n%s\\n\' "$HOME" "$TMPDIR" > run-dirs.txt\n(sleep 0.4; printf probe > late) </dev/null >/dev/null 2>&1 &\nkill -TERM $$'
   let caught
   try {
     await runIsolatedReviewTest(command, { cwd })
@@ -460,14 +482,15 @@ test('reaps detached-stdio background subshell on abnormal signaled termination'
   assert.ok(caught)
   assert.equal(caught.code, 'TEST_RERUN_SIGNALED')
   assertSafeError(caught, [command, cwd, lateFile])
+  const { homeDir, tmpDir } = readRunDirs(runDirsFile)
+  assertRunDirsCleaned(homeDir, tmpDir)
   await new Promise(resolve => setTimeout(resolve, 750))
   assert.equal(fs.existsSync(lateFile), false, 'background subshell must be reaped after signal exit')
-  assert.deepEqual(snapshotRunDirs(), beforeRuns)
 })
 
 test('reaps SIGTERM-ignoring background grandchild on exit 0 without leaving unrelated processes touched', async t => {
   const cwd = makeTempDir(t)
-  const beforeRuns = snapshotRunDirs()
+  const runDirsFile = path.join(cwd, 'run-dirs.txt')
   const lateFile = path.join(cwd, 'late')
   const bgPidFile = path.join(cwd, 'bg.pid')
   const sibling = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 5000)'], { stdio: 'ignore', detached: true })
@@ -479,6 +502,7 @@ test('reaps SIGTERM-ignoring background grandchild on exit 0 without leaving unr
   fs.writeFileSync(path.join(cwd, 'bg.cjs'), [
     "const fs = require('node:fs');",
     "process.on('SIGTERM', () => {});",
+    'fs.writeFileSync(' + JSON.stringify(runDirsFile) + ', process.env.HOME + \'\\n\' + process.env.TMPDIR + \'\\n\');',
     'fs.writeFileSync(' + JSON.stringify(bgPidFile) + ', String(process.pid));',
     "setTimeout(() => fs.writeFileSync(" + JSON.stringify(lateFile) + ", 'probe'), 400);",
   ].join('\n'))
@@ -488,11 +512,12 @@ test('reaps SIGTERM-ignoring background grandchild on exit 0 without leaving unr
     { cwd },
   )
   assert.deepEqual(result, { code: 0 })
+  const { homeDir, tmpDir } = readRunDirs(runDirsFile)
+  assertRunDirsCleaned(homeDir, tmpDir)
   const bgPid = Number(fs.readFileSync(bgPidFile, 'utf8').trim())
   assert.ok(Number.isInteger(bgPid) && bgPid > 0)
   assert.equal(await waitForExit(bgPid, 300), true, 'SIGTERM-ignoring background grandchild must be reaped promptly')
   assert.equal(isProcessAlive(sibling.pid), true, 'unrelated process group must remain alive')
   await new Promise(resolve => setTimeout(resolve, 600))
   assert.equal(fs.existsSync(lateFile), false, 'SIGTERM-ignoring background grandchild must not write late')
-  assert.deepEqual(snapshotRunDirs(), beforeRuns)
 })
