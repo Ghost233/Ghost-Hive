@@ -13,13 +13,16 @@ import {
   observedHandoffRecall,
   loadEvidenceBundleFromDir,
   REQUIRED_SUPERVISION_MODEL,
+  latestExecutionReview,
+  executionDeliveryLookup,
 } from '../../scripts/h217-verify-evidence.mjs'
+import { buildObservedEvidence } from '../../scripts/h217-live/evidence.mjs'
 import { parseIssueReference } from '../../plugin/dsh-ghost-hive/lib/github-issue.js'
 import { openJointSource } from '../../plugin/dsh-ghost-hive/lib/joint-source.js'
 import { mergeAllowTarget } from '../../plugin/dsh-ghost-hive/lib/authorization/start-policy.js'
 import { openIntakeStore } from '../../plugin/dsh-ghost-hive/lib/intake-store.js'
 import { openExecutionStore } from '../../plugin/dsh-ghost-hive/lib/execution-store.js'
-import { buildFixInstruction, reviewBriefingDeliveryId } from '../../plugin/dsh-ghost-hive/lib/review.js'
+import { buildFixInstruction, reviewBriefingDeliveryId, testCommandDigest } from '../../plugin/dsh-ghost-hive/lib/review.js'
 import { reviewContextBoundary } from '../../plugin/dsh-ghost-hive/lib/review/continuity.js'
 import { openReviewStore, REVIEW_AXES } from '../../plugin/dsh-ghost-hive/lib/review-store.js'
 import { openWorkRecordStore } from '../../plugin/dsh-ghost-hive/lib/work-record/store.js'
@@ -49,7 +52,12 @@ function checkedAxes(label = 'ok') {
 
 function withTempDir(fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'h217-verify-'))
-  try { return fn(dir) } finally { fs.rmSync(dir, { recursive: true, force: true }) }
+  const cleanup = () => fs.rmSync(dir, { recursive: true, force: true })
+  let result
+  try { result = fn(dir) } catch (error) { cleanup(); throw error }
+  if (result instanceof Promise) return result.finally(cleanup)
+  cleanup()
+  return result
 }
 
 function persistRealWorkRecord(workStore, idx, issueKey, node, action, receiptId, commit) {
@@ -81,14 +89,25 @@ function waitEvents(issueKey, seq, condition, registeredAt, resolvedAt) {
   ]
 }
 
-function recordDelivery(events, row, seat, id, seq, text) {
+function recordDelivery(events, row, seat, id, seq, text, endSeq = seq + 1) {
   const sessionId = row.sessionId
   const content = text ?? `[HIVE-DISPATCH issue=${row.issueKey} dispatch=${row.dispatchId} delivery=${id} worktree=${row.worktreePath} branch=${row.branch}]`
   const data = { id: 'message-' + id, role: 'user', source: { kind: 'user', rpcId: id }, content: [{ type: 'text', text: content }] }
   seat.deliveryId = id
-  row.deliveries.push({ id, sessionId, status: 'observed', userSeq: seq, endSeq: seq + 1, endKind: 'completed' })
+  row.deliveries.push({ id, sessionId, status: 'observed', userSeq: seq, endSeq, endKind: 'completed' })
   events.push({ sessionId, seq: seq - 1, type: 'agent/inbox/spliced', data: { inserted: [structuredClone(data)] } },
-    { sessionId, seq, type: 'user/message', data }, { sessionId, seq: seq + 1, type: 'turn/end', data: { reason: { kind: 'completed' } } })
+    { sessionId, seq, type: 'user/message', data }, { sessionId, seq: endSeq, type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+}
+
+function nativeBashTest(sessionId, callSeq, resultSeq, callId, cwd, head, branch, command = 'node --test', toolName = 'bash') {
+  const args = toolName === 'bash' ? { command } : { code: command }
+  return {
+    events: [
+      { sessionId, seq: callSeq, type: 'tool/call', data: { callId, name: toolName, turn: 1, step: 1, arguments: JSON.stringify(args) } },
+      { sessionId, seq: resultSeq, type: 'tool/result', data: { turn: 1, step: 1, message: { role: 'tool', toolCallId: callId, isError: false, source: { kind: 'tool', callId } } } },
+    ],
+    testRun: { sessionId, rootCallId: callId, callSeq, commandDigest: testCommandDigest(command), cwd, head, branch, exitCode: 0 },
+  }
 }
 
 // Write a complete positive bundle strictly through real Ghost-Hive store APIs.
@@ -98,6 +117,7 @@ function writeRealPositiveRunDir(dir) {
   const wtA1 = path.join(dir, 'wt-a-1')
   const wtA2 = path.join(dir, 'wt-a-2')
   const wtB3 = path.join(dir, 'wt-b-3')
+  for (const wt of [wtA1, wtA2, wtB3]) fs.mkdirSync(wt, { recursive: true })
   const refMain = parseIssueReference('fixture-org/coord#100')
   const refA1 = parseIssueReference('fixture-org/repo-a#1')
   const refA2 = parseIssueReference('fixture-org/repo-a#2')
@@ -196,13 +216,13 @@ function writeRealPositiveRunDir(dir) {
   reviewStore.beginNextRound(rvA1.id, { candidateCommit: shaAFix, ownerSessionId: 'exec-session-1' })
   reviewStore.submitRound(rvA1.id, {
     reviewerSessionId: 'rev-1', axes: checkedAxes(), findings: [],
-    tests: [{ command: 'node --test', exitCode: 0, summary: 'pass', native: { sessionId: 'exec-session-1', seq: 21, head: shaAFix, cwd: wtA1 } }],
+    tests: [{ command: 'node --test', exitCode: 0, summary: 'pass', native: { sessionId: 'exec-session-1', seq: 34, head: shaAFix, cwd: wtA1 } }],
   })
 
   const rvA2 = startRev(intakeA2, exA2Init.record.id, 'exec-session-1', wtA2, 'hive/repo-a-2', shaB)
   reviewStore.submitRound(rvA2.id, {
     reviewerSessionId: 'rev-1', axes: checkedAxes(), findings: [],
-    tests: [{ command: 'node --test', exitCode: 0, summary: 'pass', native: { sessionId: 'exec-session-1', seq: 31, head: shaB, cwd: wtA2 } }],
+    tests: [{ command: 'node --test', exitCode: 0, summary: 'pass', native: { sessionId: 'exec-session-1', seq: 23, head: shaB, cwd: wtA2 } }],
   })
 
   const rvB3 = startRev(intakeB3, exB3Init.record.id, 'exec-session-2', wtB3, 'hive/repo-b-3', shaC)
@@ -326,8 +346,14 @@ function writeRealPositiveRunDir(dir) {
   const reviewA = revDoc.reviews.find(r => r.id === rvA1.id)
   execStore.update(exA1Init.record.id, row => {
     recordDelivery(initial, row, row.seats[0], row.dispatchId, 3)
-    recordDelivery(repair, row, row.seats[1], fixId, 30, buildFixInstruction(reviewA, reviewA.rounds[0], { execution: row }))
+    recordDelivery(repair, row, row.seats[1], fixId, 30, buildFixInstruction(reviewA, reviewA.rounds[0], { execution: row }), 36)
   })
+  const aRepairTest = nativeBashTest('exec-session-1', 32, 34, 'call-a1-repair-pass', wtA1, shaAFix, 'hive/repo-a-1')
+  const a2Test = nativeBashTest('exec-session-1', 22, 23, 'call-a2-pass', wtA2, shaB, 'hive/repo-a-2')
+  const b3Test = nativeBashTest('exec-session-2', 38, 41, 'call-b3-pass', wtB3, shaC, 'hive/repo-b-3')
+  execStore.recordTestRun({ executionId: exA1Init.record.id, spaceId, ...aRepairTest.testRun })
+  execStore.recordTestRun({ executionId: exA2Init.record.id, spaceId, ...a2Test.testRun })
+  execStore.recordTestRun({ executionId: exB3Init.record.id, spaceId, ...b3Test.testRun })
   execStore.update(exA2Init.record.id, row => {
     recordDelivery(second, row, row.seats[0], row.dispatchId, 20)
   })
@@ -353,7 +379,7 @@ function writeRealPositiveRunDir(dir) {
     { seq: 5, sessionId: recalled.sessionId, type: 'agent/inbox/spliced', data: { inserted: [message] } },
     { seq: 6, sessionId: recalled.sessionId, type: 'user/message', data: message },
     { seq: 7, sessionId: recalled.sessionId, type: 'turn/end', data: { reason: { kind: 'completed' } } },
-    ...second, ...repair,
+    ...second, ...a2Test.events, ...aRepairTest.events, ...repair,
     { seq: 0, sessionId: 'sol-diag-1', type: 'permission/preset', data: { preset: 'read-only' } },
     { seq: 1, sessionId: 'sol-diag-1', type: 'approval/policy', data: { policy: 'ask' } },
     { seq: 3, sessionId: 'sol-diag-1', type: 'agent/inbox/spliced', data: { inserted: [diagnosis] } },
@@ -416,19 +442,19 @@ function writeRealPositiveRunDir(dir) {
           { round: 1, candidateCommit: shaA, verdict: 'fail', autoStarted: true, managerIdleAtStart: true },
           { round: 2, candidateCommit: shaAFix, verdict: 'pass', autoStarted: false, managerIdleAtStart: true },
         ],
-        tests: [{ command: 'node --test', exitCode: 0, candidateCommit: shaAFix }],
+        tests: [{ command: 'node --test', exitCode: 0, candidateCommit: shaAFix, sessionId: 'exec-session-1', seq: 34 }],
         pr: { number: 1, headSha: shaAFix },
       },
       {
         issueKey: 'fixture-org/repo-a#2', candidateCommit: shaB,
         reviews: [{ round: 1, candidateCommit: shaB, verdict: 'pass', autoStarted: true, managerIdleAtStart: true }],
-        tests: [{ command: 'node --test', exitCode: 0, candidateCommit: shaB }],
+        tests: [{ command: 'node --test', exitCode: 0, candidateCommit: shaB, sessionId: 'exec-session-1', seq: 23 }],
         pr: { number: 2, headSha: shaB },
       },
       {
         issueKey: 'fixture-org/repo-b#3', candidateCommit: shaC,
         reviews: [{ round: 1, candidateCommit: shaC, verdict: 'pass', autoStarted: true, managerIdleAtStart: true }],
-        tests: [{ command: 'node --test', exitCode: 0, candidateCommit: shaC }],
+        tests: [{ command: 'node --test', exitCode: 0, candidateCommit: shaC, sessionId: 'exec-session-2', seq: 41 }],
         pr: { number: 3, headSha: shaC },
       },
     ],
@@ -634,7 +660,8 @@ test('observed repair requires the failed round, exact native fix prompt and non
     const send = (...args) => recordDelivery(bundle.nativeEvents, ...args)
     send(a, a.seats[0], a.dispatchId, 10)
     send(b, b.seats[0], b.dispatchId, 20)
-    send(a, a.seats[1], fixId, 30, buildFixInstruction(review, failed, { execution: a }))
+    send(a, a.seats[1], fixId, 30, buildFixInstruction(review, failed, { execution: a }), 36)
+    bundle.nativeEvents.splice(bundle.nativeEvents.length - 3, 0, ...nativeBashTest(a.sessionId, 32, 34, 'call-a1-repair-pass', a.worktreePath, shaAFix, a.branch).events)
     const observed = await buildObservedEvidence(bundle)
     assert.equal(observed.sessionReuse?.taskARepairSessionId, a.sessionId)
     assert.equal(observed.sessionReuse?.taskBIssueKey, b.issueKey)
@@ -662,7 +689,8 @@ test('observed repair requires the failed round, exact native fix prompt and non
     recordDelivery(multi.nativeEvents, taskA, taskA.seats[1], fixId, 15, buildFixInstruction(latest, firstFail, { execution: taskA }))
     recordDelivery(multi.nativeEvents, taskB, taskB.seats[0], taskB.dispatchId, 20)
     assert.equal((await buildObservedEvidence(multi)).sessionReuse, undefined)
-    recordDelivery(multi.nativeEvents, taskA, taskA.seats[2], secondId, 30, buildFixInstruction(latest, secondFail, { execution: taskA }))
+    recordDelivery(multi.nativeEvents, taskA, taskA.seats[2], secondId, 30, buildFixInstruction(latest, secondFail, { execution: taskA }), 36)
+    multi.nativeEvents.splice(multi.nativeEvents.length - 3, 0, ...nativeBashTest(taskA.sessionId, 32, 34, 'call-a1-repair-pass', taskA.worktreePath, shaAFix, taskA.branch).events)
     const evidence = await buildObservedEvidence(multi)
     assert.equal(evidence.sessionReuse?.repairDeliveryId, secondId)
     assert.equal(verifyH217Evidence({ ...multi, sessionReuse: evidence.sessionReuse }).checks.sameSessionReuse, true)
@@ -760,9 +788,11 @@ test('a later pending review invalidates old passing evidence only for the same 
   })
 })
 
-test('one event stream can prove repair, subsequent recall and independent diagnosis without borrowing summaries', async () => {
-  const { buildObservedEvidence } = await import('../../scripts/h217-live/evidence.mjs')
-  const bundle = withRealBundle(input => input)
+test('one event stream can prove repair, subsequent recall and independent diagnosis without borrowing summaries', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'h217-stream-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  writeRealPositiveRunDir(dir)
+  const bundle = loadEvidenceBundleFromDir(dir)
   const a = bundle.persisted.executions.executions.find(row => row.number === 1 && row.repo === 'repo-a')
   const review = bundle.persisted.reviews.reviews.find(row => row.executionId === a.id)
   const recall = a.handoffRecall
@@ -1855,5 +1885,276 @@ test('offline readback resolves persisted sha256 digest refs without weakening p
     assert.deepEqual(await a1Tests([legacy, { ...valid, native: { ...valid.native, seq: 134 } }]), [
       { candidateCommit: shaA, command: 'node --test', exitCode: 0, sessionId: 'exec-s1', seq: 154 },
     ])
+  })
+})
+
+
+function cloneRunBundle(bundle) {
+  return { ...bundle, persisted: structuredClone(bundle.persisted), nativeEvents: structuredClone(bundle.nativeEvents), tickets: structuredClone(bundle.tickets), sessionReuse: bundle.sessionReuse ? structuredClone(bundle.sessionReuse) : bundle.sessionReuse }
+}
+
+function aRepairFixtureParts(bundle) {
+  const a = bundle.persisted.executions.executions.find(row => row.issueKey === 'github.com/fixture-org/repo-a#1')
+  const b = bundle.persisted.executions.executions.find(row => row.issueKey === 'github.com/fixture-org/repo-a#2')
+  const review = latestExecutionReview(bundle.persisted.reviews.reviews, a)
+  const ticket = bundle.tickets.find(row => row.issueKey === 'fixture-org/repo-a#1')
+  return { a, b, review, ticket }
+}
+
+function moveA1RepairTest(bundle, { callSeq, resultSeq, toolName = 'bash', command = 'node --test', sessionId, cwd, head, branch }) {
+  const { a, review, ticket } = aRepairFixtureParts(bundle)
+  const sid = sessionId ?? review.currentCandidate.ownerSessionId
+  const testCwd = cwd ?? review.worktreePath
+  const testHead = head ?? review.currentCandidate.commit
+  const testBranch = branch ?? review.branch
+  const callId = 'call-a1-repair-moved'
+  bundle.nativeEvents = bundle.nativeEvents.filter(e => e.data?.callId !== 'call-a1-repair-pass' && e.data?.callId !== callId && e.data?.message?.toolCallId !== 'call-a1-repair-pass' && e.data?.message?.toolCallId !== callId)
+  const fixture = nativeBashTest(sid, callSeq, resultSeq, callId, testCwd, testHead, testBranch, command, toolName)
+  a.testRuns = (a.testRuns ?? []).filter(run => run.rootCallId !== 'call-a1-repair-pass' && run.rootCallId !== callId)
+  a.testRuns.push(fixture.testRun)
+  review.rounds.at(-1).tests = [{ command, exitCode: 0, summary: 'pass', native: { sessionId: sid, seq: resultSeq, head: testHead, cwd: testCwd } }]
+  ticket.tests = [{ command, candidateCommit: testHead, exitCode: 0, sessionId: sid, seq: resultSeq }]
+  bundle.nativeEvents.push(...fixture.events)
+}
+
+function shiftRepairDelivery(bundle, newUserSeq, newEndSeq) {
+  const { a } = aRepairFixtureParts(bundle)
+  const id = a.seats.find(seat => typeof seat.deliveryId === 'string' && seat.deliveryId.startsWith('hive-review-fix-')).deliveryId
+  const receipt = a.deliveries.find(d => d.id === id)
+  const oldEnd = receipt.endSeq
+  for (const event of bundle.nativeEvents) {
+    if (event.sessionId !== a.sessionId) continue
+    if (event.type === 'user/message' && event.data?.source?.rpcId === id) event.seq = newUserSeq
+    else if (event.type === 'agent/inbox/spliced' && event.data?.inserted?.some(m => m?.source?.rpcId === id)) event.seq = newUserSeq - 1
+    else if (event.type === 'turn/end' && event.seq === oldEnd) event.seq = newEndSeq
+  }
+  receipt.userSeq = newUserSeq
+  receipt.endSeq = newEndSeq
+  return { a, id }
+}
+
+function appendADelivery(bundle, id, userSeq, endSeq) {
+  const { a } = aRepairFixtureParts(bundle)
+  const seat = { id: id + '-local', deliveryId: null }
+  const events = []
+  recordDelivery(events, a, seat, id, userSeq, undefined, endSeq)
+  bundle.nativeEvents.push(...events)
+  return a.deliveries.at(-1)
+}
+
+test('A repair passing test must be natively verified inside the verified repair delivery turn or a subsequent verified A delivery', async () => {
+  await withRealBundle(async bundle => {
+    const baseline = verifyH217Evidence(bundle)
+    assert.equal(baseline.ok, true)
+    assert.equal(baseline.checks.traceability, true)
+    assert.equal(baseline.checks.sameSessionReuse, true)
+    assert.ok((await buildObservedEvidence(bundle)).sessionReuse)
+
+    // Counterexamples mirroring run36: repair delivery + native turn/end moved to narrow windows while test seq stays put.
+    for (const [newUserSeq, newEndSeq] of [[191, 192], [228, 229]]) {
+      const shifted = cloneRunBundle(bundle)
+      // structuredClone drops none of JSON data; rebuild arrays fresh so mutations are isolated.
+      const parts = aRepairFixtureParts(shifted)
+      const { a, id } = shiftRepairDelivery(shifted, newUserSeq, newEndSeq)
+      const lookup = executionDeliveryLookup(shifted.nativeEvents, shifted.persisted, shifted.spaceId)
+      const win = lookup(a, id, true)
+      assert.ok(win, 'shifted repair delivery itself remains natively valid')
+      assert.ok(win.userSeq === newUserSeq && win.endSeq === newEndSeq)
+      assert.ok(!(win.userSeq < 32 && 34 < win.endSeq), 'test at 32..34 must fall outside the shifted repair window')
+      assert.ok(parts.ticket.tests[0].seq === 34)
+      const report = verifyH217Evidence(shifted)
+      assert.equal(report.checks.sameSessionReuse, false, 'sameSessionReuse must reject out-of-window repair test ' + newUserSeq)
+      assert.equal(report.checks.traceability, false, 'traceability must reject out-of-window repair test ' + newUserSeq)
+      assert.equal(report.ok, false)
+      assert.equal((await buildObservedEvidence(shifted)).sessionReuse, undefined, 'live projection must reject out-of-window repair test ' + newUserSeq)
+    }
+  })
+})
+
+test('A repair passing test inside B turn or after repair endSeq without a subsequent verified delivery is rejected', async () => {
+  await withRealBundle(async bundle => {
+    // 1. Test really executed on A worktree/head, but inside B dispatch turn (20..27).
+    const inBTurn = cloneRunBundle(bundle)
+    const { b } = aRepairFixtureParts(inBTurn)
+    b.deliveries[0].endSeq = 27
+    for (const e of inBTurn.nativeEvents) if (e.sessionId === b.sessionId && e.type === 'turn/end' && e.seq === 21) e.seq = 27
+    moveA1RepairTest(inBTurn, { callSeq: 21, resultSeq: 25 })
+    assert.equal(verifyH217Evidence(inBTurn).checks.traceability, false)
+    assert.equal(verifyH217Evidence(inBTurn).checks.sameSessionReuse, false)
+    assert.equal((await buildObservedEvidence(inBTurn)).sessionReuse, undefined)
+
+    // 2. Test executed after repair turn/end (36) with no subsequent delivery at all.
+    const afterEndNoDelivery = cloneRunBundle(bundle)
+    moveA1RepairTest(afterEndNoDelivery, { callSeq: 37, resultSeq: 39 })
+    assert.equal(verifyH217Evidence(afterEndNoDelivery).checks.traceability, false)
+    assert.equal(verifyH217Evidence(afterEndNoDelivery).checks.sameSessionReuse, false)
+    assert.equal((await buildObservedEvidence(afterEndNoDelivery)).sessionReuse, undefined)
+
+    // 3. Test in a later turn whose delivery receipt is missing or whose delivery lookup fails.
+    const unbackedContinuation = cloneRunBundle(bundle)
+    appendADelivery(unbackedContinuation, 'hive-continuation-no-receipt', 42, 48)
+    const ua = aRepairFixtureParts(unbackedContinuation).a
+    ua.deliveries = ua.deliveries.filter(d => d.id !== 'hive-continuation-no-receipt')
+    moveA1RepairTest(unbackedContinuation, { callSeq: 44, resultSeq: 46 })
+    assert.equal(verifyH217Evidence(unbackedContinuation).checks.traceability, false)
+    assert.equal(verifyH217Evidence(unbackedContinuation).checks.sameSessionReuse, false)
+    assert.equal((await buildObservedEvidence(unbackedContinuation)).sessionReuse, undefined)
+  })
+})
+
+test('A repair traceability rejects fabricated seq, missing testRuns, wrong head/cwd or non-zero native exit code', async () => {
+  await withRealBundle(async bundle => {
+    const checkBad = async (label, mutate) => {
+      const copy = cloneRunBundle(bundle)
+      mutate(copy)
+      const report = verifyH217Evidence(copy)
+      assert.equal(report.checks.traceability, false, label + ': traceability')
+      assert.equal(report.checks.sameSessionReuse, false, label + ': sameSessionReuse')
+      assert.equal((await buildObservedEvidence(copy)).sessionReuse, undefined, label + ': live sessionReuse')
+    }
+    await checkBad('fabricated result seq', copy => {
+      aRepairFixtureParts(copy).review.rounds.at(-1).tests[0].native.seq = 333
+    })
+    await checkBad('missing execution.testRuns', copy => {
+      aRepairFixtureParts(copy).a.testRuns = []
+    })
+    await checkBad('wrong head in testRuns', copy => {
+      aRepairFixtureParts(copy).a.testRuns.find(r => r.rootCallId === 'call-a1-repair-pass').head = '8'.repeat(40)
+    })
+    await checkBad('wrong cwd in testRuns', copy => {
+      aRepairFixtureParts(copy).a.testRuns.find(r => r.rootCallId === 'call-a1-repair-pass').cwd = '/tmp/other-worktree'
+    })
+    await checkBad('non-zero native exitCode', copy => {
+      aRepairFixtureParts(copy).a.testRuns.find(r => r.rootCallId === 'call-a1-repair-pass').exitCode = 1
+    })
+    await checkBad('B session claimed for A test', copy => {
+      const { review } = aRepairFixtureParts(copy)
+      review.rounds.at(-1).tests[0].native.sessionId = 'exec-session-2'
+    })
+  })
+})
+
+test('A repair test in subsequent verified automatic-recall continuation turn and run_code tests are accepted', async () => {
+  await withRealBundle(async bundle => {
+    // Multiple recall continuation turns; test lands in the second one.
+    const multi = cloneRunBundle(bundle)
+    appendADelivery(multi, 'hive-continuation-1', 42, 48)
+    appendADelivery(multi, 'hive-continuation-2', 52, 58)
+    moveA1RepairTest(multi, { callSeq: 54, resultSeq: 56 })
+    assert.equal(verifyH217Evidence(multi).checks.traceability, true)
+    assert.equal(verifyH217Evidence(multi).checks.sameSessionReuse, true)
+    assert.equal(verifyH217Evidence(multi).ok, true)
+    assert.ok((await buildObservedEvidence(multi)).sessionReuse)
+
+    // Test after the last verified continuation turn is still rejected.
+    const outsideLast = cloneRunBundle(multi)
+    moveA1RepairTest(outsideLast, { callSeq: 60, resultSeq: 62 })
+    assert.equal(verifyH217Evidence(outsideLast).checks.traceability, false)
+    assert.equal(verifyH217Evidence(outsideLast).checks.sameSessionReuse, false)
+
+    // run_code tool call inside repair window (36..end? use 32..34 inside 30..36).
+    const viaRunCode = cloneRunBundle(bundle)
+    moveA1RepairTest(viaRunCode, { callSeq: 32, resultSeq: 34, toolName: 'run_code', command: 'node --test tests/h217-acceptance/' })
+    assert.equal(verifyH217Evidence(viaRunCode).checks.traceability, true)
+    assert.equal(verifyH217Evidence(viaRunCode).checks.sameSessionReuse, true)
+    assert.equal(verifyH217Evidence(viaRunCode).ok, true)
+  })
+})
+
+
+test('A repair rejects native.cwd drift, command digest drift, bad reviewedAt and malformed tool results', async () => {
+  await withRealBundle(async bundle => {
+    const checkRejected = async (label, mutate, { trace = true, summaryOnly = false } = {}) => {
+      const copy = cloneRunBundle(bundle)
+      mutate(copy)
+      let report
+      assert.doesNotThrow(() => { report = verifyH217Evidence(copy) }, label + ': must not throw')
+      if (trace) assert.equal(report.checks.traceability, false, label + ': traceability')
+      assert.equal(report.checks.sameSessionReuse, false, label + ': sameSessionReuse')
+      const rebuilt = await buildObservedEvidence(copy)
+      // Live projection reconstructs tickets from native events, ignoring supplied summaries.
+      if (summaryOnly) assert.equal(rebuilt.sessionReuse?.repairDeliveryId, bundle.sessionReuse.repairDeliveryId, label)
+      else assert.equal(rebuilt.sessionReuse, undefined, label + ': live sessionReuse')
+    }
+
+    await checkRejected('passing round native.cwd points to B worktree only', copy => {
+      const { b, review } = aRepairFixtureParts(copy)
+      review.rounds.at(-1).tests[0].native.cwd = b.worktreePath
+    })
+    await checkRejected('passing round plain command changed', copy => {
+      aRepairFixtureParts(copy).review.rounds.at(-1).tests[0].command = 'node --test other.test.mjs'
+    })
+    await checkRejected('passing round digest command ref changed', copy => {
+      aRepairFixtureParts(copy).review.rounds.at(-1).tests[0].command = 'sha256:' + '0'.repeat(64)
+    })
+    await checkRejected('ticket test plain command changed', copy => {
+      aRepairFixtureParts(copy).ticket.tests[0].command = 'node --test other.test.mjs'
+    }, { summaryOnly: true })
+    await checkRejected('ticket test commandDigest mismatches command', copy => {
+      aRepairFixtureParts(copy).ticket.tests[0].commandDigest = '0'.repeat(64)
+    }, { summaryOnly: true })
+    await checkRejected('review branch diverges from execution branch', copy => {
+      aRepairFixtureParts(copy).review.branch = 'hive/other-branch'
+    })
+    await checkRejected('passing round reviewedAt invalid only rejects session reuse and live', copy => {
+      aRepairFixtureParts(copy).review.rounds.at(-1).reviewedAt = 'bad'
+    }, { trace: false })
+
+    // A non-matching malformed tool/result (data:{}) must be ignored without TypeError.
+    const extraBad = cloneRunBundle(bundle)
+    const { review: revB, a: aRow } = aRepairFixtureParts(extraBad)
+    extraBad.nativeEvents.push({ type: 'tool/result', seq: 35, sessionId: aRow.sessionId, data: {} })
+    let extraReport
+    assert.doesNotThrow(() => { extraReport = verifyH217Evidence(extraBad) }, 'malformed unrelated tool/result must not throw')
+    assert.equal(extraReport.checks.traceability, true)
+    assert.equal(extraReport.checks.sameSessionReuse, true)
+
+    // Replacing the repair test's own result message with data:{} removes the verified result.
+    await checkRejected('repair result replaced with data:{}', copy => {
+      for (const e of copy.nativeEvents) {
+        if (e.type === 'tool/result' && e.data?.message?.toolCallId === 'call-a1-repair-pass') e.data = {}
+      }
+    })
+    void revB
+  })
+})
+
+test('A repair traceability anchors last associated auto repair and rejects overlapping windows', async () => {
+  await withRealBundle(async bundle => {
+    // Multi-round positive: earlier failed repair at 42..50, latest repair moved to 60..68, passing test inside latest repair turn.
+    const okMulti = cloneRunBundle(bundle)
+    const { a, review } = aRepairFixtureParts(okMulti)
+    shiftRepairDelivery(okMulti, 42, 50)
+    const [firstFail, pass] = review.rounds
+    const secondFail = structuredClone(firstFail)
+    const secondId = `hive-review-fix-${review.id}-2`
+    secondFail.round = 2
+    secondFail.candidateCommit = '7'.repeat(40)
+    secondFail.autoFix.deliveryId = secondFail.fixRequest.deliveryId = secondId
+    pass.round = 3
+    review.rounds.splice(1, 0, secondFail)
+    const repair = a.seats[1]
+    a.seats.splice(1, 0, { ...repair, id: 'earlier-fix', acquiredAt: '2026-12-26T06:05:01.000Z', releasedAt: '2026-12-26T06:05:03.000Z' })
+    okMulti.sessionReuse.repairDeliveryId = secondId
+    recordDelivery(okMulti.nativeEvents, a, repair, secondId, 60, buildFixInstruction(review, secondFail, { execution: a }), 68)
+    moveA1RepairTest(okMulti, { callSeq: 62, resultSeq: 64 })
+    review.currentCandidate.round = 3
+    assert.equal(verifyH217Evidence(okMulti).checks.traceability, true, 'multi-round repair traceability stays true')
+    assert.equal(verifyH217Evidence(okMulti).checks.sameSessionReuse, true)
+
+    // Decoy passing test sits inside the earlier auto-repair window (42..50), not the last associated repair (60..68).
+    const earlyOnly = cloneRunBundle(okMulti)
+    moveA1RepairTest(earlyOnly, { callSeq: 44, resultSeq: 46 })
+    assert.equal(verifyH217Evidence(earlyOnly).checks.traceability, false, 'traceability rejects earlier repair turn test')
+    assert.equal(verifyH217Evidence(earlyOnly).checks.sameSessionReuse, false)
+    assert.equal((await buildObservedEvidence(earlyOnly)).sessionReuse, undefined)
+
+    // Overlapping continuation delivery starting at 34 (< fix.endSeq 36, > fix.userSeq 30) must not extend the repair window.
+    const overlap = cloneRunBundle(bundle)
+    appendADelivery(overlap, 'hive-continuation-overlap', 34, 46)
+    assert.equal(executionDeliveryLookup(overlap.nativeEvents, overlap.persisted, overlap.spaceId)(aRepairFixtureParts(overlap).a, 'hive-continuation-overlap', true), null, 'the earlier turn/end at 36 invalidates the claimed end at 46')
+    moveA1RepairTest(overlap, { callSeq: 40, resultSeq: 42 })
+    assert.equal(verifyH217Evidence(overlap).checks.traceability, false, 'overlapping userSeq before fix.endSeq is not a subsequent delivery')
+    assert.equal(verifyH217Evidence(overlap).checks.sameSessionReuse, false)
   })
 })

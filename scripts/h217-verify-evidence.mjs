@@ -12,7 +12,7 @@ import { fileURLToPath } from 'node:url'
 import { analyzeUserInstruction, parseIssueReference } from '../plugin/dsh-ghost-hive/lib/github-issue.js'
 import { redactSensitiveText } from '../plugin/dsh-ghost-hive/lib/redact.js'
 import { withoutConsultDeliveries, withoutQueuedDeliveries } from '../plugin/dsh-ghost-hive/lib/consult.js'
-import { buildFixInstruction, reviewBriefingDeliveryId } from '../plugin/dsh-ghost-hive/lib/review.js'
+import { buildFixInstruction, reviewBriefingDeliveryId, testCommandDigest } from '../plugin/dsh-ghost-hive/lib/review.js'
 import { reviewAutoFixDeliveryId } from '../plugin/dsh-ghost-hive/lib/review/auto-fix.js'
 import { reviewContextBoundary } from '../plugin/dsh-ghost-hive/lib/review/continuity.js'
 import { withoutExchangeDeliveries } from '../plugin/dsh-ghost-hive/lib/exchange.js'
@@ -527,7 +527,108 @@ export function executionDeliveryLookup(events, persisted, spaceId) {
   }
 }
 
-export function observedRepairSession(lookup, a, b, repair, review) {
+function canonicalWorktreeDir(dir) {
+  if (typeof dir !== 'string' || !dir) return null
+  try { return fs.realpathSync(dir) } catch { return path.resolve(dir) }
+}
+
+function toolCallArgs(argumentsValue) {
+  if (argumentsValue && typeof argumentsValue === 'object') return argumentsValue
+  if (typeof argumentsValue !== 'string') return null
+  try { return JSON.parse(argumentsValue) } catch { return null }
+}
+
+// Resolve a test entry's command to its sha256 digest from either a plain command or sha256:<hex> ref;
+// when commandDigest is also present it must agree with command.
+function testEntryDigest(entry) {
+  if (!entry || typeof entry !== 'object') return null
+  const refMatch = typeof entry.command === 'string' ? /^sha256:([0-9a-f]{64})$/.exec(entry.command) : null
+  const digest = refMatch ? refMatch[1]
+    : (typeof entry.command === 'string' && entry.command.trim() !== '' ? testCommandDigest(entry.command) : null)
+  if (!digest) return null
+  if (entry.commandDigest !== undefined && (!/^[0-9a-f]{64}$/.test(entry.commandDigest) || entry.commandDigest !== digest)) return null
+  return digest
+}
+
+// Synchronous native verification aligned with review.js readVerifiedCandidateTestRuns:
+// execution.testRuns + unique bash/run_code tool/call + matching tool/result on the same session/turn/step.
+export function verifiedCandidateNativeTests({ execution, candidate, sessionId, branch, worktreePath, events }) {
+  if (!Array.isArray(events) || !Array.isArray(execution?.testRuns)) return []
+  const expectedPath = canonicalWorktreeDir(worktreePath)
+  if (!expectedPath || typeof sessionId !== 'string' || !sessionId || typeof candidate !== 'string' || !candidate || typeof branch !== 'string') return []
+  const scoped = events.filter(event => event?.sessionId === sessionId)
+  const callCounts = new Map()
+  const calls = new Map()
+  for (const event of scoped) {
+    if (event.type !== 'tool/call') continue
+    callCounts.set(event.seq, (callCounts.get(event.seq) ?? 0) + 1)
+    calls.set(event.seq, event)
+  }
+  const results = scoped.filter(event => event.type === 'tool/result' && event.data?.message && typeof event.data.message === 'object' && event.data.message.isError !== true)
+  const verified = []
+  for (const run of execution.testRuns) {
+    if (run?.sessionId !== sessionId || run.head !== candidate || run.branch !== branch || run.exitCode !== 0
+      || canonicalWorktreeDir(run.cwd) !== expectedPath || typeof run.rootCallId !== 'string' || !run.rootCallId
+      || !Number.isSafeInteger(run.callSeq) || !/^[0-9a-f]{64}$/.test(run.commandDigest ?? '')) continue
+    if (callCounts.get(run.callSeq) !== 1) continue
+    const call = calls.get(run.callSeq)
+    if (call?.data?.callId !== run.rootCallId) continue
+    if (call.data.name !== 'bash' && call.data.name !== 'run_code') continue
+    if (call.data.name === 'bash') {
+      const callArgs = toolCallArgs(call.data.arguments)
+      if (callArgs?.run_in_background || typeof callArgs?.command !== 'string' || callArgs.command.trim() === '') continue
+      if (testCommandDigest(callArgs.command) !== run.commandDigest) continue
+    }
+    const matchedResults = results.filter(event => event.seq > call.seq && event.data.message.toolCallId === run.rootCallId
+      && event.data.turn === call.data.turn && event.data.step === call.data.step
+      && (!event.data.message.source || (event.data.message.source.kind === 'tool' && event.data.message.source.callId === run.rootCallId)))
+    if (matchedResults.length !== 1 || !Number.isSafeInteger(matchedResults[0].seq)) continue
+    verified.push({ sessionId: run.sessionId, callSeq: call.seq, resultSeq: matchedResults[0].seq, commandDigest: run.commandDigest, cwd: run.cwd })
+  }
+  return verified
+}
+
+// Verified repair turn plus subsequent verified same-session A delivery turns after the repair delivery.
+export function verifiedRepairWindows(lookup, a, repairId, sessionId) {
+  const fix = lookup(a, repairId, true)
+  if (!fix || fix.sessionId !== sessionId || !Number.isSafeInteger(fix.userSeq) || !Number.isSafeInteger(fix.endSeq) || !(fix.userSeq < fix.endSeq)) return []
+  const windows = [{ userSeq: fix.userSeq, endSeq: fix.endSeq, sessionId: fix.sessionId }]
+  for (const item of a.deliveries ?? []) {
+    if (item?.id === repairId || (typeof item?.id === 'string' && item.id.startsWith('hive-review-fix-'))) continue
+    const delivery = lookup(a, item.id, true)
+    if (!delivery || delivery.sessionId !== sessionId || !Number.isSafeInteger(delivery.userSeq) || !Number.isSafeInteger(delivery.endSeq)
+      || !(delivery.userSeq < delivery.endSeq) || delivery.userSeq <= fix.endSeq) continue
+    windows.push({ userSeq: delivery.userSeq, endSeq: delivery.endSeq, sessionId: delivery.sessionId })
+  }
+  return windows
+}
+
+function repairPassingTestsVerified({ lookup, a, review, ticket, events, repairId }) {
+  const passed = review?.rounds?.at(-1)
+  const candidate = review?.currentCandidate?.commit
+  const sessionId = review?.currentCandidate?.ownerSessionId ?? review?.executorSessionId
+  if (!passed || passed.verdict !== 'pass' || typeof candidate !== 'string' || !sessionId) return false
+  if (!ticket || !Array.isArray(ticket.tests)) return false
+  if (review.worktreePath !== a.worktreePath || review.branch !== a.branch) return false
+  const expectedPath = canonicalWorktreeDir(review.worktreePath)
+  const windows = verifiedRepairWindows(lookup, a, repairId, sessionId)
+  if (windows.length === 0) return false
+  const nativeRuns = verifiedCandidateNativeTests({
+    execution: a, candidate, sessionId, branch: review.branch, worktreePath: review.worktreePath, events,
+  })
+  const roundTests = (passed.tests ?? []).filter(t => t?.exitCode === 0 && t.native?.sessionId === sessionId && t.native?.head === candidate
+    && canonicalWorktreeDir(t.native?.cwd) === expectedPath)
+  const summaryTests = (!ticket.candidateCommit || ticket.candidateCommit === candidate)
+    ? ticket.tests.filter(t => t?.exitCode === 0 && t.candidateCommit === candidate)
+    : []
+  return nativeRuns.some(run => {
+    if (!roundTests.some(t => t.native.seq === run.resultSeq && testEntryDigest(t) === run.commandDigest)) return false
+    if (!summaryTests.some(t => t.sessionId === run.sessionId && t.seq === run.resultSeq && testEntryDigest(t) === run.commandDigest)) return false
+    return windows.some(w => w.sessionId === run.sessionId && run.callSeq > w.userSeq && run.resultSeq < w.endSeq)
+  })
+}
+
+export function observedRepairSession(lookup, a, b, repair, review, events, ticket) {
   const repairId = repair?.deliveryId
   if (a === b || a.repoKey !== b.repoKey || a.spaceId !== b.spaceId || typeof repairId !== 'string' || !repairId.startsWith('hive-review-fix-')) return
   const start = lookup(a, a.seats[0]?.deliveryId, true)
@@ -538,7 +639,8 @@ export function observedRepairSession(lookup, a, b, repair, review) {
     || !(start.endSeq < next.userSeq && next.endSeq < fix.userSeq)) return
   // A delivered fix prompt alone does not prove who supplied the passing candidate.
   if (!review || review.worktreePath !== a.worktreePath || review.branch !== a.branch) return
-  const failed = review.rounds?.find(round => round.verdict === 'fail' && round.autoFix?.deliveryId === repairId)
+  const failed = review.rounds?.findLast(round => round.verdict === 'fail' && round.autoFix?.deliveryId)
+  if (!failed || failed.autoFix.deliveryId !== repairId) return
   const passed = review.rounds?.at(-1)
   const candidate = review.currentCandidate
   if (!failed || failed.executorSessionId !== sid || failed.fixRequest?.sessionId !== sid
@@ -546,7 +648,9 @@ export function observedRepairSession(lookup, a, b, repair, review) {
     || passed?.verdict !== 'pass' || passed.executorSessionId !== sid || passed.round !== candidate.round
     || passed.round <= failed.round || passed.candidateCommit !== candidate.commit || candidate.commit === failed.candidateCommit) return
   const failedAt = parseIsoMs(failed.reviewedAt), acquiredAt = parseIsoMs(repair.acquiredAt), passedAt = parseIsoMs(passed.reviewedAt)
-  if (failedAt !== null && acquiredAt !== null && passedAt !== null && failedAt <= acquiredAt && acquiredAt <= passedAt) return sid
+  if (!(failedAt !== null && acquiredAt !== null && passedAt !== null && failedAt <= acquiredAt && acquiredAt <= passedAt)) return
+  if (!repairPassingTestsVerified({ lookup, a, review, ticket, events, repairId })) return
+  return sid
 }
 
 function provenRecallCandidate(events, row, recall) {
@@ -883,6 +987,17 @@ export function verifyH217Evidence(bundle = {}) {
         `Ticket ${ticket.issueKey} lacks passing test evidence bound to candidate ${candidate}.`,
       )
     }
+    const traceExec = execByIssue.get(normKey)
+    const traceReview = traceExec && persistedReviews ? latestExecutionReview(persistedReviews, traceExec) : undefined
+    const repairId = traceReview?.rounds?.filter(round => typeof round?.autoFix?.deliveryId === 'string').at(-1)?.autoFix?.deliveryId
+      ?? traceExec?.seats?.filter(seat => typeof seat.deliveryId === 'string' && seat.deliveryId.startsWith('hive-review-fix-')).at(-1)?.deliveryId
+    if (repairId && traceExec) {
+      const traceLookup = executionDeliveryLookup(nativeEvents ?? [], persisted ?? {}, bundle.spaceId)
+      if (!traceReview || traceReview.currentCandidate?.commit !== candidate || !repairPassingTestsVerified({ lookup: traceLookup, a: traceExec, review: traceReview, ticket, events: nativeEvents, repairId })) {
+        traceabilityOk = false
+        addFailure(failures, 'REPAIR_TEST_NATIVE_MISMATCH', `Ticket ${ticket.issueKey} passing repair test is not natively verified inside the verified repair or subsequent same-session A delivery turn.`)
+      }
+    }
     if (ticket.pr?.headSha && ticket.pr.headSha !== candidate) {
       traceabilityOk = false
       addFailure(failures, 'PR_CANDIDATE_MISMATCH', `Ticket ${ticket.issueKey} PR headSha does not match final candidate.`)
@@ -1167,7 +1282,8 @@ export function verifyH217Evidence(bundle = {}) {
         } else {
           const revA = latestExecutionReview(persistedReviews, taskA)
           const lookup = executionDeliveryLookup(nativeEvents ?? [], persisted, bundle.spaceId)
-          const observed = observedRepairSession(lookup, taskA, taskB, a1, revA)
+          const taskATicket = tickets.find(t => t.issueKey && normalizeIssueKey(t.issueKey) === normalizeIssueKey(taskA.issueKey))
+          const observed = observedRepairSession(lookup, taskA, taskB, a1, revA, nativeEvents, taskATicket)
           if (observed !== sid || a0Rel !== handMs || b0Acq !== bStartMs || a1Acq !== aRepMs) {
             reuseOk = false
             addFailure(failures, 'SESSION_REUSE_UNBACKED', 'Seat times, native handoff turns, failed review, repair or new passing candidate do not match the evidence.')

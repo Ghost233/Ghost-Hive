@@ -129,17 +129,9 @@ export async function buildObservedEvidence({ persisted, nativeEvents, spaceId, 
   const executions = (rows ?? []).filter(row => row.spaceId === spaceId)
   const executionStore = { getById: id => executions.find(row => row.id === id) }
   const sessionController = { events: async ({ address }) => ({ records: events.filter(event => event.sessionId === address.sessionId) }) }
-  const tickets = []
-  const scenarios = { ciChecks: [], waits: [] }
-  const children = (persisted.intakes?.intakes ?? []).filter(row => row.spaceId === spaceId && row.parentKey === mainIssue)
-  for (const intake of children) {
-    const issueKey = `${intake.repoKey}#${intake.number}`
-    const execution = executions.find(row => row.issueKey === issueKey)
-    const record = latestExecutionReview(persisted.reviews?.reviews, execution)
-    const candidateCommit = record?.currentCandidate?.commit ?? null
-    const rounds = record?.rounds ?? []
+  const collectVerifiedTicketTests = async (record, candidateCommit) => {
     const tests = []
-    for (const round of rounds.filter(row => row.candidateCommit === candidateCommit)) {
+    for (const round of (record?.rounds ?? []).filter(row => row.candidateCommit === candidateCommit)) {
       for (const test of round.tests ?? []) {
         const ref = toReadbackTestRef(test)
         if (!ref) continue
@@ -149,6 +141,18 @@ export async function buildObservedEvidence({ persisted, nativeEvents, spaceId, 
         if (run) tests.push({ candidateCommit, command: run.command, exitCode: run.exitCode, sessionId: run.sessionId, seq: run.seq })
       }
     }
+    return tests
+  }
+  const tickets = []
+  const scenarios = { ciChecks: [], waits: [] }
+  const children = (persisted.intakes?.intakes ?? []).filter(row => row.spaceId === spaceId && row.parentKey === mainIssue)
+  for (const intake of children) {
+    const issueKey = `${intake.repoKey}#${intake.number}`
+    const execution = executions.find(row => row.issueKey === issueKey)
+    const record = latestExecutionReview(persisted.reviews?.reviews, execution)
+    const candidateCommit = record?.currentCandidate?.commit ?? null
+    const rounds = record?.rounds ?? []
+    const tests = await collectVerifiedTicketTests(record, candidateCommit)
     const pr = persisted.executionPrs?.pullRequests?.find(row => row.spaceId === spaceId && row.issueKey === issueKey
       && execution?.id && row.executionId === execution.id && candidateCommit && row.candidateCommit === candidateCommit)
     const slug = intake.repoKey.replace(/^github\.com\//, '')
@@ -177,10 +181,12 @@ export async function buildObservedEvidence({ persisted, nativeEvents, spaceId, 
     const review = latestExecutionReview(persisted.reviews?.reviews, a)
     if (!valid || !review) continue
     const first = a.seats[0]
+    const matchTicket = tickets.find(row => row.issueKey === a.issueKey && Array.isArray(row.tests) && row.tests.length > 0)
+      ?? { issueKey: a.issueKey, candidateCommit: review.currentCandidate?.commit ?? null, tests: await collectVerifiedTicketTests(review, review.currentCandidate?.commit ?? null) }
     for (const repair of a.seats) {
       if (typeof repair.deliveryId !== 'string' || !repair.deliveryId.startsWith('hive-review-fix-')) continue
       for (const b of executions) {
-        const sid = observedRepairSession(observedDelivery, a, b, repair, review)
+        const sid = observedRepairSession(observedDelivery, a, b, repair, review, nativeEvents, matchTicket)
         if (!sid) continue
         const middle = b.seats[0]
         if (!(Date.parse(first.releasedAt) <= Date.parse(middle.acquiredAt) && Date.parse(middle.releasedAt) <= Date.parse(repair.acquiredAt))) continue
