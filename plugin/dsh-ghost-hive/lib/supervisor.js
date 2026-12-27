@@ -182,6 +182,12 @@ export function openSupervisorStore(filePath) {
       return entry ? structuredClone(entry) : undefined
     },
     ensure,
+    // A reservation that never ran must not advance the inspection watermark or schedule.
+    recordQueuedSkip(issueKey, skip) {
+      const entry = find(issueKey)
+      if (!entry || entry.targetSessionId !== skip.sessionId) return
+      return mutate(issueKey, current => { current.lastQueuedSkip = skip })
+    },
     /** Persist the next staggered periodic slot without checking the target. */
     setNextDueAt(issueKey, nextDueAt) {
       if (!Number.isSafeInteger(nextDueAt) || nextDueAt < 0) throw new Error('dsh-ghost-hive: invalid supervisor next due time')

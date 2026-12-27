@@ -264,8 +264,28 @@ for (const enabled of [true, false]) {
     const scan = await service.scan('manual', { force: true })
     assert.deepEqual(calls, [first.record.issueKey])
     if (enabled) assert.ok(scan.skipped.some(s => s.issueKey === second.record.issueKey && s.reason === 'target-changed'))
+    const key = second.record.issueKey
+    const target = svc => svc.inspectionTargets({ allowedSpaceIds: ['space-1'] }).targets.find(row => row.issueKey === key)
+    const skip = target(service).lastQueuedSkip
+    assert.equal(skip?.reason, 'round-changed')
+    assert.equal(skip.deliveryId, 'delivery-52')
+    assert.equal(skip.sessionId, second.record.sessionId)
+    assert.equal(skip.origin, 'manual')
+    assert.ok(Date.parse(skip.at) >= Date.parse(skip.selectedAt))
+    assert.deepEqual(service.store.get(key).checks, [])
+    assert.equal(service.store.get(key).lastCheckedAt, null)
+    assert.equal(service.inspectionHistory.query({}).records.some(r => r.issueKey === key), false)
+    assert.equal(target(service).inFlight, false)
     await service.scan('manual', { force: true, issueKeys: [second.record.issueKey] })
     assert.deepEqual(calls, [first.record.issueKey, second.record.issueKey])
+    service.dispose()
+    const restarted = createSupervisionService({ stateDir: path.join(root, 'state'),
+      intakeStore: { listTakeovers: () => [second.intake] }, executionStore: { list: () => records } })
+    t.after(() => restarted.dispose())
+    assert.deepEqual(target(restarted).lastQueuedSkip, skip)
+    assert.deepEqual(restarted.inspectionTargets({ allowedSpaceIds: [] }).targets, [])
+    records[1] = { ...records[1], sessionId: 'replacement-session' }
+    assert.equal(target(restarted).lastQueuedSkip, undefined)
   })
 }
 

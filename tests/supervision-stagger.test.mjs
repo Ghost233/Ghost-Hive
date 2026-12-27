@@ -481,6 +481,35 @@ test('an invalid wait with a released seat does not suppress checking', async (t
   assert.equal(observer.calls.length, 2)
 })
 
+test('queued skips distinguish release and pause without overwriting due times or counting an inspection', async t => {
+  for (const reason of ['seat-released', 'paused', 'disabled']) {
+    let clock = T0
+    const observer = makeObserver(() => {
+      if (clock === T0) return aligned()
+      clock += 2500
+      if (reason === 'paused') fixture.spaceStates.set(queued.spaceId, 'paused')
+      if (reason === 'disabled') fixture.service.store.setEnabled(queued.issueKey, false)
+      if (reason === 'seat-released') {
+        fixture.records[1] = { ...queued, status: 'settled', seats: [{ ...queued.seats[0], status: 'released' }] }
+      }
+      return aligned()
+    })
+    const fixture = createFixture(t, { observer, now: () => clock })
+    const { service, records } = fixture
+    const queued = records[1]
+    await service.scan('fallback')
+    assert.equal(service.store.get(queued.issueKey).lastQueuedSkip, undefined, 'not due is not a queued skip')
+    const due = service.store.get(queued.issueKey).nextDueAt
+    clock = T0 + INTERVAL
+    await service.scan('manual', { force: true })
+    const entry = service.store.get(queued.issueKey)
+    assert.equal(entry.lastQueuedSkip?.reason, reason)
+    assert.equal(Date.parse(entry.lastQueuedSkip.at) - Date.parse(entry.lastQueuedSkip.selectedAt), 2500)
+    assert.equal(entry.nextDueAt, due)
+    assert.equal(entry.checks.length, 0)
+  }
+})
+
 test('the same target never re-enters while its check is still running', async (t) => {
   let release
   const gate = new Promise(resolve => { release = resolve })

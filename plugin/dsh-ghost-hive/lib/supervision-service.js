@@ -531,6 +531,8 @@ export function createSupervisionService({
       reason: paused ? 'paused' : (settings.enabled === false ? 'global-switch-off' : disposition.reason),
       status: entry?.status ?? 'waiting',
       lastCheckedAt: entry?.lastCheckedAt ?? null,
+      ...(entry?.lastQueuedSkip && entry.lastQueuedSkip.spaceId === spaceId && entry.lastQueuedSkip.sessionId === record.sessionId
+        ? { lastQueuedSkip: entry.lastQueuedSkip } : {}),
       nextDueAt: entry?.nextDueAt ?? null,
       targetSessionId: typeof record.sessionId === 'string' && record.sessionId !== '' ? record.sessionId : null,
     }
@@ -720,19 +722,35 @@ export function createSupervisionService({
       }
       tasks.push({ ...task, role: task.role ?? 'executor', record, intake, worktree, entry, events, eventsReadable, review, space, disposition })
     }
-    function currentExecutorFor(task) {
-      if (disposed || overallPaused() || store.get(task.record.issueKey)?.enabled === false) return null
+    function recordSkip(task, reason) {
+      const { record } = task
+      if (disposed || !record.sessionId) return
+      try {
+        store.recordQueuedSkip(record.issueKey, { reason, origin, selectedAt, at: new Date(now()).toISOString(),
+          spaceId: task.intake?.spaceId ?? record.spaceId, sessionId: record.sessionId,
+          deliveryId: record.deliveries?.at(-1)?.id ?? null })
+      } catch (error) { logger?.warn?.('dsh-ghost-hive queued skip: ' + error.message) }
+    }
+    function currentExecutorFor(task, queued = false) {
+      const skip = reason => { if (queued) recordSkip(task, reason); return null }
+      if (disposed || overallPaused()) return skip('paused')
+      if (store.get(task.record.issueKey)?.enabled === false) return skip('disabled')
       if (Array.isArray(options.tasks)) return task
       const current = listExecutorTasks().find(item => item.record.issueKey === task.record.issueKey)
       // A queued check owns the events of one delivery, even when the next one reuses the session.
-      if (!current || !sameExecutionRound(current.record, task.record) || current.record.spaceId !== task.record.spaceId
-          || current.intake.spaceId !== task.intake.spaceId) return null
+      if (!current || current.record.spaceId !== task.record.spaceId || current.intake.spaceId !== task.intake.spaceId) return skip('target-changed')
+      if (!sameExecutionRound(current.record, task.record)) {
+        const seat = task.record.seats?.at(-1)
+        const latest = current.record.seats?.at(-1)
+        const released = seat?.id && seat.id === latest?.id && seat.status === 'held' && latest.status === 'released'
+        return skip(released ? 'seat-released' : 'round-changed')
+      }
       const space = spaces?.getSpace?.(current.intake.spaceId) ?? null
-      if (typeof spaces?.getSpace === 'function' && !space) return null
+      if (typeof spaces?.getSpace === 'function' && !space) return skip('target-changed')
       const disposition = supervisionTargetState({ ...current, space })
       const followup = task.followupId && current.record.status === 'settled' && disposition.state === 'completed'
         && current.intake.issueState !== 'CLOSED' && current.record.handoffRecall?.deliveryId === task.record.handoffRecall?.deliveryId
-      if (!disposition.checkable && !followup) return null
+      if (!disposition.checkable && !followup) return skip(disposition.reason)
       const { repoKey, number } = current.record
       const worktree = worktreeStore?.getByIssue?.(repoKey, number) ?? null
       const review = reviewStore?.getLatestByIssue?.(repoKey, number) ?? null
@@ -746,6 +764,7 @@ export function createSupervisionService({
         if (recall !== null) recalls.push(recall)
       } catch (error) { logger?.warn?.('dsh-ghost-hive handoff reconcile: ' + (error?.stack ?? error)) }
     }
+    const selectedAt = new Date(now()).toISOString()
     // Global patrol switch off: never run local periodic patrol, never schedule
     // Sol as a periodic replacement; hand only deterministic clear anomalies
     // directly to independent Sol diagnosis.
@@ -796,7 +815,7 @@ export function createSupervisionService({
           const task = handoffTasks[index]
           const releaseSlot = await acquireCheckSlot()
           try {
-            const live = currentExecutorFor(task)
+            const live = currentExecutorFor(task, true)
             if (live) await handoffOne(live)
           } finally {
             releaseSlot()
@@ -835,9 +854,10 @@ export function createSupervisionService({
     let nextTarget = 0
     async function checkOne(target) {
       let task = tasks.find(item => item.record.issueKey === target.issueKey)
-      if (!task || disposed || overallPaused()) return null
+      if (!task || disposed) return null
+      if (overallPaused()) { recordSkip(task, 'paused'); return null }
       if (task.role === 'executor') {
-        task = currentExecutorFor(task)
+        task = currentExecutorFor(task, true)
         if (!task) { selected.skipped.push({ issueKey: target.issueKey, reason: 'target-changed' }); return null }
       }
       if (task.role !== 'executor' && !Array.isArray(options.tasks)) {
@@ -860,7 +880,11 @@ export function createSupervisionService({
           current.targetInput.target.evidenceContext.tests = snapshot
           break
         }
-        if (!current) { selected.skipped.push({ issueKey: target.issueKey, reason: 'target-changed' }); return null }
+        if (!current) {
+          recordSkip(task, 'target-changed')
+          selected.skipped.push({ issueKey: target.issueKey, reason: 'target-changed' })
+          return null
+        }
         task = { ...task, ...current, events: task.events }
       }
       const spaceId = task.intake?.spaceId ?? task.record.spaceId
@@ -1047,6 +1071,7 @@ export function createSupervisionService({
           if (disposed) { selected.skipped.push({ issueKey: target.issueKey, reason: 'disposed' }); continue }
           const latestEntry = store.get(target.issueKey)
           if (latestEntry?.enabled === false || latestEntry?.status === 'disabled') {
+            recordSkip(tasks.find(task => task.record.issueKey === target.issueKey), 'disabled')
             selected.skipped.push({ issueKey: target.issueKey, reason: 'disabled' })
             continue
           }
