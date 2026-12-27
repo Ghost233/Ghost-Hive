@@ -354,6 +354,94 @@ function advancedHistory() {
     compression: { compacted: true } }
 }
 
+test('target context changes during a compacted observation defer without diagnosing a stale verdict or recording offline', async t => {
+  for (const scenario of ['deviation', 'aligned', 'unreadable', 'empty', 'requirement-and-test', 'retry-requirement']) {
+    const seen = [], diagnosed = [], anomalies = []
+    const observer = makeObserver(target => {
+      seen.push(target.evidenceContext.progress.tests.map(test => test.callSeq))
+      if (scenario === 'retry-requirement' && seen.length === 1) {
+        records[0] = { ...records[0], testRuns: [...records[0].testRuns, { ...run, callSeq: 162 }] }
+        return { ...aligned(), compression: { compacted: true }, targetUnchangedDuringCompaction: true }
+      }
+      if (scenario === 'empty') {
+        intakes[0] = { ...intakes[0], bodyExcerpt: '' }
+      } else {
+        intakes[0] = { ...intakes[0], bodyExcerpt: '新要求' }
+      }
+      if (scenario === 'requirement-and-test') {
+        records[0] = { ...records[0], testRuns: [...records[0].testRuns, { ...run, callSeq: 162 }] }
+      }
+      const status = ['aligned', 'unreadable'].includes(scenario) ? scenario : 'deviation'
+      return {
+        ...aligned(),
+        status,
+        rawVerdict: status,
+        findings: status === 'deviation' ? ['stale-finding'] : [],
+        compression: { compacted: true },
+        targetUnchangedDuringCompaction: true,
+      }
+    })
+    const diagnosis = {
+      observeDeviation: async ({ targetInput }) => diagnosed.push(targetInput.target.requirement.text),
+      observeAnomaly: async ({ findings }) => anomalies.push(findings),
+    }
+    const { service, records, intakes } = createFixture(t, { count: 1, observer, diagnosis })
+    const record = records[0]
+    record.deliveries[0].userSeq = 133
+    const run = { sessionId: record.sessionId, cwd: record.worktreePath, branch: record.branch,
+      callSeq: 150, head: 'b'.repeat(40), exitCode: 0 }
+    record.testRuns = [run]
+    const scan = await service.scan('fallback', { force: true })
+    assert.equal(seen.length, scenario === 'retry-requirement' ? 2 : 1, scenario)
+    assert.equal(scan.checked[0].status, 'unavailable', scenario)
+    assert.equal(scan.checked[0].reason, 'supervisor-context-changed-deferred', scenario)
+    assert.deepEqual(diagnosed, [], scenario)
+    assert.deepEqual(anomalies, [], scenario)
+    const entry = service.store.get(record.issueKey)
+    assert.equal(entry.checks.length, 1, scenario)
+    assert.equal(entry.checks[0].status, 'deferred', scenario)
+    assert.equal(entry.checks[0].reason, 'supervisor-context-changed-deferred', scenario)
+    assert.equal(entry.interruption ?? null, null, scenario)
+  }
+})
+
+test('receipts arriving before compaction invalidate a stable verdict and get at most one fresh patrol', async t => {
+  for (const change of ['first', 'append', 'again', 'deviation', 'unreadable', 'rewrite', 'other-head', 'none', 'manual', 'path', 'failed']) {
+    const seen = [], diagnosed = []
+    const observer = makeObserver(target => {
+      seen.push(target.evidenceContext.progress.tests.map(test => test.callSeq))
+      if (change !== 'none' && (seen.length === 1 || change === 'again')) {
+        const next = { ...run, callSeq: 161 + seen.length, head: change === 'other-head' ? 'c'.repeat(40) : run.head }
+        const previous = change === 'rewrite' ? [{ ...run, exitCode: 1 }] : records[0].testRuns
+        records[0] = { ...records[0], testRuns: [...previous, next] }
+      }
+      if (seen.length === 1 && ['deviation', 'unreadable'].includes(change)) {
+        return { ...aligned(), status: change, rawVerdict: change, findings: ['obsolete'], compression: { compacted: true } }
+      }
+      return { ...aligned(), compression: { compacted: change !== 'failed' }, pathViolation: change === 'path' }
+    })
+    const diagnosis = { observeDeviation: async ({ targetInput }) => diagnosed.push(targetInput.target.evidenceContext.progress.tests.length) }
+    const { service, records } = createFixture(t, { count: 1, observer, diagnosis })
+    const record = records[0]
+    record.deliveries[0].userSeq = 133
+    const run = { sessionId: record.sessionId, cwd: record.worktreePath, branch: record.branch,
+      callSeq: 150, head: 'b'.repeat(40), exitCode: 0 }
+    record.testRuns = change === 'first' ? [] : [run]
+    const scan = await service.scan(change === 'manual' ? 'manual' : 'fallback', { force: true })
+    const refresh = ['first', 'append', 'again', 'deviation', 'unreadable'].includes(change)
+    assert.equal(seen.length, refresh ? 2 : 1, change)
+    if (refresh) assert.deepEqual(seen[1], [...seen[0], 162])
+    assert.equal(service.store.get(record.issueKey).checks.length, 1)
+    if (['again', 'rewrite', 'other-head'].includes(change)) {
+      assert.equal(scan.checked[0].status, 'unavailable', change)
+      assert.deepEqual(diagnosed, [])
+    } else if (refresh || change === 'none') {
+      assert.equal(scan.checked[0].status, 'online', change)
+      assert.deepEqual(diagnosed, [seen.at(-1).length])
+    }
+  }
+})
+
 test('first native receipts can refresh only the current open delivery on one commit', async t => {
   for (const change of ['old', 'mixed', 'reordered', 'ended', 'foreign', 'requirement', 'first', 'batch']) {
     const observed = []

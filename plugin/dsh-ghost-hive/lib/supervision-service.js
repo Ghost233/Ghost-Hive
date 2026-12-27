@@ -922,7 +922,7 @@ export function createSupervisionService({
       const refreshable = periodic && !options.immediate && !task.followupPending && !reviewIsActive(task.review)
       const patrolObserver = task.role !== 'executor' || typeof observer?.observe !== 'function' ? observer : { async observe(bound, limits) {
         const deadline = Date.now() + limits.timeoutMs
-        async function observeExecutor(current, input) {
+        async function observeExecutor(current, input, retry = false) {
           const latest = input.evidenceContext.progress.tests.at(-1)
           let target = input
           if (latest?.head && input.requirement.complete && Array.isArray(current.record.testRuns)) {
@@ -939,19 +939,36 @@ export function createSupervisionService({
           }
           const timeoutMs = deadline - Date.now()
           if (timeoutMs <= 0 || limits.signal.aborted) return { status: 'unavailable', reason: 'supervisor-turn-timeout' }
-          return observer.observe(target, { ...limits, timeoutMs })
+          const result = await observer.observe(target, { ...limits, timeoutMs })
+          if (!refreshable || result?.compression?.compacted !== true || result.pathViolation) return result
+          const advanced = result.status === 'unverified' && result.reason === 'target-history-advanced-during-compaction'
+          const stable = result.targetUnchangedDuringCompaction === true && ['aligned', 'deviation', 'unreadable'].includes(result.status)
+          if (!advanced && !stable) return result
+          const live = currentExecutorFor(current)
+          if (!live || reviewIsActive(live.review)) return result
+          const fresh = executorTarget(live)
+          if (!fresh.target) {
+            return advanced ? result : { ...result, status: 'unverified', reason: 'supervisor-context-changed-deferred' }
+          }
+          // Tests may land after prompt selection but before both compaction snapshots.
+          // Defer when any non-test target field changes so a stale verdict cannot pass through.
+          const next = { ...fresh.target, spaceId }
+          if (!advanced && isDeepStrictEqual(input, next)) return result
+          const withoutTests = value => ({
+            ...value,
+            evidenceContext: { ...value.evidenceContext, progress: { ...value.evidenceContext.progress, tests: null } },
+          })
+          if (!isDeepStrictEqual(withoutTests(input), withoutTests(next))) {
+            return advanced ? result : { ...result, status: 'unverified', reason: 'supervisor-context-changed-deferred' }
+          }
+          if (retry || limits.signal.aborted || Date.now() >= deadline
+            || !canRefreshExecutor(input, next, live.record.deliveries?.at(-1))) {
+            return advanced ? result : { ...result, status: 'unverified', reason: 'target-tests-changed' }
+          }
+          targetInput = { ...fresh, target: next }
+          return observeExecutor(live, next, true)
         }
-        const first = await observeExecutor(task, bound)
-        if (!refreshable) return first
-        if (first?.status !== 'unverified' || first.reason !== 'target-history-advanced-during-compaction'
-          || first.compression?.compacted !== true || first.pathViolation || limits.signal.aborted) return first
-        const current = currentExecutorFor(task)
-        if (!current || reviewIsActive(current.review)) return first
-        const fresh = executorTarget(current)
-        if (!canRefreshExecutor(targetInput.target, fresh.target, current.record.deliveries?.at(-1))) return first
-        if (Date.now() >= deadline) return first
-        targetInput = { ...fresh, target: { ...fresh.target, spaceId } }
-        return observeExecutor(current, targetInput.target)
+        return observeExecutor(task, bound)
       } }
       const previousSlot = Number.isSafeInteger(task.entry?.nextDueAt)
         ? task.entry.nextDueAt
