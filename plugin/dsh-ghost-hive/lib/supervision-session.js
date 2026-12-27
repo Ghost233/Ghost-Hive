@@ -39,7 +39,9 @@ export function openSupervisionSessionStore(filePath) {
 function rememberTurn(relation, turn) {
   relation.updatedAt = turn.at
   relation.lastTurn = turn
-  relation.turns.push(turn)
+  const previous = relation.turns.at(-1)
+  if (previous?.reason === 'supervisor-turn-pending' && previous.requestId === turn.requestId) relation.turns[relation.turns.length - 1] = turn
+  else relation.turns.push(turn)
   if (relation.turns.length > MAX_REMEMBERED_TURNS) relation.turns = relation.turns.slice(-MAX_REMEMBERED_TURNS)
 }
 
@@ -349,23 +351,36 @@ export function createSupervisionSessionService({ stateDir, services, store = nu
       const deadline = Date.now() + turnTimeoutMs
       let fresh = []
       let ended = false
+      let recorded = false
       while (true) {
         const all = await eventsOf(controller, sessionId)
         fresh = all.filter(event => Number.isSafeInteger(event.seq) && event.seq > baselineSeq)
+        // Keep the observed request window even if the host stops before the turn ends.
+        if (!recorded) {
+          const message = fresh.find(event => event.type === 'user/message' && event.data?.source?.kind === 'user'
+            && event.data.source.rpcId === request && event.data.content?.length === 1
+            && event.data.content[0]?.type === 'text' && event.data.content[0].text === promptText)
+          if (message) {
+            persist(next => rememberTurn(next.relations[key], {
+              at, requestId: request, status: 'unverified', reason: 'supervisor-turn-pending', compressed: false,
+              supervisorBaselineSeq: baselineSeq, supervisorAfterSeq: message.seq,
+            }))
+            recorded = true
+          }
+        }
         if (fresh.filter(event => event.type === 'turn/end').length > 0 && all.filter(event => event.type === 'turn/end').length > endCount) { ended = true; break }
         if (Date.now() >= deadline) break
         await sleep(Math.max(1, Math.min(pollMs, deadline - Date.now())))
       }
-      if (!ended) {
+      const endKind = fresh.find(event => event.type === 'turn/end')?.data?.reason?.kind
+      if (!ended || (endKind && endKind !== 'completed')) {
+        const reason = ended ? 'supervisor-turn-' + endKind : 'supervisor-turn-timeout'
         const supervisorAfterSeq = fresh.reduce((max, event) => Math.max(max, event.seq), baselineSeq)
         persist(next => rememberTurn(next.relations[key], {
-          at, requestId: request, status: 'timeout', compressed: false, supervisorBaselineSeq: baselineSeq, supervisorAfterSeq,
+          at, requestId: request, status: ended ? 'unavailable' : 'timeout', reason, compressed: false,
+          supervisorBaselineSeq: baselineSeq, supervisorAfterSeq,
         }))
-        return { status: 'unavailable', reason: 'supervisor-turn-timeout', sessionId, reused: !created, at, prompted: true }
-      }
-      const endKind = fresh.find(event => event.type === 'turn/end')?.data?.reason?.kind
-      if (endKind && endKind !== 'completed') {
-        return { status: 'unavailable', reason: 'supervisor-turn-' + endKind, sessionId, reused: !created, at, prompted: true }
+        return { status: 'unavailable', reason, sessionId, reused: !created, at, prompted: true }
       }
       const assistantText = fresh.filter(event => event.type === 'assistant/message').map(event => messageText(event.data?.message ?? event.data)).filter(Boolean).join('\n').slice(-MAX_RESPONSE_CHARS)
       const parsed = parseSupervisionReply(assistantText, previousStatus)

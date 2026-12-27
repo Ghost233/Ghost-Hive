@@ -307,6 +307,52 @@ test('an aborted supervisor turn cannot report aligned even after reading the fi
   t.after(() => fs.rmSync(f.root, { recursive: true, force: true }))
   const result = await f.service.observe(f.target)
   assert.equal(result.status, 'unavailable')
+  const { turns } = Object.values(openSupervisionSessionStore(f.store.filePath).load().relations)[0]
+  assert.equal(turns.length, 1)
+  assert.equal(turns[0].requestId, f.calls.prompt[0].requestId)
+  assert.equal(turns[0].reason, 'supervisor-turn-aborted')
+  assert.equal(turns[0].rawVerdict, undefined)
+  assert.equal(f.calls.compactNow.length, 0)
+})
+
+test('a matching native prompt survives interruption before turn end without recording a verdict', async t => {
+  for (const mode of ['interrupted', 'changed', 'unrelated', 'completed']) {
+    const f = makeFixture()
+    t.after(() => fs.rmSync(f.root, { recursive: true, force: true }))
+    const read = f.controller.events
+    const disk = () => Object.values(openSupervisionSessionStore(f.store.filePath).load().relations)[0].turns
+    let prompt, snapshot
+    f.controller.prompt = async request => {
+      prompt = request
+      const content = mode === 'changed' ? [{ type: 'text', text: '[HIVE-SUPERVISION]\nother' }] : request.content
+      const rpcId = mode === 'unrelated' ? 'hive:supervision:other' : request.requestId
+      const data = { id: 'native-message', role: 'user', source: { kind: 'user', rpcId }, content }
+      f.sessions.get(request.sessionId).events.push(
+        { seq: 1, type: 'agent/inbox/spliced', data: { inserted: [clone(data)] } },
+        { seq: 2, type: 'user/message', data })
+      return { accepted: true }
+    }
+    let polls = 0
+    f.controller.events = async request => {
+      if (prompt && request.address.sessionId === prompt.sessionId && ++polls === 2) {
+        snapshot = disk()
+        if (mode !== 'completed') throw Error('host stopped')
+        f.sessions.get(prompt.sessionId).events.push({ seq: 3, type: 'turn/end', data: { reason: { kind: 'completed' } } })
+      }
+      return read(request)
+    }
+    await f.service.observe(f.target)
+    if (mode === 'changed' || mode === 'unrelated') { assert.deepEqual(snapshot, []); continue }
+    assert.equal(snapshot.length, 1)
+    assert.equal(snapshot[0].requestId, prompt.requestId)
+    assert.equal(snapshot[0].supervisorAfterSeq, 2)
+    assert.equal(snapshot[0].status, 'unverified')
+    assert.equal(snapshot[0].rawVerdict, undefined)
+    assert.equal(snapshot[0].response, undefined)
+    assert.equal(disk().length, 1)
+    if (mode === 'completed') assert.ok(disk()[0].supervisorAfterSeq >= 3)
+    else assert.deepEqual(disk(), snapshot)
+  }
 })
 
 test('an aligned claim without successful required file reads is unverifiable, not normal', async t => {
