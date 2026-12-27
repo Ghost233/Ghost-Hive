@@ -17,6 +17,9 @@ import { openReviewStore, REVIEW_AXES } from '../plugin/dsh-ghost-hive/lib/revie
 import { openExecutionPrStore } from '../plugin/dsh-ghost-hive/lib/execution-pr-store.js'
 import { openDownstreamReworkStore } from '../plugin/dsh-ghost-hive/lib/downstream-rework-store.js'
 import { ensureIterationBranch, prepareIssueWorktree } from '../plugin/dsh-ghost-hive/lib/worktree.js'
+import { apply } from '../plugin/dsh-ghost-hive/index.js'
+import { getHostEntry } from '../plugin/dsh-ghost-hive/lib/host-registry.js'
+import { parseIssueReference } from '../plugin/dsh-ghost-hive/lib/github-issue.js'
 
 const execFileAsync = promisify(execFile)
 
@@ -1137,4 +1140,348 @@ test('legacy plaintext test command keeps executing on overlap without invoking 
   assert.equal(merged2.merged, true)
   assert.equal(resolverCalled, 0)
   assert.equal(merged2.reverify.rerun[0].command, 'node --version')
+})
+
+test('owner organization forwards resolveTestCommand for sha256 impact rerun and refuses without resolver', async t => {
+  const secretScript = '# [HIVE-TEST]\nnode -e "if (process.env.NOPE) process.exit(1)" # SECRET_OWNER91_ORG'
+  const digestRef = `sha256:${testCommandDigest(secretScript)}`
+
+  // Positive: injected resolveTestCommand resolves digest on overlap, reruns in trial worktree, and persists only digest ref.
+  {
+    const scene = await setupReviewedExecution(t, { number: 21, file: 'shared.js', content: 'export const a = 1\n' })
+    const second = await prepareSecondIssue(scene, { number: 22, title: '负责人摘要复验', file: 'shared.js', content: 'export const a = 1\nexport const b = 2\n', testCommand: digestRef })
+    const firstAdapter = makeMergeAdapter({ iteration: scene.iteration, branch: scene.prepared.record.branch, candidateCommit: scene.candidateCommit, overrides: { prNumber: scene.prRecord.pr.number } })
+    const secondAdapter = makeMergeAdapter({ iteration: scene.iteration, branch: second.prepared.record.branch, candidateCommit: second.candidateCommit, remote: firstAdapter.shared, overrides: { prNumber: second.prRecord.pr.number } })
+    const dispatch = candidateDispatchAdapter([
+      { adapter: firstAdapter.adapter, prNumber: scene.prRecord.pr.number, candidateCommit: scene.candidateCommit },
+      { adapter: secondAdapter.adapter, prNumber: second.prRecord.pr.number, candidateCommit: second.candidateCommit },
+    ])
+    const hierarchy = ownerHierarchyRecords({ space: scene.space, first: { intake: scene.intake }, second: { intake: second.intake } })
+    const tracked = trackShellExec(scene.exec)
+    const resolverCalls = []
+    const report = await organizeOwnerIntegration({
+      space: scene.space, summaryIntake: hierarchy.summary, authority: ownerAuthorityFor(scene.space),
+      intakeStore: { listTakeovers: () => hierarchy.records },
+      executionStore: scene.executionStore, reviewStore: scene.reviewStore, iterationStore: scene.iterationStore,
+      prStore: scene.prStore, mergeStore: scene.mergeStore, mergeAdapter: dispatch,
+      conflictStore: null, reworkStore: null, evidenceGate: reviewEvidenceGate,
+      exec: tracked.exec, env: scene.env,
+      resolveTestCommand: async ({ record, test: entry }) => {
+        resolverCalls.push({ reviewId: record.id, command: entry.command })
+        return secretScript
+      },
+    })
+    assert.deepEqual(report.integrated.map(item => item.key), ['github.com/acme-org/service#21', 'github.com/acme-org/service#22'])
+    assert.equal(report.refused.length, 0)
+    assert.equal(resolverCalls.length, 1)
+    assert.equal(resolverCalls[0].reviewId, second.review.id)
+    assert.equal(resolverCalls[0].command, digestRef)
+    assert.equal(tracked.shellCalls.length, 1)
+    assert.equal(report.integrated[1].checks.rerun[0].command, digestRef)
+    const serialized = JSON.stringify({ report, merges: scene.mergeStore.list() })
+    assert.equal(serialized.includes(digestRef), true)
+    assert.equal(serialized.includes('SECRET_OWNER91_ORG'), false)
+    assert.equal(serialized.includes('HIVE-TEST'), false)
+  }
+
+  // Negative: omitting resolveTestCommand refuses overlapping digest candidate before trial/shell/merge.
+  {
+    const scene = await setupReviewedExecution(t, { number: 21, file: 'shared.js', content: 'export const a = 1\n' })
+    const second = await prepareSecondIssue(scene, { number: 22, title: '缺解析器拒绝', file: 'shared.js', content: 'export const a = 1\nexport const b = 2\n', testCommand: digestRef })
+    const firstAdapter = makeMergeAdapter({ iteration: scene.iteration, branch: scene.prepared.record.branch, candidateCommit: scene.candidateCommit, overrides: { prNumber: scene.prRecord.pr.number } })
+    const secondAdapter = makeMergeAdapter({ iteration: scene.iteration, branch: second.prepared.record.branch, candidateCommit: second.candidateCommit, remote: firstAdapter.shared, overrides: { prNumber: second.prRecord.pr.number } })
+    const dispatch = candidateDispatchAdapter([
+      { adapter: firstAdapter.adapter, prNumber: scene.prRecord.pr.number, candidateCommit: scene.candidateCommit },
+      { adapter: secondAdapter.adapter, prNumber: second.prRecord.pr.number, candidateCommit: second.candidateCommit },
+    ])
+    const hierarchy = ownerHierarchyRecords({ space: scene.space, first: { intake: scene.intake }, second: { intake: second.intake } })
+    const tracked = trackShellExec(scene.exec)
+    const report = await organizeOwnerIntegration({
+      space: scene.space, summaryIntake: hierarchy.summary, authority: ownerAuthorityFor(scene.space),
+      intakeStore: { listTakeovers: () => hierarchy.records },
+      executionStore: scene.executionStore, reviewStore: scene.reviewStore, iterationStore: scene.iterationStore,
+      prStore: scene.prStore, mergeStore: scene.mergeStore, mergeAdapter: dispatch,
+      conflictStore: null, reworkStore: null, evidenceGate: reviewEvidenceGate,
+      exec: tracked.exec, env: scene.env,
+    })
+    assert.deepEqual(report.integrated.map(item => item.key), ['github.com/acme-org/service#21'])
+    assert.equal(report.refused.length, 1)
+    assert.equal(report.refused[0].key, 'github.com/acme-org/service#22')
+    assert.equal(report.refused[0].code, 'EVIDENCE_GAP')
+    assert.equal(report.refused[0].merged, false)
+    assert.equal(secondAdapter.calls.trialMerge, 0)
+    assert.equal(secondAdapter.calls.merge, 0)
+    assert.equal(tracked.shellCalls.length, 0)
+  }
+})
+
+async function setupRealOwnerIntegrationEntry(t, { withNativeTestEvent = true, secretScript }) {
+  const fixture = await initFixture()
+  const stateDir = path.join(fixture.root, 'state')
+  fs.mkdirSync(stateDir, { recursive: true })
+  const digestRef = `sha256:${testCommandDigest(secretScript)}`
+  const env = {
+    ...process.env,
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_CONFIG_GLOBAL: '/dev/null',
+    GIT_TERMINAL_PROMPT: '0',
+    GIT_ALLOW_PROTOCOL: 'file',
+    GIT_AUTHOR_NAME: 'Hive Test',
+    GIT_AUTHOR_EMAIL: 'hive@example.test',
+    GIT_COMMITTER_NAME: 'Hive Test',
+    GIT_COMMITTER_EMAIL: 'hive@example.test',
+  }
+  const exec = localFetchExec(fixture.remote, env)
+  const localGit = (cwd, args) => exec('git', ['-C', cwd, ...args], { maxBuffer: 8 * 1024 * 1024 })
+  const repoKey = 'github.com/acme-org/service'
+  const managerSessionId = 'session-main-1'
+  const ownerSessionId = 'session-owner-1'
+  const exec21 = 'session-executor-21'
+  const exec22 = 'session-executor-22'
+  const registeredTools = new Map()
+  const disposers = []
+  const eventsSeenSignals = []
+  const sessionEvents = new Map()
+  const workspaces = []
+  let activeMergeAdapter = null
+  const mergeAdapterProxy = {
+    authenticate: req => activeMergeAdapter.authenticate(req),
+    readPr: req => activeMergeAdapter.readPr(req),
+    readProtection: req => activeMergeAdapter.readProtection(req),
+    readCheckConclusions: req => activeMergeAdapter.readCheckConclusions(req),
+    inspectIntegrationTip: req => activeMergeAdapter.inspectIntegrationTip(req),
+    trialMerge: req => activeMergeAdapter.trialMerge(req),
+    readMergeParents: req => activeMergeAdapter.readMergeParents(req),
+    merge: req => activeMergeAdapter.merge(req),
+  }
+  const sessionController = {
+    async list() { return { items: [{ sessionId: managerSessionId }, { sessionId: ownerSessionId }] } },
+    async state({ sessionId }) {
+      return { sessionId, running: false, active: true, queue: [], pendingInput: [] }
+    },
+    async events({ address, sessionId }, signal) {
+      const id = address?.sessionId ?? sessionId
+      eventsSeenSignals.push({ sessionId: id, signal })
+      return { records: [...(sessionEvents.get(id) ?? [])], hasMore: false }
+    },
+    async prompt() { return { accepted: true } },
+  }
+  const workspaceRegistry = {
+    list: () => [...workspaces],
+    get: id => workspaces.find(w => w.id === id) ?? null,
+  }
+  const noop = () => {}
+  const stubs = {
+    tools: { register(def) { registeredTools.set(def.name, def); return def } },
+    commands: { register: noop },
+    userQuestions: {},
+    logger: { info: noop, warn: noop, error: noop, debug: noop },
+    workspaceRegistry,
+    sessionController,
+    sessions: { get: () => null },
+    agents: { get: () => null, list: () => [] },
+    permissionPresets: { set: noop },
+    jobs: {}, subagents: {},
+    llm: { listProviders: () => [], listModels: async () => [] },
+  }
+  const ctx = {
+    get: name => stubs[name],
+    on: () => noop,
+    emit: noop,
+    effect: fn => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    reflect: { provide: noop },
+    inject: (_deps, cb) => cb(ctx),
+    tools: stubs.tools, commands: stubs.commands, userQuestions: stubs.userQuestions,
+    workspaceRegistry, sessionController, permissionPresets: stubs.permissionPresets, logger: stubs.logger,
+  }
+  t.after(() => {
+    for (const d of disposers.reverse()) { try { d() } catch {} }
+    fs.rmSync(fixture.root, { recursive: true, force: true })
+  })
+  apply(ctx, { stateDir, settleAdapters: { merge: mergeAdapterProxy }, capacityDispatchOverride: async () => ({}) })
+  const host = getHostEntry('dsh-ghost-hive')
+  let space = host.store.createSpace({ name: 'Owner91 Real Entry' })
+  host.store.bindWorkspace({
+    spaceId: space.id,
+    workspace: { id: 'ws-main', title: 'checkout', path: fixture.checkout },
+    repoFacts: {
+      repoName: 'service',
+      remote: { name: 'origin', url: 'https://github.com/acme-org/service.git', host: 'github.com', owner: 'acme-org', repo: 'service' },
+      account: { status: 'verified', login: 'alice', host: 'github.com' },
+      devBranch: { name: 'dev', source: 'remote', ref: 'refs/remotes/origin/dev', remote: 'origin' },
+    },
+  })
+  host.store.setManagerSession({ spaceId: space.id, sessionId: managerSessionId })
+  host.store.setOwnerSession({ spaceId: space.id, workspaceId: 'ws-main', sessionId: ownerSessionId })
+  space = host.store.getSpace(space.id)
+  workspaces.push({ id: 'ws-main', title: 'checkout', path: fixture.checkout, sessionIds: [managerSessionId, ownerSessionId] })
+
+  const key = n => `${repoKey}#${n}`
+  const makeIssue = (number, title) => ({
+    number, title, body: 'body', state: 'OPEN', labels: [],
+    url: `https://github.com/acme-org/service/issues/${number}`,
+    author: { login: 'alice' }, updatedAt: '2026-12-27T00:00:00Z', closedAt: null, subIssues: [], parent: null, blockedBy: [],
+  })
+  const planItems = [
+    { key: key(14), repoKey, number: 14, role: 'root', summary: true, parentKey: null, included: true, title: '协调主单' },
+    { key: key(20), repoKey, number: 20, role: 'summary', summary: true, parentKey: key(14), included: true, title: '业务汇总单' },
+    { key: key(21), repoKey, number: 21, role: 'child', summary: false, parentKey: key(20), included: true, title: '第一下级候选' },
+    { key: key(22), repoKey, number: 22, role: 'child', summary: false, parentKey: key(20), included: true, title: '第二下级候选' },
+  ]
+  host.intakeStore.takeOverPlan({
+    space,
+    rootRef: parseIssueReference('acme-org/service#14'),
+    rootIssue: makeIssue(14, '协调主单'),
+    plan: { version: 1, items: planItems, ignored: [], ignoredTotal: 0 },
+    included: planItems.slice(1).map(item => ({ item, ref: parseIssueReference(`acme-org/service#${item.number}`), issue: makeIssue(item.number, item.title) })),
+    sessionId: managerSessionId,
+    startRequested: true,
+  })
+  const intake21 = host.intakeStore.getTakeover(parseIssueReference('acme-org/service#21'))
+  const intake22 = host.intakeStore.getTakeover(parseIssueReference('acme-org/service#22'))
+  const { record: iteration } = await ensureIterationBranch({ space, intake: intake21, store: host.iterationStore, exec, env })
+
+  const prepareCandidate = async ({ intake, number, executorId, content, testCommand, nativeSeq }) => {
+    const slot = { slotId: `slot-${number}`, status: 'granted', spaceId: space.id, issueKey: `${intake.repoKey}#${number}` }
+    const prepared = await prepareIssueWorktree({ space, intake, slot, store: host.worktreeStore, iterationStore: host.iterationStore, exec, env })
+    const worktreePath = fs.realpathSync(prepared.record.path)
+    fs.writeFileSync(path.join(worktreePath, 'shared.js'), content)
+    await localGit(worktreePath, ['add', '.'])
+    await localGit(worktreePath, ['commit', '-m', `feat: change ${number}`])
+    const candidateCommit = (await localGit(worktreePath, ['rev-parse', 'HEAD'])).stdout.trim()
+    const acquired = host.executionStore.acquireSeat({ space, intake, slot })
+    host.executionStore.update(acquired.record.id, next => {
+      next.worktreeId = prepared.record.id
+      next.worktreePath = worktreePath
+      next.branch = prepared.record.branch
+      next.baseCommit = prepared.record.baseCommit
+      next.status = 'settled'
+      next.originalSessionId = executorId
+      next.sessionId = executorId
+      next.sessions.push({ sessionId: executorId, openedAt: new Date().toISOString(), reason: 'initial', replaces: null, verifiedAt: new Date().toISOString(), workspaceId: 'ws-main' })
+    })
+    if (number === 22 && withNativeTestEvent) {
+      host.executionStore.recordTestRun({
+        executionId: acquired.record.id,
+        spaceId: space.id,
+        sessionId: executorId,
+        rootCallId: 'call-owner91-22',
+        callSeq: 1,
+        commandDigest: testCommandDigest(secretScript),
+        cwd: worktreePath,
+        head: candidateCommit,
+        branch: prepared.record.branch,
+        exitCode: 0,
+      })
+    }
+    const review = host.reviewStore.start({
+      space, intake, executionId: acquired.record.id, executorSessionId: executorId,
+      worktreePath, branch: prepared.record.branch, baseCommit: prepared.record.baseCommit,
+      requirements: { source: intake.url, title: intake.title, body: 'body' },
+      reviewer: { sessionId: `session-reviewer-${number}`, agentId: 'reviewer', model: null },
+      candidateCommit,
+    })
+    host.reviewStore.submitRound(review.id, {
+      reviewerSessionId: `session-reviewer-${number}`, axes: completedAxes(), findings: [], skills: [], changedFiles: ['shared.js'],
+      tests: [{ command: testCommand, exitCode: 0, summary: 'evidence', native: { sessionId: executorId, seq: nativeSeq, head: candidateCommit, cwd: worktreePath } }],
+    })
+    const execution = host.executionStore.getByIssue(intake.repoKey, intake.number)
+    const prRecord = seedCreatedPrRecord({
+      prStore: host.executionPrStore, space, intake, execution, review: host.reviewStore.getByExecution(execution.id),
+      iteration, worktreePath, branch: prepared.record.branch, candidateCommit, number: 700 + number,
+    })
+    return { intake, prepared, worktreePath, candidateCommit, prRecord }
+  }
+
+  const first = await prepareCandidate({ intake: intake21, number: 21, executorId: exec21, content: 'export const a = 1\n', testCommand: 'node --version', nativeSeq: 21 })
+  const second = await prepareCandidate({ intake: intake22, number: 22, executorId: exec22, content: 'export const a = 1\nexport const b = 2\n', testCommand: digestRef, nativeSeq: 2 })
+  if (withNativeTestEvent) {
+    sessionEvents.set(exec22, [
+      {
+        seq: 1,
+        type: 'tool/call',
+        sessionId: exec22,
+        data: {
+          callId: 'call-owner91-22',
+          turn: 'turn-1',
+          step: 1,
+          name: 'bash',
+          arguments: { command: secretScript, workdir: second.worktreePath, description: '[HIVE-TEST] owner91 verify' },
+        },
+      },
+      {
+        seq: 2,
+        type: 'tool/result',
+        sessionId: exec22,
+        data: {
+          turn: 'turn-1',
+          step: 1,
+          message: { toolCallId: 'call-owner91-22', isError: false, source: { kind: 'tool', callId: 'call-owner91-22' } },
+        },
+      },
+    ])
+  }
+  const firstAdapter = makeMergeAdapter({ iteration, branch: first.prepared.record.branch, candidateCommit: first.candidateCommit, overrides: { prNumber: first.prRecord.pr.number } })
+  const secondAdapter = makeMergeAdapter({ iteration, branch: second.prepared.record.branch, candidateCommit: second.candidateCommit, remote: firstAdapter.shared, overrides: { prNumber: second.prRecord.pr.number } })
+  activeMergeAdapter = candidateDispatchAdapter([
+    { adapter: firstAdapter.adapter, prNumber: first.prRecord.pr.number, candidateCommit: first.candidateCommit },
+    { adapter: secondAdapter.adapter, prNumber: second.prRecord.pr.number, candidateCommit: second.candidateCommit },
+  ])
+  return { fixture, host, registeredTools, eventsSeenSignals, ownerSessionId, iteration, firstAdapter, secondAdapter, digestRef, localGit }
+}
+
+test('real hive_organize_owner_integration resolves sha256 test command via shared resolver, forwards exec.signal, and ignores tool-arg resolvers', async t => {
+  const secretScript = '# [HIVE-TEST]\nnode --version # SECRET_OWNER91_ENTRY'
+  // Positive: verified native test event resolves through index.js shared resolver with exec.signal forwarded.
+  {
+    const h = await setupRealOwnerIntegrationEntry(t, { withNativeTestEvent: true, secretScript })
+    const tool = h.registeredTools.get('hive_organize_owner_integration')
+    assert.ok(tool)
+    assert.equal('resolveTestCommand' in (tool.parameters ?? {}), false)
+    const devBefore = (await h.localGit(h.fixture.remote, ['rev-parse', 'refs/heads/dev'])).stdout.trim()
+    const mainBefore = (await h.localGit(h.fixture.remote, ['rev-parse', 'refs/heads/main'])).stdout.trim()
+    const checkoutBefore = (await h.localGit(h.fixture.checkout, ['rev-parse', 'HEAD'])).stdout.trim()
+    const controller = new AbortController()
+    await assert.rejects(
+      () => tool.execute(
+        { summary: 'acme-org/service#20', resolveTestCommand: () => 'echo EVIL_TOOL_ARG' },
+        { agent: { id: h.ownerSessionId, session: { id: h.ownerSessionId, header: {} } }, signal: controller.signal },
+      ),
+      error => error?.code === 'INVALID_ARGS',
+    )
+    const { report } = await tool.execute(
+      { summary: 'acme-org/service#20', resolveTestCommand: 'echo EVIL_TOOL_ARG' },
+      { agent: { id: h.ownerSessionId, session: { id: h.ownerSessionId, header: {} } }, signal: controller.signal },
+    )
+    assert.deepEqual(report.integrated.map(item => item.key), ['github.com/acme-org/service#21', 'github.com/acme-org/service#22'])
+    assert.equal(report.refused.length, 0)
+    assert.equal(report.integrated[1].checks.rerun[0].command, h.digestRef)
+    assert.equal(h.eventsSeenSignals.some(entry => entry.sessionId === 'session-executor-22' && entry.signal === controller.signal), true)
+    const serialized = JSON.stringify({ report, merges: h.host.mergeStore.list() })
+    assert.equal(serialized.includes(h.digestRef), true)
+    assert.equal(serialized.includes('SECRET_OWNER91_ENTRY'), false)
+    assert.equal(serialized.includes('EVIL_TOOL_ARG'), false)
+    assert.equal((await h.localGit(h.fixture.remote, ['rev-parse', 'refs/heads/dev'])).stdout.trim(), devBefore)
+    assert.equal((await h.localGit(h.fixture.remote, ['rev-parse', 'refs/heads/main'])).stdout.trim(), mainBefore)
+    assert.equal((await h.localGit(h.fixture.checkout, ['rev-parse', 'HEAD'])).stdout.trim(), checkoutBefore)
+  }
+
+  // Negative: missing native test event refuses #22 even if tool args try to supply a resolveTestCommand callback.
+  {
+    const h = await setupRealOwnerIntegrationEntry(t, { withNativeTestEvent: false, secretScript })
+    const tool = h.registeredTools.get('hive_organize_owner_integration')
+    const controller = new AbortController()
+    const { report } = await tool.execute(
+      { summary: 'acme-org/service#20', resolveTestCommand: secretScript },
+      { agent: { id: h.ownerSessionId, session: { id: h.ownerSessionId, header: {} } }, signal: controller.signal },
+    )
+    assert.deepEqual(report.integrated.map(item => item.key), ['github.com/acme-org/service#21'])
+    assert.equal(report.refused.length, 1)
+    assert.equal(report.refused[0].key, 'github.com/acme-org/service#22')
+    assert.equal(report.refused[0].code, 'EVIDENCE_GAP')
+    assert.equal(report.refused[0].merged, false)
+    assert.equal(h.secondAdapter.calls.trialMerge, 0)
+    assert.equal(h.secondAdapter.calls.merge, 0)
+    assert.equal(JSON.stringify(report).includes('SECRET_OWNER91_ENTRY'), false)
+  }
 })

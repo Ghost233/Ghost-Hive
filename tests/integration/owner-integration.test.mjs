@@ -413,3 +413,22 @@ test('organizer hard-refuses a cross-repository summary before selection or merg
   )
   assert.equal(calls, 0)
 })
+
+test('organizer forwards resolveTestCommand to mergeCandidate and defaults it to null', async () => {
+  const seen = []
+  const resolver = async () => 'node --version'
+  await organizeOwnerIntegration({
+    ...organizerArgs({
+      candidates: ['acme-org/service#202'],
+      mergeCandidate: async input => { seen.push(input.resolveTestCommand); return fakeMergeResult(input.intake.number) },
+    }),
+    resolveTestCommand: resolver,
+  })
+  await organizeOwnerIntegration(organizerArgs({
+    candidates: ['acme-org/service#202'],
+    mergeCandidate: async input => { seen.push(input.resolveTestCommand); return fakeMergeResult(input.intake.number) },
+  }))
+  assert.equal(seen.length, 2)
+  assert.equal(seen[0], resolver)
+  assert.equal(seen[1], null)
+})

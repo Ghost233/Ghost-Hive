@@ -1046,6 +1046,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   // #161 owner parallel arrangement ledger; local scheduling metadata only.
   const arrangementStore = openOwnerArrangementStore(path.join(stateDir, 'owner-arrangements.json'))
   const mergeAdapter = () => config?.settleAdapters?.merge ?? createGhIntegrationMergeAdapter({ exec: execFileAsync, env: process.env })
+  const resolveTestCommand = exec => ({ record, test }) => resolveReviewRerunCommand({ record, test, executionStore, sessionController: svc('sessionController'), signal: exec.signal })
   const issueAdapter = () => config?.settleAdapters?.issue ?? createGhIntegrationSettleAdapter({ exec: execFileAsync, env: process.env })
   // T57a: the disable window survives the plugin fiber. On dispose we snapshot
   // in-flight work; on the next activation the gate stays closed until a
@@ -4316,7 +4317,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         reworkStore,
         repairStore: postDeliveryRepairStore,
         mainSettleStore,
-        resolveTestCommand: ({ record, test }) => resolveReviewRerunCommand({ record, test, executionStore, sessionController: svc('sessionController'), signal: exec.signal }),
+        resolveTestCommand: resolveTestCommand(exec),
       })
     },
   }))
@@ -4510,7 +4511,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         reworkStore,
         exec: execFileAsync,
         env: process.env,
-        resolveTestCommand: ({ record, test }) => resolveReviewRerunCommand({ record, test, executionStore, sessionController: svc('sessionController'), signal: exec.signal }),
+        resolveTestCommand: resolveTestCommand(exec),
       })
       return archiveHostResult(exec, 'merge', result)
     },
@@ -4608,6 +4609,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         intakeStore, executionStore, reviewStore, iterationStore,
         prStore: executionPrStore, mergeStore, conflictStore, reworkStore,
         mergeAdapter: mergeAdapter(), evidenceGate: reviewEvidenceGate,
+        resolveTestCommand: resolveTestCommand(exec),
         exec: execFileAsync, env: process.env, signal: exec.signal,
       })
       return { report }
