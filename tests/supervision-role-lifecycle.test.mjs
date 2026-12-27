@@ -265,6 +265,42 @@ function makeProductionFixture(t, readEvents = null) {
   return { root, workspace, space, intake, intake23, record, review1, review2, adjudication, worktree, calls, observer, service, temp }
 }
 
+test('executor refresh verifies the first new test and drops proof if the delivery changes during reads', async t => {
+  const command = '# [HIVE-TEST]\nnode --test'
+  let reads = 0, replace = false
+  const f = makeProductionFixture(t, async () => {
+    if (++reads === 1) return []
+    if (replace) f.record.deliveries[0].id = 'new-delivery'
+    return [
+      { seq: 51, type: 'tool/call', data: { name: 'bash', callId: 'native', turn: 1, step: 2, arguments: { command } } },
+      { seq: 52, type: 'tool/result', data: { turn: 1, step: 2, message: { toolCallId: 'native', isError: false } } },
+    ]
+  })
+  f.intake.bodyExcerpt = 'Required: node --test。'
+  const cwd = fs.realpathSync(f.record.worktreePath)
+  f.record.worktreePath = f.worktree.path = cwd
+  f.worktree.spaceId = f.record.spaceId
+  f.record.deliveries[0].userSeq = 10
+  const seen = []
+  f.observer.observe = async target => {
+    seen.push(target)
+    f.record.testRuns = [{ sessionId: f.record.sessionId, branch: f.record.branch, cwd, head: 'b'.repeat(40),
+      callSeq: 51, rootCallId: 'native', commandDigest: testCommandDigest(command), exitCode: 0 }]
+    return { status: 'unverified', reason: 'target-history-advanced-during-compaction', compression: { compacted: true } }
+  }
+  const scan = () => f.service.scan('fallback', { issueKeys: [f.record.issueKey] })
+  await scan()
+  assert.equal(seen.length, 2)
+  assert.deepEqual(seen[1].evidenceContext.tests[0].markedCommandRange, [10, 21])
+  assert.equal(seen[1].evidenceContext.tests[0].cleanAtScan, undefined)
+  f.temp.value += 5000
+  replace = true
+  reads = 0
+  const stale = await scan()
+  assert.equal(stale.checked[0].reason, 'target-changed')
+  assert.equal(seen.length, 2, 'no stale prompt')
+})
+
 test('owner scan binds the native test to the cited requirement and checks the registered checkout afresh', async t => {
   const command = '# [HIVE-TEST]\nnode --test'
   const call = { seq: 51, type: 'tool/call', data: { name: 'bash', callId: 'native', turn: 1, step: 2, arguments: JSON.stringify({ command }) } }
@@ -310,6 +346,14 @@ test('owner scan binds the native test to the cited requirement and checks the r
   assert.deepEqual(marked.parts.filter(p => p.issueKey), [{ issueKey: REPO + '#22', callSeq: 51, text: 'node --test' }])
   assert.equal(marked.parts.map(p => p.text).join(''), owner.requirement.text)
   assert.equal(f.intake.bodyExcerpt, 'Required: node --test。')
+  const executor = () => f.calls.observe.find(x => x.role === 'executor')
+  const latest = () => executor().evidenceContext.tests?.[0]
+  assert.equal(latest()?.cleanAtScan, true)
+  assert.deepEqual(latest().markedCommandRange, [10, 21])
+  assert.deepEqual(promptBody(executor()).parts.filter(p => p.issueKey), [{ issueKey: REPO + '#22', callSeq: 51, text: 'node --test' }])
+  assert.equal(promptBody(executor()).parts.map(p => p.text).join(''), f.intake.bodyExcerpt)
+  assert.doesNotMatch(JSON.stringify(executor().evidenceContext), /node --test|commandDigest|private/)
+  assert.match(buildSupervisionPrompt({ target: executor() }), /cleanAtScan/)
   const adjacent = structuredClone(owner)
   adjacent.requirement.text += '\nOther issue: private'
   adjacent.evidenceContext.tests[0].markedCommandRange = [10, 31]
@@ -360,14 +404,22 @@ test('owner scan binds the native test to the cited requirement and checks the r
   fs.writeFileSync(path.join(cwd, 'new-file'), 'dirty')
   result.data.message.toolCallId = 'other'
   const stale = await scan()
+  assert.equal(latest()?.cleanAtScan, undefined)
+  assert.equal(latest()?.markedCommandRange, undefined)
   assert.equal(stale.cleanAtScan, undefined)
   assert.equal(stale.markedCommandRange, undefined)
   result.data.message.toolCallId = 'native'
+  result.data.message.source = { kind: 'tool', callId: 'other' }
+  assert.equal((await scan()).markedCommandRange, undefined)
+  assert.equal(latest()?.markedCommandRange, undefined)
+  delete result.data.message.source
   call.data.arguments = JSON.stringify({ command: '# [HIVE-TEST]\nnode --test private' })
   f.record.testRuns[0].commandDigest = testCommandDigest('node --test private')
   const unknown = await scan()
   assert.equal(unknown.markedCommandRange, undefined)
   assert.doesNotMatch(JSON.stringify(unknown), /private/)
+  assert.equal(latest()?.markedCommandRange, undefined)
+  assert.doesNotMatch(buildSupervisionPrompt({ target: executor() }), /node --test private/)
   const unmarked = promptBody(f.calls.observe.find(x => x.role === 'repo-owner'))
   assert.equal(unmarked.text, owner.requirement.text)
   assert.doesNotMatch(JSON.stringify(unmarked), /private/)

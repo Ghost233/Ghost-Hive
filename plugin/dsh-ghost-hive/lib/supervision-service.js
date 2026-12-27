@@ -34,6 +34,8 @@ function markedCommandRange(task, run) {
   const result = task.events.find(e => e.seq > run.callSeq && e.type === 'tool/result' && sameSession(e)
     && e.data?.message?.toolCallId === run.rootCallId)?.data
   if (!result || result.turn !== call.turn || result.step !== call.step || result.message.isError !== false) return
+  const source = result.message.source
+  if (source && (source.kind !== 'tool' || source.callId !== run.rootCallId)) return
   let args = call.arguments
   if (typeof args === 'string') { try { args = JSON.parse(args) } catch { return } }
   if (args?.run_in_background || typeof args?.command !== 'string') return
@@ -48,7 +50,7 @@ function isCanonicalDirectory(dir) {
   try { return !!dir && realpathSync(dir) === dir } catch { return false }
 }
 
-async function ownerTestSnapshot(target, tasks, worktreeStore, readEvents, scanned) {
+async function testSnapshot(target, tasks, worktreeStore, readEvents, scanned) {
   const tests = target?.evidenceContext?.tests
   if (!tests?.length || !target.requirement?.complete) return
   const snapshot = []
@@ -874,7 +876,7 @@ export function createSupervisionService({
         for (let attempt = 0; task.role === 'repo-owner' && attempt < 2; attempt++) {
           const original = current?.targetInput?.target
           if (!original?.evidenceContext?.tests?.length || !original.requirement?.complete) break
-          const snapshot = await ownerTestSnapshot(original, listExecutorTasks(), worktreeStore, readEvents, tasks)
+          const snapshot = await testSnapshot(original, listExecutorTasks(), worktreeStore, readEvents, tasks)
           current = currentRole()
           if (!isDeepStrictEqual(original, current?.targetInput?.target)) continue
           current.targetInput.target.evidenceContext.tests = snapshot
@@ -900,21 +902,39 @@ export function createSupervisionService({
       const observer = typeof supervisionSessions === 'function' ? supervisionSessions() : supervisionSessions
       // One patrol and one stall assessment. The native ledger keeps both turns,
       // but only the fresh observation can supply a verdict after an append.
-      const refreshable = periodic && !options.immediate && task.role === 'executor' && !task.followupPending
-        && !reviewIsActive(task.review) && typeof observer?.observe === 'function'
-      const patrolObserver = !refreshable ? observer : { async observe(bound, limits) {
+      const refreshable = periodic && !options.immediate && !task.followupPending && !reviewIsActive(task.review)
+      const patrolObserver = task.role !== 'executor' || typeof observer?.observe !== 'function' ? observer : { async observe(bound, limits) {
         const deadline = Date.now() + limits.timeoutMs
-        const first = await observer.observe(bound, limits)
+        async function observeExecutor(current, input) {
+          const latest = input.evidenceContext.progress.tests.at(-1)
+          let target = input
+          if (latest?.head && input.requirement.complete && Array.isArray(current.record.testRuns)) {
+            const test = { issueKey: input.id, branch: current.record.branch, ...latest }
+            const evidenceContext = { ...input.evidenceContext, spaceId, tests: [test] }
+            const tests = await testSnapshot({ ...input, evidenceContext }, [current], worktreeStore, readEvents, tasks)
+            const live = currentExecutorFor(current)
+            if (!live || !isDeepStrictEqual({ ...executorTarget(live).target, spaceId }, input)) {
+              return { status: 'unverified', reason: 'target-changed' }
+            }
+            if (tests[0].cleanAtScan || tests[0].markedCommandRange) {
+              target = { ...input, evidenceContext: { ...input.evidenceContext, tests } }
+            }
+          }
+          const timeoutMs = deadline - Date.now()
+          if (timeoutMs <= 0 || limits.signal.aborted) return { status: 'unavailable', reason: 'supervisor-turn-timeout' }
+          return observer.observe(target, { ...limits, timeoutMs })
+        }
+        const first = await observeExecutor(task, bound)
+        if (!refreshable) return first
         if (first?.status !== 'unverified' || first.reason !== 'target-history-advanced-during-compaction'
           || first.compression?.compacted !== true || first.pathViolation || limits.signal.aborted) return first
         const current = currentExecutorFor(task)
         if (!current || reviewIsActive(current.review)) return first
         const fresh = executorTarget(current)
         if (!canRefreshExecutor(targetInput.target, fresh.target, current.record.deliveries?.at(-1))) return first
-        const timeoutMs = deadline - Date.now()
-        if (timeoutMs <= 0) return first
+        if (Date.now() >= deadline) return first
         targetInput = { ...fresh, target: { ...fresh.target, spaceId } }
-        return observer.observe(targetInput.target, { ...limits, timeoutMs })
+        return observeExecutor(current, targetInput.target)
       } }
       const previousSlot = Number.isSafeInteger(task.entry?.nextDueAt)
         ? task.entry.nextDueAt
