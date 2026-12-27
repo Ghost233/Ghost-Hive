@@ -79,7 +79,7 @@ function installFakeGh(t, { login = null } = {}) {
 
 test('HiveRemoteService exposes valid plain-JS Remote markers for Gateway source-mode discovery', () => {
   const markers = remoteMethods(Object.create(HiveRemoteService.prototype))
-  assert.deepEqual(markers.map(m => m.method), ['inspectionHistory', 'inspectionSession', 'inspectionTargets', 'inspectionSetTargetPaused', 'inspectionCheckNow', 'snapshot', 'inspectWorkspace', 'branches', 'createSpace', 'updateSpace', 'managerChat', 'managerHandoverStatus', 'managerHandover', 'managerConfigure', 'managerBrief', 'managerOldSession', 'managerResultArrive', 'managerResults', 'managerResultDeliver', 'managerRecover', 'managerRecoverSession', 'managerRecoveryStatus', 'ownerHandoverStatus', 'ownerHandover', 'ownerConfigure', 'ownerBrief', 'ownerOldSession', 'ownerConsultations', 'ownerRecover', 'ownerRecoverSession', 'ownerRecoveryStatus', 'deleteSpace', 'enableMultiRepo', 'bindWorkspace', 'setRepoDescriptionInitOnBind', 'updateRepository', 'board', 'capacity', 'setCapacityDefault', 'setCapacityOverride', 'setReviewCapacityDefault', 'setReviewCapacityOverride', 'setCapacityPaused', 'stopIssue', 'continueIssue', 'taskDetail', 'adjustTaskPriority', 'inbox', 'suggestions', 'inboxPriority', 'inboxAnswerPending', 'reminderRules', 'saveReminderRule', 'setReminderRuleEnabled', 'deleteReminderRule', 'eventNotificationRules', 'saveEventNotificationRule', 'setEventNotificationRuleEnabled', 'deleteEventNotificationRule', 'handoff', 'inboxDecide', 'inboxMarkRead', 'onboarding', 'completeOnboarding', 'skipOnboarding', 'capabilities', 'markInboxRead', 'actionAuthorization'])
+  assert.deepEqual(markers.map(m => m.method), ['inspectionHistory', 'inspectionSession', 'inspectionTargets', 'inspectionSetTargetPaused', 'inspectionCheckNow', 'snapshot', 'inspectWorkspace', 'branches', 'createSpace', 'updateSpace', 'managerChat', 'managerHandoverStatus', 'managerHandover', 'managerConfigure', 'managerBrief', 'managerOldSession', 'managerResultArrive', 'managerResults', 'managerResultDeliver', 'managerRecover', 'managerRecoverSession', 'managerRecoveryStatus', 'ownerHandoverStatus', 'ownerHandover', 'ownerConfigure', 'ownerBrief', 'ownerOldSession', 'ownerConsultations', 'ownerRecover', 'ownerRecoverSession', 'ownerRecoveryStatus', 'deleteSpace', 'enableMultiRepo', 'bindWorkspace', 'setRepoDescriptionInitOnBind', 'updateRepository', 'board', 'capacity', 'setCapacityDefault', 'setCapacityOverride', 'setReviewCapacityDefault', 'setReviewCapacityOverride', 'setCapacityPaused', 'schedulingStatus', 'changeScheduling', 'stopIssue', 'continueIssue', 'taskDetail', 'adjustTaskPriority', 'inbox', 'suggestions', 'inboxPriority', 'inboxAnswerPending', 'reminderRules', 'saveReminderRule', 'setReminderRuleEnabled', 'deleteReminderRule', 'eventNotificationRules', 'saveEventNotificationRule', 'setEventNotificationRuleEnabled', 'deleteEventNotificationRule', 'handoff', 'inboxDecide', 'inboxMarkRead', 'onboarding', 'completeOnboarding', 'skipOnboarding', 'capabilities', 'markInboxRead', 'actionAuthorization'])
   for (const marker of markers) assert.equal(marker.invocation.kind, 'direct')
 })
 
@@ -96,6 +96,31 @@ test('real Gateway SRC signature registration accepts every HiveRemoteService Re
     assert.equal(descriptor.method, marker.method, endpoint)
     assert.equal(descriptor.parameters.every(parameter => parameter.source === 'json'), true, endpoint)
   }
+})
+
+test('scheduling gateway accepts explicit owner confirmation, rejects unprivileged requests', async () => {
+  const calls = []
+  const service = Object.assign(Object.create(HiveRemoteService.prototype), {
+    scheduling: { status: () => ({ generation: 4 }), change: (...args) => { calls.push(args); return { phase: 'active' } } },
+  })
+  service.typertRemote = bindTypertRemote(service, 'hiveRemote', { namespace: 'hive' })
+  const ctx = {
+    typert: { resources: { entries: () => [] }, local: { get: () => undefined, hasSeen: () => false }, lookups: { definitions: () => [] } },
+    reflect: { props: { hiveRemote: { type: 'service' } } },
+    remoteAccess: { decide: () => ({ kind: 'deny', reason: 'test' }) },
+    get: key => key === 'hiveRemote' ? service : undefined,
+    extend: () => ({ get: () => service }),
+  }
+  const gateway = Object.assign(Object.create(TypertGatewayService.prototype), { ctx })
+  const invoke = (method, args, kind = 'owner') => gateway.invoke({ namespace: 'hive', method, args,
+    peer: { principal: { kind }, signal: new AbortController().signal },
+  })
+  const expected = await invoke('schedulingStatus', {})
+  const args = { action: 'resume', expected, confirmed: true }
+  await assert.rejects(invoke('changeScheduling', args, 'remote'), /access denied/)
+  assert.equal(calls.length, 0)
+  assert.equal((await invoke('changeScheduling', args)).phase, 'active')
+  assert.deepEqual(calls, [['resume', { generation: 4 }, true]])
 })
 
 test('manager chat creates once on coordination workspace and honors prior claims and membership', async () => {
