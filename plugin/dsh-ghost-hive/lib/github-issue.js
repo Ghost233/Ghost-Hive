@@ -1,11 +1,11 @@
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { resolveGitHubCommandEnv, sanitizeRemoteUrl } from './inspect.js'
-import { parseArtifactMetadata, dependencyContentDigest } from './artifact-dependency.js'
+import { parseArtifactMetadata, parseDependencyConditions, dependencyContentDigest, pullRequestEvidence } from './artifact-dependency.js'
 import { classifyGithubFailure } from './offline.js'
 
 const execFileAsync = promisify(execFile)
-const ISSUE_JSON_FIELDS = 'number,title,body,state,labels,url,author,updatedAt,closedAt,subIssues,parent,blockedBy'
+const ISSUE_JSON_FIELDS = 'number,title,body,state,stateReason,labels,url,author,createdAt,updatedAt,closedAt,subIssues,parent,blockedBy,closedByPullRequestsReferences'
 const MAX_BODY_EXCERPT = 2000
 const REF_PATTERN = /https:\/\/github\.com\/([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))\/([A-Za-z0-9_.-]+)\/issues\/(\d+)(?!\d)|(?<![A-Za-z0-9_./-])([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))\/([A-Za-z0-9_.-]+)#(\d+)(?!\d)/g
 const REF_SRC = '(?:https://github\\.com/([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))\\/([A-Za-z0-9_.-]+)\\/issues\\/(\\d+)(?!\\d)|([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))\\/([A-Za-z0-9_.-]+)#(\\d+)(?!\\d))'
@@ -65,6 +65,17 @@ export function parseIssueReference(reference) {
   return makeRef(match[1], match[2], number)
 }
 
+export function parseWorkReference(raw) {
+  const text = String(raw ?? '').trim()
+  try { return parseIssueReference(text) }
+  catch (error) {
+    // Accepted shapes include the canonical repoKey form github.com/owner/repo#N used by managed records.
+    const hosted = /^(?:github\.com)\/([^/\s]+\/[^/\s]+#\d+)$/i.exec(text)
+    if (hosted) return parseIssueReference(hosted[1])
+    throw error
+  }
+}
+
 /** Extract every full issue reference (owner/repo#N or github.com URL) from free text. */
 export function extractReferences(text) {
   const refs = []
@@ -74,6 +85,35 @@ export function extractReferences(text) {
     if (!number) continue
     const ref = makeRef(match[1] ?? match[4], match[2] ?? match[5], number)
     if (!seen.has(ref.key)) { seen.add(ref.key); refs.push(ref) }
+  }
+  return refs
+}
+
+// #146: a confirmation skip is narrower than ordinary start intent. Each clause must
+// itself carry an affirmative skip verb and at least one full issue reference; the
+// whole message must not be a question. Negated, conditional, or reported clauses,
+// bare #N numbers and unnamed scope never grant a skip.
+const SKIP_CLAUSE_BLOCK_RE = /不要|不想|无需|不用|别|勿|拒绝|取消|撤销|撤回|暂不|先不|尚未|禁止|如果|假如|要是|若|一旦|除非|只有|等|待|才|稍后|晚点|之后|以后|听说|据说|说|转述|表示|称|提到|[？?吗呢]|是否|要不要|能不能|可不可以|该不该|said|says|told|asked|reported|\bif\b|\bunless\b|\bwhen\b|\buntil\b|\bafter\b|\blater\b|\bmaybe\b|\bnot\b|\bdon't\b/i
+const SKIP_VERB_RE = /跳过|跳过掉|\bskip\b|\bskips\b|\bskipping\b/i
+const CLAUSE_SPLIT_COMMON_RE = /[。！？!?\n，；,;]+/
+
+export function isConfirmationSkipClause(clause) {
+  const text = String(clause ?? '').trim()
+  if (!text || !SKIP_VERB_RE.test(text) || SKIP_CLAUSE_BLOCK_RE.test(text)) return false
+  return extractReferences(text).length > 0
+}
+
+/** Full issue references explicitly named in affirmative confirmation-skip clauses. */
+export function parseConfirmationSkips(text) {
+  const raw = String(text ?? '')
+  const refs = []
+  if (/[？?]/.test(raw)) return refs
+  const seen = new Set()
+  for (const clause of raw.split(CLAUSE_SPLIT_COMMON_RE).map(item => item.trim()).filter(Boolean)) {
+    if (!isConfirmationSkipClause(clause)) continue
+    for (const ref of extractReferences(clause)) {
+      if (!seen.has(ref.key)) { seen.add(ref.key); refs.push(ref) }
+    }
   }
   return refs
 }
@@ -430,20 +470,33 @@ export function analyzeRecoveryInstruction(text, ref) {
   return { kind: 'recovery', reason: null, action, references, errorBasis }
 }
 /** Read the latest real user message belonging to the current turn only (never across an earlier turn boundary). */
-export async function readCurrentTurnUserText(agent, { requireOpen = false } = {}) {
+export async function readCurrentTurnUserEvidence(agent, { requireOpen = false } = {}) {
   const events = await agent?.session?.readEvents?.() ?? []
   for (let index = events.length - 1; index >= 0; index--) {
     const event = events[index]
-    if (requireOpen && event.type === 'turn/end') return ''
-    if (event.type === 'turn/start') return ''
+    if (requireOpen && event.type === 'turn/end') return { text: '', userSeq: null, turnSeq: null, turn: null }
+    if (event.type === 'turn/start') return { text: '', userSeq: null, turnSeq: null, turn: null }
     if (event.type === 'user/message') {
       const message = event.data
       if (message?.role === 'user' && message?.source?.kind === 'user') {
-        return (message.content ?? []).filter(block => block?.type === 'text').map(block => block.text).join('\n')
+        let turnStart = null
+        for (let before = index - 1; before >= 0; before--) {
+          if (events[before]?.type === 'turn/start') { turnStart = events[before]; break }
+        }
+        return {
+          text: (message.content ?? []).filter(block => block?.type === 'text').map(block => block.text).join('\n'),
+          userSeq: Number.isSafeInteger(event.seq) ? event.seq : null,
+          turnSeq: Number.isSafeInteger(turnStart?.seq) ? turnStart.seq : null,
+          turn: Number.isSafeInteger(turnStart?.data?.turn) ? turnStart.data.turn : Number.isSafeInteger(message?.turn) ? message.turn : null,
+        }
       }
     }
   }
-  return ''
+  return { text: '', userSeq: null, turnSeq: null, turn: null }
+}
+
+export async function readCurrentTurnUserText(agent, { requireOpen = false } = {}) {
+  return (await readCurrentTurnUserEvidence(agent, { requireOpen })).text
 }
 
 function normalizeLinkedIssue(node) {
@@ -459,15 +512,113 @@ function normalizeLinkedIssue(node) {
     // Never assume the base repository from a bare number: an incomplete gh node is a gap.
     return number ? { number, key: null, repoKey: null, owner: null, repo: null, url: null, title, state, missing: 'GitHub 节点缺少完整仓库身份' } : null
   }
-  return { ...ref, title, state }
+  return {
+    ...ref, title, state,
+    ...(node.createdAt === undefined ? {} : { createdAt: typeof node.createdAt === 'string' ? node.createdAt : null }),
+  }
 }
 
 function linkedCollection(value) {
   const nodes = Array.isArray(value?.nodes) ? value.nodes : []
   const items = nodes.map(normalizeLinkedIssue).filter(Boolean)
   const totalCount = Number.isSafeInteger(value?.totalCount) && value.totalCount >= 0 ? value.totalCount : items.length
-  return { items, totalCount, truncated: totalCount > items.length }
+  const endCursor = typeof value?.pageInfo?.endCursor === 'string' ? value.pageInfo.endCursor : null
+  return {
+    items, totalCount, truncated: totalCount > items.length || value?.pageInfo?.hasNextPage === true,
+    pageInfo: { hasNextPage: value?.pageInfo?.hasNextPage === true, endCursor },
+  }
 }
+
+function parsePullRequestUrl(raw) {
+  if (typeof raw !== 'string' || !raw.trim()) return null
+  let url
+  try { url = new URL(raw) } catch { return null }
+  if (url.protocol !== 'https:' || url.hostname.toLowerCase() !== 'github.com' || url.port || url.username || url.password) return null
+  const match = /^\/([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))\/([A-Za-z0-9_.-]+)\/pull\/(\d+)\/?$/.exec(url.pathname)
+  if (!match) return null
+  const number = normalizeNumber(match[3])
+  if (!number) return null
+  const repoKey = `github.com/${match[1].toLowerCase()}/${match[2].toLowerCase()}`
+  return { host: 'github.com', owner: match[1].toLowerCase(), repo: match[2].toLowerCase(), repoKey, number, url: `https://${repoKey}/pull/${number}` }
+}
+
+function pullRequestIdentity(node) {
+  const fromUrl = parsePullRequestUrl(node?.url)
+  const declaredNumber = normalizeNumber(node?.number)
+  if (declaredNumber && fromUrl && declaredNumber !== fromUrl.number) return { error: 'PR 引用编号与链接不一致' }
+  const number = declaredNumber ?? fromUrl?.number ?? null
+  let repoKey = fromUrl?.repoKey ?? null
+  const repository = node?.repository
+  if (repository && typeof repository === 'object') {
+    let full = null
+    if (typeof repository.nameWithOwner === 'string' && repository.nameWithOwner.includes('/')) full = repository.nameWithOwner
+    else if (typeof repository.owner?.login === 'string' && typeof repository.name === 'string') full = repository.owner.login + '/' + repository.name
+    if (full) {
+      const declaredKey = 'github.com/' + full.toLowerCase()
+      if (repoKey && repoKey !== declaredKey) return { error: 'PR 引用的仓库与链接不一致' }
+      repoKey = repoKey ?? declaredKey
+    }
+  }
+  if (!number || !repoKey || !/^github\.com\/[^/]+\/[^/]+$/.test(repoKey)) return { error: 'PR 引用缺少可核实的仓库或编号' }
+  const [, owner, repo] = repoKey.split('/')
+  return { host: 'github.com', owner, repo, repoKey, number, url: fromUrl?.url ?? null }
+}
+
+async function enrichPullRequests({ references, exec, env, ghPath }) {
+  const nodes = Array.isArray(references) ? references : []
+  const results = []
+  for (const node of nodes) {
+    if (!node || typeof node !== 'object') continue
+    const identity = pullRequestIdentity(node)
+    const fallback = {
+      id: node.id === undefined || node.id === null ? null : String(node.id),
+      number: normalizeNumber(node.number) ?? identity.number ?? null,
+      url: identity.url ?? (typeof node.url === 'string' ? sanitizeRemoteUrl(node.url) : null),
+      repoKey: identity.repoKey ?? null,
+      state: null, merged: false, mergedAt: null, baseRefName: null, verified: false,
+    }
+    if (identity.error) { results.push({ ...fallback, error: identity.error }); continue }
+    let response
+    try {
+      response = await exec(ghPath, ['pr', 'view', String(identity.number), '--repo', `${identity.host}/${identity.owner}/${identity.repo}`, '--json', 'number,state,mergedAt,baseRefName,url'], {
+        env, timeout: 10_000, maxBuffer: 256 * 1024,
+      })
+    } catch {
+      results.push({ ...fallback, error: '只读查询 PR 失败，身份或合入状态未核实' })
+      continue
+    }
+    if (response?.code) {
+      results.push({ ...fallback, error: `只读查询 PR 失败（gh 退出码 ${response.code}），身份或合入状态未核实` })
+      continue
+    }
+    let parsed
+    try { parsed = JSON.parse(String(response.stdout ?? '')) } catch { parsed = null }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      results.push({ ...fallback, error: '只读查询 PR 返回无效 JSON，身份或合入状态未核实' })
+      continue
+    }
+    const resultNumber = normalizeNumber(parsed.number)
+    const resultUrl = parsePullRequestUrl(parsed.url)
+    if (!resultNumber || !resultUrl || resultNumber !== identity.number || resultUrl.repoKey !== identity.repoKey || resultUrl.number !== identity.number) {
+      results.push({ ...fallback, error: 'PR 返回的仓库、编号或链接与引用身份不一致，拒绝采用' })
+      continue
+    }
+    const state = typeof parsed.state === 'string' ? parsed.state.toUpperCase() : null
+    const mergedAt = typeof parsed.mergedAt === 'string' && parsed.mergedAt ? parsed.mergedAt : null
+    const baseRefName = typeof parsed.baseRefName === 'string' && parsed.baseRefName.trim() ? parsed.baseRefName.trim().replace(/^refs\/heads\//, '') : null
+    if (!['OPEN', 'CLOSED', 'MERGED'].includes(state) || !baseRefName || (state === 'MERGED' && !mergedAt)) {
+      results.push({ ...fallback, error: 'PR 状态、合并时间或目标分支未核实，拒绝采用' })
+      continue
+    }
+    results.push({
+      id: node.id === undefined || node.id === null ? null : String(node.id),
+      number: resultNumber, url: resultUrl.url, repoKey: resultUrl.repoKey,
+      state, merged: state === 'MERGED' && mergedAt !== null, mergedAt, baseRefName, verified: true,
+    })
+  }
+  return results
+}
+
 /** Read one GitHub issue through the host-trusted gh CLI with sanitized credentials and redacted errors. */
 export async function readGitHubIssue({ exec = execFileAsync, repoPath, originUrl = null, ref, env = process.env, ghPath = 'gh' }) {
   const { env: cleanEnv, route, helperConfigured } = await resolveGitHubCommandEnv({ exec, repoPath, host: ref.host, originUrl, env })
@@ -489,6 +640,11 @@ export async function readGitHubIssue({ exec = execFileAsync, repoPath, originUr
       : `只读查询 GitHub 工单失败${code}；请检查宿主 gh 只读登录状态与仓库权限。`)
     wrapped.githubState = failure
     wrapped.remoteUnavailable = failure === 'unavailable'
+    const detail = [error?.message, error?.stderr].filter(value => typeof value === 'string').join('\n')
+    if (failure === 'unavailable' || /rate limit|too many requests|\b429\b|timed? out|ETIMEDOUT|ECONNRESET|EAI_AGAIN|ENOTFOUND|ECONNREFUSED|http 50[234]|temporarily unavailable/i.test(detail)) {
+      // Rate limits, timeouts and transport failures are not proof the issue is unreadable.
+      wrapped.transientFailure = true
+    }
     throw wrapped
   }
   if (response?.code) throw new IssueIntakeError('ISSUE_READ_FAILED', `只读查询 GitHub 工单失败（gh 退出码 ${response.code}）。`)
@@ -518,6 +674,8 @@ export async function readGitHubIssue({ exec = execFileAsync, repoPath, originUr
   const labels = Array.isArray(parsed.labels) ? parsed.labels.map(item => typeof item === 'string' ? item : item?.name).filter(name => typeof name === 'string' && name.length > 0) : []
   const subIssues = linkedCollection(parsed.subIssues)
   const blockedBy = linkedCollection(parsed.blockedBy)
+  const dependencyConditions = parseDependencyConditions(body, { baseRef: ref, dependencies: blockedBy.items.map(item => item.key).filter(Boolean) })
+  const stateReason = typeof parsed.stateReason === 'string' && parsed.stateReason.trim() ? parsed.stateReason.trim().toUpperCase() : null
   return {
     number: parsed.number,
     title: parsed.title.trim(),
@@ -525,23 +683,127 @@ export async function readGitHubIssue({ exec = execFileAsync, repoPath, originUr
     bodyExcerpt: body.length > MAX_BODY_EXCERPT ? `${body.slice(0, MAX_BODY_EXCERPT - 1)}…` : body,
     bodyTruncated: body.length > MAX_BODY_EXCERPT,
     state: parsed.state,
+    stateReason,
     labels,
     url: canonicalUrl,
     author: typeof parsed.author?.login === 'string' ? parsed.author.login : null,
+    ...(parsed.createdAt === undefined ? {} : { createdAt: typeof parsed.createdAt === 'string' ? parsed.createdAt : null }),
     updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : null,
     closedAt: typeof parsed.closedAt === 'string' ? parsed.closedAt : null,
     subIssues: subIssues.items,
     subIssuesTotal: subIssues.totalCount,
     subIssuesTruncated: subIssues.truncated,
+    subIssuesPageInfo: subIssues.pageInfo,
     blockedBy: blockedBy.items,
     blockedByTotal: blockedBy.totalCount,
     blockedByTruncated: blockedBy.truncated,
+    closedByPullRequestsReferences: await enrichPullRequests({ references: parsed.closedByPullRequestsReferences, exec, env: cleanEnv, ghPath }),
     parent: normalizeLinkedIssue(parsed.parent),
     related: extractRelatedIssueReferences(body, ref),
     artifactDeclarations: artifactMetadata.declarations,
     artifactRequirements: artifactMetadata.requirements,
+    dependencyConditions,
     contentDigest,
   }
+}
+
+/**
+ * Read one page of native sub-issues. The ordinary issue view only carries the first
+ * page, so continuing a large hierarchy needs the connection cursor. Each page stays
+ * independently checkable; callers persist the cursor before advancing.
+ */
+export async function readGitHubSubIssuesPage({
+  exec = execFileAsync, repoPath, originUrl = null, ref, after = null, first = 20,
+  env = process.env, ghPath = 'gh',
+}) {
+  const { env: cleanEnv, route, helperConfigured } = await resolveGitHubCommandEnv({ exec, repoPath, host: ref.host, originUrl, env })
+  if (helperConfigured && !route) {
+    throw new IssueIntakeError('AUTH_ROUTE_UNSUPPORTED', '现有凭据路由不受支持，未回退到进程环境账号，无法只读查询工单。')
+  }
+  const pageSize = Math.max(1, Math.min(100, Number.isSafeInteger(first) ? first : 20))
+  const query = `query($owner:String!,$repo:String!,$number:Int!,$first:Int!,$after:String){
+  repository(owner:$owner,name:$repo){ issue(number:$number){ number updatedAt subIssues(first:$first,after:$after){
+    totalCount pageInfo{hasNextPage endCursor} nodes{number title state url createdAt}
+  } timelineItems(first:100,itemTypes:[SUB_ISSUE_ADDED_EVENT,SUB_ISSUE_REMOVED_EVENT]){
+    pageInfo{hasNextPage endCursor} nodes{__typename ... on SubIssueAddedEvent{createdAt actor{login} subIssue{number url}} ... on SubIssueRemovedEvent{createdAt actor{login} subIssue{number url}}}
+  } } }
+}`
+  const args = ['api', 'graphql', '-f', 'query=' + query, '-F', 'owner=' + ref.owner, '-F', 'repo=' + ref.repo,
+    '-F', 'number=' + ref.number, '-F', 'first=' + pageSize]
+  if (after) args.push('-F', 'after=' + after)
+  let response
+  try {
+    response = await exec(ghPath, args, { env: cleanEnv, timeout: 10_000, maxBuffer: 512 * 1024 })
+  } catch (error) {
+    const failure = classifyGithubFailure(error)
+    const code = typeof error?.code === 'number' ? `（gh 退出码 ${error.code}）` : ''
+    const wrapped = new IssueIntakeError('ISSUE_READ_FAILED', `只读查询 GitHub 子单分页失败${code}；保留已保存的续取位置。`)
+    wrapped.githubState = failure
+    wrapped.remoteUnavailable = failure === 'unavailable'
+    const detail = [error?.message, error?.stderr].filter(value => typeof value === 'string').join('\n')
+    if (failure === 'unavailable' || /rate limit|too many requests|\b429\b|timed? out|ETIMEDOUT|ECONNRESET|EAI_AGAIN|ENOTFOUND|ECONNREFUSED|http 50[234]|temporarily unavailable/i.test(detail)) wrapped.transientFailure = true
+    throw wrapped
+  }
+  if (response?.code) throw new IssueIntakeError('ISSUE_READ_FAILED', `只读查询 GitHub 子单分页失败（gh 退出码 ${response.code}）。`)
+  let parsed
+  try { parsed = JSON.parse(String(response.stdout ?? '')) } catch { throw new IssueIntakeError('ISSUE_READ_INVALID', '只读子单分页返回的不是有效 JSON。') }
+  const issue = parsed?.data?.repository?.issue
+  if (!issue || issue.number !== ref.number || !issue.subIssues || !Number.isSafeInteger(issue.subIssues.totalCount) || issue.subIssues.totalCount < 0) {
+    throw new IssueIntakeError('ISSUE_READ_INVALID', '只读子单分页缺少一致的工单身份或总数。')
+  }
+  const nodes = Array.isArray(issue.subIssues.nodes) ? issue.subIssues.nodes : []
+  const items = nodes.map(normalizeLinkedIssue).filter(Boolean)
+  const pageInfo = {
+    hasNextPage: issue.subIssues.pageInfo?.hasNextPage === true,
+    endCursor: typeof issue.subIssues.pageInfo?.endCursor === 'string' ? issue.subIssues.pageInfo.endCursor : null,
+  }
+  if (pageInfo.hasNextPage && (!pageInfo.endCursor || pageInfo.endCursor === after)) {
+    throw new IssueIntakeError('ISSUE_READ_INVALID', '只读子单分页游标没有前进，停止以免重复读取。')
+  }
+  const parseTimeline = value => (value?.nodes ?? []).filter(event => event && typeof event === 'object'
+    && /SubIssue(?:Added|Removed)Event/.test(String(event.__typename ?? '')))
+    .map(event => ({ type: /Removed/i.test(event.__typename) ? 'removed' : 'added', createdAt: event.createdAt,
+      actorLogin: typeof event.actor?.login === 'string' ? event.actor.login : null,
+      subIssue: event.subIssue ? { number: event.subIssue.number, url: event.subIssue.url } : null }))
+  const relationEvents = parseTimeline(issue.timelineItems)
+  let historyTruncated = false
+  let historyAfter = typeof issue.timelineItems?.pageInfo?.endCursor === 'string' && issue.timelineItems.pageInfo.endCursor
+    ? issue.timelineItems.pageInfo.endCursor : null
+  let historyMore = issue.timelineItems?.pageInfo?.hasNextPage === true
+  // The first page is only a prefix of relationship history. Follow the event
+  // cursor until complete; if it cannot be followed, mark it truncated so old
+  // additions can never be mistaken for current relationship evidence.
+  if (historyMore && !historyAfter) historyTruncated = true
+  const historyQuery = `query($owner:String!,$repo:String!,$number:Int!,$after:String){
+  repository(owner:$owner,name:$repo){ issue(number:$number){
+    timelineItems(first:100,after:$after,itemTypes:[SUB_ISSUE_ADDED_EVENT,SUB_ISSUE_REMOVED_EVENT]){
+      pageInfo{hasNextPage endCursor} nodes{__typename ... on SubIssueAddedEvent{createdAt actor{login} subIssue{number url}} ... on SubIssueRemovedEvent{createdAt actor{login} subIssue{number url}}}
+    } } }
+}`
+  for (let historyPages = 0; historyMore && !historyTruncated; historyPages++) {
+    if (historyPages >= 1000) { historyTruncated = true; break }
+    let extra
+    try {
+      extra = await exec(ghPath, ['api', 'graphql', '-f', 'query=' + historyQuery,
+        '-F', 'owner=' + ref.owner, '-F', 'repo=' + ref.repo, '-F', 'number=' + ref.number,
+        '-F', 'after=' + historyAfter], { env: cleanEnv, timeout: 10_000, maxBuffer: 1024 * 1024 })
+      if (extra?.code) { historyTruncated = true; break }
+      extra = JSON.parse(String(extra?.stdout ?? ''))
+    } catch { historyTruncated = true; break }
+    const historyIssue = extra?.data?.repository?.issue
+    if (!historyIssue || historyIssue.number !== ref.number || !Array.isArray(historyIssue.timelineItems?.nodes)) {
+      historyTruncated = true; break
+    }
+    relationEvents.push(...parseTimeline(historyIssue.timelineItems))
+    historyMore = historyIssue.timelineItems.pageInfo?.hasNextPage === true
+    const nextAfter = typeof historyIssue.timelineItems.pageInfo?.endCursor === 'string'
+      ? historyIssue.timelineItems.pageInfo.endCursor : null
+    if (historyMore && (!nextAfter || nextAfter === historyAfter)) { historyTruncated = true; break }
+    historyAfter = nextAfter
+  }
+  return { items, totalCount: issue.subIssues.totalCount, pageInfo,
+    updatedAt: typeof issue.updatedAt === 'string' ? issue.updatedAt : null,
+    relationEvents, relationHistoryTruncated: historyTruncated, relationHistoryComplete: !historyTruncated }
 }
 
 /** Preserve opaque numeric IDs exactly; JSON.parse would round integers above 2^53. */
@@ -585,4 +847,109 @@ export async function readIssueCloseEvents({ exec = execFileAsync, repoPath, ori
       createdAt: typeof event.created_at === 'string' ? event.created_at : null,
     }))
   return events
+}
+
+/**
+ * Write a formal child issue and link it as a native sub-issue of the parent.
+ * Used only by an already-authorized owner split; never edits the parent title/body/acceptance.
+ * Returns only identity facts; the caller re-reads the child through the normal read path.
+ */
+export async function createGitHubSubIssue({
+  exec = execFileAsync, repoPath, originUrl = null, parentRef, title, body = '',
+  env = process.env, ghPath = 'gh' } = {}) {
+  const { env: cleanEnv, route, helperConfigured } = await resolveGitHubCommandEnv({ exec, repoPath, host: parentRef.host, originUrl, env })
+  if (helperConfigured && !route) throw new IssueIntakeError('AUTH_ROUTE_UNSUPPORTED', '现有凭据路由不受支持，未回退到进程环境账号，无法创建拆分后的正式子单。')
+  const repo = `${parentRef.host}/${parentRef.owner}/${parentRef.repo}`
+  let response
+  try {
+    response = await exec(ghPath, ['issue', 'create', '--repo', repo, '--title', String(title ?? ''), '--body', String(body ?? '')], {
+      env: cleanEnv, timeout: 20_000, maxBuffer: 256 * 1024,
+    })
+  } catch (error) {
+    const code = typeof error?.code === 'number' ? `（gh 退出码 ${error.code}）` : ''
+    throw new IssueIntakeError('ISSUE_CREATE_FAILED', `创建拆分后的正式子单失败${code}；父单和已有范围未被修改。`)
+  }
+  if (response?.code) throw new IssueIntakeError('ISSUE_CREATE_FAILED', `创建拆分后的正式子单失败（gh 退出码 ${response.code}）；父单未被修改。`)
+  let childRef
+  try {
+    const created = parseIssueReference(String(response?.stdout ?? '').trim().split(/\s+/).find(token => /^https:\/\/github\.com\//.test(token)) ?? '')
+    if (created.repoKey !== parentRef.repoKey || created.number === parentRef.number) throw new Error('wrong repository or parent issue')
+    childRef = created
+  } catch {
+    throw new IssueIntakeError('ISSUE_CREATE_INVALID', '创建工单返回的链接无效、不属于原仓库或指向父单本身，未建立父子关系。')
+  }
+  const createdIssue = { ref: childRef, url: childRef.url }
+  const idsQuery = `query($owner:String!,$repo:String!,$issue:Int!,$sub:Int!){repository(owner:$owner,name:$repo){parent:issue(number:$issue){id} child:issue(number:$sub){id}}}`
+  let idsResponse
+  try {
+    idsResponse = await exec(ghPath, ['api', 'graphql', '-f', 'query=' + idsQuery, '-F', 'owner=' + parentRef.owner, '-F', 'repo=' + parentRef.repo, '-F', 'issue=' + parentRef.number, '-F', 'sub=' + childRef.number], {
+      env: cleanEnv, timeout: 10_000, maxBuffer: 256 * 1024,
+    })
+    if (idsResponse?.code) throw new Error('gh exit ' + idsResponse.code)
+    const parsed = JSON.parse(String(idsResponse?.stdout ?? ''))
+    const parentId = parsed?.data?.repository?.parent?.id
+    const childId = parsed?.data?.repository?.child?.id
+    if (typeof parentId !== 'string' || !parentId || typeof childId !== 'string' || !childId) throw new Error('missing issue node ids')
+    const linkMutation = `mutation($issueId:ID!,$subIssueId:ID!){addSubIssue(input:{issueId:$issueId,subIssueId:$subIssueId}){issue{number subIssues{totalCount}}}}`
+    const linkResponse = await exec(ghPath, ['api', 'graphql', '-f', 'query=' + linkMutation, '-F', 'issueId=' + parentId, '-F', 'subIssueId=' + childId], {
+      env: cleanEnv, timeout: 10_000, maxBuffer: 256 * 1024,
+    })
+    if (linkResponse?.code) throw new Error('gh exit ' + linkResponse.code)
+    const linked = JSON.parse(String(linkResponse?.stdout ?? ''))
+    if (!linked?.data?.addSubIssue?.issue) throw new Error('addSubIssue returned no issue')
+  } catch {
+    const error = new IssueIntakeError('ISSUE_SUBISSUE_LINK_FAILED', `正式子单 ${childRef.key} 已创建，但关联为原父单的原生子单失败；未把它纳入授权范围，需核对后重试。`)
+    error.createdIssue = createdIssue
+    throw error
+  }
+  return { ...createdIssue, linked: true, parentKey: parentRef.key }
+}
+
+/** Create one standalone issue in the explicitly named target repository with the host gh adapter. */
+export async function createGitHubIssue({ exec = execFileAsync, repoPath, originUrl = null, ref, title, body = '', env = process.env, ghPath = 'gh' } = {}) {
+  const { env: cleanEnv, route, helperConfigured } = await resolveGitHubCommandEnv({ exec, repoPath, host: ref.host, originUrl, env })
+  if (helperConfigured && !route) {
+    const error = new IssueIntakeError('AUTH_ROUTE_UNSUPPORTED', '现有凭据路由不受支持，未回退到进程环境账号，无法在目标仓创建正式工单。')
+    error.preWrite = true
+    throw error
+  }
+  const repo = `${ref.host}/${ref.owner}/${ref.repo}`
+  let response
+  try {
+    response = await exec(ghPath, ['issue', 'create', '--repo', repo, '--title', String(title ?? ''), '--body', String(body ?? '')], {
+      env: cleanEnv, timeout: 20_000, maxBuffer: 256 * 1024,
+    })
+  } catch (error) {
+    const code = typeof error?.code === 'number' ? `（gh 退出码 ${error.code}）` : ''
+    throw new IssueIntakeError('ISSUE_CREATE_FAILED', `创建目标仓正式工单失败${code}；回执不明，需核对目标仓是否已产生工单。`)
+  }
+  if (response?.code) throw new IssueIntakeError('ISSUE_CREATE_FAILED', `创建目标仓正式工单失败（gh 退出码 ${response.code}）；回执不明，需核对目标仓是否已产生工单。`)
+  let created
+  try {
+    created = parseIssueReference(String(response?.stdout ?? '').trim().split(/\s+/).find(token => /^https:\/\/github\.com\//.test(token)) ?? '')
+    if (created.repoKey !== ref.repoKey) throw new Error('wrong repository')
+  } catch {
+    throw new IssueIntakeError('ISSUE_CREATE_INVALID', '创建目标仓工单返回的链接无效或不属于目标仓，回执不明，未纳入范围。')
+  }
+  return { ref: created, url: created.url, key: created.key }
+}
+
+/** Close one issue in its own repository with the host gh adapter. Callers must read back the issue state. */
+export async function closeGitHubIssue({ exec = execFileAsync, repoPath, originUrl = null, ref, env = process.env, ghPath = 'gh' } = {}) {
+  const { env: cleanEnv, route, helperConfigured } = await resolveGitHubCommandEnv({ exec, repoPath, host: ref.host, originUrl, env })
+  if (helperConfigured && !route) {
+    const error = new IssueIntakeError('AUTH_ROUTE_UNSUPPORTED', '现有凭据路由不受支持，未回退到进程环境账号，无法关闭原单。')
+    error.preWrite = true
+    throw error
+  }
+  const repo = `${ref.host}/${ref.owner}/${ref.repo}`
+  let response
+  try {
+    response = await exec(ghPath, ['issue', 'close', String(ref.number), '--repo', repo], { env: cleanEnv, timeout: 20_000, maxBuffer: 256 * 1024 })
+  } catch (error) {
+    const code = typeof error?.code === 'number' ? `（gh 退出码 ${error.code}）` : ''
+    throw new IssueIntakeError('ISSUE_CLOSE_FAILED', `关闭原单失败${code}；回执不明，需核对原单状态。`)
+  }
+  if (response?.code) throw new IssueIntakeError('ISSUE_CLOSE_FAILED', `关闭原单失败（gh 退出码 ${response.code}）；回执不明，需核对原单状态。`)
+  return { closed: true, ref }
 }

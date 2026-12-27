@@ -479,7 +479,7 @@ test('reminders: same-source aggregation lands exactly one ledger row per source
   })
   const intakeStore = openIntakeStore(path.join(dir, 'intakes.json'))
   intakeStore.takeOver({
-    space: { id: 'space-a', name: '工作', homeRepoMode: false },
+    space: { id: 'space-a', name: '工作', multiRepoMode: false },
     ref: { host: 'github.com', owner: 'acme-org', repo: 'service-alpha', number: 7, repoKey: REPO, key: REPO + '#7', url: 'https://' + REPO + '/issues/7' },
     issue: { url: 'https://' + REPO + '/issues/7', title: 'T54b', state: 'OPEN', labels: [], bodyExcerpt: '## 验收标准\n\n- [ ] 核心实现', bodyTruncated: false, updatedAt: '2026-12-22T00:00:00.000Z' },
     sessionId: 'session-manager', startRequested: true, queue: { ready: true, blockers: [] },
@@ -525,7 +525,7 @@ test('inbox: same-source aggregate events merge to ONE row with summed occurrenc
   const dir = tempDir(t)
   const intakeStore = openIntakeStore(path.join(dir, 'intakes.json'))
   const executionStore = openExecutionStore(path.join(dir, 'executions.json'))
-  const space = { id: 'space-a', name: '工作', homeRepoMode: false }
+  const space = { id: 'space-a', name: '工作', multiRepoMode: false }
   for (const number of [7, 8, 9]) {
     intakeStore.takeOver({
       space,

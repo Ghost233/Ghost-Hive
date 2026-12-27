@@ -36,6 +36,8 @@ export function normalizeRestIssue(parsed) {
     url: parsed.html_url ?? null,
     state: parsed.state ?? null,
     closedAt: parsed.closed_at ?? null,
+    title: typeof parsed.title === 'string' ? parsed.title : null,
+    body: typeof parsed.body === 'string' ? parsed.body : null,
     isPullRequest: Boolean(parsed.pull_request),
   }
 }

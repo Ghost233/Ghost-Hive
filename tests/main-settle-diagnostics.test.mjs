@@ -11,8 +11,8 @@ const MAIN_URL = 'https://github.com/Ghost233/fixture-receipt-test'
 
 function makeSpace() {
   return {
-    id: 'space-1', name: 'T88 synthetic space', homeRepoMode: true,
-    homeRepo: {
+    id: 'space-1', name: 'T88 synthetic space', multiRepoMode: true,
+    coordinationRepo: {
       workspaceId: 'ws-1', workspacePath: '/tmp/t88-ws-a',
       remote: { name: 'origin', url: MAIN_URL + '.git', host: 'github.com', owner: 'Ghost233', repo: 'fixture-receipt-test' },
       account: { status: 'verified', login: 'Ghost233', host: 'github.com' }, devBranch: { name: 't77-rr-target-dev' },

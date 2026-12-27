@@ -50,7 +50,7 @@ const WIRED = [
   'hive_register_joint', 'hive_record_joint_evidence', 'hive_declare_no_joint', 'hive_execute_downstream_rework',
   'hive_complete_incremental_repair',
   'hive_assemble_final_candidate', 'hive_approve_main_delivery', 'hive_deliver_main_delivery', 'hive_settle_main_issue',
-  'hive_deliver_research', 'hive_preview_main_cleanup', 'hive_decide_merge_conflict',
+  'hive_deliver_research', 'hive_preview_main_cleanup', 'hive_decide_merge_conflict', 'hive_read_delivery_readiness',
 ]
 
 test('正式入口在真实 defineTool 契约下加载并登记全部工具', () => {
@@ -58,6 +58,49 @@ test('正式入口在真实 defineTool 契约下加载并登记全部工具', ()
   const names = captured.map(item => item.name)
   assert.equal(new Set(names).size, names.length, '工具名不得重复')
   for (const name of WIRED) assert.ok(names.includes(name), `缺少工具 ${name}`)
+})
+
+test('前置联验回执区分登记与重组，候选展示未解决缺口', () => {
+  const { tool } = boot()
+  const record = { repoKey: 'github.com/acme/app', status: 'prepared', headCommit: 'a'.repeat(40), pr: { number: 73 }, complete: false, gaps: ['联调未核实'] }
+  const candidate = () => tool('hive_assemble_final_candidate').output.render({}, { record })[0].text
+  assert.match(candidate(), /候选不完整.*联调未核实/)
+  record.complete = true
+  assert.match(candidate(), /候选不完整/)
+  record.gaps = []
+  assert.doesNotMatch(candidate(), /候选不完整/)
+  const evidence = { jointId: 'link', repoKey: record.repoKey, exitCode: 0, commit: record.headCommit }
+  const joint = (phase, candidateBound) => tool('hive_record_joint_evidence').output.render({}, { evidence, handback: { role: 'owner', phase, candidateBound } })[0].text
+  assert.match(joint('pre-merge', true), /主管.*hive_assemble_final_candidate.*提交/)
+  assert.doesNotMatch(joint('pre-merge', false), /hive_assemble_final_candidate/)
+  assert.doesNotMatch(joint('post-delivery', true), /hive_assemble_final_candidate/)
+  evidence.exitCode = 1
+  assert.doesNotMatch(joint('pre-merge', true), /hive_assemble_final_candidate/)
+})
+
+test('执行 PR 返回受审提交、真实编号和 CI 记录，避免把 created 当作编号', () => {
+  const { tool } = boot()
+  const record = { status: 'created', repoKey: 'github.com/acme/app', candidateCommit: 'a'.repeat(40), pr: { number: 73, url: 'https://github.com/acme/app/pull/73' } }
+  const ci = { state: 'observed', candidateSha: record.candidateCommit, prNumber: 73, checks: [{ name: 'ci/source', status: 'failure', observedAt: '2026-12-26T06:00:00.000Z' }] }
+  const text = tool('hive_create_execution_pr').output.render({}, { record, ci })[0].text
+  assert.ok(text.includes(record.pr.url))
+  assert.ok(text.includes(record.candidateCommit))
+  assert.match(text, /PR #73.*ci\/source failure/)
+  assert.doesNotMatch(tool('hive_create_execution_pr').output.render({}, { record })[0].text, /success/)
+})
+
+test('集成合入结果给出子单结算需要的登记编号与实际提交', () => {
+  const { tool } = boot()
+  const record = { id: 'integration-merge-123', repoKey: 'github.com/acme/app', status: 'merged', merge: { commit: 'b'.repeat(40) } }
+  const message = tool('hive_merge_execution_pr').output.render({}, { record })[0].text
+  assert.ok(message.includes('mergeId=' + record.id))
+  assert.ok(message.includes(record.merge.commit))
+  assert.ok(message.includes('hive_settle_integration_merge'))
+  assert.match(tool('hive_merge_execution_pr').output.render({}, { record, localAdvanced: false })[0].text, /本地临时集成分支未同步/)
+  assert.doesNotMatch(message, /未同步/)
+  const pending = tool('hive_merge_execution_pr').output.render({}, { record: { ...record, status: 'pending' } })[0].text
+  assert.doesNotMatch(pending, /hive_settle_integration_merge/)
+  assert.doesNotMatch(tool('hive_merge_execution_pr').output.render({}, { record, archivePending: true })[0].text, /hive_settle_integration_merge/)
 })
 
 test('每个工具都有可调用的形态与说明', () => {

@@ -519,7 +519,7 @@ async function main() {
     const storeFile = path.join(temp, 'hive-state', 'spaces.json')
     const storeAfterCreate = JSON.parse(fs.readFileSync(storeFile, 'utf8'))
     const alpha = storeAfterCreate.spaces.find(s => s.name === 'Alpha 单仓空间')
-    check('S04', 'Creating a space from the UI persists its name, icon, and color', Boolean(alpha) && alpha.icon === 'rocket' && alpha.color === '#0d9488' && alpha.homeRepoMode === false, { space: alpha && { id: alpha.id, icon: alpha.icon, color: alpha.color } })
+    check('S04', 'Creating a space from the UI persists its name, icon, and color', Boolean(alpha) && alpha.icon === 'rocket' && alpha.color === '#0d9488' && alpha.multiRepoMode === false, { space: alpha && { id: alpha.id, icon: alpha.icon, color: alpha.color } })
 
     // Bind the default workspace to the single-repo space.
     await selectByOptionText(browser, '原生工作区', 'default-workspace (')
@@ -553,10 +553,10 @@ async function main() {
       Boolean(betaSelectLine) && !betaSelectOptions.some(l => l.includes('default-workspace')) && betaBody.includes('default-workspace：已绑定到「Alpha 单仓空间」'),
       { options: betaSelectOptions.slice(0, 12), storeHash: hashBeforeDuplicateAttempt })
 
-    // Home Repo space: designate coordination workspace, then bind a business repo.
+    // multi-repo space: designate coordination workspace, then bind a business repo.
     await clickButton(browser, '新建空间')
     await fillField(browser, '空间名称', 'Work 多仓空间')
-    await checkField(browser, '启用 Home Repo 多仓模式')
+    await checkField(browser, '启用多仓协作模式')
     await clickButton(browser, '创建空间')
     await waitUntil('multi space created', async () => (await browser.bodyText()).includes('Work 多仓空间'))
     await selectByOptionText(browser, '原生工作区', 'service-a (')
@@ -566,7 +566,7 @@ async function main() {
     await waitUntil('coordination saved', async () => { const b = await browser.bodyText(); return b.includes('协调仓 1') ? b : null })
     let storeMulti = JSON.parse(fs.readFileSync(storeFile, 'utf8'))
     const work = storeMulti.spaces.find(s => s.name === 'Work 多仓空间')
-    check('S07', 'Home Repo space can select its coordination workspace from the UI', Boolean(work?.homeRepo) && work.homeRepo.remote?.repo === 'service' && work.homeRepo.owner?.sessionId === null, { homeRepo: work?.homeRepo && { repo: work.homeRepo.remote?.repo, workspaceId: work.homeRepo.workspaceId } })
+    check('S07', 'multi-repo space can select its coordination workspace from the UI', Boolean(work?.coordinationRepo) && work.coordinationRepo.remote?.repo === 'service' && work.coordinationRepo.owner?.sessionId === null, { coordinationRepo: work?.coordinationRepo && { repo: work.coordinationRepo.remote?.repo, workspaceId: work.coordinationRepo.workspaceId } })
 
     await clickButton(browser, '绑定业务工作区')
     await selectByOptionText(browser, '原生工作区', 'service-b (')
@@ -621,8 +621,8 @@ async function main() {
     await clickButton(browser, '保存仓库配置')
     await waitUntil('repo saved', async () => (await browser.bodyText()).includes('协调仓新名'))
     const storeAfterEdit = JSON.parse(fs.readFileSync(storeFile, 'utf8'))
-    const edited = storeAfterEdit.spaces.find(s => s.name === 'Work 多仓空间').homeRepo
-    const coordinationBefore = storeMulti.spaces.find(s => s.name === 'Work 多仓空间').homeRepo
+    const edited = storeAfterEdit.spaces.find(s => s.name === 'Work 多仓空间').coordinationRepo
+    const coordinationBefore = storeMulti.spaces.find(s => s.name === 'Work 多仓空间').coordinationRepo
     const ghCallsAfterEdit = fs.readFileSync(ghLog, 'utf8').trim().split('\n').filter(Boolean).length
     check('S10', 'Editing display name and dev branch keeps owner, remote, account, workspace and boundAt, and runs no new gh auth',
       edited.displayName === '协调仓新名' && edited.devBranch?.name === 'dev' && edited.devBranch?.source === 'local'
@@ -674,7 +674,7 @@ async function main() {
     const serviceASessions = listSessionFiles(dshHome).filter(f => f.includes('external-service-a--'))
     const serviceASessionSent = serviceASessions.some(hasUserMessage)
     const ownersStillUncreated = JSON.parse(fs.readFileSync(storeFile, 'utf8')).spaces.every(space =>
-      [space.repo, space.homeRepo, ...(space.businessRepos ?? [])].filter(Boolean).every(repo => repo.owner.sessionId === null))
+      [space.repo, space.coordinationRepo, ...(space.businessRepos ?? [])].filter(Boolean).every(repo => repo.owner.sessionId === null))
     check('S12', 'Consult owner opens an unsent draft in the repository workspace without sending or pre-creating the owner session',
       Boolean(draftText) && !newSessionHasUserMessage && !serviceASessionSent && ownersStillUncreated,
       { draft: draftText.match(/请使用[^\n]*/)?.[0]?.slice(0, 160) ?? null, newSessionFiles, newSessionHasUserMessage, serviceASessions, serviceASessionSent, ownersStillUncreated })
@@ -716,11 +716,11 @@ async function main() {
     await openHivePanel(browser)
     await browser.screenshot(path.join(shotsDir, '07-owner-created.png'))
 
-    // Same native page flow from a business repository card in the Home Repo space.
+    // Same native page flow from a business repository card in the multi-repo space.
     await clickContaining(browser, 'Work 多仓空间')
     await waitUntil('work detail', async () => { const b = await browser.bodyText(); return b.includes('业务 B') ? b : null })
     const bizWorkspaceId = workBound.businessRepos[0].workspaceId
-    const coordinationOwnerSessionBefore = workBound.homeRepo.owner.sessionId
+    const coordinationOwnerSessionBefore = workBound.coordinationRepo.owner.sessionId
     snap = await browser.snapshot()
     const bizLines = snap.split('\n')
     const bizIndex = bizLines.findIndex(l => l.includes('业务 B'))
@@ -734,11 +734,11 @@ async function main() {
     const bizConsultRecord = JSON.parse(fs.readFileSync(path.join(temp, 'hive-state', 'consults.json'), 'utf8')).consults['consult-page-biz']
     check('S12c', 'A business-card draft consults that business owner and routes the reply back, leaving the coordination owner untouched',
       typeof workAfterBizConsult.businessRepos[0].owner.sessionId === 'string'
-        && workAfterBizConsult.homeRepo.owner.sessionId === coordinationOwnerSessionBefore
+        && workAfterBizConsult.coordinationRepo.owner.sessionId === coordinationOwnerSessionBefore
         && bizConsultRecord?.repositoryWorkspaceId === bizWorkspaceId
         && bizConsultRecord?.ownerSessionId === workAfterBizConsult.businessRepos[0].owner.sessionId
         && bizConsultRecord?.status === 'answered',
-      { businessOwnerSessionId: workAfterBizConsult.businessRepos[0].owner.sessionId, coordinationOwnerSessionId: workAfterBizConsult.homeRepo.owner.sessionId, record: bizConsultRecord && { repositoryWorkspaceId: bizConsultRecord.repositoryWorkspaceId, ownerSessionId: bizConsultRecord.ownerSessionId, status: bizConsultRecord.status } })
+      { businessOwnerSessionId: workAfterBizConsult.businessRepos[0].owner.sessionId, coordinationOwnerSessionId: workAfterBizConsult.coordinationRepo.owner.sessionId, record: bizConsultRecord && { repositoryWorkspaceId: bizConsultRecord.repositoryWorkspaceId, ownerSessionId: bizConsultRecord.ownerSessionId, status: bizConsultRecord.status } })
     await openHivePanel(browser)
 
     // Restart persistence.

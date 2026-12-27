@@ -62,7 +62,7 @@ test('reopen prunes history older than 30 days before first read while keeping b
 test('legacy spaces.json without history reopens byte-identical without a rewrite', () => {
   const root = tempStoreDir()
   const file = path.join(root, 'spaces.json')
-  const legacy = JSON.stringify({ version: 1, spaces: [{ id: 'space-legacy', name: 'Legacy', homeRepoMode: false, createdAt: storeIsoDaysAgo(60), updatedAt: storeIsoDaysAgo(60), repo: null }] }) + '\n'
+  const legacy = JSON.stringify({ version: 1, spaces: [{ id: 'space-legacy', name: 'Legacy', multiRepoMode: false, createdAt: storeIsoDaysAgo(60), updatedAt: storeIsoDaysAgo(60), repo: null }] }) + '\n'
   fs.writeFileSync(file, legacy)
   const store = openHiveStore(file, { now: () => STORE_NOW })
   assert.deepEqual(store.listHistory(), [])
@@ -324,7 +324,7 @@ test('pruning an older activity keeps the remaining event id, its reminder seal 
     : name === 'workspaceRegistry'
       ? { list: () => [{ id: 'ws-alpha', sessionIds: ['session-manager'] }] }
       : null }
-  const spaceStore = { getSpace: () => ({ id: 'space-alpha', name: 'Alpha 空间', homeRepoMode: false, repo: { workspaceId: 'ws-alpha' } }) }
+  const spaceStore = { getSpace: () => ({ id: 'space-alpha', name: 'Alpha 空间', multiRepoMode: false, repo: { workspaceId: 'ws-alpha' } }) }
   const service = createReminderService({ ctx, stateDir: dir, intakeStore: reopened, executionStore: openExecutionStore(path.join(dir, 'executions.json')), store: spaceStore })
   await service.scan()
   assert.equal(injected.length, 0, '重启后同一提醒封条不重复发送')
@@ -380,7 +380,7 @@ test('reminder scan creates no new alert for expired history', async () => {
     : name === 'workspaceRegistry'
       ? { list: () => [{ id: 'ws-alpha', sessionIds: ['session-manager'] }] }
       : null }
-  const spaceStore = { getSpace: () => ({ id: 'space-alpha', name: 'Alpha 空间', homeRepoMode: false, repo: { workspaceId: 'ws-alpha' } }) }
+  const spaceStore = { getSpace: () => ({ id: 'space-alpha', name: 'Alpha 空间', multiRepoMode: false, repo: { workspaceId: 'ws-alpha' } }) }
   const service = createReminderService({ ctx, stateDir: dir, intakeStore: reopened, executionStore: openExecutionStore(path.join(dir, 'executions.json')), store: spaceStore })
   await service.scan()
   assert.equal(injected.length, 0)

@@ -393,10 +393,25 @@ async function main() {
       { status: review1.status, rounds: review1.rounds.map(round => ({ round: round.round, verdict: round.verdict, exit: round.tests[0]?.exitCode, nativeHead: round.tests[0]?.native.head })), mergeAuthorized: review1.mergeAuthorized },
       roundsOk && review1.status === 'adjudication-required' && review1.mergeAuthorized === false && reviewMergeGate(review1).allowed === false)
 
-    check('J04', 'Adjudicator independence is proven from Host lineage: forks of BOTH the executor and the reviewer are rejected; a fresh native session is accepted',
+    check('J04', 'Adjudicator independence is proven from Host lineage: forks of BOTH the executor and the reviewer are rejected against the active auto-created adjudicator',
       { executorFork: 'ADJUDICATOR_NOT_INDEPENDENT', reviewerFork: 'ADJUDICATOR_NOT_INDEPENDENT', lineageCheckedFromHost: true },
       { negatives: scenario1.negativesAdjudicator, independence: scenario1.independence },
       scenario1.negativesAdjudicator?.['executor-fork'] === 'ADJUDICATOR_NOT_INDEPENDENT' && scenario1.negativesAdjudicator?.['reviewer-fork'] === 'ADJUDICATOR_NOT_INDEPENDENT' && scenario1.independence?.lineageCheckedFromHost === true)
+
+    check('J12', 'After the fourth failed round the adjudication handoff automatically created one read-only adjudicator in the reviewed repo, delivered the pinned briefing once, and the active adjudicator cannot be replaced or duplicated',
+      { autoHandled: true, createdSession: true, adjudicatorId: adjudication1.id, briefingAccepted: true, replacementRejected: 'ADJUDICATION_ALREADY_ACTIVE', reused: true, briefPrompts: 1 },
+      { auto: scenario1.autoArrangement, adjudicatorSessionId: scenario1.adjudicatorSessionId, storedAdjudicatorId: adjudication1.adjudicator.sessionId, briefings: adjudication1.briefings?.map(item => ({ sessionId: item.sessionId, outcome: item.outcome, deliveryId: item.deliveryId })), replacement: scenario1.replacementAttempt, repeat: scenario1.repeatArrangement, prompts: scenario1.adjudicationPromptCount },
+      scenario1.autoArrangement?.status === 'handled' && scenario1.autoArrangement?.createdSession === true
+        && scenario1.autoArrangement?.adjudicationId === adjudication1.id
+        && scenario1.autoArrangement?.adjudicatorSessionId === scenario1.adjudicatorSessionId
+        && adjudication1.adjudicator.sessionId === scenario1.adjudicatorSessionId
+        && adjudication1.briefings?.at(-1)?.outcome === 'accepted'
+        && adjudication1.briefings?.filter(item => item.outcome === 'accepted').length === 1
+        && scenario1.replacementAttempt?.code === 'ADJUDICATION_ALREADY_ACTIVE'
+        && scenario1.repeatArrangement?.createdSession === false && scenario1.repeatArrangement?.reused === true
+        && scenario1.repeatArrangement?.adjudicatorSessionId === scenario1.adjudicatorSessionId
+        && scenario1.adjudicationPromptCount?.before === 1 && scenario1.adjudicationPromptCount?.after === 1
+        && scenario1.independence?.lineageCheckedFromHost === true)
 
     const adjToolCall = scenario1.adjudicatorEvents.find(event => event.type === 'tool/call' && event.name === 'hive_adjudication_submit')
     check('J05', 'The adjudicator session concluded misjudgment through a real Agent tool call with ledger-referenced correction basis; the review stays stopped with no release and no merge authority',
@@ -406,6 +421,16 @@ async function main() {
         && adjudication1.items.every(item => review1.rounds[item.round - 1]?.findings.some(finding => finding.id === item.findingId))
         && Boolean(adjToolCall) && review1.status === 'adjudication-required' && review1.rounds.length === 4
         && adjudication1.mergeAuthorized === false && adjudication1.releaseAuthorized === false)
+
+    mark('adjudication_reconcile_after_scenario_1')
+    const reconciled = await api(control, 'POST', '/adjudication/reconcile', {})
+    recordEvidence('adjudication-reconcile-after-1.json', reconciled)
+    check('J13', 'A restart/resume reconciliation pass rechecks stopped reviews without replacing or resending to an already handled adjudicator',
+      { checked: 1, status: 'already-concluded', noNewSessions: true, briefingCountsUnchanged: true },
+      { result: reconciled.result, beforeRows: reconciled.beforeRows.length, afterRows: reconciled.afterRows.length, before: reconciled.before, after: reconciled.after },
+      reconciled.result?.ok === true && reconciled.result?.checked === 1 && reconciled.result?.items?.[0]?.status === 'already-concluded'
+        && JSON.stringify(reconciled.beforeRows) === JSON.stringify(reconciled.afterRows)
+        && JSON.stringify(reconciled.before) === JSON.stringify(reconciled.after))
 
     mark('adjudication_scenario_2_start')
     const scenario2 = await api(control, 'POST', '/adjudication/return-fix', {}, 600_000)
@@ -460,20 +485,59 @@ async function main() {
         && scenario4.executorSessionId !== scenario1.executorSessionId
         && scenario4.review.worktreePath !== scenario1.review.worktreePath)
 
+    mark('eligibility_scenario_start')
+    const eligibility = await api(control, 'POST', '/eligibility/run', {}, 600_000)
+    recordEvidence('eligibility-run.json', eligibility)
+    mark('eligibility_scenario_done')
+    const reviewRefusalCodes = Object.fromEntries(Object.entries(eligibility.refusedReview).map(([key, value]) => [key, value.code]))
+    check('J14', 'After a real user-requested executor replacement, formal review refuses the current and former developers and both developers temporary subagents from Host parent links, while the legal reviewer then performs four real review rounds',
+      { currentExecutor: 'REVIEWER_NOT_INDEPENDENT', formerExecutor: 'REVIEWER_NOT_INDEPENDENT', formerHelper: 'REVIEWER_NOT_INDEPENDENT', currentHelper: 'REVIEWER_NOT_INDEPENDENT', legalRounds: 4, legalToolCall: true, mergeAuthorized: false },
+      { refused: reviewRefusalCodes, retainedSessionIds: eligibility.retainedSessionIds, oldHelperId: eligibility.oldHelperId, newHelperId: eligibility.newHelperId, legalReviewer: eligibility.legalReview.sessionId, legalStatus: eligibility.legalReview.final.status, legalRounds: eligibility.legalReview.final.rounds.length, toolCalls: eligibility.legalReview.toolCalls.slice(0, 30), mergeAuthorized: eligibility.legalReview.final.mergeAuthorized },
+      ['currentExecutor', 'formerExecutor', 'formerHelper', 'currentHelper'].every(key => eligibility.refusedReview[key]?.code === 'REVIEWER_NOT_INDEPENDENT')
+        && eligibility.retainedSessionIds.includes(eligibility.previousExecutorId) && eligibility.retainedSessionIds.includes(eligibility.currentExecutorId)
+        && eligibility.rows.find(row => row.sessionId === eligibility.oldHelperId)?.parentSessionId === eligibility.previousExecutorId
+        && eligibility.rows.find(row => row.sessionId === eligibility.newHelperId)?.parentSessionId === eligibility.currentExecutorId
+        && eligibility.legalReview.sessionId !== eligibility.previousExecutorId && eligibility.legalReview.sessionId !== eligibility.currentExecutorId
+        && eligibility.legalReview.toolCalls.includes('hive_review_submit')
+        && eligibility.legalReview.final.status === 'adjudication-required' && eligibility.legalReview.final.rounds.length === 4
+        && eligibility.legalReview.final.rounds.every(round => round.verdict === 'fail' && round.tests.length > 0 && round.tests.every(test => test.native?.sessionId === eligibility.currentExecutorId && test.native?.head === round.candidateCommit))
+        && eligibility.legalReview.final.mergeAuthorized === false)
+
+    const adjudicationRefusalCodes = Object.fromEntries(Object.entries(eligibility.refusedAdjudicator).map(([key, value]) => [key, value.code]))
+    check('J15', 'Adjudication refuses both current and former developers and their helper subagents, plus the earlier and current formal reviewers and a reviewer helper, without registering any forbidden adjudication',
+      { currentExecutor: 'ADJUDICATOR_NOT_INDEPENDENT', formerExecutor: 'ADJUDICATOR_NOT_INDEPENDENT', formerHelper: 'ADJUDICATOR_NOT_INDEPENDENT', currentHelper: 'ADJUDICATOR_NOT_INDEPENDENT', priorFormalReviewer: 'ADJUDICATOR_NOT_INDEPENDENT', currentFormalReviewer: 'ADJUDICATOR_NOT_INDEPENDENT', priorReviewerHelper: 'ADJUDICATOR_NOT_INDEPENDENT' },
+      { refused: adjudicationRefusalCodes, priorFormalReviewerId: eligibility.priorFormalReviewerId, priorReviewerHelperId: eligibility.priorReviewerHelperId, legalReviewerId: eligibility.legalReview.sessionId, priorHelperParent: eligibility.rows.find(row => row.sessionId === eligibility.priorReviewerHelperId)?.parentSessionId ?? null },
+      ['currentExecutor', 'formerExecutor', 'formerHelper', 'currentHelper', 'priorFormalReviewer', 'currentFormalReviewer', 'priorReviewerHelper'].every(key => eligibility.refusedAdjudicator[key]?.code === 'ADJUDICATOR_NOT_INDEPENDENT')
+        && Object.values(eligibility.refusedAdjudicator).every(item => typeof item.message === 'string' && item.message.includes(item.sessionId))
+        && eligibility.rows.find(row => row.sessionId === eligibility.priorReviewerHelperId)?.parentSessionId === eligibility.priorFormalReviewerId)
+
+    check('J16', 'Refusals do not consume the legal arrangement: a fresh independent adjudicator is opened, runs a real read-only adjudication tool call and records undecidable without releasing or merging',
+      { status: 'undecidable', conclusion: 'undecidable', toolCall: true, reviewStatus: 'adjudication-required', reviewRounds: 4, mergeAuthorized: false, releaseAuthorized: false },
+      { adjudicatorSessionId: eligibility.legalAdjudication.sessionId, status: eligibility.legalAdjudication.final.status, conclusion: eligibility.legalAdjudication.final.conclusion, toolCalls: eligibility.legalAdjudication.toolCalls, reviewStatus: eligibility.legalReview.final.status, reviewRounds: eligibility.legalReview.final.rounds.length, mergeAuthorized: eligibility.legalAdjudication.final.mergeAuthorized, releaseAuthorized: eligibility.legalAdjudication.final.releaseAuthorized },
+      eligibility.legalAdjudication.sessionId !== eligibility.priorFormalReviewerId && eligibility.legalAdjudication.sessionId !== eligibility.legalReview.sessionId
+        && eligibility.legalAdjudication.toolCalls.includes('hive_adjudication_submit')
+        && eligibility.legalAdjudication.final.status === 'undecidable' && eligibility.legalAdjudication.final.conclusion === 'undecidable'
+        && eligibility.legalAdjudication.final.items.length === 1 && eligibility.legalAdjudication.final.items[0].round === 4
+        && eligibility.legalAdjudication.final.mergeAuthorized === false && eligibility.legalAdjudication.final.releaseAuthorized === false
+        && eligibility.legalReview.final.status === 'adjudication-required' && eligibility.legalReview.final.rounds.length === 4)
+
     const persistedReviews = openReviewStore(path.join(stateDir, 'reviews.json')).list()
     const persistedAdjudications = openAdjudicationStore(path.join(stateDir, 'adjudications.json')).list()
     recordEvidence('reviews-persisted.json', persistedReviews)
     recordEvidence('adjudications-persisted.json', persistedAdjudications)
-    check('J07', 'Reviews and adjudications reload from disk: all four reviews stopped at four rounds, conclusions concluded/returned/escalated, handoffs delivered, never merge- or release-authorized',
-      { reviews: 4, adjudications: 4 },
+    check('J07', 'Reviews and adjudications reload from disk: five stopped reviews retain four rounds, one earlier formal review passed in one round, conclusions concluded/returned/escalated/undecidable, handoffs delivered, never merge- or release-authorized',
+      { reviews: 6, stoppedReviews: 5, passedHistoricalReviews: 1, adjudications: 5 },
       {
         reviews: persistedReviews.map(item => ({ status: item.status, rounds: item.rounds.length, mergeAuthorized: item.mergeAuthorized })),
         adjudications: persistedAdjudications.map(item => ({ status: item.status, conclusion: item.conclusion, handoff: item.handoff?.status ?? null, mergeAuthorized: item.mergeAuthorized, releaseAuthorized: item.releaseAuthorized })),
       },
-      persistedReviews.length === 4 && persistedReviews.every(item => item.status === 'adjudication-required' && item.rounds.length === 4 && item.mergeAuthorized === false)
-        && persistedAdjudications.length === 4 && persistedAdjudications.some(item => item.status === 'concluded' && item.conclusion === 'misjudged')
+      persistedReviews.length === 6 && persistedReviews.every(item => item.mergeAuthorized === false)
+        && persistedReviews.filter(item => item.status === 'adjudication-required' && item.rounds.length === 4).length === 5
+        && persistedReviews.filter(item => item.status === 'passed' && item.rounds.length === 1).length === 1
+        && persistedAdjudications.length === 5 && persistedAdjudications.some(item => item.status === 'concluded' && item.conclusion === 'misjudged')
         && persistedAdjudications.some(item => item.status === 'returned' && item.conclusion === 'missed-fix')
         && persistedAdjudications.filter(item => item.status === 'escalated').length === 2
+        && persistedAdjudications.filter(item => item.status === 'undecidable' && item.conclusion === 'undecidable').length === 1
         && persistedAdjudications.filter(item => item.handoff?.status === 'delivered').length === 2
         && persistedAdjudications.every(item => item.mergeAuthorized === false && item.releaseAuthorized === false))
 
@@ -512,6 +576,7 @@ async function main() {
         'One local Host process, one synthetic Git checkout and one issue worktree are used.',
         'The executor, reviewer and adjudicator are real native DSH sessions driven through the real Agent tool/event loop; the deterministic stub decides which probe tools to call.',
         'The missed-fix return reuses the T19 dispatch path and waits for native settlement; no real GitHub remote is contacted.',
+        'The fourth failed review round automatically schedules one independent read-only adjudicator through the shared Host coordinator; independence, non-replacement and a read-only reconciliation pass are checked without widening J04.',
         'Adjudication never releases the result, never authorizes a merge, never changes the requirements and never resets the review rounds; infeasible/ambiguous escalations are recorded in the ledger only.',
       ],
     }

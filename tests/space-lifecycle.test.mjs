@@ -149,11 +149,11 @@ test('pause and archive transitions persist, resume restores, and legacy records
   assert.equal(resumed.lifecycle.state, 'active')
   assert.equal(reopened.isRemovedSpace(work.id), false)
   assert.throws(() => store.setSpaceLifecycle({ spaceId: work.id, state: 'deleted' }), error => error instanceof HiveStoreError && error.code === 'INVALID_LIFECYCLE')
-  fs.writeFileSync(spacesFile, JSON.stringify({ version: 1, spaces: [{ id: 'space-legacy', name: '旧', homeRepoMode: false, createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z', repo: null }] }))
+  fs.writeFileSync(spacesFile, JSON.stringify({ version: 1, spaces: [{ id: 'space-legacy', name: '旧', multiRepoMode: false, createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z', repo: null }] }))
   const legacy = openHiveStore(spacesFile)
   assert.equal(spaceLifecycleOf(legacy.getSpace('space-legacy')), 'active')
   assert.deepEqual(legacy.listSpaces().map(item => item.id), ['space-legacy'])
-  fs.writeFileSync(spacesFile, JSON.stringify({ version: 1, spaces: [{ id: 'space-bad', name: '坏', homeRepoMode: false, lifecycle: { state: 'frozen', since: '2026-01-01T00:00:00.000Z', reason: null }, createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z', repo: null }] }))
+  fs.writeFileSync(spacesFile, JSON.stringify({ version: 1, spaces: [{ id: 'space-bad', name: '坏', multiRepoMode: false, lifecycle: { state: 'frozen', since: '2026-01-01T00:00:00.000Z', reason: null }, createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z', repo: null }] }))
   assert.throws(() => openHiveStore(spacesFile), /invalid space lifecycle/)
 })
 

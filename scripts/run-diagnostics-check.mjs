@@ -100,13 +100,13 @@ function hashFiles(files) {
 function seedStores(stateDir, checkout) {
   const head = headOf(checkout)
   const store = openHiveStore(path.join(stateDir, 'spaces.json'))
-  const space = store.createSpace({ name: 'Hive 诊断演示空间', homeRepoMode: true })
+  const space = store.createSpace({ name: 'Hive 诊断演示空间', multiRepoMode: true })
   const facts = (owner, name, account, remoteUrl) => ({
     gitRoot: checkout, repoName: name,
     remote: { name: 'origin', url: remoteUrl, host: 'github.com', owner, repo: name },
     account, devBranch: { name: 'dev', source: 'local', ref: 'refs/heads/dev' },
   })
-  store.enableHomeRepo({ spaceId: space.id, workspace: { id: 'ws-coord', title: 'coord', path: checkout }, repoFacts: facts('acme-org', 'service', { status: 'verified', login: 'acme', host: 'github.com' }, 'https://github.com/acme-org/service.git') })
+  store.enableMultiRepo({ spaceId: space.id, workspace: { id: 'ws-coord', title: 'coord', path: checkout }, repoFacts: facts('acme-org', 'service', { status: 'verified', login: 'acme', host: 'github.com' }, 'https://github.com/acme-org/service.git') })
   store.bindWorkspace({ spaceId: space.id, workspace: { id: 'ws-business', title: 'business', path: checkout + '/business' }, repoFacts: facts('acme-org', 'worker', { status: 'unknown', host: 'github.com', reason: '无法读取认证：' + SECRET + ' from /Users/fixture/private/config.json' }, 'https://alice:' + SECRET + '@github.com/acme-org/worker.git') })
 
   const executionStore = openExecutionStore(path.join(stateDir, 'executions.json'))

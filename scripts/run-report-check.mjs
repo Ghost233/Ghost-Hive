@@ -3,7 +3,7 @@ import os from 'node:os'
 // Isolated end-to-end verification for Ghost-Hive #69 (T52a): on-demand space
 // work reports. Real installed DSH Host, production intake/execution stores, the
 // probe report endpoints and a loopback OpenAI-completions stub. Statistics must
-// come from real records of exactly one space and range; the Qwen4 summary uses
+// come from real records of exactly one space and range; the model summary uses
 // the explicit local supervision selection and degrades to statistics-only with
 // an exact notice and a retry, never another model.
 import fs from 'node:fs'
@@ -26,7 +26,7 @@ const CLI = path.join(RESOURCES, 'node_modules/@deepseek-ai/dsh/lib/bin.js')
 const INSTALL_DIR = path.join(RESOURCES, 'node_modules/@deepseek-ai/dsh')
 const PROFILE = 'hive-report-probe'
 const RANGE = { from: '2026-12-21T01:30:00.000Z', to: '2026-12-21T08:00:00.000Z' }
-const NOTICE = 'Qwen4 不可用，当前仅显示基础统计'
+const NOTICE = '报告模型不可用，当前仅显示基础统计'
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 
 function parseArgs(argv) {
@@ -172,8 +172,8 @@ function readJsonLines(file) {
 
 function seedStores(stateDir) {
   const spaceStore = openHiveStore(path.join(stateDir, 'spaces.json'))
-  const alpha = spaceStore.createSpace({ name: 'Alpha 空间', homeRepoMode: false })
-  const beta = spaceStore.createSpace({ name: 'Beta 空间', homeRepoMode: false })
+  const alpha = spaceStore.createSpace({ name: 'Alpha 空间', multiRepoMode: false })
+  const beta = spaceStore.createSpace({ name: 'Beta 空间', multiRepoMode: false })
   const alphaKey = 'github.com/acme-org/service-alpha'
   const betaKey = 'github.com/acme-org/service-beta'
   const intake = ({ space, repoKey, number, activity, closed = false, closedAt = null }) => ({
@@ -389,7 +389,7 @@ async function main() {
     const online = await requestSummary()
     const onlineRequest = reportRequests().at(-1)
     recordEvidence('report-summary-online.json', online)
-    check('R04', 'The Qwen4 summary uses the explicit local supervision selection, not the ordinary Agent default',
+    check('R04', 'The model summary uses the explicit supervision selection, not the ordinary Agent default',
       { status: 'online', model: 'hive-dispatch-mock/mock-b', requestModel: 'mock-b', summaryNonEmpty: true },
       { status: online.summary.status, model: online.summary.model ? online.summary.model.provider + '/' + online.summary.model.model : null, requestModel: onlineRequest?.body?.model ?? null, summaryChars: online.summary.summary?.length ?? 0 },
       online.summary.status === 'online' && online.summary.model?.model === 'mock-b' && onlineRequest?.body?.model === 'mock-b' && (online.summary.summary ?? '').length > 0)
@@ -431,9 +431,9 @@ async function main() {
     const agentModels = [...new Set(modelRequests().filter(entry => entry.scenario !== 'report').map(entry => entry.model))]
     recordEvidence('report-native-tool-online.json', nativeOnline)
     check('R11', 'The real hive_space_work_report tool runs in a native session turn, authorized by workspace membership, and summarizes with the explicit local model',
-      { toolText: '工作报告 + Qwen4', access: 'workspace', reportModels: ['mock-b'], agentModels: ['mock-a'] },
+      { toolText: '工作报告 + 模型总结', access: 'workspace', reportModels: ['mock-b'], agentModels: ['mock-a'] },
       { textExcerpt: nativeText.slice(0, 300), reportModels, agentModels },
-      nativeText.includes('工作报告 · Alpha 空间') && nativeText.includes('空间授权：绑定工作区成员') && nativeText.includes('Qwen4 总结')
+      nativeText.includes('工作报告 · Alpha 空间') && nativeText.includes('空间授权：绑定工作区成员') && nativeText.includes('模型总结')
         && reportModels.length === 1 && reportModels[0] === 'mock-b' && agentModels.includes('mock-a'))
     await mockControl({ report: 'error' })
     const beforeOffline = reportRequests().length
@@ -452,8 +452,8 @@ async function main() {
     recordEvidence('report-native-tool-wrong-space.json', wrongSpace)
     check('R13', 'A guessed other space id from an authorized session is refused with no statistics and no report-model request',
       { denied: true, noStats: true, newReportRequests: 0 },
-      { textExcerpt: wrongText.slice(0, 200), denied: wrongText.includes('不属于空间'), noStats: !wrongText.includes('工作报告') && !wrongText.includes('Qwen4'), newReportRequests: reportRequests().length - beforeWrongSpace },
-      wrongText.includes('不属于空间') && !wrongText.includes('工作报告') && !wrongText.includes('Qwen4') && reportRequests().length === beforeWrongSpace)
+      { textExcerpt: wrongText.slice(0, 200), denied: wrongText.includes('不属于空间'), noStats: !wrongText.includes('工作报告') && !wrongText.includes('模型总结'), newReportRequests: reportRequests().length - beforeWrongSpace },
+      wrongText.includes('不属于空间') && !wrongText.includes('工作报告') && !wrongText.includes('模型总结') && reportRequests().length === beforeWrongSpace)
     const otherWorkspace = path.join(temp, 'other-workspace')
     fs.mkdirSync(otherWorkspace, { recursive: true })
     const beforeUnaffiliated = reportRequests().length
@@ -462,8 +462,8 @@ async function main() {
     recordEvidence('report-native-tool-unaffiliated.json', unaffiliated)
     check('R14', 'A session outside every workspace bound to the space is refused even with the correct space id',
       { denied: true, noStats: true, newReportRequests: 0 },
-      { textExcerpt: unaffiliatedText.slice(0, 200), denied: unaffiliatedText.includes('不属于空间'), noStats: !unaffiliatedText.includes('工作报告') && !unaffiliatedText.includes('Qwen4'), newReportRequests: reportRequests().length - beforeUnaffiliated },
-      unaffiliatedText.includes('不属于空间') && !unaffiliatedText.includes('工作报告') && !unaffiliatedText.includes('Qwen4') && reportRequests().length === beforeUnaffiliated)
+      { textExcerpt: unaffiliatedText.slice(0, 200), denied: unaffiliatedText.includes('不属于空间'), noStats: !unaffiliatedText.includes('工作报告') && !unaffiliatedText.includes('模型总结'), newReportRequests: reportRequests().length - beforeUnaffiliated },
+      unaffiliatedText.includes('不属于空间') && !unaffiliatedText.includes('工作报告') && !unaffiliatedText.includes('模型总结') && reportRequests().length === beforeUnaffiliated)
     const hostStop = await stopHost(host, '1', timeline)
     host = null
     check('R09', 'Host exits gracefully on SIGTERM', { code: 0 }, hostStop, hostStop.code === 0)

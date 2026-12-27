@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
+import { reviewerLineupOf } from './review-store.js'
 
 export class AdjudicationStoreError extends Error {
   constructor(code, message) {
@@ -46,6 +47,34 @@ const STATUS_FOR_CONCLUSION = Object.freeze({
 const RETURN_OUTCOMES = new Set(['pending', 'accepted', 'observed', 'rejected', 'unknown', 'error'])
 const ACCEPTED_RETURN = new Set(['accepted', 'observed'])
 const HANDOFF_STATUS = new Set(['delivered', 'pending'])
+const BRIEFING_OUTCOMES = new Set(['accepted', 'observed', 'rejected', 'unknown', 'error'])
+const ACCEPTED_BRIEFING = new Set(['accepted', 'observed'])
+
+function validateTrigger(trigger) {
+  if (trigger === undefined) return
+  if (!trigger || typeof trigger !== 'object') invalid('trigger')
+  if (trigger.kind !== 'review-rounds-exhausted') invalid('trigger kind')
+  if (!Number.isSafeInteger(trigger.failedRounds) || trigger.failedRounds < 1) invalid('trigger failed rounds')
+  if (!isNonEmptyString(trigger.candidateCommit)) invalid('trigger candidate')
+  if (!isNonEmptyString(trigger.lastRoundAt)) invalid('trigger time')
+}
+
+function validateBriefings(record) {
+  if (record.briefings === undefined) return
+  if (!Array.isArray(record.briefings)) invalid('briefings')
+  let acceptedIndex = -1
+  record.briefings.forEach((briefing, index) => {
+    if (!briefing || !isNonEmptyString(briefing.at) || !isNonEmptyString(briefing.deliveryId)
+      || briefing.sessionId !== record.adjudicator.sessionId || !BRIEFING_OUTCOMES.has(briefing.outcome)) invalid('briefing receipt')
+    if (briefing.detail !== null && typeof briefing.detail !== 'string') invalid('briefing detail')
+    if (ACCEPTED_BRIEFING.has(briefing.outcome)) {
+      if (acceptedIndex >= 0) invalid('duplicate accepted briefing')
+      acceptedIndex = index
+    }
+  })
+  if (acceptedIndex >= 0 && acceptedIndex !== record.briefings.length - 1) invalid('briefing after acceptance')
+  if (new Set(record.briefings.map(item => item.deliveryId)).size > 1) invalid('briefing delivery key changed')
+}
 
 function validateHandoff(record) {
   if (record.handoff === null) return
@@ -121,6 +150,8 @@ function validateDocument(document) {
     if (record.conclusion !== null && !ADJUDICATION_CONCLUSIONS.includes(record.conclusion)) invalid('conclusion')
     if (record.releaseAuthorized !== false) invalid('release must never be granted by adjudication')
     if (record.mergeAuthorized !== false) invalid('merge authority must never be granted by adjudication')
+    validateTrigger(record.trigger)
+    validateBriefings(record)
     validateItems(record.items)
     validateReturnAttempts(record)
     if (typeof record.evidence !== 'string') invalid('evidence')
@@ -213,20 +244,21 @@ export function openAdjudicationStore(filePath) {
       return matches.length === 0 ? undefined : structuredClone(matches.at(-1))
     },
     /** Open one adjudication for a stopped review; the caller proves lineage. */
-    start({ space, review, adjudicator }) {
+    start({ space, review, adjudicator, trigger = null }) {
       if (!space || !isNonEmptyString(space.id)) throw new AdjudicationStoreError('SPACE_REQUIRED', '缺少空间。')
       if (!review || !isNonEmptyString(review.id)) throw new AdjudicationStoreError('REVIEW_REQUIRED', '缺少审查登记。')
       if (review.spaceId !== space.id) throw new AdjudicationStoreError('SPACE_MISMATCH', '审查登记不属于该空间。')
       if (review.status !== 'adjudication-required') throw new AdjudicationStoreError('ADJUDICATION_NOT_REQUIRED', `审查状态为 ${review.status}，只有初审与三轮修复复审均未通过、循环停止后才能裁定。`)
       if (!adjudicator || !isNonEmptyString(adjudicator.sessionId)) throw new AdjudicationStoreError('ADJUDICATOR_REQUIRED', '必须指定独立裁定者会话。')
-      if (adjudicator.sessionId === review.executorSessionId || adjudicator.sessionId === review.reviewer.sessionId) {
-        throw new AdjudicationStoreError('ADJUDICATOR_NOT_INDEPENDENT', '裁定者不能是原执行会话或原审查会话。')
+      if (adjudicator.sessionId === review.executorSessionId || reviewerLineupOf(review).includes(adjudicator.sessionId)) {
+        throw new AdjudicationStoreError('ADJUDICATOR_NOT_INDEPENDENT', '裁定者不能是原执行会话或任何历任/现任审查会话。')
       }
       const active = document.adjudications.find(item => item.reviewId === review.id && item.status === 'in-progress')
       if (active) throw new AdjudicationStoreError('ADJUDICATION_ALREADY_ACTIVE', `审查 ${review.id} 已有进行中的裁定 ${active.id}。`)
       const decided = document.adjudications.find(item => item.reviewId === review.id && item.status !== 'in-progress' && item.status !== 'undecidable')
       if (decided) throw new AdjudicationStoreError('ADJUDICATION_ALREADY_CONCLUDED', `审查 ${review.id} 已有终局裁定 ${decided.id}（${decided.conclusion}），不得重复裁定或重置。`)
       const now = new Date().toISOString()
+      validateTrigger(trigger ?? undefined)
       const record = {
         id: `adjudication-${randomUUID()}`,
         spaceId: space.id,
@@ -246,6 +278,8 @@ export function openAdjudicationStore(filePath) {
         delivery: null,
         routedTo: null,
         handoff: null,
+        ...(trigger ? { trigger: structuredClone(trigger) } : {}),
+        briefings: [],
         releaseAuthorized: false,
         mergeAuthorized: false,
         createdAt: now,
@@ -255,6 +289,30 @@ export function openAdjudicationStore(filePath) {
       next.adjudications.push(record)
       commit(next)
       return structuredClone(record)
+    },
+    /**
+     * Record one native briefing outcome for the registered adjudicator. Only
+     * accepted/observed settles delivery; unknown, rejected and error attempts
+     * stay as evidence so the same stable key can be probed or retried without
+     * creating another adjudicator or starting a second adjudication.
+     */
+    recordBriefing(id, { deliveryId, sessionId, outcome, detail = null }) {
+      const existing = byId(id)
+      if (existing.status !== 'in-progress') throw new AdjudicationStoreError('ADJUDICATION_NOT_IN_PROGRESS', `裁定 ${id} 当前状态为 ${existing.status}，不能登记仲裁简报回执。`)
+      if (sessionId !== existing.adjudicator.sessionId) throw new AdjudicationStoreError('BRIEFING_NOT_TO_ADJUDICATOR', `仲裁简报只能交给登记的独立仲裁者 ${existing.adjudicator.sessionId}，实际 ${sessionId}。`)
+      if (!isNonEmptyString(deliveryId)) throw new AdjudicationStoreError('DELIVERY_REQUIRED', '缺仲裁简报投递的稳定键。')
+      if (!BRIEFING_OUTCOMES.has(outcome)) throw new AdjudicationStoreError('INVALID_BRIEFING_OUTCOME', `未知的仲裁简报投递结果：${outcome}`)
+      const prior = existing.briefings?.at(-1)
+      if (prior?.deliveryId && prior.deliveryId !== deliveryId) throw new AdjudicationStoreError('BRIEFING_DELIVERY_KEY_MISMATCH', `本次裁定已使用稳定键 ${prior.deliveryId}，不能改用 ${deliveryId}。`)
+      if (prior && ACCEPTED_BRIEFING.has(prior.outcome)) throw new AdjudicationStoreError('BRIEFING_ALREADY_ACCEPTED', `仲裁简报已按 ${prior.deliveryId} 被原生回执接受；同一稳定键不再重送。`)
+      const now = new Date().toISOString()
+      const next = structuredClone(document)
+      const target = next.adjudications.find(item => item.id === id)
+      if (!Array.isArray(target.briefings)) target.briefings = []
+      target.briefings.push({ at: now, deliveryId, sessionId, outcome, detail })
+      target.updatedAt = now
+      commit(next)
+      return structuredClone(next.adjudications.find(item => item.id === id))
     },
     /** Record one native return-delivery outcome; only accepted/observed can settle, and the stable key never changes. */
     recordReturnAttempt(id, { deliveryId, sessionId, outcome, detail = null }) {

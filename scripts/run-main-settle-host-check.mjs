@@ -3,9 +3,8 @@
 //
 // Boots the real installed DSH Host against a throwaway profile with the REAL
 // production dsh-ghost-hive plugin (its hive_approve_main_delivery tool is the entry
-// under test), a tiny control probe and a loopback mock model. Two real bare remotes
-// stand in for GitHub (coordination repo service hosting the main issue + business
-// repo other), and a strict synthetic gh only answers the read-only account check.
+// under test), a control probe and a loopback model. The coordination repository
+// and two business repositories use temporary bare remotes and a synthetic gh.
 // The production ledgers (spaces/intakes/final-candidates) are imported into the
 // isolated state dir, then native user turns drive the production tool: one real
 // per-repo approval, plus ordinary discussion / wrong space / unapproved repo which
@@ -30,6 +29,8 @@ import { openReviewStore, REVIEW_AXES } from '../plugin/dsh-ghost-hive/lib/revie
 import { openCleanupStore } from '../plugin/dsh-ghost-hive/lib/cleanup-store.js'
 import { planFingerprintOf } from '../plugin/dsh-ghost-hive/lib/main-settle.js'
 import { prepareIssueWorktree } from '../plugin/dsh-ghost-hive/lib/worktree.js'
+import { openWorkRecordStore } from '../plugin/dsh-ghost-hive/lib/work-record/store.js'
+import { openJointSource } from '../plugin/dsh-ghost-hive/lib/joint-source.js'
 import { planDeliveredCleanup, reclaimDeliveredResources, summarizeCleanupPlan } from '../plugin/dsh-ghost-hive/lib/cleanup.js'
 
 const execFileAsync = promisify(execFile)
@@ -43,6 +44,7 @@ const PROFILE = 'hive-main-settle-host'
 const OWNER = 'acme-org'
 const REPO_NAME = 'service'
 const BUSINESS_REPO = 'other'
+const COORD = 'coord'
 const ISSUE_NUMBER = 60
 const TARGET = 'main'
 const CANDIDATE_BRANCH = 'dev-acme--org-service-60-final'
@@ -377,6 +379,11 @@ async function clickByText(browser, text, role = 'button') {
     found = snap.split('\n').find(line => line.includes(role + ' "') && line.includes(text) && !line.includes('disabled')) ?? null
     return found
   })
+  if (role === 'tab') {
+    await browser.raw(['focus', '@' + refOf(found)])
+    await browser.raw(['press', 'Enter'])
+    return
+  }
   await browser.click(refOf(found))
 }
 
@@ -490,7 +497,7 @@ async function runIsolatedCleanupReclaim({ root, check, record }) {
   fs.mkdirSync(isoRoot, { recursive: true })
   const home = await isoFixture(isoRoot, 'service')
   const biz = await isoFixture(isoRoot, 'other')
-  const space = { id: 'space-iso-cleanup', name: '隔离清理模块空间', homeRepoMode: true, homeRepo: isoBinding(home), businessRepos: [isoBinding(biz)] }
+  const space = { id: 'space-iso-cleanup', name: '隔离清理模块空间', multiRepoMode: true, coordinationRepo: isoBinding(home), businessRepos: [isoBinding(biz)] }
   const mainKey = home.repoKey
   const plan = { items: [
     { role: 'root', included: true, cancelled: false, key: mainKey + '#20', repoKey: mainKey },
@@ -707,6 +714,7 @@ async function main() {
       await git(checkout, ['config', 'user.name', 'Hive Test'], process.env)
       return { remote, checkout: fs.realpathSync(checkout) }
     }
+    const coord = await seedRepository(COORD, {})
     const service = await seedRepository('service', { 'module.js': 'export const service = true\n' })
     const other = await seedRepository('other', { 'other.js': 'export const other = true\n' })
     const deliver = path.join(temp, 'deliver');
@@ -737,11 +745,9 @@ async function main() {
       nextEventId: 1,
     }, null, 2) + '\n', { mode: 0o600 })
     fs.writeFileSync(ghIssueStorePath, JSON.stringify({
-      issues: [{
-        repo: REPO_NAME, number: ISSUE_NUMBER, state: 'open',
-        title: '工单 github.com/' + OWNER + '/' + REPO_NAME + '#' + ISSUE_NUMBER,
-        closedAt: null, events: [],
-      }],
+      issues: [[COORD, ISSUE_NUMBER], [REPO_NAME, 61], [BUSINESS_REPO, 71]].map(([repo, number]) => ({
+        repo, number, state: 'open', title: '工单 github.com/' + OWNER + '/' + repo + '#' + number, closedAt: null, events: [],
+      })),
       nextEventId: 1,
     }, null, 2) + '\n', { mode: 0o600 })
 
@@ -750,7 +756,7 @@ async function main() {
     const controlPath = path.join(stateDir, 'control.json')
     const mockKey = 'main-settle-' + crypto.randomBytes(12).toString('hex')
     const hostEnv = {
-      ...process.env,
+      LANG: process.env.LANG ?? 'en_US.UTF-8', GIT_ALLOW_PROTOCOL: 'file',
       HOME: userHome,
       DSH_HOME: dshHome,
       DSH_PROFILE: PROFILE,
@@ -759,8 +765,8 @@ async function main() {
       HIVE_FAKE_GH_LOG: ghLogPath,
       HIVE_FAKE_GH_STORE: ghStorePath,
       HIVE_FAKE_GH_ISSUE_STORE: ghIssueStorePath,
-      HIVE_FAKE_GH_BARE_MAP: JSON.stringify({ [REPO_NAME]: service.remote, [BUSINESS_REPO]: other.remote }),
-      HIVE_FAKE_GIT_REMOTE_MAP: JSON.stringify({ [serviceRemoteUrl]: service.remote, [otherRemoteUrl]: other.remote }),
+      HIVE_FAKE_GH_BARE_MAP: JSON.stringify({ [COORD]: coord.remote, [REPO_NAME]: service.remote, [BUSINESS_REPO]: other.remote }),
+      HIVE_FAKE_GIT_REMOTE_MAP: JSON.stringify({ ['https://github.com/' + OWNER + '/' + COORD + '.git']: coord.remote, [serviceRemoteUrl]: service.remote, [otherRemoteUrl]: other.remote }),
       HIVE_FAKE_GIT_LOG: gitLogPath,
       HIVE_MAIN_SETTLE_MOCK_KEY: mockKey,
       DSH_TELEMETRY_MODE: 'DISABLED',
@@ -823,7 +829,8 @@ async function main() {
       '- id: hive-main-settle-probe',
       '  config:',
       '    stateDir: ' + JSON.stringify(stateDir),
-      '    workspacePath: ' + JSON.stringify(service.checkout),
+      '    workspacePath: ' + JSON.stringify(coord.checkout),
+      '    servicePath: ' + JSON.stringify(service.checkout),
       '    businessWorkspacePath: ' + JSON.stringify(other.checkout),
       '- insert:',
       '    - id: llm-pi-ai-hive-main-settle-mock',
@@ -843,7 +850,9 @@ async function main() {
       '            reasoningEfforts: false',
       '',
     ].join('\n')
-    fs.writeFileSync(overlayPath, overlay, { mode: 0o600 })
+    // Bootstrapping native workspaces is a separate fixture. Its shutdown must not disable the fresh delivery space.
+    const armOverlay = overlay.replace(JSON.stringify(stateDir), JSON.stringify(path.join(temp, 'bootstrap-hive-state')))
+    fs.writeFileSync(overlayPath, armOverlay, { mode: 0o600 })
 
     mark('boot 1: real isolated DSH Host (production plugin + probe + loopback model) to create native workspaces/session')
     host = await startHost({ workspace: service.checkout, overlayPath, webPort: await getFreePort(), hostEnv, rawDir, controlPath, label: 'arm' })
@@ -854,25 +863,27 @@ async function main() {
     record('host-stop-arm.json', stopArm)
     host = null
     if (stopArm.code !== 0) throw new Error('arm host did not exit cleanly: ' + JSON.stringify(stopArm))
+    fs.writeFileSync(overlayPath, overlay, { mode: 0o600 })
 
     mark('import production ledgers into the isolated state dir (spaces/intakes/final-candidates)')
     const hiveStore = openHiveStore(path.join(stateDir, 'spaces.json'))
-    const spaceCreated = hiveStore.createSpace({ name: 'Host Main Settle Space', homeRepoMode: true })
+    const spaceCreated = hiveStore.createSpace({ name: 'Host Main Settle Space', multiRepoMode: true })
     const facts = (repoName, root) => ({
       repoName, gitRoot: root,
       remote: { name: 'origin', url: 'https://github.com/' + OWNER + '/' + repoName + '.git', host: 'github.com', owner: OWNER, repo: repoName },
       account: { status: 'verified', login: 'alice', host: 'github.com' },
       devBranch: { name: TARGET, source: 'local', ref: 'refs/heads/' + TARGET, remote: null },
     })
-    hiveStore.enableHomeRepo({ spaceId: spaceCreated.id, workspace: { id: armed.homeWorkspaceId, path: service.checkout, title: 'service checkout' }, repoFacts: facts(REPO_NAME, service.checkout) })
+    hiveStore.enableMultiRepo({ spaceId: spaceCreated.id, workspace: { id: armed.coordinationWorkspaceId, path: coord.checkout, title: 'coord checkout' }, repoFacts: facts(COORD, coord.checkout) })
+    hiveStore.bindWorkspace({ spaceId: spaceCreated.id, workspace: { id: armed.serviceWorkspaceId, path: service.checkout, title: 'service checkout' }, repoFacts: facts(REPO_NAME, service.checkout) })
     hiveStore.bindWorkspace({ spaceId: spaceCreated.id, workspace: { id: armed.businessWorkspaceId, path: other.checkout, title: 'other checkout' }, repoFacts: facts(BUSINESS_REPO, other.checkout) })
     const space = hiveStore.getSpace(spaceCreated.id)
-    const refOf = (repoName, number) => ({ repoKey: 'github.com/' + OWNER + '/' + repoName, host: 'github.com', owner: OWNER, repo: repoName, number, key: 'github.com/' + OWNER + '/' + repoName + '#' + number, url: 'https://github.com/' + OWNER + '/' + repoName + '/issues/' + number })
-    const factsOf = ref => ({ url: ref.url, title: '工单 ' + ref.key, state: 'OPEN', labels: [], bodyExcerpt: '', bodyTruncated: false, updatedAt: new Date().toISOString() })
+    const fixtureRef = (repoName, number) => ({ repoKey: 'github.com/' + OWNER + '/' + repoName, host: 'github.com', owner: OWNER, repo: repoName, number, key: 'github.com/' + OWNER + '/' + repoName + '#' + number, url: 'https://github.com/' + OWNER + '/' + repoName + '/issues/' + number })
+    const factsOf = ref => ({ url: ref.url, title: '工单 ' + ref.key, state: 'OPEN', labels: [], bodyExcerpt: '实现各自独立的功能。', bodyTruncated: false, updatedAt: new Date().toISOString() })
     const itemOf = (ref, role) => ({ key: ref.key, repoKey: ref.repoKey, owner: ref.owner, repo: ref.repo, number: ref.number, relation: role, title: '工单 ' + ref.key, state: 'OPEN', url: ref.url, ownerIdentity: null, role, included: true, readiness: null, missing: [], reason: null, dependencies: [], dependenciesMissing: [], executableScope: null })
-    const rootRef = refOf(REPO_NAME, ISSUE_NUMBER)
-    const childService = refOf(REPO_NAME, 61)
-    const childOther = refOf(BUSINESS_REPO, 71)
+    const rootRef = fixtureRef(COORD, ISSUE_NUMBER)
+    const childService = fixtureRef(REPO_NAME, 61)
+    const childOther = fixtureRef(BUSINESS_REPO, 71)
     const rootItem = itemOf(rootRef, 'root')
     const serviceItem = itemOf(childService, 'child')
     const otherItem = itemOf(childOther, 'child')
@@ -901,7 +912,7 @@ async function main() {
     })
     const candidateStore = openFinalCandidateStore(path.join(stateDir, 'final-candidates.json'))
     const seededCandidate = candidateStore.register({
-      spaceId: space.id, mainKey: rootRef.repoKey, mainNumber: ISSUE_NUMBER, repoKey: rootRef.repoKey,
+      spaceId: space.id, mainKey: rootRef.repoKey, mainNumber: ISSUE_NUMBER, repoKey: childService.repoKey,
       host: 'github.com', owner: OWNER, repo: REPO_NAME,
       iterationId: 'iteration-fixture', integrationBranch: 'dev-acme--org-service-60', headBranch: CANDIDATE_BRANCH, targetBranch: TARGET,
       headCommit: candidateHead, integrationHead: candidateHead, targetBaseCommit: targetTip, targetTip,
@@ -921,12 +932,21 @@ async function main() {
       planFingerprint: 'fixture', lastError: null, attempts: 1, lastWritePhase: null,
     }).record
 
+    // Synthetic preconditions only. Approval, merge and close run through registered tools.
+    const work = openWorkRecordStore(path.join(stateDir, 'work-records.json'))
+    for (const [index, node] of ['execution', 'review'].entries()) {
+      work.save({ workKey: 'wr-000000000000000' + (index + 1), spaceId: space.id, issueKey: childService.key, ref: childService,
+        node, role: node === 'review' ? 'reviewer' : 'executor', kind: node, status: 'verified',
+        title: 'Fixture ' + node, summary: candidateHead, markdown: 'ghost-hive-work-record v1 issue=' + childService.key + '\n' + node + ' ' + candidateHead })
+    }
+    openJointSource({ agreementsFile: path.join(stateDir, 'joint-agreements.json'), evidenceFile: path.join(stateDir, 'joint-evidence.json') })
+      .declareNoJoint({ spaceId: space.id, mainKey: rootRef.repoKey, mainNumber: ISSUE_NUMBER, reason: 'Independent fixture repositories with no shared changes' })
     mark('boot 2: same isolated Host reads the imported ledgers; production tools drive the native turns')
     host = await startHost({ workspace: service.checkout, overlayPath, webPort: await getFreePort(), hostEnv, rawDir, controlPath, label: 'drive' })
     const prompt = text => api(host.control, 'POST', '/prompt', { sessionId: armed.mainSessionId, text })
     const status = () => api(host.control, 'GET', '/status')
     const mockRequests = () => (fs.existsSync(mockLog) ? fs.readFileSync(mockLog, 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line)) : [])
-    const successText = '批准交付 main=' + rootRef.key + ' repo=' + rootRef.repoKey + ' candidate=' + candidateHead
+    const successText = '批准交付 main=' + rootRef.key + ' repo=' + childService.repoKey + ' candidate=' + candidateHead
 
     if (args.browser) {
       mark('browser: inbox delivery authorization entry (own background tab)')
@@ -936,7 +956,9 @@ async function main() {
       await browser.raw(['set', 'media', 'light'])
       await dismissPreview(browser)
       await clickByText(browser, '项目空间')
-      await sleep(500)
+      await waitUntil('project panel', async () => (await browser.snapshot()).includes('收件箱'))
+      const skip = (await browser.snapshot()).split('\n').find(line => line.includes('button "跳过，稍后再补"') && !line.includes('disabled'))
+      if (skip) { await browser.click(refOf(skip)); await sleep(600) }
       await clickByText(browser, '收件箱', 'tab')
       let body = null
       await waitUntil('delivery authorization card', async () => {
@@ -951,9 +973,9 @@ async function main() {
       // Put pre-existing user text in the manager draft, then prepare the exact approval from the inbox.
       await clickByText(browser, '打开总管会话')
       await sleep(1000)
-      let box = null
-      await waitUntil('manager composer', async () => { const snap = await browser.snapshot(); box = snap.split('\n').find(line => line.includes('textbox')) ?? null; return box })
-      await browser.fill(refOf(box), '请保留这段旧文字')
+      const composer = 'textarea:visible, [contenteditable="true"]:visible'
+      await browser.raw(['fill', composer, '请保留这段旧文字'])
+      await waitUntil('existing manager draft', async () => (await draftText(browser)).includes('请保留这段旧文字'), 4000)
       await clickByText(browser, '项目空间')
       await sleep(400)
       await clickByText(browser, '收件箱', 'tab')
@@ -966,9 +988,8 @@ async function main() {
       check('H10', '仅点“准备批准草稿”只把精确指令追加到原草稿并保留旧文字，不自动发送；零授权零合入', 'draft appended; ledger unchanged',
         { keepsOld: appended.includes('请保留这段旧文字'), hasCommand: appended.includes(successText), gh: ghAfterDraft, deliveries: deliveriesAfterDraft },
         appended.includes('请保留这段旧文字') && appended.includes(successText) && ghAfterDraft === ghBeforeRead && deliveriesAfterDraft === 0)
-      const composerNow = (await browser.snapshot()).split('\n').find(line => line.includes('textbox'))
-      if (composerNow) await browser.fill(refOf(composerNow), '')
       await browser.screenshot(path.join(rawDir, 'inbox-delivery-card.png'))
+      await browser.raw(['fill', composer, ''])
       await browser.close()
       browser = null
     }
@@ -1016,7 +1037,7 @@ async function main() {
       const worktreeRecords = before.worktrees ? JSON.parse(before.worktrees).worktrees : []
       const worktreeState = worktreeRecords.map(item => ({ id: item.id, path: item.path, exists: fs.existsSync(item.path) }))
       const deliveriesBefore = (await status()).deliveries.length
-      const previewTurn = await prompt('预览清理 main=' + OWNER + '/' + REPO_NAME + '#' + ISSUE_NUMBER)
+      const previewTurn = await prompt('预览清理 main=' + OWNER + '/' + COORD + '#' + ISSUE_NUMBER)
       record('prompt-cleanup-preview.json', previewTurn)
       const previewText = JSON.stringify(previewTurn)
       const after = await status()
@@ -1048,7 +1069,7 @@ async function main() {
 
     if (!args.cleanupPreview) {
     mark('same-host delivery chain: refuse unapproved B, deliver approved A, verify bare remotes & main stays OPEN')
-    const unapprovedDeliver = await prompt('hive_deliver_main_delivery main=' + OWNER + '/' + REPO_NAME + '#' + ISSUE_NUMBER + ' repo=' + otherItem.repoKey)
+    const unapprovedDeliver = await prompt('hive_deliver_main_delivery main=' + OWNER + '/' + COORD + '#' + ISSUE_NUMBER + ' repo=' + otherItem.repoKey)
     record('prompt-deliver-unapproved-b.json', unapprovedDeliver)
     const otherAfterRefuse = await git(other.remote, ['rev-parse', TARGET], process.env)
     check('H11', '未批准 B 仓在同 Host 调交付工具被拒（APPROVAL_REQUIRED），B 裸仓与 gh merge 零写', 'refused, B unchanged',
@@ -1057,7 +1078,7 @@ async function main() {
       && JSON.stringify(unapprovedDeliver.toolEvents).includes('没有用户明确批准'))
 
     const inboxBeforeDeliver = readDeliveryProjection()
-    const serviceInboxBefore = inboxBeforeDeliver.items.find(item => item.repoKey === rootRef.repoKey)
+    const serviceInboxBefore = inboxBeforeDeliver.items.find(item => item.repoKey === childService.repoKey)
     const deliverHint = serviceInboxBefore?.deliverHint ?? null
     const deliverMatch = deliverHint ? /^hive_deliver_main_delivery\s+main=(\S+)\s+repo=(\S+)$/.exec(deliverHint) : null
     const deliverRefParsed = deliverMatch ? parseIssueReference(deliverMatch[1]) : null
@@ -1067,7 +1088,7 @@ async function main() {
     const deliverA = await prompt(deliverHint)
     record('prompt-deliver-a.json', deliverA)
     const deliveriesAfterA = openMainSettleStore(path.join(stateDir, 'main-settles.json')).list()
-    const recordA = deliveriesAfterA.find(item => item.repoKey === rootRef.repoKey) ?? null
+    const recordA = deliveriesAfterA.find(item => item.repoKey === childService.repoKey) ?? null
     const serviceMainAfter = await git(service.remote, ['rev-parse', TARGET], process.env)
     const serviceParents = (await execFileAsync('git', ['-C', service.remote, 'rev-parse', serviceMainAfter + '^1', serviceMainAfter + '^2'], { env: process.env, maxBuffer: 64 * 1024 })).stdout.trim().split('\n')
     const featureBlob = await execChecked('/usr/bin/git', ['-C', service.remote, 'cat-file', '-e', serviceMainAfter + ':feature.js'], { env: process.env })
@@ -1089,7 +1110,7 @@ async function main() {
       && ghMerges.length === 1 && ghMerges[0].repo === REPO_NAME && ghMerges[0].number === 1000 && ghMerges[0].sha === candidateHead && ghMerges[0].base === TARGET
       && ghCloses.length === 0 && gitRejected.length === 0)
 
-    const settlePartial = await prompt('hive_settle_main_issue main=' + OWNER + '/' + REPO_NAME + '#' + ISSUE_NUMBER)
+    const settlePartial = await prompt('hive_settle_main_issue main=' + OWNER + '/' + COORD + '#' + ISSUE_NUMBER)
     record('prompt-settle-partial.json', settlePartial)
     const summaryAfter = openMainSettleStore(path.join(stateDir, 'main-settles.json')).getSummary({ spaceId: space.id, mainKey: rootRef.repoKey, mainNumber: ISSUE_NUMBER })
     const issueDocAfter = readIssueStore()
@@ -1102,7 +1123,7 @@ async function main() {
 
     const inboxAfterDeliver = readDeliveryProjection()
     record('inbox-delivery-after.json', inboxAfterDeliver)
-    const serviceInboxAfter = inboxAfterDeliver.items.find(item => item.repoKey === rootRef.repoKey)
+    const serviceInboxAfter = inboxAfterDeliver.items.find(item => item.repoKey === childService.repoKey)
     const otherInboxAfter = inboxAfterDeliver.items.find(item => item.repoKey === otherItem.repoKey)
     check('H14', '交付后收件箱投影：A 显示受审=批准=candidateHead、实际合入=mergeCommit 且不再给批准/交付命令，B 仍 missing-candidate', 'read-only exact versions after delivery',
       { service: { status: serviceInboxAfter?.status, reviewed: serviceInboxAfter?.reviewedVersion, approved: serviceInboxAfter?.approvedVersion, delivered: serviceInboxAfter?.deliveredVersion, canApprove: serviceInboxAfter?.canApprove, canDeliver: serviceInboxAfter?.canDeliver }, other: { status: otherInboxAfter?.status, command: otherInboxAfter?.approvalCommand, hint: otherInboxAfter?.deliverHint } },

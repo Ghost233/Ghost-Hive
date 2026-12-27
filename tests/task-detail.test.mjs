@@ -11,7 +11,7 @@ function spaceOf(overrides = {}) {
   return {
     id: 'space-a',
     name: 'Alpha 空间',
-    homeRepoMode: false,
+    multiRepoMode: false,
     repo: {
       workspaceId: 'ws-alpha',
       workspacePath: '/tmp/ws/alpha',

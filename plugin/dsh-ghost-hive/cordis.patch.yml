@@ -2,3 +2,5 @@
     - id: dsh-ghost-hive
       name: 'dsh-ghost-hive'
       config: {}
+    - id: auxiliary-model-hive-authorization
+      name: '@deepseek-ai/dsh-auxiliary-model/slot'

@@ -32,7 +32,7 @@ test('createSpace validates names and creates an unbound single-repo space', () 
   const space = store.createSpace({ name: '  个人项目  ' })
   assert.match(space.id, /^space-[0-9a-f-]{36}$/)
   assert.equal(space.name, '个人项目')
-  assert.equal(space.homeRepoMode, false)
+  assert.equal(space.multiRepoMode, false)
   assert.equal(space.repo, null)
   assert.deepEqual(store.listSpaces().map(item => item.id), [space.id])
   fs.rmSync(root, { recursive: true, force: true })
@@ -114,8 +114,8 @@ test('corrupt or duplicate persisted bindings fail closed on load', () => {
   fs.writeFileSync(file, JSON.stringify({
     version: 1,
     spaces: [
-      { id: 'space-a', name: 'A', homeRepoMode: false, createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z', repo: { workspaceId: 'ws-1', workspacePath: '/repo', owner: { id: 'owner-a', sessionId: null } } },
-      { id: 'space-b', name: 'B', homeRepoMode: false, createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z', repo: { workspaceId: 'ws-1', workspacePath: '/repo', owner: { id: 'owner-b', sessionId: null } } },
+      { id: 'space-a', name: 'A', multiRepoMode: false, createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z', repo: { workspaceId: 'ws-1', workspacePath: '/repo', owner: { id: 'owner-a', sessionId: null } } },
+      { id: 'space-b', name: 'B', multiRepoMode: false, createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z', repo: { workspaceId: 'ws-1', workspacePath: '/repo', owner: { id: 'owner-b', sessionId: null } } },
     ],
   }))
   assert.throws(() => openHiveStore(file), /duplicate workspace binding/)
@@ -128,7 +128,7 @@ test('createSpace and updateSpace persist icon, color and name without touching 
   const legacy = {
     version: 1,
     spaces: [{
-      id: 'space-legacy', name: 'Legacy', homeRepoMode: false, createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z',
+      id: 'space-legacy', name: 'Legacy', multiRepoMode: false, createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z',
       repo: { workspaceId: 'ws-legacy', workspacePath: path.join(root, 'legacy'), repoName: 'service', displayName: 'service', remote: null, account: { status: 'unknown' }, devBranch: { name: 'dev', source: 'local', ref: 'refs/heads/dev' }, owner: { id: 'owner-legacy', role: 'repo-owner', displayName: 'service 仓库负责人', sessionId: null }, boundAt: '2026-01-01T00:00:00.000Z' },
     }],
   }
@@ -148,7 +148,7 @@ test('createSpace and updateSpace persist icon, color and name without touching 
   assert.throws(() => store.updateSpace({ spaceId: 'space-legacy', color: 'red' }), e => e.code === 'INVALID_SPACE_COLOR')
   assert.throws(() => store.updateSpace({ spaceId: 'space-legacy', name: '  ' }), e => e.code === 'INVALID_DISPLAY_NAME')
 
-  const created = store.createSpace({ name: 'Styled', homeRepoMode: true, icon: 'layers', color: '#7c3aed' })
+  const created = store.createSpace({ name: 'Styled', multiRepoMode: true, icon: 'layers', color: '#7c3aed' })
   assert.equal(created.icon, 'layers')
   assert.equal(created.color, '#7c3aed')
   assert.equal(openHiveStore(file).getSpace(created.id).icon, 'layers')
@@ -175,10 +175,10 @@ test('an invalid display name aborts the binding commit, and a valid retry binds
 test('updateRepository edits displayName and devBranch while preserving owner identity, remote, account and workspace', () => {
   const root = tempDir()
   const store = openHiveStore(path.join(root, 'spaces.json'))
-  const space = store.createSpace({ name: 'Multi', homeRepoMode: true })
+  const space = store.createSpace({ name: 'Multi', multiRepoMode: true })
   const ws = workspace('ws-1', path.join(root, 'coord'))
-  store.enableHomeRepo({ spaceId: space.id, workspace: ws, repoFacts: repoFacts() })
-  const before = store.getSpace(space.id).homeRepo
+  store.enableMultiRepo({ spaceId: space.id, workspace: ws, repoFacts: repoFacts() })
+  const before = store.getSpace(space.id).coordinationRepo
   const result = store.updateRepository({
     spaceId: space.id,
     workspaceId: 'ws-1',

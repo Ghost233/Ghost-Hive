@@ -19,7 +19,7 @@ const BETA = 'github.com/acme-org/service-beta'
 
 // 可信总管主会话夹具：#55 规则 = 同一空间唯一已登记主会话，且仍在该空间所属工作区内。
 function managerFixtures({ spaceId = 'space-alpha', mainSessionId = 'session-manager', workspaceId = 'ws-alpha', extraIntakes = [] } = {}) {
-  const space = { id: spaceId, name: 'Alpha 空间', homeRepoMode: false, repo: { workspaceId } }
+  const space = { id: spaceId, name: 'Alpha 空间', multiRepoMode: false, repo: { workspaceId } }
   return {
     store: { getSpace: id => (id === spaceId ? space : undefined) },
     workspaceRegistry: { list: () => [{ id: workspaceId, sessionIds: [mainSessionId] }] },
@@ -293,7 +293,7 @@ test('a reminder target is intercepted when the main session is not unique or le
     const executionStore = openExecutionStore(path.join(root, 'executions.json'))
     const { injected, agent } = collector()
     const fixtures = managerFixtures({ workspaceId: 'ws-other-space' })
-    const foreignStore = { getSpace: () => ({ id: 'space-alpha', name: 'Alpha 空间', homeRepoMode: true, homeRepo: { workspaceId: 'ws-alpha' }, businessRepos: [{ workspaceId: 'ws-other-space' }] }) }
+    const foreignStore = { getSpace: () => ({ id: 'space-alpha', name: 'Alpha 空间', multiRepoMode: true, coordinationRepo: { workspaceId: 'ws-alpha' }, businessRepos: [{ workspaceId: 'ws-other-space' }] }) }
     const ctx = { get: name => (name === 'agents' ? { get: () => agent } : name === 'workspaceRegistry' ? fixtures.workspaceRegistry : null) }
     const service = createReminderService({ ctx, stateDir: root, intakeStore, executionStore, store: foreignStore })
     await service.scan()
@@ -354,8 +354,8 @@ const SHA_B1 = 'c'.repeat(40)
 function deliverySpace() {
   const binding = (repo, branch) => ({ workspaceId: 'ws-' + repo, devBranch: { name: branch }, remote: { host: 'github.com', owner: 'acme-org', repo } })
   return {
-    id: 'space-alpha', name: 'Alpha 空间', homeRepoMode: true,
-    homeRepo: binding('service', 'main'), businessRepos: [binding('other', 'dev')],
+    id: 'space-alpha', name: 'Alpha 空间', multiRepoMode: true,
+    coordinationRepo: binding('service', 'main'), businessRepos: [binding('other', 'dev')],
   }
 }
 

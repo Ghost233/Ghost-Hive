@@ -21,8 +21,8 @@ function remoteCalls(calls) { return calls.readPr + calls.readIssue + calls.auth
 
 function makeSpace() {
   return {
-    id: 'space-1', name: 'T88 space', homeRepoMode: true,
-    homeRepo: {
+    id: 'space-1', name: 'T88 space', multiRepoMode: true,
+    coordinationRepo: {
       workspaceId: 'ws-1', workspacePath: '/tmp/t88-ws-a',
       remote: { name: 'origin', url: MAIN_URL + '.git', host: 'github.com', owner: 'Ghost233', repo: 'fixture-receipt-test' },
       account: { status: 'verified', login: 'Ghost233', host: 'github.com' }, devBranch: { name: 't77-rr-target-dev' },
@@ -37,9 +37,13 @@ function makeSpace() {
 
 function makeTrusted(num, childKeys = []) {
   const items = [{ key: MAIN_KEY + '#' + num, role: 'root', included: true, cancelled: false, repoKey: MAIN_KEY }, ...childKeys.map(k => ({ key: k, role: 'child', included: true, cancelled: false, repoKey: MAIN_KEY }))]
+  const title = 'T77 main ' + num
+  const body = '完成后需要正式合入，不要求发布或部署。'
   return {
     repoKey: MAIN_KEY, number: num, owner: 'Ghost233', repo: 'fixture-receipt-test',
-    spaceId: 'space-1', mainSessionId: 'sess-mgr-1', issueState: 'OPEN', title: 'T77 main ' + num, url: MAIN_URL + '/issues/' + num,
+    spaceId: 'space-1', mainSessionId: 'sess-mgr-1', issueState: 'OPEN', title, url: MAIN_URL + '/issues/' + num,
+    bodyExcerpt: body, bodyTruncated: false,
+    baseline: { version: 1, capturedAt: NOW, title, body, bodyTruncated: false, state: 'OPEN', labels: [], subIssues: [] },
     takeover: { state: 'taken-over' }, plan: { version: 1, truncated: false, ignored: [], items },
   }
 }
@@ -116,6 +120,14 @@ function baseHarness() {
     events: { 29: [{ id: '6000', event: 'labeled', actor: 'Ghost233', at: '2026-12-22T14:30:00Z' }, { id: '6001', event: 'closed', actor: 'Ghost233', at: '2026-12-22T14:33:08Z' }], 27: [] },
     eventsThrow: false,
   }
+  const intakeByNumber = new Map()
+  for (const item of [t25, t27, t29].flatMap(t => t.plan.items)) {
+    const n = Number(String(item.key).split('#').pop())
+    const known = { 25: t25, 27: t27, 29: t29 }[n]
+    const title = known ? known.title : 'T77 item ' + n
+    const body = '完成后需要正式合入，不要求发布或部署。'
+    intakeByNumber.set(n, { repoKey: item.repoKey, number: n, title, url: MAIN_URL + '/issues/' + n, bodyExcerpt: body, bodyTruncated: false, baseline: { version: 1, capturedAt: NOW, title, body, bodyTruncated: false, state: 'OPEN', labels: [], subIssues: [] } })
+  }
   const deps = {
     executionStore: { list: () => executions, getByIssue: () => null },
     worktreeStore: { list: () => [] },
@@ -123,7 +135,7 @@ function baseHarness() {
     sessionController: { list: async () => ({ items: [] }) },
     store: { getSpace: id => (id === space.id ? space : null) },
     workspaceRegistry: { list: () => [{ id: 'ws-1', sessionIds: ['sess-mgr-1'] }] },
-    intakeStore: { getTakeover: ({ number }) => ({ 25: t25, 27: t27, 29: t29 }[number] ?? null), listTakeovers: () => [t25, t27, t29] },
+    intakeStore: { getTakeover: ({ number }) => ({ 25: t25, 27: t27, 29: t29 }[number] ?? intakeByNumber.get(Number(number)) ?? null), listTakeovers: () => [t25, t27, t29] },
     candidateStore: { list: () => candidates },
     readMainSettles: () => doc,
     mergeAdapter: {
@@ -131,7 +143,7 @@ function baseHarness() {
       authenticate: async () => { calls.authenticate++; return { login: state.authLogin } },
     },
     issueAdapter: {
-      readIssue: async ({ number }) => { calls.readIssue++; return state.issue[number] ?? null },
+      readIssue: async ({ number }) => { calls.readIssue++; const n = Number(number); return state.issue[n] ?? (intakeByNumber.has(n) ? { number: n, state: 'open', url: intakeByNumber.get(n).url, title: intakeByNumber.get(n).title, isPullRequest: false } : null) },
       readIssueEvents: async ({ number }) => { calls.readIssueEvents++; if (state.eventsThrow) throw new Error('events down'); return state.events[number] ?? [] },
       readIntegrationState: async req => { calls.readIntegrationState++; return state.integration ? (typeof state.integration === 'function' ? state.integration(req) : state.integration) : { containsMerge: true, parents: [req.baseTip, req.candidateCommit], affectedPaths: ['src/a.js'], revertedPaths: [], modifiedPaths: [] } },
     },
@@ -342,7 +354,12 @@ test('deliver receipt draft: existing seal succeeds with local receipt only, zer
   const fp = fpOf(h, { code: 'MERGE_WRITE_UNVERIFIED', issueKey: MAIN_KEY + '#25', deliveryId: 'd-1' })
   assert.equal(fp.length, 16)
   let turnChecks = 0
-  const res = await deliverApprovedRepo(deliverArgs(h, MAIN_KEY, { code: 'MERGE_WRITE_UNVERIFIED', recordId: 'd-1', fingerprint: fp, mainRaw: 'ghost233/fixture-receipt-test#25', repo: MAIN_KEY }, async () => { turnChecks++ }))
+  const args = deliverArgs(h, MAIN_KEY, { code: 'MERGE_WRITE_UNVERIFIED', recordId: 'd-1', fingerprint: fp, mainRaw: 'ghost233/fixture-receipt-test#25', repo: MAIN_KEY }, async () => { turnChecks++ })
+  const res = await deliverApprovedRepo({ ...args, assertPreWrite: guard => {
+    assert.equal(guard.phase, 'merge-receipt')
+    assert.equal(guard.spaceId, h.space.id)
+    assert.equal(guard.candidateCommit, h.doc.deliveries[0].approval.candidateCommit)
+  } })
   assert.equal(res.delivered, true)
   assert.equal(res.receiptOnly, true)
   assert.equal(res.record.status, 'delivered')

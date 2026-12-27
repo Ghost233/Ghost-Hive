@@ -3,21 +3,61 @@
   "version": "0.1.2",
   "private": true,
   "type": "module",
-  "description": "Single-repository and Home Repo multi-repository Ghost Hive spaces with Web space settings, manual workspace binding, read-only issue ownership resolution, and batched multi-repository iteration planning with owner handoff, in-flight scope adjustment, external change review, and local replanning of taken-over issues.",
+  "description": "Single-repository and multi-repository Ghost Hive spaces with Web space settings, manual workspace binding, read-only issue ownership resolution, and batched multi-repository iteration planning with owner handoff, in-flight scope adjustment, external change review, and local replanning of taken-over issues.",
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",
+    "./auto-review": "./lib/approval-stats/auto.js",
     "./package.json": "./package.json",
     "./locale/*.json": "./locale/*.json",
+    "./lib/reuse/*": "./lib/reuse/*.js",
+    "./lib/reporting/*": "./lib/reporting/*.js",
     "./icon": "./icon.svg"
   },
   "files": [
     "index.js",
     "client.js",
     "lib/*.js",
+    "lib/repo/*.js",
+    "lib/owner/*.js",
+    "lib/standalone/*.js",
+    "lib/discover/*.js",
+    "lib/reuse/*.js",
+    "lib/authorization/*.js",
+    "lib/permission/*.js",
+    "lib/start/*.js",
+    "lib/integration/*.js",
+    "lib/joint/*.js",
+    "lib/review/*.js",
+    "lib/approval-stats/*.js",
+    "lib/manager/*.js",
+    "lib/handover/*.js",
+    "lib/routing/*.js",
+    "lib/messages/*.js",
+    "lib/artifact/*.js",
+    "lib/intake/*.js",
+    "lib/skills/*.js",
+    "lib/supervision/*.js",
+    "lib/work-record/*.js",
+    "lib/poll/*.js",
+    "lib/managed/*.js",
+    "lib/pr-followup/*.js",
+    "lib/automation/*.js",
+    "lib/ci/*.js",
+    "lib/inbox/*.js",
+    "lib/intervention/*.js",
+    "lib/diagnostics/*.js",
+    "lib/collaboration/*.js",
+    "lib/reporting/*.js",
+
+    "lib/task-return/*.js",
+
+    "lib/coalesce/*.js",
+    "lib/suggestions/*.js",
     "cordis.patch.yml",
     "locale/*.json",
     "docs",
+    "skills",
     "icon.svg"
   ],
   "dsh": {
@@ -37,11 +77,12 @@
     }
   },
   "engines": {
-    "dsh": "^0.3.0-rc.4 || 0.4.0-alpha.1"
+    "dsh": "^0.3.0-rc.4 || 0.4.0-alpha.1 || 0.4.0-alpha.2 || 0.4.0-rc.1"
   },
   "peerDependencies": {
-    "@deepseek-ai/dsh-tools": "^0.3.0-rc.4 || 0.4.0-alpha.1",
-    "@deepseek-ai/dsh-home-paths": "^0.3.0-rc.4 || 0.4.0-alpha.1",
-    "@deepseek-ai/dsh-typert-protocol": "^0.3.0-rc.4 || 0.4.0-alpha.1"
+    "@deepseek-ai/dsh-auxiliary-model": "^0.3.0-rc.4 || 0.4.0-alpha.1 || 0.4.0-alpha.2 || 0.4.0-rc.1",
+    "@deepseek-ai/dsh-tools": "^0.3.0-rc.4 || 0.4.0-alpha.1 || 0.4.0-alpha.2 || 0.4.0-rc.1",
+    "@deepseek-ai/dsh-home-paths": "^0.3.0-rc.4 || 0.4.0-alpha.1 || 0.4.0-alpha.2 || 0.4.0-rc.1",
+    "@deepseek-ai/dsh-typert-protocol": "^0.3.0-rc.4 || 0.4.0-alpha.1 || 0.4.0-alpha.2 || 0.4.0-rc.1"
   }
 }

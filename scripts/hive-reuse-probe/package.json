@@ -1,0 +1,22 @@
+{
+  "name": "@local/hive-reuse-probe",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Isolated #224 probe: real native session reuse, repair return and evidence.",
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "engines": {
+    "dsh": "^0.3.0-rc.4 || 0.4.0-alpha.1"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/dsh-tools": "^0.3.0-rc.4 || 0.4.0-alpha.1"
+  }
+}

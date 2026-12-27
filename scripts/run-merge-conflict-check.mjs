@@ -2,7 +2,7 @@
 // Isolated end-to-end check for Ghost-Hive #43 (T34 · 解决合入冲突).
 //
 // One throwaway bare remote stands in as acme-org/service; a second bare remote is the
-// trust-associated acme-org/lib (bound in the SAME Home Repo space, never written). Real
+// trust-associated acme-org/lib (bound in the SAME multi-repo space, never written). Real
 // persisted stores drive execution PR delivery (#40), protected serial integration merges
 // (#34) and the T34 conflict ledger; the gh CLI on PATH is the strict synthetic loopback
 // (scripts/fixtures/gh-protected-merge-loopback.mjs) performing REAL merges in the bare
@@ -117,7 +117,7 @@ async function seedRepository({ temp, env, name, owner, repo, files }) {
   return { remote, seed, checkout: fs.realpathSync(checkout) }
 }
 
-/** Home Repo space binding BOTH the contested service repo and the trust-associated lib repo. */
+/** multi-repo space binding BOTH the contested service repo and the trust-associated lib repo. */
 function makeSpace({ checkout, libCheckout }) {
   const binding = (workspaceId, workspacePath, owner, repo, ownerId, ownerSessionId) => ({
     workspaceId, workspacePath, repoName: repo, displayName: repo,
@@ -129,8 +129,8 @@ function makeSpace({ checkout, libCheckout }) {
   return {
     id: 'space-service',
     name: 'service 空间',
-    homeRepoMode: true,
-    homeRepo: binding('ws-service', checkout, 'acme-org', 'service', 'owner-service', 'session-owner-service'),
+    multiRepoMode: true,
+    coordinationRepo: binding('ws-service', checkout, 'acme-org', 'service', 'owner-service', 'session-owner-service'),
     businessRepos: [binding('ws-lib', libCheckout, 'acme-org', 'lib', 'owner-lib', 'session-owner-lib')],
   }
 }

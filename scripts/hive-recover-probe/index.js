@@ -111,7 +111,7 @@ export function apply(ctx, config) {
           owner: { id: 'owner-recover', role: 'repo-owner', displayName: 'Recover Owner', createdAt: now, sessionId: null },
           boundAt: now,
         }
-        const seeded = { version: 1, spaces: [{ id: config.spaceId, name: 'Hive Recover Probe Space', homeRepoMode: false, createdAt: now, updatedAt: now, repo: binding }] }
+        const seeded = { version: 1, spaces: [{ id: config.spaceId, name: 'Hive Recover Probe Space', multiRepoMode: false, createdAt: now, updatedAt: now, repo: binding }] }
         fs.writeFileSync(spacesFile, JSON.stringify(seeded, null, 2) + '\n', { mode: 0o600 })
       }
       spaceStore = openHiveStore(spacesFile)

@@ -22,11 +22,15 @@
 import crypto from 'node:crypto'
 import { execFileSync } from 'node:child_process'
 import { modelLimitEvidenceOf, planModelLimitWait } from './model-limits.js'
+import { executorReentryLines } from './skills/executor-protocol.js'
+import { buildCiInvestigationPrompt } from './ci/follow-up.js'
+import { buildExecutorFollowUpPrompt } from './ci/executor-followup.js'
 
 export const RESUME_STATES = new Set([
   'completed',
   'waiting-dependency',
   'waiting-decision',
+  'waiting-ci',
   'stopped',
   'no-evidence',
   'resumable',
@@ -93,25 +97,111 @@ function latestDeliveredRound(record) {
   return delivered.at(-1) ?? null
 }
 
-function ownPlanItem(intake) {
-  const key = intake?.repoKey + '#' + intake?.number
-  for (const item of intake?.plan?.items ?? []) {
-    if (item?.key === key) return item
-  }
-  return null
+function planItemKeyOf(intake) {
+  return intake?.repoKey && Number.isSafeInteger(intake?.number) ? intake.repoKey + '#' + intake.number : null
 }
 
-/** Unresolved dependency blockers of this intake's own plan item, if any. */
-export function dependencyBlockersOf(intake) {
-  const item = ownPlanItem(intake)
+// Real intake records store the iteration plan only on the root record; child
+// records carry parentKey and a queue snapshot. Resolve the plan by the SAME
+// space, SAME root (parentKey) and SAME leaf item key. Missing plan/root/leaf
+// stays missing (unknown evidence), never inherited from another record.
+export function withOwningPlan(intakeRecord, intakeStore) {
+  if (!intakeRecord) return intakeRecord
+  const key = planItemKeyOf(intakeRecord)
+  if (typeof intakeRecord.parentKey === 'string' && intakeRecord.parentKey !== '') {
+    const records = typeof intakeStore?.listTakeovers === 'function' ? intakeStore.listTakeovers() : []
+    const root = records.find(item => item && item.spaceId === intakeRecord.spaceId && planItemKeyOf(item) === intakeRecord.parentKey && item.plan) ?? null
+    if (!root) {
+      const { plan: _unownedPlan, ...withoutPlan } = intakeRecord
+      return { ...withoutPlan, planOwnerKey: null }
+    }
+    return { ...intakeRecord, plan: root.plan, planOwnerKey: planItemKeyOf(root) }
+  }
+  if (intakeRecord.plan) return { ...intakeRecord, planOwnerKey: key }
+  return intakeRecord
+}
+
+function stablePlanText(value) {
+  if (Array.isArray(value)) return '[' + value.map(stablePlanText).join(',') + ']'
+  if (value && typeof value === 'object') {
+    return '{' + Object.keys(value).sort().map(key => JSON.stringify(key) + ':' + stablePlanText(value[key])).join(',') + '}'
+  }
+  return JSON.stringify(value ?? null)
+}
+
+function dependencyBlockersOfItem(item) {
   const blockers = []
+  const covered = new Set()
   for (const detail of item?.dependencyDetails ?? []) {
-    if (detail?.status === 'ready') continue
+    if (!detail?.key) {
+      blockers.push('前置依赖明细缺少工单标识，无法核对产物')
+      continue
+    }
+    covered.add(detail.key)
+    if (detail.status === 'ready') continue
     const label = (detail?.repoKey ?? '归属不明') + (detail?.number ? '#' + detail.number : '')
     blockers.push('前置 ' + label + '（' + (detail?.status === 'unknown' ? '无法核对' : '等待产物') + '）')
     for (const blocker of detail?.blockers ?? []) blockers.push('前置 ' + label + ' 等待：' + blocker)
   }
+  // Dependency references without any verification detail are unknown evidence,
+  // never an implicit ready signal.
+  for (const key of item?.dependencies ?? []) {
+    if (!covered.has(key)) blockers.push('前置 ' + key + '（无法核对：缺少产物核验明细）')
+  }
+  for (const missing of item?.dependenciesMissing ?? []) {
+    blockers.push('前置 ' + String(missing) + '（依赖引用缺失，无法核对）')
+  }
   return blockers
+}
+
+/**
+ * Resolve dependency evidence from the effective intake record. A child record
+ * without its own plan can only be judged after the caller attaches the plan
+ * owned by the same space/root; a missing plan or leaf item is unknown evidence.
+ */
+export function dependencyPlanStateOf(intake) {
+  const key = planItemKeyOf(intake)
+  const hasParent = typeof intake?.parentKey === 'string' && intake.parentKey !== ''
+  if (!intake?.plan && !hasParent) return { known: true, blockers: [], item: null, planRootKey: null }
+  if (!intake?.plan) return { known: false, blockers: ['所属执行计划缺失，无法核对前置条件'], item: null, planRootKey: intake.parentKey }
+  // Legacy/standalone records with an explicitly empty plan carry no dependency
+  // evidence at all; this is not a missing leaf inside a real iteration plan.
+  if (Array.isArray(intake.plan.items) && intake.plan.items.length === 0) return { known: true, blockers: [], item: null, planRootKey: intake.planOwnerKey ?? key }
+  const item = intake.plan.items?.find(candidate => candidate?.key === key) ?? null
+  if (!item) return { known: false, blockers: ['执行计划缺少本工单条目，无法核对前置条件'], item: null, planRootKey: intake.planOwnerKey ?? key }
+  const planRootKey = intake.planOwnerKey ?? key
+  if (item.included === false || item.cancelled === true) {
+    return { known: false, blockers: ['执行计划条目已移出或取消，无法核对前置条件'], item, planRootKey }
+  }
+  return { known: true, blockers: dependencyBlockersOfItem(item), item, planRootKey }
+}
+
+/** Unresolved dependency blockers of this intake's own plan item, if any. */
+export function dependencyBlockersOf(intake) {
+  return dependencyPlanStateOf(intake).blockers
+}
+
+/** Stable identity of the plan condition a dependency wait was recorded against. */
+export function dependencyWaitStampOf(intake) {
+  const state = dependencyPlanStateOf(intake)
+  if (!state.known || !state.item) return null
+  const item = state.item
+  return {
+    spaceId: intake?.spaceId ?? null,
+    planRootKey: state.planRootKey,
+    planItemKey: planItemKeyOf(intake),
+    iterationKey: item.iterationKey ?? null,
+    requirementRevision: Number.isSafeInteger(item.requirementRevision) ? item.requirementRevision : 1,
+    requirementDigest: item.requirementDigest ?? null,
+    dependencies: [...(item.dependencies ?? [])].map(String).sort(),
+    dependenciesMissing: [...(item.dependenciesMissing ?? [])].map(String).sort(),
+    artifactRequirements: structuredClone(item.artifactRequirements ?? []),
+  }
+}
+
+export function sameDependencyWaitPlan(recorded, current) {
+  if (!recorded || !current) return false
+  return stablePlanText(recorded) === stablePlanText(current)
 }
 
 /**
@@ -226,7 +316,8 @@ export function boardContinueAutomaticIds(record) {
  * without a user message are skipped. The final open turn can be exposed for
  * preflight checks, but never changes the persistent stop gate.
  */
-export function summarizeUserTurns(events, deliveryIdList = [], { includeOpen = false, extraAutomaticIds = [] } = {}) {
+export function summarizeUserTurns(events, deliveryIdList = [], { includeOpen = false, extraAutomaticIds = [], humanEvents = null } = {}) {
+  const allowed = humanEvents ? new Set(humanEvents) : null
   const deliveryIds = new Set(deliveryIdList.filter(id => typeof id === 'string' && id !== ''))
   const extraIds = new Set(extraAutomaticIds.filter(id => typeof id === 'string' && id !== ''))
   const turns = []
@@ -249,7 +340,7 @@ export function summarizeUserTurns(events, deliveryIdList = [], { includeOpen = 
         // human. Runtime context, synthetic tool injections, retry/continuation
         // receipts and managed (registered-rpcId) queue items never are.
         current.kind = event.data?.source?.kind ?? null
-        current.hive = isHiveUserMessage(event.data, deliveryIds, extraIds)
+        current.hive = isHiveUserMessage(event.data, deliveryIds, extraIds) || (allowed !== null && !allowed.has(event))
         // FULL message text: continue classification must never see a truncated
         // head (a long "继续……先别恢复" message would otherwise false-match).
         current.text = userTextOf(event.data)
@@ -360,19 +451,75 @@ export function classifyResume({ record, intake, evidence = {} } = {}) {
     return { state: 'completed', reason: '验收项已全部勾选', acceptance, fingerprint, evidenceSummary: { headCommit } }
   }
 
-  // 2) 待依赖：本工单计划项仍有未满足的前置产物。
-  const dependencyBlockers = dependencyBlockersOf(intake)
-  if (dependencyBlockers.length > 0) {
-    return { state: 'waiting-dependency', reason: dependencyBlockers.join('；'), acceptance, fingerprint, evidenceSummary: { headCommit } }
-  }
-
-  // 3) T22 人工门优先：持久化门 active 时保持停止，只有新的明确用户继续
-  //    才解除（且一次只解除一次）。门 active 时即使上一轮因限流/故障结束也不自动续做；
-  //    门未知（纯离线/从未同步）时回退到回合结束原因与模型限流分类检查。
+  // 2) T22 人工门优先：无论是否仍在等待外部依赖，用户停止/取消的现场都
+  //    保持停止，只有新的明确用户继续才解除。外部条件变化绝不覆盖人工停止。
   const gate = evidence.manualGate ?? record?.manualGate ?? null
   if (gate && gate.active === true) {
     const label = gate.reason === 'questioning' ? '用户连续只读提问' : '人工停止'
     return { state: 'stopped', reason: label + '，自动续做保持停止，等待明确继续', acceptance, fingerprint, evidenceSummary: { headCommit, manualGate: gate } }
+  }
+
+  // #226 独立诊断等待：未完成的诊断绝不续做；诊断恢复后给出的可执行方案
+  // 在核对了同一原会话/工作树/分支且席位已释放后，才允许走一次容量续做。
+  const diagnosisWait = record?.safeWait?.kind === 'diagnosis' ? record.safeWait : null
+  let diagnosisGuidance = null
+  let diagnosisClearedReason = null
+  if (diagnosisWait !== null) {
+    const intact = diagnosisWait.sessionId === record?.sessionId
+      && diagnosisWait.worktreePath === record?.worktreePath
+      && diagnosisWait.branch === record?.branch
+      && record?.seats?.at(-1)?.status === 'released'
+    if (!intact) {
+      return { state: 'waiting-decision', reason: '独立诊断等待的原会话、工作树、分支或释放席位已不一致，待人工核对现场', acceptance, fingerprint, evidenceSummary: { headCommit, safeWait: diagnosisWait } }
+    }
+    if (diagnosisWait.active === true || !diagnosisWait.resolvedAt) {
+      return { state: 'waiting-diagnosis', reason: '独立诊断（Sol）尚未给出核实结论，任务保持停稳等待且不占用名额', acceptance, fingerprint, evidenceSummary: { headCommit, safeWait: diagnosisWait } }
+    }
+    if (!diagnosisWait.consumedAt) {
+      const outcome = diagnosisWait.outcome ?? null
+      if (outcome === 'fix-pending' || outcome === 'fix-requested' || outcome === 'solution') {
+        diagnosisGuidance = {
+          requestId: diagnosisWait.requestId ?? null,
+          cause: typeof diagnosisWait.cause === 'string' ? diagnosisWait.cause : '',
+          actions: Array.isArray(diagnosisWait.actions) ? diagnosisWait.actions.filter(item => typeof item === 'string' && item !== '') : [],
+          evidence: Array.isArray(diagnosisWait.evidence) ? diagnosisWait.evidence.filter(item => typeof item === 'string' && item !== '') : [],
+        }
+        diagnosisClearedReason = '独立诊断（Sol）已恢复并提供可执行方案，原会话、工作树与分支核对一致'
+      } else {
+        return { state: 'waiting-decision', reason: '独立诊断结论为 ' + String(outcome ?? '未知') + '，不自动续做执行，等待负责人/用户处置', acceptance, fingerprint, evidenceSummary: { headCommit, safeWait: diagnosisWait } }
+      }
+    }
+  }
+
+  // 3) 待依赖：本工单计划项仍有未满足的前置产物（真实外部条件，持久化在
+  //    已保存计划中）。等待期间不续做；只有名额已释放且登记过的同一现场等待
+  //    在条件真正解除后才重新排队。计划缺失、条目缺失、计划条件变更或未知
+  //    证据都不是解除。
+  const dependencyState = dependencyPlanStateOf(intake)
+  const dependencyBlockers = dependencyState.blockers
+  const dependencyWait = record?.safeWait?.kind === 'dependency' ? record.safeWait : null
+  if (dependencyBlockers.length > 0) {
+    return { state: 'waiting-dependency', reason: dependencyBlockers.join('；'), acceptance, fingerprint, evidenceSummary: { headCommit } }
+  }
+  let clearedWait = null
+  if (dependencyWait !== null) {
+    const intact = dependencyWait.sessionId === record?.sessionId
+      && dependencyWait.worktreePath === record?.worktreePath
+      && dependencyWait.branch === record?.branch
+      && record?.seats?.at(-1)?.status === 'released'
+    if (!intact) {
+      return { state: 'waiting-decision', reason: '前置依赖等待已无阻塞，但原会话/工作树/分支与等待时不一致，待人工核对现场', acceptance, fingerprint, evidenceSummary: { headCommit, safeWait: dependencyWait } }
+    }
+    const currentStamp = dependencyState.known ? dependencyWaitStampOf(intake) : null
+    if (!sameDependencyWaitPlan(dependencyWait.plan, currentStamp)) {
+      return { state: 'waiting-decision', reason: '等待条件对应的执行计划缺失、条目缺失、已变更或证据未知，无法确认解除，待人工核对', acceptance, fingerprint, evidenceSummary: { headCommit, safeWait: dependencyWait } }
+    }
+    if (dependencyWait.active === true) {
+      return { state: 'waiting-decision', reason: '前置依赖等待仍生效，等待条件解除后重新排队', acceptance, fingerprint, evidenceSummary: { headCommit, safeWait: dependencyWait } }
+    }
+    if (dependencyWait.resolvedAt && !dependencyWait.consumedAt) {
+      clearedWait = '前置依赖已就绪，原会话、工作树与分支核对一致'
+    }
   }
   // T54b：模型服务错误按原因细分——认证/配置错误与共享额度耗尽转待决
   // （提示人工处理/暂缓），短时故障与限流保持停止并按退避/Retry-After
@@ -404,6 +551,31 @@ export function classifyResume({ record, intake, evidence = {} } = {}) {
     return { state: 'waiting-decision', reason: '会话待用户答复：' + evidence.pendingInput.join(','), acceptance, fingerprint, evidenceSummary: { headCommit } }
   }
 
+  // 4b) 当前候选的 CI 等待/失败先于通用进展规则：只有 pending 的当前失败
+  //     唤醒排查；重跑成功只由 CI 台账解除对应等待，其他等待/阻塞仍在这里跳过。
+  // Evidence explicitly marked stale (worktree HEAD or latest PR candidate
+  // moved) is ignored for CI policy: an old candidate's wait/failure can never
+  // wake investigation on the new commit. Other blockers/generic progress rules
+  // remain independent.
+  const ci = evidence.ci && typeof evidence.ci === 'object' && evidence.ci.stale !== true ? evidence.ci : null
+  if (ci?.state === 'waiting') {
+    return { state: 'waiting-ci', reason: ci.reason ?? '当前候选 CI 等待未解除', acceptance, fingerprint, evidenceSummary: { headCommit }, ci }
+  }
+  if (ci?.state === 'investigate') {
+    return { state: 'resumable', reason: '当前候选必需检查失败，唤醒当前有效执行者实际排查：' + (ci.failedChecks ?? []).join('、'), acceptance, fingerprint, evidenceSummary: { headCommit }, ci }
+  }
+
+  // 4c) #171 执行者安排的一次性跟进：只有到期重核后确认等待条件已满足
+  //     （当前候选检查提前完成或到期时无未完成等待）才推进；到期仍未满足由
+  //     跟进证据标为 unmet，不在这里唤醒；检查失败优先由 #155 CI 排查推进。
+  const followup = evidence.followup && typeof evidence.followup === 'object' ? evidence.followup : null
+  if (followup?.state === 'ready') {
+    return { state: 'resumable', reason: followup.reason ?? '一次性跟进到期且等待条件已满足', acceptance, fingerprint, evidenceSummary: { headCommit }, ...(ci ? { ci } : {}), followup }
+  }
+  if (followup?.state === 'waiting' || followup?.state === 'blocked') {
+    return { state: 'waiting-ci', reason: followup.reason ?? '一次性跟进等待中', acceptance, fingerprint, evidenceSummary: { headCommit }, ...(ci ? { ci } : {}), followup }
+  }
+
   // 5) 进展只认可信信号：提交进展必须用真实 Git 祖先证据核实（旧 HEAD 可读、
   //    是当前 HEAD 的祖先且确实前进）；回退/重写/分叉/证据未知保持待核实，
   //    绝不把真实成果的回退当作可续做。验收勾选增长是独立的可信信号。
@@ -420,7 +592,10 @@ export function classifyResume({ record, intake, evidence = {} } = {}) {
     return { state: 'waiting-decision', reason: '工作树提交谱系无法核实（回退/重写/证据未知），该轮保持待核实', acceptance, fingerprint, evidenceSummary: { headCommit, commitProgress } }
   }
   const progressed = commitProgress === 'advanced' || newChecks
-  if (!progressed) {
+  const effectiveClearedWait = diagnosisClearedReason !== null && clearedWait !== null
+    ? clearedWait + '；' + diagnosisClearedReason
+    : (diagnosisClearedReason ?? clearedWait)
+  if (!progressed && effectiveClearedWait === null) {
     return { state: 'no-evidence', reason: '无新的可信成果证据（提交未前进、无验收勾选增长），不重复催促', acceptance, fingerprint, evidenceSummary: { headCommit, commitProgress } }
   }
 
@@ -428,7 +603,7 @@ export function classifyResume({ record, intake, evidence = {} } = {}) {
   if (items.length === 0) {
     return { state: 'waiting-decision', reason: '工单正文无验收清单，无法推导明确下一步，待用户/总管补充', acceptance, fingerprint, evidenceSummary: { headCommit } }
   }
-  return { state: 'resumable', reason: '存在新可信成果与 ' + remaining.length + ' 项剩余验收', acceptance, fingerprint, evidenceSummary: { headCommit } }
+  return { state: 'resumable', reason: effectiveClearedWait ? effectiveClearedWait + '，剩余 ' + remaining.length + ' 项验收' : '存在新可信成果与 ' + remaining.length + ' 项剩余验收', ...(diagnosisGuidance ? { diagnosis: diagnosisGuidance } : {}), acceptance, fingerprint, evidenceSummary: { headCommit } }
 }
 
 /**
@@ -437,31 +612,51 @@ export function classifyResume({ record, intake, evidence = {} } = {}) {
  * same stable key while every new guidance round gets a fresh one.
  */
 export function planResume({ record, intake, evidence = {} } = {}) {
+  const registeredWait = record?.registeredWait ?? record?.externalWait ?? null
+  if (registeredWait && registeredWait.active === true) {
+    const condition = registeredWait.condition ?? registeredWait.reason ?? registeredWait.blockers?.join?.('；') ?? '外部条件'
+    return { action: 'skip', state: 'waiting-external', reason: '已登记真实等待：' + String(condition).slice(0, 200) + '；等待解除前不自动续做', evidenceSummary: { registeredWait: { active: true, kind: registeredWait.kind ?? null, condition: String(condition).slice(0, 200) } } }
+  }
   const classification = classifyResume({ record, intake, evidence })
   if (classification.state !== 'resumable') {
     return { action: 'skip', ...classification }
   }
   const attempts = Number.isSafeInteger(record?.resume?.attempts) ? record.resume.attempts : 0
-  const deliveryId = 'hive-resume-' + intake.number + '-' + (attempts + 1)
+  const ciWake = classification.ci?.state === 'investigate' ? classification.ci : null
+  const followUpWake = !ciWake && classification.followup?.state === 'ready' ? classification.followup : null
+  const deliveryId = followUpWake
+    ? followUpWake.deliveryId
+    : ciWake
+      ? (ciWake.deliveryId ?? 'hive-ci-' + intake.number + '-' + crypto.createHash('sha256').update(String(ciWake.wakeKey ?? ciWake.signature ?? '')).digest('hex').slice(0, 16))
+      : 'hive-resume-' + intake.number + '-' + (attempts + 1)
   return {
     action: 'resume',
     ...classification,
     deliveryId,
-    instruction: buildResumePrompt({ record, intake, classification, deliveryId }),
+    instruction: followUpWake
+      ? buildExecutorFollowUpPrompt({ record, intake, classification, deliveryId })
+      : ciWake
+        ? buildCiInvestigationPrompt({ record, intake, classification, deliveryId })
+        : buildResumePrompt({ record, intake, classification, deliveryId }),
   }
 }
 
 /**
- * Build the resume prompt. By contract it contains ONLY three sections:
- * verified outcomes (有效成果), remaining acceptance (剩余验收) and blockers
- * (阻塞). It never asserts test failures or unverified claims — the prompt is
- * only ever delivered back into the original execution session.
+ * Build the resume prompt. By contract it contains ONLY three evidence
+ * sections: verified outcomes (有效成果), remaining acceptance (剩余验收) and
+ * blockers (阻塞). The header also carries the #206 executor re-entry checklist
+ * (purpose, original entry, cwd/branch, candidate, evidence, recipient and
+ * isolation from a previous ticket's temporary terms). It never asserts test
+ * failures or unverified claims — the prompt is only ever delivered back into
+ * the original execution session.
  */
 export function buildResumePrompt({ record, intake, classification, deliveryId }) {
   const { acceptance, evidenceSummary } = classification
   const lines = [
     '[HIVE-RESUME issue=' + record.issueKey + ' resume=' + deliveryId + ' worktree=' + record.worktreePath + ' branch=' + record.branch + ']',
     '按工单验收与现场证据生成本轮续做提示（仅含有效成果、剩余验收与阻塞）：',
+    '',
+    ...executorReentryLines({ record, intake, classification }),
     '',
     '有效成果：',
   ]
@@ -478,6 +673,13 @@ export function buildResumePrompt({ record, intake, classification, deliveryId }
   for (const item of acceptance.remaining) lines.push('- ☐ ' + item)
   if (acceptance.remaining.length === 0) lines.push('- （无）')
   lines.push('', '阻塞：')
+  if (classification.diagnosis) {
+    const d = classification.diagnosis
+    lines.push('- 独立诊断（Sol）已恢复并核实方案（CAUSE）：' + (d.cause || '见行动与证据'))
+    for (const action of d.actions ?? []) lines.push('- 诊断行动（ACTION）：' + action)
+    for (const item of d.evidence ?? []) lines.push('- 诊断证据（EVIDENCE）：' + item)
+    if ((d.actions ?? []).length === 0) lines.push('- 诊断行动（ACTION）：按工单剩余验收补全并核实当前偏离项')
+  }
   const blockers = dependencyBlockersOf(intake)
   if (blockers.length === 0) lines.push('- 无')
   else for (const blocker of blockers) lines.push('- ' + blocker)

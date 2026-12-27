@@ -126,8 +126,8 @@ test('capabilities Remote method compares two bound spaces on real git and fake 
   const repoA = path.join(root, 'repo-a'), repoB = path.join(root, 'repo-b')
   makeRepo(repoA, ghA); makeRepo(repoB, ghB)
   const store = openHiveStore(path.join(root, 'spaces.json'))
-  const a = store.createSpace({ name: 'A', homeRepoMode: false })
-  const b = store.createSpace({ name: 'B', homeRepoMode: false })
+  const a = store.createSpace({ name: 'A', multiRepoMode: false })
+  const b = store.createSpace({ name: 'B', multiRepoMode: false })
   const wsA = { id: 'ws-a', title: 'A', path: repoA }, wsB = { id: 'ws-b', title: 'B', path: repoB }
   const boundA = store.bindWorkspace({ spaceId: a.id, workspace: wsA, repoFacts: { gitRoot: repoA, remote: { name: 'origin', url: 'https://github.com/acme-alpha/service-a.git', host: 'github.com', owner: 'acme-alpha', repo: 'service-a' }, account: { status: 'verified', login: 'fixture-owner' }, devBranch: { name: 'dev' } } })
   const boundB = store.bindWorkspace({ spaceId: b.id, workspace: wsB, repoFacts: { gitRoot: repoB, remote: { name: 'origin', url: 'https://github.com/acme-alpha/service-a.git', host: 'github.com', owner: 'acme-alpha', repo: 'service-a' }, account: { status: 'verified', login: 'fixture-owner' }, devBranch: { name: 'dev' } } })

@@ -44,7 +44,7 @@ test('resolveSupervisionConfig merges flat and nested supervision settings with 
     supervisorProvider: 'flat-p', supervisorModel: 'flat-m', supervisorEnabled: true,
     supervision: { enabled: false, provider: 'nest-p', model: 'nest-m', timeoutMs: 9000 },
   })
-  assert.deepEqual(both, { enabled: true, provider: 'flat-p', model: 'flat-m', timeoutMs: 9000, fallbackIntervalMs: undefined })
+  assert.deepEqual(both, { enabled: true, provider: 'flat-p', model: 'flat-m', timeoutMs: 9000, fallbackIntervalMs: undefined, concurrency: 1 })
   const nestedOnly = resolveSupervisionConfig({ supervision: { enabled: false, provider: 'np', model: 'nm', fallbackIntervalMs: 5000 } })
   assert.equal(nestedOnly.enabled, false)
   assert.equal(nestedOnly.provider, 'np')
@@ -54,6 +54,8 @@ test('resolveSupervisionConfig merges flat and nested supervision settings with 
   assert.equal(resolveSupervisionConfig({ supervisorEnabled: false, supervision: { enabled: true } }).enabled, false)
   // Empty flat string explicitly clears nested model selection (field presence wins).
   assert.equal(resolveSupervisionConfig({ supervisorModel: '', supervision: { model: 'nm' } }).model, '')
+  assert.equal(resolveSupervisionConfig({ supervisorConcurrency: 3, supervision: { concurrency: 2 } }).concurrency, 3)
+  assert.equal(resolveSupervisionConfig({ supervision: { concurrency: 2 } }).concurrency, 2)
 })
 
 test('summarizeSupervisionStatus distinguishes all production states without stale or local-switch leakage', () => {
@@ -167,4 +169,150 @@ test('active review reports without correction and invalid/priority suggestions 
   assert.equal(result.suggestions.every(s => s.applied !== true), true)
   assert.equal(JSON.stringify(record), recordBefore)
   assert.equal(JSON.stringify(buildBoardSnapshot({ intakes: [], executions: [record], spaces: [] }).metrics.queue), boardBefore)
+})
+
+test('summarizeSupervisionStatus skips deferred checks and keeps the last effective conclusion', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hive-supervision-defer-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const store = openSupervisorStore(path.join(root, 'supervision.json'))
+  const key = 'github.com/acme-org/service#22'
+  const selection = { provider: 'p', model: 'm' }
+  const view = () => summarizeSupervisionStatus({ provider: 'p', model: 'm', entries: [store.get(key)] })
+  const record = { issueKey: key, repoKey: 'github.com/acme-org/service', number: 22, status: 'settled', seats: [], deliveries: [], sessions: [], compaction: { count: 0 } }
+  const intake = { repoKey: 'github.com/acme-org/service', number: 22, title: 'Deferred check test', bodyExcerpt: 'Verify deferral checks' }
+
+  await superviseIssue({
+    record, intake, config: { enabled: true },
+    observer: { observe: async () => ({
+      status: 'aligned', rawVerdict: 'aligned', findings: [], response: 'VERDICT=aligned\nEVIDENCE=read src/feature.js',
+      evidence: { found: ['src/feature.js'], missing: [] }, sessionId: 'supervisor-1', reused: true, compression: { compacted: false },
+    }) },
+    targetInput: { target: { id: key } },
+    store, llm: null, supervisionSelection: selection,
+    now: () => '2026-12-22T12:00:00.000Z',
+  })
+  const healthyBefore = view()
+  assert.equal(healthyBefore.status, 'online')
+  for (const [index, reason] of [
+    'target-history-advanced-during-compaction',
+    'target-history-changed-during-compaction',
+    'target-tests-changed',
+  ].entries()) {
+    await superviseIssue({
+      record, intake, config: { enabled: true },
+      observer: { observe: async () => ({ status: 'unverified', reason, sessionId: 'supervisor-1' }) },
+      targetInput: { target: { id: key } },
+      store, llm: null, supervisionSelection: selection,
+      nextDueAt: Date.parse('2026-12-22T12:10:00.000Z'),
+      now: () => '2026-12-22T12:0' + (5 + index) + ':00.000Z',
+    })
+    const entry = store.get(key)
+    assert.equal(entry.checks.at(-1).status, 'deferred')
+    assert.equal(entry.checks.at(-1).reason, reason)
+    assert.deepEqual(view(), healthyBefore, reason + ' must leave the status summary on the last effective online check')
+  }
+
+  const offlineStore = openSupervisorStore(path.join(root, 'offline-supervision.json'))
+  await superviseIssue({
+    record, intake, config: { enabled: true },
+    observer: { observe: async () => ({ status: 'unavailable', reason: 'supervisor-turn-timeout' }) },
+    targetInput: { target: { id: key } },
+    store: offlineStore, llm: null, supervisionSelection: selection,
+    now: () => '2026-12-22T12:00:00.000Z',
+  })
+  const offlineView = () => summarizeSupervisionStatus({ provider: 'p', model: 'm', entries: [offlineStore.get(key)] })
+  const offlineBefore = offlineView()
+  assert.equal(offlineBefore.status, 'offline')
+  assert.equal(offlineBefore.reason, 'outage-open')
+  for (let i = 0; i < 25; i += 1) {
+    const reason = ['target-history-advanced-during-compaction', 'target-history-changed-during-compaction', 'target-tests-changed'][i % 3]
+    await superviseIssue({
+      record, intake, config: { enabled: true },
+      observer: { observe: async () => ({ status: 'unverified', reason, sessionId: 'supervisor-1' }) },
+      targetInput: { target: { id: key } },
+      store: offlineStore, llm: null, supervisionSelection: selection,
+      nextDueAt: Date.parse('2026-12-22T12:10:00.000Z'),
+      now: () => new Date(Date.parse('2026-12-22T12:05:00.000Z') + i * 60000).toISOString(),
+    })
+    assert.equal(offlineStore.get(key).checks.length <= 20, true)
+  }
+  assert.equal(offlineStore.get(key).checks.length, 20)
+  assert.equal(offlineStore.get(key).checks.at(-1).status, 'deferred')
+  assert.deepEqual(offlineView(), offlineBefore, '25+ deferrals beyond MAX_CHECKS must neither clear nor mask an existing outage')
+
+  // A real online recovery check afterwards surfaces as recovered, and a following deferral keeps it.
+  await superviseIssue({
+    record, intake, config: { enabled: true },
+    observer: { observe: async () => ({
+      status: 'aligned', rawVerdict: 'aligned', findings: [], response: 'VERDICT=aligned\nEVIDENCE=read src/feature.js',
+      evidence: { found: ['src/feature.js'], missing: [] }, sessionId: 'supervisor-1', reused: true, compression: { compacted: false },
+    }) },
+    targetInput: { target: { id: key } },
+    store: offlineStore, llm: null, supervisionSelection: selection,
+    now: () => '2026-12-22T13:00:00.000Z',
+  })
+  const recoveredBefore = offlineView()
+  assert.equal(recoveredBefore.status, 'online')
+  assert.equal(recoveredBefore.reason, 'last-check-recovered')
+  assert.equal(recoveredBefore.recovered, true)
+  await superviseIssue({
+    record, intake, config: { enabled: true },
+    observer: { observe: async () => ({ status: 'unverified', reason: 'target-history-changed-during-compaction', sessionId: 'supervisor-1' }) },
+    targetInput: { target: { id: key } },
+    store: offlineStore, llm: null, supervisionSelection: selection,
+    now: () => '2026-12-22T13:05:00.000Z',
+  })
+  assert.equal(offlineStore.get(key).checks.at(-1).status, 'deferred')
+  assert.deepEqual(offlineView(), recoveredBefore, 'deferral after recovery must keep the last-check-recovered summary')
+})
+
+test('busy and in-flight supervision results defer without reporting false offline or overwriting a timeout error', async t => {
+  const root = tempRoot(t)
+  const key = 'acme-org/service#77'
+  const selection = { provider: 'p', model: 'm' }
+  const record = { issueKey: key, repoKey: 'acme-org/service', number: 77, status: 'running', deliveries: [] }
+  const intake = { issueKey: key, repoKey: 'acme-org/service', number: 77, bodyExcerpt: 'REQ-1' }
+  const store = openSupervisorStore(path.join(root, 'busy-supervision.json'))
+  await superviseIssue({
+    record, intake, config: { enabled: true },
+    observer: { observe: async () => ({ status: 'aligned', rawVerdict: 'aligned', findings: [], response: 'VERDICT=aligned', evidence: { found: ['src/a.js'], missing: [] } }) },
+    targetInput: { target: { id: key } },
+    store, llm: null, supervisionSelection: selection, now: () => '2026-12-22T14:00:00.000Z',
+  })
+  const view = () => summarizeSupervisionStatus({ provider: 'p', model: 'm', entries: [store.get(key)], managedIssueKeys: [key] })
+  assert.equal(view().status, 'online')
+  for (const [index, reason] of ['supervisor-busy', 'supervision-turn-in-flight'].entries()) {
+    const result = await superviseIssue({
+      record, intake, config: { enabled: true },
+      observer: { observe: async () => ({ status: 'unavailable', reason, sessionId: 'supervisor-1' }) },
+      targetInput: { target: { id: key } },
+      store, llm: null, supervisionSelection: selection, now: () => '2026-12-22T14:01:0' + index + '.000Z',
+    })
+    assert.equal(result.deferred, true, reason)
+    assert.equal(store.get(key).status, 'online')
+    assert.equal(store.get(key).checks.at(-1).status, 'deferred')
+    assert.equal(view().status, 'online')
+    assert.equal(view().lastError, null)
+    assert.equal(view().openInterruptions.length, 0)
+  }
+
+  await superviseIssue({
+    record, intake, config: { enabled: true },
+    observer: { observe: async () => ({ status: 'unavailable', reason: 'supervisor-turn-timeout' }) },
+    targetInput: { target: { id: key } },
+    store, llm: null, supervisionSelection: selection, now: () => '2026-12-22T14:02:00.000Z',
+  })
+  assert.equal(view().status, 'offline', 'a genuine turn timeout failure keeps the confirmed unavailable/offline contract')
+  await superviseIssue({
+    record, intake, config: { enabled: true },
+    observer: { observe: async () => ({ status: 'unavailable', reason: 'supervisor-busy' }) },
+    targetInput: { target: { id: key } },
+    store, llm: null, supervisionSelection: selection, now: () => '2026-12-22T14:03:00.000Z',
+  })
+  const afterBusy = store.get(key)
+  assert.equal(afterBusy.lastError.code, 'timeout')
+  assert.equal(afterBusy.checks.at(-1).status, 'deferred')
+  assert.equal(afterBusy.checks.at(-1).reason, 'supervisor-busy')
+  assert.equal(afterBusy.checks.at(-2).error.code, 'timeout')
+  assert.equal(afterBusy.interruptions.filter(item => item.status === 'open').length, 1)
 })

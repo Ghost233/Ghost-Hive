@@ -82,12 +82,13 @@ export function apply(ctx, config) {
 
   /** The bound space, resolved against the REAL Host workspace registry by path. */
   function resolveSpace() {
-    const ws = ctx.workspaceRegistry.list().find(item => { try { return fs.realpathSync(item.path) === workspacePath } catch { return false } })
+    const dirOf = item => item.defaultEnvironmentId === undefined ? item.path : ctx.workspaceRegistry.environments.mainDirectory(item.defaultEnvironmentId)
+    const ws = ctx.workspaceRegistry.list().find(item => { try { return fs.realpathSync(dirOf(item)) === fs.realpathSync(workspacePath) } catch { return false } })
     if (!ws) throw new Error('hive-approval-probe: workspace not registered for ' + workspacePath)
     return {
       id: config.spaceId,
       name: 'Hive Approval Probe Space',
-      homeRepoMode: false,
+      multiRepoMode: false,
       repo: {
         workspaceId: ws.id,
         workspaceTitle: 'approval probe checkout',
@@ -160,7 +161,7 @@ export function apply(ctx, config) {
       const url = new URL(req.url ?? '/', 'http://127.0.0.1')
       if (req.method === 'GET' && url.pathname === '/status') {
         const rows = (await ctx.sessionController.list({}, AbortSignal.timeout(20_000))).items.map(item => ({ sessionId: item.sessionId, parentSessionId: item.parentSessionId ?? null, origin: item.origin ?? null, cwd: item.cwd ?? null }))
-        const workspaces = ctx.workspaceRegistry.list().map(item => ({ id: item.id, path: item.path, sessionIds: item.sessionIds ?? [] }))
+        const workspaces = ctx.workspaceRegistry.list().map(item => ({ id: item.id, path: item.defaultEnvironmentId === undefined ? item.path : ctx.workspaceRegistry.environments.mainDirectory(item.defaultEnvironmentId), sessionIds: item.sessionIds ?? [] }))
         sendJson(res, 200, { ok: true, sessions: rows, workspaces, merges: finalMergeStore.list(), notes: [...notes] })
         return
       }

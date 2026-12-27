@@ -4,7 +4,7 @@
 // the native main session. An enabled space is checked on tick against its
 // interval, and only when the deadline is due AND the space has NEW derived
 // events since the last report cursor does ONE report run happen. The
-// statistics and the optional Qwen4 summary are produced by the exact same
+// statistics and the optional model summary are produced by the exact same
 // functions as the on-demand report (T52a) — same real-record evidence, same
 // single-space isolation, same explicit local supervision model selection and
 // the same degradation notice; a failure never switches models. Zero activity
@@ -173,7 +173,7 @@ export function createPeriodicReportService({
       `本周期新事件 ${newCount}：普通进展 ${stats.totals.lanes.activity} · 待处理 ${stats.totals.lanes.action} · 重要变化 ${stats.totals.lanes.major} · 交付 ${stats.totals.lanes.delivery} · 系统 ${stats.totals.lanes.system}`,
       `周期内活跃工单 ${stats.totals.issuesInRange}（空间总接管 ${stats.totals.issues}）· 回执 受理 ${stats.totals.deliveries.accepted} / 送达 ${stats.totals.deliveries.observed} / 拒绝 ${stats.totals.deliveries.rejected} / 未知 ${stats.totals.deliveries.unknown}`,
     ]
-    if (summary.status === 'online') lines.push(`Qwen4 总结（${summary.model.provider}/${summary.model.model}）：${summary.summary}`)
+    if (summary.status === 'online') lines.push(`模型总结（${summary.model.provider}/${summary.model.model}）：${summary.summary}`)
     else lines.push(summary.notice + '（可等待下周期或按需重试）')
     return lines.join('\n')
   }
@@ -269,7 +269,7 @@ export function createPeriodicReportService({
       model: summary.model ?? null,
       attempts: 1, error: null, updatedAt: atIso,
     }
-    run.summaryText = 'Hive 周期报告：' + space.name + ' · 新事件 ' + fresh.length + ' · ' + (summary.status === 'online' ? 'Qwen4 总结已生成' : 'Qwen4 不可用，仅基础统计')
+    run.summaryText = 'Hive 周期报告：' + space.name + ' · 新事件 ' + fresh.length + ' · ' + (summary.status === 'online' ? '模型总结已生成（' + summary.model.provider + '/' + summary.model.model + '）' : '报告模型不可用，仅基础统计')
     run.envelope = PERIODIC_PREFIX + JSON.stringify({
       runId, spaceId, spaceName: space.name, range: stats.range.label,
       from: config.cursor, to: atIso, newEvents: fresh.length,

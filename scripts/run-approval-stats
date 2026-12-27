@@ -1,0 +1,616 @@
+#!/usr/bin/env node
+'use strict'
+// Isolated real-DSH-Host verification for Ghost-Hive #112 (M6 / #190):
+// recent command & approval statistics read from native session logs.
+//
+// The installed DSH Host runs in a throwaway DSH_HOME/profile. A temporary
+// probe plugin (created under os.tmpdir(), never in the repository) registers
+// a deterministic native approval ask/answerer fixture and exposes loopback
+// control endpoints. The loopback model calls real tools; the Host writes real
+// tool/call, tool/ptc-dispatch-start/tool/ptc-dispatch and approval/asked +
+// approval/decided events to its native session log. The runner then compares
+// those raw records with the production hiveDiagnostics.approvalStats report.
+//
+// The probe answerer is an automated fixture, not a human. Statistics cannot
+// and do not claim who answered; that limitation is reported as unobservable.
+const fs = require('node:fs')
+const os = require('node:os')
+const path = require('node:path')
+const http = require('node:http')
+const crypto = require('node:crypto')
+const net = require('node:net')
+const { spawn, execFile, execFileSync } = require('node:child_process')
+const { pathToFileURL } = require('node:url')
+const { promisify } = require('node:util')
+const execFileAsync = promisify(execFile)
+
+const REPO = path.resolve(__dirname, '..')
+const PLUGIN_DIR = path.join(REPO, 'plugin/dsh-ghost-hive')
+const RESOURCES = process.env.DSH_STATION_RESOURCES ?? '/Applications/Ghost DSH Station.app/Contents/Resources'
+const NODE = path.join(RESOURCES, 'node')
+const CLI = path.join(RESOURCES, 'node_modules/@deepseek-ai/dsh/lib/bin.js')
+const INSTALL_DIR = path.join(RESOURCES, 'node_modules/@deepseek-ai/dsh')
+const PROFILE = 'hive-approval-stats'
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
+
+function parseArgs(argv) {
+  const out = { keepTemp: false, outDir: null, all: [] }
+  for (let i = 0; i < argv.length; i += 1) {
+    if (argv[i] === '--keep-temp') out.keepTemp = true
+    else if (argv[i] === '--out') { const value = argv[++i]; if (typeof value !== 'string' || value.trim() === '') throw new Error('--out needs a directory'); out.outDir = path.resolve(value) }
+    else if (argv[i] === '--help' || argv[i] === '-h') { process.stdout.write('Usage: node scripts/run-approval-stats [--keep-temp] [--out DIR]\n'); process.exit(0) }
+    else throw new Error('unknown argument: ' + argv[i])
+  }
+  return out
+}
+
+async function run(file, args, options = {}) {
+  try {
+    const { stdout, stderr } = await execFileAsync(file, args, { maxBuffer: 32 * 1024 * 1024, timeout: 180_000, ...options })
+    return { code: 0, stdout, stderr }
+  } catch (error) {
+    return { code: typeof error.code === 'number' ? error.code : 1, stdout: error.stdout ?? '', stderr: error.stderr ?? '' }
+  }
+}
+
+async function waitUntil(label, fn, timeoutMs = 30_000, intervalMs = 250) {
+  const end = Date.now() + timeoutMs
+  let last
+  while (Date.now() < end) {
+    try { const value = await fn(); if (value) return value } catch (error) { last = error }
+    await sleep(intervalMs)
+  }
+  throw new Error('timed out waiting for ' + label + (last ? ': ' + last.message : ''))
+}
+
+function getFreePort() {
+  return new Promise((resolve, reject) => {
+    const server = net.createServer()
+    server.listen(0, '127.0.0.1', () => { const { port } = server.address(); server.close(() => resolve(port)) })
+    server.on('error', reject)
+  })
+}
+
+async function startHost({ cwd, overlayPath, port, hostEnv, rawDir, label }) {
+  const logPath = path.join(rawDir, 'host-' + label + '.log')
+  const child = spawn(NODE, [CLI, '--profile', PROFILE, '--patch', overlayPath, '--host', '127.0.0.1', '--port', String(port), '--no-open'], { cwd, env: hostEnv, stdio: ['ignore', 'pipe', 'pipe'] })
+  let out = '', err = '', exitInfo = null
+  const exit = new Promise(resolve => child.once('exit', (code, signal) => { exitInfo = { code, signal }; resolve(exitInfo) }))
+  child.stdout.on('data', chunk => { out += chunk.toString(); fs.appendFileSync(logPath, chunk) })
+  child.stderr.on('data', chunk => { err += chunk.toString(); fs.appendFileSync(logPath, chunk) })
+  let url = null
+  await waitUntil('host ' + label, async () => {
+    if (exitInfo) throw new Error('host exited: ' + JSON.stringify(exitInfo) + '\n' + out + '\n' + err)
+    const match = out.match(/dsh web: (http:\/\/127\.0\.0\.1:\d+\/?\??\S*)/)
+    if (match) { url = match[1].trim(); return true }
+    return false
+  }, 45_000, 250)
+  return { child, exit, getExit: () => exitInfo, url, logPath }
+}
+
+async function stopHost(host) {
+  if (!host) return null
+  let result = host.getExit()
+  if (!result) {
+    host.child.kill('SIGTERM')
+    result = await Promise.race([host.exit, sleep(10_000).then(() => 'timeout')])
+    if (result === 'timeout') { host.child.kill('SIGKILL'); result = await host.exit }
+  }
+  return result
+}
+
+async function controlCall(base, token, route, method = 'GET', body = null) {
+  const options = { method, headers: { 'x-hive-probe-token': token } }
+  if (body !== null) { options.headers['content-type'] = 'application/json'; options.body = JSON.stringify(body) }
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), 60_000)
+  try {
+    const response = await fetch(base + route, { ...options, signal: controller.signal })
+    const value = await response.json()
+    if (!response.ok) throw new Error(route + ' -> ' + response.status + ' ' + JSON.stringify(value))
+    return value
+  } finally { clearTimeout(timer) }
+}
+
+// Real Web/Gateway path: exchange the launch token for the session cookie, then
+// POST the same client-request envelope the browser's connection RPC sends.
+async function createGatewayBridge(host) {
+  const url = new URL(host.url)
+  const token = url.searchParams.get('token')
+  if (!token) throw new Error('host url lacks launch token')
+  const launch = await fetch('http://127.0.0.1:' + url.port + '/?token=' + encodeURIComponent(token), { redirect: 'manual' })
+  const cookie = (launch.headers.getSetCookie?.()[0] ?? launch.headers.get('set-cookie') ?? '').split(';')[0]
+  if (!cookie) throw new Error('launch token exchange did not return a session cookie')
+  return async (endpoint, args) => {
+    const rpcId = crypto.randomUUID()
+    const response = await fetch('http://127.0.0.1:' + url.port + '/api/' + endpoint, {
+      method: 'POST',
+      headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ type: 'client-request', rpcId, method: endpoint, payload: { args } }),
+    })
+    const text = await response.text()
+    if (!response.ok) throw new Error('gateway ' + endpoint + ' HTTP ' + response.status + ': ' + text.slice(0, 300))
+    const body = JSON.parse(text)
+    if (body?.rpcId !== rpcId || body?.type !== 'server-response' || !body.result) throw new Error('invalid gateway envelope')
+    return body.result
+  }
+}
+
+function readJson(file) { return JSON.parse(fs.readFileSync(file, 'utf8')) }
+
+function hashDirectory(dir) {
+  const entries = []
+  for (const name of fs.readdirSync(dir).sort()) {
+    const full = path.join(dir, name)
+    const stat = fs.lstatSync(full)
+    if (stat.isFile()) entries.push(name + ':' + stat.size + ':' + crypto.createHash('sha256').update(fs.readFileSync(full)).digest('hex'))
+  }
+  return crypto.createHash('sha256').update(entries.join('\n')).digest('hex')
+}
+
+function textOf(content) {
+  if (typeof content === 'string') return content
+  if (!Array.isArray(content)) return ''
+  return content.map(part => typeof part === 'string' ? part : (part && part.type === 'text' ? part.text : '')).join('')
+}
+
+function makeMockServer(plans, logFile) {
+  const server = http.createServer((req, res) => {
+    const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+    if (req.method === 'GET' && url.pathname === '/health') { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ ok: true })); return }
+    if (req.method !== 'POST' || !url.pathname.endsWith('/chat/completions')) { res.writeHead(404).end('{}'); return }
+    const chunks = []
+    req.on('data', chunk => chunks.push(chunk))
+    req.on('end', () => {
+      let body
+      try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')) } catch { res.writeHead(400).end('{}'); return }
+      const messages = Array.isArray(body.messages) ? body.messages : []
+      const lastUserIdx = messages.map(m => m && m.role).lastIndexOf('user')
+      const userText = messages.filter(m => m && m.role === 'user').map(m => textOf(m.content)).join('\n')
+      const plan = plans.find(item => userText.includes(item.marker)) ?? null
+      const toolCount = lastUserIdx >= 0 ? messages.slice(lastUserIdx + 1).filter(m => m && m.role === 'tool').length : 0
+      const planned = plan && toolCount < plan.calls.length ? plan.calls[toolCount] : null
+      fs.appendFileSync(logFile, JSON.stringify({ at: new Date().toISOString(), model: body.model ?? null, marker: plan ? plan.id : null, toolCount, planned: planned ? planned.name : null, userPreview: userText.slice(0, 100) }) + '\n')
+      const created = Math.floor(Date.now() / 1000)
+      const base = { id: 'chatcmpl-hive-stats-' + created, object: 'chat.completion.chunk', created, model: body.model ?? 'mock-echo' }
+      res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-cache', connection: 'keep-alive' })
+      const send = value => res.write('data: ' + JSON.stringify(value) + '\n\n')
+      if (planned) {
+        const callId = 'call-hive-stats-' + plan.id + '-' + toolCount + '-' + crypto.randomBytes(3).toString('hex')
+        send({ ...base, choices: [{ index: 0, delta: { role: 'assistant', tool_calls: [{ index: 0, id: callId, type: 'function', function: { name: planned.name, arguments: JSON.stringify(planned.arguments) } }] }, finish_reason: null }] })
+        send({ ...base, choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }], usage: { prompt_tokens: 20, completion_tokens: 10, total_tokens: 30 } })
+      } else {
+        const reply = 'HIVE_STATS_DONE ' + (plan ? plan.id : 'none') + ' toolCount=' + toolCount
+        send({ ...base, choices: [{ index: 0, delta: { role: 'assistant', content: reply }, finish_reason: null }] })
+        send({ ...base, choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 20, completion_tokens: 10, total_tokens: 30 } })
+      }
+      res.write('data: [DONE]\n\n')
+      res.end()
+    })
+  })
+  return new Promise((resolve, reject) => {
+    server.on('error', reject)
+    server.listen(0, '127.0.0.1', () => resolve({ server, port: server.address().port }))
+  })
+}
+
+function probeSource({ executionModuleUrl, hostRegistryUrl }) {
+  return [
+    "import fs from 'node:fs'",
+    "import http from 'node:http'",
+    "import path from 'node:path'",
+    "import crypto from 'node:crypto'",
+    "import { readSessionEvents } from " + JSON.stringify(executionModuleUrl),
+    "import { getHostEntry } from " + JSON.stringify(hostRegistryUrl),
+    "export const name = 'hive-approval-stats-probe'",
+    "export const inject = ['sessionController']",
+    "const RELEVANT = new Set(['tool/call','tool/result','tool/ptc-dispatch-start','tool/ptc-dispatch','approval/asked','approval/decided'])",
+    "function sendJson(res, status, value) { const body = JSON.stringify(value, null, 2) + '\\n'; res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'content-length': Buffer.byteLength(body) }); res.end(body) }",
+    "async function readBody(req) { const chunks = []; let size = 0; for await (const chunk of req) { size += chunk.length; if (size > 256 * 1024) throw new Error('body too large'); chunks.push(chunk) } try { return JSON.parse(Buffer.concat(chunks).toString('utf8')) } catch { return {} } }",
+    "function pickEvent(event) {",
+    "  const data = event.data && typeof event.data === 'object' ? event.data : {}",
+    "  if (event.type === 'tool/call') return { seq: event.seq, type: event.type, time: event.time, data: { callId: data.callId, name: data.name, arguments: data.arguments } }",
+    "  if (event.type === 'tool/result') return { seq: event.seq, type: event.type, time: event.time, data: { toolCallId: data.message && data.message.toolCallId, isError: data.message && data.message.isError === true, error: data.error ?? null } }",
+    "  if (event.type === 'tool/ptc-dispatch-start' || event.type === 'tool/ptc-dispatch') return { seq: event.seq, type: event.type, time: event.time, data: { rootCallId: data.rootCallId, parentCallId: data.parentCallId, subCallId: data.subCallId, name: data.name, arguments: data.arguments, isError: data.isError ?? null, error: data.error ?? null } }",
+    "  if (event.type === 'approval/asked') return { seq: event.seq, type: event.type, time: event.time, data: { id: data.id, toolName: data.toolName, callId: data.callId ?? null, reasonKind: typeof data.reason === 'string' && data.reason.includes('HIVE_STATS_ALLOW') ? 'allow-fixture' : typeof data.reason === 'string' && data.reason.includes('HIVE_STATS_DENY') ? 'deny-fixture' : 'other' } }",
+    "  if (event.type === 'approval/decided') return { seq: event.seq, type: event.type, time: event.time, data: { id: data.id, outcome: data.outcome } }",
+    "  return null",
+    "}",
+    "export function apply(ctx, config) {",
+    "  for (const key of ['stateDir','workspacePath','controlToken']) if (typeof config?.[key] !== 'string' || config[key] === '') throw new Error('hive-approval-stats-probe: config.' + key + ' is required')",
+    "  const entry = () => getHostEntry('dsh-ghost-hive') ?? null",
+    "  // Native approval path fixture: a real tools/pre-execute ask feeds the real approval service.",
+    "  ctx.on('tools/pre-execute', async (exec, next) => {",
+    "    if (exec && exec.name === 'bash') {",
+    "      const description = typeof exec.arguments?.description === 'string' ? exec.arguments.description : ''",
+    "      if (description.includes('HIVE_STATS_ALLOW')) { fs.appendFileSync(path.join(config.stateDir, 'probe-events.log'), 'pre-execute allow ask\\n'); return { kind: 'ask', reason: 'hive approval-stats fixture HIVE_STATS_ALLOW' } }",
+    "      if (description.includes('HIVE_STATS_DENY')) { fs.appendFileSync(path.join(config.stateDir, 'probe-events.log'), 'pre-execute deny ask\\n'); return { kind: 'ask', reason: 'hive approval-stats fixture HIVE_STATS_DENY' } }",
+    "    } return next()",
+    "  })",
+    "  // Loopback answerer fixture (not a human); native approval service still logs asked/decided.",
+    "  ctx.on('approval/request', async (request, next) => {",
+    "    const reason = typeof request?.reason === 'string' ? request.reason : ''",
+    "    fs.appendFileSync(path.join(config.stateDir, 'probe-events.log'), 'approval/request ' + JSON.stringify({ toolName: request?.toolName ?? null, reasonKind: reason.includes('HIVE_STATS_ALLOW') ? 'allow' : reason.includes('HIVE_STATS_DENY') ? 'deny' : 'other' }) + '\\n')",
+    "    if (reason.includes('HIVE_STATS_ALLOW')) return 'allowed-once'",
+    "    if (reason.includes('HIVE_STATS_DENY')) return 'rejected'",
+    "    return next()",
+    "  }, { global: true, prepend: true })",
+    "  let workspaceId = null",
+    "  async function ensureSession() {",
+    "    const controller = ctx.sessionController",
+    "    if (workspaceId) return { controller, workspaceId }",
+    "    const workspaceController = ctx.get ? ctx.get('workspaceController') : ctx.workspaceController",
+    "    if (!workspaceController || typeof workspaceController.create !== 'function') throw new Error('workspaceController unavailable')",
+    "    const ws = await workspaceController.create({ path: config.workspacePath })",
+    "    workspaceId = ws?.workspace?.workspaceId ?? ws?.workspaceId ?? ws?.id ?? ws",
+    "    return { controller, workspaceId }",
+    "  }",
+    "  async function nativeTurn(body) {",
+    "    const { controller, workspaceId: wsId } = await ensureSession()",
+    "    let sessionId = typeof body.sessionId === 'string' && body.sessionId !== '' ? body.sessionId : null",
+    "    if (!sessionId) { const created = await controller.create({ workspaceId: wsId, ...(typeof body.agentPreset === 'string' && body.agentPreset !== '' ? { agentPreset: body.agentPreset } : {}) }); sessionId = typeof created === 'string' ? created : (created?.sessionId ?? created?.id ?? null) }",
+    "    if (typeof sessionId !== 'string' || sessionId === '') throw new Error('session create returned no id')",
+    "    const before = await readSessionEvents(controller, sessionId, AbortSignal.timeout(30_000), { maxMessages: 1000 })",
+    "    const afterSeq = before.reduce((max, event) => Math.max(max, event.seq ?? 0), 0)",
+    "    const requestId = 'hive-stats-' + crypto.randomUUID()",
+    "    await controller.prompt({ requestId, sessionId, mode: 'queue', content: [{ type: 'text', text: String(body.text ?? '') }] }, AbortSignal.timeout(120_000))",
+    "    const deadline = Date.now() + 120_000",
+    "    while (Date.now() < deadline) {",
+    "      const events = await readSessionEvents(controller, sessionId, AbortSignal.timeout(30_000), { maxMessages: 1000 })",
+    "      const fresh = events.filter(event => (event.seq ?? 0) > afterSeq)",
+    "      if (fresh.some(event => event.type === 'turn/end')) return { ok: true, sessionId, requestId, freshTypes: fresh.map(event => event.type) }",
+    "      await new Promise(resolve => setTimeout(resolve, 250))",
+    "    }",
+    "    throw new Error('native turn did not finish')",
+    "  }",
+    "  async function rawSnapshot() {",
+    "    const controller = ctx.sessionController",
+    "    const listed = await controller.list({}, AbortSignal.timeout(10_000))",
+    "    if (!Array.isArray(listed?.items)) throw new Error('invalid session list')",
+    "    const sessions = []",
+    "    for (const item of listed.items) {",
+    "      if (typeof item?.sessionId !== 'string') continue",
+    "      const all = await readSessionEvents(controller, item.sessionId, AbortSignal.timeout(30_000), { maxMessages: 1000 })",
+    "      const events = []",
+    "      for (const event of all) { if (!RELEVANT.has(event.type)) continue; const picked = pickEvent(event); if (picked) events.push(picked) }",
+    "      sessions.push({ sessionId: item.sessionId, updatedAt: item.updatedAt ?? null, totalEventCount: all.length, maxSeq: all.reduce((max, event) => Math.max(max, event.seq ?? 0), 0), events })",
+    "    }",
+    "    return { listed: listed.items.length, sessions }",
+    "  }",
+    "  const server = http.createServer(async (req, res) => {",
+    "    try {",
+    "      if (req.headers['x-hive-probe-token'] !== config.controlToken) { sendJson(res, 401, { error: 'unauthorized' }); return }",
+    "      const url = new URL(req.url ?? '/', 'http://127.0.0.1')",
+    "      if (req.method === 'POST' && url.pathname === '/native-turn') { sendJson(res, 200, await nativeTurn(await readBody(req))); return }",
+    "      if (req.method === 'GET' && url.pathname === '/raw') { sendJson(res, 200, await rawSnapshot()); return }",
+    "      if (req.method === 'GET' && url.pathname === '/stats') {",
+    "        const diagnostics = entry()?.hiveDiagnostics",
+    "        if (!diagnostics || typeof diagnostics.approvalStats !== 'function') throw new Error('production approvalStats unavailable')",
+    "        const args = {}",
+    "        if (url.searchParams.has('window')) args.window = url.searchParams.get('window')",
+    "        if (url.searchParams.has('sort')) args.sort = url.searchParams.get('sort')",
+    "        sendJson(res, 200, await diagnostics.approvalStats(args)); return",
+    "      }",
+    "      if (req.method === 'GET' && url.pathname === '/entry') { const value = entry(); sendJson(res, 200, { hasEntry: Boolean(value), hasDiagnostics: Boolean(value?.hiveDiagnostics), hasApprovalStats: typeof value?.hiveDiagnostics?.approvalStats === 'function' }); return }",
+    "      sendJson(res, 404, { error: 'not found' })",
+    "    } catch (error) { ctx.logger?.warn?.('hive-approval-stats-probe: ' + (error?.stack ?? error)); if (!res.headersSent) sendJson(res, 500, { error: String(error?.message ?? error) }); else res.end() }",
+    "  })",
+    "  ctx.effect(() => {",
+    "    server.listen(0, '127.0.0.1')",
+    "    const onListening = () => { const address = server.address(); fs.writeFileSync(path.join(config.stateDir, 'stats-probe-control.json'), JSON.stringify({ pid: process.pid, port: address.port }, null, 2) + '\\n', { mode: 0o600 }) }",
+    "    server.on('listening', onListening)",
+    "    return () => { server.off('listening', onListening); server.close() }",
+    "  })",
+    "}",
+    ""
+  ].join('\n')
+}
+
+function analyzeRaw(raw) {
+  const totals = { rootToolCalls: 0, rootBash: 0, rootRunCode: 0, nestedBash: 0, nestedRunCode: 0, bashCommands: [], asked: 0, outcomes: {}, approvalsByCallId: new Map(), nestedSubCalls: [], rootStatus: 0, nestedStatus: 0, rootTouch: 0, nestedTouch: 0, rootEcho: 0, bashCallsWithoutApproval: 0 }
+  for (const session of raw.sessions ?? []) {
+    const events = Array.isArray(session.events) ? session.events : []
+    const approvalCallIds = new Set()
+    for (const event of events) {
+      if (event.type === 'approval/asked') { totals.asked += 1; if (event.data.callId) approvalCallIds.add(event.data.callId) }
+      if (event.type === 'approval/decided') totals.outcomes[event.data.outcome] = (totals.outcomes[event.data.outcome] ?? 0) + 1
+    }
+    for (const event of events) {
+      if (event.type === 'approval/asked') {
+        const decided = events.find(item => item.type === 'approval/decided' && item.data.id === event.data.id)
+        totals.approvalsByCallId.set(event.data.callId, decided ? decided.data.outcome : 'pending')
+      }
+      if (event.type === 'tool/call') {
+        totals.rootToolCalls += 1
+        if (event.data.name === 'run_code') { totals.rootRunCode += 1; continue }
+        if (event.data.name !== 'bash') continue
+        totals.rootBash += 1
+        let args = null; try { args = JSON.parse(event.data.arguments) } catch { args = null }
+        const command = typeof args?.command === 'string' ? args.command : ''
+        totals.bashCommands.push({ scope: 'root', callId: event.data.callId, command, hasApproval: approvalCallIds.has(event.data.callId) })
+        if (command === 'git status --short') totals.rootStatus += 1
+        if (command.startsWith('touch ')) totals.rootTouch += 1
+        if (command.startsWith('echo ')) totals.rootEcho += 1
+      }
+      if (event.type === 'tool/ptc-dispatch-start') {
+        const seen = totals.nestedSubCalls.some(item => item.subCallId === event.data.subCallId)
+        if (seen) continue
+        totals.nestedSubCalls.push({ subCallId: event.data.subCallId, name: event.data.name })
+        if (event.data.name === 'run_code') { totals.nestedRunCode += 1; continue }
+        if (event.data.name !== 'bash') continue
+        totals.nestedBash += 1
+        const args = event.data.arguments && typeof event.data.arguments === 'object' ? event.data.arguments : {}
+        const command = typeof args.command === 'string' ? args.command : ''
+        totals.bashCommands.push({ scope: 'nested', callId: event.data.subCallId, command, hasApproval: approvalCallIds.has(event.data.subCallId) })
+        if (command === 'git status --short') totals.nestedStatus += 1
+        if (command.startsWith('touch ')) totals.nestedTouch += 1
+      }
+    }
+  }
+  totals.bashCallsWithoutApproval = totals.bashCommands.filter(item => !item.hasApproval).length
+  return totals
+}
+
+async function main() {
+  const args = parseArgs(process.argv.slice(2))
+  const runId = new Date().toISOString().replace(/[-:.TZ]/g, '').slice(0, 14) + '-' + crypto.randomBytes(3).toString('hex')
+  const temp = path.join(os.tmpdir(), 'ghost-hive-approval-stats-' + runId)
+  const rawDir = path.join(temp, 'raw')
+  const dshHome = path.join(temp, 'dsh-home')
+  const userHome = path.join(temp, 'user-home')
+  const documents = path.join(userHome, 'Documents')
+  const workspacePath = path.join(temp, 'workspace')
+  const profileDir = path.join(dshHome, 'profiles', PROFILE)
+  const stateDir = path.join(temp, 'hive-state')
+  const probeDir = path.join(temp, 'probe')
+  const binDir = path.join(temp, 'bin')
+  const overlayPath = path.join(temp, 'approval-stats.overlay.yml')
+  const outDir = args.outDir ?? null
+  for (const dir of [temp, rawDir, dshHome, userHome, documents, workspacePath, stateDir, probeDir, binDir]) fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
+  if (outDir) { fs.rmSync(outDir, { recursive: true, force: true }); fs.mkdirSync(path.join(outDir, 'raw'), { recursive: true }) }
+
+  const env = {
+    PATH: binDir + ':' + (process.env.PATH ?? '/usr/bin:/bin:/usr/sbin:/sbin'),
+    HOME: userHome, TMPDIR: '/tmp', LANG: 'en_US.UTF-8',
+    DSH_HOME: dshHome, DSH_PROFILE: PROFILE, DSH_PROFILE_DIR: profileDir,
+    DSH_INSTALL_DIR: INSTALL_DIR, DSH_NODE_EXECUTABLE: NODE, DSH_TELEMETRY_MODE: 'DISABLED',
+  }
+  const mockKey = crypto.randomBytes(16).toString('hex')
+  const hostEnv = { ...env, HIVE_STATS_MOCK_KEY: mockKey }
+  const token = crypto.randomBytes(16).toString('hex')
+  const checks = []
+  const failures = []
+  const check = (id, description, pass, detail) => { checks.push({ id, description, pass: Boolean(pass), detail: detail === undefined ? null : detail }); if (!pass) failures.push(id) }
+  let mock = null, host = null, evidence = null
+  let exitCode = 1
+  const started = Date.now()
+  try {
+    execFileSync('git', ['init', '-q'], { cwd: workspacePath, env })
+    execFileSync('git', ['config', 'user.email', 'fixture@example.invalid'], { cwd: workspacePath, env })
+    execFileSync('git', ['config', 'user.name', 'Fixture'], { cwd: workspacePath, env })
+    fs.writeFileSync(path.join(workspacePath, 'README.md'), '# fixture\n')
+    execFileSync('git', ['add', 'README.md'], { cwd: workspacePath, env })
+    execFileSync('git', ['commit', '-q', '-m', 'fixture'], { cwd: workspacePath, env })
+  } catch { /* setup of git fixture continues below without symlink trick */ }
+
+  try {
+    // Rewrite the probe package cleanly (the symlink placeholder above is never used).
+    for (const name of fs.readdirSync(probeDir)) fs.rmSync(path.join(probeDir, name), { recursive: true, force: true })
+    fs.writeFileSync(path.join(probeDir, 'package.json'), JSON.stringify({ name: '@local/hive-approval-stats-probe', version: '0.1.0', private: true, type: 'module', exports: { '.': './index.mjs', './package.json': './package.json' }, dsh: { bundle: { patch: './cordis.patch.yml' } }, engines: { dsh: '^0.3.0-rc.4 || 0.4.0-alpha.1 || 0.4.0-alpha.2 || 0.4.0-rc.1' } }, null, 2) + '\n')
+    fs.writeFileSync(path.join(probeDir, 'cordis.patch.yml'), ['- insert:', '    - id: hive-approval-stats-probe', "      name: '@local/hive-approval-stats-probe'", '      config: {}', ''].join('\n'))
+    fs.writeFileSync(path.join(probeDir, 'index.mjs'), probeSource({ executionModuleUrl: pathToFileURL(path.join(PLUGIN_DIR, 'lib/execution.js')).href, hostRegistryUrl: pathToFileURL(path.join(PLUGIN_DIR, 'lib/host-registry.js')).href }))
+
+    const cliVersion = (await run(NODE, [CLI, '--version'], { env })).stdout.trim()
+    const init = await run(NODE, [CLI, '--profile', PROFILE, '--from-default-profile', 'web', '--dump-config'], { cwd: userHome, env })
+    if (init.code !== 0) throw new Error('profile init failed: ' + init.stderr)
+    const install = await run(NODE, [CLI, 'plugin', '--profile', PROFILE, 'add', PLUGIN_DIR], { cwd: temp, env })
+    if (install.code !== 0) throw new Error('plugin add failed: ' + install.stdout + '\n' + install.stderr)
+    fs.writeFileSync(path.join(rawDir, 'plugin-install.log'), [install.stdout.trimEnd(), install.stderr.trimEnd()].filter(Boolean).join('\n') + '\n', { mode: 0o600 })
+    const manifestPath = path.join(profileDir, 'package.json')
+    const manifest = readJson(manifestPath)
+    manifest.dependencies ??= {}
+    manifest.dependencies['@local/hive-approval-stats-probe'] = 'file:' + probeDir
+    manifest.dsh ??= {}; manifest.dsh.profile ??= {}; manifest.dsh.profile.bundles ??= []
+    if (!manifest.dsh.profile.bundles.includes('@local/hive-approval-stats-probe')) manifest.dsh.profile.bundles.push('@local/hive-approval-stats-probe')
+    fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + '\n')
+    fs.mkdirSync(path.join(profileDir, 'node_modules/@local'), { recursive: true })
+    try { fs.symlinkSync(probeDir, path.join(profileDir, 'node_modules/@local/hive-approval-stats-probe'), 'dir') } catch { /* already linked */ }
+
+    const long100 = 'echo ' + 'x'.repeat(95)
+    const long101 = 'echo ' + 'x'.repeat(96)
+    const sensitiveKey = 'echo API_KEY=sk-test-dummy1234567890'
+    const sensitiveToken = 'echo TOKEN=fixture-dummy-token-1234567890'
+    const plans = [
+      { id: 'main', marker: 'HIVE_STATS_RUN_A', calls: [
+        { name: 'bash', arguments: { command: 'git status --short', description: 'stats fixture status one' } },
+        { name: 'bash', arguments: { command: 'git status --short', description: 'stats fixture status two' } },
+        { name: 'bash', arguments: { command: 'git status --short', description: 'stats fixture status three' } },
+        { name: 'bash', arguments: { command: 'git branch --show-current', description: 'stats fixture branch' } },
+        { name: 'bash', arguments: { command: 'touch allowed-approval.txt', description: 'stats fixture HIVE_STATS_ALLOW' } },
+        { name: 'bash', arguments: { command: 'touch denied-approval.txt', description: 'stats fixture HIVE_STATS_DENY' } },
+        { name: 'bash', arguments: { command: 'echo one && echo two', description: 'stats fixture compound' } },
+        { name: 'bash', arguments: { command: long100, description: 'stats fixture length 100' } },
+        { name: 'bash', arguments: { command: long101, description: 'stats fixture length 101' } },
+        { name: 'bash', arguments: { command: sensitiveKey, description: 'stats fixture sensitive key' } },
+        { name: 'bash', arguments: { command: sensitiveToken, description: 'stats fixture HIVE_STATS_ALLOW sensitive approval' } },
+      ] },
+      { id: 'ptc', marker: 'HIVE_STATS_RUN_PTC', calls: [
+        { name: 'run_code', arguments: { description: 'stats fixture nested PTC', code: [
+          "const a = await tools.bash({ description: 'stats nested status', command: 'git status --short', workdir: " + JSON.stringify(workspacePath) + " });",
+          "const b = await tools.bash({ description: 'stats nested HIVE_STATS_ALLOW', command: 'touch nested-allowed.txt', workdir: " + JSON.stringify(workspacePath) + " });",
+          'await Promise.all([a, b]);',
+        ].join('\n') } },
+      ] },
+    ]
+    const mockLog = path.join(rawDir, 'mock-requests.jsonl')
+    mock = await makeMockServer(plans, mockLog)
+    const q = value => JSON.stringify(value)
+    fs.writeFileSync(overlayPath, [
+      '- id: agent-default-model',
+      '  config:',
+      '    provider: hive-approval-stats-mock',
+      '    model: mock-echo',
+      '- id: session-title-llm',
+      '  disabled: true',
+      '- id: session-log-deepseek',
+      '  disabled: true',
+      '- id: workspace-controller',
+      '  config:',
+      '    documentsDirectory: ' + q(documents),
+      '- id: sandbox-policy',
+      '  config:',
+      '    mode: danger-full-access',
+      '- id: approval',
+      '  config:',
+      '    policy: ask',
+      '- id: permission',
+      '  config:',
+      '    presets:',
+      '      read-only:',
+      '        sandbox: read-only',
+      '        approval: ask',
+      '      workspace-write:',
+      '        sandbox: workspace-write',
+      '        approval: ask',
+      '      danger-full-access:',
+      '        sandbox: danger-full-access',
+      '        approval: ask',
+      '    defaultPreset: danger-full-access',
+      '- id: dsh-ghost-hive',
+      '  config:',
+      '    stateDir: ' + q(stateDir),
+      '- id: hive-approval-stats-probe',
+      '  config:',
+      '    stateDir: ' + q(stateDir),
+      '    workspacePath: ' + q(workspacePath),
+      '    controlToken: ' + q(token),
+      '- insert:',
+      '    - id: llm-pi-ai-hive-approval-stats-mock',
+      '      name: "@deepseek-ai/dsh-llm-pi-ai/provider"',
+      '      config:',
+      '        provider: hive-approval-stats-mock',
+      '        displayName: Hive Approval Stats Mock',
+      '        apiKeyEnv: HIVE_STATS_MOCK_KEY',
+      '        api: openai-completions',
+      '        baseURL: ' + q('http://127.0.0.1:' + mock.port + '/v1'),
+      '        models:',
+      '          - id: mock-echo',
+      '            name: Mock Echo',
+      '            contextWindow: 65536',
+      '            maxTokens: 1024',
+      '            input: ["text"]',
+      '            reasoningEfforts: false',
+      '',
+    ].join('\n'), { mode: 0o600 })
+
+    host = await startHost({ cwd: userHome, overlayPath, port: await getFreePort(), hostEnv, rawDir, label: '1' })
+    check('H01', 'isolated real DSH Host started and loaded plugin + probe', Boolean(cliVersion) && Boolean(host.url), { cliVersion, url: host.url })
+    const control = await waitUntil('probe control', () => { try { return readJson(path.join(stateDir, 'stats-probe-control.json')) } catch { return null } })
+    const base = 'http://127.0.0.1:' + control.port
+    const entry = await controlCall(base, token, '/entry')
+    check('H02', 'production hiveDiagnostics.approvalStats entry is reachable in isolated Host', entry.hasEntry && entry.hasDiagnostics && entry.hasApprovalStats, entry)
+
+    const turnA = await controlCall(base, token, '/native-turn', 'POST', { agentPreset: 'standard', text: 'HIVE_STATS_RUN_A please run the fixture tools' })
+    const turnB = await controlCall(base, token, '/native-turn', 'POST', { agentPreset: 'ptc', text: 'HIVE_STATS_RUN_PTC please run the nested fixture tools' })
+    check('H03', 'native user turns finished through real sessionController.prompt (standard + PTC presets)', turnA.ok && turnB.ok && Boolean(turnA.sessionId) && Boolean(turnB.sessionId) && turnA.sessionId !== turnB.sessionId, { standardSessionPresent: Boolean(turnA.sessionId), ptcSessionPresent: Boolean(turnB.sessionId), turns: 2 })
+
+    const allowedExists = fs.existsSync(path.join(workspacePath, 'allowed-approval.txt'))
+    const deniedExists = fs.existsSync(path.join(workspacePath, 'denied-approval.txt'))
+    const nestedAllowedExists = fs.existsSync(path.join(workspacePath, 'nested-allowed.txt'))
+    check('H04', 'approved calls actually executed; rejected call did not', allowedExists && !deniedExists && nestedAllowedExists, { allowedExists, deniedExists, nestedAllowedExists })
+
+    const raw = await controlCall(base, token, '/raw')
+    const rawStats = analyzeRaw(raw)
+    const targetRaw = (raw.sessions ?? []).find(session => session.sessionId === turnA.sessionId) ?? null
+    check('H05', 'native log contains root and PTC nested calls plus approval/asked + approval/decided pairs', rawStats.rootBash === 11 && rawStats.rootRunCode === 1 && rawStats.nestedBash === 2 && rawStats.asked === 4 && rawStats.outcomes['allowed-once'] === 3 && rawStats.outcomes.rejected === 1, { rootBash: rawStats.rootBash, rootRunCode: rawStats.rootRunCode, nestedBash: rawStats.nestedBash, asked: rawStats.asked, outcomes: rawStats.outcomes })
+
+    const stateBefore = hashDirectory(stateDir)
+    const rawEventsBefore = (raw.sessions ?? []).reduce((sum, session) => sum + session.totalEventCount, 0)
+    const reportDefault = await controlCall(base, token, '/stats')
+    const report24 = await controlCall(base, token, '/stats?window=24h&sort=usage')
+    const report30 = await controlCall(base, token, '/stats?window=30d&sort=approvals')
+    const reportRecent = await controlCall(base, token, '/stats?window=7d&sort=recent')
+    const reportRepeat = await controlCall(base, token, '/stats')
+    // Exercise the real DSH Gateway /api RPC exactly as the Web client does.
+    const gateway = await createGatewayBridge(host)
+    const gatewayOptions = await gateway('hive/approvalStats', { options: { window: '24h', sort: 'approvals' } })
+    const gatewayDefault = await gateway('hive/approvalStats', {})
+    const gatewayLegacy = await gateway('hive/approvalStats', { window: '24h', sort: 'usage' })
+    const report24Approvals = await controlCall(base, token, '/stats?window=24h&sort=approvals')
+    const stableReport = value => { const copy = JSON.parse(JSON.stringify(value)); delete copy.generatedAt; delete copy.windowStart; return JSON.stringify(copy) }
+    const rawAfter = await controlCall(base, token, '/raw')
+    const stateAfter = hashDirectory(stateDir)
+    const rawEventsAfter = (rawAfter.sessions ?? []).reduce((sum, session) => sum + session.totalEventCount, 0)
+    check('H06', 'statistics reads are strictly read-only (native log unchanged, Hive state dir unchanged)', stateBefore === stateAfter && rawEventsBefore === rawEventsAfter && stableReport(reportDefault) === stableReport(reportRepeat), { stateBefore, stateAfter, rawEventsBefore, rawEventsAfter, repeatEqual: stableReport(reportDefault) === stableReport(reportRepeat) })
+    const stateFiles = fs.readdirSync(stateDir)
+    check('H07', 'no separate per-approval audit file is created', stateFiles.every(name => !/approval.*(audit|stats)|audit.*approval/i.test(name)), { stateFiles })
+
+    // Independent expectations computed only from raw native records.
+    const rawBash = rawStats.rootBash + rawStats.nestedBash
+    const tooLong = rawStats.bashCommands.filter(item => Array.from(item.command.trim()).length > 100).length
+    const sensitive = rawStats.bashCommands.filter(item => /(?:API_KEY|TOKEN)=/.test(item.command)).length
+    const ignoredCallIds = new Set(rawStats.bashCommands.filter(item => Array.from(item.command.trim()).length > 100 || /(?:API_KEY|TOKEN)=/.test(item.command)).map(item => item.callId))
+    const ignoredAsked = [...rawStats.approvalsByCallId.keys()].filter(callId => ignoredCallIds.has(callId)).length
+    const expectedCounted = rawBash - tooLong - sensitive
+    const expectedCountedAsked = rawStats.asked - ignoredAsked
+    const expectedOutcomes = { allowedOnce: 0, rejected: 0 }
+    for (const [callId, outcome] of rawStats.approvalsByCallId) { if (ignoredCallIds.has(callId)) continue; if (outcome === 'allowed-once') expectedOutcomes.allowedOnce += 1; if (outcome === 'rejected') expectedOutcomes.rejected += 1 }
+    const expectedIgnoredAllowedOnce = [...rawStats.approvalsByCallId].filter(([callId, outcome]) => ignoredCallIds.has(callId) && outcome === 'allowed-once').length
+    const t = reportDefault.totals
+    check('H08', 'default report is 7d/usage and states it is read-only and never authorizes', reportDefault.window === '7d' && reportDefault.sort === 'usage' && reportDefault.readOnly === true && reportDefault.authorizes === false, { window: reportDefault.window, sort: reportDefault.sort, readOnly: reportDefault.readOnly, authorizes: reportDefault.authorizes })
+    check('H09', 'counted usage matches raw native bash calls minus too-long and sensitive records', t.uses === expectedCounted && t.ignored.tooLong === tooLong && t.ignored.sensitive === sensitive && t.ignored.container === rawStats.rootRunCode, { rawBash, tooLong, sensitive, expectedCounted, statsUses: t.uses, ignored: t.ignored })
+    check('H10', 'approval totals match raw asked/decided pairs; ignored command approvals are excluded whole', t.approvals.asked === expectedCountedAsked && t.approvals.allowedOnce === expectedOutcomes.allowedOnce && t.approvals.rejected === expectedOutcomes.rejected && t.ignoredApprovals.asked === ignoredAsked && t.ignoredApprovals.allowedOnce === expectedIgnoredAllowedOnce && t.unattributedApprovals.asked === 0, { rawAsked: rawStats.asked, expectedCountedAsked, expectedOutcomes, statsApprovals: t.approvals, expectedIgnoredAsked: ignoredAsked, ignoredApprovals: t.ignoredApprovals, unattributed: t.unattributedApprovals })
+    check('H11', 'all three windows include recent real records (24h / 7d / 30d)', report24.window === '24h' && report30.window === '30d' && report24.totals.uses === t.uses && report30.totals.uses === t.uses && report24.totals.approvals.asked === t.approvals.asked && report30.totals.approvals.asked === t.approvals.asked, { uses: [report24.totals.uses, reportDefault.totals.uses, report30.totals.uses], asked: [report24.totals.approvals.asked, reportDefault.totals.approvals.asked, report30.totals.approvals.asked], windowStarts: [report24.windowStart, reportDefault.windowStart, report30.windowStart] })
+    const gStatus = reportDefault.groups.find(item => item.key === 'git status')
+    const gBranch = reportDefault.groups.find(item => item.key === 'git branch')
+    const gTouch = reportDefault.groups.find(item => item.key === 'touch')
+    const gEcho = reportDefault.groups.find(item => item.key === 'echo')
+    check('H12', 'command + subcommand groups match raw calls including nested PTC attribution', Boolean(gStatus) && gStatus.uses === rawStats.rootStatus + rawStats.nestedStatus && gBranch && gBranch.uses === 1 && gTouch && gTouch.uses === rawStats.rootTouch + rawStats.nestedTouch && gEcho && gEcho.uses === 2, { gitStatusUses: gStatus?.uses, rawRootStatus: rawStats.rootStatus, rawNestedStatus: rawStats.nestedStatus, touchUses: gTouch?.uses, rawRootTouch: rawStats.rootTouch, rawNestedTouch: rawStats.nestedTouch, echoUses: gEcho?.uses })
+    check('H13', 'approvals attach to the matching command (including nested PTC callId), deny vs allow separated', gTouch && gTouch.approvals.asked === 3 && gTouch.approvals.allowedOnce === 2 && gTouch.approvals.rejected === 1 && gStatus && gStatus.approvals.asked === 0 && gBranch && gBranch.approvals.asked === 0, { touchApprovals: gTouch?.approvals, statusApprovals: gStatus?.approvals, branchApprovals: gBranch?.approvals })
+    check('H14', 'compound and simple usage share command group with differences, and compound remains ineligible for quick-add', gEcho && gEcho.uses === 2 && gEcho.eligibleUses === 1 && gEcho.nonEligibleUses === 1 && gEcho.quickAdd.eligible === false && gEcho.quickAdd.reason === 'compound' && gEcho.parseStatuses.compound === 1 && gEcho.variants.length === 2 && gStatus.quickAdd.eligible === true, { echoQuickAdd: gEcho?.quickAdd, echoParseStatuses: gEcho?.parseStatuses, echoVariantCount: gEcho?.variants?.length, statusQuickAdd: gStatus?.quickAdd })
+    check('H15', 'sensitive and over-101 values never appear in the report; 100-char command remains counted', gEcho && gEcho.uses === 2 && !JSON.stringify(reportDefault).includes('fixture-dummy-token-1234567890') && !JSON.stringify(reportDefault).includes('sk-test-dummy1234567890') && !JSON.stringify(reportDefault).includes(turnA.sessionId ?? '__never__') && !JSON.stringify(reportDefault).includes(turnB.sessionId ?? '__never__'), { echoUses: gEcho?.uses, reportHasDummyToken: JSON.stringify(reportDefault).includes('fixture-dummy-token-1234567890'), reportHasSessionId: (turnA.sessionId && JSON.stringify(reportDefault).includes(turnA.sessionId)) || (turnB.sessionId && JSON.stringify(reportDefault).includes(turnB.sessionId)) ? true : false })
+    const usageKeys = report24.groups.map(item => item.key)
+    const approvalKeys = report30.groups.map(item => item.key)
+    const recentKeys = reportRecent.groups.map(item => item.key)
+    check('H16', 'sort views are applied: usage, approvals and recent-use orders differ accordingly', usageKeys.length === 4 && approvalKeys.length === 4 && recentKeys.length === 4 && usageKeys[0] === 'git status' && approvalKeys[0] === 'touch' && recentKeys[0] === 'touch' && reportRecent.sort === 'recent' && reportDefault.groups.every(item => item.kind === 'command' || item.kind === 'tool') && usageKeys.join('|') !== recentKeys.join('|'), { usageKeys, approvalKeys, recentKeys })
+    const unobservableIds = reportDefault.observability.unobservable.map(item => item.id)
+    check('H17', 'report marks unobservable items instead of fabricating missing data', reportDefault.observability.complete === true && reportDefault.observability.source === 'native-session-events' && ['answerer-kind', 'silent-allow', 'direct-deny-reason', 'outside-visible-sessions', 'command-arguments', 'approval-reason'].every(id => unobservableIds.includes(id)) && rawStats.bashCallsWithoutApproval > 0, { complete: reportDefault.observability.complete, source: reportDefault.observability.source, unobservableIds, rawBashCallsWithoutApproval: rawStats.bashCallsWithoutApproval })
+    check('H18', 'nested PTC sub-calls were observed as native PTC events and counted separately from the run_code container', rawStats.nestedSubCalls.length === 2 && rawStats.nestedBash === 2 && rawStats.nestedRunCode === 0 && reportDefault.totals.ignored.container === 1, { nestedSubCalls: rawStats.nestedSubCalls.length, nestedBash: rawStats.nestedBash, containerIgnored: reportDefault.totals.ignored.container })
+    const gvOptions = gatewayOptions.ok === true ? gatewayOptions.value : null
+    const gvDefault = gatewayDefault.ok === true ? gatewayDefault.value : null
+    check('H19', 'real DSH Gateway /api RPC accepts hive/approvalStats with options and applies 24h/approvals', gatewayOptions.ok === true && Boolean(gvOptions) && gvOptions.window === '24h' && gvOptions.sort === 'approvals' && stableReport(gvOptions) === stableReport(report24Approvals), { ok: gatewayOptions.ok, error: gatewayOptions.ok ? null : gatewayOptions.error, window: gvOptions?.window ?? null, sort: gvOptions?.sort ?? null })
+    check('H20', 'real DSH Gateway /api RPC default payload returns 7d/usage statistics', gatewayDefault.ok === true && Boolean(gvDefault) && gvDefault.window === '7d' && gvDefault.sort === 'usage' && stableReport(gvDefault) === stableReport(reportDefault), { ok: gatewayDefault.ok, error: gatewayDefault.ok ? null : gatewayDefault.error, window: gvDefault?.window ?? null, sort: gvDefault?.sort ?? null })
+    check('H21', 'real DSH Gateway rejects legacy unwrapped args instead of silently dropping window/sort', gatewayLegacy.ok === false && gatewayLegacy.error?.code === 'gateway/arguments-invalid', { ok: gatewayLegacy.ok, code: gatewayLegacy.ok ? null : gatewayLegacy.error?.code })
+
+    evidence = {
+      check: 'Ghost-Hive #112 approval statistics isolated Host check',
+      runId, startedAt: new Date(started).toISOString(), durationMs: Date.now() - started,
+      host: { cliVersion, profile: PROFILE, isolatedHome: 'os.tmpdir throwaway', probeAnswerer: 'automated loopback fixture (not human)' },
+      fixture: { browserUsed: false, realNetworkGithubUsed: false, timeBoundary30d: 'not generated in live Host (real clock); exact 30d boundary is covered by deterministic unit tests in tests/approval-stats/aggregate.test.mjs', sensitiveValues: 'obviously fake dummy strings only, never echoed in evidence' },
+      rawSummary: { rootToolCalls: rawStats.rootToolCalls, rootBash: rawStats.rootBash, rootRunCode: rawStats.rootRunCode, nestedBash: rawStats.nestedBash, asked: rawStats.asked, outcomes: rawStats.outcomes, bashCallsWithoutApproval: rawStats.bashCallsWithoutApproval, targetSessionRelevantEvents: targetRaw ? targetRaw.events.length : 0 },
+      stats: { default: reportDefault, windows: { '24h': report24.totals, '7d': reportDefault.totals, '30d': report30.totals }, sortOrders: { usage: usageKeys, approvals: approvalKeys, recent: recentKeys } },
+      gateway: { options: { ok: gatewayOptions.ok, error: gatewayOptions.ok ? null : gatewayOptions.error }, default: { ok: gatewayDefault.ok, error: gatewayDefault.ok ? null : gatewayDefault.error }, legacy: { ok: gatewayLegacy.ok, code: gatewayLegacy.ok ? null : gatewayLegacy.error?.code } },
+      checks, failures, pass: failures.length === 0,
+      tempKept: args.keepTemp ? temp : null,
+    }
+    exitCode = failures.length === 0 ? 0 : 1
+  } catch (error) {
+    evidence = { check: 'Ghost-Hive #112 approval statistics isolated Host check', failedToRun: String(error?.stack ?? error), checks, failures, pass: false }
+    exitCode = 1
+  } finally {
+    await stopHost(host)
+    if (mock?.server) await new Promise(resolve => mock.server.close(resolve))
+    if (outDir) {
+      fs.mkdirSync(path.join(outDir, 'raw'), { recursive: true })
+      try { for (const name of fs.readdirSync(rawDir)) fs.copyFileSync(path.join(rawDir, name), path.join(outDir, 'raw', name)); if (fs.existsSync(path.join(stateDir, 'probe-events.log'))) fs.copyFileSync(path.join(stateDir, 'probe-events.log'), path.join(outDir, 'raw', 'probe-events.log')) } catch { /* best effort */ }
+      fs.writeFileSync(path.join(outDir, 'evidence.json'), JSON.stringify(evidence, null, 2) + '\n')
+    }
+    if (!args.keepTemp) { try { fs.rmSync(temp, { recursive: true, force: true }) } catch { /* best effort */ } }
+  }
+  const summary = { pass: evidence?.pass === true, checks: checks.length, failures, outDir, keptTemp: args.keepTemp ? temp : null }
+  process.stdout.write(JSON.stringify(summary, null, 2) + '\n')
+  if (evidence?.failedToRun) process.stderr.write(evidence.failedToRun + '\n')
+  process.exit(exitCode)
+}
+
+main().catch(error => { process.stderr.write(String(error?.stack ?? error) + '\n'); process.exit(1) })

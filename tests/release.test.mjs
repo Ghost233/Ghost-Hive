@@ -42,7 +42,7 @@ function makeSpace(worktreePath, overrides = {}) {
   return {
     id: 'space-1',
     name: 'Alpha 单仓空间',
-    homeRepoMode: false,
+    multiRepoMode: false,
     repo: {
       workspaceId: 'ws-1',
       workspacePath: worktreePath,
@@ -433,7 +433,7 @@ test('R-PR5 门禁拒绝与有效历史放行', async t => {
   fs.writeFileSync(path.join(scene.worktree, 'dirty.txt'), 'not committed\n')
   await assert.rejects(scene.request(), error => error.code === 'WORKTREE_DIRTY')
   fs.rmSync(path.join(scene.worktree, 'dirty.txt'))
-  await assert.rejects(scene.request({ space: makeSpace(scene.repo, { homeRepoMode: true }) }), error => error.code === 'SPACE_NOT_SINGLE_REPO')
+  await assert.rejects(scene.request({ space: makeSpace(scene.repo, { multiRepoMode: true }) }), error => error.code === 'SPACE_NOT_SINGLE_REPO')
   await assert.rejects(requestFinalPr({ space: scene.space, intake: scene.intake, intakeStore: scene.intakeStore, executionStore: scene.executionStore, reviewStore: scene.reviewStore, releaseStore: scene.releaseStore, deliveryAdapter: null, targetBranch: TARGET, exec: scene.sceneExec }), error => error.code === 'ADAPTER_REQUIRED')
   await assert.rejects(scene.request({ targetBranch: 'dev' }), error => error.code === 'TARGET_BRANCH_AMBIGUOUS')
   await assert.rejects(scene.request({ targetBranch: '' }), error => error.code === 'TARGET_BRANCH_AMBIGUOUS')
@@ -459,7 +459,7 @@ test('R-PR5 门禁拒绝与有效历史放行', async t => {
   const ok = await scene.request()
   assert.equal(ok.created, true)
 
-  // 多单（未关闭）拒绝
+  // 多单（未关闭）：另一张未关闭工单存在不构成拒绝理由
   const scene2 = await makeScene(t)
   await commitFile(scene2.worktree, 'feature.js', 'export const ok = true\n', 'feat: candidate')
   const head2 = await scene2.head()
@@ -471,15 +471,17 @@ test('R-PR5 门禁拒绝与有效历史放行', async t => {
     sessionId: 'session-main-1',
     startRequested: false,
   })
-  await assert.rejects(scene2.request(), error => error.code === 'MULTI_ISSUE_TAKEOVER')
+  const siblingOpen = await scene2.request()
+  assert.equal(siblingOpen.created, true)
 
-  // 并行执行登记拒绝
+  // 并行执行登记：同仓其他工单的执行在途也不构成拒绝理由
   const scene3 = await makeScene(t)
   await commitFile(scene3.worktree, 'feature.js', 'export const ok = true\n', 'feat: candidate')
   const head3 = await scene3.head()
   await scene3.passReviewAt(head3)
   scene3.executionStore.acquireSeat({ space: scene3.space, intake: makeIntake({ id: 'intake-39', number: 39 }), slot: { slotId: 'slot-2', status: 'granted', spaceId: scene3.space.id, issueKey: 'github.com/acme-org/service#39' } })
-  await assert.rejects(scene3.request(), error => error.code === 'PARALLEL_LANE_PRESENT')
+  const siblingLane = await scene3.request()
+  assert.equal(siblingLane.created, true)
 })
 
 test('R-PR6 候选在审查放行后移动：拒绝直提，不复用失效证据', async t => {

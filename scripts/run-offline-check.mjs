@@ -98,7 +98,7 @@ function makeIntake() {
 
 function makeSpace(workspacePath) {
   return {
-    id: 'space-1', name: 'Alpha 单仓空间', homeRepoMode: false,
+    id: 'space-1', name: 'Alpha 单仓空间', multiRepoMode: false,
     repo: {
       workspaceId: 'ws-1', workspacePath,
       remote: { name: 'origin', url: 'https://github.com/acme-org/service.git', host: 'github.com', owner: 'acme-org', repo: 'service' },

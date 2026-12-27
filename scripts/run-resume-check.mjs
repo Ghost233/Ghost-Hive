@@ -158,7 +158,7 @@ async function main() {
     const space = {
       id: 'space-resume-demo',
       name: 'Hive Resume Demo Space',
-      homeRepoMode: false,
+      multiRepoMode: false,
       repo: {
         workspaceId: 'ws-main',
         workspaceTitle: 'main checkout',

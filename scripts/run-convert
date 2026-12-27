@@ -1,0 +1,4 @@
+#!/usr/bin/env node
+import { runSpaceCheck } from './run-multi-repo-check.mjs'
+
+process.exitCode = await runSpaceCheck({ conversion: true })

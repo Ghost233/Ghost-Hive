@@ -29,7 +29,7 @@ function makeEnv(t, { intakes = [intake()], remindersDoc = null, supervisionEntr
   if (remindersDoc) fs.writeFileSync(path.join(root, 'reminders.json'), JSON.stringify(remindersDoc, null, 2))
   const intakeStore = { listTakeovers: () => intakes.map(r => structuredClone(r)) }
   const executionStore = { list: () => [] }
-  const store = { getSpace: id => (id === 'space-alpha' ? { id: 'space-alpha', homeRepoMode: false, repo: { workspaceId: 'ws-alpha' } } : undefined) }
+  const store = { getSpace: id => (id === 'space-alpha' ? { id: 'space-alpha', multiRepoMode: false, repo: { workspaceId: 'ws-alpha' } } : undefined) }
   const workspaceRegistry = { list: () => [{ id: 'ws-alpha', sessionIds: [SESSION] }] }
   const injected = []
   const agent = { status: 'idle', inject: msg => { injected.push(msg) } }
@@ -117,7 +117,7 @@ test('retry seals sending with incremented attempts on disk before delivering', 
     const rowId = doc._rowId
     const spyAgent = { status: 'idle', inject: () => { const disk = JSON.parse(fs.readFileSync(path.join(env2Root, 'reminders.json'), 'utf8')); observed.push({ status: disk.reminders[rowId]?.status, attempts: disk.reminders[rowId]?.attempts }) } }
     const ctx = { get: n => ({ agents: { get: () => null }, sessionController: { resolveAgent: async () => ({ agent: spyAgent }), events: async () => ({ records: [] }) }, workspaceRegistry: { list: () => [{ id: 'ws-alpha', sessionIds: [SESSION] }] } })[n] }
-    const s = createReminderService({ ctx, stateDir: env2Root, intakeStore: { listTakeovers: () => [intake()] }, executionStore: { list: () => [] }, store: { getSpace: () => ({ id: 'space-alpha', homeRepoMode: false, repo: { workspaceId: 'ws-alpha' } }) } })
+    const s = createReminderService({ ctx, stateDir: env2Root, intakeStore: { listTakeovers: () => [intake()] }, executionStore: { list: () => [] }, store: { getSpace: () => ({ id: 'space-alpha', multiRepoMode: false, repo: { workspaceId: 'ws-alpha' } }) } })
     try {
       await s.scan()
       assert.deepEqual(observed, [{ status: 'sending', attempts: 2 }], 'seal with incremented attempts is persisted before retry delivery')
@@ -154,7 +154,7 @@ test('expired or closed-issue supervision events never remind, and supervision r
     const injectedTask = []
     const ag = { status: 'idle', inject: m => injectedTask.push(m) }
     const ctx2 = { get: n => ({ agents: { get: () => ag }, workspaceRegistry: { list: () => [{ id: 'ws-alpha', sessionIds: [SESSION] }] } })[n] }
-    const s2 = createReminderService({ ctx: ctx2, stateDir: dir2, intakeStore: { listTakeovers: () => [intake()] }, executionStore: { list: () => [] }, store: { getSpace: () => ({ id: 'space-alpha', homeRepoMode: false, repo: { workspaceId: 'ws-alpha' } }) }, supervisionEntries: () => sup })
+    const s2 = createReminderService({ ctx: ctx2, stateDir: dir2, intakeStore: { listTakeovers: () => [intake()] }, executionStore: { list: () => [] }, store: { getSpace: () => ({ id: 'space-alpha', multiRepoMode: false, repo: { workspaceId: 'ws-alpha' } }) }, supervisionEntries: () => sup })
     try {
       await s2.scan()
       assert.ok(injectedTask.length >= 1, 'task material still alerts instead of being seeded from a supervision row')

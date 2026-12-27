@@ -364,13 +364,13 @@ async function main() {
     const setup = await bridge('/setup-space', {
       method: 'POST',
       body: {
-        name: 'C83 跨仓联合空间', homeWorkspaceId: wsA.id, homePath: alphaSeeded.checkout, homeRepo: REPO_A,
+        name: 'C83 跨仓联合空间', homeWorkspaceId: wsA.id, homePath: alphaSeeded.checkout, coordinationRepo: REPO_A,
         bizWorkspaceId: wsB.id, bizPath: betaSeeded.checkout, bizRepo: REPO_B,
         ownerASessionId: ownerA.sessionId, ownerBSessionId: ownerB.sessionId,
       },
     })
     const space = setup.space
-    check('C01', 'Real isolated DSH Web Host boots with production plugin and isolated Home Repo space binding both repos', Boolean(space?.id) && mgr.member && ownerA.member && ownerB.member, { spaceId: space?.id, repos: [space?.homeRepo?.repoName, space?.businessRepos?.[0]?.repoName] })
+    check('C01', 'Real isolated DSH Web Host boots with production plugin and isolated multi-repo space binding both repos', Boolean(space?.id) && mgr.member && ownerA.member && ownerB.member, { spaceId: space?.id, repos: [space?.coordinationRepo?.repoName, space?.businessRepos?.[0]?.repoName] })
 
     // --- Native takeover turns on main and two repo-B tickets ---
     const tMain = await promptTool(mgr.sessionId, '接管 ' + OWNER + '/' + REPO_A + '#100 并开工', 'hive_takeover_issue', { reference: MAIN_REF_TEXT })

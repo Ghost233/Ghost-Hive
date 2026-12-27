@@ -10,6 +10,20 @@ export class JointSourceError extends Error {
   }
 }
 
+/** Supported joint verification timings. "unknown" means applicability is not verified yet. */
+export const JOINT_PHASES = Object.freeze(['pre-merge', 'post-delivery', 'unknown'])
+
+/**
+ * Normalize one agreement's timing. Legacy agreements written before phases existed are
+ * treated conservatively as pre-merge (the stricter, blocking timing) so an old record can
+ * never silently skip evidence; anything unrecognized is "unknown" and must be verified.
+ */
+export function normalizeJointPhase(phase) {
+  if (phase === 'pre-merge' || phase === 'post-delivery' || phase === 'unknown') return phase
+  if (phase === undefined || phase === null || phase === '') return 'pre-merge'
+  return 'unknown'
+}
+
 // T36 joint single source of truth (Q59/Q60). Scenarios come ONLY from registered agreements;
 // evidence is bound to ONE agreement's persistent id plus the full space/main identity, so a
 // same-id record from another space, another main issue, another round, or a cancelled and
@@ -37,6 +51,7 @@ function validateAgreement(record) {
   if (!isNonEmptyString(record.registeredAt)) invalid('missing registeredAt')
   if (record.cancelledAt !== null && !isNonEmptyString(record.cancelledAt)) invalid('invalid cancelledAt')
   if (typeof record.active !== 'boolean') invalid('invalid active flag')
+  if (record.phase !== undefined && !JOINT_PHASES.includes(record.phase)) invalid('invalid phase')
 }
 
 function validateDeclaration(record) {
@@ -112,7 +127,8 @@ export function openJointSource({ agreementsFile, evidenceFile }) {
     /** Registered (non-cancelled) agreements of one exact space+main — the only scenario source. */
     listAgreements({ spaceId, mainKey, mainNumber }) {
       return structuredClone(agreementsDoc.agreements.filter(item => item.spaceId === spaceId
-        && item.mainKey === mainKey && item.mainNumber === mainNumber && item.active === true))
+        && item.mainKey === mainKey && item.mainNumber === mainNumber && item.active === true)
+        .map(item => ({ ...item, phase: normalizeJointPhase(item.phase) })))
     },
     /**
      * Explicit "this main issue has no cross-repository joint scenario" declarations of one
@@ -157,9 +173,12 @@ export function openJointSource({ agreementsFile, evidenceFile }) {
       return structuredClone(evidenceDoc.evidence.filter(item => item.spaceId === spaceId
         && item.mainKey === mainKey && item.mainNumber === mainNumber && item.agreementId === agreementId))
     },
-    registerAgreement({ spaceId, mainKey, mainNumber, jointId, summary, repos }) {
+    registerAgreement({ spaceId, mainKey, mainNumber, jointId, summary, repos, phase = undefined }) {
       if (!isNonEmptyString(jointId) || !Array.isArray(repos) || repos.length === 0) {
         throw new JointSourceError('INVALID_AGREEMENT', '登记联调约定需要 jointId 与非空 repos。')
+      }
+      if (phase !== undefined && !JOINT_PHASES.includes(phase)) {
+        throw new JointSourceError('INVALID_PHASE', '联验时机必须是 pre-merge（合入前联验）、post-delivery（交付后联验）或 unknown（适用性待核实）。')
       }
       const now = new Date().toISOString()
       const existing = agreementsDoc.agreements.find(item => item.spaceId === spaceId && item.mainKey === mainKey
@@ -169,8 +188,10 @@ export function openJointSource({ agreementsFile, evidenceFile }) {
           const target = next.agreements.find(item => item.id === existing.id)
           target.summary = String(summary ?? target.summary)
           target.repos = repos.slice()
+          if (phase !== undefined) target.phase = phase
+          else target.phase = normalizeJointPhase(target.phase)
         })
-        return structuredClone(agreementsDoc.agreements.find(item => item.id === existing.id))
+        return structuredClone({ ...agreementsDoc.agreements.find(item => item.id === existing.id), phase: normalizeJointPhase(agreementsDoc.agreements.find(item => item.id === existing.id).phase) })
       }
       const record = {
         id: 'joint-agreement-' + randomUUID(),
@@ -178,6 +199,7 @@ export function openJointSource({ agreementsFile, evidenceFile }) {
         jointId: jointId.trim(),
         summary: String(summary ?? jointId),
         repos: repos.slice(),
+        phase: phase ?? 'pre-merge',
         registeredAt: now,
         cancelledAt: null,
         active: true,
@@ -196,7 +218,7 @@ export function openJointSource({ agreementsFile, evidenceFile }) {
       })
       // Re-registering after cancellation mints a NEW persistent id: evidence bound to the old
       // agreement id can never satisfy the new one, even at the same SHA.
-      return structuredClone(agreementsDoc.agreements.find(item => item.id === existing.id))
+      return structuredClone({ ...agreementsDoc.agreements.find(item => item.id === existing.id), phase: normalizeJointPhase(agreementsDoc.agreements.find(item => item.id === existing.id).phase) })
     },
     /**
      * Record verification evidence bound to the CURRENT trusted agreement of this exact round.

@@ -1,17 +1,19 @@
-# Ghost Hive 项目空间（单仓、Home Repo 多仓、项目空间设置页、负责人咨询与迭代协调）
+# Ghost Hive 项目空间（单仓、多仓协作、项目空间设置页、负责人咨询与迭代协调）
 
-- `hive_create_space`：创建项目空间。默认创建单仓空间（`homeRepoMode: false`）；显式传入 `homeRepoMode: true` 时创建 Home Repo 多仓空间。
-- `hive_enable_home_repo`：启用 Home Repo 模式并指定协调工作区。若空间已绑定单仓，可直接将该已绑定仓库升级为协调仓（保留原负责人身份与开发分支）；否则按 `workspaceId` 或已登记的精确 `workspacePath` 绑定新的协调仓。
-- `hive_bind_workspace`：按 `workspaceId` 或已登记的精确 `workspacePath` 手动绑定已有原生工作区，并指定已有开发分支（支持本地分支、`origin/dev` 或 `refs/remotes/...` 远端跟踪分支，不切换当前分支）。单仓空间仅允许绑定一个仓库；Home Repo 空间必须先指定协调工作区，之后可绑定目录无父子关系的多个业务仓库。
-- `hive_resolve_issue_owner`：只读解析完整工单标识（`spaceId` + `kind` + 显式目标仓 `repository` + `issueNumber`）的归属仓库与工作区。主单（`kind: "main"`）归协调仓；Home Repo 空间的业务单必须显式指定完整 `owner/repo` 或 `workspaceId`（短名在多仓匹配时拒绝并提示消歧）。不持久化工单表、不创建会话。
+- `hive_create_space`：创建项目空间。默认创建单仓空间（`multiRepoMode: false`）；显式传入 `multiRepoMode: true` 时创建多仓协作空间。
+- `hive_enable_multi_repo`：启用多仓协作模式并指定协调工作区。若空间已绑定单仓，可直接将该已绑定仓库升级为协调仓（保留任务和会话历史，解除原业务负责人及开发分支绑定）；否则按 `workspaceId` 或已登记的精确 `workspacePath` 绑定新的协调仓。
+- `hive_bind_workspace`：按 `workspaceId` 或已登记的精确 `workspacePath` 手动绑定已有原生工作区，并指定已有开发分支（支持本地分支、`origin/dev` 或 `refs/remotes/...` 远端跟踪分支，不切换当前分支）。单仓空间仅允许绑定一个仓库；多仓协作空间必须先指定协调工作区，之后可绑定目录无父子关系的多个业务仓库。
+- `hive_resolve_issue_owner`：只读解析完整工单标识（`spaceId` + `kind` + 显式目标仓 `repository` + `issueNumber`）的归属仓库与工作区。主单（`kind: "main"`）归协调仓；多仓协作空间的业务单必须显式指定完整 `owner/repo` 或 `workspaceId`（短名在多仓匹配时拒绝并提示消歧）。不持久化工单表、不创建会话。
 - `hive_list_spaces`：只读列出空间、协调仓（主会话归属）、业务仓及已保存的绑定信息。
-- `hive_consult_owner`：在绑定仓库工作区内向唯一仓库负责人发起调查咨询；首次咨询创建负责人原生会话并固定 `read-only` 权限预设，此后复用。多来源排队、同 `consultId` 幂等去重、负责人 `HIVE-REPLY` 答复回投发起会话；不占正式工单名额。
+- `hive_consult_owner`：用 `repository` 指定业务仓后，主管可从协调工作区咨询对应负责人。单仓空间可省略仓库选择；首次咨询创建负责人原生会话并固定 `read-only` 权限预设，此后复用。多来源排队、同 `consultId` 幂等去重、负责人 `HIVE-REPLY` 答复回投发起会话；不占正式工单名额。
 - `hive_update_owner`：原位编辑负责人的显示名称、短文本头像、职责与补充提示，保留负责人 ID、原生会话、权限和工具行为；不创建会话，不调用生图，变更在后续咨询中生效。仅接受目标空间绑定工作区内的原生会话调用，拒绝无来源、其他空间来源、负责人自身及其下层执行者。
-- `hive_space_memory_search`：按**调用方会话所属空间**检索已核实的外部记忆作用域；空间不从参数读取，非负责人会话或记忆降级时返回不可用原因。
+
 - `hive_list_ready_queue`：只读列出所有空间共享的就绪队列与逐项排序理由；依次比较人工优先级、有效可解锁数、受信续做标记、就绪时间、完整仓库与编号，依赖未满足的工单不参与，不调用模型。结果分为可派发、未授权就绪项和已暂缓项；只有可派发段交给后续名额补位。
 - `hive_takeover_issue`：在绑定工作区的原生主会话中按完整引用接管 GitHub 工单。计划中的前置依赖按产物核对：上游 `Hive-Artifact` 声明产物路径、摘要与证据，下游 `Hive-Requires` 声明前置引用、产物名、最低版本与可选接口；产物可读、摘要匹配、版本满足、接口存在且来源未过期才放行，并展示版本与证据。父单默认展开明确关联且未完成的各级子单（原生 sub-issues、正文任务清单、明确标注的子单行），按完整仓库标识 + 编号去重；已关单只作证据，正文普通引用不派发，未绑定或归属不明项列入缺口待核实。可用「只处理 #N」「排除 #N」「只接管主单」限定范围。每项纳入工单各存一条记录，根记录保存执行计划，全部记录共享同一主会话并一次原子提交。
 - `hive_recover_issue_execution`：写入前先验证当回合真实用户原话（唯一完整引用与参数相符、动作上限不高于原话；疑问/转述/否定拒绝）与调用方身份（目标仓空间已登记主会话或本工单当前执行会话；子代理/历史会话无权），拒绝零副作用。仅响应用户明确的单工单恢复指令（如「恢复 owner/repo#N 的派单」）。默认 action=inspect 只从真实原生输入核对现场：回填丢失回执、保守保留人工停止与待决、状态不明标为待核实，绝不发送新指令；action=redispatch 需同指令明确授权且投递持有持久化原生「从未受理」判定（拒绝/已核实撤回）或登记证明从未发起投递——有限日志/队列的缺席不成立（旧键原样保留，新稳定键同一会话恰投一次，不双跑，锁内原会话约束防竞态另开）；action=reopen 需明确要求另开、原会话证明不可找回且工作树保全门槛通过（登记路径、同 Git 公共目录、登记分支、执行基线为 HEAD 祖先、原生列表可读且无在跑占用；矛盾/不明保留原登记）。Host 重启与关闭页面不会调用本工具、不会自动恢复任何工单；恢复单个工单不影响其他独立推进的工单。
-- `hive_query_issue_progress`：只读查询已接管工单，向关联流水追加查询记录；同时经现有只读回执刷新工单生命周期状态（远端已关单的台账不再滞留 OPEN，唯一代码单直提等下游门禁不会依据陈旧状态误判）；父单同时显示已保存的执行计划。计划含前置依赖时，会重新读取对应前置工单与产物并只更新可用性，不扩大接管范围、不改变纳入集合或开工意图；不新建工单、空间或会话。
+- `hive_query_issue_progress`：只读查询已接管工单，向关联流水追加查询记录；同时经现有只读回执刷新工单生命周期状态（远端已关单的台账不再滞留 OPEN，独立代码单直提等下游门禁不会依据陈旧状态误判）；父单同时显示已保存的执行计划。计划含前置依赖时，会重新读取对应前置工单与产物并只更新可用性，不扩大接管范围、不改变纳入集合或开工意图；不新建工单、空间或会话。
+- `hive_request_direct_final_pr` 为指定的独立工单递交或更新一个 PR。同仓多单分别核实候选。多仓空间的独立业务单由原接管会话在本仓工作区发起，纳入主单后走集成流程。
+- `hive_approve_final_merge` 登记用户针对仓库、分支和完整候选的批准。`hive_merge_approved_final` 执行交付并核实回执，写入前重新核实授权、检查和必要工作记录。
 - `hive_list_models`：只读列出宿主已有模型、推理强度和各角色的有效模型配置，可选附带某一空间仓库的独立配置。
 - `hive_configure_model`：仅在用户当回合明确要求时，设置全局角色默认、仓库独立值，或让仓库重新跟随全局。
 - `hive_plan_iteration`：对一批完整工单引用集中分析。每张工单只读一次，按仓库汇总负责人并生成每仓一个交接信封；列出依赖/依赖环、互斥资源（工作区检出、声明的共享资源、重叠文件）、联合验证组和责任人。开工、业务变更确认与交接只从当前原生用户回合或 #19 已登记接管授权取证据：确认仅认「确认业务变更 <内容绑定ID列表>」显式命令且整句无问号/转述/条件/否定，交接仅认裸动词子句；#19 登记开工只对当前空间当前协调会话且未撤销（未关单、未 scope.cancelled、未撤出根计划 scope）的项有效；缺证据时为只读讨论计划（不显示开工/确认、不作为授权、不派单）；业务变更必须由用户确认精确变更 ID 才不再阻塞；重大技术调整即使落在授权内也进入待通知；计划本身永远不派单。用户要求协商时，经 #31 同一负责人原生会话按每仓一次交接（consultId 派生自计划 ID，重复计划复用有效交接），回执校验以已登记咨询台账为强制依据：无台账或任一核对（计划+仓 consultId、登记负责人会话、真实回投原协调主会话）不过一律待核实，模型提供的 summary/时间不作证据；越界回执与被人的事件一律拒绝。
@@ -37,7 +39,7 @@
 | `hive/inspectWorkspace` | 对已登记工作区只读检查 Git 根、脱敏远端、账号三态与已有本地/远端跟踪分支。 |
 | `hive/branches` | 仅用 Git 列出已有分支；编辑仓库显示信息时不会重新核对账号。 |
 | `hive/createSpace` / `hive/updateSpace` | 创建空间，或更新空间名称、图标与颜色。 |
-| `hive/enableHomeRepo` | 指定协调工作区（或把已绑定单仓升级为协调仓）。 |
+| `hive/enableMultiRepo` | 指定协调工作区（或把已绑定单仓升级为协调仓）。 |
 | `hive/bindWorkspace` | 绑定已登记工作区并记录开发分支和初始显示名；排他规则与工具完全一致。 |
 | `hive/updateRepository` | 只改仓库显示名和/或开发分支；负责人身份、远端、账号、工作区与绑定时间保持不变。 |
 
@@ -90,7 +92,7 @@
 
 ## Web 首次向导（T53a）
 
-首次打开面板时先进入可跳过向导，完成后到达看板；跳过不阻塞看板，看板顶部横幅可继续向导。向导只确认现有值：模型与推理强度（复用 model-settings 有效值与宿主模型目录）、监督（复用看板同一「未接入」语义）、空间与 Home Repo 绑定（列出 spaces.json 已有绑定）。第 4 步「前往项目空间页」只切换页签并把向导收为右上角「继续首次设置」，不改动向导状态——去项目空间页绑定不算跳过；绑定完成后点「继续首次设置」回到向导原步骤，空间列表已刷新。绑定本身完全复用项目空间页既有 #49 流程（不扫描目录、仅列出已登记原生工作区、只记录已有分支）。不扫描目录、不要求给节点命名、不创建会话、不接管工单、不启动开发；完成/跳过失败时向导内按页面既有 .hive-error 样式给出错误反馈。
+首次打开面板时先进入可跳过向导，完成后到达看板；跳过不阻塞看板，看板顶部横幅可继续向导。向导只确认现有值：模型与推理强度（复用 model-settings 有效值与宿主模型目录）、监督（复用看板同一「未接入」语义）、空间与协调仓库 绑定（列出 spaces.json 已有绑定）。第 4 步「前往项目空间页」只切换页签并把向导收为右上角「继续首次设置」，不改动向导状态——去项目空间页绑定不算跳过；绑定完成后点「继续首次设置」回到向导原步骤，空间列表已刷新。绑定本身完全复用项目空间页既有 #49 流程（不扫描目录、仅列出已登记原生工作区、只记录已有分支）。不扫描目录、不要求给节点命名、不创建会话、不接管工单、不启动开发；完成/跳过失败时向导内按页面既有 .hive-error 样式给出错误反馈。
 
 Remote 端点（同一 HiveRemoteService，纯插件状态，不经 Git/gh）：
 
@@ -99,6 +101,15 @@ Remote 端点（同一 HiveRemoteService，纯插件状态，不经 Git/gh）：
 | `hive/onboarding` | 只读组合：向导状态、各角色有效模型与推理强度（目录不可用时仅显示已存值）、监督状态、已有空间。 |
 | `hive/completeOnboarding` | 标记完成；重复完成幂等，保留首次完成时间。 |
 | `hive/skipOnboarding` | 标记跳过；之后随时可再完成（跳过可后补），完成态不被跳过覆盖。 |
+
+### 跨空间巡检结果（#120）
+
+| 端点 | 用途 |
+| --- | --- |
+| `hive/inspectionHistory` | 只读分页查询可见空间的巡检摘要台账（按空间独立保留最近 1000 条），支持空间/状态/结论/角色/关键词/时间筛选并返回各空间保留、容量与淘汰数。 |
+| `hive/inspectionSession` | 按留存记录 id 或已登记监督会话 id 读取该结果的原生监督会话与原始消息（只读、不落盘）；未知记录、非监督会话、会话不匹配或原生不可用均明确失败。 |
+
+台账持久化在 `inspection-history.json`；原生原始历史仍归 Host 会话日志，淘汰摘要不触碰原生会话。Web「巡检结果」页签支持查看各空间保留情况、筛选、打开原始历史、定位原生监督会话以及在同一次原生监督会话中继续追问（只追加未发送草稿并跳转，不自动发送）。
 
 首次与跳过标记持久化在插件 stateDir 的 `onboarding.json`（仅 version/status/completedAt/skippedAt 四个字段）；模型、监督与绑定状态仍各自留在 models.json、监督存储与 spaces.json，向导不复制配置。端到端验证：`node scripts/run-onboarding-check.mjs`（隔离 Host，默认证据 `docs/evidence/onboarding`）。
 
@@ -124,9 +135,17 @@ Remote 端点（同一 HiveRemoteService，纯插件状态，不经 Git/gh）：
 
 仓库条目显示负责人身份并提供「咨询负责人」。负责人原生会话已建立（`owner.sessionId` 非空）时直接打开该会话；否则在绑定仓库工作区打开新会话并预填 `hive_consult_owner` 指令（不自动发送、不预建负责人），由该工具在用户发送后创建并复用唯一负责人会话。
 
-约束：不扫描目录，不重复收集凭据；远端 URL 会剥离凭据、query 和 fragment；单仓空间拒绝追加第二仓，同一工作区只能绑定一个空间，同一空间内同一远端仓身份（`host/owner/repo`）只能绑定一次。账号仅对 `github.com` 通过宿主可信 `gh api user` 实时确认时标记「已核实」（仓库配置仅提取受支持的 `GH_CONFIG_DIR`，不执行其指定程序，也不继承 Enterprise token 或外来 `GH_CONFIG_DIR`）；非 `github.com` 远端不发起认证请求，显示「配置值未验证」或「未知」。首次绑定只建立负责人身份，不创建会话。工单接管与父单子集由 `hive_takeover_issue` 处理；就绪队列由 `hive_list_ready_queue` 只读查看；执行会话派发与容量补位由插件返回的 `capacityService` / `capacityBackfill` 提供。分组任务看板通过只读 Remote 端点显示受管工单。
+约束：不扫描目录，不重复收集凭据；远端 URL 会剥离凭据、query 和 fragment；单仓空间拒绝追加第二仓，同一工作区只能绑定一个空间，同一空间内同一远端仓身份（`host/owner/repo`）只能绑定一次。账号仅对 `github.com` 通过宿主可信 `gh api user` 实时确认时标记「已核实」（仓库配置仅提取受支持的 `GH_CONFIG_DIR`，不执行其指定程序，也不继承 Enterprise token 或外来 `GH_CONFIG_DIR`）；非 `github.com` 远端不发起认证请求，显示「配置值未验证」或「未知」。首次绑定只建立负责人身份，不创建会话。工单接管与父单子集由 `hive_takeover_issue` 处理；就绪队列由 `hive_list_ready_queue` 只读查看；执行会话派发与容量补位由插件返回的 `capacityService` / `capacityBackfill` 提供。正式派单经内置消息通道（不依赖任何用户自定义自动化规则）：首次与续做均以稳定事件键去重，未授权、未就绪、暂停、Hive 停用或空间不可用时不调用投递；沿用执行登记的 `deliveryId` 与原生日志回执，不另建审计或回执库，也不改动 DSH 内部子代理通信。分组任务看板通过只读 Remote 端点显示受管工单。
 模型配置复用宿主目录与推理强度：仓库可选择跟随全局或保留独立值，全局变化只影响跟随者；Hive 只在新执行会话创建时应用执行角色模型，原生主会话的用户手选模型不会被切换。
 
+
+## 按仓确认与单次跳过（#145 / #146）
+
+`hive_plan_iteration` 在当前原生用户回合明确「跳过 <完整工单引用> 的负责人确认」（或英文 `skip confirmation for ...`）时，只把同一从句中被明确点名的完整工单写入 `confirmationSkips` 批次台账，并绑定该工单现有的 `planHandoffs` 计划、主会话与用户消息事件来源（`userSeq/turnSeq/turn`、原文）。否定、问句、条件、转述、裸 `#编号` 或未点名整批的语句一律不生成跳过。
+
+- **范围**：跳过记录只匹配同一空间、同一 `issueKey` 与同一 `planId` 的确认门；点名父单不会跳过子单，同批其他工单仍等待负责人正式回执。负责人已明确待定/退回、未满足真实前置、计划尚无开工授权、工单已关闭/范围取消或人工暂缓时，跳过不生效。
+- **单次有效与现场登记**：跳过不生成新的开工来源、不改写 `startIntent` 或归属，也不绕过 #104 四档开工核权（人工确认、白名单、模型、禁止规则照常判定）。只有真实派发的首轮投递达到 `accepted`/`observed` 后才消费跳过，并把 `executionId`、执行 `sessionId`、`worktreePath` 与 `deliveryId` 回写台账；被否决、未投递或重放同一回合都不会重复使用已消费的跳过。后续协调、负责人回执与验收仍按原批次台账和原规则进行。
+- **正式交付批准不变**：跳过确认只作用于按仓派单前的负责人确认门，与分仓批准、候选合入、整体关单的显式批准规则完全无关。
 
 ## Web 任务详情（T43a）
 
@@ -174,6 +193,12 @@ GitHub 离线（T54a）不新增模型可见工具：已授权且上下文完整
 
 入队门禁按持久读取区分「已解决仍待合入」与「已合入归档」：resolved 状态继续阻塞该执行链——重入候选必须就是经实际复验的解决 SHA、记录的解决 tip 等于当前已核验目标 tip、审查最后一轮同 SHA 通过且无待复验标记；独立提交 C 即使有单独普通审查也零写入不入队；目标前进后须按新 tip 重新核验解决（re-resolve 以新证据覆盖旧证据）。解决候选真实合入后冲突记录带实际合并回执归档（closed），链上后续候选不再受该冲突门禁；既有 #34 复验重跑机制在入队后照常执行。
 
+## 跟进无效后的监督核实与诊断分流（#214）
+
+- 交接遗漏的找回只交给当前有效执行者一次；同一遗漏在投递后仍无新提交、新验收勾选或真实等待登记时，不再重复召回。监督扫描为这一已投递且无效的召回建立独立的稳定 episode（`supervision-followups.json`，持久化于 stateDir），以召回投递键、现场指纹和目标会话去重，跨扫描与重启保留。
+- 该 episode 由真实只读监督会话核验受管工作树和可信需求；只有拿到原生 `aligned` / `deviation` 观察才落定。监督离线、不可读、无 grounded finding 或诊断通知尚未送达时保持 `pending-retry`，按原错峰时段重试，不冒充已核实。调用次数、文件数、token 消耗等用量计数不是核实依据。
+- 普通遗漏（单个 grounded finding，现有偏差分类为 simple）沿用原纠偏路径发回当前有效执行会话处理，不启动独立 Sol；复杂或反复无进展的 finding 升级现有独立只读诊断，由 Sol 给出可执行方案或正式升级。结果（处置、路由、监督者证据、独立诊断请求 ID）随 episode 落盘；已验证 episode 不再重核、重催或重派 Sol。监督者、执行者与独立诊断会话保持隔离。
+
 ## 卸载保留与显式清除
 
 - **默认卸载保留**：通过 DSH 插件管理器（`plugin_manager` 的 `remove_bundle` 或 `dsh plugin --profile <name> remove dsh-ghost-hive`）卸载插件时，插件不挂退出删除钩子，`spaces.json`、`intakes.json`、`executions.json`、`worktrees.json`、`consults.json`、`reminders.json`、`lifecycle.json` 与 Hive 缓存均原样保留。重装后自动找回空间、绑定、未决事项与原生会话关联。
@@ -183,13 +208,18 @@ GitHub 离线（T54a）不新增模型可见工具：已授权且上下文完整
 - **外部资源不受影响**：卸载或显式清除均不删除 DSH 原生会话与工作区、Git 仓库与分支、工作树目录及其文件、GitHub Issue/PR、外部记忆或项目构建测试资源。清除缓存时不跟随指向外部的符号链接。
 - **不提供配置导入导出**：保留本机已有配置即可。
 
-跨次咨询记忆（T26b / #32）：咨询不自建记忆存储，也不修改官方 OpenViking 记忆插件代码。官方插件只提供会话策略（`normal`/`read-only`/`off`），且其服务连接（account/apiKey）是进程级的，不能按会话 cwd 切空间，因此 Hive 通过可选的可信记忆适配器（`lib/memory-adapter.js`）直接访问外部 OpenViking 持久化与检索 API，并把官方插件策略在负责人会话上固定为 `off`。
+## 独立授权模型选择（#114）
 
-**默认关闭与降级**：未配置 `memoryAdapter`（或 `memoryAdapter.enabled=false`）时，与上一版一致：受管负责人会话经 `registerPolicyResolver` + `setSessionPolicy` 覆盖（处理插件先查 overrides 再查 resolver 的行为并核对实际 `getSessionPolicy`）固定为 `off`，普通会话不动；每次决策写入 `consults.json` 的 `memory` 段。官方策略无法固定为 `off` 时抛出 `MEMORY_POLICY_UNAVAILABLE` 失败关闭；官方插件未挂载且适配器未配置时如实报告 `memory-unavailable`，普通咨询照常。
+- Hive 通过官方 `@deepseek-ai/dsh-auxiliary-model` 的 `AuxiliaryModel.bindSlot` 声明任务 `hive-authorization`（标签「Hive 动作授权」），`cordis.patch.yml` 注册偏好行 `auxiliary-model-hive-authorization`；用户可在插件设置页为该任务单独选择固定 provider/model 与推理强度，不会改动全局执行模型、监督配置或原生 Auto Review 行。
+- `createHiveAuthorizationSelection` 在每次操作开始时解析一次：既有显式插件配置（`startAuthorizationModel`、`cleanupAuthorizationModel`、`releaseAuthorizationModel`）保持最高优先；否则经官方 slot 读取任务偏好，并经 `ctx.llm.prepareCall(..., configure)` 应用路由与推理等级。未绑定、解析失败或无可用选择时返回 `null`，授权器沿用既有 `model-unavailable` 语义交原生人工审批，不调用模型。
+- 选中模型只参与 Hive 开工、合入、清理、发布/部署的 `model` 档授权判断。允许/拒绝、格式错误、服务故障均沿用既有适配器结果：`allow`→`model-approved`，`deny`→`model-denied`，畸形回执→`uncertain/invalid-response`，服务故障→`uncertain/model-failure:*`，交原生人工审批；每次操作至多调用一次，不重试、不自动放行。禁止、来源核实、人工拒绝与白名单先判的既有顺序不变。
+- 限制：Hive 动作授权没有会话主模型上下文，因此偏好行设为「使用主模型 / primary」时官方 slot 返回 `AUXILIARY_MODEL_UNAVAILABLE`，本实现按未选择收敛到原生人工确认；仅固定 provider/model 或可解析的共享辅助模型可独立生效。未修改宿主、用户配置或原生审批行为。
+- 验证：`node --import <resolver> --test tests/authorization/model-selection.test.mjs tests/authorization/start-authorization.test.mjs tests/authorization/start-model.test.mjs tests/authorization/merge-policy.test.mjs tests/authorization/cleanup-policy.test.mjs tests/cleanup-authorization.test.mjs tests/final-merge.test.mjs tests/release-deploy.test.mjs tests/release-deploy-adapters.test.mjs`（107 项通过）；隔离 Host 实测 `node scripts/run-hive-auth-model-check.mjs --out /tmp/hive114-evidence.json` 与 `node scripts/run-hive-auto-review-check.mjs --out /tmp/hive114-auto-review-evidence.json`。记录见 `docs/114-authorization-model-verification.md`。
 
-**已核实作用域召回（可选开启）**：在 overlay 配置 `memoryAdapter: { endpoint, adminKey, enabled?, scoreThreshold? }`，指向 `api_key` 模式的外部 OpenViking 服务：
-- 适配器按空间开通独立 OpenViking 账户与个人 `user_key`（服务端绑定 `(account_id, user_id)`，忽略 `X-OpenViking-Account/User` 头），绑定持久化到 `<stateDir>/memory-bindings.json`（`0600`，仓库外）。
-- 放行召回前做在线负/正探针：本空间 peer `find` 200、跨 peer `find` 401/403、带伪造身份头的跨用户 `find` 401/403；`trusted` 等不强制隔离的服务器会被判为 `unverified`。
-- 召回请求固定携带绑定 `apiKey`、`X-OpenViking-Actor-Peer: <绑定 peerId>`、`peer_scope: 'actor'` 与 `exclude_uris: [<userRoot>/memories]`（排除用户根 `origin=self` 共享记忆；实测 `peer_scope: 'actor'` 单独不能排除用户根）。
-- 上下文以 `<hive-memory-context space="..." peer="...">`（`source.kind='hive-memory'`）注入，官方插件仍 `off` 故不会注入 `<openviking-context>`；负责人直接从原生会话列表打开发言同样生效。
-- 仓库 `.openviking/config*.json` 仅作诊断与安全方向 opt-out（`version: 1` 且 `recall.enabled: false` → `memory-disabled`），仓库里的 `peer.id` 或 `peer_scope` 不能授权召回。OpenViking 断连、适配器禁用、探针失败时判 `memory-degraded`（`adapterRecall=false`），官方插件策略仍为 `off`，普通咨询照常送达与答复；OpenViking 恢复后无需重启 Host 即可自动恢复已核实召回。章程要求历史结论只作线索，冲突时以当前仓库证据为准并说明纠正。`hive_space_memory_search` 同样仅走已核实作用域，不可跨空间检索。
+## 按需复用执行会话、连续接单与返修归位（#224）
+
+- **复用只按现场证据成立**：新工单派发在自己的独立工作树准备完成后，才检查同空间同仓库里已结束的旧执行会话；要求原生 Agent 空闲、状态未运行、无真实排队/引导项（仅忽略宿主 cwd 切换自动产生的 `placement:"context"` 目录提示，不忽略 `queued`/`steering`/未分类项或待输入）、无任何归属执行记录持有席位或在途投递、有效目录与唯一原生工作区归属都在旧工作树、旧工作树干净且分支匹配（旧单已有正式审查时还必须等于其当前候选）。同一空闲会话的并发新单/返修在逐会话互斥内复查最新席位、原生状态、目录、工作区成员与执行归属后才决定，不并发切走或误投。
+- **切换为可回滚整体**：先设置有效目录并核实，再解除旧原生工作区成员并挂到目标工作区，最后复查唯一归属、目录与空闲状态；`detach`/`attach`/cwd 任一步失败或核实不符，恢复原目录和全部原工作区归属再报告失败。新单归属成功后才登记 `reasons:"reused"`、`lastReuse` 与切换证据；原执行登记保留自己的分支、工作树和血缘。
+- **返修归位 A**：自动送修前先验证 A 原工作树干净、分支/候选与审查最新候选一致。A 的普通返修在 B 仍持席、有在途任务或原生忙碌时保持队列（`session-busy`/原生原因），不抢停、不写提示；B 安全交还后，在同一互斥内把会话切回 A 并核实原生工作区成员已回到 A 的原工作区。若现场的脏、分支或候选不符，不新开会话在错误现场投递：目标目录本身不安全直接等待（`target-*`）；若只是停留的 B 脏而目标 A 干净，则为 A 另开新原生会话，经正式执行者交接写入审查台账，B 的已提交/未提交成果原样保留。新会话回退不能代替同会话连续接单验证。
+- **上下文边界与证据**：复用派发和返修提示携带跨单边界说明：整理上下文或压缩后必须从本单原单重新查回待办与验收，不继承前一单临时要求或授权。原生 `# [HIVE-TEST]` 前台测试证据按有效目录匹配唯一工单，绑定会话、工作树、分支、候选与 cwd；同一会话切换后新证据归当前工作树所属工单，返回 A 后的新证据也归 A。
+- **验证与隔离**：`node --test tests/reuse/executor-reuse.test.mjs tests/reuse/host-output-guard.test.mjs`（含相邻复用/审查测试）覆盖合成任务下的同会话 A→B→A、并发、原生运行/队列/待输入、切换回滚、目标现场不安全拒绝与输出目录守卫。隔离真实 Host 验收运行 `node scripts/run-executor-reuse-host-check.mjs --out <全新的输出目录>`：临时 DSH_HOME/合成 Git 仓/loopback 模型替身，不访问真实远端或主检出；输出目录非空或是符号链接时拒绝且不删除。**环境局限**：本机外层执行环境不允许嵌套 `sandbox-exec`（`sandbox_apply: Operation not permitted`），因此真实 Host 核心链路（R01–R08，8/8）只在隔离临时目录内以明确标记的 `synthetic-core`（danger-full-access、approval never）运行，不能据此宣称 OS 工作区写隔离已验证；另一次真实 Host 的 `workspace-write` 运行保留在 `docs/evidence/executor-reuse-boundary-refusal/`，原生会话记录证明工具以 `SANDBOX_UNAVAILABLE` 失败关闭、命令未运行、工作区外文件未创建；工作区内的工单测试在 `workspace-write` 下本机未能执行成功。核心 Host 证据在 `docs/evidence/executor-reuse-host-core/`，旧次或失败运行保留在各自位置，不作为最终通过证据。

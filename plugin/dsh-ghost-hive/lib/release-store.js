@@ -11,8 +11,9 @@ export class ReleaseStoreError extends Error {
 }
 
 /**
- * Q114/T32a: a single-repository issue with exactly one independent code change
- * may go straight from its isolated execution branch to ONE final PR. The
+ * Q114/T32a (#181): a single-repository issue with an independent code change
+ * may go straight from its isolated execution branch to ONE final PR (sibling
+ * open issues in the same repository are allowed). The
  * record below is a delivery ledger, never a merge authorization. A created PR
  * keeps its number for the whole lane: a new verified candidate updates the
  * same PR (candidate history is kept), never opening a second PR.

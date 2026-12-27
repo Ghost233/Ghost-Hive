@@ -5,7 +5,9 @@ import path from 'node:path'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { parseIssueReference, readCurrentTurnUserText } from './github-issue.js'
-import { findCallerSpaces } from './intake.js'
+import { findCallerRepos, findCallerSpaces, repoMatchesReference } from './intake.js'
+import { allSpaceRepos, repositoryKey } from './multi-repo.js'
+import { isBusinessRepo } from './standalone/model.js'
 import { resolveGitHubCommandEnv } from './inspect.js'
 
 const execFileAsync = promisify(execFile)
@@ -251,7 +253,7 @@ function withPublishLock(key, fn) {
 }
 
 /** Accept only a comment URL on the target issue with a concrete comment anchor. */
-function targetCommentUrl(raw, ref) {
+export function targetCommentUrl(raw, ref) {
   if (typeof raw !== 'string' || !raw.trim()) return null
   let url
   try { url = new URL(raw.trim()) } catch { return null }
@@ -262,6 +264,31 @@ function targetCommentUrl(raw, ref) {
   if (!/^#issuecomment-\d+$/.test(url.hash)) return null
   url.search = ''
   return url.toString()
+}
+
+/**
+ * Only the LATEST report record counts. An earlier posted version cannot stand in
+ * for a newer pending/invalid one, and the link must point at this exact issue.
+ */
+export function verifiedReportReceipt(record, issueKey) {
+  const key = String(issueKey ?? '')
+  const hash = key.lastIndexOf('#')
+  const repoKey = hash > 0 ? key.slice(0, hash) : ''
+  const number = hash > 0 ? Number(key.slice(hash + 1)) : NaN
+  const [host, owner, repo] = repoKey.split('/')
+  const deliveries = Array.isArray(record?.researchDeliveries) ? record.researchDeliveries : []
+  const latest = deliveries.at(-1) ?? null
+  if (!latest) return { verified: false, state: 'missing', url: null }
+  if (latest?.remote?.state !== 'posted') return { verified: false, state: String(latest?.remote?.state ?? 'unverified'), url: null }
+  if (host !== 'github.com' || !owner || !repo || !Number.isSafeInteger(number) || number <= 0) return { verified: false, state: 'unverified-link', url: null }
+  const url = targetCommentUrl(latest.remote.commentUrl, { owner, repo, number })
+  if (!url) return { verified: false, state: 'unverified-link', url: null }
+  if (latest.remote.commentId !== null && latest.remote.commentId !== undefined) {
+    let anchor = ''
+    try { anchor = new URL(url).hash } catch { anchor = '' }
+    if (anchor !== '#issuecomment-' + String(latest.remote.commentId)) return { verified: false, state: 'unverified-link', url: null }
+  }
+  return { verified: true, state: 'posted', url, deliveryId: latest.id ?? null }
 }
 
 function expectedCommentBody(delivery) {
@@ -380,21 +407,70 @@ function hasReportContent(report) {
   return Boolean(report) && (Boolean(trimmed(report.summary)) || Array.isArray(report.findings))
 }
 
+/** Original takeover session or the bound business owner of the exact standalone repo workspace. */
+function resolveStandaloneResearchActor({ listSpaces, workspaceRegistry, agent, existing, ref }) {
+  const standalone = existing.standalone
+  if (standalone.repoKey !== existing.repoKey || !standalone.workspaceId) {
+    throw new ResearchDeliveryError('STANDALONE_BINDING_INVALID', '独立单记录的仓库或工作区与接管记录不一致，需核实。')
+  }
+  const space = listSpaces().find(item => item.id === existing.spaceId)
+  const repo = space ? allSpaceRepos(space).find(item => repositoryKey(item) === existing.repoKey) : null
+  if (!space || !repo || !isBusinessRepo(space, repo) || standalone.workspaceId !== repo.workspaceId) {
+    throw new ResearchDeliveryError('REPO_ACCESS_DENIED', '独立单目标不是该空间当前已绑定的业务仓，不能代交。')
+  }
+  if (!repoMatchesReference(repo, ref)) {
+    throw new ResearchDeliveryError('SPACE_ACCESS_DENIED', '目标业务仓远端与工单仓库身份不一致，拒绝交付。')
+  }
+  if (standalone.ownerId !== repo.owner?.id) {
+    throw new ResearchDeliveryError('OWNER_IDENTITY_CHANGED', '业务仓负责人身份与独立单记录不一致，需重新核实归属。')
+  }
+  // findCallerRepos also enforces a native main session (no subagents) at the bound repo cwd.
+  const caller = findCallerRepos({ listSpaces, workspaceRegistry, agent }).find(entry =>
+    entry.space.id === space.id && entry.repo.workspaceId === repo.workspaceId && repositoryKey(entry.repo) === existing.repoKey,
+  )
+  if (!caller) {
+    throw new ResearchDeliveryError('REPO_ACCESS_DENIED', '当前会话不属于该业务仓绑定的原生工作区，不能代交其他仓库或空间的独立单。')
+  }
+  const sessionId = agent.session.id
+  const boundOwnerSessionId = typeof standalone.ownerSessionId === 'string' && standalone.ownerSessionId.trim() !== '' ? standalone.ownerSessionId : null
+  const currentOwnerSessionId = (typeof repo.owner.sessionId === 'string' && repo.owner.sessionId.trim() !== '' ? repo.owner.sessionId : null) ?? boundOwnerSessionId
+  if (currentOwnerSessionId === sessionId) {
+    return { space, repo, role: 'repo-owner', ownerSessionId: sessionId }
+  }
+  if (standalone.initiatedBy?.kind === 'ordinary-main' && standalone.initiatedBy?.sessionId === sessionId && standalone.initiatedBy.workspaceId === repo.workspaceId) {
+    return { space, repo, role: 'takeover-session', ownerSessionId: currentOwnerSessionId }
+  }
+  throw new ResearchDeliveryError('OWNER_AUTHORITY_REQUIRED', `独立单调研只能由本仓原接管会话或本仓负责人交付；当前会话 ${sessionId} 无权代交。`)
+}
+
 export async function executeResearchDelivery({ listSpaces, workspaceRegistry, intakeStore, agent, reference, report, publish = false, exec = execFileAsync, env = process.env, ghPath = 'gh' }) {
   const ref = parseIssueReference(reference)
-  const existing = intakeStore.getTakeover(ref)
+  let existing = intakeStore.getTakeover(ref)
   if (!existing) {
     throw new ResearchDeliveryError('NOT_TAKEN_OVER', `工单 ${ref.owner}/${ref.repo}#${ref.number} 尚未被 Hive 接管，不能交付调研。`)
   }
-  const callerSpaces = findCallerSpaces({ listSpaces, workspaceRegistry, agent })
-  const space = callerSpaces.find(item => item.id === existing.spaceId)
-  if (!space || space.repo?.remote?.host !== ref.host
-    || space.repo?.remote?.owner?.toLowerCase() !== ref.owner
-    || space.repo?.remote?.repo?.toLowerCase() !== ref.repo) {
-    throw new ResearchDeliveryError('SPACE_ACCESS_DENIED', `当前会话不属于接管 ${ref.owner}/${ref.repo}#${ref.number} 的来源空间，拒绝交付。`)
-  }
-  if (existing.mainSessionId !== agent.session.id) {
-    throw new ResearchDeliveryError('MAIN_SESSION_MISMATCH', `工单 ${ref.owner}/${ref.repo}#${ref.number} 的总管主会话已记录为 ${existing.mainSessionId}，请在该主会话中交付。`)
+  let repoPath
+  let originUrl
+  let bindOwnerAfterGates = false
+  if (existing.standalone) {
+    const actor = resolveStandaloneResearchActor({ listSpaces, workspaceRegistry, agent, existing, ref })
+    repoPath = actor.repo.workspacePath
+    originUrl = actor.repo.remote?.url ?? null
+    // Never write before report/evidence/publish gates pass; failed or unauthorized calls stay byte-identical.
+    bindOwnerAfterGates = actor.role === 'repo-owner' && existing.standalone.ownerSessionId !== agent.session.id
+  } else {
+    const callerSpaces = findCallerSpaces({ listSpaces, workspaceRegistry, agent })
+    const space = callerSpaces.find(item => item.id === existing.spaceId)
+    if (!space || space.repo?.remote?.host !== ref.host
+      || space.repo?.remote?.owner?.toLowerCase() !== ref.owner
+      || space.repo?.remote?.repo?.toLowerCase() !== ref.repo) {
+      throw new ResearchDeliveryError('SPACE_ACCESS_DENIED', `当前会话不属于接管 ${ref.owner}/${ref.repo}#${ref.number} 的来源空间，拒绝交付。`)
+    }
+    if (existing.mainSessionId !== agent.session.id) {
+      throw new ResearchDeliveryError('MAIN_SESSION_MISMATCH', `工单 ${ref.owner}/${ref.repo}#${ref.number} 的总管主会话已记录为 ${existing.mainSessionId}，请在该主会话中交付。`)
+    }
+    repoPath = space.repo.workspacePath
+    originUrl = space.repo.remote?.url ?? null
   }
 
   if (publish) {
@@ -407,10 +483,13 @@ export async function executeResearchDelivery({ listSpaces, workspaceRegistry, i
     const selected = deliveries.at(-1)
     if (!selected) throw new ResearchDeliveryError('NO_RESEARCH_DRAFT', '该工单没有可发布的调研备稿；请先生成交付草稿。')
     if (hasReportContent(report)) {
-      const candidate = buildResearchDelivery({ report, repoPath: space.repo.workspacePath, issueUrl: existing.url })
+      const candidate = buildResearchDelivery({ report, repoPath, issueUrl: existing.url })
       if (candidate.digest !== selected.digest) {
         throw new ResearchDeliveryError('REPORT_MISMATCH', '本次传入的报告与已有备稿版本不一致；发布不会替换内容，也不会新建版本。请先单独交付新草稿。')
       }
+    }
+    if (bindOwnerAfterGates) {
+      intakeStore.bindStandaloneOwner({ ref, ownerId: existing.standalone.ownerId, ownerSessionId: agent.session.id })
     }
     const published = await publishExistingDelivery({
       intakeStore,
@@ -420,14 +499,17 @@ export async function executeResearchDelivery({ listSpaces, workspaceRegistry, i
       exec,
       env,
       ghPath,
-      repoPath: space.repo.workspacePath,
-      originUrl: space.repo.remote?.url ?? null,
+      repoPath,
+      originUrl,
     })
     return { ...published, ref, markdown: selected.markdown, published: true }
   }
 
   if (!hasReportContent(report)) throw new ResearchDeliveryError('INVALID_REPORT', '生成调研交付草稿需要结论摘要和至少一条带证据的结论。')
-  const prepared = buildResearchDelivery({ report, repoPath: space.repo.workspacePath, issueUrl: existing.url })
+  const prepared = buildResearchDelivery({ report, repoPath, issueUrl: existing.url })
+  if (bindOwnerAfterGates) {
+    intakeStore.bindStandaloneOwner({ ref, ownerId: existing.standalone.ownerId, ownerSessionId: agent.session.id })
+  }
   const stored = intakeStore.recordResearchDelivery({
     ref,
     sessionId: agent.session.id,

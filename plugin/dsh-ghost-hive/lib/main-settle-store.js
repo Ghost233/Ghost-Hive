@@ -12,9 +12,10 @@ export class MainSettleStoreError extends Error {
 
 /**
  * T38 (#47, Q60-Q61, Q111): per-repository delivery ledger for one main issue.
- * Each record binds ONE explicit user approval to ONE repo's pinned final
- * candidate (repo + official target + exact SHA + verified approver + native
- * user-turn source) and records that repo's protected merge receipts. Per-repo
+ * Each record binds ONE explicit authorization to ONE repo's pinned final
+ * candidate (repo + official target + exact SHA + verified approver + either
+ * native user-turn source or strict preset-policy source) and records that
+ * repo's protected merge receipts. Per-repo
  * results are stored independently: a partial delivery never closes the main
  * issue and never authorizes the remaining repositories. mergeAuthorized stays
  * false forever. The delivery summary (per repo PR, actual versions, important
@@ -54,6 +55,40 @@ function validateReceipt(receipt) {
   if (receipt.detail !== null && typeof receipt.detail !== 'string') invalid('receipt detail')
 }
 
+function normalizeApprovalSource(source, { candidateCommit = null, targetBranch = null } = {}) {
+  const fail = detail => { throw new MainSettleStoreError('APPROVAL_SOURCE_REQUIRED', detail) }
+  if (source?.kind === 'native-user-turn') {
+    if (!isNonEmptyString(source.sessionId) || !Number.isSafeInteger(source.seq) || source.seq <= 0 || !isIso(source.at)) {
+      fail('批准必须绑定当前原生用户回合（会话 + 事件序号 + 时间）。')
+    }
+    return { kind: 'native-user-turn', sessionId: source.sessionId, seq: source.seq, at: source.at }
+  }
+  if (source?.kind === 'preset-policy') {
+    if ('sessionId' in source || 'seq' in source || 'at' in source) fail('预设策略授权不得伪装成用户回合。')
+    if (!Number.isSafeInteger(source.policyRevision) || source.policyRevision < 1) fail('预设策略授权缺少策略修订号。')
+    if (!['manual', 'allowlist', 'model', 'full'].includes(source.mode)) fail('预设策略授权策略档位无效。')
+    if (!isNonEmptyString(source.reason) || !isIso(source.evaluatedAt)) fail('预设策略授权缺少判定依据或时间。')
+    const evidence = source.evidence
+    if (!evidence || typeof evidence !== 'object' || Array.isArray(evidence) || !Number.isSafeInteger(evidence.prNumber)
+      || evidence.prNumber <= 0 || !isNonEmptyString(evidence.reviewId)
+      || !Number.isSafeInteger(evidence.reviewRound) || evidence.reviewRound <= 0) fail('预设策略授权缺少候选来源证据。')
+    if (candidateCommit && evidence.candidateCommit !== candidateCommit) fail('预设策略证据与批准候选提交不一致。')
+    if (targetBranch && evidence.targetBranch !== targetBranch) fail('预设策略证据与目标分支不一致。')
+    if (source.allowlistMatch !== null && source.allowlistMatch !== undefined && (typeof source.allowlistMatch !== 'object' || Array.isArray(source.allowlistMatch))) fail('预设策略白名单命中记录无效。')
+    if (source.model !== null && source.model !== undefined && (typeof source.model !== 'object' || Array.isArray(source.model))) fail('预设策略模型判定记录无效。')
+    return {
+      kind: 'preset-policy', policyRevision: source.policyRevision, mode: source.mode,
+      modeSource: typeof source.modeSource === 'string' ? source.modeSource : null,
+      modeSourceRule: typeof source.modeSourceRule === 'string' ? source.modeSourceRule : null,
+      reason: String(source.reason).slice(0, 500), evaluatedAt: source.evaluatedAt,
+      allowlistMatch: source.allowlistMatch ? structuredClone(source.allowlistMatch) : null,
+      model: source.model ? structuredClone(source.model) : null,
+      evidence: structuredClone(evidence),
+    }
+  }
+  fail('批准必须来自当前原生用户回合，或用户维护的预设策略对精确仓/目标分支/候选的允许判定。')
+}
+
 function validateDelivery(record, seenActive) {
   if (!record || !isNonEmptyString(record.id)) invalid('missing or duplicate id')
   if (!isNonEmptyString(record.spaceId)) invalid('missing space id')
@@ -66,8 +101,9 @@ function validateDelivery(record, seenActive) {
     || !isNonEmptyString(approval.approvedBy) || !isNonEmptyString(approval.approvedAt) || !isNonEmptyString(approval.instruction)) {
     invalid('approval')
   }
-  if (!approval.source || approval.source.kind !== 'native-user-turn' || !isNonEmptyString(approval.source.sessionId)
-    || !Number.isSafeInteger(approval.source.seq) || approval.source.seq <= 0 || !isIso(approval.source.at)) {
+  try {
+    normalizeApprovalSource(approval.source, { candidateCommit: approval.candidateCommit, targetBranch: approval.targetBranch })
+  } catch {
     invalid('approval source')
   }
   if (!record.target || !isNonEmptyString(record.target.branch) || !isCommit(record.target.head) || !isIso(record.target.verifiedAt)) invalid('target')
@@ -138,6 +174,7 @@ function validateSummary(summary) {
   if (summary.mainClose !== null) {
     const close = summary.mainClose
     if (!isIso(close.at) || !isNonEmptyString(close.eventId)) invalid('summary main close')
+    if (close.actor !== undefined && !isNonEmptyString(close.actor)) invalid('summary close actor')
     if (summary.status !== 'settled') invalid('mainClose on unsettled summary')
   }
   if (summary.mainCloseAttempt !== null) {
@@ -252,9 +289,38 @@ export function openMainSettleStore(filePath) {
         || !isNonEmptyString(approval.approvedBy) || !isNonEmptyString(approval.approvedAt) || !isNonEmptyString(approval.instruction)) {
         throw new MainSettleStoreError('APPROVAL_REQUIRED', '缺少绑定的批准事实（候选/目标/账号/时间/指令）。')
       }
-      if (!approval.source || approval.source.kind !== 'native-user-turn' || !isNonEmptyString(approval.source.sessionId)
-        || !Number.isSafeInteger(approval.source.seq) || approval.source.seq <= 0 || !isIso(approval.source.at)) {
-        throw new MainSettleStoreError('APPROVAL_SOURCE_REQUIRED', '批准必须绑定当前原生用户回合（会话 + 事件序号 + 时间）。')
+      let normalizedSource
+      if (approval.source?.kind === 'native-user-turn') {
+        if (!isNonEmptyString(approval.source.sessionId) || !Number.isSafeInteger(approval.source.seq)
+          || approval.source.seq <= 0 || !isIso(approval.source.at)) {
+          throw new MainSettleStoreError('APPROVAL_SOURCE_REQUIRED', '批准必须绑定当前原生用户回合（会话 + 事件序号 + 时间）。')
+        }
+        normalizedSource = { kind: 'native-user-turn', sessionId: approval.source.sessionId, seq: approval.source.seq, at: approval.source.at }
+      } else if (approval.source?.kind === 'preset-policy') {
+        const source = approval.source
+        const bad = detail => new MainSettleStoreError('APPROVAL_SOURCE_REQUIRED', '预设策略分仓授权登记无效：' + detail)
+        if (!Number.isSafeInteger(source.policyRevision) || source.policyRevision < 1) throw bad('策略修订号')
+        if (!['manual', 'allowlist', 'model', 'full'].includes(source.mode)) throw bad('策略档位')
+        if (!isNonEmptyString(source.reason) || !isIso(source.evaluatedAt)) throw bad('判定依据')
+        if ('sessionId' in source || 'seq' in source || 'at' in source) throw bad('预设策略授权不得伪装成用户回合')
+        const evidence = source.evidence
+        if (!evidence || typeof evidence !== 'object' || Array.isArray(evidence) || !isNonEmptyString(evidence.releaseId)
+          || !Number.isSafeInteger(evidence.prNumber) || evidence.prNumber <= 0 || !isNonEmptyString(evidence.reviewId)
+          || !Number.isSafeInteger(evidence.reviewRound) || evidence.reviewRound <= 0) throw bad('候选来源证据')
+        if (evidence.candidateCommit !== approval.candidateCommit || evidence.targetBranch !== approval.targetBranch) throw bad('证据与候选/目标不一致')
+        if (source.allowlistMatch !== null && source.allowlistMatch !== undefined && (typeof source.allowlistMatch !== 'object' || Array.isArray(source.allowlistMatch))) throw bad('白名单命中记录')
+        if (source.model !== null && source.model !== undefined && (typeof source.model !== 'object' || Array.isArray(source.model))) throw bad('模型判定记录')
+        normalizedSource = {
+          kind: 'preset-policy', policyRevision: source.policyRevision, mode: source.mode,
+          modeSource: typeof source.modeSource === 'string' ? source.modeSource : null,
+          modeSourceRule: typeof source.modeSourceRule === 'string' ? source.modeSourceRule : null,
+          reason: String(source.reason).slice(0, 500), evaluatedAt: source.evaluatedAt,
+          allowlistMatch: source.allowlistMatch ? structuredClone(source.allowlistMatch) : null,
+          model: source.model ? structuredClone(source.model) : null,
+          evidence: structuredClone(evidence),
+        }
+      } else {
+        throw new MainSettleStoreError('APPROVAL_SOURCE_REQUIRED', '批准必须来自当前原生用户回合，或来自用户有效预设策略对精确仓/目标分支/候选的允许判定；其他来源不构成批准。')
       }
       if (!input.target || !isNonEmptyString(input.target.branch) || !isCommit(input.target.head) || !isIso(input.target.verifiedAt)) {
         throw new MainSettleStoreError('TARGET_REQUIRED', '缺少已核对的正式目标分支头。')
@@ -280,7 +346,7 @@ export function openMainSettleStore(filePath) {
           approvedBy: approval.approvedBy,
           approvedAt: approval.approvedAt,
           instruction: String(approval.instruction).slice(0, 1000),
-          source: { kind: 'native-user-turn', sessionId: approval.source.sessionId, seq: approval.source.seq, at: approval.source.at },
+          source: normalizedSource,
         },
         target: { branch: input.target.branch, head: input.target.head, verifiedAt: input.target.verifiedAt },
         status: 'approved',

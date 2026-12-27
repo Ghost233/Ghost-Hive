@@ -49,6 +49,25 @@ test('manager continuation only accepts a native user message from an open turn'
   assert.equal(await readCurrentTurnUserText(agent, { requireOpen: true }), '')
 })
 
+test('progress distinguishes an active external wait from its explicit release without exposing free text', () => {
+  const issueKey = 'github.com/org/repo#3'
+  const registeredAt = '2026-12-26T14:16:32.992Z'
+  const resolvedAt = '2026-12-26T14:19:01.000Z'
+  const wait = { issueKey, sessionId: 'exec', active: true, registeredAt, resolvedAt: null, condition: 'private note' }
+  const record = { issueKey, sessionId: 'exec', registeredWait: wait, manualGate: { active: true, reason: 'stopped' } }
+  const snapshot = structuredClone(record)
+  const summary = summarizeExecutionGate(record)
+  assert.deepEqual(record, snapshot)
+  assert.doesNotMatch(JSON.stringify(summary), /private note/)
+  const text = renderExecutionGateSummary(summary).join('\n')
+  assert.match(text, /等待仍有效.*14:16:32.*执行者/)
+  assert.match(text, /人工停止/)
+  const released = summarizeExecutionGate({ ...record, registeredWait: { ...wait, active: false, resolvedAt } })
+  assert.match(renderExecutionGateSummary(released).join('\n'), /等待已解除.*14:19:01/)
+  assert.equal(released.gateActive, true)
+  assert.equal(summarizeExecutionGate({ ...record, issueKey: 'other' }).registeredWait, undefined)
+})
+
 test('summarizeExecutionGate and renderExecutionGateSummary expose manual stop read-only', () => {
   const stopped = summarizeExecutionGate({ sessionId: 's-exec', seats: [{ status: 'released' }], manualGate: { active: true, reason: 'stopped' } })
   assert.equal(stopped.gateActive, true)

@@ -1,0 +1,111 @@
+#!/usr/bin/env node
+// Isolated acceptance runner for Ghost Hive #179 (in-flight request/reply reconciliation).
+// Runs the #179 suite plus routing/handover/consult/exchange/review/clear-data/service
+// regression suites using a temporary --import resolver (no in-repo node_modules link),
+// then performs an offline npm pack, unpacks it and imports the shipped package.
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { execFileSync } from 'node:child_process'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+
+const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+const RESOURCES = process.env.DSH_STATION_RESOURCES ?? '/Applications/Ghost DSH Station.app/Contents/Resources'
+function run(label, command, args, cwd, options = {}) {
+  process.stdout.write(`\n== ${label} ==\n`)
+  try {
+    const out = execFileSync(command, args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 300_000, maxBuffer: 32 * 1024 * 1024, env: { ...process.env, ...(options.env ?? {}) } })
+    process.stdout.write(out)
+    return { code: 0, out }
+  } catch (error) {
+    process.stdout.write(String(error?.stdout ?? ''))
+    process.stderr.write(String(error?.stderr ?? error?.message ?? error))
+    return { code: typeof error?.status === 'number' ? error.status : 1, out: String(error?.stdout ?? '') }
+  }
+}
+
+const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'hive-inflight-accept-'))
+let exitCode = 0
+try {
+  const resolverPath = path.join(tmpRoot, 'dsh-resolver.mjs')
+  fs.writeFileSync(resolverPath, [
+    "import { registerHooks } from 'node:module'",
+    "import path from 'node:path'",
+    "import { pathToFileURL } from 'node:url'",
+    `const RESOURCES = process.env.DSH_STATION_RESOURCES ?? '/Applications/Ghost DSH Station.app/Contents/Resources'`,
+    "const hostAnchor = pathToFileURL(path.join(RESOURCES, 'node_modules/@deepseek-ai/dsh/package.json')).href",
+    'registerHooks({',
+    '  resolve(specifier, context, nextResolve) {',
+    "    if (specifier.startsWith('@deepseek-ai/')) {",
+    '      try { return nextResolve(specifier, context) } catch {',
+    '        return nextResolve(specifier, { ...context, parentURL: hostAnchor })',
+    '      }',
+    '    }',
+    '    return nextResolve(specifier, context)',
+    '  },',
+    '})',
+  ].join('\n') + '\n')
+  const resolverUrl = pathToFileURL(resolverPath).href
+  const tests = [
+    'tests/routing/inflight.test.mjs',
+    'tests/routing/routing.test.mjs',
+    'tests/routing/package.test.mjs',
+    'tests/handover/handover.test.mjs',
+    'tests/handover/authorization.test.mjs',
+    'tests/handover/plugin-entry.test.mjs',
+    'tests/manager/handover.test.mjs',
+    'tests/owner/handover.test.mjs',
+    'tests/owner/handover-integration.test.mjs',
+    'tests/consult.test.mjs',
+    'tests/exchange.test.mjs',
+    'tests/review.test.mjs',
+    'tests/clear-data.test.mjs',
+    'tests/service.test.mjs',
+  ]
+  const testRun = run('inflight reconciliation + regression tests', process.execPath, ['--import', resolverUrl, '--test', ...tests], REPO)
+  if (testRun.code !== 0) { exitCode = testRun.code; throw new Error('inflight reconciliation regression tests failed') }
+
+  const pluginDir = path.join(REPO, 'plugin', 'dsh-ghost-hive')
+  const npmCache = path.join(tmpRoot, 'npm-cache'); fs.mkdirSync(npmCache)
+  const packDir = path.join(tmpRoot, 'pack'); fs.mkdirSync(packDir)
+  const pack = run('offline npm pack', 'npm', ['pack', '--json', '--ignore-scripts', '--cache', npmCache, '--pack-destination', packDir], pluginDir)
+  if (pack.code !== 0) { exitCode = pack.code; throw new Error('offline npm pack failed') }
+  let packed
+  try { packed = JSON.parse(pack.out) } catch { throw new Error('cannot parse npm pack output') }
+  const packEntries = Array.isArray(packed) ? packed : Object.values(packed ?? {})
+  const packInfo = packEntries[0] ?? {}
+  if (typeof packInfo.filename !== 'string' || packInfo.filename.trim() === '') throw new Error('npm pack output missing filename')
+  const tgzPath = path.join(packDir, path.basename(packInfo.filename))
+  if (!fs.existsSync(tgzPath)) throw new Error(`packed tarball missing: ${tgzPath}`)
+  const unpackDir = path.join(tmpRoot, 'unpack'); fs.mkdirSync(unpackDir)
+  const tar = run('unpack offline package', 'tar', ['-xzf', tgzPath, '-C', unpackDir], REPO)
+  if (tar.code !== 0) { exitCode = tar.code; throw new Error('cannot unpack offline package') }
+  const pkgRoot = path.join(unpackDir, 'package')
+  const required = [
+    'index.js', 'package.json',
+    'lib/routing/index.js', 'lib/routing/address.js', 'lib/routing/inflight.js',
+    'lib/handover/index.js', 'lib/handover/handover.js',
+    'lib/manager/handover.js', 'lib/owner/handover.js',
+    'lib/consult.js', 'lib/exchange.js', 'lib/review.js', 'lib/clear-data.js',
+  ]
+  const missing = required.filter(file => !fs.existsSync(path.join(pkgRoot, file)))
+  if (missing.length > 0) throw new Error(`package is missing files: ${missing.join(', ')}`)
+  const entryUrl = pathToFileURL(path.join(pkgRoot, 'index.js')).href
+  const inflightUrl = pathToFileURL(path.join(pkgRoot, 'lib/routing/inflight.js')).href
+  const checkCode = [
+    `const entry = await import(${JSON.stringify(entryUrl)})`,
+    `const inflight = await import(${JSON.stringify(inflightUrl)})`,
+    "if (typeof entry.apply !== 'function') throw new Error('staged package missing apply export')",
+    "for (const name of ['findReplyEvidence', 'findRequestEvidence', 'reconcileInFlight', 'sameTicketReference', 'classifyInFlight']) { if (typeof inflight[name] !== 'function') throw new Error('staged package missing inflight export: ' + name) }",
+    "process.stdout.write('staged offline unpack import ok: index.apply + lib/routing/inflight.js exports\\n')",
+  ].join('\n')
+  const importCheck = run('unpacked package import check', process.execPath, ['--import', resolverUrl, '--input-type=module', '-e', checkCode], unpackDir)
+  if (importCheck.code !== 0) { exitCode = importCheck.code; throw new Error('unpacked package import check failed') }
+  process.stdout.write(`\npackage ok: ${path.basename(tgzPath)} ships ${required.length} required inflight/routing/handover modules and imports cleanly after offline unpack (${Array.isArray(packInfo.files) ? packInfo.files.length : '?'} files)\n`)
+} catch (error) {
+  process.stderr.write(String(error?.stack ?? error) + '\n')
+  if (exitCode === 0) exitCode = 1
+} finally {
+  fs.rmSync(tmpRoot, { recursive: true, force: true })
+}
+process.exit(exitCode)

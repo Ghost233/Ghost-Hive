@@ -4,7 +4,7 @@
 // and inbox read: saved intake records plus the shared event derivation, and
 // execution seat/delivery receipts. One report covers exactly ONE space and an
 // explicit time range; records of any other space are counted as excluded and
-// never enter the numbers or the model prompt. The optional Qwen4 summary goes
+// never enter the numbers or the model prompt. The optional model summary goes
 // through the Host's own LLM service with the explicit local supervision model
 // selection. A failure keeps the statistics, reports the exact notice and can
 // be retried; this module never falls back to another model.
@@ -15,12 +15,12 @@ import { deriveIssueEvents, laneOfType, majorFactsOf } from './events.js'
 import { allSpaceRepos } from './multi-repo.js'
 import { classifyLlmError } from './supervisor.js'
 
-export const REPORT_NOTICE = 'Qwen4 不可用，当前仅显示基础统计'
+export const REPORT_NOTICE = '报告模型不可用，当前仅显示基础统计'
 const MAX_PROMPT_CHARS = 4000
 const MAX_HIGHLIGHTS = 12
 const MAX_SUMMARY_CHARS = 4000
 const DEFAULT_TIMEOUT_MS = 60_000
-const SYSTEM_PROMPT = '你是 Hive 的本地报告模型（Qwen4）。只根据给定的单一空间统计生成中文阶段报告，说明变化与风险；不得引入其他空间、仓库或未给出的数据，不得决定开工、权限或放行，也不得写入 Git。'
+const SYSTEM_PROMPT = '你是 Hive 的报告模型。只根据给定的单一空间统计生成中文阶段报告，说明变化与风险；不得引入其他空间、仓库或未给出的数据，不得决定开工、权限或放行，也不得写入 Git。'
 
 function isNonEmptyString(value) {
   return typeof value === 'string' && value.trim() !== ''
@@ -176,7 +176,7 @@ export function buildSpaceReport({ spaces = [], intakes = [], executions = [], s
   issues.sort((a, b) => String(b.lastEventAt).localeCompare(String(a.lastEventAt)) || a.issueKey.localeCompare(b.issueKey))
   const eventTotal = issues.reduce((sum, row) => sum + row.events, 0)
   return {
-    space: { id: space.id, name: space.name, homeRepoMode: space.homeRepoMode === true },
+    space: { id: space.id, name: space.name, multiRepoMode: space.multiRepoMode === true },
     range: { from: range.from, to: range.to, label: range.label, endExclusive: true },
     generatedAt: new Date(nowMs).toISOString(),
     source,
@@ -254,7 +254,7 @@ function nextWithSignal(iterator, signal) {
 }
 
 /**
- * Request the Qwen4 summary for already-computed statistics through the Host's
+ * Request the model summary for already-computed statistics through the Host's
  * own LLM service and the explicit local supervision selection. A failure is
  * returned with the notice and a retryable flag, never thrown and never routed
  * to another model.
@@ -269,7 +269,7 @@ export async function summarizeReport({ stats, llm, selection, timeoutMs = DEFAU
     model: provider && model ? { provider, model } : null, generatedAt,
   })
   if (!llm || typeof llm.stream !== 'function' || provider === '' || model === '') {
-    return unavailable({ code: 'model-unavailable', message: '当前没有配置可用的本地报告模型（Qwen4）。' })
+    return unavailable({ code: 'model-unavailable', message: '当前没有配置可用的报告模型。' })
   }
   const prompt = buildReportPrompt(stats)
   const timeoutSignal = AbortSignal.timeout(Number.isSafeInteger(timeoutMs) && timeoutMs > 0 ? timeoutMs : DEFAULT_TIMEOUT_MS)

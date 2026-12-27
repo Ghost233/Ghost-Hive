@@ -17,7 +17,7 @@ function boundSpace(overrides = {}) {
   return {
     id: 'space-1',
     name: 'Research 单仓空间',
-    homeRepoMode: false,
+    multiRepoMode: false,
     repo: {
       workspaceId: 'ws-1',
       workspacePath: '/repo/research-lab',

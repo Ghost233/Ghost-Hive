@@ -1,7 +1,7 @@
 #!/usr/bin/env node
-// Isolated end-to-end verification for Ghost-Hive #17 (T14 · Home Repo multi-repo).
-// Uses the real installed DSH 0.3.0-rc.4 Host, native Web UI, native tool pipeline,
-// native workspace registry and durable storage; only the LLM route is a loopback stub.
+// Isolated end-to-end verification for Ghost-Hive #129 (M1 · convert a single repo to coordination).
+// Uses the real installed DSH Host, native Web UI and tool pipeline with a fresh temporary profile,
+// synthetic Git repositories, read-only gh facts and a loopback model fixture. Never writes external GitHub.
 
 import fs from 'node:fs'
 import net from 'node:net'
@@ -10,7 +10,7 @@ import path from 'node:path'
 import zlib from 'node:zlib'
 import crypto from 'node:crypto'
 import { spawn, execFile } from 'node:child_process'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { promisify } from 'node:util'
 
 const execFileAsync = promisify(execFile)
@@ -28,7 +28,7 @@ const sha256 = data => crypto.createHash('sha256').update(data).digest('hex')
 const sha256File = file => sha256(fs.readFileSync(file))
 
 function parseArgs(argv) {
-  const out = { out: path.join(REPO, 'docs/evidence-multi-repo'), keepTemp: false }
+  const out = { out: path.join(os.tmpdir(), 'ghost-hive-convert-evidence-' + Date.now()), keepTemp: false }
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === '--out') out.out = path.resolve(argv[++i])
     else if (argv[i] === '--keep-temp') out.keepTemp = true
@@ -189,7 +189,7 @@ async function addNativeWorkspace(browser, dir) {
   await browser.click(refOf(snap.split('\n').find(l => l.includes('button "添加工作区"'))))
   const dialog = await waitUntil('directory browser dialog', async () => {
     const s = await browser.snapshot()
-    return s.includes('选择工作区目录') ? s : null
+    return (s.includes('选择工作区目录') || s.includes('选择文件夹')) ? s : null
   }).catch(async e => { throw new Error(e.message + '\nSNAPSHOT:\n' + await browser.snapshot()) })
   const editLine = dialog.split('\n').find(l => l.includes('button "编辑路径"'))
   if (editLine) await browser.click(refOf(editLine))
@@ -206,7 +206,7 @@ async function addNativeWorkspace(browser, dir) {
   await browser.click(refOf(openSnap.split('\n').find(l => l.includes('button "打开"') && !l.includes('disabled'))))
   await waitUntil(`workspace ${path.basename(dir)} registered`, async () => {
     const s = await browser.snapshot()
-    return !s.includes('选择工作区目录') && s.includes(path.basename(dir)) ? s : null
+    return !s.includes('选择工作区目录') && !s.includes('选择文件夹') && s.includes(path.basename(dir)) ? s : null
   })
 }
 
@@ -239,17 +239,20 @@ async function stopHost(host) {
   return result
 }
 
-async function main() {
+export async function runSpaceCheck({ conversion = false } = {}) {
+  const schema = conversion ? 'dsh-ghost-hive.convert-evidence.v1' : 'dsh-ghost-hive.multi-repo-evidence.v1'
+  const task = conversion ? 'Ghost-Hive#184 M1 #129' : 'Ghost-Hive#17 · T14'
   const args = parseArgs(process.argv.slice(2))
-  const outDir = args.out
+  if (!conversion && !process.argv.slice(2).includes('--out')) args.out = path.join(REPO, 'docs/evidence-multi-repo')
+  const { ensureEmptyOutputDirectory } = await import('./lib/reuse-output.mjs')
+  const outDir = ensureEmptyOutputDirectory(args.out)
   const rawDir = path.join(outDir, 'raw')
   const shotsDir = path.join(outDir, 'screenshots')
-  fs.rmSync(outDir, { recursive: true, force: true })
   fs.mkdirSync(rawDir, { recursive: true })
   fs.mkdirSync(shotsDir, { recursive: true })
 
   const runId = `${new Date().toISOString().replace(/[-:.TZ]/g, '').slice(0, 14)}-${crypto.randomBytes(3).toString('hex')}`
-  const temp = `/tmp/ghost-hive-multi-repo-${runId}`
+  const temp = `/tmp/ghost-hive-convert-${runId}`
   const dshHome = path.join(temp, 'dsh-home')
   const userHome = path.join(temp, 'user-home')
   const documents = path.join(userHome, 'Documents')
@@ -381,9 +384,9 @@ async function main() {
 
     const hostEnv = { ...hostEnvBase, HIVE_MOCK_KEY: mockKey }
     host1 = await startHost({ label: '1', cwd: coordADir, overlayPath, port: await getFreePort(), hostEnv, rawDir })
-    check('M01', 'Isolated DSH Host starts with the Home Repo plugin', cliVersion === '0.3.0-rc.4', { cliVersion, pid: host1.child.pid })
+    check('M01', 'Isolated DSH Host starts with the Ghost Hive plugin', Boolean(cliVersion) && Boolean(host1.url), { cliVersion, pid: host1.child.pid })
 
-    browser = new Browser(`hive-multi-${runId}`)
+    browser = new Browser(`hive-convert-${runId}`)
     await browser.open(host1.url)
     await dismissPreview(browser)
     await waitUntil('default workspace visible', async () => { const s = await browser.snapshot(); return s.includes('默认工作区') ? s : null })
@@ -399,10 +402,10 @@ async function main() {
     check('M01b', 'Out-of-tree business directories are registered as native DSH workspaces via the native picker', true, { dirs: [serviceADir, serviceOtherDir, serviceCopyDir] })
 
     // 3. Refuse business binding before coordination workspace exists; refuse second repo in single-repo space.
-    await sendPrompt(browser, 'HIVE-MR-CREATE-A 创建多仓空间', '已创建 Home Repo 多仓空间')
+    await sendPrompt(browser, 'HIVE-MR-CREATE-A 创建多仓空间', '已创建多仓协作空间')
     await sendPrompt(browser, 'HIVE-MR-CREATE-NO-COORD 创建未指定协调仓空间', '尚未指定')
-    const noCoord = await sendPrompt(browser, 'HIVE-MR-NO-COORD-BIND 尝试直接绑定业务仓', '必须先通过 hive_enable_home_repo 指定协调工作区')
-    check('M02', 'Home Repo space without a coordination workspace refuses business repo binding', noCoord.body.includes('必须先通过 hive_enable_home_repo 指定协调工作区'), {})
+    const noCoord = await sendPrompt(browser, 'HIVE-MR-NO-COORD-BIND 尝试直接绑定业务仓', '必须先通过 hive_enable_multi_repo 指定协调工作区')
+    check('M02', 'multi-repo space without a coordination workspace refuses business repo binding', noCoord.body.includes('必须先通过 hive_enable_multi_repo 指定协调工作区'), {})
 
     await sendPrompt(browser, 'HIVE-MR-CREATE-SINGLE 创建单仓空间', '已创建单仓空间')
     await sendPrompt(browser, 'HIVE-MR-BIND-SINGLE 绑定单仓工作区', 'single-org/standalone')
@@ -416,8 +419,8 @@ async function main() {
     const storeAfterBind = JSON.parse(fs.readFileSync(path.join(temp, 'hive-state', 'spaces.json'), 'utf8'))
     const spaceA = storeAfterBind.spaces.find(s => s.name === 'Work A 多仓空间')
     check('M04', 'Coordination workspace is designated as main-session owner and out-of-tree business repos bind successfully',
-      enabled.body.includes('主会话归属：协调仓 acme-org/hive-coord') && !enabled.body.includes('fixture-') && spaceA.homeRepo.workspacePath === fs.realpathSync(coordADir) && spaceA.businessRepos.length === 2 && !JSON.stringify(spaceA).includes('fixture-') && !JSON.stringify(spaceA).includes('query-secret'),
-      { homeRepo: spaceA.homeRepo.workspacePath, businessRepos: spaceA.businessRepos.map(r => ({ repo: r.remote.repo, owner: r.remote.owner, path: r.workspacePath, login: r.account.login })) })
+      enabled.body.includes('主会话归属：协调仓 acme-org/hive-coord') && !enabled.body.includes('fixture-') && spaceA.coordinationRepo.workspacePath === fs.realpathSync(coordADir) && spaceA.businessRepos.length === 2 && !JSON.stringify(spaceA).includes('fixture-') && !JSON.stringify(spaceA).includes('query-secret'),
+      { coordinationRepo: spaceA.coordinationRepo.workspacePath, businessRepos: spaceA.businessRepos.map(r => ({ repo: r.remote.repo, owner: r.remote.owner, path: r.workspacePath, login: r.account.login })) })
 
     // 5. Read-only issue ownership resolution: main vs business, same-name disambiguation, wrong-main rejection.
     const mainA = await sendPrompt(browser, 'HIVE-MR-RESOLVE-MAIN-A 查询主单 #17 归属', '主单 #17 归属')
@@ -427,7 +430,7 @@ async function main() {
     const wrongMain = await sendPrompt(browser, 'HIVE-MR-RESOLVE-WRONG-MAIN 把主单指定到业务仓', '主单必须归属协调仓')
     const bizAWorkspace = spaceA.businessRepos.find(r => r.remote.owner === 'acme-org').workspaceId
     check('M05', 'Main issue #17 resolves to coordination repo while business issue #17 resolves to target business repo',
-      mainA.body.includes('acme-org/hive-coord') && mainA.body.includes(spaceA.homeRepo.workspaceId) && bizA.body.includes('acme-org/service') && bizA.body.includes(bizAWorkspace),
+      mainA.body.includes('acme-org/hive-coord') && mainA.body.includes(spaceA.coordinationRepo.workspaceId) && bizA.body.includes('acme-org/service') && bizA.body.includes(bizAWorkspace),
       { mainA: mainA.body.slice(-500), bizA: bizA.body.slice(-500) })
     check('M06', 'Same-named repos from different owners are disambiguated by full owner/repo and wrong main repo is rejected',
       ambiguous.body.includes('匹配多个远端仓库') && other.body.includes('other-org/service') && wrongMain.body.includes('主单必须归属协调仓'),
@@ -438,18 +441,32 @@ async function main() {
     const boundB = await sendPrompt(browser, 'HIVE-MR-BIND-B-SINGLE 绑定同远端独立检出', '空间「Upgrade B 单仓空间」已纳入')
     const storeBeforeUpgrade = JSON.parse(fs.readFileSync(path.join(temp, 'hive-state', 'spaces.json'), 'utf8'))
     const spaceBBefore = storeBeforeUpgrade.spaces.find(s => s.name === 'Upgrade B 单仓空间')
-    const upgradedB = await sendPrompt(browser, 'HIVE-MR-UPGRADE-B 将既有单仓升级为 Home Repo 模式', '主会话归属：协调仓 acme-org/service')
-    const bizB = await sendPrompt(browser, 'HIVE-MR-RESOLVE-B 查询空间 B 的业务单 #17', 'Upgrade B 单仓空间')
+    const sessionsBeforeUpgrade = fs.readdirSync(path.join(dshHome, 'sessions'), { recursive: true }).filter(f => String(f).endsWith('.zstd')).map(String).sort()
+    const upgradedB = await sendPrompt(browser, 'HIVE-MR-UPGRADE-B 将既有单仓转换为协调仓', '不设开发分支或负责人')
+    const storeAfterUpgrade = JSON.parse(fs.readFileSync(path.join(temp, 'hive-state', 'spaces.json'), 'utf8'))
+    const spaceBAfter = storeAfterUpgrade.spaces.find(s => s.name === 'Upgrade B 单仓空间')
+    const sessionsAfterUpgrade = fs.readdirSync(path.join(dshHome, 'sessions'), { recursive: true }).filter(f => String(f).endsWith('.zstd')).map(String).sort()
+    const bizB = await sendPrompt(browser, 'HIVE-MR-RESOLVE-B 核实旧仓不能再作为业务仓', '只承载主单和整体协调')
     const mainB = await sendPrompt(browser, 'HIVE-MR-RESOLVE-B-MAIN 查询空间 B 的主单 #17', 'acme-org/service')
-    await browser.screenshot(path.join(shotsDir, '01-home-repo-spaces.png'))
+    await browser.screenshot(path.join(shotsDir, '01-multi-repo-spaces.png'))
     const storeFinal = JSON.parse(fs.readFileSync(path.join(temp, 'hive-state', 'spaces.json'), 'utf8'))
     const spaceB = storeFinal.spaces.find(s => s.name === 'Upgrade B 单仓空间')
-    check('M07', 'Existing #16 single-repo space is promoted to Home Repo preserving its owner identity',
-      spaceBBefore.homeRepoMode === false && upgradedB.body.includes('主会话归属：协调仓 acme-org/service') && spaceB.homeRepo.owner.id === spaceBBefore.repo.owner.id && boundB.body.includes('已核实 carol'),
-      { preservedOwnerId: spaceB.homeRepo.owner.id })
-    check('M08', 'Same remote repo and issue #17 in two spaces resolve to their own checkouts, accounts and owner identities',
-      bizB.body.includes(serviceCopyDir) && bizB.body.includes(spaceB.homeRepo.workspaceId) && spaceB.homeRepo.account.login === 'carol' && spaceA.businessRepos[0].account.login === 'bob' && spaceB.homeRepo.owner.id !== spaceA.businessRepos[0].owner.id && mainB.body.includes(spaceB.homeRepo.workspaceId),
-      { spaceAWorkspace: bizAWorkspace, spaceBWorkspace: spaceB.homeRepo.workspaceId, spaceALogin: 'bob', spaceBLogin: 'carol' })
+    check('M07', 'Existing non-empty single repo is converted in place to a verified ownerless coordination repo',
+      spaceBBefore.multiRepoMode === false && spaceBBefore.repo.owner.role === 'repo-owner' && spaceBBefore.repo.devBranch.name === 'origin/dev'
+        && upgradedB.body.includes('不设开发分支或负责人') && spaceB.multiRepoMode === true && spaceB.repo === null
+        && spaceB.coordinationRepo.workspaceId === spaceBBefore.repo.workspaceId && spaceB.coordinationRepo.workspacePath === spaceBBefore.repo.workspacePath
+        && spaceB.coordinationRepo.owner === null && spaceB.coordinationRepo.devBranch === null && spaceB.coordinationRepo.account.login === 'carol'
+        && boundB.body.includes('已核实 carol'),
+      { before: { ownerId: spaceBBefore.repo.owner.id, devBranch: spaceBBefore.repo.devBranch.name }, after: { owner: spaceB.coordinationRepo.owner, devBranch: spaceB.coordinationRepo.devBranch, login: spaceB.coordinationRepo.account.login } })
+    check('M08', 'Converted repo remains the main issue owner but is rejected as a business target while another space keeps its business owner',
+      bizB.body.includes('只承载主单和整体协调') && mainB.body.includes(spaceB.coordinationRepo.workspaceId) && mainB.body.includes('acme-org/service')
+        && spaceA.multiRepoMode === true && spaceA.businessRepos[0].account.login === 'bob' && spaceB.coordinationRepo.workspaceId !== bizAWorkspace && spaceB.coordinationRepo.workspacePath === fs.realpathSync(serviceCopyDir) && spaceA.businessRepos[0].owner.role === 'repo-owner' && spaceB.businessRepos.length === 0,
+      { spaceAWorkspace: bizAWorkspace, convertedWorkspace: spaceB.coordinationRepo.workspaceId, businessRejected: bizB.body.slice(-500) })
+    check('M08b', 'Conversion preserves the native session files and all space identifiers rather than deleting or archiving history',
+      JSON.stringify(sessionsBeforeUpgrade) === JSON.stringify(sessionsAfterUpgrade) && sessionsAfterUpgrade.length > 0
+        && spaceB.id === spaceBBefore.id && spaceB.createdAt === spaceBBefore.createdAt && spaceB.managerSessionId === spaceBBefore.managerSessionId
+        && spaceB.coordinationRepo.boundAt === spaceBBefore.repo.boundAt && spaceB.coordinationRepo.displayName === spaceBBefore.repo.displayName,
+      { sessionFilesBefore: sessionsBeforeUpgrade.length, sessionFilesAfter: sessionsAfterUpgrade.length, spaceId: spaceB.id })
 
     // 7. Restart persistence and native evidence.
     await sendPrompt(browser, 'HIVE-MR-LIST 查询全部空间', 'Work A 多仓空间')
@@ -477,13 +494,13 @@ async function main() {
       const raw = zlib.zstdDecompressSync(fs.readFileSync(path.join(dshHome, 'sessions', rel))).toString('utf8')
       return { file: rel, hasHiveMarker: raw.includes('HIVE-MR'), hasToolResult: raw.includes('"tool/result"') }
     })
-    const resolvedBEvent = toolEvents.find(e => e.type === 'tool/result' && JSON.stringify(e.data).includes('Upgrade B 单仓空间') && JSON.stringify(e.data).includes(spaceB.homeRepo.workspaceId))
+    const resolvedBEvent = toolEvents.find(e => e.type === 'tool/result' && JSON.stringify(e.data).includes('Upgrade B 单仓空间') && JSON.stringify(e.data).includes(spaceB.coordinationRepo.workspaceId))
     check('M10', 'All Hive calls run in one user session without creating owner sessions or persisting an issue table; cross-space resolution is isolated',
       toolSessionFiles.length === 1 && hiveResults.length >= 15 && otherSessions.every(s => !s.hasHiveMarker && !s.hasToolResult) && Boolean(resolvedBEvent) && !JSON.stringify(resolvedBEvent).includes(serviceADir) && !('issues' in spaceA) && !('issues' in spaceB),
       { sessionCount: sessionFiles.length, toolSessionFiles, toolResultCount: hiveResults.length, blankUiSessions: otherSessions, persistedIssueTable: false })
 
     host2 = await startHost({ label: '2', cwd: coordADir, overlayPath, port: await getFreePort(), hostEnv, rawDir })
-    browser = new Browser(`hive-multi-${runId}-reopen`)
+    browser = new Browser(`hive-convert-${runId}-reopen`)
     await browser.open(host2.url)
     await dismissPreview(browser)
     snap = await waitUntil('previous session visible after restart', async () => { const s = await browser.snapshot(); return s.includes('treeitem') && s.includes('HIVE-MR-CREATE-A') ? s : null })
@@ -499,7 +516,7 @@ async function main() {
     const ghCalls = fs.existsSync(ghLog) ? fs.readFileSync(ghLog, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l)) : []
     check('M12', 'All main checkouts stay on main without switching branches or creating local dev branches', branches.every(b => b === 'main'), { branches })
     check('M13', 'Account verification only called the read-only gh route per checkout with stripped tokens',
-      ghCalls.length === 5 && ghCalls.every(c => c.args.join(' ') === 'api --hostname github.com user --jq .login' && !c.hasGhToken),
+      ghCalls.length === 6 && ghCalls.every(c => c.args.join(' ') === 'api --hostname github.com user --jq .login' && !c.hasGhToken),
       { ghCalls: ghCalls.map(c => ({ loginDir: path.basename(c.ghConfigDir), hasGhToken: c.hasGhToken })) })
 
     await browser.close()
@@ -509,16 +526,16 @@ async function main() {
     check('M15', 'Installed Host and daily desktop profile remain byte-identical', JSON.stringify(hostFingerprintBefore) === JSON.stringify(fingerprintHost()), {})
 
     exitCode = failures.length === 0 ? 0 : 1
-    evidence = { schema: 'dsh-ghost-hive.multi-repo-evidence.v1', task: 'Ghost-Hive#17 · T14', runId, cliVersion, result: exitCode === 0 ? 'pass' : 'fail', checks, failures, timeline, fixtureInputs, spaceA, spaceB }
+    evidence = { schema, task, runId, cliVersion, result: exitCode === 0 ? 'pass' : 'fail', checks, failures, timeline, fixtureInputs, spaceA, spaceB, beforeConversion: spaceBBefore, sessionsBeforeUpgrade, sessionsAfterUpgrade }
   } catch (error) {
     exitCode = 1
-    evidence = { schema: 'dsh-ghost-hive.multi-repo-evidence.v1', runId, result: 'error', error: String(error?.stack ?? error), checks, failures, timeline }
+    evidence = { schema, runId, result: 'error', error: String(error?.stack ?? error), checks, failures, timeline }
   } finally {
     if (browser) await browser.close()
     if (host1 && !host1.getExit()) await stopHost(host1)
     if (host2 && !host2.getExit()) await stopHost(host2)
     if (mock && mock.exitCode === null) mock.kill('SIGTERM')
-    for (const session of [`hive-multi-${runId}`, `hive-multi-${runId}-reopen`]) {
+    for (const session of [`hive-convert-${runId}`, `hive-convert-${runId}-reopen`]) {
       for (const ext of ['target', 'lock']) fs.rmSync(path.join(AGENT_BROWSER_SOCKET_DIR, `${session}.${ext}`), { force: true })
     }
     if (!args.keepTemp) fs.rmSync(temp, { recursive: true, force: true })
@@ -531,4 +548,4 @@ async function main() {
   return exitCode
 }
 
-process.exitCode = await main()
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) process.exitCode = await runSpaceCheck()

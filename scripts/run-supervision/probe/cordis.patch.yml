@@ -1,0 +1,4 @@
+- insert:
+    - id: hive-supervision-probe
+      name: '@local/hive-supervision-probe'
+      config: {}

@@ -218,7 +218,7 @@ function staleOutcome(key, issueKey, reason) {
 function resolveSpaceManagerSession({ store, spaceId, intakeStore, workspaceRegistry }) {
   const space = store && typeof store.getSpace === 'function' ? store.getSpace(spaceId) : null
   if (!space) return { error: '记录所属空间不存在或不可读；拒绝交底。' }
-  const primary = space.homeRepoMode ? space.homeRepo : space.repo
+  const primary = space.multiRepoMode ? space.coordinationRepo : space.repo
   if (!primary) return { error: '空间缺少已绑定的主仓；拒绝交底。' }
   const intakes = intakeStore && typeof intakeStore.listTakeovers === 'function' ? intakeStore.listTakeovers() : []
   const claims = [...new Set(intakes.filter(item => item.spaceId === space.id).map(item => item.mainSessionId).filter(id => typeof id === 'string' && id.trim() !== ''))]

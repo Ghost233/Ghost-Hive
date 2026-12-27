@@ -69,7 +69,7 @@ function makeSpace(checkout, { id = 'space-1', owner = 'acme-org', repo = 'servi
   return {
     id,
     name: 'Alpha 单仓空间',
-    homeRepoMode: false,
+    multiRepoMode: false,
     repo: {
       workspaceId: `ws-${id}`,
       workspaceTitle: 'checkout',
@@ -448,4 +448,33 @@ test('distinct full main identities cannot collide on one integration branch nam
   assert.equal(store.list().length, 4)
   assert.equal((await git(fixture.checkout, ['rev-parse', a.branch])).stdout.trim(), fixture.devTip)
   assert.equal((await git(fixture.checkout, ['rev-parse', b.branch])).stdout.trim(), fixture.devTip)
+})
+
+test('iteration branch creation and synchronization refuse a converted coordination repo before any Git or store write', async (t) => {
+  const fixture = await initFixture()
+  cleanup(t, fixture)
+  const store = openIterationStore(path.join(fixture.root, 'state', 'iterations.json'))
+  const single = makeSpace(fixture.checkout)
+  const main = makeIntake({ number: 14, title: 'Iteration main' })
+  const ensured = await ensureIterationBranch(options(fixture, store, main))
+  const iterationFile = path.join(fixture.root, 'state', 'iterations.json')
+  const beforeConvert = fs.readFileSync(iterationFile, 'utf8')
+  await advanceDev(fixture)
+  const refsBefore = (await git(fixture.checkout, ['show-ref'])).stdout
+  const converted = {
+    ...single,
+    multiRepoMode: true,
+    coordinationRepo: { ...single.repo, owner: null, devBranch: null },
+    repo: null,
+    businessRepos: [],
+  }
+  await rejectsWith(syncIterationBranch({ ...options(fixture, store, main), space: converted }), 'COORDINATION_REPO_NOT_BUSINESS')
+  assert.equal(fs.readFileSync(iterationFile, 'utf8'), beforeConvert)
+  assert.equal((await git(fixture.checkout, ['show-ref'])).stdout, refsBefore)
+
+  const freshStore = openIterationStore(path.join(fixture.root, 'state', 'iterations-fresh.json'))
+  await rejectsWith(ensureIterationBranch({ ...options(fixture, freshStore, makeIntake({ number: 15, title: 'Blocked coord main' })), space: converted, startPoint: fixture.devTip }), 'COORDINATION_REPO_NOT_BUSINESS')
+  assert.deepEqual(freshStore.list(), [])
+  assert.equal((await git(fixture.checkout, ['show-ref'])).stdout, refsBefore)
+  assert.equal((await git(fixture.checkout, ['rev-parse', ensured.branch])).stdout.trim(), ensured.commit)
 })

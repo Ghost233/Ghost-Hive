@@ -51,7 +51,7 @@ function rootKeyOf(record) {
   return null
 }
 
-function deriveStatus(record, execution) {
+function deriveStatus(record, execution, sources) {
   if (record?.issueState === 'CLOSED') return 'closed'
   const seat = latestSeatOf(execution)
   if (execution && seat?.status === 'held') {
@@ -64,6 +64,7 @@ function deriveStatus(record, execution) {
     if (execution.autoResendBlocked === true || hasRejectedDelivery(execution) || recordHasUnknownDelivery(execution)) return 'blocked'
     if (releasesSeat(execution)) return 'settled'
   }
+  if (record.coordinationOnly || sources.isBusinessCandidate?.(record) === false) return 'taken-over'
   if (record?.startIntent?.requested === true) {
     return record?.queue?.ready === true ? 'queued' : 'pending'
   }
@@ -131,25 +132,31 @@ function latestProgressOf(record) {
  *               or removed spaces stay in this list: a hidden space never releases
  *               its real held seats. Defaults to `executions`.
  */
-export function boardQueueOf(intakes, executions) {
+export function boardQueueOf(intakes, executions, sources = {}) {
   const executionByKey = new Map(executions.map(record => [String(record.issueKey), record]))
   const statusByKey = new Map(intakes.map(record => {
     const key = `${record.repoKey}#${record.number}`
-    return [key, deriveStatus(record, executionByKey.get(key))]
+    return [key, deriveStatus(record, executionByKey.get(key), sources)]
   }))
   const waitingStatuses = new Set(['queued', 'pending', 'taken-over'])
-  const queue = partitionReadyQueue(collectReadyQueue(intakes).filter(entry => waitingStatuses.has(statusByKey.get(entry.key))))
+  const entries = collectReadyQueue(intakes, {
+    ...sources, executionOf: (repoKey, number) => executionByKey.get(`${repoKey}#${number}`),
+  })
+  const queue = partitionReadyQueue(entries.filter(entry => waitingStatuses.has(statusByKey.get(entry.key))))
   const queueByKey = new Map()
   for (const partition of ['dispatchable', 'waitingAuthorization', 'held']) {
-    for (const entry of queue[partition]) queueByKey.set(entry.key, { ...entry, partition })
+    for (const entry of queue[partition]) {
+      queueByKey.set(entry.key, { ...entry, partition })
+      if (entry.startRequested && statusByKey.get(entry.key) === 'taken-over') statusByKey.set(entry.key, 'queued')
+    }
   }
   return { executionByKey, statusByKey, queue, queueByKey }
 }
 
-export function buildBoardSnapshot({ spaces = [], intakes = [], executions = [], capacitySnapshot = null, sessionStates = null, nowMs = Date.now(), supervisionStatus = null, seatExecutions = null } = {}) {
+export function buildBoardSnapshot({ spaces = [], intakes = [], executions = [], capacitySnapshot = null, sessionStates = null, nowMs = Date.now(), supervisionStatus = null, seatExecutions = null, queueSources = {} } = {}) {
   const now = new Date(nowMs)
   const dayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime()
-  const { executionByKey, statusByKey, queue, queueByKey } = boardQueueOf(intakes, executions)
+  const { executionByKey, statusByKey, queue, queueByKey } = boardQueueOf(intakes, executions, queueSources)
 
   const live = sessionStates instanceof Map
   const rows = []
@@ -236,7 +243,7 @@ export function buildBoardSnapshot({ spaces = [], intakes = [], executions = [],
 
   return {
     generatedAt: now.toISOString(),
-    spaces: spaces.map(space => ({ id: space.id, name: space.name, color: space.color ?? null, icon: space.icon ?? null, homeRepoMode: space.homeRepoMode === true })),
+    spaces: spaces.map(space => ({ id: space.id, name: space.name, color: space.color ?? null, icon: space.icon ?? null, multiRepoMode: space.multiRepoMode === true })),
     rows,
     supervision: supervisionStatus ?? { status: BOARD_SUPERVISION_UNAVAILABLE, label: '未接入', reason: 'no-production-service', detail: '生产监督服务未接入' },
     metrics: {

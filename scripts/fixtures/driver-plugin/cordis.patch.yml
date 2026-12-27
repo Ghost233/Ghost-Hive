@@ -1,4 +1,0 @@
-- insert:
-    - id: hive-memory-e2e-driver
-      name: 'hive-memory-e2e-driver'
-      config: {}

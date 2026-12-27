@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { compareQueueEntries, orderReadyQueue, countEffectiveUnlockables, collectReadyQueue, partitionReadyQueue, dispatchHoldReason, holdTextOf } from '../plugin/dsh-ghost-hive/lib/ready-queue.js'
+import { readyQueueSources, compareQueueEntries, orderReadyQueue, countEffectiveUnlockables, collectReadyQueue, partitionReadyQueue, dispatchHoldReason, holdTextOf } from '../plugin/dsh-ghost-hive/lib/ready-queue.js'
 import { openIntakeStore } from '../plugin/dsh-ghost-hive/lib/intake-store.js'
 
 const BASE = {
@@ -27,6 +27,25 @@ function keys(entries) {
 function tempDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-hive-queue-test-'))
 }
+
+test('only included and authorized items in a started handoff share a resource within their space', () => {
+  const item = { included: true, authorization: { authorized: true }, declarations: { resources: ['bench'] } }
+  const plan = { dispatch: { started: true }, authorization: { mode: 'registered-intake' } }
+  const { resourcesOf } = readyQueueSources(null, { getPlanHandoff: ({ spaceId, issueKey }) => ({
+    spaceId, issueKeys: [issueKey], plan: { ...plan, items: [{ ...item, key: issueKey }] },
+  }) })
+  const a = { spaceId: 'one', repoKey: 'github.com/org/a', number: 1 }
+  assert.equal(resourcesOf(a).length, 1)
+  assert.deepEqual(resourcesOf(a), resourcesOf({ ...a, repoKey: 'github.com/org/b' }))
+  assert.notDeepEqual(resourcesOf(a), resourcesOf({ ...a, spaceId: 'two' }))
+  for (const [row, key, value] of [[item, 'included', false], [item.authorization, 'authorized', false],
+    [plan.dispatch, 'started', false], [plan.authorization, 'mode', 'none'], [item, 'declarations', undefined]]) {
+    const prior = row[key]
+    row[key] = value
+    assert.deepEqual(resourcesOf(a), [])
+    row[key] = prior
+  }
+})
 
 test('manual priority outranks a later ready time, more unlockables and resume', () => {
   const high = entry({ number: 20, manualPriority: 5, readyAt: '2026-12-21T12:00:00.000Z' })

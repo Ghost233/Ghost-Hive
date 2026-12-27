@@ -220,7 +220,7 @@ async function main() {
     const modelSettings = openModelSettings(path.join(pluginStateDir, 'models.json'))
     modelSettings.setGlobal({ role: 'execution', selection: { provider: 'fixture-provider', model: 'fixture-model', reasoningEffort: 'low' } })
     const store = openHiveStore(path.join(pluginStateDir, 'spaces.json'))
-    const space = store.createSpace({ name: '向导复用空间', homeRepoMode: false })
+    const space = store.createSpace({ name: '向导复用空间', multiRepoMode: false })
     store.bindWorkspace({
       spaceId: space.id,
       workspace: { id: 'ws-seed', title: 'Seed checkout', path: checkout },

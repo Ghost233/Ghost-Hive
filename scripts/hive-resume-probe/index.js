@@ -81,7 +81,7 @@ export function apply(ctx, config) {
     owner: { id: 'owner-resume', role: 'repo-owner', displayName: 'Resume Owner', createdAt: now, sessionId: null },
     boundAt: now,
   }
-  const seeded = { version: 1, spaces: [{ id: config.spaceId, name: 'Hive Resume Probe Space', homeRepoMode: false, createdAt: now, updatedAt: now, repo: binding }] }
+  const seeded = { version: 1, spaces: [{ id: config.spaceId, name: 'Hive Resume Probe Space', multiRepoMode: false, createdAt: now, updatedAt: now, repo: binding }] }
   fs.writeFileSync(path.join(stateDir, 'spaces.json'), JSON.stringify(seeded, null, 2) + '\n', { mode: 0o600 })
 
   const spaceStore = openHiveStore(path.join(stateDir, 'spaces.json'))

@@ -370,8 +370,8 @@ async function main() {
 
     const finalExecution = (await api(control, 'GET', '/status')).record
     const fixDelivery = finalExecution.deliveries.find(item => item.id === 'fix-1')
-    const fixPrompt = scenario.executorEvents.find(event => event.type === 'user/message' && /HIVE-REVIEW-FIX/.test(event.text ?? ''))
-    const fixTools = scenario.executorEvents.filter(event => event.type === 'tool/call' && ['hive_probe_apply_fix', 'hive_probe_run_command'].includes(event.name)).map(event => event.name)
+    const fixPrompt = scenario.executorEvents.find(event => event.type === 'user/message' && event.rpcId === fixDelivery?.id && event.seq === fixDelivery?.userSeq && event.text?.includes('review=' + scenario.final.id + ' ') && event.text.includes('executor=' + scenario.executorSessionId + ']'))
+    const fixTools = scenario.executorEvents.filter(event => event.seq > fixPrompt?.seq && event.seq < fixDelivery?.endSeq && event.type === 'tool/call' && ['hive_probe_apply_fix', 'hive_probe_run_command'].includes(event.name)).map(event => event.name)
     check('H05', 'The failed round is handed to the ORIGINAL executor session through the T19 dispatch path, which commits and reruns tests',
       { fixRequest: 'accepted|observed', delivery: 'observed', sameSession: true, fixPromptSeen: true, fixTools: ['hive_probe_apply_fix', 'hive_probe_run_command'] },
       { fixRequest: round1?.fixRequest, fixDelivery: fixDelivery && { id: fixDelivery.id, sessionId: fixDelivery.sessionId, status: fixDelivery.status, endKind: fixDelivery.endKind }, fixPrompt: fixPrompt?.text, fixTools, currentSession: finalExecution.sessionId },

@@ -160,6 +160,7 @@ export async function settleIntegrationMerge({
   mergeRecordId,
   exec = execFileAsync,
   env = process.env,
+  beforeClose = null,
 }) {
   if (!settleStore || typeof settleStore.register !== 'function') throw new IntegrationSettleError('SETTLE_STORE_REQUIRED', '缺少关单登记存储。')
   if (!mergeStore || typeof mergeStore.list !== 'function') throw new IntegrationSettleError('MERGE_STORE_REQUIRED', '缺少受保护合并登记存储。')
@@ -400,6 +401,13 @@ export async function settleIntegrationMerge({
       throw new IntegrationSettleError('ISSUE_NOT_OPEN', `远端工单 #${trusted.number} 状态为 ${issue.state}；只有 open 的子单按集成回执关闭，不误关。`)
     }
     const watermark = maxEventId(events)
+    // #216: real integration merge success stays recorded, but the child close
+    // waits until its action receipt is archived and verified. Retry is read-only
+    // for the merge; it never calls the merge adapter again.
+    if (typeof beforeClose === 'function') {
+      const archiveGate = await beforeClose({ phase: 'close', record: mergeRecord })
+      if (archiveGate?.allow !== true) return { record: mergeRecord, closed: false, settled: false, held: true, reason: archiveGate?.reason ?? 'DELIVERY_RECEIPT_REQUIRED', readiness: archiveGate?.readiness ?? archiveGate?.pending ?? null, detail: archiveGate?.gap ?? archiveGate?.detail ?? null }
+    }
 
     const { record: pending } = settleStore.register({
       spaceId: space.id,

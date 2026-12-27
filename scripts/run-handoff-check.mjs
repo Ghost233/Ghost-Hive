@@ -687,7 +687,7 @@ async function main() {
     timeline.push({ step: 'host_1_stopped', ...stop1 })
     check('H14', 'Host 1 exits gracefully on SIGTERM', stop1.code === 0, stop1)
 
-    const gammaSpace = openHiveStore(path.join(stateDir, 'spaces.json')).createSpace({ name: 'Gamma 转交空间', homeRepoMode: false })
+    const gammaSpace = openHiveStore(path.join(stateDir, 'spaces.json')).createSpace({ name: 'Gamma 转交空间', multiRepoMode: false })
     const gammaRef = { repoKey: 'github.com/acme-org/service-gamma', host: 'github.com', owner: 'acme-org', repo: 'service-gamma', number: 99 }
     openIntakeStore(path.join(stateDir, 'intakes.json')).takeOver({
       space: gammaSpace,

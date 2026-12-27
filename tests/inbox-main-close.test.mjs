@@ -18,7 +18,7 @@ function repoBinding(repoKey, workspacePath) {
   return { workspaceId: 'ws-' + repo, workspaceTitle: repo, workspacePath, repoName: repo, displayName: repo, remote: { name: 'origin', url: 'https://' + repoKey + '.git', host, owner, repo }, devBranch: { name: 'dev', source: 'remote', ref: 'refs/remotes/origin/dev', remote: 'origin' } }
 }
 
-const space = { id: 'space-inbox-close', name: '主单关单收件箱测试', homeRepoMode: true, homeRepo: repoBinding(ALPHA_KEY, '/tmp/inbox-close-alpha'), businessRepos: [repoBinding(BETA_KEY, '/tmp/inbox-close-beta')] }
+const space = { id: 'space-inbox-close', name: '主单关单收件箱测试', multiRepoMode: true, coordinationRepo: repoBinding(ALPHA_KEY, '/tmp/inbox-close-alpha'), businessRepos: [repoBinding(BETA_KEY, '/tmp/inbox-close-beta')] }
 
 function makeIntake(overrides = {}) {
   return {
