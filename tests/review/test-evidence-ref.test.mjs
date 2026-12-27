@@ -565,6 +565,8 @@ test('git87 real entry: compound/option/commented git mutation commands are reje
     '# [HIVE-TEST]\ncat <<\'EOF\'\nhello\nEOF\ngit push origin main',
     '# [HIVE-TEST]\n# comment <<EOF\ngit push origin main',
     '# [HIVE-TEST]\nnode --test <<< input\ngit push origin main',
+    '# [HIVE-TEST]\ncat <<\'E\'OF\nhello\nEOF\ngit push origin main',
+    '# [HIVE-TEST]\ncat <<""EOF\nhello\nEOF\ngit push origin main',
   ]
 
   // 1) Registration path refuses every reachable git mutation form.
@@ -616,6 +618,8 @@ test('git87 real entry: compound/option/commented git mutation commands are reje
     '# [HIVE-TEST]\ncat <<\'EOF\'\ngit push origin main\nEOF',
     '# [HIVE-TEST]\ngit -C commit status',
     '# [HIVE-TEST]\nnode --test <<< \'git push origin main\'\ngit -C . status',
+    '# [HIVE-TEST]\ncat <<\'E\'OF\nE\ngit push origin main\nEOF',
+    '# [HIVE-TEST]\ncat <<""EOF\ngit push origin main\nEOF',
   ]
   const allowedRuns = []
   for (const cmd of allowedCommands) {

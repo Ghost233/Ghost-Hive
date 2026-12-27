@@ -494,7 +494,7 @@ function splitShellCommands(command) {
       while (j < command.length) {
         const dc = command[j]
         if (delimQuote) {
-          if (dc === delimQuote) { delimQuote = null; j += 1; break }
+          if (dc === delimQuote) { delimQuote = null; j += 1; continue }
           delim += dc
           j += 1
           continue
