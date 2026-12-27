@@ -22,7 +22,7 @@ function loadClientFactory(options = {}) {
   let code = fs.readFileSync(clientPath, 'utf8')
   const anchor = "    return {\n      inject: ['slots', 'layout', 'connection', 'locale'],"
   assert.ok(code.includes(anchor), 'factory return anchor present')
-  code = code.replace(anchor, '    window.__testCapture({ TaskDetailDrawer, HivePanel, IssueHive, InspectionHistoryPage, AutomationPage, InboxPage, DiagnosticsSection, DIAG_DICTS, viewerSessionFromList, observableValue, filterFlowMessages, MessageFlowPanel })\n' + anchor)
+  code = code.replace(anchor, '    window.__testCapture({ SchedulingSettings, TaskDetailDrawer, HivePanel, IssueHive, InspectionHistoryPage, AutomationPage, InboxPage, DiagnosticsSection, DIAG_DICTS, viewerSessionFromList, observableValue, filterFlowMessages, MessageFlowPanel })\n' + anchor)
   vm.runInNewContext(code, sandbox, { filename: clientPath })
   assert.ok(registration && registration.id === 'dsh-ghost-hive' && typeof registration.factory === 'function', 'ModuleLoader.load registered dsh-ghost-hive factory')
 
@@ -461,6 +461,34 @@ function findNodes(node, predicate, out = []) {
   for (const child of node.children ?? []) findNodes(child, predicate, out)
   return out
 }
+
+test('automatic scheduling requires checking and confirmation, cancel never resumes', async () => {
+  const { SchedulingSettings, runWithStates } = loadClientFactory()
+  const calls = []
+  const draw = data => runWithStates([data], () => SchedulingSettings({ t: key => key, callRemote: async (method, args) => { calls.push([method, args]); return data } }))
+  const button = (view, label) => findNodes(view, n => n.type === 'button' && n.children.includes(label))[0].props
+  const paused = draw({ phase: 'disabled' })
+  assert.ok(button(paused, 'schedResume').disabled)
+  await button(paused, 'schedInspect').onClick()
+  assert.equal(calls[0][1].action, 'reconcile')
+  const checked = draw({ phase: 'awaiting-manual-resume', checkedAt: '2026-01-01', generation: 7 })
+  const dialog = findNodes(checked, n => n.type === 'dialog')[0]
+  let open = false
+  dialog.props.ref.current = { showModal() { open = true }, close() { open = false } }
+  button(checked, 'schedResume').onClick()
+  assert.ok(open)
+  button(checked, 'cancel').onClick()
+  assert.equal(open, false)
+  assert.equal(calls.length, 1)
+  button(checked, 'schedResume').onClick()
+  button(checked, 'schedResumeConfirm').onClick()
+  assert.equal(calls[1][0], 'changeScheduling')
+  assert.equal(calls[1][1].action, 'resume')
+  assert.equal(calls[1][1].expected.generation, 7)
+  assert.equal(calls[1][1].confirmed, true)
+  assert.equal(open, false)
+  assert.equal(button(draw({ phase: 'active' }), 'schedPause').disabled, false)
+})
 
 test('message flow client resolves current viewer, filters three states and invokes matching Remote args', async () => {
   const viewerList = {

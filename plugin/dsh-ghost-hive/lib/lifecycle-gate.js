@@ -9,10 +9,44 @@
 //
 // It never starts work itself: `canAct()` is the one gate every automatic
 // entry point consults, and it stays closed from the moment of disable until
-// `manualResume()` is called with a CURRENT-turn human instruction bound to
+// `manualResume()` is called with a human instruction or settings confirmation bound to
 // the window that was actually reconciled.
 import fs from 'node:fs'
 import path from 'node:path'
+
+/** The authenticated settings panel sends only a decision and the snapshot it displayed. */
+export function createSchedulingControl({ lifecycle, queue, pause, reconcile, afterResume }) {
+  function status() {
+    const state = lifecycle.snapshot()
+    const report = state.phase === 'awaiting-manual-resume' ? state.reconciliations.at(-1) : null
+    const pending = queue()
+    return {
+      phase: state.phase, generation: state.generation, disabledAt: state.disabledAt,
+      checkedAt: report?.at ?? null, checks: state.reconciliations.length,
+      ready: pending.dispatchable.length, waiting: pending.waitingAuthorization.length, held: pending.held.length,
+      checked: report?.entries?.length ?? 0, running: report?.stillRunning?.length ?? 0,
+      changed: report?.changedArtifacts?.length ?? 0, unverified: report?.unverified?.length ?? 0,
+    }
+  }
+  async function change(action, expected, confirmed) {
+    const current = status()
+    if (['generation', 'phase', 'disabledAt', 'checkedAt', 'checks'].some(key => current[key] !== expected?.[key])) {
+      throw new LifecycleError('WINDOW_CHANGED', '调度状态已改变，请刷新后重新确认。')
+    }
+    if (action === 'reconcile' && current.phase !== 'active') {
+      await reconcile()
+    } else if (action === 'pause' && current.phase === 'active' && confirmed === true) {
+      pause()
+    } else if (action === 'resume' && current.checkedAt && confirmed === true) {
+      lifecycle.manualResume({ note: '在 Hive 全局设置中确认恢复' })
+      await afterResume()
+    } else {
+      throw new LifecycleError('CONFIRMATION_REQUIRED', '请先核对当前状态并确认操作。')
+    }
+    return status()
+  }
+  return { status, change }
+}
 
 export class LifecycleError extends Error {
   constructor(code, message) {
@@ -311,12 +345,13 @@ export function analyzeGlobalContinueInstruction(text) {
  * or entry would be a different contract; this branch has none, so the minimal
  * native implementation is the registered main session.
  */
-export function authorizeGlobalOperator({ agent, intakeStore, assertMainSession = null }) {
+export function authorizeGlobalOperator({ agent, intakeStore, assertMainSession = null, isCurrentManager = null }) {
   if (typeof assertMainSession === 'function') assertMainSession(agent)
   const sessionId = agent?.session?.id
   if (!isNonEmptyString(sessionId)) throw new LifecycleError('MAIN_SESSION_REQUIRED', '请在原生主会话中操作。')
-  const mainIds = new Set((intakeStore?.listTakeovers?.() ?? []).map(record => record?.mainSessionId).filter(Boolean))
-  if (!mainIds.has(sessionId)) throw new LifecycleError('MAIN_SESSION_REQUIRED', 'Hive 全局继续指令只能从已登记的总管主会话下达。')
+  const authorized = isCurrentManager ? isCurrentManager(sessionId)
+    : intakeStore?.listTakeovers?.().some(record => record?.mainSessionId === sessionId)
+  if (!authorized) throw new LifecycleError('MAIN_SESSION_REQUIRED', 'Hive 全局继续指令只能从已登记的总管主会话下达。')
   return { sessionId }
 }
 

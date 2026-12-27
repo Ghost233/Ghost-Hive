@@ -307,3 +307,44 @@ test('a global action requires a registered main session, never a subagent or a 
   assert.throws(() => authorizeGlobalOperator({ agent: { session: { id: 'session-other' } }, intakeStore }), error => error.code === 'MAIN_SESSION_REQUIRED')
   assert.throws(() => authorizeGlobalOperator({ agent: mainAgent, intakeStore: { listTakeovers: () => [] } }), error => error.code === 'MAIN_SESSION_REQUIRED')
 })
+
+test('current manager can resume before first intake, but a child or replaced manager cannot', () => {
+  const check = (id, child = false) => authorizeGlobalOperator({
+    agent: { session: { id, header: { parentSession: child ? 'parent' : null } } },
+    assertMainSession: agent => { if (agent.session.header.parentSession) throw Error('child') },
+    intakeStore: { listTakeovers: () => [] },
+    isCurrentManager: sid => sid === 'manager',
+  })
+  assert.equal(check('manager').sessionId, 'manager')
+  assert.throws(() => check('other'), error => error.code === 'MAIN_SESSION_REQUIRED')
+  assert.throws(() => check('manager', true), /child/)
+})
+
+test('settings require a current reconciliation and explicit confirmation for each window', async t => {
+  const lifecycle = openLifecycleGate(path.join(tempDir(t), 'gate.json'))
+  let resumed = 0
+  const { createSchedulingControl } = await import('../plugin/dsh-ghost-hive/lib/lifecycle-gate.js')
+  const control = createSchedulingControl({ lifecycle, pause: () => lifecycle.beginDisable(),
+    queue: () => ({ dispatchable: [{}], waitingAuthorization: [], held: [{}] }),
+    reconcile: () => lifecycle.recordReconciliation({ report: { entries: [{}], stillRunning: [], unverified: [{}], changedArtifacts: [] } }),
+    afterResume: () => { resumed++ },
+  })
+  const active = control.status()
+  assert.equal(active.ready, 1)
+  await assert.rejects(control.change('pause', active, false))
+  const off = await control.change('pause', active, true)
+  await assert.rejects(control.change('resume', off, true))
+  const checked = await control.change('reconcile', off, false)
+  assert.equal(checked.unverified, 1)
+  assert.equal(lifecycle.canAct(), false)
+  await assert.rejects(control.change('resume', checked, false))
+  await assert.rejects(control.change('resume', { ...checked, checkedAt: 'old' }, true))
+  const on = await control.change('resume', checked, true)
+  assert.equal(on.phase, 'active')
+  assert.equal(resumed, 1)
+  const offAgain = await control.change('pause', on, true)
+  assert.equal(offAgain.checkedAt, null)
+  await control.change('reconcile', offAgain, false)
+  await assert.rejects(control.change('resume', checked, true))
+  assert.equal(lifecycle.canAct(), false)
+})
