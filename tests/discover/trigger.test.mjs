@@ -54,6 +54,7 @@ function makeHarness({ adapterOverride = null, nowFn = () => T0 + 60_000, initia
     async listIssues(repoKey) { return repos[repoKey] ?? [] },
   }
   const adapter = {
+    ...innerAdapter,
     async listIssues(repoKey, opts) {
       record.listed.push({ repoKey, mode: opts?.mode, spaceId: opts?.spaceId })
       return innerAdapter.listIssues(repoKey, opts)
@@ -68,6 +69,69 @@ function makeHarness({ adapterOverride = null, nowFn = () => T0 + 60_000, initia
   }
 }
 function discoveryIntakes(h) { return h.intakeStore.listTakeovers().filter(r => r.origin?.kind === 'discovery') }
+
+test('#152 first observation verifies label events after enable, retries incomplete reads and ignores edits', async t => {
+  const issues = [40, 41, 42].map(n => ghIssue(n, { author: 'alice', labels: ['Bug'], updatedAt: nowIso(T0 + 90000) }))
+  let limited = true
+  const adapter = createGhDiscoveryAdapter({ exec: async (_, args) => {
+    const endpoint = args.at(-1)
+    if (!endpoint.includes('/events?')) return { stdout: JSON.stringify([issues]) }
+    const n = Number(endpoint.split('/').at(-2))
+    if (n === 41 && limited) throw new Error('HTTP 403 rate limit')
+    const event = { event: 'labeled', label: { name: 'bug' }, created_at: nowIso(T0 + (n === 42 ? 1000 : 90000)) }
+    return { stdout: JSON.stringify([[], [event]]) }
+  } })
+  const h = makeHarness({ adapterOverride: adapter })
+  t.after(() => { h.service.dispose(); cleanup(h.stateDir) })
+  await h.service.configure({ spaceId: 'space-alpha', repoKey: ALPHA, mode: 'rules', rules: [{ id: 'a', creator: 'alice', includeLabels: ['bug'] }], agent: mainAgent() })
+  const first = await h.service.tick()
+  assert.deepEqual(discoveryIntakes(h).map(i => i.number), [40])
+  assert.equal(first.results[0].ok, false)
+  limited = false
+  await h.service.tick()
+  await h.service.tick()
+  assert.deepEqual(discoveryIntakes(h).map(i => i.number), [40, 41])
+})
+
+test('#152 only the matching rule can trigger and own an added label', async t => {
+  const issues = [ghIssue(40, { author: 'alice', labels: ['bug'] })]
+  const h = makeHarness({ initialIssues: { [ALPHA]: issues } })
+  t.after(() => { h.service.dispose(); cleanup(h.stateDir) })
+  const rules = [
+    { id: 'a', creator: 'alice', includeLabels: ['bug'] },
+    { id: 'b', creator: 'bob', includeLabels: ['feature'] },
+    { id: 'c', creator: 'alice', includeLabels: ['infra'] },
+  ]
+  await h.service.configure({ spaceId: 'space-alpha', repoKey: ALPHA, mode: 'rules', rules, agent: mainAgent() })
+  await h.service.tick()
+  setLabels(issues, 40, ['bug', 'feature'])
+  assert.equal((await h.service.tick()).taken, 0)
+  setLabels(issues, 40, ['bug', 'feature', 'infra'])
+  assert.equal((await h.service.tick()).taken, 1)
+  assert.equal(discoveryIntakes(h)[0].origin.ruleId, 'c')
+})
+
+test('#152 scoped takeover recovers after the first list is rate limited and respects disable during event lookup', async t => {
+  for (const disable of [false, true]) {
+    let limited = true
+    const config = { spaceId: 'space-alpha', repoKey: ALPHA, agent: mainAgent() }
+    const adapter = createGhDiscoveryAdapter({ exec: async (_, args) => {
+      if (limited) throw new Error('HTTP 403 rate limit')
+      if (args.at(-1).includes('/events?')) {
+        if (disable) await h.service.configure({ ...config, mode: 'off' })
+        return { stdout: JSON.stringify([[{ event: 'labeled', created_at: nowIso(T0 + 90000), label: { name: 'bug' } }]]) }
+      }
+      return { stdout: JSON.stringify([[ghIssue(45, { labels: ['bug'], updatedAt: nowIso(T0 + 90000) })]]) }
+    } })
+    const h = makeHarness({ adapterOverride: adapter })
+    t.after(() => { h.service.dispose(); cleanup(h.stateDir) })
+    await h.service.configure({ ...config, mode: 'all', scope: { includeLabels: ['bug'] } })
+    assert.equal((await h.service.tick()).results[0].ok, false)
+    limited = false
+    await h.service.tick()
+    assert.deepEqual(discoveryIntakes(h).map(i => i.number), disable ? [] : [45])
+  }
+})
 
 test('#152 首次不倒灌: rules/all 首轮只建立标签基线，存量命中不接管；仅发现不接管，关闭来源零查询', async t => {
   const h = makeHarness({

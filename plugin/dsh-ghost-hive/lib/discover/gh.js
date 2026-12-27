@@ -41,7 +41,37 @@ function normalizeIssue(raw) {
 
 export function createGhDiscoveryAdapter({ exec, enabled = () => true } = {}) {
   if (typeof exec !== 'function') throw new Error('GitHub discovery adapter requires an exec function')
+  async function pages(endpoint) {
+    let result
+    try {
+      result = await exec('gh', ['api', '--method', 'GET', '--paginate', '--slurp', endpoint], { timeout: 60_000, maxBuffer: 32 * 1024 * 1024, windowsHide: true })
+    } catch (error) {
+      const detail = String(error?.stderr ?? error?.stdout ?? error?.message ?? error).slice(0, 500)
+      if (/rate limit|HTTP 403|too many requests/i.test(detail)) throw new DiscoveryAdapterError('DISCOVERY_RATE_LIMITED', 'GitHub 发现轮询受限：' + detail)
+      throw new DiscoveryAdapterError('DISCOVERY_LIST_FAILED', 'GitHub 发现轮询失败：' + detail)
+    }
+    let parsed
+    try { parsed = JSON.parse(String(result?.stdout ?? '').trim()) } catch { throw new DiscoveryAdapterError('DISCOVERY_BAD_OUTPUT', 'GitHub 发现轮询返回了无法解析的数据。') }
+    let items
+    if (Array.isArray(parsed) && parsed.every(Array.isArray)) {
+      items = parsed.flat()
+    } else if (Array.isArray(parsed) && parsed.every(item => item !== null && typeof item === 'object' && !Array.isArray(item))) {
+      items = parsed
+    } else {
+      throw new DiscoveryAdapterError('DISCOVERY_BAD_OUTPUT', 'GitHub 发现轮询返回的不是完整分页列表。')
+    }
+    return items
+  }
   return {
+    async addedLabelsSince(repoKey, number, enabledAt) {
+      if (!enabled()) throw new DiscoveryAdapterError('DISCOVERY_DISABLED', 'GitHub 发现来源当前未启用。')
+      if (!Number.isSafeInteger(number) || number < 1) throw new Error('Invalid issue number')
+      const { owner, repo } = githubPath(repoKey)
+      const events = await pages(`repos/${owner}/${repo}/issues/${number}/events?per_page=100`)
+      const since = Date.parse(enabledAt)
+      return events.filter(event => event?.event === 'labeled' && Date.parse(event.created_at) > since)
+        .map(event => event.label?.name).filter(name => typeof name === 'string')
+    },
     async listIssues(repoKey, { enabledAt, mode = 'discover-only' } = {}) {
       if (!enabled()) throw new DiscoveryAdapterError('DISCOVERY_DISABLED', 'GitHub 发现来源当前未启用（disabled）。')
       if (typeof enabledAt !== 'string' || !Number.isFinite(Date.parse(enabledAt))) {
@@ -54,24 +84,7 @@ export function createGhDiscoveryAdapter({ exec, enabled = () => true } = {}) {
       // open+closed listing and filters by state, author and labels locally.
       const includeExisting = mode === 'rules' || mode === 'all'
       const endpoint = `repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues?state=all&sort=created&direction=asc&per_page=100${includeExisting ? '' : '&since=' + encodeURIComponent(enabledAt)}`
-      let result
-      try {
-        result = await exec('gh', ['api', '--method', 'GET', '--paginate', '--slurp', endpoint], { timeout: 60_000, maxBuffer: 32 * 1024 * 1024, windowsHide: true })
-      } catch (error) {
-        const detail = String(error?.stderr ?? error?.stdout ?? error?.message ?? error).slice(0, 500)
-        if (/rate limit|HTTP 403|too many requests/i.test(detail)) throw new DiscoveryAdapterError('DISCOVERY_RATE_LIMITED', 'GitHub 发现轮询受限：' + detail)
-        throw new DiscoveryAdapterError('DISCOVERY_LIST_FAILED', 'GitHub 发现轮询失败：' + detail)
-      }
-      let parsed
-      try { parsed = JSON.parse(String(result?.stdout ?? '').trim() || '[]') } catch { throw new DiscoveryAdapterError('DISCOVERY_BAD_OUTPUT', 'GitHub 发现轮询返回了无法解析的数据。') }
-      let items
-      if (Array.isArray(parsed) && parsed.every(Array.isArray)) {
-        items = parsed.flat()
-      } else if (Array.isArray(parsed) && parsed.every(item => item !== null && typeof item === 'object' && !Array.isArray(item))) {
-        items = parsed
-      } else {
-        throw new DiscoveryAdapterError('DISCOVERY_BAD_OUTPUT', 'GitHub 发现轮询返回的不是完整分页列表。')
-      }
+      const items = await pages(endpoint)
       const byNumber = new Map()
       for (const raw of items) {
         const issue = normalizeIssue(raw)

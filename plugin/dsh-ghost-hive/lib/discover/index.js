@@ -99,17 +99,19 @@ export function matchesDiscoveryFilter(filter, issue) {
 }
 
 /** Evaluate one issue against a repo's active non-notice mode. Removal of a label after takeover never reaches this point because existing intakes are skipped first. */
-export function matchDiscoveryRule(entry, issue) {
+export function matchDiscoveryRule(entry, issue, addedLabels = null) {
+  const eligible = filter => matchesDiscoveryFilter(filter, issue) && (addedLabels === null ||
+    (filter.includeLabels ?? []).some(label => addedLabels.has(label.toLowerCase())))
   const mode = modeOf(entry)
   if (mode === 'rules') {
     for (const rule of entry.rules ?? []) {
-      if (matchesDiscoveryFilter(rule, issue)) return { mode, ruleId: rule.id, matchedBy: 'rule' }
+      if (eligible(rule)) return { mode, ruleId: rule.id, matchedBy: 'rule' }
     }
     return null
   }
   if (mode === 'all') {
     const scope = entry.scope ?? { creator: null, includeLabels: [], excludeLabels: [] }
-    return matchesDiscoveryFilter(scope, issue) ? { mode, ruleId: null, matchedBy: 'scope-all' } : null
+    return eligible(scope) ? { mode, ruleId: null, matchedBy: 'scope-all' } : null
   }
   return null
 }
@@ -763,11 +765,8 @@ export function createDiscoveryService({ stateDir, store, intakeStore, workspace
             results.push({ spaceId, repoKey, ok: true, listed: issues.length, added })
           } else {
             // Rules / specified-scope-all takeover (#105) + trigger watching (#152):
-            // first tick records the per-issue label baseline without backfilling
-            // pre-existing stock (首次不倒灌). Afterwards only NEW issues in the
-            // window or PRE-EXISTING issues that gained a matching label trigger
-            // takeover, once, with zero start intent. Persisted baseline labels
-            // survive restart so label additions made while offline are caught.
+            // Old issues require a matching addition since enable. Use native label
+            // events until an issue has a persisted baseline, then compare locally.
             if (typeof intakeStore.takeOver !== 'function') {
               after.entry.lastError = 'DISCOVERY_INTAKE_UNAVAILABLE：接管台账不支持写入。'
               after.entry.lastOutcome = 'error'
@@ -781,14 +780,7 @@ export function createDiscoveryService({ stateDir, store, intakeStore, workspace
             const repo = after.binding.remote?.repo ?? keyParts[1]
             const prevObserved = after.entry.observed && typeof after.entry.observed === 'object' && !Array.isArray(after.entry.observed) ? after.entry.observed : {}
             const nextObserved = { ...prevObserved }
-            const hasBaseline = Number.isFinite(Date.parse(after.entry.baselineAt))
             const enabledAtMs = Date.parse(after.entry.enabledAt)
-            const includePool = new Set()
-            if (activeMode === 'rules') {
-              for (const rule of after.entry.rules ?? []) for (const label of rule.includeLabels ?? []) includePool.add(String(label).toLowerCase())
-            } else {
-              for (const label of after.entry.scope?.includeLabels ?? []) includePool.add(String(label).toLowerCase())
-            }
             let takenHere = 0
             let closedSkipped = 0
             let unmatchedSkipped = 0
@@ -821,20 +813,34 @@ export function createDiscoveryService({ stateDir, store, intakeStore, workspace
                 nextObserved[number] = { labels: currentLabels, updatedAt: observedUpdatedAt }
                 continue
               }
-              const match = matchDiscoveryRule(after.entry, raw)
-              if (!match) unmatchedSkipped += 1
+              let match = matchDiscoveryRule(after.entry, raw)
               const createdAtMs = Date.parse(raw.createdAt)
               const isNewIssue = Number.isFinite(enabledAtMs) && Number.isFinite(createdAtMs) && createdAtMs > enabledAtMs
-              let labelTrigger = false
-              if (!isNewIssue && hasBaseline) {
+              if (match && !isNewIssue) {
                 const prev = prevObserved[number]
-                const prevLabels = Array.isArray(prev?.labels) ? prev.labels : []
-                const prevMatch = prev ? matchDiscoveryRule(after.entry, { ...raw, labels: prevLabels }) : null
-                const prevLower = prevLabels.map(label => String(label).toLowerCase())
-                const addedLabels = currentLabels.map(label => label.toLowerCase()).filter(label => !prevLower.includes(label))
-                labelTrigger = addedLabels.length > 0 && (!prevMatch || addedLabels.some(label => includePool.has(label)))
+                let added = []
+                if (Array.isArray(prev?.labels)) {
+                  const known = new Set(prev.labels.map(label => label.toLowerCase()))
+                  added = currentLabels.filter(label => !known.has(label.toLowerCase()))
+                } else if (Date.parse(raw.updatedAt) > enabledAtMs && typeof adapter.addedLabelsSince === 'function' &&
+                    matchDiscoveryRule(after.entry, raw, new Set(currentLabels.map(label => label.toLowerCase())))) {
+                  // An edit alone cannot distinguish a newly labeled issue from matching stock.
+                  try {
+                    added = await adapter.addedLabelsSince(repoKey, number, after.entry.enabledAt)
+                  } catch (error) {
+                    failed += 1
+                    after.entry.lastError = String(error?.message ?? error).slice(0, 500)
+                    continue // Leave this issue unobserved so a later scan retries the event read.
+                  }
+                  const current = scanEligibility(spaceId, repoKey, capturedEntry, epoch)
+                  if (!current.ok || current.entry !== after.entry) break
+                  if (!issueStillAllowed(repoKey + '#' + number)) { policySkipped += 1; continue }
+                  if (intakes().some(row => row?.repoKey === repoKey && Number(row.number) === number)) continue
+                }
+                match = matchDiscoveryRule(after.entry, raw, new Set(added.map(label => label.toLowerCase())))
               }
-              if (!match || (!isNewIssue && !labelTrigger)) {
+              if (!match) {
+                unmatchedSkipped += 1
                 nextObserved[number] = { labels: currentLabels, updatedAt: observedUpdatedAt }
                 continue
               }
