@@ -976,7 +976,7 @@ function trackShellExec(baseExec) {
 
 test('resolves sha256 test command only on overlap, verifies digest, and persists only the digest ref', async t => {
   const scene = await setupReviewedExecution(t, { number: 21, file: 'shared.js', content: 'export const a = 1\n' })
-  const secretScript = '# [HIVE-TEST]\nnode -e "if (process.env.NOPE) console.log(1)" # SECRET_MERGE90_SCRIPT'
+  const secretScript = '# [HIVE-TEST]\nnode -e "const fs = require(\'node:fs\'); if (!fs.readFileSync(\'shared.js\', \'utf8\').includes(\'export const b = 2\')) process.exit(8); if (process.env.HOST_SECRET_MERGE92) process.exit(9)" # SECRET_MERGE90_SCRIPT'
   const digestRef = `sha256:${testCommandDigest(secretScript)}`
   const second = await prepareSecondIssue(scene, { number: 22, title: '摘要命令重叠复验', file: 'shared.js', content: 'export const a = 1\nexport const b = 2\n', testCommand: digestRef })
   const { adapter: adapter1, shared } = makeMergeAdapter({ iteration: scene.iteration, branch: scene.prepared.record.branch, candidateCommit: scene.candidateCommit, overrides: { prNumber: scene.prRecord.pr.number } })
@@ -988,9 +988,18 @@ test('resolves sha256 test command only on overlap, verifies digest, and persist
   const { adapter: adapter2, calls: calls2 } = makeMergeAdapter({
     iteration: scene.iteration, branch: second.prepared.record.branch, candidateCommit: second.candidateCommit, remote: shared, overrides: { prNumber: second.prRecord.pr.number },
   })
+  const baseTrialMerge = adapter2.trialMerge
+  adapter2.trialMerge = async request => {
+    const result = await baseTrialMerge(request)
+    if (result.ok && request.dir) {
+      fs.copyFileSync(path.join(second.worktreePath, 'shared.js'), path.join(request.dir, 'shared.js'))
+    }
+    return result
+  }
   const merged2 = await mergeExecutionPr(mergeArgs({ ...scene, intake: second.intake }, {
     mergeAdapter: adapter2,
     exec: tracked.exec,
+    env: { ...scene.env, HOST_SECRET_MERGE92: 'LEAKED_ENV_VALUE' },
     resolveTestCommand: async ({ record, test: entry }) => {
       resolvedCalls.push({ reviewId: record.id, test: entry })
       return secretScript
@@ -1003,10 +1012,11 @@ test('resolves sha256 test command only on overlap, verifies digest, and persist
   assert.deepEqual(resolvedCalls[0].test.native, {
     sessionId: 'session-executor-22', seq: 22, head: second.candidateCommit, cwd: second.worktreePath,
   })
-  assert.equal(tracked.shellCalls.length, 1)
+  assert.equal(tracked.shellCalls.length, 0)
   assert.equal(calls2.trialMerge, 1)
   assert.equal(merged2.reverify.rerun.length, 1)
   assert.equal(merged2.reverify.rerun[0].command, digestRef)
+  assert.equal(merged2.reverify.rerun[0].exitCode, 0)
   assert.equal(merged2.reverify.reused.length, 0)
   const stored = scene.mergeStore.list().find(item => item.id === merged2.record.id)
   assert.ok(stored)
@@ -1014,6 +1024,51 @@ test('resolves sha256 test command only on overlap, verifies digest, and persist
   assert.equal(serialized.includes(digestRef), true)
   assert.equal(serialized.includes('SECRET_MERGE90_SCRIPT'), false)
   assert.equal(serialized.includes('HIVE-TEST'), false)
+})
+
+test('preserves raw resolved command without trimming and forwards abort signal to isolated rerun', async t => {
+  const scene = await setupReviewedExecution(t, { number: 21, file: 'shared.js', content: 'export const a = 1\n' })
+  // Trailing space after backslash keeps exit 0 under sh -s; trimming turns it into syntax error (exit 2).
+  const untrimmedScript = 'test " " = \\ '
+  const digestRef = `sha256:${testCommandDigest(untrimmedScript)}`
+  const second = await prepareSecondIssue(scene, { number: 22, title: '未 trim 摘要命令', file: 'shared.js', content: 'export const a = 1\nexport const b = 2\n', testCommand: digestRef })
+  const third = await prepareSecondIssue(scene, { number: 23, title: '取消信号透传', file: 'shared.js', content: 'export const a = 1\nexport const c = 3\n', testCommand: digestRef })
+  const { adapter: adapter1, shared } = makeMergeAdapter({ iteration: scene.iteration, branch: scene.prepared.record.branch, candidateCommit: scene.candidateCommit, overrides: { prNumber: scene.prRecord.pr.number } })
+  await mergeExecutionPr(mergeArgs(scene, { mergeAdapter: adapter1 }))
+
+  // Untrimmed script passes via isolated runner without calling host exec(/bin/sh).
+  const tracked = trackShellExec(scene.exec)
+  const { adapter: adapter2 } = makeMergeAdapter({
+    iteration: scene.iteration, branch: second.prepared.record.branch, candidateCommit: second.candidateCommit, remote: shared, overrides: { prNumber: second.prRecord.pr.number },
+  })
+  const merged2 = await mergeExecutionPr(mergeArgs({ ...scene, intake: second.intake }, {
+    mergeAdapter: adapter2,
+    exec: tracked.exec,
+    resolveTestCommand: async () => untrimmedScript,
+  }))
+  assert.equal(merged2.merged, true)
+  assert.equal(tracked.shellCalls.length, 0)
+  assert.equal(merged2.reverify.rerun[0].exitCode, 0)
+
+  // Aborted signal stops isolated rerun without merging or leaking script.
+  const controller = new AbortController()
+  controller.abort()
+  const { adapter: adapter3, calls: calls3 } = makeMergeAdapter({
+    iteration: scene.iteration, branch: third.prepared.record.branch, candidateCommit: third.candidateCommit, remote: shared, overrides: { prNumber: third.prRecord.pr.number },
+  })
+  await assert.rejects(
+    () => mergeExecutionPr(mergeArgs({ ...scene, intake: third.intake }, {
+      mergeAdapter: adapter3,
+      exec: tracked.exec,
+      signal: controller.signal,
+      resolveTestCommand: async () => untrimmedScript,
+    })),
+    error => error?.code === 'CHECK_RERUN_FAILED'
+      && String(error.message).includes(digestRef)
+      && String(error.message).includes('TEST_RERUN_ABORTED'),
+  )
+  assert.equal(calls3.merge, 0)
+  assert.equal(tracked.shellCalls.length, 0)
 })
 
 test('reuses sha256 test command on non-overlap without invoking resolveTestCommand or shell', async t => {
@@ -1047,7 +1102,19 @@ test('refuses sha256 test command before trial/shell when resolver is missing, i
   const validScript = 'node --version # VALID_REF_SCRIPT'
   const digestRef = `sha256:${testCommandDigest(validScript)}`
   const second = await prepareSecondIssue(scene, { number: 22, title: '摘要命令拒绝', file: 'shared.js', content: 'export const a = 1\nexport const b = 2\n', testCommand: digestRef })
-  const third = await prepareSecondIssue(scene, { number: 23, title: '畸形摘要标识', file: 'shared.js', content: 'export const a = 1\nexport const c = 3\n', testCommand: 'sha256:not-a-digest-SECRET_MALFORMED' })
+  const malformedCases = [
+    { number: 23, ref: 'sha256:not-a-digest-SECRET_MALFORMED', secret: 'SECRET_MALFORMED' },
+    { number: 24, ref: `SHA256:${testCommandDigest(validScript)}`, secret: 'SHA256:' },
+    { number: 25, ref: 'Sha256:bad-SECRET_MIXED', secret: 'SECRET_MIXED' },
+    { number: 26, ref: `sha256:${'A'.repeat(64)}`, secret: 'A'.repeat(16) },
+  ]
+  const malformedIssues = []
+  for (const item of malformedCases) {
+    malformedIssues.push({
+      ...item,
+      issue: await prepareSecondIssue(scene, { number: item.number, title: `畸形摘要标识-${item.number}`, file: 'shared.js', content: `export const a = 1\nexport const c${item.number} = ${item.number}\n`, testCommand: item.ref }),
+    })
+  }
   const { adapter: adapter1, shared } = makeMergeAdapter({ iteration: scene.iteration, branch: scene.prepared.record.branch, candidateCommit: scene.candidateCommit, overrides: { prNumber: scene.prRecord.pr.number } })
   await mergeExecutionPr(mergeArgs(scene, { mergeAdapter: adapter1 }))
 
@@ -1073,24 +1140,27 @@ test('refuses sha256 test command before trial/shell when resolver is missing, i
     assert.equal(calls.merge, 0, `${item.name}: merge must not run`)
   }
 
-  // Malformed sha256: prefix is rejected without calling resolver or shell.
-  let malformedResolverCalls = 0
-  const trackedMalformed = trackShellExec(scene.exec)
-  const { adapter: adapter3, calls: calls3 } = makeMergeAdapter({
-    iteration: scene.iteration, branch: third.prepared.record.branch, candidateCommit: third.candidateCommit, remote: shared, overrides: { prNumber: third.prRecord.pr.number },
-  })
-  await assert.rejects(
-    () => mergeExecutionPr(mergeArgs({ ...scene, intake: third.intake }, {
-      mergeAdapter: adapter3,
-      exec: trackedMalformed.exec,
-      resolveTestCommand: async () => { malformedResolverCalls += 1; return validScript },
-    })),
-    error => error?.code === 'EVIDENCE_GAP' && !String(error.message).includes('SECRET_MALFORMED'),
-  )
-  assert.equal(malformedResolverCalls, 0)
-  assert.equal(trackedMalformed.shellCalls.length, 0)
-  assert.equal(calls3.trialMerge, 0)
-  assert.equal(calls3.merge, 0)
+  // Malformed and mixed-case sha256: prefixes are rejected without calling resolver, trialMerge, shell, or leaking raw refs.
+  for (const { issue, ref, secret } of malformedIssues) {
+    let malformedResolverCalls = 0
+    const trackedMalformed = trackShellExec(scene.exec)
+    const { adapter: adapterMalformed, calls: callsMalformed } = makeMergeAdapter({
+      iteration: scene.iteration, branch: issue.prepared.record.branch, candidateCommit: issue.candidateCommit, remote: shared, overrides: { prNumber: issue.prRecord.pr.number },
+    })
+    await assert.rejects(
+      () => mergeExecutionPr(mergeArgs({ ...scene, intake: issue.intake }, {
+        mergeAdapter: adapterMalformed,
+        exec: trackedMalformed.exec,
+        resolveTestCommand: async () => { malformedResolverCalls += 1; return validScript },
+      })),
+      error => error?.code === 'EVIDENCE_GAP' && !String(error.message).includes(secret),
+      ref,
+    )
+    assert.equal(malformedResolverCalls, 0, ref)
+    assert.equal(trackedMalformed.shellCalls.length, 0, ref)
+    assert.equal(callsMalformed.trialMerge, 0, ref)
+    assert.equal(callsMalformed.merge, 0, ref)
+  }
 })
 
 test('failing rerun of sha256 test command does not leak script or stderr', async t => {
@@ -1119,7 +1189,32 @@ test('failing rerun of sha256 test command does not leak script or stderr', asyn
       && !String(error.message).includes('SECRET_SCRIPT_90'),
   )
   assert.equal(resolvedCalls, 1)
-  assert.equal(tracked.shellCalls.length, 1)
+  assert.equal(tracked.shellCalls.length, 0)
+  assert.equal(calls2.merge, 0)
+})
+
+test('failing rerun of plaintext test command runs isolated and does not leak command or stderr', async t => {
+  const scene = await setupReviewedExecution(t, { number: 21, file: 'shared.js', content: 'export const a = 1\n' })
+  const failingPlaintext = 'echo SECRET_PLAIN_STDERR_92 >&2; exit 7 # SECRET_PLAIN_CMD_92'
+  const second = await prepareSecondIssue(scene, { number: 22, title: '明文命令复验失败脱敏', file: 'shared.js', content: 'export const a = 1\nexport const b = 2\n', testCommand: failingPlaintext })
+  const { adapter: adapter1, shared } = makeMergeAdapter({ iteration: scene.iteration, branch: scene.prepared.record.branch, candidateCommit: scene.candidateCommit, overrides: { prNumber: scene.prRecord.pr.number } })
+  await mergeExecutionPr(mergeArgs(scene, { mergeAdapter: adapter1 }))
+
+  const tracked = trackShellExec(scene.exec)
+  const { adapter: adapter2, calls: calls2 } = makeMergeAdapter({
+    iteration: scene.iteration, branch: second.prepared.record.branch, candidateCommit: second.candidateCommit, remote: shared, overrides: { prNumber: second.prRecord.pr.number },
+  })
+  await assert.rejects(
+    () => mergeExecutionPr(mergeArgs({ ...scene, intake: second.intake }, {
+      mergeAdapter: adapter2,
+      exec: tracked.exec,
+    })),
+    error => error?.code === 'CHECK_RERUN_FAILED'
+      && String(error.message).includes('退出码 7')
+      && !String(error.message).includes('SECRET_PLAIN_STDERR_92')
+      && !String(error.message).includes('SECRET_PLAIN_CMD_92'),
+  )
+  assert.equal(tracked.shellCalls.length, 0)
   assert.equal(calls2.merge, 0)
 })
 
@@ -1176,7 +1271,7 @@ test('owner organization forwards resolveTestCommand for sha256 impact rerun and
     assert.equal(resolverCalls.length, 1)
     assert.equal(resolverCalls[0].reviewId, second.review.id)
     assert.equal(resolverCalls[0].command, digestRef)
-    assert.equal(tracked.shellCalls.length, 1)
+    assert.equal(tracked.shellCalls.length, 0)
     assert.equal(report.integrated[1].checks.rerun[0].command, digestRef)
     const serialized = JSON.stringify({ report, merges: scene.mergeStore.list() })
     assert.equal(serialized.includes(digestRef), true)

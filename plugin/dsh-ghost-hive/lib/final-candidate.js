@@ -10,6 +10,7 @@ import { reworkDeliveryGate } from './downstream-rework.js'
 import { repositoryKey } from './multi-repo.js'
 import { mainIssueIdentity } from './worktree.js'
 import { evaluateJointCoverage, jointRepoView, resolvePinnedCommit } from './joint/evaluate.js'
+import { runIsolatedReviewTest } from './review/isolated-rerun.js'
 
 export { resolvePinnedCommit }
 
@@ -17,6 +18,7 @@ const execFileAsync = promisify(execFile)
 const candidateChains = new Map()
 const COMMIT_RE = /^[0-9a-f]{40,64}$/
 const TEST_COMMAND_DIGEST_REF_RE = /^sha256:([0-9a-f]{64})$/
+const TEST_COMMAND_DIGEST_PREFIX_RE = /^sha256:/i
 
 function parseTestCommandDigestRef(command) {
   const match = TEST_COMMAND_DIGEST_REF_RE.exec(command)
@@ -49,7 +51,7 @@ function sameNativeTestRef(a, b) {
  * command matches the digest, and never leaks raw scripts or stderr.
  */
 async function resolveRerunCommand({ command, source, reviewSource, resolveTestCommand }) {
-  if (!command.startsWith('sha256:')) return { digest: null, executable: command }
+  if (!TEST_COMMAND_DIGEST_PREFIX_RE.test(command)) return { digest: null, executable: command }
   const digest = parseTestCommandDigestRef(command)
   if (!digest) {
     throw new FinalCandidateError('TEST_COMMAND_UNRESOLVED', '复验命令标识格式无效，无法按摘要解析；拒绝执行标识。')
@@ -376,7 +378,7 @@ export function finalCandidateGate(record) {
  * spec (content-addressed Git evidence), never a temp path.
  */
 async function withControlledScene({ exec, env, readUrl, fn }) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ghost-hive-final-scene-'))
+  const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'ghost-hive-final-scene-'))
   const dir = root + '-repo'
   try {
     await gitOrThrow(exec, root, ['clone', '--quiet', '--no-hardlinks', readUrl, dir], 'CLONE_FAILED', '隔离克隆目标仓失败')
@@ -488,6 +490,8 @@ export async function assembleFinalCandidate({
   repairStore = null,
   mainSettleStore = null,
   resolveTestCommand = null,
+  runIsolatedTest = runIsolatedReviewTest,
+  signal = null,
 }) {
   if (!candidateStore || typeof candidateStore.register !== 'function') throw new FinalCandidateError('CANDIDATE_STORE_REQUIRED', '缺少最终交付候选登记存储。')
   if (!iterationStore || typeof iterationStore.find !== 'function') throw new FinalCandidateError('ITERATION_STORE_REQUIRED', '缺少迭代集成分支登记存储。')
@@ -1106,13 +1110,34 @@ export async function assembleFinalCandidate({
               reviewSource,
               resolveTestCommand,
             })
+            const commandLabel = digest !== null ? command : 'sha256:' + testCommandDigest(command)
+            if (typeof runIsolatedTest !== 'function') {
+              throw new FinalCandidateError('TEST_RERUN_SANDBOX_REQUIRED', "目标前进后按影响复验缺少隔离沙箱执行器：'" + commandLabel + "' 无法降级到宿主执行；拒绝递交。")
+            }
             try {
-              const run = await exec('/bin/sh', ['-c', executable], { cwd: sceneDir, env, timeout: 120_000, maxBuffer: 8 * 1024 * 1024 })
-              verification.rerun.push({ command, exitCode: typeof run?.code === 'number' ? run.code : 0, ranAt: new Date().toISOString(), scene: 'delivery-trial' })
+              const rerunOptions = signal != null ? { cwd: sceneDir, signal } : { cwd: sceneDir }
+              const run = await runIsolatedTest(executable, rerunOptions)
+              if (!run || run.code !== 0) {
+                const exitError = new Error('Isolated review test exited non-zero')
+                exitError.code = typeof run?.code === 'number' ? run.code : null
+                throw exitError
+              }
+              verification.rerun.push({ command, exitCode: 0, ranAt: new Date().toISOString(), scene: 'delivery-trial' })
             } catch (error) {
+              if (error?.code === 'TEST_RERUN_SANDBOX_REQUIRED') {
+                throw new FinalCandidateError('TEST_RERUN_SANDBOX_REQUIRED', "目标前进后按影响复验需要隔离沙箱：'" + commandLabel + "' 无法降级到宿主执行；拒绝递交。")
+              }
+              if (error?.code === 'TEST_RERUN_ABORTED') {
+                throw new FinalCandidateError('TEST_RERUN_ABORTED', "目标前进后按影响复验已取消：'" + commandLabel + "'；拒绝递交。")
+              }
+              if (error?.code === 'TEST_RERUN_TIMEOUT') {
+                throw new FinalCandidateError('TEST_RERUN_TIMEOUT', "目标前进后按影响复验超时：'" + commandLabel + "'；拒绝递交。")
+              }
+              if (error?.code === 'TEST_RERUN_SIGNALED') {
+                throw new FinalCandidateError('TEST_RERUN_SIGNALED', "目标前进后按影响复验异常终止：'" + commandLabel + "'；拒绝递交。")
+              }
               const code = typeof error?.code === 'number' ? error.code : null
-              const detail = digest !== null ? '' : '（' + clip(error?.stderr ?? error?.message ?? error, 200) + '）'
-              throw new FinalCandidateError('CHECK_RERUN_FAILED', "目标前进后按影响复验失败：'" + command + "' 退出码 " + (code ?? '异常') + detail + '；拒绝递交。')
+              throw new FinalCandidateError('CHECK_RERUN_FAILED', "目标前进后按影响复验失败：'" + commandLabel + "' 退出码 " + (code ?? '异常') + '；拒绝递交。')
             }
           }
         }

@@ -191,6 +191,47 @@ test('ordinary resolution validates scene, ancestry and prior preservation on re
   })
   assert.equal(withRerun.priorRerun.length, 1)
   assert.equal(withRerun.priorRerun[0].exitCode, 0)
+  // Failing plaintext rerun does not leak command or stderr and never invokes host exec('/bin/sh').
+  let shellCalls = 0
+  const noShellExec = async (file, args, opts) => {
+    if (file === '/bin/sh') shellCalls += 1
+    return execFileAsync(file, args, opts)
+  }
+  await assert.rejects(
+    () => assertOrdinaryResolution({
+      exec: noShellExec, execution: executionScene, conflictRecord: conflict, priorMerged: priors,
+      newCandidateCommit: resolution, tipSha: scene.tip, changedFilesOf,
+      priorTests: [{ issueKey: 'github.com/acme/service#21', command: 'echo SECRET_MC_STDERR_92 >&2; exit 7 # SECRET_MC_CMD_92' }],
+    }),
+    error => error?.code === 'PRIOR_RERUN_FAILED'
+      && String(error.message).includes('退出码 7')
+      && !String(error.message).includes('SECRET_MC_STDERR_92')
+      && !String(error.message).includes('SECRET_MC_CMD_92'),
+  )
+  assert.equal(shellCalls, 0)
+  // Untrimmed raw command keeps trailing space after backslash (exit 0 vs syntax error exit 2 if trimmed).
+  const untrimmed = await assertOrdinaryResolution({
+    exec: noShellExec, execution: executionScene, conflictRecord: conflict, priorMerged: priors,
+    newCandidateCommit: resolution, tipSha: scene.tip, changedFilesOf,
+    priorTests: [{ issueKey: 'github.com/acme/service#21', command: 'test " " = \\ ' }],
+  })
+  assert.equal(untrimmed.priorRerun.length, 1)
+  assert.equal(untrimmed.priorRerun[0].exitCode, 0)
+  assert.equal(shellCalls, 0)
+  // Aborted signal cancels isolated rerun cleanly.
+  const controller = new AbortController()
+  controller.abort()
+  await assert.rejects(
+    () => assertOrdinaryResolution({
+      exec: noShellExec, execution: executionScene, conflictRecord: conflict, priorMerged: priors,
+      newCandidateCommit: resolution, tipSha: scene.tip, changedFilesOf,
+      signal: controller.signal,
+      priorTests: [{ issueKey: 'github.com/acme/service#21', command: 'grep -q "prior work" shared.txt' }],
+    }),
+    error => error?.code === 'PRIOR_RERUN_FAILED'
+      && String(error.message).includes('TEST_RERUN_ABORTED'),
+  )
+  assert.equal(shellCalls, 0)
 })
 
 test('resubmission gate: old failures, SHA mismatch and missing evidence never queue', () => {
@@ -361,10 +402,16 @@ test('assertOrdinaryResolution refuses sha256 digest refs in priorTests without 
   const priors = [{ id: 'm-21', issueKey: 'github.com/acme/service#21', merge: { commit: scene.tip }, checks: { affectedFiles: ['shared.txt', 'prior.txt'] } }]
   const validRef = `sha256:${'a'.repeat(64)}`
   const malformedRef = 'sha256:bad-SECRET_MC_90'
+  const upperPrefixRef = `SHA256:${'a'.repeat(64)}`
+  const mixedCaseMalformedRef = 'Sha256:bad-SECRET_MC_MIXED'
+  const upperHexRef = `sha256:${'A'.repeat(64)}`
 
   for (const priorTests of [
     [{ issueKey: 'github.com/acme/service#21', command: validRef }],
     [{ issueKey: 'github.com/acme/service#21', command: malformedRef }],
+    [{ issueKey: 'github.com/acme/service#21', command: upperPrefixRef }],
+    [{ issueKey: 'github.com/acme/service#21', command: mixedCaseMalformedRef }],
+    [{ issueKey: 'github.com/acme/service#21', command: upperHexRef }],
     [
       { issueKey: 'github.com/acme/service#20', command: 'grep -q "prior work" shared.txt' },
       { issueKey: 'github.com/acme/service#21', command: validRef },
@@ -380,7 +427,11 @@ test('assertOrdinaryResolution refuses sha256 digest refs in priorTests without 
         exec: run, execution: executionScene, conflictRecord: conflict, priorMerged: priors,
         newCandidateCommit: resolution, tipSha: scene.tip, changedFilesOf, priorTests,
       }),
-      error => error?.code === 'PRIOR_TEST_UNRESOLVED' && !String(error.message).includes('SECRET_MC_90'),
+      error => error?.code === 'PRIOR_TEST_UNRESOLVED'
+        && !String(error.message).includes('SECRET_MC_90')
+        && !String(error.message).includes('SECRET_MC_MIXED')
+        && !String(error.message).includes('SHA256:')
+        && !String(error.message).includes('A'.repeat(16)),
     )
     assert.equal(shellCalls, 0)
   }

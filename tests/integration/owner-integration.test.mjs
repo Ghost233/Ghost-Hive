@@ -432,3 +432,22 @@ test('organizer forwards resolveTestCommand to mergeCandidate and defaults it to
   assert.equal(seen[0], resolver)
   assert.equal(seen[1], null)
 })
+
+test('organizer forwards signal to mergeCandidate and defaults it to undefined', async () => {
+  const seen = []
+  const controller = new AbortController()
+  await organizeOwnerIntegration({
+    ...organizerArgs({
+      candidates: ['acme-org/service#202'],
+      mergeCandidate: async input => { seen.push(input.signal); return fakeMergeResult(input.intake.number) },
+    }),
+    signal: controller.signal,
+  })
+  await organizeOwnerIntegration(organizerArgs({
+    candidates: ['acme-org/service#202'],
+    mergeCandidate: async input => { seen.push(input.signal); return fakeMergeResult(input.intake.number) },
+  }))
+  assert.equal(seen.length, 2)
+  assert.equal(seen[0], controller.signal)
+  assert.equal(seen[1], undefined)
+})

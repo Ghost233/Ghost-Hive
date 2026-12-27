@@ -8,6 +8,7 @@ import { promisify } from 'node:util'
 import { openFinalCandidateStore } from '../plugin/dsh-ghost-hive/lib/final-candidate-store.js'
 import { openJointSource } from '../plugin/dsh-ghost-hive/lib/joint-source.js'
 import { assembleFinalCandidate, finalCandidateGate, FinalCandidateError, resolvePinnedCommit } from '../plugin/dsh-ghost-hive/lib/final-candidate.js'
+import { runIsolatedReviewTest } from '../plugin/dsh-ghost-hive/lib/review/isolated-rerun.js'
 import { openIntegrationSettleStore } from '../plugin/dsh-ghost-hive/lib/integration-settle-store.js'
 import { openIterationStore } from '../plugin/dsh-ghost-hive/lib/iteration-store.js'
 import { openWorktreeStore } from '../plugin/dsh-ghost-hive/lib/worktree-store.js'
@@ -412,8 +413,14 @@ async function setupScene(t, { childNumbers = [21, 22], planExtra = [] } = {}) {
   cleanup(t, fixture)
   const stateDir = path.join(fixture.root, 'state')
   fs.mkdirSync(stateDir, { recursive: true })
-  const trace = path.join(fixture.root, 'trace.log')
-  const env = { PATH: process.env.PATH, HOME: fixture.root, GIT_CONFIG_NOSYSTEM: '1', HIVE_TRACE: trace }
+  const env = { PATH: process.env.PATH, HOME: fixture.root, GIT_CONFIG_NOSYSTEM: '1' }
+  const rerunCalls = []
+  const isolatedRerun = async (command, options) => {
+    const cwd = options?.cwd
+    const realCwd = typeof cwd === 'string' && fs.existsSync(cwd) ? fs.realpathSync(cwd) : null
+    rerunCalls.push({ command, options, realCwd, hasEnv: Object.hasOwn(options ?? {}, 'env') })
+    return { code: 0 }
+  }
   const exec = localRemoteExec(fixture.remote, 'https://github.com/acme-org/service.git', env)
   const space = makeSpace(fixture.checkout)
   const intakeStore = openIntakeStore(path.join(stateDir, 'intakes.json'))
@@ -454,14 +461,14 @@ async function setupScene(t, { childNumbers = [21, 22], planExtra = [] } = {}) {
 
   const scene = {
     fixture, stateDir, env, exec, space, intakeStore, iterationStore, worktreeStore, executionStore,
-    reviewStore, prStore, mergeStore, settleStore, candidateStore, iteration, trace,
+    reviewStore, prStore, mergeStore, settleStore, candidateStore, iteration,
+    rerunCalls, isolatedRerun,
     finalPrAdapter: makeFinalPrAdapter({ remote: fixture.remote }),
     jointSource: openJointSource({
       agreementsFile: path.join(stateDir, 'joint-agreements.json'),
       evidenceFile: path.join(stateDir, 'joint-evidence.json'),
     }),
   }
-  scene.traceCount = () => (fs.existsSync(trace) ? fs.readFileSync(trace, 'utf8') : '')
   scene.liveIteration = () => scene.iterationStore.getById(scene.iteration.id)
   return scene
 }
@@ -483,6 +490,7 @@ function assembleArgs(scene, overrides = {}) {
     exec: scene.exec,
     env: scene.env,
     jointSource: scene.jointSource,
+    runIsolatedTest: scene.isolatedRerun,
     ...overrides,
   }
 }
@@ -528,12 +536,10 @@ test('verified integration fast-forwards only an untouched and unoccupied tempor
 
 test('two execution PRs in one repo integrate into exactly one final PR; valid evidence is reused, never re-run', async t => {
   const scene = await setupScene(t, { childNumbers: [21, 22] })
-  const p21 = await prepareMergedIssue(scene, { number: 21, file: 'a.txt', content: 'base a\nissue 21 line\n', testCommand: 'printf 21 >> "$HIVE_TRACE"' })
-  const p22 = await prepareMergedIssue(scene, { number: 22, file: 'b.txt', content: 'issue 22 header\nb line two\nb line three\n', testCommand: 'printf 22 >> "$HIVE_TRACE"' })
+  const p21 = await prepareMergedIssue(scene, { number: 21, file: 'a.txt', content: 'base a\nissue 21 line\n', testCommand: 'printf 21' })
+  const p22 = await prepareMergedIssue(scene, { number: 22, file: 'b.txt', content: 'issue 22 header\nb line two\nb line three\n', testCommand: 'printf 22' })
   await mergePreparedIssue(scene, p21)
   await mergePreparedIssue(scene, p22)
-  const traceAfterMerges = scene.traceCount().length
-
   const result = await assembleFinalCandidate(assembleArgs(scene))
   assert.equal(result.created, true)
   const record = result.record
@@ -549,7 +555,7 @@ test('two execution PRs in one repo integrate into exactly one final PR; valid e
   assert.equal(record.drift.conflicted, false)
   assert.equal(record.verification.rerun.length, 0)
   assert.ok(record.verification.reused.length >= 4)
-  assert.equal(scene.traceCount().length, traceAfterMerges)
+  assert.equal(scene.rerunCalls.length, 0)
   assert.equal(scene.finalPrAdapter.calls.create, 1)
   assert.equal(scene.candidateStore.list().length, 1)
   assert.ok(record.body.includes(REPO_KEY + '#21'))
@@ -573,11 +579,10 @@ test('two execution PRs in one repo integrate into exactly one final PR; valid e
 
 test('target branch advance re-verifies only the affected combination and pins the actual candidate', async t => {
   const scene = await setupScene(t, { childNumbers: [21, 22] })
-  const p21 = await prepareMergedIssue(scene, { number: 21, file: 'a.txt', content: 'base a\nissue 21 line\n', testCommand: 'printf 21 >> "$HIVE_TRACE"' })
-  const p22 = await prepareMergedIssue(scene, { number: 22, file: 'b.txt', content: 'issue 22 header\nb line two\nb line three\n', testCommand: 'printf 22 >> "$HIVE_TRACE"' })
+  const p21 = await prepareMergedIssue(scene, { number: 21, file: 'a.txt', content: 'base a\nissue 21 line\n', testCommand: 'printf 21' })
+  const p22 = await prepareMergedIssue(scene, { number: 22, file: 'b.txt', content: 'issue 22 header\nb line two\nb line three\n', testCommand: 'printf 22' })
   await mergePreparedIssue(scene, p21)
   await mergePreparedIssue(scene, p22)
-  const traceAfterMerges = scene.traceCount().length
   const targetTip = await advanceRemoteDev(scene, [{ file: 'b.txt', content: 'b line one\nb line two\nb line three (target)\n' }])
 
   const result = await assembleFinalCandidate(assembleArgs(scene))
@@ -589,8 +594,9 @@ test('target branch advance re-verifies only the affected combination and pins t
   assert.equal(record.headCommit, scene.liveIteration().integrationCommit)
   // Only the affected source (#22) re-ran its single recorded command; #21 was reused.
   assert.equal(record.verification.rerun.length, 1)
-  assert.equal(record.verification.rerun[0].command, 'printf 22 >> "$HIVE_TRACE"')
-  assert.equal(scene.traceCount(), scene.traceCount().slice(0, traceAfterMerges) + '22')
+  assert.equal(record.verification.rerun[0].command, 'printf 22')
+  assert.deepEqual(scene.rerunCalls.map(call => call.command), ['printf 22'])
+  assert.equal(Object.hasOwn(scene.rerunCalls[0].options ?? {}, 'env'), false)
   assert.equal(record.verification.reused.some(entry => entry.source.startsWith(REPO_KEY + '#21')), true)
   assert.equal(record.complete, true)
   assert.ok(record.risks.some(risk => risk.includes('目标分支已前进')))
@@ -598,18 +604,17 @@ test('target branch advance re-verifies only the affected combination and pins t
 
 test('target advance conflict refuses without explicit resolutions, then resolves and re-verifies the affected parts', async t => {
   const scene = await setupScene(t, { childNumbers: [21, 22] })
-  const p21 = await prepareMergedIssue(scene, { number: 21, file: 'a.txt', content: 'base a\nissue 21 line\n', testCommand: 'printf 21 >> "$HIVE_TRACE"' })
-  const p22 = await prepareMergedIssue(scene, { number: 22, file: 'b.txt', content: 'issue 22 header\nb line two\nb line three\n', testCommand: 'printf 22 >> "$HIVE_TRACE"' })
+  const p21 = await prepareMergedIssue(scene, { number: 21, file: 'a.txt', content: 'base a\nissue 21 line\n', testCommand: 'printf 21' })
+  const p22 = await prepareMergedIssue(scene, { number: 22, file: 'b.txt', content: 'issue 22 header\nb line two\nb line three\n', testCommand: 'printf 22' })
   await mergePreparedIssue(scene, p21)
   await mergePreparedIssue(scene, p22)
-  const traceAfterMerges = scene.traceCount().length
   await advanceRemoteDev(scene, [{ file: 'a.txt', content: 'target rewrite of line one\n' }], 'target rewrites a')
 
   // No resolutions: an honest refusal, zero writes, no pending record.
   await assert.rejects(assembleFinalCandidate(assembleArgs(scene)), error => error.code === 'CONFLICT_RESOLUTION_REQUIRED')
   assert.equal(scene.candidateStore.list().length, 0)
   assert.equal(scene.finalPrAdapter.calls.create, 0)
-  assert.equal(scene.traceCount().length, traceAfterMerges)
+  assert.equal(scene.rerunCalls.length, 0)
 
   // A bare 'ours' silently overwrites the candidate side: refused without recorded authorization.
   await assert.rejects(
@@ -629,8 +634,8 @@ test('target advance conflict refuses without explicit resolutions, then resolve
   assert.notEqual(record.headCommit, scene.liveIteration().integrationCommit)
   assert.equal(record.headBranch, scene.iteration.branch + '-final')
   assert.equal(record.verification.rerun.length, 1)
-  assert.equal(record.verification.rerun[0].command, 'printf 21 >> "$HIVE_TRACE"')
-  assert.equal(scene.traceCount().slice(traceAfterMerges), '21')
+  assert.equal(record.verification.rerun[0].command, 'printf 21')
+  assert.deepEqual(scene.rerunCalls.map(call => call.command), ['printf 21'])
   // The resolution branch actually exists on the remote at the pinned candidate.
   const { stdout } = await execFileAsync('git', ['ls-remote', scene.fixture.remote, 'refs/heads/' + record.headBranch])
   assert.equal(stdout.trim().split(/\s+/)[0], record.headCommit)
@@ -643,7 +648,7 @@ test('target advance conflict refuses without explicit resolutions, then resolve
 
 test('registered agreements are the single scenario source: missing, stale-bound or补齐 evidence never fakes completion', async t => {
   const scene = await setupScene(t, { childNumbers: [21], planExtra: [23] })
-  const p21 = await prepareMergedIssue(scene, { number: 21, file: 'a.txt', content: 'base a\nissue 21 line\n', testCommand: 'printf 21 >> "$HIVE_TRACE"' })
+  const p21 = await prepareMergedIssue(scene, { number: 21, file: 'a.txt', content: 'base a\nissue 21 line\n', testCommand: 'printf 21' })
   await mergePreparedIssue(scene, p21)
   const head = scene.liveIteration().integrationCommit
   scene.jointSource.registerAgreement({ spaceId: scene.space.id, mainKey: 'github.com/acme-org/service', mainNumber: 14, jointId: 'J1', summary: '登录链路联调', repos: [REPO_KEY] })
@@ -658,7 +663,7 @@ test('registered agreements are the single scenario source: missing, stale-bound
 
   // A same-id entry bound to a moved SHA proves nothing: 待核实. Omitting parameters cannot
   // clear the registered agreement — the registry is the single source.
-  scene.jointSource.recordEvidence({ spaceId: scene.space.id, mainKey: 'github.com/acme-org/service', mainNumber: 14, jointId: 'J1', repoKey: REPO_KEY, command: 'printf J >> "$HIVE_TRACE"', exitCode: 0, commit: 'e'.repeat(40) })
+  scene.jointSource.recordEvidence({ spaceId: scene.space.id, mainKey: 'github.com/acme-org/service', mainNumber: 14, jointId: 'J1', repoKey: REPO_KEY, command: 'printf J', exitCode: 0, commit: 'e'.repeat(40) })
   const stale = await assembleFinalCandidate(assembleArgs(scene))
   assert.equal(stale.created, false)
   assert.equal(stale.rechecked, false)
@@ -667,7 +672,7 @@ test('registered agreements are the single scenario source: missing, stale-bound
   assert.equal(scene.finalPrAdapter.calls.create, 1)
 
   // Correctly-bound evidence补齐 the scenario: re-check flips coverage; the #23 gap still blocks completion.
-  scene.jointSource.recordEvidence({ spaceId: scene.space.id, mainKey: 'github.com/acme-org/service', mainNumber: 14, jointId: 'J1', repoKey: REPO_KEY, command: 'printf J >> "$HIVE_TRACE"', exitCode: 0, commit: head })
+  scene.jointSource.recordEvidence({ spaceId: scene.space.id, mainKey: 'github.com/acme-org/service', mainNumber: 14, jointId: 'J1', repoKey: REPO_KEY, command: 'printf J', exitCode: 0, commit: head })
   const filled = await assembleFinalCandidate(assembleArgs(scene))
   assert.equal(filled.rechecked, true)
   assert.equal(filled.record.joint.complete, true)
@@ -679,7 +684,7 @@ test('registered agreements are the single scenario source: missing, stale-bound
 
 test('another repository is verified only against its CURRENT pinned commit; unknown or stale SHA stays 待核实', async t => {
   const scene = await setupScene(t, { childNumbers: [21] })
-  const p21 = await prepareMergedIssue(scene, { number: 21, file: 'a.txt', content: 'base a\nissue 21 line\n', testCommand: 'printf 21 >> "$HIVE_TRACE"' })
+  const p21 = await prepareMergedIssue(scene, { number: 21, file: 'a.txt', content: 'base a\nissue 21 line\n', testCommand: 'printf 21' })
   await mergePreparedIssue(scene, p21)
   const head = scene.liveIteration().integrationCommit
   const OTHER = 'github.com/acme-org/other'
@@ -736,7 +741,7 @@ test('another repository is verified only against its CURRENT pinned commit; unk
 
 test('a multi-repo plan with no registered agreement stays unproven until no-joint is declared explicitly', async t => {
   const scene = await setupScene(t, { childNumbers: [21] })
-  const p21 = await prepareMergedIssue(scene, { number: 21, file: 'a.txt', content: 'base a\nissue 21 line\n', testCommand: 'printf 21 >> "$HIVE_TRACE"' })
+  const p21 = await prepareMergedIssue(scene, { number: 21, file: 'a.txt', content: 'base a\nissue 21 line\n', testCommand: 'printf 21' })
   await mergePreparedIssue(scene, p21)
   const OTHER = 'github.com/acme-org/other'
   {
@@ -766,8 +771,8 @@ test('a multi-repo plan with no registered agreement stays unproven until no-joi
 
 test('a moved integration head or a pending merge refuses with zero writes before the head is fixed', async t => {
   const scene = await setupScene(t, { childNumbers: [21, 22] })
-  const p21 = await prepareMergedIssue(scene, { number: 21, file: 'a.txt', content: 'base a\nissue 21 line\n', testCommand: 'printf 21 >> "$HIVE_TRACE"' })
-  const p22 = await prepareMergedIssue(scene, { number: 22, file: 'b.txt', content: 'issue 22 header\nb line two\nb line three\n', testCommand: 'printf 22 >> "$HIVE_TRACE"' })
+  const p21 = await prepareMergedIssue(scene, { number: 21, file: 'a.txt', content: 'base a\nissue 21 line\n', testCommand: 'printf 21' })
+  const p22 = await prepareMergedIssue(scene, { number: 22, file: 'b.txt', content: 'issue 22 header\nb line two\nb line three\n', testCommand: 'printf 22' })
   await mergePreparedIssue(scene, p21)
   await mergePreparedIssue(scene, p22)
 
@@ -790,7 +795,7 @@ test('a moved integration head or a pending merge refuses with zero writes befor
 
 test('a pending merge registration keeps the head unfixed and refuses before any write', async t => {
   const scene = await setupScene(t, { childNumbers: [21] })
-  const p21 = await prepareMergedIssue(scene, { number: 21, file: 'a.txt', content: 'base a\nissue 21 line\n', testCommand: 'printf 21 >> "$HIVE_TRACE"' })
+  const p21 = await prepareMergedIssue(scene, { number: 21, file: 'a.txt', content: 'base a\nissue 21 line\n', testCommand: 'printf 21' })
   await mergePreparedIssue(scene, p21)
   scene.mergeStore.register({
     spaceId: scene.space.id,
@@ -817,7 +822,7 @@ test('a pending merge registration keeps the head unfixed and refuses before any
 
 test('an untrusted main ledger refuses with zero remote calls', async t => {
   const scene = await setupScene(t, { childNumbers: [21] })
-  const p21 = await prepareMergedIssue(scene, { number: 21, file: 'a.txt', content: 'base a\nissue 21 line\n', testCommand: 'printf 21 >> "$HIVE_TRACE"' })
+  const p21 = await prepareMergedIssue(scene, { number: 21, file: 'a.txt', content: 'base a\nissue 21 line\n', testCommand: 'printf 21' })
   await mergePreparedIssue(scene, p21)
   const emptyLedger = openIntakeStore(path.join(scene.stateDir, 'empty-intakes.json'))
   await assert.rejects(
@@ -830,7 +835,7 @@ test('an untrusted main ledger refuses with zero remote calls', async t => {
 
 test('a lost create outcome stays pending-verification and recovers read-only without a second create', async t => {
   const scene = await setupScene(t, { childNumbers: [21] })
-  const p21 = await prepareMergedIssue(scene, { number: 21, file: 'a.txt', content: 'base a\nissue 21 line\n', testCommand: 'printf 21 >> "$HIVE_TRACE"' })
+  const p21 = await prepareMergedIssue(scene, { number: 21, file: 'a.txt', content: 'base a\nissue 21 line\n', testCommand: 'printf 21' })
   await mergePreparedIssue(scene, p21)
   const failing = makeFinalPrAdapter({ remote: scene.fixture.remote })
   const boom = new Error('process lost after push')
@@ -869,8 +874,8 @@ test('a lost create outcome stays pending-verification and recovers read-only wi
 
 test('after the candidate is prepared, an advanced integration head re-checks by impact and keeps the same PR identity', async t => {
   const scene = await setupScene(t, { childNumbers: [21, 22] })
-  const p21 = await prepareMergedIssue(scene, { number: 21, file: 'a.txt', content: 'base a\nissue 21 line\n', testCommand: 'printf 21 >> "$HIVE_TRACE"' })
-  const p22 = await prepareMergedIssue(scene, { number: 22, file: 'b.txt', content: 'issue 22 header\nb line two\nb line three\n', testCommand: 'printf 22 >> "$HIVE_TRACE"' })
+  const p21 = await prepareMergedIssue(scene, { number: 21, file: 'a.txt', content: 'base a\nissue 21 line\n', testCommand: 'printf 21' })
+  const p22 = await prepareMergedIssue(scene, { number: 22, file: 'b.txt', content: 'issue 22 header\nb line two\nb line three\n', testCommand: 'printf 22' })
   await mergePreparedIssue(scene, p21)
   const first = await assembleFinalCandidate(assembleArgs(scene))
   assert.equal(first.record.complete, false)
@@ -896,12 +901,12 @@ test('after the candidate is prepared, an advanced integration head re-checks by
 
 test('a second target advance after preparation re-verifies only the still-affected combination and updates metadata in place', async t => {
   const scene = await setupScene(t, { childNumbers: [21, 22] })
-  const p21 = await prepareMergedIssue(scene, { number: 21, file: 'a.txt', content: 'base a\nissue 21 line\n', testCommand: 'printf 21 >> "$HIVE_TRACE"' })
-  const p22 = await prepareMergedIssue(scene, { number: 22, file: 'b.txt', content: 'issue 22 header\nb line two\nb line three\n', testCommand: 'printf 22 >> "$HIVE_TRACE"' })
+  const p21 = await prepareMergedIssue(scene, { number: 21, file: 'a.txt', content: 'base a\nissue 21 line\n', testCommand: 'printf 21' })
+  const p22 = await prepareMergedIssue(scene, { number: 22, file: 'b.txt', content: 'issue 22 header\nb line two\nb line three\n', testCommand: 'printf 22' })
   await mergePreparedIssue(scene, p21)
   await mergePreparedIssue(scene, p22)
   const first = await assembleFinalCandidate(assembleArgs(scene))
-  const traceAfterFirst = scene.traceCount().length
+  const rerunsAfterFirst = scene.rerunCalls.length
   const headAfterFirst = first.record.headCommit
 
   const secondTip = await advanceRemoteDev(scene, [{ file: 'b.txt', content: 'issue 22 header\nb line two\nb line three (target 2)\n' }], 'target advances again')
@@ -910,15 +915,15 @@ test('a second target advance after preparation re-verifies only the still-affec
   assert.equal(again.record.targetTip, secondTip)
   assert.equal(again.record.headCommit, headAfterFirst)
   assert.equal(again.record.verification.rerun.length, 1)
-  assert.equal(again.record.verification.rerun[0].command, 'printf 22 >> "$HIVE_TRACE"')
-  assert.equal(scene.traceCount().slice(traceAfterFirst), '22')
+  assert.equal(again.record.verification.rerun[0].command, 'printf 22')
+  assert.deepEqual(scene.rerunCalls.slice(rerunsAfterFirst).map(call => call.command), ['printf 22'])
   assert.equal(again.record.pr.number, first.record.pr.number)
   assert.equal(scene.finalPrAdapter.calls.create, 1)
 })
 
 test('an explicitly authorized ours resolution is recorded; an unauthorized one never completes', async t => {
   const scene = await setupScene(t, { childNumbers: [21] })
-  const p21 = await prepareMergedIssue(scene, { number: 21, file: 'a.txt', content: 'base a\nissue 21 line\n', testCommand: 'printf 21 >> "$HIVE_TRACE"' })
+  const p21 = await prepareMergedIssue(scene, { number: 21, file: 'a.txt', content: 'base a\nissue 21 line\n', testCommand: 'printf 21' })
   await mergePreparedIssue(scene, p21)
   await advanceRemoteDev(scene, [{ file: 'a.txt', content: 'target rewrite of line one\n' }], 'target rewrites a')
   await assert.rejects(
@@ -941,7 +946,7 @@ test('an explicitly authorized ours resolution is recorded; an unauthorized one 
 
 test('a caller cannot override the formal target branch', async t => {
   const scene = await setupScene(t, { childNumbers: [21] })
-  const p21 = await prepareMergedIssue(scene, { number: 21, file: 'a.txt', content: 'base a\nissue 21 line\n', testCommand: 'printf 21 >> "$HIVE_TRACE"' })
+  const p21 = await prepareMergedIssue(scene, { number: 21, file: 'a.txt', content: 'base a\nissue 21 line\n', testCommand: 'printf 21' })
   await mergePreparedIssue(scene, p21)
   await assert.rejects(
     assembleFinalCandidate(assembleArgs(scene, { targetBranch: 'main' })),
@@ -957,7 +962,7 @@ test('a caller cannot override the formal target branch', async t => {
 
 test('a replaced effective push address refuses with zero writes', async t => {
   const scene = await setupScene(t, { childNumbers: [21] })
-  const p21 = await prepareMergedIssue(scene, { number: 21, file: 'a.txt', content: 'base a\nissue 21 line\n', testCommand: 'printf 21 >> "$HIVE_TRACE"' })
+  const p21 = await prepareMergedIssue(scene, { number: 21, file: 'a.txt', content: 'base a\nissue 21 line\n', testCommand: 'printf 21' })
   await mergePreparedIssue(scene, p21)
   const evil = path.join(scene.fixture.root, 'evil.git')
   await execFileAsync('git', ['init', '--bare', evil])
@@ -974,7 +979,7 @@ test('a replaced effective push address refuses with zero writes', async t => {
 
 test('an integration result outside the trusted plan blocks explicitly instead of counting silently', async t => {
   const scene = await setupScene(t, { childNumbers: [21] })
-  const p21 = await prepareMergedIssue(scene, { number: 21, file: 'a.txt', content: 'base a\nissue 21 line\n', testCommand: 'printf 21 >> "$HIVE_TRACE"' })
+  const p21 = await prepareMergedIssue(scene, { number: 21, file: 'a.txt', content: 'base a\nissue 21 line\n', testCommand: 'printf 21' })
   await mergePreparedIssue(scene, p21)
   const sha = '9'.repeat(40)
   scene.mergeStore.register({
@@ -1010,7 +1015,7 @@ test('an integration result outside the trusted plan blocks explicitly instead o
 
 test('stale review evidence at the exact SHA (#76 gate) blocks delivery even after a pass', async t => {
   const scene = await setupScene(t, { childNumbers: [21] })
-  const p21 = await prepareMergedIssue(scene, { number: 21, file: 'a.txt', content: 'base a\nissue 21 line\n', testCommand: 'printf 21 >> "$HIVE_TRACE"' })
+  const p21 = await prepareMergedIssue(scene, { number: 21, file: 'a.txt', content: 'base a\nissue 21 line\n', testCommand: 'printf 21' })
   await mergePreparedIssue(scene, p21)
   const review = scene.reviewStore.getByExecution(p21.execution.id)
   const file = path.join(scene.stateDir, 'reviews.json')
@@ -1029,8 +1034,8 @@ test('stale review evidence at the exact SHA (#76 gate) blocks delivery even aft
 
 test('a by-impact re-check refreshes the SAME PR body to the actual pinned SHA (same-number PATCH, no second create)', async t => {
   const scene = await setupScene(t, { childNumbers: [21, 22] })
-  const p21 = await prepareMergedIssue(scene, { number: 21, file: 'a.txt', content: 'base a\nissue 21 line\n', testCommand: 'printf 21 >> "$HIVE_TRACE"' })
-  const p22 = await prepareMergedIssue(scene, { number: 22, file: 'b.txt', content: 'issue 22 header\nb line two\nb line three\n', testCommand: 'printf 22 >> "$HIVE_TRACE"' })
+  const p21 = await prepareMergedIssue(scene, { number: 21, file: 'a.txt', content: 'base a\nissue 21 line\n', testCommand: 'printf 21' })
+  const p22 = await prepareMergedIssue(scene, { number: 22, file: 'b.txt', content: 'issue 22 header\nb line two\nb line three\n', testCommand: 'printf 22' })
   await mergePreparedIssue(scene, p21)
   const first = await assembleFinalCandidate(assembleArgs(scene))
   assert.equal(first.record.body.includes(first.record.headCommit), true)
@@ -1053,7 +1058,7 @@ test('a by-impact re-check refreshes the SAME PR body to the actual pinned SHA (
 
 test('the persistent rework ledger blocks final assembly per space and keeps another space preparable', async t => {
   const scene = await setupScene(t, { childNumbers: [21] })
-  const p21 = await prepareMergedIssue(scene, { number: 21, file: 'a.txt', content: 'base a\nissue 21 line\n', testCommand: 'printf 21 >> "$HIVE_TRACE"' })
+  const p21 = await prepareMergedIssue(scene, { number: 21, file: 'a.txt', content: 'base a\nissue 21 line\n', testCommand: 'printf 21' })
   await mergePreparedIssue(scene, p21)
   const merge = scene.mergeStore.list()[0]
   const reworkStore = openDownstreamReworkStore(path.join(scene.stateDir, 'rework.json'))
@@ -1087,8 +1092,8 @@ test('the persistent rework ledger blocks final assembly per space and keeps ano
 
 test('a lost body-update receipt keeps the same PR number pending; observing re-entry confirms without a second write', async t => {
   const scene = await setupScene(t, { childNumbers: [21, 22] })
-  const p21 = await prepareMergedIssue(scene, { number: 21, file: 'a.txt', content: 'base a\nissue 21 line\n', testCommand: 'printf 21 >> "$HIVE_TRACE"' })
-  const p22 = await prepareMergedIssue(scene, { number: 22, file: 'b.txt', content: 'issue 22 header\nb line two\nb line three\n', testCommand: 'printf 22 >> "$HIVE_TRACE"' })
+  const p21 = await prepareMergedIssue(scene, { number: 21, file: 'a.txt', content: 'base a\nissue 21 line\n', testCommand: 'printf 21' })
+  const p22 = await prepareMergedIssue(scene, { number: 22, file: 'b.txt', content: 'issue 22 header\nb line two\nb line three\n', testCommand: 'printf 22' })
   await mergePreparedIssue(scene, p21)
   const first = await assembleFinalCandidate(assembleArgs(scene))
 
@@ -1137,8 +1142,8 @@ test('a lost body-update receipt keeps the same PR number pending; observing re-
 
 test('a real git push that landed with a lost response is reconciled read-only: exact planned SHA observed, no blind re-push', async t => {
   const scene = await setupScene(t, { childNumbers: [21, 22] })
-  const p21 = await prepareMergedIssue(scene, { number: 21, file: 'a.txt', content: 'base a\nissue 21 line\n', testCommand: 'printf 21 >> "$HIVE_TRACE"' })
-  const p22 = await prepareMergedIssue(scene, { number: 22, file: 'b.txt', content: 'issue 22 header\nb line two\nb line three\n', testCommand: 'printf 22 >> "$HIVE_TRACE"' })
+  const p21 = await prepareMergedIssue(scene, { number: 21, file: 'a.txt', content: 'base a\nissue 21 line\n', testCommand: 'printf 21' })
+  const p22 = await prepareMergedIssue(scene, { number: 22, file: 'b.txt', content: 'issue 22 header\nb line two\nb line three\n', testCommand: 'printf 22' })
   await mergePreparedIssue(scene, p21)
   const first = await assembleFinalCandidate(assembleArgs(scene))
 
@@ -1194,7 +1199,7 @@ test('a real git push that landed with a lost response is reconciled read-only: 
 
 test('a same-id evidence record from another space never satisfies this round', async t => {
   const scene = await setupScene(t, { childNumbers: [21] })
-  const p21 = await prepareMergedIssue(scene, { number: 21, file: 'a.txt', content: 'base a\nissue 21 line\n', testCommand: 'printf 21 >> "$HIVE_TRACE"' })
+  const p21 = await prepareMergedIssue(scene, { number: 21, file: 'a.txt', content: 'base a\nissue 21 line\n', testCommand: 'printf 21' })
   await mergePreparedIssue(scene, p21)
   const head = scene.liveIteration().integrationCommit
   const agreement = scene.jointSource.registerAgreement({ spaceId: scene.space.id, mainKey: 'github.com/acme-org/service', mainNumber: 14, jointId: 'J1', summary: '登录链路联调', repos: [REPO_KEY] })
@@ -1232,8 +1237,8 @@ test('a same-id evidence record from another space never satisfies this round', 
 
 test('a pending body sync is never confirmed usable when the target moved: re-check by impact instead', async t => {
   const scene = await setupScene(t, { childNumbers: [21, 22] })
-  const p21 = await prepareMergedIssue(scene, { number: 21, file: 'a.txt', content: 'base a\nissue 21 line\n', testCommand: 'printf 21 >> "$HIVE_TRACE"' })
-  const p22 = await prepareMergedIssue(scene, { number: 22, file: 'b.txt', content: 'issue 22 header\nb line two\nb line three\n', testCommand: 'printf 22 >> "$HIVE_TRACE"' })
+  const p21 = await prepareMergedIssue(scene, { number: 21, file: 'a.txt', content: 'base a\nissue 21 line\n', testCommand: 'printf 21' })
+  const p22 = await prepareMergedIssue(scene, { number: 22, file: 'b.txt', content: 'issue 22 header\nb line two\nb line three\n', testCommand: 'printf 22' })
   await mergePreparedIssue(scene, p21)
   const first = await assembleFinalCandidate(assembleArgs(scene))
   await mergePreparedIssue(scene, p22)
@@ -1306,10 +1311,10 @@ function spyShellExec(baseExec) {
   return { exec, shellCommands }
 }
 
-test('digest test commands reuse without resolving on no drift, and resolve only affected source on target advance without leaking raw scripts', async t => {
+test('digest test commands reuse without resolving on no drift, and resolve only affected source on target advance through isolated runner without leaking raw scripts', async t => {
   const scene = await setupScene(t, { childNumbers: [21, 22] })
-  const raw21 = 'printf "SECRET_CMD_21" >> "$HIVE_TRACE"'
-  const raw22 = 'printf "SECRET_CMD_22" >> "$HIVE_TRACE"'
+  const raw21 = 'printf "SECRET_CMD_21"'
+  const raw22 = 'printf "SECRET_CMD_22"'
   const ref21 = digestRefOf(raw21)
   const ref22 = digestRefOf(raw22)
   const p21 = await prepareMergedIssue(scene, { number: 21, file: 'a.txt', content: 'base a\nissue 21 line\n', testCommand: ref21 })
@@ -1317,7 +1322,7 @@ test('digest test commands reuse without resolving on no drift, and resolve only
   await mergePreparedIssue(scene, p21)
   await mergePreparedIssue(scene, p22)
 
-  // 目标未前进：完全复用，不调用 resolveTestCommand，不执行任何 shell 命令。
+  // 目标未前进：完全复用，不调用 resolveTestCommand，不执行任何复验或宿主 shell 命令。
   const noDriftSpy = spyShellExec(scene.exec)
   const noDrift = await assembleFinalCandidate(assembleArgs(scene, {
     exec: noDriftSpy.exec,
@@ -1325,12 +1330,12 @@ test('digest test commands reuse without resolving on no drift, and resolve only
   }))
   assert.equal(noDrift.created, true)
   assert.equal(noDriftSpy.shellCommands.length, 0)
+  assert.equal(scene.rerunCalls.length, 0)
   assert.equal(noDrift.record.verification.rerun.length, 0)
   assert.equal(noDrift.record.body.includes('SECRET_CMD_21'), false)
   assert.equal(noDrift.record.body.includes('SECRET_CMD_22'), false)
 
-  // 目标仅前进 b.txt：仅 #22 受影响，只解析并复验 #22，#21 原样复用；台账、正文与输出仅存 sha256: 标识。
-  const traceBefore = scene.traceCount()
+  // 目标仅前进 b.txt：仅 #22 受影响，只解析并经隔离执行器复验 #22，不传宿主 env，不调用 /bin/sh。
   await advanceRemoteDev(scene, [{ file: 'b.txt', content: 'b line one\nb line two\nb line three (target)\n' }])
   const seenCalls = []
   const driftSpy = spyShellExec(scene.exec)
@@ -1350,8 +1355,12 @@ test('digest test commands reuse without resolving on no drift, and resolve only
     },
   }))
   assert.equal(seenCalls.length, 1)
-  assert.deepEqual(driftSpy.shellCommands, [raw22])
-  assert.equal(scene.traceCount(), traceBefore + 'SECRET_CMD_22')
+  assert.equal(driftSpy.shellCommands.length, 0)
+  assert.equal(scene.rerunCalls.length, 1)
+  assert.equal(scene.rerunCalls[0].command, raw22)
+  assert.equal(scene.rerunCalls[0].hasEnv, false)
+  assert.equal(scene.rerunCalls[0].options.cwd, scene.rerunCalls[0].realCwd)
+  assert.notEqual(scene.rerunCalls[0].options.cwd, fs.realpathSync(scene.fixture.checkout))
   assert.equal(rechecked.record.verification.rerun.length, 1)
   assert.equal(rechecked.record.verification.rerun[0].command, ref22)
   assert.equal(rechecked.record.body.includes(ref22), true)
@@ -1371,11 +1380,19 @@ test('failed rerun of resolved digest command reports only identifier and exit c
   await mergePreparedIssue(scene, p22)
   await advanceRemoteDev(scene, [{ file: 'b.txt', content: 'b line one\nb line two\nb line three (target)\n' }])
   const spy = spyShellExec(scene.exec)
+  const isolatedCalls = []
 
   await assert.rejects(
     assembleFinalCandidate(assembleArgs(scene, {
       exec: spy.exec,
       resolveTestCommand: async () => secretScript,
+      runIsolatedTest: async (command, options) => {
+        isolatedCalls.push({ command, options })
+        const error = new Error('SECRET_SCRIPT_TOKEN ' + secretScript)
+        error.code = 7
+        error.stderr = 'SECRET_STDERR_MARKER'
+        throw error
+      },
     })),
     error => {
       assert.equal(error instanceof FinalCandidateError, true)
@@ -1388,19 +1405,41 @@ test('failed rerun of resolved digest command reports only identifier and exit c
       return true
     },
   )
-  assert.deepEqual(spy.shellCommands, [secretScript])
+  assert.equal(spy.shellCommands.length, 0)
+  assert.deepEqual(isolatedCalls.map(call => call.command), [secretScript])
+  assert.equal(Object.hasOwn(isolatedCalls[0].options ?? {}, 'env'), false)
   assert.equal(scene.candidateStore.list().length, 0)
   assert.equal(scene.finalPrAdapter.calls.create, 0)
 })
 
-test('digest command rerun refuses missing resolver, bad digest, resolver failure, malformed ref, and untrusted round.tests without executing identifier', async t => {
-  const raw = 'printf "SAFE_OK" >> "$HIVE_TRACE"'
+test('digest command rerun refuses missing resolver, bad digest, resolver failure, malformed/mixed-case refs, and untrusted round.tests without executing identifier', async t => {
+  const raw = 'printf "SAFE_OK"'
   const ref = digestRefOf(raw)
+  const hex = testCommandDigest(raw)
+  const malformedRefs = {
+    'malformed-ref': 'sha256:NOT_VALID_SECRET_REF',
+    'uppercase-prefix-ref': 'SHA256:' + hex,
+    'mixed-prefix-ref': 'Sha256:' + hex,
+    'mixed-case-hex-ref': 'sha256:' + hex.slice(0, 32).toUpperCase() + hex.slice(32),
+    'uppercase-hex-ref': 'sha256:' + hex.toUpperCase(),
+    'short-hex-ref': 'sha256:' + 'a'.repeat(63),
+  }
 
-  for (const mode of ['missing-resolver', 'digest-mismatch', 'empty-resolved', 'resolver-throws', 'malformed-ref', 'missing-round-match', 'bad-native-head', 'missing-native-cwd', 'command-digest-mismatch', 'ambiguous-native']) {
+  for (const mode of [
+    'missing-resolver',
+    'digest-mismatch',
+    'empty-resolved',
+    'resolver-throws',
+    ...Object.keys(malformedRefs),
+    'missing-round-match',
+    'bad-native-head',
+    'missing-native-cwd',
+    'command-digest-mismatch',
+    'ambiguous-native',
+  ]) {
     await t.test(mode, async t => {
       const scene = await setupScene(t, { childNumbers: [22] })
-      const storedCmd = mode === 'malformed-ref' ? 'sha256:NOT_VALID_SECRET_REF' : ref
+      const storedCmd = malformedRefs[mode] ?? ref
       const p22 = await prepareMergedIssue(scene, { number: 22, file: 'b.txt', content: 'issue 22 header\nb line two\nb line three\n', testCommand: storedCmd })
       const merged = await mergePreparedIssue(scene, p22)
       await advanceRemoteDev(scene, [{ file: 'b.txt', content: 'b line one\nb line two\nb line three (target)\n' }])
@@ -1419,7 +1458,6 @@ test('digest command rerun refuses missing resolver, bad digest, resolver failur
         }
       }
       if (mode === 'missing-round-match') {
-        // 清空当前 review round.tests，仅保留 merge.checks 中的 sha256 标识。
         wrapReview(next => { next.rounds.at(-1).tests = [] })
         scene.mergeStore.update(merged.merge.id, next => { next.checks.reused = [{ command: ref, reason: 'stale merge entry' }] })
       } else if (mode === 'bad-native-head') {
@@ -1456,11 +1494,15 @@ test('digest command rerun refuses missing resolver, bad digest, resolver failur
           assert.equal(error.message.includes('WRONG_SECRET_CMD'), false)
           assert.equal(error.message.includes('THROWN_SECRET_DETAIL'), false)
           assert.equal(error.message.includes('NOT_VALID_SECRET_REF'), false)
+          if (malformedRefs[mode]) {
+            assert.equal(error.message.includes(malformedRefs[mode]), false)
+          }
           return true
         },
       )
       assert.equal(spy.shellCommands.length, 0)
-      if (['malformed-ref', 'missing-round-match', 'bad-native-head', 'missing-native-cwd', 'command-digest-mismatch', 'ambiguous-native'].includes(mode)) {
+      assert.equal(scene.rerunCalls.length, 0)
+      if (malformedRefs[mode] || ['missing-round-match', 'bad-native-head', 'missing-native-cwd', 'command-digest-mismatch', 'ambiguous-native'].includes(mode)) {
         assert.equal(resolverCalls, 0)
       }
       assert.equal(scene.candidateStore.list().length, 0)
@@ -1469,21 +1511,306 @@ test('digest command rerun refuses missing resolver, bad digest, resolver failur
   }
 })
 
-test('legacy raw command still reruns directly without invoking resolveTestCommand', async t => {
-  const scene = await setupScene(t, { childNumbers: [22] })
-  const raw = 'printf "LEGACY_22" >> "$HIVE_TRACE"'
-  const p22 = await prepareMergedIssue(scene, { number: 22, file: 'b.txt', content: 'issue 22 header\nb line two\nb line three\n', testCommand: raw })
-  await mergePreparedIssue(scene, p22)
-  const traceBefore = scene.traceCount()
-  await advanceRemoteDev(scene, [{ file: 'b.txt', content: 'b line one\nb line two\nb line three (target)\n' }])
-  const spy = spyShellExec(scene.exec)
+test('legacy raw command reruns through isolated runner without host env or resolveTestCommand, and redacts script/stderr on failure', async t => {
+  await t.test('success-via-isolated-runner', async t => {
+    const scene = await setupScene(t, { childNumbers: [22] })
+    const raw = 'printf "LEGACY_22"'
+    const p22 = await prepareMergedIssue(scene, { number: 22, file: 'b.txt', content: 'issue 22 header\nb line two\nb line three\n', testCommand: raw })
+    await mergePreparedIssue(scene, p22)
+    await advanceRemoteDev(scene, [{ file: 'b.txt', content: 'b line one\nb line two\nb line three (target)\n' }])
+    const spy = spyShellExec(scene.exec)
 
-  const result = await assembleFinalCandidate(assembleArgs(scene, {
-    exec: spy.exec,
-    resolveTestCommand: async () => { throw new Error('must not resolve legacy command') },
-  }))
-  assert.equal(result.created, true)
-  assert.deepEqual(spy.shellCommands, [raw])
-  assert.equal(scene.traceCount(), traceBefore + 'LEGACY_22')
-  assert.equal(result.record.verification.rerun[0].command, raw)
+    const result = await assembleFinalCandidate(assembleArgs(scene, {
+      exec: spy.exec,
+      resolveTestCommand: async () => { throw new Error('must not resolve legacy command') },
+    }))
+    assert.equal(result.created, true)
+    assert.equal(spy.shellCommands.length, 0)
+    assert.deepEqual(scene.rerunCalls.map(call => call.command), [raw])
+    assert.equal(scene.rerunCalls[0].hasEnv, false)
+    assert.equal(scene.rerunCalls[0].options.cwd, scene.rerunCalls[0].realCwd)
+    assert.equal(result.record.verification.rerun[0].command, raw)
+  })
+
+  await t.test('failure-redacts-script-and-stderr', async t => {
+    const scene = await setupScene(t, { childNumbers: [22] })
+    const raw = 'echo SECRET_LEGACY_SCRIPT >&2; exit 9'
+    const expectedRef = digestRefOf(raw)
+    const p22 = await prepareMergedIssue(scene, { number: 22, file: 'b.txt', content: 'issue 22 header\nb line two\nb line three\n', testCommand: raw })
+    await mergePreparedIssue(scene, p22)
+    await advanceRemoteDev(scene, [{ file: 'b.txt', content: 'b line one\nb line two\nb line three (target)\n' }])
+    const spy = spyShellExec(scene.exec)
+
+    await assert.rejects(
+      assembleFinalCandidate(assembleArgs(scene, {
+        exec: spy.exec,
+        runIsolatedTest: async () => {
+          const error = new Error('SECRET_LEGACY_MESSAGE ' + raw)
+          error.code = 9
+          error.stderr = 'SECRET_LEGACY_STDERR'
+          throw error
+        },
+      })),
+      error => {
+        assert.equal(error instanceof FinalCandidateError, true)
+        assert.equal(error.code, 'CHECK_RERUN_FAILED')
+        assert.ok(error.message.includes(expectedRef))
+        assert.ok(error.message.includes('9'))
+        assert.equal(error.message.includes('SECRET_LEGACY_SCRIPT'), false)
+        assert.equal(error.message.includes('SECRET_LEGACY_MESSAGE'), false)
+        assert.equal(error.message.includes('SECRET_LEGACY_STDERR'), false)
+        assert.equal(error.message.includes(raw), false)
+        return true
+      },
+    )
+    assert.equal(spy.shellCommands.length, 0)
+    assert.equal(scene.candidateStore.list().length, 0)
+    assert.equal(scene.finalPrAdapter.calls.create, 0)
+  })
+})
+
+test('isolated rerun refuses sandbox-unavailable, missing runner, and non-zero resolved status without degrading to host shell', async t => {
+  for (const mode of ['sandbox-required', 'missing-runner', 'nonzero-return']) {
+    await t.test(mode, async t => {
+      const scene = await setupScene(t, { childNumbers: [22] })
+      const raw = 'echo SECRET_FALLBACK_TOKEN >&2'
+      const ref = digestRefOf(raw)
+      const p22 = await prepareMergedIssue(scene, { number: 22, file: 'b.txt', content: 'issue 22 header\nb line two\nb line three\n', testCommand: raw })
+      await mergePreparedIssue(scene, p22)
+      await advanceRemoteDev(scene, [{ file: 'b.txt', content: 'b line one\nb line two\nb line three (target)\n' }])
+      const spy = spyShellExec(scene.exec)
+      const runIsolatedTest = mode === 'missing-runner'
+        ? null
+        : mode === 'sandbox-required'
+          ? async () => {
+            const error = new Error('SECRET_SANDBOX_DETAIL')
+            error.code = 'TEST_RERUN_SANDBOX_REQUIRED'
+            error.stderr = 'SECRET_SANDBOX_STDERR'
+            throw error
+          }
+          : async () => ({ code: 3 })
+
+      await assert.rejects(
+        assembleFinalCandidate(assembleArgs(scene, {
+          exec: spy.exec,
+          runIsolatedTest,
+        })),
+        error => {
+          assert.equal(error instanceof FinalCandidateError, true)
+          assert.equal(error.code, mode === 'nonzero-return' ? 'CHECK_RERUN_FAILED' : 'TEST_RERUN_SANDBOX_REQUIRED')
+          assert.ok(error.message.includes(ref))
+          if (mode === 'nonzero-return') assert.ok(error.message.includes('3'))
+          assert.equal(error.message.includes('SECRET_FALLBACK_TOKEN'), false)
+          assert.equal(error.message.includes('SECRET_SANDBOX_DETAIL'), false)
+          assert.equal(error.message.includes('SECRET_SANDBOX_STDERR'), false)
+          return true
+        },
+      )
+      assert.equal(spy.shellCommands.length, 0)
+      assert.equal(scene.candidateStore.list().length, 0)
+      assert.equal(scene.finalPrAdapter.calls.create, 0)
+    })
+  }
+})
+
+test('default real runIsolatedReviewTest runs digest and legacy impact reruns inside a physical isolated trial dir without leaking host env or cross-dir writes', async t => {
+  const prevSecret = process.env.HIVE_TEST_HOST_SECRET
+  process.env.HIVE_TEST_HOST_SECRET = 'MUST_NOT_REACH_SANDBOX'
+  t.after(() => {
+    if (prevSecret === undefined) delete process.env.HIVE_TEST_HOST_SECRET
+    else process.env.HIVE_TEST_HOST_SECRET = prevSecret
+  })
+
+  await t.test('real-digest-pass', async t => {
+    const scene = await setupScene(t, { childNumbers: [22] })
+    const raw22 = 'test -f b.txt && test -z "${HIVE_TEST_HOST_SECRET:-}"'
+    const ref22 = digestRefOf(raw22)
+    const p22 = await prepareMergedIssue(scene, { number: 22, file: 'b.txt', content: 'issue 22 header\nb line two\nb line three\n', testCommand: ref22 })
+    await mergePreparedIssue(scene, p22)
+    await advanceRemoteDev(scene, [{ file: 'b.txt', content: 'b line one\nb line two\nb line three (target)\n' }])
+    const spy = spyShellExec(scene.exec)
+
+    const result = await assembleFinalCandidate(assembleArgs(scene, {
+      exec: spy.exec,
+      runIsolatedTest: undefined,
+      resolveTestCommand: async () => raw22,
+    }))
+    assert.equal(result.created, true)
+    assert.equal(spy.shellCommands.length, 0)
+    assert.equal(result.record.verification.rerun.length, 1)
+    assert.equal(result.record.verification.rerun[0].command, ref22)
+    assert.equal(result.record.verification.rerun[0].exitCode, 0)
+  })
+
+  await t.test('real-legacy-pass', async t => {
+    const scene = await setupScene(t, { childNumbers: [22] })
+    const raw22 = 'test -f b.txt && test -z "${HIVE_TEST_HOST_SECRET:-}"'
+    const p22 = await prepareMergedIssue(scene, { number: 22, file: 'b.txt', content: 'issue 22 header\nb line two\nb line three\n', testCommand: raw22 })
+    await mergePreparedIssue(scene, p22)
+    await advanceRemoteDev(scene, [{ file: 'b.txt', content: 'b line one\nb line two\nb line three (target)\n' }])
+    const spy = spyShellExec(scene.exec)
+
+    const result = await assembleFinalCandidate(assembleArgs(scene, {
+      exec: spy.exec,
+      runIsolatedTest: undefined,
+      resolveTestCommand: async () => { throw new Error('must not resolve legacy command') },
+    }))
+    assert.equal(result.created, true)
+    assert.equal(spy.shellCommands.length, 0)
+    assert.equal(result.record.verification.rerun.length, 1)
+    assert.equal(result.record.verification.rerun[0].command, raw22)
+    assert.equal(result.record.verification.rerun[0].exitCode, 0)
+  })
+
+  await t.test('real-failing-and-cross-dir-write-blocked', async t => {
+    const scene = await setupScene(t, { childNumbers: [22] })
+    const outsideTarget = path.join(fs.realpathSync(scene.fixture.root), 'escaped.txt')
+    const raw = 'echo REAL_SECRET_STDERR >&2; printf ESCAPED > "' + outsideTarget + '"'
+    const ref = digestRefOf(raw)
+    const p22 = await prepareMergedIssue(scene, { number: 22, file: 'b.txt', content: 'issue 22 header\nb line two\nb line three\n', testCommand: raw })
+    await mergePreparedIssue(scene, p22)
+    await advanceRemoteDev(scene, [{ file: 'b.txt', content: 'b line one\nb line two\nb line three (target)\n' }])
+    const spy = spyShellExec(scene.exec)
+
+    await assert.rejects(
+      assembleFinalCandidate(assembleArgs(scene, {
+        exec: spy.exec,
+        runIsolatedTest: undefined,
+      })),
+      error => {
+        assert.equal(error instanceof FinalCandidateError, true)
+        assert.equal(error.code, 'CHECK_RERUN_FAILED')
+        assert.ok(error.message.includes(ref))
+        assert.equal(error.message.includes('REAL_SECRET_STDERR'), false)
+        assert.equal(error.message.includes(outsideTarget), false)
+        assert.equal(error.message.includes(raw), false)
+        return true
+      },
+    )
+    assert.equal(fs.existsSync(outsideTarget), false)
+    assert.equal(spy.shellCommands.length, 0)
+    assert.equal(scene.candidateStore.list().length, 0)
+    assert.equal(scene.finalPrAdapter.calls.create, 0)
+  })
+
+  await t.test('signal-forwarded-and-aborted-timeout-signaled-preserved', async t => {
+    for (const code of ['TEST_RERUN_ABORTED', 'TEST_RERUN_TIMEOUT', 'TEST_RERUN_SIGNALED']) {
+      await t.test(code, async t => {
+        const scene = await setupScene(t, { childNumbers: [22] })
+        const raw = 'echo SECRET_SIGNAL_SCRIPT >&2; sleep 10'
+        const ref = digestRefOf(raw)
+        const p22 = await prepareMergedIssue(scene, { number: 22, file: 'b.txt', content: 'issue 22 header\nb line two\nb line three\n', testCommand: raw })
+        await mergePreparedIssue(scene, p22)
+        await advanceRemoteDev(scene, [{ file: 'b.txt', content: 'b line one\nb line two\nb line three (target)\n' }])
+        const controller = new AbortController()
+        const seen = []
+        const spy = spyShellExec(scene.exec)
+
+        await assert.rejects(
+          assembleFinalCandidate(assembleArgs(scene, {
+            exec: spy.exec,
+            signal: controller.signal,
+            runIsolatedTest: async (command, options) => {
+              seen.push({ command, signal: options?.signal, hasEnv: Object.hasOwn(options ?? {}, 'env') })
+              const error = new Error('SECRET_SIGNAL_ERROR ' + raw)
+              error.code = code
+              error.stderr = 'SECRET_SIGNAL_STDERR'
+              throw error
+            },
+          })),
+          error => {
+            assert.equal(error instanceof FinalCandidateError, true)
+            assert.equal(error.code, code)
+            assert.ok(error.message.includes(ref))
+            assert.equal(error.message.includes('SECRET_SIGNAL_SCRIPT'), false)
+            assert.equal(error.message.includes('SECRET_SIGNAL_ERROR'), false)
+            assert.equal(error.message.includes('SECRET_SIGNAL_STDERR'), false)
+            return true
+          },
+        )
+        assert.equal(seen.length, 1)
+        assert.equal(seen[0].command, raw)
+        assert.equal(seen[0].signal, controller.signal)
+        assert.equal(seen[0].hasEnv, false)
+        assert.equal(spy.shellCommands.length, 0)
+        assert.equal(scene.candidateStore.list().length, 0)
+        assert.equal(scene.finalPrAdapter.calls.create, 0)
+      })
+    }
+  })
+
+  await t.test('real-pre-aborted', async t => {
+    const scene = await setupScene(t, { childNumbers: [22] })
+    const raw = 'echo SECRET_PREABORT >&2; printf SHOULD_NOT_RUN'
+    const ref = digestRefOf(raw)
+    const p22 = await prepareMergedIssue(scene, { number: 22, file: 'b.txt', content: 'issue 22 header\nb line two\nb line three\n', testCommand: raw })
+    await mergePreparedIssue(scene, p22)
+    await advanceRemoteDev(scene, [{ file: 'b.txt', content: 'b line one\nb line two\nb line three (target)\n' }])
+    const controller = new AbortController()
+    controller.abort()
+    const spy = spyShellExec(scene.exec)
+
+    await assert.rejects(
+      assembleFinalCandidate(assembleArgs(scene, {
+        exec: spy.exec,
+        runIsolatedTest: undefined,
+        signal: controller.signal,
+      })),
+      error => {
+        assert.equal(error instanceof FinalCandidateError, true)
+        assert.equal(error.code, 'TEST_RERUN_ABORTED')
+        assert.ok(error.message.includes(ref))
+        assert.equal(error.message.includes('SECRET_PREABORT'), false)
+        assert.equal(error.message.includes('SHOULD_NOT_RUN'), false)
+        return true
+      },
+    )
+    assert.equal(spy.shellCommands.length, 0)
+    assert.equal(scene.candidateStore.list().length, 0)
+    assert.equal(scene.finalPrAdapter.calls.create, 0)
+  })
+
+  await t.test('real-mid-flight-abort', async t => {
+    const scene = await setupScene(t, { childNumbers: [22] })
+    const raw = 'echo SECRET_MIDABORT >&2; /bin/sleep 10'
+    const ref = digestRefOf(raw)
+    const p22 = await prepareMergedIssue(scene, { number: 22, file: 'b.txt', content: 'issue 22 header\nb line two\nb line three\n', testCommand: raw })
+    await mergePreparedIssue(scene, p22)
+    await advanceRemoteDev(scene, [{ file: 'b.txt', content: 'b line one\nb line two\nb line three (target)\n' }])
+    const controller = new AbortController()
+    const spy = spyShellExec(scene.exec)
+    let sawActiveSignal = false
+    let timer = null
+    const startedAt = Date.now()
+
+    try {
+      await assert.rejects(
+        assembleFinalCandidate(assembleArgs(scene, {
+          exec: spy.exec,
+          signal: controller.signal,
+          runIsolatedTest: (command, options) => {
+            sawActiveSignal = options?.signal === controller.signal && controller.signal.aborted === false
+            timer = setTimeout(() => controller.abort(), 80)
+            return runIsolatedReviewTest(command, options)
+          },
+        })),
+        error => {
+          assert.equal(error instanceof FinalCandidateError, true)
+          assert.equal(error.code, 'TEST_RERUN_ABORTED')
+          assert.ok(error.message.includes(ref))
+          assert.equal(error.message.includes('SECRET_MIDABORT'), false)
+          assert.equal(error.message.includes('/bin/sleep'), false)
+          return true
+        },
+      )
+    } finally {
+      if (timer) clearTimeout(timer)
+    }
+    const elapsedMs = Date.now() - startedAt
+    assert.equal(sawActiveSignal, true)
+    assert.ok(elapsedMs < 8000, 'mid-flight abort should stop sleep promptly, took ' + elapsedMs + 'ms')
+    assert.equal(spy.shellCommands.length, 0)
+    assert.equal(scene.candidateStore.list().length, 0)
+    assert.equal(scene.finalPrAdapter.calls.create, 0)
+  })
 })

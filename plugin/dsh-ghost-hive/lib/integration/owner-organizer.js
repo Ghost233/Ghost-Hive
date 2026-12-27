@@ -262,7 +262,7 @@ export async function organizeOwnerIntegration({
       const result = await mergeCandidate({
         space, intake, executionStore, reviewStore, iterationStore, prStore, mergeStore,
         mergeAdapter, conflictStore, actorSessionId: authority.ownerSessionId,
-        reworkStore, evidenceGate, resolveTestCommand, exec, env,
+        reworkStore, evidenceGate, resolveTestCommand, exec, env, signal,
       })
       if (!result || result.settled !== true || result.record?.status !== 'merged' || !COMMIT_RE.test(result.record?.merge?.commit ?? '')) {
         throw new IntegrationMergeError('MERGE_UNVERIFIED', '受保护合入未返回经读回核实的合并提交；保持待核实，不计入已合入。')

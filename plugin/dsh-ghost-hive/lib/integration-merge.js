@@ -10,16 +10,46 @@ import { assessBranchProtection, BranchProtectionError } from './branch-protecti
 import { recordMergeConflict, resubmissionGate } from './merge-conflict.js'
 import { reworkDeliveryGate } from './downstream-rework.js'
 import { testCommandDigest } from './review.js'
+import { runIsolatedReviewTest } from './review/isolated-rerun.js'
 
 const execFileAsync = promisify(execFile)
 const mergeChains = new Map()
 const COMMAND_DIGEST_REF_RE = /^sha256:([0-9a-f]{64})$/
+const SAFE_ERROR_CODE_RE = /^[A-Z0-9_]+$/
+
+function createPhysicalTempDir(prefix, code = 'TRIAL_FAILED') {
+  let root = null
+  try {
+    const tmpRoot = fs.realpathSync(os.tmpdir())
+    root = fs.mkdtempSync(path.join(tmpRoot, prefix))
+    const realRoot = fs.realpathSync(root)
+    const stat = fs.lstatSync(realRoot)
+    if (realRoot !== root || stat.isSymbolicLink() || !stat.isDirectory()) {
+      throw new IntegrationMergeError(code, '无法建立隔离的物理临时目录；拒绝复跑。')
+    }
+    return realRoot
+  } catch (error) {
+    if (root) {
+      try { fs.rmSync(root, { recursive: true, force: true }) } catch {}
+    }
+    if (error instanceof IntegrationMergeError) throw error
+    throw new IntegrationMergeError(code, '无法建立隔离的物理临时目录；拒绝复跑。')
+  }
+}
+
+function formatRerunFailure(error) {
+  const code = error?.code
+  if (typeof code === 'number' && Number.isInteger(code)) return `退出码 ${code}`
+  if (typeof code === 'string' && SAFE_ERROR_CODE_RE.test(code)) return `错误码 ${code}`
+  return '异常'
+}
 
 /** Resolve a digest-referenced test command only through the injected controlled resolver; never store or leak raw scripts. */
 async function resolveVerificationCommand({ resolveTestCommand, review, test }) {
-  const command = String(test?.command ?? '').trim()
+  const rawCommand = typeof test?.command === 'string' ? test.command : String(test?.command ?? '')
+  const command = rawCommand.trim()
   if (command === '') throw new IntegrationMergeError('EVIDENCE_GAP', '审查测试证据缺少可复验的命令；证据不全不合。')
-  if (!command.startsWith('sha256:')) return { command, execCommand: command, isDigestRef: false }
+  if (!/^sha256:/i.test(command)) return { command, execCommand: rawCommand, isDigestRef: false }
   const match = COMMAND_DIGEST_REF_RE.exec(command)
   if (!match) {
     throw new IntegrationMergeError('EVIDENCE_GAP', '审查测试命令摘要标识格式无效（必须为 sha256:<64位小写十六进制>）；复验前拒绝合入。')
@@ -39,7 +69,7 @@ async function resolveVerificationCommand({ resolveTestCommand, review, test }) 
   if (testCommandDigest(resolved) !== match[1]) {
     throw new IntegrationMergeError('EVIDENCE_GAP', `审查测试命令摘要标识 ${command} 与解析返回命令摘要不一致；复验前拒绝合入。`)
   }
-  return { command, execCommand: resolved.trim(), isDigestRef: true }
+  return { command, execCommand: resolved, isDigestRef: true }
 }
 
 export class IntegrationMergeError extends Error {
@@ -340,7 +370,7 @@ export async function mergeExecutionPr({
   mergeStore,
   mergeAdapter,
   exec = execFileAsync,
-  env = process.env,
+  signal = undefined,
   // Optional read-only evidence gate (e.g. #76 reviewEvidenceGate) consulted when the joint tree
   // provides it; it never writes state and never grants merge authority.
   evidenceGate = null,
@@ -605,8 +635,9 @@ export async function mergeExecutionPr({
       // T34: with a conflict ledger wired, probe the refusal for real conflicted files and
       // record the routing decision; the refusal itself is unchanged.
       if (conflictStore) {
-        const probeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ghost-hive-conflict-probe-'))
+        let probeDir = null
         try {
+          probeDir = createPhysicalTempDir('ghost-hive-conflict-probe-', 'CONFLICT_PROBE_FAILED')
           const probe = await mergeAdapter.trialMerge({ ...baseRequest, branch: iteration.branch, candidateCommit, dir: probeDir })
           const conflictedFiles = extractConflictFiles(probe.stderr)
           if (conflictedFiles.length > 0) {
@@ -620,7 +651,7 @@ export async function mergeExecutionPr({
         } catch {
           // The probe only feeds bookkeeping; the refusal below must stand on its own.
         } finally {
-          fs.rmSync(probeDir, { recursive: true, force: true })
+          if (probeDir) fs.rmSync(probeDir, { recursive: true, force: true })
         }
       }
       throw new IntegrationMergeError('CONFLICT_SUSPECTED', `远端报告候选 ${candidateCommit} 与集成分支存在冲突；拒绝合入。`)
@@ -656,7 +687,7 @@ export async function mergeExecutionPr({
       for (const test of round.tests) {
         verificationCommands.push(await resolveVerificationCommand({ resolveTestCommand, review, test }))
       }
-      const trialDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ghost-hive-merge-trial-'))
+      const trialDir = createPhysicalTempDir('ghost-hive-merge-trial-', 'TRIAL_FAILED')
       try {
         const trial = await mergeAdapter.trialMerge({ ...baseRequest, branch: iteration.branch, candidateCommit, dir: trialDir })
         if (!trial.ok || trial.conflict) {
@@ -676,12 +707,11 @@ export async function mergeExecutionPr({
         }
         for (const { command, execCommand, isDigestRef } of verificationCommands) {
           try {
-            const run = await exec('/bin/sh', ['-c', execCommand], { cwd: trialDir, env, timeout: 120_000, maxBuffer: 8 * 1024 * 1024 })
+            const run = await runIsolatedReviewTest(execCommand, { cwd: trialDir, signal })
             rerun.push({ command, exitCode: typeof run?.code === 'number' ? run.code : 0, ranAt: new Date().toISOString(), trialTip: trial.tip })
           } catch (error) {
-            const code = typeof error?.code === 'number' ? error.code : null
-            const detail = isDigestRef ? '' : `（${clip(error?.stderr ?? error?.message ?? error, 200)}）`
-            throw new IntegrationMergeError('CHECK_RERUN_FAILED', `按影响复验失败：\`${command}\` 在实际集成分支 tip ${trial.tip} 上退出码 ${code ?? '异常'}${detail}；拒绝合入。`)
+            const label = isDigestRef ? `\`${command}\`` : '已登记测试命令'
+            throw new IntegrationMergeError('CHECK_RERUN_FAILED', `按影响复验失败：${label} 在实际集成分支 tip ${trial.tip} 上${formatRerunFailure(error)}；拒绝合入。`)
           }
         }
       } finally {

@@ -15,9 +15,18 @@ import { promisify } from 'node:util'
 import { execFile } from 'node:child_process'
 import { allSpaceRepos, repositoryKey } from './multi-repo.js'
 import { probeRequest, readSessionEvents } from './execution.js'
+import { runIsolatedReviewTest } from './review/isolated-rerun.js'
 
 const execFileAsync = promisify(execFile)
 const COMMAND_DIGEST_REF_RE = /^sha256:([0-9a-f]{64})$/
+const SAFE_ERROR_CODE_RE = /^[A-Z0-9_]+$/
+
+function formatRerunFailure(error) {
+  const code = error?.code
+  if (typeof code === 'number' && Number.isInteger(code)) return `退出码 ${code}`
+  if (typeof code === 'string' && SAFE_ERROR_CODE_RE.test(code)) return `错误码 ${code}`
+  return '异常'
+}
 
 export class MergeConflictError extends Error {
   constructor(code, message) {
@@ -611,7 +620,7 @@ async function isAncestor(exec, repo, ancestor, descendant) {
  */
 export async function assertOrdinaryResolution({
   exec = execFileAsync, execution, conflictRecord, priorMerged, newCandidateCommit, tipSha,
-  integrationBranch = null, changedFilesOf = null, priorTests = [], env = process.env,
+  integrationBranch = null, changedFilesOf = null, priorTests = [], signal = undefined,
 }) {
   const worktreePath = execution?.worktreePath
   if (!worktreePath) throw new MergeConflictError('SCENE_MISSING', '执行登记缺少工作树现场，无法核对解决提交。')
@@ -681,22 +690,23 @@ export async function assertOrdinaryResolution({
     // recorded verification command of a previously merged candidate is re-run on the resolved
     // trial tree; a resolution that drops prior work fails here with the real exit code.
     for (const entry of priorTests) {
-      const command = String(entry?.command ?? '').trim()
-      if (command.startsWith('sha256:')) {
+      const rawCommand = typeof entry?.command === 'string' ? entry.command : String(entry?.command ?? '')
+      const command = rawCommand.trim()
+      if (/^sha256:/i.test(command)) {
         const ref = COMMAND_DIGEST_REF_RE.test(command) ? command : 'sha256:（格式无效）'
-        throw new MergeConflictError('PRIOR_TEST_UNRESOLVED', `前序成果复验无法执行：${entry?.issueKey ?? '未知工单'} 仅登记摘要标识 ${ref}，冲突复验无绑定原生命令数据，拒绝交给 shell。`)
+        throw new MergeConflictError('PRIOR_TEST_UNRESOLVED', `前序成果复验无法执行：${entry?.issueKey ?? '未知工单'} 仅登记摘要标识 ${ref}，冲突复验无绑定原生命令数据，拒绝交给隔离复跑执行。`)
       }
     }
     const priorRerun = []
     for (const entry of priorTests) {
-      const command = String(entry?.command ?? '').trim()
+      const rawCommand = typeof entry?.command === 'string' ? entry.command : String(entry?.command ?? '')
+      const command = rawCommand.trim()
       if (command === '') continue
       try {
-        const run = await exec('/bin/sh', ['-c', command], { cwd: trialDir, env, timeout: 120_000, maxBuffer: 8 * 1024 * 1024 })
+        const run = await runIsolatedReviewTest(rawCommand, { cwd: trialDir, signal })
         priorRerun.push({ issueKey: entry.issueKey, command, exitCode: typeof run?.code === 'number' ? run.code : 0 })
       } catch (error) {
-        const code = typeof error?.code === 'number' ? error.code : null
-        throw new MergeConflictError('PRIOR_RERUN_FAILED', `前序成果复验失败：${entry.issueKey} 的已登记验证 \`${command}\` 在解决后的试合并树上退出码 ${code ?? '异常'}；解决提交覆盖了前序成果，拒绝登记。`)
+        throw new MergeConflictError('PRIOR_RERUN_FAILED', `前序成果复验失败：${entry.issueKey} 的已登记验证在解决后的试合并树上${formatRerunFailure(error)}；解决提交覆盖了前序成果，拒绝登记。`)
       }
     }
     return { ok: true, trialTree, preservedPrior, priorRerun }
@@ -705,7 +715,25 @@ export async function assertOrdinaryResolution({
   }
 }
 
-async function fsMkdtemp() { return fs.mkdtempSync(path.join(os.tmpdir(), 'ghost-hive-conflict-trial-')) }
+async function fsMkdtemp() {
+  let root = null
+  try {
+    const tmpRoot = fs.realpathSync(os.tmpdir())
+    root = fs.mkdtempSync(path.join(tmpRoot, 'ghost-hive-conflict-trial-'))
+    const realRoot = fs.realpathSync(root)
+    const stat = fs.lstatSync(realRoot)
+    if (realRoot !== root || stat.isSymbolicLink() || !stat.isDirectory()) {
+      throw new MergeConflictError('TRIAL_FAILED', '无法建立隔离的物理临时目录；拒绝复跑。')
+    }
+    return realRoot
+  } catch (error) {
+    if (root) {
+      try { fs.rmSync(root, { recursive: true, force: true }) } catch {}
+    }
+    if (error instanceof MergeConflictError) throw error
+    throw new MergeConflictError('TRIAL_FAILED', '无法建立隔离的物理临时目录；拒绝复跑。')
+  }
+}
 async function fsRm(dir) { fs.rmSync(dir, { recursive: true, force: true }) }
 
 /**

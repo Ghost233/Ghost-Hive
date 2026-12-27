@@ -4318,6 +4318,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         repairStore: postDeliveryRepairStore,
         mainSettleStore,
         resolveTestCommand: resolveTestCommand(exec),
+        signal: exec.signal,
       })
     },
   }))
@@ -4512,6 +4513,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         exec: execFileAsync,
         env: process.env,
         resolveTestCommand: resolveTestCommand(exec),
+        signal: exec.signal,
       })
       return archiveHostResult(exec, 'merge', result)
     },
