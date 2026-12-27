@@ -64,6 +64,10 @@ test('nested receipts require a successful dispatch for the matching inner call 
   assert.equal(receipt([start]).count, 0)
   assert.equal(receipt([end]).count, 0)
   assert.deepEqual(receipt([start, end, end]), { count: 1, seqs: [7], names: ['hive_exchange'] })
+  const scoped = { ...start, data: { ...data, turn: 1, step: 3 } }
+  const wrong = { ...end, data: { ...end.data, turn: 1, step: 4 } }
+  assert.equal(receipt([scoped, wrong]).count, 0)
+  assert.deepEqual(receipt([scoped, wrong, { ...end, seq: 8 }]).seqs, [8])
 })
 
 test('unpaired, failed, mismatched and stale results cannot suppress recall', () => {
@@ -76,6 +80,24 @@ test('unpaired, failed, mismatched and stale results cannot suppress recall', ()
     [{ ...result, data: { message: { name: 'hive_exchange', isError: false } } }],
   ]) assert.equal(toolReceiptsInRound(events, makeRecord().deliveries[0]).count, 0)
   assert.equal(toolReceiptsInRound([call, result, result], makeRecord().deliveries[0]).count, 1)
+})
+
+test('a conflicting native source or step cannot suppress a handoff recall', () => {
+  const record = makeRecord()
+  const [call, result] = toolPair(6, 'hive_exchange')
+  call.data.step = 3
+  const source = { kind: 'tool', callId: call.data.callId }
+  const plan = (message, step = 3) => planHandoffRecall({ record, intake: makeIntake(),
+    evidence: { ...QUIET, events: [call, { ...result, data: { ...result.data, step, message } }] } })
+  const message = { ...result.data.message, source }
+  assert.equal(plan(message).action, 'skip')
+  for (const invalid of [{ ...source, callId: 'other' }, { ...source, kind: 'user' }]) {
+    assert.equal(plan({ ...message, source: invalid }).action, 'request-requeue')
+  }
+  assert.equal(plan(message, 4).action, 'request-requeue')
+  assert.equal(plan({ ...message, isError: undefined }).action, 'request-requeue')
+  const other = { ...result, data: { ...result.data, step: 4, message } }
+  assert.deepEqual(toolReceiptsInRound([call, other, { ...result, seq: 8 }], record.deliveries[0]).seqs, [8])
 })
 
 test('only a new formal return for this ticket suppresses a missing handoff', () => {

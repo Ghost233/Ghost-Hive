@@ -79,6 +79,11 @@ export function isHandoffReceiptTool(name) {
   return typeof name === 'string' && HANDOFF_RECEIPT_TOOL_NAMES.has(name)
 }
 
+function sameToolStep(call, result) {
+  return (call.turn == null || result.turn == null || call.turn === result.turn)
+    && (call.step == null || result.step == null || call.step === result.step)
+}
+
 /** Successful key-node tool results inside the delivered round (after its user turn, before turn end). */
 export function toolReceiptsInRound(events = [], delivery = null, issueKey = null) {
   const list = Array.isArray(events) ? events : []
@@ -101,10 +106,10 @@ export function toolReceiptsInRound(events = [], delivery = null, issueKey = nul
     }
     if (event.type === 'tool/ptc-dispatch') {
       const start = nested.get(data.subCallId)
-      if (!start || start.seq >= event.seq) continue
+      if (!start || start.seq >= event.seq || !sameToolStep(start.data, data)) continue
+      if (start.data.rootCallId !== data.rootCallId || start.data.name !== data.name || start.data.parentCallId !== data.parentCallId) continue
       nested.delete(data.subCallId)
       if (data.isError !== false || data.error || !isHandoffReceiptTool(data.name)) continue
-      if (start.data.rootCallId !== data.rootCallId || start.data.name !== data.name || start.data.parentCallId !== data.parentCallId) continue
       seqs.push(event.seq)
       names.push(data.name)
       continue
@@ -119,10 +124,11 @@ export function toolReceiptsInRound(events = [], delivery = null, issueKey = nul
     const id = message?.toolCallId ?? data.callId ?? data.toolCallId
     const call = calls.get(id)
     if (!call || call.seq >= event.seq) continue
+    if ([call.data.toolCallId, data.callId, data.toolCallId].some(value => value != null && value !== id)) continue
+    if (message?.source != null && (message.source.kind !== 'tool' || message.source.callId !== id)) continue
+    if (!sameToolStep(call.data, data)) continue
     calls.delete(id)
-    if ([data.callId, data.toolCallId].some(value => value != null && value !== id)) continue
-    if (data.turn != null && call.data.turn != null && data.turn !== call.data.turn) continue
-    if (!message || data.error || data.isError === true || message.isError === true) continue
+    if (data.error || data.isError === true || message?.isError !== false) continue
     const name = call.data.name
     if (name === 'hive_return_task_result') {
       if (!isFreshTaskReturn(call.data.arguments, message, issueKey)) continue
