@@ -481,6 +481,40 @@ test('an invalid wait with a released seat does not suppress checking', async (t
   assert.equal(observer.calls.length, 2)
 })
 
+test('queued release follows the selected seat even when its delivery was registered after selection', async t => {
+  for (const binding of ['late', 'missing', 'foreign', 'replaced', 'new-session', 'new-execution']) {
+    const changed = ['replaced', 'new-session', 'new-execution'].includes(binding)
+    const observer = makeObserver(() => {
+      const next = structuredClone(queued)
+      const seat = next.seats.at(-1)
+      seat.status = 'released'
+      if (binding === 'replaced') seat.id = 'replacement-seat'
+      if (binding === 'new-session') next.sessionId = 'replacement-session'
+      if (binding === 'new-execution') next.id = 'replacement-execution'
+      if (binding !== 'missing') {
+        seat.deliveryId = 'ci'
+        next.deliveries.push({ ...next.deliveries[0], id: 'ci', sessionId: binding === 'foreign' ? 'other' : next.sessionId })
+      }
+      next.deliveries.push({ ...next.deliveries[0], id: 'unrelated' })
+      next.status = 'settled'
+      records[1] = next
+      return aligned()
+    })
+    const { service, records } = createFixture(t, { observer })
+    const queued = records[1]
+    const previous = queued.seats[0]
+    previous.status = 'released'
+    queued.seats.push({ ...previous, id: 'ci-seat', status: 'held', deliveryId: null })
+    await service.scan('manual', { force: true })
+    const entry = service.store.get(queued.issueKey)
+    assert.equal(entry.lastQueuedSkip?.reason, changed ? 'round-changed' : 'seat-released')
+    const expected = binding === 'late' ? 'ci' : changed ? previous.deliveryId : null
+    assert.equal(entry.lastQueuedSkip.deliveryId, expected, binding)
+    assert.equal(entry.checks.length, 0)
+    assert.equal(observer.calls.length, 1)
+  }
+})
+
 test('queued skips distinguish release and pause without overwriting due times or counting an inspection', async t => {
   for (const reason of ['seat-released', 'paused', 'disabled']) {
     let clock = T0

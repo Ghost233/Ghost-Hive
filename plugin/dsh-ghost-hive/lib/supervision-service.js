@@ -724,17 +724,17 @@ export function createSupervisionService({
       }
       tasks.push({ ...task, role: task.role ?? 'executor', record, intake, worktree, entry, events, eventsReadable, review, space, disposition })
     }
-    function recordSkip(task, reason) {
+    function recordSkip(task, reason, deliveryId = task.record.deliveries?.at(-1)?.id ?? null) {
       const { record } = task
       if (disposed || !record.sessionId) return
       try {
         store.recordQueuedSkip(record.issueKey, { reason, origin, selectedAt, at: new Date(now()).toISOString(),
           spaceId: task.intake?.spaceId ?? record.spaceId, sessionId: record.sessionId,
-          deliveryId: record.deliveries?.at(-1)?.id ?? null })
+          deliveryId })
       } catch (error) { logger?.warn?.('dsh-ghost-hive queued skip: ' + error.message) }
     }
     function currentExecutorFor(task, queued = false) {
-      const skip = reason => { if (queued) recordSkip(task, reason); return null }
+      const skip = (reason, deliveryId) => { if (queued) recordSkip(task, reason, deliveryId); return null }
       if (disposed || overallPaused()) return skip('paused')
       if (store.get(task.record.issueKey)?.enabled === false) return skip('disabled')
       if (Array.isArray(options.tasks)) return task
@@ -744,8 +744,12 @@ export function createSupervisionService({
       if (!sameExecutionRound(current.record, task.record)) {
         const seat = task.record.seats?.at(-1)
         const latest = current.record.seats?.at(-1)
-        const released = seat?.id && seat.id === latest?.id && seat.status === 'held' && latest.status === 'released'
-        return skip(released ? 'seat-released' : 'round-changed')
+        const released = current.record.id === task.record.id && current.record.sessionId === task.record.sessionId
+          && seat?.id && seat.id === latest?.id && seat.status === 'held' && latest.status === 'released'
+        if (!released) return skip('round-changed')
+        // A CI seat can be selected before its own delivery is registered.
+        const delivery = current.record.deliveries?.find(d => d.id === latest.deliveryId && d.sessionId === task.record.sessionId)
+        return skip('seat-released', delivery?.id ?? null)
       }
       const space = spaces?.getSpace?.(current.intake.spaceId) ?? null
       if (typeof spaces?.getSpace === 'function' && !space) return skip('target-changed')
