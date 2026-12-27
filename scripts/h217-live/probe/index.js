@@ -129,7 +129,8 @@ export function apply(ctx) {
     }).catch(() => progress('review state unavailable'))
   })
   ctx.tools.guard(exec => {
-    const outside = /^(?:web_|remote_|terminal_|mcp__|cua$|schedule_|archive_|hive_(?:recover_|continue_|configure_|approve_|pause_|unbind_|archive_))/
+    // Delegated children start with approval=never before the child tool guard can run.
+    const outside = /^(?:subagent(?:_fork)?$|web_|remote_|terminal_|mcp__|cua$|schedule_|archive_|hive_(?:recover_|continue_|configure_|approve_|pause_|unbind_|archive_))/
     if (exec.host || exec.arguments?.sandbox_permissions || outside.test(exec.name)) return 'Outside isolated trial'
     if (exec.agent && !['read-only', 'workspace-write'].includes(ctx.permissionPresets.current(exec.agent.session))) return 'Restricted sessions only'
   })

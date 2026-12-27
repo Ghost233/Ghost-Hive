@@ -43,6 +43,32 @@ test('live exit requires an idle acknowledgment before the deadline, even when t
   assert.equal(await run({ ...probe, files: [...probe.files, 'handoff.lock'] }), 1)
 })
 
+test('isolated live guard rejects native delegation before an unapproved child can start', async t => {
+  const { apply } = await import('../../scripts/h217-live/probe/index.js')
+  const root = fs.mkdtempSync('/tmp/hive217-live-')
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  fs.mkdirSync(path.join(root, 'trial'))
+  fs.writeFileSync(path.join(root, 'trial', 'fixture-manifest.json'), '{}')
+  const { H217_ROOT, H217_MODE } = process.env
+  let guard
+  try {
+    process.env.H217_ROOT = path.join(root, 'trial')
+    process.env.H217_MODE = '--live'
+    apply({ on() {}, effect() {}, tools: { guard(fn) { guard = fn } }, permissionPresets: { current: agent => agent.preset } })
+  } finally {
+    for (const [key, value] of Object.entries({ H217_ROOT, H217_MODE })) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+  }
+  const agent = { session: { preset: 'workspace-write' } }
+  for (const name of ['subagent', 'subagent_fork']) {
+    assert.equal(guard({ name, agent }), 'Outside isolated trial')
+  }
+  assert.equal(guard({ name: 'hive_start_issue_review', agent }), undefined)
+  assert.equal(guard({ name: 'bash', agent: { session: {} } }), 'Restricted sessions only')
+})
+
 test('passive observation distinguishes context from queued work without retaining message bodies', async () => {
   const { queueCounts } = await import('../../scripts/h217-live/probe/index.js')
   const notice = { placement: 'context', content: [{ type: 'text', text: 'private message' }] }
