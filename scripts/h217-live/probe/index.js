@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
-import { readSessionEvents } from '../../../plugin/dsh-ghost-hive/lib/execution.js'
+import { readSessionEvents, summarizeTurns } from '../../../plugin/dsh-ghost-hive/lib/execution.js'
 import { nativeWorkQueue } from '../../../plugin/dsh-ghost-hive/lib/reuse/executor-reuse.js'
 import { withoutQueuedDeliveries } from '../../../plugin/dsh-ghost-hive/lib/consult.js'
 import { openSupervisionSessionStore } from '../../../plugin/dsh-ghost-hive/lib/supervision-session.js'
@@ -14,17 +14,44 @@ export function queueCounts({ queue, pendingInput }) {
 
 const idle = row => row.running === false && row.workCount === 0 && row.pendingCount === 0
 
+// Native cold reads have active:false, running:false and queue:null (no readable queue);
+// confirm them only for a subagent with matching parent identity and a completed last turn.
+function coldSubagentIdle(row, state, itemsById) {
+  if (row.origin !== 'subagent' || row.active !== false || state.active !== false || row.turnCompleted !== true) return false
+  if (state.queue !== null || row.workCount !== null || row.pendingCount !== 0) return false
+  if (!Array.isArray(state.pendingInput) || state.pendingInput.length !== 0) return false
+  const item = itemsById.get(row.sessionId)
+  return Boolean(item && item.origin === 'subagent' && item.parentSessionId === row.parentSessionId)
+}
+
 export async function confirmIdle(ctl, summary, manager, current) {
   const ids = new Set(summary.map(row => row.sessionId))
-  if (!manager || !ids.has(manager) || ids.size !== summary.length) return false
+  if (!manager || !ids.has(manager) || ids.size !== summary.length || !current()) return false
   const signal = AbortSignal.timeout(5000)
+  const states = new Map()
   for (const row of summary) {
-    if (!idle(row) || !Number.isSafeInteger(row.seq) || row.seq !== row.cursor) return false
+    if (row.running !== false || !Number.isSafeInteger(row.seq) || row.seq !== row.cursor) return false
     const state = await ctl.state({ sessionId: row.sessionId }, signal)
-    if (!idle({ running: state.running, ...queueCounts(state) }) || state.cursor !== row.cursor) return false
+    if (state.running !== false || state.cursor !== row.cursor || !current()) return false
+    states.set(row.sessionId, state)
   }
   const { items } = await ctl.list({}, signal)
-  return items.every(item => ids.delete(item.sessionId)) && ids.size === 0 && current()
+  const itemsById = new Map(items.map(item => [item.sessionId, item]))
+  if (itemsById.size !== items.length || !items.every(item => ids.delete(item.sessionId)) || ids.size !== 0) return false
+  for (const row of summary) {
+    if (row.origin === 'subagent') {
+      const item = itemsById.get(row.sessionId)
+      if (!item || item.origin !== 'subagent' || typeof row.parentSessionId !== 'string' || !row.parentSessionId
+        || row.parentSessionId === row.sessionId || item.parentSessionId !== row.parentSessionId || !itemsById.has(row.parentSessionId)) return false
+    }
+    const state = states.get(row.sessionId)
+    if (state.active === false || state.queue === null) {
+      if (!coldSubagentIdle(row, state, itemsById)) return false
+    } else if (!idle(row) || !idle({ running: state.running, ...queueCounts(state) })) {
+      return false
+    }
+  }
+  return current()
 }
 
 export function supervisionRecorded(events, spaceId, ledger) {
@@ -61,7 +88,9 @@ export async function observeSessions(ctl, signal) {
       const state = await ctl.state({ sessionId }, signal())
       events.push(...batch.map(event => ({ ...event, sessionId })))
       const calls = batch.filter(e => e.type === 'tool/call').map(e => e.data.name).slice(-8)
-      summary.push({ sessionId, cursor: state.cursor, running: state.running, ...queueCounts(state), last: batch.at(-1)?.type, seq: batch.at(-1)?.seq, calls })
+      const turns = summarizeTurns(batch)
+      const turnCompleted = turns.starts > 0 && turns.ends >= turns.starts && !turns.open && turns.lastEnd?.reason?.kind === 'completed'
+      summary.push({ sessionId, origin: origin ?? null, parentSessionId: parentSessionId ?? null, active: state.active ?? null, cursor: state.cursor, running: state.running, ...queueCounts(state), turnCompleted, last: batch.at(-1)?.type, seq: batch.at(-1)?.seq, calls })
     } catch (error) {
       errors.push({ sessionId, message: String(error?.message ?? error).slice(0, 300) })
     }

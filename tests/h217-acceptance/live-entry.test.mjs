@@ -111,6 +111,72 @@ test('observation continues after single-session read or state failures and retu
   ])
 })
 
+test('confirmIdle cold subagent: requires durable parent, completed turn, cold state, matching double-read cursor and stable generation', async () => {
+  const { confirmIdle, observeSessions } = await import('../../scripts/h217-live/probe/index.js')
+  const completedEvents = () => [
+    { type: 'event', event: { seq: 1, type: 'turn/start', data: { turn: 1 } } },
+    { type: 'event', event: { seq: 2, type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } } },
+  ]
+  const coldState = { active: false, running: false, queue: null, pendingInput: [], cursor: 2 }
+  const baseItems = [
+    { sessionId: 'manager', origin: 'user' },
+    { sessionId: 'child', origin: 'subagent', parentSessionId: 'manager' },
+  ]
+  const makeCtl = ({ items = baseItems, events = completedEvents(), state = coldState } = {}) => ({
+    list: async () => ({ items }),
+    events: async ({ address }) => ({ records: address.childSessionId === 'child' ? events : completedEvents(), hasMore: false }),
+    state: async () => state,
+  })
+  // Ordinary manager row stays on normal queue semantics: give manager a live-like state so it can pass.
+  const normalMgrCtl = (over = {}) => {
+    const c = makeCtl(over)
+    const baseState = c.state
+    c.state = async req => req.sessionId === 'manager'
+      ? { active: true, running: false, queue: [], pendingInput: [], cursor: 2 }
+      : over.state ?? coldState
+    return c
+  }
+  const obs = await observeSessions(normalMgrCtl(), () => AbortSignal.timeout(2000))
+  assert.equal(obs.summary.find(r => r.sessionId === 'child')?.turnCompleted, true)
+  assert.equal(await confirmIdle(normalMgrCtl(), obs.summary, 'manager', () => true), true)
+
+  // Ordinary session in cold state (active=false, queue=null) is rejected.
+  const plainRow = { sessionId: 'manager', running: false, workCount: 0, pendingCount: 0, seq: 2, cursor: 2, active: false }
+  assert.equal(await confirmIdle({ list: async () => ({ items: [plainRow] }), state: async () => coldState }, [plainRow], 'manager', () => true), false)
+
+  const childRow = obs.summary.find(r => r.sessionId === 'child')
+  const managerRow = obs.summary.find(r => r.sessionId === 'manager')
+  const rejects = async (mutate) => {
+    const fixture = mutate()
+    const ctl = normalMgrCtl(fixture)
+    const summary = fixture.summary ?? (await observeSessions(ctl, () => AbortSignal.timeout(2000))).summary
+    assert.equal(await confirmIdle(ctl, summary, 'manager', fixture.current ?? (() => true)), false)
+  }
+  // Missing / invalid / changed parent identity.
+  await rejects(() => ({ summary: [managerRow, { ...childRow, parentSessionId: null }] }))
+  await rejects(() => ({ summary: [managerRow, { ...childRow, parentSessionId: 'child' }] }))
+  await rejects(() => ({ items: [{ sessionId: 'manager' }, { sessionId: 'child', origin: 'subagent' }], summary: [managerRow, childRow] }))
+  await rejects(() => ({ items: [{ sessionId: 'manager' }, { ...baseItems[1], parentSessionId: 'other-parent' }], summary: [managerRow, childRow] }))
+  await rejects(() => ({ items: [baseItems[0]], summary: [managerRow, childRow] }))
+  // Turn not completed: aborted reason, missing reason, or open turn after end.
+  await rejects(() => ({ events: [{ type: 'event', event: { seq: 1, type: 'turn/start', data: { turn: 1 } } }, { type: 'event', event: { seq: 2, type: 'turn/end', data: { turn: 1, reason: { kind: 'aborted' } } } }] }))
+  await rejects(() => ({ events: [{ type: 'event', event: { seq: 1, type: 'turn/start', data: { turn: 1 } } }, { type: 'event', event: { seq: 2, type: 'turn/end', data: { turn: 1 } } }] }))
+  await rejects(() => ({ events: [...completedEvents(), { type: 'event', event: { seq: 3, type: 'turn/start', data: { turn: 2 } } }], state: { ...coldState, cursor: 3 } }))
+  await rejects(() => ({ events: [] }))
+  // Active flag true / active running null / active queue null without cold subagent proof.
+  await rejects(() => ({ state: { ...coldState, active: true } }))
+  await rejects(() => ({ state: { ...coldState, running: null } }))
+  // Pending input.
+  await rejects(() => ({ state: { ...coldState, pendingInput: ['question'] } }))
+  // Cursor or seq mismatch on double read.
+  await rejects(() => ({ state: { ...coldState, cursor: 3 } }))
+  await rejects(() => ({ summary: [managerRow, { ...childRow, seq: 1 }] }))
+  // Generation changes during read or at list check.
+  await rejects(() => { let n = 0; return { current: () => (++n < 3) } })
+  // Partial summary omits a listed session.
+  await rejects(() => ({ summary: [managerRow] }))
+})
+
 test('stop waits for fresh, idle, unchanged sessions including the accepted manager', async () => {
   const { confirmIdle } = await import('../../scripts/h217-live/probe/index.js')
   const row = { sessionId: 'manager', running: false, workCount: 0, pendingCount: 0, seq: 7, cursor: 7 }

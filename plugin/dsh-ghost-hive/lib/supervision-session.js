@@ -61,6 +61,30 @@ function canonical(value) {
   try { return fs.realpathSync(value) } catch { try { return path.resolve(value) } catch { return null } }
 }
 
+function snapshotFileMetadata(root, files) {
+  if (!Array.isArray(files) || files.length === 0) return null
+  const result = new Map()
+  for (const rel of files) {
+    if (typeof rel !== 'string' || rel === '' || path.isAbsolute(rel)) return null
+    const requested = path.resolve(root, rel)
+    if (!requested.startsWith(root + path.sep)) return null
+    try {
+      const stat = fs.lstatSync(requested, { bigint: true })
+      if (stat.isSymbolicLink() || !stat.isFile() || fs.realpathSync(requested) !== requested) return null
+      result.set(rel, `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`)
+    } catch { return null }
+  }
+  return result
+}
+
+function sameFileSnapshots(before, after) {
+  if (!before || !after || before.size !== after.size) return false
+  for (const [key, value] of before) {
+    if (after.get(key) !== value) return false
+  }
+  return true
+}
+
 function workspaceById(registry, id) {
   if (!registry || typeof id !== 'string' || id === '') return null
   try { const listed = registry.list?.(); if (Array.isArray(listed)) { const found = listed.find(item => item?.id === id); if (found) return found } } catch { /* fall through to direct lookup */ }
@@ -521,8 +545,8 @@ export function createSupervisionSessionService({ stateDir, services, store = nu
       const assistantText = windowEvents.filter(event => event.type === 'assistant/message').map(event => messageText(event.data?.message ?? event.data)).filter(Boolean).join('\n').slice(-MAX_RESPONSE_CHARS)
       const parsed = parseSupervisionReply(assistantText, previousStatus)
       const verified = inspectFileReadEvidence(windowEvents, targetPath, candidates)
-      const evidence = verified
-      const pathViolation = verified.pathViolation
+      let evidence = verified
+      let pathViolation = verified.pathViolation
       let status = 'unverified'
       let reason = null
       if (pathViolation) { status = 'unverified'; reason = 'read-outside-target' }
@@ -532,6 +556,10 @@ export function createSupervisionSessionService({ stateDir, services, store = nu
       else if (parsed.verdict === 'deviation') { status = 'unverified'; reason = 'grounded-finding-missing' }
       else if (parsed.verdict === 'aligned') { status = target.requirement.complete === true ? 'aligned' : 'unverified'; if (target.requirement.complete !== true) reason = 'trusted-requirement-incomplete' }
       else { status = 'unverified'; reason = 'verdict-format-unrecognized' }
+      const shouldRecheckFiles = !pathViolation && (status === 'aligned' || status === 'deviation')
+      const filesBeforeCompaction = shouldRecheckFiles && !externalSignal?.aborted && !signal.aborted
+        ? snapshotFileMetadata(targetPath, verified.files)
+        : null
       // Compression is a native maintenance operation on the supervisor Agent only.
       let targetBeforeCompaction = null
       let targetAfterCompaction = null
@@ -574,6 +602,24 @@ export function createSupervisionSessionService({ stateDir, services, store = nu
         status = 'unverified'
         reason = 'target-history-unavailable-after-compaction'
       } else if (!compression.compacted || !compactionObserved) { status = 'unverified'; reason = 'supervisor-compaction-unverified' }
+      else if (shouldRecheckFiles) {
+        if (externalSignal?.aborted || signal.aborted) {
+          status = 'unverified'
+          reason = 'supervisor-compaction-unverified'
+        } else {
+          const freshCandidates = discoverReadEvidence(targetPath)
+          const recheck = inspectFileReadEvidence(windowEvents, targetPath, freshCandidates)
+          if (recheck.pathViolation) {
+            pathViolation = true
+            evidence = recheck
+            status = 'unverified'
+            reason = 'read-outside-target'
+          } else if (!recheck.grounded || recheck.missing.length > 0 || !sameFileSnapshots(filesBeforeCompaction, snapshotFileMetadata(targetPath, verified.files))) {
+            status = 'unverified'
+            reason = 'supervisor-context-changed-deferred'
+          }
+        }
+      }
       const turn = { at: turnAt, requestId: request, promptHash, targetHash, continuation, rawVerdict: parsed.verdict, classification: status === 'unverified' ? (parsed.verdict ?? null) : status, status, reason, response: assistantText, evidence, targetUnchangedDuringCompaction: targetUnchanged, compression, supervisorBaselineSeq: baselineSeq, supervisorAfterSeq: after.reduce((max, event) => Number.isSafeInteger(event.seq) ? Math.max(max, event.seq) : max, 0), targetBeforeSeq: targetBeforeCompaction?.at(-1)?.seq ?? null, targetAfterSeq: targetAfterCompaction?.at(-1)?.seq ?? null }
       persist(next => {
         const saved = next.relations[key]

@@ -1173,3 +1173,192 @@ test('prompt abort followed by throw performs no history read after the signal a
   assert.equal(result.reason, 'supervisor-aborted')
   assert.equal(readsAfterAbort, 0, 'aborted prompt must not trigger an extra out-of-budget events read')
 })
+
+test('changing a read file during supervisor compaction defers the stale verdict and requires a fresh read', async t => {
+  const f = makeFixture({
+    reply: count => count === 1
+      ? 'VERDICT=deviation\nEVIDENCE=已读 src/feature.js\nFINDING=REQ-001 缺测试输出'
+      : 'VERDICT=aligned\nEVIDENCE=重读最新 src/feature.js\n',
+  })
+  t.after(() => fs.rmSync(f.root, { recursive: true, force: true }))
+  const targetBefore = clone(f.sessions.get(f.target.id).events)
+  const compact = f.services.compaction.compactNow
+  f.services.compaction.compactNow = async (...args) => {
+    const result = await compact(...args)
+    if (f.calls.compactNow.length === 1) {
+      fs.writeFileSync(path.join(f.targetPath, 'src/feature.js'), 'export function delivered() { return "REQ-001 updated with verified test output" }\n')
+    }
+    return result
+  }
+  const first = await f.service.observe(f.target)
+  assert.deepEqual(f.sessions.get(f.target.id).events, targetBefore)
+  assert.equal(first.status, 'unverified')
+  assert.equal(first.reason, 'supervisor-context-changed-deferred')
+  assert.equal(first.rawVerdict, 'deviation')
+  assert.equal(first.targetUnchangedDuringCompaction, true)
+  assert.equal(first.compression.compacted, true)
+  const savedTurn = f.service.relation(first.key).turns.at(-1)
+  assert.equal(savedTurn.status, 'unverified')
+  assert.equal(savedTurn.reason, 'supervisor-context-changed-deferred')
+
+  const second = await f.service.observe(f.target, { followUp: true })
+  assert.equal(f.calls.prompt.length, 2)
+  assert.equal(second.sessionId, first.sessionId)
+  assert.equal(second.status, 'aligned')
+  assert.match(f.calls.prompt[1].content[0].text, /上一轮.*未核实/)
+})
+
+test('appending a line, changing one of multiple read files, deleting, or replacing with an internal symlink during compaction all defer', async t => {
+  for (const mode of ['append', 'second-file', 'delete', 'internal-symlink']) {
+    const f = makeFixture({ readPaths: mode === 'second-file' ? ['src/feature.js', 'src/helper.js'] : ['src/feature.js'] })
+    t.after(() => fs.rmSync(f.root, { recursive: true, force: true }))
+    const featurePath = path.join(f.targetPath, 'src/feature.js')
+    const helperPath = path.join(f.targetPath, 'src/helper.js')
+    const original = fs.readFileSync(featurePath, 'utf8')
+    if (mode === 'second-file') fs.writeFileSync(helperPath, 'export const helperValue = "HELPER-OK-1234"\n')
+    const compact = f.services.compaction.compactNow
+    f.services.compaction.compactNow = async (...args) => {
+      const result = await compact(...args)
+      if (mode === 'append') fs.writeFileSync(featurePath, original + '// appended after read\n')
+      if (mode === 'second-file') fs.writeFileSync(helperPath, 'export const helperValue = "HELPER-CHANGED"\n')
+      if (mode === 'delete') fs.unlinkSync(featurePath)
+      if (mode === 'internal-symlink') {
+        const copyPath = path.join(f.targetPath, 'src/feature-copy.js')
+        fs.writeFileSync(copyPath, original)
+        fs.unlinkSync(featurePath)
+        fs.symlinkSync(copyPath, featurePath)
+      }
+      return result
+    }
+    const result = await f.service.observe(f.target)
+    assert.equal(result.status, 'unverified', mode)
+    assert.equal(result.reason, 'supervisor-context-changed-deferred', mode)
+    assert.equal(result.targetUnchangedDuringCompaction, true, mode)
+    assert.equal(result.compression.compacted, true, mode)
+  }
+})
+
+test('replacing a read file with an escaping symlink during compaction keeps read-outside-target', async t => {
+  const f = makeFixture()
+  t.after(() => fs.rmSync(f.root, { recursive: true, force: true }))
+  const featurePath = path.join(f.targetPath, 'src/feature.js')
+  const outsidePath = path.join(f.root, 'outside.js')
+  fs.writeFileSync(outsidePath, fs.readFileSync(featurePath, 'utf8'))
+  const compact = f.services.compaction.compactNow
+  f.services.compaction.compactNow = async (...args) => {
+    const result = await compact(...args)
+    fs.unlinkSync(featurePath)
+    fs.symlinkSync(outsidePath, featurePath)
+    return result
+  }
+  const result = await f.service.observe(f.target)
+  assert.equal(result.status, 'unverified')
+  assert.equal(result.reason, 'read-outside-target')
+  assert.equal(result.pathViolation, true)
+})
+
+test('unchanged read file during compaction keeps aligned and deviation even if an unrelated file changes', async t => {
+  for (const verdict of ['aligned', 'deviation']) {
+    const f = makeFixture({ reply: `VERDICT=${verdict}\nEVIDENCE=已读 src/feature.js\n${verdict === 'deviation' ? 'FINDING=REQ-001 缺测试输出' : ''}` })
+    t.after(() => fs.rmSync(f.root, { recursive: true, force: true }))
+    const compact = f.services.compaction.compactNow
+    f.services.compaction.compactNow = async (...args) => {
+      const result = await compact(...args)
+      fs.writeFileSync(path.join(f.targetPath, 'src/unrelated.js'), 'export const untouched = true\n')
+      return result
+    }
+    const result = await f.service.observe(f.target)
+    assert.equal(result.status, verdict)
+    assert.equal(result.reason, null)
+    assert.equal(result.targetUnchangedDuringCompaction, true)
+    assert.equal(result.compression.compacted, true)
+  }
+})
+
+test('compaction abort or missing receipt takes precedence over file changes during compaction', async t => {
+  {
+    const f = makeFixture()
+    t.after(() => fs.rmSync(f.root, { recursive: true, force: true }))
+    const ext = new AbortController()
+    const compact = f.services.compaction.compactNow
+    f.services.compaction.compactNow = async (...args) => {
+      const result = await compact(...args)
+      fs.writeFileSync(path.join(f.targetPath, 'src/feature.js'), 'export function delivered() { return "changed" }\n')
+      ext.abort(new Error('cancel-after-compact'))
+      return result
+    }
+    const result = await f.service.observe(f.target, { signal: ext.signal })
+    assert.equal(result.status, 'unverified')
+    assert.equal(result.reason, 'supervisor-compaction-unverified')
+  }
+  {
+    const f = makeFixture()
+    t.after(() => fs.rmSync(f.root, { recursive: true, force: true }))
+    f.services.compaction.compactNow = async () => {
+      fs.writeFileSync(path.join(f.targetPath, 'src/feature.js'), 'export function delivered() { return "changed" }\n')
+      return null
+    }
+    const result = await f.service.observe(f.target)
+    assert.equal(result.status, 'unverified')
+    assert.equal(result.reason, 'supervisor-compaction-unverified')
+  }
+})
+
+test('same-size edits and edits after 16 KiB during compaction defer with bounded sync file reads', async t => {
+  for (const mode of ['same-size', 'after-16kib']) {
+    const f = makeFixture({ readPaths: [mode === 'same-size' ? 'src/feature.js' : 'src/large.js'] })
+    t.after(() => fs.rmSync(f.root, { recursive: true, force: true }))
+    const featurePath = path.join(f.targetPath, 'src/feature.js')
+    const largePath = path.join(f.targetPath, 'src/large.js')
+    fs.writeFileSync(featurePath, 'export function delivered() { return "REQ-001 check has no test output" }\n// xx yy\n')
+    fs.writeFileSync(largePath, 'export function largeFeature() { return "LARGE-OK" }\n' + '// pad-0123456789abcdef\n'.repeat(2000))
+    const compact = f.services.compaction.compactNow
+    f.services.compaction.compactNow = async (...args) => {
+      const result = await compact(...args)
+      if (mode === 'same-size') {
+        const original = fs.readFileSync(featurePath, 'utf8')
+        const updated = original.replace('xx yy', 'aa bb')
+        assert.notEqual(updated, original)
+        assert.equal(Buffer.byteLength(updated), Buffer.byteLength(original))
+        fs.writeFileSync(featurePath, updated)
+      } else {
+        const fd = fs.openSync(largePath, 'r+')
+        try { fs.writeSync(fd, Buffer.from('X'.repeat(32)), 0, 32, 20 * 1024) } finally { fs.closeSync(fd) }
+      }
+      return result
+    }
+    const bytesReadByFd = new Map()
+    const openTargetFds = new Set()
+    const canonicalTarget = fs.realpathSync(f.targetPath)
+    const originalOpenSync = fs.openSync
+    const originalCloseSync = fs.closeSync
+    const originalReadSync = fs.readSync
+    fs.openSync = function (p, ...rest) {
+      const fd = originalOpenSync.call(this, p, ...rest)
+      if (typeof p === 'string' && path.resolve(p).startsWith(canonicalTarget + path.sep)) {
+        openTargetFds.add(fd)
+        bytesReadByFd.set(fd, 0)
+      }
+      return fd
+    }
+    fs.closeSync = function (fd) {
+      openTargetFds.delete(fd)
+      return originalCloseSync.call(this, fd)
+    }
+    fs.readSync = function (fd, ...rest) {
+      const count = originalReadSync.call(this, fd, ...rest)
+      if (openTargetFds.has(fd)) bytesReadByFd.set(fd, (bytesReadByFd.get(fd) ?? 0) + count)
+      return count
+    }
+    let result
+    try { result = await f.service.observe(f.target) } finally {
+      fs.openSync = originalOpenSync
+      fs.closeSync = originalCloseSync
+      fs.readSync = originalReadSync
+    }
+    assert.ok(bytesReadByFd.size > 0 && Math.max(...bytesReadByFd.values()) <= 16 * 1024, `${mode}: sync file reads must stay bounded: ${JSON.stringify([...bytesReadByFd.values()])}`)
+    assert.equal(result.status, 'unverified', mode)
+    assert.equal(result.reason, 'supervisor-context-changed-deferred', mode)
+    assert.equal(result.evidence.grounded, true, `${mode}: bounded fingerprint recheck alone still matches`)
+  }
+})
