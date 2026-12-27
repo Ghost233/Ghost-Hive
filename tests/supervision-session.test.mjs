@@ -93,7 +93,7 @@ function makeFixture(options = {}) {
   }
   const services = { sessionController: controller, agents, permissionPresets, compaction, workspaceRegistry: registry, sessions: { get: id => agents.get(id) ?? null } }
   const store = openSupervisionSessionStore(path.join(stateDir, 'supervision-sessions.json'))
-  const service = createSupervisionSessionService({ stateDir, services, store, selection: options.selection ?? SELECTION, timeoutMs: 500, pollMs: 2, now: () => 1000 })
+  const service = createSupervisionSessionService({ stateDir, services, store, selection: options.selection ?? SELECTION, timeoutMs: 500, pollMs: 2, now: options.now ?? (() => 1000) })
   const target = { id: targetId, sessionId: targetId, role: 'executor', workspaceId: workspace.id, path: targetPath, requirement: { source: 'https://github.com/acme-org/service/issues/22', title: 'Deliver the feature', text: 'REQ-001: every delivered check must include a test.', complete: true }, evidenceContext: { issueKey: 'github.com/acme-org/service#22', progress: { status: 'settled' } } }
   return { root, targetPath, stateDir, sessions, agents, workspace, controller, services, store, service, target, calls }
 }
@@ -1361,4 +1361,76 @@ test('same-size edits and edits after 16 KiB during compaction defer with bounde
     assert.equal(result.reason, 'supervisor-context-changed-deferred', mode)
     assert.equal(result.evidence.grounded, true, `${mode}: bounded fingerprint recheck alone still matches`)
   }
+})
+
+test('compaction budget expiry is recorded as timeout and the completed window stays recoverable without re-prompting', async t => {
+  const f = makeFixture()
+  t.after(() => fs.rmSync(f.root, { recursive: true, force: true }))
+  const nativeCompact = f.services.compaction.compactNow
+  let compactAttempts = 0
+  f.services.compaction.compactNow = (agent, signal) => new Promise((resolve, reject) => {
+    compactAttempts += 1
+    const timer = setTimeout(() => {
+      reject(new Error('unexpected compaction completion after budget'))
+    }, 2000)
+    signal?.addEventListener('abort', () => { clearTimeout(timer); reject(new Error('compaction aborted')) }, { once: true })
+  })
+  const key = 'executor:' + f.target.id + '@' + fs.realpathSync(f.targetPath)
+  const timedOut = await f.service.observe(f.target, { timeoutMs: 400, pollMs: 2 })
+  assert.equal(timedOut.status, 'timeout')
+  assert.equal(timedOut.reason, 'supervisor-turn-timeout')
+  assert.equal(timedOut.compression?.compacted, false)
+  assert.equal(compactAttempts, 1, 'timeout happened inside supervisor compaction, after the prompt window had already ended')
+  const saved = f.service.relation(key).turns.at(-1)
+  assert.equal(saved.status, 'timeout')
+  assert.equal(saved.reason, 'supervisor-turn-timeout')
+  assert.equal(f.calls.prompt.length, 1)
+
+  f.services.compaction.compactNow = nativeCompact
+  const recovered = await f.service.observe(f.target, { timeoutMs: 500, pollMs: 2 })
+  assert.equal(recovered.status, 'deviation')
+  assert.equal(f.calls.prompt.length, 1, 'recovering a completed window after compaction timeout must not resend the prompt')
+  assert.equal(f.calls.compactNow.length, 1, 'recovery compacts only the supervisor session after a fresh verified pass')
+})
+
+test('unfinished prior window under context change cannot defer forever and times out without reprompt or forced turn end', async t => {
+  let clock = 1_000_000
+  const f = makeFixture({ now: () => clock })
+  t.after(() => fs.rmSync(f.root, { recursive: true, force: true }))
+  f.controller.prompt = async request => {
+    f.calls.prompt.push(clone(request))
+    const session = f.sessions.get(request.sessionId)
+    session.events.push(
+      { seq: 1, type: 'turn/start', data: { turn: 1 } },
+      { seq: 2, type: 'user/message', data: { role: 'user', source: { kind: 'user', rpcId: request.requestId }, content: request.content } },
+    )
+    return { accepted: true }
+  }
+  const key = 'executor:' + f.target.id + '@' + fs.realpathSync(f.targetPath)
+  const first = await f.service.observe(f.target, { timeoutMs: 20, pollMs: 2 })
+  assert.equal(first.reason, 'supervisor-turn-timeout')
+  const changed = { ...f.target, requirement: { ...f.target.requirement, text: f.target.requirement.text + ' 新增验收要求。' } }
+
+  clock += 5
+  const deferred1 = await f.service.observe(changed, { timeoutMs: 30, pollMs: 2 })
+  assert.equal(deferred1.status, 'unverified')
+  assert.equal(deferred1.reason, 'supervisor-context-changed-deferred')
+  clock += 15
+  const deferred2 = await f.service.observe(changed, { timeoutMs: 30, pollMs: 2 })
+  assert.equal(deferred2.reason, 'supervisor-context-changed-deferred', 'within the bounded grace the old unfinished window still defers safely')
+  assert.equal(f.calls.prompt.length, 1)
+
+  clock += 20
+  const expired = await f.service.observe(changed, { timeoutMs: 30, pollMs: 2 })
+  assert.notEqual(expired.reason, 'supervisor-context-changed-deferred', 'an endlessly unfinished old window must stop deferring after its grace budget')
+  assert.equal(expired.reason, 'supervisor-turn-timeout')
+  assert.equal(expired.prompted, false)
+  assert.equal(f.calls.prompt.length, 1, 'never resend while the old window is still open')
+  assert.ok(!f.sessions.get('supervisor-1').events.some(event => event.type === 'turn/end'), 'never force-terminate the old native turn')
+  assert.equal(f.service.relation(key).turns.at(-1).reason, 'supervisor-turn-timeout')
+
+  clock += 500
+  const again = await f.service.observe(changed, { timeoutMs: 30, pollMs: 2 })
+  assert.equal(again.reason, 'supervisor-turn-timeout', 'later patrols must not re-enter indefinite deferral')
+  assert.equal(f.calls.prompt.length, 1)
 })

@@ -434,14 +434,21 @@ export function createSupervisionSessionService({ stateDir, services, store = nu
           // Match the native prior window first. An ended turn closes as an
           // unadopted terminal record (outside recovery reasons) so the next
           // observe can send a fresh requestId; an unfinished/unproven window
-          // keeps its pending recovery marker and is never re-delivered.
+          // keeps its pending recovery marker and is never re-delivered, but
+          // context-change deferral is bounded so a stuck window cannot defer forever.
+          const endedPrior = priorWindow.endIndex >= 0
+          const contextDeferSince = Number.isSafeInteger(prior.contextDeferSince) ? prior.contextDeferSince : now()
+          const graceExpired = !endedPrior && now() - contextDeferSince >= turnTimeoutMs
           recordWindow({
-            reason: priorWindow.endIndex >= 0 ? 'supervisor-context-changed-deferred' : 'supervisor-turn-pending',
+            ...(graceExpired ? { status: 'timeout' } : {}),
+            reason: endedPrior ? 'supervisor-context-changed-deferred' : graceExpired ? 'supervisor-turn-timeout' : 'supervisor-turn-pending',
             promptHash: prior.promptHash ?? promptHash,
             targetHash: prior.targetHash ?? targetHash,
             promptAccepted: true,
+            ...(!endedPrior ? { contextDeferSince } : {}),
             supervisorAfterSeq: Math.max(priorWindow.afterSeq, prior.supervisorAfterSeq ?? baselineSeq),
           })
+          if (graceExpired) return { status: 'timeout', reason: 'supervisor-turn-timeout', sessionId, reused: !created, at, prompted: false }
           return { status: 'unverified', reason: 'supervisor-context-changed-deferred', sessionId, reused: !created, at, prompted: false }
         }
         const candidate = findRequestWindow(before, { requestId: prior.requestId, baselineSeq: prior.supervisorBaselineSeq, promptHash: prior.promptHash ?? null, allowTurnStart: prior.promptAccepted === true })
@@ -590,7 +597,10 @@ export function createSupervisionSessionService({ stateDir, services, store = nu
       // appended work while the supervisor's own context was compacted.
       const targetUnchanged = beforeSnapshot === null || targetAfterCompaction === null
         ? null : targetBeforeCompaction.length === targetAfterCompaction.length && beforeSnapshot === JSON.stringify(targetAfterCompaction)
-      if (targetUnchanged === false) {
+      if (!externalSignal?.aborted && (timeoutSignal.aborted || signal.aborted)) {
+        status = 'timeout'
+        reason = 'supervisor-turn-timeout'
+      } else if (targetUnchanged === false) {
         const count = targetBeforeCompaction.length
         const advanced = targetAfterCompaction.length > count
           && beforeSnapshot === JSON.stringify(targetAfterCompaction.slice(0, count))

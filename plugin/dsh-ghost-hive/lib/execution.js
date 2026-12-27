@@ -37,24 +37,37 @@ function eventEntries(page) {
 }
 
 /** Read the durable Session log through the native cold-safe history API, oldest first, bounded. */
-export async function readSessionEvents(sessionController, sessionId, signal, { maxMessages = 500, parentSessionId } = {}) {
+export async function readSessionEvents(sessionController, sessionId, signal, { maxMessages = 500, parentSessionId, strict = false } = {}) {
   const address = parentSessionId === undefined ? { kind: 'session', sessionId }
     : { kind: 'subagent', parentSessionId, childSessionId: sessionId, mode: 'unknown' }
   const events = []
   let beforeSeq
   let previousFirst = null
+  let hasMore = false
   for (let page = 0; page < MAX_EVENT_PAGES; page += 1) {
     const request = { address, maxMessages }
     if (beforeSeq !== undefined) request.beforeSeq = beforeSeq
     const result = await sessionController.events(request, signal)
+    hasMore = Boolean(result?.hasMore)
     const entries = eventEntries(result)
     events.unshift(...entries)
-    if (!result?.hasMore || entries.length === 0) break
+    if (strict && previousFirst !== null && entries.some(entry => entry.seq >= previousFirst)) {
+      throw Error(`Incomplete session events for ${sessionId}: pagination cursor not advancing, cross-page boundary overlap (entry seq >= ${previousFirst})`)
+    }
+    if (!hasMore) break
+    if (entries.length === 0) {
+      if (strict) throw Error(`Incomplete session events for ${sessionId}: empty page with hasMore=true`)
+      break
+    }
     const first = entries[0].seq
-    if (previousFirst !== null && first >= previousFirst) break
+    if (previousFirst !== null && first >= previousFirst) {
+      if (strict) throw Error(`Incomplete session events for ${sessionId}: pagination cursor not advancing (${first} >= ${previousFirst})`)
+      break
+    }
     previousFirst = first
     beforeSeq = first
   }
+  if (strict && hasMore) throw Error(`Incomplete session events for ${sessionId}: pagination page limit reached with hasMore=true`)
   return events
 }
 

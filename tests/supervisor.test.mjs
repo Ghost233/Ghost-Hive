@@ -3,7 +3,8 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { openSupervisorStore, superviseIssue, progressSnapshot, diffProgress, buildSupervisionEvidence, buildSupervisionPrompt, supervisionTriggers, semanticFindings, fallbackTargets, consecutiveIncomplete, parseSupervisionSuggestions, verifySuggestions, declaredDependencies, FALLBACK_INTERVAL_MS, LONG_RUN_MS, assessStall, noGainRepeats, buildStallCorrection, stallFindings, stopAutomaticAdvance, reviewIsActive, analyzeStallConfirmation, STALL_CORRECTION_AFTER, STALL_ANALYSIS_AFTER } from '../plugin/dsh-ghost-hive/lib/supervisor.js'
+import { openSupervisorStore, superviseIssue, superviseNativeIssue, summarizeSupervisionStatus, progressSnapshot, diffProgress, buildSupervisionEvidence, buildSupervisionPrompt, supervisionTriggers, semanticFindings, fallbackTargets, consecutiveIncomplete, parseSupervisionSuggestions, verifySuggestions, declaredDependencies, FALLBACK_INTERVAL_MS, LONG_RUN_MS, assessStall, noGainRepeats, buildStallCorrection, stallFindings, stopAutomaticAdvance, reviewIsActive, analyzeStallConfirmation, STALL_CORRECTION_AFTER, STALL_ANALYSIS_AFTER } from '../plugin/dsh-ghost-hive/lib/supervisor.js'
+import { createSupervisionSessionService, openSupervisionSessionStore, buildManagedSupervisionTarget } from '../plugin/dsh-ghost-hive/lib/supervision-session.js'
 import { buildInboxSnapshot } from '../plugin/dsh-ghost-hive/lib/inbox.js'
 import { supervisionEvents } from '../plugin/dsh-ghost-hive/lib/events.js'
 import { createSupervisionService } from '../plugin/dsh-ghost-hive/lib/supervision-service.js'
@@ -1069,4 +1070,294 @@ test('other unverified reasons and other statuses with a listed reason still rec
     assert.equal(entry.checks.at(-1).status, 'unavailable')
     assert.equal(entry.interruptions.filter(item => item.status === 'open').length, 1, JSON.stringify(observed))
   }
+})
+
+function makeRealNativeHarness(t, options = {}) {
+  const root = tempRoot(t)
+  const targetPath = fs.realpathSync(root) + '/worktree'
+  fs.mkdirSync(path.join(targetPath, 'src'), { recursive: true })
+  fs.writeFileSync(path.join(targetPath, 'src/feature.js'), 'export function delivered() { return "REQ-001 check has no test output" }\n')
+  const targetSessionId = 'exec-session'
+  const workspace = { id: 'ws-exec', path: targetPath, sessionIds: [targetSessionId] }
+  const registry = { list: () => [workspace], get: id => id === workspace.id ? workspace : null }
+  const sessions = new Map([[targetSessionId, { id: targetSessionId, events: [
+    { seq: 1, type: 'turn/start', data: {} },
+    { seq: 2, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'target work' }] } } },
+    { seq: 3, type: 'turn/end', data: {} },
+  ] }]])
+  const agents = new Map([[targetSessionId, { id: targetSessionId, status: 'idle', session: { id: targetSessionId } }]])
+  const calls = { create: 0, prompt: 0, compact: 0 }
+  let clock = Date.now()
+  const append = (session, type, data = {}) => { session.events.push({ seq: (session.events.at(-1)?.seq ?? 0) + 1, type, data }) }
+  const finishTurnEvents = (session, request) => {
+    const src = fs.readFileSync(path.join(targetPath, 'src/feature.js'), 'utf8')
+    append(session, 'tool/call', { callId: 'read-' + request.requestId, name: 'read', arguments: { file_path: 'src/feature.js' } })
+    append(session, 'tool/result', { callId: 'read-' + request.requestId, message: { content: [{ type: 'text', text: src }] } })
+    append(session, 'assistant/message', { message: { content: [{ type: 'text', text: 'VERDICT=deviation\nEVIDENCE=已读 src/feature.js\nFINDING=REQ-001 缺少测试输出。' }] } })
+    append(session, 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+  }
+  const controller = {
+    async create() {
+      calls.create += 1
+      const id = 'supervisor-' + calls.create
+      workspace.sessionIds.push(id)
+      sessions.set(id, { id, events: [] })
+      agents.set(id, { id, status: 'idle', session: { id } })
+      return { sessionId: id }
+    },
+    async selectModel(request) { return { selected: { provider: request.provider, model: request.model } } },
+    async events({ address }) {
+      return { records: sessions.get(address.sessionId).events.map(event => ({ type: 'event', event: JSON.parse(JSON.stringify(event)) })), hasMore: false }
+    },
+    async prompt(request, signal) {
+      calls.prompt += 1
+      const session = sessions.get(request.sessionId)
+      const agent = agents.get(request.sessionId)
+      append(session, 'turn/start', { turn: 1 })
+      append(session, 'user/message', { role: 'user', source: { kind: 'user', rpcId: request.requestId }, content: request.content })
+      if (options.behavior === 'hang') { agent.status = 'running'; return { accepted: true } }
+      if (options.behavior === 'caller-wait') {
+        agent.status = 'running'
+        return new Promise((resolve, reject) => {
+          signal.addEventListener('abort', () => reject(signal.reason ?? new Error('aborted')), { once: true })
+        })
+      }
+      finishTurnEvents(session, request)
+      return { accepted: true }
+    },
+  }
+  const compaction = {
+    async compactNow(agent, signal) {
+      calls.compact += 1
+      if (options.compactHang) {
+        return new Promise((resolve, reject) => {
+          const timer = setTimeout(() => resolve({ compactionId: 'late' }), 2000)
+          signal?.addEventListener('abort', () => { clearTimeout(timer); reject(new Error('compaction aborted')) }, { once: true })
+        })
+      }
+      const session = sessions.get(agent.session.id)
+      const startSeq = (session.events.at(-1)?.seq ?? 0) + 1
+      session.events.push({ seq: startSeq, type: 'compaction/start', data: {} }, { seq: startSeq + 1, type: 'compaction/summary', data: { text: 'supervisor summary' } }, { seq: startSeq + 2, type: 'compaction/end', data: {} })
+      return { compactionId: 'c' + calls.compact, startSeq, summarySeq: startSeq + 1, endSeq: startSeq + 2, summary: [], shadowedSeqs: [], shadowedTokenCount: 0 }
+    },
+  }
+  const services = { sessionController: controller, agents, permissionPresets: { set() {} }, compaction, workspaceRegistry: registry, sessions: { get: id => agents.get(id) ?? null } }
+  const stateDir = path.join(root, 'session-state')
+  const sessionService = createSupervisionSessionService({
+    stateDir, services, store: openSupervisionSessionStore(path.join(stateDir, 'sessions.json')),
+    selection: { provider: 'local-qwen4', model: 'qwen4-supervision' }, timeoutMs: 500, pollMs: 2, now: () => clock,
+  })
+  const record = {
+    id: 'execution-1', spaceId: 'space-1', repoKey: 'github.com/acme-org/service', number: 22, issueKey: ISSUE_KEY, status: 'running',
+    seats: [{ id: 'seat-1', status: 'held', acquiredAt: '2026-12-21T10:00:00.000Z' }],
+    sessions: [{ sessionId: targetSessionId, reason: 'initial', workspaceId: workspace.id }],
+    sessionId: targetSessionId, originalSessionId: targetSessionId, worktreePath: targetPath,
+    branch: 'issue/22', baseCommit: 'a'.repeat(40),
+    deliveries: [{ id: 'delivery-1', sessionId: targetSessionId, status: 'accepted', endKind: null, endSeq: null }],
+    compaction: { count: 0 }, tests: [], lastError: null,
+  }
+  const intake = { id: 'intake-1', spaceId: 'space-1', repoKey: record.repoKey, number: 22, url: 'https://github.com/acme-org/service/issues/22', title: 'Deliver the feature', issueState: 'OPEN', bodyExcerpt: 'REQ-001: every delivered check must include a test.', bodyTruncated: false }
+  const worktree = { repoKey: record.repoKey, number: 22, path: targetPath, branch: record.branch, baseCommit: record.baseCommit, initialization: { status: 'done' } }
+  const target = buildManagedSupervisionTarget({ record, intake, worktree, workspaceRegistry: registry }).target
+  const supervisorStore = openSupervisorStore(path.join(root, 'supervisor-state', 'supervision.json'))
+  const selection = { provider: 'local-qwen4', model: 'qwen4-supervision' }
+  const runIssue = (overrides = {}) => superviseNativeIssue({
+    record, intake, config: { enabled: true, ...selection, timeoutMs: overrides.timeoutMs ?? 80 },
+    store: supervisorStore, observer: overrides.observer ?? sessionService, targetInput: { target: overrides.target ?? target },
+    supervisionSelection: selection, nextDueAt: Date.now() + 60_000, now: () => new Date().toISOString(),
+    ...(overrides.signal ? { signal: overrides.signal } : {}),
+  })
+  const relationKey = 'executor:' + target.id + '@' + target.path
+  const finishHangingTurn = () => {
+    const supAgent = [...agents.values()].find(item => item.id.startsWith('supervisor-'))
+    const session = sessions.get(supAgent.id)
+    const base = session.events.at(-1)?.seq ?? 0
+    session.events.push(
+      { seq: base + 1, type: 'tool/call', data: { callId: 'late-read', name: 'read', arguments: { file_path: 'src/feature.js' } } },
+      { seq: base + 2, type: 'tool/result', data: { callId: 'late-read', message: { content: [{ type: 'text', text: fs.readFileSync(path.join(targetPath, 'src/feature.js'), 'utf8') }] } } },
+      { seq: base + 3, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'VERDICT=deviation\nEVIDENCE=src/feature.js\nFINDING=REQ-001 仍缺测试输出。' }] } } },
+      { seq: base + 4, type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } },
+    )
+    supAgent.status = 'idle'
+  }
+  return {
+    root, targetPath, record, intake, worktree, target, workspace, registry, controller, services, sessionService,
+    supervisorStore, runIssue, calls, agents, sessions, relationKey, finishHangingTurn,
+    advanceClock: ms => { clock += ms },
+    status: () => summarizeSupervisionStatus({ hasService: true, enabled: true, ...selection, entries: supervisorStore.list(), managedIssueKeys: [ISSUE_KEY] }),
+  }
+}
+
+test('superviseNativeIssue distinguishes outer budget timeout from caller cancellation with the real native session', async t => {
+  const timeoutCase = makeRealNativeHarness(t, { behavior: 'hang' })
+  const timedOut = await timeoutCase.runIssue({ timeoutMs: 60 })
+  assert.equal(timedOut.ok, false)
+  assert.equal(timedOut.native.reason, 'supervisor-turn-timeout')
+  assert.equal(timedOut.error.code, 'timeout')
+  assert.equal(timedOut.error.reason, 'supervisor-turn-timeout')
+  const savedEntry = timeoutCase.supervisorStore.get(ISSUE_KEY)
+  assert.equal(savedEntry.lastError.code, 'timeout')
+  assert.equal(savedEntry.checks.at(-1).error.code, 'timeout')
+  assert.equal(savedEntry.interruptions.filter(item => item.status === 'open').length, 1)
+  const relation = timeoutCase.sessionService.relation(timeoutCase.relationKey)
+  assert.equal(relation.turns.at(-1).reason, 'supervisor-turn-timeout')
+  assert.equal(relation.turns.at(-1).status, 'timeout')
+
+  const cancelCase = makeRealNativeHarness(t, { behavior: 'caller-wait' })
+  const caller = new AbortController()
+  const abortTimer = setTimeout(() => caller.abort(new Error('caller cancelled')), 25)
+  t.after(() => clearTimeout(abortTimer))
+  const cancelled = await cancelCase.runIssue({ timeoutMs: 2000, signal: caller.signal })
+  assert.equal(cancelled.native.reason, 'supervisor-aborted')
+  assert.equal(cancelled.error.code, 'aborted', 'caller cancellation must not be reported as model timeout: ' + JSON.stringify(cancelled.error))
+  assert.equal(cancelCase.calls.prompt, 1)
+
+  const preAbort = new AbortController()
+  preAbort.abort(new Error('already cancelled'))
+  const preCancelled = await cancelCase.runIssue({ timeoutMs: 2000, signal: preAbort.signal })
+  assert.equal(preCancelled.native.reason, 'supervisor-aborted')
+  assert.equal(preCancelled.error.code, 'aborted')
+  assert.equal(cancelCase.calls.prompt, 1, 'already-aborted caller signal never prompts')
+})
+
+test('superviseNativeIssue keeps supervisor-busy deferred without repeat prompts, overwritten errors or false offline, then recovers the old window', async t => {
+  const onlineBusy = makeRealNativeHarness(t)
+  const first = await onlineBusy.runIssue({ timeoutMs: 200 })
+  assert.equal(first.status, 'online')
+  const supAgentId = [...onlineBusy.agents.keys()].find(id => id.startsWith('supervisor-'))
+  onlineBusy.agents.get(supAgentId).status = 'running'
+  const createAfterFirst = onlineBusy.calls.create
+  const promptAfterFirst = onlineBusy.calls.prompt
+  const busy = await onlineBusy.runIssue({ timeoutMs: 200 })
+  assert.equal(busy.deferred, true, JSON.stringify(busy))
+  assert.equal(busy.native.reason, 'supervisor-busy')
+  assert.equal(onlineBusy.calls.create, createAfterFirst)
+  assert.equal(onlineBusy.calls.prompt, promptAfterFirst)
+  const onlineEntry = onlineBusy.supervisorStore.get(ISSUE_KEY)
+  assert.equal(onlineEntry.status, 'online')
+  assert.equal(onlineEntry.checks.at(-1).status, 'deferred')
+  assert.equal(onlineEntry.checks.at(-1).reason, 'supervisor-busy')
+  assert.equal(onlineEntry.interruptions.filter(item => item.status === 'open').length, 0)
+  assert.equal(onlineBusy.status().status, 'online', 'a busy supervisor must never be projected as offline service')
+
+  const ce2 = makeRealNativeHarness(t, { behavior: 'hang' })
+  const r1 = await ce2.runIssue({ timeoutMs: 60 })
+  assert.equal(r1.native.reason, 'supervisor-turn-timeout')
+  const beforeChecks = ce2.supervisorStore.get(ISSUE_KEY).checks.length
+  const r2 = await ce2.runIssue({ timeoutMs: 200 })
+  assert.equal(r2.native.reason, 'supervisor-busy')
+  assert.equal(r2.deferred, true)
+  assert.equal(ce2.calls.create, 1, 'busy never creates another supervisor session')
+  assert.equal(ce2.calls.prompt, 1, 'busy never resends the prompt')
+  const ce2Entry = ce2.supervisorStore.get(ISSUE_KEY)
+  assert.equal(ce2Entry.lastError.code, 'timeout', 'busy must not overwrite the previous timeout error')
+  assert.equal(ce2Entry.checks.length, beforeChecks + 1)
+  assert.equal(ce2Entry.checks.at(-1).status, 'deferred')
+  assert.equal(ce2Entry.interruptions.filter(item => item.status === 'open').length, 1)
+
+  ce2.finishHangingTurn()
+  const recovered = await ce2.runIssue({ timeoutMs: 500 })
+  assert.equal(recovered.status, 'online', JSON.stringify(recovered))
+  assert.equal(ce2.calls.prompt, 1, 'checking the completed old window reuses its result without a new prompt')
+  assert.equal(ce2.supervisorStore.get(ISSUE_KEY).interruptions.filter(item => item.status === 'open').length, 0)
+})
+
+test('superviseNativeIssue records supervision-turn-in-flight as deferred rather than offline failure', async t => {
+  const f = makeRealNativeHarness(t)
+  await f.runIssue({ timeoutMs: 200 })
+  const r = await f.runIssue({ timeoutMs: 200, observer: { observe: async () => ({ status: 'unavailable', reason: 'supervision-turn-in-flight', prompted: false }) } })
+  assert.equal(r.deferred, true, JSON.stringify(r))
+  const entry = f.supervisorStore.get(ISSUE_KEY)
+  assert.equal(entry.status, 'online')
+  assert.equal(entry.checks.at(-1).status, 'deferred')
+  assert.equal(entry.checks.at(-1).reason, 'supervision-turn-in-flight')
+  assert.equal(f.status().status, 'online')
+})
+
+test('superviseNativeIssue reports compaction budget expiry as timeout rather than generic unverified failure', async t => {
+  const f = makeRealNativeHarness(t, { compactHang: true })
+  const result = await f.runIssue({ timeoutMs: 250 })
+  assert.equal(f.calls.compact, 1)
+  assert.equal(result.native.reason, 'supervisor-turn-timeout')
+  assert.equal(result.error.code, 'timeout')
+  const entry = f.supervisorStore.get(ISSUE_KEY)
+  assert.equal(entry.status, 'unavailable')
+  assert.equal(entry.checks.at(-1).error.code, 'timeout')
+  assert.equal(entry.interruptions.filter(item => item.status === 'open').length, 1)
+  const turn = f.sessionService.relation(f.relationKey).turns.at(-1)
+  assert.equal(turn.status, 'timeout')
+  assert.equal(turn.reason, 'supervisor-turn-timeout')
+  assert.equal(f.calls.prompt, 1)
+})
+
+test('native context-change deferral of an endlessly unfinished window ends in explicit timeout without clearing prior failures', async t => {
+  const f = makeRealNativeHarness(t, { behavior: 'hang' })
+  await f.runIssue({ timeoutMs: 20 })
+  assert.equal(f.calls.prompt, 1)
+  assert.equal(f.supervisorStore.get(ISSUE_KEY).lastError.code, 'timeout')
+  const priorFailureChecks = f.supervisorStore.get(ISSUE_KEY).checks.filter(check => check.status === 'unavailable').length
+  for (const [id, agent] of f.agents) if (id.startsWith('supervisor-')) agent.status = 'idle'
+  const changedTarget = { ...f.target, requirement: { ...f.target.requirement, text: f.target.requirement.text + ' 变更后的需求。' } }
+
+  f.advanceClock(5)
+  const deferred1 = await f.runIssue({ timeoutMs: 40, target: changedTarget })
+  assert.equal(deferred1.deferred, true, JSON.stringify(deferred1))
+  assert.equal(deferred1.reason, 'supervisor-context-changed-deferred')
+  assert.equal(f.supervisorStore.get(ISSUE_KEY).lastError.code, 'timeout', 'deferral keeps the prior timeout error')
+  assert.equal(f.supervisorStore.get(ISSUE_KEY).checks.filter(check => check.status === 'unavailable').length, priorFailureChecks, 'deferral never clears or duplicates prior failure checks')
+  f.advanceClock(20)
+  const deferred2 = await f.runIssue({ timeoutMs: 40, target: changedTarget })
+  assert.equal(deferred2.deferred, true)
+
+  f.advanceClock(25)
+  const expired = await f.runIssue({ timeoutMs: 40, target: changedTarget })
+  assert.notEqual(expired.deferred, true, 'unbounded deferral must terminate in an explicit result')
+  assert.equal(expired.native?.reason ?? expired.error?.reason, 'supervisor-turn-timeout')
+  assert.equal(expired.error?.code, 'timeout')
+  const entry = f.supervisorStore.get(ISSUE_KEY)
+  assert.equal(entry.status, 'unavailable')
+  assert.ok(entry.checks.filter(check => check.status === 'unavailable').length >= priorFailureChecks + 1, 'prior timeout failure check remains in history')
+  assert.ok(entry.checks.some(check => check.status === 'deferred'), 'earlier deferral checks remain recorded')
+  assert.equal(f.calls.prompt, 1, 'no fresh prompt while old window is unfinished')
+  const supAgent = [...f.agents.values()].find(item => item.id.startsWith('supervisor-'))
+  assert.ok(!f.sessions.get(supAgent.id).events.some(event => event.type === 'turn/end'), 'old native turn is not force-terminated')
+})
+
+test('native scan entry through createSupervisionService distinguishes timeout, busy deferral and post-completion old-window verification', async t => {
+  const f = makeRealNativeHarness(t, { behavior: 'hang' })
+  const timers = { setTimeout: () => ({ unref() {} }), clearTimeout() {} }
+  const service = createSupervisionService({
+    stateDir: path.join(f.root, 'scan-state'),
+    intakeStore: { listTakeovers: () => [f.intake] },
+    executionStore: { list: () => [f.record], getById: () => f.record, getByIssue: () => f.record, update() {} },
+    worktreeStore: { getByIssue: () => f.worktree },
+    nativeServices: { workspaceRegistry: f.registry },
+    supervisionSessions: f.sessionService,
+    config: { enabled: true, provider: 'local-qwen4', model: 'qwen4-supervision', timeoutMs: 80 },
+    timers,
+    now: () => Date.parse('2026-12-21T12:00:00.000Z'),
+  })
+  t.after(() => service.dispose())
+  const scan = () => service.scan('manual', { issueKeys: [ISSUE_KEY], force: true, immediate: true })
+
+  const s1 = await scan()
+  assert.equal(s1.checked.length, 1, JSON.stringify(s1))
+  assert.equal(s1.checked[0].native.reason, 'supervisor-turn-timeout')
+  assert.equal(service.store.get(ISSUE_KEY).checks.at(-1).error.code, 'timeout')
+  assert.equal(f.sessionService.relation(f.relationKey).turns.at(-1).reason, 'supervisor-turn-timeout')
+  assert.equal(service.store.get(ISSUE_KEY).interruptions.filter(item => item.status === 'open').length, 1)
+
+  const s2 = await scan()
+  assert.equal(s2.checked[0].reason, 'supervisor-busy', JSON.stringify(s2.checked[0]))
+  assert.equal(s2.checked[0].native.reason, 'supervisor-busy')
+  assert.equal(f.calls.create, 1)
+  assert.equal(f.calls.prompt, 1)
+  assert.equal(service.store.get(ISSUE_KEY).lastError.code, 'timeout')
+  assert.equal(service.store.get(ISSUE_KEY).checks.at(-1).status, 'deferred')
+
+  f.finishHangingTurn()
+  const s3 = await scan()
+  assert.equal(s3.checked[0].status, 'online', JSON.stringify(s3.checked[0]))
+  assert.equal(f.calls.prompt, 1, 'scan 3 verifies the ended old window without prompting again')
+  assert.equal(service.store.get(ISSUE_KEY).interruptions.filter(item => item.status === 'open').length, 0)
 })

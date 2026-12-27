@@ -1085,6 +1085,8 @@ const COMPACTION_TARGET_DEFER_REASONS = new Set([
   'target-tests-changed',
   'supervisor-context-changed-deferred',
 ])
+// A busy or already-running supervisor session is not an outage: defer the slot without overwriting status or lastError.
+const BUSY_DEFER_REASONS = new Set(['supervisor-busy', 'supervision-turn-in-flight'])
 
 /**
  * Run one on-demand supervision check for a managed issue through the Host's
@@ -1177,7 +1179,11 @@ export async function superviseIssue({
   if (useNative) {
     let observed
     try {
-      observed = await observer.observe(targetInput.target, { timeoutMs, signal: requestSignal })
+      // Only caller cancellation is an external abort signal. The session observer
+      // enforces its own turn budget from timeoutMs, so outer budget expiry is
+      // reported as supervisor-turn-timeout rather than supervisor-aborted.
+      const observeSignal = signal ?? new AbortController().signal
+      observed = await observer.observe(targetInput.target, { timeoutMs, signal: observeSignal })
     } catch (caught) {
       const classified = classifyLlmError(caught, { timedOut: timeoutSignal.aborted, callerAborted: Boolean(signal?.aborted) })
       return fail({ ...classified, at })
@@ -1193,9 +1199,10 @@ export async function superviseIssue({
     if (observed.status !== 'deviation' && observed.status !== 'aligned') {
       const reason = typeof observed.reason === 'string' ? observed.reason : ''
       const code = reason === 'supervisor-turn-timeout' ? 'timeout'
+        : reason === 'supervisor-aborted' || signal?.aborted ? 'aborted'
         : observed.status === 'unreadable' ? 'unreadable'
         : /busy|in-flight/.test(reason) ? 'supervision-busy' : 'supervision-unverified'
-      if (observed.status === 'unverified' && COMPACTION_TARGET_DEFER_REASONS.has(reason)) {
+      if ((observed.status === 'unverified' && COMPACTION_TARGET_DEFER_REASONS.has(reason)) || BUSY_DEFER_REASONS.has(reason)) {
         store.recordDeferral(issueKey, { at, reason, selection, nextDueAt })
         return {
           ok: false, status: 'unavailable', deferred: true, error: null, reason, checkedAt: at,
@@ -1204,7 +1211,7 @@ export async function superviseIssue({
           interruption: entry.interruption ?? null, stall, native,
         }
       }
-      return { ...fail({ code, message: ERROR_HINTS[code], reason: reason || null, at }), native }
+      return { ...fail({ code, message: code === 'aborted' ? '监督调用已被取消。' : ERROR_HINTS[code], reason: reason || null, at }), native }
     }
     if (!isNonEmptyString(observed.response)) return { ...fail({ code: 'invalid-response', message: ERROR_HINTS['invalid-response'], at }), native }
     advice = observed.response

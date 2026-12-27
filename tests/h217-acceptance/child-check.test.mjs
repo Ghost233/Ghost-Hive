@@ -230,3 +230,101 @@ test('isolated real DSH host: parallel native subagents, observeSessions address
   assert.equal(report.negativeAddressing.ordinaryAsSubagentRejected, true)
   assert.equal(report.negativeAddressing.missingParentThrows, true)
 })
+
+test('strict readSessionEvents rejects 30000-event page-cap truncation (25000 read, hasMore) while default keeps legacy bound', async () => {
+  const { readSessionEvents } = await import('../../plugin/dsh-ghost-hive/lib/execution.js')
+  const all = Array.from({ length: 30000 }, (_, i) => ({ seq: i + 1, type: 'message' }))
+  const ctl = {
+    events: async ({ maxMessages, beforeSeq }) => {
+      const end = beforeSeq === undefined ? all.length : beforeSeq - 1
+      const start = Math.max(0, end - maxMessages)
+      return { records: all.slice(start, end).map(event => ({ type: 'event', event })), hasMore: start > 0 }
+    },
+  }
+  const legacy = await readSessionEvents(ctl, 's', sig())
+  assert.equal(legacy.length, 25000)
+  assert.equal(legacy[0].seq, 5001)
+  assert.equal(legacy.at(-1).seq, 30000)
+  await assert.rejects(readSessionEvents(ctl, 's', sig(), { strict: true }), /hasMore|分页上限/)
+})
+
+test('strict readSessionEvents rejects empty pages with hasMore and non-advancing or forward cursors', async () => {
+  const { readSessionEvents } = await import('../../plugin/dsh-ghost-hive/lib/execution.js')
+  const wrap = (seqs, hasMore = true) => ({ records: seqs.map(seq => ({ type: 'event', event: { seq, type: 'message' } })), hasMore })
+  const cases = [
+    [wrap([10, 11]), wrap([], true)],
+    [wrap([5, 6]), wrap([5, 6])],
+    [wrap([5, 6]), wrap([7, 8])],
+  ]
+  for (const pages of cases) {
+    let calls = 0
+    const ctl = { events: async () => pages[Math.min(calls++, pages.length - 1)] }
+    await assert.rejects(readSessionEvents(ctl, 's', sig(), { strict: true }), /hasMore|cursor not advancing/)
+    // Legacy contract: empty page stops quietly with collected events; cursor guard stops without throwing.
+    calls = 0
+    const legacy = await readSessionEvents(ctl, 's', sig())
+    assert.ok(Array.isArray(legacy) && legacy.length >= pages[0].records.length)
+  }
+})
+
+test('strict readSessionEvents validates cross-page boundary on the last hasMore=false page', async () => {
+  const { readSessionEvents } = await import('../../plugin/dsh-ghost-hive/lib/execution.js')
+  const wrap = (seqs, hasMore) => ({ records: seqs.map(seq => ({ type: 'event', event: { seq, type: 'message' } })), hasMore })
+  for (const lastPage of [wrap([3, 4], false), wrap([1, 2, 3], false), wrap([4, 5], false)]) {
+    const pages = [wrap([3, 4], true), lastPage]
+    let calls = 0
+    const ctl = { events: async () => pages[Math.min(calls++, pages.length - 1)] }
+    await assert.rejects(readSessionEvents(ctl, 's', sig(), { strict: true }), /boundary|cursor/)
+    calls = 0
+    assert.equal((await readSessionEvents(ctl, 's', sig())).length, 2 + lastPage.records.length)
+  }
+  for (const lastPage of [wrap([1, 2], false), wrap([], false)]) {
+    const pages = [wrap([3, 4], true), lastPage]
+    let calls = 0
+    const ctl = { events: async ({ beforeSeq }) => {
+      if (calls === 1) assert.equal(beforeSeq, 3)
+      return pages[Math.min(calls++, pages.length - 1)]
+    } }
+    const got = await readSessionEvents(ctl, 's', sig(), { strict: true })
+    assert.deepEqual(got.map(e => e.seq), lastPage.records.length ? [1, 2, 3, 4] : [3, 4])
+  }
+})
+
+test('observeSessions collects strictly so incomplete child pages land in errors and never in summary or events', async () => {
+  const items = [
+    { sessionId: 'manager' },
+    { sessionId: 'child', origin: 'subagent', parentSessionId: 'manager' },
+  ]
+  const stateById = {
+    manager: { active: true, running: false, queue: [], pendingInput: [], cursor: 1 },
+    child: { active: false, running: false, queue: null, pendingInput: [], cursor: 50000 },
+  }
+  const cases = [
+    // 50 pages of 500 events each, still hasMore after cap.
+    (_, beforeSeq) => {
+      const end = beforeSeq === undefined ? 30000 : beforeSeq - 1
+      const start = end - 499
+      return { records: Array.from({ length: 500 }, (_, i) => ({ type: 'event', event: { seq: start + i, type: 'turn/end' } })), hasMore: start > 1 }
+    },
+    // Empty page claiming more follows.
+    (_, beforeSeq) => beforeSeq === undefined
+      ? { records: [{ type: 'event', event: { seq: 100, type: 'turn/end' } }], hasMore: true }
+      : { records: [], hasMore: true },
+    // Cursor stuck at same first seq.
+    (_, beforeSeq) => ({ records: [{ type: 'event', event: { seq: beforeSeq ?? 10, type: 'turn/end' } }], hasMore: true }),
+  ]
+  for (const pageFn of cases) {
+    const ctl = makeFakeHostController({
+      items,
+      eventPages: (id, beforeSeq) => id === 'child'
+        ? pageFn(id, beforeSeq)
+        : { records: [{ type: 'event', event: { seq: 1, type: 'turn/end' } }], hasMore: false },
+      stateById,
+    })
+    const obs = await observeSessions(ctl, sig)
+    assert.deepEqual(obs.errors.map(e => e.sessionId), ['child'])
+    assert.match(obs.errors[0].message, /hasMore|cursor not advancing/)
+    assert.deepEqual(obs.summary.map(r => r.sessionId), ['manager'])
+    assert.deepEqual(obs.events.map(e => e.sessionId), ['manager'])
+  }
+})

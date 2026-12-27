@@ -17,7 +17,7 @@ const idle = row => row.running === false && row.workCount === 0 && row.pendingC
 // Native cold reads have active:false, running:false and queue:null (no readable queue);
 // confirm them only for a subagent with matching parent identity and a completed last turn.
 function coldSubagentIdle(row, state, itemsById) {
-  if (row.origin !== 'subagent' || row.active !== false || state.active !== false || row.turnCompleted !== true) return false
+  if (row.origin !== 'subagent' || row.active !== false || state.active !== false || row.turnCompleted !== true || row.tailIdle !== true) return false
   if (state.queue !== null || row.workCount !== null || row.pendingCount !== 0) return false
   if (!Array.isArray(state.pendingInput) || state.pendingInput.length !== 0) return false
   const item = itemsById.get(row.sessionId)
@@ -84,13 +84,15 @@ export async function observeSessions(ctl, signal) {
   for (const { sessionId, origin, parentSessionId } of rows) {
     if (origin === 'subagent' && !parentSessionId) throw Error('Missing subagent parent address')
     try {
-      const batch = await readSessionEvents(ctl, sessionId, signal(), origin === 'subagent' ? { parentSessionId } : {})
+      const batch = await readSessionEvents(ctl, sessionId, signal(), { ...(origin === 'subagent' ? { parentSessionId } : {}), strict: true })
       const state = await ctl.state({ sessionId }, signal())
       events.push(...batch.map(event => ({ ...event, sessionId })))
       const calls = batch.filter(e => e.type === 'tool/call').map(e => e.data.name).slice(-8)
       const turns = summarizeTurns(batch)
       const turnCompleted = turns.starts > 0 && turns.ends >= turns.starts && !turns.open && turns.lastEnd?.reason?.kind === 'completed'
-      summary.push({ sessionId, origin: origin ?? null, parentSessionId: parentSessionId ?? null, active: state.active ?? null, cursor: state.cursor, running: state.running, ...queueCounts(state), turnCompleted, last: batch.at(-1)?.type, seq: batch.at(-1)?.seq, calls })
+      const tailIdle = turns.lastEnd != null && !batch.some(e => e.seq > turns.lastEnd.seq
+        && (e.type === 'user/message' || (e.type === 'agent/inbox/spliced' && Array.isArray(e.data?.inserted) && e.data.inserted.length > 0)))
+      summary.push({ sessionId, origin: origin ?? null, parentSessionId: parentSessionId ?? null, active: state.active ?? null, cursor: state.cursor, running: state.running, ...queueCounts(state), turnCompleted, tailIdle, last: batch.at(-1)?.type, seq: batch.at(-1)?.seq, calls })
     } catch (error) {
       errors.push({ sessionId, message: String(error?.message ?? error).slice(0, 300) })
     }

@@ -265,3 +265,54 @@ test('summarizeSupervisionStatus skips deferred checks and keeps the last effect
   assert.equal(offlineStore.get(key).checks.at(-1).status, 'deferred')
   assert.deepEqual(offlineView(), recoveredBefore, 'deferral after recovery must keep the last-check-recovered summary')
 })
+
+test('busy and in-flight supervision results defer without reporting false offline or overwriting a timeout error', async t => {
+  const root = tempRoot(t)
+  const key = 'acme-org/service#77'
+  const selection = { provider: 'p', model: 'm' }
+  const record = { issueKey: key, repoKey: 'acme-org/service', number: 77, status: 'running', deliveries: [] }
+  const intake = { issueKey: key, repoKey: 'acme-org/service', number: 77, bodyExcerpt: 'REQ-1' }
+  const store = openSupervisorStore(path.join(root, 'busy-supervision.json'))
+  await superviseIssue({
+    record, intake, config: { enabled: true },
+    observer: { observe: async () => ({ status: 'aligned', rawVerdict: 'aligned', findings: [], response: 'VERDICT=aligned', evidence: { found: ['src/a.js'], missing: [] } }) },
+    targetInput: { target: { id: key } },
+    store, llm: null, supervisionSelection: selection, now: () => '2026-12-22T14:00:00.000Z',
+  })
+  const view = () => summarizeSupervisionStatus({ provider: 'p', model: 'm', entries: [store.get(key)], managedIssueKeys: [key] })
+  assert.equal(view().status, 'online')
+  for (const [index, reason] of ['supervisor-busy', 'supervision-turn-in-flight'].entries()) {
+    const result = await superviseIssue({
+      record, intake, config: { enabled: true },
+      observer: { observe: async () => ({ status: 'unavailable', reason, sessionId: 'supervisor-1' }) },
+      targetInput: { target: { id: key } },
+      store, llm: null, supervisionSelection: selection, now: () => '2026-12-22T14:01:0' + index + '.000Z',
+    })
+    assert.equal(result.deferred, true, reason)
+    assert.equal(store.get(key).status, 'online')
+    assert.equal(store.get(key).checks.at(-1).status, 'deferred')
+    assert.equal(view().status, 'online')
+    assert.equal(view().lastError, null)
+    assert.equal(view().openInterruptions.length, 0)
+  }
+
+  await superviseIssue({
+    record, intake, config: { enabled: true },
+    observer: { observe: async () => ({ status: 'unavailable', reason: 'supervisor-turn-timeout' }) },
+    targetInput: { target: { id: key } },
+    store, llm: null, supervisionSelection: selection, now: () => '2026-12-22T14:02:00.000Z',
+  })
+  assert.equal(view().status, 'offline', 'a genuine turn timeout failure keeps the confirmed unavailable/offline contract')
+  await superviseIssue({
+    record, intake, config: { enabled: true },
+    observer: { observe: async () => ({ status: 'unavailable', reason: 'supervisor-busy' }) },
+    targetInput: { target: { id: key } },
+    store, llm: null, supervisionSelection: selection, now: () => '2026-12-22T14:03:00.000Z',
+  })
+  const afterBusy = store.get(key)
+  assert.equal(afterBusy.lastError.code, 'timeout')
+  assert.equal(afterBusy.checks.at(-1).status, 'deferred')
+  assert.equal(afterBusy.checks.at(-1).reason, 'supervisor-busy')
+  assert.equal(afterBusy.checks.at(-2).error.code, 'timeout')
+  assert.equal(afterBusy.interruptions.filter(item => item.status === 'open').length, 1)
+})

@@ -327,7 +327,7 @@ async function makeProbeHarness(t, mode) {
     root, manifest, acks, remote,
     runTimeout: () => timeoutFns[0](),
     runInterval: () => intervalFns[0](),
-    seqs, failEvents, failState, runningIds, listErrors,
+    seqs, failEvents, failState, runningIds, listErrors, ctl,
     observedPath: path.join(root, 'observed.json'),
     partialPath: path.join(root, 'observation-partial.json'),
     promptCount: () => promptCount,
@@ -460,4 +460,103 @@ test('host preflight rejects partial observation without writing complete snapsh
   assert.deepEqual(h.acks, [])
   assert.deepEqual(JSON.parse(fs.readFileSync(h.partialPath, 'utf8')).errors,
     [{ sessionId: 'child', message: 'state down for child' }])
+})
+
+test('confirmIdle cold subagent checks real tail events after last turn/end for user/message or unhandled inbox insertion', async () => {
+  const { confirmIdle, observeSessions } = await import('../../scripts/h217-live/probe/index.js')
+  const completed = () => [
+    { type: 'event', event: { seq: 1, type: 'turn/start', data: { turn: 1 } } },
+    { type: 'event', event: { seq: 2, type: 'user/message', data: { role: 'user', content: [{ type: 'text', text: '本轮输入' }] } } },
+    { type: 'event', event: { seq: 3, type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } } },
+  ]
+  const build = (extra) => {
+    const events = [...completed(), ...extra.map(e => ({ type: 'event', event: e }))]
+    const cursor = events.at(-1).event.seq
+    const childState = { active: false, running: false, queue: null, pendingInput: [], cursor }
+    const items = [{ sessionId: 'manager', origin: 'user' }, { sessionId: 'child', origin: 'subagent', parentSessionId: 'manager' }]
+    const ctl = {
+      list: async () => ({ items }),
+      events: async ({ address }) => ({ records: address.childSessionId === 'child' ? events : [{ type: 'event', event: { seq: 1, type: 'turn/end' } }], hasMore: false }),
+      state: async ({ sessionId }) => sessionId === 'manager'
+        ? { active: true, running: false, queue: [], pendingInput: [], cursor: 1 }
+        : childState,
+    }
+    return ctl
+  }
+  for (const goodTail of [
+    [],
+    [{ seq: 4, type: 'session/title', data: { title: '子会话' } }, { seq: 5, type: 'agent/inbox/spliced', data: { inserted: [], removed: [1] } }],
+  ]) {
+    const ctl = build(goodTail)
+    const obs = await observeSessions(ctl, () => AbortSignal.timeout(2000))
+    assert.deepEqual(obs.errors, [])
+    const child = obs.summary.find(r => r.sessionId === 'child')
+    assert.equal(child.turnCompleted, true)
+    assert.equal(child.tailIdle, true)
+    assert.equal(await confirmIdle(ctl, obs.summary, 'manager', () => true), true)
+  }
+  for (const badTail of [
+    [{ seq: 4, type: 'user/message', data: { role: 'user', content: [{ type: 'text', text: '交办后追加' }] } }],
+    [{ seq: 4, type: 'agent/inbox/spliced', data: { inserted: [{ role: 'user', content: [{ type: 'text', text: '未处理 inbox' }] }] } }],
+  ]) {
+    const ctl = build(badTail)
+    const obs = await observeSessions(ctl, () => AbortSignal.timeout(2000))
+    assert.deepEqual(obs.errors, [])
+    const child = obs.summary.find(r => r.sessionId === 'child')
+    assert.equal(child.turnCompleted, true)
+    assert.equal(child.tailIdle, false)
+    assert.equal(await confirmIdle(ctl, obs.summary, 'manager', () => true), false)
+  }
+})
+
+test('live rounds on incomplete pagination keep last snapshot, write partial errors, and never send idle ack', async t => {
+  const h = await makeProbeHarness(t, '--live')
+  await h.runTimeout()
+  await h.runInterval()
+  const snapBefore = fs.readFileSync(h.observedPath, 'utf8')
+  const eventsBefore = fs.readFileSync(h.manifest.nativeEventsPath, 'utf8')
+  const acksBefore = [...h.acks]
+  fs.writeFileSync(path.join(h.root, 'stop'), '')
+
+  const normalEvents = h.ctl.events
+  const badPages = [
+    // Child log has 30000 events; 50 pages of 500 returns 25000 with hasMore still true.
+    async ({ address, beforeSeq, maxMessages }) => {
+      const id = address.sessionId ?? address.childSessionId
+      if (id !== 'child') return normalEvents({ address, beforeSeq, maxMessages })
+      const end = beforeSeq === undefined ? 30000 : beforeSeq - 1
+      const start = Math.max(1, end - maxMessages + 1)
+      const seqs = []
+      for (let s = start; s <= end; s++) seqs.push(s)
+      return { records: seqs.map(seq => ({ type: 'event', event: { seq, type: 'message' } })), hasMore: start > 1 }
+    },
+    // First page ok, second page empty with hasMore: true.
+    async ({ address, beforeSeq, maxMessages }) => {
+      const id = address.sessionId ?? address.childSessionId
+      if (id !== 'child') return normalEvents({ address, beforeSeq, maxMessages })
+      if (beforeSeq === undefined) return { records: [{ type: 'event', event: { seq: 9, type: 'message' } }], hasMore: true }
+      return { records: [], hasMore: true }
+    },
+    // Cursor does not advance backwards.
+    async ({ address, beforeSeq, maxMessages }) => {
+      const id = address.sessionId ?? address.childSessionId
+      if (id !== 'child') return normalEvents({ address, beforeSeq, maxMessages })
+      const seq = beforeSeq ?? 5
+      return { records: [{ type: 'event', event: { seq, type: 'message' } }], hasMore: true }
+    },
+  ]
+  for (const bad of badPages) {
+    h.ctl.events = bad
+    await h.runInterval()
+    assert.equal(fs.readFileSync(h.observedPath, 'utf8'), snapBefore)
+    assert.equal(fs.readFileSync(h.manifest.nativeEventsPath, 'utf8'), eventsBefore)
+    assert.deepEqual(h.acks, acksBefore)
+    assert.ok(fs.existsSync(h.partialPath))
+    const partial = JSON.parse(fs.readFileSync(h.partialPath, 'utf8'))
+    assert.ok(partial.errors.some(e => e.sessionId === 'child'))
+  }
+  h.ctl.events = normalEvents
+  await h.runInterval()
+  assert.equal(fs.existsSync(h.partialPath), false)
+  assert.deepEqual(h.acks, ['S'])
 })

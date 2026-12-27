@@ -52,6 +52,31 @@ function harness() {
   return { root, store, ctx, repoDir, call: (method, ...args) => HiveRemoteService.prototype[method].call(ctx, ...args) }
 }
 
+function installFakeGh(t, { login = null } = {}) {
+  const binDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-hive-fake-gh-'))
+  const logPath = path.join(binDir, 'calls.log')
+  fs.writeFileSync(path.join(binDir, 'gh'), [
+    '#!/bin/sh',
+    `printf '%s\\n' "$*" >> "${logPath}"`,
+    '[ "$*" = "api --hostname github.com user --jq .login" ] || exit 2',
+    login === null ? 'exit 1' : `printf '%s\\n' '${login}'`,
+    '',
+  ].join('\n'))
+  fs.chmodSync(path.join(binDir, 'gh'), 0o755)
+  const previousPath = process.env.PATH
+  process.env.PATH = `${binDir}${path.delimiter}${previousPath ?? ''}`
+  t.after(() => {
+    if (previousPath === undefined) delete process.env.PATH
+    else process.env.PATH = previousPath
+    fs.rmSync(binDir, { recursive: true, force: true })
+  })
+  return {
+    calls() {
+      return fs.existsSync(logPath) ? fs.readFileSync(logPath, 'utf8').trim().split('\n').filter(Boolean) : []
+    },
+  }
+}
+
 test('HiveRemoteService exposes valid plain-JS Remote markers for Gateway source-mode discovery', () => {
   const markers = remoteMethods(Object.create(HiveRemoteService.prototype))
   assert.deepEqual(markers.map(m => m.method), ['inspectionHistory', 'inspectionSession', 'inspectionTargets', 'inspectionSetTargetPaused', 'inspectionCheckNow', 'snapshot', 'inspectWorkspace', 'branches', 'createSpace', 'updateSpace', 'managerChat', 'managerHandoverStatus', 'managerHandover', 'managerConfigure', 'managerBrief', 'managerOldSession', 'managerResultArrive', 'managerResults', 'managerResultDeliver', 'managerRecover', 'managerRecoverSession', 'managerRecoveryStatus', 'ownerHandoverStatus', 'ownerHandover', 'ownerConfigure', 'ownerBrief', 'ownerOldSession', 'ownerConsultations', 'ownerRecover', 'ownerRecoverSession', 'ownerRecoveryStatus', 'deleteSpace', 'enableMultiRepo', 'bindWorkspace', 'setRepoDescriptionInitOnBind', 'updateRepository', 'board', 'capacity', 'setCapacityDefault', 'setCapacityOverride', 'setReviewCapacityDefault', 'setReviewCapacityOverride', 'setCapacityPaused', 'stopIssue', 'continueIssue', 'taskDetail', 'adjustTaskPriority', 'inbox', 'suggestions', 'inboxPriority', 'inboxAnswerPending', 'reminderRules', 'saveReminderRule', 'setReminderRuleEnabled', 'deleteReminderRule', 'eventNotificationRules', 'saveEventNotificationRule', 'setEventNotificationRuleEnabled', 'deleteEventNotificationRule', 'handoff', 'inboxDecide', 'inboxMarkRead', 'onboarding', 'completeOnboarding', 'skipOnboarding', 'capabilities', 'markInboxRead', 'actionAuthorization'])
@@ -202,24 +227,36 @@ test('environment workspace binds only its primary, keeps the ID and refuses a m
   assert.equal(store.getSpace(space.id).repo.displayName, 'Selected')
 })
 
-test('Remote bind, duplicate binding rejection and display/devBranch updates preserve owner and skip gh re-auth', async () => {
-  const { root, store, call } = harness()
-  try {
-    const { space } = await call('createSpace', 'Demo Space', false, 'rocket', '#0d9488')
-    const { space: bound } = await call('bindWorkspace', space.id, 'ws-1', 'origin/dev', '自定义显示名')
-    assert.equal(bound.repo.displayName, '自定义显示名')
-    assert.equal(bound.repo.devBranch.name, 'origin/dev')
-    const ownerBefore = bound.repo.owner.id
-    await assert.rejects(call('bindWorkspace', space.id, 'ws-1', 'dev', 'again'), /单仓空间不允许重复绑定/)
-    await assert.rejects(call('createSpace', '   ', false), /空间名称不能为空/)
+test('Remote bind, duplicate binding rejection and display/devBranch updates preserve owner and skip gh re-auth', async t => {
+  for (const scenario of [{ status: 'unknown', login: null }, { status: 'verified', login: 'octocat' }]) {
+    await t.test(`first-bind account ${scenario.status}`, async t => {
+      const gh = installFakeGh(t, { login: scenario.login })
+      const { root, store, call } = harness()
+      try {
+        const { space } = await call('createSpace', 'Demo Space', false, 'rocket', '#0d9488')
+        const { space: bound } = await call('bindWorkspace', space.id, 'ws-1', 'origin/dev', '自定义显示名')
+        assert.equal(bound.repo.displayName, '自定义显示名')
+        assert.equal(bound.repo.devBranch.name, 'origin/dev')
+        assert.equal(bound.repo.account.status, scenario.status)
+        assert.equal(bound.repo.account.login, scenario.login)
+        assert.deepEqual(gh.calls(), ['api --hostname github.com user --jq .login'])
+        const ownerBefore = bound.repo.owner.id
+        await assert.rejects(call('bindWorkspace', space.id, 'ws-1', 'dev', 'again'), /单仓空间不允许重复绑定/)
+        await assert.rejects(call('createSpace', '   ', false), /空间名称不能为空/)
+        assert.deepEqual(gh.calls(), ['api --hostname github.com user --jq .login'])
 
-    const updated = await call('updateRepository', space.id, 'ws-1', '新显示名', 'dev')
-    assert.equal(updated.repository.displayName, '新显示名')
-    assert.equal(updated.repository.devBranch.name, 'dev')
-    assert.equal(updated.repository.owner.id, ownerBefore)
-    assert.equal(updated.repository.account.status, 'unknown')
-    assert.equal(store.getSpace(space.id).icon, 'rocket')
-  } finally { fs.rmSync(root, { recursive: true, force: true }) }
+        const updated = await call('updateRepository', space.id, 'ws-1', '新显示名', 'dev')
+        assert.equal(updated.repository.displayName, '新显示名')
+        assert.equal(updated.repository.devBranch.name, 'dev')
+        assert.equal(updated.repository.owner.id, ownerBefore)
+        assert.equal(updated.repository.account.status, scenario.status)
+        assert.equal(updated.repository.account.login, scenario.login)
+        assert.deepEqual(updated.repository.account, bound.repo.account)
+        assert.deepEqual(gh.calls(), ['api --hostname github.com user --jq .login'])
+        assert.equal(store.getSpace(space.id).icon, 'rocket')
+      } finally { fs.rmSync(root, { recursive: true, force: true }) }
+    })
+  }
 })
 
 test('an invalid display name aborts the Remote binding before persistence, and a valid retry binds once', async () => {
