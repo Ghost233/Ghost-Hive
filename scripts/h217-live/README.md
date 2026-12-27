@@ -32,6 +32,8 @@ node --import ./scripts/h217-resolve-hooks.mjs scripts/h217-live/launch.mjs --li
 node --import ./scripts/h217-resolve-hooks.mjs scripts/h217-live/evidence.mjs "$trial"
 ```
 
+14 项核验中的 `independence` 始终要求审查者独立。`report.independence.sol` 单列诊断结果。复杂异常、纠偏无效或直接升级须有独立 Sol 的原生请求、模型和完成回执（`verified`），缺少必要证明则为 `required-unverified`。有原生监督证据且确认无需升级时记为 `not-applicable`。普通纠偏仍待投递或无法排除升级时记为 `insufficient-evidence`。仅 `verified` 和 `not-applicable` 满足诊断条件。复算保留历史原分，实际遗漏召回和同会话 A → B → A 返修仍须在本次交办中发生。
+
 `$trial` 为首行输出的试验目录。标准输出包含当前证据和严格核验结果。返回 1 表示仍有条件未满足。脚本不写回试验目录，不会将先前报告中的结论当作新证据。联验使用本次主单有效约定和逐仓批准的候选提交，缺少任一仓的结果均不能通过。
 
 自动首审需至少一次在主管空闲时启动。采集器在审查者收到第一轮原生简报时只读主管运行状态、游标与队列计数，保存至 `review-starts.json`，不写入消息正文。核验时还会比对主单主管、已释放的开发席位、审查池自动启动条目、候选提交、简报投递与主管回合。缺失样本、主管正在运行、有待处理输入或排队任务均不能证明空闲。

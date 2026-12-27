@@ -1231,6 +1231,70 @@ test('counterexample 13: manual start-authorization policy or missing main-settl
   })
 })
 
+test('Sol is conditional, reviewer independence and evidence of escalation remain mandatory', () => {
+  withRealBundle(bundle => {
+    const { persisted, spaceId } = bundle
+    const relation = Object.values(persisted.supervisionSessions.relations)[0]
+    const check = () => verifyH217Evidence(bundle)
+    assert.equal(check().independence.sol, 'verified')
+    const diagnosisEvents = bundle.nativeEvents.filter(e => e.sessionId === 'sol-diag-1')
+    bundle.nativeEvents = bundle.nativeEvents.filter(e => e.sessionId !== 'sol-diag-1')
+    delete bundle.models.sol
+    assert.equal(check().checks.independence, false, 'a recorded escalation cannot be ignored')
+    persisted.diagnoses.requests = {}
+    assert.equal(check().independence.sol, 'insufficient-evidence')
+    const rpcId = 'hive:supervision:ordinary'
+    const sessionId = relation.sessionId
+    const message = { id: 'ordinary', role: 'user', source: { kind: 'user', rpcId }, content: [{ type: 'text', text: '[HIVE-SUPERVISION]\ncheck' }] }
+    relation.turns = [{ status: 'aligned', requestId: rpcId, supervisorBaselineSeq: 5, supervisorAfterSeq: 10 }]
+    bundle.nativeEvents.push({ sessionId, seq: 6, type: 'agent/inbox/spliced', data: { inserted: [structuredClone(message)] } },
+      { sessionId, seq: 7, type: 'user/message', data: message },
+      { sessionId, seq: 8, type: 'turn/end', data: { reason: { kind: 'completed' } } })
+    const ordinary = check()
+    assert.equal(ordinary.ok, true, JSON.stringify(ordinary.failures))
+    assert.deepEqual(ordinary.independence, { reviewers: true, sol: 'not-applicable' })
+    persisted.diagnoses = null
+    assert.equal(check().independence.sol, 'not-applicable', 'no requests need not create a file')
+    const reviewer = persisted.reviews.reviews[0].reviewer
+    const original = reviewer.sessionId
+    reviewer.sessionId = 'exec-session-1'
+    assert.equal(check().checks.independence, false)
+    reviewer.sessionId = original
+    const round = persisted.reviews.reviews[0].rounds[0]
+    const previous = round.reviewerSessionId
+    round.reviewerSessionId = 'exec-session-1'
+    assert.equal(check().independence.reviewers, false)
+    round.reviewerSessionId = previous
+    bundle.nativeEvents.push(...diagnosisEvents)
+    assert.equal(check().checks.independence, false, 'orphan native diagnosis')
+    bundle.nativeEvents = bundle.nativeEvents.filter(e => e.sessionId !== 'sol-diag-1')
+    const end = bundle.nativeEvents.find(e => e.sessionId === sessionId && e.seq === 8)
+    end.data.reason.kind = 'aborted'
+    assert.equal(check().independence.sol, 'insufficient-evidence')
+    end.data.reason.kind = 'completed'
+    relation.turns[0].status = 'deviation'
+    assert.equal(check().checks.independence, false, 'unaccounted deviation')
+    const correction = { spaceId, issueKey: relation.targetId, classification: { level: 'simple' },
+      status: 'corrected', correction: { status: 'delivered' }, findings: ['one'], diagnosis: { sessionId: null, attempts: 0 } }
+    persisted.diagnoses = { version: 1, requests: { correction } }
+    assert.equal(check().independence.sol, 'not-applicable')
+    for (const patch of [{ issueKey: 'wrong' }, { spaceId: 'other' }]) {
+      persisted.diagnoses.requests.correction = { ...correction, ...patch }
+      assert.equal(check().checks.independence, false, JSON.stringify(patch))
+    }
+    persisted.diagnoses.requests.correction = { ...correction, status: 'correction-pending' }
+    assert.equal(check().independence.sol, 'insufficient-evidence')
+    for (const patch of [{ findingsKinds: ['overreach'] }, { direct: true }, { classification: { level: 'complex' } },
+      { priorCorrection: { status: 'delivered' } }, { findings: ['one', 'two'] }]) {
+      persisted.diagnoses.requests.correction = { ...correction, ...patch }
+      assert.equal(check().independence.sol, 'required-unverified', JSON.stringify(patch))
+    }
+    persisted.diagnoses.requests.correction = correction
+    persisted.executions.executions[0].safeWait = { kind: 'diagnosis', active: true }
+    assert.equal(check().checks.independence, false, 'missing request for a diagnosis wait')
+  })
+})
+
 test('a retired unsent correction cannot prove Sol independence or obscure a separate native diagnosis', async t => {
   const { buildObservedEvidence } = await import('../../scripts/h217-live/evidence.mjs')
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'h217-retired-'))

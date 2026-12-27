@@ -29,7 +29,7 @@ import { openExecutionStore } from '../plugin/dsh-ghost-hive/lib/execution-store
 import { openReviewStore } from '../plugin/dsh-ghost-hive/lib/review-store.js'
 import { openMainSettleStore } from '../plugin/dsh-ghost-hive/lib/main-settle-store.js'
 import { openModelSettings } from '../plugin/dsh-ghost-hive/lib/model-settings.js'
-import { isRetiredBusyCorrection, openDiagnosisStore } from '../plugin/dsh-ghost-hive/lib/diagnosis.js'
+import { classifyDeviation, isRetiredBusyCorrection, openDiagnosisStore } from '../plugin/dsh-ghost-hive/lib/diagnosis.js'
 import { openSupervisionSessionStore } from '../plugin/dsh-ghost-hive/lib/supervision-session.js'
 import { openFollowupVerificationStore } from '../plugin/dsh-ghost-hive/lib/supervision/followup.js'
 import { openStartAuthorizationStore } from '../plugin/dsh-ghost-hive/lib/permission/start-policy-store.js'
@@ -574,11 +574,55 @@ export function observedHandoffRecall(events, row) {
 }
 
 // Only completed ordinary corrections with no diagnostic activity are outside the Sol audit.
+function requiresDiagnosis(row) {
+  return row.direct === true || row.classification?.level === 'complex' || row.status === 'awaiting-diagnosis'
+    || row.diagnosis?.attempts > 0 || !!row.diagnosis?.sessionId
+    || (Array.isArray(row.findings) && classifyDeviation(row).level === 'complex')
+}
+
 function correctionOnly(row, intakes) {
+  if (requiresDiagnosis(row)) return false
   const d = row.diagnosis
   if (d?.attempts !== 0 || d.sessionId !== null || d.lastAttempt != null || d.receipt != null || d.verdict != null || d.grounded === true) return false
   if (row.status === 'corrected') return row.classification?.level === 'simple' && row.correction?.status === 'delivered'
   return isRetiredBusyCorrection(row, intakes)
+}
+
+// A missing optional store alone cannot establish that escalation was unnecessary.
+function solApplicability(bundle, requests, relations, executions) {
+  const { persisted, spaceId, nativeEvents } = bundle
+  if (!spaceId || !Array.isArray(nativeEvents) || !executions?.length || !relations
+    || (persisted.diagnoses != null && !requests) || bundle.storeErrors?.length) return 'insufficient-evidence'
+  const issues = new Set(executions.filter(row => row.spaceId === spaceId).map(row => row.issueKey))
+  const corrections = new Set()
+  const rows = Object.values(requests ?? {})
+  if (rows.some(row => row?.spaceId === spaceId && requiresDiagnosis(row))) return 'required-unverified'
+  for (const row of rows) {
+    if (!row?.spaceId) return 'insufficient-evidence'
+    if (row.spaceId !== spaceId) continue
+    if (!issues.has(row.issueKey) || corrections.has(row.issueKey) || !Array.isArray(row.findings)
+      || !correctionOnly(row, persisted.intakes?.intakes)) return 'insufficient-evidence'
+    corrections.add(row.issueKey)
+  }
+  if (bundle.models?.sol != null || nativeEvents.some(e => e.type === 'user/message' && e.data?.content?.[0]?.text?.startsWith?.('[HIVE-DIAGNOSIS]'))
+    || executions.some(e => e.spaceId === spaceId && e.safeWait?.kind === 'diagnosis' && e.safeWait.active)) return 'insufficient-evidence'
+  let observed = false
+  for (const rel of Object.values(relations)) {
+    if (rel?.spaceId !== spaceId || rel.role !== 'executor' || !issues.has(rel.targetId)) continue
+    const session = nativeEvents.filter(e => e.sessionId === rel.sessionId)
+    const external = externalMessages(session, persisted, spaceId)
+    for (const turn of rel.turns ?? []) {
+      if (turn.status !== 'aligned' && turn.status !== 'deviation') continue
+      if (!turn.requestId?.startsWith?.('hive:supervision:')) return 'insufficient-evidence'
+      if (turn.status === 'deviation' && !corrections.delete(rel.targetId)) return 'insufficient-evidence'
+      const msg = session.find(e => e.type === 'user/message' && e.data?.source?.kind === 'user' && e.data.source.rpcId === turn.requestId)
+      const end = msg && session.find(e => e.seq > msg.seq && (e.type === 'turn/end' || e.type === 'turn/start'))
+      if (!msg || external.includes(msg) || end?.type !== 'turn/end' || end.data?.reason?.kind !== 'completed'
+        || !(end.seq <= turn.supervisorAfterSeq)) return 'insufficient-evidence'
+      observed = true
+    }
+  }
+  return observed && corrections.size === 0 ? 'not-applicable' : 'insufficient-evidence'
 }
 
 export function observedSolSession(events, persisted, spaceId) {
@@ -1193,12 +1237,17 @@ export function verifyH217Evidence(bundle = {}) {
   }
   const diagBacked = Boolean(diagnosisRequests && isNonEmptyString(solSessionId) && !execSessionIds.has(solSessionId)
     && observedSolSession(nativeEvents ?? [], persisted, bundle.spaceId) === solSessionId)
-  if (!solIndependentFlag) {
-    addFailure(failures, 'SOL_NOT_INDEPENDENT', 'Sol diagnosis model/session independence was not established.')
-  } else if (!diagBacked) {
+  const sol = diagBacked && solIndependentFlag ? 'verified' : solApplicability(bundle, diagnosisRequests, supRelations, persistedExecs)
+  if (sol === 'insufficient-evidence') {
+    addFailure(failures, 'SOL_NOT_INDEPENDENT', 'Insufficient evidence to rule out a required Sol diagnosis.')
+  } else if (sol === 'required-unverified' && !solIndependentFlag) {
+    addFailure(failures, 'SOL_NOT_INDEPENDENT', 'Required Sol diagnosis was not independently verified.')
+  } else if (sol === 'required-unverified') {
     addFailure(failures, 'SOL_INDEPENDENCE_UNBACKED', 'Sol requires a distinct diagnostic session, matching model, native prompt and completed grounded diagnosis.')
   }
-  let reviewerIndepOk = true
+  let reviewerIndepOk = Boolean(persistedReviews?.some(r => r.spaceId === bundle.spaceId && r.reviewer?.sessionId)
+    && persistedExecs?.some(r => r.spaceId === bundle.spaceId && r.sessionId))
+  if (!reviewerIndepOk) addFailure(failures, 'REVIEWER_NOT_INDEPENDENT', 'Missing reviewer or executor identity in this space.')
   for (const rev of bundle.models?.reviewers ?? []) {
     if (hasLineageOverlap(rev.lineage, [...execSessionIds])) {
       reviewerIndepOk = false
@@ -1207,6 +1256,7 @@ export function verifyH217Evidence(bundle = {}) {
   }
   for (const revRow of persistedReviews ?? []) {
     const revIds = reviewerLineupSet(revRow)
+    for (const round of revRow.rounds) if (round.reviewerSessionId) revIds.add(round.reviewerSessionId)
     const execIds = new Set([...execSessionIds, ...reviewExecutorLineageSet(revRow)])
     for (const id of revIds) {
       if (execIds.has(id)) {
@@ -1215,7 +1265,7 @@ export function verifyH217Evidence(bundle = {}) {
       }
     }
   }
-  checks.independence = solIndependentFlag && diagBacked && reviewerIndepOk
+  checks.independence = reviewerIndepOk && (sol === 'not-applicable' || sol === 'verified')
 
   const safety = bundle.safety ?? {}
   let safetyOk = true
@@ -1324,6 +1374,7 @@ export function verifyH217Evidence(bundle = {}) {
     ok: failures.length === 0,
     checks,
     idleReview,
+    independence: { reviewers: reviewerIndepOk, sol },
     failures,
     summary: {
       totalFailures: failures.length,
