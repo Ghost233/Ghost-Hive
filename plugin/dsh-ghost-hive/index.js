@@ -78,7 +78,7 @@ import { createManagerHandover } from './lib/manager/handover.js'
 import { openOwnerHandoverStore } from './lib/owner/handover-store.js'
 import { createOwnerHandover } from './lib/owner/handover.js'
 import { createConsultService, assertOwnerConfigSource } from './lib/consult.js'
-import { resolveSpaceManagerClaim } from './lib/manager/authority.js'
+import { resolveSpaceManagerClaim, managerBelongsToWorkspace, isSchedulingManager } from './lib/manager/authority.js'
 import { createRepoDescriptionService, RepoDescriptionError, resolveBindInitSettingIntent } from './lib/repo/index.js'
 import { matchRepoCheckInstruction, readDirectUserText } from './lib/repo/check-policy.js'
 import { executeDependencyVerification, renderDependencyVerification } from './lib/intake/dependency-verification.js'
@@ -1103,12 +1103,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       })
     return historical[0]?.mainSessionId.trim() ?? null
   }
-  const managerInPrimaryWorkspace = (space, managerId) => {
-    if (!space || !managerId) return false
-    const primary = space.multiRepoMode ? space.coordinationRepo : space.repo
-    const workspace = primary ? svc('workspaceRegistry')?.get?.(primary.workspaceId) : null
-    return Array.isArray(workspace?.sessionIds) && workspace.sessionIds.includes(managerId)
-  }
+  const managerInPrimaryWorkspace = (space, managerId) => managerBelongsToWorkspace(space, managerId, svc('workspaceRegistry'))
   // Resolve the live binding on every write, including after asynchronous evidence checks.
   const assertMainDeliveryWriteAuthority = ({ agent, spaceId }) => {
     const space = store.getSpace(spaceId)
@@ -6093,8 +6088,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         // A parameter can never authorize: only the CURRENT turn's real human
         // words, from a registered main session, bound to the reconciled window.
         authorizeGlobalOperator({ agent, intakeStore, assertMainSession: assertMainSessionHeader,
-          isCurrentManager: id => store.listSpaces().some(space =>
-            resolveSpaceManagerClaim(space, intakeStore.listTakeovers()).sessionId === id && managerInPrimaryWorkspace(space, id)),
+          isCurrentManager: id => isSchedulingManager(id, store.listSpaces(), intakeStore.listTakeovers(), svc('workspaceRegistry')),
         })
         const userText = await readCurrentTurnUserText(agent, { requireOpen: true })
         const verdict = bindResumeAuthorization({ lifecycle, userText })

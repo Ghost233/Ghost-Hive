@@ -4951,8 +4951,8 @@ window.__ModuleLoader__.load({
         setError('')
         try {
           const result = await callRemote('changeScheduling', { action, expected: data, confirmed: action !== 'reconcile' })
-          setData(result)
-        } catch (err) { setError(err.message) } finally { setBusy(false) }
+          setData(result); setError('')
+        } catch (err) { setError(err.message) } finally { request.current++; setBusy(false) }
       }
       const active = data?.phase === 'active'
       const checked = data?.phase === 'awaiting-manual-resume' && data.checkedAt

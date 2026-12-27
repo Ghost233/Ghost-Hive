@@ -450,7 +450,7 @@ export async function reconcileDisableWindow({ window, executionStore, intakeSto
     })
   }
   const changedArtifacts = entries.filter(entry => entry.newCommits > 0 || entry.newDeliveries.length > 0 || entry.remote.status === 'changed' || (entry.issueStateBefore !== null && entry.issueStateAfter !== null && entry.issueStateBefore !== entry.issueStateAfter)).map(entry => entry.issueKey)
-  const unverified = entries.filter(entry => entry.issueStateStatus === 'unverified' || entry.remote.status === 'unverified').map(entry => entry.issueKey)
+  const unverified = entries.filter(entry => entry.nativeStatus === 'unverified' || entry.issueStateStatus === 'unverified' || entry.remote.status === 'unverified').map(entry => entry.issueKey)
   return {
     at: now(),
     entries,

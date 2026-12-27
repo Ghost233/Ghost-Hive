@@ -12,3 +12,15 @@ export function resolveSpaceManagerClaim(space, intakes = []) {
   const [sessionId] = claims
   return { claimCount: 1, sessionId }
 }
+
+export function managerBelongsToWorkspace(space, managerId, registry) {
+  if (!space || !managerId) return false
+  const primary = space.multiRepoMode ? space.coordinationRepo : space.repo
+  const workspace = primary ? registry?.get?.(primary.workspaceId) : null
+  return Array.isArray(workspace?.sessionIds) && workspace.sessionIds.includes(managerId)
+}
+
+export function isSchedulingManager(id, spaces, intakes, registry) {
+  return spaces.some(space => resolveSpaceManagerClaim(space, intakes).sessionId === id &&
+    managerBelongsToWorkspace(space, id, registry))
+}

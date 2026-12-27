@@ -39,7 +39,7 @@ function loadClientFactory(options = {}) {
       const value = idx < targetQueue.length && targetQueue[idx] !== undefined ? targetQueue[idx] : fallback
       return [value, next => { targetQueue[idx] = typeof next === 'function' ? next(targetQueue[idx]) : next }]
     },
-    useEffect: () => {},
+    useEffect: options.useEffect ?? (() => {}),
     useMemo: fn => fn(),
     useCallback: fn => fn,
     useRef: value => ({ current: value }),
@@ -585,4 +585,22 @@ test('diagnostics page locates message flow from a failure record and shows targ
   assert.ok(errorText.includes('flowLoadFailed'), 'Remote read failure still shows a visible safe failure alert')
   assert.ok(!errorText.includes('负责人甲'), 'a failed refresh cannot display a previously authorized message')
   assert.ok(!errorText.includes('raw-secret-987') && !errorText.includes('/Users/alice/private') && !errorText.includes('upstream token='), 'Remote failure never leaks raw exception, path or credential text')
+})
+
+test('a late scheduling refresh cannot undo a successful check', async () => {
+  let effect
+  const { SchedulingSettings, runWithStates } = loadClientFactory({ useEffect: fn => { effect = fn } })
+  const states = [{ phase: 'disabled' }]
+  const refresh = Promise.withResolvers()
+  const check = Promise.withResolvers()
+  const view = runWithStates(states, () => SchedulingSettings({ t: key => key,
+    callRemote: method => method === 'changeScheduling' ? check.promise : refresh.promise,
+  }))
+  const pending = findNodes(view, n => n.type === 'button' && n.children.includes('schedInspect'))[0].props.onClick()
+  effect()
+  check.resolve({ phase: 'awaiting-manual-resume' })
+  await pending
+  refresh.resolve({ phase: 'disabled' })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(states[0].phase, 'awaiting-manual-resume')
 })
