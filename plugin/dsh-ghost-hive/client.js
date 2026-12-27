@@ -1156,7 +1156,7 @@ window.__ModuleLoader__.load({
         latestAutoResendBlocked: '补发受阻',
         latestReleaseDuplicate: '重复释放忽略',
         settingsTitle: '设置',
-        settingsSubtitle: '全局容量与补位控制。所有 Hive 空间共用一个席位池；临时调整只在本轮运行中生效，默认值持久保存；暂停只拦新派发，不打断在跑任务。',
+        settingsSubtitle: '自动调度控制所有空间的自动推进。下方的暂停补位只拦截新派发，已运行的任务会继续。',
         capacitySection: '容量与补位',
         capacityState: '当前状态',
         capacityDefaultLabel: '默认容量',
@@ -1179,6 +1179,20 @@ window.__ModuleLoader__.load({
         applyOverride: '应用为临时调整',
         setDefault: '设为默认值',
         clearOverride: '清除临时调整',
+        schedTitle: '自动调度',
+        schedOn: '运行中',
+        schedOff: '已暂停，待核对',
+        schedChecked: '已核对，待确认恢复',
+        schedPause: '暂停自动调度',
+        schedResume: '恢复自动调度',
+        schedQueue: '待派发 {ready} · 待授权 {waiting} · 暂缓 {held}',
+        schedCheck: '{time} 核对 {checked} 项 · 仍在运行 {running} · 成果变化 {changed} · 未核实 {unverified}',
+        schedPauseHint: '暂停所有空间的自动推进。已启动的会话会继续运行。',
+        schedResumeHint: '恢复所有空间的自动调度。符合条件的任务可能继续执行，原有授权和空间暂停设置仍然有效。',
+        schedInspect: '核对停用期间任务',
+        schedRecheck: '重新核对',
+        schedPauseConfirm: '确认暂停',
+        schedResumeConfirm: '确认恢复',
         pauseBackfill: '暂停补位',
         resumeBackfill: '恢复补位',
         capacitySaved: '容量设置已生效。',
@@ -1974,7 +1988,7 @@ window.__ModuleLoader__.load({
         latestAutoResendBlocked: 'Auto re-send blocked',
         latestReleaseDuplicate: 'Duplicate release ignored',
         settingsTitle: 'Settings',
-        settingsSubtitle: 'Global capacity and backfill controls. Every Hive space shares one seat pool; a temporary adjustment lasts only for this run while the default persists; pause blocks new dispatch only and never interrupts running work.',
+        settingsSubtitle: 'Automatic scheduling applies across all spaces. Pause backfill only stops new dispatches and leaves running tasks alone.',
         capacitySection: 'Capacity & backfill',
         capacityState: 'Current state',
         capacityDefaultLabel: 'Default capacity',
@@ -1997,6 +2011,20 @@ window.__ModuleLoader__.load({
         applyOverride: 'Apply as temporary',
         setDefault: 'Set as default',
         clearOverride: 'Clear temporary',
+        schedTitle: 'Automatic scheduling',
+        schedOn: 'Running',
+        schedOff: 'Paused, check required',
+        schedChecked: 'Checked, awaiting confirmation',
+        schedPause: 'Pause scheduling',
+        schedResume: 'Resume scheduling',
+        schedQueue: 'Ready {ready} · Awaiting authorization {waiting} · Held {held}',
+        schedCheck: '{time} · Checked {checked} · Running {running} · Changed {changed} · Unverified {unverified}',
+        schedPauseHint: 'Pause automatic work across all spaces. Running sessions will continue.',
+        schedResumeHint: 'Resume scheduling across all spaces. Eligible work may proceed under existing permissions and space pauses.',
+        schedInspect: 'Check tasks since pause',
+        schedRecheck: 'Check again',
+        schedPauseConfirm: 'Confirm pause',
+        schedResumeConfirm: 'Confirm resume',
         pauseBackfill: 'Pause backfill',
         resumeBackfill: 'Resume backfill',
         capacitySaved: 'Capacity settings applied.',
@@ -4902,7 +4930,56 @@ window.__ModuleLoader__.load({
     // only blocks new dispatch/backfill. All effects go through the production
     // capacity entry; the page re-reads the authoritative snapshot after each
     // action so every displayed number comes from the server.
+    function SchedulingSettings({ t, callRemote, refresh }) {
+      const [data, setData] = useState(null)
+      const [error, setError] = useState('')
+      const [busy, setBusy] = useState(false)
+      const dialog = useRef(null)
+      const request = useRef(0)
+      const load = useCallback(async () => {
+        const token = ++request.current
+        try {
+          const value = await callRemote('schedulingStatus', {})
+          if (token === request.current) { setData(value); setError('') }
+        } catch (err) { if (token === request.current) setError(err.message) }
+      }, [callRemote])
+      useEffect(() => { load(); return () => { request.current++ } }, [load, refresh])
+      const change = async action => {
+        if (busy) return
+        request.current++
+        setBusy(true)
+        setError('')
+        try {
+          const result = await callRemote('changeScheduling', { action, expected: data, confirmed: action !== 'reconcile' })
+          setData(result); setError('')
+        } catch (err) { setError(err.message) } finally { request.current++; setBusy(false) }
+      }
+      const active = data?.phase === 'active'
+      const checked = data?.phase === 'awaiting-manual-resume' && data.checkedAt
+      const label = t(active ? 'schedPause' : 'schedResume')
+      const summary = data && h('div', null,
+        h('p', null, t('schedQueue', data)),
+        checked && h('p', null, t('schedCheck', { ...data, time: new Date(data.checkedAt).toLocaleString() })))
+      return h('section', { className: 'hive-card', 'aria-label': t('schedTitle') },
+        h('h2', { className: 'hive-card-title', 'aria-live': 'polite' }, t('schedTitle'), ' · ',
+          t(!data ? 'loadingBoard' : active ? 'schedOn' : checked ? 'schedChecked' : 'schedOff')),
+        summary,
+        error && h('p', { className: 'hive-error', role: 'alert' }, error),
+        h('div', { className: 'hive-actions' },
+          error && h('button', { type: 'button', className: 'hive-btn', disabled: busy, onClick: load }, t('retry')),
+          data && !active && h('button', { type: 'button', className: 'hive-btn', disabled: busy, onClick: () => change('reconcile') }, t(checked ? 'schedRecheck' : 'schedInspect')),
+          data && h('button', { type: 'button', className: 'hive-btn' + (active ? '' : ' hive-btn-primary'), disabled: busy || (!active && !checked) || !!error,
+            onClick: () => dialog.current.showModal() }, label)),
+        h('dialog', { ref: dialog, className: 'hive-confirm', 'aria-label': label },
+          h('h2', { className: 'hive-card-title' }, label), summary,
+          h('p', null, t(active ? 'schedPauseHint' : 'schedResumeHint')),
+          h('div', { className: 'hive-actions' },
+            h('button', { type: 'button', className: 'hive-btn', onClick: () => dialog.current.close() }, t('cancel')),
+            h('button', { type: 'button', className: 'hive-btn hive-btn-primary', disabled: busy, onClick: () => { dialog.current.close(); change(active ? 'pause' : 'resume') } }, t(active ? 'schedPauseConfirm' : 'schedResumeConfirm')))))
+    }
+
     function SettingsPage({ t, callRemote }) {
+      const [refresh, setRefresh] = useState(0)
       const [state, setState] = useState(null)
       const [error, setError] = useState(null)
       const [notice, setNotice] = useState(null)
@@ -4947,7 +5024,8 @@ window.__ModuleLoader__.load({
       return h('div', { className: 'hive-shell' },
         h('header', { className: 'hive-header' },
           h('div', null, h('h1', { className: 'hive-title' }, t('navSettings')), h('p', { className: 'hive-subtitle' }, t('settingsSubtitle'))),
-          h('button', { type: 'button', className: 'hive-btn', onClick: () => load(), disabled: busy }, t('refresh'))),
+          h('button', { type: 'button', className: 'hive-btn', onClick: () => { setRefresh(n => n + 1); load() }, disabled: busy }, t('refresh'))),
+        h(SchedulingSettings, { t, callRemote, refresh }),
         error ? h('div', { className: 'hive-card' },
           h('p', { className: 'hive-error', role: 'alert' }, `${t('capacityLoadFailed')}：${error}`),
           h('div', null, h('button', { type: 'button', className: 'hive-btn', onClick: () => load() }, t('retry')))) : null,

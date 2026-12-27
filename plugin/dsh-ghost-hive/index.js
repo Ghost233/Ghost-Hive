@@ -78,7 +78,7 @@ import { createManagerHandover } from './lib/manager/handover.js'
 import { openOwnerHandoverStore } from './lib/owner/handover-store.js'
 import { createOwnerHandover } from './lib/owner/handover.js'
 import { createConsultService, assertOwnerConfigSource } from './lib/consult.js'
-import { resolveSpaceManagerClaim } from './lib/manager/authority.js'
+import { resolveSpaceManagerClaim, managerBelongsToWorkspace, isSchedulingManager } from './lib/manager/authority.js'
 import { createRepoDescriptionService, RepoDescriptionError, resolveBindInitSettingIntent } from './lib/repo/index.js'
 import { matchRepoCheckInstruction, readDirectUserText } from './lib/repo/check-policy.js'
 import { executeDependencyVerification, renderDependencyVerification } from './lib/intake/dependency-verification.js'
@@ -141,7 +141,7 @@ import { bindHiveAuthorizationModelSlot, createHiveAuthorizationSelection } from
 import { registerStartAuthorizationCommand } from './lib/start/command.js'
 import { createAnswerContinuation } from './lib/inbox/answer-continuation.js'
 import { createKeyReportingService } from './lib/reporting/key-reporting.js'
-import { openLifecycleGate, describeInFlight, reconcileDisableWindow, settingsDigest, diffSettings, bindResumeAuthorization, manualResumeWithAuthorization, authorizeGlobalOperator } from './lib/lifecycle-gate.js'
+import { createSchedulingControl, openLifecycleGate, describeInFlight, reconcileDisableWindow, settingsDigest, diffSettings, bindResumeAuthorization, manualResumeWithAuthorization, authorizeGlobalOperator } from './lib/lifecycle-gate.js'
 import { routeStandaloneReviewResult, assertStandaloneOwner, assertStandaloneReviewCaller, assertStandaloneRecoveryCaller, resolveStandaloneBinding, buildStandaloneOwnerHandoffInstruction } from './lib/standalone/index.js'
 import { installRoleSkills } from './lib/skills/role-skills.js'
 import { installExecutorSkills } from './lib/skills/executor-skills.js'
@@ -1103,12 +1103,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       })
     return historical[0]?.mainSessionId.trim() ?? null
   }
-  const managerInPrimaryWorkspace = (space, managerId) => {
-    if (!space || !managerId) return false
-    const primary = space.multiRepoMode ? space.coordinationRepo : space.repo
-    const workspace = primary ? svc('workspaceRegistry')?.get?.(primary.workspaceId) : null
-    return Array.isArray(workspace?.sessionIds) && workspace.sessionIds.includes(managerId)
-  }
+  const managerInPrimaryWorkspace = (space, managerId) => managerBelongsToWorkspace(space, managerId, svc('workspaceRegistry'))
   // Resolve the live binding on every write, including after asynchronous evidence checks.
   const assertMainDeliveryWriteAuthority = ({ agent, spaceId }) => {
     const space = store.getSpace(spaceId)
@@ -1654,15 +1649,51 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     } catch (error) { return { error: String(error?.message ?? error).slice(0, 300) } }
   }
   const currentSettings = () => settingsDigest({ store, intakeStore, executionStore })
+  const suspendScheduling = reason => lifecycle.beginDisable({
+    reason,
+    inFlight: describeInFlight({ executionStore, intakeStore, headCommit: headCommitOf, remoteBaseline: remoteTrackingOf }),
+    settings: currentSettings(),
+  })
+  const schedulingQueue = () => {
+    return partitionReadyQueue(collectReadyQueue(intakeStore.listTakeovers(), {
+      ...readyQueueSources(store, intakeStore),
+      executionOf: (repoKey, number) => executionStore.getByIssue(repoKey, number),
+    }), { spaceLifecycle: spaceId => {
+      const space = store.getSpace(spaceId)
+      if (space) return spaceLifecycleOf(space)
+      return store.isRemovedSpace(spaceId) ? 'unbound' : null
+    } })
+  }
+  const reconcileScheduling = async () => {
+    const current = lifecycle.snapshot()
+    if (current.phase === 'active') throw new Error('Hive 正在运行，没有停用窗口可核对。')
+    let controller = null
+    try { controller = svc('sessionController') ?? null } catch { controller = null }
+    const nativeState = controller === null ? null : async sessionId => {
+      const state = await controller.state({ sessionId }, AbortSignal.timeout(5000))
+      const listed = await controller.list({}, AbortSignal.timeout(5000))
+      return { running: state?.running === true, pendingInput: state?.pendingInput ?? [], listed: (listed?.items ?? []).some(item => item.sessionId === sessionId) }
+    }
+    const after = currentSettings()
+    const report = await reconcileDisableWindow({
+      window: current.window,
+      executionStore, intakeStore, nativeState,
+      headCommit: headCommitOf, countCommits: countCommitsBetween,
+      remoteState: remoteStateOf, issueState: issueStateOf,
+      settings: { before: current.window?.settings ?? null, after, diff: diffSettings(current.window?.settings, after) },
+    })
+    lifecycle.recordReconciliation({ report, settings: { after }, generation: current.generation })
+    return { lifecycle: lifecycle.snapshot(), report }
+  }
+  const afterSchedulingResume = async () => {
+    await resumePendingAdjudications()
+    await resumePendingReviews()
+  }
   if (typeof ctx.effect === 'function') {
     ctx.effect(() => () => {
       if (!lifecycle.canAct()) return
       try {
-        lifecycle.beginDisable({
-          reason: 'plugin-disposed',
-          inFlight: describeInFlight({ executionStore, intakeStore, headCommit: headCommitOf, remoteBaseline: remoteTrackingOf }),
-          settings: currentSettings(),
-        })
+        suspendScheduling('plugin-disposed')
       } catch (error) {
         // Teardown must never throw, but a silent failure would lose the window:
         // keep a bounded diagnostic beside the state so the next activation can see it.
@@ -2213,6 +2244,8 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   })
 
   remoteService = registerHiveRemote(ctx, {
+    scheduling: createSchedulingControl({ lifecycle, queue: schedulingQueue, reconcile: reconcileScheduling,
+      pause: () => suspendScheduling('settings'), afterResume: afterSchedulingResume }),
     store, workspaceRegistry: ctx.workspaceRegistry ?? svc('workspaceRegistry'), intakeStore, executionStore,
     capacityService: capacity.capacityService, onboardingStore, modelSettings, reminders, eventNotifications, inboxReads, decisions, answerContinuation, lifecycleGate: lifecycle,
     supervisionConfig: { enabled: supervisionConfigResolved.enabled, provider: supervisionConfigResolved.provider, model: supervisionConfigResolved.model, timeoutMs: supervisionConfigResolved.timeoutMs },
@@ -2925,14 +2958,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       },
     },
     async execute() {
-      return partitionReadyQueue(collectReadyQueue(intakeStore.listTakeovers(), {
-        ...readyQueueSources(store, intakeStore),
-        executionOf: (repoKey, number) => executionStore.getByIssue(repoKey, number),
-      }), { spaceLifecycle: spaceId => {
-        const space = store.getSpace(spaceId)
-        if (space) return spaceLifecycleOf(space)
-        return store.isRemovedSpace(spaceId) ? 'unbound' : null
-      } })
+      return schedulingQueue()
     },
   }))
   svc('tools').register(defineTool({
@@ -6056,36 +6082,19 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       if (action === 'status') return { lifecycle: lifecycle.snapshot(), canAct: lifecycle.canAct() }
       if (action === 'reconcile') {
         assertMainSessionHeader(agent)
-        const current = lifecycle.snapshot()
-        if (current.phase === 'active') throw new Error('Hive 正在运行，没有停用窗口可核对。')
-        let controller = null
-        try { controller = svc('sessionController') ?? null } catch { controller = null }
-        const nativeState = controller === null ? null : async sessionId => {
-          const state = await controller.state({ sessionId }, AbortSignal.timeout(5000))
-          const listed = await controller.list({}, AbortSignal.timeout(5000))
-          return { running: state?.running === true, pendingInput: state?.pendingInput ?? [], listed: (listed?.items ?? []).some(item => item.sessionId === sessionId) }
-        }
-        const after = currentSettings()
-        const report = await reconcileDisableWindow({
-          window: current.window,
-          executionStore, intakeStore, nativeState,
-          headCommit: headCommitOf, countCommits: countCommitsBetween,
-          remoteState: remoteStateOf, issueState: issueStateOf,
-          settings: { before: current.window?.settings ?? null, after, diff: diffSettings(current.window?.settings, after) },
-        })
-        lifecycle.recordReconciliation({ report, settings: { after }, generation: current.generation })
-        return { lifecycle: lifecycle.snapshot(), report }
+        return reconcileScheduling()
       }
       if (action === 'resume') {
         // A parameter can never authorize: only the CURRENT turn's real human
         // words, from a registered main session, bound to the reconciled window.
-        authorizeGlobalOperator({ agent, intakeStore, assertMainSession: assertMainSessionHeader })
+        authorizeGlobalOperator({ agent, intakeStore, assertMainSession: assertMainSessionHeader,
+          isCurrentManager: id => isSchedulingManager(id, store.listSpaces(), intakeStore.listTakeovers(), svc('workspaceRegistry')),
+        })
         const userText = await readCurrentTurnUserText(agent, { requireOpen: true })
         const verdict = bindResumeAuthorization({ lifecycle, userText })
         if (verdict.kind !== 'continue') throw new Error('继续指令不被接受：' + (verdict.reason ?? verdict.kind) + '。')
         manualResumeWithAuthorization({ lifecycle, verdict, note: args.note ?? null })
-        await resumePendingAdjudications()
-        await resumePendingReviews()
+        await afterSchedulingResume()
         return { lifecycle: lifecycle.snapshot(), authorization: verdict }
       }
       throw new Error('未知生命周期动作：' + action)
