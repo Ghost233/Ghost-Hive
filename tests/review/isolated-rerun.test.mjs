@@ -4,7 +4,7 @@ import fs from 'node:fs'
 import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import { runIsolatedReviewTest } from '../../plugin/dsh-ghost-hive/lib/review/isolated-rerun.js'
 
 const SANDBOX_REQUIRED = 'TEST_RERUN_SANDBOX_REQUIRED'
@@ -410,4 +410,89 @@ test('error message and code never leak when AbortSignal.timeout fires', async t
   assert.ok(caught)
   assert.equal(caught.code, 'TEST_RERUN_ABORTED')
   assertSafeError(caught, [marker, cwd])
+})
+
+test('reaps detached-stdio background subshell on exit 0 before late file is written', async t => {
+  const cwd = makeTempDir(t)
+  const beforeRuns = snapshotRunDirs()
+  const lateFile = path.join(cwd, 'late')
+  const result = await runIsolatedReviewTest(
+    '(sleep 0.4; printf probe > late) </dev/null >/dev/null 2>&1 &\nexit 0',
+    { cwd },
+  )
+  assert.deepEqual(result, { code: 0 })
+  await new Promise(resolve => setTimeout(resolve, 750))
+  assert.equal(fs.existsSync(lateFile), false, 'background subshell must be reaped after exit 0')
+  assert.deepEqual(snapshotRunDirs(), beforeRuns)
+})
+
+test('reaps detached-stdio background subshell on non-zero exit while preserving exit code', async t => {
+  const cwd = makeTempDir(t)
+  const beforeRuns = snapshotRunDirs()
+  const lateFile = path.join(cwd, 'late')
+  const command = '(sleep 0.4; printf probe > late) </dev/null >/dev/null 2>&1 &\nexit 7'
+  let caught
+  try {
+    await runIsolatedReviewTest(command, { cwd })
+  } catch (err) {
+    caught = err
+  }
+  assert.ok(caught)
+  assert.equal(caught.code, 7)
+  assert.equal(typeof caught.code, 'number')
+  assertSafeError(caught, [command, cwd, lateFile])
+  await new Promise(resolve => setTimeout(resolve, 750))
+  assert.equal(fs.existsSync(lateFile), false, 'background subshell must be reaped after exit 7')
+  assert.deepEqual(snapshotRunDirs(), beforeRuns)
+})
+
+test('reaps detached-stdio background subshell on abnormal signaled termination', async t => {
+  const cwd = makeTempDir(t)
+  const beforeRuns = snapshotRunDirs()
+  const lateFile = path.join(cwd, 'late')
+  const command = '(sleep 0.4; printf probe > late) </dev/null >/dev/null 2>&1 &\nkill -TERM $$'
+  let caught
+  try {
+    await runIsolatedReviewTest(command, { cwd })
+  } catch (err) {
+    caught = err
+  }
+  assert.ok(caught)
+  assert.equal(caught.code, 'TEST_RERUN_SIGNALED')
+  assertSafeError(caught, [command, cwd, lateFile])
+  await new Promise(resolve => setTimeout(resolve, 750))
+  assert.equal(fs.existsSync(lateFile), false, 'background subshell must be reaped after signal exit')
+  assert.deepEqual(snapshotRunDirs(), beforeRuns)
+})
+
+test('reaps SIGTERM-ignoring background grandchild on exit 0 without leaving unrelated processes touched', async t => {
+  const cwd = makeTempDir(t)
+  const beforeRuns = snapshotRunDirs()
+  const lateFile = path.join(cwd, 'late')
+  const bgPidFile = path.join(cwd, 'bg.pid')
+  const sibling = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 5000)'], { stdio: 'ignore', detached: true })
+  t.after(() => {
+    try { process.kill(-sibling.pid, 'SIGKILL') } catch {}
+  })
+  assert.equal(isProcessAlive(sibling.pid), true)
+
+  fs.writeFileSync(path.join(cwd, 'bg.cjs'), [
+    "const fs = require('node:fs');",
+    "process.on('SIGTERM', () => {});",
+    'fs.writeFileSync(' + JSON.stringify(bgPidFile) + ', String(process.pid));',
+    "setTimeout(() => fs.writeFileSync(" + JSON.stringify(lateFile) + ", 'probe'), 400);",
+  ].join('\n'))
+
+  const result = await runIsolatedReviewTest(
+    'node bg.cjs </dev/null >/dev/null 2>&1 &\nwhile [ ! -s bg.pid ]; do sleep 0.02; done\nexit 0',
+    { cwd },
+  )
+  assert.deepEqual(result, { code: 0 })
+  const bgPid = Number(fs.readFileSync(bgPidFile, 'utf8').trim())
+  assert.ok(Number.isInteger(bgPid) && bgPid > 0)
+  assert.equal(await waitForExit(bgPid, 300), true, 'SIGTERM-ignoring background grandchild must be reaped promptly')
+  assert.equal(isProcessAlive(sibling.pid), true, 'unrelated process group must remain alive')
+  await new Promise(resolve => setTimeout(resolve, 600))
+  assert.equal(fs.existsSync(lateFile), false, 'SIGTERM-ignoring background grandchild must not write late')
+  assert.deepEqual(snapshotRunDirs(), beforeRuns)
 })

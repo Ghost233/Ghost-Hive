@@ -175,11 +175,12 @@ function createIsolatedRunDirs(nodeExec) {
 }
 
 function killProcessGroup(pid, sig) {
-  if (!Number.isInteger(pid) || pid <= 0) return
+  if (!Number.isInteger(pid) || pid <= 0) return false
   try {
     process.kill(-pid, sig)
-  } catch {
-    // Group may already be gone.
+    return true
+  } catch (error) {
+    return error?.code !== 'ESRCH'
   }
 }
 
@@ -216,6 +217,8 @@ export async function runIsolatedReviewTest(command, { cwd, signal } = {}) {
     return await new Promise((resolve, reject) => {
       let settled = false
       let abortReason = null
+      let groupGone = false
+      let groupKillSent = false
       let killTimer = null
       let timeoutTimer = null
       let child = null
@@ -228,12 +231,22 @@ export async function runIsolatedReviewTest(command, { cwd, signal } = {}) {
         }
       }
 
+      const forceKillGroup = () => {
+        if (killTimer) { clearTimeout(killTimer); killTimer = null }
+        if (groupGone || groupKillSent || !child) return
+        groupKillSent = true
+        if (!killProcessGroup(child.pid, 'SIGKILL')) groupGone = true
+      }
+
       const reap = reason => {
         if (!abortReason) abortReason = reason
-        if (!child) return
-        killProcessGroup(child.pid, 'SIGTERM')
+        if (groupGone || groupKillSent || !child) return
+        if (!killProcessGroup(child.pid, 'SIGTERM')) {
+          groupGone = true
+          return
+        }
         if (!killTimer) {
-          killTimer = setTimeout(() => killProcessGroup(child.pid, 'SIGKILL'), KILL_GRACE_MS)
+          killTimer = setTimeout(forceKillGroup, KILL_GRACE_MS)
           killTimer.unref?.()
         }
       }
@@ -270,12 +283,16 @@ export async function runIsolatedReviewTest(command, { cwd, signal } = {}) {
 
       child.once('error', () => {
         reap('error')
-        killProcessGroup(child.pid, 'SIGKILL')
+        forceKillGroup()
         settle(sandboxRequired())
       })
 
+      child.once('exit', () => {
+        forceKillGroup()
+      })
+
       child.once('close', code => {
-        if (abortReason) killProcessGroup(child.pid, 'SIGKILL')
+        forceKillGroup()
         if (abortReason === 'aborted') {
           settle(createSafeError(ABORTED_CODE, '隔离复跑测试已取消。'))
           return
@@ -306,6 +323,7 @@ export async function runIsolatedReviewTest(command, { cwd, signal } = {}) {
             child.stdin.end(script, 'utf8')
           } catch {
             reap('error')
+            forceKillGroup()
           }
         } else {
           child.stdin.destroy()
