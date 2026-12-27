@@ -370,6 +370,53 @@ test('integration: supervision creates one durable recall for a proven review-fi
   assert.equal(h.prompted.length, before + 1)
 })
 
+test('integration: a first review started after a recall preserves the new commit as recovery evidence', async t => {
+  const h = makeHarness(t)
+  await h.capacityService.tick()
+  await new Promise(resolve => setImmediate(resolve))
+  h.settleLatest(7)
+  await h.supervision.scan('manual')
+  assert.equal(h.recordOf(7).handoffRecall?.status, 'delivered')
+  const commit = h.commit(7, 'first candidate after recall')
+  const active = h.recordOf(7)
+  const review = makeReview({ status: 'in-review', executionId: active.id, executorSessionId: active.sessionId,
+    worktreePath: active.worktreePath, branch: active.branch, rounds: [],
+    currentCandidate: { commit, round: 1, ownerSessionId: active.sessionId } })
+  h.setReview(review)
+  await h.supervision.scan('manual')
+  assert.equal(h.recordOf(7).handoffRecall.status, 'delivered')
+  h.settleLatest(7)
+  const record = h.recordOf(7)
+  const plan = (patch, headCommit = commit, task = record) => planHandoffRecall({
+    record: task, intake: h.intakes[0], review: { ...review, ...patch },
+    evidence: { ...QUIET, headCommit, commitProgress: 'advanced' },
+  })
+  for (const patch of [{ executionId: 'other' }, { issueKey: 'other' }, { branch: 'other' }, { worktreePath: '/other' },
+    { executorSessionId: 'other' }, { currentCandidate: { ...review.currentCandidate, ownerSessionId: 'other' } },
+    { currentCandidate: { ...review.currentCandidate, round: 2 } }]) {
+    assert.equal(plan(patch).state, 'review-active')
+  }
+  const baseline = record.handoffRecall.headCommit
+  assert.equal(plan({}, baseline).state, 'waiting-decision')
+  assert.equal(plan({ currentCandidate: { ...review.currentCandidate, commit: baseline } }, baseline).state, 'waiting-decision')
+  const stale = structuredClone(record)
+  stale.handoffRecall.lastRoundId = 'unrelated'
+  assert.equal(plan({}, commit, stale).state, 'review-active')
+  const wrongSeat = structuredClone(record)
+  wrongSeat.seats.at(-1).deliveryId = 'different'
+  assert.equal(plan({}, commit, wrongSeat).state, 'review-active')
+  const aborted = structuredClone(record)
+  aborted.deliveries.at(-1).endKind = 'aborted'
+  assert.equal(plan({}, commit, aborted).state, 'incomplete-round')
+  await h.supervision.scan('manual')
+  const marker = h.recordOf(7).handoffRecall
+  assert.equal(marker.status, 'resolved')
+  assert.match(marker.resolvedReason, /^progress:/)
+  await h.supervision.scan('manual')
+  assert.deepEqual(h.recordOf(7).handoffRecall, marker)
+  assert.equal(h.recallRequests.length, 1)
+})
+
 test('integration: a repair recall resolves on a new commit after release, not on delivery', t => checkRepairProgress(t, false))
 
 test('integration: a new candidate entering re-review before the next scan preserves recall progress', t => checkRepairProgress(t, true))
