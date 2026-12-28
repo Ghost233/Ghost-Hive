@@ -30,6 +30,14 @@ import { createInFlightAuthorizationStop, authorizationStopBlocks } from './star
 import { createMessageChannel } from './messages/channel.js'
 import { resolveStandaloneBinding, assertStandaloneScene, assertStandaloneSceneSync } from './standalone/scene.js'
 
+export function nativeDispatchBlock(state) {
+  if (!state || typeof state.running !== 'boolean' || !Array.isArray(state.queue)) return 'session-unrecoverable'
+  if (state.running) return 'session-active'
+  if (state.pendingInput?.length) return 'waiting-decision'
+  if (state.queue.length) return 'execution-queued'
+  return null
+}
+
 /**
  * T44b pre-prompt capacity gate (reuses the accepted #22/T26 beforePrompt
  * contract): the scheduler reserves seats synchronously, but every
@@ -591,6 +599,7 @@ export function createCapacityService(ctx, deps, config = {}) {
     const skipBefore = !resume && typeof intakeStore?.getActiveConfirmationSkip === 'function'
       ? intakeStore.getActiveConfirmationSkip({ spaceId: intake.spaceId, issueKey: `${intake.repoKey}#${intake.number}` })
       : null
+    let checkedHead, checkedEvent, checkedReview
     const recall = resume?.kind === HANDOFF_RECALL_KIND || entry?.resumePlan?.kind === HANDOFF_RECALL_KIND
     if (resume) {
       const record = executionStore.getByIssue(intake.repoKey, intake.number)
@@ -661,6 +670,9 @@ export function createCapacityService(ctx, deps, config = {}) {
       intake = currentIntake
       const resumeIntake = withOwningPlan(currentIntake, intakeStore)
       const freshReview = reviewOfIssue(intake.repoKey, intake.number)
+      checkedHead = evidence.headCommit
+      checkedEvent = (evidence.events ?? freshEvents).at(-1)?.seq
+      checkedReview = freshReview
       const baseDecision = planProgress(record, resumeIntake, evidence, freshReview)
       if (recall) {
         const recallDecision = planHandoffRecall({ record, intake: resumeIntake, review: freshReview, evidence })
@@ -710,11 +722,17 @@ export function createCapacityService(ctx, deps, config = {}) {
     // 用最新原生日志重算人工门，并识别进行中的实时人工回合；门闩落下或
     // 用户正在驾驶时取消本轮——本调度占有的席位随即释放，已运行的原生
     // 会话不被抢停。
-    const manualBeforePrompt = resume ? async (freshRecord) => {
+    const manualBeforePrompt = async (freshRecord) => {
       if (!freshRecord) return { proceed: false, reason: '执行登记缺失' }
       const latest = nativeServices()
-      const events = await readSessionEvents(latest.sessionController, freshRecord.sessionId, AbortSignal.timeout(5000)).catch(() => null)
+      const events = resume ? await readSessionEvents(latest.sessionController, freshRecord.sessionId, AbortSignal.timeout(5000)).catch(() => null) : []
       if (events === null) return { proceed: false, reason: '投递前原生日志不可读，保持等待' }
+      let state
+      try { state = await latest.sessionController.state({ sessionId: freshRecord.sessionId }, AbortSignal.timeout(5000)) }
+      catch { return { proceed: false, reason: '投递前原生会话状态不可读，保持等待' } }
+      const blocked = nativeDispatchBlock(state)
+      if (blocked) return { proceed: false, reason: blocked }
+      if (!resume) return { proceed: true }
       const turns = summarizeUserTurns(events, freshRecord.deliveries.map(delivery => delivery.id), { includeOpen: true, extraAutomaticIds: boardContinueAutomaticIds(freshRecord), humanEvents: latest.userEvents?.(events, freshRecord.sessionId, freshRecord.spaceId) })
       const plan = planManualGate({ gate: freshRecord.manualGate ?? null, turns })
       if (plan.changed && plan.gate) executionStore.update(freshRecord.id, next => { next.manualGate = plan.gate })
@@ -722,6 +740,16 @@ export function createCapacityService(ctx, deps, config = {}) {
       if (gate?.active === true) return { proceed: false, reason: '人工门闩在复核期间落下：' + (gate.reason ?? 'stopped'), evidence: { manualGate: gate } }
       const openUserTurn = turns.find(turn => turn.endKind === null && turn.kind === 'user' && turn.userSeq !== null && !turn.hive)
       if (openUserTurn) return { proceed: false, reason: '实时人工回合进行中，不抢占', evidence: { openTurnSeq: openUserTurn.seq } }
+      const current = freshIntakeOf(intake)
+      const review = reviewOfIssue(intake.repoKey, intake.number)
+      if (!current || current.id !== intake.id || startStopReason(current) || current.queue?.ready === false
+        || !gateOpen() || pausedSpaceReason(intake.spaceId)
+        || events.at(-1)?.seq !== checkedEvent || summarizeTurns(events).open
+        || (checkedHead && headCommitOf(freshRecord.worktreePath) !== checkedHead)
+        || review?.id !== checkedReview?.id || review?.status !== checkedReview?.status
+        || review?.currentCandidate?.commit !== checkedReview?.currentCandidate?.commit) {
+        return { proceed: false, reason: '复核期间工单、会话或候选已变化，取消本轮续做' }
+      }
       if (!recall && deps.pendingFirstReview && waitingForFirstReview(freshRecord, headCommitOf(freshRecord.worktreePath), decision)) {
         return { proceed: false, reason: '当前候选已进入独立首审，取消普通续做' }
       }
@@ -757,7 +785,7 @@ export function createCapacityService(ctx, deps, config = {}) {
         }
       }
       return { proceed: true }
-    } : null
+    }
     // T44b: the SAME capacity gate guards regular and resume dispatch on the
     // #22 beforePrompt chain (see composeCapacityBeforePrompt): manual first,
     // capacity last, so the newest capacity state always wins the write. A

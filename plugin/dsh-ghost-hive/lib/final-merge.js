@@ -742,16 +742,17 @@ export async function mergeApprovedFinal({
           assertMergeNotForbidden(authorizationStore, { space, intake })
         }
       }
-      const freshCandidate = await readCandidate({ exec, worktreePath: execution.worktreePath, branch: execution.branch })
-      if (freshCandidate.head !== candidate.head) {
-        throw new ReleaseError('CANDIDATE_MOVED_BEFORE_WRITE', '写前复核发现候选已从 ' + candidate.head + ' 变为 ' + freshCandidate.head + '；放弃本次写入，按新候选补验并重新评估。')
-      }
       // #216：合入前必要工作记录未存档时等待，零封条、零远端写入；已进入写封条的恢复不重走闸门。
       if (typeof beforeMerge === 'function') {
         const check = beforeMerge({ phase: 'merge', intake, space, record, candidateCommit: candidate.head, targetHead, prNumber: activeRelease.pullRequest.number })
         const recordGate = typeof check?.then === 'function' ? await check : check
         if (recordGate?.allow === false) return { record, merged: false, closed: false, held: true, reason: recordGate.reason ?? 'DELIVERY_RECORDS_MISSING', readiness: recordGate.readiness ?? null }
       }
+      const freshCandidate = await readCandidate({ exec, worktreePath: execution.worktreePath, branch: execution.branch })
+      if (freshCandidate.head !== candidate.head) {
+        throw new ReleaseError('CANDIDATE_MOVED_BEFORE_WRITE', '写前复核发现候选已从 ' + candidate.head + ' 变为 ' + freshCandidate.head + '；放弃本次写入，按新候选补验并重新评估。')
+      }
+      assertReviewUsable({ reviewStore, execution, intake, candidateHead: freshCandidate.head, evidenceGate })
       // 最后一个 await 之后、写封条与远端写入之前同步复核：禁止优先；预设策略修订必须仍是判定的修订，
       // 不得复用过期模型/白名单允许结果。同步段不可被策略变更插入。
       if (authorizationStore) {
