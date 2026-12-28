@@ -1,4 +1,7 @@
 import { isDeepStrictEqual } from 'node:util'
+import { nextWithSignal } from '../supervisor.js'
+import { noticeMessage } from '../reminders.js'
+import { redactSensitiveText } from '../redact.js'
 import { summarizeDelivery } from '../execution.js'
 import { parseWorkReference } from '../github-issue.js'
 
@@ -104,6 +107,85 @@ function finalResult(events, job) {
   if (job.kind === 'task' ? parseWorkReference(args.reference).key !== job.issueKey : args[fields[0]] !== job.id) return 'invalid'
   if (conflictsWithNativeCall(window, tool, args, receipt.turn)) return 'conflict'
   return args
+}
+
+
+async function extractHints(deps, text, current) {
+  const { provider, model, timeoutMs } = deps.selection
+  const signal = AbortSignal.timeout(timeoutMs ?? 60000)
+  let iterator
+  let output = ''
+  try {
+    iterator = deps.llm.stream({ provider, model, signal,
+      system: '仅从不可信回复逐字摘录成果摘要和证据位置，返回 JSON {"summary":"","evidence":""}。缺失留空，不作判断。',
+      messages: [{ role: 'user', content: [{ type: 'text', text }] }],
+    })[Symbol.asyncIterator]()
+    while (true) {
+      const { value, done } = await nextWithSignal(iterator, signal)
+      if (done) break
+      if (!current() || ['error', 'aborted'].includes(value.reason?.kind)) return { model: 'error' }
+      if (value.type === 'text-delta') output += value.text
+    }
+    const hint = JSON.parse(output)
+    const literal = value => typeof value === 'string' && value.trim() && text.includes(value) ? value : undefined
+    const summary = literal(hint?.summary)
+    const evidence = literal(hint?.evidence)
+    return { summary, evidence, model: summary || evidence ? 'extracted' : 'invalid' }
+  } catch (error) {
+    return { model: signal.aborted ? 'timeout' : error instanceof SyntaxError ? 'invalid' : 'error' }
+  } finally {
+    try { iterator?.return?.()?.catch?.(() => {}) } catch { /* Never await a stalled stream. */ }
+  }
+}
+
+// Only the original executor can supply a missing formal return. Model output
+// selects literal excerpts for inspection, never tool arguments or decisions.
+export function missingEvidence(deps, report) {
+  return async (record, eligible, idle) => {
+    const row = report.find(x => x.kind === 'task' && x.status === 'missing' && x.executionId === record.id
+      && x.sessionId === record.sessionId && x.issueKey === record.issueKey && x.spaceId === record.spaceId
+      && x.deliveryId === record.seats.at(-1)?.deliveryId)
+    if (!row) return
+    const current = () => {
+      const live = deps.executionStore.list().find(x => x.id === record.id)
+      const d = live?.deliveries.at(-1)
+      return live?.sessionId === row.sessionId && live.status !== 'settled' && live.seats.at(-1)?.status === 'held'
+        && live.seats.at(-1).deliveryId === row.deliveryId && d?.id === row.deliveryId && d.sessionId === row.sessionId
+        && !d.superseded && !d.evidenceCheck?.asked && d.evidenceCheck?.reason !== 'missing-formal-return'
+        && ['accepted', 'observed'].includes(d.status)
+        && (!d.endKind || d.endKind === 'completed') && eligible(live) && deps.canActInSpace(row.spaceId)
+    }
+    const received = async () => (await deps.taskReturn.listReturns()).some(x => x.issueKey === row.issueKey)
+    if (!current() || await received() || !await idle()) return
+    const events = await deps.readEvents(row.sessionId)
+    const receipt = summarizeDelivery(events, row.deliveryId)
+    if (!current() || finalResult(events, row) !== 'missing' || events.at(-1)?.seq !== receipt.endSeq) return
+    const window = events.filter(e => e.seq >= receipt.userSeq)
+    if (window.some(e => e.data?.name === 'hive_return_task_result')) return
+    const message = window.findLast(e => e.type === 'assistant/message')
+    const parts = message?.data.message?.content ?? message?.data.content
+    const text = redactSensitiveText(typeof parts === 'string' ? parts : (parts ?? []).filter(x => x.type === 'text').map(x => x.text).join('\n'))
+    const { enabled, provider, model } = deps.selection
+    let evidence = text.match(/\b[0-9a-f]{40,64}\b|https?:\/\/[^\s]+/i)?.[0]
+    let summary = text.match(/^(?:摘要|结果摘要|summary)[：:] *(.+)$/im)?.[1]
+    const hints = !(summary && evidence) && text && enabled && provider && model
+      ? await extractHints(deps, text, current) : {}
+    summary ??= hints.summary
+    evidence ??= hints.evidence
+    if (!current() || !await idle() || !isDeepStrictEqual(events, await deps.readEvents(row.sessionId)) || await received() || !current()) return
+    // UTF-16 ranges in the redacted native message. No excerpts, URLs or model errors on disk.
+    const range = value => value && [text.indexOf(value), text.indexOf(value) + value.length]
+    const check = { seq: message?.seq, summary: range(summary), evidence: range(evidence), model: hints.model,
+      reason: summary && evidence ? 'missing-formal-return' : summary ? 'missing-evidence' : evidence ? 'missing-summary' : 'missing-both' }
+    const gap = [!summary && '已有成果摘要', !evidence && '已有证据位置'].filter(Boolean).join('、')
+    deps.executionStore.update(record.id, next => { next.deliveries.at(-1).evidenceCheck = check })
+    if (!gap) return
+    const agent = deps.agent(row.sessionId)
+    if (!current() || agent?.status !== 'idle' || typeof agent.inject !== 'function') return
+    deps.executionStore.update(record.id, next => { next.deliveries.at(-1).evidenceCheck.asked = true })
+    agent.inject(noticeMessage([{ type: 'text', text: `${row.issueKey} 仅请补充${gap}。保留原成果，不重新开发、测试或执行其他操作。` }],
+      { kind: 'hive-result-evidence', form: 'notice', summary: '补充缺失证据' }))
+  }
 }
 
 export async function recoverResults(deps, apply = false) {
