@@ -3,6 +3,7 @@
 // the previous process never ran cleanup. Only a human can resume management.
 import fs from 'node:fs'
 import path from 'node:path'
+import { testCommandDigest } from './review.js'
 
 /** The authenticated settings panel sends only a decision and the snapshot it displayed. */
 export function createSchedulingControl({ lifecycle, queue, pause, reconcile, afterResume }) {
@@ -398,6 +399,85 @@ export function manualResumeWithAuthorization({ lifecycle, verdict, note = null 
   return lifecycle.manualResume({ note })
 }
 
+// Only the live observer can establish a clean candidate before and after a test.
+// A native Bash receipt alone proves an outcome, never the version it ran on.
+function startupTests(record, session) {
+  const runs = (record?.testRuns ?? []).filter(run => run.sessionId === record.sessionId)
+  const tests = new Map(runs.map(run => [run.callSeq + ':' + run.commandDigest, {
+    nativeSeq: run.callSeq, commandDigest: run.commandDigest, head: run.head, exitCode: run.exitCode, status: 'unverified',
+  }]))
+  const deliveries = new Set((record?.deliveries ?? []).filter(d => d.sessionId === record.sessionId && d.status !== 'rejected').map(d => d.id))
+  const tree = session?.worktree
+  let turn = null
+  let assigned = false
+  const calls = new Map()
+  const results = new Map()
+  const roots = new Map()
+  const bindingCounts = new Map()
+  for (const { type, seq, sessionId, data } of session?.events ?? []) {
+    if (!data || !Number.isSafeInteger(seq) || (sessionId != null && sessionId !== record.sessionId)) continue
+    if (type === 'turn/start' || type === 'turn/end') {
+      assigned = false
+      turn = type === 'turn/start' ? data.turn : null
+    }
+    if (type === 'user/message') {
+      const source = data.source
+      if (source?.rpcId == null && ['runtime-context', 'skill-catalog', 'time-context'].includes(source?.kind)) continue
+      assigned = source?.kind === 'user' && source.rpcId != null && deliveries.has(source.rpcId)
+    }
+    if (!assigned || turn == null || data.turn !== turn || data.step == null) continue
+    if (type === 'tool/call' && data.name === 'run_code') roots.set(data.callId, seq)
+    const nested = type === 'tool/ptc-dispatch-start' || type === 'tool/ptc-dispatch'
+    const id = nested ? data.subCallId : type === 'tool/result' ? data.message?.toolCallId : data.callId
+    if (!id) continue
+    if (type === 'tool/result' || type === 'tool/ptc-dispatch') {
+      results.set(id, results.has(id) ? null : { seq, data, nested })
+    } else if ((type === 'tool/call' || nested) && data.name === 'bash' && !data.host) {
+      if (calls.has(id)) { calls.set(id, null); continue }
+      let args = data.arguments
+      if (typeof args === 'string') { try { args = JSON.parse(args) } catch { continue } }
+      if (typeof args?.command !== 'string' || args.run_in_background || args.sandbox_permissions) continue
+      if (!args.description?.startsWith?.('[HIVE-TEST] ') && !/^# \[HIVE-TEST\]\r?\n/u.test(args.command)) continue
+      const commandDigest = testCommandDigest(args.command)
+      if (args.workdir !== undefined) {
+        if (typeof args.workdir !== 'string' || !record.worktreePath) continue
+        try {
+          if (fs.realpathSync(path.resolve(record.worktreePath, args.workdir)) !== tree?.toplevel) continue
+        } catch { continue }
+      }
+      const rootSeq = nested ? roots.get(data.rootCallId) : seq
+      const key = rootSeq + ':' + commandDigest
+      bindingCounts.set(key, (bindingCounts.get(key) ?? 0) + 1)
+      calls.set(id, { seq, data, nested, commandDigest, rootSeq, key })
+    }
+  }
+  for (const [id, call] of calls) {
+    if (!call) continue
+    const { seq, data, nested, commandDigest, rootSeq, key } = call
+    const result = results.get(id)
+    const end = result?.data
+    const message = nested ? end : end?.message
+    const paired = result?.seq > seq && result.nested === nested && data.turn === end.turn && data.step === end.step
+      && !end.error && message?.isError === false && (nested
+        ? rootSeq < seq && end.rootCallId === data.rootCallId && end.parentCallId === data.parentCallId && end.name === 'bash'
+        : message.role === 'tool' && message.source?.kind === 'tool' && message.source.callId === id
+          && [end.name, message.toolName, message.name].every(name => name == null || name === 'bash'))
+    const last = paired && Array.isArray(message.content) ? message.content.at(-1) : null
+    const code = last?.type === 'text' && typeof last.text === 'string' ? last.text.match(/(?:^|\n)\[exit code: (\d{1,3})\]\s*$/u)?.[1] : null
+    const exitCode = code != null && Number(code) <= 255 ? Number(code) : null
+    // One run_code event can contain multiple identical Bash calls. The live
+    // observer only binds the root, so never assign one proof to both calls.
+    const matches = runs.filter(r => r.callSeq === rootSeq && r.rootCallId === (nested ? data.rootCallId : id) && r.commandDigest === commandDigest)
+    const run = matches.length === 1 && bindingCounts.get(key) === 1 ? matches[0] : null
+    if (matches.length && !run) tests.delete(key)
+    const verified = run && run.exitCode === exitCode && tree?.readable && tree.dirtyPaths === 0 && run.head === tree.head
+      && run.branch === tree.branch && run.branch === record.branch && run.cwd === tree.toplevel
+    tests.set(run ? key : seq + ':' + commandDigest, { nativeSeq: seq, commandDigest, head: run?.head ?? null, exitCode: exitCode ?? run?.exitCode ?? null,
+      status: verified ? 'verified' : 'unverified' })
+  }
+  return [...tests.values()]
+}
+
 /**
  * Reconcile the disable window against the current world. Read-only: it reads
  * the persisted ledger, native session state, Git facts and (when injected)
@@ -462,7 +542,7 @@ export async function reconcileDisableWindow({ window, executionStore, intakeSto
       pullRequests: prs,
       receipts: session?.receipts ?? {},
       worktree: session?.worktree ?? null,
-      tests: (record?.testRuns ?? []).map(({ head, exitCode }) => ({ head, exitCode })),
+      tests: startupTests(record, session),
       nativePendingInput: session?.pendingInput ?? null,
       sessionError: session?.error ?? null,
       seatBefore: before.seat?.status ?? null,
@@ -483,7 +563,7 @@ export async function reconcileDisableWindow({ window, executionStore, intakeSto
     })
   }
   const changedArtifacts = entries.filter(entry => entry.newCommits > 0 || entry.newDeliveries.length > 0 || entry.remote.status === 'changed' || (entry.issueStateBefore !== null && entry.issueStateAfter !== null && entry.issueStateBefore !== entry.issueStateAfter)).map(entry => entry.issueKey)
-  const unverified = entries.filter(entry => entry.worktree?.readable === false || entry.pullRequests === null || entry.nativeStatus === 'unverified' || entry.issueStateStatus === 'unverified' || entry.remote.status === 'unverified').map(entry => entry.issueKey)
+  const unverified = entries.filter(entry => entry.tests.some(test => test.status === 'unverified') || entry.worktree?.readable === false || entry.pullRequests === null || entry.nativeStatus === 'unverified' || entry.issueStateStatus === 'unverified' || entry.remote.status === 'unverified').map(entry => entry.issueKey)
   return {
     at: now(),
     entries,
