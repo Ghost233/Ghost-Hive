@@ -60,10 +60,10 @@ async function gitText(exec, repoPath, args, trim = true) {
   }
 }
 
-function readDeclaredLogin(gitRoot) {
+export function readDeclaredLogin(gitRoot) {
   try {
     const file = path.join(gitRoot, '.ghswitch')
-    const stat = fs.statSync(file)
+    const stat = fs.lstatSync(file)
     if (!stat.isFile() || stat.size > 4096) return null
     const line = fs.readFileSync(file, 'utf8').trim()
     return GITHUB_LOGIN_RE.test(line) ? line : null
@@ -74,7 +74,7 @@ function readDeclaredLogin(gitRoot) {
 
 const HELPER_REMEDY = '请在仓库根的 .ghswitch 填写唯一的 GitHub 登录名，或使用 configure-gh-account 为该仓库配置独立 GH_CONFIG_DIR，并核对 gh auth login。'
 
-function parseCredentialRoute(helper) {
+export function parseCredentialRoute(helper) {
   if (/[;&|><`$(){}'"\\\n\r]/.test(helper) || !helper.startsWith('!')) return null
   const tokens = helper.slice(1).split(/\s+/)
   const ghBinary = tokens.at(-3)

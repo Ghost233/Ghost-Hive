@@ -878,6 +878,17 @@ window.__ModuleLoader__.load({
         remote: '远端',
         account: '账号',
         checkAccount: '核对 GitHub 账号',
+        pinAccount: '固定 GitHub 账号',
+        pinReady: '账号已固定',
+        pinHelp: '请确认本仓库的提交身份。保存会写入 Git 配置、.ghswitch 和根目录 .gitignore。',
+        pinName: '提交姓名',
+        pinEmail: '提交邮箱',
+        pinChoose: '选择 GitHub 账号',
+        pinBatch: '检查全部仓库账号',
+        pinNeeded: '待固定',
+        pinFailed: '核验失败',
+        pinBind: '绑定并固定账号',
+        pinConfirm: '我已核对账号与提交身份',
         accountDrift: '当前远端与绑定仓库不一致，请核对工作区。',
         initOnBind: '绑定新业务仓时请负责人生成仓库说明（仅影响之后的绑定）',
         ownerProfile: '查看负责人资料',
@@ -1878,6 +1889,17 @@ window.__ModuleLoader__.load({
         remote: 'Remote',
         account: 'Account',
         checkAccount: 'Check GitHub account',
+        pinAccount: 'Pin GitHub account',
+        pinReady: 'Account pinned',
+        pinHelp: 'Confirm this repository’s commit identity. Saving updates Git config, .ghswitch and the root .gitignore.',
+        pinName: 'Commit name',
+        pinEmail: 'Commit email',
+        pinChoose: 'Choose a GitHub account',
+        pinBatch: 'Check all repository accounts',
+        pinNeeded: 'Not pinned',
+        pinFailed: 'Check failed',
+        pinBind: 'Bind and pin account',
+        pinConfirm: 'I have checked the account and commit identity',
         accountDrift: 'Current origin differs from the bound repository. Check the workspace.',
         initOnBind: 'Ask the owner for a description when binding a new business repository (future bindings only)',
         ownerProfile: 'Owner profile',
@@ -2935,6 +2957,7 @@ window.__ModuleLoader__.load({
       .hive-page .hive-repos-list { display: flex; flex-direction: column; gap: 8px; }
       .hive-page .hive-repos-add-form { scroll-margin-top: 56px; outline: none; }
       .hive-page .hive-repos-card { padding: 10px 12px; scroll-margin-top: 56px; outline: none; }
+.hive-page .hive-repos-card :is(input,select,button) { scroll-margin-top: calc(var(--hive-top) + 135px) }
       .hive-page .hive-repos-card-coord { border-left: 3px solid var(--dsw-alias-state-business-primary); background: color-mix(in srgb, var(--dsw-alias-button-primary-dimmed) 28%, var(--dsw-alias-bg-layer-1)); }
       .hive-page .hive-repos-card[hidden], .hive-page .hive-repos-card-body[hidden] { display: none; }
       .hive-page .hive-repos-section-anchor[hidden], .hive-page .hive-repos-section[hidden] { display: none; }
@@ -3109,7 +3132,29 @@ window.__ModuleLoader__.load({
         branches.length ? h('datalist', { id: listId }, branches.map(b => h('option', { key: b.ref, value: b.name }, `${b.name} (${b.source === 'local' ? 'local' : b.ref})`))) : null)
     }
 
+    function accountDraft(plan) {
+      return { origin: plan.origin, login: plan.login, name: plan.name, email: plan.email, confirmed: false }
+    }
+
+    function AccountFields({ t, plan, draft, setDraft, busy }) {
+      if (!plan) return null
+      if (plan.problem) return h('p', { className: 'hive-hint', role: 'status' }, plan.problem)
+      if (plan.fixed) return h('p', { className: 'hive-hint', role: 'status' }, t('pinReady') + ' · ' + plan.login)
+      const update = patch => setDraft({ ...draft, confirmed: false, ...patch })
+      return h('fieldset', { className: 'hive-field', disabled: busy, style: { minWidth: 0, border: 0, padding: 0, margin: 0 } },
+        h('label', { className: 'hive-label' }, h('input', { type: 'checkbox', checked: !!draft, onChange: e => setDraft(e.target.checked ? accountDraft(plan) : null) }), ' ', t('pinAccount')),
+        draft && h('div', { className: 'hive-form' },
+          h('p', { className: 'hive-hint' }, t('pinHelp')),
+          h('label', { className: 'hive-field' }, t('account'), h('select', { className: 'hive-select', value: draft.login, required: true, disabled: !!plan.declared, onChange: e => update({ login: e.target.value, name: '', email: '' }) },
+            h('option', { value: '' }, t('pinChoose')), plan.candidates.map(v => h('option', { key: v, value: v }, v)))),
+          ['name', 'email'].map(key => h('label', { className: 'hive-field', key }, t(key === 'name' ? 'pinName' : 'pinEmail'),
+            h('input', { className: 'hive-input', type: key === 'email' ? 'email' : 'text', required: true, maxLength: 254, value: draft[key], onChange: e => update({ [key]: e.target.value }) }))),
+          h('label', { className: 'hive-hint' }, h('input', { type: 'checkbox', required: true, checked: draft.confirmed, onChange: e => update({ confirmed: e.target.checked }) }), ' ', t('pinConfirm'))))
+    }
+
     function BindWorkspaceForm({ t, space, workspaces, mode, onBound, onCancel, callRemote }) {
+      const [accountSetup, setAccountSetup] = useState(null)
+      const selected = useRef('')
       const [workspaceId, setWorkspaceId] = useState('')
       const [displayName, setDisplayName] = useState('')
       const [devBranch, setDevBranch] = useState('')
@@ -3129,24 +3174,27 @@ window.__ModuleLoader__.load({
       const emptyCoordination = mode === 'coordination' && inspection?.empty === true
       const pick = async (event) => {
         const id = event.target.value
+        selected.current = id
+        setAccountSetup(null)
         setWorkspaceId(id)
         setInspection(null)
         setDevBranch('')
         setDisplayName('')
         setError(null)
-        if (!id) return
+        if (!id) { setInspecting(false); return }
         const ws = workspaces.find(item => item.id === id)
         if (ws && !ws.binding) setDisplayName(ws.title)
         setInspecting(true)
         try {
           const facts = await callRemote('inspectWorkspace', { workspaceId: id })
+          if (selected.current !== id) return
           setInspection(facts)
           if (ws?.binding?.displayName) setDisplayName(ws.binding.displayName)
           else if (facts.repoName) setDisplayName(facts.repoName)
           const names = facts.branches.map(b => b.name)
           const preferred = facts.currentBranch && names.includes(facts.currentBranch) ? facts.currentBranch : names.includes('dev') ? 'dev' : names.find(n => n.endsWith('/dev')) ?? names[0] ?? ''
           setDevBranch(preferred)
-        } catch (err) { setError(err.message) } finally { setInspecting(false) }
+        } catch (err) { if (selected.current === id) setError(err.message) } finally { if (selected.current === id) setInspecting(false) }
       }
       const submit = async (event) => {
         event.preventDefault()
@@ -3154,8 +3202,8 @@ window.__ModuleLoader__.load({
         setBusy(true)
         setError(null)
         try {
-          if (mode === 'coordination') await onBound('enableMultiRepo', { spaceId: space.id, workspaceId, ...(emptyCoordination ? {} : { devBranch }) })
-          else await onBound('bindWorkspace', { spaceId: space.id, workspaceId, devBranch, displayName: displayName.trim() })
+          if (mode === 'coordination') await onBound('enableMultiRepo', { spaceId: space.id, workspaceId, ...(accountSetup ? { accountSetup } : {}), ...(emptyCoordination ? {} : { devBranch }) })
+          else await onBound('bindWorkspace', { spaceId: space.id, workspaceId, devBranch, displayName: displayName.trim(), ...(accountSetup ? { accountSetup } : {}) })
         } catch (err) { setError(err.message); setBusy(false) }
       }
       return h('section', { className: 'hive-card', 'aria-labelledby': headingId },
@@ -3178,6 +3226,7 @@ window.__ModuleLoader__.load({
             h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, t('account')), h('div', null, h(AccountBadge, { account: inspection.account, t }))),
             h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, t('currentBranch')), h('span', { className: 'hive-fact-v hive-mono' }, inspection.currentBranch ?? '—'))) : null,
           inspection?.account?.status !== 'verified' && inspection?.account?.reason ? h('p', { className: 'hive-hint', role: 'status' }, inspection.account.reason) : null,
+          !isPromote && h(AccountFields, { t, plan: inspection?.accountPlan, draft: accountSetup, setDraft: setAccountSetup, busy }),
           emptyCoordination ? h('p', { className: 'hive-hint' }, t('emptyCoordinationHint')) : null,
           mode !== 'coordination' ? h('div', { className: 'hive-field' },
             h('label', { className: 'hive-label', htmlFor: dnId }, t('displayName')),
@@ -3187,7 +3236,7 @@ window.__ModuleLoader__.load({
             h(BranchSelect, { t, id: brId, branches: inspection?.branches ?? [], value: devBranch, onChange: setDevBranch }),
             h('span', { className: 'hive-hint', id: brHintId }, t('branchHint'))) : null,
           error ? h('p', { className: 'hive-error', role: 'alert' }, error) : null,
-          h('div', null, h('button', { type: 'submit', className: 'hive-btn hive-btn-primary', disabled: busy || inspecting || !workspaceId }, busy ? t('saving') : mode === 'coordination' ? t('coordination') : t('bindWorkspace')))))
+          h('div', null, h('button', { type: 'submit', className: 'hive-btn hive-btn-primary', disabled: busy || inspecting || !workspaceId || (accountSetup && !accountSetup.confirmed) }, busy ? t('saving') : accountSetup ? t('pinBind') : mode === 'coordination' ? t('coordination') : t('bindWorkspace')))))
     }
 
     function repoMatchesFilter(repo, role, query, roleFilter) {
@@ -3228,13 +3277,30 @@ window.__ModuleLoader__.load({
       const repoTitle = repo.displayName ?? repo.repoName
       const [verified, setVerified] = useState(null)
       const [checking, setChecking] = useState(false)
+      const [plan, setPlan] = useState(null)
+      const [draft, setDraft] = useState(null)
       const account = verified ?? repo.account
+      const saveAccount = async event => {
+        event.preventDefault()
+        if (!draft?.confirmed || checking) return
+        setChecking(true)
+        try {
+          const result = await callRemote('repositoryAccount', { input: { spaceId: space.id, workspaceId: repo.workspaceId, setup: draft } })
+          setPlan(result.accountPlan)
+          setVerified(result.account)
+          setDraft(null)
+        } catch (err) { setVerified({ status: 'unknown', reason: err.message }) }
+        finally { setChecking(false) }
+      }
       const checkAccount = async () => {
         setChecking(true)
         try {
+          setDraft(null)
+          setPlan(null)
           const facts = await callRemote('inspectWorkspace', { workspaceId: repo.workspaceId })
           if (!repo.remote?.host || modelRepositoryKey(facts) !== modelRepositoryKey(repo)) throw new Error(t('accountDrift'))
           setVerified(facts.account)
+          setPlan(facts.accountPlan)
         } catch (err) { setVerified({ status: 'unknown', reason: err.message }) }
         finally { setChecking(false) }
       }
@@ -3299,6 +3365,9 @@ window.__ModuleLoader__.load({
           h('div', { className: 'hive-actions' },
             h('button', { type: 'button', className: 'hive-btn hive-btn-sm', 'data-hive-action': 'check-account', disabled: checking, onClick: checkAccount }, checking ? t('checkingAccount') : t('checkAccount')),
             h('span', { role: 'status', className: 'hive-hint' }, account?.status === 'verified' ? account.login : account?.reason ?? t('unknown'))),
+          plan && h('form', { className: 'hive-form', onSubmit: saveAccount },
+            h(AccountFields, { t, plan, draft, setDraft, busy: checking || busy }),
+            draft && h('button', { type: 'submit', className: 'hive-btn hive-btn-primary', disabled: busy || checking || !draft.confirmed }, t('pinAccount'))),
           h('div', { className: 'hive-owner-box', 'data-hive-owner': ownerless ? 'none' : repo.owner.id },
             ownerless
               ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: 3, minWidth: 0 } },
@@ -3741,6 +3810,34 @@ window.__ModuleLoader__.load({
             : null) : null)
     }
 
+    function AccountChecks({ t, space, callRemote }) {
+      const [rows, setRows] = useState([])
+      const [running, setRunning] = useState(false)
+      const current = useRef(0)
+      useEffect(() => () => { current.current++ }, [space.id])
+      const repos = repoListOf(space)
+      const check = async () => {
+        const id = ++current.current
+        setRunning(true)
+        setRows([])
+        for (const repo of repos) {
+          if (id !== current.current) return
+          let text
+          try {
+            const { accountPlan: p } = await callRemote('repositoryAccount', { input: { spaceId: space.id, workspaceId: repo.workspaceId } })
+            text = p.problem || (p.fixed ? t('pinReady') + ' · ' + p.login : t('pinNeeded') + (p.login ? ' · ' + p.login : ''))
+          } catch (err) { text = t('pinFailed') + ' · ' + err.message }
+          if (id !== current.current) return
+          setRows(prev => [...prev, [repo.displayName || repo.repoName, text]])
+        }
+        setRunning(false)
+      }
+      return repos.length > 0 && h('div', { className: 'hive-card' },
+        h('button', { type: 'button', className: 'hive-btn', onClick: running ? () => { current.current++; setRunning(false) } : check }, running ? t('cancel') : t('pinBatch')),
+        (running || rows.length > 0) && h('span', { role: 'status' }, ` ${rows.length} / ${repos.length}`),
+        rows.length > 0 && h('ul', { className: 'hive-hint', style: { maxHeight: 240, overflow: 'auto' } }, rows.map(([name, text], i) => h('li', { key: i }, name + ' · ' + text))))
+    }
+
     function SpaceDetail({ t, space, snapshot, callRemote, refresh, notify, openSession, unarchiveSession, startConsult }) {
       const [busy, setBusy] = useState(false)
       const [adding, setAdding] = useState(false)
@@ -3893,6 +3990,7 @@ window.__ModuleLoader__.load({
             h('input', { type: 'checkbox', checked: space.repoDescriptionInitOnBind === true, disabled: busy,
               onChange: event => run('setRepoDescriptionInitOnBind', { spaceId: space.id, enabled: event.target.checked }, t('savedSpace')).catch(err => setNotice(err.message)) }),
             t('initOnBind'))),
+        h(AccountChecks, { key: space.id, t, space, callRemote }),
         space.multiRepoMode && !space.coordinationRepo
           ? h(BindWorkspaceForm, { key: space.id + ':coord', t, space, workspaces: snapshot.workspaces, mode: 'coordination', callRemote, onBound: (m, a) => run(m, a, t('savedSpace')) })
           : null,

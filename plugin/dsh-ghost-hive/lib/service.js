@@ -1,4 +1,5 @@
 import fs from 'node:fs'
+import { accountPlan, pinAccount } from './repository-account.js'
 import { listInFlightIssues } from './lifecycle.js'
 import { randomUUID } from 'node:crypto'
 import { matchesBinding, bindingWorkspace, workspaceDirectory, verifyBindingSnapshot } from './workspace.js'
@@ -363,6 +364,17 @@ function resolveRegisteredWorkspace(registry, workspaceId) {
   const workspace = registry.list().find(item => item.id === id)
   if (!workspace) throw new Error(`未找到原生 DSH 工作区：${id || '(空)'}`)
   return bindingWorkspace(registry, workspace)
+}
+
+function pinForBinding(service, workspace, spaceId, facts, setup, coordination, signal) {
+  return pinAccount(facts, setup, () => {
+    verifyBindingSnapshot(service.registry, workspace)
+    const space = service.store.getSpace(spaceId)
+    if (!space || spaceLifecycleOf(space) !== 'active') throw new Error('空间不存在或未启用。')
+    if (coordination) service.store.assertCoordinationRepoBindable({ spaceId, workspace })
+    else service.store.assertBindable({ spaceId, workspace })
+    if (allSpaceRepos(space).some(repo => repositoryKey(repo) === repositoryKey(facts))) throw new Error('该远端已绑定。')
+  }, signal)
 }
 
 async function inspectWorkspaceForBinding(workspace, devBranch, signal) {
@@ -1270,7 +1282,34 @@ export class HiveRemoteService extends TypertRemoteService {
     } catch (error) { throw toRemoteError(error) }
   }
 
-  /** Read-only Git remote, account and branch inspection for one registered workspace. */
+  /** Read-only by default. Only a confirmed Web setup can write to a bound repository. */
+  async repositoryAccount(input, signal) {
+    try {
+      const { spaceId, workspaceId, setup } = input ?? {}
+      const workspace = resolveRegisteredWorkspace(this.registry, workspaceId)
+      const bound = () => {
+        verifyBindingSnapshot(this.registry, workspace)
+        const space = this.store.getSpace(spaceId)
+        if (!space || (setup && spaceLifecycleOf(space) !== 'active')) throw new Error('空间不存在或未启用。')
+        const repo = allSpaceRepos(space).find(item => item.workspaceId === workspace.id)
+        if (!repo || repo.workspacePath !== workspace.path) throw new Error('工作区与绑定记录不一致。')
+        return repo
+      }
+      const repo = bound()
+      const facts = await inspectRepository(workspace.path)
+      assertWorkspaceRoot(workspace, facts)
+      const current = () => {
+        if (repositoryKey(bound()) !== repositoryKey(facts) || repo.remote?.url !== facts.remote?.url) throw new Error('远端已变更，请核对工作区。')
+      }
+      current()
+      signal?.throwIfAborted()
+      if (!setup) return { account: facts.account, accountPlan: await accountPlan(facts, { checkAccess: true, signal }) }
+      const account = await pinAccount(facts, setup, current, signal)
+      this.store.updateRepository({ spaceId, workspaceId: workspace.id, account })
+      return { account, accountPlan: await accountPlan({ ...facts, account }) }
+    } catch (error) { throw toRemoteError(error) }
+  }
+
   async inspectWorkspace(workspaceId, signal) {
     try {
       signal?.throwIfAborted()
@@ -1281,7 +1320,7 @@ export class HiveRemoteService extends TypertRemoteService {
       ])
       signal?.throwIfAborted()
       assertWorkspaceRoot(workspace, gitFacts)
-      return { ...gitFacts, branches }
+      return { ...gitFacts, branches, accountPlan: await accountPlan(gitFacts, { checkAccess: true, signal }) }
     } catch (error) { throw toRemoteError(error) }
   }
 
@@ -1479,7 +1518,7 @@ export class HiveRemoteService extends TypertRemoteService {
     } catch (error) { throw toRemoteError(error) }
   }
 
-  async enableMultiRepo(spaceId, workspaceId, devBranch, signal) {
+  async enableMultiRepo(spaceId, workspaceId, devBranch, accountSetup, signal) {
     try {
       const spaceIdText = String(spaceId ?? '').trim()
       const space = this.store.getSpace(spaceIdText)
@@ -1496,17 +1535,22 @@ export class HiveRemoteService extends TypertRemoteService {
       const workspace = resolveRegisteredWorkspace(this.registry, workspaceId)
       this.store.assertCoordinationRepoBindable({ spaceId: spaceIdText, workspace })
       const repoFacts = await inspectWorkspaceForCoordination(workspace, devBranch, signal)
+      if (accountSetup) repoFacts.account = await pinForBinding(this, workspace, spaceIdText, repoFacts, accountSetup, true, signal)
       verifyBindingSnapshot(this.registry, workspace)
       return { space: this.store.enableMultiRepo({ spaceId: spaceIdText, workspace, repoFacts }) }
     } catch (error) { throw toRemoteError(error) }
   }
 
-  async bindWorkspace(spaceId, workspaceId, devBranch, displayName, signal) {
+  async bindWorkspace(spaceId, workspaceId, devBranch, displayName, accountSetup, signal) {
     try {
       const workspace = resolveRegisteredWorkspace(this.registry, workspaceId)
       const spaceIdText = String(spaceId ?? '').trim()
       this.store.assertBindable({ spaceId: spaceIdText, workspace })
       const repoFacts = await inspectWorkspaceForBinding(workspace, devBranch, signal)
+      if (accountSetup) {
+        if (displayName != null && (!String(displayName).trim() || String(displayName).trim().length > 80)) throw new Error('请填写有效的仓库显示名。')
+        repoFacts.account = await pinForBinding(this, workspace, spaceIdText, repoFacts, accountSetup, false, signal)
+      }
       verifyBindingSnapshot(this.registry, workspace)
       // The display name is validated inside the same store commit: an invalid name
       // leaves the space unbound instead of failing after a persisted binding.
@@ -1815,7 +1859,7 @@ export class HiveRemoteService extends TypertRemoteService {
   }
 }
 
-const REMOTE_EXPORTS = ['inspectionHistory', 'inspectionSession', 'inspectionTargets', 'inspectionSetTargetPaused', 'inspectionCheckNow', 'snapshot', 'inspectWorkspace', 'branches', 'createSpace', 'updateSpace', 'managerChat', 'newManagerChat', 'managerHandoverStatus', 'managerHandover', 'managerConfigure', 'managerBrief', 'managerOldSession', 'managerResultArrive', 'managerResults', 'managerResultDeliver', 'managerRecover', 'managerRecoverSession', 'managerRecoveryStatus', 'ownerHandoverStatus', 'ownerHandover', 'ownerConfigure', 'ownerBrief', 'ownerOldSession', 'ownerConsultations', 'ownerRecover', 'ownerRecoverSession', 'ownerRecoveryStatus', 'deleteSpace', 'enableMultiRepo', 'bindWorkspace', 'setRepoDescriptionInitOnBind', 'updateRepository', 'board', 'capacity', 'setCapacityDefault', 'setCapacityOverride', 'setReviewCapacityDefault', 'setReviewCapacityOverride', 'setCapacityPaused', 'schedulingStatus', 'changeScheduling', 'stopIssue', 'continueIssue', 'taskDetail', 'adjustTaskPriority', 'inbox', 'suggestions', 'inboxPriority', 'inboxAnswerPending', 'reminderRules', 'saveReminderRule', 'setReminderRuleEnabled', 'deleteReminderRule', 'eventNotificationRules', 'saveEventNotificationRule', 'setEventNotificationRuleEnabled', 'deleteEventNotificationRule', 'handoff', 'inboxDecide', 'inboxMarkRead', 'onboarding', 'setServiceModel', 'completeOnboarding', 'skipOnboarding', 'capabilities', 'markInboxRead', 'actionAuthorization']
+const REMOTE_EXPORTS = ['inspectionHistory', 'inspectionSession', 'inspectionTargets', 'inspectionSetTargetPaused', 'inspectionCheckNow', 'snapshot', 'inspectWorkspace', 'repositoryAccount', 'branches', 'createSpace', 'updateSpace', 'managerChat', 'newManagerChat', 'managerHandoverStatus', 'managerHandover', 'managerConfigure', 'managerBrief', 'managerOldSession', 'managerResultArrive', 'managerResults', 'managerResultDeliver', 'managerRecover', 'managerRecoverSession', 'managerRecoveryStatus', 'ownerHandoverStatus', 'ownerHandover', 'ownerConfigure', 'ownerBrief', 'ownerOldSession', 'ownerConsultations', 'ownerRecover', 'ownerRecoverSession', 'ownerRecoveryStatus', 'deleteSpace', 'enableMultiRepo', 'bindWorkspace', 'setRepoDescriptionInitOnBind', 'updateRepository', 'board', 'capacity', 'setCapacityDefault', 'setCapacityOverride', 'setReviewCapacityDefault', 'setReviewCapacityOverride', 'setCapacityPaused', 'schedulingStatus', 'changeScheduling', 'stopIssue', 'continueIssue', 'taskDetail', 'adjustTaskPriority', 'inbox', 'suggestions', 'inboxPriority', 'inboxAnswerPending', 'reminderRules', 'saveReminderRule', 'setReminderRuleEnabled', 'deleteReminderRule', 'eventNotificationRules', 'saveEventNotificationRule', 'setEventNotificationRuleEnabled', 'deleteEventNotificationRule', 'handoff', 'inboxDecide', 'inboxMarkRead', 'onboarding', 'setServiceModel', 'completeOnboarding', 'skipOnboarding', 'capabilities', 'markInboxRead', 'actionAuthorization']
 for (const method of REMOTE_EXPORTS) {
   Remote({ name: method })(HiveRemoteService.prototype[method], {
     name: method,

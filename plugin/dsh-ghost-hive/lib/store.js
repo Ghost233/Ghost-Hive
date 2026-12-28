@@ -448,7 +448,7 @@ export function openHiveStore(filePath, { beforeWrite, now = () => new Date() } 
       commit(next)
       return structuredClone(target)
     },
-    updateRepository({ spaceId, workspaceId, displayName, devBranch }) {
+    updateRepository({ spaceId, workspaceId, displayName, devBranch, account }) {
       const space = getSpace(spaceId)
       if (!space) throw new HiveStoreError('SPACE_NOT_FOUND', `空间不存在：${spaceId}`)
       const current = allSpaceRepos(space).find(repo => repo.workspaceId === workspaceId)
@@ -456,6 +456,7 @@ export function openHiveStore(filePath, { beforeWrite, now = () => new Date() } 
       const next = structuredClone(document)
       const target = next.spaces.find(item => item.id === spaceId)
       const repo = allSpaceRepos(target).find(item => item.workspaceId === workspaceId)
+      if (account !== undefined) repo.account = structuredClone(account)
       if (displayName !== undefined) repo.displayName = normalizeDisplayName(displayName, '仓库显示名')
       if (devBranch !== undefined) {
         if (repo.owner === null) {

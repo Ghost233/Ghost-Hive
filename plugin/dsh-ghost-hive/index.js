@@ -8,7 +8,7 @@ import { createHiveCatalog } from './lib/tool-catalog.js'
 import { dshPath } from '@deepseek-ai/dsh-home-paths'
 import { openHiveStore } from './lib/store.js'
 import { assertWorkspaceRoot, inspectRepository, validateDevBranch, resolveGitHubCommandEnv } from './lib/inspect.js'
-import { displayRepository, resolveIssueOwner, allSpaceRepos, repositoryKey } from './lib/multi-repo.js'
+import { displayRepository, resolveIssueOwner, resolveRepository, allSpaceRepos, repositoryKey } from './lib/multi-repo.js'
 import { openIntakeStore } from './lib/intake-store.js'
 import { executeTakeover, executeProgressQuery, analyzeModelConfigurationIntent, assertModelConfigurationAuthority, assertSpaceManagerSession, assertSpaceMainSession, findCallerRepos, assertMainSessionHeader, executeScopeAdjustment, executeExternalChangeCheck, executeOwnerSplit, executeOwnerConvert, incompleteExpansionNotice } from './lib/intake.js'
 import { renderOwnerSplitTrace } from './lib/owner/split.js'
@@ -145,7 +145,7 @@ import { createAnswerContinuation } from './lib/inbox/answer-continuation.js'
 import { createKeyReportingService } from './lib/reporting/key-reporting.js'
 import { createSchedulingControl, openLifecycleGate, describeInFlight, reconcileDisableWindow, settingsDigest, diffSettings, bindResumeAuthorization, authorizeGlobalOperator } from './lib/lifecycle-gate.js'
 import { routeStandaloneReviewResult, assertStandaloneOwner, assertStandaloneReviewCaller, assertStandaloneRecoveryCaller, resolveStandaloneBinding, buildStandaloneOwnerHandoffInstruction } from './lib/standalone/index.js'
-import { installRoleSkills } from './lib/skills/role-skills.js'
+import { installRoleSkills, installAccountSkill } from './lib/skills/role-skills.js'
 import { installExecutorSkills } from './lib/skills/executor-skills.js'
 import { managerProjectMapGuidance } from './lib/manager/role-guidance.js'
 
@@ -834,6 +834,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   // M3 #205: register manager/owner role Skills through the native DSH skill
   // registry when available (optional service; core Hive never requires it).
   installRoleSkills(ctx, { logger: svc('logger') })
+  installAccountSkill(ctx, { logger: svc('logger') })
   // M3 #206: register the executor role Skill through the same native service.
   installExecutorSkills(ctx, { logger: svc('logger') })
   const intakeStore = openIntakeStore(path.join(stateDir, 'intakes.json'), { beforeWrite: lifecycle.requireCurrentLoad })
@@ -2954,6 +2955,32 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     },
   }))
 
+  catalogTools.register(defineTool({
+    name: 'hive_check_accounts',
+    description: 'Read account status for bound GitHub repositories. No credentials or changes. Omit repository for all in the current space.',
+    parameters: { spaceId: { type: 'string' }, repository: { type: 'string' } },
+    output: {
+      schema: { type: 'object', additionalProperties: false, properties: { results: { type: 'array', required: true, items: { type: 'string' } } } },
+      render: (_, value) => [{ type: 'text', text: value.results.join('\n') }],
+    },
+    async execute(args, exec) {
+      const callers = findCallerRepos({ listSpaces: () => store.listSpaces(), workspaceRegistry: svc('workspaceRegistry'), agent: exec.agent })
+      const choices = callers.filter(({ space }) => !args.spaceId || space.id === args.spaceId)
+      if (choices.length !== 1) throw new Error('请在已绑定的主会话中指定唯一空间。')
+      const { space } = choices[0]
+      const repos = args.repository ? [resolveRepository(space, args.repository)] : allSpaceRepos(space)
+      const results = []
+      for (const repo of repos) {
+        exec.signal?.throwIfAborted()
+        const label = displayRepository(repo)
+        try {
+          const { accountPlan: plan, account } = await remoteService.repositoryAccount({ spaceId: space.id, workspaceId: repo.workspaceId }, exec.signal)
+          results.push(label + ' · ' + (plan.problem || (plan.fixed ? '已固定 ' + account.login : '待配置 ' + (plan.login || '需选择账号'))))
+        } catch { results.push(label + ' · 核验失败，请检查绑定路径和远端') }
+      }
+      return { results }
+    },
+  }))
   catalogTools.register(defineTool({
     name: 'hive_list_spaces',
     description: 'List Ghost Hive spaces with their coordination workspace, business repositories, verified/unverified/unknown accounts, development branches, owner identities, and owner session entry. Read-only; never re-authenticates or starts sessions.',

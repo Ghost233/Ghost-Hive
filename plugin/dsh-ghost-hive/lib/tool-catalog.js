@@ -3,6 +3,7 @@ import { defineTool } from '@deepseek-ai/dsh-tools'
 // Groups control discovery only. Calls retain the original tool, schema and authorization.
 const groups = {
   default: 'list_spaces',
+  accounts: 'check_accounts',
   status: 'list_spaces query_issue_progress lifecycle list_ready_queue manager_summary_results task_return_batch discovery_status',
   space: 'create_space enable_multi_repo bind_workspace resolve_issue_owner update_owner',
   lifecycle: 'lifecycle pause_space archive_space resume_space unbind_space',

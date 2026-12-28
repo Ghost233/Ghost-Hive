@@ -14,6 +14,14 @@
 
 标准 gh 凭据助手支持按仓库或组织指定账号。多账号无法唯一核对时会停止并提示原因。执行 PR 的 Git 推送仍需独立 `GH_CONFIG_DIR`，API 令牌不会传给 Git 钩子。
 
+### 按仓库固定 GitHub 账号
+
+在「项目空间」关联工作区时，可勾选「固定 GitHub 账号」。选择已有的独立账号目录，核对本仓库提交姓名和邮箱后点击「绑定并固定账号」。已有仓库可展开后点击「核对 GitHub 账号」补配。普通绑定仍可单独使用。
+
+「检查全部仓库账号」逐仓只读检查，可中止。也可以在已绑定的主会话中手动调用 `/hive-configure-gh-account`，可附带一个 `owner/repo`。技能使用 `accounts` 组里的只读检查工具。只有用户明确要求配置的仓库才能写入。
+
+固定前核对 GitHub.com HTTPS 远端、实际登录与仓库读取权限。Hive 复用 Station 随包的 `configure-gh-account` 脚本，写本地 Git 身份、HTTPS 助手、`.ghswitch` 及项目根 `.gitignore` 的 `/.ghswitch` 规则，不自动提交。缺少独立账号目录或声明冲突时，请先在对应仓库使用 `/configure-gh-account`。读取成功不表示具有推送权限。若写入后回读失败，先重新检查本地状态。
+
 
 - `hive_create_space({ name, multiRepoMode? })`：创建单仓空间（默认）或显式多仓协作空间；不扫描目录、不自动绑定工作区。
 - `hive_enable_multi_repo({ spaceId, workspaceId | workspacePath?, devBranch? })`：指定协调工作区并启用多仓协作模式；已绑定单仓的空间可直接将原仓升级为协调仓，保留原任务和会话历史，解除原业务负责人及开发分支绑定。

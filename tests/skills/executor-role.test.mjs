@@ -238,7 +238,7 @@ test('#206 real plugin apply registers hive-executor with manager/owner on nativ
     assert.ok(names.includes('hive_read_project_map'))
     assert.ok(names.includes('hive_exchange'))
     const listed = await booted.nativeCtx.skills.list({ cwd: booted.stateDir })
-    assert.deepEqual(listed.map(item => item.name), ['hive-executor', 'hive-manager', 'hive-repo-owner'])
+    assert.deepEqual(listed.map(item => item.name), ['hive-configure-gh-account', 'hive-executor', 'hive-manager', 'hive-repo-owner'])
     const executor = await booted.nativeCtx.skills.get('hive-executor', { cwd: booted.stateDir })
     assert.equal(executor.name, 'hive-executor')
     assert.equal(executor.content, loadExecutorSkills()[0].content)
