@@ -155,7 +155,7 @@ function validateDocument(document) {
   return document
 }
 
-export function openExecutionStore(filePath) {
+export function openExecutionStore(filePath, { beforeWrite } = {}) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 })
   let document
   if (fs.existsSync(filePath)) {
@@ -166,6 +166,7 @@ export function openExecutionStore(filePath) {
   }
 
   function persist(next) {
+    beforeWrite?.()
     const temp = `${filePath}.${process.pid}.tmp`
     fs.writeFileSync(temp, JSON.stringify(next, null, 2) + '\n', { mode: 0o600 })
     fs.renameSync(temp, filePath)
