@@ -18,6 +18,7 @@ import { heldFromExecutions, planCapacity, DEFAULT_CAPACITY } from './capacity.j
 import { spaceLifecycleOf } from './lifecycle.js'
 import { parseAcceptanceItems, withOwningPlan, planResume, resumeDispatchMetadata, planManualGate, summarizeUserTurns, boardContinueAutomaticIds, dependencyPlanStateOf, dependencyWaitStampOf, sameDependencyWaitPlan } from './resume-guidance.js'
 import { readGitHubIssue, readGitHubSubIssuesPage } from './github-issue.js'
+import { managerOrderPassed } from './intake.js'
 import { hasUsableCompletedDelivery, recheckCompletedDependents, resumePendingExpansion } from './intake.js'
 import { createReviewAutoFix } from './review/auto-fix.js'
 import { createPostDeliveryRepairBackfill } from './integration/post-delivery-repair.js'
@@ -227,8 +228,11 @@ export function createCapacityService(ctx, deps, config = {}) {
         && item.number === intake.number && (item.spaceId ?? null) === (intake.spaceId ?? null)) ?? null
     } catch { return null }
   }
+  const orderPassed = intake => managerOrderPassed(intake, { intakeStore, reviewStore, executionStore })
   function startStopReason(intake, verifiedRepair = false) {
     if (!intake) return 'intake-missing'
+    if (intake.standalone?.initiatedBy?.kind === 'space-manager' && !['accepted', 'observed'].includes(intake.standalone.ownerHandoff?.outcome)) return 'waiting-for-owner-receipt'
+    if (intake.queue?.after && !orderPassed(intake)) return 'waiting-for-predecessor'
     if (intake.startIntent?.requested !== true) {
       try { if (!startAuthorizationOf(intake)) return 'no-start-intent' } catch { return 'batch-unverified' }
     }
@@ -249,6 +253,7 @@ export function createCapacityService(ctx, deps, config = {}) {
   // per-plan failure is contained so unrelated ready work keeps its own path.
   async function recheckDependents(completedKeys = null) {
     try {
+      intakeStore?.refreshManagerOrder?.(orderPassed)
       return await recheckCompletedDependents({
         listSpaces: () => typeof deps.store?.listSpaces === 'function' ? deps.store.listSpaces() : [],
         intakeStore, executionStore, completedKeys, readIssue,

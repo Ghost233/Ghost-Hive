@@ -1150,7 +1150,7 @@ export async function superviseIssue({
   const pendingRecheck = changes.length > 0 ? { changed: changes, since: entry.lastCheckedAt } : entry.pendingRecheck
   const provider = isNonEmptyString(supervisionSelection?.provider) ? supervisionSelection.provider : ''
   const model = isNonEmptyString(supervisionSelection?.model) ? supervisionSelection.model : ''
-  const selection = provider && model ? { provider, model } : null
+  const selection = provider && model ? { provider, model, ...(supervisionSelection.reasoningEffort ? { reasoningEffort: supervisionSelection.reasoningEffort } : {}) } : null
   const fail = error => {
     const saved = store.recordFailure(issueKey, { at, error, pendingRecheck, triggers: triggerReasons, selection, nextDueAt })
     const newInterruption = entryBefore.interruption?.id !== saved.interruption?.id
@@ -1220,8 +1220,7 @@ export async function superviseIssue({
   const prompt = buildSupervisionPrompt(evidence, maxPromptChars)
   try {
     const stream = llm.stream({
-      provider,
-      model,
+      ...selection,
       system: SYSTEM_PROMPT,
       messages: [{ role: 'user', content: [{ type: 'text', text: prompt }] }],
       signal: requestSignal,

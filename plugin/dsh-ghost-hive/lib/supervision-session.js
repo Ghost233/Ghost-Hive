@@ -5,6 +5,7 @@
 // Agent is compacted. A model's prose alone never upgrades an unreadable target
 // to a normal verdict.
 import fs from 'node:fs'
+import { serviceSelection, selectServiceModel } from './model-settings.js'
 import path from 'node:path'
 import { randomUUID, createHash } from 'node:crypto'
 import { readSessionEvents } from './execution.js'
@@ -265,13 +266,7 @@ export function createSupervisionSessionService({ stateDir, services, store = nu
   const iso = () => new Date(now()).toISOString()
   const signalFor = ms => typeof AbortSignal?.timeout === 'function' ? AbortSignal.timeout(ms) : new AbortController().signal
   const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
-  const resolveSelection = () => {
-    const current = typeof selection === 'function' ? selection() : selection
-    return {
-      provider: typeof current?.provider === 'string' ? current.provider.trim() : '',
-      model: typeof current?.model === 'string' ? current.model.trim() : '',
-    }
-  }
+  const resolveSelection = () => serviceSelection(selection)
 
   function persist(mutator) {
     const next = relationStore.load()
@@ -330,7 +325,8 @@ export function createSupervisionSessionService({ stateDir, services, store = nu
   async function observeTarget(targetInput, options = {}) {
     const target = targetInput ?? {}
     const at = iso()
-    const { provider: selectedProvider, model: selectedModel } = resolveSelection()
+    const chosen = resolveSelection()
+    const { provider: selectedProvider, model: selectedModel } = chosen
     if (typeof target.id !== 'string' || target.id === '' || typeof target.role !== 'string' || target.role === '') return { status: 'unavailable', reason: 'target-identity-missing', at }
     // #116 covers the formal Hive roles only. Temporary diagnosticians,
     // supervisors themselves, internal subagents and ordinary sessions never
@@ -388,11 +384,6 @@ export function createSupervisionSessionService({ stateDir, services, store = nu
       if (live === undefined || live === null) return { status: 'unavailable', reason: 'supervisor-session-unavailable', sessionId, at }
       if (typeof s.permissionPresets?.set !== 'function') return { status: 'unavailable', reason: 'permission-presets-unavailable', sessionId, at }
       s.permissionPresets.set(live, 'read-only')
-      let modelValue
-      try { modelValue = await controller.selectModel({ sessionId, provider: selectedProvider, model: selectedModel }) } catch (error) {
-        return { status: 'unavailable', reason: 'supervision-model-selection-failed', detail: String(error?.message ?? error).slice(0, 300), sessionId, at }
-      }
-      if (modelValue?.selected?.provider !== selectedProvider || modelValue?.selected?.model !== selectedModel) return { status: 'unavailable', reason: 'supervision-model-not-applied', sessionId, at, selected: modelValue?.selected ?? null }
       let agent = s.agents?.get?.(sessionId)
       if (!agent && typeof controller.resolveAgent === 'function') {
         const resolved = await controller.resolveAgent(sessionId)
@@ -403,6 +394,11 @@ export function createSupervisionSessionService({ stateDir, services, store = nu
       const agentSessionId = agent.session?.id ?? agent.sessionId ?? agent.id ?? null
       if (agentSessionId !== sessionId) return { status: 'unavailable', reason: 'supervisor-agent-identity-mismatch', sessionId, at }
       if (typeof agent.status === 'string' && agent.status !== 'idle') return { status: 'unavailable', reason: 'supervisor-busy', sessionId, agentStatus: agent.status, at }
+      let applied
+      try { applied = await selectServiceModel(agent, s, sessionId, chosen) } catch (error) {
+        return { status: 'unavailable', reason: 'supervision-model-selection-failed', detail: String(error?.message ?? error).slice(0, 300), sessionId, at }
+      }
+      if (applied?.provider !== selectedProvider || applied?.model !== selectedModel || applied?.reasoningEffort !== chosen.reasoningEffort) return { status: 'unavailable', reason: 'supervision-model-not-applied', sessionId, at, selected: applied ?? null }
       const before = await eventsOf(controller, sessionId, signal)
       let baselineSeq = before.reduce((max, event) => Number.isSafeInteger(event.seq) ? Math.max(max, event.seq) : max, 0)
       const previousStatus = relation.turns.at(-1)?.status
@@ -644,7 +640,7 @@ export function createSupervisionSessionService({ stateDir, services, store = nu
       persist(next => {
         const saved = next.relations[key]
         rememberTurn(saved, turn)
-        saved.selection = { provider: selectedProvider, model: selectedModel }
+        saved.selection = chosen
         if (compression.compacted) saved.compactions.push({ at, compactionId: compression.compactionId, startSeq: compression.startSeq, summarySeq: compression.summarySeq, endSeq: compression.endSeq, agentSessionId: sessionId })
         if (saved.compactions.length > MAX_REMEMBERED_COMPACTIONS) saved.compactions = saved.compactions.slice(-MAX_REMEMBERED_COMPACTIONS)
       })

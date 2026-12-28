@@ -3,6 +3,7 @@
 // intake.js. Model arguments, issue text, notifications, tool results and
 // assistant prose are never authority, and unrelated older history is never
 // rediscovered after the bound turn was superseded or revoked.
+import { managerProof } from '../manager-instruction.js'
 import { createHash } from 'node:crypto'
 import { analyzeUserInstruction, extractReferences, hasImmediateStartIntent } from '../github-issue.js'
 import { summarizeUserTurns } from '../resume-guidance.js'
@@ -123,6 +124,11 @@ function batchSourceCovers(record, handoff, planItem, boundRefKeys, getTakeover)
 function turnAuthorizes(record, turn) {
   const text = String(turn?.text ?? '')
   if (text.trim() === '' || HIVE_AUTOMATION_RE.test(text)) return false
+  const source = record.startIntent?.source
+  if (source?.managerProof && turn.userSeq === source.userSeq && record.standalone?.initiatedBy?.kind === 'space-manager') {
+    const key = targetOf(record).issueKey
+    if (source.managerProof === managerProof(text, key, record.queue?.after ?? '')) return true
+  }
   if (!hasImmediateStartIntent(text)) return false
   const issueKey = targetOf(record).issueKey
   const analysis = analyzeUserInstruction(text)

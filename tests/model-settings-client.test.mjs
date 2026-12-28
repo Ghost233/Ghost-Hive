@@ -281,6 +281,31 @@ test('stale prefilled model or unsupported effort never produces an invalid comm
   assert.equal(get('modelSettingsDraft').props.value, '角色 执行 · 范围 全局 · 模型 mock/alpha')
 })
 
+test('patrol models edit effort independently, reset on model switch and allow returning to default', async () => {
+  const { renderService, dicts } = loadSettings()
+  const saved = { provider: 'mock', model: 'a', reasoningEffort: 'high' }
+  const payload = { catalog: [{ provider: 'mock', id: 'a', reasoningEfforts: ['low','high'] }, { provider: 'mock', id: 'b', reasoningEfforts: [] }],
+    serviceModels: { supervision: { selection: saved, saved }, diagnosis: { selection: saved, saved } } }
+  const requests = []
+  const props = { payload, t: key => dicts.zh[key] ?? key, callRemote: async (_, args) => { requests.push(args.input); return { effective: args.input } } }
+  const get = id => find(renderService(props), node => node.props?.id === 'serviceModel' + id)
+  const change = (id, value) => get(id).props.onChange({ target: { value } })
+  assert.equal(get('Effort-supervision').props.value, 'high')
+  assert.equal(get('Save-supervision').props.disabled, true)
+  change('Effort-supervision', 'low')
+  assert.equal(get('Save-supervision').props.disabled, false)
+  assert.equal(get('Effort-diagnosis').props.value, 'high')
+  await get('Save-supervision').props.onClick()
+  assert.equal(requests[0].selection.reasoningEffort, 'low')
+  change('Select-diagnosis', 'mock/b')
+  assert.equal(get('Effort-diagnosis').props.disabled, true)
+  assert.equal(get('Effort-diagnosis').props.value, '')
+  change('Select-diagnosis', 'mock/a')
+  assert.equal(get('Effort-diagnosis').props.value, '')
+  await get('Save-diagnosis').props.onClick()
+  assert.equal(Object.hasOwn(requests[1].selection, 'reasoningEffort'), false)
+})
+
 test('ServiceModelsSection never auto-selects, saves/clears independently, and reports errors clearly', async () => {
   const { renderService, dicts } = loadSettings()
   const t = key => dicts.zh[key] ?? key

@@ -1,3 +1,5 @@
+import { authorizeManagerSession } from './integration/owner-authority.js'
+import { managerInstruction, managerProof } from './manager-instruction.js'
 import fs from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { workspaceDirectory } from './workspace.js'
@@ -1741,6 +1743,18 @@ export async function replanIteration({
   return { found: true, changed: entries.length > 0, ...applied, supersededDeliveries, direct: direct.map(entry => entry.key), dependents, unchanged }
 }
 
+export function managerOrderPassed(record, { intakeStore, executionStore, reviewStore }) {
+  if (!record.queue?.after) return true
+  const [repoKey, numberText] = record.queue.after.split('#')
+  const number = Number(numberText)
+  const previous = intakeStore.getTakeover({ repoKey, number })
+  if (!previous || previous.spaceId !== record.spaceId || previous.scope?.state === 'cancelled' || previous.hold?.active || previous.startIntent?.revoked) return false
+  const execution = executionStore?.getByIssue?.(repoKey, number)
+  const review = reviewStore?.getLatestByIssue?.(repoKey, number)
+  return Boolean(execution?.id && execution.spaceId === record.spaceId && hasUsableCompletedDelivery(execution)
+    && review?.executionId === execution.id && review.status === 'passed' && !review.reverification)
+}
+
 function currentRoundDelivery(execution) {
   const seat = execution?.seats?.at(-1)
   return (execution?.deliveries ?? []).find(delivery => delivery?.id === seat?.deliveryId) ?? execution?.deliveries?.at(-1) ?? null
@@ -2039,7 +2053,84 @@ async function filterTakeoverPlanEntries({
   }
 }
 
-export async function executeTakeover({
+function managerTarget(callers, ref, context) {
+  const matches = callers.filter(({ space, repo }) => space.multiRepoMode && mainSessionClaim(space, repo)
+    && space.businessRepos.some(target => repoMatchesReference(target, ref)))
+  if (!matches.length) return null
+  const authorized = matches.filter(({ space }) => space.managerSessionId === context.agent.session.id)
+  if (authorized.length !== 1) throw new IssueIntakeError('MANAGER_REQUIRED', '仓库已绑定。跨仓交办需要唯一的现任项目主管，请核对空间和主管会话。')
+  const { space } = authorized[0]
+  authorizeManagerSession({ ...context, space })
+  const repo = space.businessRepos.find(item => repoMatchesReference(item, ref))
+  const directory = workspaceDirectory(context.workspaceRegistry, context.workspaceRegistry.get(repo.workspaceId))
+  if (!directory || canonicalOrResolved(directory) !== canonicalOrResolved(repo.workspacePath) || !repo.owner?.id) {
+    throw new IssueIntakeError('WORKSPACE_MISMATCH', '目标业务仓的工作区或负责人绑定失效，请在项目空间核对。')
+  }
+  return { space, repo, managed: true }
+}
+
+// A manager call accepts the first reference as an anchor. Other targets are
+// derived from the same native turn, never from extra model arguments.
+export async function executeTakeoverBatch(options, deliver) {
+  const { listSpaces, workspaceRegistry, agent, intakeStore } = options
+  const anchor = parseIssueReference(options.reference)
+  const evidence = await readCurrentTurnUserEvidence(agent)
+  const callers = findCallerRepos(options)
+  const manager = callers.find(({ space, repo }) => space.multiRepoMode && mainSessionClaim(space, repo)
+    && space.managerSessionId === agent.session.id && space.businessRepos.some(r => repoMatchesReference(r, anchor)))
+  const direct = analyzeUserInstruction(evidence.text)
+  const request = manager && direct.kind !== 'takeover' && direct.kind !== 'scope-error'
+    ? await managerInstruction({ space: manager.space, agent, evidence, interpret: direct.kind === 'conflict' ? null : options.interpret }) : null
+  if (request && direct.kind === 'conflict' && !(request.ordered && request.references.length > 1)) {
+    throw new IssueIntakeError('EXPLICIT_INTENT_REQUIRED', '本轮指令范围冲突，未接管。')
+  }
+  if (manager && !request && !['takeover', 'scope-error'].includes(direct.kind)) {
+    const reason = !evidence.text.trim() ? '当前没有可核验的用户消息，不能用工具参数代替授权。'
+      : direct.kind === 'discussion' ? '本轮为讨论或询问，未接管。'
+      : '未能核对本轮授权与目标，未接管。请主管先展示待办工单和顺序，再确认执行范围，无需用户重抄命令。'
+    throw new IssueIntakeError('EXPLICIT_INTENT_REQUIRED', reason)
+  }
+  if (!request) return deliver(await takeOne(options))
+  if (request.references[0].key !== anchor.key) throw new IssueIntakeError('TARGET_MISMATCH', '本次调用必须从用户指定的首单开始，不能跳过前置工单或换单。')
+  for (const ref of request.references) {
+    const target = managerTarget(callers, ref, { workspaceRegistry, intakeStore, agent })
+    if (target?.space.id !== manager.space.id) throw new IssueIntakeError('REPO_NOT_BOUND', `当前主管空间未绑定 ${ref.key}，未提交本批工单。`)
+  }
+  if (request.ordered) {
+    const existing = intakeStore.listTakeovers().filter(r => r.spaceId === manager.space.id)
+    const predecessors = new Map(existing.map(r => [r.repoKey + '#' + r.number, r.queue?.after]))
+    for (const [i, ref] of request.references.entries()) {
+      if (!i) continue
+      const after = request.references[i - 1].key
+      if (predecessors.get(ref.key) && predecessors.get(ref.key) !== after) throw new IssueIntakeError('ORDER_CONFLICT', '已登记的前置工单不同，请核对顺序。')
+      predecessors.set(ref.key, after)
+      const visited = new Set([ref.key])
+      for (let key = after; key; key = predecessors.get(key)) {
+        if (visited.has(key)) throw new IssueIntakeError('ORDER_CONFLICT', '本次顺序会造成循环等待，未提交。')
+        visited.add(key)
+      }
+    }
+  }
+  const results = []
+  for (const ref of request.references) {
+    const previous = request.ordered ? results.at(-1)?.record : null
+    try {
+      const taken = await takeOne({ ...options, reference: ref.url }, { request, evidence, spaceId: manager.space.id, previous })
+      results.push(await deliver(taken))
+    } catch (error) {
+      if (!results.length) throw error
+      return { ...results[0], batch: results, stopped: `${ref.key} 未完成，后续未提交。${error.message}` }
+    }
+  }
+  return results.length === 1 ? results[0] : { ...results[0], batch: results }
+}
+
+export async function executeTakeover(options) {
+  return executeTakeoverBatch(options, result => result)
+}
+
+async function takeOne({
+  inspectTarget = null,
   listSpaces,
   workspaceRegistry,
   intakeStore,
@@ -2059,11 +2150,12 @@ export async function executeTakeover({
   now = new Date(),
   policyStore = null,
   authorizeModel = null,
-}) {
+}, batch = null) {
   const ref = parseIssueReference(reference)
   const turnEvidence = await readCurrentTurnUserEvidence(agent)
   const userText = turnEvidence.text
-  const instruction = analyzeUserInstruction(userText)
+  if (batch && (turnEvidence.userSeq !== batch.evidence.userSeq || userText !== batch.evidence.text)) throw new IssueIntakeError('SOURCE_CHANGED', '用户指令已变化，已停止交办。')
+  const instruction = batch ? { kind: 'takeover', references: [ref], startRequested: batch.request.startRequested } : analyzeUserInstruction(userText)
   const targetMatches = instruction.references.length === 1 && instruction.references[0].key === ref.key
   if (instruction.kind !== 'takeover' || !targetMatches) {
     throw new IssueIntakeError('EXPLICIT_INTENT_REQUIRED', clarifyIntent(instruction, ref))
@@ -2072,11 +2164,14 @@ export async function executeTakeover({
   if (callerRepos.length === 0) {
     throw new IssueIntakeError('WORKSPACE_MISMATCH', '当前会话不是任何已绑定空间的已登记原生工作区成员。')
   }
-  const caller = callerRepos.find(entry => repoMatchesReference(entry.repo, ref))
+  const context = { workspaceRegistry, intakeStore, agent }
+  const caller = callerRepos.find(entry => repoMatchesReference(entry.repo, ref)) ?? managerTarget(callerRepos, ref, context)
   if (!caller) {
     throw new IssueIntakeError('REPO_NOT_BOUND', `当前会话所在空间未绑定 ${ref.owner}/${ref.repo}；不能接管未绑定仓库的工单。`)
   }
-  const { space, repo: rootRepo } = caller
+  if (batch && (!caller.managed || caller.space.id !== batch.spaceId)) throw new IssueIntakeError('WORKSPACE_MISMATCH', '主管或空间已变化。')
+  const { space } = caller
+  let rootRepo = caller.repo
   const sessionId = agent.session.id
   // Only the coordination repo (or the sole repo of a single-repo space) owns the space main session.
   // A business-repo session may take its own target issue but must never register itself as space main.
@@ -2120,6 +2215,13 @@ export async function executeTakeover({
     assertRootTakeoverStillAllowed()
     return { plan: planValue, included: includedEntries }
   }
+  if (caller.managed && inspectTarget) {
+    const facts = await inspectTarget(rootRepo.workspacePath, { exec, env, ghPath })
+    if (!repoMatchesReference(facts, ref) || canonicalOrResolved(facts.gitRoot) !== canonicalOrResolved(rootRepo.workspacePath)) {
+      throw new IssueIntakeError('TARGET_CHANGED', '业务仓实际路径或 origin 与项目空间绑定不一致，未接管。')
+    }
+    rootRepo = { ...rootRepo, account: facts.account }
+  }
   let issue
   try {
     issue = await readIssue({
@@ -2150,9 +2252,10 @@ export async function executeTakeover({
       assertRootTakeoverStillAllowed()
       intakeStore.takeOver({ space, ref, issue, sessionId, model, startRequested: instruction.startRequested, claimMainSession })
     }
-    const stillBound = findCallerRepos({ listSpaces, workspaceRegistry, agent }).some(entry =>
-      entry.space.id === space.id && entry.repo.workspaceId === rootRepo.workspaceId && repoMatchesReference(entry.repo, ref),
-    )
+    const current = findCallerRepos({ listSpaces, workspaceRegistry, agent })
+    const target = caller.managed ? managerTarget(current, ref, context) : current.find(entry => entry.space.id === space.id && repoMatchesReference(entry.repo, ref))
+    const stillBound = target?.space.id === space.id && target.repo.workspaceId === rootRepo.workspaceId
+      && target.repo.workspacePath === rootRepo.workspacePath && target.repo.owner?.id === rootRepo.owner?.id
     if (!stillBound) throw new IssueIntakeError('WORKSPACE_MISMATCH', '核对期间原工作区绑定已失效，请重新确认。')
     const baseReadiness = evaluateStartConditions(rootRepo, issue)
     const savedQueue = existingOwned.queue ?? null
@@ -2182,6 +2285,7 @@ export async function executeTakeover({
     }
   }
   const scope = instruction.scope ?? { mode: 'all', references: [], excluded: [] }
+  if (batch && hasSubordinateReferences(issue)) throw new IssueIntakeError('SCOPE_REQUIRED', '该工单包含子单，请在计划中核对范围，未自动扩大授权。')
   const existingIntakes = intakeStore.listTakeovers()
   const previousQueue = new Map()
   for (const record of existingIntakes) {
@@ -2191,11 +2295,16 @@ export async function executeTakeover({
   }
   const dependencyCache = new Map()
   const rootDependency = await evaluateIssueDependencies({ space, issue, readIssue, env, ghPath, exec, cache: dependencyCache })
-  const startSource = { userSeq: turnEvidence.userSeq, turnSeq: turnEvidence.turnSeq, turn: turnEvidence.turn }
+  const after = batch?.previous ? batch.previous.repoKey + '#' + batch.previous.number : null
+  const priorOrder = existingOwned?.queue?.after
+  const startSource = { userSeq: turnEvidence.userSeq, turnSeq: turnEvidence.turnSeq, turn: turnEvidence.turn,
+    ...(batch ? { managerProof: managerProof(userText, ref.key, after ?? priorOrder ?? '') } : {}),
+  }
   function assertBinding() {
-    const stillBound = findCallerRepos({ listSpaces, workspaceRegistry, agent }).some(entry =>
-      entry.space.id === space.id && entry.repo.workspaceId === rootRepo.workspaceId && repoMatchesReference(entry.repo, ref),
-    )
+    const current = findCallerRepos({ listSpaces, workspaceRegistry, agent })
+    const target = caller.managed ? managerTarget(current, ref, context) : current.find(entry => entry.space.id === space.id && repoMatchesReference(entry.repo, ref))
+    const stillBound = target?.space.id === space.id && target.repo.workspaceId === rootRepo.workspaceId
+      && target.repo.workspacePath === rootRepo.workspacePath && target.repo.owner?.id === rootRepo.owner?.id
     if (!stillBound) throw new IssueIntakeError('WORKSPACE_MISMATCH', '核对期间原工作区绑定已失效，请重新确认。')
     const existing = intakeStore.getTakeover(ref)
     const businessRepo = isBusinessRepo(space, rootRepo)
@@ -2360,9 +2469,17 @@ export async function executeTakeover({
   const existing = assertBinding()
   const parent = issue?.parent ?? null
   const standalone = classifyStandaloneTakeover({ space, repo: rootRepo, sessionId, hasPlan: structuralPlan, hasParent: Boolean(parent), existing })
+  if (caller.managed && standalone) standalone.initiatedBy = { kind: 'space-manager', sessionId, workspaceId: space.coordinationRepo.workspaceId }
   const directStandalone = Boolean(standalone) && !structuralPlan
   if (!hasPlan || directStandalone) {
     const readiness = applyDependencyReadiness(evaluateStartConditions(rootRepo, issue), rootDependency)
+    if (after && (existing?.plan || existing?.parentKey || (priorOrder !== after && executionStore?.getByIssue?.(ref.repoKey, ref.number)))) throw new IssueIntakeError('ORDER_CONFLICT', '后置工单已进入其他计划或已经执行，无法追溯添加顺序。')
+    if (after && existing?.queue?.after && existing.queue.after !== after) throw new IssueIntakeError('ORDER_CONFLICT', '工单已有不同前置，请核对原顺序。')
+    const prerequisite = after ?? existing?.queue?.after
+    if (prerequisite) {
+      readiness.readyToStart = false
+      readiness.blockers.push(`等待 ${prerequisite} 成功交付并通过独立审查`)
+    }
     assertRootTakeoverStillAllowed()
     // multi-repo business-repo handoffs are standalone: no coordination main or
     // planned ownership is created. Existing non-standalone ownership is kept as-is,
@@ -2370,9 +2487,10 @@ export async function executeTakeover({
     const result = intakeStore.takeOver({
       space, ref, issue, sessionId, model, startRequested: instruction.startRequested, claimMainSession,
       standalone,
-      startSource: { userSeq: turnEvidence.userSeq, turnSeq: turnEvidence.turnSeq, turn: turnEvidence.turn },
+      startSource, // exact user turn, including any manager order
       ownerSplitAuthorization: ownerSplitAuthorization ? structuredClone(ownerSplitAuthorization) : null,
       queue: {
+        ...(prerequisite ? { after: prerequisite } : {}),
         ready: readiness.readyToStart,
         blockers: readiness.blockers,
         manualPriority: existing?.queue?.manualPriority ?? 0,
@@ -2567,6 +2685,14 @@ export async function executeProgressQuery({
     // The coordination manager/coordinationRepo identity is rejected before any
     // offline reconnect or progress-query ledger write.
     const execution = executionStore?.getByIssue?.(ref.repoKey, ref.number) ?? null
+    if (existing.standalone.initiatedBy.kind === 'space-manager') {
+      const callers = findCallerRepos({ listSpaces, workspaceRegistry, agent })
+      if (callers.some(({ space }) => space.id === existing.spaceId && space.managerSessionId === agent.session.id)) {
+        const target = managerTarget(callers, ref, { workspaceRegistry, intakeStore, agent })
+        if (target?.space.id !== existing.spaceId) throw new IssueIntakeError('WORKSPACE_MISMATCH', '主管空间与原单不一致。')
+        return { found: true, ref, record: existing, issueState: existing.issueState, execution, readOnly: true }
+      }
+    }
     const actor = assertStandaloneRecoveryCaller({ listSpaces, workspaceRegistry, agent, existing, execution })
     caller = { space: actor.space, repo: actor.repo }
     await assertStandaloneScene({ space: actor.space, intake: existing, execution, workspaceRegistry, env, exec })

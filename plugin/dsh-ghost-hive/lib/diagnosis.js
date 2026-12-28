@@ -3,6 +3,7 @@
 // Sol diagnostics never edit code, authorization or delivery; completed no-solution
 // diagnoses escalate to the repository owner (or the registered space manager).
 import fs from 'node:fs'
+import { serviceSelection, selectServiceModel } from './model-settings.js'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { readSessionEvents } from './execution.js'
@@ -384,13 +385,7 @@ export function createDiagnosisService({
       return !space || (space.lifecycle?.state ?? 'active') !== 'active'
     } catch { return true }
   }
-  const resolveSelection = () => {
-    const current = typeof selection === 'function' ? selection() : selection
-    return {
-      provider: typeof current?.provider === 'string' ? current.provider.trim() : '',
-      model: typeof current?.model === 'string' ? current.model.trim() : '',
-    }
-  }
+  const resolveSelection = () => serviceSelection(selection)
   const requestOptions = { timeoutMs: Number.isSafeInteger(timeoutMs) && timeoutMs > 0 ? timeoutMs : 180_000, pollMs: Number.isSafeInteger(pollMs) && pollMs > 0 ? pollMs : 250 }
 
   const saveRequest = request => { const state = ledger.load(); state.requests[request.id] = request; ledger.save(state) }
@@ -778,7 +773,8 @@ export function createDiagnosisService({
   }
 
   async function diagnoseRequest(request, { task, targetInput, recovery = false }) {
-    const { provider: selectedProvider, model: selectedModel } = resolveSelection()
+    const chosen = resolveSelection()
+    const { provider: selectedProvider, model: selectedModel } = chosen
     const services = native()
     const controller = services.sessionController
     const registry = services.workspaceRegistry
@@ -846,9 +842,9 @@ export function createDiagnosisService({
       try {
         if (await services.permissionPresets.set(live, 'read-only') === false) return permissionUnavailable()
       } catch { return permissionUnavailable() }
-      let modelValue
-      try { modelValue = await controller.selectModel({ sessionId, provider: selectedProvider, model: selectedModel }) } catch (error) { return failPending('diagnosis-model-selection-failed', { verdict: null, grounded: false, code: 'diagnosis-model-selection-failed', error: { code: 'diagnosis-model-selection-failed', message: String(error?.message ?? error).slice(0, 300) } }) }
-      if (modelValue?.selected?.provider !== selectedProvider || modelValue?.selected?.model !== selectedModel) return failPending('diagnosis-model-not-applied', { verdict: null, grounded: false, code: 'diagnosis-model-not-applied', error: { code: 'diagnosis-model-not-applied', message: '宿主未应用配置的独立诊断模型。' } })
+      let applied
+      try { applied = await selectServiceModel(agent, services, sessionId, chosen) } catch (error) { return failPending('diagnosis-model-selection-failed', { verdict: null, grounded: false, code: 'diagnosis-model-selection-failed', error: { code: 'diagnosis-model-selection-failed', message: String(error?.message ?? error).slice(0, 300) } }) }
+      if (applied?.provider !== selectedProvider || applied?.model !== selectedModel || applied?.reasoningEffort !== chosen.reasoningEffort) return failPending('diagnosis-model-not-applied', { verdict: null, grounded: false, code: 'diagnosis-model-not-applied', error: { code: 'diagnosis-model-not-applied', message: '宿主未应用配置的独立诊断模型。' } })
       const timeout = requestOptions.timeoutMs
       const before = await readSessionEvents(controller, sessionId, signalFor(timeout))
       const endCount = before.filter(event => event.type === 'turn/end').length

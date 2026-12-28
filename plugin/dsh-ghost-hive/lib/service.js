@@ -1754,7 +1754,7 @@ export class HiveRemoteService extends TypertRemoteService {
       } else if (effectiveSupervision?.provider && effectiveSupervision?.model) {
         const { provider, model } = effectiveSupervision
         const timeoutMs = this.supervisionConfig?.timeoutMs
-        const probe = await checkSupervisionModel(llm, { provider, model, timeoutMs })
+        const probe = await checkSupervisionModel(llm, { ...effectiveSupervision, timeoutMs })
         supervision = probe.ok
           ? { state: 'ok', detail: `监督模型 ${provider}/${model} 实时流式探测成功（返回示例：${probe.sample}）` }
           : { state: 'unavailable', detail: `监督模型 ${provider}/${model} 探测失败：${probe.error}` }
