@@ -9,17 +9,37 @@ import { redactSensitiveText } from '../redact.js'
 import { summarizeDelivery } from '../execution.js'
 import { parseWorkReference } from '../github-issue.js'
 
+// A settled turn grants no execution or return authority. Only its pinned,
+// unfinished question can cross a normal seat release.
+function releasedQuestion(record, intake) {
+  const seat = record.seats.at(-1)
+  const delivery = record.deliveries.at(-1)
+  const q = record.resultQuestions?.task
+  return record.status === 'settled' && seat?.status === 'released' && seat.releaseReason?.startsWith('settled:')
+    && seat.evidence?.gate?.settled === true && seat.evidence.deliveryId === delivery?.id
+    && q?.id && ['preparing', 'unknown', 'rejected'].includes(q.status)
+    && q.executionId === record.id && q.sessionId === record.sessionId && q.seatId === seat.id
+    && q.deliveryId === seat.deliveryId && delivery?.id === q.deliveryId && delivery.sessionId === q.sessionId
+    && !delivery.superseded && delivery.status === 'observed' && delivery.endKind === 'completed'
+    && Number.isSafeInteger(q.endSeq) && q.endSeq === delivery.endSeq && q.candidate && q.worktreePath === record.worktreePath
+    && q.branch === record.branch && q.baseCommit === record.baseCommit
+    && q.intakeId && intake?.id === q.intakeId && intake.takeover?.state === 'taken-over'
+    && intake.spaceId === record.spaceId && `${intake.repoKey}#${intake.number}` === record.issueKey
+}
+
 function resultAssignments({ executionStore, reviewStore, adjudicationStore, intakeStore }) {
   const jobs = []
   const executions = new Map(executionStore.list().map(e => [e.id, e]))
   for (const e of executions.values()) {
-    if (e.status === 'settled' || e.seats.at(-1)?.status === 'released') continue
+    const released = e.status === 'settled' || e.seats.at(-1)?.status === 'released'
+    if (released && !e.resultQuestions?.task) continue
     const deliveryId = e.seats.at(-1)?.deliveryId
     const d = e.deliveries.find(item => item.id === deliveryId)
     if (!d || d.superseded || d.status === 'rejected' || d.sessionId !== e.sessionId) continue
     const intake = intakeStore?.getTakeover({ repoKey: e.repoKey, number: e.number })
     const intakeId = intake && intake.spaceId === e.spaceId && `${intake.repoKey}#${intake.number}` === e.issueKey ? intake.id : null
-    jobs.push({ kind: 'task', issueKey: e.issueKey, spaceId: e.spaceId, intakeId, executionId: e.id, sessionId: e.sessionId, deliveryId,
+    if (released && !releasedQuestion(e, intake)) continue
+    jobs.push({ kind: 'task', ...(released && { questionOnly: true }), issueKey: e.issueKey, spaceId: e.spaceId, intakeId, executionId: e.id, sessionId: e.sessionId, deliveryId,
       userSeq: d.userSeq, turn: d.turn, endSeq: d.endSeq, endKind: d.endKind })
   }
   const reviews = new Map(reviewStore.list().map(r => [r.id, r]))
@@ -198,7 +218,11 @@ export function missingEvidence(deps, report) {
       if (!task) return live.resultQuestions?.[row.kind] !== row.deliveryId && roleReview(deps, live, row)
       if (live.seats.at(-1)?.deliveryId !== row.deliveryId) return false
       const d = live.deliveries.at(-1)
-      return live.sessionId === row.sessionId && live.status !== 'settled' && live.seats.at(-1)?.status === 'held'
+      const authorized = row.questionOnly
+        ? same && previous.proofOnly === proofOnly && previous.intakeId === row.intakeId
+          && releasedQuestion(live, deps.intakeStore.getTakeover({ repoKey: live.repoKey, number: live.number }))
+        : live.status !== 'settled' && live.seats.at(-1)?.status === 'held'
+      return authorized && live.sessionId === row.sessionId
         && d?.id === row.deliveryId && d.sessionId === row.sessionId
         && !d.superseded && !d.evidenceCheck?.asked
         && ['accepted', 'observed'].includes(d.status)
@@ -208,8 +232,17 @@ export function missingEvidence(deps, report) {
       ? deps.taskReturn.listPendingDecisions().some(x => x.kind === row.kind && x.id === row.id && x.round === row.round)
       : taskReceiptStatus(await deps.taskReturn.listReturns(), row) !== undefined
     if (!current() || await received()) return
+    let pin
+    if (same && (!previous.id || previous.sessionId !== row.sessionId || previous.status === 'confirmed')) return
+    if (task && record.worktreePath && row.intakeId) {
+      const candidate = await readCandidate({ exec, worktreePath: record.worktreePath })
+      if (!candidate.dirty && candidate.branch === record.branch) {
+        pin = { candidate: candidate.head, branch: record.branch, worktreePath: record.worktreePath, baseCommit: record.baseCommit,
+          executionId: record.id, seatId: record.seats.at(-1).id, intakeId: row.intakeId, proofOnly }
+      }
+      if (!current() || (row.questionOnly && pin?.candidate !== previous.candidate)) return
+    }
     if (same) {
-      if (!previous.id || previous.sessionId !== row.sessionId || previous.status === 'confirmed') return
       if (await observed(previous.id)) return settle(previous.id, 'confirmed')
       if (previous.status !== 'rejected' || !current()) return
     }
@@ -237,6 +270,12 @@ export function missingEvidence(deps, report) {
       if (!review || !await deps.verifyRole(review, row, events) || !await idle(row.sessionId)
         || !isDeepStrictEqual(events, await deps.readEvents(row.sessionId)) || await received() || !current()) return
       return ask('')
+    }
+    if (row.questionOnly) {
+      // Reuse the original gap instead of asking the model to reassess completed work.
+      const check = record.deliveries.at(-1).evidenceCheck
+      if (!check) return
+      return ask([!check.summary && '已有成果摘要', !check.evidence && '已有证据位置'].filter(Boolean).join('、'))
     }
     const message = window.findLast(e => e.type === 'assistant/message')
     const parts = message?.data.message?.content ?? message?.data.content
@@ -278,6 +317,11 @@ export function missingEvidence(deps, report) {
     }
 
     async function ask(gap) {
+      if (row.questionOnly) {
+        const candidate = await readCandidate({ exec, worktreePath: record.worktreePath })
+        if (candidate.dirty || candidate.head !== previous.candidate || candidate.branch !== previous.branch
+          || !await idle(row.sessionId) || !isDeepStrictEqual(events, await deps.readEvents(row.sessionId)) || await received()) return
+      }
       const agent = deps.agent?.(row.sessionId)
       if (!current() || !isDeepStrictEqual(previous, question()) || agent?.status !== 'idle' || typeof agent.inject !== 'function') return
       const target = task ? row.issueKey : `${row.issueKey}（${row.id}，候选 ${row.candidate}，第 ${row.round} 轮）`
@@ -288,7 +332,7 @@ export function missingEvidence(deps, report) {
       const id = same ? previous.id : notice.id
       deps.executionStore.update(record.id, next => {
         next.resultQuestions ??= {}
-        next.resultQuestions[row.kind] = { id, deliveryId: row.deliveryId, sessionId: row.sessionId, status: 'preparing' }
+        next.resultQuestions[row.kind] = { ...pin, endSeq: receipt.endSeq, id, deliveryId: row.deliveryId, sessionId: row.sessionId, status: 'preparing' }
       })
       let status = 'unknown'
       try {
@@ -375,9 +419,18 @@ function observedCandidate({ window, turn }, candidate, execution) {
 
 async function verifyTaskEvidence(deps, job, result) {
   const record = deps.executionStore.getById(job.executionId)
+  if (!job.intakeId || !record || record.deliveries.at(-1)?.id !== job.deliveryId) return false
+  if (job.questionOnly) {
+    if (!record.resultQuestions?.task?.proofOnly || !releasedQuestion(record, deps.intakeStore.getTakeover(record))) return false
+    return await verifyCandidateEvidence(deps, job, result, record) === 'missing-proof' ? 'missing-proof' : false
+  }
+  if (record.seats.at(-1)?.status !== 'held') return false
+  return verifyCandidateEvidence(deps, job, result, record)
+}
+
+async function verifyCandidateEvidence(deps, job, result, record) {
   const { evidence } = result.args
-  if (!job.intakeId || !record || record.seats.at(-1)?.status !== 'held' || record.deliveries.at(-1)?.id !== job.deliveryId
-    || !record.worktreePath || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(record.baseCommit) || !Array.isArray(evidence) || !evidence.length) return false
+  if (!record.worktreePath || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(record.baseCommit) || !Array.isArray(evidence) || !evidence.length) return false
   const { worktreePath, baseCommit } = record
   const candidate = await readCandidate({ exec, worktreePath })
   const { head, branch } = candidate

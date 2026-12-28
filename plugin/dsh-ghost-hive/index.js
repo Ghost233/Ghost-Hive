@@ -1744,7 +1744,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       if (current()) await resumePendingAdjudications()
       if (current()) await resumePendingReviews()
       if (current()) await capacity.capacityService?.resumeManaged(undefined, missingEvidence({
-        executionStore, reviewStore, adjudicationStore, taskReturn, selection: supervisionConfigResolved,
+        executionStore, reviewStore, adjudicationStore, intakeStore, taskReturn, selection: supervisionConfigResolved,
         verifyRole: async (review, row, events) => {
           if (row.kind === 'review') assertNativeReviewContextBound({ reviewStore, record: review, reviewerSessionId: row.sessionId, events })
           const candidate = await readCandidate({ exec: execFileAsync, worktreePath: review.worktreePath })
