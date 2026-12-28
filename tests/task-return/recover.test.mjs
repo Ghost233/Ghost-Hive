@@ -5,7 +5,8 @@ import path from 'node:path'
 import { bootPlugin, waitFor } from '../automation/helpers.mjs'
 import { getHostEntry } from '../../plugin/dsh-ghost-hive/lib/host-registry.js'
 import assert from 'node:assert/strict'
-import { recoverResults, recoveryGuard } from '../../plugin/dsh-ghost-hive/lib/task-return/recover.js'
+import { openExecutionStore } from '../../plugin/dsh-ghost-hive/lib/execution-store.js'
+import { missingEvidence, recoverResults, recoveryGuard } from '../../plugin/dsh-ghost-hive/lib/task-return/recover.js'
 
 const issueKey = 'github.com/acme/app#1'
 const args = { reference: 'acme/app#1', summary: 'finished', evidence: ['proof.log'] }
@@ -17,11 +18,139 @@ function turn(turn, rpcId, payload, start = 1) {
     ['turn/end', { turn, reason: { kind: 'completed' } }],
   ].map(([type, data], i) => ({ type, data, seq: start + i }))
 }
+
+test('恢复后只提取原文证据，缺口只向原会话非唤醒补问一次', async () => {
+  const f = fixture()
+  f.execution.seats[0].status = 'held'
+  const events = turn(1, 'd', result)
+  events[2].data.message.content = '已经测试'
+  f.readEvents = async () => events
+  const notices = []
+  let calls = 0
+  f.selection = { enabled: true, provider: 'local', model: 'small' }
+  f.llm = { async *stream() { calls++
+    yield { type: 'text-delta', text: '{"summary":"已经测试","evidence":"fake","pass":true}' }
+  } }
+  f.agent = id => id === 'worker' && { status: 'idle', inject: n => notices.push(n) }
+  const report = await recoverResults(f)
+  assert.equal(calls, 0)
+  const ask = missingEvidence(f, report)
+  await ask(f.execution, () => false)
+  assert.equal(calls, 0)
+  await ask(f.execution, () => true, async () => true)
+  await ask(f.execution, () => true, async () => true)
+  assert.equal(calls, 1)
+  assert.equal(notices.length, 1)
+  assert.doesNotMatch(JSON.stringify(notices), /fake|pass/)
+  assert.equal(report[0].status, 'missing')
+  assert.deepEqual(f.saved, [])
+})
+
+test('完整原文先于模型，迟到的回执、后续用户回合和历史交办不补问', async () => {
+  for (const mode of ['complete', 'late', 'later', 'released', 'interrupted', 'conflict', 'review', 'stopped']) {
+    const f = fixture()
+    f.execution.seats[0].status = 'held'
+    const events = turn(1, 'd', result)
+    events[2].data.message.content = mode === 'complete' ? '摘要：已测试\n证据：https://example.org/test' : '已测试'
+    f.readEvents = async () => events
+    const report = await recoverResults(f)
+    if (mode === 'later') events.push(...turn(2, 'manual', result, 5))
+    if (mode === 'released') f.execution.seats[0].status = 'released'
+    if (mode === 'interrupted') f.execution.deliveries[0].endKind = 'interrupted'
+    if (mode === 'conflict') report[0].status = 'conflict'
+    if (mode === 'review') report[0].kind = 'review'
+    f.selection = { enabled: true, provider: 'local', model: 'small' }
+    let calls = 0
+    f.llm = { async *stream() {
+      calls++
+      if (mode === 'late') f.saved.push({ issueKey })
+      yield { type: 'text-delta', text: '{}' }
+    } }
+    f.agent = () => assert.fail(mode)
+    await missingEvidence(f, report)(f.execution, () => mode !== 'stopped', async () => true)
+    assert.equal(calls, mode === 'late' ? 1 : 0, mode)
+    const check = f.execution.deliveries[0].evidenceCheck
+    if (mode !== 'complete') assert.equal(check, undefined)
+    else {
+      assert.equal(check.reason, 'missing-formal-return')
+      assert.equal(check.seq, 3)
+      assert.deepEqual(check.summary, [3, 6])
+      assert.ok(check.evidence)
+      assert.doesNotMatch(JSON.stringify(check), /已测试|example/)
+    }
+  }
+})
+
+test('模型异常、无效 JSON 和超时仍只补问缺口，停止后不写入', async () => {
+  for (const mode of ['error', 'invalid', 'timeout', 'stop']) {
+    const f = fixture()
+    f.execution.seats[0].status = 'held'
+    const events = turn(1, 'd', result)
+    events[2].data.message.content = '摘要：保留成果'
+    f.readEvents = async () => events
+    f.selection = { enabled: true, provider: 'local', model: 'small', timeoutMs: 10 }
+    let active = true, request
+    f.llm = { async *stream(input) {
+      request = input
+      if (mode === 'stop') active = false
+      if (mode === 'timeout') await new Promise(resolve => setTimeout(resolve, 80))
+      if (mode === 'invalid') yield { type: 'text-delta', text: 'invalid' }
+      else throw new Error('private')
+    } }
+    const notices = []
+    f.agent = () => ({ status: 'idle', inject: n => notices.push(n) })
+    await missingEvidence(f, await recoverResults(f))(f.execution, () => active, async () => true)
+    assert.deepEqual(request.messages, [{ role: 'user', content: [{ type: 'text', text: '摘要：保留成果' }] }])
+    const check = f.execution.deliveries[0].evidenceCheck
+    if (!active) { assert.equal(check, undefined); assert.equal(notices.length, 0); continue }
+    assert.equal(check.reason, 'missing-evidence')
+    assert.equal(check.model, mode)
+    assert.doesNotMatch(JSON.stringify(check), /private|保留成果/)
+    assert.equal(notices.length, 1)
+    assert.match(JSON.stringify(notices), /已有证据位置/)
+    assert.doesNotMatch(JSON.stringify(notices), /已有成果摘要/)
+    assert.deepEqual(f.saved, [])
+  }
+})
+
+test('丢弃恢复报告重开交办存储后仍可按事件复查模型摘录，无原文、凭据或验收回执', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hive-evidence-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const file = path.join(dir, 'executions.json')
+  const f = fixture()
+  f.executionStore = openExecutionStore(file)
+  const { record } = f.executionStore.acquireSeat({
+    space: { id: 's', name: 'test' }, intake: { repoKey: 'github.com/acme/app', number: 1 },
+    slot: { status: 'granted', slotId: 'slot', spaceId: 's', issueKey },
+  })
+  const live = f.executionStore.update(record.id, next => {
+    next.sessionId = next.originalSessionId = 'worker'
+    next.sessions.push({ sessionId: 'worker', reason: 'initial', replaces: null })
+    next.seats[0].deliveryId = 'd'
+    next.deliveries.push(f.execution.deliveries[0])
+  })
+  const events = turn(1, 'd', result)
+  const text = '完成修复 proof.log password=secret-value'
+  events[2].data.message.content = text
+  f.readEvents = async () => events
+  f.selection = { enabled: true, provider: 'local', model: 'small' }
+  f.llm = { async *stream() {
+    yield { type: 'text-delta', text: '{"summary":"完成修复","evidence":"proof.log"}' }
+  } }
+  await missingEvidence(f, await recoverResults(f))(live, () => true, async () => true)
+  const check = openExecutionStore(file).list()[0].deliveries[0].evidenceCheck
+  assert.equal(check.reason, 'missing-formal-return')
+  assert.equal(text.slice(...check.summary), '完成修复')
+  assert.equal(text.slice(...check.evidence), 'proof.log')
+  assert.doesNotMatch(fs.readFileSync(file, 'utf8'), /完成修复|proof.log|secret-value/)
+  assert.deepEqual(f.saved, [])
+})
+
 function fixture() {
   const execution = { issueKey, id: 'e', spaceId: 's', sessionId: 'worker', seats: [{ deliveryId: 'd' }],
     deliveries: [{ id: 'd', sessionId: 'worker', status: 'accepted' }] }
   const saved = []
-  return { executionStore: { list: () => [execution] }, reviewStore: { list: () => [] }, adjudicationStore: { list: () => [] },
+  return { executionStore: { list: () => [execution], update: (_, mutate) => mutate(execution) }, reviewStore: { list: () => [] }, adjudicationStore: { list: () => [] },
     canActInSpace: () => true, readEvents: async () => turn(1, 'd', result), saved, execution,
     taskReturn: { listReturns: async () => saved, listPendingDecisions: () => [],
       returnResult: async input => saved.push({ ...input, spaceId: 's', issueKey, sourceSessionId: input.sessionId }) } }

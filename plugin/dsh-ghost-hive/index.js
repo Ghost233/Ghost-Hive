@@ -87,7 +87,7 @@ import { executeMisassignmentReassignment, renderMisassignmentReassignment } fro
 import { createReminderService } from './lib/reminders.js'
 import { createEventNotificationService } from './lib/automation/event-rules.js'
 
-import { recoverResults, recoveryGuard } from './lib/task-return/recover.js'
+import { missingEvidence, recoverResults, recoveryGuard } from './lib/task-return/recover.js'
 import { createTaskReturnService, taskReturnHeader } from './lib/task-return/index.js'
 
 import { createCoalesceService } from './lib/coalesce/service.js'
@@ -1727,7 +1727,12 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       })
       if (current()) await resumePendingAdjudications()
       if (current()) await resumePendingReviews()
-      if (current()) await capacity.capacityService?.resumeManaged()
+      if (current()) await capacity.capacityService?.resumeManaged(undefined, missingEvidence({
+        executionStore, taskReturn, selection: supervisionConfigResolved,
+        get llm() { return svc('llm') }, agent: id => svc('agents')?.get(id),
+        canActInSpace: id => current() && canActInSpace(id),
+        readEvents: id => readSessionEvents(svc('sessionController'), id, AbortSignal.timeout(5000), { strict: true }),
+      }, recoveredResults))
       return recoveredResults
     } catch (error) {
       // A broken ledger cannot be used to build an in-flight snapshot.
