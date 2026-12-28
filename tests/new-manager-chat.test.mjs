@@ -339,7 +339,7 @@ test('newManagerChat records brief.status failed when inject adapter is unavaila
   const brief = ledger.history.at(-1).brief
   assert.equal(brief.status, 'failed')
   assert.equal(brief.deliveredAt, null)
-  assert.match(String(brief.error ?? ''), /^(?:宿主未提供消息注入|原生会话或注入入口不可用)。$/)
+  assert.match(String(brief.error ?? ''), /^(?:宿主未提供消息注入。|原生会话或注入入口不可用)$/)
   assert.equal(h.events.create.length, 1)
   assert.equal(h.events.inject.filter(e => e.message?.kind === 'hive-handover').length, 0)
 })
