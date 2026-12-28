@@ -307,10 +307,13 @@ test('production entry #226: Qwen4+Sol both down -> pending; Qwen4 alone online 
   assert.equal(host.solPrompts(), solBefore)
   assert.equal(tickSpy.calls, 0)
   await reboot.resume()
+  const ticksAfterResume = tickSpy.calls
+  assert.equal(ticksAfterResume, 1, 'manual management resume triggers one capacity tick')
   const recovered = await reboot.entry.diagnosis.recoverPending()
   assert.equal(host.solPrompts() - solBefore, 2, 'only the two valid settled requests were sent to Sol on recovery ' + JSON.stringify(recovered))
   assert.deepEqual(recovered.checked.map(item => item.issueKey).sort(), [REPO + '#71', REPO + '#72'].sort())
-  assert.equal(tickSpy.calls, 1, 'recovery continuation triggers capacity tick once')
+  const ticksAfterRecovery = tickSpy.calls
+  assert.equal(ticksAfterRecovery - ticksAfterResume, 1, 'diagnosis recovery triggers one additional capacity tick')
   assert.equal(reboot.entry.diagnosis.outage().unavailable, false, 'actual Sol response clears central outage')
   assert.equal(reboot.entry.diagnosis.requests().find(r => r.issueKey === REPO + '#71').status, 'fix-pending')
   assert.equal(reboot.entry.diagnosis.requests().find(r => r.issueKey === REPO + '#73').status, 'awaiting-diagnosis')
@@ -325,11 +328,10 @@ test('production entry #226: Qwen4+Sol both down -> pending; Qwen4 alone online 
   // Simulate capacity having accepted and consumed both resumes (in real capacity tick this is capacityOnResumed).
   reboot.entry.diagnosis.markContinuationDelivered({ issueKey: REPO + '#71', requestId: reboot.entry.diagnosis.requests().find(r => r.issueKey === REPO + '#71').id, deliveryId: 'hive-resume-71-1' })
   reboot.entry.diagnosis.markContinuationDelivered({ issueKey: REPO + '#72', requestId: reboot.entry.diagnosis.requests().find(r => r.issueKey === REPO + '#72').id, deliveryId: 'hive-resume-72-1' })
-  const tickAfterDelivered = tickSpy.calls
   await reboot.entry.diagnosis.recoverPending()
   await new Promise(resolve => setTimeout(resolve, 30))
   assert.equal(host.solPrompts(), solBefore + 2, 'repeated sweep never re-runs Sol on recovered requests')
-  assert.equal(tickSpy.calls, tickAfterDelivered, 'consumed continuation is not re-offered')
+  assert.equal(tickSpy.calls, ticksAfterRecovery, 'consumed continuation is not re-offered')
   const clearedByDispose = []
   const realCI = globalThis.clearInterval
   globalThis.clearInterval = handle => { clearedByDispose.push(handle); return realCI(handle) }
