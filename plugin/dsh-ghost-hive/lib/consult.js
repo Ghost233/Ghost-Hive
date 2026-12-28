@@ -1777,6 +1777,10 @@ export function createConsultService({ ctx, store, stateDir, coalesce = null, re
         return routeReplyLocked(replyId, opEpoch)
       }).catch(err => { if (err?.code === 'CLEARED') return { accepted: false, cleared: true, status: 'cleared' }; throw err })
     },
+    pendingOwnerConsults() {
+      return Object.values(ledger.consults).filter(isDeliverableConsult)
+        .map(({ spaceId, ownerId, repositoryWorkspaceId, ownerSessionId }) => ({ spaceId, ownerId, repositoryWorkspaceId, ownerSessionId }))
+    },
     getStatus(spaceId) {
       const space = store.getSpace(spaceId)
       if (!space) throw new ConsultError('SPACE_NOT_FOUND', `空间不存在：${spaceId}`)

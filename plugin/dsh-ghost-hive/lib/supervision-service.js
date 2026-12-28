@@ -132,6 +132,8 @@ export function createSupervisionService({
   worktreeStore = null,
   reviewStore = null,
   adjudicationStore = null,
+  consult = null,
+  arrangementStore = null,
   offlineStore = null,
   nativeServices = null,
   spaces = null,
@@ -175,6 +177,7 @@ export function createSupervisionService({
   let disposed = false
   let lastSummary = null
   const activeChecks = new Set()
+  const shutdown = new AbortController()
   // #121: one global slot pool shared by every overlapping scan (periodic,
   // immediate, event). A reserved target holds its activeChecks entry until
   // its slot finishes, so neither a second scan nor a queued worker can enter
@@ -517,6 +520,8 @@ export function createSupervisionService({
     const adjudications = typeof adjudicationStore?.list === 'function' ? adjudicationStore.list() : []
     const selected = selectFormalRoleTargets({
       spaces: spaceList, intakes, executions, reviews, adjudications,
+      pendingConsults: consult?.pendingOwnerConsults?.() ?? [],
+      arrangements: arrangementStore?.list?.() ?? [],
       workspaceRegistry: native().workspaceRegistry ?? null,
       supervisorSessionIds: supervisorIds, temporarySessionIds: temporaryIds, sessionRows,
     })
@@ -982,7 +987,7 @@ export function createSupervisionService({
         : (Number.isFinite(target.dueAt) ? target.dueAt : nowMs)
       const nextDueAt = nextStaggerDue({ dueAt: previousSlot, now: nowMs, intervalMs: settings.fallbackIntervalMs })
       const result = await superviseNativeIssue({
-        record: task.record, intake: task.intake, config: settings, store,
+        record: task.record, intake: task.intake, config: settings, store, periodic, signal: shutdown.signal,
         observer: patrolObserver, targetInput: targetInput?.target ? { ...targetInput, target: { ...targetInput.target, spaceId } } : targetInput, supervisionSelection: selection(), events: task.events, tests, managedIssueKeys,
         review: task.role === 'executor' ? task.review : null,
         nextDueAt, scanReasons: target.reasons, now: () => new Date(nowMs).toISOString(),
@@ -1183,6 +1188,7 @@ export function createSupervisionService({
 
   function dispose() {
     disposed = true
+    shutdown.abort()
     disarmFallback()
     if (debounceTimer !== null) { timers.clearTimeout(debounceTimer); debounceTimer = null }
     for (const waiter of checkSlots.waiters.splice(0)) waiter(() => {})

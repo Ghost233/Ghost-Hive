@@ -41,6 +41,9 @@ async function fixture(t, text = ordered) {
 
 test('native manager turn registers both issues but creates only the first execution worktree', async t => {
   const { h, args, file, events } = await fixture(t)
+  const original = args.readIssue
+  args.readIssue = async input => ({ ...await original(input), related: { explicit: [],
+    plain: input.ref.number === 24 ? [{ key: 'github.com/acme/go#531', repoKey: 'github.com/acme/go', number: 531 }] : [] } })
   const result = await executeTakeover(args)
   assert.equal(result.batch?.length, 2, result.stopped)
   const [first, next] = openIntakeStore(file).listTakeovers()
@@ -127,4 +130,33 @@ test('ordered clauses and unique bound suffixes do not require a fixed command',
   assert.equal(parsed.ordered, true)
   assert.deepEqual(parsed.references.map(ref => ref.key), ['github.com/org/sample-cf-edge#24', 'github.com/org/sample-backend-go#531'])
   assert.equal(analyzeManagerInstruction(text, [...names, 'org/other-cf-edge']), null)
+})
+
+test('legacy manager plan binds only its included root to the original completed turn', async t => {
+  const { h, args, events } = await fixture(t)
+  await executeTakeover(args)
+  const [record] = args.intakeStore.listTakeovers()
+  delete record.standalone
+  const { sessionId, source } = record.startIntent
+  const authorization = { source: 'direct-takeover-user-turn', startRequested: true, sessionId, startSource: { ...source } }
+  const root = { role: 'root', included: true, summary: false, key: `${record.repoKey}#${record.number}`, authorization }
+  Object.assign(record, { role: 'root', parentKey: null, plan: { items: [root] } })
+  const verify = async (item = root, diff = {}) => (await verifyStartSource({ ...record, plan: { items: [item] }, ...diff }, { readEvents: async () => events })).ok
+  assert.equal(await verify(), true)
+  const preflight = async () => (await h.authorization.preflight([record])).decisions[root.key]
+  assert.equal((await preflight()).effect, 'allow')
+  for (const diff of [{ included: false }, { summary: true }, { cancelled: true }, { role: 'child' }, { key: 'other' },
+    { authorization: { ...authorization, sessionId: 'other' } }, { authorization: { ...authorization, startSource: { ...source, userSeq: 999 } } }]) {
+    assert.equal(await verify({ ...root, ...diff }), false)
+  }
+  for (const diff of [{ parentKey: 'other' }, { number: 25 }, { queue: { after: 'other' } }]) assert.equal(await verify(root, diff), false)
+  const end = events.find(e => e.type === 'turn/end')
+  events.push({ type: 'turn/start', seq: 100, data: { turn: 2 } },
+    { type: 'user/message', seq: 101, data: { source: { kind: 'user' }, role: 'user', content: [{ type: 'text', text: '取消 acme/repo#24 开工' }] } },
+    { type: 'turn/end', seq: 102, data: { turn: 2, reason: { kind: 'completed' } } })
+  assert.equal((await verifyStartSource(record, { readEvents: async () => events })).reason, 'source-revoked')
+  assert.equal((await preflight()).reason, 'source-revoked')
+  events.splice(-3)
+  end.data.reason.kind = 'aborted'
+  assert.equal(await verify(), false)
 })
