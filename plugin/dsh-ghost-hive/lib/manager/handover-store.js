@@ -135,7 +135,8 @@ export function openManagerHandoverStore(filePath) {
       const next = clone(document)
       const record = entryOrThrow(next, spaceId).history.find(item => item.id === id)
       if (!record || record.status !== 'committed') throw new ManagerHandoverError('HISTORY_NOT_FOUND', '交接记录不存在。')
-      record.brief = { status: ok ? 'delivered' : 'failed', deliveredAt: ok ? nowIso() : null, error: ok ? null : String(error?.message ?? error) }
+      record.brief = ok === null ? { status: 'pending', deliveredAt: null, error: null }
+        : { status: ok ? 'delivered' : 'failed', deliveredAt: ok ? nowIso() : null, error: ok ? null : String(error?.message ?? error) }
       commit(next)
       return clone(record)
     },

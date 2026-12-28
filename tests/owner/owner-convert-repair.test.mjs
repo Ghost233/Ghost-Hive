@@ -1,3 +1,4 @@
+import { resumeManagement } from '../resume-management.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
@@ -228,6 +229,7 @@ test('修复5: hive_owner_convert 使用 svc(workspaceRegistry) 且 lifecycle.ca
   // Note: ctx.workspaceRegistry intentionally undefined so only svc('workspaceRegistry') resolves registry.
   const ctx = { get: name => stubs[name], on: noop, emit: noop, effect: noop, reflect: { provide: noop }, tools: stubs.tools, commands: stubs.commands, inject: (deps, cb) => { if (Array.isArray(deps) && deps.includes('subagents')) return; cb(ctx) } }
   apply(ctx, { stateDir })
+  await resumeManagement(captured.find(d => d.name === 'hive_lifecycle'), 'session-main-1', wtDir)
   const tool = captured.find(d => d.name === 'hive_owner_convert')
   assert.ok(tool)
 
