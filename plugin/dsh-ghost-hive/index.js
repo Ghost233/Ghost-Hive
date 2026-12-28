@@ -105,7 +105,7 @@ import { createDecisionService } from './lib/decisions.js'
 import { executeCoordinateIteration, renderCoordinatePlan } from './lib/coordinate.js'
 import { createExchangeService } from './lib/exchange.js'
 import { createInterventionService, parseInterventionReference } from './lib/intervention/recheck.js'
-import { recoverIssueExecution } from './lib/recovery.js'
+import { inspectIssueReadonly, recoverIssueExecution } from './lib/recovery.js'
 import { handoverIssueExecution, authorizeHandoverActor, recoverIssueFromTicket, renderTicketRecoveryBrief } from './lib/handover/index.js'
 import { executeResearchDelivery, verifiedReportReceipt } from './lib/research-delivery.js'
 import { originalDeliveryOriginal, parseDeliveryRequirements, combinedDeliveryLevel } from './lib/delivery-requirements.js'
@@ -820,6 +820,9 @@ function renderReleaseDeployResult(value) {
 
 export function apply(ctx, config) {
 const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() !== '' ? config.stateDir.trim() : dshPath('data', 'dsh-ghost-hive')
+  const lifecyclePath = typeof config?.lifecyclePath === 'string' && config.lifecyclePath.trim() !== '' ? config.lifecyclePath.trim() : path.join(stateDir, 'lifecycle.json')
+  const lifecycle = openLifecycleGate(lifecyclePath, { startup: true })
+  ctx.effect?.(() => () => lifecycle.dispose(), 'dsh-ghost-hive.lifecycle-window')
   const svc = name => (typeof ctx.get === 'function' ? ctx.get(name) : ctx[name])
   // #114 independent authorization-model selection through the Host's official
   // auxiliary-model preference row. This slot only feeds Hive action authorization.
@@ -1048,11 +1051,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   const mergeAdapter = () => config?.settleAdapters?.merge ?? createGhIntegrationMergeAdapter({ exec: execFileAsync, env: process.env })
   const resolveTestCommand = exec => ({ record, test }) => resolveReviewRerunCommand({ record, test, executionStore, sessionController: svc('sessionController'), signal: exec.signal })
   const issueAdapter = () => config?.settleAdapters?.issue ?? createGhIntegrationSettleAdapter({ exec: execFileAsync, env: process.env })
-  // T57a: the disable window survives the plugin fiber. On dispose we snapshot
-  // in-flight work; on the next activation the gate stays closed until a
-  // reconciliation and an explicit manual resume.
-  const lifecyclePath = typeof config?.lifecyclePath === 'string' && config.lifecyclePath.trim() !== '' ? config.lifecyclePath.trim() : path.join(stateDir, 'lifecycle.json')
-  const lifecycle = openLifecycleGate(lifecyclePath)
+
   // M4 #155: CI observations update this ledger without a model. Only a pending
   // current-candidate required-check failure asks the unified capacity scheduler
   // to resume the current effective executor; delivery receipt closes the wake.
@@ -1629,24 +1628,38 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     if (!url) return { error: '没有已绑定的远端地址' }
     const branch = typeof repo?.devBranch?.name === 'string' ? repo.devBranch.name : null
     try {
-      const out = execFileSync('git', ['ls-remote', url, branch ? 'refs/heads/' + branch : 'HEAD'], { encoding: 'utf8', timeout: 20_000, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } })
+      const { stdout: out } = await execFileAsync('git', ['ls-remote', url, branch ? 'refs/heads/' + branch : 'HEAD'], { encoding: 'utf8', timeout: 20_000, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } })
       const refs = {}
       for (const line of out.trim().split('\n').filter(Boolean)) { const [sha, ref] = line.split(/\s+/); if (sha && ref) refs[ref] = sha }
       return { refs, url }
     } catch (error) { return { error: String(error?.message ?? error).slice(0, 300), url } }
   }
+  const isGithubOrigin = url => /^(?:https?:\/\/github\.com\/|git@github\.com:)/i.test(url)
   const issueStateOf = async ({ record, intake }) => {
     if (!record || !intake) return { error: '缺少执行登记或接管记录' }
     const repo = repoOf(record)
     if (!repo) return { error: '空间或仓库绑定缺失' }
     // Never run gh against a non-GitHub origin (isolated fixtures use local remotes).
     const originUrl = repo.remote?.url ?? null
-    if (originUrl !== null && !/^https?:\/\/github\.com\//i.test(originUrl) && !/^git@github\.com:/i.test(originUrl)) return { error: '远端不是 GitHub 地址，工单状态未核实' }
+    if (!isGithubOrigin(originUrl)) return { error: '远端不是 GitHub 地址，工单状态未核实' }
     const ref = { host: intake.host, owner: intake.owner, repo: intake.repo, number: intake.number, repoKey: intake.repoKey, url: intake.url, key: intake.repoKey + '#' + intake.number }
     try {
       const issue = await readGitHubIssue({ repoPath: repo.workspacePath, originUrl, ref, env: process.env })
       return { state: issue.state, source: 'github' }
     } catch (error) { return { error: String(error?.message ?? error).slice(0, 300) } }
+  }
+  const pullRequests = async (record, intake) => {
+    const repo = repoOf(record)
+    const originUrl = repo?.remote?.url
+    if (!isGithubOrigin(originUrl)) return null
+    const registration = executionPrStore.list().findLast(pr => pr.executionId === record.id)
+    const head = registration?.branch ?? record.branch
+    const base = registration?.baseBranch ?? repo.devBranch?.name
+    if (!head || !base) return null
+    const prs = await createGhExecutionPrAdapter({ exec: execFileAsync, env: process.env }).find({
+      worktreePath: repo.workspacePath, host: intake.host, owner: intake.owner, repo: intake.repo, originUrl, head, base,
+    })
+    return prs.map(({ number, state, headSha }) => ({ number, state, headSha }))
   }
   const currentSettings = () => settingsDigest({ store, intakeStore, executionStore })
   const suspendScheduling = reason => lifecycle.beginDisable({
@@ -1665,23 +1678,28 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     } })
   }
   const reconcileScheduling = async () => {
+    if (!lifecycle.isCurrentLoad()) throw new Error('Hive 实例已失效。')
     const current = lifecycle.snapshot()
     if (current.phase === 'active') throw new Error('Hive 正在运行，没有停用窗口可核对。')
     let controller = null
     try { controller = svc('sessionController') ?? null } catch { controller = null }
-    const nativeState = controller === null ? null : async sessionId => {
-      const state = await controller.state({ sessionId }, AbortSignal.timeout(5000))
-      const listed = await controller.list({}, AbortSignal.timeout(5000))
-      return { running: state?.running === true, pendingInput: state?.pendingInput ?? [], listed: (listed?.items ?? []).some(item => item.sessionId === sessionId) }
+    const nativeState = controller === null ? null : async (sessionId, record) => {
+      if (!record || record.sessionId !== sessionId) throw new Error('执行会话已变化')
+      const { session, receipts, worktree } = await inspectIssueReadonly({
+        repoKey: record.repoKey, number: record.number, executionStore, sessionController: controller, signal: AbortSignal.timeout(5000),
+      })
+      return { running: session.running, pendingInput: session.pendingInput, listed: session.listReadable ? !!session.row : null,
+        error: session.error, receipts: Object.fromEntries(receipts), worktree }
     }
     const after = currentSettings()
     const report = await reconcileDisableWindow({
       window: current.window,
-      executionStore, intakeStore, nativeState,
+      executionStore, intakeStore, nativeState, remoteBaseline: remoteTrackingOf,
       headCommit: headCommitOf, countCommits: countCommitsBetween,
-      remoteState: remoteStateOf, issueState: issueStateOf,
+      remoteState: remoteStateOf, issueState: issueStateOf, pullRequests,
       settings: { before: current.window?.settings ?? null, after, diff: diffSettings(current.window?.settings, after) },
     })
+    if (lifecycle.snapshot().reconciliations.length !== current.reconciliations.length) throw new Error('核对结果已刷新。')
     lifecycle.recordReconciliation({ report, settings: { after }, generation: current.generation })
     return { lifecycle: lifecycle.snapshot(), report }
   }
@@ -1689,20 +1707,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     await resumePendingAdjudications()
     await resumePendingReviews()
   }
-  if (typeof ctx.effect === 'function') {
-    ctx.effect(() => () => {
-      if (!lifecycle.canAct()) return
-      try {
-        suspendScheduling('plugin-disposed')
-      } catch (error) {
-        // Teardown must never throw, but a silent failure would lose the window:
-        // keep a bounded diagnostic beside the state so the next activation can see it.
-        try { fs.writeFileSync(path.join(stateDir, 'lifecycle-dispose-error.json'), JSON.stringify({ at: new Date().toISOString(), error: String(error?.stack ?? error).slice(0, 2000) }, null, 2) + '\n') } catch { /* last resort */ }
-      }
-    }, 'dsh-ghost-hive.lifecycle-window')
-  }
-  // T45: proactive reminders read the same stores; wrap their mutating methods so
-  // every durable change triggers one serialized scan. The first alert fires as
+  // Reminder hooks coalesce durable changes into a serialized scan. The first alert fires as
   // soon as the event is saved — no extra review gates it — and the one-shot
   // startup scan catches events recorded while the host was down. Read-only
   // methods are never wrapped.
@@ -1946,11 +1951,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     refreshSource: () => managedPoll.tick(), config, logger: svc('logger'),
   })
   automation.start()
-  // T46b: 30-day history expiry. The first sweep runs synchronously before any
-  // Remote/tool can serve a read, so a Host that was down (or a plugin that was
-  // disabled/uninstalled) cleans persisted history first and only then displays.
-  // Reads also apply the horizon between sweeps. The sweep never resolves a
-  // task: it only drops expired history fields and keeps current state.
+  // Reads enforce the 30-day horizon. Startup must not prune persisted history.
   const sweep = () => {
     try {
       const result = sweepHistory({ intakeStore, executionStore, reminders })
@@ -1962,7 +1963,6 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       return null
     }
   }
-  sweep()
   const retentionTimer = setInterval(sweep, RETENTION_SWEEP_MS)
   retentionTimer.unref?.()
   // T47a: business decisions live in their own ledger keyed by the stable inbox
@@ -2116,7 +2116,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       // one-shot and obeys the lifecycle gate, space pause, manual-stop and scope
       // state; a restart never acts as a resend or user continue command.
       Promise.resolve().then(() => {
-        if (capacity.capacityService !== service) return null
+        if (!lifecycle.canAct() || capacity.capacityService !== service) return null
         return service.recoverOnStartup()
       }).catch(error => {
         try { svc('logger')?.warn?.('dsh-ghost-hive: startup capacity recovery failed: ' + String(error?.message ?? error)) } catch { /* logger optional */ }
@@ -6059,17 +6059,17 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       render: (_args, value) => {
         const l = value.lifecycle ?? {}
         const lines = []
-        const phaseLabel = l.phase === 'active' ? '运行中' : l.phase === 'disabled' ? '已停用（等待重新启用）' : '已重新启用，待人工继续'
+        const phaseLabel = l.phase === 'active' ? '运行中' : l.phase === 'disabled' ? '管理已暂停，待核对' : '已核对，待人工继续'
         lines.push('Hive 生命周期（第 ' + (l.generation ?? 0) + ' 代）：' + phaseLabel)
         if (l.disabledAt) lines.push('停用于 ' + l.disabledAt + (l.window?.reason ? '（' + l.window.reason + '）' : ''))
         if (Array.isArray(l.window?.inFlight) && l.window.inFlight.length > 0) {
           lines.push('停用时的在途工作（' + l.window.inFlight.length + '）：')
           for (const item of l.window.inFlight) lines.push('  · ' + (item.issueKey ?? '?') + (item.title ? '「' + item.title + '」' : '') + ' · 会话 ' + (item.sessionId ?? '无') + ' · 席位 ' + (item.seat?.status ?? '无') + ' · 投递 ' + (item.deliveries?.length ?? 0) + ' · 工作树 ' + (item.headCommit ? String(item.headCommit).slice(0, 12) : '无'))
         }
-        const last = Array.isArray(l.reconciliations) ? l.reconciliations.at(-1) : null
+        const last = l.phase === 'awaiting-manual-resume' && Array.isArray(l.reconciliations) ? l.reconciliations.at(-1) : null
         if (last) {
           lines.push('最近核对 ' + last.at + '：' + (last.entries?.length ?? 0) + ' 项；有变化的成果 ' + ((last.changedArtifacts ?? []).join(', ') || '无') + '；仍在运行 ' + ((last.stillRunning ?? []).join(', ') || '无'))
-          for (const entry of last.entries ?? []) lines.push('  · ' + entry.issueKey + ' · 原生' + (entry.nativeRunning ? '运行中' : '已停') + ' · 席 ' + (entry.seatBefore ?? '?') + '→' + (entry.seatAfter ?? '?') + ' · 新提交 ' + (entry.newCommits ?? 0) + ' · 新投递 ' + (entry.newDeliveries?.length ?? 0) + ' · 工单 ' + (entry.issueStateBefore ?? '?') + '→' + (entry.issueStateAfter ?? '?') + ' · ' + entry.decision)
+          for (const entry of last.entries ?? []) lines.push('  · ' + entry.issueKey + ' · 原生' + ({ running: '运行中', queued: '排队中', idle: '空闲' }[entry.nativeStatus] ?? '待核实') + ' · 席 ' + (entry.seatBefore ?? '?') + '→' + (entry.seatAfter ?? '?') + ' · 新提交 ' + (entry.newCommits ?? '待核实') + ' · 新投递 ' + (entry.newDeliveries?.length ?? 0) + ' · 工单 ' + (entry.issueStateBefore ?? '?') + '→' + (entry.issueStateAfter ?? '?') + ' · ' + entry.decision)
         }
         if (l.phase === 'awaiting-manual-resume') lines.push('不会自动开工：核对后请人工执行 hive_lifecycle action=resume。')
         if (l.manualResume) lines.push('人工继续于 ' + l.manualResume.at + (l.manualResume.note ? '（' + l.manualResume.note + '）' : ''))
@@ -6101,5 +6101,9 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     },
   }))
 
+  // Run after registration, without holding up plugin activation or teardown.
+  queueMicrotask(() => reconcileScheduling().catch(error => {
+    svc('logger')?.warn?.('Hive 启动核对未完成，管理保持暂停：' + error.message)
+  }))
   return Object.assign(capacity, { periodicReports, keyReporting, managedPoll, eventNotifications, reminders, hiveRemote: remoteService, prFollowup, ciFollowUp, executorFollowUps, followUpStore, automation, pollHub: managedPoll.hub, deliveryReuse, cleanupService, cleanupAfterSettlement })
 }
