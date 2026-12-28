@@ -170,7 +170,7 @@ test('Settings tab renders capability impact and remedy from hive/capabilities a
   await h.flush()
   h.renderRoot()
 
-  assert.ok(methods.includes('hive/capabilities'), 'Settings calls hive/capabilities over RPC')
+  assert.ok(!methods.includes('hive/capabilities'), 'Role view does not probe external services')
   const groups = () => h.allNodes(h.getTree()).filter(node => node.props?.["data-settings-section"])
   const visible = () => groups().filter(node => !node.props.hidden).map(node => node.props["data-settings-section"])
   assert.deepEqual(visible(), ['roles'])
@@ -180,6 +180,9 @@ test('Settings tab renders capability impact and remedy from hive/capabilities a
     assert.deepEqual(visible(), [section])
     assert.equal(h.findButton(name).props['aria-pressed'], true)
   }
+  await h.flush()
+  h.renderRoot()
+  assert.equal(methods.filter(method => method === 'hive/capabilities').length, 1)
   const field = id => h.allNodes(h.getTree()).find(n => n.props?.id === id).props
   assert.equal(field('hive-capacity-custom').value, '7')
   assert.equal(field('hive-review-capacity-custom').value, '0')
@@ -187,6 +190,8 @@ test('Settings tab renders capability impact and remedy from hive/capabilities a
   h.renderRoot()
   field('hive-capacity-custom').onChange({ target: { value: '9' } })
   h.findButton('外部能力').props.onClick()
+  h.renderRoot()
+  await h.flush()
   h.renderRoot()
   assert.equal(field('hive-capacity-custom').value, '9')
   assert.ok(!methods.some(name => name.startsWith('hive/set')))

@@ -5525,7 +5525,7 @@ window.__ModuleLoader__.load({
                 h('button', { type: 'button', className: 'hive-btn', disabled: busy || state.review?.overrideCapacity == null, onClick: () => run('setReviewCapacityOverride', { value: null }, '已清除本轮的审查与仲裁覆盖') }, '清除本轮覆盖'))),
             feedback('review'))) : null,
         ),
-        h('div', groupProps('capabilities'), h(CapabilitiesPage, { t, callRemote, refresh })))
+        h('div', groupProps('capabilities'), section === 'capabilities' ? h(CapabilitiesPage, { t, callRemote, refresh }) : null))
     }
 
     const ONBOARDING_STEPS = ['wizStepWelcome', 'wizStepModels', 'wizStepSupervision', 'wizStepSpaces', 'wizStepFinish']
