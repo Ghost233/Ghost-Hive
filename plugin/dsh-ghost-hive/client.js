@@ -32,6 +32,8 @@ window.__ModuleLoader__.load({
           loadFailed: '读取诊断失败。',
           loadFailedHint: 'Host 连接或诊断入口暂不可用；可稍后重试，其他设置不受影响。',
           summary: '总体',
+          attentionOnly: '只看需关注项', attentionEmpty: '没有需要关注的检查项。',
+          modelLocation: '角色模型请在侧栏「项目空间」→「设置」→「角色模型」中配置。',
           statusOk: '正常',
           statusDegraded: '降级',
           statusUnavailable: '不可用',
@@ -113,6 +115,8 @@ window.__ModuleLoader__.load({
           loadFailed: 'Reading diagnostics failed.',
           loadFailedHint: 'The Host connection or the diagnostics entry is temporarily unavailable; retry later, other settings are unaffected.',
           summary: 'Overall',
+          attentionOnly: 'Needs attention only', attentionEmpty: 'No checks need attention.',
+          modelLocation: 'Configure role models under Project spaces → Settings → Role models.',
           statusOk: 'OK',
           statusDegraded: 'Degraded',
           statusUnavailable: 'Unavailable',
@@ -401,6 +405,7 @@ window.__ModuleLoader__.load({
         const [flowChannel, setFlowChannel] = useState('all')
         const [flowSpace, setFlowSpace] = useState('all')
         const [flowQuery, setFlowQuery] = useState('')
+        const [attentionOnly, setAttentionOnly] = useState(false)
         const flowRequest = useRef(0)
         const loadFlow = useCallback(async () => {
           if (typeof messageFlow !== 'function') return
@@ -424,6 +429,7 @@ window.__ModuleLoader__.load({
         }
         const snapshot = view.snapshot
         const busy = view.phase === 'loading' || view.phase === 'refreshing' || flowView.phase === 'loading' || flowView.phase === 'refreshing'
+        const visibleChecks = snapshot?.capabilities?.filter(item => !attentionOnly || item.status !== 'ok') ?? []
         const summary = snapshot?.summary
         const onCopy = async () => {
           if (!snapshot?.copyText) return
@@ -474,6 +480,7 @@ window.__ModuleLoader__.load({
             h('div', { className: 'hive-actions' },
               h('button', { type: 'button', className: 'hive-btn', onClick: () => { refresh(); loadFlow() }, disabled: busy }, busy ? t('refreshing') : t('refresh')),
               h('button', { type: 'button', className: 'hive-btn hive-btn-primary', onClick: onCopy, disabled: !snapshot?.copyText }, t('copy')))),
+          h('p', { className: 'hive-sub' }, t('modelLocation')),
           copyResult ? h('p', { className: 'hive-notice ' + (copyResult.ok ? 'hive-notice-ok' : 'hive-notice-error'), role: 'status' },
             copyResult.ok ? t('copied') : t('copyFailed') + ' ' + t('copyFailedHint')) : null,
           view.error ? h('div', { className: 'hive-panel' },
@@ -485,7 +492,10 @@ window.__ModuleLoader__.load({
               h('span', { className: 'hive-summary-label' }, t('summary')),
               h(StatusChip, { status: summary.status, t }),
               ...chips.map(status => h('span', { key: status, className: 'hive-chip hive-chip-' + status }, t(STATUS_LABEL_KEY[status]) + ' ' + summary[status]))),
-            h('div', { className: 'hive-grid' }, ...snapshot.capabilities.map(item => h(CapabilityCard, { key: item.id, item, t }))),
+            h('label', { className: 'hive-actions' },
+              h('input', { type: 'checkbox', checked: attentionOnly, onChange: event => setAttentionOnly(event.target.checked) }), t('attentionOnly')),
+            attentionOnly && !visibleChecks.length ? h('p', { role: 'status', className: 'hive-empty' }, t('attentionEmpty')) : null,
+            h('div', { className: 'hive-grid' }, ...visibleChecks.map(item => h(CapabilityCard, { key: item.id, item, t }))),
             h(MessageFlowPanel, {
               flow: flowView.snapshot, loading: flowView.phase === 'loading' || flowView.phase === 'refreshing', error: flowView.error, t,
               statusFilter: flowStatus, onStatusFilter: setFlowStatus,
@@ -594,6 +604,7 @@ window.__ModuleLoader__.load({
           subtitle: '从本机可见的原生会话日志只读汇总；按窗口与视图查看命令、子命令和审批差异。统计本身不授权，也不会自动添加允许规则。',
           refresh: '刷新', refreshing: '正在刷新…', loading: '正在读取原生会话统计…',
           loadFailed: '读取审批统计失败。',
+          filterCommands: '筛选命令（汇总仍含全部记录）', noCommands: '未找到匹配的命令。',
           windowLabel: '时间窗口', sortLabel: '查看方式',
           rules: 'Auto 精确授权',
           target: '授权目标',
@@ -655,6 +666,7 @@ window.__ModuleLoader__.load({
           subtitle: 'Read-only summary of visible native session logs, grouped by command and subcommand across windows and views. Statistics never grant permissions or add allow rules.',
           refresh: 'Refresh', refreshing: 'Refreshing…', loading: 'Reading native session statistics…',
           loadFailed: 'Reading approval statistics failed.',
+          filterCommands: 'Filter commands (totals include all rows)', noCommands: 'No matching commands.',
           windowLabel: 'Window', sortLabel: 'View',
           win24: '24 hours', win7: '7 days (default)', win30: '30 days',
           sortUsage: 'Most used', sortApprovals: 'Most approvals', sortRecent: 'Recent use',
@@ -748,7 +760,9 @@ window.__ModuleLoader__.load({
           }
         }, [load, windowKey, sort])
         useEffect(() => { fetchReport() }, [fetchReport])
+        const [query, setQuery] = useState('')
         const report = state.report
+        const commands = report?.groups.filter(row => row.key.toLowerCase().includes(query.trim().toLowerCase())) ?? []
         const busy = state.phase === 'loading' || state.phase === 'refreshing'
         const toggle = key => setOpenKeys(previous => ({ ...previous, [key]: !previous[key] }))
         return h('div', { className: 'hive-stats-surface' },
@@ -776,12 +790,14 @@ window.__ModuleLoader__.load({
               h('span', { className: 'hive-stats-chip' }, t('generatedAt') + ' ' + new Date(report.generatedAt).toLocaleString())),
             h('p', { className: 'hive-stats-authorize', role: 'note' }, t('notAuthorize')),
             report.observability && report.observability.complete === false ? h('p', { className: 'hive-stats-notice is-warn', role: 'status' }, t('incomplete')) : null,
-            report.groups.length === 0 ? h('p', { className: 'hive-stats-empty' }, t('empty')) :
+            report.groups.length > 0 ? h('label', { className: 'hive-stats-controls' }, t('filterCommands'),
+              h('input', { type: 'search', value: query, onChange: event => setQuery(event.target.value), style: { minWidth: 0, maxWidth: '100%', font: 'inherit', color: 'inherit', background: 'var(--dsw-alias-bg-base)', padding: '7px 10px', border: '1px solid var(--dsw-alias-border-l2)', borderRadius: 8 } })) : null,
+            !commands.length ? h('p', { className: 'hive-stats-empty', role: 'status' }, t(report.groups.length ? 'noCommands' : 'empty')) :
               h('div', { className: 'hive-stats-table', role: 'table', 'aria-label': t('groupsLabel') },
                 h('div', { className: 'hive-stats-row is-head', role: 'row' },
                   h('span', { role: 'columnheader' }, t('colCommand')), h('span', { role: 'columnheader' }, t('colUses')), h('span', { role: 'columnheader' }, t('colAsked')),
                   h('span', { role: 'columnheader' }, t('colAllowed')), h('span', { role: 'columnheader' }, t('colRejected')), h('span', { role: 'columnheader' }, t('colLast')), h('span', { role: 'columnheader' }, t('colQuickAdd'))),
-                ...report.groups.map(row => {
+                ...commands.map(row => {
                   const expandKey = row.kind + ':' + row.key
                   const isOpen = Boolean(openKeys[expandKey])
                   const variantId = 'hive-stats-variants-' + encodeURIComponent(expandKey).replace(/[^A-Za-z0-9_-]/g, '_')
@@ -1267,7 +1283,7 @@ window.__ModuleLoader__.load({
         wizWelcomeTitle: '复用现有配置，确认后即可到达看板',
         wizWelcomeBody: '向导只确认宿主已有的模型、监督与空间绑定，不扫描目录、不要求给节点命名，也不会接管工单或启动开发。任何一步都可以跳过，稍后在对应页面补做。',
         wizModelsTitle: '确认各角色的有效模型与推理强度',
-        wizModelsBody: '以下值来自现有 Hive 模型配置与宿主模型目录；此处仅确认。需要修改时，在会话中使用 hive_configure_model。',
+        wizModelsBody: '此处展示当前模型。完成引导后，可在「项目空间」→「设置」→「角色模型」中调整。',
         wizRole: '角色',
         wizModel: '模型',
         wizEffort: '推理强度',
@@ -2131,7 +2147,7 @@ window.__ModuleLoader__.load({
         wizWelcomeTitle: 'Reuse existing configuration and reach the board after confirming',
         wizWelcomeBody: 'This wizard only confirms the Host models, supervision and space bindings that already exist. It never scans directories, never asks you to name nodes, and never takes over issues or starts development. Every step can be skipped and completed later on its own page.',
         wizModelsTitle: 'Confirm the effective model and reasoning effort of each role',
-        wizModelsBody: 'Values come from the existing Hive model configuration and the Host model catalog; this step only confirms them. To change them, use hive_configure_model in a session.',
+        wizModelsBody: 'Review current models here. After setup, open Project spaces → Settings → Role models to change them.',
         wizRole: 'Role',
         wizModel: 'Model',
         wizEffort: 'Reasoning effort',

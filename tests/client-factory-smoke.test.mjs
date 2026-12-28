@@ -591,6 +591,33 @@ test('diagnostics page locates message flow from a failure record and shows targ
   assert.ok(!errorText.includes('raw-secret-987') && !errorText.includes('/Users/alice/private') && !errorText.includes('upstream token='), 'Remote failure never leaks raw exception, path or credential text')
 })
 
+test('diagnostic attention filter leaves unavailable checks visible', () => {
+  const { DiagnosticsSection, runWithStates } = loadClientFactory()
+  const snapshot = { summary: { ok: 1, unavailable: 1 }, recentErrors: [], log: [], sources: [], mainSettlements: [],
+    capabilities: [{ id: 'one', status: 'ok' }, { id: 'two', status: 'unavailable' }] }
+  const state = []
+  const render = () => runWithStates(state, () => DiagnosticsSection({ t: key => key, useDiagnostics: fn => fn({ phase: 'ready', snapshot }) }))
+  const checks = tree => findNodes(tree, n => n.props.item?.id).map(n => n.props.item.id)
+  assert.deepEqual(checks(render()), ['one', 'two'])
+  findNodes(render(), n => n.props.type === 'checkbox')[0].props.onChange({ target: { checked: true } })
+  assert.deepEqual(checks(render()), ['two'])
+})
+
+test('approval stats search narrows command rows without editing rules or totals', () => {
+  const { registered, runWithStates } = loadClientFactory()
+  const section = registered.find(x => x.desc.id === 'ghost-hive-approval-stats').component
+  const approvals = { asked: 2, allowedOnce: 1, rejected: 1 }
+  const report = { totals: { uses: 5, approvals, ignored: {} }, observability: { unobservable: [] },
+    groups: ['git status', 'node'].map(key => ({ key, kind: 'command', uses: 1, approvals, quickAdd: {}, variants: [] })) }
+  const states = [undefined, null, '7d', 'usage', { phase: 'ready', report }]
+  const render = () => runWithStates(states, () => section({ t: key => key, manage: () => assert.fail('unexpected rule change') }))
+  const rows = () => findNodes(render(), n => n.props.className === 'hive-stats-expand').map(n => n.children[0])
+  assert.equal(rows().length, 2)
+  findNodes(render(), n => n.props.type === 'search')[0].props.onChange({ target: { value: ' GIT ' } })
+  assert.deepEqual(rows(), ['▸ git status'])
+  assert.ok(allStrings(render()).includes('uses 5'))
+})
+
 test('a late scheduling refresh cannot undo a successful check', async () => {
   let effect
   const { SchedulingSettings, runWithStates } = loadClientFactory({ useEffect: fn => { effect = fn } })
