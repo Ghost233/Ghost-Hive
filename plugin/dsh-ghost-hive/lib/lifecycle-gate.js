@@ -3,10 +3,47 @@
 // the previous process never ran cleanup. Only a human can resume management.
 import fs from 'node:fs'
 import path from 'node:path'
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { testCommandDigest } from './review.js'
 
 /** The authenticated settings panel sends only a decision and the snapshot it displayed. */
-export function createSchedulingControl({ lifecycle, queue, pause, reconcile, afterResume }) {
+export function createSchedulingControl({ lifecycle, queue, pause, reconcile, preflight, receive, afterResume }) {
+  // Only the result service may register receipts before normal scheduling opens.
+  // Timers, capacity ticks and unrelated tool calls retain the closed global gate.
+  const receiving = new AsyncLocalStorage()
+  let pending = null
+  const resultGate = {
+    canAct: () => receiving.getStore()?.() ?? lifecycle.canAct(),
+    isManuallyPaused: () => !receiving.getStore() && lifecycle.isManuallyPaused(),
+    requireCurrentLoad() {
+      lifecycle.requireCurrentLoad()
+      if (receiving.getStore()?.() === false) throw new LifecycleError('WINDOW_CHANGED', '恢复窗口已失效。')
+    },
+  }
+  async function resume(verdict, note) {
+    const initial = lifecycle.snapshot()
+    if (pending || initial.phase !== 'awaiting-manual-resume' || initial.generation !== verdict.generation
+      || initial.disabledAt !== verdict.disabledAt || verdict.kind !== 'continue') {
+      throw new LifecycleError('WINDOW_CHANGED', '恢复已在进行或窗口已变化。')
+    }
+    const current = () => {
+      if (pending !== current || !lifecycle.isCurrentLoad()) return false
+      const state = lifecycle.snapshot()
+      return state.phase === initial.phase && state.generation === initial.generation
+        && state.reconciliations.length === initial.reconciliations.length
+    }
+    pending = current
+    try {
+      const preview = await preflight?.()
+      if (!current()) throw new LifecycleError('WINDOW_CHANGED', '预核对期间恢复窗口已变化。')
+      const results = await receiving.run(current, () => receive?.(preview, current))
+      if (!current()) throw new LifecycleError('WINDOW_CHANGED', '登记结果期间恢复窗口已变化。')
+      manualResumeWithAuthorization({ lifecycle, verdict, note })
+      await afterResume(results)
+    } finally {
+      if (pending === current) pending = null
+    }
+  }
   function status() {
     const state = lifecycle.snapshot()
     const report = state.phase === 'awaiting-manual-resume' ? state.reconciliations.at(-1) : null
@@ -32,17 +69,17 @@ export function createSchedulingControl({ lifecycle, queue, pause, reconcile, af
     }
     if (action === 'reconcile' && current.phase !== 'active') {
       await reconcile()
-    } else if (action === 'pause' && current.phase === 'active' && confirmed === true) {
-      pause()
+    } else if (action === 'pause' && (current.phase === 'active' || pending) && confirmed === true) {
+      pause(Boolean(pending))
+      pending = null
     } else if (action === 'resume' && current.checkedAt && confirmed === true) {
-      lifecycle.manualResume({ note: '在 Hive 全局设置中确认恢复' })
-      await afterResume()
+      await resume({ kind: 'continue', generation: current.generation, disabledAt: current.disabledAt }, '在 Hive 全局设置中确认恢复')
     } else {
       throw new LifecycleError('CONFIRMATION_REQUIRED', '请先核对当前状态并确认操作。')
     }
     return status()
   }
-  return { status, change }
+  return { status, change, resume, resultGate }
 }
 
 export class LifecycleError extends Error {
@@ -164,9 +201,9 @@ export function openLifecycleGate(filePath, { now = nowIso, startup = false } = 
       persist()
       return state.blocked[key]
     },
-    beginDisable({ reason = 'plugin-disposed', inFlight = [], settings = null } = {}) {
+    beginDisable({ reason = 'plugin-disposed', inFlight = [], settings = null, cancelResume = false } = {}) {
       requireCurrentLoad()
-      if (state.phase === 'active') closeWindow(reason, inFlight, settings)
+      if (state.phase === 'active' || (state.phase === 'awaiting-manual-resume' && cancelResume)) closeWindow(reason, inFlight, settings)
       return clone(state)
     },
     /** Record reconciliation results; never opens the gate. */
