@@ -12,7 +12,7 @@ const args = { reference: 'acme/app#1', summary: 'finished', evidence: ['proof.l
 const result = { tool: 'hive_return_task_result', args }
 function turn(turn, rpcId, payload, start = 1) {
   return [
-    ['turn/start', { turn }], ['user/message', { source: { rpcId } }],
+    ['turn/start', { turn }], ['user/message', { source: { kind: 'user', rpcId } }],
     ['assistant/message', { message: { content: [{ type: 'text', text: '完成\nHIVE-RESULT ' + JSON.stringify(payload) }] } }],
     ['turn/end', { turn, reason: { kind: 'completed' } }],
   ].map(([type, data], i) => ({ type, data, seq: start + i }))
@@ -26,6 +26,29 @@ function fixture() {
     taskReturn: { listReturns: async () => saved, listPendingDecisions: () => [],
       returnResult: async input => saved.push({ ...input, spaceId: 's', issueKey, sourceSessionId: input.sessionId }) } }
 }
+test('原生重启回放只忽略无投递标识的可信上下文', async () => {
+  const contexts = ['runtime-context', 'skill-catalog', 'time-context'].map(kind => ({ kind }))
+  for (const extra of [null, { kind: 'user' }, { kind: 'user', rpcId: 'other' }, { kind: 'user', rpcId: 'd' },
+    { kind: 'runtime-context', rpcId: 'other' }, { kind: 'unknown' }, {}]) {
+    const f = fixture()
+    const sources = extra ? [...contexts, extra] : contexts
+    const events = turn(1, 'd', result).toSpliced(2, 0, ...sources.map(source => ({ type: 'user/message', data: { source } })))
+    f.readEvents = async () => events.map((event, i) => ({ ...event, seq: 7 + i }))
+    assert.equal((await recoverResults(f))[0].status, extra ? 'unverified' : 'found')
+    assert.equal(f.saved.length, 0)
+    await recoverResults(f, true)
+    assert.equal(f.saved.length, extra ? 0 : 1, JSON.stringify(extra))
+  }
+  for (const kind of ['unknown', 'skill-catalog', undefined]) {
+    const f = fixture()
+    const events = turn(1, 'd', result)
+    events[1].data.source.kind = kind
+    f.readEvents = async () => events
+    assert.equal((await recoverResults(f, true))[0].status, 'unverified')
+    assert.equal(f.saved.length, 0)
+  }
+})
+
 test('只读核对后只收原交办的最终回复，在线回执和重复补读不重计', async () => {
   const f = fixture()
   f.readEvents = async () => [...turn(1, 'd', result), ...turn(2, 'other', { ...result, args: { ...args, summary: 'other' } }, 5)]
