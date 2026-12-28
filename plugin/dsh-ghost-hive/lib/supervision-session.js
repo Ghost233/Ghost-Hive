@@ -39,6 +39,15 @@ export function openSupervisionSessionStore(filePath) {
 
 const hashText = value => createHash('sha256').update(String(value)).digest('hex')
 
+function supervisionTitle({ role, evidenceContext: context = {} }) {
+  const keys = context.issueKeys ?? [context.issueKey]
+  const issues = keys.map(key => /([^/]+)(#\d+)$/.exec(key)).filter(Boolean)
+  const name = context.repoName || issues[0]?.[1] || context.spaceName
+  const numbers = issues.slice(0, 3).map(match => match[2]).join('、')
+  const label = numbers ? numbers + (issues.length > 3 ? ' 等' : '') : role === 'space-manager' ? '项目主管' : '仓库负责人'
+  return ['监督', name, label].filter(Boolean).join(' · ')
+}
+
 function rememberTurn(relation, turn) {
   relation.updatedAt = turn.at
   relation.lastTurn = turn
@@ -399,6 +408,13 @@ export function createSupervisionSessionService({ stateDir, services, store = nu
         return { status: 'unavailable', reason: 'supervision-model-selection-failed', detail: String(error?.message ?? error).slice(0, 300), sessionId, at }
       }
       if (applied?.provider !== selectedProvider || applied?.model !== selectedModel || (chosen.reasoningEffort !== undefined && applied?.reasoningEffort !== chosen.reasoningEffort)) return { status: 'unavailable', reason: 'supervision-model-not-applied', sessionId, at, selected: applied ?? null }
+      const title = supervisionTitle(target)
+      if (controller.rename && relation.title !== title) {
+        try {
+          await controller.rename({ sessionId, title })
+          persist(next => { if (next.relations[key]?.sessionId === sessionId) next.relations[key].title = title })
+        } catch { /* A title is optional. Retry on the next observation. */ }
+      }
       const before = await eventsOf(controller, sessionId, signal)
       let baselineSeq = before.reduce((max, event) => Number.isSafeInteger(event.seq) ? Math.max(max, event.seq) : max, 0)
       const previousStatus = relation.turns.at(-1)?.status

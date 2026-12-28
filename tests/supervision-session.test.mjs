@@ -1516,3 +1516,26 @@ test('unfinished prior window under context change cannot defer forever and time
   assert.equal(again.reason, 'supervisor-turn-timeout', 'later patrols must not re-enter indefinite deferral')
   assert.equal(f.calls.prompt.length, 1)
 })
+
+test('supervision titles follow the current issue on reuse and never rename the target', async t => {
+  const f = makeFixture()
+  t.after(() => fs.rmSync(f.root, { recursive: true, force: true }))
+  const names = []
+  f.controller.rename = async request => names.push(request)
+  await f.service.observe(f.target)
+  f.target.evidenceContext.issueKey = 'github.com/acme-org/service#23'
+  await f.service.observe(f.target)
+  assert.deepEqual(names, [22, 23].map(number => ({ sessionId: 'supervisor-1', title: `监督 · service · #${number}` })))
+})
+
+test('owner supervision displays the bound repository and active numbers once', async t => {
+  const f = makeFixture()
+  t.after(() => fs.rmSync(f.root, { recursive: true, force: true }))
+  const names = []
+  f.controller.rename = async request => names.push(request.title)
+  f.target.role = 'repo-owner'
+  f.target.evidenceContext = { repoName: 'Service', issueKeys: ['github.com/acme/service#22', 'github.com/acme/service#23'] }
+  await f.service.observe(f.target)
+  await f.service.observe(f.target)
+  assert.deepEqual(names, ['监督 · Service · #22、#23'])
+})

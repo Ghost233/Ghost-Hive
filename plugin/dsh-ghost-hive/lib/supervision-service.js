@@ -132,6 +132,8 @@ export function createSupervisionService({
   worktreeStore = null,
   reviewStore = null,
   adjudicationStore = null,
+  consult = null,
+  arrangementStore = null,
   offlineStore = null,
   nativeServices = null,
   spaces = null,
@@ -517,6 +519,8 @@ export function createSupervisionService({
     const adjudications = typeof adjudicationStore?.list === 'function' ? adjudicationStore.list() : []
     const selected = selectFormalRoleTargets({
       spaces: spaceList, intakes, executions, reviews, adjudications,
+      pendingConsults: consult?.pendingOwnerConsults?.() ?? [],
+      arrangements: arrangementStore?.list?.() ?? [],
       workspaceRegistry: native().workspaceRegistry ?? null,
       supervisorSessionIds: supervisorIds, temporarySessionIds: temporaryIds, sessionRows,
     })

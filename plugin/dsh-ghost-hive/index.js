@@ -1904,6 +1904,8 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   }, DIAGNOSIS_RECOVERY_MS)
   diagnosisRecoveryTimer.unref?.()
   supervision = createSupervisionService({
+    consult,
+    arrangementStore,
     stateDir,
     intakeStore,
     executionStore,
