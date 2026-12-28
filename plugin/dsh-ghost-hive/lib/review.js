@@ -1196,6 +1196,7 @@ export async function submitReviewRound({
   skills = [],
   exec = execFileAsync,
   onLoopStopped = null,
+  deferResult,
 }) {
   const judged = await withReviewLock(reviewId, async () => {
     const record = reviewStore.getById(reviewId)
@@ -1219,7 +1220,8 @@ export async function submitReviewRound({
     }
     const continuity = assertReviewContextBound({ reviewStore, record, reviewerSessionId })
     const resolvedTests = resolveTests({ record: latestBeforeSubmit, tests, nativeTestRuns })
-    const result = reviewStore.submitRound(reviewId, { reviewerSessionId, axes, findings, tests: resolvedTests, skills, changedFiles })
+    const result = reviewStore.submitRound(reviewId, { reviewerSessionId, axes, findings, tests: resolvedTests, skills, changedFiles, deferResult })
+    if (result.deferred) return result
     const fixInstruction = result.release || result.loopStopped ? null : buildFixInstruction(result.record, result.round)
     return {
       ...result,
