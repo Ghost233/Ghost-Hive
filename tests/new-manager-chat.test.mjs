@@ -60,7 +60,7 @@ function makeRef(number, repo = 'coord') {
   return { repoKey, host: 'github.com', owner: 'acme-org', repo, number, key: repoKey + '#' + number }
 }
 
-function makeRealHarness(t, { multiRepoMode = true, withExistingManager = true, archived = true, failBrief = false, roleModel = MODEL_SELECTION } = {}) {
+function makeRealHarness(t, { multiRepoMode = true, withExistingManager = true, archived = true, failBrief = false, injectAvailable = true, roleModel = MODEL_SELECTION } = {}) {
   const stateDir = makeTmp(t)
   const coordPath = path.join(stateDir, 'coord')
   fs.mkdirSync(coordPath, { recursive: true })
@@ -176,7 +176,7 @@ function makeRealHarness(t, { multiRepoMode = true, withExistingManager = true, 
     },
     hosts: {
       resolveAgent: async sessionId => agents.get(sessionId) ?? null,
-      inject: (agent, message) => agent.inject(message),
+      inject: injectAvailable ? (agent, message) => agent.inject(message) : null,
       getPermission: () => null,
       setPermission: () => {},
     },
@@ -308,13 +308,40 @@ test('newManagerChat replaces an archived manager via handover without unarchivi
   assert.deepEqual(await h.service.managerChat(h.space.id), { sessionId: 'new-manager-1' })
 })
 
-test('newManagerChat returns briefPending:true when handover commits but brief injection fails', async t => {
+test('newManagerChat returns briefPending:true when handover commits but brief injection throws', async t => {
   const h = makeRealHarness(t, { withExistingManager: true, archived: true, failBrief: true })
   const res = await h.service.newManagerChat(h.space.id, 'old-manager')
   assert.deepEqual(res, { sessionId: 'new-manager-1', previousSessionId: 'old-manager', briefPending: true })
   assert.equal(h.store.getSpace(h.space.id).managerSessionId, 'new-manager-1')
-  assert.equal(h.managerHandoverStore.getSpace(h.space.id).current.sessionId, 'new-manager-1')
-  assert.equal(h.managerHandoverStore.getSpace(h.space.id).history.at(-1).brief.status, 'failed')
+  const ledger = h.managerHandoverStore.getSpace(h.space.id)
+  assert.equal(ledger.current.sessionId, 'new-manager-1')
+  assert.equal(ledger.pending, null)
+  assert.equal(ledger.history.filter(item => item.kind === 'handover' && item.status === 'committed').length, 1)
+  const brief = ledger.history.at(-1).brief
+  assert.ok(brief && typeof brief.status === 'string' && brief.status.trim() !== '')
+  assert.notEqual(brief.status, 'delivered', 'thrown inject must not be reported as delivered')
+  assert.equal(brief.deliveredAt, null, 'undelivered brief must not carry deliveredAt')
+  assert.match(String(brief.error ?? ''), /brief transport down/)
+  assert.equal(h.agents.get('new-manager-1').inbox.filter(m => m?.kind === 'hive-handover').length, 0)
+  assert.equal(h.events.create.length, 1)
+  assert.equal(h.events.inject.filter(e => e.sessionId === 'new-manager-1' && e.message?.kind === 'hive-handover').length, 1)
+  assert.equal(h.events.inject.filter(e => e.sessionId === 'new-manager-1' && e.message?.source?.kind === 'hive-status').length, 1)
+})
+
+test('newManagerChat records brief.status failed when inject adapter is unavailable', async t => {
+  const h = makeRealHarness(t, { withExistingManager: true, archived: true, injectAvailable: false })
+  const res = await h.service.newManagerChat(h.space.id, 'old-manager')
+  assert.deepEqual(res, { sessionId: 'new-manager-1', previousSessionId: 'old-manager', briefPending: true })
+  assert.equal(h.store.getSpace(h.space.id).managerSessionId, 'new-manager-1')
+  const ledger = h.managerHandoverStore.getSpace(h.space.id)
+  assert.equal(ledger.current.sessionId, 'new-manager-1')
+  assert.equal(ledger.pending, null)
+  const brief = ledger.history.at(-1).brief
+  assert.equal(brief.status, 'failed')
+  assert.equal(brief.deliveredAt, null)
+  assert.match(String(brief.error ?? ''), /宿主未提供消息注入/)
+  assert.equal(h.events.create.length, 1)
+  assert.equal(h.events.inject.filter(e => e.message?.kind === 'hive-handover').length, 0)
 })
 
 test('newManagerChat rejects stale expectedSessionId, workspace mismatch, claim conflict, and handover failures without switching', async t => {
