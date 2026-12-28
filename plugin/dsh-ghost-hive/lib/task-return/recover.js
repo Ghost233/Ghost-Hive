@@ -175,7 +175,8 @@ export function missingEvidence(deps, report) {
   const tools = { task: 'hive_return_task_result', review: 'hive_submit_review_round', adjudication: 'hive_submit_adjudication' }
   const missing = new Map()
   for (const row of report) {
-    if (row.status !== 'missing' || !Object.hasOwn(tools, row.kind)) continue
+    const proofOnly = row.kind === 'task' && row.status === 'unverified' && row.reason === 'missing-proof'
+    if ((!proofOnly && row.status !== 'missing') || !Object.hasOwn(tools, row.kind)) continue
     const rows = missing.get(row.executionId) ?? []
     rows.push(row)
     missing.set(row.executionId, rows)
@@ -187,6 +188,10 @@ export function missingEvidence(deps, report) {
     const task = row.kind === 'task'
     if (!task && (!row.id || !row.candidate || !row.round || !row.executorSessionId)) return
     const tool = tools[row.kind]
+    const proofOnly = row.status === 'unverified'
+    const question = () => deps.executionStore.getById(record.id)?.resultQuestions?.[row.kind]
+    const previous = question()
+    const same = previous?.deliveryId === row.deliveryId
     const current = () => {
       const live = deps.executionStore.getById(record.id)
       if (!live || live.issueKey !== row.issueKey || live.spaceId !== row.spaceId || !eligible(live) || !deps.canActInSpace(row.spaceId)) return false
@@ -202,11 +207,23 @@ export function missingEvidence(deps, report) {
     const received = async () => !task
       ? deps.taskReturn.listPendingDecisions().some(x => x.kind === row.kind && x.id === row.id && x.round === row.round)
       : taskReceiptStatus(await deps.taskReturn.listReturns(), row) !== undefined
-    if (!current() || await received() || !await idle(row.sessionId)) return
+    if (!current() || await received()) return
+    if (same) {
+      if (!previous.id || previous.sessionId !== row.sessionId || previous.status === 'confirmed') return
+      if (await observed(previous.id)) return settle(previous.id, 'confirmed')
+      if (previous.status !== 'rejected' || !current()) return
+    }
+    if (!await idle(row.sessionId)) return
     const events = await deps.readEvents(row.sessionId)
     const receipt = summarizeDelivery(events, row.deliveryId)
-    if (!current() || finalResult(events, row) !== 'missing' || events.at(-1)?.seq !== receipt.endSeq) return
+    const result = finalResult(events, row)
+    if (!current() || !receipt || events.at(-1)?.seq !== receipt.endSeq) return
+    if (proofOnly ? !Array.isArray(result?.args?.evidence) : result !== 'missing') return
     const window = events.filter(e => e.seq >= receipt.userSeq)
+    if (proofOnly) {
+      if (await idle(row.sessionId) && isDeepStrictEqual(events, await deps.readEvents(row.sessionId)) && !await received()) await ask('已有证据位置')
+      return
+    }
     if (window.some(e => e.data?.name === tool)) return
     if (!task) {
       const review = current()
@@ -231,18 +248,50 @@ export function missingEvidence(deps, report) {
       reason: summary && evidence ? 'missing-formal-return' : summary ? 'missing-evidence' : evidence ? 'missing-summary' : 'missing-both' }
     const gap = [!summary && '已有成果摘要', !evidence && '已有证据位置'].filter(Boolean).join('、')
     deps.executionStore.update(record.id, next => { next.deliveries.at(-1).evidenceCheck = check })
-    ask(gap)
+    await ask(gap)
 
-    function ask(gap) {
+    async function observed(id) {
+      if (!id) return false
+      try {
+        const queue = await deps.readQueue?.(row.sessionId)
+        if (queue?.some(item => item.id === id && item.placement === 'context')) return true
+      } catch { /* A detached session may still have durable inbox events. */ }
+      try {
+        const matches = message => message?.id === id && message.source?.kind === 'hive-result-evidence'
+        return (await deps.readEvents(row.sessionId)).some(event => (!event.sessionId || event.sessionId === row.sessionId)
+          && ((event.type === 'agent/inbox/spliced' && event.data?.inserted?.some(matches))
+            || (event.type === 'user/message' && matches(event.data))))
+      } catch { return false }
+    }
+
+    function settle(id, status) {
+      const saved = question()
+      if (!current() || saved?.id !== id || saved.deliveryId !== row.deliveryId || saved.status === 'confirmed') return
+      deps.executionStore.update(record.id, next => { next.resultQuestions[row.kind].status = status })
+    }
+
+    async function ask(gap) {
       const agent = deps.agent?.(row.sessionId)
-      if (!current() || agent?.status !== 'idle' || typeof agent.inject !== 'function') return
-      deps.executionStore.update(record.id, next => {
-        if (task) next.deliveries.at(-1).evidenceCheck.asked = true
-        else (next.resultQuestions ??= {})[row.kind] = row.deliveryId
-      })
+      if (!current() || !isDeepStrictEqual(previous, question()) || agent?.status !== 'idle' || typeof agent.inject !== 'function') return
       const target = task ? row.issueKey : `${row.issueKey}（${row.id}，候选 ${row.candidate}，第 ${row.round} 轮）`
-      const text = `${target} 仅请补充${gap ? gap + '及' : ''}原正式结果（${tool}）。沿用原交办权限和已有结论，不重新开发、测试或扩大范围。`
-      agent.inject(noticeMessage([{ type: 'text', text }], { kind: 'hive-result-evidence', form: 'notice', summary: '补充正式结果' }))
+      const request = proofOnly ? gap : `${gap ? gap + '及' : ''}原正式结果（${tool}）`
+      const text = `${target} 仅请补充${request}。沿用原交办权限和已有结论，不重新开发、测试或扩大范围。`
+      const notice = noticeMessage([{ type: 'text', text }], { kind: 'hive-result-evidence', form: 'notice',
+        summary: proofOnly ? '补充已有证据' : '补充正式结果' })
+      const id = same ? previous.id : notice.id
+      deps.executionStore.update(record.id, next => {
+        next.resultQuestions ??= {}
+        next.resultQuestions[row.kind] = { id, deliveryId: row.deliveryId, sessionId: row.sessionId, status: 'preparing' }
+      })
+      let status = 'unknown'
+      try {
+        const response = agent.inject(Object.freeze({ ...notice, id }))
+        const value = await nextWithSignal({ next: () => Promise.resolve(response) }, AbortSignal.timeout(5000))
+        if (value === false || value?.accepted === false) status = 'rejected'
+        else if (value === true || value?.accepted === true) status = 'confirmed'
+      } catch { /* A lost return cannot establish rejection. */ }
+      if (status !== 'confirmed' && await observed(id)) status = 'confirmed'
+      settle(id, status)
     }
   }
 }

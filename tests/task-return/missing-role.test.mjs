@@ -35,7 +35,7 @@ async function setup(kind, returns = []) {
   const report = await recoverResults(deps)
   assert.equal(report[0].status, 'missing')
   const collect = (eligible = () => true, idle = async id => id === kind) => missingEvidence(deps, report)(execution, eligible, idle)
-  return { collect, deps, notices, pending, briefing, review, decision, execution }
+  return { collect, deps, notices, pending, briefing, review, decision, execution, events, report }
 }
 
 const previous = { issueKey: 'github.com/acme/app#1', spaceId: 's', sourceSessionId: 'task',
@@ -102,3 +102,92 @@ for (const [kind, tool] of Object.entries(tools)) {
     }
   })
 }
+
+test('等待注入回执，明确拒绝才按同一身份重试，准备中不重发', async () => {
+  for (const kind of Object.keys(tools)) {
+    const h = await setup(kind)
+    const ids = []
+    const pending = Promise.withResolvers()
+    const started = Promise.withResolvers()
+    h.deps.agent = () => ({ status: 'idle', inject(message) {
+      ids.push(message.id)
+      started.resolve()
+      return ids.length === 1 ? pending.promise : { accepted: true }
+    } })
+    const first = h.collect()
+    await started.promise
+    assert.equal(h.execution.resultQuestions[kind].status, 'preparing')
+    await h.collect()
+    assert.equal(ids.length, 1)
+    pending.resolve({ accepted: false })
+    await first
+    assert.equal(h.execution.resultQuestions[kind].status, 'rejected')
+    await h.collect()
+    await h.collect()
+    assert.deepEqual(ids, [ids[0], ids[0]])
+    assert.equal(h.execution.resultQuestions[kind].status, 'confirmed')
+  }
+})
+
+test('注入回执丢失不重发，按原消息身份核实原生队列或历史', async () => {
+  for (const source of ['queue', 'events']) {
+    const h = await setup('task')
+    const messages = []
+    h.deps.agent = () => ({ status: 'idle', async inject(message) { messages.push(message); throw new Error('lost') } })
+    await h.collect()
+    assert.equal(h.execution.resultQuestions.task.status, 'unknown')
+    await h.collect()
+    if (source === 'queue') h.deps.readQueue = async () => [{ id: messages[0].id, placement: 'context' }]
+    else h.events.push({ seq: 5, type: 'agent/inbox/spliced', data: { inserted: messages } })
+    await h.collect(() => true, async () => false)
+    assert.equal(h.execution.resultQuestions.task.status, 'confirmed')
+    assert.equal(messages.length, 1)
+  }
+})
+
+test('先从原生队列确认后，迟到拒绝不能覆盖收件或触发重发', async () => {
+  const h = await setup('task')
+  const response = Promise.withResolvers()
+  const started = Promise.withResolvers()
+  let count = 0
+  h.deps.agent = () => ({ status: 'idle', inject(message) {
+    count++
+    started.resolve(message.id)
+    return response.promise
+  } })
+  const first = h.collect()
+  const id = await started.promise
+  h.deps.readQueue = async () => [{ id, placement: 'context' }]
+  await h.collect()
+  response.resolve({ accepted: false })
+  await first
+  await h.collect()
+  assert.equal(h.execution.resultQuestions.task.status, 'confirmed')
+  assert.equal(count, 1)
+})
+
+test('旧版已询问标记继续阻止重复补问', async () => {
+  for (const kind of Object.keys(tools)) {
+    const h = await setup(kind)
+    if (kind === 'task') h.execution.deliveries[0].evidenceCheck = { asked: true }
+    else h.execution.resultQuestions = { [kind]: 'd' }
+    await h.collect()
+    assert.equal(h.notices.length, 0)
+  }
+})
+
+test('仅合法执行结果的 missing-proof 向原执行者索取既有证据', async () => {
+  for (const mode of ['missing-proof', 'unverified', 'invalid', 'review', 'adjudication']) {
+    const kind = mode in tools ? mode : 'task'
+    const h = await setup(kind)
+    Object.assign(h.report[0], { status: 'unverified', reason: mode === 'unverified' ? 'unverified' : 'missing-proof' })
+    const args = { reference: mode === 'invalid' ? 'acme/app#2' : 'acme/app#1', summary: 'done', evidence: ['proof.log'] }
+    h.events[2].data.message.content = 'HIVE-RESULT ' + JSON.stringify({ tool: tools.task, args })
+    await h.collect()
+    if (mode !== 'missing-proof') { assert.equal(h.notices.length, 0); continue }
+    assert.deepEqual(h.notices.map(n => n.id), ['task'])
+    const text = JSON.stringify(h.notices[0].notice)
+    assert.match(text, /已有证据/)
+    assert.doesNotMatch(text, /正式结果|已有成果摘要|hive_return_task_result/)
+  }
+})
