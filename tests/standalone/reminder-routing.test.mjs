@@ -1,3 +1,4 @@
+import { waitForReconciliation } from '../resume-management.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -368,7 +369,9 @@ async function setupApplyHarness(t) {
     tools: stubs.tools, commands: stubs.commands, userQuestions: stubs.userQuestions,
     inject: (_deps, callback) => callback(ctx),
   }
-  const { ciFollowUp } = apply(ctx, { stateDir, capacityExecutionStore: executionStore })
+  const { ciFollowUp, hiveRemote } = apply(ctx, { stateDir, capacityExecutionStore: executionStore })
+  await waitForReconciliation(tools.get('hive_lifecycle'))
+  await hiveRemote.changeScheduling('resume', await hiveRemote.schedulingStatus(), true)
   const tool = name => {
     const found = tools.get(name)
     if (!found) throw new Error(`tool not registered: ${name}`)
