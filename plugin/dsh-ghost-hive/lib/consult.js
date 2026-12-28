@@ -21,14 +21,17 @@ import { ownerCharterRoleLines, OWNER_ROLE_GUIDANCE_VERSION } from './owner/role
 import { resolveOwnerConfigTarget, spaceLifecycleOf } from './store.js'
 import { isBusinessRepo } from './standalone/model.js'
 import { describeSessionRoles, resolveCurrentRoleSession, ticketRef, findRequestEvidence, findReplyEvidence, classifyInFlight, sameTicketReference } from './routing/index.js'
+import { OWNER_WRITE_CONFIG_ENTRY, checkConsultWriteCapability, formatBatchPreflightSummary } from './consult-capability.js'
+import { REPLY_BATCH_REQUEST_PREFIX, normalizeReplyBatchConfig, formatReplyEnvelope, formatReplyBatchEnvelope, chunkReplyItems } from './consult-receipts.js'
 
 const isNonEmptyString = value => typeof value === 'string' && value.trim() !== ''
 
 export class ConsultError extends Error {
-  constructor(code, message) {
+  constructor(code, message, details = null) {
     super(message)
     this.name = 'ConsultError'
     this.code = code
+    if (details !== null && details !== undefined) this.details = details
   }
 }
 
@@ -197,24 +200,15 @@ function validateLedger(ledger) {
   if (ledger.ownerCharters === null || typeof ledger.ownerCharters !== 'object' || Array.isArray(ledger.ownerCharters)) {
     throw new Error('dsh-ghost-hive: unsupported owner charter ledger')
   }
+  if (ledger.replyBatches === undefined) ledger.replyBatches = {}
+  if (ledger.replyBatches === null || typeof ledger.replyBatches !== 'object' || Array.isArray(ledger.replyBatches)) {
+    throw new Error('dsh-ghost-hive: unsupported reply batch ledger')
+  }
   return ledger
 }
 
 function replyEnvelope(reply, consultRecord, replyId, replyRequestId) {
-  return '[HIVE-CONSULT-REPLY] ' + JSON.stringify({
-    replyId,
-    replyRequestId,
-    consultId: reply.consultId,
-    originRequestId: consultRecord?.ownerRequestId ?? `hive:consult:${reply.consultId}`,
-    spaceId: reply.spaceId,
-    question: reply.question,
-    ticket: reply.ticket,
-    answer: reply.answer,
-    fromSessionId: reply.fromSessionId,
-    toSessionId: reply.toSessionId,
-    ownerEventSeq: reply.ownerEventSeq,
-    ...(reply.planReceipt ? { planReceipt: structuredClone(reply.planReceipt) } : {}),
-  })
+  return formatReplyEnvelope(reply, consultRecord, replyId, replyRequestId)
 }
 
 // Native queued prompts use source.kind=user too. Exclude exactly one observed
@@ -228,12 +222,18 @@ export function withoutConsultDeliveries(events, ledger, sessionId, spaceId) {
     sent.set(row.ownerRequestId, { target: row.ownerSessionId, text: row.envelope })
   }
   for (const reply of Object.values(ledger.replies ?? {})) {
+    if (reply?.replyBatch?.requestId) continue
     const row = ledger.consults?.[reply?.consultId]
     if (!row || row.delivered !== true || reply.routed !== true || reply.status !== 'routed-to-origin'
       || row.spaceId !== reply.spaceId || (spaceId && row.spaceId !== spaceId)
       || reply.fromSessionId !== row.ownerSessionId || reply.toSessionId !== row.fromSessionId
       || !Number.isSafeInteger(reply.ownerEventSeq) || reply.replyRequestId !== `hive:${reply.replyId}`) continue
     sent.set(reply.replyRequestId, { target: reply.toSessionId, text: replyEnvelope(reply, row, reply.replyId, reply.replyRequestId) })
+  }
+  for (const batch of Object.values(ledger.replyBatches ?? {})) {
+    if (batch?.status !== 'delivered' || (spaceId && batch.spaceId !== spaceId)) continue
+    if (typeof batch.requestId !== 'string' || !batch.requestId.startsWith(REPLY_BATCH_REQUEST_PREFIX) || !batch.envelope) continue
+    sent.set(batch.requestId, { target: batch.toSessionId, text: batch.envelope })
   }
   return withoutQueuedDeliveries(events, sent, sessionId)
 }
@@ -265,7 +265,8 @@ export function withoutQueuedDeliveries(events, sent, sessionId) {
   })
 }
 
-export function createConsultService({ ctx, store, stateDir, coalesce = null, assertCoordinator = null, resolveManagerClaim = null, ownerHandoverStore = null, managerHandoverStore = null, intakeStore = null, executionStore = null, onReplyRouted = null, assertSpaceActive = null }) {
+export function createConsultService({ ctx, store, stateDir, coalesce = null, replyBatch = null, assertCoordinator = null, resolveManagerClaim = null, ownerHandoverStore = null, managerHandoverStore = null, intakeStore = null, executionStore = null, onReplyRouted = null, assertSpaceActive = null }) {
+  const replyBatchConfig = normalizeReplyBatchConfig({ replyBatch, coalesce })
   function assertSpaceCanConsult(space) {
     if (spaceLifecycleOf(space) !== 'active' || (typeof assertSpaceActive === 'function' && assertSpaceActive(space.id) !== true)) {
       throw new ConsultError('SPACE_INACTIVE', `空间「${space.name}」未处于 active 状态或 Hive 生命周期门禁未开放，拒绝发起负责人咨询。`)
@@ -275,8 +276,16 @@ export function createConsultService({ ctx, store, stateDir, coalesce = null, as
   const ledgerPath = path.join(stateDir, 'consults.json')
   let ledger = fs.existsSync(ledgerPath)
     ? validateLedger(JSON.parse(fs.readFileSync(ledgerPath, 'utf8')))
-    : { version: 1, consults: {}, replies: {}, notices: {}, orphanReplies: [], ownerCharters: {} }
-  if (!fs.existsSync(ledgerPath)) persist()
+    : { version: 1, consults: {}, replies: {}, replyBatches: {}, notices: {}, orphanReplies: [], ownerCharters: {} }
+  // A lost native receipt across restart is never permission to resend.
+  let recoveredDirty = false
+  for (const batch of Object.values(ledger.replyBatches)) {
+    if (batch.status === 'sending') { batch.status = 'delivery-unknown'; recoveredDirty = true }
+  }
+  for (const reply of Object.values(ledger.replies)) {
+    if (reply.status === 'reply-batching') { reply.status = 'delivery-unknown'; recoveredDirty = true }
+  }
+  if (!fs.existsSync(ledgerPath) || recoveredDirty) persist()
 
   function persist(value = ledger) {
     const temp = `${ledgerPath}.${process.pid}.tmp`
@@ -307,6 +316,29 @@ export function createConsultService({ ctx, store, stateDir, coalesce = null, as
 
   let tail = Promise.resolve()
   let epoch = 0
+  let disposed = false
+  const replyBatchTimers = new Map()
+  function clearReplyBatchTimers() {
+    for (const timer of replyBatchTimers.values()) clearTimeout(timer)
+    replyBatchTimers.clear()
+  }
+  function scheduleReplyBatchFlush(sessionId) {
+    if (!replyBatchConfig.enabled || disposed) return
+    // Real owner turns can take minutes. Keep the first deadline while a large
+    // consultation is outstanding and release promptly when its replies arrive.
+    const active = Object.values(ledger.consults).filter(c => c.fromSessionId === sessionId && c.status !== 'answered' && c.status !== 'delivery-rejected')
+    const collecting = active.length >= 4 && active.some(c => !c.replyId)
+    const pending = replyBatchTimers.get(sessionId)
+    if (pending && collecting) return
+    if (pending) clearTimeout(pending)
+    const timer = setTimeout(() => {
+      replyBatchTimers.delete(sessionId)
+      if (disposed) return
+      schedule(opEpoch => flushReplyBatchesLocked(sessionId, opEpoch))
+    }, collecting ? Math.max(60000, replyBatchConfig.debounceMs) : replyBatchConfig.debounceMs)
+    timer.unref?.()
+    replyBatchTimers.set(sessionId, timer)
+  }
   function assertCurrentEpoch(opEpoch) {
     if (opEpoch !== epoch) throw new ConsultError('CLEARED', 'Hive 数据已清除，本次在途操作已作废')
   }
@@ -791,12 +823,17 @@ export function createConsultService({ ctx, store, stateDir, coalesce = null, as
       if (existing.delivered === true) {
         return { accepted: true, duplicate: true, retried: false, delivered: true, consultId, ownerRequestId: existing.ownerRequestId, ownerSessionId: existing.ownerSessionId, ownerId: existing.ownerId, createdSession: false, status: existing.status, formalSlotUsed: false }
       }
+      const retryCapCheck = checkConsultWriteCapability({ ctx, repo, question, input })
+      if (!retryCapCheck.allowed) throw new ConsultError(retryCapCheck.code, retryCapCheck.message, retryCapCheck.details)
       const outcome = !input.coordinator && !existing.lastAttemptOwnerSessionId && coalesce?.shouldQueue('consult', consultId, existing.ownerSessionId) ? await deliverConsultViaCoalesce(existing) : await deliverConsultLocked(existing, opEpoch)
       if (outcome.reconciled === true) {
         return { accepted: true, duplicate: true, retried: false, delivered: true, reconciled: true, consultId, ownerRequestId: existing.ownerRequestId, ownerSessionId: existing.ownerSessionId, ownerId: existing.ownerId, createdSession: false, status: existing.status, formalSlotUsed: false }
       }
       return { ...outcome, duplicate: false, retried: true, consultId, ownerRequestId, ownerSessionId: existing.ownerSessionId, ownerId: existing.ownerId, createdSession: false, status: outcome.status, formalSlotUsed: false }
     }
+
+    const capCheck = checkConsultWriteCapability({ ctx, repo, question, input })
+    if (!capCheck.allowed) throw new ConsultError(capCheck.code, capCheck.message, capCheck.details)
 
     const { ownerSessionId, createdSession } = await ensureOwnerSessionLocked(space, repo, opEpoch)
     assertCurrentEpoch(opEpoch)
@@ -867,10 +904,13 @@ export function createConsultService({ ctx, store, stateDir, coalesce = null, as
     return { ...outcome, duplicate: false, retried: false, consultId, ownerRequestId, ownerSessionId, ownerId: record.ownerId, createdSession, status: outcome.status, formalSlotUsed: false }
   }
 
-  async function routeReplyLocked(replyId, opEpoch = epoch) {
-    const reply = ledger.replies[replyId]
-    if (reply === undefined) throw new ConsultError('REPLY_NOT_FOUND', `答复记录不存在：${replyId}`)
-    if (reply.routed === true) return { accepted: true, duplicate: true, routed: true, replyId, status: reply.status }
+  function defaultReplyRequestId(reply, replyId) {
+    const legacyReplyId = `reply:${reply.consultId}`
+    return reply.replyRequestId
+      ?? (replyId === legacyReplyId ? `hive:reply:${reply.consultId}` : `hive:${replyId}`)
+  }
+
+  function prepareReplyTarget(reply) {
     const space = store.getSpace(reply.spaceId)
     // Older pending replies predate repositoryWorkspaceId; the consult record is authoritative.
     // Coordinator handoffs (#33) reply to the calling coordination workspace, not the consulted repo's.
@@ -895,7 +935,7 @@ export function createConsultService({ ctx, store, stateDir, coalesce = null, as
         reply.status = 'route-forbidden'
         reply.routeError = `原发起角色（${originRole.kind}）已交接且没有当前有效会话，拒绝回投。`
         persist()
-        return { accepted: false, duplicate: false, routed: false, replyId, status: reply.status, error: reply.routeError }
+        return { ok: false, result: { accepted: false, duplicate: false, routed: false, replyId: reply.replyId, status: reply.status, error: reply.routeError } }
       }
       if (reply.toSessionId !== currentOrigin) reply.reroutedFromSessionId = reply.toSessionId
       reply.toSessionId = currentOrigin
@@ -910,42 +950,81 @@ export function createConsultService({ ctx, store, stateDir, coalesce = null, as
       reply.status = 'route-forbidden'
       reply.routeError = `原发起会话已不在绑定工作区内，拒绝回投：${reply.toSessionId}`
       persist()
-      return { accepted: false, duplicate: false, routed: false, replyId, status: reply.status, error: reply.routeError }
+      return { ok: false, result: { accepted: false, duplicate: false, routed: false, replyId: reply.replyId, status: reply.status, error: reply.routeError } }
     }
-    // The first reply keeps the legacy id/key. Genuine later replies on the same
-    // consult (a late formal receipt after an ordinary answer, or a supplement)
-    // each have their own durable replyId and native inbox key, so adding history
-    // never collides with or retries an already routed earlier reply.
-    const legacyReplyId = `reply:${reply.consultId}`
-    const replyRequestId = reply.replyRequestId
-      ?? (replyId === legacyReplyId ? `hive:reply:${reply.consultId}` : `hive:${replyId}`)
-    const envelope = replyEnvelope(reply, consultRecord, replyId, replyRequestId)
+    return { ok: true, consultRecord, replyRequestId: defaultReplyRequestId(reply, reply.replyId) }
+  }
+
+  function applyReplyRoutedState(reply, replyId, replyRequestId, { note = null, routedAt = new Date().toISOString() } = {}) {
+    reply.replyRequestId = replyRequestId
+    reply.routed = true
+    reply.status = 'routed-to-origin'
+    reply.routedAt = routedAt
+    delete reply.routeError
+    if (note) reply.routeNote = note
+    const consult = ledger.consults[reply.consultId]
+    if (consult) {
+      consult.status = 'answered'
+      const ids = Array.isArray(consult.replyIds) ? consult.replyIds : (consult.replyId ? [consult.replyId] : [])
+      if (!ids.includes(replyId)) consult.replyIds = [...ids, replyId]
+      if (!consult.replyId) consult.replyId = replyId
+    }
+  }
+
+  function notifyReplyRouted(reply, replyId) {
+    // A routed formal receipt is new persisted confirmation evidence even
+    // when the intake record itself was not rewritten. Let production wiring
+    // re-evaluate the same dispatch gate; tests and callers without capacity
+    // observe no extra side effect, and an observer failure never reverses
+    // or duplicates an already routed reply.
+    try { if (reply.planReceipt && typeof onReplyRouted === 'function') onReplyRouted({ replyId, consultId: reply.consultId, routed: true }) } catch { /* notification only */ }
+  }
+
+  async function routeReplyLocked(replyId, opEpoch = epoch) {
+    const reply = ledger.replies[replyId]
+    if (reply === undefined) throw new ConsultError('REPLY_NOT_FOUND', `答复记录不存在：${replyId}`)
+    if (reply.routed === true) return { accepted: true, duplicate: true, routed: true, replyId, status: reply.status }
+    const prep = prepareReplyTarget(reply)
+    if (!prep.ok) return prep.result
+    const { consultRecord, replyRequestId } = prep
     const markRouted = note => {
       assertCurrentEpoch(opEpoch)
-      reply.replyRequestId = replyRequestId
-      reply.routed = true
-      reply.status = 'routed-to-origin'
-      reply.routedAt = new Date().toISOString()
-      delete reply.routeError
-      if (note) reply.routeNote = note
-      const consult = ledger.consults[reply.consultId]
-      if (consult) {
-        consult.status = 'answered'
-        const ids = Array.isArray(consult.replyIds) ? consult.replyIds : (consult.replyId ? [consult.replyId] : [])
-        if (!ids.includes(replyId)) consult.replyIds = [...ids, replyId]
-        if (!consult.replyId) consult.replyId = replyId
-      }
+      applyReplyRoutedState(reply, replyId, replyRequestId, { note })
       persist()
-      // A routed formal receipt is new persisted confirmation evidence even
-      // when the intake record itself was not rewritten. Let production wiring
-      // re-evaluate the same dispatch gate; tests and callers without capacity
-      // observe no extra side effect, and an observer failure never reverses
-      // or duplicates an already routed reply.
-      try { if (reply.planReceipt && typeof onReplyRouted === 'function') onReplyRouted({ replyId, consultId: reply.consultId, routed: true }) } catch { /* notification only */ }
+      notifyReplyRouted(reply, replyId)
       return { accepted: true, duplicate: false, routed: true, replyId, status: reply.status }
     }
+    // Reconcile any previous batched delivery before ever retrying a single reply.
+    if (reply.replyBatch?.requestId) {
+      const batchEvidence = await findRequestEvidence({
+        liveSession: ctx.sessions?.get?.(reply.toSessionId) ?? null,
+        sessionController: ctx.sessionController,
+        sessionId: reply.toSessionId,
+        requestId: reply.replyBatch.requestId,
+      })
+      assertCurrentEpoch(opEpoch)
+      if (batchEvidence.found) {
+        const batch = ledger.replyBatches[reply.replyBatch.batchId]
+        const routedAt = new Date().toISOString()
+        if (batch && batch.status !== 'delivered') {
+          batch.status = 'delivered'
+          batch.deliveredAt = batch.deliveredAt ?? routedAt
+          delete batch.error
+        }
+        return { ...markRouted('confirmed via native batch request evidence without redelivery'), duplicate: true, reconciled: true }
+      }
+      if (batchEvidence.unreadable || !batchEvidence.provenAbsent) {
+        reply.routed = false
+        reply.status = 'delivery-unknown'
+        reply.routeError = `批量答复投递 ${reply.replyBatch.requestId} 在原生会话 ${reply.toSessionId} 的证据暂不可读，已暂缓重投。`
+        persist()
+        return { accepted: false, duplicate: false, routed: false, needsVerification: true, replyId, status: reply.status, error: reply.routeError }
+      }
+      delete reply.replyBatch
+    }
+    const envelope = replyEnvelope(reply, consultRecord, replyId, replyRequestId)
     const priorRouteSameTarget = reply.lastTargetSessionId === reply.toSessionId && (reply.routeAttempts ?? 0) > 0
-    if (reply.status === 'route-failed' || priorRouteSameTarget) {
+    if (reply.status === 'route-failed' || reply.status === 'delivery-unknown' || priorRouteSameTarget) {
       const evidence = await findRequestEvidence({
         liveSession: ctx.sessions?.get?.(reply.toSessionId) ?? null,
         sessionController: ctx.sessionController,
@@ -988,6 +1067,238 @@ export function createConsultService({ ctx, store, stateDir, coalesce = null, as
     assertCurrentEpoch(opEpoch)
     persist()
     return { accepted: false, duplicate: false, routed: false, replyId, status: reply.status, error: reply.routeError }
+  }
+
+  async function queueReplyForBatchLocked(replyId, opEpoch = epoch) {
+    const reply = ledger.replies[replyId]
+    if (reply === undefined) throw new ConsultError('REPLY_NOT_FOUND', `答复记录不存在：${replyId}`)
+    if (reply.routed === true) return { accepted: true, duplicate: true, routed: true, replyId, status: reply.status }
+    if (reply.status === 'delivery-unknown' || reply.status === 'reply-batching') {
+      const probeId = reply.replyBatch?.requestId ?? defaultReplyRequestId(reply, replyId)
+      const evidence = await findRequestEvidence({
+        liveSession: ctx.sessions?.get?.(reply.toSessionId) ?? null,
+        sessionController: ctx.sessionController,
+        sessionId: reply.toSessionId,
+        requestId: probeId,
+      })
+      assertCurrentEpoch(opEpoch)
+      if (evidence.found) {
+        const routedAt = new Date().toISOString()
+        if (reply.replyBatch?.batchId) {
+          const batch = ledger.replyBatches[reply.replyBatch.batchId]
+          if (batch && batch.status !== 'delivered') {
+            batch.status = 'delivered'
+            batch.deliveredAt = batch.deliveredAt ?? routedAt
+            delete batch.error
+          }
+        }
+        applyReplyRoutedState(reply, replyId, defaultReplyRequestId(reply, replyId), { note: 'confirmed via native request evidence without redelivery', routedAt })
+        persist()
+        notifyReplyRouted(reply, replyId)
+        return { accepted: true, duplicate: true, routed: true, reconciled: true, replyId, status: reply.status }
+      }
+      return { accepted: false, duplicate: false, routed: false, needsVerification: true, replyId, status: reply.status }
+    }
+    const prep = prepareReplyTarget(reply)
+    if (!prep.ok) return prep.result
+    reply.replyRequestId = prep.replyRequestId
+    if (reply.status === 'reply-queued') {
+      scheduleReplyBatchFlush(reply.toSessionId)
+      return { accepted: true, duplicate: true, routed: false, queued: true, replyId, status: 'reply-queued' }
+    }
+    reply.status = 'reply-queued'
+    reply.routed = false
+    reply.queuedAt = new Date().toISOString()
+    persist()
+    scheduleReplyBatchFlush(reply.toSessionId)
+    return { accepted: true, duplicate: false, routed: false, queued: true, replyId, status: 'reply-queued' }
+  }
+
+  function shouldBatchReply(reply, toSessionId = reply?.toSessionId) {
+    if (!replyBatchConfig.enabled || !reply || !toSessionId) return false
+    if (replyBatchConfig.alwaysBatch) return true
+    if (ctx.agents?.get?.(toSessionId)?.status === 'running') return true
+    const hasQueued = Object.values(ledger.replies).some(item =>
+      item?.replyId !== reply.replyId
+      && item.spaceId === reply.spaceId
+      && item.toSessionId === toSessionId
+      && (item.status === 'reply-queued' || item.status === 'reply-batching')
+      && item.routed !== true,
+    )
+    if (hasQueued) return true
+    const consultRecord = ledger.consults[reply.consultId]
+    const originIsManager = (reply.fromRole ?? consultRecord?.fromRole)?.kind === 'manager'
+    const activeConsults = Object.values(ledger.consults).filter(item =>
+      item?.spaceId === reply.spaceId
+      && item.status !== 'answered'
+      && (
+        item.fromSessionId === toSessionId
+        || (consultRecord?.fromSessionId && item.fromSessionId === consultRecord.fromSessionId)
+        || (originIsManager && item.fromRole?.kind === 'manager')
+      ),
+    ).length
+    if (activeConsults > 1) return true
+    const activeReplies = Object.values(ledger.replies).filter(item =>
+      item?.spaceId === reply.spaceId
+      && item.toSessionId === toSessionId
+      && item.routed !== true,
+    ).length
+    return activeReplies > 1
+  }
+
+  async function dispatchReplyLocked(replyId, opEpoch = epoch) {
+    const reply = ledger.replies[replyId]
+    if (reply && shouldBatchReply(reply)) {
+      return queueReplyForBatchLocked(replyId, opEpoch)
+    }
+    return routeReplyLocked(replyId, opEpoch)
+  }
+
+  async function flushReplyBatchesLocked(targetSessionId = null, opEpoch = epoch) {
+    assertCurrentEpoch(opEpoch)
+    const summary = { deliveredBatches: 0, deliveredReplies: 0, failedBatches: 0, unknownBatches: 0, singleDelivered: 0 }
+    if (disposed) return summary
+    const queued = Object.values(ledger.replies).filter(reply =>
+      reply?.status === 'reply-queued' && reply.routed !== true && (!targetSessionId || reply.toSessionId === targetSessionId),
+    )
+    if (queued.length === 0) return summary
+    const groups = new Map()
+    for (const reply of queued) {
+      let prep
+      try {
+        prep = prepareReplyTarget(reply)
+      } catch (error) {
+        reply.routed = false
+        reply.status = 'route-forbidden'
+        reply.routeError = String(error?.message ?? error)
+        persist()
+        continue
+      }
+      if (!prep.ok) continue
+      const key = `${reply.spaceId}::${reply.toSessionId}`
+      if (!groups.has(key)) groups.set(key, { spaceId: reply.spaceId, toSessionId: reply.toSessionId, items: [] })
+      groups.get(key).items.push({ reply, consultRecord: prep.consultRecord, replyId: reply.replyId, replyRequestId: prep.replyRequestId })
+    }
+    for (const group of groups.values()) {
+      assertCurrentEpoch(opEpoch)
+      const chunks = chunkReplyItems(group.items, replyBatchConfig)
+      for (const chunk of chunks) {
+        assertCurrentEpoch(opEpoch)
+        // Queued replies survive pause and unload. Recheck before each native prompt.
+        const space = store.getSpace(group.spaceId)
+        if (disposed || !space || spaceLifecycleOf(space) !== 'active' || (assertSpaceActive && !assertSpaceActive(group.spaceId))) break
+        if (chunk.length === 1) {
+          const outcome = await routeReplyLocked(chunk[0].replyId, opEpoch)
+          if (outcome?.routed === true) {
+            summary.singleDelivered += 1
+            summary.deliveredReplies += 1
+          } else if (outcome?.needsVerification === true || chunk[0].reply.status === 'delivery-unknown') {
+            summary.unknownBatches += 1
+          } else {
+            summary.failedBatches += 1
+          }
+          continue
+        }
+        const nowIso = new Date().toISOString()
+        const batchId = 'rbatch-' + randomUUID()
+        const requestId = REPLY_BATCH_REQUEST_PREFIX + batchId
+        const envelope = formatReplyBatchEnvelope({ batchId, requestId, spaceId: group.spaceId, toSessionId: group.toSessionId, items: chunk })
+        const batch = {
+          batchId,
+          requestId,
+          spaceId: group.spaceId,
+          toSessionId: group.toSessionId,
+          replyIds: chunk.map(item => item.replyId),
+          consultIds: chunk.map(item => item.reply.consultId),
+          count: chunk.length,
+          status: 'sending',
+          attempts: 1,
+          createdAt: nowIso,
+          deliveredAt: null,
+          error: null,
+          envelope,
+        }
+        ledger.replyBatches[batchId] = batch
+        for (const item of chunk) {
+          const { reply, replyRequestId } = item
+          reply.replyRequestId = replyRequestId
+          reply.status = 'reply-batching'
+          reply.routeAttempts = (reply.routeAttempts ?? 0) + 1
+          reply.lastTargetSessionId = group.toSessionId
+          reply.replyBatch = { batchId, requestId, count: chunk.length }
+        }
+        persist()
+        let res = null
+        let sendError = null
+        try {
+          res = await ctx.sessionController.prompt(
+            { requestId, sessionId: group.toSessionId, mode: 'queue', content: [{ type: 'text', text: envelope }] },
+            new AbortController().signal,
+          )
+        } catch (error) {
+          sendError = error
+        }
+        assertCurrentEpoch(opEpoch)
+        if (sendError === null && res?.accepted === true) {
+          const deliveredAt = new Date().toISOString()
+          batch.status = 'delivered'
+          batch.deliveredAt = deliveredAt
+          batch.error = null
+          for (const item of chunk) {
+            item.reply.replyBatch = { batchId, requestId, count: chunk.length, deliveredAt }
+            applyReplyRoutedState(item.reply, item.replyId, item.replyRequestId, { routedAt: deliveredAt })
+          }
+          persist()
+          summary.deliveredBatches += 1
+          summary.deliveredReplies += chunk.length
+          for (const item of chunk) notifyReplyRouted(item.reply, item.replyId)
+        } else if (sendError !== null) {
+          const evidence = await findRequestEvidence({
+            liveSession: ctx.sessions?.get?.(group.toSessionId) ?? null,
+            sessionController: ctx.sessionController,
+            sessionId: group.toSessionId,
+            requestId,
+          })
+          assertCurrentEpoch(opEpoch)
+          if (evidence.found || nativeInboxHasRequest(group.toSessionId, requestId)) {
+            const deliveredAt = new Date().toISOString()
+            batch.status = 'delivered'
+            batch.deliveredAt = deliveredAt
+            batch.error = null
+            for (const item of chunk) {
+              item.reply.replyBatch = { batchId, requestId, count: chunk.length, deliveredAt }
+              applyReplyRoutedState(item.reply, item.replyId, item.replyRequestId, { note: 'confirmed via durable inbox events after prompt error', routedAt: deliveredAt })
+            }
+            persist()
+            summary.deliveredBatches += 1
+            summary.deliveredReplies += chunk.length
+            for (const item of chunk) notifyReplyRouted(item.reply, item.replyId)
+          } else {
+            batch.status = 'delivery-unknown'
+            batch.error = String(sendError?.message ?? sendError)
+            for (const item of chunk) {
+              item.reply.routed = false
+              item.reply.status = 'delivery-unknown'
+              item.reply.routeError = batch.error
+            }
+            persist()
+            summary.unknownBatches += 1
+          }
+        } else {
+          batch.status = 'delivery-failed'
+          batch.error = 'native sessionController.prompt returned accepted: false'
+          for (const item of chunk) {
+            delete item.reply.replyBatch
+            item.reply.routed = false
+            item.reply.status = 'route-rejected'
+            item.reply.routeError = batch.error
+          }
+          persist()
+          summary.failedBatches += 1
+        }
+      }
+    }
+    return summary
   }
 
   async function handleOwnerAssistant(sessionId, event, envelopes, opEpoch = epoch) {
@@ -1036,7 +1347,9 @@ export function createConsultService({ ctx, store, stateDir, coalesce = null, as
         // Native events can be replayed after reconnect/recovery. The same owner
         // answer is one durable consultation reply; only an actual new answer or
         // a changed formal receipt becomes the next history entry.
-        if (samePriorReply.routed !== true) await routeReplyLocked(samePriorReply.replyId, opEpoch)
+        if (samePriorReply.routed !== true) {
+          await dispatchReplyLocked(samePriorReply.replyId, opEpoch)
+        }
         assertCurrentEpoch(opEpoch)
         continue
       }
@@ -1062,7 +1375,7 @@ export function createConsultService({ ctx, store, stateDir, coalesce = null, as
       consult.replyId = replyId
       consult.replyIds = [...(Array.isArray(consult.replyIds) ? consult.replyIds : []), replyId]
       persist()
-      await routeReplyLocked(replyId, opEpoch)
+      await dispatchReplyLocked(replyId, opEpoch)
       assertCurrentEpoch(opEpoch)
     }
   }
@@ -1099,6 +1412,104 @@ export function createConsultService({ ctx, store, stateDir, coalesce = null, as
   }
 
 
+  if (replyBatchConfig.enabled) {
+    for (const reply of Object.values(ledger.replies)) {
+      if (reply?.status === 'reply-queued' && reply.routed !== true && reply.toSessionId) scheduleReplyBatchFlush(reply.toSessionId)
+    }
+  }
+
+  function preflightConsultations({ requests = [] } = {}) {
+    const items = []
+    const allowed = []
+    const blocked = []
+    let readOnlyWriteBlockedCount = 0
+    const list = Array.isArray(requests) ? requests : []
+    for (let index = 0; index < list.length; index += 1) {
+      const input = list[index] ?? {}
+      const question = typeof input.question === 'string' ? input.question.trim() : ''
+      const fromSessionId = typeof input.fromSessionId === 'string' ? input.fromSessionId.trim() : ''
+      const base = { index, spaceId: input.spaceId ?? null, repository: input.repository ?? null, consultId: input.consultId ?? null, ticket: input.ticket ?? null }
+      try {
+        if (!question || question.length > MAX_QUESTION_CHARS) {
+          throw new ConsultError('INVALID_QUESTION', `咨询内容不能为空且不超过 ${MAX_QUESTION_CHARS} 个字符。`)
+        }
+        const space = store.getSpace(input.spaceId)
+        if (!space) throw new ConsultError('SPACE_NOT_FOUND', `空间不存在：${input.spaceId}`)
+        assertSpaceCanConsult(space)
+        const repo = targetRepo(space, input.repository)
+        const roles = describeSessionRoles({ store, executionStore, intakeStore, ownerHandoverStore, managerHandoverStore, space, sessionId: fromSessionId })
+        if (roles.current.length === 0 && roles.retired.length > 0) {
+          const labels = roles.retired.map(item => item.kind === 'executor' ? `执行者(${item.ticket})` : item.kind === 'owner' ? `负责人(${item.repoKey})` : '主管').join('、')
+          throw new ConsultError('ROLE_RETIRED', `会话 ${fromSessionId} 的原角色已交接（${labels}），不再以旧身份发起新业务咨询。`)
+        }
+        if (input.coordinator) assertCoordinatorSource(space, fromSessionId, repo)
+        else assertAuthorizedSource(space, fromSessionId, repo)
+        const capCheck = checkConsultWriteCapability({ ctx, repo, question, input })
+        if (!capCheck.allowed) {
+          readOnlyWriteBlockedCount += 1
+          const entry = { ...base, allowed: false, code: capCheck.code, message: capCheck.message, details: capCheck.details }
+          items.push(entry)
+          blocked.push(entry)
+          continue
+        }
+        const entry = { ...base, allowed: true, repositoryWorkspaceId: repo.workspaceId, ownerId: repo.owner.id, ownerSessionId: repo.owner.sessionId, capability: capCheck.capability, detection: capCheck.detection }
+        items.push(entry)
+        allowed.push(entry)
+      } catch (error) {
+        const entry = { ...base, allowed: false, code: error?.code ?? 'PREFLIGHT_FAILED', message: String(error?.message ?? error), ...(error?.details ? { details: error.details } : {}) }
+        items.push(entry)
+        blocked.push(entry)
+      }
+    }
+    const total = items.length
+    const allowedCount = allowed.length
+    const blockedCount = blocked.length
+    const summary = formatBatchPreflightSummary({ total, allowedCount, blockedCount, readOnlyWriteBlockedCount })
+    return { ok: blockedCount === 0, total, allowedCount, blockedCount, readOnlyWriteBlockedCount, configEntry: OWNER_WRITE_CONFIG_ENTRY, summary, allowed, blocked, items }
+  }
+
+  function submitConsultationBatch({ requests = [], allowPartial = false, throwOnPreflightFailure = false } = {}) {
+    return enqueue(async opEpoch => {
+      const preflight = preflightConsultations({ requests })
+      if (!allowPartial && preflight.blockedCount > 0) {
+        if (throwOnPreflightFailure) {
+          const firstCode = preflight.blocked[0]?.code ?? 'OWNER_READ_ONLY_WRITE_REQUEST'
+          throw new ConsultError(firstCode, preflight.summary, { preflight })
+        }
+        return { accepted: false, preflightFailed: true, status: 'preflight-blocked', sentCount: 0, queuedCount: 0, deliveredCount: 0, failedCount: 0, ...preflight, deliveries: [] }
+      }
+      const deliveries = []
+      let sentCount = 0
+      let queuedCount = 0
+      let deliveredCount = 0
+      let failedCount = 0
+      for (const item of preflight.allowed) {
+        assertCurrentEpoch(opEpoch)
+        const input = requests[item.index]
+        try {
+          const outcome = await submitConsultationLocked(input, opEpoch)
+          sentCount += 1
+          if (outcome.delivered === true) deliveredCount += 1
+          else if (outcome.accepted === true) queuedCount += 1
+          deliveries.push({ index: item.index, consultId: outcome.consultId, ok: true, ...outcome })
+        } catch (error) {
+          if (error?.code === 'CLEARED') throw error
+          failedCount += 1
+          deliveries.push({ index: item.index, consultId: input?.consultId ?? null, ok: false, code: error?.code ?? 'SUBMIT_FAILED', error: String(error?.message ?? error) })
+        }
+      }
+      const accepted = sentCount > 0 && failedCount === 0 && (allowPartial || preflight.blockedCount === 0)
+      const status = preflight.blockedCount > 0 && sentCount > 0
+        ? 'partial-delivered'
+        : failedCount > 0
+          ? 'partial-failed'
+          : deliveredCount > 0 || queuedCount > 0
+            ? 'submitted'
+            : 'preflight-blocked'
+      return { accepted, preflightFailed: false, status, sentCount, queuedCount, deliveredCount, failedCount, ...preflight, deliveries }
+    }).catch(err => { if (err?.code === 'CLEARED') return { accepted: false, cleared: true, status: 'cleared', deliveries: [] }; throw err })
+  }
+
   return {
     withoutDeliveries: (events, sessionId) => withoutConsultDeliveries(events, ledger, sessionId),
     /**
@@ -1107,13 +1518,43 @@ export function createConsultService({ ctx, store, stateDir, coalesce = null, as
      */
     clearAll() {
       epoch += 1
-      ledger = { version: 1, consults: {}, replies: {}, notices: {}, orphanReplies: [], ownerCharters: {} }
+      clearReplyBatchTimers()
+      ledger = { version: 1, consults: {}, replies: {}, replyBatches: {}, notices: {}, orphanReplies: [], ownerCharters: {} }
       ownerSessions.clear()
       ownerSpaceBySession.clear()
       ownerRepoBySession.clear()
       persist()
     },
+    dispose() {
+      disposed = true
+      clearReplyBatchTimers()
+    },
     submitConsultation(input) { return enqueue(opEpoch => submitConsultationLocked(input, opEpoch)).catch(err => { if (err?.code === 'CLEARED') return { accepted: false, cleared: true, status: 'cleared' }; throw err }) },
+    preflightConsultations,
+    submitConsultationBatch,
+    flushReplyBatches(targetSessionId = null) {
+      if (targetSessionId) {
+        const timer = replyBatchTimers.get(targetSessionId)
+        if (timer) { clearTimeout(timer); replyBatchTimers.delete(targetSessionId) }
+      } else {
+        clearReplyBatchTimers()
+      }
+      return enqueue(opEpoch => flushReplyBatchesLocked(targetSessionId, opEpoch)).catch(err => { if (err?.code === 'CLEARED') return { cleared: true, deliveredBatches: 0, deliveredReplies: 0, failedBatches: 0, unknownBatches: 0, singleDelivered: 0 }; throw err })
+    },
+    getReplyBatchStatus(targetSessionId = null) {
+      const replies = Object.values(ledger.replies).filter(item => !targetSessionId || item.toSessionId === targetSessionId)
+      const batches = Object.values(ledger.replyBatches).filter(item => !targetSessionId || item.toSessionId === targetSessionId)
+      return {
+        enabled: replyBatchConfig.enabled,
+        debounceMs: replyBatchConfig.debounceMs,
+        maxBatchSize: replyBatchConfig.maxBatchSize,
+        maxBatchChars: replyBatchConfig.maxBatchChars,
+        queuedReplyCount: replies.filter(item => item.status === 'reply-queued').length,
+        batchingReplyCount: replies.filter(item => item.status === 'reply-batching').length,
+        unknownReplyCount: replies.filter(item => item.status === 'delivery-unknown').length,
+        batches: structuredClone(batches),
+      }
+    },
     validateItem(item) {
       const record = ledger.consults[item.consultId]
       const space = store.getSpace(item.spaceId)
@@ -1214,6 +1655,7 @@ export function createConsultService({ ctx, store, stateDir, coalesce = null, as
       if (!space) throw new ConsultError('SPACE_NOT_FOUND', `空间不存在：${spaceId}`)
       const consults = Object.values(ledger.consults).filter(item => item.spaceId === spaceId)
       const items = []
+      const batchEvidenceCache = new Map()
       let mutated = false
       for (const record of consults) {
         const evidence = await findRequestEvidence({
@@ -1237,22 +1679,36 @@ export function createConsultService({ ctx, store, stateDir, coalesce = null, as
         let replyEvidence = null
         let observedUnrecordedReply = false
         if (reply) {
-          const replyReqId = reply.replyRequestId ?? `hive:reply:${record.consultId}`
-          replyEvidence = await findRequestEvidence({
-            liveSession: ctx.sessions?.get?.(reply.toSessionId) ?? null,
-            sessionController: ctx.sessionController,
-            sessionId: reply.toSessionId,
-            requestId: replyReqId,
-            signal,
-          })
+          const replyReqId = reply.replyBatch?.requestId ?? reply.replyRequestId ?? `hive:reply:${record.consultId}`
+          if (reply.replyBatch?.requestId && batchEvidenceCache.has(replyReqId)) {
+            replyEvidence = batchEvidenceCache.get(replyReqId)
+          } else {
+            replyEvidence = await findRequestEvidence({
+              liveSession: ctx.sessions?.get?.(reply.toSessionId) ?? null,
+              sessionController: ctx.sessionController,
+              sessionId: reply.toSessionId,
+              requestId: replyReqId,
+              signal,
+            })
+            if (reply.replyBatch?.requestId) batchEvidenceCache.set(replyReqId, replyEvidence)
+          }
           assertCurrentEpoch(opEpoch)
           if (replyEvidence.found && reply.routed !== true) {
-            reply.replyRequestId = replyReqId
+            const routedAt = reply.routedAt ?? new Date().toISOString()
+            reply.replyRequestId = reply.replyRequestId ?? `hive:reply:${record.consultId}`
             reply.routed = true
             reply.status = 'routed-to-origin'
-            reply.routeNote = 'reconciled via native reply evidence'
-            reply.routedAt = reply.routedAt ?? new Date().toISOString()
+            reply.routeNote = reply.replyBatch?.requestId ? 'reconciled via native reply batch evidence' : 'reconciled via native reply evidence'
+            reply.routedAt = routedAt
             delete reply.routeError
+            if (reply.replyBatch?.batchId) {
+              const batch = ledger.replyBatches[reply.replyBatch.batchId]
+              if (batch && batch.status !== 'delivered') {
+                batch.status = 'delivered'
+                batch.deliveredAt = batch.deliveredAt ?? routedAt
+                delete batch.error
+              }
+            }
             record.status = 'answered'
             mutated = true
           }
@@ -1326,6 +1782,7 @@ export function createConsultService({ ctx, store, stateDir, coalesce = null, as
       if (!space) throw new ConsultError('SPACE_NOT_FOUND', `空间不存在：${spaceId}`)
       const consults = Object.values(ledger.consults).filter(item => item.spaceId === spaceId)
       const replies = Object.values(ledger.replies).filter(item => item.spaceId === spaceId)
+      const replyBatches = Object.values(ledger.replyBatches).filter(item => item.spaceId === spaceId)
       const primary = space.multiRepoMode ? space.coordinationRepo : space.repo
       return {
         spaceId,
@@ -1338,8 +1795,10 @@ export function createConsultService({ ctx, store, stateDir, coalesce = null, as
         formalSlotUsed: false,
         pendingCount: consults.filter(item => item.status !== 'answered').length,
         pendingReplyCount: replies.filter(item => item.routed !== true).length,
+        pendingReplyBatchCount: replyBatches.filter(item => item.status !== 'delivered').length,
         consults: structuredClone(consults),
         replies: structuredClone(replies),
+        replyBatches: structuredClone(replyBatches),
         orphanReplyCount: ledger.orphanReplies.length,
       }
     },

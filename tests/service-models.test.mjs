@@ -19,9 +19,9 @@ function makeCatalogLlm(models = [
     streamed,
     listProviders: () => [...new Set(models.map(item => item.provider))].map(id => ({ id, name: id })),
     listModels: async provider => models.filter(item => item.provider === provider).map(item => ({ ...item })),
-    resolveModelInfo: async () => ({ reasoning: { efforts: [] } }),
+    resolveModelInfo: async () => ({ reasoning: { efforts: [{ id: 'high' }, { id: 'low' }] } }),
     stream: async function* (request) {
-      streamed.push({ provider: request.provider, model: request.model })
+      streamed.push({ provider: request.provider, model: request.model, reasoningEffort: request.reasoningEffort })
       yield { type: 'text-delta', text: 'ok' }
       yield { type: 'finish', reason: { kind: 'stop' } }
     },
@@ -70,10 +70,10 @@ test('HiveRemoteService.setServiceModel persists independently, rejects invalid 
   await assert.rejects(offlineService.setServiceModel({ service: 'supervision', selection: { provider: 'mock', model: 'codex/luna' } }), /未提供模型目录/)
 
   // Save supervision model: applies live, leaves diagnosis and 5 roles untouched.
-  const supSaved = await service.setServiceModel({ service: 'supervision', selection: { provider: 'mock', model: 'codex/luna' } })
+  const supSaved = await service.setServiceModel({ service: 'supervision', selection: { provider: 'mock', model: 'codex/luna', reasoningEffort: 'high' } })
   assert.equal(supSaved.ok, true)
   assert.equal(supSaved.effective.source, 'saved')
-  assert.deepEqual(supervision.selection(), { provider: 'mock', model: 'codex/luna' })
+  assert.deepEqual(supervision.selection(), { provider: 'mock', model: 'codex/luna', reasoningEffort: 'high' })
   assert.equal(supervision.inspectionTargets().settings.configured, true)
   assert.equal(supSaved.supervision.status, 'waiting')
   assert.equal(supSaved.serviceModels.diagnosis.configured, false)
@@ -84,25 +84,26 @@ test('HiveRemoteService.setServiceModel persists independently, rejects invalid 
   const caps = await service.capabilities()
   const supCap = caps.capabilities.find(item => item.id === 'supervision')
   assert.equal(supCap.status, 'ok')
-  assert.deepEqual(llm.streamed, [{ provider: 'mock', model: 'codex/luna' }])
+  assert.deepEqual(llm.streamed, [{ provider: 'mock', model: 'codex/luna', reasoningEffort: 'high' }])
 
   // Save diagnosis model: applies live independently without touching supervision or roles.
-  const diagSaved = await service.setServiceModel({ service: 'diagnosis', selection: { provider: 'mock', model: 'codex/sol' } })
+  const diagSaved = await service.setServiceModel({ service: 'diagnosis', selection: { provider: 'mock', model: 'codex/sol', reasoningEffort: 'low' } })
   assert.equal(diagSaved.ok, true)
-  assert.deepEqual(diagnosis.selection(), { provider: 'mock', model: 'codex/sol' })
+  assert.deepEqual(diagnosis.selection(), { provider: 'mock', model: 'codex/sol', reasoningEffort: 'low' })
   assert.equal(diagnosis.outage().status, 'ok')
   assert.equal(diagnosis.outage().configured, true)
-  assert.deepEqual(supervision.selection(), { provider: 'mock', model: 'codex/luna' })
+  assert.deepEqual(supervision.selection(), { provider: 'mock', model: 'codex/luna', reasoningEffort: 'high' })
   assert.deepEqual(supSession.relation('missing'), null)
 
+  await assert.rejects(service.setServiceModel({ service: 'diagnosis', selection: { ...diagnosis.selection(), reasoningEffort: 'invalid' } }), /不支持推理强度/)
   // Reopen confirms persistence.
   const reopened = openModelSettings(modelsPath)
-  assert.deepEqual(reopened.getService('supervision'), { provider: 'mock', model: 'codex/luna' })
-  assert.deepEqual(reopened.getService('diagnosis'), { provider: 'mock', model: 'codex/sol' })
+  assert.deepEqual(reopened.getService('supervision'), { provider: 'mock', model: 'codex/luna', reasoningEffort: 'high' })
+  assert.deepEqual(reopened.getService('diagnosis'), { provider: 'mock', model: 'codex/sol', reasoningEffort: 'low' })
 
   // Clear diagnosis choice succeeds even without catalog; supervision stays saved.
   const cleared = await offlineService.setServiceModel({ service: 'diagnosis', selection: null })
   assert.equal(cleared.effective.configured, false)
   assert.equal(diagnosis.outage().status, 'not-configured')
-  assert.deepEqual(supervision.selection(), { provider: 'mock', model: 'codex/luna' })
+  assert.deepEqual(supervision.selection(), { provider: 'mock', model: 'codex/luna', reasoningEffort: 'high' })
 })

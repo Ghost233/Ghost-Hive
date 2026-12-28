@@ -332,3 +332,24 @@ test('existing non-standalone ownership keeps its relation and is never relabell
   assert.equal(result.record.mainSessionId, 'session-origin')
   assert.equal(openIntakeStore(path.join(f.root, 'intakes.json')).getTakeover(ref).standalone, undefined)
 })
+
+test('registered coordinator routes one explicit ticket to the business owner and rechecks identity', async t => {
+  const f = fixture(t)
+  const manager = agent({ id: 'session-coordinator', cwd: f.coordDir, text: '接管 acme-org/business#42 并开工' })
+  await assert.rejects(takeover(f, manager), /主管|未绑定/)
+  f.store.setManagerSession({ spaceId: f.space.id, sessionId: manager.session.id })
+  const result = await takeover(f, manager)
+  assert.equal(result.record.standalone.initiatedBy.kind, 'space-manager')
+  assert.equal(result.record.standalone.initiatedBy.workspaceId, 'ws-coord')
+  assert.equal(result.record.standalone.ownerSessionId, 'session-owner')
+  assert.equal(result.record.startIntent.requested, true)
+  assert.equal((await takeover(f, manager)).created, false)
+  const reopened = openIntakeStore(path.join(f.root, 'intakes.json'))
+  assert.equal(reopened.listTakeovers().length, 1)
+  f.registry.rows.get('ws-coord').sessionIds.push('other')
+  await assert.rejects(takeover(f, agent({ id: 'other', cwd: f.coordDir })), /主管|未绑定/)
+  await assert.rejects(executeTakeover({ ...f, agent: manager, reference: 'acme-org/business#42', readIssue: async () => {
+    f.registry.rows.get('ws-coord').sessionIds = []
+    return { state: 'OPEN', labels: [], bodyExcerpt: '' }
+  } }), /绑定|工作区/)
+})

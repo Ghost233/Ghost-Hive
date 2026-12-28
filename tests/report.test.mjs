@@ -146,6 +146,13 @@ function makeLlm({ text = 'REPORT-OK：本阶段交付稳定。', error = null, 
 
 const userPrompt = call => call.messages.map(message => message.content.map(part => part.text ?? '').join('')).join('\n')
 
+test('report summary uses the saved patrol effort', async () => {
+  const stats = buildSpaceReport({ ...FIXTURE, spaceId: 'space-alpha', ...RANGE })
+  const llm = makeLlm()
+  await summarizeReport({ stats, llm, selection: { ...SELECTION, reasoningEffort: 'high' } })
+  assert.equal(llm.calls[0].reasoningEffort, 'high')
+})
+
 test('the summary uses exactly the explicit local selection and a single-space prompt', async () => {
   const stats = buildSpaceReport({ ...FIXTURE, spaceId: 'space-alpha', ...RANGE })
   const llm = makeLlm()

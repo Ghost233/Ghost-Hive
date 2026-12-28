@@ -278,7 +278,7 @@ export async function summarizeReport({ stats, llm, selection, timeoutMs = DEFAU
   let summary = ''
   try {
     const stream = llm.stream({
-      provider, model, system: SYSTEM_PROMPT,
+      provider, model, ...(selection.reasoningEffort ? { reasoningEffort: selection.reasoningEffort } : {}), system: SYSTEM_PROMPT,
       messages: [{ role: 'user', content: [{ type: 'text', text: prompt }] }],
       signal: requestSignal,
     })

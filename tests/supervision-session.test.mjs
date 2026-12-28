@@ -153,6 +153,30 @@ test('a native text block starting the verdict stays separate from progress pros
   assert.deepEqual(result.findings, ['缺测试'])
 })
 
+test('reused supervisor applies and clears session effort without changing the global default', async t => {
+  let selection = { ...SELECTION, reasoningEffort: 'high' }
+  const f = makeFixture({ selection: () => selection })
+  t.after(() => fs.rmSync(f.root, { recursive: true, force: true }))
+  const create = f.controller.create
+  let current
+  f.controller.create = async req => {
+    const info = await create(req)
+    f.agents.get(info.sessionId).model = { select: value => { current = value }, current: () => ({ reasoningEffort: 'medium', ...current }) }
+    return info
+  }
+  const checked = []
+  f.services.llm = { resolveCallConfig: async value => checked.push(value) }
+  assert.equal((await f.service.observe(f.target)).status, 'deviation')
+  assert.equal(current.reasoningEffort, 'high')
+  selection = SELECTION
+  const reused = await f.service.observe(f.target)
+  assert.equal(reused.reused, true)
+  assert.equal(reused.status, 'deviation')
+  assert.deepEqual(current, SELECTION)
+  assert.deepEqual(checked, [{ ...SELECTION, reasoningEffort: 'high' }, SELECTION])
+  assert.equal(f.calls.selectModel.length, 0)
+})
+
 test('creates one read-only supervisor in the target workspace and reports a grounded deviation', async t => {
   const f = makeFixture()
   t.after(() => fs.rmSync(f.root, { recursive: true, force: true }))

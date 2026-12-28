@@ -990,7 +990,9 @@ window.__ModuleLoader__.load({
         modelSettingsStaleModel: '所选或预选的模型不在当前宿主可用目录中，未生成草稿；请重新选择可用模型。',
         modelSettingsStaleEffort: '预选推理强度不被当前模型支持，草稿已改用模型默认强度；可按需重选。',
         serviceModelsTitle: '监督与独立诊断模型',
-        serviceModelsHelp: '巡检和独立诊断分别选模。保存后从下一次检查生效，不会更改角色或授权模型。',
+        serviceModelsHelp: '监督巡检和独立诊断可分别设置模型与思考强度，保存后从下一次检查生效。',
+        serviceEffort: '思考强度',
+        serviceEffortUnavailable: '该模型未提供可选档位',
         serviceModelsTab: '巡检模型',
         serviceModelSupervisionTitle: '监督巡检模型',
         serviceModelSupervisionDesc: '用于周期/立即巡检与报告摘要；全局开关关闭时不发起巡检。',
@@ -2001,7 +2003,9 @@ window.__ModuleLoader__.load({
         modelSettingsStaleModel: 'The selected or prefilled model is not in the current host catalog. No draft was generated; choose an available model.',
         modelSettingsStaleEffort: 'The prefilled reasoning effort is not offered by the current model. The draft uses the model default effort; pick another effort if needed.',
         serviceModelsTitle: 'Supervision & diagnosis models',
-        serviceModelsHelp: 'Select supervision and diagnosis separately. Changes apply on the next check without affecting roles or authorization.',
+        serviceModelsHelp: 'Set the model and reasoning effort separately for each service. Changes apply on the next check.',
+        serviceEffort: 'Reasoning effort',
+        serviceEffortUnavailable: 'No selectable efforts for this model',
         serviceModelsTab: 'Patrol models',
         serviceModelSupervisionTitle: 'Supervision patrol model',
         serviceModelSupervisionDesc: 'Used for scheduled/immediate patrols and report summaries. No patrol runs while the global switch is off.',
@@ -6468,6 +6472,7 @@ window.__ModuleLoader__.load({
       const catalog = Array.isArray(payload?.catalog) ? payload.catalog : []
       const services = payload?.serviceModels && typeof payload.serviceModels === 'object' ? payload.serviceModels : null
       const routeOf = selection => selection?.provider && selection?.model ? `${selection.provider}/${selection.model}` : ''
+      const selectionText = s => routeOf(s) ? `${routeOf(s)} · ${s.reasoningEffort || t('modelSettingsDefaultEffort')}` : t('serviceModelSourceNone')
       const sourceBadge = entry => {
         if (entry?.source === 'saved') return ['hive-badge-ok', 'serviceModelSourceSaved']
         if (entry?.source === 'config') return ['hive-badge-info', 'serviceModelSourceConfig']
@@ -6480,7 +6485,7 @@ window.__ModuleLoader__.load({
         setFeedback(prev => ({ ...prev, [meta.id]: null }))
         try {
           const result = await callRemote('setServiceModel', { input: { service: meta.id, selection } })
-          const modelText = result?.effective?.selection ? routeOf(result.effective.selection) : t('serviceModelSourceNone')
+          const modelText = selectionText(result?.effective?.selection)
           setDrafts(prev => {
             const next = { ...prev }
             delete next[meta.id]
@@ -6521,12 +6526,19 @@ window.__ModuleLoader__.load({
             const entry = services?.[meta.id] ?? { id: meta.id, configured: false, selection: null, source: 'none', saved: null, inCatalog: null, enabled: true }
             const currentRoute = routeOf(entry.selection)
             const savedRoute = routeOf(entry.saved)
-            const draftRoute = Object.prototype.hasOwnProperty.call(drafts, meta.id) ? drafts[meta.id] : currentRoute
+            const draft = drafts[meta.id] ?? { route: currentRoute, effort: entry.selection?.reasoningEffort ?? '' }
+            const draftRoute = draft.route
+            const change = (route, effort) => {
+              setFeedback(prev => ({ ...prev, [meta.id]: null }))
+              setDrafts(prev => ({ ...prev, [meta.id]: { route, effort } }))
+            }
             const chosenModel = catalog.find(item => `${item.provider}/${item.id}` === draftRoute) ?? null
             const [badgeCls, badgeKey] = sourceBadge(entry)
             const note = feedback[meta.id] ?? null
             const isBusy = busyId === meta.id
-            const canSave = Boolean(chosenModel) && !isBusy && busyId === null && draftRoute !== savedRoute
+            const efforts = chosenModel?.reasoningEfforts ?? []
+            const effort = efforts.includes(draft.effort) ? draft.effort : ''
+            const canSave = !!chosenModel && busyId === null && (draftRoute !== savedRoute || effort !== (entry.saved?.reasoningEffort ?? ''))
             return h('div', { key: meta.id, className: 'hive-service-model-card', 'data-service-model': meta.id },
               h('div', { className: 'hive-roles-card-top' },
                 h('h4', { className: 'hive-roles-heading' }, t(meta.titleKey)),
@@ -6535,7 +6547,7 @@ window.__ModuleLoader__.load({
                   entry.enabled === false ? h('span', { className: 'hive-badge hive-badge-warn' }, t('serviceModelDisabledBadge')) : null,
                   entry.inCatalog === false ? h('span', { className: 'hive-badge hive-badge-danger' }, t('serviceModelMissingBadge')) : null)),
               h('p', { className: 'hive-roles-hint' }, t(meta.descKey)),
-              h('div', { className: 'hive-roles-model', 'data-service-current': meta.id }, `${t('serviceModelCurrentLabel')}：${currentRoute || t('serviceModelSourceNone')}`),
+              h('div', { className: 'hive-roles-model', 'data-service-current': meta.id }, `${t('serviceModelCurrentLabel')}：${selectionText(entry.selection)}`),
               h('div', { className: 'hive-field' },
                 h('label', { className: 'hive-label', htmlFor: `serviceModelSelect-${meta.id}` }, t('modelSettingsModel')),
                 h('select', {
@@ -6543,11 +6555,7 @@ window.__ModuleLoader__.load({
                   className: 'hive-select',
                   disabled: busyId !== null || !catalog.length,
                   value: chosenModel ? draftRoute : '',
-                  onChange: e => {
-                    const value = e.target.value
-                    setFeedback(prev => ({ ...prev, [meta.id]: null }))
-                    setDrafts(prev => ({ ...prev, [meta.id]: value }))
-                  },
+                  onChange: e => change(e.target.value, ''),
                 },
                   h('option', { value: '' }, t('serviceModelChoose')),
                   ...catalog.map(item => {
@@ -6555,13 +6563,20 @@ window.__ModuleLoader__.load({
                     return h('option', { key: id, value: id }, item.name && item.name !== item.id ? `${item.name} (${id})` : id)
                   }))),
               entry.inCatalog === false && currentRoute ? h('p', { className: 'hive-roles-warning', role: 'status' }, t('modelSettingsStaleModel')) : null,
+              h('div', { className: 'hive-field' },
+                h('label', { className: 'hive-label', htmlFor: `serviceModelEffort-${meta.id}` }, t('serviceEffort')),
+                h('select', { id: `serviceModelEffort-${meta.id}`, className: 'hive-select', value: effort,
+                  disabled: busyId !== null || !efforts.length, onChange: e => change(draftRoute, e.target.value) },
+                  h('option', { value: '' }, t(!chosenModel ? 'serviceModelChoose' : efforts.length ? 'modelSettingsDefaultEffort' : 'serviceEffortUnavailable')),
+                  efforts.map(value => h('option', { key: value, value }, value)))),
+              chosenModel && draft.effort && !effort ? h('p', { className: 'hive-roles-warning', role: 'status' }, t('modelSettingsStaleEffort')) : null,
               h('div', { className: 'hive-owner-actions', style: { marginTop: 4 } },
                 h('button', {
                   id: `serviceModelSave-${meta.id}`,
                   type: 'button',
                   className: 'hive-btn hive-btn-primary',
                   disabled: !canSave,
-                  onClick: () => saveService(meta, { provider: chosenModel.provider, model: chosenModel.id }),
+                  onClick: () => saveService(meta, { provider: chosenModel.provider, model: chosenModel.id, ...(effort ? { reasoningEffort: effort } : {}) }),
                 }, isBusy ? t('serviceModelSaving') : t('serviceModelSave')),
                 entry.saved ? h('button', {
                   id: `serviceModelClear-${meta.id}`,

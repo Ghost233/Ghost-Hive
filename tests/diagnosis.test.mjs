@@ -274,6 +274,16 @@ test('diagnosis keeps the request pending if read-only permissions are unavailab
   }
 })
 
+test('independent diagnosis sends its own effort and refuses silent fallback', async t => {
+  for (const drop of [false, true]) {
+    const selection = { ...DIAGNOSIS_SELECTION, reasoningEffort: 'low' }
+    const f = makeHost(t, { selection, selectModel: req => ({ selected: drop ? DIAGNOSIS_SELECTION : req }) })
+    await f.diagnosis.observeDeviation({ task: f.task, result: f.deviation(['REQ-001 missing test', 'REQ-002 missing handling']), targetInput: f.targetInput })
+    assert.equal(f.calls.selectModel[0].reasoningEffort, 'low')
+    assert.equal(f.calls.prompt.length, drop ? 0 : 1)
+  }
+})
+
 test('a complex deviation starts independent read-only Sol, routes an actionable diagnosis to the effective executor and never edits the worktree', async t => {
   const f = makeHost(t)
   const before = sha(path.join(f.base.targetPath, 'src/feature.js'))

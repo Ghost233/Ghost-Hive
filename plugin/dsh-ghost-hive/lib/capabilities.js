@@ -156,7 +156,7 @@ export function buildCapabilityDiagnostics({ checkedAt, externalSkills, githubAu
 }
 
 /** Bounded read-only live ping of the configured supervision model via Host llm.stream. */
-export async function checkSupervisionModel(llm, { provider, model, timeoutMs = 8000 } = {}) {
+export async function checkSupervisionModel(llm, { provider, model, reasoningEffort, timeoutMs = 8000 } = {}) {
   if (!llm || typeof llm.stream !== 'function') return { ok: false, error: '宿主 llm 流式服务不可用', code: 'llm-unavailable' }
   const ms = Number.isSafeInteger(timeoutMs) && timeoutMs > 0 ? timeoutMs : 8000
   const timeout = AbortSignal.timeout(ms)
@@ -165,6 +165,7 @@ export async function checkSupervisionModel(llm, { provider, model, timeoutMs = 
     const stream = llm.stream({
       provider,
       model,
+      ...(reasoningEffort ? { reasoningEffort } : {}),
       system: 'You are a read-only capability health check. Reply with OK only.',
       messages: [{ role: 'user', content: [{ type: 'text', text: 'Reply OK for capability health check.' }] }],
       signal: timeout,

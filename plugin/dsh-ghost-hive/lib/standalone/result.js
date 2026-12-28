@@ -44,6 +44,9 @@ export function resolveStandaloneResultRecipients({ listSpaces, workspaceRegistr
   const recipients = [owner]
   const final = record.status === 'passed' || record.status === 'adjudication-required'
   const initiatedBy = snapshot.initiatedBy
+  if (final && initiatedBy.kind === 'space-manager' && space.managerSessionId && space.coordinationRepo) {
+    recipients.push(recipientFor({ audience: 'origin-initiator', sessionId: space.managerSessionId, workspaceRegistry, repo: space.coordinationRepo }))
+  }
   if (final && initiatedBy.kind === 'ordinary-main' && initiatedBy.sessionId !== owner.sessionId) {
     recipients.push(recipientFor({ audience: 'origin-initiator', sessionId: initiatedBy.sessionId, workspaceRegistry, repo }))
   }
@@ -70,8 +73,9 @@ export function buildStandaloneOwnerHandoffInstruction({ record, ownerId, ownerS
   }
   return [
     '[HIVE-STANDALONE-OWNER-HANDOFF] ' + JSON.stringify(header),
-    '业务仓独立单 ' + issueKey + ' 已接管：' + (standalone.initiatedBy.kind === 'repo-owner' ? '业务仓负责人直接交办' : '普通原生主会话交办（原发起人 ' + standalone.initiatedBy.sessionId + '）') + '。',
+    '业务仓独立单 ' + issueKey + ' 已接管：' + (standalone.initiatedBy.kind === 'repo-owner' ? '业务仓负责人直接交办' : standalone.initiatedBy.kind === 'space-manager' ? '项目主管交办' : '普通原生主会话交办（原发起人 ' + standalone.initiatedBy.sessionId + '）') + '。',
     '本单由本仓负责人 ' + ownerId + '（原生会话 ' + ownerSessionId + '）负责管理：安排本仓执行、独立审查和交付回传，不创建或替换协调主单，不接替空间主管，也不授予任何其他仓库的操作权。',
+    ...(record.queue?.after ? [`前置工单 ${record.queue.after} 须成功交付并通过独立审查。等待调度解锁，不得提前开工。`] : []),
     '后续独立审查结果会回到本仓负责人；普通主会话发起的最终结果同时回传给原发起人，原发起人不取得管理权。审查通过不等于批准合入，仍需仓库规则与用户对固定候选的明确批准。',
   ].join('\n')
 }

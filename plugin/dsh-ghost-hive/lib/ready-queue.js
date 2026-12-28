@@ -327,6 +327,7 @@ export function collectReadyQueue(intakes, { startAuthorizationOf = null, execut
   const entries = []
   for (const { record, key, item, authoritativeMissing } of resolved) {
     if (record.coordinationOnly || record.scope?.state === 'cancelled' || (isBusinessCandidate && !isBusinessCandidate(record))) continue
+    if (record.standalone?.initiatedBy?.kind === 'space-manager' && !['accepted', 'observed'].includes(record.standalone.ownerHandoff?.outcome)) continue
     const saved = record.queue ?? {}
     let handoffAuthorized = false
     if (typeof startAuthorizationOf === 'function') {

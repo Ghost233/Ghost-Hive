@@ -143,7 +143,7 @@ export function createWorkspaceRegistry() {
 /**
  * @param {{mode?:string, model?:Function|null, now?:Function}} options
  */
-export function createStartHost(t, { mode = 'manual', model = null, now = () => Date.now(), decorateAuthorization = authorization => authorization, native = null } = {}) {
+export function createStartHost(t, { mode = 'manual', model = null, reviewStore = null, now = () => Date.now(), decorateAuthorization = authorization => authorization, native = null } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hive-start-host-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
   const repoPath = path.join(root, 'repo')
@@ -193,10 +193,10 @@ export function createStartHost(t, { mode = 'manual', model = null, now = () => 
   }
   const emit = (name, ...args) => { for (const handler of listeners.get(name) ?? []) handler(...args) }
   const { capacityService, capacityBackfill } = createCapacityService(ctx, {
-    store: { getSpace: () => space },
+    store: { getSpace: () => space }, reviewStore,
     intakeStore, executionStore, worktreeStore, nativeServices: () => ({ sessionController: controller, agents, subagents, jobs: null }),
   }, {
-    capacity: 5, capacityResolveSpace: () => space, capacitySettingsPath: path.join(stateDir, 'capacity.json'), startAuthorization: decorateAuthorization(authorization),
+    capacity: 5, capacityResolveSpace: record => space.multiRepoMode ? { ...space, repo: space.businessRepos.find(r => r.workspaceId === record.standalone.workspaceId) } : space, capacitySettingsPath: path.join(stateDir, 'capacity.json'), startAuthorization: decorateAuthorization(authorization),
   })
   const commandHandler = createStartAuthorizationCommandHandler({
     store: policyStore, authorization, intakeStore,
