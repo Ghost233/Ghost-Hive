@@ -1751,6 +1751,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
           return !candidate.dirty && candidate.branch === review.branch && candidate.head === row.candidate
         },
         get llm() { return svc('llm') }, agent: id => svc('agents')?.get(id),
+        readQueue: async sessionId => (await svc('sessionController').state({ sessionId }, AbortSignal.timeout(5000))).queue,
         canActInSpace: id => current() && canActInSpace(id),
         readEvents: id => readSessionEvents(svc('sessionController'), id, AbortSignal.timeout(5000), { strict: true }),
       }, recoveredResults))
