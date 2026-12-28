@@ -307,25 +307,70 @@ const exec = promisify(execFile)
 
 // A current Git object alone does not establish which native assignment observed it.
 function observedCandidate({ window, turn }, candidate, execution) {
-  const calls = new Map(window.filter(e => e.type === 'tool/call').map(e => [e.data.callId, e]))
-  return window.some(event => {
-    if (event.type !== 'tool/result') return false
-    const { message, error, meta, step, turn: resultTurn } = event.data
-    const call = calls.get(message?.toolCallId)
-    if (!call || call.seq >= event.seq || error || message.isError !== false || message.role !== 'tool'
-      || message.source?.kind !== 'tool' || message.source.callId !== call.data.callId
-      || resultTurn !== turn || call.data.turn !== turn || call.data.step !== step) return false
-    if (!['bash', 'run_code'].includes(call.data.name) || call.data.host || !Number.isSafeInteger(step)) return false
-    const input = call.data.name === 'bash' ? JSON.parse(call.data.arguments) : null
-    if (input?.run_in_background || (input?.workdir && fs.realpathSync(input.workdir) !== candidate.path)) return false
-    if (execution.testRuns?.some(run => run.sessionId === execution.sessionId && run.rootCallId === call.data.callId
-      && (call.data.name === 'run_code' || run.commandDigest === testCommandDigest(input.command))
-      && run.callSeq === call.seq && run.exitCode === 0 && run.head === candidate.head && run.branch === candidate.branch
-      && fs.realpathSync(run.cwd) === candidate.path)) return true
-    if (call.data.name !== 'bash' || !isDeepStrictEqual(event.sourceEventSeqs, [call.seq]) || !meta?.cwd) return false
-    return input.command === 'git rev-parse HEAD' && fs.realpathSync(meta.cwd) === candidate.path
-      && message.content?.length === 1 && message.content[0].type === 'text' && message.content[0].text.trim() === candidate.head
-  })
+  const calls = new Map()
+  const starts = new Map()
+  const nested = new Map()
+  const reports = new Map()
+  let confirmed = false
+  const here = cwd => typeof cwd === 'string' && path.isAbsolute(cwd) && fs.realpathSync(cwd) === candidate.path
+  const headCommand = /^git[ \t]+(?:rev-parse[ \t]+(?:--verify[ \t]+)?HEAD|(?:log[ \t]+-1|show[ \t]+-s)[ \t]+--(?:pretty=)?format=%H(?:[ \t]+HEAD)?)$/
+  for (const event of window) {
+    const { type, data, seq } = event
+    if (type === 'tool/call') {
+      if (!data.callId || calls.has(data.callId)) return null
+      calls.set(data.callId, event)
+    } else if (type === 'tool/ptc-dispatch-start') {
+      if (!data.subCallId || starts.has(data.subCallId)) return null
+      starts.set(data.subCallId, event)
+    } else if (type === 'tool/ptc-dispatch') {
+      const start = starts.get(data.subCallId)
+      const root = calls.get(data.rootCallId)
+      if (!start || !root || root.data.name !== 'run_code' || root.seq >= start.seq || start.seq >= seq
+        || data.parentCallId !== root.data.callId || start.data.rootCallId !== data.rootCallId
+        || start.data.parentCallId !== data.parentCallId || start.data.name !== data.name
+        || !isDeepStrictEqual(start.data.arguments, data.arguments) || nested.has(data.subCallId)
+        || [start.data, data].some(d => d.host || (d.turn != null && d.turn !== turn) || (d.step != null && d.step !== root.data.step))) return null
+      nested.set(data.subCallId, data)
+    } else if (type === 'tool/result') {
+      const { message, step } = data
+      const id = message?.toolCallId
+      const call = calls.get(id)
+      if (!call || call.seq >= seq || message.role !== 'tool' || message.source?.kind !== 'tool' || message.source.callId !== id
+        || data.turn !== turn || call.data.turn !== turn || call.data.step !== step || !Number.isSafeInteger(step)) return null
+      calls.delete(id)
+      if (!['bash', 'read', 'run_code'].includes(call.data.name)) continue
+      if (call.data.host || !isDeepStrictEqual(event.sourceEventSeqs, [call.seq])) return null
+      if (data.error || message.isError !== false) continue
+      // run_code text is model-controlled. Only inspect the paired native child receipts.
+      const items = call.data.name === 'run_code' ? [...nested.values()].filter(d => d.rootCallId === id)
+        : [{ ...call.data, content: message.content, isError: message.isError, meta: data.meta }]
+      for (const item of items) {
+        if (!['bash', 'read'].includes(item.name)) continue
+        const input = typeof item.arguments === 'string' ? JSON.parse(item.arguments) : item.arguments
+        const { meta, content } = item
+        const text = content?.length === 1 && content[0].type === 'text' ? content[0].text : null
+        if (item.name === 'read') {
+          if (!item.error && item.isError === false && text && input.file_path) reports.set(path.resolve(candidate.path, input.file_path), text)
+          continue
+        }
+        const query = headCommand.test(input.command?.trim())
+        if (item.error || item.isError !== false || input.run_in_background || input.sandbox_permissions || meta?.signal
+          || meta?.aborted || meta?.timedOut || meta?.stopped || meta?.jobId || (meta?.exitCode != null && meta.exitCode !== 0)
+          || (input.workdir && !here(input.workdir)) || (meta?.cwd && !here(meta.cwd))) {
+          if (query) return null
+          continue
+        }
+        if (execution.testRuns?.some(run => run.sessionId === execution.sessionId && run.rootCallId === id && run.callSeq === call.seq
+          && run.commandDigest === testCommandDigest(input.command) && run.exitCode === 0 && run.head === candidate.head
+          && run.branch === candidate.branch && here(run.cwd))) confirmed = true
+        if (query && text && meta?.cwd) {
+          if (text.trim() !== candidate.head) return null
+          confirmed = true
+        } else if (!query && text?.trim() === candidate.head) return null
+      }
+    }
+  }
+  return { confirmed, reports }
 }
 
 async function verifyTaskEvidence(deps, job, result) {
@@ -336,21 +381,47 @@ async function verifyTaskEvidence(deps, job, result) {
   const { worktreePath, baseCommit } = record
   const candidate = await readCandidate({ exec, worktreePath })
   const { head, branch } = candidate
-  if (candidate.dirty || branch !== record.branch || head === baseCommit || !observedCandidate(result, candidate, record)) return false
+  if (candidate.dirty || branch !== record.branch || head === baseCommit) return false
+  const observed = observedCandidate(result, candidate, record)
+  if (!observed) return false
   const git = async args => (await exec('git', ['-C', candidate.path, ...args], { timeout: 5000 })).stdout
   if (fs.realpathSync((await git(['rev-parse', '--show-toplevel'])).trimEnd()) !== candidate.path) return false
   await assertDescendsFromBase({ exec, worktreePath, baseCommit, head })
   const changed = new Set((await git(['diff', '--no-renames', '--diff-filter=AMT', '--name-only', '-z', baseCommit, head])).split('\0'))
-  if (!evidence.every(value => {
-    if (value === head) return true
-    if (typeof value !== 'string' || !value || /^[a-f0-9]{40,64}$/i.test(value)) return false
-    const file = path.resolve(candidate.path, value)
-    const relative = path.relative(candidate.path, file)
-    return changed.has(relative) && fs.realpathSync(file) === file && fs.statSync(file).isFile()
-  })) return false
+  let missing = !observed.confirmed
+  for (const value of evidence) {
+    if (typeof value !== 'string' || !value.trim()) return false
+    if (value === head) continue
+    if (/^[a-f0-9]{40,64}$/i.test(value)) return false
+    if (/^https?:\/\//i.test(value)) {
+      const url = new URL(value)
+      if (url.username || url.password || url.port) return false
+      if (url.hostname === 'github.com') {
+        const commit = /^https:\/\/github\.com\/([a-z0-9_.-]+\/[a-z0-9_.-]+)\/commit\/([a-f0-9]{40}|[a-f0-9]{64})\/?$/i.exec(value)
+        if (!commit || ('github.com/' + commit[1]).toLowerCase() !== record.repoKey.toLowerCase() || commit[2].toLowerCase() !== head) return false
+      } else missing = true
+      continue
+    }
+    const file = path.resolve(worktreePath, value)
+    const relative = path.relative(file.startsWith(candidate.path + path.sep) ? candidate.path : path.resolve(worktreePath), file)
+    if (!relative || relative.startsWith('..' + path.sep) || relative === '..' || relative.split(path.sep)[0] === '.git') return false
+    const canonical = path.join(candidate.path, relative)
+    if (fs.realpathSync(file) !== canonical || !fs.statSync(file).isFile()) return false
+    if (changed.has(relative)) continue
+    const receipt = observed.reports.get(file) ?? observed.reports.get(canonical)
+    if (!receipt) {
+      if (await git(['--literal-pathspecs', 'ls-files', '-z', '--', relative])) return false
+      missing = true
+      continue
+    }
+    // A report outside the committed diff must match the original read and identify this candidate.
+    if (fs.statSync(file).size !== Buffer.byteLength(receipt) || fs.readFileSync(file, 'utf8') !== receipt
+      || !receipt.split(/[^a-f0-9]+/i).includes(head)) return false
+  }
   if (!isDeepStrictEqual(await readCandidate({ exec, worktreePath }), candidate)) return false
   const live = deps.executionStore.getById(job.executionId)
-  return live?.worktreePath === worktreePath && live.branch === branch && live.baseCommit === baseCommit
+  if (live?.worktreePath !== worktreePath || live.branch !== branch || live.baseCommit !== baseCommit) return false
+  return missing ? 'missing-proof' : true
 }
 
 function taskReceiptStatus(returns, job) {
@@ -388,7 +459,11 @@ export async function recoverResults(deps, apply = false) {
       }
       const result = finalResult(await readEvents(job.sessionId), job)
       if (typeof result === 'string') { row.status = result; continue }
-      if (job.kind === 'task' && !await verifyTaskEvidence(deps, job, result)) continue
+      if (job.kind === 'task') {
+        const proof = await verifyTaskEvidence(deps, job, result)
+        if (proof === 'missing-proof') row.reason = proof
+        if (proof !== true) continue
+      }
       if (!apply) { row.status = 'found'; continue }
       if (!canActInSpace(job.spaceId) || !resultAssignments(deps).some(item => isDeepStrictEqual(item, job))) continue
       const { args } = result
