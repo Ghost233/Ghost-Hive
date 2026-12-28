@@ -1,4 +1,5 @@
 // Real DSH and Hive tools. Only the model and issue registrations are fixtures.
+import { execFileSync } from 'node:child_process'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -64,7 +65,7 @@ if (route === '/receive') {
   const lib = process.env.DSH_PROFILE_DIR + '/node_modules/dsh-ghost-hive/lib/'
   const { getHostEntry } = await import(lib + 'host-registry.js')
   const { store, intakeStore, executionStore, hiveRemote } = getHostEntry('dsh-ghost-hive')
-  const { action, sessions, wsDir, deliveryId } = await readBody(req)
+  const { action, sessions, wsDir, deliveryId, baseCommit } = await readBody(req)
   const current = await hiveRemote.schedulingStatus()
   if (action === 'seed') {
     const { parseIssueReference } = await import(lib + 'github-issue.js')
@@ -79,6 +80,9 @@ if (route === '/receive') {
     const seat = executionStore.acquireSeat({ space, intake, slot: { status: 'granted', slotId: 'slot-' + number, issueKey: intake.repoKey + '#' + number, spaceId: space.id, resources: [] } })
     executionStore.update(seat.record.id, next => {
       next.sessionId = next.originalSessionId = sessionId
+      next.worktreePath = wsDir
+      next.branch = 'offline-task'
+      next.baseCommit = baseCommit
       next.seats.at(-1).deliveryId = deliveryId
       next.deliveries.push({ id: deliveryId, sessionId, requestedAt: new Date().toISOString(), status: 'requested' })
       next.sessions = [{ sessionId, reason: 'initial', replaces: null }]
@@ -90,8 +94,8 @@ if (route === '/receive') {
 `
 
 const tool = 'hive_return_task_result'
-const args = { reference: 'acme-org/service-a#10', summary: 'completed-10', evidence: ['https://example.invalid/10'], receiptId: 'receipt-10' }
-const marker = 'HIVE-RESULT ' + JSON.stringify({ tool, args })
+const args = { reference: 'acme-org/service-a#10', summary: 'completed-10', evidence: [], receiptId: 'receipt-10' }
+const marker = () => 'HIVE-RESULT ' + JSON.stringify({ tool, args })
 async function reply({ allUserTexts, toolMsgs, textOf, wsDir, tokens }) {
   if (allUserTexts.at(-1)?.includes('FOLLOWUP')) return { content: 'Later turn' }
   if (!allUserTexts.some(t => t.includes('OFFLINE_TASK'))) return { content: 'OK' }
@@ -99,13 +103,37 @@ async function reply({ allUserTexts, toolMsgs, textOf, wsDir, tokens }) {
   await gate.promise
   if (!toolMsgs.length) return { toolCalls: [{ id: 'call_read', name: 'read', arguments: { file_path: path.join(wsDir, 'alpha.txt') } }] }
   if (!textOf(toolMsgs[0].content).includes(tokens.alphaFile)) return { content: 'Read failed' }
-  if (toolMsgs.length === 1) return { toolCalls: [{ id: 'call_result', name: tool, arguments: args }] }
-  return { content: args.summary + '\n' + marker }
+  if (toolMsgs.length === 1) return { toolCalls: [{ id: 'call_write', name: 'write', arguments: { file_path: path.join(wsDir, 'result.txt'), content: tokens.alphaFile.toUpperCase() } }] }
+  if (toolMsgs.length === 2) return { toolCalls: [{ id: 'call_test', name: 'bash', arguments: {
+    description: 'Test and commit isolated offline output', workdir: wsDir,
+    command: 'node --test offline.test.mjs && git add result.txt && git commit -m offline',
+  } }] }
+  if (toolMsgs.length === 3) return { toolCalls: [{ id: 'call_head', name: 'bash', arguments: { description: 'Verify offline candidate', workdir: wsDir, command: 'git rev-parse HEAD' } }] }
+  if (toolMsgs.length === 4) {
+    const output = textOf(toolMsgs[3].content)
+    const sha = output.trim()
+    if (!/^[a-f0-9]{40}$/.test(sha)) return { content: 'Candidate unavailable' }
+    args.evidence = [sha]
+    return { toolCalls: [{ id: 'call_result', name: tool, arguments: args }] }
+  }
+  return { content: args.summary + '\n' + marker() }
 }
 async function run({ bridge, wsDir, waitUntil, temp, pid, nonce }) {
+  const git = (...args) => execFileSync('git', args, { cwd: wsDir, encoding: 'utf8', env: { PATH: '/usr/bin:/bin', HOME: temp } }).trim()
+  git('init', '-q', '-b', 'offline-task')
+  git('config', 'user.name', 'Offline fixture')
+  git('config', 'user.email', 'fixture@localhost')
+  fs.writeFileSync(path.join(wsDir, 'offline.test.mjs'), [
+    "import assert from 'node:assert/strict'",
+    "import { readFileSync } from 'node:fs'",
+    "assert.equal(readFileSync('result.txt', 'utf8'), readFileSync('alpha.txt', 'utf8').trim().toUpperCase())",
+  ].join('\n'))
+  git('add', '.')
+  git('commit', '-qm', 'baseline')
+  const baseCommit = git('rev-parse', 'HEAD')
   const sessions = {}, deliveryId = 'offline-' + nonce
   const post = (route, payload) => bridge(route, 'POST', payload)
-  const change = action => post('/receive', { action, sessions, wsDir, deliveryId })
+  const change = action => post('/receive', { action, sessions, wsDir, deliveryId, baseCommit })
   const observe = () => post('/observe', {})
   const ledger = path.join(temp, 'hive-state/task-return.json')
   const receipts = () => fs.existsSync(ledger) ? JSON.parse(fs.readFileSync(ledger)).receipts : {}
@@ -136,10 +164,18 @@ async function run({ bridge, wsDir, waitUntil, temp, pid, nonce }) {
   const finished = count => waitUntil('native completion', async () => (await events()).filter(e => e.type === 'turn/end' && e.data.reason.kind === 'completed').length === count, 15000)
   await finished(1)
   const log = await events()
-  assert.deepEqual(log.filter(e => e.type === 'tool/call').map(e => e.data.name), ['read', tool])
+  const result = id => log.find(e => e.type === 'tool/result' && e.data.message.source.callId === id).data.message
+  for (const id of ['call_read', 'call_write', 'call_test', 'call_head']) assert.equal(result(id).isError, false, id)
+  assert.equal(result('call_head').content[0].text.trim(), args.evidence[0])
+  assert.match(args.evidence[0], /^[a-f0-9]{40}$/)
+  assert.equal(git('rev-parse', 'HEAD'), args.evidence[0])
+  assert.equal(git('rev-parse', 'HEAD^'), baseCommit)
+  assert.equal(git('status', '--porcelain'), '')
+  assert.equal(git('diff', '--name-only', baseCommit, 'HEAD'), 'result.txt')
+  assert.deepEqual(log.filter(e => e.type === 'tool/call').map(e => e.data.name), ['read', 'write', 'bash', 'bash', tool])
   assert.equal(log.filter(e => e.data?.error?.code === 'UNKNOWN_TOOL').length, 1)
   const lastReply = events => events.findLast(e => e.type === 'assistant/message').data.message.content
-  assert.ok(JSON.stringify(lastReply(log)).includes(JSON.stringify(marker).slice(1, -1)))
+  assert.ok(JSON.stringify(lastReply(log)).includes(JSON.stringify(marker()).slice(1, -1)))
   await prompt('later-' + nonce, 'FOLLOWUP')
   await finished(2)
   assert.match(JSON.stringify(lastReply(await events())), /Later turn/)
@@ -169,6 +205,6 @@ async function run({ bridge, wsDir, waitUntil, temp, pid, nonce }) {
   assert.equal((await change('resume')).phase, 'active')
   assert.deepEqual(receipts(), saved)
   assert.deepEqual(await inbox(), messages)
-  console.log({ runtime, old, next, deliveryId, receipts: 1, repeatedNotices: 0 })
+  console.log({ runtime, old, next, deliveryId, baseCommit, candidate: args.evidence[0], receipts: 1, repeatedNotices: 0 })
 }
 await runChildHostCheck({ scenario: { prepare, route, reply, run, release: gate.resolve } })
