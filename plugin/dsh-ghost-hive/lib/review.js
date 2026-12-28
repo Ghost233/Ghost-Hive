@@ -3,7 +3,7 @@ import path from 'node:path'
 import { createHash } from 'node:crypto'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
-import { REVIEW_AXES, MAX_REPAIR_ROUNDS, MAX_REVIEW_ROUNDS, reviewerLineupOf } from './review-store.js'
+import { FINDING_CATEGORIES, REVIEW_AXES, MAX_REPAIR_ROUNDS, MAX_REVIEW_ROUNDS, reviewerLineupOf } from './review-store.js'
 import { inspectSceneDrift, planReverification, pausedManualChange } from './manual-change.js'
 import { readSessionEvents } from './execution.js'
 import { standaloneReviewSnapshot } from './standalone/model.js'
@@ -11,6 +11,7 @@ import { assertIndependentParticipant } from './review/independence.js'
 import { allSpaceRepos } from './multi-repo.js'
 import { assertReviewContextBound, reviewContextBoundary, reviewerContinuity } from './review/continuity.js'
 import { findRequestEvidence } from './routing/index.js'
+import { resultGuidance } from './skills/role-protocol.js'
 import { executorReentryLines, executorContextBoundaryLines } from './skills/executor-protocol.js'
 
 const execFileAsync = promisify(execFile)
@@ -1108,6 +1109,8 @@ function reviewInstructionLines(record, evidence) {
   lines.push(
     `只依据受验版本 ${commit} 对照原始需求，独立核对 ${REVIEW_AXES.join(', ')}。查看文件时用 git show ${commit}:<路径>，不要依据工作树中未提交或后续提交的内容。`,
     '在权限内只读核实相关仓库与接口契约，保持工作树只读，提交发现和已登记的原生测试证据。通过审查不会授权合入。',
+    resultGuidance('hive_submit_review_round'),
+    `参数含 reviewId、axes（上述六项各填 {checked, evidence}）、findings（数组项 {category, summary, evidence, location?}，category 取 ${FINDING_CATEGORIES.join('/')}）、tests（数组项引用完整 command 或 commandDigest 与 nativeSeq）。不得猜测缺失的原生证据。`,
     '先用 hive_submit_review_round 提交真实独立结论。若需要正式合入且已获准写工单评论，提交成功后用 hive_read_work_records 核对本轮，缺审查记录时用 hive_record_work 在本单留档，role=reviewer、kind=review、node=review，填写本轮 reviewId、候选 version、实际结论和依据，evidence 引用可核验的原单链接。不得代签或编造证据，受阻时原样回报。',
     evidence
       ? '以命令引用当前候选执行会话在已提交候选上运行的 Bash 测试；退出码由宿主从原生记录核对，重复命令用原生结果事件序号 nativeSeq 区分。'
@@ -1193,6 +1196,7 @@ export async function submitReviewRound({
   skills = [],
   exec = execFileAsync,
   onLoopStopped = null,
+  deferResult,
 }) {
   const judged = await withReviewLock(reviewId, async () => {
     const record = reviewStore.getById(reviewId)
@@ -1216,7 +1220,8 @@ export async function submitReviewRound({
     }
     const continuity = assertReviewContextBound({ reviewStore, record, reviewerSessionId })
     const resolvedTests = resolveTests({ record: latestBeforeSubmit, tests, nativeTestRuns })
-    const result = reviewStore.submitRound(reviewId, { reviewerSessionId, axes, findings, tests: resolvedTests, skills, changedFiles })
+    const result = reviewStore.submitRound(reviewId, { reviewerSessionId, axes, findings, tests: resolvedTests, skills, changedFiles, deferResult })
+    if (result.deferred) return result
     const fixInstruction = result.release || result.loopStopped ? null : buildFixInstruction(result.record, result.round)
     return {
       ...result,

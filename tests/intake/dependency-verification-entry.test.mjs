@@ -1,3 +1,4 @@
+import { resumeManagement } from '../resume-management.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -71,6 +72,7 @@ test('the actual registered plugin entry persists dependency verification throug
       tools: stubs.tools, commands: stubs.commands, userQuestions: stubs.userQuestions, inject: (_deps, callback) => callback(ctx),
     }
     apply(ctx, { stateDir: single.root, dependencyReadIssue: readIssue, capacityReadIssue: readIssue })
+    await resumeManagement(captured.find(d => d.name === 'hive_lifecycle'), 'manager-sess', managerWorkspace.path)
     const tool = captured.find(definition => definition.name === 'hive_verify_dependency')
     assert.ok(tool, 'hive_verify_dependency must be registered by the real plugin entry')
     const agent = { session: { id: 'manager-sess', header: { id: 'manager-sess', cwd: single.space.repo.workspacePath }, readEvents: async () => [] } }
@@ -118,6 +120,7 @@ test('the actual registered plugin entry persists dependency verification throug
     const pausedStubs = { ...stubs, tools: { register: definition => capturedPaused.push(definition) } }
     const pausedCtx = { ...ctx, get: name => pausedStubs[name], tools: pausedStubs.tools }
     apply(pausedCtx, { stateDir: single.root, dependencyReadIssue: readIssue, capacityReadIssue: readIssue })
+    await resumeManagement(capturedPaused.find(d => d.name === 'hive_lifecycle'), 'manager-sess', managerWorkspace.path)
     const pausedTool = capturedPaused.find(definition => definition.name === 'hive_verify_dependency')
     await assert.rejects(pausedTool.execute({ reference: refs[100].key, requestId: 'anything', resolution: { outcome: 'satisfied', reason: 'should not write' } }, { agent }), error => error?.code === 'SPACE_LIFECYCLE_INACTIVE')
     assert.equal(fs.readFileSync(path.join(single.root, 'intakes.json'), 'utf8'), intakesBefore, 'paused space leaves persisted intakes byte-identical')

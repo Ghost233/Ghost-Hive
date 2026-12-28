@@ -1,3 +1,4 @@
+import { resumeManagement } from '../resume-management.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -484,6 +485,7 @@ async function createWorld(t, options = {}) {
   // Background issue polling records external reviews independently of this read-only tool.
   const app = applyFn(ctx, { stateDir, pollEnabled: false, ...(options.lifecyclePath ? { lifecyclePath: options.lifecyclePath } : {}) })
   const tool = name => captured.find(item => item.name === name)
+  if (!options.lifecyclePath) await resumeManagement(tool('hive_lifecycle'), MANAGER, gitF.repoPath)
   // Startup separately records the missing session. Snapshot only after the same one-shot has finished.
   await app.capacityService.recoverOnStartup()
   const as = (sessionId, cwd = gitF.repoPath) => ({ agent: { id: sessionId, session: { id: sessionId, header: { cwd } } } })
@@ -695,6 +697,7 @@ test('full lost-session recovery through real apply() hands over to successor an
 
   const promptText = w.sessionController.lastPromptText(SUCCESSOR)
   assert.ok(promptText.includes('[HIVE-HANDOVER'), '投递标准 handover 标记')
+  assert.ok(promptText.includes('HIVE-RESULT {"tool":"hive_return_task_result","args":'))
   assert.ok(promptText.includes(w.gitF.worktreePath))
   assert.ok(promptText.includes('补齐幂等重试上限'), '接任提示包含原单正文验收项')
   assert.ok(promptText.includes(w.gitF.commit1) && promptText.includes(w.gitF.commit2), '提示列出关键提交')

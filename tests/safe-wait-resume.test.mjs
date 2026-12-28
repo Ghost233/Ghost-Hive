@@ -4,6 +4,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { execFileSync } from 'node:child_process'
+import { missingEvidence, recoverResults } from '../plugin/dsh-ghost-hive/lib/task-return/recover.js'
 import { createCapacityService } from '../plugin/dsh-ghost-hive/lib/capacity-service.js'
 import { openExecutionStore } from '../plugin/dsh-ghost-hive/lib/execution-store.js'
 import { openWorktreeStore } from '../plugin/dsh-ghost-hive/lib/worktree-store.js'
@@ -260,6 +261,129 @@ function makeHarness(t, { realPlan = false, batchOnly = false, settings = false,
     sessionController, jobsControl, subagentsControl,
     treeJoin: { checks: () => treeJoinChecks, reset: () => { treeJoinChecks = 0 }, trueForFirst: count => { treeJoinChecks = 0; treeJoinAfterChecks = count } },
   }
+}
+
+
+for (const mode of ['rejected', 'missing-proof', 'unknown', 'replaced', 'changed', 'revoked', 'takeover', 'superseded', 'later-turn']) {
+  test('released question: ' + mode, async t => {
+    const h = makeHarness(t)
+    h.intakes.pop()
+    await h.capacityService.tick()
+    const initial = h.recordOf(7)
+    const session = h.sessions.get(initial.sessionId)
+    h.intakes[0].bodyExcerpt = BODY.replace('[ ]', '[x]')
+    git(initial.worktreePath, ['commit', '--allow-empty', '-m', 'candidate'])
+    h.finish(session)
+    if (mode === 'missing-proof') {
+      const args = { reference: 'acme-org/service-alpha#7', summary: 'done', evidence: [git(initial.worktreePath, ['rev-parse', 'HEAD'])] }
+      session.events.at(-2).data.message.content[0].text = 'HIVE-RESULT ' + JSON.stringify({ tool: 'hive_return_task_result', args })
+    }
+    const notices = []
+    const queue = []
+    const deps = {
+      executionStore: h.store, intakeStore: { getTakeover: () => h.intakes[0] },
+      reviewStore: { list: () => [] }, adjudicationStore: { list: () => [] },
+      taskReturn: { listReturns: async () => [], listPendingDecisions: () => [], returnResult: () => assert.fail() },
+      readEvents: async () => structuredClone(session.events), readQueue: async () => queue,
+      canActInSpace: () => true, selection: {},
+      agent: id => ({ status: 'idle', inject(message) {
+        assert.equal(id, session.id)
+        h.jobsControl.active = []
+        notices.push(message.id)
+        if (mode !== 'unknown') return { accepted: notices.length > 1 }
+      } }),
+    }
+    const resume = async () => h.capacityService.resumeManaged(undefined, missingEvidence(deps, await recoverResults(deps, true)))
+    // Keep background sync from releasing the seat during Git reads. Finish the job at injection.
+    h.jobsControl.active = [{ id: 'job-1', kind: 'bash', owner: session.id, status: 'running' }]
+    const firstReport = await recoverResults(deps, true)
+    assert.equal(h.recordOf(7).seats.at(-1).status, 'held')
+    await h.capacityService.resumeManaged(undefined, missingEvidence(deps, firstReport))
+    assert.equal(notices.length, 1)
+    const released = h.recordOf(7)
+    assert.equal(released.status, 'settled')
+    assert.equal(released.seats.at(-1).status, 'released')
+    assert.equal(released.deliveries.at(-1).endKind, 'completed')
+    if (mode === 'unknown') {
+      await resume()
+      queue.push({ id: notices[0], placement: 'context' })
+    }
+    if (mode === 'changed') git(initial.worktreePath, ['commit', '--allow-empty', '-m', 'intervention'])
+    if (mode === 'takeover') h.intakes[0].id = 'different'
+    if (mode === 'revoked') h.intakes[0].startIntent.revoked = true
+    if (mode === 'superseded') h.store.update(initial.id, next => {
+      next.deliveries.at(-1).superseded = { at: new Date().toISOString(), byRevision: 2, reason: '要求已变更' }
+    })
+    if (mode === 'later-turn') {
+      await h.sessionController.prompt({ sessionId: session.id, requestId: 'human', content: [] })
+      h.finish(session)
+    }
+    if (mode === 'replaced') h.store.update(initial.id, next => {
+      next.deliveries.push({ ...next.deliveries.at(-1), id: 'other' })
+    })
+    await resume()
+    await resume()
+    const retry = mode === 'rejected' || mode === 'missing-proof'
+    assert.equal(notices.length, retry ? 2 : 1)
+    assert.equal(new Set(notices).size, 1)
+    if (retry || mode === 'unknown') assert.equal(h.recordOf(7).resultQuestions.task.status, 'confirmed')
+    if (mode === 'superseded') {
+      // Normal backfill starts the replacement. It must not inherit the old question.
+      assert.deepEqual(h.recordOf(7).seats[0], released.seats[0])
+      assert.equal(h.prompted.length, 2)
+      assert.notEqual(h.prompted[1].requestId, released.seats[0].deliveryId)
+      assert.equal(h.recordOf(7).seats[1].deliveryId, h.prompted[1].requestId)
+    } else {
+      assert.deepEqual(h.recordOf(7).seats, released.seats)
+      assert.equal(h.prompted.length, mode === 'later-turn' ? 2 : 1)
+    }
+  })
+}
+
+for (const mode of ['interrupted', 'legacy', 'aborted', 'board-stop', 'missing', 'user-turn', 'old-stop', 'waiting']) {
+  test('managed recovery on real Git worktree: ' + mode, async t => {
+    const h = makeHarness(t)
+    h.intakes.pop()
+    await h.capacityService.tick()
+    const initial = h.recordOf(7)
+    const file = path.join(initial.worktreePath, 'partial.txt')
+    fs.writeFileSync(file, 'kept')
+    if (mode === 'missing') h.sessions.delete(initial.sessionId)
+    else h.finish(h.sessions.get(initial.sessionId), { reason: mode === 'aborted' ? mode : 'interrupted' })
+    if (mode === 'legacy' || mode === 'board-stop') h.store.update(initial.id, next => {
+      next.manualGate = { active: true, reason: 'stopped', untilSeq: null, updatedAt: new Date().toISOString() }
+      if (mode === 'board-stop') next.boardStop = { status: 'requested', at: next.manualGate.updatedAt }
+    })
+    if (mode === 'user-turn') {
+      const original = h.sessionController.events
+      h.sessionController.events = async request => {
+        if (h.resumeEvidenceCalls.screen && !h.sessions.get(initial.sessionId).running) {
+          await h.sessionController.prompt({ sessionId: initial.sessionId, requestId: 'manual', content: [] })
+          h.finish(h.sessions.get(initial.sessionId))
+          h.sessionController.events = original
+        }
+        return original(request)
+      }
+    }
+    if (mode === 'old-stop') h.store.update(initial.id, next => {
+      next.manualGate = { active: true, reason: 'stopped', untilSeq: null, updatedAt: '2020-01-01T00:00:00Z' }
+    })
+    if (mode === 'waiting') h.store.update(initial.id, next => {
+      next.registeredWait = { active: true, kind: 'external', condition: '等待 CI', sessionId: initial.sessionId, registeredAt: new Date().toISOString() }
+    })
+    const missing = []
+    const outcome = await h.capacityService.resumeManaged(record => missing.push(record.sessionId))
+    assert.deepEqual(missing, mode === 'missing' ? [initial.sessionId] : [])
+    const expected = ['interrupted', 'legacy', 'user-turn'].includes(mode) ? 2 : 1
+    if (mode === 'user-turn') assert.equal(h.prompted.at(-1).requestId, 'manual')
+    assert.equal(h.prompted.length, expected, JSON.stringify(outcome))
+    await h.capacityService.resumeManaged()
+    assert.equal(h.prompted.length, expected)
+    assert.equal(h.created.length, 1)
+    assert.equal(h.prompted.at(-1).sessionId, initial.sessionId)
+    assert.equal(h.recordOf(7).worktreePath, initial.worktreePath)
+    assert.equal(fs.readFileSync(file, 'utf8'), 'kept')
+  })
 }
 
 function setDependency(h, number, details) {
@@ -633,6 +757,49 @@ for (const state of ['paused', 'disabled']) {
     assert.equal(h.prompted.length, 2, 'B still holds the only seat')
     assert.equal(h.recordOf(8).sessionId, bSession)
     assert.equal(h.recordOf(7).sessionId, aSession)
+  })
+}
+
+test('a user queue item arriving during new session preparation prevents first prompt', async t => {
+  const h = makeHarness(t)
+  const create = h.sessionController.create
+  h.sessionController.create = async request => {
+    const result = await create(request)
+    h.sessions.get(result.sessionId).state.queue.push({ requestId: 'user' })
+    return result
+  }
+  await h.capacityService.tick()
+  assert.ok(h.created.length)
+  assert.equal(h.prompted.length, 0)
+})
+
+for (const change of ['queued', 'running', 'pending', 'commit', 'held', 'completed', 'revoked']) {
+  test('final resume check cancels stale dispatch after ' + change, async t => {
+    const h = makeHarness(t)
+    const { aSession, bSession } = await reachClearableWaitWhileBHold(h)
+    const events = h.sessionController.events
+    let changed = false
+    h.sessionController.events = async request => {
+      if (!changed && request.address.sessionId === aSession && h.resumeEvidenceCalls.dispatch) {
+        changed = true
+        const { state, cwd } = h.sessions.get(aSession)
+        if (change === 'revoked') h.intakes.find(item => item.number === 7).startIntent.requested = false
+        if (change === 'completed') {
+          await h.sessionController.prompt({ sessionId: aSession, requestId: 'user-work', content: [{ type: 'text', text: '完成剩余工作' }] })
+          h.finish(h.sessions.get(aSession))
+        }
+        if (change === 'queued') state.queue.push({ requestId: 'user' })
+        if (change === 'running') state.running = true
+        if (change === 'pending') state.pendingInput.push({ kind: 'question' })
+        if (change === 'commit') git(cwd, ['commit', '--allow-empty', '-m', 'user update'])
+        if (change === 'held') h.intakes.find(item => item.number === 7).hold.active = true
+      }
+      return events(request)
+    }
+    h.finish(h.sessions.get(bSession))
+    await h.capacityService.syncIssue(REPO, 8)
+    await waitFor(() => changed && h.recordOf(7).seats.at(-1).status === 'released', 'final check settled')
+    assert.equal(h.prompted.filter(item => item.sessionId === aSession && item.requestId !== 'user-work').length, 1)
   })
 }
 

@@ -52,6 +52,10 @@ test('#206 dispatch wake envelope lets the executor locate original ticket, work
   const intake = makeIntake()
   const prompt = buildDispatchPrompt({ record: makeRecord(), deliveryId: 'delivery-206', instruction: '开始本单。', intake })
   assert.match(prompt, /^\[HIVE-DISPATCH issue=acme-org\/service#22 dispatch=hive-dispatch-22 delivery=delivery-206 worktree=\/isolated\/worktrees\/issue-22 branch=issue\/22-executor-skill\]/)
+  assert.match(prompt, /排队.*原生能力.*保留证据/)
+  assert.match(prompt, /明确的参数、权限或业务拒绝.*不得用补收绕过/)
+  assert.match(prompt, /工具缺失、调用中断、超时或回执不明时，不重试.*原生最终回复.*结果摘要.*单行合法 JSON.*敏感参数/)
+  assert.ok(prompt.includes('HIVE-RESULT {"tool":"hive_return_task_result","args":'))
   assert.ok(prompt.includes(BODY), 'original ticket body stays verbatim')
   assert.match(prompt, /获准.*持席.*hive_record_work.*role=execution.*tradeoffs.*verification.*evidence/)
   for (const needle of [
@@ -109,6 +113,7 @@ test('#206 resume prompt checks purpose, original entry, cwd, branch, candidate,
   const classification = classifyResume({ record, intake, evidence: { headCommit: HEAD, commitProgress: 'advanced' } })
   assert.equal(classification.state, 'resumable')
   const prompt = buildResumePrompt({ record, intake, classification, deliveryId: 'hive-resume-22-1' })
+  assert.ok(prompt.includes('HIVE-RESULT {"tool":"hive_return_task_result","args":'))
   assert.match(prompt, /^\[HIVE-RESUME issue=acme-org\/service#22 resume=hive-resume-22-1 worktree=\/isolated\/worktrees\/issue-22 branch=issue\/22-executor-skill\]/)
   for (const needle of [
     '角色 Skill：hive-executor',

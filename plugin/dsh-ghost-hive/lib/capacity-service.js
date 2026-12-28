@@ -8,14 +8,15 @@
 // init/restart. When the native barrier provably releases a held seat, exactly one
 // waiting order is backfilled.
 import { execFileSync } from 'node:child_process'
-import { dispatchIssueExecution, syncExecution, readSessionEvents, summarizeTurns } from './execution.js'
+import { reconcileIssueExecution, recoverIssueExecution } from './recovery.js'
+import { dispatchIssueExecution, executionGate, syncExecution, readSessionEvents, summarizeTurns, summarizeDelivery } from './execution.js'
 import { prepareRepairReuse } from './reuse/executor-reuse.js'
 import { openCapacityBackfill } from './scheduler.js'
 import { evaluateOwnerArrangement, arrangementHoldOfEntry } from './owner/arrangement.js'
 import { openCapacitySettings } from './capacity-settings.js'
 import { heldFromExecutions, planCapacity, DEFAULT_CAPACITY } from './capacity.js'
 import { spaceLifecycleOf } from './lifecycle.js'
-import { withOwningPlan, planResume, resumeDispatchMetadata, planManualGate, summarizeUserTurns, boardContinueAutomaticIds, dependencyPlanStateOf, dependencyWaitStampOf, sameDependencyWaitPlan } from './resume-guidance.js'
+import { parseAcceptanceItems, withOwningPlan, planResume, resumeDispatchMetadata, planManualGate, summarizeUserTurns, boardContinueAutomaticIds, dependencyPlanStateOf, dependencyWaitStampOf, sameDependencyWaitPlan } from './resume-guidance.js'
 import { readGitHubIssue, readGitHubSubIssuesPage } from './github-issue.js'
 import { hasUsableCompletedDelivery, recheckCompletedDependents, resumePendingExpansion } from './intake.js'
 import { createReviewAutoFix } from './review/auto-fix.js'
@@ -29,6 +30,14 @@ import { verifyStartAuthorization, reissueBatchStartAuthorization } from './batc
 import { createInFlightAuthorizationStop, authorizationStopBlocks } from './start/in-flight-stop.js'
 import { createMessageChannel } from './messages/channel.js'
 import { resolveStandaloneBinding, assertStandaloneScene, assertStandaloneSceneSync } from './standalone/scene.js'
+
+export function nativeDispatchBlock(state) {
+  if (!state || typeof state.running !== 'boolean' || !Array.isArray(state.queue)) return 'session-unrecoverable'
+  if (state.running) return 'session-active'
+  if (state.pendingInput?.length) return 'waiting-decision'
+  if (state.queue.length) return 'execution-queued'
+  return null
+}
 
 /**
  * T44b pre-prompt capacity gate (reuses the accepted #22/T26 beforePrompt
@@ -346,11 +355,26 @@ export function createCapacityService(ctx, deps, config = {}) {
     return record
   }
 
+  // Only a confirmed management resume can admit a host-interrupted round.
+  const interrupted = new Map()
+  function matchesInterruption(record, events) {
+    const delivery = record.deliveries.at(-1)
+    const receipt = summarizeDelivery(events, delivery.id)
+    return delivery.sessionId === record.sessionId && receipt?.endKind === 'interrupted'
+      && events.some(event => event.seq === receipt.userSeq && event.data?.source?.rpcId === delivery.id)
+      && receipt.turn != null && receipt.userSeq === delivery.userSeq && receipt.endSeq === delivery.endSeq
+      && !events.some(event => event.seq > receipt.endSeq && ['turn/start', 'user/message'].includes(event.type))
+  }
+
   // A passing review has already consumed this exact commit. Keep independent
   // wake reasons (new checks, cleared dependencies, CI and follow-ups) intact.
   function planProgress(record, intake, evidence, review) {
     const reviewed = review?.status === 'passed' && review.executionId === record.id && evidence.headCommit
       && review.currentCandidate?.commit === evidence.headCommit
+    const delivery = latestDeliveredRound(record)
+    if (delivery?.endKind === 'interrupted' && !reviewed && interrupted.get(record.id) === delivery.id) {
+      evidence = { ...evidence, interruptedDeliveryId: delivery.id }
+    }
     return planResume({ record, intake, evidence: reviewed ? { ...evidence, commitProgress: 'same' } : evidence })
   }
 
@@ -405,6 +429,18 @@ export function createCapacityService(ctx, deps, config = {}) {
   // when the evidence is complete and unambiguous: the native session state is
   // readable and the issue re-read succeeds with a full body. Any failure throws
   // so the caller waits instead of guessing from a stale snapshot.
+  async function readResumeIssue(space, intake, record) {
+    const repo = boundRepoOf(space, intake)
+    const issue = await readIssue({
+      repoPath: repo?.workspacePath ?? record.worktreePath,
+      originUrl: repo?.remote?.url ?? null,
+      ref: { host: intake.host, owner: intake.owner, repo: intake.repo, number: intake.number, repoKey: intake.repoKey, url: intake.url, key: intake.repoKey + '#' + intake.number },
+      env: process.env,
+    })
+    if (issue.bodyTruncated === true) throw new Error('工单正文读取不完整，续做等待')
+    return issue
+  }
+
   async function defaultResumeEvidence(space, intake, record) {
     const evidence = { headCommit: headCommitOf(record.worktreePath) }
     const n = nativeServices()
@@ -422,14 +458,7 @@ export function createCapacityService(ctx, deps, config = {}) {
       evidence.events = []
       evidence.eventsReadable = false
     }
-    const repo = boundRepoOf(space, intake)
-    const issue = await readIssue({
-      repoPath: repo?.workspacePath ?? record.worktreePath,
-      originUrl: repo?.remote?.url ?? null,
-      ref: { host: intake.host, owner: intake.owner, repo: intake.repo, number: intake.number, repoKey: intake.repoKey, url: intake.url, key: intake.repoKey + '#' + intake.number },
-      env: process.env,
-    })
-    if (issue.bodyTruncated === true) throw new Error('工单正文读取不完整，续做等待')
+    const issue = await readResumeIssue(space, intake, record)
     evidence.issueState = issue.state
     evidence.body = issue.bodyExcerpt
     return evidence
@@ -591,6 +620,7 @@ export function createCapacityService(ctx, deps, config = {}) {
     const skipBefore = !resume && typeof intakeStore?.getActiveConfirmationSkip === 'function'
       ? intakeStore.getActiveConfirmationSkip({ spaceId: intake.spaceId, issueKey: `${intake.repoKey}#${intake.number}` })
       : null
+    let checkedHead, checkedEvent, checkedReview
     const recall = resume?.kind === HANDOFF_RECALL_KIND || entry?.resumePlan?.kind === HANDOFF_RECALL_KIND
     if (resume) {
       const record = executionStore.getByIssue(intake.repoKey, intake.number)
@@ -661,6 +691,14 @@ export function createCapacityService(ctx, deps, config = {}) {
       intake = currentIntake
       const resumeIntake = withOwningPlan(currentIntake, intakeStore)
       const freshReview = reviewOfIssue(intake.repoKey, intake.number)
+      checkedHead = evidence.headCommit
+      checkedEvent = (evidence.events ?? freshEvents).at(-1)?.seq
+      checkedReview = freshReview
+      if (latestDeliveredRound(record)?.endKind === 'interrupted'
+        && (!matchesInterruption(record, evidence.events ?? freshEvents) || !evidence.headCommit || evidence.eventsReadable === false
+          || evidence.issueState !== 'OPEN' || currentIntake.startIntent?.revoked)) {
+        throw skipResume('unverified-interruption', '中断回合、授权或候选已变化，等待核实')
+      }
       const baseDecision = planProgress(record, resumeIntake, evidence, freshReview)
       if (recall) {
         const recallDecision = planHandoffRecall({ record, intake: resumeIntake, review: freshReview, evidence })
@@ -710,11 +748,17 @@ export function createCapacityService(ctx, deps, config = {}) {
     // 用最新原生日志重算人工门，并识别进行中的实时人工回合；门闩落下或
     // 用户正在驾驶时取消本轮——本调度占有的席位随即释放，已运行的原生
     // 会话不被抢停。
-    const manualBeforePrompt = resume ? async (freshRecord) => {
+    const manualBeforePrompt = async (freshRecord) => {
       if (!freshRecord) return { proceed: false, reason: '执行登记缺失' }
       const latest = nativeServices()
-      const events = await readSessionEvents(latest.sessionController, freshRecord.sessionId, AbortSignal.timeout(5000)).catch(() => null)
+      const events = resume ? await readSessionEvents(latest.sessionController, freshRecord.sessionId, AbortSignal.timeout(5000)).catch(() => null) : []
       if (events === null) return { proceed: false, reason: '投递前原生日志不可读，保持等待' }
+      let state
+      try { state = await latest.sessionController.state({ sessionId: freshRecord.sessionId }, AbortSignal.timeout(5000)) }
+      catch { return { proceed: false, reason: '投递前原生会话状态不可读，保持等待' } }
+      const blocked = nativeDispatchBlock(state)
+      if (blocked) return { proceed: false, reason: blocked }
+      if (!resume) return { proceed: true }
       const turns = summarizeUserTurns(events, freshRecord.deliveries.map(delivery => delivery.id), { includeOpen: true, extraAutomaticIds: boardContinueAutomaticIds(freshRecord), humanEvents: latest.userEvents?.(events, freshRecord.sessionId, freshRecord.spaceId) })
       const plan = planManualGate({ gate: freshRecord.manualGate ?? null, turns })
       if (plan.changed && plan.gate) executionStore.update(freshRecord.id, next => { next.manualGate = plan.gate })
@@ -722,6 +766,17 @@ export function createCapacityService(ctx, deps, config = {}) {
       if (gate?.active === true) return { proceed: false, reason: '人工门闩在复核期间落下：' + (gate.reason ?? 'stopped'), evidence: { manualGate: gate } }
       const openUserTurn = turns.find(turn => turn.endKind === null && turn.kind === 'user' && turn.userSeq !== null && !turn.hive)
       if (openUserTurn) return { proceed: false, reason: '实时人工回合进行中，不抢占', evidence: { openTurnSeq: openUserTurn.seq } }
+      const current = freshIntakeOf(intake)
+      const review = reviewOfIssue(intake.repoKey, intake.number)
+      if (!current || current.id !== intake.id || startStopReason(current) || current.startIntent?.revoked || current.queue?.ready === false
+        || authorizationStopBlocks(freshRecord) || freshRecord.registeredWait?.active
+        || !gateOpen() || pausedSpaceReason(intake.spaceId)
+        || events.at(-1)?.seq !== checkedEvent || summarizeTurns(events).open
+        || (checkedHead && headCommitOf(freshRecord.worktreePath) !== checkedHead)
+        || review?.id !== checkedReview?.id || review?.status !== checkedReview?.status
+        || review?.currentCandidate?.commit !== checkedReview?.currentCandidate?.commit) {
+        return { proceed: false, reason: '复核期间工单、会话或候选已变化，取消本轮续做' }
+      }
       if (!recall && deps.pendingFirstReview && waitingForFirstReview(freshRecord, headCommitOf(freshRecord.worktreePath), decision)) {
         return { proceed: false, reason: '当前候选已进入独立首审，取消普通续做' }
       }
@@ -757,7 +812,7 @@ export function createCapacityService(ctx, deps, config = {}) {
         }
       }
       return { proceed: true }
-    } : null
+    }
     // T44b: the SAME capacity gate guards regular and resume dispatch on the
     // #22 beforePrompt chain (see composeCapacityBeforePrompt): manual first,
     // capacity last, so the newest capacity state always wins the write. A
@@ -1427,6 +1482,47 @@ export function createCapacityService(ctx, deps, config = {}) {
     if (reviewAutoRereview && !disposed && gateOpen() && !settings?.paused()) await reviewAutoRereview.processPending().catch(() => {})
   }
 
+  async function recoverMissingSession(record) {
+    const intake = freshIntakeOf(record)
+    const delivery = record.deliveries.at(-1)
+    if (!intake || !delivery || delivery.sessionId !== record.sessionId || !['observed', 'accepted'].includes(delivery.status)
+      || delivery.endKind || delivery.id !== record.seats.at(-1).deliveryId) return
+    const head = headCommitOf(record.worktreePath)
+    const allowed = () => {
+      const current = executionStore.getById(record.id)
+      const fresh = freshIntakeOf(record)
+      return current && fresh && fresh.id === intake.id && current.spaceId === fresh.spaceId
+        && gateOpen() && !disposed && !settings?.paused() && recordSpaceActive(record.spaceId)
+        && !startStopReason(fresh) && !fresh.startIntent?.revoked && fresh.queue?.ready !== false
+        && !executionGate(current).blocked && !current.registeredWait?.active && !authorizationStopBlocks(current)
+        && fresh.bodyExcerpt === intake.bodyExcerpt && head && headCommitOf(current.worktreePath) === head
+        && !reviewOfIssue(record.repoKey, record.number) && !waitingForFirstReview(current, head)
+    }
+    if (!allowed()) return
+    const issue = await readResumeIssue(resolveSpaceOption(intake), intake, record)
+    if (issue.state !== 'OPEN' || issue.bodyExcerpt !== intake.bodyExcerpt || !allowed()) return
+    const remaining = parseAcceptanceItems(issue.bodyExcerpt).filter(item => !item.done)
+    if (!remaining.length) return
+    const dispatch = async options => {
+      const outcome = await messageChannel.sendFormalDispatch({
+        eventId: `formal-resume:${record.issueKey}:${options.deliveryId}`, messageId: options.deliveryId,
+        issueKey: record.issueKey, spaceId: record.spaceId, resume: true, admit: allowed,
+      }, () => dispatchIssueExecution({ ...options,
+        modelForRole: deps.modelForRole && (({ role }) => deps.modelForRole({ role, spaceId: record.spaceId, repoKey: record.repoKey })),
+      }))
+      if (outcome.skipped) throw skipResume('session-unrecoverable', outcome.reason)
+      return outcome.record
+    }
+    await recoverIssueExecution({
+      ...nativeServices(), repoKey: record.repoKey, number: record.number, action: 'reopen',
+      executionStore, intakeStore, worktreeStore: deps.worktreeStore, iterationStore: deps.iterationStore,
+      workspaceRegistry: getSvc('workspaceRegistry'), resolveSpace: () => resolveSpaceOption(intake),
+      managed: { id: record.id, sessionId: record.sessionId, deliveryId: delivery.id, allowed, dispatch,
+        instruction: '原会话已丢失。保留工作树已有改动和验证成果，核对后只补齐剩余验收：\n' + remaining.map(item => item.text).join('\n') },
+      onReconciled: id => managedSessions.add(id),
+    })
+  }
+
   const capacityService = {
     backfill: capacityBackfill,
     canContinueHandover(record, verifiedRepair = false) {
@@ -1481,6 +1577,69 @@ export function createCapacityService(ctx, deps, config = {}) {
         }
       })()
       return startupPromise
+    },
+    async resumeManaged(recoverMissing = deps.recoverMissing ?? recoverMissingSession, collectEvidence) {
+      const active = () => gateOpen() && !disposed && !settings?.paused()
+      if (!active()) return
+      interrupted.clear()
+      for (let record of executionStore.list()) {
+        if (!active()) return
+        try {
+          if (!record.sessionId || !recordSpaceActive(record.spaceId)) continue
+          const held = record.seats.at(-1)?.status === 'held'
+          if (collectEvidence) {
+            try {
+              await collectEvidence(record, live => {
+                const intake = freshIntakeOf(live)
+                return active() && recordSpaceActive(live.spaceId) && !startStopReason(intake)
+                  && !intake.startIntent?.revoked && !authorizationStopBlocks(live) && !live.manualGate?.active
+                  && !live.registeredWait?.active && live.boardStop?.status !== 'requested'
+              }, async sessionId => !nativeDispatchBlock(await nativeServices().sessionController.state(
+                { sessionId }, AbortSignal.timeout(5000))))
+            } catch { /* Evidence gaps never block independent reconciliation. */ }
+          }
+          if (!held && latestDeliveredRound(record)?.endKind !== 'interrupted') continue
+          const native = nativeServices()
+          if (held) {
+            if (!active()) return
+            managedSessions.add(record.sessionId)
+            const result = await reconcileIssueExecution({ ...native, executionStore, repoKey: record.repoKey,
+              number: record.number, cancelOpenTurn: false })
+            record = result.record
+            if (result.classification.state === 'session-unrecoverable' && result.session.listReadable && !result.session.row && active()) {
+              const intake = freshIntakeOf(record)
+              if (!startStopReason(intake) && !intake.startIntent?.revoked && !authorizationStopBlocks(record)
+                && !record.registeredWait?.active && recordSpaceActive(record.spaceId)) await recoverMissing?.(record)
+            }
+            if (result.syncError || record.seats.at(-1)?.status !== 'released') continue
+          }
+          const delivery = record.deliveries.at(-1)
+          if (delivery?.endKind !== 'interrupted' || delivery.id !== record.seats.at(-1)?.deliveryId || authorizationStopBlocks(record)) continue
+          const signal = AbortSignal.timeout(5000)
+          const events = await readSessionEvents(native.sessionController, record.sessionId, signal, { strict: true })
+          const state = await native.sessionController.state({ sessionId: record.sessionId }, signal)
+          if (nativeDispatchBlock(state) || !matchesInterruption(record, events) || !active()) continue
+          const current = executionStore.getByIssue(record.repoKey, record.number)
+          const intake = freshIntakeOf(current)
+          if (current?.id !== record.id || current.sessionId !== record.sessionId || current.seats.at(-1)?.status !== 'released'
+            || current.deliveries.at(-1)?.id !== delivery.id || startStopReason(intake) || intake.startIntent?.revoked
+            || !recordSpaceActive(current.spaceId) || authorizationStopBlocks(current)) continue
+          // Older builds folded an interrupted Hive turn into a manual stop. Replay the
+          // complete native history only for a gate written after this exact turn.
+          const gate = current.manualGate
+          if (gate?.active) {
+            if (current.boardStop || gate.reason !== 'stopped' || !(Date.parse(gate.updatedAt) >= Date.parse(delivery.endedAt))) continue
+            const turns = summarizeUserTurns(events, current.deliveries.map(item => item.id), {
+              extraAutomaticIds: boardContinueAutomaticIds(current), humanEvents: native.userEvents?.(events, current.sessionId, current.spaceId),
+            })
+            const replay = planManualGate({ turns }).gate
+            if (replay?.active !== false || turns.at(-1)?.userSeq !== delivery.userSeq || replay.untilSeq !== gate.untilSeq) continue
+            executionStore.update(current.id, next => { next.manualGate = replay })
+          }
+          interrupted.set(record.id, delivery.id)
+        } catch { /* Unverifiable work stays local to this issue. */ }
+      }
+      if (active()) return capacityService.tick()
     },
     async tick() {
       // Only yield for an already-recorded stop; ordinary authorization ticks keep

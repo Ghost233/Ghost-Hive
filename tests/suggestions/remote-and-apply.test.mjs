@@ -1,3 +1,4 @@
+import { waitForReconciliation } from '../resume-management.mjs'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -105,6 +106,8 @@ test('真实 apply() 注册两个建议工具并挂载 hiveRemote/clear-data 链
   try {
     apply(ctx, { stateDir })
     const host = getHostEntry('dsh-ghost-hive')
+    await waitForReconciliation(captured.find(def => def.name === 'hive_lifecycle'))
+    await host.hiveRemote.changeScheduling('resume', await host.hiveRemote.schedulingStatus(), true)
     assert.ok(host.suggestions, '宿主入口暴露 suggestions 服务')
     const evidenceTool = captured.find(t => t.name === 'hive_suggestion_evidence')
     const proposeTool = captured.find(t => t.name === 'hive_propose_suggestion')

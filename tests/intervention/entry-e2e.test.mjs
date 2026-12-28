@@ -1,3 +1,4 @@
+import { resumeManagement } from '../resume-management.mjs'
 import test, { after } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -192,6 +193,7 @@ async function setupEntry(t, { issueBody = BODY } = {}) {
     return found
   }
   const freshIntake = () => openIntakeStore(path.join(stateDir, 'intakes.json')).getTakeover({ repoKey: REPO_A_KEY, number: 10 })
+  await resumeManagement(tool('hive_lifecycle'), 'session-manager', gA.dir)
   return { tool, stateDir, freshIntake, promptCalls, wsSessions, gA, gB, spaceA, spaceB, wsA: wsSessions.get('ws-a') }
 }
 

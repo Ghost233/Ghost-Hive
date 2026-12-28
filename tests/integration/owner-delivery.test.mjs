@@ -1,3 +1,4 @@
+import { resumeManagement } from '../resume-management.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -28,6 +29,7 @@ async function makeScene(t, options = {}) {
     throw error
   }
   t.after(async () => { await scene.cleanup() })
+  await resumeManagement(scene.tool('hive_lifecycle'), MANAGER_SESSION, scene.repos.service.checkout)
   return scene
 }
 

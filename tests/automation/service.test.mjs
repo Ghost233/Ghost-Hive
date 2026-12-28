@@ -1,3 +1,4 @@
+import { resumeManagement, waitForReconciliation } from '../resume-management.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -8,7 +9,7 @@ import { fileURLToPath } from 'node:url'
 import { openManagedPollStore } from '../../plugin/dsh-ghost-hive/lib/poll/store.js'
 import { openExecutionStore } from '../../plugin/dsh-ghost-hive/lib/execution-store.js'
 import { openHiveStore } from '../../plugin/dsh-ghost-hive/lib/store.js'
-import { openLifecycleGate, bindResumeAuthorization, manualResumeWithAuthorization } from '../../plugin/dsh-ghost-hive/lib/lifecycle-gate.js'
+import { openLifecycleGate } from '../../plugin/dsh-ghost-hive/lib/lifecycle-gate.js'
 import { openAutomationStore, AutomationStoreError } from '../../plugin/dsh-ghost-hive/lib/automation/store.js'
 import { createAutomationService, AUTOMATION_NOTICE_PREFIX, AUTOMATION_SOURCE_KIND } from '../../plugin/dsh-ghost-hive/lib/automation/event-service.js'
 import { setupFixture, createNativeHost, bootPlugin, applyFakeGhEnv, waitFor, REF } from './helpers.mjs'
@@ -131,6 +132,7 @@ test('中断时点1（事件登记前）：停机期间外部新评论未入 pol
   let b1, b2, b3
   try {
     b1 = bootPlugin(fx.stateDir, {}, { workspaceRegistry: fx.workspaceRegistry }, nativeHost)
+    await resumeManagement(b1.tool('hive_lifecycle'), 'main-1', fx.wsDir)
     b1.app.automation.upsertRule({ id: 'r-keep', spaceId: fx.spaceId, target: { sessionId: 's-target' } })
     const baselinePoll = await b1.app.managedPoll.tick()
     assert.equal(baselinePoll.baseline, 1, '首次轮询建立工单基线')
@@ -143,6 +145,7 @@ test('中断时点1（事件登记前）：停机期间外部新评论未入 pol
     assert.deepEqual(fx.readJson('managed-poll.json').changes, [], '中断点精确落在事件登记前：评论已到 GitHub 但未写入 poll 变更台账')
 
     b2 = bootPlugin(fx.stateDir, {}, { workspaceRegistry: fx.workspaceRegistry }, nativeHost)
+    await resumeManagement(b2.tool('hive_lifecycle'), 'main-1', fx.wsDir)
     const recovered = await b2.app.automation.catchUp({ refreshSource: true })
     assert.equal(recovered.firstActivation, false, '重启恢复不是首次启用')
     assert.equal(recovered.delivered, 1, '补查登记前遗漏事件并接续投递一次')
@@ -157,6 +160,7 @@ test('中断时点1（事件登记前）：停机期间外部新评论未入 pol
     b2.crashDispose()
 
     b3 = bootPlugin(fx.stateDir, {}, { workspaceRegistry: fx.workspaceRegistry }, nativeHost)
+    await resumeManagement(b3.tool('hive_lifecycle'), 'main-1', fx.wsDir)
     const again = await b3.app.automation.catchUp({ refreshSource: true })
     assert.equal(again.delivered, 0)
     assert.equal(automationNotices(nativeHost).length, 1, '已成功项绝不重做')
@@ -421,7 +425,7 @@ test('空间暂停与归档不被解除：暂停/归档期间不投递也不改�
   } finally { fx.cleanup() }
 })
 
-test('Hive 全局停用闸门与既有人工恢复边界不被解除：优雅停用后重启/核对均不自动恢复，人工继续后才补查', async () => {
+test('Hive 全局停用闸门与既有人工恢复边界不被解除：主动暂停并卸载后重启/核对均不自动恢复，人工继续后才补查', async () => {
   const fx = setupFixture()
   const nativeHost = createNativeHost()
   let b1, b2, b3
@@ -429,9 +433,12 @@ test('Hive 全局停用闸门与既有人工恢复边界不被解除：优雅停
   const lifecycleFile = path.join(fx.stateDir, 'lifecycle.json')
   try {
     b1 = bootPlugin(fx.stateDir, {}, { workspaceRegistry: fx.workspaceRegistry }, nativeHost)
+    await resumeManagement(b1.tool('hive_lifecycle'), 'main-1', fx.wsDir)
     b1.app.automation.upsertRule({ id: 'r1', spaceId: fx.spaceId, target: { sessionId: 's-life' } })
     await b1.app.automation.catchUp()
-    b1.gracefulDispose() // 真实插件 dispose 钩子触发 lifecycle.beginDisable
+    const remote = b1.app.hiveRemote
+    await remote.changeScheduling('pause', await remote.schedulingStatus(), true)
+    b1.gracefulDispose()
     assert.equal(openLifecycleGate(lifecycleFile).phase(), 'disabled')
 
     // 直接往来源台账写入停机/停用期间发现的事件（在插件未打开前落盘）
@@ -440,22 +447,19 @@ test('Hive 全局停用闸门与既有人工恢复边界不被解除：优雅停
     const disabledRun = await b2.app.automation.catchUp({ refreshSource: true })
     assert.equal(disabledRun.skippedReason, 'hive-inactive')
     assert.equal(nativeHost.injected.length, 0, 'Hive 停用期间重启不执行自动化补查')
-    assert.equal(openLifecycleGate(lifecycleFile).phase(), 'disabled', 'Hive 停用闸门不被重启解除')
+    await waitForReconciliation(b2.tool('hive_lifecycle'))
+    assert.equal(openLifecycleGate(lifecycleFile).phase(), 'awaiting-manual-resume', 'Hive 停用闸门不被重启解除')
     b2.crashDispose()
 
-    const gate = openLifecycleGate(lifecycleFile)
-    gate.recordReconciliation({ report: { entries: [], generatedAt: '2026-12-26T06:00:00.000Z' } })
-    assert.equal(gate.phase(), 'awaiting-manual-resume')
     b3 = bootPlugin(fx.stateDir, {}, { workspaceRegistry: fx.workspaceRegistry }, nativeHost)
+    await waitForReconciliation(b3.tool('hive_lifecycle'))
     const awaitingRun = await b3.app.automation.catchUp()
     assert.equal(awaitingRun.skippedReason, 'hive-inactive')
     assert.equal(nativeHost.injected.length, 0, '待人工继续阶段仍不自动恢复投递')
     assert.equal(openLifecycleGate(lifecycleFile).phase(), 'awaiting-manual-resume', '既有人工恢复边界不被绕过')
 
     // 仅显式人工授权后才打开闸门
-    const verdict = bindResumeAuthorization({ lifecycle: gate, userText: '继续 Hive 调度' })
-    assert.equal(verdict.kind, 'continue')
-    manualResumeWithAuthorization({ lifecycle: gate, verdict, note: '测试人工继续' })
+    await resumeManagement(b3.tool('hive_lifecycle'), 'main-1', fx.wsDir)
     assert.equal(openLifecycleGate(lifecycleFile).phase(), 'active')
     const afterHuman = await b3.app.automation.catchUp({ refreshSource: false })
     assert.equal(afterHuman.delivered, 1)
@@ -477,6 +481,7 @@ test('多规则共享同一来源变更时匹配目标各自收到一次且不�
   let b1, b2
   try {
     b1 = bootPlugin(fx.stateDir, {}, { workspaceRegistry: fx.workspaceRegistry }, nativeHost)
+    await resumeManagement(b1.tool('hive_lifecycle'), 'main-1', fx.wsDir)
     b1.app.automation.upsertRule({ id: 'r1', spaceId: fx.spaceId, target: { sessionId: 's-one' } })
     b1.app.automation.upsertRule({ id: 'r2', spaceId: fx.spaceId, target: { sessionId: 's-two' } })
     b1.app.automation.upsertRule({ id: 'r3-disabled', spaceId: fx.spaceId, target: { sessionId: 's-three' }, enabled: false })
@@ -498,6 +503,7 @@ test('多规则共享同一来源变更时匹配目标各自收到一次且不�
     sMid.pollStore.addChange(makeChange(fx, 'ev-timer'))
     sMid.svc.dispose()
     b2 = bootPlugin(fx.stateDir, { automationStartupDelayMs: 20, automationIntervalMs: 60_000 }, { workspaceRegistry: fx.workspaceRegistry }, nativeHost)
+    await resumeManagement(b2.tool('hive_lifecycle'), 'main-1', fx.wsDir)
     await waitFor(() => targets().length >= 4)
     const expected = ['s-one', 's-one', 's-two', 's-two']
     assert.deepEqual(targets(), expected)

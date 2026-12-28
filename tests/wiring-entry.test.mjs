@@ -1,3 +1,4 @@
+import { waitForReconciliation } from './resume-management.mjs'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -117,6 +118,7 @@ test('每个工具都有可调用的形态与说明', () => {
 
 test('未知编号的操作失败关闭且不写状态', async () => {
   const { tool, sizes } = boot()
+  await waitForReconciliation(tool('hive_lifecycle'))
   const before = sizes()
   const exec = { agent: { id: 'session-probe' } }
   await assert.rejects(tool('hive_submit_review_round').execute({ reviewId: 'review-missing', axes: {}, findings: [], tests: [] }, exec))

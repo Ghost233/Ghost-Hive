@@ -1,3 +1,5 @@
+import { executorResultGuidance } from './skills/executor-protocol.js'
+import { resultGuidance } from './skills/role-protocol.js'
 import { ADJUDICATION_CONCLUSIONS } from './adjudicate-store.js'
 import { MAX_REVIEW_ROUNDS, reviewerLineupOf } from './review-store.js'
 import { assertIndependentParticipant } from './review/independence.js'
@@ -136,6 +138,8 @@ export function buildAdjudicationBriefing({ adjudication, review }) {
   }
   lines.push(
     '',
+    resultGuidance('hive_submit_adjudication'),
+    '参数含 adjudicationId、conclusion、items（数组项 {round, findingId?, summary, basis}）、evidence（总体依据），漏修还需原 deliveryId。',
     '请逐项对照审查台账判断，并使用已登记的工具提交结论（只有本仲裁者会话能提交）：',
     '结论只能是 misjudged（误审，仅记录纠正依据）、missed-fix（漏修，附稳定 deliveryId 退回原执行会话）、infeasible（方案不可行，交仓库负责人）、ambiguous（需求歧义，交总管请用户决定）、undecidable（无法裁定，停止的审查交用户）。',
     '证据项必须指向真实轮次；误审与漏修必须指出真实 findingId。任何否决或误审结论都不构成放行或合入依据；审查保持停止且 mergeAuthorized 恒为 false。',
@@ -468,6 +472,7 @@ export function createAdjudicationCoordinator({
 export function buildAdjudicationReturn({ adjudication, review, items }) {
   const lines = [
     `[HIVE-ADJUDICATION-RETURN issue=${adjudication.issueKey} review=${adjudication.reviewId} adjudication=${adjudication.id} conclusion=missed-fix executor=${adjudication.executorSessionId}]`,
+    executorResultGuidance,
     `独立裁定确认下列问题属实且仍未修复，退回原执行会话处理。请在原工作树 ${review.worktreePath}（分支 ${review.branch}）修复。`,
     '必须保持原需求与验收标准：不得修改需求、降低验收标准、删除或弱化测试来绕过失败，也不得扩大改动范围；不得重置审查轮次。',
     '',
@@ -560,6 +565,7 @@ export async function submitAdjudication({
   deliveryId,
   deliver,
   handoffDeliver,
+  deferResult,
 }) {
   return withAdjudicationLock(adjudicationId, async () => {
     const record = adjudicationStore.getById(adjudicationId)
@@ -575,6 +581,7 @@ export async function submitAdjudication({
     const normalized = normalizeItems(items)
     checkItemsAgainstLedger({ record, review, conclusion, items: normalized })
     if (typeof evidence !== 'string' || evidence.trim() === '') throw new AdjudicationError('EVIDENCE_REQUIRED', '裁定必须携带证据；无法裁定时应以 undecidable 结论把停止的审查交用户。')
+    let lastAttempt
     let delivery = null
     let routedTo = null
     let handoff = null
@@ -583,10 +590,20 @@ export async function submitAdjudication({
       if (typeof deliver !== 'function') throw new AdjudicationError('DELIVER_REQUIRED', '缺少把退回交回原执行会话的投递入口。')
       // 稳定键先于任何外部效果持久化：不同键在投递前拒绝；同键未落定的
       // 重试只经 #22 原生回执路径核对；已接受的重发直接返回原回执。
-      const lastAttempt = record.returnAttempts.at(-1)
+      lastAttempt = record.returnAttempts.at(-1)
       if (lastAttempt && lastAttempt.deliveryId !== deliveryId) {
         throw new AdjudicationError('RETURN_DELIVERY_KEY_MISMATCH', `本次裁定已使用稳定键 ${lastAttempt.deliveryId}，不能改用 ${deliveryId}。`)
       }
+    } else if (conclusion === 'infeasible') {
+      if (!space || space.id !== record.spaceId) throw new AdjudicationError('SPACE_MISMATCH', '方案不可行上交需要所属空间以定位仓库负责人。')
+      const owner = space.repo?.owner
+      if (!owner || typeof owner.id !== 'string' || owner.id.trim() === '') throw new AdjudicationError('OWNER_REQUIRED', '空间缺少仓库负责人，无法上交方案不可行结论。')
+    } else if (conclusion === 'ambiguous') {
+      if (!intake || record.issueKey !== `${intake.repoKey}#${intake.number}`) throw new AdjudicationError('ISSUE_MISMATCH', '需求歧义上交需要所属工单以定位总管主会话。')
+    }
+    const receipt = deferResult?.()
+    if (receipt) return receipt
+    if (conclusion === 'missed-fix') {
       if (lastAttempt && (lastAttempt.outcome === 'accepted' || lastAttempt.outcome === 'observed')) {
         delivery = { deliveryId: lastAttempt.deliveryId, sessionId: record.executorSessionId, outcome: lastAttempt.outcome, at: lastAttempt.at }
       } else {
@@ -625,16 +642,13 @@ export async function submitAdjudication({
         delivery = { deliveryId, sessionId: record.executorSessionId, outcome, at: new Date().toISOString() }
       }
     } else if (conclusion === 'infeasible') {
-      if (!space || space.id !== record.spaceId) throw new AdjudicationError('SPACE_MISMATCH', '方案不可行上交需要所属空间以定位仓库负责人。')
-      const owner = space.repo?.owner
-      if (!owner || typeof owner.id !== 'string' || owner.id.trim() === '') throw new AdjudicationError('OWNER_REQUIRED', '空间缺少仓库负责人，无法上交方案不可行结论。')
+      const owner = space.repo.owner
       routedTo = { role: 'repo-owner', id: owner.id, displayName: typeof owner.displayName === 'string' ? owner.displayName : null }
       const target = typeof owner.sessionId === 'string' && owner.sessionId.trim() !== '' ? owner.sessionId.trim() : null
       handoff = await resolveHandoff({
         role: 'repo-owner', target, record, review, evidence, conclusion, handoffDeliver,
       })
     } else if (conclusion === 'ambiguous') {
-      if (!intake || record.issueKey !== `${intake.repoKey}#${intake.number}`) throw new AdjudicationError('ISSUE_MISMATCH', '需求歧义上交需要所属工单以定位总管主会话。')
       routedTo = { role: 'coordinator', displayName: '总管（协调人）' }
       const target = typeof intake.mainSessionId === 'string' && intake.mainSessionId.trim() !== '' ? intake.mainSessionId.trim() : null
       handoff = await resolveHandoff({

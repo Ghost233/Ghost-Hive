@@ -1,3 +1,4 @@
+import { waitForReconciliation } from '../resume-management.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -29,7 +30,7 @@ function agentWith(sessionId, text, { cwd = '/repo/service-alpha' } = {}) {
   return { session: { id: sessionId, header: cwd === null ? { id: sessionId } : { id: sessionId, cwd }, readEvents: async () => events }, model: { current: () => ({ provider: 'hive-mock', model: 'mock-echo-2' }) } }
 }
 
-function boot(stateDir, workspaceRegistry) {
+async function boot(stateDir, workspaceRegistry) {
   const captured = []
   const noop = () => {}
   const stubs = {
@@ -47,7 +48,10 @@ function boot(stateDir, workspaceRegistry) {
     workspaceRegistry,
     inject: (deps, callback) => { if (Array.isArray(deps) && deps.includes('subagents')) return; callback(ctx) },
   }
-  plugin.apply(ctx, { stateDir })
+  const app = plugin.apply(ctx, { stateDir })
+  await waitForReconciliation(captured.find(d => d.name === 'hive_lifecycle'))
+  const remote = app.hiveRemote
+  assert.equal((await remote.changeScheduling('resume', await remote.schedulingStatus(), true)).phase, 'active')
   return { captured, tool: name => captured.find(item => item.name === name) }
 }
 
@@ -105,7 +109,7 @@ async function seed(t, { lifecycle = 'active' } = {}) {
 
 test('real plugin apply() registers hive_owner_convert, forwards stores and workspace gates, and executes summary conversion on real git worktree', { skip: plugin ? false : 'Host deps missing: ' + pluginImportError?.message }, async t => {
   const fx = await seed(t)
-  const booted = boot(fx.stateDir, fx.registry)
+  const booted = await boot(fx.stateDir, fx.registry)
   const tool = booted.tool('hive_owner_convert')
   assert.ok(tool, 'hive_owner_convert must be registered by plugin.apply()')
   assert.equal(typeof tool.execute, 'function')
@@ -130,7 +134,7 @@ test('real plugin apply() registers hive_owner_convert, forwards stores and work
   // Paused/archived lifecycle rejected by registered tool with zero intake writes.
   for (const lifecycle of ['paused', 'archived']) {
     const inactive = await seed(t, { lifecycle })
-    const b = boot(inactive.stateDir, inactive.registry)
+    const b = await boot(inactive.stateDir, inactive.registry)
     await assert.rejects(
       () => b.tool('hive_owner_convert').execute({ reference: OWNER_REF }, { agent: agentWith('session-owner-1', '请将 acme-org/service-alpha#60 转为汇总单') }),
       error => error.code === 'SPACE_CONVERT_LIFECYCLE_INACTIVE',

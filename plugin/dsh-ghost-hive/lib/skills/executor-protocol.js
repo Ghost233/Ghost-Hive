@@ -3,7 +3,12 @@
 // re-enter an old ticket without leaking a previous ticket's temporary terms.
 // It grants no permission and bypasses no gate, approval or original scope.
 
+import { resultGuidance } from './role-protocol.js'
+
 export const EXECUTOR_ROLE_SKILL = 'hive-executor'
+
+export const executorResultGuidance = resultGuidance('hive_return_task_result') +
+  ' 正式任务结果需包含 reference（完整工单）、summary、evidence（非空证据列表），已有 receiptId 保持不变。咨询仍用原回复协议。'
 
 export const EXECUTOR_PROTOCOL = Object.freeze({
   pickup: '接手核对：从本次唤醒信息定位本单原单（原始入口）、指定工作树、当前目录、分支、证据入口、必要现场和结果接收人；只做本单原单范围与已授权事项。',
@@ -40,6 +45,7 @@ export function executorProtocolLines() {
     '- ' + EXECUTOR_PROTOCOL.skills,
     '- ' + EXECUTOR_PROTOCOL.autonomy,
     '- ' + EXECUTOR_PROTOCOL.delivery,
+    executorResultGuidance,
     '- ' + EXECUTOR_PROTOCOL.recipients,
     '- ' + EXECUTOR_PROTOCOL.reentry,
   ]
@@ -106,6 +112,7 @@ export function executorReentryLines({ record = {}, intake = null, classificatio
   return [
     '切回旧单核对（只按本单原始范围与授权，不沿用前一单的临时要求、授权或结论）：',
     executorRolePointer(),
+    executorResultGuidance,
     `- 目的与原单：${issueKey}${title === null ? '' : `「${title}」`}；目的与范围以原始入口的验收标准与排除项为唯一依据。`,
     `- 原始入口：${url === null ? `未随唤醒提供；从工单 ${issueKey} 只读获取原文与验收标准，不请求用户复述` : url}`,
     `- 当前目录与分支：先核对实际当前目录为 ${worktree}，分支为 ${branch}；基线 ${base ?? '（未记录）'} → 候选 ${head ?? '（待核实）'}。`,

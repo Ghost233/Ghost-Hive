@@ -167,11 +167,13 @@ export function openOwnerHandoverStore(filePath) {
       commit(next)
       return clone(record)
     },
-    markBrief({ spaceId, workspaceId, id, ok, error = null }) {
+    markBrief({ spaceId, workspaceId, id, ok, error = null, expected }) {
       const next = clone(document)
       const record = entryOrThrow(next, spaceId, workspaceId).history.find(item => item.id === id)
       if (!record || record.status !== 'committed') throw new OwnerHandoverError('HISTORY_NOT_FOUND', '交接记录不存在。')
-      record.brief = { status: ok ? 'delivered' : 'failed', deliveredAt: ok ? nowIso() : null, error: ok ? null : String(error?.message ?? error) }
+      if (expected && record.brief?.status !== expected) return null
+      record.brief = ok === null ? { status: 'pending', deliveredAt: null, error: error == null ? null : String(error) }
+        : { status: ok ? 'delivered' : 'failed', deliveredAt: ok ? nowIso() : null, error: ok ? null : String(error?.message ?? error) }
       commit(next)
       return clone(record)
     },

@@ -1,3 +1,4 @@
+import { resumeManagement } from './resume-management.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -57,7 +58,7 @@ function plainRecord(repoKey, number, { queue = {}, ...rest } = {}) {
 function take(store, space, repoKey, number, queue = {}) {
   const r = ref(repoKey, number)
   store.takeOver({
-    space, ref: r, issue: issue(r), sessionId: 'session-user', startRequested: true,
+    space, ref: r, issue: issue(r), sessionId: space.managerSessionId ?? 'session-user', startRequested: true,
     queue: { ready: true, blockers: [], manualPriority: 0, resume: false, ...queue },
   })
   return r
@@ -329,8 +330,8 @@ function bootMultiRepoPlugin(t, batch = false) {
   take(intakeSeed, spaceObj, B, 3, { readyAt: '2026-01-02T00:00:00.000Z' })
   if (batch) {
     const item = ref(A, 9)
-    intakeSeed.takeOver({ space: spaceObj, ref: item, issue: issue(item), sessionId: 'session-user', startRequested: false, queue: { ready: true, blockers: [] } })
-    intakeSeed.registerPlanHandoff({ space: spaceObj, entries: [{ ref: item }], sessionId: 'session-user',
+    intakeSeed.takeOver({ space: spaceObj, ref: item, issue: issue(item), sessionId: 'session-mgr', startRequested: false, queue: { ready: true, blockers: [] } })
+    intakeSeed.registerPlanHandoff({ space: spaceObj, entries: [{ ref: item }], sessionId: 'session-mgr',
       plan: { version: 1, planId: 'started-plan', handoff: { ownerEnvelopes: [] }, dispatch: { started: true },
         authorization: { mode: 'explicit' }, items: [{ key: item.key, included: true, authorization: { authorized: true } }] } })
   }
@@ -372,7 +373,7 @@ function bootMultiRepoPlugin(t, batch = false) {
   }
   const { hiveRemote } = apply(ctx, { stateDir })
   const tool = name => captured.find(item => item.name === name)
-  return { tool, stateDir, members, hiveRemote }
+  return { tool, stateDir, members, hiveRemote, coordDir }
 }
 
 
@@ -455,7 +456,8 @@ test('就绪工具沿用已启动批次中当前工单的授权，原接管意�
 })
 
 test('真实插件入口 hive_adjust_queue_order 工具严格区分主管跨仓与负责人仓内权限并更新实际就绪顺序', async (t) => {
-  const { tool, stateDir, members } = bootMultiRepoPlugin(t)
+  const { tool, stateDir, members, coordDir } = bootMultiRepoPlugin(t)
+  await resumeManagement(tool('hive_lifecycle'), 'session-mgr', coordDir)
   const adjustTool = tool('hive_adjust_queue_order')
   const queueTool = tool('hive_list_ready_queue')
   assert.ok(adjustTool, 'hive_adjust_queue_order 已在正式入口注册')

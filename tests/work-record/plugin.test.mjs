@@ -1,3 +1,4 @@
+import { resumeManagement } from '../resume-management.mjs'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -23,6 +24,12 @@ registerHooks({
 const { apply } = await import('../../plugin/dsh-ghost-hive/index.js')
 const { getHiveService } = await import('../../plugin/dsh-ghost-hive/lib/service.js')
 const REF3 = { host: 'github.com', owner: 'acme', repo: 'example', number: 3, repoKey: 'github.com/acme/example', key: 'github.com/acme/example#3', url: 'https://github.com/acme/example/issues/3' }
+
+async function bootResumed(fx, config, options) {
+  const tool = boot(fx.stateDir, config, options)
+  await resumeManagement(tool('hive_lifecycle'), 'main-1', fx.wsDir)
+  return tool
+}
 
 function boot(stateDir, config = {}, overrides = {}) {
   const captured = []
@@ -54,6 +61,8 @@ const FAKE_GH = [
   "const stateFile = process.env.HIVE_FAKE_GH_STATE",
   "const state = JSON.parse(fs.readFileSync(stateFile, 'utf8'))",
   'const args = process.argv.slice(2)',
+  // Startup probes use issue view, unsupported by this work-record fake. Reject before delay and accounting.
+  "if (args[0] === 'issue' && args[1] === 'view') process.exit(2)",
   "const save = () => fs.writeFileSync(stateFile, JSON.stringify(state, null, 2))",
   "if (state.requestDelayMs > 0) { state.startedRequests = (state.startedRequests ?? 0) + 1; save(); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, state.requestDelayMs) }",
   "if (process.env.HIVE_FAKE_GH_LOG) fs.appendFileSync(process.env.HIVE_FAKE_GH_LOG, 'request\\n')",
@@ -149,7 +158,7 @@ function setupFixture() {
   const workspaceRegistry = { get(id) { return id === 'ws-1' ? { id: 'ws-1', title: 'example', path: wsDir, sessionIds: ['main-1'] } : undefined } }
   const executions = new Map([1, 2, 3].map(number => {
     const issueKey = 'github.com/acme/example#' + number
-    return [issueKey, { id: 'exec-' + number, spaceId: created.id, repoKey: 'github.com/acme/example', number, issueKey, sessionId: 'exec-' + number, status: 'active', manualGate: null, worktreePath: path.join(root, 'wt-' + number), seats: [{ id: 'seat-' + number, status: 'held' }] }]
+    return [issueKey, { id: 'exec-' + number, spaceId: created.id, repoKey: 'github.com/acme/example', number, issueKey, sessionId: 'exec-' + number, status: 'active', manualGate: null, deliveries: [], worktreePath: path.join(root, 'wt-' + number), seats: [{ id: 'seat-' + number, status: 'held' }] }]
   }))
   const executionStore = {
     executions,
@@ -518,13 +527,10 @@ test('真实 Host 生命周期自动恢复：丢回执与从未写入各一次�
     }
     assert.equal(readGhState(fx).writes, 0)
     setup.dispose()
-    // setup's teardown is an explicit plugin disable (gate closed); simulate a
-    // fresh Host process restarting with its lifecycle gate still active.
-    fs.rmSync(path.join(fx.stateDir, 'lifecycle.json'), { force: true })
 
     fx.executionStore.executions.get(REF3.key).manualGate = { active: true, reason: '人工停止', updatedAt: '2026-12-25T09:00:00Z' }
     writeGhState(fx, { ...readGhState(fx), offline: 0, writeModes: ['drop-receipt'] })
-    const auto = boot(fx.stateDir, {
+    const auto = await bootResumed(fx, {
       capacityExecutionStore: fx.executionStore,
       workRecordRecoveryStartupDelayMs: 20,
       workRecordRecoveryIntervalMs: 400,
@@ -562,11 +568,10 @@ test('真实 Host 生命周期自动恢复：丢回执与从未写入各一次�
     auto.dispose()
     await new Promise(resolve => setTimeout(resolve, 520))
     assert.equal(readGhRequests(fx), beforeDispose, '卸载后周期恢复必须停止，不再请求 GitHub')
-    fs.rmSync(path.join(fx.stateDir, 'lifecycle.json'), { force: true })
 
     const beforeRestartRequests = readGhRequests(fx)
     const previousUpdatedAt = readWorkState(fx).find(record => record.issueKey === REF.key).updatedAt
-    const restarted = boot(fx.stateDir, {
+    const restarted = await bootResumed(fx, {
       capacityExecutionStore: fx.executionStore,
       workRecordRecoveryStartupDelayMs: 10,
       workRecordRecoveryIntervalMs: 400,
@@ -602,7 +607,7 @@ test('真实 Host 自动路径不绕过禁止：无待写零外部请求，待�
     assert.equal(readGhState(fx).writes, 1)
 
     const beforeRequests = readGhRequests(fx)
-    const auto = boot(fx.stateDir, {
+    const auto = await bootResumed(fx, {
       capacityExecutionStore: fx.executionStore,
       workRecordPolicy: policy,
       workRecordRecoveryStartupDelayMs: 10,
@@ -661,10 +666,9 @@ test('真实 Host 自动恢复正常 settled/released 的持久记录：重启�
     await assert.rejects(setup('hive_record_work').execute(input, { agent: execAgent }), error => error.code === 'WORK_RECORD_EXECUTION_INACTIVE')
     assert.equal(readGhState(fx).writes, 0, '旧执行者停稳后不能直接写回')
     setup.dispose()
-    fs.rmSync(path.join(fx.stateDir, 'lifecycle.json'), { force: true })
     writeGhState(fx, { ...readGhState(fx), offline: 0 })
 
-    const auto = boot(fx.stateDir, {
+    const auto = await bootResumed(fx, {
       capacityExecutionStore: fx.executionStore,
       workRecordRecoveryStartupDelayMs: 10,
       workRecordRecoveryIntervalMs: 500,
@@ -681,9 +685,8 @@ test('真实 Host 自动恢复正常 settled/released 的持久记录：重启�
     assert.equal(afterAuto.issues[REF.key].comments.filter(comment => comment.body === verified.markdown).length, 1)
     const requestsAfterRecovery = readGhRequests(fx)
     auto.dispose()
-    fs.rmSync(path.join(fx.stateDir, 'lifecycle.json'), { force: true })
 
-    const restarted = boot(fx.stateDir, {
+    const restarted = await bootResumed(fx, {
       capacityExecutionStore: fx.executionStore,
       workRecordRecoveryStartupDelayMs: 10,
       workRecordRecoveryIntervalMs: 100,
@@ -711,10 +714,9 @@ test('真实 Host 无法核实停稳记录来源时转现有收件箱待决，�
     Object.assign(execution.seats[0], { status: 'released', releasedAt: '2026-12-25T09:00:00Z', releaseCount: 1, releaseReason: 'normal-settle' })
     execution.sessionId = 'exec-2-new'
     setup.dispose()
-    fs.rmSync(path.join(fx.stateDir, 'lifecycle.json'), { force: true })
     writeGhState(fx, { ...readGhState(fx), offline: 0 })
 
-    const auto = boot(fx.stateDir, {
+    const auto = await bootResumed(fx, {
       capacityExecutionStore: fx.executionStore,
       workRecordRecoveryStartupDelayMs: 10,
       workRecordRecoveryIntervalMs: 60,
@@ -732,9 +734,8 @@ test('真实 Host 无法核实停稳记录来源时转现有收件箱待决，�
     const requestsBeforeRestart = readGhRequests(fx)
     const rowId = gapRow.id
     auto.dispose()
-    fs.rmSync(path.join(fx.stateDir, 'lifecycle.json'), { force: true })
 
-    const restarted = boot(fx.stateDir, {
+    const restarted = await bootResumed(fx, {
       capacityExecutionStore: fx.executionStore,
       workRecordRecoveryStartupDelayMs: 10,
       workRecordRecoveryIntervalMs: 50,
@@ -777,10 +778,9 @@ test('真实 Host 自动恢复拒绝已取消范围与 failed 终态：独立单
     failed.status = 'failed'
     Object.assign(failed.seats[0], { status: 'released', releasedAt: '2026-12-25T09:00:00Z', releaseCount: 1, releaseReason: 'execution-failed' })
     setup.dispose()
-    fs.rmSync(path.join(fx.stateDir, 'lifecycle.json'), { force: true })
     writeGhState(fx, { ...readGhState(fx), offline: 0 })
 
-    const auto = boot(fx.stateDir, {
+    const auto = await bootResumed(fx, {
       capacityExecutionStore: fx.executionStore,
       workRecordRecoveryStartupDelayMs: 10,
       workRecordRecoveryIntervalMs: 120,
@@ -817,9 +817,8 @@ test('真实 Host 自动恢复拒绝已取消范围与 failed 终态：独立单
     const stableIds = { [REF.key]: cancelledRow.id, [REF2.key]: failedRow.id }
     const requestsBeforeDispose = readGhRequests(fx)
     auto.dispose()
-    fs.rmSync(path.join(fx.stateDir, 'lifecycle.json'), { force: true })
 
-    const restarted = boot(fx.stateDir, {
+    const restarted = await bootResumed(fx, {
       capacityExecutionStore: fx.executionStore,
       workRecordRecoveryStartupDelayMs: 10,
       workRecordRecoveryIntervalMs: 50,
@@ -848,10 +847,9 @@ test('真实 Host 卸载中止在途 GitHub 恢复请求，卸载后不会落账
     const deferred = await setup('hive_record_work').execute(input, { agent: { session: { id: 'exec-1', header: { cwd: path.join(fx.root, 'wt-1') } } } })
     assert.equal(deferred.status, 'deferred')
     setup.dispose()
-    fs.rmSync(path.join(fx.stateDir, 'lifecycle.json'), { force: true })
     const started = readGhRequests(fx)
     writeGhState(fx, { ...readGhState(fx), offline: 0, requestDelayMs: 250, startedRequests: 0 })
-    const auto = boot(fx.stateDir, {
+    const auto = await bootResumed(fx, {
       capacityExecutionStore: fx.executionStore,
       workRecordRecoveryStartupDelayMs: 10,
       workRecordRecoveryIntervalMs: 1000,

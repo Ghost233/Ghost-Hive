@@ -1,3 +1,4 @@
+import { resumeManagement } from '../resume-management.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -132,6 +133,7 @@ test('real apply and hiveRemote expose both global pools defaulting to 4 and 2 w
 
 test('real tools drive initial review, three re-reviews, adjudication, failed retry, and paused-space admission through the apply reviewPool', async (t) => {
   const fx = makeFixture(t)
+  await resumeManagement(fx.tool('hive_lifecycle'), fx.manager.id, fx.repoDir)
   const remote = fx.host.hiveRemote
   await remote.setReviewCapacityDefault(2)
   assert.ok(fx.captured.length > 0)

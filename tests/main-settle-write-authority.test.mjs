@@ -1,4 +1,5 @@
 // #184 fixed-candidate repair: write-time authority/policy checks on public main-delivery paths.
+import { resumeManagement } from './resume-management.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -34,7 +35,7 @@ function turnEvents(sessionId, text, seq = 10) {
   ]
 }
 
-function makeEnv(t, { reportOnly = false, candidate = false } = {}) {
+async function makeEnv(t, { reportOnly = false, candidate = false } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hive-h184-write-guard-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
   const stateDir = path.join(root, 'state'); fs.mkdirSync(stateDir, { recursive: true })
@@ -103,6 +104,7 @@ function makeEnv(t, { reportOnly = false, candidate = false } = {}) {
   const host = getHostEntry('dsh-ghost-hive')
   let events = turnEvents(MAIN, '核实整体交付并关单')
   const agent = { session: { id: MAIN, header: { id: MAIN, cwd: wsDir }, readEvents: async () => events } }
+  await resumeManagement(tools.get('hive_lifecycle'), MAIN, wsDir)
   async function run(name, args) { try {
     return { ok: true, value: await tools.get(name).execute(args, { agent, signal: new AbortController().signal }) }
   } catch (error) { return { ok: false, code: error?.code ?? null, message: error?.message ?? String(error) } } }
@@ -110,27 +112,27 @@ function makeEnv(t, { reportOnly = false, candidate = false } = {}) {
 }
 
 test('hive_settle_main_issue write guard: paused space and disabled Hive refuse with zero close', async t => {
-  const paused = makeEnv(t, { reportOnly: true })
+  const paused = await makeEnv(t, { reportOnly: true })
   paused.setTurn('暂停空间 Project')
   const pauseResult = await paused.run('hive_pause_space', { spaceId: paused.space.id, reason: 'test pause' })
   assert.equal(pauseResult.ok, true, pauseResult.message)
   paused.setTurn('核实整体交付并关单')
   const p = await paused.run('hive_settle_main_issue', { main: MAIN_REF })
   assert.equal(p.ok, false, JSON.stringify(p)); assert.equal(p.code, 'SPACE_NOT_ACTIVE', p.message); assert.equal(paused.calls.close, 0)
-  const disabled = makeEnv(t, { reportOnly: true })
+  const disabled = await makeEnv(t, { reportOnly: true })
   openLifecycleGate(path.join(disabled.stateDir, 'lifecycle.json')).beginDisable({ reason: 'test disable', inFlight: [] })
   const d = await disabled.run('hive_settle_main_issue', { main: MAIN_REF })
   assert.equal(d.ok, false); assert.equal(d.code, 'SPACE_NOT_ACTIVE', d.message); assert.equal(disabled.calls.close, 0)
 })
 
 test('hive_approve_main_delivery write guard: forbid refuses zero approval; async pause during account read also refuses zero approval', async t => {
-  const forbid = makeEnv(t, { candidate: true })
+  const forbid = await makeEnv(t, { candidate: true })
   forbid.policyStore.setForbidden({ scope: 'global' }, true)
   forbid.setTurn('批准交付 main=' + MAIN_KEY + ' repo=' + REPO + ' candidate=' + CANDIDATE)
   const f = await forbid.run('hive_approve_main_delivery', {})
   assert.equal(f.ok, false, JSON.stringify(f)); assert.equal(f.code, 'MERGE_FORBIDDEN_BY_POLICY', f.message); assert.equal(forbid.mainStore.list().length, 0)
   const approvalText = '批准交付 main=' + MAIN_KEY + ' repo=' + REPO + ' candidate=' + CANDIDATE
-  const paused = makeEnv(t, { candidate: true })
+  const paused = await makeEnv(t, { candidate: true })
   const auth = paused.mergeAdapter.authenticate
   paused.mergeAdapter.authenticate = async input => {
     // Pause through the real public entry against the plugin's own live store while approval async verification is in flight.
@@ -146,7 +148,7 @@ test('hive_approve_main_delivery write guard: forbid refuses zero approval; asyn
 })
 
 test('the previous manager cannot approve after handover during live account verification', async t => {
-  const fx = makeEnv(t, { candidate: true })
+  const fx = await makeEnv(t, { candidate: true })
   fx.mergeAdapter.authenticate = async () => {
     fx.host.store.replaceManagerSession({ spaceId: fx.space.id, sessionId: 'next-manager', expectedSessionId: MAIN })
     return { login: 'bot' }

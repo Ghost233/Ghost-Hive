@@ -403,6 +403,9 @@ test('a missed fix returns to the original executor and settles only on a native
   }
   const deliveries = []
   let calls = 0
+  const held = await submitAdjudication({ ...base, deliveryId: 'return-1', deliver: () => assert.fail('暂停不可投递'), deferResult: () => ({ accepted: true, deferred: true }) })
+  assert.equal(held.deferred, true)
+  assert.deepEqual(scene.adjudicationStore.getById(opened.record.id).returnAttempts, [])
   // The first call lands but its receipt is unknown; later calls are accepted.
   const deliver = async payload => { calls += 1; deliveries.push(payload); return { sessionId: payload.sessionId, outcome: calls === 1 ? 'unknown' : 'accepted' } }
   await assert.rejects(submitAdjudication({ ...base, deliveryId: 'return-1', deliver }), (error) => error.code === 'RETURN_NOT_ACCEPTED')
@@ -712,6 +715,8 @@ test('automatic adjudication follows the fourth failed round: one read-only inde
   assert.equal(deliveries[0].sessionId, autoSessionId)
   assert.equal(deliveries[0].previousOutcome, null)
   assert.match(deliveries[0].instruction, /\[HIVE-ADJUDICATION\]/)
+  assert.ok(deliveries[0].instruction.includes('HIVE-RESULT {"tool":"hive_submit_adjudication","args":'))
+  assert.match(deliveries[0].instruction, /adjudicationId.*conclusion.*items.*findingId.*basis.*evidence/)
   assert.match(deliveries[0].instruction, new RegExp(`只依据受验版本与四轮审查台账：最后一轮候选 ${stopped.record.currentCandidate.commit}`))
   assert.match(deliveries[0].instruction, new RegExp(`git show <候选提交>:<路径>`))
   for (const round of [1, 2, 3, 4]) assert.ok(deliveries[0].instruction.includes(`[finding-r${round}-f1]`))

@@ -828,7 +828,7 @@ window.__ModuleLoader__.load({
         customColor: '自定义颜色（#RRGGBB）',
         saveSpace: '保存空间信息',
         saving: '保存中…',
-        managerTitle: '项目主管', chatManager: '与主管聊天', newManager: '首次打开将创建专属会话，无需工单', bindManager: '请先绑定工作区', managerReady: '已登记', defaultManagerModel: '宿主默认', openingManager: '打开中…',
+        managerTitle: '项目主管', chatManager: '与主管聊天', newManager: '首次打开将创建专属会话，无需工单', bindManager: '请先绑定工作区', managerReady: '已登记', defaultManagerModel: '宿主默认', openingManager: '打开中…', managerArchivedStatus: '已归档', unarchiveManager: '取消归档并打开原主管', unarchivingManager: '恢复中…', unarchiveManagerFailed: '取消归档未完成，请重试或手动取消归档。', managerBindingChanged: '主管绑定已变更，未打开其他会话，请重试。', unarchiveUnavailable: '当前环境不支持直接取消归档，请在会话列表开启「显示已归档」后手动取消归档。', newManagerChat: '发起新的主管对话', creatingNewManager: '创建中…', confirmNewManagerChat: '确认发起', openNewManagerChat: '打开新主管对话', newManagerChatConfirmHint: '新会话将接任主管，接续在办工单。它使用全新上下文，不会复制原对话。旧会话的历史、草稿和归档状态保持不变，不会自动发送消息。', newManagerChatBriefPending: '交接摘要尚未完成或生成异常；请勿重复创建，请打开新对话并核对当前空间进度后再继续。', newManagerChatNavFailed: '新主管对话已创建（会话 ID：{id}），但未能自动打开。请勿重复创建，可在会话列表中直接打开该 ID。', newManagerChatRefreshFailed: '新主管对话已创建，但刷新空间状态失败，请稍后手动刷新。', newManagerChatFailed: '发起新的主管对话失败，请稍后重试。', newManagerChatCreated: '已发起新的主管对话（会话 ID：{id}）。', newManagerChatInvalidResult: '新主管对话返回缺少有效会话 ID，未切换或打开会话。',
         savedSpace: '空间信息已保存。',
         removeSpace: '删除项目空间', confirmRemove: '确认删除', removedSpace: '已删除项目空间', deletingSpace: '删除中…',
         removeHint: '此操作不可撤销。仅删除 Hive 空间及其绑定，保留仓库、工作树、分支、会话和工单记录。',
@@ -888,6 +888,29 @@ window.__ModuleLoader__.load({
         navInbox: '收件箱',
         navSpaces: '项目空间',
         navSettings: '设置',
+        modelSettingsTitle: '角色模型',
+        modelSettingsHelp: '选择配置范围与绑定工作区，打开原生会话草稿或复制指令，在所选工作区的主会话中检查后发送。无需修改现有会话的模型。',
+        modelSettingsWorkspace: '发送指令的绑定工作区',
+        modelSettingsScope: '配置范围',
+        modelSettingsGlobal: '全局默认',
+        modelSettingsRepository: '当前仓库',
+        modelSettingsRole: '角色',
+        modelSettingsAction: '仓库设置方式',
+        modelSettingsSet: '使用仓库独立模型',
+        modelSettingsFollow: '跟随全局（整个仓库）',
+        modelSettingsModel: '模型',
+        modelSettingsChooseModel: '选择模型',
+        modelSettingsEffort: '推理强度',
+        modelSettingsDefaultEffort: '使用模型默认值',
+        modelSettingsDraft: '待发送指令',
+        modelSettingsOpen: '在原生会话中打开草稿',
+        modelSettingsCopy: '复制指令',
+        modelSettingsCopied: '已复制指令。',
+        modelSettingsCopyFailed: '复制未完成，可选中草稿文字手动复制。',
+        modelSettingsOpenFailed: '无法打开原生会话，可复制指令到所选工作区的主会话。',
+        modelSettingsNoWorkspaces: '请先在项目空间绑定原生工作区。',
+        modelSettingsCatalogUnavailable: '宿主模型目录暂不可用。',
+        modelSettingsLoadFailed: '无法读取 Hive 模型设置。',
         navInspections: '巡检结果',
         inspTitle: '巡检结果',
         inspSubtitle: '跨空间核实监督巡检：每个空间独立保留最近 1000 条结果，第 1001 条只淘汰本空间最早记录；摘要淘汰不会删除或改写原生监督会话，原始历史仍从宿主原生会话按需读取。',
@@ -1182,11 +1205,18 @@ window.__ModuleLoader__.load({
         schedTitle: '自动调度',
         schedOn: '运行中',
         schedOff: '已暂停，待核对',
+        schedLoading: '加载后已暂停，等待核对结果',
         schedChecked: '已核对，待确认恢复',
+        schedDetails: '工单核对明细',
+        schedRunning: '运行中',
+        schedQueued: '排队中',
+        schedIdle: '空闲',
+        schedWaiting: '待答复',
+        schedUnverified: '待核实',
         schedPause: '暂停自动调度',
         schedResume: '恢复自动调度',
         schedQueue: '待派发 {ready} · 待授权 {waiting} · 暂缓 {held}',
-        schedCheck: '{time} 核对 {checked} 项 · 仍在运行 {running} · 成果变化 {changed} · 未核实 {unverified}',
+        schedCheck: '{time} 核对 {checked} 项 · 仍在运行 {running} · 原生排队 {queued} · 成果变化 {changed} · 未核实 {unverified}',
         schedPauseHint: '暂停所有空间的自动推进。已启动的会话会继续运行。',
         schedResumeHint: '恢复所有空间的自动调度。符合条件的任务可能继续执行，原有授权和空间暂停设置仍然有效。',
         schedInspect: '核对停用期间任务',
@@ -1660,7 +1690,7 @@ window.__ModuleLoader__.load({
         customColor: 'Custom color (#RRGGBB)',
         saveSpace: 'Save space settings',
         saving: 'Saving…',
-        managerTitle: 'Project manager', chatManager: 'Chat with manager', newManager: 'First click creates a dedicated chat. No issue needed.', bindManager: 'Bind a workspace first', managerReady: 'Registered', defaultManagerModel: 'Host default', openingManager: 'Opening…',
+        managerTitle: 'Project manager', chatManager: 'Chat with manager', newManager: 'First click creates a dedicated chat. No issue needed.', bindManager: 'Bind a workspace first', managerReady: 'Registered', defaultManagerModel: 'Host default', openingManager: 'Opening…', managerArchivedStatus: 'Archived', unarchiveManager: 'Unarchive & open manager', unarchivingManager: 'Restoring…', unarchiveManagerFailed: 'Unarchive did not complete. Retry or unarchive manually.', managerBindingChanged: 'Manager binding changed; no other session was opened. Please retry.', unarchiveUnavailable: 'Direct unarchive is unavailable. Enable "Archived sessions" and unarchive manually.', newManagerChat: 'Start new manager chat', creatingNewManager: 'Creating…', confirmNewManagerChat: 'Confirm new chat', openNewManagerChat: 'Open new manager chat', newManagerChatConfirmHint: 'The new session will take over as manager and continue active tickets. It uses fresh context and does not copy the prior conversation. The old session history, draft, and archive state stay unchanged, and no message is sent automatically.', newManagerChatBriefPending: 'The handoff summary is still pending or failed. Do not create another one—open the new chat and verify current space progress before continuing.', newManagerChatNavFailed: 'New manager chat was created (session ID: {id}), but could not be opened automatically. Do not create another one—open this session ID from the session list.', newManagerChatRefreshFailed: 'New manager chat was created, but refreshing the space snapshot failed. Refresh manually later.', newManagerChatFailed: 'Failed to start a new manager chat. Please try again.', newManagerChatCreated: 'Started a new manager chat (session ID: {id}).', newManagerChatInvalidResult: 'New manager chat returned no valid session ID; no session was opened.',
         savedSpace: 'Space settings saved.',
         removeSpace: 'Delete space', confirmRemove: 'Confirm deletion', removedSpace: 'Deleted space', deletingSpace: 'Deleting…',
         removeHint: 'This permanently removes the Hive space and its bindings. Repositories, worktrees, branches, sessions and issue history are kept.',
@@ -1720,6 +1750,29 @@ window.__ModuleLoader__.load({
         navInbox: 'Inbox',
         navSpaces: 'Spaces',
         navSettings: 'Settings',
+        modelSettingsTitle: 'Role models',
+        modelSettingsHelp: 'Choose a scope and bound workspace. Open the draft or copy the command, then review and send it from a main session in that workspace. Existing session models need no changes.',
+        modelSettingsWorkspace: 'Bound workspace to send from',
+        modelSettingsScope: 'Configuration scope',
+        modelSettingsGlobal: 'Global default',
+        modelSettingsRepository: 'Current repository',
+        modelSettingsRole: 'Role',
+        modelSettingsAction: 'Repository settings mode',
+        modelSettingsSet: 'Use a repository model',
+        modelSettingsFollow: 'Follow global defaults for this repository',
+        modelSettingsModel: 'Model',
+        modelSettingsChooseModel: 'Choose a model',
+        modelSettingsEffort: 'Reasoning effort',
+        modelSettingsDefaultEffort: 'Use the model default',
+        modelSettingsDraft: 'Command draft',
+        modelSettingsOpen: 'Open draft in native session',
+        modelSettingsCopy: 'Copy command',
+        modelSettingsCopied: 'Command copied.',
+        modelSettingsCopyFailed: 'Copy failed. Select the draft text to copy it manually.',
+        modelSettingsOpenFailed: 'Could not open a native session. Copy the command to a main session in the selected workspace.',
+        modelSettingsNoWorkspaces: 'Bind a native workspace in Project spaces first.',
+        modelSettingsCatalogUnavailable: 'The host model catalog is unavailable.',
+        modelSettingsLoadFailed: 'Could not load Hive model settings.',
         navInspections: 'Inspections',
         inspTitle: 'Inspection results',
         inspSubtitle: 'Verified supervision patrols across spaces. Each space independently keeps its latest 1000 results; the 1001st evicts only its own earliest record. Evicting a summary never deletes or rewrites a native supervision session, and original history is read on demand from the Host.',
@@ -2014,11 +2067,18 @@ window.__ModuleLoader__.load({
         schedTitle: 'Automatic scheduling',
         schedOn: 'Running',
         schedOff: 'Paused, check required',
+        schedLoading: 'Paused on load, awaiting check results',
         schedChecked: 'Checked, awaiting confirmation',
+        schedDetails: 'Issue checks',
+        schedRunning: 'Running',
+        schedQueued: 'Queued',
+        schedIdle: 'Idle',
+        schedWaiting: 'Waiting for input',
+        schedUnverified: 'Unverified',
         schedPause: 'Pause scheduling',
         schedResume: 'Resume scheduling',
         schedQueue: 'Ready {ready} · Awaiting authorization {waiting} · Held {held}',
-        schedCheck: '{time} · Checked {checked} · Running {running} · Changed {changed} · Unverified {unverified}',
+        schedCheck: '{time} · Checked {checked} · Running {running} · Queued {queued} · Changed {changed} · Unverified {unverified}',
         schedPauseHint: 'Pause automatic work across all spaces. Running sessions will continue.',
         schedResumeHint: 'Resume scheduling across all spaces. Eligible work may proceed under existing permissions and space pauses.',
         schedInspect: 'Check tasks since pause',
@@ -2865,29 +2925,287 @@ window.__ModuleLoader__.load({
             h('button', { type: 'button', className: 'hive-btn hive-remove', disabled: busy, onClick: confirm }, busy ? t('deletingSpace') : t('confirmRemove')))))
     }
 
-    function ManagerChat({ t, space, callRemote, openSession }) {
+    function ManagerChat({ t, space, callRemote, refresh, openSession, unarchiveSession }) {
       const [opening, setOpening] = useState(false)
       const [error, setError] = useState(null)
+      const [archived, setArchived] = useState(null)
+      const [restoring, setRestoring] = useState(false)
+      const [creating, setCreating] = useState(false)
+      const [confirmTarget, setConfirmTarget] = useState(null)
+      const [feedback, setFeedback] = useState(null)
+      const seqRef = useRef(0)
+      const busyRef = useRef(false)
+      const aliveRef = useRef(true)
+      const spaceIdRef = useRef(space.id)
+      const prevSpaceIdRef = useRef(space.id)
+      const spaceChanged = prevSpaceIdRef.current !== space.id
+      spaceIdRef.current = space.id
+      useEffect(() => {
+        aliveRef.current = true
+        return () => {
+          aliveRef.current = false
+          seqRef.current += 1
+          busyRef.current = false
+        }
+      }, [])
+      useEffect(() => {
+        if (prevSpaceIdRef.current !== space.id) {
+          prevSpaceIdRef.current = space.id
+          seqRef.current += 1
+          busyRef.current = false
+          setOpening(false)
+          setRestoring(false)
+          setCreating(false)
+          setConfirmTarget(null)
+          setArchived(null)
+          setError(null)
+          setFeedback(null)
+        }
+        return () => {
+          seqRef.current += 1
+        }
+      }, [space.id])
       const repo = space.multiRepoMode ? space.coordinationRepo : space.repo
       const info = space.managerChat
+      const canUnarchive = typeof unarchiveSession === 'function'
+      const busy = !spaceChanged && (opening || restoring || creating)
+      const activeConfirm = !spaceChanged && confirmTarget && confirmTarget.spaceId === space.id ? confirmTarget : null
+      const activeArchived = !spaceChanged ? archived : null
+      const activeError = !spaceChanged ? error : null
+      const activeFeedback = !spaceChanged ? feedback : null
+      const beginRequest = () => {
+        if (!repo || busyRef.current || busy) return null
+        busyRef.current = true
+        const seq = ++seqRef.current
+        const reqSpaceId = space.id
+        return {
+          seq,
+          spaceId: reqSpaceId,
+          isCurrent: () => aliveRef.current && seqRef.current === seq && spaceIdRef.current === reqSpaceId,
+        }
+      }
+      const endRequest = req => {
+        if (aliveRef.current && seqRef.current === req.seq) {
+          busyRef.current = false
+          setOpening(false)
+          setRestoring(false)
+          setCreating(false)
+        }
+      }
+      const recordError = err => {
+        if (err?.code === 'hive/manager-archived') {
+          const sessionId = typeof err?.details?.sessionId === 'string' && err.details.sessionId.trim() ? err.details.sessionId : null
+          const workspaceId = typeof err?.details?.workspaceId === 'string' && err.details.workspaceId.trim() ? err.details.workspaceId : null
+          const bindingOk = Boolean(sessionId && workspaceId && repo?.workspaceId && workspaceId === repo.workspaceId)
+          const claimOk = !info?.sessionId || info.sessionId === sessionId
+          setArchived(bindingOk && claimOk ? { sessionId, workspaceId } : null)
+        } else {
+          setArchived(null)
+        }
+        setError(err?.message || t('unarchiveManagerFailed'))
+      }
       const open = async () => {
+        const req = beginRequest()
+        if (!req) return
+        setOpening(true)
+        setConfirmTarget(null)
+        setError(null)
+        setFeedback(null)
+        try {
+          const { sessionId } = await callRemote('managerChat', { spaceId: req.spaceId })
+          if (!req.isCurrent()) return
+          setArchived(null)
+          await openSession(sessionId)
+        } catch (err) { if (req.isCurrent()) recordError(err) } finally { endRequest(req) }
+      }
+      const restore = async () => {
+        if (!activeArchived || !canUnarchive) return
+        const target = activeArchived
+        const bindingOk = Boolean(repo?.workspaceId && target.workspaceId === repo.workspaceId)
+        const claimOk = !info?.sessionId || info.sessionId === target.sessionId
+        if (!bindingOk || !claimOk) {
+          setArchived(null)
+          setError(t('managerBindingChanged'))
+          return
+        }
+        const req = beginRequest()
+        if (!req) return
+        setOpening(true)
+        setRestoring(true)
+        setConfirmTarget(null)
+        setError(null)
+        setFeedback(null)
+        try {
+          await unarchiveSession(target.sessionId)
+          if (!req.isCurrent()) return
+          const reopened = await callRemote('managerChat', { spaceId: req.spaceId })
+          if (!req.isCurrent()) return
+          if (reopened?.sessionId !== target.sessionId) {
+            setArchived(null)
+            setError(t('managerBindingChanged'))
+            return
+          }
+          setArchived(null)
+          await openSession(reopened.sessionId)
+        } catch (err) {
+          if (!req.isCurrent()) return
+          if (err?.code === 'hive/manager-archived') {
+            const sameTarget = err?.details?.sessionId === target.sessionId && err?.details?.workspaceId === target.workspaceId
+            recordError(err)
+            setError(sameTarget ? t('unarchiveManagerFailed') : t('managerBindingChanged'))
+          } else {
+            setError(err?.message || t('unarchiveManagerFailed'))
+          }
+        } finally { endRequest(req) }
+      }
+      const requestNew = () => {
+        if (!repo || busyRef.current || busy) return
+        const expectedSessionId = typeof info?.sessionId === 'string' && info.sessionId.trim() ? info.sessionId : ''
+        setConfirmTarget({ spaceId: space.id, expectedSessionId })
+        setFeedback(null)
+      }
+      const cancelNew = () => {
+        if (busyRef.current || busy) return
+        setConfirmTarget(null)
+      }
+      const openCreated = async (targetSessionId) => {
+        if (!targetSessionId) return
+        const req = beginRequest()
+        if (!req) return
+        const wasBriefPending = activeFeedback?.sessionId === targetSessionId && activeFeedback.briefPending === true
+        const wasRefreshFailed = activeFeedback?.sessionId === targetSessionId && activeFeedback.refreshFailed === true
         setOpening(true)
         setError(null)
         try {
-          const { sessionId } = await callRemote('managerChat', { spaceId: space.id })
-          await openSession(sessionId)
-        } catch (err) { setError(err.message) } finally { setOpening(false) }
+          if (typeof openSession !== 'function') throw new Error('')
+          await openSession(targetSessionId)
+        } catch (err) {
+          if (!req.isCurrent()) return
+          const detail = err?.message ? ' (' + err.message + ')' : ''
+          const parts = [t('newManagerChatNavFailed').replace('{id}', targetSessionId) + detail]
+          if (wasBriefPending) parts.push(t('newManagerChatBriefPending'))
+          if (wasRefreshFailed) parts.push(t('newManagerChatRefreshFailed'))
+          setFeedback({
+            role: 'alert',
+            tone: 'warn',
+            message: parts.join(' '),
+            sessionId: targetSessionId,
+            briefPending: wasBriefPending,
+            refreshFailed: wasRefreshFailed,
+          })
+        } finally { endRequest(req) }
+      }
+      const confirmCreate = async () => {
+        if (!activeConfirm) return
+        const req = beginRequest()
+        if (!req) return
+        const expectedSessionId = activeConfirm.expectedSessionId
+        setCreating(true)
+        setFeedback(null)
+        try {
+          const result = await callRemote('newManagerChat', { spaceId: req.spaceId, expectedSessionId })
+          if (!req.isCurrent()) return
+          const newSessionId = typeof result?.sessionId === 'string' && result.sessionId.trim() ? result.sessionId : null
+          if (!newSessionId) {
+            setConfirmTarget(null)
+            setFeedback({ role: 'alert', tone: 'error', message: t('newManagerChatInvalidResult') })
+            return
+          }
+          setConfirmTarget(null)
+          setArchived(null)
+          setError(null)
+          const briefPending = result.briefPending === true
+          let refreshFailed = false
+          if (typeof refresh === 'function') {
+            try { await refresh() } catch { refreshFailed = true }
+          }
+          if (!req.isCurrent()) return
+          if (briefPending) {
+            const parts = [t('newManagerChatCreated').replace('{id}', newSessionId), t('newManagerChatBriefPending')]
+            if (refreshFailed) parts.push(t('newManagerChatRefreshFailed'))
+            setFeedback({
+              role: 'alert',
+              tone: 'warn',
+              message: parts.join(' '),
+              sessionId: newSessionId,
+              briefPending: true,
+              refreshFailed,
+            })
+            return
+          }
+          let navFailed = false
+          let navDetail = ''
+          if (typeof openSession !== 'function') {
+            navFailed = true
+          } else {
+            try { await openSession(newSessionId) } catch (err) {
+              navFailed = true
+              navDetail = err?.message ? ' (' + err.message + ')' : ''
+            }
+          }
+          if (!req.isCurrent()) return
+          if (navFailed) {
+            const parts = [t('newManagerChatNavFailed').replace('{id}', newSessionId) + navDetail]
+            if (refreshFailed) parts.push(t('newManagerChatRefreshFailed'))
+            setFeedback({
+              role: 'alert',
+              tone: 'warn',
+              message: parts.join(' '),
+              sessionId: newSessionId,
+              briefPending: false,
+              refreshFailed,
+            })
+          } else if (refreshFailed) {
+            setFeedback({ role: 'status', tone: 'warn', message: t('newManagerChatRefreshFailed') })
+          } else {
+            setFeedback({ role: 'status', tone: 'notice', message: t('newManagerChatCreated').replace('{id}', newSessionId) })
+          }
+        } catch (err) {
+          if (!req.isCurrent()) return
+          setConfirmTarget(null)
+          setFeedback({ role: 'alert', tone: 'error', message: err?.message || t('newManagerChatFailed') })
+        } finally { endRequest(req) }
       }
       return h('section', { className: 'hive-card' },
         h('div', { className: 'hive-card-head' },
           h('div', null, h('h2', { className: 'hive-card-title' }, `🐝 ${space.name} · ${t('managerTitle')}`),
-            h('p', { className: 'hive-card-desc' }, !repo ? t('bindManager') : info?.sessionId
+            h('p', { className: 'hive-card-desc' }, !repo ? t('bindManager') : activeArchived ? t('managerArchivedStatus') : info?.sessionId
               ? [info.status || t('managerReady'), info.model].filter(Boolean).join(' · ') : t('newManager'))),
-          h('button', { type: 'button', className: 'hive-btn hive-btn-primary', disabled: !repo || opening, onClick: open }, t(opening ? 'openingManager' : 'chatManager'))),
-        error ? h('p', { role: 'alert' }, error) : null)
+          h('div', { className: 'hive-actions' },
+            h('button', { type: 'button', className: 'hive-btn hive-btn-primary', disabled: !repo || busy, onClick: open }, t(!spaceChanged && opening && !restoring ? 'openingManager' : 'chatManager')),
+            h('button', { type: 'button', className: 'hive-btn', disabled: !repo || busy, onClick: requestNew }, t(!spaceChanged && creating ? 'creatingNewManager' : 'newManagerChat')))),
+        activeConfirm ? h('div', { className: 'hive-warn-box', style: { marginTop: 10 } },
+          h('p', { className: 'hive-card-desc', style: { margin: 0, color: 'inherit' } }, t('newManagerChatConfirmHint')),
+          h('div', { className: 'hive-actions', style: { marginTop: 8 } },
+            h('button', { type: 'button', className: 'hive-btn hive-btn-primary hive-btn-sm', disabled: busy, onClick: confirmCreate }, t(!spaceChanged && creating ? 'creatingNewManager' : 'confirmNewManagerChat')),
+            h('button', { type: 'button', className: 'hive-btn hive-btn-sm', disabled: busy, onClick: cancelNew }, t('cancel')))) : null,
+        activeFeedback ? (activeFeedback.sessionId
+          ? h('div', {
+            role: activeFeedback.role,
+            className: 'hive-warn-box',
+            style: { marginTop: 10 },
+          },
+            h('p', { className: 'hive-card-desc', style: { margin: 0, color: 'inherit' } }, activeFeedback.message),
+            h('div', { className: 'hive-actions', style: { marginTop: 8 } },
+              h('button', {
+                type: 'button',
+                className: 'hive-btn hive-btn-primary hive-btn-sm',
+                disabled: busy,
+                onClick: () => openCreated(activeFeedback.sessionId),
+              }, t(!spaceChanged && opening && !restoring ? 'openingManager' : 'openNewManagerChat'))))
+          : h('p', {
+            role: activeFeedback.role,
+            className: activeFeedback.tone === 'error' ? 'hive-error' : activeFeedback.tone === 'warn' ? 'hive-warn-box' : 'hive-notice',
+            style: { marginTop: 10 },
+          }, activeFeedback.message)) : null,
+        activeError ? h('div', { role: 'alert', className: 'hive-actions', style: { marginTop: 10 } },
+          h('span', { className: 'hive-card-desc', style: { margin: 0 } }, activeError),
+          activeArchived && canUnarchive
+            ? h('button', { type: 'button', className: 'hive-btn', disabled: busy, onClick: restore }, t(!spaceChanged && restoring ? 'unarchivingManager' : 'unarchiveManager'))
+            : null) : null)
     }
 
-    function SpaceDetail({ t, space, snapshot, callRemote, refresh, notify, openSession, startConsult }) {
+    function SpaceDetail({ t, space, snapshot, callRemote, refresh, notify, openSession, unarchiveSession, startConsult }) {
       const [busy, setBusy] = useState(false)
       const [adding, setAdding] = useState(false)
       const [notice, setNotice] = useState(null)
@@ -2902,7 +3220,7 @@ window.__ModuleLoader__.load({
         } finally { setBusy(false) }
       }
       return h('div', { className: 'hive-detail' },
-        h(ManagerChat, { t, space, callRemote, openSession }),
+        h(ManagerChat, { t, space, callRemote, refresh, openSession, unarchiveSession }),
         notice ? h('p', { className: 'hive-notice', role: 'status' }, notice) : null,
         h(SpaceInfoForm, { key: space.id, t, space, options: snapshot.options, busy, onSave: args => run('updateSpace', args, t('savedSpace')) }),
         space.multiRepoMode && !space.coordinationRepo
@@ -2936,7 +3254,7 @@ window.__ModuleLoader__.load({
         } }))
     }
 
-    function SpacesPage({ t, callRemote, openSession, startConsult }) {
+    function SpacesPage({ t, callRemote, openSession, unarchiveSession, startConsult }) {
       const [snapshot, setSnapshot] = useState(null)
       const [selectedId, setSelectedId] = useState(null)
       const [creating, setCreating] = useState(false)
@@ -2988,7 +3306,7 @@ window.__ModuleLoader__.load({
                   setNotice(t('created'))
                 } finally { setBusy(false) }
               },
-            }) : selected ? h(SpaceDetail, { key: selected.id, t, space: selected, snapshot, callRemote, refresh, notify: setNotice, openSession, startConsult }) : h('div', { className: 'hive-panel hive-empty' }, t('emptyDetail'))
+            }) : selected ? h(SpaceDetail, { key: selected.id, t, space: selected, snapshot, callRemote, refresh, notify: setNotice, openSession, unarchiveSession, startConsult }) : h('div', { className: 'hive-panel hive-empty' }, t('emptyDetail'))
             ) : null)
     }
 
@@ -4962,8 +5280,15 @@ window.__ModuleLoader__.load({
         checked && h('p', null, t('schedCheck', { ...data, time: new Date(data.checkedAt).toLocaleString() })))
       return h('section', { className: 'hive-card', 'aria-label': t('schedTitle') },
         h('h2', { className: 'hive-card-title', 'aria-live': 'polite' }, t('schedTitle'), ' · ',
-          t(!data ? 'loadingBoard' : active ? 'schedOn' : checked ? 'schedChecked' : 'schedOff')),
+          t(!data ? 'loadingBoard' : active ? 'schedOn' : checked ? 'schedChecked' : data.reason === 'plugin-loaded' ? 'schedLoading' : 'schedOff')),
         summary,
+        checked && data.entries?.length > 0 && h('details', null,
+          h('summary', null, t('schedDetails')),
+          h('ul', null, ...data.entries.map(entry => {
+            const status = { running: 'schedRunning', queued: 'schedQueued', idle: 'schedIdle', 'waiting-input': 'schedWaiting' }[entry.nativeStatus]
+            return h('li', { key: entry.issueKey }, entry.issueKey, ' · ', t(status ?? 'schedUnverified'),
+              status && entry.unverified ? ' · ' + t('schedUnverified') : null)
+          }))),
         error && h('p', { className: 'hive-error', role: 'alert' }, error),
         h('div', { className: 'hive-actions' },
           error && h('button', { type: 'button', className: 'hive-btn', disabled: busy, onClick: load }, t('retry')),
@@ -4978,7 +5303,102 @@ window.__ModuleLoader__.load({
             h('button', { type: 'button', className: 'hive-btn hive-btn-primary', disabled: busy, onClick: () => { dialog.current.close(); change(active ? 'pause' : 'resume') } }, t(active ? 'schedPauseConfirm' : 'schedResumeConfirm')))))
     }
 
-    function SettingsPage({ t, callRemote }) {
+    // Match the canonical binding identity used by Hive's native configuration tool.
+    function modelRepositoryKey(repo) {
+      const remote = repo.remote
+      if (!remote?.host || !remote.owner || !remote.repo) return `workspace:${repo.workspaceId}`
+      const host = remote.host.toLowerCase()
+      const name = `${remote.owner}/${remote.repo}`
+      return `${host}/${host === 'github.com' ? name.toLowerCase() : name}`
+    }
+
+    function ModelSettingsSection({ t, payload, startModelDraft, copyModelDraft }) {
+      const [workspace, setWorkspace] = useState('')
+      const [scope, setScope] = useState('global')
+      const [role, setRole] = useState('')
+      const [action, setAction] = useState('set')
+      const [route, setRoute] = useState('')
+      const [effort, setEffort] = useState('')
+      const [feedback, setFeedback] = useState(null)
+      const bindings = (payload?.spaces ?? []).flatMap(space => repoListOf(space).map(repo => ({
+        id: JSON.stringify([space.id, repo.workspaceId]), repo, space,
+      })))
+      const workspaces = bindings.filter(({ repo }) => repo.workspaceId)
+      const selected = workspaces.find(item => item.id === workspace) ?? workspaces[0]
+      const roles = payload?.models?.roles ?? []
+      const selectedRole = roles.find(item => item.role === role) ?? roles[0]
+      const catalog = payload?.catalog ?? []
+      const model = catalog.find(item => `${item.provider}/${item.id}` === route)
+      const efforts = model?.reasoningEfforts ?? []
+      const selectedEffort = efforts.includes(effort) ? effort : ''
+      const isRepository = scope === 'repository'
+      const followsGlobal = isRepository && action === 'follow'
+      let draft = ''
+      if (selected && selectedRole && (model || followsGlobal)) {
+        const clauses = [`角色 ${selectedRole.label ?? selectedRole.role}`, `范围 ${isRepository ? '本仓' : '全局'}`]
+        if (isRepository && bindings.length > 1) clauses.push(`仓库 ${modelRepositoryKey(selected.repo)}`)
+        if (followsGlobal) clauses.push('跟随全局')
+        else {
+          clauses.push(`模型 ${route}`)
+          if (selectedEffort) clauses.push(`强度 ${selectedEffort}`)
+        }
+        draft = clauses.join(' · ')
+      }
+      const select = (label, value, update, options) =>
+        h('div', { className: 'hive-field' },
+          h('label', { className: 'hive-label', htmlFor: label }, t(label)),
+          h('select', { id: label, className: 'hive-select', value, onChange: e => { setFeedback(null); update(e.target.value) } }, options))
+      const option = (value, label) => h('option', { key: value, value }, label)
+      const openDraft = () => {
+        try {
+          if (startModelDraft?.(selected.repo.workspaceId, draft) === false || !startModelDraft) setFeedback('modelSettingsOpenFailed')
+        } catch { setFeedback('modelSettingsOpenFailed') }
+      }
+      const copyDraft = async () => {
+        try {
+          await copyModelDraft(draft)
+          setFeedback('modelSettingsCopied')
+        } catch { setFeedback('modelSettingsCopyFailed') }
+      }
+      return h('section', { className: 'hive-card' },
+        h('h3', { className: 'hive-card-title' }, t('modelSettingsTitle')),
+        h('p', { className: 'hive-card-desc' }, t('modelSettingsHelp')),
+        payload === undefined ? h('p', { role: 'status' }, t('wizLoading')) : null,
+        payload === null || (payload && !selectedRole) ? h('p', { role: 'status' }, t('modelSettingsLoadFailed')) : null,
+        payload && !workspaces.length ? h('p', { role: 'status' }, t('modelSettingsNoWorkspaces')) : null,
+        payload && !catalog.length && !followsGlobal ? h('p', { role: 'status' }, t('modelSettingsCatalogUnavailable')) : null,
+        selected && selectedRole ? h('div', { className: 'hive-form' },
+          select('modelSettingsWorkspace', selected.id, setWorkspace, workspaces.map(({ id, repo, space }) => {
+            const name = repo.remote?.owner && repo.remote?.repo ? `${repo.remote.owner}/${repo.remote.repo}` : (repo.displayName ?? repo.repoName ?? repo.workspaceId)
+            return option(id, `${space.name ?? space.id} · ${name}`)
+          })),
+          select('modelSettingsScope', scope, setScope, [option('global', t('modelSettingsGlobal')), option('repository', t('modelSettingsRepository'))]),
+          select('modelSettingsRole', selectedRole.role, setRole, roles.map(item => option(item.role, item.label ?? item.role))),
+          isRepository ? select('modelSettingsAction', action, setAction, [option('set', t('modelSettingsSet')), option('follow', t('modelSettingsFollow'))]) : null,
+          !followsGlobal && catalog.length ? select('modelSettingsModel', route, value => { setRoute(value); setEffort('') }, [
+            option('', t('modelSettingsChooseModel')),
+            ...catalog.map(item => {
+              const id = `${item.provider}/${item.id}`
+              return option(id, item.name && item.name !== item.id ? `${item.name} (${id})` : id)
+            }),
+          ]) : null,
+          !followsGlobal && efforts.length ? select('modelSettingsEffort', selectedEffort, setEffort, [option('', t('modelSettingsDefaultEffort')), ...efforts.map(value => option(value, value))]) : null,
+          draft ? h('div', { className: 'hive-field' },
+            h('label', { className: 'hive-label', htmlFor: 'modelSettingsDraft' }, t('modelSettingsDraft')),
+            h('textarea', { id: 'modelSettingsDraft', className: 'hive-input', value: draft, readOnly: true, rows: 3 }),
+            h('div', { className: 'hive-owner-actions' },
+              h('button', { id: 'modelSettingsOpen', type: 'button', className: 'hive-btn hive-btn-primary', onClick: openDraft }, t('modelSettingsOpen')),
+              h('button', { id: 'modelSettingsCopy', type: 'button', className: 'hive-btn', onClick: copyDraft }, t('modelSettingsCopy')))) : null,
+          feedback ? h('p', { role: 'status', className: 'hive-meta' }, t(feedback)) : null) : null)
+    }
+
+    function SettingsPage({ t, callRemote, startModelDraft, copyModelDraft }) {
+      const [modelPayload, setModelPayload] = useState(undefined)
+      useEffect(() => {
+        let live = true
+        callRemote('onboarding', {}).then(payload => { if (live) setModelPayload(payload) }, () => { if (live) setModelPayload(null) })
+        return () => { live = false }
+      }, [callRemote])
       const [refresh, setRefresh] = useState(0)
       const [state, setState] = useState(null)
       const [error, setError] = useState(null)
@@ -5085,6 +5505,7 @@ window.__ModuleLoader__.load({
               h('button', { type: 'button', className: 'hive-btn hive-btn-primary', disabled: busy || invalidReviewCustom, onClick: () => run('setReviewCapacityOverride', { value: reviewChosenValue() }, '本轮审查与仲裁名额已应用') }, '仅本轮应用'),
               h('button', { type: 'button', className: 'hive-btn', disabled: busy || invalidReviewCustom, onClick: () => run('setReviewCapacityDefault', { value: reviewChosenValue() }, '审查与仲裁默认名额已保存') }, '保存为默认'),
               h('button', { type: 'button', className: 'hive-btn', disabled: busy || state.review?.overrideCapacity == null, onClick: () => run('setReviewCapacityOverride', { value: null }, '已清除本轮的审查与仲裁覆盖') }, '清除本轮覆盖'))))) : null,
+        h(ModelSettingsSection, { t, payload: modelPayload, startModelDraft, copyModelDraft }),
         h(CapabilitiesPage, { t, callRemote }))
     }
 
@@ -5403,7 +5824,7 @@ window.__ModuleLoader__.load({
         let cancelled = false
         setTargetsLoading(true)
         setTargetsError(null)
-        callRemote('inspectionTargets', { input: {} }).then(value => {
+        callRemote('inspectionTargets', {}).then(value => {
           if (cancelled) return
           setTargets(value && typeof value === 'object' ? value : { available: false, targets: [], settings: null })
           setTargetsLoading(false)
@@ -5629,7 +6050,7 @@ window.__ModuleLoader__.load({
     }
     const HIVE_TABS = [['board', 'navBoard'], ['inbox', 'navInbox'], ['inspections', 'navInspections'], ['automation', 'navAutomation'], ['spaces', 'navSpaces'], ['settings', 'navSettings']]
 
-    function HivePanel({ t, callRemote, openSession, startConsult, discuss, statusStore, handoffUnclaimed, prepareDraft, continueInspection, entryClicks }) {
+    function HivePanel({ t, callRemote, openSession, unarchiveSession, startConsult, discuss, statusStore, handoffUnclaimed, prepareDraft, continueInspection, entryClicks, startModelDraft, copyModelDraft }) {
       const [tab, setTab] = useState('board')
       // undefined = loading, null = failed (board opens), object = onboarding payload.
       const [onboarding, setOnboarding] = useState(undefined)
@@ -5711,8 +6132,8 @@ window.__ModuleLoader__.load({
                       : tab === 'inbox' ? h(InboxPage, { t, callRemote, locateTask, openSession, discuss, prepareDraft })
                       : tab === 'inspections' ? h(InspectionHistoryPage, { t, callRemote, openSession, continueInspection })
                       : tab === 'automation' ? h(AutomationPage, { t, callRemote })
-                      : tab === 'spaces' ? h(SpacesPage, { t, callRemote, openSession, startConsult })
-                      : h(SettingsPage, { t, callRemote })),
+                      : tab === 'spaces' ? h(SpacesPage, { t, callRemote, openSession, unarchiveSession, startConsult })
+                      : h(SettingsPage, { t, callRemote, startModelDraft, copyModelDraft })),
                   wizardVisible && wizardMinimized
                     ? h('div', { className: 'hive-wizard-chip' },
                         h('button', { type: 'button', className: 'hive-btn hive-btn-primary', onClick: restoreWizard }, t('wizResume')))
@@ -5743,6 +6164,7 @@ window.__ModuleLoader__.load({
           if (!result?.ok) {
             const err = new Error(result?.error?.message ?? 'hive/' + method + ' failed')
             err.code = result?.error?.code
+            if (result?.error?.details !== undefined) err.details = result.error.details
             throw err
           }
           return result.value
@@ -5750,6 +6172,18 @@ window.__ModuleLoader__.load({
         const openSession = (sessionId) => {
           const nav = ctx.get('uiWorkspace')
           if (nav?.openSession) return nav.openSession(sessionId)
+        }
+        const startModelDraft = (workspaceId, prompt) => {
+          const nav = ctx.get('uiWorkspace')
+          if (!nav?.startSession) return false
+          nav.startSession(workspaceId, { prompt, whenDraftExists: 'keep' })
+          return true
+        }
+        const copyModelDraft = text => navigator.clipboard.writeText(text)
+        const unarchiveSession = (sessionId) => {
+          const nav = ctx.get('uiWorkspace')
+          if (typeof nav?.unarchiveSession !== 'function') return Promise.reject(new Error(t('unarchiveUnavailable')))
+          return nav.unarchiveSession(sessionId)
         }
         const startConsult = (workspaceId, repoName) => {
           const nav = ctx.get('uiWorkspace')
@@ -5920,7 +6354,7 @@ window.__ModuleLoader__.load({
           ctx.effect(() => ctx.on('connection/reset', () => statusStore.kick()), 'ghost-hive: refresh on reconnect')
         }
         ctx.effect(() => ctx.slots.inject('main', () => ctx.slots.register({
-          name: 'main', key: PANEL_ID, locale: NS, inject: () => ({ t, callRemote, openSession, startConsult, discuss: discussWithManager, statusStore, handoffUnclaimed, prepareDraft, continueInspection, entryClicks }),
+          name: 'main', key: PANEL_ID, locale: NS, inject: () => ({ t, callRemote, openSession, unarchiveSession: typeof ctx.get('uiWorkspace')?.unarchiveSession === 'function' ? unarchiveSession : undefined, startConsult, discuss: discussWithManager, statusStore, handoffUnclaimed, prepareDraft, continueInspection, entryClicks, startModelDraft, copyModelDraft }),
         }, HivePanel)), 'ghost-hive: main panel')
         ctx.effect(() => ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
           name: 'sidebar.panellist', id: PANEL_ID, order: 20, label: () => t('panel'), locale: NS,

@@ -1,3 +1,4 @@
+import { resumeManagement } from './resume-management.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -8,7 +9,6 @@ import { getHostEntry } from '../plugin/dsh-ghost-hive/lib/host-registry.js'
 import { createSupervisionService } from '../plugin/dsh-ghost-hive/lib/supervision-service.js'
 import { createDiagnosisService } from '../plugin/dsh-ghost-hive/lib/diagnosis.js'
 import { buildManagedSupervisionTarget } from '../plugin/dsh-ghost-hive/lib/supervision-session.js'
-import { resumeFixture } from '../scripts/hive-supervis-probe/resume-fixture.mjs'
 import { explicitSupervisionAnomalies } from '../plugin/dsh-ghost-hive/lib/supervisor.js'
 
 const REPO = 'github.com/acme-org/service'
@@ -448,10 +448,11 @@ function bootProduction(t, configExtra = {}, reuse = null) {
       fs.rmSync(root, { recursive: true, force: true })
     })
   }
+  let lifecycleTool
   const effects = []
   const noop = () => {}
   const stubs = {
-    tools: { register: noop }, commands: { register: noop }, userQuestions: {},
+    tools: { register: tool => { if (tool.name === 'hive_lifecycle') lifecycleTool = tool } }, commands: { register: noop }, userQuestions: {},
     logger: { info: noop, warn: noop, error: noop, debug: noop },
     workspaceRegistry: host.registry, sessionController: host.controller, sessions: host.services.sessions, agents: host.agents,
     permissionPresets: host.services.permissionPresets, compaction: host.services.compaction, llm: {}, jobs: {}, subagents: {},
@@ -476,11 +477,25 @@ function bootProduction(t, configExtra = {}, reuse = null) {
   const attach = fx => {
     fx.record.spaceId = fx.intake.spaceId = space.id
     host.addWorkspace(fx.workspace)
+    if (!entry.store.getSpace(space.id).repo) {
+      entry.store.bindWorkspace({
+        spaceId: space.id, workspace: fx.workspace,
+        repoFacts: {
+          gitRoot: fx.targetPath, repoName: 'service',
+          remote: { name: 'origin', url: path.join(root, 'origin.git'), host: 'github.com', owner: 'acme-org', repo: 'service' },
+          devBranch: { name: 'dev', source: 'remote', ref: 'refs/remotes/origin/dev', remote: 'origin' },
+          account: { status: 'verified', login: 'alice', host: 'github.com' },
+        },
+      })
+      entry.store.setManagerSession({ spaceId: space.id, sessionId: 'manager-session' })
+      fx.workspace.sessionIds.push('manager-session')
+    }
     host.addSession(fx.record.sessionId, fx.workspace)
     entry.worktreeStore.register({ spaceId: space.id, repoKey: fx.record.repoKey, repoIdentity: fx.targetPath, number: fx.record.number, path: fx.targetPath, branch: fx.record.branch, baseRef: 'main', baseCommit: fx.record.baseCommit })
     entry.worktreeStore.update(entry.worktreeStore.getByIssue(fx.record.repoKey, fx.record.number).id, item => { item.initialization = { status: 'done' } })
   }
-  return { root, host, entry, attach }
+  const resume = () => resumeManagement(lifecycleTool, 'manager-session', entry.store.getSpace(space.id).repo.workspacePath)
+  return { root, host, entry, attach, resume }
 }
 
 test('production entry: active close hands clear anomaly directly to independent Sol, pause not auto-handled, resume/restart deduplicated', async t => {
@@ -490,6 +505,7 @@ test('production entry: active close hands clear anomaly directly to independent
   })
   const fx = buildTargetFixture(boot.root, { number: 71, anomaly: true })
   boot.attach(fx)
+  await boot.resume()
   assert.equal(boot.entry.supervision.status().status, 'disabled')
 
   boot.entry.capacityService.pause()
@@ -518,7 +534,7 @@ test('production entry: active close hands clear anomaly directly to independent
   }, { root: boot.root, host: boot.host })
   const frozen = await reboot.entry.supervision.scan('fallback', { tasks: [fx.task] })
   assert.equal(frozen.skipped, 'overall-paused')
-  await resumeFixture(reboot.entry.lifecycle)
+  await reboot.resume()
   const afterRestart = await reboot.entry.supervision.scan('fallback', { tasks: [fx.task] })
   assert.equal(afterRestart.checked[0].diagnosis.deduplicated, true)
   assert.equal(countPrompts(boot.host.calls, '[HIVE-DIAGNOSIS]'), 1)
@@ -537,6 +553,7 @@ test('production entry: accidental offline hands only clear anomaly to Sol, Sol 
   const good = buildTargetFixture(boot.root, { number: 82, anomaly: false })
   boot.attach(bad)
   boot.attach(good)
+  await boot.resume()
 
   boot.host.setSupervisionResponder(async () => ({ throwError: Object.assign(new Error('local model offline'), { code: 'NO_ADAPTER' }) }))
   const first = await boot.entry.supervision.scan('manual', { tasks: [bad.task, good.task] })
@@ -569,6 +586,7 @@ test('production entry: ordinary deviation correction reaches the original execu
   })
   const fx = buildTargetFixture(boot.root, { number: 91, anomaly: false })
   boot.attach(fx)
+  await boot.resume()
   boot.host.setSupervisionResponder(async () => ({ reply: 'VERDICT=deviation\nEVIDENCE=read src/feature.js\nFINDING=REQ-001 still lacks test evidence.' }))
 
   boot.entry.capacityService.pause()
@@ -617,6 +635,7 @@ test('production entry: complex deviation records real Sol prompt/turn/read rece
   })
   const fx = buildTargetFixture(boot.root, { number: 92, anomaly: false })
   boot.attach(fx)
+  await boot.resume()
   const original = fs.readFileSync(path.join(fx.targetPath, 'src/feature.js'), 'utf8')
   boot.host.setSupervisionResponder(async () => ({ reply: 'VERDICT=deviation\nEVIDENCE=read src/feature.js\nFINDING=REQ-001 still lacks test evidence.\nFINDING=REQ-002 error handling is absent.' }))
 
@@ -673,16 +692,8 @@ test('production entry: completed no-solution escalates to the registered owner 
   })
   const fx = buildTargetFixture(boot.root, { number: 93, anomaly: false })
   boot.attach(fx)
+  await boot.resume()
   const space = boot.entry.store.listSpaces()[0]
-  boot.entry.store.bindWorkspace({
-    spaceId: space.id, workspace: fx.workspace,
-    repoFacts: {
-      gitRoot: fx.targetPath, repoName: 'service',
-      remote: { name: 'origin', url: 'https://github.com/acme-org/service.git', host: 'github.com', owner: 'acme-org', repo: 'service' },
-      devBranch: { name: 'dev', source: 'remote', ref: 'refs/remotes/origin/dev', remote: 'origin' },
-      account: { status: 'verified', login: 'alice', host: 'github.com' },
-    },
-  })
   boot.entry.store.setOwnerSession({ spaceId: space.id, sessionId: 'owner-session', workspaceId: fx.workspace.id })
   boot.host.addSession('owner-session', fx.workspace)
   boot.host.setSupervisionResponder(async () => ({ reply: 'VERDICT=deviation\nEVIDENCE=read src/feature.js\nFINDING=REQ-001 still lacks test evidence.\nFINDING=REQ-002 error handling is absent.' }))
@@ -726,7 +737,7 @@ test('production entry: completed no-solution escalates to the registered owner 
     supervisorTimeoutMs: 1500, diagnosisTimeoutMs: 1500,
     diagnosisProvider: SOL_SELECTION.provider, diagnosisModel: SOL_SELECTION.model,
   }, { root: boot.root, host: boot.host })
-  await resumeFixture(reboot.entry.lifecycle)
+  await reboot.resume()
   const afterRestart = await reboot.entry.diagnosis.observeDeviation({ task: fx.task, result: repeatedResult, targetInput, review: null, intake: fx.intake })
   assert.equal(afterRestart.status, 'escalated')
   assert.equal(afterRestart.requestId, stored.id)

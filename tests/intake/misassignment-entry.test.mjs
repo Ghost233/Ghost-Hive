@@ -1,3 +1,4 @@
+import { resumeManagement } from '../resume-management.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -202,10 +203,11 @@ async function setupWorld({ policyForbiddenRepo = null, wrongAuthorization = nul
 
   const { apply } = await import(pluginUrl)
   let lastHost = null
-  const start = () => {
+  const start = async () => {
     const host = makeHost()
     lastHost = host
     apply(host.ctx, { stateDir: root, misassignmentExec: fakeExec })
+    await resumeManagement(host.captured.find(d => d.name === 'hive_lifecycle'), 'manager-sess', alpha.workspacePath)
     const tool = host.captured.find(d => d.name === 'hive_reassign_misassignment')
     assert.ok(tool, '真实入口必须注册 hive_reassign_misassignment')
     return { ...host, tool }
@@ -226,7 +228,7 @@ async function setupWorld({ policyForbiddenRepo = null, wrongAuthorization = nul
 test('203-A 负责人说明错派原因退回原单：理由绑定原单、原仓扣留不重派、其他就绪任务继续、确认门挡住、重启持久且幂等', async () => {
   const w = await setupWorld()
   try {
-    const { tool } = w.start()
+    const { tool } = await w.start()
     const wrongReason = '错派退回：本单属于 Gamma 仓同步协议改造，派给 Beta 仓属于错派'
     await assert.rejects(tool.execute({ reference: w.refs.root.key, action: 'report', issueKey: w.refs.wrong.key, reason: '   ' }, { agent: w.agentsByRole.betaOwner() }))
     await assert.rejects(tool.execute({ reference: w.refs.root.key, action: 'report', issueKey: w.refs.wrong.key, reason: wrongReason }, { agent: w.agentsByRole.gammaOwner() }), /负责人|归属|权限|OWNER|FORBIDDEN/i)
@@ -266,7 +268,7 @@ test('203-A 负责人说明错派原因退回原单：理由绑定原单、原�
     assert.ok(String(gateWrong.reason).includes(wrongReason))
     assert.ok(!gate.dispatchableIssueKeys.includes(w.refs.wrong.key))
 
-    const again = await w.start().tool.execute({ reference: w.refs.root.key, action: 'report', issueKey: w.refs.wrong.key, reason: wrongReason }, { agent: w.agentsByRole.betaOwner() })
+    const again = await (await w.start()).tool.execute({ reference: w.refs.root.key, action: 'report', issueKey: w.refs.wrong.key, reason: wrongReason }, { agent: w.agentsByRole.betaOwner() })
     assert.equal(again.returns[0].requestId, rec.requestId)
     plan = w.readRoot().plan
     assert.equal(plan.misassignmentReturns.length, 1, '重启后重复提交不新增重复退回记录')
@@ -277,9 +279,9 @@ test('203-A 负责人说明错派原因退回原单：理由绑定原单、原�
 test('203-B 同仓交现任负责人：默认 manual 策略仅未禁止不等于允许，需用户回合明确迁移指令；主管可核实、不建单不关单、幂等投递', async () => {
   const w = await setupWorld()
   try {
-    const reported = await w.start().tool.execute({ reference: w.refs.wrong.key, action: 'report', issueKey: w.refs.wrong.key, reason: '误派给了已离任的旧负责人会话，应由现任负责人处理' }, { agent: w.agentsByRole.betaOwner() })
+    const reported = await (await w.start()).tool.execute({ reference: w.refs.wrong.key, action: 'report', issueKey: w.refs.wrong.key, reason: '误派给了已离任的旧负责人会话，应由现任负责人处理' }, { agent: w.agentsByRole.betaOwner() })
     const requestId = reported.returns[0].requestId
-    const manager = w.start()
+    const manager = await w.start()
     await assert.rejects(manager.tool.execute({ reference: w.refs.root.key, action: 'reassign', requestId, resolution: { verified: true, inScope: true, reason: '主管核实' } }, { agent: w.agentsByRole.betaOwner() }))
     assert.equal(w.readRoot().plan.misassignmentReturns[0].status, 'pending-verification', '非主管核实不得生效')
 
@@ -318,7 +320,7 @@ test('203-B 同仓交现任负责人：默认 manual 策略仅未禁止不等于
 test('203-C 跨仓迁移建单与关闭各自核权：有建单权无关闭权时真实目标仓适配器建单、原单不关且原仓不重复执行，重启与重试不重复建单', async () => {
   const w = await setupWorld()
   try {
-    const host = w.start()
+    const host = await w.start()
     const reported = await host.tool.execute({ reference: w.refs.root.key, action: 'report', issueKey: w.refs.wrong.key, reason: '该需求属于 Gamma 同步协议，Beta 无对应模块', targetRepoKey: CF }, { agent: w.agentsByRole.betaOwner() })
     const requestId = reported.returns[0].requestId
 
@@ -359,7 +361,7 @@ test('203-C 跨仓迁移建单与关闭各自核权：有建单权无关闭权�
     assert.ok(host.prompts.some(p => p.sessionId === 'gamma-sess' && JSON.stringify(p).includes(newKey)), '目标仓现任负责人实际收到接手通知')
     assert.equal(w.readyKeys().includes(w.refs.normal.key) && w.readyKeys().includes(w.refs.other.key), true, '其他正常任务继续就绪')
 
-    await w.start().tool.execute({
+    await (await w.start()).tool.execute({
       reference: w.refs.root.key, action: 'reassign', requestId,
       resolution: { verified: true, inScope: true, targetRepoKey: C, reason: '主管核实确属 Gamma 范围，在原需求范围内迁往 Gamma' },
       createIssue: true, closeOriginal: true,
@@ -372,7 +374,7 @@ test('203-C 跨仓迁移建单与关闭各自核权：有建单权无关闭权�
 test('203-D 策略禁止迁移时迁移硬拒绝且不建单不关单；超权/无法判断/业务取舍/缺可信范围依据交用户且不修改范围', async () => {
   const w = await setupWorld({ policyForbiddenRepo: CF })
   try {
-    const host = w.start()
+    const host = await w.start()
     const r1 = await host.tool.execute({ reference: w.refs.root.key, action: 'report', issueKey: w.refs.wrong.key, reason: '派错仓', targetRepoKey: C }, { agent: w.agentsByRole.betaOwner() })
     const forbidden = await host.tool.execute({
       reference: w.refs.root.key, action: 'reassign', requestId: r1.returns[0].requestId,
@@ -389,7 +391,7 @@ test('203-D 策略禁止迁移时迁移硬拒绝且不建单不关单；超权/�
 
   const w2 = await setupWorld({ policyModeFull: true })
   try {
-    const host = w2.start()
+    const host = await w2.start()
     const r = await host.tool.execute({ reference: w2.refs.root.key, action: 'report', issueKey: w2.refs.wrong.key, reason: '派错仓，疑似涉及跨仓业务取舍', targetRepoKey: C }, { agent: w2.agentsByRole.betaOwner() })
     const beforeItems = w2.readRoot().plan.items.map(i => i.key).sort()
     const cases = [
@@ -416,7 +418,7 @@ test('203-D 策略禁止迁移时迁移硬拒绝且不建单不关单；超权/�
   // 迁移必须有两可信范围依据：原单不属于原计划授权范围（外部追加未授权）时，即使策略 full 也交用户，不迁移。
   const w3 = await setupWorld({ policyModeFull: true, wrongAuthorization: { inUserInstruction: false, registeredIntake: false, registeredStart: false, authorized: false, source: 'external-append' } })
   try {
-    const host = w3.start()
+    const host = await w3.start()
     const r = await host.tool.execute({ reference: w3.refs.root.key, action: 'report', issueKey: w3.refs.wrong.key, reason: '疑似错派但原单授权来源不明', targetRepoKey: C }, { agent: w3.agentsByRole.betaOwner() })
     const beforeItems = w3.readRoot().plan.items.map(i => i.key).sort()
     const out = await host.tool.execute({
@@ -438,7 +440,7 @@ test('203-D 策略禁止迁移时迁移硬拒绝且不建单不关单；超权/�
 test('203-E 主管核实非错派时撤销退回扣留并恢复原单，已 active 执行不重复派发', async () => {
   const w = await setupWorld()
   try {
-    const host = w.start()
+    const host = await w.start()
     const r = await host.tool.execute({ reference: w.refs.root.key, action: 'report', issueKey: w.refs.wrong.key, reason: '负责人误以为越界，申请退回' }, { agent: w.agentsByRole.betaOwner() })
     assert.equal(w.readRoot().plan.items.find(i => i.key === w.refs.wrong.key).queue.ready, false)
     const out = await host.tool.execute({
@@ -465,7 +467,11 @@ test('203-F 已确认单报退回后确认门仍拦截扣留项，且原仓已�
     const rawExec = JSON.parse(fs.readFileSync(path.join(w.rootDir, 'executions.json'), 'utf8'))
     rawExec.executions.find(e => e.issueKey === w.refs.wrong.key).status = 'active'
     fs.writeFileSync(path.join(w.rootDir, 'executions.json'), JSON.stringify(rawExec))
-    const host = w.start()
+    // Startup reconciliation also reads the active issue outside the misassignment adapter.
+    const originalPath = process.env.PATH
+    fs.writeFileSync(path.join(w.rootDir, 'gh'), '#!/bin/sh\nexit 1\n', { mode: 0o755 })
+    process.env.PATH = w.rootDir + path.delimiter + originalPath
+    const host = await w.start().finally(() => { process.env.PATH = originalPath })
     const reason = '跨仓错派，原仓虽已开始错误尝试但不得重复派单'
     const reported = await host.tool.execute({ reference: w.refs.root.key, action: 'report', issueKey: w.refs.wrong.key, reason }, { agent: w.agentsByRole.betaOwner() })
     assert.ok(reported.returns[0].duplicateExecutionAvoided.includes(w.refs.wrong.key))
@@ -495,7 +501,7 @@ test('203-F 已确认单报退回后确认门仍拦截扣留项，且原仓已�
 test('203-G 建单与关单双授权均满足时真实适配器各执行一次并 readIssue 复核关单，重启重试不再建不关；既有目标单可免建单复用', async () => {
   const w = await setupWorld()
   try {
-    const reported = await w.start().tool.execute({ reference: w.refs.root.key, action: 'report', issueKey: w.refs.wrong.key, reason: '确实属于 Gamma 范围', targetRepoKey: CF }, { agent: w.agentsByRole.betaOwner() })
+    const reported = await (await w.start()).tool.execute({ reference: w.refs.root.key, action: 'report', issueKey: w.refs.wrong.key, reason: '确实属于 Gamma 范围', targetRepoKey: CF }, { agent: w.agentsByRole.betaOwner() })
     const requestId = reported.returns[0].requestId
     const userText = '请核实后将错派单迁移至 github.com/acme-org/service-gamma，并在 github.com/acme-org/service-gamma 创建工单承接，并关闭 github.com/acme-org/service-beta#201'
     const args = {
@@ -503,7 +509,7 @@ test('203-G 建单与关单双授权均满足时真实适配器各执行一次�
       resolution: { verified: true, inScope: true, targetRepoKey: CF, reason: '核实迁往 Gamma 并清理错派单' },
       createIssue: true, closeOriginal: true,
     }
-    const done = await w.start().tool.execute(args, { agent: w.agentsByRole.manager(userText) })
+    const done = await (await w.start()).tool.execute(args, { agent: w.agentsByRole.manager(userText) })
     assert.equal(done.returns[0].status, 'reassigned')
     assert.equal(done.returns[0].permissions.create.allowed, true)
     assert.equal(done.returns[0].permissions.close.allowed, true)
@@ -519,7 +525,7 @@ test('203-G 建单与关单双授权均满足时真实适配器各执行一次�
     assert.ok(done.returns[0].preWriteProofs.some(p => p.stage === 'before-close' && p.policy.close.allowed === true && p.policy.original.forbidden === false && p.role.verified === true && p.plan.matched === true))
     assert.ok(done.returns[0].preWriteProofs.some(p => p.stage === 'final-persist'))
 
-    await w.start().tool.execute(args, { agent: w.agentsByRole.manager(userText) })
+    await (await w.start()).tool.execute(args, { agent: w.agentsByRole.manager(userText) })
     assert.equal(w.createCalls.length, 1, '重启后同 requestId 不重复建单')
     assert.equal(w.closeCalls.length, 1, '重启后同 requestId 不重复关单')
   } finally { w.cleanup() }
@@ -528,8 +534,8 @@ test('203-G 建单与关单双授权均满足时真实适配器各执行一次�
   try {
     const existingRef = parseIssueReference(C + '#309')
     w2.issues.set(existingRef.key, issueFor(existingRef, { title: 'Gamma 既有正确承接单' }))
-    const reported = await w2.start().tool.execute({ reference: w2.refs.root.key, action: 'report', issueKey: w2.refs.wrong.key, reason: '错派 Beta，Gamma 已有承接单' }, { agent: w2.agentsByRole.betaOwner() })
-    const out = await w2.start().tool.execute({
+    const reported = await (await w2.start()).tool.execute({ reference: w2.refs.root.key, action: 'report', issueKey: w2.refs.wrong.key, reason: '错派 Beta，Gamma 已有承接单' }, { agent: w2.agentsByRole.betaOwner() })
+    const out = await (await w2.start()).tool.execute({
       reference: w2.refs.root.key, action: 'reassign', requestId: reported.returns[0].requestId,
       resolution: { verified: true, inScope: true, targetRepoKey: CF, existingTargetKey: existingRef.key, reason: '直接复用 Gamma 既有正确单承接' },
       createIssue: true,
@@ -624,7 +630,7 @@ test('203-H 严格授权解析反例：精确动作+仓库+完整引用，后缀
 test('203-I 工具级反例：关闭同号异仓不放行原单、目标仓后缀不授权建单、关闭权限检查原仓策略而非目标仓', async () => {
   const w = await setupWorld({ policyModeFull: true })
   try {
-    const host = w.start()
+    const host = await w.start()
     const reported = await host.tool.execute({ reference: w.refs.root.key, action: 'report', issueKey: w.refs.wrong.key, reason: '错派至 Beta，应迁往 Gamma', targetRepoKey: CF }, { agent: w.agentsByRole.betaOwner() })
     const userText = '请关闭 other/repo#201，并在 github.com/acme-org/service-gamma 创建工单，将错派单迁移至 github.com/acme-org/service-gamma'
     const out = await host.tool.execute({
@@ -646,7 +652,7 @@ test('203-I 工具级反例：关闭同号异仓不放行原单、目标仓后�
 
   const w2 = await setupWorld({ policyModeFull: true })
   try {
-    const host = w2.start()
+    const host = await w2.start()
     const reported = await host.tool.execute({ reference: w2.refs.root.key, action: 'report', issueKey: w2.refs.wrong.key, reason: '错派 Beta', targetRepoKey: CF }, { agent: w2.agentsByRole.betaOwner() })
     const beforeItems = w2.readRoot().plan.items.map(i => i.key).sort()
     const userText = '请将错派单迁移至 github.com/acme-org/service-gamma，并在 other/service-gamma 创建工单'
@@ -666,7 +672,7 @@ test('203-I 工具级反例：关闭同号异仓不放行原单、目标仓后�
 
   const w3 = await setupWorld({ policyModeFull: true })
   try {
-    const host = w3.start()
+    const host = await w3.start()
     const reported = await host.tool.execute({ reference: w3.refs.root.key, action: 'report', issueKey: w3.refs.wrong.key, reason: '错派 Beta，迁往 Gamma', targetRepoKey: CF }, { agent: w3.agentsByRole.betaOwner() })
     openStartAuthorizationStore({ filePath: w3.policyFile }).setForbidden({ scope: 'repo', id: BF }, true)
     const userText = '请将错派单迁移至 github.com/acme-org/service-gamma，并在 github.com/acme-org/service-gamma 创建工单，并关闭 github.com/acme-org/service-beta#201'
@@ -692,7 +698,7 @@ test('203-J 写前重新核实当前角色、计划和策略：中途撤回角�
   // 建单前撤回主管角色。
   const w = await setupWorld({ policyModeFull: true })
   try {
-    const host = w.start()
+    const host = await w.start()
     const reported = await host.tool.execute({ reference: w.refs.root.key, action: 'report', issueKey: w.refs.wrong.key, reason: '错派至 Beta', targetRepoKey: CF }, { agent: w.agentsByRole.betaOwner() })
     let armed = true
     w.behaviors.onView = async ({ key }) => {
@@ -711,7 +717,7 @@ test('203-J 写前重新核实当前角色、计划和策略：中途撤回角�
   // 建单前计划被并发修改。
   const w2 = await setupWorld({ policyModeFull: true })
   try {
-    const host = w2.start()
+    const host = await w2.start()
     const reported = await host.tool.execute({ reference: w2.refs.root.key, action: 'report', issueKey: w2.refs.wrong.key, reason: '错派至 Beta', targetRepoKey: CF }, { agent: w2.agentsByRole.betaOwner() })
     let armed = true
     w2.behaviors.onView = async ({ key }) => {
@@ -736,7 +742,7 @@ test('203-J 写前重新核实当前角色、计划和策略：中途撤回角�
   // 建单前策略追加禁止。
   const w3 = await setupWorld()
   try {
-    const host = w3.start()
+    const host = await w3.start()
     const reported = await host.tool.execute({ reference: w3.refs.root.key, action: 'report', issueKey: w3.refs.wrong.key, reason: '错派至 Beta', targetRepoKey: CF }, { agent: w3.agentsByRole.betaOwner() })
     let armed = true
     w3.behaviors.onView = async ({ key }) => {
@@ -759,7 +765,7 @@ test('203-J 写前重新核实当前角色、计划和策略：中途撤回角�
   try {
     const existingRef = parseIssueReference(C + '#309')
     w4.issues.set(existingRef.key, issueFor(existingRef, { title: 'Gamma 既有承接单' }))
-    const host = w4.start()
+    const host = await w4.start()
     const reported = await host.tool.execute({ reference: w4.refs.root.key, action: 'report', issueKey: w4.refs.wrong.key, reason: '错派 Beta，Gamma 已有承接单', targetRepoKey: CF }, { agent: w4.agentsByRole.betaOwner() })
     let armed = true
     w4.behaviors.onView = async ({ key }) => {
@@ -788,7 +794,7 @@ test('203-J 写前重新核实当前角色、计划和策略：中途撤回角�
   try {
     const existingRef = parseIssueReference(C + '#309')
     w5.issues.set(existingRef.key, issueFor(existingRef, { title: 'Gamma 既有承接单' }))
-    const host = w5.start()
+    const host = await w5.start()
     const reported = await host.tool.execute({ reference: w5.refs.root.key, action: 'report', issueKey: w5.refs.wrong.key, reason: '错派 Beta', targetRepoKey: CF }, { agent: w5.agentsByRole.betaOwner() })
     let armed = true
     w5.behaviors.onView = async ({ key }) => {
@@ -808,7 +814,7 @@ test('203-J 写前重新核实当前角色、计划和策略：中途撤回角�
   try {
     const existingRef = parseIssueReference(C + '#309')
     w6.issues.set(existingRef.key, issueFor(existingRef, { title: 'Gamma 既有承接单' }))
-    const host = w6.start()
+    const host = await w6.start()
     const reported = await host.tool.execute({ reference: w6.refs.root.key, action: 'report', issueKey: w6.refs.wrong.key, reason: '错派 Beta', targetRepoKey: CF }, { agent: w6.agentsByRole.betaOwner() })
     let armed = true
     w6.behaviors.onView = async ({ key }) => {
@@ -833,7 +839,7 @@ test('203-K 外部建单/关单回执不明不重复写：超时/无效输出/�
   const w = await setupWorld({ policyModeFull: true })
   try {
     w.behaviors.failCreateAfter = true
-    const host = w.start()
+    const host = await w.start()
     const reported = await host.tool.execute({ reference: w.refs.root.key, action: 'report', issueKey: w.refs.wrong.key, reason: '错派 Beta', targetRepoKey: CF }, { agent: w.agentsByRole.betaOwner() })
     const userText = '请在 github.com/acme-org/service-gamma 创建工单承接'
     const args = {
@@ -861,7 +867,7 @@ test('203-K 外部建单/关单回执不明不重复写：超时/无效输出/�
   const w2 = await setupWorld({ policyModeFull: true })
   try {
     w2.behaviors.createInvalidOutput = true
-    const host = w2.start()
+    const host = await w2.start()
     const reported = await host.tool.execute({ reference: w2.refs.root.key, action: 'report', issueKey: w2.refs.wrong.key, reason: '错派 Beta', targetRepoKey: CF }, { agent: w2.agentsByRole.betaOwner() })
     const args = {
       reference: w2.refs.root.key, action: 'reassign', requestId: reported.returns[0].requestId,
@@ -883,7 +889,7 @@ test('203-K 外部建单/关单回执不明不重复写：超时/无效输出/�
     const existingRef = parseIssueReference(C + '#309')
     w3.issues.set(existingRef.key, issueFor(existingRef, { title: 'Gamma 既有承接单' }))
     w3.behaviors.failCloseBefore = true
-    const host = w3.start()
+    const host = await w3.start()
     const reported = await host.tool.execute({ reference: w3.refs.root.key, action: 'report', issueKey: w3.refs.wrong.key, reason: '错派 Beta', targetRepoKey: CF }, { agent: w3.agentsByRole.betaOwner() })
     const args = {
       reference: w3.refs.root.key, action: 'reassign', requestId: reported.returns[0].requestId,
@@ -912,7 +918,7 @@ test('203-K 外部建单/关单回执不明不重复写：超时/无效输出/�
     const existingRef = parseIssueReference(C + '#309')
     w4.issues.set(existingRef.key, issueFor(existingRef, { title: 'Gamma 既有承接单' }))
     w4.behaviors.failCloseAfter = true
-    const host = w4.start()
+    const host = await w4.start()
     const reported = await host.tool.execute({ reference: w4.refs.root.key, action: 'report', issueKey: w4.refs.wrong.key, reason: '错派 Beta', targetRepoKey: CF }, { agent: w4.agentsByRole.betaOwner() })
     const args = {
       reference: w4.refs.root.key, action: 'reassign', requestId: reported.returns[0].requestId,
