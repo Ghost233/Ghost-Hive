@@ -2068,6 +2068,61 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         .map(event => ({ id: event.id, issueKey: event.issueKey, type: event.type, title: event.title }))
     } catch { return [] }
   }
+  const handoverOutcomes = ({ spaceId }) => {
+    const items = []
+    try {
+      for (const record of finalMergeStore?.list?.() ?? []) {
+        if (record.spaceId !== spaceId || !['approved', 'merged'].includes(record.status)) continue
+        items.push({ key: record.issueKey, kind: 'final-merge', status: record.status, summary: record.pr?.number ? `PR #${record.pr.number}` : null })
+      }
+    } catch { /* optional store */ }
+    try {
+      for (const record of mainSettleStore?.list?.() ?? []) {
+        if (record.spaceId !== spaceId) continue
+        items.push({ key: `${record.mainKey}#${record.mainNumber}:${record.repoKey}`, kind: 'main-delivery', status: record.status ?? null, summary: record.pr?.number ? `PR #${record.pr.number}` : null })
+      }
+    } catch { /* optional store */ }
+    try {
+      for (const record of mergeStore?.list?.() ?? []) {
+        if (record.spaceId !== spaceId || !['merged', 'verified', 'settled'].includes(record.status)) continue
+        items.push({ key: record.issueKey, kind: 'integration-merge', status: record.status, summary: record.pr?.number ? `PR #${record.pr.number}` : null })
+      }
+    } catch { /* optional store */ }
+    try {
+      for (const record of executionPrStore?.list?.() ?? []) {
+        if (record.spaceId !== spaceId || !record.pr?.number) continue
+        items.push({ key: record.issueKey, kind: 'execution-pr', status: record.status ?? null, summary: `PR #${record.pr.number}` })
+      }
+    } catch { /* optional store */ }
+    try {
+      for (const record of reviewStore?.list?.() ?? []) {
+        if (record.spaceId !== spaceId || record.status !== 'passed') continue
+        items.push({ key: record.issueKey, kind: 'review', status: 'passed', summary: record.currentCandidate?.round ? `第 ${record.currentCandidate.round} 轮通过` : '审查通过' })
+      }
+    } catch { /* optional store */ }
+    return items
+  }
+  const handoverAuthorization = ({ spaceId }) => {
+    const policy = startAuthorizationStore.policy()
+    const policyRevision = startAuthorizationStore.revision()
+    const resolved = resolveStartPolicy(policy, { spaceId })
+    const spaceKeys = new Set(intakeStore.listTakeovers().filter(item => item.spaceId === spaceId).map(item => `${item.repoKey}#${item.number}`))
+    const manualDecisions = Object.entries(startAuthorizationStore.manualDecisions?.() ?? {})
+      .filter(([issueKey]) => spaceKeys.has(issueKey))
+      .map(([issueKey, entry]) => ({ issueKey, decision: entry.decision, recordedAt: entry.recordedAt ?? null, usedAt: entry.usedAt ?? null }))
+    const denials = Object.entries(startAuthorizationStore.denials?.() ?? {})
+      .filter(([issueKey]) => spaceKeys.has(issueKey))
+      .map(([issueKey, entry]) => ({ issueKey, reason: entry.reason, recordedAt: entry.recordedAt ?? null }))
+    return {
+      policyStatus: 'verified',
+      policyRevision,
+      startMode: resolved.mode ?? 'manual',
+      forbidden: resolved.forbidden === true,
+      sourceRule: resolved.forbiddenSourceRule ?? resolved.modeSourceRule ?? null,
+      manualDecisions,
+      denials,
+    }
+  }
   const managerHandover = createManagerHandover({
     store, intakeStore, executionStore, modelSettings, decisions, handoverStore: managerHandoverStore,
     workspaceRegistry: handoverRegistry,
@@ -2082,7 +2137,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       const catalog = await readModelCatalog(svc('llm'))
       return modelSettings.resolveRole({ role: 'space-manager', spaceId, repoKey: repo ? repositoryKey(repo) : null, catalog })
     },
-    briefSources: { pendingDecisions: pendingHandoverDecisions },
+    briefSources: { pendingDecisions: pendingHandoverDecisions, outcomes: handoverOutcomes, authorization: handoverAuthorization },
   })
   // #175: repository-owner handover. One durable ledger, independent state per repo.
   const ownerHandover = createOwnerHandover({
@@ -3451,25 +3506,36 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     async execute(args, exec) {
       const role = typeof args.role === 'string' ? args.role.trim() : ''
       const spaceId = typeof args.spaceId === 'string' && args.spaceId.trim() !== '' ? args.spaceId.trim() : null
-      const target = assertModelConfigurationAuthority({ listSpaces: () => store.listSpaces(), workspaceRegistry: ctx.workspaceRegistry, agent: exec.agent, spaceId })
-      const boundRepositories = store.listSpaces().flatMap(space => allSpaceRepos(space).map(repo => ({ spaceId: space.id, spaceName: space.name, repoName: repo.repoName ?? null })))
+      const spaces = store.listSpaces()
+      const target = assertModelConfigurationAuthority({ listSpaces: () => spaces, workspaceRegistry: ctx.workspaceRegistry, agent: exec.agent, spaceId })
+      const targetRepoKey = repositoryKey(target.repo)
+      const targetWorkspaceId = target.repo.workspaceId ?? null
+      const boundRepositories = spaces.flatMap(space => allSpaceRepos(space).map(repo => ({
+        spaceId: space.id,
+        spaceName: space.name,
+        repoName: repo.repoName ?? null,
+        repoKey: repositoryKey(repo),
+        workspaceId: repo.workspaceId ?? null,
+      })))
       const intent = analyzeModelConfigurationIntent(await readCurrentTurnUserText(exec.agent), {
         role, spaceId, followGlobal: args.followGlobal === true,
         provider: args.provider, model: args.model, reasoningEffort: args.reasoningEffort,
         boundRepositories,
+        repoKey: spaceId === null ? null : targetRepoKey,
+        workspaceId: spaceId === null ? null : targetWorkspaceId,
       })
       if (!intent.allowed) throw new Error(intent.reason)
       const catalog = await readModelCatalog(ctx.llm)
       if (args.followGlobal === true) {
         if (spaceId === null) throw new Error('跟随全局只适用于仓库独立配置；全局默认请直接设置角色模型。')
-        modelSettings.setRepository({ spaceId, repoKey: repositoryKey(target.repo), mode: 'follow' })
+        modelSettings.setRepository({ spaceId: target.space.id, repoKey: targetRepoKey, mode: 'follow' })
       } else {
         const selection = normalizeSelection({ provider: args.provider, model: args.model, reasoningEffort: args.reasoningEffort })
         validateRoleSelection(catalog, selection)
         if (spaceId === null) modelSettings.setGlobal({ role, selection })
-        else modelSettings.setRepository({ spaceId, repoKey: repositoryKey(target.repo), role, selection })
+        else modelSettings.setRepository({ spaceId: target.space.id, repoKey: targetRepoKey, role, selection })
       }
-      return { ...modelSettings.describe({ spaceId, repoKey: repositoryKey(target.repo), catalog }), catalog }
+      return { ...modelSettings.describe({ spaceId: spaceId === null ? null : target.space.id, repoKey: targetRepoKey, catalog }), catalog }
     },
   }))
   svc('tools').register(defineTool({

@@ -138,70 +138,170 @@ function findRoleToken(tokens, roles) {
   return found.length === 1 ? found[0] : null
 }
 
-/** One direct action clause must name exactly one role, one target and one complete route. */
-function parseSetClause(clause, request) {
+const TOOL_CALL_ALLOWED_KEYS = new Set(['role', 'spaceId', 'followGlobal', 'provider', 'model', 'reasoningEffort'])
+
+function normalizeEffort(value) {
+  return typeof value === 'string' && value !== '' ? value.toLowerCase() : null
+}
+
+/**
+ * Only accept the exact mock-harness TOOL-CALL hive_configure_model <matching-json> suffix.
+ * Rejects any attempt to truncate trailing prose, examples, caveats, or mismatched calls.
+ */
+function stripVerifiedToolCallSuffix(trimmed, request) {
+  if (!/TOOL-CALL/i.test(trimmed)) return { text: trimmed }
+  const match = /^(.*)\s+TOOL-CALL\s+hive_configure_model\s+(\{.*\})$/.exec(trimmed)
+  if (!match || /TOOL-CALL/i.test(match[1])) {
+    return { error: '指令不能包含无效或用于截断的 TOOL-CALL 内容。' }
+  }
+  let payload
+  try {
+    payload = JSON.parse(match[2])
+  } catch {
+    return { error: 'TOOL-CALL 参数不是有效 JSON。' }
+  }
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    return { error: 'TOOL-CALL 参数必须是对象。' }
+  }
+  for (const key of Object.keys(payload)) {
+    if (!TOOL_CALL_ALLOWED_KEYS.has(key)) {
+      return { error: `TOOL-CALL 包含未允许字段 ${key}。` }
+    }
+  }
+  if (!Object.hasOwn(payload, 'role') || payload.role !== request.role) {
+    return { error: 'TOOL-CALL 角色与本次调用不一致。' }
+  }
+  if ((payload.spaceId ?? null) !== (request.spaceId ?? null)) {
+    return { error: 'TOOL-CALL 空间与本次调用不一致。' }
+  }
+  const payloadFollow = payload.followGlobal === true
+  const requestFollow = request.followGlobal === true
+  if (payloadFollow !== requestFollow) {
+    return { error: 'TOOL-CALL followGlobal 与本次调用不一致。' }
+  }
+  if (!payloadFollow) {
+    if (!Object.hasOwn(payload, 'provider') || payload.provider !== request.provider) {
+      return { error: 'TOOL-CALL provider 与本次调用不一致。' }
+    }
+    if (!Object.hasOwn(payload, 'model') || payload.model !== request.model) {
+      return { error: 'TOOL-CALL model 与本次调用不一致。' }
+    }
+    if (normalizeEffort(payload.reasoningEffort) !== normalizeEffort(request.reasoningEffort)) {
+      return { error: 'TOOL-CALL reasoningEffort 与本次调用不一致。' }
+    }
+  }
+  return { text: match[1].trim() }
+}
+
+/** Split provider/model at the first slash so model IDs may contain slashes. */
+function splitModelRoute(rawRoute) {
+  const route = String(rawRoute ?? '').trim()
+  const slash = route.indexOf('/')
+  if (slash <= 0 || slash === route.length - 1) return null
+  const provider = route.slice(0, slash)
+  const model = route.slice(slash + 1)
+  if (!/^[A-Za-z0-9_.-]+$/.test(provider)) return null
+  if (/^\/|\/$|\/\//.test(model)) return null
+  if (model.split('/').some(segment => !/^[A-Za-z0-9_.+:@-]+$/.test(segment))) return null
+  return { provider, model, route }
+}
+
+/** Canonical repositoryKey syntax: lowercase GitHub host/owner/repo, or workspace:ID. */
+function isCanonicalRepoKey(value) {
+  if (typeof value !== 'string' || !value || /\s/.test(value)) return false
+  if (value.startsWith('workspace:')) {
+    return value.length > 'workspace:'.length && !value.includes('/')
+  }
+  if (/^[a-z]+:\/\//i.test(value) || value.includes('#') || value.includes('?')) return false
+  const parts = value.split('/')
+  if (parts.length !== 3 || parts.some(part => part.length === 0)) return false
+  const [host, owner, repo] = parts
+  if (host !== host.toLowerCase() || !/^[a-z0-9.-]+(?::\d+)?$/.test(host)) return false
+  if (host === 'github.com' && (owner !== owner.toLowerCase() || repo !== repo.toLowerCase())) return false
+  return /^[A-Za-z0-9_.-]+$/.test(owner) && /^[A-Za-z0-9_.-]+$/.test(repo)
+}
+
+/** One direct action clause must strictly match allowed tokens with no trailing text or punctuation. */
+function parseSetClause(clause) {
+  const tokens = clause.split(/\s+/).filter(Boolean)
+  if (tokens.length === 0 || tokens[0] === '仓库' || tokens[0] === '模型') return null
   if (!/模型\s+\S+\/\S+|model/i.test(clause)) return null
-  if (/而非|而不是|不要|别|勿|放弃跟随|\b(?:instead of|not|never|give up)\b/i.test(clause)) return { error: '同一条指令出现多个模型或否定项；请只写唯一要设置的值。' }
-  const tokens = tokensOf(clause)
   if (parseScopeWord(tokens) === 'global') return { error: '范围子句必须独立成一句；全局范围写「范围 全局」。' }
   const role = findRoleToken(tokens, Object.keys(ROLE_LABELS))
   if (role === null) return null
   const roleTokens = ROLE_LABELS[role].map(label => label.toLowerCase())
   const routeTokens = tokens.filter(token => token.includes('/'))
   if (routeTokens.length !== 1) return { error: '该子句必须包含唯一完整模型 provider/model。' }
-  const route = routeTokens[0].replace(/\.$/, '')
-  if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(route)) return { error: '模型标识必须是不含斜杠段的完整 provider/model。' }
-  const [provider, model] = route.split('/', 2)
-  const filler = /^(把|将|请|的|模型|推理|强度|设为|设置为|改为|改成|调整到|调整到|调整到|为|设定|切换成|换成|指定为)$/i
-  const effortCandidates = tokens.filter(token => token !== route && !roleTokens.includes(token.toLowerCase()) && !filler.test(token) && !SCOPE_LOCAL.includes(token))
-  if (effortCandidates.length > 1) return { error: '该子句出现多个候选值；只保留一个模型和一个可选强度。' }
-  const effort = effortCandidates.length === 1 ? effortCandidates[0].toLowerCase() : null
+  const parsed = splitModelRoute(routeTokens[0])
+  if (!parsed) return { error: '模型标识必须是有效的完整 provider/model（按首个斜杠切分）。' }
+  const { provider, model, route } = parsed
+  const filler = /^(把|将|请|的|模型|推理|强度|设为|设置为|改为|改成|调整到|为|设定|切换成|换成|指定为)$/i
+  const rest = tokens.filter(token => token !== route && !roleTokens.includes(token.toLowerCase()) && !filler.test(token) && !SCOPE_LOCAL.includes(token))
+  if (rest.length > 1) return { error: '该子句出现多余内容或候选值；只保留一个模型和一个可选强度。' }
+  if (rest.length === 1 && !/^[A-Za-z0-9_-]+$/.test(rest[0])) {
+    return { error: '该子句出现无效或多余内容；请使用完整规范指令。' }
+  }
+  const effort = rest.length === 1 ? rest[0].toLowerCase() : null
   return { role, scopeWord: parseScopeWord(tokens), provider, model, effort, raw: clause }
 }
 function parseRoleClause(clause) {
-  const tokens = tokensOf(clause)
-  if (tokens.length !== 2 || tokens[0].toLowerCase() !== '角色') return null
-  const id = ROLE_ID_BY_TOKEN[tokens[1].toLowerCase()] ?? null
+  const tokens = clause.split(/\s+/).filter(Boolean)
+  if (tokens.length !== 2 || tokens[0] !== '角色') return null
+  const key = tokens[1].toLowerCase()
+  const id = Object.hasOwn(ROLE_ID_BY_TOKEN, key) ? ROLE_ID_BY_TOKEN[key] : null
   return id === null ? null : { role: id, raw: clause }
 }
 
 function parseModelClause(clause) {
-  const tokens = tokensOf(clause)
-  if (tokens.length !== 2 || tokens[0].toLowerCase() !== '模型') return null
-  const route = tokens[1].replace(/\.$/, '')
-  if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(route)) return null
-  const [provider, model] = route.split('/', 2)
-  return { provider, model, raw: clause }
+  const tokens = clause.split(/\s+/).filter(Boolean)
+  if (tokens.length === 0 || tokens[0] !== '模型') return null
+  if (tokens.length !== 2) return { error: '模型子句必须包含唯一完整模型 provider/model。' }
+  const parsed = splitModelRoute(tokens[1])
+  if (!parsed) return { error: '模型标识必须是有效的完整 provider/model（按首个斜杠切分）。' }
+  return { provider: parsed.provider, model: parsed.model, raw: clause }
+}
+
+function parseRepoClause(clause) {
+  const tokens = clause.split(/\s+/).filter(Boolean)
+  if (tokens.length === 0 || tokens[0] !== '仓库') return null
+  if (tokens.length !== 2) return { error: '仓库子句必须写为「仓库 <完整仓库标识>」。' }
+  const repoKey = tokens[1]
+  if (!isCanonicalRepoKey(repoKey)) {
+    return { error: '仓库标识必须使用规范完整值（GitHub 小写 host/owner/repo，无远程用 workspace:ID）。' }
+  }
+  return { repoKey, raw: clause }
 }
 
 function parseEffortClause(clause) {
-  const tokens = tokensOf(clause)
-  if (tokens.length !== 2 || tokens[0].toLowerCase() !== '强度') return null
+  const tokens = clause.split(/\s+/).filter(Boolean)
+  if (tokens.length === 0 || tokens[0] !== '强度') return null
+  if (tokens.length !== 2 || !/^[A-Za-z0-9_-]+$/.test(tokens[1])) {
+    return { error: '强度子句必须写为「强度 <取值>」。' }
+  }
   return { effort: tokens[1].toLowerCase(), raw: clause }
 }
 
-function parseFollowClause(clause, request) {
-  if (!/跟随全局|恢复默认|改回全局|用全局|放弃跟随|\b(?:follow|restore)\b/i.test(clause)) return null
-  if (/放弃跟随/.test(clause)) return { error: '要恢复跟随请直接写「范围 本仓 · 跟随全局」；「放弃跟随」不是有效动作。' }
-  const tokens = tokensOf(clause)
-  const role = findRoleToken(tokens, Object.keys(ROLE_LABELS))
-  if (role === null) return { error: '该子句未指明唯一角色。' }
-  return { role, follow: true, raw: clause }
+function parseFollowClause(clause) {
+  if (clause === '跟随全局') return { role: null, follow: true, raw: clause }
+  if (clause === '放弃跟随') return { error: '要恢复跟随请直接写「范围 本仓 · 跟随全局」；「放弃跟随」不是有效动作。' }
+  return null
 }
 
 function parseScopeClause(clause) {
-  const tokens = tokensOf(clause)
-  if (tokens.length !== 2 || tokens[0].toLowerCase() !== '范围') return null
-  const scopeWord = parseScopeWord(tokens)
+  const tokens = clause.split(/\s+/).filter(Boolean)
+  if (tokens.length !== 2 || tokens[0] !== '范围') return null
+  const scopeWord = SCOPE_GLOBAL.includes(tokens[1]) ? 'global' : SCOPE_LOCAL.includes(tokens[1]) ? 'this-repository' : null
   return scopeWord === null ? null : { scope: scopeWord, raw: clause }
 }
 
 /**
  * Parse the documented command format and compare it against the actual call.
- * Format (one line, four or five clauses):
+ * Format (one line, clauses separated by " · "):
  *   角色 执行 · 范围 全局 · 模型 mock/model-a · 强度 low
  *   角色 执行 · 范围 本仓 · 模型 mock/model-a
  *   角色 执行 · 范围 本仓 · 跟随全局
+ *   角色 执行 · 范围 本仓 · 仓库 github.com/owner/repo · 模型 provider/path/model · 强度 low
+ *   角色 执行 · 范围 本仓 · 仓库 github.com/owner/repo · 跟随全局
  */
 /**
  * Require a native main Session that is a registered member of the target
@@ -258,27 +358,104 @@ export function assertSpaceManagerSession({ listSpaces, workspaceRegistry, intak
 }
 
 export function analyzeModelConfigurationIntent(text, request = {}) {
-  const raw = typeof text === 'string' ? text : ''
   const reject = reason => ({ allowed: false, reason })
-  if (raw.trim() === '') return reject('当前回合没有找到真实用户指令，不能修改模型配置。')
-  if (/[？?]/.test(raw)) return reject('询问或讨论不会修改模型配置；如需修改请发送明确指令。')
-  // Documented one-line format separates clauses with ' · '; also split sentence punctuation.
-  const withoutMarker = raw.split(/\s*TOOL-CALL\s+/i)[0]
-  const clauses = withoutMarker.split(/\s*·\s*/).map(part => part.trim()).filter(Boolean)
-  const userClauses = clauses
-  const setClauses = userClauses.map(clause => parseSetClause(clause, request)).filter(Boolean)
-  const followClauses = userClauses.map(clause => parseFollowClause(clause, request)).filter(Boolean)
-  const scopeClauses = userClauses.map(parseScopeClause).filter(Boolean)
-  const effortClauses = userClauses.map(parseEffortClause).filter(Boolean)
-  const modelClauses = userClauses.map(parseModelClause).filter(Boolean)
-  const roleClauses = userClauses.map(parseRoleClause).filter(Boolean)
-  if (setClauses.some(clause => clause.error)) return reject(setClauses.find(clause => clause.error).error)
+  if (typeof text !== 'string') return reject('当前回合没有找到真实用户指令，不能修改模型配置。')
+  const trimmed = text.trim()
+  if (trimmed === '') return reject('当前回合没有找到真实用户指令，不能修改模型配置。')
+  // Reject multiline inputs BEFORE stripping markers or splitting clauses.
+  if (/[\r\n\u2028\u2029]/.test(trimmed)) return reject('模型配置指令必须为单行完整指令，不支持多行。')
+  if (/[？?]/.test(trimmed)) return reject('询问或讨论不会修改模型配置；如需修改请发送明确指令。')
+  const marker = stripVerifiedToolCallSuffix(trimmed, request)
+  if (marker.error) return reject(marker.error)
+  const commandText = marker.text
+  if (commandText === '') return reject('当前回合没有找到真实用户指令，不能修改模型配置。')
+  // Documented one-line format separates clauses with ' · '; reject empty or trailing separators.
+  const rawClauses = commandText.split(/\s*·\s*/)
+  if (rawClauses.some(part => part.trim() === '')) {
+    return reject('指令包含空子句或多余分隔符；请使用完整规范格式。')
+  }
+  const clauses = rawClauses.map(part => part.trim())
+  const clauseKinds = []
+  const setClauses = []
+  const followClauses = []
+  const scopeClauses = []
+  const effortClauses = []
+  const modelClauses = []
+  const roleClauses = []
+  const repoClauses = []
+  for (const clause of clauses) {
+    const s = parseSetClause(clause)
+    const f = parseFollowClause(clause)
+    const sc = parseScopeClause(clause)
+    const e = parseEffortClause(clause)
+    const m = parseModelClause(clause)
+    const r = parseRoleClause(clause)
+    const rp = parseRepoClause(clause)
+    const matched = []
+    if (s) { setClauses.push(s); matched.push('set') }
+    if (f) { followClauses.push(f); matched.push('follow') }
+    if (sc) { scopeClauses.push(sc); matched.push('scope') }
+    if (e) { effortClauses.push(e); matched.push('effort') }
+    if (m) { modelClauses.push(m); matched.push('model') }
+    if (r) { roleClauses.push(r); matched.push('role') }
+    if (rp) { repoClauses.push(rp); matched.push('repo') }
+    if (matched.length === 0) {
+      return reject(`指令包含无法识别或多余的子句：「${clause}」；请只写唯一完整指令。`)
+    }
+    if (matched.length > 1) {
+      return reject(`指令子句含混：「${clause}」；请使用标准分隔格式。`)
+    }
+    clauseKinds.push(matched[0])
+  }
+  const firstError = [...setClauses, ...followClauses, ...effortClauses, ...modelClauses, ...repoClauses].find(clause => clause.error)
+  if (firstError) return reject(firstError.error)
   if (scopeClauses.length > 1) return reject('指令中出现多个范围；一次只授权一个范围。')
   if (effortClauses.length > 1) return reject('指令中出现多个强度；一次只授权一个强度。')
   if (modelClauses.length > 1) return reject('指令中出现多个模型；一次只授权一个模型。')
   if (roleClauses.length > 1) return reject('指令中出现多个角色；一次只授权一个角色。')
-  if (setClauses.length > 1 || followClauses.length > 1) return reject('指令中出现多个模型动作；一次只授权一个动作。')
-  const action = setClauses.length === 1 ? { kind: 'set', ...setClauses[0] } : followClauses.length === 1 ? { kind: 'follow', role: followClauses[0].role ?? request.role } : (scopeClauses.length === 1 ? { kind: 'set', role: roleClauses.length === 1 ? roleClauses[0].role : undefined, provider: modelClauses.length === 1 ? modelClauses[0].provider : undefined, model: modelClauses.length === 1 ? modelClauses[0].model : undefined, effort: null } : null)
+  if (repoClauses.length > 1) return reject('指令中出现多个仓库；一次只授权一个仓库。')
+  if (setClauses.length > 1 || followClauses.length > 1 || (setClauses.length > 0 && followClauses.length > 0)) {
+    return reject('指令中出现多个模型动作；一次只授权一个动作。')
+  }
+  if (setClauses.length === 1 && clauses.length > 1) {
+    return reject('单子句模型指令不能与其他子句混用；请使用完整标准格式。')
+  }
+  if (setClauses.length === 1 && modelClauses.length > 0) return reject('指令中出现多个模型；一次只授权一个模型。')
+  if (followClauses.length === 1 && (modelClauses.length > 0 || effortClauses.length > 0)) {
+    return reject('「跟随全局」不能同时携带模型或强度子句。')
+  }
+  if (setClauses.length === 1 && roleClauses.length === 1 && setClauses[0].role !== roleClauses[0].role) {
+    return reject('指令中出现多个冲突的角色；一次只授权一个角色。')
+  }
+  if (followClauses.length === 1 && followClauses[0].role !== null && roleClauses.length === 1 && followClauses[0].role !== roleClauses[0].role) {
+    return reject('指令中出现多个冲突的角色；一次只授权一个角色。')
+  }
+  if (setClauses.length === 1 && setClauses[0].effort !== null && effortClauses.length === 1) {
+    return reject('指令中出现多个强度；一次只授权一个强度。')
+  }
+  if (repoClauses.length === 1) {
+    if (scopeClauses.length === 1 && scopeClauses[0].scope === 'global') {
+      return reject('全局范围不能携带仓库子句。')
+    }
+    const order = clauseKinds.join(',')
+    const validRepoOrder = order === 'role,scope,repo,model' || order === 'role,scope,repo,model,effort' || order === 'role,scope,repo,follow'
+    if (!validRepoOrder) {
+      return reject('指定仓库指令必须严格匹配「角色 <角色> · 范围 本仓 · 仓库 <完整仓库标识> · 模型 <provider>/<model> [· 强度 <取值>]」或末尾改为「跟随全局」。')
+    }
+  }
+  const action = setClauses.length === 1
+    ? { kind: 'set', ...setClauses[0] }
+    : followClauses.length === 1
+      ? { kind: 'follow', role: followClauses[0].role ?? (roleClauses.length === 1 ? roleClauses[0].role : undefined) }
+      : (scopeClauses.length === 1
+        ? {
+            kind: 'set',
+            role: roleClauses.length === 1 ? roleClauses[0].role : undefined,
+            provider: modelClauses.length === 1 ? modelClauses[0].provider : undefined,
+            model: modelClauses.length === 1 ? modelClauses[0].model : undefined,
+            effort: null,
+          }
+        : null)
   if (action === null) return reject('缺少模型设置或跟随动作；请使用记录格式，例如「角色 执行 · 范围 全局 · 模型 mock/model-a · 强度 low」。')
   const scope = scopeClauses.length === 1 ? scopeClauses[0].scope : (action.scopeWord ?? null)
   if (scope === null) return reject('缺少明确范围；请写「范围 全局」或「范围 本仓」。')
@@ -293,9 +470,38 @@ export function analyzeModelConfigurationIntent(text, request = {}) {
     const effort = effortClauses.length === 1 ? effortClauses[0].effort : (setClauses.length === 1 && setClauses[0].effort !== undefined && setClauses[0].effort !== null ? setClauses[0].effort : null)
     if (effort !== (typeof request.reasoningEffort === 'string' && request.reasoningEffort !== '' ? request.reasoningEffort.toLowerCase() : null)) return reject(`指令推理强度 ${effort ?? '（省略）'} 与本次调用不一致；省略强度请调用时不传。`)
   }
-  if (scope === 'global' && (request.spaceId ?? null) !== null) return reject('全局措辞不能用于修改指定仓库；请写「范围 本仓」。')
-  if (scope !== 'global' && (request.spaceId ?? null) === null) return reject('指令指向仓库，但本次调用是全局配置；请写「范围 全局」。')
-  if (scope === 'this-repository' && request.boundRepositories?.length !== 1) return reject('「本仓」只在唯一已绑定仓库时可用；多仓请写仓库名。')
+  if (scope === 'global') {
+    if (repoClauses.length > 0) return reject('全局范围不能携带仓库子句。')
+    if ((request.spaceId ?? null) !== null) return reject('全局措辞不能用于修改指定仓库；请写「范围 本仓」。')
+    return { allowed: true, scope, action: action.kind }
+  }
+  if ((request.spaceId ?? null) === null) return reject('指令指向仓库，但本次调用是全局配置；请写「范围 全局」。')
+  if (repoClauses.length === 1) {
+    const repoKey = repoClauses[0].repoKey
+    if (typeof request.repoKey !== 'string' || request.repoKey.trim() === '') {
+      return reject('缺少已验证的目标仓库标识，无法核对仓库子句。')
+    }
+    if (repoKey !== request.repoKey) {
+      return reject(`指令仓库 ${repoKey} 与当前授权目标仓库 ${request.repoKey} 不一致。`)
+    }
+    const bound = Array.isArray(request.boundRepositories) ? request.boundRepositories : []
+    const matchesInSpace = bound.filter(entry => entry?.repoKey === repoKey && entry?.spaceId === request.spaceId)
+    if (matchesInSpace.length === 0) return reject(`指令仓库 ${repoKey} 未绑定到目标空间 ${request.spaceId}。`)
+    if (matchesInSpace.length > 1) return reject(`指令仓库 ${repoKey} 在目标空间 ${request.spaceId} 中匹配多个绑定，请消除含混。`)
+    if (typeof request.workspaceId === 'string' && request.workspaceId.trim() !== '' && matchesInSpace[0].workspaceId !== request.workspaceId) {
+      return reject(`指令仓库 ${repoKey} 所属工作区与当前授权目标工作区不一致。`)
+    }
+    return { allowed: true, scope, action: action.kind, repoKey }
+  }
+  if (request.boundRepositories?.length !== 1) return reject('「本仓」只在唯一已绑定仓库时可用；多仓请写「仓库 <完整仓库标识>」。')
+  const sole = request.boundRepositories[0]
+  if (sole?.spaceId !== undefined && sole.spaceId !== request.spaceId) return reject('当前唯一绑定仓库不属于目标空间。')
+  if (sole?.repoKey !== undefined && typeof request.repoKey === 'string' && request.repoKey.trim() !== '' && sole.repoKey !== request.repoKey) {
+    return reject('当前唯一绑定仓库与授权目标仓库不一致。')
+  }
+  if (sole?.workspaceId !== undefined && typeof request.workspaceId === 'string' && request.workspaceId.trim() !== '' && sole.workspaceId !== request.workspaceId) {
+    return reject('当前唯一绑定仓库与授权目标工作区不一致。')
+  }
   return { allowed: true, scope, action: action.kind }
 }
 
