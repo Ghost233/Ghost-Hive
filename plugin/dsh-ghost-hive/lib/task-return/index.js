@@ -89,6 +89,7 @@ export function createTaskReturnService({ stateDir, store, intakeStore, executio
   let doc = readDocument(filePath)
 
   function persist(next) {
+    lifecycle?.requireCurrentLoad?.()
     fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 })
     const temp = filePath + '.' + process.pid + '.tmp'
     fs.writeFileSync(temp, JSON.stringify(next, null, 2) + '\n', { mode: 0o600 })
