@@ -3,6 +3,7 @@
 // approval) is never accepted as publish/deploy authorization, and a publish
 // permission/approval never authorizes deploy (and vice versa).
 // All GitHub/release/deployment side effects run against isolated doubles only.
+import { resumeManagement } from './resume-management.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -236,7 +237,9 @@ const d = doubles ?? createDoubles()
     assert.ok(found, 'missing tool ' + name)
     return found
   }
+  let ready
   async function run(name, args) {
+    await (ready ??= resumeManagement(tools.get('hive_lifecycle'), MAIN, wsDir))
     try {
       const value = await tool(name).execute(args, { agent })
       return { ok: true, value }

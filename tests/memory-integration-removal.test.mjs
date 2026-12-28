@@ -1,3 +1,4 @@
+import { resumeManagement } from './resume-management.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -138,6 +139,8 @@ async function bootWithExternalMemory(present) {
       },
     })
 
+    entry.store.setManagerSession({ spaceId: space.id, sessionId: 'session-caller' })
+    await resumeManagement(tools.find(t => t.name === 'hive_lifecycle'), 'session-caller', workspacePath)
     // Fire every non-session lifecycle hook the plugin registered.
     for (const fn of listeners.get('agent/created') ?? []) await fn({ agent: { session: { id: 'session-owner-001' } } })
     let preStepResult = { kind: 'enter', messages: [{ role: 'user', content: [{ type: 'text', text: '直接发言' }] }] }

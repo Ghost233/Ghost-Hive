@@ -1,3 +1,4 @@
+import { resumeManagement } from './resume-management.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -309,6 +310,7 @@ async function bootProduction(scene) {
   const tool = name => capturedTools.find(t => t.name === name)
   const cmd = name => capturedCommands.find(c => c.name === name)
   const mainAgent = { id: 's-main', session: { id: 's-main', header: { origin: 'user', cwd: scene.fixture.checkout } } }
+  await resumeManagement(tool('hive_lifecycle'), mainAgent.id, scene.fixture.checkout)
   return { cleanupService: applied.cleanupService, tool, cmd, mainAgent, policyStore }
 }
 
