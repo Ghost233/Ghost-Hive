@@ -636,6 +636,49 @@ for (const state of ['paused', 'disabled']) {
   })
 }
 
+test('a user queue item arriving during new session preparation prevents first prompt', async t => {
+  const h = makeHarness(t)
+  const create = h.sessionController.create
+  h.sessionController.create = async request => {
+    const result = await create(request)
+    h.sessions.get(result.sessionId).state.queue.push({ requestId: 'user' })
+    return result
+  }
+  await h.capacityService.tick()
+  assert.ok(h.created.length)
+  assert.equal(h.prompted.length, 0)
+})
+
+for (const change of ['queued', 'running', 'pending', 'commit', 'held', 'completed', 'revoked']) {
+  test('final resume check cancels stale dispatch after ' + change, async t => {
+    const h = makeHarness(t)
+    const { aSession, bSession } = await reachClearableWaitWhileBHold(h)
+    const events = h.sessionController.events
+    let changed = false
+    h.sessionController.events = async request => {
+      if (!changed && request.address.sessionId === aSession && h.resumeEvidenceCalls.dispatch) {
+        changed = true
+        const { state, cwd } = h.sessions.get(aSession)
+        if (change === 'revoked') h.intakes.find(item => item.number === 7).startIntent.requested = false
+        if (change === 'completed') {
+          await h.sessionController.prompt({ sessionId: aSession, requestId: 'user-work', content: [{ type: 'text', text: '完成剩余工作' }] })
+          h.finish(h.sessions.get(aSession))
+        }
+        if (change === 'queued') state.queue.push({ requestId: 'user' })
+        if (change === 'running') state.running = true
+        if (change === 'pending') state.pendingInput.push({ kind: 'question' })
+        if (change === 'commit') git(cwd, ['commit', '--allow-empty', '-m', 'user update'])
+        if (change === 'held') h.intakes.find(item => item.number === 7).hold.active = true
+      }
+      return events(request)
+    }
+    h.finish(h.sessions.get(bSession))
+    await h.capacityService.syncIssue(REPO, 8)
+    await waitFor(() => changed && h.recordOf(7).seats.at(-1).status === 'released', 'final check settled')
+    assert.equal(h.prompted.filter(item => item.sessionId === aSession && item.requestId !== 'user-work').length, 1)
+  })
+}
+
 for (const mode of ['stopped', 'cancelled']) {
   test('a ' + mode + ' task is never auto-resumed when its external dependency later becomes ready', async (t) => {
     const h = makeHarness(t)

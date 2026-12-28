@@ -548,6 +548,27 @@ test('FM-4 批准后按精确候选合入正式分支（合并提交父节点证
   assert.equal(scene.finalMergeStore.getActiveByIssue(scene.intake.repoKey, 38), undefined)
 })
 
+for (const change of ['commit', 'review']) {
+  test('FM-232 写前归档期间现场变化阻止旧候选合入 ' + change, async t => {
+    const scene = await makeScene(t)
+    await commitFile(scene.worktree, 'feature.js', 'export const ok = true\n', 'feat: candidate A')
+    await scene.passReviewAt()
+    await scene.deliverFinalPr()
+    const adapter = scene.adapterFor()
+    await scene.approve(adapter)
+    let usable = true
+    const beforeMerge = async () => {
+      if (change === 'commit') await commitFile(scene.worktree, 'feature.js', 'export const ok = 2\n', 'user update')
+      else usable = false
+      return { allow: true }
+    }
+    await assert.rejects(scene.merge(adapter, { overrides: { beforeMerge }, evidenceGate: () => ({ usable }) }),
+      { code: change === 'commit' ? 'CANDIDATE_MOVED_BEFORE_WRITE' : 'EVIDENCE_NOT_USABLE' })
+    assert.equal(adapter.calls.merge.length, 0)
+    assert.equal(adapter.calls.closeIssue.length, 0)
+  })
+}
+
 test('FM-5 批准 A 后源头前进为 B：拒绝合入，不夹带新候选', async t => {
   const scene = await makeScene(t)
   const candidateA = await commitFile(scene.worktree, 'feature.js', 'export const ok = true\n', 'feat: candidate A')
