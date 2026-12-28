@@ -433,7 +433,7 @@ test('a definite pre-write rejection leaves the version not posted', async () =>
   const { root, intakeStore, listSpaces, workspaceRegistry, reference, ref } = await takenWithDraft()
   const state = publishExec()
   const exec = async (file, args) => {
-    if (file === 'git') return { code: 0, stdout: '!env GH_CONFIG_DIR=/tmp/not-supported /bin/sh auth git-credential' }
+    if (file === 'git') return { code: 0, stdout: 'credential.helper\n!env GH_CONFIG_DIR=/tmp/not-supported /bin/sh auth git-credential\0' }
     return state.exec(file, args)
   }
   await assert.rejects(

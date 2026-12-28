@@ -32,7 +32,8 @@ function makeRepo(dir, ghDir) {
   execFileSync('git', ['-C', dir, 'commit', '-m', 'init'])
   execFileSync('git', ['-C', dir, 'branch', 'dev'])
   execFileSync('git', ['-C', dir, 'remote', 'add', 'origin', 'https://github.com/acme-alpha/service-a.git'])
-  execFileSync('git', ['-C', dir, 'config', 'credential.https://github.com.helper', `!env GH_CONFIG_DIR=${ghDir} gh auth git-credential`])
+  execFileSync('git', ['-C', dir, 'config', '--add', 'credential.https://github.com.helper', ''])
+  execFileSync('git', ['-C', dir, 'config', '--add', 'credential.https://github.com.helper', `!env GH_CONFIG_DIR=${ghDir} gh auth git-credential`])
 }
 
 function writeFakeGh(binDir) {

@@ -10,7 +10,8 @@ test('CI reader routes non-github.com hosts through the repository credential he
   const exec = async (command, args, options) => {
     calls.push({ command, args, options })
     if (command === 'git') {
-      if (args.includes('config') && args.at(-1) === 'credential.https://ghe.example.com.helper') return { stdout: '!env GH_CONFIG_DIR=/tmp/ci-gh-route gh auth git-credential\n', stderr: '' }
+      if (args.includes('--get-regexp')) return { stdout: 'credential.https://ghe.example.com.helper\n!env GH_CONFIG_DIR=/tmp/ci-gh-route gh auth git-credential\0' }
+      if (args.includes('credential.hiveroutematch')) return { stdout: '1\n' }
       const error = new Error('no git config'); error.code = 1; throw error
     }
     if (command === 'gh') return { stdout: outputFor(), stderr: '' }
@@ -36,7 +37,7 @@ test('CI reader fails closed for an unsupported helper and never falls back to a
   const calls = []
   const exec = async (command, args) => {
     calls.push({ command, args })
-    if (command === 'git') return { stdout: '!f() { echo unsafe; }\n', stderr: '' }
+    if (command === 'git') return { stdout: 'credential.helper\n!f() { echo unsafe; }\0' }
     if (command === 'gh') return { stdout: outputFor('owner/repo'), stderr: '' }
     throw new Error('unexpected')
   }

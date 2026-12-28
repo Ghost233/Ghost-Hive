@@ -428,6 +428,7 @@ export function openReviewStore(filePath) {
   }
 
   return {
+    hasSession(sessionId) { return document.reviews.some(item => item.reviewer.sessionId === sessionId) },
     list() {
       return structuredClone(document.reviews)
     },

@@ -8,11 +8,11 @@ import { apply } from '../plugin/dsh-ghost-hive/index.js'
 
 // Boots the real plugin entry against a minimal host context so every tool is
 // validated by the real defineTool contract, and returns the registered tools.
-function boot() {
+function boot(include) {
   const captured = []
   const noop = () => {}
   const stubs = {
-    tools: { register: def => captured.push(def) },
+    tools: { include, register: def => captured.push(def) },
     logger: { info: noop, warn: noop, error: noop, debug: noop },
     workspaceRegistry: {},
     sessionController: {},
@@ -42,6 +42,64 @@ function boot() {
   const sizes = () => Object.fromEntries(fs.readdirSync(stateDir).filter(file => fs.statSync(path.join(stateDir, file)).isFile()).map(file => [file, fs.statSync(path.join(stateDir, file)).size]))
   return { captured, tool, stateDir, sizes }
 }
+
+test('role changes refresh defaults and optional groups replace each other', async t => {
+  const { captured, stateDir } = boot()
+  t.after(() => fs.rmSync(stateDir, { recursive: true, force: true }))
+  const { createHiveCatalog } = await import('../plugin/dsh-ghost-hive/lib/tool-catalog.js')
+  let source, role
+  const catalog = createHiveCatalog({ include(s) { source = s } }, () => role)
+  captured.forEach(catalog.register)
+  catalog.install()
+  const agent = { id: 'test' }
+  for (const [next, name] of Object.entries({ manager: 'plan_iteration', owner: 'owner_arrange_tasks', execution: 'register_wait', review: 'submit_review_round', arbitration: 'submit_adjudication' })) {
+    role = next
+    const count = { manager: 6, owner: 6, execution: 6, review: 5, arbitration: 4 }[role]
+    assert.equal(source.getAll(agent).length, count)
+    const picker = source.get('hive_tools', agent)
+    for (const group of picker.parameters.properties.group.enum) {
+      await picker.execute({ group }, { agent })
+      assert.ok(source.getAll(agent).length <= 12, `${role}/${group}`)
+    }
+    await picker.execute({ group: 'default' }, { agent })
+    if (role === 'review') for (const other of ['start_issue_review', 'resubmit_review', 'submit_adjudication']) assert.equal(source.get('hive_' + other, agent), undefined)
+    assert.ok(source.get('hive_' + name, agent))
+  }
+  assert.equal(source.get('hive_submit_review_round', agent), undefined)
+  const choose = source.get('hive_tools', agent)
+  await choose.execute({ group: 'settings' }, { agent })
+  assert.ok(source.get('hive_list_models', agent))
+  await choose.execute({ group: 'space' }, { agent })
+  assert.equal(source.get('hive_list_models', agent), undefined)
+  assert.ok(source.get('hive_submit_adjudication', agent))
+})
+
+test('scoped Hive catalog keeps original definitions, isolates choices and exposes every group', async t => {
+  let tools
+  const { stateDir } = boot(source => { tools = source })
+  t.after(() => fs.rmSync(stateDir, { recursive: true, force: true }))
+  assert.ok(tools)
+  const a = { session: { id: 'a' } }, b = { session: { id: 'b' } }
+  const list = agent => tools.getAll(agent).map(tool => tool.name)
+  const initial = list(a)
+  assert.deepEqual(initial, ['hive_list_spaces', 'hive_tools'])
+  assert.equal(tools.get('hive_submit_review_round', a), undefined)
+  const choose = tools.get('hive_tools', a)
+  const names = new Set(initial)
+  for (const group of choose.parameters.properties.group.enum) {
+    const result = await choose.execute({ group }, { agent: a })
+    assert.deepEqual(list(a), result.tools)
+    assert.deepEqual(list(b), initial)
+    for (const name of list(a)) {
+      assert.equal(tools.get(name, a), tools.get(name))
+      names.add(name)
+    }
+  }
+  assert.deepEqual([...names].sort(), list().sort())
+  await assert.rejects(choose.execute({ group: 'constructor' }, { agent: a }))
+  await choose.execute({ group: 'default' }, { agent: a })
+  assert.deepEqual(list(a), initial)
+})
 
 const WIRED = [
   'hive_start_issue_review', 'hive_submit_review_round', 'hive_request_review_fix', 'hive_resubmit_review',

@@ -877,6 +877,23 @@ window.__ModuleLoader__.load({
         loadingBranches: '读取远端、账号与分支…',
         remote: '远端',
         account: '账号',
+        checkAccount: '核对 GitHub 账号',
+        pinAccount: '固定 GitHub 账号',
+        pinReady: '账号已固定',
+        pinHelp: '请确认本仓库的提交身份。保存会写入 Git 配置、.ghswitch 和根目录 .gitignore。',
+        pinName: '提交姓名',
+        pinEmail: '提交邮箱',
+        pinChoose: '选择 GitHub 账号',
+        pinBatch: '检查全部仓库账号',
+        pinNeeded: '待固定',
+        pinFailed: '核验失败',
+        pinBind: '绑定并固定账号',
+        pinConfirm: '我已核对账号与提交身份',
+        accountDrift: '当前远端与绑定仓库不一致，请核对工作区。',
+        initOnBind: '绑定新业务仓时请负责人生成仓库说明（仅影响之后的绑定）',
+        ownerProfile: '查看负责人资料',
+        ownerProfileHint: '修改名称、头像、职责或补充提示时，请在已绑定的主会话中指定仓库和要修改的字段。',
+        checkingAccount: '正在核对账号…',
         currentBranch: '主检出分支',
         workspacePath: '工作区路径',
         owner: '负责人',
@@ -972,6 +989,27 @@ window.__ModuleLoader__.load({
         modelSettingsDraftBoundary: '请在所选工作区的主会话中核对并发送。已有草稿会保留，可复制指令手动粘贴。',
         modelSettingsStaleModel: '所选或预选的模型不在当前宿主可用目录中，未生成草稿；请重新选择可用模型。',
         modelSettingsStaleEffort: '预选推理强度不被当前模型支持，草稿已改用模型默认强度；可按需重选。',
+        serviceModelsTitle: '监督与独立诊断模型',
+        serviceModelsHelp: '巡检和独立诊断分别选模。保存后从下一次检查生效，不会更改角色或授权模型。',
+        serviceModelsTab: '巡检模型',
+        serviceModelSupervisionTitle: '监督巡检模型',
+        serviceModelSupervisionDesc: '用于周期/立即巡检与报告摘要；全局开关关闭时不发起巡检。',
+        serviceModelDiagnosisTitle: '独立诊断模型（Sol）',
+        serviceModelDiagnosisDesc: '仅用于复杂偏差或纠偏无效时的只读独立诊断；不会借用监督模型。',
+        serviceModelChoose: '未选择（不自动选择）',
+        serviceModelSave: '保存并生效',
+        serviceModelSaving: '保存中…',
+        serviceModelClear: '清除已保存配置',
+        serviceModelSourceSaved: '已保存（持久）',
+        serviceModelSourceConfig: '宿主配置',
+        serviceModelSourceNone: '未配置',
+        serviceModelDisabledBadge: '开关已关闭',
+        serviceModelMissingBadge: '不在当前目录',
+        serviceModelCurrentLabel: '当前生效',
+        serviceModelSavedReceipt: '{label}已保存并生效：{model}',
+        serviceModelClearedReceipt: '{label}已清除已保存配置，当前状态：{model}',
+        serviceModelSaveFailed: '保存{label}失败：{error}',
+        serviceModelCatalogUnavailable: '宿主模型目录暂不可用，无法选择模型；已保存配置继续保留。',
         navInspections: '巡检结果',
         inspTitle: '巡检结果',
         inspSubtitle: '跨空间核实监督巡检：每个空间独立保留最近 1000 条结果，第 1001 条只淘汰本空间最早记录；摘要淘汰不会删除或改写原生监督会话，原始历史仍从宿主原生会话按需读取。',
@@ -1123,7 +1161,12 @@ window.__ModuleLoader__.load({
         inspTargetsEmpty: '当前可见空间没有受管巡检目标。',
         inspTargetActiveLabel: '巡检中可用',
         inspTargetPausedLabel: '已暂停巡检',
+        inspTargetUnavailableLabel: '暂不可巡检',
         inspTargetRunningLabel: '检查进行中',
+        inspTargetsNotConfigured: '监督模型未配置：当前没有巡检中可用的目标（0）。请在「设置 → 巡检模型」中选择并保存。',
+        inspReasonNotConfigured: '未配置监督模型',
+        inspReasonGlobalOff: '监督开关已关闭',
+        inspReasonOverallPaused: '全局已暂停',
         inspPause: '暂停巡检',
         inspResume: '恢复巡检',
         inspCheckNow: '立即巡检',
@@ -1700,6 +1743,7 @@ window.__ModuleLoader__.load({
         reminderRuleOnceCompleted: '一次性提醒已完成',
         reminderRuleRulesTitle: '提醒规则',
         reminderRuleDeliveriesTitle: '最近送达的提醒',
+        olderDeliveries: '显示更早的送达记录',
         reminderRuleDeliveriesEmpty: '还没有送达记录',
         reminderRuleDeliveryInbox: '已入收件箱',
         reminderRuleNoticeDelivered: '总管通知已送达',
@@ -1844,6 +1888,23 @@ window.__ModuleLoader__.load({
         loadingBranches: 'Inspecting remote, account, and branches…',
         remote: 'Remote',
         account: 'Account',
+        checkAccount: 'Check GitHub account',
+        pinAccount: 'Pin GitHub account',
+        pinReady: 'Account pinned',
+        pinHelp: 'Confirm this repository’s commit identity. Saving updates Git config, .ghswitch and the root .gitignore.',
+        pinName: 'Commit name',
+        pinEmail: 'Commit email',
+        pinChoose: 'Choose a GitHub account',
+        pinBatch: 'Check all repository accounts',
+        pinNeeded: 'Not pinned',
+        pinFailed: 'Check failed',
+        pinBind: 'Bind and pin account',
+        pinConfirm: 'I have checked the account and commit identity',
+        accountDrift: 'Current origin differs from the bound repository. Check the workspace.',
+        initOnBind: 'Ask the owner for a description when binding a new business repository (future bindings only)',
+        ownerProfile: 'Owner profile',
+        ownerProfileHint: 'To edit the name, avatar, responsibility or instructions, specify the repository and fields in the bound main session.',
+        checkingAccount: 'Checking account…',
         currentBranch: 'Checked-out branch',
         workspacePath: 'Workspace path',
         owner: 'Owner',
@@ -1939,6 +2000,27 @@ window.__ModuleLoader__.load({
         modelSettingsDraftBoundary: 'This only builds a command draft and never writes settings directly. Sending it in a native session is still checked against current user authorization.',
         modelSettingsStaleModel: 'The selected or prefilled model is not in the current host catalog. No draft was generated; choose an available model.',
         modelSettingsStaleEffort: 'The prefilled reasoning effort is not offered by the current model. The draft uses the model default effort; pick another effort if needed.',
+        serviceModelsTitle: 'Supervision & diagnosis models',
+        serviceModelsHelp: 'Select supervision and diagnosis separately. Changes apply on the next check without affecting roles or authorization.',
+        serviceModelsTab: 'Patrol models',
+        serviceModelSupervisionTitle: 'Supervision patrol model',
+        serviceModelSupervisionDesc: 'Used for scheduled/immediate patrols and report summaries. No patrol runs while the global switch is off.',
+        serviceModelDiagnosisTitle: 'Independent diagnosis model (Sol)',
+        serviceModelDiagnosisDesc: 'Used only for read-only diagnosis on complex or ineffective deviations. Never borrows the supervision model.',
+        serviceModelChoose: 'Unselected (no auto-select)',
+        serviceModelSave: 'Save & apply',
+        serviceModelSaving: 'Saving…',
+        serviceModelClear: 'Clear saved choice',
+        serviceModelSourceSaved: 'Saved (persistent)',
+        serviceModelSourceConfig: 'Host config',
+        serviceModelSourceNone: 'Not configured',
+        serviceModelDisabledBadge: 'Switch off',
+        serviceModelMissingBadge: 'Not in catalog',
+        serviceModelCurrentLabel: 'Effective',
+        serviceModelSavedReceipt: '{label} saved and active: {model}',
+        serviceModelClearedReceipt: '{label} saved choice cleared. Current: {model}',
+        serviceModelSaveFailed: 'Failed to save {label}: {error}',
+        serviceModelCatalogUnavailable: 'The host model catalog is unavailable; saved choices are preserved.',
         navInspections: 'Inspections',
         inspTitle: 'Inspection results',
         inspSubtitle: 'Verified supervision patrols across spaces. Each space independently keeps its latest 1000 results; the 1001st evicts only its own earliest record. Evicting a summary never deletes or rewrites a native supervision session, and original history is read on demand from the Host.',
@@ -2090,7 +2172,12 @@ window.__ModuleLoader__.load({
         inspTargetsEmpty: 'No managed patrol targets exist in the currently visible spaces.',
         inspTargetActiveLabel: 'Patrol available',
         inspTargetPausedLabel: 'Patrol paused',
+        inspTargetUnavailableLabel: 'Unavailable for patrol',
         inspTargetRunningLabel: 'Check in progress',
+        inspTargetsNotConfigured: 'Supervision has no model configured. Choose one under Settings → Patrol models.',
+        inspReasonNotConfigured: 'Supervision model not configured',
+        inspReasonGlobalOff: 'Supervision switch off',
+        inspReasonOverallPaused: 'Globally paused',
         inspPause: 'Pause patrol',
         inspResume: 'Resume patrol',
         inspCheckNow: 'Inspect now',
@@ -2667,6 +2754,7 @@ window.__ModuleLoader__.load({
         reminderRuleOnceCompleted: 'One-time reminder completed',
         reminderRuleRulesTitle: 'Reminder rules',
         reminderRuleDeliveriesTitle: 'Recent reminder deliveries',
+        olderDeliveries: 'Show older deliveries',
         reminderRuleDeliveriesEmpty: 'No deliveries yet',
         reminderRuleDeliveryInbox: 'In inbox',
         reminderRuleNoticeDelivered: 'Manager notice delivered',
@@ -2869,6 +2957,7 @@ window.__ModuleLoader__.load({
       .hive-page .hive-repos-list { display: flex; flex-direction: column; gap: 8px; }
       .hive-page .hive-repos-add-form { scroll-margin-top: 56px; outline: none; }
       .hive-page .hive-repos-card { padding: 10px 12px; scroll-margin-top: 56px; outline: none; }
+.hive-page .hive-repos-card :is(input,select,button) { scroll-margin-top: calc(var(--hive-top) + 135px) }
       .hive-page .hive-repos-card-coord { border-left: 3px solid var(--dsw-alias-state-business-primary); background: color-mix(in srgb, var(--dsw-alias-button-primary-dimmed) 28%, var(--dsw-alias-bg-layer-1)); }
       .hive-page .hive-repos-card[hidden], .hive-page .hive-repos-card-body[hidden] { display: none; }
       .hive-page .hive-repos-section-anchor[hidden], .hive-page .hive-repos-section[hidden] { display: none; }
@@ -2912,6 +3001,10 @@ window.__ModuleLoader__.load({
     `
 
     const SIDEBAR_STATUS_CSS = `
+      .hive-trail { gap:7px; white-space:nowrap; }
+      .hive-stat { display:inline-flex; align-items:center; gap:2px; font:600 12px/1 system-ui; font-variant-numeric:tabular-nums; color:var(--dsw-alias-label-secondary); }
+      .hive-stat[data-stat=supervision] { color:var(--dsw-alias-state-warn-label,#bf6900); }
+      .hive-trail[data-supervision=online] .hive-stat[data-stat=supervision] { color:var(--dsw-alias-state-success-label,#148558); }
       .hive-trail, .hive-power { display:inline-flex; align-items:center; justify-content:center; color:#a7b2bf; }
       :is(.hive-trail,.hive-power)[data-phase=schedOn] { color:#35d99a; }
       :is(.hive-trail,.hive-power)[data-phase=schedChecked] { color:#ffbc45; }
@@ -3039,7 +3132,29 @@ window.__ModuleLoader__.load({
         branches.length ? h('datalist', { id: listId }, branches.map(b => h('option', { key: b.ref, value: b.name }, `${b.name} (${b.source === 'local' ? 'local' : b.ref})`))) : null)
     }
 
+    function accountDraft(plan) {
+      return { origin: plan.origin, login: plan.login, name: plan.name, email: plan.email, confirmed: false }
+    }
+
+    function AccountFields({ t, plan, draft, setDraft, busy }) {
+      if (!plan) return null
+      if (plan.problem) return h('p', { className: 'hive-hint', role: 'status' }, plan.problem)
+      if (plan.fixed) return h('p', { className: 'hive-hint', role: 'status' }, t('pinReady') + ' · ' + plan.login)
+      const update = patch => setDraft({ ...draft, confirmed: false, ...patch })
+      return h('fieldset', { className: 'hive-field', disabled: busy, style: { minWidth: 0, border: 0, padding: 0, margin: 0 } },
+        h('label', { className: 'hive-label' }, h('input', { type: 'checkbox', checked: !!draft, onChange: e => setDraft(e.target.checked ? accountDraft(plan) : null) }), ' ', t('pinAccount')),
+        draft && h('div', { className: 'hive-form' },
+          h('p', { className: 'hive-hint' }, t('pinHelp')),
+          h('label', { className: 'hive-field' }, t('account'), h('select', { className: 'hive-select', value: draft.login, required: true, disabled: !!plan.declared, onChange: e => update({ login: e.target.value, name: '', email: '' }) },
+            h('option', { value: '' }, t('pinChoose')), plan.candidates.map(v => h('option', { key: v, value: v }, v)))),
+          ['name', 'email'].map(key => h('label', { className: 'hive-field', key }, t(key === 'name' ? 'pinName' : 'pinEmail'),
+            h('input', { className: 'hive-input', type: key === 'email' ? 'email' : 'text', required: true, maxLength: 254, value: draft[key], onChange: e => update({ [key]: e.target.value }) }))),
+          h('label', { className: 'hive-hint' }, h('input', { type: 'checkbox', required: true, checked: draft.confirmed, onChange: e => update({ confirmed: e.target.checked }) }), ' ', t('pinConfirm'))))
+    }
+
     function BindWorkspaceForm({ t, space, workspaces, mode, onBound, onCancel, callRemote }) {
+      const [accountSetup, setAccountSetup] = useState(null)
+      const selected = useRef('')
       const [workspaceId, setWorkspaceId] = useState('')
       const [displayName, setDisplayName] = useState('')
       const [devBranch, setDevBranch] = useState('')
@@ -3059,24 +3174,27 @@ window.__ModuleLoader__.load({
       const emptyCoordination = mode === 'coordination' && inspection?.empty === true
       const pick = async (event) => {
         const id = event.target.value
+        selected.current = id
+        setAccountSetup(null)
         setWorkspaceId(id)
         setInspection(null)
         setDevBranch('')
         setDisplayName('')
         setError(null)
-        if (!id) return
+        if (!id) { setInspecting(false); return }
         const ws = workspaces.find(item => item.id === id)
         if (ws && !ws.binding) setDisplayName(ws.title)
         setInspecting(true)
         try {
           const facts = await callRemote('inspectWorkspace', { workspaceId: id })
+          if (selected.current !== id) return
           setInspection(facts)
           if (ws?.binding?.displayName) setDisplayName(ws.binding.displayName)
           else if (facts.repoName) setDisplayName(facts.repoName)
           const names = facts.branches.map(b => b.name)
           const preferred = facts.currentBranch && names.includes(facts.currentBranch) ? facts.currentBranch : names.includes('dev') ? 'dev' : names.find(n => n.endsWith('/dev')) ?? names[0] ?? ''
           setDevBranch(preferred)
-        } catch (err) { setError(err.message) } finally { setInspecting(false) }
+        } catch (err) { if (selected.current === id) setError(err.message) } finally { if (selected.current === id) setInspecting(false) }
       }
       const submit = async (event) => {
         event.preventDefault()
@@ -3084,8 +3202,8 @@ window.__ModuleLoader__.load({
         setBusy(true)
         setError(null)
         try {
-          if (mode === 'coordination') await onBound('enableMultiRepo', { spaceId: space.id, workspaceId, ...(emptyCoordination ? {} : { devBranch }) })
-          else await onBound('bindWorkspace', { spaceId: space.id, workspaceId, devBranch, displayName: displayName.trim() })
+          if (mode === 'coordination') await onBound('enableMultiRepo', { spaceId: space.id, workspaceId, ...(accountSetup ? { accountSetup } : {}), ...(emptyCoordination ? {} : { devBranch }) })
+          else await onBound('bindWorkspace', { spaceId: space.id, workspaceId, devBranch, displayName: displayName.trim(), ...(accountSetup ? { accountSetup } : {}) })
         } catch (err) { setError(err.message); setBusy(false) }
       }
       return h('section', { className: 'hive-card', 'aria-labelledby': headingId },
@@ -3107,6 +3225,8 @@ window.__ModuleLoader__.load({
             h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, t('remote')), h('span', { className: 'hive-fact-v hive-mono' }, inspection.remote ? `${inspection.remote.owner ?? ''}/${inspection.remote.repo ?? ''} · ${inspection.remote.url}` : t('noRemote'))),
             h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, t('account')), h('div', null, h(AccountBadge, { account: inspection.account, t }))),
             h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, t('currentBranch')), h('span', { className: 'hive-fact-v hive-mono' }, inspection.currentBranch ?? '—'))) : null,
+          inspection?.account?.status !== 'verified' && inspection?.account?.reason ? h('p', { className: 'hive-hint', role: 'status' }, inspection.account.reason) : null,
+          !isPromote && h(AccountFields, { t, plan: inspection?.accountPlan, draft: accountSetup, setDraft: setAccountSetup, busy }),
           emptyCoordination ? h('p', { className: 'hive-hint' }, t('emptyCoordinationHint')) : null,
           mode !== 'coordination' ? h('div', { className: 'hive-field' },
             h('label', { className: 'hive-label', htmlFor: dnId }, t('displayName')),
@@ -3116,7 +3236,7 @@ window.__ModuleLoader__.load({
             h(BranchSelect, { t, id: brId, branches: inspection?.branches ?? [], value: devBranch, onChange: setDevBranch }),
             h('span', { className: 'hive-hint', id: brHintId }, t('branchHint'))) : null,
           error ? h('p', { className: 'hive-error', role: 'alert' }, error) : null,
-          h('div', null, h('button', { type: 'submit', className: 'hive-btn hive-btn-primary', disabled: busy || inspecting || !workspaceId }, busy ? t('saving') : mode === 'coordination' ? t('coordination') : t('bindWorkspace')))))
+          h('div', null, h('button', { type: 'submit', className: 'hive-btn hive-btn-primary', disabled: busy || inspecting || !workspaceId || (accountSetup && !accountSetup.confirmed) }, busy ? t('saving') : accountSetup ? t('pinBind') : mode === 'coordination' ? t('coordination') : t('bindWorkspace')))))
     }
 
     function repoMatchesFilter(repo, role, query, roleFilter) {
@@ -3155,6 +3275,35 @@ window.__ModuleLoader__.load({
       const brId = useId()
       useUserInvalid(formRef)
       const repoTitle = repo.displayName ?? repo.repoName
+      const [verified, setVerified] = useState(null)
+      const [checking, setChecking] = useState(false)
+      const [plan, setPlan] = useState(null)
+      const [draft, setDraft] = useState(null)
+      const account = verified ?? repo.account
+      const saveAccount = async event => {
+        event.preventDefault()
+        if (!draft?.confirmed || checking) return
+        setChecking(true)
+        try {
+          const result = await callRemote('repositoryAccount', { input: { spaceId: space.id, workspaceId: repo.workspaceId, setup: draft } })
+          setPlan(result.accountPlan)
+          setVerified(result.account)
+          setDraft(null)
+        } catch (err) { setVerified({ status: 'unknown', reason: err.message }) }
+        finally { setChecking(false) }
+      }
+      const checkAccount = async () => {
+        setChecking(true)
+        try {
+          setDraft(null)
+          setPlan(null)
+          const facts = await callRemote('inspectWorkspace', { workspaceId: repo.workspaceId })
+          if (!repo.remote?.host || modelRepositoryKey(facts) !== modelRepositoryKey(repo)) throw new Error(t('accountDrift'))
+          setVerified(facts.account)
+          setPlan(facts.accountPlan)
+        } catch (err) { setVerified({ status: 'unknown', reason: err.message }) }
+        finally { setChecking(false) }
+      }
       const openEditor = async () => {
         setCardOpen(true)
         setEditing(true)
@@ -3196,7 +3345,7 @@ window.__ModuleLoader__.load({
             }, h('span', { className: 'hive-repos-chevron', 'aria-hidden': 'true' }, '▸')),
             h('h3', { className: 'hive-repo-name hive-repos-name', id: headingId }, repoTitle),
             h('span', { className: 'hive-badge ' + (role === 'coord' ? 'hive-badge-info' : 'hive-badge-muted') }, roleLabel),
-            h(AccountBadge, { account: repo.account, t }),
+            h(AccountBadge, { account, t }),
             editing && !isOpen ? h('span', { className: 'hive-badge hive-badge-warn', 'data-hive-draft': 'true' }, t('editingRepoDraft')) : null,
             !isOpen ? h('span', { className: 'hive-repos-collapsed-meta' },
               !ownerless && repo.devBranch ? h('span', { className: 'hive-mono' }, repo.devBranch.name) : null,
@@ -3213,6 +3362,12 @@ window.__ModuleLoader__.load({
             h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, t('devBranch')), h('span', { className: 'hive-fact-v hive-mono' }, ownerless ? t('noDevBranch') : repo.devBranch ? `${repo.devBranch.name} (${repo.devBranch.source === 'remote' ? 'remote' : 'local'})` : '—')),
             h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, t('workspace')), h('span', { className: 'hive-fact-v' }, repo.workspaceTitle)),
             h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, t('workspacePath')), h('span', { className: 'hive-fact-v hive-mono' }, repo.workspacePath))),
+          h('div', { className: 'hive-actions' },
+            h('button', { type: 'button', className: 'hive-btn hive-btn-sm', 'data-hive-action': 'check-account', disabled: checking, onClick: checkAccount }, checking ? t('checkingAccount') : t('checkAccount')),
+            h('span', { role: 'status', className: 'hive-hint' }, account?.status === 'verified' ? account.login : account?.reason ?? t('unknown'))),
+          plan && h('form', { className: 'hive-form', onSubmit: saveAccount },
+            h(AccountFields, { t, plan, draft, setDraft, busy: checking || busy }),
+            draft && h('button', { type: 'submit', className: 'hive-btn hive-btn-primary', disabled: busy || checking || !draft.confirmed }, t('pinAccount'))),
           h('div', { className: 'hive-owner-box', 'data-hive-owner': ownerless ? 'none' : repo.owner.id },
             ownerless
               ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: 3, minWidth: 0 } },
@@ -3229,6 +3384,11 @@ window.__ModuleLoader__.load({
                       onClick: consultOwner,
                     }, t('consult')),
                     h('span', { className: 'hive-hint' }, repo.owner.sessionId ? t('consultOpensSession') : t('consultDraftHint'))))),
+          !ownerless && h('details', { className: 'hive-hint' },
+            h('summary', null, t('ownerProfile')),
+            h('div', { style: { whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' } },
+              [repo.owner.avatar, repo.owner.displayName, repo.owner.responsibility, repo.owner.supplement].filter(Boolean).join('\n')),
+            h('p', null, t('ownerProfileHint'))),
           editing ? h('form', { ref: formRef, className: 'hive-form', onSubmit: submit, 'aria-labelledby': headingId },
             h('div', { className: 'hive-grid-2' },
               h('div', { className: 'hive-field' },
@@ -3650,6 +3810,34 @@ window.__ModuleLoader__.load({
             : null) : null)
     }
 
+    function AccountChecks({ t, space, callRemote }) {
+      const [rows, setRows] = useState([])
+      const [running, setRunning] = useState(false)
+      const current = useRef(0)
+      useEffect(() => () => { current.current++ }, [space.id])
+      const repos = repoListOf(space)
+      const check = async () => {
+        const id = ++current.current
+        setRunning(true)
+        setRows([])
+        for (const repo of repos) {
+          if (id !== current.current) return
+          let text
+          try {
+            const { accountPlan: p } = await callRemote('repositoryAccount', { input: { spaceId: space.id, workspaceId: repo.workspaceId } })
+            text = p.problem || (p.fixed ? t('pinReady') + ' · ' + p.login : t('pinNeeded') + (p.login ? ' · ' + p.login : ''))
+          } catch (err) { text = t('pinFailed') + ' · ' + err.message }
+          if (id !== current.current) return
+          setRows(prev => [...prev, [repo.displayName || repo.repoName, text]])
+        }
+        setRunning(false)
+      }
+      return repos.length > 0 && h('div', { className: 'hive-card' },
+        h('button', { type: 'button', className: 'hive-btn', onClick: running ? () => { current.current++; setRunning(false) } : check }, running ? t('cancel') : t('pinBatch')),
+        (running || rows.length > 0) && h('span', { role: 'status' }, ` ${rows.length} / ${repos.length}`),
+        rows.length > 0 && h('ul', { className: 'hive-hint', style: { maxHeight: 240, overflow: 'auto' } }, rows.map(([name, text], i) => h('li', { key: i }, name + ' · ' + text))))
+    }
+
     function SpaceDetail({ t, space, snapshot, callRemote, refresh, notify, openSession, unarchiveSession, startConsult }) {
       const [busy, setBusy] = useState(false)
       const [adding, setAdding] = useState(false)
@@ -3797,7 +3985,12 @@ window.__ModuleLoader__.load({
           h(ManagerChat, { t, space, callRemote, refresh, openSession, unarchiveSession })),
         notice ? h('p', { className: 'hive-notice', role: 'status' }, notice) : null,
         h('div', { id: infoAnchor, className: 'hive-repos-section-anchor', tabIndex: -1 },
-          h(SpaceInfoForm, { key: space.id, t, space, options: snapshot.options, busy, onSave: args => run('updateSpace', args, t('savedSpace')) })),
+          h(SpaceInfoForm, { key: space.id, t, space, options: snapshot.options, busy, onSave: args => run('updateSpace', args, t('savedSpace')) }),
+          space.multiRepoMode && h('label', { className: 'hive-hint' },
+            h('input', { type: 'checkbox', checked: space.repoDescriptionInitOnBind === true, disabled: busy,
+              onChange: event => run('setRepoDescriptionInitOnBind', { spaceId: space.id, enabled: event.target.checked }, t('savedSpace')).catch(err => setNotice(err.message)) }),
+            t('initOnBind'))),
+        h(AccountChecks, { key: space.id, t, space, callRemote }),
         space.multiRepoMode && !space.coordinationRepo
           ? h(BindWorkspaceForm, { key: space.id + ':coord', t, space, workspaces: snapshot.workspaces, mode: 'coordination', callRemote, onBound: (m, a) => run(m, a, t('savedSpace')) })
           : null,
@@ -5493,6 +5686,7 @@ window.__ModuleLoader__.load({
       const [eventRuleQuery, setEventRuleQuery] = useState('')
       const [timedRuleFilter, setTimedRuleFilter] = useState('all')
       const [timedRuleQuery, setTimedRuleQuery] = useState('')
+      const [deliveryLimit, setDeliveryLimit] = useState(30)
       const recipient = selectedRecipient || (eventDeliveryMode === 'wake' ? 'session' : 'manager')
       const receiverId = useId(), receiverRepoId = useId(), receiverTicketId = useId()
       const titleId = useId()
@@ -5706,7 +5900,7 @@ window.__ModuleLoader__.load({
       }
       const deliveries = [...(snapshot?.deliveries ?? []), ...(snapshot?.eventDeliveries ?? [])]
         .sort((a, b) => String(b.scheduledAt ?? '').localeCompare(String(a.scheduledAt ?? '')) || String(b.id).localeCompare(String(a.id)))
-        .slice(0, 30)
+
       const spaceNameOf = id => allSpaces.find(space => space.id === id)?.name ?? id
       const filteredEventRules = eventRules.filter(rule => {
         if (eventRuleFilter === 'active' && !rule.enabled) return false
@@ -5996,7 +6190,7 @@ window.__ModuleLoader__.load({
           h('div', { className: 'hive-card-head' },
             h('h2', { className: 'hive-card-title' }, t('reminderRuleDeliveriesTitle')),
             h('span', { className: 'hive-badge hive-badge-ok' }, t('reminderRuleDeliveryInbox') + ' ' + String(deliveries.length))),
-          deliveries.length === 0 ? h('p', { className: 'hive-hint', style: { margin: 0 } }, t('reminderRuleDeliveriesEmpty')) : h('div', { className: 'hive-event-list' }, deliveries.map(item => h('article', { key: item.id, className: 'hive-event', 'data-hive-notification': item.id },
+          deliveries.length === 0 ? h('p', { className: 'hive-hint', style: { margin: 0 } }, t('reminderRuleDeliveriesEmpty')) : h('div', { className: 'hive-event-list' }, deliveries.slice(0, deliveryLimit).map(item => h('article', { key: item.id, className: 'hive-event', 'data-hive-notification': item.id },
             h('div', { className: 'hive-event-head' },
               h('span', { className: 'hive-badge hive-badge-ok' }, t('reminderRuleDeliveryInbox')),
               h('span', { className: 'hive-badge hive-badge-info' }, t(item.deliveryMode === 'wake' || item.mode === 'wake' ? 'reminderRuleModeTagWake' : 'reminderRuleModeTagNotice')),
@@ -6018,7 +6212,8 @@ window.__ModuleLoader__.load({
               item.deliveryMode === 'wake' ? h('span', { className: ruleWorkTone(item.work?.status) }, t('eventRuleWorkTag') + ' · ' + t(RULE_WORK_LABEL[item.work?.status] ?? 'eventRuleWorkNotStarted')) : null,
               item.deliveryMode === 'wake' ? h('span', { className: 'hive-cell-sub' }, t('eventRuleWakeTargetMeta') + ' · ' + (item.targetSessionId ?? '—')) : null,
               item.work?.error ? h('span', { className: 'hive-cell-sub' }, item.work.error) : null,
-              item.mode !== 'wake' && item.notice?.error ? h('span', { className: 'hive-cell-sub' }, item.notice.error) : null))))),
+              item.mode !== 'wake' && item.notice?.error ? h('span', { className: 'hive-cell-sub' }, item.notice.error) : null)))),
+          deliveries.length > deliveryLimit && h('button', { type: 'button', className: 'hive-btn', 'data-hive-action': 'older-deliveries', onClick: () => setDeliveryLimit(deliveryLimit + 30) }, t('olderDeliveries') + ' (' + (deliveries.length - deliveryLimit) + ')')),
         h('style', null, PAGES_SCOPED_CSS))
     }
 
@@ -6261,7 +6456,127 @@ window.__ModuleLoader__.load({
               feedback ? h('p', { role: 'status', className: 'hive-meta' }, t(feedback)) : null))) : null)
     }
 
+    const SERVICE_MODEL_META = [
+      { id: 'supervision', titleKey: 'serviceModelSupervisionTitle', descKey: 'serviceModelSupervisionDesc' },
+      { id: 'diagnosis', titleKey: 'serviceModelDiagnosisTitle', descKey: 'serviceModelDiagnosisDesc' },
+    ]
+
+    function ServiceModelsSection({ t, payload, callRemote, onSaved }) {
+      const [drafts, setDrafts] = useState({})
+      const [busyId, setBusyId] = useState(null)
+      const [feedback, setFeedback] = useState({})
+      const catalog = Array.isArray(payload?.catalog) ? payload.catalog : []
+      const services = payload?.serviceModels && typeof payload.serviceModels === 'object' ? payload.serviceModels : null
+      const routeOf = selection => selection?.provider && selection?.model ? `${selection.provider}/${selection.model}` : ''
+      const sourceBadge = entry => {
+        if (entry?.source === 'saved') return ['hive-badge-ok', 'serviceModelSourceSaved']
+        if (entry?.source === 'config') return ['hive-badge-info', 'serviceModelSourceConfig']
+        return ['hive-badge-muted', 'serviceModelSourceNone']
+      }
+      const saveService = async (meta, selection) => {
+        if (busyId !== null || typeof callRemote !== 'function') return
+        const label = t(meta.titleKey)
+        setBusyId(meta.id)
+        setFeedback(prev => ({ ...prev, [meta.id]: null }))
+        try {
+          const result = await callRemote('setServiceModel', { input: { service: meta.id, selection } })
+          const modelText = result?.effective?.selection ? routeOf(result.effective.selection) : t('serviceModelSourceNone')
+          setDrafts(prev => {
+            const next = { ...prev }
+            delete next[meta.id]
+            return next
+          })
+          setFeedback(prev => ({
+            ...prev,
+            [meta.id]: {
+              tone: 'ok',
+              text: t(selection === null ? 'serviceModelClearedReceipt' : 'serviceModelSavedReceipt')
+                .replace('{label}', label)
+                .replace('{model}', modelText),
+            },
+          }))
+          if (typeof onSaved === 'function') onSaved(result)
+        } catch (error) {
+          setFeedback(prev => ({
+            ...prev,
+            [meta.id]: {
+              tone: 'error',
+              text: t('serviceModelSaveFailed')
+                .replace('{label}', label)
+                .replace('{error}', String(error?.message ?? error)),
+            },
+          }))
+        } finally {
+          setBusyId(null)
+        }
+      }
+      return h('section', { className: 'hive-card', 'data-service-models': 'true', style: { marginTop: 14 } },
+        h('h3', { className: 'hive-card-title' }, t('serviceModelsTitle')),
+        h('p', { className: 'hive-card-desc' }, t('serviceModelsHelp')),
+        payload === undefined ? h('p', { role: 'status' }, t('wizLoading')) : null,
+        payload === null ? h('p', { role: 'status' }, t('modelSettingsLoadFailed')) : null,
+        payload && !catalog.length ? h('p', { className: 'hive-roles-warning', role: 'status' }, t('serviceModelCatalogUnavailable')) : null,
+        payload ? h('div', { className: 'hive-service-models-grid' },
+          SERVICE_MODEL_META.map(meta => {
+            const entry = services?.[meta.id] ?? { id: meta.id, configured: false, selection: null, source: 'none', saved: null, inCatalog: null, enabled: true }
+            const currentRoute = routeOf(entry.selection)
+            const savedRoute = routeOf(entry.saved)
+            const draftRoute = Object.prototype.hasOwnProperty.call(drafts, meta.id) ? drafts[meta.id] : currentRoute
+            const chosenModel = catalog.find(item => `${item.provider}/${item.id}` === draftRoute) ?? null
+            const [badgeCls, badgeKey] = sourceBadge(entry)
+            const note = feedback[meta.id] ?? null
+            const isBusy = busyId === meta.id
+            const canSave = Boolean(chosenModel) && !isBusy && busyId === null && draftRoute !== savedRoute
+            return h('div', { key: meta.id, className: 'hive-service-model-card', 'data-service-model': meta.id },
+              h('div', { className: 'hive-roles-card-top' },
+                h('h4', { className: 'hive-roles-heading' }, t(meta.titleKey)),
+                h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap' } },
+                  h('span', { className: 'hive-badge ' + badgeCls }, t(badgeKey)),
+                  entry.enabled === false ? h('span', { className: 'hive-badge hive-badge-warn' }, t('serviceModelDisabledBadge')) : null,
+                  entry.inCatalog === false ? h('span', { className: 'hive-badge hive-badge-danger' }, t('serviceModelMissingBadge')) : null)),
+              h('p', { className: 'hive-roles-hint' }, t(meta.descKey)),
+              h('div', { className: 'hive-roles-model', 'data-service-current': meta.id }, `${t('serviceModelCurrentLabel')}：${currentRoute || t('serviceModelSourceNone')}`),
+              h('div', { className: 'hive-field' },
+                h('label', { className: 'hive-label', htmlFor: `serviceModelSelect-${meta.id}` }, t('modelSettingsModel')),
+                h('select', {
+                  id: `serviceModelSelect-${meta.id}`,
+                  className: 'hive-select',
+                  disabled: busyId !== null || !catalog.length,
+                  value: chosenModel ? draftRoute : '',
+                  onChange: e => {
+                    const value = e.target.value
+                    setFeedback(prev => ({ ...prev, [meta.id]: null }))
+                    setDrafts(prev => ({ ...prev, [meta.id]: value }))
+                  },
+                },
+                  h('option', { value: '' }, t('serviceModelChoose')),
+                  ...catalog.map(item => {
+                    const id = `${item.provider}/${item.id}`
+                    return h('option', { key: id, value: id }, item.name && item.name !== item.id ? `${item.name} (${id})` : id)
+                  }))),
+              entry.inCatalog === false && currentRoute ? h('p', { className: 'hive-roles-warning', role: 'status' }, t('modelSettingsStaleModel')) : null,
+              h('div', { className: 'hive-owner-actions', style: { marginTop: 4 } },
+                h('button', {
+                  id: `serviceModelSave-${meta.id}`,
+                  type: 'button',
+                  className: 'hive-btn hive-btn-primary',
+                  disabled: !canSave,
+                  onClick: () => saveService(meta, { provider: chosenModel.provider, model: chosenModel.id }),
+                }, isBusy ? t('serviceModelSaving') : t('serviceModelSave')),
+                entry.saved ? h('button', {
+                  id: `serviceModelClear-${meta.id}`,
+                  type: 'button',
+                  className: 'hive-btn',
+                  disabled: busyId !== null,
+                  onClick: () => saveService(meta, null),
+                }, t('serviceModelClear')) : null),
+              note ? h('p', { className: note.tone === 'error' ? 'hive-error' : 'hive-notice', role: note.tone === 'error' ? 'alert' : 'status', 'data-service-feedback': meta.id, style: { margin: 0 } }, note.text) : null)
+          })) : null)
+    }
+
     const ROLES_CSS = [
+      '.hive-page .hive-service-models-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(280px, 100%), 1fr)); gap: 12px; margin-top: 12px; }',
+      '.hive-page .hive-service-model-card { display: flex; flex-direction: column; gap: 10px; min-width: 0; padding: 12px; border-radius: 10px; border: 1px solid var(--dsw-alias-border-l3); background: var(--dsw-alias-bg-layer-2); }',
       '.hive-page .hive-roles-scope-bar { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px; margin-bottom: 16px; }',
       '.hive-page .hive-roles-overview { display: flex; flex-direction: column; gap: 10px; margin-bottom: 18px; }',
       '.hive-page .hive-roles-toolbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }',
@@ -6296,10 +6611,10 @@ window.__ModuleLoader__.load({
         value: choice === 'custom' ? parseCustomCapacity(custom) : Number(choice) }
     }
 
-    function SettingsPage({ t, callRemote, startModelDraft, copyModelDraft, schedulingRequest }) {
-      const [section, setSection] = useState(schedulingRequest ? 'scheduling' : 'roles')
-      useEffect(() => { if (schedulingRequest) setSection('scheduling') }, [schedulingRequest])
-      const groups = [['roles', 'modelSettingsTitle'], ['scheduling', 'schedTitle'], ['capacity', 'settingsCapacity'], ['capabilities', 'settingsCapabilities']]
+    function SettingsPage({ t, callRemote, startModelDraft, copyModelDraft, settingsRequest }) {
+      const [section, setSection] = useState(settingsRequest?.section ?? 'roles')
+      useEffect(() => { if (settingsRequest) setSection(settingsRequest.section) }, [settingsRequest])
+      const groups = [['roles', 'modelSettingsTitle'], ['services', 'serviceModelsTab'], ['scheduling', 'schedTitle'], ['capacity', 'settingsCapacity'], ['capabilities', 'settingsCapabilities']]
       const groupProps = id => ({ className: 'hive-settings-group', hidden: section !== id, 'data-settings-section': id, id: `hive-settings-${id}` })
       const [refresh, setRefresh] = useState(0)
       const [modelPayload, setModelPayload] = useState(undefined)
@@ -6353,6 +6668,18 @@ window.__ModuleLoader__.load({
             'aria-controls': `hive-settings-${id}`, onClick: () => setSection(id) }, t(key)))),
         h('div', groupProps('roles'),
           h(ModelSettingsSection, { t, payload: modelPayload, startModelDraft, copyModelDraft })),
+        h('div', groupProps('services'),
+          h(ServiceModelsSection, {
+            t, payload: modelPayload, callRemote,
+            onSaved: next => {
+              if (next && typeof next === 'object') {
+                setModelPayload(prev => prev && typeof prev === 'object'
+                  ? { ...prev, ...(next.serviceModels ? { serviceModels: next.serviceModels } : {}), ...(next.supervision ? { supervision: next.supervision } : {}), ...(next.catalog ? { catalog: next.catalog } : {}) }
+                  : prev)
+              }
+              setRefresh(n => n + 1)
+            },
+          })),
         h('div', groupProps('scheduling'),
           h('p', { className: 'hive-subtitle' }, t('settingsSubtitle')),
           h(SchedulingSettings, { t, callRemote, refresh })),
@@ -6628,12 +6955,19 @@ window.__ModuleLoader__.load({
         row.addEventListener('click', onClick)
         return () => row.removeEventListener('click', onClick)
       }, [entryClicks])
-      const phase = statusStore.snapshot()?.schedulingPhase
+      const snapshot = statusStore.snapshot()
+      const phase = snapshot?.schedulingPhase
+      const metrics = snapshot?.metrics
+      const supervision = snapshot?.supervision ?? metrics?.supervision
+      const health = typeof supervision === 'string' ? supervision : supervision?.status
+      const count = value => typeof value === 'number' ? String(value) : '–'
+      const occupied = count(metrics?.occupancy?.occupied), pending = count(metrics?.pending)
       const active = phase === 'active'
       const waiting = phase === 'awaiting-manual-resume'
       const paused = phase === 'disabled'
       const state = active ? 'schedOn' : waiting ? 'schedChecked' : paused ? 'schedOff' : 'unknown'
       const label = `Hive · ${t('schedTitle')} · ${t(state)}`
+      const hint = `${label} · ${t('trailOccupancy')} ${occupied} · ${t('trailPending')} ${pending} · ${t('trailSupervision')} ${phase ? supervisionLabelOf(supervision, t) : t('unknown')}`
       const shortcut = useRef(null)
       // The brand itself can start a new session. Insert a sibling in this sidebar only.
       useEffect(() => {
@@ -6659,14 +6993,21 @@ window.__ModuleLoader__.load({
         button.title = label
         button.setAttribute('aria-label', label)
         button.dataset.phase = state
-        const icon = hostRef.current.querySelector('svg').cloneNode(true)
+        const icon = hostRef.current.querySelector('.hive-phase').cloneNode(true)
         icon.lastElementChild.setAttribute('d', 'M12 6v6 M8.2 8.9a5.2 5.2 0 1 0 7.6 0')
         button.replaceChildren(icon)
       }, [wide, state, label, entryClicks])
       const mark = active ? 'M7.6 12.2l3 3 5.9-6.3' : waiting ? 'M10 8.7v6.6l5.6-3.3Z' : paused ? 'M10 9v6m4-6v6' : 'M12 8v4m0 3v.1'
-      return h('span', { ref: hostRef, className: 'hive-trail', title: label, role: 'img', 'aria-label': label, 'data-phase': state },
+      const glyph = (kind, path, value) => wide && h('small', { className: 'hive-stat', 'data-stat': kind },
+        h('svg', { viewBox: '0 0 20 20', width: 16, height: 16, fill: 'none', stroke: 'currentColor', strokeWidth: 1.8, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true }, h('path', { d: path })), value)
+      const eye = 'M1.5 10Q10 -2 18.5 10Q10 22 1.5 10Z'
+      const eyeMark = health === 'online' ? 'M7 10l2 2 4-4' : health === 'waiting' ? 'M8 10h4' : 'M3 2l14 16'
+      return h('span', { ref: hostRef, className: 'hive-trail', title: hint, role: 'img', 'aria-label': hint, 'data-phase': state, 'data-supervision': phase ? health : 'unknown' },
+        glyph('occupied', 'M6 6a4 4 0 1 0 8 0a4 4 0 1 0-8 0M3 18c0-7 14-7 14 0', occupied),
+        glyph('pending', 'M3 4h14v12H3zM3 10h4l1 2h4l1-2h4', pending),
+        glyph('supervision', eye + (phase ? eyeMark : 'M8 10h4')),
         h('style', null, SIDEBAR_STATUS_CSS),
-        h('svg', { viewBox: '0 0 24 24', width: wide ? 22 : 16, height: wide ? 22 : 16, 'aria-hidden': true },
+        h('svg', { className: 'hive-phase', viewBox: '0 0 24 24', width: wide ? 22 : 16, height: wide ? 22 : 16, 'aria-hidden': true },
           h('path', { fill: 'currentColor', d: 'M10 1.9a4 4 0 0 1 4 0l6 3.5a4 4 0 0 1 2 3.4v6.4a4 4 0 0 1-2 3.4l-6 3.5a4 4 0 0 1-4 0l-6-3.5a4 4 0 0 1-2-3.4V8.8a4 4 0 0 1 2-3.4Z' }),
           h('path', { d: mark, fill: 'none', stroke: '#10202a', strokeWidth: 2.2, strokeLinecap: 'round', strokeLinejoin: 'round' })))
     }
@@ -6752,7 +7093,7 @@ window.__ModuleLoader__.load({
       '@container (width < 720px) { .hive-insp-table thead { display: none; } .hive-insp-table, .hive-insp-table tbody, .hive-insp-table tr, .hive-insp-table td { display: block; } .hive-insp-table tr { border-bottom: 1px solid var(--dsw-alias-border-l2); padding: 6px 0; } .hive-insp-table td { border: 0; padding: 4px 10px; } .hive-insp-table td::before { content: attr(data-label) "："; font-weight: 700; color: var(--dsw-alias-label-secondary); } }',
     ].join('\n')
 
-    function InspectionHistoryPage({ t, callRemote, openSession, continueInspection }) {
+    function InspectionHistoryPage({ t, callRemote, openSession, continueInspection, openModels }) {
       const PAGE_LIMIT = 20
       const [snapshot, setSnapshot] = useState(null)
       const [loading, setLoading] = useState(true)
@@ -6904,11 +7245,19 @@ window.__ModuleLoader__.load({
       const spaces = Array.isArray(snapshot?.spaces) ? snapshot.spaces : []
       const records = Array.isArray(snapshot?.records) ? snapshot.records : []
       const targetRows = Array.isArray(targets?.targets) ? targets.targets : []
-      const activeTargetCount = targetRows.filter(target => !target.paused).length
-      const pausedTargetCount = targetRows.length - activeTargetCount
+      const supervisionNotConfigured = targets?.settings?.configured === false
+      const activeTargetCount = targetRows.filter(target => !target.paused && target.checkable === true).length
+      const pausedTargetCount = targetRows.filter(target => target.paused === true).length
+      const unavailableTargetCount = targetRows.length - activeTargetCount - pausedTargetCount
+      const targetReasonLabel = reason => ({
+        'not-configured': t('inspReasonNotConfigured'),
+        'global-switch-off': t('inspReasonGlobalOff'),
+        'overall-paused': t('inspReasonOverallPaused'),
+      }[reason] ?? reason)
       const filteredTargets = targetRows.filter(target => {
-        if (targetFilter === 'active' && target.paused) return false
+        if (targetFilter === 'active' && (target.paused || target.checkable !== true)) return false
         if (targetFilter === 'paused' && !target.paused) return false
+        if (targetFilter === 'unavailable' && (target.paused || target.checkable === true)) return false
         return matchesPagesQuery(targetQuery, [target.issueKey, target.spaceName, target.reason, target.state])
       })
       const resetTargetFilters = () => { setTargetQuery(''); setTargetFilter('all') }
@@ -6926,7 +7275,8 @@ window.__ModuleLoader__.load({
       return h('div', { className: 'hive-insp-page hive-pages-inspection', 'data-inspection-page': 'true' },
         h('style', null, INSPECTION_CSS + '\n' + PAGES_SCOPED_CSS),
         h('div', { className: 'hive-header' },
-          h('div', null, h('h1', { className: 'hive-title' }, t('inspTitle')), h('p', { className: 'hive-subtitle' }, t('inspSubtitle')))),
+          h('div', null, h('h1', { className: 'hive-title' }, t('inspTitle')), h('p', { className: 'hive-subtitle' }, t('inspSubtitle'))),
+          h('button', { type: 'button', className: 'hive-btn', onClick: openModels }, t('serviceModelsTab'))),
         snapshot?.available === false
           ? h('div', { className: 'hive-card' }, h('p', { className: 'hive-hint', style: { margin: 0 }, role: 'status' }, t('inspUnavailable')))
           : null,
@@ -6941,10 +7291,16 @@ window.__ModuleLoader__.load({
           targetsLoading && targets === null ? h('p', { className: 'hive-hint', role: 'status', 'aria-live': 'polite', style: { margin: 0 } }, t('inspTargetsLoading')) : null,
           targets && targets.available === false ? h('p', { className: 'hive-hint', role: 'status', style: { margin: 0 } }, t('inspTargetsUnavailable')) : null,
           targets && targets.available !== false && !targetsLoading && targetRows.length === 0 ? h('p', { className: 'hive-hint', role: 'status', style: { margin: 0 } }, t('inspTargetsEmpty')) : null,
+          supervisionNotConfigured ? h('p', { className: 'hive-warn-box', role: 'status', 'data-supervision-unconfigured': 'true', style: { margin: 0 } }, t('inspTargetsNotConfigured')) : null,
           targetRows.length > 0
             ? h('div', { className: 'hive-pages-target-tools' },
                 h('div', { className: 'hive-pages-segments', role: 'group', 'aria-label': t('inspTargetsFilterLabel') },
-                  [['all', t('filterAll') + ' (' + targetRows.length + ')'], ['active', t('inspTargetActiveLabel') + ' (' + activeTargetCount + ')'], ['paused', t('inspTargetPausedLabel') + ' (' + pausedTargetCount + ')']].map(([id, label]) =>
+                  [
+                    ['all', t('filterAll') + ' (' + targetRows.length + ')'],
+                    ['active', t('inspTargetActiveLabel') + ' (' + activeTargetCount + ')'],
+                    ['paused', t('inspTargetPausedLabel') + ' (' + pausedTargetCount + ')'],
+                    ...(unavailableTargetCount > 0 ? [['unavailable', t('inspTargetUnavailableLabel') + ' (' + unavailableTargetCount + ')']] : []),
+                  ].map(([id, label]) =>
                     h('button', { key: id, type: 'button', className: 'hive-btn hive-btn-sm' + (targetFilter === id ? ' hive-btn-primary' : ''), 'aria-pressed': targetFilter === id, onClick: () => setTargetFilter(id) }, label))),
                 h('div', { className: 'hive-pages-field hive-pages-target-search' },
                   h('label', { className: 'hive-visually-hidden', htmlFor: 'hive-pages-target-search' }, t('inspTargetsSearchLabel')),
@@ -6955,7 +7311,7 @@ window.__ModuleLoader__.load({
           filteredTargets.length > 0
             ? h('ul', { className: 'hive-insp-targets' }, filteredTargets.map(target => {
                 const targetState = target.paused ? 'paused' : target.inFlight ? 'in-flight' : (target.checkable ? 'active' : (target.reason ?? target.state ?? 'waiting'))
-                const targetLabel = target.paused ? t('inspTargetPausedLabel') : target.inFlight ? t('inspTargetRunningLabel') : (target.checkable ? t('inspTargetActiveLabel') : (target.reason ?? target.state ?? statusLabel(target.status)))
+                const targetLabel = target.paused ? t('inspTargetPausedLabel') : target.inFlight ? t('inspTargetRunningLabel') : (target.checkable ? t('inspTargetActiveLabel') : (targetReasonLabel(target.reason) ?? target.state ?? statusLabel(target.status)))
                 const working = targetBusy === target.issueKey
                 return h('li', { key: target.issueKey, className: 'hive-insp-target', 'data-target-issue': target.issueKey, 'data-target-paused': target.paused ? 'true' : 'false' },
                   h('div', { className: 'hive-insp-target-main' },
@@ -7068,7 +7424,7 @@ window.__ModuleLoader__.load({
 .hive-page .hive-tab { min-height: 42px; padding-inline: clamp(7px, 1.8cqi, 18px) }
 .hive-page .hive-tab:focus-visible, .hive-page .hive-settings-links button:focus-visible { outline: 2px solid var(--dsw-alias-state-business-primary); outline-offset: -3px }
 .hive-page .hive-list-panel { top: var(--hive-rail); max-height: calc(100% - var(--hive-rail)); overflow: auto }
-.hive-page .hive-settings-links { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 4px; background: var(--dsw-alias-bg-layer-1); border: 1px solid var(--dsw-alias-border-l2); padding: 4px; border-radius: 12px }
+.hive-page .hive-settings-links { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 4px; background: var(--dsw-alias-bg-layer-1); border: 1px solid var(--dsw-alias-border-l2); padding: 4px; border-radius: 12px }
 .hive-page .hive-settings-links button { color: inherit; font: inherit; font-size: 14px; cursor: pointer; border: 1px solid transparent; border-radius: 8px; padding: 10px 4px; background: none; overflow-wrap: anywhere }
 .hive-page .hive-settings-links button:hover { background: var(--dsw-alias-interactive-bg-hover) }
 .hive-page .hive-settings-links button[aria-pressed=true] { color: var(--dsw-alias-state-business-primary); border-color: currentColor; font-weight: 650; background: color-mix(in srgb, currentColor 9%, var(--dsw-alias-bg-base)) }
@@ -7092,11 +7448,46 @@ window.__ModuleLoader__.load({
 }
     `
 
+    // Leave the host's recovery card reachable without dismissing or restyling it.
+    function avoidRecoveryCard(page) {
+      if (!page || typeof document === 'undefined') return
+      const overlay = document.querySelector('[data-slot="shell.overlay"]')
+      if (!overlay || typeof ResizeObserver === 'undefined') return
+      let card
+      const update = () => {
+        const bounds = page.getBoundingClientRect()
+        const origin = bounds.top - (parseFloat(page.style.top) || 0)
+        const box = card?.getBoundingClientRect()
+        const overlap = box?.width && box.bottom > origin && box.left < bounds.right
+        const beside = overlap && box.left - bounds.left >= 480
+        page.style.paddingRight = beside ? `${Math.ceil(bounds.right - box.left + 12)}px` : ''
+        const offset = overlap && !beside ? Math.max(0, Math.ceil(box.bottom - origin + 8)) : 0
+        page.style.height = offset ? `calc(100% - ${offset}px)` : ''
+        page.style.top = offset ? `${offset}px` : ''
+        page.style.position = offset ? 'relative' : ''
+      }
+      const sizes = new ResizeObserver(update)
+      const locate = () => {
+        const next = overlay.querySelector('[data-plugin="@deepseek-ai/dsh-session-auto-resume"] > section')
+        if (card === next) return
+        if (card) sizes.unobserve(card)
+        card = next
+        if (card) sizes.observe(card)
+        update()
+      }
+      sizes.observe(page)
+      const observer = new MutationObserver(locate)
+      observer.observe(overlay, { childList: true, subtree: true })
+      locate()
+      return () => { observer.disconnect(); sizes.disconnect() }
+    }
+
     const HIVE_TABS = [['board', 'navBoard'], ['inbox', 'navInbox'], ['inspections', 'navInspections'], ['automation', 'navAutomation'], ['spaces', 'navSpaces'], ['settings', 'navSettings']]
 
     function HivePanel({ t, callRemote, openSession, unarchiveSession, startConsult, discuss, statusStore, handoffUnclaimed, prepareDraft, continueInspection, entryClicks, startModelDraft, copyModelDraft }) {
       const [tab, setTab] = useState('board')
       const pageRef = useRef(null)
+      useEffect(() => avoidRecoveryCard(pageRef.current), [])
       const switchPage = id => {
         if (pageRef.current) pageRef.current.scrollTop = 0
         setTab(id)
@@ -7149,9 +7540,9 @@ window.__ModuleLoader__.load({
       const wizardVisible = wizardPending || wizardResume
       // Clicking the sidebar global-status entry always lands on the task board;
       // every other return path keeps the current tab, filters and scroll.
-      const [schedulingRequest, requestScheduling] = useState(0)
+      const [settingsRequest, requestSection] = useState(null)
       useEffect(() => entryClicks.subscribe(shortcut => {
-        requestScheduling(n => shortcut ? n + 1 : 0)
+        requestSection(shortcut ? { section: 'scheduling' } : null)
         switchPage(shortcut ? 'settings' : 'board')
       }), [entryClicks])
       // 收件箱角标：重大/待办事件里提醒尚未送达的数量，随标签切换刷新一次。
@@ -7193,10 +7584,10 @@ window.__ModuleLoader__.load({
                   h('div', { role: 'tabpanel', id: `hive-panel-${tab}`, 'aria-labelledby': `hive-tab-${tab}` },
                     tab === 'board' ? h(BoardPage, { t, callRemote, openSession, startConsult, discuss, statusStore, handoffUnclaimed })
                       : tab === 'inbox' ? h(InboxPage, { t, callRemote, locateTask, openSession, discuss, prepareDraft })
-                      : tab === 'inspections' ? h(InspectionHistoryPage, { t, callRemote, openSession, continueInspection })
+                      : tab === 'inspections' ? h(InspectionHistoryPage, { t, callRemote, openSession, continueInspection, openModels: () => { requestSection({ section: 'services' }); switchPage('settings') } })
                       : tab === 'automation' ? h(AutomationPage, { t, callRemote })
                       : tab === 'spaces' ? h(SpacesPage, { t, callRemote, openSession, unarchiveSession, startConsult })
-                      : h(SettingsPage, { t, callRemote, startModelDraft, copyModelDraft, schedulingRequest })),
+                      : h(SettingsPage, { t, callRemote, startModelDraft, copyModelDraft, settingsRequest })),
                   wizardVisible && wizardMinimized
                     ? h('div', { className: 'hive-wizard-chip' },
                         h('button', { type: 'button', className: 'hive-btn hive-btn-primary', onClick: restoreWizard }, t('wizResume')))
@@ -7224,7 +7615,7 @@ window.__ModuleLoader__.load({
         const tStats = ctx.locale.bind(STATS_NS)
         const callRemote = async (method, args) => {
           const result = await ctx.connection.rpc.call('/api', 'hive/' + method, { args })
-          if (result?.ok && (method === 'newManagerChat' || method === 'managerChat' || method === 'changeScheduling')) statusStore.kick()
+          if (result?.ok && (method === 'newManagerChat' || method === 'managerChat' || method === 'changeScheduling' || method === 'setServiceModel')) statusStore.kick()
           if (!result?.ok) {
             const err = new Error(result?.error?.message ?? 'hive/' + method + ' failed')
             err.code = result?.error?.code

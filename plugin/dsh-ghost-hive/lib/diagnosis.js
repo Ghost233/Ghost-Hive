@@ -384,8 +384,13 @@ export function createDiagnosisService({
       return !space || (space.lifecycle?.state ?? 'active') !== 'active'
     } catch { return true }
   }
-  const selectedProvider = typeof selection?.provider === 'string' ? selection.provider.trim() : ''
-  const selectedModel = typeof selection?.model === 'string' ? selection.model.trim() : ''
+  const resolveSelection = () => {
+    const current = typeof selection === 'function' ? selection() : selection
+    return {
+      provider: typeof current?.provider === 'string' ? current.provider.trim() : '',
+      model: typeof current?.model === 'string' ? current.model.trim() : '',
+    }
+  }
   const requestOptions = { timeoutMs: Number.isSafeInteger(timeoutMs) && timeoutMs > 0 ? timeoutMs : 180_000, pollMs: Number.isSafeInteger(pollMs) && pollMs > 0 ? pollMs : 250 }
 
   const saveRequest = request => { const state = ledger.load(); state.requests[request.id] = request; ledger.save(state) }
@@ -506,6 +511,8 @@ export function createDiagnosisService({
   }
 
   function outageStatus({ spaceIds = null } = {}) {
+    const { provider: selectedProvider, model: selectedModel } = resolveSelection()
+    const configured = selectedProvider !== '' && selectedModel !== ''
     const state = ledger.load()
     const filter = Array.isArray(spaceIds) ? new Set(spaceIds) : null
     const items = Object.values(state.requests).filter(item => !filter || filter.has(item.spaceId))
@@ -522,7 +529,7 @@ export function createDiagnosisService({
       const since = affected.map(item => item.since).filter(Boolean).sort()[0] ?? null
       const lastAttemptAt = affected.map(item => item.lastAttemptAt).filter(Boolean).sort().at(-1) ?? null
       return {
-        status: 'unavailable', unavailable: true, reason: latest.reason, code: latest.code,
+        status: 'unavailable', unavailable: true, configured, reason: latest.reason, code: latest.code,
         detail: `独立诊断模型 Sol（${latest.provider ?? '未配置'}/${latest.model ?? '未配置'}）不可用：${latest.detail ?? latest.reason}`,
         since, lastAttemptAt, provider: latest.provider ?? selectedProvider ?? null, model: latest.model ?? selectedModel ?? null,
         affectedCount: affected.length, affectedIssueKeys: [...new Set(affected.map(item => item.issueKey))].sort(), affected,
@@ -531,11 +538,20 @@ export function createDiagnosisService({
     }
     const cleared = items.filter(item => item?.outage && item.outage.active !== true && typeof item.outage.clearedAt === 'string').sort((a, b) => String(b.outage.clearedAt).localeCompare(String(a.outage.clearedAt)))
     const lastCleared = cleared[0]?.outage ?? null
+    if (!configured) {
+      return {
+        status: 'not-configured', unavailable: false, configured: false, reason: 'not-configured', code: null,
+        detail: '未配置独立诊断模型（Sol）。',
+        since: null, lastAttemptAt: lastCleared?.lastAttemptAt ?? null,
+        provider: null, model: null,
+        affectedCount: 0, affectedIssueKeys: [], affected: [], recoveredAt: lastCleared?.clearedAt ?? null,
+      }
+    }
     return {
-      status: 'ok', unavailable: false, reason: null, code: null,
-      detail: `独立诊断模型 Sol 可用（${selectedProvider || lastCleared?.provider || '未配置'}/${selectedModel || lastCleared?.model || '未配置'}）。`,
+      status: 'ok', unavailable: false, configured: true, reason: null, code: null,
+      detail: `独立诊断模型 Sol 可用（${selectedProvider}/${selectedModel}）。`,
       since: null, lastAttemptAt: lastCleared?.lastAttemptAt ?? null,
-      provider: selectedProvider || lastCleared?.provider || null, model: selectedModel || lastCleared?.model || null,
+      provider: selectedProvider, model: selectedModel,
       affectedCount: 0, affectedIssueKeys: [], affected: [], recoveredAt: lastCleared?.clearedAt ?? null,
     }
   }
@@ -762,6 +778,7 @@ export function createDiagnosisService({
   }
 
   async function diagnoseRequest(request, { task, targetInput, recovery = false }) {
+    const { provider: selectedProvider, model: selectedModel } = resolveSelection()
     const services = native()
     const controller = services.sessionController
     const registry = services.workspaceRegistry
@@ -1300,7 +1317,7 @@ export function createDiagnosisService({
   const observeAnomaly = (input = {}) => withIssueLock(input?.task?.record?.issueKey, () => observeAnomalyInner(input))
   const observeDeviation = (input = {}) => withIssueLock(input?.task?.record?.issueKey, () => observeDeviationInner(input))
 
-  return { store: ledger, observeDeviation, observeAnomaly, recoverPending, outage: outageStatus, status: outageStatus, markContinuationDelivered, requests: () => Object.values(ledger.load().requests), request: id => ledger.load().requests[id] ?? null, temporarySessionIds: () => Object.values(ledger.load().requests).map(item => item?.diagnosis?.sessionId).filter(id => typeof id === 'string' && id !== '') }
+  return { store: ledger, observeDeviation, observeAnomaly, recoverPending, outage: outageStatus, status: outageStatus, selection: resolveSelection, markContinuationDelivered, requests: () => Object.values(ledger.load().requests), request: id => ledger.load().requests[id] ?? null, temporarySessionIds: () => Object.values(ledger.load().requests).map(item => item?.diagnosis?.sessionId).filter(id => typeof id === 'string' && id !== '') }
 }
 
 export default createDiagnosisService

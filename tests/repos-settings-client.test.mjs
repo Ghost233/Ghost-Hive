@@ -255,6 +255,30 @@ test('61-repo search and role filter keep non-matching RepoCards mounted and exp
   assert.equal(findAll(tree, n => n.type === h.captured.RepoCard).filter(c => c.props.open === false).length, 61)
 })
 
+test('account check uses the bound workspace only on demand and rejects origin drift', async () => {
+  const h = loadHarness()
+  const space = makeMultiSpace(), repo = space.businessRepos[0]
+  repo.remote.host = 'github.com'
+  const calls = []
+  let remote = repo.remote
+  const callRemote = async (method, args) => {
+    calls.push([method, args.workspaceId])
+    return { remote, account: { status: 'verified', login: 'fixture' } }
+  }
+  const draw = () => h.renderCard({ t: h.t, space, repo, open: true, callRemote })
+  const check = () => findAll(draw(), item => item.props?.['data-hive-action'] === 'check-account')[0].props.onClick()
+  draw()
+  assert.equal(calls.length, 0)
+  await check()
+  assert.deepEqual(calls, [['inspectWorkspace', repo.workspaceId]])
+  const badge = () => findAll(draw(), item => item.props?.account)[0]?.props.account
+  assert.equal(badge().login, 'fixture')
+  remote = { ...remote, repo: 'unrelated' }
+  await check()
+  assert.notEqual(badge()?.login, 'fixture')
+  assert.match(textOf(draw()), /远端.*不一致/)
+})
+
 test('RepoCard keeps edit form mounted and preserves draft across collapse and SpaceDetail search filtering', async () => {
   const h = loadHarness({ lang: 'zh', rpcCall: async (_api, method) => {
     if (method === 'hive/branches') return { ok: true, value: { branches: [{ name: 'dev-b7' }, { name: 'feature-x' }] } }

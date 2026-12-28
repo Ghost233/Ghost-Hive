@@ -57,6 +57,9 @@ test('role Skill files ship for manager and owner with bounded, actionable proto
   assert.match(manager, /集成交接.*核对.*候选.*合入授权/)
   assert.match(manager, /负责人.*主管空闲.*交付/)
   assert.ok(manager.includes('不要要求用户把正文复制到聊天里'))
+  assert.ok(manager.includes('work_issue') && manager.includes('work_assign'))
+  assert.ok(manager.includes('hive_tools'))
+  assert.ok(manager.includes('不要重复调用只读规划'))
   // Owner: receives raw entry, arranges per ticket, structured receipt rules, no user re-narration.
   for (const needle of ['[HIVE-PLAN-HANDOFF]', '原始入口', '逐单核对并安排', 'splitSummary', 'planReceipt', 'accepted', 'deferred', 'returned', '无需用户再次叙述需求', '无需用户逐个寻找执行会话', 'HIVE-REPLY', 'HIVE-REPO-NOTE', '只读原生会话']) {
     assert.ok(owner.includes(needle), `missing owner protocol cue: ${needle}`)
@@ -87,6 +90,7 @@ test('shared protocol exposes three deterministic routing boundaries without cha
   assert.equal(managerPlanRoleGuidance().skill, 'hive-manager')
   assert.equal(managerPlanRoleGuidance().version, 1)
   assert.ok(managerPlanRoleLines().some(line => line.includes('不绕过 #145')))
+  assert.ok(managerPlanRoleLines().some(line => line.includes('work_issue') && line.includes('hive_tools') && line.includes('勿重复只读规划')))
   assert.ok(ownerCharterRoleLines().some(line => line.includes('hive-repo-owner')))
   assert.ok(ownerHandoffRoleLines().some(line => line.includes('不要要求用户重新叙述')))
   assert.ok(ownerProtocolLines().some(line => line.includes('只读，不直接正式开发')))

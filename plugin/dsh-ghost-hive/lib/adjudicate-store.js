@@ -232,6 +232,7 @@ export function openAdjudicationStore(filePath) {
   }
 
   return {
+    hasSession(sessionId) { return document.adjudications.some(item => item.adjudicator.sessionId === sessionId) },
     list() {
       return structuredClone(document.adjudications)
     },
