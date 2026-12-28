@@ -449,7 +449,7 @@ function startupTests(record, session) {
     if (typeof cwd !== 'string' || !record.worktreePath) return false
     try { return fs.realpathSync(path.resolve(record.worktreePath, cwd)) === tree?.toplevel } catch { return false }
   }
-  function bashExitCode(content, meta, nested) {
+  function bashExitCode(content, meta) {
     if (meta?.kind != null && meta.kind !== 'foreground') return null
     if (meta?.signal || meta?.aborted || meta?.timedOut || meta?.stopped || meta?.jobId) return null
     if (meta?.cwd != null && (typeof meta.cwd !== 'string' || !path.isAbsolute(meta.cwd) || !matchesWorktree(meta.cwd))) return null
@@ -461,7 +461,7 @@ function startupTests(record, session) {
     const code = last.text.match(/(?:^|\n)\[exit code: (\d{1,3})\]\s*$/u)?.[1]
     if (code != null) return Number(code) <= 255 ? Number(code) : null
     // Native foreground Bash omits the footer on success. Require its Host cwd.
-    if (nested || !meta?.cwd || meta.exitCode !== undefined || /^\[exit code:/mu.test(last.text)) return null
+    if (!meta?.cwd || meta.exitCode !== undefined || /^\[exit code:/mu.test(last.text)) return null
     return 0
   }
   let turn = null
@@ -470,50 +470,75 @@ function startupTests(record, session) {
   const results = new Map()
   const roots = new Map()
   const bindingCounts = new Map()
+  // A repeated ID, even after a plausible result, cannot identify one invocation.
+  const seen = new Set()
+  const seenResults = new Set()
+  const ambiguous = new Set()
+  for (const { type, data, sessionId } of session?.events ?? []) {
+    if (sessionId != null && sessionId !== record.sessionId) continue
+    const isResult = type === 'tool/result' || type === 'tool/ptc-dispatch'
+    if (!isResult && type !== 'tool/call' && type !== 'tool/ptc-dispatch-start') continue
+    const id = type === 'tool/call' ? data?.callId : type === 'tool/result' ? data?.message?.toolCallId : data?.subCallId
+    if (!id) continue
+    const ids = isResult ? seenResults : seen
+    if (ids.has(id)) ambiguous.add(id)
+    ids.add(id)
+  }
   for (const { type, seq, sessionId, data } of session?.events ?? []) {
     if (!data || !Number.isSafeInteger(seq) || (sessionId != null && sessionId !== record.sessionId)) continue
     if (type === 'turn/start' || type === 'turn/end') {
+      roots.clear()
       assigned = false
       turn = type === 'turn/start' ? data.turn : null
     }
     if (type === 'user/message') {
       const source = data.source
       if (source?.rpcId == null && ['runtime-context', 'skill-catalog', 'time-context'].includes(source?.kind)) continue
+      roots.clear()
       assigned = source?.kind === 'user' && source.rpcId != null && deliveries.has(source.rpcId)
     }
-    if (!assigned || !Number.isSafeInteger(turn) || data.turn !== turn || !Number.isSafeInteger(data.step)) continue
-    if (type === 'tool/call' && data.name === 'run_code') roots.set(data.callId, seq)
+    if (!assigned || !Number.isSafeInteger(turn)) continue
     const nested = type === 'tool/ptc-dispatch-start' || type === 'tool/ptc-dispatch'
     const id = nested ? data.subCallId : type === 'tool/result' ? data.message?.toolCallId : data.callId
-    if (!id) continue
+    if (!id || ambiguous.has(id)) continue
+    const root = nested ? roots.get(data.rootCallId) : null
+    if (nested) {
+      // PTC events omit turn/step. They must be inside this run_code call.
+      if (!root || root.seq >= seq || data.parentCallId !== data.rootCallId
+        || (data.turn != null && data.turn !== turn) || (data.step != null && data.step !== root.step)) continue
+    } else {
+      if (data.turn !== turn || !Number.isSafeInteger(data.step)) continue
+      if (type === 'tool/call' && data.name === 'run_code' && !data.host) roots.set(id, { seq, step: data.step })
+      if (type === 'tool/result') roots.delete(id)
+    }
     if (type === 'tool/result' || type === 'tool/ptc-dispatch') {
-      results.set(id, results.has(id) ? null : { seq, data, nested })
+      results.set(id, { seq, data, nested })
     } else if ((type === 'tool/call' || nested) && data.name === 'bash' && !data.host) {
-      if (calls.has(id)) { calls.set(id, null); continue }
       let args = data.arguments
       if (typeof args === 'string') { try { args = JSON.parse(args) } catch { continue } }
       if (typeof args?.command !== 'string' || args.run_in_background || args.sandbox_permissions) continue
       if (!args.description?.startsWith?.('[HIVE-TEST] ') && !/^# \[HIVE-TEST\]\r?\n/u.test(args.command)) continue
       const commandDigest = testCommandDigest(args.command)
       if (args.workdir !== undefined && !matchesWorktree(args.workdir)) continue
-      const rootSeq = nested ? roots.get(data.rootCallId) : seq
+      const rootSeq = nested ? root.seq : seq
       const key = rootSeq + ':' + commandDigest
       bindingCounts.set(key, (bindingCounts.get(key) ?? 0) + 1)
       calls.set(id, { seq, data, nested, commandDigest, rootSeq, key })
     }
   }
   for (const [id, call] of calls) {
-    if (!call) continue
     const { seq, data, nested, commandDigest, rootSeq, key } = call
     const result = results.get(id)
     const end = result?.data
     const message = nested ? end : end?.message
-    const paired = result?.seq > seq && result.nested === nested && data.turn === end.turn && data.step === end.step
+    const paired = result?.seq > seq && result.nested === nested
       && !end.error && message?.isError === false && (nested
-        ? rootSeq < seq && end.rootCallId === data.rootCallId && end.parentCallId === data.parentCallId && end.name === 'bash'
-        : message.role === 'tool' && message.source?.kind === 'tool' && message.source.callId === id
+        ? end.rootCallId === data.rootCallId && end.name === 'bash'
+          && end.arguments != null && Object.keys(end.arguments).length === Object.keys(data.arguments).length
+          && Object.entries(data.arguments).every(([key, value]) => end.arguments[key] === value)
+        : data.turn === end.turn && data.step === end.step && message.role === 'tool' && message.source?.kind === 'tool' && message.source.callId === id
           && [end.name, message.toolName, message.name].every(name => name == null || name === 'bash'))
-    const exitCode = paired ? bashExitCode(message.content, end.meta, nested) : null
+    const exitCode = paired ? bashExitCode(message.content, end.meta) : null
     // One run_code event can contain multiple identical Bash calls. The live
     // observer only binds the root, so never assign one proof to both calls.
     const matches = runs.filter(r => r.callSeq === rootSeq && r.rootCallId === (nested ? data.rootCallId : id) && r.commandDigest === commandDigest)
