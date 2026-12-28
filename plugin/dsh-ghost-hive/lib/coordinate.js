@@ -509,7 +509,7 @@ export function analyzeIteration({
       dependencies: [], externalDependencies: [],
     }
     if (!repo) {
-      items.push({ ...base, role: 'gap', missing: ['目标仓库未绑定到当前空间，无法核对负责人与工单'] })
+      items.push({ ...base, role: 'gap', missing: ['目标仓库未绑定到当前空间，无法核对负责人与工单；兄弟业务仓请先用 hive_bind_workspace 绑定已登记工作区，勿误用 Home Repo 子目录工具（work_issue / work_assign）'] })
       continue
     }
     if (!issue) {
@@ -1534,6 +1534,44 @@ export function renderHandoffAcceptance(summary) {
   return lines.join('\n')
 }
 
+function renderNextStepLines(plan, acceptance = null) {
+  const shortRef = key => String(key ?? '').replace(/^github\.com\//, '')
+  const keys = Array.isArray(plan.batch?.keys) ? plan.batch.keys : []
+  const state = plan.dispatch?.state
+  if (state === 'read-only-discussion') {
+    if (keys.length === 0) return ['下一步：当前无纳入的开放工单，请先处理上述缺口；兄弟业务仓请先绑定已登记工作区，勿误用 Home Repo 子目录工具。']
+    const unapprovedIds = (plan.businessChanges ?? []).filter(change => !change.approved && change.id).map(change => change.id)
+    const confirmClause = unapprovedIds.length > 0 ? '，确认业务变更 ' + unapprovedIds.join(' ') : ''
+    const command = keys.length === 1 && unapprovedIds.length === 0
+      ? '接管 ' + shortRef(keys[0]) + ' 并开工'
+      : '制定迭代计划：' + keys.map(shortRef).join(' 和 ') + confirmClause + '，并开工，交接'
+    return ['下一步：本轮新建工单回执不自动授权，勿重复只读规划；请用户直接发送：' + command]
+  }
+  if (state === 'waiting-for-start' && keys.length > 0) {
+    return ['下一步：已获工单授权但未要求开工；请用户直接发送：制定迭代计划：' + keys.map(shortRef).join(' 和 ') + '，并开工，交接']
+  }
+  if (state === 'blocked-user-confirmation' && keys.length > 0) {
+    const unapprovedIds = (plan.businessChanges ?? []).filter(change => !change.approved && change.id).map(change => change.id)
+    if (unapprovedIds.length > 0) {
+      return ['下一步：业务变更待确认，勿重复只读规划；请用户直接发送：制定迭代计划：' + keys.map(shortRef).join(' 和 ') + '，确认业务变更 ' + unapprovedIds.join(' ') + '，并开工，交接']
+    }
+  }
+  if (state === 'blocked-ownership-conflict') {
+    return ['下一步：存在归属冲突，需管理者核实主单归属后再继续，勿重复只读规划或擅自派单。']
+  }
+  if (state === 'blocked-dependency-cycle') {
+    return ['下一步：存在依赖环，需先解除循环依赖后再交接开工，勿重复只读规划。']
+  }
+  if (state === 'ready-for-dispatch' && keys.length > 0) {
+    const delivered = (plan.handoff?.deliveries?.length ?? 0) > 0
+      || (acceptance?.repos ?? []).some(repo => repo?.delivered === true || repo?.status === 'accepted' || repo?.status === 'partially-accepted')
+    if (!delivered) {
+      return ['下一步：已具备开工授权，本规划不派单；如需交接负责人，请用户直接发送：制定迭代计划：' + keys.map(shortRef).join(' 和 ') + '，交接']
+    }
+  }
+  return []
+}
+
 export function renderCoordinatePlan(plan, acceptance = null) {
   const lines = [`迭代协调计划 ${plan.planId} · 空间「${plan.spaceName}」（${plan.spaceId}）`]
   lines.push(`批量：${plan.batch.issueCount} 张工单 / ${plan.batch.repoCount} 个参与仓库；交接按仓库打包，不逐单唤醒。`)
@@ -1592,6 +1630,7 @@ export function renderCoordinatePlan(plan, acceptance = null) {
   lines.push(`派单：${plan.dispatch.state} · 已开工=${plan.dispatch.started} · 已派单=${plan.dispatch.dispatched}${plan.dispatch.blockedBy.length ? ' · 阻塞 ' + plan.dispatch.blockedBy.join(', ') : ''}`)
   lines.push(`执行顺序：${plan.dispatch.executionOrder.join(' → ') || '（无）'}`)
   lines.push(`交接：${plan.handoff.ownerEnvelopes.length} 个仓库信封（每仓 1 个）→ ${plan.handoff.to}`)
+  lines.push(...renderNextStepLines(plan, acceptance))
   lines.push('')
   lines.push(...managerPlanRoleLines())
   if (acceptance) lines.push('', renderHandoffAcceptance(acceptance))
