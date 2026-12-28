@@ -49,11 +49,12 @@ export function parseRemoteUrl(raw) {
   }
 }
 
-async function gitText(exec, repoPath, args) {
+async function gitText(exec, repoPath, args, trim = true) {
   try {
     const result = await exec('git', ['-C', repoPath, ...args], { timeout: 10_000, maxBuffer: 256 * 1024 })
     if (result?.code) return { ok: false, stdout: '', code: result.code }
-    return { ok: true, stdout: String(result.stdout ?? '').trim(), code: 0 }
+    const stdout = String(result.stdout ?? '')
+    return { ok: true, stdout: trim ? stdout.trim() : stdout, code: 0 }
   } catch (error) {
     return { ok: false, stdout: '', code: typeof error.code === 'number' ? error.code : null }
   }
@@ -71,51 +72,100 @@ function readDeclaredLogin(gitRoot) {
   }
 }
 
-/**
- * Extract only a supported GH_CONFIG_DIR from the existing
- * !env ... GH_CONFIG_DIR=... <gh> auth git-credential helper.
- * The configured executable is never trusted or run; only the host's ghPath runs.
- */
+const HELPER_REMEDY = '请在仓库根的 .ghswitch 填写唯一的 GitHub 登录名，或使用 configure-gh-account 为该仓库配置独立 GH_CONFIG_DIR，并核对 gh auth login。'
+
 function parseCredentialRoute(helper) {
-  if (typeof helper !== 'string' || helper.trim() === '') return null
-  if (/[;&|><`$(){}'"\\\n\r]/.test(helper) || !helper.startsWith('!env ')) return { unsupported: true }
+  if (/[;&|><`$(){}'"\\\n\r]/.test(helper) || !helper.startsWith('!')) return null
   const tokens = helper.slice(1).split(/\s+/)
-  if (tokens.at(-2) !== 'auth' || tokens.at(-1) !== 'git-credential') return { unsupported: true }
+  const ghBinary = tokens.at(-3)
+  if (tokens.at(-2) !== 'auth' || tokens.at(-1) !== 'git-credential'
+    || !(ghBinary === 'gh' || (path.isAbsolute(ghBinary) && /^[A-Za-z0-9_./+-]+$/.test(ghBinary) && path.basename(ghBinary) === 'gh'))) return null
+  if (tokens.length === 3) return { ghConfigDir: null }
+  if (tokens[0] !== 'env') return null
   let index = 1
   while (tokens[index] === '-u' && /^[A-Z0-9_]+$/.test(tokens[index + 1] ?? '')) index += 2
   let ghConfigDir = null
   for (; index < tokens.length - 3; index++) {
     const match = /^([A-Z0-9_]+)=([A-Za-z0-9_./:=+,-]+)$/.exec(tokens[index])
-    if (!match) return { unsupported: true }
+    if (!match) return null
     if (match[1] === 'GH_CONFIG_DIR') ghConfigDir = match[2]
   }
-  const ghBinary = tokens.at(-3)
-  if (!ghConfigDir || !path.isAbsolute(ghConfigDir) || !(ghBinary === 'gh' || ghBinary.endsWith('/gh'))) return { unsupported: true }
-  return { ghConfigDir }
+  return ghConfigDir && path.isAbsolute(ghConfigDir) ? { ghConfigDir } : null
 }
 
-/**
- * Resolve the sanitized environment for a trusted read-only gh invocation on github.com.
- * Only a validated !env ... GH_CONFIG_DIR=... <gh> auth git-credential route contributes GH_CONFIG_DIR;
- * process tokens and foreign GH_CONFIG_DIR are always stripped and no repo-configured binary is executed.
- */
-export async function resolveGitHubCommandEnv({ exec, repoPath, host = 'github.com', originUrl = null, env = process.env }) {
-  const exactCredential = host ? `credential.https://${host}` : null
-  const exactOrigin = originUrl ? `credential.${originUrl}` : null
-  let route = null
-  let helperConfigured = false
-  for (const prefix of [exactOrigin, exactCredential]) {
-    if (!prefix) continue
-    const result = await gitText(exec, repoPath, ['config', '--get-all', `${prefix}.helper`])
-    if (!result.ok) continue
-    for (const line of result.stdout.split('\n')) {
-      const candidate = parseCredentialRoute(line.trim())
-      if (!candidate) continue
-      helperConfigured = true
-      if (candidate.ghConfigDir) route = candidate
-    }
-    if (helperConfigured) break
+function credentialUrl(host, originUrl) {
+  const sanitized = sanitizeRemoteUrl(originUrl)
+  const remote = parseRemoteUrl(sanitized)
+  if (remote?.host !== host) return `https://${host}`
+  if (/^https:\/\//i.test(sanitized)) return sanitized
+  return remote.owner && remote.repo ? `https://${host}/${remote.owner}/${remote.repo}.git` : `https://${host}`
+}
+
+async function readConfiguredLogin(exec, repoPath, host, originUrl) {
+  if (host) {
+    const result = await gitText(exec, repoPath, ['config', '--get-urlmatch', 'credential.username', credentialUrl(host, originUrl)])
+    if (result.ok && GITHUB_LOGIN_RE.test(result.stdout)) return result.stdout
   }
+  const result = await gitText(exec, repoPath, ['config', '--get', 'github.user'])
+  return result.ok && GITHUB_LOGIN_RE.test(result.stdout) ? result.stdout : null
+}
+
+/** The stock helper uses gh storage; pin a verified account without switching gh globally. */
+async function pinStandardGhAccount({ exec, ghPath, host, env, login }) {
+  const options = { env, timeout: 8_000, maxBuffer: 16 * 1024 }
+  try {
+    if (!login) {
+      const status = await exec(ghPath, [
+        'auth', 'status', '--hostname', host, '--no-refresh', '--json', 'hosts',
+        '--jq', '.hosts["github.com"] // [] | map(.login)',
+      ], options)
+      const logins = JSON.parse(status.stdout)
+      if (status.code || !Array.isArray(logins) || logins.length !== 1 || !GITHUB_LOGIN_RE.test(logins[0])) return null
+      login = logins[0]
+    }
+    const result = await exec(ghPath, ['auth', 'token', '--hostname', host, '--user', login, '--no-refresh'], options)
+    const token = String(result.stdout ?? '').trim()
+    if (result.code || !token || /\s/.test(token)) return null
+    const pinnedEnv = { ...env, GH_TOKEN: token }
+    const viewer = await exec(ghPath, GH_USER_ARGS(host), { ...options, env: pinnedEnv })
+    const verifiedLogin = String(viewer.stdout ?? '').trim()
+    if (viewer.code || verifiedLogin.toLowerCase() !== login.toLowerCase()) return null
+    return { env: pinnedEnv, login: verifiedLogin }
+  } catch {
+    return null
+  }
+}
+
+async function readCredentialHelpers(exec, repoPath, url) {
+  const helpers = []
+  const matches = new Map()
+  const result = await gitText(exec, repoPath, ['config', '--null', '--get-regexp', '^credential([.].+)?[.]helper$'], false)
+  for (const entry of result.stdout.split('\0').filter(Boolean)) {
+    const separator = entry.indexOf('\n')
+    if (separator < 0) continue
+    const key = entry.slice(0, separator)
+    if (key !== 'credential.helper') {
+      if (!matches.has(key)) {
+        const probe = key.replace(/[.]helper$/, '.hiveroutematch')
+        const match = await gitText(exec, repoPath, ['-c', `${probe}=1`, 'config', '--get-urlmatch', 'credential.hiveroutematch', url])
+        matches.set(key, match.ok && match.stdout === '1')
+      }
+      if (!matches.get(key)) continue
+    }
+    const helper = entry.slice(separator + 1)
+    if (helper) helpers.push(helper.trim())
+    else helpers.length = 0
+  }
+  return helpers
+}
+
+/** Reuse the configured route while keeping repository helper commands out of the shell. */
+export async function resolveGitHubCommandEnv({ exec, repoPath, host = 'github.com', originUrl = null, env = process.env, ghPath = 'gh' }) {
+  if (originUrl === null && repoPath) {
+    const origin = await gitText(exec, repoPath, ['config', '--get', 'remote.origin.url'])
+    originUrl = origin.ok ? origin.stdout : null
+  }
+  const helpers = await readCredentialHelpers(exec, repoPath, credentialUrl(host, originUrl))
 
   const cleanEnv = {}
   for (const [key, value] of Object.entries(env ?? process.env)) {
@@ -123,25 +173,29 @@ export async function resolveGitHubCommandEnv({ exec, repoPath, host = 'github.c
     if (typeof value === 'string') cleanEnv[key] = value
   }
   cleanEnv.GH_PROMPT_DISABLED = '1'
-  if (route) cleanEnv.GH_CONFIG_DIR = route.ghConfigDir
-  return { env: cleanEnv, route, helperConfigured }
+  const helperConfigured = helpers.length > 0
+  const routes = [...new Set(helpers)].map(parseCredentialRoute)
+  const route = routes.length === 1 ? routes[0] : null
+  if (!route) return { env: cleanEnv, route, helperConfigured, reason: helperConfigured ? HELPER_REMEDY : null }
+  if (route.ghConfigDir) {
+    cleanEnv.GH_CONFIG_DIR = route.ghConfigDir
+    return { env: cleanEnv, route, helperConfigured }
+  }
+
+  const declaredLogin = readDeclaredLogin(repoPath)
+  const configuredLogin = await readConfiguredLogin(exec, repoPath, host, originUrl)
+  if (declaredLogin && configuredLogin && declaredLogin.toLowerCase() !== configuredLogin.toLowerCase()) {
+    return { env: cleanEnv, route: null, helperConfigured, reason: '仓库的 .ghswitch 与 GitHub 用户名配置不一致。' + HELPER_REMEDY }
+  }
+  const pinned = host === 'github.com' ? await pinStandardGhAccount({ exec, ghPath, host, env: cleanEnv, login: declaredLogin ?? configuredLogin }) : null
+  if (!pinned) {
+    return { env: cleanEnv, route: null, helperConfigured, reason: '标准 gh 凭据助手未能核对唯一的 GitHub 登录账号。' + HELPER_REMEDY }
+  }
+  return { ...pinned, route, helperConfigured }
 }
 
 async function verifyAccount({ exec, repoPath, host, originUrl, env, ghPath, now }) {
-  const exactCredential = host ? `credential.https://${host}` : null
-  const exactOrigin = originUrl ? `credential.${originUrl}` : null
-  let configuredLogin = null
-  const declaredLogin = readDeclaredLogin(repoPath)
-  for (const prefix of [exactOrigin, exactCredential]) {
-    if (!prefix) continue
-    const result = await gitText(exec, repoPath, ['config', '--get', `${prefix}.username`])
-    if (result.ok && GITHUB_LOGIN_RE.test(result.stdout)) { configuredLogin = result.stdout; break }
-  }
-  if (!configuredLogin) {
-    const fallback = await gitText(exec, repoPath, ['config', '--get', 'github.user'])
-    if (fallback.ok && GITHUB_LOGIN_RE.test(fallback.stdout)) configuredLogin = fallback.stdout
-  }
-  if (!configuredLogin) configuredLogin = declaredLogin
+  const configuredLogin = await readConfiguredLogin(exec, repoPath, host, originUrl) ?? readDeclaredLogin(repoPath)
 
   const checkedAt = now()
   if (!host) {
@@ -167,11 +221,11 @@ async function verifyAccount({ exec, repoPath, host, originUrl, env, ghPath, now
     }
   }
 
-  const { env: cleanEnv, route, helperConfigured } = await resolveGitHubCommandEnv({ exec, repoPath, host, originUrl, env })
+  const { env: cleanEnv, route, helperConfigured, reason: routeReason, login: verifiedLogin } = await resolveGitHubCommandEnv({ exec, repoPath, host, originUrl, env, ghPath })
 
-  let login = null
+  let login = verifiedLogin ?? null
   let failed = false
-  if (!helperConfigured || route) {
+  if (!login && (!helperConfigured || route)) {
     try {
       const response = await exec(ghPath, GH_USER_ARGS('github.com'), {
         env: cleanEnv,
@@ -195,9 +249,9 @@ async function verifyAccount({ exec, repoPath, host, originUrl, env, ghPath, now
       : '已通过只读 gh api user 实时核对。'
   } else if (configuredLogin) {
     status = 'unverified'
-    reason = helperConfigured && !route ? '现有凭据路由不受支持，未回退到进程环境账号，配置值未验证。' : failed ? '只读认证入口不可用，配置值未验证（未实时核实）。' : '只读认证入口未确认该账号，配置值未验证（未实时核实）。'
+    reason = routeReason ?? (failed ? '只读认证入口不可用，配置值未验证（未实时核实）。' : '只读认证入口未确认该账号，配置值未验证（未实时核实）。')
   } else {
-    reason = failed ? '只读认证入口不可用，账号未知。' : '没有只读认证证据，账号未知。'
+    reason = routeReason ?? (failed ? '只读认证入口不可用，账号未知。' : '没有只读认证证据，账号未知。')
   }
 
   return {
