@@ -877,6 +877,12 @@ window.__ModuleLoader__.load({
         loadingBranches: '读取远端、账号与分支…',
         remote: '远端',
         account: '账号',
+        checkAccount: '核对 GitHub 账号',
+        accountDrift: '当前远端与绑定仓库不一致，请核对工作区。',
+        initOnBind: '绑定新业务仓时请负责人生成仓库说明（仅影响之后的绑定）',
+        ownerProfile: '查看负责人资料',
+        ownerProfileHint: '修改名称、头像、职责或补充提示时，请在已绑定的主会话中指定仓库和要修改的字段。',
+        checkingAccount: '正在核对账号…',
         currentBranch: '主检出分支',
         workspacePath: '工作区路径',
         owner: '负责人',
@@ -1700,6 +1706,7 @@ window.__ModuleLoader__.load({
         reminderRuleOnceCompleted: '一次性提醒已完成',
         reminderRuleRulesTitle: '提醒规则',
         reminderRuleDeliveriesTitle: '最近送达的提醒',
+        olderDeliveries: '显示更早的送达记录',
         reminderRuleDeliveriesEmpty: '还没有送达记录',
         reminderRuleDeliveryInbox: '已入收件箱',
         reminderRuleNoticeDelivered: '总管通知已送达',
@@ -1844,6 +1851,12 @@ window.__ModuleLoader__.load({
         loadingBranches: 'Inspecting remote, account, and branches…',
         remote: 'Remote',
         account: 'Account',
+        checkAccount: 'Check GitHub account',
+        accountDrift: 'Current origin differs from the bound repository. Check the workspace.',
+        initOnBind: 'Ask the owner for a description when binding a new business repository (future bindings only)',
+        ownerProfile: 'Owner profile',
+        ownerProfileHint: 'To edit the name, avatar, responsibility or instructions, specify the repository and fields in the bound main session.',
+        checkingAccount: 'Checking account…',
         currentBranch: 'Checked-out branch',
         workspacePath: 'Workspace path',
         owner: 'Owner',
@@ -2667,6 +2680,7 @@ window.__ModuleLoader__.load({
         reminderRuleOnceCompleted: 'One-time reminder completed',
         reminderRuleRulesTitle: 'Reminder rules',
         reminderRuleDeliveriesTitle: 'Recent reminder deliveries',
+        olderDeliveries: 'Show older deliveries',
         reminderRuleDeliveriesEmpty: 'No deliveries yet',
         reminderRuleDeliveryInbox: 'In inbox',
         reminderRuleNoticeDelivered: 'Manager notice delivered',
@@ -2912,6 +2926,10 @@ window.__ModuleLoader__.load({
     `
 
     const SIDEBAR_STATUS_CSS = `
+      .hive-trail { gap:7px; white-space:nowrap; }
+      .hive-stat { display:inline-flex; align-items:center; gap:2px; font:600 12px/1 system-ui; font-variant-numeric:tabular-nums; color:var(--dsw-alias-label-secondary); }
+      .hive-stat[data-stat=supervision] { color:var(--dsw-alias-state-warn-label,#bf6900); }
+      .hive-trail[data-supervision=online] .hive-stat[data-stat=supervision] { color:var(--dsw-alias-state-success-label,#148558); }
       .hive-trail, .hive-power { display:inline-flex; align-items:center; justify-content:center; color:#a7b2bf; }
       :is(.hive-trail,.hive-power)[data-phase=schedOn] { color:#35d99a; }
       :is(.hive-trail,.hive-power)[data-phase=schedChecked] { color:#ffbc45; }
@@ -3107,6 +3125,7 @@ window.__ModuleLoader__.load({
             h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, t('remote')), h('span', { className: 'hive-fact-v hive-mono' }, inspection.remote ? `${inspection.remote.owner ?? ''}/${inspection.remote.repo ?? ''} · ${inspection.remote.url}` : t('noRemote'))),
             h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, t('account')), h('div', null, h(AccountBadge, { account: inspection.account, t }))),
             h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, t('currentBranch')), h('span', { className: 'hive-fact-v hive-mono' }, inspection.currentBranch ?? '—'))) : null,
+          inspection?.account?.status !== 'verified' && inspection?.account?.reason ? h('p', { className: 'hive-hint', role: 'status' }, inspection.account.reason) : null,
           emptyCoordination ? h('p', { className: 'hive-hint' }, t('emptyCoordinationHint')) : null,
           mode !== 'coordination' ? h('div', { className: 'hive-field' },
             h('label', { className: 'hive-label', htmlFor: dnId }, t('displayName')),
@@ -3155,6 +3174,18 @@ window.__ModuleLoader__.load({
       const brId = useId()
       useUserInvalid(formRef)
       const repoTitle = repo.displayName ?? repo.repoName
+      const [verified, setVerified] = useState(null)
+      const [checking, setChecking] = useState(false)
+      const account = verified ?? repo.account
+      const checkAccount = async () => {
+        setChecking(true)
+        try {
+          const facts = await callRemote('inspectWorkspace', { workspaceId: repo.workspaceId })
+          if (!repo.remote?.host || modelRepositoryKey(facts) !== modelRepositoryKey(repo)) throw new Error(t('accountDrift'))
+          setVerified(facts.account)
+        } catch (err) { setVerified({ status: 'unknown', reason: err.message }) }
+        finally { setChecking(false) }
+      }
       const openEditor = async () => {
         setCardOpen(true)
         setEditing(true)
@@ -3196,7 +3227,7 @@ window.__ModuleLoader__.load({
             }, h('span', { className: 'hive-repos-chevron', 'aria-hidden': 'true' }, '▸')),
             h('h3', { className: 'hive-repo-name hive-repos-name', id: headingId }, repoTitle),
             h('span', { className: 'hive-badge ' + (role === 'coord' ? 'hive-badge-info' : 'hive-badge-muted') }, roleLabel),
-            h(AccountBadge, { account: repo.account, t }),
+            h(AccountBadge, { account, t }),
             editing && !isOpen ? h('span', { className: 'hive-badge hive-badge-warn', 'data-hive-draft': 'true' }, t('editingRepoDraft')) : null,
             !isOpen ? h('span', { className: 'hive-repos-collapsed-meta' },
               !ownerless && repo.devBranch ? h('span', { className: 'hive-mono' }, repo.devBranch.name) : null,
@@ -3213,6 +3244,9 @@ window.__ModuleLoader__.load({
             h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, t('devBranch')), h('span', { className: 'hive-fact-v hive-mono' }, ownerless ? t('noDevBranch') : repo.devBranch ? `${repo.devBranch.name} (${repo.devBranch.source === 'remote' ? 'remote' : 'local'})` : '—')),
             h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, t('workspace')), h('span', { className: 'hive-fact-v' }, repo.workspaceTitle)),
             h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, t('workspacePath')), h('span', { className: 'hive-fact-v hive-mono' }, repo.workspacePath))),
+          h('div', { className: 'hive-actions' },
+            h('button', { type: 'button', className: 'hive-btn hive-btn-sm', 'data-hive-action': 'check-account', disabled: checking, onClick: checkAccount }, checking ? t('checkingAccount') : t('checkAccount')),
+            h('span', { role: 'status', className: 'hive-hint' }, account?.status === 'verified' ? account.login : account?.reason ?? t('unknown'))),
           h('div', { className: 'hive-owner-box', 'data-hive-owner': ownerless ? 'none' : repo.owner.id },
             ownerless
               ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: 3, minWidth: 0 } },
@@ -3229,6 +3263,11 @@ window.__ModuleLoader__.load({
                       onClick: consultOwner,
                     }, t('consult')),
                     h('span', { className: 'hive-hint' }, repo.owner.sessionId ? t('consultOpensSession') : t('consultDraftHint'))))),
+          !ownerless && h('details', { className: 'hive-hint' },
+            h('summary', null, t('ownerProfile')),
+            h('div', { style: { whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' } },
+              [repo.owner.avatar, repo.owner.displayName, repo.owner.responsibility, repo.owner.supplement].filter(Boolean).join('\n')),
+            h('p', null, t('ownerProfileHint'))),
           editing ? h('form', { ref: formRef, className: 'hive-form', onSubmit: submit, 'aria-labelledby': headingId },
             h('div', { className: 'hive-grid-2' },
               h('div', { className: 'hive-field' },
@@ -3797,7 +3836,11 @@ window.__ModuleLoader__.load({
           h(ManagerChat, { t, space, callRemote, refresh, openSession, unarchiveSession })),
         notice ? h('p', { className: 'hive-notice', role: 'status' }, notice) : null,
         h('div', { id: infoAnchor, className: 'hive-repos-section-anchor', tabIndex: -1 },
-          h(SpaceInfoForm, { key: space.id, t, space, options: snapshot.options, busy, onSave: args => run('updateSpace', args, t('savedSpace')) })),
+          h(SpaceInfoForm, { key: space.id, t, space, options: snapshot.options, busy, onSave: args => run('updateSpace', args, t('savedSpace')) }),
+          space.multiRepoMode && h('label', { className: 'hive-hint' },
+            h('input', { type: 'checkbox', checked: space.repoDescriptionInitOnBind === true, disabled: busy,
+              onChange: event => run('setRepoDescriptionInitOnBind', { spaceId: space.id, enabled: event.target.checked }, t('savedSpace')).catch(err => setNotice(err.message)) }),
+            t('initOnBind'))),
         space.multiRepoMode && !space.coordinationRepo
           ? h(BindWorkspaceForm, { key: space.id + ':coord', t, space, workspaces: snapshot.workspaces, mode: 'coordination', callRemote, onBound: (m, a) => run(m, a, t('savedSpace')) })
           : null,
@@ -5493,6 +5536,7 @@ window.__ModuleLoader__.load({
       const [eventRuleQuery, setEventRuleQuery] = useState('')
       const [timedRuleFilter, setTimedRuleFilter] = useState('all')
       const [timedRuleQuery, setTimedRuleQuery] = useState('')
+      const [deliveryLimit, setDeliveryLimit] = useState(30)
       const recipient = selectedRecipient || (eventDeliveryMode === 'wake' ? 'session' : 'manager')
       const receiverId = useId(), receiverRepoId = useId(), receiverTicketId = useId()
       const titleId = useId()
@@ -5706,7 +5750,7 @@ window.__ModuleLoader__.load({
       }
       const deliveries = [...(snapshot?.deliveries ?? []), ...(snapshot?.eventDeliveries ?? [])]
         .sort((a, b) => String(b.scheduledAt ?? '').localeCompare(String(a.scheduledAt ?? '')) || String(b.id).localeCompare(String(a.id)))
-        .slice(0, 30)
+
       const spaceNameOf = id => allSpaces.find(space => space.id === id)?.name ?? id
       const filteredEventRules = eventRules.filter(rule => {
         if (eventRuleFilter === 'active' && !rule.enabled) return false
@@ -5996,7 +6040,7 @@ window.__ModuleLoader__.load({
           h('div', { className: 'hive-card-head' },
             h('h2', { className: 'hive-card-title' }, t('reminderRuleDeliveriesTitle')),
             h('span', { className: 'hive-badge hive-badge-ok' }, t('reminderRuleDeliveryInbox') + ' ' + String(deliveries.length))),
-          deliveries.length === 0 ? h('p', { className: 'hive-hint', style: { margin: 0 } }, t('reminderRuleDeliveriesEmpty')) : h('div', { className: 'hive-event-list' }, deliveries.map(item => h('article', { key: item.id, className: 'hive-event', 'data-hive-notification': item.id },
+          deliveries.length === 0 ? h('p', { className: 'hive-hint', style: { margin: 0 } }, t('reminderRuleDeliveriesEmpty')) : h('div', { className: 'hive-event-list' }, deliveries.slice(0, deliveryLimit).map(item => h('article', { key: item.id, className: 'hive-event', 'data-hive-notification': item.id },
             h('div', { className: 'hive-event-head' },
               h('span', { className: 'hive-badge hive-badge-ok' }, t('reminderRuleDeliveryInbox')),
               h('span', { className: 'hive-badge hive-badge-info' }, t(item.deliveryMode === 'wake' || item.mode === 'wake' ? 'reminderRuleModeTagWake' : 'reminderRuleModeTagNotice')),
@@ -6018,7 +6062,8 @@ window.__ModuleLoader__.load({
               item.deliveryMode === 'wake' ? h('span', { className: ruleWorkTone(item.work?.status) }, t('eventRuleWorkTag') + ' · ' + t(RULE_WORK_LABEL[item.work?.status] ?? 'eventRuleWorkNotStarted')) : null,
               item.deliveryMode === 'wake' ? h('span', { className: 'hive-cell-sub' }, t('eventRuleWakeTargetMeta') + ' · ' + (item.targetSessionId ?? '—')) : null,
               item.work?.error ? h('span', { className: 'hive-cell-sub' }, item.work.error) : null,
-              item.mode !== 'wake' && item.notice?.error ? h('span', { className: 'hive-cell-sub' }, item.notice.error) : null))))),
+              item.mode !== 'wake' && item.notice?.error ? h('span', { className: 'hive-cell-sub' }, item.notice.error) : null)))),
+          deliveries.length > deliveryLimit && h('button', { type: 'button', className: 'hive-btn', 'data-hive-action': 'older-deliveries', onClick: () => setDeliveryLimit(deliveryLimit + 30) }, t('olderDeliveries') + ' (' + (deliveries.length - deliveryLimit) + ')')),
         h('style', null, PAGES_SCOPED_CSS))
     }
 
@@ -6628,12 +6673,19 @@ window.__ModuleLoader__.load({
         row.addEventListener('click', onClick)
         return () => row.removeEventListener('click', onClick)
       }, [entryClicks])
-      const phase = statusStore.snapshot()?.schedulingPhase
+      const snapshot = statusStore.snapshot()
+      const phase = snapshot?.schedulingPhase
+      const metrics = snapshot?.metrics
+      const supervision = snapshot?.supervision ?? metrics?.supervision
+      const health = typeof supervision === 'string' ? supervision : supervision?.status
+      const count = value => typeof value === 'number' ? String(value) : '–'
+      const occupied = count(metrics?.occupancy?.occupied), pending = count(metrics?.pending)
       const active = phase === 'active'
       const waiting = phase === 'awaiting-manual-resume'
       const paused = phase === 'disabled'
       const state = active ? 'schedOn' : waiting ? 'schedChecked' : paused ? 'schedOff' : 'unknown'
       const label = `Hive · ${t('schedTitle')} · ${t(state)}`
+      const hint = `${label} · ${t('trailOccupancy')} ${occupied} · ${t('trailPending')} ${pending} · ${t('trailSupervision')} ${phase ? supervisionLabelOf(supervision, t) : t('unknown')}`
       const shortcut = useRef(null)
       // The brand itself can start a new session. Insert a sibling in this sidebar only.
       useEffect(() => {
@@ -6659,14 +6711,21 @@ window.__ModuleLoader__.load({
         button.title = label
         button.setAttribute('aria-label', label)
         button.dataset.phase = state
-        const icon = hostRef.current.querySelector('svg').cloneNode(true)
+        const icon = hostRef.current.querySelector('.hive-phase').cloneNode(true)
         icon.lastElementChild.setAttribute('d', 'M12 6v6 M8.2 8.9a5.2 5.2 0 1 0 7.6 0')
         button.replaceChildren(icon)
       }, [wide, state, label, entryClicks])
       const mark = active ? 'M7.6 12.2l3 3 5.9-6.3' : waiting ? 'M10 8.7v6.6l5.6-3.3Z' : paused ? 'M10 9v6m4-6v6' : 'M12 8v4m0 3v.1'
-      return h('span', { ref: hostRef, className: 'hive-trail', title: label, role: 'img', 'aria-label': label, 'data-phase': state },
+      const glyph = (kind, path, value) => wide && h('small', { className: 'hive-stat', 'data-stat': kind },
+        h('svg', { viewBox: '0 0 20 20', width: 16, height: 16, fill: 'none', stroke: 'currentColor', strokeWidth: 1.8, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true }, h('path', { d: path })), value)
+      const eye = 'M1.5 10Q10 -2 18.5 10Q10 22 1.5 10Z'
+      const eyeMark = health === 'online' ? 'M7 10l2 2 4-4' : health === 'waiting' ? 'M8 10h4' : 'M3 2l14 16'
+      return h('span', { ref: hostRef, className: 'hive-trail', title: hint, role: 'img', 'aria-label': hint, 'data-phase': state, 'data-supervision': phase ? health : 'unknown' },
+        glyph('occupied', 'M6 6a4 4 0 1 0 8 0a4 4 0 1 0-8 0M3 18c0-7 14-7 14 0', occupied),
+        glyph('pending', 'M3 4h14v12H3zM3 10h4l1 2h4l1-2h4', pending),
+        glyph('supervision', eye + (phase ? eyeMark : 'M8 10h4')),
         h('style', null, SIDEBAR_STATUS_CSS),
-        h('svg', { viewBox: '0 0 24 24', width: wide ? 22 : 16, height: wide ? 22 : 16, 'aria-hidden': true },
+        h('svg', { className: 'hive-phase', viewBox: '0 0 24 24', width: wide ? 22 : 16, height: wide ? 22 : 16, 'aria-hidden': true },
           h('path', { fill: 'currentColor', d: 'M10 1.9a4 4 0 0 1 4 0l6 3.5a4 4 0 0 1 2 3.4v6.4a4 4 0 0 1-2 3.4l-6 3.5a4 4 0 0 1-4 0l-6-3.5a4 4 0 0 1-2-3.4V8.8a4 4 0 0 1 2-3.4Z' }),
           h('path', { d: mark, fill: 'none', stroke: '#10202a', strokeWidth: 2.2, strokeLinecap: 'round', strokeLinejoin: 'round' })))
     }
@@ -7092,11 +7151,46 @@ window.__ModuleLoader__.load({
 }
     `
 
+    // Leave the host's recovery card reachable without dismissing or restyling it.
+    function avoidRecoveryCard(page) {
+      if (!page || typeof document === 'undefined') return
+      const overlay = document.querySelector('[data-slot="shell.overlay"]')
+      if (!overlay || typeof ResizeObserver === 'undefined') return
+      let card
+      const update = () => {
+        const bounds = page.getBoundingClientRect()
+        const origin = bounds.top - (parseFloat(page.style.top) || 0)
+        const box = card?.getBoundingClientRect()
+        const overlap = box?.width && box.bottom > origin && box.left < bounds.right
+        const beside = overlap && box.left - bounds.left >= 480
+        page.style.paddingRight = beside ? `${Math.ceil(bounds.right - box.left + 12)}px` : ''
+        const offset = overlap && !beside ? Math.max(0, Math.ceil(box.bottom - origin + 8)) : 0
+        page.style.height = offset ? `calc(100% - ${offset}px)` : ''
+        page.style.top = offset ? `${offset}px` : ''
+        page.style.position = offset ? 'relative' : ''
+      }
+      const sizes = new ResizeObserver(update)
+      const locate = () => {
+        const next = overlay.querySelector('[data-plugin="@deepseek-ai/dsh-session-auto-resume"] > section')
+        if (card === next) return
+        if (card) sizes.unobserve(card)
+        card = next
+        if (card) sizes.observe(card)
+        update()
+      }
+      sizes.observe(page)
+      const observer = new MutationObserver(locate)
+      observer.observe(overlay, { childList: true, subtree: true })
+      locate()
+      return () => { observer.disconnect(); sizes.disconnect() }
+    }
+
     const HIVE_TABS = [['board', 'navBoard'], ['inbox', 'navInbox'], ['inspections', 'navInspections'], ['automation', 'navAutomation'], ['spaces', 'navSpaces'], ['settings', 'navSettings']]
 
     function HivePanel({ t, callRemote, openSession, unarchiveSession, startConsult, discuss, statusStore, handoffUnclaimed, prepareDraft, continueInspection, entryClicks, startModelDraft, copyModelDraft }) {
       const [tab, setTab] = useState('board')
       const pageRef = useRef(null)
+      useEffect(() => avoidRecoveryCard(pageRef.current), [])
       const switchPage = id => {
         if (pageRef.current) pageRef.current.scrollTop = 0
         setTab(id)

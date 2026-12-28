@@ -591,13 +591,27 @@ test('diagnostics page locates message flow from a failure record and shows targ
   assert.ok(!errorText.includes('raw-secret-987') && !errorText.includes('/Users/alice/private') && !errorText.includes('upstream token='), 'Remote failure never leaks raw exception, path or credential text')
 })
 
-test('sidebar uses one accessible glyph for each real Hive phase without metric text', () => {
+test('automation keeps earlier deliveries reachable beyond the first thirty', () => {
+  const { AutomationPage, runWithStates } = loadClientFactory()
+  const deliveries = Array.from({ length: 33 }, (_, i) => ({ id: String(i), title: 'event ' + i }))
+  const states = [{ deliveries }]
+  const draw = () => runWithStates(states, () => AutomationPage({ t: k => k, callRemote: async () => ({}) }))
+  const rows = tree => findNodes(tree, node => node.props?.['data-hive-notification'] !== undefined)
+  const view = draw()
+  assert.equal(rows(view).length, 30)
+  findNodes(view, node => node.props?.['data-hive-action'] === 'older-deliveries')[0].props.onClick()
+  assert.equal(rows(draw()).length, 33)
+})
+
+test('sidebar separates scheduling and supervision with compact metric glyphs', () => {
   const { registered, runWithStates } = loadClientFactory()
   const trail = registered.find(item => item.desc.name === 'sidebar.panellist.trailing')
   for (const [phase, label] of [['active', 'schedOn'], ['disabled', 'schedOff'], ['awaiting-manual-resume', 'schedChecked'], [undefined, 'unknown']]) {
     const statusStore = { snapshot: () => ({ schedulingPhase: phase, metrics: { pending: 2 } }) }
     const view = runWithStates([], () => trail.component({ t: key => key, wide: true, statusStore }))
     assert.ok(view.props['aria-label']?.includes(label))
+    assert.match(view.props['aria-label'], /trailPending.*2/)
+    assert.match(view.props['aria-label'], phase ? /supervisionUnavailable/ : /trailSupervision unknown/)
     assert.equal(view.children.filter(child => child.type === 'svg').length, 1)
     assert.ok(view.children.every(child => typeof child !== 'string' && child.type !== 'span'))
   }
