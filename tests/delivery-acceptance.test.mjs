@@ -1,6 +1,7 @@
 // #183 (M8 / #184): manager verifies whole delivery against original requirements
 // and real evidence for report / PR / formal merge / publish / deploy; partial or
 // unapproved required actions keep the main issue open. All remote effects are local stubs.
+import { resumeManagement } from './resume-management.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -166,10 +167,14 @@ function makeEnv(t, { bodies = {}, extraChildren = [], childDeliveries = null, m
   applyPlugin(ctx, { stateDir, startAuthorizationStore: policyStore, settleAdapters: { issue: issueAdapter, merge: mergeAdapter } })
   let events = turnEvents(MAIN, '核实整体交付并关单')
   const agent = { session: { id: MAIN, header: { id: MAIN, cwd: wsDir }, readEvents: async () => events } }
-  async function run(name, args, sessionId = null) { try {
-    const who = sessionId ? { id: sessionId, session: { id: sessionId, header: { id: sessionId, cwd: wsDir }, readEvents: async () => events } } : agent
-    return { ok: true, value: await tools.get(name).execute(args, { agent: who, signal: new AbortController().signal }) }
-  } catch (error) { return { ok: false, code: error?.code ?? null, message: error?.message ?? String(error), error } } }
+  let ready
+  async function run(name, args, sessionId = null) {
+    await (ready ??= resumeManagement(tools.get('hive_lifecycle'), MAIN, wsDir))
+    try {
+      const who = sessionId ? { id: sessionId, session: { id: sessionId, header: { id: sessionId, cwd: wsDir }, readEvents: async () => events } } : agent
+      return { ok: true, value: await tools.get(name).execute(args, { agent: who, signal: new AbortController().signal }) }
+    } catch (error) { return { ok: false, code: error?.code ?? null, message: error?.message ?? String(error), error } }
+  }
   return { stateDir, store, space, intakeStore, candidateStore, policyStore, mainStore, rdStore, calls, currentState, live, liveOverrides, run, setTurn: text => { events = turnEvents(MAIN, text) } }
 }
 

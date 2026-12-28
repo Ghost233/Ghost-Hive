@@ -1,9 +1,9 @@
+import { resumeManagement } from './resume-management.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { bindResumeAuthorization, manualResumeWithAuthorization, reconcileDisableWindow } from '../plugin/dsh-ghost-hive/lib/lifecycle-gate.js'
 import { getHostEntry } from '../plugin/dsh-ghost-hive/lib/host-registry.js'
 import { buildManagedSupervisionTarget } from '../plugin/dsh-ghost-hive/lib/supervision-session.js'
 
@@ -132,9 +132,10 @@ function bootProduction(t, configExtra = {}, reuse = null) {
     else realClearInterval(handle)
   }
   const noop = () => {}
+  let lifecycleTool
   try {
     const stubs = {
-      tools: { register: noop }, commands: { register: noop }, userQuestions: {},
+      tools: { register: tool => { if (tool.name === 'hive_lifecycle') lifecycleTool = tool } }, commands: { register: noop }, userQuestions: {},
       logger: { info: noop, warn: noop, error: noop, debug: noop },
       workspaceRegistry: host.registry, sessionController: host.controller, sessions: host.services.sessions, agents: host.agents,
       permissionPresets: host.services.permissionPresets, compaction: host.services.compaction, llm: {}, jobs: {}, subagents: {},
@@ -163,6 +164,14 @@ function bootProduction(t, configExtra = {}, reuse = null) {
   assert.ok(entry?.supervision && entry.diagnosis && entry.capacityService, 'production services registered')
 
   const space = entry.store.listSpaces()[0] ?? entry.store.createSpace({ name: '测试空间' })
+  if (!reuse) {
+    const workspace = host.addWorkspace({ id: 'ws-main', path: root, sessionIds: ['manager-session'] })
+    entry.store.bindWorkspace({ spaceId: space.id, workspace, repoFacts: {
+      repoName: 'service', gitRoot: root, devBranch: { name: 'main' },
+      remote: { name: 'origin', host: 'github.com', owner: 'acme-org', repo: 'service', url: path.join(root, 'origin.git') },
+      account: { login: 'bot', status: 'verified' },
+    } })
+  }
   const makeTask = number => {
     const targetPath = path.join(root, 'worktree-' + number)
     fs.mkdirSync(path.join(targetPath, 'src'), { recursive: true })
@@ -219,7 +228,8 @@ function bootProduction(t, configExtra = {}, reuse = null) {
     })
     entry.executionStore.releaseSeat(record.id, { reason: 'round-settled' })
   }
-  return { root, host, entry, intervals, dispose, makeTask, taskInput, targetOf, settle }
+  const resume = () => resumeManagement(lifecycleTool, 'manager-session', root)
+  return { root, host, entry, intervals, resume, dispose, makeTask, taskInput, targetOf, settle }
 }
 
 async function waitFor(predicate, message, timeoutMs = 4000) {
@@ -235,6 +245,7 @@ test('production entry #226: Qwen4+Sol both down -> pending; Qwen4 alone online 
   const boot = bootProduction(t)
   const { entry, host } = boot
   for (const number of [71, 72, 73, 74]) boot.makeTask(number)
+  await boot.resume()
   host.setSolDown(true); host.setSupervisionDown(true)
   for (const number of [71, 72, 73, 74]) {
     const tIn = boot.taskInput(number)
@@ -289,17 +300,13 @@ test('production entry #226: Qwen4+Sol both down -> pending; Qwen4 alone online 
   const tickSpy = { calls: 0 }
   reboot.entry.capacityService.tick = async () => { tickSpy.calls += 1; return { granted: [] } }
   const solBefore = host.solPrompts()
-  const { lifecycle, executionStore, intakeStore } = reboot.entry
+  const { lifecycle } = reboot.entry
   assert.equal(lifecycle.canAct(), false)
   const paused = await reboot.entry.diagnosis.recoverPending()
   assert.ok(paused.skipped.some(item => item.reason === 'overall-paused'))
   assert.equal(host.solPrompts(), solBefore)
   assert.equal(tickSpy.calls, 0)
-  const { window, generation } = lifecycle.snapshot()
-  const report = await reconcileDisableWindow({ window, executionStore, intakeStore })
-  lifecycle.recordReconciliation({ report, generation })
-  const verdict = bindResumeAuthorization({ lifecycle, userText: '继续 Hive' })
-  manualResumeWithAuthorization({ lifecycle, verdict })
+  await reboot.resume()
   const recovered = await reboot.entry.diagnosis.recoverPending()
   assert.equal(host.solPrompts() - solBefore, 2, 'only the two valid settled requests were sent to Sol on recovery ' + JSON.stringify(recovered))
   assert.deepEqual(recovered.checked.map(item => item.issueKey).sort(), [REPO + '#71', REPO + '#72'].sort())
@@ -334,6 +341,7 @@ test('production entry #226: automatic recovery interval callback resumes eligib
   const boot = bootProduction(t, { diagnosisRecoveryMs: 45_000 })
   const { entry, host, intervals } = boot
   boot.makeTask(91)
+  await boot.resume()
   host.setSolDown(true)
   const tIn = boot.taskInput(91)
   const pending = await entry.diagnosis.observeAnomaly({ task: tIn, findings: ['completion receipt contradicts saved evidence: fake-completion'], targetInput: boot.targetOf(91), intake: tIn.intake, source: 'supervision-offline' })
