@@ -1,3 +1,5 @@
+import { executorResultGuidance } from './skills/executor-protocol.js'
+import { resultGuidance } from './skills/role-protocol.js'
 import { ADJUDICATION_CONCLUSIONS } from './adjudicate-store.js'
 import { MAX_REVIEW_ROUNDS, reviewerLineupOf } from './review-store.js'
 import { assertIndependentParticipant } from './review/independence.js'
@@ -136,6 +138,8 @@ export function buildAdjudicationBriefing({ adjudication, review }) {
   }
   lines.push(
     '',
+    resultGuidance('hive_submit_adjudication'),
+    '参数含 adjudicationId、conclusion、items（数组项 {round, findingId?, summary, basis}）、evidence（总体依据），漏修还需原 deliveryId。',
     '请逐项对照审查台账判断，并使用已登记的工具提交结论（只有本仲裁者会话能提交）：',
     '结论只能是 misjudged（误审，仅记录纠正依据）、missed-fix（漏修，附稳定 deliveryId 退回原执行会话）、infeasible（方案不可行，交仓库负责人）、ambiguous（需求歧义，交总管请用户决定）、undecidable（无法裁定，停止的审查交用户）。',
     '证据项必须指向真实轮次；误审与漏修必须指出真实 findingId。任何否决或误审结论都不构成放行或合入依据；审查保持停止且 mergeAuthorized 恒为 false。',
@@ -468,6 +472,7 @@ export function createAdjudicationCoordinator({
 export function buildAdjudicationReturn({ adjudication, review, items }) {
   const lines = [
     `[HIVE-ADJUDICATION-RETURN issue=${adjudication.issueKey} review=${adjudication.reviewId} adjudication=${adjudication.id} conclusion=missed-fix executor=${adjudication.executorSessionId}]`,
+    executorResultGuidance,
     `独立裁定确认下列问题属实且仍未修复，退回原执行会话处理。请在原工作树 ${review.worktreePath}（分支 ${review.branch}）修复。`,
     '必须保持原需求与验收标准：不得修改需求、降低验收标准、删除或弱化测试来绕过失败，也不得扩大改动范围；不得重置审查轮次。',
     '',

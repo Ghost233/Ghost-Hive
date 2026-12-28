@@ -695,6 +695,7 @@ test('full lost-session recovery through real apply() hands over to successor an
 
   const promptText = w.sessionController.lastPromptText(SUCCESSOR)
   assert.ok(promptText.includes('[HIVE-HANDOVER'), '投递标准 handover 标记')
+  assert.ok(promptText.includes('HIVE-RESULT {"tool":"hive_return_task_result","args":'))
   assert.ok(promptText.includes(w.gitF.worktreePath))
   assert.ok(promptText.includes('补齐幂等重试上限'), '接任提示包含原单正文验收项')
   assert.ok(promptText.includes(w.gitF.commit1) && promptText.includes(w.gitF.commit2), '提示列出关键提交')

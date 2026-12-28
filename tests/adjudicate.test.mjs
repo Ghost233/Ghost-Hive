@@ -712,6 +712,8 @@ test('automatic adjudication follows the fourth failed round: one read-only inde
   assert.equal(deliveries[0].sessionId, autoSessionId)
   assert.equal(deliveries[0].previousOutcome, null)
   assert.match(deliveries[0].instruction, /\[HIVE-ADJUDICATION\]/)
+  assert.ok(deliveries[0].instruction.includes('HIVE-RESULT {"tool":"hive_submit_adjudication","args":'))
+  assert.match(deliveries[0].instruction, /adjudicationId.*conclusion.*items.*findingId.*basis.*evidence/)
   assert.match(deliveries[0].instruction, new RegExp(`只依据受验版本与四轮审查台账：最后一轮候选 ${stopped.record.currentCandidate.commit}`))
   assert.match(deliveries[0].instruction, new RegExp(`git show <候选提交>:<路径>`))
   for (const round of [1, 2, 3, 4]) assert.ok(deliveries[0].instruction.includes(`[finding-r${round}-f1]`))

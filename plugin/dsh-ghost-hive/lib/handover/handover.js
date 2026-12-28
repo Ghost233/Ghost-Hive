@@ -1,3 +1,4 @@
+import { executorResultGuidance } from '../skills/executor-protocol.js'
 import fs from 'node:fs'
 import { applyRoleModelToSession, createExecutionSession, ensureExecutionWorkspace, assertWorkspaceMembership, probeRequest, readSessionEvents, summarizeTurns } from '../execution.js'
 import { workspaceDirectory } from '../workspace.js'
@@ -250,6 +251,7 @@ function buildHandoverPrompt({ record, intake, verification, latestConfig, hando
   const modelText = latestConfig?.model?.selection ? `${latestConfig.model.selection.provider ?? 'unknown'}/${latestConfig.model.selection.model ?? 'unknown'}` : '宿主默认（未指定具体模型）'
   const lines = [
     `[HIVE-HANDOVER issue=${record.issueKey} handover=${handoverId} delivery=${deliveryId} from=${fromSessionId} to=${toSessionId} kind=${kind} worktree=${record.worktreePath} branch=${record.branch}]`,
+    executorResultGuidance,
     '你现在是该工单的唯一有效执行者。请沿用原任务、原分支和原工作树继续实际工作；不要另建现场。',
     '请先核对当前目录与分支，再主动阅读原工单及评论，并对照实际 PR、提交、审查记录、当前工作树和 Hive 记录；旧会话已移交该工单职责，不得再操作本单。',
     `交接类别：${kind}${reason ? `；原因：${reason}` : ''}。`,
