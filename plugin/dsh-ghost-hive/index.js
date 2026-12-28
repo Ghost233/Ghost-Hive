@@ -87,6 +87,7 @@ import { executeMisassignmentReassignment, renderMisassignmentReassignment } fro
 import { createReminderService } from './lib/reminders.js'
 import { createEventNotificationService } from './lib/automation/event-rules.js'
 
+import { recoverResults, recoveryGuard } from './lib/task-return/recover.js'
 import { createTaskReturnService, taskReturnHeader } from './lib/task-return/index.js'
 
 import { createCoalesceService } from './lib/coalesce/service.js'
@@ -993,10 +994,11 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   const adjudicationWorkKey = issueKey => 'adjudication:' + issueKey
   // Issue #218: one global review/adjudication admission ledger. It is separate
   // from development capacity; queued work persists but never auto-starts on boot.
+  let recoveryHolds = () => false
   const reviewPool = openReviewPool({
     filePath: path.join(stateDir, 'review-pool.json'),
     capacity: Number.isSafeInteger(config?.reviewCapacity) ? config.reviewCapacity : undefined,
-    canStart: entry => lifecycle.canAct() && canActInSpace(entry.spaceId),
+    canStart: entry => lifecycle.canAct() && !recoveryHolds(entry.workKey) && canActInSpace(entry.spaceId),
     start: async entry => {
       const payload = entry.payload ?? {}
       if (entry.auto === true) {
@@ -1677,6 +1679,13 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       return store.isRemovedSpace(spaceId) ? 'unbound' : null
     } })
   }
+  const recoverNativeResults = (apply, current) => recoverResults({
+    executionStore, reviewStore, adjudicationStore, taskReturn,
+    canActInSpace: spaceId => current() && canActInSpace(spaceId),
+    readEvents: sessionId => readSessionEvents(svc('sessionController'), sessionId, AbortSignal.timeout(5000), { strict: true }),
+    review: (args, sessionId) => submitRegisteredReview(args, sessionId, {}),
+    adjudication: (args, sessionId) => submitRegisteredAdjudication(args, sessionId, undefined, true),
+  }, apply)
   const reconcileScheduling = async () => {
     if (!lifecycle.isCurrentLoad()) throw new Error('Hive 实例已失效。')
     const current = lifecycle.snapshot()
@@ -1692,6 +1701,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         error: session.error, receipts: Object.fromEntries(receipts), worktree }
     }
     const after = currentSettings()
+    const recoveredResults = await recoverNativeResults(false)
     const report = await reconcileDisableWindow({
       window: current.window,
       executionStore, intakeStore, nativeState, remoteBaseline: remoteTrackingOf,
@@ -1700,16 +1710,29 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       settings: { before: current.window?.settings ?? null, after, diff: diffSettings(current.window?.settings, after) },
     })
     if (lifecycle.snapshot().reconciliations.length !== current.reconciliations.length) throw new Error('核对结果已刷新。')
+    report.recoveredResults = recoveredResults
     lifecycle.recordReconciliation({ report, settings: { after }, generation: current.generation })
     return { lifecycle: lifecycle.snapshot(), report }
   }
   const afterSchedulingResume = async () => {
-    await taskReturn.resumePending({
-      review: item => submitRegisteredReview(item.args, item.sessionId, {}, item),
-      adjudication: item => submitRegisteredAdjudication(item.args, item.sessionId, item),
-    })
-    await resumePendingAdjudications()
-    await resumePendingReviews()
+    const generation = lifecycle.snapshot().generation
+    const current = () => lifecycle.canAct() && lifecycle.snapshot().generation === generation
+    try {
+      const recoveredResults = await recoverNativeResults(true, current)
+      if (!current()) return []
+      recoveryHolds = recoveryGuard({ executionStore, reviewStore, adjudicationStore }, recoveredResults)
+      await taskReturn.resumePending({
+        review: item => submitRegisteredReview(item.args, item.sessionId, {}, item),
+        adjudication: item => submitRegisteredAdjudication(item.args, item.sessionId, item),
+      })
+      if (current()) await resumePendingAdjudications()
+      if (current()) await resumePendingReviews()
+      return recoveredResults
+    } catch (error) {
+      // A broken ledger cannot be used to build an in-flight snapshot.
+      if (current()) lifecycle.beginDisable({ reason: 'result-recovery-failed' })
+      throw error
+    }
   }
   // Reminder hooks coalesce durable changes into a serialized scan. The first alert fires as
   // soon as the event is saved — no extra review gates it — and the one-shot
@@ -5705,6 +5728,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   })
   const arrangeNativeAdjudication = async reviewId => {
     const review = reviewStore.getById(reviewId)
+    if (recoveryHolds(adjudicationWorkKey(review.issueKey))) return { status: 'pending', reason: '原交办结果待核实' }
     const { entry } = await reviewPool.submit({
       workKey: adjudicationWorkKey(review.issueKey), kind: 'adjudication', spaceId: review.spaceId,
       payload: { reviewId, automaticAdjudication: true },
@@ -5834,14 +5858,14 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       return { record, entry, queued: entry.status === 'running' && !record }
     },
   }))
-  async function submitRegisteredAdjudication(args, callerSessionId, replay) {
+  async function submitRegisteredAdjudication(args, callerSessionId, replay, recovered = false) {
     const record = adjudicationStore.getById(String(args.adjudicationId).trim())
     if (!record) throw new Error('裁定登记不存在：' + args.adjudicationId)
     if (record.adjudicator.sessionId !== callerSessionId) throw new Error('调用者 ' + callerSessionId + ' 不是登记的独立裁定者 ' + record.adjudicator.sessionId + '。')
     const space = store.getSpace(record.spaceId)
     const intake = intakeStore.listTakeovers().find(item => item.spaceId === record.spaceId && item.repoKey + '#' + item.number === record.issueKey) ?? null
     const review = reviewStore.getById(record.reviewId)
-    if (replay || lifecycle.isManuallyPaused?.()) {
+    if (recovered || replay || lifecycle.isManuallyPaused?.()) {
       const candidate = await readCandidate({ exec: execFileAsync, worktreePath: review.worktreePath })
       if (candidate.dirty || candidate.branch !== review.branch || candidate.head !== review.currentCandidate.commit) throw new Error('裁定候选现场已变化。')
     }
