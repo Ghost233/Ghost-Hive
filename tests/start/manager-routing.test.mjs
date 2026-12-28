@@ -55,6 +55,10 @@ test('a direct manager start satisfies manual confirmation only for the bound us
 
 test('default policy starts ordered manager work once per issue without another confirmation', async t => {
   const { h, args, file, events } = await fixture(t)
+  const git = (...args) => execFileSync('git', ['-C', h.repoPath, ...args], { encoding: 'utf8' }).trim()
+  fs.writeFileSync(path.join(h.repoPath, '.gitignore'), 'dist/\n')
+  git('commit', '-m', 'fixture without Hive rules', '--', '.gitignore')
+  const before = git('rev-parse', 'HEAD')
   const original = args.readIssue
   args.readIssue = async input => ({ ...await original(input), related: { explicit: [],
     plain: input.ref.number === 24 ? [{ key: 'github.com/acme/go#531', repoKey: 'github.com/acme/go', number: 531 }] : [] } })
@@ -75,7 +79,10 @@ test('default policy starts ordered manager work once per issue without another 
     args.intakeStore.bindStandaloneOwner({ ref: record, ownerId, ownerSessionId })
     args.intakeStore.recordStandaloneOwnerHandoff({ ref: record, receipt: { ownerId, sessionId: ownerSessionId, deliveryId: 'handoff-' + record.id, outcome: 'accepted', detail: null, attempts: 1 } })
   }
+  assert.equal(git('rev-parse', 'HEAD'), before)
   const tick = await h.capacityService.tick()
+  assert.equal(git('rev-parse', 'HEAD^'), before)
+  assert.equal(git('show', 'HEAD:.gitignore'), 'dist/\n/.worktree/')
   assert.deepEqual(tick.granted, ['github.com/acme/repo#24'], JSON.stringify(tick.skipped))
   assert.equal(h.controller.calls.prompted.length, 1, JSON.stringify({ tick, e: h.executionStore.getByIssue(first.repoKey, 24) }).slice(0, 1300))
   assert.ok(fs.existsSync(h.executionStore.getByIssue(first.repoKey, 24).worktreePath))
