@@ -353,6 +353,7 @@ export function createSupervisionSessionService({ stateDir, services, store = nu
         if (value.type === 'text-delta') response += value.text
         if (response.length > 6000) return deferred('patrol-incomplete')
         if (value.type === 'finish') {
+          if (value.reason?.kind === 'max-tokens') return deferred('patrol-incomplete')
           if (value.reason?.kind !== 'stop') return { status: 'unavailable', reason: 'patrol-incomplete' }
           break
         }

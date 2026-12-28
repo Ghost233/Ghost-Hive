@@ -146,7 +146,7 @@ function pairedReads(events) {
     calls.delete(key)
     if (!read || message?.isError || data.isError || data.error) continue
     if (nested && (data.name !== 'read' || data.isError !== false || read.raw !== readPathFromArguments(parseArguments(data.arguments)))) continue
-    read.message = message?.content ? message : { content: data.result }
+    read.message = typeof data.result === 'string' && !messageText(message) ? { content: data.result } : message
   }
   return reads
 }

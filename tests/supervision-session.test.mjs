@@ -1660,3 +1660,20 @@ test('manual supervision validates the paired PTC read emitted by run_code', asy
   }
   assert.equal((await f.service.observe(f.target)).status, 'deviation')
 })
+
+test('background output cap defers a partial verdict with legacy read receipts', async t => {
+  let requested = false
+  const { events, run } = patrolFixture(t, async function* () {
+    requested = true
+    yield { type: 'text-delta', text: 'VERDICT=aligned\nEVIDENCE=1' }
+    yield { type: 'finish', reason: { kind: 'max-tokens' } }
+  })
+  const result = events.pop().data.content[0].text
+  events.pop()
+  events.push({ seq: 4, type: 'tool/call', data: { callId: 'r', name: 'read', arguments: { file_path: 'src/feature.js' } } },
+    { seq: 5, type: 'tool/result', data: { callId: 'r', message: { content: [] }, result } })
+  const observed = await run()
+  assert.ok(requested)
+  assert.equal(observed.status, 'unverified')
+  assert.equal(observed.reason, 'patrol-incomplete')
+})
