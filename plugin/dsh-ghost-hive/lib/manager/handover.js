@@ -7,6 +7,60 @@ import { ManagerHandoverError } from './handover-store.js'
 const isText = value => typeof value === 'string' && value.trim() !== ''
 const clone = value => structuredClone(value)
 
+async function hasInjection(agent, readSession, sessionId, messageId, kind, deliveryKey) {
+  const nativeNotice = message => message?.id === messageId && message.role === 'user' &&
+    message.source?.kind === kind && message.source.form === 'notice'
+  try {
+    const inbox = agent?.session?.id != null && agent.session.id !== sessionId ? null : agent?.inbox
+    if (Array.isArray(inbox)) {
+      if (inbox.some(item => item?.id === messageId && (item.source ? nativeNotice(item) : item.kind === kind))) return true
+    } else if (inbox?.nextStep?.some(nativeNotice) || inbox?.nextTurn?.some(nativeNotice)) return true
+  } catch { /* a cold session can still have durable evidence */ }
+  try {
+    const history = await readSession?.(sessionId)
+    return Array.isArray(history) && history.some(event => {
+      if (!event || (event.sessionId != null && event.sessionId !== sessionId)) return false
+      const { data } = event
+      if (event.type === 'agent/inbox/spliced') {
+        return Array.isArray(data?.inserted) && data.inserted.some(nativeNotice)
+      }
+      return event.id === messageId || data?.id === messageId || data?.message?.id === messageId ||
+        data?.source?.rpcId === messageId || (deliveryKey != null && data?.source?.rpcId === deliveryKey)
+    })
+  } catch { return false }
+}
+
+async function injectOnce(inject, agent, message) {
+  if (!inject || !agent) return { ok: false, error: '原生会话或注入入口不可用' }
+  try {
+    const receipt = await inject(agent, message)
+    if (receipt === false || receipt?.accepted === false) return { ok: false, error: '原生会话明确拒收' }
+    return { ok: true }
+  } catch (error) {
+    return { ok: null, error: String(error?.message ?? error) }
+  }
+}
+
+// The identity commit reserves the first injection as pending. Only a known rejection can be claimed again.
+export async function deliverHandoverBrief({ store, key, sessionId, resolveAgent, inject, readSession, gate, kind, summary, text, previous }) {
+  const id = `${kind}-${key.id}`
+  const active = () => !gate || gate(key.spaceId)
+  let agent
+  try { agent = await resolveAgent?.(sessionId) } catch { agent = null }
+  if (!active()) return
+  const confirmed = previous && await hasInjection(agent, readSession, sessionId, id, kind)
+  if (!active() || (!confirmed && previous === 'pending')) return
+  let outcome = { ok: true }
+  if (!confirmed) {
+    const message = { id, kind, summary, text: text() }
+    if (previous && !store.markBrief({ ...key, ok: null, expected: 'failed' })) return
+    outcome = await injectOnce(inject, agent, message)
+  }
+  if (!active()) return
+  const saved = store.markBrief({ ...key, ...outcome, expected: confirmed ? previous : 'pending' })
+  if (saved) return { ...key, status: saved.brief.status, ...(outcome.error ? { error: outcome.error } : {}) }
+}
+
 function normalizePatch(patch = {}) {
   if (!patch || typeof patch !== 'object' || Array.isArray(patch)) throw new ManagerHandoverError('INVALID_PATCH', '交接或配置参数无效。')
   const result = {}
@@ -308,13 +362,12 @@ export function createManagerHandover(options) {
       throw new ManagerHandoverError('HANDOVER_FAILED', `交接同步失败，已回滚并保留原主管 ${current.sessionId}：${error?.message ?? error}${unresolved}`)
     }
     const brief = buildBrief(spaceId)
-    try {
-      if (typeof inject !== 'function') throw new ManagerHandoverError('INJECT_UNAVAILABLE', '宿主未提供消息注入。')
-      await inject(await resolveAgent(targetSessionId), { id: `hive-handover-${record.id}`, kind: 'hive-handover', summary: 'Hive 项目主管交接', text: formatBrief(brief) })
-      handoverStore.markBrief({ spaceId, id: record.id, ok: true })
-    } catch (error) {
-      handoverStore.markBrief({ spaceId, id: record.id, ok: false, error })
-    }
+    await deliverHandoverBrief({
+      store: handoverStore, key: { spaceId, id: record.id },
+      sessionId: targetSessionId, resolveAgent, inject, readSession,
+      kind: 'hive-handover', summary: 'Hive 项目主管交接',
+      text: () => formatBrief(brief),
+    })
     const outcome = { current: handoverStore.getSpace(spaceId).current, record: handoverStore.history(spaceId).history.find(item => item.id === record.id), brief }
     if (recoveryInfo) { outcome.recovery = record.recovery ?? recoveryInfo; outcome.unknown = ['old-session-history', 'old-session-content', ...(outcome.recovery.unknown ?? [])] }
     return outcome
@@ -427,43 +480,33 @@ export function createManagerHandover(options) {
   async function deliverPendingResults(spaceId, gate = null) {
     const current = ensureBaseline(spaceId)
     if (handoverStore.getSpace(spaceId)?.pending) return { blocked: true, recipientSessionId: null, delivered: [], errors: [], pending: handoverStore.listResults(spaceId).filter(item => item.status === 'pending').length }
-    const pending = handoverStore.listResults(spaceId).filter(item => item.status === 'pending')
-    if (!pending.length) return { blocked: false, recipientSessionId: current.sessionId, delivered: [], errors: [], pending: 0 }
-    let agent = null
-    try { agent = typeof resolveAgent === 'function' ? await resolveAgent(current.sessionId) : null } catch (error) { agent = null }
-    if (!agent) {
-      return { blocked: false, recipientSessionId: current.sessionId, delivered: [], errors: [{ id: null, error: `找不到现任主管会话 ${current.sessionId}` }], pending: pending.length }
-    }
     const delivered = []
     const errors = []
-    for (const result of pending) {
+    for (const result of handoverStore.listResults(spaceId)) {
       if (gate && !gate(spaceId)) break
-      const deliveryKey = `hive-result-${result.id}-g${current.generation}-a${(result.attempts ?? 0) + 1}`
-      const messageId = `hive-result-${result.id}-g${current.generation}`
-      const alreadyInInbox = Array.isArray(agent?.inbox) && agent.inbox.some(item => item?.id === messageId)
-      let alreadyInLog = false
-      if (!alreadyInInbox && typeof readSession === 'function') {
-        try {
-          const history = await readSession(current.sessionId)
-          alreadyInLog = Array.isArray(history) && history.some(item => item?.id === messageId || item?.data?.id === messageId || item?.data?.source?.rpcId === deliveryKey || item?.data?.source?.rpcId === messageId)
-        } catch { alreadyInLog = false }
-      }
+      const uncertain = result.status === 'uncertain'
+      if (!uncertain && result.status !== 'pending') continue
+      const { sessionId, generation } = uncertain ? result.recipient : current
+      const messageId = `hive-result-${result.id}-g${generation}`
+      const deliveryKey = uncertain ? result.deliveries.at(-1).key : `${messageId}-a${(result.attempts ?? 0) + 1}`
+      let agent
+      try { agent = await resolveAgent?.(sessionId) } catch { agent = null }
       if (gate && !gate(spaceId)) break
-      const claim = handoverStore.beginDelivery({ spaceId, resultId: result.id, recipientSessionId: current.sessionId, generation: current.generation, deliveryKey })
-      if (!claim.claimed) continue
-      try {
-        if (!alreadyInInbox && !alreadyInLog) {
-          if (typeof inject !== 'function') throw new ManagerHandoverError('INJECT_UNAVAILABLE', '宿主未提供消息注入。')
-          await inject(agent, { id: messageId, kind: 'hive-result', summary: 'Hive 在途结果', text: formatResult(result), resultId: result.id })
-        }
-        if (gate && !gate(spaceId)) break
-        const settled = handoverStore.settleDelivery({ spaceId, resultId: result.id, deliveryKey, delivered: true })
-        delivered.push({ id: result.id, recipientSessionId: settled.recipientSessionId, generation: settled.generation })
-      } catch (error) {
-        if (gate && !gate(spaceId)) break
-        handoverStore.settleDelivery({ spaceId, resultId: result.id, deliveryKey, delivered: false, error })
-        errors.push({ id: result.id, error: String(error?.message ?? error) })
-      }
+      const confirmed = await hasInjection(agent, readSession, sessionId, messageId, 'hive-result', deliveryKey)
+      if (gate && !gate(spaceId)) break
+      if (uncertain && !confirmed) continue
+      const key = { spaceId, resultId: result.id, deliveryKey }
+      if (!uncertain) {
+        const claim = handoverStore.beginDelivery({ ...key, recipientSessionId: sessionId, generation })
+        if (!claim.claimed) continue
+      } else if (handoverStore.getResult(spaceId, result.id)?.status !== 'uncertain') continue
+      const outcome = confirmed ? { ok: true } : await injectOnce(inject, agent, {
+        id: messageId, kind: 'hive-result', summary: 'Hive 在途结果', text: formatResult(result), resultId: result.id,
+      })
+      if (gate && !gate(spaceId)) break
+      handoverStore.settleDelivery({ ...key, delivered: outcome.ok, error: outcome.error })
+      if (outcome.ok) delivered.push({ id: result.id, recipientSessionId: sessionId, generation })
+      else errors.push({ id: result.id, error: outcome.error })
     }
     return {
       blocked: false, recipientSessionId: current.sessionId, delivered, errors,
@@ -487,8 +530,7 @@ export function createManagerHandover(options) {
     return { recovered, reconciled }
   }
 
-  /** Retry only committed handovers whose brief is recorded as failed; delivered/pending-or-uncertain records are never resent. */
-  async function retryFailedBriefs(spaceIds, gate) {
+  async function recoverBriefs(spaceIds, gate) {
     const outcomes = []
     for (const spaceId of spaceIds) {
       const entry = handoverStore.getSpace(spaceId)
@@ -496,25 +538,16 @@ export function createManagerHandover(options) {
       for (const record of entry.history) {
         if (record.status !== 'committed' || record.kind !== 'handover') continue
         if (record.toSessionId !== entry.current.sessionId) continue
-        if (record.brief?.status !== 'failed') continue
+        if (!['failed', 'pending'].includes(record.brief?.status)) continue
         if (gate && !gate(spaceId)) break
-        try {
-          if (typeof inject !== 'function') throw new ManagerHandoverError('INJECT_UNAVAILABLE', '宿主未提供消息注入。')
-          const agent = typeof resolveAgent === 'function' ? await resolveAgent(entry.current.sessionId) : null
-          if (gate && !gate(spaceId)) break
-          if (!agent) throw new ManagerHandoverError('SESSION_NOT_FOUND', `找不到现任主管会话：${entry.current.sessionId}`)
-          const brief = buildBrief(spaceId)
-          // A lost injection receipt must not leave the brief eligible for another retry.
-          handoverStore.markBrief({ spaceId, id: record.id, ok: null })
-          await inject(agent, { id: `hive-handover-${record.id}`, kind: 'hive-handover', summary: 'Hive 项目主管交接', text: formatBrief(brief) })
-          if (gate && !gate(spaceId)) break
-          handoverStore.markBrief({ spaceId, id: record.id, ok: true })
-          outcomes.push({ spaceId, id: record.id, status: 'delivered' })
-        } catch (error) {
-          if (gate && !gate(spaceId)) break
-          try { handoverStore.markBrief({ spaceId, id: record.id, ok: false, error }) } catch { /* keep original failure */ }
-          outcomes.push({ spaceId, id: record.id, status: 'failed', error: String(error?.message ?? error) })
-        }
+        const outcome = await deliverHandoverBrief({
+          store: handoverStore, key: { spaceId, id: record.id },
+          sessionId: record.toSessionId, resolveAgent, inject, readSession,
+          kind: 'hive-handover', summary: 'Hive 项目主管交接',
+          text: () => formatBrief(buildBrief(spaceId)),
+          gate, previous: record.brief.status,
+        })
+        if (outcome) outcomes.push(outcome)
       }
     }
     return outcomes
@@ -527,12 +560,12 @@ export function createManagerHandover(options) {
     const skippedSpaces = allSpaceIds.filter(spaceId => !activeSpaceIds.includes(spaceId))
     if (!activeSpaceIds.length) return { recovered: [], reconciled: [], briefs: [], deliveries: [], ...(skippedSpaces.length ? { skippedSpaces } : {}) }
     const outcome = recoverSync({ spaceIds: activeSpaceIds })
-    const briefs = await retryFailedBriefs(activeSpaceIds, gate)
+    const briefs = await recoverBriefs(activeSpaceIds, gate)
     const deliveries = []
     for (const spaceId of activeSpaceIds) {
       const entry = handoverStore.getSpace(spaceId)
       if (gate && !gate(spaceId)) continue
-      if (entry.current && entry.results && Object.values(entry.results).some(item => item.status === 'pending')) {
+      if (entry.current && entry.results && Object.values(entry.results).some(item => item.status === 'pending' || item.status === 'uncertain')) {
         deliveries.push({ spaceId, ...(await deliverPendingResults(spaceId, gate)) })
       }
     }

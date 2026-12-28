@@ -131,11 +131,12 @@ export function openManagerHandoverStore(filePath) {
       commit(next)
       return clone(record)
     },
-    markBrief({ spaceId, id, ok, error = null }) {
+    markBrief({ spaceId, id, ok, error = null, expected }) {
       const next = clone(document)
       const record = entryOrThrow(next, spaceId).history.find(item => item.id === id)
       if (!record || record.status !== 'committed') throw new ManagerHandoverError('HISTORY_NOT_FOUND', '交接记录不存在。')
-      record.brief = ok === null ? { status: 'pending', deliveredAt: null, error: null }
+      if (expected && record.brief?.status !== expected) return null
+      record.brief = ok === null ? { status: 'pending', deliveredAt: null, error: error == null ? null : String(error) }
         : { status: ok ? 'delivered' : 'failed', deliveredAt: ok ? nowIso() : null, error: ok ? null : String(error?.message ?? error) }
       commit(next)
       return clone(record)
@@ -268,14 +269,23 @@ export function openManagerHandoverStore(filePath) {
       const next = clone(document)
       const entry = entryOrThrow(next, spaceId)
       const result = entry.results[resultId]
-      if (!result || result.status !== 'delivering' || !result.deliveries.some(item => item.key === deliveryKey && item.status === 'delivering')) {
+      const confirming = result?.status === 'uncertain' && delivered === true
+      if (!result || (!confirming && result.status !== 'delivering') || !result.deliveries.some(item => item.key === deliveryKey && item.status === 'delivering')) {
         throw new ManagerHandoverError('DELIVERY_STATE', '结果投递状态已变化。')
       }
       const delivery = result.deliveries.find(item => item.key === deliveryKey && item.status === 'delivering')
+      if (delivered === null) {
+        result.status = 'uncertain'
+        result.uncertainAt = nowIso()
+        result.lastError = String(error ?? '原生消息回执不明').slice(0, 1000)
+        commit(next)
+        return clone(result)
+      }
       delivery.settledAt = nowIso()
       if (delivered) {
         delivery.status = 'delivered'
         result.status = 'delivered'
+        result.uncertainAt = null
         result.deliveredAt = delivery.settledAt
         result.lastError = null
       } else {
