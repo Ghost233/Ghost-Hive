@@ -11,7 +11,7 @@ import { verifyStartSource } from '../../plugin/dsh-ghost-hive/lib/start/source.
 const ordered = '让 Hive 对应仓库负责人按顺序接管并开工 acme/repo#24 和 acme/go#531。'
 async function fixture(t, text = ordered) {
   const reviewStore = { getLatestByIssue: () => h.review }
-  const h = createStartHost(t, { mode: 'full', reviewStore })
+  const h = createStartHost(t, { reviewStore })
   const { space, registry, controller } = h
   const coord = path.join(h.root, 'coord')
   const go = path.join(h.root, 'go')
@@ -39,7 +39,21 @@ async function fixture(t, text = ordered) {
   return { h, args, events, file }
 }
 
-test('native manager turn registers both issues but creates only the first execution worktree', async t => {
+test('a direct manager start satisfies manual confirmation only for the bound user turn', async t => {
+  const { h, args } = await fixture(t, '接管 acme/repo#24 并开工。')
+  await executeTakeover(args)
+  const [record] = args.intakeStore.listTakeovers()
+  const decision = await h.authorization.evaluate(record)
+  assert.equal(decision.effect, 'allow', decision.reason)
+  assert.equal(decision.mode, 'manual')
+  assert.equal(decision.reason, 'verified-user-turn')
+  assert.equal(decision.evidence.source.reason, 'verified-user-turn')
+  const refusal = await h.runCommand('/hive-start-auth reject ' + decision.target.issueKey)
+  assert.equal(refusal.kind, 'success', refusal.text)
+  assert.equal((await h.authorization.recheck(record)).reason, 'user-rejected')
+})
+
+test('default policy starts ordered manager work once per issue without another confirmation', async t => {
   const { h, args, file, events } = await fixture(t)
   const original = args.readIssue
   args.readIssue = async input => ({ ...await original(input), related: { explicit: [],
@@ -66,6 +80,7 @@ test('native manager turn registers both issues but creates only the first execu
   assert.equal(h.controller.calls.prompted.length, 1, JSON.stringify({ tick, e: h.executionStore.getByIssue(first.repoKey, 24) }).slice(0, 1300))
   assert.ok(fs.existsSync(h.executionStore.getByIssue(first.repoKey, 24).worktreePath))
   assert.ok(!h.executionStore.getByIssue(next.repoKey, 531))
+  assert.equal((await h.runCommand('/hive-start-auth reject ' + first.repoKey + '#24')).kind, 'error')
   const execution = { id: 'exec', spaceId: first.spaceId, deliveries: [{ id: 'initial', status: 'observed', endKind: 'completed', endSeq: 7 }] }
   const review = { executionId: execution.id, status: 'fix-requested' }
   const passed = item => managerOrderPassed(item, { intakeStore: args.intakeStore, executionStore: { getByIssue: () => execution }, reviewStore: { getLatestByIssue: () => review } })
