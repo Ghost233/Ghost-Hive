@@ -162,6 +162,11 @@ export function createSupervisionService({
     concurrency: normalizeSupervisionConcurrency(config.concurrency),
   }
   const selection = () => ({ provider: settings.provider, model: settings.model })
+  const setSelection = next => {
+    settings.provider = typeof next?.provider === 'string' ? next.provider.trim() : ''
+    settings.model = typeof next?.model === 'string' ? next.model.trim() : ''
+    return selection()
+  }
   // Active global close: settle open offline interruptions once at startup so reminders never alert for a user-closed state.
   if (settings.enabled === false) store.closeOpenInterruptions()
   let fallbackTimer = null
@@ -531,8 +536,10 @@ export function createSupervisionService({
     const spaceId = intake?.spaceId ?? record.spaceId ?? null
     const space = typeof spaceId === 'string' && spaceId !== '' ? (spaces?.getSpace?.(spaceId) ?? null) : null
     const disposition = task.disposition ?? supervisionTargetState({ record, intake, space })
+    const configured = settings.provider !== '' && settings.model !== ''
     const enabled = entry ? entry.enabled !== false : true
     const paused = !enabled || entry?.status === 'disabled'
+    const isOverallPaused = overallPaused()
     return {
       issueKey: record.issueKey,
       role: task.role ?? 'executor',
@@ -541,9 +548,9 @@ export function createSupervisionService({
       paused,
       enabled,
       inFlight: activeChecks.has(record.issueKey),
-      checkable: !paused && settings.enabled !== false && !overallPaused() && disposition.checkable,
+      checkable: !paused && settings.enabled !== false && configured && !isOverallPaused && disposition.checkable,
       state: paused ? 'paused' : disposition.state,
-      reason: paused ? 'paused' : (settings.enabled === false ? 'global-switch-off' : disposition.reason),
+      reason: paused ? 'paused' : (settings.enabled === false ? 'global-switch-off' : (!configured ? 'not-configured' : (isOverallPaused ? 'overall-paused' : disposition.reason))),
       status: entry?.status ?? 'waiting',
       lastCheckedAt: entry?.lastCheckedAt ?? null,
       ...(entry?.lastQueuedSkip && entry.lastQueuedSkip.spaceId === spaceId && entry.lastQueuedSkip.sessionId === record.sessionId
@@ -1186,10 +1193,11 @@ export function createSupervisionService({
     inspectionHistory,
     settings,
     selection,
+    setSelection,
     scan: (origin, options) => runScan(origin ?? 'manual', options),
     inspectionTargets: (options = {}) => ({
       targets: listTargetControls(options),
-      settings: { enabled: settings.enabled !== false, overallPaused: overallPaused(), concurrency: settings.concurrency, intervalMs: settings.fallbackIntervalMs },
+      settings: { enabled: settings.enabled !== false, configured: settings.provider !== '' && settings.model !== '', provider: settings.provider, model: settings.model, overallPaused: overallPaused(), concurrency: settings.concurrency, intervalMs: settings.fallbackIntervalMs },
     }),
     setTargetPaused,
     checkTargetNow,

@@ -30,7 +30,7 @@ test('an explicitly unprotected branch does not need plan-gated rule endpoints',
   const calls = []
   const adapter = createGhIntegrationMergeAdapter({
     exec: async (file, args) => {
-      if (file === 'git') return { stdout: '!env GH_CONFIG_DIR=/tmp/hive-test-gh gh auth git-credential\n' }
+      if (file === 'git') return { stdout: 'credential.helper\n!env GH_CONFIG_DIR=/tmp/hive-test-gh gh auth git-credential\0' }
       calls.push(args.at(-1))
       if (args.at(-1) === branchEndpoint) return { stdout: JSON.stringify({ name: branch, protected: false }) }
       throw new Error('Upgrade to GitHub Pro or make this repository public to enable this feature. (HTTP 403)')

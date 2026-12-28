@@ -46,6 +46,8 @@ test('#205 package manifest and offline npm pack include every new nested Skill 
       'package/lib/owner/repo-note.js',
       'package/lib/repo/index.js',
       'package/skills/hive-manager/SKILL.md',
+      'package/skills/hive-configure-gh-account/SKILL.md',
+      'package/lib/repository-account.js',
       'package/skills/hive-repo-owner/SKILL.md',
     ]
     for (const entry of expected) assert.ok(list.includes(entry), `offline npm pack missing ${entry}`)

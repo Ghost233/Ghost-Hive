@@ -509,7 +509,7 @@ export function analyzeIteration({
       dependencies: [], externalDependencies: [],
     }
     if (!repo) {
-      items.push({ ...base, role: 'gap', missing: ['目标仓库未绑定到当前空间，无法核对负责人与工单'] })
+      items.push({ ...base, role: 'gap', missing: ['目标仓库未绑定到当前空间，无法核对负责人与工单；兄弟业务仓请先用 hive_bind_workspace 绑定已登记工作区，勿误用 Home Repo 子目录工具（work_issue / work_assign）'] })
       continue
     }
     if (!issue) {
@@ -1534,6 +1534,24 @@ export function renderHandoffAcceptance(summary) {
   return lines.join('\n')
 }
 
+function renderNextStepLines(plan, acceptance = null) {
+  const keys = plan.batch.keys.map(key => key.replace(/^github\.com\//, ''))
+  const state = plan.dispatch.state
+  if (plan.ownershipConflicts?.length) return ['存在归属冲突，先核实主单归属。']
+  if (plan.dependencies.cycles.length) return ['存在依赖环，先解除循环依赖。']
+  if (!keys.length || plan.items.some(item => item.role === 'gap')) return ['先处理上述缺口，勿重复只读规划或按不完整范围开工。']
+  if (plan.businessChanges.some(change => !change.approved)) return ['请用户先逐项核对上面的业务变更，未确认前不交接开工。']
+  const batch = '制定迭代计划：' + keys.join(' 和 ')
+  if (state === 'read-only-discussion' || state === 'waiting-for-start') {
+    const command = state === 'read-only-discussion' && keys.length === 1
+      ? `接管 ${keys[0]} 并开工` : `${batch}，并开工，交接`
+    return [`新建工单回执不自动授权，勿重复只读规划。如需开工，请用户直接发送：${command}`]
+  }
+  const delivered = plan.handoff?.deliveries?.length || acceptance?.repos?.some(repo => repo.delivered || ['accepted', 'partially-accepted'].includes(repo.status))
+  if (state === 'ready-for-dispatch' && !delivered) return [`如需交接负责人，请用户直接发送：${batch}，交接`]
+  return []
+}
+
 export function renderCoordinatePlan(plan, acceptance = null) {
   const lines = [`迭代协调计划 ${plan.planId} · 空间「${plan.spaceName}」（${plan.spaceId}）`]
   lines.push(`批量：${plan.batch.issueCount} 张工单 / ${plan.batch.repoCount} 个参与仓库；交接按仓库打包，不逐单唤醒。`)
@@ -1545,7 +1563,7 @@ export function renderCoordinatePlan(plan, acceptance = null) {
   }[plan.authorization?.mode] ?? plan.authorization?.mode
   lines.push(`授权依据：${modeLabel ?? '未知'}${plan.authorization?.mode === 'none' ? '；本计划为只读讨论，不显示开工/确认、不作为授权、不派单' : ''}`)
   for (const participant of plan.participants) {
-    lines.push(`  · ${participant.displayName}（${participant.repoKey}）· 负责人 ${participant.owner?.displayName ?? '未知'}（${participant.owner?.id ?? '未登记'}）· 工单 ${participant.issueKeys.join(', ')} · 唤醒 1 次`)
+    lines.push(`  · ${participant.displayName}（${participant.repoKey}）· 负责人 ${participant.owner?.displayName ?? '未知'}（${participant.owner?.id ?? '未登记'}）· 工单 ${participant.issueKeys.join(', ')} · 按仓合并交接`)
   }
   const gaps = plan.items.filter(item => item.role === 'gap' || item.role === 'evidence')
   for (const gap of gaps) lines.push(`  · ${gap.role === 'evidence' ? '证据' : '缺口'} ${gap.key}：${gap.missing.join('；')}`)
@@ -1592,6 +1610,7 @@ export function renderCoordinatePlan(plan, acceptance = null) {
   lines.push(`派单：${plan.dispatch.state} · 已开工=${plan.dispatch.started} · 已派单=${plan.dispatch.dispatched}${plan.dispatch.blockedBy.length ? ' · 阻塞 ' + plan.dispatch.blockedBy.join(', ') : ''}`)
   lines.push(`执行顺序：${plan.dispatch.executionOrder.join(' → ') || '（无）'}`)
   lines.push(`交接：${plan.handoff.ownerEnvelopes.length} 个仓库信封（每仓 1 个）→ ${plan.handoff.to}`)
+  lines.push(...renderNextStepLines(plan, acceptance))
   lines.push('')
   lines.push(...managerPlanRoleLines())
   if (acceptance) lines.push('', renderHandoffAcceptance(acceptance))

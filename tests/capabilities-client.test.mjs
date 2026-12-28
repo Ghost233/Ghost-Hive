@@ -174,7 +174,7 @@ test('Settings tab renders capability impact and remedy from hive/capabilities a
   const groups = () => h.allNodes(h.getTree()).filter(node => node.props?.["data-settings-section"])
   const visible = () => groups().filter(node => !node.props.hidden).map(node => node.props["data-settings-section"])
   assert.deepEqual(visible(), ['roles'])
-  for (const [name, section] of [['自动调度', 'scheduling'], ['并发名额', 'capacity'], ['外部能力', 'capabilities']]) {
+  for (const [name, section] of [['巡检模型', 'services'], ['自动调度', 'scheduling'], ['并发名额', 'capacity'], ['外部能力', 'capabilities']]) {
     h.findButton(name).props.onClick()
     h.renderRoot()
     assert.deepEqual(visible(), [section])

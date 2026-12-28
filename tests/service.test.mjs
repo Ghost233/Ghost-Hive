@@ -77,9 +77,70 @@ function installFakeGh(t, { login = null } = {}) {
   }
 }
 
+test('account pinning uses the bundled script, verifies the origin and never changes an unrelated workspace', async t => {
+  const { root, store, repoDir, call } = harness()
+  const base = fs.realpathSync(root)
+  const env = { XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME, PATH: process.env.PATH }
+  t.after(() => {
+    for (const [key,value] of Object.entries(env)) if (value === undefined) delete process.env[key]; else process.env[key] = value
+    fs.rmSync(root, { recursive: true, force: true })
+  })
+  const alias = path.join(root, 'config-alias')
+  fs.symlinkSync(base, alias, 'dir')
+  process.env.XDG_CONFIG_HOME = alias
+  process.env.PATH = base + path.delimiter + env.PATH
+  for (const login of ['alice', 'bob']) fs.mkdirSync(path.join(base, 'gh-profiles', login), { recursive: true })
+  fs.writeFileSync(path.join(base, 'gh'), [
+    '#!/bin/sh',
+    'case "$*" in',
+    '  "api --hostname github.com user --jq .login") basename "$GH_CONFIG_DIR" ;;',
+    '  "api --hostname github.com repos/acme-org/demo --jq .full_name") [ -f "'+base+'/permit" ] || exit 1; echo acme-org/demo ;;',
+    '  *) exit 1 ;;',
+    'esac', '',
+  ].join('\n'), { mode: 0o755 })
+  const { space } = await call('createSpace', 'Accounts', false, 'rocket', '#0d9488')
+  const inspect = () => call('inspectWorkspace', 'ws-1')
+  const before = (await inspect()).accountPlan
+  assert.equal(before.login, '')
+  const setup = { login: 'alice', name: 'Alice', email: 'alice@example.org', origin: before.origin, confirmed: true }
+  const bind = data => call('bindWorkspace', space.id, 'ws-1', 'dev', 'Repo', data)
+  await assert.rejects(bind({ ...setup, login: '../alice' }), /所选账号/)
+  await assert.rejects(bind({ ...setup, confirmed: false }), /所选账号/)
+  await assert.rejects(bind(setup), /访问权限/)
+  assert.equal(store.getSpace(space.id).repo, null)
+  assert.equal(fs.existsSync(path.join(repoDir, '.ghswitch')), false)
+  fs.writeFileSync(path.join(base, 'permit'), '')
+  const { repository } = await bind(setup)
+  assert.equal(repository.account.login, 'alice')
+  assert.equal(fs.readFileSync(path.join(repoDir, '.gitignore'), 'utf8'), '/.ghswitch\n')
+  const bound = setup => call('repositoryAccount', { spaceId: space.id, workspaceId: 'ws-1', setup })
+  assert.equal((await bound()).accountPlan.fixed, true)
+  await assert.rejects(bound({ ...setup, login: 'bob' }), /声明冲突/)
+  const config = path.join(repoDir, '.git/config')
+  const stamp = fs.statSync(config).mtimeMs
+  fs.renameSync(path.join(base, 'permit'), path.join(base, 'denied'))
+  assert.match((await bound()).accountPlan.problem, /访问权限/)
+  fs.renameSync(path.join(base, 'denied'), path.join(base, 'permit'))
+  await bound(setup)
+  assert.equal(fs.statSync(config).mtimeMs, stamp)
+  fs.writeFileSync(path.join(repoDir, '.gitignore'), 'dist/\n')
+  assert.equal((await bound()).accountPlan.fixed, false)
+  assert.equal((await bound(setup)).accountPlan.fixed, true)
+  assert.equal(store.getSpace(space.id).repo.owner.id, repository.owner.id)
+  const multi = await call('createSpace', 'Multi', true, 'rocket', '#0d9488')
+  const coord = path.join(base, 'coord')
+  makeGitRepo(coord)
+  const registry = { list: () => [{ id: 'coord', title: 'Coord', path: coord }] }
+  const enabled = await HiveRemoteService.prototype.enableMultiRepo.call({ store, registry }, multi.space.id, 'coord', 'dev', setup)
+  assert.equal(enabled.space.coordinationRepo.account.login, 'alice')
+  assert.equal(fs.readFileSync(path.join(coord, '.ghswitch'), 'utf8'), 'alice\n')
+  execFileSync('git', ['-C', repoDir, 'remote', 'set-url', 'origin', 'https://github.com/acme-org/drift.git'])
+  await assert.rejects(bound(setup), /远端已变更/)
+})
+
 test('HiveRemoteService exposes valid plain-JS Remote markers for Gateway source-mode discovery', () => {
   const markers = remoteMethods(Object.create(HiveRemoteService.prototype))
-  assert.deepEqual(markers.map(m => m.method), ['inspectionHistory', 'inspectionSession', 'inspectionTargets', 'inspectionSetTargetPaused', 'inspectionCheckNow', 'snapshot', 'inspectWorkspace', 'branches', 'createSpace', 'updateSpace', 'managerChat', 'newManagerChat', 'managerHandoverStatus', 'managerHandover', 'managerConfigure', 'managerBrief', 'managerOldSession', 'managerResultArrive', 'managerResults', 'managerResultDeliver', 'managerRecover', 'managerRecoverSession', 'managerRecoveryStatus', 'ownerHandoverStatus', 'ownerHandover', 'ownerConfigure', 'ownerBrief', 'ownerOldSession', 'ownerConsultations', 'ownerRecover', 'ownerRecoverSession', 'ownerRecoveryStatus', 'deleteSpace', 'enableMultiRepo', 'bindWorkspace', 'setRepoDescriptionInitOnBind', 'updateRepository', 'board', 'capacity', 'setCapacityDefault', 'setCapacityOverride', 'setReviewCapacityDefault', 'setReviewCapacityOverride', 'setCapacityPaused', 'schedulingStatus', 'changeScheduling', 'stopIssue', 'continueIssue', 'taskDetail', 'adjustTaskPriority', 'inbox', 'suggestions', 'inboxPriority', 'inboxAnswerPending', 'reminderRules', 'saveReminderRule', 'setReminderRuleEnabled', 'deleteReminderRule', 'eventNotificationRules', 'saveEventNotificationRule', 'setEventNotificationRuleEnabled', 'deleteEventNotificationRule', 'handoff', 'inboxDecide', 'inboxMarkRead', 'onboarding', 'completeOnboarding', 'skipOnboarding', 'capabilities', 'markInboxRead', 'actionAuthorization'])
+  assert.deepEqual(markers.map(m => m.method), ['inspectionHistory', 'inspectionSession', 'inspectionTargets', 'inspectionSetTargetPaused', 'inspectionCheckNow', 'snapshot', 'inspectWorkspace', 'repositoryAccount', 'branches', 'createSpace', 'updateSpace', 'managerChat', 'newManagerChat', 'managerHandoverStatus', 'managerHandover', 'managerConfigure', 'managerBrief', 'managerOldSession', 'managerResultArrive', 'managerResults', 'managerResultDeliver', 'managerRecover', 'managerRecoverSession', 'managerRecoveryStatus', 'ownerHandoverStatus', 'ownerHandover', 'ownerConfigure', 'ownerBrief', 'ownerOldSession', 'ownerConsultations', 'ownerRecover', 'ownerRecoverSession', 'ownerRecoveryStatus', 'deleteSpace', 'enableMultiRepo', 'bindWorkspace', 'setRepoDescriptionInitOnBind', 'updateRepository', 'board', 'capacity', 'setCapacityDefault', 'setCapacityOverride', 'setReviewCapacityDefault', 'setReviewCapacityOverride', 'setCapacityPaused', 'schedulingStatus', 'changeScheduling', 'stopIssue', 'continueIssue', 'taskDetail', 'adjustTaskPriority', 'inbox', 'suggestions', 'inboxPriority', 'inboxAnswerPending', 'reminderRules', 'saveReminderRule', 'setReminderRuleEnabled', 'deleteReminderRule', 'eventNotificationRules', 'saveEventNotificationRule', 'setEventNotificationRuleEnabled', 'deleteEventNotificationRule', 'handoff', 'inboxDecide', 'inboxMarkRead', 'onboarding', 'setServiceModel', 'completeOnboarding', 'skipOnboarding', 'capabilities', 'markInboxRead', 'actionAuthorization'])
   for (const marker of markers) assert.equal(marker.invocation.kind, 'direct')
 })
 
