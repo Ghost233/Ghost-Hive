@@ -918,8 +918,6 @@ window.__ModuleLoader__.load({
         matchingRepos: '匹配仓库',
         locateRepo: '定位仓库',
         locateRepoPlaceholder: '选择仓库跳转并展开…',
-        expandVisibleRepos: '展开匹配项',
-        collapseVisibleRepos: '收起匹配项',
         expandRepo: '展开仓库详情',
         collapseRepo: '收起仓库详情',
         editingRepoDraft: '编辑草稿保留中',
@@ -1828,8 +1826,6 @@ window.__ModuleLoader__.load({
         matchingRepos: 'Matching repositories',
         locateRepo: 'Locate repository',
         locateRepoPlaceholder: 'Choose a repository to jump and expand…',
-        expandVisibleRepos: 'Expand matches',
-        collapseVisibleRepos: 'Collapse matches',
         expandRepo: 'Expand repository details',
         collapseRepo: 'Collapse repository details',
         editingRepoDraft: 'Draft kept',
@@ -2733,12 +2729,12 @@ window.__ModuleLoader__.load({
       .hive-page .hive-repos-quick-btn { min-height: 30px; padding: 4px 10px; font-size: 12px; font-weight: 600; border-radius: 7px; }
       .hive-page .hive-repos-section-anchor { scroll-margin-top: 12px; outline: none; border-radius: 12px; }
       .hive-page .hive-repos-section-anchor:focus-visible, .hive-page .hive-repos-section:focus-visible, .hive-page .hive-repos-card:focus-visible { outline: 2px solid var(--dsw-alias-state-business-primary); outline-offset: 2px; }
-      .hive-page .hive-repos-section { display: flex; flex-direction: column; gap: 10px; scroll-margin-top: 156px; outline: none; }
+      .hive-page .hive-repos-section { display: flex; flex-direction: column; gap: 10px; scroll-margin-top: 56px; outline: none; }
       .hive-page .hive-repos-group-title { margin: 4px 0 0; font-size: 13px; line-height: 1.3; font-weight: 600; color: var(--dsw-alias-label-secondary); }
       .hive-page .hive-repos-group-count { font-weight: 400; }
       .hive-page .hive-repos-sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
-      .hive-page .hive-repos-toolbar { position: sticky; top: 0; z-index: 4; display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; background: var(--dsw-alias-bg-layer-1); border: 1px solid var(--dsw-alias-border-l2); border-radius: 12px; }
-      .hive-page .hive-repos-toolbar-row { display: flex; align-items: flex-end; gap: 10px; flex-wrap: wrap; }
+      .hive-page .hive-repos-toolbar { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; background: var(--dsw-alias-bg-layer-1); border: 1px solid var(--dsw-alias-border-l2); border-radius: 12px; }
+      .hive-page .hive-repos-toolbar-row { position: sticky; top: calc(var(--hive-top) + 47px); z-index: 4; background: var(--dsw-alias-bg-base); padding: 8px 0; display: flex; align-items: flex-end; gap: 10px; flex-wrap: wrap; }
       .hive-page .hive-repos-search-field { display: flex; flex-direction: column; gap: 4px; flex: 1 1 240px; min-width: 180px; }
       .hive-page .hive-repos-search-row { display: flex; align-items: center; gap: 6px; }
       .hive-page .hive-repos-search-input { flex: 1; min-width: 0; }
@@ -2753,8 +2749,8 @@ window.__ModuleLoader__.load({
       .hive-page .hive-repos-result-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
       .hive-page .hive-repos-mini-btn { min-height: 28px; padding: 2px 8px; font-size: 12px; }
       .hive-page .hive-repos-list { display: flex; flex-direction: column; gap: 8px; }
-      .hive-page .hive-repos-add-form { scroll-margin-top: 156px; outline: none; }
-      .hive-page .hive-repos-card { padding: 10px 12px; scroll-margin-top: 156px; outline: none; }
+      .hive-page .hive-repos-add-form { scroll-margin-top: 56px; outline: none; }
+      .hive-page .hive-repos-card { padding: 10px 12px; scroll-margin-top: 56px; outline: none; }
       .hive-page .hive-repos-card-coord { border-left: 3px solid var(--dsw-alias-state-business-primary); background: color-mix(in srgb, var(--dsw-alias-button-primary-dimmed) 28%, var(--dsw-alias-bg-layer-1)); }
       .hive-page .hive-repos-card[hidden], .hive-page .hive-repos-card-body[hidden] { display: none; }
       .hive-page .hive-repos-section-anchor[hidden], .hive-page .hive-repos-section[hidden] { display: none; }
@@ -2770,7 +2766,7 @@ window.__ModuleLoader__.load({
       .hive-page .hive-repos-collapsed-meta { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; font-size: 12px; color: var(--dsw-alias-label-secondary); overflow-wrap: anywhere; }
       .hive-page .hive-repos-head-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-left: auto; }
       .hive-page .hive-repos-card-body { display: flex; flex-direction: column; gap: 10px; margin-top: 10px; }
-      .hive-page .hive-repos-danger { display: flex; flex-direction: column; gap: 8px; padding: 12px 14px; border: 1px solid color-mix(in srgb, var(--dsw-alias-state-danger-primary, #d92d20) 35%, var(--dsw-alias-border-l2)); border-radius: 12px; background: color-mix(in srgb, var(--dsw-alias-state-danger-primary, #d92d20) 5%, var(--dsw-alias-bg-layer-1)); scroll-margin-top: 156px; outline: none; }
+      .hive-page .hive-repos-danger { display: flex; flex-direction: column; gap: 8px; padding: 12px 14px; border: 1px solid color-mix(in srgb, var(--dsw-alias-state-danger-primary, #d92d20) 35%, var(--dsw-alias-border-l2)); border-radius: 12px; background: color-mix(in srgb, var(--dsw-alias-state-danger-primary, #d92d20) 5%, var(--dsw-alias-bg-layer-1)); scroll-margin-top: 56px; outline: none; }
       .hive-page .hive-repos-danger:focus-visible { outline: 2px solid var(--dsw-alias-state-danger-primary, #d92d20); outline-offset: 2px; }
       .hive-page .hive-repos-danger-title { margin: 0; font-size: 14px; line-height: 1.3; font-weight: 700; color: var(--dsw-alias-state-danger-primary, #d92d20); }
       .hive-page .hive-repos-danger-desc { margin: 0; font-size: 12px; line-height: 1.5; color: var(--dsw-alias-label-secondary); }
@@ -2779,8 +2775,8 @@ window.__ModuleLoader__.load({
       @media (prefers-reduced-motion: reduce) {
         .hive-page .hive-repos-chevron { transition: none; }
       }
-      @media (max-width: 860px) {
-        .hive-page .hive-repos-toolbar { position: static; }
+      @container hive (max-width: 860px) {
+        .hive-page .hive-repos-toolbar-row { position: static; }
         .hive-page .hive-repos-search-field { flex-basis: 100%; min-width: 0; }
         .hive-page .hive-repos-jump-field { flex-basis: 100%; }
         .hive-page .hive-repos-head-actions { margin-left: 0; }
@@ -3552,7 +3548,7 @@ window.__ModuleLoader__.load({
           space.multiRepoMode ? h('p', { className: 'hive-card-desc' }, roleSummaryText) : null),
         addRepoBtn)
       const toolbarNode = repos.length
-        ? h('div', { className: 'hive-repos-toolbar' }, toolbarHeadNode, toolbarRowNode, resultBarNode)
+        ? h('div', { id: reposAnchor, tabIndex: -1, className: 'hive-repos-toolbar' }, toolbarHeadNode, resultBarNode)
         : null
 
       const dangerTitleId = dangerAnchor + '-title'
@@ -3588,11 +3584,12 @@ window.__ModuleLoader__.load({
                 h('button', { type: 'button', className: 'hive-btn', disabled: busy, onClick: () => run('enableMultiRepo', { spaceId: space.id }, t('savedSpace')) }, t('promoteCoordination'))))
           : null,
         toolbarNode,
+        repos.length ? toolbarRowNode : null,
         adding ? h('div', { className: 'hive-repos-add-form', tabIndex: -1 }, h(BindWorkspaceForm, { t, space, workspaces: snapshot.workspaces, mode: 'business', callRemote, onBound: async (m, a) => { await run(m, a, t('savedRepo')); setAdding(false); setRepoQuery(''); setRepoRoleFilter('all') }, onCancel: () => setAdding(false) })) : null,
         repos.length === 0 ? h('div', { className: 'hive-panel hive-empty' }, t('unbound')) : null,
         repos.length > 0 && matchedRepos.length === 0 ? h('div', { className: 'hive-panel hive-empty', role: 'status', 'data-hive-repo-empty': 'true' }, t('noMatchingRepos')) : null,
         renderSection('coord', coordAnchor, t('roleCoord'), allCoordRepos, matchedCoordCount),
-        space.multiRepoMode ? renderSection('repos', reposAnchor, t('roleBusiness'), allOtherRepos, matchedOtherCount) : allOtherRepos.map(renderRepoCard),
+        space.multiRepoMode ? renderSection('repos', reposAnchor + '-business', t('roleBusiness'), allOtherRepos, matchedOtherCount) : allOtherRepos.map(renderRepoCard),
         dangerNode)
     }
 
