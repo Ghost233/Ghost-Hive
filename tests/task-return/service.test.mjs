@@ -127,6 +127,78 @@ function noticesOf(env, sessionId) {
     .map(m => JSON.parse(m.content[0].text.slice('[HIVE-STATUS] '.length)))
 }
 
+test('主动暂停只收件，重载拒绝新结果，恢复后按原归属各投递一次', async t => {
+  const env = setup()
+  t.after(() => fs.rmSync(env.root, { recursive: true, force: true }))
+  take(env, { number: 10, title: '主任务', sessionId: 'sess-manager', claimMainSession: true })
+  take(env, { number: 20, title: '业务任务', sessionId: 'sess-owner-b', claimMainSession: false })
+  let phase = 'settings'
+  const lifecycle = { canAct: () => phase === 'active', isManuallyPaused: () => phase === 'settings' }
+  const open = () => createTaskReturnService({ ...env, lifecycle })
+  const service = open()
+  const a = { reference: 'acme-org/service-a#10', summary: '甲', evidence: ['a'], sessionId: 'sess-exec-a' }
+  const b = { reference: 'acme-org/service-a#20', summary: '乙', evidence: ['b'], sessionId: 'sess-owner-b' }
+  await assert.rejects(service.returnResult({ ...a, sessionId: 'stranger' }))
+  const results = await Promise.all([a, b, a].map(input => service.returnResult(input)))
+  assert.deepEqual(results.map(r => r.counted), [true, true, false])
+  assert.equal(results[2].batch.returnedCount, 2)
+  assert.equal(env.agentCalls.length, 0)
+  phase = 'plugin-loaded'
+  const reopened = open()
+  await assert.rejects(reopened.returnResult(a), { code: 'HIVE_DISABLED' })
+  await reopened.resumePending()
+  assert.equal(env.agentCalls.length, 0)
+  phase = 'active'
+  await reopened.resumePending()
+  await reopened.resumePending()
+  assert.equal(noticesOf(env, 'sess-owner-b').length, 1)
+  assert.equal(noticesOf(env, 'sess-manager').length, 2)
+})
+
+test('暂停收件重启后复核审查与裁定，候选冲突仅阻断本单', async t => {
+  const env = setup()
+  t.after(() => fs.rmSync(env.root, { recursive: true, force: true }))
+  let paused = true
+  const lifecycle = { canAct: () => !paused, isManuallyPaused: () => paused }
+  const open = () => createTaskReturnService({ ...env, lifecycle })
+  const service = open()
+  const inputs = ['review', 'adjudication'].map((kind, index) => {
+    const number = 10 + index
+    const intake = take(env, { number, title: kind, sessionId: 'sess-manager', claimMainSession: true })
+    const execution = env.executionStore.getByIssue(intake.repoKey, number)
+    const review = { id: 'r' + number, issueKey: intake.repoKey + '#' + number, spaceId: env.space.id, executionId: execution.id,
+      executorSessionId: execution.sessionId, currentCandidate: { commit: 'a'.repeat(40), round: index ? 4 : 1 }, rounds: [], reviewer: { sessionId: 'reviewer' } }
+    const record = index ? { ...review, id: 'a11', reviewId: review.id, adjudicator: { sessionId: 'arbiter' } } : review
+    return { kind, record, review, sessionId: index ? 'arbiter' : 'reviewer', args: { evidence: 'checked' } }
+  })
+  assert.throws(() => service.receiveDecision({ ...inputs[0], sessionId: 'arbiter' }), { code: 'UNAUTHORIZED_SESSION' })
+  for (const input of inputs) {
+    assert.equal(service.receiveDecision(input).accepted, true)
+    assert.equal(service.receiveDecision(input).duplicate, true)
+    assert.throws(() => service.receiveDecision({ ...input, args: {} }), { code: 'RECEIPT_CONFLICT' })
+  }
+  const reopened = open()
+  const processed = []
+  const submit = input => replay => {
+    assert.equal(reopened.receiveDecision({ ...input, replay }), null)
+    processed.push(input.kind)
+    return { record: input.record }
+  }
+  const handlers = { review: submit(inputs[0]), adjudication: submit(inputs[1]) }
+  await reopened.resumePending(handlers)
+  assert.deepEqual(processed, [])
+  paused = false
+  inputs[0].review.currentCandidate.commit = 'b'.repeat(40)
+  await reopened.resumePending(handlers)
+  assert.deepEqual(processed, ['adjudication'])
+  assert.deepEqual(reopened.listPendingDecisions().map(item => item.kind), ['review'])
+  inputs[0].review.currentCandidate.commit = 'a'.repeat(40)
+  await reopened.resumePending(handlers)
+  await reopened.resumePending(handlers)
+  assert.deepEqual(processed, ['adjudication', 'review'])
+  assert.deepEqual(open().listPendingDecisions(), [])
+})
+
 test('加载接收会话期间暂停时零投递、零计数', async t => {
   const env = setup()
   t.after(() => fs.rmSync(env.root, { recursive: true, force: true }))

@@ -541,7 +541,7 @@ export function openReviewStore(filePath) {
      * axis accounted for, no findings, and at least one native test run that
      * really exited 0; the third failed repair re-review stops the loop.
      */
-    submitRound(id, { reviewerSessionId, axes, findings, tests, skills = [], changedFiles = [] }) {
+    submitRound(id, { reviewerSessionId, axes, findings, tests, skills = [], changedFiles = [], deferResult }) {
       const existing = byId(id)
       if (existing.status !== 'in-review') throw new ReviewStoreError('REVIEW_NOT_IN_REVIEW', `审查 ${id} 当前状态为 ${existing.status}，不能提交新一轮。`)
       if (reviewerSessionId !== existing.reviewer.sessionId) throw new ReviewStoreError('REVIEWER_MISMATCH', `本轮审查者 ${reviewerSessionId} 不是登记的独立审查者 ${existing.reviewer.sessionId}。`)
@@ -572,6 +572,8 @@ export function openReviewStore(filePath) {
         fixAttempts: [],
         fixRequest: null,
       }
+      const receipt = deferResult?.()
+      if (receipt) return receipt
       target.rounds.push(round)
       target.currentCandidate.round = roundNumber
       target.status = verdict === 'pass' ? 'passed' : (roundNumber >= MAX_REVIEW_ROUNDS ? 'adjudication-required' : 'fix-requested')

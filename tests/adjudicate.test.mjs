@@ -403,6 +403,9 @@ test('a missed fix returns to the original executor and settles only on a native
   }
   const deliveries = []
   let calls = 0
+  const held = await submitAdjudication({ ...base, deliveryId: 'return-1', deliver: () => assert.fail('暂停不可投递'), deferResult: () => ({ accepted: true, deferred: true }) })
+  assert.equal(held.deferred, true)
+  assert.deepEqual(scene.adjudicationStore.getById(opened.record.id).returnAttempts, [])
   // The first call lands but its receipt is unknown; later calls are accepted.
   const deliver = async payload => { calls += 1; deliveries.push(payload); return { sessionId: payload.sessionId, outcome: calls === 1 ? 'unknown' : 'accepted' } }
   await assert.rejects(submitAdjudication({ ...base, deliveryId: 'return-1', deliver }), (error) => error.code === 'RETURN_NOT_ACCEPTED')

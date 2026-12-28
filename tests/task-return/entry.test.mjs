@@ -86,7 +86,7 @@ function bootPackedPlugin(pkgDir, stateDir, wsDir) {
   return { ctx, tools, commands, injected, agents }
 }
 
-test('离线 npm pack 打包嵌套 lib/task-return，解包导入并从真实 index.js 完成回传、去重与清除', async () => {
+test('离线 npm pack 打包嵌套 lib/task-return，解包导入并从真实 index.js 完成回传、去重与清除', async t => {
   const packed = await packAndUnpack()
   try {
     assert.ok(packed.files.includes('lib/task-return/index.js'), 'npm pack files 必须包含 lib/task-return/index.js')
@@ -116,7 +116,21 @@ test('离线 npm pack 打包嵌套 lib/task-return，解包导入并从真实 in
     executionStore.update(seat.record.id, next => { next.sessionId = 'sess-exec-a'; next.originalSessionId = 'sess-exec-a'; next.sessions = [{ sessionId: 'sess-exec-a', reason: 'initial', replaces: null }] })
 
     const booted = bootPackedPlugin(packed.pkgDir, stateDir, wsDir)
+    const { openLifecycleGate } = await import(pathToFileURL(path.join(packed.pkgDir, 'lib/lifecycle-gate.js')).href)
+    const { RETENTION_SWEEP_MS } = await import(pathToFileURL(path.join(packed.pkgDir, 'lib/retention.js')).href)
+    const intervals = t.mock.method(globalThis, 'setInterval')
     entryMod.apply(booted.ctx, { stateDir })
+    const gate = openLifecycleGate(path.join(stateDir, 'lifecycle.json'))
+    gate.beginDisable({ reason: 'settings' })
+    gate.recordReconciliation({ report: { entries: [] } })
+    const sweep = intervals.mock.calls.find(call => call.arguments[1] === RETENTION_SWEEP_MS).arguments[0]
+    const original = fs.readFileSync(path.join(stateDir, 'intakes.json'), 'utf8')
+    const future = Date.now() + 32 * 86400000
+    const clock = t.mock.method(Date, 'now', () => future)
+    sweep()
+    assert.equal(fs.readFileSync(path.join(stateDir, 'intakes.json'), 'utf8'), original, '管理暂停期间不清理过期记录')
+    clock.mock.restore()
+    gate.manualResume()
     const tool = name => booted.tools.find(t => t.name === name)
     assert.ok(tool('hive_return_task_result'), '真实入口必须登记 hive_return_task_result')
     assert.ok(tool('hive_task_return_batch'), '真实入口必须登记 hive_task_return_batch')

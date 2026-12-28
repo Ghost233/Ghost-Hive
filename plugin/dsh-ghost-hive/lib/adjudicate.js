@@ -560,6 +560,7 @@ export async function submitAdjudication({
   deliveryId,
   deliver,
   handoffDeliver,
+  deferResult,
 }) {
   return withAdjudicationLock(adjudicationId, async () => {
     const record = adjudicationStore.getById(adjudicationId)
@@ -575,6 +576,7 @@ export async function submitAdjudication({
     const normalized = normalizeItems(items)
     checkItemsAgainstLedger({ record, review, conclusion, items: normalized })
     if (typeof evidence !== 'string' || evidence.trim() === '') throw new AdjudicationError('EVIDENCE_REQUIRED', '裁定必须携带证据；无法裁定时应以 undecidable 结论把停止的审查交用户。')
+    let lastAttempt
     let delivery = null
     let routedTo = null
     let handoff = null
@@ -583,10 +585,20 @@ export async function submitAdjudication({
       if (typeof deliver !== 'function') throw new AdjudicationError('DELIVER_REQUIRED', '缺少把退回交回原执行会话的投递入口。')
       // 稳定键先于任何外部效果持久化：不同键在投递前拒绝；同键未落定的
       // 重试只经 #22 原生回执路径核对；已接受的重发直接返回原回执。
-      const lastAttempt = record.returnAttempts.at(-1)
+      lastAttempt = record.returnAttempts.at(-1)
       if (lastAttempt && lastAttempt.deliveryId !== deliveryId) {
         throw new AdjudicationError('RETURN_DELIVERY_KEY_MISMATCH', `本次裁定已使用稳定键 ${lastAttempt.deliveryId}，不能改用 ${deliveryId}。`)
       }
+    } else if (conclusion === 'infeasible') {
+      if (!space || space.id !== record.spaceId) throw new AdjudicationError('SPACE_MISMATCH', '方案不可行上交需要所属空间以定位仓库负责人。')
+      const owner = space.repo?.owner
+      if (!owner || typeof owner.id !== 'string' || owner.id.trim() === '') throw new AdjudicationError('OWNER_REQUIRED', '空间缺少仓库负责人，无法上交方案不可行结论。')
+    } else if (conclusion === 'ambiguous') {
+      if (!intake || record.issueKey !== `${intake.repoKey}#${intake.number}`) throw new AdjudicationError('ISSUE_MISMATCH', '需求歧义上交需要所属工单以定位总管主会话。')
+    }
+    const receipt = deferResult?.()
+    if (receipt) return receipt
+    if (conclusion === 'missed-fix') {
       if (lastAttempt && (lastAttempt.outcome === 'accepted' || lastAttempt.outcome === 'observed')) {
         delivery = { deliveryId: lastAttempt.deliveryId, sessionId: record.executorSessionId, outcome: lastAttempt.outcome, at: lastAttempt.at }
       } else {
@@ -625,16 +637,13 @@ export async function submitAdjudication({
         delivery = { deliveryId, sessionId: record.executorSessionId, outcome, at: new Date().toISOString() }
       }
     } else if (conclusion === 'infeasible') {
-      if (!space || space.id !== record.spaceId) throw new AdjudicationError('SPACE_MISMATCH', '方案不可行上交需要所属空间以定位仓库负责人。')
-      const owner = space.repo?.owner
-      if (!owner || typeof owner.id !== 'string' || owner.id.trim() === '') throw new AdjudicationError('OWNER_REQUIRED', '空间缺少仓库负责人，无法上交方案不可行结论。')
+      const owner = space.repo.owner
       routedTo = { role: 'repo-owner', id: owner.id, displayName: typeof owner.displayName === 'string' ? owner.displayName : null }
       const target = typeof owner.sessionId === 'string' && owner.sessionId.trim() !== '' ? owner.sessionId.trim() : null
       handoff = await resolveHandoff({
         role: 'repo-owner', target, record, review, evidence, conclusion, handoffDeliver,
       })
     } else if (conclusion === 'ambiguous') {
-      if (!intake || record.issueKey !== `${intake.repoKey}#${intake.number}`) throw new AdjudicationError('ISSUE_MISMATCH', '需求歧义上交需要所属工单以定位总管主会话。')
       routedTo = { role: 'coordinator', displayName: '总管（协调人）' }
       const target = typeof intake.mainSessionId === 'string' && intake.mainSessionId.trim() !== '' ? intake.mainSessionId.trim() : null
       handoff = await resolveHandoff({
