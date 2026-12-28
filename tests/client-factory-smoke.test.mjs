@@ -591,6 +591,18 @@ test('diagnostics page locates message flow from a failure record and shows targ
   assert.ok(!errorText.includes('raw-secret-987') && !errorText.includes('/Users/alice/private') && !errorText.includes('upstream token='), 'Remote failure never leaks raw exception, path or credential text')
 })
 
+test('sidebar uses one accessible glyph for each real Hive phase without metric text', () => {
+  const { registered, runWithStates } = loadClientFactory()
+  const trail = registered.find(item => item.desc.name === 'sidebar.panellist.trailing')
+  for (const [phase, label] of [['active', 'schedOn'], ['disabled', 'schedOff'], ['awaiting-manual-resume', 'schedChecked'], [undefined, 'unknown']]) {
+    const statusStore = { snapshot: () => ({ schedulingPhase: phase, metrics: { pending: 2 } }) }
+    const view = runWithStates([], () => trail.component({ t: key => key, wide: true, statusStore }))
+    assert.ok(view.props['aria-label']?.includes(label))
+    assert.equal(view.children.filter(child => child.type === 'svg').length, 1)
+    assert.ok(view.children.every(child => typeof child !== 'string' && child.type !== 'span'))
+  }
+})
+
 test('blank manager composer shows only the bound manager, even without a first turn', () => {
   const { registered, runWithStates } = loadClientFactory()
   const dock = registered.find(item => item.desc.name === 'conversation.input.dock' && item.desc.id === 'ghost-hive-manager')

@@ -594,6 +594,8 @@ export class HiveRemoteService extends TypertRemoteService {
       } catch {
         for (const row of snapshot.rows) { row.manager = null; row.managerUnavailable = true }
       }
+      // Scheduling is independent of queue occupancy and supervision.
+      try { snapshot.schedulingPhase = this.lifecycle?.snapshot()?.phase ?? null } catch { snapshot.schedulingPhase = null }
       return snapshot
     } catch (error) { throw toRemoteError(error) }
   }

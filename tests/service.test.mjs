@@ -123,6 +123,14 @@ test('scheduling gateway accepts explicit owner confirmation, rejects unprivileg
   assert.deepEqual(calls, [['resume', { generation: 4 }, true]])
 })
 
+test('sidebar phase follows global lifecycle even with no tasks', () => {
+  const service = { store: { listSpaces: () => [] }, registry: { list: () => [] } }
+  for (const phase of ['active', 'disabled', 'awaiting-manual-resume']) {
+    service.lifecycle = { snapshot: () => ({ phase, entries: ['private'] }) }
+    assert.equal(HiveRemoteService.prototype.board.call(service).schedulingPhase, phase)
+  }
+})
+
 test('board identifies the verified manager with no tickets and drops stale or archived claims', () => {
   const workspace = { id: 'w', sessionIds: ['manager'] }
   const space = { id: 's', name: 'Demo', repo: { workspaceId: 'w' }, managerSessionId: 'manager' }

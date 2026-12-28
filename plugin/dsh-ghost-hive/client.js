@@ -2912,10 +2912,14 @@ window.__ModuleLoader__.load({
     `
 
     const SIDEBAR_STATUS_CSS = `
-      .hive-trail { display: inline-flex; align-items: center; gap: 5px; min-width: 0; }
-      .hive-trail-chip { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; font-weight: 600; line-height: 1.2; padding: 2px 7px; border-radius: 999px; background: var(--dsw-alias-button-primary-dimmed); color: var(--dsw-alias-state-business-primary); white-space: nowrap; }
-      .hive-trail-chip-pending { background: var(--dsw-alias-state-warn-tertiary); color: var(--dsw-alias-state-warn-label); }
-      .hive-trail-mini { display: inline-flex; align-items: center; justify-content: center; min-width: 16px; height: 14px; padding: 0 3px; border-radius: 7px; background: var(--dsw-alias-state-business-primary); color: var(--dsw-alias-label-primary-inverted); font-size: 9px; font-weight: 700; line-height: 1; white-space: nowrap; }
+      .hive-trail, .hive-power { display:inline-flex; align-items:center; justify-content:center; color:#a7b2bf; }
+      :is(.hive-trail,.hive-power)[data-phase=schedOn] { color:#35d99a; }
+      :is(.hive-trail,.hive-power)[data-phase=schedChecked] { color:#ffbc45; }
+      :is(.hive-trail,.hive-power)[data-phase=schedOff] { color:#ff836e; }
+      .hive-power { flex:none; width:32px; height:32px; padding:0; margin-right:6px; border:0; background:transparent; border-radius:9px; cursor:pointer; -webkit-app-region:no-drag; }
+      .hive-power svg { width:28px; height:28px; }
+      .hive-power:hover { background:color-mix(in srgb,currentColor 16%,transparent); }
+      .hive-power:focus-visible { outline:2px solid currentColor; }
     `
 
     function useUserInvalid(formRef) {
@@ -6292,8 +6296,9 @@ window.__ModuleLoader__.load({
         value: choice === 'custom' ? parseCustomCapacity(custom) : Number(choice) }
     }
 
-    function SettingsPage({ t, callRemote, startModelDraft, copyModelDraft }) {
-      const [section, setSection] = useState('roles')
+    function SettingsPage({ t, callRemote, startModelDraft, copyModelDraft, schedulingRequest }) {
+      const [section, setSection] = useState(schedulingRequest ? 'scheduling' : 'roles')
+      useEffect(() => { if (schedulingRequest) setSection('scheduling') }, [schedulingRequest])
       const groups = [['roles', 'modelSettingsTitle'], ['scheduling', 'schedTitle'], ['capacity', 'settingsCapacity'], ['capabilities', 'settingsCapabilities']]
       const groupProps = id => ({ className: 'hive-settings-group', hidden: section !== id, 'data-settings-section': id, id: `hive-settings-${id}` })
       const [refresh, setRefresh] = useState(0)
@@ -6527,6 +6532,7 @@ window.__ModuleLoader__.load({
       let board = null
       let lastGoodAt = 0
       let inFlight = false
+      let refreshAgain = false
       let started = false
       let releases = []
       const listeners = new Set()
@@ -6539,8 +6545,12 @@ window.__ModuleLoader__.load({
           board = next
           lastGoodAt = Date.now()
           emit()
-        } catch { /* keep the last good snapshot and its timestamp */ } finally {
+        } catch {
+          // Preserve board data, but never report a stale running state after an RPC failure.
+          if (board?.schedulingPhase) { board = { ...board, schedulingPhase: null }; emit() }
+        } finally {
           inFlight = false
+          if (refreshAgain && started) { refreshAgain = false; tick() }
         }
       }
       const tick = () => { void refresh() }
@@ -6568,7 +6578,11 @@ window.__ModuleLoader__.load({
           ]
         },
         stop() { for (const release of releases) release(); releases = []; started = false },
-        kick() { if (started) tick() },
+        kick() {
+          if (!started) return
+          if (inFlight) refreshAgain = true
+          else tick()
+        },
         subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener) },
         snapshot() { return board },
       }
@@ -6581,9 +6595,21 @@ window.__ModuleLoader__.load({
     // never touches tab/filter/scroll state.
     function createEntryClickBus() {
       const listeners = new Set()
+      let shortcut = false, pending = false
       return {
-        emit: () => { for (const fn of [...listeners]) fn() },
-        subscribe: fn => { listeners.add(fn); return () => listeners.delete(fn) },
+        openScheduling(row) {
+          shortcut = true
+          try { row.click() } finally { shortcut = false }
+        },
+        emit() {
+          pending = shortcut && !listeners.size
+          for (const fn of [...listeners]) fn(shortcut)
+        },
+        subscribe(fn) {
+          listeners.add(fn)
+          if (pending) { pending = false; fn(true) }
+          return () => listeners.delete(fn)
+        },
       }
     }
 
@@ -6602,28 +6628,47 @@ window.__ModuleLoader__.load({
         row.addEventListener('click', onClick)
         return () => row.removeEventListener('click', onClick)
       }, [entryClicks])
-      const snapshot = statusStore.snapshot()
-      const metrics = snapshot?.metrics ?? null
-      // The host span always renders so the row-click listener stays attached
-      // even before the first snapshot arrives.
-      if (!metrics) return h('span', { ref: hostRef, className: 'hive-trail', 'aria-hidden': true })
-      const supInfo = snapshot?.supervision ?? null
-      const supStatus = supInfo?.status ?? (typeof metrics.supervision === 'string' ? metrics.supervision : 'unavailable')
-      const supLabel = supervisionLabelOf(supInfo ?? metrics.supervision, t)
-      const trailTitle = `${t('trailTitle')} · ${t('supCurrentLabel')}：${supLabel}`
-      const text = value => (typeof value === 'number' ? String(value) : t('unknown'))
-      const occupied = metrics.occupancy?.occupied
-      const pending = metrics.pending
-      if (!wide) {
-        return h('span', { ref: hostRef, className: 'hive-trail', title: trailTitle, 'data-supervision': supStatus },
-          h('style', null, SIDEBAR_STATUS_CSS),
-          h('span', { className: 'hive-trail-mini' }, `${text(occupied)}·${text(pending)}`))
-      }
-      return h('span', { ref: hostRef, className: 'hive-trail', title: trailTitle, 'data-supervision': supStatus },
+      const phase = statusStore.snapshot()?.schedulingPhase
+      const active = phase === 'active'
+      const waiting = phase === 'awaiting-manual-resume'
+      const paused = phase === 'disabled'
+      const state = active ? 'schedOn' : waiting ? 'schedChecked' : paused ? 'schedOff' : 'unknown'
+      const label = `Hive · ${t('schedTitle')} · ${t(state)}`
+      const shortcut = useRef(null)
+      // The brand itself can start a new session. Insert a sibling in this sidebar only.
+      useEffect(() => {
+        if (!wide) return
+        const row = hostRef.current?.closest('button')
+        let parent = row?.parentElement, brand
+        while (parent && parent !== document.body && !brand) {
+          brand = parent.querySelector(':scope > [data-window-drag] > :first-child:has([data-slot="sidebar.brand.mark"], > span[aria-hidden="true"] > span + span)')
+          parent = parent.parentElement
+        }
+        if (!brand) return
+        const button = document.createElement('button')
+        button.type = 'button'
+        button.className = 'hive-power'
+        button.onclick = () => entryClicks.openScheduling(row)
+        brand.after(button)
+        shortcut.current = button
+        return () => { button.remove(); shortcut.current = null }
+      }, [wide, entryClicks])
+      useEffect(() => {
+        const button = shortcut.current
+        if (!button) return
+        button.title = label
+        button.setAttribute('aria-label', label)
+        button.dataset.phase = state
+        const icon = hostRef.current.querySelector('svg').cloneNode(true)
+        icon.lastElementChild.setAttribute('d', 'M12 6v6 M8.2 8.9a5.2 5.2 0 1 0 7.6 0')
+        button.replaceChildren(icon)
+      }, [wide, state, label, entryClicks])
+      const mark = active ? 'M7.6 12.2l3 3 5.9-6.3' : waiting ? 'M10 8.7v6.6l5.6-3.3Z' : paused ? 'M10 9v6m4-6v6' : 'M12 8v4m0 3v.1'
+      return h('span', { ref: hostRef, className: 'hive-trail', title: label, role: 'img', 'aria-label': label, 'data-phase': state },
         h('style', null, SIDEBAR_STATUS_CSS),
-        h('span', { className: 'hive-trail-chip' }, `${t('trailOccupancy')} ${text(occupied)}`),
-        h('span', { className: 'hive-trail-chip hive-trail-chip-pending' }, `${t('trailPending')} ${text(pending)}`),
-        h('span', { className: 'hive-trail-chip hive-trail-chip-supervision' }, `${t('trailSupervision')} ${supLabel}`))
+        h('svg', { viewBox: '0 0 24 24', width: wide ? 22 : 16, height: wide ? 22 : 16, 'aria-hidden': true },
+          h('path', { fill: 'currentColor', d: 'M10 1.9a4 4 0 0 1 4 0l6 3.5a4 4 0 0 1 2 3.4v6.4a4 4 0 0 1-2 3.4l-6 3.5a4 4 0 0 1-4 0l-6-3.5a4 4 0 0 1-2-3.4V8.8a4 4 0 0 1 2-3.4Z' }),
+          h('path', { d: mark, fill: 'none', stroke: '#10202a', strokeWidth: 2.2, strokeLinecap: 'round', strokeLinejoin: 'round' })))
     }
 
     // #226 Central, read-only banner for an independent diagnosis (Sol) outage.
@@ -7104,7 +7149,11 @@ window.__ModuleLoader__.load({
       const wizardVisible = wizardPending || wizardResume
       // Clicking the sidebar global-status entry always lands on the task board;
       // every other return path keeps the current tab, filters and scroll.
-      useEffect(() => entryClicks.subscribe(() => setTab('board')), [entryClicks])
+      const [schedulingRequest, requestScheduling] = useState(0)
+      useEffect(() => entryClicks.subscribe(shortcut => {
+        requestScheduling(n => shortcut ? n + 1 : 0)
+        switchPage(shortcut ? 'settings' : 'board')
+      }), [entryClicks])
       // 收件箱角标：重大/待办事件里提醒尚未送达的数量，随标签切换刷新一次。
       const [inboxBadge, setInboxBadge] = useState(null)
       useEffect(() => {
@@ -7147,7 +7196,7 @@ window.__ModuleLoader__.load({
                       : tab === 'inspections' ? h(InspectionHistoryPage, { t, callRemote, openSession, continueInspection })
                       : tab === 'automation' ? h(AutomationPage, { t, callRemote })
                       : tab === 'spaces' ? h(SpacesPage, { t, callRemote, openSession, unarchiveSession, startConsult })
-                      : h(SettingsPage, { t, callRemote, startModelDraft, copyModelDraft })),
+                      : h(SettingsPage, { t, callRemote, startModelDraft, copyModelDraft, schedulingRequest })),
                   wizardVisible && wizardMinimized
                     ? h('div', { className: 'hive-wizard-chip' },
                         h('button', { type: 'button', className: 'hive-btn hive-btn-primary', onClick: restoreWizard }, t('wizResume')))
@@ -7175,7 +7224,7 @@ window.__ModuleLoader__.load({
         const tStats = ctx.locale.bind(STATS_NS)
         const callRemote = async (method, args) => {
           const result = await ctx.connection.rpc.call('/api', 'hive/' + method, { args })
-          if (result?.ok && (method === 'newManagerChat' || method === 'managerChat')) statusStore.kick()
+          if (result?.ok && (method === 'newManagerChat' || method === 'managerChat' || method === 'changeScheduling')) statusStore.kick()
           if (!result?.ok) {
             const err = new Error(result?.error?.message ?? 'hive/' + method + ' failed')
             err.code = result?.error?.code
