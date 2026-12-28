@@ -145,7 +145,7 @@ import { createAnswerContinuation } from './lib/inbox/answer-continuation.js'
 import { createKeyReportingService } from './lib/reporting/key-reporting.js'
 import { createSchedulingControl, openLifecycleGate, describeInFlight, reconcileDisableWindow, settingsDigest, diffSettings, bindResumeAuthorization, authorizeGlobalOperator } from './lib/lifecycle-gate.js'
 import { routeStandaloneReviewResult, assertStandaloneOwner, assertStandaloneReviewCaller, assertStandaloneRecoveryCaller, resolveStandaloneBinding, buildStandaloneOwnerHandoffInstruction } from './lib/standalone/index.js'
-import { installRoleSkills, installAccountSkill } from './lib/skills/role-skills.js'
+import { installRoleSkills, installMaintenanceSkills } from './lib/skills/role-skills.js'
 import { installExecutorSkills } from './lib/skills/executor-skills.js'
 import { managerProjectMapGuidance } from './lib/manager/role-guidance.js'
 
@@ -845,7 +845,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   // M3 #205: register manager/owner role Skills through the native DSH skill
   // registry when available (optional service; core Hive never requires it).
   installRoleSkills(ctx, { logger: svc('logger') })
-  installAccountSkill(ctx, { logger: svc('logger') })
+  installMaintenanceSkills(ctx, { logger: svc('logger') })
   // M3 #206: register the executor role Skill through the same native service.
   installExecutorSkills(ctx, { logger: svc('logger') })
   const intakeStore = openIntakeStore(path.join(stateDir, 'intakes.json'), { beforeWrite: lifecycle.requireCurrentLoad })

@@ -67,16 +67,17 @@ export function registerRoleSkills(skills, { root = SKILLS_ROOT, logger = null, 
  * service already available during apply and late availability through
  * ctx.inject(['skills']). Disposal removes only our runtime contributions.
  */
-export function installAccountSkill(ctx, { logger = null } = {}) {
-  const loadSkills = () => {
-    const name = 'hive-configure-gh-account'
+export function installMaintenanceSkills(ctx, { logger = null } = {}) {
+  const loadSkills = () => [
+    ['hive-configure-gh-account', '检查 Hive 工作区的 GitHub 账号，按仓库固定提交身份和 HTTPS 凭据。'],
+    ['hive-init', '为 Hive 已绑定业务仓库检查或初始化工作树忽略规则，缺失时单独提交。'],
+  ].map(([name, description]) => {
     const file = path.join(SKILLS_ROOT, name, 'SKILL.md')
-    return [{ name, description: '检查 Hive 工作区的 GitHub 账号，按仓库固定提交身份和 HTTPS 凭据。',
-      path: file, content: fs.readFileSync(file, 'utf8'), source: 'bundled',
+    return { name, description, path: file, content: fs.readFileSync(file, 'utf8'), source: 'bundled',
       resourceBase: { kind: 'directory', path: path.dirname(file) },
-      invocation: { modelInvocable: false, userInvocable: true } }]
-  }
-  return installRuntimeSkills(ctx, { loadSkills, registerSkills: skills => registerRoleSkills(skills, { entries: loadSkills(), logger }), logger, label: 'account skill' })
+      invocation: { modelInvocable: false, userInvocable: true } }
+  })
+  return installRuntimeSkills(ctx, { loadSkills, registerSkills: skills => registerRoleSkills(skills, { entries: loadSkills(), logger }), logger, label: 'maintenance skills' })
 }
 
 export function installRoleSkills(ctx, { logger = null } = {}) {

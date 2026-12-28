@@ -344,58 +344,110 @@ async function worktreeIgnored(exec, repoPath, targetPath) {
   if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) {
     throw new WorktreePreparationError('INVALID_WORKTREE_PATH', `工作树路径必须位于目标仓库内：${targetPath}`)
   }
-  const result = await git(exec, repoPath, ['check-ignore', '-q', '--', relative])
+  const result = await git(exec, repoPath, ['check-ignore', '-q', '--', targetPath.endsWith(path.sep) ? relative + '/' : relative])
   if (result.ok || result.code === 1) return result.ok
   throw new WorktreePreparationError('WORKTREE_IGNORE_CHECK_FAILED', `无法核对主检出忽略规则${result.code === null ? '' : `（git 退出码 ${result.code}）`}。`)
 }
 
-// Only new worktrees may add a project rule. Recovery still checks the existing checkout read-only.
+function assertWorktreeRoot(repoPath, worktreeRoot) {
+  const rootStat = lstatOrNull(worktreeRoot)
+  if (rootStat) {
+    assertLayoutInside(repoPath, worktreeRoot)
+    if (!rootStat.isDirectory()) throw new WorktreePreparationError('WORKTREE_DIR_UNAVAILABLE', '.worktree 必须是目录。')
+  }
+}
+
+// Manual initialization uses the same Git checks and one-file commit as first dispatch.
+export async function initializeWorktreeIgnore(repo, { check, assertCurrent }) {
+  const repoPath = canonical(repo.workspacePath)
+  const top = await gitOrThrow(execFileAsync, repoPath, ['rev-parse', '--show-toplevel'], 'WORKSPACE_NOT_ROOT', '无法核对仓库根目录')
+  if (canonical(top) !== repoPath) throw new WorktreePreparationError('WORKSPACE_NOT_ROOT', '绑定路径不是仓库根目录')
+  await assertBoundRemote({ exec: execFileAsync, repoPath, devBranch: { remote: repo.remote?.name || 'origin' }, repoBinding: repo })
+  const root = path.join(repoPath, '.worktree')
+  assertWorktreeRoot(repoPath, root)
+  const target = root + path.sep
+  if (check) return await worktreeIgnored(execFileAsync, repoPath, target) ? '已覆盖' : '缺少规则'
+  const commit = await ensureWorktreeIgnored(execFileAsync, repoPath, target, assertCurrent)
+  return commit ? `已提交 ${commit}` : '已覆盖'
+}
+
 async function ensureWorktreeIgnored(exec, repoPath, targetPath, assertCurrent) {
   return withPreparationLock(repoPath, async () => {
     if (await worktreeIgnored(exec, repoPath, targetPath)) return
     const file = path.join(repoPath, '.gitignore')
-    const stat = lstatOrNull(file)
     const code = 'WORKTREE_IGNORE_COMMIT_FAILED'
     const checked = args => gitOrThrow(exec, repoPath, args, code, '无法为 Hive 工作树提交 .gitignore')
     const head = await checked(['rev-parse', 'HEAD'])
-    await checked(['symbolic-ref', '--quiet', 'HEAD'])
-    const tracked = await checked(['ls-files', '-v', '--', '.gitignore', '.worktree/'])
-    if ((stat && (!stat.isFile() || stat.nlink !== 1)) || tracked !== (stat ? 'H .gitignore' : '')
-      || await checked(['--no-optional-locks', 'status', '--porcelain', '--', '.gitignore'])) {
-      throw new WorktreePreparationError(code, '.gitignore 存在未提交改动、链接或 .worktree 下已有受版本管理的文件，保留原现场。')
+    const branch = await checked(['symbolic-ref', '--quiet', 'HEAD'])
+    const gitDir = await checked(['rev-parse', '--absolute-git-dir'])
+    if (RECOVERY_IN_PROGRESS.some(name => lstatOrNull(path.join(gitDir, name)))) {
+      throw new WorktreePreparationError(code, 'Git 正在执行其他操作，未修改忽略规则。')
     }
-    const original = stat ? fs.readFileSync(file) : Buffer.alloc(0)
-    const eol = original.includes('\r\n') ? '\r\n' : '\n'
-    const prefix = original.length && original.at(-1) !== 10 ? eol : ''
-    const addition = Buffer.from(prefix + '/.worktree/' + eol)
-    const expected = Buffer.concat([original, addition])
-    assertCurrent()
-    let added = false
-    fs.writeFileSync(file, addition, { flag: stat ? 'a' : 'wx' })
+    const index = path.join(gitDir, 'index')
+    const lock = index + '.lock'
+    const scratch = fs.mkdtempSync(path.join(gitDir, 'hive-ignore-'))
+    const run = (args, file = path.join(scratch, 'index')) => gitOrThrow(exec, repoPath, args, code, '无法单独提交工作树规则',
+      { env: { ...process.env, GIT_INDEX_FILE: file } })
+    let locked = false, written = false, moved = false
+    let original, expected
+    const unchanged = () => lstatOrNull(file)?.isFile() && fs.readFileSync(file).equals(expected)
     try {
-      if (!stat) {
-        await checked(['add', '--intent-to-add', '--', '.gitignore'])
-        added = true
+      // Preserve the real staging area. Hooks only see the tree built from HEAD and the expected bytes.
+      fs.copyFileSync(index, lock, fs.constants.COPYFILE_EXCL)
+      locked = true
+      const tracked = await checked(['ls-files', '-v', '--', '.gitignore', '.worktree/'])
+      const stat = lstatOrNull(file)
+      if ((stat && (!stat.isFile() || stat.nlink !== 1)) || tracked !== (stat ? 'H .gitignore' : '')) {
+        throw new WorktreePreparationError(code, '.gitignore 存在未提交改动、链接或 .worktree 下已有受版本管理的文件，保留原现场。')
       }
-      if (!await worktreeIgnored(exec, repoPath, targetPath) || !fs.readFileSync(file).equals(expected)) {
-        throw new WorktreePreparationError(code, '无法验证新增的 /.worktree/ 忽略规则。')
+      original = stat ? fs.readFileSync(file) : Buffer.alloc(0)
+      if (await checked(['--no-optional-locks', 'status', '--porcelain', '--', '.gitignore'])) {
+        throw new WorktreePreparationError(code, '.gitignore 有未提交的修改，已保留。')
       }
+      const eol = original.includes('\r\n') ? '\r\n' : '\n'
+      const prefix = original.length && original.at(-1) !== 10 ? eol : ''
+      const addition = Buffer.from(prefix + '/.worktree/' + eol)
+      expected = Buffer.concat([original, addition])
+      const blobFile = path.join(scratch, 'rule')
+      fs.writeFileSync(blobFile, expected)
+      const blob = await checked(['hash-object', '-w', '--path=.gitignore', blobFile])
+      const mode = stat ? (await checked(['ls-tree', head, '--', '.gitignore'])).slice(0, 6) : '100644'
+      const stage = ['update-index', '--add', '--cacheinfo', `${mode},${blob},.gitignore`]
+      await run(['read-tree', head])
+      await run(stage)
+      const tree = await run(['write-tree'])
       assertCurrent()
-      await checked(['commit', '--only', '-m', 'chore: 忽略 Hive 工作树目录', '--', '.gitignore'])
-    } catch (error) {
-      // A failed hook or missing Git identity must not turn the next attempt into a false success.
-      if (await checked(['rev-parse', 'HEAD']) === head
-        && (await git(exec, repoPath, ['diff', '--cached', '--quiet', '--', '.gitignore'])).ok
-        && lstatOrNull(file)?.isFile() && fs.readFileSync(file).equals(expected)) {
-        if (stat) fs.truncateSync(file, original.length)
-        else {
-          if (added) await checked(['restore', '--staged', '--', '.gitignore'])
-          if (lstatOrNull(file)?.isFile() && fs.readFileSync(file).equals(expected)) fs.unlinkSync(file)
-        }
+      if (stat && (lstatOrNull(file)?.nlink !== 1 || !lstatOrNull(file)?.isFile() || !fs.readFileSync(file).equals(original))) {
+        throw new WorktreePreparationError(code, '忽略文件已变化。')
       }
-      throw error
+      fs.writeFileSync(file, addition, { flag: stat ? 'a' : 'wx' })
+      written = true
+      const message = path.join(scratch, 'COMMIT_EDITMSG')
+      fs.writeFileSync(message, 'chore: 忽略 Hive 工作树目录\n')
+      await run(['hook', 'run', '--ignore-missing', 'pre-commit'])
+      await run(['hook', 'run', '--ignore-missing', 'prepare-commit-msg', '--', message, 'message'])
+      await run(['hook', 'run', '--ignore-missing', 'commit-msg', '--', message])
+      if (await run(['write-tree']) !== tree || !await worktreeIgnored(exec, repoPath, targetPath)) {
+        throw new WorktreePreparationError(code, '提交钩子更改了暂存内容或忽略规则未生效。')
+      }
+      const commit = await run(['commit-tree', tree, '-p', head, '-F', message])
+      await run(stage, lock)
+      if (await checked(['symbolic-ref', '--quiet', 'HEAD']) !== branch || !unchanged()) throw new WorktreePreparationError(code, '分支或忽略文件已变化。')
+      assertCurrent()
+      await checked(['update-ref', '-m', 'commit: 忽略 Hive 工作树目录', branch, commit, head])
+      moved = true
+      fs.renameSync(lock, index)
+      locked = false
+      if (!await worktreeIgnored(exec, repoPath, targetPath)) throw new WorktreePreparationError(code, '提交后工作树忽略规则未生效。')
+      return commit
+    } finally {
+      if (locked) fs.rmSync(lock, { force: true })
+      fs.rmSync(scratch, { recursive: true, force: true })
+      if (written && !moved && unchanged()) {
+        if (stat) fs.truncateSync(file, original.length)
+        else fs.unlinkSync(file)
+      }
     }
-    if (!await worktreeIgnored(exec, repoPath, targetPath)) throw new WorktreePreparationError(code, '提交后工作树忽略规则未生效。')
   })
 }
 
@@ -1178,11 +1230,7 @@ async function prepareIssueWorktreeLocked({
   if (issueRepo.devBranch?.source === 'remote') {
     await assertBoundRemote({ exec, repoPath, devBranch: issueRepo.devBranch, repoBinding: issueRepo })
   }
-  const rootStat = lstatOrNull(worktreeRoot)
-  if (rootStat) {
-    assertLayoutInside(repoPath, worktreeRoot)
-    if (!rootStat.isDirectory()) throw new WorktreePreparationError('WORKTREE_DIR_UNAVAILABLE', '.worktree 必须是目录。')
-  }
+  assertWorktreeRoot(repoPath, worktreeRoot)
   await ensureWorktreeIgnored(exec, repoPath, worktreePath, () => {
     assertRegistrationCurrent()
     assertStartState({ space, intake, repo: issueRepo, intakeStore })
