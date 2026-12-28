@@ -145,3 +145,38 @@ test('completeOnboarding and skipOnboarding persist through the remote facade', 
   assert.equal(observed.state.status, 'completed')
   assert.equal(observed.supervision.status, 'unavailable')
 })
+
+test('onboarding byRepository summarizes exact repository mode and effective roles per bound workspace', async (t) => {
+  const { ctx, modelSettings, call, repoDir, dir } = serviceHarness(t)
+  const spaceA = ctx.store.createSpace({ name: '空间A', multiRepoMode: false })
+  const workspace = ctx.registry.list()[0]
+  const makeFacts = (owner, repo, branch) => ({
+    gitRoot: repoDir, remote: { name: 'origin', url: `https://github.com/${owner}/${repo}.git`, host: 'github.com', owner, repo },
+    account: { status: 'unverified' }, branches: [{ name: branch, source: 'local', ref: `refs/heads/${branch}` }], defaultBranch: branch,
+    devBranch: { name: branch, source: 'local', ref: `refs/heads/${branch}` },
+  })
+  ctx.store.bindWorkspace({ spaceId: spaceA.id, workspace, repoFacts: makeFacts('acme-org', 'demo', 'dev') })
+  modelSettings.setGlobal({ role: 'execution', selection: { provider: 'prov', model: 'global-m', reasoningEffort: 'high' } })
+  modelSettings.setRepository({ spaceId: spaceA.id, repoKey: 'github.com/acme-org/demo', mode: 'independent', role: 'execution', selection: { provider: 'prov', model: 'repo-m', reasoningEffort: 'low' } })
+
+  const result = await call('onboarding')
+  assert.equal(result.models.byRepository.length, 1)
+  const entry = result.models.byRepository[0]
+  assert.equal(entry.spaceId, spaceA.id)
+  assert.equal(entry.repoKey, 'github.com/acme-org/demo')
+  assert.equal(entry.workspaceId, workspace.id)
+  assert.equal(entry.mode, 'independent')
+  assert.equal(entry.repository, undefined, 'summary must not expose inactive custom fields wholesale')
+  assert.equal(entry.roles.find(r => r.role === 'execution').selection.model, 'repo-m')
+  assert.equal(entry.roles.find(r => r.role === 'execution').source, 'repository')
+
+  modelSettings.setRepository({ spaceId: spaceA.id, repoKey: 'github.com/acme-org/demo', mode: 'follow' })
+  const followed = await call('onboarding')
+  const followedEntry = followed.models.byRepository.find(e => e.spaceId === spaceA.id)
+  assert.equal(followedEntry.mode, 'follow')
+  assert.equal(followedEntry.roles.find(r => r.role === 'execution').selection.model, 'global-m')
+  assert.equal(followedEntry.roles.find(r => r.role === 'execution').source, 'global')
+  // Read-only: stored independent values are preserved on disk, not mutated by onboarding.
+  assert.equal(modelSettings.getRepository({ spaceId: spaceA.id, repoKey: 'github.com/acme-org/demo' }).roles.execution.model, 'repo-m')
+  void dir
+})
