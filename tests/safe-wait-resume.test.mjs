@@ -262,6 +262,53 @@ function makeHarness(t, { realPlan = false, batchOnly = false, settings = false,
   }
 }
 
+
+for (const mode of ['interrupted', 'legacy', 'aborted', 'board-stop', 'missing', 'user-turn', 'old-stop', 'waiting']) {
+  test('managed recovery on real Git worktree: ' + mode, async t => {
+    const h = makeHarness(t)
+    h.intakes.pop()
+    await h.capacityService.tick()
+    const initial = h.recordOf(7)
+    const file = path.join(initial.worktreePath, 'partial.txt')
+    fs.writeFileSync(file, 'kept')
+    if (mode === 'missing') h.sessions.delete(initial.sessionId)
+    else h.finish(h.sessions.get(initial.sessionId), { reason: mode === 'aborted' ? mode : 'interrupted' })
+    if (mode === 'legacy' || mode === 'board-stop') h.store.update(initial.id, next => {
+      next.manualGate = { active: true, reason: 'stopped', untilSeq: null, updatedAt: new Date().toISOString() }
+      if (mode === 'board-stop') next.boardStop = { status: 'requested', at: next.manualGate.updatedAt }
+    })
+    if (mode === 'user-turn') {
+      const original = h.sessionController.events
+      h.sessionController.events = async request => {
+        if (h.resumeEvidenceCalls.screen && !h.sessions.get(initial.sessionId).running) {
+          await h.sessionController.prompt({ sessionId: initial.sessionId, requestId: 'manual', content: [] })
+          h.finish(h.sessions.get(initial.sessionId))
+          h.sessionController.events = original
+        }
+        return original(request)
+      }
+    }
+    if (mode === 'old-stop') h.store.update(initial.id, next => {
+      next.manualGate = { active: true, reason: 'stopped', untilSeq: null, updatedAt: '2020-01-01T00:00:00Z' }
+    })
+    if (mode === 'waiting') h.store.update(initial.id, next => {
+      next.registeredWait = { active: true, kind: 'external', condition: '等待 CI', sessionId: initial.sessionId, registeredAt: new Date().toISOString() }
+    })
+    const missing = []
+    const outcome = await h.capacityService.resumeManaged(record => missing.push(record.sessionId))
+    assert.deepEqual(missing, mode === 'missing' ? [initial.sessionId] : [])
+    const expected = ['interrupted', 'legacy', 'user-turn'].includes(mode) ? 2 : 1
+    if (mode === 'user-turn') assert.equal(h.prompted.at(-1).requestId, 'manual')
+    assert.equal(h.prompted.length, expected, JSON.stringify(outcome))
+    await h.capacityService.resumeManaged()
+    assert.equal(h.prompted.length, expected)
+    assert.equal(h.created.length, 1)
+    assert.equal(h.prompted.at(-1).sessionId, initial.sessionId)
+    assert.equal(h.recordOf(7).worktreePath, initial.worktreePath)
+    assert.equal(fs.readFileSync(file, 'utf8'), 'kept')
+  })
+}
+
 function setDependency(h, number, details) {
   const intake = h.intakes.find(item => item.number === number)
   intake.plan.items[0].dependencyDetails = details

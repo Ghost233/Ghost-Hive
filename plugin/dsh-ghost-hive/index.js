@@ -1710,6 +1710,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     })
     await resumePendingAdjudications()
     await resumePendingReviews()
+    await capacity.capacityService?.resumeManaged()
   }
   // Reminder hooks coalesce durable changes into a serialized scan. The first alert fires as
   // soon as the event is saved — no extra review gates it — and the one-shot
