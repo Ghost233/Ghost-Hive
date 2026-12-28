@@ -1,3 +1,4 @@
+import { waitForReconciliation } from '../resume-management.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -168,7 +169,10 @@ test('offline npm pack includes nested lib/collaboration modules and unpacked re
   ctx.userQuestions = { register: noop }
 
   const mod = await import(pathToFileURL(path.join(unpacked, 'index.js')).href)
-  mod.apply(ctx, { stateDir })
+  const { hiveRemote } = mod.apply(ctx, { stateDir })
+  await waitForReconciliation(registeredTools.find(tool => tool.name === 'hive_lifecycle'))
+  const status = await hiveRemote.schedulingStatus()
+  assert.equal((await hiveRemote.changeScheduling('resume', status, true)).phase, 'active')
   const exchangeTool = registeredTools.find(tool => tool.name === 'hive_exchange')
   assert.ok(exchangeTool, 'hive_exchange registered through real apply()')
   assert.equal(typeof exchangeTool.execute, 'function')
