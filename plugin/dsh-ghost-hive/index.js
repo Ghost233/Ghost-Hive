@@ -2328,7 +2328,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
 
   catalogTools.register(defineTool({
     name: 'hive_return_task_result',
-    description: 'Return a completed Hive-managed formal task result once to its actual manager or initiating requester session, and update the supervisor batch summary with evidence entries. Idempotent per task/receiptId (duplicates never double count). Only for formal managed task outcomes: temporary consultations stay on hive_consult_owner; major anomalies and pending decisions keep existing notifications. Never report daily tool logs. Obey active space and lifecycle gates.',
+    description: 'Return a formal task result with evidence to its requester once. Reuse receiptId on retry. Excludes consultations and daily logs.',
     parameters: {
       reference: { type: 'string', required: true, description: 'Managed issue reference (owner/repo#N, github.com/owner/repo#N or full GitHub issue URL)' },
       summary: { type: 'string', required: true, description: 'Verified outcome summary (no raw tool logs)' },
@@ -2552,7 +2552,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   }))
   catalogTools.register(defineTool({
     name: 'hive_consult_owner',
-    description: 'Consult a bound business repository owner explicitly selected by workspaceId or full owner/repo. The unique space manager claim, while in the coordination workspace, may consult any selected business repository; the coordination repository itself has no consultable owner and is refused. Creates the owner\'s single native Session on the first consultation inside the bound workspace, then reuses it. Concurrent sources queue individually; duplicate consultIds are idempotent; original questions and owner replies route back to the originating session. Managers should consult first and may also verify source read-only; authorized investigation, requirements organization and simple non-business code work may be handled directly. Investigation/advice only: never uses a formal ticket slot, never starts development and does not edit the checkout; business development belongs to the selected repository and formal new work must be taken over by the space manager via GitHub Issue.',
+    description: 'Consult one bound business owner for read-only advice. Specify repository in multi-repo spaces. Reuse consultId for identical retries. No seat or development start.',
     parameters: {
       spaceId: { type: 'string', required: true, description: 'Bound space ID returned by hive_create_space or hive_list_spaces' },
       question: { type: 'string', required: true, description: 'Question or investigation request for the repository owner' },
@@ -2856,10 +2856,10 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
 
   catalogTools.register(defineTool({
     name: 'hive_exchange',
-    description: 'Exchange a version and integration evidence directly with another executor or the repository owner in the same space (no manager relay). Every request and reply stays bound to one exchangeId, the sender\'s complete ticket and the two native sessions. Owner consultations never start execution. Owners can directly verify a public technical contract; the reply returns to the original session. A public contract may cite an existing explicit public reference in contractChange.contractRef, field/reason, or verification evidence; a bare internal/verbal reply never becomes a contract. Mark internal implementation details with contractChange.scope=internal-implementation so they stay implementation notes, not contracts. Rejected public contracts preserve both sides evidence and go to the manager for an in-authority adjudication; proposals/replies beyond manager authority (changesRequirements/requiresUserDecision) or a manager escalation to the user appear as read-only awaiting-user rows in the inbox and never authorize a change. Contract changes keep the original ticket and are traced into its intake activity. Requested writes outside the receiver\'s own worktree (or any write to the read-only owner) are escalated instead of delivered. This tool only sends messages: it never changes a workspace, permission preset, seat or checkout.',
+    description: 'Same-space messages and integration evidence. Owner consultations never start execution. Public contracts require explicit public evidence. Mark internal notes internal-implementation. Scope changes and outside writes escalate without granting permission.',
     parameters: {
       spaceId: { type: 'string', required: true, description: 'Space ID owning both sessions' },
-      target: { type: 'string', required: true, description: 'Receiver: an executor session ID, a full ticket reference (owner/repo#N, host/owner/repo#N or GitHub issue URL — routes to its current valid executor, or falls back to that repo owner for unstarted, waiting or completed tickets. These consultations never create or start execution), a repository selector, or owner' },
+      target: { type: 'string', required: true, description: 'Session, repository, owner or owner/repo#N. Falls back to owner. Consultations never create or start execution.' },
       message: { type: 'string', required: true, description: 'Question, integration note or requested change' },
       ticket: { type: 'string', description: 'Related full ticket owner/repo#N. Executors default to and must keep their own ticket' },
       exchangeId: { type: 'string', description: 'Optional stable idempotency ID; same ID with a different source/target/ticket/message is rejected' },
@@ -2868,11 +2868,11 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       version: { type: 'object', additionalProperties: true, properties: { branch: { type: 'string' }, commit: { type: 'string' }, baseCommit: { type: 'string' }, worktreePath: { type: 'string' } }, description: 'Version under integration: branch/commit and optionally the sender worktree' },
       evidence: { type: 'array', items: { type: 'object', additionalProperties: true, properties: { command: { type: 'string' }, exitCode: { type: 'number' }, summary: { type: 'string' }, path: { type: 'string' } } }, description: 'Already-run commands with real exit codes and optional summary/artifact path' },
       contractChange: { type: 'object', additionalProperties: true, properties: {
-        field: { type: 'string', description: 'Technical agreement or interface field; an explicit public contract path/URL here can be reused as the public basis' },
+        field: { type: 'string', description: 'Technical field or public contract reference' },
         from: { type: 'string' }, to: { type: 'string' },
-        reason: { type: 'string', description: 'Reason for the change; an explicit public contract path/URL here can be reused as the public basis' },
+        reason: { type: 'string', description: 'Change rationale or public contract reference' },
         originalTicket: { type: 'string' },
-        contractRef: { type: 'string', description: 'Optional explicit public contract reference (URL/path/section). Not mandatory when the request or owner verification already contains an explicit public reference; internal source paths do not qualify' },
+        contractRef: { type: 'string', description: 'Public contract URL/path/section unless already in evidence. Internal source paths do not qualify.' },
         scope: { type: 'string', enum: ['public-contract', 'internal-implementation'], description: 'public-contract (default) verifies an externally observable agreement; internal-implementation records an implementation note only, never a contract' },
         changesRequirements: { type: 'boolean', description: 'True when the proposal would change original requirements or acceptance scope: beyond manager authority and delivered directly to the user, never to the manager for ruling' },
         requiresUserDecision: { type: 'boolean', description: 'True when the proposal itself requires a user decision: beyond manager authority and delivered directly to the user' },
@@ -3127,7 +3127,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   }))
   catalogTools.register(defineTool({
     name: 'hive_takeover_issue',
-    description: 'Take over ONE GitHub issue in a bound workspace from the native main session. Only call when the user message is a direct single-issue command such as 「接管 owner/repo#N」 or 「接管 https://github.com/owner/repo/issues/N 并开工」 (English: take over owner/repo#N [and start]). When the issue is a parent, explicitly related sub-issues (native sub-issues, task-list items, lines naming sub-issues) are expanded by default across bound repos in the same space; closed items are kept as evidence only, ordinary body mentions are never dispatched, and unbound or unclear items are reported for verification. The user can limit the subset in the same command with an explicit clause: 「只处理 #N #M」/「only #N #M」, 「排除 #N」/「exclude #N」, or 「只接管主单」/「parent only」. Same-number issues are distinguished by full repository and number. Never call for discussion, questions, reported speech, conditional takeover, conflicting instructions, publishing, label changes, short root references (#N), or unbound repositories. Formal start intent is derived from the user message itself: an immediate start command records start intent without a second approval; conditional or deferred starts record takeover only. Repeated designation reuses the existing intake. Does not create worktrees, execution sessions, or remote writes.',
+    description: 'Only on a direct current main-session command to take over one full owner/repo#N or URL. Honor child exclusions. Start only on explicit immediate request. No questions, conditions, quotes or short refs. Idempotent intake, no remote writes.',
     parameters: {
       reference: { type: 'string', required: true, description: 'Full GitHub issue reference: owner/repo#N or https://github.com/owner/repo/issues/N' },
     },
@@ -3387,7 +3387,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   }
   catalogTools.register(defineTool({
     name: 'hive_query_issue_progress',
-    description: 'Read the intake status, latest recorded required CI checks for its PR and candidate, and associated activity of an already-taken-over GitHub issue by full reference (owner/repo#N, github.com/owner/repo#N or full GitHub issue URL). For an explicit current-user request such as 核对 owner/repo#N 的离线现场, compare the saved requirement, authorization, worktree and receipts with the current records without triggering recovery. An iteration child executor in its current worktree can read only its own recorded CI summary, without a new activity entry. Ordinary workspace queries keep their usual activity log. Never creates a space, ticket, intake record, or session.',
+    description: 'Read managed issue status, CI and activity. Child executors see only their own CI. No recovery or dispatch.',
     parameters: {
       reference: { type: 'string', required: true, description: 'Full GitHub issue reference: owner/repo#N, github.com/owner/repo#N or https://github.com/owner/repo/issues/N' },
     },
@@ -4197,7 +4197,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   }))
   catalogTools.register(defineTool({
     name: 'hive_owner_arrange_tasks',
-    description: 'Repo owner only: arrange independent subordinate tickets already in the persisted plan of an owner-managed repo ticket. The assigned ticket is a summary roll-up and never executes or creates a worktree. Children with satisfied conditions are dispatchable in parallel; only a child with an unmet real prerequisite or an owner-defined after-sequence waits. Owners may pre-arrange multiple tickets, hold/exclude or adjust priority and sequence, and set rework backlog throttling. Formal tickets, requirements, ownership and authorization are never created or changed here; use hive_owner_split_tasks first for new formal children. Call only from the registered repository-owner session.',
+    description: 'Bound owner only. Schedule existing children in parallel unless blocked. Use assignments for formal splits. No changes to scope, authority or ownership.',
     parameters: {
       reference: { type: 'string', required: true, description: 'Owner-managed repo ticket full reference: owner/repo#N or https://github.com/owner/repo/issues/N' },
       tickets: { type: 'array', items: { type: 'object', additionalProperties: true }, description: 'Optional direct array of already in-scope subordinate tickets to arrange: { reference, after?: [full references], priority?, hold?, kind?: child|rework, excluded?, note? }. Omit to arrange all current plan children.' },
@@ -5518,12 +5518,12 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   }
   catalogTools.register(defineTool({
     name: 'hive_submit_review_round',
-    description: 'Submit one independent review round for a registered Hive review. Only the registered reviewer Session may submit. All six axes (requirements, scope, acceptance-evidence, standards, duplicate-implementation, regression) need evidence. A pass requires no findings and at least one host-verified successful test at the pinned candidate. Repair re-reviews stop after the third unsuccessful attempt.',
+    description: 'Registered reviewer only. Submit evidence on all six axes. Passing requires no findings and a host-verified successful test at the pinned commit. Stop after three failed repair rounds.',
     parameters: {
       reviewId: { type: 'string', required: true, description: 'Review ID returned by hive_start_issue_review' },
       axes: { type: 'object', required: true, additionalProperties: true, description: 'Object keyed by requirements/scope/acceptance-evidence/standards/duplicate-implementation/regression, each { checked: boolean, evidence: string }' },
       findings: { type: 'array', required: true, items: { type: 'object', additionalProperties: true }, description: 'Findings { category, summary, evidence, location? }; category: requirement-omission/over-restriction/invalid-test/regression/spec-deviation/duplicate-implementation/standards/other' },
-      tests: { type: 'array', required: true, items: { type: 'object', additionalProperties: true }, description: 'References to native test runs { command?, commandDigest?, nativeSeq?, summary? }. Supply either the exact full command or the complete { commandDigest, nativeSeq } pair from hive_read_review or failure feedback. The host verifies executor, worktree, branch, candidate, native call/result pairing, full command digest, exit code, and rejects directly recognized Git mutation commands (not arbitrary shell side effects).' },
+      tests: { type: 'array', required: true, items: { type: 'object', additionalProperties: true }, description: 'Native test references: exact command or {commandDigest,nativeSeq} from hive_read_review. Host checks candidate, executor, worktree and successful exit.' },
       skills: { type: 'array', items: { type: 'string' }, description: 'Optional external skills used during the review' },
     },
     output: {
@@ -5609,7 +5609,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   }
   catalogTools.register(defineTool({
     name: 'hive_read_review',
-    description: 'Read back exactly one registered review result by reviewId or by one explicit issue. Read-only and isolated: prior or later reviews of the same reviewer session are never merged into this result. Never grants merge authorization.',
+    description: 'Read one review by ID or the latest for a full issue reference. No merge authorization.',
     parameters: {
       reviewId: { type: 'string', description: 'Review ID returned by hive_start_issue_review; selects exactly this registration' },
       reference: { type: 'string', description: 'Full GitHub issue reference owner/repo#N; selects that issue\'s latest review, never another issue\'s result' },
@@ -5870,7 +5870,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   }
   catalogTools.register(defineTool({
     name: 'hive_request_review_fix',
-    description: 'Deliver the current review fix instruction back to the CURRENT executor Session (the original executor before handover, or the transferred current executor after handover) under one stable deliveryId. Only the registered reviewer Session of that review may call. The outcome comes from the native receipt: unknown or rejected attempts are recorded but never settle the round, and an already settled deliveryId is not sent twice. After handover the old executor delivery key is superseded and the new executor needs a new stable key. Never approves, merges or resets rounds.',
+    description: 'Registered reviewer sends fixes to the current executor. Reuse deliveryId for retries, renew after handover or a new round. Only confirmed delivery settles the round.',
     parameters: {
       reviewId: { type: 'string', required: true, description: 'Review ID returned by hive_start_issue_review' },
       deliveryId: { type: 'string', required: true, description: 'Stable delivery key for this fix request; reuse the same key for a retry, a new key for a new round' },
@@ -6006,7 +6006,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   }
   catalogTools.register(defineTool({
     name: 'hive_submit_adjudication',
-    description: 'Submit the registered adjudicator conclusion with per-item evidence: missed-fix returns to the original executor with a stable deliveryId, infeasible hands off to the repository owner, ambiguous to the coordinator, undecidable hands the stopped review to the user. Only the registered adjudicator Session may submit. Never releases the result, merges, changes requirements or resets review rounds.',
+    description: 'Registered adjudicator only. Submit evidence per finding. Missed fixes need a deliveryId. No merge or release authorization.',
     parameters: {
       adjudicationId: { type: 'string', required: true, description: 'Adjudication ID returned by hive_start_adjudication' },
       conclusion: { type: 'string', required: true, description: 'One of missed-fix / misjudgment / infeasible / ambiguous / undecidable' },
@@ -6022,7 +6022,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   }))
   catalogTools.register(defineTool({
       name: 'hive_plan_iteration',
-      description: 'Analyse one batch of full GitHub issue references for a Hive space and return an iteration plan: per-repository participants and owners, cross-issue dependencies, mutual-exclusion resources, joint verification groups, and business/technical changes. Planning reads each issue once and never creates or wakes a session per issue; owner handoff is one envelope per involved repository, carrying each same-repository ticket scope. The owner accepts per repository with a structured HIVE-REPLY planReceipt (per-ticket ownerId, result and splitSummary); the returned acceptance summary tells the coordinator which repositories confirmed from the real consult ledger. Delivered messages or ordinary replies are never acceptance. The plan also carries a fail-closed confirmation gate: only formally accepted tickets without waiting real prerequisites are listed as dispatchable; an already authorized plan never asks for start authorization again, and a pending or unavailable owner holds only its own tickets and true dependents without dispatching from the gate. Start intent, business-change confirmations and owner handoff come ONLY from the current native user message (or #19-registered intake authorizations), never from the model: without that evidence the plan is read-only discussion. Nothing is ever dispatched by planning. If the current native user message explicitly says 跳过 <full issue reference> 的负责人确认 (or skip confirmation for <full reference>) for specific named tickets in an existing batch handoff, only those exact tickets record a one-shot owner-confirmation skip bound to their handoff and the native user-turn source; other tickets keep waiting for owner confirmation, start authorization/four-tier start policy and formal delivery approvals are never bypassed, and a skip is consumed on its first delivered dispatch.',
+      description: 'Plan 1–50 issues. Read-only unless authorized by current user text or registered intake. Handoff once per repo only when requested. Delivery is not acceptance. Only confirmed, unblocked issues qualify. Skip confirmation only on explicit full-reference user request. Never dispatches.',
     parameters: {
       spaceId: { type: 'string', required: true, description: 'Space ID that owns the batch' },
       references: { type: 'array', required: true, items: { type: 'string' }, description: 'Full GitHub issue references (owner/repo#N or https://github.com/owner/repo/issues/N), 1-50 items' },
@@ -6093,12 +6093,12 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   // prohibition is host config (workRecordPolicy); the tool schema intentionally has no policy switch.
   catalogTools.register(defineTool({
     name: 'hive_record_work',
-    description: 'Append one sanitized, traceable role work record comment to this already-managed issue only, then read the same issue back and verify the comment by receipt address, author and exact body. Role identity is bound by host state: space manager, bound repository owner, current executor, reviewer with a submitted review round, or arbiter with a concluded adjudication. Each role has fixed duties and nodes (allocation/review/delivery/execution/oversight); every record needs public evidence as basis. Supervision/diagnostics anomalies and merge/release/deploy receipts are host-attested only and cannot be self-declared here. Paused/archived spaces, explicit host prohibition (workRecordPolicy) and repository/GitHub permissions are checked first. The comment never grants permission, changes requirements or redispatches work. Same sanitized content is idempotent; an uncertain or missing receipt is verified by reading before any retry and is never automatic proof.',
+    description: 'Post and verify one sanitized GitHub comment on a managed issue. Use public evidence and assigned role only. No self-attested anomalies or delivery receipts. Check uncertain receipts before retrying. No authorization changes.',
     parameters: {
       reference: { type: 'string', required: true, description: 'Full target issue reference already managed by this Hive space: owner/repo#N or https://github.com/owner/repo/issues/N' },
       title: { type: 'string', required: true, description: 'Short milestone/work-record title' },
       summary: { type: 'string', required: true, description: 'Key conclusion or decision summary; secrets are redacted before storage or upload' },
-      role: { type: 'string', description: 'Host-bound author role: manager, owner, execution, reviewer or arbiter (omitted = role bound to this session). supervisor/diagnostician cannot be self-declared; host records their verified anomalies only' },
+      role: { type: 'string', description: 'Defaults to bound role. Cannot claim supervisor or diagnostician.' },
       kind: { type: 'string', description: 'Role duty kind: manager/owner may write milestone, note, decision, verification, handoff, update; execution milestone, note, decision, finding, verification, update, handoff; reviewer review, decision, finding, verification, note; arbiter arbitration, decision, review, verification, note. anomaly and receipt are host-only kinds' },
       node: { type: 'string', description: 'Optional placement node within the role duty: allocation or delivery for manager/owner; review for reviewer/arbiter; execution for executor' },
       reviewId: { type: 'string', description: 'Optional reviewer binding check: the review this issue actually recorded for this reviewer' },

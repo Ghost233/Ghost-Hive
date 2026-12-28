@@ -54,6 +54,15 @@ test('role changes refresh defaults and optional groups replace each other', asy
   const agent = { id: 'test' }
   for (const [next, name] of Object.entries({ manager: 'plan_iteration', owner: 'owner_arrange_tasks', execution: 'register_wait', review: 'submit_review_round', arbitration: 'submit_adjudication' })) {
     role = next
+    const count = { manager: 6, owner: 6, execution: 6, review: 5, arbitration: 4 }[role]
+    assert.equal(source.getAll(agent).length, count)
+    const picker = source.get('hive_tools', agent)
+    for (const group of picker.parameters.properties.group.enum) {
+      await picker.execute({ group }, { agent })
+      assert.ok(source.getAll(agent).length <= 12, `${role}/${group}`)
+    }
+    await picker.execute({ group: 'default' }, { agent })
+    if (role === 'review') for (const other of ['start_issue_review', 'resubmit_review', 'submit_adjudication']) assert.equal(source.get('hive_' + other, agent), undefined)
     assert.ok(source.get('hive_' + name, agent))
   }
   assert.equal(source.get('hive_submit_review_round', agent), undefined)
@@ -73,7 +82,7 @@ test('scoped Hive catalog keeps original definitions, isolates choices and expos
   const a = { session: { id: 'a' } }, b = { session: { id: 'b' } }
   const list = agent => tools.getAll(agent).map(tool => tool.name)
   const initial = list(a)
-  assert.deepEqual(initial, ['hive_list_spaces', 'hive_query_issue_progress', 'hive_lifecycle', 'hive_tools'])
+  assert.deepEqual(initial, ['hive_list_spaces', 'hive_tools'])
   assert.equal(tools.get('hive_submit_review_round', a), undefined)
   const choose = tools.get('hive_tools', a)
   const names = new Set(initial)
