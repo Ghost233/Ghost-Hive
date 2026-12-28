@@ -939,6 +939,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   }
   const startAuthorization = createStartAuthorization({
     store: startAuthorizationStore,
+    executionStore,
     readEvents: async sessionId => consult.withoutDeliveries(
       await readSessionEvents(svc('sessionController'), sessionId, AbortSignal.timeout(5000)), sessionId,
     ),

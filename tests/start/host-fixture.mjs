@@ -180,6 +180,7 @@ export function createStartHost(t, { mode = 'manual', model = null, reviewStore 
   let modelCalls = 0
   const authorization = createStartAuthorization({
     store: policyStore,
+    executionStore,
     readEvents: async sessionId => controller.sessions.get(sessionId)?.events ?? [],
     authorizeModel: model === null ? null : async input => { modelCalls += 1; return model(input) },
     now,

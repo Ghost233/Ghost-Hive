@@ -23,7 +23,7 @@ function ordinaryBindingKey(record) {
   ].join('|')
 }
 
-export function createStartAuthorization({ store, readEvents, authorizeModel = null, now = () => Date.now(), getPlanHandoff = null, getTakeover = null } = {}) {
+export function createStartAuthorization({ store, executionStore = null, readEvents, authorizeModel = null, now = () => Date.now(), getPlanHandoff = null, getTakeover = null } = {}) {
   if (!store || typeof store.policy !== 'function' || typeof store.revision !== 'function') throw START_ERROR('START_AUTH_STORE_REQUIRED', '开工授权需要持久化策略存储。')
   const cache = new Map()
   const modelCache = new Map()
@@ -245,11 +245,13 @@ export function createStartAuthorization({ store, readEvents, authorizeModel = n
     if (!record) throw START_ERROR('START_CANDIDATE_NOT_FOUND', `没有找到工单 ${issueKey} 的接管记录。`)
     if (!['approved', 'rejected'].includes(decision)) throw START_ERROR('START_POLICY_DECISION_INVALID', '人工决定只接受确认（confirm）或拒绝（reject）。')
     const current = await decide(record, { ignoreManual: true })
-    if (current.effect === 'allow') throw START_ERROR('START_ALREADY_AUTHORIZED', '当前有效策略已自动允许该开工，无需重复确认。')
+    const rejectBeforeStart = decision === 'rejected' && current.effect === 'allow' && current.reason === 'verified-user-turn'
+      && executionStore && !executionStore.getByIssue(record.repoKey, record.number)
+    if (current.effect === 'allow' && !rejectBeforeStart) throw START_ERROR('START_ALREADY_AUTHORIZED', '当前有效策略已自动允许该开工，无需重复确认。')
     if (current.effect === 'deny' && current.reason === 'forbidden') throw START_ERROR('START_FORBIDDEN', '当前策略明确禁止该工单开工；先解除禁止，人工确认不会覆盖禁止。')
     if (current.effect === 'deny' && (typeof current.sourceFingerprint !== 'string' && (String(current.reason).startsWith('source-') || current.reason === 'no-start-intent' || current.reason === 'invalid-target'))) throw START_ERROR('START_SOURCE_INVALID', `开工来源未通过核实（${current.reason}），不能由人工确认替代原生用户来源。`)
     if (current.effect === 'deny') throw START_ERROR('START_NOT_AWAITING_CONFIRMATION', `当前授权判断为拒绝（${current.reason}），人工确认只处理待定询问。`)
-    if (current.effect !== 'confirm' || typeof current.sourceFingerprint !== 'string') throw START_ERROR('START_NOT_AWAITING_CONFIRMATION', `当前工单尚不能人工确认（${current.reason ?? current.effect}）。`)
+    if ((current.effect !== 'confirm' && !rejectBeforeStart) || typeof current.sourceFingerprint !== 'string') throw START_ERROR('START_NOT_AWAITING_CONFIRMATION', `当前工单尚不能人工确认（${current.reason ?? current.effect}）。`)
     store.recordManualDecision({ issueKey, fingerprint: current.sourceFingerprint, decision, recordedAt: nowIso() })
     cache.delete(issueKey)
     return { issueKey, decision, reason: current.reason, recordedAt: nowIso() }

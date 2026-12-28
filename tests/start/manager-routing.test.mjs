@@ -48,7 +48,8 @@ test('a direct manager start satisfies manual confirmation only for the bound us
   assert.equal(decision.mode, 'manual')
   assert.equal(decision.reason, 'verified-user-turn')
   assert.equal(decision.evidence.source.reason, 'verified-user-turn')
-  h.policyStore.recordManualDecision({ issueKey: decision.target.issueKey, fingerprint: decision.sourceFingerprint, decision: 'rejected', recordedAt: new Date().toISOString() })
+  const refusal = await h.runCommand('/hive-start-auth reject ' + decision.target.issueKey)
+  assert.equal(refusal.kind, 'success', refusal.text)
   assert.equal((await h.authorization.recheck(record)).reason, 'user-rejected')
 })
 
@@ -79,6 +80,7 @@ test('default policy starts ordered manager work once per issue without another 
   assert.equal(h.controller.calls.prompted.length, 1, JSON.stringify({ tick, e: h.executionStore.getByIssue(first.repoKey, 24) }).slice(0, 1300))
   assert.ok(fs.existsSync(h.executionStore.getByIssue(first.repoKey, 24).worktreePath))
   assert.ok(!h.executionStore.getByIssue(next.repoKey, 531))
+  assert.equal((await h.runCommand('/hive-start-auth reject ' + first.repoKey + '#24')).kind, 'error')
   const execution = { id: 'exec', spaceId: first.spaceId, deliveries: [{ id: 'initial', status: 'observed', endKind: 'completed', endSeq: 7 }] }
   const review = { executionId: execution.id, status: 'fix-requested' }
   const passed = item => managerOrderPassed(item, { intakeStore: args.intakeStore, executionStore: { getByIssue: () => execution }, reviewStore: { getLatestByIssue: () => review } })
