@@ -146,11 +146,37 @@ test('丢弃恢复报告重开交办存储后仍可按事件复查模型摘录�
   assert.deepEqual(f.saved, [])
 })
 
+test('补证流式增量只读本次交办，席位释放立即停止提取', async () => {
+  const f = fixture()
+  f.execution.seats[0].status = 'held'
+  const events = turn(1, 'd', result)
+  events[2].data.message.content = '已测试'
+  f.readEvents = async () => events
+  const report = await recoverResults(f)
+  f.executionStore.list = () => assert.fail('补证不应读取全部交办')
+  f.selection = { enabled: true, provider: 'local', model: 'small' }
+  let chunks = 0
+  f.llm = { async *stream() {
+    for (const text of ['{', '}', 'stale']) {
+      if (++chunks === 2) f.execution.seats[0].status = 'released'
+      yield { type: 'text-delta', text }
+    }
+  } }
+  await missingEvidence(f, report)(structuredClone(f.execution), () => true, async () => true)
+  assert.equal(chunks, 2)
+  assert.equal(f.execution.deliveries[0].evidenceCheck, undefined)
+})
+
 function fixture() {
   const execution = { issueKey, id: 'e', spaceId: 's', sessionId: 'worker', seats: [{ deliveryId: 'd' }],
     deliveries: [{ id: 'd', sessionId: 'worker', status: 'accepted' }] }
   const saved = []
-  return { executionStore: { list: () => [execution], update: (_, mutate) => mutate(execution) }, reviewStore: { list: () => [] }, adjudicationStore: { list: () => [] },
+  const executionStore = {
+    list: () => [execution],
+    getById: id => id === execution.id ? structuredClone(execution) : null,
+    update: (_, mutate) => mutate(execution),
+  }
+  return { executionStore, reviewStore: { list: () => [] }, adjudicationStore: { list: () => [] },
     canActInSpace: () => true, readEvents: async () => turn(1, 'd', result), saved, execution,
     taskReturn: { listReturns: async () => saved, listPendingDecisions: () => [],
       returnResult: async input => saved.push({ ...input, spaceId: 's', issueKey, sourceSessionId: input.sessionId }) } }

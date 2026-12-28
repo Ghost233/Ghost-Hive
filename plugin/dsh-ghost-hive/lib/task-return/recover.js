@@ -154,7 +154,7 @@ export function missingEvidence(deps, report) {
       && x.deliveryId === record.seats.at(-1)?.deliveryId)
     if (!row) return
     const current = () => {
-      const live = deps.executionStore.list().find(x => x.id === record.id)
+      const live = deps.executionStore.getById(record.id)
       const d = live?.deliveries.at(-1)
       return live?.sessionId === row.sessionId && live.status !== 'settled' && live.seats.at(-1)?.status === 'held'
         && live.seats.at(-1).deliveryId === row.deliveryId && d?.id === row.deliveryId && d.sessionId === row.sessionId
