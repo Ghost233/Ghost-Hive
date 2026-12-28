@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { parseIssueReference } from '../plugin/dsh-ghost-hive/lib/github-issue.js'
+import { parseIssueReference, analyzeUserInstruction } from '../plugin/dsh-ghost-hive/lib/github-issue.js'
 import {
   analyzeIteration, analyzePlanInstruction, collectIssueDeclarations, executeCoordinateIteration,
   renderCoordinatePlan, validateOwnerReceipt, deliverPlanHandoff, businessChangeId, itemContentHash,
@@ -556,4 +556,68 @@ test('the plan ID is stable for the same batch and the rendered plan carries the
   assert.match(rendered, /交接：2 个仓库信封/)
   assert.match(rendered, /已派单=false/)
   assert.match(rendered, /授权依据：当前用户直接指令/)
+})
+
+test('renderCoordinatePlan emits one exact copyable next step per state without weakening read-only gating', () => {
+  // Single read-only ticket: prefer one most direct takeover command.
+  const singleReadOnly = planOf([entry(COORD + '#101')], { userReferenceKeys: [], startRequested: true })
+  assert.equal(singleReadOnly.dispatch.state, 'read-only-discussion')
+  const singleRendered = renderCoordinatePlan(singleReadOnly)
+  assert.match(singleRendered, /新建工单回执不自动授权，勿重复只读规划/)
+  const singleMatch = /请用户直接发送：([^\n]+)/.exec(singleRendered)
+  assert.ok(singleMatch, 'single read-only plan provides one copyable command')
+  assert.equal(singleMatch[1], `接管 ${COORD}#101 并开工`)
+  const parsedTakeover = analyzeUserInstruction(singleMatch[1])
+  assert.equal(parsedTakeover.kind, 'takeover')
+  assert.equal(parsedTakeover.startRequested, true)
+  assert.deepEqual(parsedTakeover.references.map(ref => ref.key), [KEY(COORD + '#101')])
+  assert.equal((singleRendered.match(/请用户直接发送：/g) ?? []).length, 1)
+
+  // Multi-issue read-only plan with business change: single batch command carries exact bc ID.
+  const bcId = changeIdOf(COORD + '#101', { labels: ['business-change'] })
+  const batchReadOnly = planOf([
+    entry(COORD + '#101', { labels: ['business-change'] }),
+    entry(SERVICE + '#201'),
+  ], { userReferenceKeys: [], startRequested: true })
+  const batchRendered = renderCoordinatePlan(batchReadOnly)
+  const batchMatch = /请用户直接发送：([^\n]+)/.exec(batchRendered)
+  assert.ok(batchMatch)
+  const parsedBatch = analyzePlanInstruction(batchMatch[1])
+  assert.deepEqual(parsedBatch.references.map(ref => ref.key).sort(), [KEY(COORD + '#101'), KEY(SERVICE + '#201')].sort())
+  assert.deepEqual(parsedBatch.confirmedBusinessChangeIds, [bcId])
+  assert.equal(parsedBatch.startRequested, true)
+  assert.equal(parsedBatch.handoffRequested, true)
+
+  // Waiting for start: one exact start+handoff command.
+  const waiting = planOf([entry(COORD + '#101'), entry(SERVICE + '#201')], { startRequested: false })
+  assert.equal(waiting.dispatch.state, 'waiting-for-start')
+  const waitingMatch = /请用户直接发送：([^\n]+)/.exec(renderCoordinatePlan(waiting))
+  assert.ok(waitingMatch)
+  const parsedWaiting = analyzePlanInstruction(waitingMatch[1])
+  assert.equal(parsedWaiting.startRequested, true)
+  assert.equal(parsedWaiting.handoffRequested, true)
+
+  // Dependency cycle: no invalid auto-start command emitted.
+  const cyclic = planOf([
+    entry(COORD + '#101', { blockedBy: [dep(COORD + '#102')] }),
+    entry(COORD + '#102', { blockedBy: [dep(COORD + '#101')] }),
+  ])
+  const cyclicRendered = renderCoordinatePlan(cyclic)
+  assert.match(cyclicRendered, /存在依赖环/)
+  assert.equal(/请用户直接发送：/.test(cyclicRendered), false)
+
+  // Ready-for-dispatch: handoff prompt only before delivery.
+  const ready = planOf([entry(COORD + '#101')], { startRequested: true })
+  assert.equal(ready.dispatch.state, 'ready-for-dispatch')
+  const readyMatch = /请用户直接发送：([^\n]+)/.exec(renderCoordinatePlan(ready))
+  assert.ok(readyMatch)
+  assert.equal(analyzePlanInstruction(readyMatch[1]).handoffRequested, true)
+  ready.handoff.deliveries = [{ repoKey: 'github.com/' + COORD, delivered: true }]
+  assert.equal(/请用户直接发送：/.test(renderCoordinatePlan(ready)), false)
+
+  // Unbound sibling repo gap directs to hive_bind_workspace rather than Home Repo tools.
+  const unboundPlan = planOf([entry('other-org/sibling#301')])
+  const gapText = unboundPlan.items.find(item => item.key === 'github.com/other-org/sibling#301')?.missing[0] ?? ''
+  assert.match(gapText, /hive_bind_workspace/)
+  assert.match(gapText, /work_issue/)
 })

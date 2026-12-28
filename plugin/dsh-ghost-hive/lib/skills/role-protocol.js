@@ -49,6 +49,7 @@ export function managerProtocolLines() {
     '- 仓内技术：' + ROLE_PROTOCOL.intraRepo,
     '- 跨仓分歧：' + ROLE_PROTOCOL.crossRepo,
     '- 用户决定：' + ROLE_PROTOCOL.userDecision,
+    '- 路由与建单后引导：兄弟业务仓走已绑定工作区与 Hive 工具，勿误用 Home Repo 子目录工具（work_issue / work_assign）；未显示的 Hive 操作用 hive_tools 选择对应组，下一步可用。本轮新建工单回执不自动授权，若规划仍为只读讨论或待开工，勿重复只读规划，直接给出一条带完整 owner/repo#N 的最直接指令交用户确认。',
     '- 门禁：严格遵守待确认业务变更、授权与原范围，不绕过 #145 或人工审批；聊天声明不替代回执。',
   ]
 }

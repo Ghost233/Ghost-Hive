@@ -544,7 +544,10 @@ test('indirect, conditional-takeover, reported-speech and conflicting commands a
   ]) {
     await assert.rejects(
       executeTakeover({ listSpaces: () => [space], workspaceRegistry, intakeStore, readIssue: countingReadIssue, agent: fakeAgent({ text }), reference: 'acme-org/service-alpha#18' }),
-      error => error.code === 'EXPLICIT_INTENT_REQUIRED' && error.message.includes('接管 owner/repo#编号'),
+      error => error.code === 'EXPLICIT_INTENT_REQUIRED'
+        && error.message.includes('接管 owner/repo#编号')
+        && error.message.includes('接管 acme-org/service-alpha#18 并开工')
+        && error.message.includes('新建工单回执均不自动授权'),
     )
   }
   assert.equal(reads, 0)

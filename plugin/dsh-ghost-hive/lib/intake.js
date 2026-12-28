@@ -2902,16 +2902,19 @@ async function runOfflineReconcile({ offline, agent, ref, intake, requireOpen = 
 
 function clarifyIntent(instruction, ref) {
   const format = '「接管 owner/repo#编号」或「接管 owner/repo#编号 并开工」（英文：take over owner/repo#N [and start]）'
+  const exact = ref?.owner && ref?.repo && Number.isSafeInteger(ref.number)
+    ? `「接管 ${ref.owner}/${ref.repo}#${ref.number} 并开工」`
+    : null
   if (instruction.kind === 'discussion') {
-    return `当前消息是在讨论或询问是否接管，可先讨论；如需正式接管请发送明确指令 ${format}。`
+    return `当前消息是在讨论或询问是否接管，可先讨论；如需正式接管请发送明确指令${exact ? ` ${exact}（格式：${format}）` : ` ${format}`}。`
   }
   if (instruction.kind === 'scope-error') {
     return '限定短语无法完整解析：' + instruction.scopeError + '。请写明完整工单列表，例如「接管 owner/repo#编号，只处理 #12 #13」或「…，排除 #14」；未列出时不会默认纳入全部子单。'
   }
   if (instruction.kind === 'ambiguous') {
-    return `单张接管只接受一个完整工单引用，请使用明确格式 ${format}。`
+    return `单张接管只接受一个完整工单引用，请发送明确指令${exact ? ` ${exact}（格式：${format}）` : ` ${format}`}。`
   }
-  return `当前消息未形成明确、单一的直接接管指令（转述、条件接管、含糊或前后冲突均不授权）；请使用明确格式 ${format}。`
+  return `当前消息未形成明确、单一的直接接管指令（转述、条件接管、含糊、前后冲突或仅新建工单回执均不自动授权）；请发送明确指令${exact ? ` ${exact}（格式：${format}）` : ` ${format}`}。`
 }
 
 function ownerRootStartRequested(rootRecord) {
