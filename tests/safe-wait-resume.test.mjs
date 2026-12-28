@@ -4,6 +4,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { execFileSync } from 'node:child_process'
+import { missingEvidence, recoverResults } from '../plugin/dsh-ghost-hive/lib/task-return/recover.js'
 import { createCapacityService } from '../plugin/dsh-ghost-hive/lib/capacity-service.js'
 import { openExecutionStore } from '../plugin/dsh-ghost-hive/lib/execution-store.js'
 import { openWorktreeStore } from '../plugin/dsh-ghost-hive/lib/worktree-store.js'
@@ -262,6 +263,82 @@ function makeHarness(t, { realPlan = false, batchOnly = false, settings = false,
   }
 }
 
+
+for (const mode of ['rejected', 'missing-proof', 'unknown', 'replaced', 'changed', 'revoked', 'takeover', 'superseded', 'later-turn']) {
+  test('released question: ' + mode, async t => {
+    const h = makeHarness(t)
+    h.intakes.pop()
+    await h.capacityService.tick()
+    const initial = h.recordOf(7)
+    const session = h.sessions.get(initial.sessionId)
+    h.intakes[0].bodyExcerpt = BODY.replace('[ ]', '[x]')
+    git(initial.worktreePath, ['commit', '--allow-empty', '-m', 'candidate'])
+    h.finish(session)
+    if (mode === 'missing-proof') {
+      const args = { reference: 'acme-org/service-alpha#7', summary: 'done', evidence: [git(initial.worktreePath, ['rev-parse', 'HEAD'])] }
+      session.events.at(-2).data.message.content[0].text = 'HIVE-RESULT ' + JSON.stringify({ tool: 'hive_return_task_result', args })
+    }
+    const notices = []
+    const queue = []
+    const deps = {
+      executionStore: h.store, intakeStore: { getTakeover: () => h.intakes[0] },
+      reviewStore: { list: () => [] }, adjudicationStore: { list: () => [] },
+      taskReturn: { listReturns: async () => [], listPendingDecisions: () => [], returnResult: () => assert.fail() },
+      readEvents: async () => structuredClone(session.events), readQueue: async () => queue,
+      canActInSpace: () => true, selection: {},
+      agent: id => ({ status: 'idle', inject(message) {
+        assert.equal(id, session.id)
+        h.jobsControl.active = []
+        notices.push(message.id)
+        if (mode !== 'unknown') return { accepted: notices.length > 1 }
+      } }),
+    }
+    const resume = async () => h.capacityService.resumeManaged(undefined, missingEvidence(deps, await recoverResults(deps, true)))
+    // Keep background sync from releasing the seat during Git reads. Finish the job at injection.
+    h.jobsControl.active = [{ id: 'job-1', kind: 'bash', owner: session.id, status: 'running' }]
+    const firstReport = await recoverResults(deps, true)
+    assert.equal(h.recordOf(7).seats.at(-1).status, 'held')
+    await h.capacityService.resumeManaged(undefined, missingEvidence(deps, firstReport))
+    assert.equal(notices.length, 1)
+    const released = h.recordOf(7)
+    assert.equal(released.status, 'settled')
+    assert.equal(released.seats.at(-1).status, 'released')
+    assert.equal(released.deliveries.at(-1).endKind, 'completed')
+    if (mode === 'unknown') {
+      await resume()
+      queue.push({ id: notices[0], placement: 'context' })
+    }
+    if (mode === 'changed') git(initial.worktreePath, ['commit', '--allow-empty', '-m', 'intervention'])
+    if (mode === 'takeover') h.intakes[0].id = 'different'
+    if (mode === 'revoked') h.intakes[0].startIntent.revoked = true
+    if (mode === 'superseded') h.store.update(initial.id, next => {
+      next.deliveries.at(-1).superseded = { at: new Date().toISOString(), byRevision: 2, reason: '要求已变更' }
+    })
+    if (mode === 'later-turn') {
+      await h.sessionController.prompt({ sessionId: session.id, requestId: 'human', content: [] })
+      h.finish(session)
+    }
+    if (mode === 'replaced') h.store.update(initial.id, next => {
+      next.deliveries.push({ ...next.deliveries.at(-1), id: 'other' })
+    })
+    await resume()
+    await resume()
+    const retry = mode === 'rejected' || mode === 'missing-proof'
+    assert.equal(notices.length, retry ? 2 : 1)
+    assert.equal(new Set(notices).size, 1)
+    if (retry || mode === 'unknown') assert.equal(h.recordOf(7).resultQuestions.task.status, 'confirmed')
+    if (mode === 'superseded') {
+      // Normal backfill starts the replacement. It must not inherit the old question.
+      assert.deepEqual(h.recordOf(7).seats[0], released.seats[0])
+      assert.equal(h.prompted.length, 2)
+      assert.notEqual(h.prompted[1].requestId, released.seats[0].deliveryId)
+      assert.equal(h.recordOf(7).seats[1].deliveryId, h.prompted[1].requestId)
+    } else {
+      assert.deepEqual(h.recordOf(7).seats, released.seats)
+      assert.equal(h.prompted.length, mode === 'later-turn' ? 2 : 1)
+    }
+  })
+}
 
 for (const mode of ['interrupted', 'legacy', 'aborted', 'board-stop', 'missing', 'user-turn', 'old-stop', 'waiting']) {
   test('managed recovery on real Git worktree: ' + mode, async t => {
