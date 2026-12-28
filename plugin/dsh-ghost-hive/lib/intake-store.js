@@ -401,6 +401,7 @@ export function openIntakeStore(filePath, { beforeWrite } = {}) {
     return {
       ready,
       readyAt: ready ? (previous?.ready === true && previous.readyAt ? previous.readyAt : now) : null,
+      ...(queue.after || previous?.after ? { after: queue.after ?? previous.after } : {}),
       blockers: [...(queue.blockers ?? [])],
       manualPriority,
       unlockCount,
@@ -638,7 +639,7 @@ export function openIntakeStore(filePath, { beforeWrite } = {}) {
     const userSeq = Number.isSafeInteger(source.userSeq) ? source.userSeq : null
     const turnSeq = Number.isSafeInteger(source.turnSeq) ? source.turnSeq : null
     const turn = Number.isSafeInteger(source.turn) ? source.turn : null
-    return userSeq === null ? null : { userSeq, turnSeq, turn }
+    return userSeq === null ? null : { userSeq, turnSeq, turn, ...(source.managerProof ? { managerProof: source.managerProof } : {}) }
   }
 
   /** Upsert one intake into a cloned document. Commit-time main-session invariant applies to every record. */
@@ -742,6 +743,23 @@ export function openIntakeStore(filePath, { beforeWrite } = {}) {
   }
 
   return {
+    refreshManagerOrder(isPassed) {
+      let next
+      for (const [index, item] of document.intakes.entries()) {
+        if (!item.queue?.after || item.scope?.state === 'cancelled') continue
+        const wait = `等待 ${item.queue.after} 成功交付并通过独立审查`
+        const passed = isPassed(item)
+        const waiting = item.queue.blockers.includes(wait)
+        if ((waiting && passed) || (!waiting && !passed)) {
+          next ??= structuredClone(document)
+          const q = next.intakes[index].queue
+          q.blockers = passed ? q.blockers.filter(message => message !== wait) : [...q.blockers, wait]
+          q.ready = passed && q.blockers.length === 0 && !item.hold?.active && item.issueState === 'OPEN'
+          q.readyAt = q.ready ? new Date().toISOString() : null
+        }
+      }
+      if (next) commit(next)
+    },
     listTakeovers() {
       return structuredClone(document.intakes)
     },

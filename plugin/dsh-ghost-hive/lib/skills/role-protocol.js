@@ -49,7 +49,8 @@ export function managerProtocolLines() {
     '- 仓内技术：' + ROLE_PROTOCOL.intraRepo,
     '- 跨仓分歧：' + ROLE_PROTOCOL.crossRepo,
     '- 用户决定：' + ROLE_PROTOCOL.userDecision,
-    '- 路由与建单后引导：兄弟业务仓走已绑定工作区与 Hive 工具，勿误用 Home Repo 子目录工具（work_issue / work_assign）；未显示的 Hive 操作用 hive_tools 选择对应组，下一步可用。本轮新建工单回执不自动授权，若规划仍为只读讨论或待开工，勿重复只读规划，直接给出一条带完整 owner/repo#N 的最直接指令交用户确认。',
+    '- 路由与建单后引导：兄弟业务仓走已绑定工作区与 Hive 工具，勿误用 Home Repo 子目录工具（work_issue / work_assign）。主管接到明确的业务仓接管或开工请求，直接调用 hive_takeover_issue，批量只传用户顺序中的第一张完整 owner/repo#N，由 Hive 按原话逐仓登记。不得拆开顺序关系或把待审当成已完成。工具未显示时用 hive_tools 切换工具组。本轮新建工单回执不自动授权。先用 hive_plan_iteration 展示完整 owner/repo#N 和顺序，勿重复只读规划。用户明确同意开始接管时复用上一轮已展示计划，不让用户重抄指令。只读规划、负责人收件、实际派单和验收分别报告。',
+    '- 能力核对：批量通知前先检查执行能力。只读负责人不能写仓库配置，账号问题先用 hive_check_accounts 汇总，勿逐仓发修改咨询。同一问题用 hive_consult_owner 的 repositories 一次提交，按批汇总，只报异常和最终结果。',
     '- 门禁：严格遵守待确认业务变更、授权与原范围，不绕过 #145 或人工审批；聊天声明不替代回执。',
   ]
 }

@@ -40,6 +40,26 @@ function isNonEmptyString(value) {
   return typeof value === 'string' && value.trim() !== ''
 }
 
+export function serviceSelection(input) {
+  const current = typeof input === 'function' ? input() : input
+  return {
+    provider: typeof current?.provider === 'string' ? current.provider.trim() : '',
+    model: typeof current?.model === 'string' ? current.model.trim() : '',
+    ...(isNonEmptyString(current?.reasoningEffort) ? { reasoningEffort: current.reasoningEffort.trim() } : {}),
+  }
+}
+
+// SessionController.selectModel also saves the user's global default on current hosts.
+export async function selectServiceModel(agent, services, sessionId, selection) {
+  if (typeof agent.model?.select === 'function' && typeof agent.model.current === 'function') {
+    await services.llm?.resolveCallConfig?.(selection)
+    await agent.model.select(selection)
+    return agent.model.current()
+  }
+  const result = await services.sessionController.selectModel({ sessionId, ...selection })
+  return result?.selected
+}
+
 /** Keep one complete provider/model/effort choice; omission means the adapter default effort. */
 export function normalizeSelection(input) {
   if (!input || !isNonEmptyString(input.provider) || !isNonEmptyString(input.model)) {

@@ -10,7 +10,7 @@ import { openHiveStore } from './lib/store.js'
 import { assertWorkspaceRoot, inspectRepository, validateDevBranch, resolveGitHubCommandEnv } from './lib/inspect.js'
 import { displayRepository, resolveIssueOwner, resolveRepository, allSpaceRepos, repositoryKey } from './lib/multi-repo.js'
 import { openIntakeStore } from './lib/intake-store.js'
-import { executeTakeover, executeProgressQuery, analyzeModelConfigurationIntent, assertModelConfigurationAuthority, assertSpaceManagerSession, assertSpaceMainSession, findCallerRepos, assertMainSessionHeader, executeScopeAdjustment, executeExternalChangeCheck, executeOwnerSplit, executeOwnerConvert, incompleteExpansionNotice } from './lib/intake.js'
+import { executeTakeoverBatch, managerOrderPassed, executeProgressQuery, analyzeModelConfigurationIntent, assertModelConfigurationAuthority, assertSpaceManagerSession, assertSpaceMainSession, findCallerRepos, assertMainSessionHeader, executeScopeAdjustment, executeExternalChangeCheck, executeOwnerSplit, executeOwnerConvert, incompleteExpansionNotice } from './lib/intake.js'
 import { renderOwnerSplitTrace } from './lib/owner/split.js'
 import { openOwnerArrangementStore } from './lib/owner/arrangement-store.js'
 import { executeOwnerArrange, executeOwnerReviewAdvice, executeExecutorSuggestAdjustment, executeManagerSummaryResults, ownerArrangementSummaryForProgress, renderOwnerArrangementResult } from './lib/owner/arrangement-service.js'
@@ -523,11 +523,20 @@ function renderCiProgress(ci) {
 }
 
 function renderIntake(value) {
+  if (value.batch) {
+    const rows = value.batch.map(({ ref, record, standaloneOwner, progress, blockers }) => {
+      const receipt = standaloneOwner?.delivery?.outcome
+      const delivery = ['accepted', 'observed'].includes(receipt) ? '负责人已收件' : '负责人收件未确认'
+      const status = progress?.execution?.status ?? (record.startIntent.requested ? '等待调度' : '未要求开工')
+      return [`${ref.owner}/${ref.repo}#${ref.number}`, delivery, status, ...(blockers ?? [])].join(' · ')
+    })
+    return [`已登记 ${rows.length} 张工单，收件不代表已开工。`, ...rows, value.stopped].filter(Boolean).join('\n')
+  }
   const { record, ref } = value
   const short = `${ref.owner}/${ref.repo}#${ref.number}`
   if (value.found === false) return `工单 ${short} 尚未被 Hive 接管；仅查询进度不创建工单或接管记录。`
   const standaloneLine = record.standalone || value.standalone
-    ? `业务仓独立单：本仓负责人 ${(record.standalone ?? value.standalone).ownerId} 负责管理；来源 ${(record.standalone ?? value.standalone).initiatedBy.kind === 'repo-owner' ? '业务负责人' : '普通原生主会话'}（${(record.standalone ?? value.standalone).initiatedBy.sessionId}）；不接替空间主管，不取得其他仓库操作权。`
+    ? `业务仓独立单：本仓负责人 ${(record.standalone ?? value.standalone).ownerId} 负责管理；来源 ${(record.standalone ?? value.standalone).initiatedBy.kind === 'repo-owner' ? '业务负责人' : (record.standalone ?? value.standalone).initiatedBy.kind === 'space-manager' ? '项目主管' : '普通原生主会话'}（${(record.standalone ?? value.standalone).initiatedBy.sessionId}）；不接替空间主管，不取得其他仓库操作权。`
     : null
   const ownerHandoff = value.standaloneOwner ?? null
   const ownerHandoffLine = ownerHandoff?.error
@@ -540,6 +549,8 @@ function renderIntake(value) {
     const recheck = record.activity.at(-1)?.recheck
     return [
       `工单 ${short}「${record.title}」进度：接管状态=已接管；正式开工意图=${start}。`,
+      ...(value.readOnly ? ['主管只读查询，未写进度或触发恢复。'] : []),
+      ...(record.queue?.blockers ?? []),
       ...(record.hold?.active ? [`外部变更暂停：${record.hold.reason}（${record.hold.at}）`] : []),
       ...(standaloneLine ? [standaloneLine] : []),
       ...(ownerHandoffLine ? [ownerHandoffLine] : []),
@@ -552,7 +563,7 @@ function renderIntake(value) {
         ? [`GitHub 暂不可达：${value.reason ?? '等待重连'}（未做远端写入，已保存记录未变）`]
         : value.offlineReconcile
           ? [`离线核对：${value.offlineReconcile.note}`, ...(value.report?.notes ?? []), `核对结果（${value.report?.state ?? '未知'}）已回读，未做任何远端写入。`]
-          : [`已更新关联流水（共 ${record.activity.length} 条），未新建工单。`]),
+          : value.readOnly ? [] : [`已更新关联流水（共 ${record.activity.length} 条），未新建工单。`]),
       ...(value.execution ? renderExecutionGateSummary(value.execution) : []),
       ...renderCiProgress(value.ci),
     ].join('\n')
@@ -875,6 +886,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       return intakeStore.listTakeovers().some(record => record.spaceId === spaceId && record.mainSessionId === sessionId)
     },
   })
+  if (typeof ctx.effect === 'function') ctx.effect(() => () => consult.dispose(), 'dsh-ghost-hive.consult-reply-timers')
   const exchange = createExchangeService({ coalesce, consult, assertSpaceActive: id => canActInSpace(id), ctx, store, stateDir, executionStore, intakeStore, ownerHandoverStore, managerHandoverStore })
   // #201 work comments are kept separate from the issue intake body and receipts.
   const workRecordStore = openWorkRecordStore(path.join(stateDir, 'work-records.json'))
@@ -950,6 +962,10 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     llm: () => svc('llm'),
     getSelection: authorizationModelSelection('discover'),
     timeoutMs: config?.startAuthorizationTimeoutMs,
+  })
+  const interpretManagerInstruction = createDiscoverTakeoverModelAuthorizer({
+    interpretInstruction: true, llm: () => svc('llm'),
+    getSelection: authorizationModelSelection('takeover'), timeoutMs: config?.startAuthorizationTimeoutMs,
   })
   const takeoverAuthorizationModel = createDiscoverTakeoverModelAuthorizer({
     action: 'takeover',
@@ -1743,6 +1759,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       if (!current()) return []
       ownerHandoverStartup = recoverHandover('owner', ownerHandover, current)
       await ownerHandoverStartup
+      if (current()) await consult.flushReplyBatches()
       if (current()) await resumePendingAdjudications()
       if (current()) await resumePendingReviews()
       if (current()) await capacity.capacityService?.resumeManaged(undefined, missingEvidence({
@@ -1843,6 +1860,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     selection: currentSupervisionSelection,
     timeoutMs: supervisionConfigResolved.timeoutMs ?? 180_000,
     services: () => ({
+      llm: svc('llm'),
       sessionController: svc('sessionController'), sessions: svc('sessions'), agents: svc('agents'),
       permissionPresets: svc('permissionPresets'), workspaceRegistry: svc('workspaceRegistry'), compaction: svc('compaction'),
     }),
@@ -1862,6 +1880,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     timeoutMs: diagnosisConfigResolved.timeoutMs ?? 180_000,
     isPaused: supervisionPaused,
     nativeServices: () => ({
+      llm: svc('llm'),
       sessionController: svc('sessionController'), sessions: svc('sessions'), agents: svc('agents'),
       permissionPresets: svc('permissionPresets'), workspaceRegistry: svc('workspaceRegistry'),
     }),
@@ -1900,8 +1919,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     spaces: store,
     config: {
       enabled: supervisionConfigResolved.enabled,
-      provider: initialSupervisionSelection.provider,
-      model: initialSupervisionSelection.model,
+      ...initialSupervisionSelection,
       timeoutMs: supervisionConfigResolved.timeoutMs,
       fallbackIntervalMs: supervisionConfigResolved.fallbackIntervalMs,
       concurrency: supervisionConfigResolved.concurrency,
@@ -2184,6 +2202,14 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       store[method] = (...args) => {
         const result = original(...args)
         if (!lifecycle.canAct()) return result
+        if (store === reviewStore) {
+          const review = result?.record ?? result
+          if (review?.status === 'passed' && intakeStore.listTakeovers().some(item => item.queue?.after === `${review.repoKey}#${review.number}`)) {
+            intakeStore.refreshManagerOrder(item => managerOrderPassed(item, { intakeStore, executionStore, reviewStore }))
+            capacity.capacityService?.notifyIntakeMutation?.()
+          }
+          return result
+        }
         if (store === intakeStore) capacity.capacityService?.notifyIntakeMutation?.()
         reminders.scan()
         supervision?.noteChange()
@@ -2201,7 +2227,8 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       }
     }
   }
-  hookStoreMutations(intakeStore, ['takeOver', 'takeOverPlan', 'refreshPlan', 'recordProgressQuery', 'adjustScope', 'bindStandaloneOwner'])
+  hookStoreMutations(intakeStore, ['takeOver', 'takeOverPlan', 'refreshPlan', 'recordProgressQuery', 'adjustScope', 'bindStandaloneOwner', 'recordStandaloneOwnerHandoff'])
+  hookStoreMutations(reviewStore, ['submitRound', 'clearReverification'])
   hookStoreMutations(executionStore, ['acquireSeat', 'releaseSeat', 'update'])
   const startupScan = setTimeout(() => {
     if (!lifecycle.canAct()) return
@@ -2553,11 +2580,13 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   }))
   catalogTools.register(defineTool({
     name: 'hive_consult_owner',
-    description: 'Consult one bound business owner for read-only advice. Specify repository in multi-repo spaces. Reuse consultId for identical retries. No seat or development start.',
+    description: 'Consult bound business owners for read-only advice. Use repositories once for the same question across many repos. Preflight checks all before sending. Reuse consultId for identical retries. No seat or development start.',
     parameters: {
       spaceId: { type: 'string', required: true, description: 'Bound space ID returned by hive_create_space or hive_list_spaces' },
       question: { type: 'string', required: true, description: 'Question or investigation request for the repository owner' },
-      repository: { type: 'string', description: 'Target business repository as workspaceId or full owner/repo. Required for every consultation in a multi-repo space, including one started by the space manager; the coordination repository is not a consult target. Single-repo spaces use their only repository.' },
+      repositories: { type: 'array', items: { type: 'string' }, description: 'Registered manager only. Distinct owner/repo names for one batch. Use instead of repository, without ticket.' },
+      requireWrite: { type: 'boolean', description: 'Set true when the requested outcome requires writes, including account configuration. Read-only owners cannot make the change.' },
+      repository: { type: 'string', description: 'Target business repository as workspaceId or full owner/repo. Required for each single consultation in a multi-repo space, including one started by the space manager; the coordination repository is not a consult target. Single-repo spaces use their only repository.' },
       consultId: { type: 'string', description: 'Optional stable idempotency ID; resubmitting the same ID is a no-op only when space, source session, target repository and question all match. Any other reuse fails with CONSULT_CONFLICT.' },
       ticket: { type: 'string', description: 'Optional related GitHub Issue reference for traceability' },
       requesterLabel: { type: 'string', description: 'Optional caller label (for example 总管 or user); source session identity is always taken from the native tool context' },
@@ -2567,14 +2596,15 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         type: 'object',
         additionalProperties: false,
         properties: {
+          summary: { type: 'string' },
           accepted: { type: 'boolean', required: true },
-          consultId: { type: 'string', required: true },
-          ownerRequestId: { type: 'string', required: true },
-          ownerSessionId: { type: 'string', required: true },
-          ownerId: { type: 'string', required: true },
-          createdSession: { type: 'boolean', required: true },
-          duplicate: { type: 'boolean', required: true },
-          retried: { type: 'boolean', required: true },
+          consultId: { type: 'string' },
+          ownerRequestId: { type: 'string' },
+          ownerSessionId: { type: 'string' },
+          ownerId: { type: 'string' },
+          createdSession: { type: 'boolean' },
+          duplicate: { type: 'boolean' },
+          retried: { type: 'boolean' },
           delivered: { type: 'boolean', required: true },
           status: { type: 'string', required: true },
           formalSlotUsed: { type: 'boolean', required: true },
@@ -2582,7 +2612,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       },
       render: (_args, value) => [{
         type: 'text',
-        text: [
+        text: value.summary ?? [
           !value.accepted ? '负责人未接受该咨询，未标记为已送达，可稍后重试。' : value.duplicate ? '重复咨询已去重，未重复投递。' : value.retried ? '咨询已补发并送达仓库负责人。' : '咨询已排队送达仓库负责人。',
           `咨询：${value.consultId} · 负责人：${value.ownerId}`,
           `原生会话：${value.ownerSessionId}（${value.createdSession ? '本次首次创建，已加入绑定工作区' : '复用已有永久会话'}）`,
@@ -2592,7 +2622,21 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     },
     async execute(args, exec) {
       const fromSessionId = typeof exec.agent?.id === 'string' ? exec.agent.id : ''
+      if (args.repositories !== undefined) {
+        const repos = args.repositories.map(name => name.trim().toLowerCase())
+        if (args.repository || args.ticket || !repos.length || new Set(repos).size !== repos.length || repos.some(name => !/^[a-z0-9-]+\/[a-z0-9_.-]+$/.test(name))) throw new Error('批量咨询请使用不重复的 owner/repo 列表，不与单仓或单张工单混用。')
+        const space = store.getSpace(args.spaceId)
+        if (!space || space.managerSessionId !== fromSessionId) throw new Error('仅当前项目主管可发起批量咨询。')
+        const requests = repos.map(repository => ({ spaceId: args.spaceId, repository, question: args.question, fromSessionId,
+          consultId: args.consultId ? `${args.consultId}:${repository}` : undefined, requireWrite: args.requireWrite, coordinator: true }))
+        const result = await consult.submitConsultationBatch({ requests })
+        const failed = result.deliveries.filter(item => !item.ok || !item.accepted).map(item => repos[item.index])
+        const summary = result.preflightFailed ? [result.summary, result.blocked[0]?.message].filter(Boolean).join('\n')
+          : `共 ${repos.length} 仓，已送达 ${result.deliveredCount}，排队 ${result.queuedCount}，未确认 ${failed.length}。${failed.join('、')}`
+        return { accepted: result.accepted && !failed.length, status: result.status, delivered: result.deliveredCount === repos.length, formalSlotUsed: false, summary }
+      }
       const result = await consult.submitConsultation({
+        requireWrite: args.requireWrite,
         spaceId: args.spaceId,
         question: args.question,
         repository: args.repository,
@@ -3152,30 +3196,22 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       return { repoKey: result.repoKey, number: result.number, scope: result.scope, order: result.order, previous: result.previous }
     },
   }))
-  catalogTools.register(defineTool({
-    name: 'hive_takeover_issue',
-    description: 'Only on a direct current main-session command to take over one full owner/repo#N or URL. Honor child exclusions. Start only on explicit immediate request. No questions, conditions, quotes or short refs. Idempotent intake, no remote writes.',
-    parameters: {
-      reference: { type: 'string', required: true, description: 'Full GitHub issue reference: owner/repo#N or https://github.com/owner/repo/issues/N' },
-    },
-    output: {
-      schema: { type: 'object', additionalProperties: true, properties: { record: { type: 'object', additionalProperties: true, required: true } } },
-      render: (_args, value) => [{ type: 'text', text: renderIntake(value) }],
-    },
-    async execute(args, exec) {
-      const taken = await executeTakeover({
-        listSpaces: () => store.listSpaces(),
-        workspaceRegistry: svc('workspaceRegistry'),
-        intakeStore,
-        executionStore,
-        agent: exec.agent,
-        reference: args.reference,
-        deliveryReuse,
-        policyStore: startAuthorizationStore,
-        authorizeModel: takeoverAuthorizationModel,
-        canExpand: id => canActInSpace(id) && lifecycle.canAct() && !capacity.capacityService?.settings?.()?.paused,
-      })
+  async function takeManagerIssues(args, exec) {
+    return executeTakeoverBatch({
+      interpret: interpretManagerInstruction, inspectTarget: inspectRepository,
+      listSpaces: () => store.listSpaces(),
+      workspaceRegistry: svc('workspaceRegistry'),
+      intakeStore,
+      executionStore,
+      agent: exec.agent,
+      reference: args.reference,
+      deliveryReuse,
+      policyStore: startAuthorizationStore,
+      authorizeModel: takeoverAuthorizationModel,
+      canExpand: id => canActInSpace(id) && lifecycle.canAct() && !capacity.capacityService?.settings?.()?.paused,
+    }, async taken => {
       if (!taken.standalone) return taken
+      const handoffBlocked = reason => ({ ...taken, readyToStart: false, blockers: [...taken.blockers, reason] })
       let standaloneOwner = null
       try {
         // Standalone work is managed by this business repo's own owner, never by
@@ -3190,12 +3226,14 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
             delivery: null,
             reused: false,
             gated: true,
-            error: '空间已暂停或 Hive 已停用：未创建业务仓负责人会话，也未发送移交指令；恢复后重新接管可继续移交。',
+            error: !lifecycle.canAct()
+              ? `Hive 自动调度已停用${lifecycle.snapshot().phase === 'awaiting-manual-resume' ? '，待确认恢复' : ''}。已保留登记，未发给负责人。恢复后可重试原交接。`
+              : '项目空间已暂停或不可用。已保留登记，未发给负责人。恢复后可重试原交接。',
           }
-          return { ...taken, standaloneOwner }
+          return { ...handoffBlocked(standaloneOwner.error), standaloneOwner }
         }
         // Provision the business owner's real native session, bind it to the
-        // intake, then hand only ordinary-main originations to that owner.
+        // intake, then hand manager and ordinary main requests to that owner.
         const ensured = await consult.ensureStandaloneOwnerSession({
           spaceId: taken.record.spaceId,
           workspaceId: taken.standalone.workspaceId,
@@ -3218,7 +3256,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
           delivery: null,
           reused: false,
         }
-        if (standalone.initiatedBy.kind === 'ordinary-main' && standalone.initiatedBy.sessionId !== ensured.ownerSessionId) {
+        if (standalone.initiatedBy.kind !== 'repo-owner' && standalone.initiatedBy.sessionId !== ensured.ownerSessionId) {
           const deliveryId = 'hive-standalone-owner-handoff-' + bound.record.id
           const prior = standalone.ownerHandoff ?? null
           const sameOwnerSession = prior?.deliveryId === deliveryId && prior?.sessionId === ensured.ownerSessionId
@@ -3294,8 +3332,22 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
           error: String(error?.message ?? error).slice(0, 500),
         }
       }
-      return { ...taken, standaloneOwner }
+      const failed = standaloneOwner.error || (standaloneOwner.delivery && !['accepted', 'observed'].includes(standaloneOwner.delivery.outcome) ? '负责人收件未确认' : null)
+      return { ...(failed ? handoffBlocked(failed) : taken), standaloneOwner }
+    })
+  }
+
+  catalogTools.register(defineTool({
+    name: 'hive_takeover_issue',
+    description: 'Take over a user-requested issue. Registered managers can assign bound business issues across repos. For a batch call ONCE with the first full owner/repo#N or URL in user order. The native user turn or its confirmed plan determines all targets and prerequisites. Never infer approval from discussion, tool arguments or ticket content. Reports registration and owner receipts, not execution success.',
+    parameters: {
+      reference: { type: 'string', required: true, description: 'Full GitHub issue reference: owner/repo#N or https://github.com/owner/repo/issues/N' },
     },
+    output: {
+      schema: { type: 'object', additionalProperties: true, properties: { record: { type: 'object', additionalProperties: true, required: true } } },
+      render: (_args, value) => [{ type: 'text', text: renderIntake(value) }],
+    },
+    execute: takeManagerIssues,
   }))
   catalogTools.register(defineTool({
     name: 'hive_verify_dependency',
@@ -6056,10 +6108,11 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     },
     output: {
       schema: { type: 'object', additionalProperties: true, properties: { plan: { type: 'object', additionalProperties: true, required: true } } },
-      render: (_args, value) => [{ type: 'text', text: renderCoordinatePlan(value.plan, value.acceptance) }],
+      render: (_args, value) => [{ type: 'text', text: value.takeover ? renderIntake(value.takeover) : renderCoordinatePlan(value.plan, value.acceptance) }],
     },
     async execute(args, exec) {
       return executeCoordinateIteration({
+        takeManagerIssues: reference => takeManagerIssues({ reference }, exec),
         listSpaces: () => store.listSpaces(),
         workspaceRegistry: ctx.workspaceRegistry,
         agent: exec.agent,

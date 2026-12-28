@@ -52,7 +52,7 @@ function timelineAgent(id, cwd, text) {
   }
 }
 
-async function bootRealApply(t, { ownerSession = false, disabled = false, spaceName = 'Multi' } = {}) {
+async function bootRealApply(t, { manager = false, ownerSession = false, disabled = false, spaceName = 'Multi' } = {}) {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hive-standalone-apply-')))
   const disposers = []
   t.after(() => {
@@ -101,6 +101,7 @@ async function bootRealApply(t, { ownerSession = false, disabled = false, spaceN
   const ghScript = [
     "const fs = require('node:fs'); const path = require('node:path');",
     'const args = process.argv.slice(2);',
+    "if (args[0] === 'api' && args.includes('user')) { console.log('alice'); process.exit(0) }",
     "if (args[0] === 'issue' && args[1] === 'view') {",
     '  const file = path.join(process.env.FAKE_GH_DIR, String(args[2]) + ".json");',
     '  if (!fs.existsSync(file)) { process.stderr.write("missing fake issue " + file + "\\n"); process.exit(1); }',
@@ -127,6 +128,10 @@ async function bootRealApply(t, { ownerSession = false, disabled = false, spaceN
   spaces.enableMultiRepo({ spaceId: created.id, workspace: { id: 'ws-coord', title: 'coord', path: coordDir }, repoFacts: facts(coordDir, 'coord') })
   spaces.bindWorkspace({ spaceId: created.id, workspace: { id: 'ws-biz', title: 'alpha', path: bizDir }, repoFacts: facts(bizDir, 'alpha') })
   if (ownerSession) spaces.setOwnerSession({ spaceId: created.id, workspaceId: 'ws-biz', sessionId: 'session-owner' })
+  if (manager) {
+    spaces.setManagerSession({ spaceId: created.id, sessionId: 'session-coordinator' })
+    git(bizDir, ['remote', 'add', 'origin', 'https://github.com/acme-org/alpha.git'])
+  }
   const space = spaces.getSpace(created.id)
   const rows = new Map([
     ['ws-coord', { id: 'ws-coord', title: 'coord', path: coordDir, sessionIds: ['session-coordinator'] }],
@@ -548,4 +553,31 @@ test('real apply: standalone recovery rechecks business repo scene and never bor
   await assert.rejects(h.tool('hive_recover_issue_execution').execute({ reference: 'acme-org/alpha#30', action: 'redispatch' }, h.execOf(h.agent('session-owner', h.bizDir, '检查 acme-org/alpha#30 现场并明确重投'))), error => error.code === 'STANDALONE_REMOTE_MISMATCH')
   assert.deepEqual(h.executionStore.getById(acquired.record.id), beforeMismatch, 'failed scene redispatch must not release or deliver')
   assert.equal(h.prompts.length, promptBaseline)
+})
+
+test('real apply: registered manager hands off to the business owner once, then reads status', async t => {
+  const h = await bootRealApply(t, { manager: true })
+  h.setIssue(24, { title: 'Cross-repo assignment' })
+  const manager = h.agent('session-coordinator', h.coordDir, '接管 acme-org/alpha#24 并开工')
+  const args = { reference: 'acme-org/alpha#24' }
+  const take = () => h.tool('hive_takeover_issue').execute(args, h.execOf(manager))
+  const first = await take()
+  assert.equal(first.standaloneOwner.delivery.outcome, 'accepted')
+  assert.equal(first.readyToStart, true, JSON.stringify(first.blockers))
+  assert.equal(first.record.startIntent.requested, true)
+  assert.equal((await take()).standaloneOwner.reused, true)
+  assert.equal(h.prompts.filter(p => p.requestId === 'hive-standalone-owner-handoff-' + first.record.id).length, 1)
+  const status = await h.tool('hive_query_issue_progress').execute(args, h.execOf(manager))
+  assert.equal(status.found, true)
+  assert.equal(status.record.id, first.record.id)
+})
+
+test('manager tool preflights account writes before creating an owner or sending a message', async t => {
+  const h = await bootRealApply(t, { manager: true })
+  const manager = h.agent('session-coordinator', h.coordDir, '固定 GitHub 账号')
+  const result = await h.tool('hive_consult_owner').execute({ spaceId: h.space.id, repositories: ['acme-org/alpha'], question: '请将 GitHub 账号固定为 fixture' }, h.execOf(manager))
+  assert.equal(result.status, 'preflight-blocked')
+  assert.match(result.summary, /hive-configure-gh-account/)
+  assert.equal(h.creates.length, 0)
+  assert.equal(h.prompts.length, 0)
 })

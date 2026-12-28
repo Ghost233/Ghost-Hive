@@ -1,0 +1,130 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import path from 'node:path'
+import { createStartHost } from './host-fixture.mjs'
+import { openIntakeStore } from '../../plugin/dsh-ghost-hive/lib/intake-store.js'
+import { executeTakeover, managerOrderPassed } from '../../plugin/dsh-ghost-hive/lib/intake.js'
+import { verifyStartSource } from '../../plugin/dsh-ghost-hive/lib/start/source.js'
+
+const ordered = '让 Hive 对应仓库负责人按顺序接管并开工 acme/repo#24 和 acme/go#531。'
+async function fixture(t, text = ordered) {
+  const reviewStore = { getLatestByIssue: () => h.review }
+  const h = createStartHost(t, { mode: 'full', reviewStore })
+  const { space, registry, controller } = h
+  const coord = path.join(h.root, 'coord')
+  const go = path.join(h.root, 'go')
+  fs.mkdirSync(coord)
+  execFileSync('git', ['clone', '--quiet', h.repoPath, go])
+  execFileSync('git', ['-C', go, 'remote', 'set-url', 'origin', 'https://github.com/acme/go.git'])
+  execFileSync('git', ['-C', h.repoPath, 'remote', 'add', 'origin', space.repo.remote.url])
+  const primary = await registry.create(coord, 'coord')
+  await primary.attachSession('session-user')
+  const business = await registry.create(h.repoPath, 'repo')
+  const second = await registry.create(go, 'go')
+  space.repo.workspaceId = business.id
+  space.multiRepoMode = true
+  space.managerSessionId = 'session-user'
+  space.coordinationRepo = { workspaceId: primary.id, workspacePath: coord, remote: { host: 'github.com', owner: 'acme', repo: 'coord' } }
+  space.businessRepos = [space.repo, { ...space.repo, workspacePath: go, workspaceId: second.id, owner: { id: 'owner-2' }, remote: { host: 'github.com', owner: 'acme', repo: 'go', url: 'https://github.com/acme/go.git' } }]
+  const file = path.join(h.stateDir, 'intakes.json')
+  const intakeStore = openIntakeStore(file)
+  Object.assign(h.intakeStore, intakeStore)
+  h.setSource(text)
+  const events = controller.sessions.get('session-user').events
+  const agent = { session: { id: 'session-user', header: { cwd: coord }, readEvents: async () => events } }
+  const args = { listSpaces: () => [space], workspaceRegistry: registry, agent, intakeStore, reference: 'acme/repo#24',
+    readIssue: async ({ ref }) => ({ ...ref, state: 'OPEN', labels: [], title: 'Issue ' + ref.number, bodyExcerpt: 'fix', updatedAt: new Date().toISOString() }) }
+  return { h, args, events, file }
+}
+
+test('native manager turn registers both issues but creates only the first execution worktree', async t => {
+  const { h, args, file, events } = await fixture(t)
+  const result = await executeTakeover(args)
+  assert.equal(result.batch?.length, 2, result.stopped)
+  const [first, next] = openIntakeStore(file).listTakeovers()
+  assert.equal(first.queue.ready, true)
+  assert.equal(next.queue.ready, false)
+  assert.equal(next.queue.after, 'github.com/acme/repo#24')
+  const proof = await verifyStartSource(next, { readEvents: async () => events })
+  assert.equal(proof.ok, true, proof.reason)
+  assert.deepEqual((await h.capacityService.tick()).granted, [], 'registration without an owner receipt cannot dispatch')
+  for (const record of [first, next]) {
+    const { ownerId } = record.standalone
+    const ownerSessionId = 'session-' + ownerId
+    h.space.businessRepos.find(repo => repo.workspaceId === record.standalone.workspaceId).owner.sessionId = ownerSessionId
+    h.registry.get(record.standalone.workspaceId).sessionIds.push(ownerSessionId)
+    args.intakeStore.bindStandaloneOwner({ ref: record, ownerId, ownerSessionId })
+    args.intakeStore.recordStandaloneOwnerHandoff({ ref: record, receipt: { ownerId, sessionId: ownerSessionId, deliveryId: 'handoff-' + record.id, outcome: 'accepted', detail: null, attempts: 1 } })
+  }
+  const tick = await h.capacityService.tick()
+  assert.deepEqual(tick.granted, ['github.com/acme/repo#24'], JSON.stringify(tick.skipped))
+  assert.equal(h.controller.calls.prompted.length, 1, JSON.stringify({ tick, e: h.executionStore.getByIssue(first.repoKey, 24) }).slice(0, 1300))
+  assert.ok(fs.existsSync(h.executionStore.getByIssue(first.repoKey, 24).worktreePath))
+  assert.ok(!h.executionStore.getByIssue(next.repoKey, 531))
+  const execution = { id: 'exec', spaceId: first.spaceId, deliveries: [{ id: 'initial', status: 'observed', endKind: 'completed', endSeq: 7 }] }
+  const review = { executionId: execution.id, status: 'fix-requested' }
+  const passed = item => managerOrderPassed(item, { intakeStore: args.intakeStore, executionStore: { getByIssue: () => execution }, reviewStore: { getLatestByIssue: () => review } })
+  for (const [state, kind, expected] of [['fix-requested', 'completed', false], ['passed', 'aborted', false], ['passed', 'completed', true]]) {
+    review.status = state; execution.deliveries[0].endKind = kind
+    args.intakeStore.refreshManagerOrder(passed)
+    assert.equal(openIntakeStore(file).listTakeovers()[1].queue.ready, expected)
+  }
+  const real = h.executionStore.getByIssue(first.repoKey, 24)
+  h.review = { executionId: real.id, status: 'passed' }
+  const secondTick = await h.capacityService.tick()
+  // A completion-driven refill can already own the seat before tick() returns.
+  const deadline = Date.now() + 5000
+  while (h.executionStore.getByIssue(next.repoKey, 531)?.deliveries?.at(-1)?.status !== 'observed' && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 25))
+  }
+  assert.equal(h.controller.calls.prompted.length, 2, JSON.stringify(secondTick.results))
+  assert.ok(fs.existsSync(h.executionStore.getByIssue(next.repoKey, 531).worktreePath))
+})
+
+test('manager plan confirmation uses the previous completed visible plan and refuses a changed target', async t => {
+  const { args, events } = await fixture(t, '同意，开始接管')
+  await assert.rejects(executeTakeover(args), /接管/)
+  for (const event of events) event.seq += 5
+  events.unshift({ type: 'turn/start', seq: 0 },
+    { type: 'user/message', seq: 1, data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '先制定计划' }] } },
+    { type: 'tool/ptc-dispatch', seq: 2, data: { name: 'hive_plan_iteration', isError: false, arguments: { spaceId: 'space-1', references: ['acme/repo#24','acme/go#531'] } } },
+    { type: 'assistant/message', seq: 3, data: { message: { content: [{ type: 'text', text: '按顺序接管 acme/repo#24 和 acme/go#531 并开工' }] } } },
+    { type: 'turn/end', seq: 4, data: { reason: { kind: 'completed' } } })
+  const proposal = events.find(e => e.type === 'assistant/message').data.message.content[0]
+  const original = proposal.text
+  for (const negative of ['先不开工', '暂不开工', '不能开工', '只接管不开工', '未开工']) {
+    proposal.text = original.replace('并开工', negative)
+    await assert.rejects(executeTakeover(args), /未接管/)
+    assert.equal(args.intakeStore.listTakeovers().length, 0)
+  }
+  proposal.text = original
+  await assert.rejects(executeTakeover({ ...args, reference: 'acme/go#531' }), /首单/)
+  const result = await executeTakeover(args)
+  assert.equal(result.batch.length, 2)
+  assert.equal(result.batch[1].record.startIntent.requested, true)
+})
+
+test('model interpretation stays within native targets, survives replay and rejects revocation', async t => {
+  const { args, events } = await fixture(t, '麻烦把 acme/repo#24 这件事落实一下')
+  await assert.rejects(executeTakeover({ ...args, interpret: async () => ({ decision: 'uncertain' }) }))
+  const { record } = await executeTakeover({ ...args, interpret: async () => ({ decision: 'allow' }) })
+  const check = () => verifyStartSource(record, { readEvents: async () => events })
+  assert.equal((await check()).ok, true)
+  events.at(-1).data.reason.kind = 'aborted'
+  assert.equal((await check()).ok, false)
+})
+
+test('ordered clauses and unique bound suffixes do not require a fixed command', async t => {
+  const { args } = await fixture(t, '接管 acme/repo#24 并开工，完成后接管 acme/go#531 并开工')
+  const result = await executeTakeover(args)
+  assert.equal(result.batch[1].record.queue.after, 'github.com/acme/repo#24')
+  const { analyzeManagerInstruction } = await import('../../plugin/dsh-ghost-hive/lib/github-issue.js')
+  const names = ['org/sample-cf-edge', 'org/Sample-Backend-Go']
+  const text = '让对应的仓库负责人先做 cf-edge #24，完成后再做 Backend-Go #531。'
+  const parsed = analyzeManagerInstruction(text, names)
+  assert.equal(parsed.ordered, true)
+  assert.deepEqual(parsed.references.map(ref => ref.key), ['github.com/org/sample-cf-edge#24', 'github.com/org/sample-backend-go#531'])
+  assert.equal(analyzeManagerInstruction(text, [...names, 'org/other-cf-edge']), null)
+})

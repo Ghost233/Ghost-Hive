@@ -1,7 +1,7 @@
 import { allSpaceRepos, repositoryKey } from '../multi-repo.js'
 
 export const STANDALONE_VERSION = 1
-export const STANDALONE_INITIATORS = Object.freeze(['repo-owner', 'ordinary-main'])
+export const STANDALONE_INITIATORS = Object.freeze(['repo-owner', 'ordinary-main', 'space-manager'])
 export const STANDALONE_RESULT_AUDIENCES = Object.freeze(['repo-owner', 'origin-initiator'])
 export const STANDALONE_DELIVERY_OUTCOMES = Object.freeze(['accepted', 'observed', 'rejected', 'unknown', 'error', 'unavailable'])
 export const STANDALONE_HANDOFF_OUTCOMES = Object.freeze(['accepted', 'observed', 'rejected', 'unknown', 'error'])
@@ -38,7 +38,8 @@ export function directBusinessRepo(space, intake) {
   const repo = standaloneRepoOf(space, intake)
   if (!isBusinessRepo(space, repo) || meta.repoKey !== intake.repoKey || meta.workspaceId !== repo.workspaceId || meta.ownerId !== repo.owner?.id) return null
   const origin = meta.initiatedBy
-  if (!origin?.sessionId || origin.sessionId !== intake.takeover?.sessionId || origin.workspaceId !== repo.workspaceId) return null
+  if (!origin?.sessionId || origin.sessionId !== intake.takeover?.sessionId
+    || origin.workspaceId !== (origin.kind === 'space-manager' ? space.coordinationRepo.workspaceId : repo.workspaceId)) return null
   if (origin.kind === 'repo-owner' && origin.sessionId !== repo.owner.sessionId) return null
   return repo
 }
@@ -90,7 +91,7 @@ export function validateStandaloneMetadata(value, { repoKey = null } = {}) {
   if (!STANDALONE_INITIATORS.includes(value.initiatedBy.kind)) fail('initiator kind')
   if (!nonEmpty(value.initiatedBy.sessionId)) fail('initiator session')
   if (!nonEmpty(value.initiatedBy.workspaceId)) fail('initiator workspace')
-  if (value.initiatedBy.workspaceId !== value.workspaceId) fail('initiator workspace mismatch')
+  if ((value.initiatedBy.workspaceId === value.workspaceId) === (value.initiatedBy.kind === 'space-manager')) fail('initiator workspace mismatch')
   if (value.initiatedBy.kind === 'repo-owner' && value.initiatedBy.ownerId !== value.ownerId) fail('initiator owner')
   if (value.initiatedBy.kind !== 'repo-owner' && value.initiatedBy.ownerId !== undefined) fail('ordinary initiator owner')
   if (!nonEmpty(value.createdAt)) fail('createdAt')

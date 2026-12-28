@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import { allSpaceRepos, repositoryKey, displayRepository } from './multi-repo.js'
-import { parseIssueReference, readGitHubIssue, extractReferences, extractRelatedIssueReferences, hasImmediateStartIntent, readCurrentTurnUserText, readCurrentTurnUserEvidence, analyzeUserInstruction, parseConfirmationSkips } from './github-issue.js'
+import { parseIssueReference, readGitHubIssue, extractReferences, extractRelatedIssueReferences, hasImmediateStartIntent, readCurrentTurnUserText, readCurrentTurnUserEvidence, analyzeUserInstruction, analyzeManagerInstruction, parseConfirmationSkips } from './github-issue.js'
 import { parseDependencyConditions } from './artifact-dependency.js'
 import { assertMainSessionHeader, findCallerRepos } from './intake.js'
 import { managerPlanRoleGuidance, managerPlanRoleLines } from './manager/role-guidance.js'
@@ -238,13 +238,16 @@ function intakeRevoked(record, intakes) {
  * - start: the existing immediate-start rule.
  * Negated, conditional or discussion text changes nothing.
  */
-export function analyzePlanInstruction(text) {
+export function analyzePlanInstruction(text, boundRepos = []) {
   const raw = String(text ?? '')
   const clauses = clausesOf(raw)
   const directive = DIRECTIVE_RE.test(raw)
   const takeover = analyzeUserInstruction(raw)
+  const manager = analyzeManagerInstruction(raw, boundRepos)
   const confirmationSkips = parseConfirmationSkips(raw)
-  const baseReferences = directive ? extractReferences(raw) : (takeover.kind === 'takeover' ? takeover.references : [])
+  const baseReferences = directive
+    ? extractReferences(raw)
+    : (takeover.kind === 'takeover' ? takeover.references : (manager ? manager.references : []))
   const references = [...baseReferences]
   for (const skipRef of confirmationSkips) if (!references.some(ref => ref.key === skipRef.key)) references.push(skipRef)
   // Whole-sentence semantics first: questions, reported speech, conditionals and negations
@@ -260,11 +263,24 @@ export function analyzePlanInstruction(text) {
       for (const id of tokens) if (!confirmedBusinessChangeIds.includes(id)) confirmedBusinessChangeIds.push(id)
     }
   }
-  const handoffRequested = !ambientBlocked && clauses.some(clause => HANDOFF_CMD_RE.test(clause))
+  const managerSeqText = manager?.ordered
+    ? raw
+      .replace(/(?:完成后|做完后|结束后|搞定后)\s*再\s*(?=做|处理|接管|启动|执行|推进|开始)/g, '')
+      .replace(/然后\s*(?:再|接着|继续)?\s*(?=做|处理|接管|启动|执行|推进|开始)/g, '')
+      .replace(/(?:先|按(?:先后)?顺序|依序|依次|串行)([^。！？!?\n]{0,80}?)(?:再|然后)\s*(?=做|处理|接管|启动|执行|推进|开始)/g, '$1')
+    : raw
+  const managerNegBlocked = /不要|(?<!分)别|勿|无需|不用|拒绝|取消|先不|暂不|尚未|不复用|不确认|不批准|不交接/.test(raw)
+  const managerHandoff = Boolean(manager && !AMBIENT_RE.test(managerSeqText) && !managerNegBlocked)
+  const handoffRequested = (!ambientBlocked && clauses.some(clause => HANDOFF_CMD_RE.test(clause))) || managerHandoff
+  const quoteOrQuestionBlocked = /[""“”「」『』]|^\s*>|```|要不要|是否|能不能|可不可以|该不该|讨论/m.test(raw)
+  const startRequested = manager
+    ? manager.startRequested
+    : (!ambientBlocked && !quoteOrQuestionBlocked && hasImmediateStartIntent(raw))
   return {
     references,
     confirmationSkips,
-    startRequested: hasImmediateStartIntent(raw),
+    ordered: manager?.ordered ?? false,
+    startRequested,
     confirmedBusinessChangeIds,
     handoffRequested,
   }
@@ -1624,6 +1640,7 @@ export function renderCoordinatePlan(plan, acceptance = null) {
  * the reference list but can never mark anything started, confirmed or authorized.
  */
 export async function executeCoordinateIteration({
+  takeManagerIssues = null,
   listSpaces,
   workspaceRegistry,
   agent,
@@ -1639,8 +1656,7 @@ export async function executeCoordinateIteration({
   if (!Array.isArray(references)) throw new CoordinateError('INVALID_BATCH', '请提供至少一个完整工单引用（owner/repo#N 或完整 URL）。')
   const turnEvidence = await readCurrentTurnUserEvidence(agent)
   const userText = turnEvidence.text
-  const instruction = analyzePlanInstruction(userText)
-  const skipRefs = instruction.confirmationSkips ?? []
+  const skipRefs = parseConfirmationSkips(userText)
   if (references.length === 0 && skipRefs.length === 0) throw new CoordinateError('INVALID_BATCH', '请提供至少一个完整工单引用（owner/repo#N 或完整 URL）。')
   if (references.length > MAX_BATCH_ISSUES) throw new CoordinateError('INVALID_BATCH', `单次迭代计划最多 ${MAX_BATCH_ISSUES} 张工单。`)
   const space = listSpaces().find(item => item.id === spaceId)
@@ -1650,6 +1666,11 @@ export async function executeCoordinateIteration({
   if (!callerRepos.some(entry => entry.space.id === space.id)) {
     throw new CoordinateError('SPACE_ACCESS_DENIED', `当前会话不是空间「${space.name}」已登记原生工作区的成员，拒绝跨空间制定迭代计划。`)
   }
+  const repos = allSpaceRepos(space)
+  const boundRepos = repos
+    .filter(repo => repo?.remote?.owner && repo?.remote?.repo && (!repo.remote.host || repo.remote.host.toLowerCase() === 'github.com'))
+    .map(repo => `${repo.remote.owner}/${repo.remote.repo}`)
+  const instruction = analyzePlanInstruction(userText, boundRepos)
   const refs = []
   const seen = new Set()
   const hasUserTurnSource = Number.isSafeInteger(turnEvidence.userSeq)
@@ -1661,7 +1682,6 @@ export async function executeCoordinateIteration({
     refs.push(ref)
   }
   const intakes = intakeStore ? intakeStore.listTakeovers() : []
-  const repos = allSpaceRepos(space)
   const entries = []
   for (const ref of refs) {
     const repo = repos.find(item => repositoryKey(item) === ref.repoKey)
@@ -1694,6 +1714,19 @@ export async function executeCoordinateIteration({
     }
   }
   const result = { plan, userInstruction: instruction }
+  // A manager order must never turn into separate ready seats via the planning tool.
+  if (space.multiRepoMode && instruction.handoffRequested && analyzeManagerInstruction(userText, boundRepos)) {
+    if (space.managerSessionId !== agent.session.id || !callerRepos.some(c => c.space.id === spaceId && c.repo.workspaceId === space.coordinationRepo?.workspaceId)) {
+      throw new CoordinateError('MANAGER_REQUIRED', '跨仓交办仅限已登记的项目主管。')
+    }
+    if (refs.length !== instruction.references.length || instruction.references.some(ref => !seen.has(ref.key))) {
+      throw new CoordinateError('TARGET_MISMATCH', '本次目标与用户指定的整批工单不一致，未交办。')
+    }
+    if (plan.dispatch.state === 'ready-for-dispatch' && takeManagerIssues) {
+      result.takeover = await takeManagerIssues(instruction.references[0].url)
+    }
+    if (instruction.ordered || result.takeover) return result
+  }
   // Owner negotiation handoff: only on the user's explicit ask, one consult per repo.
   if (instruction.handoffRequested && plan.dispatch.state !== 'read-only-discussion') {
     result.deliveries = await deliverPlanHandoff({ plan, consult, fromSessionId: agent.session.id })

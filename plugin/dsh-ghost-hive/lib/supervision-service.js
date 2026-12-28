@@ -7,6 +7,7 @@
 // cancellable on dispose. A confirmed stall may stop automatic advance while
 // the native session and its seat remain intact.
 import path from 'node:path'
+import { serviceSelection } from './model-settings.js'
 import { execFile, execFileSync } from 'node:child_process'
 import { realpathSync } from 'node:fs'
 import { isDeepStrictEqual, promisify } from 'node:util'
@@ -155,16 +156,15 @@ export function createSupervisionService({
   const followupStore = openFollowupVerificationStore(path.join(stateDir, 'supervision-followups.json'))
   const settings = {
     enabled: config.enabled !== false,
-    provider: typeof config.provider === 'string' ? config.provider : '',
-    model: typeof config.model === 'string' ? config.model : '',
+    ...serviceSelection(config),
     timeoutMs: Number.isSafeInteger(config.timeoutMs) && config.timeoutMs > 0 ? config.timeoutMs : undefined,
     fallbackIntervalMs: Number.isSafeInteger(config.fallbackIntervalMs) && config.fallbackIntervalMs > 0 ? config.fallbackIntervalMs : FALLBACK_INTERVAL_MS,
     concurrency: normalizeSupervisionConcurrency(config.concurrency),
   }
-  const selection = () => ({ provider: settings.provider, model: settings.model })
+  const selection = () => serviceSelection(settings)
   const setSelection = next => {
-    settings.provider = typeof next?.provider === 'string' ? next.provider.trim() : ''
-    settings.model = typeof next?.model === 'string' ? next.model.trim() : ''
+    delete settings.reasoningEffort
+    Object.assign(settings, serviceSelection(next))
     return selection()
   }
   // Active global close: settle open offline interruptions once at startup so reminders never alert for a user-closed state.
