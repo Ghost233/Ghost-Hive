@@ -3384,25 +3384,36 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     async execute(args, exec) {
       const role = typeof args.role === 'string' ? args.role.trim() : ''
       const spaceId = typeof args.spaceId === 'string' && args.spaceId.trim() !== '' ? args.spaceId.trim() : null
-      const target = assertModelConfigurationAuthority({ listSpaces: () => store.listSpaces(), workspaceRegistry: ctx.workspaceRegistry, agent: exec.agent, spaceId })
-      const boundRepositories = store.listSpaces().flatMap(space => allSpaceRepos(space).map(repo => ({ spaceId: space.id, spaceName: space.name, repoName: repo.repoName ?? null })))
+      const spaces = store.listSpaces()
+      const target = assertModelConfigurationAuthority({ listSpaces: () => spaces, workspaceRegistry: ctx.workspaceRegistry, agent: exec.agent, spaceId })
+      const targetRepoKey = repositoryKey(target.repo)
+      const targetWorkspaceId = target.repo.workspaceId ?? null
+      const boundRepositories = spaces.flatMap(space => allSpaceRepos(space).map(repo => ({
+        spaceId: space.id,
+        spaceName: space.name,
+        repoName: repo.repoName ?? null,
+        repoKey: repositoryKey(repo),
+        workspaceId: repo.workspaceId ?? null,
+      })))
       const intent = analyzeModelConfigurationIntent(await readCurrentTurnUserText(exec.agent), {
         role, spaceId, followGlobal: args.followGlobal === true,
         provider: args.provider, model: args.model, reasoningEffort: args.reasoningEffort,
         boundRepositories,
+        repoKey: spaceId === null ? null : targetRepoKey,
+        workspaceId: spaceId === null ? null : targetWorkspaceId,
       })
       if (!intent.allowed) throw new Error(intent.reason)
       const catalog = await readModelCatalog(ctx.llm)
       if (args.followGlobal === true) {
         if (spaceId === null) throw new Error('跟随全局只适用于仓库独立配置；全局默认请直接设置角色模型。')
-        modelSettings.setRepository({ spaceId, repoKey: repositoryKey(target.repo), mode: 'follow' })
+        modelSettings.setRepository({ spaceId: target.space.id, repoKey: targetRepoKey, mode: 'follow' })
       } else {
         const selection = normalizeSelection({ provider: args.provider, model: args.model, reasoningEffort: args.reasoningEffort })
         validateRoleSelection(catalog, selection)
         if (spaceId === null) modelSettings.setGlobal({ role, selection })
-        else modelSettings.setRepository({ spaceId, repoKey: repositoryKey(target.repo), role, selection })
+        else modelSettings.setRepository({ spaceId: target.space.id, repoKey: targetRepoKey, role, selection })
       }
-      return { ...modelSettings.describe({ spaceId, repoKey: repositoryKey(target.repo), catalog }), catalog }
+      return { ...modelSettings.describe({ spaceId: spaceId === null ? null : target.space.id, repoKey: targetRepoKey, catalog }), catalog }
     },
   }))
   svc('tools').register(defineTool({
