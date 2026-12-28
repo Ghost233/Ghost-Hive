@@ -8,7 +8,8 @@
 // init/restart. When the native barrier provably releases a held seat, exactly one
 // waiting order is backfilled.
 import { execFileSync } from 'node:child_process'
-import { dispatchIssueExecution, syncExecution, readSessionEvents, summarizeTurns } from './execution.js'
+import { reconcileIssueExecution } from './recovery.js'
+import { dispatchIssueExecution, syncExecution, readSessionEvents, summarizeTurns, summarizeDelivery } from './execution.js'
 import { prepareRepairReuse } from './reuse/executor-reuse.js'
 import { openCapacityBackfill } from './scheduler.js'
 import { evaluateOwnerArrangement, arrangementHoldOfEntry } from './owner/arrangement.js'
@@ -354,11 +355,26 @@ export function createCapacityService(ctx, deps, config = {}) {
     return record
   }
 
+  // Only a confirmed management resume can admit a host-interrupted round.
+  const interrupted = new Map()
+  function matchesInterruption(record, events) {
+    const delivery = record.deliveries.at(-1)
+    const receipt = summarizeDelivery(events, delivery.id)
+    return delivery.sessionId === record.sessionId && receipt?.endKind === 'interrupted'
+      && events.some(event => event.seq === receipt.userSeq && event.data?.source?.rpcId === delivery.id)
+      && receipt.turn != null && receipt.userSeq === delivery.userSeq && receipt.endSeq === delivery.endSeq
+      && !events.some(event => event.seq > receipt.endSeq && ['turn/start', 'user/message'].includes(event.type))
+  }
+
   // A passing review has already consumed this exact commit. Keep independent
   // wake reasons (new checks, cleared dependencies, CI and follow-ups) intact.
   function planProgress(record, intake, evidence, review) {
     const reviewed = review?.status === 'passed' && review.executionId === record.id && evidence.headCommit
       && review.currentCandidate?.commit === evidence.headCommit
+    const delivery = latestDeliveredRound(record)
+    if (delivery?.endKind === 'interrupted' && !reviewed && interrupted.get(record.id) === delivery.id) {
+      evidence = { ...evidence, interruptedDeliveryId: delivery.id }
+    }
     return planResume({ record, intake, evidence: reviewed ? { ...evidence, commitProgress: 'same' } : evidence })
   }
 
@@ -673,6 +689,11 @@ export function createCapacityService(ctx, deps, config = {}) {
       checkedHead = evidence.headCommit
       checkedEvent = (evidence.events ?? freshEvents).at(-1)?.seq
       checkedReview = freshReview
+      if (latestDeliveredRound(record)?.endKind === 'interrupted'
+        && (!matchesInterruption(record, evidence.events ?? freshEvents) || !evidence.headCommit || evidence.eventsReadable === false
+          || evidence.issueState !== 'OPEN' || currentIntake.startIntent?.revoked)) {
+        throw skipResume('unverified-interruption', '中断回合、授权或候选已变化，等待核实')
+      }
       const baseDecision = planProgress(record, resumeIntake, evidence, freshReview)
       if (recall) {
         const recallDecision = planHandoffRecall({ record, intake: resumeIntake, review: freshReview, evidence })
@@ -742,7 +763,8 @@ export function createCapacityService(ctx, deps, config = {}) {
       if (openUserTurn) return { proceed: false, reason: '实时人工回合进行中，不抢占', evidence: { openTurnSeq: openUserTurn.seq } }
       const current = freshIntakeOf(intake)
       const review = reviewOfIssue(intake.repoKey, intake.number)
-      if (!current || current.id !== intake.id || startStopReason(current) || current.queue?.ready === false
+      if (!current || current.id !== intake.id || startStopReason(current) || current.startIntent?.revoked || current.queue?.ready === false
+        || authorizationStopBlocks(freshRecord) || freshRecord.registeredWait?.active
         || !gateOpen() || pausedSpaceReason(intake.spaceId)
         || events.at(-1)?.seq !== checkedEvent || summarizeTurns(events).open
         || (checkedHead && headCommitOf(freshRecord.worktreePath) !== checkedHead)
@@ -1509,6 +1531,57 @@ export function createCapacityService(ctx, deps, config = {}) {
         }
       })()
       return startupPromise
+    },
+    async resumeManaged(recoverMissing = deps.recoverMissing) {
+      const active = () => gateOpen() && !disposed && !settings?.paused()
+      if (!active()) return
+      interrupted.clear()
+      for (let record of executionStore.list()) {
+        if (!active()) return
+        try {
+          if (!record.sessionId || !recordSpaceActive(record.spaceId)) continue
+          const held = record.seats.at(-1)?.status === 'held'
+          if (!held && latestDeliveredRound(record)?.endKind !== 'interrupted') continue
+          const native = nativeServices()
+          if (held) {
+            managedSessions.add(record.sessionId)
+            const result = await reconcileIssueExecution({ ...native, executionStore, repoKey: record.repoKey,
+              number: record.number, cancelOpenTurn: false })
+            record = result.record
+            if (result.classification.state === 'session-unrecoverable' && active()) {
+              const intake = freshIntakeOf(record)
+              if (!startStopReason(intake) && !intake.startIntent?.revoked && !authorizationStopBlocks(record)
+                && !record.registeredWait?.active && recordSpaceActive(record.spaceId)) await recoverMissing?.(record)
+            }
+            if (result.syncError || record.seats.at(-1)?.status !== 'released') continue
+          }
+          const delivery = record.deliveries.at(-1)
+          if (delivery?.endKind !== 'interrupted' || delivery.id !== record.seats.at(-1)?.deliveryId || authorizationStopBlocks(record)) continue
+          const signal = AbortSignal.timeout(5000)
+          const events = await readSessionEvents(native.sessionController, record.sessionId, signal, { strict: true })
+          const state = await native.sessionController.state({ sessionId: record.sessionId }, signal)
+          if (nativeDispatchBlock(state) || !matchesInterruption(record, events) || !active()) continue
+          const current = executionStore.getByIssue(record.repoKey, record.number)
+          const intake = freshIntakeOf(current)
+          if (current?.id !== record.id || current.sessionId !== record.sessionId || current.seats.at(-1)?.status !== 'released'
+            || current.deliveries.at(-1)?.id !== delivery.id || startStopReason(intake) || intake.startIntent?.revoked
+            || !recordSpaceActive(current.spaceId) || authorizationStopBlocks(current)) continue
+          // Older builds folded an interrupted Hive turn into a manual stop. Replay the
+          // complete native history only for a gate written after this exact turn.
+          const gate = current.manualGate
+          if (gate?.active) {
+            if (current.boardStop || gate.reason !== 'stopped' || !(Date.parse(gate.updatedAt) >= Date.parse(delivery.endedAt))) continue
+            const turns = summarizeUserTurns(events, current.deliveries.map(item => item.id), {
+              extraAutomaticIds: boardContinueAutomaticIds(current), humanEvents: native.userEvents?.(events, current.sessionId, current.spaceId),
+            })
+            const replay = planManualGate({ turns }).gate
+            if (replay?.active !== false || turns.at(-1)?.userSeq !== delivery.userSeq || replay.untilSeq !== gate.untilSeq) continue
+            executionStore.update(current.id, next => { next.manualGate = replay })
+          }
+          interrupted.set(record.id, delivery.id)
+        } catch { /* Unverifiable work stays local to this issue. */ }
+      }
+      if (active()) return capacityService.tick()
     },
     async tick() {
       // Only yield for an already-recorded stop; ordinary authorization ticks keep

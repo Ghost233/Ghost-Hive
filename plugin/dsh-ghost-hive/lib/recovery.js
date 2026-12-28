@@ -305,6 +305,8 @@ const recoveryChains = new Map()
  * record; nothing is ever re-sent here.
  */
 export async function reconcileIssueExecution({
+  cancelOpenTurn = true,
+  userEvents = null,
   repoKey,
   number,
   executionStore,
@@ -329,7 +331,7 @@ export async function reconcileIssueExecution({
   let syncError = null
   const runSyncOnce = async () => {
     try {
-      await syncExecution({ executionStore, executionId: initial.id, sessionController, agents, subagents, jobs, signal: abort })
+      await syncExecution({ executionStore, executionId: initial.id, sessionController, agents, subagents, jobs, userEvents, signal: abort })
       syncError = null
     } catch (error) {
       syncError = error
@@ -367,7 +369,7 @@ export async function reconcileIssueExecution({
   // 核对先用原生 cancel 收尾（与用户在原会话的停止同一原生操作，零投递），再同步
   // 台账；保守落人工门（#26 语义：回合非正常结束不自动续做）。
   let zombieTurnRecovered = false
-  if (session.status === 'readable' && Array.isArray(session.events) && session.running === false
+  if (cancelOpenTurn && session.status === 'readable' && Array.isArray(session.events) && session.running === false
     && session.queue.length === 0 && session.pendingInput.length === 0
     && typeof sessionController.cancel === 'function') {
     const turns = summarizeTurns(session.events)
