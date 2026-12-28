@@ -1,4 +1,5 @@
 import test from 'node:test'
+import { createCapacityService } from '../plugin/dsh-ghost-hive/lib/capacity-service.js'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -778,4 +779,70 @@ test('late prompt failure cannot replace a native receipt recovered after reload
   await assert.rejects(old, { code: 'STALE_RECEIPT_STORE' })
   assert.equal(reopen().getById(recovered.id).deliveries[0].status, 'accepted')
   assert.equal(deps.sessionController.calls.prompted.length, 1)
+})
+async function missingExecution(t) {
+  const deps = makeDeps(t)
+  deps.sessionController.setNextPromptMode('land-then-throw')
+  await deps.dispatch()
+  const old = deps.record()
+  const { sessionController: native } = deps
+  native.sessions.delete(old.sessionId)
+  rewindSeatHeld(deps.executionStore, old)
+  const marker = path.join(deps.worktreePath, 'unfinished')
+  fs.writeFileSync(marker, 'keep')
+  const reload = (onRead = () => {}) => createCapacityService({ get: name => deps[name] }, {
+    ...deps, store: { getSpace: () => deps.space }, nativeServices: () => deps,
+  }, { capacityResolveSpace: () => deps.space, capacityReadIssue: async () => {
+    onRead()
+    return { state: 'OPEN', bodyExcerpt: deps.intakeStore.listTakeovers()[0].bodyExcerpt }
+  } }).capacityService.resumeManaged()
+  return { deps, old, native, marker, reload }
+}
+
+test('managed recovery retains a concurrent handover during the issue recheck', async t => {
+  const { deps, old, native, reload } = await missingExecution(t)
+  const toSessionId = 'another-executor'
+  await reload(() => deps.executionStore.transferExecutor({ id: old.id, fromSessionId: old.sessionId, toSessionId,
+    handover: { id: 'h1', reason: 'urgent', kind: 'owner-transfer', deliveryId: 'transfer', fromSessionId: old.sessionId, toSessionId } }))
+  assert.equal(deps.record().sessionId, toSessionId)
+  assert.equal(native.calls.created.length, 1)
+  assert.equal(native.calls.prompted.length, 1)
+})
+
+test('managed recovery requires consistent loss and preserves the original checkout across reloads', async t => {
+  const { deps, old, native, marker, reload } = await missingExecution(t)
+  await reload(() => git(deps.worktreePath, ['commit', '--allow-empty', '-m', 'user progress']))
+  const head = git(deps.worktreePath, ['rev-parse', 'HEAD'])
+  assert.notEqual(head, old.baseCommit)
+  const state = native.state
+  native.state = async () => ({ running: true, queue: [] })
+  await reload()
+  assert.equal(deps.record().sessions.length, 1)
+  native.state = state
+  native.extraRows.push({ sessionId: old.sessionId, running: false })
+  await reload()
+  native.extraRows.pop()
+  const list = native.list
+  native.list = async () => ({})
+  await reload()
+  native.list = list
+  deps.jobs = makeJobs([{ id: 'build', owner: old.sessionId, status: 'running' }])
+  await reload()
+  deps.jobs = makeJobs()
+  git(deps.worktreePath, ['checkout', '-b', 'other'])
+  await reload()
+  git(deps.worktreePath, ['checkout', old.branch])
+  assert.equal(native.calls.created.length, 1)
+  assert.equal(deps.record().seats.at(-1).status, 'held')
+  await Promise.all([reload(), reload()])
+  assert.match(native.calls.prompted.at(-1).content[0].text, /只补齐剩余验收：\n核心实现/)
+  assert.match(deps.record().deliveries.at(-1).eventId, /^formal-resume:/)
+  assert.equal(deps.record().sessions.length, 2)
+  assert.equal(deps.record().sessions.at(-1).reason, 'unrecoverable')
+  assert.equal(deps.record().worktreePath, old.worktreePath)
+  assert.equal(fs.readFileSync(marker, 'utf8'), 'keep')
+  assert.equal(git(deps.worktreePath, ['rev-parse', 'HEAD']), head)
+  await reload()
+  assert.equal(deps.record().sessions.length, 2)
+  assert.equal(deps.record().deliveries.length, 2)
 })

@@ -8,15 +8,15 @@
 // init/restart. When the native barrier provably releases a held seat, exactly one
 // waiting order is backfilled.
 import { execFileSync } from 'node:child_process'
-import { reconcileIssueExecution } from './recovery.js'
-import { dispatchIssueExecution, syncExecution, readSessionEvents, summarizeTurns, summarizeDelivery } from './execution.js'
+import { reconcileIssueExecution, recoverIssueExecution } from './recovery.js'
+import { dispatchIssueExecution, executionGate, syncExecution, readSessionEvents, summarizeTurns, summarizeDelivery } from './execution.js'
 import { prepareRepairReuse } from './reuse/executor-reuse.js'
 import { openCapacityBackfill } from './scheduler.js'
 import { evaluateOwnerArrangement, arrangementHoldOfEntry } from './owner/arrangement.js'
 import { openCapacitySettings } from './capacity-settings.js'
 import { heldFromExecutions, planCapacity, DEFAULT_CAPACITY } from './capacity.js'
 import { spaceLifecycleOf } from './lifecycle.js'
-import { withOwningPlan, planResume, resumeDispatchMetadata, planManualGate, summarizeUserTurns, boardContinueAutomaticIds, dependencyPlanStateOf, dependencyWaitStampOf, sameDependencyWaitPlan } from './resume-guidance.js'
+import { parseAcceptanceItems, withOwningPlan, planResume, resumeDispatchMetadata, planManualGate, summarizeUserTurns, boardContinueAutomaticIds, dependencyPlanStateOf, dependencyWaitStampOf, sameDependencyWaitPlan } from './resume-guidance.js'
 import { readGitHubIssue, readGitHubSubIssuesPage } from './github-issue.js'
 import { hasUsableCompletedDelivery, recheckCompletedDependents, resumePendingExpansion } from './intake.js'
 import { createReviewAutoFix } from './review/auto-fix.js'
@@ -429,6 +429,18 @@ export function createCapacityService(ctx, deps, config = {}) {
   // when the evidence is complete and unambiguous: the native session state is
   // readable and the issue re-read succeeds with a full body. Any failure throws
   // so the caller waits instead of guessing from a stale snapshot.
+  async function readResumeIssue(space, intake, record) {
+    const repo = boundRepoOf(space, intake)
+    const issue = await readIssue({
+      repoPath: repo?.workspacePath ?? record.worktreePath,
+      originUrl: repo?.remote?.url ?? null,
+      ref: { host: intake.host, owner: intake.owner, repo: intake.repo, number: intake.number, repoKey: intake.repoKey, url: intake.url, key: intake.repoKey + '#' + intake.number },
+      env: process.env,
+    })
+    if (issue.bodyTruncated === true) throw new Error('工单正文读取不完整，续做等待')
+    return issue
+  }
+
   async function defaultResumeEvidence(space, intake, record) {
     const evidence = { headCommit: headCommitOf(record.worktreePath) }
     const n = nativeServices()
@@ -446,14 +458,7 @@ export function createCapacityService(ctx, deps, config = {}) {
       evidence.events = []
       evidence.eventsReadable = false
     }
-    const repo = boundRepoOf(space, intake)
-    const issue = await readIssue({
-      repoPath: repo?.workspacePath ?? record.worktreePath,
-      originUrl: repo?.remote?.url ?? null,
-      ref: { host: intake.host, owner: intake.owner, repo: intake.repo, number: intake.number, repoKey: intake.repoKey, url: intake.url, key: intake.repoKey + '#' + intake.number },
-      env: process.env,
-    })
-    if (issue.bodyTruncated === true) throw new Error('工单正文读取不完整，续做等待')
+    const issue = await readResumeIssue(space, intake, record)
     evidence.issueState = issue.state
     evidence.body = issue.bodyExcerpt
     return evidence
@@ -1477,6 +1482,47 @@ export function createCapacityService(ctx, deps, config = {}) {
     if (reviewAutoRereview && !disposed && gateOpen() && !settings?.paused()) await reviewAutoRereview.processPending().catch(() => {})
   }
 
+  async function recoverMissingSession(record) {
+    const intake = freshIntakeOf(record)
+    const delivery = record.deliveries.at(-1)
+    if (!intake || !delivery || delivery.sessionId !== record.sessionId || !['observed', 'accepted'].includes(delivery.status)
+      || delivery.endKind || delivery.id !== record.seats.at(-1).deliveryId) return
+    const head = headCommitOf(record.worktreePath)
+    const allowed = () => {
+      const current = executionStore.getById(record.id)
+      const fresh = freshIntakeOf(record)
+      return current && fresh && fresh.id === intake.id && current.spaceId === fresh.spaceId
+        && gateOpen() && !disposed && !settings?.paused() && recordSpaceActive(record.spaceId)
+        && !startStopReason(fresh) && !fresh.startIntent?.revoked && fresh.queue?.ready !== false
+        && !executionGate(current).blocked && !current.registeredWait?.active && !authorizationStopBlocks(current)
+        && fresh.bodyExcerpt === intake.bodyExcerpt && head && headCommitOf(current.worktreePath) === head
+        && !reviewOfIssue(record.repoKey, record.number) && !waitingForFirstReview(current, head)
+    }
+    if (!allowed()) return
+    const issue = await readResumeIssue(resolveSpaceOption(intake), intake, record)
+    if (issue.state !== 'OPEN' || issue.bodyExcerpt !== intake.bodyExcerpt || !allowed()) return
+    const remaining = parseAcceptanceItems(issue.bodyExcerpt).filter(item => !item.done)
+    if (!remaining.length) return
+    const dispatch = async options => {
+      const outcome = await messageChannel.sendFormalDispatch({
+        eventId: `formal-resume:${record.issueKey}:${options.deliveryId}`, messageId: options.deliveryId,
+        issueKey: record.issueKey, spaceId: record.spaceId, resume: true, admit: allowed,
+      }, () => dispatchIssueExecution({ ...options,
+        modelForRole: deps.modelForRole && (({ role }) => deps.modelForRole({ role, spaceId: record.spaceId, repoKey: record.repoKey })),
+      }))
+      if (outcome.skipped) throw skipResume('session-unrecoverable', outcome.reason)
+      return outcome.record
+    }
+    await recoverIssueExecution({
+      ...nativeServices(), repoKey: record.repoKey, number: record.number, action: 'reopen',
+      executionStore, intakeStore, worktreeStore: deps.worktreeStore, iterationStore: deps.iterationStore,
+      workspaceRegistry: getSvc('workspaceRegistry'), resolveSpace: () => resolveSpaceOption(intake),
+      managed: { id: record.id, sessionId: record.sessionId, deliveryId: delivery.id, allowed, dispatch,
+        instruction: '原会话已丢失。保留工作树已有改动和验证成果，核对后只补齐剩余验收：\n' + remaining.map(item => item.text).join('\n') },
+      onReconciled: id => managedSessions.add(id),
+    })
+  }
+
   const capacityService = {
     backfill: capacityBackfill,
     canContinueHandover(record, verifiedRepair = false) {
@@ -1532,7 +1578,7 @@ export function createCapacityService(ctx, deps, config = {}) {
       })()
       return startupPromise
     },
-    async resumeManaged(recoverMissing = deps.recoverMissing) {
+    async resumeManaged(recoverMissing = deps.recoverMissing ?? recoverMissingSession) {
       const active = () => gateOpen() && !disposed && !settings?.paused()
       if (!active()) return
       interrupted.clear()
@@ -1548,7 +1594,7 @@ export function createCapacityService(ctx, deps, config = {}) {
             const result = await reconcileIssueExecution({ ...native, executionStore, repoKey: record.repoKey,
               number: record.number, cancelOpenTurn: false })
             record = result.record
-            if (result.classification.state === 'session-unrecoverable' && active()) {
+            if (result.classification.state === 'session-unrecoverable' && result.session.listReadable && !result.session.row && active()) {
               const intake = freshIntakeOf(record)
               if (!startStopReason(intake) && !intake.startIntent?.revoked && !authorizationStopBlocks(record)
                 && !record.registeredWait?.active && recordSpaceActive(record.spaceId)) await recoverMissing?.(record)

@@ -27,7 +27,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { syncExecution, readSessionEvents, summarizeDelivery, summarizeTurns, activeJobsFor } from './execution.js'
-import { dispatchIssueExecution } from './execution.js'
+import { dispatchIssueExecution, sameDirectory } from './execution.js'
 import { errorFingerprint } from './diagnostics.js'
 import { assertStandaloneScene } from './standalone/scene.js'
 
@@ -260,7 +260,7 @@ async function readSessionFacts(sessionController, sessionId, signal) {
   let state = null
   let stateError = null
   try { state = await sessionController.state({ sessionId }, signal) } catch (error) { stateError = error }
-  const notFound = (eventsError && isNotFoundError(eventsError)) || (stateError && isNotFoundError(stateError))
+  const notFound = isNotFoundError(eventsError) && isNotFoundError(stateError)
   const unreadable = !notFound && (events === null || state === null)
   const listed = await sessionController.list({}, signal).catch(() => null)
   const rows = Array.isArray(listed?.items) ? listed.items : []
@@ -268,7 +268,7 @@ async function readSessionFacts(sessionController, sessionId, signal) {
   const childRows = rows.filter(item => item.parentSessionId === sessionId)
   const queue = Array.isArray(state?.queue) ? state.queue : []
   return {
-    events, eventsError, state, stateError, notFound, unreadable, row, childRows, allRows: rows, listError: listed === null, queue,
+    events, eventsError, state, stateError, notFound, unreadable, row, childRows, allRows: rows, listError: !Array.isArray(listed?.items), queue,
     running: state?.running ?? null,
     pendingInput: Array.isArray(state?.pendingInput) ? state.pendingInput : [],
   }
@@ -559,6 +559,7 @@ async function recoverIssueLocked({
   checkIssueFresh = null,
   onReconciled = null,
   prepareWorktree = null,
+  managed = null,
   errorBasis = null,
   env = process.env,
   signal = null,
@@ -606,7 +607,7 @@ async function recoverIssueLocked({
 
   // 1-3) 停稳同步、真实原生输入与回执核对复用 reconcileIssueExecution
   //      （T58b 单项错误重查与正式恢复是同一核对核心，证据口径一致）。
-  const reconciled = await reconcileIssueExecution({ repoKey, number, executionStore, sessionController, agents, subagents, jobs, signal: abort })
+  const reconciled = await reconcileIssueExecution({ repoKey, number, executionStore, sessionController, agents, subagents, jobs, signal: abort, cancelOpenTurn: !managed })
   const { record, classification, session, receipts, worktree } = reconciled
   const result = {
     action,
@@ -747,7 +748,7 @@ async function recoverIssueLocked({
   if (preservation.reasons.length > 0) {
     throw new Error('工作树保全门槛未通过：' + preservation.reasons.join('；') + '。保留原登记与会话关联，不另开。')
   }
-  if (session.status !== 'not-found') throw new Error('原会话仍可核对，不属于不可找回；拒绝另开。')
+  if (session.status !== 'not-found' || (managed && session.row)) throw new Error('原会话仍可核对，不属于不可找回；拒绝另开。')
   if (session.listReadable !== true) throw new Error('原生会话列表不可读，无法核对占用；保持待核实，拒绝另开。')
   const canonicalWt = path.normalize(fs.realpathSync(preservation.registered ? preservation.registered.path : record.worktreePath))
   const occupants = session.allRows.filter(item => item.sessionId !== record.sessionId && item.cwd !== undefined && item.cwd !== null && path.normalize(item.cwd) === canonicalWt)
@@ -763,13 +764,32 @@ async function recoverIssueLocked({
   if (alive.length > 0 || unknown.length > 0) {
     throw new Error('工作树路径占用无法排除（在跑 ' + alive.length + '，不可判定 ' + unknown.length + '）；按保全门槛拒绝另开，避免覆盖其他现场。')
   }
-  executionStore.releaseSeat(record.id, {
-    reason: 'recovery-session-unrecoverable',
-    evidence: { originalSessionId: record.originalSessionId ?? record.sessionId, preservation: { registered: preservation.registered, head: preservation.git?.head ?? null, branch: preservation.git?.branch ?? null } },
+  const evidence = { originalSessionId: record.originalSessionId ?? record.sessionId,
+    preservation: { registered: preservation.registered, head: preservation.git.head, branch: preservation.git.branch } }
+  // The dispatch lock owns the final proof and seat transfer. No native stop or resend.
+  const replaceMissing = managed && (async () => {
+    const live = await readSessionFacts(sessionController, record.sessionId, abort)
+    const agent = agents?.get?.(record.sessionId)
+    const current = executionStore.getById(record.id)
+    const check = preservationFacts(record, worktreeStore)
+    if (!live.notFound || live.listError || live.row || live.childRows.some(row => row.running)
+      || live.allRows.some(row => sameDirectory(row.cwd, canonicalWt))
+      || (agent && agent.status !== 'idle') || activeJobsFor(jobs, record.sessionId).length
+      || current?.sessionId !== managed.sessionId || record.sessionId !== managed.sessionId || record.id !== managed.id
+      || current.seats.at(-1)?.status !== 'held' || current.seats.at(-1).deliveryId !== managed.deliveryId
+      || current.deliveries.at(-1)?.id !== managed.deliveryId || current.deliveries.at(-1).endKind
+      || check.reasons.length || check.git.head !== preservation.git.head
+      || current.worktreeId !== check.registered.id || current.branch !== check.registered.branch
+      || current.baseCommit !== check.registered.baseCommit || current.worktreePath !== record.worktreePath) {
+      throw new Error('原会话丢失、执行占用或工作树现场无法再次确认，保留原登记。')
+    }
+    return evidence
   })
+  if (!managed) executionStore.releaseSeat(record.id, { reason: 'recovery-session-unrecoverable', evidence })
   const reopened = executionStore.getByIssue(repoKey, number)
   const newDeliveryId = 'hive-recovery-' + number + '-' + (reopened.deliveries.length + 1)
-  const dispatched = await dispatchIssueExecution({
+  const dispatch = managed?.dispatch ?? dispatchIssueExecution
+  const dispatched = await dispatch({
     space,
     intake,
     slot: recoverySlot,
@@ -783,10 +803,17 @@ async function recoverIssueLocked({
     subagents,
     jobs,
     deliveryId: newDeliveryId,
-    instruction: '',
-    openNewSession: 'user-requested',
+    instruction: managed?.instruction ?? '',
+    openNewSession: managed ? null : 'user-requested',
     verifiedSessionNotFound: true,
-    prepareWorktree: prepareWorktree ?? undefined,
+    replaceMissing,
+    stillAllowed: managed?.allowed,
+    beforePrompt: managed ? async current => {
+      if (current.sessions.at(-1)?.replaces !== record.sessionId || current.sessionId !== current.sessions.at(-1)?.sessionId
+        || current.seats.at(-1)?.deliveryId !== null) throw new Error('接续会话已被接管，拒绝投递。')
+      return { proceed: true }
+    } : null,
+    prepareWorktree: managed ? async () => ({ record: preservation.registered }) : prepareWorktree ?? undefined,
     env,
     signal: abort,
   })
