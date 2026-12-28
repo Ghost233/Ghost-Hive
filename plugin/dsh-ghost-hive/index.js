@@ -84,7 +84,7 @@ import { matchRepoCheckInstruction, readDirectUserText } from './lib/repo/check-
 import { executeDependencyVerification, renderDependencyVerification } from './lib/intake/dependency-verification.js'
 import { executeCancellationCoordination, renderCancellationCoordination } from './lib/intake/cancellation-coordination.js'
 import { executeMisassignmentReassignment, renderMisassignmentReassignment } from './lib/intake/misassignment.js'
-import { createReminderService } from './lib/reminders.js'
+import { createReminderService, noticeMessage } from './lib/reminders.js'
 import { createEventNotificationService } from './lib/automation/event-rules.js'
 
 import { missingEvidence, recoverResults, recoveryGuard } from './lib/task-return/recover.js'
@@ -2041,7 +2041,12 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   const readHandoverEvents = sessionId => readSessionEvents(svc('sessionController'), sessionId, AbortSignal.timeout(20000))
   const handoverHosts = {
     resolveAgent: async sessionId => { const resolved = await svc('sessionController').resolveAgent(sessionId); return resolved?.agent ?? null },
-    inject: (agent, message) => agent.inject(message),
+    inject: (agent, message) => {
+      const notice = noticeMessage([{ type: 'text', text: message.text }], {
+        kind: message.kind, form: 'notice', summary: message.summary,
+      })
+      return agent.inject(Object.freeze({ ...message, ...notice, id: message.id }))
+    },
     setModel: (agent, selection) => agent.model.select(selection),
     setPermission: (sessionId, preset) => {
       const live = svc('sessions').get(sessionId)

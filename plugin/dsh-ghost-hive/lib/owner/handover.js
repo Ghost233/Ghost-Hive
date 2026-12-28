@@ -1,3 +1,4 @@
+import { deliverHandoverBrief } from '../manager/handover.js'
 import { normalizeSelection } from '../model-settings.js'
 import { listInFlightIssues } from '../lifecycle.js'
 import { matchesBinding } from '../workspace.js'
@@ -362,15 +363,12 @@ export function createOwnerHandover(options) {
       throw new OwnerHandoverError('HANDOVER_FAILED', `交接同步失败，已回滚并保留原负责人 ${current.sessionId}：${error?.message ?? error}${unresolved}`)
     }
     const brief = buildBrief(spaceId, repo.workspaceId)
-    try {
-      if (typeof inject !== 'function') throw new OwnerHandoverError('INJECT_UNAVAILABLE', '宿主未提供消息注入。')
-      const target = await resolveAgent(targetSessionId)
-      if (!target) throw new OwnerHandoverError('SESSION_NOT_FOUND', `找不到接任会话：${targetSessionId}`)
-      await inject(target, { id: `hive-owner-handover-${record.id}`, kind: 'hive-owner-handover', summary: 'Hive 仓库负责人交接', text: formatBrief(brief) })
-      handoverStore.markBrief({ spaceId, workspaceId: repo.workspaceId, id: record.id, ok: true })
-    } catch (error) {
-      handoverStore.markBrief({ spaceId, workspaceId: repo.workspaceId, id: record.id, ok: false, error })
-    }
+    await deliverHandoverBrief({
+      store: handoverStore, key: { spaceId, workspaceId: repo.workspaceId, id: record.id },
+      sessionId: targetSessionId, resolveAgent, inject, readSession,
+      kind: 'hive-owner-handover', summary: 'Hive 仓库负责人交接',
+      text: () => formatBrief(brief),
+    })
     let consultationDelivery = null
     if (consult && typeof consult.deliverPendingOwnerConsultations === 'function') {
       try { consultationDelivery = await deliverPendingConsultations(spaceId, repo.workspaceId) } catch (error) { consultationDelivery = { delivered: [], errors: [{ error: String(error?.message ?? error) }], pending: null } }
@@ -566,7 +564,7 @@ export function createOwnerHandover(options) {
     return { recovered, reconciled }
   }
 
-  async function retryFailedBriefs(spaceIds, gate) {
+  async function recoverBriefs(spaceIds, gate) {
     const outcomes = []
     const snapshot = handoverStore.snapshot()
     for (const spaceId of spaceIds) {
@@ -575,25 +573,16 @@ export function createOwnerHandover(options) {
         for (const record of entry.history) {
           if (record.status !== 'committed' || record.kind !== 'handover') continue
           if (record.toSessionId !== entry.current.sessionId) continue
-          if (record.brief?.status !== 'failed') continue
+          if (!['failed', 'pending'].includes(record.brief?.status)) continue
           if (gate && !gate(spaceId)) break
-          try {
-            if (typeof inject !== 'function') throw new OwnerHandoverError('INJECT_UNAVAILABLE', '宿主未提供消息注入。')
-            const agent = typeof resolveAgent === 'function' ? await resolveAgent(entry.current.sessionId) : null
-            if (gate && !gate(spaceId)) break
-            if (!agent) throw new OwnerHandoverError('SESSION_NOT_FOUND', `找不到现任仓库负责人会话：${entry.current.sessionId}`)
-            const brief = buildBrief(spaceId, workspaceId)
-            // A lost injection receipt must not leave the brief eligible for another retry.
-            handoverStore.markBrief({ spaceId, workspaceId, id: record.id, ok: null })
-            await inject(agent, { id: `hive-owner-handover-${record.id}`, kind: 'hive-owner-handover', summary: 'Hive 仓库负责人交接', text: formatBrief(brief) })
-            if (gate && !gate(spaceId)) break
-            handoverStore.markBrief({ spaceId, workspaceId, id: record.id, ok: true })
-            outcomes.push({ spaceId, workspaceId, id: record.id, status: 'delivered' })
-          } catch (error) {
-            if (gate && !gate(spaceId)) break
-            try { handoverStore.markBrief({ spaceId, workspaceId, id: record.id, ok: false, error }) } catch { /* keep original failure */ }
-            outcomes.push({ spaceId, workspaceId, id: record.id, status: 'failed', error: String(error?.message ?? error) })
-          }
+          const outcome = await deliverHandoverBrief({
+            store: handoverStore, key: { spaceId, workspaceId, id: record.id },
+            sessionId: record.toSessionId, resolveAgent, inject, readSession,
+            kind: 'hive-owner-handover', summary: 'Hive 仓库负责人交接',
+            text: () => formatBrief(buildBrief(spaceId, workspaceId)),
+            gate, previous: record.brief.status,
+          })
+          if (outcome) outcomes.push(outcome)
         }
       }
     }
@@ -607,7 +596,7 @@ export function createOwnerHandover(options) {
     const skippedSpaces = allSpaceIds.filter(spaceId => !activeSpaceIds.includes(spaceId))
     if (!activeSpaceIds.length) return { recovered: [], reconciled: [], briefs: [], deliveries: [], ...(skippedSpaces.length ? { skippedSpaces } : {}) }
     const outcome = await recoverSync({ spaceIds: activeSpaceIds, gate })
-    const briefs = await retryFailedBriefs(activeSpaceIds, gate)
+    const briefs = await recoverBriefs(activeSpaceIds, gate)
     const deliveries = []
     const snapshot = handoverStore.snapshot()
     for (const spaceId of activeSpaceIds) {
