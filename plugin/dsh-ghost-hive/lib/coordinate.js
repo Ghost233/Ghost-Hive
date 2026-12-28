@@ -1535,40 +1535,20 @@ export function renderHandoffAcceptance(summary) {
 }
 
 function renderNextStepLines(plan, acceptance = null) {
-  const shortRef = key => String(key ?? '').replace(/^github\.com\//, '')
-  const keys = Array.isArray(plan.batch?.keys) ? plan.batch.keys : []
-  const state = plan.dispatch?.state
-  if (state === 'read-only-discussion') {
-    if (keys.length === 0) return ['下一步：当前无纳入的开放工单，请先处理上述缺口；兄弟业务仓请先绑定已登记工作区，勿误用 Home Repo 子目录工具。']
-    const unapprovedIds = (plan.businessChanges ?? []).filter(change => !change.approved && change.id).map(change => change.id)
-    const confirmClause = unapprovedIds.length > 0 ? '，确认业务变更 ' + unapprovedIds.join(' ') : ''
-    const command = keys.length === 1 && unapprovedIds.length === 0
-      ? '接管 ' + shortRef(keys[0]) + ' 并开工'
-      : '制定迭代计划：' + keys.map(shortRef).join(' 和 ') + confirmClause + '，并开工，交接'
-    return ['下一步：本轮新建工单回执不自动授权，勿重复只读规划；请用户直接发送：' + command]
+  const keys = plan.batch.keys.map(key => key.replace(/^github\.com\//, ''))
+  const state = plan.dispatch.state
+  if (plan.ownershipConflicts?.length) return ['存在归属冲突，先核实主单归属。']
+  if (plan.dependencies.cycles.length) return ['存在依赖环，先解除循环依赖。']
+  if (!keys.length || plan.items.some(item => item.role === 'gap')) return ['先处理上述缺口，勿重复只读规划或按不完整范围开工。']
+  if (plan.businessChanges.some(change => !change.approved)) return ['请用户先逐项核对上面的业务变更，未确认前不交接开工。']
+  const batch = '制定迭代计划：' + keys.join(' 和 ')
+  if (state === 'read-only-discussion' || state === 'waiting-for-start') {
+    const command = state === 'read-only-discussion' && keys.length === 1
+      ? `接管 ${keys[0]} 并开工` : `${batch}，并开工，交接`
+    return [`新建工单回执不自动授权，勿重复只读规划。如需开工，请用户直接发送：${command}`]
   }
-  if (state === 'waiting-for-start' && keys.length > 0) {
-    return ['下一步：已获工单授权但未要求开工；请用户直接发送：制定迭代计划：' + keys.map(shortRef).join(' 和 ') + '，并开工，交接']
-  }
-  if (state === 'blocked-user-confirmation' && keys.length > 0) {
-    const unapprovedIds = (plan.businessChanges ?? []).filter(change => !change.approved && change.id).map(change => change.id)
-    if (unapprovedIds.length > 0) {
-      return ['下一步：业务变更待确认，勿重复只读规划；请用户直接发送：制定迭代计划：' + keys.map(shortRef).join(' 和 ') + '，确认业务变更 ' + unapprovedIds.join(' ') + '，并开工，交接']
-    }
-  }
-  if (state === 'blocked-ownership-conflict') {
-    return ['下一步：存在归属冲突，需管理者核实主单归属后再继续，勿重复只读规划或擅自派单。']
-  }
-  if (state === 'blocked-dependency-cycle') {
-    return ['下一步：存在依赖环，需先解除循环依赖后再交接开工，勿重复只读规划。']
-  }
-  if (state === 'ready-for-dispatch' && keys.length > 0) {
-    const delivered = (plan.handoff?.deliveries?.length ?? 0) > 0
-      || (acceptance?.repos ?? []).some(repo => repo?.delivered === true || repo?.status === 'accepted' || repo?.status === 'partially-accepted')
-    if (!delivered) {
-      return ['下一步：已具备开工授权，本规划不派单；如需交接负责人，请用户直接发送：制定迭代计划：' + keys.map(shortRef).join(' 和 ') + '，交接']
-    }
-  }
+  const delivered = plan.handoff?.deliveries?.length || acceptance?.repos?.some(repo => repo.delivered || ['accepted', 'partially-accepted'].includes(repo.status))
+  if (state === 'ready-for-dispatch' && !delivered) return [`如需交接负责人，请用户直接发送：${batch}，交接`]
   return []
 }
 
@@ -1583,7 +1563,7 @@ export function renderCoordinatePlan(plan, acceptance = null) {
   }[plan.authorization?.mode] ?? plan.authorization?.mode
   lines.push(`授权依据：${modeLabel ?? '未知'}${plan.authorization?.mode === 'none' ? '；本计划为只读讨论，不显示开工/确认、不作为授权、不派单' : ''}`)
   for (const participant of plan.participants) {
-    lines.push(`  · ${participant.displayName}（${participant.repoKey}）· 负责人 ${participant.owner?.displayName ?? '未知'}（${participant.owner?.id ?? '未登记'}）· 工单 ${participant.issueKeys.join(', ')} · 唤醒 1 次`)
+    lines.push(`  · ${participant.displayName}（${participant.repoKey}）· 负责人 ${participant.owner?.displayName ?? '未知'}（${participant.owner?.id ?? '未登记'}）· 工单 ${participant.issueKeys.join(', ')} · 按仓合并交接`)
   }
   const gaps = plan.items.filter(item => item.role === 'gap' || item.role === 'evidence')
   for (const gap of gaps) lines.push(`  · ${gap.role === 'evidence' ? '证据' : '缺口'} ${gap.key}：${gap.missing.join('；')}`)

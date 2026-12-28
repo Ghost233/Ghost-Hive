@@ -573,20 +573,17 @@ test('renderCoordinatePlan emits one exact copyable next step per state without 
   assert.deepEqual(parsedTakeover.references.map(ref => ref.key), [KEY(COORD + '#101')])
   assert.equal((singleRendered.match(/请用户直接发送：/g) ?? []).length, 1)
 
-  // Multi-issue read-only plan with business change: single batch command carries exact bc ID.
-  const bcId = changeIdOf(COORD + '#101', { labels: ['business-change'] })
+  // Never pre-fill an approval for a business change or a partial batch.
   const batchReadOnly = planOf([
     entry(COORD + '#101', { labels: ['business-change'] }),
     entry(SERVICE + '#201'),
   ], { userReferenceKeys: [], startRequested: true })
-  const batchRendered = renderCoordinatePlan(batchReadOnly)
-  const batchMatch = /请用户直接发送：([^\n]+)/.exec(batchRendered)
-  assert.ok(batchMatch)
-  const parsedBatch = analyzePlanInstruction(batchMatch[1])
-  assert.deepEqual(parsedBatch.references.map(ref => ref.key).sort(), [KEY(COORD + '#101'), KEY(SERVICE + '#201')].sort())
-  assert.deepEqual(parsedBatch.confirmedBusinessChangeIds, [bcId])
-  assert.equal(parsedBatch.startRequested, true)
-  assert.equal(parsedBatch.handoffRequested, true)
+  assert.match(renderCoordinatePlan(batchReadOnly), /先逐项核对/)
+  assert.doesNotMatch(renderCoordinatePlan(batchReadOnly), /请用户直接发送：/)
+  const partial = { ...singleReadOnly, items: [...singleReadOnly.items, { role: 'gap', key: 'missing', missing: ['读取失败'] }] }
+  assert.doesNotMatch(renderCoordinatePlan(partial), /请用户直接发送：/)
+  assert.doesNotMatch(singleRendered, /唤醒 1 次/)
+
 
   // Waiting for start: one exact start+handoff command.
   const waiting = planOf([entry(COORD + '#101'), entry(SERVICE + '#201')], { startRequested: false })
