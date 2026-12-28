@@ -845,7 +845,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   // M3 #205: register manager/owner role Skills through the native DSH skill
   // registry when available (optional service; core Hive never requires it).
   installRoleSkills(ctx, { logger: svc('logger') })
-  installMaintenanceSkills(ctx, { logger: svc('logger') })
+  installMaintenanceSkills(ctx, { stateDir, logger: svc('logger') })
   // M3 #206: register the executor role Skill through the same native service.
   installExecutorSkills(ctx, { logger: svc('logger') })
   const intakeStore = openIntakeStore(path.join(stateDir, 'intakes.json'), { beforeWrite: lifecycle.requireCurrentLoad })

@@ -73,6 +73,7 @@ test('real plugin entry apply registers manager/owner/executor skills on the nat
   assert.equal(init.invocation.modelInvocable, false)
   assert.equal(init.invocation.userInvocable, true)
   assert.match(init.content, /init.mjs/)
+  assert.ok(init.content.includes(path.resolve(stateDir, 'spaces.json')))
   const manager = await nativeCtx.skills.get('hive-manager', { cwd: stateDir })
   assert.equal(manager.content, loadRoleSkills()[0].content)
   const owner = await nativeCtx.skills.get('hive-repo-owner', { cwd: stateDir })

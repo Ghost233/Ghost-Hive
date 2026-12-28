@@ -4,9 +4,10 @@ import { spaceLifecycleOf } from '../../lib/store.js'
 import { resolveRepository, displayRepository, repositoryKey } from '../../lib/multi-repo.js'
 import { initializeWorktreeIgnore } from '../../lib/worktree.js'
 
-const [spaceId, selector, mode, ...extra] = process.argv.slice(2)
-if (!spaceId || !selector || extra.length || (mode !== undefined && mode !== '--check')) throw new Error('用法：init.mjs <空间 ID> <仓库或 --all> [--check]')
-const file = path.join(process.env.DSH_HOME, 'data', 'dsh-ghost-hive', 'spaces.json')
+const [file, spaceId, selector, mode, ...extra] = process.argv.slice(2)
+if (!file || !path.isAbsolute(file) || path.basename(file) !== 'spaces.json' || !spaceId || !selector || extra.length || (mode !== undefined && mode !== '--check')) {
+  throw new Error('用法：init.mjs <当前空间清单绝对路径> <空间 ID> <仓库或 --all> [--check]')
+}
 function space() {
   const current = JSON.parse(fs.readFileSync(file, 'utf8')).spaces.find(s => s.id === spaceId)
   if (!current || spaceLifecycleOf(current) === 'archived') throw new Error('空间不存在或已归档')

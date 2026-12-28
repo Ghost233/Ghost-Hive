@@ -389,14 +389,14 @@ async function ensureWorktreeIgnored(exec, repoPath, targetPath, assertCurrent) 
     const run = (args, file = path.join(scratch, 'index')) => gitOrThrow(exec, repoPath, args, code, '无法单独提交工作树规则',
       { env: { ...process.env, GIT_INDEX_FILE: file } })
     let locked = false, written = false, moved = false
-    let original, expected
+    let stat, original, expected
     const unchanged = () => lstatOrNull(file)?.isFile() && fs.readFileSync(file).equals(expected)
     try {
       // Preserve the real staging area. Hooks only see the tree built from HEAD and the expected bytes.
       fs.copyFileSync(index, lock, fs.constants.COPYFILE_EXCL)
       locked = true
       const tracked = await checked(['ls-files', '-v', '--', '.gitignore', '.worktree/'])
-      const stat = lstatOrNull(file)
+      stat = lstatOrNull(file)
       if ((stat && (!stat.isFile() || stat.nlink !== 1)) || tracked !== (stat ? 'H .gitignore' : '')) {
         throw new WorktreePreparationError(code, '.gitignore 存在未提交改动、链接或 .worktree 下已有受版本管理的文件，保留原现场。')
       }

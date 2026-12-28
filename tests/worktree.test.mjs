@@ -332,11 +332,11 @@ test('creates nothing without a granted slot or a recorded start intent', async 
 test('hive-init checks a bound repository, commits once and refuses remote drift', async t => {
   const f = await initFixture({ ignore: 'none' })
   t.after(() => fs.rmSync(f.root, { recursive: true, force: true }))
-  const dir = path.join(f.home, 'data/dsh-ghost-hive')
+  const dir = path.join(f.home, 'custom hive')
   fs.mkdirSync(dir, { recursive: true })
   const space = makeSpace(f.checkout)
   fs.writeFileSync(path.join(dir, 'spaces.json'), JSON.stringify({ version: 1, spaces: [space] }))
-  const run = (...args) => execFileAsync(process.execPath, ['plugin/dsh-ghost-hive/skills/hive-init/init.mjs', space.id, ...args],
+  const run = (...args) => execFileAsync(process.execPath, ['plugin/dsh-ghost-hive/skills/hive-init/init.mjs', path.join(dir, 'spaces.json'), space.id, ...args],
     { env: { ...process.env, DSH_HOME: f.home } })
   const head = async () => (await git(f.checkout, ['rev-parse', 'HEAD'])).stdout.trim()
   const before = await head()
