@@ -1698,7 +1698,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         repoKey: record.repoKey, number: record.number, executionStore, sessionController: controller, signal: AbortSignal.timeout(5000),
       })
       return { running: session.running, pendingInput: session.pendingInput, listed: session.listReadable ? !!session.row : null,
-        error: session.error, receipts: Object.fromEntries(receipts), worktree }
+        error: session.error, receipts: Object.fromEntries(receipts), worktree, events: session.events }
     }
     const after = currentSettings()
     const recoveredResults = await recoverNativeResults(false)
