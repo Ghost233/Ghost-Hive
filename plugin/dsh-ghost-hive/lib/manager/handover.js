@@ -2,10 +2,15 @@ import { normalizeSelection } from '../model-settings.js'
 import { listInFlightIssues } from '../lifecycle.js'
 import { matchesBinding } from '../workspace.js'
 import { allSpaceRepos } from '../multi-repo.js'
+import { redactSensitiveText } from '../redact.js'
 import { ManagerHandoverError } from './handover-store.js'
 
 const isText = value => typeof value === 'string' && value.trim() !== ''
 const clone = value => structuredClone(value)
+const safeBriefText = (value, max = 160) => {
+  if (value === null || value === undefined) return ''
+  return redactSensitiveText(String(value)).replace(/\s+/g, ' ').trim().slice(0, max)
+}
 
 function normalizePatch(patch = {}) {
   if (!patch || typeof patch !== 'object' || Array.isArray(patch)) throw new ManagerHandoverError('INVALID_PATCH', '交接或配置参数无效。')
@@ -23,23 +28,42 @@ function normalizePatch(patch = {}) {
   return result
 }
 
+function formatAuthorizationLine(auth) {
+  if (!auth) return '授权状态（仅陈述现有台账记录，不代表新授权或推断批准）：未知'
+  const parts = []
+  const mode = auth.startMode ?? '未知'
+  parts.push(`策略=${mode}${auth.forbidden === true ? '（显式禁止）' : ''}${auth.policyRevision !== null && auth.policyRevision !== undefined ? ` rev=${auth.policyRevision}` : ''}`)
+  if (auth.sourceRule) parts.push(`来源=${auth.sourceRule}`)
+  parts.push(`开工请求（非审批）=${auth.startRequested?.length ? auth.startRequested.join('、') : '无'}`)
+  if (auth.manualDecisions?.length) {
+    parts.push(`人工决定=${auth.manualDecisions.map(item => `${item.issueKey}:${item.decision}${item.used ? '(已使用)' : ''}`).join('；')}`)
+  }
+  if (auth.denials?.length) {
+    parts.push(`拒绝记录=${auth.denials.map(item => `${item.issueKey}:${item.reason}`).join('；')}`)
+  }
+  return `授权状态（仅陈述现有台账记录，不代表新授权或推断批准）：${parts.join('｜')}`
+}
+
 function formatBrief(brief) {
   const lines = []
+  const outcomes = Array.isArray(brief.outcomes) ? brief.outcomes : []
   lines.push('你是 Ghost Hive 项目主管，承接原项目主管职责。')
   lines.push(`当前有效会话：${brief.manager.sessionId}（第 ${brief.manager.generation} 代）`)
   lines.push(`当前有效模型：${brief.manager.model ? `${brief.manager.model.provider}/${brief.manager.model.model}${brief.manager.model.reasoningEffort ? '/' + brief.manager.model.reasoningEffort : ''}` : '宿主默认'}`)
   lines.push(`当前有效权限预设：${brief.manager.permissionPreset ?? '宿主默认'}`)
-  lines.push(`补充提示：${brief.manager.supplement || '未设置'}`)
+  lines.push(`补充提示：${safeBriefText(brief.manager.supplement, 4000) || '未设置'}`)
   lines.push(`旧会话（只可只读查看，不复制历史正文）：${brief.oldSessions.length ? brief.oldSessions.join('、') : '无'}`)
-  lines.push(`在办指令（${brief.inFlight.length}）：${brief.inFlight.length ? brief.inFlight.map(item => `${item.key}${item.title ? ' ' + item.title : ''}`).join('；') : '无'}`)
-  lines.push(`异常（${brief.exceptions.length}）：${brief.exceptions.length ? brief.exceptions.map(item => `${item.issueKey ?? ''}${item.issueKey ? ' ' : ''}${item.kind}:${item.detail}`).join('；') : '无'}`)
-  lines.push(`待决事项（${brief.pendingDecisions.length}）：${brief.pendingDecisions.length ? brief.pendingDecisions.map(item => `${item.issueKey ?? ''} ${item.title ?? item.type ?? ''}`).join('；') : '无'}`)
-  lines.push(`未反馈结果（${brief.pendingResults.length}）：${brief.pendingResults.length ? brief.pendingResults.map(item => `${item.id}:${item.summary}`).join('；') : '无（系统会自动投递）'}`)
+  lines.push(`在办指令（${brief.inFlight.length}）：${brief.inFlight.length ? brief.inFlight.map(item => `${item.key}${item.title ? ' ' + safeBriefText(item.title) : ''}`).join('；') : '无'}`)
+  lines.push(`异常（${brief.exceptions.length}）：${brief.exceptions.length ? brief.exceptions.map(item => `${item.issueKey ?? ''}${item.issueKey ? ' ' : ''}${item.kind}:${safeBriefText(item.detail, 240)}`).join('；') : '无'}`)
+  lines.push(`待决事项（${brief.pendingDecisions.length}）：${brief.pendingDecisions.length ? brief.pendingDecisions.map(item => `${item.issueKey ?? ''} ${safeBriefText(item.title ?? item.type ?? '')}`.trim()).join('；') : '无'}`)
+  lines.push(`已有成果（${outcomes.length}）：${outcomes.length ? outcomes.map(item => `${item.key}${item.status ? '(' + item.status + ')' : ''}${item.summary ? ' ' + safeBriefText(item.summary) : ''}`).join('；') : '无'}`)
+  lines.push(formatAuthorizationLine(brief.authorization))
+  lines.push(`未反馈结果（${brief.pendingResults.length}）：${brief.pendingResults.length ? brief.pendingResults.map(item => `${item.id}:${safeBriefText(item.summary)}`).join('；') : '无（系统会自动投递）'}`)
   if (brief.recovery) {
-    lines.push(`旧会话状态（${brief.recovery.oldSession.sessionId}）：${brief.recovery.oldSession.state}（${brief.recovery.oldSession.detail}）`)
+    lines.push(`旧会话状态（${brief.recovery.oldSession.sessionId}）：${brief.recovery.oldSession.state}（${safeBriefText(brief.recovery.oldSession.detail, 240)}）`)
     lines.push(`旧会话历史：未知（未核实/未复制旧聊天正文；仅以下列真实台账、任务与在途记录为准）`)
   }
-  lines.push('请沿用原职责和最新有效配置处理在途请求；旧会话与本条交接均不代表重开原执行。')
+  lines.push('请沿用原职责和最新有效配置处理在途请求；旧会话与本条交接均不代表重开原执行，也不推断或新增任何批准。')
   return lines.join('\n')
 }
 
@@ -93,19 +117,22 @@ export function createManagerHandover(options) {
     }
     return null
   }
+  function readPermission(sessionId) {
+    if (!isText(sessionId) || typeof permissions?.get !== 'function') return null
+    try {
+      const live = permissions.get(sessionId)
+      return isText(live) ? live.trim() : null
+    } catch { return null }
+  }
   function ensureBaseline(spaceId) {
     const space = spaceOf(spaceId)
     const existing = handoverStore.getSpace(spaceId)
     if (existing?.current) return existing.current
     const sessionId = space.managerSessionId
     if (!sessionId) throw new ManagerHandoverError('MANAGER_REQUIRED', '空间尚未登记现任项目主管。')
-    let model = null
-    let permissionPreset = null
-    let supplement = ''
-    try {
-      const live = permissions?.get?.(sessionId)
-      if (isText(live)) permissionPreset = live
-    } catch { /* host does not expose current preset */ }
+    const model = null
+    const permissionPreset = readPermission(sessionId)
+    const supplement = ''
     return handoverStore.ensureBaseline({ spaceId, sessionId, model, permissionPreset, supplement })
   }
   function syncProjections(spaceId, record) {
@@ -264,7 +291,7 @@ export function createManagerHandover(options) {
       model: modelExplicit ? rawPatch.model : (latestModel ?? current.model ?? null),
       permissionPreset: Object.prototype.hasOwnProperty.call(rawPatch, 'permissionPreset')
         ? rawPatch.permissionPreset
-        : (permissions?.get?.(current.sessionId) ?? current.permissionPreset ?? null),
+        : (readPermission(current.sessionId) ?? current.permissionPreset ?? null),
       supplement: Object.prototype.hasOwnProperty.call(rawPatch, 'supplement') ? rawPatch.supplement : current.supplement ?? '',
     }
     if (recoveryInfo) {
@@ -357,17 +384,17 @@ export function createManagerHandover(options) {
       for (const record of intakeStore.listTakeovers().filter(item => item.spaceId === spaceId)) {
         const activity = Array.isArray(record.activity) ? record.activity : []
         for (const entry of activity.filter(item => /error|fail|reject|blocked|stalled|异常|失败/.test(String(item.type ?? ''))).slice(-3)) {
-          exceptions.push({ issueKey: `${record.repoKey}#${record.number}`, kind: String(entry.type), detail: String(entry.message ?? entry.detail ?? entry.reason ?? entry.at ?? '').slice(0, 300), at: entry.at ?? null })
+          exceptions.push({ issueKey: `${record.repoKey}#${record.number}`, kind: String(entry.type), detail: safeBriefText(entry.message ?? entry.detail ?? entry.reason ?? entry.at ?? '', 300), at: entry.at ?? null })
         }
       }
     }
     if (executionStore?.list) {
       for (const record of executionStore.list().filter(item => item.spaceId === spaceId)) {
         const issueKey = `${record.repoKey}#${record.number}`
-        if (record.manualGate?.active === true) exceptions.push({ issueKey, kind: 'manual-gate', detail: String(record.manualGate.reason ?? '人工停止保持中'), at: record.manualGate.stoppedAt ?? record.updatedAt ?? null })
-        if (record.model?.status === 'failed') exceptions.push({ issueKey, kind: 'model-failed', detail: String(record.model.error ?? '模型应用失败').slice(0, 300), at: record.model.appliedAt ?? null })
+        if (record.manualGate?.active === true) exceptions.push({ issueKey, kind: 'manual-gate', detail: safeBriefText(record.manualGate.reason ?? '人工停止保持中', 300), at: record.manualGate.stoppedAt ?? record.updatedAt ?? null })
+        if (record.model?.status === 'failed') exceptions.push({ issueKey, kind: 'model-failed', detail: safeBriefText(record.model.error ?? '模型应用失败', 300), at: record.model.appliedAt ?? null })
         for (const delivery of (record.deliveries ?? []).filter(item => item.endKind === 'error' || item.status === 'failed').slice(-2)) {
-          exceptions.push({ issueKey, kind: 'delivery-failed', detail: String(delivery.endError ?? delivery.error ?? delivery.id ?? '').slice(0, 300), at: delivery.requestedAt ?? null })
+          exceptions.push({ issueKey, kind: 'delivery-failed', detail: safeBriefText(delivery.endError ?? delivery.error ?? delivery.id ?? '', 300), at: delivery.requestedAt ?? null })
         }
       }
     }
@@ -394,27 +421,116 @@ export function createManagerHandover(options) {
           .map(record => ({ key: record.repoKey + '#' + record.number, title: record.title ?? null }))
       }
     }
+    const source = briefSources ?? (typeof options.listExceptionEntries === 'function' ? { pendingDecisions: options.listExceptionEntries } : null)
     let pendingDecisions = []
     try {
-      const source = briefSources ?? (typeof options.listExceptionEntries === 'function' ? { pendingDecisions: options.listExceptionEntries } : null)
       const value = typeof source?.pendingDecisions === 'function' ? source.pendingDecisions({ spaceId }) : []
-      pendingDecisions = Array.isArray(value) ? value.filter(item => !item.spaceId || item.spaceId === spaceId).map(item => ({ id: item.id ?? null, issueKey: item.issueKey ?? null, type: item.type ?? null, title: item.title ?? item.summary ?? null })).slice(0, 20) : []
+      pendingDecisions = Array.isArray(value)
+        ? value.filter(item => !item.spaceId || item.spaceId === spaceId)
+          .map(item => ({ id: item.id ?? null, issueKey: item.issueKey ?? null, type: item.type ?? null, title: safeBriefText(item.title ?? item.summary ?? '') || null }))
+          .slice(0, 20)
+        : []
     } catch { pendingDecisions = [] }
     const results = handoverStore.listResults(spaceId)
+    const deliveredRaw = results.filter(item => item.status === 'delivered')
+    const outcomes = []
+    const seenOutcomes = new Set()
+    const pushOutcome = item => {
+      if (!item || !isText(item.key)) return
+      const kind = isText(item.kind) ? safeBriefText(item.kind, 40) : 'outcome'
+      const key = safeBriefText(item.key, 160)
+      const dedupeKey = `${kind}:${key}`
+      if (seenOutcomes.has(dedupeKey) || outcomes.length >= 20) return
+      seenOutcomes.add(dedupeKey)
+      outcomes.push({
+        key,
+        kind,
+        status: isText(item.status) ? safeBriefText(item.status, 40) : null,
+        summary: safeBriefText(item.summary) || null,
+      })
+    }
+    try {
+      const external = typeof source?.outcomes === 'function' ? source.outcomes({ spaceId }) : []
+      if (Array.isArray(external)) for (const item of external) pushOutcome(item)
+    } catch { /* outcome source unavailable */ }
+    if (typeof intakeStore?.listTakeovers === 'function') {
+      for (const record of intakeStore.listTakeovers().filter(item => item.spaceId === spaceId && item.issueState === 'CLOSED')) {
+        pushOutcome({ key: `${record.repoKey}#${record.number}`, kind: 'issue-closed', status: 'closed', summary: record.title ?? null })
+      }
+    }
+    for (const item of deliveredRaw) {
+      pushOutcome({ key: item.id, kind: item.kind ?? 'result', status: 'delivered', summary: item.summary ?? null })
+    }
+    const startRequested = typeof intakeStore?.listTakeovers === 'function'
+      ? intakeStore.listTakeovers()
+        .filter(item => item.spaceId === spaceId && item.startIntent?.requested === true && item.issueState !== 'CLOSED' && item.scope?.state !== 'cancelled')
+        .map(item => `${item.repoKey}#${item.number}`)
+        .slice(0, 20)
+      : []
+    let authorization = {
+      policyStatus: 'unknown',
+      policyRevision: null,
+      startMode: null,
+      forbidden: null,
+      sourceRule: null,
+      startRequested,
+      manualDecisions: [],
+      denials: [],
+      note: '仅陈述现有台账记录，不代表新授权或推断批准。',
+    }
+    if (typeof source?.authorization === 'function') {
+      try {
+        const raw = source.authorization({ spaceId })
+        if (raw && typeof raw === 'object') {
+          authorization = {
+            policyStatus: isText(raw.policyStatus) ? safeBriefText(raw.policyStatus, 40) : 'verified',
+            policyRevision: Number.isSafeInteger(raw.policyRevision) ? raw.policyRevision : null,
+            startMode: isText(raw.startMode) ? safeBriefText(raw.startMode, 40) : null,
+            forbidden: typeof raw.forbidden === 'boolean' ? raw.forbidden : null,
+            sourceRule: isText(raw.sourceRule) ? safeBriefText(raw.sourceRule, 120) : null,
+            startRequested,
+            manualDecisions: Array.isArray(raw.manualDecisions)
+              ? raw.manualDecisions
+                .filter(item => isText(item?.issueKey) && (item.decision === 'approved' || item.decision === 'rejected'))
+                .slice(0, 20)
+                .map(item => ({
+                  issueKey: safeBriefText(item.issueKey, 160),
+                  decision: item.decision,
+                  recordedAt: isText(item.recordedAt) ? item.recordedAt : null,
+                  used: Boolean(item.usedAt || item.used),
+                }))
+              : [],
+            denials: Array.isArray(raw.denials)
+              ? raw.denials
+                .filter(item => isText(item?.issueKey) && isText(item?.reason))
+                .slice(0, 20)
+                .map(item => ({
+                  issueKey: safeBriefText(item.issueKey, 160),
+                  reason: safeBriefText(item.reason, 40),
+                  recordedAt: isText(item.recordedAt) ? item.recordedAt : null,
+                }))
+              : [],
+            note: '仅陈述现有台账记录，不代表新授权或推断批准。',
+          }
+        }
+      } catch { /* authorization source unavailable */ }
+    }
     const latestHandover = [...ledger.history].reverse().find(record => record.kind === 'handover' && record.status === 'committed' && record.toSessionId === current.sessionId && record.generation === current.generation)
     const recovery = latestHandover?.recovery ? clone(latestHandover.recovery) : null
     return {
       spaceId,
       generatedAt: new Date().toISOString(),
-      manager: { sessionId: current.sessionId, generation: current.generation, model: current.model, permissionPreset: current.permissionPreset, supplement: current.supplement },
+      manager: { sessionId: current.sessionId, generation: current.generation, model: current.model, permissionPreset: current.permissionPreset, supplement: safeBriefText(current.supplement, 4000) },
       oldSessions,
       history: ledger.history.map(record => ({ id: record.id, kind: record.kind, status: record.status, fromSessionId: record.fromSessionId, toSessionId: record.toSessionId, generation: record.generation ?? null, committedAt: record.committedAt ?? null, failedAt: record.failedAt ?? null, error: record.error ?? null, model: record.model ?? null, permissionPreset: record.permissionPreset ?? null, supplement: record.supplement ?? '' })),
-      inFlight: inFlight.map(item => ({ key: item.key, title: item.title ?? null })),
+      inFlight: inFlight.map(item => ({ key: item.key, title: safeBriefText(item.title) || null })),
       exceptions: collectExceptions(spaceId),
       pendingDecisions,
-      pendingResults: results.filter(item => item.status === 'pending' || item.status === 'delivering').map(item => ({ id: item.id, kind: item.kind, summary: item.summary, arrivedAt: item.arrivedAt, status: item.status })),
-      uncertainResults: results.filter(item => item.status === 'uncertain').map(item => ({ id: item.id, kind: item.kind, summary: item.summary, recipientSessionId: item.recipientSessionId, note: item.lastError })),
-      deliveredResults: results.filter(item => item.status === 'delivered').map(item => ({ id: item.id, recipientSessionId: item.recipientSessionId, deliveredAt: item.deliveredAt })),
+      outcomes,
+      authorization,
+      pendingResults: results.filter(item => item.status === 'pending' || item.status === 'delivering').map(item => ({ id: item.id, kind: item.kind, summary: safeBriefText(item.summary), arrivedAt: item.arrivedAt, status: item.status })),
+      uncertainResults: results.filter(item => item.status === 'uncertain').map(item => ({ id: item.id, kind: item.kind, summary: safeBriefText(item.summary), recipientSessionId: item.recipientSessionId, note: safeBriefText(item.lastError, 240) || null })),
+      deliveredResults: deliveredRaw.map(item => ({ id: item.id, recipientSessionId: item.recipientSessionId, deliveredAt: item.deliveredAt })),
       oldSessionContentCopied: false,
       ...(recovery ? {
         recovery,

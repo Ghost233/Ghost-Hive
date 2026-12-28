@@ -84,7 +84,7 @@ import { matchRepoCheckInstruction, readDirectUserText } from './lib/repo/check-
 import { executeDependencyVerification, renderDependencyVerification } from './lib/intake/dependency-verification.js'
 import { executeCancellationCoordination, renderCancellationCoordination } from './lib/intake/cancellation-coordination.js'
 import { executeMisassignmentReassignment, renderMisassignmentReassignment } from './lib/intake/misassignment.js'
-import { createReminderService } from './lib/reminders.js'
+import { createReminderService, noticeMessage } from './lib/reminders.js'
 import { createEventNotificationService } from './lib/automation/event-rules.js'
 
 import { createTaskReturnService, taskReturnHeader } from './lib/task-return/index.js'
@@ -1984,7 +1984,12 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   const readHandoverEvents = sessionId => readSessionEvents(svc('sessionController'), sessionId, AbortSignal.timeout(20000))
   const handoverHosts = {
     resolveAgent: async sessionId => { const resolved = await svc('sessionController').resolveAgent(sessionId); return resolved?.agent ?? null },
-    inject: (agent, message) => agent.inject(message),
+    inject: (agent, message) => {
+      const notice = noticeMessage([{ type: 'text', text: message.text }], {
+        kind: message.kind, form: 'notice', summary: message.summary,
+      })
+      return agent.inject(Object.freeze({ ...message, ...notice, id: message.id }))
+    },
     setModel: (agent, selection) => agent.model.select(selection),
     setPermission: (sessionId, preset) => {
       const live = svc('sessions').get(sessionId)
@@ -2005,6 +2010,61 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         .map(event => ({ id: event.id, issueKey: event.issueKey, type: event.type, title: event.title }))
     } catch { return [] }
   }
+  const handoverOutcomes = ({ spaceId }) => {
+    const items = []
+    try {
+      for (const record of finalMergeStore?.list?.() ?? []) {
+        if (record.spaceId !== spaceId || !['approved', 'merged'].includes(record.status)) continue
+        items.push({ key: record.issueKey, kind: 'final-merge', status: record.status, summary: record.pr?.number ? `PR #${record.pr.number}` : null })
+      }
+    } catch { /* optional store */ }
+    try {
+      for (const record of mainSettleStore?.list?.() ?? []) {
+        if (record.spaceId !== spaceId) continue
+        items.push({ key: `${record.mainKey}#${record.mainNumber}:${record.repoKey}`, kind: 'main-delivery', status: record.status ?? null, summary: record.pr?.number ? `PR #${record.pr.number}` : null })
+      }
+    } catch { /* optional store */ }
+    try {
+      for (const record of mergeStore?.list?.() ?? []) {
+        if (record.spaceId !== spaceId || !['merged', 'verified', 'settled'].includes(record.status)) continue
+        items.push({ key: record.issueKey, kind: 'integration-merge', status: record.status, summary: record.pr?.number ? `PR #${record.pr.number}` : null })
+      }
+    } catch { /* optional store */ }
+    try {
+      for (const record of executionPrStore?.list?.() ?? []) {
+        if (record.spaceId !== spaceId || !record.pr?.number) continue
+        items.push({ key: record.issueKey, kind: 'execution-pr', status: record.status ?? null, summary: `PR #${record.pr.number}` })
+      }
+    } catch { /* optional store */ }
+    try {
+      for (const record of reviewStore?.list?.() ?? []) {
+        if (record.spaceId !== spaceId || record.status !== 'passed') continue
+        items.push({ key: record.issueKey, kind: 'review', status: 'passed', summary: record.currentCandidate?.round ? `第 ${record.currentCandidate.round} 轮通过` : '审查通过' })
+      }
+    } catch { /* optional store */ }
+    return items
+  }
+  const handoverAuthorization = ({ spaceId }) => {
+    const policy = startAuthorizationStore.policy()
+    const policyRevision = startAuthorizationStore.revision()
+    const resolved = resolveStartPolicy(policy, { spaceId })
+    const spaceKeys = new Set(intakeStore.listTakeovers().filter(item => item.spaceId === spaceId).map(item => `${item.repoKey}#${item.number}`))
+    const manualDecisions = Object.entries(startAuthorizationStore.manualDecisions?.() ?? {})
+      .filter(([issueKey]) => spaceKeys.has(issueKey))
+      .map(([issueKey, entry]) => ({ issueKey, decision: entry.decision, recordedAt: entry.recordedAt ?? null, usedAt: entry.usedAt ?? null }))
+    const denials = Object.entries(startAuthorizationStore.denials?.() ?? {})
+      .filter(([issueKey]) => spaceKeys.has(issueKey))
+      .map(([issueKey, entry]) => ({ issueKey, reason: entry.reason, recordedAt: entry.recordedAt ?? null }))
+    return {
+      policyStatus: 'verified',
+      policyRevision,
+      startMode: resolved.mode ?? 'manual',
+      forbidden: resolved.forbidden === true,
+      sourceRule: resolved.forbiddenSourceRule ?? resolved.modeSourceRule ?? null,
+      manualDecisions,
+      denials,
+    }
+  }
   const managerHandover = createManagerHandover({
     store, intakeStore, executionStore, modelSettings, decisions, handoverStore: managerHandoverStore,
     workspaceRegistry: handoverRegistry,
@@ -2019,7 +2079,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       const catalog = await readModelCatalog(svc('llm'))
       return modelSettings.resolveRole({ role: 'space-manager', spaceId, repoKey: repo ? repositoryKey(repo) : null, catalog })
     },
-    briefSources: { pendingDecisions: pendingHandoverDecisions },
+    briefSources: { pendingDecisions: pendingHandoverDecisions, outcomes: handoverOutcomes, authorization: handoverAuthorization },
   })
   // #175: repository-owner handover. One durable ledger, independent state per repo.
   const ownerHandover = createOwnerHandover({
