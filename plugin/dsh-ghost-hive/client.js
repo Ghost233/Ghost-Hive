@@ -927,6 +927,22 @@ window.__ModuleLoader__.load({
         modelSettingsNoWorkspaces: '请先在项目空间绑定原生工作区。',
         modelSettingsCatalogUnavailable: '宿主模型目录暂不可用。',
         modelSettingsLoadFailed: '无法读取 Hive 模型设置。',
+        modelRoleSpaceManager: '空间总管',
+        modelRoleRepoOwner: '仓库负责人',
+        modelRoleExecution: '执行',
+        modelRoleReview: '独立审查',
+        modelRoleArbitration: '技术裁定',
+        modelSettingsOverviewTitle: '当前生效角色模型',
+        modelSettingsOverviewScopeGlobal: '全局范围',
+        modelSettingsRepoModeIndependent: '仓库独立生效',
+        modelSettingsRepoModeFollow: '跟随全局',
+        modelSettingsHostModel: '宿主默认模型',
+        modelSettingsHostEffort: '由宿主决定',
+        modelSettingsSelectToEdit: '点击角色卡片，将其当前生效的模型与强度预选到下方编辑器。',
+        modelSettingsEditorTitle: '角色模型编辑器（生成草稿）',
+        modelSettingsDraftBoundary: '此处只生成草稿指令，不会直接写入配置；在原生会话中检查并发送后，仍会按当前用户授权校验。',
+        modelSettingsStaleModel: '所选或预选的模型不在当前宿主可用目录中，未生成草稿；请重新选择可用模型。',
+        modelSettingsStaleEffort: '预选推理强度不被当前模型支持，草稿已改用模型默认强度；可按需重选。',
         navInspections: '巡检结果',
         inspTitle: '巡检结果',
         inspSubtitle: '跨空间核实监督巡检：每个空间独立保留最近 1000 条结果，第 1001 条只淘汰本空间最早记录；摘要淘汰不会删除或改写原生监督会话，原始历史仍从宿主原生会话按需读取。',
@@ -1791,6 +1807,22 @@ window.__ModuleLoader__.load({
         modelSettingsNoWorkspaces: 'Bind a native workspace in Project spaces first.',
         modelSettingsCatalogUnavailable: 'The host model catalog is unavailable.',
         modelSettingsLoadFailed: 'Could not load Hive model settings.',
+        modelRoleSpaceManager: 'Space manager',
+        modelRoleRepoOwner: 'Repository owner',
+        modelRoleExecution: 'Execution',
+        modelRoleReview: 'Independent review',
+        modelRoleArbitration: 'Arbitration',
+        modelSettingsOverviewTitle: 'Effective role models',
+        modelSettingsOverviewScopeGlobal: 'Global scope',
+        modelSettingsRepoModeIndependent: 'Repository overrides active',
+        modelSettingsRepoModeFollow: 'Following global defaults',
+        modelSettingsHostModel: 'Host default model',
+        modelSettingsHostEffort: 'Host managed',
+        modelSettingsSelectToEdit: 'Select a role card to prefill its current model and effort into the editor below.',
+        modelSettingsEditorTitle: 'Role model editor (command draft)',
+        modelSettingsDraftBoundary: 'This only builds a command draft and never writes settings directly. Sending it in a native session is still checked against current user authorization.',
+        modelSettingsStaleModel: 'The selected or prefilled model is not in the current host catalog. No draft was generated; choose an available model.',
+        modelSettingsStaleEffort: 'The prefilled reasoning effort is not offered by the current model. The draft uses the model default effort; pick another effort if needed.',
         navInspections: 'Inspections',
         inspTitle: 'Inspection results',
         inspSubtitle: 'Verified supervision patrols across spaces. Each space independently keeps its latest 1000 results; the 1001st evicts only its own earliest record. Evicting a summary never deletes or rewrites a native supervision session, and original history is read on demand from the Host.',
@@ -5329,6 +5361,20 @@ window.__ModuleLoader__.load({
       return `${host}/${host === 'github.com' ? name.toLowerCase() : name}`
     }
 
+    const MODEL_ROLE_META = [
+      { id: 'space-manager', labelKey: 'modelRoleSpaceManager', draftLabel: '空间总管' },
+      { id: 'repo-owner', labelKey: 'modelRoleRepoOwner', draftLabel: '仓库负责人' },
+      { id: 'execution', labelKey: 'modelRoleExecution', draftLabel: '执行' },
+      { id: 'review', labelKey: 'modelRoleReview', draftLabel: '独立审查' },
+      { id: 'arbitration', labelKey: 'modelRoleArbitration', draftLabel: '技术裁定' },
+    ]
+    const MODEL_SOURCE_LABEL_KEYS = { global: 'wizSourceGlobal', repository: 'wizSourceRepository', 'role-default': 'wizSourceRoleDefault', 'host-default': 'wizSourceHostDefault' }
+    const MODEL_SOURCE_BADGES = { global: 'hive-badge-ok', repository: 'hive-badge-info', 'role-default': 'hive-badge-muted', 'host-default': 'hive-badge-muted' }
+
+    function modelRoleMeta(roleId) {
+      return MODEL_ROLE_META.find(item => item.id === roleId) ?? null
+    }
+
     function ModelSettingsSection({ t, payload, startModelDraft, copyModelDraft }) {
       const [workspace, setWorkspace] = useState('')
       const [scope, setScope] = useState('global')
@@ -5337,23 +5383,37 @@ window.__ModuleLoader__.load({
       const [route, setRoute] = useState('')
       const [effort, setEffort] = useState('')
       const [feedback, setFeedback] = useState(null)
+      const modelTable = payload?.models ?? payload
+      const catalog = payload?.catalog ?? modelTable?.catalog ?? []
+      const byRepository = modelTable?.byRepository ?? []
       const bindings = (payload?.spaces ?? []).flatMap(space => repoListOf(space).map(repo => ({
         id: JSON.stringify([space.id, repo.workspaceId]), repo, space,
       })))
       const workspaces = bindings.filter(({ repo }) => repo.workspaceId)
       const selected = workspaces.find(item => item.id === workspace) ?? workspaces[0]
-      const roles = payload?.models?.roles ?? []
+      const selectedRepoKey = selected ? modelRepositoryKey(selected.repo) : null
+      const isRepository = scope === 'repository'
+      const repoScope = isRepository && selected
+        ? byRepository.find(entry => entry.spaceId === selected.space.id && entry.repoKey === selectedRepoKey) ?? null
+        : null
+      const roles = isRepository && repoScope?.roles ? repoScope.roles : (modelTable?.roles ?? [])
       const selectedRole = roles.find(item => item.role === role) ?? roles[0]
-      const catalog = payload?.catalog ?? []
       const model = catalog.find(item => `${item.provider}/${item.id}` === route)
       const efforts = model?.reasoningEfforts ?? []
       const selectedEffort = efforts.includes(effort) ? effort : ''
-      const isRepository = scope === 'repository'
+      const staleRoute = Boolean(route && !model)
+      const staleEffort = Boolean(effort && !selectedEffort)
       const followsGlobal = isRepository && action === 'follow'
+      const repoMode = isRepository ? (repoScope?.mode ?? modelTable?.repository?.mode ?? null) : null
+      const roleLabelText = item => {
+        const meta = modelRoleMeta(item.role)
+        return meta ? t(meta.labelKey) : (item.label ?? item.role)
+      }
       let draft = ''
       if (selected && selectedRole && (model || followsGlobal)) {
-        const clauses = [`角色 ${selectedRole.label ?? selectedRole.role}`, `范围 ${isRepository ? '本仓' : '全局'}`]
-        if (isRepository && bindings.length > 1) clauses.push(`仓库 ${modelRepositoryKey(selected.repo)}`)
+        const draftRoleLabel = modelRoleMeta(selectedRole.role)?.draftLabel ?? selectedRole.label ?? selectedRole.role
+        const clauses = [`角色 ${draftRoleLabel}`, `范围 ${isRepository ? '本仓' : '全局'}`]
+        if (isRepository && bindings.length > 1) clauses.push(`仓库 ${selectedRepoKey}`)
         if (followsGlobal) clauses.push('跟随全局')
         else {
           clauses.push(`模型 ${route}`)
@@ -5366,6 +5426,21 @@ window.__ModuleLoader__.load({
           h('label', { className: 'hive-label', htmlFor: label }, t(label)),
           h('select', { id: label, className: 'hive-select', value, onChange: e => { setFeedback(null); update(e.target.value) } }, options))
       const option = (value, label) => h('option', { key: value, value }, label)
+      const preselectRole = roleId => {
+        const target = roles.find(item => item.role === roleId)
+        setFeedback(null)
+        setRole(roleId)
+        if (isRepository) setAction('set')
+        const sel = target?.selection
+        if (sel?.provider && sel?.model) {
+          setRoute(`${sel.provider}/${sel.model}`)
+          setEffort(typeof sel.reasoningEffort === 'string' ? sel.reasoningEffort : '')
+        } else {
+          setRoute('')
+          setEffort('')
+        }
+      }
+      const changeWorkspace = value => { setWorkspace(value); setRoute(''); setEffort('') }
       const openDraft = () => {
         try {
           if (startModelDraft?.(selected.repo.workspaceId, draft) === false || !startModelDraft) setFeedback('modelSettingsOpenFailed')
@@ -5383,31 +5458,91 @@ window.__ModuleLoader__.load({
         payload === undefined ? h('p', { role: 'status' }, t('wizLoading')) : null,
         payload === null || (payload && !selectedRole) ? h('p', { role: 'status' }, t('modelSettingsLoadFailed')) : null,
         payload && !workspaces.length ? h('p', { role: 'status' }, t('modelSettingsNoWorkspaces')) : null,
-        payload && !catalog.length && !followsGlobal ? h('p', { role: 'status' }, t('modelSettingsCatalogUnavailable')) : null,
-        selected && selectedRole ? h('div', { className: 'hive-form' },
-          select('modelSettingsWorkspace', selected.id, setWorkspace, workspaces.map(({ id, repo, space }) => {
-            const name = repo.remote?.owner && repo.remote?.repo ? `${repo.remote.owner}/${repo.remote.repo}` : (repo.displayName ?? repo.repoName ?? repo.workspaceId)
-            return option(id, `${space.name ?? space.id} · ${name}`)
-          })),
-          select('modelSettingsScope', scope, setScope, [option('global', t('modelSettingsGlobal')), option('repository', t('modelSettingsRepository'))]),
-          select('modelSettingsRole', selectedRole.role, setRole, roles.map(item => option(item.role, item.label ?? item.role))),
-          isRepository ? select('modelSettingsAction', action, setAction, [option('set', t('modelSettingsSet')), option('follow', t('modelSettingsFollow'))]) : null,
-          !followsGlobal && catalog.length ? select('modelSettingsModel', route, value => { setRoute(value); setEffort('') }, [
-            option('', t('modelSettingsChooseModel')),
-            ...catalog.map(item => {
-              const id = `${item.provider}/${item.id}`
-              return option(id, item.name && item.name !== item.id ? `${item.name} (${id})` : id)
-            }),
-          ]) : null,
-          !followsGlobal && efforts.length ? select('modelSettingsEffort', selectedEffort, setEffort, [option('', t('modelSettingsDefaultEffort')), ...efforts.map(value => option(value, value))]) : null,
-          draft ? h('div', { className: 'hive-field' },
-            h('label', { className: 'hive-label', htmlFor: 'modelSettingsDraft' }, t('modelSettingsDraft')),
-            h('textarea', { id: 'modelSettingsDraft', className: 'hive-input', value: draft, readOnly: true, rows: 3 }),
-            h('div', { className: 'hive-owner-actions' },
-              h('button', { id: 'modelSettingsOpen', type: 'button', className: 'hive-btn hive-btn-primary', onClick: openDraft }, t('modelSettingsOpen')),
-              h('button', { id: 'modelSettingsCopy', type: 'button', className: 'hive-btn', onClick: copyDraft }, t('modelSettingsCopy')))) : null,
-          feedback ? h('p', { role: 'status', className: 'hive-meta' }, t(feedback)) : null) : null)
+        selected && selectedRole ? h(React.Fragment, null,
+          h('div', { className: 'hive-roles-scope-bar' },
+            select('modelSettingsWorkspace', selected.id, changeWorkspace, workspaces.map(({ id, repo, space }) => {
+              const name = repo.remote?.owner && repo.remote?.repo ? `${repo.remote.owner}/${repo.remote.repo}` : (repo.displayName ?? repo.repoName ?? repo.workspaceId)
+              return option(id, `${space.name ?? space.id} · ${name}`)
+            })),
+            select('modelSettingsScope', scope, setScope, [option('global', t('modelSettingsGlobal')), option('repository', t('modelSettingsRepository'))])),
+          h('div', { className: 'hive-roles-overview' },
+            h('div', { className: 'hive-roles-toolbar' },
+              h('h4', { className: 'hive-roles-heading' }, t('modelSettingsOverviewTitle')),
+              h('span', { className: 'hive-badge hive-badge-muted' }, isRepository && selectedRepoKey ? selectedRepoKey : t('modelSettingsOverviewScopeGlobal')),
+              repoMode === 'independent' || repoMode === 'follow'
+                ? h('span', { className: 'hive-badge ' + (repoMode === 'independent' ? 'hive-badge-info' : 'hive-badge-muted') }, t(repoMode === 'independent' ? 'modelSettingsRepoModeIndependent' : 'modelSettingsRepoModeFollow'))
+                : null),
+            h('div', { className: 'hive-roles-grid', role: 'group', 'aria-label': t('modelSettingsOverviewTitle') },
+              roles.map(item => {
+                const active = selectedRole?.role === item.role
+                return h('button', {
+                  key: item.role,
+                  id: `modelSettingsRoleCard-${item.role}`,
+                  type: 'button',
+                  className: 'hive-roles-card' + (active ? ' is-active' : ''),
+                  'aria-pressed': active,
+                  onClick: () => preselectRole(item.role),
+                },
+                  h('span', { className: 'hive-roles-card-top' },
+                    h('span', { className: 'hive-roles-name' }, roleLabelText(item)),
+                    h('span', { className: 'hive-badge ' + (MODEL_SOURCE_BADGES[item.source] ?? 'hive-badge-muted') }, t(MODEL_SOURCE_LABEL_KEYS[item.source] ?? 'wizSourceHostDefault'))),
+                  h('span', { className: 'hive-roles-model' }, item.selection?.provider && item.selection?.model
+                    ? `${item.selection.provider}/${item.selection.model}`
+                    : t('modelSettingsHostModel')),
+                  h('span', { className: 'hive-roles-meta' }, `${t('modelSettingsEffort')}: ${item.selection
+                    ? (item.selection.reasoningEffort ?? t('modelSettingsDefaultEffort'))
+                    : t('modelSettingsHostEffort')}`))
+              })),
+            h('p', { className: 'hive-roles-hint' }, t('modelSettingsSelectToEdit'))),
+          h('div', { className: 'hive-roles-editor' },
+            h('h4', { className: 'hive-roles-heading' }, t('modelSettingsEditorTitle')),
+            h('div', { className: 'hive-form' },
+              h('div', { className: 'hive-roles-form-grid' },
+                select('modelSettingsRole', selectedRole.role, setRole, roles.map(item => option(item.role, roleLabelText(item)))),
+                isRepository ? select('modelSettingsAction', action, setAction, [option('set', t('modelSettingsSet')), option('follow', t('modelSettingsFollow'))]) : null,
+                !followsGlobal && catalog.length ? select('modelSettingsModel', model ? route : '', value => { setRoute(value); setEffort(''); setFeedback(null) }, [
+                  option('', t('modelSettingsChooseModel')),
+                  ...catalog.map(item => {
+                    const id = `${item.provider}/${item.id}`
+                    return option(id, item.name && item.name !== item.id ? `${item.name} (${id})` : id)
+                  }),
+                ]) : null,
+                !followsGlobal && efforts.length ? select('modelSettingsEffort', selectedEffort, value => { setEffort(value); setFeedback(null) }, [option('', t('modelSettingsDefaultEffort')), ...efforts.map(value => option(value, value))]) : null),
+              !followsGlobal && !catalog.length ? h('p', { className: 'hive-roles-hint' }, t('modelSettingsCatalogUnavailable')) : null,
+              !followsGlobal && staleRoute ? h('p', { role: 'status', className: 'hive-roles-warning' }, t('modelSettingsStaleModel')) : null,
+              !followsGlobal && !staleRoute && staleEffort ? h('p', { role: 'status', className: 'hive-roles-warning' }, t('modelSettingsStaleEffort')) : null,
+              draft ? h('div', { className: 'hive-field' },
+                h('label', { className: 'hive-label', htmlFor: 'modelSettingsDraft' }, t('modelSettingsDraft')),
+                h('textarea', { id: 'modelSettingsDraft', className: 'hive-input', value: draft, readOnly: true, rows: 3 }),
+                h('div', { className: 'hive-owner-actions' },
+                  h('button', { id: 'modelSettingsOpen', type: 'button', className: 'hive-btn hive-btn-primary', onClick: openDraft }, t('modelSettingsOpen')),
+                  h('button', { id: 'modelSettingsCopy', type: 'button', className: 'hive-btn', onClick: copyDraft }, t('modelSettingsCopy'))),
+                h('p', { className: 'hive-roles-hint' }, t('modelSettingsDraftBoundary'))) : null,
+              feedback ? h('p', { role: 'status', className: 'hive-meta' }, t(feedback)) : null))) : null)
     }
+
+    const ROLES_CSS = [
+      '.hive-page .hive-roles-scope-bar { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px; margin-bottom: 16px; }',
+      '.hive-page .hive-roles-overview { display: flex; flex-direction: column; gap: 10px; margin-bottom: 18px; }',
+      '.hive-page .hive-roles-toolbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }',
+      '.hive-page .hive-roles-toolbar .hive-roles-heading { margin-right: auto; }',
+      '.hive-page .hive-roles-heading { margin: 0; font-size: 13.5px; font-weight: 600; line-height: 1.4; color: var(--dsw-alias-label-primary); }',
+      '.hive-page .hive-roles-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(184px, 1fr)); gap: 10px; }',
+      '.hive-page .hive-roles-card { appearance: none; font: inherit; text-align: left; display: flex; flex-direction: column; gap: 8px; min-width: 0; padding: 11px 12px; border-radius: 10px; border: 1px solid var(--dsw-alias-border-l3); background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-primary); cursor: pointer; transition: border-color 140ms ease, box-shadow 140ms ease; }',
+      '.hive-page .hive-roles-card:hover { border-color: var(--dsw-alias-state-business-primary); }',
+      '.hive-page .hive-roles-card.is-active { border-color: var(--dsw-alias-state-business-primary); box-shadow: 0 0 0 1px var(--dsw-alias-state-business-primary); }',
+      '.hive-page .hive-roles-card:focus-visible { outline: 2px solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary)); outline-offset: 2px; }',
+      '.hive-page .hive-roles-card-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 6px; flex-wrap: wrap; }',
+      '.hive-page .hive-roles-name { font-size: 13px; font-weight: 600; line-height: 1.35; overflow-wrap: anywhere; }',
+      '.hive-page .hive-roles-model { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; line-height: 1.45; overflow-wrap: anywhere; }',
+      '.hive-page .hive-roles-meta { font-size: 12px; line-height: 1.4; color: var(--dsw-alias-label-secondary); }',
+      '.hive-page .hive-roles-warning { margin: 10px 0 0; font-size: 12.5px; line-height: 1.5; color: var(--dsw-alias-state-warn-label); background: var(--dsw-alias-state-warn-tertiary); border-radius: 8px; padding: 7px 10px; }',
+      '.hive-page .hive-roles-hint { margin: 0; font-size: 12px; line-height: 1.5; color: var(--dsw-alias-label-secondary); }',
+      '.hive-page .hive-roles-editor { display: flex; flex-direction: column; gap: 10px; }',
+      '.hive-page .hive-roles-form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }',
+      '@media (max-width: 640px) { .hive-page .hive-roles-grid { grid-template-columns: 1fr; } }',
+      '@media (prefers-reduced-motion: reduce) { .hive-page .hive-roles-card { transition: none; } }',
+    ].join('\n')
 
     function useCapacityInput(current, presets) {
       const [draft, setDraft] = useState(null)
@@ -6191,7 +6326,7 @@ window.__ModuleLoader__.load({
         setTab('board')
       }
       return h('div', { className: 'hive-page', ref: pageRef },
-        h('style', null, PANEL_SCOPED_CSS + INBOX_TIMELINE_CSS + SWARM_CSS + NAVIGATION_CSS),
+        h('style', null, PANEL_SCOPED_CSS + INBOX_TIMELINE_CSS + SWARM_CSS + NAVIGATION_CSS + ROLES_CSS),
         h('div', { className: 'hive-shell' },
           onboarding === undefined
             ? h('div', { className: 'hive-card' }, h('p', { className: 'hive-card-desc', style: { margin: 0 } }, t('wizLoading')))

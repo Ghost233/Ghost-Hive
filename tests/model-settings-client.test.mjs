@@ -14,7 +14,7 @@ function loadSettings({ clipboard, nav, rpcCalls = [] } = {}) {
     capture(value) { settings = value },
   }
   assert.ok(source.includes(anchor))
-  vm.runInNewContext(source.replace(anchor, '    window.capture({ ModelSettingsSection })\n' + anchor), { window, navigator: { clipboard } })
+  vm.runInNewContext(source.replace(anchor, '    window.capture({ ModelSettingsSection, PANEL_DICTS, ROLES_CSS })\n' + anchor), { window, navigator: { clipboard } })
   let cursor = 0
   const state = []
   const react = {
@@ -42,7 +42,7 @@ function loadSettings({ clipboard, nav, rpcCalls = [] } = {}) {
     get: key => key === 'uiWorkspace' ? nav : undefined,
   })
   const main = registered.find(({ slot }) => slot.name === 'main')
-  return { render, main }
+  return { render, main, dicts: settings.PANEL_DICTS, rolesCss: settings.ROLES_CSS }
 }
 
 function find(node, predicate) {
@@ -126,4 +126,150 @@ test('the registered Hive panel uses native draft initialization and clipboard w
   assert.deepEqual(calls, [{ workspaceId: 'ws-one', prompt, whenDraftExists: 'keep' }])
   assert.deepEqual(copies, [prompt])
   assert.deepEqual(rpcCalls, [])
+})
+
+function findAll(node, predicate, out = []) {
+  if (node == null || typeof node !== 'object') return out
+  if (predicate(node)) out.push(node)
+  for (const child of node.children ?? []) findAll(child, predicate, out)
+  return out
+}
+
+function textOf(node) {
+  if (node == null) return ''
+  if (typeof node === 'string') return node
+  if (Array.isArray(node)) return node.map(textOf).join('')
+  return (node.children ?? []).map(textOf).join('')
+}
+
+test('role overview shows all five effective models, efforts and sources and card click preselects editor', async () => {
+  const { render, dicts, rolesCss } = loadSettings()
+  const t = key => dicts.zh[key] ?? key
+  const opened = []
+  const globalRoles = [
+    { role: 'space-manager', label: '空间总管', source: 'global', selection: { provider: 'mock', model: 'alpha', reasoningEffort: 'high' } },
+    { role: 'repo-owner', label: '仓库负责人', source: 'global', selection: { provider: 'mock', model: 'alpha' } },
+    { role: 'execution', label: '执行', source: 'role-default', selection: { provider: 'mock', model: 'beta', reasoningEffort: 'low' } },
+    { role: 'review', label: '独立审查', source: 'global', selection: { provider: 'mock', model: 'alpha' } },
+    { role: 'arbitration', label: '技术裁定', source: 'host-default', selection: null },
+  ]
+  const richPayload = {
+    spaces: [{ id: 'space-one', name: 'One', repo: { ...repository, remote: { host: 'github.com', owner: 'acme', repo: 'one' } } }],
+    models: { global: {}, repository: null, roles: globalRoles },
+    catalog: [
+      { provider: 'mock', id: 'alpha', name: 'Alpha', reasoningEfforts: ['low', 'high'] },
+      { provider: 'mock', id: 'beta', name: 'Beta', reasoningEfforts: ['low'] },
+    ],
+  }
+  const props = { t, payload: richPayload, startModelDraft: (...args) => opened.push(args) }
+  const get = key => find(render(props), node => node.props?.id === key)
+  const cards = findAll(render(props), node => node.props?.className?.split(' ').includes('hive-roles-card'))
+  assert.equal(cards.length, 5)
+  assert.ok(textOf(cards[2]).includes('mock/beta'))
+  assert.ok(textOf(cards[2]).includes('low'))
+  assert.ok(textOf(cards[2]).includes(t('wizSourceRoleDefault')))
+  assert.ok(textOf(cards[4]).includes(t('modelSettingsHostModel')))
+  assert.ok(rolesCss.includes('.hive-page .hive-roles-card'))
+  assert.ok(!/\.hive-btn(?![a-z-])/.test(rolesCss))
+
+  cards[2].props.onClick()
+  assert.equal(get('modelSettingsRole').props.value, 'execution')
+  assert.equal(get('modelSettingsModel').props.value, 'mock/beta')
+  assert.equal(get('modelSettingsEffort').props.value, 'low')
+  const draft = get('modelSettingsDraft').props.value
+  assert.equal(draft, '角色 执行 · 范围 全局 · 模型 mock/beta · 强度 low')
+  await get('modelSettingsOpen').props.onClick()
+  assert.deepEqual(opened, [['ws-one', draft]])
+})
+
+test('repository scope switches effective roles and repo keys accurately between independent and follow repositories', () => {
+  const { render, dicts } = loadSettings()
+  const t = key => dicts.zh[key] ?? key
+  const spaceA = { id: 'sa', name: 'A', repo: { workspaceId: 'ws-a', remote: { host: 'github.com', owner: 'Acme', repo: 'One' } } }
+  const spaceB = { id: 'sb', name: 'B', repo: { workspaceId: 'ws-b', remote: { host: 'github.com', owner: 'acme', repo: 'two' } } }
+  const globalRoles = [
+    { role: 'space-manager', label: '空间总管', source: 'global', selection: { provider: 'mock', model: 'alpha', reasoningEffort: 'high' } },
+    { role: 'execution', label: '执行', source: 'global', selection: { provider: 'mock', model: 'alpha', reasoningEffort: 'high' } },
+  ]
+  const byRepository = [
+    { spaceId: 'sa', repoKey: 'github.com/acme/one', workspaceId: 'ws-a', mode: 'independent', roles: [
+      { role: 'space-manager', label: '空间总管', source: 'global', selection: { provider: 'mock', model: 'alpha', reasoningEffort: 'high' } },
+      { role: 'execution', label: '执行', source: 'repository', selection: { provider: 'mock', model: 'beta', reasoningEffort: 'low' } },
+    ] },
+    { spaceId: 'sb', repoKey: 'github.com/acme/two', workspaceId: 'ws-b', mode: 'follow', roles: [
+      { role: 'space-manager', label: '空间总管', source: 'global', selection: { provider: 'mock', model: 'alpha', reasoningEffort: 'high' } },
+      { role: 'execution', label: '执行', source: 'global', selection: { provider: 'mock', model: 'alpha', reasoningEffort: 'high' } },
+    ] },
+  ]
+  const repoPayload = {
+    spaces: [spaceA, spaceB],
+    models: { global: {}, repository: null, roles: globalRoles, byRepository },
+    catalog: [{ provider: 'mock', id: 'alpha', reasoningEfforts: ['low', 'high'] }, { provider: 'mock', id: 'beta', reasoningEfforts: ['low'] }],
+  }
+  const { render: rerender } = loadSettings()
+  void rerender
+  const props = { t, payload: repoPayload }
+  const get = key => find(render(props), node => node.props?.id === key)
+  const choose = (key, value) => get(key).props.onChange({ target: { value } })
+  const overviewText = () => textOf(find(render(props), node => node.props?.className?.split(' ').includes('hive-roles-overview')))
+  assert.ok(overviewText().includes(t('modelSettingsGlobal')))
+
+  choose('modelSettingsScope', 'repository')
+  assert.ok(overviewText().includes('mock/beta'), 'repository A shows independent execution model')
+  assert.ok(overviewText().includes(t('modelSettingsRepoModeIndependent')))
+  findAll(render(props), node => node.props?.className?.split(' ').includes('hive-roles-card'))[1].props.onClick()
+  assert.equal(get('modelSettingsDraft').props.value, '角色 执行 · 范围 本仓 · 仓库 github.com/acme/one · 模型 mock/beta · 强度 low')
+
+  choose('modelSettingsWorkspace', JSON.stringify(['sb', 'ws-b']))
+  assert.ok(!overviewText().includes('mock/beta'), 'repository B must not show repository A independent model')
+  assert.ok(overviewText().includes(t('modelSettingsRepoModeFollow')))
+  assert.equal(get('modelSettingsDraft'), null, 'switching repository must not carry repository A draft model into repository B')
+  choose('modelSettingsAction', 'follow')
+  assert.equal(get('modelSettingsDraft').props.value, '角色 执行 · 范围 本仓 · 仓库 github.com/acme/two · 跟随全局')
+  const cards = findAll(render(props), node => node.props?.className?.split(' ').includes('hive-roles-card'))
+  cards[0].props.onClick()
+  assert.equal(get('modelSettingsAction').props.value, 'set')
+  assert.equal(get('modelSettingsRole').props.value, 'space-manager')
+  assert.equal(get('modelSettingsDraft').props.value, '角色 空间总管 · 范围 本仓 · 仓库 github.com/acme/two · 模型 mock/alpha · 强度 high')
+})
+
+test('english labels localize roles and sources without changing canonical draft clauses', () => {
+  const { render, dicts } = loadSettings()
+  const t = key => dicts.en[key] ?? key
+  const enPayload = {
+    spaces: [{ id: 'space-one', name: 'One', repo: { ...repository, remote: { host: 'github.com', owner: 'acme', repo: 'one' } } }],
+    models: { roles: [{ role: 'execution', label: '执行', source: 'role-default', selection: { provider: 'mock', model: 'alpha' } }] },
+    catalog: [{ provider: 'mock', id: 'alpha' }],
+  }
+  const props = { t, payload: enPayload }
+  const card = find(render(props), node => node.props?.className?.split(' ').includes('hive-roles-card'))
+  assert.ok(textOf(card).includes('Execution'))
+  assert.ok(textOf(card).includes('Role default'))
+  find(render(props), node => node.props?.className?.split(' ').includes('hive-roles-card')).props.onClick()
+  assert.equal(find(render(props), node => node.props?.id === 'modelSettingsDraft').props.value, '角色 执行 · 范围 全局 · 模型 mock/alpha')
+})
+
+test('stale prefilled model or unsupported effort never produces an invalid command draft', () => {
+  const { render, dicts } = loadSettings()
+  const t = key => dicts.zh[key] ?? key
+  const stalePayload = {
+    spaces: [{ id: 'space-one', name: 'One', repo: repository }],
+    models: { roles: [
+      { role: 'space-manager', label: '空间总管', source: 'repository', selection: { provider: 'mock', model: 'retired', reasoningEffort: 'high' } },
+      { role: 'execution', label: '执行', source: 'repository', selection: { provider: 'mock', model: 'alpha', reasoningEffort: 'ultra' } },
+    ] },
+    catalog: [{ provider: 'mock', id: 'alpha', reasoningEfforts: ['high'] }],
+  }
+  const props = { t, payload: stalePayload }
+  const get = key => find(render(props), node => node.props?.id === key)
+  findAll(render(props), node => node.props?.className?.split(' ').includes('hive-roles-card'))[0].props.onClick()
+  assert.equal(get('modelSettingsModel').props.value, '')
+  assert.equal(get('modelSettingsDraft'), null)
+  assert.equal(get('modelSettingsOpen'), null)
+  assert.ok(find(render(props), node => node.props?.className === 'hive-roles-warning'))
+
+  findAll(render(props), node => node.props?.className?.split(' ').includes('hive-roles-card'))[1].props.onClick()
+  assert.equal(get('modelSettingsModel').props.value, 'mock/alpha')
+  assert.equal(get('modelSettingsEffort').props.value, '')
+  assert.equal(get('modelSettingsDraft').props.value, '角色 执行 · 范围 全局 · 模型 mock/alpha')
 })
