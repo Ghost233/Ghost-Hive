@@ -1734,7 +1734,12 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       if (current()) await resumePendingAdjudications()
       if (current()) await resumePendingReviews()
       if (current()) await capacity.capacityService?.resumeManaged(undefined, missingEvidence({
-        executionStore, taskReturn, selection: supervisionConfigResolved,
+        executionStore, reviewStore, adjudicationStore, taskReturn, selection: supervisionConfigResolved,
+        verifyRole: async (review, row, events) => {
+          if (row.kind === 'review') assertNativeReviewContextBound({ reviewStore, record: review, reviewerSessionId: row.sessionId, events })
+          const candidate = await readCandidate({ exec: execFileAsync, worktreePath: review.worktreePath })
+          return !candidate.dirty && candidate.branch === review.branch && candidate.head === row.candidate
+        },
         get llm() { return svc('llm') }, agent: id => svc('agents')?.get(id),
         canActInSpace: id => current() && canActInSpace(id),
         readEvents: id => readSessionEvents(svc('sessionController'), id, AbortSignal.timeout(5000), { strict: true }),

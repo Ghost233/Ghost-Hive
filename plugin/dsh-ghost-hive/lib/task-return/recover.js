@@ -145,30 +145,70 @@ async function extractHints(deps, text, current) {
   }
 }
 
-// Only the original executor can supply a missing formal return. Model output
-// selects literal excerpts for inspection, never tool arguments or decisions.
+// Recheck the current independent assignment even when the executor seat has been released.
+function roleReview(deps, live, row) {
+  const review = deps.reviewStore.getLatestByIssue(live.repoKey, live.number)
+  if (!review || review.executionId !== live.id || review.issueKey !== row.issueKey || review.spaceId !== row.spaceId
+    || review.currentCandidate.commit !== row.candidate || review.currentCandidate.round !== row.round
+    || (review.activeExecutorSessionId ?? review.executorSessionId) !== live.sessionId
+    || live.sessionId !== row.executorSessionId || row.sessionId === live.sessionId) return
+  const judging = row.kind === 'adjudication'
+  const role = judging ? deps.adjudicationStore.getByReview(review.id) : review
+  const briefing = role?.briefings?.at(-1)
+  if (role?.id !== row.id || role.executionId !== live.id || role.issueKey !== row.issueKey || role.spaceId !== row.spaceId
+    || briefing?.deliveryId !== row.deliveryId || briefing.sessionId !== row.sessionId || !['accepted', 'observed'].includes(briefing.outcome)) return
+  if (judging) {
+    if (review.status !== 'adjudication-required' || role.status !== 'in-progress' || role.reviewId !== review.id
+      || role.trigger?.candidateCommit !== row.candidate || role.adjudicator.sessionId !== row.sessionId
+      || review.reviewer.sessionId === row.sessionId) return
+  } else if (review.status !== 'in-review' || review.reviewer.sessionId !== row.sessionId
+    || briefing.commit !== row.candidate || briefing.round !== row.round) return
+  return review
+}
+
 export function missingEvidence(deps, report) {
+  const tools = { task: 'hive_return_task_result', review: 'hive_submit_review_round', adjudication: 'hive_submit_adjudication' }
+  const missing = new Map()
+  for (const row of report) {
+    if (row.status !== 'missing' || !Object.hasOwn(tools, row.kind)) continue
+    const rows = missing.get(row.executionId) ?? []
+    rows.push(row)
+    missing.set(row.executionId, rows)
+  }
   return async (record, eligible, idle) => {
-    const row = report.find(x => x.kind === 'task' && x.status === 'missing' && x.executionId === record.id
-      && x.sessionId === record.sessionId && x.issueKey === record.issueKey && x.spaceId === record.spaceId
-      && x.deliveryId === record.seats.at(-1)?.deliveryId)
-    if (!row) return
+    for (const row of missing.get(record.id) ?? []) await collect(row, record, eligible, idle)
+  }
+  async function collect(row, record, eligible, idle) {
+    const task = row.kind === 'task'
+    if (!task && (!row.id || !row.candidate || !row.round || !row.executorSessionId)) return
+    const tool = tools[row.kind]
     const current = () => {
       const live = deps.executionStore.getById(record.id)
-      const d = live?.deliveries.at(-1)
-      return live?.sessionId === row.sessionId && live.status !== 'settled' && live.seats.at(-1)?.status === 'held'
-        && live.seats.at(-1).deliveryId === row.deliveryId && d?.id === row.deliveryId && d.sessionId === row.sessionId
-        && !d.superseded && !d.evidenceCheck?.asked && d.evidenceCheck?.reason !== 'missing-formal-return'
+      if (!live || live.issueKey !== row.issueKey || live.spaceId !== row.spaceId || !eligible(live) || !deps.canActInSpace(row.spaceId)) return false
+      if (!task) return live.resultQuestions?.[row.kind] !== row.deliveryId && roleReview(deps, live, row)
+      if (live.seats.at(-1)?.deliveryId !== row.deliveryId) return false
+      const d = live.deliveries.at(-1)
+      return live.sessionId === row.sessionId && live.status !== 'settled' && live.seats.at(-1)?.status === 'held'
+        && d?.id === row.deliveryId && d.sessionId === row.sessionId
+        && !d.superseded && !d.evidenceCheck?.asked
         && ['accepted', 'observed'].includes(d.status)
-        && (!d.endKind || d.endKind === 'completed') && eligible(live) && deps.canActInSpace(row.spaceId)
+        && (!d.endKind || d.endKind === 'completed')
     }
-    const received = async () => (await deps.taskReturn.listReturns()).some(x => x.issueKey === row.issueKey)
-    if (!current() || await received() || !await idle()) return
+    const received = async () => !task
+      ? deps.taskReturn.listPendingDecisions().some(x => x.kind === row.kind && x.id === row.id && x.round === row.round)
+      : (await deps.taskReturn.listReturns()).some(x => x.issueKey === row.issueKey)
+    if (!current() || await received() || !await idle(row.sessionId)) return
     const events = await deps.readEvents(row.sessionId)
     const receipt = summarizeDelivery(events, row.deliveryId)
     if (!current() || finalResult(events, row) !== 'missing' || events.at(-1)?.seq !== receipt.endSeq) return
     const window = events.filter(e => e.seq >= receipt.userSeq)
-    if (window.some(e => e.data?.name === 'hive_return_task_result')) return
+    if (window.some(e => e.data?.name === tool)) return
+    if (!task) {
+      const review = current()
+      if (!review || !await deps.verifyRole(review, row, events) || !await idle(row.sessionId)
+        || !isDeepStrictEqual(events, await deps.readEvents(row.sessionId)) || await received() || !current()) return
+      return ask('')
+    }
     const message = window.findLast(e => e.type === 'assistant/message')
     const parts = message?.data.message?.content ?? message?.data.content
     const text = redactSensitiveText(typeof parts === 'string' ? parts : (parts ?? []).filter(x => x.type === 'text').map(x => x.text).join('\n'))
@@ -179,19 +219,26 @@ export function missingEvidence(deps, report) {
       ? await extractHints(deps, text, current) : {}
     summary ??= hints.summary
     evidence ??= hints.evidence
-    if (!current() || !await idle() || !isDeepStrictEqual(events, await deps.readEvents(row.sessionId)) || await received() || !current()) return
+    if (!current() || !await idle(row.sessionId) || !isDeepStrictEqual(events, await deps.readEvents(row.sessionId)) || await received() || !current()) return
     // UTF-16 ranges in the redacted native message. No excerpts, URLs or model errors on disk.
     const range = value => value && [text.indexOf(value), text.indexOf(value) + value.length]
     const check = { seq: message?.seq, summary: range(summary), evidence: range(evidence), model: hints.model,
       reason: summary && evidence ? 'missing-formal-return' : summary ? 'missing-evidence' : evidence ? 'missing-summary' : 'missing-both' }
     const gap = [!summary && '已有成果摘要', !evidence && '已有证据位置'].filter(Boolean).join('、')
     deps.executionStore.update(record.id, next => { next.deliveries.at(-1).evidenceCheck = check })
-    if (!gap) return
-    const agent = deps.agent(row.sessionId)
-    if (!current() || agent?.status !== 'idle' || typeof agent.inject !== 'function') return
-    deps.executionStore.update(record.id, next => { next.deliveries.at(-1).evidenceCheck.asked = true })
-    agent.inject(noticeMessage([{ type: 'text', text: `${row.issueKey} 仅请补充${gap}。保留原成果，不重新开发、测试或执行其他操作。` }],
-      { kind: 'hive-result-evidence', form: 'notice', summary: '补充缺失证据' }))
+    ask(gap)
+
+    function ask(gap) {
+      const agent = deps.agent?.(row.sessionId)
+      if (!current() || agent?.status !== 'idle' || typeof agent.inject !== 'function') return
+      deps.executionStore.update(record.id, next => {
+        if (task) next.deliveries.at(-1).evidenceCheck.asked = true
+        else (next.resultQuestions ??= {})[row.kind] = row.deliveryId
+      })
+      const target = task ? row.issueKey : `${row.issueKey}（${row.id}，候选 ${row.candidate}，第 ${row.round} 轮）`
+      const text = `${target} 仅请补充${gap ? gap + '及' : ''}原正式结果（${tool}）。沿用原交办权限和已有结论，不重新开发、测试或扩大范围。`
+      agent.inject(noticeMessage([{ type: 'text', text }], { kind: 'hive-result-evidence', form: 'notice', summary: '补充正式结果' }))
+    }
   }
 }
 

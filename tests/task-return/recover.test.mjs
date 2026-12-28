@@ -66,8 +66,14 @@ test('完整原文先于模型，迟到的回执、后续用户回合和历史�
       if (mode === 'late') f.saved.push({ issueKey })
       yield { type: 'text-delta', text: '{}' }
     } }
-    f.agent = () => assert.fail(mode)
+    const notices = []
+    f.agent = () => mode === 'complete' ? { status: 'idle', inject: notice => notices.push(notice) } : assert.fail(mode)
     await missingEvidence(f, report)(f.execution, () => mode !== 'stopped', async () => true)
+    if (mode === 'complete') {
+      assert.equal(notices.length, 1)
+      assert.match(JSON.stringify(notices), /仅请补充原正式结果（hive_return_task_result）/)
+      assert.doesNotMatch(JSON.stringify(notices), /已有成果摘要|已有证据位置/)
+    }
     assert.equal(calls, mode === 'late' ? 1 : 0, mode)
     const check = f.execution.deliveries[0].evidenceCheck
     if (mode !== 'complete') assert.equal(check, undefined)
