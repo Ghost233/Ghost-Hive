@@ -1,5 +1,6 @@
 // Real DSH and Hive tools. Only the model and issue registrations are fixtures.
 import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -93,6 +94,7 @@ if (route === '/receive') {
 }
 `
 
+const testCommand = 'node --test offline.test.mjs'
 const tool = 'hive_return_task_result'
 const args = { reference: 'acme-org/service-a#10', summary: 'completed-10', evidence: [], receiptId: 'receipt-10' }
 const marker = () => 'HIVE-RESULT ' + JSON.stringify({ tool, args })
@@ -105,12 +107,16 @@ async function reply({ allUserTexts, toolMsgs, textOf, wsDir, tokens }) {
   if (!textOf(toolMsgs[0].content).includes(tokens.alphaFile)) return { content: 'Read failed' }
   if (toolMsgs.length === 1) return { toolCalls: [{ id: 'call_write', name: 'write', arguments: { file_path: path.join(wsDir, 'result.txt'), content: tokens.alphaFile.toUpperCase() } }] }
   if (toolMsgs.length === 2) return { toolCalls: [{ id: 'call_test', name: 'bash', arguments: {
-    description: 'Test and commit isolated offline output', workdir: wsDir,
-    command: 'node --test offline.test.mjs && git add result.txt && git commit -m offline',
+    description: '[HIVE-TEST] Verify isolated offline output', workdir: wsDir,
+    command: testCommand,
   } }] }
-  if (toolMsgs.length === 3) return { toolCalls: [{ id: 'call_head', name: 'bash', arguments: { description: 'Verify offline candidate', workdir: wsDir, command: 'git rev-parse HEAD' } }] }
-  if (toolMsgs.length === 4) {
-    const output = textOf(toolMsgs[3].content)
+  if (toolMsgs.length === 3) return { toolCalls: [{ id: 'call_commit', name: 'bash', arguments: {
+    description: 'Commit isolated offline output', workdir: wsDir,
+    command: 'git add result.txt && git commit -m offline',
+  } }] }
+  if (toolMsgs.length === 4) return { toolCalls: [{ id: 'call_head', name: 'bash', arguments: { description: 'Verify offline candidate', workdir: wsDir, command: 'git rev-parse HEAD' } }] }
+  if (toolMsgs.length === 5) {
+    const output = textOf(toolMsgs[4].content)
     const sha = output.trim()
     if (!/^[a-f0-9]{40}$/.test(sha)) return { content: 'Candidate unavailable' }
     args.evidence = [sha]
@@ -127,6 +133,7 @@ async function run({ bridge, wsDir, waitUntil, temp, pid, nonce }) {
     "import assert from 'node:assert/strict'",
     "import { readFileSync } from 'node:fs'",
     "assert.equal(readFileSync('result.txt', 'utf8'), readFileSync('alpha.txt', 'utf8').trim().toUpperCase())",
+    "console.log('offline-output-sentinel')",
   ].join('\n'))
   git('add', '.')
   git('commit', '-qm', 'baseline')
@@ -165,14 +172,14 @@ async function run({ bridge, wsDir, waitUntil, temp, pid, nonce }) {
   await finished(1)
   const log = await events()
   const result = id => log.find(e => e.type === 'tool/result' && e.data.message.source.callId === id).data.message
-  for (const id of ['call_read', 'call_write', 'call_test', 'call_head']) assert.equal(result(id).isError, false, id)
+  for (const id of ['call_read', 'call_write', 'call_test', 'call_commit', 'call_head']) assert.equal(result(id).isError, false, id)
   assert.equal(result('call_head').content[0].text.trim(), args.evidence[0])
   assert.match(args.evidence[0], /^[a-f0-9]{40}$/)
   assert.equal(git('rev-parse', 'HEAD'), args.evidence[0])
   assert.equal(git('rev-parse', 'HEAD^'), baseCommit)
   assert.equal(git('status', '--porcelain'), '')
   assert.equal(git('diff', '--name-only', baseCommit, 'HEAD'), 'result.txt')
-  assert.deepEqual(log.filter(e => e.type === 'tool/call').map(e => e.data.name), ['read', 'write', 'bash', 'bash', tool])
+  assert.deepEqual(log.filter(e => e.type === 'tool/call').map(e => e.data.name), ['read', 'write', 'bash', 'bash', 'bash', tool])
   assert.equal(log.filter(e => e.data?.error?.code === 'UNKNOWN_TOOL').length, 1)
   const lastReply = events => events.findLast(e => e.type === 'assistant/message').data.message.content
   assert.ok(JSON.stringify(lastReply(log)).includes(JSON.stringify(marker()).slice(1, -1)))
@@ -187,6 +194,18 @@ async function run({ bridge, wsDir, waitUntil, temp, pid, nonce }) {
   }, 15000)
   assert.equal(status.phase, 'awaiting-manual-resume')
   assert.deepEqual(receipts(), {})
+  const lifecycle = JSON.parse(fs.readFileSync(path.join(temp, 'hive-state/lifecycle.json'), 'utf8'))
+  const report = lifecycle.reconciliations.at(-1)
+  const entry = report.entries.find(e => e.sessionId === sessionId && e.issueKey === 'github.com/acme-org/service-a#10')
+  assert.ok(entry, 'Missing offline execution in startup reconciliation')
+  const call = log.find(e => e.type === 'tool/call' && e.data.callId === 'call_test')
+  assert.match(result('call_test').content[0].text, /offline-output-sentinel/)
+  assert.doesNotMatch(JSON.stringify(report), /offline-output-sentinel|offline\.test\.mjs|Verify isolated offline output/)
+  assert.deepEqual(entry.tests, [{
+    nativeSeq: call.seq, commandDigest: createHash('sha256').update(testCommand).digest('hex'),
+    exitCode: 0, head: null, status: 'unverified',
+  }])
+  assert.ok(report.unverified.includes(entry.issueKey))
   assert.equal((await change('resume')).phase, 'active')
   const saved = receipts()
   assert.deepEqual(Object.keys(saved), [args.receiptId])
