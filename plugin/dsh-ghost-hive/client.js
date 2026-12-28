@@ -844,6 +844,7 @@ window.__ModuleLoader__.load({
         customColor: '自定义颜色（#RRGGBB）',
         saveSpace: '保存空间信息',
         saving: '保存中…',
+        managerBlankReturn: '这是当前主管对话。首次发送前，侧栏会显示「新会话」。切走后可从「项目空间」里的「与主管聊天」返回。',
         managerTitle: '项目主管', chatManager: '与主管聊天', newManager: '首次打开将创建专属会话，无需工单', bindManager: '请先绑定工作区', managerReady: '已登记', defaultManagerModel: '宿主默认', openingManager: '打开中…', managerArchivedStatus: '已归档', unarchiveManager: '取消归档并打开原主管', unarchivingManager: '恢复中…', unarchiveManagerFailed: '取消归档未完成，请重试或手动取消归档。', managerBindingChanged: '主管绑定已变更，未打开其他会话，请重试。', unarchiveUnavailable: '当前环境不支持直接取消归档，请在会话列表开启「显示已归档」后手动取消归档。', newManagerChat: '发起新的主管对话', creatingNewManager: '创建中…', confirmNewManagerChat: '确认发起', openNewManagerChat: '打开新主管对话', newManagerChatConfirmHint: '新会话将接任主管，接续在办工单。它使用全新上下文，不会复制原对话。旧会话的历史、草稿和归档状态保持不变，不会自动发送消息。', newManagerChatBriefPending: '交接摘要尚未完成或生成异常；请勿重复创建，请打开新对话并核对当前空间进度后再继续。', newManagerChatNavFailed: '新主管对话已创建（会话 ID：{id}），但未能自动打开。请勿重复创建，可在会话列表中直接打开该 ID。', newManagerChatRefreshFailed: '新主管对话已创建，但刷新空间状态失败，请稍后手动刷新。', newManagerChatFailed: '发起新的主管对话失败，请稍后重试。', newManagerChatCreated: '已发起新的主管对话（会话 ID：{id}）。', newManagerChatInvalidResult: '新主管对话返回缺少有效会话 ID，未切换或打开会话。',
         savedSpace: '空间信息已保存。',
         removeSpace: '删除项目空间', confirmRemove: '确认删除', removedSpace: '已删除项目空间', deletingSpace: '删除中…',
@@ -1810,6 +1811,7 @@ window.__ModuleLoader__.load({
         customColor: 'Custom color (#RRGGBB)',
         saveSpace: 'Save space settings',
         saving: 'Saving…',
+        managerBlankReturn: 'This is the current manager chat. Until your first message, it appears as New. Reopen it from Project spaces → Chat with manager.',
         managerTitle: 'Project manager', chatManager: 'Chat with manager', newManager: 'First click creates a dedicated chat. No issue needed.', bindManager: 'Bind a workspace first', managerReady: 'Registered', defaultManagerModel: 'Host default', openingManager: 'Opening…', managerArchivedStatus: 'Archived', unarchiveManager: 'Unarchive & open manager', unarchivingManager: 'Restoring…', unarchiveManagerFailed: 'Unarchive did not complete. Retry or unarchive manually.', managerBindingChanged: 'Manager binding changed; no other session was opened. Please retry.', unarchiveUnavailable: 'Direct unarchive is unavailable. Enable "Archived sessions" and unarchive manually.', newManagerChat: 'Start new manager chat', creatingNewManager: 'Creating…', confirmNewManagerChat: 'Confirm new chat', openNewManagerChat: 'Open new manager chat', newManagerChatConfirmHint: 'The new session will take over as manager and continue active tickets. It uses fresh context and does not copy the prior conversation. The old session history, draft, and archive state stay unchanged, and no message is sent automatically.', newManagerChatBriefPending: 'The handoff summary is still pending or failed. Do not create another one—open the new chat and verify current space progress before continuing.', newManagerChatNavFailed: 'New manager chat was created (session ID: {id}), but could not be opened automatically. Do not create another one—open this session ID from the session list.', newManagerChatRefreshFailed: 'New manager chat was created, but refreshing the space snapshot failed. Refresh manually later.', newManagerChatFailed: 'Failed to start a new manager chat. Please try again.', newManagerChatCreated: 'Started a new manager chat (session ID: {id}).', newManagerChatInvalidResult: 'New manager chat returned no valid session ID; no session was opened.',
         savedSpace: 'Space settings saved.',
         removeSpace: 'Delete space', confirmRemove: 'Confirm deletion', removedSpace: 'Deleted space', deletingSpace: 'Deleting…',
@@ -6391,6 +6393,24 @@ window.__ModuleLoader__.load({
     // write, no daemon process.
     const ENTRY_POLL_MS = 30_000
 
+    // DSH labels a session 'New' until turn/start, even after rename and notice delivery.
+    // Reuse the sidebar's snapshot. Never create a turn just to change the native label.
+    function ManagerComposerHint({ session, statusStore, t }) {
+      const [, redraw] = useState(0)
+      useEffect(() => {
+        if (session?.blank) return statusStore.subscribe(() => redraw(n => n + 1))
+      }, [session?.blank, statusStore])
+      if (!session?.blank || !session.sessionId) return null
+      const manager = statusStore.snapshot()?.spaces?.find(space => space.managerSessionId === session.sessionId)
+      if (!manager) return null
+      return h('div', { role: 'status', 'data-hive-manager': 'current', style: {
+        marginBottom: 8, padding: '9px 12px', borderRadius: 10, background: 'var(--dsw-alias-bg-layer-1)',
+        border: '1px solid var(--dsw-alias-border-l2)', lineHeight: 1.5, overflowWrap: 'anywhere',
+      } }, h('strong', { style: { fontSize: 14 } }, manager.name, ' · ', t('managerTitle')),
+      h('div', { style: { fontSize: 13, color: 'var(--dsw-alias-label-secondary)' } }, t('managerBlankReturn')))
+    }
+
+
     // One serialized, cancellable refresh loop. A refresh in flight never starts
     // a second one; a failed refresh keeps the last good snapshot AND its time,
     // so a stale entry is distinguishable from a fresh one. Wake-ups: the owned
@@ -7049,6 +7069,7 @@ window.__ModuleLoader__.load({
         const tStats = ctx.locale.bind(STATS_NS)
         const callRemote = async (method, args) => {
           const result = await ctx.connection.rpc.call('/api', 'hive/' + method, { args })
+          if (result?.ok && (method === 'newManagerChat' || method === 'managerChat')) statusStore.kick()
           if (!result?.ok) {
             const err = new Error(result?.error?.message ?? 'hive/' + method + ' failed')
             err.code = result?.error?.code
@@ -7237,6 +7258,10 @@ window.__ModuleLoader__.load({
           callBoard: () => callRemote('board', {}),
         })
         ctx.effect(() => () => statusStore.stop(), 'ghost-hive: status store lifecycle')
+        ctx.effect(() => ctx.slots.inject('conversation.input.dock', () => ctx.slots.register({
+          name: 'conversation.input.dock', id: 'ghost-hive-manager', order: 15, locale: NS,
+          inject: () => ({ t, statusStore }),
+        }, ManagerComposerHint)), 'ghost-hive: first manager turn')
         // A reconnected wire repulls immediately (official connection event).
         if (typeof ctx.on === 'function') {
           ctx.effect(() => ctx.on('connection/reset', () => statusStore.kick()), 'ghost-hive: refresh on reconnect')

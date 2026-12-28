@@ -124,8 +124,36 @@ function bootPlugin(t, stateDir, { requireSourceKind = false, archivedSessions =
     archivedSessionIds: [...archivedSet],
   })
   host.store.setManagerSession({ spaceId: bound.id, sessionId: 's1' })
-  return { host, remote, space: bound, agents, live, archivedSet, unarchiveCalls, getCreateCalls: () => createCalls, workspaces }
+  return { host, remote, space: bound, agents, live, stubs, archivedSet, unarchiveCalls, getCreateCalls: () => createCalls, workspaces }
 }
+
+test('targeted manager validation refuses hidden, child and mismatched live identities', async t => {
+  const { remote, space, agents, live, stubs, host } = bootPlugin(t, tmp(t))
+  const transfer = () => remote.managerHandover(space.id, { targetSessionId: 's2' })
+  live.s2 = agents.s2.session
+  stubs.remoteAccess = { allows: () => false }
+  await assert.rejects(transfer, /原生根会话/)
+  stubs.remoteAccess.allows = () => true
+  live.s2.header.parentSession = 's3'
+  await assert.rejects(transfer, /原生根会话/)
+  delete live.s2.header.parentSession
+  live.s2 = agents.s3.session
+  await assert.rejects(transfer, /原生根会话/)
+  assert.equal(host.store.getSpace(space.id).managerSessionId, 's1')
+})
+
+test('fresh manager validates only the live target without a global session scan', async t => {
+  const { remote, space, agents, live, stubs } = bootPlugin(t, tmp(t))
+  stubs.sessionController.create = async () => ({ sessionId: 's2' })
+  remote.ctx = { ...remote.ctx, sessionController: stubs.sessionController }
+  live.s2 = agents.s2.session
+  let scans = 0
+  stubs.sessionController.list = async () => { scans++; throw Error('unexpected global scan') }
+  stubs.remoteAccess = { allows: target => target.kind === 'session' && target.id === 's2' }
+  const result = await remote.newManagerChat(space.id, 's1')
+  assert.equal(result.sessionId, 's2')
+  assert.equal(scans, 0)
+})
 
 test('real plugin entry: handoverHosts.inject wraps notices with native source.kind and preserves stable id', async t => {
   const stateDir = tmp(t)

@@ -591,6 +591,20 @@ test('diagnostics page locates message flow from a failure record and shows targ
   assert.ok(!errorText.includes('raw-secret-987') && !errorText.includes('/Users/alice/private') && !errorText.includes('upstream token='), 'Remote failure never leaks raw exception, path or credential text')
 })
 
+test('blank manager composer shows only the bound manager, even without a first turn', () => {
+  const { registered, runWithStates } = loadClientFactory()
+  const dock = registered.find(item => item.desc.name === 'conversation.input.dock' && item.desc.id === 'ghost-hive-manager')
+  assert.ok(dock)
+  const space = { name: 'Demo', managerSessionId: 'session-current' }
+  const store = { snapshot: () => ({ spaces: [space] }), subscribe: () => () => {} }
+  const draw = (id, blank = true) => runWithStates([], () => dock.component({ session: { sessionId: id, blank }, t: k => k, statusStore: store }))
+  assert.equal(draw('other'), null)
+  assert.ok(allStrings(draw('session-current')).join(' ').includes('Demo'))
+  assert.equal(draw('session-current', false), null)
+  space.managerSessionId = 'session-next'
+  assert.equal(draw('session-current'), null)
+})
+
 test('diagnostic attention filter leaves unavailable checks visible', () => {
   const { DiagnosticsSection, runWithStates } = loadClientFactory()
   const snapshot = { summary: { ok: 1, unavailable: 1 }, recentErrors: [], log: [], sources: [], mainSettlements: [],
