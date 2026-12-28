@@ -286,6 +286,41 @@ test('InspectionHistoryPage exposes per-target pause, resume and immediate check
   assert.ok(calls.some(call => call.name === 'inspectionSetTargetPaused' && call.payload?.input?.issueKey === 'github.com/acme-org/beta#33' && call.payload?.input?.paused === false), 'clicking resume calls the pause endpoint with paused=false')
 })
 
+test('InspectionHistoryPage reports 0 available targets when supervision model is unconfigured', () => {
+  const { InspectionHistoryPage, runWithStates } = loadClientFactory()
+  const t = key => ({
+    filterAll: '全部',
+    inspTargetActiveLabel: '巡检中可用',
+    inspTargetPausedLabel: '已暂停巡检',
+    inspTargetUnavailableLabel: '暂不可巡检',
+    inspTargetsNotConfigured: '监督模型未配置：当前没有巡检中可用的目标（0）。',
+    inspReasonNotConfigured: '未配置监督模型',
+  }[key] ?? key)
+  const snapshot = { available: true, capacity: 1000, total: 0, totalRetained: 0, pageLimit: 20, offset: 0, spaces: [], records: [] }
+  const targets = Array.from({ length: 5 }, (_, index) => ({
+    issueKey: `github.com/acme-org/repo#${index + 1}`,
+    role: 'executor',
+    spaceId: 'space-a',
+    spaceName: '工作',
+    paused: false,
+    enabled: true,
+    checkable: false,
+    inFlight: false,
+    state: 'active',
+    reason: 'not-configured',
+    status: 'waiting',
+  }))
+  const controls = { available: true, settings: { enabled: true, configured: false, provider: '', model: '', overallPaused: false, concurrency: 1, intervalMs: 300000 }, targets }
+  const states = [snapshot, false, null, '', '', '', '', '', 0, 0, null, null, 'idle', null, null, null, controls, false, null, null, null]
+  const tree = runWithStates(states, () => InspectionHistoryPage({ t, callRemote: async () => controls, openSession: () => {}, continueInspection: async () => ({ ok: true }) }))
+  const text = allStrings(tree).join(' | ')
+  assert.ok(text.includes('巡检中可用 (0)'), 'unconfigured supervision must show 0 available instead of 5')
+  assert.ok(!text.includes('巡检中可用 (5)'), 'must not count unpaused unconfigured targets as available')
+  assert.ok(text.includes('暂不可巡检 (5)'), 'reports 5 unavailable targets')
+  assert.ok(text.includes('监督模型未配置'), 'renders clear unconfigured guidance')
+  assert.ok(text.includes('未配置监督模型'), 'translates raw not-configured reason')
+})
+
 test('event rule form submits role targets without stale fixed-session credentials', async () => {
   const { AutomationPage, runWithStates } = loadClientFactory()
   const repo = 'github.com/acme/alpha'

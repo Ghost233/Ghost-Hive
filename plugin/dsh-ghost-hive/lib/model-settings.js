@@ -18,11 +18,22 @@ export const ROLES = [
   { id: 'arbitration', label: '技术裁定', defaultModelName: 'Sol' },
 ]
 
+/** Independent service model selections stored separately from the five roles. */
+export const SERVICE_MODELS = [
+  { id: 'supervision', label: '监督巡检' },
+  { id: 'diagnosis', label: '独立诊断' },
+]
+
 const ROLE_IDS = new Set(ROLES.map(role => role.id))
+const SERVICE_MODEL_IDS = new Set(SERVICE_MODELS.map(item => item.id))
 const REPOSITORY_MODES = new Set(['follow', 'independent'])
 
 function assertRole(role) {
   if (!ROLE_IDS.has(role)) throw new ModelSettingsError('ROLE_NOT_FOUND', `未知模型角色：${String(role)}`)
+}
+
+function assertService(service) {
+  if (!SERVICE_MODEL_IDS.has(service)) throw new ModelSettingsError('SERVICE_NOT_FOUND', `未知模型服务：${String(service)}`)
 }
 
 function isNonEmptyString(value) {
@@ -94,6 +105,15 @@ function validateDocument(document) {
     if (!repository || typeof repository !== 'object' || !REPOSITORY_MODES.has(repository.mode)) throw new Error(`dsh-ghost-hive: invalid repository model settings at ${key}`)
     validateRoles(repository.roles, `repositories.${key}.roles`)
   }
+  if (document.services !== undefined) {
+    if (!document.services || typeof document.services !== 'object' || Array.isArray(document.services)) {
+      throw new Error('dsh-ghost-hive: invalid service model settings')
+    }
+    for (const [service, selection] of Object.entries(document.services)) {
+      if (!SERVICE_MODEL_IDS.has(service)) throw new Error(`dsh-ghost-hive: unknown service model ${service}`)
+      if (selection !== null) validateSelectionShape(selection, `services.${service}`)
+    }
+  }
   return document
 }
 function emptyDocument() {
@@ -162,6 +182,36 @@ export function formatSelection(selection) {
 }
 
 /**
+ * Resolve an independent service model (supervision or diagnosis).
+ * Precedence: persisted user choice in models.json, then explicit host plugin
+ * config, otherwise unconfigured (never auto-selected or borrowed).
+ */
+export function resolveServiceSelection({ modelSettings = null, service, hostConfig = null, catalog = undefined } = {}) {
+  assertService(service)
+  const savedRaw = typeof modelSettings?.getService === 'function' ? modelSettings.getService(service) : null
+  const saved = savedRaw && isNonEmptyString(savedRaw.provider) && isNonEmptyString(savedRaw.model)
+    ? { provider: savedRaw.provider.trim(), model: savedRaw.model.trim(), ...(isNonEmptyString(savedRaw.reasoningEffort) ? { reasoningEffort: savedRaw.reasoningEffort.trim() } : {}) }
+    : null
+  const configFallback = hostConfig && isNonEmptyString(hostConfig.provider) && isNonEmptyString(hostConfig.model)
+    ? { provider: hostConfig.provider.trim(), model: hostConfig.model.trim() }
+    : null
+  const selection = saved ?? configFallback ?? null
+  const source = saved ? 'saved' : (configFallback ? 'config' : 'none')
+  const inCatalog = catalog === undefined || catalog === null || !selection
+    ? null
+    : Array.isArray(catalog) && catalog.some(item => item.provider === selection.provider && item.id === selection.model)
+  return {
+    id: service,
+    configured: selection !== null,
+    selection,
+    source,
+    saved,
+    configFallback,
+    inCatalog,
+  }
+}
+
+/**
  * Persistent model configuration for Hive roles.
  *
  * One global default set applies to every repository that follows it; a
@@ -189,6 +239,32 @@ export function openModelSettings(filePath) {
   return {
     list() { return structuredClone(document) },
     getGlobal(role) { assertRole(role); return document.global.roles[role] ? structuredClone(document.global.roles[role]) : null },
+    getService(service) {
+      assertService(service)
+      const entry = document.services?.[service]
+      return entry ? structuredClone(entry) : null
+    },
+    listServices() {
+      return Object.fromEntries(SERVICE_MODELS.map(item => [item.id, document.services?.[item.id] ? structuredClone(document.services[item.id]) : null]))
+    },
+    /** Persist or clear an independent service model choice without touching role settings. */
+    setService({ service, selection }) {
+      assertService(service)
+      const next = structuredClone(document)
+      if (selection === null) {
+        if (next.services && Object.prototype.hasOwnProperty.call(next.services, service)) {
+          delete next.services[service]
+          if (Object.keys(next.services).length === 0) delete next.services
+        }
+        commit(next)
+        return null
+      }
+      const normalized = normalizeSelection(selection)
+      if (!next.services) next.services = {}
+      next.services[service] = normalized
+      commit(next)
+      return structuredClone(normalized)
+    },
     getRepository({ spaceId = null, repoKey = null } = {}) {
       const { repository } = repositoryEntry(document, spaceId, repoKey)
       return repository === undefined ? null : structuredClone(repository)
