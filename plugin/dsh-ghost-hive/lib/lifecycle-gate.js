@@ -1,16 +1,6 @@
-// Persisted disable window and manual-resume gate for Ghost Hive (T57a / #78).
-//
-// Disabling the Hive bundle disposes this plugin: native DSH keeps running the
-// turns it already started, but nothing Hive-owned may dispatch, resume,
-// supervise, recover, merge, close or clean up afterwards. This module records
-// the window on dispose, then on the next activation reconciles the real native
-// state, Git artifacts and (when readable) the remote version before a human
-// explicitly resumes.
-//
-// It never starts work itself: `canAct()` is the one gate every automatic
-// entry point consults, and it stays closed from the moment of disable until
-// `manualResume()` is called with a human instruction or settings confirmation bound to
-// the window that was actually reconciled.
+// Every plugin load closes management before services start. Native sessions
+// continue independently. Rebuild the window from durable records even if
+// the previous process never ran cleanup. Only a human can resume management.
 import fs from 'node:fs'
 import path from 'node:path'
 
@@ -20,11 +10,17 @@ export function createSchedulingControl({ lifecycle, queue, pause, reconcile, af
     const state = lifecycle.snapshot()
     const report = state.phase === 'awaiting-manual-resume' ? state.reconciliations.at(-1) : null
     const pending = queue()
+    const unverified = new Set(report?.unverified)
+    const entries = (report?.entries ?? []).map(({ issueKey, nativeStatus, nativePendingInput }) => ({
+      issueKey, nativeStatus: nativePendingInput?.length ? 'waiting-input' : nativeStatus, unverified: unverified.has(issueKey),
+    }))
     return {
+      reason: state.window?.reason ?? null,
       phase: state.phase, generation: state.generation, disabledAt: state.disabledAt,
       checkedAt: report?.at ?? null, checks: state.reconciliations.length,
       ready: pending.dispatchable.length, waiting: pending.waitingAuthorization.length, held: pending.held.length,
       checked: report?.entries?.length ?? 0, running: report?.stillRunning?.length ?? 0,
+      entries, queued: entries.filter(entry => entry.nativeStatus === 'queued').length,
       changed: report?.changedArtifacts?.length ?? 0, unverified: report?.unverified?.length ?? 0,
     }
   }
@@ -96,7 +92,12 @@ function readState(filePath) {
   return validate(parsed)
 }
 
-function mtimeOf(filePath) { try { return fs.statSync(filePath).mtimeMs } catch { return null } }
+function mtimeOf(filePath) {
+  try {
+    const stat = fs.statSync(filePath)
+    return stat.ino + ':' + stat.mtimeMs
+  } catch { return null }
+}
 
 /**
  * Open (or create) the persisted lifecycle record. The same file may be opened
@@ -104,13 +105,14 @@ function mtimeOf(filePath) { try { return fs.statSync(filePath).mtimeMs } catch 
  * every read refreshes from disk when the file changed underneath.
  * @param filePath Absolute path of lifecycle.json under the Hive state directory.
  */
-export function openLifecycleGate(filePath, { now = nowIso } = {}) {
+export function openLifecycleGate(filePath, { now = nowIso, startup = false } = {}) {
   if (!isNonEmptyString(filePath)) throw new LifecycleError('PATH_REQUIRED', '生命周期登记需要文件路径')
   let state = readState(filePath)
   let lastMtime = mtimeOf(filePath)
 
   function refresh() {
     const current = mtimeOf(filePath)
+    if (startup && current === null) ownedGeneration = null
     if (current !== null && current !== lastMtime) { state = readState(filePath); lastMtime = current }
   }
   function persist() {
@@ -119,43 +121,55 @@ export function openLifecycleGate(filePath, { now = nowIso } = {}) {
     fs.writeFileSync(temp, JSON.stringify(state, null, 2) + '\n', { mode: 0o600 })
     fs.renameSync(temp, filePath)
     lastMtime = mtimeOf(filePath)
+    ownedGeneration = state.generation
   }
 
-  return {
+  // A reader opened outside activation follows the persisted gate. A plugin
+  // instance owns only the generation it opened (or advanced itself).
+  let ownedGeneration = state.generation
+  function isCurrentLoad() {
+    if (ownedGeneration === null) return false
+    refresh()
+    return !startup || (lastMtime !== null && ownedGeneration === state.generation)
+  }
+  function requireCurrentLoad() {
+    if (!isCurrentLoad()) throw new LifecycleError('WINDOW_CHANGED', 'Hive 已重新加载，请使用当前实例。')
+  }
+  function closeWindow(reason, inFlight, settings) {
+    state.generation += 1
+    state.phase = 'disabled'
+    state.disabledAt = now()
+    state.reenabledAt = null
+    state.manualResume = null
+    state.window = { reason, disabledAt: state.disabledAt, inFlight: clone(inFlight), settings: clone(settings) }
+    state.history.push({ generation: state.generation, event: 'disabled', at: state.disabledAt, reason, inFlight: inFlight.length })
+    persist()
+  }
+  const gate = {
     filePath,
+    isCurrentLoad,
+    dispose() { ownedGeneration = null },
+    isManuallyPaused() { return isCurrentLoad() && state.phase !== 'active' && state.window?.reason === 'settings' },
     snapshot() { refresh(); return clone(state) },
     /** The single gate every automatic entry point consults. */
-    canAct() { refresh(); return state.phase === 'active' },
+    canAct() { return isCurrentLoad() && state.phase === 'active' },
     phase() { refresh(); return state.phase },
     /** Count a refused automatic action for the evidence trail. */
     recordBlocked(action) {
-      refresh()
+      requireCurrentLoad()
       const key = isNonEmptyString(action) ? action : 'unknown'
       state.blocked[key] = (state.blocked[key] ?? 0) + 1
       persist()
       return state.blocked[key]
     },
-    /**
-     * Record the disable window. Called from the dispose effect with a
-     * synchronous snapshot; idempotent while already disabled so a second
-     * cleanup cannot overwrite the original in-flight picture.
-     */
     beginDisable({ reason = 'plugin-disposed', inFlight = [], settings = null } = {}) {
-      refresh()
-      if (state.phase !== 'active') return clone(state)
-      state.generation += 1
-      state.phase = 'disabled'
-      state.disabledAt = now()
-      state.reenabledAt = null
-      state.manualResume = null
-      state.window = { reason, disabledAt: state.disabledAt, inFlight: clone(inFlight), settings: clone(settings) }
-      state.history.push({ generation: state.generation, event: 'disabled', at: state.disabledAt, reason, inFlight: inFlight.length })
-      persist()
+      requireCurrentLoad()
+      if (state.phase === 'active') closeWindow(reason, inFlight, settings)
       return clone(state)
     },
     /** Record reconciliation results; never opens the gate. */
     recordReconciliation({ report, settings = null, generation } = {}) {
-      refresh()
+      requireCurrentLoad()
       if (generation !== undefined && state.generation !== generation) throw new LifecycleError('WINDOW_CHANGED', '停用窗口已变化，请重新核对。')
       if (state.phase === 'active') throw new LifecycleError('NOT_DISABLED', '没有停用窗口可核对')
       const at = now()
@@ -168,7 +182,7 @@ export function openLifecycleGate(filePath, { now = nowIso } = {}) {
     },
     /** Explicit human resume. Refuses before a reconciliation exists. */
     manualResume({ note = null } = {}) {
-      refresh()
+      requireCurrentLoad()
       if (state.phase === 'active') return clone(state)
       if (state.phase !== 'awaiting-manual-resume' || state.reconciliations.length === 0) {
         throw new LifecycleError('RECONCILE_REQUIRED', '重新启用前必须先核对停用期间的现场与成果')
@@ -187,7 +201,7 @@ export function openLifecycleGate(filePath, { now = nowIso } = {}) {
      * cannot be replayed against the cleared registry.
      */
     clearHistory() {
-      refresh()
+      requireCurrentLoad()
       const wasClosed = state.phase !== 'active'
       const generation = state.generation + 1
       state = { ...emptyState(), generation }
@@ -200,6 +214,11 @@ export function openLifecycleGate(filePath, { now = nowIso } = {}) {
       return clone(state)
     },
   }
+  if (startup) {
+    const previous = state.phase === 'active' ? null : state.window
+    closeWindow('plugin-loaded', previous?.inFlight ?? [], previous?.settings ?? null)
+  }
+  return gate
 }
 
 /** Bounded digest of the persisted Hive tables, used to spot binding changes across a disable window. */
@@ -232,16 +251,16 @@ function deliveriesOf(record) {
  * the module stays free of Git; a null baseline is later reported as unverified,
  * never as zero changes.
  */
-export function describeInFlight({ executionStore, intakeStore, headCommit = () => null, remoteBaseline = null } = {}) {
+export function describeInFlight({ executionStore, intakeStore, headCommit = () => null, remoteBaseline = null, includeOpen = false } = {}) {
   const intakes = typeof intakeStore?.listTakeovers === 'function' ? intakeStore.listTakeovers() : []
   const records = typeof executionStore?.list === 'function' ? executionStore.list() : []
   const entries = []
   for (const record of records) {
     const seat = record?.seats?.at(-1) ?? null
     const deliveries = deliveriesOf(record)
-    const openDeliveries = deliveries.filter(delivery => ['pending', 'accepted', 'unknown'].includes(delivery.status))
-    if (seat?.status !== 'held' && openDeliveries.length === 0) continue
+    const openDeliveries = deliveries.filter(delivery => ['pending', 'requested', 'accepted', 'unknown'].includes(delivery.status) && !delivery.endKind)
     const intake = intakes.find(item => item?.repoKey === record.repoKey && item?.number === record.number) ?? null
+    if (seat?.status !== 'held' && openDeliveries.length === 0 && !(includeOpen && intake?.issueState?.toUpperCase() === 'OPEN')) continue
     let remoteTracking = null
     if (remoteBaseline !== null && record.worktreePath) {
       try { remoteTracking = remoteBaseline(record, record.worktreePath) } catch (error) { remoteTracking = { refs: null, error: String(error?.message ?? error).slice(0, 300) } }
@@ -385,21 +404,28 @@ export function manualResumeWithAuthorization({ lifecycle, verdict, note = null 
  * Unreadable or missing-baseline evidence is reported as unverified, never as
  * 'stopped' or 'zero changes'.
  */
-export async function reconcileDisableWindow({ window, executionStore, intakeStore, nativeState = null, headCommit = () => null, countCommits = () => null, remoteState = null, issueState = null, settings = null, now = nowIso } = {}) {
+export async function reconcileDisableWindow({ window, executionStore, intakeStore, nativeState = null, remoteBaseline = null, headCommit = () => null, countCommits = () => null, remoteState = null, issueState = null, pullRequests = null, settings = null, now = nowIso } = {}) {
   if (window === null || typeof window !== 'object') throw new LifecycleError('NOT_DISABLED', '没有停用窗口可核对')
   const intakes = typeof intakeStore?.listTakeovers === 'function' ? intakeStore.listTakeovers() : []
   const entries = []
-  for (const before of window.inFlight ?? []) {
+  const work = new Map((window.inFlight ?? []).map(entry => [entry.issueKey, entry]))
+  if (window.reason === 'plugin-loaded') {
+    for (const entry of describeInFlight({ executionStore, intakeStore, remoteBaseline, includeOpen: true })) {
+      if (work.get(entry.issueKey)?.sessionId !== entry.sessionId) work.set(entry.issueKey, entry)
+    }
+  }
+  for (const before of work.values()) {
     const [repoKey, numberText] = String(before.issueKey ?? '').split('#')
     const number = Number.parseInt(numberText, 10)
     const record = isNonEmptyString(repoKey) && Number.isSafeInteger(number) && typeof executionStore?.getByIssue === 'function' ? executionStore.getByIssue(repoKey, number) : null
     const intake = intakes.find(item => item?.repoKey === record?.repoKey && item?.number === record?.number) ?? null
     let session = null
     if (nativeState !== null && before.sessionId) {
-      try { session = await nativeState(before.sessionId) } catch (error) { session = { error: String(error?.message ?? error).slice(0, 300) } }
+      try { session = await nativeState(before.sessionId, record) } catch (error) { session = { error: String(error?.message ?? error).slice(0, 300) } }
     }
-    const headAfter = record?.worktreePath ? headCommit(record.worktreePath) : null
-    const newCommits = before.headCommit && headAfter && before.headCommit !== headAfter ? countCommits(before.headCommit, headAfter, record?.worktreePath) : 0
+    const headAfter = session?.worktree?.head ?? (record?.worktreePath ? headCommit(record.worktreePath) : null)
+    const newCommits = !before.headCommit || !headAfter ? null
+      : before.headCommit === headAfter ? 0 : countCommits(before.headCommit, headAfter, record.worktreePath)
     const deliveriesAfter = deliveriesOf(record)
     const newDeliveries = deliveriesAfter.filter(delivery => !before.deliveries.some(old => old.id === delivery.id))
     let issue = { state: intake?.issueState ?? null, source: 'intake-store', status: intake?.issueState ? 'persisted' : 'unverified', error: null }
@@ -416,20 +442,26 @@ export async function reconcileDisableWindow({ window, executionStore, intakeSto
         remote = compareRemoteVersion({ baseline: before.remoteTracking ?? null, read })
       } catch (error) { remote = { ...remote, status: 'unverified', error: String(error?.message ?? error).slice(0, 300) } }
     }
-    // Tri-state, never a failed read rendered as "stopped".
-    const nativeStatus = session === null || session === undefined || session.error
-      ? 'unverified'
-      : session.running === true
-        ? 'running'
-        : session.listed === false
-          ? 'unverified'
-          : session.listed === true ? 'idle' : 'unverified'
+    let prs = []
+    if (pullRequests && record && intake) {
+      try { prs = await pullRequests(record, intake) } catch { prs = null }
+    }
+    let nativeStatus = 'unverified'
+    if (session && !session.error) {
+      if (session.running === true) nativeStatus = 'running'
+      else if (Object.values(session.receipts ?? {}).some(receipt => receipt.inQueue)) nativeStatus = 'queued'
+      else if (session.listed === true) nativeStatus = 'idle'
+    }
     entries.push({
       issueKey: before.issueKey,
       sessionId: before.sessionId,
       listed: session?.listed ?? null,
-      nativeRunning: nativeStatus === 'running' ? true : nativeStatus === 'idle' ? false : null,
+      nativeRunning: nativeStatus === 'unverified' ? null : nativeStatus === 'running',
       nativeStatus,
+      pullRequests: prs,
+      receipts: session?.receipts ?? {},
+      worktree: session?.worktree ?? null,
+      tests: (record?.testRuns ?? []).map(({ head, exitCode }) => ({ head, exitCode })),
       nativePendingInput: session?.pendingInput ?? null,
       sessionError: session?.error ?? null,
       seatBefore: before.seat?.status ?? null,
@@ -446,11 +478,11 @@ export async function reconcileDisableWindow({ window, executionStore, intakeSto
       remote,
       startRequested: intake?.startIntent?.requested === true,
       queueHold: intake?.queue?.hold ?? null,
-      decision: nativeStatus === 'running' ? 'observe_inflight_no_restart' : nativeStatus === 'idle' ? 'await_manual_resume' : 'unverified_keep_closed',
+      decision: ['running', 'queued'].includes(nativeStatus) ? 'observe_inflight_no_restart' : nativeStatus === 'idle' ? 'await_manual_resume' : 'unverified_keep_closed',
     })
   }
   const changedArtifacts = entries.filter(entry => entry.newCommits > 0 || entry.newDeliveries.length > 0 || entry.remote.status === 'changed' || (entry.issueStateBefore !== null && entry.issueStateAfter !== null && entry.issueStateBefore !== entry.issueStateAfter)).map(entry => entry.issueKey)
-  const unverified = entries.filter(entry => entry.nativeStatus === 'unverified' || entry.issueStateStatus === 'unverified' || entry.remote.status === 'unverified').map(entry => entry.issueKey)
+  const unverified = entries.filter(entry => entry.worktree?.readable === false || entry.pullRequests === null || entry.nativeStatus === 'unverified' || entry.issueStateStatus === 'unverified' || entry.remote.status === 'unverified').map(entry => entry.issueKey)
   return {
     at: now(),
     entries,
