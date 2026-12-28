@@ -121,13 +121,26 @@ function batchSourceCovers(record, handoff, planItem, boundRefKeys, getTakeover)
   return coordinationSourceMatches(record, handoff, getTakeover)
 }
 
+// Older manager takeovers retained a plan even for plain, ignored references.
+function managerPlanRoot(record, source) {
+  if (record.role !== 'root' || record.parentKey != null || record.coordinationOnly || !Array.isArray(record.plan?.items)) return false
+  const root = record.plan.items[0]
+  if (root?.key !== targetOf(record).issueKey || root.role !== 'root' || root.included !== true
+    || root.summary !== false || root.cancelled || root.queue?.hold || root.hold?.active) return false
+  const auth = root.authorization
+  return auth?.source === 'direct-takeover-user-turn' && auth.startRequested === true
+    && auth.sessionId === record.startIntent.sessionId && auth.startSource?.managerProof === source.managerProof
+    && ['userSeq', 'turnSeq', 'turn'].every(key => Number.isSafeInteger(source[key]) && source[key] === auth.startSource[key])
+}
+
 function turnAuthorizes(record, turn) {
   const text = String(turn?.text ?? '')
   if (text.trim() === '' || HIVE_AUTOMATION_RE.test(text)) return false
   const source = record.startIntent?.source
-  if (source?.managerProof && turn.userSeq === source.userSeq && record.standalone?.initiatedBy?.kind === 'space-manager') {
+  if (source?.managerProof && turn.userSeq === source.userSeq) {
+    if (record.standalone?.initiatedBy?.kind !== 'space-manager' && !managerPlanRoot(record, source)) return false
     const key = targetOf(record).issueKey
-    if (source.managerProof === managerProof(text, key, record.queue?.after ?? '')) return true
+    return source.managerProof === managerProof(text, key, record.queue?.after ?? '')
   }
   if (!hasImmediateStartIntent(text)) return false
   const issueKey = targetOf(record).issueKey

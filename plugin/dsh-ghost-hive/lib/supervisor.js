@@ -1076,13 +1076,15 @@ export function nextWithSignal(iterator, signal) {
   })
 }
 
-// Only these exact unverified reasons report an external target change while reading or an expired
-// native verdict; defer them to the scheduled slot without recording offline, recovery or correction,
-// while still appending one deferred check record via recordDeferral.
-const COMPACTION_TARGET_DEFER_REASONS = new Set([
+// Incomplete evidence or changed targets defer to the next slot without recording a model outage.
+const DEFERRED_OBSERVATIONS = new Set([
   'target-history-advanced-during-compaction',
   'target-history-changed-during-compaction',
   'target-tests-changed',
+  'patrol-evidence-missing',
+  'patrol-evidence-insufficient',
+  'patrol-input-too-large',
+  'patrol-incomplete',
   'supervisor-context-changed-deferred',
 ])
 // A busy or already-running supervisor session is not an outage: defer the slot without overwriting status or lastError.
@@ -1105,6 +1107,7 @@ export async function superviseIssue({
   store,
   llm,
   observer = null,
+  periodic = false,
   targetInput = null,
   supervisionSelection,
   events = [],
@@ -1183,7 +1186,7 @@ export async function superviseIssue({
       // enforces its own turn budget from timeoutMs, so outer budget expiry is
       // reported as supervisor-turn-timeout rather than supervisor-aborted.
       const observeSignal = signal ?? new AbortController().signal
-      observed = await observer.observe(targetInput.target, { timeoutMs, signal: observeSignal })
+      observed = await observer.observe(targetInput.target, { timeoutMs, signal: observeSignal, periodic })
     } catch (caught) {
       const classified = classifyLlmError(caught, { timedOut: timeoutSignal.aborted, callerAborted: Boolean(signal?.aborted) })
       return fail({ ...classified, at })
@@ -1202,7 +1205,7 @@ export async function superviseIssue({
         : reason === 'supervisor-aborted' || signal?.aborted ? 'aborted'
         : observed.status === 'unreadable' ? 'unreadable'
         : /busy|in-flight/.test(reason) ? 'supervision-busy' : 'supervision-unverified'
-      if ((observed.status === 'unverified' && COMPACTION_TARGET_DEFER_REASONS.has(reason)) || BUSY_DEFER_REASONS.has(reason)) {
+      if ((observed.status === 'unverified' && DEFERRED_OBSERVATIONS.has(reason)) || BUSY_DEFER_REASONS.has(reason)) {
         store.recordDeferral(issueKey, { at, reason, selection, nextDueAt })
         return {
           ok: false, status: 'unavailable', deferred: true, error: null, reason, checkedAt: at,

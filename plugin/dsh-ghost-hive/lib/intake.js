@@ -2466,7 +2466,7 @@ async function takeOne({
   }
   // Dependency-only work is still one independent business issue. Only an actual
   // batch/plan shape (children, selection, truncation) keeps the legacy plan path.
-  const structuralPlan = plan.items.some(item => item.role !== 'root') || plan.ignored.length > 0 || plan.scope.mode !== 'all' || plan.truncated
+  const structuralPlan = plan.items.some(item => item.role !== 'root') || (!caller.managed && plan.ignored.length > 0) || plan.scope.mode !== 'all' || plan.truncated
   const hasDependencies = rootDependency.dependencies.length > 0 || rootDependency.dependenciesMissing.length > 0
   const rootPlanItem = attachReuse(plan, issue)
   const hasPlan = structuralPlan || hasDependencies

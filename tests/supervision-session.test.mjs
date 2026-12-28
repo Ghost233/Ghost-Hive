@@ -1516,3 +1516,164 @@ test('unfinished prior window under context change cannot defer forever and time
   assert.equal(again.reason, 'supervisor-turn-timeout', 'later patrols must not re-enter indefinite deferral')
   assert.equal(f.calls.prompt.length, 1)
 })
+
+test('supervision titles follow the current issue on reuse and never rename the target', async t => {
+  const f = makeFixture()
+  t.after(() => fs.rmSync(f.root, { recursive: true, force: true }))
+  const names = []
+  f.controller.rename = async request => names.push(request)
+  await f.service.observe(f.target)
+  f.target.evidenceContext.issueKey = 'github.com/acme-org/service#23'
+  await f.service.observe(f.target)
+  assert.deepEqual(names, [22, 23].map(number => ({ sessionId: 'supervisor-1', title: `监督 · service · #${number}` })))
+})
+
+test('owner supervision displays the bound repository and active numbers once', async t => {
+  const f = makeFixture()
+  t.after(() => fs.rmSync(f.root, { recursive: true, force: true }))
+  const names = []
+  f.controller.rename = async request => names.push(request.title)
+  f.target.role = 'repo-owner'
+  f.target.evidenceContext = { repoName: 'Service', issueKeys: ['github.com/acme/service#22', 'github.com/acme/service#23'] }
+  await f.service.observe(f.target)
+  await f.service.observe(f.target)
+  assert.deepEqual(names, ['监督 · Service · #22、#23'])
+})
+
+function patrolFixture(t, stream) {
+  const f = makeFixture({ selection: () => ({ ...SELECTION, reasoningEffort: 'low' }) })
+  t.after(() => fs.rmSync(f.root, { recursive: true, force: true }))
+  f.services.llm = { stream }
+  const events = f.sessions.get(f.target.id).events
+  const line = fs.readFileSync(path.join(f.targetPath, 'src/feature.js'), 'utf8').trim()
+  const readCall = { rootCallId: 'root', name: 'read', subCallId: 'read1', arguments: { file_path: 'src/feature.js' } }
+  events.push({ seq: 4, type: 'tool/ptc-dispatch-start', data: readCall })
+  events.push({ seq: 5, type: 'tool/ptc-dispatch', data: { ...readCall, isError: false,
+    arguments: { file_path: 'src/feature.js' }, content: [{ type: 'text', text: '1: ' + line }] } })
+  return { f, events, run: options => f.service.observe(f.target, { periodic: true, ...options }) }
+}
+
+test('automatic patrol uses one bounded tool-free request with verified lines only', async t => {
+  const requests = []
+  const { f, run, events } = patrolFixture(t, async function* (request) {
+    requests.push(request)
+    yield { type: 'text-delta', text: 'VERDICT=deviation\nEVIDENCE=1\nFINDING=REQ-001 missing test output' }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  })
+  events[1].data.message.content[0].text = 'PRIVATE HISTORY'.repeat(10000)
+  const result = await run()
+  assert.equal(result.status, 'deviation', result.reason)
+  assert.deepEqual(result.evidence.files, ['src/feature.js'])
+  assert.equal(requests.length, 1)
+  assert.equal(requests[0].reasoningEffort, 'low')
+  assert.equal(requests[0].maxTokens, 1024)
+  assert.equal(requests[0].tools?.length ?? 0, 0)
+  const body = JSON.stringify(requests[0])
+  assert.match(body, /export function delivered/)
+  assert.doesNotMatch(body, /PRIVATE HISTORY|run_code|skill-catalog/)
+  assert.ok(body.length < 16000)
+  assert.equal(f.calls.create.length + f.calls.prompt.length + f.calls.compactNow.length, 0)
+})
+
+test('automatic patrol never trusts failed, stale or outside reads or launches an agent for missing proof', async t => {
+  const { f, run, events } = patrolFixture(t, () => assert.fail('no model request'))
+  const data = events.at(-1).data
+  for (const diff of [{ rootCallId: 'other' }, { isError: true }, { arguments: { file_path: '../secret' } }, { content: [{ type: 'text', text: 'stale' }] }]) {
+    events.at(-1).data = { ...data, ...diff }
+    assert.equal((await run()).status, 'unverified')
+  }
+  assert.equal(f.calls.create.length, 0)
+})
+
+test('automatic timeout aborts a stalled stream and never retries via a native session', async t => {
+  let signal
+  const { f, run } = patrolFixture(t, request => {
+    signal = request.signal
+    return { async *[Symbol.asyncIterator]() { await new Promise(resolve => setTimeout(resolve, 100)) } }
+  })
+  assert.equal((await run({ timeoutMs: 25 })).reason, 'supervisor-turn-timeout')
+  assert.ok(signal.aborted)
+  assert.equal(f.calls.create.length, 0)
+})
+
+test('manual check accepts documented null only with stable verified reads, without claiming compression', async t => {
+  const f = makeFixture()
+  t.after(() => fs.rmSync(f.root, { recursive: true, force: true }))
+  f.services.compaction.compactNow = async () => null
+  const result = await f.service.observe(f.target)
+  assert.equal(result.status, 'deviation', result.reason)
+  assert.equal(result.compression.compacted, false)
+  assert.equal(result.compression.error, null)
+})
+
+test('automatic verdicts cannot cite an unknown file or survive file and target changes', async t => {
+  let change
+  const { f, run, events } = patrolFixture(t, async function* () {
+    change()
+    yield { type: 'text-delta', text: 'VERDICT=aligned\nEVIDENCE=' + id }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  })
+  let id = 2
+  change = () => {}
+  assert.equal((await run()).status, 'unverified')
+  id = 1
+  change = () => events.push({ seq: 6, type: 'turn/start', data: {} })
+  assert.equal((await run()).status, 'unverified')
+  change = () => fs.appendFileSync(path.join(f.targetPath, 'src/feature.js'), '// changed')
+  assert.equal((await run()).status, 'unverified')
+})
+
+test('bounded fallback reads named source and role docs only, never symlinks or hidden files', async t => {
+  const requests = []
+  const { f, events, run } = patrolFixture(t, async function* (request) {
+    requests.push(JSON.parse(request.messages[0].content[0].text))
+    yield { type: 'text-delta', text: 'VERDICT=unreadable' }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  })
+  events.pop()
+  fs.writeFileSync(path.join(f.targetPath, 'README.md'), 'Role instructions')
+  fs.writeFileSync(path.join(f.targetPath, '.private.js'), 'sensitive fixture')
+  fs.symlinkSync(path.join(f.targetPath, '.private.js'), path.join(f.targetPath, 'link.js'))
+  f.target.requirement.text = 'Check `src/feature.js`, `link.js` and `.private.js`.'
+  await run()
+  assert.deepEqual(requests[0].files.map(item => item.file), ['src/feature.js'])
+  f.target.role = 'repo-owner'
+  f.target.requirement.text = 'Check repository duties'
+  await run()
+  assert.deepEqual(requests[1].files.map(item => item.file), ['README.md'])
+  assert.equal(f.calls.create.length, 0)
+})
+
+test('manual supervision validates the paired PTC read emitted by run_code', async t => {
+  const f = makeFixture({ readMode: 'none' })
+  t.after(() => fs.rmSync(f.root, { recursive: true, force: true }))
+  const prompt = f.controller.prompt
+  f.controller.prompt = async request => {
+    const result = await prompt(request)
+    const events = f.sessions.get(request.sessionId).events
+    const data = { rootCallId: 'r', subCallId: 's', name: 'read', arguments: { file_path: 'src/feature.js' } }
+    const text = fs.readFileSync(path.join(f.targetPath, 'src/feature.js'), 'utf8')
+    events.splice(-2, 0, { type: 'tool/ptc-dispatch-start', data },
+      { type: 'tool/ptc-dispatch', data: { ...data, isError: false, content: [{ type: 'text', text }] } })
+    events.forEach((row, i) => { row.seq = i + 1 })
+    return result
+  }
+  assert.equal((await f.service.observe(f.target)).status, 'deviation')
+})
+
+test('background output cap defers a partial verdict with legacy read receipts', async t => {
+  let requested = false
+  const { events, run } = patrolFixture(t, async function* () {
+    requested = true
+    yield { type: 'text-delta', text: 'VERDICT=aligned\nEVIDENCE=1' }
+    yield { type: 'finish', reason: { kind: 'max-tokens' } }
+  })
+  const result = events.pop().data.content[0].text
+  events.pop()
+  events.push({ seq: 4, type: 'tool/call', data: { callId: 'r', name: 'read', arguments: { file_path: 'src/feature.js' } } },
+    { seq: 5, type: 'tool/result', data: { callId: 'r', message: { content: [] }, result } })
+  const observed = await run()
+  assert.ok(requested)
+  assert.equal(observed.status, 'unverified')
+  assert.equal(observed.reason, 'patrol-incomplete')
+})

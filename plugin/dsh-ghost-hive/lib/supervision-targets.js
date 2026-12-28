@@ -110,6 +110,8 @@ export function selectFormalRoleTargets({
   executions = [],
   reviews = [],
   adjudications = [],
+  pendingConsults = [],
+  arrangements = [],
   workspaceRegistry = null,
   supervisorSessionIds = [],
   temporarySessionIds = [],
@@ -135,9 +137,14 @@ export function selectFormalRoleTargets({
     return true
   }
   const intakeFor = (repoKey, number) => (Array.isArray(intakes) ? intakes : []).find(item => item?.repoKey === repoKey && item?.number === number) ?? null
-  const currentExecution = (spaceId, repoKey, number) => (Array.isArray(executions) ? executions : [])
-    .filter(item => item?.spaceId === spaceId && item.repoKey === repoKey && item.number === number)
-    .sort((a, b) => String(b.updatedAt ?? b.createdAt ?? '').localeCompare(String(a.updatedAt ?? a.createdAt ?? '')))[0] ?? null
+  const latest = new Map()
+  const executionKey = (spaceId, repoKey, number) => JSON.stringify([spaceId, repoKey, number])
+  const timestamp = row => String(row.updatedAt ?? row.createdAt ?? '')
+  for (const row of Array.isArray(executions) ? executions : []) {
+    if (!row) continue
+    const key = executionKey(row.spaceId, row.repoKey, row.number)
+    if (!latest.has(key) || timestamp(row) > timestamp(latest.get(key))) latest.set(key, row)
+  }
 
   // The role's own registration stays authoritative. Issue excerpts supply
   // the work being supervised, never a grant to act on another ticket.
@@ -146,27 +153,30 @@ export function selectFormalRoleTargets({
     const protocol = manager ? managerProtocolLines() : ownerProtocolLines()
     let text = [description || fallback, ...protocol].join('\n')
     const tests = []
-    let complete = true, hasIssue = false
+    const issueKeys = new Set()
+    let complete = true
     for (const item of Array.isArray(intakes) ? intakes : []) {
       if (item?.spaceId !== space.id || item.repoKey !== key || item.takeover?.state !== 'taken-over'
         || !Number.isSafeInteger(item.number) || item.number <= 0 || item.issueState !== 'OPEN'
         || item.scope?.state === 'cancelled' || item.startIntent?.revoked) continue
       if (manager ? item.role !== 'root' : item.startIntent?.requested !== true) continue
+      const execution = manager ? null : latest.get(executionKey(space.id, key, item.number))
+      if (!manager && ((item.queue?.after && !item.queue.ready) || item.hold?.active || item.queue?.hold
+        || (['settled', 'failed'].includes(execution?.status) && execution.seats?.at(-1)?.status !== 'held'))) continue
+      issueKeys.add(`${key}#${item.number}`)
       const body = typeof item.bodyExcerpt === 'string' ? item.bodyExcerpt.trim() : ''
       if (!body || item.bodyTruncated === true) complete = false
-      const execution = manager ? null : currentExecution(space.id, key, item.number)
       const stage = execution?.status ? `执行状态=${execution.status}` : '已接管'
       if (tests.length < 8 && execution?.issueKey === `${key}#${item.number}`) {
         const run = supervisedTestRuns(execution).at(-1)
         if (run) tests.push({ issueKey: execution.issueKey, branch: execution.branch, ...run })
       }
-      hasIssue = true
       text += `\n${key}#${item.number} · ${stage} · ${body || '需求正文缺失'}`
       if (text.length > MAX_REQUIREMENT_CHARS) break
     }
     const result = bounded(text)
-    result.complete &&= complete && (hasIssue || (!manager && !!description))
-    return { ...result, tests }
+    result.complete &&= complete && (issueKeys.size > 0 || (!manager && !!description))
+    return { ...result, tests, issueKeys }
   }
 
   function pushTarget({ role, id, targetKey, sessionId, declaredWorkspaceId, rawPath, requirement, intake = null, space = null, recordFields = {}, disposition = null, evidenceContext = {} }) {
@@ -230,10 +240,16 @@ export function selectFormalRoleTargets({
     pushTarget({
       role: 'space-manager', id: space.id, targetKey: 'space-manager:' + space.id, sessionId: managerSessionId,
       declaredWorkspaceId: primary.workspaceId, rawPath: primary.workspacePath, requirement, space,
-      evidenceContext: { spaceId: space.id, lifecycle: space.lifecycle?.state ?? 'active', multiRepoMode: space.multiRepoMode === true },
+      evidenceContext: { spaceId: space.id, spaceName: space.name, lifecycle: space.lifecycle?.state ?? 'active', multiRepoMode: space.multiRepoMode === true },
     })
   }
 
+  // A live review or execution can outlast its intake snapshot.
+  const pendingIssues = [
+    ...(Array.isArray(reviews) ? reviews : []).filter(row => ['in-review', 'fix-requested'].includes(row?.status)),
+    ...(Array.isArray(adjudications) ? adjudications : []).filter(row => row?.status === 'in-progress'),
+    ...[...latest.values()].filter(row => ['active', 'dispatched', 'running'].includes(row.status)),
+  ]
   // 3. Repository owner: registered owner session bound to the repository workspace.
   for (const space of spaceList) {
     const repos = [space?.coordinationRepo, space?.repo, ...(Array.isArray(space?.businessRepos) ? space.businessRepos : [])].filter(Boolean)
@@ -243,12 +259,33 @@ export function selectFormalRoleTargets({
       const ownerId = typeof owner.id === 'string' && owner.id !== '' ? owner.id : space.id + ':' + (repo.repoName ?? repo.workspaceId)
       const duties = [owner.responsibility, owner.supplement].filter(text => typeof text === 'string' && text.trim() !== '').join('\n')
       const boundedReq = roleRequirement(space, repo, duties, owner.displayName ?? repo.displayName ?? repo.repoName)
+      const key = repositoryKey(repo)
+      for (const row of pendingIssues) {
+        if (row.spaceId !== space.id || row.repoKey !== key || !Number.isSafeInteger(row.number) || row.number <= 0) continue
+        const intake = intakeFor(key, row.number)
+        if (intake && (intake.spaceId !== space.id || intake.issueState === 'CLOSED' || intake.scope?.state === 'cancelled'
+          || intake.takeover?.state === 'released' || intake.startIntent?.revoked)) continue
+        boundedReq.issueKeys.add(`${key}#${row.number}`)
+      }
+      for (const row of arrangements) {
+        if (row.spaceId !== space.id || row.repoKey !== key || row.ownerId !== ownerId || row.ownerSessionId !== owner.sessionId) continue
+        for (const advice of row.advice ?? []) {
+          if (advice.status === 'pending' && advice.ticketKey?.startsWith(key + '#')) boundedReq.issueKeys.add(advice.ticketKey)
+        }
+      }
+      const pending = pendingConsults.some(item => item.spaceId === space.id && item.ownerId === ownerId
+        && item.repositoryWorkspaceId === repo.workspaceId && item.ownerSessionId === owner.sessionId)
+      if (!boundedReq.issueKeys.size && !pending) {
+        // Still report misregistered temporary sessions, without opening their workspace.
+        admit('repo-owner', ownerId, owner.sessionId)
+        continue
+      }
       const requirement = boundedReq.text === '' ? null : { source: 'hive://spaces/' + space.id + '/owners/' + ownerId, title: String(owner.displayName ?? repo.displayName ?? ownerId), text: boundedReq.text, complete: boundedReq.complete }
       pushTarget({
         role: 'repo-owner', id: ownerId, targetKey: 'repo-owner:' + ownerId, sessionId: owner.sessionId,
         declaredWorkspaceId: repo.workspaceId, rawPath: repo.workspacePath, requirement, space,
         recordFields: { branch: repo.devBranch ?? null, baseCommit: null },
-        evidenceContext: { spaceId: space.id, repoName: repo.repoName ?? repo.displayName ?? null, ownerId, revision: owner.revision ?? null,
+        evidenceContext: { spaceId: space.id, repoName: repo.repoName ?? repo.remote?.repo ?? repo.displayName ?? null, issueKeys: [...boundedReq.issueKeys], ownerId, revision: owner.revision ?? null,
           ...(boundedReq.tests.length ? { tests: boundedReq.tests } : {}) },
       })
     }
