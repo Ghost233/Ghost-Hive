@@ -231,6 +231,12 @@ test('repository scope switches effective roles and repo keys accurately between
   assert.equal(get('modelSettingsAction').props.value, 'set')
   assert.equal(get('modelSettingsRole').props.value, 'space-manager')
   assert.equal(get('modelSettingsDraft').props.value, '角色 空间总管 · 范围 本仓 · 仓库 github.com/acme/two · 模型 mock/alpha · 强度 high')
+  choose('modelSettingsAction', 'follow')
+  choose('modelSettingsWorkspace', JSON.stringify(['sa', 'ws-a']))
+  assert.equal(get('modelSettingsAction').props.value, 'set')
+  assert.equal(get('modelSettingsDraft'), null)
+  choose('modelSettingsRole', 'execution')
+  assert.equal(get('modelSettingsModel').props.value, 'mock/beta')
 })
 
 test('english labels localize roles and sources without changing canonical draft clauses', () => {

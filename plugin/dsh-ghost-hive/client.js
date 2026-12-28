@@ -905,7 +905,7 @@ window.__ModuleLoader__.load({
         navSpaces: '项目空间',
         navSettings: '设置',
         modelSettingsTitle: '角色模型',
-        modelSettingsHelp: '选择配置范围与绑定工作区，打开原生会话草稿或复制指令，在所选工作区的主会话中检查后发送。无需修改现有会话的模型。',
+        modelSettingsHelp: '选择工作区和范围，查看每个角色使用的模型。更改在主会话中确认发送后生效。',
         modelSettingsWorkspace: '发送指令的绑定工作区',
         modelSettingsScope: '配置范围',
         modelSettingsGlobal: '全局默认',
@@ -939,8 +939,8 @@ window.__ModuleLoader__.load({
         modelSettingsHostModel: '宿主默认模型',
         modelSettingsHostEffort: '由宿主决定',
         modelSettingsSelectToEdit: '点击角色卡片，将其当前生效的模型与强度预选到下方编辑器。',
-        modelSettingsEditorTitle: '角色模型编辑器（生成草稿）',
-        modelSettingsDraftBoundary: '此处只生成草稿指令，不会直接写入配置；在原生会话中检查并发送后，仍会按当前用户授权校验。',
+        modelSettingsEditorTitle: '编辑角色配置',
+        modelSettingsDraftBoundary: '请在所选工作区的主会话中核对并发送。已有草稿会保留，可复制指令手动粘贴。',
         modelSettingsStaleModel: '所选或预选的模型不在当前宿主可用目录中，未生成草稿；请重新选择可用模型。',
         modelSettingsStaleEffort: '预选推理强度不被当前模型支持，草稿已改用模型默认强度；可按需重选。',
         navInspections: '巡检结果',
@@ -5440,7 +5440,7 @@ window.__ModuleLoader__.load({
           setEffort('')
         }
       }
-      const changeWorkspace = value => { setWorkspace(value); setRoute(''); setEffort('') }
+      const changeWorkspace = value => { setWorkspace(value); setAction('set'); setRoute(''); setEffort('') }
       const openDraft = () => {
         try {
           if (startModelDraft?.(selected.repo.workspaceId, draft) === false || !startModelDraft) setFeedback('modelSettingsOpenFailed')
@@ -5498,7 +5498,7 @@ window.__ModuleLoader__.load({
             h('h4', { className: 'hive-roles-heading' }, t('modelSettingsEditorTitle')),
             h('div', { className: 'hive-form' },
               h('div', { className: 'hive-roles-form-grid' },
-                select('modelSettingsRole', selectedRole.role, setRole, roles.map(item => option(item.role, roleLabelText(item)))),
+                select('modelSettingsRole', selectedRole.role, preselectRole, roles.map(item => option(item.role, roleLabelText(item)))),
                 isRepository ? select('modelSettingsAction', action, setAction, [option('set', t('modelSettingsSet')), option('follow', t('modelSettingsFollow'))]) : null,
                 !followsGlobal && catalog.length ? select('modelSettingsModel', model ? route : '', value => { setRoute(value); setEffort(''); setFeedback(null) }, [
                   option('', t('modelSettingsChooseModel')),
@@ -5527,7 +5527,7 @@ window.__ModuleLoader__.load({
       '.hive-page .hive-roles-toolbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }',
       '.hive-page .hive-roles-toolbar .hive-roles-heading { margin-right: auto; }',
       '.hive-page .hive-roles-heading { margin: 0; font-size: 13.5px; font-weight: 600; line-height: 1.4; color: var(--dsw-alias-label-primary); }',
-      '.hive-page .hive-roles-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(184px, 1fr)); gap: 10px; }',
+      '.hive-page .hive-roles-grid { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 10px; }',
       '.hive-page .hive-roles-card { appearance: none; font: inherit; text-align: left; display: flex; flex-direction: column; gap: 8px; min-width: 0; padding: 11px 12px; border-radius: 10px; border: 1px solid var(--dsw-alias-border-l3); background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-primary); cursor: pointer; transition: border-color 140ms ease, box-shadow 140ms ease; }',
       '.hive-page .hive-roles-card:hover { border-color: var(--dsw-alias-state-business-primary); }',
       '.hive-page .hive-roles-card.is-active { border-color: var(--dsw-alias-state-business-primary); box-shadow: 0 0 0 1px var(--dsw-alias-state-business-primary); }',
@@ -5540,7 +5540,10 @@ window.__ModuleLoader__.load({
       '.hive-page .hive-roles-hint { margin: 0; font-size: 12px; line-height: 1.5; color: var(--dsw-alias-label-secondary); }',
       '.hive-page .hive-roles-editor { display: flex; flex-direction: column; gap: 10px; }',
       '.hive-page .hive-roles-form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }',
-      '@media (max-width: 640px) { .hive-page .hive-roles-grid { grid-template-columns: 1fr; } }',
+      '.hive-page .hive-roles-toolbar .hive-badge { white-space: normal; overflow-wrap: anywhere; min-width: 0 }',
+      '.hive-page .hive-roles-meta { margin-top: auto }',
+      '@container hive (max-width: 880px) { .hive-page .hive-roles-grid { grid-template-columns: 1fr; gap: 6px } .hive-page .hive-roles-card { display: grid; grid-template-columns: minmax(130px,1fr) minmax(0,1.5fr) minmax(110px,1fr); align-items:center } .hive-page .hive-roles-meta { margin: 0 } }',
+      '@container hive (max-width: 520px) { .hive-page .hive-roles-card { grid-template-columns: minmax(0,1fr); gap: 4px } .hive-page .hive-roles-scope-bar,.hive-page .hive-roles-form-grid { grid-template-columns: minmax(0,1fr) } }',
       '@media (prefers-reduced-motion: reduce) { .hive-page .hive-roles-card { transition: none; } }',
     ].join('\n')
 
