@@ -828,7 +828,7 @@ window.__ModuleLoader__.load({
         customColor: '自定义颜色（#RRGGBB）',
         saveSpace: '保存空间信息',
         saving: '保存中…',
-        managerTitle: '项目主管', chatManager: '与主管聊天', newManager: '首次打开将创建专属会话，无需工单', bindManager: '请先绑定工作区', managerReady: '已登记', defaultManagerModel: '宿主默认', openingManager: '打开中…', managerArchivedStatus: '已归档', unarchiveManager: '取消归档并打开原主管', unarchivingManager: '恢复中…', unarchiveManagerFailed: '取消归档未完成，请重试或手动取消归档。', managerBindingChanged: '主管绑定已变更，未打开其他会话，请重试。', unarchiveUnavailable: '当前环境不支持直接取消归档，请在会话列表开启「显示已归档」后手动取消归档。',
+        managerTitle: '项目主管', chatManager: '与主管聊天', newManager: '首次打开将创建专属会话，无需工单', bindManager: '请先绑定工作区', managerReady: '已登记', defaultManagerModel: '宿主默认', openingManager: '打开中…', managerArchivedStatus: '已归档', unarchiveManager: '取消归档并打开原主管', unarchivingManager: '恢复中…', unarchiveManagerFailed: '取消归档未完成，请重试或手动取消归档。', managerBindingChanged: '主管绑定已变更，未打开其他会话，请重试。', unarchiveUnavailable: '当前环境不支持直接取消归档，请在会话列表开启「显示已归档」后手动取消归档。', newManagerChat: '发起新的主管对话', creatingNewManager: '创建中…', confirmNewManagerChat: '确认发起', openNewManagerChat: '打开新主管对话', newManagerChatConfirmHint: '新会话将接任主管，接续在办工单。它使用全新上下文，不会复制原对话。旧会话的历史、草稿和归档状态保持不变，不会自动发送消息。', newManagerChatBriefPending: '交接摘要尚未完成或生成异常；请勿重复创建，请打开新对话并核对当前空间进度后再继续。', newManagerChatNavFailed: '新主管对话已创建（会话 ID：{id}），但未能自动打开。请勿重复创建，可在会话列表中直接打开该 ID。', newManagerChatRefreshFailed: '新主管对话已创建，但刷新空间状态失败，请稍后手动刷新。', newManagerChatFailed: '发起新的主管对话失败，请稍后重试。', newManagerChatCreated: '已发起新的主管对话（会话 ID：{id}）。', newManagerChatInvalidResult: '新主管对话返回缺少有效会话 ID，未切换或打开会话。',
         savedSpace: '空间信息已保存。',
         removeSpace: '删除项目空间', confirmRemove: '确认删除', removedSpace: '已删除项目空间', deletingSpace: '删除中…',
         removeHint: '此操作不可撤销。仅删除 Hive 空间及其绑定，保留仓库、工作树、分支、会话和工单记录。',
@@ -1683,7 +1683,7 @@ window.__ModuleLoader__.load({
         customColor: 'Custom color (#RRGGBB)',
         saveSpace: 'Save space settings',
         saving: 'Saving…',
-        managerTitle: 'Project manager', chatManager: 'Chat with manager', newManager: 'First click creates a dedicated chat. No issue needed.', bindManager: 'Bind a workspace first', managerReady: 'Registered', defaultManagerModel: 'Host default', openingManager: 'Opening…', managerArchivedStatus: 'Archived', unarchiveManager: 'Unarchive & open manager', unarchivingManager: 'Restoring…', unarchiveManagerFailed: 'Unarchive did not complete. Retry or unarchive manually.', managerBindingChanged: 'Manager binding changed; no other session was opened. Please retry.', unarchiveUnavailable: 'Direct unarchive is unavailable. Enable "Archived sessions" and unarchive manually.',
+        managerTitle: 'Project manager', chatManager: 'Chat with manager', newManager: 'First click creates a dedicated chat. No issue needed.', bindManager: 'Bind a workspace first', managerReady: 'Registered', defaultManagerModel: 'Host default', openingManager: 'Opening…', managerArchivedStatus: 'Archived', unarchiveManager: 'Unarchive & open manager', unarchivingManager: 'Restoring…', unarchiveManagerFailed: 'Unarchive did not complete. Retry or unarchive manually.', managerBindingChanged: 'Manager binding changed; no other session was opened. Please retry.', unarchiveUnavailable: 'Direct unarchive is unavailable. Enable "Archived sessions" and unarchive manually.', newManagerChat: 'Start new manager chat', creatingNewManager: 'Creating…', confirmNewManagerChat: 'Confirm new chat', openNewManagerChat: 'Open new manager chat', newManagerChatConfirmHint: 'The new session will take over as manager and continue active tickets. It uses fresh context and does not copy the prior conversation. The old session history, draft, and archive state stay unchanged, and no message is sent automatically.', newManagerChatBriefPending: 'The handoff summary is still pending or failed. Do not create another one—open the new chat and verify current space progress before continuing.', newManagerChatNavFailed: 'New manager chat was created (session ID: {id}), but could not be opened automatically. Do not create another one—open this session ID from the session list.', newManagerChatRefreshFailed: 'New manager chat was created, but refreshing the space snapshot failed. Refresh manually later.', newManagerChatFailed: 'Failed to start a new manager chat. Please try again.', newManagerChatCreated: 'Started a new manager chat (session ID: {id}).', newManagerChatInvalidResult: 'New manager chat returned no valid session ID; no session was opened.',
         savedSpace: 'Space settings saved.',
         removeSpace: 'Delete space', confirmRemove: 'Confirm deletion', removedSpace: 'Deleted space', deletingSpace: 'Deleting…',
         removeHint: 'This permanently removes the Hive space and its bindings. Repositories, worktrees, branches, sessions and issue history are kept.',
@@ -2911,14 +2911,73 @@ window.__ModuleLoader__.load({
             h('button', { type: 'button', className: 'hive-btn hive-remove', disabled: busy, onClick: confirm }, busy ? t('deletingSpace') : t('confirmRemove')))))
     }
 
-    function ManagerChat({ t, space, callRemote, openSession, unarchiveSession }) {
+    function ManagerChat({ t, space, callRemote, refresh, openSession, unarchiveSession }) {
       const [opening, setOpening] = useState(false)
       const [error, setError] = useState(null)
       const [archived, setArchived] = useState(null)
       const [restoring, setRestoring] = useState(false)
+      const [creating, setCreating] = useState(false)
+      const [confirmTarget, setConfirmTarget] = useState(null)
+      const [feedback, setFeedback] = useState(null)
+      const seqRef = useRef(0)
+      const busyRef = useRef(false)
+      const aliveRef = useRef(true)
+      const spaceIdRef = useRef(space.id)
+      const prevSpaceIdRef = useRef(space.id)
+      const spaceChanged = prevSpaceIdRef.current !== space.id
+      spaceIdRef.current = space.id
+      useEffect(() => {
+        aliveRef.current = true
+        return () => {
+          aliveRef.current = false
+          seqRef.current += 1
+          busyRef.current = false
+        }
+      }, [])
+      useEffect(() => {
+        if (prevSpaceIdRef.current !== space.id) {
+          prevSpaceIdRef.current = space.id
+          seqRef.current += 1
+          busyRef.current = false
+          setOpening(false)
+          setRestoring(false)
+          setCreating(false)
+          setConfirmTarget(null)
+          setArchived(null)
+          setError(null)
+          setFeedback(null)
+        }
+        return () => {
+          seqRef.current += 1
+        }
+      }, [space.id])
       const repo = space.multiRepoMode ? space.coordinationRepo : space.repo
       const info = space.managerChat
       const canUnarchive = typeof unarchiveSession === 'function'
+      const busy = !spaceChanged && (opening || restoring || creating)
+      const activeConfirm = !spaceChanged && confirmTarget && confirmTarget.spaceId === space.id ? confirmTarget : null
+      const activeArchived = !spaceChanged ? archived : null
+      const activeError = !spaceChanged ? error : null
+      const activeFeedback = !spaceChanged ? feedback : null
+      const beginRequest = () => {
+        if (!repo || busyRef.current || busy) return null
+        busyRef.current = true
+        const seq = ++seqRef.current
+        const reqSpaceId = space.id
+        return {
+          seq,
+          spaceId: reqSpaceId,
+          isCurrent: () => aliveRef.current && seqRef.current === seq && spaceIdRef.current === reqSpaceId,
+        }
+      }
+      const endRequest = req => {
+        if (aliveRef.current && seqRef.current === req.seq) {
+          busyRef.current = false
+          setOpening(false)
+          setRestoring(false)
+          setCreating(false)
+        }
+      }
       const recordError = err => {
         if (err?.code === 'hive/manager-archived') {
           const sessionId = typeof err?.details?.sessionId === 'string' && err.details.sessionId.trim() ? err.details.sessionId : null
@@ -2932,30 +2991,42 @@ window.__ModuleLoader__.load({
         setError(err?.message || t('unarchiveManagerFailed'))
       }
       const open = async () => {
+        const req = beginRequest()
+        if (!req) return
         setOpening(true)
+        setConfirmTarget(null)
         setError(null)
+        setFeedback(null)
         try {
-          const { sessionId } = await callRemote('managerChat', { spaceId: space.id })
+          const { sessionId } = await callRemote('managerChat', { spaceId: req.spaceId })
+          if (!req.isCurrent()) return
           setArchived(null)
           await openSession(sessionId)
-        } catch (err) { recordError(err) } finally { setOpening(false) }
+        } catch (err) { if (req.isCurrent()) recordError(err) } finally { endRequest(req) }
       }
       const restore = async () => {
-        if (!archived || !canUnarchive) return
-        const bindingOk = Boolean(repo?.workspaceId && archived.workspaceId === repo.workspaceId)
-        const claimOk = !info?.sessionId || info.sessionId === archived.sessionId
+        if (!activeArchived || !canUnarchive) return
+        const target = activeArchived
+        const bindingOk = Boolean(repo?.workspaceId && target.workspaceId === repo.workspaceId)
+        const claimOk = !info?.sessionId || info.sessionId === target.sessionId
         if (!bindingOk || !claimOk) {
           setArchived(null)
           setError(t('managerBindingChanged'))
           return
         }
+        const req = beginRequest()
+        if (!req) return
         setOpening(true)
         setRestoring(true)
+        setConfirmTarget(null)
         setError(null)
+        setFeedback(null)
         try {
-          await unarchiveSession(archived.sessionId)
-          const reopened = await callRemote('managerChat', { spaceId: space.id })
-          if (reopened?.sessionId !== archived.sessionId) {
+          await unarchiveSession(target.sessionId)
+          if (!req.isCurrent()) return
+          const reopened = await callRemote('managerChat', { spaceId: req.spaceId })
+          if (!req.isCurrent()) return
+          if (reopened?.sessionId !== target.sessionId) {
             setArchived(null)
             setError(t('managerBindingChanged'))
             return
@@ -2963,25 +3034,160 @@ window.__ModuleLoader__.load({
           setArchived(null)
           await openSession(reopened.sessionId)
         } catch (err) {
+          if (!req.isCurrent()) return
           if (err?.code === 'hive/manager-archived') {
-            const sameTarget = err?.details?.sessionId === archived.sessionId && err?.details?.workspaceId === archived.workspaceId
+            const sameTarget = err?.details?.sessionId === target.sessionId && err?.details?.workspaceId === target.workspaceId
             recordError(err)
             setError(sameTarget ? t('unarchiveManagerFailed') : t('managerBindingChanged'))
           } else {
             setError(err?.message || t('unarchiveManagerFailed'))
           }
-        } finally { setRestoring(false); setOpening(false) }
+        } finally { endRequest(req) }
+      }
+      const requestNew = () => {
+        if (!repo || busyRef.current || busy) return
+        const expectedSessionId = typeof info?.sessionId === 'string' && info.sessionId.trim() ? info.sessionId : ''
+        setConfirmTarget({ spaceId: space.id, expectedSessionId })
+        setFeedback(null)
+      }
+      const cancelNew = () => {
+        if (busyRef.current || busy) return
+        setConfirmTarget(null)
+      }
+      const openCreated = async (targetSessionId) => {
+        if (!targetSessionId) return
+        const req = beginRequest()
+        if (!req) return
+        const wasBriefPending = activeFeedback?.sessionId === targetSessionId && activeFeedback.briefPending === true
+        const wasRefreshFailed = activeFeedback?.sessionId === targetSessionId && activeFeedback.refreshFailed === true
+        setOpening(true)
+        setError(null)
+        try {
+          if (typeof openSession !== 'function') throw new Error('')
+          await openSession(targetSessionId)
+        } catch (err) {
+          if (!req.isCurrent()) return
+          const detail = err?.message ? ' (' + err.message + ')' : ''
+          const parts = [t('newManagerChatNavFailed').replace('{id}', targetSessionId) + detail]
+          if (wasBriefPending) parts.push(t('newManagerChatBriefPending'))
+          if (wasRefreshFailed) parts.push(t('newManagerChatRefreshFailed'))
+          setFeedback({
+            role: 'alert',
+            tone: 'warn',
+            message: parts.join(' '),
+            sessionId: targetSessionId,
+            briefPending: wasBriefPending,
+            refreshFailed: wasRefreshFailed,
+          })
+        } finally { endRequest(req) }
+      }
+      const confirmCreate = async () => {
+        if (!activeConfirm) return
+        const req = beginRequest()
+        if (!req) return
+        const expectedSessionId = activeConfirm.expectedSessionId
+        setCreating(true)
+        setFeedback(null)
+        try {
+          const result = await callRemote('newManagerChat', { spaceId: req.spaceId, expectedSessionId })
+          if (!req.isCurrent()) return
+          const newSessionId = typeof result?.sessionId === 'string' && result.sessionId.trim() ? result.sessionId : null
+          if (!newSessionId) {
+            setConfirmTarget(null)
+            setFeedback({ role: 'alert', tone: 'error', message: t('newManagerChatInvalidResult') })
+            return
+          }
+          setConfirmTarget(null)
+          setArchived(null)
+          setError(null)
+          const briefPending = result.briefPending === true
+          let refreshFailed = false
+          if (typeof refresh === 'function') {
+            try { await refresh() } catch { refreshFailed = true }
+          }
+          if (!req.isCurrent()) return
+          if (briefPending) {
+            const parts = [t('newManagerChatCreated').replace('{id}', newSessionId), t('newManagerChatBriefPending')]
+            if (refreshFailed) parts.push(t('newManagerChatRefreshFailed'))
+            setFeedback({
+              role: 'alert',
+              tone: 'warn',
+              message: parts.join(' '),
+              sessionId: newSessionId,
+              briefPending: true,
+              refreshFailed,
+            })
+            return
+          }
+          let navFailed = false
+          let navDetail = ''
+          if (typeof openSession !== 'function') {
+            navFailed = true
+          } else {
+            try { await openSession(newSessionId) } catch (err) {
+              navFailed = true
+              navDetail = err?.message ? ' (' + err.message + ')' : ''
+            }
+          }
+          if (!req.isCurrent()) return
+          if (navFailed) {
+            const parts = [t('newManagerChatNavFailed').replace('{id}', newSessionId) + navDetail]
+            if (refreshFailed) parts.push(t('newManagerChatRefreshFailed'))
+            setFeedback({
+              role: 'alert',
+              tone: 'warn',
+              message: parts.join(' '),
+              sessionId: newSessionId,
+              briefPending: false,
+              refreshFailed,
+            })
+          } else if (refreshFailed) {
+            setFeedback({ role: 'status', tone: 'warn', message: t('newManagerChatRefreshFailed') })
+          } else {
+            setFeedback({ role: 'status', tone: 'notice', message: t('newManagerChatCreated').replace('{id}', newSessionId) })
+          }
+        } catch (err) {
+          if (!req.isCurrent()) return
+          setConfirmTarget(null)
+          setFeedback({ role: 'alert', tone: 'error', message: err?.message || t('newManagerChatFailed') })
+        } finally { endRequest(req) }
       }
       return h('section', { className: 'hive-card' },
         h('div', { className: 'hive-card-head' },
           h('div', null, h('h2', { className: 'hive-card-title' }, `🐝 ${space.name} · ${t('managerTitle')}`),
-            h('p', { className: 'hive-card-desc' }, !repo ? t('bindManager') : archived ? t('managerArchivedStatus') : info?.sessionId
+            h('p', { className: 'hive-card-desc' }, !repo ? t('bindManager') : activeArchived ? t('managerArchivedStatus') : info?.sessionId
               ? [info.status || t('managerReady'), info.model].filter(Boolean).join(' · ') : t('newManager'))),
-          h('button', { type: 'button', className: 'hive-btn hive-btn-primary', disabled: !repo || opening, onClick: open }, t(opening && !restoring ? 'openingManager' : 'chatManager'))),
-        error ? h('div', { role: 'alert', className: 'hive-actions', style: { marginTop: 10 } },
-          h('span', { className: 'hive-card-desc', style: { margin: 0 } }, error),
-          archived && canUnarchive
-            ? h('button', { type: 'button', className: 'hive-btn', disabled: opening, onClick: restore }, t(restoring ? 'unarchivingManager' : 'unarchiveManager'))
+          h('div', { className: 'hive-actions' },
+            h('button', { type: 'button', className: 'hive-btn hive-btn-primary', disabled: !repo || busy, onClick: open }, t(!spaceChanged && opening && !restoring ? 'openingManager' : 'chatManager')),
+            h('button', { type: 'button', className: 'hive-btn', disabled: !repo || busy, onClick: requestNew }, t(!spaceChanged && creating ? 'creatingNewManager' : 'newManagerChat')))),
+        activeConfirm ? h('div', { className: 'hive-warn-box', style: { marginTop: 10 } },
+          h('p', { className: 'hive-card-desc', style: { margin: 0, color: 'inherit' } }, t('newManagerChatConfirmHint')),
+          h('div', { className: 'hive-actions', style: { marginTop: 8 } },
+            h('button', { type: 'button', className: 'hive-btn hive-btn-primary hive-btn-sm', disabled: busy, onClick: confirmCreate }, t(!spaceChanged && creating ? 'creatingNewManager' : 'confirmNewManagerChat')),
+            h('button', { type: 'button', className: 'hive-btn hive-btn-sm', disabled: busy, onClick: cancelNew }, t('cancel')))) : null,
+        activeFeedback ? (activeFeedback.sessionId
+          ? h('div', {
+            role: activeFeedback.role,
+            className: 'hive-warn-box',
+            style: { marginTop: 10 },
+          },
+            h('p', { className: 'hive-card-desc', style: { margin: 0, color: 'inherit' } }, activeFeedback.message),
+            h('div', { className: 'hive-actions', style: { marginTop: 8 } },
+              h('button', {
+                type: 'button',
+                className: 'hive-btn hive-btn-primary hive-btn-sm',
+                disabled: busy,
+                onClick: () => openCreated(activeFeedback.sessionId),
+              }, t(!spaceChanged && opening && !restoring ? 'openingManager' : 'openNewManagerChat'))))
+          : h('p', {
+            role: activeFeedback.role,
+            className: activeFeedback.tone === 'error' ? 'hive-error' : activeFeedback.tone === 'warn' ? 'hive-warn-box' : 'hive-notice',
+            style: { marginTop: 10 },
+          }, activeFeedback.message)) : null,
+        activeError ? h('div', { role: 'alert', className: 'hive-actions', style: { marginTop: 10 } },
+          h('span', { className: 'hive-card-desc', style: { margin: 0 } }, activeError),
+          activeArchived && canUnarchive
+            ? h('button', { type: 'button', className: 'hive-btn', disabled: busy, onClick: restore }, t(!spaceChanged && restoring ? 'unarchivingManager' : 'unarchiveManager'))
             : null) : null)
     }
 
@@ -3000,7 +3206,7 @@ window.__ModuleLoader__.load({
         } finally { setBusy(false) }
       }
       return h('div', { className: 'hive-detail' },
-        h(ManagerChat, { t, space, callRemote, openSession, unarchiveSession }),
+        h(ManagerChat, { t, space, callRemote, refresh, openSession, unarchiveSession }),
         notice ? h('p', { className: 'hive-notice', role: 'status' }, notice) : null,
         h(SpaceInfoForm, { key: space.id, t, space, options: snapshot.options, busy, onSave: args => run('updateSpace', args, t('savedSpace')) }),
         space.multiRepoMode && !space.coordinationRepo
