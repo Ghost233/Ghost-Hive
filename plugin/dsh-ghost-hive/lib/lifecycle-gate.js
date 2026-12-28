@@ -445,6 +445,25 @@ function startupTests(record, session) {
   }]))
   const deliveries = new Set((record?.deliveries ?? []).filter(d => d.sessionId === record.sessionId && d.status !== 'rejected').map(d => d.id))
   const tree = session?.worktree
+  function matchesWorktree(cwd) {
+    if (typeof cwd !== 'string' || !record.worktreePath) return false
+    try { return fs.realpathSync(path.resolve(record.worktreePath, cwd)) === tree?.toplevel } catch { return false }
+  }
+  function bashExitCode(content, meta, nested) {
+    if (meta?.kind != null && meta.kind !== 'foreground') return null
+    if (meta?.signal || meta?.aborted || meta?.timedOut || meta?.stopped || meta?.jobId) return null
+    if (meta?.cwd != null && (typeof meta.cwd !== 'string' || !path.isAbsolute(meta.cwd) || !matchesWorktree(meta.cwd))) return null
+    const last = Array.isArray(content) ? content.at(-1) : null
+    if (last?.type !== 'text' || typeof last.text !== 'string' || !last.text.trim()) return null
+    // DSH can append a nonzero exit footer after a stop or timeout marker.
+    if (/^started background job /u.test(last.text)
+      || /^\[(?:still running after |timed out after |stopped: |killed by signal: |sandbox: )/mu.test(last.text)) return null
+    const code = last.text.match(/(?:^|\n)\[exit code: (\d{1,3})\]\s*$/u)?.[1]
+    if (code != null) return Number(code) <= 255 ? Number(code) : null
+    // Native foreground Bash omits the footer on success. Require its Host cwd.
+    if (nested || !meta?.cwd || meta.exitCode !== undefined || /^\[exit code:/mu.test(last.text)) return null
+    return 0
+  }
   let turn = null
   let assigned = false
   const calls = new Map()
@@ -462,7 +481,7 @@ function startupTests(record, session) {
       if (source?.rpcId == null && ['runtime-context', 'skill-catalog', 'time-context'].includes(source?.kind)) continue
       assigned = source?.kind === 'user' && source.rpcId != null && deliveries.has(source.rpcId)
     }
-    if (!assigned || turn == null || data.turn !== turn || data.step == null) continue
+    if (!assigned || !Number.isSafeInteger(turn) || data.turn !== turn || !Number.isSafeInteger(data.step)) continue
     if (type === 'tool/call' && data.name === 'run_code') roots.set(data.callId, seq)
     const nested = type === 'tool/ptc-dispatch-start' || type === 'tool/ptc-dispatch'
     const id = nested ? data.subCallId : type === 'tool/result' ? data.message?.toolCallId : data.callId
@@ -476,12 +495,7 @@ function startupTests(record, session) {
       if (typeof args?.command !== 'string' || args.run_in_background || args.sandbox_permissions) continue
       if (!args.description?.startsWith?.('[HIVE-TEST] ') && !/^# \[HIVE-TEST\]\r?\n/u.test(args.command)) continue
       const commandDigest = testCommandDigest(args.command)
-      if (args.workdir !== undefined) {
-        if (typeof args.workdir !== 'string' || !record.worktreePath) continue
-        try {
-          if (fs.realpathSync(path.resolve(record.worktreePath, args.workdir)) !== tree?.toplevel) continue
-        } catch { continue }
-      }
+      if (args.workdir !== undefined && !matchesWorktree(args.workdir)) continue
       const rootSeq = nested ? roots.get(data.rootCallId) : seq
       const key = rootSeq + ':' + commandDigest
       bindingCounts.set(key, (bindingCounts.get(key) ?? 0) + 1)
@@ -499,9 +513,7 @@ function startupTests(record, session) {
         ? rootSeq < seq && end.rootCallId === data.rootCallId && end.parentCallId === data.parentCallId && end.name === 'bash'
         : message.role === 'tool' && message.source?.kind === 'tool' && message.source.callId === id
           && [end.name, message.toolName, message.name].every(name => name == null || name === 'bash'))
-    const last = paired && Array.isArray(message.content) ? message.content.at(-1) : null
-    const code = last?.type === 'text' && typeof last.text === 'string' ? last.text.match(/(?:^|\n)\[exit code: (\d{1,3})\]\s*$/u)?.[1] : null
-    const exitCode = code != null && Number(code) <= 255 ? Number(code) : null
+    const exitCode = paired ? bashExitCode(message.content, end.meta, nested) : null
     // One run_code event can contain multiple identical Bash calls. The live
     // observer only binds the root, so never assign one proof to both calls.
     const matches = runs.filter(r => r.callSeq === rootSeq && r.rootCallId === (nested ? data.rootCallId : id) && r.commandDigest === commandDigest)
