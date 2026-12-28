@@ -882,8 +882,38 @@ window.__ModuleLoader__.load({
         loadFailed: '加载项目空间失败',
         repoBoundCount: '个仓库',
         roleCoord: '协调仓',
+        filterCoord: '协调仓',
+        filterBusiness: '业务仓',
+        expandMatches: '展开匹配项',
+        collapseMatches: '收起匹配项',
         roleBusiness: '业务仓',
         roleSingle: '单仓',
+        quickNavLabel: '空间内快速定位',
+        jumpManager: '主管对话',
+        jumpSpaceInfo: '空间设置',
+        jumpCoord: '协调仓',
+        jumpRepos: '仓库列表',
+        jumpDanger: '危险操作',
+        searchRepos: '搜索仓库',
+        searchReposPlaceholder: '名称、远端、分支、路径或负责人…',
+        clearRepoSearch: '清空仓库搜索',
+        repoFilterLabel: '按仓库角色筛选',
+        filterAll: '全部',
+        matchingRepos: '匹配仓库',
+        locateRepo: '定位仓库',
+        locateRepoPlaceholder: '选择仓库跳转并展开…',
+        expandVisibleRepos: '展开匹配项',
+        collapseVisibleRepos: '收起匹配项',
+        expandRepo: '展开仓库详情',
+        collapseRepo: '收起仓库详情',
+        editingRepoDraft: '编辑草稿保留中',
+        noMatchingRepos: '没有匹配的仓库，可清空搜索或切换角色筛选。',
+        dangerZoneTitle: '危险操作',
+        dangerZoneHint: '以下操作会移除空间绑定，与上方常规仓库和空间设置分开。',
+        filterSpaces: '筛选空间',
+        filterSpacesPlaceholder: '空间或仓库名称…',
+        clearSpaceFilter: '清空空间筛选',
+        noMatchingSpaces: '没有匹配的空间',
         navBoard: '任务看板',
         navInbox: '收件箱',
         navSpaces: '项目空间',
@@ -1744,8 +1774,38 @@ window.__ModuleLoader__.load({
         loadFailed: 'Failed to load project spaces',
         repoBoundCount: 'repositories',
         roleCoord: 'Coordination',
+        filterCoord: 'Coordination',
+        filterBusiness: 'Business',
+        expandMatches: 'Expand matches',
+        collapseMatches: 'Collapse matches',
         roleBusiness: 'Business',
         roleSingle: 'Single',
+        quickNavLabel: 'Jump to space section',
+        jumpManager: 'Manager chat',
+        jumpSpaceInfo: 'Space settings',
+        jumpCoord: 'Coordination repo',
+        jumpRepos: 'Repositories',
+        jumpDanger: 'Danger zone',
+        searchRepos: 'Search repositories',
+        searchReposPlaceholder: 'Name, remote, branch, path or owner…',
+        clearRepoSearch: 'Clear repository search',
+        repoFilterLabel: 'Filter repositories by role',
+        filterAll: 'All',
+        matchingRepos: 'Matching repositories',
+        locateRepo: 'Locate repository',
+        locateRepoPlaceholder: 'Choose a repository to jump and expand…',
+        expandVisibleRepos: 'Expand matches',
+        collapseVisibleRepos: 'Collapse matches',
+        expandRepo: 'Expand repository details',
+        collapseRepo: 'Collapse repository details',
+        editingRepoDraft: 'Draft kept',
+        noMatchingRepos: 'No repositories match. Clear search or change the role filter.',
+        dangerZoneTitle: 'Danger zone',
+        dangerZoneHint: 'Actions below remove space bindings, separated from regular space and repository settings above.',
+        filterSpaces: 'Filter spaces',
+        filterSpacesPlaceholder: 'Space or repository name…',
+        clearSpaceFilter: 'Clear space filter',
+        noMatchingSpaces: 'No matching spaces',
         navBoard: 'Board',
         navInbox: 'Inbox',
         navSpaces: 'Spaces',
@@ -2615,6 +2675,66 @@ window.__ModuleLoader__.load({
 }
     `
 
+    const REPOS_SETTINGS_CSS = `
+      .hive-page .hive-repos-quicknav { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; padding: 6px 8px; background: var(--dsw-alias-bg-layer-1); border: 1px solid var(--dsw-alias-border-l2); border-radius: 10px; }
+      .hive-page .hive-repos-quicknav-label { font-size: 12px; font-weight: 600; color: var(--dsw-alias-label-secondary); padding: 0 4px; }
+      .hive-page .hive-repos-quick-btn { min-height: 30px; padding: 4px 10px; font-size: 12px; font-weight: 600; border-radius: 7px; }
+      .hive-page .hive-repos-section-anchor { scroll-margin-top: 12px; outline: none; border-radius: 12px; }
+      .hive-page .hive-repos-section-anchor:focus-visible, .hive-page .hive-repos-section:focus-visible, .hive-page .hive-repos-card:focus-visible { outline: 2px solid var(--dsw-alias-state-business-primary); outline-offset: 2px; }
+      .hive-page .hive-repos-section { display: flex; flex-direction: column; gap: 10px; scroll-margin-top: 156px; outline: none; }
+      .hive-page .hive-repos-group-title { margin: 4px 0 0; font-size: 13px; line-height: 1.3; font-weight: 600; color: var(--dsw-alias-label-secondary); }
+      .hive-page .hive-repos-group-count { font-weight: 400; }
+      .hive-page .hive-repos-sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
+      .hive-page .hive-repos-toolbar { position: sticky; top: 0; z-index: 4; display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; background: var(--dsw-alias-bg-layer-1); border: 1px solid var(--dsw-alias-border-l2); border-radius: 12px; }
+      .hive-page .hive-repos-toolbar-row { display: flex; align-items: flex-end; gap: 10px; flex-wrap: wrap; }
+      .hive-page .hive-repos-search-field { display: flex; flex-direction: column; gap: 4px; flex: 1 1 240px; min-width: 180px; }
+      .hive-page .hive-repos-search-row { display: flex; align-items: center; gap: 6px; }
+      .hive-page .hive-repos-search-input { flex: 1; min-width: 0; }
+      .hive-page .hive-repos-clear-btn { min-height: 32px; padding: 4px 10px; font-size: 12px; white-space: nowrap; }
+      .hive-page .hive-repos-role-filter { display: inline-flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+      .hive-page .hive-repos-filter-btn { min-height: 32px; padding: 4px 10px; font-size: 12px; }
+      .hive-page .hive-repos-filter-active { background: var(--dsw-alias-button-primary-dimmed); color: var(--dsw-alias-state-business-primary); border-color: currentColor; }
+      .hive-page .hive-repos-jump-field { display: flex; align-items: center; gap: 6px; flex: 1 1 220px; min-width: 0; }
+      .hive-page .hive-repos-jump-label { font-size: 12px; font-weight: 600; color: var(--dsw-alias-label-secondary); white-space: nowrap; }
+      .hive-page .hive-repos-jump-select { min-height: 32px; font-size: 12px; flex: 1; min-width: 0; }
+      .hive-page .hive-repos-result-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; font-size: 12px; color: var(--dsw-alias-label-secondary); }
+      .hive-page .hive-repos-result-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+      .hive-page .hive-repos-mini-btn { min-height: 28px; padding: 2px 8px; font-size: 12px; }
+      .hive-page .hive-repos-list { display: flex; flex-direction: column; gap: 8px; }
+      .hive-page .hive-repos-add-form { scroll-margin-top: 156px; outline: none; }
+      .hive-page .hive-repos-card { padding: 10px 12px; scroll-margin-top: 156px; outline: none; }
+      .hive-page .hive-repos-card-coord { border-left: 3px solid var(--dsw-alias-state-business-primary); background: color-mix(in srgb, var(--dsw-alias-button-primary-dimmed) 28%, var(--dsw-alias-bg-layer-1)); }
+      .hive-page .hive-repos-card[hidden], .hive-page .hive-repos-card-body[hidden] { display: none; }
+      .hive-page .hive-repos-section-anchor[hidden], .hive-page .hive-repos-section[hidden] { display: none; }
+      .hive-page .hive-repos-danger .hive-card { margin: 0; padding: 0; border: 0; background: transparent; }
+      .hive-page .hive-repos-card-head { align-items: center; margin-bottom: 0; }
+      .hive-page .hive-repos-head-main { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; flex: 1 1 260px; }
+      .hive-page .hive-repos-toggle { appearance: none; width: 28px; height: 28px; flex-shrink: 0; display: inline-grid; place-items: center; border: 1px solid var(--dsw-alias-border-l2); border-radius: 7px; background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-secondary); cursor: pointer; font: inherit; }
+      .hive-page .hive-repos-toggle:hover { border-color: var(--dsw-alias-border-l3); color: var(--dsw-alias-label-primary); }
+      .hive-page .hive-repos-toggle:focus-visible { outline: 2px solid var(--dsw-alias-state-business-primary); outline-offset: 2px; }
+      .hive-page .hive-repos-chevron { display: inline-block; font-size: 14px; line-height: 1; transition: transform 0.15s ease; }
+      .hive-page .hive-repos-card[data-hive-open="true"] .hive-repos-chevron { transform: rotate(90deg); }
+      .hive-page .hive-repos-name { overflow-wrap: anywhere; font-size: 14px; }
+      .hive-page .hive-repos-collapsed-meta { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; font-size: 12px; color: var(--dsw-alias-label-secondary); overflow-wrap: anywhere; }
+      .hive-page .hive-repos-head-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-left: auto; }
+      .hive-page .hive-repos-card-body { display: flex; flex-direction: column; gap: 10px; margin-top: 10px; }
+      .hive-page .hive-repos-danger { display: flex; flex-direction: column; gap: 8px; padding: 12px 14px; border: 1px solid color-mix(in srgb, var(--dsw-alias-state-danger-primary, #d92d20) 35%, var(--dsw-alias-border-l2)); border-radius: 12px; background: color-mix(in srgb, var(--dsw-alias-state-danger-primary, #d92d20) 5%, var(--dsw-alias-bg-layer-1)); scroll-margin-top: 156px; outline: none; }
+      .hive-page .hive-repos-danger:focus-visible { outline: 2px solid var(--dsw-alias-state-danger-primary, #d92d20); outline-offset: 2px; }
+      .hive-page .hive-repos-danger-title { margin: 0; font-size: 14px; line-height: 1.3; font-weight: 700; color: var(--dsw-alias-state-danger-primary, #d92d20); }
+      .hive-page .hive-repos-danger-desc { margin: 0; font-size: 12px; line-height: 1.5; color: var(--dsw-alias-label-secondary); }
+      .hive-page .hive-repos-space-search { display: flex; flex-direction: column; gap: 4px; padding-bottom: 4px; }
+      .hive-page .hive-repos-space-items { display: flex; flex-direction: column; gap: 4px; max-height: min(58vh, 560px); overflow-y: auto; padding-right: 2px; }
+      @media (prefers-reduced-motion: reduce) {
+        .hive-page .hive-repos-chevron { transition: none; }
+      }
+      @media (max-width: 860px) {
+        .hive-page .hive-repos-toolbar { position: static; }
+        .hive-page .hive-repos-search-field { flex-basis: 100%; min-width: 0; }
+        .hive-page .hive-repos-jump-field { flex-basis: 100%; }
+        .hive-page .hive-repos-head-actions { margin-left: 0; }
+      }
+    `
+
     const INBOX_TIMELINE_CSS = `
       .hive-timeline-list { display: flex; flex-direction: column; gap: 12px; }
       .hive-timeline { background: var(--dsw-alias-bg-layer-1); border: 1px solid var(--dsw-alias-border-l2); border-left: 3px solid var(--dsw-alias-border-l2); border-radius: 12px; padding: 12px 14px; display: flex; flex-direction: column; gap: 9px; min-width: 0; }
@@ -2829,19 +2949,44 @@ window.__ModuleLoader__.load({
           h('div', null, h('button', { type: 'submit', className: 'hive-btn hive-btn-primary', disabled: busy || inspecting || !workspaceId }, busy ? t('saving') : mode === 'coordination' ? t('coordination') : t('bindWorkspace')))))
     }
 
-    function RepoCard({ t, space, repo, callRemote, onSave, busy, openSession, startConsult }) {
+    function repoMatchesFilter(repo, role, query, roleFilter) {
+      if (roleFilter === 'coord' && role !== 'coord') return false
+      if (roleFilter === 'business' && role !== 'business') return false
+      const tokens = String(query ?? '').trim().toLowerCase().split(/\s+/).filter(Boolean)
+      if (tokens.length === 0) return true
+      const haystack = [
+        repo.displayName, repo.repoName, repo.workspaceTitle, repo.workspacePath, repo.workspaceId,
+        repo.devBranch?.name, repo.remote?.url,
+        repo.remote ? `${repo.remote.owner ?? ''}/${repo.remote.repo ?? ''}` : '',
+        repo.owner?.displayName, repo.owner?.id,
+      ].filter(Boolean).join(' ').toLowerCase()
+      return tokens.every(token => haystack.includes(token))
+    }
+
+    function RepoCard({ t, space, repo, callRemote, onSave, busy, openSession, startConsult, hidden = false, open, onOpenChange, domId }) {
       const role = repoRole(space, repo)
       const ownerless = repo.owner === null
+      const [localOpen, setLocalOpen] = useState(() => role !== 'business')
+      const isOpen = open !== undefined ? open : localOpen
+      const setCardOpen = next => {
+        if (open === undefined) setLocalOpen(next)
+        onOpenChange?.(next)
+      }
       const [editing, setEditing] = useState(false)
       const [displayName, setDisplayName] = useState(repo.displayName ?? repo.repoName)
       const [devBranch, setDevBranch] = useState(repo.devBranch?.name ?? '')
       const [branches, setBranches] = useState([])
       const [loadingBranches, setLoadingBranches] = useState(false)
       const [error, setError] = useState(null)
+      const formRef = useRef(null)
       const headingId = useId()
+      const bodyId = headingId + '-body'
       const dnId = useId()
       const brId = useId()
+      useUserInvalid(formRef)
+      const repoTitle = repo.displayName ?? repo.repoName
       const openEditor = async () => {
+        setCardOpen(true)
         setEditing(true)
         setError(null)
         if (!ownerless && branches.length === 0 && !loadingBranches) {
@@ -2859,50 +3004,75 @@ window.__ModuleLoader__.load({
         catch (err) { setError(err.message) }
       }
       const roleLabel = role === 'coord' ? t('roleCoord') : role === 'business' ? t('roleBusiness') : t('roleSingle')
-      return h('section', { className: 'hive-card', 'aria-labelledby': headingId, 'data-hive-repo': repo.workspaceId },
-        h('div', { className: 'hive-card-head' },
-          h('div', { className: 'hive-repo-head' },
-            h('h3', { className: 'hive-repo-name', id: headingId }, repo.displayName ?? repo.repoName),
+      const consultOwner = () => repo.owner.sessionId
+        ? openSession?.(repo.owner.sessionId)
+        : startConsult?.(repo.workspaceId, repoTitle)
+      return h('section', {
+        id: domId,
+        className: 'hive-card hive-repos-card' + (role === 'coord' ? ' hive-repos-card-coord' : ''),
+        'aria-labelledby': headingId,
+        'data-hive-repo': repo.workspaceId,
+        'data-hive-open': isOpen ? 'true' : 'false',
+        hidden,
+        tabIndex: domId ? -1 : undefined,
+      },
+        h('div', { className: 'hive-card-head hive-repos-card-head' },
+          h('div', { className: 'hive-repos-head-main' },
+            h('button', {
+              type: 'button', className: 'hive-repos-toggle', 'data-hive-action': 'toggle-repo',
+              'aria-expanded': isOpen, 'aria-controls': bodyId,
+              'aria-label': (isOpen ? t('collapseRepo') : t('expandRepo')) + ' · ' + repoTitle,
+              onClick: () => setCardOpen(!isOpen),
+            }, h('span', { className: 'hive-repos-chevron', 'aria-hidden': 'true' }, '▸')),
+            h('h3', { className: 'hive-repo-name hive-repos-name', id: headingId }, repoTitle),
             h('span', { className: 'hive-badge ' + (role === 'coord' ? 'hive-badge-info' : 'hive-badge-muted') }, roleLabel),
-            h(AccountBadge, { account: repo.account, t })),
-          !editing ? h('button', { type: 'button', className: 'hive-btn', onClick: openEditor }, t('editRepo')) : null),
-        h('div', { className: 'hive-facts' },
-          h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, t('remote')), h('span', { className: 'hive-fact-v hive-mono' }, repo.remote ? `${repo.remote.owner ?? ''}/${repo.remote.repo ?? ''} · ${repo.remote.url}` : t('noRemote'))),
-          h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, t('devBranch')), h('span', { className: 'hive-fact-v hive-mono' }, ownerless ? t('noDevBranch') : repo.devBranch ? `${repo.devBranch.name} (${repo.devBranch.source === 'remote' ? 'remote' : 'local'})` : '—')),
-          h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, t('workspace')), h('span', { className: 'hive-fact-v' }, repo.workspaceTitle)),
-          h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, t('workspacePath')), h('span', { className: 'hive-fact-v hive-mono' }, repo.workspacePath))),
-        h('div', { className: 'hive-owner-box', 'data-hive-owner': ownerless ? 'none' : repo.owner.id },
-          ownerless
-            ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: 3, minWidth: 0 } },
-                h('span', { className: 'hive-fact-k' }, t('owner')),
-                h('span', { className: 'hive-fact-v' }, t('noOwner')))
-            : h(React.Fragment, null,
-                h('div', { style: { display: 'flex', flexDirection: 'column', gap: 3, minWidth: 0 } },
+            h(AccountBadge, { account: repo.account, t }),
+            editing && !isOpen ? h('span', { className: 'hive-badge hive-badge-warn', 'data-hive-draft': 'true' }, t('editingRepoDraft')) : null,
+            !isOpen ? h('span', { className: 'hive-repos-collapsed-meta' },
+              !ownerless && repo.devBranch ? h('span', { className: 'hive-mono' }, repo.devBranch.name) : null,
+              !ownerless ? h('span', null, t('owner') + ' · ' + repo.owner.displayName) : null) : null),
+          h('div', { className: 'hive-repos-head-actions' },
+            !isOpen && !ownerless ? h('button', {
+              type: 'button', className: 'hive-btn hive-btn-primary hive-repos-mini-btn', 'data-hive-action': 'consult-owner',
+              'aria-label': t('consult') + ' · ' + repoTitle, onClick: consultOwner,
+            }, t('consult')) : null,
+            !editing ? h('button', { type: 'button', 'data-hive-action': 'edit-repo', className: 'hive-btn hive-repos-mini-btn', onClick: openEditor }, t('editRepo')) : null)),
+        h('div', { id: bodyId, className: 'hive-repos-card-body', hidden: !isOpen },
+          h('div', { className: 'hive-facts' },
+            h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, t('remote')), h('span', { className: 'hive-fact-v hive-mono' }, repo.remote ? `${repo.remote.owner ?? ''}/${repo.remote.repo ?? ''} · ${repo.remote.url}` : t('noRemote'))),
+            h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, t('devBranch')), h('span', { className: 'hive-fact-v hive-mono' }, ownerless ? t('noDevBranch') : repo.devBranch ? `${repo.devBranch.name} (${repo.devBranch.source === 'remote' ? 'remote' : 'local'})` : '—')),
+            h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, t('workspace')), h('span', { className: 'hive-fact-v' }, repo.workspaceTitle)),
+            h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, t('workspacePath')), h('span', { className: 'hive-fact-v hive-mono' }, repo.workspacePath))),
+          h('div', { className: 'hive-owner-box', 'data-hive-owner': ownerless ? 'none' : repo.owner.id },
+            ownerless
+              ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: 3, minWidth: 0 } },
                   h('span', { className: 'hive-fact-k' }, t('owner')),
-                  h('span', { className: 'hive-fact-v' }, repo.owner.displayName, ' ', h('span', { className: 'hive-mono', style: { color: 'var(--dsw-alias-label-tertiary)' } }, repo.owner.id))),
-                h('div', { className: 'hive-owner-actions' },
-                  h('button', {
-                    type: 'button',
-                    className: 'hive-btn hive-btn-primary',
-                    onClick: () => repo.owner.sessionId
-                      ? openSession?.(repo.owner.sessionId)
-                      : startConsult?.(repo.workspaceId, repo.displayName ?? repo.repoName),
-                  }, t('consult')),
-                  h('span', { className: 'hive-hint' }, repo.owner.sessionId ? t('consultOpensSession') : t('consultDraftHint'))))),
-        editing ? h('form', { className: 'hive-form', onSubmit: submit, 'aria-labelledby': headingId },
-          h('div', { className: 'hive-grid-2' },
-            h('div', { className: 'hive-field' },
-              h('label', { className: 'hive-label', htmlFor: dnId }, t('displayName')),
-              h('input', { id: dnId, name: 'displayName', className: 'hive-input', value: displayName, onChange: e => setDisplayName(e.target.value), required: true, maxLength: 80, autoComplete: 'off' })),
-            ownerless ? null : h('div', { className: 'hive-field' },
-              h('label', { className: 'hive-label', htmlFor: brId }, t('devBranch')),
-              h(BranchSelect, { t, id: brId, branches, value: devBranch, onChange: setDevBranch }),
-              loadingBranches ? h('span', { className: 'hive-hint', role: 'status' }, t('loadingBranches')) : null)),
-          h('p', { className: 'hive-hint' }, ownerless ? t('noDevBranch') : t('branchHint')),
-          error ? h('p', { className: 'hive-error', role: 'alert' }, error) : null,
-          h('div', { className: 'hive-actions' },
-            h('button', { type: 'submit', className: 'hive-btn hive-btn-primary', disabled: busy }, busy ? t('saving') : t('saveRepo')),
-            h('button', { type: 'button', className: 'hive-btn', onClick: () => { setEditing(false); setDisplayName(repo.displayName ?? repo.repoName); setDevBranch(repo.devBranch?.name ?? ''); setError(null) } }, t('cancel')))) : error ? h('p', { className: 'hive-error', role: 'alert' }, error) : null)
+                  h('span', { className: 'hive-fact-v' }, t('noOwner')))
+              : h(React.Fragment, null,
+                  h('div', { style: { display: 'flex', flexDirection: 'column', gap: 3, minWidth: 0 } },
+                    h('span', { className: 'hive-fact-k' }, t('owner')),
+                    h('span', { className: 'hive-fact-v' }, repo.owner.displayName, ' ', h('span', { className: 'hive-mono', style: { color: 'var(--dsw-alias-label-tertiary)' } }, repo.owner.id))),
+                  h('div', { className: 'hive-owner-actions' },
+                    h('button', {
+                      type: 'button',
+                      className: 'hive-btn hive-btn-primary',
+                      onClick: consultOwner,
+                    }, t('consult')),
+                    h('span', { className: 'hive-hint' }, repo.owner.sessionId ? t('consultOpensSession') : t('consultDraftHint'))))),
+          editing ? h('form', { ref: formRef, className: 'hive-form', onSubmit: submit, 'aria-labelledby': headingId },
+            h('div', { className: 'hive-grid-2' },
+              h('div', { className: 'hive-field' },
+                h('label', { className: 'hive-label', htmlFor: dnId }, t('displayName')),
+                h('input', { id: dnId, name: 'displayName', className: 'hive-input', value: displayName, onChange: e => setDisplayName(e.target.value), required: true, maxLength: 80, autoComplete: 'off' })),
+              ownerless ? null : h('div', { className: 'hive-field' },
+                h('label', { className: 'hive-label', htmlFor: brId }, t('devBranch')),
+                h(BranchSelect, { t, id: brId, branches, value: devBranch, onChange: setDevBranch }),
+                loadingBranches ? h('span', { className: 'hive-hint', role: 'status' }, t('loadingBranches')) : null)),
+            h('p', { className: 'hive-hint' }, ownerless ? t('noDevBranch') : t('branchHint')),
+            error ? h('p', { className: 'hive-error', role: 'alert' }, error) : null,
+            h('div', { className: 'hive-actions' },
+              h('button', { type: 'submit', className: 'hive-btn hive-btn-primary', disabled: busy }, busy ? t('saving') : t('saveRepo')),
+              h('button', { type: 'button', className: 'hive-btn', onClick: () => { setEditing(false); setDisplayName(repo.displayName ?? repo.repoName); setDevBranch(repo.devBranch?.name ?? ''); setError(null) } }, t('cancel')))) : error ? h('p', { className: 'hive-error', role: 'alert' }, error) : null))
     }
 
     function DeleteSpace({ t, space, busy, onDelete }) {
@@ -3209,7 +3379,28 @@ window.__ModuleLoader__.load({
       const [busy, setBusy] = useState(false)
       const [adding, setAdding] = useState(false)
       const [notice, setNotice] = useState(null)
+      const [repoQuery, setRepoQuery] = useState('')
+      const [repoRoleFilter, setRepoRoleFilter] = useState('all')
+      const [openMap, setOpenMap] = useState({})
+      const uid = useId().replace(/[^a-zA-Z0-9_-]/g, '')
+      const safeSpaceId = String(space.id).replace(/[^a-zA-Z0-9_-]/g, '')
+      const managerAnchor = 'hive-repos-' + safeSpaceId + '-manager'
+      const infoAnchor = 'hive-repos-' + safeSpaceId + '-info'
+      const coordAnchor = 'hive-repos-' + safeSpaceId + '-coord'
+      const reposAnchor = 'hive-repos-' + safeSpaceId + '-repos'
+      const dangerAnchor = 'hive-repos-' + safeSpaceId + '-danger'
+      const repoSearchId = 'hive-repos-search-' + uid
+      const repoLocateId = 'hive-repos-locate-' + uid
       const repos = repoListOf(space)
+      const effectiveRoleFilter = space.multiRepoMode ? repoRoleFilter : 'all'
+      const isRepoOpen = repo => openMap[repo.workspaceId]
+      const setRepoOpen = (repo, next) => setOpenMap(prev => ({ ...prev, [repo.workspaceId]: next }))
+      const allCoordRepos = space.multiRepoMode ? repos.filter(repo => repoRole(space, repo) === 'coord') : []
+      const allOtherRepos = space.multiRepoMode ? repos.filter(repo => repoRole(space, repo) !== 'coord') : repos
+      const matchedRepos = repos.filter(repo => repoMatchesFilter(repo, repoRole(space, repo), repoQuery, effectiveRoleFilter))
+      const matchedIds = new Set(matchedRepos.map(repo => repo.workspaceId))
+      const matchedCoordCount = allCoordRepos.reduce((n, repo) => n + (matchedIds.has(repo.workspaceId) ? 1 : 0), 0)
+      const matchedOtherCount = allOtherRepos.reduce((n, repo) => n + (matchedIds.has(repo.workspaceId) ? 1 : 0), 0)
       const run = async (method, args, message) => {
         setBusy(true)
         try {
@@ -3219,10 +3410,119 @@ window.__ModuleLoader__.load({
           return value
         } finally { setBusy(false) }
       }
+      const scrollToId = (id) => {
+        const el = typeof document !== 'undefined' ? document.getElementById(id) : null
+        if (!el) return
+        el.scrollIntoView?.({ block: 'start' })
+        el.focus?.({ preventScroll: true })
+      }
+      const jumpToSection = (id) => {
+        const isFiltered = Boolean(repoQuery.trim()) || (effectiveRoleFilter !== 'all' && id !== reposAnchor)
+        if (isFiltered && (id === coordAnchor || id === reposAnchor)) {
+          setRepoQuery(''); setRepoRoleFilter('all')
+          setTimeout(() => scrollToId(id), 0)
+          return
+        }
+        scrollToId(id)
+      }
+      const jumpToRepo = (workspaceId) => {
+        if (!workspaceId) return
+        setOpenMap(prev => ({ ...prev, [workspaceId]: true }))
+        setTimeout(() => scrollToId('hive-repos-card-' + safeSpaceId + '-' + workspaceId), 0)
+      }
+      const renderRepoCard = repo => h(RepoCard, {
+        key: repo.workspaceId,
+        domId: 'hive-repos-card-' + safeSpaceId + '-' + repo.workspaceId,
+        hidden: !matchedIds.has(repo.workspaceId),
+        open: isRepoOpen(repo),
+        onOpenChange: next => setRepoOpen(repo, next),
+        t, space, repo, busy, callRemote, openSession, startConsult,
+        onSave: args => run('updateRepository', args, t('savedRepo')),
+      })
+      const renderSection = (key, anchorId, label, list, visibleCount) => {
+        if (!list.length) return null
+        return h('section', { key, id: anchorId, className: 'hive-repos-section', hidden: visibleCount === 0, tabIndex: -1, 'aria-labelledby': anchorId + '-title' },
+          h('h3', { id: anchorId + '-title', className: 'hive-repos-group-title' }, label, ' ', h('span', { className: 'hive-repos-group-count' }, '(' + visibleCount + '/' + list.length + ')')),
+          h('div', { className: 'hive-repos-list' }, list.map(renderRepoCard)))
+      }
+
+      const jumpButton = (target, label, onClick) => h('button', { key: target, type: 'button', className: 'hive-btn hive-repos-quick-btn', 'data-hive-jump': target, onClick }, label)
+      const coordJumpLabel = t('jumpCoord')
+      const navButtons = [
+        jumpButton('manager', t('jumpManager'), () => scrollToId(managerAnchor)),
+        jumpButton('info', t('jumpSpaceInfo'), () => scrollToId(infoAnchor)),
+        space.multiRepoMode && space.coordinationRepo ? jumpButton('coord', coordJumpLabel, () => jumpToSection(coordAnchor)) : null,
+        repos.length ? jumpButton('repos', t('jumpRepos') + ' (' + repos.length + ')', () => jumpToSection(reposAnchor)) : null,
+        jumpButton('danger', t('jumpDanger'), () => scrollToId(dangerAnchor)),
+      ].filter(Boolean)
+      const quickNavNode = h('nav', { className: 'hive-repos-quicknav', 'aria-label': t('quickNavLabel') },
+        h('span', { className: 'hive-repos-quicknav-label' }, t('quickNavLabel')), ...navButtons)
+
+      const roleFilterOptions = [
+        ['all', t('filterAll') + ' (' + repos.length + ')'],
+        ['coord', t('filterCoord') + ' (' + (space.coordinationRepo ? 1 : 0) + ')'],
+        ['business', t('filterBusiness') + ' (' + (space.businessRepos ? space.businessRepos.length : 0) + ')'],
+      ]
+      const filterButtons = roleFilterOptions.map(pair => h('button', {
+        key: pair[0], type: 'button',
+        className: 'hive-btn hive-repos-filter-btn' + (effectiveRoleFilter === pair[0] ? ' hive-repos-filter-active' : ''),
+        'data-hive-role-filter': pair[0], 'aria-pressed': effectiveRoleFilter === pair[0] ? 'true' : 'false',
+        onClick: () => setRepoRoleFilter(pair[0]),
+      }, pair[1]))
+      const roleFilterGroup = h('div', { className: 'hive-repos-role-filter', role: 'group', 'aria-label': t('repoFilterLabel') }, ...filterButtons)
+      const clearSearchBtn = repoQuery ? h('button', { type: 'button', className: 'hive-btn hive-repos-clear-btn', 'data-hive-action': 'clear-repo-search', onClick: () => setRepoQuery('') }, t('clearRepoSearch')) : null
+      const searchInputNode = h('input', { id: repoSearchId, type: 'search', className: 'hive-input hive-repos-search-input', placeholder: t('searchReposPlaceholder'), value: repoQuery, onChange: e => setRepoQuery(e.target.value) })
+      const searchFieldNode = h('div', { className: 'hive-repos-search-field' },
+        h('label', { className: 'hive-repos-sr-only', htmlFor: repoSearchId }, t('searchRepos')),
+        h('div', { className: 'hive-repos-search-row' }, searchInputNode, clearSearchBtn))
+      const toolbarRowNode = h('div', { className: 'hive-repos-toolbar-row' },
+        searchFieldNode, space.multiRepoMode ? roleFilterGroup : null)
+
+      const expandMatchesBtn = h('button', { type: 'button', className: 'hive-btn hive-repos-mini-btn', 'data-hive-action': 'expand-matches', disabled: matchedRepos.length === 0, onClick: () => { const next = { ...openMap }; for (const r of matchedRepos) next[r.workspaceId] = true; setOpenMap(next) } }, t('expandMatches'))
+      const collapseMatchesBtn = h('button', { type: 'button', className: 'hive-btn hive-repos-mini-btn', 'data-hive-action': 'collapse-matches', disabled: matchedRepos.length === 0, onClick: () => { const next = { ...openMap }; for (const r of matchedRepos) next[r.workspaceId] = false; setOpenMap(next) } }, t('collapseMatches'))
+      const locateOptionNodes = matchedRepos.map(repo => h('option', { key: repo.workspaceId, value: repo.workspaceId }, repo.displayName || repo.repoName))
+      const locateSelectNode = h('select', { id: repoLocateId, className: 'hive-select hive-repos-jump-select', value: '', onChange: e => jumpToRepo(e.target.value) },
+        h('option', { value: '' }, t('locateRepoPlaceholder')), ...locateOptionNodes)
+      const jumpFieldNode = h('div', { className: 'hive-repos-jump-field' },
+        h('label', { className: 'hive-repos-jump-label', htmlFor: repoLocateId }, t('locateRepo')), locateSelectNode)
+      const resultActionsNode = h('div', { className: 'hive-repos-result-actions' }, expandMatchesBtn, collapseMatchesBtn, jumpFieldNode)
+      const resultCountNode = h('span', { className: 'hive-repos-result-count', role: 'status', 'aria-live': 'polite' }, t('matchingRepos') + ' ' + matchedRepos.length + ' / ' + repos.length)
+      const resultBarNode = h('div', { className: 'hive-repos-result-bar' }, resultCountNode, resultActionsNode)
+
+      const repoCountSummary = t('repositories') + ' (' + repos.length + ')'
+      const roleSummaryText = t('roleCoord') + ' ' + (space.coordinationRepo ? 1 : 0) + ' · ' + t('roleBusiness') + ' ' + (space.businessRepos ? space.businessRepos.length : 0)
+      const addRepoBtn = space.multiRepoMode && space.coordinationRepo && !adding
+        ? h('button', { type: 'button', className: 'hive-btn hive-btn-primary', onClick: () => { setAdding(true); setRepoQuery(''); setRepoRoleFilter('all') } }, t('addRepo'))
+        : null
+      const toolbarHeadNode = h('div', { className: 'hive-card-head', style: { marginBottom: 0 } },
+        h('div', null,
+          h('h2', { className: 'hive-card-title' }, repoCountSummary),
+          space.multiRepoMode ? h('p', { className: 'hive-card-desc' }, roleSummaryText) : null),
+        addRepoBtn)
+      const toolbarNode = repos.length
+        ? h('div', { className: 'hive-repos-toolbar' }, toolbarHeadNode, toolbarRowNode, resultBarNode)
+        : null
+
+      const dangerTitleId = dangerAnchor + '-title'
+      const dangerNode = h('div', { id: dangerAnchor, className: 'hive-repos-danger', tabIndex: -1, 'aria-labelledby': dangerTitleId },
+        h('h2', { className: 'hive-repos-danger-title', id: dangerTitleId }, t('dangerZoneTitle')),
+        h('p', { className: 'hive-repos-danger-desc' }, t('dangerZoneHint')),
+        h(DeleteSpace, { t, space, busy, onDelete: async () => {
+          setBusy(true)
+          try {
+            await callRemote('deleteSpace', { spaceId: space.id, confirmedName: space.name, updatedAt: space.updatedAt })
+            notify(t('removedSpace') + ' · ' + space.name)
+            await refresh()
+          } finally { setBusy(false) }
+        } }))
+
       return h('div', { className: 'hive-detail' },
-        h(ManagerChat, { t, space, callRemote, refresh, openSession, unarchiveSession }),
+        quickNavNode,
+        h('div', { id: managerAnchor, className: 'hive-repos-section-anchor', tabIndex: -1 },
+          h(ManagerChat, { t, space, callRemote, refresh, openSession, unarchiveSession })),
         notice ? h('p', { className: 'hive-notice', role: 'status' }, notice) : null,
-        h(SpaceInfoForm, { key: space.id, t, space, options: snapshot.options, busy, onSave: args => run('updateSpace', args, t('savedSpace')) }),
+        h('div', { id: infoAnchor, className: 'hive-repos-section-anchor', tabIndex: -1 },
+          h(SpaceInfoForm, { key: space.id, t, space, options: snapshot.options, busy, onSave: args => run('updateSpace', args, t('savedSpace')) })),
         space.multiRepoMode && !space.coordinationRepo
           ? h(BindWorkspaceForm, { key: space.id + ':coord', t, space, workspaces: snapshot.workspaces, mode: 'coordination', callRemote, onBound: (m, a) => run(m, a, t('savedSpace')) })
           : null,
@@ -3233,25 +3533,15 @@ window.__ModuleLoader__.load({
           ? h('section', { className: 'hive-card' },
               h('div', { className: 'hive-card-head' },
                 h('div', null, h('h2', { className: 'hive-card-title' }, t('enableMulti')), h('p', { className: 'hive-card-desc' }, t('coordinationHint'))),
-                h('button', { type: 'button', className: 'hive-btn', disabled: busy, onClick: () => run('enableMultiRepo', { spaceId: space.id }, t('savedSpace')) }, t('promoteCoordination')))) : null,
-        h('div', { className: 'hive-card-head' },
-          h('div', null,
-            h('h2', { className: 'hive-card-title' }, `${t('repositories')} (${repos.length})`),
-            space.multiRepoMode ? h('p', { className: 'hive-card-desc' }, `${t('roleCoord')} ${space.coordinationRepo ? 1 : 0} · ${t('roleBusiness')} ${space.businessRepos.length}`) : null),
-          space.multiRepoMode && space.coordinationRepo && !adding ? h('button', { type: 'button', className: 'hive-btn hive-btn-primary', onClick: () => setAdding(true) }, t('addRepo')) : null),
-        repos.length === 0 ? h('div', { className: 'hive-panel hive-empty' }, t('unbound')) : repos.map(repo => h(RepoCard, {
-          key: repo.workspaceId, t, space, repo, busy, callRemote, openSession, startConsult,
-          onSave: args => run('updateRepository', args, t('savedRepo')),
-        })),
-        adding ? h(BindWorkspaceForm, { t, space, workspaces: snapshot.workspaces, mode: 'business', callRemote, onBound: async (m, a) => { await run(m, a, t('savedRepo')); setAdding(false) }, onCancel: () => setAdding(false) }) : null,
-        h(DeleteSpace, { t, space, busy, onDelete: async () => {
-          setBusy(true)
-          try {
-            await callRemote('deleteSpace', { spaceId: space.id, confirmedName: space.name, updatedAt: space.updatedAt })
-            notify(`${t('removedSpace')} · ${space.name}`)
-            await refresh()
-          } finally { setBusy(false) }
-        } }))
+                h('button', { type: 'button', className: 'hive-btn', disabled: busy, onClick: () => run('enableMultiRepo', { spaceId: space.id }, t('savedSpace')) }, t('promoteCoordination'))))
+          : null,
+        toolbarNode,
+        adding ? h('div', { className: 'hive-repos-add-form', tabIndex: -1 }, h(BindWorkspaceForm, { t, space, workspaces: snapshot.workspaces, mode: 'business', callRemote, onBound: async (m, a) => { await run(m, a, t('savedRepo')); setAdding(false); setRepoQuery(''); setRepoRoleFilter('all') }, onCancel: () => setAdding(false) })) : null,
+        repos.length === 0 ? h('div', { className: 'hive-panel hive-empty' }, t('unbound')) : null,
+        repos.length > 0 && matchedRepos.length === 0 ? h('div', { className: 'hive-panel hive-empty', role: 'status', 'data-hive-repo-empty': 'true' }, t('noMatchingRepos')) : null,
+        renderSection('coord', coordAnchor, t('roleCoord'), allCoordRepos, matchedCoordCount),
+        space.multiRepoMode ? renderSection('repos', reposAnchor, t('roleBusiness'), allOtherRepos, matchedOtherCount) : allOtherRepos.map(renderRepoCard),
+        dangerNode)
     }
 
     function SpacesPage({ t, callRemote, openSession, unarchiveSession, startConsult }) {
@@ -3261,6 +3551,8 @@ window.__ModuleLoader__.load({
       const [busy, setBusy] = useState(false)
       const [error, setError] = useState(null)
       const [notice, setNotice] = useState(null)
+      const [spaceFilter, setSpaceFilter] = useState('')
+      const spaceFilterId = useId()
       const refresh = useCallback(async () => {
         const next = await callRemote('snapshot', {})
         setSnapshot(next)
@@ -3276,6 +3568,11 @@ window.__ModuleLoader__.load({
         return () => { cancelled = true }
       }, [callRemote])
       const selected = snapshot?.spaces.find(s => s.id === selectedId)
+      const filterQuery = spaceFilter.trim().toLowerCase()
+      const visibleSpaces = (snapshot?.spaces ?? []).filter(space => {
+        if (!filterQuery) return true
+        return [space.name, ...repoListOf(space).map(r => `${r.displayName ?? ''} ${r.repoName ?? ''}`)].some(v => v && String(v).toLowerCase().includes(filterQuery))
+      })
       return h('div', { className: 'hive-shell' },
           h('header', { className: 'hive-header' },
             h('div', null, h('h1', { className: 'hive-title' }, t('title')), h('p', { className: 'hive-subtitle' }, t('subtitle'))),
@@ -3285,14 +3582,20 @@ window.__ModuleLoader__.load({
           !snapshot && !error ? h('div', { className: 'hive-panel hive-empty', role: 'status' }, '…') : null,
           snapshot ? h('div', { className: 'hive-layout' },
             h('nav', { className: 'hive-panel hive-list-panel', 'aria-label': t('title') },
-              snapshot.spaces.length === 0 ? h('p', { className: 'hive-empty' }, t('emptySpaces')) : snapshot.spaces.map(space => {
+              snapshot.spaces.length > 6 ? h('div', { className: 'hive-repos-space-search' },
+                h('label', { className: 'hive-repos-sr-only', htmlFor: spaceFilterId }, t('filterSpaces')),
+                h('input', { id: spaceFilterId, type: 'search', className: 'hive-input', placeholder: t('filterSpacesPlaceholder'), value: spaceFilter, onChange: e => setSpaceFilter(e.target.value) }),
+                spaceFilter ? h('button', { type: 'button', className: 'hive-btn hive-repos-mini-btn', onClick: () => setSpaceFilter('') }, t('clearSpaceFilter')) : null) : null,
+              snapshot.spaces.length === 0 ? h('p', { className: 'hive-empty' }, t('emptySpaces')) : null,
+              snapshot.spaces.length > 0 && visibleSpaces.length === 0 ? h('p', { className: 'hive-empty', role: 'status' }, t('noMatchingSpaces')) : null,
+              h('div', { className: 'hive-repos-space-items' }, visibleSpaces.map(space => {
                 const count = repoListOf(space).length
                 return h('button', { key: space.id, type: 'button', className: 'hive-space-item', 'aria-current': space.id === selectedId ? 'true' : undefined, onClick: () => { setSelectedId(space.id); setCreating(false); setNotice(null) } },
                   h('span', { className: 'hive-swatch', style: { background: space.color ?? '#4176e6' } }, h(Glyph, { name: space.icon ?? 'hive', size: 18 })),
                   h('span', { className: 'hive-space-item-text' },
                     h('span', { className: 'hive-space-item-name' }, space.name),
                     h('span', { className: 'hive-space-item-meta' }, `${space.multiRepoMode ? t('modeMulti') : t('modeSingle')} · ${count} ${t('repoBoundCount')}`)))
-              })),
+              }))),
             creating ? h(CreateSpaceForm, {
               t, options: snapshot.options, busy,
               onCancel: () => setCreating(false),
@@ -6111,7 +6414,7 @@ window.__ModuleLoader__.load({
         setTab('board')
       }
       return h('div', { className: 'hive-page' },
-        h('style', null, PANEL_SCOPED_CSS + INBOX_TIMELINE_CSS + SWARM_CSS),
+        h('style', null, PANEL_SCOPED_CSS + INBOX_TIMELINE_CSS + SWARM_CSS + REPOS_SETTINGS_CSS),
         h('div', { className: 'hive-shell' },
           onboarding === undefined
             ? h('div', { className: 'hive-card' }, h('p', { className: 'hive-card-desc', style: { margin: 0 } }, t('wizLoading')))
