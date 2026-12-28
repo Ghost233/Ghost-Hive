@@ -155,6 +155,48 @@ test('主动暂停只收件，重载拒绝新结果，恢复后按原归属各�
   assert.equal(noticesOf(env, 'sess-manager').length, 2)
 })
 
+for (const pending of ['notify', 'resumePending']) {
+  test(`旧实例 ${pending} 迟到时不能覆盖新实例暂停期间收到的回执`, async t => {
+    const env = setup()
+    t.after(() => fs.rmSync(env.root, { recursive: true, force: true }))
+    const intake = take(env, { number: 10, title: '任务', sessionId: 'sess-manager', claimMainSession: true })
+    const resume = gate => {
+      gate.recordReconciliation({ report: { entries: [] } })
+      gate.manualResume()
+    }
+    const load = () => {
+      const gate = openLifecycleGate(env.lifecycle.filePath, { startup: true })
+      resume(gate)
+      return gate
+    }
+    const input = { reference: 'acme-org/service-a#10', sessionId: 'sess-exec-a', evidence: ['ev'] }
+    const lifecycle = load()
+    const replace = async () => {
+      if (pending === 'notify') lifecycle.dispose()
+      const current = load()
+      current.beginDisable({ reason: 'settings' })
+      const service = createTaskReturnService({ ...env, lifecycle: current })
+      const receipt = await service.returnResult({ ...input, summary: '新回执' })
+      assert.equal(receipt.delivery.pendingNotice, true)
+      return { accepted: true }
+    }
+    const old = createTaskReturnService({ ...env, lifecycle, consult: { injectStatus: replace } })
+    if (pending === 'notify') {
+      const result = await old.returnResult({ ...input, summary: '旧回执' }).catch(error => error)
+      assert.equal(result.code, 'WINDOW_CHANGED')
+    } else {
+      lifecycle.beginDisable({ reason: 'settings' })
+      const execution = env.executionStore.getByIssue(intake.repoKey, intake.number)
+      const review = { id: 'r10', issueKey: intake.repoKey + '#10', spaceId: env.space.id, executionId: execution.id,
+        executorSessionId: execution.sessionId, currentCandidate: { commit: 'a'.repeat(40), round: 1 }, reviewer: { sessionId: 'reviewer' } }
+      old.receiveDecision({ kind: 'review', record: review, review, sessionId: 'reviewer', args: {} })
+      resume(lifecycle)
+      await old.resumePending({ review: replace })
+    }
+    assert.deepEqual((await createTaskReturnService(env).listReturns()).map(item => item.summary), ['新回执'])
+  })
+}
+
 test('暂停收件重启后复核审查与裁定，候选冲突仅阻断本单', async t => {
   const env = setup()
   t.after(() => fs.rmSync(env.root, { recursive: true, force: true }))
