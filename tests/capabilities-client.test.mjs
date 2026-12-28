@@ -147,6 +147,7 @@ test('Settings tab renders capability impact and remedy from hive/capabilities a
       methods.push(method)
       if (method === 'hive/onboarding') return { state: { status: 'completed' } }
       if (method === 'hive/capabilities') return report
+      if (method === 'hive/capacity') return { settings: { defaultCapacity: 8, configuredCapacity: 7, effectiveCapacity: 0, paused: true, overrideCapacity: 7, occupied: 0, free: 0, review: { defaultCapacity: 2, configuredCapacity: 0, capacity: 0, overrideCapacity: 0 } } }
       if (method === 'hive/board') return { rows: [] }
       return {}
     },
@@ -155,13 +156,45 @@ test('Settings tab renders capability impact and remedy from hive/capabilities a
   await h.flush()
   h.renderRoot()
   assert.ok(h.findButton('设置'), 'settings tab button exists')
+  const tabs = h.allNodes(h.getTree()).filter(n => n.props?.role === 'tab')
+  assert.equal(tabs.length, 6)
+  let focused = -1
+  const children = tabs.map((_, i) => ({ focus: () => { focused = i } }))
+  tabs[0].props.onKeyDown({ key: 'ArrowLeft', preventDefault() {}, currentTarget: { parentElement: { children } } })
+  assert.equal(focused, 5)
+  h.renderRoot()
+  assert.equal(h.findButton('设置').props.tabIndex, 0)
   h.findButton('设置').props.onClick()
   await h.flush()
   h.renderRoot()
   await h.flush()
   h.renderRoot()
 
-  assert.ok(methods.includes('hive/capabilities'), 'Settings calls hive/capabilities over RPC')
+  assert.ok(!methods.includes('hive/capabilities'), 'Role view does not probe external services')
+  const groups = () => h.allNodes(h.getTree()).filter(node => node.props?.["data-settings-section"])
+  const visible = () => groups().filter(node => !node.props.hidden).map(node => node.props["data-settings-section"])
+  assert.deepEqual(visible(), ['roles'])
+  for (const [name, section] of [['自动调度', 'scheduling'], ['并发名额', 'capacity'], ['外部能力', 'capabilities']]) {
+    h.findButton(name).props.onClick()
+    h.renderRoot()
+    assert.deepEqual(visible(), [section])
+    assert.equal(h.findButton(name).props['aria-pressed'], true)
+  }
+  await h.flush()
+  h.renderRoot()
+  assert.equal(methods.filter(method => method === 'hive/capabilities').length, 1)
+  const field = id => h.allNodes(h.getTree()).find(n => n.props?.id === id).props
+  assert.equal(field('hive-capacity-custom').value, '7')
+  assert.equal(field('hive-review-capacity-custom').value, '0')
+  h.findButton('并发名额').props.onClick()
+  h.renderRoot()
+  field('hive-capacity-custom').onChange({ target: { value: '9' } })
+  h.findButton('外部能力').props.onClick()
+  h.renderRoot()
+  await h.flush()
+  h.renderRoot()
+  assert.equal(field('hive-capacity-custom').value, '9')
+  assert.ok(!methods.some(name => name.startsWith('hive/set')))
   const before = h.textOf(h.getTree())
   assert.ok(before.includes('外部能力状态与局部降级'))
   assert.ok(before.includes('空间 B 执行模型不可用'))

@@ -1540,19 +1540,38 @@ export class HiveRemoteService extends TypertRemoteService {
       const state = this.onboardingStore?.get ? this.onboardingStore.get() : { version: 1, status: 'pending', completedAt: null, skippedAt: null }
       let models = null
       let catalog = null
+      const spaces = this.store.listSpaces()
       if (this.modelSettings) {
         // Catalog absence only means role defaults cannot be displayed; stored
         // global/repository values still show. Read-only, like hive_list_models.
         const llm = typeof this.ctx?.get === 'function' ? this.ctx.get('llm') : this.ctx?.llm
         try { catalog = await readModelCatalog(llm) } catch { catalog = null }
-        models = this.modelSettings.describe({ catalog: catalog ?? [] })
+        const globalDescribed = this.modelSettings.describe({ catalog: catalog ?? [] })
+        // Per-bound-repository effective view: exact identity, active mode and
+        // effective roles only (no inactive custom configuration values).
+        const byRepository = spaces.flatMap(space => allSpaceRepos(space)
+          .filter(repo => repo?.workspaceId)
+          .map(repo => {
+            const repoKey = repositoryKey(repo)
+            const described = this.modelSettings.describe({ spaceId: space.id, repoKey, catalog: catalog ?? [] })
+            const mode = described.repository?.mode ?? 'follow'
+            return {
+              spaceId: space.id,
+              repoKey,
+              workspaceId: repo.workspaceId,
+              mode,
+              roles: mode === 'independent' ? described.roles : globalDescribed.roles,
+            }
+          }))
+          .filter((item, index, all) => all.findIndex(other => other.spaceId === item.spaceId && other.repoKey === item.repoKey) === index)
+        models = { ...globalDescribed, byRepository }
       }
       return {
         state,
         models,
         catalog,
         supervision: supervisionInfoOf(this),
-        spaces: this.store.listSpaces(),
+        spaces,
       }
     } catch (error) { throw toRemoteError(error) }
   }
