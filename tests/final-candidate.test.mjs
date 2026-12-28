@@ -866,9 +866,14 @@ test('a lost create outcome stays pending-verification and recovers read-only wi
     baseRefName: 'dev',
     headRefName: pendingRecord.headBranch,
   })
+  const old = scene.candidateStore
+  const reopen = () => openFinalCandidateStore(path.join(scene.stateDir, 'final-candidates.json'))
+  scene.candidateStore = reopen()
   const recovered = await assembleFinalCandidate(assembleArgs(scene))
   assert.equal(recovered.record.status, 'prepared')
   assert.equal(recovered.created, false)
+  assert.throws(() => old.update(pendingRecord.id, next => { next.attempts++ }), { code: 'STALE_RECEIPT_STORE' })
+  assert.equal(reopen().list()[0].status, 'prepared')
   assert.equal(failing.calls.create, 1)
 })
 

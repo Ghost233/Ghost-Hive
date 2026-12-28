@@ -581,8 +581,22 @@ export async function syncExecution({
     }
 
     const gate = await gatherGate({ sessionController, agents, subagents, jobs, sessionId: record.sessionId, signal: abort })
-    executionStore.update(executionId, next => {
+    const queue = gate.evidence.state?.queue
+    const latest = executionStore.getById(executionId)
+    if (latest.sessionId !== record.sessionId || latest.seats.at(-1)?.id !== record.seats.at(-1)?.id) return latest
+    record = executionStore.update(executionId, next => {
       if (next.seats.at(-1)?.status !== 'held') return
+      // A queued request is already admitted even before its user/message exists.
+      if (Array.isArray(queue)) {
+        for (const delivery of next.deliveries) {
+          if (delivery.sessionId !== next.sessionId || !['requested', 'unknown'].includes(delivery.status)) continue
+          if (!queue.some(item => item?.rpcId === delivery.id)) continue
+          delivery.status = 'accepted'
+          delivery.acceptedAt ??= new Date().toISOString()
+          delivery.error = null
+          if (delivery === next.deliveries.at(-1) && next.lastError?.phase === 'prompt-unknown') next.lastError = null
+        }
+      }
       next.status = gate.failures.some(reason => String(reason).startsWith('pending-input:')) ? 'waiting-input' : 'active'
     })
     const round = roundForSeat(record)

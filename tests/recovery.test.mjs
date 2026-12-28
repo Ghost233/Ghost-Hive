@@ -736,3 +736,46 @@ test('recovery without an execution registration fails closed', async (t) => {
     executionStore: deps.executionStore, intakeStore: deps.intakeStore, sessionController: deps.sessionController,
   }), /没有执行登记/)
 })
+
+test('lost receipt in native queue becomes accepted without another prompt', async t => {
+  const deps = makeDeps(t)
+  const { sessionController } = deps
+  sessionController.prompt = async request => {
+    sessionController.calls.prompted.push(request)
+    throw new Error('receipt lost')
+  }
+  const pending = await deps.dispatch()
+  assert.equal(pending.deliveries[0].status, 'unknown')
+  const executionStore = openExecutionStore(path.join(deps.root, 'state', 'executions.json'))
+  const queue = sessionController.sessions.get(pending.sessionId).state.queue
+  queue.push({ rpcId: 'unrelated' })
+  assert.equal((await deps.dispatch({ executionStore })).deliveries[0].status, 'unknown')
+  queue.push({ rpcId: sessionController.calls.prompted[0].requestId })
+  const recovered = await deps.dispatch({ executionStore })
+  assert.equal(recovered.deliveries[0].status, 'accepted')
+  assert.equal(sessionController.calls.prompted.length, 1)
+})
+
+test('late prompt failure cannot replace a native receipt recovered after reload', async t => {
+  const deps = makeDeps(t)
+  const started = Promise.withResolvers()
+  const response = Promise.withResolvers()
+  deps.sessionController.prompt = async request => {
+    deps.sessionController.calls.prompted.push(request)
+    started.resolve(request)
+    return response.promise
+  }
+  const old = deps.dispatch()
+  const request = await started.promise
+  const queue = deps.sessionController.sessions.get(request.sessionId).state.queue
+  queue.push({ rpcId: request.requestId })
+  const reopen = () => openExecutionStore(path.join(deps.root, 'state', 'executions.json'))
+  const fresh = await import('../plugin/dsh-ghost-hive/lib/execution.js?reload')
+  const recovered = await fresh.syncExecution({ ...deps, executionStore: reopen(), executionId: deps.record().id })
+  assert.equal(recovered.deliveries[0].status, 'accepted')
+  queue.length = 0
+  response.reject(new Error('late failure'))
+  await assert.rejects(old, { code: 'STALE_RECEIPT_STORE' })
+  assert.equal(reopen().getById(recovered.id).deliveries[0].status, 'accepted')
+  assert.equal(deps.sessionController.calls.prompted.length, 1)
+})
