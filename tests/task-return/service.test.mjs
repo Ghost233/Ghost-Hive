@@ -155,6 +155,54 @@ test('主动暂停只收件，重载拒绝新结果，恢复后按原归属各�
   assert.equal(noticesOf(env, 'sess-manager').length, 2)
 })
 
+test('同一会话连续交办按投递去重，批次只计一单，历史回执不确认新交办', async t => {
+  const env = setup()
+  t.after(() => fs.rmSync(env.root, { recursive: true, force: true }))
+  const intake = take(env, { number: 10, title: '任务', sessionId: 'sess-manager', claimMainSession: true })
+  const execution = env.executionStore.getByIssue(intake.repoKey, intake.number)
+  const input = { reference: 'acme-org/service-a#10', sessionId: 'sess-exec-a', summary: '第一次', evidence: ['ev'] }
+  const assign = id => env.executionStore.update(execution.id, next => {
+    next.seats.at(-1).deliveryId = id
+    next.deliveries.push({ id, sessionId: input.sessionId, status: 'accepted' })
+  })
+  assign('d1')
+  const first = await env.taskReturn.returnResult(input)
+  const assignment = { intakeId: intake.id, executionId: execution.id, deliveryId: 'd1' }
+  for (const [key, value] of Object.entries(assignment)) assert.equal(first.delivery[key], value)
+  const queued = env.taskReturn.returnResult(input)
+  assign('d2')
+  await assert.rejects(queued, { code: 'RECEIPT_CONFLICT' })
+  const reopened = createTaskReturnService(env)
+  const batch = () => reopened.getBatchSummary({ spaceId: env.space.id, sessionId: 'sess-manager' })
+  assert.equal((await batch()).returnedCount, 0)
+  await assert.rejects(reopened.returnResult({ ...input, receiptId: first.delivery.receiptId }), { code: 'RECEIPT_CONFLICT' })
+  await assert.rejects(reopened.returnResult({ ...input, assignment }), { code: 'RECEIPT_CONFLICT' })
+  const second = await reopened.returnResult({ ...input, summary: '第二次' })
+  assert.equal(second.duplicate, false)
+  assert.equal(second.counted, false)
+  assert.notEqual(first.delivery.receiptId, second.delivery.receiptId)
+  assert.equal(second.delivery.deliveryId, 'd2')
+  assert.equal(second.batch.returnedCount, 1)
+  assert.equal((await batch()).items[0].summary, '第二次')
+  assert.equal((await reopened.returnResult(input)).duplicate, true)
+  assert.deepEqual((await reopened.listReturns()).map(item => item.deliveryId), ['d1', 'd2'])
+})
+
+test('无交办标识的旧台账可读但不能确认当前交办', async t => {
+  const env = setup()
+  t.after(() => fs.rmSync(env.root, { recursive: true, force: true }))
+  const intake = take(env, { number: 10, title: '任务', sessionId: 'sess-manager', claimMainSession: true })
+  const old = { issueKey: intake.repoKey + '#10', receiptId: 'legacy', spaceId: env.space.id, summary: '旧数据', evidence: ['ev'] }
+  fs.writeFileSync(path.join(env.stateDir, 'task-return.json'), JSON.stringify({ version: 1, receipts: { legacy: old }, byIssue: { [old.issueKey]: old } }))
+  const reopened = createTaskReturnService(env)
+  assert.deepEqual(await reopened.listReturns(), [old])
+  assert.equal((await reopened.getBatchSummary({ spaceId: env.space.id, sessionId: 'sess-manager' })).returnedCount, 0)
+  const current = await reopened.returnResult({ reference: old.issueKey, sessionId: 'sess-exec-a', summary: '本次', evidence: ['ev'] })
+  assert.equal(current.duplicate, false)
+  assert.equal(current.batch.returnedCount, 1)
+  assert.equal((await reopened.listReturns()).length, 2)
+})
+
 for (const pending of ['notify', 'resumePending']) {
   test(`旧实例 ${pending} 迟到时不能覆盖新实例暂停期间收到的回执`, async t => {
     const env = setup()
@@ -422,6 +470,7 @@ test('重启后持久化去重，clearAll 同时清空内存与磁盘', async ()
   const reopened = createTaskReturnService({
     stateDir: env.stateDir, store: openHiveStore(path.join(env.stateDir, 'spaces.json')),
     intakeStore: openIntakeStore(path.join(env.stateDir, 'intake.json')),
+    executionStore: openExecutionStore(path.join(env.stateDir, 'executions.json')),
     consult: env.consult, lifecycle: env.lifecycle,
   })
   const again = await reopened.returnResult({ reference: 'acme-org/service-a#10', summary: 'done', evidence: ['ev'], sessionId: 'sess-manager' })
