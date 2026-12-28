@@ -844,7 +844,7 @@ window.__ModuleLoader__.load({
         customColor: '自定义颜色（#RRGGBB）',
         saveSpace: '保存空间信息',
         saving: '保存中…',
-        managerTitle: '项目主管', chatManager: '与主管聊天', newManager: '首次打开将创建专属会话，无需工单', bindManager: '请先绑定工作区', managerReady: '已登记', defaultManagerModel: '宿主默认', openingManager: '打开中…', managerArchivedStatus: '已归档', unarchiveManager: '取消归档并打开原主管', unarchivingManager: '恢复中…', unarchiveManagerFailed: '取消归档未完成，请重试或手动取消归档。', managerBindingChanged: '主管绑定已变更，未打开其他会话，请重试。', unarchiveUnavailable: '当前环境不支持直接取消归档，请在会话列表开启「显示已归档」后手动取消归档。', newManagerChat: '发起新的主管对话', creatingNewManager: '创建中…', confirmNewManagerChat: '确认发起', openNewManagerChat: '打开新主管对话', newManagerChatConfirmHint: '新会话将接任主管，接续在办工单。它使用全新上下文，不会复制原对话。旧会话的历史、草稿和归档状态保持不变，不会自动发送消息。', newManagerChatBriefPending: '交接摘要尚未完成或生成异常；请勿重复创建，请打开新对话并核对当前空间进度后再继续。', newManagerChatNavFailed: '新主管对话已创建（会话 ID：{id}），但未能自动打开。请勿重复创建，可在会话列表中直接打开该 ID。', newManagerChatRefreshFailed: '新主管对话已创建，但刷新空间状态失败，请稍后手动刷新。', newManagerChatFailed: '发起新的主管对话失败，请稍后重试。', newManagerChatCreated: '已发起新的主管对话（会话 ID：{id}）。', newManagerChatInvalidResult: '新主管对话返回缺少有效会话 ID，未切换或打开会话。',
+        managerTitle: '项目主管', chatManager: '与主管聊天', newManager: '首次打开将创建专属会话，无需工单', bindManager: '请先绑定工作区', managerReady: '已登记', currentManagerBadge: '现任主管', currentManagerBindingNote: '本空间已绑定的主管会话', currentManagerIdLabel: '会话 ID', currentManagerHint: '点击「与主管聊天」始终回到这个已绑定的主管会话，不会另建或切换。未发送首条消息前，DSH 侧栏可能暂时把它显示为「新会话」或在切换后隐藏；通过本入口即可打开同一主管。', managerChatNoSession: '主管接口未返回有效会话 ID，未打开或新建会话。', managerChatReconciledVerify: '与主管聊天请求遇到 {reason}。刷新对账确认本空间现任主管会话为 {id}，未自动打开或新建。请点击上方「与主管聊天」重新核验绑定与归档状态后进入同一主管。', managerChatReconciledFailed: '与主管聊天请求遇到 {reason}，且刷新空间状态未能确认现任主管会话。未重复创建或切换会话；请点击「与主管聊天」重新核验，或手动刷新空间状态。', noPreviousManager: '此前未绑定主管', networkErrorLabel: '网络异常', newManagerChatReconcileChanged: '发起新主管对话的响应遇到 {reason}，未收到确认结果。刷新对账显示现任主管已变为 {id}（{prev}），可能已在服务端创建成功。请勿重复创建；请核对交接摘要和空间进度，再通过「与主管聊天」核验后打开。', newManagerChatReconcileUnchanged: '发起新主管对话的响应遇到 {reason}。刷新对账后现任主管未变化（{id}），本次请求可能未生效或仍在同步。系统不会自动重复创建；请核对状态后再手动决定是否重新发起。', newManagerChatReconcileFailed: '发起新主管对话的响应遇到 {reason}，且刷新对账也失败，暂时无法确认是否已创建。请勿立即重复创建；请先手动刷新空间状态或检查会话列表，确认后再操作。', defaultManagerModel: '宿主默认', openingManager: '打开中…', managerArchivedStatus: '已归档', unarchiveManager: '取消归档并打开原主管', unarchivingManager: '恢复中…', unarchiveManagerFailed: '取消归档未完成，请重试或手动取消归档。', managerBindingChanged: '主管绑定已变更，未打开其他会话，请重试。', unarchiveUnavailable: '当前环境不支持直接取消归档，请在会话列表开启「显示已归档」后手动取消归档。', newManagerChat: '发起新的主管对话', creatingNewManager: '创建中…', confirmNewManagerChat: '确认发起', openNewManagerChat: '打开新主管对话', newManagerChatConfirmHint: '新会话将接任主管，接续在办工单。它使用全新上下文，不会复制原对话。旧会话的历史、草稿和归档状态保持不变，不会自动发送消息。', newManagerChatBriefPending: '交接摘要尚未完成或生成异常；请勿重复创建，请打开新对话并核对当前空间进度后再继续。', newManagerChatNavFailed: '新主管对话已创建（会话 ID：{id}），但未能自动打开。请勿重复创建，可在会话列表中直接打开该 ID。', newManagerChatRefreshFailed: '新主管对话已创建，但刷新空间状态失败，请稍后手动刷新。', newManagerChatFailed: '发起新的主管对话失败，请稍后重试。', newManagerChatCreated: '已发起新的主管对话（会话 ID：{id}）。', newManagerChatInvalidResult: '新主管对话返回缺少有效会话 ID，未切换或打开会话。',
         savedSpace: '空间信息已保存。',
         removeSpace: '删除项目空间', confirmRemove: '确认删除', removedSpace: '已删除项目空间', deletingSpace: '删除中…',
         removeHint: '此操作不可撤销。仅删除 Hive 空间及其绑定，保留仓库、工作树、分支、会话和工单记录。',
@@ -1810,7 +1810,7 @@ window.__ModuleLoader__.load({
         customColor: 'Custom color (#RRGGBB)',
         saveSpace: 'Save space settings',
         saving: 'Saving…',
-        managerTitle: 'Project manager', chatManager: 'Chat with manager', newManager: 'First click creates a dedicated chat. No issue needed.', bindManager: 'Bind a workspace first', managerReady: 'Registered', defaultManagerModel: 'Host default', openingManager: 'Opening…', managerArchivedStatus: 'Archived', unarchiveManager: 'Unarchive & open manager', unarchivingManager: 'Restoring…', unarchiveManagerFailed: 'Unarchive did not complete. Retry or unarchive manually.', managerBindingChanged: 'Manager binding changed; no other session was opened. Please retry.', unarchiveUnavailable: 'Direct unarchive is unavailable. Enable "Archived sessions" and unarchive manually.', newManagerChat: 'Start new manager chat', creatingNewManager: 'Creating…', confirmNewManagerChat: 'Confirm new chat', openNewManagerChat: 'Open new manager chat', newManagerChatConfirmHint: 'The new session will take over as manager and continue active tickets. It uses fresh context and does not copy the prior conversation. The old session history, draft, and archive state stay unchanged, and no message is sent automatically.', newManagerChatBriefPending: 'The handoff summary is still pending or failed. Do not create another one—open the new chat and verify current space progress before continuing.', newManagerChatNavFailed: 'New manager chat was created (session ID: {id}), but could not be opened automatically. Do not create another one—open this session ID from the session list.', newManagerChatRefreshFailed: 'New manager chat was created, but refreshing the space snapshot failed. Refresh manually later.', newManagerChatFailed: 'Failed to start a new manager chat. Please try again.', newManagerChatCreated: 'Started a new manager chat (session ID: {id}).', newManagerChatInvalidResult: 'New manager chat returned no valid session ID; no session was opened.',
+        managerTitle: 'Project manager', chatManager: 'Chat with manager', newManager: 'First click creates a dedicated chat. No issue needed.', bindManager: 'Bind a workspace first', managerReady: 'Registered', currentManagerBadge: 'Current manager', currentManagerBindingNote: 'Bound manager session for this space', currentManagerIdLabel: 'Session ID', currentManagerHint: 'Chat with manager always returns to this bound session and never creates or switches to another one. Before the first message is sent, DSH may label it "New Session" or hide it from the sidebar after switching away; open it from here to reach the same manager.', managerChatNoSession: 'The manager endpoint returned no valid session ID; no session was opened or created.', managerChatReconciledVerify: 'Chat with manager hit {reason}. Refreshed state confirms the current manager session for this space is {id}; nothing was opened or created automatically. Click Chat with manager above to re-verify binding and archive state and return to the same manager.', managerChatReconciledFailed: 'Chat with manager hit {reason}, and refreshing space state could not confirm the current manager session. No session was created or switched; click Chat with manager to re-verify, or refresh space state manually.', noPreviousManager: 'previously unbound', networkErrorLabel: 'network error', newManagerChatReconcileChanged: 'The new manager chat response hit {reason} without confirmation. Refresh reconciliation shows the current manager changed to {id} ({prev}), so creation may have succeeded on the server. Do not create again; verify the handoff summary and space progress, then open it via Chat with manager after verification.', newManagerChatReconcileUnchanged: 'The new manager chat response hit {reason}. After refreshing state, the current manager is unchanged ({id}), so the request may not have taken effect or may still be syncing. No retry was sent automatically; verify state before deciding whether to start again.', newManagerChatReconcileFailed: 'The new manager chat response hit {reason}, and refreshing state also failed, so creation cannot be confirmed. Do not create again right away; refresh space state or check the session list manually first.', defaultManagerModel: 'Host default', openingManager: 'Opening…', managerArchivedStatus: 'Archived', unarchiveManager: 'Unarchive & open manager', unarchivingManager: 'Restoring…', unarchiveManagerFailed: 'Unarchive did not complete. Retry or unarchive manually.', managerBindingChanged: 'Manager binding changed; no other session was opened. Please retry.', unarchiveUnavailable: 'Direct unarchive is unavailable. Enable "Archived sessions" and unarchive manually.', newManagerChat: 'Start new manager chat', creatingNewManager: 'Creating…', confirmNewManagerChat: 'Confirm new chat', openNewManagerChat: 'Open new manager chat', newManagerChatConfirmHint: 'The new session will take over as manager and continue active tickets. It uses fresh context and does not copy the prior conversation. The old session history, draft, and archive state stay unchanged, and no message is sent automatically.', newManagerChatBriefPending: 'The handoff summary is still pending or failed. Do not create another one—open the new chat and verify current space progress before continuing.', newManagerChatNavFailed: 'New manager chat was created (session ID: {id}), but could not be opened automatically. Do not create another one—open this session ID from the session list.', newManagerChatRefreshFailed: 'New manager chat was created, but refreshing the space snapshot failed. Refresh manually later.', newManagerChatFailed: 'Failed to start a new manager chat. Please try again.', newManagerChatCreated: 'Started a new manager chat (session ID: {id}).', newManagerChatInvalidResult: 'New manager chat returned no valid session ID; no session was opened.',
         savedSpace: 'Space settings saved.',
         removeSpace: 'Delete space', confirmRemove: 'Confirm deletion', removedSpace: 'Deleted space', deletingSpace: 'Deleting…',
         removeHint: 'This permanently removes the Hive space and its bindings. Repositories, worktrees, branches, sessions and issue history are kept.',
@@ -3259,6 +3259,22 @@ window.__ModuleLoader__.load({
             h('button', { type: 'button', className: 'hive-btn hive-remove', disabled: busy, onClick: confirm }, busy ? t('deletingSpace') : t('confirmRemove')))))
     }
 
+    function isManagerTransportError(err) {
+      if (!err) return false
+      const code = typeof err.code === 'string' || typeof err.code === 'number' ? String(err.code) : ''
+      if (/^(hive\/|gateway\/|session\/|workspace\/|agent-preset\/)/.test(code)) return false
+      if (/^5\d\d$/.test(code)) return true
+      const status = Number(err.status ?? err.statusCode ?? 0)
+      if (status >= 500 && status < 600) return true
+      if (/^(ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|EPIPE|UND_ERR_|ERR_NETWORK|ERR_INTERNET|NETWORK_ERR|ERR_SOCKET|socket)/i.test(code)) return true
+      return /HTTP\s*5\d\d\b|\b5\d\d\s+(Bad Gateway|Internal Server Error|Service Unavailable|Gateway Timeout)|^\s*5\d\d\s*$|transport failure|Failed to fetch|NetworkError|fetch failed|network\s+error|ECONNRESET|ETIMEDOUT|socket hang up/i.test(String(err.message || err))
+    }
+    function transportReasonText(err, t) {
+      const text = String(err?.message || '') + ' ' + String(err?.code ?? '') + ' ' + String(err?.status ?? '')
+      const match = text.match(/(?:HTTP\s*)?\b(5\d\d)\b/i)
+      return match ? 'HTTP ' + match[1] : t('networkErrorLabel')
+    }
+
     function ManagerChat({ t, space, callRemote, refresh, openSession, unarchiveSession }) {
       const [opening, setOpening] = useState(false)
       const [error, setError] = useState(null)
@@ -3338,6 +3354,26 @@ window.__ModuleLoader__.load({
         }
         setError(err?.message || t('unarchiveManagerFailed'))
       }
+      const recoverOpenTransport = async (req, err) => {
+        const reason = transportReasonText(err, t)
+        let boundId = ''
+        try {
+          const snap = typeof refresh === 'function' ? await refresh() : await callRemote('snapshot', {})
+          if (!req.isCurrent()) return
+          const freshSpace = Array.isArray(snap?.spaces) ? snap.spaces.find(s => s?.id === req.spaceId) : null
+          boundId = typeof freshSpace?.managerChat?.sessionId === 'string' ? freshSpace.managerChat.sessionId.trim() : ''
+        } catch { boundId = '' }
+        if (!req.isCurrent()) return
+        if (!boundId) {
+          setError(t('managerChatReconciledFailed').replace('{reason}', reason))
+          return
+        }
+        setFeedback({
+          role: 'status',
+          tone: 'warn',
+          message: t('managerChatReconciledVerify').replace('{reason}', reason).replace('{id}', boundId),
+        })
+      }
       const open = async () => {
         const req = beginRequest()
         if (!req) return
@@ -3346,8 +3382,21 @@ window.__ModuleLoader__.load({
         setError(null)
         setFeedback(null)
         try {
-          const { sessionId } = await callRemote('managerChat', { spaceId: req.spaceId })
+          let result
+          try {
+            result = await callRemote('managerChat', { spaceId: req.spaceId })
+          } catch (err) {
+            if (!req.isCurrent()) return
+            if (isManagerTransportError(err)) await recoverOpenTransport(req, err)
+            else recordError(err)
+            return
+          }
           if (!req.isCurrent()) return
+          const sessionId = typeof result?.sessionId === 'string' && result.sessionId.trim() ? result.sessionId : ''
+          if (!sessionId) {
+            setError(t('managerChatNoSession'))
+            return
+          }
           setArchived(null)
           await openSession(sessionId)
         } catch (err) { if (req.isCurrent()) recordError(err) } finally { endRequest(req) }
@@ -3497,7 +3546,44 @@ window.__ModuleLoader__.load({
         } catch (err) {
           if (!req.isCurrent()) return
           setConfirmTarget(null)
-          setFeedback({ role: 'alert', tone: 'error', message: err?.message || t('newManagerChatFailed') })
+          if (!isManagerTransportError(err)) {
+            setFeedback({ role: 'alert', tone: 'error', message: err?.message || t('newManagerChatFailed') })
+            if (err?.code === 'hive/manager-changed' || err?.code === 'hive/manager-conflict' || err?.code === 'hive/handover-pending') {
+              if (typeof refresh === 'function') { try { await refresh() } catch { /* surfaced error already */ } }
+            }
+            return
+          }
+          const reason = transportReasonText(err, t)
+          let snapOk = false
+          let currentId = ''
+          try {
+            const snap = typeof refresh === 'function' ? await refresh() : await callRemote('snapshot', {})
+            if (!req.isCurrent()) return
+            snapOk = Array.isArray(snap?.spaces)
+            const freshSpace = snapOk ? snap.spaces.find(s => s?.id === req.spaceId) : null
+            currentId = typeof freshSpace?.managerChat?.sessionId === 'string' ? freshSpace.managerChat.sessionId.trim() : ''
+          } catch { snapOk = false }
+          if (!req.isCurrent()) return
+          if (!snapOk) {
+            setFeedback({ role: 'alert', tone: 'error', message: t('newManagerChatReconcileFailed').replace('{reason}', reason) })
+          } else if (currentId && currentId !== expectedSessionId) {
+            setFeedback({
+              role: 'status',
+              tone: 'warn',
+              message: t('newManagerChatReconcileChanged')
+                .replace('{reason}', reason)
+                .replace('{id}', currentId)
+                .replace('{prev}', expectedSessionId || t('noPreviousManager')),
+            })
+          } else {
+            setFeedback({
+              role: 'alert',
+              tone: 'error',
+              message: t('newManagerChatReconcileUnchanged')
+                .replace('{reason}', reason)
+                .replace('{id}', currentId || t('noPreviousManager')),
+            })
+          }
         } finally { endRequest(req) }
       }
       return h('section', { className: 'hive-card' },
@@ -3508,6 +3594,25 @@ window.__ModuleLoader__.load({
           h('div', { className: 'hive-actions' },
             h('button', { type: 'button', className: 'hive-btn hive-btn-primary', disabled: !repo || busy, onClick: open }, t(!spaceChanged && opening && !restoring ? 'openingManager' : 'chatManager')),
             h('button', { type: 'button', className: 'hive-btn', disabled: !repo || busy, onClick: requestNew }, t(!spaceChanged && creating ? 'creatingNewManager' : 'newManagerChat')))),
+        !spaceChanged && info?.sessionId ? h('div', {
+          className: 'hive-current-manager',
+          'data-session-id': info.sessionId,
+          style: {
+            marginTop: 12, padding: '12px 14px', borderRadius: 12,
+            border: '1.5px solid var(--dsw-alias-border-selected, var(--dsw-alias-state-business-primary))',
+            background: 'var(--dsw-alias-button-primary-dimmed, var(--dsw-alias-bg-layer-1))',
+          },
+        },
+          h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
+            h('span', {
+              className: 'hive-badge',
+              style: { background: 'var(--dsw-alias-state-business-primary)', color: 'var(--dsw-alias-label-primary-inverted, #fff)', fontSize: 12, padding: '3px 10px', borderRadius: 999, fontWeight: 600 },
+            }, t('currentManagerBadge')),
+            h('span', { className: 'hive-card-desc', style: { margin: 0, fontWeight: 600 } }, t('currentManagerBindingNote'))),
+          h('div', { className: 'hive-current-manager-id', style: { marginTop: 8, fontSize: 13, display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' } },
+            h('span', { className: 'hive-card-desc', style: { margin: 0 } }, t('currentManagerIdLabel') + '：'),
+            h('code', { style: { fontFamily: 'monospace', fontSize: 13, fontWeight: 600, wordBreak: 'break-all', userSelect: 'all' } }, info.sessionId)),
+          h('p', { className: 'hive-card-desc', style: { marginTop: 8, marginBottom: 0 } }, t('currentManagerHint'))) : null,
         activeConfirm ? h('div', { className: 'hive-warn-box', style: { marginTop: 10 } },
           h('p', { className: 'hive-card-desc', style: { margin: 0, color: 'inherit' } }, t('newManagerChatConfirmHint')),
           h('div', { className: 'hive-actions', style: { marginTop: 8 } },
@@ -3722,6 +3827,7 @@ window.__ModuleLoader__.load({
         const next = await callRemote('snapshot', {})
         setSnapshot(next)
         setSelectedId(prev => (prev && next.spaces.some(s => s.id === prev)) ? prev : (next.spaces[0]?.id ?? null))
+        return next
       }, [callRemote])
       useEffect(() => {
         let cancelled = false
