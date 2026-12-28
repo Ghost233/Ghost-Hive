@@ -11,7 +11,7 @@ import { verifyStartSource } from '../../plugin/dsh-ghost-hive/lib/start/source.
 const ordered = '让 Hive 对应仓库负责人按顺序接管并开工 acme/repo#24 和 acme/go#531。'
 async function fixture(t, text = ordered) {
   const reviewStore = { getLatestByIssue: () => h.review }
-  const h = createStartHost(t, { mode: 'full', reviewStore })
+  const h = createStartHost(t, { reviewStore })
   const { space, registry, controller } = h
   const coord = path.join(h.root, 'coord')
   const go = path.join(h.root, 'go')
@@ -39,7 +39,20 @@ async function fixture(t, text = ordered) {
   return { h, args, events, file }
 }
 
-test('native manager turn registers both issues but creates only the first execution worktree', async t => {
+test('a direct manager start satisfies manual confirmation only for the bound user turn', async t => {
+  const { h, args } = await fixture(t, '接管 acme/repo#24 并开工。')
+  await executeTakeover(args)
+  const [record] = args.intakeStore.listTakeovers()
+  const decision = await h.authorization.evaluate(record)
+  assert.equal(decision.effect, 'allow', decision.reason)
+  assert.equal(decision.mode, 'manual')
+  assert.equal(decision.reason, 'verified-user-turn')
+  assert.equal(decision.evidence.source.reason, 'verified-user-turn')
+  h.policyStore.recordManualDecision({ issueKey: decision.target.issueKey, fingerprint: decision.sourceFingerprint, decision: 'rejected', recordedAt: new Date().toISOString() })
+  assert.equal((await h.authorization.recheck(record)).reason, 'user-rejected')
+})
+
+test('default policy starts ordered manager work once per issue without another confirmation', async t => {
   const { h, args, file, events } = await fixture(t)
   const original = args.readIssue
   args.readIssue = async input => ({ ...await original(input), related: { explicit: [],

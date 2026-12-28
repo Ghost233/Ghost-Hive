@@ -99,7 +99,7 @@ export function createStartAuthorization({ store, readEvents, authorizeModel = n
       return { ...base, effect: 'deny', reason: 'user-rejected' }
     }
     if (resolved.mode === 'full') return { ...base, effect: 'allow', reason: 'full-authorization' }
-    let pendingReason = null
+    let pendingReason = 'manual-confirmation-required'
     if (resolved.mode === 'allowlist') {
       const match = matchStartAllowlist(target, resolved.allowlist)
       base.evidence.allowlistMatch = match
@@ -126,10 +126,12 @@ export function createStartAuthorization({ store, readEvents, authorizeModel = n
       if (model.decision === 'deny') return { ...base, effect: 'deny', reason: 'model-denied' }
       pendingReason = model.reason.startsWith('model-') ? model.reason : 'model-uncertain'
     } else if (resolved.mode === 'manual') {
-      pendingReason = 'manual-confirmation-required'
-    } else {
-      // Unknown persisted values fall back to human confirmation, never automatic allow.
-      pendingReason = 'manual-confirmation-required'
+      // A verified manager instruction is the user's confirmation, including legacy plan roots.
+      const initiator = record.standalone?.initiatedBy
+      if (source.reason === 'verified-user-turn' && (source.evidence.binding?.managerProof
+        || (initiator?.kind === 'space-manager' && initiator.sessionId === source.evidence.sessionId))) {
+        return { ...base, effect: 'allow', reason: source.reason }
+      }
     }
     if (boundManual) {
       base.evidence.manual = { decision: boundManual.decision, recordedAt: boundManual.recordedAt ?? null }
