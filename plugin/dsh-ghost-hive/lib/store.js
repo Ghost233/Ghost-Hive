@@ -332,6 +332,12 @@ export function openHiveStore(filePath, { beforeWrite, now = () => new Date() } 
   }
 
   return {
+    toolRole(sessionId) {
+      for (const space of document.spaces) {
+        if (space.managerSessionId === sessionId) return 'manager'
+        if (allSpaceRepos(space).some(repo => repo.owner?.sessionId === sessionId)) return 'owner'
+      }
+    },
     listSpaces({ includeArchived = false } = {}) {
       const spaces = includeArchived ? document.spaces : document.spaces.filter(space => spaceLifecycleOf(space) !== 'archived')
       return structuredClone(spaces)

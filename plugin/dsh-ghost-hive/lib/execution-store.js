@@ -176,6 +176,7 @@ export function openExecutionStore(filePath, { beforeWrite } = {}) {
   }
 
   return {
+    hasSession(sessionId) { return document.executions.some(item => item.sessionId === sessionId) },
     list() {
       return structuredClone(document.executions)
     },
