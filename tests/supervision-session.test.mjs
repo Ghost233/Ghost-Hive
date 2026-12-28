@@ -161,7 +161,7 @@ test('reused supervisor applies and clears session effort without changing the g
   let current
   f.controller.create = async req => {
     const info = await create(req)
-    f.agents.get(info.sessionId).model = { select: value => { current = value }, current: () => current }
+    f.agents.get(info.sessionId).model = { select: value => { current = value }, current: () => ({ reasoningEffort: 'medium', ...current }) }
     return info
   }
   const checked = []
@@ -169,7 +169,9 @@ test('reused supervisor applies and clears session effort without changing the g
   assert.equal((await f.service.observe(f.target)).status, 'deviation')
   assert.equal(current.reasoningEffort, 'high')
   selection = SELECTION
-  assert.equal((await f.service.observe(f.target)).reused, true)
+  const reused = await f.service.observe(f.target)
+  assert.equal(reused.reused, true)
+  assert.equal(reused.status, 'deviation')
   assert.deepEqual(current, SELECTION)
   assert.deepEqual(checked, [{ ...SELECTION, reasoningEffort: 'high' }, SELECTION])
   assert.equal(f.calls.selectModel.length, 0)

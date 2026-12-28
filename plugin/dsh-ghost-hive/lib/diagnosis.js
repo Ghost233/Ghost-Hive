@@ -844,7 +844,7 @@ export function createDiagnosisService({
       } catch { return permissionUnavailable() }
       let applied
       try { applied = await selectServiceModel(agent, services, sessionId, chosen) } catch (error) { return failPending('diagnosis-model-selection-failed', { verdict: null, grounded: false, code: 'diagnosis-model-selection-failed', error: { code: 'diagnosis-model-selection-failed', message: String(error?.message ?? error).slice(0, 300) } }) }
-      if (applied?.provider !== selectedProvider || applied?.model !== selectedModel || applied?.reasoningEffort !== chosen.reasoningEffort) return failPending('diagnosis-model-not-applied', { verdict: null, grounded: false, code: 'diagnosis-model-not-applied', error: { code: 'diagnosis-model-not-applied', message: '宿主未应用配置的独立诊断模型。' } })
+      if (applied?.provider !== selectedProvider || applied?.model !== selectedModel || (chosen.reasoningEffort !== undefined && applied?.reasoningEffort !== chosen.reasoningEffort)) return failPending('diagnosis-model-not-applied', { verdict: null, grounded: false, code: 'diagnosis-model-not-applied', error: { code: 'diagnosis-model-not-applied', message: '宿主未应用配置的独立诊断模型。' } })
       const timeout = requestOptions.timeoutMs
       const before = await readSessionEvents(controller, sessionId, signalFor(timeout))
       const endCount = before.filter(event => event.type === 'turn/end').length

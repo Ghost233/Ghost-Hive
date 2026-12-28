@@ -468,7 +468,7 @@ function buildBoundRepoIndex(boundRepos) {
   return index
 }
 
-function extractManagerReferences(text, boundRepos) {
+export function extractManagerReferences(text, boundRepos) {
   if (MANAGER_UNSUPPORTED_URL_RE.test(text) || MANAGER_MALFORMED_TRIPLE_REF_RE.test(text)) return null
   const index = buildBoundRepoIndex(boundRepos)
   const refs = []
@@ -509,7 +509,7 @@ export function managerRequestAllowed(raw) {
   if (!raw) return false
   if (MANAGER_QUOTE_OR_BLOCK_RE.test(raw)) return false
   // Repository names such as example-labs or sample-if must not become intent words.
-  raw = raw.replace(MANAGER_REF_RE, '#1')
+  raw = raw.replace(MANAGER_REF_RE, (match, urlOwner, _repo, _num, fullOwner) => urlOwner || fullOwner ? '#1' : match)
   if (MANAGER_QUESTION_RE.test(raw)) return false
   if (MANAGER_REPORTED_OR_DISCUSSION_RE.test(raw)) return false
   if (MANAGER_CONDITIONAL_RE.test(raw)) return false

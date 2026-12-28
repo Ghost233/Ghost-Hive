@@ -2102,6 +2102,10 @@ export async function executeTakeoverBatch(options, deliver) {
     for (const [i, ref] of request.references.entries()) {
       if (!i) continue
       const after = request.references[i - 1].key
+      const prior = existing.find(r => r.repoKey === ref.repoKey && r.number === ref.number)
+      if (prior?.parentKey || prior?.plan || (prior?.queue?.after !== after && options.executionStore?.getByIssue?.(ref.repoKey, ref.number))) {
+        throw new IssueIntakeError('ORDER_CONFLICT', '后置单已有归属或执行记录，未提交本批。')
+      }
       if (predecessors.get(ref.key) && predecessors.get(ref.key) !== after) throw new IssueIntakeError('ORDER_CONFLICT', '已登记的前置工单不同，请核对顺序。')
       predecessors.set(ref.key, after)
       const visited = new Set([ref.key])

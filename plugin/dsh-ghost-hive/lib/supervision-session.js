@@ -398,7 +398,7 @@ export function createSupervisionSessionService({ stateDir, services, store = nu
       try { applied = await selectServiceModel(agent, s, sessionId, chosen) } catch (error) {
         return { status: 'unavailable', reason: 'supervision-model-selection-failed', detail: String(error?.message ?? error).slice(0, 300), sessionId, at }
       }
-      if (applied?.provider !== selectedProvider || applied?.model !== selectedModel || applied?.reasoningEffort !== chosen.reasoningEffort) return { status: 'unavailable', reason: 'supervision-model-not-applied', sessionId, at, selected: applied ?? null }
+      if (applied?.provider !== selectedProvider || applied?.model !== selectedModel || (chosen.reasoningEffort !== undefined && applied?.reasoningEffort !== chosen.reasoningEffort)) return { status: 'unavailable', reason: 'supervision-model-not-applied', sessionId, at, selected: applied ?? null }
       const before = await eventsOf(controller, sessionId, signal)
       let baselineSeq = before.reduce((max, event) => Number.isSafeInteger(event.seq) ? Math.max(max, event.seq) : max, 0)
       const previousStatus = relation.turns.at(-1)?.status

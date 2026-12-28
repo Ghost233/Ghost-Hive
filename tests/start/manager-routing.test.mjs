@@ -92,6 +92,14 @@ test('manager plan confirmation uses the previous completed visible plan and ref
     { type: 'tool/ptc-dispatch', seq: 2, data: { name: 'hive_plan_iteration', isError: false, arguments: { spaceId: 'space-1', references: ['acme/repo#24','acme/go#531'] } } },
     { type: 'assistant/message', seq: 3, data: { message: { content: [{ type: 'text', text: '按顺序接管 acme/repo#24 和 acme/go#531 并开工' }] } } },
     { type: 'turn/end', seq: 4, data: { reason: { kind: 'completed' } } })
+  const proposal = events.find(e => e.type === 'assistant/message').data.message.content[0]
+  const original = proposal.text
+  for (const negative of ['先不开工', '暂不开工', '不能开工', '只接管不开工', '未开工']) {
+    proposal.text = original.replace('并开工', negative)
+    await assert.rejects(executeTakeover(args), /未接管/)
+    assert.equal(args.intakeStore.listTakeovers().length, 0)
+  }
+  proposal.text = original
   await assert.rejects(executeTakeover({ ...args, reference: 'acme/go#531' }), /首单/)
   const result = await executeTakeover(args)
   assert.equal(result.batch.length, 2)
