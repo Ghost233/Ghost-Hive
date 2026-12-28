@@ -979,7 +979,8 @@ window.__ModuleLoader__.load({
         modelSettingsStaleModel: '所选或预选的模型不在当前宿主可用目录中，未生成草稿；请重新选择可用模型。',
         modelSettingsStaleEffort: '预选推理强度不被当前模型支持，草稿已改用模型默认强度；可按需重选。',
         serviceModelsTitle: '监督与独立诊断模型',
-        serviceModelsHelp: '独立于上方五角色与授权辅助模型；未配置时不会自动选择或相互借用。保存后写入 models.json 并立即生效，无需重启。',
+        serviceModelsHelp: '巡检和独立诊断分别选模。保存后从下一次检查生效，不会更改角色或授权模型。',
+        serviceModelsTab: '巡检模型',
         serviceModelSupervisionTitle: '监督巡检模型',
         serviceModelSupervisionDesc: '用于周期/立即巡检与报告摘要；全局开关关闭时不发起巡检。',
         serviceModelDiagnosisTitle: '独立诊断模型（Sol）',
@@ -1151,7 +1152,7 @@ window.__ModuleLoader__.load({
         inspTargetPausedLabel: '已暂停巡检',
         inspTargetUnavailableLabel: '暂不可巡检',
         inspTargetRunningLabel: '检查进行中',
-        inspTargetsNotConfigured: '监督模型未配置：当前没有巡检中可用的目标（0）。请在「设置 → 角色模型 → 监督与独立诊断模型」中选择并保存。',
+        inspTargetsNotConfigured: '监督模型未配置：当前没有巡检中可用的目标（0）。请在「设置 → 巡检模型」中选择并保存。',
         inspReasonNotConfigured: '未配置监督模型',
         inspReasonGlobalOff: '监督开关已关闭',
         inspReasonOverallPaused: '全局已暂停',
@@ -1978,7 +1979,8 @@ window.__ModuleLoader__.load({
         modelSettingsStaleModel: 'The selected or prefilled model is not in the current host catalog. No draft was generated; choose an available model.',
         modelSettingsStaleEffort: 'The prefilled reasoning effort is not offered by the current model. The draft uses the model default effort; pick another effort if needed.',
         serviceModelsTitle: 'Supervision & diagnosis models',
-        serviceModelsHelp: 'Independent from the five role models above and authorization helpers. Nothing is auto-selected or borrowed when unconfigured. Saving writes models.json and takes effect immediately without restart.',
+        serviceModelsHelp: 'Select supervision and diagnosis separately. Changes apply on the next check without affecting roles or authorization.',
+        serviceModelsTab: 'Patrol models',
         serviceModelSupervisionTitle: 'Supervision patrol model',
         serviceModelSupervisionDesc: 'Used for scheduled/immediate patrols and report summaries. No patrol runs while the global switch is off.',
         serviceModelDiagnosisTitle: 'Independent diagnosis model (Sol)',
@@ -2150,7 +2152,7 @@ window.__ModuleLoader__.load({
         inspTargetPausedLabel: 'Patrol paused',
         inspTargetUnavailableLabel: 'Unavailable for patrol',
         inspTargetRunningLabel: 'Check in progress',
-        inspTargetsNotConfigured: 'Supervision model is not configured: 0 targets are available for patrol. Choose and save one in Settings → Role models → Supervision & diagnosis models.',
+        inspTargetsNotConfigured: 'Supervision has no model configured. Choose one under Settings → Patrol models.',
         inspReasonNotConfigured: 'Supervision model not configured',
         inspReasonGlobalOff: 'Supervision switch off',
         inspReasonOverallPaused: 'Globally paused',
@@ -6475,7 +6477,7 @@ window.__ModuleLoader__.load({
     }
 
     const ROLES_CSS = [
-      '.hive-page .hive-service-models-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 12px; margin-top: 12px; }',
+      '.hive-page .hive-service-models-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(280px, 100%), 1fr)); gap: 12px; margin-top: 12px; }',
       '.hive-page .hive-service-model-card { display: flex; flex-direction: column; gap: 10px; min-width: 0; padding: 12px; border-radius: 10px; border: 1px solid var(--dsw-alias-border-l3); background: var(--dsw-alias-bg-layer-2); }',
       '.hive-page .hive-roles-scope-bar { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px; margin-bottom: 16px; }',
       '.hive-page .hive-roles-overview { display: flex; flex-direction: column; gap: 10px; margin-bottom: 18px; }',
@@ -6511,10 +6513,10 @@ window.__ModuleLoader__.load({
         value: choice === 'custom' ? parseCustomCapacity(custom) : Number(choice) }
     }
 
-    function SettingsPage({ t, callRemote, startModelDraft, copyModelDraft, schedulingRequest }) {
-      const [section, setSection] = useState(schedulingRequest ? 'scheduling' : 'roles')
-      useEffect(() => { if (schedulingRequest) setSection('scheduling') }, [schedulingRequest])
-      const groups = [['roles', 'modelSettingsTitle'], ['scheduling', 'schedTitle'], ['capacity', 'settingsCapacity'], ['capabilities', 'settingsCapabilities']]
+    function SettingsPage({ t, callRemote, startModelDraft, copyModelDraft, settingsRequest }) {
+      const [section, setSection] = useState(settingsRequest?.section ?? 'roles')
+      useEffect(() => { if (settingsRequest) setSection(settingsRequest.section) }, [settingsRequest])
+      const groups = [['roles', 'modelSettingsTitle'], ['services', 'serviceModelsTab'], ['scheduling', 'schedTitle'], ['capacity', 'settingsCapacity'], ['capabilities', 'settingsCapabilities']]
       const groupProps = id => ({ className: 'hive-settings-group', hidden: section !== id, 'data-settings-section': id, id: `hive-settings-${id}` })
       const [refresh, setRefresh] = useState(0)
       const [modelPayload, setModelPayload] = useState(undefined)
@@ -6567,7 +6569,8 @@ window.__ModuleLoader__.load({
           groups.map(([id, key]) => h('button', { key: id, type: 'button', 'aria-pressed': section === id,
             'aria-controls': `hive-settings-${id}`, onClick: () => setSection(id) }, t(key)))),
         h('div', groupProps('roles'),
-          h(ModelSettingsSection, { t, payload: modelPayload, startModelDraft, copyModelDraft }),
+          h(ModelSettingsSection, { t, payload: modelPayload, startModelDraft, copyModelDraft })),
+        h('div', groupProps('services'),
           h(ServiceModelsSection, {
             t, payload: modelPayload, callRemote,
             onSaved: next => {
@@ -6992,7 +6995,7 @@ window.__ModuleLoader__.load({
       '@container (width < 720px) { .hive-insp-table thead { display: none; } .hive-insp-table, .hive-insp-table tbody, .hive-insp-table tr, .hive-insp-table td { display: block; } .hive-insp-table tr { border-bottom: 1px solid var(--dsw-alias-border-l2); padding: 6px 0; } .hive-insp-table td { border: 0; padding: 4px 10px; } .hive-insp-table td::before { content: attr(data-label) "："; font-weight: 700; color: var(--dsw-alias-label-secondary); } }',
     ].join('\n')
 
-    function InspectionHistoryPage({ t, callRemote, openSession, continueInspection }) {
+    function InspectionHistoryPage({ t, callRemote, openSession, continueInspection, openModels }) {
       const PAGE_LIMIT = 20
       const [snapshot, setSnapshot] = useState(null)
       const [loading, setLoading] = useState(true)
@@ -7174,7 +7177,8 @@ window.__ModuleLoader__.load({
       return h('div', { className: 'hive-insp-page hive-pages-inspection', 'data-inspection-page': 'true' },
         h('style', null, INSPECTION_CSS + '\n' + PAGES_SCOPED_CSS),
         h('div', { className: 'hive-header' },
-          h('div', null, h('h1', { className: 'hive-title' }, t('inspTitle')), h('p', { className: 'hive-subtitle' }, t('inspSubtitle')))),
+          h('div', null, h('h1', { className: 'hive-title' }, t('inspTitle')), h('p', { className: 'hive-subtitle' }, t('inspSubtitle'))),
+          h('button', { type: 'button', className: 'hive-btn', onClick: openModels }, t('serviceModelsTab'))),
         snapshot?.available === false
           ? h('div', { className: 'hive-card' }, h('p', { className: 'hive-hint', style: { margin: 0 }, role: 'status' }, t('inspUnavailable')))
           : null,
@@ -7322,7 +7326,7 @@ window.__ModuleLoader__.load({
 .hive-page .hive-tab { min-height: 42px; padding-inline: clamp(7px, 1.8cqi, 18px) }
 .hive-page .hive-tab:focus-visible, .hive-page .hive-settings-links button:focus-visible { outline: 2px solid var(--dsw-alias-state-business-primary); outline-offset: -3px }
 .hive-page .hive-list-panel { top: var(--hive-rail); max-height: calc(100% - var(--hive-rail)); overflow: auto }
-.hive-page .hive-settings-links { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 4px; background: var(--dsw-alias-bg-layer-1); border: 1px solid var(--dsw-alias-border-l2); padding: 4px; border-radius: 12px }
+.hive-page .hive-settings-links { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 4px; background: var(--dsw-alias-bg-layer-1); border: 1px solid var(--dsw-alias-border-l2); padding: 4px; border-radius: 12px }
 .hive-page .hive-settings-links button { color: inherit; font: inherit; font-size: 14px; cursor: pointer; border: 1px solid transparent; border-radius: 8px; padding: 10px 4px; background: none; overflow-wrap: anywhere }
 .hive-page .hive-settings-links button:hover { background: var(--dsw-alias-interactive-bg-hover) }
 .hive-page .hive-settings-links button[aria-pressed=true] { color: var(--dsw-alias-state-business-primary); border-color: currentColor; font-weight: 650; background: color-mix(in srgb, currentColor 9%, var(--dsw-alias-bg-base)) }
@@ -7438,9 +7442,9 @@ window.__ModuleLoader__.load({
       const wizardVisible = wizardPending || wizardResume
       // Clicking the sidebar global-status entry always lands on the task board;
       // every other return path keeps the current tab, filters and scroll.
-      const [schedulingRequest, requestScheduling] = useState(0)
+      const [settingsRequest, requestSection] = useState(null)
       useEffect(() => entryClicks.subscribe(shortcut => {
-        requestScheduling(n => shortcut ? n + 1 : 0)
+        requestSection(shortcut ? { section: 'scheduling' } : null)
         switchPage(shortcut ? 'settings' : 'board')
       }), [entryClicks])
       // 收件箱角标：重大/待办事件里提醒尚未送达的数量，随标签切换刷新一次。
@@ -7482,10 +7486,10 @@ window.__ModuleLoader__.load({
                   h('div', { role: 'tabpanel', id: `hive-panel-${tab}`, 'aria-labelledby': `hive-tab-${tab}` },
                     tab === 'board' ? h(BoardPage, { t, callRemote, openSession, startConsult, discuss, statusStore, handoffUnclaimed })
                       : tab === 'inbox' ? h(InboxPage, { t, callRemote, locateTask, openSession, discuss, prepareDraft })
-                      : tab === 'inspections' ? h(InspectionHistoryPage, { t, callRemote, openSession, continueInspection })
+                      : tab === 'inspections' ? h(InspectionHistoryPage, { t, callRemote, openSession, continueInspection, openModels: () => { requestSection({ section: 'services' }); switchPage('settings') } })
                       : tab === 'automation' ? h(AutomationPage, { t, callRemote })
                       : tab === 'spaces' ? h(SpacesPage, { t, callRemote, openSession, unarchiveSession, startConsult })
-                      : h(SettingsPage, { t, callRemote, startModelDraft, copyModelDraft, schedulingRequest })),
+                      : h(SettingsPage, { t, callRemote, startModelDraft, copyModelDraft, settingsRequest })),
                   wizardVisible && wizardMinimized
                     ? h('div', { className: 'hive-wizard-chip' },
                         h('button', { type: 'button', className: 'hive-btn hive-btn-primary', onClick: restoreWizard }, t('wizResume')))

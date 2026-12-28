@@ -11,7 +11,7 @@ import { assertWorkspaceRoot, inspectRepository, validateDevBranch } from './ins
 import { SPACE_COLORS, SPACE_ICONS, spaceLifecycleOf } from './store.js'
 import { boardQueueOf, buildBoardSnapshot, BOARD_SUPERVISION_UNAVAILABLE } from './board.js'
 import { stopManagedIssue, continueManagedIssue } from './board-control.js'
-import { readModelCatalog, normalizeSelection, validateRoleSelection, resolveServiceSelection, SERVICE_MODELS } from './model-settings.js'
+import { readModelCatalog, validateRoleSelection, resolveServiceSelection, SERVICE_MODELS } from './model-settings.js'
 import { buildTaskDetail } from './task-detail.js'
 import { buildInboxSnapshot, buildDeliveryInbox, ruleDeliveryView } from './inbox.js'
 import { resolveSpaceManagerTarget } from './reminders.js'
@@ -1618,27 +1618,15 @@ export class HiveRemoteService extends TypertRemoteService {
         error.code = 'model-settings-unavailable'
         throw error
       }
-      const request = input && typeof input === 'object' && !Array.isArray(input) ? input : {}
-      const service = typeof request.service === 'string' ? request.service.trim() : ''
-      const clearing = request.selection === null
+      const { service, selection } = input ?? {}
+      const llm = typeof this.ctx?.get === 'function' ? this.ctx.get('llm') : this.ctx?.llm
       let catalog = null
-      if (clearing) {
-        this.modelSettings.setService({ service, selection: null })
-        const llm = typeof this.ctx?.get === 'function' ? this.ctx.get('llm') : this.ctx?.llm
-        try { catalog = await readModelCatalog(llm) } catch { catalog = null }
-      } else {
-        const normalized = normalizeSelection(request.selection)
-        const llm = typeof this.ctx?.get === 'function' ? this.ctx.get('llm') : this.ctx?.llm
-        catalog = await readModelCatalog(llm)
-        validateRoleSelection(catalog, normalized)
-        this.modelSettings.setService({ service, selection: normalized })
-      }
-      const effective = resolveServiceSelection({
-        modelSettings: this.modelSettings,
-        service,
-        hostConfig: serviceHostConfigOf(this, service),
-        catalog,
-      })
+      try { catalog = await readModelCatalog(llm) } catch (error) { if (selection !== null) throw error }
+      if (selection !== null) validateRoleSelection(catalog, selection)
+      signal?.throwIfAborted()
+      this.modelSettings.setService({ service, selection })
+      const serviceModels = resolveServiceModelsOf(this, catalog)
+      const effective = serviceModels[service]
       if (service === 'supervision' && typeof this.supervision?.setSelection === 'function') {
         this.supervision.setSelection(effective.selection ?? { provider: '', model: '' })
       }
@@ -1646,7 +1634,7 @@ export class HiveRemoteService extends TypertRemoteService {
         ok: true,
         service,
         effective,
-        serviceModels: resolveServiceModelsOf(this, catalog),
+        serviceModels,
         supervision: supervisionInfoOf(this),
         catalog,
       }
@@ -1727,7 +1715,7 @@ export class HiveRemoteService extends TypertRemoteService {
           ? { state: 'ok', detail: `监督模型 ${provider}/${model} 实时流式探测成功（返回示例：${probe.sample}）` }
           : { state: 'unavailable', detail: `监督模型 ${provider}/${model} 探测失败：${probe.error}` }
       } else {
-        supervision = { state: 'unavailable', detail: '未配置监督模型 provider/model；请在「设置 → 角色模型 → 监督与独立诊断模型」中选择并保存。' }
+        supervision = { state: 'unavailable', detail: '未配置监督模型 provider/model；请在「设置 → 巡检模型」中选择并保存。' }
       }
       return buildCapabilityDiagnostics({
         checkedAt: new Date().toISOString(),

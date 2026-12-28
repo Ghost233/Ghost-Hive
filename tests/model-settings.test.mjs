@@ -128,7 +128,6 @@ test('service model settings persist independently from roles, honor saved > con
   assert.deepEqual(SERVICE_MODELS.map(item => item.id), ['supervision', 'diagnosis'])
   assert.equal(store.getService('supervision'), null)
   assert.equal(store.getService('diagnosis'), null)
-  assert.deepEqual(store.listServices(), { supervision: null, diagnosis: null })
   assert.throws(() => store.getService('execution'), error => error instanceof ModelSettingsError && error.code === 'SERVICE_NOT_FOUND')
 
   store.setGlobal({ role: 'execution', selection: { provider: 'mock', model: 'exec-v1' } })

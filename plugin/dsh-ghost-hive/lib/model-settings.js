@@ -188,13 +188,9 @@ export function formatSelection(selection) {
  */
 export function resolveServiceSelection({ modelSettings = null, service, hostConfig = null, catalog = undefined } = {}) {
   assertService(service)
-  const savedRaw = typeof modelSettings?.getService === 'function' ? modelSettings.getService(service) : null
-  const saved = savedRaw && isNonEmptyString(savedRaw.provider) && isNonEmptyString(savedRaw.model)
-    ? { provider: savedRaw.provider.trim(), model: savedRaw.model.trim(), ...(isNonEmptyString(savedRaw.reasoningEffort) ? { reasoningEffort: savedRaw.reasoningEffort.trim() } : {}) }
-    : null
-  const configFallback = hostConfig && isNonEmptyString(hostConfig.provider) && isNonEmptyString(hostConfig.model)
-    ? { provider: hostConfig.provider.trim(), model: hostConfig.model.trim() }
-    : null
+  const saved = modelSettings?.getService?.(service) ?? null
+  const configFallback = isNonEmptyString(hostConfig?.provider) && isNonEmptyString(hostConfig?.model)
+    ? normalizeSelection({ provider: hostConfig.provider, model: hostConfig.model }) : null
   const selection = saved ?? configFallback ?? null
   const source = saved ? 'saved' : (configFallback ? 'config' : 'none')
   const inCatalog = catalog === undefined || catalog === null || !selection
@@ -206,7 +202,6 @@ export function resolveServiceSelection({ modelSettings = null, service, hostCon
     selection,
     source,
     saved,
-    configFallback,
     inCatalog,
   }
 }
@@ -244,18 +239,14 @@ export function openModelSettings(filePath) {
       const entry = document.services?.[service]
       return entry ? structuredClone(entry) : null
     },
-    listServices() {
-      return Object.fromEntries(SERVICE_MODELS.map(item => [item.id, document.services?.[item.id] ? structuredClone(document.services[item.id]) : null]))
-    },
     /** Persist or clear an independent service model choice without touching role settings. */
     setService({ service, selection }) {
       assertService(service)
       const next = structuredClone(document)
       if (selection === null) {
-        if (next.services && Object.prototype.hasOwnProperty.call(next.services, service)) {
-          delete next.services[service]
-          if (Object.keys(next.services).length === 0) delete next.services
-        }
+        if (!next.services?.[service]) return null
+        delete next.services[service]
+        if (!Object.keys(next.services).length) delete next.services
         commit(next)
         return null
       }

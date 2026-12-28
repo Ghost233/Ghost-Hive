@@ -43,6 +43,28 @@ function boot(include) {
   return { captured, tool, stateDir, sizes }
 }
 
+test('role changes refresh defaults and optional groups replace each other', async t => {
+  const { captured, stateDir } = boot()
+  t.after(() => fs.rmSync(stateDir, { recursive: true, force: true }))
+  const { createHiveCatalog } = await import('../plugin/dsh-ghost-hive/lib/tool-catalog.js')
+  let source, role
+  const catalog = createHiveCatalog({ include(s) { source = s } }, () => role)
+  captured.forEach(catalog.register)
+  catalog.install()
+  const agent = { id: 'test' }
+  for (const [next, name] of Object.entries({ manager: 'plan_iteration', owner: 'owner_arrange_tasks', execution: 'register_wait', review: 'submit_review_round', arbitration: 'submit_adjudication' })) {
+    role = next
+    assert.ok(source.get('hive_' + name, agent))
+  }
+  assert.equal(source.get('hive_submit_review_round', agent), undefined)
+  const choose = source.get('hive_tools', agent)
+  await choose.execute({ group: 'settings' }, { agent })
+  assert.ok(source.get('hive_list_models', agent))
+  await choose.execute({ group: 'space' }, { agent })
+  assert.equal(source.get('hive_list_models', agent), undefined)
+  assert.ok(source.get('hive_submit_adjudication', agent))
+})
+
 test('scoped Hive catalog keeps original definitions, isolates choices and exposes every group', async t => {
   let tools
   const { stateDir } = boot(source => { tools = source })
