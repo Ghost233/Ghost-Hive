@@ -969,6 +969,64 @@ window.__ModuleLoader__.load({
         inspFieldError: '失败信息',
         inspFieldChanges: '检查到的变化',
         inspNone: '未记录',
+        pagesBoardSearchLabel: '搜索工单',
+        pagesBoardSearchPlaceholder: '工单号、标题或仓库（空格分隔多个关键词）',
+        pagesBoardStatusLabel: '按状态筛选工单',
+        pagesFilterCount: '显示 {shown} / 共 {total} 项',
+        pagesFilterNoMatch: '没有匹配的工单',
+        pagesFilterNoMatchHint: '请调整关键词或状态筛选，或清除全部筛选条件。',
+        pagesHandoffSummary: '展开或收起未认领工单的接管表单',
+        pagesBoardSummary: '显示 {shown} / {total} 项 · {filters} 个筛选生效',
+        pagesClearFilters: '清除筛选',
+        pagesBoardNoMatch: '没有符合当前筛选的工单',
+        pagesBoardNoMatchHint: '可放宽空间、仓库或状态条件，或清除全部筛选后查看完整看板。',
+        pagesInboxSearchLabel: '搜索收件箱',
+        pagesInboxSearchPlaceholder: '搜索工单号、标题或事件关键词',
+        pagesInboxUnreadOnly: '只看未读',
+        pagesInboxExpandAll: '展开全部',
+        pagesInboxCollapseAll: '收起全部',
+        pagesInboxSummary: '当前显示 {shown} 条时间线 · 分类「{lane}」',
+        pagesInboxNoMatch: '当前筛选下没有事项',
+        pagesInboxNoMatchHint: '可切换上方分类，或清除搜索与未读筛选查看其他事项。',
+        pagesFilterActive: '当前筛选：',
+        pagesFilterBySpace: '筛选此空间',
+        pagesClearSpaceFilter: '取消空间筛选',
+        pagesHistoryActive: '当前筛选',
+        pagesHistoryAllScope: '显示全部历史记录（未设置筛选）',
+        pagesKeywordPendingHint: '关键词已修改，点击「应用筛选」生效',
+        pagesDraftBadge: '草稿已保留',
+        pagesEventFormSummary: '事件类型、触发范围与投递目标',
+        pagesTimedFormSummary: '触发时间、重复周期与通知/唤醒目标',
+        pagesRuleSearchLabel: '搜索规则',
+        pagesRuleSearchPlaceholder: '按名称、说明或工单搜索',
+        pagesRulesSummary: '显示 {shown} / {total} 条规则',
+        pagesRuleNoMatch: '没有匹配的规则',
+        pagesRuleNoMatchHint: '调整状态筛选或搜索关键词后重试。',
+        pagesJumpLabel: '页面分区',
+        pagesRuleStatusFilterLabel: '按规则状态筛选',
+        pagesQuickCreate: '快速新建',
+        pagesSectionNavHint: '表单已折叠以便查看列表，展开即可新建或编辑。',
+        inspViewTargetHistory: '查看记录',
+        inspTargetsFilterLabel: '筛选巡检目标',
+        inspTargetsSearchLabel: '搜索巡检目标',
+        inspTargetsSearchPlaceholder: '按工单号或空间名称搜索',
+        inspTargetsStateActive: '巡检中',
+        inspTargetsStatePaused: '已暂停',
+        inspTargetsNoMatch: '没有匹配的巡检目标',
+        inspTargetsNoMatchHint: '调整目标状态或搜索关键词，或清除目标筛选后再试。',
+        pagesGroupTiming: '触发时间与周期',
+        pagesGroupContent: '通知内容',
+        pagesGroupDelivery: '投递方式与目标',
+        pagesGroupTrigger: '触发事件与范围',
+        pagesRuleSearchLabel: '搜索提醒规则',
+        pagesRuleSearchPlaceholder: '按标题、目标或内容搜索规则',
+        pagesEventRuleSearchLabel: '搜索事件规则',
+        pagesEventRuleSearchPlaceholder: '按标题、事件或目标搜索规则',
+        pagesRulesShown: '显示 {shown} / {total} 条规则',
+        pagesRuleNoMatch: '没有匹配的规则',
+        pagesRuleNoMatchHint: '清除规则搜索与状态筛选即可查看全部规则。',
+        pagesRuleEmptyAction: '新建一条规则',
+        pagesDeliveriesToggle: '定时投递记录',
         inspNoAdvice: '本次没有可读监督建议。',
         inspNoEvidence: '未记录读取证据。',
         inspLocate: '定位监督会话',
@@ -1831,6 +1889,64 @@ window.__ModuleLoader__.load({
         inspFieldError: 'Failure detail',
         inspFieldChanges: 'Observed changes',
         inspNone: 'Not recorded',
+        pagesBoardSearchLabel: 'Search issues',
+        pagesBoardSearchPlaceholder: 'Issue number, title or repository (space-separated terms)',
+        pagesBoardStatusLabel: 'Filter tickets by status',
+        pagesFilterCount: 'Showing {shown} of {total} items',
+        pagesFilterNoMatch: 'No matching tickets',
+        pagesFilterNoMatchHint: 'Adjust the search or status filter, or clear all filters.',
+        pagesHandoffSummary: 'Expand or collapse the unclaimed ticket handoff form',
+        pagesBoardSummary: 'Showing {shown} / {total} items · {filters} active filters',
+        pagesClearFilters: 'Clear filters',
+        pagesBoardNoMatch: 'No issues match the current filters',
+        pagesBoardNoMatchHint: 'Broaden the space, repository or status filters, or clear all filters to see the full board.',
+        pagesInboxSearchLabel: 'Search inbox',
+        pagesInboxSearchPlaceholder: 'Search issue number, title or event keywords',
+        pagesInboxUnreadOnly: 'Unread only',
+        pagesInboxExpandAll: 'Expand all',
+        pagesInboxCollapseAll: 'Collapse all',
+        pagesInboxSummary: 'Showing {shown} timelines · lane "{lane}"',
+        pagesInboxNoMatch: 'No items match the current view',
+        pagesInboxNoMatchHint: 'Switch lanes above, or clear search and the unread filter to see other items.',
+        pagesFilterActive: 'Active filters:',
+        pagesFilterBySpace: 'Filter space',
+        pagesClearSpaceFilter: 'Clear space filter',
+        pagesHistoryActive: 'Active filters',
+        pagesHistoryAllScope: 'Showing all history (no filters)',
+        pagesKeywordPendingHint: 'Keyword changed — click Apply filters to search',
+        pagesDraftBadge: 'Draft kept',
+        pagesEventFormSummary: 'Event types, trigger scope and delivery target',
+        pagesTimedFormSummary: 'Schedule, recurrence and notice/wake target',
+        pagesRuleSearchLabel: 'Search rules',
+        pagesRuleSearchPlaceholder: 'Search by title, message or issue',
+        pagesRulesSummary: 'Showing {shown} of {total} rules',
+        pagesRuleNoMatch: 'No matching rules',
+        pagesRuleNoMatchHint: 'Try a different status filter or search term.',
+        pagesJumpLabel: 'Page sections',
+        pagesRuleStatusFilterLabel: 'Filter rules by status',
+        pagesQuickCreate: 'Quick create',
+        pagesSectionNavHint: 'Forms are collapsed so lists stay visible; expand to create or edit.',
+        inspViewTargetHistory: 'View records',
+        inspTargetsFilterLabel: 'Filter patrol targets',
+        inspTargetsSearchLabel: 'Search patrol targets',
+        inspTargetsSearchPlaceholder: 'Search by issue key or space name',
+        inspTargetsStateActive: 'Active patrol',
+        inspTargetsStatePaused: 'Paused',
+        inspTargetsNoMatch: 'No patrol targets match',
+        inspTargetsNoMatchHint: 'Adjust target status or search terms, or clear the target filter.',
+        pagesGroupTiming: 'Timing and recurrence',
+        pagesGroupContent: 'Message content',
+        pagesGroupDelivery: 'Delivery and target',
+        pagesGroupTrigger: 'Trigger events and scope',
+        pagesRuleSearchLabel: 'Search reminder rules',
+        pagesRuleSearchPlaceholder: 'Search rules by title, target or message',
+        pagesEventRuleSearchLabel: 'Search event rules',
+        pagesEventRuleSearchPlaceholder: 'Search rules by title, event or target',
+        pagesRulesShown: 'Showing {shown} of {total} rules',
+        pagesRuleNoMatch: 'No rules match',
+        pagesRuleNoMatchHint: 'Clear the rule search and status filter to see every rule.',
+        pagesRuleEmptyAction: 'Create a rule',
+        pagesDeliveriesToggle: 'Reminder delivery history',
         inspNoAdvice: 'No readable supervision advice for this check.',
         inspNoEvidence: 'No read evidence recorded.',
         inspLocate: 'Locate supervision session',
@@ -3393,6 +3509,69 @@ window.__ModuleLoader__.load({
       ].join('\n')
     }
 
+    // Scoped styles shared only by BoardPage, InboxPage, InspectionHistoryPage and
+    // AutomationPage. Every selector carries a hive-pages- class so no global
+    // navigation, shell or SettingsPage style is affected.
+    const PAGES_SCOPED_CSS = [
+      '.hive-pages-toolbar { display: flex; flex-direction: column; gap: 10px; }',
+      '.hive-pages-filters { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 168px), 1fr)); gap: 10px 12px; align-items: end; }',
+      '.hive-pages-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }',
+      '.hive-pages-field-wide { grid-column: 1 / -1; }',
+      '.hive-pages-filter-meta { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; font-size: 12px; color: var(--dsw-alias-label-secondary); }',
+      '.hive-pages-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }',
+      '.hive-pages-chips { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }',
+      '.hive-pages-filter-chip { cursor: pointer; font: inherit; }',
+      '.hive-pages-chip { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; line-height: 1.4; padding: 3px 9px; border-radius: 999px; border: 1px solid var(--dsw-alias-border-l2); background: var(--dsw-alias-bg-layer-2, var(--dsw-alias-bg-layer-1)); color: var(--dsw-alias-label-primary); overflow-wrap: anywhere; }',
+      '.hive-pages-empty { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; padding: 16px; border: 1px dashed var(--dsw-alias-border-l2); border-radius: 10px; background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-secondary); font-size: 12.5px; }',
+      '.hive-pages-empty-title { margin: 0; font-size: 13.5px; font-weight: 700; color: var(--dsw-alias-label-primary); }',
+      '.hive-pages-empty-desc { margin: 0; font-size: 12.5px; line-height: 1.55; color: var(--dsw-alias-label-secondary); overflow-wrap: anywhere; }',
+      '.hive-pages-details > summary { cursor: pointer; font-weight: 600; padding: 4px 0; border-radius: 6px; display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }',
+      '.hive-pages-details > summary:focus-visible { outline: 2px solid var(--dsw-alias-border-focus, var(--dsw-alias-state-info-primary)); outline-offset: 3px; }',
+      '.hive-pages-details-body { margin-top: 12px; display: flex; flex-direction: column; gap: 12px; }',
+      '.hive-pages-segments { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; }',
+      '.hive-pages-target-tools { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 10px 14px; }',
+      '.hive-pages-target-search { flex: 1 1 220px; min-width: min(100%, 200px); max-width: 380px; }',
+      '.hive-pages-detail-anchor { scroll-margin-top: 18px; outline: none; }',
+      '.hive-pages-detail-anchor:focus-visible { outline: 2px solid var(--dsw-alias-border-focus, var(--dsw-alias-state-info-primary)); outline-offset: 3px; border-radius: 12px; }',
+      '@media (max-width: 640px) { .hive-pages-field-wide { grid-column: auto; } .hive-pages-filters { grid-template-columns: 1fr; } .hive-pages-target-tools > .hive-pages-field { width: 100%; max-width: none; } }',
+      // Narrow single-column containment (360px panel): unique hive-pages-* scope only.
+  '.hive-pages-board .hive-input, .hive-pages-board .hive-select, .hive-pages-board .hive-textarea, .hive-pages-inbox .hive-input, .hive-pages-inbox .hive-select, .hive-pages-inbox .hive-textarea, .hive-pages-inspection .hive-input, .hive-pages-inspection .hive-select, .hive-pages-automation .hive-input, .hive-pages-automation .hive-select, .hive-pages-automation .hive-textarea { box-sizing: border-box; min-width: 0; max-width: 100%; }',
+  '.hive-pages-board .hive-filter, .hive-pages-inbox .hive-filter, .hive-pages-inspection .hive-filter, .hive-pages-automation .hive-filter { min-width: 0; max-width: 100%; }',
+  '.hive-pages-board .hive-filter > .hive-input, .hive-pages-board .hive-filter > .hive-select, .hive-pages-inbox .hive-filter > .hive-input, .hive-pages-inbox .hive-filter > .hive-select, .hive-pages-automation .hive-filter > .hive-input, .hive-pages-automation .hive-filter > .hive-select { width: 100%; }',
+  '.hive-pages-board .hive-pages-handoff-form > .hive-pages-handoff-field { flex: 1 1 160px; min-width: 0; max-width: 100%; }',
+  '.hive-pages-board .hive-pages-handoff-form > .hive-pages-handoff-field-grow { flex: 1 1 200px; }',
+  '.hive-pages-board .hive-pages-handoff-form > .hive-btn { flex: 0 1 auto; max-width: 100%; white-space: normal; overflow-wrap: anywhere; }',
+  '.hive-pages-board .hive-pages-details > summary, .hive-pages-automation .hive-pages-form > summary { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }',
+  '.hive-pages-board .hive-pages-details > summary > *, .hive-pages-automation .hive-pages-form > summary > * { min-width: 0; overflow-wrap: anywhere; }',
+  '.hive-pages-inbox .hive-decision-actions.hive-pages-decision-actions { flex-wrap: wrap; min-width: 0; max-width: 100%; }',
+  '.hive-pages-inbox .hive-decision-actions.hive-pages-decision-actions > .hive-input { box-sizing: border-box; min-width: 0; flex: 1 1 160px; width: auto; max-width: 100%; }',
+  '.hive-pages-inbox .hive-decision-actions.hive-pages-decision-actions > .hive-select { box-sizing: border-box; min-width: 0; flex: 0 1 auto; width: auto; max-width: 100%; }',
+  '.hive-pages-inbox .hive-decision-actions.hive-pages-decision-actions > .hive-btn, .hive-pages-inbox .hive-pending-actions.hive-pages-pending-actions > .hive-btn { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }',
+  '.hive-pages-inbox .hive-pending-actions.hive-pages-pending-actions { flex-wrap: wrap; min-width: 0; max-width: 100%; }',
+  '.hive-pages-inbox .hive-pending-actions.hive-pages-pending-actions > .hive-input { box-sizing: border-box; min-width: 0; flex: 1 1 160px; width: auto; max-width: 100%; }',
+  '.hive-pages-board .hive-card-title, .hive-pages-inbox .hive-card-title, .hive-pages-automation .hive-card-title { overflow-wrap: anywhere; }',
+  '.hive-pages-form-summary-main { display: inline-flex; flex-direction: column; gap: 2px; vertical-align: top; min-width: 0; }',
+  '.hive-pages-form-summary-sub { font-size: 12px; font-weight: 400; color: var(--dsw-alias-label-secondary); }',
+  '.hive-pages-dirty-hint { font-size: 12px; color: var(--dsw-alias-state-warn-label); overflow-wrap: anywhere; }',
+  '.hive-pages-list-section { display: flex; flex-direction: column; gap: 10px; min-width: 0; max-width: 100%; }',
+].join('\n')
+
+    const matchesPagesQuery = (query, values) => {
+      const terms = String(query ?? '').trim().toLowerCase().split(/\s+/).filter(Boolean)
+      if (terms.length === 0) return true
+      const haystacks = values.map(value => String(value ?? '').toLowerCase())
+      return terms.every(term => haystacks.some(text => text.includes(term)))
+    }
+
+    function PagesFilterEmpty({ t, title, hint, onReset, resetLabel }) {
+      return h('div', { className: 'hive-pages-empty', role: 'status' },
+        h('p', { className: 'hive-pages-empty-title' }, title),
+        hint ? h('p', { className: 'hive-pages-empty-desc' }, hint) : null,
+        typeof onReset === 'function'
+          ? h('button', { type: 'button', className: 'hive-btn', onClick: onReset }, resetLabel ?? t('pagesClearFilters'))
+          : null)
+    }
+
     function BoardMetrics({ t, metrics, supervision = null }) {
       const occupancy = metrics.occupancy ?? {}
       const members = metrics.activeMembers ?? {}
@@ -3769,6 +3948,7 @@ window.__ModuleLoader__.load({
       const [unclaimedSpace, setUnclaimedSpace] = useState('')
       const [unclaimedRef, setUnclaimedRef] = useState('')
       const [unclaimedBusy, setUnclaimedBusy] = useState(false)
+      const [boardQuery, setBoardQuery] = useState(persistedUi?.boardQuery ?? '')
       // T43c per-row native stop/continue: one action in flight at a time, the
       // matching button is disabled while busy, and a duplicate click can
       // never send twice (the server re-checks the native queue and log).
@@ -3811,11 +3991,11 @@ window.__ModuleLoader__.load({
       // restores the exact filters, drawer selection and section expansion.
       useEffect(() => {
         writeBoardUi({
-          filterSpace, filterIteration, filterRepo, filterStatus, actionableOnly,
+          filterSpace, filterIteration, filterRepo, filterStatus, actionableOnly, boardQuery,
           drawer: { key: drawerKey, open: drawerOpen },
           closedSections: [...closedSections],
         })
-      }, [filterSpace, filterIteration, filterRepo, filterStatus, actionableOnly, drawerKey, drawerOpen, closedSections])
+      }, [filterSpace, filterIteration, filterRepo, filterStatus, actionableOnly, boardQuery, drawerKey, drawerOpen, closedSections])
       const toggleSection = useCallback((id, open) => {
         setClosedSections(previous => {
           const next = new Set(previous)
@@ -3849,9 +4029,10 @@ window.__ModuleLoader__.load({
           if (filterRepo && row.repoKey !== filterRepo) return false
           if (filterStatus && row.status !== filterStatus) return false
           if (actionableOnly && !row.actionable) return false
+          if (!matchesPagesQuery(boardQuery, [row.number, row.key, row.repoKey, row.title, row.iteration, row.spaceName])) return false
           return true
         })
-      }, [board, filterSpace, filterIteration, filterRepo, filterStatus, actionableOnly])
+      }, [board, filterSpace, filterIteration, filterRepo, filterStatus, actionableOnly, boardQuery])
       const onDiscuss = async (row) => {
         setNotice(null)
         const result = await discuss(row)
@@ -3884,7 +4065,18 @@ window.__ModuleLoader__.load({
         }
         return ordered
       }, [rows])
-      return h('div', { className: 'hive-shell' },
+      const boardFilterChips = [
+        filterSpace ? { key: 'space', label: t('filterSpace') + '：' + (spaces.find(item => item.id === filterSpace)?.name ?? filterSpace), clear: () => setFilterSpace('') } : null,
+        filterIteration ? { key: 'iteration', label: t('filterIteration') + '：' + (filterIteration === 'unassigned' ? t('notAssigned') : filterIteration), clear: () => setFilterIteration('') } : null,
+        filterRepo ? { key: 'repo', label: t('filterRepo') + '：' + filterRepo, clear: () => setFilterRepo('') } : null,
+        filterStatus ? { key: 'status', label: t('filterStatus') + '：' + t(STATUS_META[filterStatus]?.label ?? 'stPending'), clear: () => setFilterStatus('') } : null,
+        actionableOnly ? { key: 'actionable', label: t('onlyActionable'), clear: () => setActionableOnly(false) } : null,
+        boardQuery.trim() ? { key: 'query', label: boardQuery.trim(), clear: () => setBoardQuery('') } : null,
+      ].filter(Boolean)
+      const resetBoardFilters = () => {
+        setFilterSpace(''); setFilterIteration(''); setFilterRepo(''); setFilterStatus(''); setActionableOnly(false); setBoardQuery('')
+      }
+      return h('div', { className: 'hive-shell hive-pages-board' },
         h('header', { className: 'hive-header' },
           h('div', null, h('h1', { className: 'hive-title' }, t('navBoard')), h('p', { className: 'hive-subtitle' }, t('boardSubtitle'))),
           h('button', { type: 'button', className: 'hive-btn', onClick: () => load(), disabled: loading }, loading ? t('loadingBoard') : t('refresh'))),
@@ -3892,63 +4084,76 @@ window.__ModuleLoader__.load({
           actionError ? h('span', { className: 'hive-error', role: 'alert' }, `${t('actionFailed')}：${actionError}`) : h('span', { className: 'hive-cell-muted' }, actionNotice)) : null,
         error ? h('div', { className: 'hive-card' }, h('p', { className: 'hive-error', role: 'alert' }, `${t('boardError')}：${error}`), h('div', null, h('button', { type: 'button', className: 'hive-btn', onClick: () => load() }, t('retry')))) : null,
         notice ? h('p', { className: notice.tone === 'warn' ? 'hive-warn-box' : 'hive-error', role: 'alert' }, notice.text) : null,
-        board ? h('div', { className: 'hive-card hive-handoff-card' },
-          h('div', { className: 'hive-handoff-head' },
+        board ? h('details', { className: 'hive-card hive-handoff-card hive-pages-details' },
+          h('summary', null,
             h('span', { className: 'hive-label' }, t('handoffUnclaimedTitle')),
-            h('span', { className: 'hive-hint', style: { margin: 0 } }, t('handoffUnclaimedHint'))),
-          h('div', { className: 'hive-handoff-form' },
-            h('div', { className: 'hive-filter', style: { minWidth: 180 } },
-              h('label', { className: 'hive-label', htmlFor: 'hive-handoff-space' }, t('handoffUnclaimedSpace')),
-              h('select', {
-                id: 'hive-handoff-space', className: 'hive-select', value: unclaimedSpace,
-                onChange: e => setUnclaimedSpace(e.target.value),
-              },
-                h('option', { value: '' }, t('handoffUnclaimedSpacePlaceholder')),
-                (board?.spaces ?? []).map(space => h('option', { key: space.id, value: space.id }, space.name)))),
-            h('div', { className: 'hive-filter', style: { minWidth: 320, flex: 1 } },
-              h('label', { className: 'hive-label', htmlFor: 'hive-handoff-ref' }, t('handoffUnclaimedRef')),
-              h('input', {
-                id: 'hive-handoff-ref', className: 'hive-input', value: unclaimedRef,
-                placeholder: t('handoffUnclaimedRefPlaceholder'),
-                onChange: e => setUnclaimedRef(e.target.value),
-              })),
-            h('button', {
-              type: 'button', className: 'hive-btn', disabled: unclaimedBusy || !unclaimedRef.trim(),
-              onClick: () => onUnclaimed(),
-            }, unclaimedBusy ? t('saving') : t('handoffUnclaimedSubmit')))) : null,
+            h('span', { className: 'hive-hint', style: { margin: 0, fontWeight: 400 } }, t('handoffUnclaimedHint'))),
+          h('div', { className: 'hive-pages-details-body' },
+            h('div', { className: 'hive-handoff-form hive-pages-handoff-form' },
+              h('div', { className: 'hive-filter hive-pages-handoff-field' },
+                h('label', { className: 'hive-label', htmlFor: 'hive-handoff-space' }, t('handoffUnclaimedSpace')),
+                h('select', {
+                  id: 'hive-handoff-space', className: 'hive-select', value: unclaimedSpace,
+                  onChange: e => setUnclaimedSpace(e.target.value),
+                },
+                  h('option', { value: '' }, t('handoffUnclaimedSpacePlaceholder')),
+                  (board?.spaces ?? []).map(space => h('option', { key: space.id, value: space.id }, space.name)))),
+              h('div', { className: 'hive-filter hive-pages-handoff-field hive-pages-handoff-field-grow' },
+                h('label', { className: 'hive-label', htmlFor: 'hive-handoff-ref' }, t('handoffUnclaimedRef')),
+                h('input', {
+                  id: 'hive-handoff-ref', className: 'hive-input', value: unclaimedRef,
+                  placeholder: t('handoffUnclaimedRefPlaceholder'),
+                  onChange: e => setUnclaimedRef(e.target.value),
+                })),
+              h('button', {
+                type: 'button', className: 'hive-btn hive-btn-primary', disabled: unclaimedBusy || !unclaimedRef.trim(),
+                onClick: () => onUnclaimed(),
+              }, unclaimedBusy ? t('saving') : t('handoffUnclaimedSubmit'))))) : null,
         h(DiagnosisOutageBanner, { t, outage: board?.supervision?.diagnosisOutage ?? null, onOpenIssue: issueKey => { setDrawerKey(issueKey); setDrawerOpen(true) } }),
         board ? h(BoardMetrics, { t, metrics: board.metrics, supervision: board.supervision ?? null }) : null,
-        board ? h('div', { className: 'hive-card' },
-          h('div', { className: 'hive-filters' },
-            h('div', { className: 'hive-filter' },
+        board ? h('section', { className: 'hive-card hive-pages-toolbar', 'aria-label': t('filterAll') },
+          h('div', { className: 'hive-pages-filters' },
+            h('div', { className: 'hive-pages-field hive-pages-field-wide' },
+              h('label', { className: 'hive-label', htmlFor: 'hive-pages-board-search' }, t('pagesBoardSearchLabel')),
+              h('input', { id: 'hive-pages-board-search', type: 'search', className: 'hive-input', value: boardQuery, placeholder: t('pagesBoardSearchPlaceholder'), onChange: e => setBoardQuery(e.target.value) })),
+            h('div', { className: 'hive-pages-field' },
               h('label', { className: 'hive-label', htmlFor: 'hive-filter-space' }, t('filterSpace')),
               h('select', { id: 'hive-filter-space', className: 'hive-select', value: filterSpace, onChange: e => setFilterSpace(e.target.value) },
                 h('option', { value: '' }, t('filterAll')),
                 spaces.map(space => h('option', { key: space.id, value: space.id }, space.name)))),
-            h('div', { className: 'hive-filter' },
+            h('div', { className: 'hive-pages-field' },
               h('label', { className: 'hive-label', htmlFor: 'hive-filter-iteration' }, t('filterIteration')),
               h('select', { id: 'hive-filter-iteration', className: 'hive-select', value: filterIteration, onChange: e => setFilterIteration(e.target.value) },
                 h('option', { value: '' }, t('filterAll')),
                 h('option', { value: 'unassigned' }, t('notAssigned')),
                 [...new Set((board?.rows ?? []).map(row => row.iteration).filter(Boolean))].map(key => h('option', { key, value: key }, key)))),
-            h('div', { className: 'hive-filter' },
+            h('div', { className: 'hive-pages-field' },
               h('label', { className: 'hive-label', htmlFor: 'hive-filter-repo' }, t('filterRepo')),
               h('select', { id: 'hive-filter-repo', className: 'hive-select', value: filterRepo, onChange: e => setFilterRepo(e.target.value) },
                 h('option', { value: '' }, t('filterAll')),
                 repoKeys.map(key => h('option', { key, value: key }, key)))),
-            h('div', { className: 'hive-filter' },
+            h('div', { className: 'hive-pages-field' },
               h('label', { className: 'hive-label', htmlFor: 'hive-filter-status' }, t('filterStatus')),
               h('select', { id: 'hive-filter-status', className: 'hive-select', value: filterStatus, onChange: e => setFilterStatus(e.target.value) },
                 h('option', { value: '' }, t('filterAll')),
                 statuses.map(status => { const meta = STATUS_META[status] ?? { label: 'stPending' }; return h('option', { key: status, value: status }, t(meta.label)) }))),
             h('div', { className: 'hive-filter-check' },
               h('input', { id: 'hive-filter-actionable', type: 'checkbox', checked: actionableOnly, onChange: e => setActionableOnly(e.target.checked) }),
-              h('label', { className: 'hive-label', htmlFor: 'hive-filter-actionable' }, t('onlyActionable'))))) : null,
+              h('label', { className: 'hive-label', htmlFor: 'hive-filter-actionable' }, t('onlyActionable')))),
+          h('div', { className: 'hive-pages-filter-meta' },
+            h('span', { role: 'status', 'aria-live': 'polite' }, t('pagesBoardSummary').replace('{shown}', String(rows.length)).replace('{total}', String(board.rows?.length ?? 0)).replace('{filters}', String(boardFilterChips.length))),
+            boardFilterChips.length > 0 ? h('button', { type: 'button', className: 'hive-btn hive-btn-sm', onClick: resetBoardFilters }, t('pagesClearFilters')) : null),
+          boardFilterChips.length > 0 ? h('div', { className: 'hive-pages-chips' },
+            boardFilterChips.map(chip => h('button', {
+              key: chip.key, type: 'button', className: 'hive-pages-chip hive-pages-filter-chip',
+              title: t('pagesClearFilters'), 'aria-label': t('pagesClearFilters') + ': ' + chip.label, onClick: chip.clear,
+            }, chip.label + ' ×'))) : null) : null,
         !board && !error ? h('div', { className: 'hive-panel hive-empty', role: 'status' }, t('loadingBoard')) : null,
         board && rows.length > 0 ? h(IssueHive, { t, rows, onOpen: key => { setDrawerKey(key); setDrawerOpen(true) } }) : null,
-        board && rows.length === 0 ? h('div', { className: 'hive-panel hive-empty' },
-          h('p', { style: { margin: '0 0 6px', fontWeight: 600, color: 'var(--dsw-alias-label-primary)' } }, t('emptyBoard')),
-          h('p', { style: { margin: 0 } }, t('emptyBoardHint'))) : null,
+        board && rows.length === 0 && boardFilterChips.length > 0 ? h(PagesFilterEmpty, { t, title: t('pagesBoardNoMatch'), hint: t('pagesBoardNoMatchHint'), onReset: resetBoardFilters }) : null,
+        board && rows.length === 0 && boardFilterChips.length === 0 ? h('div', { className: 'hive-pages-empty' },
+          h('p', { className: 'hive-pages-empty-title' }, t('emptyBoard')),
+          h('p', { className: 'hive-pages-empty-desc' }, t('emptyBoardHint'))) : null,
         board && rows.length > 0 ? h('div', { className: 'hive-table-wrap', role: 'region', 'aria-label': t('navBoard'), tabIndex: 0 },
           h('table', { className: 'hive-table' },
             h('thead', null, h('tr', null,
@@ -4027,7 +4232,8 @@ window.__ModuleLoader__.load({
           onClose: () => setDrawerOpen(false),
           onOpenIssue: key => { setDrawerKey(key); setDrawerOpen(true) },
           onChanged: () => load(),
-        }) : null)
+        }) : null,
+        h('style', null, PAGES_SCOPED_CSS))
     }
 
     function CapabilitiesPage({ t, callRemote }) {
@@ -4161,7 +4367,7 @@ window.__ModuleLoader__.load({
       if (source.url) actions.push(h('a', { key: 'issue', className: 'hive-btn', href: source.url, target: '_blank', rel: 'noreferrer' }, t('prioOpenIssue')))
       if (source.issueKey) actions.push(h('button', { key: 'locate', type: 'button', className: 'hive-btn', onClick: () => onLocate(source.issueKey) }, t('prioLocate')))
       if (actions.length === 0) return null
-      return h('div', { className: 'hive-pending-actions' }, h('span', { className: 'hive-pending-k' }, t('prioSourceLabel')), ...actions)
+      return h('div', { className: 'hive-pending-actions hive-pages-pending-actions' }, h('span', { className: 'hive-pending-k' }, t('prioSourceLabel')), ...actions)
     }
 
     function UserPendingCard({ t, item, busy, draftReset, notice = null, onAnswer, onOpenSession, onLocate }) {
@@ -4230,9 +4436,9 @@ window.__ModuleLoader__.load({
           options.map((option, index) => h('label', { key: `${option.key}-${index}`, className: 'hive-pending-radio', htmlFor: `${groupId}-option-${index}` },
             h('input', { type: 'radio', id: `${groupId}-option-${index}`, name: `${groupId}-choice`, value: option.key, checked: choice === option.key, disabled, onChange: () => setChoice(option.key) }),
             h('span', null, option.label)))) : null,
-        canChoose ? h('div', { className: 'hive-pending-actions' },
+        canChoose ? h('div', { className: 'hive-pending-actions hive-pages-pending-actions' },
           h('button', { type: 'button', className: 'hive-btn hive-btn-primary', disabled: disabled || choice === '', onClick: () => record({ kind: 'choose', option: choice }) }, disabled ? t('actionBusy') : t('prioRecordChoose'))) : null,
-        h('div', { className: 'hive-pending-actions' },
+        h('div', { className: 'hive-pending-actions hive-pages-pending-actions' },
           h('input', { className: 'hive-input', value: note, disabled, placeholder: t('prioOpinionPlaceholder'), 'aria-label': t('prioRecordOpinion'), onChange: event => setNote(event.target.value) }),
           h('button', { type: 'button', className: 'hive-btn', disabled: disabled || note.trim() === '', onClick: () => record({ kind: 'supplement', note }) }, t('prioRecordOpinion')))) : null
       const unavailableAnswer = !item.nativeApproval && originalAvailable && item.answerable !== true
@@ -4337,14 +4543,14 @@ window.__ModuleLoader__.load({
           decisionBadgeOf(decision, t),
           event.read ? h('span', { className: 'hive-badge hive-badge-muted' }, t('decisionReadBadge')) : null,
           event.waiting ? h('span', { className: 'hive-badge hive-badge-warn' }, t('decisionWaitingFull').replace('{occupied}', String(event.waiting.occupied ?? '?')).replace('{capacity}', String(event.waiting.capacity ?? '?'))) : null),
-        h('div', { className: 'hive-decision-actions' },
+        h('div', { className: 'hive-decision-actions hive-pages-decision-actions' },
           h('button', { type: 'button', className: 'hive-btn', disabled, onClick: () => onDecide(event, { kind: 'agree' }) }, t('decisionAgree')),
           h('button', { type: 'button', className: 'hive-btn', disabled, onClick: () => onDecide(event, { kind: 'reject' }) }, t('decisionReject')),
           options.length > 0 ? h('select', { className: 'hive-select', value: choice, 'aria-label': t('decisionChoosePlaceholder'), onChange: e => setChoice(e.target.value) },
             options.map(option => h('option', { key: option.key, value: option.key }, option.label))) : null,
           options.length > 0 ? h('button', { type: 'button', className: 'hive-btn', disabled, onClick: () => onDecide(event, { kind: 'choose', option: choice }) }, t('decisionChoose')) : null,
           h('button', { type: 'button', className: 'hive-btn', disabled, onClick: () => onRead(event) }, t('decisionRead'))),
-        h('div', { className: 'hive-decision-actions' },
+        h('div', { className: 'hive-decision-actions hive-pages-decision-actions' },
           h('input', { className: 'hive-input', value: note, placeholder: t('decisionSupplementPlaceholder'), 'aria-label': t('decisionSupplement'), onChange: e => setNote(e.target.value) }),
           h('button', { type: 'button', className: 'hive-btn', disabled: disabled || note.trim() === '', onClick: async () => { if (await onDecide(event, { kind: 'supplement', note })) setNote('') } }, t('decisionRecord'))),
         decision?.note ? h('p', { className: 'hive-hint', style: { margin: 0 } }, `${t('decisionSupplement')}：${decision.note}`) : null,
@@ -4357,7 +4563,7 @@ window.__ModuleLoader__.load({
             entry.note ? h('span', { className: 'hive-cell-text' }, entry.note) : null)))) : null,
         h('p', { className: 'hive-hint', style: { margin: 0 } }, t('decisionHint')),
         h('p', { className: 'hive-hint', style: { margin: 0 } }, t('decisionNoTimeout'))) : null
-      const locationBox = h('div', { className: 'hive-decision-actions' },
+      const locationBox = h('div', { className: 'hive-decision-actions hive-pages-decision-actions' },
         event.sessionId ? h('button', { type: 'button', className: 'hive-btn', disabled, onClick: () => onOpenSession(event.sessionId) }, t('decisionOpenSession')) : null,
         event.url ? h('a', { className: 'hive-btn', href: event.url, target: '_blank', rel: 'noreferrer' }, t('decisionOpenIssue')) : null,
         h('button', { type: 'button', className: 'hive-btn', disabled, onClick: () => onDiscuss(event) }, t('decisionDiscuss')),
@@ -4430,10 +4636,13 @@ window.__ModuleLoader__.load({
         notice ? h('p', { className: notice.tone === 'warn' ? 'hive-warn-box' : 'hive-error', role: 'alert' }, notice.message) : null)
     }
 
-    function TimelineCard({ t, timeline, entries, onLocate, onMarkRead, readBusy, onDecide, onRead, onDiscuss, onOpenSession, busy }) {
+    function TimelineCard({ t, timeline, entries, onLocate, onMarkRead, readBusy, onDecide, onRead, onDiscuss, onOpenSession, busy, toggleSignal = null }) {
       const [open, setOpen] = useState(Boolean(timeline.materialUnread))
       // 新变化到达时展开该时间线；已读后不强制收起用户手动展开的内容。
       useEffect(() => { if (timeline.materialUnread) setOpen(true) }, [timeline.materialUnread])
+      useEffect(() => {
+        if (toggleSignal && toggleSignal.seq > 0 && toggleSignal.expand !== null) setOpen(toggleSignal.expand)
+      }, [toggleSignal])
       const reason = timeline.changeReason ? t(REASON_LABEL[timeline.changeReason] ?? 'reasonMaterial') : null
       const unread = timeline.materialUnread || (timeline.unread && timeline.read === null)
       return h('section', { className: 'hive-timeline', 'data-hive-timeline': timeline.issueKey, 'data-hive-latest-at': timeline.latestAt ?? '', 'data-hive-unread': timeline.materialUnread ? 'true' : 'false' },
@@ -4502,6 +4711,9 @@ window.__ModuleLoader__.load({
         return () => { cancelled = true }
       }, [callRemote, readPriority])
       const [readBusy, setReadBusy] = useState(null)
+      const [inboxQuery, setInboxQuery] = useState('')
+      const [unreadOnly, setUnreadOnly] = useState(false)
+      const [toggleSignal, setToggleSignal] = useState({ expand: null, seq: 0 })
       const refresh = async () => {
         const [next, priorityResult] = await Promise.all([callRemote('inbox', {}), readPriority()])
         setInbox(next)
@@ -4583,7 +4795,25 @@ window.__ModuleLoader__.load({
       }, [inbox, filter, priority])
       // #139: ordinary timed reminders live on the same inbox page, but never
       // enter issue timelines or business decisions. All and System show them.
-      const notifications = useMemo(() => (filter === 'all' || filter === 'system') ? (inbox?.notifications ?? []) : [], [inbox, filter])
+      const notifications = useMemo(() => (filter === 'all' || filter === 'system')
+        ? (inbox?.notifications ?? []).filter(item => matchesPagesQuery(inboxQuery, [item.title, item.message, item.targetSessionId]))
+        : [], [inbox, filter, inboxQuery])
+      const visibleTimelines = useMemo(() => {
+        if (!unreadOnly && !inboxQuery.trim()) return timelines
+        return timelines.map(item => {
+          if (item.event) {
+            const event = item.event
+            if (unreadOnly && event.read) return null
+            return matchesPagesQuery(inboxQuery, [event.issueKey, event.title, event.number, event.type]) ? item : null
+          }
+          const entries = item.entries.filter(entry =>
+            (!unreadOnly || !entry.read || item.timeline.materialUnread) &&
+            matchesPagesQuery(inboxQuery, [entry.issueKey, entry.title, entry.number, entry.type, item.timeline.title]))
+          return entries.length > 0 ? { ...item, entries } : null
+        }).filter(Boolean)
+      }, [timelines, unreadOnly, inboxQuery])
+      const inboxHasFilters = unreadOnly || inboxQuery.trim() !== '' || filter !== 'all'
+      const resetInboxViewFilters = () => { setInboxQuery(''); setUnreadOnly(false); setFilter('all') }
       const markRead = useCallback(async timeline => {
         setReadBusy(timeline.issueKey)
         try {
@@ -4609,7 +4839,7 @@ window.__ModuleLoader__.load({
         }
       }
       const needsAttention = summary ? (summary.pending ?? 0) + (summary.unverified ?? 0) + (summary.unavailable ?? 0) + (summary.unsupported ?? 0) : 0
-      return h('div', { className: 'hive-shell' },
+      return h('div', { className: 'hive-shell hive-pages-inbox' },
         h('header', { className: 'hive-header' },
           h('div', null, h('h1', { className: 'hive-title' }, t('inboxTitle')), h('p', { className: 'hive-subtitle' }, t('inboxSubtitle'))),
           h('button', { type: 'button', className: 'hive-btn', onClick: () => load(), disabled: loading }, loading ? t('loadingInbox') : t('refresh'))),
@@ -4650,11 +4880,23 @@ window.__ModuleLoader__.load({
             notice: draftNotices[item.id] ?? null,
             onPrepare, onOpen: openSession, onCopy,
           })))) : null,
-        inbox ? h('div', { className: 'hive-inbox-filters', role: 'group', 'aria-label': t('inboxTitle') },
-          INBOX_FILTERS.map(([id, labelKey]) => h('button', {
-            key: id, type: 'button', id: `hive-filter-${id}`, className: 'hive-filter-tab', 'aria-pressed': filter === id,
-            onClick: () => setFilter(id),
-          }, t(labelKey), h('span', { className: 'hive-count' }, String(inbox.filters[id === 'all' ? 'all' : id] ?? 0))))) : null,
+        inbox ? h('section', { className: 'hive-card hive-pages-toolbar', 'aria-label': t('inboxTitle') },
+          h('div', { className: 'hive-inbox-filters', role: 'group', 'aria-label': t('inboxTitle') },
+            INBOX_FILTERS.map(([id, labelKey]) => h('button', {
+              key: id, type: 'button', id: `hive-filter-${id}`, className: 'hive-filter-tab', 'aria-pressed': filter === id,
+              onClick: () => setFilter(id),
+            }, t(labelKey), h('span', { className: 'hive-count' }, String(inbox.filters[id === 'all' ? 'all' : id] ?? 0))))),
+          h('div', { className: 'hive-pages-filter-meta' },
+            h('div', { className: 'hive-pages-field', style: { flex: '1 1 240px' } },
+              h('label', { className: 'hive-visually-hidden', htmlFor: 'hive-pages-inbox-search' }, t('pagesInboxSearchLabel')),
+              h('input', { id: 'hive-pages-inbox-search', type: 'search', className: 'hive-input', value: inboxQuery, placeholder: t('pagesInboxSearchPlaceholder'), onChange: e => setInboxQuery(e.target.value) })),
+            h('div', { className: 'hive-filter-check' },
+              h('input', { id: 'hive-pages-inbox-unread', type: 'checkbox', checked: unreadOnly, onChange: e => setUnreadOnly(e.target.checked) }),
+              h('label', { className: 'hive-label', htmlFor: 'hive-pages-inbox-unread' }, t('pagesInboxUnreadOnly'))),
+            h('div', { className: 'hive-pages-actions' },
+              h('button', { type: 'button', className: 'hive-btn hive-btn-sm', onClick: () => setToggleSignal(prev => ({ expand: true, seq: prev.seq + 1 })) }, t('pagesInboxExpandAll')),
+              h('button', { type: 'button', className: 'hive-btn hive-btn-sm', onClick: () => setToggleSignal(prev => ({ expand: false, seq: prev.seq + 1 })) }, t('pagesInboxCollapseAll')),
+              (inboxQuery.trim() || unreadOnly) ? h('button', { type: 'button', className: 'hive-btn hive-btn-sm', onClick: resetInboxViewFilters }, t('pagesClearFilters')) : null))) : null,
         notifications.length > 0 ? h('section', { className: 'hive-card', 'aria-label': t('reminderRuleDeliveriesTitle') },
           h('div', { className: 'hive-card-head' },
             h('h2', { className: 'hive-card-title' }, t('reminderRuleDeliveriesTitle')),
@@ -4682,15 +4924,19 @@ window.__ModuleLoader__.load({
               item.work?.error ? h('span', { className: 'hive-cell-sub' }, item.work.error) : null,
               item.mode !== 'wake' && item.notice?.error ? h('span', { className: 'hive-cell-sub' }, item.notice.error) : null))))) : null,
         !inbox && !error ? h('div', { className: 'hive-panel hive-empty', role: 'status' }, t('loadingInbox')) : null,
-        inbox && timelines.length === 0 && notifications.length === 0 ? h('div', { className: 'hive-panel hive-empty' },
-          h('p', { style: { margin: '0 0 6px', fontWeight: 600, color: 'var(--dsw-alias-label-primary)' } }, t('emptyInbox')),
-          h('p', { style: { margin: 0 } }, t('emptyInboxHint'))) : null,
-        inbox && timelines.length > 0 ? h('div', { className: 'hive-timeline-list' },
-          h('p', { className: 'hive-hint', style: { margin: 0 } }, `${t('filterAll')}：${timelines.reduce((sum, item) => sum + (item.entries ? item.entries.length : 1), 0)} · ${timelines.length} ${t('timelineEvents')}`),
-          timelines.map(item => item.event
+        inbox && visibleTimelines.length === 0 && notifications.length === 0 && inboxHasFilters ? h(PagesFilterEmpty, {
+          t, title: t('pagesInboxNoMatch'), hint: t('pagesInboxNoMatchHint'), onReset: resetInboxViewFilters,
+        }) : null,
+        inbox && visibleTimelines.length === 0 && notifications.length === 0 && !inboxHasFilters ? h('div', { className: 'hive-pages-empty' },
+          h('p', { className: 'hive-pages-empty-title' }, t('emptyInbox')),
+          h('p', { className: 'hive-pages-empty-desc' }, t('emptyInboxHint'))) : null,
+        inbox && visibleTimelines.length > 0 ? h('div', { className: 'hive-timeline-list' },
+          h('p', { className: 'hive-hint hive-pages-filter-meta', role: 'status', 'aria-live': 'polite', style: { margin: 0 } }, t('pagesInboxSummary').replace('{shown}', String(visibleTimelines.length)).replace('{lane}', t(INBOX_FILTERS.find(([id]) => id === filter)?.[1] ?? 'filterAll')) + ' · ' + visibleTimelines.reduce((sum, item) => sum + (item.entries ? item.entries.length : 1), 0) + ' ' + t('timelineEvents')),
+          visibleTimelines.map(item => item.event
             ? h(InboxEventRow, { key: 'pending:' + item.event.id, t, event: item.event, onLocate: locateTask, onDecide: decide, onRead: markItemRead, onDiscuss: discussEvent, onOpenSession: openSession, busy })
-            : h(TimelineCard, { key: item.timeline.issueKey, t, timeline: item.timeline, entries: item.entries, onLocate: locateTask, onMarkRead: markRead, readBusy: readBusy === item.timeline.issueKey, onDecide: decide, onRead: markItemRead, onDiscuss: discussEvent, onOpenSession: openSession, busy }))) : null,
-        needsAttention > 0 ? h('span', { className: 'hive-visually-hidden', role: 'status' }, `${t('notifyPending')} ${needsAttention}`) : null)
+            : h(TimelineCard, { key: item.timeline.issueKey, t, timeline: item.timeline, entries: item.entries, onLocate: locateTask, onMarkRead: markRead, readBusy: readBusy === item.timeline.issueKey, onDecide: decide, onRead: markItemRead, onDiscuss: discussEvent, onOpenSession: openSession, busy, toggleSignal }))) : null,
+        needsAttention > 0 ? h('span', { className: 'hive-visually-hidden', role: 'status' }, `${t('notifyPending')} ${needsAttention}`) : null,
+        h('style', null, PAGES_SCOPED_CSS))
     }
 
     const RULE_NOTICE_LABEL = {
@@ -4779,6 +5025,13 @@ window.__ModuleLoader__.load({
       const [selectedRecipient, setRecipient] = useState('')
       const [receiverRepo, setReceiverRepo] = useState('')
       const [receiverTicket, setReceiverTicket] = useState('')
+      // Appended after pre-existing useState hooks to preserve positional test harnesses.
+      const [eventFormOpen, setEventFormOpen] = useState(() => Boolean(eventEditingId))
+      const [timedFormOpen, setTimedFormOpen] = useState(() => Boolean(editingId))
+      const [eventRuleFilter, setEventRuleFilter] = useState('all')
+      const [eventRuleQuery, setEventRuleQuery] = useState('')
+      const [timedRuleFilter, setTimedRuleFilter] = useState('all')
+      const [timedRuleQuery, setTimedRuleQuery] = useState('')
       const recipient = selectedRecipient || (eventDeliveryMode === 'wake' ? 'session' : 'manager')
       const receiverId = useId(), receiverRepoId = useId(), receiverTicketId = useId()
       const titleId = useId()
@@ -4823,6 +5076,15 @@ window.__ModuleLoader__.load({
         setWakeTargetKind(rule.targetKind === 'role' ? 'role' : 'session')
         setTargetRole(rule.targetRole ?? 'manager'); setTargetRepoKey(rule.targetRepoKey ?? ''); setTargetTicket(rule.targetTicket ?? '')
         setNotice(null); setConfirmDeleteId(null)
+        setTimedFormOpen(true)
+        scrollToAutomationNode(titleId + '-form-section')
+      }
+      const scrollToAutomationNode = id => {
+        if (typeof document === 'undefined' || typeof setTimeout !== 'function') return
+        setTimeout(() => {
+          const node = document.getElementById(id)
+          if (node && typeof node.scrollIntoView === 'function') node.scrollIntoView({ block: 'start', behavior: 'auto' })
+        }, 0)
       }
       const resetEventForm = () => {
         setEventEditingId(null); setEventTitle(''); setEventMessage(''); setEventTypes(['comment'])
@@ -4837,6 +5099,8 @@ window.__ModuleLoader__.load({
         setEventPrompt(rule.prompt ?? ''); setEventTargetSessionId(rule.targetSessionId ?? '')
         setNotice(null); setEventConfirmDeleteId(null)
         setRecipient(rule.targetKind ?? ''); setReceiverRepo(rule.targetRepoKey ?? ''); setReceiverTicket(rule.targetTicket ?? '')
+        setEventFormOpen(true)
+        scrollToAutomationNode(titleId + '-event-form-section')
       }
       const changeEventSpace = value => {
         setEventSpaceId(value); setReceiverRepo(''); setReceiverTicket(''); setEventTargetSessionId('')
@@ -4982,9 +5246,27 @@ window.__ModuleLoader__.load({
       const deliveries = [...(snapshot?.deliveries ?? []), ...(snapshot?.eventDeliveries ?? [])]
         .sort((a, b) => String(b.scheduledAt ?? '').localeCompare(String(a.scheduledAt ?? '')) || String(b.id).localeCompare(String(a.id)))
         .slice(0, 30)
+      const spaceNameOf = id => allSpaces.find(space => space.id === id)?.name ?? id
+      const filteredEventRules = eventRules.filter(rule => {
+        if (eventRuleFilter === 'active' && !rule.enabled) return false
+        if (eventRuleFilter === 'inactive' && rule.enabled) return false
+        return matchesPagesQuery(eventRuleQuery, [rule.title, rule.message, rule.issueKey, spaceNameOf(rule.spaceId), kindTextOf(rule)])
+      })
+      const filteredTimedRules = rules.filter(rule => {
+        const completed = rule.kind === 'once' && Boolean(rule.completedAt)
+        if (timedRuleFilter === 'active' && (!rule.enabled || completed)) return false
+        if (timedRuleFilter === 'inactive' && (rule.enabled || completed)) return false
+        return matchesPagesQuery(timedRuleQuery, [rule.title, rule.message, rule.targetSessionId, rule.spaceId ? spaceNameOf(rule.spaceId) : ''])
+      })
+      const eventDraftDirty = Boolean(eventEditingId || eventTitle.trim() || eventMessage.trim())
+      const timedDraftDirty = Boolean(editingId || title.trim() || message.trim())
+      const resetEventRuleFilters = () => { setEventRuleFilter('all'); setEventRuleQuery('') }
+      const resetTimedRuleFilters = () => { setTimedRuleFilter('all'); setTimedRuleQuery('') }
+      const openNewEventForm = () => { resetEventForm(); setEventFormOpen(true); scrollToAutomationNode(titleId + '-event-form-section') }
+      const openNewTimedForm = () => { resetForm(); setTimedFormOpen(true); scrollToAutomationNode(titleId + '-form-section') }
       const summary = snapshot?.summary ?? null
       const eventSummary = snapshot?.eventSummary ?? null
-      return h('div', { className: 'hive-shell' },
+      return h('div', { className: 'hive-shell hive-pages-automation' },
         h('header', { className: 'hive-header' },
           h('div', null, h('h1', { className: 'hive-title' }, t('automationTitle')), h('p', { className: 'hive-subtitle' }, t('automationSubtitle'))),
           h('button', { type: 'button', className: 'hive-btn', onClick: () => load(), disabled: busy !== null }, t('reminderRuleRefresh'))),
@@ -4992,8 +5274,21 @@ window.__ModuleLoader__.load({
         summary ? h('p', { className: 'hive-hint', style: { margin: 0 } }, t('reminderRuleCount').replace('{active}', String(summary.active ?? 0)).replace('{total}', String(summary.rules ?? 0)).replace('{delivered}', String(summary.delivered ?? 0)) + ' · ' + t('reminderRuleNoActivityHint')) : null,
         notice ? h('p', { className: notice.tone === 'error' ? 'hive-error' : 'hive-hint', role: notice.tone === 'error' ? 'alert' : 'status', style: { margin: 0 } }, notice.text) : null,
         eventSummary ? h('p', { className: 'hive-hint', style: { margin: 0 } }, t('eventRuleCount').replace('{active}', String(eventSummary.active ?? 0)).replace('{total}', String(eventSummary.rules ?? 0)).replace('{delivered}', String(eventSummary.deliveries ?? 0)) + ' · ' + t('eventRuleNoActivityHint')) : null,
-        h('section', { className: 'hive-card', 'aria-labelledby': titleId + '-event-form' },
-          h('h2', { className: 'hive-card-title', id: titleId + '-event-form' }, eventEditingId ? t('eventRuleEditTitle') : t('eventRuleNew')),
+        h('div', { className: 'hive-card hive-pages-toolbar', role: 'navigation', 'aria-label': t('pagesJumpLabel') },
+          h('div', { className: 'hive-pages-actions' },
+            h('button', { type: 'button', className: 'hive-btn hive-btn-sm', onClick: () => scrollToAutomationNode(titleId + '-event-list-section') }, t('eventRuleRulesTitle')),
+            h('button', { type: 'button', className: 'hive-btn hive-btn-sm', onClick: () => scrollToAutomationNode(titleId + '-timed-list-section') }, t('reminderRuleRulesTitle')),
+            h('button', { type: 'button', className: 'hive-btn hive-btn-sm', onClick: () => scrollToAutomationNode(titleId + '-deliveries-section') }, t('reminderRuleDeliveriesTitle'))),
+          h('div', { className: 'hive-pages-actions' },
+            h('span', { className: 'hive-hint' }, t('pagesQuickCreate') + '：'),
+            h('button', { type: 'button', className: 'hive-btn hive-btn-sm hive-btn-primary', onClick: openNewEventForm }, '+ ' + t('eventRuleNew')),
+            h('button', { type: 'button', className: 'hive-btn hive-btn-sm hive-btn-primary', onClick: openNewTimedForm }, '+ ' + t('reminderRuleNew')))),
+        h('details', { id: titleId + '-event-form-section', className: 'hive-card hive-pages-form', open: eventFormOpen, onToggle: event => { if (event.currentTarget.open !== eventFormOpen) setEventFormOpen(event.currentTarget.open) } },
+          h('summary', { className: 'hive-pages-form-summary' },
+            h('span', { className: 'hive-pages-form-summary-main' },
+              h('span', { className: 'hive-card-title', id: titleId + '-event-form' }, eventEditingId ? t('eventRuleEditTitle') : t('eventRuleNew')),
+              h('span', { className: 'hive-pages-form-summary-sub' }, t('pagesEventFormSummary')),
+              eventDraftDirty ? h('span', { className: 'hive-badge hive-badge-info' }, t('pagesDraftBadge')) : null)),
           h('p', { className: 'hive-hint', style: { margin: 0 } }, t('eventRuleHint')),
           h('form', { className: 'hive-form', onSubmit: submitEvent },
             h('div', { className: 'hive-field' },
@@ -5054,15 +5349,29 @@ window.__ModuleLoader__.load({
             h('div', { className: 'hive-actions' },
               h('button', { type: 'submit', className: 'hive-btn hive-btn-primary', disabled: busy !== null }, busy === 'save-event' ? t('saving') : (eventEditingId ? t('eventRuleUpdateSubmit') : t('eventRuleSubmit'))),
               eventEditingId ? h('button', { type: 'button', className: 'hive-btn', onClick: resetEventForm, disabled: busy !== null }, t('reminderRuleCancelEdit')) : null))),
-        h('section', { 'aria-label': t('eventRuleRulesTitle') },
+        h('section', { id: titleId + '-event-list-section', className: 'hive-pages-list-section', 'aria-label': t('eventRuleRulesTitle') },
           h('div', { className: 'hive-card-head' },
             h('h2', { className: 'hive-card-title' }, t('eventRuleRulesTitle')),
             h('div', { className: 'hive-actions' },
               h('span', { className: 'hive-badge hive-badge-info' }, String(eventSummary?.active ?? 0) + ' / ' + String(eventSummary?.rules ?? eventRules.length)),
-              snapshot && eventRules.length > 0 ? h('button', { type: 'button', className: 'hive-btn hive-btn-sm', onClick: resetEventForm }, t('eventRuleNew')) : null)),
+              snapshot && eventRules.length > 0 ? h('button', { type: 'button', className: 'hive-btn hive-btn-sm', onClick: openNewEventForm }, t('eventRuleNew')) : null)),
           !snapshot && !error ? h('p', { className: 'hive-hint', role: 'status' }, t('eventRuleLoading')) : null,
-          snapshot && eventRules.length === 0 ? h('div', { className: 'hive-card' }, h('p', { style: { margin: '0 0 4px', fontWeight: 600 } }, t('eventRuleEmpty')), h('p', { className: 'hive-hint', style: { margin: 0 } }, t('eventRuleEmptyHint'))) : null,
-          eventRules.length > 0 ? h('div', { className: 'hive-form' }, eventRules.map(rule => {
+          eventRules.length > 0 ? h('div', { className: 'hive-card hive-pages-toolbar hive-pages-filter-meta' },
+            h('div', { className: 'hive-pages-segments', role: 'group', 'aria-label': t('pagesRuleStatusFilterLabel') },
+              [['all', t('filterAll')], ['active', t('reminderRuleActive')], ['inactive', t('reminderRuleInactive')]].map(([id, label]) =>
+                h('button', { key: id, type: 'button', className: 'hive-btn hive-btn-sm' + (eventRuleFilter === id ? ' hive-btn-primary' : ''), 'aria-pressed': eventRuleFilter === id, onClick: () => setEventRuleFilter(id) }, label))),
+            h('div', { className: 'hive-pages-field', style: { flex: '1 1 220px' } },
+              h('label', { className: 'hive-visually-hidden', htmlFor: titleId + '-event-search' }, t('pagesRuleSearchLabel')),
+              h('input', { id: titleId + '-event-search', type: 'search', className: 'hive-input', value: eventRuleQuery, placeholder: t('pagesRuleSearchPlaceholder'), onChange: event => setEventRuleQuery(event.target.value) })),
+            h('span', { className: 'hive-pages-filter-meta', role: 'status', 'aria-live': 'polite' }, t('pagesRulesSummary').replace('{shown}', String(filteredEventRules.length)).replace('{total}', String(eventRules.length)))) : null,
+          snapshot && eventRules.length === 0 ? h('div', { className: 'hive-pages-empty' },
+            h('p', { className: 'hive-pages-empty-title' }, t('eventRuleEmpty')),
+            h('p', { className: 'hive-pages-empty-desc' }, t('eventRuleEmptyHint')),
+            h('button', { type: 'button', className: 'hive-btn hive-btn-primary', onClick: openNewEventForm }, t('eventRuleNew'))) : null,
+          snapshot && eventRules.length > 0 && filteredEventRules.length === 0
+            ? h(PagesFilterEmpty, { t, title: t('pagesRuleNoMatch'), hint: t('pagesRuleNoMatchHint'), onReset: resetEventRuleFilters, resetLabel: t('pagesClearFilters') })
+            : null,
+          filteredEventRules.length > 0 ? h('div', { className: 'hive-form' }, filteredEventRules.map(rule => {
             const rowBusy = busy === rule.id
             return h('article', { key: rule.id, className: 'hive-card', 'data-hive-event-rule': rule.id },
               h('div', { className: 'hive-card-head' },
@@ -5088,8 +5397,12 @@ window.__ModuleLoader__.load({
                   : h('button', { type: 'button', className: 'hive-btn hive-btn-sm', disabled: rowBusy, onClick: () => setEventConfirmDeleteId(rule.id) }, t('eventRuleDelete'))),
               eventConfirmDeleteId === rule.id ? h('p', { className: 'hive-hint', style: { margin: 0 } }, t('eventRuleDeleteHint')) : null)
           })) : null),
-        h('section', { className: 'hive-card', 'aria-labelledby': titleId + '-form' },
-          h('h2', { className: 'hive-card-title', id: titleId + '-form' }, editingId ? t('reminderRuleEditTitle') : t('reminderRuleNew')),
+        h('details', { id: titleId + '-form-section', className: 'hive-card hive-pages-form', open: timedFormOpen, onToggle: event => { if (event.currentTarget.open !== timedFormOpen) setTimedFormOpen(event.currentTarget.open) } },
+          h('summary', { className: 'hive-pages-form-summary' },
+            h('span', { className: 'hive-pages-form-summary-main' },
+              h('span', { className: 'hive-card-title', id: titleId + '-form' }, editingId ? t('reminderRuleEditTitle') : t('reminderRuleNew')),
+              h('span', { className: 'hive-pages-form-summary-sub' }, t('pagesTimedFormSummary')),
+              timedDraftDirty ? h('span', { className: 'hive-badge hive-badge-info' }, t('pagesDraftBadge')) : null)),
           h('form', { className: 'hive-form', onSubmit: submit },
             h('div', { className: 'hive-field' },
               h('label', { className: 'hive-label', htmlFor: titleId }, t('reminderRuleTitle')),
@@ -5165,15 +5478,29 @@ window.__ModuleLoader__.load({
             h('div', { className: 'hive-actions' },
               h('button', { type: 'submit', className: 'hive-btn hive-btn-primary', disabled: busy !== null }, busy === 'save' ? t('saving') : (editingId ? t('reminderRuleUpdateSubmit') : t('reminderRuleSubmit'))),
               editingId ? h('button', { type: 'button', className: 'hive-btn', onClick: resetForm, disabled: busy !== null }, t('reminderRuleCancelEdit')) : null))),
-        h('section', { 'aria-label': t('reminderRuleRulesTitle') },
+        h('section', { id: titleId + '-timed-list-section', className: 'hive-pages-list-section', 'aria-label': t('reminderRuleRulesTitle') },
           h('div', { className: 'hive-card-head' },
             h('h2', { className: 'hive-card-title' }, t('reminderRuleRulesTitle')),
             h('div', { className: 'hive-actions' },
               h('span', { className: 'hive-badge hive-badge-info' }, String(summary?.active ?? 0) + ' / ' + String(summary?.rules ?? rules.length)),
-              snapshot && rules.length > 0 ? h('button', { type: 'button', className: 'hive-btn hive-btn-sm', onClick: resetForm }, t('reminderRuleNew')) : null)),
+              snapshot && rules.length > 0 ? h('button', { type: 'button', className: 'hive-btn hive-btn-sm', onClick: openNewTimedForm }, t('reminderRuleNew')) : null)),
           !snapshot && !error ? h('p', { className: 'hive-hint', role: 'status' }, t('reminderRuleLoading')) : null,
-          snapshot && rules.length === 0 ? h('div', { className: 'hive-card' }, h('p', { style: { margin: '0 0 4px', fontWeight: 600 } }, t('reminderRuleEmpty')), h('p', { className: 'hive-hint', style: { margin: 0 } }, t('reminderRuleEmptyHint'))) : null,
-          rules.length > 0 ? h('div', { className: 'hive-form' }, rules.map(rule => {
+          rules.length > 0 ? h('div', { className: 'hive-card hive-pages-toolbar hive-pages-filter-meta' },
+            h('div', { className: 'hive-pages-segments', role: 'group', 'aria-label': t('pagesRuleStatusFilterLabel') },
+              [['all', t('filterAll')], ['active', t('reminderRuleActive')], ['inactive', t('reminderRuleInactive')]].map(([id, label]) =>
+                h('button', { key: id, type: 'button', className: 'hive-btn hive-btn-sm' + (timedRuleFilter === id ? ' hive-btn-primary' : ''), 'aria-pressed': timedRuleFilter === id, onClick: () => setTimedRuleFilter(id) }, label))),
+            h('div', { className: 'hive-pages-field', style: { flex: '1 1 220px' } },
+              h('label', { className: 'hive-visually-hidden', htmlFor: titleId + '-timed-search' }, t('pagesRuleSearchLabel')),
+              h('input', { id: titleId + '-timed-search', type: 'search', className: 'hive-input', value: timedRuleQuery, placeholder: t('pagesRuleSearchPlaceholder'), onChange: event => setTimedRuleQuery(event.target.value) })),
+            h('span', { className: 'hive-pages-filter-meta', role: 'status', 'aria-live': 'polite' }, t('pagesRulesSummary').replace('{shown}', String(filteredTimedRules.length)).replace('{total}', String(rules.length)))) : null,
+          snapshot && rules.length === 0 ? h('div', { className: 'hive-pages-empty' },
+            h('p', { className: 'hive-pages-empty-title' }, t('reminderRuleEmpty')),
+            h('p', { className: 'hive-pages-empty-desc' }, t('reminderRuleEmptyHint')),
+            h('button', { type: 'button', className: 'hive-btn hive-btn-primary', onClick: openNewTimedForm }, t('reminderRuleNew'))) : null,
+          snapshot && rules.length > 0 && filteredTimedRules.length === 0
+            ? h(PagesFilterEmpty, { t, title: t('pagesRuleNoMatch'), hint: t('pagesRuleNoMatchHint'), onReset: resetTimedRuleFilters, resetLabel: t('pagesClearFilters') })
+            : null,
+          filteredTimedRules.length > 0 ? h('div', { className: 'hive-form' }, filteredTimedRules.map(rule => {
             const completed = rule.kind === 'once' && rule.completedAt
             const rowBusy = busy === rule.id
             const wakeMode = rule.mode === 'wake'
@@ -5204,7 +5531,7 @@ window.__ModuleLoader__.load({
                   : h('button', { type: 'button', className: 'hive-btn hive-btn-sm', disabled: rowBusy, onClick: () => setConfirmDeleteId(rule.id) }, t('reminderRuleDelete'))),
               confirmDeleteId === rule.id ? h('p', { className: 'hive-hint', style: { margin: 0 } }, t('reminderRuleDeleteHint')) : null)
           })) : null),
-        h('section', { className: 'hive-card', 'aria-label': t('reminderRuleDeliveriesTitle') },
+        h('section', { id: titleId + '-deliveries-section', className: 'hive-card', 'aria-label': t('reminderRuleDeliveriesTitle') },
           h('div', { className: 'hive-card-head' },
             h('h2', { className: 'hive-card-title' }, t('reminderRuleDeliveriesTitle')),
             h('span', { className: 'hive-badge hive-badge-ok' }, t('reminderRuleDeliveryInbox') + ' ' + String(deliveries.length))),
@@ -5230,7 +5557,8 @@ window.__ModuleLoader__.load({
               item.deliveryMode === 'wake' ? h('span', { className: ruleWorkTone(item.work?.status) }, t('eventRuleWorkTag') + ' · ' + t(RULE_WORK_LABEL[item.work?.status] ?? 'eventRuleWorkNotStarted')) : null,
               item.deliveryMode === 'wake' ? h('span', { className: 'hive-cell-sub' }, t('eventRuleWakeTargetMeta') + ' · ' + (item.targetSessionId ?? '—')) : null,
               item.work?.error ? h('span', { className: 'hive-cell-sub' }, item.work.error) : null,
-              item.mode !== 'wake' && item.notice?.error ? h('span', { className: 'hive-cell-sub' }, item.notice.error) : null))))))
+              item.mode !== 'wake' && item.notice?.error ? h('span', { className: 'hive-cell-sub' }, item.notice.error) : null))))),
+        h('style', null, PAGES_SCOPED_CSS))
     }
 
     const CAPACITY_PRESETS = [1, 2, 4, 8]
@@ -5804,6 +6132,8 @@ window.__ModuleLoader__.load({
       const [targetsError, setTargetsError] = useState(null)
       const [targetBusy, setTargetBusy] = useState(null)
       const [targetReceipt, setTargetReceipt] = useState(null)
+      const [targetQuery, setTargetQuery] = useState('')
+      const [targetFilter, setTargetFilter] = useState('all')
       const rawToken = useRef(0)
       useEffect(() => {
         let cancelled = false
@@ -5849,6 +6179,12 @@ window.__ModuleLoader__.load({
         setRaw(null)
         setRawError(null)
         setReceipt(null)
+        if (typeof setTimeout === 'function' && typeof document !== 'undefined') {
+          setTimeout(() => {
+            const panel = document.querySelector('[data-inspection-detail]')
+            if (panel && typeof panel.scrollIntoView === 'function') panel.scrollIntoView({ block: 'start', behavior: 'auto' })
+          }, 0)
+        }
         if (!record?.sessionId) { setRawState('idle'); return }
         setRawState('loading')
         callRemote('inspectionSession', { input: { id: record.id } }).then(value => {
@@ -5924,13 +6260,27 @@ window.__ModuleLoader__.load({
       const spaces = Array.isArray(snapshot?.spaces) ? snapshot.spaces : []
       const records = Array.isArray(snapshot?.records) ? snapshot.records : []
       const targetRows = Array.isArray(targets?.targets) ? targets.targets : []
+      const activeTargetCount = targetRows.filter(target => !target.paused).length
+      const pausedTargetCount = targetRows.length - activeTargetCount
+      const filteredTargets = targetRows.filter(target => {
+        if (targetFilter === 'active' && target.paused) return false
+        if (targetFilter === 'paused' && !target.paused) return false
+        return matchesPagesQuery(targetQuery, [target.issueKey, target.spaceName, target.reason, target.state])
+      })
+      const resetTargetFilters = () => { setTargetQuery(''); setTargetFilter('all') }
+      const filterHistoryByTarget = target => {
+        setKeyword(target.issueKey)
+        setAppliedKeyword(target.issueKey)
+        setOffset(0)
+      }
+      const hasHistoryFilters = Boolean(spaceId || status || role || appliedKeyword)
       const total = Number.isFinite(snapshot?.total) ? snapshot.total : 0
       const pages = Math.max(1, Math.ceil(total / PAGE_LIMIT))
       const page = Math.min(pages, Math.floor(offset / PAGE_LIMIT) + 1)
       const detail = selected
       const rawMessages = Array.isArray(raw?.raw?.messages) ? raw.raw.messages : []
-      return h('div', { className: 'hive-insp-page', 'data-inspection-page': 'true' },
-        h('style', null, INSPECTION_CSS),
+      return h('div', { className: 'hive-insp-page hive-pages-inspection', 'data-inspection-page': 'true' },
+        h('style', null, INSPECTION_CSS + '\n' + PAGES_SCOPED_CSS),
         h('div', { className: 'hive-header' },
           h('div', null, h('h1', { className: 'hive-title' }, t('inspTitle')), h('p', { className: 'hive-subtitle' }, t('inspSubtitle')))),
         snapshot?.available === false
@@ -5948,7 +6298,18 @@ window.__ModuleLoader__.load({
           targets && targets.available === false ? h('p', { className: 'hive-hint', role: 'status', style: { margin: 0 } }, t('inspTargetsUnavailable')) : null,
           targets && targets.available !== false && !targetsLoading && targetRows.length === 0 ? h('p', { className: 'hive-hint', role: 'status', style: { margin: 0 } }, t('inspTargetsEmpty')) : null,
           targetRows.length > 0
-            ? h('ul', { className: 'hive-insp-targets' }, targetRows.map(target => {
+            ? h('div', { className: 'hive-pages-target-tools' },
+                h('div', { className: 'hive-pages-segments', role: 'group', 'aria-label': t('inspTargetsFilterLabel') },
+                  [['all', t('filterAll') + ' (' + targetRows.length + ')'], ['active', t('inspTargetActiveLabel') + ' (' + activeTargetCount + ')'], ['paused', t('inspTargetPausedLabel') + ' (' + pausedTargetCount + ')']].map(([id, label]) =>
+                    h('button', { key: id, type: 'button', className: 'hive-btn hive-btn-sm' + (targetFilter === id ? ' hive-btn-primary' : ''), 'aria-pressed': targetFilter === id, onClick: () => setTargetFilter(id) }, label))),
+                h('div', { className: 'hive-pages-field hive-pages-target-search' },
+                  h('label', { className: 'hive-visually-hidden', htmlFor: 'hive-pages-target-search' }, t('inspTargetsSearchLabel')),
+                  h('input', { id: 'hive-pages-target-search', type: 'search', className: 'hive-input', value: targetQuery, placeholder: t('inspTargetsSearchPlaceholder'), onChange: event => setTargetQuery(event.target.value) }))) : null,
+          targetRows.length > 0 && filteredTargets.length === 0
+            ? h(PagesFilterEmpty, { t, title: t('inspTargetsNoMatch'), hint: t('inspTargetsNoMatchHint'), onReset: resetTargetFilters, resetLabel: t('pagesClearFilters') })
+            : null,
+          filteredTargets.length > 0
+            ? h('ul', { className: 'hive-insp-targets' }, filteredTargets.map(target => {
                 const targetState = target.paused ? 'paused' : target.inFlight ? 'in-flight' : (target.checkable ? 'active' : (target.reason ?? target.state ?? 'waiting'))
                 const targetLabel = target.paused ? t('inspTargetPausedLabel') : target.inFlight ? t('inspTargetRunningLabel') : (target.checkable ? t('inspTargetActiveLabel') : (target.reason ?? target.state ?? statusLabel(target.status)))
                 const working = targetBusy === target.issueKey
@@ -5960,7 +6321,8 @@ window.__ModuleLoader__.load({
                       h('span', { className: 'hive-insp-target-state', 'data-target-state': targetState }, targetLabel))),
                   h('div', { className: 'hive-insp-actions' },
                     h('button', { type: 'button', className: 'hive-btn', disabled: targetBusy !== null, 'aria-pressed': target.paused === true, 'data-issue-key': target.issueKey, 'data-target-action': 'toggle', onClick: () => toggleTarget(target) }, target.paused ? t('inspResume') : t('inspPause')),
-                    h('button', { type: 'button', className: 'hive-btn hive-btn-primary', disabled: targetBusy !== null || target.paused === true || target.checkable !== true, 'data-issue-key': target.issueKey, 'data-target-action': 'check-now', onClick: () => checkTargetNow(target) }, working ? t('inspTargetBusy') : t('inspCheckNow'))))
+                    h('button', { type: 'button', className: 'hive-btn hive-btn-primary', disabled: targetBusy !== null || target.paused === true || target.checkable !== true, 'data-issue-key': target.issueKey, 'data-target-action': 'check-now', onClick: () => checkTargetNow(target) }, working ? t('inspTargetBusy') : t('inspCheckNow')),
+                    h('button', { type: 'button', className: 'hive-btn hive-btn-sm', onClick: () => filterHistoryByTarget(target) }, t('inspViewTargetHistory'))))
               }))
             : null,
           targetReceipt ? h('p', { className: targetReceipt.tone === 'error' ? 'hive-error' : 'hive-hint', role: targetReceipt.tone === 'error' ? 'alert' : 'status', 'data-target-receipt': targetReceipt.tone }, targetReceipt.text) : null),
@@ -5969,7 +6331,8 @@ window.__ModuleLoader__.load({
               h('div', { className: 'hive-insp-space-name' }, space.name),
               h('div', { className: 'hive-insp-space-stats' },
                 h('span', null, `${t('inspRetained')} `, h('strong', null, `${space.retained} / ${space.capacity}`), ` ${t('inspUnit')}`),
-                h('span', null, `${t('inspEvicted')} `, h('strong', null, String(space.evicted ?? 0)), ` ${t('inspUnit')}`))))))
+                h('span', null, `${t('inspEvicted')} `, h('strong', null, String(space.evicted ?? 0)), ` ${t('inspUnit')}`)),
+              h('div', { className: 'hive-insp-actions' }, h('button', { type: 'button', className: 'hive-btn hive-btn-sm' + (spaceId === space.id ? ' hive-btn-primary' : ''), 'aria-pressed': spaceId === space.id, onClick: () => { setSpaceId(spaceId === space.id ? '' : space.id); setOffset(0) } }, spaceId === space.id ? t('pagesClearFilters') : t('pagesFilterBySpace')))))))
           : null,
         h('div', { className: 'hive-insp-card' },
           h('form', { className: 'hive-insp-filters', onSubmit: applyKeyword, role: 'search', 'aria-label': t('inspKeywordLabel') },
@@ -5986,10 +6349,16 @@ window.__ModuleLoader__.load({
               h('input', { id: 'hive-insp-keyword', className: 'hive-input', type: 'search', value: keyword, placeholder: t('inspKeywordPlaceholder'), onChange: event => setKeyword(event.target.value) })),
             h('div', { className: 'hive-insp-filter-actions' },
               h('button', { type: 'submit', className: 'hive-btn hive-btn-primary' }, t('inspApply')),
-              h('button', { type: 'button', className: 'hive-btn', onClick: resetFilters }, t('inspReset')))),
+              h('button', { type: 'button', className: 'hive-btn', onClick: resetFilters }, t('inspReset')),
+              h('button', { type: 'button', className: 'hive-btn', disabled: loading, onClick: () => setRefreshKey(value => value + 1) }, t('refresh'))),
+            h('div', { className: 'hive-pages-filter-meta', role: 'status', 'aria-live': 'polite' },
+              hasHistoryFilters ? t('pagesHistoryActive') + ': ' + [spaceId ? (spaces.find(space => space.id === spaceId)?.name ?? spaceId) : null, status ? statusLabel(status) : null, role ? roleLabel(role) : null, appliedKeyword ? `${t('inspKeywordLabel')}: ${appliedKeyword}` : null].filter(Boolean).join(' · ') : t('pagesHistoryAllScope'),
+              keyword.trim() !== appliedKeyword ? h('span', { className: 'hive-pages-dirty-hint' }, t('pagesKeywordPendingHint')) : null)),
           loading ? h('p', { className: 'hive-hint', role: 'status', 'aria-live': 'polite', style: { margin: 0 } }, t('inspLoading')) : null,
           !loading && !error && snapshot && snapshot.available !== false && records.length === 0
-            ? h('div', { className: 'hive-empty', role: 'status' }, h('div', { style: { fontWeight: 700, marginBottom: 4 } }, total === 0 && !spaceId && !status && !role && !appliedKeyword ? t('inspEmpty') : t('inspNoMatch')), h('p', { className: 'hive-hint', style: { margin: 0 } }, total === 0 && !spaceId && !status && !role && !appliedKeyword ? t('inspEmptyHint') : t('inspNoMatchHint')))
+            ? (hasHistoryFilters
+              ? h(PagesFilterEmpty, { t, title: t('inspNoMatch'), hint: t('inspNoMatchHint'), onReset: resetFilters })
+              : h('div', { className: 'hive-pages-empty' }, h('div', { className: 'hive-pages-empty-title' }, t('inspEmpty')), h('p', { className: 'hive-pages-empty-desc' }, t('inspEmptyHint'))))
             : null,
           records.length > 0
             ? h('div', { className: 'hive-insp-table-wrap', role: 'region', 'aria-label': t('inspTitle'), tabIndex: 0 },
@@ -6012,7 +6381,7 @@ window.__ModuleLoader__.load({
                   h('button', { type: 'button', className: 'hive-btn', disabled: offset + PAGE_LIMIT >= total || loading, onClick: () => setOffset(offset + PAGE_LIMIT) }, t('inspNext'))))
             : null),
         detail
-          ? h('section', { className: 'hive-insp-detail', 'aria-label': t('inspDetailTitle'), 'data-inspection-detail': detail.id },
+          ? h('section', { className: 'hive-insp-detail hive-pages-detail-anchor', tabIndex: -1, 'aria-label': t('inspDetailTitle'), 'data-inspection-detail': detail.id },
               h('div', { className: 'hive-insp-detail-head' },
                 h('div', null, h('h3', { className: 'hive-insp-detail-title' }, `${t('inspDetailTitle')} · ${detail.issueKey}`), h('p', { className: 'hive-insp-note' }, t('inspDetailHint'))),
                 h('button', { type: 'button', className: 'hive-btn', onClick: closeDetail }, t('inspCloseDetail'))),
