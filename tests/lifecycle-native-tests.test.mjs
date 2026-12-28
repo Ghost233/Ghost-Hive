@@ -5,7 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { bootPlugin, createNativeHost, waitFor } from './automation/helpers.mjs'
-import { openLifecycleGate } from '../plugin/dsh-ghost-hive/lib/lifecycle-gate.js'
+import { openLifecycleGate, reconcileDisableWindow } from '../plugin/dsh-ghost-hive/lib/lifecycle-gate.js'
 import { openExecutionStore } from '../plugin/dsh-ghost-hive/lib/execution-store.js'
 import { testCommandDigest } from '../plugin/dsh-ghost-hive/lib/review.js'
 
@@ -150,4 +150,46 @@ test('load pairs offline test events without treating current HEAD or assistant 
   assert.ok(report.unverified.includes(record.issueKey))
   assert.doesNotMatch(JSON.stringify(report), /private-fixture/)
   assert.deepEqual(openExecutionStore(path.join(dir, 'executions.json')).getById(record.id), before)
+})
+
+test('nested Bash inherits only a unique live run_code root in the assigned turn', async t => {
+  const cwd = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hive-ptc-')))
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }))
+  const sessionId = 'worker'
+  const delivery = { sessionId, id: 'assignment', status: 'accepted' }
+  const record = { sessionId, worktreePath: cwd, deliveries: [delivery] }
+  const command = '# [HIVE-TEST]\nnode --test offline.test.mjs'
+  const root = { type: 'tool/call', data: { turn: 1, step: 1, name: 'run_code', callId: 'root' } }
+  const sub = { rootCallId: 'root', parentCallId: 'root', subCallId: 'root:ptc:1', name: 'bash', arguments: { command, workdir: cwd } }
+  const start = { type: 'tool/ptc-dispatch-start', data: sub }
+  const finish = { type: 'tool/ptc-dispatch', data: { ...sub, isError: false, meta: { cwd }, content: [{ type: 'text', text: 'passed' }] } }
+  const close = { type: 'tool/result', data: { turn: 1, step: 1, message: { role: 'tool', toolCallId: 'root', isError: false,
+    source: { kind: 'tool', callId: 'root' }, content: [{ type: 'text', text: 'passed' }] } } }
+  const assigned = { type: 'user/message', data: { source: { kind: 'user', rpcId: delivery.id } } }
+  async function check(...body) {
+    const events = [{ type: 'turn/start', data: { turn: 1 } }, assigned, ...body].map((e, i) => ({ sessionId, seq: i + 1, ...e }))
+    const report = await reconcileDisableWindow({
+      window: { inFlight: [{ issueKey: 'org/repo#1', sessionId, deliveries: [delivery] }] },
+      executionStore: { getByIssue: () => record },
+      nativeState: async () => ({ events, worktree: { toplevel: cwd } }),
+    })
+    return report.entries[0].tests
+  }
+  assert.deepEqual(await check(root, start, finish, close), [{ nativeSeq: 4, commandDigest: testCommandDigest(command),
+    head: null, exitCode: 0, status: 'unverified' }])
+  const changed = fields => ({ ...finish, data: { ...finish.data, ...fields } })
+  assert.equal((await check(root, start, changed({ arguments: { workdir: cwd, command } })))[0].exitCode, 0)
+  for (const body of [
+    [root, start, finish, changed({ rootCallId: 'other' })],
+    [root, start, { ...finish, sessionId: 'foreign' }],
+    [root, start, changed({ turn: 2 })],
+    [root, start, changed({ meta: { cwd: path.dirname(cwd) } })],
+    [start, finish], [root, close, start, finish], [root, start, close, finish],
+    [root, start, finish, root], [root, start, start, finish], [root, start, finish, finish],
+    [root, start, changed({ isError: true })], [root, start, changed({ parentCallId: 'other' })],
+    [root, start, changed({ step: 2 })], [root, start, changed({ rootCallId: 'other' })],
+    [root, start, changed({ arguments: { command: 'other' } })],
+    [root, start, changed({ content: [{ type: 'text', text: '[killed by signal: SIGTERM]' }] })],
+    [root, start, { type: 'turn/end', data: { turn: 1 } }, { type: 'turn/start', data: { turn: 2 } }, assigned, finish],
+  ]) assert.ok((await check(...body)).every(item => item.exitCode === null && item.status === 'unverified'), JSON.stringify(body))
 })
