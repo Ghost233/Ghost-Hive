@@ -546,3 +546,20 @@ test('inspection list removes a finished owner without forgetting its pause sett
   f.review1.status = 'fix-requested'
   assert.equal(owner().paused, true)
 })
+
+test('event and fallback patrols use bounded observations, explicit manual checks keep native reads', async t => {
+  const f = makeProductionFixture(t, async () => [])
+  const modes = []
+  f.observer.observe = async (target, options) => {
+    modes.push(options.periodic)
+    return { status: 'unverified', reason: 'patrol-evidence-missing' }
+  }
+  for (const origin of ['fallback', 'events', 'manual']) {
+    modes.length = 0
+    f.temp.value += 5000
+    const summary = await f.service.scan(origin, { force: true })
+    assert.ok(modes.length > 0, JSON.stringify([origin, summary.skipped, summary.checked.map(row => row.reason)]))
+    assert.ok(modes.every(mode => mode === (origin !== 'manual')))
+    assert.ok(summary.checked.every(item => item.error === null))
+  }
+})

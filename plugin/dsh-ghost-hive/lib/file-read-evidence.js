@@ -117,6 +117,40 @@ function messageText(message) {
 
 function nonEmptyId(value) { return typeof value === 'string' && value.trim() !== '' ? value.trim() : null }
 
+// Native reads are either top-level calls or nested under run_code. Match both
+// ends before exposing content, keeping the parent id in the nested key.
+function pairedReads(events) {
+  const calls = new Map(), reads = []
+  for (const event of events) {
+    if (!event?.data) continue
+    const { type, data } = event
+    const nested = type === 'tool/ptc-dispatch-start' || type === 'tool/ptc-dispatch'
+    if (!nested && type !== 'tool/call' && type !== 'tool/result') continue
+    const message = nested ? data : data?.message
+    const id = nonEmptyId(data?.callId) ?? nonEmptyId(data?.toolCallId)
+    const host = nonEmptyId(message?.toolCallId)
+    if (nested && (!nonEmptyId(data.rootCallId) || !nonEmptyId(data.subCallId))) continue
+    if (!nested && ((!id && !host) || (id && host && id !== host))) continue
+    const key = nested ? JSON.stringify([data.rootCallId, data.subCallId]) : 'direct:' + (id ?? host)
+    if (type === 'tool/call' || type === 'tool/ptc-dispatch-start') {
+      if (!FILE_READ_TOOL_NAME_SET.has(data.name)) continue
+      const raw = readPathFromArguments(parseArguments(data.arguments))
+      if (raw) {
+        const read = { raw, message: null }
+        calls.set(key, read)
+        reads.push(read)
+      }
+      continue
+    }
+    const read = calls.get(key)
+    calls.delete(key)
+    if (!read || message?.isError || data.isError || data.error) continue
+    if (nested && (data.name !== 'read' || data.isError !== false || read.raw !== readPathFromArguments(parseArguments(data.arguments)))) continue
+    read.message = message?.content ? message : { content: data.result }
+  }
+  return reads
+}
+
 /**
  * Inspect one turn's events against candidates discovered from root.
  * Returns { pathViolation, grounded, files, found, missing,
@@ -127,18 +161,11 @@ export function inspectFileReadEvidence(events, root, candidatesInput = null) {
   const realRoot = canonicalPath(root)
   const candidates = Array.isArray(candidatesInput) ? candidatesInput : discoverReadEvidence(realRoot)
   const byPath = new Map(candidates.map(candidate => [candidate.path, candidate]))
-  const calls = new Map()
   let pathViolation = false
-  for (const event of list) {
-    if (event?.type !== 'tool/call') continue
-    const name = event.data?.name
-    if (!FILE_READ_TOOL_NAME_SET.has(name)) continue
-    const args = parseArguments(event.data?.arguments)
-    if (!args) continue
-    const raw = readPathFromArguments(args)
-    if (raw === null) continue
-    const callId = nonEmptyId(event.data?.callId) ?? nonEmptyId(event.data?.toolCallId)
-    if (callId === null) continue
+  const files = new Set()
+  let grounded = false
+  let successfulToolResults = 0
+  for (const { raw, message } of pairedReads(list)) {
     if (!realRoot) { pathViolation = true; continue }
     const requested = path.resolve(realRoot, raw)
     if (!insideRoot(realRoot, requested)) { pathViolation = true; continue }
@@ -148,26 +175,10 @@ export function inspectFileReadEvidence(events, root, candidatesInput = null) {
     // Any symlink along the path (even one pointing inside) is not a direct
     // native regular-file read and cannot ground a verdict.
     if (realRequested !== requested) continue
-    calls.set(callId, { name, requested, realPath: realRequested, relative: path.relative(realRoot, requested) })
-  }
-  const files = new Set()
-  let grounded = false
-  let successfulToolResults = 0
-  for (const event of list) {
-    if (event?.type !== 'tool/result') continue
-    const message = event.data?.message
-    const dataId = nonEmptyId(event.data?.callId) ?? nonEmptyId(event.data?.toolCallId)
-    const hostId = nonEmptyId(message?.toolCallId)
-    if (dataId !== null && hostId !== null && dataId !== hostId) continue
-    const resultCallId = dataId ?? hostId
-    if (resultCallId === null) continue
-    const call = calls.get(resultCallId)
-    if (!call) continue
-    if (message?.isError === true || event.data?.isError === true || event.data?.error) continue
-    const text = messageText(message) || (typeof event.data?.result === 'string' ? event.data.result : '')
+    const text = messageText(message)
     if (!text.trim()) continue
     successfulToolResults += 1
-    const candidate = byPath.get(call.relative)
+    const candidate = byPath.get(path.relative(realRoot, requested))
     if (!candidate) continue
     const observedWords = normalizedWords(text)
     const fingerprintsMatch = candidate.fingerprints.some(fp => observedWords.includes(fp))
@@ -189,3 +200,47 @@ export function inspectFileReadEvidence(events, root, candidatesInput = null) {
 }
 
 export default { inspectFileReadEvidence, discoverReadEvidence, FILE_READ_TOOL_NAMES }
+
+// Background checks may reuse recent reads or inspect explicitly scoped files.
+// Never forward a full tool result, session history or directory listing.
+export function patrolExcerpts(events, root, target) {
+  const excerpts = new Map()
+  function collect(name, message) {
+    if (!name || excerpts.size >= 4) return
+    const file = path.resolve(root, name), rel = path.relative(root, file)
+    if (!insideRoot(root, file) || excerpts.has(rel) || rel.split(path.sep).some(part => part.startsWith('.') || SKIP_EVIDENCE_DIRS.has(part))) return
+    if (/\.(pem|key|p12|env|pfx)$|(?:^|[/_.-])(?:credentials?|secrets?)(?:[/_.-]|$)/i.test(rel)) return
+    let fd
+    try {
+      if (fs.realpathSync(file) !== file || !fs.lstatSync(file).isFile()) return
+      fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK)
+      if (!fs.fstatSync(fd).isFile() || fs.realpathSync(file) !== file) return
+      const bytes = Buffer.alloc(MAX_EVIDENCE_BYTES)
+      const actual = bytes.subarray(0, fs.readSync(fd, bytes, 0, bytes.length, 0))
+      if (actual.includes(0)) return
+      if (!message) {
+        const text = actual.toString('utf8').trim().slice(0, 1000)
+        if (text) excerpts.set(rel, text)
+        return
+      }
+      const lines = new Set(actual.toString('utf8').split(/\r?\n/).map(line => line.trim()))
+      const matched = messageText(message).slice(0, MAX_EVIDENCE_BYTES).split(/\r?\n/)
+        .map(line => line.replace(/^\s*\d+[:|]\s*/, '').trim()).filter(line => line.length >= 8 && lines.has(line))
+      if (matched.length) excerpts.set(rel, matched.join('\n').slice(0, 1000))
+    } catch { /* Inaccessible files cannot support a verdict. */ }
+    finally { if (fd !== undefined) fs.closeSync(fd) }
+  }
+  for (const { raw, message } of pairedReads(events.slice(-256)).reverse()) {
+    if (excerpts.size >= 4) break
+    if (message) collect(raw, message)
+  }
+  if (!excerpts.size) {
+    const named = target.requirement.text.match(/(?<![\w./-])(?:[\w-]+\/)*[\w-][\w.-]*\.(?:[cm]?[jt]sx?|go|rs|py|java|kt|swift|dart|md|sol|cpp|c|h)\b/gi) ?? []
+    for (const name of named.slice(0, 8)) collect(name)
+    if (['repo-owner', 'space-manager'].includes(target.role)) {
+      collect('AGENTS.md')
+      collect('README.md')
+    }
+  }
+  return [...excerpts].map(([file, text], index) => ({ id: index + 1, file, text }))
+}

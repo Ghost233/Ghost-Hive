@@ -512,7 +512,9 @@ test('a pending Sol request is cancelled without dispatch when the issue is clos
 test('the production supervision scan wires native deviation into correction and independent Sol diagnosis with the two configured models', t => runProductionPatrol(t, false))
 test('a fresh native turn after an append retains the unverified turn and prompts Sol once', t => runProductionPatrol(t, true))
 
-async function runProductionPatrol(t, advance) {
+test('automatic patrol sends a verified deviation to Sol without a supervisor session', t => runProductionPatrol(t, false, true))
+
+async function runProductionPatrol(t, advance, automatic = false) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hive118-prod-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
   const stateDir = path.join(root, 'state')
@@ -599,6 +601,29 @@ async function runProductionPatrol(t, advance) {
     timers: { setTimeout: () => ({ unref() {} }), clearTimeout() {} },
     now: () => Date.parse('2026-12-21T12:00:00.000Z'),
   })
+  t.after(() => service.dispose())
+  if (automatic) {
+    const session = sessions.get('exec-session')
+    append(session, 'tool/call', { callId: 'read', name: 'read', arguments: { file_path: 'src/feature.js' } })
+    append(session, 'tool/result', { callId: 'read', message: { content: fs.readFileSync(path.join(base.targetPath, 'src/feature.js'), 'utf8') } })
+    nativeServices.llm = { async *stream(request) {
+      assert.equal(request.model, SUPERVISOR_SELECTION.model)
+      yield { type: 'text-delta', text: 'VERDICT=deviation\nEVIDENCE=1\nFINDING=REQ-001 requires an automated test.\nFINDING=REQ-002 requires error handling.' }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    } }
+    const scan = await service.scan('fallback')
+    assert.equal(scan.checked[0].diagnosis?.status, 'fix-requested', JSON.stringify(scan.checked[0]))
+    assert.equal(calls.create.length, 1)
+    assert.equal(calls.prompt.length, 1)
+    assert.match(calls.prompt[0].content[0].text, /HIVE-DIAGNOSIS/)
+    assert.equal(calls.injected.length, 1)
+    return
+  }
+  // Exercise the native observer's refresh contract independently of background routing.
+  if (advance) {
+    const observe = supervisorSessions.observe
+    supervisorSessions.observe = (target, options) => observe(target, { ...options, periodic: false })
+  }
   const scan = await service.scan(advance ? 'fallback' : 'manual')
   const turns = supervisorSessions.relation(scan.checked[0].native.key).turns
   assert.deepEqual(turns.map(turn => turn.status), advance ? ['unverified', 'deviation'] : ['deviation'])
