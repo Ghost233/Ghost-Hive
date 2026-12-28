@@ -1,3 +1,4 @@
+import { waitForReconciliation } from '../resume-management.mjs'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -192,7 +193,7 @@ function setupFixture() {
   return { git, SHA_A, root, stateDir, wsDir, worktreeDir, binDir, ghPath, ghStatePath, spaceId: created.id }
 }
 
-function boot(stateDir, prompts, config = {}, runtime = {}) {
+async function boot(stateDir, prompts, config = {}, runtime = {}) {
   const captured = []
   const disposers = []
   const noop = () => {}
@@ -213,6 +214,9 @@ function boot(stateDir, prompts, config = {}, runtime = {}) {
     inject: (_deps, callback) => callback(ctx),
   }
   const app = apply(ctx, { stateDir, pollIntervalMs: 1_500_000, pollStartupDelayMs: 1_500_000, ...config })
+  await waitForReconciliation(captured.find(d => d.name === 'hive_lifecycle'))
+  const remote = app.hiveRemote
+  assert.equal((await remote.changeScheduling('resume', await remote.schedulingStatus(), true)).phase, 'active')
   return { app, prompts, dispose: () => { for (const fn of disposers.reverse()) fn() } }
 }
 
@@ -250,7 +254,7 @@ test('真实注册入口与 fake gh：轮询只向当前执行者投递有效 PR
     process.env.GIT_CONFIG_GLOBAL = '/dev/null'
     process.env.GIT_CONFIG_SYSTEM = '/dev/null'
     const prompts = []
-    const first = boot(fx.stateDir, prompts, {}, fixtureRuntime(fx))
+    const first = await boot(fx.stateDir, prompts, {}, fixtureRuntime(fx))
     servers.push(first.dispose)
     assert.ok(first.app.prFollowup, '真实注册入口暴露同一 PR 跟进服务')
     let summary = await first.app.managedPoll.tick()
@@ -279,7 +283,7 @@ test('真实注册入口与 fake gh：轮询只向当前执行者投递有效 PR
     // Simulate native settlement between restarts, then restart through the same
     // real registration entry. The held seat is released and the waiting event proceeds.
     releaseHeldExecutionSeat(fx.stateDir)
-    const second = boot(fx.stateDir, prompts, {}, fixtureRuntime(fx))
+    const second = await boot(fx.stateDir, prompts, {}, fixtureRuntime(fx))
     servers.push(second.dispose)
     summary = await second.app.managedPoll.tick()
     assert.equal(summary.prFollowup?.notificationsSent, 1, JSON.stringify(summary))
@@ -302,7 +306,7 @@ test('真实注册入口与 fake gh：轮询只向当前执行者投递有效 PR
     assert.equal(Object.values(ledger.events).find(event => event.externalId === '906').reason, 'seat-held')
     assert.equal(Object.values(ledger.events).find(event => event.externalId === '904').reason, 'seat-held')
     releaseHeldExecutionSeat(fx.stateDir)
-    const third = boot(fx.stateDir, prompts, {}, fixtureRuntime(fx))
+    const third = await boot(fx.stateDir, prompts, {}, fixtureRuntime(fx))
     servers.push(third.dispose)
     summary = await third.app.managedPoll.tick()
     assert.equal(summary.prFollowup.notificationsSent, 1)
@@ -314,7 +318,7 @@ test('真实注册入口与 fake gh：轮询只向当前执行者投递有效 PR
     assert.equal(summary.prFollowup.notificationsSent, 0, '下一条仍需等待同一统一席位')
     assert.equal(prompts.length, 3)
     releaseHeldExecutionSeat(fx.stateDir)
-    const fourth = boot(fx.stateDir, prompts, {}, fixtureRuntime(fx))
+    const fourth = await boot(fx.stateDir, prompts, {}, fixtureRuntime(fx))
     servers.push(fourth.dispose)
     summary = await fourth.app.managedPoll.tick()
     assert.equal(summary.prFollowup.notificationsSent, 1)
@@ -378,7 +382,7 @@ test('真实注册入口：投递回执不明时经原生 probeRequest 查队列
     writeState(fx.ghStatePath, gh)
     const prompts = []
     const runtime = { queue: [], failOnce: true, eventsRead: 0, stateRead: 0, promptsSent: 0, failedId: null }
-    const first = boot(fx.stateDir, prompts, {}, {
+    const first = await boot(fx.stateDir, prompts, {}, {
       ...fixtureRuntime(fx),
       prompt: async request => {
         runtime.promptsSent += 1
@@ -445,7 +449,7 @@ test('真实注册入口：动作禁用和被另一工单占用的原会话都�
     const authStore = openStartAuthorizationStore({ filePath: path.join(fx.stateDir, 'start-authorization.json') })
     authStore.setForbidden({ scope: 'task', id: REF.key }, true)
     const prompts = []
-    const first = boot(fx.stateDir, prompts, { capacity: 2 }, fixtureRuntime(fx))
+    const first = await boot(fx.stateDir, prompts, { capacity: 2 }, fixtureRuntime(fx))
     servers.push(first.dispose)
     let summary = await first.app.managedPoll.tick()
     assert.equal(summary.prFollowup.notificationsSent, 0)
@@ -471,7 +475,7 @@ test('真实注册入口：动作禁用和被另一工单占用的原会话都�
       next.sessions = [{ sessionId: 'exec-1', replaces: null, reason: 'initial', at: PINNED_AT }]
       next.worktreePath = path.join(fx.root, 'other-worktree')
     })
-    const second = boot(fx.stateDir, prompts, { capacity: 2 }, fixtureRuntime(fx))
+    const second = await boot(fx.stateDir, prompts, { capacity: 2 }, fixtureRuntime(fx))
     servers.push(second.dispose)
     summary = await second.app.managedPoll.tick()
     assert.equal(summary.prFollowup.notificationsSent, 0)
@@ -488,12 +492,12 @@ test('真实注册入口：动作禁用和被另一工单占用的原会话都�
     released.releaseSeat(occupying.id, { reason: 'other-ticket-settled' })
     released.update(occupying.id, next => { next.status = 'settled' })
     fx.git('checkout', '-qb', 'wrong-branch')
-    const moved = boot(fx.stateDir, prompts, { capacity: 2 }, fixtureRuntime(fx))
+    const moved = await boot(fx.stateDir, prompts, { capacity: 2 }, fixtureRuntime(fx))
     servers.push(moved.dispose)
     assert.equal((await moved.app.managedPoll.tick()).prFollowup.notificationsSent, 0, '同一目录切错分支时不得投递')
     assert.equal(prompts.length, 0)
     fx.git('checkout', '-q', 'issue/1')
-    const third = boot(fx.stateDir, prompts, { capacity: 2 }, fixtureRuntime(fx))
+    const third = await boot(fx.stateDir, prompts, { capacity: 2 }, fixtureRuntime(fx))
     servers.push(third.dispose)
     summary = await third.app.managedPoll.tick()
     assert.equal(summary.prFollowup.notificationsSent, 1)

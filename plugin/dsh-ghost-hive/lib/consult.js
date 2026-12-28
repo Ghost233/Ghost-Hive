@@ -371,7 +371,7 @@ export function createConsultService({ ctx, store, stateDir, coalesce = null, as
   // consultations never rewrite the space binding. multi-repo spaces key the
   // ledger per repository workspace so each repository owner charter is
   // tracked separately.
-  async function applyOwnerCharter(space, repo, ownerSessionId, { strict, opEpoch }) {
+  async function applyOwnerCharter(space, repo, ownerSessionId, { strict, opEpoch, checkDelivery }) {
     const profile = ownerProfile(repo.owner)
     const charterKey = `${space.id}:${repo.workspaceId}`
     const applied = ledger.ownerCharters[charterKey]
@@ -380,6 +380,7 @@ export function createConsultService({ ctx, store, stateDir, coalesce = null, as
     try {
       const agent = await ensureLiveAgent(ownerSessionId)
       assertCurrentEpoch(opEpoch)
+      checkDelivery?.()
       agent.inject(ownerCharterMessage(space, repo, profile))
       ledger.ownerCharters[charterKey] = { ownerId: repo.owner.id, revision: profile.revision, roleGuidanceVersion: OWNER_ROLE_GUIDANCE_VERSION, ownerSessionId, appliedAt: new Date().toISOString() }
       persist()
@@ -533,8 +534,13 @@ export function createConsultService({ ctx, store, stateDir, coalesce = null, as
       && ledger.replies['reply:' + record.consultId] === undefined && record.delivered !== true
   }
 
-  async function deliverPendingOwnerConsultationsLocked({ spaceId, repositoryWorkspaceId }, opEpoch = epoch) {
+  async function deliverPendingOwnerConsultationsLocked({ spaceId, repositoryWorkspaceId, canActSpace }, opEpoch = epoch) {
     assertCurrentEpoch(opEpoch)
+    const checkDelivery = canActSpace && (() => {
+      assertCurrentEpoch(opEpoch)
+      if (!canActSpace(spaceId)) throw new ConsultError('DELIVERY_PAUSED', '交接恢复已暂停。')
+    })
+    checkDelivery?.()
     const space = store.getSpace(spaceId)
     if (!space) throw new ConsultError('SPACE_NOT_FOUND', '空间不存在：' + spaceId)
     const repo = allSpaceRepos(space).find(item => item.workspaceId === repositoryWorkspaceId)
@@ -547,16 +553,17 @@ export function createConsultService({ ctx, store, stateDir, coalesce = null, as
     const workspace = ctx.workspaceRegistry.get(repo.workspaceId)
     if (!matchesBinding(ctx.workspaceRegistry, workspace, repo)) throw new ConsultError('OWNER_SESSION_UNAVAILABLE', '负责人工作区已变更，拒绝投递未决咨询。')
     assertCurrentEpoch(opEpoch)
-    await applyOwnerCharter(space, repo, ownerSessionId, { strict: false, opEpoch })
+    await applyOwnerCharter(space, repo, ownerSessionId, { strict: false, opEpoch, checkDelivery })
     assertCurrentEpoch(opEpoch)
     const delivered = []
     const errors = []
     for (const record of pending) {
       assertCurrentEpoch(opEpoch)
+      checkDelivery?.()
       record.ownerId = repo.owner.id
       buildReassignedEnvelope(record, repo, ownerSessionId)
       try {
-        const outcome = await deliverConsultLocked(record, opEpoch)
+        const outcome = await deliverConsultLocked(record, opEpoch, checkDelivery)
         delivered.push({ consultId: record.consultId, ownerSessionId, status: record.status, accepted: outcome.accepted === true })
       } catch (error) {
         if (error?.code === 'CLEARED') throw error
@@ -649,7 +656,7 @@ export function createConsultService({ ctx, store, stateDir, coalesce = null, as
     )
   }
 
-  async function deliverConsultLocked(record, opEpoch = epoch) {
+  async function deliverConsultLocked(record, opEpoch = epoch, checkDelivery = null) {
     const owner = currentOwnerRepo(record.ownerSessionId)
     if (!owner || owner.owner?.id !== record.ownerId || owner.workspaceId !== record.repositoryWorkspaceId) {
       throw new ConsultError('OWNER_SESSION_UNAVAILABLE', '负责人工作区或会话归属已变更，拒绝投递。')
@@ -663,6 +670,7 @@ export function createConsultService({ ctx, store, stateDir, coalesce = null, as
         requestId: record.ownerRequestId,
       })
       assertCurrentEpoch(opEpoch)
+      checkDelivery?.()
       if (evidence.found) {
         record.delivered = true
         record.status = record.status === 'answered' || record.status === 'reply-pending' ? record.status : 'delivered-to-owner'
@@ -671,7 +679,7 @@ export function createConsultService({ ctx, store, stateDir, coalesce = null, as
         persist()
         return { accepted: true, delivered: true, status: record.status, reconciled: true }
       }
-      if (evidence.unreadable) {
+      if (evidence.unreadable || (checkDelivery && record.status === 'delivery-unknown')) {
         record.delivered = false
         record.status = 'delivery-unknown'
         record.deliveryError = evidence.eventsError ?? evidence.stateError ?? 'native request evidence unreadable'
@@ -679,13 +687,19 @@ export function createConsultService({ ctx, store, stateDir, coalesce = null, as
         throw new ConsultError('DELIVERY_UNVERIFIED', `原请求 ${record.ownerRequestId} 在原生会话 ${record.ownerSessionId} 的投递证据暂不可读，已暂缓重投。`)
       }
     }
+    checkDelivery?.()
     record.attempts = (record.attempts ?? 0) + 1
     record.lastAttemptOwnerSessionId = record.ownerSessionId
+    if (checkDelivery) {
+      record.status = 'delivery-unknown'
+      persist()
+    }
     try {
       const res = await ctx.sessionController.prompt(
         { requestId: record.ownerRequestId, sessionId: record.ownerSessionId, mode: 'queue', content: [{ type: 'text', text: record.envelope }] },
         new AbortController().signal,
       )
+      checkDelivery?.()
       if (res?.accepted === true) {
         record.delivered = true
         record.status = 'delivered-to-owner'
@@ -696,12 +710,14 @@ export function createConsultService({ ctx, store, stateDir, coalesce = null, as
         record.deliveryError = 'native sessionController.prompt returned accepted: false'
       }
     } catch (error) {
+      checkDelivery?.()
       const evidence = await findRequestEvidence({
         liveSession: ctx.sessions?.get?.(record.ownerSessionId) ?? null,
         sessionController: ctx.sessionController,
         sessionId: record.ownerSessionId,
         requestId: record.ownerRequestId,
       })
+      checkDelivery?.()
       if (evidence.found || nativeInboxHasRequest(record.ownerSessionId, record.ownerRequestId)) {
         record.delivered = true
         record.status = 'delivered-to-owner'

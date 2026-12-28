@@ -538,16 +538,16 @@ export function createOwnerHandover(options) {
     }
   }
 
-  async function deliverPendingConsultations(spaceId, selector) {
+  async function deliverPendingConsultations(spaceId, selector, gate = null) {
     const { repo } = repoFromInput(spaceId, selector)
     if (!consult || typeof consult.deliverPendingOwnerConsultations !== 'function') {
       return { recipientSessionId: repo.owner?.sessionId ?? null, delivered: [], errors: [], pending: pendingConsultationsOf(spaceId, repo).length }
     }
-    const outcome = await consult.deliverPendingOwnerConsultations({ spaceId, repositoryWorkspaceId: repo.workspaceId, ownerSessionId: repo.owner?.sessionId ?? null })
+    const outcome = await consult.deliverPendingOwnerConsultations({ spaceId, repositoryWorkspaceId: repo.workspaceId, ownerSessionId: repo.owner?.sessionId ?? null, canActSpace: gate })
     return { recipientSessionId: repo.owner?.sessionId ?? null, ...outcome }
   }
 
-  async function recoverSync({ spaceIds = null } = {}) {
+  async function recoverSync({ spaceIds = null, gate = null } = {}) {
     const recovered = handoverStore.recoverInterrupted(spaceIds)
     const allowed = Array.isArray(spaceIds) ? new Set(spaceIds) : null
     const reconciled = []
@@ -557,6 +557,7 @@ export function createOwnerHandover(options) {
       for (const [workspaceId, entry] of Object.entries(repos)) {
         for (const record of entry.history) {
           if (record.status === 'committed' && record.kind === 'handover' && record.sync !== 'complete') {
+            if (gate && !gate(spaceId)) break
             try { await syncProjections(spaceId, workspaceId, record); reconciled.push({ spaceId, workspaceId, id: record.id }) } catch (error) { reconciled.push({ spaceId, workspaceId, id: record.id, error: String(error?.message ?? error) }) }
           }
         }
@@ -565,7 +566,7 @@ export function createOwnerHandover(options) {
     return { recovered, reconciled }
   }
 
-  async function retryFailedBriefs(spaceIds) {
+  async function retryFailedBriefs(spaceIds, gate) {
     const outcomes = []
     const snapshot = handoverStore.snapshot()
     for (const spaceId of spaceIds) {
@@ -575,15 +576,21 @@ export function createOwnerHandover(options) {
           if (record.status !== 'committed' || record.kind !== 'handover') continue
           if (record.toSessionId !== entry.current.sessionId) continue
           if (record.brief?.status !== 'failed') continue
+          if (gate && !gate(spaceId)) break
           try {
             if (typeof inject !== 'function') throw new OwnerHandoverError('INJECT_UNAVAILABLE', '宿主未提供消息注入。')
             const agent = typeof resolveAgent === 'function' ? await resolveAgent(entry.current.sessionId) : null
+            if (gate && !gate(spaceId)) break
             if (!agent) throw new OwnerHandoverError('SESSION_NOT_FOUND', `找不到现任仓库负责人会话：${entry.current.sessionId}`)
             const brief = buildBrief(spaceId, workspaceId)
+            // A lost injection receipt must not leave the brief eligible for another retry.
+            handoverStore.markBrief({ spaceId, workspaceId, id: record.id, ok: null })
             await inject(agent, { id: `hive-owner-handover-${record.id}`, kind: 'hive-owner-handover', summary: 'Hive 仓库负责人交接', text: formatBrief(brief) })
+            if (gate && !gate(spaceId)) break
             handoverStore.markBrief({ spaceId, workspaceId, id: record.id, ok: true })
             outcomes.push({ spaceId, workspaceId, id: record.id, status: 'delivered' })
           } catch (error) {
+            if (gate && !gate(spaceId)) break
             try { handoverStore.markBrief({ spaceId, workspaceId, id: record.id, ok: false, error }) } catch { /* keep original failure */ }
             outcomes.push({ spaceId, workspaceId, id: record.id, status: 'failed', error: String(error?.message ?? error) })
           }
@@ -599,17 +606,18 @@ export function createOwnerHandover(options) {
     const activeSpaceIds = gate ? allSpaceIds.filter(spaceId => { try { return gate(spaceId) === true } catch { return false } }) : allSpaceIds
     const skippedSpaces = allSpaceIds.filter(spaceId => !activeSpaceIds.includes(spaceId))
     if (!activeSpaceIds.length) return { recovered: [], reconciled: [], briefs: [], deliveries: [], ...(skippedSpaces.length ? { skippedSpaces } : {}) }
-    const outcome = await recoverSync({ spaceIds: activeSpaceIds })
-    const briefs = await retryFailedBriefs(activeSpaceIds)
+    const outcome = await recoverSync({ spaceIds: activeSpaceIds, gate })
+    const briefs = await retryFailedBriefs(activeSpaceIds, gate)
     const deliveries = []
     const snapshot = handoverStore.snapshot()
     for (const spaceId of activeSpaceIds) {
       for (const [workspaceId, entry] of Object.entries(snapshot.spaces[spaceId] ?? {})) {
+        if (gate && !gate(spaceId)) break
         if (!entry.current || !consult) continue
         const records = typeof consult.listOwnerConsultations === 'function' ? consult.listOwnerConsultations({ spaceId, repositoryWorkspaceId: workspaceId }) : []
         const pending = records.filter(item => item.ownerSessionId === entry.current.sessionId && item.delivered !== true && item.status !== 'answered' && item.status !== 'reply-pending')
         if (!pending.length) continue
-        try { deliveries.push({ spaceId, workspaceId, ...(await deliverPendingConsultations(spaceId, workspaceId)) }) } catch (error) { deliveries.push({ spaceId, workspaceId, delivered: [], errors: [{ error: String(error?.message ?? error) }], pending: pending.length }) }
+        try { deliveries.push({ spaceId, workspaceId, ...(await deliverPendingConsultations(spaceId, workspaceId, gate)) }) } catch (error) { deliveries.push({ spaceId, workspaceId, delivered: [], errors: [{ error: String(error?.message ?? error) }], pending: pending.length }) }
       }
     }
     return { ...outcome, briefs, deliveries, ...(skippedSpaces.length ? { skippedSpaces } : {}) }

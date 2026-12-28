@@ -1,3 +1,4 @@
+import { waitForReconciliation } from '../resume-management.mjs'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -245,7 +246,7 @@ test('failed delivery stays pending without claiming a recipient, and crash duri
   assert.equal(reopened.listResults(fx.space.id).find(r => r.id === 'r2').status, 'uncertain')
 })
 
-function bootPlugin(t, stateDir, { beforeApply = null } = {}) {
+async function bootPlugin(t, stateDir, { resume = true, beforeApply = null } = {}) {
   const captured = []
   const noop = () => {}
   const agents = { s1: fakeAgent('s1'), s2: fakeAgent('s2') }
@@ -262,7 +263,10 @@ function bootPlugin(t, stateDir, { beforeApply = null } = {}) {
     sessionController: {
       resolveAgent: async sessionId => ({ agent: agents[sessionId] ?? null }),
       list: async () => ({ items: Object.keys(agents).map(sessionId => ({ sessionId })) }),
-      events: async ({ address }) => ({ records: (persistedSessions[address.sessionId] ?? []).map(event => ({ type: 'event', event })), hasMore: false }),
+      events: async ({ address }) => {
+        await hooks.onRead?.()
+        return { records: (persistedSessions[address.sessionId] ?? []).map(event => ({ type: 'event', event })), hasMore: false }
+      },
     },
     sessions: { get: id => live[id] },
     agents: { get: id => agents[id], list: () => Object.values(agents) },
@@ -289,12 +293,17 @@ function bootPlugin(t, stateDir, { beforeApply = null } = {}) {
   }
   agents.s1.model.select = function (selection) { this.current = structuredClone(selection); hooks.onSelect?.('s1', selection) }
   agents.s2.model.select = function (selection) { this.current = structuredClone(selection); hooks.onSelect?.('s2', selection) }
+  await waitForReconciliation(captured.find(d => d.name === 'hive_lifecycle'))
+  assert.equal((await host.managerHandoverStartup).skipped, 'lifecycle-closed')
+  assert.equal((await host.ownerHandoverStartup).skipped, 'lifecycle-closed')
+  assert.deepEqual([...agents.s1.inbox, ...agents.s2.inbox], [])
+  if (resume) assert.equal((await remote.changeScheduling('resume', await remote.schedulingStatus(), true)).phase, 'active')
   return { host, remote, space, agents, hooks, captured, workspaces }
 }
 
 test('real plugin entry: handover, arrived result, config change and old-session read work through the registered Remote facade', async t => {
   const stateDir = tmp(t)
-  const { host, remote, space, agents, hooks } = bootPlugin(t, stateDir)
+  const { host, remote, space, agents, hooks } = await bootPlugin(t, stateDir)
   host.modelSettings.setGlobal({ role: 'space-manager', selection: P1 })
   let arrivedDuringHandover = null
   hooks.onPermission = sessionId => {
@@ -350,7 +359,7 @@ test('real plugin entry: handover, arrived result, config change and old-session
 
 test('real plugin entry: restart mid-handover preserves original identity and then delivers pending results to it once', async t => {
   const stateDir = tmp(t)
-  const first = bootPlugin(t, stateDir)
+  const first = await bootPlugin(t, stateDir)
   await first.host.managerHandoverStartup
   first.host.modelSettings.setGlobal({ role: 'space-manager', selection: P1 })
   const spaceId = first.space.id
@@ -360,7 +369,7 @@ test('real plugin entry: restart mid-handover preserves original identity and th
   first.remote.managerResultArrive(spaceId, { resultId: 'restart-pending', summary: '重启后仍待反馈' })
   await assert.rejects(() => first.remote.managerHandover(spaceId, { targetSessionId: 's2' }), /正在进行的交接/)
   // Re-open the real entry over the same state directory (fresh process/host goal).
-  const second = bootPlugin(t, stateDir)
+  const second = await bootPlugin(t, stateDir)
   const before = second.host.store.getSpace(spaceId).managerSessionId
   assert.equal(before, 's1')
   const recovered = await second.host.managerHandoverStartup
@@ -379,6 +388,10 @@ test('real plugin entry: restart mid-handover preserves original identity and th
   assert.equal(status.history[0].status, 'failed')
   assert.match(status.history[0].error, /宿主重启/)
   assert.equal(status.results[0].status, 'delivered')
+  const paused = await second.remote.changeScheduling('pause', await second.remote.schedulingStatus(), true)
+  const checked = await second.remote.changeScheduling('reconcile', paused, true)
+  await second.remote.changeScheduling('resume', checked, true)
+  assert.equal((await second.host.managerHandoverStartup).deliveries.length, 0)
   const again = await second.remote.managerRecover()
   assert.equal(again.deliveries.length, 0, '已交付结果不会因再次恢复而重发')
   assert.equal(second.agents.s1.inbox.filter(m => m.kind === 'hive-result').length, 1)
@@ -476,7 +489,7 @@ test('intake reassign only transfers records owned by the outgoing main session 
 
 test('real plugin entry: handover with a null-main child order in the same space commits both ledgers without split', async t => {
   const stateDir = tmp(t)
-  const first = bootPlugin(t, stateDir)
+  const first = await bootPlugin(t, stateDir)
   await first.host.managerHandoverStartup
   const space = first.space
   const now = nowIsoForTest()
@@ -501,9 +514,9 @@ test('real plugin entry: handover with a null-main child order in the same space
 function nowIsoForTest() { return new Date().toISOString() }
 
 
-test('real plugin entry: startup automatically retries a failed handover brief once and delivers pending results once across restarts', async t => {
+test('real plugin entry: manual resume after startup retries a failed handover brief once and delivers pending results once across restarts', async t => {
   const stateDir = tmp(t)
-  const first = bootPlugin(t, stateDir)
+  const first = await bootPlugin(t, stateDir)
   await first.host.managerHandoverStartup
   const spaceId = first.space.id
   first.host.modelSettings.setGlobal({ role: 'space-manager', selection: P1 })
@@ -516,7 +529,7 @@ test('real plugin entry: startup automatically retries a failed handover brief o
   first.remote.managerResultArrive(spaceId, { resultId: 'auto-pending', summary: '重启后自动投递' })
   first.agents.s2.inject = originalInject
 
-  const second = bootPlugin(t, stateDir)
+  const second = await bootPlugin(t, stateDir)
   const auto = await second.host.managerHandoverStartup
   assert.equal(auto.skipped, undefined)
   assert.equal(second.host.store.getSpace(spaceId).managerSessionId, 's2')
@@ -533,7 +546,7 @@ test('real plugin entry: startup automatically retries a failed handover brief o
   assert.equal(second.remote.managerHandoverStatus(spaceId).results[0].status, 'delivered')
 
   // Another restart/recovery must not resend either the brief or the result.
-  const third = bootPlugin(t, stateDir)
+  const third = await bootPlugin(t, stateDir)
   const again = await third.host.managerHandoverStartup
   assert.equal(again.briefs.length, 0)
   assert.equal(again.deliveries.length, 0)
@@ -541,27 +554,25 @@ test('real plugin entry: startup automatically retries a failed handover brief o
   assert.equal(third.agents.s2.inbox.filter(m => m.kind === 'hive-result').length, 0)
 })
 
-test('automatic startup recovery respects the lifecycle gate and paused spaces, then recovers after gates open', async t => {
+test('recovery after manual resume respects the lifecycle gate and paused spaces, then recovers after gates open', async t => {
   // Lifecycle gate closed: neither pending handover nor pending result is touched automatically.
   const stateDir = tmp(t)
-  const first = bootPlugin(t, stateDir)
+  const first = await bootPlugin(t, stateDir)
   await first.host.managerHandoverStartup
   const spaceId = first.space.id
   first.host.managerHandover.ensureBaseline(spaceId)
   first.host.managerHandoverStore.begin({ spaceId, kind: 'handover', fromSessionId: 's1', targetSessionId: 's2', config: { model: P2, permissionPreset: 'read-only', supplement: '未提交' } })
   first.remote.managerResultArrive(spaceId, { resultId: 'gated', summary: '门禁关闭时不得投递' })
   first.host.lifecycle.beginDisable({ reason: 'fixture-disable', inFlight: [], settings: null })
-  const closed = bootPlugin(t, stateDir)
+  const closed = await bootPlugin(t, stateDir, { resume: false })
   const closedOut = await closed.host.managerHandoverStartup
   assert.equal(closedOut.skipped, 'lifecycle-closed')
   assert.equal(closed.agents.s1.inbox.filter(m => m.kind === 'hive-result').length, 0)
   assert.equal(closed.agents.s2.inbox.length, 0)
   assert.ok(closed.host.managerHandoverStore.getSpace(spaceId).pending, '关闭门禁时不得擅自提交/失败未完成交接')
   assert.equal(closed.remote.managerHandoverStatus(spaceId).results[0].status, 'pending')
-  // Human resume opens the gate; the next startup recovers the interrupted handover and delivers to the preserved original manager once.
-  closed.host.lifecycle.recordReconciliation({ report: { entries: [] }, settings: null })
-  closed.host.lifecycle.manualResume({ note: 'human' })
-  const resumed = bootPlugin(t, stateDir)
+  const resumed = closed
+  await resumed.remote.changeScheduling('resume', await resumed.remote.schedulingStatus(), true)
   const resumedOut = await resumed.host.managerHandoverStartup
   assert.equal(resumedOut.recovered.length, 1)
   assert.equal(resumed.host.store.getSpace(spaceId).managerSessionId, 's1')
@@ -570,14 +581,14 @@ test('automatic startup recovery respects the lifecycle gate and paused spaces, 
 
   // Paused space gate: an active sibling space still acts, while the paused space is skipped.
   const stateDir2 = tmp(t)
-  const open = bootPlugin(t, stateDir2)
+  const open = await bootPlugin(t, stateDir2)
   await open.host.managerHandoverStartup
   const pausedId = open.space.id
   open.host.managerHandover.ensureBaseline(pausedId)
   open.host.managerHandoverStore.begin({ spaceId: pausedId, kind: 'handover', fromSessionId: 's1', targetSessionId: 's2', config: { model: P2 } })
   open.remote.managerResultArrive(pausedId, { resultId: 'paused-result', summary: '暂停空间不得投递' })
   open.host.store.setSpaceLifecycle({ spaceId: pausedId, state: 'paused', reason: 'fixture-paused' })
-  const afterPause = bootPlugin(t, stateDir2)
+  const afterPause = await bootPlugin(t, stateDir2)
   const pausedOut = await afterPause.host.managerHandoverStartup
   assert.equal(pausedOut.deliveries.length, 0)
   assert.equal(pausedOut.recovered.length, 0)
@@ -589,7 +600,7 @@ test('automatic startup recovery respects the lifecycle gate and paused spaces, 
 
 test('real plugin entry: deleted manager recovery is exposed as Registered Remote methods with latest config and unknown old history', async t => {
   const stateDir = tmp(t)
-  const { host, remote, space, agents } = bootPlugin(t, stateDir)
+  const { host, remote, space, agents } = await bootPlugin(t, stateDir)
   host.modelSettings.setGlobal({ role: 'space-manager', selection: P1 })
   await remote.managerConfigure(space.id, { permissionPreset: 'read-only', supplement: '恢复时沿用最新角色配置' })
   remote.managerResultArrive(space.id, { resultId: 'remote-recover-result', summary: '下级执行结果继续保留' })
@@ -772,4 +783,23 @@ test('manager recovery regression: host session-list RPC failure leaves old sess
   assert.equal(fx.store.getSpace(sid).managerSessionId, 's1')
   assert.equal(fx.storeLedger.getSpace(sid), null)
   assert.equal(fx.agents.s2.inbox.length, 0)
+})
+
+test('manual pause during native history read keeps manager result pending until the next resume', async t => {
+  const { remote, host, agents, hooks, space } = await bootPlugin(t, tmp(t))
+  host.managerHandover.ensureBaseline(space.id)
+  remote.managerResultArrive(space.id, { resultId: 'pause-read', summary: '核对期间暂停' })
+  const pause = async () => remote.changeScheduling('pause', await remote.schedulingStatus(), true)
+  const resume = async () => {
+    const checked = await remote.changeScheduling('reconcile', await remote.schedulingStatus(), true)
+    await remote.changeScheduling('resume', checked, true)
+  }
+  await pause()
+  hooks.onRead = pause
+  await resume()
+  assert.equal(agents.s1.inbox.length, 0)
+  assert.equal(remote.managerHandoverStatus(space.id).results[0].status, 'pending')
+  hooks.onRead = null
+  await resume()
+  assert.equal(agents.s1.inbox.filter(m => m.kind === 'hive-result').length, 1)
 })

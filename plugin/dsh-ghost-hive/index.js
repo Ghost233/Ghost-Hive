@@ -1725,6 +1725,12 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         review: item => submitRegisteredReview(item.args, item.sessionId, {}, item),
         adjudication: item => submitRegisteredAdjudication(item.args, item.sessionId, item),
       })
+      if (!current()) return []
+      managerHandoverStartup = recoverHandover('manager', managerHandover, current)
+      await managerHandoverStartup
+      if (!current()) return []
+      ownerHandoverStartup = recoverHandover('owner', ownerHandover, current)
+      await ownerHandoverStartup
       if (current()) await resumePendingAdjudications()
       if (current()) await resumePendingReviews()
       if (current()) await capacity.capacityService?.resumeManaged(undefined, missingEvidence({
@@ -2299,8 +2305,19 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   })
   // hiveRemote lets trusted Host fixtures exercise the same Remote facade the Web
   // panel uses, without going through the HTTP gateway.
-  let managerHandoverStartup = null
-  let ownerHandoverStartup = null
+  // Reconciliation is read-only. Both role recoveries wait for manual resume.
+  const skippedHandover = () => ({ skipped: 'lifecycle-closed', recovered: [], reconciled: [], briefs: [], deliveries: [] })
+  let managerHandoverStartup = Promise.resolve(skippedHandover())
+  let ownerHandoverStartup = Promise.resolve(skippedHandover())
+  async function recoverHandover(role, service, current) {
+    if (!current()) return skippedHandover()
+    try {
+      return await service.recoverAndDeliver({ canActSpace: id => current() && canActInSpace(id) })
+    } catch (error) {
+      try { svc('logger')?.warn?.(`dsh-ghost-hive: ${role} handover recovery failed: ${error?.message ?? error}`) } catch { /* logger unavailable */ }
+      return { error: String(error?.message ?? error), recovered: [], reconciled: [], briefs: [], deliveries: [] }
+    }
+  }
   registerHostEntry('dsh-ghost-hive', {
     store, intakeStore, executionStore, worktreeStore, reminders, eventNotifications, onboardingStore, modelSettings,
     mergeStore, settleStore, iterationStore, exchange, reviewStore, executionPrStore, candidateStore, mainSettleStore, finalMergeStore, reworkStore, postDeliveryRepairStore,
@@ -2315,22 +2332,6 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     get ownerHandoverStartup() { return ownerHandoverStartup },
     hiveRemote: remoteService,
   })
-  // #102: automatic restart recovery + pending-result delivery, gated by lifecycle and active spaces.
-  managerHandoverStartup = (async () => {
-    if (!lifecycle.canAct()) return { skipped: 'lifecycle-closed', recovered: [], reconciled: [], briefs: [], deliveries: [] }
-    try { return await managerHandover.recoverAndDeliver({ canActSpace: canActInSpace }) } catch (error) {
-      try { svc('logger')?.warn?.(`dsh-ghost-hive: manager handover recovery failed: ${error?.message ?? error}`) } catch { /* logger unavailable */ }
-      return { error: String(error?.message ?? error), recovered: [], reconciled: [], briefs: [], deliveries: [] }
-    }
-  })()
-  // #175: finish committed owner handovers and re-deliver only still-pending owner consultations.
-  ownerHandoverStartup = (async () => {
-    if (!lifecycle.canAct()) return { skipped: 'lifecycle-closed', recovered: [], reconciled: [], briefs: [], deliveries: [] }
-    try { return await ownerHandover.recoverAndDeliver({ canActSpace: canActInSpace }) } catch (error) {
-      try { svc('logger')?.warn?.(`dsh-ghost-hive: owner handover recovery failed: ${error?.message ?? error}`) } catch { /* logger unavailable */ }
-      return { error: String(error?.message ?? error), recovered: [], reconciled: [], briefs: [], deliveries: [] }
-    }
-  })()
 
   try { svc('logger')?.info?.(`dsh-ghost-hive: loaded ${store.listSpaces().length} space(s)`) } catch { /* logger not ready during early apply */ }
 
