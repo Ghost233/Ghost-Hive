@@ -199,7 +199,7 @@ export function resolveOwnerConfigTarget(space, { repository, workspaceId } = {}
   return target
 }
 
-export function openHiveStore(filePath, { now = () => new Date() } = {}) {
+export function openHiveStore(filePath, { beforeWrite, now = () => new Date() } = {}) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 })
   let document
   if (fs.existsSync(filePath)) {
@@ -213,6 +213,7 @@ export function openHiveStore(filePath, { now = () => new Date() } = {}) {
   }
 
   function persist(next) {
+    beforeWrite?.()
     const temp = `${filePath}.${process.pid}.tmp`
     fs.writeFileSync(temp, JSON.stringify(next, null, 2) + '\n', { mode: 0o600 })
     fs.renameSync(temp, filePath)

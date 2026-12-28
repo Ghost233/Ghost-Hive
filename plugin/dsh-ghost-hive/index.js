@@ -22,7 +22,7 @@ import { openIntegrationMergeStore } from './lib/integration-merge-store.js'
 import { openIntegrationSettleStore } from './lib/integration-settle-store.js'
 import { openReviewStore } from './lib/review-store.js'
 import { openReviewPool } from './lib/scheduler.js'
-import { ReviewError, startIndependentReview, deliverReviewBriefing, submitReviewRound, requestExecutorFix, resubmitForReview, replaceReviewer, observeReviewTestRuns, readReviewTestRuns, readReviewTestRunRefs, formatSafeTestRunRef, resolveReviewRerunCommand } from './lib/review.js'
+import { ReviewError, readCandidate, startIndependentReview, deliverReviewBriefing, submitReviewRound, requestExecutorFix, resubmitForReview, replaceReviewer, observeReviewTestRuns, readReviewTestRuns, readReviewTestRunRefs, formatSafeTestRunRef, resolveReviewRerunCommand } from './lib/review.js'
 import { createReviewAutoFix } from './lib/review/auto-fix.js'
 import { startAdjudication, submitAdjudication, createAdjudicationCoordinator, reconcilePendingAdjudications } from './lib/adjudicate.js'
 import { createAutoReviewCoordinator } from './lib/review/auto-review.js'
@@ -84,9 +84,10 @@ import { matchRepoCheckInstruction, readDirectUserText } from './lib/repo/check-
 import { executeDependencyVerification, renderDependencyVerification } from './lib/intake/dependency-verification.js'
 import { executeCancellationCoordination, renderCancellationCoordination } from './lib/intake/cancellation-coordination.js'
 import { executeMisassignmentReassignment, renderMisassignmentReassignment } from './lib/intake/misassignment.js'
-import { createReminderService } from './lib/reminders.js'
+import { createReminderService, noticeMessage } from './lib/reminders.js'
 import { createEventNotificationService } from './lib/automation/event-rules.js'
 
+import { missingEvidence, recoverResults, recoveryGuard } from './lib/task-return/recover.js'
 import { createTaskReturnService, taskReturnHeader } from './lib/task-return/index.js'
 
 import { createCoalesceService } from './lib/coalesce/service.js'
@@ -105,7 +106,7 @@ import { createDecisionService } from './lib/decisions.js'
 import { executeCoordinateIteration, renderCoordinatePlan } from './lib/coordinate.js'
 import { createExchangeService } from './lib/exchange.js'
 import { createInterventionService, parseInterventionReference } from './lib/intervention/recheck.js'
-import { recoverIssueExecution } from './lib/recovery.js'
+import { inspectIssueReadonly, recoverIssueExecution } from './lib/recovery.js'
 import { handoverIssueExecution, authorizeHandoverActor, recoverIssueFromTicket, renderTicketRecoveryBrief } from './lib/handover/index.js'
 import { executeResearchDelivery, verifiedReportReceipt } from './lib/research-delivery.js'
 import { originalDeliveryOriginal, parseDeliveryRequirements, combinedDeliveryLevel } from './lib/delivery-requirements.js'
@@ -141,7 +142,7 @@ import { bindHiveAuthorizationModelSlot, createHiveAuthorizationSelection } from
 import { registerStartAuthorizationCommand } from './lib/start/command.js'
 import { createAnswerContinuation } from './lib/inbox/answer-continuation.js'
 import { createKeyReportingService } from './lib/reporting/key-reporting.js'
-import { createSchedulingControl, openLifecycleGate, describeInFlight, reconcileDisableWindow, settingsDigest, diffSettings, bindResumeAuthorization, manualResumeWithAuthorization, authorizeGlobalOperator } from './lib/lifecycle-gate.js'
+import { createSchedulingControl, openLifecycleGate, describeInFlight, reconcileDisableWindow, settingsDigest, diffSettings, bindResumeAuthorization, authorizeGlobalOperator } from './lib/lifecycle-gate.js'
 import { routeStandaloneReviewResult, assertStandaloneOwner, assertStandaloneReviewCaller, assertStandaloneRecoveryCaller, resolveStandaloneBinding, buildStandaloneOwnerHandoffInstruction } from './lib/standalone/index.js'
 import { installRoleSkills } from './lib/skills/role-skills.js'
 import { installExecutorSkills } from './lib/skills/executor-skills.js'
@@ -820,19 +821,22 @@ function renderReleaseDeployResult(value) {
 
 export function apply(ctx, config) {
 const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() !== '' ? config.stateDir.trim() : dshPath('data', 'dsh-ghost-hive')
+  const lifecyclePath = typeof config?.lifecyclePath === 'string' && config.lifecyclePath.trim() !== '' ? config.lifecyclePath.trim() : path.join(stateDir, 'lifecycle.json')
+  const lifecycle = openLifecycleGate(lifecyclePath, { startup: true })
+  ctx.effect?.(() => () => lifecycle.dispose(), 'dsh-ghost-hive.lifecycle-window')
   const svc = name => (typeof ctx.get === 'function' ? ctx.get(name) : ctx[name])
   // #114 independent authorization-model selection through the Host's official
   // auxiliary-model preference row. This slot only feeds Hive action authorization.
   const authorizationModelSlot = bindHiveAuthorizationModelSlot(ctx, svc('logger'))
   const authorizationModelSelection = action => createHiveAuthorizationSelection({ config, action, slot: authorizationModelSlot })
-  const store = openHiveStore(path.join(stateDir, 'spaces.json'))
+  const store = openHiveStore(path.join(stateDir, 'spaces.json'), { beforeWrite: lifecycle.requireCurrentLoad })
   // M3 #205: register manager/owner role Skills through the native DSH skill
   // registry when available (optional service; core Hive never requires it).
   installRoleSkills(ctx, { logger: svc('logger') })
   // M3 #206: register the executor role Skill through the same native service.
   installExecutorSkills(ctx, { logger: svc('logger') })
-  const intakeStore = openIntakeStore(path.join(stateDir, 'intakes.json'))
-  const executionStore = config?.capacityExecutionStore ?? openExecutionStore(path.join(stateDir, 'executions.json'))
+  const intakeStore = openIntakeStore(path.join(stateDir, 'intakes.json'), { beforeWrite: lifecycle.requireCurrentLoad })
+  const executionStore = config?.capacityExecutionStore ?? openExecutionStore(path.join(stateDir, 'executions.json'), { beforeWrite: lifecycle.requireCurrentLoad })
   const managerHandoverStore = openManagerHandoverStore(path.join(stateDir, 'manager-handover.json'))
   const ownerHandoverStore = openOwnerHandoverStore(path.join(stateDir, 'owner-handover.json'))
   const coalesce = createCoalesceService({
@@ -990,10 +994,11 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   const adjudicationWorkKey = issueKey => 'adjudication:' + issueKey
   // Issue #218: one global review/adjudication admission ledger. It is separate
   // from development capacity; queued work persists but never auto-starts on boot.
+  let recoveryHolds = () => false
   const reviewPool = openReviewPool({
     filePath: path.join(stateDir, 'review-pool.json'),
     capacity: Number.isSafeInteger(config?.reviewCapacity) ? config.reviewCapacity : undefined,
-    canStart: entry => lifecycle.canAct() && canActInSpace(entry.spaceId),
+    canStart: entry => lifecycle.canAct() && !recoveryHolds(entry.workKey) && canActInSpace(entry.spaceId),
     start: async entry => {
       const payload = entry.payload ?? {}
       if (entry.auto === true) {
@@ -1048,11 +1053,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   const mergeAdapter = () => config?.settleAdapters?.merge ?? createGhIntegrationMergeAdapter({ exec: execFileAsync, env: process.env })
   const resolveTestCommand = exec => ({ record, test }) => resolveReviewRerunCommand({ record, test, executionStore, sessionController: svc('sessionController'), signal: exec.signal })
   const issueAdapter = () => config?.settleAdapters?.issue ?? createGhIntegrationSettleAdapter({ exec: execFileAsync, env: process.env })
-  // T57a: the disable window survives the plugin fiber. On dispose we snapshot
-  // in-flight work; on the next activation the gate stays closed until a
-  // reconciliation and an explicit manual resume.
-  const lifecyclePath = typeof config?.lifecyclePath === 'string' && config.lifecyclePath.trim() !== '' ? config.lifecyclePath.trim() : path.join(stateDir, 'lifecycle.json')
-  const lifecycle = openLifecycleGate(lifecyclePath)
+
   // M4 #155: CI observations update this ledger without a model. Only a pending
   // current-candidate required-check failure asks the unified capacity scheduler
   // to resume the current effective executor; delivery receipt closes the wake.
@@ -1087,10 +1088,11 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   })
   const cleanupStore = config?.autoCleanup === true ? openCleanupStore(path.join(stateDir, 'cleanup.json')) : null
   const cleanupStores = { worktreeStore, iterationStore, executionStore, reviewStore, adjudicationStore, mainSettleStore, finalMergeStore }
-  const canActInSpace = spaceId => {
+  const activeSpace = spaceId => {
     const space = store.getSpace(spaceId)
-    return lifecycle.canAct() && Boolean(space && spaceLifecycleOf(space) === 'active')
+    return Boolean(space && spaceLifecycleOf(space) === 'active')
   }
+  const canActInSpace = spaceId => lifecycle.canAct() && activeSpace(spaceId)
   const currentManagerSessionId = space => {
     if (!space) return null
     if (typeof space.managerSessionId === 'string' && space.managerSessionId.trim() !== '') return space.managerSessionId.trim()
@@ -1629,28 +1631,42 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     if (!url) return { error: '没有已绑定的远端地址' }
     const branch = typeof repo?.devBranch?.name === 'string' ? repo.devBranch.name : null
     try {
-      const out = execFileSync('git', ['ls-remote', url, branch ? 'refs/heads/' + branch : 'HEAD'], { encoding: 'utf8', timeout: 20_000, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } })
+      const { stdout: out } = await execFileAsync('git', ['ls-remote', url, branch ? 'refs/heads/' + branch : 'HEAD'], { encoding: 'utf8', timeout: 20_000, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } })
       const refs = {}
       for (const line of out.trim().split('\n').filter(Boolean)) { const [sha, ref] = line.split(/\s+/); if (sha && ref) refs[ref] = sha }
       return { refs, url }
     } catch (error) { return { error: String(error?.message ?? error).slice(0, 300), url } }
   }
+  const isGithubOrigin = url => /^(?:https?:\/\/github\.com\/|git@github\.com:)/i.test(url)
   const issueStateOf = async ({ record, intake }) => {
     if (!record || !intake) return { error: '缺少执行登记或接管记录' }
     const repo = repoOf(record)
     if (!repo) return { error: '空间或仓库绑定缺失' }
     // Never run gh against a non-GitHub origin (isolated fixtures use local remotes).
     const originUrl = repo.remote?.url ?? null
-    if (originUrl !== null && !/^https?:\/\/github\.com\//i.test(originUrl) && !/^git@github\.com:/i.test(originUrl)) return { error: '远端不是 GitHub 地址，工单状态未核实' }
+    if (!isGithubOrigin(originUrl)) return { error: '远端不是 GitHub 地址，工单状态未核实' }
     const ref = { host: intake.host, owner: intake.owner, repo: intake.repo, number: intake.number, repoKey: intake.repoKey, url: intake.url, key: intake.repoKey + '#' + intake.number }
     try {
       const issue = await readGitHubIssue({ repoPath: repo.workspacePath, originUrl, ref, env: process.env })
       return { state: issue.state, source: 'github' }
     } catch (error) { return { error: String(error?.message ?? error).slice(0, 300) } }
   }
+  const pullRequests = async (record, intake) => {
+    const repo = repoOf(record)
+    const originUrl = repo?.remote?.url
+    if (!isGithubOrigin(originUrl)) return null
+    const registration = executionPrStore.list().findLast(pr => pr.executionId === record.id)
+    const head = registration?.branch ?? record.branch
+    const base = registration?.baseBranch ?? repo.devBranch?.name
+    if (!head || !base) return null
+    const prs = await createGhExecutionPrAdapter({ exec: execFileAsync, env: process.env }).find({
+      worktreePath: repo.workspacePath, host: intake.host, owner: intake.owner, repo: intake.repo, originUrl, head, base,
+    })
+    return prs.map(({ number, state, headSha }) => ({ number, state, headSha }))
+  }
   const currentSettings = () => settingsDigest({ store, intakeStore, executionStore })
-  const suspendScheduling = reason => lifecycle.beginDisable({
-    reason,
+  const suspendScheduling = cancelResume => lifecycle.beginDisable({
+    reason: 'settings', cancelResume,
     inFlight: describeInFlight({ executionStore, intakeStore, headCommit: headCommitOf, remoteBaseline: remoteTrackingOf }),
     settings: currentSettings(),
   })
@@ -1664,45 +1680,89 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       return store.isRemovedSpace(spaceId) ? 'unbound' : null
     } })
   }
-  const reconcileScheduling = async () => {
+  const recoverNativeResults = (apply, current) => recoverResults({
+    executionStore, reviewStore, adjudicationStore, taskReturn, intakeStore,
+    canActInSpace: spaceId => current() && activeResultSpace(spaceId),
+    readEvents: sessionId => readSessionEvents(svc('sessionController'), sessionId, AbortSignal.timeout(5000), { strict: true }),
+    review: (args, sessionId) => submitRegisteredReview(args, sessionId, {}),
+    adjudication: (args, sessionId) => submitRegisteredAdjudication(args, sessionId, undefined, true),
+  }, apply)
+  const inspectScheduling = async () => {
+    if (!lifecycle.isCurrentLoad()) throw new Error('Hive 实例已失效。')
     const current = lifecycle.snapshot()
     if (current.phase === 'active') throw new Error('Hive 正在运行，没有停用窗口可核对。')
     let controller = null
     try { controller = svc('sessionController') ?? null } catch { controller = null }
-    const nativeState = controller === null ? null : async sessionId => {
-      const state = await controller.state({ sessionId }, AbortSignal.timeout(5000))
-      const listed = await controller.list({}, AbortSignal.timeout(5000))
-      return { running: state?.running === true, pendingInput: state?.pendingInput ?? [], listed: (listed?.items ?? []).some(item => item.sessionId === sessionId) }
+    const nativeState = controller === null ? null : async (sessionId, record) => {
+      if (!record || record.sessionId !== sessionId) throw new Error('执行会话已变化')
+      const { session, receipts, worktree } = await inspectIssueReadonly({
+        repoKey: record.repoKey, number: record.number, executionStore, sessionController: controller, signal: AbortSignal.timeout(5000),
+      })
+      return { running: session.running, pendingInput: session.pendingInput, listed: session.listReadable ? !!session.row : null,
+        error: session.error, receipts: Object.fromEntries(receipts), worktree, events: session.events }
     }
     const after = currentSettings()
+    const recoveredResults = await recoverNativeResults(false)
     const report = await reconcileDisableWindow({
       window: current.window,
-      executionStore, intakeStore, nativeState,
+      executionStore, intakeStore, nativeState, remoteBaseline: remoteTrackingOf,
       headCommit: headCommitOf, countCommits: countCommitsBetween,
-      remoteState: remoteStateOf, issueState: issueStateOf,
+      remoteState: remoteStateOf, issueState: issueStateOf, pullRequests,
       settings: { before: current.window?.settings ?? null, after, diff: diffSettings(current.window?.settings, after) },
     })
-    lifecycle.recordReconciliation({ report, settings: { after }, generation: current.generation })
+    if (lifecycle.snapshot().reconciliations.length !== current.reconciliations.length) throw new Error('核对结果已刷新。')
+    report.recoveredResults = recoveredResults
+    return { report, settings: { after }, generation: current.generation }
+  }
+  const reconcileScheduling = async () => {
+    const check = await inspectScheduling()
+    const { report } = check
+    lifecycle.recordReconciliation(check)
     return { lifecycle: lifecycle.snapshot(), report }
   }
-  const afterSchedulingResume = async () => {
-    await resumePendingAdjudications()
-    await resumePendingReviews()
+  const receiveSchedulingResults = async ({ report }, current) => {
+    const stores = { executionStore, reviewStore, adjudicationStore }
+    recoveryHolds = recoveryGuard(stores, report.recoveredResults)
+    const results = await recoverNativeResults(true, current)
+    if (!current()) return
+    recoveryHolds = recoveryGuard(stores, results)
+    await taskReturn.resumePending({
+      review: item => submitRegisteredReview(item.args, item.sessionId, {}, item),
+      adjudication: item => submitRegisteredAdjudication(item.args, item.sessionId, item),
+    })
+    return results
   }
-  if (typeof ctx.effect === 'function') {
-    ctx.effect(() => () => {
-      if (!lifecycle.canAct()) return
-      try {
-        suspendScheduling('plugin-disposed')
-      } catch (error) {
-        // Teardown must never throw, but a silent failure would lose the window:
-        // keep a bounded diagnostic beside the state so the next activation can see it.
-        try { fs.writeFileSync(path.join(stateDir, 'lifecycle-dispose-error.json'), JSON.stringify({ at: new Date().toISOString(), error: String(error?.stack ?? error).slice(0, 2000) }, null, 2) + '\n') } catch { /* last resort */ }
-      }
-    }, 'dsh-ghost-hive.lifecycle-window')
+  const afterSchedulingResume = async recoveredResults => {
+    const generation = lifecycle.snapshot().generation
+    const current = () => lifecycle.canAct() && lifecycle.snapshot().generation === generation
+    try {
+      managerHandoverStartup = recoverHandover('manager', managerHandover, current)
+      await managerHandoverStartup
+      if (!current()) return []
+      ownerHandoverStartup = recoverHandover('owner', ownerHandover, current)
+      await ownerHandoverStartup
+      if (current()) await resumePendingAdjudications()
+      if (current()) await resumePendingReviews()
+      if (current()) await capacity.capacityService?.resumeManaged(undefined, missingEvidence({
+        executionStore, reviewStore, adjudicationStore, intakeStore, taskReturn, selection: supervisionConfigResolved,
+        verifyRole: async (review, row, events) => {
+          if (row.kind === 'review') assertNativeReviewContextBound({ reviewStore, record: review, reviewerSessionId: row.sessionId, events })
+          const candidate = await readCandidate({ exec: execFileAsync, worktreePath: review.worktreePath })
+          return !candidate.dirty && candidate.branch === review.branch && candidate.head === row.candidate
+        },
+        get llm() { return svc('llm') }, agent: id => svc('agents')?.get(id),
+        readQueue: async sessionId => (await svc('sessionController').state({ sessionId }, AbortSignal.timeout(5000))).queue,
+        canActInSpace: id => current() && canActInSpace(id),
+        readEvents: id => readSessionEvents(svc('sessionController'), id, AbortSignal.timeout(5000), { strict: true }),
+      }, recoveredResults))
+      return recoveredResults
+    } catch (error) {
+      // A broken ledger cannot be used to build an in-flight snapshot.
+      if (current()) lifecycle.beginDisable({ reason: 'result-recovery-failed' })
+      throw error
+    }
   }
-  // T45: proactive reminders read the same stores; wrap their mutating methods so
-  // every durable change triggers one serialized scan. The first alert fires as
+  // Reminder hooks coalesce durable changes into a serialized scan. The first alert fires as
   // soon as the event is saved — no extra review gates it — and the one-shot
   // startup scan catches events recorded while the host was down. Read-only
   // methods are never wrapped.
@@ -1812,6 +1872,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   const configuredDiagnosisRecoveryMs = Number(config?.diagnosisRecoveryMs ?? process.env.DSH_HIVE_DIAGNOSIS_RECOVERY_MS)
   const DIAGNOSIS_RECOVERY_MS = Number.isFinite(configuredDiagnosisRecoveryMs) && configuredDiagnosisRecoveryMs > 0 ? configuredDiagnosisRecoveryMs : 10_000
   const diagnosisRecoveryTimer = setInterval(() => {
+    if (!lifecycle.canAct()) return
     diagnosis.recoverPending().catch(error => {
       try { svc('logger')?.warn?.('dsh-ghost-hive diagnosis recovery timer: ' + (error?.stack ?? error)) } catch { /* logger optional */ }
     })
@@ -1869,6 +1930,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   })
   const PERIODIC_TICK_MS = 30_000
   const periodicTimer = setInterval(() => {
+    if (!lifecycle.canAct()) return
     eventNotifications.retry().catch(() => {})
     reminders.scan().catch(() => {})
     periodicReports.tick().catch(() => {})
@@ -1888,6 +1950,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   const configuredPollMs = Number(config?.repoCheckPollMs)
   const REPO_CHECK_POLL_MS = Number.isFinite(configuredPollMs) && configuredPollMs > 0 ? configuredPollMs : 60_000
   const repoCheckTimer = setInterval(() => {
+    if (!lifecycle.canAct()) return
     repoDescriptions.tickRepoChecks().catch(error => {
       try { svc('logger')?.warn?.('dsh-ghost-hive repo description check tick: ' + (error?.stack ?? error)) } catch { /* logger optional */ }
     })
@@ -1946,11 +2009,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     refreshSource: () => managedPoll.tick(), config, logger: svc('logger'),
   })
   automation.start()
-  // T46b: 30-day history expiry. The first sweep runs synchronously before any
-  // Remote/tool can serve a read, so a Host that was down (or a plugin that was
-  // disabled/uninstalled) cleans persisted history first and only then displays.
-  // Reads also apply the horizon between sweeps. The sweep never resolves a
-  // task: it only drops expired history fields and keeps current state.
+  // Reads enforce the 30-day horizon. Startup must not prune persisted history.
   const sweep = () => {
     try {
       const result = sweepHistory({ intakeStore, executionStore, reminders })
@@ -1962,8 +2021,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       return null
     }
   }
-  sweep()
-  const retentionTimer = setInterval(sweep, RETENTION_SWEEP_MS)
+  const retentionTimer = setInterval(() => { if (lifecycle.canAct()) sweep() }, RETENTION_SWEEP_MS)
   retentionTimer.unref?.()
   // T47a: business decisions live in their own ledger keyed by the stable inbox
   // event id; they never touch task records, capacity or DSH permissions.
@@ -1984,7 +2042,12 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   const readHandoverEvents = sessionId => readSessionEvents(svc('sessionController'), sessionId, AbortSignal.timeout(20000))
   const handoverHosts = {
     resolveAgent: async sessionId => { const resolved = await svc('sessionController').resolveAgent(sessionId); return resolved?.agent ?? null },
-    inject: (agent, message) => agent.inject(message),
+    inject: (agent, message) => {
+      const notice = noticeMessage([{ type: 'text', text: message.text }], {
+        kind: message.kind, form: 'notice', summary: message.summary,
+      })
+      return agent.inject(Object.freeze({ ...message, ...notice, id: message.id }))
+    },
     setModel: (agent, selection) => agent.model.select(selection),
     setPermission: (sessionId, preset) => {
       const live = svc('sessions').get(sessionId)
@@ -2005,6 +2068,61 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         .map(event => ({ id: event.id, issueKey: event.issueKey, type: event.type, title: event.title }))
     } catch { return [] }
   }
+  const handoverOutcomes = ({ spaceId }) => {
+    const items = []
+    try {
+      for (const record of finalMergeStore?.list?.() ?? []) {
+        if (record.spaceId !== spaceId || !['approved', 'merged'].includes(record.status)) continue
+        items.push({ key: record.issueKey, kind: 'final-merge', status: record.status, summary: record.pr?.number ? `PR #${record.pr.number}` : null })
+      }
+    } catch { /* optional store */ }
+    try {
+      for (const record of mainSettleStore?.list?.() ?? []) {
+        if (record.spaceId !== spaceId) continue
+        items.push({ key: `${record.mainKey}#${record.mainNumber}:${record.repoKey}`, kind: 'main-delivery', status: record.status ?? null, summary: record.pr?.number ? `PR #${record.pr.number}` : null })
+      }
+    } catch { /* optional store */ }
+    try {
+      for (const record of mergeStore?.list?.() ?? []) {
+        if (record.spaceId !== spaceId || !['merged', 'verified', 'settled'].includes(record.status)) continue
+        items.push({ key: record.issueKey, kind: 'integration-merge', status: record.status, summary: record.pr?.number ? `PR #${record.pr.number}` : null })
+      }
+    } catch { /* optional store */ }
+    try {
+      for (const record of executionPrStore?.list?.() ?? []) {
+        if (record.spaceId !== spaceId || !record.pr?.number) continue
+        items.push({ key: record.issueKey, kind: 'execution-pr', status: record.status ?? null, summary: `PR #${record.pr.number}` })
+      }
+    } catch { /* optional store */ }
+    try {
+      for (const record of reviewStore?.list?.() ?? []) {
+        if (record.spaceId !== spaceId || record.status !== 'passed') continue
+        items.push({ key: record.issueKey, kind: 'review', status: 'passed', summary: record.currentCandidate?.round ? `第 ${record.currentCandidate.round} 轮通过` : '审查通过' })
+      }
+    } catch { /* optional store */ }
+    return items
+  }
+  const handoverAuthorization = ({ spaceId }) => {
+    const policy = startAuthorizationStore.policy()
+    const policyRevision = startAuthorizationStore.revision()
+    const resolved = resolveStartPolicy(policy, { spaceId })
+    const spaceKeys = new Set(intakeStore.listTakeovers().filter(item => item.spaceId === spaceId).map(item => `${item.repoKey}#${item.number}`))
+    const manualDecisions = Object.entries(startAuthorizationStore.manualDecisions?.() ?? {})
+      .filter(([issueKey]) => spaceKeys.has(issueKey))
+      .map(([issueKey, entry]) => ({ issueKey, decision: entry.decision, recordedAt: entry.recordedAt ?? null, usedAt: entry.usedAt ?? null }))
+    const denials = Object.entries(startAuthorizationStore.denials?.() ?? {})
+      .filter(([issueKey]) => spaceKeys.has(issueKey))
+      .map(([issueKey, entry]) => ({ issueKey, reason: entry.reason, recordedAt: entry.recordedAt ?? null }))
+    return {
+      policyStatus: 'verified',
+      policyRevision,
+      startMode: resolved.mode ?? 'manual',
+      forbidden: resolved.forbidden === true,
+      sourceRule: resolved.forbiddenSourceRule ?? resolved.modeSourceRule ?? null,
+      manualDecisions,
+      denials,
+    }
+  }
   const managerHandover = createManagerHandover({
     store, intakeStore, executionStore, modelSettings, decisions, handoverStore: managerHandoverStore,
     workspaceRegistry: handoverRegistry,
@@ -2019,7 +2137,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       const catalog = await readModelCatalog(svc('llm'))
       return modelSettings.resolveRole({ role: 'space-manager', spaceId, repoKey: repo ? repositoryKey(repo) : null, catalog })
     },
-    briefSources: { pendingDecisions: pendingHandoverDecisions },
+    briefSources: { pendingDecisions: pendingHandoverDecisions, outcomes: handoverOutcomes, authorization: handoverAuthorization },
   })
   // #175: repository-owner handover. One durable ledger, independent state per repo.
   const ownerHandover = createOwnerHandover({
@@ -2037,7 +2155,10 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   // #196: formal task returns route to the actual manager/requester and report
   // cumulative batch summaries to the supervisor; consults, major alerts and
   // pending decisions keep their existing channels.
-  const taskReturn = createTaskReturnService({ stateDir, store, intakeStore, executionStore, consult, lifecycle, ctx })
+  const scheduling = createSchedulingControl({ lifecycle, queue: schedulingQueue, reconcile: reconcileScheduling,
+    pause: suspendScheduling, preflight: inspectScheduling, receive: receiveSchedulingResults, afterResume: afterSchedulingResume })
+  const activeResultSpace = spaceId => scheduling.resultGate.canAct() && activeSpace(spaceId)
+  const taskReturn = createTaskReturnService({ stateDir, store, intakeStore, executionStore, consult, lifecycle: scheduling.resultGate, ctx })
   const suggestionLedger = openSuggestionStore(path.join(stateDir, 'suggestions.json'))
   const suggestions = createSuggestionService({
     store, intakeStore, executionStore, reviewStore, offlineStore,
@@ -2049,6 +2170,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       const original = store[method].bind(store)
       store[method] = (...args) => {
         const result = original(...args)
+        if (!lifecycle.canAct()) return result
         if (store === intakeStore) capacity.capacityService?.notifyIntakeMutation?.()
         reminders.scan()
         supervision?.noteChange()
@@ -2068,7 +2190,13 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   }
   hookStoreMutations(intakeStore, ['takeOver', 'takeOverPlan', 'refreshPlan', 'recordProgressQuery', 'adjustScope', 'bindStandaloneOwner'])
   hookStoreMutations(executionStore, ['acquireSeat', 'releaseSeat', 'update'])
-  const startupScan = setTimeout(() => { eventNotifications.retry().catch(() => {}); reminders.scan(); resumePendingAdjudications(); resumePendingReviews() }, 1500)
+  const startupScan = setTimeout(() => {
+    if (!lifecycle.canAct()) return
+    eventNotifications.retry().catch(() => {})
+    reminders.scan()
+    resumePendingAdjudications()
+    resumePendingReviews()
+  }, 1500)
   startupScan.unref?.()
   // 注销插件时取消合并后的回调与定时器（提醒的重试定时器由 dispose 统一清理）。
   ctx.effect?.(() => () => { clearTimeout(startupScan); clearInterval(periodicTimer); clearInterval(retentionTimer); clearInterval(repoCheckTimer); clearInterval(diagnosisRecoveryTimer); repoDescriptions.dispose(); discoveryLoop.stop(); discovery.dispose(); managedPoll.dispose(); automation.dispose(); executorFollowUps.dispose(); workRecordRecovery.dispose(); eventNotifications.dispose(); reminders.dispose(); supervision.dispose() }, 'ghost-hive: reminder, periodic report, repo check, discovery, retention, diagnosis recovery and supervision timers')
@@ -2116,7 +2244,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       // one-shot and obeys the lifecycle gate, space pause, manual-stop and scope
       // state; a restart never acts as a resend or user continue command.
       Promise.resolve().then(() => {
-        if (capacity.capacityService !== service) return null
+        if (!lifecycle.canAct() || capacity.capacityService !== service) return null
         return service.recoverOnStartup()
       }).catch(error => {
         try { svc('logger')?.warn?.('dsh-ghost-hive: startup capacity recovery failed: ' + String(error?.message ?? error)) } catch { /* logger optional */ }
@@ -2192,7 +2320,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       schema: { type: 'object', additionalProperties: true, properties: { accepted: { type: 'boolean', required: true }, duplicate: { type: 'boolean' } } },
       render: (_args, value) => [{
         type: 'text',
-        text: taskReturnHeader(value.delivery.issueKey, value.duplicate)
+        text: (value.delivery.pendingNotice ? '正式任务结果已收件，待恢复通知，不代表验收通过。工单：' + value.delivery.issueKey : taskReturnHeader(value.delivery.issueKey, value.duplicate))
           + '\n接收方：' + value.delivery.recipientSessionId + '（' + (value.delivery.route === 'requester' ? '发起方' : '主管') + '）'
           + '\n批次进度：' + value.batch.returnedCount + '/' + value.batch.totalManaged,
       }],
@@ -2244,8 +2372,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   })
 
   remoteService = registerHiveRemote(ctx, {
-    scheduling: createSchedulingControl({ lifecycle, queue: schedulingQueue, reconcile: reconcileScheduling,
-      pause: () => suspendScheduling('settings'), afterResume: afterSchedulingResume }),
+    scheduling: { status: scheduling.status, change: scheduling.change },
     store, workspaceRegistry: ctx.workspaceRegistry ?? svc('workspaceRegistry'), intakeStore, executionStore,
     capacityService: capacity.capacityService, onboardingStore, modelSettings, reminders, eventNotifications, inboxReads, decisions, answerContinuation, lifecycleGate: lifecycle,
     supervisionConfig: { enabled: supervisionConfigResolved.enabled, provider: supervisionConfigResolved.provider, model: supervisionConfigResolved.model, timeoutMs: supervisionConfigResolved.timeoutMs },
@@ -2256,8 +2383,19 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   })
   // hiveRemote lets trusted Host fixtures exercise the same Remote facade the Web
   // panel uses, without going through the HTTP gateway.
-  let managerHandoverStartup = null
-  let ownerHandoverStartup = null
+  // Reconciliation is read-only. Both role recoveries wait for manual resume.
+  const skippedHandover = () => ({ skipped: 'lifecycle-closed', recovered: [], reconciled: [], briefs: [], deliveries: [] })
+  let managerHandoverStartup = Promise.resolve(skippedHandover())
+  let ownerHandoverStartup = Promise.resolve(skippedHandover())
+  async function recoverHandover(role, service, current) {
+    if (!current()) return skippedHandover()
+    try {
+      return await service.recoverAndDeliver({ canActSpace: id => current() && canActInSpace(id) })
+    } catch (error) {
+      try { svc('logger')?.warn?.(`dsh-ghost-hive: ${role} handover recovery failed: ${error?.message ?? error}`) } catch { /* logger unavailable */ }
+      return { error: String(error?.message ?? error), recovered: [], reconciled: [], briefs: [], deliveries: [] }
+    }
+  }
   registerHostEntry('dsh-ghost-hive', {
     store, intakeStore, executionStore, worktreeStore, reminders, eventNotifications, onboardingStore, modelSettings,
     mergeStore, settleStore, iterationStore, exchange, reviewStore, executionPrStore, candidateStore, mainSettleStore, finalMergeStore, reworkStore, postDeliveryRepairStore,
@@ -2272,22 +2410,6 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     get ownerHandoverStartup() { return ownerHandoverStartup },
     hiveRemote: remoteService,
   })
-  // #102: automatic restart recovery + pending-result delivery, gated by lifecycle and active spaces.
-  managerHandoverStartup = (async () => {
-    if (!lifecycle.canAct()) return { skipped: 'lifecycle-closed', recovered: [], reconciled: [], briefs: [], deliveries: [] }
-    try { return await managerHandover.recoverAndDeliver({ canActSpace: canActInSpace }) } catch (error) {
-      try { svc('logger')?.warn?.(`dsh-ghost-hive: manager handover recovery failed: ${error?.message ?? error}`) } catch { /* logger unavailable */ }
-      return { error: String(error?.message ?? error), recovered: [], reconciled: [], briefs: [], deliveries: [] }
-    }
-  })()
-  // #175: finish committed owner handovers and re-deliver only still-pending owner consultations.
-  ownerHandoverStartup = (async () => {
-    if (!lifecycle.canAct()) return { skipped: 'lifecycle-closed', recovered: [], reconciled: [], briefs: [], deliveries: [] }
-    try { return await ownerHandover.recoverAndDeliver({ canActSpace: canActInSpace }) } catch (error) {
-      try { svc('logger')?.warn?.(`dsh-ghost-hive: owner handover recovery failed: ${error?.message ?? error}`) } catch { /* logger unavailable */ }
-      return { error: String(error?.message ?? error), recovered: [], reconciled: [], briefs: [], deliveries: [] }
-    }
-  })()
 
   try { svc('logger')?.info?.(`dsh-ghost-hive: loaded ${store.listSpaces().length} space(s)`) } catch { /* logger not ready during early apply */ }
 
@@ -3384,25 +3506,36 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     async execute(args, exec) {
       const role = typeof args.role === 'string' ? args.role.trim() : ''
       const spaceId = typeof args.spaceId === 'string' && args.spaceId.trim() !== '' ? args.spaceId.trim() : null
-      const target = assertModelConfigurationAuthority({ listSpaces: () => store.listSpaces(), workspaceRegistry: ctx.workspaceRegistry, agent: exec.agent, spaceId })
-      const boundRepositories = store.listSpaces().flatMap(space => allSpaceRepos(space).map(repo => ({ spaceId: space.id, spaceName: space.name, repoName: repo.repoName ?? null })))
+      const spaces = store.listSpaces()
+      const target = assertModelConfigurationAuthority({ listSpaces: () => spaces, workspaceRegistry: ctx.workspaceRegistry, agent: exec.agent, spaceId })
+      const targetRepoKey = repositoryKey(target.repo)
+      const targetWorkspaceId = target.repo.workspaceId ?? null
+      const boundRepositories = spaces.flatMap(space => allSpaceRepos(space).map(repo => ({
+        spaceId: space.id,
+        spaceName: space.name,
+        repoName: repo.repoName ?? null,
+        repoKey: repositoryKey(repo),
+        workspaceId: repo.workspaceId ?? null,
+      })))
       const intent = analyzeModelConfigurationIntent(await readCurrentTurnUserText(exec.agent), {
         role, spaceId, followGlobal: args.followGlobal === true,
         provider: args.provider, model: args.model, reasoningEffort: args.reasoningEffort,
         boundRepositories,
+        repoKey: spaceId === null ? null : targetRepoKey,
+        workspaceId: spaceId === null ? null : targetWorkspaceId,
       })
       if (!intent.allowed) throw new Error(intent.reason)
       const catalog = await readModelCatalog(ctx.llm)
       if (args.followGlobal === true) {
         if (spaceId === null) throw new Error('跟随全局只适用于仓库独立配置；全局默认请直接设置角色模型。')
-        modelSettings.setRepository({ spaceId, repoKey: repositoryKey(target.repo), mode: 'follow' })
+        modelSettings.setRepository({ spaceId: target.space.id, repoKey: targetRepoKey, mode: 'follow' })
       } else {
         const selection = normalizeSelection({ provider: args.provider, model: args.model, reasoningEffort: args.reasoningEffort })
         validateRoleSelection(catalog, selection)
         if (spaceId === null) modelSettings.setGlobal({ role, selection })
-        else modelSettings.setRepository({ spaceId, repoKey: repositoryKey(target.repo), role, selection })
+        else modelSettings.setRepository({ spaceId: target.space.id, repoKey: targetRepoKey, role, selection })
       }
-      return { ...modelSettings.describe({ spaceId, repoKey: repositoryKey(target.repo), catalog }), catalog }
+      return { ...modelSettings.describe({ spaceId: spaceId === null ? null : target.space.id, repoKey: targetRepoKey, catalog }), catalog }
     },
   }))
   svc('tools').register(defineTool({
@@ -5290,6 +5423,79 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       }
     },
   }))
+  async function submitRegisteredReview(args, reviewerSessionId, exec, replay) {
+    if (reviewerSessionId === '') throw new Error('审查轮次必须从真实原生审查者会话提交。')
+    const record = reviewStore.getById(String(args.reviewId).trim())
+    if (!record) throw new Error('审查登记不存在：' + args.reviewId)
+    if (record.reviewer.sessionId !== reviewerSessionId) throw new Error('本轮提交者 ' + reviewerSessionId + ' 不是登记的独立审查者 ' + record.reviewer.sessionId + '。')
+    if (!activeResultSpace(record.spaceId) && !scheduling.resultGate.isManuallyPaused()) throw new Error('Hive 或该空间已暂停，未登记审查轮次。')
+    const reviewContext = assertReviewContextBound({ reviewStore, record, reviewerSessionId })
+    const nativeReviewerEvents = reviewContext.required ? await readSessionEvents(svc('sessionController'), reviewerSessionId, exec.signal) : []
+    const contextBoundary = assertNativeReviewContextBound({ reviewStore, record, reviewerSessionId, events: nativeReviewerEvents })
+    const nativeTestRuns = await readReviewTestRuns({ record, tests: args.tests, executionStore,
+      sessionController: svc('sessionController'), signal: exec.signal,
+    })
+    let result
+    try {
+      result = await submitReviewRound({
+        reviewStore,
+        reviewId: record.id,
+        reviewerSessionId,
+        axes: args.axes,
+        findings: args.findings,
+        tests: args.tests,
+        nativeTestRuns,
+        skills: Array.isArray(args.skills) ? args.skills : [],
+        deferResult: () => taskReturn.receiveDecision({ kind: 'review', record, review: record, sessionId: reviewerSessionId, args, replay }),
+        onLoopStopped: () => arrangeNativeAdjudication(record.id),
+      })
+    } catch (error) {
+      if (error instanceof ReviewError && (error.code === 'TEST_EVIDENCE_UNVERIFIED' || error.code === 'TEST_EVIDENCE_AMBIGUOUS' || error.code === 'INVALID_TEST')) {
+        const latest = reviewStore.getById(record.id)
+        if (latest && latest.status === 'in-review' && latest.reviewer.sessionId === reviewerSessionId && !error.message.includes('本候选已核验原生测试引用：')) {
+          let refs = []
+          try {
+            refs = await readReviewTestRunRefs({ record: latest, executionStore, sessionController: svc('sessionController'), signal: exec.signal })
+          } catch { refs = [] }
+          if (refs.length > 0) {
+            throw new ReviewError(error.code, `${error.message} 本候选已核验原生测试引用：${refs.map(formatSafeTestRunRef).join('；')}。请核对后使用 { commandDigest, nativeSeq } 或完整精确 command 提交。`)
+          }
+        }
+      }
+      throw error
+    }
+    if (result.deferred) return result
+    // The reviewer stops occupying a review slot once the round verdict is
+    // durably recorded, regardless of pass/fix/stopped-loop outcome.
+    const settled = await reviewPool.settle(reviewWorkKey(record.issueKey), { outcome: result.round.verdict })
+    let autoFix = null
+    if (result.round.verdict === 'fail') {
+      try {
+        autoFix = await reviewAutoFixRuntime().trigger({ reviewId: result.record.id, roundNumber: result.round.round, signal: exec.signal })
+      } catch (error) {
+        autoFix = { triggered: false, sent: false, failed: true, reason: String(error?.message ?? error).slice(0, 300) }
+      }
+    }
+    const value = { record: reviewStore.getById(result.record.id), round: result.round, verdict: result.round.verdict, remainingRepairRounds: result.remainingRepairRounds, adjudication: result.adjudication ?? null, autoFix: autoFix?.autoFix ?? null, autoFixOutcome: autoFix === null ? null : { triggered: autoFix.triggered === true, sent: autoFix.sent === true, queued: autoFix.queued === true, unknown: autoFix.unknown === true, rejected: autoFix.rejected === true, stopped: autoFix.stopped === true, duplicate: autoFix.duplicate === true, reason: autoFix.reason ?? null } }
+    if (result.record.standalone) {
+      try {
+        value.resultRouting = await routeStandaloneReviewResult({
+          reviewStore,
+          listSpaces: () => store.listSpaces(),
+          workspaceRegistry: svc('workspaceRegistry'),
+          reviewId: record.id,
+          deliver: deliverStandaloneResult,
+        })
+      } catch (error) {
+        value.resultRouting = { standalone: true, reviewId: record.id, deliveries: [], error: String(error?.message ?? error).slice(0, 500) }
+      }
+    }
+    // #215: a real review round submitted through the registered tool automatically binds the
+    // repair's new candidate and passed review version; no separate internal binding call is needed.
+    let postDeliveryRepair = null
+    try { postDeliveryRepair = syncPostDeliveryRepairReviews({ repairStore: postDeliveryRepairStore, reviewStore, executionId: record.executionId, reviewId: record.id, at: new Date().toISOString() }) } catch (error) { postDeliveryRepair = [{ error: error?.code ?? 'REPAIR_REVIEW_SYNC_FAILED', detail: String(error?.message ?? error).slice(0, 300) }] }
+    return { ...value, postDeliveryRepair, continuity: { ...result.continuity, nativeEventConfirmed: contextBoundary.nativeEventConfirmed, nativeSeq: contextBoundary.nativeSeq }, released: settled.settled, nextStarted: settled.started }
+  }
   svc('tools').register(defineTool({
     name: 'hive_submit_review_round',
     description: 'Submit one independent review round for a registered Hive review. Only the registered reviewer Session may submit. All six axes (requirements, scope, acceptance-evidence, standards, duplicate-implementation, regression) need evidence. A pass requires no findings and at least one host-verified successful test at the pinned candidate. Repair re-reviews stop after the third unsuccessful attempt.',
@@ -5303,6 +5509,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     output: {
       schema: { type: 'object', additionalProperties: true, properties: { record: { type: 'object', additionalProperties: true, required: true }, verdict: { type: 'string', required: true } } },
       render: (_args, value) => {
+        if (value.deferred) return [{ type: 'text', text: '审查结果已收件，待恢复后复核。' + value.record.id }]
         const routing = value.resultRouting
         const routed = routing?.standalone
           ? routing.error
@@ -5317,78 +5524,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         }]
       },
     },
-    async execute(args, exec) {
-      const reviewerSessionId = typeof exec.agent?.id === 'string' ? exec.agent.id : ''
-      if (reviewerSessionId === '') throw new Error('审查轮次必须从真实原生审查者会话提交。')
-      const record = reviewStore.getById(String(args.reviewId).trim())
-      if (!record) throw new Error('审查登记不存在：' + args.reviewId)
-      if (record.reviewer.sessionId !== reviewerSessionId) throw new Error('本轮提交者 ' + reviewerSessionId + ' 不是登记的独立审查者 ' + record.reviewer.sessionId + '。')
-      if (!canActInSpace(record.spaceId)) throw new Error('Hive 或该空间已暂停，未登记审查轮次。')
-      const reviewContext = assertReviewContextBound({ reviewStore, record, reviewerSessionId })
-      const nativeReviewerEvents = reviewContext.required ? await readSessionEvents(svc('sessionController'), reviewerSessionId, exec.signal) : []
-      const contextBoundary = assertNativeReviewContextBound({ reviewStore, record, reviewerSessionId, events: nativeReviewerEvents })
-      const nativeTestRuns = await readReviewTestRuns({ record, tests: args.tests, executionStore,
-        sessionController: svc('sessionController'), signal: exec.signal,
-      })
-      let result
-      try {
-        result = await submitReviewRound({
-          reviewStore,
-          reviewId: record.id,
-          reviewerSessionId,
-          axes: args.axes,
-          findings: args.findings,
-          tests: args.tests,
-          nativeTestRuns,
-          skills: Array.isArray(args.skills) ? args.skills : [],
-          onLoopStopped: () => arrangeNativeAdjudication(record.id),
-        })
-      } catch (error) {
-        if (error instanceof ReviewError && (error.code === 'TEST_EVIDENCE_UNVERIFIED' || error.code === 'TEST_EVIDENCE_AMBIGUOUS' || error.code === 'INVALID_TEST')) {
-          const latest = reviewStore.getById(record.id)
-          if (latest && latest.status === 'in-review' && latest.reviewer.sessionId === reviewerSessionId && !error.message.includes('本候选已核验原生测试引用：')) {
-            let refs = []
-            try {
-              refs = await readReviewTestRunRefs({ record: latest, executionStore, sessionController: svc('sessionController'), signal: exec.signal })
-            } catch { refs = [] }
-            if (refs.length > 0) {
-              throw new ReviewError(error.code, `${error.message} 本候选已核验原生测试引用：${refs.map(formatSafeTestRunRef).join('；')}。请核对后使用 { commandDigest, nativeSeq } 或完整精确 command 提交。`)
-            }
-          }
-        }
-        throw error
-      }
-      // The reviewer stops occupying a review slot once the round verdict is
-      // durably recorded, regardless of pass/fix/stopped-loop outcome.
-      const settled = await reviewPool.settle(reviewWorkKey(record.issueKey), { outcome: result.round.verdict })
-      let autoFix = null
-      if (result.round.verdict === 'fail') {
-        try {
-          autoFix = await reviewAutoFixRuntime().trigger({ reviewId: result.record.id, roundNumber: result.round.round, signal: exec.signal })
-        } catch (error) {
-          autoFix = { triggered: false, sent: false, failed: true, reason: String(error?.message ?? error).slice(0, 300) }
-        }
-      }
-      const value = { record: reviewStore.getById(result.record.id), round: result.round, verdict: result.round.verdict, remainingRepairRounds: result.remainingRepairRounds, adjudication: result.adjudication ?? null, autoFix: autoFix?.autoFix ?? null, autoFixOutcome: autoFix === null ? null : { triggered: autoFix.triggered === true, sent: autoFix.sent === true, queued: autoFix.queued === true, unknown: autoFix.unknown === true, rejected: autoFix.rejected === true, stopped: autoFix.stopped === true, duplicate: autoFix.duplicate === true, reason: autoFix.reason ?? null } }
-      if (result.record.standalone) {
-        try {
-          value.resultRouting = await routeStandaloneReviewResult({
-            reviewStore,
-            listSpaces: () => store.listSpaces(),
-            workspaceRegistry: svc('workspaceRegistry'),
-            reviewId: record.id,
-            deliver: deliverStandaloneResult,
-          })
-        } catch (error) {
-          value.resultRouting = { standalone: true, reviewId: record.id, deliveries: [], error: String(error?.message ?? error).slice(0, 500) }
-        }
-      }
-      // #215: a real review round submitted through the registered tool automatically binds the
-      // repair's new candidate and passed review version; no separate internal binding call is needed.
-      let postDeliveryRepair = null
-      try { postDeliveryRepair = syncPostDeliveryRepairReviews({ repairStore: postDeliveryRepairStore, reviewStore, executionId: record.executionId, reviewId: record.id, at: new Date().toISOString() }) } catch (error) { postDeliveryRepair = [{ error: error?.code ?? 'REPAIR_REVIEW_SYNC_FAILED', detail: String(error?.message ?? error).slice(0, 300) }] }
-      return { ...value, postDeliveryRepair, continuity: { ...result.continuity, nativeEventConfirmed: contextBoundary.nativeEventConfirmed, nativeSeq: contextBoundary.nativeSeq }, released: settled.settled, nextStarted: settled.started }
-    },
+    execute: (args, exec) => submitRegisteredReview(args, typeof exec.agent?.id === 'string' ? exec.agent.id : '', exec),
   }))
   const canonicalReadPath = value => {
     if (typeof value !== 'string' || value === '') return null
@@ -5688,6 +5824,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   })
   const arrangeNativeAdjudication = async reviewId => {
     const review = reviewStore.getById(reviewId)
+    if (recoveryHolds(adjudicationWorkKey(review.issueKey))) return { status: 'pending', reason: '原交办结果待核实' }
     const { entry } = await reviewPool.submit({
       workKey: adjudicationWorkKey(review.issueKey), kind: 'adjudication', spaceId: review.spaceId,
       payload: { reviewId, automaticAdjudication: true },
@@ -5817,6 +5954,36 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       return { record, entry, queued: entry.status === 'running' && !record }
     },
   }))
+  async function submitRegisteredAdjudication(args, callerSessionId, replay, recovered = false) {
+    const record = adjudicationStore.getById(String(args.adjudicationId).trim())
+    if (!record) throw new Error('裁定登记不存在：' + args.adjudicationId)
+    if (record.adjudicator.sessionId !== callerSessionId) throw new Error('调用者 ' + callerSessionId + ' 不是登记的独立裁定者 ' + record.adjudicator.sessionId + '。')
+    const space = store.getSpace(record.spaceId)
+    const intake = intakeStore.listTakeovers().find(item => item.spaceId === record.spaceId && item.repoKey + '#' + item.number === record.issueKey) ?? null
+    const review = reviewStore.getById(record.reviewId)
+    if (recovered || replay || lifecycle.isManuallyPaused?.()) {
+      const candidate = await readCandidate({ exec: execFileAsync, worktreePath: review.worktreePath })
+      if (candidate.dirty || candidate.branch !== review.branch || candidate.head !== review.currentCandidate.commit) throw new Error('裁定候选现场已变化。')
+    }
+    const result = await submitAdjudication({
+      deferResult: () => taskReturn.receiveDecision({ kind: 'adjudication', record, review, sessionId: callerSessionId, args, replay }),
+      space,
+      intake,
+      adjudicationStore,
+      reviewStore,
+      adjudicationId: record.id,
+      adjudicatorSessionId: callerSessionId,
+      conclusion: args.conclusion,
+      items: args.items,
+      evidence: args.evidence,
+      deliveryId: typeof args.deliveryId === 'string' ? args.deliveryId : '',
+      deliver: deliverNativeInstruction,
+      handoffDeliver: deliverNativeHandoff,
+    })
+    if (result.deferred) return result
+    const settled = await reviewPool.settle(adjudicationWorkKey(record.issueKey), { outcome: 'adjudicated', conclusion: result.record.conclusion })
+    return { record: result.record, releaseAuthorized: result.releaseAuthorized, mergeAuthorized: result.mergeAuthorized, released: settled.settled, nextStarted: settled.started }
+  }
   svc('tools').register(defineTool({
     name: 'hive_submit_adjudication',
     description: 'Submit the registered adjudicator conclusion with per-item evidence: missed-fix returns to the original executor with a stable deliveryId, infeasible hands off to the repository owner, ambiguous to the coordinator, undecidable hands the stopped review to the user. Only the registered adjudicator Session may submit. Never releases the result, merges, changes requirements or resets review rounds.',
@@ -5829,32 +5996,9 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     },
     output: {
       schema: { type: 'object', additionalProperties: true, properties: { record: { type: 'object', additionalProperties: true, required: true }, releaseAuthorized: { type: 'boolean', required: true }, mergeAuthorized: { type: 'boolean', required: true } } },
-      render: (_args, value) => [{ type: 'text', text: '裁定已提交：' + value.record.id + ' · 结论 ' + value.record.conclusion + ' · 状态下续见台账。裁定不放行结果，也不授权合入（release=' + value.releaseAuthorized + ', merge=' + value.mergeAuthorized + '）。' }],
+      render: (_args, value) => [{ type: 'text', text: value.deferred ? '裁定结果已收件，待恢复后复核。' + value.record.id : '裁定已提交：' + value.record.id + ' · 结论 ' + value.record.conclusion + ' · 状态下续见台账。裁定不放行结果，也不授权合入（release=' + value.releaseAuthorized + ', merge=' + value.mergeAuthorized + '）。' }],
     },
-    async execute(args, exec) {
-      const callerSessionId = typeof exec.agent?.id === 'string' ? exec.agent.id : ''
-      const record = adjudicationStore.getById(String(args.adjudicationId).trim())
-      if (!record) throw new Error('裁定登记不存在：' + args.adjudicationId)
-      if (record.adjudicator.sessionId !== callerSessionId) throw new Error('调用者 ' + callerSessionId + ' 不是登记的独立裁定者 ' + record.adjudicator.sessionId + '。')
-      const space = store.getSpace(record.spaceId)
-      const intake = intakeStore.listTakeovers().find(item => item.spaceId === record.spaceId && item.repoKey + '#' + item.number === record.issueKey) ?? null
-      const result = await submitAdjudication({
-        space,
-        intake,
-        adjudicationStore,
-        reviewStore,
-        adjudicationId: record.id,
-        adjudicatorSessionId: callerSessionId,
-        conclusion: args.conclusion,
-        items: args.items,
-        evidence: args.evidence,
-        deliveryId: typeof args.deliveryId === 'string' ? args.deliveryId : '',
-        deliver: deliverNativeInstruction,
-        handoffDeliver: deliverNativeHandoff,
-      })
-      const settled = await reviewPool.settle(adjudicationWorkKey(record.issueKey), { outcome: 'adjudicated', conclusion: result.record.conclusion })
-      return { record: result.record, releaseAuthorized: result.releaseAuthorized, mergeAuthorized: result.mergeAuthorized, released: settled.settled, nextStarted: settled.started }
-    },
+    execute: (args, exec) => submitRegisteredAdjudication(args, typeof exec.agent?.id === 'string' ? exec.agent.id : ''),
   }))
   svc('tools').register(defineTool({
       name: 'hive_plan_iteration',
@@ -6059,17 +6203,17 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       render: (_args, value) => {
         const l = value.lifecycle ?? {}
         const lines = []
-        const phaseLabel = l.phase === 'active' ? '运行中' : l.phase === 'disabled' ? '已停用（等待重新启用）' : '已重新启用，待人工继续'
+        const phaseLabel = l.phase === 'active' ? '运行中' : l.phase === 'disabled' ? '管理已暂停，待核对' : '已核对，待人工继续'
         lines.push('Hive 生命周期（第 ' + (l.generation ?? 0) + ' 代）：' + phaseLabel)
         if (l.disabledAt) lines.push('停用于 ' + l.disabledAt + (l.window?.reason ? '（' + l.window.reason + '）' : ''))
         if (Array.isArray(l.window?.inFlight) && l.window.inFlight.length > 0) {
           lines.push('停用时的在途工作（' + l.window.inFlight.length + '）：')
           for (const item of l.window.inFlight) lines.push('  · ' + (item.issueKey ?? '?') + (item.title ? '「' + item.title + '」' : '') + ' · 会话 ' + (item.sessionId ?? '无') + ' · 席位 ' + (item.seat?.status ?? '无') + ' · 投递 ' + (item.deliveries?.length ?? 0) + ' · 工作树 ' + (item.headCommit ? String(item.headCommit).slice(0, 12) : '无'))
         }
-        const last = Array.isArray(l.reconciliations) ? l.reconciliations.at(-1) : null
+        const last = l.phase === 'awaiting-manual-resume' && Array.isArray(l.reconciliations) ? l.reconciliations.at(-1) : null
         if (last) {
           lines.push('最近核对 ' + last.at + '：' + (last.entries?.length ?? 0) + ' 项；有变化的成果 ' + ((last.changedArtifacts ?? []).join(', ') || '无') + '；仍在运行 ' + ((last.stillRunning ?? []).join(', ') || '无'))
-          for (const entry of last.entries ?? []) lines.push('  · ' + entry.issueKey + ' · 原生' + (entry.nativeRunning ? '运行中' : '已停') + ' · 席 ' + (entry.seatBefore ?? '?') + '→' + (entry.seatAfter ?? '?') + ' · 新提交 ' + (entry.newCommits ?? 0) + ' · 新投递 ' + (entry.newDeliveries?.length ?? 0) + ' · 工单 ' + (entry.issueStateBefore ?? '?') + '→' + (entry.issueStateAfter ?? '?') + ' · ' + entry.decision)
+          for (const entry of last.entries ?? []) lines.push('  · ' + entry.issueKey + ' · 原生' + ({ running: '运行中', queued: '排队中', idle: '空闲' }[entry.nativeStatus] ?? '待核实') + ' · 席 ' + (entry.seatBefore ?? '?') + '→' + (entry.seatAfter ?? '?') + ' · 新提交 ' + (entry.newCommits ?? '待核实') + ' · 新投递 ' + (entry.newDeliveries?.length ?? 0) + ' · 工单 ' + (entry.issueStateBefore ?? '?') + '→' + (entry.issueStateAfter ?? '?') + ' · ' + entry.decision)
         }
         if (l.phase === 'awaiting-manual-resume') lines.push('不会自动开工：核对后请人工执行 hive_lifecycle action=resume。')
         if (l.manualResume) lines.push('人工继续于 ' + l.manualResume.at + (l.manualResume.note ? '（' + l.manualResume.note + '）' : ''))
@@ -6093,13 +6237,16 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         const userText = await readCurrentTurnUserText(agent, { requireOpen: true })
         const verdict = bindResumeAuthorization({ lifecycle, userText })
         if (verdict.kind !== 'continue') throw new Error('继续指令不被接受：' + (verdict.reason ?? verdict.kind) + '。')
-        manualResumeWithAuthorization({ lifecycle, verdict, note: args.note ?? null })
-        await afterSchedulingResume()
+        await scheduling.resume(verdict, args.note ?? null)
         return { lifecycle: lifecycle.snapshot(), authorization: verdict }
       }
       throw new Error('未知生命周期动作：' + action)
     },
   }))
 
+  // Run after registration, without holding up plugin activation or teardown.
+  queueMicrotask(() => reconcileScheduling().catch(error => {
+    svc('logger')?.warn?.('Hive 启动核对未完成，管理保持暂停：' + error.message)
+  }))
   return Object.assign(capacity, { periodicReports, keyReporting, managedPoll, eventNotifications, reminders, hiveRemote: remoteService, prFollowup, ciFollowUp, executorFollowUps, followUpStore, automation, pollHub: managedPoll.hub, deliveryReuse, cleanupService, cleanupAfterSettlement })
 }

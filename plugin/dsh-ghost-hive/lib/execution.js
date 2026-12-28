@@ -581,8 +581,22 @@ export async function syncExecution({
     }
 
     const gate = await gatherGate({ sessionController, agents, subagents, jobs, sessionId: record.sessionId, signal: abort })
-    executionStore.update(executionId, next => {
+    const queue = gate.evidence.state?.queue
+    const latest = executionStore.getById(executionId)
+    if (latest.sessionId !== record.sessionId || latest.seats.at(-1)?.id !== record.seats.at(-1)?.id) return latest
+    record = executionStore.update(executionId, next => {
       if (next.seats.at(-1)?.status !== 'held') return
+      // A queued request is already admitted even before its user/message exists.
+      if (Array.isArray(queue)) {
+        for (const delivery of next.deliveries) {
+          if (delivery.sessionId !== next.sessionId || !['requested', 'unknown'].includes(delivery.status)) continue
+          if (!queue.some(item => item?.rpcId === delivery.id)) continue
+          delivery.status = 'accepted'
+          delivery.acceptedAt ??= new Date().toISOString()
+          delivery.error = null
+          if (delivery === next.deliveries.at(-1) && next.lastError?.phase === 'prompt-unknown') next.lastError = null
+        }
+      }
       next.status = gate.failures.some(reason => String(reason).startsWith('pending-input:')) ? 'waiting-input' : 'active'
     })
     const round = roundForSeat(record)
@@ -748,7 +762,7 @@ export async function deliverReviewFix({
   return { record, outcome, probe, duplicate: false }
 }
 
-function sameDirectory(left, right) {
+export function sameDirectory(left, right) {
   if (!left || !right) return false
   try { return fs.realpathSync(left) === fs.realpathSync(right) } catch { return false }
 }
@@ -904,6 +918,7 @@ export async function dispatchIssueExecution({
   beforePrompt = null,
   stillAllowed = null,
   verifiedSessionNotFound = false,
+  replaceMissing = null,
   workingDirectory = null,
   reviewStore = null,
 }) {
@@ -966,7 +981,7 @@ export async function dispatchIssueExecution({
         throw new Error(`原执行会话 ${priorRecord.sessionId} 仍在占用（席位 ${priorRecord.seats.at(-1).status}）；未另开，保留原关联。`)
       }
     }
-    if (priorRecord && priorRecord.seats.at(-1)?.status === 'held' && priorRecord.seats.at(-1)?.deliveryId !== null) {
+    if (!replaceMissing && priorRecord && priorRecord.seats.at(-1)?.status === 'held' && priorRecord.seats.at(-1)?.deliveryId !== null) {
       throw new Error(`工单 ${issueKey} 的上一轮席位仍占用（投递 ${priorRecord.seats.at(-1)?.deliveryId}）；新一轮投递须等上一轮停稳并释放。`)
     }
 
@@ -981,6 +996,11 @@ export async function dispatchIssueExecution({
     }
 
     if (stillAllowed && !stillAllowed()) throw new WorktreePreparationError('START_NOT_REQUESTED', '开工许可或来源已变更。')
+    if (replaceMissing) {
+      const evidence = await replaceMissing()
+      if (!stillAllowed()) throw new Error('接续授权已变化。')
+      executionStore.releaseSeat(priorRecord.id, { reason: 'recovery-session-unrecoverable', evidence })
+    }
     const { record: acquired } = executionStore.acquireSeat({ space, intake, slot })
     let record = acquired
     const heldSeat = record.seats.at(-1)
@@ -1046,6 +1066,9 @@ export async function dispatchIssueExecution({
       }
     }
     const exists = record.sessionId === null ? false : (reusedSession !== null ? true : await sessionExists(sessionController, record.sessionId, abort))
+    if (replaceMissing && (exists || !stillAllowed() || executionStore.getById(record.id)?.sessionId !== record.sessionId)) {
+      throw new Error('接续现场已变化，不另开。')
+    }
     const shared = exists && openNewSession !== 'user-requested' && record.sessions.at(-1)?.reason === 'reused'
     if (exists && reusedSession === null) {
       const listed = await sessionController.list({}, abort)
@@ -1088,6 +1111,9 @@ export async function dispatchIssueExecution({
         throw error
       }
       record = executionStore.update(record.id, next => {
+        if (replaceMissing && (next.sessionId !== replaces || next.seats.at(-1)?.id !== heldSeat.id)) {
+          throw new Error('创建会话期间执行者或席位已变化，保留最新登记。')
+        }
         next.originalSessionId ??= opened.sessionId
         next.sessionId = opened.sessionId
         next.sessions.push({ sessionId: opened.sessionId, openedAt: new Date().toISOString(), reason, replaces, verifiedAt: null, workspaceId: opened.workspace.id })

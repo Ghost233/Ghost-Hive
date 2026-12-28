@@ -92,11 +92,12 @@ function readToolParamName(tools, toolName, preferred) {
   return preferred[0]
 }
 
-function createProbePluginSource(bridgeToken) {
+function createProbePluginSource(bridgeToken, scenario) {
   const src = [
     'import { observeSessions, confirmIdle } from ' + JSON.stringify(PROBE_MOD_URL),
     "export const name = 'child83-probe'",
     "export const inject = ['sessionController', 'sessionPersistence', 'webServer']",
+    ...(scenario ? ["inject.push('pluginManager')"] : []),
     'const TOKEN = ' + JSON.stringify(bridgeToken),
     'const deadline = ms => AbortSignal.timeout(ms)',
     "const json = (res, status, value) => { res.writeHead(status, { 'content-type': 'application/json; charset=utf-8' }); res.end(JSON.stringify(value)) }",
@@ -127,6 +128,7 @@ function createProbePluginSource(bridgeToken) {
     '      try {',
     "        const url = new URL(req.url ?? '/', 'http://127.0.0.1')",
     "        const route = url.pathname.slice('/child83'.length)",
+    ...(scenario ? [scenario.route] : []),
     "        if (route === '/create' && req.method === 'POST') {",
     '          const body = await readBody(req)',
     '          const value = await ctl.create({ cwd: body.cwd }, deadline(30_000))',
@@ -242,7 +244,7 @@ function ordinarySessionAddressedOk(calls, ordinaryIds) {
     && calls.filter(c => c.address?.kind === 'subagent').every(c => !ordinaryIds.includes(c.address?.childSessionId))
 }
 
-export async function runChildHostCheck({ keepTemp = false } = {}) {
+export async function runChildHostCheck({ keepTemp = false, scenario } = {}) {
   fs.accessSync(NODE, fs.constants.X_OK)
   fs.accessSync(CLI, fs.constants.R_OK)
   const nonce = crypto.randomBytes(4).toString('hex').toUpperCase()
@@ -294,6 +296,7 @@ export async function runChildHostCheck({ keepTemp = false } = {}) {
         const allUserTexts = messages.filter(m => m.role === 'user').map(m => textOf(m.content))
         const joinedAll = messages.map(m => textOf(m.content)).join('\n')
         const model = parsed.model ?? 'mock-child83'
+        if (scenario) return sendSse(res, model, await scenario.reply({ allUserTexts, toolMsgs, textOf, wsDir, tokens }))
         let role = 'unknown'
 
         if (allUserTexts.some(t => t.includes('UNRELATED_TASK_' + nonce))) {
@@ -408,7 +411,7 @@ export async function runChildHostCheck({ keepTemp = false } = {}) {
       engines: { dsh: '0.4.0-alpha.1 || 0.4.0-alpha.2 || 0.4.0-rc.1' },
     }, null, 2))
     fs.writeFileSync(path.join(probeDir, 'cordis.patch.yml'), '- insert:\n    - id: child83-probe\n      name: "@local/child83-probe"\n')
-    fs.writeFileSync(path.join(probeDir, 'index.js'), createProbePluginSource(bridgeToken))
+    fs.writeFileSync(path.join(probeDir, 'index.js'), createProbePluginSource(bridgeToken, scenario))
 
     const pkgPath = path.join(profileDir, 'package.json')
     const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'))
@@ -419,10 +422,12 @@ export async function runChildHostCheck({ keepTemp = false } = {}) {
       pkg.dsh.profile.bundles.push(name)
       const link = path.join(profileDir, 'node_modules', name)
       fs.mkdirSync(path.dirname(link), { recursive: true })
-      fs.symlinkSync(target, link, 'dir')
+      if (scenario) fs.cpSync(target, link, { recursive: true })
+      else fs.symlinkSync(target, link, 'dir')
     }
     fs.writeFileSync(pkgPath, JSON.stringify(pkg, null, 2))
 
+    scenario?.prepare({ env, temp, profileDir, pluginDir: PLUGIN_DIR, resources: RESOURCES })
     const q = JSON.stringify
     fs.writeFileSync(overlayPath, [
       '- id: agent-default-model',
@@ -484,6 +489,7 @@ export async function runChildHostCheck({ keepTemp = false } = {}) {
       return JSON.parse(text)
     }
 
+    if (scenario) return await scenario.run({ bridge, wsDir, waitUntil, temp, pid: host.child.pid, nonce, eventTexts })
     const parent = await bridge('/create', 'POST', { cwd: wsDir })
     const unrelated = await bridge('/create', 'POST', { cwd: wsDir })
     await bridge('/prompt', 'POST', { requestId: 'unrelated-' + nonce, sessionId: unrelated.sessionId, text: 'UNRELATED_TASK_' + nonce })
@@ -639,6 +645,7 @@ export async function runChildHostCheck({ keepTemp = false } = {}) {
       checks,
     }
   } finally {
+    scenario?.release()
     alphaGate.resolve()
     betaGate.resolve()
     await stopHost(host)

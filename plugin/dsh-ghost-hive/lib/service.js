@@ -96,6 +96,87 @@ function resolveSpaceManager(space, intakes, workspaces) {
   const matches = Array.isArray(workspace?.sessionIds) && workspace.sessionIds.includes(claim.sessionId)
   return { claimCount: 1, sessionId: matches ? claim.sessionId : null }
 }
+function isSessionArchived(registry, sessionId) {
+  if (!sessionId) return false
+  const ids = registry?.archivedSessionIds
+  return ids instanceof Set ? ids.has(sessionId) : Array.isArray(ids) && ids.includes(sessionId)
+}
+function managerArchivedError(sessionId, workspaceId) {
+  return new RemoteError(
+    'hive/manager-archived',
+    `主管会话已归档（${sessionId}）。可在会话列表开启「显示已归档」后手动「取消归档」。`,
+    { sessionId, workspaceId },
+  )
+}
+function runManagerExclusive(service, spaceId, fn) {
+  service.managerLocks ??= new Map()
+  const previous = service.managerLocks.get(spaceId) ?? Promise.resolve()
+  const current = previous.catch(() => {}).then(fn)
+  service.managerLocks.set(spaceId, current)
+  return current.finally(() => {
+    if (service.managerLocks.get(spaceId) === current) service.managerLocks.delete(spaceId)
+  })
+}
+function inspectManagerTarget(service, spaceId, { allowArchived = false } = {}) {
+  const space = service.store.getSpace(spaceId)
+  const repo = space?.multiRepoMode ? space.coordinationRepo : space?.repo
+  const workspaces = service.registry.list()
+  const workspace = workspaces.find(item => item.id === repo?.workspaceId)
+  if (!matchesBinding(service.registry, workspace, repo)) throw new Error('请先核对并绑定主管工作区。')
+  const claim = resolveSpaceManagerClaim(space, service.intakeStore.listTakeovers())
+  if (claim.claimCount !== 1) {
+    if (claim.claimCount) throw new Error('主管会话冲突或已离开工作区，请核对原会话。')
+    return { space, repo, workspace, sessionId: null }
+  }
+  if (!Array.isArray(workspace.sessionIds) || !workspace.sessionIds.includes(claim.sessionId)) {
+    throw new Error('主管会话冲突或已离开工作区，请核对原会话。')
+  }
+  if (!allowArchived && isSessionArchived(service.registry, claim.sessionId)) {
+    throw managerArchivedError(claim.sessionId, workspace.id)
+  }
+  return { space, repo, workspace, sessionId: claim.sessionId }
+}
+function assertExpectedManager(service, spaceId, state, expectedSessionId) {
+  const ledger = service.managerHandoverStore?.getSpace?.(spaceId) ?? service.managerCoordinator?.status?.(spaceId) ?? null
+  if (ledger?.pending) {
+    throw new RemoteError('hive/handover-pending', '主管交接正在进行，请稍后重试。', {})
+  }
+  const actual = state.sessionId ?? ''
+  if (actual !== expectedSessionId) {
+    throw new RemoteError('hive/manager-changed', '主管会话已变更，请刷新后重试。', { expectedSessionId, currentSessionId: state.sessionId })
+  }
+  if (!state.sessionId) return
+  if (!service.managerCoordinator || typeof service.managerCoordinator.handover !== 'function') {
+    throw new RemoteError('hive/handover-unavailable', '主管交接服务未接入，无法发起新的主管对话。', {})
+  }
+  if (ledger?.current?.sessionId && ledger.current.sessionId !== state.sessionId) {
+    throw new RemoteError('hive/manager-changed', '主管登记与交接台账不一致，请先核对原会话。', { expectedSessionId, currentSessionId: ledger.current.sessionId })
+  }
+}
+async function resolveManagerModel(service, spaceId, repo) {
+  if (!service.modelSettings) return undefined
+  const llm = typeof service.ctx?.get === 'function' ? (service.ctx.get('llm') ?? service.ctx.llm) : service.ctx?.llm
+  const catalog = await readModelCatalog(llm)
+  return service.modelSettings.resolveRole({ role: 'space-manager', spaceId, repoKey: repositoryKey(repo), catalog }).selection
+}
+async function prepareNewManagerSession(service, { workspaceId, model }) {
+  const controller = service.ctx.sessionController
+  const { sessionId } = await controller.create({ workspaceId })
+  const { agent } = await controller.resolveAgent(sessionId)
+  if (!agent) throw new Error('无法打开项目主管会话。')
+  if (model) await agent.model.select(model)
+  return { sessionId, agent }
+}
+async function finalizeNewManagerSession(service, { space, spaceId, sessionId, agent }) {
+  try { await service.ctx.sessionController.rename({ sessionId, title: `${space.name} · 项目主管` }) } catch { /* committed manager keeps its registration */ }
+  try {
+    const text = spaceManagerGuidance({ spaceId })
+    agent.inject({ id: randomUUID(), role: 'user', content: [{ type: 'text', text }], source: { kind: 'hive-status', form: 'notice', summary: 'Hive 项目主管职责' } })
+    return false
+  } catch {
+    return true
+  }
+}
 
 /**
  * Shared inbox projection for the read endpoint and the decision endpoints.
@@ -537,6 +618,10 @@ export class HiveRemoteService extends TypertRemoteService {
       }
       if (!manager.sessionId) {
         const error = new Error(`空间「${space.name}」已登记的总管会话已不在绑定工作区成员中。`); error.code = 'manager-unavailable'; throw error
+      }
+      if (isSessionArchived(this.registry, manager.sessionId)) {
+        const primary = space.multiRepoMode ? space.coordinationRepo : space.repo
+        throw managerArchivedError(manager.sessionId, primary?.workspaceId)
       }
       return { ok: true, spaceId: space.id, spaceName: space.name, repoKey: ref.repoKey, number: ref.number, url: ref.url, managerSessionId: manager.sessionId }
     } catch (error) { throw toRemoteError(error) }
@@ -1185,43 +1270,72 @@ export class HiveRemoteService extends TypertRemoteService {
   async managerChat(spaceId) {
     this.managerOpens ??= new Map()
     if (this.managerOpens.has(spaceId)) return this.managerOpens.get(spaceId)
-    const open = async () => {
-      const current = () => {
-        const space = this.store.getSpace(spaceId)
-        const repo = space?.multiRepoMode ? space.coordinationRepo : space?.repo
-        const workspaces = this.registry.list()
-        const workspace = workspaces.find(item => item.id === repo?.workspaceId)
-        if (!matchesBinding(this.registry, workspace, repo)) throw new Error('请先核对并绑定主管工作区。')
-        const manager = resolveSpaceManager(space, this.intakeStore.listTakeovers(), workspaces)
-        if (manager.claimCount && !manager.sessionId) throw new Error('主管会话冲突或已离开工作区，请核对原会话。')
-        return { space, repo, workspace, sessionId: manager.sessionId }
-      }
-      const initial = current()
+    const pending = runManagerExclusive(this, spaceId, async () => {
+      const initial = inspectManagerTarget(this, spaceId)
       if (initial.sessionId) return { sessionId: initial.sessionId }
       const { space, repo } = initial
       const workspaceId = repo.workspaceId
-      const controller = this.ctx.sessionController
-      const catalog = this.modelSettings ? await readModelCatalog(this.ctx.llm) : []
-      const model = this.modelSettings?.resolveRole({ role: 'space-manager', spaceId, repoKey: repositoryKey(repo), catalog }).selection
-      const before = current()
+      const model = await resolveManagerModel(this, spaceId, repo)
+      const before = inspectManagerTarget(this, spaceId)
       if (before.sessionId) return { sessionId: before.sessionId }
       if (before.repo.workspaceId !== workspaceId) throw new Error('主管工作区已变更，请重试。')
-      const { sessionId } = await controller.create({ workspaceId })
-      await controller.rename({ sessionId, title: `${space.name} · 项目主管` })
-      const { agent } = await controller.resolveAgent(sessionId)
-      if (!agent) throw new Error('无法打开项目主管会话。')
-      if (model) agent.model.select(model)
-      const latest = current()
+      const { sessionId, agent } = await prepareNewManagerSession(this, { workspaceId, model })
+      const latest = inspectManagerTarget(this, spaceId)
       if (latest.sessionId) return { sessionId: latest.sessionId }
       if (latest.repo.workspaceId !== workspaceId || !latest.workspace.sessionIds?.includes(sessionId)) throw new Error('主管会话不在目标工作区。')
-      const text = spaceManagerGuidance({ spaceId })
-      agent.inject({ id: randomUUID(), role: 'user', content: [{ type: 'text', text }], source: { kind: 'hive-status', form: 'notice', summary: 'Hive 项目主管职责' } })
       this.store.setManagerSession({ spaceId, sessionId })
+      await finalizeNewManagerSession(this, { space, spaceId, sessionId, agent })
       return { sessionId }
-    }
-    const pending = open().catch(error => { throw toRemoteError(error) })
+    }).catch(error => { throw toRemoteError(error) })
     this.managerOpens.set(spaceId, pending)
     try { return await pending } finally { this.managerOpens.delete(spaceId) }
+  }
+
+  /** Start a fresh project-manager session, handing over from the current (even archived) manager without unarchiving or copying history. */
+  async newManagerChat(spaceId, expectedSessionId) {
+    if (typeof spaceId !== 'string' || !spaceId.trim()) {
+      throw new RemoteError('hive/invalid-space', '请指定有效的空间 ID。', {})
+    }
+    if (typeof expectedSessionId !== 'string') {
+      throw new RemoteError('hive/invalid-expected-session', 'expectedSessionId 必须是字符串（无现任主管时传空字符串）。', {})
+    }
+    try {
+      return await runManagerExclusive(this, spaceId, async () => {
+        const initial = inspectManagerTarget(this, spaceId, { allowArchived: true })
+        assertExpectedManager(this, spaceId, initial, expectedSessionId)
+        const { space, repo } = initial
+        const workspaceId = repo.workspaceId
+        const model = await resolveManagerModel(this, spaceId, repo)
+        const before = inspectManagerTarget(this, spaceId, { allowArchived: true })
+        assertExpectedManager(this, spaceId, before, expectedSessionId)
+        if (before.repo.workspaceId !== workspaceId) throw new Error('主管工作区已变更，请重试。')
+        const { sessionId, agent } = await prepareNewManagerSession(this, { workspaceId, model })
+        const latest = inspectManagerTarget(this, spaceId, { allowArchived: true })
+        assertExpectedManager(this, spaceId, latest, expectedSessionId)
+        if (latest.repo.workspaceId !== workspaceId || !latest.workspace.sessionIds?.includes(sessionId)) {
+          throw new Error('主管会话不在目标工作区。')
+        }
+        if (latest.sessionId && sessionId === latest.sessionId) {
+          throw new Error('新主管会话与原主管相同，请重试。')
+        }
+        if (!latest.sessionId) {
+          this.store.setManagerSession({ spaceId, sessionId })
+          const guidancePending = await finalizeNewManagerSession(this, { space, spaceId, sessionId, agent })
+          return { sessionId, previousSessionId: null, briefPending: guidancePending }
+        }
+        const outcome = await this.managerCoordinator.handover(spaceId, {
+          targetSessionId: sessionId,
+          patch: model ? { model } : {},
+          reason: 'new-manager-chat',
+        })
+        if (outcome?.current?.sessionId && outcome.current.sessionId !== sessionId) {
+          throw new Error('交接结果与目标主管会话不一致。')
+        }
+        const briefPendingFromHandover = Boolean(outcome?.record?.brief && outcome.record.brief.status !== 'delivered')
+        const guidancePending = await finalizeNewManagerSession(this, { space, spaceId, sessionId, agent })
+        return { sessionId, previousSessionId: latest.sessionId, briefPending: briefPendingFromHandover || guidancePending }
+      })
+    } catch (error) { throw toRemoteError(error) }
   }
 
   /** Manager handover and in-flight result continuation (#102). Delegates to the production handover coordinator. */
@@ -1610,7 +1724,7 @@ export class HiveRemoteService extends TypertRemoteService {
   }
 }
 
-const REMOTE_EXPORTS = ['inspectionHistory', 'inspectionSession', 'inspectionTargets', 'inspectionSetTargetPaused', 'inspectionCheckNow', 'snapshot', 'inspectWorkspace', 'branches', 'createSpace', 'updateSpace', 'managerChat', 'managerHandoverStatus', 'managerHandover', 'managerConfigure', 'managerBrief', 'managerOldSession', 'managerResultArrive', 'managerResults', 'managerResultDeliver', 'managerRecover', 'managerRecoverSession', 'managerRecoveryStatus', 'ownerHandoverStatus', 'ownerHandover', 'ownerConfigure', 'ownerBrief', 'ownerOldSession', 'ownerConsultations', 'ownerRecover', 'ownerRecoverSession', 'ownerRecoveryStatus', 'deleteSpace', 'enableMultiRepo', 'bindWorkspace', 'setRepoDescriptionInitOnBind', 'updateRepository', 'board', 'capacity', 'setCapacityDefault', 'setCapacityOverride', 'setReviewCapacityDefault', 'setReviewCapacityOverride', 'setCapacityPaused', 'schedulingStatus', 'changeScheduling', 'stopIssue', 'continueIssue', 'taskDetail', 'adjustTaskPriority', 'inbox', 'suggestions', 'inboxPriority', 'inboxAnswerPending', 'reminderRules', 'saveReminderRule', 'setReminderRuleEnabled', 'deleteReminderRule', 'eventNotificationRules', 'saveEventNotificationRule', 'setEventNotificationRuleEnabled', 'deleteEventNotificationRule', 'handoff', 'inboxDecide', 'inboxMarkRead', 'onboarding', 'completeOnboarding', 'skipOnboarding', 'capabilities', 'markInboxRead', 'actionAuthorization']
+const REMOTE_EXPORTS = ['inspectionHistory', 'inspectionSession', 'inspectionTargets', 'inspectionSetTargetPaused', 'inspectionCheckNow', 'snapshot', 'inspectWorkspace', 'branches', 'createSpace', 'updateSpace', 'managerChat', 'newManagerChat', 'managerHandoverStatus', 'managerHandover', 'managerConfigure', 'managerBrief', 'managerOldSession', 'managerResultArrive', 'managerResults', 'managerResultDeliver', 'managerRecover', 'managerRecoverSession', 'managerRecoveryStatus', 'ownerHandoverStatus', 'ownerHandover', 'ownerConfigure', 'ownerBrief', 'ownerOldSession', 'ownerConsultations', 'ownerRecover', 'ownerRecoverSession', 'ownerRecoveryStatus', 'deleteSpace', 'enableMultiRepo', 'bindWorkspace', 'setRepoDescriptionInitOnBind', 'updateRepository', 'board', 'capacity', 'setCapacityDefault', 'setCapacityOverride', 'setReviewCapacityDefault', 'setReviewCapacityOverride', 'setCapacityPaused', 'schedulingStatus', 'changeScheduling', 'stopIssue', 'continueIssue', 'taskDetail', 'adjustTaskPriority', 'inbox', 'suggestions', 'inboxPriority', 'inboxAnswerPending', 'reminderRules', 'saveReminderRule', 'setReminderRuleEnabled', 'deleteReminderRule', 'eventNotificationRules', 'saveEventNotificationRule', 'setEventNotificationRuleEnabled', 'deleteEventNotificationRule', 'handoff', 'inboxDecide', 'inboxMarkRead', 'onboarding', 'completeOnboarding', 'skipOnboarding', 'capabilities', 'markInboxRead', 'actionAuthorization']
 for (const method of REMOTE_EXPORTS) {
   Remote({ name: method })(HiveRemoteService.prototype[method], {
     name: method,

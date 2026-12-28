@@ -1,3 +1,4 @@
+import { resumeManagement } from './resume-management.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -62,7 +63,7 @@ function bindMultiRepoSpace(store, root, name = '项目空间') {
   return { space: store.getSpace(space.id), coordDir, apiDir, protoDir }
 }
 
-function bootRegisteredMultiRepo({ ownerSessions = false } = {}) {
+function bootRegisteredMultiRepo({ ownerSessions = false, manager = false } = {}) {
   const root = tempDir()
   const stateDir = path.join(root, 'state')
   const seed = openHiveStore(path.join(stateDir, 'spaces.json'))
@@ -135,6 +136,7 @@ function bootRegisteredMultiRepo({ ownerSessions = false } = {}) {
     tools: stubs.tools, commands: stubs.commands, userQuestions: stubs.userQuestions,
     inject: (_deps, callback) => callback(ctx),
   }
+  if (manager) seed.setManagerSession({ spaceId: fixture.space.id, sessionId: 'session-user' })
   apply(ctx, { stateDir })
   const tool = name => captured.find(item => item.name === name)
   return { root, stateDir, seed, fixture, ctx, members, parents, calls, agents, tool }
@@ -536,9 +538,10 @@ test('owner config source matrix keeps coordination and same-repo editing while 
 })
 
 test('registered consult route delivers each business repo to its own single stable owner and never to the sibling owner', async (t) => {
-  const fx = bootRegisteredMultiRepo()
+  const fx = bootRegisteredMultiRepo({ manager: true })
   t.after(() => fs.rmSync(fx.root, { recursive: true, force: true }))
   const spaceId = fx.fixture.space.id
+  await resumeManagement(fx.tool('hive_lifecycle'), 'session-user', fx.fixture.coordDir)
   const consultTool = fx.tool('hive_consult_owner')
   const update = fx.tool('hive_update_owner')
   const ask = (repository, from) => consultTool.execute({ spaceId, repository, question: `${repository} 咨询` }, { agent: { id: from } })

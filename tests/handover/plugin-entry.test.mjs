@@ -1,3 +1,4 @@
+import { waitForReconciliation } from '../resume-management.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -44,7 +45,10 @@ async function boot(t, setup = null) {
   const { apply } = await import(pathToFileURL(path.join(staged, 'plugin', 'index.js')).href)
   const stateDir = path.join(root, 'state')
   if (setup) await setup({ stateDir, stubs, root })
-  apply(ctx, { stateDir })
+  const { hiveRemote } = apply(ctx, { stateDir })
+  await waitForReconciliation(captured.find(tool => tool.name === 'hive_lifecycle'))
+  const status = await hiveRemote.schedulingStatus()
+  assert.equal((await hiveRemote.changeScheduling('resume', status, true)).phase, 'active')
   const tool = name => captured.find(item => item.name === name)
   const sizes = () => Object.fromEntries(fs.readdirSync(stateDir).filter(file => fs.statSync(path.join(stateDir, file)).isFile()).map(file => [file, fs.statSync(path.join(stateDir, file)).size]))
   return { captured, tool, stateDir, sizes }

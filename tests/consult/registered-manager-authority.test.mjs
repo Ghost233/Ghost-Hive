@@ -1,3 +1,4 @@
+import { waitForReconciliation } from '../resume-management.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -22,7 +23,7 @@ registerHooks({
 })
 const { apply } = await import('../../plugin/dsh-ghost-hive/index.js')
 
-function bootRegisteredFixture({ intakeManagers = [], registeredManagerSession = null } = {}) {
+async function bootRegisteredFixture({ intakeManagers = [], registeredManagerSession = null } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-hive-registered-manager-'))
   const stateDir = path.join(root, 'state')
   fs.mkdirSync(stateDir, { recursive: true })
@@ -83,13 +84,16 @@ function bootRegisteredFixture({ intakeManagers = [], registeredManagerSession =
       queue: { ready: true, blockers: [], manualPriority: 0 },
     })
   }
-  apply(ctx, { stateDir })
+  const { hiveRemote } = apply(ctx, { stateDir })
+  await waitForReconciliation(captured.find(tool => tool.name === 'hive_lifecycle'))
+  const status = await hiveRemote.schedulingStatus()
+  assert.equal((await hiveRemote.changeScheduling('resume', status, true)).phase, 'active')
   const hosted = getHostEntry('dsh-ghost-hive')
   return { root, stateDir, store: hosted.store, spaceId: space.id, members, calls, tool: name => captured.find(item => item.name === name) }
 }
 
 test('registered hive_consult_owner accepts a unique intake-only manager claim and refuses a manager child session', async () => {
-  const fx = bootRegisteredFixture({ intakeManagers: ['session-legacy-manager'] })
+  const fx = await bootRegisteredFixture({ intakeManagers: ['session-legacy-manager'] })
   try {
     const tool = fx.tool('hive_consult_owner')
     assert.equal(fx.store.getSpace(fx.spaceId).managerSessionId, undefined)
@@ -116,7 +120,7 @@ test('registered hive_consult_owner accepts a unique intake-only manager claim a
 })
 
 test('registered hive_consult_owner rejects every cross-repository consultation when registered and intake manager claims conflict', async () => {
-  const fx = bootRegisteredFixture({ intakeManagers: ['session-legacy-manager'], registeredManagerSession: 'session-new-manager' })
+  const fx = await bootRegisteredFixture({ intakeManagers: ['session-legacy-manager'], registeredManagerSession: 'session-new-manager' })
   try {
     const tool = fx.tool('hive_consult_owner')
     const ledgerFile = path.join(fx.stateDir, 'consults.json')

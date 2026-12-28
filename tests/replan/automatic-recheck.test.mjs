@@ -1,3 +1,4 @@
+import { waitForReconciliation } from '../resume-management.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -378,8 +379,9 @@ test('the actual registered plugin entry recovers missed completions after resta
     : executionEvents(request)
   openStartAuthorizationStore({ filePath: path.join(f.base.root, 'start-authorization.json') }).setMode({ scope: 'global' }, 'full')
   const noop = () => {}
+  let lifecycleTool
   const stubs = {
-    tools: { register: noop }, logger: { info: noop, warn: noop, error: noop, debug: noop },
+    tools: { register: def => { if (def.name === 'hive_lifecycle') lifecycleTool = def } }, logger: { info: noop, warn: noop, error: noop, debug: noop },
     workspaceRegistry: {}, sessionController: native.sessionController, sessions: {}, agents: native.agents,
     permissionPresets: {}, llm: {}, jobs: native.jobs, subagents: native.subagents,
     commands: { register: noop }, userQuestions: {},
@@ -414,7 +416,9 @@ test('the actual registered plugin entry recovers missed completions after resta
     fs.cpSync(fileURLToPath(new URL('../../plugin/dsh-ghost-hive', import.meta.url)), path.join(staged, 'plugin'), { recursive: true })
     fs.symlinkSync('/Applications/Ghost DSH Station.app/Contents/Resources/node_modules', path.join(staged, 'node_modules'), 'dir')
     const { apply } = await import(pathToFileURL(path.join(staged, 'plugin', 'index.js')).href)
-    apply(ctx, config)
+    const { hiveRemote } = apply(ctx, config)
+    await waitForReconciliation(lifecycleTool)
+    await hiveRemote.changeScheduling('resume', await hiveRemote.schedulingStatus(), true)
     await Promise.race([allDispatched, new Promise((_, reject) => setTimeout(() => reject(new Error('startup recovery did not dispatch within timeout')), 3000))])
     await new Promise(resolve => setTimeout(resolve, 30))
     assert.deepEqual(dispatched, [f.refs[103].key, f.refs[102].key])

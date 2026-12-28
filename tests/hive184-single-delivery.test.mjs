@@ -1,6 +1,7 @@
 // #184 fixed-candidate review #3: standalone formal merge and closing must follow the
 // ORIGINAL issue requirement (formal merge / PR / report / publish / deploy) and
 // real archived receipts. Real plugin tool entry, isolated local Git, offline gh stub.
+import { resumeManagement } from './resume-management.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -357,7 +358,9 @@ async function makeScene(t, options = {}) {
     }
     const plugin = applyPlugin(ctx, { stateDir, startAuthorizationStore: policyStore, settleAdapters: { issue: adapter, merge: adapter } })
     stages.push(disposers)
+    let ready
     async function run(name, args) {
+      await (ready ??= resumeManagement(tools.get('hive_lifecycle'), MAIN, repo))
       try { return { ok: true, value: await tools.get(name).execute(args, { agent }) } }
       catch (error) { return { ok: false, code: error?.code ?? null, message: error?.message ?? String(error), error } }
     }

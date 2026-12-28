@@ -1,4 +1,5 @@
 import fs from 'node:fs'
+import { isDeepStrictEqual } from 'node:util'
 import path from 'node:path'
 import { createHash } from 'node:crypto'
 import { parseWorkReference } from '../github-issue.js'
@@ -88,14 +89,15 @@ export function createTaskReturnService({ stateDir, store, intakeStore, executio
   let doc = readDocument(filePath)
 
   function persist(next) {
+    lifecycle?.requireCurrentLoad?.()
     fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 })
     const temp = filePath + '.' + process.pid + '.tmp'
     fs.writeFileSync(temp, JSON.stringify(next, null, 2) + '\n', { mode: 0o600 })
     fs.renameSync(temp, filePath)
   }
 
-  function assertCanAct(spaceId) {
-    if (lifecycle && lifecycle.canAct() !== true) {
+  function assertCanAct(spaceId, receive = false) {
+    if (lifecycle && lifecycle.canAct() !== true && !(receive && lifecycle.isManuallyPaused?.())) {
       throw new TaskReturnError('HIVE_DISABLED', 'Hive 当前处于停用窗口或未启用状态，回传操作已拒绝且未写入。')
     }
     const space = store.getSpace(spaceId)
@@ -167,6 +169,16 @@ export function createTaskReturnService({ stateDir, store, intakeStore, executio
     throw new TaskReturnError('SPACE_ACCESS_DENIED', `会话 ${fromSessionId} 不属于空间「${space.name}」，拒绝读取批次汇总。`)
   }
 
+  function assignmentOf(intake) {
+    const execution = executionStore?.getByIssue?.(intake.repoKey, intake.number)
+    return { intakeId: intake.id, executionId: execution?.id ?? null, deliveryId: execution?.seats?.at(-1)?.deliveryId ?? null }
+  }
+
+  function matchesAssignment(receipt, assignment) {
+    return receipt != null && receipt.intakeId === assignment.intakeId && receipt.executionId === assignment.executionId
+      && receipt.deliveryId === assignment.deliveryId
+  }
+
   function batchSummary(spaceId) {
     const space = store.getSpace(spaceId)
     const intakes = (intakeStore?.listTakeovers?.() ?? []).filter(item => item.spaceId === spaceId)
@@ -177,7 +189,7 @@ export function createTaskReturnService({ stateDir, store, intakeStore, executio
       .map(item => {
         const issueKey = item.repoKey + '#' + item.number
         const receipt = doc.byIssue[issueKey]
-        return receipt
+        return matchesAssignment(receipt, assignmentOf(item))
           ? { issueKey, title: item.title, status: 'returned', summary: receipt.summary, evidence: [...receipt.evidence], recipientSessionId: receipt.recipientSessionId, route: receipt.route, returnedAt: receipt.at }
           : { issueKey, title: item.title, status: 'pending' }
       })
@@ -221,12 +233,13 @@ export function createTaskReturnService({ stateDir, store, intakeStore, executio
   let epoch = 0
   async function returnResult(input = {}) {
     const intake = findIntake(input.reference)
+    const assignment = input.assignment ?? assignmentOf(intake)
     const keys = ['space:' + intake.spaceId]
     if (nonEmptyString(input.receiptId)) keys.push('receipt:' + input.receiptId.trim())
     const version = epoch
     const run = Promise.allSettled(keys.map(key => pending.get(key))).then(() => {
       if (version !== epoch) throw new TaskReturnError('CLEARED', '回传数据已清除。')
-      return returnLocked(input, version)
+      return returnLocked(input, version, assignment)
     })
     for (const key of keys) pending.set(key, run)
     try { return await run } finally {
@@ -234,9 +247,13 @@ export function createTaskReturnService({ stateDir, store, intakeStore, executio
     }
   }
 
-  async function returnLocked(input, version) {
+  async function returnLocked(input, version, assignment) {
     const intake = findIntake(input.reference)
-    const space = assertCanAct(intake.spaceId)
+    const space = assertCanAct(intake.spaceId, true)
+    const paused = lifecycle?.isManuallyPaused?.() === true
+    const checkAssignment = latest => {
+      if (!isDeepStrictEqual(assignment, assignmentOf(latest))) throw new TaskReturnError('RECEIPT_CONFLICT', '原交办已变化，不能用旧回执确认当前任务。')
+    }
     if (isCancelledIntake(intake)) {
       throw new TaskReturnError('TASK_CANCELLED', `工单 ${intake.repoKey}#${intake.number} 已取消，不接受正式回传且未写入。`)
     }
@@ -251,12 +268,14 @@ export function createTaskReturnService({ stateDir, store, intakeStore, executio
     if (!recipient.sessionId) throw new TaskReturnError('RECIPIENT_UNRESOLVED', `工单 ${intake.repoKey}#${intake.number} 无法确定接收方会话。`)
     const fromSessionId = typeof input.sessionId === 'string' ? input.sessionId.trim() : ''
     assertCallerAuthorized({ space, intake, recipientSessionId: recipient.sessionId, fromSessionId, agent: input.agent, isSubagent: input.isSubagent })
+    checkAssignment(intake)
     const notify = async (sessionId, noticeId, text, batch = false) => {
       const beforeInject = () => {
         if (epoch !== version) throw new TaskReturnError('CLEARED', '回传数据已清除。')
         const live = assertCanAct(space.id)
         const latest = findIntake(input.reference)
         if (latest.spaceId !== space.id || latest.id !== intake.id || isCancelledIntake(latest)) throw new TaskReturnError('TASK_CANCELLED', '工单已取消或变更。')
+        checkAssignment(latest)
         const destination = resolveRecipient(live, latest, intakeStore.listTakeovers())
         assertCallerAuthorized({ space: live, intake: latest, recipientSessionId: destination.sessionId, fromSessionId, agent: input.agent, isSubagent: input.isSubagent })
         const actual = batch ? managerSessionFor(store, intakeStore, space.id, latest.mainSessionId) : destination.sessionId
@@ -269,18 +288,35 @@ export function createTaskReturnService({ stateDir, store, intakeStore, executio
 
     const issueKey = intake.repoKey + '#' + intake.number
     const explicitReceiptId = nonEmptyString(input.receiptId) ? input.receiptId.trim() : null
-    const receiptId = explicitReceiptId ?? 'receipt-' + shortHash(issueKey)
+    const { intakeId, executionId, deliveryId } = assignment
+    const receiptId = explicitReceiptId ?? 'receipt-' + shortHash(JSON.stringify([issueKey, intakeId, executionId, deliveryId]))
     const existingByReceipt = doc.receipts[receiptId]
-    const existingByIssue = doc.byIssue[issueKey]
-    if (existingByReceipt && existingByReceipt.issueKey !== issueKey) {
-      throw new TaskReturnError('RECEIPT_CONFLICT', `回执 ${receiptId} 已用于工单 ${existingByReceipt.issueKey}，不能用于 ${issueKey}。`)
+    const previous = doc.byIssue[issueKey]
+    const existing = matchesAssignment(previous, assignment) ? previous : null
+    if (existingByReceipt && (existingByReceipt.issueKey !== issueKey || !matchesAssignment(existingByReceipt, assignment))) {
+      throw new TaskReturnError('RECEIPT_CONFLICT', `回执 ${receiptId} 已用于 ${existingByReceipt.issueKey} 的其他交办，不能用于 ${issueKey}。`)
     }
-    if (existingByReceipt || existingByIssue) {
-      const existing = existingByIssue ?? existingByReceipt
+    if (existingByReceipt && !existing) throw new TaskReturnError('RECEIPT_CONFLICT', '历史回执与当前工单登记不一致。')
+    if (existing) {
+      if (existing.pendingNotice && (existing.sourceSessionId !== fromSessionId || existing.summary !== summary
+        || existing.receiptId !== receiptId || !isDeepStrictEqual(existing.evidence, cleanEvidence))) {
+        throw new TaskReturnError('RECEIPT_CONFLICT', '待回传的来源、摘要或证据与原收件不一致。')
+      }
       const batch = batchSummary(intake.spaceId)
       let batchDelivered = Boolean(existing.batchNoticeId)
       let batchNoticeError = null
-      if (!existing.batchNoticeId) {
+      if (existing.pendingNotice && !paused) {
+        if (existing.recipientSessionId !== recipient.sessionId) {
+          throw new TaskReturnError('RECIPIENT_UNRESOLVED', '待通知回执的来源、归属或接收人已变化。')
+        }
+        await notify(recipient.sessionId, existing.noticeId, itemNoticeText(existing))
+        const next = structuredClone(doc)
+        delete next.byIssue[issueKey].pendingNotice
+        delete next.receipts[existing.receiptId].pendingNotice
+        persist(next)
+        doc = next
+      }
+      if (!paused && !existing.batchNoticeId) {
         const managerSessionId = managerSessionFor(store, intakeStore, space.id, intake.mainSessionId)
         if (managerSessionId) {
           if (!consult || typeof consult.injectStatus !== 'function') {
@@ -313,12 +349,12 @@ export function createTaskReturnService({ stateDir, store, intakeStore, executio
       issueKey, title: intake.title, summary, evidence: cleanEvidence,
       sourceSessionId: fromSessionId, sourceKind: 'formal-task-result', recipientSessionId: recipient.sessionId, route: recipient.route,
     })
-    if (!consult || typeof consult.injectStatus !== 'function') {
+    if (!paused && typeof consult?.injectStatus !== 'function') {
       throw new TaskReturnError('STATUS_CHANNEL_UNAVAILABLE', '正式回传状态通道（consult.injectStatus）未就绪，未写入台账。')
     }
 
-    // Deliver first; only commit the ledger once native delivery succeeded (or was already recorded).
-    await notify(recipient.sessionId, noticeId, noticeText)
+    // During a manual pause the durable receipt precedes both notifications.
+    if (!paused) await notify(recipient.sessionId, noticeId, noticeText)
 
     const now = new Date().toISOString()
     const record = {
@@ -327,6 +363,8 @@ export function createTaskReturnService({ stateDir, store, intakeStore, executio
       sourceSessionId: fromSessionId, sourceKind: 'formal-task-result',
       recipientSessionId: recipient.sessionId, route: recipient.route,
       noticeId, at: now,
+      intakeId, executionId, deliveryId,
+      ...(paused ? { pendingNotice: true } : {}),
     }
     const next = structuredClone(doc)
     next.receipts[receiptId] = structuredClone(record)
@@ -338,7 +376,7 @@ export function createTaskReturnService({ stateDir, store, intakeStore, executio
     const managerSessionId = managerSessionFor(store, intakeStore, space.id, intake.mainSessionId)
     let batchDelivered = false
     let batchNoticeError = null
-    if (managerSessionId) {
+    if (!paused && managerSessionId) {
       const batchNoticeId = batchNoticeIdFor(space.id, batch)
       try {
         await notify(managerSessionId, batchNoticeId, batchNoticeText(batch), true)
@@ -353,11 +391,68 @@ export function createTaskReturnService({ stateDir, store, intakeStore, executio
       }
     }
 
-    return { accepted: true, duplicate: false, counted: true, batchDelivered, ...(batchNoticeError !== null ? { batchNoticeError } : {}), delivery: structuredClone(doc.byIssue[issueKey]), batch }
+    return { accepted: true, duplicate: false, counted: previous?.intakeId !== intakeId, batchDelivered, ...(batchNoticeError !== null ? { batchNoticeError } : {}), delivery: structuredClone(doc.byIssue[issueKey]), batch }
   }
 
   return {
     returnResult,
+    // Only called after the registered role and business evidence have been checked.
+    receiveDecision({ kind, record, review, sessionId, args, replay }) {
+      const { spaceId, issueKey, id } = record
+      assertCanAct(spaceId, true)
+      const intake = findIntake(issueKey)
+      if (intake.spaceId !== spaceId || isCancelledIntake(intake)) throw new TaskReturnError('TASK_CANCELLED', '工单已取消或归属已变化。')
+      const actor = kind === 'review' ? record.reviewer : kind === 'adjudication' ? record.adjudicator : null
+      if (!actor || actor.sessionId !== sessionId || review.issueKey !== issueKey || review.spaceId !== spaceId || record.executionId !== review.executionId) {
+        throw new TaskReturnError('UNAUTHORIZED_SESSION', '审查或裁定的会话、工单或交办不匹配。')
+      }
+      const item = { kind, id, issueKey, spaceId, intakeId: intake.id, sessionId, args,
+        executorSessionId: review.activeExecutorSessionId ?? review.executorSessionId,
+        executionId: review.executionId, candidate: review.currentCandidate.commit, round: review.currentCandidate.round }
+      const key = JSON.stringify([kind, id, item.round])
+      const existing = doc.decisions?.[key]
+      if ((existing && !isDeepStrictEqual(existing, item)) || (replay && (!existing || !isDeepStrictEqual(replay, item)))) {
+        throw new TaskReturnError('RECEIPT_CONFLICT', '已收件的角色、参数或候选与当前登记不一致。')
+      }
+      if (!lifecycle?.isManuallyPaused?.() && (!existing || replay)) return null
+      if (!existing) {
+        const next = structuredClone(doc)
+        next.decisions ??= {}
+        next.decisions[key] = structuredClone(item)
+        persist(next)
+        doc = next
+      }
+      return { accepted: true, deferred: true, duplicate: Boolean(existing), record, verdict: 'pending', releaseAuthorized: false, mergeAuthorized: false }
+    },
+    listPendingDecisions() {
+      return structuredClone(Object.values(doc.decisions ?? {}))
+    },
+    async resumePending({ review, adjudication } = {}) {
+      for (const [key, item] of Object.entries(doc.decisions ?? {})) {
+        if (!lifecycle?.canAct()) return
+        const submit = item.kind === 'review' ? review : item.kind === 'adjudication' ? adjudication : null
+        if (!submit) continue
+        try {
+          const result = await submit(structuredClone(item))
+          if (result.deferred || !isDeepStrictEqual(doc.decisions?.[key], item)) continue
+          const next = structuredClone(doc)
+          delete next.decisions[key]
+          persist(next)
+          doc = next
+        } catch (error) {
+          ctx?.get?.('logger')?.warn?.(`待处理 ${item.issueKey}: ${error.message}`)
+        }
+      }
+      for (const item of Object.values(doc.byIssue)) {
+        if (!item.pendingNotice || !lifecycle?.canAct()) continue
+        try {
+          const { intakeId, executionId, deliveryId } = item
+          await returnResult({ ...item, reference: item.issueKey, sessionId: item.sourceSessionId, assignment: { intakeId, executionId, deliveryId } })
+        } catch (error) {
+          ctx?.get?.('logger')?.warn?.(`待回传 ${item.issueKey}: ${error.message}`)
+        }
+      }
+    },
     async getBatchSummary({ spaceId, agent = null, sessionId = null, isSubagent = false } = {}) {
       if (!nonEmptyString(spaceId)) throw new TaskReturnError('SPACE_REQUIRED', '必须提供 spaceId。')
       const space = store.getSpace(spaceId)
@@ -366,7 +461,7 @@ export function createTaskReturnService({ stateDir, store, intakeStore, executio
       return batchSummary(spaceId)
     },
     async listReturns({ spaceId = null } = {}) {
-      return Object.values(doc.byIssue).filter(item => !spaceId || item.spaceId === spaceId).map(item => structuredClone(item))
+      return Object.values(doc.receipts).filter(item => !spaceId || item.spaceId === spaceId).map(item => structuredClone(item))
     },
     clearAll() {
       epoch += 1

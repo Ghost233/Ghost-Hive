@@ -525,3 +525,28 @@ test('PR body links the issue, changes, evidence and risk from one render path',
   assert.match(body, /退出码 0/)
   assert.match(body, /双向门/)
 })
+
+test('lost receipt after reload survives a late create failure', async t => {
+  const scene = await setupReviewedExecution(t)
+  const reopen = () => openExecutionPrStore(path.join(scene.stateDir, 'execution-prs.json'))
+  const remote = []
+  const started = Promise.withResolvers()
+  const response = Promise.withResolvers()
+  const prAdapter = scene.makeAdapter({
+    create: async () => {
+      remote.push(scene.snapshot())
+      started.resolve()
+      return response.promise
+    },
+    find: async () => remote,
+  })
+  const old = createExecutionPr(prArgs(scene, { prAdapter }))
+  await started.promise
+  const fresh = await import('../plugin/dsh-ghost-hive/lib/execution-pr.js?reload')
+  const recovered = await fresh.createExecutionPr(prArgs(scene, { prAdapter, prStore: reopen() }))
+  assert.equal(recovered.record.verification.headSha, scene.candidateCommit)
+  response.reject(new Error('lost response'))
+  await assert.rejects(old)
+  assert.equal(reopen().list()[0].status, 'created')
+  assert.equal(remote.length, 1)
+})

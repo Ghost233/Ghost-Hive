@@ -1,3 +1,4 @@
+import { waitForReconciliation } from '../resume-management.mjs'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -146,7 +147,7 @@ function setupFixture() {
   return { root, stateDir, wsDir, binDir, ghPath, ghStatePath, spaceId: created.id, intakes }
 }
 
-function boot(stateDir, config = {}, overrides = {}) {
+async function boot(stateDir, config = {}, overrides = {}) {
   const captured = []
   const disposers = []
   const noop = () => {}
@@ -162,6 +163,9 @@ function boot(stateDir, config = {}, overrides = {}) {
     inject: (_deps, callback) => callback(ctx),
   }
   const app = apply(ctx, { stateDir, pollIntervalMs: 1_500_000, pollStartupDelayMs: 1_500_000, ...config })
+  await waitForReconciliation(captured.find(d => d.name === 'hive_lifecycle'))
+  const remote = app.hiveRemote
+  assert.equal((await remote.changeScheduling('resume', await remote.schedulingStatus(), true)).phase, 'active')
   return { tool: name => captured.find(item => item.name === name), app, dispose: () => { for (const fn of disposers.reverse()) fn() } }
 }
 
@@ -200,7 +204,7 @@ test('真实注册入口：基线不倒灌，同账号工作回执/人工补充/
     process.env.GIT_CONFIG_SYSTEM = '/dev/null'
     const agent = { session: { id: 'main-1', header: { cwd: fx.wsDir } } }
     const workspaceRegistry = { get(id) { return id === 'ws-1' ? { id: 'ws-1', title: 'example', path: fx.wsDir, sessionIds: ['main-1'] } : undefined } }
-    const first = boot(fx.stateDir, {}, { workspaceRegistry })
+    const first = await boot(fx.stateDir, {}, { workspaceRegistry })
     servers.push(first.dispose)
     assert.equal(first.app.managedPoll.config.intervalMs, 1_500_000)
     assert.equal(first.app.managedPoll.config.enabled, true)
@@ -253,7 +257,7 @@ test('真实注册入口：基线不倒灌，同账号工作回执/人工补充/
 
     // Simulate a Host restart without plugin teardown hooks: a second real entry reads the same state directory.
     const initializedAt = poll.targets[REF.key].initializedAt
-    const second = boot(fx.stateDir, {}, { workspaceRegistry })
+    const second = await boot(fx.stateDir, {}, { workspaceRegistry })
     servers.push(second.dispose)
     summary = await second.app.managedPoll.tick()
     assert.equal(summary.changed, 0, '重启后重复事件不重复投递')
@@ -299,7 +303,7 @@ test('真实注册入口：多条事件通知规则共享一次轮询读取，�
     process.env.HIVE_FAKE_GH_STATE = fx.ghStatePath
     process.env.GIT_CONFIG_GLOBAL = '/dev/null'
     process.env.GIT_CONFIG_SYSTEM = '/dev/null'
-    const first = boot(fx.stateDir, {}, { workspaceRegistry: { get: () => undefined, list: () => [] } })
+    const first = await boot(fx.stateDir, {}, { workspaceRegistry: { get: () => undefined, list: () => [] } })
     servers.push(first.dispose)
     const remote = first.app.hiveRemote
     const baseline = await first.app.managedPoll.tick()
@@ -373,11 +377,11 @@ test('真实注册入口遵守可调间隔与关闭开关，并且仅处理已�
     process.env.HIVE_FAKE_GH_STATE = fx.ghStatePath
     process.env.GIT_CONFIG_GLOBAL = '/dev/null'
     process.env.GIT_CONFIG_SYSTEM = '/dev/null'
-    const custom = boot(fx.stateDir, { pollIntervalMs: 120_000, pollStartupDelayMs: 60_000 })
+    const custom = await boot(fx.stateDir, { pollIntervalMs: 120_000, pollStartupDelayMs: 60_000 })
     servers.push(custom.dispose)
     assert.equal(custom.app.managedPoll.config.intervalMs, 120_000)
     assert.equal(custom.app.managedPoll.config.startupDelayMs, 60_000)
-    const disabled = boot(fx.stateDir, { pollEnabled: false })
+    const disabled = await boot(fx.stateDir, { pollEnabled: false })
     servers.push(disabled.dispose)
     assert.equal(disabled.app.managedPoll.config.enabled, false)
     const summary = await disabled.app.managedPoll.tick()
@@ -409,7 +413,7 @@ test('真实插件入口：两条同源订阅与受管监听共享 fake gh 读�
     process.env.GIT_CONFIG_SYSTEM = '/dev/null'
     const workspaceRegistry = { get(id) { return id === 'ws-1' ? { id: 'ws-1', title: 'example', path: fx.wsDir, sessionIds: ['main-1'] } : undefined } }
     let nowMs = Date.parse('2026-12-25T10:00:00Z')
-    const app1 = boot(fx.stateDir, { pollNow: () => new Date(nowMs) }, { workspaceRegistry })
+    const app1 = await boot(fx.stateDir, { pollNow: () => new Date(nowMs) }, { workspaceRegistry })
     servers.push(app1.dispose)
     const base = await app1.app.managedPoll.tick()
     assert.equal(base.baseline, 1)
@@ -481,7 +485,7 @@ test('真实注册入口错账号失败关闭：expectedLogin 不匹配保留原
     process.env.HIVE_FAKE_GH_STATE = fx.ghStatePath
     process.env.GIT_CONFIG_GLOBAL = '/dev/null'
     process.env.GIT_CONFIG_SYSTEM = '/dev/null'
-    const first = boot(fx.stateDir)
+    const first = await boot(fx.stateDir)
     servers.push(first.dispose)
     const initial = await first.app.managedPoll.tick()
     assert.equal(initial.baseline, 1)

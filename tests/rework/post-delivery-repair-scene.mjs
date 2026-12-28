@@ -1,3 +1,4 @@
+import { resumeManagement } from '../resume-management.mjs'
 import { openMainSettleStore } from '../../plugin/dsh-ghost-hive/lib/main-settle-store.js'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -488,6 +489,7 @@ export async function buildPostDeliveryRepairScene(options = {}) {
   await options.beforeApply?.({ space, repos, jointSource, candidateStore, mainSettleStore, intakeStore, policyViaFile: null, refreshPlan })
   apply(ctx, { stateDir, startAuthorizationModel: { provider: 'test-provider', model: 'test-merge-model' }, ...(options.capacity !== undefined ? { capacity: options.capacity } : {}), ...(options.applyConfig ?? {}) })
   const tool = name => { const found = captured.find(item => item.name === name); if (!found) throw new Error('missing tool ' + name); return found }
+  await resumeManagement(tool('hive_lifecycle'), MANAGER_SESSION, repos.service.checkout)
   const cwdForSession = sessionId => {
     if (sessionId === OWNER_ALPHA && repos.alpha) return repos.alpha.checkout
     if (sessionId === OWNER_BETA && repos.beta) return repos.beta.checkout

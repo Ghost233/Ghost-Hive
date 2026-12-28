@@ -1,3 +1,4 @@
+import { resumeManagement } from '../resume-management.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -18,7 +19,25 @@ function fakeAgent(id, permission = 'read-write') {
   }
 }
 
-function bootPlugin(stateDir) {
+async function failOwnerBrief(host, remote, space, agents) {
+  host.modelSettings.setGlobal({ role: 'repo-owner', selection: P1 })
+  const inject = agents.s2.inject
+  agents.s2.inject = message => {
+    if (message.kind === 'hive-owner-handover') return { accepted: false }
+    inject.call(agents.s2, message)
+  }
+  await remote.ownerHandover(space.id, { workspaceId: 'ws-main', targetSessionId: 's2' })
+  agents.s2.inject = inject
+  return inject
+}
+
+async function cycleManagement(remote) {
+  const paused = await remote.changeScheduling('pause', await remote.schedulingStatus(), true)
+  const checked = await remote.changeScheduling('reconcile', paused, true)
+  await remote.changeScheduling('resume', checked, true)
+}
+
+async function bootPlugin(stateDir, hooks = {}) {
   const captured = []
   const noop = () => {}
   const agents = {
@@ -40,10 +59,18 @@ function bootPlugin(stateDir) {
     logger: { info: noop, warn: noop, error: noop, debug: noop },
     workspaceRegistry: { list: () => workspaces, get: id => workspaces.find(item => item.id === id) ?? null },
     sessionController: {
-      resolveAgent: async sessionId => ({ agent: agents[sessionId] ?? null }),
+      resolveAgent: async sessionId => {
+        hooks.onResolve?.(sessionId)
+        return { agent: agents[sessionId] ?? null }
+      },
       list: async () => ({ items: Object.keys(agents).map(sessionId => ({ sessionId })) }),
-      prompt: async request => { prompts.push(structuredClone(request)); return { accepted: promptAccepted } },
-      events: async ({ address }) => ({ records: (persisted[address.sessionId] ?? []).map(event => ({ type: 'event', event })), hasMore: false }),
+      state: async () => ({ queue: hooks.queue ?? [] }),
+      prompt: async request => { prompts.push(structuredClone(request)); hooks.onPrompt?.(); return { accepted: promptAccepted } },
+      events: async ({ address }) => {
+        if (hooks.unreadable) throw new Error('history unavailable')
+        const history = address.sessionId === 's2' ? hooks.history : persisted[address.sessionId]
+        return { records: (history ?? []).map(event => ({ type: 'event', event })), hasMore: false }
+      },
     },
     sessions: { get: id => live[id] },
     agents: { get: id => agents[id], list: () => Object.values(agents) },
@@ -65,8 +92,9 @@ function bootPlugin(stateDir) {
   apply(ctx, { stateDir })
   const host = getHostEntry('dsh-ghost-hive')
   const remote = host.hiveRemote
-  const space = host.store.createSpace({ name: 'OwnerIntegration' })
-  host.store.bindWorkspace({
+  const existing = host.store.listSpaces()[0]
+  const space = existing ?? host.store.createSpace({ name: 'OwnerIntegration' })
+  if (!existing) host.store.bindWorkspace({
     spaceId: space.id,
     workspace: { id: 'ws-main', title: 'main', path: wsPath },
     repoFacts: {
@@ -75,15 +103,16 @@ function bootPlugin(stateDir) {
     },
   })
   const bound = host.store.getSpace(space.id)
-  host.store.setManagerSession({ spaceId: space.id, sessionId: 's1' })
-  host.store.setOwnerSession({ spaceId: space.id, workspaceId: 'ws-main', sessionId: 's-owner' })
+  if (!existing) host.store.setManagerSession({ spaceId: space.id, sessionId: 's1' })
+  if (!existing) host.store.setOwnerSession({ spaceId: space.id, workspaceId: 'ws-main', sessionId: 's-owner' })
   workspaces.push({ id: 'ws-main', title: 'main', path: wsPath, sessionIds: ['s1', 's2', 's-owner', 's3'] })
+  await resumeManagement(captured.find(d => d.name === 'hive_lifecycle'), 's1', wsPath)
   return { host, remote, space: bound, agents, prompts, listeners, captured, setPromptAccepted: value => { promptAccepted = value } }
 }
 
 test('real plugin entry: user handover transfers one repo owner session, redelivers pending consultation to the new owner, ignores the old identity and routes only the new owner reply', async t => {
   const stateDir = tmp(t)
-  const { host, remote, space, agents, prompts, listeners } = bootPlugin(stateDir)
+  const { host, remote, space, agents, prompts, listeners } = await bootPlugin(stateDir)
   host.modelSettings.setGlobal({ role: 'repo-owner', selection: P1 })
   const first = await host.consult.submitConsultation({ spaceId: space.id, consultId: 'pending-q', question: '请核实 A 仓契约', fromSessionId: 's1', fromLabel: '主管' })
   assert.equal(first.accepted, true)
@@ -168,7 +197,7 @@ test('real plugin entry: user handover transfers one repo owner session, redeliv
 
 test('real plugin entry: ownerRecover honors disabled lifecycle and paused spaces, then delivers pending consultations once after resume', async t => {
   const stateDir = tmp(t)
-  const { host, remote, space, agents, prompts, setPromptAccepted } = bootPlugin(stateDir)
+  const { host, remote, space, agents, prompts, setPromptAccepted } = await bootPlugin(stateDir)
   await host.ownerHandoverStartup
   host.modelSettings.setGlobal({ role: 'repo-owner', selection: P1 })
   host.ownerHandover.ensureBaseline(space.id, 'ws-main')
@@ -191,9 +220,9 @@ test('real plugin entry: ownerRecover honors disabled lifecycle and paused space
   assert.equal(disabled.skipped, 'lifecycle-closed', 'disabled Hive reports the lifecycle gate')
   assert.equal(prompts.length, 1, 'disabled Hive must not redeliver pending consultation')
   assert.equal(host.consult.getStatus(space.id).consults[0].status, 'delivery-rejected')
-  host.lifecycle.recordReconciliation({ report: { entries: [] }, settings: null })
-  host.lifecycle.manualResume({ note: 'human' })
-  const resumed = await remote.ownerRecover()
+  const checked = await remote.changeScheduling('reconcile', await remote.schedulingStatus(), true)
+  await remote.changeScheduling('resume', checked, true)
+  const resumed = await host.ownerHandoverStartup
   assert.equal(resumed.deliveries.length, 1)
   assert.deepEqual(resumed.deliveries[0].delivered.map(item => item.consultId), ['gated-q'])
   assert.deepEqual(resumed.deliveries[0].delivered.map(item => item.ownerSessionId), ['s-owner'])
@@ -208,7 +237,7 @@ test('real plugin entry: ownerRecover honors disabled lifecycle and paused space
 
 test('real plugin entry: deleted owner recovery through Remote survives post-consult sync failure, reverts production consult ledger and restores old routing atomically', async t => {
   const stateDir = tmp(t)
-  const { host, remote, space, agents, prompts, listeners } = bootPlugin(stateDir)
+  const { host, remote, space, agents, prompts, listeners } = await bootPlugin(stateDir)
   host.modelSettings.setGlobal({ role: 'repo-owner', selection: P2 })
   const first = await host.consult.submitConsultation({ spaceId: space.id, consultId: 'recover-q', question: '负责人损坏后由谁接续？', fromSessionId: 's1', fromLabel: '主管' })
   assert.equal(first.ownerSessionId, 's-owner')
@@ -278,7 +307,7 @@ test('real plugin entry: deleted owner recovery through Remote survives post-con
 
 test('real plugin entry regression: failed recovery rollback restores owner consult maps, rejects failed new owner reply and routes restored old owner reply', async t => {
   const stateDir = tmp(t)
-  const { host, remote, space, agents, prompts, listeners } = bootPlugin(stateDir)
+  const { host, remote, space, agents, prompts, listeners } = await bootPlugin(stateDir)
   host.modelSettings.setGlobal({ role: 'repo-owner', selection: P2 })
   const first = await host.consult.submitConsultation({ spaceId: space.id, consultId: 'rollback-map-q', question: '回滚后原负责人可否答复？', fromSessionId: 's1', fromLabel: '主管' })
   assert.equal(first.ownerSessionId, 's-owner')
@@ -312,4 +341,85 @@ test('real plugin entry regression: failed recovery rollback restores owner cons
   assert.equal(status.consults.find(item => item.consultId === 'rollback-map-q').status, 'answered')
   const replyPrompt = prompts.find(item => item.requestId === 'hive:reply:rollback-map-q')
   assert.equal(replyPrompt?.sessionId, 's1')
+})
+
+test('space paused while resolving the new owner defers a failed brief until the next resume', async t => {
+  const hooks = {}
+  const { remote, host, agents, space } = await bootPlugin(tmp(t), hooks)
+  await failOwnerBrief(host, remote, space, agents)
+  hooks.onResolve = id => {
+    if (id === 's2') host.store.setSpaceLifecycle({ spaceId: space.id, state: 'paused' })
+  }
+  await cycleManagement(remote)
+  assert.equal(host.store.getSpace(space.id).lifecycle.state, 'paused')
+  assert.equal(agents.s2.inbox.filter(m => m.kind === 'hive-owner-handover').length, 0)
+  hooks.onResolve = null
+  host.store.setSpaceLifecycle({ spaceId: space.id, state: 'active' })
+  await cycleManagement(remote)
+  assert.equal(agents.s2.inbox.filter(m => m.kind === 'hive-owner-handover').length, 1)
+})
+
+test('late owner prompt receipt stays unverified until the native queue confirms delivery', async t => {
+  const hooks = {}
+  const { remote, host, space, prompts, setPromptAccepted } = await bootPlugin(tmp(t), hooks)
+  host.ownerHandover.ensureBaseline(space.id, 'ws-main')
+  setPromptAccepted(false)
+  await host.consult.submitConsultation({ spaceId: space.id, consultId: 'late', question: '核实回执', fromSessionId: 's1' })
+  setPromptAccepted(true)
+  hooks.onPrompt = () => host.store.setSpaceLifecycle({ spaceId: space.id, state: 'paused' })
+  await cycleManagement(remote)
+  hooks.onPrompt = null
+  host.store.setSpaceLifecycle({ spaceId: space.id, state: 'active' })
+  await cycleManagement(remote)
+  assert.equal(host.consult.getStatus(space.id).consults[0].status, 'delivery-unknown')
+  assert.equal(prompts.length, 2)
+  hooks.queue = [{ rpcId: 'hive:consult:late' }]
+  await cycleManagement(remote)
+  assert.equal(host.consult.getStatus(space.id).consults[0].status, 'delivered-to-owner')
+  assert.equal(prompts.length, 2)
+})
+
+test('interrupted owner brief retry is not sent again after its receipt becomes uncertain', async t => {
+  const { remote, host, agents, space } = await bootPlugin(tmp(t))
+  const inject = await failOwnerBrief(host, remote, space, agents)
+  agents.s2.inject = message => {
+    inject.call(agents.s2, message)
+    host.store.setSpaceLifecycle({ spaceId: space.id, state: 'paused' })
+  }
+  await cycleManagement(remote)
+  assert.equal(remote.ownerHandoverStatus(space.id).history[0].brief.status, 'pending')
+  agents.s2.inject = inject
+  host.store.setSpaceLifecycle({ spaceId: space.id, state: 'active' })
+  await cycleManagement(remote)
+  assert.equal(remote.ownerHandoverStatus(space.id).history[0].brief.status, 'delivered')
+  assert.equal(agents.s2.inbox.filter(m => m.kind === 'hive-owner-handover').length, 1)
+})
+
+test('owner brief accepted before throw is confirmed from history without replay after reload', async t => {
+  const dir = tmp(t)
+  const hooks = {}
+  const first = await bootPlugin(dir, hooks)
+  const id = first.space.id
+  const sent = []
+  first.agents.s2.inject = message => {
+    if (message.kind === 'hive-owner-handover') { sent.push(message); throw new Error('lost receipt') }
+  }
+  await first.remote.ownerHandover(id, { workspaceId: 'ws-main', targetSessionId: 's2' })
+  hooks.unreadable = true
+  await first.remote.ownerRecover()
+  assert.equal(sent.length, 1)
+  const second = await bootPlugin(dir, hooks)
+  const status = () => second.remote.ownerHandoverStatus(id).history[0].brief.status
+  assert.equal(status(), 'pending')
+  hooks.unreadable = false
+  assert.equal(sent[0].role, 'user')
+  assert.equal(sent[0].source.kind, 'hive-owner-handover')
+  assert.equal(sent[0].source.form, 'notice')
+  assert.deepEqual(sent[0].content, [{ type: 'text', text: sent[0].text }])
+  assert.ok([sent[0], sent[0].source, sent[0].content, sent[0].content[0]].every(Object.isFrozen))
+  hooks.history = [{ seq: 3, sessionId: 's2', type: 'agent/inbox/spliced', data: { target: 'next-step', start: 0, inserted: [structuredClone(sent[0])] } }]
+  await second.remote.ownerRecover()
+  await second.remote.ownerRecover()
+  assert.equal(status(), 'delivered')
+  assert.equal(second.agents.s2.inbox.length, 0)
 })

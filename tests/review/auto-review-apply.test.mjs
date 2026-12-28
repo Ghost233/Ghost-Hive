@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { resumeManagement } from '../resume-management.mjs'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -58,7 +59,8 @@ test('real plugin entry auto-delivers the settled first candidate without waking
   workspaces.push(workspace)
   const workspaceRegistry = { get(id) { return workspaces.find(item => item.id === id) }, list() { return [...workspaces] }, environments: { mainDirectory() { return repoDir } } }
   const noop = () => {}
-  const stubs = { tools: { register: noop }, commands: { register: noop }, userQuestions: {}, logger: { info: noop, warn: noop, error: noop, debug: noop }, workspaceRegistry, sessionController, sessions: liveSessions, agents: {}, jobs: {}, subagents: {}, llm: { listProviders: () => [], listModels: async () => [] } }
+  let lifecycleTool
+  const stubs = { tools: { register: tool => { if (tool.name === 'hive_lifecycle') lifecycleTool = tool } }, commands: { register: noop }, userQuestions: {}, logger: { info: noop, warn: noop, error: noop, debug: noop }, workspaceRegistry, sessionController, sessions: liveSessions, agents: {}, jobs: {}, subagents: {}, llm: { listProviders: () => [], listModels: async () => [] } }
   const ctx = { get: name => stubs[name], on: noop, emit: noop, effect: fn => { const dispose = fn(); if (typeof dispose === 'function') disposers.push(dispose) }, reflect: { provide: noop }, inject: (_deps, callback) => callback(ctx), tools: stubs.tools, commands: stubs.commands, userQuestions: stubs.userQuestions, permissionPresets: { set(live, preset) { permissions.push({ sessionId: live.id, preset }) } } }
   t.after(() => { for (const dispose of disposers.reverse()) { try { dispose() } catch {} } process.env.PATH = old.PATH; for (const key of ['GIT_CONFIG_GLOBAL', 'GIT_CONFIG_NOSYSTEM']) { if (old[key] === undefined) delete process.env[key]; else process.env[key] = old[key] } fs.rmSync(root, { recursive: true, force: true }) })
   apply(ctx, { stateDir, workspaceRegistry, capacityDispatchOverride: async () => ({}) })
@@ -71,6 +73,7 @@ test('real plugin entry auto-delivers the settled first candidate without waking
   const intake = { number: 1, title: 'Auto review fixture', body: 'Original requirements must reach the reviewer verbatim.', state: 'OPEN', labels: [], url: `https://github.com/${OWNER}/${REPO}/issues/1`, author: { login: 'owner' }, updatedAt: '2026-12-21T00:00:00Z', closedAt: null, subIssues: [], parent: null, blockedBy: [] }
   const rootItem = { key: ref.key, role: 'root', title: intake.title, included: true, executableScope: 'ready', queue: { ready: true, blockers: [], manualPriority: 0 } }
   host.intakeStore.takeOverPlan({ space, rootRef: ref, rootIssue: intake, plan: { version: 1, items: [rootItem], ignored: [], ignoredTotal: 0 }, included: [{ item: rootItem, ref, issue: intake }], sessionId: 'session-main', startRequested: true })
+  await resumeManagement(lifecycleTool, 'session-main', repoDir)
   const { record } = host.executionStore.acquireSeat({ space, intake: host.intakeStore.getTakeover(ref), slot: { status: 'granted', slotId: 'slot-1', issueKey: ref.key, spaceId: space.id, resources: [] } })
   host.executionStore.update(record.id, next => {
     next.worktreeId = 'wt-1'; next.worktreePath = repoDir; next.branch = 'issue/auto'; next.baseCommit = baseCommit

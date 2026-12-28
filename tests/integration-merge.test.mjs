@@ -1,3 +1,4 @@
+import { resumeManagement } from './resume-management.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -1411,6 +1412,7 @@ async function setupRealOwnerIntegrationEntry(t, { withNativeTestEvent = true, s
   space = host.store.getSpace(space.id)
   workspaces.push({ id: 'ws-main', title: 'checkout', path: fixture.checkout, sessionIds: [managerSessionId, ownerSessionId] })
 
+  await resumeManagement(registeredTools.get('hive_lifecycle'), managerSessionId, fixture.checkout)
   const key = n => `${repoKey}#${n}`
   const makeIssue = (number, title) => ({
     number, title, body: 'body', state: 'OPEN', labels: [],

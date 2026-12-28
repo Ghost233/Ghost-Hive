@@ -490,7 +490,11 @@ export async function submitSingleHandoffToNativeEntry(manifest, { canaryAmbient
 
   try {
     const { apply } = await import(pathToFileURL(PLUGIN_ENTRY).href)
-    apply(ctx, { stateDir: manifest.stateDir })
+    const { waitForReconciliation } = await import('../tests/resume-management.mjs')
+    const { hiveRemote } = apply(ctx, { stateDir: manifest.stateDir })
+    await waitForReconciliation(captured.find(tool => tool.name === 'hive_lifecycle'))
+    const status = await hiveRemote.schedulingStatus()
+    await hiveRemote.changeScheduling('resume', status, true)
 
     const registeredTools = captured.map(t => t.name)
     const createSpaceTool = captured.find(t => t.name === 'hive_create_space')

@@ -363,7 +363,7 @@ function canDeliverResearch(existing, sessionId) {
   return standalone.initiatedBy?.kind === 'ordinary-main' && standalone.initiatedBy.sessionId === sessionId
 }
 
-export function openIntakeStore(filePath) {
+export function openIntakeStore(filePath, { beforeWrite } = {}) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 })
   let document
   if (fs.existsSync(filePath)) {
@@ -374,6 +374,7 @@ export function openIntakeStore(filePath) {
   }
 
   function persist(next) {
+    beforeWrite?.()
     const temp = `${filePath}.${process.pid}.tmp`
     fs.writeFileSync(temp, JSON.stringify(next, null, 2) + '\n', { mode: 0o600 })
     fs.renameSync(temp, filePath)

@@ -1,5 +1,6 @@
 // Ghost-Hive #184 follow-up: negation and functional-spec counterexamples for delivery parser.
 // Synthetic data only; offline local Git repository, local gh stub and stubbed issue/merge adapters.
+import { resumeManagement } from './resume-management.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -262,10 +263,14 @@ function makeEnv(t, { bodies = {}, extraChildren = [], childDeliveries = null, m
   applyPlugin(ctx, { stateDir, startAuthorizationStore: policyStore, settleAdapters: { issue: issueAdapter, merge: mergeAdapter } })
   let events = turnEvents(MAIN, '核实整体交付并关单')
   const agent = { session: { id: MAIN, header: { id: MAIN, cwd: wsDir }, readEvents: async () => events } }
-  async function run(name, args, sessionId = null) { try {
-    const who = sessionId ? { id: sessionId, session: { id: sessionId, header: { id: sessionId, cwd: wsDir }, readEvents: async () => events } } : agent
-    return { ok: true, value: await tools.get(name).execute(args, { agent: who, signal: new AbortController().signal }) }
-  } catch (error) { return { ok: false, code: error?.code ?? null, message: error?.message ?? String(error), error } } }
+  let ready
+  async function run(name, args, sessionId = null) {
+    await (ready ??= resumeManagement(tools.get('hive_lifecycle'), MAIN, wsDir))
+    try {
+      const who = sessionId ? { id: sessionId, session: { id: sessionId, header: { id: sessionId, cwd: wsDir }, readEvents: async () => events } } : agent
+      return { ok: true, value: await tools.get(name).execute(args, { agent: who, signal: new AbortController().signal }) }
+    } catch (error) { return { ok: false, code: error?.code ?? null, message: error?.message ?? String(error), error } }
+  }
   return { root, wsDir, stateDir, store, space, live, intakeStore, candidateStore, policyStore, mainStore, rdStore, calls, run }
 }
 

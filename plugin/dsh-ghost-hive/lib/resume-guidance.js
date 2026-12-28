@@ -336,6 +336,7 @@ export function summarizeUserTurns(events, deliveryIdList = [], { includeOpen = 
       if (current === null) current = { seq: event.seq, turn: null, userSeq: null, kind: null, hive: false, text: '', endKind: null, toolNames: [] }
       if (current.userSeq === null) {
         current.userSeq = event.seq
+        current.registered = deliveryIds.has(event.data.source.rpcId)
         // #19/#43 source discipline: only an actual native user source counts as
         // human. Runtime context, synthetic tool injections, retry/continuation
         // receipts and managed (registered-rpcId) queue items never are.
@@ -386,7 +387,7 @@ export function planManualGate({ gate = null, turns = [], now = new Date().toISO
       // Automatic side: a stopped round is the manual-stop signal; a completed
       // stale instruction never lifts the hold and resets no question count.
       readonlyRun = 0
-      if (turn.endKind !== 'completed') { active = true; reason = 'stopped' }
+      if (turn.endKind !== 'completed' && !(turn.registered && turn.endKind === 'interrupted')) { active = true; reason = 'stopped' }
       continue
     }
     if (isExplicitContinueText(turn.text)) {
@@ -525,7 +526,12 @@ export function classifyResume({ record, intake, evidence = {} } = {}) {
   // （提示人工处理/暂缓），短时故障与限流保持停止并按退避/Retry-After
   // 时间等待恢复；绝不自动续做、不覆盖人工停止。
   const round = latestDeliveredRound(record)
-  if (!gate) {
+  if (round?.endKind === 'interrupted') {
+    if (!round.id || evidence.interruptedDeliveryId !== round.id) {
+      return { state: 'waiting-decision', reason: '宿主中断回合等待人工恢复及原投递复核', acceptance, fingerprint }
+    }
+    clearedWait ??= '已核实原会话因宿主中断，保留已有成果'
+  } else if (!gate) {
     if (round && typeof round.endKind === 'string' && round.endKind !== 'completed') {
       const limit = modelLimitEvidenceOf({ deliveries: [round], lastError: null, compaction: null })
       if (limit !== null) {

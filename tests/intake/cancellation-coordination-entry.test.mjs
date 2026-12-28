@@ -1,3 +1,4 @@
+import { resumeManagement } from '../resume-management.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -58,7 +59,7 @@ test('真实插件入口注册 hive_coordinate_cancellation：通知现任负责
     fs.cpSync(fileURLToPath(new URL('../../plugin/dsh-ghost-hive', import.meta.url)), path.join(staged, 'plugin'), { recursive: true })
     fs.symlinkSync('/Applications/Ghost DSH Station.app/Contents/Resources/node_modules', path.join(staged, 'node_modules'), 'dir')
 
-    const makeHost = () => {
+    const makeHost = async () => {
       const captured = []
       const prompts = []
       const warnings = []
@@ -85,13 +86,14 @@ test('真实插件入口注册 hive_coordinate_cancellation：通知现任负责
         tools: stubs.tools, commands: stubs.commands, userQuestions: stubs.userQuestions, inject: (_deps, callback) => callback(ctx),
       }
       apply(ctx, { stateDir: root, dependencyReadIssue: readIssue, capacityReadIssue: readIssue })
+      await resumeManagement(captured.find(d => d.name === 'hive_lifecycle'), 'manager-sess', alpha.workspacePath)
       return { captured, prompts, warnings }
     }
 
     const pluginUrl = pathToFileURL(path.join(staged, 'plugin', 'index.js')).href
     const { apply } = await import(pluginUrl)
 
-    const host1 = makeHost()
+    const host1 = await makeHost()
     const tool = host1.captured.find(definition => definition.name === 'hive_coordinate_cancellation')
     assert.ok(tool, '真实入口必须注册 hive_coordinate_cancellation')
     const agent = { session: { id: 'manager-sess', header: { id: 'manager-sess', cwd: alpha.workspacePath } } }
@@ -121,7 +123,7 @@ test('真实插件入口注册 hive_coordinate_cancellation：通知现任负责
     assert.equal(tool.output.render({}, done)[0].text.includes('取消'), true)
 
     // 重启插件实例后使用复用结论，只恢复 Y 与 YGamma，不动 Z。
-    const host2 = makeHost()
+    const host2 = await makeHost()
     const tool2 = host2.captured.find(definition => definition.name === 'hive_coordinate_cancellation')
     const reqReuse = await tool2.execute({ reference: refs.root.key, requestId, resolution: { outcome: 'delivered-reusable', reason: '主管核实已有契约产物可复用', evidence: ['契约产物已发布'] } }, { agent })
     assert.equal(reqReuse.coordinations[0].conclusion.outcome, 'delivered-reusable')

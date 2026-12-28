@@ -1,3 +1,4 @@
+import { resumeManagement } from '../resume-management.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -557,6 +558,7 @@ test('real apply() entry exposes hive_replace_reviewer gated by lifecycle.canAct
     await new Promise(resolve => setTimeout(resolve, 30))
     fs.rmSync(root, { recursive: true, force: true })
   })
+  await resumeManagement(captured.find(def => def.name === 'hive_lifecycle'), 'session-main-1', worktree)
   const replaceTool = captured.find(d => d.name === 'hive_replace_reviewer')
   const pauseTool = captured.find(d => d.name === 'hive_pause_space')
   const resumeTool = captured.find(d => d.name === 'hive_resume_space')

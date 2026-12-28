@@ -17,6 +17,56 @@ function tempDir(t) {
   return dir
 }
 
+test('each load closes management and fences previous instances even without teardown', async t => {
+  const dir = tempDir(t)
+  const load = () => openLifecycleGate(path.join(dir, 'lifecycle.json'), { startup: true })
+  const first = load()
+  assert.equal(first.canAct(), false)
+  assert.equal(first.isManuallyPaused(), false)
+  assert.throws(() => first.manualResume(), { code: 'RECONCILE_REQUIRED' })
+  first.recordReconciliation({ report: { entries: [] } })
+  first.manualResume()
+  const executions = openExecutionStore(path.join(dir, 'executions.json'))
+  heldRecord(executions)
+  const second = load()
+  assert.equal(second.canAct(), false)
+  assert.equal(first.isCurrentLoad(), false)
+  const report = await reconcileDisableWindow({ window: second.snapshot().window, executionStore: executions, nativeState: async () => ({ running: true }) })
+  assert.deepEqual(report.stillRunning, [REPO + '#1'])
+  second.recordReconciliation({ report })
+  assert.throws(() => first.manualResume(), { code: 'WINDOW_CHANGED' })
+  second.manualResume()
+  assert.equal(first.canAct(), false)
+  second.beginDisable({ reason: 'settings' })
+  assert.equal(second.isManuallyPaused(), true)
+  const third = load()
+  assert.equal(third.isManuallyPaused(), false)
+  assert.equal(second.isManuallyPaused(), false)
+  assert.equal(third.snapshot().reconciliations.at(-1).entries.length, 1)
+  third.dispose()
+  assert.equal(third.isCurrentLoad(), false)
+  assert.throws(() => third.recordReconciliation({ report }), { code: 'WINDOW_CHANGED' })
+})
+
+test('load checks a released execution with an open issue and isolates an unreadable PR', async t => {
+  const dir = tempDir(t)
+  const executionStore = openExecutionStore(path.join(dir, 'executions.json'))
+  const record = heldRecord(executionStore)
+  executionStore.update(record.id, next => {
+    next.deliveries[0].endKind = 'completed'
+  })
+  executionStore.releaseSeat(record.id, { reason: 'completed' })
+  const report = await reconcileDisableWindow({
+    window: { reason: 'plugin-loaded', inFlight: [] }, executionStore,
+    intakeStore: { listTakeovers: () => [intakeRecord(1)] },
+    nativeState: async () => ({ running: false, listed: true }),
+    issueState: async () => ({ state: 'OPEN' }),
+    pullRequests: async () => { throw new Error('offline') },
+  })
+  assert.equal(report.entries[0].pullRequests, null)
+  assert.deepEqual(report.unverified, [REPO + '#1'])
+})
+
 function intakeRecord(number, overrides = {}) {
   return { repoKey: REPO, number, spaceId: 'space-a', spaceName: '工作', title: '工单 ' + number, startIntent: { requested: true }, queue: { ready: true }, issueState: 'OPEN', ...overrides }
 }

@@ -467,11 +467,15 @@ test('automatic scheduling requires checking and confirmation, cancel never resu
   const calls = []
   const draw = data => runWithStates([data], () => SchedulingSettings({ t: key => key, callRemote: async (method, args) => { calls.push([method, args]); return data } }))
   const button = (view, label) => findNodes(view, n => n.type === 'button' && n.children.includes(label))[0].props
+  const loading = draw({ phase: 'disabled', reason: 'plugin-loaded' })
+  assert.ok(findNodes(loading, n => n.children.includes('schedLoading')).length)
   const paused = draw({ phase: 'disabled' })
   assert.ok(button(paused, 'schedResume').disabled)
   await button(paused, 'schedInspect').onClick()
   assert.equal(calls[0][1].action, 'reconcile')
-  const checked = draw({ phase: 'awaiting-manual-resume', checkedAt: '2026-01-01', generation: 7 })
+  const checked = draw({ phase: 'awaiting-manual-resume', checkedAt: '2026-01-01', generation: 7,
+    entries: [{ issueKey: 'org/service#1', nativeStatus: 'queued', unverified: true }] })
+  assert.ok(findNodes(checked, n => n.type === 'li' && n.children.includes('org/service#1') && n.children.includes('schedQueued')).length)
   const dialog = findNodes(checked, n => n.type === 'dialog')[0]
   let open = false
   dialog.props.ref.current = { showModal() { open = true }, close() { open = false } }

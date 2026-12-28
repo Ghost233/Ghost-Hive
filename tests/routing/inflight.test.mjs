@@ -1,3 +1,4 @@
+import { resumeManagement } from '../resume-management.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -479,8 +480,9 @@ test('real apply() entry exposes inflight reconciliation and clear-data resets e
   const live = { s1: { id: 's1', snapshotEvents: () => [] }, 's-owner': { id: 's-owner', snapshotEvents: () => [] } }
   const noop = () => {}
   let clearHandler = null
+  let lifecycleTool
   const stubs = {
-    tools: { register: noop },
+    tools: { register: def => { if (def.name === 'hive_lifecycle') lifecycleTool = def } },
     logger: { info: noop, warn: noop, error: noop, debug: noop },
     workspaceRegistry: { list: () => workspaces, get: id => workspaces.find(w => w.id === id) ?? null },
     sessionController: {
@@ -512,6 +514,7 @@ test('real apply() entry exposes inflight reconciliation and clear-data resets e
   host.store.setManagerSession({ spaceId: space.id, sessionId: 's1' })
   host.store.setOwnerSession({ spaceId: space.id, workspaceId: 'ws-main', sessionId: 's-owner' })
   workspaces.push({ id: 'ws-main', title: 'main', path: wsPath, sessionIds: ['s1', 's-owner'] })
+  await resumeManagement(lifecycleTool, 's1', wsPath)
   const c = await host.consult.submitConsultation({ spaceId: space.id, consultId: 'c-apply', question: 'check', fromSessionId: 's1' })
   assert.equal(c.delivered, true)
   assert.equal(typeof host.consult.reconcileInFlight, 'function')
