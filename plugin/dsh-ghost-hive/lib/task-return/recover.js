@@ -201,7 +201,7 @@ export function missingEvidence(deps, report) {
     }
     const received = async () => !task
       ? deps.taskReturn.listPendingDecisions().some(x => x.kind === row.kind && x.id === row.id && x.round === row.round)
-      : (await deps.taskReturn.listReturns()).some(x => x.issueKey === row.issueKey)
+      : taskReceiptStatus(await deps.taskReturn.listReturns(), row) !== undefined
     if (!current() || await received() || !await idle(row.sessionId)) return
     const events = await deps.readEvents(row.sessionId)
     const receipt = summarizeDelivery(events, row.deliveryId)
