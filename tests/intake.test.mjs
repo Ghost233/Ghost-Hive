@@ -155,9 +155,7 @@ test('readGitHubIssue uses host gh with sanitized env, validates returned URL an
   const calls = []
   const exec = async (file, args, options) => {
     calls.push({ file, args, env: options.env })
-    if (args[2] === 'config' && args[3] === '--get-all') {
-      return { code: 0, stdout: '!env -u GH_TOKEN GH_CONFIG_DIR=/isolated/alice /nonexistent/gh auth git-credential\n' }
-    }
+    if (file === 'git') return { code: 0, stdout: 'credential.helper\n!env -u GH_TOKEN GH_CONFIG_DIR=/isolated/alice /nonexistent/gh auth git-credential\0' }
     return { code: 0, stdout: JSON.stringify(openIssue({ url: 'https://github.com/acme-org/service-alpha/issues/18' })) }
   }
   const issue = await readGitHubIssue({

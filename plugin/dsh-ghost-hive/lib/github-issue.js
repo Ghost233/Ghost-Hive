@@ -621,9 +621,9 @@ async function enrichPullRequests({ references, exec, env, ghPath }) {
 
 /** Read one GitHub issue through the host-trusted gh CLI with sanitized credentials and redacted errors. */
 export async function readGitHubIssue({ exec = execFileAsync, repoPath, originUrl = null, ref, env = process.env, ghPath = 'gh' }) {
-  const { env: cleanEnv, route, helperConfigured } = await resolveGitHubCommandEnv({ exec, repoPath, host: ref.host, originUrl, env })
+  const { env: cleanEnv, route, helperConfigured, reason: routeReason } = await resolveGitHubCommandEnv({ exec, repoPath, host: ref.host, originUrl, env, ghPath })
   if (helperConfigured && !route) {
-    throw new IssueIntakeError('AUTH_ROUTE_UNSUPPORTED', '现有凭据路由不受支持，未回退到进程环境账号，无法只读查询工单。')
+    throw new IssueIntakeError('AUTH_ROUTE_UNSUPPORTED', '现有凭据路由不受支持，未回退到进程环境账号，无法只读查询工单。' + routeReason)
   }
   let response
   try {
@@ -716,9 +716,9 @@ export async function readGitHubSubIssuesPage({
   exec = execFileAsync, repoPath, originUrl = null, ref, after = null, first = 20,
   env = process.env, ghPath = 'gh',
 }) {
-  const { env: cleanEnv, route, helperConfigured } = await resolveGitHubCommandEnv({ exec, repoPath, host: ref.host, originUrl, env })
+  const { env: cleanEnv, route, helperConfigured, reason: routeReason } = await resolveGitHubCommandEnv({ exec, repoPath, host: ref.host, originUrl, env, ghPath })
   if (helperConfigured && !route) {
-    throw new IssueIntakeError('AUTH_ROUTE_UNSUPPORTED', '现有凭据路由不受支持，未回退到进程环境账号，无法只读查询工单。')
+    throw new IssueIntakeError('AUTH_ROUTE_UNSUPPORTED', '现有凭据路由不受支持，未回退到进程环境账号，无法只读查询工单。' + routeReason)
   }
   const pageSize = Math.max(1, Math.min(100, Number.isSafeInteger(first) ? first : 20))
   const query = `query($owner:String!,$repo:String!,$number:Int!,$first:Int!,$after:String){
@@ -814,9 +814,9 @@ function parseEventJson(text) {
 
 /** Read only the close/reopen event actors of one issue through the host-trusted gh CLI. */
 export async function readIssueCloseEvents({ exec = execFileAsync, repoPath, originUrl = null, ref, env = process.env, ghPath = 'gh' }) {
-  const { env: cleanEnv, route, helperConfigured } = await resolveGitHubCommandEnv({ exec, repoPath, host: ref.host, originUrl, env })
+  const { env: cleanEnv, route, helperConfigured, reason: routeReason } = await resolveGitHubCommandEnv({ exec, repoPath, host: ref.host, originUrl, env, ghPath })
   if (helperConfigured && !route) {
-    throw new IssueIntakeError('AUTH_ROUTE_UNSUPPORTED', '现有凭据路由不受支持，未回退到进程环境账号，无法只读查询关单事件。')
+    throw new IssueIntakeError('AUTH_ROUTE_UNSUPPORTED', '现有凭据路由不受支持，未回退到进程环境账号，无法只读查询关单事件。' + routeReason)
   }
   const endpoint = `repos/${ref.owner}/${ref.repo}/issues/${ref.number}/events`
   let response
@@ -857,8 +857,8 @@ export async function readIssueCloseEvents({ exec = execFileAsync, repoPath, ori
 export async function createGitHubSubIssue({
   exec = execFileAsync, repoPath, originUrl = null, parentRef, title, body = '',
   env = process.env, ghPath = 'gh' } = {}) {
-  const { env: cleanEnv, route, helperConfigured } = await resolveGitHubCommandEnv({ exec, repoPath, host: parentRef.host, originUrl, env })
-  if (helperConfigured && !route) throw new IssueIntakeError('AUTH_ROUTE_UNSUPPORTED', '现有凭据路由不受支持，未回退到进程环境账号，无法创建拆分后的正式子单。')
+  const { env: cleanEnv, route, helperConfigured, reason: routeReason } = await resolveGitHubCommandEnv({ exec, repoPath, host: parentRef.host, originUrl, env, ghPath })
+  if (helperConfigured && !route) throw new IssueIntakeError('AUTH_ROUTE_UNSUPPORTED', '现有凭据路由不受支持，未回退到进程环境账号，无法创建拆分后的正式子单。' + routeReason)
   const repo = `${parentRef.host}/${parentRef.owner}/${parentRef.repo}`
   let response
   try {
@@ -907,9 +907,9 @@ export async function createGitHubSubIssue({
 
 /** Create one standalone issue in the explicitly named target repository with the host gh adapter. */
 export async function createGitHubIssue({ exec = execFileAsync, repoPath, originUrl = null, ref, title, body = '', env = process.env, ghPath = 'gh' } = {}) {
-  const { env: cleanEnv, route, helperConfigured } = await resolveGitHubCommandEnv({ exec, repoPath, host: ref.host, originUrl, env })
+  const { env: cleanEnv, route, helperConfigured, reason: routeReason } = await resolveGitHubCommandEnv({ exec, repoPath, host: ref.host, originUrl, env, ghPath })
   if (helperConfigured && !route) {
-    const error = new IssueIntakeError('AUTH_ROUTE_UNSUPPORTED', '现有凭据路由不受支持，未回退到进程环境账号，无法在目标仓创建正式工单。')
+    const error = new IssueIntakeError('AUTH_ROUTE_UNSUPPORTED', '现有凭据路由不受支持，未回退到进程环境账号，无法在目标仓创建正式工单。' + routeReason)
     error.preWrite = true
     throw error
   }
@@ -936,9 +936,9 @@ export async function createGitHubIssue({ exec = execFileAsync, repoPath, origin
 
 /** Close one issue in its own repository with the host gh adapter. Callers must read back the issue state. */
 export async function closeGitHubIssue({ exec = execFileAsync, repoPath, originUrl = null, ref, env = process.env, ghPath = 'gh' } = {}) {
-  const { env: cleanEnv, route, helperConfigured } = await resolveGitHubCommandEnv({ exec, repoPath, host: ref.host, originUrl, env })
+  const { env: cleanEnv, route, helperConfigured, reason: routeReason } = await resolveGitHubCommandEnv({ exec, repoPath, host: ref.host, originUrl, env, ghPath })
   if (helperConfigured && !route) {
-    const error = new IssueIntakeError('AUTH_ROUTE_UNSUPPORTED', '现有凭据路由不受支持，未回退到进程环境账号，无法关闭原单。')
+    const error = new IssueIntakeError('AUTH_ROUTE_UNSUPPORTED', '现有凭据路由不受支持，未回退到进程环境账号，无法关闭原单。' + routeReason)
     error.preWrite = true
     throw error
   }

@@ -75,10 +75,13 @@ export function createGhExecutionPrAdapter({ exec = execFileAsync, env = process
   // identity and never fall back to the caller's ambient account state.
   const scoped = (file, args, options) => exec(file, args, { ...options, env: options?.env ?? env })
 
-  async function cleanGhEnv({ worktreePath, host, originUrl }) {
-    const { env: cleanEnv, route, helperConfigured } = await resolveGitHubCommandEnv({ exec: scoped, repoPath: worktreePath, host, originUrl, env })
+  async function cleanGhEnv({ worktreePath, host, originUrl, forPush = false }) {
+    const { env: cleanEnv, route, helperConfigured, reason } = await resolveGitHubCommandEnv({ exec: scoped, repoPath: worktreePath, host, originUrl, env, ghPath })
     if (helperConfigured && !route) {
-      throw new ExecutionPrAdapterError('AUTH_ROUTE_UNSUPPORTED', '现有凭据路由不受支持，未回退到进程环境账号，不能递交执行 PR。', 'auth')
+      throw new ExecutionPrAdapterError('AUTH_ROUTE_UNSUPPORTED', reason, 'auth')
+    }
+    if (forPush && route && !route.ghConfigDir) {
+      throw new ExecutionPrAdapterError('AUTH_ROUTE_UNSUPPORTED', 'Git 推送需使用与 GitHub API 一致的独立 GH_CONFIG_DIR。请运行 configure-gh-account 配置仓库凭据后重试。', 'auth')
     }
     return cleanEnv
   }
@@ -116,7 +119,7 @@ export function createGhExecutionPrAdapter({ exec = execFileAsync, env = process
       if (typeof head !== 'string' || head.trim() === '' || typeof candidateCommit !== 'string' || !/^[0-9a-f]{40}$/i.test(candidateCommit)) {
         throw new ExecutionPrAdapterError('PUSHHEAD_INVALID', '同 PR 更新需要明确的 head 分支与完整候选 SHA。', 'auth')
       }
-      await cleanGhEnv({ worktreePath, host, originUrl })
+      await cleanGhEnv({ worktreePath: request.repoPath ?? worktreePath, host, originUrl, forPush: true })
       await pushCandidate({ worktreePath, head, candidateCommit, target: pushTargetFor(request) })
       return { head, headSha: candidateCommit }
     },
@@ -130,7 +133,7 @@ export function createGhExecutionPrAdapter({ exec = execFileAsync, env = process
      */
     async create(request) {
       const { worktreePath, host, owner, repo, head, base, candidateCommit, title, body, originUrl = null } = request
-      const cleanEnv = await cleanGhEnv({ worktreePath: request.repoPath ?? worktreePath, host, originUrl })
+      const cleanEnv = await cleanGhEnv({ worktreePath: request.repoPath ?? worktreePath, host, originUrl, forPush: true })
       await pushCandidate({ worktreePath, head, candidateCommit, target: pushTargetFor(request) })
       const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ghost-hive-exec-pr-'))
       try {

@@ -35,6 +35,15 @@ function fakeGit({ toplevel, origin, branches = {}, refs = {}, config = {}, ghRe
       error.code = 1
       throw error
     }
+    if (rest[0] === 'config' && rest.includes('--get-regexp')) {
+      const records = Object.entries(config).filter(([key]) => key.endsWith('.helper'))
+      return { stdout: records.map(([key, value]) => `${key}\n${value}\0`).join(''), code: records.length ? 0 : 1 }
+    }
+    if (rest[0] === '-c' && rest.includes('credential.hiveroutematch')) return { stdout: '1\n' }
+    if (rest[0] === 'config' && rest.includes('credential.username')) {
+      const value = config['credential.https://github.com.username']
+      return { stdout: value ?? '', code: value ? 0 : 1 }
+    }
     if (rest[0] === 'config') {
       const key = rest.at(-1)
       const value = config[key]
