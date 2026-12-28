@@ -55,6 +55,7 @@ function bootPlugin(t, stateDir, { requireSourceKind = false, archivedSessions =
     if (!archivedSet.has(id)) live[id] = { id }
   }
   const unarchiveCalls = []
+  let createCalls = 0
   const wsPath = path.join(stateDir, 'ws-main')
   fs.mkdirSync(wsPath, { recursive: true })
   const workspaces = []
@@ -72,6 +73,7 @@ function bootPlugin(t, stateDir, { requireSourceKind = false, archivedSessions =
       unarchiveSession: id => { unarchiveCalls.push(id); archivedSet.delete(id) },
     },
     sessionController: {
+      create: async () => { createCalls += 1; throw new Error('unexpected session create') },
       resolveAgent: async sessionId => ({ agent: agents[sessionId] ?? null }),
       list: async () => ({ items: Object.keys(agents).map(sessionId => ({ sessionId, archived: archivedSet.has(sessionId) })) }),
       events: async ({ address }) => ({ records: (persistedSessions[address.sessionId] ?? []).map(event => ({ type: 'event', event })), hasMore: false }),
@@ -122,7 +124,7 @@ function bootPlugin(t, stateDir, { requireSourceKind = false, archivedSessions =
     archivedSessionIds: [...archivedSet],
   })
   host.store.setManagerSession({ spaceId: bound.id, sessionId: 's1' })
-  return { host, remote, space: bound, agents, live, archivedSet, unarchiveCalls, workspaces }
+  return { host, remote, space: bound, agents, live, archivedSet, unarchiveCalls, getCreateCalls: () => createCalls, workspaces }
 }
 
 test('real plugin entry: handoverHosts.inject wraps notices with native source.kind and preserves stable id', async t => {
@@ -369,15 +371,83 @@ test('brief includes inFlight, pendingDecisions, outcomes, and authorization sta
   assert.deepEqual(deliveriesAfter, deliveriesBefore, 'handover must never re-dispatch tasks')
 })
 
-test('failed brief injection sets record.brief.status=failed (briefPending) while committing new manager identity', async t => {
+test('brief injection throw keeps brief undelivered with accurate error while committing the single new manager', async t => {
   const stateDir = tmp(t)
-  const { host, remote, space, agents } = bootPlugin(t, stateDir, { requireSourceKind: true })
-  agents.s2.inject = () => { throw new Error('transport unavailable') }
+  const { host, remote, space, agents, getCreateCalls } = bootPlugin(t, stateDir, { requireSourceKind: true })
+  let injectAttempts = 0
+  agents.s2.inject = () => {
+    injectAttempts += 1
+    throw new Error('transport unavailable')
+  }
   const out = await remote.managerHandover(space.id, { targetSessionId: 's2', reason: 'new-manager-chat' })
+  const status = remote.managerHandoverStatus(space.id)
+  const persisted = status.history.find(item => item.id === out.record.id)
+
+  // Single new manager identity committed, no pending handover lock.
   assert.equal(out.current.sessionId, 's2')
   assert.equal(host.store.getSpace(space.id).managerSessionId, 's2')
-  assert.equal(out.record.brief.status, 'failed')
+  assert.equal(status.current.sessionId, 's2')
+  assert.equal(status.pending, null)
+  assert.equal(status.history.filter(item => item.kind === 'handover' && item.status === 'committed').length, 1)
+
+  // Public undelivered contract: not delivered, no deliveredAt, accurate error, never falsely reported delivered.
+  assert.ok(out.record.brief)
+  assert.notEqual(out.record.brief.status, 'delivered')
   assert.equal(Boolean(out.record.brief && out.record.brief.status !== 'delivered'), true)
+  assert.equal(out.record.brief.deliveredAt, null)
+  assert.match(String(out.record.brief.error ?? ''), /transport unavailable/)
+
+  assert.ok(persisted?.brief)
+  assert.notEqual(persisted.brief.status, 'delivered')
+  assert.equal(persisted.brief.deliveredAt, null)
+  assert.match(String(persisted.brief.error ?? ''), /transport unavailable/)
+
+  // No duplicate session creation or duplicate delivery.
+  assert.equal(getCreateCalls(), 0)
+  assert.equal(injectAttempts, 1)
+  assert.equal(status.history.length, 1)
+  assert.equal(agents.s2.inbox.filter(m => m.kind === 'hive-handover').length, 0)
+  assert.equal(agents.s1.inbox.filter(m => m.kind === 'hive-handover').length, 0)
+})
+
+test('missing brief inject adapter deterministically marks record.brief.status=failed while committing new manager identity', async t => {
+  const stateDir = tmp(t)
+  const hiveStore = openHiveStore(path.join(stateDir, 'hive.json'))
+  const handoverStore = openManagerHandoverStore(path.join(stateDir, 'manager-handover.json'))
+  const wsPath = path.join(stateDir, 'ws')
+  fs.mkdirSync(wsPath, { recursive: true })
+  const space = hiveStore.createSpace({ name: 'MissingInject' })
+  hiveStore.bindWorkspace({
+    spaceId: space.id,
+    workspace: { id: 'ws-1', title: 'main', path: wsPath },
+    repoFacts: {
+      devBranch: { name: 'main' },
+      account: { status: 'verified', login: 'tester', host: 'github.com' },
+      repoName: 'app', gitRoot: wsPath,
+      remote: { name: 'origin', url: 'https://github.com/acme/app.git', host: 'github.com', owner: 'acme', repo: 'app' },
+    },
+  })
+  hiveStore.setManagerSession({ spaceId: space.id, sessionId: 's1' })
+  const agents = { s1: strictAgent('s1'), s2: strictAgent('s2') }
+  const coordinator = createManagerHandover({
+    hiveStore, handoverStore,
+    workspaceRegistry: { list: () => [{ id: 'ws-1', path: wsPath, sessionIds: ['s1', 's2'] }] },
+    listSessions: async () => [{ sessionId: 's1' }, { sessionId: 's2' }],
+    resolveAgent: async id => agents[id] ?? null,
+    permissions: { get: id => agents[id]?.permission ?? null, set: (id, p) => { agents[id].permission = p } },
+  })
+  const out = await coordinator.handover(space.id, { targetSessionId: 's2', reason: 'new-manager-chat' })
+  assert.equal(out.current.sessionId, 's2')
+  assert.equal(hiveStore.getSpace(space.id).managerSessionId, 's2')
+  const persisted = handoverStore.history(space.id).history.find(item => item.id === out.record.id)
+  assert.equal(out.record.brief.status, 'failed')
+  assert.equal(out.record.brief.deliveredAt, null)
+  assert.match(String(out.record.brief.error ?? ''), /注入/)
+  assert.equal(persisted?.brief?.status, 'failed')
+  assert.equal(persisted?.brief?.deliveredAt, null)
+  assert.match(String(persisted?.brief?.error ?? ''), /注入/)
+  assert.equal(agents.s2.inbox.length, 0)
+  assert.equal(agents.s1.inbox.length, 0)
 })
 
 test('real plugin entry: handover brief pulls outcomes and authorization from real stores without leaking secrets', async t => {
