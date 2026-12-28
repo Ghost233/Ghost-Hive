@@ -71,6 +71,8 @@ function conflictsWithNativeCall(window, tool, args, turn) {
     || !isDeepStrictEqual(JSON.parse(call.arguments), args)
 }
 
+const nativeContext = new Set(['runtime-context', 'skill-catalog', 'time-context'])
+
 function finalResult(events, job) {
   const receipt = summarizeDelivery(events, job.deliveryId)
   if (!receipt || receipt.turn == null) return 'unverified'
@@ -83,7 +85,12 @@ function finalResult(events, job) {
   const window = events.slice(start, end + 1)
   if (start < 0 || end <= start || window.some((e, n) => e.seq !== window[0].seq + n)
     || window.some(e => e.sessionId != null && e.sessionId !== job.sessionId)
-    || window.filter(e => e.type === 'user/message').length !== 1
+    || window.some(e => {
+      if (e.type !== 'user/message') return false
+      const source = e.data?.source
+      if (e.seq === receipt.userSeq) return source?.kind !== 'user' && !(source?.kind === 'user-question-reply' && source.rpcId == null)
+      return source?.rpcId != null || !nativeContext.has(source?.kind)
+    })
     || window.slice(1, -1).some(e => e.type === 'turn/start' || e.type === 'turn/end')
     || events.filter(e => e.type === 'user/message' && e.data?.source?.rpcId === job.deliveryId).length > 1) return 'unverified'
   const last = window.findLast(e => e.type === 'assistant/message' || e.type === 'tool/result')
