@@ -828,14 +828,14 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   // auxiliary-model preference row. This slot only feeds Hive action authorization.
   const authorizationModelSlot = bindHiveAuthorizationModelSlot(ctx, svc('logger'))
   const authorizationModelSelection = action => createHiveAuthorizationSelection({ config, action, slot: authorizationModelSlot })
-  const store = openHiveStore(path.join(stateDir, 'spaces.json'))
+  const store = openHiveStore(path.join(stateDir, 'spaces.json'), { beforeWrite: lifecycle.requireCurrentLoad })
   // M3 #205: register manager/owner role Skills through the native DSH skill
   // registry when available (optional service; core Hive never requires it).
   installRoleSkills(ctx, { logger: svc('logger') })
   // M3 #206: register the executor role Skill through the same native service.
   installExecutorSkills(ctx, { logger: svc('logger') })
-  const intakeStore = openIntakeStore(path.join(stateDir, 'intakes.json'))
-  const executionStore = config?.capacityExecutionStore ?? openExecutionStore(path.join(stateDir, 'executions.json'))
+  const intakeStore = openIntakeStore(path.join(stateDir, 'intakes.json'), { beforeWrite: lifecycle.requireCurrentLoad })
+  const executionStore = config?.capacityExecutionStore ?? openExecutionStore(path.join(stateDir, 'executions.json'), { beforeWrite: lifecycle.requireCurrentLoad })
   const managerHandoverStore = openManagerHandoverStore(path.join(stateDir, 'manager-handover.json'))
   const ownerHandoverStore = openOwnerHandoverStore(path.join(stateDir, 'owner-handover.json'))
   const coalesce = createCoalesceService({

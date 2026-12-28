@@ -148,6 +148,7 @@ export function openLifecycleGate(filePath, { now = nowIso, startup = false } = 
   const gate = {
     filePath,
     isCurrentLoad,
+    requireCurrentLoad,
     dispose() { ownedGeneration = null },
     isManuallyPaused() { return isCurrentLoad() && state.phase !== 'active' && state.window?.reason === 'settings' },
     snapshot() { refresh(); return clone(state) },
