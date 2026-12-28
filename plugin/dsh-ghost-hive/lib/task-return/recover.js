@@ -224,7 +224,14 @@ export function missingEvidence(deps, report) {
       if (await idle(row.sessionId) && isDeepStrictEqual(events, await deps.readEvents(row.sessionId)) && !await received()) await ask('已有证据位置')
       return
     }
-    if (window.some(e => e.data?.name === tool)) return
+    // A verified missing tool permits a question only. Never replay the call.
+    const call = window.find(e => e.type === 'tool/call' && e.data?.name === tool)?.data
+    try {
+      const args = call && JSON.parse(call.arguments)
+      if (conflictsWithNativeCall(window, tool, args, receipt.turn)) return
+      if (call && (task ? parseWorkReference(args.reference).key !== row.issueKey
+        : args[row.kind === 'review' ? 'reviewId' : 'adjudicationId'] !== row.id)) return
+    } catch { return }
     if (!task) {
       const review = current()
       if (!review || !await deps.verifyRole(review, row, events) || !await idle(row.sessionId)

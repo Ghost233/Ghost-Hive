@@ -38,6 +38,51 @@ async function setup(kind, returns = []) {
   return { collect, deps, notices, pending, briefing, review, decision, execution, events, report }
 }
 
+function unavailableTool(h, kind) {
+  const args = { task: { reference: 'acme/app#1', summary: 'private-summary', evidence: ['proof.log'] },
+    review: { reviewId: 'r' }, adjudication: { adjudicationId: 'a' } }[kind]
+  const call = { turn: 1, step: 2, callId: 'original', name: tools[kind], arguments: JSON.stringify(args) }
+  const message = { role: 'tool', toolCallId: call.callId, source: { kind: 'tool', callId: call.callId }, isError: true,
+    content: [{ type: 'text', text: 'UNKNOWN_TOOL' }] }
+  const result = { turn: 1, step: 2, message, error: { name: 'ToolNotFoundError', code: 'UNKNOWN_TOOL' } }
+  h.events.splice(2, 0, { type: 'tool/call', data: call }, { type: 'tool/result', data: result })
+  h.events.forEach((event, i) => { event.seq = i + 1 })
+  return { call, result }
+}
+
+test('无标记且原投递内唯一顶层结果工具确实不存在时，只向原角色补问一次', async () => {
+  for (const kind of Object.keys(tools)) {
+    const h = await setup(kind)
+    unavailableTool(h, kind)
+    h.deps.taskReturn.returnResult = h.deps.review = h.deps.adjudication = () => assert.fail(kind)
+    await h.collect()
+    await h.collect()
+    assert.deepEqual(h.notices.map(n => n.id), [kind])
+    assert.match(JSON.stringify(h.notices), /仅请补充原正式结果/)
+    assert.doesNotMatch(JSON.stringify(h.notices), /private-summary|proof.log/)
+  }
+})
+
+test('业务拒绝、未知、重复、其他交办及无法关联的错误不能授权补问', async () => {
+  for (const change of [
+    ({ result }) => { result.error.code = 'DENIED' }, ({ result }) => { result.error.name = 'TimeoutError' },
+    ({ result }) => { delete result.error }, ({ result }) => { result.message.isError = false },
+    ({ result }) => { result.message.source.callId = 'other' }, ({ result }) => { result.message.toolCallId = 'other' },
+    ({ result }) => { result.step++ }, ({ call }) => { call.turn++ },
+    ({ call }) => { call.arguments = 'invalid' }, ({ call }) => { call.arguments = JSON.stringify({ reference: 'acme/app#2' }) },
+    (_, events) => { events[2].type = 'tool/ptc-dispatch-start' },
+    (_, events) => { events.splice(2, 1) },
+    (_, events) => { events.splice(3, 1) }, (_, events) => { events.splice(2, 0, structuredClone(events[2])) },
+    (_, events) => { events.splice(4, 0, structuredClone(events[3])) },
+  ]) {
+    const h = await setup('task')
+    change(unavailableTool(h, 'task'), h.events)
+    h.events.forEach((event, i) => { event.seq = i + 1 })
+    await h.collect()
+    assert.equal(h.notices.length, 0, String(change))
+  }
+})
+
 const previous = { issueKey: 'github.com/acme/app#1', spaceId: 's', sourceSessionId: 'task',
   intakeId: 'intake', executionId: 'e', deliveryId: 'old' }
 
