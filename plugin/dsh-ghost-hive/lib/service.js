@@ -579,6 +579,11 @@ export class HiveRemoteService extends TypertRemoteService {
       try {
         const workspaces = this.registry.list()
         const managers = new Map(this.store.listSpaces().map(space => [space.id, resolveSpaceManager(space, intakes, workspaces).sessionId]))
+        // Cover a manager's first conversation even before the space has any board rows.
+        for (const space of snapshot.spaces) {
+          const id = managers.get(space.id)
+          if (id && !isSessionArchived(this.registry, id)) space.managerSessionId = id
+        }
         for (const row of snapshot.rows) {
           if (!row.manager) continue
           if (managers.get(row.spaceId) !== row.manager.sessionId) {
@@ -589,6 +594,8 @@ export class HiveRemoteService extends TypertRemoteService {
       } catch {
         for (const row of snapshot.rows) { row.manager = null; row.managerUnavailable = true }
       }
+      // Scheduling is independent of queue occupancy and supervision.
+      try { snapshot.schedulingPhase = this.lifecycle?.snapshot()?.phase ?? null } catch { snapshot.schedulingPhase = null }
       return snapshot
     } catch (error) { throw toRemoteError(error) }
   }

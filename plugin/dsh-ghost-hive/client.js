@@ -844,7 +844,8 @@ window.__ModuleLoader__.load({
         customColor: '自定义颜色（#RRGGBB）',
         saveSpace: '保存空间信息',
         saving: '保存中…',
-        managerTitle: '项目主管', chatManager: '与主管聊天', newManager: '首次打开将创建专属会话，无需工单', bindManager: '请先绑定工作区', managerReady: '已登记', defaultManagerModel: '宿主默认', openingManager: '打开中…', managerArchivedStatus: '已归档', unarchiveManager: '取消归档并打开原主管', unarchivingManager: '恢复中…', unarchiveManagerFailed: '取消归档未完成，请重试或手动取消归档。', managerBindingChanged: '主管绑定已变更，未打开其他会话，请重试。', unarchiveUnavailable: '当前环境不支持直接取消归档，请在会话列表开启「显示已归档」后手动取消归档。', newManagerChat: '发起新的主管对话', creatingNewManager: '创建中…', confirmNewManagerChat: '确认发起', openNewManagerChat: '打开新主管对话', newManagerChatConfirmHint: '新会话将接任主管，接续在办工单。它使用全新上下文，不会复制原对话。旧会话的历史、草稿和归档状态保持不变，不会自动发送消息。', newManagerChatBriefPending: '交接摘要尚未完成或生成异常；请勿重复创建，请打开新对话并核对当前空间进度后再继续。', newManagerChatNavFailed: '新主管对话已创建（会话 ID：{id}），但未能自动打开。请勿重复创建，可在会话列表中直接打开该 ID。', newManagerChatRefreshFailed: '新主管对话已创建，但刷新空间状态失败，请稍后手动刷新。', newManagerChatFailed: '发起新的主管对话失败，请稍后重试。', newManagerChatCreated: '已发起新的主管对话（会话 ID：{id}）。', newManagerChatInvalidResult: '新主管对话返回缺少有效会话 ID，未切换或打开会话。',
+        managerBlankReturn: '这是当前主管对话。首次发送前，侧栏会显示「新会话」。切走后可从「项目空间」里的「与主管聊天」返回。',
+        managerTitle: '项目主管', chatManager: '与主管聊天', newManager: '首次打开将创建专属会话，无需工单', bindManager: '请先绑定工作区', managerReady: '已登记', currentManagerBadge: '现任主管', currentManagerBindingNote: '本空间已绑定的主管会话', currentManagerIdLabel: '会话 ID', currentManagerHint: '点击「与主管聊天」始终回到这个已绑定的主管会话，不会另建或切换。未发送首条消息前，DSH 侧栏可能暂时把它显示为「新会话」或在切换后隐藏；通过本入口即可打开同一主管。', managerChatNoSession: '主管接口未返回有效会话 ID，未打开或新建会话。', managerChatReconciledVerify: '与主管聊天请求遇到 {reason}。刷新对账确认本空间现任主管会话为 {id}，未自动打开或新建。请点击上方「与主管聊天」重新核验绑定与归档状态后进入同一主管。', managerChatReconciledFailed: '与主管聊天请求遇到 {reason}，且刷新空间状态未能确认现任主管会话。未重复创建或切换会话；请点击「与主管聊天」重新核验，或手动刷新空间状态。', noPreviousManager: '此前未绑定主管', networkErrorLabel: '网络异常', newManagerChatReconcileChanged: '发起新主管对话的响应遇到 {reason}，未收到确认结果。刷新对账显示现任主管已变为 {id}（{prev}），可能已在服务端创建成功。请勿重复创建；请核对交接摘要和空间进度，再通过「与主管聊天」核验后打开。', newManagerChatReconcileUnchanged: '发起新主管对话的响应遇到 {reason}。刷新对账后现任主管未变化（{id}），本次请求可能未生效或仍在同步。系统不会自动重复创建；请核对状态后再手动决定是否重新发起。', newManagerChatReconcileFailed: '发起新主管对话的响应遇到 {reason}，且刷新对账也失败，暂时无法确认是否已创建。请勿立即重复创建；请先手动刷新空间状态或检查会话列表，确认后再操作。', defaultManagerModel: '宿主默认', openingManager: '打开中…', managerArchivedStatus: '已归档', unarchiveManager: '取消归档并打开原主管', unarchivingManager: '恢复中…', unarchiveManagerFailed: '取消归档未完成，请重试或手动取消归档。', managerBindingChanged: '主管绑定已变更，未打开其他会话，请重试。', unarchiveUnavailable: '当前环境不支持直接取消归档，请在会话列表开启「显示已归档」后手动取消归档。', newManagerChat: '发起新的主管对话', creatingNewManager: '创建中…', confirmNewManagerChat: '确认发起', openNewManagerChat: '打开新主管对话', newManagerChatConfirmHint: '新会话将接任主管，接续在办工单。它使用全新上下文，不会复制原对话。旧会话的历史、草稿和归档状态保持不变，不会自动发送消息。', newManagerChatBriefPending: '交接摘要尚未完成或生成异常；请勿重复创建，请打开新对话并核对当前空间进度后再继续。', newManagerChatNavFailed: '新主管对话已创建（会话 ID：{id}），但未能自动打开。请勿重复创建，可在会话列表中直接打开该 ID。', newManagerChatRefreshFailed: '新主管对话已创建，但刷新空间状态失败，请稍后手动刷新。', newManagerChatFailed: '发起新的主管对话失败，请稍后重试。', newManagerChatCreated: '已发起新的主管对话（会话 ID：{id}）。', newManagerChatInvalidResult: '新主管对话返回缺少有效会话 ID，未切换或打开会话。',
         savedSpace: '空间信息已保存。',
         removeSpace: '删除项目空间', confirmRemove: '确认删除', removedSpace: '已删除项目空间', deletingSpace: '删除中…',
         removeHint: '此操作不可撤销。仅删除 Hive 空间及其绑定，保留仓库、工作树、分支、会话和工单记录。',
@@ -1810,7 +1811,8 @@ window.__ModuleLoader__.load({
         customColor: 'Custom color (#RRGGBB)',
         saveSpace: 'Save space settings',
         saving: 'Saving…',
-        managerTitle: 'Project manager', chatManager: 'Chat with manager', newManager: 'First click creates a dedicated chat. No issue needed.', bindManager: 'Bind a workspace first', managerReady: 'Registered', defaultManagerModel: 'Host default', openingManager: 'Opening…', managerArchivedStatus: 'Archived', unarchiveManager: 'Unarchive & open manager', unarchivingManager: 'Restoring…', unarchiveManagerFailed: 'Unarchive did not complete. Retry or unarchive manually.', managerBindingChanged: 'Manager binding changed; no other session was opened. Please retry.', unarchiveUnavailable: 'Direct unarchive is unavailable. Enable "Archived sessions" and unarchive manually.', newManagerChat: 'Start new manager chat', creatingNewManager: 'Creating…', confirmNewManagerChat: 'Confirm new chat', openNewManagerChat: 'Open new manager chat', newManagerChatConfirmHint: 'The new session will take over as manager and continue active tickets. It uses fresh context and does not copy the prior conversation. The old session history, draft, and archive state stay unchanged, and no message is sent automatically.', newManagerChatBriefPending: 'The handoff summary is still pending or failed. Do not create another one—open the new chat and verify current space progress before continuing.', newManagerChatNavFailed: 'New manager chat was created (session ID: {id}), but could not be opened automatically. Do not create another one—open this session ID from the session list.', newManagerChatRefreshFailed: 'New manager chat was created, but refreshing the space snapshot failed. Refresh manually later.', newManagerChatFailed: 'Failed to start a new manager chat. Please try again.', newManagerChatCreated: 'Started a new manager chat (session ID: {id}).', newManagerChatInvalidResult: 'New manager chat returned no valid session ID; no session was opened.',
+        managerBlankReturn: 'This is the current manager chat. Until your first message, it appears as New. Reopen it from Project spaces → Chat with manager.',
+        managerTitle: 'Project manager', chatManager: 'Chat with manager', newManager: 'First click creates a dedicated chat. No issue needed.', bindManager: 'Bind a workspace first', managerReady: 'Registered', currentManagerBadge: 'Current manager', currentManagerBindingNote: 'Bound manager session for this space', currentManagerIdLabel: 'Session ID', currentManagerHint: 'Chat with manager always returns to this bound session and never creates or switches to another one. Before the first message is sent, DSH may label it "New Session" or hide it from the sidebar after switching away; open it from here to reach the same manager.', managerChatNoSession: 'The manager endpoint returned no valid session ID; no session was opened or created.', managerChatReconciledVerify: 'Chat with manager hit {reason}. Refreshed state confirms the current manager session for this space is {id}; nothing was opened or created automatically. Click Chat with manager above to re-verify binding and archive state and return to the same manager.', managerChatReconciledFailed: 'Chat with manager hit {reason}, and refreshing space state could not confirm the current manager session. No session was created or switched; click Chat with manager to re-verify, or refresh space state manually.', noPreviousManager: 'previously unbound', networkErrorLabel: 'network error', newManagerChatReconcileChanged: 'The new manager chat response hit {reason} without confirmation. Refresh reconciliation shows the current manager changed to {id} ({prev}), so creation may have succeeded on the server. Do not create again; verify the handoff summary and space progress, then open it via Chat with manager after verification.', newManagerChatReconcileUnchanged: 'The new manager chat response hit {reason}. After refreshing state, the current manager is unchanged ({id}), so the request may not have taken effect or may still be syncing. No retry was sent automatically; verify state before deciding whether to start again.', newManagerChatReconcileFailed: 'The new manager chat response hit {reason}, and refreshing state also failed, so creation cannot be confirmed. Do not create again right away; refresh space state or check the session list manually first.', defaultManagerModel: 'Host default', openingManager: 'Opening…', managerArchivedStatus: 'Archived', unarchiveManager: 'Unarchive & open manager', unarchivingManager: 'Restoring…', unarchiveManagerFailed: 'Unarchive did not complete. Retry or unarchive manually.', managerBindingChanged: 'Manager binding changed; no other session was opened. Please retry.', unarchiveUnavailable: 'Direct unarchive is unavailable. Enable "Archived sessions" and unarchive manually.', newManagerChat: 'Start new manager chat', creatingNewManager: 'Creating…', confirmNewManagerChat: 'Confirm new chat', openNewManagerChat: 'Open new manager chat', newManagerChatConfirmHint: 'The new session will take over as manager and continue active tickets. It uses fresh context and does not copy the prior conversation. The old session history, draft, and archive state stay unchanged, and no message is sent automatically.', newManagerChatBriefPending: 'The handoff summary is still pending or failed. Do not create another one—open the new chat and verify current space progress before continuing.', newManagerChatNavFailed: 'New manager chat was created (session ID: {id}), but could not be opened automatically. Do not create another one—open this session ID from the session list.', newManagerChatRefreshFailed: 'New manager chat was created, but refreshing the space snapshot failed. Refresh manually later.', newManagerChatFailed: 'Failed to start a new manager chat. Please try again.', newManagerChatCreated: 'Started a new manager chat (session ID: {id}).', newManagerChatInvalidResult: 'New manager chat returned no valid session ID; no session was opened.',
         savedSpace: 'Space settings saved.',
         removeSpace: 'Delete space', confirmRemove: 'Confirm deletion', removedSpace: 'Deleted space', deletingSpace: 'Deleting…',
         removeHint: 'This permanently removes the Hive space and its bindings. Repositories, worktrees, branches, sessions and issue history are kept.',
@@ -2910,10 +2912,14 @@ window.__ModuleLoader__.load({
     `
 
     const SIDEBAR_STATUS_CSS = `
-      .hive-trail { display: inline-flex; align-items: center; gap: 5px; min-width: 0; }
-      .hive-trail-chip { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; font-weight: 600; line-height: 1.2; padding: 2px 7px; border-radius: 999px; background: var(--dsw-alias-button-primary-dimmed); color: var(--dsw-alias-state-business-primary); white-space: nowrap; }
-      .hive-trail-chip-pending { background: var(--dsw-alias-state-warn-tertiary); color: var(--dsw-alias-state-warn-label); }
-      .hive-trail-mini { display: inline-flex; align-items: center; justify-content: center; min-width: 16px; height: 14px; padding: 0 3px; border-radius: 7px; background: var(--dsw-alias-state-business-primary); color: var(--dsw-alias-label-primary-inverted); font-size: 9px; font-weight: 700; line-height: 1; white-space: nowrap; }
+      .hive-trail, .hive-power { display:inline-flex; align-items:center; justify-content:center; color:#a7b2bf; }
+      :is(.hive-trail,.hive-power)[data-phase=schedOn] { color:#35d99a; }
+      :is(.hive-trail,.hive-power)[data-phase=schedChecked] { color:#ffbc45; }
+      :is(.hive-trail,.hive-power)[data-phase=schedOff] { color:#ff836e; }
+      .hive-power { flex:none; width:32px; height:32px; padding:0; margin-right:6px; border:0; background:transparent; border-radius:9px; cursor:pointer; -webkit-app-region:no-drag; }
+      .hive-power svg { width:28px; height:28px; }
+      .hive-power:hover { background:color-mix(in srgb,currentColor 16%,transparent); }
+      .hive-power:focus-visible { outline:2px solid currentColor; }
     `
 
     function useUserInvalid(formRef) {
@@ -3259,6 +3265,22 @@ window.__ModuleLoader__.load({
             h('button', { type: 'button', className: 'hive-btn hive-remove', disabled: busy, onClick: confirm }, busy ? t('deletingSpace') : t('confirmRemove')))))
     }
 
+    function isManagerTransportError(err) {
+      if (!err) return false
+      const code = typeof err.code === 'string' || typeof err.code === 'number' ? String(err.code) : ''
+      if (/^(hive\/|gateway\/|session\/|workspace\/|agent-preset\/)/.test(code)) return false
+      if (/^5\d\d$/.test(code)) return true
+      const status = Number(err.status ?? err.statusCode ?? 0)
+      if (status >= 500 && status < 600) return true
+      if (/^(ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|EPIPE|UND_ERR_|ERR_NETWORK|ERR_INTERNET|NETWORK_ERR|ERR_SOCKET|socket)/i.test(code)) return true
+      return /HTTP\s*5\d\d\b|\b5\d\d\s+(Bad Gateway|Internal Server Error|Service Unavailable|Gateway Timeout)|^\s*5\d\d\s*$|transport failure|Failed to fetch|NetworkError|fetch failed|network\s+error|ECONNRESET|ETIMEDOUT|socket hang up/i.test(String(err.message || err))
+    }
+    function transportReasonText(err, t) {
+      const text = String(err?.message || '') + ' ' + String(err?.code ?? '') + ' ' + String(err?.status ?? '')
+      const match = text.match(/(?:HTTP\s*)?\b(5\d\d)\b/i)
+      return match ? 'HTTP ' + match[1] : t('networkErrorLabel')
+    }
+
     function ManagerChat({ t, space, callRemote, refresh, openSession, unarchiveSession }) {
       const [opening, setOpening] = useState(false)
       const [error, setError] = useState(null)
@@ -3338,6 +3360,26 @@ window.__ModuleLoader__.load({
         }
         setError(err?.message || t('unarchiveManagerFailed'))
       }
+      const recoverOpenTransport = async (req, err) => {
+        const reason = transportReasonText(err, t)
+        let boundId = ''
+        try {
+          const snap = typeof refresh === 'function' ? await refresh() : await callRemote('snapshot', {})
+          if (!req.isCurrent()) return
+          const freshSpace = Array.isArray(snap?.spaces) ? snap.spaces.find(s => s?.id === req.spaceId) : null
+          boundId = typeof freshSpace?.managerChat?.sessionId === 'string' ? freshSpace.managerChat.sessionId.trim() : ''
+        } catch { boundId = '' }
+        if (!req.isCurrent()) return
+        if (!boundId) {
+          setError(t('managerChatReconciledFailed').replace('{reason}', reason))
+          return
+        }
+        setFeedback({
+          role: 'status',
+          tone: 'warn',
+          message: t('managerChatReconciledVerify').replace('{reason}', reason).replace('{id}', boundId),
+        })
+      }
       const open = async () => {
         const req = beginRequest()
         if (!req) return
@@ -3346,8 +3388,21 @@ window.__ModuleLoader__.load({
         setError(null)
         setFeedback(null)
         try {
-          const { sessionId } = await callRemote('managerChat', { spaceId: req.spaceId })
+          let result
+          try {
+            result = await callRemote('managerChat', { spaceId: req.spaceId })
+          } catch (err) {
+            if (!req.isCurrent()) return
+            if (isManagerTransportError(err)) await recoverOpenTransport(req, err)
+            else recordError(err)
+            return
+          }
           if (!req.isCurrent()) return
+          const sessionId = typeof result?.sessionId === 'string' && result.sessionId.trim() ? result.sessionId : ''
+          if (!sessionId) {
+            setError(t('managerChatNoSession'))
+            return
+          }
           setArchived(null)
           await openSession(sessionId)
         } catch (err) { if (req.isCurrent()) recordError(err) } finally { endRequest(req) }
@@ -3497,7 +3552,44 @@ window.__ModuleLoader__.load({
         } catch (err) {
           if (!req.isCurrent()) return
           setConfirmTarget(null)
-          setFeedback({ role: 'alert', tone: 'error', message: err?.message || t('newManagerChatFailed') })
+          if (!isManagerTransportError(err)) {
+            setFeedback({ role: 'alert', tone: 'error', message: err?.message || t('newManagerChatFailed') })
+            if (err?.code === 'hive/manager-changed' || err?.code === 'hive/manager-conflict' || err?.code === 'hive/handover-pending') {
+              if (typeof refresh === 'function') { try { await refresh() } catch { /* surfaced error already */ } }
+            }
+            return
+          }
+          const reason = transportReasonText(err, t)
+          let snapOk = false
+          let currentId = ''
+          try {
+            const snap = typeof refresh === 'function' ? await refresh() : await callRemote('snapshot', {})
+            if (!req.isCurrent()) return
+            snapOk = Array.isArray(snap?.spaces)
+            const freshSpace = snapOk ? snap.spaces.find(s => s?.id === req.spaceId) : null
+            currentId = typeof freshSpace?.managerChat?.sessionId === 'string' ? freshSpace.managerChat.sessionId.trim() : ''
+          } catch { snapOk = false }
+          if (!req.isCurrent()) return
+          if (!snapOk) {
+            setFeedback({ role: 'alert', tone: 'error', message: t('newManagerChatReconcileFailed').replace('{reason}', reason) })
+          } else if (currentId && currentId !== expectedSessionId) {
+            setFeedback({
+              role: 'status',
+              tone: 'warn',
+              message: t('newManagerChatReconcileChanged')
+                .replace('{reason}', reason)
+                .replace('{id}', currentId)
+                .replace('{prev}', expectedSessionId || t('noPreviousManager')),
+            })
+          } else {
+            setFeedback({
+              role: 'alert',
+              tone: 'error',
+              message: t('newManagerChatReconcileUnchanged')
+                .replace('{reason}', reason)
+                .replace('{id}', currentId || t('noPreviousManager')),
+            })
+          }
         } finally { endRequest(req) }
       }
       return h('section', { className: 'hive-card' },
@@ -3508,6 +3600,25 @@ window.__ModuleLoader__.load({
           h('div', { className: 'hive-actions' },
             h('button', { type: 'button', className: 'hive-btn hive-btn-primary', disabled: !repo || busy, onClick: open }, t(!spaceChanged && opening && !restoring ? 'openingManager' : 'chatManager')),
             h('button', { type: 'button', className: 'hive-btn', disabled: !repo || busy, onClick: requestNew }, t(!spaceChanged && creating ? 'creatingNewManager' : 'newManagerChat')))),
+        !spaceChanged && info?.sessionId ? h('div', {
+          className: 'hive-current-manager',
+          'data-session-id': info.sessionId,
+          style: {
+            marginTop: 12, padding: '12px 14px', borderRadius: 12,
+            border: '1.5px solid var(--dsw-alias-border-selected, var(--dsw-alias-state-business-primary))',
+            background: 'var(--dsw-alias-button-primary-dimmed, var(--dsw-alias-bg-layer-1))',
+          },
+        },
+          h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
+            h('span', {
+              className: 'hive-badge',
+              style: { background: 'var(--dsw-alias-state-business-primary)', color: 'var(--dsw-alias-label-primary-inverted, #fff)', fontSize: 12, padding: '3px 10px', borderRadius: 999, fontWeight: 600 },
+            }, t('currentManagerBadge')),
+            h('span', { className: 'hive-card-desc', style: { margin: 0, fontWeight: 600 } }, t('currentManagerBindingNote'))),
+          h('div', { className: 'hive-current-manager-id', style: { marginTop: 8, fontSize: 13, display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' } },
+            h('span', { className: 'hive-card-desc', style: { margin: 0 } }, t('currentManagerIdLabel') + '：'),
+            h('code', { style: { fontFamily: 'monospace', fontSize: 13, fontWeight: 600, wordBreak: 'break-all', userSelect: 'all' } }, info.sessionId)),
+          h('p', { className: 'hive-card-desc', style: { marginTop: 8, marginBottom: 0 } }, t('currentManagerHint'))) : null,
         activeConfirm ? h('div', { className: 'hive-warn-box', style: { marginTop: 10 } },
           h('p', { className: 'hive-card-desc', style: { margin: 0, color: 'inherit' } }, t('newManagerChatConfirmHint')),
           h('div', { className: 'hive-actions', style: { marginTop: 8 } },
@@ -3722,6 +3833,7 @@ window.__ModuleLoader__.load({
         const next = await callRemote('snapshot', {})
         setSnapshot(next)
         setSelectedId(prev => (prev && next.spaces.some(s => s.id === prev)) ? prev : (next.spaces[0]?.id ?? null))
+        return next
       }, [callRemote])
       useEffect(() => {
         let cancelled = false
@@ -6184,8 +6296,9 @@ window.__ModuleLoader__.load({
         value: choice === 'custom' ? parseCustomCapacity(custom) : Number(choice) }
     }
 
-    function SettingsPage({ t, callRemote, startModelDraft, copyModelDraft }) {
-      const [section, setSection] = useState('roles')
+    function SettingsPage({ t, callRemote, startModelDraft, copyModelDraft, schedulingRequest }) {
+      const [section, setSection] = useState(schedulingRequest ? 'scheduling' : 'roles')
+      useEffect(() => { if (schedulingRequest) setSection('scheduling') }, [schedulingRequest])
       const groups = [['roles', 'modelSettingsTitle'], ['scheduling', 'schedTitle'], ['capacity', 'settingsCapacity'], ['capabilities', 'settingsCapabilities']]
       const groupProps = id => ({ className: 'hive-settings-group', hidden: section !== id, 'data-settings-section': id, id: `hive-settings-${id}` })
       const [refresh, setRefresh] = useState(0)
@@ -6391,6 +6504,24 @@ window.__ModuleLoader__.load({
     // write, no daemon process.
     const ENTRY_POLL_MS = 30_000
 
+    // DSH labels a session 'New' until turn/start, even after rename and notice delivery.
+    // Reuse the sidebar's snapshot. Never create a turn just to change the native label.
+    function ManagerComposerHint({ session, statusStore, t }) {
+      const [, redraw] = useState(0)
+      useEffect(() => {
+        if (session?.blank) return statusStore.subscribe(() => redraw(n => n + 1))
+      }, [session?.blank, statusStore])
+      if (!session?.blank || !session.sessionId) return null
+      const manager = statusStore.snapshot()?.spaces?.find(space => space.managerSessionId === session.sessionId)
+      if (!manager) return null
+      return h('div', { role: 'status', 'data-hive-manager': 'current', style: {
+        marginBottom: 8, padding: '9px 12px', borderRadius: 10, background: 'var(--dsw-alias-bg-layer-1)',
+        border: '1px solid var(--dsw-alias-border-l2)', lineHeight: 1.5, overflowWrap: 'anywhere',
+      } }, h('strong', { style: { fontSize: 14 } }, manager.name, ' · ', t('managerTitle')),
+      h('div', { style: { fontSize: 13, color: 'var(--dsw-alias-label-secondary)' } }, t('managerBlankReturn')))
+    }
+
+
     // One serialized, cancellable refresh loop. A refresh in flight never starts
     // a second one; a failed refresh keeps the last good snapshot AND its time,
     // so a stale entry is distinguishable from a fresh one. Wake-ups: the owned
@@ -6401,6 +6532,7 @@ window.__ModuleLoader__.load({
       let board = null
       let lastGoodAt = 0
       let inFlight = false
+      let refreshAgain = false
       let started = false
       let releases = []
       const listeners = new Set()
@@ -6413,8 +6545,12 @@ window.__ModuleLoader__.load({
           board = next
           lastGoodAt = Date.now()
           emit()
-        } catch { /* keep the last good snapshot and its timestamp */ } finally {
+        } catch {
+          // Preserve board data, but never report a stale running state after an RPC failure.
+          if (board?.schedulingPhase) { board = { ...board, schedulingPhase: null }; emit() }
+        } finally {
           inFlight = false
+          if (refreshAgain && started) { refreshAgain = false; tick() }
         }
       }
       const tick = () => { void refresh() }
@@ -6442,7 +6578,11 @@ window.__ModuleLoader__.load({
           ]
         },
         stop() { for (const release of releases) release(); releases = []; started = false },
-        kick() { if (started) tick() },
+        kick() {
+          if (!started) return
+          if (inFlight) refreshAgain = true
+          else tick()
+        },
         subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener) },
         snapshot() { return board },
       }
@@ -6455,9 +6595,21 @@ window.__ModuleLoader__.load({
     // never touches tab/filter/scroll state.
     function createEntryClickBus() {
       const listeners = new Set()
+      let shortcut = false, pending = false
       return {
-        emit: () => { for (const fn of [...listeners]) fn() },
-        subscribe: fn => { listeners.add(fn); return () => listeners.delete(fn) },
+        openScheduling(row) {
+          shortcut = true
+          try { row.click() } finally { shortcut = false }
+        },
+        emit() {
+          pending = shortcut && !listeners.size
+          for (const fn of [...listeners]) fn(shortcut)
+        },
+        subscribe(fn) {
+          listeners.add(fn)
+          if (pending) { pending = false; fn(true) }
+          return () => listeners.delete(fn)
+        },
       }
     }
 
@@ -6476,28 +6628,47 @@ window.__ModuleLoader__.load({
         row.addEventListener('click', onClick)
         return () => row.removeEventListener('click', onClick)
       }, [entryClicks])
-      const snapshot = statusStore.snapshot()
-      const metrics = snapshot?.metrics ?? null
-      // The host span always renders so the row-click listener stays attached
-      // even before the first snapshot arrives.
-      if (!metrics) return h('span', { ref: hostRef, className: 'hive-trail', 'aria-hidden': true })
-      const supInfo = snapshot?.supervision ?? null
-      const supStatus = supInfo?.status ?? (typeof metrics.supervision === 'string' ? metrics.supervision : 'unavailable')
-      const supLabel = supervisionLabelOf(supInfo ?? metrics.supervision, t)
-      const trailTitle = `${t('trailTitle')} · ${t('supCurrentLabel')}：${supLabel}`
-      const text = value => (typeof value === 'number' ? String(value) : t('unknown'))
-      const occupied = metrics.occupancy?.occupied
-      const pending = metrics.pending
-      if (!wide) {
-        return h('span', { ref: hostRef, className: 'hive-trail', title: trailTitle, 'data-supervision': supStatus },
-          h('style', null, SIDEBAR_STATUS_CSS),
-          h('span', { className: 'hive-trail-mini' }, `${text(occupied)}·${text(pending)}`))
-      }
-      return h('span', { ref: hostRef, className: 'hive-trail', title: trailTitle, 'data-supervision': supStatus },
+      const phase = statusStore.snapshot()?.schedulingPhase
+      const active = phase === 'active'
+      const waiting = phase === 'awaiting-manual-resume'
+      const paused = phase === 'disabled'
+      const state = active ? 'schedOn' : waiting ? 'schedChecked' : paused ? 'schedOff' : 'unknown'
+      const label = `Hive · ${t('schedTitle')} · ${t(state)}`
+      const shortcut = useRef(null)
+      // The brand itself can start a new session. Insert a sibling in this sidebar only.
+      useEffect(() => {
+        if (!wide) return
+        const row = hostRef.current?.closest('button')
+        let parent = row?.parentElement, brand
+        while (parent && parent !== document.body && !brand) {
+          brand = parent.querySelector(':scope > [data-window-drag] > :first-child:has([data-slot="sidebar.brand.mark"], > span[aria-hidden="true"] > span + span)')
+          parent = parent.parentElement
+        }
+        if (!brand) return
+        const button = document.createElement('button')
+        button.type = 'button'
+        button.className = 'hive-power'
+        button.onclick = () => entryClicks.openScheduling(row)
+        brand.after(button)
+        shortcut.current = button
+        return () => { button.remove(); shortcut.current = null }
+      }, [wide, entryClicks])
+      useEffect(() => {
+        const button = shortcut.current
+        if (!button) return
+        button.title = label
+        button.setAttribute('aria-label', label)
+        button.dataset.phase = state
+        const icon = hostRef.current.querySelector('svg').cloneNode(true)
+        icon.lastElementChild.setAttribute('d', 'M12 6v6 M8.2 8.9a5.2 5.2 0 1 0 7.6 0')
+        button.replaceChildren(icon)
+      }, [wide, state, label, entryClicks])
+      const mark = active ? 'M7.6 12.2l3 3 5.9-6.3' : waiting ? 'M10 8.7v6.6l5.6-3.3Z' : paused ? 'M10 9v6m4-6v6' : 'M12 8v4m0 3v.1'
+      return h('span', { ref: hostRef, className: 'hive-trail', title: label, role: 'img', 'aria-label': label, 'data-phase': state },
         h('style', null, SIDEBAR_STATUS_CSS),
-        h('span', { className: 'hive-trail-chip' }, `${t('trailOccupancy')} ${text(occupied)}`),
-        h('span', { className: 'hive-trail-chip hive-trail-chip-pending' }, `${t('trailPending')} ${text(pending)}`),
-        h('span', { className: 'hive-trail-chip hive-trail-chip-supervision' }, `${t('trailSupervision')} ${supLabel}`))
+        h('svg', { viewBox: '0 0 24 24', width: wide ? 22 : 16, height: wide ? 22 : 16, 'aria-hidden': true },
+          h('path', { fill: 'currentColor', d: 'M10 1.9a4 4 0 0 1 4 0l6 3.5a4 4 0 0 1 2 3.4v6.4a4 4 0 0 1-2 3.4l-6 3.5a4 4 0 0 1-4 0l-6-3.5a4 4 0 0 1-2-3.4V8.8a4 4 0 0 1 2-3.4Z' }),
+          h('path', { d: mark, fill: 'none', stroke: '#10202a', strokeWidth: 2.2, strokeLinecap: 'round', strokeLinejoin: 'round' })))
     }
 
     // #226 Central, read-only banner for an independent diagnosis (Sol) outage.
@@ -6978,7 +7149,11 @@ window.__ModuleLoader__.load({
       const wizardVisible = wizardPending || wizardResume
       // Clicking the sidebar global-status entry always lands on the task board;
       // every other return path keeps the current tab, filters and scroll.
-      useEffect(() => entryClicks.subscribe(() => setTab('board')), [entryClicks])
+      const [schedulingRequest, requestScheduling] = useState(0)
+      useEffect(() => entryClicks.subscribe(shortcut => {
+        requestScheduling(n => shortcut ? n + 1 : 0)
+        switchPage(shortcut ? 'settings' : 'board')
+      }), [entryClicks])
       // 收件箱角标：重大/待办事件里提醒尚未送达的数量，随标签切换刷新一次。
       const [inboxBadge, setInboxBadge] = useState(null)
       useEffect(() => {
@@ -7021,7 +7196,7 @@ window.__ModuleLoader__.load({
                       : tab === 'inspections' ? h(InspectionHistoryPage, { t, callRemote, openSession, continueInspection })
                       : tab === 'automation' ? h(AutomationPage, { t, callRemote })
                       : tab === 'spaces' ? h(SpacesPage, { t, callRemote, openSession, unarchiveSession, startConsult })
-                      : h(SettingsPage, { t, callRemote, startModelDraft, copyModelDraft })),
+                      : h(SettingsPage, { t, callRemote, startModelDraft, copyModelDraft, schedulingRequest })),
                   wizardVisible && wizardMinimized
                     ? h('div', { className: 'hive-wizard-chip' },
                         h('button', { type: 'button', className: 'hive-btn hive-btn-primary', onClick: restoreWizard }, t('wizResume')))
@@ -7049,6 +7224,7 @@ window.__ModuleLoader__.load({
         const tStats = ctx.locale.bind(STATS_NS)
         const callRemote = async (method, args) => {
           const result = await ctx.connection.rpc.call('/api', 'hive/' + method, { args })
+          if (result?.ok && (method === 'newManagerChat' || method === 'managerChat' || method === 'changeScheduling')) statusStore.kick()
           if (!result?.ok) {
             const err = new Error(result?.error?.message ?? 'hive/' + method + ' failed')
             err.code = result?.error?.code
@@ -7237,6 +7413,10 @@ window.__ModuleLoader__.load({
           callBoard: () => callRemote('board', {}),
         })
         ctx.effect(() => () => statusStore.stop(), 'ghost-hive: status store lifecycle')
+        ctx.effect(() => ctx.slots.inject('conversation.input.dock', () => ctx.slots.register({
+          name: 'conversation.input.dock', id: 'ghost-hive-manager', order: 15, locale: NS,
+          inject: () => ({ t, statusStore }),
+        }, ManagerComposerHint)), 'ghost-hive: first manager turn')
         // A reconnected wire repulls immediately (official connection event).
         if (typeof ctx.on === 'function') {
           ctx.effect(() => ctx.on('connection/reset', () => statusStore.kick()), 'ghost-hive: refresh on reconnect')
