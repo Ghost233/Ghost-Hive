@@ -1587,20 +1587,20 @@ export function createCapacityService(ctx, deps, config = {}) {
         try {
           if (!record.sessionId || !recordSpaceActive(record.spaceId)) continue
           const held = record.seats.at(-1)?.status === 'held'
+          if (collectEvidence) {
+            try {
+              await collectEvidence(record, live => {
+                const intake = freshIntakeOf(live)
+                return active() && recordSpaceActive(live.spaceId) && !startStopReason(intake)
+                  && !intake.startIntent?.revoked && !authorizationStopBlocks(live) && !live.manualGate?.active
+                  && !live.registeredWait?.active && live.boardStop?.status !== 'requested'
+              }, async sessionId => !nativeDispatchBlock(await nativeServices().sessionController.state(
+                { sessionId }, AbortSignal.timeout(5000))))
+            } catch { /* Evidence gaps never block independent reconciliation. */ }
+          }
           if (!held && latestDeliveredRound(record)?.endKind !== 'interrupted') continue
           const native = nativeServices()
           if (held) {
-            if (collectEvidence) {
-              try {
-                await collectEvidence(record, live => {
-                  const intake = freshIntakeOf(live)
-                  return active() && recordSpaceActive(live.spaceId) && !startStopReason(intake)
-                    && !intake.startIntent?.revoked && !authorizationStopBlocks(live) && !live.manualGate?.active
-                    && !live.registeredWait?.active && live.boardStop?.status !== 'requested'
-                }, async () => !nativeDispatchBlock(await native.sessionController.state(
-                  { sessionId: record.sessionId }, AbortSignal.timeout(5000))))
-              } catch { /* Evidence gaps never block independent reconciliation. */ }
-            }
             if (!active()) return
             managedSessions.add(record.sessionId)
             const result = await reconcileIssueExecution({ ...native, executionStore, repoKey: record.repoKey,
