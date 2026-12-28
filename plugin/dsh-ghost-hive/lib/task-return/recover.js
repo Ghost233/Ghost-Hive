@@ -395,10 +395,23 @@ async function verifyTaskEvidence(deps, job, result) {
     if (/^[a-f0-9]{40,64}$/i.test(value)) return false
     if (/^https?:\/\//i.test(value)) {
       const url = new URL(value)
-      if (url.username || url.password || url.port) return false
+      if (url.username || url.password || url.port || /[\s\\]/u.test(value) || /^github\.com\./i.test(url.hostname)) return false
+      const suffix = decodeURIComponent(url.search + url.hash)
+      if (redactSensitiveText(suffix) !== suffix || /(?:signature|credential|sig|auth)=/i.test(suffix)) return false
       if (url.hostname === 'github.com') {
-        const commit = /^https:\/\/github\.com\/([a-z0-9_.-]+\/[a-z0-9_.-]+)\/commit\/([a-f0-9]{40}|[a-f0-9]{64})\/?$/i.exec(value)
-        if (!commit || ('github.com/' + commit[1]).toLowerCase() !== record.repoKey.toLowerCase() || commit[2].toLowerCase() !== head) return false
+        const repo = /^https:\/\/github\.com\/([a-z0-9_.-]+\/[a-z0-9_.-]+)\/([^?#]+)(?:\?(?:pr|check_run_id|check_suite_id)=[1-9]\d*)?(?:#[a-z0-9_:-]+)?$/i.exec(value)
+        if (!repo || ('github.com/' + repo[1]).toLowerCase() !== record.repoKey.toLowerCase()) return false
+        const route = repo[2]
+        const commit = /^commit\/([a-f0-9]{40}|[a-f0-9]{64})\/?$/i.exec(route)
+        if (commit) {
+          if (url.search || url.hash || commit[1].toLowerCase() !== head) return false
+        } else {
+          // Local Git proves a commit, but cannot attest a remote run, review or discussion.
+          const run = /^actions\/runs\/[1-9]\d*(?:\/(?:job|attempts|artifacts)\/[1-9]\d*)?\/?$/
+          const discussion = /^(?:issues|discussions|pull)\/[1-9]\d*(?:\/(?:files|checks|commits))?\/?$/
+          if (!run.test(route) && !discussion.test(route)) return false
+          missing = true
+        }
       } else missing = true
       continue
     }

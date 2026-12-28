@@ -134,6 +134,25 @@ test('嵌套 Bash 以原生子调用结果验证候选，拒绝拼接、错根�
   assert.equal(row.status, 'received')
 })
 
+test('同仓 Actions、PR 和 Issue 链接可补问，混合证据中的冲突或凭据禁止补问', async t => {
+  const { head, execution, inspectResult, receipts } = fixture(t)
+  const repo = 'https://github.com/Acme/App/'
+  for (const route of ['actions/runs/123', 'actions/runs/123/job/456#step:2:1', 'pull/12', 'pull/12/files', 'issues/1#issuecomment-123', 'pull/12/checks?check_run_id=234', 'actions/runs/123?pr=12']) {
+    const row = await inspectResult([head, repo + route])
+    assert.equal(row.status, 'unverified', route)
+    assert.equal(row.reason, 'missing-proof', route)
+  }
+  for (const invalid of [repo + 'commit/' + execution.baseCommit, repo + 'commit/not-a-sha', repo + 'pull/12/commits/' + execution.baseCommit,
+    'https://ci.example.org/run/1?access_token=example', repo + 'actions/runs/123?access_token=example', repo + 'pull/12#token=example', repo + 'pull/../pull/12',
+    repo.replace('Acme', 'other') + 'pull/12', repo.replace('github.com', 'github.com.evil.test') + 'actions/runs/123',
+    repo.replace('github.com', 'user@github.com') + 'pull/12', repo.replace('https:', 'http:') + 'pull/12']) {
+    const row = await inspectResult([head, repo + 'pull/12', invalid])
+    assert.equal(row.status, 'unverified', invalid)
+    assert.notEqual(row.reason, 'missing-proof', invalid)
+  }
+  assert.equal(receipts.length, 0)
+})
+
 test('本仓本候选 GitHub 提交链接和文件证据逐项核验，不访问外部地址', async t => {
   const { head, dir, inspectResult, execution, receipts } = fixture(t)
   const url = 'https://github.com/acme/app/commit/' + head
