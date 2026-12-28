@@ -5403,7 +5403,7 @@ window.__ModuleLoader__.load({
         let cancelled = false
         setTargetsLoading(true)
         setTargetsError(null)
-        callRemote('inspectionTargets', { input: {} }).then(value => {
+        callRemote('inspectionTargets', {}).then(value => {
           if (cancelled) return
           setTargets(value && typeof value === 'object' ? value : { available: false, targets: [], settings: null })
           setTargetsLoading(false)
