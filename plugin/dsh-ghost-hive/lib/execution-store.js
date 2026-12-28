@@ -1,5 +1,5 @@
 import fs from 'node:fs'
-import path from 'node:path'
+import { openReceiptFile } from './receipt-file.js'
 import { randomUUID } from 'node:crypto'
 import { HISTORY_RETENTION_MS, isHistoryExpired } from './retention.js'
 
@@ -156,24 +156,12 @@ function validateDocument(document) {
 }
 
 export function openExecutionStore(filePath) {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 })
-  let document
-  if (fs.existsSync(filePath)) {
-    document = validateDocument(JSON.parse(fs.readFileSync(filePath, 'utf8')))
-  } else {
-    document = { version: 1, executions: [] }
-    persist(document)
-  }
-
-  function persist(next) {
-    const temp = `${filePath}.${process.pid}.tmp`
-    fs.writeFileSync(temp, JSON.stringify(next, null, 2) + '\n', { mode: 0o600 })
-    fs.renameSync(temp, filePath)
-  }
+  const file = openReceiptFile(filePath, { version: 1, executions: [] }, ExecutionStoreError)
+  let document = validateDocument(file.document)
 
   function commit(next) {
     validateDocument(next)
-    persist(next)
+    file.persist(next)
     document = next
   }
 
