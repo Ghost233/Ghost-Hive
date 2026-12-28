@@ -2126,7 +2126,16 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   const managerHandover = createManagerHandover({
     store, intakeStore, executionStore, modelSettings, decisions, handoverStore: managerHandoverStore,
     workspaceRegistry: handoverRegistry,
-    listSessions: listHandoverSessions,
+    // For an attached target the host list uses its live header and the session access policy.
+    // Keep the original full listing for recovery, cold targets and older hosts.
+    listSessions: async targetId => {
+      const live = targetId && svc('sessions').get(targetId)
+      if (!live?.header) return listHandoverSessions()
+      const access = svc('remoteAccess')
+      if (typeof access?.allows !== 'function') return listHandoverSessions()
+      if (live.id !== targetId || live.header.id !== targetId || !access.allows({ kind: 'session', id: targetId })) return []
+      return [{ sessionId: targetId, parentSessionId: live.header.parentSession, origin: live.header.origin }]
+    },
     canActSpace: canActInSpace,
     logger: svc('logger'), readEvents: readHandoverEvents,
     hosts: handoverHosts,
