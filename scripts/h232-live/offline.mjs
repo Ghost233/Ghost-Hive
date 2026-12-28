@@ -44,7 +44,14 @@ function prepare({ env, temp, pluginDir, resources }) {
   fs.writeFileSync(manifest, JSON.stringify({ ...pkg, version: next }))
 
 }
+const ptc = process.argv.includes('--ptc')
 const route = `
+if (route === '/createptc') {
+  const { cwd } = await readBody(req)
+  const { sessionId } = await ctl.create({ cwd, agentPreset: 'ptc' }, deadline(30000))
+  json(res, 200, { sessionId })
+  return
+}
 if (route === '/replace' && req.method === 'POST') {
   const manager = ctx.get('pluginManager'), name = 'dsh-ghost-hive'
   if (manager.profile.dir !== process.env.DSH_PROFILE_DIR || process.env.DSH_PROFILE !== 'h217-child83') throw Error('unexpected profile')
@@ -103,24 +110,30 @@ async function reply({ allUserTexts, toolMsgs, textOf, wsDir, tokens }) {
   if (!allUserTexts.some(t => t.includes('OFFLINE_TASK'))) return { content: 'OK' }
   ready = true
   await gate.promise
-  if (!toolMsgs.length) return { toolCalls: [{ id: 'call_read', name: 'read', arguments: { file_path: path.join(wsDir, 'alpha.txt') } }] }
-  if (!textOf(toolMsgs[0].content).includes(tokens.alphaFile)) return { content: 'Read failed' }
-  if (toolMsgs.length === 1) return { toolCalls: [{ id: 'call_write', name: 'write', arguments: { file_path: path.join(wsDir, 'result.txt'), content: tokens.alphaFile.toUpperCase() } }] }
-  if (toolMsgs.length === 2) return { toolCalls: [{ id: 'call_test', name: 'bash', arguments: {
-    description: '[HIVE-TEST] Verify isolated offline output', workdir: wsDir,
-    command: testCommand,
-  } }] }
-  if (toolMsgs.length === 3) return { toolCalls: [{ id: 'call_commit', name: 'bash', arguments: {
-    description: 'Commit isolated offline output', workdir: wsDir,
-    command: 'git add result.txt && git commit -m offline',
-  } }] }
-  if (toolMsgs.length === 4) return { toolCalls: [{ id: 'call_head', name: 'bash', arguments: { description: 'Verify offline candidate', workdir: wsDir, command: 'git rev-parse HEAD' } }] }
-  if (toolMsgs.length === 5) {
-    const output = textOf(toolMsgs[4].content)
-    const sha = output.trim()
+  if (!ptc) {
+    if (!toolMsgs.length) return { toolCalls: [{ id: 'call_read', name: 'read', arguments: { file_path: path.join(wsDir, 'alpha.txt') } }] }
+    if (!textOf(toolMsgs[0].content).includes(tokens.alphaFile)) return { content: 'Read failed' }
+    if (toolMsgs.length === 1) return { toolCalls: [{ id: 'call_write', name: 'write', arguments: { file_path: path.join(wsDir, 'result.txt'), content: tokens.alphaFile.toUpperCase() } }] }
+  }
+  const commands = [
+    ['test', '[HIVE-TEST] Verify isolated offline output', testCommand],
+    ['commit', 'Commit isolated offline output', 'git add result.txt && git commit -m offline'],
+    ['head', 'Verify offline candidate', ptc ? 'git log -1 --format=%H' : 'git rev-parse HEAD'],
+  ]
+  if (ptc) commands.unshift(['prepare', 'Prepare isolated result', 'tr a-z A-Z < alpha.txt | tr -d "\\n" > result.txt'])
+  const index = toolMsgs.length - (ptc ? 0 : 2)
+  if (index < commands.length) {
+    const [step, description, command] = commands[index]
+    const bash = { description, command, workdir: wsDir }
+    if (!ptc) return { toolCalls: [{ id: 'call_' + step, name: 'bash', arguments: bash }] }
+    const code = 'inspect(await tools.bash(' + JSON.stringify(bash) + '))'
+    return { toolCalls: [{ id: 'call_' + step, name: 'run_code', arguments: { description, code } }] }
+  }
+  if (index === commands.length) {
+    const sha = textOf(toolMsgs.at(-1).content).trim()
     if (!/^[a-f0-9]{40}$/.test(sha)) return { content: 'Candidate unavailable' }
-    args.evidence = [sha]
-    return { toolCalls: [{ id: 'call_result', name: tool, arguments: args }] }
+    args.evidence = ptc ? [sha, 'https://github.com/acme-org/service-a/commit/' + sha, 'result.txt'] : [sha]
+    if (!ptc) return { toolCalls: [{ id: 'call_result', name: tool, arguments: args }] }
   }
   return { content: args.summary + '\n' + marker() }
 }
@@ -144,7 +157,7 @@ async function run({ bridge, wsDir, waitUntil, temp, pid, nonce }) {
   const observe = () => post('/observe', {})
   const ledger = path.join(temp, 'hive-state/task-return.json')
   const receipts = () => fs.existsSync(ledger) ? JSON.parse(fs.readFileSync(ledger)).receipts : {}
-  for (const role of ['manager', '10']) sessions[role] = (await post('/create', { cwd: wsDir })).sessionId
+  for (const role of ['manager', '10']) sessions[role] = (await post(ptc && role === '10' ? '/createptc' : '/create', { cwd: wsDir })).sessionId
   console.log({ pid, sessions })
   await waitUntil('startup check', async () => (await change('status')).checkedAt)
 
@@ -171,16 +184,30 @@ async function run({ bridge, wsDir, waitUntil, temp, pid, nonce }) {
   const finished = count => waitUntil('native completion', async () => (await events()).filter(e => e.type === 'turn/end' && e.data.reason.kind === 'completed').length === count, 15000)
   await finished(1)
   const log = await events()
-  const result = id => log.find(e => e.type === 'tool/result' && e.data.message.source.callId === id).data.message
-  for (const id of ['call_read', 'call_write', 'call_test', 'call_commit', 'call_head']) assert.equal(result(id).isError, false, id)
-  assert.equal(result('call_head').content[0].text.trim(), args.evidence[0])
+  let call, testOutput
+  if (ptc) {
+    const starts = log.filter(e => e.type === 'tool/ptc-dispatch-start')
+    const results = log.filter(e => e.type === 'tool/ptc-dispatch')
+    assert.equal(starts.length, 4)
+    assert.deepEqual(results.map(e => e.data.name), ['bash', 'bash', 'bash', 'bash'])
+    for (const e of results) assert.equal(e.data.isError, false)
+    assert.equal(results[3].data.content[0].text.trim(), args.evidence[0])
+    call = starts[1]
+    testOutput = results[1].data.content[0].text
+  } else {
+    const result = id => log.find(e => e.type === 'tool/result' && e.data.message.source.callId === id).data.message
+    for (const id of ['call_read', 'call_write', 'call_test', 'call_commit', 'call_head']) assert.equal(result(id).isError, false, id)
+    assert.equal(result('call_head').content[0].text.trim(), args.evidence[0])
+    assert.deepEqual(log.filter(e => e.type === 'tool/call').map(e => e.data.name), ['read', 'write', 'bash', 'bash', 'bash', tool])
+    assert.equal(log.filter(e => e.data?.error?.code === 'UNKNOWN_TOOL').length, 1)
+    call = log.find(e => e.type === 'tool/call' && e.data.callId === 'call_test')
+    testOutput = result('call_test').content[0].text
+  }
   assert.match(args.evidence[0], /^[a-f0-9]{40}$/)
   assert.equal(git('rev-parse', 'HEAD'), args.evidence[0])
   assert.equal(git('rev-parse', 'HEAD^'), baseCommit)
   assert.equal(git('status', '--porcelain'), '')
   assert.equal(git('diff', '--name-only', baseCommit, 'HEAD'), 'result.txt')
-  assert.deepEqual(log.filter(e => e.type === 'tool/call').map(e => e.data.name), ['read', 'write', 'bash', 'bash', 'bash', tool])
-  assert.equal(log.filter(e => e.data?.error?.code === 'UNKNOWN_TOOL').length, 1)
   const lastReply = events => events.findLast(e => e.type === 'assistant/message').data.message.content
   assert.ok(JSON.stringify(lastReply(log)).includes(JSON.stringify(marker()).slice(1, -1)))
   await prompt('later-' + nonce, 'FOLLOWUP')
@@ -198,9 +225,9 @@ async function run({ bridge, wsDir, waitUntil, temp, pid, nonce }) {
   const report = lifecycle.reconciliations.at(-1)
   const entry = report.entries.find(e => e.sessionId === sessionId && e.issueKey === 'github.com/acme-org/service-a#10')
   assert.ok(entry, 'Missing offline execution in startup reconciliation')
-  const call = log.find(e => e.type === 'tool/call' && e.data.callId === 'call_test')
-  assert.match(result('call_test').content[0].text, /offline-output-sentinel/)
+  assert.match(testOutput, /offline-output-sentinel/)
   assert.doesNotMatch(JSON.stringify(report), /offline-output-sentinel|offline\.test\.mjs|Verify isolated offline output/)
+  if (ptc) console.log({ tests: entry.tests, recovery: report.recoveredResults.map(r => r.status) })
   assert.deepEqual(entry.tests, [{
     nativeSeq: call.seq, commandDigest: createHash('sha256').update(testCommand).digest('hex'),
     exitCode: 0, head: null, status: 'unverified',
