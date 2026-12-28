@@ -888,6 +888,29 @@ window.__ModuleLoader__.load({
         navInbox: '收件箱',
         navSpaces: '项目空间',
         navSettings: '设置',
+        modelSettingsTitle: '角色模型',
+        modelSettingsHelp: '选择配置范围与绑定工作区，打开原生会话草稿或复制指令，在所选工作区的主会话中检查后发送。无需修改现有会话的模型。',
+        modelSettingsWorkspace: '发送指令的绑定工作区',
+        modelSettingsScope: '配置范围',
+        modelSettingsGlobal: '全局默认',
+        modelSettingsRepository: '当前仓库',
+        modelSettingsRole: '角色',
+        modelSettingsAction: '仓库设置方式',
+        modelSettingsSet: '使用仓库独立模型',
+        modelSettingsFollow: '跟随全局（整个仓库）',
+        modelSettingsModel: '模型',
+        modelSettingsChooseModel: '选择模型',
+        modelSettingsEffort: '推理强度',
+        modelSettingsDefaultEffort: '使用模型默认值',
+        modelSettingsDraft: '待发送指令',
+        modelSettingsOpen: '在原生会话中打开草稿',
+        modelSettingsCopy: '复制指令',
+        modelSettingsCopied: '已复制指令。',
+        modelSettingsCopyFailed: '复制未完成，可选中草稿文字手动复制。',
+        modelSettingsOpenFailed: '无法打开原生会话，可复制指令到所选工作区的主会话。',
+        modelSettingsNoWorkspaces: '请先在项目空间绑定原生工作区。',
+        modelSettingsCatalogUnavailable: '宿主模型目录暂不可用。',
+        modelSettingsLoadFailed: '无法读取 Hive 模型设置。',
         navInspections: '巡检结果',
         inspTitle: '巡检结果',
         inspSubtitle: '跨空间核实监督巡检：每个空间独立保留最近 1000 条结果，第 1001 条只淘汰本空间最早记录；摘要淘汰不会删除或改写原生监督会话，原始历史仍从宿主原生会话按需读取。',
@@ -1720,6 +1743,29 @@ window.__ModuleLoader__.load({
         navInbox: 'Inbox',
         navSpaces: 'Spaces',
         navSettings: 'Settings',
+        modelSettingsTitle: 'Role models',
+        modelSettingsHelp: 'Choose a scope and bound workspace. Open the draft or copy the command, then review and send it from a main session in that workspace. Existing session models need no changes.',
+        modelSettingsWorkspace: 'Bound workspace to send from',
+        modelSettingsScope: 'Configuration scope',
+        modelSettingsGlobal: 'Global default',
+        modelSettingsRepository: 'Current repository',
+        modelSettingsRole: 'Role',
+        modelSettingsAction: 'Repository settings mode',
+        modelSettingsSet: 'Use a repository model',
+        modelSettingsFollow: 'Follow global defaults for this repository',
+        modelSettingsModel: 'Model',
+        modelSettingsChooseModel: 'Choose a model',
+        modelSettingsEffort: 'Reasoning effort',
+        modelSettingsDefaultEffort: 'Use the model default',
+        modelSettingsDraft: 'Command draft',
+        modelSettingsOpen: 'Open draft in native session',
+        modelSettingsCopy: 'Copy command',
+        modelSettingsCopied: 'Command copied.',
+        modelSettingsCopyFailed: 'Copy failed. Select the draft text to copy it manually.',
+        modelSettingsOpenFailed: 'Could not open a native session. Copy the command to a main session in the selected workspace.',
+        modelSettingsNoWorkspaces: 'Bind a native workspace in Project spaces first.',
+        modelSettingsCatalogUnavailable: 'The host model catalog is unavailable.',
+        modelSettingsLoadFailed: 'Could not load Hive model settings.',
         navInspections: 'Inspections',
         inspTitle: 'Inspection results',
         inspSubtitle: 'Verified supervision patrols across spaces. Each space independently keeps its latest 1000 results; the 1001st evicts only its own earliest record. Evicting a summary never deletes or rewrites a native supervision session, and original history is read on demand from the Host.',
@@ -4978,7 +5024,102 @@ window.__ModuleLoader__.load({
             h('button', { type: 'button', className: 'hive-btn hive-btn-primary', disabled: busy, onClick: () => { dialog.current.close(); change(active ? 'pause' : 'resume') } }, t(active ? 'schedPauseConfirm' : 'schedResumeConfirm')))))
     }
 
-    function SettingsPage({ t, callRemote }) {
+    // Match the canonical binding identity used by Hive's native configuration tool.
+    function modelRepositoryKey(repo) {
+      const remote = repo.remote
+      if (!remote?.host || !remote.owner || !remote.repo) return `workspace:${repo.workspaceId}`
+      const host = remote.host.toLowerCase()
+      const name = `${remote.owner}/${remote.repo}`
+      return `${host}/${host === 'github.com' ? name.toLowerCase() : name}`
+    }
+
+    function ModelSettingsSection({ t, payload, startModelDraft, copyModelDraft }) {
+      const [workspace, setWorkspace] = useState('')
+      const [scope, setScope] = useState('global')
+      const [role, setRole] = useState('')
+      const [action, setAction] = useState('set')
+      const [route, setRoute] = useState('')
+      const [effort, setEffort] = useState('')
+      const [feedback, setFeedback] = useState(null)
+      const bindings = (payload?.spaces ?? []).flatMap(space => repoListOf(space).map(repo => ({
+        id: JSON.stringify([space.id, repo.workspaceId]), repo, space,
+      })))
+      const workspaces = bindings.filter(({ repo }) => repo.workspaceId)
+      const selected = workspaces.find(item => item.id === workspace) ?? workspaces[0]
+      const roles = payload?.models?.roles ?? []
+      const selectedRole = roles.find(item => item.role === role) ?? roles[0]
+      const catalog = payload?.catalog ?? []
+      const model = catalog.find(item => `${item.provider}/${item.id}` === route)
+      const efforts = model?.reasoningEfforts ?? []
+      const selectedEffort = efforts.includes(effort) ? effort : ''
+      const isRepository = scope === 'repository'
+      const followsGlobal = isRepository && action === 'follow'
+      let draft = ''
+      if (selected && selectedRole && (model || followsGlobal)) {
+        const clauses = [`角色 ${selectedRole.label ?? selectedRole.role}`, `范围 ${isRepository ? '本仓' : '全局'}`]
+        if (isRepository && bindings.length > 1) clauses.push(`仓库 ${modelRepositoryKey(selected.repo)}`)
+        if (followsGlobal) clauses.push('跟随全局')
+        else {
+          clauses.push(`模型 ${route}`)
+          if (selectedEffort) clauses.push(`强度 ${selectedEffort}`)
+        }
+        draft = clauses.join(' · ')
+      }
+      const select = (label, value, update, options) =>
+        h('div', { className: 'hive-field' },
+          h('label', { className: 'hive-label', htmlFor: label }, t(label)),
+          h('select', { id: label, className: 'hive-select', value, onChange: e => { setFeedback(null); update(e.target.value) } }, options))
+      const option = (value, label) => h('option', { key: value, value }, label)
+      const openDraft = () => {
+        try {
+          if (startModelDraft?.(selected.repo.workspaceId, draft) === false || !startModelDraft) setFeedback('modelSettingsOpenFailed')
+        } catch { setFeedback('modelSettingsOpenFailed') }
+      }
+      const copyDraft = async () => {
+        try {
+          await copyModelDraft(draft)
+          setFeedback('modelSettingsCopied')
+        } catch { setFeedback('modelSettingsCopyFailed') }
+      }
+      return h('section', { className: 'hive-card' },
+        h('h3', { className: 'hive-card-title' }, t('modelSettingsTitle')),
+        h('p', { className: 'hive-card-desc' }, t('modelSettingsHelp')),
+        payload === undefined ? h('p', { role: 'status' }, t('wizLoading')) : null,
+        payload === null || (payload && !selectedRole) ? h('p', { role: 'status' }, t('modelSettingsLoadFailed')) : null,
+        payload && !workspaces.length ? h('p', { role: 'status' }, t('modelSettingsNoWorkspaces')) : null,
+        payload && !catalog.length && !followsGlobal ? h('p', { role: 'status' }, t('modelSettingsCatalogUnavailable')) : null,
+        selected && selectedRole ? h('div', { className: 'hive-form' },
+          select('modelSettingsWorkspace', selected.id, setWorkspace, workspaces.map(({ id, repo, space }) => {
+            const name = repo.remote?.owner && repo.remote?.repo ? `${repo.remote.owner}/${repo.remote.repo}` : (repo.displayName ?? repo.repoName ?? repo.workspaceId)
+            return option(id, `${space.name ?? space.id} · ${name}`)
+          })),
+          select('modelSettingsScope', scope, setScope, [option('global', t('modelSettingsGlobal')), option('repository', t('modelSettingsRepository'))]),
+          select('modelSettingsRole', selectedRole.role, setRole, roles.map(item => option(item.role, item.label ?? item.role))),
+          isRepository ? select('modelSettingsAction', action, setAction, [option('set', t('modelSettingsSet')), option('follow', t('modelSettingsFollow'))]) : null,
+          !followsGlobal && catalog.length ? select('modelSettingsModel', route, value => { setRoute(value); setEffort('') }, [
+            option('', t('modelSettingsChooseModel')),
+            ...catalog.map(item => {
+              const id = `${item.provider}/${item.id}`
+              return option(id, item.name && item.name !== item.id ? `${item.name} (${id})` : id)
+            }),
+          ]) : null,
+          !followsGlobal && efforts.length ? select('modelSettingsEffort', selectedEffort, setEffort, [option('', t('modelSettingsDefaultEffort')), ...efforts.map(value => option(value, value))]) : null,
+          draft ? h('div', { className: 'hive-field' },
+            h('label', { className: 'hive-label', htmlFor: 'modelSettingsDraft' }, t('modelSettingsDraft')),
+            h('textarea', { id: 'modelSettingsDraft', className: 'hive-input', value: draft, readOnly: true, rows: 3 }),
+            h('div', { className: 'hive-owner-actions' },
+              h('button', { id: 'modelSettingsOpen', type: 'button', className: 'hive-btn hive-btn-primary', onClick: openDraft }, t('modelSettingsOpen')),
+              h('button', { id: 'modelSettingsCopy', type: 'button', className: 'hive-btn', onClick: copyDraft }, t('modelSettingsCopy')))) : null,
+          feedback ? h('p', { role: 'status', className: 'hive-meta' }, t(feedback)) : null) : null)
+    }
+
+    function SettingsPage({ t, callRemote, startModelDraft, copyModelDraft }) {
+      const [modelPayload, setModelPayload] = useState(undefined)
+      useEffect(() => {
+        let live = true
+        callRemote('onboarding', {}).then(payload => { if (live) setModelPayload(payload) }, () => { if (live) setModelPayload(null) })
+        return () => { live = false }
+      }, [callRemote])
       const [refresh, setRefresh] = useState(0)
       const [state, setState] = useState(null)
       const [error, setError] = useState(null)
@@ -5085,6 +5226,7 @@ window.__ModuleLoader__.load({
               h('button', { type: 'button', className: 'hive-btn hive-btn-primary', disabled: busy || invalidReviewCustom, onClick: () => run('setReviewCapacityOverride', { value: reviewChosenValue() }, '本轮审查与仲裁名额已应用') }, '仅本轮应用'),
               h('button', { type: 'button', className: 'hive-btn', disabled: busy || invalidReviewCustom, onClick: () => run('setReviewCapacityDefault', { value: reviewChosenValue() }, '审查与仲裁默认名额已保存') }, '保存为默认'),
               h('button', { type: 'button', className: 'hive-btn', disabled: busy || state.review?.overrideCapacity == null, onClick: () => run('setReviewCapacityOverride', { value: null }, '已清除本轮的审查与仲裁覆盖') }, '清除本轮覆盖'))))) : null,
+        h(ModelSettingsSection, { t, payload: modelPayload, startModelDraft, copyModelDraft }),
         h(CapabilitiesPage, { t, callRemote }))
     }
 
@@ -5629,7 +5771,7 @@ window.__ModuleLoader__.load({
     }
     const HIVE_TABS = [['board', 'navBoard'], ['inbox', 'navInbox'], ['inspections', 'navInspections'], ['automation', 'navAutomation'], ['spaces', 'navSpaces'], ['settings', 'navSettings']]
 
-    function HivePanel({ t, callRemote, openSession, startConsult, discuss, statusStore, handoffUnclaimed, prepareDraft, continueInspection, entryClicks }) {
+    function HivePanel({ t, callRemote, openSession, startConsult, discuss, statusStore, handoffUnclaimed, prepareDraft, continueInspection, entryClicks, startModelDraft, copyModelDraft }) {
       const [tab, setTab] = useState('board')
       // undefined = loading, null = failed (board opens), object = onboarding payload.
       const [onboarding, setOnboarding] = useState(undefined)
@@ -5712,7 +5854,7 @@ window.__ModuleLoader__.load({
                       : tab === 'inspections' ? h(InspectionHistoryPage, { t, callRemote, openSession, continueInspection })
                       : tab === 'automation' ? h(AutomationPage, { t, callRemote })
                       : tab === 'spaces' ? h(SpacesPage, { t, callRemote, openSession, startConsult })
-                      : h(SettingsPage, { t, callRemote })),
+                      : h(SettingsPage, { t, callRemote, startModelDraft, copyModelDraft })),
                   wizardVisible && wizardMinimized
                     ? h('div', { className: 'hive-wizard-chip' },
                         h('button', { type: 'button', className: 'hive-btn hive-btn-primary', onClick: restoreWizard }, t('wizResume')))
@@ -5751,6 +5893,13 @@ window.__ModuleLoader__.load({
           const nav = ctx.get('uiWorkspace')
           if (nav?.openSession) return nav.openSession(sessionId)
         }
+        const startModelDraft = (workspaceId, prompt) => {
+          const nav = ctx.get('uiWorkspace')
+          if (!nav?.startSession) return false
+          nav.startSession(workspaceId, { prompt, whenDraftExists: 'keep' })
+          return true
+        }
+        const copyModelDraft = text => navigator.clipboard.writeText(text)
         const startConsult = (workspaceId, repoName) => {
           const nav = ctx.get('uiWorkspace')
           if (!nav?.startSession) return
@@ -5920,7 +6069,7 @@ window.__ModuleLoader__.load({
           ctx.effect(() => ctx.on('connection/reset', () => statusStore.kick()), 'ghost-hive: refresh on reconnect')
         }
         ctx.effect(() => ctx.slots.inject('main', () => ctx.slots.register({
-          name: 'main', key: PANEL_ID, locale: NS, inject: () => ({ t, callRemote, openSession, startConsult, discuss: discussWithManager, statusStore, handoffUnclaimed, prepareDraft, continueInspection, entryClicks }),
+          name: 'main', key: PANEL_ID, locale: NS, inject: () => ({ t, callRemote, openSession, startConsult, discuss: discussWithManager, statusStore, handoffUnclaimed, prepareDraft, continueInspection, entryClicks, startModelDraft, copyModelDraft }),
         }, HivePanel)), 'ghost-hive: main panel')
         ctx.effect(() => ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
           name: 'sidebar.panellist', id: PANEL_ID, order: 20, label: () => t('panel'), locale: NS,
