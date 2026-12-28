@@ -978,6 +978,26 @@ window.__ModuleLoader__.load({
         modelSettingsDraftBoundary: '请在所选工作区的主会话中核对并发送。已有草稿会保留，可复制指令手动粘贴。',
         modelSettingsStaleModel: '所选或预选的模型不在当前宿主可用目录中，未生成草稿；请重新选择可用模型。',
         modelSettingsStaleEffort: '预选推理强度不被当前模型支持，草稿已改用模型默认强度；可按需重选。',
+        serviceModelsTitle: '监督与独立诊断模型',
+        serviceModelsHelp: '独立于上方五角色与授权辅助模型；未配置时不会自动选择或相互借用。保存后写入 models.json 并立即生效，无需重启。',
+        serviceModelSupervisionTitle: '监督巡检模型',
+        serviceModelSupervisionDesc: '用于周期/立即巡检与报告摘要；全局开关关闭时不发起巡检。',
+        serviceModelDiagnosisTitle: '独立诊断模型（Sol）',
+        serviceModelDiagnosisDesc: '仅用于复杂偏差或纠偏无效时的只读独立诊断；不会借用监督模型。',
+        serviceModelChoose: '未选择（不自动选择）',
+        serviceModelSave: '保存并生效',
+        serviceModelSaving: '保存中…',
+        serviceModelClear: '清除已保存配置',
+        serviceModelSourceSaved: '已保存（持久）',
+        serviceModelSourceConfig: '宿主配置',
+        serviceModelSourceNone: '未配置',
+        serviceModelDisabledBadge: '开关已关闭',
+        serviceModelMissingBadge: '不在当前目录',
+        serviceModelCurrentLabel: '当前生效',
+        serviceModelSavedReceipt: '{label}已保存并生效：{model}',
+        serviceModelClearedReceipt: '{label}已清除已保存配置，当前状态：{model}',
+        serviceModelSaveFailed: '保存{label}失败：{error}',
+        serviceModelCatalogUnavailable: '宿主模型目录暂不可用，无法选择模型；已保存配置继续保留。',
         navInspections: '巡检结果',
         inspTitle: '巡检结果',
         inspSubtitle: '跨空间核实监督巡检：每个空间独立保留最近 1000 条结果，第 1001 条只淘汰本空间最早记录；摘要淘汰不会删除或改写原生监督会话，原始历史仍从宿主原生会话按需读取。',
@@ -1129,7 +1149,12 @@ window.__ModuleLoader__.load({
         inspTargetsEmpty: '当前可见空间没有受管巡检目标。',
         inspTargetActiveLabel: '巡检中可用',
         inspTargetPausedLabel: '已暂停巡检',
+        inspTargetUnavailableLabel: '暂不可巡检',
         inspTargetRunningLabel: '检查进行中',
+        inspTargetsNotConfigured: '监督模型未配置：当前没有巡检中可用的目标（0）。请在「设置 → 角色模型 → 监督与独立诊断模型」中选择并保存。',
+        inspReasonNotConfigured: '未配置监督模型',
+        inspReasonGlobalOff: '监督开关已关闭',
+        inspReasonOverallPaused: '全局已暂停',
         inspPause: '暂停巡检',
         inspResume: '恢复巡检',
         inspCheckNow: '立即巡检',
@@ -1952,6 +1977,26 @@ window.__ModuleLoader__.load({
         modelSettingsDraftBoundary: 'This only builds a command draft and never writes settings directly. Sending it in a native session is still checked against current user authorization.',
         modelSettingsStaleModel: 'The selected or prefilled model is not in the current host catalog. No draft was generated; choose an available model.',
         modelSettingsStaleEffort: 'The prefilled reasoning effort is not offered by the current model. The draft uses the model default effort; pick another effort if needed.',
+        serviceModelsTitle: 'Supervision & diagnosis models',
+        serviceModelsHelp: 'Independent from the five role models above and authorization helpers. Nothing is auto-selected or borrowed when unconfigured. Saving writes models.json and takes effect immediately without restart.',
+        serviceModelSupervisionTitle: 'Supervision patrol model',
+        serviceModelSupervisionDesc: 'Used for scheduled/immediate patrols and report summaries. No patrol runs while the global switch is off.',
+        serviceModelDiagnosisTitle: 'Independent diagnosis model (Sol)',
+        serviceModelDiagnosisDesc: 'Used only for read-only diagnosis on complex or ineffective deviations. Never borrows the supervision model.',
+        serviceModelChoose: 'Unselected (no auto-select)',
+        serviceModelSave: 'Save & apply',
+        serviceModelSaving: 'Saving…',
+        serviceModelClear: 'Clear saved choice',
+        serviceModelSourceSaved: 'Saved (persistent)',
+        serviceModelSourceConfig: 'Host config',
+        serviceModelSourceNone: 'Not configured',
+        serviceModelDisabledBadge: 'Switch off',
+        serviceModelMissingBadge: 'Not in catalog',
+        serviceModelCurrentLabel: 'Effective',
+        serviceModelSavedReceipt: '{label} saved and active: {model}',
+        serviceModelClearedReceipt: '{label} saved choice cleared. Current: {model}',
+        serviceModelSaveFailed: 'Failed to save {label}: {error}',
+        serviceModelCatalogUnavailable: 'The host model catalog is unavailable; saved choices are preserved.',
         navInspections: 'Inspections',
         inspTitle: 'Inspection results',
         inspSubtitle: 'Verified supervision patrols across spaces. Each space independently keeps its latest 1000 results; the 1001st evicts only its own earliest record. Evicting a summary never deletes or rewrites a native supervision session, and original history is read on demand from the Host.',
@@ -2103,7 +2148,12 @@ window.__ModuleLoader__.load({
         inspTargetsEmpty: 'No managed patrol targets exist in the currently visible spaces.',
         inspTargetActiveLabel: 'Patrol available',
         inspTargetPausedLabel: 'Patrol paused',
+        inspTargetUnavailableLabel: 'Unavailable for patrol',
         inspTargetRunningLabel: 'Check in progress',
+        inspTargetsNotConfigured: 'Supervision model is not configured: 0 targets are available for patrol. Choose and save one in Settings → Role models → Supervision & diagnosis models.',
+        inspReasonNotConfigured: 'Supervision model not configured',
+        inspReasonGlobalOff: 'Supervision switch off',
+        inspReasonOverallPaused: 'Globally paused',
         inspPause: 'Pause patrol',
         inspResume: 'Resume patrol',
         inspCheckNow: 'Inspect now',
@@ -6306,7 +6356,127 @@ window.__ModuleLoader__.load({
               feedback ? h('p', { role: 'status', className: 'hive-meta' }, t(feedback)) : null))) : null)
     }
 
+    const SERVICE_MODEL_META = [
+      { id: 'supervision', titleKey: 'serviceModelSupervisionTitle', descKey: 'serviceModelSupervisionDesc' },
+      { id: 'diagnosis', titleKey: 'serviceModelDiagnosisTitle', descKey: 'serviceModelDiagnosisDesc' },
+    ]
+
+    function ServiceModelsSection({ t, payload, callRemote, onSaved }) {
+      const [drafts, setDrafts] = useState({})
+      const [busyId, setBusyId] = useState(null)
+      const [feedback, setFeedback] = useState({})
+      const catalog = Array.isArray(payload?.catalog) ? payload.catalog : []
+      const services = payload?.serviceModels && typeof payload.serviceModels === 'object' ? payload.serviceModels : null
+      const routeOf = selection => selection?.provider && selection?.model ? `${selection.provider}/${selection.model}` : ''
+      const sourceBadge = entry => {
+        if (entry?.source === 'saved') return ['hive-badge-ok', 'serviceModelSourceSaved']
+        if (entry?.source === 'config') return ['hive-badge-info', 'serviceModelSourceConfig']
+        return ['hive-badge-muted', 'serviceModelSourceNone']
+      }
+      const saveService = async (meta, selection) => {
+        if (busyId !== null || typeof callRemote !== 'function') return
+        const label = t(meta.titleKey)
+        setBusyId(meta.id)
+        setFeedback(prev => ({ ...prev, [meta.id]: null }))
+        try {
+          const result = await callRemote('setServiceModel', { input: { service: meta.id, selection } })
+          const modelText = result?.effective?.selection ? routeOf(result.effective.selection) : t('serviceModelSourceNone')
+          setDrafts(prev => {
+            const next = { ...prev }
+            delete next[meta.id]
+            return next
+          })
+          setFeedback(prev => ({
+            ...prev,
+            [meta.id]: {
+              tone: 'ok',
+              text: t(selection === null ? 'serviceModelClearedReceipt' : 'serviceModelSavedReceipt')
+                .replace('{label}', label)
+                .replace('{model}', modelText),
+            },
+          }))
+          if (typeof onSaved === 'function') onSaved(result)
+        } catch (error) {
+          setFeedback(prev => ({
+            ...prev,
+            [meta.id]: {
+              tone: 'error',
+              text: t('serviceModelSaveFailed')
+                .replace('{label}', label)
+                .replace('{error}', String(error?.message ?? error)),
+            },
+          }))
+        } finally {
+          setBusyId(null)
+        }
+      }
+      return h('section', { className: 'hive-card', 'data-service-models': 'true', style: { marginTop: 14 } },
+        h('h3', { className: 'hive-card-title' }, t('serviceModelsTitle')),
+        h('p', { className: 'hive-card-desc' }, t('serviceModelsHelp')),
+        payload === undefined ? h('p', { role: 'status' }, t('wizLoading')) : null,
+        payload === null ? h('p', { role: 'status' }, t('modelSettingsLoadFailed')) : null,
+        payload && !catalog.length ? h('p', { className: 'hive-roles-warning', role: 'status' }, t('serviceModelCatalogUnavailable')) : null,
+        payload ? h('div', { className: 'hive-service-models-grid' },
+          SERVICE_MODEL_META.map(meta => {
+            const entry = services?.[meta.id] ?? { id: meta.id, configured: false, selection: null, source: 'none', saved: null, inCatalog: null, enabled: true }
+            const currentRoute = routeOf(entry.selection)
+            const savedRoute = routeOf(entry.saved)
+            const draftRoute = Object.prototype.hasOwnProperty.call(drafts, meta.id) ? drafts[meta.id] : currentRoute
+            const chosenModel = catalog.find(item => `${item.provider}/${item.id}` === draftRoute) ?? null
+            const [badgeCls, badgeKey] = sourceBadge(entry)
+            const note = feedback[meta.id] ?? null
+            const isBusy = busyId === meta.id
+            const canSave = Boolean(chosenModel) && !isBusy && busyId === null && draftRoute !== savedRoute
+            return h('div', { key: meta.id, className: 'hive-service-model-card', 'data-service-model': meta.id },
+              h('div', { className: 'hive-roles-card-top' },
+                h('h4', { className: 'hive-roles-heading' }, t(meta.titleKey)),
+                h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap' } },
+                  h('span', { className: 'hive-badge ' + badgeCls }, t(badgeKey)),
+                  entry.enabled === false ? h('span', { className: 'hive-badge hive-badge-warn' }, t('serviceModelDisabledBadge')) : null,
+                  entry.inCatalog === false ? h('span', { className: 'hive-badge hive-badge-danger' }, t('serviceModelMissingBadge')) : null)),
+              h('p', { className: 'hive-roles-hint' }, t(meta.descKey)),
+              h('div', { className: 'hive-roles-model', 'data-service-current': meta.id }, `${t('serviceModelCurrentLabel')}：${currentRoute || t('serviceModelSourceNone')}`),
+              h('div', { className: 'hive-field' },
+                h('label', { className: 'hive-label', htmlFor: `serviceModelSelect-${meta.id}` }, t('modelSettingsModel')),
+                h('select', {
+                  id: `serviceModelSelect-${meta.id}`,
+                  className: 'hive-select',
+                  disabled: busyId !== null || !catalog.length,
+                  value: chosenModel ? draftRoute : '',
+                  onChange: e => {
+                    const value = e.target.value
+                    setFeedback(prev => ({ ...prev, [meta.id]: null }))
+                    setDrafts(prev => ({ ...prev, [meta.id]: value }))
+                  },
+                },
+                  h('option', { value: '' }, t('serviceModelChoose')),
+                  ...catalog.map(item => {
+                    const id = `${item.provider}/${item.id}`
+                    return h('option', { key: id, value: id }, item.name && item.name !== item.id ? `${item.name} (${id})` : id)
+                  }))),
+              entry.inCatalog === false && currentRoute ? h('p', { className: 'hive-roles-warning', role: 'status' }, t('modelSettingsStaleModel')) : null,
+              h('div', { className: 'hive-owner-actions', style: { marginTop: 4 } },
+                h('button', {
+                  id: `serviceModelSave-${meta.id}`,
+                  type: 'button',
+                  className: 'hive-btn hive-btn-primary',
+                  disabled: !canSave,
+                  onClick: () => saveService(meta, { provider: chosenModel.provider, model: chosenModel.id }),
+                }, isBusy ? t('serviceModelSaving') : t('serviceModelSave')),
+                entry.saved ? h('button', {
+                  id: `serviceModelClear-${meta.id}`,
+                  type: 'button',
+                  className: 'hive-btn',
+                  disabled: busyId !== null,
+                  onClick: () => saveService(meta, null),
+                }, t('serviceModelClear')) : null),
+              note ? h('p', { className: note.tone === 'error' ? 'hive-error' : 'hive-notice', role: note.tone === 'error' ? 'alert' : 'status', 'data-service-feedback': meta.id, style: { margin: 0 } }, note.text) : null)
+          })) : null)
+    }
+
     const ROLES_CSS = [
+      '.hive-page .hive-service-models-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 12px; margin-top: 12px; }',
+      '.hive-page .hive-service-model-card { display: flex; flex-direction: column; gap: 10px; min-width: 0; padding: 12px; border-radius: 10px; border: 1px solid var(--dsw-alias-border-l3); background: var(--dsw-alias-bg-layer-2); }',
       '.hive-page .hive-roles-scope-bar { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px; margin-bottom: 16px; }',
       '.hive-page .hive-roles-overview { display: flex; flex-direction: column; gap: 10px; margin-bottom: 18px; }',
       '.hive-page .hive-roles-toolbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }',
@@ -6397,7 +6567,18 @@ window.__ModuleLoader__.load({
           groups.map(([id, key]) => h('button', { key: id, type: 'button', 'aria-pressed': section === id,
             'aria-controls': `hive-settings-${id}`, onClick: () => setSection(id) }, t(key)))),
         h('div', groupProps('roles'),
-          h(ModelSettingsSection, { t, payload: modelPayload, startModelDraft, copyModelDraft })),
+          h(ModelSettingsSection, { t, payload: modelPayload, startModelDraft, copyModelDraft }),
+          h(ServiceModelsSection, {
+            t, payload: modelPayload, callRemote,
+            onSaved: next => {
+              if (next && typeof next === 'object') {
+                setModelPayload(prev => prev && typeof prev === 'object'
+                  ? { ...prev, ...(next.serviceModels ? { serviceModels: next.serviceModels } : {}), ...(next.supervision ? { supervision: next.supervision } : {}), ...(next.catalog ? { catalog: next.catalog } : {}) }
+                  : prev)
+              }
+              setRefresh(n => n + 1)
+            },
+          })),
         h('div', groupProps('scheduling'),
           h('p', { className: 'hive-subtitle' }, t('settingsSubtitle')),
           h(SchedulingSettings, { t, callRemote, refresh })),
@@ -6963,11 +7144,19 @@ window.__ModuleLoader__.load({
       const spaces = Array.isArray(snapshot?.spaces) ? snapshot.spaces : []
       const records = Array.isArray(snapshot?.records) ? snapshot.records : []
       const targetRows = Array.isArray(targets?.targets) ? targets.targets : []
-      const activeTargetCount = targetRows.filter(target => !target.paused).length
-      const pausedTargetCount = targetRows.length - activeTargetCount
+      const supervisionNotConfigured = targets?.settings?.configured === false
+      const activeTargetCount = targetRows.filter(target => !target.paused && target.checkable === true).length
+      const pausedTargetCount = targetRows.filter(target => target.paused === true).length
+      const unavailableTargetCount = targetRows.length - activeTargetCount - pausedTargetCount
+      const targetReasonLabel = reason => ({
+        'not-configured': t('inspReasonNotConfigured'),
+        'global-switch-off': t('inspReasonGlobalOff'),
+        'overall-paused': t('inspReasonOverallPaused'),
+      }[reason] ?? reason)
       const filteredTargets = targetRows.filter(target => {
-        if (targetFilter === 'active' && target.paused) return false
+        if (targetFilter === 'active' && (target.paused || target.checkable !== true)) return false
         if (targetFilter === 'paused' && !target.paused) return false
+        if (targetFilter === 'unavailable' && (target.paused || target.checkable === true)) return false
         return matchesPagesQuery(targetQuery, [target.issueKey, target.spaceName, target.reason, target.state])
       })
       const resetTargetFilters = () => { setTargetQuery(''); setTargetFilter('all') }
@@ -7000,10 +7189,16 @@ window.__ModuleLoader__.load({
           targetsLoading && targets === null ? h('p', { className: 'hive-hint', role: 'status', 'aria-live': 'polite', style: { margin: 0 } }, t('inspTargetsLoading')) : null,
           targets && targets.available === false ? h('p', { className: 'hive-hint', role: 'status', style: { margin: 0 } }, t('inspTargetsUnavailable')) : null,
           targets && targets.available !== false && !targetsLoading && targetRows.length === 0 ? h('p', { className: 'hive-hint', role: 'status', style: { margin: 0 } }, t('inspTargetsEmpty')) : null,
+          supervisionNotConfigured ? h('p', { className: 'hive-warn-box', role: 'status', 'data-supervision-unconfigured': 'true', style: { margin: 0 } }, t('inspTargetsNotConfigured')) : null,
           targetRows.length > 0
             ? h('div', { className: 'hive-pages-target-tools' },
                 h('div', { className: 'hive-pages-segments', role: 'group', 'aria-label': t('inspTargetsFilterLabel') },
-                  [['all', t('filterAll') + ' (' + targetRows.length + ')'], ['active', t('inspTargetActiveLabel') + ' (' + activeTargetCount + ')'], ['paused', t('inspTargetPausedLabel') + ' (' + pausedTargetCount + ')']].map(([id, label]) =>
+                  [
+                    ['all', t('filterAll') + ' (' + targetRows.length + ')'],
+                    ['active', t('inspTargetActiveLabel') + ' (' + activeTargetCount + ')'],
+                    ['paused', t('inspTargetPausedLabel') + ' (' + pausedTargetCount + ')'],
+                    ...(unavailableTargetCount > 0 ? [['unavailable', t('inspTargetUnavailableLabel') + ' (' + unavailableTargetCount + ')']] : []),
+                  ].map(([id, label]) =>
                     h('button', { key: id, type: 'button', className: 'hive-btn hive-btn-sm' + (targetFilter === id ? ' hive-btn-primary' : ''), 'aria-pressed': targetFilter === id, onClick: () => setTargetFilter(id) }, label))),
                 h('div', { className: 'hive-pages-field hive-pages-target-search' },
                   h('label', { className: 'hive-visually-hidden', htmlFor: 'hive-pages-target-search' }, t('inspTargetsSearchLabel')),
@@ -7014,7 +7209,7 @@ window.__ModuleLoader__.load({
           filteredTargets.length > 0
             ? h('ul', { className: 'hive-insp-targets' }, filteredTargets.map(target => {
                 const targetState = target.paused ? 'paused' : target.inFlight ? 'in-flight' : (target.checkable ? 'active' : (target.reason ?? target.state ?? 'waiting'))
-                const targetLabel = target.paused ? t('inspTargetPausedLabel') : target.inFlight ? t('inspTargetRunningLabel') : (target.checkable ? t('inspTargetActiveLabel') : (target.reason ?? target.state ?? statusLabel(target.status)))
+                const targetLabel = target.paused ? t('inspTargetPausedLabel') : target.inFlight ? t('inspTargetRunningLabel') : (target.checkable ? t('inspTargetActiveLabel') : (targetReasonLabel(target.reason) ?? target.state ?? statusLabel(target.status)))
                 const working = targetBusy === target.issueKey
                 return h('li', { key: target.issueKey, className: 'hive-insp-target', 'data-target-issue': target.issueKey, 'data-target-paused': target.paused ? 'true' : 'false' },
                   h('div', { className: 'hive-insp-target-main' },
@@ -7318,7 +7513,7 @@ window.__ModuleLoader__.load({
         const tStats = ctx.locale.bind(STATS_NS)
         const callRemote = async (method, args) => {
           const result = await ctx.connection.rpc.call('/api', 'hive/' + method, { args })
-          if (result?.ok && (method === 'newManagerChat' || method === 'managerChat' || method === 'changeScheduling')) statusStore.kick()
+          if (result?.ok && (method === 'newManagerChat' || method === 'managerChat' || method === 'changeScheduling' || method === 'setServiceModel')) statusStore.kick()
           if (!result?.ok) {
             const err = new Error(result?.error?.message ?? 'hive/' + method + ' failed')
             err.code = result?.error?.code

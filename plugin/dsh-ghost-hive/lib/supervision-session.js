@@ -265,8 +265,13 @@ export function createSupervisionSessionService({ stateDir, services, store = nu
   const iso = () => new Date(now()).toISOString()
   const signalFor = ms => typeof AbortSignal?.timeout === 'function' ? AbortSignal.timeout(ms) : new AbortController().signal
   const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
-  const selectedProvider = typeof selection?.provider === 'string' ? selection.provider : ''
-  const selectedModel = typeof selection?.model === 'string' ? selection.model : ''
+  const resolveSelection = () => {
+    const current = typeof selection === 'function' ? selection() : selection
+    return {
+      provider: typeof current?.provider === 'string' ? current.provider.trim() : '',
+      model: typeof current?.model === 'string' ? current.model.trim() : '',
+    }
+  }
 
   function persist(mutator) {
     const next = relationStore.load()
@@ -325,6 +330,7 @@ export function createSupervisionSessionService({ stateDir, services, store = nu
   async function observeTarget(targetInput, options = {}) {
     const target = targetInput ?? {}
     const at = iso()
+    const { provider: selectedProvider, model: selectedModel } = resolveSelection()
     if (typeof target.id !== 'string' || target.id === '' || typeof target.role !== 'string' || target.role === '') return { status: 'unavailable', reason: 'target-identity-missing', at }
     // #116 covers the formal Hive roles only. Temporary diagnosticians,
     // supervisors themselves, internal subagents and ordinary sessions never

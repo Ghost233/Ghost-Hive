@@ -16,7 +16,7 @@ import { openOwnerArrangementStore } from './lib/owner/arrangement-store.js'
 import { executeOwnerArrange, executeOwnerReviewAdvice, executeExecutorSuggestAdjustment, executeManagerSummaryResults, ownerArrangementSummaryForProgress, renderOwnerArrangementResult } from './lib/owner/arrangement-service.js'
 import { continueManagedIssue } from './lib/board-control.js'
 import { analyzeManagerContinueIntent, summarizeExecutionGate, renderExecutionGateSummary } from './lib/manager-control.js'
-import { openModelSettings, readModelCatalog, validateRoleSelection, normalizeSelection, formatSelection, ROLES } from './lib/model-settings.js'
+import { openModelSettings, readModelCatalog, validateRoleSelection, normalizeSelection, formatSelection, resolveServiceSelection, ROLES } from './lib/model-settings.js'
 import { openOnboardingStore } from './lib/onboarding.js'
 import { openIterationStore } from './lib/iteration-store.js'
 import { openIntegrationMergeStore } from './lib/integration-merge-store.js'
@@ -1745,7 +1745,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       if (current()) await resumePendingAdjudications()
       if (current()) await resumePendingReviews()
       if (current()) await capacity.capacityService?.resumeManaged(undefined, missingEvidence({
-        executionStore, reviewStore, adjudicationStore, intakeStore, taskReturn, selection: supervisionConfigResolved,
+        executionStore, reviewStore, adjudicationStore, intakeStore, taskReturn, selection: currentSupervisionSelection(),
         verifyRole: async (review, row, events) => {
           if (row.kind === 'review') assertNativeReviewContextBound({ reviewStore, record: review, reviewerSessionId: row.sessionId, events })
           const candidate = await readCandidate({ exec: execFileAsync, worktreePath: review.worktreePath })
@@ -1828,6 +1828,10 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   const supervisionConfigResolved = resolveSupervisionConfig(config)
   // #118: independent Sol diagnosis selection; never borrowed from the supervisor or ordinary Agent default.
   const diagnosisConfigResolved = resolveDiagnosisConfig(config)
+  // Effective service selections: persisted user choice in models.json wins over explicit host config; never auto-selected.
+  const currentSupervisionSelection = () => resolveServiceSelection({ modelSettings, service: 'supervision', hostConfig: supervisionConfigResolved }).selection ?? { provider: '', model: '' }
+  const currentDiagnosisSelection = () => resolveServiceSelection({ modelSettings, service: 'diagnosis', hostConfig: diagnosisConfigResolved }).selection ?? { provider: '', model: '' }
+  const initialSupervisionSelection = currentSupervisionSelection()
   // Native read-only supervisor sessions: reuse one own session per target
   // identity/directory, inspect the managed worktree with read tools, and
   // compact only that supervisor Agent after a completed turn. The normal
@@ -1835,7 +1839,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   // back to the ordinary Agent default or a direct LLM stream.
   const supervisionSessions = createSupervisionSessionService({
     stateDir,
-    selection: { provider: supervisionConfigResolved.provider, model: supervisionConfigResolved.model },
+    selection: currentSupervisionSelection,
     timeoutMs: supervisionConfigResolved.timeoutMs ?? 180_000,
     services: () => ({
       sessionController: svc('sessionController'), sessions: svc('sessions'), agents: svc('agents'),
@@ -1853,7 +1857,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     worktreeStore,
     reviewStore,
     spaces: store,
-    selection: { provider: diagnosisConfigResolved.provider, model: diagnosisConfigResolved.model },
+    selection: currentDiagnosisSelection,
     timeoutMs: diagnosisConfigResolved.timeoutMs ?? 180_000,
     isPaused: supervisionPaused,
     nativeServices: () => ({
@@ -1895,8 +1899,8 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     spaces: store,
     config: {
       enabled: supervisionConfigResolved.enabled,
-      provider: supervisionConfigResolved.provider,
-      model: supervisionConfigResolved.model,
+      provider: initialSupervisionSelection.provider,
+      model: initialSupervisionSelection.model,
       timeoutMs: supervisionConfigResolved.timeoutMs,
       fallbackIntervalMs: supervisionConfigResolved.fallbackIntervalMs,
       concurrency: supervisionConfigResolved.concurrency,
@@ -1912,11 +1916,9 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   // supervision model selection (same provider config, no URL or credential here)
   // and never falls back to another or paid model.
   const reportConfig = {
-    provider: supervisionConfigResolved.provider,
-    model: supervisionConfigResolved.model,
     timeoutMs: supervisionConfigResolved.timeoutMs ?? 60_000,
   }
-  const reportSelection = () => ({ provider: reportConfig.provider, model: reportConfig.model })
+  const reportSelection = () => currentSupervisionSelection()
   // T52b optional periodic reports: default OFF everywhere. The slow unref'd timer
   // only drives cheap due checks; with no enabled space a tick is a pure no-op
   // (no model call, no delivery, no proactive trigger), and disposing clears it.
@@ -2393,6 +2395,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     store, workspaceRegistry: ctx.workspaceRegistry ?? svc('workspaceRegistry'), intakeStore, executionStore,
     capacityService: capacity.capacityService, onboardingStore, modelSettings, reminders, eventNotifications, inboxReads, decisions, answerContinuation, lifecycleGate: lifecycle,
     supervisionConfig: { enabled: supervisionConfigResolved.enabled, provider: supervisionConfigResolved.provider, model: supervisionConfigResolved.model, timeoutMs: supervisionConfigResolved.timeoutMs },
+    diagnosisConfig: { provider: diagnosisConfigResolved.provider, model: diagnosisConfigResolved.model, timeoutMs: diagnosisConfigResolved.timeoutMs },
     supervisionEntries: () => supervision.entries(), supervision, diagnosis,
     candidateStore, mainSettleStore, executionPrStore, reviewStore, mergeStore, repoDescriptions, discovery, startAuthorizationStore,
     managerHandover, ownerHandover, managerHandoverStore, ownerHandoverStore, lifecycle, canActSpace: canActInSpace, queueAuthority: authorizeQueueAdjustment,

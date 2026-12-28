@@ -14,7 +14,7 @@ function loadSettings({ clipboard, nav, rpcCalls = [] } = {}) {
     capture(value) { settings = value },
   }
   assert.ok(source.includes(anchor))
-  vm.runInNewContext(source.replace(anchor, '    window.capture({ ModelSettingsSection, PANEL_DICTS, ROLES_CSS })\n' + anchor), { window, navigator: { clipboard } })
+  vm.runInNewContext(source.replace(anchor, '    window.capture({ ModelSettingsSection, ServiceModelsSection, PANEL_DICTS, ROLES_CSS })\n' + anchor), { window, navigator: { clipboard } })
   let cursor = 0
   const state = []
   const react = {
@@ -22,7 +22,7 @@ function loadSettings({ clipboard, nav, rpcCalls = [] } = {}) {
     useState(initial) {
       const index = cursor++
       if (!(index in state)) state[index] = typeof initial === 'function' ? initial() : initial
-      return [state[index], value => { state[index] = value }]
+      return [state[index], value => { state[index] = typeof value === 'function' ? value(state[index]) : value }]
     },
     useEffect() {},
     useCallback: fn => fn,
@@ -42,7 +42,8 @@ function loadSettings({ clipboard, nav, rpcCalls = [] } = {}) {
     get: key => key === 'uiWorkspace' ? nav : undefined,
   })
   const main = registered.find(({ slot }) => slot.name === 'main')
-  return { render, main, dicts: settings.PANEL_DICTS, rolesCss: settings.ROLES_CSS }
+  const renderService = props => { cursor = 0; return settings.ServiceModelsSection(props) }
+  return { render, renderService, main, dicts: settings.PANEL_DICTS, rolesCss: settings.ROLES_CSS }
 }
 
 function find(node, predicate) {
@@ -278,4 +279,78 @@ test('stale prefilled model or unsupported effort never produces an invalid comm
   assert.equal(get('modelSettingsModel').props.value, 'mock/alpha')
   assert.equal(get('modelSettingsEffort').props.value, '')
   assert.equal(get('modelSettingsDraft').props.value, '角色 执行 · 范围 全局 · 模型 mock/alpha')
+})
+
+test('ServiceModelsSection never auto-selects, saves/clears independently, and reports errors clearly', async () => {
+  const { renderService, dicts } = loadSettings()
+  const t = key => dicts.zh[key] ?? key
+  const rpcCalls = []
+  let nextError = null
+  const callRemote = async (method, args) => {
+    rpcCalls.push({ method, args })
+    if (nextError) throw nextError
+    if (args.input.selection === null) {
+      return {
+        ok: true,
+        service: args.input.service,
+        effective: { id: args.input.service, configured: false, selection: null, source: 'none', saved: null, inCatalog: null },
+      }
+    }
+    return {
+      ok: true,
+      service: args.input.service,
+      effective: { id: args.input.service, configured: true, selection: args.input.selection, source: 'saved', saved: args.input.selection, inCatalog: true },
+    }
+  }
+  const savedEvents = []
+  const basePayload = {
+    catalog: [
+      { provider: 'mock', id: 'codex/luna', name: 'Luna' },
+      { provider: 'mock', id: 'codex/sol', name: 'Sol' },
+    ],
+    serviceModels: {
+      supervision: { id: 'supervision', configured: false, selection: null, source: 'none', saved: null, inCatalog: null, enabled: true },
+      diagnosis: { id: 'diagnosis', configured: true, selection: { provider: 'mock', model: 'removed' }, source: 'saved', saved: { provider: 'mock', model: 'removed' }, inCatalog: false, enabled: true },
+    },
+  }
+  const props = { t, payload: basePayload, callRemote, onSaved: result => savedEvents.push(result) }
+  const get = id => find(renderService(props), node => node.props?.id === id)
+
+  // Unconfigured supervision does not auto-select and keeps Save disabled.
+  assert.equal(get('serviceModelSelect-supervision').props.value, '')
+  assert.equal(get('serviceModelSave-supervision').props.disabled, true)
+  assert.equal(get('serviceModelClear-supervision'), null)
+  // Stale diagnosis model warns and stays clearable without falling back to supervision.
+  assert.equal(get('serviceModelSelect-diagnosis').props.value, '')
+  assert.ok(textOf(renderService(props)).includes('不在当前目录'))
+  assert.ok(get('serviceModelClear-diagnosis'))
+
+  // Select supervision model and save.
+  get('serviceModelSelect-supervision').props.onChange({ target: { value: 'mock/codex/luna' } })
+  assert.equal(get('serviceModelSave-supervision').props.disabled, false)
+  await get('serviceModelSave-supervision').props.onClick()
+  assert.deepEqual(JSON.parse(JSON.stringify(rpcCalls[0])), { method: 'setServiceModel', args: { input: { service: 'supervision', selection: { provider: 'mock', model: 'codex/luna' } } } })
+  assert.equal(savedEvents.length, 1)
+  assert.match(textOf(find(renderService(props), node => node.props?.['data-service-feedback'] === 'supervision')), /已保存并生效：mock\/codex\/luna/)
+
+  // Error from RPC surfaces as alert without claiming success.
+  nextError = new Error('模型不可用')
+  get('serviceModelSelect-diagnosis').props.onChange({ target: { value: 'mock/codex/sol' } })
+  await get('serviceModelSave-diagnosis').props.onClick()
+  const diagFeedback = find(renderService(props), node => node.props?.['data-service-feedback'] === 'diagnosis')
+  assert.equal(diagFeedback.props.role, 'alert')
+  assert.match(textOf(diagFeedback), /模型不可用/)
+
+  // Clear saved diagnosis choice.
+  nextError = null
+  await get('serviceModelClear-diagnosis').props.onClick()
+  assert.deepEqual(JSON.parse(JSON.stringify(rpcCalls.at(-1))), { method: 'setServiceModel', args: { input: { service: 'diagnosis', selection: null } } })
+  assert.match(textOf(find(renderService(props), node => node.props?.['data-service-feedback'] === 'diagnosis')), /已清除已保存配置/)
+
+  // Empty catalog disables selection and save.
+  const emptyProps = { t, payload: { catalog: [], serviceModels: basePayload.serviceModels }, callRemote }
+  const emptyTree = renderService(emptyProps)
+  assert.equal(find(emptyTree, node => node.props?.id === 'serviceModelSelect-supervision').props.disabled, true)
+  assert.equal(find(emptyTree, node => node.props?.id === 'serviceModelSave-supervision').props.disabled, true)
+  assert.match(textOf(emptyTree), /宿主模型目录暂不可用/)
 })

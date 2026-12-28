@@ -11,7 +11,7 @@ import { assertWorkspaceRoot, inspectRepository, validateDevBranch } from './ins
 import { SPACE_COLORS, SPACE_ICONS, spaceLifecycleOf } from './store.js'
 import { boardQueueOf, buildBoardSnapshot, BOARD_SUPERVISION_UNAVAILABLE } from './board.js'
 import { stopManagedIssue, continueManagedIssue } from './board-control.js'
-import { readModelCatalog } from './model-settings.js'
+import { readModelCatalog, normalizeSelection, validateRoleSelection, resolveServiceSelection, SERVICE_MODELS } from './model-settings.js'
 import { buildTaskDetail } from './task-detail.js'
 import { buildInboxSnapshot, buildDeliveryInbox, ruleDeliveryView } from './inbox.js'
 import { resolveSpaceManagerTarget } from './reminders.js'
@@ -418,6 +418,30 @@ function supervisionInfoOf(service) {
   return { status: BOARD_SUPERVISION_UNAVAILABLE, label: '未接入', reason: 'no-production-service', detail: '生产监督服务未接入' }
 }
 
+function serviceHostConfigOf(service, serviceId) {
+  if (serviceId === 'supervision') return service?.supervisionConfig ?? null
+  if (serviceId === 'diagnosis') return service?.diagnosisConfig ?? null
+  return null
+}
+
+function resolveServiceModelsOf(service, catalog = null) {
+  const out = {}
+  for (const item of SERVICE_MODELS) {
+    const resolved = resolveServiceSelection({
+      modelSettings: service?.modelSettings ?? null,
+      service: item.id,
+      hostConfig: serviceHostConfigOf(service, item.id),
+      catalog,
+    })
+    out[item.id] = {
+      ...resolved,
+      label: item.label,
+      enabled: item.id === 'supervision' ? service?.supervisionConfig?.enabled !== false : true,
+    }
+  }
+  return out
+}
+
 function nativeServicesOf(service) {
   const ctx = service.ctx
   const get = name => (typeof ctx?.get === 'function' ? ctx.get(name) : ctx?.[name])
@@ -445,7 +469,7 @@ function answerContinuationOf(service) {
 export class HiveRemoteService extends TypertRemoteService {
   static inject = ['workspaceRegistry']
 
-  constructor(ctx, { store, workspaceRegistry, intakeStore = null, executionStore = null, capacityService = null, onboardingStore = null, modelSettings = null, supervisionConfig = null, reminders = null, eventNotifications = null, supervisionEntries = null, supervision = null, diagnosis = null, inboxReads = null, decisions = null, answerContinuation = null, lifecycleGate = null, candidateStore = null, mainSettleStore = null, executionPrStore = null, reviewStore = null, mergeStore = null, repoDescriptions = null, discovery = null, startAuthorizationStore = null, managerHandover = null, ownerHandover = null, managerHandoverStore = null, ownerHandoverStore = null, lifecycle = null, canActSpace = null, queueAuthority = null, workRecordStore = null, exchange = null, coalesce = null, suggestions = null, scheduling = null }) {
+  constructor(ctx, { store, workspaceRegistry, intakeStore = null, executionStore = null, capacityService = null, onboardingStore = null, modelSettings = null, supervisionConfig = null, diagnosisConfig = null, reminders = null, eventNotifications = null, supervisionEntries = null, supervision = null, diagnosis = null, inboxReads = null, decisions = null, answerContinuation = null, lifecycleGate = null, candidateStore = null, mainSettleStore = null, executionPrStore = null, reviewStore = null, mergeStore = null, repoDescriptions = null, discovery = null, startAuthorizationStore = null, managerHandover = null, ownerHandover = null, managerHandoverStore = null, ownerHandoverStore = null, lifecycle = null, canActSpace = null, queueAuthority = null, workRecordStore = null, exchange = null, coalesce = null, suggestions = null, scheduling = null }) {
     super(ctx, SERVICE_KEY, { namespace: HIVE_REMOTE_NAMESPACE })
     this.managerCoordinator = managerHandover
     this.ownerCoordinator = ownerHandover
@@ -474,6 +498,7 @@ export class HiveRemoteService extends TypertRemoteService {
     this.reviewStore = reviewStore
     this.mergeStore = mergeStore
     this.supervisionConfig = supervisionConfig
+    this.diagnosisConfig = diagnosisConfig
     this.supervisionEntries = supervisionEntries
     this.supervision = supervision
     this.diagnosis = diagnosis
@@ -1576,9 +1601,54 @@ export class HiveRemoteService extends TypertRemoteService {
       return {
         state,
         models,
+        serviceModels: resolveServiceModelsOf(this, catalog),
         catalog,
         supervision: supervisionInfoOf(this),
         spaces,
+      }
+    } catch (error) { throw toRemoteError(error) }
+  }
+
+  /** Persist and immediately apply an independent supervision or diagnosis model choice. */
+  async setServiceModel(input, signal) {
+    try {
+      signal?.throwIfAborted()
+      if (!this.modelSettings || typeof this.modelSettings.setService !== 'function') {
+        const error = new Error('模型设置存储未接入，无法保存。')
+        error.code = 'model-settings-unavailable'
+        throw error
+      }
+      const request = input && typeof input === 'object' && !Array.isArray(input) ? input : {}
+      const service = typeof request.service === 'string' ? request.service.trim() : ''
+      const clearing = request.selection === null
+      let catalog = null
+      if (clearing) {
+        this.modelSettings.setService({ service, selection: null })
+        const llm = typeof this.ctx?.get === 'function' ? this.ctx.get('llm') : this.ctx?.llm
+        try { catalog = await readModelCatalog(llm) } catch { catalog = null }
+      } else {
+        const normalized = normalizeSelection(request.selection)
+        const llm = typeof this.ctx?.get === 'function' ? this.ctx.get('llm') : this.ctx?.llm
+        catalog = await readModelCatalog(llm)
+        validateRoleSelection(catalog, normalized)
+        this.modelSettings.setService({ service, selection: normalized })
+      }
+      const effective = resolveServiceSelection({
+        modelSettings: this.modelSettings,
+        service,
+        hostConfig: serviceHostConfigOf(this, service),
+        catalog,
+      })
+      if (service === 'supervision' && typeof this.supervision?.setSelection === 'function') {
+        this.supervision.setSelection(effective.selection ?? { provider: '', model: '' })
+      }
+      return {
+        ok: true,
+        service,
+        effective,
+        serviceModels: resolveServiceModelsOf(this, catalog),
+        supervision: supervisionInfoOf(this),
+        catalog,
       }
     } catch (error) { throw toRemoteError(error) }
   }
@@ -1641,16 +1711,23 @@ export class HiveRemoteService extends TypertRemoteService {
         }
       })
       let supervision
+      const effectiveSupervision = resolveServiceSelection({
+        modelSettings: this.modelSettings,
+        service: 'supervision',
+        hostConfig: this.supervisionConfig,
+        catalog,
+      }).selection
       if (this.supervisionConfig?.enabled === false) {
         supervision = { state: 'disabled', detail: '监督开关已显式关闭（enabled=false）' }
-      } else if (this.supervisionConfig?.provider && this.supervisionConfig?.model) {
-        const { provider, model, timeoutMs } = this.supervisionConfig
+      } else if (effectiveSupervision?.provider && effectiveSupervision?.model) {
+        const { provider, model } = effectiveSupervision
+        const timeoutMs = this.supervisionConfig?.timeoutMs
         const probe = await checkSupervisionModel(llm, { provider, model, timeoutMs })
         supervision = probe.ok
           ? { state: 'ok', detail: `监督模型 ${provider}/${model} 实时流式探测成功（返回示例：${probe.sample}）` }
           : { state: 'unavailable', detail: `监督模型 ${provider}/${model} 探测失败：${probe.error}` }
       } else {
-        supervision = { state: 'unavailable', detail: '未配置监督模型 provider/model（监督未接入或尚未配置）' }
+        supervision = { state: 'unavailable', detail: '未配置监督模型 provider/model；请在「设置 → 角色模型 → 监督与独立诊断模型」中选择并保存。' }
       }
       return buildCapabilityDiagnostics({
         checkedAt: new Date().toISOString(),
@@ -1750,7 +1827,7 @@ export class HiveRemoteService extends TypertRemoteService {
   }
 }
 
-const REMOTE_EXPORTS = ['inspectionHistory', 'inspectionSession', 'inspectionTargets', 'inspectionSetTargetPaused', 'inspectionCheckNow', 'snapshot', 'inspectWorkspace', 'branches', 'createSpace', 'updateSpace', 'managerChat', 'newManagerChat', 'managerHandoverStatus', 'managerHandover', 'managerConfigure', 'managerBrief', 'managerOldSession', 'managerResultArrive', 'managerResults', 'managerResultDeliver', 'managerRecover', 'managerRecoverSession', 'managerRecoveryStatus', 'ownerHandoverStatus', 'ownerHandover', 'ownerConfigure', 'ownerBrief', 'ownerOldSession', 'ownerConsultations', 'ownerRecover', 'ownerRecoverSession', 'ownerRecoveryStatus', 'deleteSpace', 'enableMultiRepo', 'bindWorkspace', 'setRepoDescriptionInitOnBind', 'updateRepository', 'board', 'capacity', 'setCapacityDefault', 'setCapacityOverride', 'setReviewCapacityDefault', 'setReviewCapacityOverride', 'setCapacityPaused', 'schedulingStatus', 'changeScheduling', 'stopIssue', 'continueIssue', 'taskDetail', 'adjustTaskPriority', 'inbox', 'suggestions', 'inboxPriority', 'inboxAnswerPending', 'reminderRules', 'saveReminderRule', 'setReminderRuleEnabled', 'deleteReminderRule', 'eventNotificationRules', 'saveEventNotificationRule', 'setEventNotificationRuleEnabled', 'deleteEventNotificationRule', 'handoff', 'inboxDecide', 'inboxMarkRead', 'onboarding', 'completeOnboarding', 'skipOnboarding', 'capabilities', 'markInboxRead', 'actionAuthorization']
+const REMOTE_EXPORTS = ['inspectionHistory', 'inspectionSession', 'inspectionTargets', 'inspectionSetTargetPaused', 'inspectionCheckNow', 'snapshot', 'inspectWorkspace', 'branches', 'createSpace', 'updateSpace', 'managerChat', 'newManagerChat', 'managerHandoverStatus', 'managerHandover', 'managerConfigure', 'managerBrief', 'managerOldSession', 'managerResultArrive', 'managerResults', 'managerResultDeliver', 'managerRecover', 'managerRecoverSession', 'managerRecoveryStatus', 'ownerHandoverStatus', 'ownerHandover', 'ownerConfigure', 'ownerBrief', 'ownerOldSession', 'ownerConsultations', 'ownerRecover', 'ownerRecoverSession', 'ownerRecoveryStatus', 'deleteSpace', 'enableMultiRepo', 'bindWorkspace', 'setRepoDescriptionInitOnBind', 'updateRepository', 'board', 'capacity', 'setCapacityDefault', 'setCapacityOverride', 'setReviewCapacityDefault', 'setReviewCapacityOverride', 'setCapacityPaused', 'schedulingStatus', 'changeScheduling', 'stopIssue', 'continueIssue', 'taskDetail', 'adjustTaskPriority', 'inbox', 'suggestions', 'inboxPriority', 'inboxAnswerPending', 'reminderRules', 'saveReminderRule', 'setReminderRuleEnabled', 'deleteReminderRule', 'eventNotificationRules', 'saveEventNotificationRule', 'setEventNotificationRuleEnabled', 'deleteEventNotificationRule', 'handoff', 'inboxDecide', 'inboxMarkRead', 'onboarding', 'setServiceModel', 'completeOnboarding', 'skipOnboarding', 'capabilities', 'markInboxRead', 'actionAuthorization']
 for (const method of REMOTE_EXPORTS) {
   Remote({ name: method })(HiveRemoteService.prototype[method], {
     name: method,
@@ -1760,6 +1837,6 @@ for (const method of REMOTE_EXPORTS) {
   })
 }
 
-export function registerHiveRemote(ctx, { store, workspaceRegistry, intakeStore = null, executionStore = null, capacityService = null, onboardingStore = null, modelSettings = null, supervisionConfig = null, reminders = null, eventNotifications = null, supervisionEntries = null, supervision = null, diagnosis = null, inboxReads = null, decisions = null, answerContinuation = null, lifecycleGate = null, candidateStore = null, mainSettleStore = null, executionPrStore = null, reviewStore = null, mergeStore = null, repoDescriptions = null, discovery = null, startAuthorizationStore = null, managerHandover = null, ownerHandover = null, managerHandoverStore = null, ownerHandoverStore = null, lifecycle = null, canActSpace = null, queueAuthority = null, workRecordStore = null, exchange = null, coalesce = null, suggestions = null, scheduling = null }) {
-  return new HiveRemoteService(ctx, { store, workspaceRegistry, intakeStore, executionStore, capacityService, onboardingStore, modelSettings, supervisionConfig, reminders, eventNotifications, supervisionEntries, supervision, diagnosis, inboxReads, decisions, answerContinuation, lifecycleGate, candidateStore, mainSettleStore, executionPrStore, reviewStore, mergeStore, repoDescriptions, discovery, startAuthorizationStore, managerHandover, ownerHandover, managerHandoverStore, ownerHandoverStore, lifecycle, canActSpace, queueAuthority, workRecordStore, exchange, coalesce, suggestions, scheduling })
+export function registerHiveRemote(ctx, { store, workspaceRegistry, intakeStore = null, executionStore = null, capacityService = null, onboardingStore = null, modelSettings = null, supervisionConfig = null, diagnosisConfig = null, reminders = null, eventNotifications = null, supervisionEntries = null, supervision = null, diagnosis = null, inboxReads = null, decisions = null, answerContinuation = null, lifecycleGate = null, candidateStore = null, mainSettleStore = null, executionPrStore = null, reviewStore = null, mergeStore = null, repoDescriptions = null, discovery = null, startAuthorizationStore = null, managerHandover = null, ownerHandover = null, managerHandoverStore = null, ownerHandoverStore = null, lifecycle = null, canActSpace = null, queueAuthority = null, workRecordStore = null, exchange = null, coalesce = null, suggestions = null, scheduling = null }) {
+  return new HiveRemoteService(ctx, { store, workspaceRegistry, intakeStore, executionStore, capacityService, onboardingStore, modelSettings, supervisionConfig, diagnosisConfig, reminders, eventNotifications, supervisionEntries, supervision, diagnosis, inboxReads, decisions, answerContinuation, lifecycleGate, candidateStore, mainSettleStore, executionPrStore, reviewStore, mergeStore, repoDescriptions, discovery, startAuthorizationStore, managerHandover, ownerHandover, managerHandoverStore, ownerHandoverStore, lifecycle, canActSpace, queueAuthority, workRecordStore, exchange, coalesce, suggestions, scheduling })
 }

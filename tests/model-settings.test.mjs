@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { openModelSettings, matchRoleDefault, validateRoleSelection, readModelCatalog, ModelSettingsError } from '../plugin/dsh-ghost-hive/lib/model-settings.js'
+import { openModelSettings, matchRoleDefault, validateRoleSelection, readModelCatalog, resolveServiceSelection, SERVICE_MODELS, ModelSettingsError } from '../plugin/dsh-ghost-hive/lib/model-settings.js'
 
 const CATALOG = [
   { provider: 'codex', id: 'gpt-6.3-astra', name: 'GPT-6.3 Astra · ChatGPT', reasoningEfforts: ['off', 'low', 'high'] },
@@ -117,4 +117,53 @@ test('the live catalog reader folds provider listing and reasoning metadata with
   }
   assert.deepEqual(await readModelCatalog(llm), [{ provider: 'codex', id: 'gpt-6.2-sol', name: 'GPT-6.2 Sol · ChatGPT', reasoningEfforts: ['off', 'medium'] }])
   await assert.rejects(readModelCatalog(null), /未提供模型目录/)
+})
+
+test('service model settings persist independently from roles, honor saved > config > none, and fail closed when corrupt', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ghost-hive-service-models-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const file = path.join(dir, 'models.json')
+  const store = openModelSettings(file)
+
+  assert.deepEqual(SERVICE_MODELS.map(item => item.id), ['supervision', 'diagnosis'])
+  assert.equal(store.getService('supervision'), null)
+  assert.equal(store.getService('diagnosis'), null)
+  assert.deepEqual(store.listServices(), { supervision: null, diagnosis: null })
+  assert.throws(() => store.getService('execution'), error => error instanceof ModelSettingsError && error.code === 'SERVICE_NOT_FOUND')
+
+  store.setGlobal({ role: 'execution', selection: { provider: 'mock', model: 'exec-v1' } })
+  const unconfigured = resolveServiceSelection({ modelSettings: store, service: 'supervision', hostConfig: null, catalog: [{ provider: 'mock', id: 'luna' }] })
+  assert.equal(unconfigured.configured, false)
+  assert.equal(unconfigured.source, 'none')
+  assert.equal(unconfigured.selection, null)
+
+  const fromConfig = resolveServiceSelection({ modelSettings: store, service: 'supervision', hostConfig: { provider: 'cfg', model: 'sup-cfg' }, catalog: [{ provider: 'cfg', id: 'sup-cfg' }] })
+  assert.equal(fromConfig.source, 'config')
+  assert.deepEqual(fromConfig.selection, { provider: 'cfg', model: 'sup-cfg' })
+  assert.equal(fromConfig.inCatalog, true)
+
+  // Save supervision only; diagnosis and the five roles remain untouched.
+  store.setService({ service: 'supervision', selection: { provider: 'mock', model: 'codex/luna' } })
+  assert.equal(store.getService('diagnosis'), null)
+  assert.deepEqual(store.getGlobal('execution'), { provider: 'mock', model: 'exec-v1' })
+  assert.equal(store.describe().roles.find(r => r.role === 'execution').selection.model, 'exec-v1')
+
+  // Reopen confirms persistence and saved overrides host config.
+  const reopened = openModelSettings(file)
+  const effectiveSup = resolveServiceSelection({ modelSettings: reopened, service: 'supervision', hostConfig: { provider: 'cfg', model: 'sup-cfg' }, catalog: [{ provider: 'mock', id: 'other' }] })
+  assert.equal(effectiveSup.source, 'saved')
+  assert.deepEqual(effectiveSup.selection, { provider: 'mock', model: 'codex/luna' })
+  assert.equal(effectiveSup.inCatalog, false)
+
+  // Clearing supervision reverts to host config without affecting diagnosis or roles.
+  reopened.setService({ service: 'diagnosis', selection: { provider: 'mock', model: 'sol' } })
+  reopened.setService({ service: 'supervision', selection: null })
+  assert.equal(reopened.getService('supervision'), null)
+  assert.deepEqual(reopened.getService('diagnosis'), { provider: 'mock', model: 'sol' })
+  assert.deepEqual(reopened.getGlobal('execution'), { provider: 'mock', model: 'exec-v1' })
+  assert.equal(resolveServiceSelection({ modelSettings: reopened, service: 'supervision', hostConfig: { provider: 'cfg', model: 'sup-cfg' } }).source, 'config')
+
+  const corrupt = path.join(dir, 'corrupt.json')
+  fs.writeFileSync(corrupt, JSON.stringify({ version: 1, global: { roles: {} }, repositories: {}, services: { unknown: { provider: 'a', model: 'b' } } }))
+  assert.throws(() => openModelSettings(corrupt), /unknown service model/)
 })

@@ -275,6 +275,21 @@ test('pausing one target skips only that patrol, leaves execution and other targ
   assert.deepEqual(clone(f.records.map(record => ({ id: record.id, status: record.status, seats: record.seats, sessionId: record.sessionId }))), beforeExecution)
 })
 
+test('unconfigured supervision marks targets non-checkable and setSelection applies live without restart', async t => {
+  const f = createFixture(t, { count: 2, config: { provider: '', model: '' } })
+  const before = f.service.inspectionTargets()
+  assert.equal(before.settings.configured, false)
+  assert.equal(before.targets.length, 2)
+  assert.ok(before.targets.every(target => target.paused === false && target.checkable === false && target.reason === 'not-configured'))
+
+  assert.deepEqual(f.service.setSelection({ provider: SELECTION.provider, model: SELECTION.model }), SELECTION)
+  const after = f.service.inspectionTargets()
+  assert.equal(after.settings.configured, true)
+  assert.equal(after.settings.provider, SELECTION.provider)
+  assert.equal(after.settings.model, SELECTION.model)
+  assert.ok(after.targets.every(target => target.checkable === true && target.reason === null))
+})
+
 test('resuming a paused target reuses its existing native supervision session and never touches the target session', async t => {
   const root = tempRoot(t, 'hive121-reuse-')
   const stateDir = path.join(root, 'state')
