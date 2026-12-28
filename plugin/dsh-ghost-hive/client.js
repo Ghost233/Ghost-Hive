@@ -1182,6 +1182,7 @@ window.__ModuleLoader__.load({
         settingsSubtitle: '自动调度控制所有空间的自动推进。下方的暂停补位只拦截新派发，已运行的任务会继续。',
         capacitySection: '容量与补位',
         capacityState: '当前状态',
+        capacityEffective: '当前有效上限',
         capacityDefaultLabel: '默认容量',
         capacityOverrideLabel: '临时容量',
         capacityNoOverride: '无（跟随默认）',
@@ -1203,6 +1204,8 @@ window.__ModuleLoader__.load({
         setDefault: '设为默认值',
         clearOverride: '清除临时调整',
         schedTitle: '自动调度',
+        settingsCapacity: '并发名额',
+        settingsCapabilities: '外部能力',
         schedOn: '运行中',
         schedOff: '已暂停，待核对',
         schedLoading: '加载后已暂停，等待核对结果',
@@ -2044,6 +2047,7 @@ window.__ModuleLoader__.load({
         settingsSubtitle: 'Automatic scheduling applies across all spaces. Pause backfill only stops new dispatches and leaves running tasks alone.',
         capacitySection: 'Capacity & backfill',
         capacityState: 'Current state',
+        capacityEffective: 'Current limit',
         capacityDefaultLabel: 'Default capacity',
         capacityOverrideLabel: 'Temporary capacity',
         capacityNoOverride: 'None (follows default)',
@@ -2065,6 +2069,8 @@ window.__ModuleLoader__.load({
         setDefault: 'Set as default',
         clearOverride: 'Clear temporary',
         schedTitle: 'Automatic scheduling',
+        settingsCapacity: 'Concurrency',
+        settingsCapabilities: 'Capabilities',
         schedOn: 'Running',
         schedOff: 'Paused, check required',
         schedLoading: 'Paused on load, awaiting check results',
@@ -4030,27 +4036,24 @@ window.__ModuleLoader__.load({
         }) : null)
     }
 
-    function CapabilitiesPage({ t, callRemote }) {
+    function CapabilitiesPage({ t, callRemote, refresh }) {
       const [data, setData] = useState(null)
       const [error, setError] = useState(null)
       const [loading, setLoading] = useState(false)
+      const request = useRef(0)
       const load = useCallback(async () => {
+        const token = ++request.current
         setLoading(true)
         try {
           const next = await callRemote('capabilities', {})
-          setData(next)
-          setError(null)
+          if (token === request.current) { setData(next); setError(null) }
         } catch (err) {
-          setError(err?.message ?? String(err))
+          if (token === request.current) setError(err?.message ?? String(err))
         } finally {
-          setLoading(false)
+          if (token === request.current) setLoading(false)
         }
       }, [callRemote])
-      useEffect(() => {
-        let live = true
-        callRemote('capabilities', {}).then(next => { if (live) setData(next) }, err => { if (live) setError(err?.message ?? String(err)) })
-        return () => { live = false }
-      }, [callRemote])
+      useEffect(() => { load(); return () => { request.current++ } }, [load, refresh])
       const statusLabel = status => t({ ok: 'capStatusOk', degraded: 'capStatusDegraded', unavailable: 'capStatusUnavailable', disabled: 'capStatusDisabled' }[status] ?? 'capStatusUnknown')
       const badgeClass = status => status === 'ok' ? 'hive-badge hive-badge-ok' : status === 'unavailable' ? 'hive-badge hive-badge-danger' : status === 'disabled' || status === 'unknown' ? 'hive-badge hive-badge-muted' : 'hive-badge hive-badge-warn'
       const renderSpaceEntry = (itemId, entry) => {
@@ -4076,9 +4079,9 @@ window.__ModuleLoader__.load({
         if (item.affectedActions?.length) facts.push(h('div', { key: 'affected', className: 'hive-cell-sub' }, t('capImpact') + '：' + item.affectedActions.join('；')))
         if (item.unaffectedActions?.length) facts.push(h('div', { key: 'unaffected', className: 'hive-cell-sub' }, t('capUnaffected') + '：' + item.unaffectedActions.join('；')))
         if (item.spaces?.length) {
-          const rows = [h('div', { key: 'spaces-title', className: 'hive-cell-sub' }, t('capSpaces'))]
-          item.spaces.forEach(entry => rows.push(renderSpaceEntry(item.id, entry)))
-          facts.push(h('div', { key: 'spaces', className: 'hive-facts' }, rows))
+          facts.push(h('details', { key: 'spaces', className: 'hive-cap-spaces' },
+            h('summary', null, `${t('capSpaces')} (${item.spaces.length})`),
+            h('div', null, item.spaces.map(entry => renderSpaceEntry(item.id, entry)))))
         }
         facts.push(h('div', { key: 'detail', className: 'hive-cell-sub' }, t('capDetail') + '：' + item.detail))
         children.push(h('div', { key: 'body', style: { display: 'flex', flexDirection: 'column', gap: 8, marginTop: 8 } }, facts))
@@ -5392,41 +5395,50 @@ window.__ModuleLoader__.load({
           feedback ? h('p', { role: 'status', className: 'hive-meta' }, t(feedback)) : null) : null)
     }
 
+    function useCapacityInput(current, presets) {
+      const [draft, setDraft] = useState(null)
+      const choice = draft?.choice ?? (presets.includes(current) ? String(current) : 'custom')
+      const custom = draft?.custom ?? String(current ?? '')
+      return { choice, custom, setChoice: value => setDraft({ choice: value, custom }),
+        setCustom: value => setDraft({ choice, custom: value }), reset: () => setDraft(null),
+        value: choice === 'custom' ? parseCustomCapacity(custom) : Number(choice) }
+    }
+
     function SettingsPage({ t, callRemote, startModelDraft, copyModelDraft }) {
+      const [section, setSection] = useState('roles')
+      const groups = [['roles', 'modelSettingsTitle'], ['scheduling', 'schedTitle'], ['capacity', 'settingsCapacity'], ['capabilities', 'settingsCapabilities']]
+      const groupProps = id => ({ className: 'hive-settings-group', hidden: section !== id, 'data-settings-section': id, id: `hive-settings-${id}` })
+      const [refresh, setRefresh] = useState(0)
       const [modelPayload, setModelPayload] = useState(undefined)
       useEffect(() => {
         let live = true
         callRemote('onboarding', {}).then(payload => { if (live) setModelPayload(payload) }, () => { if (live) setModelPayload(null) })
         return () => { live = false }
-      }, [callRemote])
-      const [refresh, setRefresh] = useState(0)
+      }, [callRemote, refresh])
       const [state, setState] = useState(null)
       const [error, setError] = useState(null)
       const [notice, setNotice] = useState(null)
       const [busy, setBusy] = useState(false)
-      const [choice, setChoice] = useState('4')
-      const [custom, setCustom] = useState('')
-      const [reviewChoice, setReviewChoice] = useState('2')
-      const [reviewCustom, setReviewCustom] = useState('')
+      const dev = useCapacityInput(state?.overrideCapacity ?? state?.configuredCapacity ?? state?.defaultCapacity, CAPACITY_PRESETS)
+      const review = useCapacityInput(state?.review?.overrideCapacity ?? state?.review?.capacity ?? state?.effectiveReviewCapacity ?? state?.review?.defaultCapacity ?? state?.defaultReviewCapacity, REVIEW_CAPACITY_PRESETS)
+      const request = useRef(0)
       const load = useCallback(async () => {
-        try { const result = await callRemote('capacity', {}); setState(result?.settings ?? null); setError(null) }
-        catch (err) { setError(err.message) }
+        const token = ++request.current
+        try {
+          const result = await callRemote('capacity', {})
+          if (token === request.current) { setState(result?.settings ?? null); setError(null) }
+        } catch (err) { if (token === request.current) setError(err.message) }
       }, [callRemote])
-      useEffect(() => {
-        let cancelled = false
-        callRemote('capacity', {}).then(result => { if (!cancelled) setState(result?.settings ?? null) }, err => { if (!cancelled) setError(err.message) })
-        return () => { cancelled = true }
-      }, [callRemote])
-      const chosenValue = () => {
-        if (choice === 'custom') return parseCustomCapacity(custom)
-        return Number(choice)
-      }
+      useEffect(() => { load(); return () => { request.current++ } }, [load])
       const run = async (method, args, okNotice) => {
+        request.current++
         setBusy(true)
         try {
           const result = await callRemote(method, args)
           setState(result?.settings ?? null)
-          setNotice(okNotice)
+          const pool = method.includes('Review') ? 'review' : 'dev'
+          if (method !== 'setCapacityPaused') (pool === 'review' ? review : dev).reset()
+          setNotice({ pool, text: okNotice })
           setError(null)
         } catch (err) {
           setError(err.message)
@@ -5435,78 +5447,85 @@ window.__ModuleLoader__.load({
           setBusy(false)
         }
       }
-      const reviewChosenValue = () => {
-        if (reviewChoice === 'custom') return parseCustomCapacity(reviewCustom)
-        return Number(reviewChoice)
-      }
-      const invalidCustom = choice === 'custom' && chosenValue() === null
-      const invalidReviewCustom = reviewChoice === 'custom' && reviewChosenValue() === null
+      const invalidCustom = dev.value === null
+      const invalidReviewCustom = review.value === null
+      const feedback = pool => notice?.pool === pool ? h('p', { className: 'hive-notice', role: 'status' }, notice.text) : null
       return h('div', { className: 'hive-shell' },
         h('header', { className: 'hive-header' },
-          h('div', null, h('h1', { className: 'hive-title' }, t('navSettings')), h('p', { className: 'hive-subtitle' }, t('settingsSubtitle'))),
+          h('h1', { className: 'hive-title' }, t('navSettings')),
           h('button', { type: 'button', className: 'hive-btn', onClick: () => { setRefresh(n => n + 1); load() }, disabled: busy }, t('refresh'))),
-        h(SchedulingSettings, { t, callRemote, refresh }),
-        error ? h('div', { className: 'hive-card' },
-          h('p', { className: 'hive-error', role: 'alert' }, `${t('capacityLoadFailed')}：${error}`),
-          h('div', null, h('button', { type: 'button', className: 'hive-btn', onClick: () => load() }, t('retry')))) : null,
-        !state && !error ? h('div', { className: 'hive-panel hive-empty', role: 'status' }, t('loadingBoard')) : null,
-        state ? h('div', { className: 'hive-shell' }, h('div', { className: 'hive-card', 'aria-label': '全局开发并发池' },
-          h('h2', { className: 'hive-card-title' }, t('capacitySection') + ' · 开发并发池'),
-          h('div', { className: 'hive-facts' },
-            h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, t('capacityDefaultLabel')), h('span', { className: 'hive-fact-v' }, `${state.defaultCapacity} ${t('seatUnit')}`)),
-            h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, t('capacityOverrideLabel')), h('span', { className: 'hive-fact-v' }, state.overrideCapacity != null ? `${state.overrideCapacity} ${t('seatUnit')}` : t('capacityNoOverride'))),
-            h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, t('capacityGrantableLabel')), h('span', { className: 'hive-fact-v' }, state.paused ? t('capacityGrantablePaused') : `${state.free} ${t('seatUnit')}`)),
-            h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, t('capacityConfiguredFree')), h('span', { className: 'hive-fact-v' }, `${Math.max(0, (state.configuredCapacity ?? 0) - (state.occupied ?? 0))} ${t('seatUnit')}`)),
-            h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, t('capacityPausedLabel')),
-              h('span', { className: 'hive-fact-v' }, state.paused ? h('span', { className: 'hive-badge hive-badge-warn' }, t('capacityPausedBadge')) : t('capacityRunning'))),
-            h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, t('capacityOccupied')), h('span', { className: 'hive-fact-v' }, typeof state.occupied === 'number' ? String(state.occupied) : t('unknown'))),
-            h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, t('capacityFree')), h('span', { className: 'hive-fact-v' }, typeof state.free === 'number' ? String(state.free) : t('unknown'))),
-            state.queue ? h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, t('capacityWaitingSeats')), h('span', { className: 'hive-fact-v' }, `${state.queue.waitingForCapacity ?? 0} ${t('seatUnit')} · ${t('capacityReadyNow')} ${state.queue.ready ?? 0}`)) : null),
-          h('div', { className: 'hive-form', style: { marginTop: 14 } },
-            h('div', { className: 'hive-field' },
-              h('label', { className: 'hive-label', htmlFor: 'hive-capacity-choice' }, t('capacityPresetLabel')),
-              h('select', { id: 'hive-capacity-choice', className: 'hive-select', value: choice, onChange: e => setChoice(e.target.value) },
-                CAPACITY_PRESETS.map(preset => h('option', { key: preset, value: String(preset) }, `${preset} ${t('seatUnit')}`)),
-                h('option', { value: 'custom' }, t('capacityPresetCustom')))),
-            choice === 'custom' ? h('div', { className: 'hive-field' },
-              h('label', { className: 'hive-label', htmlFor: 'hive-capacity-custom' }, t('capacityCustomLabel')),
-              h('input', { id: 'hive-capacity-custom', className: 'hive-input', inputMode: 'numeric', value: custom, onChange: e => setCustom(e.target.value), required: true, autoComplete: 'off', 'aria-describedby': 'hive-capacity-custom-hint', 'aria-invalid': custom !== '' && invalidCustom }),
-              h('small', { id: 'hive-capacity-custom-hint', className: 'hive-muted', role: 'status' }, custom !== '' && invalidCustom ? '请输入 0 到 10000 之间的整数。' : '可填 0 到 10000 的整数。设为 0 将停止新增名额。')) : null,
-            h('div', { className: 'hive-owner-actions', style: { marginTop: 4 } },
-              h('button', { type: 'button', className: 'hive-btn hive-btn-primary', disabled: busy || invalidCustom, onClick: () => run('setCapacityOverride', { value: chosenValue() }, t('capacitySaved')) }, t('applyOverride')),
-              h('button', { type: 'button', className: 'hive-btn', disabled: busy || invalidCustom, onClick: () => run('setCapacityDefault', { value: chosenValue() }, t('capacitySaved')) }, t('setDefault')),
-              h('button', { type: 'button', className: 'hive-btn', disabled: busy || state.overrideCapacity == null, onClick: () => run('setCapacityOverride', { value: null }, t('capacityOverrideCleared')) }, t('clearOverride')),
-              h('button', {
-                type: 'button', className: 'hive-btn', disabled: busy,
-                onClick: () => run('setCapacityPaused', { paused: !state.paused }, state.paused ? t('capacityResumedSaved') : t('capacityPausedSaved')),
-              }, state.paused ? t('resumeBackfill') : t('pauseBackfill')))),
-          notice ? h('p', { className: 'hive-notice', role: 'status', style: { margin: '10px 0 0' } }, notice) : null),
-        h('div', { className: 'hive-card', 'aria-label': '审查与仲裁并发池', style: { marginTop: 14 } },
-          h('h2', { className: 'hive-card-title' }, '审查与仲裁并发（合计）'),
-          h('p', { className: 'hive-hint' }, '独立于开发名额的全局池，默认 2：仲裁与复审在同等条件下优先于新初审。下调不打断已开始的工作。'),
-          h('div', { className: 'hive-facts' },
-            h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, '持久默认'), h('span', { className: 'hive-fact-v' }, `${state.review?.defaultCapacity ?? state.defaultReviewCapacity ?? 0} 个名额`)),
-            h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, '本轮临时值'), h('span', { className: 'hive-fact-v' }, state.review?.overrideCapacity != null ? `${state.review.overrideCapacity} 个名额` : '未覆盖')),
-            h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, '当前有效上限'), h('span', { className: 'hive-fact-v' }, `${state.review?.capacity ?? state.effectiveReviewCapacity ?? 0} 个名额`)),
-            h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, '已占用'), h('span', { className: 'hive-fact-v' }, `${state.review?.occupied ?? 0} 个名额`)),
-            h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, '可补位'), h('span', { className: 'hive-fact-v' }, `${state.review?.free ?? 0} 个名额`)),
-            h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, '排队'), h('span', { className: 'hive-fact-v' }, `${(state.review?.waiting ?? []).length} 项`)))
-          , h('div', { className: 'hive-form', style: { marginTop: 14 } },
-            h('div', { className: 'hive-field' },
-              h('label', { className: 'hive-label', htmlFor: 'hive-review-capacity-choice' }, '审查与仲裁名额'),
-              h('select', { id: 'hive-review-capacity-choice', className: 'hive-select', value: reviewChoice, onChange: e => setReviewChoice(e.target.value) },
-                REVIEW_CAPACITY_PRESETS.map(preset => h('option', { key: preset, value: String(preset) }, `${preset} 个名额`)),
-                h('option', { value: 'custom' }, '自定义'))),
-            reviewChoice === 'custom' ? h('div', { className: 'hive-field' },
-              h('label', { className: 'hive-label', htmlFor: 'hive-review-capacity-custom' }, '自定义审查与仲裁名额'),
-              h('input', { id: 'hive-review-capacity-custom', className: 'hive-input', inputMode: 'numeric', value: reviewCustom, onChange: e => setReviewCustom(e.target.value), required: true, autoComplete: 'off', 'aria-describedby': 'hive-review-capacity-custom-hint', 'aria-invalid': reviewCustom !== '' && invalidReviewCustom }),
-              h('small', { id: 'hive-review-capacity-custom-hint', className: 'hive-muted', role: 'status' }, reviewCustom !== '' && invalidReviewCustom ? '请输入 0 到 10000 之间的整数。' : '可填 0 到 10000 的整数。设为 0 将停止新增名额。')) : null,
-            h('div', { className: 'hive-owner-actions', style: { marginTop: 4 } },
-              h('button', { type: 'button', className: 'hive-btn hive-btn-primary', disabled: busy || invalidReviewCustom, onClick: () => run('setReviewCapacityOverride', { value: reviewChosenValue() }, '本轮审查与仲裁名额已应用') }, '仅本轮应用'),
-              h('button', { type: 'button', className: 'hive-btn', disabled: busy || invalidReviewCustom, onClick: () => run('setReviewCapacityDefault', { value: reviewChosenValue() }, '审查与仲裁默认名额已保存') }, '保存为默认'),
-              h('button', { type: 'button', className: 'hive-btn', disabled: busy || state.review?.overrideCapacity == null, onClick: () => run('setReviewCapacityOverride', { value: null }, '已清除本轮的审查与仲裁覆盖') }, '清除本轮覆盖'))))) : null,
-        h(ModelSettingsSection, { t, payload: modelPayload, startModelDraft, copyModelDraft }),
-        h(CapabilitiesPage, { t, callRemote }))
+        h('div', { className: 'hive-settings-links', role: 'group', 'aria-label': t('navSettings') },
+          groups.map(([id, key]) => h('button', { key: id, type: 'button', 'aria-pressed': section === id,
+            'aria-controls': `hive-settings-${id}`, onClick: () => setSection(id) }, t(key)))),
+        h('div', groupProps('roles'),
+          h(ModelSettingsSection, { t, payload: modelPayload, startModelDraft, copyModelDraft })),
+        h('div', groupProps('scheduling'),
+          h('p', { className: 'hive-subtitle' }, t('settingsSubtitle')),
+          h(SchedulingSettings, { t, callRemote, refresh })),
+        h('div', groupProps('capacity'),
+          error ? h('div', { className: 'hive-card' },
+            h('p', { className: 'hive-error', role: 'alert' }, `${t('capacityLoadFailed')}：${error}`),
+            h('div', null, h('button', { type: 'button', className: 'hive-btn', onClick: () => load() }, t('retry')))) : null,
+          !state && !error ? h('div', { className: 'hive-panel hive-empty', role: 'status' }, t('loadingBoard')) : null,
+          state ? h('div', { className: 'hive-shell' }, h('div', { className: 'hive-card', 'aria-label': '全局开发并发池' },
+            h('h2', { className: 'hive-card-title' }, t('capacitySection') + ' · 开发并发池'),
+            h('div', { className: 'hive-facts' },
+              h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, t('capacityEffective')), h('span', { className: 'hive-fact-v' }, `${state.overrideCapacity ?? state.configuredCapacity ?? state.defaultCapacity} ${t('seatUnit')}`)),
+              h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, t('capacityDefaultLabel')), h('span', { className: 'hive-fact-v' }, `${state.defaultCapacity} ${t('seatUnit')}`)),
+              h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, t('capacityOverrideLabel')), h('span', { className: 'hive-fact-v' }, state.overrideCapacity != null ? `${state.overrideCapacity} ${t('seatUnit')}` : t('capacityNoOverride'))),
+              h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, t('capacityGrantableLabel')), h('span', { className: 'hive-fact-v' }, state.paused ? t('capacityGrantablePaused') : `${state.free} ${t('seatUnit')}`)),
+              h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, t('capacityConfiguredFree')), h('span', { className: 'hive-fact-v' }, `${Math.max(0, (state.configuredCapacity ?? 0) - (state.occupied ?? 0))} ${t('seatUnit')}`)),
+              h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, t('capacityPausedLabel')),
+                h('span', { className: 'hive-fact-v' }, state.paused ? h('span', { className: 'hive-badge hive-badge-warn' }, t('capacityPausedBadge')) : t('capacityRunning'))),
+              h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, t('capacityOccupied')), h('span', { className: 'hive-fact-v' }, typeof state.occupied === 'number' ? String(state.occupied) : t('unknown'))),
+              h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, t('capacityFree')), h('span', { className: 'hive-fact-v' }, typeof state.free === 'number' ? String(state.free) : t('unknown'))),
+              state.queue ? h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, t('capacityWaitingSeats')), h('span', { className: 'hive-fact-v' }, `${state.queue.waitingForCapacity ?? 0} ${t('seatUnit')} · ${t('capacityReadyNow')} ${state.queue.ready ?? 0}`)) : null),
+            h('div', { className: 'hive-form', style: { marginTop: 14 } },
+              h('div', { className: 'hive-field' },
+                h('label', { className: 'hive-label', htmlFor: 'hive-capacity-choice' }, t('capacityPresetLabel')),
+                h('select', { id: 'hive-capacity-choice', disabled: busy, className: 'hive-select', value: dev.choice, onChange: e => dev.setChoice(e.target.value) },
+                  CAPACITY_PRESETS.map(preset => h('option', { key: preset, value: String(preset) }, `${preset} ${t('seatUnit')}`)),
+                  h('option', { value: 'custom' }, t('capacityPresetCustom')))),
+              dev.choice === 'custom' ? h('div', { className: 'hive-field' },
+                h('label', { className: 'hive-label', htmlFor: 'hive-capacity-custom' }, t('capacityCustomLabel')),
+                h('input', { id: 'hive-capacity-custom', disabled: busy, className: 'hive-input', inputMode: 'numeric', value: dev.custom, onChange: e => dev.setCustom(e.target.value), required: true, autoComplete: 'off', 'aria-describedby': 'hive-capacity-custom-hint', 'aria-invalid': dev.custom !== '' && invalidCustom }),
+                h('small', { id: 'hive-capacity-custom-hint', className: 'hive-muted', role: 'status' }, dev.custom !== '' && invalidCustom ? '请输入 0 到 10000 之间的整数。' : '可填 0 到 10000 的整数。设为 0 将停止新增名额。')) : null,
+              h('div', { className: 'hive-owner-actions', style: { marginTop: 4 } },
+                h('button', { type: 'button', className: 'hive-btn hive-btn-primary', disabled: busy || invalidCustom, onClick: () => run('setCapacityOverride', { value: dev.value }, t('capacitySaved')) }, t('applyOverride')),
+                h('button', { type: 'button', className: 'hive-btn', disabled: busy || invalidCustom, onClick: () => run('setCapacityDefault', { value: dev.value }, t('capacitySaved')) }, t('setDefault')),
+                h('button', { type: 'button', className: 'hive-btn', disabled: busy || state.overrideCapacity == null, onClick: () => run('setCapacityOverride', { value: null }, t('capacityOverrideCleared')) }, t('clearOverride')),
+                h('button', {
+                  type: 'button', className: 'hive-btn', disabled: busy,
+                  onClick: () => run('setCapacityPaused', { paused: !state.paused }, state.paused ? t('capacityResumedSaved') : t('capacityPausedSaved')),
+                }, state.paused ? t('resumeBackfill') : t('pauseBackfill')))),
+            feedback('dev')),
+          h('div', { className: 'hive-card', 'aria-label': '审查与仲裁并发池' },
+            h('h2', { className: 'hive-card-title' }, '审查与仲裁并发（合计）'),
+            h('p', { className: 'hive-hint' }, '独立于开发名额的全局池，默认 2：仲裁与复审在同等条件下优先于新初审。下调不打断已开始的工作。'),
+            h('div', { className: 'hive-facts' },
+              h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, '持久默认'), h('span', { className: 'hive-fact-v' }, `${state.review?.defaultCapacity ?? state.defaultReviewCapacity ?? 0} 个名额`)),
+              h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, '本轮临时值'), h('span', { className: 'hive-fact-v' }, state.review?.overrideCapacity != null ? `${state.review.overrideCapacity} 个名额` : '未覆盖')),
+              h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, t('capacityEffective')), h('span', { className: 'hive-fact-v' }, `${state.review?.capacity ?? state.effectiveReviewCapacity ?? 0} 个名额`)),
+              h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, '已占用'), h('span', { className: 'hive-fact-v' }, `${state.review?.occupied ?? 0} 个名额`)),
+              h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, '可补位'), h('span', { className: 'hive-fact-v' }, `${state.review?.free ?? 0} 个名额`)),
+              h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, '排队'), h('span', { className: 'hive-fact-v' }, `${(state.review?.waiting ?? []).length} 项`)))
+            , h('div', { className: 'hive-form', style: { marginTop: 14 } },
+              h('div', { className: 'hive-field' },
+                h('label', { className: 'hive-label', htmlFor: 'hive-review-capacity-choice' }, '审查与仲裁名额'),
+                h('select', { id: 'hive-review-capacity-choice', disabled: busy, className: 'hive-select', value: review.choice, onChange: e => review.setChoice(e.target.value) },
+                  REVIEW_CAPACITY_PRESETS.map(preset => h('option', { key: preset, value: String(preset) }, `${preset} 个名额`)),
+                  h('option', { value: 'custom' }, '自定义'))),
+              review.choice === 'custom' ? h('div', { className: 'hive-field' },
+                h('label', { className: 'hive-label', htmlFor: 'hive-review-capacity-custom' }, '自定义审查与仲裁名额'),
+                h('input', { id: 'hive-review-capacity-custom', disabled: busy, className: 'hive-input', inputMode: 'numeric', value: review.custom, onChange: e => review.setCustom(e.target.value), required: true, autoComplete: 'off', 'aria-describedby': 'hive-review-capacity-custom-hint', 'aria-invalid': review.custom !== '' && invalidReviewCustom }),
+                h('small', { id: 'hive-review-capacity-custom-hint', className: 'hive-muted', role: 'status' }, review.custom !== '' && invalidReviewCustom ? '请输入 0 到 10000 之间的整数。' : '可填 0 到 10000 的整数。设为 0 将停止新增名额。')) : null,
+              h('div', { className: 'hive-owner-actions', style: { marginTop: 4 } },
+                h('button', { type: 'button', className: 'hive-btn hive-btn-primary', disabled: busy || invalidReviewCustom, onClick: () => run('setReviewCapacityOverride', { value: review.value }, '本轮审查与仲裁名额已应用') }, '仅本轮应用'),
+                h('button', { type: 'button', className: 'hive-btn', disabled: busy || invalidReviewCustom, onClick: () => run('setReviewCapacityDefault', { value: review.value }, '审查与仲裁默认名额已保存') }, '保存为默认'),
+                h('button', { type: 'button', className: 'hive-btn', disabled: busy || state.review?.overrideCapacity == null, onClick: () => run('setReviewCapacityOverride', { value: null }, '已清除本轮的审查与仲裁覆盖') }, '清除本轮覆盖'))),
+            feedback('review'))) : null,
+        ),
+        h('div', groupProps('capabilities'), h(CapabilitiesPage, { t, callRemote, refresh })))
     }
 
     const ONBOARDING_STEPS = ['wizStepWelcome', 'wizStepModels', 'wizStepSupervision', 'wizStepSpaces', 'wizStepFinish']
@@ -6048,10 +6067,55 @@ window.__ModuleLoader__.load({
                     : null)))
               : null)
     }
+    const NAVIGATION_CSS = `
+.hive-page { --hive-top: var(--dsh-frame-top-clearance, 0px); --hive-rail: calc(var(--hive-top) + 62px); scroll-padding-top: var(--hive-rail); container: hive / inline-size; padding-top: 0; padding-inline: clamp(12px, 2vw, 28px) }
+.hive-page *, .hive-page *::before, .hive-page *::after { box-sizing: border-box }
+.hive-page .hive-tabs { position: sticky; top: 0; z-index: 5; background: var(--dsw-alias-bg-base); scrollbar-width: thin; padding-top: calc(var(--hive-top) + 4px) }
+.hive-page .hive-tab { min-height: 42px; padding-inline: clamp(7px, 1.8cqi, 18px) }
+.hive-page .hive-tab:focus-visible, .hive-page .hive-settings-links button:focus-visible { outline: 2px solid var(--dsw-alias-state-business-primary); outline-offset: -3px }
+.hive-page .hive-list-panel { top: var(--hive-rail); max-height: calc(100% - var(--hive-rail)); overflow: auto }
+.hive-page .hive-settings-links { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 4px; background: var(--dsw-alias-bg-layer-1); border: 1px solid var(--dsw-alias-border-l2); padding: 4px; border-radius: 12px }
+.hive-page .hive-settings-links button { color: inherit; font: inherit; font-size: 14px; cursor: pointer; border: 1px solid transparent; border-radius: 8px; padding: 10px 4px; background: none; overflow-wrap: anywhere }
+.hive-page .hive-settings-links button:hover { background: var(--dsw-alias-interactive-bg-hover) }
+.hive-page .hive-settings-links button[aria-pressed=true] { color: var(--dsw-alias-state-business-primary); border-color: currentColor; font-weight: 650; background: color-mix(in srgb, currentColor 9%, var(--dsw-alias-bg-base)) }
+.hive-page .hive-settings-group:not([hidden]) { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px }
+.hive-page .hive-settings-group > .hive-shell { width: 100% }
+.hive-page [data-settings-section=capacity] .hive-facts { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(155px,100%),1fr)); gap: 10px }
+.hive-page [data-settings-section=capacity] .hive-form { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(240px,100%),1fr)); gap: 12px }
+.hive-page [data-settings-section=capacity] .hive-owner-actions { grid-column: 1 / -1 }
+.hive-page .hive-cap-spaces { border-top: 1px solid var(--dsw-alias-border-l2); padding-block: 10px 2px; font-size: 13px }
+.hive-page .hive-cap-spaces summary { cursor: pointer; font-weight: 600 }
+.hive-page .hive-cap-spaces > div { max-height: 42vh; overflow: auto; overflow-wrap: anywhere; padding-right: 6px }
+@container hive (max-width: 570px) {
+  .hive-page .hive-tabs { display: grid; grid-template-columns: repeat(3, minmax(0,1fr)) }
+  .hive-page .hive-tab { font-size: 12px; min-height: 33px; padding: 7px 1px; white-space: normal; overflow-wrap: anywhere }
+  .hive-page .hive-settings-links { grid-template-columns: repeat(2, minmax(0,1fr)) }
+  .hive-page .hive-list-panel { position: static; max-height: 28vh }
+  .hive-page .hive-layout { grid-template-columns: minmax(0,1fr) }
+  .hive-page .hive-shell { min-width: 0; gap: 12px }
+  .hive-page [role=tabpanel] { min-width: 0; overflow-wrap: anywhere }
+  .hive-page :focus { scroll-margin-top: 36px }
+}
+    `
+
     const HIVE_TABS = [['board', 'navBoard'], ['inbox', 'navInbox'], ['inspections', 'navInspections'], ['automation', 'navAutomation'], ['spaces', 'navSpaces'], ['settings', 'navSettings']]
 
     function HivePanel({ t, callRemote, openSession, unarchiveSession, startConsult, discuss, statusStore, handoffUnclaimed, prepareDraft, continueInspection, entryClicks, startModelDraft, copyModelDraft }) {
       const [tab, setTab] = useState('board')
+      const pageRef = useRef(null)
+      const switchPage = id => {
+        if (pageRef.current) pageRef.current.scrollTop = 0
+        setTab(id)
+      }
+      const navigateTabs = (event, id) => {
+        const index = HIVE_TABS.findIndex(([key]) => key === id)
+        const next = { ArrowLeft: index - 1, ArrowRight: index + 1, Home: 0, End: HIVE_TABS.length - 1 }[event.key]
+        if (!Number.isInteger(next)) return
+        event.preventDefault()
+        const target = (next + HIVE_TABS.length) % HIVE_TABS.length
+        event.currentTarget.parentElement.children[target].focus({ preventScroll: true })
+        switchPage(HIVE_TABS[target][0])
+      }
       // undefined = loading, null = failed (board opens), object = onboarding payload.
       const [onboarding, setOnboarding] = useState(undefined)
       const [wizardResume, setWizardResume] = useState(false)
@@ -6110,8 +6174,8 @@ window.__ModuleLoader__.load({
         writeBoardUi({ drawer: { key: issueKey, open: true } })
         setTab('board')
       }
-      return h('div', { className: 'hive-page' },
-        h('style', null, PANEL_SCOPED_CSS + INBOX_TIMELINE_CSS + SWARM_CSS),
+      return h('div', { className: 'hive-page', ref: pageRef },
+        h('style', null, PANEL_SCOPED_CSS + INBOX_TIMELINE_CSS + SWARM_CSS + NAVIGATION_CSS),
         h('div', { className: 'hive-shell' },
           onboarding === undefined
             ? h('div', { className: 'hive-card' }, h('p', { className: 'hive-card-desc', style: { margin: 0 } }, t('wizLoading')))
@@ -6125,7 +6189,8 @@ window.__ModuleLoader__.load({
                     HIVE_TABS.map(([id, key]) => h('button', {
                       key: id, type: 'button', role: 'tab', id: `hive-tab-${id}`,
                       className: 'hive-tab', 'aria-selected': tab === id, 'aria-controls': `hive-panel-${id}`,
-                      onClick: () => setTab(id),
+                      tabIndex: tab === id ? 0 : -1, onKeyDown: event => navigateTabs(event, id),
+                      onClick: () => switchPage(id),
                     }, t(key), id === 'inbox' && inboxBadge ? h('span', { className: 'hive-tab-badge' }, String(inboxBadge)) : null))),
                   h('div', { role: 'tabpanel', id: `hive-panel-${tab}`, 'aria-labelledby': `hive-tab-${tab}` },
                     tab === 'board' ? h(BoardPage, { t, callRemote, openSession, startConsult, discuss, statusStore, handoffUnclaimed })
