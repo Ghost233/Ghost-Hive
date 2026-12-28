@@ -1680,7 +1680,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     } })
   }
   const recoverNativeResults = (apply, current) => recoverResults({
-    executionStore, reviewStore, adjudicationStore, taskReturn,
+    executionStore, reviewStore, adjudicationStore, taskReturn, intakeStore,
     canActInSpace: spaceId => current() && canActInSpace(spaceId),
     readEvents: sessionId => readSessionEvents(svc('sessionController'), sessionId, AbortSignal.timeout(5000), { strict: true }),
     review: (args, sessionId) => submitRegisteredReview(args, sessionId, {}),

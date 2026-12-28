@@ -1,4 +1,5 @@
 import test from 'node:test'
+import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -167,8 +168,33 @@ test('补证流式增量只读本次交办，席位释放立即停止提取', as
   assert.equal(f.execution.deliveries[0].evidenceCheck, undefined)
 })
 
+let repo
+test.before(() => {
+  const worktreePath = fs.mkdtempSync(path.join(os.tmpdir(), 'hive-result-git-'))
+  const git = (...args) => execFileSync('git', ['-C', worktreePath, '-c', 'user.name=Test', '-c', 'user.email=test@example.org', ...args], { encoding: 'utf8' }).trim()
+  git('init', '-q', '-b', 'task')
+  git('commit', '--allow-empty', '-qm', 'base')
+  const baseCommit = git('rev-parse', 'HEAD')
+  fs.writeFileSync(path.join(worktreePath, 'proof.log'), 'finished')
+  git('add', 'proof.log')
+  git('commit', '-qm', 'candidate')
+  repo = { worktreePath, baseCommit, branch: 'task', head: git('rev-parse', 'HEAD') }
+})
+test.after(() => { if (repo) fs.rmSync(repo.worktreePath, { recursive: true, force: true }) })
+
+function withCandidate(events) {
+  const first = events.findIndex(e => e.type === 'assistant/message')
+  const callId = 'candidate'
+  const input = { workdir: repo.worktreePath, command: 'git rev-parse HEAD' }
+  const call = { type: 'tool/call', data: { callId, name: 'bash', turn: 1, step: 2, arguments: JSON.stringify(input) } }
+  const message = { role: 'tool', source: { kind: 'tool', callId }, toolCallId: callId, isError: false, content: [{ type: 'text', text: repo.head + '\n' }] }
+  const output = { type: 'tool/result', sourceEventSeqs: [events[first].seq], data: { message, turn: 1, step: 2, meta: { cwd: repo.worktreePath } } }
+  return events.toSpliced(first, 0, call, output).map((event, i) => ({ ...event, seq: events[0].seq + i }))
+}
+
 function fixture() {
-  const execution = { issueKey, id: 'e', spaceId: 's', sessionId: 'worker', seats: [{ deliveryId: 'd' }],
+  const intake = { id: 'intake', repoKey: 'github.com/acme/app', number: 1, spaceId: 's' }
+  const execution = { ...intake, ...repo, issueKey, id: 'e', sessionId: 'worker', seats: [{ deliveryId: 'd', status: 'held' }],
     deliveries: [{ id: 'd', sessionId: 'worker', status: 'accepted' }] }
   const saved = []
   const executionStore = {
@@ -176,10 +202,10 @@ function fixture() {
     getById: id => id === execution.id ? structuredClone(execution) : null,
     update: (_, mutate) => mutate(execution),
   }
-  return { executionStore, reviewStore: { list: () => [] }, adjudicationStore: { list: () => [] },
+  return { executionStore, intakeStore: { getTakeover: () => intake }, reviewStore: { list: () => [] }, adjudicationStore: { list: () => [] },
     canActInSpace: () => true, readEvents: async () => turn(1, 'd', result), saved, execution,
     taskReturn: { listReturns: async () => saved, listPendingDecisions: () => [],
-      returnResult: async input => saved.push({ ...input, spaceId: 's', issueKey, sourceSessionId: input.sessionId }) } }
+      returnResult: async input => saved.push({ ...input, ...input.assignment, spaceId: 's', issueKey, sourceSessionId: input.sessionId }) } }
 }
 test('原生重启回放只忽略无投递标识的可信上下文', async () => {
   const contexts = ['runtime-context', 'skill-catalog', 'time-context'].map(kind => ({ kind }))
@@ -188,7 +214,7 @@ test('原生重启回放只忽略无投递标识的可信上下文', async () =>
     const f = fixture()
     const sources = extra ? [...contexts, extra] : contexts
     const events = turn(1, 'd', result).toSpliced(2, 0, ...sources.map(source => ({ type: 'user/message', data: { source } })))
-    f.readEvents = async () => events.map((event, i) => ({ ...event, seq: 7 + i }))
+    f.readEvents = async () => withCandidate(events.map((event, i) => ({ ...event, seq: 7 + i })))
     assert.equal((await recoverResults(f))[0].status, extra ? 'unverified' : 'found')
     assert.equal(f.saved.length, 0)
     await recoverResults(f, true)
@@ -206,7 +232,7 @@ test('原生重启回放只忽略无投递标识的可信上下文', async () =>
 
 test('只读核对后只收原交办的最终回复，在线回执和重复补读不重计', async () => {
   const f = fixture()
-  f.readEvents = async () => [...turn(1, 'd', result), ...turn(2, 'other', { ...result, args: { ...args, summary: 'other' } }, 5)]
+  f.readEvents = async () => withCandidate([...turn(1, 'd', result), ...turn(2, 'other', { ...result, args: { ...args, summary: 'other' } }, 5)])
   assert.equal((await recoverResults(f))[0].status, 'found')
   assert.equal(f.saved.length, 0)
   await recoverResults(f, true)
@@ -269,7 +295,7 @@ test('登记回合与原生历史冲突时隔离该交办，后续工单仍可�
   stale.sessionId = stale.deliveries[0].sessionId = 'old'
   stale.deliveries[0].turn = 3
   f.executionStore.list = () => [stale, f.execution]
-  f.readEvents = async id => turn(1, 'd', id === 'old' ? { ...result, args: { ...args, reference: 'acme/app#2' } } : result)
+  f.readEvents = async id => withCandidate(turn(1, 'd', id === 'old' ? { ...result, args: { ...args, reference: 'acme/app#2' } } : result))
   assert.deepEqual((await recoverResults(f, true)).map(row => row.status), ['conflict', 'received'])
   assert.equal(f.saved.length, 1)
 })
@@ -293,7 +319,7 @@ test('卸载后原生 UNKNOWN_TOOL 允许原参数补收，错误文本不能覆
     const f = fixture()
     const events = missingTool()
     change?.(events)
-    f.readEvents = async () => events
+    f.readEvents = async () => withCandidate(events)
     const [row] = await recoverResults(f, true)
     const end = events.at(-1).data.reason.kind
     if (end !== 'completed') assert.equal(row.status, end)
@@ -306,7 +332,7 @@ test('历史已结算交办不产生补问，单项读取失败不污染独立�
   const unreadable = { ...f.execution, id: 'bad', issueKey: 'github.com/acme/app#2', sessionId: 'other',
     deliveries: [{ id: 'd', sessionId: 'other', status: 'accepted' }] }
   f.executionStore.list = () => [ended, unreadable, f.execution]
-  f.readEvents = async id => { if (id === 'other') throw new Error('offline'); return turn(1, 'd', result) }
+  f.readEvents = async id => { if (id === 'other') throw new Error('offline'); return withCandidate(turn(1, 'd', result)) }
   assert.deepEqual((await recoverResults(f, true)).map(x => x.status), ['unverified', 'received'])
   assert.equal(f.saved.length, 1)
 })
