@@ -1,3 +1,4 @@
+import { resumeManagement } from '../resume-management.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -40,7 +41,7 @@ async function waitFor(check, timeoutMs = 3000) {
   throw new Error('waitFor timed out')
 }
 
-function bootRealApply() {
+async function bootRealApply() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-hive-coalesce-apply-'))
   const stateDir = path.join(root, 'state')
   fs.mkdirSync(stateDir, { recursive: true })
@@ -147,6 +148,7 @@ function bootRealApply() {
     for (const fn of listeners) fn({ id: sessionId }, event)
   }
   const tool = name => tools.find(item => item.name === name)
+  await resumeManagement(tool('hive_lifecycle'), 'session-manager', mainPath)
   const dispose = () => {
     for (const fn of effects.splice(0).reverse()) { try { fn() } catch {} }
     try { entry?.coalesce?.dispose?.() } catch {}
@@ -156,7 +158,7 @@ function bootRealApply() {
 }
 
 test('咨询仍在合批队列时，提前出现的答复不得回投', async t => {
-  const h = bootRealApply()
+  const h = await bootRealApply()
   t.after(() => h.dispose())
   const input = { spaceId: h.space.id, consultId: 'pending-batch', ticket: 'acme-org/service#34', question: '请确认进度' }
   const run = () => h.tool('hive_consult_owner').execute(input, { agent: { id: 'session-asker-a' } })
@@ -170,7 +172,7 @@ test('咨询仍在合批队列时，提前出现的答复不得回投', async t 
 })
 
 test('排队后负责人离开原工作区，刷新不向旧任投递', async t => {
-  const h = bootRealApply()
+  const h = await bootRealApply()
   t.after(() => h.dispose())
   const input = { spaceId: h.space.id, consultId: 'owner-left', ticket: 'acme-org/service#34', question: '请确认进度' }
   await h.tool('hive_consult_owner').execute(input, { agent: { id: 'session-asker-a' } })
@@ -180,7 +182,7 @@ test('排队后负责人离开原工作区，刷新不向旧任投递', async t 
 })
 
 test('real apply: interleaved two-ticket normal messages coalesce once for busy owner and replies route back per original request', async t => {
-  const h = bootRealApply()
+  const h = await bootRealApply()
   t.after(() => h.dispose())
   const consultTool = h.tool('hive_consult_owner')
   const exchangeTool = h.tool('hive_exchange')
@@ -240,7 +242,7 @@ test('real apply: interleaved two-ticket normal messages coalesce once for busy 
 })
 
 test('real apply: stopIssue and permission tightening take effect immediately without coalesce delay', async t => {
-  const h = bootRealApply()
+  const h = await bootRealApply()
   t.after(() => h.dispose())
   const { coalesce, hiveRemote } = h.entry
   assert.ok(coalesce, 'coalesce service exposed on host entry')
@@ -286,7 +288,7 @@ test('package.json files covers nested lib/coalesce files in offline npm pack dr
 })
 
 test('real apply: /hive-clear-data command clears coalesce memory, timers and disk through index wiring', async t => {
-  const h = bootRealApply()
+  const h = await bootRealApply()
   t.after(() => h.dispose())
   const { coalesce } = h.entry
   const clearCmd = h.registeredCommands.find(cmd => cmd.name === 'hive-clear-data')
