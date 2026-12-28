@@ -828,7 +828,7 @@ window.__ModuleLoader__.load({
         customColor: '自定义颜色（#RRGGBB）',
         saveSpace: '保存空间信息',
         saving: '保存中…',
-        managerTitle: '项目主管', chatManager: '与主管聊天', newManager: '首次打开将创建专属会话，无需工单', bindManager: '请先绑定工作区', managerReady: '已登记', defaultManagerModel: '宿主默认', openingManager: '打开中…',
+        managerTitle: '项目主管', chatManager: '与主管聊天', newManager: '首次打开将创建专属会话，无需工单', bindManager: '请先绑定工作区', managerReady: '已登记', defaultManagerModel: '宿主默认', openingManager: '打开中…', managerArchivedStatus: '已归档', unarchiveManager: '取消归档并打开原主管', unarchivingManager: '恢复中…', unarchiveManagerFailed: '取消归档未完成，请重试或手动取消归档。', managerBindingChanged: '主管绑定已变更，未打开其他会话，请重试。', unarchiveUnavailable: '当前环境不支持直接取消归档，请在会话列表开启「显示已归档」后手动取消归档。',
         savedSpace: '空间信息已保存。',
         removeSpace: '删除项目空间', confirmRemove: '确认删除', removedSpace: '已删除项目空间', deletingSpace: '删除中…',
         removeHint: '此操作不可撤销。仅删除 Hive 空间及其绑定，保留仓库、工作树、分支、会话和工单记录。',
@@ -1660,7 +1660,7 @@ window.__ModuleLoader__.load({
         customColor: 'Custom color (#RRGGBB)',
         saveSpace: 'Save space settings',
         saving: 'Saving…',
-        managerTitle: 'Project manager', chatManager: 'Chat with manager', newManager: 'First click creates a dedicated chat. No issue needed.', bindManager: 'Bind a workspace first', managerReady: 'Registered', defaultManagerModel: 'Host default', openingManager: 'Opening…',
+        managerTitle: 'Project manager', chatManager: 'Chat with manager', newManager: 'First click creates a dedicated chat. No issue needed.', bindManager: 'Bind a workspace first', managerReady: 'Registered', defaultManagerModel: 'Host default', openingManager: 'Opening…', managerArchivedStatus: 'Archived', unarchiveManager: 'Unarchive & open manager', unarchivingManager: 'Restoring…', unarchiveManagerFailed: 'Unarchive did not complete. Retry or unarchive manually.', managerBindingChanged: 'Manager binding changed; no other session was opened. Please retry.', unarchiveUnavailable: 'Direct unarchive is unavailable. Enable "Archived sessions" and unarchive manually.',
         savedSpace: 'Space settings saved.',
         removeSpace: 'Delete space', confirmRemove: 'Confirm deletion', removedSpace: 'Deleted space', deletingSpace: 'Deleting…',
         removeHint: 'This permanently removes the Hive space and its bindings. Repositories, worktrees, branches, sessions and issue history are kept.',
@@ -2865,29 +2865,81 @@ window.__ModuleLoader__.load({
             h('button', { type: 'button', className: 'hive-btn hive-remove', disabled: busy, onClick: confirm }, busy ? t('deletingSpace') : t('confirmRemove')))))
     }
 
-    function ManagerChat({ t, space, callRemote, openSession }) {
+    function ManagerChat({ t, space, callRemote, openSession, unarchiveSession }) {
       const [opening, setOpening] = useState(false)
       const [error, setError] = useState(null)
+      const [archived, setArchived] = useState(null)
+      const [restoring, setRestoring] = useState(false)
       const repo = space.multiRepoMode ? space.coordinationRepo : space.repo
       const info = space.managerChat
+      const canUnarchive = typeof unarchiveSession === 'function'
+      const recordError = err => {
+        if (err?.code === 'hive/manager-archived') {
+          const sessionId = typeof err?.details?.sessionId === 'string' && err.details.sessionId.trim() ? err.details.sessionId : null
+          const workspaceId = typeof err?.details?.workspaceId === 'string' && err.details.workspaceId.trim() ? err.details.workspaceId : null
+          const bindingOk = Boolean(sessionId && workspaceId && repo?.workspaceId && workspaceId === repo.workspaceId)
+          const claimOk = !info?.sessionId || info.sessionId === sessionId
+          setArchived(bindingOk && claimOk ? { sessionId, workspaceId } : null)
+        } else {
+          setArchived(null)
+        }
+        setError(err?.message || t('unarchiveManagerFailed'))
+      }
       const open = async () => {
         setOpening(true)
         setError(null)
         try {
           const { sessionId } = await callRemote('managerChat', { spaceId: space.id })
+          setArchived(null)
           await openSession(sessionId)
-        } catch (err) { setError(err.message) } finally { setOpening(false) }
+        } catch (err) { recordError(err) } finally { setOpening(false) }
+      }
+      const restore = async () => {
+        if (!archived || !canUnarchive) return
+        const bindingOk = Boolean(repo?.workspaceId && archived.workspaceId === repo.workspaceId)
+        const claimOk = !info?.sessionId || info.sessionId === archived.sessionId
+        if (!bindingOk || !claimOk) {
+          setArchived(null)
+          setError(t('managerBindingChanged'))
+          return
+        }
+        setOpening(true)
+        setRestoring(true)
+        setError(null)
+        try {
+          await unarchiveSession(archived.sessionId)
+          const reopened = await callRemote('managerChat', { spaceId: space.id })
+          if (reopened?.sessionId !== archived.sessionId) {
+            setArchived(null)
+            setError(t('managerBindingChanged'))
+            return
+          }
+          setArchived(null)
+          await openSession(reopened.sessionId)
+        } catch (err) {
+          if (err?.code === 'hive/manager-archived') {
+            const sameTarget = err?.details?.sessionId === archived.sessionId && err?.details?.workspaceId === archived.workspaceId
+            recordError(err)
+            setError(sameTarget ? t('unarchiveManagerFailed') : t('managerBindingChanged'))
+          } else {
+            setError(err?.message || t('unarchiveManagerFailed'))
+          }
+        } finally { setRestoring(false); setOpening(false) }
       }
       return h('section', { className: 'hive-card' },
         h('div', { className: 'hive-card-head' },
           h('div', null, h('h2', { className: 'hive-card-title' }, `🐝 ${space.name} · ${t('managerTitle')}`),
-            h('p', { className: 'hive-card-desc' }, !repo ? t('bindManager') : info?.sessionId
+            h('p', { className: 'hive-card-desc' }, !repo ? t('bindManager') : archived ? t('managerArchivedStatus') : info?.sessionId
               ? [info.status || t('managerReady'), info.model].filter(Boolean).join(' · ') : t('newManager'))),
-          h('button', { type: 'button', className: 'hive-btn hive-btn-primary', disabled: !repo || opening, onClick: open }, t(opening ? 'openingManager' : 'chatManager'))),
-        error ? h('p', { role: 'alert' }, error) : null)
+          h('button', { type: 'button', className: 'hive-btn hive-btn-primary', disabled: !repo || opening, onClick: open }, t(opening && !restoring ? 'openingManager' : 'chatManager'))),
+        error ? h('div', { role: 'alert', className: 'hive-actions', style: { marginTop: 10 } },
+          h('span', { className: 'hive-card-desc', style: { margin: 0 } }, error),
+          archived && canUnarchive
+            ? h('button', { type: 'button', className: 'hive-btn', disabled: opening, onClick: restore }, t(restoring ? 'unarchivingManager' : 'unarchiveManager'))
+            : null) : null)
     }
 
-    function SpaceDetail({ t, space, snapshot, callRemote, refresh, notify, openSession, startConsult }) {
+    function SpaceDetail({ t, space, snapshot, callRemote, refresh, notify, openSession, unarchiveSession, startConsult }) {
       const [busy, setBusy] = useState(false)
       const [adding, setAdding] = useState(false)
       const [notice, setNotice] = useState(null)
@@ -2902,7 +2954,7 @@ window.__ModuleLoader__.load({
         } finally { setBusy(false) }
       }
       return h('div', { className: 'hive-detail' },
-        h(ManagerChat, { t, space, callRemote, openSession }),
+        h(ManagerChat, { t, space, callRemote, openSession, unarchiveSession }),
         notice ? h('p', { className: 'hive-notice', role: 'status' }, notice) : null,
         h(SpaceInfoForm, { key: space.id, t, space, options: snapshot.options, busy, onSave: args => run('updateSpace', args, t('savedSpace')) }),
         space.multiRepoMode && !space.coordinationRepo
@@ -2936,7 +2988,7 @@ window.__ModuleLoader__.load({
         } }))
     }
 
-    function SpacesPage({ t, callRemote, openSession, startConsult }) {
+    function SpacesPage({ t, callRemote, openSession, unarchiveSession, startConsult }) {
       const [snapshot, setSnapshot] = useState(null)
       const [selectedId, setSelectedId] = useState(null)
       const [creating, setCreating] = useState(false)
@@ -2988,7 +3040,7 @@ window.__ModuleLoader__.load({
                   setNotice(t('created'))
                 } finally { setBusy(false) }
               },
-            }) : selected ? h(SpaceDetail, { key: selected.id, t, space: selected, snapshot, callRemote, refresh, notify: setNotice, openSession, startConsult }) : h('div', { className: 'hive-panel hive-empty' }, t('emptyDetail'))
+            }) : selected ? h(SpaceDetail, { key: selected.id, t, space: selected, snapshot, callRemote, refresh, notify: setNotice, openSession, unarchiveSession, startConsult }) : h('div', { className: 'hive-panel hive-empty' }, t('emptyDetail'))
             ) : null)
     }
 
@@ -5629,7 +5681,7 @@ window.__ModuleLoader__.load({
     }
     const HIVE_TABS = [['board', 'navBoard'], ['inbox', 'navInbox'], ['inspections', 'navInspections'], ['automation', 'navAutomation'], ['spaces', 'navSpaces'], ['settings', 'navSettings']]
 
-    function HivePanel({ t, callRemote, openSession, startConsult, discuss, statusStore, handoffUnclaimed, prepareDraft, continueInspection, entryClicks }) {
+    function HivePanel({ t, callRemote, openSession, unarchiveSession, startConsult, discuss, statusStore, handoffUnclaimed, prepareDraft, continueInspection, entryClicks }) {
       const [tab, setTab] = useState('board')
       // undefined = loading, null = failed (board opens), object = onboarding payload.
       const [onboarding, setOnboarding] = useState(undefined)
@@ -5711,7 +5763,7 @@ window.__ModuleLoader__.load({
                       : tab === 'inbox' ? h(InboxPage, { t, callRemote, locateTask, openSession, discuss, prepareDraft })
                       : tab === 'inspections' ? h(InspectionHistoryPage, { t, callRemote, openSession, continueInspection })
                       : tab === 'automation' ? h(AutomationPage, { t, callRemote })
-                      : tab === 'spaces' ? h(SpacesPage, { t, callRemote, openSession, startConsult })
+                      : tab === 'spaces' ? h(SpacesPage, { t, callRemote, openSession, unarchiveSession, startConsult })
                       : h(SettingsPage, { t, callRemote })),
                   wizardVisible && wizardMinimized
                     ? h('div', { className: 'hive-wizard-chip' },
@@ -5743,6 +5795,7 @@ window.__ModuleLoader__.load({
           if (!result?.ok) {
             const err = new Error(result?.error?.message ?? 'hive/' + method + ' failed')
             err.code = result?.error?.code
+            if (result?.error?.details !== undefined) err.details = result.error.details
             throw err
           }
           return result.value
@@ -5750,6 +5803,11 @@ window.__ModuleLoader__.load({
         const openSession = (sessionId) => {
           const nav = ctx.get('uiWorkspace')
           if (nav?.openSession) return nav.openSession(sessionId)
+        }
+        const unarchiveSession = (sessionId) => {
+          const nav = ctx.get('uiWorkspace')
+          if (typeof nav?.unarchiveSession !== 'function') return Promise.reject(new Error(t('unarchiveUnavailable')))
+          return nav.unarchiveSession(sessionId)
         }
         const startConsult = (workspaceId, repoName) => {
           const nav = ctx.get('uiWorkspace')
@@ -5920,7 +5978,7 @@ window.__ModuleLoader__.load({
           ctx.effect(() => ctx.on('connection/reset', () => statusStore.kick()), 'ghost-hive: refresh on reconnect')
         }
         ctx.effect(() => ctx.slots.inject('main', () => ctx.slots.register({
-          name: 'main', key: PANEL_ID, locale: NS, inject: () => ({ t, callRemote, openSession, startConsult, discuss: discussWithManager, statusStore, handoffUnclaimed, prepareDraft, continueInspection, entryClicks }),
+          name: 'main', key: PANEL_ID, locale: NS, inject: () => ({ t, callRemote, openSession, unarchiveSession: typeof ctx.get('uiWorkspace')?.unarchiveSession === 'function' ? unarchiveSession : undefined, startConsult, discuss: discussWithManager, statusStore, handoffUnclaimed, prepareDraft, continueInspection, entryClicks }),
         }, HivePanel)), 'ghost-hive: main panel')
         ctx.effect(() => ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
           name: 'sidebar.panellist', id: PANEL_ID, order: 20, label: () => t('panel'), locale: NS,

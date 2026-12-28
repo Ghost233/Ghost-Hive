@@ -96,6 +96,18 @@ function resolveSpaceManager(space, intakes, workspaces) {
   const matches = Array.isArray(workspace?.sessionIds) && workspace.sessionIds.includes(claim.sessionId)
   return { claimCount: 1, sessionId: matches ? claim.sessionId : null }
 }
+function isSessionArchived(registry, sessionId) {
+  if (!sessionId) return false
+  const ids = registry?.archivedSessionIds
+  return ids instanceof Set ? ids.has(sessionId) : Array.isArray(ids) && ids.includes(sessionId)
+}
+function managerArchivedError(sessionId, workspaceId) {
+  return new RemoteError(
+    'hive/manager-archived',
+    `主管会话已归档（${sessionId}）。可在会话列表开启「显示已归档」后手动「取消归档」。`,
+    { sessionId, workspaceId },
+  )
+}
 
 /**
  * Shared inbox projection for the read endpoint and the decision endpoints.
@@ -537,6 +549,10 @@ export class HiveRemoteService extends TypertRemoteService {
       }
       if (!manager.sessionId) {
         const error = new Error(`空间「${space.name}」已登记的总管会话已不在绑定工作区成员中。`); error.code = 'manager-unavailable'; throw error
+      }
+      if (isSessionArchived(this.registry, manager.sessionId)) {
+        const primary = space.multiRepoMode ? space.coordinationRepo : space.repo
+        throw managerArchivedError(manager.sessionId, primary?.workspaceId)
       }
       return { ok: true, spaceId: space.id, spaceName: space.name, repoKey: ref.repoKey, number: ref.number, url: ref.url, managerSessionId: manager.sessionId }
     } catch (error) { throw toRemoteError(error) }
@@ -1192,9 +1208,14 @@ export class HiveRemoteService extends TypertRemoteService {
         const workspaces = this.registry.list()
         const workspace = workspaces.find(item => item.id === repo?.workspaceId)
         if (!matchesBinding(this.registry, workspace, repo)) throw new Error('请先核对并绑定主管工作区。')
-        const manager = resolveSpaceManager(space, this.intakeStore.listTakeovers(), workspaces)
-        if (manager.claimCount && !manager.sessionId) throw new Error('主管会话冲突或已离开工作区，请核对原会话。')
-        return { space, repo, workspace, sessionId: manager.sessionId }
+        const claim = resolveSpaceManagerClaim(space, this.intakeStore.listTakeovers())
+        if (claim.claimCount !== 1) {
+          if (claim.claimCount) throw new Error('主管会话冲突或已离开工作区，请核对原会话。')
+          return { space, repo, workspace, sessionId: null }
+        }
+        if (!Array.isArray(workspace.sessionIds) || !workspace.sessionIds.includes(claim.sessionId)) throw new Error('主管会话冲突或已离开工作区，请核对原会话。')
+        if (isSessionArchived(this.registry, claim.sessionId)) throw managerArchivedError(claim.sessionId, workspace.id)
+        return { space, repo, workspace, sessionId: claim.sessionId }
       }
       const initial = current()
       if (initial.sessionId) return { sessionId: initial.sessionId }
