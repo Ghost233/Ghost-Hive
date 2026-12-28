@@ -1,11 +1,15 @@
-import { isDeepStrictEqual } from 'node:util'
+import { isDeepStrictEqual, promisify } from 'node:util'
+import { execFile } from 'node:child_process'
+import fs from 'node:fs'
+import path from 'node:path'
+import { readCandidate, assertDescendsFromBase, testCommandDigest } from '../review.js'
 import { nextWithSignal } from '../supervisor.js'
 import { noticeMessage } from '../reminders.js'
 import { redactSensitiveText } from '../redact.js'
 import { summarizeDelivery } from '../execution.js'
 import { parseWorkReference } from '../github-issue.js'
 
-function resultAssignments({ executionStore, reviewStore, adjudicationStore }) {
+function resultAssignments({ executionStore, reviewStore, adjudicationStore, intakeStore }) {
   const jobs = []
   const executions = new Map(executionStore.list().map(e => [e.id, e]))
   for (const e of executions.values()) {
@@ -13,7 +17,9 @@ function resultAssignments({ executionStore, reviewStore, adjudicationStore }) {
     const deliveryId = e.seats.at(-1)?.deliveryId
     const d = e.deliveries.find(item => item.id === deliveryId)
     if (!d || d.superseded || d.status === 'rejected' || d.sessionId !== e.sessionId) continue
-    jobs.push({ kind: 'task', issueKey: e.issueKey, spaceId: e.spaceId, executionId: e.id, sessionId: e.sessionId, deliveryId,
+    const intake = intakeStore?.getTakeover({ repoKey: e.repoKey, number: e.number })
+    const intakeId = intake && intake.spaceId === e.spaceId && `${intake.repoKey}#${intake.number}` === e.issueKey ? intake.id : null
+    jobs.push({ kind: 'task', issueKey: e.issueKey, spaceId: e.spaceId, intakeId, executionId: e.id, sessionId: e.sessionId, deliveryId,
       userSeq: d.userSeq, turn: d.turn, endSeq: d.endSeq, endKind: d.endKind })
   }
   const reviews = new Map(reviewStore.list().map(r => [r.id, r]))
@@ -113,9 +119,8 @@ function finalResult(events, job) {
   if (tool !== expected || Object.keys(args).some(key => !fields.includes(key))) return 'invalid'
   if (job.kind === 'task' ? parseWorkReference(args.reference).key !== job.issueKey : args[fields[0]] !== job.id) return 'invalid'
   if (conflictsWithNativeCall(window, tool, args, receipt.turn)) return 'conflict'
-  return args
+  return { args, window, turn: receipt.turn }
 }
-
 
 async function extractHints(deps, text, current) {
   const { provider, model, timeoutMs } = deps.selection
@@ -242,6 +247,68 @@ export function missingEvidence(deps, report) {
   }
 }
 
+const exec = promisify(execFile)
+
+// A current Git object alone does not establish which native assignment observed it.
+function observedCandidate({ window, turn }, candidate, execution) {
+  const calls = new Map(window.filter(e => e.type === 'tool/call').map(e => [e.data.callId, e]))
+  return window.some(event => {
+    if (event.type !== 'tool/result') return false
+    const { message, error, meta, step, turn: resultTurn } = event.data
+    const call = calls.get(message?.toolCallId)
+    if (!call || call.seq >= event.seq || error || message.isError !== false || message.role !== 'tool'
+      || message.source?.kind !== 'tool' || message.source.callId !== call.data.callId
+      || resultTurn !== turn || call.data.turn !== turn || call.data.step !== step) return false
+    if (!['bash', 'run_code'].includes(call.data.name) || call.data.host || !Number.isSafeInteger(step)) return false
+    const input = call.data.name === 'bash' ? JSON.parse(call.data.arguments) : null
+    if (input?.run_in_background || (input?.workdir && fs.realpathSync(input.workdir) !== candidate.path)) return false
+    if (execution.testRuns?.some(run => run.sessionId === execution.sessionId && run.rootCallId === call.data.callId
+      && (call.data.name === 'run_code' || run.commandDigest === testCommandDigest(input.command))
+      && run.callSeq === call.seq && run.exitCode === 0 && run.head === candidate.head && run.branch === candidate.branch
+      && fs.realpathSync(run.cwd) === candidate.path)) return true
+    if (call.data.name !== 'bash' || !isDeepStrictEqual(event.sourceEventSeqs, [call.seq]) || !meta?.cwd) return false
+    return input.command === 'git rev-parse HEAD' && fs.realpathSync(meta.cwd) === candidate.path
+      && message.content?.length === 1 && message.content[0].type === 'text' && message.content[0].text.trim() === candidate.head
+  })
+}
+
+async function verifyTaskEvidence(deps, job, result) {
+  const record = deps.executionStore.getById(job.executionId)
+  const { evidence } = result.args
+  if (!job.intakeId || !record || record.seats.at(-1)?.status !== 'held' || record.deliveries.at(-1)?.id !== job.deliveryId
+    || !record.worktreePath || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(record.baseCommit) || !Array.isArray(evidence) || !evidence.length) return false
+  const { worktreePath, baseCommit } = record
+  const candidate = await readCandidate({ exec, worktreePath })
+  const { head, branch } = candidate
+  if (candidate.dirty || branch !== record.branch || head === baseCommit || !observedCandidate(result, candidate, record)) return false
+  const git = async args => (await exec('git', ['-C', candidate.path, ...args], { timeout: 5000 })).stdout
+  if (fs.realpathSync((await git(['rev-parse', '--show-toplevel'])).trimEnd()) !== candidate.path) return false
+  await assertDescendsFromBase({ exec, worktreePath, baseCommit, head })
+  const changed = new Set((await git(['diff', '--no-renames', '--diff-filter=AMT', '--name-only', '-z', baseCommit, head])).split('\0'))
+  if (!evidence.every(value => {
+    if (value === head) return true
+    if (typeof value !== 'string' || !value || /^[a-f0-9]{40,64}$/i.test(value)) return false
+    const file = path.resolve(candidate.path, value)
+    const relative = path.relative(candidate.path, file)
+    return changed.has(relative) && fs.realpathSync(file) === file && fs.statSync(file).isFile()
+  })) return false
+  if (!isDeepStrictEqual(await readCandidate({ exec, worktreePath }), candidate)) return false
+  const live = deps.executionStore.getById(job.executionId)
+  return live?.worktreePath === worktreePath && live.branch === branch && live.baseCommit === baseCommit
+}
+
+function taskReceiptStatus(returns, job) {
+  const sameIssue = returns.filter(r => r.issueKey === job.issueKey)
+  const matches = sameIssue.filter(r => r.deliveryId === job.deliveryId)
+  if (matches.length > 1) return 'conflict'
+  const receipt = matches[0]
+  if (receipt?.intakeId && receipt.executionId && receipt.deliveryId) {
+    return receipt.spaceId === job.spaceId && receipt.sourceSessionId === job.sessionId && receipt.intakeId === job.intakeId
+      && receipt.executionId === job.executionId ? 'received' : 'conflict'
+  }
+  if (sameIssue.some(r => !r.intakeId || !r.executionId || !r.deliveryId)) return 'unverified'
+}
+
 export async function recoverResults(deps, apply = false) {
   const { taskReturn, readEvents, canActInSpace } = deps
   const returns = await taskReturn.listReturns()
@@ -251,22 +318,28 @@ export async function recoverResults(deps, apply = false) {
     const row = { ...job, status: 'unverified' }
     report.push(row)
     try {
-      const existing = job.kind === 'task' ? returns.find(x => x.issueKey === job.issueKey)
-        : decisions.find(x => x.kind === job.kind && x.id === job.id && x.round === job.round)
-      if (existing) {
-        row.status = existing.spaceId === job.spaceId && existing.issueKey === job.issueKey
-          && (job.kind === 'task' ? existing.sourceSessionId === job.sessionId
-            && (!existing.executionId || existing.executionId === job.executionId) && (!existing.deliveryId || existing.deliveryId === job.deliveryId)
-            : existing.sessionId === job.sessionId && existing.executionId === job.executionId
-              && existing.executorSessionId === job.executorSessionId && existing.candidate === job.candidate) ? 'received' : 'conflict'
-        continue
+      if (job.kind === 'task') {
+        const status = taskReceiptStatus(returns, job)
+        if (status) { row.status = status; continue }
+      } else {
+        const existing = decisions.find(x => x.kind === job.kind && x.id === job.id && x.round === job.round)
+        if (existing) {
+          row.status = existing.spaceId === job.spaceId && existing.issueKey === job.issueKey
+            && existing.sessionId === job.sessionId && existing.executionId === job.executionId
+            && existing.executorSessionId === job.executorSessionId && existing.candidate === job.candidate ? 'received' : 'conflict'
+          continue
+        }
       }
-      const args = finalResult(await readEvents(job.sessionId), job)
-      if (typeof args === 'string') { row.status = args; continue }
+      const result = finalResult(await readEvents(job.sessionId), job)
+      if (typeof result === 'string') { row.status = result; continue }
+      if (job.kind === 'task' && !await verifyTaskEvidence(deps, job, result)) continue
       if (!apply) { row.status = 'found'; continue }
       if (!canActInSpace(job.spaceId) || !resultAssignments(deps).some(item => isDeepStrictEqual(item, job))) continue
-      if (job.kind === 'task') await taskReturn.returnResult({ ...args, sessionId: job.sessionId })
-      else if (job.kind === 'review') await deps.review(args, job.sessionId)
+      const { args } = result
+      if (job.kind === 'task') {
+        const { intakeId, executionId, deliveryId } = job
+        await taskReturn.returnResult({ ...args, sessionId: job.sessionId, assignment: { intakeId, executionId, deliveryId } })
+      } else if (job.kind === 'review') await deps.review(args, job.sessionId)
       else await deps.adjudication(args, job.sessionId)
       row.status = 'received'
     } catch (error) { row.reason = error.code ?? 'unverified' }
