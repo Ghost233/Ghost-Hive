@@ -47,6 +47,8 @@ test('#205 package manifest and offline npm pack include every new nested Skill 
       'package/lib/repo/index.js',
       'package/skills/hive-manager/SKILL.md',
       'package/skills/hive-configure-gh-account/SKILL.md',
+      'package/skills/hive-init/SKILL.md',
+      'package/skills/hive-init/init.mjs',
       'package/lib/repository-account.js',
       'package/skills/hive-repo-owner/SKILL.md',
     ]

@@ -329,21 +329,142 @@ test('creates nothing without a granted slot or a recorded start intent', async 
   assert.equal((await git(fixture.checkout, ['branch', '--list', 'issue/*'])).stdout.trim(), '')
 })
 
-test('refuses before writing when existing ignore rules do not cover .worktree', async (t) => {
+test('hive-init checks a bound repository, commits once and refuses remote drift', async t => {
+  const f = await initFixture({ ignore: 'none' })
+  t.after(() => fs.rmSync(f.root, { recursive: true, force: true }))
+  const dir = path.join(f.home, 'custom hive')
+  fs.mkdirSync(dir, { recursive: true })
+  const space = makeSpace(f.checkout)
+  fs.writeFileSync(path.join(dir, 'spaces.json'), JSON.stringify({ version: 1, spaces: [space] }))
+  const run = (...args) => execFileAsync(process.execPath, ['plugin/dsh-ghost-hive/skills/hive-init/init.mjs', path.join(dir, 'spaces.json'), space.id, ...args],
+    { env: { ...process.env, DSH_HOME: f.home } })
+  const head = async () => (await git(f.checkout, ['rev-parse', 'HEAD'])).stdout.trim()
+  const before = await head()
+  assert.match((await run('service', '--check')).stdout, /缺少规则/)
+  assert.equal(await head(), before)
+  assert.match((await run('acme-org/service')).stdout, /已提交/)
+  const commit = await head()
+  assert.notEqual(commit, before)
+  assert.match((await run('--all')).stdout, /已覆盖/)
+  assert.equal(await head(), commit)
+  assert.equal(fs.existsSync(path.join(f.checkout, '.worktree')), false)
+  await git(f.checkout, ['remote', 'set-url', 'origin', 'https://github.com/acme-org/other.git'])
+  await assert.rejects(run('service'), /REMOTE_MISMATCH/)
+  assert.equal(await head(), commit)
+})
+
+test('a hook cannot include an unrelated edit in the ignore commit', async t => {
+  const f = await initFixture({ ignore: 'none' })
+  t.after(() => fs.rmSync(f.root, { recursive: true, force: true }))
+  const head = () => git(f.checkout, ['rev-parse', 'HEAD']).then(r => r.stdout)
+  const before = await head()
+  fs.writeFileSync(path.join(f.checkout, 'notes.txt'), 'private')
+  fs.writeFileSync(path.join(f.checkout, '.git', 'hooks', 'pre-commit'), '#!/bin/sh\ngit add -- notes.txt\n', { mode: 0o755 })
+  await rejectsWith(prepareIssueWorktree(prepareOptions(f)), 'WORKTREE_IGNORE_COMMIT_FAILED')
+  assert.equal(await head(), before)
+  assert.equal((await git(f.checkout, ['status', '--porcelain'])).stdout, '?? notes.txt\n')
+})
+
+test('a concurrent edit after staging cannot enter the ignore commit', async t => {
+  const f = await initFixture({ ignore: 'none' })
+  t.after(() => fs.rmSync(f.root, { recursive: true, force: true }))
+  const options = prepareOptions(f)
+  const exec = (file, args, opts) => {
+    if (args.includes('update-ref') && args.includes('-m')) fs.appendFileSync(path.join(f.checkout, '.gitignore'), 'private/\n')
+    return options.exec(file, args, opts)
+  }
+  await prepareIssueWorktree({ ...options, exec })
+  assert.equal((await git(f.checkout, ['show', 'HEAD:.gitignore'])).stdout, '/.worktree/\n')
+  assert.equal(fs.readFileSync(path.join(f.checkout, '.gitignore'), 'utf8'), '/.worktree/\nprivate/\n')
+})
+
+test('missing ignore rule is committed once before concurrent issues, leaving staged changes alone', async t => {
+  const f = await initFixture({ ignore: 'none' })
+  t.after(() => fs.rmSync(f.root, { recursive: true, force: true }))
+  const repo = f.checkout
+  const before = (await git(repo, ['rev-parse', 'HEAD'])).stdout.trim()
+  fs.appendFileSync(path.join(repo, 'README.md'), 'staged\n')
+  await git(repo, ['add', 'README.md'])
+  fs.appendFileSync(path.join(repo, 'README.md'), 'unstaged\n')
+  const status = async () => (await git(repo, ['status', '--porcelain'])).stdout
+  const original = await status()
+  const first = prepareOptions(f)
+  const second = prepareOptions(f, { store: first.store, intake: makeIntake({ number: 22, id: 'other' }) })
+  const results = await Promise.all([first, second].map(prepareIssueWorktree))
+  assert.ok(results.every(r => r.prepared && r.record.baseCommit === f.devTip))
+  await prepareIssueWorktree(first)
+  assert.equal((await git(repo, ['rev-parse', 'HEAD^'])).stdout.trim(), before)
+  assert.equal((await git(repo, ['diff', '--name-only', 'HEAD^', 'HEAD'])).stdout, '.gitignore\n')
+  assert.equal((await git(repo, ['show', 'HEAD:.gitignore'])).stdout, '/.worktree/\n')
+  assert.equal(await status(), original)
+})
+
+test('missing ignore rule preserves existing lines and a failed commit can retry', async t => {
+  const f = await initFixture({ ignore: 'none' })
+  t.after(() => fs.rmSync(f.root, { recursive: true, force: true }))
+  const file = path.join(f.checkout, '.gitignore')
+  fs.writeFileSync(file, 'cache/\r\noutput/')
+  await git(f.checkout, ['add', '.gitignore'])
+  await git(f.checkout, ['commit', '-m', 'existing'])
+  const opts = prepareOptions(f)
+  const failCommit = (file, args, options) => args.includes('commit-tree') ? { code: 1, stderr: 'rejected' } : opts.exec(file, args, options)
+  await rejectsWith(prepareIssueWorktree({ ...opts, exec: failCommit }), 'WORKTREE_IGNORE_COMMIT_FAILED')
+  assert.equal(fs.readFileSync(file, 'utf8'), 'cache/\r\noutput/')
+  assert.equal((await git(f.checkout, ['status', '--porcelain'])).stdout, '')
+  assert.equal(opts.store.list().length, 0)
+  assert.ok((await prepareIssueWorktree(opts)).prepared)
+  assert.equal(fs.readFileSync(file, 'utf8'), 'cache/\r\noutput/\r\n/.worktree/\r\n')
+})
+
+test('missing ignore rule never commits a dirty file or follows a link', async t => {
+  const f = await initFixture({ ignore: 'none' })
+  t.after(() => fs.rmSync(f.root, { recursive: true, force: true }))
+  const file = path.join(f.checkout, '.gitignore')
+  const outside = path.join(f.root, 'outside')
+  fs.writeFileSync(outside, 'user data')
+  fs.symlinkSync(outside, file)
+  const opts = prepareOptions(f)
+  await rejectsWith(prepareIssueWorktree(opts), 'WORKTREE_IGNORE_COMMIT_FAILED')
+  assert.equal(fs.readFileSync(outside, 'utf8'), 'user data')
+  fs.unlinkSync(file)
+  fs.writeFileSync(file, 'staged\n')
+  await git(f.checkout, ['add', '.gitignore'])
+  fs.appendFileSync(file, 'not staged\n')
+  await rejectsWith(prepareIssueWorktree(opts), 'WORKTREE_IGNORE_COMMIT_FAILED')
+  assert.equal((await git(f.checkout, ['show', ':.gitignore'])).stdout, 'staged\n')
+  assert.equal(fs.readFileSync(file, 'utf8'), 'staged\nnot staged\n')
+  assert.equal(opts.store.list().length, 0)
+})
+
+test('missing ignore rule does not commit when the worktree root is a file', async t => {
+  const f = await initFixture({ ignore: 'none' })
+  t.after(() => fs.rmSync(f.root, { recursive: true, force: true }))
+  fs.writeFileSync(path.join(f.checkout, '.worktree'), 'keep')
+  await rejectsWith(prepareIssueWorktree(prepareOptions(f)), 'WORKTREE_DIR_UNAVAILABLE')
+  assert.equal(fs.existsSync(path.join(f.checkout, '.gitignore')), false)
+})
+
+test('missing ignore rule rolls back a new file when a real hook rejects the commit', async t => {
+  const f = await initFixture({ ignore: 'none' })
+  t.after(() => fs.rmSync(f.root, { recursive: true, force: true }))
+  fs.writeFileSync(path.join(f.checkout, '.git', 'hooks', 'pre-commit'), '#!/bin/sh\nexit 1\n', { mode: 0o755 })
+  await rejectsWith(prepareIssueWorktree(prepareOptions(f)), 'WORKTREE_IGNORE_COMMIT_FAILED')
+  assert.equal(fs.existsSync(path.join(f.checkout, '.gitignore')), false)
+  assert.equal((await git(f.checkout, ['status', '--porcelain'])).stdout, '')
+})
+
+test('reuses an existing local ignore rule without creating a commit', async t => {
   const fixture = await initFixture({ ignore: 'none' })
   t.after(() => fs.rmSync(fixture.root, { recursive: true, force: true }))
   const store = openWorktreeStore(path.join(fixture.root, 'state', 'worktrees.json'))
-  await rejectsWith(prepareIssueWorktree(prepareOptions(fixture, { store })), 'WORKTREE_NOT_IGNORED')
-  assert.equal(fs.existsSync(path.join(fixture.checkout, '.worktree')), false)
-  assert.equal(store.list().length, 0)
-
-  // Pre-existing local exclude configuration is reused as-is; Hive never edits it.
+  const head = await git(fixture.checkout, ['rev-parse', 'HEAD'])
   const exclude = path.join(fixture.checkout, '.git', 'info', 'exclude')
   const before = fs.readFileSync(exclude, 'utf8')
   fs.appendFileSync(exclude, '.worktree/\n')
   const result = await prepareIssueWorktree(prepareOptions(fixture, { store }))
   assert.equal(result.prepared, true)
   assert.equal(fs.readFileSync(exclude, 'utf8'), `${before}.worktree/\n`)
+  assert.equal((await git(fixture.checkout, ['rev-parse', 'HEAD'])).stdout, head.stdout)
 })
 
 test('keeps a failed scene and resumes the same registration without repeating a completed init', async (t) => {
