@@ -1,3 +1,4 @@
+import { waitForReconciliation } from '../resume-management.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -67,7 +68,7 @@ function workspace(root, id, members) {
   return { id, title: id, path: path.join(root, id), sessionIds: members }
 }
 
-function bootTools(options = {}) {
+async function bootTools(options = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-hive-repo-tools-'))
   const stateDir = path.join(root, 'state')
   const workspaces = new Map([
@@ -202,8 +203,10 @@ function bootTools(options = {}) {
     userQuestions: stubs.userQuestions,
     inject: (_deps, callback) => callback(host),
   }
-  apply(host, { stateDir, ...options })
+  const { hiveRemote } = apply(host, { stateDir, ...options })
   const tool = name => captured.find(item => item.name === name)
+  await waitForReconciliation(tool('hive_lifecycle'))
+  await hiveRemote.changeScheduling('resume', await hiveRemote.schedulingStatus(), true)
   const flush = async () => { await new Promise(resolve => setTimeout(resolve, 15)) }
   const writeNote = (ownerSessionId, payload) => emit(ownerSessionId, 'assistant/message', {
     message: { role: 'assistant', content: [{ type: 'text', text: REPO_NOTE_MARKER + ' ' + JSON.stringify(payload) }] },
@@ -214,7 +217,7 @@ function bootTools(options = {}) {
 }
 
 test('已注册 hive_read_project_map 校验当前主管和空间内合法来源，拒绝猜测 spaceId 读取其他空间资料', async () => {
-  const h = bootTools()
+  const h = await bootTools()
   try {
     // 生成本空间有效说明，确保“详情”不是空数据下被拒绝。
     const generated = await h.tool('hive_generate_repo_description').execute(
@@ -270,7 +273,7 @@ function nativeAgent(sessionId, cwd, readEvents) {
 }
 
 test('已注册 hive_initialize_repo_descriptions 只在当前原生用户回合明确要求时唤醒：否定、讨论、条件与外部来源全部零副作用', async () => {
-  const h = bootTools()
+  const h = await bootTools()
   try {
     const args = { spaceId: h.spaces.hub.id, repositories: ['payments', 'web-console'], requesterLabel: 'user' }
     const turn = (text, source = { kind: 'user' }) => [
@@ -322,7 +325,7 @@ test('已注册 hive_initialize_repo_descriptions 只在当前原生用户回合
 })
 
 test('已注册 hive_initialize_repo_descriptions 按当前用户明确选择处理多仓与别名去重，跳过协调仓，参数不能扩权到未选仓库', async () => {
-  const h = bootTools()
+  const h = await bootTools()
   try {
     // 用户只选 payments；即使模型只传 web-console，也不能借单仓参数越权唤醒。
     const onlyPay = nativeAgent('session-current-manager', h.cwd('ws-coord'), async () => currentUserTurn('仅初始化 payments 的仓库说明'))
@@ -374,7 +377,7 @@ test('已注册 hive_initialize_repo_descriptions 只授权初始化动作实际
     ['请初始化 payments 和 acme-org/payments 的仓库说明，不要初始化 web-console', ['ws-pay']],
   ]
   for (const [text, expected] of limitedCases) {
-    const h = bootTools()
+    const h = await bootTools()
     try {
       const manager = nativeAgent('session-current-manager', h.cwd('ws-coord'), async () => currentUserTurn(text))
       const result = await h.tool('hive_initialize_repo_descriptions').execute(args(h), h.exec(manager))
@@ -390,7 +393,7 @@ test('已注册 hive_initialize_repo_descriptions 只授权初始化动作实际
 
   // 前面的查询没有初始化对象，后面的初始化动作也没有点名仓库：范围不清，保守拒绝。
   for (const text of ['web-console 只查看现有简介，初始化仓库说明', '先看看 payments 的进度，再初始化仓库说明']) {
-    const h = bootTools()
+    const h = await bootTools()
     try {
       const manager = nativeAgent('session-current-manager', h.cwd('ws-coord'), async () => currentUserTurn(text))
       await assert.rejects(
@@ -412,7 +415,7 @@ test('已注册 hive_initialize_repo_descriptions 只授权初始化动作实际
     ['先看看 payments 的进度，再初始化 payments、ws-web 和 acme-org/payments 的仓库说明', ['ws-pay', 'ws-web']],
   ]
   for (const [text, expected] of multiCases) {
-    const h = bootTools()
+    const h = await bootTools()
     try {
       const manager = nativeAgent('session-current-manager', h.cwd('ws-coord'), async () => currentUserTurn(text))
       const result = await h.tool('hive_initialize_repo_descriptions').execute(args(h), h.exec(manager))
@@ -426,7 +429,7 @@ test('已注册 hive_initialize_repo_descriptions 只授权初始化动作实际
 })
 
 test('已注册 hive_initialize_repo_descriptions 仅按显式多仓选择逐仓初始化，绑定不触发，可分别读到名称、简介和详情', async () => {
-  const h = bootTools()
+  const h = await bootTools()
   try {
     const batchTool = h.tool('hive_initialize_repo_descriptions')
     assert.ok(batchTool, '应注册批量初始化仓库说明工具')
@@ -489,7 +492,7 @@ test('已注册 hive_initialize_repo_descriptions 仅按显式多仓选择逐仓
 })
 
 test('已注册 hive_initialize_repo_descriptions 拒绝越权混合选择与空选择，整批不唤醒任何负责人', async () => {
-  const h = bootTools()
+  const h = await bootTools()
   try {
     const batchTool = h.tool('hive_initialize_repo_descriptions')
     assert.ok(batchTool)
@@ -515,7 +518,7 @@ test('已注册 hive_initialize_repo_descriptions 拒绝越权混合选择与空
 
 
 test('已注册 hive_generate_repo_description 拒绝历史 mainSessionId 越权，允许现任主管按需生成且不唤醒其他负责人', async () => {
-  const h = bootTools()
+  const h = await bootTools()
   try {
     const generate = (spaceId, sessionAgent, repository) => h.tool('hive_generate_repo_description').execute(
       { spaceId, repository },
@@ -553,7 +556,7 @@ test('已注册 hive_generate_repo_description 拒绝历史 mainSessionId 越权
 })
 
 test('已注册 hive_generate_repo_description 支持显式刷新：普通请求复用，目标仓用户与接任主管可刷新并读到新边界，无权限来源不唤醒负责人', async () => {
-  const h = bootTools()
+  const h = await bootTools()
   try {
     const generate = (sessionAgent, extra = {}) => h.tool('hive_generate_repo_description').execute(
       { spaceId: h.spaces.hub.id, repository: 'payments', ...extra },
@@ -663,7 +666,7 @@ test('已注册 hive_generate_repo_description 支持显式刷新：普通请求
 test('已注册配置与状态工具及插件轮询：默认每天、间隔可调、无变化零模型、有变化只唤醒一次、停用后不唤醒且释放即停止', async () => {
   let current = Date.parse('2026-12-25T00:00:00.000Z')
   let version = 'a'.repeat(40)
-  const h = bootTools({ repoCheckPollMs: 20, repoCheckNow: () => current, repoCheckReadVersion: () => ({ ok: true, commit: version }) })
+  const h = await bootTools({ repoCheckPollMs: 20, repoCheckNow: () => current, repoCheckReadVersion: () => ({ ok: true, commit: version }) })
   const waitFor = async (predicate, timeoutMs = 2000) => {
     const started = Date.now()
     while (Date.now() - started < timeoutMs) {
@@ -716,7 +719,7 @@ test('已注册配置与状态工具及插件轮询：默认每天、间隔可�
 })
 
 test('已注册刷新失败时概览与详情仍读有效说明并显示原因，重试刷新成功后清除失败标记', async () => {
-  const h = bootTools()
+  const h = await bootTools()
   try {
     const manager = agent('session-current-manager', h.cwd('ws-coord'))
     const generate = extra => h.tool('hive_generate_repo_description').execute(
@@ -780,7 +783,7 @@ test('已注册刷新失败时概览与详情仍读有效说明并显示原因�
   }
 })
 test('检查配置权限：未注册会话/普通成员不可读全局或写入，写配置需主管且直接真实用户消息，拒绝全局、子代理、外部来源和参数不一致', async () => {
-  const h = bootTools()
+  const h = await bootTools()
   try {
     const hubId = h.spaces.hub.id
     const outsider = agent('unregistered-session', h.root)
@@ -846,7 +849,7 @@ test('检查配置权限：未注册会话/普通成员不可读全局或写入�
 })
 
 test('已注册绑定初始化开关只接受当前原生用户明确指定空间的开启或关闭，模型参数不能代替授权且切换不唤醒', async () => {
-  const h = bootTools()
+  const h = await bootTools()
   try {
     const persisted = () => openHiveStore(path.join(h.stateDir, 'spaces.json')).getSpace(h.spaces.hub.id)
     const setTool = h.tool('hive_set_repo_description_bind_init')
@@ -905,7 +908,7 @@ function makeNativeRepo(dir) {
 }
 
 test('原生绑定入口：多仓空间显式开启后真实绑定只唤醒新绑定的目标业务仓一次，重启保留同一说明，重复绑定和关闭均不再唤醒', async () => {
-  const h = bootTools({ extraWorkspace: true })
+  const h = await bootTools({ extraWorkspace: true })
   try {
     makeNativeRepo(path.join(h.root, 'ws-new'))
     const setTool = h.tool('hive_set_repo_description_bind_init')
@@ -967,7 +970,7 @@ test('原生绑定入口：多仓空间显式开启后真实绑定只唤醒新�
 })
 
 test('原生绑定入口：默认关闭时真实绑定不创建负责人、不投递，也不生成说明记录', async () => {
-  const h = bootTools({ extraWorkspace: true })
+  const h = await bootTools({ extraWorkspace: true })
   try {
     const repoDir = path.join(h.root, 'ws-new')
     makeNativeRepo(repoDir)

@@ -1,3 +1,4 @@
+import { waitForReconciliation } from '../resume-management.mjs'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -28,8 +29,9 @@ test('real plugin apply blocks due wake prompts while the lifecycle gate is clos
   const noop = () => {}
   const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hive-apply-wake-gate-'))
   const disposers = []
+  let lifecycleTool
   const stubs = {
-    tools: { register: noop },
+    tools: { register: def => { if (def.name === 'hive_lifecycle') lifecycleTool = def } },
     logger: { info: noop, warn: noop, error: noop, debug: noop },
     workspaceRegistry: { list: () => [{ id: 'ws-fixed', name: 'Fixed', path: '/repo/fixed', sessionIds: ['fixed-worker'] }] },
     sessionController: {
@@ -66,6 +68,8 @@ test('real plugin apply blocks due wake prompts while the lifecycle gate is clos
     fs.rmSync(stateDir, { recursive: true, force: true })
   })
   const entry = getHostEntry('dsh-ghost-hive')
+  await waitForReconciliation(lifecycleTool)
+  await entry.hiveRemote.changeScheduling('resume', await entry.hiveRemote.schedulingStatus(), true)
   assert.ok(entry && entry.reminders && entry.lifecycle, 'real apply registered its host entry')
   const due = new Date(Date.now() - 1000).toISOString()
   entry.reminders.saveRule({ title: 'active wake', message: 'active', kind: 'once', startAt: due, mode: 'wake', targetSessionId: 'fixed-worker' })
@@ -88,8 +92,9 @@ test('real plugin apply wires role-wake resolution and blocks it while the lifec
   const noop = () => {}
   const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hive-apply-role-wake-gate-'))
   const disposers = []
+  let lifecycleTool
   const stubs = {
-    tools: { register: noop },
+    tools: { register: def => { if (def.name === 'hive_lifecycle') lifecycleTool = def } },
     logger: { info: noop, warn: noop, error: noop, debug: noop },
     workspaceRegistry: { list: () => [{ id: 'ws-role', name: 'Role', path: '/repo/role', sessionIds: ['mgr-1', 'mgr-2'] }] },
     sessionController: {
@@ -112,6 +117,8 @@ test('real plugin apply wires role-wake resolution and blocks it while the lifec
     fs.rmSync(stateDir, { recursive: true, force: true })
   })
   const entry = getHostEntry('dsh-ghost-hive')
+  await waitForReconciliation(lifecycleTool)
+  await entry.hiveRemote.changeScheduling('resume', await entry.hiveRemote.schedulingStatus(), true)
   const space = entry.store.createSpace({ name: 'Role Space' })
   entry.store.bindWorkspace({
     spaceId: space.id,
@@ -144,8 +151,9 @@ test('real plugin apply passes manager handover ledger into role wake and the re
   const noop = () => {}
   const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hive-apply-role-wake-handover-'))
   const disposers = []
+  let lifecycleTool
   const stubs = {
-    tools: { register: noop },
+    tools: { register: def => { if (def.name === 'hive_lifecycle') lifecycleTool = def } },
     logger: { info: noop, warn: noop, error: noop, debug: noop },
     workspaceRegistry: { list: () => [{ id: 'ws-role', name: 'Role', path: '/repo/role', sessionIds: ['mgr-1', 'mgr-2'] }] },
     sessionController: {
@@ -168,6 +176,8 @@ test('real plugin apply passes manager handover ledger into role wake and the re
     fs.rmSync(stateDir, { recursive: true, force: true })
   })
   const entry = getHostEntry('dsh-ghost-hive')
+  await waitForReconciliation(lifecycleTool)
+  await entry.hiveRemote.changeScheduling('resume', await entry.hiveRemote.schedulingStatus(), true)
   const space = entry.store.createSpace({ name: 'Role Handover Space' })
   entry.store.bindWorkspace({
     spaceId: space.id,

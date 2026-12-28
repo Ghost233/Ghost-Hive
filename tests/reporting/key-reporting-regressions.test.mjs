@@ -1,3 +1,4 @@
+import { resumeManagement } from '../resume-management.mjs'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -389,6 +390,7 @@ for (const archived of [false, true]) test('存档=' + archived + ' 返修 4b：
     permissionPresets: {}, llm: {}, jobs: {}, subagents: {},
   }
   const result = mod.apply(ctx, { stateDir })
+  await resumeManagement(tools.find(def => def.name === 'hive_lifecycle'), 'session-manager', mainPath)
   t.after(() => { result?.keyReporting?.dispose?.() })
   const scan = await result.keyReporting.scan()
   if (!archived) {

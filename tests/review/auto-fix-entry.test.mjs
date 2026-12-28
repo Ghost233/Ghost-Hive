@@ -1,3 +1,4 @@
+import { waitForReconciliation } from '../resume-management.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -149,6 +150,8 @@ async function makeEntryScene(t, { beforeApply = null } = {}) {
     await new Promise(resolve => setTimeout(resolve, 30))
     fs.rmSync(root, { recursive: true, force: true })
   })
+  await waitForReconciliation(captured.find(def => def.name === 'hive_lifecycle'))
+  await remote.changeScheduling('resume', await remote.schedulingStatus(), true)
   return { remote, stateDir, store, space, executionSpace, executionId, reviewId, prompts, sessionController, handlers, captured, axes, submitTool: captured.find(item => item.name === 'hive_submit_review_round'), resumeTool: captured.find(item => item.name === 'hive_resume_space'), pauseTool: captured.find(item => item.name === 'hive_pause_space') }
 }
 

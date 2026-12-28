@@ -1,3 +1,4 @@
+import { resumeManagement } from '../resume-management.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -145,8 +146,9 @@ test('真实 apply() 在 ctx 仅提供 get(workspaceRegistry) 时 deliveryReuse.
     list: () => [{ id: 'ws-main', path: mainPath, sessionIds: ['session-main-1'] }],
   }
   const noop = () => {}
+  let lifecycleTool
   const stubs = {
-    tools: { register: noop }, logger: { info: noop, warn: noop, error: noop, debug: noop },
+    tools: { register: def => { if (def.name === 'hive_lifecycle') lifecycleTool = def } }, logger: { info: noop, warn: noop, error: noop, debug: noop },
     workspaceRegistry: wsRegistry, sessionController: {}, sessions: {}, agents: {}, permissionPresets: {},
     llm: {}, jobs: {}, subagents: {}, commands: { register: noop }, userQuestions: {},
   }
@@ -163,6 +165,7 @@ test('真实 apply() 在 ctx 仅提供 get(workspaceRegistry) 时 deliveryReuse.
   fs.symlinkSync(hostModules, path.join(pkgCopy, 'node_modules'), 'dir')
   const mod = await import(pathToFileURL(path.join(pkgCopy, 'index.js')).href)
   const result = mod.apply(ctx, { stateDir })
+  await resumeManagement(lifecycleTool, 'session-main-1', mainPath)
   const agent = { session: { id: 'session-main-1', header: { id: 'session-main-1', cwd: mainPath } } }
   const recorded = result.deliveryReuse.verifyAndRecord({ spaceId: created.id, agent, consumerKey: CONSUMER_KEY, issue: closedIssue({ closedByPullRequestsReferences: [{ number: 7, url: `https://github.com/${OWNER}/${REPO}/pull/7`, state: 'MERGED', merged: true, mergedAt: NOW, baseRefName: 'dev', verified: true }] }) })
   assert.equal(recorded.recorded, true, '合法主会话经真实 apply() 写入复用台账必须成功')

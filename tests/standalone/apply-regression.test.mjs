@@ -1,3 +1,4 @@
+import { waitForReconciliation } from '../resume-management.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -51,7 +52,7 @@ function timelineAgent(id, cwd, text) {
   }
 }
 
-function bootRealApply(t, { ownerSession = false, disabled = false, spaceName = 'Multi' } = {}) {
+async function bootRealApply(t, { ownerSession = false, disabled = false, spaceName = 'Multi' } = {}) {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hive-standalone-apply-')))
   const disposers = []
   t.after(() => {
@@ -218,7 +219,11 @@ function bootRealApply(t, { ownerSession = false, disabled = false, spaceName = 
     tools: stubs.tools, commands: stubs.commands, userQuestions: stubs.userQuestions,
     inject: (_deps, callback) => callback(ctx),
   }
-  apply(ctx, { stateDir, capacityExecutionStore: executionStore })
+  const { hiveRemote } = apply(ctx, { stateDir, capacityExecutionStore: executionStore })
+  if (!disabled) {
+    await waitForReconciliation(tools.get('hive_lifecycle'))
+    await hiveRemote.changeScheduling('resume', await hiveRemote.schedulingStatus(), true)
+  }
   const tool = name => {
     const found = tools.get(name)
     if (!found) throw new Error(`tool not registered: ${name}`)
@@ -277,7 +282,7 @@ const axes = () => Object.fromEntries(REVIEW_AXES.map(key => [key, { checked: tr
 const finding = round => [{ category: 'requirement-omission', summary: `第 ${round} 轮仍未覆盖验收项`, evidence: '对照工单验收项，候选缺少对应实现。', location: 'feature.txt:1' }]
 
 test('real apply: ordinary takeover creates one read-only owner and confirmed handoff is never resent', async t => {
-  const h = bootRealApply(t)
+  const h = await bootRealApply(t)
   h.setIssue(10, { title: '普通主会话独立单' })
   const origin = h.agent('session-origin', h.bizDir, '接管 acme-org/alpha#10')
   const first = await h.tool('hive_takeover_issue').execute({ reference: 'acme-org/alpha#10' }, h.execOf(origin))
@@ -312,7 +317,7 @@ test('real apply: ordinary takeover creates one read-only owner and confirmed ha
 })
 
 test('real apply: unconfirmed handoff probes native evidence before resending the same stable request key', async t => {
-  const h = bootRealApply(t)
+  const h = await bootRealApply(t)
   h.setIssue(11, { title: '未确认投递恢复' })
   const origin = h.agent('session-origin', h.bizDir, '接管 acme-org/alpha#11')
   h.host.promptBehavior = request => request.requestId.startsWith('hive-standalone-owner-handoff-') ? 'throw' : 'accepted'
@@ -337,7 +342,7 @@ test('real apply: unconfirmed handoff probes native evidence before resending th
 })
 
 test('real apply: native probe observes an already queued handoff instead of resending it', async t => {
-  const h = bootRealApply(t)
+  const h = await bootRealApply(t)
   h.setIssue(12, { title: '探针观测已入队移交' })
   const origin = h.agent('session-origin', h.bizDir, '接管 acme-org/alpha#12')
   h.host.promptBehavior = request => request.requestId.startsWith('hive-standalone-owner-handoff-') ? 'throw' : 'accepted'
@@ -355,7 +360,7 @@ test('real apply: native probe observes an already queued handoff instead of res
 
 test('real apply: paused space and closed lifecycle gate do not create an owner or send handoff', async t => {
   for (const mode of ['paused', 'disabled']) {
-    const h = bootRealApply(t, { ownerSession: false, disabled: mode === 'disabled' })
+    const h = await bootRealApply(t, { ownerSession: false, disabled: mode === 'disabled' })
     if (mode === 'paused') {
       await h.tool('hive_pause_space').execute({ spaceId: h.space.id, reason: '返修回归' }, h.execOf(h.agent('session-origin', h.bizDir, `暂停空间 ${h.spaceName}`)))
     }
@@ -374,7 +379,7 @@ test('real apply: paused space and closed lifecycle gate do not create an owner 
 })
 
 test('real apply: business child with coordination or unowned parent is rejected with zero writes', async t => {
-  const h = bootRealApply(t, { ownerSession: false })
+  const h = await bootRealApply(t, { ownerSession: false })
   h.setIssue(16, { title: '带协调父单的子单', parent: { number: 2, url: 'https://github.com/acme-org/coord/issues/2', title: '协调主单', state: 'OPEN' } })
   h.setIssue(17, { title: '带未接管父单的子单', parent: { number: 15, url: 'https://github.com/acme-org/alpha/issues/15', title: '未接管父单', state: 'OPEN' } })
   for (const number of [16, 17]) {
@@ -391,7 +396,7 @@ test('real apply: business child with coordination or unowned parent is rejected
 })
 
 test('real apply: dependency-bearing independent issue keeps standalone and owner review passes to owner and origin', async t => {
-  const h = bootRealApply(t, { ownerSession: false })
+  const h = await bootRealApply(t, { ownerSession: false })
   h.setIssue(17, { title: '同仓前置' })
   h.setIssue(18, { title: '带前置的独立单', blockedBy: { nodes: [{ number: 17, url: 'https://github.com/acme-org/alpha/issues/17', title: '同仓前置', state: 'OPEN' }], totalCount: 1 } })
   const origin = h.agent('session-origin', h.bizDir, '接管 acme-org/alpha#18')
@@ -432,7 +437,7 @@ test('real apply: dependency-bearing independent issue keeps standalone and owne
 })
 
 test('real apply: ordinary main can launch review while an owner-initiated pass returns only to that owner', async t => {
-  const h = bootRealApply(t, { ownerSession: true })
+  const h = await bootRealApply(t, { ownerSession: true })
   h.setIssue(10, { title: '普通主会话发起审查' })
   h.setIssue(11, { title: '负责人发起的独立单' })
   const ordinaryTaken = await h.tool('hive_takeover_issue').execute({ reference: 'acme-org/alpha#10' }, h.execOf(h.agent('session-origin', h.bizDir, '接管 acme-org/alpha#10')))
@@ -466,7 +471,7 @@ test('real apply: ordinary main can launch review while an owner-initiated pass 
 })
 
 test('real apply: standalone owner may start adjudication after four failed rounds; all other callers are denied', async t => {
-  const h = bootRealApply(t, { ownerSession: true })
+  const h = await bootRealApply(t, { ownerSession: true })
   h.setIssue(20, { title: '四轮未过后独立裁定' })
   const owner = h.agent('session-owner', h.bizDir, '接管 acme-org/alpha#20 并开工')
   const taken = await h.tool('hive_takeover_issue').execute({ reference: 'acme-org/alpha#20' }, h.execOf(owner))
@@ -514,7 +519,7 @@ test('real apply: standalone owner may start adjudication after four failed roun
 })
 
 test('real apply: standalone recovery rechecks business repo scene and never borrows coordinator authority', async t => {
-  const h = bootRealApply(t, { ownerSession: true })
+  const h = await bootRealApply(t, { ownerSession: true })
   git(h.bizDir, ['remote', 'add', 'origin', 'https://github.com/acme-org/alpha.git'])
   h.setIssue(30, { title: '独立单恢复核对' })
   const owner = h.agent('session-owner', h.bizDir, '接管 acme-org/alpha#30')

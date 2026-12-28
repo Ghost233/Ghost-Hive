@@ -1,3 +1,4 @@
+import { waitForReconciliation } from '../resume-management.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -37,7 +38,7 @@ function git(cwd, args) {
   }).trim()
 }
 
-function makeHarness(t) {
+async function makeHarness(t) {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hive-ref50-')))
   const stateDir = path.join(root, 'state')
   const mainRepo = path.join(root, 'main-repo')
@@ -146,7 +147,9 @@ function makeHarness(t) {
   })
 
   apply(ctx, { stateDir, workspaceRegistry, capacityDispatchOverride: async () => ({}) })
+  await waitForReconciliation(tools.get('hive_lifecycle'))
   const host = getHostEntry('dsh-ghost-hive')
+  await host.hiveRemote.changeScheduling('resume', await host.hiveRemote.schedulingStatus(), true)
   let space = host.store.createSpace({ name: 'Ref50 fixture' })
   host.store.bindWorkspace({
     spaceId: space.id,
@@ -236,7 +239,7 @@ function makeHarness(t) {
 }
 
 test('ref50 real entry: multi-line marked tests expose safe exact refs via hive_read_review and failure feedback without leaking scripts or crossing issues', async t => {
-  const h = makeHarness(t)
+  const h = await makeHarness(t)
   const a = await h.registerIssueReview({ number: 101, title: 'Issue A', body: 'Accept A', wt: h.wtA, reviewerSessionId: REVIEWER_A, worktreeId: 'wt-a' })
   const b = await h.registerIssueReview({ number: 102, title: 'Issue B', body: 'Accept B', wt: h.wtB, reviewerSessionId: REVIEWER_B, worktreeId: 'wt-b' })
   const c = await h.registerIssueReview({ number: 103, title: 'Issue C', body: 'Accept C', wt: h.wtC, reviewerSessionId: REVIEWER_C, worktreeId: 'wt-c' })
@@ -371,7 +374,7 @@ test('ref50 real entry: multi-line marked tests expose safe exact refs via hive_
 })
 
 test('ref50 real entry: cross-candidate, unpaired, errored, and ambiguous runs stay strictly gated', async t => {
-  const h = makeHarness(t)
+  const h = await makeHarness(t)
   const a = await h.registerIssueReview({ number: 101, title: 'Issue A', body: 'Accept A', wt: h.wtA, reviewerSessionId: REVIEWER_A, worktreeId: 'wt-a' })
   const script = ['# [HIVE-TEST]', 'node --test', 's=$?', 'exit "$s"'].join('\n')
 
@@ -434,7 +437,7 @@ test('ref50 real entry: cross-candidate, unpaired, errored, and ambiguous runs s
 })
 
 test('ref50 real entry: git mutation commands cannot be recorded or referenced by digest, and nested run_code records keep legacy exact-command-only path', async t => {
-  const h = makeHarness(t)
+  const h = await makeHarness(t)
   const a = await h.registerIssueReview({ number: 101, title: 'Issue A', body: 'Accept A', wt: h.wtA, reviewerSessionId: REVIEWER_A, worktreeId: 'wt-a' })
   const execBefore = h.host.executionStore.getById(a.execId)
   const countBefore = (execBefore.testRuns ?? []).length
@@ -538,7 +541,7 @@ test('ref50 real entry: git mutation commands cannot be recorded or referenced b
 })
 
 test('git87 real entry: compound/option/commented git mutation commands are rejected across record, read-back, and submit without rejecting read-only git, comments, or printed args', async t => {
-  const h = makeHarness(t)
+  const h = await makeHarness(t)
   const a = await h.registerIssueReview({ number: 101, title: 'Issue A', body: 'Accept A', wt: h.wtA, reviewerSessionId: REVIEWER_A, worktreeId: 'wt-a' })
   const spaceId = h.host.reviewStore.getById(a.reviewId).spaceId
   const headBefore = git(h.wtA.path, ['rev-parse', 'HEAD'])
@@ -641,7 +644,7 @@ test('git87 real entry: compound/option/commented git mutation commands are reje
 })
 
 test('resolve90: resolveReviewRerunCommand returns raw direct foreground bash command for unique verified runs only', async t => {
-  const h = makeHarness(t)
+  const h = await makeHarness(t)
   const a = await h.registerIssueReview({ number: 101, title: 'Issue A', body: 'Accept A', wt: h.wtA, reviewerSessionId: REVIEWER_A, worktreeId: 'wt-a' })
   const b = await h.registerIssueReview({ number: 102, title: 'Issue B', body: 'Accept B', wt: h.wtB, reviewerSessionId: REVIEWER_B, worktreeId: 'wt-b' })
 
@@ -795,7 +798,7 @@ test('resolve90: resolveReviewRerunCommand returns raw direct foreground bash co
 })
 
 test('resolve90: resolveReviewRerunCommand rejects non-zero, escalated, background, nested, mutated, unmarked, mismatched, and ambiguous historical runs without leaking raw commands', async t => {
-  const h = makeHarness(t)
+  const h = await makeHarness(t)
   const a = await h.registerIssueReview({ number: 101, title: 'Issue A', body: 'Accept A', wt: h.wtA, reviewerSessionId: REVIEWER_A, worktreeId: 'wt-a' })
   const recordA = h.host.reviewStore.getById(a.reviewId)
   const spaceId = recordA.spaceId
