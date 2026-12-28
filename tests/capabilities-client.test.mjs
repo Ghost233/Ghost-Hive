@@ -147,7 +147,7 @@ test('Settings tab renders capability impact and remedy from hive/capabilities a
       methods.push(method)
       if (method === 'hive/onboarding') return { state: { status: 'completed' } }
       if (method === 'hive/capabilities') return report
-      if (method === 'hive/capacity') return { settings: { defaultCapacity: 8, configuredCapacity: 7, overrideCapacity: 7, occupied: 0, free: 7, review: { defaultCapacity: 2, capacity: 0, overrideCapacity: 0 } } }
+      if (method === 'hive/capacity') return { settings: { defaultCapacity: 8, configuredCapacity: 7, effectiveCapacity: 0, paused: true, overrideCapacity: 7, occupied: 0, free: 0, review: { defaultCapacity: 2, configuredCapacity: 0, capacity: 0, overrideCapacity: 0 } } }
       if (method === 'hive/board') return { rows: [] }
       return {}
     },

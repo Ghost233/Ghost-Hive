@@ -1179,10 +1179,9 @@ window.__ModuleLoader__.load({
         latestAutoResendBlocked: '补发受阻',
         latestReleaseDuplicate: '重复释放忽略',
         settingsTitle: '设置',
-        settingsSubtitle: '自动调度控制所有空间的自动推进。下方的暂停补位只拦截新派发，已运行的任务会继续。',
+        settingsSubtitle: '自动调度控制所有空间的自动推进。「并发名额」中的暂停补位只拦截新派发，已运行的任务会继续。',
         capacitySection: '容量与补位',
         capacityState: '当前状态',
-        capacityEffective: '当前有效上限',
         capacityDefaultLabel: '默认容量',
         capacityOverrideLabel: '临时容量',
         capacityNoOverride: '无（跟随默认）',
@@ -2047,7 +2046,6 @@ window.__ModuleLoader__.load({
         settingsSubtitle: 'Automatic scheduling applies across all spaces. Pause backfill only stops new dispatches and leaves running tasks alone.',
         capacitySection: 'Capacity & backfill',
         capacityState: 'Current state',
-        capacityEffective: 'Current limit',
         capacityDefaultLabel: 'Default capacity',
         capacityOverrideLabel: 'Temporary capacity',
         capacityNoOverride: 'None (follows default)',
@@ -5419,8 +5417,9 @@ window.__ModuleLoader__.load({
       const [error, setError] = useState(null)
       const [notice, setNotice] = useState(null)
       const [busy, setBusy] = useState(false)
-      const dev = useCapacityInput(state?.overrideCapacity ?? state?.configuredCapacity ?? state?.defaultCapacity, CAPACITY_PRESETS)
-      const review = useCapacityInput(state?.review?.overrideCapacity ?? state?.review?.capacity ?? state?.effectiveReviewCapacity ?? state?.review?.defaultCapacity ?? state?.defaultReviewCapacity, REVIEW_CAPACITY_PRESETS)
+      // Pausing makes the effective limit zero without changing the saved or temporary limit.
+      const dev = useCapacityInput(state?.configuredCapacity ?? state?.overrideCapacity ?? state?.defaultCapacity, CAPACITY_PRESETS)
+      const review = useCapacityInput(state?.review?.configuredCapacity ?? state?.configuredReviewCapacity ?? state?.review?.overrideCapacity ?? state?.review?.defaultCapacity ?? state?.defaultReviewCapacity, REVIEW_CAPACITY_PRESETS)
       const request = useRef(0)
       const load = useCallback(async () => {
         const token = ++request.current
@@ -5463,6 +5462,7 @@ window.__ModuleLoader__.load({
           h('p', { className: 'hive-subtitle' }, t('settingsSubtitle')),
           h(SchedulingSettings, { t, callRemote, refresh })),
         h('div', groupProps('capacity'),
+          h('p', { className: 'hive-subtitle' }, t('settingsSubtitle')),
           error ? h('div', { className: 'hive-card' },
             h('p', { className: 'hive-error', role: 'alert' }, `${t('capacityLoadFailed')}：${error}`),
             h('div', null, h('button', { type: 'button', className: 'hive-btn', onClick: () => load() }, t('retry')))) : null,
@@ -5470,7 +5470,7 @@ window.__ModuleLoader__.load({
           state ? h('div', { className: 'hive-shell' }, h('div', { className: 'hive-card', 'aria-label': '全局开发并发池' },
             h('h2', { className: 'hive-card-title' }, t('capacitySection') + ' · 开发并发池'),
             h('div', { className: 'hive-facts' },
-              h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, t('capacityEffective')), h('span', { className: 'hive-fact-v' }, `${state.overrideCapacity ?? state.configuredCapacity ?? state.defaultCapacity} ${t('seatUnit')}`)),
+              h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, t('capacityEffectiveLabel')), h('span', { className: 'hive-fact-v' }, `${state.effectiveCapacity ?? state.configuredCapacity ?? state.defaultCapacity} ${t('seatUnit')}`)),
               h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, t('capacityDefaultLabel')), h('span', { className: 'hive-fact-v' }, `${state.defaultCapacity} ${t('seatUnit')}`)),
               h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, t('capacityOverrideLabel')), h('span', { className: 'hive-fact-v' }, state.overrideCapacity != null ? `${state.overrideCapacity} ${t('seatUnit')}` : t('capacityNoOverride'))),
               h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, t('capacityGrantableLabel')), h('span', { className: 'hive-fact-v' }, state.paused ? t('capacityGrantablePaused') : `${state.free} ${t('seatUnit')}`)),
@@ -5505,7 +5505,7 @@ window.__ModuleLoader__.load({
             h('div', { className: 'hive-facts' },
               h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, '持久默认'), h('span', { className: 'hive-fact-v' }, `${state.review?.defaultCapacity ?? state.defaultReviewCapacity ?? 0} 个名额`)),
               h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, '本轮临时值'), h('span', { className: 'hive-fact-v' }, state.review?.overrideCapacity != null ? `${state.review.overrideCapacity} 个名额` : '未覆盖')),
-              h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, t('capacityEffective')), h('span', { className: 'hive-fact-v' }, `${state.review?.capacity ?? state.effectiveReviewCapacity ?? 0} 个名额`)),
+              h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, t('capacityEffectiveLabel')), h('span', { className: 'hive-fact-v' }, `${state.review?.capacity ?? state.effectiveReviewCapacity ?? 0} 个名额`)),
               h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, '已占用'), h('span', { className: 'hive-fact-v' }, `${state.review?.occupied ?? 0} 个名额`)),
               h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, '可补位'), h('span', { className: 'hive-fact-v' }, `${state.review?.free ?? 0} 个名额`)),
               h('div', { className: 'hive-fact' }, h('span', { className: 'hive-fact-k' }, '排队'), h('span', { className: 'hive-fact-v' }, `${(state.review?.waiting ?? []).length} 项`)))
