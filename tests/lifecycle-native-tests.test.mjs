@@ -57,6 +57,37 @@ test('load pairs offline test events without treating current HEAD or assistant 
   const current = run('bound', 0, head)
   const old = run('old', 0, 'a'.repeat(head.length))
   const offline = run('offline', 9)
+  events.at(-1).data.meta = { cwd: repo }
+  function nativeSuccess(id, cwd) {
+    const digest = run(id, 0)
+    const result = events.at(-1).data
+    result.meta = { cwd }
+    result.message.content = [{ type: 'text', text: '✔ offline.test.mjs\nℹ pass 1' }]
+    return digest
+  }
+  const success = nativeSuccess('success', repo)
+  const noMeta = nativeSuccess('no-meta', repo)
+  delete events.at(-1).data.meta
+  const invalidStep = nativeSuccess('invalid-step', repo)
+  events.at(-1).data.step = events.at(-2).data.step = 'not-a-step'
+  const background = nativeSuccess('background-request', repo)
+  events.at(-2).data.arguments = JSON.stringify({ ...JSON.parse(events.at(-2).data.arguments), run_in_background: true })
+  const wrongCwd = nativeSuccess('wrong-cwd', dir)
+  const invalid = [{ timedOut: true }, { aborted: true }, { signal: 'SIGKILL' }, { stopped: true },
+    { kind: 'background' }, { kind: 'promoted' }, { jobId: 'job' }, { cwd: '.' }, { cwd: '' }].map((meta, i) => {
+    const digest = nativeSuccess('invalid-' + i, repo)
+    Object.assign(events.at(-1).data.meta, meta)
+    return digest
+  })
+  for (const text of ['[still running after 100ms; moved to background job bash-daa048884d0a4ecc]',
+    '(no output)\n[killed by signal: SIGTERM]', 'started background job bash-123',
+    '[timed out after 100ms]\n[exit code: 1]', '[stopped: user]\n[exit code: 1]',
+    '[sandbox: file access denied under workspace-write mode]\n[exit code: 1]']) {
+    invalid.push(nativeSuccess('footer-' + invalid.length, repo))
+    events.at(-1).data.message.content = [{ type: 'text', text }]
+  }
+  const failed = nativeSuccess('failed', repo)
+  events.at(-1).data.message.isError = true
   const forged = run('forged', 0, null, 'different')
   const missing = run('missing', null)
   const other = run('other', 0, head)
@@ -92,12 +123,21 @@ test('load pairs offline test events without treating current HEAD or assistant 
   const repeats = tests.filter(item => item.commandDigest === digest)
   assert.deepEqual(repeats.map(item => item.exitCode), [1, 0])
   assert.ok(repeats.every(item => item.status === 'unverified' && item.head === null))
-  assert.equal(tests.length, 9)
+  assert.equal(tests.length, 13 + invalid.length)
   const byDigest = digest => tests.find(item => item.commandDigest === digest)
   assert.equal(byDigest(followUp), undefined)
+  assert.equal(byDigest(background), undefined)
+  assert.equal(byDigest(invalidStep), undefined)
+  assert.equal(byDigest(noMeta).exitCode, null)
   assert.equal(byDigest(current).status, 'verified')
   assert.equal(byDigest(old).status, 'unverified')
   assert.equal(byDigest(offline).exitCode, 9)
+  assert.equal(byDigest(success).exitCode, 0)
+  assert.equal(byDigest(success).status, 'unverified')
+  assert.equal(byDigest(success).head, null)
+  assert.equal(byDigest(wrongCwd).exitCode, null)
+  assert.equal(byDigest(failed).exitCode, null)
+  for (const digest of invalid) assert.equal(byDigest(digest).exitCode, null)
   assert.equal(byDigest(offline).head, null)
   assert.equal(byDigest(other).status, 'unverified')
   const inner = byDigest(testCommandDigest(nested.arguments.command))
