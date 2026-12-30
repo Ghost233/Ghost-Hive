@@ -1710,6 +1710,44 @@ window.__ModuleLoader__.load({
         actionNotDone: '未执行',
         actionStopQuiescencePending: '；回合真实停稳仍待原生证据核实',
         actionFailed: '看板操作失败',
+        colSelect: '选择',
+        actionCancel: '取消',
+        cancelSelectAll: '全选可取消工单',
+        cancelSelectRow: '选择取消 {issue}',
+        cancelBatchBarLabel: '批量取消操作',
+        cancelSelectedCount: '已选 {count} 项',
+        cancelBatchAction: '批量取消',
+        cancelClearSelection: '清空选择',
+        cancelDialogTitleSingle: '确认取消工单',
+        cancelDialogTitleBatch: '确认批量取消 {count} 个工单',
+        cancelDialogHint: '仅取消所选工单，运行中会先请求停止。取消主单会暂停未选子单的新派发和继续，已有回合不被打断。取消不解除依赖，历史、提交和 PR 均保留。',
+        cancelTargetsLabel: '目标清单',
+        cancelReasonLabel: '取消原因',
+        cancelReasonPlaceholder: '例如：需求变更、重复工单或暂不推进',
+        cancelCloseGitHubLabel: '同步关闭 GitHub Issue（未计划 / not planned）',
+        cancelCloseGitHubHint: '默认只取消 Hive 任务。勾选后才会尝试以“未计划”关闭所选 GitHub Issue。',
+        cancelKeepBtn: '保留不取消',
+        cancelConfirmBtn: '确认取消（{count}）',
+        cancelDoneCloseBtn: '关闭',
+        cancelResultTitle: '取消结果',
+        cancelResultPartialHint: '部分工单未完成取消或远端关单异常，请核对下方结果；已刷新看板。',
+        cancelResultSummary: '已取消 {cancelled} · 原已取消 {already} · 受阻 {blocked} · 失败 {failed}',
+        cancelStatusCancelled: '已取消',
+        cancelStatusAlready: '原已取消',
+        cancelStatusBlocked: '受阻',
+        cancelStatusFailed: '失败',
+        cancelGithubLabel: 'GitHub',
+        cancelGithubSkipped: '未关闭（跳过）',
+        cancelGithubClosed: '已关闭',
+        cancelGithubFailed: '关单失败',
+        cancelGithubUnknown: '状态不明',
+        cancelHistoryTitle: '取消历史',
+        cancelHistoryHint: '已取消工单保留在此供回溯，不提供继续操作。',
+        cancelHistoryColAt: '取消时间',
+        cancelHistoryColReason: '取消原因',
+        cancelHistoryColGithub: 'GitHub 状态',
+        cancelDismissResult: '收起结果',
+        cancelFailed: '取消工单失败',
         todoTitle: '用户待办',
         todoSubtitle: '仅聚合需你亲自决定或处理的工单；常规排队、设备排队、内部返工和明确暂缓已静默，不重复催促。',
         todoEmpty: '当前没有必须亲自处理的待办事项。',
@@ -2829,6 +2867,44 @@ window.__ModuleLoader__.load({
         actionNotDone: 'Not executed',
         actionStopQuiescencePending: '; actual round settling is still awaiting native evidence',
         actionFailed: 'Board action failed',
+        colSelect: 'Select',
+        actionCancel: 'Cancel',
+        cancelSelectAll: 'Select all cancellable issues',
+        cancelSelectRow: 'Select {issue} for cancellation',
+        cancelBatchBarLabel: 'Batch cancel actions',
+        cancelSelectedCount: '{count} selected',
+        cancelBatchAction: 'Cancel selected',
+        cancelClearSelection: 'Clear selection',
+        cancelDialogTitleSingle: 'Confirm issue cancellation',
+        cancelDialogTitleBatch: 'Confirm cancelling {count} issues',
+        cancelDialogHint: 'Only selected issues are cancelled. Running sessions must stop first. Cancelling a parent blocks new dispatch and resume for retained children without interrupting their running sessions. Dependencies remain unsatisfied. History, commits and PRs are retained.',
+        cancelTargetsLabel: 'Targets',
+        cancelReasonLabel: 'Cancellation reason',
+        cancelReasonPlaceholder: 'e.g. scope changed, duplicate issue, or deferred',
+        cancelCloseGitHubLabel: 'Also close GitHub Issue (not planned)',
+        cancelCloseGitHubHint: 'Off by default. Remote issues are closed as not planned only when checked.',
+        cancelKeepBtn: 'Keep issues',
+        cancelConfirmBtn: 'Confirm cancel ({count})',
+        cancelDoneCloseBtn: 'Close',
+        cancelResultTitle: 'Cancellation result',
+        cancelResultPartialHint: 'Some issues were blocked, failed, or had remote close errors. Review below; the board has been refreshed.',
+        cancelResultSummary: '{cancelled} cancelled · {already} already cancelled · {blocked} blocked · {failed} failed',
+        cancelStatusCancelled: 'Cancelled',
+        cancelStatusAlready: 'Already cancelled',
+        cancelStatusBlocked: 'Blocked',
+        cancelStatusFailed: 'Failed',
+        cancelGithubLabel: 'GitHub',
+        cancelGithubSkipped: 'Skipped',
+        cancelGithubClosed: 'Closed',
+        cancelGithubFailed: 'Close failed',
+        cancelGithubUnknown: 'Unknown',
+        cancelHistoryTitle: 'Cancellation history',
+        cancelHistoryHint: 'Cancelled issues remain here for audit and cannot be resumed.',
+        cancelHistoryColAt: 'Cancelled at',
+        cancelHistoryColReason: 'Reason',
+        cancelHistoryColGithub: 'GitHub status',
+        cancelDismissResult: 'Dismiss',
+        cancelFailed: 'Failed to cancel issues',
         todoTitle: 'User actions',
         todoSubtitle: 'Only issues requiring your decision or action appear here. Regular queues, device queues, internal rework and explicit deferrals are muted.',
         todoEmpty: 'No user actions are waiting right now.',
@@ -4512,6 +4588,24 @@ window.__ModuleLoader__.load({
   '.hive-pages-split-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }',
   '.hive-pages-split-card { display: flex; flex-direction: column; gap: 4px; padding: 8px 10px; border: 1px solid var(--dsw-alias-border-l2); border-radius: 8px; background: var(--dsw-alias-bg-layer-1); min-width: 0; font-size: 12px; overflow-wrap: anywhere; }',
   '.hive-pages-basis-note { margin: 0; font-size: 12px; line-height: 1.45; color: var(--dsw-alias-label-secondary); overflow-wrap: anywhere; }',
+  '.hive-pages-cancel-check { accent-color: var(--dsw-alias-state-danger-primary, #dc2626); inline-size: 16px; aspect-ratio: 1; margin: 0; cursor: pointer; vertical-align: middle; }',
+  '.hive-pages-cancel-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; padding: 10px 14px; border-color: var(--dsw-alias-state-danger-primary, #dc2626); }',
+  '.hive-pages-cancel-bar-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }',
+  '.hive-pages-cancel-result { display: flex; flex-direction: column; gap: 8px; }',
+  '.hive-pages-cancel-result-list { display: flex; flex-direction: column; gap: 6px; margin: 0; padding: 0; list-style: none; }',
+  '.hive-pages-cancel-result-item { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; font-size: 12.5px; padding: 6px 10px; border: 1px solid var(--dsw-alias-border-l2); border-radius: 8px; background: var(--dsw-alias-bg-layer-1); overflow-wrap: anywhere; }',
+  '.hive-pages-cancel-dialog { box-sizing: border-box; width: min(560px, calc(100vw - 24px)); max-height: calc(100vh - 32px); padding: 0; border: 1px solid var(--dsw-alias-border-l2); border-radius: 12px; background: var(--dsw-alias-bg-layer-1, #ffffff); color: var(--dsw-alias-label-primary, #111827); }',
+  '.hive-pages-cancel-dialog:modal { overscroll-behavior: contain; }',
+  '.hive-pages-cancel-dialog::backdrop { overflow: hidden; overscroll-behavior: contain; background: rgba(15, 23, 42, 0.42); }',
+  '.hive-pages-cancel-dialog-body { display: flex; flex-direction: column; gap: 12px; padding: 18px 20px; overflow: auto; max-height: calc(100vh - 36px); }',
+  '.hive-pages-cancel-dialog-title { margin: 0; font-size: 16px; font-weight: 700; color: var(--dsw-alias-label-primary); }',
+  '.hive-pages-cancel-targets { display: flex; flex-direction: column; gap: 6px; margin: 0; padding: 0; list-style: none; max-height: 180px; overflow: auto; }',
+  '.hive-pages-cancel-target { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; padding: 6px 10px; border: 1px solid var(--dsw-alias-border-l2); border-radius: 8px; background: var(--dsw-alias-bg-layer-2, var(--dsw-alias-bg-layer-1)); font-size: 12.5px; overflow-wrap: anywhere; }',
+  '.hive-pages-cancel-option { display: flex; align-items: flex-start; gap: 8px; font-size: 13px; cursor: pointer; }',
+  '.hive-pages-cancel-dialog-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; padding-top: 4px; }',
+  '.hive-pages-cancel-dialog :is(a, button, input, select, textarea, summary):focus-visible { outline: 2px solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary)); outline-offset: 2px; border-radius: 4px; }',
+  '.hive-pages-cancel-history { margin-top: 4px; }',
+  '.hive-pages-cancel-select-col { width: 38px; text-align: center; }',
   '.hive-pages-board :is(a, button, input, select, summary):focus-visible, .hive-drawer :is(a, button, input, select, summary):focus-visible { outline: 2px solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary)); outline-offset: 2px; border-radius: 4px; }',
   '@media (max-width: 640px) { .hive-drawer { width: 100vw; border-left: 0; } .hive-pages-split-grid { grid-template-columns: 1fr; } .hive-member-row { flex-direction: column; align-items: flex-start; } .hive-member-row .hive-btn { margin-left: 0; } }',
 ].join('\n')
@@ -5086,7 +5180,207 @@ window.__ModuleLoader__.load({
                 h('span', { className: 'hive-badge hive-badge-muted' }, t(SUPPRESSION_LABEL_KEY[entry.reason] ?? 'todoSuppressedQueued')),
                 h('span', { className: 'hive-cell-text' }, `#${entry.number} ${entry.title ?? ''}`),
                 h('span', { className: 'hive-cell-muted' }, entry.detail ?? '')))))
-          : null)
+         : null)
+   }
+
+    const cancelControlOf = row => {
+      const ctrl = row?.controls?.cancel
+      if (ctrl && typeof ctrl === 'object') return { allowed: ctrl.allowed === true, reason: ctrl.reason ?? null }
+      return { allowed: false, reason: null }
+    }
+
+    const cancelGithubStatusOf = github => {
+      const raw = typeof github === 'string' ? github : (github && typeof github === 'object' ? github.status : '')
+      if (raw === 'skipped' || raw === 'closed' || raw === 'failed' || raw === 'unknown') return raw
+      return 'unknown'
+    }
+
+    const CANCEL_STATUS_META = {
+      cancelled: { label: 'cancelStatusCancelled', badge: 'hive-badge-ok' },
+      'already-cancelled': { label: 'cancelStatusAlready', badge: 'hive-badge-muted' },
+      blocked: { label: 'cancelStatusBlocked', badge: 'hive-badge-warn' },
+      failed: { label: 'cancelStatusFailed', badge: 'hive-badge-danger' },
+    }
+
+    const CANCEL_GITHUB_META = {
+      skipped: { label: 'cancelGithubSkipped', badge: 'hive-badge-muted' },
+      closed: { label: 'cancelGithubClosed', badge: 'hive-badge-ok' },
+      failed: { label: 'cancelGithubFailed', badge: 'hive-badge-danger' },
+      unknown: { label: 'cancelGithubUnknown', badge: 'hive-badge-warn' },
+    }
+
+    const summarizeCancelItems = (items, expectedCount = null) => {
+      const list = Array.isArray(items) ? items : []
+      let cancelled = 0
+      let already = 0
+      let blocked = 0
+      let failed = 0
+      let githubIssue = false
+      for (const item of list) {
+        if (item?.status === 'cancelled') cancelled += 1
+        else if (item?.status === 'already-cancelled') already += 1
+        else if (item?.status === 'blocked') blocked += 1
+        else failed += 1
+        const gh = cancelGithubStatusOf(item?.github)
+        if (gh === 'failed' || gh === 'unknown') githubIssue = true
+      }
+      const incomplete = expectedCount != null && list.length < expectedCount
+      return { cancelled, already, blocked, failed, partial: blocked > 0 || failed > 0 || githubIssue || incomplete }
+    }
+
+    function CancelResultList({ t, items, expectedCount = null }) {
+      const list = Array.isArray(items) ? items : []
+      const summary = summarizeCancelItems(list, expectedCount)
+      const summaryText = t('cancelResultSummary')
+        .replace('{cancelled}', String(summary.cancelled))
+        .replace('{already}', String(summary.already))
+        .replace('{blocked}', String(summary.blocked))
+        .replace('{failed}', String(summary.failed))
+      return h('div', { className: 'hive-pages-cancel-result', 'data-hive-cancel-results': 'true' },
+        h('div', { className: 'hive-pages-todo-head' },
+          h('strong', null, t('cancelResultTitle')),
+          h('span', { className: 'hive-cell-sub' }, summaryText)),
+        summary.partial ? h('p', { className: 'hive-warn-box', role: 'alert', style: { margin: 0 } }, t('cancelResultPartialHint')) : null,
+        list.length > 0 ? h('ul', { className: 'hive-pages-cancel-result-list' }, list.map((item, idx) => {
+          const stMeta = CANCEL_STATUS_META[item?.status] ?? CANCEL_STATUS_META.failed
+          const ghStatus = cancelGithubStatusOf(item?.github)
+          const ghMeta = CANCEL_GITHUB_META[ghStatus]
+          return h('li', {
+            key: `${item?.spaceId ?? ''}:${item?.repoKey ?? ''}:${item?.number ?? idx}`,
+            className: 'hive-pages-cancel-result-item',
+            'data-hive-cancel-result-item': `${item?.repoKey ?? ''}#${item?.number ?? ''}`,
+          },
+            h('span', { className: 'hive-mono' }, `${item?.repoKey ?? ''}#${item?.number ?? ''}`),
+            h('span', { className: `hive-badge ${stMeta.badge}` }, t(stMeta.label)),
+            h('span', { className: `hive-badge ${ghMeta.badge}` }, `${t('cancelGithubLabel')} · ${t(ghMeta.label)}`),
+            item?.reason ? h('span', { className: 'hive-cell-muted' }, String(item.reason)) : null)
+          })) : null)
+    }
+
+    function CancelResultBanner({ t, report, loading, onRefresh, onDismiss }) {
+      if (!report) return null
+      return h('section', { className: 'hive-card hive-pages-cancel-result', role: 'status', 'aria-live': 'polite', 'data-hive-cancel-banner': 'true' },
+        h(CancelResultList, { t, items: report.items, expectedCount: report.expectedCount ?? null }),
+        h('div', { className: 'hive-pages-cancel-bar-actions' },
+          h('button', { type: 'button', className: 'hive-btn hive-btn-sm', disabled: loading, onClick: onRefresh }, loading ? t('loadingBoard') : t('refresh')),
+          h('button', { type: 'button', className: 'hive-btn hive-btn-sm', onClick: onDismiss }, t('cancelDismissResult'))))
+    }
+
+    function CancelIssuesDialog({ t, modal, onClose, onChangeReason, onChangeCloseGitHub, onConfirm }) {
+      const dialogRef = useRef(null)
+      const open = Boolean(modal)
+      const busy = modal?.busy === true
+      const targets = Array.isArray(modal?.targets) ? modal.targets : []
+      const results = Array.isArray(modal?.results) ? modal.results : null
+      useEffect(() => {
+        const dialog = dialogRef.current
+        if (!dialog) return
+        if (open && !dialog.open) dialog.showModal()
+        else if (!open && dialog.open) dialog.close()
+      }, [open])
+      if (!modal) return null
+      const title = targets.length > 1
+        ? t('cancelDialogTitleBatch').replace('{count}', String(targets.length))
+        : t('cancelDialogTitleSingle')
+      return h('dialog', {
+        ref: dialogRef,
+        id: 'hive-cancel-dialog',
+        className: 'hive-pages-cancel-dialog',
+        'aria-labelledby': 'hive-cancel-dialog-title',
+        onCancel: event => { if (busy) event.preventDefault() },
+        onClose: () => { if (!busy) onClose?.() },
+      },
+        h('div', { className: 'hive-pages-cancel-dialog-body' },
+          h('h2', { id: 'hive-cancel-dialog-title', className: 'hive-pages-cancel-dialog-title' }, title),
+          h('p', { className: 'hive-hint', style: { margin: 0 } }, t('cancelDialogHint')),
+            h('div', { className: 'hive-pages-field' },
+            h('span', { className: 'hive-label' }, `${t('cancelTargetsLabel')} (${targets.length})`),
+            h('ul', { className: 'hive-pages-cancel-targets' }, targets.map(row => h('li', {
+              key: row.key,
+              className: 'hive-pages-cancel-target',
+              'data-hive-cancel-target': row.key,
+            },
+              h('strong', null, `#${row.number} ${row.title ?? ''}`),
+              h('span', { className: 'hive-cell-sub' }, row.repoKey ?? ''),
+              h('span', { className: 'hive-cell-sub' }, row.spaceName ?? row.spaceId ?? ''))))),
+            h('div', { className: 'hive-pages-field' },
+            h('label', { className: 'hive-label', htmlFor: 'hive-cancel-reason' }, t('cancelReasonLabel')),
+            h('textarea', {
+              id: 'hive-cancel-reason',
+              className: 'hive-textarea',
+              rows: 3,
+              value: modal.reason ?? '',
+              placeholder: t('cancelReasonPlaceholder'),
+              disabled: busy || Boolean(results),
+              onChange: e => onChangeReason?.(e.target.value),
+            })),
+          h('label', { className: 'hive-pages-cancel-option', htmlFor: 'hive-cancel-close-gh' },
+                h('input', {
+              id: 'hive-cancel-close-gh',
+              type: 'checkbox',
+              className: 'hive-pages-cancel-check',
+              checked: modal.closeGitHub === true,
+              disabled: busy || Boolean(results),
+              onChange: e => onChangeCloseGitHub?.(e.target.checked),
+            }),
+            h('span', null,
+              h('strong', null, t('cancelCloseGitHubLabel')),
+              h('br'),
+              h('span', { className: 'hive-cell-sub' }, t('cancelCloseGitHubHint')))),
+          modal.error ? h('p', { className: 'hive-error', role: 'alert', style: { margin: 0 } }, `${t('cancelFailed')}：${modal.error}`) : null,
+          results ? h(CancelResultList, { t, items: results, expectedCount: targets.length }) : null,
+          h('div', { className: 'hive-pages-cancel-dialog-actions' },
+            results
+              ? h('button', { type: 'button', className: 'hive-btn hive-btn-primary', autoFocus: true, onClick: () => onClose?.() }, t('cancelDoneCloseBtn'))
+              : h(React.Fragment, null,
+                  h('button', { type: 'button', className: 'hive-btn', autoFocus: true, disabled: busy, onClick: () => onClose?.() }, t('cancelKeepBtn')),
+                  h('button', {
+                    type: 'button',
+                    className: 'hive-btn hive-btn-danger',
+                    disabled: busy || targets.length === 0,
+                    'data-hive-cancel-confirm': 'true',
+                    onClick: () => onConfirm?.(),
+                  }, busy ? t('actionBusy') : t('cancelConfirmBtn').replace('{count}', String(targets.length)))))))
+    }
+
+    function CancelledHistorySection({ t, rows, onOpenIssue, onLocateSession }) {
+      const list = Array.isArray(rows) ? rows : []
+      return h('details', { className: 'hive-card hive-pages-details hive-pages-cancel-history', 'data-hive-cancel-history': 'true' },
+          h('summary', null,
+          h('span', { className: 'hive-label' }, `${t('cancelHistoryTitle')} · ${list.length}`),
+          h('span', { className: 'hive-hint', style: { margin: 0, fontWeight: 400 } }, t('cancelHistoryHint'))),
+          h('div', { className: 'hive-pages-details-body' },
+          h('div', { className: 'hive-table-wrap', role: 'region', 'aria-label': t('cancelHistoryTitle'), tabIndex: 0 },
+            h('table', { className: 'hive-table hive-pages-cancel-table' },
+            h('thead', null, h('tr', null,
+              h('th', { scope: 'col' }, t('colIssue')),
+                h('th', { scope: 'col' }, t('cancelHistoryColAt')),
+                h('th', { scope: 'col' }, t('cancelHistoryColReason')),
+                h('th', { scope: 'col' }, t('cancelHistoryColGithub')),
+              h('th', { scope: 'col' }, t('colActions')))),
+              h('tbody', null, list.map(row => {
+                const ghStatus = cancelGithubStatusOf(row.github)
+                const ghMeta = CANCEL_GITHUB_META[ghStatus]
+                const issueUrl = safeHttpHref(row.url)
+                return h('tr', { key: `${row.spaceId ?? ''}:${row.key}`, 'data-hive-cancelled-row': row.key },
+                h('td', { 'data-label': t('colIssue'), className: 'hive-cell-skip-label' },
+                  h('div', { className: 'hive-cell-main' },
+                      h('button', {
+                        type: 'button',
+                      className: 'hive-rowlink',
+                        onClick: () => onOpenIssue?.(row.key),
+                      }, h('span', { className: 'hive-cell-title' }, `#${row.number} ${row.title ?? ''}`)),
+                      h('span', { className: 'hive-cell-sub' }, `${row.repoKey ?? ''} · ${row.spaceName ?? row.spaceId ?? ''}`),
+                      h('span', { className: 'hive-badge hive-badge-muted' }, t('cancelStatusCancelled')))),
+                  h('td', { 'data-label': t('cancelHistoryColAt'), className: 'hive-cell-text' }, row.cancelledAt ? (formatTime(row.cancelledAt) ?? row.cancelledAt) : '—'),
+                  h('td', { 'data-label': t('cancelHistoryColReason'), className: 'hive-cell-text' }, row.cancelReason ? String(row.cancelReason) : t('todoNotRecorded')),
+                  h('td', { 'data-label': t('cancelHistoryColGithub') }, h('span', { className: `hive-badge ${ghMeta.badge}` }, t(ghMeta.label)),
+                    row.githubReason && ['failed', 'unknown'].includes(ghStatus) ? h('div', { className: 'hive-cell-muted' }, row.githubReason) : null),
+                h('td', { 'data-label': t('colActions'), className: 'hive-cell-actions' },
+                    issueUrl ? h('a', { className: 'hive-btn hive-btn-sm', href: issueUrl, target: '_blank', rel: 'noreferrer' }, t('openIssue')) : null,
+                    row.sessionId ? h('button', { type: 'button', className: 'hive-btn hive-btn-sm', onClick: () => onLocateSession?.(row.sessionId) }, t('todoLocateSession')) : null,
+                    !issueUrl && !row.sessionId ? h('span', { className: 'hive-cell-muted' }, '—') : null))
+              }))))))
     }
 
     function BoardPage({ t, callRemote, openSession, startConsult, discuss, statusStore, handoffUnclaimed }) {
@@ -5114,6 +5408,11 @@ window.__ModuleLoader__.load({
       const [busyAction, setBusyAction] = useState(null)
       const [actionNotice, setActionNotice] = useState(null)
       const [actionError, setActionError] = useState(null)
+      // Appended after index 18 so existing positional state tests remain stable.
+      const [selectedCancelKeys, setSelectedCancelKeys] = useState(() => new Set())
+      const [cancelModal, setCancelModal] = useState(null)
+      const [cancelReport, setCancelReport] = useState(null)
+      const selectAllRef = useRef(null)
       const load = useCallback(async () => {
         setLoading(true)
         try { setBoard(await callRemote('board', {})); setError(null) }
@@ -5190,8 +5489,102 @@ window.__ModuleLoader__.load({
           if (actionableOnly && !row.actionable) return false
           if (!matchesPagesQuery(boardQuery, [row.number, row.key, row.repoKey, row.title, row.iteration, row.spaceName])) return false
           return true
-        })
+       })
       }, [board, filterSpace, filterIteration, filterRepo, filterStatus, actionableOnly, boardQuery])
+      const eligibleByKey = useMemo(() => {
+        const map = new Map()
+        for (const row of board?.rows ?? []) {
+          if (cancelControlOf(row).allowed) map.set(row.key, row)
+        }
+        return map
+      }, [board])
+      const eligibleVisibleRows = useMemo(() => rows.filter(row => cancelControlOf(row).allowed), [rows])
+      const selectedTargets = useMemo(() => {
+        const list = []
+        for (const key of selectedCancelKeys ?? []) {
+          const row = eligibleByKey.get(key)
+          if (row) list.push(row)
+        }
+        return list
+      }, [selectedCancelKeys, eligibleByKey])
+      const visibleSelectedCount = eligibleVisibleRows.filter(row => selectedCancelKeys.has(row.key)).length
+      const allVisibleSelected = eligibleVisibleRows.length > 0 && visibleSelectedCount === eligibleVisibleRows.length
+      const someVisibleSelected = visibleSelectedCount > 0 && !allVisibleSelected
+      useEffect(() => {
+        if (selectAllRef.current) selectAllRef.current.indeterminate = someVisibleSelected
+      }, [someVisibleSelected])
+      const toggleCancelSelection = useCallback((rowKey, checked) => {
+        setSelectedCancelKeys(prev => {
+          const next = new Set(prev)
+          if (checked) next.add(rowKey)
+          else next.delete(rowKey)
+          return next
+        })
+      }, [])
+      const toggleSelectAllVisible = useCallback((checked) => {
+        setSelectedCancelKeys(prev => {
+          const next = new Set(prev)
+          for (const row of eligibleVisibleRows) {
+            if (checked) next.add(row.key)
+            else next.delete(row.key)
+          }
+          return next
+        })
+      }, [eligibleVisibleRows])
+      const openCancelDialog = useCallback((targetRows) => {
+        const seen = new Set()
+        const unique = []
+        for (const row of Array.isArray(targetRows) ? targetRows : []) {
+          if (!row || seen.has(row.key) || !cancelControlOf(row).allowed) continue
+          seen.add(row.key)
+          unique.push(row)
+        }
+        if (unique.length === 0) return
+        setCancelModal({ targets: unique, reason: '', closeGitHub: false, busy: false, error: null, results: null })
+      }, [])
+      const confirmCancel = useCallback(async () => {
+        if (!cancelModal || cancelModal.busy || cancelModal.results) return
+        const payloadTargets = cancelModal.targets.map(row => ({
+          spaceId: row.spaceId,
+          repoKey: row.repoKey,
+          number: row.number,
+        }))
+        const reason = String(cancelModal.reason ?? '').trim()
+        const closeGitHub = cancelModal.closeGitHub === true
+        setCancelModal(prev => (prev ? { ...prev, busy: true, error: null } : prev))
+        try {
+          const response = await callRemote('cancelIssues', {
+            input: { targets: payloadTargets, reason, closeGitHub, confirmed: true },
+          })
+          const items = Array.isArray(response?.items) ? response.items : []
+          const targetKeyByTriplet = new Map(
+            cancelModal.targets.map(row => [`${row.spaceId ?? ''}::${row.repoKey}::${row.number}`, row.key]),
+          )
+          const doneKeys = new Set(
+            items
+              .filter(item => item?.status === 'cancelled' || item?.status === 'already-cancelled')
+              .map(item => targetKeyByTriplet.get(`${item.spaceId ?? ''}::${item.repoKey}::${item.number}`) ?? `${item.repoKey}#${item.number}`),
+          )
+          setSelectedCancelKeys(prev => {
+            const next = new Set(prev)
+            for (const key of doneKeys) next.delete(key)
+            return next
+          })
+          const hasProblem = items.length < payloadTargets.length || items.some(item => {
+            const gh = cancelGithubStatusOf(item?.github)
+            return item?.status === 'blocked' || item?.status === 'failed' || gh === 'failed' || gh === 'unknown'
+          })
+          setCancelReport({ items, closeGitHub, reason, expectedCount: payloadTargets.length, at: new Date().toISOString() })
+          await load()
+          if (hasProblem) {
+            setCancelModal(prev => (prev ? { ...prev, busy: false, error: null, results: items } : prev))
+          } else {
+            setCancelModal(null)
+          }
+        } catch (err) {
+          setCancelModal(prev => (prev ? { ...prev, busy: false, error: err?.message ?? String(err) } : prev))
+        }
+      }, [cancelModal, callRemote, load])
       const viewReview = (issueKey) => {
         setDrawerKey(issueKey)
         setDrawerOpen(true)
@@ -5250,6 +5643,13 @@ window.__ModuleLoader__.load({
           h('button', { type: 'button', className: 'hive-btn', onClick: () => load(), disabled: loading }, loading ? t('loadingBoard') : t('refresh'))),
         actionError || actionNotice ? h('div', { className: 'hive-action-status', 'aria-live': 'polite' },
           actionError ? h('span', { className: 'hive-error', role: 'alert' }, `${t('actionFailed')}：${actionError}`) : h('span', { className: 'hive-cell-muted' }, actionNotice)) : null,
+        cancelReport ? h(CancelResultBanner, {
+          t,
+          report: cancelReport,
+          loading,
+          onRefresh: () => load(),
+          onDismiss: () => setCancelReport(null),
+        }) : null,
         error ? h('div', { className: 'hive-card' }, h('p', { className: 'hive-error', role: 'alert' }, `${t('boardError')}：${error}`), h('div', null, h('button', { type: 'button', className: 'hive-btn', onClick: () => load() }, t('retry')))) : null,
         notice ? h('p', { className: notice.tone === 'warn' ? 'hive-warn-box' : 'hive-error', role: 'alert' }, notice.text) : null,
         board ? h('details', { className: 'hive-card hive-handoff-card hive-pages-details' },
@@ -5336,9 +5736,41 @@ window.__ModuleLoader__.load({
         board && rows.length === 0 && boardFilterChips.length === 0 ? h('div', { className: 'hive-pages-empty' },
           h('p', { className: 'hive-pages-empty-title' }, t('emptyBoard')),
           h('p', { className: 'hive-pages-empty-desc' }, t('emptyBoardHint'))) : null,
+        board && selectedTargets.length > 0 ? h('section', {
+          className: 'hive-card hive-pages-cancel-bar',
+          role: 'region',
+          'aria-label': t('cancelBatchBarLabel'),
+          'data-hive-cancel-bar': 'true',
+        },
+          h('strong', { role: 'status', 'aria-live': 'polite' }, t('cancelSelectedCount').replace('{count}', String(selectedTargets.length))),
+          h('div', { className: 'hive-pages-cancel-bar-actions' },
+            h('button', {
+              type: 'button',
+                      className: 'hive-btn hive-btn-sm',
+              disabled: cancelModal?.busy === true,
+              onClick: () => setSelectedCancelKeys(new Set()),
+            }, t('cancelClearSelection')),
+            h('button', {
+              type: 'button',
+              className: 'hive-btn hive-btn-sm hive-btn-danger',
+              disabled: cancelModal?.busy === true || selectedTargets.length === 0,
+              'data-hive-cancel-batch': 'true',
+              onClick: () => openCancelDialog(selectedTargets),
+            }, t('cancelBatchAction')))) : null,
         board && rows.length > 0 ? h('div', { className: 'hive-table-wrap', role: 'region', 'aria-label': t('navBoard'), tabIndex: 0 },
           h('table', { className: 'hive-table' },
             h('thead', null, h('tr', null,
+              h('th', { scope: 'col', className: 'hive-pages-cancel-select-col' },
+                h('input', {
+                  id: 'hive-pages-cancel-select-all',
+                  ref: selectAllRef,
+                  type: 'checkbox',
+                  className: 'hive-pages-cancel-check',
+                  'aria-label': t('cancelSelectAll'),
+                  checked: allVisibleSelected,
+                  disabled: eligibleVisibleRows.length === 0 || cancelModal?.busy === true,
+                  onChange: e => toggleSelectAllVisible(e.target.checked),
+                })),
               h('th', { scope: 'col' }, t('colIssue')),
               h('th', { scope: 'col' }, t('colStatus')),
               h('th', { scope: 'col' }, t('colWork')),
@@ -5349,12 +5781,26 @@ window.__ModuleLoader__.load({
               h('th', { scope: 'col' }, t('colLatest')),
               h('th', { scope: 'col' }, t('colActions')))),
                         h('tbody', null, groups.flatMap(group => [
-              h('tr', { key: `space:${group.spaceId}`, className: 'hive-group-row' }, h('th', { colSpan: 9, scope: 'rowgroup' }, `${t('filterSpace')} · ${group.spaceName ?? group.spaceId}`)),
+              h('tr', { key: `space:${group.spaceId}`, className: 'hive-group-row' }, h('th', { colSpan: 10, scope: 'rowgroup' }, `${t('filterSpace')} · ${group.spaceName ?? group.spaceId}`)),
               ...group.iterations.flatMap(iteration => [
-                h('tr', { key: `iter:${group.spaceId}:${iteration.key || 'none'}`, className: 'hive-group-row hive-group-sub' }, h('th', { colSpan: 9, scope: 'rowgroup' }, `${t('filterIteration')} · ${iteration.key === '' ? t('notAssigned') : iteration.key}`)),
+                h('tr', { key: `iter:${group.spaceId}:${iteration.key || 'none'}`, className: 'hive-group-row hive-group-sub' }, h('th', { colSpan: 10, scope: 'rowgroup' }, `${t('filterIteration')} · ${iteration.key === '' ? t('notAssigned') : iteration.key}`)),
                 ...iteration.repos.flatMap(repo => [
-                  h('tr', { key: `repo:${group.spaceId}:${iteration.key || 'none'}:${repo.repoKey}`, className: 'hive-group-row hive-group-sub' }, h('th', { colSpan: 9, scope: 'rowgroup' }, `${t('groupRepo')} · ${repo.repoKey}`)),
-                  ...repo.rows.map(row => h('tr', { key: row.key, className: row.actionable ? 'hive-actionable hive-issue-row' : 'hive-issue-row' },
+                  h('tr', { key: `repo:${group.spaceId}:${iteration.key || 'none'}:${repo.repoKey}`, className: 'hive-group-row hive-group-sub' }, h('th', { colSpan: 10, scope: 'rowgroup' }, `${t('groupRepo')} · ${repo.repoKey}`)),
+                  ...repo.rows.map(row => {
+                    const cancelCtrl = cancelControlOf(row)
+                    const cancelChecked = cancelCtrl.allowed && selectedCancelKeys.has(row.key)
+                    return h('tr', { key: row.key, className: row.actionable ? 'hive-actionable hive-issue-row' : 'hive-issue-row' },
+                h('td', { 'data-label': t('colSelect'), className: 'hive-pages-cancel-select-col' },
+                h('input', {
+                    type: 'checkbox',
+                    className: 'hive-pages-cancel-check',
+                    'data-hive-cancel-check': row.key,
+                    'aria-label': t('cancelSelectRow').replace('{issue}', `#${row.number} ${row.title}`),
+                    checked: cancelChecked,
+                    disabled: !cancelCtrl.allowed || cancelModal?.busy === true,
+                    title: cancelCtrl.reason ?? undefined,
+                    onChange: e => toggleCancelSelection(row.key, e.target.checked),
+                  })),
                 h('td', { 'data-label': t('colIssue'), className: 'hive-cell-skip-label' },
                   h('div', { className: 'hive-cell-main' },
                     h('button', {
@@ -5429,23 +5875,47 @@ window.__ModuleLoader__.load({
                     }, busyAction === 'stopIssue:' + row.key ? t('actionBusy') : t('actionStop'))
                     : null,
                   row.manualGate?.active === true
-                    ? h('button', {
-                      type: 'button', className: 'hive-btn hive-btn-sm',
+                   ? h('button', {
+                     type: 'button', className: 'hive-btn hive-btn-sm',
                       disabled: busyAction === 'continueIssue:' + row.key || row.controls?.continue?.allowed === false,
                       title: row.controls?.continue?.reason ?? undefined,
                       onClick: () => runAction('continueIssue', row, 'actionContinued'),
                     }, busyAction === 'continueIssue:' + row.key ? t('actionBusy') : t('actionContinue'))
+                   : null,
+                  row.controls?.cancel != null
+                    ? h('button', {
+                      type: 'button', className: 'hive-btn hive-btn-sm hive-btn-danger',
+                      disabled: busyAction !== null || cancelModal?.busy === true || !cancelCtrl.allowed,
+                      title: cancelCtrl.reason ?? undefined,
+                      'data-hive-cancel-row': row.key,
+                      onClick: () => openCancelDialog([row]),
+                    }, t('actionCancel'))
                     : null,
-                  !row.sessionId && !row.review && row.manualGate?.active !== true
-                    ? h('span', { className: 'hive-cell-muted' }, '—')
-                    : null))),
-                ]),
-              ]),
+                  !row.sessionId && !row.review && row.manualGate?.active !== true && row.controls?.cancel == null
+                   ? h('span', { className: 'hive-cell-muted' }, '—')
+                    : null))
+                  }),
+               ]),
+             ]),
             ])))) : null,
+        board && Array.isArray(board.cancelledRows) && board.cancelledRows.length > 0 ? h(CancelledHistorySection, {
+          t,
+          rows: board.cancelledRows,
+          onOpenIssue: key => { setDrawerKey(key); setDrawerOpen(true) },
+          onLocateSession: id => openSession?.(id),
+        }) : null,
+        cancelModal ? h(CancelIssuesDialog, {
+          t,
+          modal: cancelModal,
+          onClose: () => { if (!cancelModal?.busy) setCancelModal(null) },
+          onChangeReason: value => setCancelModal(prev => (prev ? { ...prev, reason: value } : prev)),
+          onChangeCloseGitHub: checked => setCancelModal(prev => (prev ? { ...prev, closeGitHub: checked === true } : prev)),
+          onConfirm: confirmCancel,
+        }) : null,
         drawerKey ? h(TaskDetailDrawer, {
           t, callRemote, openSession, startConsult,
           issueKey: drawerKey,
-          row: (board?.rows ?? []).find(item => item.key === drawerKey) ?? null,
+          row: (board?.rows ?? []).find(item => item.key === drawerKey) ?? (board?.cancelledRows ?? []).find(item => item.key === drawerKey) ?? null,
           open: drawerOpen,
           closedSections,
           onToggleSection: toggleSection,
@@ -8218,7 +8688,7 @@ window.__ModuleLoader__.load({
         const tStats = ctx.locale.bind(STATS_NS)
         const callRemote = async (method, args) => {
           const result = await ctx.connection.rpc.call('/api', 'hive/' + method, { args })
-          if (result?.ok && (method === 'newManagerChat' || method === 'managerChat' || method === 'changeScheduling' || method === 'setServiceModel')) statusStore.kick()
+          if (result?.ok && (method === 'newManagerChat' || method === 'managerChat' || method === 'changeScheduling' || method === 'setServiceModel' || method === 'cancelIssues')) statusStore.kick()
           if (!result?.ok) {
             const err = new Error(result?.error?.message ?? 'hive/' + method + ' failed')
             err.code = result?.error?.code

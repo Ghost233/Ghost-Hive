@@ -117,7 +117,18 @@ function batchSourceCovers(record, handoff, planItem, boundRefKeys, getTakeover)
   if (!boundRefKeys.has(parentKey)) return false
   // An explicit exclusion in the batch always wins.
   const rootItem = Array.isArray(plan?.items) ? plan.items.find(item => item?.key === parentKey) : null
-  if (rootItem) return rootItem.included !== false && rootItem.cancelled !== true
+  if (rootItem) {
+    if (rootItem.included === false || rootItem.cancelled === true) return false
+    if (typeof getTakeover === 'function') {
+      const match = /^([^#]+)#([1-9][0-9]*)$/.exec(parentKey)
+      if (match && Number.isSafeInteger(Number(match[2]))) {
+        let root
+        try { root = getTakeover({ repoKey: match[1], number: Number(match[2]) }) } catch { root = null }
+        if (root?.scope?.state === 'cancelled') return false
+      }
+    }
+    return true
+  }
   return coordinationSourceMatches(record, handoff, getTakeover)
 }
 

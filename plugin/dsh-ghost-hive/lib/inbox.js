@@ -129,6 +129,8 @@ export function projectPendingActions({ intakes = [], executions = [] } = {}) {
   for (const execution of executions) {
     const record = recordByKey.get(String(execution?.issueKey))
     if (!record) continue
+    if (record.scope?.state === 'cancelled') continue
+    if (record.parentKey && recordByKey.get(record.parentKey)?.scope?.state === 'cancelled') continue
     const key = record.repoKey + '#' + record.number
     const failure = preparationFailure(record, execution)
     if (failure) items.push({ ...pendingAction(record, execution, { ...failure, type: 'preparation-failed' }), code: failure.code })
@@ -610,7 +612,10 @@ export function buildInboxSnapshot({ intakes = [], executions = [], suggestions 
     pending,
     reminders,
     reminderSummary: summary,
-    dependencies: intakes.filter(row => row.issueState === 'OPEN' && row.startIntent?.requested && !row.startIntent.revoked && row.queue?.ready === false && typeof row.queue.after === 'string' && row.queue.after)
+    dependencies: (() => {
+      const intakeByKey = new Map(intakes.map(row => [row.repoKey + '#' + row.number, row]))
+      return intakes.filter(row => row.issueState === 'OPEN' && row.scope?.state !== 'cancelled' && !(row.parentKey && intakeByKey.get(row.parentKey)?.scope?.state === 'cancelled') && row.startIntent?.requested && !row.startIntent.revoked && row.queue?.ready === false && typeof row.queue.after === 'string' && row.queue.after)
+    })()
       .map(row => ({ issueKey: row.repoKey + '#' + row.number, title: row.title, after: row.queue.after })),
     notifications,
     decisionSummary,

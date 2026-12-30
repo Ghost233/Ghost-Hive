@@ -24,7 +24,7 @@ export function readyQueueSources(store, intakeStore) {
     if (!plan || plan.dispatch?.started !== true || plan.authorization?.mode === 'none') return null
     if (!Array.isArray(handoff.issueKeys) || !handoff.issueKeys.includes(issueKey)) return null
     const item = Array.isArray(plan.items) ? plan.items.find(entry => entry?.key === issueKey) : null
-    return item && item.included !== false && item.authorization?.authorized === true ? item : null
+    return item && item.included !== false && item.cancelled !== true && item.authorization?.authorized === true ? item : null
   }
   const startAuthorizationOf = record => startedItemOf(record) !== null
   function resourcesOf(record) {
@@ -314,7 +314,8 @@ export function collectReadyQueue(intakes, { startAuthorizationOf = null, execut
     const owner = ownerOf(record, key)
     const item = planItemFor(record, key, owner)
     const ownerPlanHasItems = Boolean(record.parentKey && Array.isArray(owner?.plan?.items))
-    return { record, key, item, authoritativeMissing: ownerPlanHasItems && item === undefined }
+    const ownerCancelled = Boolean(record.parentKey && owner?.scope?.state === 'cancelled')
+    return { record, key, item, ownerCancelled, authoritativeMissing: ownerPlanHasItems && item === undefined }
   })
   const planItems = new Map(resolved.filter(entry => entry.item).map(entry => [entry.key, entry.item]))
   // Legacy records without parentKey may still carry the root's plan items for their own
@@ -325,10 +326,10 @@ export function collectReadyQueue(intakes, { startAuthorizationOf = null, execut
       if (item?.key && !planItems.has(item.key)) planItems.set(item.key, item)
     }
   }
-  const unlockCounts = countEffectiveUnlockables([...planItems.values()].filter(item => item.included === true))
+  const unlockCounts = countEffectiveUnlockables([...planItems.values()].filter(item => item.included === true && item.cancelled !== true && recordByKey.get(item.key)?.scope?.state !== 'cancelled'))
   const entries = []
-  for (const { record, key, item, authoritativeMissing } of resolved) {
-    if (record.coordinationOnly || record.scope?.state === 'cancelled' || (isBusinessCandidate && !isBusinessCandidate(record))) continue
+  for (const { record, key, item, ownerCancelled, authoritativeMissing } of resolved) {
+    if (record.coordinationOnly || record.scope?.state === 'cancelled' || ownerCancelled || (isBusinessCandidate && !isBusinessCandidate(record))) continue
     if (record.standalone?.initiatedBy?.kind === 'space-manager' && !['accepted', 'observed'].includes(record.standalone.ownerHandoff?.outcome)) continue
     const saved = record.queue ?? {}
     let handoffAuthorized = false
@@ -338,7 +339,7 @@ export function collectReadyQueue(intakes, { startAuthorizationOf = null, execut
     // A saved plan is authoritative even after its item leaves the included set:
     // cancellation must not fall back to the record's earlier ready snapshot.
     const ready = item
-      ? item.included === true && item.summary !== true && item.role !== 'summary' && !isSummaryIntake(record)
+      ? item.included === true && item.cancelled !== true && item.summary !== true && item.role !== 'summary' && !isSummaryIntake(record)
         && item.executableScope === 'ready' && !item.replanBlocked
       : !authoritativeMissing && saved.ready === true && !isSummaryIntake(record)
     if (!ready) continue
