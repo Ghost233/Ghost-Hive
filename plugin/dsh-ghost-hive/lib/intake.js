@@ -2072,26 +2072,23 @@ function managerTarget(callers, ref, context) {
   return { space, repo, managed: true }
 }
 
-// A manager call accepts the first reference as an anchor. Other targets are
-// derived from the same native turn, never from extra model arguments.
 function boardCancelled(record) {
   return record?.scope?.state === 'cancelled' && record.scope.source === 'board'
 }
 
-// Snapshot before any remote reads. A cancellation that arrives later must win.
 async function renewalFor({ agent, evidence, record, executionStore, ref, space, model }) {
   if (!boardCancelled(record) || record.spaceId !== space.id) return null
-  const current = await readCurrentTurnUserEvidence(agent, { requireOpen: true })
-  const events = await agent.session.readEvents()
-  const event = events.find(e => e.type === 'user/message' && e.seq === current.userSeq)
-  const at = typeof event?.time === 'number' ? event.time : Date.parse(event?.time)
-  if (!event || current.userSeq !== evidence.userSeq || current.text !== evidence.text || !Number.isSafeInteger(current.userSeq)
-    || (Number.isFinite(at) && at < Date.parse(record.scope.cancelledAt))) {
+  const current = await readCurrentTurnUserEvidence(agent, { requireOpen: true, includeTime: true })
+  const cancelledAt = Date.parse(record.scope.cancelledAt)
+  if (!Number.isSafeInteger(current.userSeq) || current.userSeq !== evidence.userSeq || current.text !== evidence.text
+    || !Number.isFinite(current.time) || !Number.isFinite(cancelledAt) || current.time < cancelledAt) {
     throw new IssueIntakeError('STALE_RETAKE', '取消后需要当前用户重新发出接管指令。')
   }
   const target = { spaceId: space.id, repoKey: ref.repoKey, number: ref.number, adjustmentId: record.scope.adjustmentId }
   const execution = executionStore?.getByIssue?.(ref.repoKey, ref.number)
-  return { intakeId: record.id, adjustmentId: target.adjustmentId, sessionId: execution?.sessionId ?? null, model,
+  // A previous attempt may have archived the execution before an intake write failed.
+  const previous = execution ?? executionStore?.getRetiredExecution?.(target)
+  return { intakeId: record.id, adjustmentId: target.adjustmentId, sessionId: previous?.sessionId ?? null, model,
     retire() {
       const live = executionStore?.getByIssue?.(ref.repoKey, ref.number)
       if (live?.id !== execution?.id || live?.sessionId !== execution?.sessionId) throw new IssueIntakeError('EXECUTION_CHANGED', '执行登记已变化，请重新核实。')
@@ -2103,6 +2100,7 @@ async function renewalFor({ agent, evidence, record, executionStore, ref, space,
 export async function executeTakeoverBatch(options, deliver) {
   const { listSpaces, workspaceRegistry, agent, intakeStore } = options
   const anchor = parseIssueReference(options.reference)
+  // A cancellation that arrives during a remote read must win.
   const cancellations = new Map(intakeStore.listTakeovers().filter(boardCancelled).map(r => [`${r.repoKey}#${r.number}`, r.scope.adjustmentId]))
   options = { ...options, cancellations }
   const evidence = await readCurrentTurnUserEvidence(agent)
@@ -2297,7 +2295,9 @@ async function takeOne({
     throw new IssueIntakeError('STALE_RETAKE', '读取期间已取消，请重新发送接管指令。')
   }
   const retake = await renewalFor({ agent, evidence: turnEvidence, record: existingOwned, executionStore, ref, space, model })
-  if (existingOwned?.parentKey && existingOwned.spaceId === space.id && (retake || existingOwned.cancellationHistory?.length)) {
+  const startRenewedChild = existingOwned?.scope?.state === 'active' && existingOwned.cancellationHistory?.length
+    && !existingOwned.startIntent.requested && instruction.startRequested
+  if (existingOwned?.parentKey && existingOwned.spaceId === space.id && (retake || startRenewedChild)) {
     const owner = intakeStore.listTakeovers().find(r => r.spaceId === space.id && `${r.repoKey}#${r.number}` === existingOwned.parentKey)
     if (!owner || owner.mainSessionId !== sessionId || owner.scope?.state === 'cancelled' || owner.issueState === 'CLOSED') {
       throw new IssueIntakeError('OWNER_INACTIVE', '请在原主管会话重新接管所属主单后，再接管子单。')
@@ -2308,16 +2308,20 @@ async function takeOne({
     const deps = await evaluateIssueDependencies({ space, issue, readIssue, env, ghPath, exec, cache: new Map() })
     const readiness = applyDependencyReadiness(evaluateStartConditions(rootRepo, issue), deps)
     const summary = item.role === 'summary' || item.summary === true
+    const after = item.queue?.after ?? existingOwned.queue?.after
+    const blockers = [...readiness.blockers]
+    if (after) blockers.push(`等待 ${after} 成功交付并通过独立审查`)
     const ready = !summary && readiness.readyToStart && !item.replanBlocked
-    const queue = { ready, blockers: readiness.blockers, manualPriority: item.queue?.manualPriority ?? 0 }
+    const queue = { ready: ready && !after, blockers, manualPriority: item.queue?.manualPriority ?? 0, ...(after ? { after } : {}) }
+    const startSource = { ...turnEvidence, ...(batch ? { managerProof: managerProof(userText, ref.key, after ?? '') } : {}) }
     if (retake) retake.child = { readiness, queue, dependencies: deps.dependencies, dependencyDetails: deps.details,
       dependencyBlockers: deps.blockers, dependencyUnresolved: deps.unresolved ?? [], missing: readiness.blockers,
       executableScope: summary ? 'summary' : ready ? 'ready' : 'takeover-blocked' }
     assertBinding(false)
     assertRootTakeoverStillAllowed()
     const result = intakeStore.takeOver({ space, ref, issue, sessionId, model, queue, retake, claimMainSession,
-      startRequested: !summary && instruction.startRequested, startSource: turnEvidence })
-    return { ...result, ...readiness, readyToStart: ready, ref, dependencies: deps.dependencies, dependencyDetails: deps.details,
+      startRequested: !summary && instruction.startRequested, startSource })
+    return { ...result, ...readiness, readyToStart: queue.ready, blockers, ref, dependencies: deps.dependencies, dependencyDetails: deps.details,
       ...intakeView(result.record, { intakeStore, executionStore }) }
   }
   if (existingOwned && (existingOwned.spaceId !== space.id || existingOwned.parentKey)) {

@@ -654,7 +654,7 @@ export function analyzeRecoveryInstruction(text, ref) {
   return { kind: 'recovery', reason: null, action, references, errorBasis }
 }
 /** Read the latest real user message belonging to the current turn only (never across an earlier turn boundary). */
-export async function readCurrentTurnUserEvidence(agent, { requireOpen = false } = {}) {
+export async function readCurrentTurnUserEvidence(agent, { requireOpen = false, includeTime = false } = {}) {
   const events = await agent?.session?.readEvents?.() ?? []
   for (let index = events.length - 1; index >= 0; index--) {
     const event = events[index]
@@ -669,6 +669,7 @@ export async function readCurrentTurnUserEvidence(agent, { requireOpen = false }
         }
         return {
           text: (message.content ?? []).filter(block => block?.type === 'text').map(block => block.text).join('\n'),
+          ...(includeTime ? { time: event.time } : {}),
           userSeq: Number.isSafeInteger(event.seq) ? event.seq : null,
           turnSeq: Number.isSafeInteger(turnStart?.seq) ? turnStart.seq : null,
           turn: Number.isSafeInteger(turnStart?.data?.turn) ? turnStart.data.turn : Number.isSafeInteger(message?.turn) ? message.turn : null,

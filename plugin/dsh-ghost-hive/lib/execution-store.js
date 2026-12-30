@@ -223,11 +223,15 @@ export function openExecutionStore(filePath, { beforeWrite } = {}) {
 
   return {
     hasSession(sessionId, { includeHistory = false } = {}) {
-      return document.executions.some(item => item.sessionId === sessionId
-        || (includeHistory && item.sessions.some(entry => entry.sessionId === sessionId)))
+      // Archived sessions keep their managed role but cannot resolve a live execution.
+      const matches = item => item.sessionId === sessionId || (includeHistory && item.sessions.some(entry => entry.sessionId === sessionId))
+      return document.executions.some(matches) || (document.archivedExecutions ?? []).some(entry => matches(entry.record))
     },
     list() {
       return structuredClone(document.executions)
+    },
+    getRetiredExecution({ spaceId, repoKey, number, adjustmentId }) {
+      return structuredClone(findArchived(spaceId, repoKey, number, adjustmentId)?.record)
     },
     listArchived() {
       return structuredClone(document.archivedExecutions ?? [])

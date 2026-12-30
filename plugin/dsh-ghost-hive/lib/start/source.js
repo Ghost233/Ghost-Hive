@@ -149,7 +149,9 @@ function turnAuthorizes(record, turn) {
   if (text.trim() === '' || HIVE_AUTOMATION_RE.test(text)) return false
   const source = record.startIntent?.source
   if (source?.managerProof && turn.userSeq === source.userSeq) {
-    if (record.standalone?.initiatedBy?.kind !== 'space-manager' && !managerPlanRoot(record, source)) return false
+    const renewedChild = record.parentKey && record.scope?.state === 'active' && record.cancellationHistory?.length
+      && record.mainSessionId === record.startIntent.sessionId && record.takeover?.sessionId === record.mainSessionId
+    if (!renewedChild && record.standalone?.initiatedBy?.kind !== 'space-manager' && !managerPlanRoot(record, source)) return false
     const key = targetOf(record).issueKey
     return source.managerProof === managerProof(text, key, record.queue?.after ?? '')
   }

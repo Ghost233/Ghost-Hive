@@ -146,6 +146,10 @@ function validateDocument(document) {
         }
       }
     }
+    if (record.cancellationHistory !== undefined && (!Array.isArray(record.cancellationHistory)
+      || record.cancellationHistory.some(entry => entry?.state !== 'cancelled' || !Number.isFinite(Date.parse(entry.cancelledAt))))) {
+      throw new Error('dsh-ghost-hive: invalid cancellation history')
+    }
     if (record.scope !== undefined && (!record.scope || !['active', 'cancelled'].includes(record.scope.state))) {
       throw new Error('dsh-ghost-hive: invalid intake scope state')
     }
@@ -393,6 +397,16 @@ export function openIntakeStore(filePath, { beforeWrite } = {}) {
     validateDocument(next)
     persist(next)
     document = next
+  }
+
+  function commitTakeover(next, retake) {
+    // Keep the intake cancelled until the old execution is safely archived. A retry
+    // uses the same cancellation id if the second durable write fails.
+    if (retake) {
+      validateDocument(next)
+      retake.retire()
+    }
+    commit(next)
   }
 
   function find(repoKey, number) {
@@ -696,11 +710,23 @@ export function openIntakeStore(filePath, { beforeWrite } = {}) {
     else if (record.standalone) delete record.standalone.ownerHandoff
     if (!plan && record.plan && !record.plan.items.some(i => i.key !== ref.key && i.included)) delete record.plan
     delete record.queue
+    // Invalidate the previous round's batch evidence without losing the historical plan.
+    const renewed = new Set([ref.key])
+    if (!record.parentKey) {
+      for (const child of next.intakes) {
+        if (child.spaceId !== space.id || child.parentKey !== ref.key || child.scope?.state === 'cancelled') continue
+        renewed.add(`${child.repoKey}#${child.number}`)
+        child.startIntent = { requested: false, requestedAt: null, sessionId: null, model: null }
+        child.updatedAt = now
+      }
+    }
     for (const handoff of next.planHandoffs ?? []) {
-      if (handoff.spaceId === space.id && handoff.issueKeys.includes(ref.key)) handoff.issueKeys = handoff.issueKeys.filter(k => k !== ref.key)
+      if (handoff.spaceId !== space.id) continue
+      const removed = handoff.issueKeys.filter(key => renewed.has(key))
+      if (removed.length) handoff.supersededKeys = [...new Set([...(handoff.supersededKeys ?? []), ...removed])]
     }
     for (const skip of next.confirmationSkips ?? []) {
-      if (skip.spaceId === space.id && skip.issueKey === ref.key && skip.status === 'active') Object.assign(skip, { status: 'superseded', supersededAt: now })
+      if (skip.spaceId === space.id && renewed.has(skip.issueKey) && skip.status === 'active') Object.assign(skip, { status: 'superseded', supersededAt: now })
     }
     appendActivity(record, { type: 'takeover', at: now, sessionId, model: retake.model, adjustmentId: scope.adjustmentId })
   }
@@ -938,7 +964,7 @@ export function openIntakeStore(filePath, { beforeWrite } = {}) {
       const handoffs = document.planHandoffs ?? []
       for (let index = handoffs.length - 1; index >= 0; index -= 1) {
         const handoff = handoffs[index]
-        if (handoff?.spaceId === spaceId && handoff.issueKeys?.includes(issueKey)) return structuredClone(handoff)
+        if (handoff?.spaceId === spaceId && handoff.issueKeys?.includes(issueKey) && !handoff.supersededKeys?.includes(issueKey)) return structuredClone(handoff)
       }
       return undefined
     },
@@ -1016,8 +1042,7 @@ export function openIntakeStore(filePath, { beforeWrite } = {}) {
       const next = structuredClone(document)
       renewCancelled(next, { space, ref, issue, sessionId, startSource, retake, standalone })
       const result = upsert(next, { space, ref, issue, sessionId, model, startRequested, startSource, queue, claimMainSession, standalone, ownerSplitAuthorization, origin, worktreeMode, workKind, verificationTarget })
-      if (retake) retake.retire()
-      commit(next)
+      commitTakeover(next, retake)
       return result
     },
     /** Bind the owner's real native session after handoff without changing who initiated the standalone issue. */
@@ -1122,8 +1147,7 @@ export function openIntakeStore(filePath, { beforeWrite } = {}) {
           queue: entry.item?.queue ?? null, claimMainSession,
         }))
       }
-      if (retake) retake.retire()
-      commit(next)
+      commitTakeover(next, retake)
       return {
         record: root.record,
         created: root.created,

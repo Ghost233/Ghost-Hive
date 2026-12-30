@@ -251,7 +251,7 @@ function cancelledRowFromScope(row, scope, { historyKey, isHistorical }) {
     ? {
         ...row,
         model: null,
-        members: { total: 0, active: null, live: row.members?.live === true },
+        members: { total: 0, active: null, live: false },
         participation: null,
         nextSteps: [],
         delivery: null,

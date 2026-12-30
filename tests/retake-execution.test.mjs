@@ -106,7 +106,7 @@ test('retireCancelledExecution archives full old record, clears active lookups, 
   assert.equal(store.getByIssue(REPO_KEY, ISSUE_NUMBER), undefined)
   assert.equal(store.getById(old.id), undefined)
   assert.equal(store.getBySession('session-old-1'), undefined)
-  assert.equal(store.hasSession('session-old-1', { includeHistory: true }), false)
+  assert.equal(store.hasSession('session-old-1', { includeHistory: true }), true)
   assert.deepEqual(store.list(), [])
 
   // Full archived record survives pruneHistory and store reopen.

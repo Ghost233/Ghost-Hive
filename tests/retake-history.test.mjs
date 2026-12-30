@@ -184,7 +184,7 @@ test('retaken issue stays active on board while cancellationHistory remains quer
   assert.equal(hist.review, null)
   assert.equal(hist.participation, null)
   assert.deepEqual(hist.nextSteps, [])
-  assert.deepEqual(hist.members, { total: 0, active: null, live: true })
+  assert.deepEqual(hist.members, { total: 0, active: null, live: false })
 })
 
 test('multi-round cancellations stay distinct, deduplicate same adjustmentId, keep order and isolate sessions', () => {

@@ -4,6 +4,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { parseIssueReference, analyzeUserInstruction, readGitHubIssue, extractRelatedIssueReferences, IssueIntakeError } from '../plugin/dsh-ghost-hive/lib/github-issue.js'
+import { openExecutionStore } from '../plugin/dsh-ghost-hive/lib/execution-store.js'
 import { openIntakeStore } from '../plugin/dsh-ghost-hive/lib/intake-store.js'
 import { executeTakeover, executeProgressQuery, findCallerRepos } from '../plugin/dsh-ghost-hive/lib/intake.js'
 import { verifyStartSource } from '../plugin/dsh-ghost-hive/lib/start/source.js'
@@ -411,7 +412,7 @@ function retakeFixture(t) {
       reference: reference(n), agent: fakeAgent({ events }), readIssue: async ({ ref }) => issueFor(ref, ref.number === 100
         ? { subIssues: [{ ...parseIssueReference(reference(101)), title: '子单', state: 'OPEN' }] } : {}), ...options })
   }
-  return { take, cancel, get, intakeStore, ref, space }
+  return { take, cancel, get, intakeStore, ref, space, file }
 }
 
 test('fresh takeover renews a cancelled ticket once, preserves history, and never inherits the previous START', async t => {
@@ -454,6 +455,52 @@ test('cancellation wins an in-flight takeover and a stale remote response cannot
   await take(18, 0)
   await assert.rejects(take(18, 1, { readIssue: async () => { cancel(18); return openIssue() } }), /取消|变化/)
   assert.equal(get(18).scope.state, 'cancelled')
+})
+
+test('retaking only the parent does not restore a retained child START or the previous batch authorization', async t => {
+  const { take, cancel, get, intakeStore, ref, space } = retakeFixture(t)
+  await take(100, 0)
+  const child = ref(101)
+  const plan = { version: 1, planId: 'old', items: [{ key: child.key, included: true }], handoff: { ownerEnvelopes: [] } }
+  intakeStore.registerPlanHandoff({ space, plan, entries: [{ ref: child }], sessionId: 'session-main-1' })
+  assert.equal(get(101).startIntent.requested, true)
+  cancel(100)
+  await take(100, 1, { text: '重新接管 acme-org/service-alpha#100' })
+  assert.equal(get(101).startIntent.requested, false)
+  assert.equal(intakeStore.getPlanHandoff({ spaceId: space.id, issueKey: child.key }), undefined)
+  await take(100, 2)
+  assert.equal(get(101).startIntent.source.userSeq, 8)
+})
+
+test('old and undated commands cannot revive a cancelled ticket', async t => {
+  const { take, cancel, get } = retakeFixture(t)
+  await take(18, 0)
+  cancel(18)
+  for (const time of [0, undefined]) {
+    const events = turnEvents('重新接管 acme-org/service-alpha#18 并开工').map(e => ({ ...e, seq: e.seq + 3, time }))
+    await assert.rejects(take(18, 1, { agent: fakeAgent({ events }) }), /取消|指令/)
+    assert.equal(get(18).scope.state, 'cancelled')
+  }
+})
+
+test('retry after an intake write failure keeps one archived execution and its original session', async t => {
+  const { take, cancel, get, ref, space, file } = retakeFixture(t)
+  const first = await take(18, 0)
+  const executionStore = openExecutionStore(path.join(path.dirname(file), 'executions.json'))
+  const slot = { status: 'granted', slotId: 'old', spaceId: space.id, issueKey: ref(18).key }
+  const { record } = executionStore.acquireSeat({ space, intake: first.record, slot })
+  executionStore.update(record.id, next => {
+    next.sessionId = next.originalSessionId = 'old-session'
+    next.sessions = [{ sessionId: 'old-session', openedAt: new Date().toISOString(), reason: 'initial', replaces: null }]
+  })
+  executionStore.releaseSeat(record.id, { reason: 'stopped:user-cancelled', evidence: {} })
+  cancel(18)
+  const broken = openIntakeStore(file, { beforeWrite: () => { throw new Error('disk unavailable') } })
+  await assert.rejects(take(18, 1, { intakeStore: broken, executionStore }), /disk unavailable/)
+  assert.equal(get(18).scope.state, 'cancelled')
+  const fresh = await take(18, 2, { executionStore })
+  assert.equal(fresh.record.cancellationHistory[0].sessionId, 'old-session')
+  assert.equal(executionStore.listArchived().length, 1)
 })
 
 test('a takeover awaiting GitHub data does not write an intake after the workspace binding is cleared', async t => {
