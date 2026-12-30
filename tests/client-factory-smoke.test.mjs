@@ -497,6 +497,23 @@ function findNodes(node, predicate, out = []) {
   return out
 }
 
+test('inbox shows a single recheck action outside collapsed history and sends only its failure id', async () => {
+  const { InboxPage, runWithStates } = loadClientFactory()
+  const calls = []
+  const snap = { filters: { all: 2, action: 1 }, timelines: [],
+    pending: [{ id: 'failure-1', type: 'preparation-failed', code: 'FETCH_FAILED', issueKey: 'team/a#24' }],
+    dependencies: [{ issueKey: 'team/b#531', after: 'team/a#24' }] }
+  const callRemote = async (method, args) => { calls.push([method, args.eventId]); return method === 'inbox' ? snap : {} }
+  const page = runWithStates([snap], () => InboxPage({ t: key => key, callRemote }))
+  const buttons = findNodes(page, node => node.type === 'button' && node.children.includes('prepRetry'))
+  assert.equal(buttons.length, 1)
+  assert.ok(allStrings(page).includes('prepFetch'))
+  assert.ok(allStrings(page).join(' ').includes('b#531'))
+  assert.ok(page.children.some(node => node.type === 'details' && !node.props.open && allStrings(node).join(' ').includes('prepHistory')))
+  await buttons[0].props.onClick()
+  assert.deepEqual(calls[0], ['inboxRetryPreparation', 'failure-1'])
+})
+
 test('automatic scheduling requires checking and confirmation, cancel never resumes', async () => {
   const { SchedulingSettings, runWithStates } = loadClientFactory()
   const calls = []

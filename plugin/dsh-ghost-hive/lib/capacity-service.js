@@ -2442,6 +2442,15 @@ export function createCapacityService(ctx, deps, config = {}) {
 
   const capacityService = {
     backfill: capacityBackfill,
+    async retryPreparation(issueKey) {
+      if (!issueKey || disposed || !gateOpen() || settings?.paused() || capacityBackfill.paused) return 'paused'
+      const { pending } = capacityBackfill.start({ preparationIssue: issueKey })
+      if (!pending.length) return 'held'
+      noteStarted(pending)
+      const [result] = await Promise.all(pending)
+      if (result.ok && result.sessionId && ['accepted', 'observed'].includes(result.deliveryStatus)) return 'sent'
+      return 'unconfirmed'
+    },
     canContinueHandover(record, verifiedRepair = false) {
       if (disposed || !gateOpen() || settings.paused() || startStopReason(record, verifiedRepair) || record.startIntent?.revoked) return false
       if (!handoffOf(record)) return record.startIntent?.requested === true

@@ -1251,7 +1251,23 @@ window.__ModuleLoader__.load({
         latestUnknown: '动态',
         actionableBadge: '待办',
         inboxTitle: '收件箱',
-        inboxSubtitle: '同一问题归入一条时间线；重复报告与普通进展不重复提醒，已读后只有实质变化才重新提醒。已读回执只记录看到的事件版本，不代表批准。全部动态、重要变化、交付、系统读同一历史事件流（默认时间倒序）；待我处理另含当前未决任务的实时投影。事件来自已保存的受管任务记录与原生回执，收件箱自身不做持久化；超过 30 天的历史自动消失，当前任务状态不受影响。',
+        prepTitle: '开工受阻',
+        prepFetch: '无法拉取开发分支。请在项目空间核对该仓的 GitHub 账号、分支和网络连接。',
+        prepIgnore: '请让本仓负责人核对工作树忽略规则，必要时在本仓运行 /hive-init。',
+        prepOther: '工作树准备失败。请由本仓负责人核对仓库配置。',
+        prepRetry: '重新检查并继续',
+        prepBusy: '正在检查…',
+        prepSent: '已确认派发，请在看板查看进度。',
+        prepHeld: '尚未派发。请核对授权、依赖、队列顺序和可用名额。',
+        prepPaused: '调度或空间已暂停，未派发。',
+        prepStale: '任务状态已变化，已刷新。',
+        prepUnconfirmed: '未确认派发，请查看最新阻塞或任务详情。',
+        prepWait: '等待前置工单交付并通过审查',
+        prepHistory: '历史动态',
+        prepInfo: '提醒与监督详情',
+        prepDecision: '历史决定记录',
+        prepRecord: '建议继续派发（仅记录）',
+        prepCheck: '查看原因',
         fAll: '全部动态',
         fAction: '待我处理',
         pendingNow: '当前待办',
@@ -2320,7 +2336,23 @@ window.__ModuleLoader__.load({
         latestUnknown: 'Activity',
         actionableBadge: 'To do',
         inboxTitle: 'Inbox',
-        inboxSubtitle: 'One timeline per issue. Duplicate reports and ordinary progress never re-alert; after reading, only a material change does. A read receipt records the event versions you saw and is never an approval. All activity, major, delivery and system read one shared history stream, newest first; Needs you also includes a live projection of currently unresolved tasks. Every event comes from saved managed-task records and native receipts; the inbox itself never persists; history older than 30 days disappears while current task state is unaffected.',
+        prepTitle: 'Start blocked',
+        prepFetch: 'Cannot fetch the development branch. Check the repository account, branch and connection.',
+        prepIgnore: 'Ask the repository owner to check ignore rules and run /hive-init locally if needed.',
+        prepOther: 'Worktree preparation failed. Ask the repository owner to check its configuration.',
+        prepRetry: 'Recheck and continue',
+        prepBusy: 'Checking…',
+        prepSent: 'Dispatch confirmed. See the board for progress.',
+        prepHeld: 'Not dispatched. Check authorization, dependencies, queue position and capacity.',
+        prepPaused: 'Scheduling or space paused. No dispatch.',
+        prepStale: 'Task changed. View refreshed.',
+        prepUnconfirmed: 'Dispatch unconfirmed. Check current blockers or task details.',
+        prepWait: 'Waiting for delivery and review',
+        prepHistory: 'Activity history',
+        prepInfo: 'Notifications and supervision',
+        prepDecision: 'Decision record',
+        prepRecord: 'Recommend dispatch (record only)',
+        prepCheck: 'View reason',
         fAll: 'All',
         fAction: 'Needs you',
         pendingNow: 'Current to-do',
@@ -4214,7 +4246,7 @@ window.__ModuleLoader__.load({
     const LATEST_LABEL = {
       takeover: 'latestTakeover', 'start-requested': 'latestStartRequested', 'progress-query': 'latestProgressQuery',
       // 席位预留不等于实际派发：卡片正文按回执状态区分，标签不自称已派发。
-      'seat-held': 'latestSeatHeld', 'seat-released': 'latestSeatReleased', 'issue-closed': 'latestIssueClosed',
+      'preparation-failed': 'prepTitle', 'seat-held': 'latestSeatHeld', 'seat-released': 'latestSeatReleased', 'issue-closed': 'latestIssueClosed',
       'delivery-accepted': 'latestDeliveryAccepted', 'delivery-observed': 'latestDeliveryObserved',
       'delivery-rejected': 'latestDeliveryRejected', 'delivery-unknown': 'latestDeliveryUnknown',
       'auto-resend-blocked': 'latestAutoResendBlocked', 'release-duplicate': 'latestReleaseDuplicate',
@@ -4246,6 +4278,7 @@ window.__ModuleLoader__.load({
         case 'waiting-input': return t('workWaitingInput')
         case 'waiting-verification': return t('workWaitingVerification')
         case 'settled': return t('workSettled')
+        case 'preparation-failed': return t('prepTitle') + ' · ' + t(preparationHint(work.reason))
         case 'blocked': return t('workBlocked')
         case 'closed': return t('workClosed')
         default: return t('unknown')
@@ -5521,21 +5554,14 @@ window.__ModuleLoader__.load({
           h('p', { className: 'hive-warn-box', role: 'status' }, `${t('prioUnavailable')}：${priorityError}`),
           h('p', { className: 'hive-hint', style: { margin: 0 } }, t('prioUnavailableHint')))
       }
-      const counts = priority.counts ?? {}
       const userPending = Array.isArray(priority.userPending) ? priority.userPending : []
       const teamHandled = Array.isArray(priority.teamHandled) ? priority.teamHandled : []
       const unavailable = Array.isArray(priority.sources?.unavailable) ? priority.sources.unavailable : []
+      if (!userPending.length && !teamHandled.length && !unavailable.length && !priorityError) return null
       return h('section', { className: 'hive-priority', 'aria-label': t('prioTitle'), 'data-hive-user-pending': 'true' },
-        h('div', { className: 'hive-priority-head' },
-          h('h2', { className: 'hive-card-title' }, t('prioTitle')),
-          h('div', { className: 'hive-priority-counts' },
-            h('span', { className: 'hive-badge hive-badge-warn' }, `${t('prioCountPending')} ${counts.userPending ?? userPending.length}`),
-            h('span', { className: 'hive-badge hive-badge-info' }, `${t('prioCountTeam')} ${counts.teamHandled ?? teamHandled.length}`),
-            h('span', { className: 'hive-badge hive-badge-muted' }, `${t('prioCountProgress')} ${counts.progress ?? 0}`),
-            h('span', { className: 'hive-badge hive-badge-ok' }, `${t('prioCountDone')} ${counts.completed ?? 0}`))),
-        h('p', { className: 'hive-hint', style: { margin: 0 } }, t('prioHint')),
+        userPending.length ? h('h2', { className: 'hive-card-title' }, t('prioTitle') + ' · ' + userPending.length) : null,
         priorityError ? h('p', { className: 'hive-warn-box', role: 'status', style: { margin: 0 } }, `${t('prioUnavailable')}：${priorityError}。${t('prioUnavailableHint')}`) : null,
-        userPending.length === 0 ? h('p', { className: 'hive-hint', style: { margin: 0 } }, t('prioEmpty'))
+        userPending.length === 0 ? null
           : h('div', { className: 'hive-priority-cards' }, userPending.map(item => h(UserPendingCard, { key: userPendingDisplayKey(item), t, item, busy, draftReset: draftResets[item.id] ?? 0, notice: pendingNotice?.itemId === item.id ? pendingNotice : null, onAnswer, onOpenSession, onLocate }))),
         unavailable.length > 0 ? h('div', { className: 'hive-pending-unreadable', role: 'note' },
           h('p', { className: 'hive-pending-k' }, `${t('prioUnreadableTitle')} · ${unavailable.length}`),
@@ -5544,11 +5570,9 @@ window.__ModuleLoader__.load({
             h('div', { className: 'hive-pending-meta' }, source.sessionId ? h('span', { className: 'hive-mono' }, source.sessionId) : null, source.issueKey ? h('span', { className: 'hive-mono' }, source.issueKey) : null, source.spaceName ? h('span', null, `· ${source.spaceName}`) : null),
             source.reason ? h('p', { className: 'hive-hint', style: { margin: 0 } }, t('prioReason').replace('{reason}', String(source.reason))) : null,
             h(UserPendingSourceActions, { t, source, onOpenSession, onLocate })))) : null,
-        h('div', { className: 'hive-pending-team' },
-          h('h3', { className: 'hive-pending-title' }, `${t('prioTeamTitle')} · ${teamHandled.length}`),
-          h('p', { className: 'hive-hint', style: { margin: 0 } }, t('prioTeamHint')),
-          teamHandled.length === 0 ? h('p', { className: 'hive-hint', style: { margin: 0 } }, t('prioTeamEmpty'))
-            : h('div', { className: 'hive-priority-cards' }, teamHandled.map((row, index) => h('div', { key: `${row.id ?? 'team'}-${index}`, className: 'hive-pending-team-row' },
+        !teamHandled.length ? null : h('details', { className: 'hive-pending-team' },
+          h('summary', { className: 'hive-pending-title' }, `${t('prioTeamTitle')} · ${teamHandled.length}`),
+            h('div', { className: 'hive-priority-cards' }, teamHandled.map((row, index) => h('div', { key: `${row.id ?? 'team'}-${index}`, className: 'hive-pending-team-row' },
               h('span', { className: 'hive-badge hive-badge-info' }, t('prioCountTeam')),
               h('span', { className: 'hive-pending-team-title' }, row.number ? `#${row.number} ${row.title ?? ''}`.trim() : (row.title ?? row.issueKey ?? t('prioTeamUntitled'))),
               row.issueKey ? h('span', { className: 'hive-cell-sub' }, row.issueKey) : null,
@@ -5592,7 +5616,7 @@ window.__ModuleLoader__.load({
           h('button', { type: 'button', className: 'hive-btn', disabled, onClick: () => onDecide(event, { kind: 'agree' }) }, t('decisionAgree')),
           h('button', { type: 'button', className: 'hive-btn', disabled, onClick: () => onDecide(event, { kind: 'reject' }) }, t('decisionReject')),
           options.length > 0 ? h('select', { className: 'hive-select', value: choice, 'aria-label': t('decisionChoosePlaceholder'), onChange: e => setChoice(e.target.value) },
-            options.map(option => h('option', { key: option.key, value: option.key }, option.label))) : null,
+            options.map(option => h('option', { key: option.key, value: option.key }, event.type === 'start-requested' && option.key === 'dispatch' ? t('prepRecord') : option.label))) : null,
           options.length > 0 ? h('button', { type: 'button', className: 'hive-btn', disabled, onClick: () => onDecide(event, { kind: 'choose', option: choice }) }, t('decisionChoose')) : null,
           h('button', { type: 'button', className: 'hive-btn', disabled, onClick: () => onRead(event) }, t('decisionRead'))),
         h('div', { className: 'hive-decision-actions hive-pages-decision-actions' },
@@ -5626,7 +5650,7 @@ window.__ModuleLoader__.load({
           h('span', { className: 'hive-cell-sub' }, event.issueKey),
           event.spaceName ? h('span', null, `· ${event.spaceName}`) : null),
         facts.length > 0 ? h('div', { className: 'hive-event-body' }, facts) : null,
-        decisionBox,
+        decisionBox && !event.current && event.lane !== 'action' ? h('details', { className: 'hive-sec' }, h('summary', null, t('prepDecision')), decisionBox) : decisionBox,
         locationBox)
     }
 
@@ -5682,9 +5706,7 @@ window.__ModuleLoader__.load({
     }
 
     function TimelineCard({ t, timeline, entries, onLocate, onMarkRead, readBusy, onDecide, onRead, onDiscuss, onOpenSession, busy, toggleSignal = null }) {
-      const [open, setOpen] = useState(Boolean(timeline.materialUnread))
-      // 新变化到达时展开该时间线；已读后不强制收起用户手动展开的内容。
-      useEffect(() => { if (timeline.materialUnread) setOpen(true) }, [timeline.materialUnread])
+      const [open, setOpen] = useState(false)
       useEffect(() => {
         if (toggleSignal && toggleSignal.seq > 0 && toggleSignal.expand !== null) setOpen(toggleSignal.expand)
       }, [toggleSignal])
@@ -5712,14 +5734,18 @@ window.__ModuleLoader__.load({
           h('span', { className: 'hive-badge hive-badge-ok' }, t('resolutionTitle')),
           h('span', null, timeline.resolution.outcome),
           ...(timeline.resolution.evidence ?? []).map(item => h('span', { key: item, className: 'hive-cell-sub' }, item))) : null,
-        h('p', { className: 'hive-hint', style: { margin: 0 } }, t('readHint')),
+        open ? h('p', { className: 'hive-hint', style: { margin: 0 } }, t('readHint')) : null,
         h('details', { className: 'hive-sec', open, onToggle: event => setOpen(event.currentTarget.open) },
           h('summary', null, `${t('timelineHistory')} (${entries.length})`),
           h('div', { className: 'hive-sec-body' },
             h('div', { className: 'hive-event-list' }, entries.map(event => h(InboxEventRow, { key: event.id, t, event, onLocate, onDecide, onRead, onDiscuss, onOpenSession, busy }))))))
     }
 
-    function InboxPage({ t, callRemote, locateTask, openSession, discuss, prepareDraft }) {
+    function preparationHint(code) {
+      return code === 'FETCH_FAILED' ? 'prepFetch' : code === 'WORKTREE_NOT_IGNORED' || code?.startsWith('WORKTREE_IGNORE_') ? 'prepIgnore' : 'prepOther'
+    }
+
+    function InboxPage({ t, callRemote, locateTask, openSession, discuss, prepareDraft, onBadge }) {
       const [inbox, setInbox] = useState(null)
       const [error, setError] = useState(null)
       const [loading, setLoading] = useState(false)
@@ -5819,6 +5845,22 @@ window.__ModuleLoader__.load({
           else setNotice({ tone: 'ok', text: `${t('decisionDiscuss')}：${event.issueKey}` })
         } finally { setBusy(null) }
       }
+      const failures = (inbox?.pending ?? []).filter(item => item.type === 'preparation-failed')
+      const promoted = new Set((priority?.userPending ?? []).map(row => row.id))
+      const otherPending = (inbox?.pending ?? []).filter(item =>
+        item.type !== 'preparation-failed' && !promoted.has(item.id) && (filter !== 'action' ||
+          ((!unreadOnly || !item.read) && matchesPagesQuery(inboxQuery, [item.issueKey, item.title, item.number, item.type]))))
+      useEffect(() => { if (inbox) onBadge?.(inbox.unread?.timelines ?? 0) }, [inbox, onBadge])
+      const retryPreparation = async item => {
+        if (busy) return
+        setBusy(item.id); setNotice(null)
+        try {
+          const { status } = await callRemote('inboxRetryPreparation', { eventId: item.id })
+          const key = { sent: 'prepSent', held: 'prepHeld', paused: 'prepPaused', stale: 'prepStale' }[status] ?? 'prepUnconfirmed'
+          setNotice({ tone: status === 'sent' ? 'ok' : 'warn', text: t(key) })
+        } catch { setNotice({ tone: 'error', text: t('prepUnconfirmed') }) }
+        finally { await load(); setBusy(null) }
+      }
       const timelines = useMemo(() => {
         const list = inbox?.timelines ?? []
         // 五种筛选仍读同一事件流：过滤只决定每条时间线里显示哪些经过，
@@ -5826,12 +5868,10 @@ window.__ModuleLoader__.load({
         // 未决任务状态投影的 pending 行（已过期历史的可行动事项不随之消失，
         // 也从不携带提醒、不参与重发），排在近期行动经过之前。
         if (filter === 'action') {
-          // 已提升到顶部「待你决定」的事项不在原待办列表重复出现；团队处理项仍在原处保留操作。
-          const promoted = new Set((priority?.userPending ?? []).map(item => item.id))
-          const action = list
+          // Current pending items stay above history, regardless of the history filter.
+          return list
             .map(timeline => ({ timeline, entries: timeline.entries.filter(event => event.lane === 'action') }))
             .filter(item => item.entries.length > 0)
-          return [...(inbox?.pending ?? []).filter(event => !promoted.has(event.id)).map(event => ({ event })), ...action]
         }
         if (filter === 'all') return list.map(timeline => ({ timeline, entries: timeline.entries }))
         return list
@@ -5886,12 +5926,28 @@ window.__ModuleLoader__.load({
       const needsAttention = summary ? (summary.pending ?? 0) + (summary.unverified ?? 0) + (summary.unavailable ?? 0) + (summary.unsupported ?? 0) : 0
       return h('div', { className: 'hive-shell hive-pages-inbox' },
         h('header', { className: 'hive-header' },
-          h('div', null, h('h1', { className: 'hive-title' }, t('inboxTitle')), h('p', { className: 'hive-subtitle' }, t('inboxSubtitle'))),
+          h('h1', { className: 'hive-title' }, t('inboxTitle')),
           h('button', { type: 'button', className: 'hive-btn', onClick: () => load(), disabled: loading }, loading ? t('loadingInbox') : t('refresh'))),
         error ? h('div', { className: 'hive-card' }, h('p', { className: 'hive-error', role: 'alert' }, `${t('inboxError')}：${error}`), h('div', null, h('button', { type: 'button', className: 'hive-btn', onClick: () => load() }, t('retry')))) : null,
         notice ? h('p', { className: notice.tone === 'warn' ? 'hive-warn-box' : notice.tone === 'error' ? 'hive-error' : 'hive-hint', role: notice.tone === 'error' ? 'alert' : 'status', 'aria-live': notice.tone === 'error' ? 'assertive' : 'polite', 'data-hive-notice': notice.tone }, notice.text) : null,
+        failures.map(item => h('article', { key: item.id, className: 'hive-card', 'data-preparation': item.issueKey, style: { borderInlineStart: '4px solid #d97706', overflowWrap: 'anywhere' } },
+          h('div', { className: 'hive-actions' }, h('span', { className: 'hive-badge hive-badge-warn' }, t('prepTitle')),
+            h('span', { className: 'hive-cell-sub' }, item.issueKey.replace('github.com/', ''), ' · ', formatTime(item.at))),
+          h('h2', { className: 'hive-card-title' }, item.title || item.issueKey),
+          h('p', { style: { margin: '6px 0 12px' } }, t(preparationHint(item.code))),
+          h('div', { className: 'hive-actions' },
+            h('button', { type: 'button', className: 'hive-btn hive-btn-primary', disabled: Boolean(busy) || loading, onClick: () => retryPreparation(item) }, t(busy === item.id ? 'prepBusy' : 'prepRetry')),
+            h('button', { type: 'button', className: 'hive-btn', onClick: () => locateTask(item.issueKey) }, t('prioLocate')),
+            h('details', null, h('summary', null, t('prepCheck')), h('code', null, item.code))))),
         h(UserPendingSection, { t, priority, priorityError, busy: pendingBusy, draftResets: pendingDraftResets, pendingNotice, onAnswer: answerPending, onOpenSession: openSession, onLocate: locateTask }),
-        inbox?.decisionSummary ? h('p', { className: 'hive-hint', style: { margin: 0 } }, `${t('decisionTitle')}：${t('decisionPending')} ${inbox.decisionSummary.pending ?? 0} · ${t('decisionDecided')} ${inbox.decisionSummary.decided ?? 0}`) : null,
+        otherPending.map(event =>
+          h('details', { key: event.id, className: 'hive-sec' },
+            h('summary', null, t('fAction') + ' · ' + event.issueKey + ' · ' + (event.title || event.type)),
+            h(InboxEventRow, { t, event, onLocate: locateTask, onDecide: decide, onRead: markItemRead, onDiscuss: discussEvent, onOpenSession: openSession, busy }))),
+        (inbox?.dependencies ?? []).map(row => h('article', { key: row.issueKey, className: 'hive-card', style: { overflowWrap: 'anywhere' } },
+          h('strong', null, row.issueKey.split('/').pop(), ' · ', row.title),
+          h('div', { className: 'hive-cell-sub' }, t('prepWait'), ' · ', row.after.replace('github.com/', '')))),
+        (summary || inbox?.supervision) && h('details', { className: 'hive-sec' }, h('summary', null, t('prepInfo')),
         summary ? h('section', { className: 'hive-card', 'aria-label': t('notifyTitle') },
           h('div', { className: 'hive-card-head' },
             h('h2', { className: 'hive-card-title' }, t('notifyTitle')),
@@ -5911,7 +5967,7 @@ window.__ModuleLoader__.load({
                 h('span', { className: 'hive-flow-time' }, formatTime(entry.at) ?? entry.at ?? '—'),
                 reminderBadgeOf(entry.reminder, t)))))) : null,
         h(DiagnosisOutageBanner, { t, outage: inbox?.supervision?.diagnosisOutage ?? null, onOpenIssue: issueKey => locateTask?.(issueKey) }),
-        inbox?.supervision ? h('p', { className: 'hive-hint', 'data-supervision': inbox.supervision.status, style: { margin: '0 0 6px' } }, `${t('supCurrentLabel')}：${supervisionLabelOf(inbox.supervision, t)}${inbox.supervision.detail ? ' · ' + inbox.supervision.detail : ''}`) : null,
+        inbox?.supervision ? h('p', { className: 'hive-hint', 'data-supervision': inbox.supervision.status, style: { margin: '0 0 6px' } }, `${t('supCurrentLabel')}：${supervisionLabelOf(inbox.supervision, t)}${inbox.supervision.detail ? ' · ' + inbox.supervision.detail : ''}`) : null),
         inbox?.delivery && inbox.delivery.items.length > 0 ? h('section', { className: 'hive-card', 'aria-label': t('deliveryAuthTitle') },
           h('div', { className: 'hive-card-head' },
             h('h2', { className: 'hive-card-title' }, t('deliveryAuthTitle')),
@@ -5925,6 +5981,7 @@ window.__ModuleLoader__.load({
             notice: draftNotices[item.id] ?? null,
             onPrepare, onOpen: openSession, onCopy,
           })))) : null,
+        inbox && h('details', { className: 'hive-sec' }, h('summary', null, t('prepHistory') + ' · ' + (inbox?.filters?.all ?? 0)),
         inbox ? h('section', { className: 'hive-card hive-pages-toolbar', 'aria-label': t('inboxTitle') },
           h('div', { className: 'hive-inbox-filters', role: 'group', 'aria-label': t('inboxTitle') },
             INBOX_FILTERS.map(([id, labelKey]) => h('button', {
@@ -5969,7 +6026,7 @@ window.__ModuleLoader__.load({
               item.work?.error ? h('span', { className: 'hive-cell-sub' }, item.work.error) : null,
               item.mode !== 'wake' && item.notice?.error ? h('span', { className: 'hive-cell-sub' }, item.notice.error) : null))))) : null,
         !inbox && !error ? h('div', { className: 'hive-panel hive-empty', role: 'status' }, t('loadingInbox')) : null,
-        inbox && visibleTimelines.length === 0 && notifications.length === 0 && inboxHasFilters ? h(PagesFilterEmpty, {
+        inbox && !(filter === 'action' && (otherPending.length || failures.length || priority?.userPending?.length)) && visibleTimelines.length === 0 && notifications.length === 0 && inboxHasFilters ? h(PagesFilterEmpty, {
           t, title: t('pagesInboxNoMatch'), hint: t('pagesInboxNoMatchHint'), onReset: resetInboxViewFilters,
         }) : null,
         inbox && visibleTimelines.length === 0 && notifications.length === 0 && !inboxHasFilters ? h('div', { className: 'hive-pages-empty' },
@@ -5979,7 +6036,7 @@ window.__ModuleLoader__.load({
           h('p', { className: 'hive-hint hive-pages-filter-meta', role: 'status', 'aria-live': 'polite', style: { margin: 0 } }, t('pagesInboxSummary').replace('{shown}', String(visibleTimelines.length)).replace('{lane}', t(INBOX_FILTERS.find(([id]) => id === filter)?.[1] ?? 'filterAll')) + ' · ' + visibleTimelines.reduce((sum, item) => sum + (item.entries ? item.entries.length : 1), 0) + ' ' + t('timelineEvents')),
           visibleTimelines.map(item => item.event
             ? h(InboxEventRow, { key: 'pending:' + item.event.id, t, event: item.event, onLocate: locateTask, onDecide: decide, onRead: markItemRead, onDiscuss: discussEvent, onOpenSession: openSession, busy })
-            : h(TimelineCard, { key: item.timeline.issueKey, t, timeline: item.timeline, entries: item.entries, onLocate: locateTask, onMarkRead: markRead, readBusy: readBusy === item.timeline.issueKey, onDecide: decide, onRead: markItemRead, onDiscuss: discussEvent, onOpenSession: openSession, busy, toggleSignal }))) : null,
+            : h(TimelineCard, { key: item.timeline.issueKey, t, timeline: item.timeline, entries: item.entries, onLocate: locateTask, onMarkRead: markRead, readBusy: readBusy === item.timeline.issueKey, onDecide: decide, onRead: markItemRead, onDiscuss: discussEvent, onOpenSession: openSession, busy, toggleSignal }))) : null),
         needsAttention > 0 ? h('span', { className: 'hive-visually-hidden', role: 'status' }, `${t('notifyPending')} ${needsAttention}`) : null,
         h('style', null, PAGES_SCOPED_CSS))
     }
@@ -7985,7 +8042,7 @@ window.__ModuleLoader__.load({
                     }, t(key), id === 'inbox' && inboxBadge ? h('span', { className: 'hive-tab-badge' }, String(inboxBadge)) : null))),
                   h('div', { role: 'tabpanel', id: `hive-panel-${tab}`, 'aria-labelledby': `hive-tab-${tab}` },
                     tab === 'board' ? h(BoardPage, { t, callRemote, openSession, startConsult, discuss, statusStore, handoffUnclaimed })
-                      : tab === 'inbox' ? h(InboxPage, { t, callRemote, locateTask, openSession, discuss, prepareDraft })
+                      : tab === 'inbox' ? h(InboxPage, { t, callRemote, locateTask, openSession, discuss, prepareDraft, onBadge: setInboxBadge })
                       : tab === 'inspections' ? h(InspectionHistoryPage, { t, callRemote, openSession, continueInspection, openModels: () => { requestSection({ section: 'services' }); switchPage('settings') } })
                       : tab === 'automation' ? h(AutomationPage, { t, callRemote })
                       : tab === 'spaces' ? h(SpacesPage, { t, callRemote, openSession, unarchiveSession, startConsult })

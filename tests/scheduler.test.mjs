@@ -53,6 +53,70 @@ function settle(store, number) {
   if (record?.seats.at(-1)?.status === 'held') store.releaseSeat(record.id, { reason: 'test-settled' })
 }
 
+test('preparation retry is bound to the latest failure, original authorization and one issue', async t => {
+  const { HiveRemoteService } = await import('../plugin/dsh-ghost-hive/lib/service.js')
+  const { buildBoardSnapshot } = await import('../plugin/dsh-ghost-hive/lib/board.js')
+  const executionStore = openExecutionStore(path.join(tempDir(t), 'executions.json'))
+  const intake = intakeRecord(24, { issueState: 'OPEN' })
+  const key = REPO + '#24'
+  const records = [intake, intakeRecord(25), intakeRecord(531, { issueState: 'OPEN', queue: { ready: false, after: key } })]
+  const intakeStore = fakeIntake(records)
+  const space = { id: intake.spaceId, name: intake.spaceName }
+  const { record } = executionStore.acquireSeat({ space, intake, slot: { slotId: 'slot-test', status: 'granted', spaceId: space.id, issueKey: key, resources: [] } })
+  executionStore.update(record.id, row => { row.status = 'failed'; row.lastError = { phase: 'preparation', code: 'FETCH_FAILED', message: 'private error' } })
+  executionStore.releaseSeat(record.id, { reason: 'preparation-failed' })
+  const fake = makeDispatch(executionStore, { delay: true })
+  const { capacityService } = createCapacityService({}, { executionStore, intakeStore }, {
+    capacity: 3, capacityResolveSpace: () => space,
+    capacityDispatchOverride: async args => ({ ...await fake.dispatch(args), sessionId: 'session-24' }),
+  })
+  const service = Object.assign(Object.create(HiveRemoteService.prototype), {
+    store: { listSpaces: () => [space] }, intakeStore, executionStore, capacityService, canActSpace: () => true,
+  })
+  const view = service.inbox()
+  assert.equal(view.pending.length, 1)
+  const [item] = view.pending
+  assert.equal(item.code, 'FETCH_FAILED')
+  assert.equal(view.dependencies[0].after, key)
+  assert.equal(view.unread.timelines, 1)
+  assert.ok(!JSON.stringify(view).includes('private error'))
+  const board = buildBoardSnapshot({ intakes: records, executions: executionStore.list() })
+  assert.equal(board.rows.find(row => row.key === key).status, 'blocked')
+  assert.deepEqual(board.userTodos.map(item => item.key), [key])
+  const unsafe = executionStore.list().map(row => ({ ...row, lastError: { ...row.lastError, code: 'private/error' } }))
+  const safeBoard = buildBoardSnapshot({ intakes: records, executions: unsafe })
+  assert.equal(safeBoard.rows.find(row => row.key === key).currentWork.reason, 'PREPARATION_FAILED')
+  const retry = () => service.inboxRetryPreparation(item.id)
+  const { collectReadyQueue, partitionReadyQueue } = await import('../plugin/dsh-ghost-hive/lib/ready-queue.js')
+  const options = { executionOf: () => executionStore.getByIssue(REPO, 24), startAuthorizationOf: () => true }
+  intake.startIntent.requested = false
+  assert.equal(service.inbox().pending[0]?.id, item.id)
+  assert.equal(partitionReadyQueue(collectReadyQueue([intake], options)).held.length, 1)
+  assert.equal((await retry()).status, 'held') // no real batch proof in this dispatcher
+  intake.startIntent.requested = true
+  assert.ok(!capacityService.backfill.preview().wouldGrant.includes(key))
+  assert.ok(capacityService.backfill.preview().wouldGrant.includes(REPO + '#25'))
+  intake.queue.hold = 'manual'
+  assert.equal((await retry()).status, 'held')
+  delete intake.queue.hold
+  assert.equal((await service.inboxRetryPreparation('old')).status, 'stale')
+  intake.startIntent.revoked = true
+  assert.equal((await retry()).status, 'stale')
+  intake.startIntent.revoked = false
+  capacityService.backfill.setPaused(true)
+  assert.equal((await retry()).status, 'paused')
+  capacityService.backfill.setPaused(false)
+  intake.queue.ready = false
+  assert.equal((await retry()).status, 'held')
+  intake.queue.ready = true
+  assert.equal(fake.calls.length, 0)
+  const results = await Promise.all([retry(), retry()])
+  assert.equal(results.filter(r => r.status === 'sent').length, 1)
+  assert.deepEqual(fake.calls.map(call => call.issueKey), [key])
+  assert.equal((await retry()).status, 'stale')
+  assert.equal(service.inbox().pending.length, 0)
+})
+
 test('concurrent backfill ticks cannot both take the last seat', async (t) => {
   const store = openExecutionStore(path.join(tempDir(t), 'executions.json'))
   const fake = makeDispatch(store, { delay: true })
