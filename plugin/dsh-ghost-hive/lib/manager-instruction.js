@@ -16,7 +16,7 @@ function previousProposal(events, evidence, space) {
   const displayed = last.findLast(e => e.type === 'assistant/message')?.data?.message?.content ?? []
   const text = displayed.filter(b => b.type === 'text').map(b => b.text).join('\n')
   const shown = extractReferences(text)
-  if (!shown.length || !/开工|接管|交办/.test(text) || /不接管|取消|禁止开工|不要开工|暂缓|不得开工/.test(text)) return null
+  if (!shown.length || !/开工|接管|交办|重新安排/.test(text) || /不(?:重新)?接管|取消|禁止(?:重新)?开工|不要(?:重新)?开工|暂不(?:重新)?开工|先别(?:重新)?开工|暂缓|不得(?:重新)?开工/.test(text)) return null
   const plan = last.slice(user + 1).findLast(e => ['tool/ptc-dispatch', 'tool/call'].includes(e.type) && e.data?.name === 'hive_plan_iteration')
   let args = plan?.data.arguments
   if (typeof args === 'string') { try { args = JSON.parse(args) } catch { return null } }
@@ -27,9 +27,9 @@ function previousProposal(events, evidence, space) {
   let refs
   try { refs = args.references.map(parseIssueReference) } catch { return null }
   if (shown.length !== refs.length || !shown.every((r, i) => r.key === refs[i].key)) return null
-  if (/跳过|排除|取消|暂缓|不要|只接管|(?:不|未|别|勿|禁止|拒绝|暂停)[^，。；\n]{0,8}(?:开工|启动|执行)/.test(text)) return null
+  if (/跳过|排除|取消|暂缓|不要|只(?:重新)?接管|(?:不|未|别|勿|禁止|拒绝|暂停)[^，。；\n]{0,8}(?:开工|启动|执行)/.test(text)) return null
   const ordered = shown.length > 1 && !/并行|同时开工/.test(text)
-  const startRequested = /开工|启动|执行|开始做/.test(evidence.text) || (/开始接管/.test(evidence.text) && /(?:并|立即|直接|确认后)\s*(?:开工|开始执行)/.test(text))
+  const startRequested = /开工|启动|执行|开始做/.test(evidence.text) || (/(?:开始|重新|再次)?接管/.test(evidence.text) && /(?:并|立即|直接|确认后)\s*(?:重新)?(?:开工|开始执行)/.test(text))
   return { references: shown, ordered, startRequested }
 }
 
@@ -42,7 +42,7 @@ export async function managerInstruction({ space, agent, evidence, interpret }) 
   if (!text || !Number.isSafeInteger(evidence.userSeq) || !Number.isSafeInteger(evidence.turnSeq)) return null
   const names = space.businessRepos.filter(r => r.remote?.host === 'github.com' && r.remote.owner && r.remote.repo).map(r => r.remote.owner + '/' + r.remote.repo)
   let result = analyzeManagerInstruction(text, names)
-  if (!result && /^(?:好[的]?|同意|确认|可以|就按(?:这个|上述)?(?:计划|顺序|方案))[,， ]*(?:请)?(?:开始|继续|立即)?(?:接管|开工|执行|启动|交办|做)(?:并开工)?[。！!]?$/u.test(text)) {
+  if (!result && /^(?:好[的]?|同意|确认|可以|就按(?:这个|上述)?(?:计划|顺序|方案))[,， ]*(?:请)?(?:(?:开始|继续|立即|重新|再次)\s*)?(?:接管|开工|执行|启动|交办|安排|做)(?:并(?:重新)?开工)?[。！!]?$/u.test(text)) {
     result = previousProposal(await agent.session.readEvents(), evidence, space)
   }
   if (!result && interpret && managerRequestAllowed(text) && text.length <= 1600 && !/[?？“”「」‘’"'`<>]|否|不|别|暂停|等到|如果|假如|讨论|引用|转述|建议|仅|只|排除|跳过|子单|除外|先看|考虑|能否|能不能|吗|么|示例|撤回|取消|停止|之前|以后|稍后/.test(text)) {

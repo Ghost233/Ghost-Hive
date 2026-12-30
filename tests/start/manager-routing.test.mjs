@@ -108,6 +108,73 @@ test('default policy starts ordered manager work once per issue without another 
   assert.ok(fs.existsSync(h.executionStore.getByIssue(next.repoKey, 531).worktreePath))
 })
 
+test('explicit manager re-take reverses cancelled order and opens a fresh executor after the old preparation failed', async t => {
+  const { h, args, events } = await fixture(t)
+  args.executionStore = h.executionStore
+  const { intakeStore } = args
+  const firstBatch = await executeTakeover(args)
+  const [first, second] = firstBatch.batch.map(a => a.record)
+  const issueKey = first.repoKey + '#24'
+  const old = h.executionStore.acquireSeat({ space: h.space, intake: first, slot: { slotId: 'old', status: 'granted', issueKey, spaceId: h.space.id, resources: [] } }).record
+  h.executionStore.releaseSeat(old.id, { reason: 'preparation-failed', evidence: { code: 'OLD' } })
+  for (const r of [first, second]) intakeStore.cancelIssue({ spaceId: r.spaceId, repoKey: r.repoKey, number: r.number, intakeId: r.id, reason: 'cancel', closeGitHub: false })
+  assert.deepEqual((await h.capacityService.tick()).granted, [])
+  const text = '按顺序接管并开工 acme/go#531 和 acme/repo#24'
+  const seq = events.at(-1).seq + 1
+  events.push({ type: 'turn/start', seq, data: { turn: 2 } }, { type: 'user/message', seq: seq + 1, time: Date.now() + 1,
+    data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text }] } })
+  const result = await executeTakeover({ ...args, reference: 'acme/go#531' })
+  assert.equal(result.batch?.length, 2, result.stopped)
+  events.push({ type: 'turn/end', seq: seq + 2, data: { turn: 2, reason: { kind: 'completed' } } })
+  const [go, edge] = result.batch.map(a => a.record)
+  assert.equal(go.queue.after, undefined)
+  assert.equal(go.queue.ready, true)
+  assert.equal(edge.queue.after, go.repoKey + '#531')
+  assert.equal(edge.queue.ready, false)
+  assert.equal(h.executionStore.listArchived()[0].record.id, old.id)
+  for (const r of [go, edge]) {
+    assert.equal((await verifyStartSource(r, { readEvents: async () => events })).ok, true)
+    const { ownerId } = r.standalone
+    const sessionId = 'session-' + ownerId
+    h.space.businessRepos.find(repo => repo.workspaceId === r.standalone.workspaceId).owner.sessionId = sessionId
+    h.registry.get(r.standalone.workspaceId).sessionIds.push(sessionId)
+    intakeStore.bindStandaloneOwner({ ref: r, ownerId, ownerSessionId: sessionId })
+    intakeStore.recordStandaloneOwnerHandoff({ ref: r, receipt: { ownerId, sessionId, deliveryId: 'handoff-' + r.id, outcome: 'accepted', detail: null, attempts: 1 } })
+  }
+  const tick = await h.capacityService.tick()
+  assert.deepEqual(tick.granted, [go.repoKey + '#531'], JSON.stringify(tick.skipped))
+  const fresh = h.executionStore.getByIssue(go.repoKey, 531)
+  assert.ok(fresh.sessionId)
+  assert.equal(h.controller.calls.prompted.length, 1)
+  h.review = { executionId: fresh.id, status: 'passed' }
+  await h.capacityService.tick()
+  const until = Date.now() + 5000
+  while (h.controller.calls.prompted.length < 2 && Date.now() < until) await new Promise(resolve => setTimeout(resolve, 25))
+  const renewed = h.executionStore.getByIssue(first.repoKey, 24)
+  assert.ok(renewed?.sessionId)
+  assert.notEqual(renewed.id, old.id)
+  assert.equal(h.controller.calls.prompted.length, 2)
+  const finishBy = Date.now() + 5000
+  while (h.executionStore.getByIssue(go.repoKey, 531).seats.at(-1).status === 'held' && Date.now() < finishBy) {
+    await h.capacityService.tick()
+    await new Promise(resolve => setTimeout(resolve, 30))
+  }
+  intakeStore.cancelIssue({ spaceId: go.spaceId, repoKey: go.repoKey, number: go.number, intakeId: go.id, reason: 'again', closeGitHub: false })
+  events.push({ type: 'turn/start', seq: seq + 3, data: { turn: 3 } }, { type: 'user/message', seq: seq + 4, time: Date.now() + 1,
+    data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '接管 acme/go#531 并开工' }] } })
+  const latest = await executeTakeover({ ...args, reference: 'acme/go#531' })
+  events.push({ type: 'turn/end', seq: seq + 5, data: { turn: 3, reason: { kind: 'completed' } } })
+  const { ownerId, ownerSessionId } = latest.record.standalone
+  assert.equal(latest.record.standalone.ownerHandoff, undefined)
+  intakeStore.recordStandaloneOwnerHandoff({ ref: latest.record, receipt: { ownerId, sessionId: ownerSessionId, deliveryId: 'handoff-' + latest.record.id, outcome: 'accepted', detail: null, attempts: 1 } })
+  const next = await h.capacityService.tick()
+  const active = h.executionStore.getByIssue(go.repoKey, 531)
+  assert.ok(active?.sessionId, JSON.stringify([next.skipped, next.results]).slice(0, 900))
+  assert.notEqual(active.sessionId, fresh.sessionId)
+  assert.equal(h.controller.calls.prompted.length, 3)
+  assert.equal(h.executionStore.listArchived()[1].record.sessionId, fresh.sessionId)
+})
+
 test('manager plan confirmation uses the previous completed visible plan and refuses a changed target', async t => {
   const { args, events } = await fixture(t, '同意，开始接管')
   await assert.rejects(executeTakeover(args), /接管/)

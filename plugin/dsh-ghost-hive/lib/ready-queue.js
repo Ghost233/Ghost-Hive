@@ -342,7 +342,7 @@ export function collectReadyQueue(intakes, { startAuthorizationOf = null, execut
       ? item.included === true && item.cancelled !== true && item.summary !== true && item.role !== 'summary' && !isSummaryIntake(record)
         && item.executableScope === 'ready' && !item.replanBlocked
       : !authoritativeMissing && saved.ready === true && !isSummaryIntake(record)
-    if (!ready) continue
+    if (!ready || (saved.after && saved.ready !== true)) continue
     const manualPriority = finiteNumber(saved.manualPriority, finiteNumber(item?.queue?.manualPriority, 0))
     const resume = saved.resume === true || item?.queue?.resume === true
     // Trusted upstream markers only. A generic retry, start click or repeated

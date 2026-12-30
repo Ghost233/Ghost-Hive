@@ -16,6 +16,15 @@ const SEAT_STATUS = new Set(['held', 'released'])
 const SESSION_REASON = new Set(['initial', 'user-requested', 'unrecoverable', 'handover', 'reused', 'unsafe-switch-fallback'])
 const HANDOVER_KINDS = new Set(['user-designated', 'owner-transfer'])
 const DELIVERY_STATUS = new Set(['requested', 'accepted', 'observed', 'rejected', 'unknown'])
+const ACTIVE_BOARD_CONTINUE = new Set(['requested', 'delivered', 'unknown'])
+const ACTIVE_HANDOFF_RECALL = new Set(['requested', 'delivered'])
+
+function isActiveOrUnconfirmedDelivery(delivery) {
+  if (!delivery || typeof delivery !== 'object') return false
+  if (delivery.status === 'requested' || delivery.status === 'unknown') return true
+  if (delivery.status === 'rejected') return false
+  return !delivery.endKind && (delivery.endSeq === null || delivery.endSeq === undefined)
+}
 
 function invalid(reason) {
   throw new Error(`dsh-ghost-hive: invalid execution store (${reason})`)
@@ -50,12 +59,7 @@ function validateSeat(seat, index) {
   }
 }
 
-function validateDocument(document) {
-  if (!document || document.version !== 1 || !Array.isArray(document.executions)) invalid('unsupported format')
-  const ids = new Set()
-  const issueKeys = new Set()
-  const dispatchIds = new Set()
-  for (const record of document.executions) {
+function validateExecutionRecord(record, ids, issueKeys, dispatchIds) {
     if (!record || !isNonEmptyString(record.id) || ids.has(record.id)) invalid('missing or duplicate id')
     if (!isNonEmptyString(record.spaceId)) invalid('missing space id')
     if (!isNonEmptyString(record.repoKey)) invalid('missing repo key')
@@ -163,9 +167,28 @@ function validateDocument(document) {
       || !isNonEmptyString(run.sessionId) || !isNonEmptyString(run.cwd) || !isNonEmptyString(run.branch)
       || !/^[0-9a-f]{64}$/.test(run.commandDigest) || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(run.head)
       || !Number.isInteger(run.exitCode) || run.exitCode < 0 || run.exitCode > 255))) invalid('invalid native test record')
-    ids.add(record.id)
-    issueKeys.add(issueKey)
-    dispatchIds.add(record.dispatchId)
+  ids.add(record.id)
+  issueKeys.add(issueKey)
+  dispatchIds.add(record.dispatchId)
+}
+
+function validateDocument(document) {
+  if (!document || document.version !== 1 || !Array.isArray(document.executions)) invalid('unsupported format')
+  const ids = new Set()
+  const issueKeys = new Set()
+  const dispatchIds = new Set()
+  for (const record of document.executions) {
+    validateExecutionRecord(record, ids, issueKeys, dispatchIds)
+  }
+  if (document.archivedExecutions !== undefined) {
+    if (!Array.isArray(document.archivedExecutions)) invalid('invalid archived executions')
+    for (const entry of document.archivedExecutions) {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) invalid('invalid archived execution entry')
+      if (!isNonEmptyString(entry.archivedAt)) invalid('missing archivedAt')
+      if (!isNonEmptyString(entry.adjustmentId)) invalid('missing archive adjustment id')
+      if (!isNonEmptyString(entry.reason)) invalid('missing archive reason')
+      validateExecutionRecord(entry.record, ids, issueKeys, dispatchIds)
+    }
   }
   return document
 }
@@ -185,6 +208,14 @@ export function openExecutionStore(filePath, { beforeWrite } = {}) {
     return document.executions.find(item => item.repoKey === repoKey && item.number === number)
   }
 
+  function findArchived(spaceId, repoKey, number, adjustmentId) {
+    return (document.archivedExecutions ?? []).find(entry =>
+      entry.adjustmentId === adjustmentId
+      && entry.record.spaceId === spaceId
+      && entry.record.repoKey === repoKey
+      && entry.record.number === number)
+  }
+
   function canonicalDirectory(directory) {
     if (!isNonEmptyString(directory)) return null
     try { return fs.realpathSync(directory) } catch { return null }
@@ -192,11 +223,18 @@ export function openExecutionStore(filePath, { beforeWrite } = {}) {
 
   return {
     hasSession(sessionId, { includeHistory = false } = {}) {
-      return document.executions.some(item => item.sessionId === sessionId
-        || (includeHistory && item.sessions.some(entry => entry.sessionId === sessionId)))
+      // Archived sessions keep their managed role but cannot resolve a live execution.
+      const matches = item => item.sessionId === sessionId || (includeHistory && item.sessions.some(entry => entry.sessionId === sessionId))
+      return document.executions.some(matches) || (document.archivedExecutions ?? []).some(entry => matches(entry.record))
     },
     list() {
       return structuredClone(document.executions)
+    },
+    getRetiredExecution({ spaceId, repoKey, number, adjustmentId }) {
+      return structuredClone(findArchived(spaceId, repoKey, number, adjustmentId)?.record)
+    },
+    listArchived() {
+      return structuredClone(document.archivedExecutions ?? [])
     },
     getByIssue(repoKey, number) {
       const record = find(repoKey, number)
@@ -384,6 +422,58 @@ export function openExecutionStore(filePath, { beforeWrite } = {}) {
       target.updatedAt = at
       commit(next)
       return { record: structuredClone(target), superseded }
+    },
+    /**
+     * Archive a cancelled, fully released execution registration so an explicitly
+     * verified retake can create a fresh independent execution record without
+     * inheriting old manual gates, deliveries, or seats. Idempotent per
+     * (spaceId, repoKey, number, adjustmentId). Refuses cross-space records,
+     * held seats, or any active/unconfirmed delivery.
+     */
+    retireCancelledExecution({ spaceId, repoKey, number, adjustmentId } = {}) {
+      if (!isNonEmptyString(spaceId) || !isNonEmptyString(repoKey) || !Number.isSafeInteger(number) || number <= 0 || !isNonEmptyString(adjustmentId)) {
+        throw new ExecutionStoreError('INVALID_RETIRE_TARGET', '归档已取消执行登记需要有效的空间、仓库、工单号和调整编号。')
+      }
+      const issueKey = `${repoKey}#${number}`
+      const prior = findArchived(spaceId, repoKey, number, adjustmentId)
+      if (prior) {
+        return { retired: false, alreadyRetired: true, archived: structuredClone(prior) }
+      }
+      const existing = find(repoKey, number)
+      if (!existing) {
+        return { retired: false, alreadyRetired: false, archived: null }
+      }
+      if (existing.spaceId !== spaceId) {
+        throw new ExecutionStoreError('EXECUTION_OWNERSHIP_CONFLICT', `工单 ${issueKey} 已登记给空间 ${existing.spaceId}，拒绝归档。`)
+      }
+      if (existing.seats.some(seat => seat.status !== 'released')) {
+        throw new ExecutionStoreError('SEAT_STILL_HELD', `工单 ${issueKey} 仍有未释放席位，拒绝归档。`)
+      }
+      if (existing.authorizationStop?.active === true && existing.authorizationStop.stopped !== true) {
+        throw new ExecutionStoreError('AUTHORIZATION_STOP_PENDING', `工单 ${issueKey} 的授权停止尚未确认停稳，拒绝归档。`)
+      }
+      if (ACTIVE_BOARD_CONTINUE.has(existing.boardContinue?.status)) {
+        throw new ExecutionStoreError('ACTIVE_DELIVERY_PRESENT', `工单 ${issueKey} 仍有未确认的看板继续投递（${existing.boardContinue.status}），拒绝归档。`)
+      }
+      if (ACTIVE_HANDOFF_RECALL.has(existing.handoffRecall?.status)) {
+        throw new ExecutionStoreError('ACTIVE_DELIVERY_PRESENT', `工单 ${issueKey} 仍有未结束的交接召回投递（${existing.handoffRecall.status}），拒绝归档。`)
+      }
+      const blocking = (existing.deliveries ?? []).find(isActiveOrUnconfirmedDelivery)
+      if (blocking) {
+        throw new ExecutionStoreError('ACTIVE_DELIVERY_PRESENT', `工单 ${issueKey} 仍有活跃或未确认投递（${blocking.id}:${blocking.status}），拒绝归档。`)
+      }
+      const next = structuredClone(document)
+      const index = next.executions.findIndex(item => item.id === existing.id)
+      const [record] = next.executions.splice(index, 1)
+      const archived = {
+        archivedAt: new Date().toISOString(),
+        adjustmentId,
+        reason: 'cancelled-retake',
+        record,
+      }
+      next.archivedExecutions = [...(next.archivedExecutions ?? []), archived]
+      commit(next)
+      return { retired: true, alreadyRetired: false, archived: structuredClone(archived) }
     },
     /**
      * Explicit human-confirmed clear (/hive-clear-data): reset in-memory and
