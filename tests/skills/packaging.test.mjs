@@ -72,7 +72,6 @@ test('offline npm pack includes required modules and loads bundled skills from t
       'lib/suggestions/store.js',
       'lib/work-record/plan.js',
       'package.json',
-      'skills/hive-configure-gh-account/SKILL.md',
       'skills/hive-executor/SKILL.md',
       'skills/hive-init/SKILL.md',
       'skills/hive-init/init.mjs',
@@ -84,6 +83,7 @@ test('offline npm pack includes required modules and loads bundled skills from t
       'skills/issue-workflow/SKILL.md',
     ]
     assert.deepEqual(required.filter(file => !fs.existsSync(path.join(root, file))), [], 'missing files in npm archive')
+    assert.equal(fs.existsSync(path.join(root, 'skills/hive-configure-gh-account')), false)
     const skills = { root: path.join(root, 'skills') }
     const executors = loadExecutorSkills(skills)
     assert.equal(executors.length, 1)

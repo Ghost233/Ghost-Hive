@@ -657,7 +657,7 @@ test('manager tool preflights account writes before creating an owner or sending
   const manager = h.agent('session-coordinator', h.coordDir, '固定 GitHub 账号')
   const result = await h.tool('hive_consult_owner').execute({ spaceId: h.space.id, repositories: ['acme-org/alpha'], question: '请将 GitHub 账号固定为 fixture' }, h.execOf(manager))
   assert.equal(result.status, 'preflight-blocked')
-  assert.match(result.summary, /hive-configure-gh-account/)
+  assert.match(result.summary, /hive-init/)
   assert.equal(h.creates.length, 0)
   assert.equal(h.prompts.length, 0)
 })

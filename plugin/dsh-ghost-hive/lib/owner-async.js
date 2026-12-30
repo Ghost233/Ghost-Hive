@@ -417,6 +417,11 @@ function extractAccountIdentityFields(segment) {
 }
 
 function checkWriteIntent(operation, text, params, repoKey, spaceName, repo = null, allRepos = []) {
+  const initArgs = /^\s*\/hive-init(?:\s+|$)/u.exec(text)
+  const target = initArgs ? text.slice(initArgs[0].length).trim() : null
+  if (target === '' || target?.startsWith('检查')) {
+    return { ok: false, code: 'AUTHORIZATION_NOT_IMPERATIVE', reason: '当前 /hive-init 仅检查，不授权写入。' }
+  }
   if (QUESTION_RE.test(text) || REPORTED_SPEECH_RE.test(text) || QUOTED_COMMAND_RE.test(text)) {
     return { ok: false, code: 'AUTHORIZATION_NOT_IMPERATIVE', reason: '当前用户消息是疑问句、转述或非指令文本，不构成写入授权。' }
   }
@@ -431,8 +436,7 @@ function checkWriteIntent(operation, text, params, repoKey, spaceName, repo = nu
     return { ok: false, code: 'AUTHORIZATION_EXCLUDED', reason: '用户原文显式排除了该仓库。' }
   }
   if (operation === 'worktree-ignore') {
-    if (text.startsWith('/hive-init ')) {
-      const target = text.slice('/hive-init '.length).trim()
+    if (target !== null) {
       if (target.toLowerCase() === repoKey.split('/').slice(1).join('/').toLowerCase() || target === `${spaceName} 全部业务仓` || target === `${spaceName} 全部业务仓库`) return { ok: true }
       return { ok: false, code: 'AUTHORIZATION_TARGET_MISMATCH', reason: '手动命令没有指定当前仓库或当前空间全部业务仓。' }
     }
