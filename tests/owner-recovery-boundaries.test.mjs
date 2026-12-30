@@ -1,4 +1,4 @@
-import { sessionService } from './fixtures/owner-session.mjs'
+import { sessionService, recordedMaintenance, recordedTurn } from './fixtures/owner-session.mjs'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -161,7 +161,7 @@ test('recovery blocks concurrent writes until reconcileOnRestart completes', asy
       b2: makeBatch('b2', 'r2', 'sp-1', 'github.com/acme-org/alpha', 'queued'),
     },
     {
-      t1: makeTask('t1', 'b1', 'r1', 'sp-1', repo, { status: 'running', beforeHead }),
+      t1: makeTask('t1', 'b1', 'r1', 'sp-1', repo, { status: 'running', beforeHead, ...recordedMaintenance(await git(repoDir, 'rev-parse', 'HEAD')) }),
       t2: makeTask('t2', 'b2', 'r2', 'sp-1', repo, { status: 'queued' }),
     },
   )
@@ -172,13 +172,7 @@ test('recovery blocks concurrent writes until reconcileOnRestart completes', asy
   const svc = sessionService({
     store,
     stateDir,
-    exec: async (cmd, args, opts) => {
-      if (args.includes('check-ignore')) {
-        scanEntered = true
-        await gate.promise
-      }
-      return execFileAsync(cmd, args, opts)
-    },
+    ctx: { sessionController: recordedTurn(async () => { scanEntered = true; await gate.promise }) },
     initWorktreeIgnore: async () => { initCalled += 1; return '已覆盖' },
   })
   t.after(() => svc.dispose())
@@ -216,7 +210,7 @@ test('clearAll and dispose prevent stale epoch reconcile from resurrecting ledge
     seedLedger(
       stateDir,
       { b1: makeBatch('b1', 'r1', 'sp-2', 'github.com/acme-org/beta', 'running') },
-      { t1: makeTask('t1', 'b1', 'r1', 'sp-2', repo, { status: 'running' }) },
+      { t1: makeTask('t1', 'b1', 'r1', 'sp-2', repo, { status: 'running', ...recordedMaintenance('prior-commit') }) },
     )
 
     const gate = makeDeferred()
@@ -226,14 +220,7 @@ test('clearAll and dispose prevent stale epoch reconcile from resurrecting ledge
       store,
       stateDir,
       notifyDebounceMs: 10,
-      ctx: { agents: { get: id => ({ status: 'idle', inject: async msg => { delivered.push({ id, msg }); return true } }) } },
-      exec: async (cmd, args, opts) => {
-        if (args.includes('check-ignore')) {
-          scanEntered = true
-          await gate.promise
-        }
-        return execFileAsync(cmd, args, opts)
-      },
+      ctx: { sessionController: recordedTurn(async () => { scanEntered = true; await gate.promise }), agents: { get: id => ({ status: 'idle', inject: async msg => { delivered.push({ id, msg }); return true } }) } },
     })
     t.after(() => svc.dispose())
 
@@ -256,7 +243,7 @@ test('clearAll and dispose prevent stale epoch reconcile from resurrecting ledge
   }
 })
 
-test('reconcile reuses assertBoundRemote for custom remote name, SSH/HTTPS equivalence, and mismatch', async t => {
+test('queued tasks enter sessions and check bound remotes for custom remote name, SSH/HTTPS equivalence, and mismatch', async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hive-rec-remote-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
 
@@ -265,11 +252,7 @@ test('reconcile reuses assertBoundRemote for custom remote name, SSH/HTTPS equiv
     remoteName: 'upstream',
     remoteUrl: 'git@github.com:Acme-Org/ok-repo',
   })
-  const beforeOk = await git(dirOk, 'rev-parse', 'HEAD')
-  fs.writeFileSync(path.join(dirOk, '.gitignore'), '/.worktree/\n')
-  await git(dirOk, 'add', '.gitignore')
-  await git(dirOk, 'commit', '-m', 'chore: 忽略 Hive 工作树目录')
-  const okSha = await git(dirOk, 'rev-parse', 'HEAD')
+
   const repoOk = makeRepoBinding(dirOk, 'ok-repo', {
     owner: 'acme-org',
     remoteName: 'upstream',
@@ -298,25 +281,22 @@ test('reconcile reuses assertBoundRemote for custom remote name, SSH/HTTPS equiv
   })
   seedLedger(
     stateDir,
-    {
-      b1: makeBatch('b1', 'r1', 'sp-rem', 'github.com/acme-org/ok-repo', 'running'),
-      b2: makeBatch('b2', 'r2', 'sp-rem', 'github.com/acme-org/bad-repo', 'running'),
-    },
-    {
-      t1: makeTask('t1', 'b1', 'r1', 'sp-rem', repoOk, { status: 'running', beforeHead: beforeOk }),
-      t2: makeTask('t2', 'b2', 'r2', 'sp-rem', repoBad, { status: 'running' }),
-    },
+    { b1: makeBatch('b1', 'r1', 'sp-rem', 'github.com/acme-org/ok-repo', 'queued'),
+      b2: makeBatch('b2', 'r2', 'sp-rem', 'github.com/acme-org/bad-repo', 'queued') },
+    { t1: makeTask('t1', 'b1', 'r1', 'sp-rem', repoOk, { status: 'queued' }),
+      t2: makeTask('t2', 'b2', 'r2', 'sp-rem', repoBad, { status: 'queued' }) },
   )
-
-  const svc = createOwnerAsyncService({ store, stateDir })
+  const svc = sessionService({ store, stateDir })
   t.after(() => svc.dispose())
-  await svc.reconcileOnRestart({ notify: false, pump: false })
-  const items = svc.status({ spaceId: 'sp-rem' }, { uiAuthorized: true }).items
-  const okItem = items.find(i => i.taskId === 't1')
-  const badItem = items.find(i => i.taskId === 't2')
+  await svc.reconcileOnRestart()
+  const items = () => svc.status({ spaceId: 'sp-rem' }, { uiAuthorized: true }).items
+  await waitFor(() => items().every(i => i.finishedAt))
+  const okItem = items().find(i => i.taskId === 't1')
+  const badItem = items().find(i => i.taskId === 't2')
+  assert.ok(okItem.sessionId && badItem.sessionId && okItem.sessionId !== badItem.sessionId)
   assert.equal(okItem.status, 'succeeded')
-  assert.equal(okItem.verification.commit, okSha)
-  assert.equal(badItem.status, 'unknown')
+  assert.equal(okItem.verification.commit, await git(dirOk, 'rev-parse', 'HEAD'))
+  assert.equal(badItem.status, 'blocked')
   assert.equal(badItem.errorCode, 'REMOTE_MISMATCH')
 })
 
@@ -416,7 +396,7 @@ test('startup recovery is read-only during pause and manual resume delivers to c
       b2: makeBatch('b2', 'r2', 'sp-p', 'github.com/acme-org/paused-repo', 'queued'),
     },
     {
-      t1: makeTask('t1', 'b1', 'r1', 'sp-p', repo, { status: 'running', beforeHead }),
+      t1: makeTask('t1', 'b1', 'r1', 'sp-p', repo, { status: 'running', beforeHead, ...recordedMaintenance(commitSha) }),
       t2: makeTask('t2', 'b2', 'r2', 'sp-p', repo, { status: 'queued' }),
     },
   )
@@ -430,7 +410,7 @@ test('startup recovery is read-only during pause and manual resume delivers to c
     notifyDebounceMs: 10,
     canActInSpace: () => !paused,
     initWorktreeIgnore: async () => { initCalled += 1; return '已覆盖' },
-    ctx: { agents: { get: id => ({ status: 'idle', inject: async msg => { delivered.push({ id, msg }); return true } }) } },
+    ctx: { sessionController: recordedTurn(), agents: { get: id => ({ status: 'idle', inject: async msg => { delivered.push({ id, msg }); return true } }) } },
   })
   t.after(() => svc.dispose())
 
@@ -477,15 +457,15 @@ test('interrupted read-only worktree-ignore check is never recorded as write suc
     { t1: makeTask('t1', 'b1', 'r1', 'sp-chk', repo, { status: 'running', beforeHead, params: { check: true } }) },
   )
 
-  const svc = createOwnerAsyncService({ store, stateDir })
+  let calls = 0
+  const svc = createOwnerAsyncService({ store, stateDir, exec: async () => { calls++; throw new Error('unexpected Git command') } })
   t.after(() => svc.dispose())
   await svc.reconcileOnRestart({ notify: false, pump: false })
   const item = svc.status({ spaceId: 'sp-chk' }, { uiAuthorized: true }).items[0]
   assert.equal(item.status, 'unknown')
   assert.equal(item.errorCode, 'RECOVERY_NEEDS_CHECK')
-  assert.equal(item.verification.checkOnly, true)
-  assert.equal(item.verification.commit, null)
-  assert.equal(item.verification.ignoreActive, true)
+  assert.equal(calls, 0)
+  assert.equal(item.verification, null)
 })
 
 test('unclear launched delegate write blocks same-repo writers and never blindly redispatches deliveryId', async t => {
@@ -532,17 +512,15 @@ test('unclear launched delegate write blocks same-repo writers and never blindly
     },
   )
 
-  let createCalls = 0
-  let promptCalls = 0
+  const calls = { created: [], prompted: [] }
   let initCalledA = 0
   let initCalledB = 0
   const svc = sessionService({
     store,
     stateDir,
+    calls,
     ctx: {
       sessionController: {
-        create: async () => { createCalls += 1; return { sessionId: 'should-not-create' } },
-        prompt: async () => { promptCalls += 1; return { accepted: true } },
         readEvents: async ({ sessionId }) => ({
           events: sessionId === 'sess-a'
             ? [
@@ -566,8 +544,7 @@ test('unclear launched delegate write blocks same-repo writers and never blindly
   assert.equal(afterRec.find(i => i.taskId === 'tDel').status, 'unknown')
   assert.equal(afterRec.find(i => i.taskId === 'tDel').errorCode, 'DELEGATE_TURN_PENDING')
   assert.equal(afterRec.find(i => i.taskId === 'tNoSess').status, 'unknown')
-  assert.equal(createCalls, 0)
-  assert.equal(promptCalls, 0)
+  assert.deepEqual(calls, { created: [], prompted: [] })
 
   // Submitting a new write on repo-a must stay waiting-lock; repo-b write proceeds normally
   const subA = await svc.submit({ spaceId: 'sp-dg', operation: 'worktree-ignore', repository: 'acme-org/repo-a' }, { uiAuthorized: true })
@@ -580,6 +557,6 @@ test('unclear launched delegate write blocks same-repo writers and never blindly
   assert.match(itemA.queueReason, /回执未确认/)
   assert.equal(initCalledA, 0)
   assert.equal(initCalledB, 1)
-  assert.equal(createCalls, 0)
-  assert.equal(promptCalls, 0)
+  assert.deepEqual(calls.created, [repoB.workspaceId])
+  assert.deepEqual(calls.prompted, ['worker-0'])
 })

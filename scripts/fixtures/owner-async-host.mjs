@@ -233,7 +233,15 @@ export async function checkHandoff({ bridge, mock, spaceId, managerId, ownerId, 
   const seenSessions = new Set()
   try {
     const a = await turn(managerId, 'probe-init-a', init, 'worktree-ignore')
-    await waitUntil('pre-commit reached', () => fs.existsSync(marker('entered')), 20000, 50)
+    await waitUntil('pre-commit reached', async () => {
+      const task = Object.values(readLedger(stateDir)?.tasks ?? {}).find(x => x.requestId === 'probe-init-a')
+      if (task?.finishedAt) {
+        const log = task.delegate?.sessionId ? await events(task.delegate.sessionId) : []
+        const errors = log.filter(e => e.type === 'tool/result' && e.data.message?.isError).map(e => textOf(e.data.message.content).slice(0, 240))
+        throw new Error(JSON.stringify({ status: task.status, code: task.errorCode, reason: task.reason, errors }))
+      }
+      return fs.existsSync(marker('entered'))
+    }, 20000, 50)
     check('A01', '主管受理初始化并结束回合，提交仍未完成', git('rev-parse', 'HEAD') === before, { receipt: a.length })
     const b = await turn(ownerId, 'probe-init-b', init, 'worktree-ignore')
     const c = await turn(ownerId, 'probe-query-c', query)

@@ -1,4 +1,4 @@
-import { sessionService } from './fixtures/owner-session.mjs'
+import { sessionService, recordedMaintenance, recordedTurn } from './fixtures/owner-session.mjs'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -481,7 +481,7 @@ test('restart recovery, pause/revoke, owner handover, retry-notification only, a
     version: 1,
     batches: { 'otb-1': { batchId: 'otb-1', requestId: 'req-rec', spaceId: 'sp-rec', operation: 'worktree-ignore', callerSessionId: 'owner-old', callerRole: 'owner', authorizationId: null, payloadDigest: 'x', frozenTargets: ['github.com/acme-org/rec'], crossRepo: false, status: 'running', createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() } },
     tasks: {
-      'ot-1': { taskId: 'ot-1', batchId: 'otb-1', requestId: 'req-rec', spaceId: 'sp-rec', repoKey: 'github.com/acme-org/rec', workspaceId: repo.workspaceId, workspacePath: repoDir, displayName: 'acme-org/rec', operation: 'worktree-ignore', source: 'host-maintenance', submittedRole: 'owner', callerSessionId: 'owner-old', crossRepo: false, authorizationId: null, params: {}, ticket: null, status: 'running', beforeHead, createdAt: new Date(Date.now() - 15 * 60_000).toISOString(), startedAt: new Date(Date.now() - 15 * 60_000).toISOString(), updatedAt: new Date().toISOString(), resultDestination: { role: 'owner', sessionId: 'owner-old' }, delivery: { status: 'sending', toSessionId: 'owner-old', attempts: 1 } },
+      'ot-1': { taskId: 'ot-1', batchId: 'otb-1', requestId: 'req-rec', spaceId: 'sp-rec', repoKey: 'github.com/acme-org/rec', workspaceId: repo.workspaceId, workspacePath: repoDir, displayName: 'acme-org/rec', operation: 'worktree-ignore', ...recordedMaintenance(commitSha), submittedRole: 'owner', callerSessionId: 'owner-old', crossRepo: false, authorizationId: null, params: {}, ticket: null, status: 'running', beforeHead, createdAt: new Date(Date.now() - 15 * 60_000).toISOString(), startedAt: new Date(Date.now() - 15 * 60_000).toISOString(), updatedAt: new Date().toISOString(), resultDestination: { role: 'owner', sessionId: 'owner-old' }, delivery: { status: 'sending', toSessionId: 'owner-old', attempts: 1 } },
     },
     authorizations: {}, deliveries: {},
   }
@@ -491,7 +491,7 @@ test('restart recovery, pause/revoke, owner handover, retry-notification only, a
   const svc = createOwnerAsyncService({
     store, stateDir, notifyDebounceMs: 10,
     initWorktreeIgnore: async () => { initCalled += 1; return '已覆盖' },
-    ctx: { agents: { get: id => ({ status: 'idle', inject: async msg => { delivered.push({ id, msg }); return true } }) } },
+    ctx: { sessionController: recordedTurn(), agents: { get: id => ({ status: 'idle', inject: async msg => { delivered.push({ id, msg }); return true } }) } },
   })
   t.after(() => svc.dispose())
 

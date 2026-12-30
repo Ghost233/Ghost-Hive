@@ -370,7 +370,7 @@ test('OwnerAsyncPanel shows delegated session IDs with openSession jump and keep
   tree = h.renderAsync(props)
   const fullText = textOf(tree)
   assert.ok(fullText.includes('会话检查全部仓库') && !fullText.includes('后台检查全部仓库'))
-  assert.ok(fullText.includes('source=delegated-session'))
+  assert.ok(fullText.includes('单独创建 DSH 会话'))
   assert.ok(fullText.includes('exec-sess-1') && fullText.includes('exec-sess-2'))
   assert.ok(fullText.includes('历史宿主维护'))
   const jumpButtons = findAll(tree, n => n.type === 'button' && textOf(n).includes('打开会话'))

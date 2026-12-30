@@ -1,12 +1,12 @@
 # Hive 异步交办开发验收
 
-> 说明：以下「结果 / 宿主实测」为 PR #289（基线 dev `5b5a25a3`）的历史验收记录，当时标准维护仍标注为 `host-maintenance`（后台办理）。当前契约已去除 `host-maintenance`，新版宿主实测待补跑（本文件不将旧结果冒充新版证据）。
+> PR #289 的验收结果保留在历史章节。新版在隔离 DSH 0.4.0-rc.2 宿主使用本地模型替身和临时 Git 仓库验证，18 项通过。初始化 A、B、状态检查、只读调查和隔离维护分别使用 5 个原生会话。两次初始化只产生一笔提交。
 
 ## 当前契约变更（去除 `host-maintenance`）
 
 - 所有异步交办（含 `worktree-ignore`、`account-pin`、`check-status`、`delegate-investigation`、`delegate-maintenance`）均由真实可见的独立原生 DSH 会话执行，`source=delegated-session`。
 - 每个通过校验的仓库任务新建独立原生会话；标准维护在绑定工作区执行，只读调查在只读绑定目录执行，轻量维护在独立隔离工作树执行。
-- 执行会话通过 `hive_tools({ group: "handoff" })` 加载后主动调用 `hive_owner_task_execute({ taskId })`；仅允许绑定会话执行冻结操作，禁止自行指定目标参数，无会话绝不回退。
+- 标准维护执行会话通过 `hive_tools({ group: "handoff" })` 加载后主动调用 `hive_owner_task_execute({ taskId })`；仅允许绑定会话执行冻结操作，禁止自行指定目标参数，无会话绝不回退。
 - 保留 `[HIVE-OWNER-TASK]`、`[HIVE-OWNER-TASK-RESULT]`、`[HIVE-OWNER-TASK-BATCH]` 原协议，`task.delegate.sessionId` 及回执 `item.sessionId`。
 - 界面如实展示历史 `host-maintenance` 旧记录；新任务展示执行会话 ID 并复用现有会话跳转。
 
