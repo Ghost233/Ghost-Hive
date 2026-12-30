@@ -918,6 +918,8 @@ window.__ModuleLoader__.load({
         'asyncOp_check-status': '检查',
         'asyncOp_delegate-investigation': '调查',
         'asyncOp_delegate-maintenance': '维护',
+        asyncReady_ready: '已就绪', asyncReady_pending: '待配置', asyncReady_blocked: '受阻', asyncReady_unknown: '未核实',
+        asyncBranchOk: '开发分支可读', asyncBranchFailed: '开发分支读取失败',
         'asyncCovered': '已覆盖工作树规则',
         'asyncMissing': '缺少工作树规则',
         'asyncState_queued': '排队中',
@@ -935,7 +937,7 @@ window.__ModuleLoader__.load({
         'asyncSource_delegated-session': '执行会话',
         'asyncSource_host-maintenance': '历史宿主维护',
         ownerAsyncSessionLabel: '执行会话',
-        ownerAsyncDesc: '每个业务仓的任务都会单独创建 DSH 会话，可在下方打开查看。初始化只补齐工作树忽略规则并在本地提交，不推送。',
+        ownerAsyncDesc: '每个业务仓的任务都会单独创建 DSH 会话，可在下方打开查看。初始化补齐工作树规则，核对账号和开发分支，不切换账号或推送。',
         ownerAsyncCheckAll: '会话检查全部仓库',
         ownerAsyncInitAll: '批量初始化 /.worktree/',
         ownerAsyncRefresh: '刷新状态',
@@ -2075,6 +2077,8 @@ window.__ModuleLoader__.load({
         'asyncOp_check-status': 'Check',
         'asyncOp_delegate-investigation': 'Investigate',
         'asyncOp_delegate-maintenance': 'Maintenance',
+        asyncReady_ready: 'Ready', asyncReady_pending: 'Configuration needed', asyncReady_blocked: 'Blocked', asyncReady_unknown: 'Unverified',
+        asyncBranchOk: 'Development branch readable', asyncBranchFailed: 'Cannot read development branch',
         'asyncCovered': 'Ignore rule present',
         'asyncMissing': 'Ignore rule missing',
         'asyncState_queued': 'queued',
@@ -2092,7 +2096,7 @@ window.__ModuleLoader__.load({
         'asyncSource_delegated-session': 'Execution session',
         'asyncSource_host-maintenance': 'Legacy host maintenance',
         ownerAsyncSessionLabel: 'Session',
-        ownerAsyncDesc: 'Each repository task runs in its own DSH session. Open the session below to see its progress. Initialization only commits missing worktree ignore rules locally. Nothing is pushed.',
+        ownerAsyncDesc: 'Each repository task runs in its own DSH session. Open the session below to see its progress. Initialization adds missing ignore rules and checks the account and development branch without switching accounts or pushing.',
         ownerAsyncCheckAll: 'Check all via sessions',
         ownerAsyncInitAll: 'Batch init /.worktree/',
         ownerAsyncRefresh: 'Refresh',
@@ -4160,7 +4164,7 @@ window.__ModuleLoader__.load({
       const repos = space.multiRepoMode ? (space.businessRepos ?? []) : repoListOf(space)
       const items = data?.items ?? []
       const counts = data?.counts ?? {}
-      const active = items.some(item => ['queued', 'waiting-lock', 'running', 'recovering'].includes(item.status))
+      const active = counts.queued > 0 || counts.waitingLock > 0 || counts.running > 0 || items.some(item => ['queued', 'waiting-lock', 'running', 'recovering'].includes(item.status))
       useEffect(() => {
         if (!active || busy || error) return
         const timer = setTimeout(load, 2000)
@@ -4188,7 +4192,11 @@ window.__ModuleLoader__.load({
               sourceLabel ? h('span', null, ` · ${sourceLabel}`) : null,
               execSessionId ? h('span', { className: 'hive-mono' }, ` · ${t('ownerAsyncSessionLabel')}: ${execSessionId}`) : null,
               item.verification?.commit ? h('span', null, ` · ${item.verification.commit.slice(0, 10)}`) : null,
-              item.verification?.checkOnly ? h('span', null, ' · ' + t(item.verification.ignoreActive ? 'asyncCovered' : 'asyncMissing'), item.verification.accountFixed == null ? '' : ' · ' + t(item.verification.accountFixed ? 'pinReady' : 'pinNeeded')) : null,
+              item.readiness ? h('strong', null, ' · ' + t('asyncReady_' + item.readiness)) : null,
+              item.verification?.ignoreActive != null ? h('span', null, ' · ' + t(item.verification.ignoreActive ? 'asyncCovered' : 'asyncMissing')) : null,
+              item.verification?.accountFixed != null ? h('span', null, ' · ' + t(item.verification.accountFixed ? 'pinReady' : 'pinNeeded')) : null,
+              item.verification?.remoteVerified != null ? h('span', null, ' · ' + t(item.verification.remoteVerified ? 'asyncBranchOk' : 'asyncBranchFailed')) : null,
+              item.verification?.accountProblem && item.verification.accountProblem !== item.reason ? h('span', null, ' · ' + item.verification.accountProblem) : null,
               item.queueReason ? h('span', null, ` · ${item.queueReason}`) : null,
               item.reason ? h('span', null, ` · ${item.reason}`) : null,
               ' ',

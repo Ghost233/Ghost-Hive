@@ -3,7 +3,7 @@ import path from 'node:path'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { createHash } from 'node:crypto'
-import { parseRemoteUrl, sanitizeRemoteUrl } from './inspect.js'
+import { parseRemoteUrl, readDeclaredLogin, sanitizeRemoteUrl } from './inspect.js'
 import { allSpaceRepos, repositoryKey } from './multi-repo.js'
 import { verifyStartAuthorization } from './batch-authorization.js'
 
@@ -717,6 +717,13 @@ export async function assertBoundRemote({ exec, repoPath, devBranch, repoBinding
   return remote
 }
 
+// The repository helper selects the account for both the probe and fetch.
+export function repositoryGitEnv(base = process.env) {
+  const env = { ...base, GIT_TERMINAL_PROMPT: '0', GH_PROMPT_DISABLED: '1', GCM_INTERACTIVE: 'never' }
+  for (const key of ['GH_TOKEN', 'GITHUB_TOKEN', 'GH_HOST', 'GH_DEBUG', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN', 'GH_CONFIG_DIR']) delete env[key]
+  return env
+}
+
 /** Fetch one verified remote development branch and read the commit Git actually fetched. */
 async function fetchRemoteHead({ exec, repoPath, repoIdentity, devBranch, repoBinding, env = process.env, verifyRef = null }) {
   const remote = await assertBoundRemote({ exec, repoPath, devBranch, repoBinding })
@@ -724,7 +731,7 @@ async function fetchRemoteHead({ exec, repoPath, repoIdentity, devBranch, repoBi
   return withRepoFetchLock(repoIdentity, async () => {
     const fetched = await git(exec, repoPath, ['fetch', '--no-tags', remote, branch], {
       timeout: 180_000,
-      env: { ...env, GIT_TERMINAL_PROMPT: '0' },
+      env: readDeclaredLogin(repoPath) ? repositoryGitEnv(env) : { ...env, GIT_TERMINAL_PROMPT: '0' },
     })
     if (!fetched.ok) {
       throw new WorktreePreparationError('FETCH_FAILED', `无法从 ${remote}/${branch} 获取最新提交${fetched.code === null ? '' : `（git 退出码 ${fetched.code}）`}；未创建工作树或移动分支。`)
@@ -743,7 +750,7 @@ async function fetchRemoteHead({ exec, repoPath, repoIdentity, devBranch, repoBi
   })
 }
 
-async function resolveStartPoint({ exec, repoPath, repoIdentity, devBranch, repoBinding, startPoint }) {
+async function resolveStartPoint({ exec, repoPath, repoIdentity, devBranch, repoBinding, startPoint, env }) {
   if (startPoint) {
     const commit = await git(exec, repoPath, ['rev-parse', '--verify', `${startPoint}^{commit}`])
     if (!commit.ok) throw new WorktreePreparationError('START_POINT_INVALID', `指定起点不存在或不是提交：${startPoint}`)
@@ -753,7 +760,7 @@ async function resolveStartPoint({ exec, repoPath, repoIdentity, devBranch, repo
 
   let resolved
   if (devBranch.source === 'remote') {
-    resolved = { commit: (await fetchRemoteHead({ exec, repoPath, repoIdentity, devBranch, repoBinding, verifyRef: devBranch.ref })).commit }
+    resolved = { commit: (await fetchRemoteHead({ exec, repoPath, repoIdentity, devBranch, repoBinding, env, verifyRef: devBranch.ref })).commit }
   } else {
     const commit = await git(exec, repoPath, ['rev-parse', '--verify', `${devBranch.ref}^{commit}`])
     if (!commit.ok) throw new WorktreePreparationError('START_POINT_INVALID', `开发分支起点无法解析：${devBranch.ref}`)
@@ -921,7 +928,7 @@ export async function ensureIterationBranch({
       await assertBoundRemote({ exec, repoPath, devBranch: targetRepo.devBranch, repoBinding: targetRepo })
     }
     // A start point only applies to the first binding; an existing iteration is never moved.
-    const base = await resolveStartPoint({ exec, repoPath, repoIdentity, devBranch: targetRepo.devBranch, repoBinding: targetRepo, startPoint })
+    const base = await resolveStartPoint({ exec, repoPath, repoIdentity, devBranch: targetRepo.devBranch, repoBinding: targetRepo, startPoint, env })
     const { record } = store.register({
       spaceId: space.id,
       spaceName: space.name,
@@ -1538,7 +1545,7 @@ async function prepareIssueWorktreeLocked({
     : null
   const base = iteration
     ? { source: 'iteration', remote: null, branch: iteration.branch, ref: `refs/heads/${iteration.branch}`, commit: iteration.commit }
-    : await resolveStartPoint({ exec, repoPath, repoIdentity, devBranch: issueRepo.devBranch, repoBinding: issueRepo, startPoint })
+    : await resolveStartPoint({ exec, repoPath, repoIdentity, devBranch: issueRepo.devBranch, repoBinding: issueRepo, startPoint, env })
   const before = await snapshotMainCheckout(exec, repoPath)
 
   assertRegistrationCurrent()

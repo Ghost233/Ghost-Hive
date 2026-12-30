@@ -541,6 +541,23 @@ function renderStartCheck(start) {
   return `开工核对：${start.issueKey} · 授权 ${effect}（${reason}）· 开工意图 ${start.startIntentRequested ? '有' : '无'} · 执行回执 ${proof}${hint}`
 }
 
+function renderOwnerTasks(value, limit) {
+  const rows = (value.items ?? []).slice(0, limit).map(item => {
+    const v = item.verification ?? {}
+    const label = { ready: '已就绪', pending: '待配置', blocked: '受阻', unknown: '未核实' }[item.readiness]
+    return [`- ${item.displayName ?? item.repoKey} [${item.operation ?? value.operation}/${item.status}]`, label,
+      item.errorCode, item.queueReason, item.reason, v.accountProblem !== item.reason && v.accountProblem,
+      v.ignoreActive === false && '缺工作树忽略规则',
+      v.accountFixed === false && `账号未固定${v.accountLogin ? `（候选 ${v.accountLogin}）` : ''}`,
+      v.remoteVerified === false && '开发分支读取未通过',
+      item.sessionId && `会话 ${item.sessionId}`, v.commit && `commit:${v.commit.slice(0, 12)}`,
+    ].filter(Boolean).join(' · ')
+  })
+  const total = value.counts?.total ?? value.items?.length ?? 0
+  if (rows.length < total) rows.push(`仅展示 ${rows.length}/${total} 项，按批次和仓库可查询其余明细。`)
+  return rows
+}
+
 function descriptionStatus(note) {
   if (!note) return ''
   if (note.status === 'ready') return '仓库简介已复用'
@@ -874,7 +891,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   // M3 #205: register manager/owner role Skills through the native DSH skill
   // registry when available (optional service; core Hive never requires it).
   installRoleSkills(ctx, { logger: svc('logger') })
-  installMaintenanceSkills(ctx, { stateDir, logger: svc('logger') })
+  installMaintenanceSkills(ctx, { logger: svc('logger') })
   // M3 #206: register the executor role Skill through the same native service.
   installExecutorSkills(ctx, { logger: svc('logger') })
   installIssueWorkflowSkills(ctx, { logger: svc('logger') })
@@ -2908,7 +2925,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   }))
   catalogTools.register(defineTool({
     name: 'hive_owner_task_submit',
-    description: 'Submit a separate native DSH execution session per eligible bound repository without waiting for completion. Persists and returns an immediate receipt; end the turn instead of polling. Write operations strictly verify authorization from the real current native user turn (authorization: { source: "user-turn" }); model claims, consults, and arbitrary scripts/paths/permissions are rejected. Supports pause/resume/revoke/retry-notification/escalate actions on existing tasks.',
+    description: 'Submit a separate native DSH execution session per eligible bound repository. Bare /hive-init uses worktree-ignore with no selectors, /hive-init 检查 uses check-status. Pin only explicitly confirmed identities. Persists and returns an immediate receipt; end the turn instead of polling. Write operations strictly verify authorization from the real current native user turn (authorization: { source: "user-turn" }); model claims, consults, and arbitrary scripts/paths/permissions are rejected. Supports pause/resume/revoke/retry-notification/escalate actions on existing tasks.',
     parameters: {
       spaceId: { type: 'string', required: true, description: 'Bound space ID' },
       action: { type: 'string', enum: [...OWNER_TASK_ACTIONS], description: 'Defaults to submit. Use pause/resume/revoke/retry-notification/escalate to control an existing task or batch.' },
@@ -2916,7 +2933,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       requestId: { type: 'string', description: 'Optional stable idempotency ID. Same ID with identical payload returns original receipt (duplicate:true); different payload rejects with OWNER_TASK_CONFLICT.' },
       batchId: { type: 'string', description: 'Target batch ID for control actions.' },
       taskId: { type: 'string', description: 'Target task ID for control actions.' },
-      repository: { type: 'string', description: 'Single bound business repository (owner/repo or workspaceId). Mutually exclusive with repositories.' },
+      repository: { type: 'string', description: 'Single bound business repository. Omit both selectors for the current manager’s business repos or the owner’s own repo.' },
       repositories: { type: 'array', items: { type: 'string' }, description: 'Frozen list of bound business repository selectors for batch submission.' },
       authorization: {
         type: 'object',
@@ -2955,7 +2972,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         text: [
           value.summary ?? `已受理异步交办（${value.status}）`,
           `批次：${value.batchId ?? '-'} · 请求：${value.requestId ?? '-'} · 正式名额：未占用`,
-          ...(Array.isArray(value.items) ? value.items.slice(0, 12).map(item => `- ${item.displayName ?? item.repoKey} [${item.status}]${item.queueReason ? ' · ' + item.queueReason : ''}${item.errorCode ? ' · ' + item.errorCode : ''}`) : []),
+          ...renderOwnerTasks(value, 12),
         ].join('\n'),
       }],
     },
@@ -2973,7 +2990,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       taskId: { type: 'string', description: 'Optional task ID filter' },
       repository: { type: 'string', description: 'Optional repository filter (owner/repo or workspaceId)' },
       status: { type: 'string', description: 'Optional status filter: active, queued, waiting-lock, running, succeeded, already-satisfied, blocked, failed, unknown, paused, revoked, escalated, or all' },
-      limit: { type: 'number', description: 'Max tasks to return (default 50, max 200)' },
+      limit: { type: 'number', description: 'Detail limit (default 50, max 200). Counts cover all matches.' },
     },
     output: {
       schema: {
@@ -2993,7 +3010,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         text: [
           value.summary ?? `共 ${value.items?.length ?? 0} 项`,
           `核对时间：${value.checkedAt}（零写入）`,
-          ...(Array.isArray(value.items) ? value.items.slice(0, 20).map(item => `- ${item.displayName ?? item.repoKey} [${item.operation}/${item.status}]${item.sessionId ? ' 会话 ' + item.sessionId : ''}${item.verification?.commit ? ' commit:' + item.verification.commit.slice(0, 12) : ''}${item.queueReason ? ' · ' + item.queueReason : ''}${item.reason ? ' · ' + item.reason : ''}`) : []),
+          ...renderOwnerTasks(value, 20),
         ].join('\n'),
       }],
     },

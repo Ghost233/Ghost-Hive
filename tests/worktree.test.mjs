@@ -265,6 +265,26 @@ test('a converted single repo cannot prepare a business worktree for its histori
   assert.equal((await git(fixture.checkout, ['status', '--porcelain=v1', '--untracked-files=all'])).stdout, statusBefore)
 })
 
+test('pinned worktree fetch uses the repository account without inherited GitHub overrides', async t => {
+  const f = await initFixture()
+  t.after(() => fs.rmSync(f.root, { recursive: true, force: true }))
+  fs.writeFileSync(path.join(f.checkout, '.ghswitch'), 'alice\n')
+  const local = localFetchExec(f.remote)
+  let fetched = false
+  const exec = async (file, args, options) => {
+    if (args.includes('fetch')) {
+      assert.equal(options.env.GH_CONFIG_DIR, undefined)
+      assert.equal(options.env.GH_TOKEN, undefined)
+      assert.equal(options.env.GIT_TERMINAL_PROMPT, '0')
+      fetched = true
+    }
+    return local(file, args, options)
+  }
+  const env = { PATH: process.env.PATH, HOME: f.home, GH_CONFIG_DIR: '/tmp/foreign-account', GH_TOKEN: 'fixture' }
+  await prepareIssueWorktree(prepareOptions(f, { exec, env }))
+  assert.equal(fetched, true)
+})
+
 test('prepares one in-repo worktree from the fetched remote dev tip and leaves the main checkout unchanged', async (t) => {
   const fixture = await initFixture()
   t.after(() => fs.rmSync(fixture.root, { recursive: true, force: true }))

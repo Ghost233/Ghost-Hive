@@ -71,12 +71,12 @@ export function registerRoleSkills(skills, { root = SKILLS_ROOT, logger = null, 
  * service already available during apply and late availability through
  * ctx.inject(['skills']). Disposal removes only our runtime contributions.
  */
-export function installMaintenanceSkills(ctx, { stateDir, logger = null }) {
+export function installMaintenanceSkills(ctx, { logger = null } = {}) {
   const loadSkills = () => {
     const name = 'hive-init'
-    const description = '检查或初始化业务仓工作树规则和 GitHub 账号，按用户授权逐仓配置。'
+    const description = '按当前角色初始化业务仓，核对工作树、GitHub 账号和开发分支。加“检查”只读核对。'
     const file = path.join(SKILLS_ROOT, name, 'SKILL.md')
-    const content = fs.readFileSync(file, 'utf8').replace('{{spacesFile}}', () => JSON.stringify(path.resolve(stateDir, 'spaces.json')))
+    const content = fs.readFileSync(file, 'utf8')
     return [{ name, description, path: file, content, source: 'bundled',
       resourceBase: { kind: 'directory', path: path.dirname(file) },
       invocation: { modelInvocable: false, userInvocable: true } }]

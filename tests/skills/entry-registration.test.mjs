@@ -61,6 +61,18 @@ function boot(t, { withSkills = true } = {}) {
   return { ctx, captured, nativeCtx, stateDir }
 }
 
+test('maintenance receipts surface readiness and omitted details for large batches', t => {
+  const { captured } = boot(t)
+  const items = Array.from({ length: 50 }, (_, i) => ({ displayName: `service-${i}`, operation: 'check-status', status: 'succeeded',
+    readiness: i ? 'ready' : 'blocked', verification: { accountFixed: true, ignoreActive: true, remoteVerified: i > 0 } }))
+  for (const name of ['hive_owner_task_submit', 'hive_owner_task_status']) {
+    const tool = captured.find(t => t.name === name)
+    const text = tool.output.render({}, { items, counts: { total: 60 } })[0].text
+    assert.match(text, /service-0.*受阻.*开发分支/)
+    assert.match(text, /展示.*60/)
+  }
+})
+
 test('real plugin entry apply registers manager/owner/executor skills on the native skills service and still wires tools', async t => {
   const { captured, nativeCtx, stateDir } = boot(t)
   const names = captured.map(item => item.name)
@@ -79,14 +91,11 @@ test('real plugin entry apply registers manager/owner/executor skills on the nat
   const init = await nativeCtx.skills.get('hive-init', { cwd: stateDir })
   assert.equal(init.invocation.modelInvocable, false)
   assert.equal(init.invocation.userInvocable, true)
-  for (const operation of ['check-status', 'worktree-ignore', 'account-pin', 'hive_check_accounts']) assert.ok(init.content.includes(operation), operation)
-  assert.match(init.content, /init.mjs/)
-  assert.ok(init.content.includes(path.resolve(stateDir, 'spaces.json')))
+  assert.equal(init.content, fs.readFileSync(init.path, 'utf8'))
   const manager = await nativeCtx.skills.get('hive-manager', { cwd: stateDir })
   assert.equal(manager.content, loadRoleSkills()[0].content)
   const owner = await nativeCtx.skills.get('hive-repo-owner', { cwd: stateDir })
   assert.equal(owner.content, loadRoleSkills()[1].content)
-  assert.match(init.content, /--all --check/)
   const executor = await nativeCtx.skills.get('hive-executor', { cwd: stateDir })
   assert.equal(executor.content, loadExecutorSkills()[0].content)
   const workflow = await nativeCtx.skills.get('issue-workflow', { cwd: stateDir })

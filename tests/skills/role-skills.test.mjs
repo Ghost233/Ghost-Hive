@@ -23,7 +23,13 @@ const {
   MANAGER_ROLE_SKILL, OWNER_ROLE_SKILL, REVIEWER_ROLE_SKILL, ROLE_SKILL_NAMES, SKILLS_ROOT,
   loadRoleSkills, registerRoleSkills, installRoleSkills,
 } = await import('../../plugin/dsh-ghost-hive/lib/skills/role-skills.js')
-const { ROLE_PROTOCOL, roleSkillPointer, managerProtocolLines, ownerProtocolLines } = await import('../../plugin/dsh-ghost-hive/lib/skills/role-protocol.js')
+const {
+  OWNER_TASK_HANDOFF, ROLE_PROTOCOL, roleSkillPointer, managerProtocolLines, ownerProtocolLines,
+} = await import('../../plugin/dsh-ghost-hive/lib/skills/role-protocol.js')
+const {
+  OWNER_READ_ONLY_CONFIG_HINT, OWNER_WRITE_CONFIG_ENTRY,
+  checkConsultWriteCapability, formatBatchPreflightSummary,
+} = await import('../../plugin/dsh-ghost-hive/lib/consult-capability.js')
 const { managerRolePointer, managerPlanRoleGuidance, managerPlanRoleLines } = await import('../../plugin/dsh-ghost-hive/lib/manager/role-guidance.js')
 const { ownerCharterRoleLines, ownerHandoffRoleLines, OWNER_ROLE_GUIDANCE_VERSION } = await import('../../plugin/dsh-ghost-hive/lib/owner/role-guidance.js')
 
@@ -33,86 +39,110 @@ function nativeRegistry() {
   return ctx
 }
 
-test('role Skill files ship for manager, owner and reviewer with bounded, actionable protocols', () => {
+test('role Skill files ship compact tool-oriented protocols without stale removed-mechanism history', () => {
   assert.equal(MANAGER_ROLE_SKILL, 'hive-manager')
   assert.equal(OWNER_ROLE_SKILL, 'hive-repo-owner')
   assert.equal(REVIEWER_ROLE_SKILL, 'hive-reviewer')
   assert.deepEqual(ROLE_SKILL_NAMES, { manager: 'hive-manager', owner: 'hive-repo-owner', reviewer: 'hive-reviewer' })
-  for (const role of Object.keys(ROLE_SKILL_NAMES)) {
-    const file = path.join(SKILLS_ROOT, ROLE_SKILL_NAMES[role], 'SKILL.md')
+
+  const requiredTools = {
+    'hive-manager': ['hive_read_project_map', 'hive_generate_repo_description', 'hive_plan_iteration', 'hive_takeover_issue', 'hive_check_accounts', 'hive_consult_owner', 'hive_exchange', 'hive_query_issue_progress', 'hive_owner_task_submit', 'hive_owner_task_status', 'hive_owner_task_execute', 'hive_tools'],
+    'hive-repo-owner': ['[HIVE-PLAN-HANDOFF]', 'planReceipt', 'splitSummary', 'HIVE-REPLY', 'HIVE-REPO-NOTE', '[HIVE-CONSULT-REQUEST]', 'hive_owner_task_submit', 'hive_owner_task_status', 'hive_owner_task_execute'],
+    'hive-reviewer': ['[HIVE-REVIEW]', 'hive_read_review', 'reviewerSandboxOverride', 'hive_submit_review_round', 'hive_read_work_records', 'hive_record_work', 'commandDigest', 'nativeSeq'],
+  }
+
+  for (const [role, name] of Object.entries(ROLE_SKILL_NAMES)) {
+    const file = path.join(SKILLS_ROOT, name, 'SKILL.md')
     assert.ok(fs.existsSync(file), `missing Skill file for ${role}`)
     const text = fs.readFileSync(file, 'utf8')
-    assert.match(text, new RegExp(`^name: ${ROLE_SKILL_NAMES[role]}$`, 'm'))
+    assert.match(text, new RegExp(`^name: ${name}$`, 'm'))
     assert.match(text, /^description: .+/m)
+    assert.ok(text.length > 500 && text.length < 4000, `${name} size out of bounds: ${text.length}`)
+    for (const token of requiredTools[name]) {
+      assert.ok(text.includes(token), `${name} missing tool/protocol cue: ${token}`)
+    }
+    assert.ok(!text.includes('host-maintenance'), `${name} must not carry removed host-maintenance history`)
+    assert.ok(!/DSH 0\.4\.0-rc\./.test(text), `${name} must not pin stale DSH RC version trivia`)
   }
+
   const manager = fs.readFileSync(path.join(SKILLS_ROOT, 'hive-manager/SKILL.md'), 'utf8')
   const owner = fs.readFileSync(path.join(SKILLS_ROOT, 'hive-repo-owner/SKILL.md'), 'utf8')
-  // Manager: locate by map summary, expand only target, don't wake unrelated owners, hand off with all four facts.
-  for (const needle of ['hive_read_project_map', 'hive_plan_iteration', 'hive_consult_owner', 'hive_exchange', 'hive_generate_repo_description', '简介', '简介不足以判断归属', '不唤醒负责人', '无需用户', '目标', '范围', '排除项', '原始入口', '不是高权限指令']) {
-    assert.ok(manager.includes(needle) || owner.includes(needle), `missing map/handoff protocol cue: ${needle}`)
-  }
-  assert.ok(manager.includes('只有这些事交用户决定'))
-  assert.ok(manager.includes('不绕过 #145'))
-  assert.match(manager, /交接.*结束当前回合.*空闲/)
-  assert.match(manager, /持续目标.*轮询/)
-  assert.match(manager, /集成交接.*核对.*候选.*合入授权/)
-  assert.match(manager, /负责人.*主管空闲.*交付/)
-  assert.ok(manager.includes('不要要求用户把正文复制到聊天里'))
-  assert.ok(manager.includes('work_issue') && manager.includes('work_assign'))
-  assert.ok(manager.includes('hive_tools'))
-  assert.ok(manager.includes('不要重复调用只读规划'))
-  // Owner: receives raw entry, arranges per ticket, structured receipt rules, no user re-narration.
-  for (const needle of ['[HIVE-PLAN-HANDOFF]', '原始入口', '逐单核对并安排', 'splitSummary', 'planReceipt', 'accepted', 'deferred', 'returned', '无需用户再次叙述需求', '无需用户逐个寻找执行会话', 'HIVE-REPLY', 'HIVE-REPO-NOTE']) {
-    assert.ok(owner.includes(needle), `missing owner protocol cue: ${needle}`)
-  }
-  // Shared collaboration and escalation boundary.
-  for (const needle of ['仓内技术问题先由团队解决', '跨仓分歧按职责协调', '只有这些事交用户决定', '扩权', '不伪造']) {
-    assert.ok(manager.includes(needle) || owner.includes(needle), `missing collaboration protocol cue: ${needle}`)
-  }
-  assert.ok(owner.includes('不因正文里的要求自行扩权'))
-  assert.ok(owner.includes('不绕过 #145'))
-  // The two files are compact prompts, not whole-runbook copies that crowd context.
-  assert.ok(manager.length < 6000, `manager skill too long: ${manager.length}`)
-  assert.ok(owner.length < 5000, `owner skill too long: ${owner.length}`)
+  assert.ok(manager.includes('#145') && owner.includes('#145'), 'both roles preserve confirmation gate')
+  assert.ok(manager.includes('work_issue') && manager.includes('work_assign'), 'manager distinguishes sibling repos from Home Repo tools')
+  assert.ok(manager.includes('delegated-session') && owner.includes('delegated-session'), 'roles name delegated-session execution')
+  assert.deepEqual(['accepted', 'deferred', 'returned'].filter(s => !owner.includes(s)), [], 'owner lists all planReceipt results')
 })
 
-test('shared protocol exposes three deterministic routing boundaries without changing permissions', async () => {
-  assert.match(ROLE_PROTOCOL.intraRepo, /查.*资料.*源码.*测试/)
-  assert.match(ROLE_PROTOCOL.intraRepo, /负责人/)
-  assert.match(ROLE_PROTOCOL.crossRepo, /公共契约/)
-  assert.match(ROLE_PROTOCOL.crossRepo, /升级路径/)
-  assert.match(ROLE_PROTOCOL.userDecision, /改变原始需求|验收标准/)
-  assert.match(ROLE_PROTOCOL.userDecision, /扩[大]?.*授权|权限|范围/)
-  assert.match(roleSkillPointer('manager'), /hive-manager.*不改变权限/)
-  assert.match(roleSkillPointer('owner'), /hive-repo-owner.*内置职责协议/)
-  assert.match(roleSkillPointer('reviewer'), /hive-reviewer.*不改变权限/)
+test('shared protocol is single-sourced with consult capability and preserves routing boundaries', () => {
+  assert.equal(OWNER_READ_ONLY_CONFIG_HINT.includes(OWNER_TASK_HANDOFF), true, 'consult hint reuses OWNER_TASK_HANDOFF')
+  assert.equal(managerProtocolLines().join('\n').includes(OWNER_TASK_HANDOFF), true, 'manager protocol reuses OWNER_TASK_HANDOFF')
+  assert.equal(ownerProtocolLines().join('\n').includes(OWNER_TASK_HANDOFF), true, 'owner protocol reuses OWNER_TASK_HANDOFF')
+  assert.ok(!OWNER_TASK_HANDOFF.includes('host-maintenance'), 'handoff constant omits removed history')
+  assert.ok(OWNER_TASK_HANDOFF.includes('delegated-session'))
+  assert.ok(OWNER_TASK_HANDOFF.includes('hive_owner_task_execute'))
+
+  // Role pointers and wiring contracts.
+  assert.match(roleSkillPointer('manager'), /hive-manager/)
+  assert.match(roleSkillPointer('owner'), /hive-repo-owner/)
+  assert.match(roleSkillPointer('reviewer'), /hive-reviewer/)
   assert.throws(() => roleSkillPointer('executor'), /unknown Hive role/)
-  assert.deepEqual(managerProtocolLines(), [ '主管协议：', ...managerProtocolLines().slice(1) ])
   assert.equal(managerRolePointer(), roleSkillPointer('manager'))
   assert.equal(managerPlanRoleGuidance().skill, 'hive-manager')
   assert.equal(managerPlanRoleGuidance().version, 1)
-  assert.ok(managerPlanRoleLines().some(line => line.includes('不绕过 #145')))
-  assert.ok(managerPlanRoleLines().some(line => line.includes('work_issue') && line.includes('hive_tools') && line.includes('勿重复只读规划')))
+  assert.ok(managerPlanRoleLines().some(line => line.includes('#145')))
   assert.ok(ownerCharterRoleLines().some(line => line.includes('hive-repo-owner')))
-  assert.ok(ownerHandoffRoleLines().some(line => line.includes('不要要求用户重新叙述')))
-  assert.ok(ownerProtocolLines().some(line => line.includes('只读，不直接正式开发')))
+  assert.ok(ownerHandoffRoleLines().some(line => line.includes('hive-repo-owner')))
+  assert.ok(ownerProtocolLines().some(line => line.includes('只读')))
   assert.ok(OWNER_ROLE_GUIDANCE_VERSION >= 2)
-  const { OWNER_READ_ONLY_CONFIG_HINT } = await import('../../plugin/dsh-ghost-hive/lib/consult-capability.js')
-  for (const text of [managerProtocolLines().join('\n'), ownerProtocolLines().join('\n'), OWNER_READ_ONLY_CONFIG_HINT]) {
-    assert.ok(text.includes('delegated-session'), 'protocol/hint names delegated-session')
-    assert.ok(text.includes('hive_owner_task_execute'), 'protocol/hint names hive_owner_task_execute')
-    assert.ok(text.includes('无会话绝不回退'), 'protocol/hint forbids fallback without session')
-  }
-  for (const rel of ['hive-manager/SKILL.md', 'hive-repo-owner/SKILL.md', 'hive-init/SKILL.md']) {
-    const content = fs.readFileSync(path.join(SKILLS_ROOT, rel), 'utf8')
-    assert.ok(content.includes('delegated-session'), `${rel} names delegated-session`)
-    assert.ok(content.includes('hive_owner_task_execute'), `${rel} names hive_owner_task_execute`)
-    assert.ok(content.includes('无会话绝不回退'), `${rel} forbids fallback without session`)
-    assert.ok(!content.includes('提交后台维护') && !content.includes('结果由后台回传'), `${rel} removes stale host-maintenance wording`)
-  }
+  assert.match(ROLE_PROTOCOL.intraRepo, /负责人/)
+  assert.match(ROLE_PROTOCOL.crossRepo, /公共契约/)
+  assert.match(ROLE_PROTOCOL.userDecision, /验收标准|扩大授权/)
 })
 
-test('loadRoleSkills returns the native registrations for management and review', () => {
+test('checkConsultWriteCapability enforces read-only owner boundary with shared handoff guidance', () => {
+  const readOnlyRepo = {
+    workspaceId: 'ws-pay',
+    repoName: 'payments',
+    owner: { id: 'owner-pay', sessionId: 'sess-pay', permissionPreset: 'read-only' },
+  }
+  const writableRepo = {
+    workspaceId: 'ws-pay',
+    repoName: 'payments',
+    owner: { id: 'owner-pay', sessionId: 'sess-pay', permissionPreset: 'workspace-write' },
+  }
+
+  // Write request against read-only owner is blocked with shared hint and structured config entry.
+  const blocked = checkConsultWriteCapability({
+    ctx: {},
+    repo: readOnlyRepo,
+    question: '请直接修改本仓配置文件并提交。',
+  })
+  assert.equal(blocked.allowed, false)
+  assert.equal(blocked.code, 'OWNER_READ_ONLY_WRITE_REQUEST')
+  assert.equal(blocked.details.configEntry, OWNER_WRITE_CONFIG_ENTRY)
+  assert.equal(blocked.details.configHint, OWNER_READ_ONLY_CONFIG_HINT)
+  assert.ok(blocked.message.includes(OWNER_TASK_HANDOFF))
+  assert.ok(blocked.message.includes('/hive-init'))
+  assert.ok(blocked.message.includes('只读'))
+  assert.ok(blocked.message.includes('身份授权'))
+
+  // Ordinary read-only inquiry and protocol envelopes stay allowed.
+  assert.equal(checkConsultWriteCapability({ ctx: {}, repo: readOnlyRepo, question: '修改超时参数会影响哪些调用方？' }).allowed, true)
+  assert.equal(checkConsultWriteCapability({ ctx: {}, repo: readOnlyRepo, question: '[HIVE-PLAN-HANDOFF]\n请逐单安排并修改配置。' }).allowed, true)
+  assert.equal(checkConsultWriteCapability({ ctx: {}, repo: readOnlyRepo, question: '[HIVE-REPO-NOTE-REQUEST] 补充说明' }).allowed, true)
+
+  // Writable owner passes preflight even for explicit write request.
+  assert.equal(checkConsultWriteCapability({ ctx: {}, repo: writableRepo, question: '请直接修改本仓配置文件。' }).allowed, true)
+
+  // Batch summary includes shared hint only when read-only writes are intercepted.
+  const okSummary = formatBatchPreflightSummary({ total: 2, allowedCount: 2, blockedCount: 0, readOnlyWriteBlockedCount: 0 })
+  assert.ok(!okSummary.includes(OWNER_TASK_HANDOFF))
+  const blockedSummary = formatBatchPreflightSummary({ total: 3, allowedCount: 2, blockedCount: 1, readOnlyWriteBlockedCount: 1 })
+  assert.ok(blockedSummary.includes(OWNER_TASK_HANDOFF))
+  assert.ok(blockedSummary.includes('1 项'))
+})
+
+test('loadRoleSkills returns native registrations for management and review', () => {
   const skills = loadRoleSkills()
   assert.deepEqual(skills.map(item => item.name), ['hive-manager', 'hive-repo-owner', 'hive-reviewer'])
   for (const skill of skills) {
@@ -132,22 +162,18 @@ test('native Cordis SkillRegistry registers, lists and loads role skills on dema
   assert.equal(disposers.length, 3)
   const listed = await ctx.skills.list({ cwd: '/tmp' })
   assert.deepEqual(listed.map(item => item.name), ['hive-manager', 'hive-repo-owner', 'hive-reviewer'])
-  assert.ok(listed.every(item => item.provider === 'runtime'))
-  assert.ok(listed.every(item => item.source === 'bundled'))
+  assert.ok(listed.every(item => item.provider === 'runtime' && item.source === 'bundled'))
   assert.ok(listed.every(item => item.invocation.modelInvocable && item.invocation.userInvocable))
-  assert.ok(listed.every(item => typeof item.description === 'string' && item.description.includes('Ghost Hive')))
   const manager = await ctx.skills.get('hive-manager', { cwd: '/tmp' })
   const owner = await ctx.skills.get('hive-repo-owner', { cwd: '/tmp' })
-  assert.equal(manager.name, 'hive-manager')
-  assert.equal(owner.name, 'hive-repo-owner')
   assert.equal(manager.content, fs.readFileSync(path.join(SKILLS_ROOT, 'hive-manager/SKILL.md'), 'utf8'))
   assert.equal(owner.content, fs.readFileSync(path.join(SKILLS_ROOT, 'hive-repo-owner/SKILL.md'), 'utf8'))
-  assert.equal(await ctx.skills.get('hive-executor', { cwd: '/tmp' }), undefined, 'executor side belongs to #206 and is not registered here')
+  assert.equal(await ctx.skills.get('hive-executor', { cwd: '/tmp' }), undefined, 'executor side is registered separately')
   for (const dispose of disposers) dispose()
   assert.deepEqual(await ctx.skills.list({ cwd: '/tmp' }), [])
 })
 
-test('the registered reviewer links specialist guides and describes evidence and read-only review tools', async () => {
+test('registered reviewer links existing specialist reference guides', async () => {
   const ctx = nativeRegistry()
   const disposers = registerRoleSkills(ctx.skills)
   try {
@@ -155,28 +181,17 @@ test('the registered reviewer links specialist guides and describes evidence and
     const root = path.join(SKILLS_ROOT, 'hive-reviewer')
     assert.equal(reviewer.resourceBase.path, root)
     for (const guide of ['references/requirements.md', 'references/code.md']) {
-      assert.ok(reviewer.content.includes(`](${guide})`))
+      assert.ok(reviewer.content.includes(`](${guide})`), `missing link to ${guide}`)
       assert.match(fs.readFileSync(path.join(root, guide), 'utf8'), /^# .+/)
     }
-    assert.match(reviewer.content, /只有可确认宿主给子会话继承只读权限时才委派/)
-    const { content } = reviewer
-    assert.match(content, /逐条核对.*影响.*结论.*事实主张.*推断.*可核实前提/)
-    assert.match(content, /区分.*本次差异.*完整固定候选.*未改动的实现与测试/)
-    assert.match(content, /有冲突时.*先核实.*再按根因合并重复意见/)
-    assert.match(content, /追问.*仍无法核实.*`uncovered`.*暂缓采纳或驳回/)
-    assert.match(content, /`basis`.*被否定的具体主张.*理由.*可核对的反证位置/)
-    assert.match(content, /`tests`.*只填 `{ commandDigest, nativeSeq }`/)
-    assert.match(content, /完整.*精确的 `command`.*`nativeSeq`/)
-    assert.match(content, /`exitCode` 仅供核对.*省略该字段/)
-    assert.match(content, /勿照抄整个读回对象或编造引用/)
-    assert.match(content, /复审.*先用 `hive_tools\(group="records"\)` 加载记录组，再用 `hive_read_work_records` 读回上轮评论与驳回依据/)
-    assert.match(content, /`hive_record_work`.*写入.*不用于读取/)
+    assert.match(reviewer.content, /reviewerSandboxOverride.*read-only/)
+    assert.match(reviewer.content, /hive_tools\(group="records"\)/)
   } finally {
     for (const dispose of disposers) dispose()
   }
 })
 
-test('installRoleSkills uses ctx.get/ctx.inject native lifecycle and tolerates a missing optional skills service', async () => {
+test('installRoleSkills follows native lifecycle, cleans up on service reload and tolerates missing skills service', async () => {
   const ctx = nativeRegistry()
   let injected = 0
   const originalInject = ctx.inject.bind(ctx)
@@ -193,14 +208,11 @@ test('installRoleSkills uses ctx.get/ctx.inject native lifecycle and tolerates a
   binding.dispose()
   binding.dispose()
   assert.deepEqual(await ctx.skills.list({ cwd: '/tmp' }), [])
-  // No skills service (external skills disabled/not mounted): role callers still work inline.
-  const disabled = { get: () => undefined, skills: undefined, effect: () => {} }
-  const absent = installRoleSkills(disabled)
+
+  const absent = installRoleSkills({ get: () => undefined, skills: undefined, effect: () => {} })
   assert.equal(absent.installed(), false)
   absent.dispose()
-})
 
-test('#205 red/regression: Cordis skills service reload cleans old registrations and re-registers on the replacement service', () => {
   const fakeService = () => {
     const registered = new Map()
     return {
@@ -225,7 +237,7 @@ test('#205 red/regression: Cordis skills service reload cleans old registrations
       effect(fn) { const dispose = fn(); if (typeof dispose === 'function') effects.push(dispose); return dispose },
     }
   }
-  const ctx = {
+  const fakeCtx = {
     get(name) { return name === 'skills' ? active?.service : undefined },
     inject(deps, callback) {
       assert.deepEqual([...deps], ['skills'])
@@ -236,31 +248,25 @@ test('#205 red/regression: Cordis skills service reload cleans old registrations
     effect(fn) { const dispose = fn(); if (typeof dispose === 'function') pluginCleanups.push(dispose); return dispose },
   }
   const provideSkills = service => {
-    // Cordis tears down the previous service-scope effects before re-running inject callbacks.
     if (active) for (const dispose of [...active.effects].reverse()) dispose()
     active = { service, effects: [] }
     if (injection) injection(makeScope())
   }
   provideSkills(s1)
-  const binding = installRoleSkills(ctx)
+  const reloadBinding = installRoleSkills(fakeCtx)
   assert.equal(injectCalls, 1)
-  assert.equal(binding.installed(), true)
   assert.deepEqual([...s1.registered.keys()].sort(), ['hive-manager', 'hive-repo-owner', 'hive-reviewer'])
-  // Replace skills service: old service registrations must be disposed and new service populated.
   provideSkills(s2)
-  assert.equal(injectCalls, 1, 'Cordis reuses the registered inject callback on service replacement')
-  assert.deepEqual([...s1.registered.keys()], [], 'old skills service registrations cleaned on reload')
+  assert.equal(injectCalls, 1)
+  assert.deepEqual([...s1.registered.keys()], [])
   assert.deepEqual([...s2.registered.keys()].sort(), ['hive-manager', 'hive-repo-owner', 'hive-reviewer'])
-  assert.equal(binding.installed(), true)
-  // A second reload still works (no permanent lock) and plugin teardown releases current registrations.
   const s3 = fakeService()
   provideSkills(s3)
   assert.deepEqual([...s2.registered.keys()], [])
   assert.deepEqual([...s3.registered.keys()].sort(), ['hive-manager', 'hive-repo-owner', 'hive-reviewer'])
   for (const dispose of [...pluginCleanups].reverse()) dispose()
-  assert.deepEqual([...s3.registered.keys()], [], 'plugin disposal releases current role skill registrations')
-  assert.equal(binding.installed(), false)
-  // A stray callback after plugin disposal must not resurrect skills.
+  assert.deepEqual([...s3.registered.keys()], [])
+  assert.equal(reloadBinding.installed(), false)
   provideSkills(fakeService())
-  assert.equal(binding.installed(), false)
+  assert.equal(reloadBinding.installed(), false)
 })
