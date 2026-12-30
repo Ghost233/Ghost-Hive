@@ -11,11 +11,11 @@ function createPool() {
 
 function loadHarness({ lang = 'zh', rpcCall } = {}) {
   const clientPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../plugin/dsh-ghost-hive/client.js')
-  const sandbox = { window: { __ModuleLoader__: { load(reg) { sandbox.registration = reg } } } }
+  const sandbox = { setTimeout: () => 0, clearTimeout: () => {}, window: { __ModuleLoader__: { load(reg) { sandbox.registration = reg } } } }
   let code = fs.readFileSync(clientPath, 'utf8')
   const anchor = "    return {\n      inject: ['slots', 'layout', 'connection', 'locale'],"
   assert.ok(code.includes(anchor), 'factory return anchor present')
-  code = code.replace(anchor, '    window.__testCapture({ SpaceDetail, SpacesPage, RepoCard, DeleteSpace, repoMatchesFilter, repoListOf })\n' + anchor)
+  code = code.replace(anchor, '    window.__testCapture({ SpaceDetail, SpacesPage, RepoCard, DeleteSpace, OwnerAsyncPanel, repoMatchesFilter, repoListOf })\n' + anchor)
   let captured = null
   sandbox.window.__testCapture = value => { captured = value }
   vm.runInNewContext(code, sandbox, { filename: clientPath })
@@ -106,6 +106,7 @@ function loadHarness({ lang = 'zh', rpcCall } = {}) {
     renderDetail: props => renderWith(pools.detail, captured.SpaceDetail, props),
     renderPage: props => renderWith(pools.page, captured.SpacesPage, props),
     renderCard: props => renderWith(pools.card, captured.RepoCard, props),
+    renderAsync: props => renderWith(pools.card, captured.OwnerAsyncPanel, props),
   }
 }
 
@@ -349,4 +350,32 @@ test('SpacesPage provides space/repo filter when many spaces and narrows sidebar
   tree = h.renderPage(props)
   assert.equal(items().length, 1, 'matches repository name inside space')
   assert.ok(textOf(items()[0]).includes('空间3'))
+})
+
+test('OwnerAsyncPanel shows delegated session IDs with openSession jump and keeps legacy host-maintenance records honest', async () => {
+  const space = { id: 'sp-async', name: '异步空间', multiRepoMode: true, businessRepos: [makeRepo(1, 'sp-async')] }
+  const data = {
+    counts: { total: 3 },
+    items: [
+      { taskId: 'ot-new', displayName: 'org/repo-1', operation: 'worktree-ignore', status: 'succeeded', source: 'delegated-session', delegate: { sessionId: 'exec-sess-1' } },
+      { taskId: 'ot-rcpt', displayName: 'org/repo-2', operation: 'check-status', status: 'running', source: 'delegated-session', sessionId: 'exec-sess-2' },
+      { taskId: 'ot-old', displayName: 'org/repo-old', operation: 'account-pin', status: 'succeeded', source: 'host-maintenance', delegate: null },
+    ],
+  }
+  const opened = []
+  const h = loadHarness({ lang: 'zh', rpcCall: async (_api, method) => method === 'hive/ownerTasks' ? { ok: true, value: data } : { ok: true, value: {} } })
+  const props = { t: h.t, space, callRemote: h.callRemote, openSession: id => opened.push(id) }
+  let tree = h.renderAsync(props)
+  await tick()
+  tree = h.renderAsync(props)
+  const fullText = textOf(tree)
+  assert.ok(fullText.includes('会话检查全部仓库') && !fullText.includes('后台检查全部仓库'))
+  assert.ok(fullText.includes('source=delegated-session'))
+  assert.ok(fullText.includes('exec-sess-1') && fullText.includes('exec-sess-2'))
+  assert.ok(fullText.includes('历史宿主维护'))
+  const jumpButtons = findAll(tree, n => n.type === 'button' && textOf(n).includes('打开会话'))
+  assert.equal(jumpButtons.length, 2, 'only tasks with an execution sessionId show openSession jump')
+  jumpButtons[0].props.onClick()
+  jumpButtons[1].props.onClick()
+  assert.deepEqual(opened, ['exec-sess-1', 'exec-sess-2'])
 })

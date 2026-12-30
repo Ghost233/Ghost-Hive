@@ -932,8 +932,11 @@ window.__ModuleLoader__.load({
         'asyncState_escalated': '待正式交接',
         'asyncState_recovering': '恢复中',
         'asyncState_unknown': '待核实',
-        ownerAsyncDesc: '仅处理业务仓。初始化只补齐缺失的工作树忽略规则并单独提交，不推送。',
-        ownerAsyncCheckAll: '后台检查全部仓库',
+        'asyncSource_delegated-session': '执行会话',
+        'asyncSource_host-maintenance': '历史宿主维护',
+        ownerAsyncSessionLabel: '执行会话',
+        ownerAsyncDesc: '仅处理业务仓。每个通过校验的仓库任务新建独立可见 DSH 执行会话（source=delegated-session），标准维护在绑定工作区执行；初始化只补齐缺失的工作树忽略规则并单独提交，不推送。历史记录按原来源如实展示。',
+        ownerAsyncCheckAll: '会话检查全部仓库',
         ownerAsyncInitAll: '批量初始化 /.worktree/',
         ownerAsyncRefresh: '刷新状态',
         ownerAsyncPause: '暂停',
@@ -2048,8 +2051,11 @@ window.__ModuleLoader__.load({
         'asyncState_escalated': 'escalated',
         'asyncState_recovering': 'recovering',
         'asyncState_unknown': 'unknown',
-        ownerAsyncDesc: 'Initialize adds missing worktree ignore rules to business repositories in separate local commits. No push.',
-        ownerAsyncCheckAll: 'Check all in background',
+        'asyncSource_delegated-session': 'Execution session',
+        'asyncSource_host-maintenance': 'Legacy host maintenance',
+        ownerAsyncSessionLabel: 'Session',
+        ownerAsyncDesc: 'Business repositories only. Each validated repo task runs in a new visible DSH execution session (source=delegated-session); standard maintenance runs in the bound workspace. Initialize adds missing worktree ignore rules in separate local commits. No push. Historical records show their original source.',
+        ownerAsyncCheckAll: 'Check all via sessions',
         ownerAsyncInitAll: 'Batch init /.worktree/',
         ownerAsyncRefresh: 'Refresh',
         ownerAsyncPause: 'Pause',
@@ -4048,7 +4054,7 @@ window.__ModuleLoader__.load({
         rows.length > 0 && h('ul', { className: 'hive-hint', style: { maxHeight: 240, overflow: 'auto' } }, rows.map(([name, text], i) => h('li', { key: i }, name + ' · ' + text))))
     }
 
-    function OwnerAsyncPanel({ t, space, callRemote }) {
+    function OwnerAsyncPanel({ t, space, callRemote, openSession }) {
       const [data, setData] = useState(null)
       const [busy, setBusy] = useState(false)
       const [error, setError] = useState(null)
@@ -4096,17 +4102,26 @@ window.__ModuleLoader__.load({
         error ? h('p', { className: 'hive-notice', role: 'alert' }, error) : null,
         data ? h('p', { className: 'hive-hint', role: 'status' }, data.summary || `${t('ownerAsyncSummary')}: ${counts.total ?? 0}`) : null,
         items.length === 0 ? h('p', { className: 'hive-hint' }, t('ownerAsyncEmpty')) : h('ul', { className: 'hive-hint', style: { maxHeight: 240, overflow: 'auto', margin: '6px 0 0', paddingLeft: 18 } },
-          items.map(item => h('li', { key: item.taskId, style: { marginBottom: 4 } },
-            h('span', { className: 'hive-mono' }, `${item.displayName ?? item.repoKey} · ${t('asyncOp_' + item.operation)} · ${t('asyncState_' + item.status)}`),
-            item.verification?.commit ? h('span', null, ` · ${item.verification.commit.slice(0, 10)}`) : null,
-            item.verification?.checkOnly ? h('span', null, ' · ' + t(item.verification.ignoreActive ? 'asyncCovered' : 'asyncMissing'), item.verification.accountFixed == null ? '' : ' · ' + t(item.verification.accountFixed ? 'pinReady' : 'pinNeeded')) : null,
-            item.queueReason ? h('span', null, ` · ${item.queueReason}`) : null,
-            item.reason ? h('span', null, ` · ${item.reason}`) : null,
-            ' ',
-            ['queued', 'waiting-lock'].includes(item.status) ? h('button', { type: 'button', className: 'hive-btn', disabled: busy, onClick: () => act('pause', { taskId: item.taskId }) }, t('ownerAsyncPause')) : null,
-            item.status === 'paused' ? h('button', { type: 'button', className: 'hive-btn', disabled: busy, onClick: () => act('resume', { taskId: item.taskId }) }, t('ownerAsyncResume')) : null,
-            ['running', 'queued', 'waiting-lock', 'paused'].includes(item.status) ? h('button', { type: 'button', className: 'hive-btn', disabled: busy, onClick: () => act('revoke', { taskId: item.taskId }) }, t('ownerAsyncRevoke')) : null,
-            item.delivery && ['delivery-failed', 'delivery-unknown'].includes(item.delivery.status) ? h('button', { type: 'button', className: 'hive-btn', disabled: busy, onClick: () => act('retry-notification', { taskId: item.taskId }) }, t('ownerAsyncRetryNotify')) : null))))
+          items.map(item => {
+            const execSessionId = item.delegate?.sessionId || item.sessionId || null
+            const sourceLabel = item.source === 'delegated-session' || item.source === 'host-maintenance'
+              ? t('asyncSource_' + item.source)
+              : (item.source || null)
+            return h('li', { key: item.taskId, style: { marginBottom: 4 } },
+              h('span', { className: 'hive-mono' }, `${item.displayName ?? item.repoKey} · ${t('asyncOp_' + item.operation)} · ${t('asyncState_' + item.status)}`),
+              sourceLabel ? h('span', null, ` · ${sourceLabel}`) : null,
+              execSessionId ? h('span', { className: 'hive-mono' }, ` · ${t('ownerAsyncSessionLabel')}: ${execSessionId}`) : null,
+              item.verification?.commit ? h('span', null, ` · ${item.verification.commit.slice(0, 10)}`) : null,
+              item.verification?.checkOnly ? h('span', null, ' · ' + t(item.verification.ignoreActive ? 'asyncCovered' : 'asyncMissing'), item.verification.accountFixed == null ? '' : ' · ' + t(item.verification.accountFixed ? 'pinReady' : 'pinNeeded')) : null,
+              item.queueReason ? h('span', null, ` · ${item.queueReason}`) : null,
+              item.reason ? h('span', null, ` · ${item.reason}`) : null,
+              ' ',
+              execSessionId && typeof openSession === 'function' ? h('button', { type: 'button', className: 'hive-btn', 'aria-label': `${t('openSessionLabel')} ${execSessionId}`, onClick: () => openSession(execSessionId) }, t('openSessionLabel')) : null,
+              ['queued', 'waiting-lock'].includes(item.status) ? h('button', { type: 'button', className: 'hive-btn', disabled: busy, onClick: () => act('pause', { taskId: item.taskId }) }, t('ownerAsyncPause')) : null,
+              item.status === 'paused' ? h('button', { type: 'button', className: 'hive-btn', disabled: busy, onClick: () => act('resume', { taskId: item.taskId }) }, t('ownerAsyncResume')) : null,
+              ['running', 'queued', 'waiting-lock', 'paused'].includes(item.status) ? h('button', { type: 'button', className: 'hive-btn', disabled: busy, onClick: () => act('revoke', { taskId: item.taskId }) }, t('ownerAsyncRevoke')) : null,
+              item.delivery && ['delivery-failed', 'delivery-unknown'].includes(item.delivery.status) ? h('button', { type: 'button', className: 'hive-btn', disabled: busy, onClick: () => act('retry-notification', { taskId: item.taskId }) }, t('ownerAsyncRetryNotify')) : null)
+          })))
     }
 
     function SpaceDetail({ t, space, snapshot, callRemote, refresh, notify, openSession, unarchiveSession, startConsult }) {
@@ -4262,7 +4277,7 @@ window.__ModuleLoader__.load({
               onChange: event => run('setRepoDescriptionInitOnBind', { spaceId: space.id, enabled: event.target.checked }, t('savedSpace')).catch(err => setNotice(err.message)) }),
             t('initOnBind'))),
         h(AccountChecks, { key: space.id, t, space, callRemote }),
-        h(OwnerAsyncPanel, { key: space.id + ':async', t, space, callRemote }),
+        h(OwnerAsyncPanel, { key: space.id + ':async', t, space, callRemote, openSession }),
         space.multiRepoMode && !space.coordinationRepo
           ? h(BindWorkspaceForm, { key: space.id + ':coord', t, space, workspaces: snapshot.workspaces, mode: 'coordination', callRemote, onBound: (m, a) => run(m, a, t('savedSpace')) })
           : null,
@@ -6067,7 +6082,10 @@ window.__ModuleLoader__.load({
         otherPending.map(event =>
           event.ownerTask ? h('article', { key: event.id, className: 'hive-card' },
             h('strong', null, t('ownerAsyncException') + ' · ' + event.issueKey + ' · ' + t('asyncOp_' + event.ownerTask.operation)),
-            h('p', { className: 'hive-hint' }, event.ownerTask.reason)) : h('details', { key: event.id, className: 'hive-sec' },
+            event.ownerTask.source ? h('span', { className: 'hive-hint' }, ` · ${event.ownerTask.source === 'delegated-session' || event.ownerTask.source === 'host-maintenance' ? t('asyncSource_' + event.ownerTask.source) : event.ownerTask.source}`) : null,
+            event.ownerTask.sessionId ? h('span', { className: 'hive-mono hive-hint' }, ` · ${t('ownerAsyncSessionLabel')}: ${event.ownerTask.sessionId}`) : null,
+            h('p', { className: 'hive-hint' }, event.ownerTask.reason),
+            event.ownerTask.sessionId && typeof openSession === 'function' ? h('button', { type: 'button', className: 'hive-btn', 'aria-label': `${t('openSessionLabel')} ${event.ownerTask.sessionId}`, onClick: () => openSession(event.ownerTask.sessionId) }, t('openSessionLabel')) : null) : h('details', { key: event.id, className: 'hive-sec' },
             h('summary', null, t('fAction') + ' · ' + event.issueKey + ' · ' + (event.title || event.type)),
             h(InboxEventRow, { t, event, onLocate: locateTask, onDecide: decide, onRead: markItemRead, onDiscuss: discussEvent, onOpenSession: openSession, busy }))),
         (inbox?.dependencies ?? []).map(row => h('article', { key: row.issueKey, className: 'hive-card', style: { overflowWrap: 'anywhere' } },
