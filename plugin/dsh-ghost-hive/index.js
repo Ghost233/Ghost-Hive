@@ -3613,7 +3613,9 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
           gated: true,
           error: !lifecycle.canAct()
             ? `Hive 自动调度已停用${lifecycle.snapshot().phase === 'awaiting-manual-resume' ? '，待确认恢复' : ''}。已保留登记，未发给负责人。恢复后可重试原交接。`
-            : '任务、主管、仓库绑定或空间状态已变化。已保留登记，未发给负责人，请核对后重试。',
+            : !canActInSpace(record.spaceId)
+              ? '项目空间已暂停或不可用。已保留登记，未发给负责人。恢复后可重试原交接。'
+              : '任务、主管或仓库绑定已变化。已保留登记，未发给负责人，请核对后重试。',
         }
         return { ...handoffBlocked(standaloneOwner.error), standaloneOwner }
       }
