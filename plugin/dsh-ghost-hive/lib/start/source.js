@@ -28,7 +28,7 @@ export function hasCoordinationStart({ intake, space }, ref) {
 }
 
 const HIVE_AUTOMATION_RE = /^\s*\[HIVE-(?:DISPATCH|RESUME)\b/
-const REVOKE_START_RE = /(?:不要|别(?!人|的|处)|不用|先别|暂不|暂停|停止|终止|取消|撤销|撤回|拒绝|不开工).{0,24}(?:开工|开始|执行|继续|授权|启动)|\b(?:stop|cancel|revoke|withdraw|pause)\s+(?:starting|start|execution|work|the\s+task)\b|\b(?:do not|don't)\s+start\b/i
+const REVOKE_START_RE = /(?:不要|别(?!人|的|处)|不用|先别|暂不|暂停|停止|终止|取消|撤销|撤回|拒绝|不(?:重新)?开工).{0,24}(?:开工|开始|执行|继续|授权|启动)|(?:不要|先别|暂不|停止|终止|取消|撤销|撤回|拒绝).{0,24}重新\s*(?:接管|安排)|不(?:重新)?开工|\b(?:stop|cancel|revoke|withdraw|pause)\s+(?:re-?starting|starting|re-?start|start|execution|work|the\s+task)\b|\b(?:do not|don't)\s+(?:re-?)?start\b/i
 const START_VERB = '(?:开工|开始(?:执行|开发|工作)?|启动(?:执行|开发)?|执行|继续)'
 const DEFER_START_RE = new RegExp(`(?:稍后|以后|之后|晚点|改天|过段时间|暂缓|暂时不|暂不|先不|先别|等[^\\n]{0,24}?(?:以后|之后|再|通过|完成|确认)|待[^\\n]{0,24}?(?:再|后))[^\\n]{0,24}?${START_VERB}|${START_VERB}[^\\n]{0,12}?(?:稍后|以后|之后|晚点|暂缓)`, 'i')
 const digest = value => createHash('sha256').update(value).digest('hex').slice(0, 24)
