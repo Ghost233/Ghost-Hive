@@ -3,7 +3,7 @@
 手动调用示例：`/hive-init 检查`、`/hive-init Conso 全部业务仓`、`/hive-init acme/service`。
 
 1. 用 `hive_list_spaces` 确认空间、业务仓绑定、当前会话角色及工作区。归属不明时先澄清。
-2. 调用本技能目录中的 `node <init.mjs 绝对路径> {{spacesFile}} <空间ID> <owner/repo 或工作区ID> [--check]`，各参数独立传入。检查单仓加 `--check`，全部或未指定仓库仅用 `--all --check`。
-3. 空间主管只检查和汇总，按已有授权交各仓负责人跟进。禁止主管代写、切换目录代办或批量提交。负责人只读时只核查本仓并协调有权限的本仓操作，缺少入口时回报阻塞。
+2. 明确授权初始化时，主管或仓库负责人加载 `hive_tools({ group: "handoff" })`，调用 `hive_owner_task_submit`，传入 `spaceId`、`operation: "worktree-ignore"`、`authorization: { source: "user-turn" }` 和已核对的目标。主管批量传 `repositories`，负责人仅传本仓 `repository`。收到受理回执即结束回合，结果由后台回传。禁止将受理当完成。
+3. 用户只要求检查时使用 `params: { check: true }`，不触发写入。命令没有明确目标时只检查。需要本地检查时用 `node <init.mjs 绝对路径> {{spacesFile}} <空间ID> <仓库或工作区ID> --check`，检查全部使用 `--all --check`。主管和只读负责人不得用脚本代写。
 4. 仅在目标业务仓绑定的可写会话，且用户明确授权初始化该仓时，才对该单仓省略 `--check`。只为缺失的 `/.worktree/` 规则单独提交根 `.gitignore`，保留已有改动。
 5. 逐仓回读并报告已覆盖、缺少规则、提交 SHA 或失败原因。不得改账号、推送或重派工单。远端认证失败交本仓核查 GitHub 账号，重复初始化无法修复认证。

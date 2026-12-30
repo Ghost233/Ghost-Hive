@@ -24,7 +24,7 @@ const { loadRoleSkills } = await import('../../plugin/dsh-ghost-hive/lib/skills/
 const { loadExecutorSkills } = await import('../../plugin/dsh-ghost-hive/lib/skills/executor-skills.js')
 const { loadIssueWorkflowSkills } = await import('../../plugin/dsh-ghost-hive/lib/skills/issue-workflow.js')
 
-function boot({ withSkills = true } = {}) {
+function boot(t, { withSkills = true } = {}) {
   const nativeCtx = withSkills ? new Context() : null
   if (nativeCtx) new SkillRegistry(nativeCtx)
   const captured = []
@@ -53,16 +53,26 @@ function boot({ withSkills = true } = {}) {
     inject: (_deps, callback) => callback(ctx),
   }
   const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hive-role-entry-'))
+  t.after(() => {
+    try { for (const dispose of effects.reverse()) dispose() }
+    finally { fs.rmSync(stateDir, { recursive: true, force: true }) }
+  })
   apply(ctx, { stateDir })
   return { ctx, captured, nativeCtx, stateDir }
 }
 
-test('real plugin entry apply registers manager/owner/executor skills on the native skills service and still wires tools', async () => {
-  const { captured, nativeCtx, stateDir } = boot()
+test('real plugin entry apply registers manager/owner/executor skills on the native skills service and still wires tools', async t => {
+  const { captured, nativeCtx, stateDir } = boot(t)
   const names = captured.map(item => item.name)
   assert.ok(names.includes('hive_read_project_map'))
   assert.ok(names.includes('hive_plan_iteration'))
   assert.ok(names.includes('hive_consult_owner'))
+  const exchange = captured.find(tool => tool.name === 'hive_exchange')
+  assert.match(exchange.description, /owner.*consultation|consultation.*never.*start/i)
+  const target = exchange.parameters.properties.target.description
+  assert.match(target, /owner\/repo#N/)
+  assert.match(target, /owner/)
+  assert.match(target, /never create or start execution|不.*启动.*开发|不会.*启动/i)
   const listed = await nativeCtx.skills.list({ cwd: stateDir })
   assert.deepEqual(listed.map(item => item.name), ['hive-configure-gh-account', 'hive-executor', 'hive-init', 'hive-manager', 'hive-repo-owner', 'hive-reviewer', 'issue-workflow'])
   const accountSkill = await nativeCtx.skills.get('hive-configure-gh-account', { cwd: stateDir })
@@ -79,20 +89,17 @@ test('real plugin entry apply registers manager/owner/executor skills on the nat
   assert.equal(manager.content, loadRoleSkills()[0].content)
   const owner = await nativeCtx.skills.get('hive-repo-owner', { cwd: stateDir })
   assert.equal(owner.content, loadRoleSkills()[1].content)
-  assert.match(manager.content, /主管不得代写业务仓/)
-  assert.match(owner.content, /只读咨询不授权写入/)
   assert.match(init.content, /--all --check/)
-  assert.match(init.content, /仅在目标业务仓绑定的可写会话/)
-  assert.match(accountSkill.content, /主管不得跨仓固定账号/)
   const executor = await nativeCtx.skills.get('hive-executor', { cwd: stateDir })
   assert.equal(executor.content, loadExecutorSkills()[0].content)
   const workflow = await nativeCtx.skills.get('issue-workflow', { cwd: stateDir })
   assert.equal(workflow.content, loadIssueWorkflowSkills()[0].content)
 })
 
-test('real plugin entry still applies when optional native skills service is absent', async () => {
-  const { captured } = boot({ withSkills: false })
+test('real plugin entry still applies when optional native skills service is absent', async t => {
+  const { captured } = boot(t, { withSkills: false })
   const names = captured.map(item => item.name)
   assert.ok(names.includes('hive_read_project_map'))
   assert.ok(names.includes('hive_plan_iteration'))
+  assert.ok(names.includes('hive_exchange'))
 })

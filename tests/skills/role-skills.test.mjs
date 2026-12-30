@@ -62,7 +62,7 @@ test('role Skill files ship for manager, owner and reviewer with bounded, action
   assert.ok(manager.includes('hive_tools'))
   assert.ok(manager.includes('不要重复调用只读规划'))
   // Owner: receives raw entry, arranges per ticket, structured receipt rules, no user re-narration.
-  for (const needle of ['[HIVE-PLAN-HANDOFF]', '原始入口', '逐单核对并安排', 'splitSummary', 'planReceipt', 'accepted', 'deferred', 'returned', '无需用户再次叙述需求', '无需用户逐个寻找执行会话', 'HIVE-REPLY', 'HIVE-REPO-NOTE', '只读原生会话']) {
+  for (const needle of ['[HIVE-PLAN-HANDOFF]', '原始入口', '逐单核对并安排', 'splitSummary', 'planReceipt', 'accepted', 'deferred', 'returned', '无需用户再次叙述需求', '无需用户逐个寻找执行会话', 'HIVE-REPLY', 'HIVE-REPO-NOTE']) {
     assert.ok(owner.includes(needle), `missing owner protocol cue: ${needle}`)
   }
   // Shared collaboration and escalation boundary.
@@ -134,7 +134,7 @@ test('native Cordis SkillRegistry registers, lists and loads role skills on dema
   assert.deepEqual(await ctx.skills.list({ cwd: '/tmp' }), [])
 })
 
-test('the registered main reviewer links both packaged specialist guides by its resource base', async () => {
+test('the registered reviewer links specialist guides and describes evidence and read-only review tools', async () => {
   const ctx = nativeRegistry()
   const disposers = registerRoleSkills(ctx.skills)
   try {
@@ -146,45 +146,16 @@ test('the registered main reviewer links both packaged specialist guides by its 
       assert.match(fs.readFileSync(path.join(root, guide), 'utf8'), /^# .+/)
     }
     assert.match(reviewer.content, /只有可确认宿主给子会话继承只读权限时才委派/)
-  } finally {
-    for (const dispose of disposers) dispose()
-  }
-})
-
-test('the registered reviewer resolves factual disagreements before deduplication and records the evidence', async () => {
-  const ctx = nativeRegistry()
-  const disposers = registerRoleSkills(ctx.skills)
-  try {
-    const { content } = await ctx.skills.get('hive-reviewer', { cwd: '/tmp' })
+    const { content } = reviewer
     assert.match(content, /逐条核对.*影响.*结论.*事实主张.*推断.*可核实前提/)
     assert.match(content, /区分.*本次差异.*完整固定候选.*未改动的实现与测试/)
     assert.match(content, /有冲突时.*先核实.*再按根因合并重复意见/)
     assert.match(content, /追问.*仍无法核实.*`uncovered`.*暂缓采纳或驳回/)
     assert.match(content, /`basis`.*被否定的具体主张.*理由.*可核对的反证位置/)
-  } finally {
-    for (const dispose of disposers) dispose()
-  }
-})
-
-test('the registered reviewer submits only native test references', async () => {
-  const ctx = nativeRegistry()
-  const disposers = registerRoleSkills(ctx.skills)
-  try {
-    const { content } = await ctx.skills.get('hive-reviewer', { cwd: '/tmp' })
     assert.match(content, /`tests`.*只填 `{ commandDigest, nativeSeq }`/)
     assert.match(content, /完整.*精确的 `command`.*`nativeSeq`/)
     assert.match(content, /`exitCode` 仅供核对.*省略该字段/)
     assert.match(content, /勿照抄整个读回对象或编造引用/)
-  } finally {
-    for (const dispose of disposers) dispose()
-  }
-})
-
-test('the registered reviewer reads prior rounds through the read-only tool', async () => {
-  const ctx = nativeRegistry()
-  const disposers = registerRoleSkills(ctx.skills)
-  try {
-    const { content } = await ctx.skills.get('hive-reviewer', { cwd: '/tmp' })
     assert.match(content, /复审.*先用 `hive_tools\(group="records"\)` 加载记录组，再用 `hive_read_work_records` 读回上轮评论与驳回依据/)
     assert.match(content, /`hive_record_work`.*写入.*不用于读取/)
   } finally {

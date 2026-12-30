@@ -4,8 +4,6 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { execFileSync } from 'node:child_process'
-import { fileURLToPath } from 'node:url'
 import { openManagedPollStore } from '../../plugin/dsh-ghost-hive/lib/poll/store.js'
 import { openExecutionStore } from '../../plugin/dsh-ghost-hive/lib/execution-store.js'
 import { openHiveStore } from '../../plugin/dsh-ghost-hive/lib/store.js'
@@ -13,8 +11,6 @@ import { openLifecycleGate } from '../../plugin/dsh-ghost-hive/lib/lifecycle-gat
 import { openAutomationStore, AutomationStoreError } from '../../plugin/dsh-ghost-hive/lib/automation/store.js'
 import { createAutomationService, AUTOMATION_NOTICE_PREFIX, AUTOMATION_SOURCE_KIND } from '../../plugin/dsh-ghost-hive/lib/automation/event-service.js'
 import { setupFixture, createNativeHost, bootPlugin, applyFakeGhEnv, waitFor, REF } from './helpers.mjs'
-
-const PLUGIN_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../plugin/dsh-ghost-hive')
 
 function makeLocalService(fx, nativeHost, extra = {}) {
   const pollStore = openManagedPollStore(path.join(fx.stateDir, 'managed-poll.json'))
@@ -540,24 +536,6 @@ test('多规则共享同一来源变更时匹配目标各自收到一次且不�
     restoreEnv()
     fx.cleanup()
   }
-})
-
-test('离线 npm pack 打包含嵌套 lib/automation 模块', () => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hive-auto-pack-'))
-  try {
-    const cache = path.join(tmp, 'cache')
-    const dest = path.join(tmp, 'dest')
-    fs.mkdirSync(cache, { recursive: true })
-    fs.mkdirSync(dest, { recursive: true })
-    execFileSync('npm', ['pack', '--offline', '--cache', cache, '--pack-destination', dest], {
-      cwd: PLUGIN_DIR, stdio: 'pipe', env: { ...process.env, npm_config_cache: cache, HOME: tmp },
-    })
-    const tgz = fs.readdirSync(dest).find(name => name.endsWith('.tgz'))
-    assert.ok(tgz, 'npm pack 生成 tgz')
-    const entries = execFileSync('tar', ['-tzf', path.join(dest, tgz)], { encoding: 'utf8' })
-    assert.ok(entries.includes('package/lib/automation/store.js'), '包内包含 store.js')
-    assert.ok(entries.includes('package/lib/automation/event-service.js'), '包内包含 event-service.js')
-  } finally { fs.rmSync(tmp, { recursive: true, force: true }) }
 })
 
 test('跨空间隔离与规则台账护栏：无 spaceId 的变更按 poll 目标归属空间匹配，upsert 不复活软删规则也不把 undefined 转成字符串 id', async () => {

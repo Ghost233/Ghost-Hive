@@ -912,6 +912,37 @@ window.__ModuleLoader__.load({
         consult: '咨询负责人',
         consultOpensSession: '打开负责人原生会话',
         consultDraftHint: '在仓库工作区打开新会话并预填 hive_consult_owner 指令，不会自动发送',
+        ownerAsyncTitle: '批量维护与异步交办',
+        'asyncOp_worktree-ignore': '初始化',
+        'asyncOp_account-pin': '固定账号',
+        'asyncOp_check-status': '检查',
+        'asyncOp_delegate-investigation': '调查',
+        'asyncOp_delegate-maintenance': '维护',
+        'asyncCovered': '已覆盖工作树规则',
+        'asyncMissing': '缺少工作树规则',
+        'asyncState_queued': '排队中',
+        'asyncState_waiting-lock': '等候写入',
+        'asyncState_running': '执行中',
+        'asyncState_succeeded': '成功',
+        'asyncState_already-satisfied': '已满足',
+        'asyncState_blocked': '受阻',
+        'asyncState_failed': '失败',
+        'asyncState_paused': '已暂停',
+        'asyncState_revoked': '已撤销',
+        'asyncState_escalated': '待正式交接',
+        'asyncState_recovering': '恢复中',
+        'asyncState_unknown': '待核实',
+        ownerAsyncDesc: '仅处理业务仓。初始化只补齐缺失的工作树忽略规则并单独提交，不推送。',
+        ownerAsyncCheckAll: '后台检查全部仓库',
+        ownerAsyncInitAll: '批量初始化 /.worktree/',
+        ownerAsyncRefresh: '刷新状态',
+        ownerAsyncPause: '暂停',
+        ownerAsyncResume: '恢复',
+        ownerAsyncRevoke: '撤销',
+        ownerAsyncRetryNotify: '补发通知',
+        ownerAsyncEmpty: '暂无异步交办记录',
+        ownerAsyncException: '异步交办异常',
+        ownerAsyncSummary: '总计',
         retry: '重试',
         loadFailed: '加载项目空间失败',
         repoBoundCount: '个仓库',
@@ -1997,6 +2028,37 @@ window.__ModuleLoader__.load({
         consult: 'Consult owner',
         consultOpensSession: 'Opens the owner native session',
         consultDraftHint: 'Opens a new session in the repository workspace with an unsent hive_consult_owner draft',
+        ownerAsyncTitle: 'Batch maintenance & async handoffs',
+        'asyncOp_worktree-ignore': 'Initialize',
+        'asyncOp_account-pin': 'Pin account',
+        'asyncOp_check-status': 'Check',
+        'asyncOp_delegate-investigation': 'Investigate',
+        'asyncOp_delegate-maintenance': 'Maintenance',
+        'asyncCovered': 'Ignore rule present',
+        'asyncMissing': 'Ignore rule missing',
+        'asyncState_queued': 'queued',
+        'asyncState_waiting-lock': 'waiting lock',
+        'asyncState_running': 'running',
+        'asyncState_succeeded': 'succeeded',
+        'asyncState_already-satisfied': 'already satisfied',
+        'asyncState_blocked': 'blocked',
+        'asyncState_failed': 'failed',
+        'asyncState_paused': 'paused',
+        'asyncState_revoked': 'revoked',
+        'asyncState_escalated': 'escalated',
+        'asyncState_recovering': 'recovering',
+        'asyncState_unknown': 'unknown',
+        ownerAsyncDesc: 'Initialize adds missing worktree ignore rules to business repositories in separate local commits. No push.',
+        ownerAsyncCheckAll: 'Check all in background',
+        ownerAsyncInitAll: 'Batch init /.worktree/',
+        ownerAsyncRefresh: 'Refresh',
+        ownerAsyncPause: 'Pause',
+        ownerAsyncResume: 'Resume',
+        ownerAsyncRevoke: 'Revoke',
+        ownerAsyncRetryNotify: 'Retry notice',
+        ownerAsyncEmpty: 'No async handoff records yet',
+        ownerAsyncException: 'Async handoff exception',
+        ownerAsyncSummary: 'Total',
         retry: 'Retry',
         loadFailed: 'Failed to load project spaces',
         repoBoundCount: 'repositories',
@@ -3986,6 +4048,67 @@ window.__ModuleLoader__.load({
         rows.length > 0 && h('ul', { className: 'hive-hint', style: { maxHeight: 240, overflow: 'auto' } }, rows.map(([name, text], i) => h('li', { key: i }, name + ' · ' + text))))
     }
 
+    function OwnerAsyncPanel({ t, space, callRemote }) {
+      const [data, setData] = useState(null)
+      const [busy, setBusy] = useState(false)
+      const [error, setError] = useState(null)
+      const load = useCallback(async () => {
+        try {
+          const next = await callRemote('ownerTasks', { filter: { spaceId: space.id, limit: 200 } })
+          setData(next); setError(null)
+        } catch (err) { setError(err.message) }
+      }, [callRemote, space.id])
+      useEffect(() => { load() }, [load])
+      const submitBatch = async operation => {
+        setBusy(true); setError(null)
+        try {
+          await callRemote('submitOwnerTask', { input: { spaceId: space.id, operation, repositories: repos.map(repo => repo.workspaceId), requestId: crypto.randomUUID() } })
+          await load()
+        } catch (err) { setError(err.message) }
+        finally { setBusy(false) }
+      }
+      const act = async (action, target) => {
+        setBusy(true); setError(null)
+        try {
+          await callRemote('ownerTaskAction', { input: { spaceId: space.id, action, ...target } })
+          await load()
+        } catch (err) { setError(err.message) }
+        finally { setBusy(false) }
+      }
+      const repos = space.multiRepoMode ? (space.businessRepos ?? []) : repoListOf(space)
+      const items = data?.items ?? []
+      const counts = data?.counts ?? {}
+      const active = items.some(item => ['queued', 'waiting-lock', 'running', 'recovering'].includes(item.status))
+      useEffect(() => {
+        if (!active || busy || error) return
+        const timer = setTimeout(load, 2000)
+        return () => clearTimeout(timer)
+      }, [data, active, busy, error, load])
+      return repos.length > 0 && h('section', { className: 'hive-card', 'data-hive-owner-async': space.id },
+        h('div', { className: 'hive-card-head' },
+          h('div', null,
+            h('h2', { className: 'hive-card-title' }, t('ownerAsyncTitle')),
+            h('p', { className: 'hive-card-desc' }, t('ownerAsyncDesc'))),
+          h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap' } },
+            h('button', { type: 'button', className: 'hive-btn', disabled: busy, onClick: () => submitBatch('check-status') }, t('ownerAsyncCheckAll')),
+            h('button', { type: 'button', className: 'hive-btn', disabled: busy, onClick: () => submitBatch('worktree-ignore') }, t('ownerAsyncInitAll')),
+            h('button', { type: 'button', className: 'hive-btn', disabled: busy, onClick: load }, t('ownerAsyncRefresh')))),
+        error ? h('p', { className: 'hive-notice', role: 'alert' }, error) : null,
+        data ? h('p', { className: 'hive-hint', role: 'status' }, data.summary || `${t('ownerAsyncSummary')}: ${counts.total ?? 0}`) : null,
+        items.length === 0 ? h('p', { className: 'hive-hint' }, t('ownerAsyncEmpty')) : h('ul', { className: 'hive-hint', style: { maxHeight: 240, overflow: 'auto', margin: '6px 0 0', paddingLeft: 18 } },
+          items.map(item => h('li', { key: item.taskId, style: { marginBottom: 4 } },
+            h('span', { className: 'hive-mono' }, `${item.displayName ?? item.repoKey} · ${t('asyncOp_' + item.operation)} · ${t('asyncState_' + item.status)}`),
+            item.verification?.commit ? h('span', null, ` · ${item.verification.commit.slice(0, 10)}`) : null,
+            item.verification?.checkOnly ? h('span', null, ' · ' + t(item.verification.ignoreActive ? 'asyncCovered' : 'asyncMissing'), item.verification.accountFixed == null ? '' : ' · ' + t(item.verification.accountFixed ? 'pinReady' : 'pinNeeded')) : null,
+            item.queueReason ? h('span', null, ` · ${item.queueReason}`) : null,
+            item.reason ? h('span', null, ` · ${item.reason}`) : null,
+            ' ',
+            ['queued', 'waiting-lock'].includes(item.status) ? h('button', { type: 'button', className: 'hive-btn', disabled: busy, onClick: () => act('pause', { taskId: item.taskId }) }, t('ownerAsyncPause')) : null,
+            item.status === 'paused' ? h('button', { type: 'button', className: 'hive-btn', disabled: busy, onClick: () => act('resume', { taskId: item.taskId }) }, t('ownerAsyncResume')) : null,
+            ['running', 'queued', 'waiting-lock', 'paused'].includes(item.status) ? h('button', { type: 'button', className: 'hive-btn', disabled: busy, onClick: () => act('revoke', { taskId: item.taskId }) }, t('ownerAsyncRevoke')) : null,
+            item.delivery && ['delivery-failed', 'delivery-unknown'].includes(item.delivery.status) ? h('button', { type: 'button', className: 'hive-btn', disabled: busy, onClick: () => act('retry-notification', { taskId: item.taskId }) }, t('ownerAsyncRetryNotify')) : null))))
+    }
+
     function SpaceDetail({ t, space, snapshot, callRemote, refresh, notify, openSession, unarchiveSession, startConsult }) {
       const [busy, setBusy] = useState(false)
       const [adding, setAdding] = useState(false)
@@ -4139,6 +4262,7 @@ window.__ModuleLoader__.load({
               onChange: event => run('setRepoDescriptionInitOnBind', { spaceId: space.id, enabled: event.target.checked }, t('savedSpace')).catch(err => setNotice(err.message)) }),
             t('initOnBind'))),
         h(AccountChecks, { key: space.id, t, space, callRemote }),
+        h(OwnerAsyncPanel, { key: space.id + ':async', t, space, callRemote }),
         space.multiRepoMode && !space.coordinationRepo
           ? h(BindWorkspaceForm, { key: space.id + ':coord', t, space, workspaces: snapshot.workspaces, mode: 'coordination', callRemote, onBound: (m, a) => run(m, a, t('savedSpace')) })
           : null,
@@ -4249,7 +4373,7 @@ window.__ModuleLoader__.load({
       'preparation-failed': 'prepTitle', 'seat-held': 'latestSeatHeld', 'seat-released': 'latestSeatReleased', 'issue-closed': 'latestIssueClosed',
       'delivery-accepted': 'latestDeliveryAccepted', 'delivery-observed': 'latestDeliveryObserved',
       'delivery-rejected': 'latestDeliveryRejected', 'delivery-unknown': 'latestDeliveryUnknown',
-      'auto-resend-blocked': 'latestAutoResendBlocked', 'release-duplicate': 'latestReleaseDuplicate',
+      'auto-resend-blocked': 'latestAutoResendBlocked', 'release-duplicate': 'latestReleaseDuplicate', 'owner-task-exception': 'ownerAsyncException',
     }
 
     function formatDuration(ms, t) {
@@ -5643,8 +5767,8 @@ window.__ModuleLoader__.load({
           h('span', { className: `hive-badge ${TONE_CLASS[LANE_TONE[event.lane] ?? 'muted']}` }, t(LANE_LABEL[event.lane] ?? event.lane)),
           h('span', { className: 'hive-badge hive-badge-info' }, t(LATEST_LABEL[event.type] ?? 'latestUnknown')),
           event.current === true ? h('span', { className: 'hive-badge hive-badge-warn' }, t('pendingNow')) : reminderBadgeOf(event.reminder, t),
-          h('span', { className: 'hive-cell-title hive-event-title' }, `#${event.number} ${event.title ?? ''}`),
-          h('button', { type: 'button', className: 'hive-btn', style: { marginLeft: 'auto' }, onClick: () => onLocate(event.issueKey) }, t('locateTask'))),
+          h('span', { className: 'hive-cell-title hive-event-title' }, event.number != null ? `#${event.number} ${event.title ?? ''}` : (event.title ?? event.issueKey ?? '')),
+          event.number != null ? h('button', { type: 'button', className: 'hive-btn', style: { marginLeft: 'auto' }, onClick: () => onLocate(event.issueKey) }, t('locateTask')) : null),
         h('div', { className: 'hive-event-meta' },
           h('span', { className: 'hive-flow-time' }, formatTime(event.at) ?? event.at ?? '—'),
           h('span', { className: 'hive-cell-sub' }, event.issueKey),
@@ -5941,7 +6065,9 @@ window.__ModuleLoader__.load({
             h('details', null, h('summary', null, t('prepCheck')), h('code', null, item.code))))),
         h(UserPendingSection, { t, priority, priorityError, busy: pendingBusy, draftResets: pendingDraftResets, pendingNotice, onAnswer: answerPending, onOpenSession: openSession, onLocate: locateTask }),
         otherPending.map(event =>
-          h('details', { key: event.id, className: 'hive-sec' },
+          event.ownerTask ? h('article', { key: event.id, className: 'hive-card' },
+            h('strong', null, t('ownerAsyncException') + ' · ' + event.issueKey + ' · ' + t('asyncOp_' + event.ownerTask.operation)),
+            h('p', { className: 'hive-hint' }, event.ownerTask.reason)) : h('details', { key: event.id, className: 'hive-sec' },
             h('summary', null, t('fAction') + ' · ' + event.issueKey + ' · ' + (event.title || event.type)),
             h(InboxEventRow, { t, event, onLocate: locateTask, onDecide: decide, onRead: markItemRead, onDiscuss: discussEvent, onOpenSession: openSession, busy }))),
         (inbox?.dependencies ?? []).map(row => h('article', { key: row.issueKey, className: 'hive-card', style: { overflowWrap: 'anywhere' } },

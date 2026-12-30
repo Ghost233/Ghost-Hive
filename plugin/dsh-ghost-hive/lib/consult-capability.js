@@ -13,6 +13,7 @@ export const OWNER_WRITE_CONFIG_ENTRY = Object.freeze({
 
 export const OWNER_READ_ONLY_CONFIG_HINT = [
   'GitHub 账号请在项目空间核对并逐仓固定，或使用 /hive-configure-gh-account。',
+  '已获当前用户授权的标准维护（初始化 /.worktree/、固定账号）或轻量异步交办请使用 hive_owner_task_submit（经 hive_tools handoff 组加载），查询用 hive_owner_task_status。',
   `正式开发使用 ${OWNER_WRITE_CONFIG_ENTRY.formalTakeoverTool}。${OWNER_WRITE_CONFIG_ENTRY.ownerProfileTool} 只修改负责人资料，不改变权限预设（${OWNER_WRITE_CONFIG_ENTRY.permissionSetting}）。`,
   '若仅需方案、风险或审查意见，可直接发起只读咨询。',
 ].join('\n')
@@ -55,6 +56,7 @@ function matchWriteVerbInClause(clause, endedWithQuestion) {
 
   const candidates = [
     /(?:固定|配置|设置|切换|修改).{0,12}(?:GitHub|Git|gh|账号|账户|提交身份)|(?:GitHub|Git|账号|账户|提交身份).{0,8}(?:固定为|设置为|切换到)/i,
+    /(?:初始化.{0,48}(?:工作树|忽略|\.worktree|\.gitignore)|(?:工作树|忽略规则|\/\.worktree\/?|\.gitignore).{0,32}(?:初始化|添加|补上|补充|提交|写入))/i,
     ZH_EXPLICIT_WRITE_RE,
     ZH_SHORT_EDIT_RE,
     ZH_BA_JIANG_EDIT_RE,

@@ -297,6 +297,7 @@ function buildInboxView(service, allIntakes = service.intakeStore?.listTakeovers
     intakes,
     executions,
     suggestions,
+    ownerTasks: typeof service.ownerAsync?.listExceptions === 'function' ? service.ownerAsync.listExceptions(visibleSpaceIds) : [],
     exchanges,
     spaces: visibleSpaces ?? [],
     supervisionEntries: supervisionEntries ?? [],
@@ -521,7 +522,7 @@ function answerContinuationOf(service) {
 export class HiveRemoteService extends TypertRemoteService {
   static inject = ['workspaceRegistry']
 
-  constructor(ctx, { store, workspaceRegistry, intakeStore = null, executionStore = null, worktreeStore = null, capacityService = null, onboardingStore = null, modelSettings = null, supervisionConfig = null, diagnosisConfig = null, reminders = null, eventNotifications = null, supervisionEntries = null, supervision = null, diagnosis = null, inboxReads = null, decisions = null, answerContinuation = null, lifecycleGate = null, candidateStore = null, mainSettleStore = null, executionPrStore = null, reviewStore = null, adjudicationStore = null, mergeStore = null, repoDescriptions = null, discovery = null, startAuthorizationStore = null, managerHandover = null, ownerHandover = null, managerHandoverStore = null, ownerHandoverStore = null, lifecycle = null, canActSpace = null, queueAuthority = null, workRecordStore = null, participationStore = null, exclusiveResourceStore = null, exchange = null, coalesce = null, suggestions = null, scheduling = null }) {
+  constructor(ctx, { store, workspaceRegistry, intakeStore = null, executionStore = null, worktreeStore = null, capacityService = null, onboardingStore = null, modelSettings = null, supervisionConfig = null, diagnosisConfig = null, reminders = null, eventNotifications = null, supervisionEntries = null, supervision = null, diagnosis = null, inboxReads = null, decisions = null, answerContinuation = null, lifecycleGate = null, candidateStore = null, mainSettleStore = null, executionPrStore = null, reviewStore = null, adjudicationStore = null, mergeStore = null, repoDescriptions = null, discovery = null, startAuthorizationStore = null, managerHandover = null, ownerHandover = null, managerHandoverStore = null, ownerHandoverStore = null, lifecycle = null, canActSpace = null, queueAuthority = null, workRecordStore = null, participationStore = null, exclusiveResourceStore = null, exchange = null, coalesce = null, suggestions = null, ownerAsync = null, scheduling = null }) {
     super(ctx, SERVICE_KEY, { namespace: HIVE_REMOTE_NAMESPACE })
     this.managerCoordinator = managerHandover
     this.ownerCoordinator = ownerHandover
@@ -566,6 +567,7 @@ export class HiveRemoteService extends TypertRemoteService {
     this.exchange = exchange
     this.coalesce = coalesce
     this.suggestionService = suggestions
+    this.ownerAsync = ownerAsync
     hiveServiceInstance = this
   }
 
@@ -1457,6 +1459,47 @@ export class HiveRemoteService extends TypertRemoteService {
     } catch (error) { throw toRemoteError(error) }
   }
 
+  /** Read-only view of persisted async owner/maintenance batches and per-repo statuses. */
+  ownerTasks(filter) {
+    try {
+      if (!this.ownerAsync || typeof this.ownerAsync.status !== 'function') {
+        return { checkedAt: new Date().toISOString(), zeroWrite: true, batches: [], items: [], counts: { total: 0, queued: 0, waitingLock: 0, running: 0, succeeded: 0, alreadySatisfied: 0, blocked: 0, failed: 0, unknown: 0, paused: 0, revoked: 0, escalated: 0 }, summary: '异步交办服务未启用。' }
+      }
+      return this.ownerAsync.status(filter ?? {}, { uiAuthorized: true })
+    } catch (error) { throw toRemoteError(error) }
+  }
+
+  /** Submit a user-initiated async batch action from the Web UI. */
+  async submitOwnerTask(input) {
+    try {
+      if (!this.ownerAsync || typeof this.ownerAsync.submit !== 'function') throw new Error('异步交办服务未启用。')
+      const { spaceId, operation, repository, repositories, requestId, action } = input ?? {}
+      if (action !== undefined && action !== 'submit') {
+        throw new Error('Web 批量提交不接受控制动作：' + String(action))
+      }
+      if (!['check-status', 'worktree-ignore'].includes(operation)) {
+        throw new Error('Web 批量提交仅支持 check-status 或 worktree-ignore：' + String(operation))
+      }
+      const payload = { spaceId, operation }
+      if (repository !== undefined) payload.repository = repository
+      if (repositories !== undefined) payload.repositories = repositories
+      if (requestId !== undefined) payload.requestId = requestId
+      return await this.ownerAsync.submit(payload, { uiAuthorized: true })
+    } catch (error) { throw toRemoteError(error) }
+  }
+
+  /** Control an existing async owner task (pause, resume, revoke, retry-notification, escalate). */
+  async ownerTaskAction(input) {
+    try {
+      if (!this.ownerAsync || typeof this.ownerAsync.submit !== 'function') throw new Error('异步交办服务未启用。')
+      const { action, spaceId, batchId, taskId, requestId, reason } = input ?? {}
+      if (!['pause', 'resume', 'revoke', 'retry-notification', 'escalate'].includes(action)) {
+        throw new Error('不支持的异步交办动作：' + String(action))
+      }
+      return await this.ownerAsync.submit({ action, spaceId, batchId, taskId, requestId, reason }, { uiAuthorized: true })
+    } catch (error) { throw toRemoteError(error) }
+  }
+
   /** Read-only by default. Only a confirmed Web setup can write to a bound repository. */
   async repositoryAccount(input, signal) {
     try {
@@ -2034,7 +2077,7 @@ export class HiveRemoteService extends TypertRemoteService {
   }
 }
 
-const REMOTE_EXPORTS = ['inspectionHistory', 'inspectionSession', 'inspectionTargets', 'inspectionSetTargetPaused', 'inspectionCheckNow', 'snapshot', 'inspectWorkspace', 'repositoryAccount', 'branches', 'createSpace', 'updateSpace', 'managerChat', 'newManagerChat', 'managerHandoverStatus', 'managerHandover', 'managerConfigure', 'managerBrief', 'managerOldSession', 'managerResultArrive', 'managerResults', 'managerResultDeliver', 'managerRecover', 'managerRecoverSession', 'managerRecoveryStatus', 'ownerHandoverStatus', 'ownerHandover', 'ownerConfigure', 'ownerBrief', 'ownerOldSession', 'ownerConsultations', 'ownerRecover', 'ownerRecoverSession', 'ownerRecoveryStatus', 'deleteSpace', 'enableMultiRepo', 'bindWorkspace', 'setRepoDescriptionInitOnBind', 'updateRepository', 'board', 'capacity', 'setCapacityDefault', 'setCapacityOverride', 'setReviewCapacityDefault', 'setReviewCapacityOverride', 'setCapacityPaused', 'schedulingStatus', 'changeScheduling', 'stopIssue', 'continueIssue', 'taskDetail', 'adjustTaskPriority', 'inbox', 'suggestions', 'inboxPriority', 'inboxAnswerPending', 'reminderRules', 'saveReminderRule', 'setReminderRuleEnabled', 'deleteReminderRule', 'eventNotificationRules', 'saveEventNotificationRule', 'setEventNotificationRuleEnabled', 'deleteEventNotificationRule', 'handoff', 'inboxRetryPreparation', 'inboxDecide', 'inboxMarkRead', 'onboarding', 'setServiceModel', 'completeOnboarding', 'skipOnboarding', 'capabilities', 'markInboxRead', 'actionAuthorization']
+const REMOTE_EXPORTS = ['inspectionHistory', 'inspectionSession', 'inspectionTargets', 'inspectionSetTargetPaused', 'inspectionCheckNow', 'snapshot', 'inspectWorkspace', 'repositoryAccount', 'branches', 'createSpace', 'updateSpace', 'managerChat', 'newManagerChat', 'managerHandoverStatus', 'managerHandover', 'managerConfigure', 'managerBrief', 'managerOldSession', 'managerResultArrive', 'managerResults', 'managerResultDeliver', 'managerRecover', 'managerRecoverSession', 'managerRecoveryStatus', 'ownerHandoverStatus', 'ownerHandover', 'ownerConfigure', 'ownerBrief', 'ownerOldSession', 'ownerConsultations', 'ownerRecover', 'ownerRecoverSession', 'ownerRecoveryStatus', 'deleteSpace', 'enableMultiRepo', 'bindWorkspace', 'setRepoDescriptionInitOnBind', 'updateRepository', 'board', 'capacity', 'setCapacityDefault', 'setCapacityOverride', 'setReviewCapacityDefault', 'setReviewCapacityOverride', 'setCapacityPaused', 'schedulingStatus', 'changeScheduling', 'stopIssue', 'continueIssue', 'taskDetail', 'adjustTaskPriority', 'inbox', 'suggestions', 'inboxPriority', 'inboxAnswerPending', 'reminderRules', 'saveReminderRule', 'setReminderRuleEnabled', 'deleteReminderRule', 'eventNotificationRules', 'saveEventNotificationRule', 'setEventNotificationRuleEnabled', 'deleteEventNotificationRule', 'handoff', 'inboxRetryPreparation', 'inboxDecide', 'inboxMarkRead', 'onboarding', 'setServiceModel', 'completeOnboarding', 'skipOnboarding', 'capabilities', 'markInboxRead', 'actionAuthorization', 'ownerTasks', 'submitOwnerTask', 'ownerTaskAction']
 for (const method of REMOTE_EXPORTS) {
   Remote({ name: method })(HiveRemoteService.prototype[method], {
     name: method,
@@ -2044,6 +2087,6 @@ for (const method of REMOTE_EXPORTS) {
   })
 }
 
-export function registerHiveRemote(ctx, { store, workspaceRegistry, intakeStore = null, executionStore = null, worktreeStore = null, capacityService = null, onboardingStore = null, modelSettings = null, supervisionConfig = null, diagnosisConfig = null, reminders = null, eventNotifications = null, supervisionEntries = null, supervision = null, diagnosis = null, inboxReads = null, decisions = null, answerContinuation = null, lifecycleGate = null, candidateStore = null, mainSettleStore = null, executionPrStore = null, reviewStore = null, adjudicationStore = null, mergeStore = null, repoDescriptions = null, discovery = null, startAuthorizationStore = null, managerHandover = null, ownerHandover = null, managerHandoverStore = null, ownerHandoverStore = null, lifecycle = null, canActSpace = null, queueAuthority = null, workRecordStore = null, participationStore = null, exclusiveResourceStore = null, exchange = null, coalesce = null, suggestions = null, scheduling = null }) {
-  return new HiveRemoteService(ctx, { store, workspaceRegistry, intakeStore, executionStore, worktreeStore, capacityService, onboardingStore, modelSettings, supervisionConfig, diagnosisConfig, reminders, eventNotifications, supervisionEntries, supervision, diagnosis, inboxReads, decisions, answerContinuation, lifecycleGate, candidateStore, mainSettleStore, executionPrStore, reviewStore, adjudicationStore, mergeStore, repoDescriptions, discovery, startAuthorizationStore, managerHandover, ownerHandover, managerHandoverStore, ownerHandoverStore, lifecycle, canActSpace, queueAuthority, workRecordStore, participationStore, exclusiveResourceStore, exchange, coalesce, suggestions, scheduling })
+export function registerHiveRemote(ctx, { store, workspaceRegistry, intakeStore = null, executionStore = null, worktreeStore = null, capacityService = null, onboardingStore = null, modelSettings = null, supervisionConfig = null, diagnosisConfig = null, reminders = null, eventNotifications = null, supervisionEntries = null, supervision = null, diagnosis = null, inboxReads = null, decisions = null, answerContinuation = null, lifecycleGate = null, candidateStore = null, mainSettleStore = null, executionPrStore = null, reviewStore = null, adjudicationStore = null, mergeStore = null, repoDescriptions = null, discovery = null, startAuthorizationStore = null, managerHandover = null, ownerHandover = null, managerHandoverStore = null, ownerHandoverStore = null, lifecycle = null, canActSpace = null, queueAuthority = null, workRecordStore = null, participationStore = null, exclusiveResourceStore = null, exchange = null, coalesce = null, suggestions = null, ownerAsync = null, scheduling = null }) {
+  return new HiveRemoteService(ctx, { store, workspaceRegistry, intakeStore, executionStore, worktreeStore, capacityService, onboardingStore, modelSettings, supervisionConfig, diagnosisConfig, reminders, eventNotifications, supervisionEntries, supervision, diagnosis, inboxReads, decisions, answerContinuation, lifecycleGate, candidateStore, mainSettleStore, executionPrStore, reviewStore, adjudicationStore, mergeStore, repoDescriptions, discovery, startAuthorizationStore, managerHandover, ownerHandover, managerHandoverStore, ownerHandoverStore, lifecycle, canActSpace, queueAuthority, workRecordStore, participationStore, exclusiveResourceStore, exchange, coalesce, suggestions, ownerAsync, scheduling })
 }

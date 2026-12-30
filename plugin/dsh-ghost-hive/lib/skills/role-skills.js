@@ -74,7 +74,7 @@ export function registerRoleSkills(skills, { root = SKILLS_ROOT, logger = null, 
 export function installMaintenanceSkills(ctx, { stateDir, logger = null }) {
   const loadSkills = () => [
     ['hive-configure-gh-account', '主管汇总 GitHub 账号检查结果，固定账号仅在对应业务仓按授权办理。'],
-    ['hive-init', '主管只读检查工作树规则，由各仓负责人跟进本仓初始化。'],
+    ['hive-init', '检查工作树规则，按用户明确授权提交单仓或批量后台初始化。'],
   ].map(([name, description]) => {
     const file = path.join(SKILLS_ROOT, name, 'SKILL.md')
     const content = fs.readFileSync(file, 'utf8').replace('{{spacesFile}}', () => JSON.stringify(path.resolve(stateDir, 'spaces.json')))

@@ -4,11 +4,12 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { spawnSync, execFileSync } from 'node:child_process'
+import { loadExecutorSkills } from '../../plugin/dsh-ghost-hive/lib/skills/executor-skills.js'
 import { loadRoleSkills } from '../../plugin/dsh-ghost-hive/lib/skills/role-skills.js'
 
 const PLUGIN = path.resolve('plugin/dsh-ghost-hive')
 
-test('#205 package manifest and offline npm pack include every new nested Skill and module', () => {
+test('offline npm pack includes required modules and loads bundled skills from the archive', () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(PLUGIN, 'package.json'), 'utf8'))
   assert.equal(pkg.name, 'dsh-ghost-hive')
   assert.equal(pkg.private, true)
@@ -32,35 +33,66 @@ test('#205 package manifest and offline npm pack include every new nested Skill 
     assert.equal(packed.status, 0, `offline npm pack failed: ${packed.error?.message ?? ''}\n${packed.stderr}\n${packed.stdout}`)
     const tgz = fs.readdirSync(dest).find(name => name.endsWith('.tgz'))
     assert.ok(tgz, 'npm pack produced a tarball')
-    const list = execFileSync('tar', ['-tzf', path.join(dest, tgz)], { encoding: 'utf8' }).trim().split('\n').map(line => line.replace(/^\.\//, ''))
-    const expected = [
-      'package/package.json',
-      'package/index.js',
-      'package/lib/coordinate.js',
-      'package/lib/consult.js',
-      'package/lib/skills/role-names.js',
-      'package/lib/skills/role-protocol.js',
-      'package/lib/skills/role-skills.js',
-      'package/lib/manager/role-guidance.js',
-      'package/lib/owner/role-guidance.js',
-      'package/lib/owner/repo-note.js',
-      'package/lib/repo/index.js',
-      'package/skills/hive-manager/SKILL.md',
-      'package/skills/hive-configure-gh-account/SKILL.md',
-      'package/skills/hive-init/SKILL.md',
-      'package/skills/hive-init/init.mjs',
-      'package/lib/repository-account.js',
-      'package/skills/hive-repo-owner/SKILL.md',
-      'package/skills/hive-reviewer/SKILL.md',
-      'package/skills/hive-reviewer/references/requirements.md',
-      'package/skills/hive-reviewer/references/code.md',
-    ]
-    for (const entry of expected) assert.ok(list.includes(entry), `offline npm pack missing ${entry}`)
-    // Extract the packed copy and verify its bundled role markdown is complete.
     const unpack = path.join(tmp, 'unpacked')
     fs.mkdirSync(unpack, { recursive: true })
     execFileSync('tar', ['-xzf', path.join(dest, tgz), '-C', unpack])
-    const packedSkills = loadRoleSkills({ root: path.join(unpack, 'package', 'skills') })
+    const root = path.join(unpack, 'package')
+    const required = [
+      'index.js',
+      'lib/automation/event-service.js',
+      'lib/automation/store.js',
+      'lib/clear-data.js',
+      'lib/coalesce/service.js',
+      'lib/consult.js',
+      'lib/coordinate.js',
+      'lib/exchange.js',
+      'lib/execution.js',
+      'lib/intake.js',
+      'lib/manager/role-guidance.js',
+      'lib/owner/arrangement-service.js',
+      'lib/owner/arrangement-store.js',
+      'lib/owner/arrangement.js',
+      'lib/owner/convert.js',
+      'lib/owner/repo-note.js',
+      'lib/owner/role-guidance.js',
+      'lib/owner/split.js',
+      'lib/owner-async.js',
+      'lib/repo/index.js',
+      'lib/repository-account.js',
+      'lib/resume-guidance.js',
+      'lib/skills/executor-protocol.js',
+      'lib/skills/executor-skills.js',
+      'lib/skills/issue-workflow.js',
+      'lib/skills/role-names.js',
+      'lib/skills/role-protocol.js',
+      'lib/skills/role-skills.js',
+      'lib/skills/runtime-skill-installer.js',
+      'lib/suggestions/evidence.js',
+      'lib/suggestions/service.js',
+      'lib/suggestions/store.js',
+      'lib/work-record/plan.js',
+      'package.json',
+      'skills/hive-configure-gh-account/SKILL.md',
+      'skills/hive-executor/SKILL.md',
+      'skills/hive-init/SKILL.md',
+      'skills/hive-init/init.mjs',
+      'skills/hive-manager/SKILL.md',
+      'skills/hive-repo-owner/SKILL.md',
+      'skills/hive-reviewer/SKILL.md',
+      'skills/hive-reviewer/references/code.md',
+      'skills/hive-reviewer/references/requirements.md',
+      'skills/issue-workflow/SKILL.md',
+    ]
+    assert.deepEqual(required.filter(file => !fs.existsSync(path.join(root, file))), [], 'missing files in npm archive')
+    const skills = { root: path.join(root, 'skills') }
+    const executors = loadExecutorSkills(skills)
+    assert.equal(executors.length, 1)
+    const [executor] = executors
+    assert.equal(executor.name, 'hive-executor')
+    assert.equal(path.basename(path.dirname(executor.path)), 'hive-executor')
+    assert.ok(executor.content.length > 1000)
+    assert.equal(executor.content, loadExecutorSkills()[0].content)
+    const packedSkills = loadRoleSkills(skills)
     assert.deepEqual(packedSkills.map(skill => skill.name), ['hive-manager', 'hive-repo-owner', 'hive-reviewer'])
     for (const skill of packedSkills) {
       assert.ok(skill.content.length > 500)

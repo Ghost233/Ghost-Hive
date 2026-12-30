@@ -13,7 +13,7 @@ const tmp = t => { const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hive-owner
 
 function fakeAgent(id, permission = 'read-write') {
   return {
-    id, session: { id, header: { id } }, inbox: [], permission,
+    id, ctx: {}, session: { id, header: { id } }, inbox: [], permission,
     model: { current: null, select(selection) { this.current = structuredClone(selection) }, clear() { this.current = null } },
     inject(message) { this.inbox.push(message) },
   }
