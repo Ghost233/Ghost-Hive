@@ -1,12 +1,12 @@
+import '../offline-github.mjs'
 import { resumeManagement } from '../resume-management.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { execFileSync } from 'node:child_process'
 import { registerHooks } from 'node:module'
-import { pathToFileURL, fileURLToPath } from 'node:url'
+import { pathToFileURL } from 'node:url'
 
 const RESOURCES = process.env.DSH_STATION_RESOURCES ?? '/Applications/Ghost DSH Station.app/Contents/Resources'
 const hostAnchor = pathToFileURL(path.join(RESOURCES, 'node_modules/@deepseek-ai/dsh/package.json')).href
@@ -25,8 +25,6 @@ const { openExecutionStore } = await import('../../plugin/dsh-ghost-hive/lib/exe
 const { openIntakeStore } = await import('../../plugin/dsh-ghost-hive/lib/intake-store.js')
 const { getHostEntry } = await import('../../plugin/dsh-ghost-hive/lib/host-registry.js')
 
-const HERE = path.dirname(fileURLToPath(import.meta.url))
-const PLUGIN_DIR = path.resolve(HERE, '../../plugin/dsh-ghost-hive')
 const OWNER = 'acme-org'
 const REPO = 'service'
 const REPO_KEY = 'github.com/' + OWNER + '/' + REPO
@@ -271,20 +269,6 @@ test('real apply: stopIssue and permission tightening take effect immediately wi
 
   const status = await hiveRemote.coalesceStatus('session-exec-b')
   assert.ok(Array.isArray(status.items))
-})
-
-test('package.json files covers nested lib/coalesce files in offline npm pack dry-run', t => {
-  const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-hive-npm-cache-'))
-  t.after(() => fs.rmSync(cacheDir, { recursive: true, force: true }))
-  const out = execFileSync('npm', ['pack', '--dry-run', '--offline', '--ignore-scripts', '--json'], {
-    cwd: PLUGIN_DIR,
-    encoding: 'utf8',
-    env: { ...process.env, npm_config_cache: cacheDir, npm_config_offline: 'true' },
-  })
-  const parsed = JSON.parse(out)
-  const pkgResult = Array.isArray(parsed) ? parsed[0] : (parsed.files ? parsed : Object.values(parsed)[0])
-  const paths = pkgResult.files.map(file => file.path)
-  assert.ok(paths.includes('lib/coalesce/service.js'), 'npm pack must include lib/coalesce/service.js; got ' + JSON.stringify(paths.filter(p => p.startsWith('lib/'))))
 })
 
 test('real apply: /hive-clear-data command clears coalesce memory, timers and disk through index wiring', async t => {

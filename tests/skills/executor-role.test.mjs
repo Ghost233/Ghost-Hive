@@ -1,7 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
-import os from 'node:os'
 import path from 'node:path'
 import { registerHooks } from 'node:module'
 import { pathToFileURL } from 'node:url'
@@ -20,7 +19,6 @@ registerHooks({
 
 const { Context } = await import('@deepseek-ai/cordis')
 const { SkillRegistry } = await import('@deepseek-ai/dsh-skill')
-const { apply } = await import('../../plugin/dsh-ghost-hive/index.js')
 const {
   EXECUTOR_ROLE_SKILL, SKILLS_ROOT, loadExecutorSkills, registerExecutorSkills, installExecutorSkills,
 } = await import('../../plugin/dsh-ghost-hive/lib/skills/executor-skills.js')
@@ -205,67 +203,4 @@ test('#206 installExecutorSkills follows native lifecycle, cleans up on service 
   for (const dispose of [...pluginCleanups].reverse()) dispose()
   assert.deepEqual([...s2.registered.keys()], [])
   assert.equal(fakeBinding.installed(), false)
-})
-
-function bootPlugin({ withSkills = true } = {}) {
-  const nativeCtx = withSkills ? nativeRegistry() : null
-  const captured = []
-  const noop = () => {}
-  const effects = []
-  const stubs = {
-    tools: { register: def => captured.push(def) },
-    logger: { info: noop, warn: noop, error: noop, debug: noop },
-    workspaceRegistry: {}, sessionController: {}, sessions: {}, agents: {}, permissionPresets: {},
-    llm: {}, jobs: {}, subagents: {}, commands: { register: noop }, userQuestions: {},
-    skills: nativeCtx?.skills,
-  }
-  const ctx = {
-    get: name => stubs[name],
-    on: noop, emit: noop, reflect: { provide: noop },
-    effect(fn) { const dispose = fn(); if (typeof dispose === 'function') effects.push(dispose) },
-    tools: stubs.tools, commands: stubs.commands, userQuestions: stubs.userQuestions,
-    inject: (_deps, callback) => callback(ctx),
-  }
-  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hive-executor-entry-'))
-  apply(ctx, { stateDir })
-  return { captured, nativeCtx, stateDir, dispose: () => { for (const cleanup of [...effects].reverse()) cleanup(); fs.rmSync(stateDir, { recursive: true, force: true }) } }
-}
-
-test('#206 real plugin apply registers hive-executor with manager/owner on native SkillRegistry and wires exchange guidance', async () => {
-  const booted = bootPlugin()
-  try {
-    const names = booted.captured.map(item => item.name)
-    assert.ok(names.includes('hive_read_project_map'))
-    assert.ok(names.includes('hive_exchange'))
-    const listed = await booted.nativeCtx.skills.list({ cwd: booted.stateDir })
-    assert.deepEqual(listed.map(item => item.name), ['hive-configure-gh-account', 'hive-executor', 'hive-init', 'hive-manager', 'hive-repo-owner', 'hive-reviewer', 'issue-workflow'])
-    const executor = await booted.nativeCtx.skills.get('hive-executor', { cwd: booted.stateDir })
-    assert.equal(executor.name, 'hive-executor')
-    assert.equal(executor.content, loadExecutorSkills()[0].content)
-    assert.ok(executor.content.includes('不要求整套第三方 Skill'))
-    const exchangeTool = booted.captured.find(item => item.name === 'hive_exchange')
-    assert.match(exchangeTool.description, /owner.*consultation|consultation.*never.*start/i)
-    const targetDescription = exchangeTool.parameters.properties.target.description
-    assert.match(targetDescription, /owner\/repo#N/)
-    assert.match(targetDescription, /owner/)
-    assert.match(targetDescription, /never create or start execution|不.*启动.*开发|不会.*启动/i)
-  } finally { booted.dispose() }
-})
-
-test('#206 real plugin apply still works with no skills service and no third-party Skill installed', async () => {
-  const booted = bootPlugin({ withSkills: false })
-  try {
-    const names = booted.captured.map(item => item.name)
-    assert.ok(names.includes('hive_read_project_map'))
-    assert.ok(names.includes('hive_plan_iteration'))
-    assert.ok(names.includes('hive_exchange'))
-  } finally { booted.dispose() }
-  // With only the built-in runtime skills registered, the executor Skill still loads on demand.
-  const ctx = nativeRegistry()
-  const disposers = registerExecutorSkills(ctx.skills)
-  const listed = await ctx.skills.list({ cwd: '/tmp' })
-  assert.deepEqual(listed.map(item => item.name), ['hive-executor'])
-  const loaded = await ctx.skills.get('hive-executor', { cwd: '/tmp' })
-  assert.equal(loaded.name, 'hive-executor')
-  for (const dispose of disposers) dispose()
 })

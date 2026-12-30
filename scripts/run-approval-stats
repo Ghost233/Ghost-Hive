@@ -396,7 +396,7 @@ async function main() {
   try {
     // Rewrite the probe package cleanly (the symlink placeholder above is never used).
     for (const name of fs.readdirSync(probeDir)) fs.rmSync(path.join(probeDir, name), { recursive: true, force: true })
-    fs.writeFileSync(path.join(probeDir, 'package.json'), JSON.stringify({ name: '@local/hive-approval-stats-probe', version: '0.1.0', private: true, type: 'module', exports: { '.': './index.mjs', './package.json': './package.json' }, dsh: { bundle: { patch: './cordis.patch.yml' } }, engines: { dsh: '^0.3.0-rc.4 || 0.4.0-alpha.1 || 0.4.0-alpha.2 || 0.4.0-rc.1' } }, null, 2) + '\n')
+    fs.writeFileSync(path.join(probeDir, 'package.json'), JSON.stringify({ name: '@local/hive-approval-stats-probe', version: '0.1.0', private: true, type: 'module', exports: { '.': './index.mjs', './package.json': './package.json' }, dsh: { bundle: { patch: './cordis.patch.yml' } }, engines: { dsh: readJson(path.join(PLUGIN_DIR, 'package.json')).engines.dsh } }, null, 2) + '\n')
     fs.writeFileSync(path.join(probeDir, 'cordis.patch.yml'), ['- insert:', '    - id: hive-approval-stats-probe', "      name: '@local/hive-approval-stats-probe'", '      config: {}', ''].join('\n'))
     fs.writeFileSync(path.join(probeDir, 'index.mjs'), probeSource({ executionModuleUrl: pathToFileURL(path.join(PLUGIN_DIR, 'lib/execution.js')).href, hostRegistryUrl: pathToFileURL(path.join(PLUGIN_DIR, 'lib/host-registry.js')).href }))
 

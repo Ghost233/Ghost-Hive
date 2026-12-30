@@ -403,7 +403,7 @@ function makeDecorator({ decisions = null, managers = null, capacityFull = false
  * @param nowMs current time in ms
  * @param retentionMs history horizon (default 30 days)
  */
-export function buildInboxSnapshot({ intakes = [], executions = [], suggestions = [], exchanges = [], spaces = [], supervisionEntries = [], discovery = null, reminderLedger = null, ruleDeliveries = [], eventDeliveries = [], readLedger = null, alertLedger = null, decisions = null, managerBySpace = null, capacitySnapshot = null, workRecords = [], nowMs = Date.now(), retentionMs = HISTORY_RETENTION_MS } = {}) {
+export function buildInboxSnapshot({ intakes = [], executions = [], suggestions = [], ownerTasks = [], exchanges = [], spaces = [], supervisionEntries = [], discovery = null, reminderLedger = null, ruleDeliveries = [], eventDeliveries = [], readLedger = null, alertLedger = null, decisions = null, managerBySpace = null, capacitySnapshot = null, workRecords = [], nowMs = Date.now(), retentionMs = HISTORY_RETENTION_MS } = {}) {
   const executionByKey = new Map(executions.map(record => [String(record.issueKey), record]))
   const ledger = reminderLedger instanceof Map ? reminderLedger : null
   const managers = managerBySpace instanceof Map ? managerBySpace : null
@@ -525,6 +525,7 @@ export function buildInboxSnapshot({ intakes = [], executions = [], suggestions 
   }))
   const pending = [
     ...suggestionRows,
+    ...(Array.isArray(ownerTasks) ? ownerTasks : []),
     ...projectPendingActions({ intakes, executions }),
     ...projectWorkRecordGaps({ workRecords, intakes }),
     ...projectPendingUserDecisions({ exchanges, intakes, spaces }),
