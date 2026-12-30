@@ -337,15 +337,22 @@ export function createCapacityService(ctx, deps, config = {}) {
     } catch { return null }
   }
   const orderPassed = intake => managerOrderPassed(intake, { intakeStore, reviewStore, executionStore })
+  function isOwnerScopeCancelled(intake) {
+    if (!intake?.parentKey || typeof intakeStore?.listTakeovers !== 'function') return false
+    return intakeStore.listTakeovers().some(item => item
+      && (item.repoKey + '#' + item.number) === intake.parentKey
+      && (item.spaceId ?? null) === (intake.spaceId ?? null)
+      && item.scope?.state === 'cancelled')
+  }
   function startStopReason(intake, verifiedRepair = false) {
     if (!intake) return 'intake-missing'
+    if (intake.scope?.state === 'cancelled' || isOwnerScopeCancelled(intake)) return 'scope-cancelled'
     if (intake.standalone?.initiatedBy?.kind === 'space-manager' && !['accepted', 'observed'].includes(intake.standalone.ownerHandoff?.outcome)) return 'waiting-for-owner-receipt'
     if (intake.queue?.after && !orderPassed(intake)) return 'waiting-for-predecessor'
     if (intake.startIntent?.requested !== true) {
       try { if (!startAuthorizationOf(intake)) return 'no-start-intent' } catch { return 'batch-unverified' }
     }
     if (!verifiedRepair && intake.issueState === 'CLOSED') return 'issue-closed'
-    if (intake.scope?.state === 'cancelled') return 'scope-cancelled'
     if (isSummaryIntake(intake)) return 'summary-only'
     if (intake.hold?.active === true || intake.queue?.hold) return 'start-held'
     return null
@@ -584,6 +591,11 @@ export function createCapacityService(ctx, deps, config = {}) {
   }
 
   function screenResume(entry, intakeRecord, executionRecord, { readOnly = false } = {}) {
+    const effectiveIntake = withOwningPlan(intakeRecord, intakeStore)
+    if (intakeRecord?.scope?.state === 'cancelled' || effectiveIntake?.scope?.state === 'cancelled' || isOwnerScopeCancelled(intakeRecord)) {
+      trackDependencyWait(executionRecord, effectiveIntake, { readOnly: readOnly === true })
+      return { action: 'skip', state: 'scope-cancelled', reason: '工单范围已取消，不再唤醒原执行者' }
+    }
     if (isSummaryIntake(intakeRecord)) {
       return { action: 'skip', state: 'summary-only', reason: '工单已转为纯汇总，不再唤醒原执行者' }
     }
@@ -597,7 +609,6 @@ export function createCapacityService(ctx, deps, config = {}) {
         return { action: 'skip', state: 'standalone-scene-invalid', reason: String(error?.message ?? error).slice(0, 300) }
       }
     }
-    const effectiveIntake = withOwningPlan(intakeRecord, intakeStore)
     const evidence = {
       ...(resumeScreenEvidenceOf(entry, intakeRecord, executionRecord) ?? { headCommit: headCommitOf(executionRecord.worktreePath) }),
     }
@@ -1130,7 +1141,7 @@ export function createCapacityService(ctx, deps, config = {}) {
         const fresh = freshIntakeOf(intake)
         if (!fresh && startAuthorization) return { allowed: false, reason: resume ? 'not-ready' : 'unauthorized' }
         const current = fresh ?? intake
-        if (isSummaryIntake(current) || current?.queue?.ready === false || current?.queue?.hold || current?.hold?.active === true) return { allowed: false, reason: 'not-ready' }
+        if (isSummaryIntake(current) || current?.scope?.state === 'cancelled' || isOwnerScopeCancelled(current) || current?.queue?.ready === false || current?.queue?.hold || current?.hold?.active === true) return { allowed: false, reason: 'not-ready' }
         if (!resume && startAuthorization) {
           const decision = startAuthorization.peek(current)
           if (!decision || decision.effect !== 'allow') return { allowed: false, reason: 'unauthorized' }
@@ -1506,6 +1517,7 @@ export function createCapacityService(ctx, deps, config = {}) {
   }
   function pendingExpansions() {
     return intakeStore.listTakeovers().filter(record => {
+      if (record?.scope?.state === 'cancelled') return false
       const checkpoint = record?.plan?.expansionCheckpoint
       if (!checkpoint || checkpoint.version !== 1 || checkpoint.exhausted === true || checkpoint.phase === 'settled') return false
       if (record.spaceId && !recordSpaceActive(record.spaceId)) return false
@@ -1543,7 +1555,7 @@ export function createCapacityService(ctx, deps, config = {}) {
         // Re-read the checkpoint identity immediately before resuming: a scope
         // adjustment, cancellation or newer takeover must win over old work.
         const current = intakeStore.getTakeover({ repoKey: record.repoKey, number: record.number })
-        if (current?.plan?.expansionCheckpoint?.runId !== record.plan?.expansionCheckpoint?.runId) continue
+        if (!current || current.scope?.state === 'cancelled' || current?.plan?.expansionCheckpoint?.runId !== record.plan?.expansionCheckpoint?.runId) continue
         const result = await resumePendingExpansion({
           intakeStore, listSpaces: () => typeof deps.store?.listSpaces === 'function' ? deps.store.listSpaces() : [],
           rootRecord: current, readIssue: expansionReadIssue, readSubIssuesPage: expansionReadPage,
@@ -1612,7 +1624,7 @@ export function createCapacityService(ctx, deps, config = {}) {
     if (!released && !lifted) return { released: false, lifted: false }
     // Re-check before the backfill tick so a newly verified dependent competes in
     // normal queue order for the freed seat. Seat release alone never qualifies.
-    if (released && hasUsableCompletedDelivery(executionStore.getByIssue(repoKey, issueNumber))) {
+    if (released && intakeStore?.getTakeover?.({ repoKey, number: issueNumber })?.scope?.state !== 'cancelled' && hasUsableCompletedDelivery(executionStore.getByIssue(repoKey, issueNumber))) {
       await recheckDependents([`${repoKey}#${issueNumber}`])
     }
     if (startAuthorization && gateOpen() && !disposed && !settings?.paused()) await preflightStartAuthorization()
@@ -1740,7 +1752,7 @@ export function createCapacityService(ctx, deps, config = {}) {
         // A fast round may already have settled before dispatch returns its session ID.
         if (item.seat === 'released') {
           const record = executionStore.list().find(entry => `${entry.repoKey}#${entry.number}` === item.issueKey)
-          if (!disposed && gateOpen() && hasUsableCompletedDelivery(record)) await recheckDependents([item.issueKey])
+          if (!disposed && gateOpen() && record && intakeStore?.getTakeover?.({ repoKey: record.repoKey, number: record.number })?.scope?.state !== 'cancelled' && hasUsableCompletedDelivery(record)) await recheckDependents([item.issueKey])
           runTick()
           return
         }

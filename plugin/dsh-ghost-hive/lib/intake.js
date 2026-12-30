@@ -1792,7 +1792,7 @@ async function processCompletedRecheck(keys, {
   const spaces = typeof listSpaces === 'function' ? (listSpaces() ?? []) : []
   const seen = new Set()
   for (const record of intakeStore.listTakeovers()) {
-    if (!record?.plan || !Array.isArray(record.plan.items)) continue
+    if (record?.scope?.state === 'cancelled' || !record?.plan || !Array.isArray(record.plan.items)) continue
     const rootKey = `${record.repoKey}#${record.number}`
     if (seen.has(rootKey)) continue
     // Always select affected items from the latest persisted plan at processing time.
@@ -2584,6 +2584,7 @@ export async function resumePendingExpansion({
   env = process.env, ghPath = 'gh', exec = execFileAsync, now = new Date(), expansionRetries = 0,
   policyStore = null, authorizeModel = null,
 }) {
+  if (rootRecord?.scope?.state === 'cancelled') return { found: false, skipped: 'scope-cancelled' }
   const saved = rootRecord?.plan?.expansionCheckpoint
   if (!saved || saved.version !== 1 || saved.phase === 'settled') return { found: false }
   const ref = { host: 'github.com', owner: rootRecord.owner, repo: rootRecord.repo, number: rootRecord.number,
@@ -2620,9 +2621,10 @@ export async function resumePendingExpansion({
   let expectedCheckpoint = saved
   const guard = () => {
     const live = listSpaces().find(item => item.id === space.id)
-    return canExpand(space.id) && live && spaceLifecycleOf(live) === 'active'
+    const current = intakeStore.getTakeover(ref)
+    return current?.scope?.state !== 'cancelled' && canExpand(space.id) && live && spaceLifecycleOf(live) === 'active'
       && repoForKey(live, ref.repoKey)?.workspaceId === rootRepo.workspaceId
-      && sameExpansion(intakeStore.getTakeover(ref)?.plan?.expansionCheckpoint, expectedCheckpoint)
+      && sameExpansion(current?.plan?.expansionCheckpoint, expectedCheckpoint)
   }
   if (!guard()) return { found: false, skipped: 'checkpoint-replaced' }
   checkpoint.phase = 'running'

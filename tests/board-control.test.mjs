@@ -14,6 +14,8 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { openIntakeStore } from '../plugin/dsh-ghost-hive/lib/intake-store.js'
+import { HiveRemoteService } from '../plugin/dsh-ghost-hive/lib/service.js'
 import { openExecutionStore } from '../plugin/dsh-ghost-hive/lib/execution-store.js'
 import { BOARD_CONTINUE_PREFIX, gateStampOf, stopManagedIssue, continueManagedIssue } from '../plugin/dsh-ghost-hive/lib/board-control.js'
 import { syncExecution } from '../plugin/dsh-ghost-hive/lib/execution.js'
@@ -106,6 +108,39 @@ function fakeNative({ events = [], queue = [], cancelImpl = null, promptImpl = n
 const noAgents = { get: () => null }
 const noSubagents = { waitForTreeWork: async () => false }
 const immediate = () => Promise.resolve()
+
+test('formal cancellation stops the managed session, releases its seat and rejects later continue', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hive-cancel-control-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const executionStore = openExecutionStore(path.join(root, 'executions.json'))
+  const intakeStore = openIntakeStore(path.join(root, 'intakes.json'))
+  const remote = { host: 'github.com', owner: 'acme-org', repo: 'service' }
+  const space = { ...spaceOf(), repo: { remote, workspacePath: root, workspaceId: 'ws-7' } }
+  const target = { spaceId: space.id, repoKey: REPO_KEY, number: 7 }
+  intakeStore.takeOver({ space, ref: { ...remote, ...target, key: ISSUE_KEY }, sessionId: 'manager', startRequested: true,
+    issue: { title: 'issue', url: intakeOf().url, state: 'OPEN' } })
+  const record = seedRecord(executionStore, { deliveries: [observedStopDelivery()] })
+  executionStore.update(record.id, next => { next.seats.at(-1).deliveryId = 'd-1' })
+  const agents = { get: id => ({ id, status: 'idle', whenIdle: immediate }) }
+  const native = fakeNative({ events: stoppedHiveTurnEvents() })
+  const service = Object.assign(Object.create(HiveRemoteService.prototype), {
+    executionStore, intakeStore, store: { getSpace: () => space },
+    nativeServices: () => ({ sessionController: native, agents, subagents: noSubagents }),
+  })
+  const first = await service.cancelIssues({ targets: [target], confirmed: true })
+  assert.equal(first.items[0].status, 'blocked')
+  assert.equal(executionStore.getByIssue(REPO_KEY, 7).seats.at(-1).status, 'held')
+  assert.equal(intakeStore.getTakeover(target).scope, undefined)
+  native.list = async () => ({ items: [{ sessionId: 'session-7', running: false, agentAvailable: true, cwd: '/tmp/wt-7' }] })
+  const result = await service.cancelIssues({ targets: [target], confirmed: true })
+  assert.equal(result.items[0].status, 'cancelled', result.items[0].reason)
+  assert.deepEqual(native.calls.cancel, ['session-7', 'session-7'])
+  assert.equal(executionStore.getByIssue(REPO_KEY, 7).seats.at(-1).status, 'released')
+  const resumed = await continueManagedIssue({ ...continueDeps(executionStore, native), intakeStore })
+  assert.equal(resumed.continued, false)
+  assert.equal(native.calls.prompt.length, 0)
+})
+
 
 function continueDeps(store, native, { intake = intakeOf(), settleTimeoutMs = 500, afterSettled = null } = {}) {
   return {
