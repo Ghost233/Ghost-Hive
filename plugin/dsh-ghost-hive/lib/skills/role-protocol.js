@@ -1,7 +1,7 @@
-// Shared, prompt-sized collaboration protocol for Hive's manager and owner roles.
+// Shared, prompt-sized collaboration protocol for Hive roles.
 // It states the routing boundary; it grants no permission and bypasses no gate.
 
-import { MANAGER_ROLE_SKILL, OWNER_ROLE_SKILL } from './role-names.js'
+import { MANAGER_ROLE_SKILL, OWNER_ROLE_SKILL, ROLE_SKILL_NAMES } from './role-names.js'
 
 // Queued sessions cannot rely on a live Skill registry (#232).
 const independentWork = 'DSH 确认接收后，即使排队期间 Hive 暂停或卸载，也无需等待 Hive 或心跳。遵守原角色、权限和审批，先用原生能力完成可独立进行的工作并保留证据。仅将确需协调、扩权或无法核实的部分说明阻塞，正常结束回合。'
@@ -23,9 +23,8 @@ export const ROLE_PROTOCOL = Object.freeze({
 export { MANAGER_ROLE_SKILL, OWNER_ROLE_SKILL }
 
 export function roleSkillPointer(role) {
-  const name = role === 'manager' ? MANAGER_ROLE_SKILL : role === 'owner' ? OWNER_ROLE_SKILL : null
-  if (!name) throw new Error(`unknown Hive role: ${role}`)
-  return `角色 Skill：${name}（按需加载；若宿主未提供该 Skill，仍按此内置职责协议执行，不改变权限或确认门禁）。`
+  if (!Object.hasOwn(ROLE_SKILL_NAMES, role)) throw new Error(`unknown Hive role: ${role}`)
+  return `角色 Skill：${ROLE_SKILL_NAMES[role]}（按需加载；若宿主未提供该 Skill，仍按此内置职责协议执行，不改变权限或确认门禁）。`
 }
 
 export function ownerProtocolLines() {

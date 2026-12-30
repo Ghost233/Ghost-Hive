@@ -21,7 +21,7 @@ async function git(cwd, args) {
   return stdout.trim()
 }
 
-async function makeEntryScene(t, { beforeApply = null } = {}) {
+async function makeEntryScene(t, { beforeApply = null, startRequested = true, promptReceipt = { accepted: true } } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-hive-review-entry-'))
   const repo = path.join(root, 'checkout')
   fs.mkdirSync(repo)
@@ -59,7 +59,7 @@ async function makeEntryScene(t, { beforeApply = null } = {}) {
   const intakeStore = openIntakeStore(path.join(stateDir, 'intakes.json'))
   const ref = { repoKey: 'github.com/acme-org/service', host: 'github.com', owner: 'acme-org', repo: 'service', number: 135 }
   const { record: intake } = intakeStore.takeOver({
-    space, ref, sessionId: 'session-main', startRequested: true,
+    space, ref, sessionId: 'session-main', startRequested,
     issue: { url: 'https://github.com/acme-org/service/issues/135', title: 'M4 auto fix return', state: 'OPEN', labels: [], bodyExcerpt: '审查失败自动送修。', bodyTruncated: false, updatedAt: '2026-12-25T10:00:00.000Z' },
   })
   const executionStore = openExecutionStore(path.join(stateDir, 'executions.json'))
@@ -88,7 +88,7 @@ async function makeEntryScene(t, { beforeApply = null } = {}) {
     async list() { return { items: rows.map(row => ({ ...row })) } },
     async prompt(request) {
       prompts.push({ sessionId: request.sessionId, deliveryId: request.requestId, text: request.content?.[0]?.text ?? '' })
-      return { accepted: true }
+      return promptReceipt
     },
     async events(request) {
       const list = eventsBySession.get(request.address.sessionId) ?? []
@@ -163,12 +163,13 @@ test('the real plugin entry auto-returns a failed registered review round to the
   assert.equal(result.verdict, 'fail')
   assert.equal(result.autoFix.status, 'sent')
   assert.equal(result.autoFix.targetSessionId, 'session-executor')
+  assert.match(submitTool.output.render({}, result)[0].text, /返工投递已确认/)
   assert.equal(result.autoFix.targetSessionId === 'session-reviewer', false, 'reviewer stays independent')
   assert.equal(prompts.length, 1)
   assert.equal(prompts[0].sessionId, 'session-executor')
   assert.equal(prompts[0].deliveryId, result.autoFix.deliveryId)
   assert.match(prompts[0].text, /HIVE-REVIEW-FIX/)
-  assert.match(prompts[0].text, /round=1\/4 repair=1\/3 executor=session-executor/)
+  assert.match(prompts[0].text, /round=1\/3 repair=1\/2 executor=session-executor/)
   const execution = openExecutionStore(path.join(scene.stateDir, 'executions.json')).getById(executionId)
   assert.equal(execution.deliveries.length, 1)
   assert.equal(execution.seats.at(-1).status, 'held')
@@ -176,12 +177,66 @@ test('the real plugin entry auto-returns a failed registered review round to the
   const reopened = openReviewStore(path.join(scene.stateDir, 'reviews.json')).getById(reviewId)
   assert.equal(reopened.status, 'fix-requested')
   assert.equal(reopened.rounds[0].autoFix.status, 'sent')
+  const fixTool = scene.captured.find(item => item.name === 'hive_request_review_fix')
+  const fixArgs = { reviewId, deliveryId: result.autoFix.deliveryId }
+  const replay = await fixTool.execute(fixArgs, { agent: { id: 'session-reviewer' } })
+  assert.equal(replay.resent, false)
+  assert.deepEqual(replay.fixRequest, reopened.rounds[0].fixRequest)
+  const [receipt] = fixTool.output.render(fixArgs, replay)
+  assert.match(receipt.text, /回执 accepted · 稳定键已落定，未重发/)
+  assert.equal(prompts.length, 1)
   // Repeating the same round through the registered entry does not send or start again.
   await assert.rejects(submitTool.execute({ reviewId, axes, findings: [], tests: [] }, { agent: { id: 'session-reviewer' } }))
   assert.equal(prompts.length, 1)
   // A stranger session cannot submit for the reviewer and gets no auto-fix push.
   await assert.rejects(submitTool.execute({ reviewId, axes, findings: [], tests: [] }, { agent: { id: 'session-executor' } }), /不是登记的独立审查者/)
   assert.equal(prompts.length, 1)
+})
+
+test('the submit receipt distinguishes unauthorized, unknown, and rejected real deliveries', async t => {
+  const cases = [
+    { name: 'unauthorized', options: { startRequested: false }, status: 'stopped', attempts: 0, text: /返工未投递，缺少正式授权/ },
+    { name: 'unknown receipt', options: { promptReceipt: {} }, status: 'unknown', attempts: 1, text: /返工投递回执未知/ },
+    { name: 'rejected receipt', options: { promptReceipt: { accepted: false } }, status: 'rejected', attempts: 1, text: /返工投递被拒绝/ },
+  ]
+  for (const scenario of cases) {
+    await t.test(scenario.name, async t => {
+      const { prompts, axes, submitTool, reviewId } = await makeEntryScene(t, scenario.options)
+      const result = await submitTool.execute({
+        reviewId, axes, tests: [],
+        findings: [{ category: 'requirement-omission', summary: '缺少失败路径', evidence: '候选未覆盖失败路径。' }],
+      }, { agent: { id: 'session-reviewer' }, signal: AbortSignal.timeout(30_000) })
+      assert.equal(result.verdict, 'fail')
+      assert.equal(result.autoFix.status, scenario.status)
+      if (scenario.name === 'unauthorized') assert.equal(result.autoFix.reason, 'unauthorized')
+      assert.equal(result.record.rounds[0].fixRequest, null)
+      assert.equal(prompts.length, scenario.attempts)
+      const [{ text }] = submitTool.output.render({}, result)
+      assert.match(text, /审查轮次已登记/)
+      assert.match(text, scenario.text)
+      assert.doesNotMatch(text, /已退回|返工投递已确认/)
+    })
+  }
+})
+
+test('the submit renderer requires receipt evidence on current and legacy rounds', async t => {
+  const { submitTool, reviewId } = await makeEntryScene(t)
+  const cases = [
+    { round: { fixRequest: { status: 'accepted' } }, text: /返工投递已确认/ },
+    { round: { fixRequest: { status: 'observed' } }, text: /返工投递已确认/ },
+    { round: { autoFix: { status: 'received', receipt: 'observed' } }, text: /返工投递已确认/ },
+    { round: { autoFix: { status: 'queued', reason: 'paused' } }, text: /返工已排队.*尚未投递/ },
+    { round: { autoFix: { status: 'sent' } }, outcome: { sent: true }, text: /尚无可确认的返工投递回执/ },
+    { round: { fixAttempts: [{ outcome: 'unknown' }] }, text: /返工投递回执未知/ },
+    { round: {}, outcome: { reason: 'local-trigger-error' }, text: /返工投递失败/ },
+  ]
+  for (const { round, outcome, text } of cases) {
+    const [{ text: receipt }] = submitTool.output.render({}, {
+      record: { id: reviewId, rounds: [{ round: 1, ...round }] },
+      round: { round: 1 }, verdict: 'fail', remainingRepairRounds: 2, autoFixOutcome: outcome,
+    })
+    assert.match(receipt, text)
+  }
 })
 
 test('the real hive_resume_space tool drains a paused space review fix once after restoring the space', async (t) => {

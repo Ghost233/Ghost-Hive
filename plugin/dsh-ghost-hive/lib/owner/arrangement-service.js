@@ -2,7 +2,8 @@
 // already exist in the persisted intake plan; this module only schedules in-repo work.
 import { parseIssueReference } from '../github-issue.js'
 import { findCallerRepos, repoMatchesReference } from '../intake.js'
-import { ArrangementError, createOwnerArrangement, updateOwnerArrangement, evaluateOwnerArrangement as evaluate, buildOwnerSummaryReport, recordExecutorAdvice, applyExecutorAdvice, normalizeArrangementTicket as normalizeTicket } from './arrangement.js'
+import { isNoWorktreeMode, releaseIssueWorktreeWriter } from '../worktree.js'
+import { ArrangementError, createOwnerArrangement, updateOwnerArrangement, evaluateOwnerArrangement as evaluate, buildOwnerSummaryReport, recordExecutorAdvice, applyExecutorAdvice, normalizeArrangementTicket as normalizeTicket, normalizeSharedDeliveryOption } from './arrangement.js'
 
 function iso(now) { return now instanceof Date ? now.toISOString() : (typeof now === 'string' && now ? now : new Date().toISOString()) }
 function parseRef(value) {
@@ -53,10 +54,14 @@ function descendantsOf(context, ref) {
   }
   return plan.items.filter(belongs)
 }
-function specFromItem({ item, raw = {}, existing = null, index = 0, ref, now }) {
+function specFromItem({ item, raw = {}, intakeRecord = null, existing = null, index = 0, ref, now }) {
   const isSummary = item.summary === true || item.role === 'summary'
   const includedRaw = raw.excluded !== undefined ? raw.excluded !== true : raw.exclude !== undefined ? raw.exclude !== true : raw.included !== undefined ? raw.included !== false : raw.include !== undefined ? raw.include !== false : existing ? existing.included : true
   const prerequisites = [...new Set(item.dependencies ?? [])]
+  const noWorktree = isNoWorktreeMode(raw) || isNoWorktreeMode(item) || isNoWorktreeMode(intakeRecord) || existing?.noWorktree === true
+  const sharedDelivery = raw.sharedDelivery !== undefined
+    ? normalizeSharedDeliveryOption(raw.sharedDelivery, { repoKey: item.repoKey, ticketKey: item.key })
+    : existing?.sharedDelivery ?? null
   return {
     key: item.key, repoKey: item.repoKey, title: item.title ?? existing?.title ?? null,
     role: isSummary ? 'summary' : 'child', summary: isSummary, executable: !isSummary,
@@ -73,6 +78,8 @@ function specFromItem({ item, raw = {}, existing = null, index = 0, ref, now }) 
     readyToStart: item.readiness?.readyToStart === undefined ? existing?.readyToStart ?? null : item.readiness.readyToStart === true,
     readinessBlockers: item.readiness?.blockers ?? existing?.readinessBlockers ?? [],
     executableScope: item.executableScope ?? existing?.executableScope ?? null,
+    ...(noWorktree ? { noWorktree: true } : {}),
+    ...(sharedDelivery ? { sharedDelivery } : {}),
     note: raw.note !== undefined ? raw.note : existing?.note ?? null,
     plannedAt: existing?.plannedAt ?? now, updatedAt: now,
   }
@@ -88,9 +95,60 @@ function validateCandidateKey(ref, candidates, arrangementRootKey) {
 function priorityOfRaw(raw) { return raw && raw.priority !== undefined ? raw.priority : undefined }
 function explicitAdjustmentFromRaw(raw) {
   const adjustment = { reference: raw.reference }
-  for (const field of ['after', 'priority', 'hold', 'holdReason', 'kind', 'cancelled', 'excluded', 'exclude', 'included', 'include', 'note']) if (raw[field] !== undefined) adjustment[field] = raw[field]
+  for (const field of ['after', 'priority', 'hold', 'holdReason', 'kind', 'cancelled', 'excluded', 'exclude', 'included', 'include', 'sharedDelivery', 'noWorktree', 'note']) if (raw[field] !== undefined) adjustment[field] = raw[field]
   if (raw.dependsOn !== undefined && adjustment.after === undefined) adjustment.after = raw.dependsOn
   return adjustment
+}
+
+function hasOtherAdjustmentFields(raw) {
+  return ['after', 'dependsOn', 'priority', 'hold', 'holdReason', 'kind', 'cancelled', 'excluded', 'exclude', 'included', 'include', 'sharedDelivery', 'noWorktree'].some(field => raw[field] !== undefined)
+}
+
+function validateSharedSourceWorktree({ worktreeStore, space, repoKey, sharedDelivery }) {
+  if (!sharedDelivery || sharedDelivery.mode !== 'serial' || sharedDelivery.fromIssue === undefined || sharedDelivery.fromIssue === null) return
+  if (!worktreeStore || typeof worktreeStore.getByIssue !== 'function') return
+  const target = worktreeStore.getByIssue(repoKey, sharedDelivery.fromIssue)
+  if (!target) return
+  if (target.spaceId !== space.id || target.repoKey !== repoKey) {
+    throw new ArrangementError('SHARED_WORKTREE_OWNERSHIP_MISMATCH', `共享工作树来源工单 ${repoKey}#${sharedDelivery.fromIssue} 不属于当前空间/仓库。`)
+  }
+  if (target.deliveryIsolation === 'independent') {
+    throw new ArrangementError('SHARED_WORKTREE_INDEPENDENT_DELIVERY', `工单 ${repoKey}#${sharedDelivery.fromIssue} 标记为独立交付，不能作为共享来源。`)
+  }
+  if (sharedDelivery.key && target.sharedDelivery?.key && target.sharedDelivery.key !== sharedDelivery.key) {
+    throw new ArrangementError('SHARED_WORKTREE_DELIVERY_MISMATCH', `工单 ${repoKey}#${sharedDelivery.fromIssue} 属于交付 ${target.sharedDelivery.key}，与 ${sharedDelivery.key} 不一致。`)
+  }
+}
+
+async function releaseArrangedWriters({ releaseRequests, space, repo, existing, intakeStore, executionStore, worktreeStore, exec, note }) {
+  if (releaseRequests.length === 0) return []
+  if (!worktreeStore || typeof worktreeStore.getByIssue !== 'function') {
+    throw new ArrangementError('WORKTREE_STORE_REQUIRED', '释放共享写入锁需要工作树登记存储。')
+  }
+  const outcomes = []
+  for (const request of releaseRequests) {
+    const childRef = request.ref
+    if (!existing.tickets.some(t => t.key === childRef.key)) {
+      throw new ArrangementError('ARRANGEMENT_TICKET_NOT_FOUND', `${childRef.key} 不在本次负责人安排内，不能释放其共享写入锁。`)
+    }
+    const intake = intakeStore?.getTakeover?.({ repoKey: childRef.repoKey, number: childRef.number }) ?? { repoKey: childRef.repoKey, number: childRef.number, spaceId: space.id }
+    if (intake.spaceId && intake.spaceId !== space.id) {
+      throw new ArrangementError('SPACE_ACCESS_DENIED', `工单 ${childRef.key} 不属于当前负责人的空间，拒绝释放写入锁。`)
+    }
+    const outcome = await releaseIssueWorktreeWriter({
+      space,
+      intake,
+      store: worktreeStore,
+      executionStore,
+      exec,
+      reason: request.note ?? note ?? 'owner-release',
+    })
+    if (outcome.released === false && outcome.reason === 'not-writer') {
+      throw new ArrangementError('SHARED_WORKTREE_NOT_WRITER', `工单 ${childRef.key} 不是当前写入方（当前持有者：${outcome.holder}），拒绝释放。`)
+    }
+    outcomes.push({ issueKey: childRef.key, ...outcome })
+  }
+  return outcomes
 }
 function persistPriorityChanges({ intakeStore, tickets, agent, model, now }) {
   const applied = []
@@ -106,12 +164,16 @@ function persistPriorityChanges({ intakeStore, tickets, agent, model, now }) {
 }
 
 export async function executeOwnerArrange({
-  listSpaces, workspaceRegistry, intakeStore, executionStore = null, arrangementStore, reworkStore = null, agent,
+  listSpaces, workspaceRegistry, intakeStore, executionStore = null, arrangementStore, reworkStore = null, worktreeStore = null,
+  canAct = null, exec = undefined, agent,
   reference, tickets = undefined, adjustments = [], policy = undefined, note = null, now = new Date(),
 }) {
   if (!arrangementStore) throw new ArrangementError('ARRANGEMENT_STORE_REQUIRED', '负责人安排存储未接入。')
   const ref = parseRef(reference)
   const { space, repo } = ownerCaller({ listSpaces, workspaceRegistry, agent, ref })
+  if (typeof canAct === 'function' && !canAct(space.id)) {
+    throw new ArrangementError('SPACE_ARRANGE_LIFECYCLE_INACTIVE', 'Hive 或该空间当前已暂停或停用，拒绝修改安排或释放写权。')
+  }
   const nowIso = iso(now)
   const context = findPlanContext(intakeStore, ref)
   if (!context) throw new ArrangementError('ITERATION_NOT_FOUND', `${ref.key} 尚未被 Hive 接管并保存执行计划，无法安排下级任务。`)
@@ -124,8 +186,12 @@ export async function executeOwnerArrange({
   const inputTickets = Array.isArray(tickets) ? tickets : []
   const inputAdjustments = Array.isArray(adjustments) ? adjustments : []
   const priorityUpdates = []
+  const releaseRequests = []
 
   if (!existing) {
+    if (inputTickets.some(raw => raw?.releaseWriter === true) || inputAdjustments.some(raw => raw?.releaseWriter === true)) {
+      throw new ArrangementError('ARRANGEMENT_NOT_FOUND', `${ref.key} 尚无负责人安排，不能释放共享写入锁。`)
+    }
     const selected = Array.isArray(tickets) ? inputTickets : [...candidates.values()].map(item => ({ reference: item.key }))
     if (selected.length === 0) throw new ArrangementError('OWNER_ARRANGE_CHILDREN_REQUIRED', '至少需要一项原计划内的独立下级任务；正式子单先按授权拆分或接管。')
     const seen = new Set()
@@ -138,7 +204,10 @@ export async function executeOwnerArrange({
       seen.add(childRef.key)
       const priority = priorityOfRaw(raw)
       if (priority !== undefined) priorityUpdates.push({ key: childRef.key, priority })
-      return specFromItem({ item: candidates.get(childRef.key), raw, index, ref, now: nowIso })
+      const intakeRecord = intakeStore?.getTakeover?.({ repoKey: childRef.repoKey, number: childRef.number }) ?? null
+      const spec = specFromItem({ item: candidates.get(childRef.key), raw, intakeRecord, index, ref, now: nowIso })
+      validateSharedSourceWorktree({ worktreeStore, space, repoKey: ref.repoKey, sharedDelivery: spec.sharedDelivery })
+      return spec
     })
     const record = createOwnerArrangement({ spaceId: space.id, repoKey: ref.repoKey, rootKey: ref.key, rootTitle: context.target.title ?? repo?.owner?.displayName ?? null, ownerId, ownerSessionId: sessionId, managerSessionId: callerManagerId(intakeStore, ref, context.rootRecord), tickets: specs, policy: policy ?? {}, now: nowIso })
     const saved = arrangementStore.put(record)
@@ -157,8 +226,15 @@ export async function executeOwnerArrange({
     validateCandidateKey(childRef, candidates, ref.key)
     if (childRef.repoKey !== ref.repoKey) throw new ArrangementError('OWNER_ARRANGE_CROSS_REPO_FORBIDDEN', '仓内并行安排只能使用原仓库工单。')
     const found = base.tickets.find(ticket => ticket.key === childRef.key)
-    if (found) { inputAdjustments.push(explicitAdjustmentFromRaw(raw)); if (raw.priority !== undefined) priorityUpdates.push({ key: childRef.key, priority: raw.priority }); continue }
-    const normalized = normalizeTicket(specFromItem({ item: candidates.get(childRef.key), raw, index: base.tickets.length, ref, now: nowIso }), { rootKey: ref.key, repoKey: ref.repoKey, sequence: base.tickets.length, now: nowIso })
+    if (raw.releaseWriter === true) releaseRequests.push({ ref: childRef, note: raw.note ?? null })
+    if (found) {
+      if (hasOtherAdjustmentFields(raw) || raw.releaseWriter !== true) inputAdjustments.push(explicitAdjustmentFromRaw(raw))
+      if (raw.priority !== undefined) priorityUpdates.push({ key: childRef.key, priority: raw.priority })
+      continue
+    }
+    const intakeRecord = intakeStore?.getTakeover?.({ repoKey: childRef.repoKey, number: childRef.number }) ?? null
+    const normalized = normalizeTicket(specFromItem({ item: candidates.get(childRef.key), raw, intakeRecord, index: base.tickets.length, ref, now: nowIso }), { rootKey: ref.key, repoKey: ref.repoKey, sequence: base.tickets.length, now: nowIso })
+    validateSharedSourceWorktree({ worktreeStore, space, repoKey: ref.repoKey, sharedDelivery: normalized.sharedDelivery })
     base.tickets.push(normalized); added.push(normalized.key)
     if (raw.priority !== undefined) priorityUpdates.push({ key: childRef.key, priority: raw.priority })
   }
@@ -168,29 +244,45 @@ export async function executeOwnerArrange({
     const childRef = parseRef(raw.reference)
     if (childRef.key === ref.key) throw new ArrangementError('SUMMARY_NOT_EXECUTABLE', '原单承担汇总，不能调整其执行属性；请调整下级任务。')
     if (!base.tickets.some(ticket => ticket.key === childRef.key)) throw new ArrangementError('ARRANGEMENT_TICKET_NOT_FOUND', `${childRef.key} 不在本次负责人安排内，不能调整。`)
+    if (raw.releaseWriter === true) {
+      releaseRequests.push({ ref: childRef, note: raw.note ?? null })
+      if (!hasOtherAdjustmentFields(raw)) continue
+    }
     if (raw.priority !== undefined) { if (!Number.isFinite(raw.priority)) throw new ArrangementError('ARRANGEMENT_PRIORITY_INVALID', '人工优先级必须是有限数字。'); priorityUpdates.push({ key: childRef.key, priority: raw.priority }) }
-    normalizedAdjustments.push({ ...explicitAdjustmentFromRaw(raw), reference: childRef.key })
+    const intakeRecord = intakeStore?.getTakeover?.({ repoKey: childRef.repoKey, number: childRef.number }) ?? null
+    const adjustment = { ...explicitAdjustmentFromRaw(raw), reference: childRef.key }
+    if (isNoWorktreeMode(intakeRecord)) adjustment.noWorktree = true
+    if (adjustment.sharedDelivery !== undefined) {
+      const normalizedShared = normalizeSharedDeliveryOption(adjustment.sharedDelivery, { repoKey: childRef.repoKey, ticketKey: childRef.key })
+      validateSharedSourceWorktree({ worktreeStore, space, repoKey: ref.repoKey, sharedDelivery: normalizedShared })
+      adjustment.sharedDelivery = normalizedShared
+    }
+    normalizedAdjustments.push(adjustment)
   }
   let updated = updateOwnerArrangement({ arrangement: base, actorSessionId: sessionId, note, adjustments: normalizedAdjustments, policy: policy !== undefined ? policy : null, now: nowIso })
+  const writerReleases = await releaseArrangedWriters({ releaseRequests, space, repo, existing: updated, intakeStore, executionStore, worktreeStore, exec, note })
+  const releasedAny = writerReleases.some(item => item.released === true)
   const policyChanged = policy !== undefined && JSON.stringify(updated.policy) !== JSON.stringify(existing.policy)
-  if (added.length > 0 || policyChanged) {
+  if (added.length > 0 || policyChanged || releasedAny) {
     if (!updated.changed) {
-      updated = { ...updated, revision: existing.revision + 1, updatedAt: nowIso, decisions: [...(updated.decisions ?? []), { id: 'decision-added-' + existing.revision, type: 'owner-arrangement-update', actorSessionId: sessionId, note, added, at: nowIso }] }
+      updated = { ...updated, revision: existing.revision + 1, updatedAt: nowIso, decisions: [...(updated.decisions ?? []), { id: 'decision-added-' + existing.revision, type: releasedAny ? 'shared-writer-release' : 'owner-arrangement-update', actorSessionId: sessionId, note, added, ...(releasedAny ? { writerReleases } : {}), at: nowIso }] }
+    } else if (releasedAny) {
+      updated.decisions = [...(updated.decisions ?? []), { id: 'decision-writer-' + existing.revision, type: 'shared-writer-release', actorSessionId: sessionId, note, writerReleases, at: nowIso }]
     }
   }
   const beforeTickets = new Map(existing.tickets.map(ticket => [ticket.key, ticket]))
   const priorityChanged = updated.tickets.some(ticket => (beforeTickets.get(ticket.key)?.priority ?? ticket.priority) !== ticket.priority)
-  if (!updated.changed && added.length === 0 && !policyChanged && !priorityChanged) {
+  if (!updated.changed && added.length === 0 && !policyChanged && !priorityChanged && !releasedAny) {
     const evaluated = evaluate({ arrangement: existing, intakeStore, executionStore, reworkStore, now: nowIso })
     const report = buildOwnerSummaryReport({ arrangement: existing, evaluation: evaluated, intakeStore, executionStore, reworkStore })
-    return { found: true, created: false, changed: false, reused: true, arrangement: evaluated, report, appliedPriority: [] }
+    return { found: true, created: false, changed: false, reused: true, arrangement: evaluated, report, appliedPriority: [], ...(writerReleases.length ? { writerReleases } : {}) }
   }
   const { changed, ...toSave } = updated
   const saved = arrangementStore.put({ ...toSave, revision: existing.revision + 1, updatedAt: nowIso }, { expectedRevision: existing.revision })
   const appliedPriority = persistPriorityChanges({ intakeStore, tickets: saved.tickets.filter(ticket => priorityUpdates.some(update => update.key === ticket.key && update.priority === ticket.priority)), agent, model, now: nowIso })
   const evaluated = evaluate({ arrangement: saved, intakeStore, executionStore, reworkStore, now: nowIso })
   const report = buildOwnerSummaryReport({ arrangement: saved, evaluation: evaluated, intakeStore, executionStore, reworkStore })
-  return { found: true, created: false, changed: true, reused: false, arrangement: evaluated, report, appliedPriority }
+  return { found: true, created: false, changed: true, reused: false, arrangement: evaluated, report, appliedPriority, ...(writerReleases.length ? { writerReleases } : {}) }
 }
 
 export async function executeOwnerReviewAdvice({
@@ -320,5 +412,8 @@ export function renderOwnerArrangementResult(value) {
   }
   if (report) lines.push(`下级结果 ${report.counts.resultReady}/${report.counts.total} 已具备；整体${report.complete ? '通过汇总' : '尚未完成（不以部分结果替代整体）'}。`)
   if (value.advice) lines.push(`执行者建议 ${value.advice.id}（${value.advice.kind}）· ${value.advice.status === 'pending' ? '待负责人复核' : value.advice.status === 'accepted' ? '负责人已采纳' : '负责人未采纳'}${value.advice.note ? ' · ' + value.advice.note : ''}`)
+  if (Array.isArray(value.writerReleases) && value.writerReleases.length > 0) {
+    for (const rel of value.writerReleases) lines.push(`共享写入锁 ${rel.issueKey}：${rel.released ? '已释放' : '未释放（' + (rel.reason ?? 'unknown') + '）'}`)
+  }
   return lines.join('\n')
 }

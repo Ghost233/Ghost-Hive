@@ -105,9 +105,12 @@ export async function readIssueSnapshot({ exec, env, ghPath = 'gh', repoPath, or
       createdAt: typeof comment.created_at === 'string' ? comment.created_at : null,
     }
   })
+  const assignees = Array.isArray(issue.assignees) ? issue.assignees.map(item => typeof item?.login === 'string' && item.login ? item.login : null).filter(Boolean) : []
+  const stateReason = typeof issue.state_reason === 'string' && issue.state_reason.trim() ? issue.state_reason.trim().toUpperCase().replace(/\s+/g, '_') : null
   return {
     number: issue.number, url: targetHtmlUrl(issue.html_url, ref), state: typeof issue.state === 'string' ? issue.state : null,
     title: typeof issue.title === 'string' ? issue.title : null, locked: issue.locked, comments,
+    assignees, stateReason,
   }
 }
 
@@ -145,6 +148,39 @@ export async function postIssueComment({ exec, env, ghPath = 'gh', repoPath, ori
       if (target) return target
     }
     throw new WorkRecordGitHubError('receipt-missing', '写入命令返回但没有可核实的目标 Issue 评论地址；须读回核实。')
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true })
+  }
+}
+
+/** Update an existing issue comment body by numeric ID through a mode-0600 JSON payload. */
+export async function updateIssueComment({ exec, env, ghPath = 'gh', repoPath, originUrl = null, ref, cleanEnv, commentId, markdown, signal = null }) {
+  const id = Number(commentId)
+  if (!Number.isSafeInteger(id) || id <= 0) {
+    throw new WorkRecordGitHubError('INVALID_COMMENT_ID', '更新评论需要有效的正整数评论 ID。', { transient: false })
+  }
+  const routeEnv = cleanEnv ?? await cleanEnvFor({ exec, env, repoPath, originUrl, ref })
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ghost-hive-issue-plan-'))
+  try {
+    const payloadFile = path.join(tempDir, 'comment.json')
+    fs.writeFileSync(payloadFile, JSON.stringify({ body: markdown }), { mode: 0o600 })
+    let response
+    try {
+      response = await exec(
+        ghPath,
+        ['api', '--method', 'PATCH', '--hostname', ref.host, '--input', payloadFile, 'repos/' + ref.owner + '/' + ref.repo + '/issues/comments/' + id],
+        { env: routeEnv, timeout: 15_000, maxBuffer: 2 * 1024 * 1024, ...(signal ? { signal } : {}) },
+      )
+    } catch (error) {
+      const exit = Number.isInteger(error?.code) ? '（退出码 ' + error.code + '）' : ''
+      throw new WorkRecordGitHubError('write-failed', '更新评论命令失败' + exit + '；是否落库尚不明确，须读回核实。')
+    }
+    const parsed = parseJson(String(response?.stdout ?? ''), 'receipt-missing', '更新评论返回结果不是有效 JSON；须读回核实。')
+    const target = targetCommentUrl(parsed?.html_url, ref)
+    if (!target || (parsed?.id !== undefined && Number(parsed.id) !== id)) {
+      throw new WorkRecordGitHubError('receipt-missing', '更新评论未返回匹配的评论 ID 或地址；须读回核实。')
+    }
+    return target
   } finally {
     fs.rmSync(tempDir, { recursive: true, force: true })
   }

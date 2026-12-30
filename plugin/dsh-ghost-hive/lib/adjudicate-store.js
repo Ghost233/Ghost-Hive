@@ -12,19 +12,18 @@ export class AdjudicationStoreError extends Error {
 }
 
 /**
- * Q64: after the initial review and three failed repair re-reviews stop the
- * loop, an adjudicator who took no part in the original development or review
- * sorts misjudgment, missed fix, infeasible plan and requirement ambiguity.
- * Misjudgment only records the correction basis; a missed fix returns to the
- * original executor; an infeasible plan goes to the repository owner; an
- * ambiguous requirement goes to the coordinator for the user to decide; and
- * when no conclusion is possible the review stays stopped for the user.
+ * Q23–Q30 (#271): after three consecutive formal review failures (initial
+ * review + two repair re-reviews) stop the loop, an independent read-only
+ * adjudicator rules per item on established / requiredInIssue / blocking and
+ * classifies misjudgment, missed fix, infeasible plan, requirement ambiguity,
+ * resource wait or undecidable.
  */
 export const ADJUDICATION_CONCLUSIONS = Object.freeze([
   'misjudged',
   'missed-fix',
   'infeasible',
   'ambiguous',
+  'resource-wait',
   'undecidable',
 ])
 
@@ -33,6 +32,7 @@ export const ADJUDICATION_STATUS = Object.freeze([
   'concluded',
   'returned',
   'escalated',
+  'waiting',
   'undecidable',
 ])
 
@@ -41,6 +41,7 @@ const STATUS_FOR_CONCLUSION = Object.freeze({
   'missed-fix': 'returned',
   infeasible: 'escalated',
   ambiguous: 'escalated',
+  'resource-wait': 'waiting',
   undecidable: 'undecidable',
 })
 
@@ -106,6 +107,11 @@ function validateItems(items) {
     if (item.findingId !== null && typeof item.findingId !== 'string') invalid('item finding id')
     if (!isNonEmptyString(item.summary)) invalid('item summary')
     if (!isNonEmptyString(item.basis)) invalid('item basis')
+    for (const key of ['established', 'requiredInIssue', 'blocking']) {
+      if (item[key] !== undefined && typeof item[key] !== 'boolean') invalid(`item ${key}`)
+    }
+    if (item.established === false && item.blocking === true) invalid('item non-established blocking')
+    if (item.requiredInIssue === false && item.blocking === true) invalid('item non-required blocking')
   }
 }
 
@@ -222,11 +228,25 @@ export function openAdjudicationStore(filePath) {
       if (!item || !Number.isSafeInteger(item.round) || item.round < 1) throw new AdjudicationStoreError('INVALID_ITEM', `第 ${index + 1} 条证据项缺少有效轮次。`)
       if (!isNonEmptyString(item.summary)) throw new AdjudicationStoreError('INVALID_ITEM', `第 ${index + 1} 条证据项缺少摘要。`)
       if (!isNonEmptyString(item.basis)) throw new AdjudicationStoreError('INVALID_ITEM', `第 ${index + 1} 条证据项缺少裁定依据。`)
+      const ruling = {}
+      for (const key of ['established', 'requiredInIssue', 'blocking']) {
+        if (item[key] !== undefined) {
+          if (typeof item[key] !== 'boolean') throw new AdjudicationStoreError('INVALID_ITEM', `第 ${index + 1} 条证据项的 ${key} 必须是布尔值。`)
+          ruling[key] = item[key]
+        }
+      }
+      if (ruling.established === false && ruling.blocking === true) {
+        throw new AdjudicationStoreError('INVALID_ITEM', `第 ${index + 1} 条证据项判定不成立时不得标记为阻塞。`)
+      }
+      if (ruling.requiredInIssue === false && ruling.blocking === true) {
+        throw new AdjudicationStoreError('INVALID_ITEM', `第 ${index + 1} 条证据项判定非本单必修时不得标记为阻塞。`)
+      }
       return {
         round: item.round,
         findingId: typeof item.findingId === 'string' && item.findingId.trim() !== '' ? item.findingId.trim() : null,
         summary: item.summary.trim(),
         basis: item.basis.trim(),
+        ...ruling,
       }
     })
   }
@@ -249,7 +269,7 @@ export function openAdjudicationStore(filePath) {
       if (!space || !isNonEmptyString(space.id)) throw new AdjudicationStoreError('SPACE_REQUIRED', '缺少空间。')
       if (!review || !isNonEmptyString(review.id)) throw new AdjudicationStoreError('REVIEW_REQUIRED', '缺少审查登记。')
       if (review.spaceId !== space.id) throw new AdjudicationStoreError('SPACE_MISMATCH', '审查登记不属于该空间。')
-      if (review.status !== 'adjudication-required') throw new AdjudicationStoreError('ADJUDICATION_NOT_REQUIRED', `审查状态为 ${review.status}，只有初审与三轮修复复审均未通过、循环停止后才能裁定。`)
+      if (review.status !== 'adjudication-required') throw new AdjudicationStoreError('ADJUDICATION_NOT_REQUIRED', `审查状态为 ${review.status}，只有含初审连续三次正式不通过（初审与两轮修复复审）、循环停止后才能裁定。`)
       if (!adjudicator || !isNonEmptyString(adjudicator.sessionId)) throw new AdjudicationStoreError('ADJUDICATOR_REQUIRED', '必须指定独立裁定者会话。')
       if (adjudicator.sessionId === review.executorSessionId || reviewerLineupOf(review).includes(adjudicator.sessionId)) {
         throw new AdjudicationStoreError('ADJUDICATOR_NOT_INDEPENDENT', '裁定者不能是原执行会话或任何历任/现任审查会话。')

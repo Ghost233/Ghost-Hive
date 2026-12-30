@@ -64,6 +64,12 @@ function validateDocument(document) {
     if (record.issueKey !== issueKey) invalid('issue key mismatch')
     if (!isNonEmptyString(record.dispatchId) || dispatchIds.has(record.dispatchId)) invalid('missing or duplicate dispatch id')
     if (!EXECUTION_STATUS.has(record.status)) invalid('invalid status')
+    if (record.worktreeMode !== undefined && record.worktreeMode !== 'worktree' && record.worktreeMode !== 'no-worktree') invalid('invalid worktree mode')
+    if (record.workKind !== undefined && record.workKind !== null && !['verification', 'investigation', 'code'].includes(record.workKind)) invalid('invalid work kind')
+    if (record.developerSessionIds !== undefined && (!Array.isArray(record.developerSessionIds) || record.developerSessionIds.some(item => !isNonEmptyString(item)))) invalid('invalid developer sessions')
+    if (record.verificationTarget !== undefined && record.verificationTarget !== null && (typeof record.verificationTarget !== 'object' || Array.isArray(record.verificationTarget))) invalid('invalid verification target')
+    if (record.candidateResolution !== undefined && record.candidateResolution !== null && (typeof record.candidateResolution !== 'object' || Array.isArray(record.candidateResolution))) invalid('invalid candidate resolution')
+    if (record.worktreeEscalationReason !== undefined && record.worktreeEscalationReason !== null && !isNonEmptyString(record.worktreeEscalationReason)) invalid('invalid worktree escalation reason')
     if (!Array.isArray(record.seats) || record.seats.length === 0) invalid('missing seats')
     record.seats.forEach(validateSeat)
     const held = record.seats.filter(seat => seat.status === 'held')
@@ -129,6 +135,15 @@ function validateDocument(document) {
         || !isNonEmptyString(wait.kind) || !isNonEmptyString(wait.condition)
         || !isNonEmptyString(wait.sessionId) || !isNonEmptyString(wait.registeredAt)) invalid('invalid registered wait record')
     }
+    if (record.switchCheckpoint !== undefined && record.switchCheckpoint !== null) {
+      const cp = record.switchCheckpoint
+      if (typeof cp !== 'object' || Array.isArray(cp) || typeof cp.active !== 'boolean'
+        || !isNonEmptyString(cp.sessionId) || !isNonEmptyString(cp.switchedAt)
+        || !cp.progress || typeof cp.progress !== 'object' || Array.isArray(cp.progress)
+        || !cp.uncommitted || typeof cp.uncommitted !== 'object' || Array.isArray(cp.uncommitted)
+        || typeof cp.uncommitted.clean !== 'boolean' || !Array.isArray(cp.uncommitted.files)
+        || !cp.nextEntry || typeof cp.nextEntry !== 'object' || Array.isArray(cp.nextEntry)) invalid('invalid switch checkpoint record')
+    }
     const deliveryIds = new Set()
     for (const delivery of record.deliveries) {
       if (!delivery || !isNonEmptyString(delivery.id) || deliveryIds.has(delivery.id)) invalid('missing or duplicate delivery id')
@@ -176,7 +191,10 @@ export function openExecutionStore(filePath, { beforeWrite } = {}) {
   }
 
   return {
-    hasSession(sessionId) { return document.executions.some(item => item.sessionId === sessionId) },
+    hasSession(sessionId, { includeHistory = false } = {}) {
+      return document.executions.some(item => item.sessionId === sessionId
+        || (includeHistory && item.sessions.some(entry => entry.sessionId === sessionId)))
+    },
     list() {
       return structuredClone(document.executions)
     },
@@ -218,7 +236,7 @@ export function openExecutionStore(filePath, { beforeWrite } = {}) {
       if (!slot || slot.status !== 'granted' || !isNonEmptyString(slot.slotId)) {
         throw new ExecutionStoreError('SLOT_REQUIRED', '未取得正式任务名额，不登记执行会话。')
       }
-      if (intake?.role === 'summary' || intake?.executableScope === 'summary' || intake?.summary === true) {
+      if (intake?.role === 'summary' || intake?.kindConversion?.state === 'summary' || intake?.executableScope === 'summary' || intake?.summary === true) {
         throw new ExecutionStoreError('SUMMARY_EXECUTION_FORBIDDEN', '汇总单不建执行者，不能占用执行名额。')
       }
       if (intake?.scope?.state === 'cancelled' || intake?.cancelled === true) {

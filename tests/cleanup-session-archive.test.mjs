@@ -136,6 +136,26 @@ test('a role that is not one of the three Hive work roles never enters candidate
   assert.ok(!plan.candidates.some(item => item.sessionId === 'session-main-1' || item.sessionId === 's-ordinary'))
 })
 
+test('a late resource hold or unknown participant wake preserves an otherwise archivable session', async () => {
+  const scene = baseScene()
+  const resources = []
+  const assignments = []
+  scene.exclusiveResourceStore = { listActive: () => resources }
+  scene.participationStore = { listIssues: () => [{ spaceId: 'space-2', issueKey: 'github.com/c/d#9', assignments }] }
+  const plan = await planSessionArchives(scene)
+  resources.push({ status: 'held', sessionId: 's-exec', spaceId: 'space-2', issueKey: 'github.com/c/d#9', resourceIds: ['android:fixture-private'] })
+  assignments.push({ status: 'cancelled', sessionId: 's-rev', resourceWakeReceipts: { 'wake-1': { status: 'unknown' } } })
+  const result = await archivePlannedSessions({ ...scene, plan })
+  assert.deepEqual(result.archived.map(item => item.sessionId), ['s-adj'])
+  const reasonsBySession = Object.fromEntries(result.preserved.map(item => [item.sessionId, item.reasons.map(r => r.code)]))
+  assert.deepEqual(reasonsBySession['s-exec'], ['SESSION_RESOURCE_HELD'])
+  assert.deepEqual(reasonsBySession['s-rev'], ['SESSION_RESOURCE_RECEIPT_UNKNOWN'])
+  assert.doesNotMatch(JSON.stringify(result), /fixture-private|wake-1/)
+  const foreignPlan = await planSessionArchives({ ...scene, spaceId: 'space-2' })
+  assert.deepEqual(foreignPlan.candidates, [])
+  assert.deepEqual(foreignPlan.excluded, [])
+})
+
 test('re-checks pin, protected ids and activity immediately before native archive and refuses revocation', async () => {
   const scene = baseScene()
   const plan = await planSessionArchives(scene)

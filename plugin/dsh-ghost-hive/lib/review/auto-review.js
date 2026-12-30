@@ -44,7 +44,7 @@ function developerParties(execution) {
 export function createAutoReviewCoordinator({
   store, intakeStore, executionStore, reviewStore, adjudicationStore = null, reviewPool,
   sessionController, liveSessions, workspaceRegistry, setPermission,
-  modelForRole = null, canActInSpace = () => true, deliverBriefing = null,
+  modelForRole = null, canActInSpace = () => true, checkStageReady = null, deliverBriefing = null,
   readRequirements = null, exec = defaultExec, logger = null,
 }) {
   if (!reviewPool || typeof reviewPool.submit !== 'function') throw new Error('自动送审需要审查工作池。')
@@ -332,6 +332,10 @@ export function createAutoReviewCoordinator({
       if (!space || !intake) return { accepted: false, deferred: true, reasonCode: 'review-context-missing', reason: '受审空间或工单登记缺失；保留待审。' }
       const binding = allSpaceRepos(space).find(repo => repositoryKey(repo) === execution.repoKey)
       if (!binding) return { accepted: false, deferred: true, reasonCode: 'repo-binding-missing', reason: '受审仓库未绑定到该空间；保留待审。' }
+      const stageGate = typeof checkStageReady === 'function' ? checkStageReady({ issueKey: execution.issueKey, spaceId: execution.spaceId, stage: 'review' }) : null
+      if (stageGate && stageGate.ready === false) {
+        return { accepted: false, deferred: true, reasonCode: 'REQUIRED_ACCEPTANCE_PENDING', reason: '当前阶段（审查）存在未满足的必要前置检查或产品失败，保留待审。', detail: { stageReadiness: stageGate } }
+      }
       const expectedCommit = entry.candidate?.commit ?? null
       const verification = await inspect(execution)
       if (!verification.ok) {

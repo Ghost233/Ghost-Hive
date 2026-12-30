@@ -4,6 +4,7 @@
 // authorization. Native archiveSession keeps the session log and workspace slot;
 // nothing here deletes session history or stops running activity.
 import { createHash } from 'node:crypto'
+import { hasActiveResourceWait, hasUnknownResourceWakeReceipt, RESOURCE_WAIT_KIND } from './exclusive-resources.js'
 
 export const DEFAULT_SESSION_IDLE_MS = 24 * 60 * 60 * 1000
 const PENDING_DELIVERY = new Set(['requested', 'accepted', 'unknown'])
@@ -31,12 +32,14 @@ export function inspectSessionEvents(events, nowMs) {
   return { ok: true, openTurn: depth > 0, lastTime }
 }
 
-function collectSessionAssociations({ executionStore, reviewStore, adjudicationStore }) {
+const INACTIVE_PARTICIPATION_ARCHIVE = new Set(['released', 'exited', 'left', 'closed', 'completed', 'settled', 'failed', 'cancelled'])
+
+function collectSessionAssociations({ executionStore, reviewStore, adjudicationStore, participationStore = null, exclusiveResourceStore = null }) {
   const sessions = new Map()
   const ensure = (sessionId, spaceId, issueKey) => {
     if (!nonEmpty(sessionId)) return null
     let entry = sessions.get(sessionId)
-    if (!entry) { entry = { sessionId, roles: new Set(), spaces: new Set(), issues: new Set(), execs: [], reviews: [], adjudications: [] }; sessions.set(sessionId, entry) }
+    if (!entry) { entry = { sessionId, roles: new Set(), spaces: new Set(), issues: new Set(), execs: [], reviews: [], adjudications: [], participations: [], resources: [] }; sessions.set(sessionId, entry) }
     if (nonEmpty(spaceId)) entry.spaces.add(spaceId)
     if (nonEmpty(issueKey)) entry.issues.add(issueKey)
     return entry
@@ -78,6 +81,19 @@ function collectSessionAssociations({ executionStore, reviewStore, adjudicationS
       if (entry) entry.adjudications.push(adj)
     }
   }
+  for (const issue of participationStore?.listIssues?.() ?? []) {
+    if (!issue || !Array.isArray(issue.assignments)) continue
+    for (const assignment of issue.assignments) {
+      if (!assignment || !nonEmpty(assignment.sessionId)) continue
+      const entry = sessions.get(assignment.sessionId)
+      if (entry) entry.participations.push(assignment)
+    }
+  }
+  for (const res of exclusiveResourceStore?.listActive?.() ?? []) {
+    if (!res || !nonEmpty(res.sessionId)) continue
+    const entry = sessions.get(res.sessionId)
+    if (entry) entry.resources.push(res)
+  }
   return sessions
 }
 
@@ -87,12 +103,30 @@ function workReasons(entry) {
     if (record.status !== 'settled') reasons.push({ code: 'SESSION_EXECUTION_NOT_SETTLED', detail: `执行登记 ${record.id ?? ''} 状态为 ${record.status}，未全部结束。` })
     if ((record.seats ?? []).some(seat => seat?.status === 'held')) reasons.push({ code: 'SESSION_SEAT_HELD', detail: '会话仍关联持有中的执行名额。' })
     if ((record.deliveries ?? []).some(item => PENDING_DELIVERY.has(item?.status))) reasons.push({ code: 'SESSION_DELIVERY_PENDING', detail: '会话仍有关联的未确认投递。' })
+    if (record.safeWait?.kind === RESOURCE_WAIT_KIND && (record.safeWait.active === true || (record.safeWait.resolvedAt && !record.safeWait.consumedAt))) {
+      reasons.push({ code: 'SESSION_RESOURCE_WAITING', detail: '会话仍关联未消费的独占资源等待。' })
+    }
   }
   for (const review of entry.reviews) {
     if (review.status !== 'passed') reasons.push({ code: 'SESSION_REVIEW_NOT_PASSED', detail: `关联审查 ${review.id ?? ''} 状态为 ${review.status}，相关工作未结束。` })
   }
   for (const adj of entry.adjudications) {
     if (adj.status !== 'concluded') reasons.push({ code: 'SESSION_ADJUDICATION_NOT_CONCLUDED', detail: `关联仲裁 ${adj.id ?? ''} 状态为 ${adj.status}，相关工作未结束。` })
+  }
+  for (const assignment of entry.participations ?? []) {
+    if (hasUnknownResourceWakeReceipt(assignment)) {
+      reasons.push({ code: 'SESSION_RESOURCE_RECEIPT_UNKNOWN', detail: '参与者仍有未确认的独占资源唤醒回执。' })
+    }
+    if (hasActiveResourceWait(assignment)) {
+      reasons.push({ code: 'SESSION_RESOURCE_WAITING', detail: '参与者仍有未消费的独占资源等待。' })
+    }
+    if (nonEmpty(assignment.status) && !INACTIVE_PARTICIPATION_ARCHIVE.has(assignment.status)) {
+      reasons.push({ code: 'SESSION_PARTICIPANT_ACTIVE', detail: `参与者状态为 ${assignment.status}，相关工作未结束。` })
+    }
+  }
+  for (const res of entry.resources ?? []) {
+    if (res.status === 'held') reasons.push({ code: 'SESSION_RESOURCE_HELD', detail: '会话仍持有独占资源。' })
+    else if (res.status === 'waiting') reasons.push({ code: 'SESSION_RESOURCE_WAITING', detail: '会话仍有独占资源排队请求。' })
   }
   return reasons
 }

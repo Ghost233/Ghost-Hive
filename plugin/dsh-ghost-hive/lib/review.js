@@ -11,8 +11,10 @@ import { assertIndependentParticipant } from './review/independence.js'
 import { allSpaceRepos } from './multi-repo.js'
 import { assertReviewContextBound, reviewContextBoundary, reviewerContinuity } from './review/continuity.js'
 import { findRequestEvidence } from './routing/index.js'
-import { resultGuidance } from './skills/role-protocol.js'
+import { resultGuidance, roleSkillPointer } from './skills/role-protocol.js'
+import { adjudicationRepairContext, collectWithdrawnFindings, failedAdjudicationRepair, findReblockedWithdrawnFindings, issueAdjudications } from './adjudicate.js'
 import { executorReentryLines, executorContextBoundaryLines } from './skills/executor-protocol.js'
+import { isArchivedSession } from './reminders.js'
 
 const execFileAsync = promisify(execFile)
 const reviewChains = new Map()
@@ -174,7 +176,7 @@ export async function assertReviewerIndependent({ sessionController, execution, 
 
 const UNUSABLE_REVIEWER_STATES = new Set(['closed', 'archived', 'missing', 'failed', 'error', 'terminated', 'deleted', 'unavailable'])
 
-function allExecutorParties(record, execution) {
+export function allExecutorParties(record, execution) {
   const parties = []
   const add = (sessionId, label) => {
     if (typeof sessionId === 'string' && sessionId !== '') parties.push({ sessionId, label })
@@ -214,7 +216,7 @@ function replacementExtraParties({ record, execution, space = null, intake = nul
 }
 
 /** Check whether the current reviewer is unavailable, closed, deleted, permission-lost or rejected. */
-export async function inspectReviewerAvailability({ record, sessionController, liveSessions = null, getPermission = null }) {
+export async function inspectReviewerAvailability({ record, sessionController, liveSessions = null, getPermission = null, workspaceRegistry = null }) {
   const oldId = record?.reviewer?.sessionId
   if (!oldId) return { unavailable: true, reason: 'missing', detail: '未登记当前审查者会话。' }
   let listed = null
@@ -237,6 +239,9 @@ export async function inspectReviewerAvailability({ record, sessionController, l
     if (row.closed === true || row.available === false || (state && UNUSABLE_REVIEWER_STATES.has(state))) {
       return { unavailable: true, reason: state === 'deleted' ? 'deleted' : 'unavailable', detail: `原审查者 ${oldId} 状态为 ${state ?? 'closed/unavailable'}。` }
     }
+  }
+  if (isArchivedSession(workspaceRegistry, oldId)) {
+    return { unavailable: true, reason: 'unavailable', detail: `原审查者 ${oldId} 已在宿主归档（archivedSessionIds）。` }
   }
   if (liveSessions && typeof liveSessions.get === 'function') {
     const live = liveSessions.get(oldId)
@@ -273,6 +278,7 @@ export async function replaceReviewer({
   reviewStore,
   sessionController,
   liveSessions,
+  workspaceRegistry = null,
   setPermission,
   getPermission = null,
   modelForRole = null,
@@ -311,7 +317,7 @@ export async function replaceReviewer({
         throw new ReviewError('BRIEFING_CANDIDATE_CHANGED', '工作树已偏离登记的审查候选，未接任审查者。')
       }
     }
-    const availability = await inspectReviewerAvailability({ record, sessionController, liveSessions, getPermission })
+    const availability = await inspectReviewerAvailability({ record, sessionController, liveSessions, getPermission, workspaceRegistry })
     if (!availability.unavailable) {
       throw new ReviewError('REVIEWER_STILL_ACTIVE', `${availability.detail} 不能更换健康在任的审查者。`)
     }
@@ -319,6 +325,9 @@ export async function replaceReviewer({
       sessionController, execution, reviewer: nextReviewer,
       extraParties: replacementExtraParties({ record, execution, space, intake, managerSessionIds }),
     })
+    if (isArchivedSession(workspaceRegistry, nextReviewer.sessionId)) {
+      throw new ReviewError('REVIEWER_SESSION_UNAVAILABLE', `接任审查会话已在宿主归档，不能接任：${nextReviewer.sessionId}`)
+    }
     if (!liveSessions || typeof liveSessions.get !== 'function' || typeof setPermission !== 'function') {
       throw new ReviewError('PERMISSION_ENTRY_REQUIRED', '缺少原生只读权限入口，不能安排接任审查者。')
     }
@@ -941,7 +950,8 @@ export async function startIndependentReview({
   if (!requirements || typeof requirements.source !== 'string' || requirements.source.trim() === '' || typeof requirements.title !== 'string' || requirements.title.trim() === '' || typeof requirements.body !== 'string' || requirements.body.trim() === '') {
     throw new ReviewError('REQUIREMENTS_REQUIRED', '独立审查必须携带原始需求（来源、标题与完整正文），不能只凭摘要放行。')
   }
-  const independence = await assertReviewerIndependent({ sessionController, execution, reviewer })
+  const extraParties = issueAdjudications(adjudicationStore, execution).map(item => ({ sessionId: item.adjudicator.sessionId, label: '本单仲裁者' }))
+  const independence = await assertReviewerIndependent({ sessionController, execution, reviewer, extraParties })
 
   const candidate = await readCandidate({ exec, worktreePath: execution.worktreePath })
   assertClean(candidate)
@@ -1007,52 +1017,104 @@ async function collectRereviewEvidence({ exec, record }) {
   const from = previous.candidateCommit
   const entry = [...(record.manualChanges ?? [])].reverse().find(item => item.effect === 'round-advance' && item.toCommit === commit) ?? null
   const diff = await git(exec, record.worktreePath, ['diff', '--name-status', `${from}..${commit}`])
+  const stat = await git(exec, record.worktreePath, ['diff', '--stat', `${from}..${commit}`])
   const log = await git(exec, record.worktreePath, ['log', '--format=%H %s', `${from}..${commit}`])
   const files = diff.ok && diff.stdout.trim() !== ''
     ? diff.stdout.trim().split('\n').filter(Boolean)
     : (entry?.files ?? []).map(file => 'M\t' + file)
+  const changedPaths = [...new Set(
+    diff.ok && diff.stdout.trim() !== ''
+      ? files.flatMap(line => line.split('\t').slice(1).filter(Boolean))
+      : (entry?.files ?? []),
+  )]
+  const diffStat = stat.ok ? stat.stdout.trim() : ''
   const commits = log.ok ? log.stdout.trim().split('\n').filter(Boolean) : []
-  return { previous, from, to: commit, entry, files, commits }
+  return { previous, from, to: commit, entry, files, changedPaths, diffStat, commits, diffReadable: diff.ok }
 }
 
-function rereviewEvidenceLines(evidence, record) {
-  const scope = evidence.entry?.scope ?? null
+function formatFindingLine(finding) {
+  return `  · [${finding.id}] [${finding.category}] ${clipText(finding.summary, 300)}${finding.location ? '（' + finding.location + '）' : ''} — ${clipText(finding.evidence, 300)}`
+}
+
+function rereviewEvidenceLines(evidence, record, { hasTakeover = false, withdrawn = [] } = {}) {
+  const scope = evidence.entry?.scope ?? planReverification({ drift: { head: evidence.to, changedFiles: evidence.changedPaths }, rounds: record.rounds })
+  const findingByKey = new Map()
+  for (const item of record.rounds ?? []) {
+    for (const finding of item.findings ?? []) findingByKey.set(`${item.round}:${finding.id}`, finding)
+  }
+  const diffReadable = evidence.diffReadable !== false
   const lines = [
-    `上次审查候选 ${evidence.from}（第 ${evidence.previous.round} 轮）；执行者提交修复后，当前候选推进到 ${evidence.to}。`,
+    '复审指引入口：直接按本简报独立完成复审，无需等待注册，也不把专项子代理或报告设为提交前提。',
+    `上次审查候选 ${evidence.from}（第 ${evidence.previous.round} 轮）；当前候选推进到 ${evidence.to}（第 ${record.currentCandidate.round} 轮）。`,
+    `增量差异入口（优先）：git diff ${evidence.from}..${evidence.to}（按文件查看：git diff ${evidence.from}..${evidence.to} -- <路径>；查看单版本：git show ${evidence.to}:<路径>）。请先查看真实修复补丁和受影响行为，再决定是否按风险扩大范围。`,
+    ...(!diffReadable
+      ? [`增量差异状态：无法读取 ${evidence.from}..${evidence.to} 的 git diff${evidence.entry?.files?.length ? '（仅保留登记文件范围）' : ''}；无法核对真实修复补丁时请在结论与 uncovered 中如实记录，不得猜测或用基线全量对比代替。`]
+      : evidence.files.length === 0
+        ? [`增量差异状态：${evidence.from}..${evidence.to} 无文件差异记录（可能为空提交或改动已回退）；请核对下方新增提交与受验版本，无法核对真实修复补丁时在结论与 uncovered 中如实记录。`]
+        : []),
     `当前候选执行会话 ${candidateOwnerOf(record)}；只接受该会话在当前候选 ${evidence.to} 上运行的原生测试记录。`,
     '',
     `变更文件（${evidence.from}..${evidence.to}）：`,
   ]
-  if (evidence.files.length === 0) lines.push('（没有文件差异记录）')
-  else evidence.files.forEach(file => lines.push('- ' + file))
+  if (evidence.files.length === 0) {
+    lines.push(diffReadable ? '（无文件差异记录）' : '（无法读取 git diff，未取得文件差异）')
+  } else {
+    evidence.files.forEach(file => lines.push('- ' + file))
+  }
+  if (evidence.diffStat) {
+    lines.push('', '差异统计：', clipText(evidence.diffStat, 1200))
+  }
   if (evidence.commits.length > 0) {
     lines.push('', '新增提交：')
     evidence.commits.forEach(commit => lines.push('- ' + commit))
   }
+  if (record.baseCommit && record.baseCommit !== evidence.from) {
+    lines.push(`补充范围（可选）：原始起点 ${record.baseCommit}；按风险扩大范围时可查看全量变更 git diff --name-status ${record.baseCommit}..${evidence.to}，不代替 ${evidence.from}..${evidence.to} 的增量核对。`)
+  }
   lines.push('', '受影响证据（复验范围）：')
-  const staleTests = scope?.staleTests ?? evidence.previous.tests
-    .filter(test => test.native?.head !== evidence.to)
-    .map(test => ({ round: evidence.previous.round, command: test.command, head: test.native?.head ?? null }))
+  const staleTests = scope?.staleTests ?? []
   if (staleTests.length === 0) {
-    lines.push('- 旧候选上的测试证据全部失效；必须附上当前候选的真实原生测试，不能沿用上轮退出码。')
+    lines.push('- 旧候选上的测试证据全部失效（无旧测试可复用）；必须附上当前候选的真实原生测试，不能沿用上轮退出码。')
   } else {
     lines.push('- 失效测试证据（以下旧候选测试必须在新候选上重新运行并引用原生记录）：')
     staleTests.forEach(test => lines.push(`  · 第 ${test.round} 轮 ${test.command}（运行于 ${test.head ?? '未知候选'}）`))
   }
+  lines.push(`- 最新测试证据入口：调用 hive_read_review（reviewId="${record.id}"）读取当前候选 ${evidence.to} 的 candidateTestRuns（nativeSeq、commandDigest、exitCode）；旧候选测试不得代替当前验证。`)
+  lines.push(`- 工单工作记录入口：提交前先调用 hive_read_work_records（reference="${record.issueKey}"）只读读回上轮评论（含驳回依据）、计划变更与执行记录；若读取失败或受阻，改以 hive_read_review 与本简报保留的历史为准，如实记录未读回部分（可列入 uncovered），不得伪报或猜测。`)
   const touched = scope?.touchedFindings ?? []
   const untouched = scope?.untouchedFindings ?? []
+  const describeScoped = item => {
+    const found = findingByKey.get(`${item.round}:${item.findingId}`)
+    return `  · 第 ${item.round} 轮 [${item.findingId}]${item.location ? ' ' + item.location : ''}${found ? ' — ' + clipText(found.summary, 200) : ''}`
+  }
   if (touched.length > 0) {
     lines.push('- 变更文件涉及的待修复问题（重点核验）：')
-    touched.forEach(item => lines.push(`  · 第 ${item.round} 轮 ${item.findingId} ${item.location || ''}`.trim()))
+    touched.forEach(item => lines.push(describeScoped(item)))
   }
   if (untouched.length > 0) {
     lines.push('- 变更文件之外的待修复问题（仍需核验是否处理或仍存在）：')
-    untouched.forEach(item => lines.push(`  · 第 ${item.round} 轮 ${item.findingId} ${item.location || ''}`.trim()))
+    untouched.forEach(item => lines.push(describeScoped(item)))
   }
   if (evidence.previous.findings.length > 0) {
     lines.push('- 上轮审查问题：')
-    evidence.previous.findings.forEach(finding => lines.push(`  · [${finding.category}] ${finding.summary}${finding.location ? '（' + finding.location + '）' : ''}`))
+    evidence.previous.findings.forEach(finding => lines.push(formatFindingLine(finding)))
   }
+  if (!hasTakeover && record.rounds.length > 1) {
+    lines.push('- 更早轮次历史记录（用于追溯已解决项与先前结论）：')
+    for (const item of record.rounds.slice(0, -1)) {
+      lines.push(`  · 第 ${item.round} 轮 · 候选 ${item.candidateCommit} · 结论 ${item.verdict}`)
+      for (const finding of item.findings ?? []) lines.push('  ' + formatFindingLine(finding))
+      for (const test of item.tests ?? []) lines.push(`    · 原生测试：${clipText(test.command, 200)} · 退出码 ${test.exitCode} · 运行于 ${test.native?.head ?? '未知候选'}`)
+    }
+  }
+  if (withdrawn.length > 0) {
+    lines.push('- 已由仲裁判定不成立、撤销或不阻塞的意见（无实质性新证据 newEvidence 不得重复提出）：')
+    for (const item of withdrawn) {
+      const label = item.summary ?? item.itemSummary ?? item.findingId ?? '（无摘要）'
+      lines.push(`  · 仲裁 ${item.adjudicationId} · 第 ${item.round} 轮${item.findingId ? ' [' + item.findingId + ']' : ''} ${clipText(label, 200)}${item.basis ? ' — ' + clipText(item.basis, 200) : ''}`)
+    }
+  }
+  lines.push('- 复审范围与回归原则：默认核对上轮问题、前后候选差异与修复影响，允许按风险扩大范围或重新组织完整审查。区分已解决的问题与修复引入的新回归（检查受影响行为与既有契约）；已解决或有据驳回/撤销的问题无实质性新证据（newEvidence）不重提，原问题未解决时填 priorFindingId 并附当前候选证据。')
   return lines
 }
 
@@ -1077,7 +1139,7 @@ function takeoverHistoryLines(record) {
     for (const item of record.rounds) {
       lines.push(`- 第 ${item.round} 轮 · 候选 ${item.candidateCommit} · 审查者 ${item.reviewerSessionId} · 结论 ${item.verdict}`)
       for (const finding of item.findings ?? []) {
-        lines.push(`  · [${finding.id}] [${finding.category}] ${clipText(finding.summary, 300)}${finding.location ? '（' + finding.location + '）' : ''} — ${clipText(finding.evidence, 300)}`)
+        lines.push(formatFindingLine(finding))
       }
       for (const test of item.tests ?? []) {
         lines.push(`  · 原生测试：${clipText(test.command, 200)} · 退出码 ${test.exitCode} · 运行于 ${test.native?.head ?? '未知候选'}`)
@@ -1090,28 +1152,53 @@ function takeoverHistoryLines(record) {
   return lines
 }
 
-function reviewInstructionLines(record, evidence) {
+function initialReviewLines(record, workRecordStore) {
+  const records = workRecordStore?.list({ issueKey: record.issueKey, spaceId: record.spaceId }) ?? []
+  const planChanges = records.filter(item => item.status === 'verified' && item.planLinked === true && item.category === 'plan_adjustment' && item.receipt?.url)
+  const plan = records.find(item => item.status === 'verified' && item.kind === 'plan' && item.baseline?.comment?.url)
+  const lines = [
+    `计划调整入口：${record.requirements.source} 的工单评论。只将有确认依据的调整纳入审查范围。`,
+  ]
+  if (plan) lines.push(`最近核实的执行计划：${plan.baseline.comment.url}`)
+  for (const change of planChanges) lines.push(`- 已核实的计划调整记录：${change.receipt.url}`)
+  lines.push(
+    `用 hive_read_review（reviewId=${record.id}）核对本固定候选的原生测试引用和本会话的文件沙箱覆盖。`,
+    '默认用宿主原生 subagent 并行委派需求审查和代码审查，给独立上下文相同的固定候选、工作树、原始需求、已确认调整和可用证据。只有可确认宿主给子会话继承只读权限时才委派。简单变更或无法安全委派时由主审自行核查。',
+    '专项只读核查，仅回报主审。主审补查失败或未完成的委派，核实并按根因合并必修问题，记录驳回理由和证据。必要证据缺失时先求证或说明阻塞。只由登记主审提交一份正式结论，返工沿用已有统一投递。',
+  )
+  return lines
+}
+
+function reviewInstructionLines(record, evidence, repair, { workRecordStore = null, withdrawn = [] } = {}) {
   const { commit, round } = record.currentCandidate
   const takeoverLines = takeoverHistoryLines(record)
   const lines = [
     `[HIVE-REVIEW] 工单 ${record.issueKey}，审查登记 ${record.id}，第 ${round} 轮${evidence ? '（复审）' : ''}。`,
     ...reviewContextBoundary(record),
+    roleSkillPointer('reviewer'),
     `候选 ${commit}，起点 ${record.baseCommit}，分支 ${record.branch}，工作树 ${record.worktreePath}。`,
   ]
   if (takeoverLines.length > 0) {
     lines.push(...takeoverLines, '')
   }
+  if (repair) {
+    lines.push(`独立复核裁定 ${repair.adjudication.id} 要求的定向修复。裁定候选 ${repair.stopped.currentCandidate.commit}；裁定依据：${clipText(repair.adjudication.evidence, 600)}`)
+    for (const item of repair.items) lines.push(`- 第 ${item.round} 轮 [${item.findingId}] ${clipText(item.summary, 300)} — ${clipText(item.basis, 300)}`)
+    lines.push('若上述问题在当前候选仍存在，填写原问题编号 priorFindingId 与当前候选上的证据。', '')
+  }
   if (evidence) {
-    lines.push(...rereviewEvidenceLines(evidence, record), '')
+    lines.push(...rereviewEvidenceLines(evidence, record, { hasTakeover: takeoverLines.length > 0, withdrawn }), '')
   } else {
-    lines.push(`当前候选执行会话 ${candidateOwnerOf(record)}；只接受该会话在已提交候选上运行的原生测试记录。`, '')
+    lines.push(`当前候选执行会话 ${candidateOwnerOf(record)}；只接受该会话在已提交候选上运行的原生测试记录。`, ...initialReviewLines(record, workRecordStore), '')
   }
   lines.push(
     `只依据受验版本 ${commit} 对照原始需求，独立核对 ${REVIEW_AXES.join(', ')}。查看文件时用 git show ${commit}:<路径>，不要依据工作树中未提交或后续提交的内容。`,
     '在权限内只读核实相关仓库与接口契约，保持工作树只读，提交发现和已登记的原生测试证据。通过审查不会授权合入。',
+    '含初审连续三次正式不通过即触发独立只读仲裁；技术故障、无结论、客观阻塞及重复回执不计失败。',
+    '已由仲裁判定为不成立、撤销或不阻塞的意见，无实质性新证据（newEvidence）不得重复作为阻塞项提出。',
     resultGuidance('hive_submit_review_round'),
-    `参数含 reviewId、axes（上述六项各填 {checked, evidence}）、findings（数组项 {category, summary, evidence, location?}，category 取 ${FINDING_CATEGORIES.join('/')}）、tests（数组项引用完整 command 或 commandDigest 与 nativeSeq）。不得猜测缺失的原生证据。`,
-    '先用 hive_submit_review_round 提交真实独立结论。若需要正式合入且已获准写工单评论，提交成功后用 hive_read_work_records 核对本轮，缺审查记录时用 hive_record_work 在本单留档，role=reviewer、kind=review、node=review，填写本轮 reviewId、候选 version、实际结论和依据，evidence 引用可核验的原单链接。不得代签或编造证据，受阻时原样回报。',
+    `参数含 reviewId、axes（上述六项各填 {checked, evidence}）、findings（数组项 {category, summary, evidence, location?, priorFindingId?, newEvidence?}，category 取 ${FINDING_CATEGORIES.join('/')}）、tests（数组项引用完整 command 或 commandDigest 与 nativeSeq）；可选留档参数 scope、uncovered、nextSteps 为字符串数组，basis 为字符串（写采纳/驳回依据并脱敏）。不得猜测缺失的原生证据。`,
+    'hive_submit_review_round 会逐轮自动追加脱敏 Issue 评论（初审、复审含通过），不得再手工复制正式评论。审批待决/被拒或回执未知时不得重试或重复发帖，如实回报状态。事后纠正已核实评论时，用 hive_record_work（必填 reference、title、summary；另带 role=reviewer、kind=note、node=review、原 reviewId 与 round、evidence: [{url, label?}]）追加新评论并保留原文。不得代签或编造证据，受阻时原样回报。',
     evidence
       ? '以命令引用当前候选执行会话在已提交候选上运行的 Bash 测试；退出码由宿主从原生记录核对，重复命令用原生结果事件序号 nativeSeq 区分。'
       : '以命令引用原执行会话在已提交候选上运行的 Bash 测试，重复命令用原生结果事件序号 nativeSeq 区分。',
@@ -1130,7 +1217,7 @@ export function reviewBriefingDeliveryId(reviewId, round, commit, transferCount 
     : `hive-review-${reviewId}-${round}-${commit}`
 }
 
-export async function deliverReviewBriefing({ reviewStore, reviewId, deliver, confirmUnknown = null, exec = execFileAsync }) {
+export async function deliverReviewBriefing({ reviewStore, adjudicationStore = null, workRecordStore = null, reviewId, deliver, confirmUnknown = null, exec = execFileAsync }) {
   return withReviewLock(reviewId, async () => {
     const record = reviewStore.getById(reviewId)
     if (!record || record.status !== 'in-review') {
@@ -1167,7 +1254,11 @@ export async function deliverReviewBriefing({ reviewStore, reviewId, deliver, co
       }
     }
     const evidence = await collectRereviewEvidence({ exec, record })
-    const instruction = reviewInstructionLines(record, evidence).join('\n')
+    const repair = adjudicationRepairContext({ adjudicationStore, reviewStore, review: record })
+    const withdrawn = evidence && adjudicationStore
+      ? collectWithdrawnFindings({ adjudicationStore, reviewStore, spaceId: record.spaceId, issueKey: record.issueKey })
+      : []
+    const instruction = reviewInstructionLines(record, evidence, repair, { workRecordStore, withdrawn }).join('\n')
     if (previous?.outcome !== 'unknown') reviewStore.recordBriefing(reviewId, { commit, round, deliveryId, sessionId, outcome: 'unknown', detail: '已登记投递，等待宿主回执。' })
     const receipt = await deliver({ sessionId, deliveryId, instruction, previousOutcome: previous?.outcome, issueKey: record.issueKey, reviewId, round, spaceId: record.spaceId })
     if (receipt?.sessionId !== sessionId) throw new ReviewError('BRIEFING_WRONG_SESSION', '审查简报回执不属于登记的审查者。')
@@ -1182,11 +1273,12 @@ export async function deliverReviewBriefing({ reviewStore, reviewId, deliver, co
 /**
  * Judge one round. A pass needs all six axes, no findings and at least one
  * native test run that really exited 0 at this candidate; a failure returns the
- * fix instruction for the original executor. The third failed repair re-review
- * stops the loop for T31 adjudication.
+ * fix instruction for the original executor. Three consecutive formal failures
+ * (initial review + two repair re-reviews) stop the loop for adjudication.
  */
 export async function submitReviewRound({
   reviewStore,
+  adjudicationStore = null,
   reviewId,
   reviewerSessionId,
   axes,
@@ -1220,22 +1312,32 @@ export async function submitReviewRound({
     }
     const continuity = assertReviewContextBound({ reviewStore, record, reviewerSessionId })
     const resolvedTests = resolveTests({ record: latestBeforeSubmit, tests, nativeTestRuns })
+    if (adjudicationStore && Array.isArray(findings) && findings.length > 0) {
+      const withdrawn = collectWithdrawnFindings({ adjudicationStore, reviewStore, spaceId: record.spaceId, issueKey: record.issueKey })
+      const reblocked = findReblockedWithdrawnFindings({ findings, withdrawn })
+      if (reblocked.length > 0) {
+        const first = reblocked[0]
+        throw new ReviewError('WITHDRAWN_FINDING_REBLOCK_DENIED', `意见「${first.finding.summary}」已由仲裁 ${first.withdrawn.adjudicationId}${first.withdrawn.findingId ? `（${first.withdrawn.findingId}）` : ''} 判定为不成立或不阻塞；无实质性新证据（newEvidence）不得重复阻塞。`)
+      }
+    }
     const result = reviewStore.submitRound(reviewId, { reviewerSessionId, axes, findings, tests: resolvedTests, skills, changedFiles, deferResult })
     if (result.deferred) return result
-    const fixInstruction = result.release || result.loopStopped ? null : buildFixInstruction(result.record, result.round)
+    const failedReturn = failedAdjudicationRepair({ adjudicationStore, reviewStore, review: result.record })
+    const fixInstruction = result.release || result.loopStopped || failedReturn ? null : buildFixInstruction(result.record, result.round)
     return {
       ...result,
       continuity,
       fixInstruction,
+      ...(failedReturn ? { adjudicationRepair: { adjudicationId: failedReturn.adjudication.id, remainingFindingIds: failedReturn.remaining.map(item => item.findingId) } } : {}),
       remainingRepairRounds: Math.max(0, MAX_REVIEW_ROUNDS - result.round.round),
       adjudication: result.loopStopped
-        ? { required: true, reason: '初审与三轮修复复审仍未通过，循环已停止，等待未参与原开发和审查的独立裁定（T31）。', findings: result.round.findings, tests: result.round.tests }
+        ? { required: true, reason: '含初审连续三次正式不通过（初审与两轮修复复审），循环已停止，等待未参与原开发和审查的独立只读仲裁。', findings: result.round.findings, tests: result.round.tests }
         : null,
     }
   })
   if (!judged.loopStopped || typeof onLoopStopped !== 'function') return judged
   // Automatic handoff runs after the review lock and round persistence: a
-  // temporary native delivery failure leaves the four rounds intact and the
+  // temporary native delivery failure leaves the three rounds intact and the
   // adjudication pending, never rolling back or resetting the review.
   let arranged
   try {
@@ -1256,7 +1358,7 @@ export async function submitReviewRound({
  * recorded as attempts but never settle the round. A stable key that already
  * settled is returned as-is instead of being sent twice.
  */
-export async function requestExecutorFix({ reviewStore, reviewId, deliveryId, deliver, sessionController = null, liveSession = null }) {
+export async function requestExecutorFix({ reviewStore, adjudicationStore = null, reviewId, deliveryId, deliver, sessionController = null, liveSession = null }) {
   return withReviewLock(reviewId, async () => {
     const record = reviewStore.getById(reviewId)
     if (!record) throw new ReviewError('REVIEW_NOT_FOUND', `审查登记不存在：${reviewId}`)
@@ -1270,6 +1372,9 @@ export async function requestExecutorFix({ reviewStore, reviewId, deliveryId, de
     }
     const round = record.rounds.at(-1)
     if (!round) throw new ReviewError('REVIEW_ROUND_MISSING', '没有待修复的审查轮次。')
+    if (failedAdjudicationRepair({ adjudicationStore, reviewStore, review: record })) {
+      throw new ReviewError('ADJUDICATION_REPAIR_HANDOVER_REQUIRED', '独立复审确认本次定向修复仍未解决裁定问题，请由仓库负责人或总管转交。')
+    }
     if (round.fixRequest !== null && round.fixRequest.sessionId === currentExecutorOf(record)) {
       if (round.autoFix && round.autoFix.deliveryId === round.fixRequest.deliveryId) {
         return { record, fixRequest: round.fixRequest, resent: false, auto: true }
@@ -1661,7 +1766,7 @@ export function buildFixInstruction(record, round, { execution = null } = {}) {
       originalUrl: null,
     }))
   }
-  lines.push('', '待修复问题：')
+  lines.push('', '待修复问题：', '按本轮主审确认的清单修复根因，结合证据复验触发场景及同类受影响行为。')
   if (round.findings.length === 0) lines.push('（审查未记录具体问题，但测试证据不足或未通过。）')
   round.findings.forEach((finding, index) => {
     lines.push(`${index + 1}. [${finding.category}] ${finding.summary}`)

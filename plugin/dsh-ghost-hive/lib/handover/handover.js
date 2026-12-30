@@ -7,6 +7,8 @@ import { assertSpaceManagerSession, findCallerRepos } from '../intake.js'
 import { allSpaceRepos, repositoryKey } from '../multi-repo.js'
 import { spaceLifecycleOf } from '../store.js'
 import { reviewerLineupOf } from '../review-store.js'
+import { evaluatePlanSyncReadiness } from '../work-record/delivery-readiness.js'
+import { failedAdjudicationRepair, issueAdjudications } from '../adjudicate.js'
 
 export class HandoverError extends Error {
   constructor(code, message, result = null) {
@@ -112,7 +114,7 @@ async function readOldSessionFacts({ sessionController, sessionId, issueKey, req
   const turns = summarizeTurns(events)
   const queue = Array.isArray(state.queue) ? state.queue : null
   if (queue === null) unknownFields.push('native-queue')
-  const markers = [`[HIVE-DISPATCH issue=${issueKey}`, `[HIVE-REVIEW-FIX issue=${issueKey}`, `[HIVE-HANDOVER issue=${issueKey}`]
+  const markers = [`[HIVE-DISPATCH issue=${issueKey}`, `[HIVE-REVIEW-FIX issue=${issueKey}`, `[HIVE-HANDOVER issue=${issueKey}`, `[HIVE-ADJUDICATION-RETURN issue=${issueKey}`]
   const triggers = events.filter(event => event.type === 'user/message' && (requestIdsOfEvent(event).some(id => requestIds.has(id)) || (Array.isArray(event.data?.content) && event.data.content.some(part => typeof part?.text === 'string' && markers.some(marker => part.text.includes(marker))))))
   const queueA = (queue ?? []).some(item => requestIds.has(item?.rpcId))
   let activeA = queueA
@@ -180,7 +182,7 @@ function verifyWorktree({ record, worktreeStore }) {
   }
 }
 
-export async function verifyHandoverScene({ record, intake, worktreeStore = null, reviewStore = null, sessionController, checkIssueFresh = null, abort }) {
+export async function verifyHandoverScene({ record, intake, worktreeStore = null, reviewStore = null, adjudications = [], sessionController, checkIssueFresh = null, abort }) {
   const issueKey = record.issueKey
   const worktree = verifyWorktree({ record, worktreeStore })
   const branch = { expected: record.branch ?? null, actual: worktree.git?.branch ?? null, matches: Boolean(record.branch && worktree.git?.branch === record.branch) }
@@ -224,6 +226,9 @@ export async function verifyHandoverScene({ record, intake, worktreeStore = null
     }
   }
   for (const handover of record.handovers ?? []) requestIds.add(handover.deliveryId)
+  for (const adjudication of adjudications) {
+    for (const attempt of adjudication.returnAttempts) requestIds.add(attempt.deliveryId)
+  }
   const oldSession = record.sessionId === null
     ? { status: 'none', running: null, pendingInput: null, queue: null, turns: null, lastARequestSeq: null, activeA: null, unknownFields: ['no-executor'], historical: 'unknown' }
     : await readOldSessionFacts({ sessionController, sessionId: record.sessionId, issueKey, requestIds, abort })
@@ -289,7 +294,7 @@ function sessionTreeRelated(rows, left, right) {
  * live execution are all refused before any workspace attach, model switch,
  * native prompt or ledger mutation.
  */
-async function preflightTargetConflicts({ record, reviewRecords, targetSessionId, sessionController, executionStore, abort }) {
+async function preflightTargetConflicts({ record, reviewRecords, adjudications, targetSessionId, sessionController, executionStore, abort }) {
   if ((record.sessions ?? []).some(entry => entry.sessionId === targetSessionId)) {
     throw new HandoverError('HANDOVER_TARGET_USED', `会话 ${targetSessionId} 已在本工单历史中，不能重复接任；未切换，保留原归属。`)
   }
@@ -299,7 +304,10 @@ async function preflightTargetConflicts({ record, reviewRecords, targetSessionId
     if (!Array.isArray(listed?.items)) throw new Error('missing session list')
     rows = listed.items
   } catch {
-    if (reviewRecords.length) throw new HandoverError('HANDOVER_REVIEW_UNVERIFIED', '无法核实审查参与者关系，保留原执行会话。')
+    if (reviewRecords.length || adjudications.length) throw new HandoverError('HANDOVER_REVIEW_UNVERIFIED', '无法核实审查和仲裁参与者关系，保留原执行会话。')
+  }
+  if (adjudications.some(item => sessionTreeRelated(rows, targetSessionId, item.adjudicator.sessionId))) {
+    throw new HandoverError('HANDOVER_ADJUDICATION_CONFLICT', `会话 ${targetSessionId} 是本单仲裁者或其血缘，不能接任执行者。`)
   }
   for (const review of reviewRecords) {
     if (reviewerLineupOf(review).some(id => sessionTreeRelated(rows, targetSessionId, id))) {
@@ -345,7 +353,7 @@ async function verifyTargetSession({ sessionController, sessionId, worktreePath,
 export async function handoverIssueExecution(options = {}) {
   const kind = options.kind ?? 'user-designated'
   if (!KIND_SET.has(kind)) throw new HandoverError('HANDOVER_KIND_INVALID', `不支持的交接类别：${kind}；普通协助不改变归属，仅支持 user-designated 或 owner-transfer。`)
-  const { space, intake, executionStore, reviewStore = null, worktreeStore = null, sessionController, workspaceRegistry = null, modelForRole = null } = options
+  const { space, intake, executionStore, reviewStore = null, adjudicationStore = null, worktreeStore = null, sessionController, workspaceRegistry = null, modelForRole = null } = options
   if (!space || !intake || !executionStore || !sessionController) throw new HandoverError('HANDOVER_INPUT_REQUIRED', '交接需要空间、原单接管记录、执行登记与原生会话服务。')
   const issueKey = `${intake.repoKey}#${intake.number}`
   const abort = options.signal ?? AbortSignal.timeout(120_000)
@@ -359,15 +367,42 @@ export async function handoverIssueExecution(options = {}) {
     const requestedTarget = isNonEmptyString(options.targetSessionId) ? options.targetSessionId.trim() : null
     if (requestedTarget === fromSessionId) throw new HandoverError('HANDOVER_TARGET_SAME', '接任会话不能与原执行会话相同。')
     const reviewRecords = typeof reviewStore?.list === 'function' ? reviewStore.list().filter(review => review.executionId === record.id) : []
+    const adjudications = issueAdjudications(adjudicationStore, record)
+    const currentReview = reviewRecords.at(-1)
+    const repair = currentReview?.executorSessionId === fromSessionId
+      ? failedAdjudicationRepair({ adjudicationStore, reviewStore, review: currentReview }) : null
+    if (options.adjudicationId != null && repair?.adjudication.id !== options.adjudicationId) {
+      throw new HandoverError('ADJUDICATION_REPAIR_NOT_FAILED', '当前执行与指定裁定没有经过独立复审确认仍未解决的定向修复。')
+    }
     const verification = await verifyHandoverScene({
-      record, intake, worktreeStore, reviewStore, sessionController, checkIssueFresh: options.checkIssueFresh ?? null, abort,
+      record, intake, worktreeStore, reviewStore, adjudications, sessionController, checkIssueFresh: options.checkIssueFresh ?? null, abort,
     })
     if (verification.issue.fresh?.value?.state === 'CLOSED' && !verification.issue.fresh.value.repairId) throw new HandoverError('ISSUE_CLOSED_ON_GITHUB', '写前核对发现原单已关闭，拒绝交接。')
+    if (options.workStore) {
+      const planSync = evaluatePlanSyncReadiness({ workStore: options.workStore, references: [issueKey], spaceId: space.id })
+      if (!planSync.ready) {
+        const detail = planSync.pending.map(item => `${item.kind}(${item.status}): ${item.gap}`).join('；')
+        throw new HandoverError('HANDOVER_SYNC_REQUIRED', '正式交接前尚有待同步或待决的执行计划/关联工作记录，未转交归属：' + detail, { planSync })
+      }
+    }
     if (!verification.scenePreserved) throw new HandoverError('HANDOVER_SCENE_MISMATCH', `原单现场无法沿用：${verification.worktree.reasons.join('；') || '分支或工作树已偏离登记'}。`, { verification })
+    if (repair && (verification.worktree.git.head !== repair.round.candidateCommit || verification.worktree.git.dirtyPaths.length > 0)) {
+      throw new HandoverError('ADJUDICATION_REPAIR_CANDIDATE_CHANGED', '定向修复的现场已偏离独立复审确认的候选，需先核实当前版本。')
+    }
     if (verification.oldSession.stoppedOnIssue === false) throw new HandoverError('HANDOVER_OLD_EXECUTOR_ACTIVE', `原执行会话 ${fromSessionId} 仍在操作本单（开放投递 ${verification.progress.openDeliveries.join(',') || '无'}；旧会话 A 活动=${String(verification.oldSession.activeA)}）；未转交，保留原归属。`, { verification })
     if (kind === 'owner-transfer' && verification.oldSession.stoppedOnIssue !== true) throw new HandoverError('HANDOVER_OLD_ACTIVITY_UNKNOWN', `无法从原生证据核实原执行会话 ${fromSessionId} 已停止本单；owner-transfer 不抢占，保留原归属。`, { verification })
     if (!requestedTarget && (!workspaceRegistry || typeof workspaceRegistry.create !== 'function')) throw new HandoverError('HANDOVER_WORKSPACE_REQUIRED', '尚未指定可复用的接任会话，且缺少 workspaceRegistry，无法在原工作树创建新会话。')
-    if (requestedTarget !== null) await preflightTargetConflicts({ record, reviewRecords, targetSessionId: requestedTarget, sessionController, executionStore, abort })
+    if (requestedTarget !== null) await preflightTargetConflicts({ record, reviewRecords, adjudications, targetSessionId: requestedTarget, sessionController, executionStore, abort })
+    let resolveModel = modelForRole
+    if (repair) {
+      const configured = await modelForRole?.({ role: 'execution', space })
+      const previous = record.handovers?.at(-1)?.latestConfig?.model?.selection ?? record.model?.selection
+      const next = configured?.selection
+      if (!next || (previous?.provider === next.provider && previous.model === next.model)) {
+        throw new HandoverError('ADJUDICATION_REPAIR_MODEL_REQUIRED', '转交定向修复前，请在现有执行角色配置中选择接任开发模型。')
+      }
+      resolveModel = () => configured
+    }
     options.assertCurrent?.()
     let targetSessionId = requestedTarget
     let membership = null
@@ -392,11 +427,12 @@ export async function handoverIssueExecution(options = {}) {
       throw new HandoverError('HANDOVER_TARGET_UNAVAILABLE', `接任会话无法核实：${String(error?.message ?? error).slice(0, 300)}；未切换，保留原归属。`)
     }
     if (!isNonEmptyString(targetSessionId) || targetSessionId === fromSessionId) throw new HandoverError('HANDOVER_TARGET_SAME', '接任会话不能与原执行会话相同。')
+    if (createdTarget && adjudications.length) await preflightTargetConflicts({ record, reviewRecords, adjudications, targetSessionId, sessionController, executionStore, abort })
     const at = typeof options.now === 'function' ? options.now() : new Date().toISOString()
     let latestConfig
     try {
-      const model = typeof modelForRole === 'function'
-        ? await applyRoleModelToSession({ sessionController, sessionId: targetSessionId, modelForRole, space, role: 'execution', label: '执行' })
+      const model = typeof resolveModel === 'function'
+        ? await applyRoleModelToSession({ sessionController, sessionId: targetSessionId, modelForRole: resolveModel, space })
         : { role: 'execution', label: '执行', selection: null, source: 'unknown', sessionId: targetSessionId, status: 'unknown', appliedAt: at, error: null, reason: '未提供当前角色模型解析入口，无法核实最新模型' }
       latestConfig = {
         resolvedAt: at,
@@ -412,11 +448,18 @@ export async function handoverIssueExecution(options = {}) {
     const handoverId = `handover-${record.number}-${index}`
     const deliveryId = `hive-handover-${record.number}-${index}`
     const instruction = buildHandoverPrompt({ record, intake, verification, latestConfig, handoverId, deliveryId, kind, reason: options.reason ?? '', fromSessionId, toSessionId: targetSessionId, extraInstruction: options.extraInstruction })
+    const adjudicationBrief = repair ? [
+      '',
+      `仲裁 ${repair.adjudication.id} 裁定漏修。原停止候选 ${repair.stopped.currentCandidate.commit}，裁定依据：${repair.adjudication.evidence}`,
+      `原执行会话 ${fromSessionId} 已按 ${repair.adjudication.delivery.deliveryId} 接受一次定向修复，候选 ${repair.round.candidateCommit} 经独立审查 ${currentReview.id} 第 ${repair.round.round} 轮确认仍有下列问题。`,
+      ...repair.remaining.map(item => `- 第 ${item.round} 轮 ${item.findingId}：${item.summary}。依据：${item.basis}`),
+      '只处理独立审查仍确认的剩余工作，提交新候选并复验，按同一审查登记提交独立复审。',
+    ].join('\n') : ''
     options.assertCurrent?.()
     let promptResult = null
     let promptError = null
     try {
-      promptResult = await sessionController.prompt({ requestId: deliveryId, sessionId: targetSessionId, mode: 'queue', content: [{ type: 'text', text: instruction }] }, abort)
+      promptResult = await sessionController.prompt({ requestId: deliveryId, sessionId: targetSessionId, mode: 'queue', content: [{ type: 'text', text: instruction + adjudicationBrief }] }, abort)
     } catch (error) { promptError = error }
     const probe = await probeRequest({ sessionController, sessionId: targetSessionId, requestId: deliveryId, signal: abort }).catch(error => ({ requestId: deliveryId, inLog: false, inQueue: false, eventsReadable: false, stateReadable: false, error: String(error?.message ?? error) }))
     let outcome
@@ -433,6 +476,7 @@ export async function handoverIssueExecution(options = {}) {
     const handover = {
       id: handoverId, at, kind, fromSessionId, toSessionId: targetSessionId, deliveryId, reason: String(options.reason ?? ''),
       verification, latestConfig,
+      ...(repair ? { adjudicationId: repair.adjudication.id } : {}),
       delivery: { sessionId: targetSessionId, outcome: 'accepted', probe: { inLog: probe.inLog === true, inQueue: probe.inQueue === true, userSeq: probe.userSeq ?? null } },
       createdTarget,
     }
@@ -440,7 +484,7 @@ export async function handoverIssueExecution(options = {}) {
     const updatedReviews = []
     for (const review of reviewRecords) {
       if (review.executorSessionId === targetSessionId) { updatedReviews.push(review); continue }
-      updatedReviews.push(reviewStore.transferExecutor(review.id, { fromSessionId: review.executorSessionId, toSessionId: targetSessionId, at, handoverId, reason: String(options.reason ?? '') }))
+      updatedReviews.push(reviewStore.transferExecutor(review.id, { fromSessionId: review.executorSessionId, toSessionId: targetSessionId, at, handoverId, reason: String(options.reason ?? ''), fixDeliveryId: repair && review.id === currentReview.id ? deliveryId : null }))
     }
     try {
       options.intakeStore?.recordActivity?.({ repoKey: record.repoKey, number: record.number, type: 'executor-handover', sessionId: targetSessionId, detail: { handoverId, kind, fromSessionId, toSessionId: targetSessionId, deliveryId, reason: String(options.reason ?? '') } })

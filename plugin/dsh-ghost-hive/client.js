@@ -1660,6 +1660,62 @@ window.__ModuleLoader__.load({
         actionNotDone: '未执行',
         actionStopQuiescencePending: '；回合真实停稳仍待原生证据核实',
         actionFailed: '看板操作失败',
+        todoTitle: '用户待办',
+        todoSubtitle: '仅聚合需你亲自决定或处理的工单；常规排队、设备排队、内部返工和明确暂缓已静默，不重复催促。',
+        todoEmpty: '当前没有必须亲自处理的待办事项。',
+        todoReasonLabel: '原因',
+        todoImpactLabel: '影响',
+        todoAdviceLabel: '建议',
+        todoNotRecorded: '未记录',
+        todoReviewLabel: '审查',
+        todoLocateSession: '定位会话',
+        todoViewReview: '查看审查',
+        todoToManager: '复杂调整转主管',
+        todoSuppressedSummary: '已静默 {total} 项（不重复催促）',
+        todoSuppressedQueued: '常规排队',
+        todoSuppressedDeviceQueue: '设备排队',
+        todoSuppressedInternalRework: '内部返工',
+        todoSuppressedDeferred: '明确暂缓',
+        roleParticipant: '参与会话',
+        runtimeVsDocHeading: '实际运行状态与文档声明',
+        runtimeStateLabel: '实际运行状态',
+        docDeclarationLabel: '文档声明',
+        docNotCompletion: '文档勾选项与计划就绪数不代表业务完成度',
+        docChecklistRatio: '验收勾选',
+        docPlanItems: '计划就绪',
+        openOriginalPlan: '原始计划评论',
+        openWorkRecordComment: '查看记录评论',
+        openPrLabel: '打开 PR',
+        secParticipation: '参与者与分工',
+        secNextSteps: '下一步',
+        secWorkRecords: '工作记录与同步状态',
+        primaryExecutorLabel: '主执行者',
+        primaryExecutorUnchanged: '未转交',
+        primaryExecutorChanged: '接管后已切换主执行者',
+        participantsFormal: '正式参与者',
+        participantsHelperHint: '临时协助',
+        helperLeadManaged: '临时子代理 · 由领单者汇总（无独立会话）',
+        partDispatchUnknown: '投递不明（不计为运行中）',
+        partDispatchFailed: '投递失败',
+        partReported: '已汇报',
+        partAssigned: '已分配',
+        partMissingSteps: '未回报步骤',
+        partCommentLink: '查看汇报评论',
+        reviewRoundsLabel: '审查轮次与发现',
+        findingsUnit: '项发现',
+        nextStepsEmpty: '暂无登记的下一步。',
+        nextStepSourceWorkRecord: '工作记录',
+        nextStepSourceParticipation: '参与回报',
+        nextStepSourceReview: '审查',
+        nextStepSourceBlocker: '阻塞',
+        countBasisTitle: '数量口径说明',
+        workRecordStatusDeferred: '待同步（尚未确认写入 GitHub）',
+        workRecordStatusVerified: '已同步核验',
+        workRecordStatusNeedsDecision: '待用户决定',
+        workRecordStatusProhibited: '禁止写入',
+        workRecordStatusUnverified: '未核验',
+        workRecordStatusWriting: '写入中',
+        metricsBasisNote: '口径：占用仅计持席工单；今日完成仅计今日已关闭工单；计划就绪与验收勾选均不代表业务完成度。',
         navAutomation: '自动化',
         automationTitle: '自动化',
         automationSubtitle: '按事件或时间触发规则。普通通知不启动模型，唤醒会向目标会话发送工作指令。',
@@ -2673,6 +2729,62 @@ window.__ModuleLoader__.load({
         actionNotDone: 'Not executed',
         actionStopQuiescencePending: '; actual round settling is still awaiting native evidence',
         actionFailed: 'Board action failed',
+        todoTitle: 'User actions',
+        todoSubtitle: 'Only issues requiring your decision or action appear here. Regular queues, device queues, internal rework and explicit deferrals are muted.',
+        todoEmpty: 'No user actions are waiting right now.',
+        todoReasonLabel: 'Reason',
+        todoImpactLabel: 'Impact',
+        todoAdviceLabel: 'Advice',
+        todoNotRecorded: 'Not recorded',
+        todoReviewLabel: 'Review',
+        todoLocateSession: 'Locate session',
+        todoViewReview: 'View review',
+        todoToManager: 'Adjust via manager',
+        todoSuppressedSummary: '{total} muted (no repeated nudges)',
+        todoSuppressedQueued: 'Queued',
+        todoSuppressedDeviceQueue: 'Device queue',
+        todoSuppressedInternalRework: 'Internal rework',
+        todoSuppressedDeferred: 'Deferred',
+        roleParticipant: 'Participant session',
+        runtimeVsDocHeading: 'Runtime state vs document declarations',
+        runtimeStateLabel: 'Runtime state',
+        docDeclarationLabel: 'Document declarations',
+        docNotCompletion: 'Document checkboxes and plan readiness do not represent business completion',
+        docChecklistRatio: 'Checklist',
+        docPlanItems: 'Plan ready',
+        openOriginalPlan: 'Original plan comment',
+        openWorkRecordComment: 'Record comment',
+        openPrLabel: 'Open PR',
+        secParticipation: 'Participants & scopes',
+        secNextSteps: 'Next steps',
+        secWorkRecords: 'Work records & sync state',
+        primaryExecutorLabel: 'Primary executor',
+        primaryExecutorUnchanged: 'Not transferred',
+        primaryExecutorChanged: 'Changed since assignment',
+        participantsFormal: 'Formal participants',
+        participantsHelperHint: 'Temp helper',
+        helperLeadManaged: 'Temporary helper · summarized by lead (no standalone session)',
+        partDispatchUnknown: 'Delivery unknown (not counted as running)',
+        partDispatchFailed: 'Delivery failed',
+        partReported: 'Reported',
+        partAssigned: 'Assigned',
+        partMissingSteps: 'Unreported steps',
+        partCommentLink: 'Report comment',
+        reviewRoundsLabel: 'Review rounds & findings',
+        findingsUnit: 'findings',
+        nextStepsEmpty: 'No next steps recorded.',
+        nextStepSourceWorkRecord: 'Work record',
+        nextStepSourceParticipation: 'Participation',
+        nextStepSourceReview: 'Review',
+        nextStepSourceBlocker: 'Blocker',
+        countBasisTitle: 'Counting basis',
+        workRecordStatusDeferred: 'Pending sync (not yet confirmed on GitHub)',
+        workRecordStatusVerified: 'Synced & verified',
+        workRecordStatusNeedsDecision: 'Needs user decision',
+        workRecordStatusProhibited: 'Prohibited',
+        workRecordStatusUnverified: 'Unverified',
+        workRecordStatusWriting: 'Writing',
+        metricsBasisNote: 'Basis: occupancy counts held seats only; completed today counts CLOSED issues with today timestamp; plan readiness and checkboxes never represent business completion.',
         navAutomation: 'Automation',
         automationTitle: 'Automation',
         automationSubtitle: 'Trigger rules by event or time. Notices do not start a model turn. Wakes send work instructions to the target session.',
@@ -4215,6 +4327,21 @@ window.__ModuleLoader__.load({
   '.hive-pages-form-summary-sub { font-size: 12px; font-weight: 400; color: var(--dsw-alias-label-secondary); }',
   '.hive-pages-dirty-hint { font-size: 12px; color: var(--dsw-alias-state-warn-label); overflow-wrap: anywhere; }',
   '.hive-pages-list-section { display: flex; flex-direction: column; gap: 10px; min-width: 0; max-width: 100%; }',
+  '.hive-pages-user-todos { display: flex; flex-direction: column; gap: 10px; min-width: 0; }',
+  '.hive-pages-todo-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }',
+  '.hive-pages-todo-list { display: flex; flex-direction: column; gap: 8px; }',
+  '.hive-pages-todo-card { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; border: 1px solid var(--dsw-alias-line-primary); border-radius: 10px; background: var(--dsw-alias-bg-layer-2); min-width: 0; }',
+  '.hive-pages-todo-facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 6px 12px; font-size: 12px; }',
+  '.hive-pages-todo-fact { display: flex; gap: 6px; min-width: 0; }',
+  '.hive-pages-todo-fact-k { color: var(--dsw-alias-label-secondary); flex: 0 0 auto; }',
+  '.hive-pages-todo-fact-v { color: var(--dsw-alias-label-primary); overflow-wrap: anywhere; }',
+  '.hive-pages-todo-actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }',
+  '.hive-pages-todo-suppressed { font-size: 12px; color: var(--dsw-alias-label-secondary); }',
+  '.hive-pages-split-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }',
+  '.hive-pages-split-card { display: flex; flex-direction: column; gap: 4px; padding: 8px 10px; border: 1px solid var(--dsw-alias-border-l2); border-radius: 8px; background: var(--dsw-alias-bg-layer-1); min-width: 0; font-size: 12px; overflow-wrap: anywhere; }',
+  '.hive-pages-basis-note { margin: 0; font-size: 12px; line-height: 1.45; color: var(--dsw-alias-label-secondary); overflow-wrap: anywhere; }',
+  '.hive-pages-board :is(a, button, input, select, summary):focus-visible, .hive-drawer :is(a, button, input, select, summary):focus-visible { outline: 2px solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary)); outline-offset: 2px; border-radius: 4px; }',
+  '@media (max-width: 640px) { .hive-drawer { width: 100vw; border-left: 0; } .hive-pages-split-grid { grid-template-columns: 1fr; } .hive-member-row { flex-direction: column; align-items: flex-start; } .hive-member-row .hive-btn { margin-left: 0; } }',
 ].join('\n')
 
     const matchesPagesQuery = (query, values) => {
@@ -4276,10 +4403,12 @@ window.__ModuleLoader__.load({
           sub: null,
         },
       ]
-      return h('div', { className: 'hive-metrics' }, items.map(item => h('div', { key: item.key, className: 'hive-metric', ...(item.key === 'supervision' ? { 'data-supervision': (supervision?.status ?? metrics.supervision ?? 'unavailable') } : {}) },
-        h('span', { className: 'hive-metric-k' }, item.label),
-        h('span', { className: 'hive-metric-v' }, String(item.value)),
-        item.sub ? h('span', { className: 'hive-metric-s' }, item.sub) : null)))
+      return h(React.Fragment, null,
+        h('div', { className: 'hive-metrics' }, items.map(item => h('div', { key: item.key, className: 'hive-metric', ...(item.key === 'supervision' ? { 'data-supervision': (supervision?.status ?? metrics.supervision ?? 'unavailable') } : {}) },
+          h('span', { className: 'hive-metric-k' }, item.label),
+          h('span', { className: 'hive-metric-v' }, String(item.value)),
+          item.sub ? h('span', { className: 'hive-metric-s' }, item.sub) : null))),
+        h('p', { className: 'hive-pages-basis-note' }, t('metricsBasisNote')))
     }
 
     // Board UI state survives native navigation (opening a session) and panel
@@ -4295,8 +4424,31 @@ window.__ModuleLoader__.load({
       try { sessionStorage.setItem(BOARD_UI_KEY, JSON.stringify({ ...(readBoardUi() ?? {}), ...patch })) } catch { /* storage unavailable: keep state in memory only */ }
     }
 
-    const ROLE_LABEL = { manager: 'roleManager', execution: 'roleExecution', 'native-child': 'nativeChild', parent: 'roleParent', child: 'roleChild' }
+    const ROLE_LABEL = { manager: 'roleManager', execution: 'roleExecution', participant: 'roleParticipant', 'native-child': 'nativeChild', parent: 'roleParent', child: 'roleChild' }
     const QUEUE_PARTITION_LABEL = { dispatchable: 'queueDispatchable', waitingAuthorization: 'queueWaitingAuthorization', held: 'queueHeld' }
+    const WORK_RECORD_STATUS_META = {
+      verified: { label: 'workRecordStatusVerified', tone: 'ok' },
+      deferred: { label: 'workRecordStatusDeferred', tone: 'warn' },
+      'needs-decision': { label: 'workRecordStatusNeedsDecision', tone: 'danger' },
+      prohibited: { label: 'workRecordStatusProhibited', tone: 'danger' },
+      unverified: { label: 'workRecordStatusUnverified', tone: 'muted' },
+      writing: { label: 'workRecordStatusWriting', tone: 'info' },
+    }
+    const NEXT_STEP_SOURCE_LABEL = {
+      'work-record': 'nextStepSourceWorkRecord',
+      participation: 'nextStepSourceParticipation',
+      review: 'nextStepSourceReview',
+      blocker: 'nextStepSourceBlocker',
+    }
+    const safeHttpHref = value => {
+      if (typeof value !== 'string' || value.trim() === '') return null
+      try {
+        const parsed = new URL(value)
+        return parsed.protocol === 'http:' || parsed.protocol === 'https:' ? parsed.href : null
+      } catch {
+        return null
+      }
+    }
 
     const SCOPE_META = {
       ready: { label: 'scopeReady', tone: 'ok' },
@@ -4426,13 +4578,25 @@ window.__ModuleLoader__.load({
       const checklistBody = !detail ? null : !detail.checklist
         ? h('span', { className: 'hive-cell-muted' }, t('checklistEmpty'))
         : h(React.Fragment, null,
+            h('div', { className: 'hive-member-row' },
+              h('span', { className: 'hive-badge hive-badge-muted' }, `${t('docChecklistRatio')} ${detail.document?.checklist?.checkedCount ?? detail.checklist.checkedCount ?? detail.checklist.items.filter(i => i.checked).length}/${detail.document?.checklist?.totalCount ?? detail.checklist.totalCount ?? detail.checklist.items.length}`),
+              h('span', { className: 'hive-hint', style: { margin: 0 } }, t('docNotCompletion'))),
             detail.checklist.items.map((item, index) => h('div', { key: index, className: 'hive-check-row' },
               h('input', { type: 'checkbox', checked: item.checked, disabled: true, readOnly: true, 'aria-label': item.text }),
               h('span', { className: 'hive-cell-text' }, item.text))),
             detail.checklist.truncated ? h('span', { className: 'hive-cell-muted' }, t('checklistTruncated')) : null)
+      const originalPlanUrl = safeHttpHref(detail?.plan?.originalPlan?.commentUrl)
+      const issueSafeUrl = safeHttpHref(detail?.url)
+      const execPrUrl = safeHttpHref(detail?.deliveryEvidence?.executionPr?.url)
+      const finalPrUrl = safeHttpHref(detail?.deliveryEvidence?.finalPr?.url)
       const planBody = !detail ? null : !detail.plan
         ? h('span', { className: 'hive-cell-muted' }, t('planUnknown'))
-        : detail.plan.items.map((item, index) => {
+        : h(React.Fragment, null,
+            h('div', { className: 'hive-member-row' },
+              h('span', { className: 'hive-badge hive-badge-muted' }, t('docDeclarationLabel')),
+              h('span', { className: 'hive-hint', style: { margin: 0 } }, t('docNotCompletion')),
+              originalPlanUrl ? h('a', { className: 'hive-btn', href: originalPlanUrl, target: '_blank', rel: 'noreferrer' }, t('openOriginalPlan')) : null),
+            ...detail.plan.items.map((item, index) => {
             const scopeKey = item.executableScope ?? (item.role === 'evidence' ? 'evidence' : 'not-selected')
             const meta = SCOPE_META[scopeKey] ?? SCOPE_META.unresolved
             return h('div', { key: item.key ?? index, className: 'hive-member-row' },
@@ -4440,7 +4604,69 @@ window.__ModuleLoader__.load({
               h('span', { className: 'hive-cell-text' }, item.number != null ? `#${item.number} ` : '', item.title ?? item.key ?? ''),
               item.reason ? h('span', { className: 'hive-cell-muted' }, item.reason) : null,
               item.blockers.length > 0 ? h('span', { className: 'hive-cell-muted' }, item.blockers.join('；')) : null)
+          }))
+      const workRecordsBody = !detail ? null : !Array.isArray(detail.workRecords) || detail.workRecords.length === 0
+        ? h('span', { className: 'hive-cell-muted' }, '—')
+        : detail.workRecords.map((wr, idx) => {
+            const meta = WORK_RECORD_STATUS_META[wr.status] ?? { label: 'workRecordStatusUnverified', tone: 'muted' }
+            const wrPlanLink = wr.isPlan === true ? safeHttpHref(wr.planCommentUrl) : null
+            const wrLink = wrPlanLink ?? safeHttpHref(wr.receiptUrl)
+            return h('div', { key: wr.workKey ?? idx, className: 'hive-member-row' },
+              h('span', { className: `hive-badge ${TONE_CLASS[meta.tone]}` }, t(meta.label)),
+              h('span', { className: 'hive-cell-text' }, wr.title ?? wr.workKey ?? ''),
+              wr.workKey ? h('span', { className: 'hive-cell-sub hive-mono' }, wr.workKey) : null,
+              wr.summary ? h('span', { className: 'hive-cell-muted' }, wr.summary) : null,
+              wrLink ? h('a', { className: 'hive-btn', href: wrLink, target: '_blank', rel: 'noreferrer' }, wrPlanLink ? t('openOriginalPlan') : t('openWorkRecordComment')) : null)
           })
+      const partInfo = detail?.participation ?? null
+      const partStatusBadge = entry => {
+        if (entry.status === 'dispatch-unknown') return h('span', { className: 'hive-badge hive-badge-warn' }, t('partDispatchUnknown'))
+        if (entry.status === 'dispatch-failed') return h('span', { className: 'hive-badge hive-badge-danger' }, t('partDispatchFailed'))
+        if (entry.status === 'reported') return h('span', { className: 'hive-badge hive-badge-ok' }, t('partReported'))
+        return h('span', { className: 'hive-badge hive-badge-info' }, t('partAssigned'))
+      }
+      const participationBody = !detail ? null : !partInfo
+        ? h('span', { className: 'hive-cell-muted' }, '—')
+        : h(React.Fragment, null,
+            h('div', { className: 'hive-member-row' },
+              h('span', { className: 'hive-badge hive-badge-info' }, t('primaryExecutorLabel')),
+              partInfo.primaryExecutor?.sessionId ? h('span', { className: 'hive-mono' }, String(partInfo.primaryExecutor.sessionId).slice(0, 8)) : null,
+              h('span', { className: 'hive-cell-muted' }, partInfo.primaryExecutor?.changedSinceAssignment ? t('primaryExecutorChanged') : t('primaryExecutorUnchanged'))),
+            Array.isArray(partInfo.missingStepIds) && partInfo.missingStepIds.length > 0
+              ? h('p', { className: 'hive-hint', style: { margin: 0 } }, `${t('partMissingSteps')}：${partInfo.missingStepIds.join('、')}`)
+              : null,
+            ...(partInfo.assignments ?? []).map(entry => {
+              const commentHref = safeHttpHref(entry.commentUrl)
+              if (entry.kind === 'temporary_helper') {
+                return h('div', { key: entry.assignmentId ?? entry.label, className: 'hive-member-row' },
+                  h('span', { className: 'hive-badge hive-badge-muted' }, t('participantsHelperHint')),
+                  h('span', { className: 'hive-cell-text' }, entry.label),
+                  entry.stepIds?.length ? h('span', { className: 'hive-cell-sub' }, entry.stepIds.join(', ')) : null,
+                  h('span', { className: 'hive-cell-muted' }, t('helperLeadManaged')))
+              }
+              return h('div', { key: entry.assignmentId ?? entry.sessionId, className: 'hive-member-row' },
+                h('span', { className: 'hive-badge hive-badge-ok' }, t('roleParticipant')),
+                partStatusBadge(entry),
+                h('span', { className: 'hive-cell-text' }, entry.label),
+                entry.stepIds?.length ? h('span', { className: 'hive-cell-sub' }, entry.stepIds.join(', ')) : null,
+                entry.apps?.length ? h('span', { className: 'hive-cell-sub' }, entry.apps.join('/')) : null,
+                entry.sessionId ? h('span', { className: 'hive-cell-sub hive-mono' }, entry.sessionId.slice(0, 8)) : null,
+                memberStatusBadge({ status: entry.sessionStatus }, t),
+                entry.model ? h('span', { className: 'hive-mono' }, entry.model) : null,
+                entry.summary ? h('span', { className: 'hive-cell-muted' }, entry.summary) : null,
+                commentHref ? h('a', { className: 'hive-btn', href: commentHref, target: '_blank', rel: 'noreferrer' }, t('partCommentLink')) : null,
+                entry.sessionId ? h('button', {
+                  type: 'button', className: 'hive-btn',
+                  'aria-label': `${t('openSessionLabel')} ${entry.sessionId}`,
+                  onClick: () => openSession?.(entry.sessionId),
+                }, t('openSessionLabel')) : null)
+            }))
+      const nextStepsBody = !detail ? null : !Array.isArray(detail.nextSteps) || detail.nextSteps.length === 0
+        ? h('span', { className: 'hive-cell-muted' }, t('nextStepsEmpty'))
+        : detail.nextSteps.map((step, index) => h('div', { key: `${step.source}:${index}`, className: 'hive-member-row' },
+            h('span', { className: 'hive-badge hive-badge-info' }, t(NEXT_STEP_SOURCE_LABEL[step.source] ?? 'nextStepSourceWorkRecord')),
+            h('span', { className: 'hive-cell-text' }, step.text),
+            step.detail ? h('span', { className: 'hive-cell-sub hive-mono' }, step.detail) : null))
       const KIND_META = { hold: { label: 'kindHold', tone: 'warn' }, gap: { label: 'kindGap', tone: 'danger' }, dependency: { label: 'kindDependency', tone: 'info' }, blocker: { label: 'kindBlocker', tone: 'muted' } }
       const blockersBody = !detail ? null : !detail.blockers.hasEvidence
         ? h('span', { className: 'hive-cell-muted' }, t('blockersUnknown'))
@@ -4469,7 +4695,9 @@ window.__ModuleLoader__.load({
         h('span', { className: 'hive-badge hive-badge-muted' }, value == null ? t('supervisionUnavailable') : String(value))))
       const finalPrEvidence = detail?.deliveryEvidence?.finalPr ?? null
       const mainDeliveryEvidence = detail?.deliveryEvidence?.mainDelivery ?? null
+      const reviewEvidence = detail?.deliveryEvidence?.review ?? null
       const deliveryEvidenceRows = !detail?.deliveryEvidence ? [] : [
+        ['reviewRoundsLabel', reviewEvidence?.roundsCount != null ? `${reviewEvidence.roundsCount} · ${reviewEvidence.findingsCount ?? 0} ${t('findingsUnit')}` : null],
         ['integrationLabel', detail.deliveryEvidence.integration?.mergeCommit ?? null],
         ['finalPrLabel', finalPrEvidence?.number ? '#' + finalPrEvidence.number + ' · ' + finalPrEvidence.status + ' · ' + String(finalPrEvidence.headCommit ?? '').slice(0, 12) : null],
         ['mainDeliveryLabel', mainDeliveryEvidence ? mainDeliveryEvidence.status + ' · ' + String(mainDeliveryEvidence.headAfter ?? mainDeliveryEvidence.approvedCandidateCommit ?? '').slice(0, 12) : null],
@@ -4482,6 +4710,9 @@ window.__ModuleLoader__.load({
       const deliveryBody = !detail ? null : h(React.Fragment, null,
         deliveryBaseRows,
         deliveryEvidenceRows,
+        execPrUrl || finalPrUrl ? h('div', { className: 'hive-drawer-actions' },
+          execPrUrl ? h('a', { className: 'hive-btn', href: execPrUrl, target: '_blank', rel: 'noreferrer' }, `${t('openPrLabel')} #${detail.deliveryEvidence.executionPr?.number ?? ''}`) : null,
+          finalPrUrl ? h('a', { className: 'hive-btn', href: finalPrUrl, target: '_blank', rel: 'noreferrer' }, `${t('finalPrLabel')} #${finalPrEvidence?.number ?? ''}`) : null) : null,
         h('p', { className: 'hive-hint', style: { margin: 0 } }, deliveryHintText))
       const collab = detail?.collaborators ?? null
       const collabBody = !detail ? null : h(React.Fragment, null,
@@ -4549,16 +4780,34 @@ window.__ModuleLoader__.load({
             row ? h('div', { className: 'hive-drawer-actions' }, statusBadgeOf(row, t)) : null,
             error ? h('p', { className: 'hive-error', role: 'alert' }, `${t('detailLoadFailed')}：${error}`) : null,
             h('div', { className: 'hive-drawer-actions' },
-              detail?.url ? h('a', { className: 'hive-btn hive-btn-primary', href: detail.url, target: '_blank', rel: 'noreferrer' }, t('openIssue')) : null,
+              issueSafeUrl ? h('a', { className: 'hive-btn hive-btn-primary', href: issueSafeUrl, target: '_blank', rel: 'noreferrer' }, t('openIssue')) : null,
+              originalPlanUrl ? h('a', { className: 'hive-btn', href: originalPlanUrl, target: '_blank', rel: 'noreferrer' }, t('openOriginalPlan')) : null,
+              execPrUrl ? h('a', { className: 'hive-btn', href: execPrUrl, target: '_blank', rel: 'noreferrer' }, `PR #${detail.deliveryEvidence?.executionPr?.number ?? ''}`) : null,
+              finalPrUrl ? h('a', { className: 'hive-btn', href: finalPrUrl, target: '_blank', rel: 'noreferrer' }, `${t('finalPrLabel')} #${finalPrEvidence?.number ?? ''}`) : null,
               consultAction),
             consult && consultAction ? h('span', { className: 'hive-hint' }, consult.ownerSessionId ? t('consultOpensSession') : t('consultDraftHint')) : null),
           h('div', { className: 'hive-drawer-body' },
             !detail && !error ? h('div', { className: 'hive-panel hive-empty', role: 'status' }, '…') : null,
+            detail ? h('section', { 'aria-label': t('runtimeVsDocHeading'), style: { display: 'flex', flexDirection: 'column', gap: 6 } },
+              h('span', { className: 'hive-label' }, t('runtimeVsDocHeading')),
+              h('div', { className: 'hive-pages-split-grid' },
+                h('div', { className: 'hive-pages-split-card' },
+                  h('strong', null, t('runtimeStateLabel')),
+                  h('span', { className: 'hive-cell-text' }, `${detail.runtimeState?.issueState ?? detail.issueState ?? '—'} · ${detail.runtimeState?.seat ?? '—'} · ${detail.runtimeState?.sessionStatus ?? '—'}`),
+                  detail.runtimeState?.branch ? h('span', { className: 'hive-cell-sub hive-mono' }, detail.runtimeState.branch) : null),
+                h('div', { className: 'hive-pages-split-card' },
+                  h('strong', null, t('docDeclarationLabel')),
+                  h('span', { className: 'hive-cell-text' }, detail.checklist ? `${t('docChecklistRatio')} ${detail.document?.checklist?.checkedCount ?? detail.checklist.checkedCount ?? detail.checklist.items.filter(i => i.checked).length}/${detail.document?.checklist?.totalCount ?? detail.checklist.totalCount ?? detail.checklist.items.length}` : t('checklistEmpty')),
+                  h('span', { className: 'hive-cell-sub' }, t('docNotCompletion'))))) : null,
+            detail?.countBasis ? h('p', { className: 'hive-pages-basis-note' }, `${t('countBasisTitle')}：${detail.countBasis.checklist ?? t('docNotCompletion')}`) : null,
             detail ? section('requirement', t('secRequirement'), requirementBody) : null,
             detail ? section('checklist', t('secChecklist'), checklistBody) : null,
             detail ? section('queue', t('secQueue'), queueBody) : null,
             detail ? section('plan', t('secPlan'), planBody) : null,
+            detail?.workRecords?.length ? section('workRecords', t('secWorkRecords'), workRecordsBody) : null,
+            detail?.participation ? section('participation', t('secParticipation'), participationBody) : null,
             detail ? section('blockers', t('secBlockers'), blockersBody) : null,
+            detail ? section('nextSteps', t('secNextSteps'), nextStepsBody) : null,
             detail ? section('workspace', t('secWorkspace'), workspaceBody) : null,
             detail ? section('delivery', t('secDelivery'), deliveryBody) : null,
             detail ? section('collaborators', t('secCollaborators'), collabBody) : null,
@@ -4589,6 +4838,83 @@ window.__ModuleLoader__.load({
               h('circle', { cx: 19, cy: 13, r: 1 })) : null)
         })),
         h('footer', null, selected ? `${selected.repoKey} #${selected.number} · ${label(selected)} · ${selected.title}` : t('swarmEmpty')))
+    }
+
+    const SUPPRESSION_LABEL_KEY = {
+      queued: 'todoSuppressedQueued',
+      'device-queue': 'todoSuppressedDeviceQueue',
+      'internal-rework': 'todoSuppressedInternalRework',
+      deferred: 'todoSuppressedDeferred',
+    }
+
+    const canShowStopControl = row => Boolean(row?.sessionId && (row.seat === 'held' || row.boardContinue?.status === 'requested' || row.boardContinue?.status === 'delivered'))
+
+    function UserTodoSection({ t, todos, summary, suppressedItems = [], rows = [], busyAction = null, onOpenIssue, onLocateSession, onViewReview, onStop, onContinue, onDiscuss }) {
+      const items = Array.isArray(todos) ? todos : []
+      const counts = summary?.suppressed ?? {}
+      const suppressedTotal = summary?.suppressedTotal ?? ((counts.queued ?? 0) + (counts.deviceQueue ?? 0) + (counts.internalRework ?? 0) + (counts.deferred ?? 0))
+      const rowByKey = new Map((Array.isArray(rows) ? rows : []).map(row => [row.key, row]))
+      const canShowStop = canShowStopControl
+      const canShowContinue = item => item.manualGate?.active === true
+      const mutedBreakdown = [
+        counts.queued ? `${t('todoSuppressedQueued')} ${counts.queued}` : null,
+        counts.deviceQueue ? `${t('todoSuppressedDeviceQueue')} ${counts.deviceQueue}` : null,
+        counts.internalRework ? `${t('todoSuppressedInternalRework')} ${counts.internalRework}` : null,
+        counts.deferred ? `${t('todoSuppressedDeferred')} ${counts.deferred}` : null,
+      ].filter(Boolean)
+      return h('section', { className: 'hive-card hive-pages-user-todos', 'aria-label': t('todoTitle'), 'data-hive-user-todos': 'true' },
+        h('div', { className: 'hive-pages-todo-head' },
+          h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 } },
+            h('h2', { className: 'hive-card-title', style: { margin: 0 } }, t('todoTitle')),
+            h('span', { className: items.length > 0 ? 'hive-badge hive-badge-warn' : 'hive-badge hive-badge-muted' }, String(summary?.userTodoCount ?? items.length))),
+          suppressedTotal > 0 ? h('span', { className: 'hive-pages-todo-suppressed' }, [t('todoSuppressedSummary').replace('{total}', String(suppressedTotal)), ...mutedBreakdown].join(' · ')) : null),
+        h('p', { className: 'hive-hint', style: { margin: 0 } }, t('todoSubtitle')),
+        items.length === 0
+          ? h('p', { className: 'hive-hint', style: { margin: 0 } }, t('todoEmpty'))
+          : h('div', { className: 'hive-pages-todo-list' }, items.map(item => {
+            const issue = item.issue ?? item
+            const stopCtrl = item.controls?.stop ?? null
+            const contCtrl = item.controls?.continue ?? null
+            const stopBusy = busyAction === 'stopIssue:' + item.key
+            const contBusy = busyAction === 'continueIssue:' + item.key
+            const rowRef = rowByKey.get(item.key) ?? item
+            return h('article', { key: `${item.spaceId ?? ''}:${item.key}`, className: 'hive-pages-todo-card', 'data-hive-user-todo': item.key, 'data-hive-classification': item.classification ?? '' },
+              h('div', { className: 'hive-pages-todo-head' },
+                h('div', { style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6, minWidth: 0 } },
+                  statusBadgeOf(item, t),
+                  h('button', { type: 'button', className: 'hive-rowlink', onClick: () => onOpenIssue?.(item.key) }, `#${issue.number} ${issue.title ?? ''}`),
+                  h('span', { className: 'hive-cell-sub' }, issue.repoKey ?? item.repoKey ?? ''),
+                  item.review ? h('span', { className: 'hive-badge hive-badge-info' }, `${t('todoReviewLabel')} · ${item.review.status ?? item.review.verdict ?? '—'}`) : null),
+                issue.url ? h('a', { className: 'hive-btn hive-btn-sm', href: issue.url, target: '_blank', rel: 'noreferrer' }, t('openIssue')) : null),
+              h('div', { className: 'hive-pages-todo-facts' },
+                h('div', { className: 'hive-pages-todo-fact' }, h('span', { className: 'hive-pages-todo-fact-k' }, t('todoReasonLabel')), h('span', { className: 'hive-pages-todo-fact-v' }, item.reason ?? t('todoNotRecorded'))),
+                h('div', { className: 'hive-pages-todo-fact' }, h('span', { className: 'hive-pages-todo-fact-k' }, t('todoImpactLabel')), h('span', { className: 'hive-pages-todo-fact-v' }, item.impact ?? t('todoNotRecorded'))),
+                h('div', { className: 'hive-pages-todo-fact' }, h('span', { className: 'hive-pages-todo-fact-k' }, t('todoAdviceLabel')), h('span', { className: 'hive-pages-todo-fact-v' }, item.recommendation ?? t('todoNotRecorded')))),
+              h('div', { className: 'hive-pages-todo-actions' },
+                item.sessionId ? h('button', { type: 'button', className: 'hive-btn hive-btn-sm', onClick: () => onLocateSession?.(item.sessionId) }, t('todoLocateSession')) : null,
+                h('button', { type: 'button', className: 'hive-btn hive-btn-sm', onClick: () => onViewReview?.(item.key) }, t('todoViewReview')),
+                canShowStop(item) ? h('button', {
+                  type: 'button', className: 'hive-btn hive-btn-sm hive-btn-danger',
+                  disabled: stopBusy || stopCtrl?.allowed === false,
+                  title: stopCtrl?.reason ?? undefined,
+                  onClick: () => onStop?.(rowRef),
+                }, stopBusy ? t('actionBusy') : t('actionStop')) : null,
+                canShowContinue(item) ? h('button', {
+                  type: 'button', className: 'hive-btn hive-btn-sm',
+                  disabled: contBusy || contCtrl?.allowed === false,
+                  title: contCtrl?.reason ?? undefined,
+                  onClick: () => onContinue?.(rowRef),
+                }, contBusy ? t('actionBusy') : t('actionContinue')) : null,
+                h('button', { type: 'button', className: 'hive-btn hive-btn-sm', title: t('handoffHint'), onClick: () => onDiscuss?.(rowRef) }, t('todoToManager'))))
+          })),
+        suppressedTotal > 0 && Array.isArray(suppressedItems) && suppressedItems.length > 0
+          ? h('details', { className: 'hive-pages-todo-suppressed' },
+              h('summary', null, mutedBreakdown.join(' · ')),
+              h('div', { className: 'hive-pages-todo-list', style: { marginTop: 6 } }, suppressedItems.map(entry => h('div', { key: `${entry.spaceId ?? ''}:${entry.key}`, className: 'hive-member-row' },
+                h('span', { className: 'hive-badge hive-badge-muted' }, t(SUPPRESSION_LABEL_KEY[entry.reason] ?? 'todoSuppressedQueued')),
+                h('span', { className: 'hive-cell-text' }, `#${entry.number} ${entry.title ?? ''}`),
+                h('span', { className: 'hive-cell-muted' }, entry.detail ?? '')))))
+          : null)
     }
 
     function BoardPage({ t, callRemote, openSession, startConsult, discuss, statusStore, handoffUnclaimed }) {
@@ -4694,6 +5020,15 @@ window.__ModuleLoader__.load({
           return true
         })
       }, [board, filterSpace, filterIteration, filterRepo, filterStatus, actionableOnly, boardQuery])
+      const viewReview = (issueKey) => {
+        setDrawerKey(issueKey)
+        setDrawerOpen(true)
+        setClosedSections(previous => {
+          const next = new Set(previous)
+          next.delete('delivery')
+          return next
+        })
+      }
       const onDiscuss = async (row) => {
         setNotice(null)
         const result = await discuss(row)
@@ -4772,6 +5107,20 @@ window.__ModuleLoader__.load({
               }, unclaimedBusy ? t('saving') : t('handoffUnclaimedSubmit'))))) : null,
         h(DiagnosisOutageBanner, { t, outage: board?.supervision?.diagnosisOutage ?? null, onOpenIssue: issueKey => { setDrawerKey(issueKey); setDrawerOpen(true) } }),
         board ? h(BoardMetrics, { t, metrics: board.metrics, supervision: board.supervision ?? null }) : null,
+        board && (Array.isArray(board.userTodos) || board.todoSummary) ? h(UserTodoSection, {
+          t,
+          todos: board.userTodos ?? [],
+          summary: board.todoSummary ?? null,
+          suppressedItems: board.suppressedItems ?? [],
+          rows: board.rows ?? [],
+          busyAction,
+          onOpenIssue: key => { setDrawerKey(key); setDrawerOpen(true) },
+          onLocateSession: id => openSession?.(id),
+          onViewReview: viewReview,
+          onStop: row => runAction('stopIssue', row, 'actionStopped'),
+          onContinue: row => runAction('continueIssue', row, 'actionContinued'),
+          onDiscuss: row => onDiscuss(row),
+        }) : null,
         board ? h('section', { className: 'hive-card hive-pages-toolbar', 'aria-label': t('filterAll') },
           h('div', { className: 'hive-pages-filters' },
             h('div', { className: 'hive-pages-field hive-pages-field-wide' },
@@ -4851,33 +5200,71 @@ window.__ModuleLoader__.load({
                     }, t('handoffDiscuss')))),
                 h('td', { 'data-label': t('colStatus') }, statusBadgeOf(row, t), row.actionable ? h('span', { className: 'hive-badge hive-badge-warn', style: { marginLeft: 6 } }, t('actionableBadge')) : null),
                 h('td', { 'data-label': t('colWork'), className: 'hive-cell-text' }, workTextOf(row, t)),
-                h('td', { 'data-label': t('colProgress') }, row.progress
-                  ? h('div', { className: 'hive-cell-main' }, h('span', { className: 'hive-cell-text' }, `${row.progress.ready}/${row.progress.included}`), h('span', { className: 'hive-cell-sub' }, `${t('progressReady')} / ${t('progressItems')}`))
-                  : h('span', { className: 'hive-cell-muted' }, t('progressUnknown'))),
+                h('td', { 'data-label': t('colProgress') },
+                  h('div', { className: 'hive-cell-main' },
+                    row.progress
+                      ? h('span', { className: 'hive-cell-text' }, `${row.progress.ready}/${row.progress.included} · ${t('progressReady')}`)
+                      : h('span', { className: 'hive-cell-muted' }, t('progressUnknown')),
+                    row.document?.checklist
+                      ? h('span', { className: 'hive-cell-sub' }, `${t('docChecklistRatio')} ${row.document.checklist.checkedCount}/${row.document.checklist.totalCount}`)
+                      : null,
+                    (row.progress || row.document?.checklist)
+                      ? h('span', { className: 'hive-cell-sub' }, t('docNotCompletion'))
+                      : null)),
                 h('td', { 'data-label': t('colModel') }, row.model ? h('span', { className: 'hive-mono' }, row.model) : h('span', { className: 'hive-cell-muted' }, t('unknown'))),
-                h('td', { 'data-label': t('colMembers') }, row.members?.live
-                  ? h('span', { className: 'hive-cell-text' }, `${row.members.active} ${t('membersActive')}${row.members.total}`)
-                  : h('span', { className: 'hive-cell-text' }, `${t('membersOnly')}${row.members?.total ?? 0}（${t('membersLivenessUnknown')}）`)),
+                h('td', { 'data-label': t('colMembers') },
+                  h('div', { className: 'hive-cell-main' },
+                    row.members?.live
+                      ? h('span', { className: 'hive-cell-text' }, `${row.members.active} ${t('membersActive')}${row.members.total}`)
+                      : h('span', { className: 'hive-cell-text' }, `${t('membersOnly')}${row.members?.total ?? 0}（${t('membersLivenessUnknown')}）`),
+                    row.participation && (row.participation.formalTotal > 0 || row.participation.temporaryHelpers > 0)
+                      ? h('span', { className: 'hive-cell-sub' }, [
+                          `${t('participantsFormal')} ${row.participation.formalTotal}`,
+                          row.participation.dispatchUnknown > 0 ? `${t('partDispatchUnknown')} ${row.participation.dispatchUnknown}` : null,
+                          row.participation.temporaryHelpers > 0 ? `${t('participantsHelperHint')} ${row.participation.temporaryHelpers}` : null,
+                        ].filter(Boolean).join(' · '))
+                      : null)),
                 h('td', { 'data-label': t('colRuntime') }, row.runtime ? h('span', { className: 'hive-cell-text' }, formatDuration(row.runtime.ms, t)) : h('span', { className: 'hive-cell-muted' }, '—')),
                 h('td', { 'data-label': t('colLatest') }, row.latestProgress
                   ? h('div', { className: 'hive-cell-main' }, h('span', { className: 'hive-cell-text' }, t(LATEST_LABEL[row.latestProgress.type] ?? 'latestUnknown')), h('span', { className: 'hive-cell-sub' }, formatTime(row.latestProgress.at) ?? row.latestProgress.at))
                   : h('span', { className: 'hive-cell-muted' }, '—')),
                 h('td', { 'data-label': t('colActions'), className: 'hive-cell-actions' },
-                  row.sessionId && (row.seat === 'held' || row.boardContinue?.status === 'requested' || row.boardContinue?.status === 'delivered')
+                  row.sessionId
+                    ? h('button', {
+                      type: 'button', className: 'hive-btn hive-btn-sm',
+                      onClick: () => openSession?.(row.sessionId),
+                    }, t('todoLocateSession'))
+                    : null,
+                  row.review
+                    ? h('button', {
+                      type: 'button', className: 'hive-btn hive-btn-sm',
+                      onClick: () => viewReview(row.key),
+                    }, t('todoViewReview'))
+                    : null,
+                  safeHttpHref(row.delivery?.prUrl)
+                    ? h('a', {
+                      className: 'hive-btn hive-btn-sm',
+                      href: safeHttpHref(row.delivery.prUrl),
+                      target: '_blank', rel: 'noreferrer',
+                    }, `PR #${row.delivery.prNumber ?? ''}`)
+                    : null,
+                  canShowStopControl(row)
                     ? h('button', {
                       type: 'button', className: 'hive-btn hive-btn-sm hive-btn-danger',
-                      disabled: busyAction === 'stopIssue:' + row.key,
+                      disabled: busyAction === 'stopIssue:' + row.key || row.controls?.stop?.allowed === false,
+                      title: row.controls?.stop?.reason ?? undefined,
                       onClick: () => runAction('stopIssue', row, 'actionStopped'),
                     }, busyAction === 'stopIssue:' + row.key ? t('actionBusy') : t('actionStop'))
                     : null,
                   row.manualGate?.active === true
                     ? h('button', {
                       type: 'button', className: 'hive-btn hive-btn-sm',
-                      disabled: busyAction === 'continueIssue:' + row.key,
+                      disabled: busyAction === 'continueIssue:' + row.key || row.controls?.continue?.allowed === false,
+                      title: row.controls?.continue?.reason ?? undefined,
                       onClick: () => runAction('continueIssue', row, 'actionContinued'),
                     }, busyAction === 'continueIssue:' + row.key ? t('actionBusy') : t('actionContinue'))
                     : null,
-                  (!row.sessionId || (row.seat !== 'held' && row.boardContinue?.status !== 'requested' && row.boardContinue?.status !== 'delivered')) && row.manualGate?.active !== true
+                  !row.sessionId && !row.review && row.manualGate?.active !== true
                     ? h('span', { className: 'hive-cell-muted' }, '—')
                     : null))),
                 ]),

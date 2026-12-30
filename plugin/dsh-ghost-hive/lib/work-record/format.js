@@ -1,6 +1,7 @@
 import crypto from 'node:crypto'
 import { sanitizeRecordText, sanitizeEvidenceUrl } from './sanitize.js'
 import { dutyFor, allowedNode, originLabel, ACTION_LABELS, NODE_LABELS, normalizeReceiptAction } from './roles.js'
+import { assessVerificationReuse, reuseMarkdownLines } from '../verification-reuse.js'
 
 const ROLE_ALIASES = new Map([
   ['execution', 'execution'], ['executor', 'execution'], ['执行', 'execution'], ['执行者', 'execution'],
@@ -68,12 +69,19 @@ function normalizeVersion(value, required) {
     if (!/^(?:[0-9a-f]{7,64})$/.test(commit)) throw new WorkRecordError('INVALID_WORK_RECORD', '版本提交必须是 7–64 位十六进制 Git 提交哈希。')
   }
   const label = textField(raw.label ?? raw.tag, '版本说明', LIMITS.label)
+  let digest = ''
+  if (raw.digest !== undefined && raw.digest !== null && raw.digest !== '') {
+    if (typeof raw.digest !== 'string') throw new WorkRecordError('INVALID_WORK_RECORD', '版本摘要必须是文本。')
+    const match = /^(?:sha256:)?([0-9a-f]{64})$/i.exec(raw.digest.trim())
+    if (!match) throw new WorkRecordError('INVALID_WORK_RECORD', '版本摘要 digest 必须是 sha256 十六进制值。')
+    digest = 'sha256:' + match[1].toLowerCase()
+  }
   if (branch && /[\s~^:?*\[\\]/.test(branch)) throw new WorkRecordError('INVALID_WORK_RECORD', '版本分支格式无效。')
-  if (!branch && !commit && !label) {
+  if (!branch && !commit && !label && !digest) {
     if (required) throw new WorkRecordError('INCOMPLETE_WORK_RECORD', '执行者阶段成果必须写明版本（分支、提交或版本说明）。')
     return null
   }
-  return { branch: branch || null, commit: commit || null, label: label || null }
+  return { branch: branch || null, commit: commit || null, label: label || null, ...(digest ? { digest } : {}) }
 }
 
 function normalizeVerification(value, required) {
@@ -160,6 +168,23 @@ export function prepareWorkRecord(ref, input, context = {}) {
   const version = normalizeVersion(raw.version, executor)
   const verification = normalizeVerification(raw.verification, executor)
   const evidence = normalizeEvidence(raw.evidence, true)
+  const outerTarget = version && (version.commit || version.label || version.digest)
+    ? {
+        kind: raw.reuse?.target?.kind ?? 'candidate',
+        ...(version.commit ? { commit: version.commit } : {}),
+        ...(version.label ? { version: version.label } : {}),
+        ...(version.digest ? { digest: version.digest } : {}),
+      }
+    : null
+  const reuse = raw.reuse !== undefined && raw.reuse !== null
+    ? assessVerificationReuse(raw.reuse, {
+        target: outerTarget,
+        spaceId: context.spaceId ?? null,
+        lookupPriorReceipt: context.lookupPriorReceipt ?? null,
+        executionStore: context.executionStore ?? null,
+        createError: (code, message) => new WorkRecordError(code, message),
+      })
+    : null
   if (role === 'supervisor' || role === 'diagnostician') {
     if (verification.length === 0) throw new WorkRecordError('WORK_RECORD_ANOMALY_UNVERIFIED', '监督与诊断只记录经核实的重要异常，必须提供实际验证结果。')
     if (verification.some(item => item.passed === false) || !verification.some(item => item.passed === true)) throw new WorkRecordError('WORK_RECORD_ANOMALY_UNVERIFIED', '监督与诊断异常必须由通过的实际核实验证，不记录未核实或失败猜测。')
@@ -172,8 +197,8 @@ export function prepareWorkRecord(ref, input, context = {}) {
     recordId = raw.recordId
   }
   const source = context.source && typeof context.source === 'object' ? context.source : null
-  const fields = { role, kind, node, title, summary, tradeoffs, version, verification, evidence, nextSteps, blockers, recordId, source, action, receiptId }
-  const canonical = JSON.stringify({ issue: ref.key, role, kind, title, summary, tradeoffs, version, verification, evidence, nextSteps, blockers, recordId, ...(action ? { action, receiptId } : {}) })
+  const fields = { role, kind, node, title, summary, tradeoffs, version, verification, evidence, nextSteps, blockers, recordId, source, action, receiptId, reuse }
+  const canonical = JSON.stringify({ issue: ref.key, role, kind, title, summary, tradeoffs, version, verification, evidence, nextSteps, blockers, recordId, ...(reuse ? { reuse } : {}), ...(action ? { action, receiptId } : {}) })
   const workKey = 'wr-' + crypto.createHash('sha256').update(canonical).digest('hex').slice(0, 16)
   const changedList = (input, output) => Array.isArray(input) && input.some((item, i) => typeof item === 'string' ? item !== output[i] : false)
   const verificationChanged = Array.isArray(raw.verification) && raw.verification.some((item, i) => {
@@ -193,7 +218,7 @@ export function prepareWorkRecord(ref, input, context = {}) {
     : typeof raw.version === 'string' && raw.version !== version?.label
   const redacted = raw.title !== title || raw.summary !== summary
     || changedList(raw.tradeoffs, tradeoffs) || changedList(raw.nextSteps, nextSteps) || changedList(raw.blockers, blockers)
-    || verificationChanged || evidenceChanged || versionChanged
+    || verificationChanged || evidenceChanged || versionChanged || Boolean(reuse?.redacted)
   const formatted = renderMarkdown(ref, { workKey, ...fields })
   if (formatted.markdown.length > 60000) throw new WorkRecordError('INVALID_WORK_RECORD', '工作记录正文过长（上限 60000 字符）；请精简取舍、验证结果或证据。')
   return { workKey, ...fields, ...formatted, redacted }
@@ -218,6 +243,7 @@ export function renderMarkdown(ref, fields) {
     lines.push('', '**版本**')
     if (fields.version.branch) lines.push('- 分支：' + fields.version.branch)
     if (fields.version.commit) lines.push('- 提交：' + fields.version.commit)
+    if (fields.version.digest) lines.push('- 摘要：' + fields.version.digest)
     if (fields.version.label) lines.push('- 版本说明：' + fields.version.label)
   }
   if (fields.verification.length) {
@@ -230,6 +256,9 @@ export function renderMarkdown(ref, fields) {
       const prefix = parts.length ? parts.join('，') + ' · ' : ''
       lines.push('- ' + prefix + (item.command ? '命令：' + item.command + ' · ' : '') + '结果：' + item.result)
     }
+  }
+  if (fields.reuse) {
+    lines.push(...reuseMarkdownLines(fields.reuse))
   }
   if (fields.evidence.length) {
     lines.push('', '**必要证据**')

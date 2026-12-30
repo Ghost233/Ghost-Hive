@@ -72,17 +72,20 @@ function shortSha(value) {
 export function executorWakeLines({ record = {}, intake = null } = {}) {
   const issueKey = issueKeyOf(record, intake)
   const url = textOf(intake?.url)
+  const isNoWorktree = record.worktreeMode === 'no-worktree'
   const worktree = textOf(record.worktreePath) ?? '见上方唤醒头登记'
   const branch = textOf(record.branch) ?? '见上方唤醒头登记'
   const selector = repoSelectorOf(record)
   const spaceId = textOf(record.spaceId)
   const lines = [
-    '执行者接手信息（从本次唤醒定位原单、工作树、证据与接收人）：',
+    isNoWorktree ? '执行者接手信息（无工作树模式，从本次唤醒定位原单、受验对象、证据与接收人）：' : '执行者接手信息（从本次唤醒定位原单、工作树、证据与接收人）：',
     executorRolePointer(),
     spaceId ? `- 本单协作调用 hive_exchange 时使用当前执行记录的 spaceId=${spaceId}。`
       : '- 需要协作时先用 hive_list_spaces 核实本单所属空间，再填写 hive_exchange 的 spaceId。',
     `- 原单：${issueKey}${url === null ? `（原始入口未随唤醒提供：从工单 ${issueKey} 只读获取原文与验收标准，不请求用户复述）` : `（原始入口：${url}）`}`,
-    `- 指定工作树与分支：${worktree} · ${branch}；只在该工作树与分支写入。`,
+    isNoWorktree
+      ? `- 执行现场：无工作树模式（${record.workKind === 'investigation' ? '调查任务' : '验证任务'}）；不创建临时 Git 分支、不修改源码，如需改码先回报申请工作树。`
+      : `- 指定工作树与分支：${worktree} · ${branch}；只在该工作树与分支写入。`,
     `- 本单接收人：提交结果给 Hive（候选与真实证据由 Hive 核实并安排正式独立审查）；联调/证据用 hive_exchange 发给完整工单 owner/repo#N 对应执行者；咨询、范围或契约事项交本仓负责人（hive_exchange target=owner${selector === null ? '' : `，repository=${selector}`}）。`,
     ...executorProtocolLines(),
   ]

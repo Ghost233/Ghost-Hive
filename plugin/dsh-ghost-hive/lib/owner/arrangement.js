@@ -3,6 +3,8 @@
 // Real intake prerequisites remain authoritative; owner sequencing and executor advice are explicit, adjustable local scheduling.
 import { randomUUID } from 'node:crypto'
 import { parseIssueReference } from '../github-issue.js'
+import { isSummaryIntake } from './convert.js'
+import { isNoWorktreeMode, SHARED_DELIVERY_ALLOWED_KEYS, SHARED_DELIVERY_KEY_RE } from '../worktree.js'
 
 export const OWNER_ARRANGEMENT_SCHEMA_VERSION = 1
 export const DEFAULT_REWORK_BACKLOG_THRESHOLD = 2
@@ -49,6 +51,54 @@ function normalizeAdviceAfter(raw) {
   })
   if (new Set(keys).size !== keys.length) throw new ArrangementError('ADVICE_PAYLOAD_INVALID', '顺序建议 after 不应包含重复工单引用。')
   return keys
+}
+
+export function normalizeSharedDeliveryOption(raw, { repoKey = null, ticketKey = null } = {}) {
+  if (raw === undefined || raw === null) return null
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new ArrangementError('SHARED_DELIVERY_INVALID', 'sharedDelivery 参数必须是对象。')
+  }
+  for (const field of Object.keys(raw)) {
+    if (!SHARED_DELIVERY_ALLOWED_KEYS.has(field)) {
+      throw new ArrangementError('SHARED_DELIVERY_FORBIDDEN_FIELD', `sharedDelivery 不允许指定字段 ${field}（禁止模型指定路径、分支或底层标识）。`)
+    }
+  }
+  const mode = raw.mode ?? 'serial'
+  if (!['serial', 'parallel', 'independent'].includes(mode)) {
+    throw new ArrangementError('SHARED_DELIVERY_INVALID', `不支持的共享交付模式：${String(mode)}`)
+  }
+  let key = null
+  if (raw.key !== undefined && raw.key !== null) {
+    if (typeof raw.key !== 'string' || !SHARED_DELIVERY_KEY_RE.test(raw.key)) {
+      throw new ArrangementError('SHARED_DELIVERY_INVALID', 'sharedDelivery.key 必须是安全标识（字母数字开头，仅含字母数字与 ._:-，长度 1–80）。')
+    }
+    key = raw.key
+  }
+  let fromIssue = null
+  if (raw.fromIssue !== undefined && raw.fromIssue !== null) {
+    if (typeof raw.fromIssue === 'number') {
+      if (!Number.isSafeInteger(raw.fromIssue) || raw.fromIssue <= 0) {
+        throw new ArrangementError('SHARED_DELIVERY_INVALID', 'sharedDelivery.fromIssue 必须是正整数工单号。')
+      }
+      fromIssue = raw.fromIssue
+    } else if (typeof raw.fromIssue === 'string' && raw.fromIssue.trim() !== '') {
+      const parsed = parseIssueReference(raw.fromIssue.trim().replace(/^github\.com\//, ''))
+      if (repoKey && parsed.repoKey !== repoKey) {
+        throw new ArrangementError('OWNER_ARRANGE_CROSS_REPO_FORBIDDEN', 'sharedDelivery.fromIssue 只能引用同一仓库工单。')
+      }
+      fromIssue = parsed.number
+    } else {
+      throw new ArrangementError('SHARED_DELIVERY_INVALID', 'sharedDelivery.fromIssue 必须是正整数工单号或同仓完整引用。')
+    }
+    const self = parseKey(ticketKey)
+    if (self && self.number === fromIssue) {
+      throw new ArrangementError('SHARED_DELIVERY_INVALID', 'sharedDelivery.fromIssue 不能指向工单自身。')
+    }
+  }
+  if (mode === 'serial' && !key && fromIssue === null) {
+    throw new ArrangementError('SHARED_DELIVERY_INVALID', '串行共享工作树必须指定 key 或 fromIssue。')
+  }
+  return { mode, ...(key ? { key } : {}), ...(fromIssue !== null ? { fromIssue } : {}) }
 }
 
 /** Count unfinished rework items in the same space+repo; terminal records and other repos never throttle. */
@@ -98,6 +148,11 @@ export function normalizeArrangementTicket(input, { rootKey = null, repoKey = nu
     if (!parsedAfter || !/^[^/#]+\/[^/#]+\/[^/#]+$/.test(parsedAfter.repoKey) || !Number.isSafeInteger(parsedAfter.number) || parsedAfter.number < 1) throw new ArrangementError('ARRANGEMENT_TICKET_INVALID', `安排顺序包含无效工单引用：${value}`)
     return parsedAfter.key
   })
+  const noWorktree = isNoWorktreeMode(input)
+  const sharedDelivery = normalizeSharedDeliveryOption(input?.sharedDelivery, { repoKey: ticketRepo, ticketKey: parsed.key })
+  if (sharedDelivery && noWorktree) {
+    throw new ArrangementError('SHARED_WORKTREE_NOWORKTREE_CONFLICT', `${parsed.key} 处于 noWorktree 模式，与共享工作树互斥。`)
+  }
   return {
     key: parsed.key,
     repoKey: ticketRepo,
@@ -123,6 +178,8 @@ export function normalizeArrangementTicket(input, { rootKey = null, repoKey = nu
     readyToStart: input?.readyToStart ?? input?.readiness?.readyToStart ?? (input?.blocked === true ? false : null),
     readinessBlockers: uniqueStrings(input?.readinessBlockers ?? input?.readiness?.blockers),
     executableScope: input?.executableScope ?? null,
+    ...(noWorktree ? { noWorktree: true } : {}),
+    ...(sharedDelivery ? { sharedDelivery } : {}),
     plannedAt: input?.plannedAt ?? now,
     updatedAt: input?.updatedAt ?? now,
     note: input?.note ?? null,
@@ -147,6 +204,7 @@ export function createOwnerArrangement({ spaceId, repoKey, rootKey, rootTitle = 
   const rootItem = normalized.find(ticket => ticket.key === rootKey)
   rootItem.executable = false; rootItem.summary = true; rootItem.role = 'summary'; rootItem.included = true; rootItem.cancelled = false; rootItem.hold = false; rootItem.after = []
   validateAfterGraph(normalized)
+  validateSharedDeliveryLinks(normalized)
   return {
     id: id ?? 'arrangement-' + randomUUID(), schemaVersion: OWNER_ARRANGEMENT_SCHEMA_VERSION,
     spaceId, repoKey, rootKey, rootTitle: rootTitle ?? rootItem.title ?? null,
@@ -180,6 +238,30 @@ function validateAfterGraph(tickets) {
   for (const ticket of tickets) visit(ticket.key)
 }
 
+function validateSharedDeliveryLinks(tickets) {
+  const byNumber = new Map(tickets.map(ticket => [ticket.number, ticket]))
+  for (const ticket of tickets) {
+    if (!ticket.sharedDelivery) continue
+    if (ticket.noWorktree === true) {
+      throw new ArrangementError('SHARED_WORKTREE_NOWORKTREE_CONFLICT', `${ticket.key} 处于 noWorktree 模式，与共享工作树互斥。`)
+    }
+    if (ticket.sharedDelivery.fromIssue !== undefined && ticket.sharedDelivery.fromIssue !== null) {
+      const target = byNumber.get(ticket.sharedDelivery.fromIssue)
+      if (!target) continue
+      if (target.key === ticket.key) throw new ArrangementError('SHARED_DELIVERY_INVALID', 'sharedDelivery.fromIssue 不能指向工单自身。')
+      if (target.executable !== true || target.summary === true || target.role === 'summary' || target.cancelled === true) {
+        throw new ArrangementError('SHARED_DELIVERY_INVALID', `sharedDelivery.fromIssue 不能指向汇总单或已取消工单：${target.key}`)
+      }
+      if (target.noWorktree === true) {
+        throw new ArrangementError('SHARED_WORKTREE_NOWORKTREE_CONFLICT', `${target.key} 处于 noWorktree 模式，不能作为共享工作树来源。`)
+      }
+      if (ticket.sharedDelivery.mode === 'serial' && target.sharedDelivery?.mode === 'independent') {
+        throw new ArrangementError('SHARED_WORKTREE_INDEPENDENT_DELIVERY', `${target.key} 标记为独立交付，不能作为串行共享工作树来源。`)
+      }
+    }
+  }
+}
+
 export function updateOwnerArrangement({ arrangement, actorSessionId = null, note = null, adjustments = [], policy = null, now = new Date().toISOString() } = {}) {
   if (!arrangement || !Array.isArray(arrangement.tickets)) throw new ArrangementError('ARRANGEMENT_NOT_FOUND', '没有可调整的负责人安排。')
   const next = structuredClone(arrangement)
@@ -190,7 +272,7 @@ export function updateOwnerArrangement({ arrangement, actorSessionId = null, not
     const ticket = byKey.get(ref)
     if (!ticket) throw new ArrangementError('ARRANGEMENT_TICKET_NOT_FOUND', `${ref || '未知工单'} 不在本次负责人安排内，不能调整。`)
     if (ticket.key === next.rootKey) throw new ArrangementError('SUMMARY_NOT_EXECUTABLE', '主管分配的原单承担汇总，不进入执行安排；请调整其下级任务。')
-    const before = { after: [...ticket.after], priority: ticket.priority, hold: ticket.hold, kind: ticket.kind, included: ticket.included, cancelled: ticket.cancelled === true, note: ticket.note }
+    const before = { after: [...ticket.after], priority: ticket.priority, hold: ticket.hold, kind: ticket.kind, included: ticket.included, cancelled: ticket.cancelled === true, sharedDelivery: ticket.sharedDelivery ?? null, noWorktree: ticket.noWorktree === true, note: ticket.note }
     if (adjustment.after !== undefined) ticket.after = uniqueStrings(adjustment.after).map(normalizeKey)
     if (adjustment.priority !== undefined) {
       if (!Number.isFinite(adjustment.priority)) throw new ArrangementError('ARRANGEMENT_PRIORITY_INVALID', '人工优先级必须是有限数字。')
@@ -206,8 +288,20 @@ export function updateOwnerArrangement({ arrangement, actorSessionId = null, not
       else ticket.excludeReason = null
     } else if (adjustment.exclude === true) { ticket.included = false; ticket.excludeReason = adjustment.note ?? '负责人暂不安排' }
     if (adjustment.note !== undefined) ticket.note = adjustment.note
+    if (adjustment.noWorktree !== undefined) {
+      if (adjustment.noWorktree === true) ticket.noWorktree = true
+      else delete ticket.noWorktree
+    }
+    if (adjustment.sharedDelivery !== undefined) {
+      const normalizedShared = normalizeSharedDeliveryOption(adjustment.sharedDelivery, { repoKey: ticket.repoKey, ticketKey: ticket.key })
+      if (normalizedShared) ticket.sharedDelivery = normalizedShared
+      else delete ticket.sharedDelivery
+    }
+    if (ticket.sharedDelivery && ticket.noWorktree === true) {
+      throw new ArrangementError('SHARED_WORKTREE_NOWORKTREE_CONFLICT', `${ticket.key} 处于 noWorktree 模式，与共享工作树互斥。`)
+    }
     ticket.updatedAt = now
-    const after = { after: ticket.after, priority: ticket.priority, hold: ticket.hold, kind: ticket.kind, included: ticket.included, cancelled: ticket.cancelled === true, note: ticket.note }
+    const after = { after: ticket.after, priority: ticket.priority, hold: ticket.hold, kind: ticket.kind, included: ticket.included, cancelled: ticket.cancelled === true, sharedDelivery: ticket.sharedDelivery ?? null, noWorktree: ticket.noWorktree === true, note: ticket.note }
     if (JSON.stringify(before) !== JSON.stringify(after)) changes.push({ ticketKey: ticket.key, before, after })
   }
   if (policy !== null && policy !== undefined) {
@@ -216,6 +310,7 @@ export function updateOwnerArrangement({ arrangement, actorSessionId = null, not
     if (JSON.stringify(beforePolicy) !== JSON.stringify(next.policy)) changes.push({ policy: { before: beforePolicy, after: next.policy } })
   }
   validateAfterGraph(next.tickets)
+  validateSharedDeliveryLinks(next.tickets)
   if (changes.length === 0) return { ...arrangement, changed: false }
   next.revision = (Number.isSafeInteger(arrangement.revision) ? arrangement.revision : 1) + 1
   next.updatedAt = now
@@ -353,7 +448,7 @@ export function evaluateOwnerArrangement({ arrangement, intakeStore = null, exec
     const evaluate = () => {
       if (!ticket.included) return { state: 'excluded', allowed: false, code: 'OWNER_EXCLUDED', reason: ticket.excludeReason ?? '负责人已将本单排除在当前安排之外，仍保留原工单归属。' }
       if (ticket.cancelled || current?.cancelled === true || (lookup && current && current.included === false && current.role !== 'gap')) return { state: 'cancelled', allowed: false, code: 'TICKET_CANCELLED', reason: current?.reason ?? '工单已从当前执行范围取消，不派发。' }
-      if (ticket.key === arrangement.rootKey || ticket.summary || ticket.role === 'summary' || current?.summary === true || current?.role === 'summary') return { state: 'summary-rollup-only', allowed: false, code: 'SUMMARY_NOT_EXECUTABLE', reason: '汇总工单只接收并展示下级结果，不建立执行会话或工作树，不重复执行。' }
+      if (ticket.key === arrangement.rootKey || ticket.summary || ticket.role === 'summary' || isSummaryIntake(current)) return { state: 'summary-rollup-only', allowed: false, code: 'SUMMARY_NOT_EXECUTABLE', reason: '汇总工单只接收并展示下级结果，不建立执行会话或工作树，不重复执行。' }
       if (lookup && !current) return { state: 'blocked', allowed: false, code: 'ARRANGEMENT_ITEM_OUT_OF_SCOPE', reason: '该单已不在原安排的当前接管范围内；保留独立归属，需负责人重新核实。' }
       const execution = typeof executionStore?.getByIssue === 'function' ? executionStore.getByIssue(ticket.repoKey, ticket.number) : null
       const executionResult = executionResultOf(execution)
@@ -450,6 +545,8 @@ export function buildOwnerSummaryReport({ arrangement, evaluation = null, intake
       after: [...ticket.after], state: ticket.state, stateLabel: labelOf(ticket.state),
       gate: { allowed: ticket.allowed, code: ticket.code, reason: ticket.reason }, waitingFor: ticket.waitingFor ?? [],
       execution: ticket.execution ?? null, result: ticket.state === 'result-ready' ? result : null,
+      ...(ticket.sharedDelivery ? { sharedDelivery: ticket.sharedDelivery } : {}),
+      ...(ticket.noWorktree === true ? { noWorktree: true } : {}),
       advice: (evaluated.advice ?? []).filter(item => item.ticketKey === ticket.key).map(item => ({ id: item.id, kind: item.kind, status: item.status, note: item.note, authorSessionId: item.authorSessionId })),
     })
   }

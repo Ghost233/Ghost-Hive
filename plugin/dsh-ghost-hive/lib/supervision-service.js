@@ -23,6 +23,8 @@ import { withOwningPlan, parseAcceptanceItems, planManualGate, summarizeUserTurn
 import { spaceLifecycleOf } from './store.js'
 import { planHandoffRecall, recallResolved, shouldResolveRecallState } from './supervision/handoff.js'
 import { openFollowupVerificationStore, planFollowupVerification, classifyFollowupVerification, summarizeFollowupVerification, findingSummaries } from './supervision/followup.js'
+import { PLAN_WAIT_KIND } from './supervision/plan-continuation.js'
+import { isSummaryIntake } from './owner/convert.js'
 
 const execGit = promisify(execFile)
 
@@ -143,6 +145,8 @@ export function createSupervisionService({
   supervisionSessions = null,
   diagnosis = null,
   readEvents = null,
+  readIssuePlan = null,
+  participationStore = null,
   requestHandoffRecall = null,
   now = Date.now,
   isPaused = null,
@@ -156,6 +160,12 @@ export function createSupervisionService({
   // owned by the Host and is never shortened or deleted by this ledger.
   const inspectionHistory = openInspectionHistoryStore(path.join(stateDir, 'inspection-history.json'))
   const followupStore = openFollowupVerificationStore(path.join(stateDir, 'supervision-followups.json'))
+  const activeParticipationOf = issueKey => {
+    if (typeof participationStore?.getIssue !== 'function' || !issueKey) return null
+    const entry = participationStore.getIssue(issueKey)
+    if (!entry || !Array.isArray(entry.assignments)) return null
+    return entry.assignments.some(item => item && item.status !== 'cancelled') ? entry : null
+  }
   const settings = {
     enabled: config.enabled !== false,
     ...serviceSelection(config),
@@ -289,8 +299,13 @@ export function createSupervisionService({
     }
     const initialHold = blocked()
     if (initialHold) return initialHold
+    if (isSummaryIntake(intake) || Boolean(record?.convertedToSummary)) {
+      return { issueKey: record.issueKey, action: 'skip', state: 'summary-only', category: 'real-wait', suppressed: false, reason: '工单已转为纯汇总，不再找回或唤醒原执行者' }
+    }
     const markerBefore = record.handoffRecall ?? null
-    if (markerBefore === null) {
+    const activeParticipation = activeParticipationOf(record.issueKey)
+    const hasPlanContext = task.issuePlan !== undefined || record.safeWait?.kind === PLAN_WAIT_KIND || Boolean(record.planContinuation) || Boolean(activeParticipation)
+    if (markerBefore === null && !hasPlanContext) {
       if (intake.bodyTruncated === true) return null
       const items = parseAcceptanceItems(intake.bodyExcerpt ?? '')
       if (items.length === 0 || items.every(item => item.done)) return null
@@ -315,6 +330,18 @@ export function createSupervisionService({
     const nativeFacts = await readNativeFacts(latest.sessionId)
     const changed = blocked()
     if (changed) return changed
+    let issuePlan = task.issuePlan
+    if (issuePlan === undefined && typeof readIssuePlan === 'function'
+      && latest.seats?.at(-1)?.status === 'released'
+      && latest.deliveries?.at(-1)?.endKind === 'completed') {
+      try {
+        issuePlan = await readIssuePlan({ ...task, record: latest, intake })
+      } catch (error) {
+        issuePlan = { status: 'unreadable', reason: String(error?.message ?? error).slice(0, 160), comment: null, plan: null }
+      }
+      const changedAfterPlan = blocked()
+      if (changedAfterPlan) return changedAfterPlan
+    }
     const refreshed = executionStore.getById(record.id)
     if (!sameExecutionRound(refreshed, latest) || JSON.stringify(refreshed.handoffRecall ?? null) !== JSON.stringify(markerNow)) return null
     const evidence = {
@@ -329,6 +356,8 @@ export function createSupervisionService({
       queueLength: nativeFacts.queueLength ?? 0,
       pendingInput: nativeFacts.pendingInput ?? [],
       offlineBlocked: offlineBlockedOf(latest),
+      ...(issuePlan !== undefined ? { issuePlan } : {}),
+      ...(activeParticipation ? { participation: activeParticipation } : {}),
     }
     const decision = planHandoffRecall({ record: latest, intake: withOwningPlan(intake, intakeStore), review: reviewStore?.getLatestByIssue?.(latest.repoKey, latest.number) ?? task.review ?? null, evidence, now: nowMs })
     const issueKey = latest.issueKey
@@ -399,7 +428,16 @@ export function createSupervisionService({
           applied = true
         })
       } catch (error) { logger?.warn?.('dsh-ghost-hive handoff recall resolve: ' + (error?.stack ?? error)) }
-      if (applied) return { issueKey, action: 'resolved', state: decision.state, category: decision.category, deliveryId: markerNow.deliveryId ?? null, reason: decision.reason, suppressed: false }
+      if (applied && decision.state !== 'plan-step-ready') return { issueKey, action: 'resolved', state: decision.state, category: decision.category, deliveryId: markerNow.deliveryId ?? null, reason: decision.reason, suppressed: false }
+    }
+    if (decision.state === 'plan-step-ready' && decision.planContinuation) {
+      let callback = 'no-callback'
+      if (typeof requestHandoffRecall === 'function') {
+        callback = 'queued'
+        try { await requestHandoffRecall({ issueKey, spaceId: intake.spaceId ?? latest.spaceId, planContinuation: decision.planContinuation, record: executionStore.getById(latest.id) ?? latest, intake }) }
+        catch (error) { callback = 'callback-failed'; logger?.warn?.('dsh-ghost-hive plan continuation wake: ' + (error?.stack ?? error)) }
+      }
+      return { issueKey, action: 'queued', state: decision.state, category: decision.category, deliveryId: decision.planContinuation.deliveryId, targetSessionId: decision.planContinuation.sessionId, callback, suppressed: false, reason: decision.reason }
     }
     return { issueKey, action: decision.suppressed === true ? 'suppressed' : 'skip', state: decision.state, category: decision.category, deliveryId: decision.deliveryId ?? markerNow?.deliveryId ?? null, suppressed: decision.suppressed === true, reason: decision.reason, ...(followup ? { followup: summarizeFollowupVerification(followup) } : {}) }
   }

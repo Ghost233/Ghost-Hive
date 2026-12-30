@@ -28,8 +28,12 @@ import path from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { syncExecution, readSessionEvents, summarizeDelivery, summarizeTurns, activeJobsFor } from './execution.js'
 import { dispatchIssueExecution, sameDirectory } from './execution.js'
+import { createMessageChannel } from './messages/channel.js'
 import { errorFingerprint } from './diagnostics.js'
 import { assertStandaloneScene } from './standalone/scene.js'
+import { assertTargetMatches, isNoWorktreeExecution, normalizeVerificationTarget, resolveNoWorktreeWorkspace } from './no-worktree.js'
+import { verifyCandidateStateForRecovery } from './candidate-artifact.js'
+import { checkSharedWriterHeld } from './worktree.js'
 
 export const RECOVERY_STATES = new Set([
   'stopped',
@@ -154,7 +158,25 @@ export function preservationFacts(record, worktreeStore) {
  * `receipts` maps deliveryId -> { landed, endSeq, endKind, probeError? } for every
  * delivery whose native receipt is incomplete in the persisted record.
  */
-export function classifyRecovery({ record, session, pendingInput, receipts }) {
+function noWorktreeFacts(record, { intake = null, resolveSpace = null, workspaceRegistry = null } = {}) {
+  const base = { exists: false, readable: false, mode: 'no-worktree', workspacePath: null, toplevel: null, commonDir: null, branch: null, head: null, dirtyPaths: null, backlinkStatus: null }
+  if (!intake || typeof resolveSpace !== 'function') return base
+  try {
+    const space = resolveSpace(record)
+    const resolved = resolveNoWorktreeWorkspace({ space, intake, workspaceRegistry })
+    return { ...base, exists: true, readable: true, workspacePath: resolved.workspacePath }
+  } catch (error) {
+    return { ...base, error: slice(error?.message ?? String(error)) }
+  }
+}
+
+export function classifyRecovery({ record, session, pendingInput, receipts, expectedCwd = undefined }) {
+  const expectedPath = expectedCwd !== undefined ? expectedCwd : (record?.worktreePath ?? null)
+  const matchesExpectedCwd = cwd => {
+    if (!expectedPath) return true
+    if (sameDirectory(cwd, expectedPath)) return true
+    return path.normalize(String(cwd)) === path.normalize(String(expectedPath))
+  }
   if (!record) throw new Error('缺少执行登记，无法分类恢复状态。')
   // 待决先于门闩：恢复报告以「用户仍欠答复」为优先事实；门闩只阻止自动续做，
   // 两者并存时动作同样被拒（redispatch/reopen 都会被状态校验拦截）。
@@ -200,8 +222,8 @@ export function classifyRecovery({ record, session, pendingInput, receipts }) {
     if (!receipt) { conflicts.push({ id: delivery.id, reason: '回执核对缺失' }); continue }
     if (receipt.probeError) { conflicts.push({ id: delivery.id, reason: '回执只读核对受阻：' + slice(receipt.probeError) }); continue }
     if (session.cwd === undefined || session.cwd === null) { conflicts.push({ id: delivery.id, reason: '会话工作目录未知，无法核对工作树绑定' }); continue }
-    if (record.worktreePath && session.cwd !== record.worktreePath) {
-      conflicts.push({ id: delivery.id, reason: '会话工作目录与登记工作树不一致（' + slice(session.cwd) + '）' })
+    if (expectedPath && !matchesExpectedCwd(session.cwd)) {
+      conflicts.push({ id: delivery.id, reason: '会话工作目录与登记工作区/工作树不一致（' + slice(session.cwd) + '）' })
       continue
     }
     // 有限日志/队列的缺席不是未落地的证明：分页上限、压缩、丢失的回执都会造成
@@ -214,8 +236,8 @@ export function classifyRecovery({ record, session, pendingInput, receipts }) {
     if (delivery.status !== 'rejected') continue
     if (seat?.deliveryId && delivery.id !== seat.deliveryId) continue
     if (session.cwd === undefined || session.cwd === null) { conflicts.push({ id: delivery.id, reason: '会话工作目录未知，无法核对工作树绑定' }); continue }
-    if (record.worktreePath && session.cwd !== record.worktreePath) {
-      conflicts.push({ id: delivery.id, reason: '会话工作目录与登记工作树不一致（' + slice(session.cwd) + '）' })
+    if (expectedPath && !matchesExpectedCwd(session.cwd)) {
+      conflicts.push({ id: delivery.id, reason: '会话工作目录与登记工作区/工作树不一致（' + slice(session.cwd) + '）' })
       continue
     }
     eligible.push({ id: delivery.id, basis: 'native-rejected' })
@@ -314,6 +336,9 @@ export async function reconcileIssueExecution({
   agents = null,
   subagents = null,
   jobs = null,
+  workspaceRegistry = null,
+  intakeStore = null,
+  resolveSpace = null,
   signal = null,
 } = {}) {
   if (!executionStore) throw new Error('核对需要执行登记存储。')
@@ -433,9 +458,12 @@ export async function reconcileIssueExecution({
     }
   }
   record = executionStore.getByIssue(repoKey, number)
-  const classification = classifyRecovery({ record, session, pendingInput: session.pendingInput, receipts })
+  const isNoWt = isNoWorktreeExecution(record)
+  const intake = isNoWt ? (intakeStore?.listTakeovers?.().find(item => item.repoKey === repoKey && item.number === number) ?? null) : null
+  const worktree = isNoWt ? noWorktreeFacts(record, { intake, resolveSpace, workspaceRegistry }) : gitFacts(record.worktreePath)
+  const expectedCwd = isNoWt ? (worktree.workspacePath ?? null) : record.worktreePath
+  const classification = classifyRecovery({ record, session, pendingInput: session.pendingInput, receipts, expectedCwd })
   // classification 可能在同步/收尾之后变化（如收据核回、席位释放），调用方用最新值。
-  const worktree = gitFacts(record.worktreePath)
   return {
     record, classification, session, receipts, worktree, syncError,
     zombieTurnRecovered, dormantAgentRelease,
@@ -527,7 +555,7 @@ export async function recoverIssueExecution(options = {}) {
   const previous = recoveryChains.get(issueKey) ?? Promise.resolve()
   const run = previous.then(() => {
     options.signal?.throwIfAborted()
-    return recoverIssueLocked(options)
+    return recoverIssueLocked({ ...options, gate })
   })
   const tail = run.catch(() => {})
   recoveryChains.set(issueKey, tail)
@@ -554,12 +582,23 @@ async function recoverIssueLocked({
   workspaceRegistry = null,
   worktreeStore = null,
   iterationStore = null,
+  liveSessions = null,
+  setPermission = null,
+  permissionPresets = null,
+  stateDir = null,
+  outputRoot = null,
+  artifactRoots = null,
+  verifySignature = null,
+  verifiedArtifactReceipts = null,
   resolveSpace = null,
   verifyCaller = null,
   checkIssueFresh = null,
   onReconciled = null,
   prepareWorktree = null,
   managed = null,
+  messageChannel = createMessageChannel({ executionStore }),
+  modelForRole = null,
+  gate = null,
   errorBasis = null,
   env = process.env,
   signal = null,
@@ -607,7 +646,7 @@ async function recoverIssueLocked({
 
   // 1-3) 停稳同步、真实原生输入与回执核对复用 reconcileIssueExecution
   //      （T58b 单项错误重查与正式恢复是同一核对核心，证据口径一致）。
-  const reconciled = await reconcileIssueExecution({ repoKey, number, executionStore, sessionController, agents, subagents, jobs, signal: abort, cancelOpenTurn: !managed })
+  const reconciled = await reconcileIssueExecution({ repoKey, number, executionStore, sessionController, agents, subagents, jobs, workspaceRegistry, intakeStore, resolveSpace, signal: abort, cancelOpenTurn: !managed })
   const { record, classification, session, receipts, worktree } = reconciled
   const result = {
     action,
@@ -675,10 +714,46 @@ async function recoverIssueLocked({
   const space = resolveSpace(record)
   const seat = record.seats.at(-1)
   const issueKey = record.issueKey
+  const dispatch = async options => {
+    const { deliveryId } = options
+    const outcome = await messageChannel.sendFormalDispatch({
+      eventId: `formal-resume:${issueKey}:${deliveryId}`,
+      messageId: deliveryId,
+      issueKey,
+      spaceId: space.id,
+      resume: true,
+      admit: managed?.allowed ?? (() => gate?.canAct?.() !== false),
+    }, () => dispatchIssueExecution({ ...options, modelForRole }))
+    if (outcome.skipped) throw new Error('恢复投递未获准：' + outcome.reason)
+    return outcome.record
+  }
   // 分类与授权核对的现场以此时登记的会话为准；释放/投递之间任何会话变更都在
   // 锁内被 #25/#26 的原会话约束拒绝，绝不自动另开。
   const verifiedSessionId = record.sessionId
   const recoverySlot = { slotId: seat.slotId, status: 'granted', spaceId: space.id, issueKey, resources: seat.resources ?? [], expiresAt: null }
+  const verifyRecoveryCandidate = ({ currentRecord, currentIntake, currentSpace, repoWorkspacePath = null }) => {
+    const execTarget = currentRecord?.verificationTarget == null ? null : normalizeVerificationTarget(currentRecord.verificationTarget)
+    const intakeTarget = currentIntake?.verificationTarget == null ? null : normalizeVerificationTarget(currentIntake.verificationTarget)
+    if (execTarget && intakeTarget) assertTargetMatches(execTarget, intakeTarget)
+    let resolvedRepoPath = repoWorkspacePath
+    if (!resolvedRepoPath && currentSpace && currentIntake?.repoKey) {
+      try { resolvedRepoPath = resolveNoWorktreeWorkspace({ space: currentSpace, intake: currentIntake, workspaceRegistry }).workspacePath } catch { resolvedRepoPath = currentSpace?.repo?.workspacePath ?? null }
+    }
+    return verifyCandidateStateForRecovery({
+      record: currentRecord,
+      intake: currentIntake,
+      space: currentSpace,
+      executionStore,
+      stateDir,
+      outputRoot,
+      repoWorkspacePath: resolvedRepoPath,
+      artifactRoots,
+      verifySignature,
+      verifiedArtifactReceipts,
+      execTarget,
+      intakeTarget,
+    })
+  }
 
   if (action === 'redispatch') {
     // #138: a non-empty native queue means work is still pending; never push a
@@ -692,24 +767,39 @@ async function recoverIssueLocked({
     // 5a) 仅持久化的原生拒绝/撤回（从未受理）可经授权重投：旧键原样保留（已关闭，
     // 永不重发），席位带证释放后用新稳定键补投；#25/#26 的原会话约束随锁传递，
     // 同步窗口内会话被替换时拒绝投递而不是自动另开。
+    const isNoWt = isNoWorktreeExecution(record)
+    if (!isNoWt) {
+      const writerCheck = checkSharedWriterHeld({ worktreeStore, worktreeId: record.worktreeId, repoKey, number, issueKey, action: '重投' })
+      if (!writerCheck.ok) {
+        const err = new Error(writerCheck.message)
+        err.code = writerCheck.code
+        throw err
+      }
+    }
+    const nwWorkspace = isNoWt ? resolveNoWorktreeWorkspace({ space, intake, workspaceRegistry }) : null
+    verifyRecoveryCandidate({ currentRecord: record, currentIntake: intake, currentSpace: space, repoWorkspacePath: nwWorkspace?.workspacePath ?? null })
     if (classification.state === 'provably-lost') {
       if (record.sessionId === null) throw new Error('登记无执行会话，不能向空会话重投。')
       if (session.status !== 'readable') throw new Error('原执行会话不可核对，拒绝重投。')
       if (session.running === true) throw new Error('原执行会话仍在运行，拒绝重投（不会抢占）。')
       if (session.cwd === undefined || session.cwd === null) throw new Error('会话工作目录未知，拒绝重投。')
-      if (record.worktreePath && session.cwd !== record.worktreePath) throw new Error('会话工作目录与登记工作树不一致，拒绝重投。')
-      if (!worktree.readable) throw new Error('工作树 Git 现场不可读，拒绝重投。')
+      if (isNoWt) {
+        if (!sameDirectory(session.cwd, nwWorkspace.workspacePath)) throw new Error('无工作树会话工作目录与绑定仓库工作区不一致，拒绝重投。')
+      } else {
+        if (record.worktreePath && session.cwd !== record.worktreePath) throw new Error('会话工作目录与登记工作树不一致，拒绝重投。')
+        if (!worktree.readable) throw new Error('工作树 Git 现场不可读，拒绝重投。')
+      }
       const eligibleIds = classification.deliveries.map(item => item.id)
       executionStore.releaseSeat(record.id, {
         reason: 'recovery-provably-lost',
         evidence: { deliveries: eligibleIds, basis: 'persisted native rejection/withdrawal (never admitted)', receipts: Object.fromEntries([...receipts].map(([id, r]) => [id, { landed: r.landed, inLog: r.inLog, inQueue: r.inQueue }])) },
       })
-    } else if (!worktree.readable) {
+    } else if (!isNoWt && !worktree.readable) {
       throw new Error('工作树 Git 现场不可读，拒绝重投。')
     }
     const before = executionStore.getByIssue(repoKey, number)
     const newDeliveryId = 'hive-recovery-' + number + '-' + (before.deliveries.length + 1)
-    const dispatched = await dispatchIssueExecution({
+    const dispatched = await dispatch({
       space,
       intake,
       slot: recoverySlot,
@@ -722,6 +812,18 @@ async function recoverIssueLocked({
       agents,
       subagents,
       jobs,
+      liveSessions,
+      setPermission,
+      permissionPresets,
+      noWorktree: isNoWt ? true : null,
+      worktreeMode: isNoWt ? 'no-worktree' : null,
+      workKind: isNoWt ? (record.workKind ?? intake.workKind ?? null) : null,
+      verificationTarget: isNoWt ? (record.verificationTarget ?? intake.verificationTarget ?? null) : null,
+      stateDir,
+      outputRoot,
+      artifactRoots,
+      verifySignature,
+      verifiedArtifactReceipts,
       deliveryId: newDeliveryId,
       instruction: '',
       prepareWorktree: prepareWorktree ?? undefined,
@@ -741,43 +843,92 @@ async function recoverIssueLocked({
     return { ...result, redispatch: { deliveryId: newDeliveryId, sessionId: dispatched.sessionId }, record: summarizeRecord(after) }
   }
 
-  // 5b) reopen：#75/Q97 保全门槛（登记/同公共目录/分支/基线/列表可读/无占用），
-  // 矛盾或不明保持原登记，不删除任何东西；目录缺失才不恢复。
-  const preservation = preservationFacts(record, worktreeStore)
-  result.preservation = { reasons: preservation.reasons, registered: preservation.registered, git: preservation.git }
-  if (preservation.reasons.length > 0) {
-    throw new Error('工作树保全门槛未通过：' + preservation.reasons.join('；') + '。保留原登记与会话关联，不另开。')
+  // 5b) reopen：无工作树验证/调查只核对绑定仓库工作区且保持只读预设，
+  // 无需 Git 分支或 worktreeStore 登记；普通工作树仍完整执行 #75/Q97 保全门槛。
+  const isNoWt = isNoWorktreeExecution(record)
+  let preservation = null
+  let evidence
+  if (isNoWt) {
+    const nwWorkspace = resolveNoWorktreeWorkspace({ space, intake, workspaceRegistry })
+    if (session.status !== 'not-found' || (managed && session.row)) throw new Error('原会话仍可核对，不属于不可找回；拒绝另开。')
+    if (session.listReadable !== true) throw new Error('原生会话列表不可读，无法核对占用；保持待核实，拒绝另开。')
+    verifyRecoveryCandidate({ currentRecord: record, currentIntake: intake, currentSpace: space, repoWorkspacePath: nwWorkspace.workspacePath })
+    evidence = {
+      originalSessionId: record.originalSessionId ?? record.sessionId,
+      mode: 'no-worktree',
+      workspacePath: nwWorkspace.workspacePath,
+    }
+  } else {
+    verifyRecoveryCandidate({ currentRecord: record, currentIntake: intake, currentSpace: space })
+    preservation = preservationFacts(record, worktreeStore)
+    result.preservation = { reasons: preservation.reasons, registered: preservation.registered, git: preservation.git }
+    if (preservation.reasons.length > 0) {
+      throw new Error('工作树保全门槛未通过：' + preservation.reasons.join('；') + '。保留原登记与会话关联，不另开。')
+    }
+    if (session.status !== 'not-found' || (managed && session.row)) throw new Error('原会话仍可核对，不属于不可找回；拒绝另开。')
+    if (session.listReadable !== true) throw new Error('原生会话列表不可读，无法核对占用；保持待核实，拒绝另开。')
+    const canonicalWt = path.normalize(fs.realpathSync(preservation.registered ? preservation.registered.path : record.worktreePath))
+    const occupants = session.allRows.filter(item => item.sessionId !== record.sessionId && item.cwd !== undefined && item.cwd !== null && path.normalize(item.cwd) === canonicalWt)
+    const alive = []
+    const unknown = []
+    for (const row of occupants) {
+      let probe = null
+      try { probe = await sessionController.events({ address: { kind: 'session', sessionId: row.sessionId }, maxMessages: 1 }, abort) } catch (error) { probe = error }
+      if (probe === null || isNotFoundError(probe)) continue // 已死的登记行不占用
+      if (probe instanceof Error) unknown.push(row.sessionId)
+      else alive.push(row.sessionId)
+    }
+    if (alive.length > 0 || unknown.length > 0) {
+      throw new Error('工作树路径占用无法排除（在跑 ' + alive.length + '，不可判定 ' + unknown.length + '）；按保全门槛拒绝另开，避免覆盖其他现场。')
+    }
+    evidence = { originalSessionId: record.originalSessionId ?? record.sessionId,
+      preservation: { registered: preservation.registered, head: preservation.git.head, branch: preservation.git.branch } }
   }
-  if (session.status !== 'not-found' || (managed && session.row)) throw new Error('原会话仍可核对，不属于不可找回；拒绝另开。')
-  if (session.listReadable !== true) throw new Error('原生会话列表不可读，无法核对占用；保持待核实，拒绝另开。')
-  const canonicalWt = path.normalize(fs.realpathSync(preservation.registered ? preservation.registered.path : record.worktreePath))
-  const occupants = session.allRows.filter(item => item.sessionId !== record.sessionId && item.cwd !== undefined && item.cwd !== null && path.normalize(item.cwd) === canonicalWt)
-  const alive = []
-  const unknown = []
-  for (const row of occupants) {
-    let probe = null
-    try { probe = await sessionController.events({ address: { kind: 'session', sessionId: row.sessionId }, maxMessages: 1 }, abort) } catch (error) { probe = error }
-    if (probe === null || isNotFoundError(probe)) continue // 已死的登记行不占用
-    if (probe instanceof Error) unknown.push(row.sessionId)
-    else alive.push(row.sessionId)
-  }
-  if (alive.length > 0 || unknown.length > 0) {
-    throw new Error('工作树路径占用无法排除（在跑 ' + alive.length + '，不可判定 ' + unknown.length + '）；按保全门槛拒绝另开，避免覆盖其他现场。')
-  }
-  const evidence = { originalSessionId: record.originalSessionId ?? record.sessionId,
-    preservation: { registered: preservation.registered, head: preservation.git.head, branch: preservation.git.branch } }
+  const canonicalWt = preservation ? path.normalize(fs.realpathSync(preservation.registered ? preservation.registered.path : record.worktreePath)) : null
   // The dispatch lock owns the final proof and seat transfer. No native stop or resend.
   const replaceMissing = managed && (async () => {
     const live = await readSessionFacts(sessionController, record.sessionId, abort)
     const agent = agents?.get?.(record.sessionId)
     const current = executionStore.getById(record.id)
-    const check = preservationFacts(record, worktreeStore)
     if (!live.notFound || live.listError || live.row || live.childRows.some(row => row.running)
-      || live.allRows.some(row => sameDirectory(row.cwd, canonicalWt))
       || (agent && agent.status !== 'idle') || activeJobsFor(jobs, record.sessionId).length
       || current?.sessionId !== managed.sessionId || record.sessionId !== managed.sessionId || record.id !== managed.id
       || current.seats.at(-1)?.status !== 'held' || current.seats.at(-1).deliveryId !== managed.deliveryId
-      || current.deliveries.at(-1)?.id !== managed.deliveryId || current.deliveries.at(-1).endKind
+      || current.deliveries.at(-1)?.id !== managed.deliveryId || current.deliveries.at(-1).endKind) {
+      throw new Error('原会话丢失、执行占用或工作树现场无法再次确认，保留原登记。')
+    }
+    if (isNoWt) {
+      const freshIntake = intakeStore.listTakeovers().find(item => item.repoKey === repoKey && item.number === number && item.spaceId === current.spaceId) ?? null
+      const liveSpace = typeof resolveSpace === 'function' ? resolveSpace(current) : space
+      if (!isNoWorktreeExecution(current) || !freshIntake || !liveSpace || liveSpace.id !== current.spaceId) {
+        throw new Error('无工作树现场已漂移，保留原登记。')
+      }
+      const nwCheck = resolveNoWorktreeWorkspace({ space: liveSpace, intake: freshIntake, workspaceRegistry })
+      const recordedWsId = current.sessions?.at(-1)?.workspaceId ?? null
+      if (nwCheck.workspacePath !== evidence.workspacePath
+        || (recordedWsId && recordedWsId !== nwCheck.workspaceId)
+        || current.worktreeId !== null || current.worktreePath !== null
+        || JSON.stringify(current.verificationTarget ?? null) !== JSON.stringify(record.verificationTarget ?? null)
+        || JSON.stringify(freshIntake.verificationTarget ?? null) !== JSON.stringify(intake.verificationTarget ?? null)
+        || JSON.stringify(current.candidateResolution ?? null) !== JSON.stringify(record.candidateResolution ?? null)) {
+        throw new Error('无工作树绑定工作区或受验对象已变化，保留原登记。')
+      }
+      verifyRecoveryCandidate({ currentRecord: current, currentIntake: freshIntake, currentSpace: liveSpace, repoWorkspacePath: nwCheck.workspacePath })
+      return evidence
+    }
+    const freshIntake = intakeStore.listTakeovers().find(item => item.repoKey === repoKey && item.number === number && item.spaceId === current.spaceId) ?? null
+    const liveSpace = typeof resolveSpace === 'function' ? resolveSpace(current) : space
+    if (current.candidateResolution || record.candidateResolution || current.verificationTarget || record.verificationTarget) {
+      if (!freshIntake || !liveSpace || liveSpace.id !== current.spaceId
+        || JSON.stringify(current.verificationTarget ?? null) !== JSON.stringify(record.verificationTarget ?? null)
+        || JSON.stringify(freshIntake.verificationTarget ?? null) !== JSON.stringify(intake.verificationTarget ?? null)
+        || JSON.stringify(current.candidateResolution ?? null) !== JSON.stringify(record.candidateResolution ?? null)) {
+        throw new Error('受验对象或产物记录已漂移，保留原登记。')
+      }
+      verifyRecoveryCandidate({ currentRecord: current, currentIntake: freshIntake, currentSpace: liveSpace })
+    }
+    const check = preservationFacts(record, worktreeStore)
+    if (live.allRows.some(row => sameDirectory(row.cwd, canonicalWt))
       || check.reasons.length || check.git.head !== preservation.git.head
       || current.worktreeId !== check.registered.id || current.branch !== check.registered.branch
       || current.baseCommit !== check.registered.baseCommit || current.worktreePath !== record.worktreePath) {
@@ -785,10 +936,17 @@ async function recoverIssueLocked({
     }
     return evidence
   })
+  if (!isNoWt) {
+    const writerCheck = checkSharedWriterHeld({ worktreeStore, worktreeId: record.worktreeId, repoKey, number, issueKey, action: '重开' })
+    if (!writerCheck.ok && writerCheck.code === 'SHARED_WORKTREE_WRITER_CONFLICT') {
+      const err = new Error(writerCheck.message)
+      err.code = writerCheck.code
+      throw err
+    }
+  }
   if (!managed) executionStore.releaseSeat(record.id, { reason: 'recovery-session-unrecoverable', evidence })
   const reopened = executionStore.getByIssue(repoKey, number)
   const newDeliveryId = 'hive-recovery-' + number + '-' + (reopened.deliveries.length + 1)
-  const dispatch = managed?.dispatch ?? dispatchIssueExecution
   const dispatched = await dispatch({
     space,
     intake,
@@ -802,18 +960,30 @@ async function recoverIssueLocked({
     agents,
     subagents,
     jobs,
+    liveSessions,
+    setPermission,
+    permissionPresets,
+    noWorktree: isNoWt ? true : null,
+    worktreeMode: isNoWt ? 'no-worktree' : null,
+    workKind: isNoWt ? (record.workKind ?? intake.workKind ?? null) : null,
+    verificationTarget: isNoWt ? (record.verificationTarget ?? intake.verificationTarget ?? null) : null,
+    stateDir,
+    outputRoot,
+    artifactRoots,
+    verifySignature,
+    verifiedArtifactReceipts,
     deliveryId: newDeliveryId,
     instruction: managed?.instruction ?? '',
     openNewSession: managed ? null : 'user-requested',
     verifiedSessionNotFound: true,
-    replaceMissing,
+    replaceMissing: replaceMissing || null,
     stillAllowed: managed?.allowed,
     beforePrompt: managed ? async current => {
       if (current.sessions.at(-1)?.replaces !== record.sessionId || current.sessionId !== current.sessions.at(-1)?.sessionId
         || current.seats.at(-1)?.deliveryId !== null) throw new Error('接续会话已被接管，拒绝投递。')
       return { proceed: true }
     } : null,
-    prepareWorktree: managed ? async () => ({ record: preservation.registered }) : prepareWorktree ?? undefined,
+    prepareWorktree: managed && !isNoWt ? async () => ({ record: preservation.registered }) : prepareWorktree ?? undefined,
     env,
     signal: abort,
   })

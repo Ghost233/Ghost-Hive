@@ -485,10 +485,10 @@ test('real apply: standalone owner may start adjudication after four failed roun
   const reviewer = h.agent('session-reviewer', h.bizDir, '提交审查')
   const executor = h.agent(h.executionStore.getById(executionId).sessionId, h.bizDir, '提交修复复审')
   let last
-  for (let round = 1; round <= 4; round += 1) {
+  for (let round = 1; round <= 3; round += 1) {
     last = await h.tool('hive_submit_review_round').execute({ reviewId: started.record.id, axes: axes(), findings: finding(round), tests: [] }, h.execOf(reviewer))
     assert.equal(last.verdict, 'fail')
-    if (round < 4) {
+    if (round < 3) {
       assert.equal(last.autoFix.receipt, 'accepted', JSON.stringify(last.autoFix))
       assert.equal(last.autoFix.targetSessionId, executor.session.id)
       assert.equal(h.prompts.filter(p => p.requestId === last.autoFix.deliveryId).length, 1)

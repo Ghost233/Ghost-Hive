@@ -22,6 +22,7 @@ const { SkillRegistry } = await import('@deepseek-ai/dsh-skill')
 const { apply } = await import('../../plugin/dsh-ghost-hive/index.js')
 const { loadRoleSkills } = await import('../../plugin/dsh-ghost-hive/lib/skills/role-skills.js')
 const { loadExecutorSkills } = await import('../../plugin/dsh-ghost-hive/lib/skills/executor-skills.js')
+const { loadIssueWorkflowSkills } = await import('../../plugin/dsh-ghost-hive/lib/skills/issue-workflow.js')
 
 function boot({ withSkills = true } = {}) {
   const nativeCtx = withSkills ? new Context() : null
@@ -63,7 +64,7 @@ test('real plugin entry apply registers manager/owner/executor skills on the nat
   assert.ok(names.includes('hive_plan_iteration'))
   assert.ok(names.includes('hive_consult_owner'))
   const listed = await nativeCtx.skills.list({ cwd: stateDir })
-  assert.deepEqual(listed.map(item => item.name), ['hive-configure-gh-account', 'hive-executor', 'hive-init', 'hive-manager', 'hive-repo-owner'])
+  assert.deepEqual(listed.map(item => item.name), ['hive-configure-gh-account', 'hive-executor', 'hive-init', 'hive-manager', 'hive-repo-owner', 'issue-workflow'])
   const accountSkill = await nativeCtx.skills.get('hive-configure-gh-account', { cwd: stateDir })
   assert.equal(accountSkill.invocation.modelInvocable, false)
   assert.equal(accountSkill.invocation.userInvocable, true)
@@ -80,6 +81,8 @@ test('real plugin entry apply registers manager/owner/executor skills on the nat
   assert.equal(owner.content, loadRoleSkills()[1].content)
   const executor = await nativeCtx.skills.get('hive-executor', { cwd: stateDir })
   assert.equal(executor.content, loadExecutorSkills()[0].content)
+  const workflow = await nativeCtx.skills.get('issue-workflow', { cwd: stateDir })
+  assert.equal(workflow.content, loadIssueWorkflowSkills()[0].content)
 })
 
 test('real plugin entry still applies when optional native skills service is absent', async () => {

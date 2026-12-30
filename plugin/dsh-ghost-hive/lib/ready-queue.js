@@ -3,6 +3,7 @@
 // and no model is consulted. A task whose dependencies are not satisfied is never queued.
 
 import { allSpaceRepos, repositoryKey } from './multi-repo.js'
+import { isSummaryIntake } from './owner/convert.js'
 
 export function readyQueueSources(store, intakeStore) {
   // Keep coordination plans visible to their business children during readiness resolution.
@@ -336,9 +337,9 @@ export function collectReadyQueue(intakes, { startAuthorizationOf = null, execut
     // A saved plan is authoritative even after its item leaves the included set:
     // cancellation must not fall back to the record's earlier ready snapshot.
     const ready = item
-      ? item.included === true && item.summary !== true && item.role !== 'summary'
+      ? item.included === true && item.summary !== true && item.role !== 'summary' && !isSummaryIntake(record)
         && item.executableScope === 'ready' && !item.replanBlocked
-      : !authoritativeMissing && saved.ready === true && record.role !== 'summary'
+      : !authoritativeMissing && saved.ready === true && !isSummaryIntake(record)
     if (!ready) continue
     const manualPriority = finiteNumber(saved.manualPriority, finiteNumber(item?.queue?.manualPriority, 0))
     const resume = saved.resume === true || item?.queue?.resume === true

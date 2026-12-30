@@ -448,3 +448,93 @@ test('合入回执派生覆盖集成合入、最终合入与主单分仓交付�
   assert.equal(deriveActionReceipt('merge', { delivered: false, held: true, record: { id: 'y', mainKey: 'github.com/acme/main', mainNumber: 5, repoKey: 'github.com/acme/biz' } }), null)
   assert.equal(deriveActionReceipt('merge', { merged: true, reverify: { mergeCommit: 'not-a-sha' }, record: { id: 'z', repoKey: 'github.com/acme/example', number: 1 } }), null)
 })
+
+test('接任主审在提交前仅可只读恢复同单同空间已有前轮记录，不可代写；非接任与越权场景仍拒读', async () => {
+  const scene = makeScene()
+  try {
+    const executionId = 'exec-1'
+    const review = {
+      id: 'review-takeover-1',
+      spaceId: 'space-1',
+      repoKey: 'github.com/acme/example',
+      number: 1,
+      executionId,
+      executorSessionId: 'exec-1',
+      activeExecutorSessionId: 'exec-1',
+      executorTransfers: [],
+      reviewer: { sessionId: 'reviewer-2' },
+      reviewerTransfers: [
+        { at: '2026-12-29T10:00:00Z', fromSessionId: 'reviewer-1', toSessionId: 'reviewer-2', reason: 'session-closed', round: 2, candidateCommit: COMMIT },
+      ],
+      status: 'in-review',
+      currentCandidate: { round: 2, commit: COMMIT },
+      rounds: [{ round: 1, reviewerSessionId: 'reviewer-1', candidateCommit: 'a'.repeat(40), verdict: 'fail' }],
+    }
+    scene.reviews.push(review)
+    const reviewer2 = scene.agent('reviewer-2')
+    const denied = err => err.code === 'WORK_RECORD_ACCESS_DENIED'
+    const deniedWithHint = err => err.code === 'WORK_RECORD_ACCESS_DENIED' && /hive_submit_review_round.*hive_read_work_records/.test(err.message)
+    const deniedNoHint = err => err.code === 'WORK_RECORD_ACCESS_DENIED' && !err.message.includes('hive_submit_review_round')
+
+    // Positive: formally transferred active independent reviewer with prior round can read back Issue comments.
+    const back = await read(scene.deps, reviewer2)
+    assert.ok(Array.isArray(back.records))
+    assert.equal(scene.gh.writes, 0)
+
+    // Negative: takeover reviewer without own submitted round still CANNOT write work records.
+    await assert.rejects(submit(scene.deps, reviewerInput(), reviewer2), err => err.code === 'WORK_RECORD_ROLE_MISMATCH')
+    // Negative: former reviewer who submitted round 1 CANNOT write for round 2.
+    await assert.rejects(submit(scene.deps, reviewerInput({ round: 2 }), scene.agent('reviewer-1')), err => err.code === 'WORK_RECORD_ROLE_MISMATCH')
+    // Negative: other issue, bystander, and subagent are still denied.
+    await assert.rejects(read(scene.deps, reviewer2, 'acme/example#2'), deniedNoHint)
+    await assert.rejects(read(scene.deps, scene.agent('bystander-1')), deniedNoHint)
+    await assert.rejects(read(scene.deps, { session: { id: 'sub-r2', header: { origin: 'subagent', parentSession: 'reviewer-2' } } }), err => err.code === 'WORK_RECORD_SESSION_REQUIRED')
+
+    // Negative: non-in-review status is denied.
+    review.status = 'fix-requested'
+    await assert.rejects(read(scene.deps, reviewer2), deniedNoHint)
+    review.status = 'passed'
+    await assert.rejects(read(scene.deps, reviewer2), deniedNoHint)
+    review.status = 'in-review'
+
+    // Negative: no transfer record or mismatched transfer target falls back to first-time denial.
+    const savedTransfers = review.reviewerTransfers
+    review.reviewerTransfers = []
+    await assert.rejects(read(scene.deps, reviewer2), deniedWithHint)
+    review.reviewerTransfers = [{ ...savedTransfers[0], toSessionId: 'someone-else' }]
+    await assert.rejects(read(scene.deps, reviewer2), deniedWithHint)
+    review.reviewerTransfers = savedTransfers
+
+    // Negative: no prior rounds falls back to first-time denial.
+    const savedRounds = review.rounds
+    review.rounds = []
+    await assert.rejects(read(scene.deps, reviewer2), deniedWithHint)
+    review.rounds = savedRounds
+
+    // Negative: replaced intermediate reviewer without a submitted round is denied.
+    review.reviewerTransfers = [
+      ...savedTransfers,
+      { at: '2026-12-29T10:05:00Z', fromSessionId: 'reviewer-2', toSessionId: 'reviewer-3', reason: 'session-closed', round: 2, candidateCommit: COMMIT },
+    ]
+    review.reviewer = { sessionId: 'reviewer-3' }
+    await assert.rejects(read(scene.deps, reviewer2), deniedNoHint)
+    assert.ok(Array.isArray((await read(scene.deps, scene.agent('reviewer-3'))).records))
+
+    // Negative: defense-in-depth rejects executor overlap, former reviewer overlap, and executionId mismatch.
+    review.reviewerTransfers = savedTransfers
+    review.reviewer = { sessionId: 'reviewer-2' }
+    review.executorTransfers = [{ fromSessionId: 'exec-1', toSessionId: 'reviewer-2' }]
+    await assert.rejects(read(scene.deps, reviewer2), denied)
+    review.executorTransfers = []
+    review.executionId = 'different-execution'
+    await assert.rejects(read(scene.deps, reviewer2), denied)
+    review.executionId = executionId
+    // Negative: missing execution binding must fail closed for the takeover read-only exception.
+    await assert.rejects(read({ ...scene.deps, executionStore: { getByIssue: () => null } }, reviewer2), denied)
+
+    // Negative: cross-space review does not authorize reading this issue.
+    review.spaceId = 'other-space'
+    await assert.rejects(read(scene.deps, reviewer2), deniedNoHint)
+    assert.equal(scene.gh.writes, 0)
+  } finally { scene.cleanup() }
+})

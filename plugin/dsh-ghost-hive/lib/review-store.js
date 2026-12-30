@@ -33,11 +33,11 @@ export const FINDING_CATEGORIES = Object.freeze([
 ])
 
 /**
- * Q54–Q56: the initial review is separate from the repair-and-re-review loop.
- * After a failed initial review the executor gets at most three repair rounds,
- * each followed by a re-review; the third failed re-review stops the loop.
+ * Q23–Q30 (#271): three consecutive formal review failures including the
+ * initial review (initial review + two repair re-reviews) stop the loop and
+ * trigger one independent read-only adjudication.
  */
-export const MAX_REPAIR_ROUNDS = 3
+export const MAX_REPAIR_ROUNDS = 2
 export const MAX_REVIEW_ROUNDS = 1 + MAX_REPAIR_ROUNDS
 
 const REVIEW_STATUS = new Set(['in-review', 'fix-requested', 'passed', 'adjudication-required'])
@@ -79,6 +79,8 @@ function validateFindings(findings) {
     if (!isNonEmptyString(finding.summary)) invalid('finding summary')
     if (!isNonEmptyString(finding.evidence)) invalid('finding evidence')
     if (finding.location !== null && typeof finding.location !== 'string') invalid('finding location')
+    if (finding.newEvidence !== undefined && finding.newEvidence !== null && typeof finding.newEvidence !== 'string') invalid('finding newEvidence')
+    if (finding.priorFindingId !== undefined && finding.priorFindingId !== null && typeof finding.priorFindingId !== 'string') invalid('finding priorFindingId')
     ids.add(finding.id)
   }
 }
@@ -347,7 +349,7 @@ function validateDocument(document) {
     }
     if (record.status === 'passed' && last?.verdict !== 'pass') invalid('passed without a passing round')
     if (record.status === 'fix-requested' && (last.verdict !== 'fail' || record.rounds.length >= MAX_REVIEW_ROUNDS)) invalid('fix requested in the wrong round')
-    if (record.status === 'adjudication-required' && (last.verdict !== 'fail' || record.rounds.length < MAX_REVIEW_ROUNDS)) invalid('adjudication before the third repair round failed')
+    if (record.status === 'adjudication-required' && (last.verdict !== 'fail' || record.rounds.length < MAX_REVIEW_ROUNDS)) invalid('adjudication before three failed review rounds')
     ids.add(record.id)
   }
   return document
@@ -376,6 +378,8 @@ function normalizeFindings(findings, round) {
       summary: finding.summary.trim(),
       evidence: finding.evidence.trim(),
       location: typeof finding.location === 'string' && finding.location.trim() !== '' ? finding.location.trim() : null,
+      ...(isNonEmptyString(finding.newEvidence) ? { newEvidence: finding.newEvidence.trim() } : {}),
+      ...(isNonEmptyString(finding.priorFindingId) ? { priorFindingId: finding.priorFindingId.trim() } : {}),
     }
   })
 }
@@ -547,7 +551,7 @@ export function openReviewStore(filePath) {
       if (existing.status !== 'in-review') throw new ReviewStoreError('REVIEW_NOT_IN_REVIEW', `审查 ${id} 当前状态为 ${existing.status}，不能提交新一轮。`)
       if (reviewerSessionId !== existing.reviewer.sessionId) throw new ReviewStoreError('REVIEWER_MISMATCH', `本轮审查者 ${reviewerSessionId} 不是登记的独立审查者 ${existing.reviewer.sessionId}。`)
       const roundNumber = existing.rounds.length + 1
-      if (roundNumber > MAX_REVIEW_ROUNDS) throw new ReviewStoreError('REVIEW_ROUNDS_EXHAUSTED', '已用完初审与三轮修复复审，循环已停止。')
+      if (roundNumber > MAX_REVIEW_ROUNDS) throw new ReviewStoreError('REVIEW_ROUNDS_EXHAUSTED', '已达到含初审连续三次正式不通过（初审与两轮修复复审）上限，循环已停止。')
       const normalizedAxes = normalizeAxes(axes)
       const missing = REVIEW_AXES.filter(key => normalizedAxes[key].checked !== true)
       if (missing.length > 0) throw new ReviewStoreError('REVIEW_AXES_INCOMPLETE', `本轮审查未覆盖必需轴：${missing.join(', ')}。`)
@@ -615,7 +619,7 @@ export function openReviewStore(filePath) {
       return structuredClone(next.reviews.find(item => item.id === id))
     },
     /** Record a formal executor handoff proven by the execution session lineage; only the new executor handles later rounds. */
-    recordExecutorTransfer(id, { toSessionId, executionId, lineage, at = new Date().toISOString(), handoverId = null, reason = '' }) {
+    recordExecutorTransfer(id, { toSessionId, executionId, lineage, at = new Date().toISOString(), handoverId = null, reason = '', fixDeliveryId = null }) {
       const existing = byId(id)
       const current = existing.activeExecutorSessionId ?? existing.executorSessionId
       if (!isNonEmptyString(toSessionId)) throw new ReviewStoreError('EXECUTOR_REQUIRED', '缺少接任执行会话。')
@@ -627,12 +631,20 @@ export function openReviewStore(filePath) {
       if (executionId !== existing.executionId || lineage.at(-1) !== toSessionId || executorLineageOf(existing).has(toSessionId)) {
         throw new ReviewStoreError('EXECUTOR_TRANSFER_UNVERIFIED', '接任链与执行登记不匹配。')
       }
+      if (fixDeliveryId !== null && (!handoverId || !isNonEmptyString(fixDeliveryId) || existing.status !== 'fix-requested' || existing.rounds.at(-1)?.verdict !== 'fail')) {
+        throw new ReviewStoreError('FIX_TRANSFER_UNVERIFIED', '仅能为待修复审查登记已核实的交接投递。')
+      }
       const now = at
       const next = structuredClone(document)
       const target = next.reviews.find(item => item.id === id)
       target.executorTransfers = [...(target.executorTransfers ?? []), { at: now, fromSessionId: current, toSessionId, executionId, lineage: [...lineage], reason: String(reason), ...(handoverId ? { handoverId } : {}) }]
       target.executorSessionId = toSessionId
       target.activeExecutorSessionId = toSessionId
+      if (fixDeliveryId !== null) {
+        const round = target.rounds.at(-1)
+        round.fixAttempts.push({ at, deliveryId: fixDeliveryId, sessionId: toSessionId, outcome: 'accepted', detail: null })
+        round.fixRequest = { at, deliveryId: fixDeliveryId, sessionId: toSessionId, status: 'accepted' }
+      }
       target.updatedAt = now
       commit(next)
       return { record: structuredClone(target), changed: true }
@@ -823,12 +835,12 @@ export function openReviewStore(filePath) {
      * session. The candidate, all rounds and every old test's native source stay
      * untouched; only the current executor and append-only history change.
      */
-    transferExecutor(id, { toSessionId, at = new Date().toISOString(), handoverId = null, reason = '', fromSessionId = null }) {
+    transferExecutor(id, { toSessionId, at = new Date().toISOString(), handoverId = null, reason = '', fromSessionId = null, fixDeliveryId = null }) {
       const existing = byId(id)
       if (!isNonEmptyString(toSessionId) || toSessionId === existing.executorSessionId) throw new ReviewStoreError('REVIEW_EXECUTOR_INVALID', '接任执行会话无效或与原执行会话相同。')
       if (fromSessionId !== null && existing.executorSessionId !== fromSessionId) throw new ReviewStoreError('REVIEW_EXECUTOR_MISMATCH', `审查 ${id} 当前执行会话为 ${existing.executorSessionId}，与交接来源 ${fromSessionId} 不一致。`)
       return this.recordExecutorTransfer(id, { toSessionId, at, handoverId, reason, executionId: existing.executionId,
-        lineage: [...executorLineageOf(existing), toSessionId],
+        lineage: [...executorLineageOf(existing), toSessionId], fixDeliveryId,
       }).record
     },
     /** Accept a fixed candidate for the next review round; never reuses the previous commit. */
@@ -837,7 +849,7 @@ export function openReviewStore(filePath) {
       if (existing.status !== 'fix-requested') throw new ReviewStoreError('REVIEW_NOT_AWAITING_FIX', `审查 ${id} 当前状态为 ${existing.status}，不能开始下一轮。`)
       const last = existing.rounds.at(-1)
       if (!last?.fixRequest) throw new ReviewStoreError('FIX_NOT_DELIVERED', '修复请求尚未被原生回执确认为已接受，不能复审。')
-      if (existing.rounds.length >= MAX_REVIEW_ROUNDS) throw new ReviewStoreError('REVIEW_ROUNDS_EXHAUSTED', '已用完初审与三轮修复复审，循环已停止。')
+      if (existing.rounds.length >= MAX_REVIEW_ROUNDS) throw new ReviewStoreError('REVIEW_ROUNDS_EXHAUSTED', '已达到含初审连续三次正式不通过（初审与两轮修复复审）上限，循环已停止。')
       if (!isCommit(candidateCommit)) throw new ReviewStoreError('CANDIDATE_REQUIRED', '缺少新的候选提交。')
       if (candidateCommit === last.candidateCommit) throw new ReviewStoreError('CANDIDATE_UNCHANGED', '候选提交未变化；修复必须产生新的提交。')
       if (existing.rounds.some(item => item.candidateCommit === candidateCommit)) throw new ReviewStoreError('CANDIDATE_REUSED', `候选提交 ${candidateCommit} 已被审查过；复审只认新的当前候选。`)

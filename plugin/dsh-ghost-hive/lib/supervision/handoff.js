@@ -11,6 +11,8 @@ import { execFileSync } from 'node:child_process'
 import { parseAcceptanceItems, fingerprintOf, dependencyBlockersOf, commitProgressOf } from '../resume-guidance.js'
 import { redactSensitiveText } from '../redact.js'
 import { isFreshTaskReturn } from '../task-return/index.js'
+import { evaluateIssuePlanContinuation } from './plan-continuation.js'
+import { isSummaryIntake } from '../owner/convert.js'
 
 export const HANDOFF_RECALL_KIND = 'handoff-omission'
 export const HANDOFF_RECALL_PREFIX = 'hive-recall-'
@@ -21,7 +23,8 @@ const RECEIVED_AUTO_FIX_STATES = new Set(['received', 'started'])
 const RESOLVING_RECALL_STATES = new Set([
   'completed', 'stopped', 'waiting-answer', 'waiting-dependency', 'waiting-external',
   'waiting-remote', 'receipt-recorded', 'transferred', 'progress', 'review-active',
-  'recall-stale',
+  'recall-stale', 'plan-step-ready', 'plan-already-dispatched', 'in-progress-other',
+  'plan-ambiguous', 'plan-invalid', 'no-runnable-steps',
 ])
 
 function nonEmpty(value) {
@@ -251,6 +254,9 @@ const finish = (category, state, action, reason, extra = {}) => ({
   })
 
   if (issueState === 'CLOSED') return finish('completed', 'completed', 'skip', '工单已在 GitHub 关闭，不属于未完成交接')
+  if (isSummaryIntake(intake) || Boolean(record?.convertedToSummary)) {
+    return finish('real-wait', 'summary-only', 'skip', '工单已转为纯汇总，不再唤醒原执行者')
+  }
   if (items.length > 0 && remaining.length === 0) return finish('completed', 'completed', 'skip', '验收项已全部勾选，无需找回交接')
 
   const gate = evidence.manualGate ?? record?.manualGate ?? null
@@ -264,6 +270,35 @@ const finish = (category, state, action, reason, extra = {}) => ({
   }
   if (intake?.scope?.state === 'cancelled' || intake?.scope?.cancelled === true) {
     return finish('real-wait', 'stopped', 'skip', '工单范围已撤销，保持停止')
+  }
+  if (evidence.issuePlan && evidence.issuePlan.status !== 'none') {
+    const planEval = evaluateIssuePlanContinuation({
+      issuePlan: evidence.issuePlan,
+      record,
+      intake,
+      evidence: {
+        ...evidence,
+        reviewActive: Boolean(review && ACTIVE_REVIEW_STATES.has(review.status) && !reviewFixGap && !firstReview),
+      },
+      now,
+    })
+    if (planEval.handled) {
+      if (planEval.action === 'resume') {
+        return finish('progress', 'plan-step-ready', 'skip', planEval.reason, {
+          planContinuation: planEval.planContinuation,
+          evidenceSummary: { ...evidenceSummary, planDigest: planEval.planDigest, runnableSteps: planEval.runnableSteps.map(step => step.id) },
+        })
+      }
+      if (planEval.state === 'completed') return finish('completed', 'completed', 'skip', planEval.reason)
+      if (planEval.category === 'unknown' || planEval.state === 'plan-ambiguous' || planEval.state === 'plan-invalid') {
+        return finish('real-wait', 'waiting-decision', 'wait', planEval.reason, {
+          evidenceSummary: { ...evidenceSummary, planState: planEval.state },
+        })
+      }
+      return finish(planEval.category, planEval.state, 'skip', planEval.reason, {
+        evidenceSummary: { ...evidenceSummary, planDigest: planEval.planDigest, blockedStepIds: planEval.blockedSteps.map(step => step.id) },
+      })
+    }
   }
   if (intake?.bodyTruncated === true && typeof evidence.body !== 'string') {
     return finish('unknown', 'waiting-decision', 'wait', '工单正文被截断，验收清单不可核对，保持待决')

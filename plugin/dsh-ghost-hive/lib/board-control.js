@@ -42,6 +42,7 @@
 //    path with the native barrier (agent idle + subagent tree join), so
 //    unsettled subagent work keeps the seat (占位).
 import { syncExecution, readSessionEvents, withdrawQueuedDeliveriesOnHold } from './execution.js'
+import { checkSharedWriterHeld } from './worktree.js'
 
 export const BOARD_CONTINUE_PREFIX = 'hive-board-continue:'
 
@@ -286,7 +287,7 @@ const sleepDefault = ms => new Promise(resolve => setTimeout(resolve, ms))
  * manual gate, keyed by a stable persisted request id. See the header for the
  * full discipline. Returns { continued, duplicate?, status, reason? }.
  */
-export async function continueManagedIssue({ executionStore, intakeStore = null, sessionController, agents, subagents, jobs = null, repoKey, number, signal, afterSettled = null, settleTimeoutMs = 90_000, sleep = sleepDefault } = {}) {
+export async function continueManagedIssue({ executionStore, intakeStore = null, worktreeStore = null, sessionController, agents, subagents, jobs = null, repoKey, number, signal, afterSettled = null, settleTimeoutMs = 90_000, sleep = sleepDefault } = {}) {
   const record = managedRecordOf(executionStore, repoKey, number)
   if (!sessionController || typeof sessionController.prompt !== 'function') {
     throw new Error('原生会话控制器不可用，无法从看板继续。')
@@ -319,6 +320,20 @@ export async function continueManagedIssue({ executionStore, intakeStore = null,
     ])
     if (preEvents === null || !Array.isArray(preState?.queue)) {
       return { ok: true, continued: false, status: 'unverifiable', reason: '原生队列或日志不可读，未投递，留待核实。', issueKey: record.issueKey, sessionId: record.sessionId, manualGate: fresh.manualGate ?? null, seat: fresh.seats.at(-1)?.status ?? null }
+    }
+    const writerCheck = checkSharedWriterHeld({ worktreeStore, worktreeId: fresh.worktreeId, issueKey: fresh.issueKey, action: '继续投递' })
+    if (!writerCheck.ok) {
+      return {
+        ok: true,
+        continued: false,
+        status: 'refused',
+        code: writerCheck.code,
+        reason: writerCheck.message,
+        issueKey: record.issueKey,
+        sessionId: record.sessionId,
+        manualGate: fresh.manualGate ?? null,
+        seat: fresh.seats.at(-1)?.status ?? null,
+      }
     }
 
     const gateStamp = gateStampOf(fresh.manualGate)
