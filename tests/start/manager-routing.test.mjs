@@ -7,6 +7,7 @@ import { createStartHost } from './host-fixture.mjs'
 import { openIntakeStore } from '../../plugin/dsh-ghost-hive/lib/intake-store.js'
 import { executeTakeover, managerOrderPassed } from '../../plugin/dsh-ghost-hive/lib/intake.js'
 import { verifyStartSource } from '../../plugin/dsh-ghost-hive/lib/start/source.js'
+import { classifyStandaloneTakeover, directBusinessRepo } from '../../plugin/dsh-ghost-hive/lib/standalone/model.js'
 
 const ordered = '让 Hive 对应仓库负责人按顺序接管并开工 acme/repo#24 和 acme/go#531。'
 async function fixture(t, text = ordered) {
@@ -299,4 +300,190 @@ test('legacy manager plan binds only its included root to the original completed
   events.splice(-3)
   end.data.reason.kind = 'aborted'
   assert.equal(await verify(), false)
+})
+
+test('manager re-handoff backfills standalone on a legacy planless business root and requires owner receipt before dispatch', async t => {
+  const { h, args, events, file } = await fixture(t, '接管 acme/repo#24 并开工。')
+  args.executionStore = h.executionStore
+  const { intakeStore } = args
+  const ref = { host: 'github.com', owner: 'acme', repo: 'repo', number: 24, repoKey: 'github.com/acme/repo', key: 'github.com/acme/repo#24', url: 'https://github.com/acme/repo/issues/24' }
+  const oldIssue = await args.readIssue({ ref })
+  // Legacy business-repo root: no standalone, no plan, no parent/child.
+  const seeded = intakeStore.takeOver({
+    space: h.space, ref, issue: oldIssue, sessionId: 'session-user', claimMainSession: true,
+    startRequested: true, startSource: { userSeq: 1, turnSeq: 0, turn: 0 },
+  }).record
+  assert.equal(seeded.standalone, undefined)
+  assert.equal(seeded.plan, undefined)
+  assert.equal(seeded.parentKey, null)
+  assert.equal((await verifyStartSource(seeded, { readEvents: async () => events })).reason, 'source-unverified')
+  // Repeating without a new user handoff leaves the legacy record untouched.
+  const unchanged = intakeStore.takeOver({ space: h.space, ref, issue: oldIssue, sessionId: 'session-user', claimMainSession: false })
+  assert.equal(unchanged.record.standalone, undefined)
+  assert.equal(unchanged.record.activity.some(entry => entry.type === 'standalone-backfilled'), false)
+  // New real user turn in manager session backfills standalone and passes source verification.
+  const seq = events.at(-1).seq + 1
+  events.push(
+    { type: 'turn/start', seq, data: { turn: 2 } },
+    { type: 'user/message', seq: seq + 1, time: Date.now() + 1, data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '让 Hive 对应仓库负责人接管并开工 acme/repo#24。' }] } },
+  )
+  const result = await executeTakeover({ ...args, reference: 'acme/repo#24' })
+  events.push({ type: 'turn/end', seq: seq + 2, data: { turn: 2, reason: { kind: 'completed' } } })
+  const updated = openIntakeStore(file).getTakeover(ref)
+  assert.ok(updated.startIntent.source.managerProof)
+  assert.equal(updated.standalone?.kind, 'business-repo-standalone')
+  assert.equal(updated.standalone.initiatedBy.kind, 'space-manager')
+  assert.equal(updated.standalone.initiatedBy.sessionId, 'session-user')
+  assert.equal(updated.standalone.initiatedBy.workspaceId, h.space.coordinationRepo.workspaceId)
+  assert.equal(updated.standalone.workspaceId, h.space.repo.workspaceId)
+  assert.equal(updated.standalone.ownerId, h.space.repo.owner.id)
+  assert.equal(updated.standalone.ownerHandoff, undefined)
+  assert.ok(directBusinessRepo(h.space, updated))
+  assert.equal((await verifyStartSource(result.record, { readEvents: async () => events })).reason, 'verified-user-turn')
+  assert.equal((await h.authorization.evaluate(result.record)).effect, 'allow')
+  // Must still wait for the business owner handoff receipt before dispatch.
+  assert.deepEqual((await h.capacityService.tick()).granted, [])
+  const ownerSessionId = 'session-' + updated.standalone.ownerId
+  h.space.repo.owner.sessionId = ownerSessionId
+  h.registry.get(updated.standalone.workspaceId).sessionIds.push(ownerSessionId)
+  intakeStore.bindStandaloneOwner({ ref, ownerId: updated.standalone.ownerId, ownerSessionId })
+  intakeStore.recordStandaloneOwnerHandoff({ ref, receipt: { ownerId: updated.standalone.ownerId, sessionId: ownerSessionId, deliveryId: 'handoff-' + updated.id, outcome: 'accepted', detail: null, attempts: 1 } })
+  const tick = await h.capacityService.tick()
+  assert.deepEqual(tick.granted, [ref.key], JSON.stringify(tick.skipped))
+  assert.equal(h.controller.calls.prompted.length, 1)
+})
+
+test('manager retake after cancellation backfills standalone on a legacy root and waits for owner handoff', async t => {
+  const { h, args, events, file } = await fixture(t, '接管 acme/repo#24 并开工。')
+  args.executionStore = h.executionStore
+  const { intakeStore } = args
+  const ref = { host: 'github.com', owner: 'acme', repo: 'repo', number: 24, repoKey: 'github.com/acme/repo', key: 'github.com/acme/repo#24', url: 'https://github.com/acme/repo/issues/24' }
+  const oldIssue = await args.readIssue({ ref })
+  const seeded = intakeStore.takeOver({
+    space: h.space, ref, issue: oldIssue, sessionId: 'session-user', claimMainSession: false,
+    startRequested: true, startSource: { userSeq: 1, turnSeq: 0, turn: 0 },
+  }).record
+  const oldExec = h.executionStore.acquireSeat({
+    space: h.space, intake: seeded,
+    slot: { slotId: 'old-slot', status: 'granted', issueKey: ref.key, spaceId: h.space.id, resources: [] },
+  }).record
+  h.executionStore.releaseSeat(oldExec.id, { reason: 'preparation-failed', evidence: { code: 'OLD' } })
+  intakeStore.cancelIssue({ spaceId: h.space.id, repoKey: ref.repoKey, number: ref.number, intakeId: seeded.id, reason: 'cancel', closeGitHub: false })
+  const seq = events.at(-1).seq + 1
+  events.push(
+    { type: 'turn/start', seq, data: { turn: 2 } },
+    { type: 'user/message', seq: seq + 1, time: Date.now() + 1, data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '让 Hive 对应仓库负责人接管并开工 acme/repo#24。' }] } },
+  )
+  const latest = await executeTakeover({ ...args, reference: 'acme/repo#24' })
+  events.push({ type: 'turn/end', seq: seq + 2, data: { turn: 2, reason: { kind: 'completed' } } })
+  const reopened = openIntakeStore(file).getTakeover(ref)
+  assert.ok(reopened.startIntent.source.managerProof)
+  assert.equal(reopened.standalone?.initiatedBy?.kind, 'space-manager')
+  assert.equal(reopened.standalone.ownerId, h.space.repo.owner.id)
+  assert.equal(reopened.standalone.ownerHandoff, undefined)
+  assert.equal((await verifyStartSource(latest.record, { readEvents: async () => events })).ok, true)
+  assert.equal(h.executionStore.listArchived()[0].record.id, oldExec.id)
+  assert.deepEqual((await h.capacityService.tick()).granted, [])
+  const ownerSessionId = 'session-' + reopened.standalone.ownerId
+  h.space.repo.owner.sessionId = ownerSessionId
+  h.registry.get(reopened.standalone.workspaceId).sessionIds.push(ownerSessionId)
+  intakeStore.bindStandaloneOwner({ ref, ownerId: reopened.standalone.ownerId, ownerSessionId })
+  intakeStore.recordStandaloneOwnerHandoff({ ref, receipt: { ownerId: reopened.standalone.ownerId, sessionId: ownerSessionId, deliveryId: 'handoff-' + reopened.id, outcome: 'accepted', detail: null, attempts: 1 } })
+  assert.deepEqual((await h.capacityService.tick()).granted, [ref.key])
+})
+
+test('legacy standalone backfill preserves plans, parent-child links, foreign main owners, active executions and authorization', async t => {
+  const { h, args, events } = await fixture(t, '接管 acme/repo#24 并开工。')
+  args.executionStore = h.executionStore
+  const { intakeStore } = args
+  const ref = { host: 'github.com', owner: 'acme', repo: 'repo', number: 24, repoKey: 'github.com/acme/repo', key: 'github.com/acme/repo#24', url: 'https://github.com/acme/repo/issues/24' }
+  const issue = await args.readIssue({ ref })
+  const base = intakeStore.takeOver({
+    space: h.space, ref, issue, sessionId: 'session-old', claimMainSession: false,
+    startRequested: true, startSource: { userSeq: 2, turnSeq: 1, turn: 1 },
+  }).record
+  const valid = classifyStandaloneTakeover({
+    space: h.space, repo: h.space.repo, sessionId: 'session-user', existing: base, initiatedBy: 'space-manager',
+  })
+  assert.equal(valid?.initiatedBy?.kind, 'space-manager')
+  for (const existing of [
+    { ...base, plan: { version: 1, items: [] } },
+    { ...base, parentKey: 'github.com/acme/coord#1' },
+    { ...base, directParentKey: 'github.com/acme/coord#1' },
+    { ...base, role: 'child' },
+    { ...base, coordinationOnly: true },
+    { ...base, mainSessionId: 'session-other' },
+    { ...base, spaceId: 'space-other' },
+  ]) {
+    assert.equal(classifyStandaloneTakeover({ space: h.space, repo: h.space.repo, sessionId: 'session-user', existing, initiatedBy: 'space-manager' }), null)
+  }
+  assert.equal(classifyStandaloneTakeover({ space: h.space, repo: h.space.repo, sessionId: 'session-user', existing: base, initiatedBy: 'space-manager', hasParent: true }), null)
+  assert.equal(classifyStandaloneTakeover({ space: h.space, repo: h.space.repo, sessionId: 'session-user', existing: base, initiatedBy: 'space-manager', hasChildren: true }), null)
+  assert.equal(classifyStandaloneTakeover({ space: h.space, repo: h.space.repo, sessionId: 'session-user', existing: base, initiatedBy: 'space-manager', hasActiveExecution: true }), null)
+  assert.equal(classifyStandaloneTakeover({ space: h.space, repo: h.space.repo, sessionId: 'session-user', existing: base, initiatedBy: null }), null)
+  // backfillManagerStandalone enforces CAS, source match, active execution, and idempotency.
+  assert.throws(() => intakeStore.backfillManagerStandalone({ space: h.space, ref, standalone: valid, expectedId: 'wrong', expectedSource: base.startIntent.source }), { code: 'INTAKE_CHANGED' })
+  assert.throws(() => intakeStore.backfillManagerStandalone({ space: h.space, ref, standalone: valid, expectedId: base.id, expectedSource: { userSeq: 99, turnSeq: 1, turn: 1 } }), { code: 'SOURCE_MISMATCH' })
+  assert.throws(() => intakeStore.backfillManagerStandalone({ space: h.space, ref, standalone: valid, expectedId: base.id, expectedSource: base.startIntent.source, sessionId: 'session-user' }), { code: 'SOURCE_MISMATCH' })
+  const heldExec = h.executionStore.acquireSeat({
+    space: h.space, intake: base,
+    slot: { slotId: 'active-slot', status: 'granted', issueKey: ref.key, spaceId: h.space.id, resources: [] },
+  }).record
+  const seq = events.at(-1).seq + 1
+  events.push(
+    { type: 'turn/start', seq, data: { turn: 2 } },
+    { type: 'user/message', seq: seq + 1, time: Date.now() + 1, data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '让 Hive 对应仓库负责人接管并开工 acme/repo#24。' }] } },
+  )
+  // Active execution prevents executeTakeover from backfilling standalone.
+  const duringActive = await executeTakeover({ ...args, reference: 'acme/repo#24' })
+  events.push({ type: 'turn/end', seq: seq + 2, data: { turn: 2, reason: { kind: 'completed' } } })
+  assert.equal(duringActive.record.standalone, undefined)
+  assert.ok(duringActive.record.startIntent.source.managerProof)
+  h.executionStore.releaseSeat(heldExec.id, { reason: 'done', evidence: { ok: true } })
+  // A fresh child link in the store also prevents backfill.
+  const childRef = { host: 'github.com', owner: 'acme', repo: 'go', number: 531, repoKey: 'github.com/acme/go', key: 'github.com/acme/go#531', url: 'https://github.com/acme/go/issues/531' }
+  intakeStore.takeOver({ space: h.space, ref: childRef, issue: await args.readIssue({ ref: childRef }), sessionId: 'session-user', claimMainSession: false })
+  const raw = JSON.parse(fs.readFileSync(path.join(h.stateDir, 'intakes.json'), 'utf8'))
+  raw.intakes.find(item => item.repoKey === childRef.repoKey).parentKey = ref.key
+  fs.writeFileSync(path.join(h.stateDir, 'intakes.json'), JSON.stringify(raw, null, 2))
+  const withChild = openIntakeStore(path.join(h.stateDir, 'intakes.json'))
+  const childBlocked = withChild.takeOver({ space: h.space, ref, issue, sessionId: 'session-user', claimMainSession: false, startRequested: true, startSource: { userSeq: seq + 5, turnSeq: seq + 4, turn: 3, managerProof: duringActive.record.startIntent.source.managerProof }, standalone: valid })
+  assert.equal(childBlocked.record.standalone, undefined)
+  assert.throws(() => withChild.backfillManagerStandalone({ space: h.space, ref, standalone: valid, expectedId: base.id, expectedSource: childBlocked.record.startIntent.source }), { code: 'BACKFILL_NOT_ELIGIBLE' })
+  // Verify a real eligible record backfilled via backfillManagerStandalone preserves startIntent/queue/baseline.
+  const cleanStore = openIntakeStore(path.join(h.root, 'clean-intakes.json'))
+  const cleanBase = cleanStore.takeOver({
+    space: h.space, ref, issue, sessionId: 'session-old', claimMainSession: false,
+    startRequested: true, startSource: { userSeq: 2, turnSeq: 1, turn: 1 },
+    queue: { ready: true, blockers: [], manualPriority: 3 },
+  }).record
+  // Align startIntent.sessionId to manager to model #24 original manager turn evidence.
+  const cleanRaw = JSON.parse(fs.readFileSync(path.join(h.root, 'clean-intakes.json'), 'utf8'))
+  cleanRaw.intakes[0].startIntent.sessionId = 'session-user'
+  fs.writeFileSync(path.join(h.root, 'clean-intakes.json'), JSON.stringify(cleanRaw, null, 2))
+  const reloaded = openIntakeStore(path.join(h.root, 'clean-intakes.json'))
+  const filled = reloaded.backfillManagerStandalone({ space: h.space, ref, standalone: valid, expectedId: cleanBase.id, expectedSource: cleanBase.startIntent.source })
+  assert.equal(filled.changed, true)
+  assert.deepEqual(filled.record.startIntent.source, cleanBase.startIntent.source)
+  assert.equal(filled.record.queue.manualPriority, 3)
+  assert.equal(filled.record.takeover.sessionId, 'session-user')
+  assert.equal(filled.record.activity.at(-1).previousTakeover.sessionId, 'session-old')
+  assert.ok(directBusinessRepo(h.space, filled.record))
+  assert.equal(reloaded.backfillManagerStandalone({ space: h.space, ref, standalone: valid, expectedId: cleanBase.id, expectedSource: cleanBase.startIntent.source }).changed, false)
+  // Active-execution record was never backfilled so it stays source-unverified.
+  assert.equal((await verifyStartSource(duringActive.record, { readEvents: async () => events })).reason, 'source-unverified')
+  // User rejection stays effective even after backfill.
+  const rejectHost = await fixture(t, '接管 acme/repo#24 并开工。')
+  rejectHost.args.intakeStore.takeOver({ space: rejectHost.h.space, ref, issue, sessionId: 'session-old', claimMainSession: false, startRequested: true, startSource: { userSeq: 1, turnSeq: 0, turn: 0 } })
+  const rejectSeq = rejectHost.events.at(-1).seq + 1
+  rejectHost.events.push(
+    { type: 'turn/start', seq: rejectSeq, data: { turn: 2 } },
+    { type: 'user/message', seq: rejectSeq + 1, time: Date.now() + 1, data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '让 Hive 对应仓库负责人接管并开工 acme/repo#24。' }] } },
+  )
+  const rejectTaken = await executeTakeover({ ...rejectHost.args, reference: 'acme/repo#24' })
+  rejectHost.events.push({ type: 'turn/end', seq: rejectSeq + 2, data: { turn: 2, reason: { kind: 'completed' } } })
+  assert.equal((await rejectHost.h.authorization.evaluate(rejectTaken.record)).effect, 'allow')
+  const refusal = await rejectHost.h.runCommand('/hive-start-auth reject ' + ref.key)
+  assert.equal(refusal.kind, 'success', refusal.text)
+  assert.equal((await rejectHost.h.authorization.recheck(rejectTaken.record)).reason, 'user-rejected')
 })

@@ -53,11 +53,51 @@ export function hasNonStandaloneOwnership(record) {
   return Boolean(record && !record.standalone)
 }
 
-export function classifyStandaloneTakeover({ space, repo, sessionId, hasPlan = false, hasParent = false, existing = null }) {
-  if (hasPlan || hasParent || hasNonStandaloneOwnership(existing) || !isBusinessRepo(space, repo) || !nonEmpty(sessionId)) return null
+/**
+ * An existing multi-repo business-repo root record missing standalone, plan,
+ * parent/child links and active execution may be safely backfilled only by the
+ * current registered space manager for a verified handoff or retake.
+ */
+export function isLegacyManagerStandaloneCandidate({
+  space,
+  repo,
+  sessionId,
+  existing = null,
+  hasPlan = false,
+  hasParent = false,
+  hasChildren = false,
+  hasActiveExecution = false,
+}) {
+  if (!existing || existing.standalone) return false
+  if (hasPlan || hasParent || hasChildren || hasActiveExecution) return false
+  if (!isBusinessRepo(space, repo) || !nonEmpty(sessionId)) return false
+  if (space.managerSessionId !== sessionId) return false
+  if (existing.spaceId !== space.id || existing.coordinationOnly === true) return false
+  if (existing.role !== 'root' || existing.parentKey || existing.directParentKey || existing.plan) return false
+  if (existing.mainSessionId != null && existing.mainSessionId !== sessionId) return false
+  return nonEmpty(repo.owner?.id)
+}
+
+export function classifyStandaloneTakeover({
+  space,
+  repo,
+  sessionId,
+  hasPlan = false,
+  hasParent = false,
+  existing = null,
+  initiatedBy = null,
+  hasChildren = false,
+  hasActiveExecution = false,
+}) {
+  if (hasPlan || hasParent || !isBusinessRepo(space, repo) || !nonEmpty(sessionId)) return null
+  if (initiatedBy === 'space-manager' && space.managerSessionId !== sessionId) return null
+  const managerBackfill = initiatedBy === 'space-manager'
+    && isLegacyManagerStandaloneCandidate({ space, repo, sessionId, existing, hasPlan, hasParent, hasChildren, hasActiveExecution })
+  if (hasNonStandaloneOwnership(existing) && !managerBackfill) return null
   const ownerId = repo.owner?.id
   if (!nonEmpty(ownerId)) return null
-  const kind = repo.owner.sessionId === sessionId ? 'repo-owner' : 'ordinary-main'
+  const managerInitiated = initiatedBy === 'space-manager' && space.managerSessionId === sessionId
+  const kind = managerInitiated ? 'space-manager' : (repo.owner.sessionId === sessionId ? 'repo-owner' : 'ordinary-main')
   return {
     version: STANDALONE_VERSION,
     kind: 'business-repo-standalone',
@@ -69,7 +109,7 @@ export function classifyStandaloneTakeover({ space, repo, sessionId, hasPlan = f
     initiatedBy: {
       kind,
       sessionId,
-      workspaceId: repo.workspaceId,
+      workspaceId: managerInitiated ? space.coordinationRepo.workspaceId : repo.workspaceId,
       ...(kind === 'repo-owner' ? { ownerId } : {}),
     },
   }

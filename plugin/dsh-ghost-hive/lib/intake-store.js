@@ -3,7 +3,7 @@ import path from 'node:path'
 import { createHash, randomUUID } from 'node:crypto'
 import { baselineFromIssue, receiptHasEvidence, sameBaselineContent } from './external-change.js'
 import { HISTORY_RETENTION_MS, isHistoryExpired } from './retention.js'
-import { validateStandaloneMetadata, validateStandaloneOwnerHandoff } from './standalone/model.js'
+import { isLegacyManagerStandaloneCandidate, validateStandaloneMetadata, validateStandaloneOwnerHandoff } from './standalone/model.js'
 import { repositoryKey } from './multi-repo.js'
 
 // Activity ids are the stable part of an event id (`repoKey#number/activity/<id>`).
@@ -668,10 +668,36 @@ export function openIntakeStore(filePath, { beforeWrite } = {}) {
     return userSeq === null ? null : { userSeq, turnSeq, turn, ...(source.intentProof ? { intentProof: source.intentProof } : {}), ...(source.managerProof ? { managerProof: source.managerProof } : {}) }
   }
 
+  function sameStartSource(left, right) {
+    return Boolean(left && right
+      && left.userSeq === right.userSeq && left.turnSeq === right.turnSeq && left.turn === right.turn
+      && (left.managerProof ?? null) === (right.managerProof ?? null))
+  }
+
+  function canBackfillLegacyStandalone(next, { space, ref, record, standalone, sessionId, plan = null, hasActiveExecution = false }) {
+    if (!standalone || standalone.initiatedBy?.kind !== 'space-manager') return false
+    if (standalone.repoKey !== ref.repoKey || standalone.repoKey !== record.repoKey) return false
+    if (!space?.multiRepoMode || !space.coordinationRepo) return false
+    if (standalone.initiatedBy.sessionId !== sessionId || standalone.initiatedBy.workspaceId !== space.coordinationRepo.workspaceId) return false
+    const repo = space.businessRepos?.find(item => item.workspaceId === standalone.workspaceId && repositoryKey(item) === ref.repoKey) ?? null
+    if (!repo || repo.owner?.id !== standalone.ownerId) return false
+    const hasChildren = next.intakes.some(item => item.spaceId === space.id && (item.parentKey === ref.key || item.directParentKey === ref.key))
+    return isLegacyManagerStandaloneCandidate({
+      space,
+      repo,
+      sessionId,
+      existing: record,
+      hasPlan: Boolean(plan),
+      hasParent: false,
+      hasChildren,
+      hasActiveExecution,
+    })
+  }
+
   /** Upsert one intake into a cloned document. Commit-time main-session invariant applies to every record. */
   // Only an explicit new native takeover reaches this path. Discovery, retries and
   // checkpoint expansion keep using the ordinary (non-reviving) upsert contract.
-  function renewCancelled(next, { space, ref, issue, sessionId, startSource, retake, standalone, plan }) {
+  function renewCancelled(next, { space, ref, issue, sessionId, startSource, retake, standalone, plan, hasActiveExecution = false }) {
     if (!retake) return
     const record = findIn(next, ref)
     const scope = record?.scope
@@ -706,8 +732,11 @@ export function openIntakeStore(filePath, { beforeWrite } = {}) {
     record.updatedAt = now
     record.issueState = issue.state
     record.issueClosedAt = null
-    if (standalone) record.standalone = { ...structuredClone(standalone), createdAt: now }
-    else if (record.standalone) delete record.standalone.ownerHandoff
+    if (standalone && (record.standalone || canBackfillLegacyStandalone(next, { space, ref, record, standalone, sessionId, plan, hasActiveExecution }))) {
+      record.standalone = { ...structuredClone(standalone), createdAt: now }
+    } else if (record.standalone) {
+      delete record.standalone.ownerHandoff
+    }
     if (!plan && record.plan && !record.plan.items.some(i => i.key !== ref.key && i.included)) delete record.plan
     delete record.queue
     // Invalidate the previous round's batch evidence without losing the historical plan.
@@ -731,7 +760,7 @@ export function openIntakeStore(filePath, { beforeWrite } = {}) {
     appendActivity(record, { type: 'takeover', at: now, sessionId, model: retake.model, adjustmentId: scope.adjustmentId })
   }
 
-  function upsert(next, { space, ref, issue, sessionId, model = null, startRequested = false, startSource = null, startSessionId = sessionId, parentKey = null, directParentKey = null, role = 'root', plan = null, queue = null, claimMainSession = true, standalone = null, ownerSplitAuthorization = null, origin = null, worktreeMode = null, workKind = null, verificationTarget = null }) {
+  function upsert(next, { space, ref, issue, sessionId, model = null, startRequested = false, startSource = null, startSessionId = sessionId, parentKey = null, directParentKey = null, role = 'root', plan = null, queue = null, claimMainSession = true, standalone = null, ownerSplitAuthorization = null, origin = null, worktreeMode = null, workKind = null, verificationTarget = null, hasActiveExecution = false }) {
     const recordedMain = next.intakes.find(record => record.spaceId === space.id && record.mainSessionId)?.mainSessionId
     if (claimMainSession && recordedMain && recordedMain !== sessionId) {
       throw new IntakeStoreError('MAIN_SESSION_MISMATCH', `空间「${space.name}」的总管主会话已记录为 ${recordedMain}，请在该主会话中操作，避免从另一普通会话改认主会话。`)
@@ -780,6 +809,20 @@ export function openIntakeStore(filePath, { beforeWrite } = {}) {
         && standalone.ownerSessionId !== existing.standalone.ownerSessionId) {
         existing.standalone.ownerSessionId = standalone.ownerSessionId
         delete existing.standalone.ownerHandoff
+      } else if (!existing.standalone && startRecorded && source !== null
+        && canBackfillLegacyStandalone(next, { space, ref, record: existing, standalone, sessionId, plan, hasActiveExecution })) {
+        const previousTakeover = existing.takeover
+        existing.standalone = { ...structuredClone(standalone), createdAt: now }
+        existing.takeover = { state: 'taken-over', takenOverAt: now, sessionId, source, model }
+        appendActivity(existing, {
+          type: 'standalone-backfilled',
+          at: now,
+          sessionId,
+          ownerId: standalone.ownerId,
+          repoKey: existing.repoKey,
+          previousTakeover: structuredClone(previousTakeover),
+        })
+        existing.updatedAt = now
       }
       if (ownerSplitAuthorization) storeOwnerSplitGrant(existing, ownerSplitAuthorization)
       if (worktreeMode !== null && worktreeMode !== undefined) {
@@ -1036,14 +1079,52 @@ export function openIntakeStore(filePath, { beforeWrite } = {}) {
       commit(next)
       return { changed: true, record: structuredClone(target) }
     },
-    takeOver({ space, ref, issue, sessionId, model = null, startRequested = false, startSource = null, queue = null, claimMainSession = true, standalone = null, ownerSplitAuthorization = null, origin = null, worktreeMode = null, workKind = null, verificationTarget = null, retake = null }) {
+    takeOver({ space, ref, issue, sessionId, model = null, startRequested = false, startSource = null, queue = null, claimMainSession = true, standalone = null, ownerSplitAuthorization = null, origin = null, worktreeMode = null, workKind = null, verificationTarget = null, retake = null, hasActiveExecution = false }) {
       // Synchronous commit-time invariant: once a space's main session is recorded, no other
       // session can overwrite it even when two readIssue calls raced before reaching the store.
       const next = structuredClone(document)
-      renewCancelled(next, { space, ref, issue, sessionId, startSource, retake, standalone })
-      const result = upsert(next, { space, ref, issue, sessionId, model, startRequested, startSource, queue, claimMainSession, standalone, ownerSplitAuthorization, origin, worktreeMode, workKind, verificationTarget })
+      renewCancelled(next, { space, ref, issue, sessionId, startSource, retake, standalone, hasActiveExecution })
+      const result = upsert(next, { space, ref, issue, sessionId, model, startRequested, startSource, queue, claimMainSession, standalone, ownerSplitAuthorization, origin, worktreeMode, workKind, verificationTarget, hasActiveExecution })
       commitTakeover(next, retake)
       return result
+    },
+    /**
+     * Backfill standalone manager ownership onto an eligible legacy business-repo
+     * root record using already-verified original start evidence (no new user turn).
+     * Never mutates startIntent, queue, baseline, mainSessionId, or non-eligible records.
+     */
+    backfillManagerStandalone({ space, ref, standalone, sessionId = standalone?.initiatedBy?.sessionId ?? null, expectedId, expectedSource, hasActiveExecution = false }) {
+      const next = structuredClone(document)
+      const record = findIn(next, ref)
+      if (!record) throw new IntakeStoreError('NOT_TAKEN_OVER', `工单 ${ref.owner}/${ref.repo}#${ref.number} 尚未被 Hive 接管。`)
+      if (expectedId !== undefined && record.id !== expectedId) throw new IntakeStoreError('INTAKE_CHANGED', '接管记录已变化，未补齐独立单归属。')
+      if (record.standalone) return { changed: false, record: structuredClone(record) }
+      if (record.scope?.state === 'cancelled') throw new IntakeStoreError('ISSUE_CANCELLED', '已取消工单请走取消后重新接管，不能直接补齐归属。')
+      const expected = normalizeStartSource(expectedSource)
+      if (record.startIntent?.requested !== true || record.startIntent.sessionId !== sessionId || !expected || !sameStartSource(record.startIntent.source, expected)) {
+        throw new IntakeStoreError('SOURCE_MISMATCH', '原交办来源证据不匹配，未补齐独立单归属。')
+      }
+      if (!canBackfillLegacyStandalone(next, { space, ref, record, standalone, sessionId, hasActiveExecution })) {
+        throw new IntakeStoreError('BACKFILL_NOT_ELIGIBLE', '该记录不满足旧业务仓独立单安全补齐条件，未修改。')
+      }
+      const now = new Date().toISOString()
+      const nextStandalone = validateStandaloneMetadata({ ...structuredClone(standalone), createdAt: now }, { repoKey: record.repoKey })
+      const previousTakeover = record.takeover
+      record.standalone = nextStandalone
+      if (record.takeover?.sessionId !== sessionId) {
+        record.takeover = { state: 'taken-over', takenOverAt: now, sessionId, source: expected, model: record.takeover?.model ?? null }
+      }
+      appendActivity(record, {
+        type: 'standalone-backfilled',
+        at: now,
+        sessionId,
+        ownerId: nextStandalone.ownerId,
+        repoKey: record.repoKey,
+        previousTakeover: structuredClone(previousTakeover),
+      })
+      record.updatedAt = now
+      commit(next)
+      return { changed: true, record: structuredClone(record) }
     },
     /** Bind the owner's real native session after handoff without changing who initiated the standalone issue. */
     bindStandaloneOwner({ ref, ownerId, ownerSessionId }) {

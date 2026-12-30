@@ -1,3 +1,4 @@
+import { managerFollowThrough } from '../skills/role-protocol.js'
 import { normalizeSelection } from '../model-settings.js'
 import { listInFlightIssues } from '../lifecycle.js'
 import { matchesBinding } from '../workspace.js'
@@ -101,7 +102,7 @@ function formatAuthorizationLine(auth) {
 function formatBrief(brief) {
   const lines = []
   const outcomes = Array.isArray(brief.outcomes) ? brief.outcomes : []
-  lines.push('你是 Ghost Hive 项目主管，承接原项目主管职责。')
+  lines.push('你是 Ghost Hive 项目主管，承接原项目主管职责。', managerFollowThrough)
   lines.push(`当前有效会话：${brief.manager.sessionId}（第 ${brief.manager.generation} 代）`)
   lines.push(`当前有效模型：${brief.manager.model ? `${brief.manager.model.provider}/${brief.manager.model.model}${brief.manager.model.reasoningEffort ? '/' + brief.manager.model.reasoningEffort : ''}` : '宿主默认'}`)
   lines.push(`当前有效权限预设：${brief.manager.permissionPreset ?? '宿主默认'}`)
