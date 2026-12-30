@@ -1473,7 +1473,18 @@ export class HiveRemoteService extends TypertRemoteService {
   async submitOwnerTask(input) {
     try {
       if (!this.ownerAsync || typeof this.ownerAsync.submit !== 'function') throw new Error('异步交办服务未启用。')
-      return await this.ownerAsync.submit(input ?? {}, { uiAuthorized: true })
+      const { spaceId, operation, repository, repositories, requestId, action } = input ?? {}
+      if (action !== undefined && action !== 'submit') {
+        throw new Error('Web 批量提交不接受控制动作：' + String(action))
+      }
+      if (!['check-status', 'worktree-ignore'].includes(operation)) {
+        throw new Error('Web 批量提交仅支持 check-status 或 worktree-ignore：' + String(operation))
+      }
+      const payload = { spaceId, operation }
+      if (repository !== undefined) payload.repository = repository
+      if (repositories !== undefined) payload.repositories = repositories
+      if (requestId !== undefined) payload.requestId = requestId
+      return await this.ownerAsync.submit(payload, { uiAuthorized: true })
     } catch (error) { throw toRemoteError(error) }
   }
 

@@ -176,12 +176,23 @@ export async function readNativeUserTurn(agent, ctx = null) {
 }
 
 const QUESTION_RE = /(?:是否|能否|可否|可以吗|如何|怎么|怎样|要不要|为什么|为何|\b(?:should|could|can|would)\s+we\b|\bhow\s+(?:to|should|can)\b|[？?]\s*$)/i
-const GLOBAL_NEGATION_RE = /(?:^|[，,。；;\s]|请\s*)(?:不要|不得|请勿|切勿|禁止|不能|不可|先别|别|取消|撤销|撤回|暂停|do\s+not|don't|never)\s*(?:执行|进行|帮我|替我|直接|立即)?\s*(?:初始化|配置|固定|修改|写入|添加|提交|init(?:ialize)?|pin|configure)/i
-const ALL_REPOS_RE = /(?:(?:全部|所有)\s*(?:业务)?仓(?:库)?|全仓|各仓|每个仓|all\s+(?:business\s+)?repos?(?:itories)?)/i
-const WORKTREE_INIT_INTENT_RE = /(?:初始化.{0,80}(?:工作树|忽略|\.worktree|\.gitignore)|(?:工作树|忽略规则|\/\.worktree\/?|\.gitignore).{0,80}(?:初始化|添加|补上|补充|提交|写入)|init(?:ialize)?\s+.{0,80}(?:worktree|ignore|\.worktree))/i
+const REPORTED_SPEECH_RE = /(?:(?:^|[\r\n])\s*>|(?:有人|他|她|他们|她们|别人|同事|对方|用户|某人|模型|助手|AI)\s*(?:刚|曾|刚才|之前|刚刚)?\s*(?:说(?!明)|问|写|提到|要求|建议|称|声称|表示|发来|转述)|(?:评论|工单|issue|PR|文档|日志|邮件|群里)\s*(?:里|中)?\s*(?:说(?!明)|问|写着?|提到|声称|表示|记录)|(?:转述|引用|转发|原话|举例|示例|例如|比如|譬如|草稿|仅讨论|只讨论|讨论一下|只检查|仅检查|只读|先检查|只看|仅看|不要提交|不提交|别提交|如果|假如|假设|要是|万一)|\b(?:said|asked|wrote|mentioned|claimed|quoted?|for\s+example|e\.g\.|hypothetical|what\s+if|suppose|if\s+we|only\s+check|just\s+check|read[- ]?only|do\s+not\s+commit|don't\s+commit|no\s+commit|discuss(?:ing)?|draft)\b|[?？])/i
+const QUOTED_COMMAND_RE = /^\s*[“"「『`][\s\S]*[”"」』`]\s*[。！!]?$/
+const NEGATION_WORD_RE = /(?:不要|不得|请勿|切勿|禁止|不能|不可|先别|(?:^|[\s，,。；;、]|请|先|就|可|千万|一定|再|也|都|但|却|还是|最好)别(?![人墅致样])|取消|撤销|撤回|暂停|暂不|暂时不|暂缓|不必|不用|无需|不需要|避免|\b(?:do\s+not|don't|never|avoid|cancel|revoke|pause)\b)/i
+const WRITE_VERB_RE = /(?:初始化|配置|固定|修改|写入|添加|补上|补充|提交|设置|绑定|切换|维护|更新|调整|修复|动|改|碰|init(?:ialize)?|pin|configure|set|update|fix|modify|write|commit|touch)/i
+const EXCLUSION_SPLIT_RE = /^(.*?)(?:除了|除去|排除|不含|不包括|跳过|不涉及|不包含|\b(?:excluding|except|skip|without|omit)\b)\s*(.*)$/i
+const EXCLUSION_END_PIVOT_RE = /^(.*?)(?:以外|之外)\s*[，,、\s]*(.*)$/
+const POSITIVE_RESUME_RE = /^(?:请|帮我|请帮我|替我|但|不过|但是|而是|改为|其他|其余|剩下|其余仓(?:库)?|其他仓(?:库)?|(?:全部|所有)\s*(?:业务)?仓(?:库)?|再|另外|同时|以及|然后|接着|的)*\s*(?:初始化|固定|配置|设置|绑定|切换|维护|更新|修改|调整|修复|\b(?:init(?:ialize)?|pin|configure|set|update|fix)\b)/i
+const ALL_REPOS_RE = /(?:(?:全部|所有)\s*(?:业务)?仓(?:库)?|全仓|各仓|每个仓|\ball\s+(?:business\s+)?repos?(?:itories)?\b)/i
+const WORKTREE_INIT_INTENT_RE = /(?:初始化.{0,80}(?:工作树|忽略|\.worktree|\.gitignore)|(?:工作树|忽略规则|\/.worktree\/?|\.gitignore).{0,80}(?:初始化|添加|补上|补充|提交|写入)|init(?:ialize)?\s+.{0,80}(?:worktree|ignore|\.worktree))/i
 const ACCOUNT_PIN_INTENT_RE = /(?:固定|配置|设置|绑定|切换).{0,24}(?:GitHub|Git|gh|账号|账户|提交身份)|(?:GitHub|Git|gh|账号|账户|提交身份).{0,16}(?:固定|配置|设置|绑定|切换)|\b(?:pin|configure|set)\s+.{0,24}(?:github|git|account)\b/i
 const MAINT_WRITE_INTENT_RE = /(?:维护|配置|更新|修改|调整|修复).{0,24}(?:非业务|配置|规则|忽略|脚本|环境|文档|说明|工作树)|\b(?:maintain|update|fix|configure)\s+.{0,24}(?:config|ignore|env|docs?|workflow|non-business)\b/i
-const EXCLUSION_SEGMENT_RE = /(?:除了|除去|排除|不含|不包括|跳过|不要(?:初始化|配置|固定|改|动|包含)|excluding|except|skip)\s*([^。；;\n]{1,120})/gi
+const TARGET_INTRODUCER_RE = /^(?:另外|同时|以及|还有|而|但|至于|并(?:且)?|再(?:把|将|为|给|对)?|为|给|对|将|把)\s*/
+const GENERIC_REPO_REF_RE = /(?<![a-z0-9_./@-])[a-z0-9](?:[a-z0-9_.-]*[a-z0-9])?\/[a-z0-9](?:[a-z0-9_.-]*[a-z0-9])?(?![a-z0-9_./@-])/gi
+const EMAIL_TOKEN_RE = /(?<![a-z0-9._%+-])([a-z0-9._%+-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,})(?![a-z0-9_%+-]|\.[a-z0-9])/gi
+const LOGIN_LABEL_RE = /(?:(?<![a-z0-9_-])(?:GitHub|Git|gh)\s*)?(?:账号|账户|用户名|(?<![a-z0-9_-])(?:login|account)(?![a-z0-9_-]))\s*(?:(?:固定|设置|配置|绑定|切换|改)?(?:为|是)|[:：=])?\s*[`"'“”‘’]?([a-z0-9][a-z0-9_.-]*)[`"'“”‘’]?(?=$|[，,、。；;\s）)>"'`”’（(\r\n])/gi
+const NAME_LABEL_RE = /(?:(?:提交|作者|(?<![a-z0-9_-])Git\s*)(?:姓名|作者名?|名字|提交人|提交名|user\.name|commit\s+name|name)|姓名|作者名|提交名|(?<![a-z0-9_-])(?:user\.name|commit\s+name|name)(?![a-z0-9_-]))\s*(?:(?:固定|设置|配置|绑定|切换|改)?(?:为|是)|[:：=])?\s*(?:[`"'“‘]([^`"'”’\r\n]+)[`"'”’]|([^，,、。；;\r\n<>（）()@]+?))(?=$|[，,、。；;\r\n<>（）()]|\s+(?:(?:提交)?(?:邮箱|邮件|电邮|账号|账户|用户名)|(?:user\.email|e-?mail|login|account|GitHub|Git)(?=$|[\s:：=，,、。；;（(])))/gi
+const IDENTITY_HINT_RE = /(?:账号|账户|用户名|姓名|作者名|提交名|邮箱|邮件|电邮|@|\b(?:login|account|user\.name|user\.email|commit\s+name|name|e-?mail)\b)/i
 
 function repoAliases(repo) {
   const aliases = new Set()
@@ -206,26 +217,99 @@ function escapeRegex(value) {
 
 function textMentionsAlias(text, alias) {
   if (!alias) return false
-  return new RegExp(`(?<![a-z0-9_./-])${escapeRegex(alias)}(?![a-z0-9_.-])`, 'i').test(text)
+  return new RegExp(`(?<![a-z0-9_./@-])${escapeRegex(alias)}(?![a-z0-9_./@-])`, 'i').test(text)
 }
 
-function isRepoExcludedInText(text, repo) {
-  const aliases = repoAliases(repo)
-  EXCLUSION_SEGMENT_RE.lastIndex = 0
-  let match
-  while ((match = EXCLUSION_SEGMENT_RE.exec(text)) !== null) {
-    const seg = match[1]
-    if (aliases.some(alias => textMentionsAlias(seg, alias))) return true
+function mentionsKnownRepoOrSlug(text, allRepos = []) {
+  GENERIC_REPO_REF_RE.lastIndex = 0
+  if (GENERIC_REPO_REF_RE.test(text)) return true
+  return allRepos.some(repo => repoAliases(repo).some(alias => textMentionsAlias(text, alias)))
+}
+
+function analyzeAuthorizationText(text, allRepos = []) {
+  const positiveSegments = []
+  const excludedSegments = []
+  let hasGlobalNegation = false
+  const sentences = String(text ?? '').split(/[\r\n；;。]+/).map(s => s.trim()).filter(Boolean)
+  for (const sentence of sentences) {
+    const parts = sentence.split(/[，,]+/).map(s => s.trim()).filter(Boolean)
+    let mode = 'positive'
+    for (const part of parts) {
+      const excl = EXCLUSION_SPLIT_RE.exec(part)
+      if (excl) {
+        const prefix = excl[1].trim()
+        const rest = excl[2].trim()
+        if (prefix && mode === 'positive' && !/^(?:但|不过|但是|且|并且|同时|以及)$/.test(prefix)) {
+          positiveSegments.push(prefix)
+        }
+        const pivot = EXCLUSION_END_PIVOT_RE.exec(rest)
+        if (pivot) {
+          if (pivot[1].trim()) {
+            excludedSegments.push(pivot[1].trim())
+            if (ALL_REPOS_RE.test(pivot[1])) hasGlobalNegation = true
+          }
+          const after = pivot[2].trim()
+          if (after) {
+            mode = 'positive'
+            positiveSegments.push(after)
+          } else {
+            mode = 'exclusion'
+          }
+          continue
+        }
+        if (rest) {
+          excludedSegments.push(rest)
+          if (ALL_REPOS_RE.test(rest)) hasGlobalNegation = true
+        }
+        mode = 'exclusion'
+        continue
+      }
+      if (NEGATION_WORD_RE.test(part)) {
+        const mentionsRepo = mentionsKnownRepoOrSlug(part, allRepos)
+        const mentionsAll = ALL_REPOS_RE.test(part)
+        if (WRITE_VERB_RE.test(part) || mentionsRepo || mentionsAll) {
+          excludedSegments.push(part)
+          if (mentionsAll || !mentionsRepo) hasGlobalNegation = true
+          mode = 'negation'
+          continue
+        }
+      }
+      if (mode === 'exclusion' || mode === 'negation') {
+        const resumesPositive = POSITIVE_RESUME_RE.test(part)
+        if (resumesPositive) {
+          mode = 'positive'
+          positiveSegments.push(part)
+        } else {
+          excludedSegments.push(part)
+          if (ALL_REPOS_RE.test(part)) hasGlobalNegation = true
+        }
+        continue
+      }
+      positiveSegments.push(part)
+    }
   }
-  return false
+  return {
+    positiveSegments,
+    positiveText: positiveSegments.join('，'),
+    excludedSegments,
+    hasGlobalNegation,
+  }
 }
 
-function isRepoAuthorizedInText(text, repo) {
-  if (isRepoExcludedInText(text, repo)) return { ok: false, code: 'AUTHORIZATION_EXCLUDED', reason: '用户原文显式排除了该仓库。' }
+function isRepoExcludedInText(text, repo, allRepos = []) {
   const aliases = repoAliases(repo)
-  // Prefer explicit owner/repo match over short repoName when checking
-  if (aliases.some(alias => textMentionsAlias(text, alias))) return { ok: true, match: 'explicit-repo' }
-  if (ALL_REPOS_RE.test(text)) return { ok: true, match: 'all-repos' }
+  const { excludedSegments } = analyzeAuthorizationText(text, allRepos)
+  return excludedSegments.some(seg => aliases.some(alias => textMentionsAlias(seg, alias)))
+}
+
+function isRepoAuthorizedInText(text, repo, allRepos = []) {
+  const analyzed = analyzeAuthorizationText(text, allRepos)
+  const aliases = repoAliases(repo)
+  if (analyzed.excludedSegments.some(seg => aliases.some(alias => textMentionsAlias(seg, alias)))) {
+    return { ok: false, code: 'AUTHORIZATION_EXCLUDED', reason: '用户原文显式排除了该仓库。' }
+  }
+  if (aliases.some(alias => textMentionsAlias(analyzed.positiveText, alias))) return { ok: true, match: 'explicit-repo' }
+  if (ALL_REPOS_RE.test(analyzed.positiveText)) return { ok: true, match: 'all-repos' }
   return { ok: false, code: 'AUTHORIZATION_TARGET_MISMATCH', reason: '用户原文未授权操作该仓库。' }
 }
 
@@ -239,12 +323,113 @@ function accountPinParamsForRepo(params, repoKey) {
   return null
 }
 
-function checkWriteIntent(operation, text, params, repoKey, spaceName) {
-  if (QUESTION_RE.test(text) || /(?:如果|假如|假设|是否|有人说|仅讨论|只检查|只读|先检查|不要提交|不提交|[?？])/.test(text)) {
-    return { ok: false, code: 'AUTHORIZATION_NOT_IMPERATIVE', reason: '当前用户消息是疑问句或讨论，不构成写入授权。' }
+function extractRepoTokensFromSegment(segment, allRepos = []) {
+  const tokens = new Set()
+  GENERIC_REPO_REF_RE.lastIndex = 0
+  let match
+  while ((match = GENERIC_REPO_REF_RE.exec(segment)) !== null) {
+    tokens.add(match[0].toLowerCase())
   }
-  if (GLOBAL_NEGATION_RE.test(text)) {
+  for (const repo of allRepos) {
+    for (const alias of repoAliases(repo)) {
+      if (textMentionsAlias(segment, alias)) tokens.add(alias)
+    }
+  }
+  return [...tokens]
+}
+
+function splitAccountAssignmentGroups(text, targetRepo, allRepos = []) {
+  const knownRepos = targetRepo ? [targetRepo, ...allRepos] : [...allRepos]
+  const sentences = String(text ?? '').split(/[\r\n；;。]+/).map(s => s.trim()).filter(Boolean)
+  const groups = []
+  for (const sentence of sentences) {
+    const parts = sentence.split(/[，,]+/).map(s => s.trim()).filter(Boolean)
+    let current = null
+    for (const part of parts) {
+      if (NEGATION_WORD_RE.test(part) || EXCLUSION_SPLIT_RE.test(part)) {
+        current = null
+        continue
+      }
+      const tokens = extractRepoTokensFromSegment(part, knownRepos)
+      const mentionsAll = ALL_REPOS_RE.test(part)
+      const hasIdentity = IDENTITY_HINT_RE.test(part)
+      const hasTarget = tokens.length > 0 || mentionsAll
+      const startsNew = !current
+        || (hasTarget && current.hasIdentity)
+        || (hasTarget && current.hasTarget && TARGET_INTRODUCER_RE.test(part))
+      if (startsNew) {
+        current = {
+          parts: [part],
+          tokens: new Set(tokens),
+          allRepos: mentionsAll,
+          hasTarget,
+          hasIdentity,
+        }
+        groups.push(current)
+      } else {
+        current.parts.push(part)
+        for (const tok of tokens) current.tokens.add(tok)
+        if (mentionsAll) current.allRepos = true
+        if (hasTarget) current.hasTarget = true
+        if (hasIdentity) current.hasIdentity = true
+      }
+    }
+  }
+  return groups.map(g => ({ ...g, text: g.parts.join('，') }))
+}
+
+function spansOverlap(a, b) {
+  return a.start < b.end && b.start < a.end
+}
+
+function normalizeIdentityText(value) {
+  return String(value ?? '').replace(/\s+/g, ' ').trim().toLowerCase()
+}
+
+function extractAccountIdentityFields(segment) {
+  const emails = []
+  EMAIL_TOKEN_RE.lastIndex = 0
+  let m
+  while ((m = EMAIL_TOKEN_RE.exec(segment)) !== null) {
+    emails.push({ value: m[1].trim(), start: m.index, end: m.index + m[0].length })
+  }
+  const logins = []
+  LOGIN_LABEL_RE.lastIndex = 0
+  while ((m = LOGIN_LABEL_RE.exec(segment)) !== null) {
+    const val = m[1].trim()
+    const rel = m[0].lastIndexOf(val)
+    const span = { value: val, start: m.index + rel, end: m.index + rel + val.length }
+    if (emails.some(em => spansOverlap(span, em))) continue
+    logins.push(span)
+  }
+  const names = []
+  NAME_LABEL_RE.lastIndex = 0
+  while ((m = NAME_LABEL_RE.exec(segment)) !== null) {
+    const rawVal = m[1] ?? m[2] ?? ''
+    const val = rawVal.trim()
+    if (!val) continue
+    const rel = m[0].lastIndexOf(rawVal)
+    const span = { value: val, start: m.index + rel, end: m.index + rel + rawVal.length }
+    if (emails.some(em => spansOverlap(span, em))) continue
+    if (logins.some(lg => spansOverlap(span, lg))) continue
+    names.push(span)
+  }
+  return { logins, names, emails }
+}
+
+function checkWriteIntent(operation, text, params, repoKey, spaceName, repo = null, allRepos = []) {
+  if (QUESTION_RE.test(text) || REPORTED_SPEECH_RE.test(text) || QUOTED_COMMAND_RE.test(text)) {
+    return { ok: false, code: 'AUTHORIZATION_NOT_IMPERATIVE', reason: '当前用户消息是疑问句、转述或非指令文本，不构成写入授权。' }
+  }
+  const knownRepos = repo ? [repo, ...allRepos] : allRepos
+  const analyzed = analyzeAuthorizationText(text, knownRepos)
+  if (analyzed.hasGlobalNegation || (analyzed.excludedSegments.length > 0 && analyzed.positiveSegments.length === 0)) {
     return { ok: false, code: 'AUTHORIZATION_DENIED_BY_TEXT', reason: '当前用户消息包含拒绝/取消/暂停指令，拒绝写入。' }
+  }
+  const positiveText = analyzed.positiveText
+  const targetRepo = repo ?? { repoName: repoKey.split('/').pop(), displayName: repoKey.split('/').slice(1).join('/') }
+  if (isRepoExcludedInText(text, targetRepo, knownRepos)) {
+    return { ok: false, code: 'AUTHORIZATION_EXCLUDED', reason: '用户原文显式排除了该仓库。' }
   }
   if (operation === 'worktree-ignore') {
     if (text.startsWith('/hive-init ')) {
@@ -252,15 +437,19 @@ function checkWriteIntent(operation, text, params, repoKey, spaceName) {
       if (target.toLowerCase() === repoKey.split('/').slice(1).join('/').toLowerCase() || target === `${spaceName} 全部业务仓` || target === `${spaceName} 全部业务仓库`) return { ok: true }
       return { ok: false, code: 'AUTHORIZATION_TARGET_MISMATCH', reason: '手动命令没有指定当前仓库或当前空间全部业务仓。' }
     }
-    const batchInit = /^(?:请|帮我|请帮我)?初始化\s*(?:(.+?)\s*(?:下的|中的|的))?(?:全部|所有)(?:业务)?仓库[。！!]?$/u.exec(text)
+    const batchInit = /^(?:请|帮我|请帮我)?初始化\s*(?:(.+?)\s*(?:下的|中的|的))?(?:全部|所有)(?:业务)?仓(?:库)?[。！!]?$/u.exec(positiveText)
     if (batchInit?.[1] && batchInit[1].trim() !== spaceName) return { ok: false, code: 'AUTHORIZATION_TARGET_MISMATCH', reason: '空间名称与用户指定的目标不一致。' }
-    if (!batchInit && !WORKTREE_INIT_INTENT_RE.test(text)) {
+    const scopedSpaceMatch = /(?:初始化|为|给|对|将|把)\s*([^\s，,。；;]{1,40})\s*(?:下的|中的|里的)\s*(?:全部|所有)(?:业务)?仓(?:库)?/u.exec(positiveText)
+    if (scopedSpaceMatch?.[1] && !/^(?:请|帮我|请帮我|替我|初始化)$/.test(scopedSpaceMatch[1]) && scopedSpaceMatch[1].trim() !== spaceName) {
+      return { ok: false, code: 'AUTHORIZATION_TARGET_MISMATCH', reason: '空间名称与用户指定的目标不一致。' }
+    }
+    if (!batchInit && !WORKTREE_INIT_INTENT_RE.test(positiveText)) {
       return { ok: false, code: 'AUTHORIZATION_INTENT_MISMATCH', reason: '当前用户消息未明确授权初始化工作树忽略规则。' }
     }
     return { ok: true }
   }
   if (operation === 'account-pin') {
-    if (!ACCOUNT_PIN_INTENT_RE.test(text)) {
+    if (!ACCOUNT_PIN_INTENT_RE.test(positiveText)) {
       return { ok: false, code: 'AUTHORIZATION_INTENT_MISMATCH', reason: '当前用户消息未明确授权固定或配置 GitHub 账号。' }
     }
     const acct = accountPinParamsForRepo(params, repoKey)
@@ -270,40 +459,38 @@ function checkWriteIntent(operation, text, params, repoKey, spaceName) {
     const login = acct.login.trim()
     const name = acct.name.trim()
     const email = acct.email.trim()
-    // Verify login, commit name, and email ALL appear in the SAME user-authorized clause
-    // scoped to this repository so cross-repo identities can never be mixed or spoofed.
-    const repoShort = repoKey.split('/').slice(1).join('/')
-    const repoName = repoKey.split('/').pop()
-    const clauses = text.split(/[\r\n；;]+/).map(s => s.trim()).filter(Boolean)
-    const scopedClauses = clauses.filter(c =>
-      (repoShort && textMentionsAlias(c, repoShort)) || (repoName && textMentionsAlias(c, repoName)) || ALL_REPOS_RE.test(c),
-    )
-    const pool = scopedClauses.length > 0 ? scopedClauses : [text]
-    const matchesAllThree = pool.some(segment => {
-      const lower = segment.toLowerCase()
-      const hasLogin = textMentionsAlias(segment, login.toLowerCase())
-      const hasEmail = lower.includes(email.toLowerCase())
-      const hasName = lower.includes(name.toLowerCase())
-      return hasLogin && hasEmail && hasName
+    const aliases = repoAliases(targetRepo)
+    const groups = splitAccountAssignmentGroups(text, targetRepo, allRepos)
+    const explicitGroups = groups.filter(g => aliases.some(alias => textMentionsAlias(g.text, alias)))
+    const pool = explicitGroups.length > 0 ? explicitGroups : groups.filter(g => g.allRepos)
+    const matchesAllThree = pool.some(group => {
+      const fields = extractAccountIdentityFields(group.text)
+      if (fields.logins.length !== 1 || fields.names.length !== 1 || fields.emails.length !== 1) return false
+      const [lg] = fields.logins
+      const [nm] = fields.names
+      const [em] = fields.emails
+      if (spansOverlap(lg, nm) || spansOverlap(lg, em) || spansOverlap(nm, em)) return false
+      return lg.value.toLowerCase() === login.toLowerCase()
+        && normalizeIdentityText(nm.value) === normalizeIdentityText(name)
+        && em.value.toLowerCase() === email.toLowerCase()
     })
     if (!matchesAllThree) {
       return {
         ok: false,
         code: 'AUTHORIZATION_IDENTITY_MISMATCH',
-        reason: `用户原文未针对同一仓库同时明确指定账号（${login}）、提交姓名（${name}）和邮箱（${email}）；拒绝使用模型补写身份。`,
+        reason: `用户原文未针对同一仓库同时明确指定账号（${login}）、提交姓名（${name}）和邮箱（${email}）；拒绝使用模型补写或跨仓混用身份。`,
       }
     }
     return { ok: true }
   }
   if (operation === 'delegate-maintenance') {
-    if (!MAINT_WRITE_INTENT_RE.test(text)) {
+    if (!MAINT_WRITE_INTENT_RE.test(positiveText)) {
       return { ok: false, code: 'AUTHORIZATION_INTENT_MISMATCH', reason: '当前用户消息未明确授权执行受限非业务维护写入。' }
     }
     return { ok: true }
   }
   return { ok: false, code: 'AUTHORIZATION_INTENT_MISMATCH', reason: '不支持的写操作授权类型。' }
 }
-
 function validateAuthorizationEnvelope(authorization, requiresWrite) {
   if (authorization === undefined || authorization === null) {
     if (requiresWrite) {
@@ -334,7 +521,14 @@ function callerSessionIdOf(agent) {
 
 function resolveCallerAccess({ space, sessionId, workspaceRegistry, managerHandoverStore = null }) {
   if (!sessionId) throw new OwnerAsyncError('OWNER_TASK_UNAUTHORIZED', '缺少原生调用会话身份。')
-  if (space.managerSessionId === sessionId) {
+  const managerLedger = managerHandoverStore && typeof managerHandoverStore.getSpace === 'function'
+    ? managerHandoverStore.getSpace(space.id)
+    : null
+  const ledgerCurrent = nonEmpty(managerLedger?.current?.sessionId) ? managerLedger.current.sessionId.trim() : null
+  const isCurrentManager = ledgerCurrent
+    ? ledgerCurrent === sessionId
+    : space.managerSessionId === sessionId
+  if (isCurrentManager) {
     const primary = space.multiRepoMode ? space.coordinationRepo : space.repo
     if (primary && workspaceRegistry && typeof workspaceRegistry.list === 'function') {
       const ws = workspaceRegistry.list().find(item => Array.isArray(item.sessionIds) && item.sessionIds.includes(sessionId))
@@ -352,11 +546,6 @@ function resolveCallerAccess({ space, sessionId, workspaceRegistry, managerHando
       if (!ws || !matchesBinding(workspaceRegistry, ws, ownedRepo)) throw new OwnerAsyncError('SOURCE_WORKSPACE_MISMATCH', '负责人会话不在当前绑定仓库内。')
     }
     return { role: 'owner', sessionId, allowedRepoKeys: [repositoryKey(ownedRepo)], repo: ownedRepo }
-  }
-  // Check manager handover continuity only for current active manager
-  if (managerHandoverStore && typeof managerHandoverStore.getCurrent === 'function') {
-    const current = managerHandoverStore.getCurrent(space.id)
-    if (current?.sessionId === sessionId) return { role: 'manager', sessionId, allowedRepoKeys: null }
   }
   throw new OwnerAsyncError('OWNER_TASK_UNAUTHORIZED', '只有当前空间主管或已绑定业务仓负责人可提交或查询异步交办任务。')
 }
@@ -1960,7 +2149,23 @@ export function createOwnerAsyncService({
     }
 
     const frozenTargets = resolvedRepos.map(repositoryKey).sort()
-    if (operation === 'delegate-maintenance' && requiresWrite && (!Array.isArray(params.allowedPaths) || !params.allowedPaths.length || params.allowedPaths.some(p => !nonEmpty(p) || path.isAbsolute(p) || p.split('/').some(part => ['.', '..', '.git', '.worktree'].includes(part))))) {
+    const isSafeAllowedPath = value => {
+      if (!nonEmpty(value)) return false
+      const raw = value.trim()
+      if (!raw || raw !== value) return false
+      if (/[\x00-\x1f\x7f]/.test(raw)) return false
+      if (raw.includes('\\')) return false
+      if (/^[a-zA-Z]:/.test(raw)) return false
+      if (path.isAbsolute(raw) || path.posix.isAbsolute(raw) || path.win32.isAbsolute(raw)) return false
+      const normalized = raw.replace(/\/+$/, '')
+      if (!normalized) return false
+      return normalized.split('/').every(part => {
+        if (!part) return false
+        const canonical = part.trim().replace(/\.+$/, '').toLowerCase()
+        return canonical !== '' && canonical !== '.' && canonical !== '..' && canonical !== '.git' && canonical !== '.worktree'
+      })
+    }
+    if (operation === 'delegate-maintenance' && requiresWrite && (!Array.isArray(params.allowedPaths) || !params.allowedPaths.length || params.allowedPaths.some(p => !isSafeAllowedPath(p)))) {
       throw new OwnerAsyncError('OWNER_TASK_INVALID_PARAMS', '写入维护需要明确工作树内的相对路径范围。')
     }
     const requestId = nonEmpty(input.requestId) ? input.requestId.trim() : `otr-${randomUUID().slice(0, 12)}`
@@ -2007,15 +2212,16 @@ export function createOwnerAsyncService({
         if (raced) return raced
         let anyAllowed = false
         let firstError = null
+        const spaceRepos = allSpaceRepos(current)
         for (const repo of resolvedRepos) {
           const key = repositoryKey(repo)
-          const intentCheck = checkWriteIntent(operation, userTurn.text, params, key, space.name)
+          const intentCheck = checkWriteIntent(operation, userTurn.text, params, key, current.name, repo, spaceRepos)
           if (!intentCheck.ok) {
             perRepoAuth.set(key, intentCheck)
             firstError = firstError ?? intentCheck
             continue
           }
-          const targetCheck = isRepoAuthorizedInText(userTurn.text, repo)
+          const targetCheck = isRepoAuthorizedInText(userTurn.text, repo, spaceRepos)
           if (!targetCheck.ok) {
             perRepoAuth.set(key, targetCheck)
             firstError = firstError ?? targetCheck
