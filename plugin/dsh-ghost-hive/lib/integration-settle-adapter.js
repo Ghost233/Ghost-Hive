@@ -5,6 +5,7 @@ import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { resolveGitHubCommandEnv } from './inspect.js'
 import { normalizeRestPr } from './integration-merge-adapter.js'
+import { redactSensitiveText } from './redact.js'
 
 const execFileAsync = promisify(execFile)
 
@@ -20,6 +21,19 @@ export class IntegrationSettleAdapterError extends Error {
 function clip(text, limit = 500) {
   const value = String(text ?? '')
   return value.length <= limit ? value : `${value.slice(0, limit)}…`
+}
+
+function redactClip(text, limit = 500) {
+  return clip(redactSensitiveText(text), limit)
+}
+
+function assertZeroExit(response) {
+  if (response?.code) {
+    const err = new Error(String(response?.stderr ?? response?.message ?? `gh exited with code ${response.code}`))
+    err.code = response.code
+    err.stderr = response?.stderr
+    throw err
+  }
 }
 
 function parseJson(text, code, phase) {
@@ -39,6 +53,8 @@ export function normalizeRestIssue(parsed) {
     title: typeof parsed.title === 'string' ? parsed.title : null,
     body: typeof parsed.body === 'string' ? parsed.body : null,
     isPullRequest: Boolean(parsed.pull_request),
+    stateReason: typeof parsed.state_reason === 'string' && parsed.state_reason.trim() ? parsed.state_reason.trim().toLowerCase() : null,
+    repositoryUrl: typeof parsed.repository_url === 'string' && parsed.repository_url.trim() ? parsed.repository_url.trim() : null,
   }
 }
 
@@ -63,7 +79,7 @@ export function createGhIntegrationSettleAdapter({ exec = execFileAsync, env = p
   const scoped = (file, args, options) => exec(file, args, { ...options, env: options?.env ?? env })
 
   async function cleanGhEnv({ worktreePath, host, originUrl }) {
-    const { env: cleanEnv, route, helperConfigured } = await resolveGitHubCommandEnv({ exec: scoped, repoPath: worktreePath, host, originUrl, env })
+    const { env: cleanEnv, route, helperConfigured } = await resolveGitHubCommandEnv({ exec: scoped, repoPath: worktreePath, host, originUrl, env, ghPath })
     if (helperConfigured && !route) {
       throw new IntegrationSettleAdapterError('AUTH_ROUTE_UNSUPPORTED', '现有凭据路由不受支持，未回退到进程环境账号，不能执行关单。', 'auth')
     }
@@ -79,13 +95,14 @@ export function createGhIntegrationSettleAdapter({ exec = execFileAsync, env = p
   return {
     /** Trusted read-only identity check: the live login behind the bound route. */
     async authenticate(request) {
-      const { worktreePath, host, originUrl = null } = request
+      const { worktreePath, host, originUrl = null, signal = undefined } = request
       const cleanEnv = await cleanGhEnv({ worktreePath, host, originUrl })
       let response
       try {
-        response = await scoped(ghPath, ['api', '--method', 'GET', '--hostname', host, 'user', '--jq', '.login'], { env: cleanEnv, timeout: ghTimeoutMs, maxBuffer: 16 * 1024 })
+        response = await scoped(ghPath, ['api', '--method', 'GET', '--hostname', host, 'user', '--jq', '.login'], { env: cleanEnv, timeout: ghTimeoutMs, maxBuffer: 16 * 1024, ...(signal ? { signal } : {}) })
+        assertZeroExit(response)
       } catch (error) {
-        throw new IntegrationSettleAdapterError('ACCOUNT_UNVERIFIED', `只读 gh api user 核对登录失败（${clip(error?.stderr ?? error?.message ?? error)}）；账号未核实不关单。`, 'auth')
+        throw new IntegrationSettleAdapterError('ACCOUNT_UNVERIFIED', `只读 gh api user 核对登录失败（${redactClip(error?.stderr ?? error?.message ?? error)}）；账号未核实不关单。`, 'auth')
       }
       const login = String(response?.stdout ?? '').trim()
       if (!login) throw new IntegrationSettleAdapterError('ACCOUNT_UNVERIFIED', '只读 gh api user 没有返回登录名；账号未核实不关单。', 'auth')
@@ -98,13 +115,14 @@ export function createGhIntegrationSettleAdapter({ exec = execFileAsync, env = p
      * work item — this path closes issues only and refuses the type confusion.
      */
     async readIssue(request) {
-      const { worktreePath, host, owner, repo, number, originUrl = null } = request
+      const { worktreePath, host, owner, repo, number, originUrl = null, signal = undefined } = request
       const cleanEnv = await cleanGhEnv({ worktreePath, host, originUrl })
       let response
       try {
-        response = await scoped(ghPath, ['api', '--method', 'GET', '--hostname', host, `repos/${owner}/${repo}/issues/${number}`], { env: cleanEnv, timeout: ghTimeoutMs, maxBuffer: 64 * 1024 })
+        response = await scoped(ghPath, ['api', '--method', 'GET', '--hostname', host, `repos/${owner}/${repo}/issues/${number}`], { env: cleanEnv, timeout: ghTimeoutMs, maxBuffer: 64 * 1024, ...(signal ? { signal } : {}) })
+        assertZeroExit(response)
       } catch (error) {
-        throw new IntegrationSettleAdapterError('ISSUE_READ_FAILED', `gh api 读取工单失败（${clip(error?.stderr ?? error?.message ?? error)}）。`)
+        throw new IntegrationSettleAdapterError('ISSUE_READ_FAILED', `gh api 读取工单失败（${redactClip(error?.stderr ?? error?.message ?? error)}）。`)
       }
       const snapshot = normalizeRestIssue(parseJson(response?.stdout, 'ISSUE_READ_INVALID'))
       if (!snapshot || snapshot.number !== number) throw new IntegrationSettleAdapterError('ISSUE_READ_INVALID', 'gh api 读取工单返回结构无效。')
@@ -286,28 +304,40 @@ export function createGhIntegrationSettleAdapter({ exec = execFileAsync, env = p
      * version pending-verification; a retry NEVER writes again — recovery is read-only only.
      */
     async closeIssue(request) {
-      const { worktreePath, host, owner, repo, number, originUrl = null } = request
+      const { worktreePath, host, owner, repo, number, originUrl = null, stateReason = null, signal = undefined } = request
+      if (stateReason !== null && stateReason !== undefined && stateReason !== 'not_planned' && stateReason !== 'completed') {
+        throw new IntegrationSettleAdapterError('INVALID_STATE_REASON', `不支持的关单原因：${redactClip(stateReason, 40)}。`, 'prewrite')
+      }
       const cleanEnv = await cleanGhEnv({ worktreePath, host, originUrl })
       const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ghost-hive-settle-close-'))
       try {
         const payloadFile = path.join(tempDir, 'payload.json')
-        fs.writeFileSync(payloadFile, JSON.stringify({ state: 'closed' }), { mode: 0o600 })
+        const payload = stateReason ? { state: 'closed', state_reason: stateReason } : { state: 'closed' }
+        fs.writeFileSync(payloadFile, JSON.stringify(payload), { mode: 0o600 })
         let response
         try {
-          response = await scoped(ghPath, ['api', '--method', 'PATCH', '--hostname', host, `repos/${owner}/${repo}/issues/${number}`, '--input', payloadFile], { env: cleanEnv, timeout: ghTimeoutMs, maxBuffer: 64 * 1024 })
+          response = await scoped(ghPath, ['api', '--method', 'PATCH', '--hostname', host, `repos/${owner}/${repo}/issues/${number}`, '--input', payloadFile], { env: cleanEnv, timeout: ghTimeoutMs, maxBuffer: 64 * 1024, ...(signal ? { signal } : {}) })
+          assertZeroExit(response)
         } catch (error) {
           const text = `${error?.stderr ?? ''} ${error?.message ?? ''}`
           if (/403|Forbidden|Resource not accessible/i.test(text)) {
-            throw new IntegrationSettleAdapterError('CLOSE_FORBIDDEN', `远端拒绝关单：权限不足（${clip(text)}）。`, 'close')
+            throw new IntegrationSettleAdapterError('CLOSE_FORBIDDEN', `远端拒绝关单：权限不足（${redactClip(text)}）。`, 'close')
           }
-          throw new IntegrationSettleAdapterError('CLOSE_UNKNOWN', `gh api 关单结果未知（${clip(text)}）；远端可能已关单。`, 'close')
+          throw new IntegrationSettleAdapterError('CLOSE_UNKNOWN', `gh api 关单结果未知（${redactClip(text)}）；远端可能已关单。`, 'close')
         }
         const parsed = parseJson(response?.stdout, 'CLOSE_REPLY_INVALID', 'close')
         if (typeof parsed?.number !== 'number' || parsed.number !== number || parsed?.state !== 'closed'
           || typeof parsed?.closed_at !== 'string' || parsed.closed_at.trim() === '') {
           throw new IntegrationSettleAdapterError('CLOSE_REPLY_INVALID', 'gh api 关单回执缺少 number/closed 状态或服务端关闭时间 closed_at。', 'close')
         }
-        return { number: parsed.number, state: parsed.state, closedAt: parsed.closed_at }
+        const base = { number: parsed.number, state: parsed.state, closedAt: parsed.closed_at }
+        if (!stateReason) return base
+        return {
+          ...base,
+          stateReason: typeof parsed.state_reason === 'string' && parsed.state_reason.trim() ? parsed.state_reason.trim().toLowerCase() : null,
+          url: typeof parsed.html_url === 'string' ? parsed.html_url : null,
+          isPullRequest: Boolean(parsed.pull_request),
+        }
       } finally {
         fs.rmSync(tempDir, { recursive: true, force: true })
       }
