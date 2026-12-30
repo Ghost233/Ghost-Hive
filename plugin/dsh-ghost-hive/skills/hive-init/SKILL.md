@@ -12,6 +12,6 @@
 
 每仓用独立可见的 DSH 会话（`source=delegated-session`）执行，无会话绝不回退。执行会话在绑定工作区加载 handoff 组，调用 `hive_owner_task_execute({ taskId })` 执行冻结操作。受理后结束回合，按 `[HIVE-OWNER-TASK]` 回执或 `hive_owner_task_status` 核实结果，附执行会话 ID。
 
-分别报告工作树规则、账号固定和开发分支读取结果。固定后复查 `hive_check_accounts` 和 `remoteVerified`。未验证的项目标为未核实，读取成功不代表能推送。认证失败时核对本仓账号，不重复初始化工作树，不重派工单。
+分别报告工作树规则、账号固定和开发分支读取结果。用 `hive_check_accounts` 的 `spaceId` 和可选的 `repository` 逐仓核对固定状态，省略仓库会检查整个空间。开发分支读取结果取自 `account-pin` 回执的 `verification.remoteVerified`。绑定记录不能证明认证成功。不要输出凭据。配置冲突请在项目空间逐仓核对，缺少独立账号目录请在目标仓使用 `/configure-gh-account`。未验证的项目标为未核实，读取成功不代表能推送。认证失败时核对本仓账号，不重复初始化工作树，不重派工单。
 
 仅需本地复查工作树规则时，用 `node <init.mjs 绝对路径> {{spacesFile}} <空间ID> <仓库或工作区ID> --check`，全部用 `--all --check`。脚本只检查工作树规则。
