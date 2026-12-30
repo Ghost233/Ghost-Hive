@@ -140,7 +140,7 @@ test('account pinning uses the bundled script, verifies the origin and never cha
 
 test('HiveRemoteService exposes valid plain-JS Remote markers for Gateway source-mode discovery', () => {
   const markers = remoteMethods(Object.create(HiveRemoteService.prototype))
-  assert.deepEqual(markers.map(m => m.method), ['inspectionHistory', 'inspectionSession', 'inspectionTargets', 'inspectionSetTargetPaused', 'inspectionCheckNow', 'snapshot', 'inspectWorkspace', 'repositoryAccount', 'branches', 'createSpace', 'updateSpace', 'managerChat', 'newManagerChat', 'managerHandoverStatus', 'managerHandover', 'managerConfigure', 'managerBrief', 'managerOldSession', 'managerResultArrive', 'managerResults', 'managerResultDeliver', 'managerRecover', 'managerRecoverSession', 'managerRecoveryStatus', 'ownerHandoverStatus', 'ownerHandover', 'ownerConfigure', 'ownerBrief', 'ownerOldSession', 'ownerConsultations', 'ownerRecover', 'ownerRecoverSession', 'ownerRecoveryStatus', 'deleteSpace', 'enableMultiRepo', 'bindWorkspace', 'setRepoDescriptionInitOnBind', 'updateRepository', 'board', 'capacity', 'setCapacityDefault', 'setCapacityOverride', 'setReviewCapacityDefault', 'setReviewCapacityOverride', 'setCapacityPaused', 'schedulingStatus', 'changeScheduling', 'stopIssue', 'continueIssue', 'taskDetail', 'adjustTaskPriority', 'inbox', 'suggestions', 'inboxPriority', 'inboxAnswerPending', 'reminderRules', 'saveReminderRule', 'setReminderRuleEnabled', 'deleteReminderRule', 'eventNotificationRules', 'saveEventNotificationRule', 'setEventNotificationRuleEnabled', 'deleteEventNotificationRule', 'handoff', 'inboxRetryPreparation', 'inboxDecide', 'inboxMarkRead', 'onboarding', 'setServiceModel', 'completeOnboarding', 'skipOnboarding', 'capabilities', 'markInboxRead', 'actionAuthorization', 'ownerTasks', 'submitOwnerTask', 'ownerTaskAction'])
+  assert.deepEqual(markers.map(m => m.method), ['inspectionHistory', 'inspectionSession', 'inspectionTargets', 'inspectionSetTargetPaused', 'inspectionCheckNow', 'snapshot', 'inspectWorkspace', 'repositoryAccount', 'branches', 'createSpace', 'updateSpace', 'managerChat', 'newManagerChat', 'managerHandoverStatus', 'managerHandover', 'managerConfigure', 'managerBrief', 'managerOldSession', 'managerResultArrive', 'managerResults', 'managerResultDeliver', 'managerRecover', 'managerRecoverSession', 'managerRecoveryStatus', 'ownerHandoverStatus', 'ownerHandover', 'ownerConfigure', 'ownerBrief', 'ownerOldSession', 'ownerConsultations', 'ownerRecover', 'ownerRecoverSession', 'ownerRecoveryStatus', 'deleteSpace', 'enableMultiRepo', 'bindWorkspace', 'setRepoDescriptionInitOnBind', 'updateRepository', 'board', 'capacity', 'setCapacityDefault', 'setCapacityOverride', 'setReviewCapacityDefault', 'setReviewCapacityOverride', 'setCapacityPaused', 'schedulingStatus', 'changeScheduling', 'stopIssue', 'continueIssue', 'taskDetail', 'adjustTaskPriority', 'inbox', 'suggestions', 'inboxPriority', 'inboxAnswerPending', 'reminderRules', 'saveReminderRule', 'setReminderRuleEnabled', 'deleteReminderRule', 'eventNotificationRules', 'saveEventNotificationRule', 'setEventNotificationRuleEnabled', 'deleteEventNotificationRule', 'handoff', 'inboxRetryPreparation', 'inboxDecide', 'inboxMarkRead', 'onboarding', 'setServiceModel', 'completeOnboarding', 'skipOnboarding', 'capabilities', 'markInboxRead', 'actionAuthorization', 'ownerTasks', 'submitOwnerTask', 'ownerTaskAction', 'cancelIssues'])
   for (const marker of markers) assert.equal(marker.invocation.kind, 'direct')
 })
 
@@ -182,6 +182,13 @@ test('scheduling gateway accepts explicit owner confirmation, rejects unprivileg
   assert.equal(calls.length, 0)
   assert.equal((await invoke('changeScheduling', args)).phase, 'active')
   assert.deepEqual(calls, [['resume', { generation: 4 }, true]])
+  const input = { targets: [{ spaceId: 'sp', repoKey: 'github.com/acme/app', number: 24 }], confirmed: true, closeGitHub: false }
+  service.store = { getSpace: () => null }
+  service.intakeStore = { getTakeover: () => null }
+  await assert.rejects(invoke('cancelIssues', { input }, 'remote'), /access denied/)
+  const result = await invoke('cancelIssues', { input })
+  assert.equal(result.items[0].status, 'blocked')
+  assert.equal(result.items[0].number, 24)
 })
 
 test('sidebar phase follows global lifecycle even with no tasks', () => {

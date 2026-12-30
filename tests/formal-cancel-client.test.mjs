@@ -199,7 +199,7 @@ test('single cancel opens native confirmation dialog with closeGitHub default fa
   await flush()
 
   assert.equal(calls[0][0], 'cancelIssues')
-  assert.deepEqual(JSON.parse(JSON.stringify(calls[0][1])), {
+  assert.deepEqual(JSON.parse(JSON.stringify(calls[0][1].input)), {
     targets: [{ spaceId: 's1', repoKey: KEY, number: 101 }],
     reason: '重复工单',
     closeGitHub: false,
@@ -263,9 +263,9 @@ test('batch selection skips disallowed rows, supports closeGitHub=true, handles 
   allBy(confirmTree, n => n.props?.['data-hive-cancel-confirm'] === 'true')[0].props.onClick()
   await flush()
 
-  assert.equal(calls[0][1].closeGitHub, true)
-  assert.equal(calls[0][1].confirmed, true)
-  assert.equal(calls[0][1].targets.length, 2)
+  assert.equal(calls[0][1].input.closeGitHub, true)
+  assert.equal(calls[0][1].input.confirmed, true)
+  assert.equal(calls[0][1].input.targets.length, 2)
   assert.deepEqual([...states[19]], [`${KEY}#102`], 'cancelled row cleared from selection while blocked row stays selected')
   assert.ok(Array.isArray(states[20]?.results) && states[20].results.length === 2, 'partial failure keeps dialog open with per-item results')
 

@@ -35,7 +35,7 @@ function matchesLower(actual, expected) {
 function sameApiRepoUrl(actual, owner, repo) {
   if (actual === undefined || actual === null) return true
   const normalized = String(actual).trim().replace(/\/+$/, '').toLowerCase()
-  return normalized === `https://api.github.com/repos/${owner}/${repo}`
+  return normalized === `https://api.github.com/repos/${owner}/${repo}`.toLowerCase()
 }
 
 function verifyIssueUrl(url, expectedRepoKey, expectedNumber) {
@@ -192,22 +192,12 @@ export async function closeCancelledIssue({
   if (signal?.aborted) {
     return fail('取消关单请求已中止，未执行写入。')
   }
-  if (typeof assertCurrent === 'function') {
-    try {
-      await assertCurrent()
-    } catch (error) {
-      return fail(formatErrorReason('当前状态校验未通过，未执行 GitHub 关单', error))
-    }
-  }
-  if (signal?.aborted) {
-    return fail('取消关单请求已中止，未执行写入。')
-  }
 
   let receipt
   try {
-    receipt = await adapter.closeIssue({ ...baseRequest, number, stateReason: 'not_planned' })
+    receipt = await adapter.closeIssue({ ...baseRequest, number, stateReason: 'not_planned', assertCurrent })
   } catch (error) {
-    if (error?.code === 'AUTH_ROUTE_UNSUPPORTED' || error?.code === 'INVALID_STATE_REASON') {
+    if (error?.code === 'STALE_CLOSE' || error?.code === 'AUTH_ROUTE_UNSUPPORTED' || error?.code === 'INVALID_STATE_REASON') {
       return fail(formatErrorReason('关单前校验未通过，未执行写入', error))
     }
     if (error?.code === 'CLOSE_FORBIDDEN') {

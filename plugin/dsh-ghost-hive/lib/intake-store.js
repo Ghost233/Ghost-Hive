@@ -503,6 +503,7 @@ export function openIntakeStore(filePath, { beforeWrite } = {}) {
   function ensureActiveRecord(next, { space, ref, issue, sessionId, model, rootKey, adjustmentId, now, role = 'child', parentKey = rootKey, directParentKey = null }) {
     let record = findIn(next, ref)
     if (record) {
+      if (record.scope?.source === 'board' && record.scope.state === 'cancelled') throw new IntakeStoreError('ISSUE_CANCELLED', '已从看板取消的工单不可自动重新加入。')
       const conflict = ownershipConflictFor(next, space, rootKey, record)
       if (conflict) throw ownershipConflictError(conflict)
       if (!record.parentKey) {
@@ -665,6 +666,7 @@ export function openIntakeStore(filePath, { beforeWrite } = {}) {
       if (existing.spaceId !== space.id) {
         throw new IntakeStoreError('SPACE_OWNERSHIP_CONFLICT', `工单 ${ref.owner}/${ref.repo}#${ref.number} 已由空间「${existing.spaceName}」接管。`)
       }
+      if (existing.scope?.source === 'board' && existing.scope.state === 'cancelled') throw new IntakeStoreError('ISSUE_CANCELLED', '该工单已从看板取消，不重复接管。')
       let startRecorded = false
       // A fresh explicit user turn may bind a legacy unbound record, or replace an
       // old binding that was revoked/superseded. Repeating the identical current
@@ -795,6 +797,45 @@ export function openIntakeStore(filePath, { beforeWrite } = {}) {
     getTakeover(ref) {
       const record = find(ref.repoKey, ref.number)
       return record ? structuredClone(record) : undefined
+    },
+    // Explicit board cancellation is terminal for this intake, including roots and standalone issues.
+    cancelIssue({ spaceId, repoKey, number, intakeId, reason, closeGitHub }) {
+      const next = structuredClone(document)
+      const ref = { repoKey, number, key: `${repoKey}#${number}` }
+      const record = findIn(next, ref)
+      if (!record || record.spaceId !== spaceId || record.id !== intakeId) throw new IntakeStoreError('INTAKE_CHANGED', '工单归属已变化，请刷新。')
+      if (record.scope?.state === 'cancelled' || record.issueState === 'CLOSED') throw new IntakeStoreError('ISSUE_INACTIVE', '工单已取消或关闭。')
+      const rootKey = record.parentKey ?? ref.key
+      const now = new Date().toISOString()
+      const change = { ref, reason, now, rootKey, adjustmentId: `adjust-${randomUUID()}`, sessionId: 'ui:user' }
+      for (const key of iterationRootsIncluding(next, spaceId, ref.key)) {
+        if (key !== rootKey && key !== ref.key) throw new IntakeStoreError('OWNERSHIP_CONFLICT', '另一个迭代仍包含该工单，需先核实归属。')
+        const root = next.intakes.find(r => r.spaceId === spaceId && `${r.repoKey}#${r.number}` === key)
+        cancelPlanItem(root, change)
+        root.updatedAt = now
+      }
+      const result = cancelRecord(next, change)
+      if (result.outcome !== 'cancelled') throw new IntakeStoreError('OWNERSHIP_CONFLICT', '工单仍在其他迭代中。')
+      // Unknown is persisted before any network write. Retries never replay a lost close receipt.
+      record.scope.source = 'board'
+      record.scope.github = closeGitHub ? 'unknown' : 'skipped'
+      record.startIntent.requested = false
+      if (record.queue) Object.assign(record.queue, { ready: false, readyAt: null, resume: false })
+      commit(next)
+      return structuredClone(record)
+    },
+    recordCancellationClose({ repoKey, number, intakeId, adjustmentId, github, reason }) {
+      const next = structuredClone(document)
+      const record = findIn(next, { repoKey, number })
+      if (!record || record.id !== intakeId || record.scope?.state !== 'cancelled' || record.scope.adjustmentId !== adjustmentId || record.scope.github !== 'unknown') {
+        throw new IntakeStoreError('INTAKE_CHANGED', '原取消记录已变化，需核对远端结果。')
+      }
+      const at = new Date().toISOString()
+      record.scope.github = github
+      record.scope.githubReason = reason
+      record.updatedAt = at
+      appendActivity(record, { type: 'cancellation-close', at, sessionId: 'ui:user', adjustmentId, github, reason })
+      commit(next)
     },
     /**
      * Persist the confirmation evidence for a real per-repository handoff separately

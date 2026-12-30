@@ -219,6 +219,7 @@ function controlsOf({ record, execution, seat, deferred, canActSpace }) {
   else if (!hasSession) continueReason = '暂无可定位的受管执行会话'
   else if (execution?.manualGate?.active !== true) continueReason = '工单未处于人工停止门闩状态'
   return {
+    cancel: { allowed: !closed && record?.scope?.state !== 'cancelled', reason: closed ? '工单已关闭' : null },
     stop: { allowed: stopAllowed, reason: stopReason },
     continue: { allowed: continueReason === null, reason: continueReason },
   }
@@ -364,6 +365,7 @@ export function buildBoardSnapshot({ spaces = [], intakes = [], executions = [],
   const live = sessionStates instanceof Map
   const pendingByKey = userPendingBySpaceIssue(pendingItems)
   const rows = []
+  const cancelledRows = []
   const userTodos = []
   const seenTodoKeys = new Set()
   const suppressedItems = []
@@ -379,7 +381,7 @@ export function buildBoardSnapshot({ spaces = [], intakes = [], executions = [],
     // Completion evidence: a verifiably CLOSED issue (checked via the GitHub
     // state recorded at intake) with its occurrence time. A settled/released
     // seat only proves the round stopped and never counts here.
-    if (record?.issueState === 'CLOSED') {
+    if (record?.issueState === 'CLOSED' && record.scope?.state !== 'cancelled') {
       const closedAt = Date.parse(record.issueClosedAt)
       if (!Number.isFinite(closedAt)) completedToday = null
       else if (completedToday !== null && closedAt >= dayStart && closedAt <= nowMs) completedToday += 1
@@ -460,6 +462,12 @@ export function buildBoardSnapshot({ spaces = [], intakes = [], executions = [],
       // A requested/delivered board continue means a user-initiated round may
       // still be in flight even when no seat is held (T43c race window).
       boardContinue: execution?.boardContinue ?? null,
+    }
+    if (record.scope?.state === 'cancelled') {
+      cancelledRows.push({ ...row, status: 'cancelled', actionable: false, controls: {},
+        currentWork: { code: 'cancelled' }, cancelledAt: record.scope.cancelledAt, cancelReason: record.scope.reason,
+        github: record.scope.github ?? 'skipped', githubReason: record.scope.githubReason ?? null })
+      continue
     }
     rows.push(row)
     const hardSuppressed = suppression?.code === 'deferred' || suppression?.code === 'device-queue'
@@ -571,6 +579,7 @@ export function buildBoardSnapshot({ spaces = [], intakes = [], executions = [],
     generatedAt: now.toISOString(),
     spaces: spaces.map(space => ({ id: space.id, name: space.name, color: space.color ?? null, icon: space.icon ?? null, multiRepoMode: space.multiRepoMode === true })),
     rows,
+    cancelledRows: cancelledRows.sort((a, b) => String(b.cancelledAt).localeCompare(String(a.cancelledAt))),
     userTodos,
     todoSummary: {
       userTodoCount: userTodos.length,

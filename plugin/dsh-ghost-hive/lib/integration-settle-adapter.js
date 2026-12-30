@@ -309,6 +309,12 @@ export function createGhIntegrationSettleAdapter({ exec = execFileAsync, env = p
         throw new IntegrationSettleAdapterError('INVALID_STATE_REASON', `不支持的关单原因：${redactClip(stateReason, 40)}。`, 'prewrite')
       }
       const cleanEnv = await cleanGhEnv({ worktreePath, host, originUrl })
+      try {
+        if (request.assertCurrent) await request.assertCurrent()
+        signal?.throwIfAborted()
+      } catch {
+        throw new IntegrationSettleAdapterError('STALE_CLOSE', '当前状态校验未通过或请求已中止。', 'prewrite')
+      }
       const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ghost-hive-settle-close-'))
       try {
         const payloadFile = path.join(tempDir, 'payload.json')

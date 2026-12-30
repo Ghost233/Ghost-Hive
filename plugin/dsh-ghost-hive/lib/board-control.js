@@ -50,7 +50,7 @@ export const BOARD_CONTINUE_PREFIX = 'hive-board-continue:'
 // separate from the dispatch/sync chains so a stop never queues behind a long
 // dispatch and a continue never queues behind its own model round.
 const controlChains = new Map()
-async function withControlLock(key, fn) {
+export async function withControlLock(key, fn) {
   const previous = controlChains.get(key) ?? Promise.resolve()
   const run = previous.catch(() => {}).then(fn)
   const tail = run.catch(() => {})
@@ -292,9 +292,6 @@ export async function continueManagedIssue({ executionStore, intakeStore = null,
   if (!sessionController || typeof sessionController.prompt !== 'function') {
     throw new Error('原生会话控制器不可用，无法从看板继续。')
   }
-  const intake = typeof intakeStore?.listTakeovers === 'function'
-    ? intakeStore.listTakeovers().find(item => item.repoKey === repoKey && item.number === number)
-    : null
   return withControlLock('control:' + record.issueKey, async () => {
     const abort = signalOrTimeout(signal, 20_000)
     const fresh = executionStore.getById(record.id)
@@ -304,6 +301,9 @@ export async function continueManagedIssue({ executionStore, intakeStore = null,
       return { ok: true, continued: false, status: 'not-held', reason: '工单未处于人工停止状态，看板不投递。', issueKey: record.issueKey, sessionId: record.sessionId, manualGate: fresh.manualGate ?? null, seat: fresh.seats.at(-1)?.status ?? null }
     }
     try {
+      const intake = typeof intakeStore?.listTakeovers === 'function'
+        ? intakeStore.listTakeovers().find(item => item.repoKey === repoKey && item.number === number)
+        : null
       assertWorkOrderOpen(intake)
       await assertSessionVerified({ sessionController, record: fresh, signal: abort })
     } catch (error) {

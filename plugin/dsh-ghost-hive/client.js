@@ -1720,12 +1720,12 @@ window.__ModuleLoader__.load({
         cancelClearSelection: '清空选择',
         cancelDialogTitleSingle: '确认取消工单',
         cancelDialogTitleBatch: '确认批量取消 {count} 个工单',
-        cancelDialogHint: '取消后将从当前看板列表移出并保留在取消历史中，不会影响其他任务。',
+        cancelDialogHint: '仅取消所选工单，运行中会先请求停止。取消不算完成，依赖不会自动解除。历史、已有提交和 PR 均保留。',
         cancelTargetsLabel: '目标清单',
         cancelReasonLabel: '取消原因',
         cancelReasonPlaceholder: '例如：需求变更、重复工单或暂不推进',
         cancelCloseGitHubLabel: '同步关闭 GitHub Issue（未计划 / not planned）',
-        cancelCloseGitHubHint: '默认关闭；仅在你明确勾选时才会尝试以 not planned 原因关闭远端 Issue。',
+        cancelCloseGitHubHint: '默认只取消 Hive 任务。勾选后才会尝试以“未计划”关闭所选 GitHub Issue。',
         cancelKeepBtn: '保留不取消',
         cancelConfirmBtn: '确认取消（{count}）',
         cancelDoneCloseBtn: '关闭',
@@ -2877,7 +2877,7 @@ window.__ModuleLoader__.load({
         cancelClearSelection: 'Clear selection',
         cancelDialogTitleSingle: 'Confirm issue cancellation',
         cancelDialogTitleBatch: 'Confirm cancelling {count} issues',
-        cancelDialogHint: 'Cancelled issues leave the active board and stay in cancellation history without affecting other tasks.',
+        cancelDialogHint: 'Only selected issues are cancelled. Running sessions must stop first. Cancellation does not satisfy dependencies. History, commits and PRs are retained.',
         cancelTargetsLabel: 'Targets',
         cancelReasonLabel: 'Cancellation reason',
         cancelReasonPlaceholder: 'e.g. scope changed, duplicate issue, or deferred',
@@ -5374,7 +5374,8 @@ window.__ModuleLoader__.load({
                       h('span', { className: 'hive-badge hive-badge-muted' }, t('cancelStatusCancelled')))),
                   h('td', { 'data-label': t('cancelHistoryColAt'), className: 'hive-cell-text' }, row.cancelledAt ? (formatTime(row.cancelledAt) ?? row.cancelledAt) : '—'),
                   h('td', { 'data-label': t('cancelHistoryColReason'), className: 'hive-cell-text' }, row.cancelReason ? String(row.cancelReason) : t('todoNotRecorded')),
-                  h('td', { 'data-label': t('cancelHistoryColGithub') }, h('span', { className: `hive-badge ${ghMeta.badge}` }, t(ghMeta.label))),
+                  h('td', { 'data-label': t('cancelHistoryColGithub') }, h('span', { className: `hive-badge ${ghMeta.badge}` }, t(ghMeta.label)),
+                    row.githubReason && ['failed', 'unknown'].includes(ghStatus) ? h('div', { className: 'hive-cell-muted' }, row.githubReason) : null),
                 h('td', { 'data-label': t('colActions'), className: 'hive-cell-actions' },
                     issueUrl ? h('a', { className: 'hive-btn hive-btn-sm', href: issueUrl, target: '_blank', rel: 'noreferrer' }, t('openIssue')) : null,
                     row.sessionId ? h('button', { type: 'button', className: 'hive-btn hive-btn-sm', onClick: () => onLocateSession?.(row.sessionId) }, t('todoLocateSession')) : null,
@@ -5553,10 +5554,7 @@ window.__ModuleLoader__.load({
         setCancelModal(prev => (prev ? { ...prev, busy: true, error: null } : prev))
         try {
           const response = await callRemote('cancelIssues', {
-            targets: payloadTargets,
-            reason,
-            closeGitHub,
-            confirmed: true,
+            input: { targets: payloadTargets, reason, closeGitHub, confirmed: true },
           })
           const items = Array.isArray(response?.items) ? response.items : []
           const targetKeyByTriplet = new Map(
@@ -8690,7 +8688,7 @@ window.__ModuleLoader__.load({
         const tStats = ctx.locale.bind(STATS_NS)
         const callRemote = async (method, args) => {
           const result = await ctx.connection.rpc.call('/api', 'hive/' + method, { args })
-          if (result?.ok && (method === 'newManagerChat' || method === 'managerChat' || method === 'changeScheduling' || method === 'setServiceModel')) statusStore.kick()
+          if (result?.ok && (method === 'newManagerChat' || method === 'managerChat' || method === 'changeScheduling' || method === 'setServiceModel' || method === 'cancelIssues')) statusStore.kick()
           if (!result?.ok) {
             const err = new Error(result?.error?.message ?? 'hive/' + method + ' failed')
             err.code = result?.error?.code
