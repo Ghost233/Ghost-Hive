@@ -51,6 +51,9 @@ test('#205 package manifest and offline npm pack include every new nested Skill 
       'package/skills/hive-init/init.mjs',
       'package/lib/repository-account.js',
       'package/skills/hive-repo-owner/SKILL.md',
+      'package/skills/hive-reviewer/SKILL.md',
+      'package/skills/hive-reviewer/references/requirements.md',
+      'package/skills/hive-reviewer/references/code.md',
     ]
     for (const entry of expected) assert.ok(list.includes(entry), `offline npm pack missing ${entry}`)
     // Extract the packed copy and verify its bundled role markdown is complete.
@@ -58,12 +61,23 @@ test('#205 package manifest and offline npm pack include every new nested Skill 
     fs.mkdirSync(unpack, { recursive: true })
     execFileSync('tar', ['-xzf', path.join(dest, tgz), '-C', unpack])
     const packedSkills = loadRoleSkills({ root: path.join(unpack, 'package', 'skills') })
-    assert.deepEqual(packedSkills.map(skill => skill.name), ['hive-manager', 'hive-repo-owner'])
+    assert.deepEqual(packedSkills.map(skill => skill.name), ['hive-manager', 'hive-repo-owner', 'hive-reviewer'])
     for (const skill of packedSkills) {
       assert.ok(skill.content.length > 500)
       assert.ok(fs.existsSync(path.join(unpack, 'package', 'skills', path.basename(path.dirname(skill.path)), 'SKILL.md')))
     }
     assert.deepEqual(packedSkills.map(skill => skill.content), loadRoleSkills().map(skill => skill.content))
+    for (const relPath of [
+      'skills/hive-reviewer/SKILL.md',
+      'skills/hive-reviewer/references/requirements.md',
+      'skills/hive-reviewer/references/code.md',
+    ]) {
+      assert.equal(
+        fs.readFileSync(path.join(unpack, 'package', relPath), 'utf8'),
+        fs.readFileSync(path.join(PLUGIN, relPath), 'utf8'),
+        `unpacked ${relPath} must match source`,
+      )
+    }
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true })
   }

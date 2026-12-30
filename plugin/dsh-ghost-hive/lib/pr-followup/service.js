@@ -12,6 +12,7 @@ import { createHash } from 'node:crypto'
 import { allSpaceRepos, repositoryKey } from '../multi-repo.js'
 import { executionGate } from '../execution.js'
 import { createGhPrFollowupReader } from './github.js'
+import { isSummaryIntake } from '../owner/convert.js'
 
 export class PrFollowupError extends Error {
   constructor(code, message) { super(message); this.name = 'PrFollowupError'; this.code = code }
@@ -336,6 +337,7 @@ export function createPrFollowupService(options = {}) {
       if (!intake) return 'intake-missing'
       if (intake.spaceId && intake.spaceId !== watch.spaceId) return 'intake-space-mismatch'
       if (intake.cancelled === true || intake.state === 'cancelled' || intake.scope?.state === 'cancelled') return 'intake-cancelled'
+      if (isSummaryIntake(intake)) return 'summary-only'
       if (intake.issueState === 'CLOSED' || intake.state === 'closed') return 'intake-closed'
       if (intake.hold?.active === true || intake.queue?.hold) return 'intake-held'
       if (intake.startIntent?.revoked === true) return 'start-not-authorized'

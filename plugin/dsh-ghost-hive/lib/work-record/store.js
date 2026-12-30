@@ -18,7 +18,8 @@ function validateDocument(document) {
     if (!KEY_RE.test(record.workKey ?? '')) invalid('工作记录键无效')
     if (!record.ref || record.ref.key !== record.issueKey || typeof record.ref.repoKey !== 'string') invalid('记录缺少原单归属')
     if (!STATUSES.has(record.status)) invalid('记录状态无效')
-    if (typeof record.markdown !== 'string' || !record.markdown.includes('ghost-hive-work-record v1 issue=' + record.issueKey)) invalid('记录缺少正文或归属标记')
+    const expectedMarker = record.kind === 'plan' ? 'ghost-hive-issue-plan v1 issue=' + record.issueKey : 'ghost-hive-work-record v1 issue=' + record.issueKey
+    if (typeof record.markdown !== 'string' || !record.markdown.includes(expectedMarker)) invalid('记录缺少正文或归属标记')
     if (keys.has(record.workKey)) invalid('工作记录键重复')
     keys.add(record.workKey)
   }

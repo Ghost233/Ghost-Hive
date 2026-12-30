@@ -1,0 +1,367 @@
+{
+  "candidate": "6c1241853e78594ebb3eccb93a5759fae3da397e7eaaf992d088504f6446a8fd",
+  "hostVersions": {
+    "stationVersion": "1.3.0",
+    "dshVersion": "0.4.0-rc.1",
+    "timelineVersion": "0.4.0-rc.1",
+    "scopeVersion": "0.4.0-rc.1",
+    "nodeVersion": "v24.22.3",
+    "gitVersion": "2.54.0"
+  },
+  "limits": {
+    "model": "controlled-local",
+    "github": "read-only fixture for #14/#15; no real GitHub requests",
+    "git": "real temporary local repository; file protocol only",
+    "devices": 0,
+    "pageClients": 0
+  },
+  "native": {
+    "command": "node ./scripts/run-249-acceptance-host.mjs",
+    "exitCode": 0,
+    "recovery": {
+      "archivedNativeSession": true,
+      "differentSuccessor": true,
+      "nativeUserMessages": 1,
+      "accepted": true,
+      "tools": [
+        {
+          "name": "hive_tools",
+          "isError": false
+        },
+        {
+          "name": "hive_recover_from_ticket",
+          "isError": false
+        }
+      ],
+      "readback": "跨工具只读接手简报 github.com/acme/repo#14：Restore checkout milestone（GitHub 当前状态 OPEN）\n下一步 [inspect-uncommitted-changes]：工作树存在 1 个未提交改动文件：先核对未保存现场再继续推进。\n计划状态：none（历史缺计划，需按需补齐且不改正文）\n原单正文（保留原文，不修改）：\n## 背景\nStale artifacts caused a checkout mismatch.\n## 验收标准\n- [ ] Locate missing deployment evidence.\n本机工作树：<临时仓库>；分支 dev；HEAD c70f9dd76c76b2b2f89f330adee88a6245a8974a；仓库身份=match；可读=true\n最近结论：\n  - [external] Review packaging. Screenshot missing. Verified Git commit: [redacted-hex]\n关联 PR（GitHub 实时读回）：\n  - PR #140：已合并（merged） · https://github.com/acme/repo/pull/140\n已核实完成成果（不要重做，仅证明各自实际范围）：\n  - PR #140 已在 GitHub 合并（已合并/merged，state=closed；仅证明 PR #140 实际范围）\n未保存/缺失成果：\n  - [plan-missing] 历史工单缺少唯一计划评论，需按需补齐（不修改工单正文）\n  - [uncommitted-worktree-changes] 工作树有 1 个未提交改动文件，属于未保存成果风险\n权限红线：旧评论不授予开工、合入、改需、重开或交付权限；权限只来自当前原生用户指令、intake 授权与 Hive 审批台账。",
+      "ghRoutes": [
+        "issue-view",
+        "user",
+        "issue-api",
+        "comments",
+        "pulls",
+        "pulls"
+      ],
+      "writeAttempts": 0,
+      "intakeCount": 0,
+      "executionCount": 0,
+      "git": {
+        "branch": "dev",
+        "head": "c70f9dd76c76b2b2f89f330adee88a6245a8974a",
+        "preserved": true
+      }
+    },
+    "handover": {
+      "worktreeMode": "worktree",
+      "primaryDeliverySettled": true,
+      "worktreeRegistered": true,
+      "nativeUserMessages": 1,
+      "successorMessages": 1,
+      "originalExecutorDispatches": 1,
+      "formerExecutorHandoverMessages": 0,
+      "sameExecution": true,
+      "differentExecutor": true,
+      "sameWorktree": true,
+      "receipt": "accepted",
+      "git": {
+        "branch": "issue/15-same-machine-worktree-handover",
+        "head": "7e48ec5cdfd078e5d4a9033befe037104a322785",
+        "status": "?? draft-fix.txt",
+        "preserved": true,
+        "draftPreserved": true
+      },
+      "tools": [
+        {
+          "name": "hive_handover_issue",
+          "isError": false
+        }
+      ],
+      "authorization": {
+        "oldBefore": {
+          "isError": false,
+          "reason": null,
+          "ghCalls": 5
+        },
+        "oldAfter": {
+          "isError": true,
+          "reason": "Error: 会话 <执行会话> 未绑定为 acme/repo#15 的当前主管、负责人、执行者、审查者或仲裁者，不能留档或读回本单工作记录。",
+          "ghCalls": 0
+        },
+        "successorAfter": {
+          "isError": false,
+          "reason": null,
+          "ghCalls": 3
+        }
+      },
+      "ghRoutes": [
+        "issue-view",
+        "user",
+        "issue-api",
+        "comments",
+        "user",
+        "issue-api",
+        "user",
+        "comments",
+        "issue-api",
+        "comments",
+        "user",
+        "issue-api",
+        "comments",
+        "issue-view",
+        "issue-view",
+        "user",
+        "user",
+        "issue-api",
+        "issue-api",
+        "comments",
+        "comments",
+        "user",
+        "issue-api",
+        "comments"
+      ],
+      "writeAttempts": 0
+    },
+    "cleanup": {
+      "tempRemoved": true,
+      "ownedProcessesExited": true,
+      "pageClientsUsed": 0
+    }
+  },
+  "cutover": {
+    "command": "node ./scripts/run-managed-cutover-host-check.mjs",
+    "exitCode": 0,
+    "candidate": "6c1241853e78594ebb3eccb93a5759fae3da397e7eaaf992d088504f6446a8fd",
+    "history": {
+      "preserved": true,
+      "tasks": 1,
+      "managedDirectToolDenied": true,
+      "ordinaryDirectReadAllowed": true
+    },
+    "takeover": {
+      "previous": [
+        12
+      ],
+      "current": [
+        {
+          "number": 12,
+          "startRequested": true
+        },
+        {
+          "number": 13,
+          "startRequested": true
+        }
+      ],
+      "oldIdentityRetained": true,
+      "toolResults": [
+        {
+          "isError": false
+        },
+        {
+          "isError": false
+        },
+        {
+          "isError": false
+        }
+      ],
+      "prematureDeliveries": 0
+    },
+    "deliveries": [
+      {
+        "number": 12,
+        "status": "accepted",
+        "nativeCount": 1,
+        "modelRequests": 1,
+        "firstTimelineTools": [],
+        "firstPlanning": false,
+        "firstState": false,
+        "firstMaintenance": false
+      },
+      {
+        "number": 13,
+        "status": "observed",
+        "nativeCount": 1,
+        "modelRequests": 1,
+        "firstTimelineTools": [],
+        "firstPlanning": false,
+        "firstState": false,
+        "firstMaintenance": false
+      }
+    ],
+    "finalDeliveryCount": 2,
+    "separateSessions": 2,
+    "timeline": {
+      "ordinary": {
+        "requests": 12,
+        "firstTimelineTools": [
+          "timeline_pull",
+          "timeline_read",
+          "timeline_reply",
+          "timeline_tasks",
+          "timeline_tree"
+        ],
+        "timelineTools": [
+          "timeline_pull",
+          "timeline_read",
+          "timeline_reply",
+          "timeline_tasks",
+          "timeline_tree"
+        ],
+        "planning": true,
+        "state": true,
+        "maintenance": true,
+        "priority": true,
+        "reports": 1
+      },
+      "managed": {
+        "requests": 9,
+        "firstTimelineTools": [],
+        "timelineTools": [],
+        "planning": true,
+        "state": false,
+        "maintenance": false,
+        "priority": false,
+        "reports": 0
+      },
+      "planningWithdrawn": true,
+      "followups": {
+        "requests": 2,
+        "firstTimelineTools": [],
+        "timelineTools": [],
+        "planning": true,
+        "state": false,
+        "maintenance": false,
+        "priority": false,
+        "reports": 0
+      },
+      "priority": {
+        "requests": 2,
+        "firstTimelineTools": [],
+        "timelineTools": [],
+        "planning": true,
+        "state": false,
+        "maintenance": false,
+        "priority": false,
+        "reports": 0
+      },
+      "timer": [
+        {
+          "reports": 1,
+          "requests": 1,
+          "held": true
+        },
+        {
+          "reports": 0,
+          "requests": 0,
+          "held": true
+        }
+      ],
+      "elapsedMs": 69032,
+      "wireReports": [
+        1,
+        0
+      ]
+    },
+    "cleanup": {
+      "tempRemoved": true,
+      "ownedProcessesExited": true,
+      "pageClientsUsed": 0
+    }
+  },
+  "regressionGroups": [
+    {
+      "group": "g1",
+      "files": [
+        "tests/work-record/recovery-service.test.mjs",
+        "tests/work-record/service.test.mjs"
+      ],
+      "exitCode": 0
+    },
+    {
+      "group": "g2",
+      "files": [
+        "tests/work-record/issue-plan-sync.test.mjs",
+        "tests/work-record/join-251-plan-participation.test.mjs"
+      ],
+      "exitCode": 0
+    },
+    {
+      "group": "g3",
+      "files": [
+        "tests/work-record/executor-split.test.mjs",
+        "tests/work-record/split-replace.test.mjs"
+      ],
+      "exitCode": 0
+    },
+    {
+      "group": "g4",
+      "files": [
+        "tests/work-record/staged-delivery.test.mjs",
+        "tests/work-record/delivery-readiness.test.mjs"
+      ],
+      "exitCode": 0
+    },
+    {
+      "group": "g5",
+      "files": [
+        "tests/participation/join-participants-plan.test.mjs",
+        "tests/participation/join-runtime-resources.test.mjs",
+        "tests/join-260-262-cross.test.mjs"
+      ],
+      "exitCode": 0
+    },
+    {
+      "group": "g6",
+      "files": [
+        "tests/execution/verification-reuse.test.mjs"
+      ],
+      "exitCode": 0
+    },
+    {
+      "group": "g7",
+      "files": [
+        "tests/resources/exclusive-resources.test.mjs",
+        "tests/resources/exclusive-resource-holds.test.mjs"
+      ],
+      "exitCode": 0
+    },
+    {
+      "group": "g8",
+      "files": [
+        "tests/work-record/join-265-review.test.mjs",
+        "tests/supervision/review-fix-gap.test.mjs"
+      ],
+      "exitCode": 0
+    },
+    {
+      "group": "g9",
+      "files": [
+        "tests/join-249-all-cross.test.mjs",
+        "tests/join-272-plan-board.test.mjs"
+      ],
+      "exitCode": 0
+    }
+  ],
+  "supplemental": [
+    {
+      "files": [
+        "tests/adjudicate.test.mjs"
+      ],
+      "pass": 27,
+      "fail": 0,
+      "exitCode": 0
+    },
+    {
+      "files": [
+        "tests/handover/handover.test.mjs",
+        "tests/handover/ticket-recovery.test.mjs",
+        "tests/handover/plugin-entry.test.mjs",
+        "tests/review/public-record.test.mjs"
+      ],
+      "pass": 40,
+      "fail": 0,
+      "exitCode": 0,
+      "gitDefaultsDisabled": true
+    }
+  ],
+  "overall": "partial"
+}

@@ -210,12 +210,54 @@ function clip(text, limit = 1200) {
 
 function short(sha) { return String(sha ?? '').slice(0, 12) }
 
+const SHARED_TRACE_START = '<!-- hive-shared-delivery:start -->'
+const SHARED_TRACE_END = '<!-- hive-shared-delivery:end -->'
+
+function renderSharedTraceSection(contributions) {
+  const lines = [SHARED_TRACE_START, '## 逐单追溯', '']
+  for (const item of contributions) {
+    const files = Array.isArray(item.changed) && item.changed.length > 0 ? item.changed.join(', ') : '（无）'
+    lines.push(`- ${item.issueKey}（${item.issueUrl ?? ''}）：提交 ${short(item.baseCommit)}..${short(item.candidateCommit)}；执行 ${item.executionId}，审查 ${item.reviewId}；改动：${files}`)
+  }
+  lines.push(SHARED_TRACE_END)
+  return lines.join('\n')
+}
+
+function markerRangeOf(text) {
+  if (typeof text !== 'string') return null
+  const start = text.indexOf(SHARED_TRACE_START)
+  if (start < 0) return null
+  const end = text.indexOf(SHARED_TRACE_END, start + SHARED_TRACE_START.length)
+  if (end < 0) return null
+  return { start, end: end + SHARED_TRACE_END.length }
+}
+
+function mergeSharedPrBody(existingBody, fallbackBody, contributions) {
+  if (typeof existingBody !== 'string' || existingBody === '') return fallbackBody
+  const section = renderSharedTraceSection(contributions)
+  const range = markerRangeOf(existingBody)
+  if (range) {
+    return existingBody.slice(0, range.start) + section + existingBody.slice(range.end)
+  }
+  return `${existingBody}\n\n${section}`
+}
+
+function preservedSegmentsOf(existingBody) {
+  if (typeof existingBody !== 'string') return []
+  const range = markerRangeOf(existingBody)
+  if (range) {
+    return [existingBody.slice(0, range.start).trim(), existingBody.slice(range.end).trim()].filter(Boolean)
+  }
+  const trimmed = existingBody.trim()
+  return trimmed ? [trimmed] : []
+}
+
 /**
  * Render the execution PR body. It always links the issue, lists the actual
  * changes, quotes the native test and review evidence, and states the risk;
  * it also states that opening the PR is not integration.
  */
-export function buildExecutionPrBody({ issueKey, issueUrl, execution, review, iteration, changed, candidateCommit }) {
+export function buildExecutionPrBody({ issueKey, issueUrl, execution, review, iteration, changed, candidateCommit, contributions = [] }) {
   const passingRound = review.rounds.at(-1)
   const lines = [
     '## 摘要',
@@ -240,6 +282,11 @@ export function buildExecutionPrBody({ issueKey, issueUrl, execution, review, it
   lines.push(
     '',
     `- **范围核对：** ${execution.issueKey} 的派发起点 ${short(execution.baseCommit)} → 候选 ${short(candidateCommit)}；工作树 ${execution.worktreePath}。`,
+  )
+  if (Array.isArray(contributions) && contributions.length > 0) {
+    lines.push('', renderSharedTraceSection(contributions))
+  }
+  lines.push(
     '',
     '## 合并风险',
     '',
@@ -326,6 +373,7 @@ export async function createExecutionPr({
   iterationStore,
   prStore,
   prAdapter,
+  worktreeStore = null,
   exec = execFileAsync,
 }) {
   if (!iterationStore || typeof iterationStore.find !== 'function') throw new ExecutionPrError('ITERATION_STORE_REQUIRED', '缺少迭代集成分支登记存储，不能确定目标集成分支。')
@@ -335,8 +383,12 @@ export async function createExecutionPr({
   }
   const issueRepo = resolveIssueRepo(space, intake)
   const issueKey = `${intake.repoKey}#${intake.number}`
+  const wtRecord = worktreeStore?.getByIssue?.(intake.repoKey, intake.number) ?? null
+  const lockKey = wtRecord?.sharedDelivery?.key
+    ? `shared:${space.id}\u0000${intake.repoKey}\u0000${wtRecord.sharedDelivery.key}`
+    : issueKey
 
-  return withPrLock(issueKey, async () => {
+  return withPrLock(lockKey, async () => {
     const execution = executionStore.getByIssue(intake.repoKey, intake.number)
     if (!execution) throw new ExecutionPrError('EXECUTION_NOT_FOUND', `工单 ${issueKey} 没有执行登记，不能递交执行 PR。`)
     const review = reviewStore.getByExecution(execution.id)
@@ -368,10 +420,44 @@ export async function createExecutionPr({
     const remoteName = await assertBoundRemote({ exec, worktreePath: scene.path, repoBinding: issueRepo })
     const pushUrls = await assertEffectivePushUrl({ exec, worktreePath: scene.path, remoteName, repoBinding: issueRepo })
     await assertDescendsFromBase({ exec, worktreePath: scene.path, baseCommit: execution.baseCommit, head: candidateCommit })
+    const sharedDelivery = wtRecord?.sharedDelivery ?? execution.sharedDelivery ?? null
+    const issueBaseCommit = wtRecord?.issueBaseCommit ?? execution.issueBaseCommit ?? execution.baseCommit
+    if (issueBaseCommit !== execution.baseCommit) {
+      await assertDescendsFromBase({ exec, worktreePath: scene.path, baseCommit: issueBaseCommit, head: candidateCommit })
+    }
     const changed = await changedFiles({ exec, worktreePath: scene.path, baseCommit: execution.baseCommit, head: candidateCommit })
+    const issueChanged = issueBaseCommit === execution.baseCommit
+      ? changed
+      : await changedFiles({ exec, worktreePath: scene.path, baseCommit: issueBaseCommit, head: candidateCommit })
+    const currentContribution = {
+      issueKey,
+      issueUrl: intake.url,
+      executionId: execution.id,
+      reviewId: review.id,
+      baseCommit: issueBaseCommit,
+      candidateCommit,
+      changed: issueChanged,
+    }
+    const mergeContributions = priorList => {
+      const list = Array.isArray(priorList) ? priorList.filter(item => item.executionId !== execution.id) : []
+      return [...list, currentContribution]
+    }
+    const priorShared = sharedDelivery?.key && typeof prStore.findBySharedDelivery === 'function'
+      ? prStore.findBySharedDelivery(space.id, intake.repoKey, sharedDelivery.key)
+      : null
+    const reusableShared = priorShared
+      && priorShared.status === 'created'
+      && priorShared.executionId !== execution.id
+      && priorShared.branch === execution.branch
+      && priorShared.baseBranch === iteration.branch
+      ? priorShared
+      : null
+    const contributions = sharedDelivery?.key
+      ? mergeContributions(reusableShared?.contributions ?? priorShared?.contributions ?? [])
+      : []
 
     const title = `${review.requirements.title} (${issueRepo.repo ?? intake.repo}#${intake.number})`
-    const body = buildExecutionPrBody({ issueKey, issueUrl: intake.url, execution, review, iteration, changed, candidateCommit })
+    const body = buildExecutionPrBody({ issueKey, issueUrl: intake.url, execution, review, iteration, changed, candidateCommit, contributions })
     const identity = identityOf(issueRepo)
     const request = {
       worktreePath: scene.path,
@@ -466,9 +552,119 @@ export async function createExecutionPr({
       return settle(withReceipt, pr)
     }
 
+    const bodyHasContributions = (text, list) => typeof text === 'string'
+      && text.trim() !== ''
+      && Array.isArray(list)
+      && list.length > 0
+      && list.every(item => {
+        const files = Array.isArray(item.changed) && item.changed.length > 0 ? item.changed : ['（无）']
+        return text.includes(item.issueKey)
+          && text.includes(short(item.baseCommit))
+          && text.includes(short(item.candidateCommit))
+          && text.includes(item.executionId)
+          && text.includes(item.reviewId)
+          && files.every(entry => text.includes(entry))
+      })
+
+    const updateSharedPr = async (record) => {
+      if (typeof prAdapter.pushHead !== 'function' || typeof prAdapter.update !== 'function') {
+        throw new ExecutionPrError('PR_ADAPTER_REQUIRED', '共用 PR 更新需要适配器提供 pushHead 与 update 方法。')
+      }
+      const readExpected = { ...expected, number: record.pr.number }
+      const list = record.contributions ?? contributions
+      let remoteHead
+      try {
+        remoteHead = await prAdapter.inspectRemoteHead(request)
+      } catch (error) {
+        markAttempt(prStore, record.id, error)
+        throw new ExecutionPrError('PR_UNVERIFIED_PENDING', `共用 PR 待核实，只读检查远端分支失败（${clip(error?.message ?? error, 200)}）；不重复创建。`)
+      }
+      let currentReadback = null
+      try {
+        currentReadback = await prAdapter.read({ ...request, number: record.pr.number })
+      } catch (error) {
+        markAttempt(prStore, record.id, error)
+        throw new ExecutionPrError('PR_UNVERIFIED_PENDING', `共用 PR 待核实，只读读取远端 PR 正文失败（${clip(error?.message ?? error, 200)}）；不盲目覆盖或重复写入。`)
+      }
+      if (!currentReadback || typeof currentReadback.body !== 'string' || currentReadback.body.trim() === '') {
+        markAttempt(prStore, record.id, { code: 'PR_READBACK_INVALID' })
+        throw new ExecutionPrError('PR_UNVERIFIED_PENDING', '共用 PR 远端读回缺少真实正文，拒绝覆盖或重复写入。')
+      }
+      if (currentReadback.state && currentReadback.state !== 'open') {
+        markAttempt(prStore, record.id, { code: 'PR_NOT_OPEN' })
+        throw new ExecutionPrError('PR_NOT_OPEN', `共用 PR #${record.pr.number} 状态为 ${currentReadback.state}，不再追加推送或修改正文。`)
+      }
+      if (!remoteHead.exists || remoteHead.sha !== candidateCommit) {
+        if (remoteHead.exists) {
+          const ff = await git(exec, scene.path, ['merge-base', '--is-ancestor', remoteHead.sha, candidateCommit])
+          if (!ff.ok) {
+            markAttempt(prStore, record.id, { code: 'PR_REMOTE_HEAD_DIVERGED' })
+            throw new ExecutionPrError('PR_REMOTE_HEAD_DIVERGED', `远端分支 ${execution.branch} 当前为 ${remoteHead.sha}，不是已审候选 ${candidateCommit} 的祖先；拒绝覆盖共用 PR。`)
+          }
+        }
+        prStore.update(record.id, next => { next.lastWritePhase = 'push' })
+        try {
+          await prAdapter.pushHead(request)
+        } catch (error) {
+          markAttempt(prStore, record.id, error)
+          throw new ExecutionPrError('PR_UNVERIFIED_PENDING', `共用 PR 推送结果未知（${clip(error?.message ?? error, 200)}）；保持待核实，不重复创建。`)
+        }
+      }
+      const preserved = preservedSegmentsOf(currentReadback.body)
+      let readback = currentReadback
+      const needsPatch = !bodyHasContributions(currentReadback.body, list)
+      if (needsPatch) {
+        const mergedBody = mergeSharedPrBody(currentReadback.body, body, list)
+        prStore.update(record.id, next => { next.lastWritePhase = 'update' })
+        try {
+          const { title: _ignoredTitle, ...updateRequest } = request
+          await prAdapter.update({ ...updateRequest, number: record.pr.number, body: mergedBody })
+        } catch (error) {
+          markAttempt(prStore, record.id, error)
+          throw new ExecutionPrError('PR_UNVERIFIED_PENDING', `共用 PR 元数据更新结果未知（${clip(error?.message ?? error, 200)}）；保持待核实，重试先只读核对，不重复创建。`)
+        }
+        try {
+          readback = await prAdapter.read({ ...request, number: record.pr.number })
+        } catch (error) {
+          markAttempt(prStore, record.id, error)
+          throw new ExecutionPrError('PR_UNVERIFIED_PENDING', `共用 PR 更新后读回失败（${clip(error?.message ?? error, 200)}）；保持待核实。`)
+        }
+      } else if (currentReadback.headSha !== candidateCommit) {
+        try {
+          readback = await prAdapter.read({ ...request, number: record.pr.number })
+        } catch (error) {
+          markAttempt(prStore, record.id, error)
+          throw new ExecutionPrError('PR_UNVERIFIED_PENDING', `共用 PR 推送后读回失败（${clip(error?.message ?? error, 200)}）；保持待核实。`)
+        }
+      }
+      let verification
+      try {
+        verification = verifyPrReadback(readback, readExpected)
+        if (typeof readback.body !== 'string' || readback.body.trim() === '') {
+          throw new ExecutionPrError('PR_READBACK_INVALID', '远端读回缺少真实 PR 正文，拒绝登记为 created。')
+        }
+        if (!bodyHasContributions(readback.body, list)) {
+          throw new ExecutionPrError('PR_READBACK_MISMATCH', '远端读回的共用 PR 正文缺少逐单追溯条目。')
+        }
+        if (preserved.some(segment => !readback.body.includes(segment))) {
+          throw new ExecutionPrError('PR_READBACK_MISMATCH', '远端读回的共用 PR 正文丢失原有内容或人工编辑。')
+        }
+      } catch (error) {
+        markAttempt(prStore, record.id, error)
+        throw error
+      }
+      const settled = prStore.update(record.id, next => {
+        next.status = 'created'
+        next.verification = verification
+        next.lastError = null
+      })
+      return { record: settled, created: false, updated: needsPatch, integrated: false }
+    }
+
     const existing = prStore.findByExecutionCandidate(execution.id, candidateCommit)
     if (existing?.status === 'created') return { record: existing, created: false, integrated: false }
     if (existing?.status === 'pending-verification') {
+      if (existing.sharedPrFrom && existing.pr) return updateSharedPr(existing)
       // A previous write may have landed without a verifiable receipt: read first.
       if (existing.pr) return settle(existing, existing.pr)
       // No receipt in hand: look the PR up by its head branch (read-only GET) and
@@ -512,6 +708,33 @@ export async function createExecutionPr({
     }
 
     // Record the pending version before any remote write can land.
+    if (reusableShared) {
+      await assertDescendsFromBase({ exec, worktreePath: scene.path, baseCommit: reusableShared.candidateCommit, head: candidateCommit })
+      const { record: pending } = prStore.register({
+        spaceId: space.id,
+        issueKey,
+        repoKey: intake.repoKey,
+        host: intake.host,
+        owner: intake.owner,
+        repo: intake.repo,
+        number: intake.number,
+        executionId: execution.id,
+        reviewId: review.id,
+        iterationId: iteration.id,
+        worktreePath: scene.path,
+        branch: execution.branch,
+        baseBranch: iteration.branch,
+        candidateCommit,
+        title,
+        body,
+        sharedDelivery: { key: sharedDelivery.key, primaryIssueKey: sharedDelivery.primaryIssueKey },
+        sharedPrFrom: reusableShared.id,
+        contributions,
+        pr: { number: reusableShared.pr.number, url: reusableShared.pr.url },
+        lastWritePhase: 'push',
+      })
+      return updateSharedPr(pending)
+    }
     const { record: pending } = prStore.register({
       spaceId: space.id,
       issueKey,
@@ -529,6 +752,10 @@ export async function createExecutionPr({
       candidateCommit,
       title,
       body,
+      ...(sharedDelivery?.key ? {
+        sharedDelivery: { key: sharedDelivery.key, primaryIssueKey: sharedDelivery.primaryIssueKey },
+        contributions,
+      } : {}),
     })
     const receipt = await sealedCreate(pending)
     return settleReceipt(pending, receipt)

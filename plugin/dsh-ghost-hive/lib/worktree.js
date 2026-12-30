@@ -15,6 +15,7 @@ const RECOVERY_IN_PROGRESS = ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', '
 const preparationChains = new Map()
 const fetchChains = new Map()
 const iterationChains = new Map()
+const sharedChains = new Map()
 
 /** Serialize work on one registered issue inside this host process; a later caller reuses the finished scene. */
 async function withPreparationLock(id, fn) {
@@ -50,6 +51,135 @@ async function withIterationLock(id, fn) {
     if (iterationChains.get(id) === tail) iterationChains.delete(id)
   })
   return run
+}
+
+/** Serialize shared-delivery worktree joins, writer acquisitions and releases inside this host process. */
+async function withSharedLock(id, fn) {
+  const previous = sharedChains.get(id) ?? Promise.resolve()
+  const run = previous.catch(() => {}).then(fn)
+  const tail = run.catch(() => {})
+  sharedChains.set(id, tail)
+  tail.finally(() => {
+    if (sharedChains.get(id) === tail) sharedChains.delete(id)
+  })
+  return run
+}
+
+/** Serialize shared-delivery reclamation with joins, writer acquisitions, and releases. */
+export function withSharedWorktreeLock({ spaceId, repoKey, key }, fn) {
+  return withSharedLock(`${spaceId}\u0000${repoKey}\u0000${key}`, fn)
+}
+
+function issueKeyOf(repoKey, number) {
+  return `${repoKey}#${number}`
+}
+
+function primaryNumberOf(record) {
+  const match = String(record?.sharedDelivery?.primaryIssueKey ?? '').match(/#(\d+)$/)
+  return match ? Number(match[1]) : record.number
+}
+
+export const SHARED_DELIVERY_ALLOWED_KEYS = new Set(['key', 'fromIssue', 'mode'])
+export const SHARED_DELIVERY_KEY_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,79}$/
+
+export function isNoWorktreeMode(input) {
+  return input?.noWorktree === true
+    || input?.worktreeMode === 'none'
+    || input?.worktreeMode === 'no-worktree'
+}
+
+function parseSharedDelivery(sharedDelivery) {
+  if (sharedDelivery === undefined || sharedDelivery === null) return null
+  if (typeof sharedDelivery !== 'object' || Array.isArray(sharedDelivery)) {
+    throw new WorktreePreparationError('SHARED_DELIVERY_INVALID', 'sharedDelivery 参数必须是对象。')
+  }
+  for (const field of Object.keys(sharedDelivery)) {
+    if (!SHARED_DELIVERY_ALLOWED_KEYS.has(field)) {
+      throw new WorktreePreparationError('SHARED_DELIVERY_FORBIDDEN_FIELD', `sharedDelivery 不允许指定字段 ${field}（禁止模型指定路径、分支或底层标识）。`)
+    }
+  }
+  const mode = sharedDelivery.mode ?? 'serial'
+  if (!['serial', 'parallel', 'independent'].includes(mode)) {
+    throw new WorktreePreparationError('SHARED_DELIVERY_INVALID', `不支持的共享交付模式：${String(mode)}`)
+  }
+  let key = null
+  if (sharedDelivery.key !== undefined && sharedDelivery.key !== null) {
+    if (typeof sharedDelivery.key !== 'string' || !SHARED_DELIVERY_KEY_RE.test(sharedDelivery.key)) {
+      throw new WorktreePreparationError('SHARED_DELIVERY_INVALID', 'sharedDelivery.key 必须是安全标识（字母数字开头，仅含字母数字与 ._:-，长度 1–80）。')
+    }
+    key = sharedDelivery.key
+  }
+  const fromIssue = sharedDelivery.fromIssue ?? null
+  if (fromIssue !== null && (!Number.isSafeInteger(fromIssue) || fromIssue <= 0)) {
+    throw new WorktreePreparationError('SHARED_DELIVERY_INVALID', 'sharedDelivery.fromIssue 必须是正整数工单号。')
+  }
+  if (mode === 'serial' && !key && fromIssue === null) {
+    throw new WorktreePreparationError('SHARED_DELIVERY_INVALID', '串行共享工作树必须指定 key 或 fromIssue。')
+  }
+  return { key, fromIssue, mode }
+}
+
+export async function assertSharedWorktreeClean({ exec, worktreePath, record }) {
+  const dotGitFile = path.join(worktreePath, '.git')
+  const pointer = readDotGitAdmin(dotGitFile, worktreePath)
+  const inProgress = RECOVERY_IN_PROGRESS.filter(name => lstatOrNull(path.join(pointer.resolved, name)) !== null)
+  if (inProgress.length > 0) {
+    throw new WorktreePreparationError('SHARED_WORKTREE_DIRTY', `共享工作树存在未完成的 Git 操作（${inProgress.join(', ')}），拒绝切换或释放写入权。`, { record })
+  }
+  const status = await gitOrThrow(exec, worktreePath, ['--no-optional-locks', 'status', '--porcelain=v1', '--untracked-files=all'], 'WORKTREE_UNREADABLE', '无法读取共享工作树状态')
+  if (status !== '') {
+    throw new WorktreePreparationError('SHARED_WORKTREE_DIRTY', `共享工作树存在未提交或未跟踪改动，拒绝切换或串入其他工单：${redact(status).slice(0, 300)}`, { record })
+  }
+}
+
+function sharedLockKey(space, intake, shared, targetRecord = null) {
+  const key = targetRecord?.sharedDelivery?.key ?? shared?.key ?? `from-${shared?.fromIssue}`
+  return `${space.id}\u0000${intake.repoKey}\u0000${key}`
+}
+
+function resolveSharedTarget(store, space, intake, repoIdentity, shared) {
+  if (shared.fromIssue !== null) {
+    const target = store.getByIssue(intake.repoKey, shared.fromIssue)
+    if (!target) {
+      throw new WorktreePreparationError('SHARED_WORKTREE_TARGET_MISSING', `指定的共享工作树来源工单 ${intake.repoKey}#${shared.fromIssue} 尚未登记。`)
+    }
+    return target
+  }
+  if (!shared.key || typeof store.listByDelivery !== 'function') return null
+  const matches = store.listByDelivery(space.id, shared.key).filter(item => item.repoIdentity === repoIdentity)
+  if (matches.length === 0) return null
+  return matches.find(item => item.sharedDelivery?.primaryIssueKey === issueKeyOf(item.repoKey, item.number)) ?? matches[0]
+}
+
+function acquireSharedWriterOrThrow(store, record, { issueKey, slotId, baseCommit }) {
+  try {
+    return store.acquireWriter(record.id, { issueKey, slotId, baseCommit })
+  } catch (error) {
+    if (error?.code === 'SHARED_WORKTREE_WRITER_CONFLICT') {
+      throw new WorktreePreparationError('SHARED_WORKTREE_WRITER_CONFLICT', error.message, { record, cause: error })
+    }
+    throw error
+  }
+}
+
+export function checkSharedWriterHeld({ worktreeStore, worktreeId = null, repoKey = null, number = null, issueKey, action = '投递' }) {
+  if (!worktreeStore || typeof worktreeStore.getWriter !== 'function') return { ok: true }
+  const wt = (worktreeId && typeof worktreeStore.getById === 'function' ? worktreeStore.getById(worktreeId) : null)
+    ?? (repoKey && Number.isSafeInteger(number) && typeof worktreeStore.getByIssue === 'function'
+      ? worktreeStore.getByIssue(repoKey, number)
+      : null)
+  if (!wt?.sharedDelivery) return { ok: true }
+  const writer = worktreeStore.getWriter(wt.id) ?? null
+  if (writer && writer.issueKey === issueKey) return { ok: true, writer, record: wt }
+  return {
+    ok: false,
+    code: writer ? 'SHARED_WORKTREE_WRITER_CONFLICT' : 'SHARED_WORKTREE_WRITER_NOT_HELD',
+    message: writer
+      ? `共享工作树当前由 ${writer.issueKey} 持有写入锁，拒绝${action} ${issueKey}。`
+      : `工单 ${issueKey} 未持有共享工作树写入锁，拒绝${action}。`,
+    writer,
+    record: wt,
+  }
 }
 
 export class WorktreePreparationError extends Error {
@@ -1079,11 +1209,17 @@ function recordFailure(store, record, phase, error) {
 }
 
 async function prepareRegistered({
-  exec, store, record, repoPath, repoIdentity, space, intake, slot, postCreate, initTimeoutMs, env, allowRecovery = false,
+  exec, store, record, repoPath, repoIdentity, space, intake, slot, postCreate, initTimeoutMs, env, allowRecovery = false, shared = null,
 }) {
   assertSlot({ slot, intake, space })
+  if (shared?.mode === 'serial' && record.deliveryIsolation === 'independent') {
+    throw new WorktreePreparationError('SHARED_WORKTREE_INDEPENDENT_DELIVERY', `工单 ${record.repoKey}#${record.number} 属于独立交付，不能转为共享工作树。`, { record })
+  }
+  if (shared && shared.mode !== 'serial' && record.sharedDelivery) {
+    throw new WorktreePreparationError('SHARED_WORKTREE_MODE_MISMATCH', `工单 ${record.repoKey}#${record.number} 已登记在串行共享工作树中，不能按 ${shared.mode} 模式续接。`, { record })
+  }
   const expectedRoot = path.join(repoPath, '.worktree')
-  if (path.resolve(record.path) !== path.join(expectedRoot, `issue-${record.number}`)) {
+  if (path.resolve(record.path) !== path.join(expectedRoot, `issue-${primaryNumberOf(record)}`)) {
     throw new WorktreePreparationError('REGISTERED_PATH_OUTSIDE', `登记的工单工作树不在目标仓库 .worktree 目录内：${record.path}`, { record })
   }
   if (fs.existsSync(expectedRoot)) assertLayoutInside(repoPath, expectedRoot)
@@ -1114,9 +1250,22 @@ async function prepareRegistered({
   assertMainCheckoutUnchanged(before, afterCreate, '工作树准备')
 
   let current = store.getById(record.id)
+  if (current.sharedDelivery) {
+    const issueKey = issueKeyOf(intake.repoKey, intake.number)
+    const writer = store.getWriter(current.id)
+    if (writer && writer.issueKey !== issueKey) {
+      throw new WorktreePreparationError('SHARED_WORKTREE_WRITER_CONFLICT', `共享工作树当前由 ${writer.issueKey} 持有写入锁，拒绝 ${issueKey} 并发写入。`, { record: current })
+    }
+    const currentHead = await gitOrThrow(exec, current.path, ['rev-parse', 'HEAD'], 'WORKTREE_INVALID', '无法读取共享工作树 HEAD')
+    if (!writer) {
+      await assertSharedWorktreeClean({ exec, worktreePath: current.path, record: current })
+    }
+    acquireSharedWriterOrThrow(store, current, { issueKey, slotId: slot.slotId, baseCommit: currentHead })
+    current = store.getById(current.id)
+  }
   const initState = current.initialization?.status
   if (initState === 'done' || initState === 'skipped') {
-    return { prepared: true, created: false, initializationRan: false, record: current }
+    return { prepared: true, created: false, shared: Boolean(current.sharedDelivery), initializationRan: false, record: current }
   }
 
   const command = resolvePostCreate(postCreate)
@@ -1174,15 +1323,28 @@ export async function prepareIssueWorktree(options) {
   const repo = resolveIssueRepo(space, intake)
   assertStartState({ space, intake, repo, intakeStore })
   assertSlot({ slot, intake, space })
+  const shared = parseSharedDelivery(options.sharedDelivery)
+  if (shared && (options.noWorktree === true || isNoWorktreeMode(intake))) {
+    throw new WorktreePreparationError('SHARED_WORKTREE_NOWORKTREE_CONFLICT', 'noWorktree 模式与共享工作树互斥，不能同时启用。')
+  }
   if (iterationContextRequired(intake) && !options.iterationStore) {
     throw new WorktreePreparationError('ITERATION_STORE_REQUIRED', '该工单属于已接管主单的迭代计划，缺少迭代集成分支登记存储；拒绝直接取正式开发分支，未创建工作树。')
   }
-  return withPreparationLock(`${intake.repoKey}#${intake.number}`, () => {
+  const run = () => withPreparationLock(`${intake.repoKey}#${intake.number}`, () => {
     // Re-check inside the preparation lock before any Git mutation: a revocation
     // that landed while this call waited must not create or resume a worktree.
     assertStartState({ space, intake, repo, intakeStore })
-    return prepareIssueWorktreeLocked(options)
+    return prepareIssueWorktreeLocked({ ...options, shared })
   })
+  const existing = options.store?.getByIssue?.(intake.repoKey, intake.number) ?? null
+  if (existing?.sharedDelivery?.key) {
+    return withSharedLock(sharedLockKey(space, intake, existing.sharedDelivery), run)
+  }
+  if (shared?.mode === 'serial') {
+    const targetRecord = shared.fromIssue !== null ? options.store?.getByIssue?.(intake.repoKey, shared.fromIssue) : null
+    return withSharedLock(sharedLockKey(space, intake, shared, targetRecord), run)
+  }
+  return run()
 }
 
 async function prepareIssueWorktreeLocked({
@@ -1199,6 +1361,7 @@ async function prepareIssueWorktreeLocked({
   iterationStore,
   intakeStore = null,
   assertRegistrationCurrent = () => {},
+  shared = null,
 }) {
   const issueRepo = resolveIssueRepo(space, intake)
   const repoPath = canonical(issueRepo.workspacePath)
@@ -1214,7 +1377,93 @@ async function prepareIssueWorktreeLocked({
     if (existing.spaceId !== space.id) {
       throw new WorktreePreparationError('REGISTERED_OWNERSHIP_CONFLICT', `工单 ${intake.repoKey}#${intake.number} 已登记给空间 ${existing.spaceId}，拒绝覆盖。`, { record: existing })
     }
-    return prepareRegistered({ exec, store, record: existing, repoPath, repoIdentity, space, intake, slot, postCreate, initTimeoutMs, env, allowRecovery })
+    return prepareRegistered({ exec, store, record: existing, repoPath, repoIdentity, space, intake, slot, postCreate, initTimeoutMs, env, allowRecovery, shared })
+  }
+
+  if (shared?.mode === 'serial') {
+    const target = resolveSharedTarget(store, space, intake, repoIdentity, shared)
+    if (target) {
+      const currentIssueKey = issueKeyOf(intake.repoKey, intake.number)
+      if (target.spaceId !== space.id || target.repoIdentity !== repoIdentity || target.repoKey !== intake.repoKey) {
+        throw new WorktreePreparationError('SHARED_WORKTREE_OWNERSHIP_MISMATCH', `共享目标工作树不属于当前空间/仓库：${target.repoKey}#${target.number}`, { record: target })
+      }
+      if (target.deliveryIsolation === 'independent') {
+        throw new WorktreePreparationError('SHARED_WORKTREE_INDEPENDENT_DELIVERY', `工单 ${target.repoKey}#${target.number} 标记为独立交付，须使用隔离工作树。`, { record: target })
+      }
+      if (target.sharedDelivery && shared.key && target.sharedDelivery.key !== shared.key) {
+        throw new WorktreePreparationError('SHARED_WORKTREE_DELIVERY_MISMATCH', `工单 ${target.repoKey}#${target.number} 属于交付 ${target.sharedDelivery.key}，与请求的 ${shared.key} 不一致，拒绝共用。`, { record: target })
+      }
+      if (target.status !== 'ready' || target.creation?.completed !== true) {
+        throw new WorktreePreparationError('SHARED_WORKTREE_NOT_READY', `共享目标工作树尚未就绪（状态 ${target.status}），拒绝共用。`, { record: target })
+      }
+      const iteration = iterationStore
+        ? await ensureIterationBranch({ space, intake, store: iterationStore, exec, env, repo: issueRepo, startPoint })
+        : null
+      const requestedBaseRef = iteration ? `refs/heads/${iteration.branch}` : null
+      if (requestedBaseRef && requestedBaseRef !== target.baseRef) {
+        throw new WorktreePreparationError('SHARED_WORKTREE_BASE_MISMATCH', `请求集成分支 ${requestedBaseRef} 与共享工作树基线 ${target.baseRef} 不一致，须隔离。`, { record: target })
+      }
+      if (startPoint) {
+        const resolved = await git(exec, repoPath, ['rev-parse', '--verify', `${startPoint}^{commit}`])
+        if (!resolved.ok) throw new WorktreePreparationError('START_POINT_INVALID', `指定起点不存在或不是提交：${startPoint}`)
+        if (resolved.stdout.trim() !== target.baseCommit) {
+          throw new WorktreePreparationError('SHARED_WORKTREE_BASE_MISMATCH', `请求起点 ${resolved.stdout.trim()} 与共享工作树基线 ${target.baseCommit} 不一致，须隔离。`, { record: target })
+        }
+      }
+      const writer = store.getWriter(target.id)
+      if (writer && writer.issueKey !== currentIssueKey) {
+        throw new WorktreePreparationError('SHARED_WORKTREE_WRITER_CONFLICT', `共享工作树当前由 ${writer.issueKey} 持有写入锁，拒绝 ${currentIssueKey} 并发写入。`, { record: target })
+      }
+      if (!fs.existsSync(target.path)) {
+        throw new WorktreePreparationError('WORKTREE_SCENE_MISSING', `共享目标工作树目录已不存在：${target.path}`, { record: target })
+      }
+      await verifyWorktree({ exec, repoPath, worktreePath: target.path, branch: target.branch })
+      const ancestry = await git(exec, target.path, ['merge-base', '--is-ancestor', target.baseCommit, 'HEAD'])
+      if (!ancestry.ok) {
+        throw new WorktreePreparationError('WORKTREE_BASE_MISMATCH', `登记基线 ${target.baseCommit} 已不是共享工作树 HEAD 的祖先，拒绝共用。`, { record: target })
+      }
+      await assertSharedWorktreeClean({ exec, worktreePath: target.path, record: target })
+      const currentHead = await gitOrThrow(exec, target.path, ['rev-parse', 'HEAD'], 'WORKTREE_INVALID', '无法读取共享工作树 HEAD')
+      const effectiveKey = target.sharedDelivery?.key ?? shared.key
+      const primaryIssueKey = target.sharedDelivery?.primaryIssueKey ?? issueKeyOf(target.repoKey, target.number)
+      const sharedMeta = { key: effectiveKey, primaryIssueKey, baseCommit: target.baseCommit, mode: 'serial' }
+      assertRegistrationCurrent()
+      if (!target.sharedDelivery) {
+        store.update(target.id, next => {
+          next.sharedDelivery = sharedMeta
+          next.issueBaseCommit ??= target.baseCommit
+        })
+      }
+      const now = new Date().toISOString()
+      const { record } = store.register({
+        spaceId: space.id,
+        spaceName: space.name,
+        repoKey: intake.repoKey,
+        host: intake.host,
+        owner: intake.owner,
+        repo: intake.repo,
+        number: intake.number,
+        repoIdentity,
+        path: target.path,
+        branch: target.branch,
+        baseRef: target.baseRef,
+        baseCommit: target.baseCommit,
+        baseSource: target.baseSource,
+        baseRemote: target.baseRemote,
+        baseBranch: target.baseBranch,
+        issueBaseCommit: currentHead,
+        sharedDelivery: sharedMeta,
+        creation: { completed: true, sharedFrom: target.id, completedAt: now },
+        initialization: { status: 'skipped', attempts: 0, hook: null, lastExitCode: null, lastOutput: null, finishedAt: now },
+        status: 'ready',
+        slotId: slot.slotId,
+      })
+      acquireSharedWriterOrThrow(store, record, { issueKey: currentIssueKey, slotId: slot.slotId, baseCommit: currentHead })
+      return { prepared: true, created: false, shared: true, initializationRan: false, record: store.getById(record.id) }
+    }
+    if (!shared.key) {
+      throw new WorktreePreparationError('SHARED_DELIVERY_INVALID', '首次创建共享工作树必须指定 sharedDelivery.key。')
+    }
   }
 
   const { worktreeRoot, worktreePath } = worktreeLayout(repoPath, intake.number)
@@ -1252,6 +1501,9 @@ async function prepareIssueWorktreeLocked({
   const before = await snapshotMainCheckout(exec, repoPath)
 
   assertRegistrationCurrent()
+  const issueKey = issueKeyOf(intake.repoKey, intake.number)
+  const isPrimaryShared = shared?.mode === 'serial'
+  const isolatedMode = shared && (shared.mode === 'parallel' || shared.mode === 'independent') ? shared.mode : null
   const { record, created } = store.register({
     spaceId: space.id,
     spaceName: space.name,
@@ -1268,10 +1520,15 @@ async function prepareIssueWorktreeLocked({
     baseSource: base.source,
     baseRemote: base.remote,
     baseBranch: base.branch,
+    ...(isPrimaryShared ? {
+      sharedDelivery: { key: shared.key, primaryIssueKey: issueKey, baseCommit: base.commit, mode: 'serial' },
+      issueBaseCommit: base.commit,
+    } : {}),
+    ...(isolatedMode ? { deliveryIsolation: isolatedMode } : {}),
     slotId: slot.slotId,
   })
   if (!created) {
-    return prepareRegistered({ exec, store, record, repoPath, repoIdentity, space, intake, slot, postCreate, initTimeoutMs, env, allowRecovery })
+    return prepareRegistered({ exec, store, record, repoPath, repoIdentity, space, intake, slot, postCreate, initTimeoutMs, env, allowRecovery, shared })
   }
 
   try {
@@ -1288,6 +1545,63 @@ async function prepareIssueWorktreeLocked({
   }
 
   const current = store.getById(record.id)
-  const result = await prepareRegistered({ exec, store, record: current, repoPath, repoIdentity, space, intake, slot, postCreate, initTimeoutMs, env, allowRecovery })
-  return { ...result, created: true }
+  const result = await prepareRegistered({ exec, store, record: current, repoPath, repoIdentity, space, intake, slot, postCreate, initTimeoutMs, env, allowRecovery, shared })
+  return { ...result, created: true, ...(isolatedMode ? { isolated: true, isolationReason: isolatedMode } : {}) }
+}
+
+/**
+ * Release the durable single-writer lock held by one issue on a shared delivery
+ * worktree. Refuses if uncommitted changes or an in-progress Git operation remain
+ * so another issue can never inherit a dirty checkout. Never deletes files or branches.
+ */
+export async function releaseIssueWorktreeWriter({
+  space,
+  intake,
+  store,
+  executionStore = null,
+  exec = execFileAsync,
+  reason = 'released',
+}) {
+  if (!space?.id || !intake?.repoKey || !Number.isSafeInteger(intake?.number)) {
+    throw new WorktreePreparationError('INVALID_RELEASE_TARGET', '释放共享写入锁需要有效的空间与工单标识。')
+  }
+  if (!store || typeof store.getByIssue !== 'function') {
+    throw new WorktreePreparationError('WORKTREE_STORE_REQUIRED', '缺少工作树登记存储。')
+  }
+  const record = store.getByIssue(intake.repoKey, intake.number)
+  if (!record) return { released: false, reason: 'not-registered' }
+  if (record.spaceId !== space.id) {
+    throw new WorktreePreparationError('REGISTERED_OWNERSHIP_CONFLICT', `工单 ${intake.repoKey}#${intake.number} 已登记给空间 ${record.spaceId}，拒绝释放。`, { record })
+  }
+  const run = async () => {
+    const issueKey = issueKeyOf(intake.repoKey, intake.number)
+    const writer = store.getWriter(record.id)
+    if (!writer) return { released: false, reason: 'not-held' }
+    if (writer.issueKey !== issueKey) {
+      return { released: false, reason: 'not-writer', holder: writer.issueKey }
+    }
+    if (executionStore && typeof executionStore.getByIssue === 'function') {
+      const execution = executionStore.getByIssue(intake.repoKey, intake.number)
+      if (execution) {
+        const held = execution.seats?.at(-1)?.status === 'held'
+        const inFlight = (execution.deliveries ?? []).filter(item =>
+          item.status === 'requested'
+          || item.status === 'unknown'
+          || (item.status === 'accepted' && !item.endKind && (item.endSeq === null || item.endSeq === undefined)))
+        if (held || inFlight.length > 0) {
+          throw new WorktreePreparationError('SHARED_WORKTREE_DELIVERY_IN_FLIGHT', `工单 ${issueKey} 仍有未结束投递或持有席位，拒绝释放共享写入锁。`, { record })
+        }
+      }
+    }
+    if (!fs.existsSync(record.path)) {
+      throw new WorktreePreparationError('WORKTREE_SCENE_MISSING', `共享工作树目录已不存在，无法确认干净状态：${record.path}`, { record })
+    }
+    await assertSharedWorktreeClean({ exec, worktreePath: record.path, record })
+    const outcome = store.releaseWriter(record.id, { issueKey, reason })
+    return { ...outcome, worktreeId: record.id, path: record.path, branch: record.branch }
+  }
+  if (record.sharedDelivery?.key) {
+    return withSharedLock(sharedLockKey(space, intake, record.sharedDelivery), run)
+  }
+  return run()
 }

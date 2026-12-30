@@ -91,12 +91,9 @@ function classify(body) {
         ['request-fix-2', () => tool('hive_review_request_fix', { issue, deliveryId: `${prefix}-2` })],
         ['resubmit-2', () => tool('hive_review_resubmit', { issue })],
         ['round-3', () => tool('hive_review_submit', { issue, axes: AXES, findings: [{ id: 'finding-r3-f1', category: 'requirement-omission', summary: '第 3 轮仍未保留现场', evidence: 'onFailure 直接抛错。', location: 'feature.js:3' }], tests: [{ command: TEST_COMMAND }] })],
-        ['request-fix-3', () => tool('hive_review_request_fix', { issue, deliveryId: `${prefix}-3` })],
-        ['resubmit-3', () => tool('hive_review_resubmit', { issue })],
-        ['round-4', () => tool('hive_review_submit', { issue, axes: AXES, findings: [{ id: 'finding-r4-f1', category: 'requirement-omission', summary: '第 4 轮仍未保留现场', evidence: 'onFailure 直接抛错。', location: 'feature.js:3' }], tests: [{ command: TEST_COMMAND }] })],
       ]
       if (toolsSinceUser < loop.length) return { scenario: `review${issue}-${loop[toolsSinceUser][0]}`, reply: loop[toolsSinceUser][1]() }
-      return { scenario: `review${issue}-loop-done`, reply: { kind: 'text', text: 'LOOP-DONE：初审与三轮修复复审均未通过，循环已停止。' } }
+      return { scenario: `review${issue}-loop-done`, reply: { kind: 'text', text: 'LOOP-DONE：初审与两轮修复复审均未通过，循环已停止。' } }
     }
     const adjudicate = /^adjudicate-(\d+)-(misjudged|missed-fix|infeasible|ambiguous|undecidable)$/.exec(token)
     if (adjudicate) {
@@ -104,14 +101,14 @@ function classify(body) {
       const conclusion = adjudicate[2]
       if (toolsSinceUser === 0) {
         const items = conclusion === 'missed-fix'
-          ? [{ round: 4, findingId: 'finding-r4-f1', summary: '失败现场保留缺失属实且四轮未修复', basis: '对照工单正文与四轮候选，onFailure 持续抛错，属漏修。' }]
+          ? [{ round: 3, findingId: 'finding-r3-f1', established: true, requiredInIssue: true, blocking: true, summary: '失败现场保留缺失属实且三轮未修复', basis: '对照工单正文与三轮候选，onFailure 持续抛错，属漏修。' }]
           : conclusion === 'misjudged'
             ? [
               { round: 1, findingId: 'finding-r1-f1', summary: '第 1 轮拦截不成立', basis: '工单正文未要求该验收项，把未写内容当成遗漏，属误审。' },
-              { round: 4, findingId: 'finding-r4-f1', summary: '第 4 轮同一拦截不成立', basis: '四轮拦截描述相同，均超出工单正文原文。' },
+              { round: 3, findingId: 'finding-r3-f1', summary: '第 3 轮同一拦截不成立', basis: '三轮拦截描述相同，均超出工单正文原文。' },
             ]
-            : [{ round: 4, summary: '四轮证据指向该结论', basis: '对照工单正文、四轮审查台账与原生测试事件，证据足以支撑本结论。' }]
-        return { scenario: `adjudicate-${conclusion}`, reply: tool('hive_adjudication_submit', { issue, conclusion, deliveryId: `return-${conclusion}-${issue}`, items, evidence: '对照工单正文、四轮审查台账与原生测试事件，结论如上；不放行、不改需求、不重置轮次。' }) }
+            : [{ round: 3, summary: '三轮证据指向该结论', basis: '对照工单正文、三轮审查台账与原生测试事件，证据足以支撑本结论。' }]
+        return { scenario: `adjudicate-${conclusion}`, reply: tool('hive_adjudication_submit', { issue, conclusion, deliveryId: `return-${conclusion}-${issue}`, items, evidence: '对照工单正文、三轮审查台账与原生测试事件，结论如上；不放行、不改需求、不重置轮次。' }) }
       }
       return { scenario: 'adjudicator-done', reply: { kind: 'text', text: `ADJUDICATION-DONE：${conclusion}。` } }
     }

@@ -8,9 +8,11 @@
 // answer.
 import { createHash } from 'node:crypto'
 import { syncExecution } from '../execution.js'
+import { isPureWaitingExecution } from '../capacity.js'
 import { spaceLifecycleOf } from '../store.js'
 import { allSpaceRepos, repositoryKey } from '../multi-repo.js'
 import { pendingBindingEventOf } from './pending-binding.js'
+import { isSummaryIntake } from '../owner/convert.js'
 
 export const INBOX_ANSWER_DECISIONS = { agree: '同意', reject: '拒绝' }
 const TERMINAL = new Set(['accepted', 'observed', 'unknown', 'failed'])
@@ -178,7 +180,7 @@ export function createAnswerContinuation({
     const execution = executionOf(request.repoKey, request.number)
     if (request.sourceKind === 'native-session' || (request.sessionId && request.sessionId === execution?.sessionId)) {
       const intake = intakeStore.listTakeovers().find(item => sameIssue(item, request) && item.spaceId === request.spaceId)
-      if (!intake || intake.issueState === 'CLOSED' || intake.scope?.state === 'cancelled' || intake.startIntent?.revoked
+      if (!intake || intake.issueState === 'CLOSED' || intake.scope?.state === 'cancelled' || isSummaryIntake(intake) || intake.startIntent?.revoked
         || intake.queue?.hold || intake.hold?.active || execution?.manualGate?.active || execution?.authorizationStop?.active
         || execution?.autoResendBlocked || ['failed', 'cancelled'].includes(execution?.status)) return { open: false, reason: 'revoked-or-held' }
     }
@@ -187,16 +189,20 @@ export function createAnswerContinuation({
   function currentTarget(request) {
     const intake = (intakeStore?.listTakeovers?.() ?? []).find(record => sameIssue(record, request)) ?? null
     const execution = executionOf(request.repoKey, request.number)
+    const hasActiveSlot = record => {
+      if (record?.seats?.at(-1)?.status !== 'held') return false
+      const capacity = getCapacityService()
+      if (typeof capacity?.hasActiveExecutionSlot === 'function') return capacity.hasActiveExecutionSlot(record) !== false
+      return !isPureWaitingExecution(record)
+    }
     if (request.sourceKind === 'native-session') {
       if (!execution || execution.sessionId !== request.sessionId || execution.issueKey !== request.issueKey) return { ok: false, reason: 'not-current-responsible' }
       if (request.spaceId && execution.spaceId && execution.spaceId !== request.spaceId) return { ok: false, reason: 'not-current-responsible' }
-      const held = execution.seats?.at(-1)?.status === 'held'
-      return { ok: true, intake, execution, sessionId: execution.sessionId, executionRole: true, requiresCapacity: !held, targetKind: 'execution' }
+      return { ok: true, intake, execution, sessionId: execution.sessionId, executionRole: true, requiresCapacity: !hasActiveSlot(execution), targetKind: 'execution' }
     }
     if (request.sourceKind === 'hive-pending') {
       if (request.sessionId && execution && execution.sessionId === request.sessionId && execution.issueKey === request.issueKey) {
-        const held = execution.seats?.at(-1)?.status === 'held'
-        return { ok: true, intake, execution, sessionId: execution.sessionId, executionRole: true, requiresCapacity: !held, targetKind: 'execution' }
+        return { ok: true, intake, execution, sessionId: execution.sessionId, executionRole: true, requiresCapacity: !hasActiveSlot(execution), targetKind: 'execution' }
       }
       const space = spaceOf(request.spaceId)
       const managerId = currentManagerOf(intake, space)
@@ -449,7 +455,6 @@ export function createAnswerContinuation({
       const current = currentAnswer(request.itemId, request.key)
       if (!current || current.delivery.key !== delivery.key) continue
       if (request.sourceKind === 'native-session' && !(Array.isArray(request.answerBatch?.answers) && request.answerBatch.answers.length > 0)) continue
-      if (execution.seats?.at(-1)?.status !== 'released') return { action: 'answer-waiting', decisionId: request.itemId, key: request.key, reason: 'seat-active' }
       const gate = gateOf(request)
       if (!gate.open) return { action: 'answer-waiting', decisionId: request.itemId, key: request.key, reason: gate.reason }
       const target = currentTarget(request)
@@ -460,6 +465,21 @@ export function createAnswerContinuation({
       }
     }
     return null
+  }
+
+  function prepareResumeRecord({ execStore, execution, space, intake, slot, request }) {
+    if (execution?.seats?.at(-1)?.status !== 'held') {
+      return execStore.acquireSeat({ space, intake, slot }).record
+    }
+    const capacity = getCapacityService()
+    if (typeof capacity?.checkSessionSlot === 'function') {
+      const verdict = capacity.checkSessionSlot({ sessionId: request.sessionId, kind: 'execution', issueKey: request.issueKey, slot })
+      if (!verdict?.allowed) {
+        mark(request.itemId, request.key, { status: 'queued', reason: verdict?.reason ?? 'capacity' })
+        throw new Error(verdict?.message ?? '活跃执行会话名额已满，等待名额后再恢复。')
+      }
+    }
+    return execution
   }
 
   async function dispatchAnswerPlan({ space, intake, slot, plan, executionStore: execStore = executionStore, intakeStore: intakes = intakeStore } = {}) {
@@ -492,14 +512,14 @@ export function createAnswerContinuation({
           || !latest || !['queued', 'blocked'].includes(latest.delivery.status)) {
         throw new Error('加载原生会话期间目标、席位或授权已变化，未发送答复。')
       }
-      const acquired = execStore.acquireSeat({ space, intake, slot })
-      let record = acquired.record
+      let record = prepareResumeRecord({ execStore, execution: live.execution, space, intake, slot, request })
       const deliveryId = request.deliveryId
       const now = new Date().toISOString()
       record = execStore.update(record.id, next => {
         next.deliveries.push({ id: deliveryId, sessionId: next.sessionId, requestedAt: now, acceptedAt: null, userSeq: null, turn: null, endSeq: null, endKind: null, endError: null, modelFailure: null, provider: null, model: null, status: 'requested', error: null, iteration: null, answer: { itemId: request.itemId, callId: request.callId, questionId: request.questionId } })
         next.seats.at(-1).deliveryId = deliveryId
         next.status = 'dispatched'
+        next.pureWaitingInput = false
       })
       mark(request.itemId, request.key, { status: 'delivering', attempts: 'increment', deliveryId })
       let outcome
@@ -532,14 +552,14 @@ export function createAnswerContinuation({
     }
     // Hive-pending continuation that needs a development seat.
     if (!n.sessionController || typeof n.sessionController.prompt !== 'function') throw new Error('会话投递暂不可用，保留队列。')
-    const acquired = execStore.acquireSeat({ space, intake, slot })
-    let record = acquired.record
+    let record = prepareResumeRecord({ execStore, execution: target.execution, space, intake, slot, request })
     const deliveryId = request.deliveryId
     const now = new Date().toISOString()
     record = execStore.update(record.id, next => {
       next.deliveries.push({ id: deliveryId, sessionId: next.sessionId, requestedAt: now, acceptedAt: null, userSeq: null, turn: null, endSeq: null, endKind: null, endError: null, modelFailure: null, provider: null, model: null, status: 'requested', error: null, iteration: null, answer: { itemId: request.itemId, callId: null, questionId: null } })
       next.seats.at(-1).deliveryId = deliveryId
       next.status = 'dispatched'
+      next.pureWaitingInput = false
     })
     mark(request.itemId, request.key, { status: 'delivering', attempts: 'increment', deliveryId })
     let promptResult = null, promptError = null

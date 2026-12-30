@@ -1,0 +1,16 @@
+{
+  "name": "@local/hive-278-review-probe",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": "./index.js",
+  "dsh": {
+    "plugin": {
+      "entry": "./index.js",
+      "description": "Temporary #280 review probe with native session activation."
+    },
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

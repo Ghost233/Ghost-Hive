@@ -7,6 +7,7 @@
 
 import { allSpaceRepos, repositoryKey } from '../multi-repo.js'
 import { spaceLifecycleOf } from '../store.js'
+import { isSummaryIntake } from '../owner/convert.js'
 
 export class RoutingError extends Error {
   constructor(code, message) {
@@ -431,7 +432,7 @@ export function resolveRoleTarget({
     const record = spaceMatches[0]
     const intake = intakeStore?.listTakeovers?.().find(item => item.spaceId === space.id && item.repoKey === record.repoKey && item.number === record.number)
     if (record.manualGate?.active || record.authorizationStop?.active || record.autoResendBlocked || ['failed', 'cancelled'].includes(record.status)
-        || intake?.startIntent?.revoked || intake?.scope?.state === 'cancelled' || intake?.issueState === 'CLOSED' || intake?.hold?.active || intake?.queue?.hold) {
+        || intake?.startIntent?.revoked || intake?.scope?.state === 'cancelled' || intake?.issueState === 'CLOSED' || isSummaryIntake(intake) || intake?.hold?.active || intake?.queue?.hold) {
       return { ok: false, code: 'executor-stopped', lifecycle, reason: `executor stopped or ticket inactive: ${resolvedTicket}`, retryable: false }
     }
     if (!nonEmpty(record.sessionId)) {

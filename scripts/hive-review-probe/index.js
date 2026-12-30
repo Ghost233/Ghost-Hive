@@ -483,7 +483,7 @@ export function apply(ctx, config) {
       issue: { type: 'number', description: 'Issue number (defaults to the configured primary issue)' },
       conclusion: { type: 'string', required: true, description: 'misjudged | missed-fix | infeasible | ambiguous | undecidable' },
       deliveryId: { type: 'string', description: 'Stable return-delivery key (missed-fix only)' },
-      items: { type: 'array', required: true, items: { type: 'object', additionalProperties: true, properties: { round: { type: 'number' }, findingId: { type: 'string' }, summary: { type: 'string' }, basis: { type: 'string' } } }, description: 'Evidence items checked against the review ledger' },
+      items: { type: 'array', required: true, items: { type: 'object', additionalProperties: true, properties: { round: { type: 'number' }, findingId: { type: 'string' }, established: { type: 'boolean' }, requiredInIssue: { type: 'boolean' }, blocking: { type: 'boolean' }, summary: { type: 'string' }, basis: { type: 'string' } } }, description: 'Evidence items checked against the review ledger' },
       evidence: { type: 'string', required: true, description: 'Overall adjudication evidence' },
     },
     output: {
@@ -676,7 +676,7 @@ export function apply(ctx, config) {
     if (reviewFinal.status !== 'adjudication-required') throw new Error(`expected adjudication-required, got ${reviewFinal.status}`)
 
     const autoRecord = adjudicationStore.getByReview(started.record.id)
-    if (!autoRecord) throw new Error('automatic adjudication was not scheduled after the fourth failed round: ' + JSON.stringify(scenarioState.autoArrangements.get(started.record.id) ?? null))
+    if (!autoRecord) throw new Error('automatic adjudication was not scheduled after the third failed round: ' + JSON.stringify(scenarioState.autoArrangements.get(started.record.id) ?? null))
     const autoArrangement = scenarioState.autoArrangements.get(started.record.id) ?? null
     const adjudicator2 = { sessionId: autoRecord.adjudicator.sessionId }
     // Wait for the automatic only-read briefing turn to settle before the mock submits its conclusion.
@@ -728,7 +728,7 @@ export function apply(ctx, config) {
       requestId: `adjudicator-task-${randomUUID()}`,
       sessionId: adjudicator2.sessionId,
       mode: 'queue',
-      content: [{ type: 'text', text: tagTask(`adjudicate-${number}-${conclusion}`, `ADJUDICATOR-TASK ADJUDICATE:${conclusion} ${target.repoKey}#${number}：初审与三轮修复复审均未通过，循环已停止；请对照审查台账与原生测试证据做出独立裁定。`) }],
+      content: [{ type: 'text', text: tagTask(`adjudicate-${number}-${conclusion}`, `ADJUDICATOR-TASK ADJUDICATE:${conclusion} ${target.repoKey}#${number}：初审与两轮修复复审均未通过，循环已停止；请对照审查台账与原生测试证据做出独立裁定。`) }],
     }, AbortSignal.timeout(30_000))
     await waitTurnEnd(adjudicator2.sessionId, beforeAdj, 240_000)
     const final = adjudicationStore.getById(autoRecord.id)
@@ -830,7 +830,7 @@ export function apply(ctx, config) {
       reviewer: { sessionId: legalReviewer.sessionId }, requirements,
     })
     activeReviews.set(number, started.record.id)
-    // A genuine legal review loop with four native-evidence rounds. Auto handoff
+    // A genuine legal review loop with three native-evidence rounds. Auto handoff
     // is deferred only for this fixture so the adjudicator refusals below occur
     // before the legal manual appointment; earlier scenarios still auto-arrange.
     scenarioState.suppressAuto = true
@@ -845,7 +845,7 @@ export function apply(ctx, config) {
       scenarioState.suppressAuto = false
     }
     const formalReview = reviewStore.getById(started.record.id)
-    if (formalReview.status !== 'adjudication-required' || formalReview.rounds.length !== 4) throw new Error(`eligibility legal reviewer did not work through four rounds: ${formalReview.status}/${formalReview.rounds.length}`)
+    if (formalReview.status !== 'adjudication-required' || formalReview.rounds.length !== 3) throw new Error(`eligibility legal reviewer did not work through three rounds: ${formalReview.status}/${formalReview.rounds.length}`)
     const formalReviewEvents = await readSessionEvents(ctx.sessionController, legalReviewer.sessionId, AbortSignal.timeout(30_000))
     const formalReviewToolCalls = formalReviewEvents.filter(event => event.type === 'tool/call').map(event => event.data?.name ?? null)
     if (!formalReviewToolCalls.includes('hive_review_submit')) throw new Error('legal reviewer did not call the review tool')
@@ -872,7 +872,7 @@ export function apply(ctx, config) {
     const beforeAdjudicator = await lastSeq(legalAdjudicator.sessionId)
     await ctx.sessionController.prompt({
       requestId: `eligibility-adjudicator-${randomUUID()}`, sessionId: legalAdjudicator.sessionId, mode: 'queue',
-      content: [{ type: 'text', text: tagTask(`adjudicate-${number}-undecidable`, `ADJUDICATOR-TASK ADJUDICATE:undecidable ${target.repoKey}#${number}：对照已核实的四轮审查台账与原生测试证据独立裁定。`) }],
+      content: [{ type: 'text', text: tagTask(`adjudicate-${number}-undecidable`, `ADJUDICATOR-TASK ADJUDICATE:undecidable ${target.repoKey}#${number}：对照已核实的三轮审查台账与原生测试证据独立裁定。`) }],
     }, AbortSignal.timeout(30_000))
     await waitTurnEnd(legalAdjudicator.sessionId, beforeAdjudicator, 240_000)
     const concluded = adjudicationStore.getById(opened.record.id)

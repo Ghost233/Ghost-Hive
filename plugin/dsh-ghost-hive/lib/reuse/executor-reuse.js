@@ -8,6 +8,7 @@
 // ticket's results, ownership and directory stay intact.
 import fs from 'node:fs'
 import path from 'node:path'
+import crypto from 'node:crypto'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { workspaceDirectory } from '../workspace.js'
@@ -66,6 +67,201 @@ export async function inspectWorktree({ worktreePath, branch, candidate = null, 
   if (typeof branch !== 'string' || actualBranch !== branch) return { ok: false, reason: 'branch-mismatch', worktreePath: dir, head, actualBranch, expectedBranch: branch ?? null }
   if (candidate !== null && head !== candidate) return { ok: false, reason: 'candidate-mismatch', worktreePath: dir, head, expectedCandidate: candidate, actualBranch }
   return { ok: true, worktreePath: dir, head, branch: actualBranch, clean: true }
+}
+
+async function gitRaw(exec, cwd, args) {
+  try {
+    const out = await exec(cwd, args)
+    return String(out?.stdout ?? out ?? '')
+  } catch { return null }
+}
+
+async function uncommittedSnapshot(dir, exec = defaultExec) {
+  const rawStatus = await gitRaw(exec, dir, ['status', '--porcelain=v1', '-z', '-uall'])
+  if (rawStatus === null) return { ok: false, reason: 'worktree-unreadable' }
+  const tokens = rawStatus.split('\0').filter(Boolean)
+  if (tokens.length === 0) return { ok: true, clean: true, files: [], digest: null }
+  const diff = await gitRaw(exec, dir, ['diff', 'HEAD', '--no-ext-diff', '--binary'])
+  if (diff === null) return { ok: false, reason: 'worktree-unreadable' }
+  const hash = crypto.createHash('sha256')
+  hash.update('status\n')
+  const files = []
+  const chunk = Buffer.allocUnsafe(64 * 1024)
+  for (let i = 0; i < tokens.length; i += 1) {
+    const entry = tokens[i]
+    hash.update(entry)
+    hash.update('\0')
+    files.push(entry)
+    const code = entry.slice(0, 2)
+    if (code === '??') {
+      const abs = path.join(dir, entry.slice(3))
+      let stat
+      try { stat = fs.lstatSync(abs) } catch { return { ok: false, reason: 'worktree-unreadable' } }
+      if (stat.isSymbolicLink()) {
+        hash.update('symlink:')
+        hash.update(fs.readlinkSync(abs))
+        hash.update('\0')
+      } else if (stat.isFile()) {
+        hash.update('file:')
+        const fd = fs.openSync(abs, 'r')
+        try {
+          let read
+          while ((read = fs.readSync(fd, chunk, 0, chunk.length, null)) > 0) hash.update(chunk.subarray(0, read))
+        } finally {
+          fs.closeSync(fd)
+        }
+        hash.update('\0')
+      } else {
+        hash.update('other:' + stat.mode)
+        hash.update('\0')
+      }
+    } else if (code[0] === 'R' || code[0] === 'C') {
+      if (i + 1 < tokens.length) {
+        i += 1
+        hash.update(tokens[i])
+        hash.update('\0')
+        files[files.length - 1] = entry + ' <- ' + tokens[i]
+      }
+    }
+  }
+  hash.update('diff\n')
+  hash.update(diff)
+  return { ok: true, clean: false, files: files.sort(), digest: hash.digest('hex') }
+}
+
+async function verifyParkedSource({ record, candidate = null, exec = defaultExec }) {
+  const checked = await inspectWorktree({ worktreePath: record.worktreePath, branch: record.branch, candidate, exec })
+  if (checked.ok) return { ...checked, uncommitted: { clean: true, files: [], digest: null } }
+  if (checked.reason !== 'worktree-dirty' || record.registeredWait?.active !== true) return checked
+  const dir = checked.worktreePath
+  const head = await gitText(exec, dir, ['rev-parse', 'HEAD'])
+  const actualBranch = await gitText(exec, dir, ['rev-parse', '--abbrev-ref', 'HEAD'])
+  if (head === null || actualBranch === null) return { ok: false, reason: 'worktree-unreadable', worktreePath: dir }
+  if (typeof record.branch !== 'string' || actualBranch !== record.branch) {
+    return { ok: false, reason: 'branch-mismatch', worktreePath: dir, head, actualBranch, expectedBranch: record.branch ?? null }
+  }
+  if (candidate !== null && head !== candidate) {
+    return { ok: false, reason: 'candidate-mismatch', worktreePath: dir, head, expectedCandidate: candidate, actualBranch }
+  }
+  const snap = await uncommittedSnapshot(dir, exec)
+  if (!snap.ok) return { ok: false, reason: snap.reason, worktreePath: dir }
+  return { ok: true, worktreePath: dir, head, branch: actualBranch, clean: snap.clean, uncommitted: { clean: snap.clean, files: snap.files, digest: snap.digest } }
+}
+
+function sameFileList(left, right) {
+  if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length) return false
+  for (let i = 0; i < left.length; i += 1) {
+    if (left[i] !== right[i]) return false
+  }
+  return true
+}
+
+async function verifyTargetWorktree({ record, worktreePath, branch, candidate = null, exec = defaultExec }) {
+  const checked = await inspectWorktree({ worktreePath, branch, candidate, exec })
+  const saved = record?.switchCheckpoint?.active === true ? record.switchCheckpoint : null
+  if (checked.ok) {
+    if (saved && saved.progress?.head && checked.head !== saved.progress.head) {
+      return { ok: false, reason: 'head-mismatch', worktreePath: checked.worktreePath, head: checked.head, expectedHead: saved.progress.head }
+    }
+    if (saved && saved.uncommitted?.clean === false) {
+      return { ok: false, reason: 'uncommitted-drift', worktreePath: checked.worktreePath, head: checked.head, expectedHead: saved.uncommitted.head ?? null }
+    }
+    return { ...checked, uncommitted: { clean: true, files: [], digest: null } }
+  }
+  if (checked.reason !== 'worktree-dirty' || !saved || saved.uncommitted?.clean !== false) return checked
+  const dir = checked.worktreePath
+  if (!sameDir(dir, saved.uncommitted.worktreePath)) return { ok: false, reason: 'worktree-root-mismatch', worktreePath: dir }
+  const head = await gitText(exec, dir, ['rev-parse', 'HEAD'])
+  const actualBranch = await gitText(exec, dir, ['rev-parse', '--abbrev-ref', 'HEAD'])
+  if (head === null || actualBranch === null) return { ok: false, reason: 'worktree-unreadable', worktreePath: dir }
+  if (typeof branch !== 'string' || actualBranch !== branch || actualBranch !== saved.uncommitted.branch) {
+    return { ok: false, reason: 'branch-mismatch', worktreePath: dir, head, actualBranch, expectedBranch: branch ?? null }
+  }
+  if (candidate !== null && head !== candidate) {
+    return { ok: false, reason: 'candidate-mismatch', worktreePath: dir, head, expectedCandidate: candidate, actualBranch }
+  }
+  if (saved.uncommitted.head && head !== saved.uncommitted.head) {
+    return { ok: false, reason: 'head-mismatch', worktreePath: dir, head, expectedHead: saved.uncommitted.head }
+  }
+  const snap = await uncommittedSnapshot(dir, exec)
+  if (!snap.ok) return { ok: false, reason: snap.reason, worktreePath: dir }
+  if (snap.clean || snap.digest !== saved.uncommitted.digest || !sameFileList(snap.files, saved.uncommitted.files)) {
+    return { ok: false, reason: 'uncommitted-drift', worktreePath: dir, head, actualBranch }
+  }
+  return { ok: true, worktreePath: dir, head, branch: actualBranch, clean: false, uncommitted: { clean: false, files: snap.files, digest: snap.digest } }
+}
+
+function persistSwitchCheckpoint({ executionStore, source, verification, candidate = null, sessionId, workspaceId = null, toIssueKey, toExecutionId, at }) {
+  const wait = source.registeredWait?.active === true
+    ? { kind: source.registeredWait.kind, condition: source.registeredWait.condition, registeredAt: source.registeredWait.registeredAt }
+    : null
+  const previous = source.switchCheckpoint ?? null
+  const checkpoint = {
+    active: true,
+    sessionId,
+    workspaceId,
+    switchedAt: at,
+    resumedAt: null,
+    toIssueKey,
+    toExecutionId,
+    progress: {
+      status: source.status ?? null,
+      branch: verification.branch,
+      baseCommit: source.baseCommit ?? null,
+      head: verification.head,
+      candidate,
+      registeredWait: wait,
+      lastDeliveryId: source.deliveries?.at(-1)?.id ?? null,
+    },
+    uncommitted: {
+      clean: verification.uncommitted.clean,
+      ownerIssueKey: source.issueKey,
+      ownerSessionId: sessionId,
+      worktreePath: verification.worktreePath,
+      branch: verification.branch,
+      head: verification.head,
+      files: verification.uncommitted.files,
+      digest: verification.uncommitted.digest,
+    },
+    nextEntry: {
+      issueKey: source.issueKey,
+      worktreePath: verification.worktreePath,
+      branch: verification.branch,
+      head: verification.head,
+      candidate,
+      waitCondition: wait?.condition ?? null,
+      reason: wait ? 'waiting-external' : 'paused-switch',
+    },
+  }
+  executionStore.update(source.id, next => { next.switchCheckpoint = checkpoint })
+  return {
+    checkpoint,
+    restore() {
+      try { executionStore.update(source.id, next => { next.switchCheckpoint = previous }) } catch { /* keep checkpoint if restore fails */ }
+    },
+  }
+}
+
+async function claimSeatUnderLock(acquireSeat, targetSessionId) {
+  if (typeof acquireSeat !== 'function') return { ok: true, granted: null }
+  let acquired
+  try { acquired = await acquireSeat() } catch (error) {
+    return { ok: false, plan: { action: 'wait', reason: 'seat-acquisition-failed', denied: true, retryable: false, detail: String(error?.message ?? error).slice(0, 300), sessionId: targetSessionId } }
+  }
+  if (!acquired?.granted) {
+    return { ok: false, plan: { action: 'wait', reason: acquired?.reason ?? 'seat-denied', denied: true, retryable: acquired?.retryable === true, paused: acquired?.paused === true, sessionId: targetSessionId } }
+  }
+  return { ok: true, granted: acquired }
+}
+
+function checkpointSummary(cp) {
+  if (!cp) return null
+  return {
+    switchedAt: cp.switchedAt ?? null,
+    progress: cp.progress ? { ...cp.progress, registeredWait: cp.progress.registeredWait ? { ...cp.progress.registeredWait } : null } : null,
+    uncommitted: cp.uncommitted ? { clean: cp.uncommitted.clean, ownerIssueKey: cp.uncommitted.ownerIssueKey ?? null, files: [...(cp.uncommitted.files ?? [])] } : null,
+    nextEntry: cp.nextEntry ? { ...cp.nextEntry } : null,
+  }
 }
 
 function latestCandidateOf(reviewStore, issueKey) {
@@ -317,7 +513,7 @@ export async function prepareDispatchReuse({
         return { action: 'fallback', reason: 'workspace-ownership-mismatch', sessionId, sourceExecutionId: source.id, owners }
       }
       const sourceCandidate = latestCandidateOf(reviewStore, source.issueKey)
-      const verification = await inspectWorktree({ worktreePath: source.worktreePath, branch: source.branch, candidate: sourceCandidate?.commit ?? null, exec })
+      const verification = await verifyParkedSource({ record: source, candidate: sourceCandidate?.commit ?? null, exec })
       if (!verification.ok) return { action: 'fallback', reason: verification.reason, sessionId, sourceExecutionId: source.id }
       const targetVerification = await inspectWorktree({ worktreePath: freshTarget.worktreePath, branch: freshTarget.branch, candidate: null, exec })
       if (!targetVerification.ok) return { action: 'fallback', reason: 'target-' + targetVerification.reason, sessionId, sourceExecutionId: source.id }
@@ -326,25 +522,37 @@ export async function prepareDispatchReuse({
       if (!before.ok) return { action: 'fallback', reason: before.reason, sessionId, sourceExecutionId: source.id }
       const freshBusy = recordsOwningSession(executionStore, sessionId).map(item => ({ item, busy: activeWork(item) })).find(entry => entry.busy !== null)
       if (freshBusy) return { action: 'fallback', reason: 'session-busy', sessionId, sourceExecutionId: source.id, detail: freshBusy.busy }
+      const switchAt = new Date().toISOString()
+      const savedSource = persistSwitchCheckpoint({
+        executionStore, source, verification, candidate: sourceCandidate?.commit ?? null,
+        sessionId, workspaceId: owners[0].id, toIssueKey: freshTarget.issueKey, toExecutionId: freshTarget.id, at: switchAt,
+      })
+      const sourceCheckpoint = savedSource.checkpoint
+      const restoreSourceCheckpoint = savedSource.restore
       const moved = await moveSessionAtomically({
         workspaceRegistry, workingDirectory, agents, sessionController, sessionId, issueKey: freshTarget.issueKey,
         worktreePath: freshTarget.worktreePath, signal,
       })
-      if (!moved.ok) return { action: 'fallback', reason: moved.reason, sessionId, sourceExecutionId: source.id, restored: moved.restored, originalReason: moved.originalReason ?? null }
+      if (!moved.ok) {
+        if (moved.restored) restoreSourceCheckpoint()
+        return { action: 'fallback', reason: moved.reason, sessionId, sourceExecutionId: source.id, restored: moved.restored, originalReason: moved.originalReason ?? null }
+      }
       const afterNative = await readNativeIdle({ agents, sessionController, sessionId, signal })
       const afterOwners = workspaceOwners(workspaceRegistry, sessionId)
       const afterCwd = effectiveCwd({ workingDirectory, agent: moved.agent })
       const afterWellFormed = afterNative.ok && sameDir(afterCwd, freshTarget.worktreePath) && afterOwners.length === 1 && afterOwners[0].id === moved.workspaceId && sameDir(afterOwners[0].dir, freshTarget.worktreePath)
       if (!afterWellFormed) {
         const rolled = await moved.rollback()
+        if (rolled.restored) restoreSourceCheckpoint()
         return { action: 'fallback', reason: afterNative.ok ? 'post-switch-ownership-unverified' : afterNative.reason, sessionId, sourceExecutionId: source.id, restored: rolled.restored }
       }
-      const at = new Date().toISOString()
+      const at = switchAt
       const decision = {
         action: 'reuse', sessionId, sourceExecutionId: source.id, previousIssueKey: source.issueKey,
         fromWorktreePath: source.worktreePath, toWorktreePath: freshTarget.worktreePath, branch: freshTarget.branch,
         head: targetVerification.head, previousHead: verification.head, previousBranch: verification.branch,
         workspaceId: moved.workspaceId, fromWorkspaceIds: moved.fromOwners.map(owner => owner.id), verifiedAt: at,
+        sourceCheckpoint: checkpointSummary(sourceCheckpoint),
         evidence: { source: verification, target: targetVerification, ownership: { from: moved.fromOwners, to: { id: moved.workspaceId, dir: freshTarget.worktreePath } } },
       }
       if (freshTarget.sessionId === null) {
@@ -364,6 +572,7 @@ export async function prepareDispatchReuse({
           })
         } catch (error) {
           const rolled = await moved.rollback()
+          if (rolled.restored) restoreSourceCheckpoint()
           return { action: 'fallback', reason: 'claim-failed', sessionId, sourceExecutionId: source.id, originalReason: String(error?.message ?? error), restored: rolled.restored }
         }
         return { ...decision, execution: updated }
@@ -445,13 +654,7 @@ export async function prepareRepairReuse({
     if (!targetCheck.ok) {
       return { action: 'wait', reason: 'target-' + targetCheck.reason, sessionId: targetSessionId, targetUnsafe: true, targetCheck }
     }
-    const claimUnderLock = async () => {
-      if (typeof acquireSeat !== 'function') return { ok: true, granted: null }
-      let acquired
-      try { acquired = await acquireSeat() } catch (error) { return { ok: false, plan: { action: 'wait', reason: 'seat-acquisition-failed', denied: true, retryable: false, detail: String(error?.message ?? error).slice(0, 300), sessionId: targetSessionId } } }
-      if (!acquired?.granted) return { ok: false, plan: { action: 'wait', reason: acquired?.reason ?? 'seat-denied', denied: true, retryable: acquired?.retryable === true, paused: acquired?.paused === true, sessionId: targetSessionId } }
-      return { ok: true, granted: acquired }
-    }
+    const claimUnderLock = () => claimSeatUnderLock(acquireSeat, targetSessionId)
     const openFallback = async (reason, acquired = null) => {
       const opened = await openFallbackSession({
         executionStore, executionId, sessionController, workspaceRegistry, worktreePath: target.worktreePath,
@@ -588,4 +791,137 @@ export async function prepareReviewRepair({
   if (result.action === 'switched') return { ...result, action: 'reuse' }
   if (result.action === 'continue') return { ...result, action: 'continue' }
   return result
+}
+
+/**
+ * Safely switch a shared native execution session back to an unfinished or
+ * waiting ticket A without requiring a formal review (#257 / #224).
+ * Reuses #224 directory, branch, candidate, idle, seat and exclusive workspace
+ * checks plus A's saved switchCheckpoint uncommitted ownership. Never mutates
+ * either worktree or opens a new session when switching is unsafe.
+ */
+export async function prepareSwitchBack({
+  executionId, executionStore, reviewStore = null, sessionController, workspaceRegistry,
+  agents = null, workingDirectory = null, signal, exec = defaultExec, acquireSeat = null,
+}) {
+  const initial = executionStore.getById(executionId)
+  const targetSessionId = initial?.sessionId
+  if (!initial || typeof targetSessionId !== 'string' || targetSessionId === '') {
+    return { action: 'wait', reason: 'executor-missing', sessionId: null }
+  }
+  return withSessionReuseLock(targetSessionId, async () => {
+    const freshExecution = executionStore.getById(executionId)
+    if (!freshExecution || freshExecution.sessionId !== targetSessionId) {
+      return { action: 'wait', reason: 'executor-changed', sessionId: freshExecution?.sessionId ?? null }
+    }
+    if (!workingDirectory || !agents || !sessionController) {
+      return { action: 'continue', sessionId: targetSessionId }
+    }
+    const targetCandidate = latestCandidateOf(reviewStore, freshExecution.issueKey)?.commit ?? null
+    const target = { worktreePath: freshExecution.worktreePath, branch: freshExecution.branch, candidate: targetCandidate }
+    const targetCheck = await verifyTargetWorktree({ record: freshExecution, ...target, exec })
+    if (!targetCheck.ok) {
+      return { action: 'wait', reason: 'target-' + targetCheck.reason, sessionId: targetSessionId, targetUnsafe: true, targetCheck }
+    }
+    const claimUnderLock = () => claimSeatUnderLock(acquireSeat, targetSessionId)
+    const native = await readNativeIdle({ agents, sessionController, sessionId: targetSessionId, signal })
+    if (!native.ok) {
+      return { action: 'wait', reason: native.reason === 'native-session-busy' ? 'session-busy' : native.reason, sessionId: targetSessionId }
+    }
+    const owning = recordsOwningSession(executionStore, targetSessionId)
+    const busy = owning.find(item => item.id !== executionId && activeWork(item) !== null)
+    if (busy) return { action: 'wait', reason: 'session-busy', sessionId: targetSessionId, busyExecutionId: busy.id }
+    const cwd = effectiveCwd({ workingDirectory, agent: native.agent })
+    const makeVerify = workspaceId => async () => {
+      const current = await readNativeIdle({ agents, sessionController, sessionId: targetSessionId, signal })
+      if (!current.ok) return false
+      if (!sameDir(effectiveCwd({ workingDirectory, agent: current.agent }), target.worktreePath)) return false
+      const owners = workspaceOwners(workspaceRegistry, targetSessionId)
+      if (owners.length !== 1 || owners[0].id !== workspaceId || !sameDir(owners[0].dir, target.worktreePath)) return false
+      return (await verifyTargetWorktree({ record: executionStore.getById(executionId) ?? freshExecution, ...target, exec })).ok
+    }
+    const saved = freshExecution.switchCheckpoint?.active === true ? freshExecution.switchCheckpoint : null
+    if (sameDir(cwd, target.worktreePath)) {
+      const claimed = await claimUnderLock()
+      if (!claimed.ok) return claimed.plan
+      const moved = await moveSessionAtomically({ workspaceRegistry, workingDirectory, agents, sessionController, sessionId: targetSessionId, issueKey: freshExecution.issueKey, worktreePath: target.worktreePath, signal })
+      if (!moved.ok) return { action: 'wait', reason: moved.reason, sessionId: targetSessionId, acquired: claimed.granted, restored: moved.restored }
+      const after = await readNativeIdle({ agents, sessionController, sessionId: targetSessionId, signal })
+      if (!after.ok) { const rolled = await moved.rollback(); return { action: 'wait', reason: after.reason, sessionId: targetSessionId, acquired: claimed.granted, restored: rolled.restored } }
+      const at = new Date().toISOString()
+      const restoredCheckpoint = checkpointSummary(saved)
+      const updated = saved ? executionStore.update(executionId, next => {
+        next.switchCheckpoint = { ...next.switchCheckpoint, active: false, resumedAt: at }
+        next.lastReuse = {
+          ...(next.lastReuse ?? {}),
+          at, sessionId: targetSessionId, action: 'switch-back',
+          toWorktreePath: targetCheck.worktreePath, toHead: targetCheck.head,
+          branch: target.branch, candidate: targetCandidate, workspaceId: moved.workspaceId,
+          restoredCheckpoint,
+        }
+        next.updatedAt = at
+      }) : executionStore.getById(executionId)
+      return {
+        action: 'continue', sessionId: targetSessionId, worktreePath: targetCheck.worktreePath, branch: target.branch,
+        head: targetCheck.head, candidate: targetCandidate, workspaceId: moved.workspaceId,
+        acquired: claimed.granted, restoredCheckpoint, execution: updated, verify: makeVerify(moved.workspaceId),
+      }
+    }
+    const parkedRecord = owning.find(item => item.id !== executionId && sameDir(item.worktreePath, cwd))
+    if (!parkedRecord) return { action: 'wait', reason: 'unregistered-session-cwd', sessionId: targetSessionId }
+    const ownerCheck = workspaceOwners(workspaceRegistry, targetSessionId)
+    if (ownerCheck.length !== 1 || !sameDir(ownerCheck[0].dir, parkedRecord.worktreePath)) {
+      return { action: 'wait', reason: 'parked-workspace-ownership-mismatch', sessionId: targetSessionId }
+    }
+    const parkedCandidate = latestCandidateOf(reviewStore, parkedRecord.issueKey)?.commit ?? null
+    const parkedCheck = await verifyParkedSource({ record: parkedRecord, candidate: parkedCandidate, exec })
+    if (!parkedCheck.ok) return { action: 'wait', reason: 'parked-' + parkedCheck.reason, sessionId: targetSessionId }
+    const claimed = await claimUnderLock()
+    if (!claimed.ok) return claimed.plan
+    const switchAt = new Date().toISOString()
+    const savedParked = persistSwitchCheckpoint({
+      executionStore, source: parkedRecord, verification: parkedCheck, candidate: parkedCandidate,
+      sessionId: targetSessionId, workspaceId: ownerCheck[0].id, toIssueKey: freshExecution.issueKey, toExecutionId: freshExecution.id, at: switchAt,
+    })
+    const restoreParkedCheckpoint = savedParked.restore
+    const moved = await moveSessionAtomically({ workspaceRegistry, workingDirectory, agents, sessionController, sessionId: targetSessionId, issueKey: freshExecution.issueKey, worktreePath: target.worktreePath, signal })
+    if (!moved.ok) {
+      if (moved.restored) restoreParkedCheckpoint()
+      return { action: 'wait', reason: moved.reason, sessionId: targetSessionId, acquired: claimed.granted, restored: moved.restored }
+    }
+    const afterNative = await readNativeIdle({ agents, sessionController, sessionId: targetSessionId, signal })
+    if (!afterNative.ok) {
+      const rolled = await moved.rollback()
+      if (rolled.restored) restoreParkedCheckpoint()
+      return { action: 'wait', reason: afterNative.reason, sessionId: targetSessionId, acquired: claimed.granted, restored: rolled.restored }
+    }
+    const afterTarget = await verifyTargetWorktree({ record: freshExecution, ...target, exec })
+    if (!afterTarget.ok) {
+      const rolled = await moved.rollback()
+      if (rolled.restored) restoreParkedCheckpoint()
+      return { action: 'wait', reason: 'target-' + afterTarget.reason, sessionId: targetSessionId, acquired: claimed.granted, restored: rolled.restored }
+    }
+    const restoredCheckpoint = checkpointSummary(saved)
+    const updated = executionStore.update(executionId, next => {
+      if (next.switchCheckpoint?.active === true) {
+        next.switchCheckpoint = { ...next.switchCheckpoint, active: false, resumedAt: switchAt }
+      }
+      next.lastReuse = {
+        at: switchAt, sessionId: targetSessionId, action: 'switch-back',
+        fromExecutionId: parkedRecord.id, fromIssueKey: parkedRecord.issueKey,
+        fromWorktreePath: parkedCheck.worktreePath, fromHead: parkedCheck.head,
+        toWorktreePath: afterTarget.worktreePath, toHead: afterTarget.head,
+        branch: target.branch, candidate: targetCandidate,
+        workspaceId: moved.workspaceId, fromWorkspaceIds: moved.fromOwners.map(owner => owner.id),
+        restoredCheckpoint,
+      }
+      next.updatedAt = switchAt
+    })
+    return {
+      action: 'switched', sessionId: targetSessionId, worktreePath: afterTarget.worktreePath,
+      branch: target.branch, head: afterTarget.head, candidate: targetCandidate,
+      workspaceId: moved.workspaceId, acquired: claimed.granted, restoredCheckpoint,
+      execution: updated, verify: makeVerify(moved.workspaceId),
+    }
+  })
 }

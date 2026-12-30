@@ -219,3 +219,322 @@ test('a parent plan roots the iteration group; children join by trusted parentKe
   assert.equal(rows2.get(`${KEY}#30`).iteration, `${KEY}#30`)
   assert.equal(rows2.get('github.com/other/service-alpha#30').iteration, null)
 })
+test('userTodos includes only real user-decidable items, never fabricates impact/advice, and isolates spaces', () => {
+  const waitingExec = heldExecution({
+    issueKey: `${KEY}#21`, number: 21, sessionId: 'sess-21', status: 'waiting-input',
+    waitReason: '确认是否启用灰度开关',
+    seats: [{ id: 's-21', slotId: 'slot-1', status: 'held', acquiredAt: '2026-12-22T02:00:00.000Z', releasedAt: null, releaseReason: null, releaseCount: 0 }],
+  })
+  const blockedExec = {
+    ...heldExecution({
+      issueKey: `${KEY}#22`, number: 22, sessionId: 'sess-22', status: 'active',
+      autoResendBlocked: true,
+      seats: [{ id: 's-22', slotId: 'slot-2', status: 'released', acquiredAt: '2026-12-22T01:00:00.000Z', releasedAt: '2026-12-22T01:30:00.000Z', releaseReason: 'rejected', releaseCount: 1 }],
+      deliveries: [{ id: 'd-22', status: 'rejected' }],
+    }),
+  }
+  const board = buildBoardSnapshot({
+    intakes: [
+      intake({ id: 'i-21', spaceId: 'space-a', number: 21, title: '灰度开关', mainSessionId: 'sess-mgr', startIntent: { requested: true, requestedAt: '2026-12-22T01:00:00.000Z', sessionId: 'sess-mgr', model: null } }),
+      intake({ id: 'i-22', spaceId: 'space-a', number: 22, title: '普通技术阻塞', mainSessionId: 'sess-mgr', startIntent: { requested: true, requestedAt: '2026-12-22T01:00:00.000Z', sessionId: 'sess-mgr', model: null } }),
+      intake({ id: 'i-23', spaceId: 'space-a', number: 23, title: '未开工', mainSessionId: 'sess-mgr' }),
+      intake({ id: 'i-24', spaceId: 'space-a', number: 24, title: '契约分歧越权', mainSessionId: 'sess-mgr' }),
+      intake({ id: 'i-25', spaceId: 'space-a', number: 25, title: '原生审批', mainSessionId: 'sess-mgr' }),
+      intake({ id: 'i-26', spaceId: 'space-b', number: 21, title: '异空间同号', mainSessionId: 'sess-mgr-b' }),
+    ],
+    executions: [waitingExec, blockedExec],
+    pendingItems: [
+      {
+        id: 'exchange/space-a/ex-1/user-decision',
+        spaceId: 'space-a',
+        issueKey: `${KEY}#24`,
+        type: 'contract-dispute-awaiting-user',
+        major: { change: '契约分歧待用户决定：API 字段（a → b）' },
+        sessionId: 'sess-dispute',
+      },
+      {
+        id: 'approval/space-a/25',
+        spaceId: 'space-a',
+        issueKey: `${KEY}#25`,
+        type: 'native-approval',
+        nativeApproval: true,
+        question: '确认执行数据库迁移',
+        impact: '会锁定用户表约 20 秒',
+        recommendation: '低峰期执行',
+        sessionId: 'sess-approve',
+      },
+      { id: 'tech-1', spaceId: 'space-a', issueKey: `${KEY}#22`, type: 'delivery-rejected', major: { change: '投递拒绝' } },
+      { id: 'tech-2', spaceId: 'space-a', issueKey: `${KEY}#22`, type: 'delivery-unknown', major: { change: '回执未知' } },
+      { id: 'tech-3', spaceId: 'space-a', issueKey: `${KEY}#22`, type: 'auto-resend-blocked', major: { change: '自动重发拦截' } },
+      { id: 'tech-4', spaceId: 'space-a', issueKey: `${KEY}#23`, type: 'contract-dispute-awaiting-team', major: { change: '团队协商中' } },
+      { id: 'other-space', spaceId: 'space-other', issueKey: `${KEY}#23`, type: 'business-choice-awaiting-user', question: '异空间问题' },
+      { id: 'dup-24', spaceId: 'space-a', issueKey: `${KEY}#24`, type: 'business-choice-awaiting-user', question: '同单重复待决' },
+    ],
+    reviews: [
+      { id: 'rv-22', spaceId: 'space-a', issueKey: `${KEY}#22`, status: 'changes-requested', rounds: [{ round: 2, verdict: 'request-changes' }] },
+      { id: 'rv-other-space', spaceId: 'space-other', issueKey: `${KEY}#21`, status: 'passed', rounds: [{ round: 1, verdict: 'pass' }] },
+    ],
+    nowMs: NOW,
+  })
+  assert.deepEqual(board.userTodos.map(item => `${item.spaceId}#${item.number}`), ['space-a#24', 'space-a#25', 'space-a#21'])
+  assert.equal(board.todoSummary.userTodoCount, 3)
+  assert.equal(board.metrics.pending, 6)
+  const todo21 = board.userTodos.find(item => item.key === `${KEY}#21` && item.spaceId === 'space-a')
+  assert.equal(todo21.classification, 'user-question')
+  assert.equal(todo21.reason, '确认是否启用灰度开关')
+  assert.equal(todo21.impact, null, 'missing impact stays null, never fabricated')
+  assert.equal(todo21.recommendation, null, 'missing recommendation stays null, never fabricated')
+  assert.equal(todo21.sessionId, 'sess-21')
+  assert.equal(todo21.manager.sessionId, 'sess-mgr')
+  assert.equal(todo21.review, null, 'review from another space never attaches')
+  const todo24 = board.userTodos.find(item => item.key === `${KEY}#24`)
+  assert.equal(todo24.classification, 'business-choice')
+  assert.equal(todo24.source, 'inbox-pending')
+  assert.equal(todo24.impact, null, 'missing impact on inbox pending stays null')
+  assert.equal(todo24.recommendation, null, 'missing recommendation on inbox pending stays null')
+  const todo25 = board.userTodos.find(item => item.key === `${KEY}#25`)
+  assert.equal(todo25.classification, 'native-approval')
+  assert.equal(todo25.impact, '会锁定用户表约 20 秒')
+  assert.equal(todo25.recommendation, '低峰期执行')
+  assert.ok(!board.userTodos.some(item => item.number === 22))
+  assert.ok(!board.userTodos.some(item => item.number === 23))
+  assert.ok(!board.userTodos.some(item => item.spaceId === 'space-b'))
+  const row22 = board.rows.find(r => r.key === `${KEY}#22` && r.spaceId === 'space-a')
+  assert.equal(row22.review.id, 'rv-22')
+  assert.equal(row22.review.status, 'changes-requested')
+  assert.equal(row22.review.round, 2)
+  assert.equal(row22.review.verdict, 'request-changes')
+})
+
+test('resource queues suppress automatic waits without hiding independent decisions', () => {
+  const wait = { active: true, kind: 'resource', requestId: 'rq', resourceIds: ['android:device'] }
+  const participant = { spaceId: 'space-a', issueKey: `${KEY}#18`, assignments: [
+    { assignmentId: 'a', status: 'active', waitState: 'waiting', resourceWait: wait },
+  ] }
+  const board = (execution, participations = [], pendingItems = []) => buildBoardSnapshot({
+    intakes: [intake()], executions: [heldExecution(execution)], participations, pendingItems, nowMs: NOW,
+  })
+  const queued = board({ status: 'waiting-input', safeWait: wait })
+  assert.equal(queued.todoSummary.suppressed.deviceQueue, 1)
+  assert.equal(queued.userTodos.length, 0)
+  assert.equal(board({}, [participant]).rows[0].suppressionReason, 'device-queue')
+  assert.equal(board({}, [{ ...participant, spaceId: 'other' }]).todoSummary.suppressed.deviceQueue, 0)
+  assert.equal(board({ status: 'waiting-input', safeWait: { ...wait, active: false } }).userTodos.length, 1)
+  assert.equal(board({ status: 'waiting-input' }, [participant]).userTodos.length, 1)
+  const decision = { id: 'ask', spaceId: 'space-a', issueKey: `${KEY}#18`, type: 'business-choice-awaiting-user', question: '发布范围？' }
+  assert.equal(board({}, [participant], [decision]).userTodos.length, 1)
+})
+
+test('userTodos denoises queued, device-queued, internal rework and explicitly deferred items', () => {
+  const deviceExec = heldExecution({
+    issueKey: `${KEY}#31`, number: 31, sessionId: 'sess-31', status: 'waiting-device',
+    deviceQueue: { waiting: true, device: 'iphone-16' },
+  })
+  const reworkExec = heldExecution({
+    issueKey: `${KEY}#32`, number: 32, sessionId: 'sess-32', status: 'active',
+    internalRework: true, autoResendBlocked: true,
+    seats: [{ id: 's-32', slotId: 'slot-1', status: 'released', acquiredAt: '2026-12-22T01:00:00.000Z', releasedAt: '2026-12-22T01:30:00.000Z', releaseReason: 'rework', releaseCount: 1 }],
+  })
+  const deferredExec = heldExecution({
+    issueKey: `${KEY}#33`, number: 33, sessionId: 'sess-33', status: 'waiting-input',
+  })
+  const realWaitExec = heldExecution({
+    issueKey: `${KEY}#34`, number: 34, sessionId: 'sess-34', status: 'waiting-input',
+    waitReason: '确认测试范围',
+  })
+  const board = buildBoardSnapshot({
+    intakes: [
+      intake({ id: 'i-30', number: 30, title: '普通排队', startIntent: { requested: true, requestedAt: '2026-12-22T01:00:00.000Z', sessionId: 's', model: null }, queue: { ready: true, blockers: [] } }),
+      intake({ id: 'i-31', number: 31, title: '等待真机', startIntent: { requested: true, requestedAt: '2026-12-22T01:00:00.000Z', sessionId: 's', model: null }, queue: { ready: true, resource: 'device', hold: 'waiting-device', blockers: [] } }),
+      intake({ id: 'i-32', number: 32, title: '内部返工', startIntent: { requested: true, requestedAt: '2026-12-22T01:00:00.000Z', sessionId: 's', model: null }, queue: { ready: true, rework: true, blockers: [] } }),
+      intake({ id: 'i-33', number: 33, title: '明确暂缓', hold: { active: true, reason: '等待下周发版窗口' }, startIntent: { requested: true, requestedAt: '2026-12-22T01:00:00.000Z', sessionId: 's', model: null } }),
+      intake({ id: 'i-34', number: 34, title: '需要处理', mainSessionId: 'sess-mgr', startIntent: { requested: true, requestedAt: '2026-12-22T01:00:00.000Z', sessionId: 'sess-mgr', model: null } }),
+      intake({ id: 'i-35', number: 35, title: '仅已接管未开工', mainSessionId: 'sess-mgr' }),
+    ],
+    executions: [deviceExec, reworkExec, deferredExec, realWaitExec],
+    pendingItems: [
+      { id: 'def-33', spaceId: 'space-a', issueKey: `${KEY}#33`, type: 'business-choice-awaiting-user', question: '暂缓中的业务问题' },
+    ],
+    nowMs: NOW,
+  })
+  assert.deepEqual(board.userTodos.map(item => item.number), [34])
+  assert.equal(board.todoSummary.userTodoCount, 1)
+  assert.deepEqual(board.todoSummary.suppressed, {
+    deferred: 1,
+    deviceQueue: 1,
+    internalRework: 1,
+    queued: 1,
+  })
+  assert.equal(board.todoSummary.suppressedTotal, 4)
+  const byNum = new Map(board.rows.map(row => [row.number, row]))
+  assert.equal(byNum.get(31).actionable, false)
+  assert.equal(byNum.get(31).suppressionReason, 'device-queue')
+  assert.equal(byNum.get(32).actionable, false)
+  assert.equal(byNum.get(32).suppressionReason, 'internal-rework')
+  assert.equal(byNum.get(33).actionable, false)
+  assert.equal(byNum.get(33).suppressionReason, 'deferred')
+  assert.equal(byNum.get(35).actionable, true, 'existing row actionable contract preserved for taken-over')
+})
+
+test('row and todo controls enforce authorization for pause and continue honestly', () => {
+  const pausedExec = heldExecution({
+    issueKey: `${KEY}#41`, number: 41, sessionId: 'sess-41', status: 'settled',
+    manualGate: { active: true, reason: 'stopped', untilSeq: 1, updatedAt: '2026-12-22T02:00:00.000Z' },
+    seats: [{ id: 's-41', slotId: 'slot-1', status: 'released', acquiredAt: '2026-12-22T01:00:00.000Z', releasedAt: '2026-12-22T02:00:00.000Z', releaseReason: 'stopped', releaseCount: 1 }],
+  })
+  const runningExec = heldExecution({
+    issueKey: `${KEY}#42`, number: 42, sessionId: 'sess-42', status: 'active',
+  })
+  const boardAllowed = buildBoardSnapshot({
+    intakes: [
+      intake({ id: 'i-41', number: 41, title: '已暂停可继续', startIntent: { requested: true, requestedAt: '2026-12-22T01:00:00.000Z', sessionId: 's', model: null } }),
+      intake({ id: 'i-42', number: 42, title: '运行中可暂停', startIntent: { requested: true, requestedAt: '2026-12-22T01:00:00.000Z', sessionId: 's', model: null } }),
+      intake({ id: 'i-43', number: 43, title: '暂缓不可继续', hold: { active: true, reason: '暂缓' }, startIntent: { requested: true, requestedAt: '2026-12-22T01:00:00.000Z', sessionId: 's', model: null } }),
+    ],
+    executions: [
+      pausedExec,
+      runningExec,
+      { ...pausedExec, id: 'e-43', issueKey: `${KEY}#43`, number: 43, sessionId: 'sess-43' },
+    ],
+    canActSpace: spaceId => spaceId !== 'space-paused',
+    nowMs: NOW,
+  })
+  const r41 = boardAllowed.rows.find(r => r.number === 41)
+  const r42 = boardAllowed.rows.find(r => r.number === 42)
+  const r43 = boardAllowed.rows.find(r => r.number === 43)
+  assert.equal(r41.controls.continue.allowed, true)
+  assert.equal(r41.controls.stop.allowed, false)
+  assert.equal(r42.controls.stop.allowed, true)
+  assert.equal(r42.controls.continue.allowed, false)
+  assert.equal(r43.controls.continue.allowed, false)
+  assert.ok(r43.controls.continue.reason.includes('暂缓'))
+
+  const boardSpacePaused = buildBoardSnapshot({
+    intakes: [intake({ id: 'i-41', spaceId: 'space-paused', number: 41, title: '空间已暂停', startIntent: { requested: true, requestedAt: '2026-12-22T01:00:00.000Z', sessionId: 's', model: null } })],
+    executions: [{ ...pausedExec, spaceId: 'space-paused' }],
+    canActSpace: () => false,
+    nowMs: NOW,
+  })
+  assert.equal(boardSpacePaused.rows[0].controls.continue.allowed, false)
+  assert.ok(boardSpacePaused.rows[0].controls.continue.reason.includes('暂停'))
+})
+
+test('board distinguishes runtime state from document declarations, exposes countBasis, and isolates participant/work-record data by space', () => {
+  const snap = buildBoardSnapshot({
+    intakes: [intake({
+      id: 'i-273',
+      spaceId: 'sp-a',
+      number: 273,
+      title: '看板工单',
+      bodyExcerpt: '## 验收标准\n- [x] 步骤 A\n- [x] 步骤 B\n- [ ] 步骤 C\n',
+      plan: { generatedAt: '2026-12-22T01:00:00.000Z', items: [{ key: `${KEY}#273`, repoKey: KEY, number: 273, included: true, executableScope: 'ready' }] },
+    })],
+    executions: [heldExecution({ issueKey: `${KEY}#273`, number: 273, spaceId: 'sp-a', sessionId: 'exec-1' })],
+    sessionStates: new Map([['exec-1', { status: 'running', model: 'm-exec' }], ['part-1', { status: 'running', model: 'm-part' }]]),
+    participations: [
+      {
+        issueKey: `${KEY}#273`, spaceId: 'sp-a', primaryExecutorSessionId: 'exec-1',
+        assignments: [
+          { assignmentId: 'a1', kind: 'participant', sessionId: 'part-1', label: '联调', stepIds: ['s1'], status: 'assigned', delivery: { status: 'delivered' }, lastReport: null },
+          { assignmentId: 'a2', kind: 'participant', sessionId: 'part-2', label: '未知投递', stepIds: ['s2'], status: 'dispatch-unknown', delivery: { status: 'delivery-unknown' }, lastReport: null },
+          { assignmentId: 'a3', kind: 'temporary_helper', sessionId: null, label: '临时检索', stepIds: ['s3'], status: 'assigned', delivery: { status: 'lead-managed' }, lastReport: null },
+        ],
+      },
+      {
+        issueKey: `${KEY}#273`, spaceId: 'sp-other', primaryExecutorSessionId: 'exec-other',
+        assignments: [
+          { assignmentId: 'other-1', kind: 'participant', sessionId: 'part-other', label: '他空间', stepIds: ['sx'], status: 'assigned', delivery: { status: 'delivered' }, lastReport: null },
+        ],
+      },
+    ],
+    workRecords: [
+      { workKey: 'wr-1', issueKey: `${KEY}#273`, spaceId: 'sp-a', status: 'verified', nextSteps: ['补齐真机证据'], updatedAt: '2026-12-22T02:00:00.000Z' },
+      { workKey: 'wr-2', issueKey: `${KEY}#273`, spaceId: 'sp-other', status: 'verified', nextSteps: ['OTHER_SPACE_STEP'], updatedAt: '2026-12-22T03:00:00.000Z' },
+    ],
+    nowMs: NOW,
+  })
+  const row = snap.rows[0]
+  assert.equal(row.document.checklist.checkedCount, 2)
+  assert.equal(row.document.checklist.totalCount, 3)
+  assert.equal(row.document.checklist.source, 'document-declaration')
+  assert.equal(row.document.checklist.representsCompletion, false)
+  assert.equal(row.participation.formalTotal, 2)
+  assert.equal(row.participation.activeLive, 1, 'only live running formal participant counts as activeLive; dispatch-unknown never assumed running')
+  assert.equal(row.participation.dispatchUnknown, 1)
+  assert.equal(row.participation.temporaryHelpers, 1)
+  assert.ok(!row.participation.participants.some(p => p.sessionId === 'part-other'))
+  assert.ok(row.nextSteps.some(s => s.text === '补齐真机证据' && s.source === 'work-record'))
+  assert.ok(row.nextSteps.some(s => s.source === 'participation' && s.text.includes('s1')))
+  assert.ok(snap.countBasis && snap.countBasis.progress && snap.countBasis.checklist)
+})
+
+test('occupancy fallback reuses formal participants and device holds with global deduplication, unknown fail-closed, and snapshot priority', () => {
+  const visibleSpace = { id: 'sp-a', name: 'Alpha', multiRepoMode: false }
+  const execVisible = heldExecution({ spaceId: 'sp-a', sessionId: 'sess-shared' })
+  const execHidden = heldExecution({ id: 'exec-h', spaceId: 'sp-hidden', repoKey: 'github.com/acme/secret', number: 99, issueKey: 'github.com/acme/secret#99', sessionId: 'sess-hidden-exec', seats: [{ id: 's-h', slotId: 'slot-h', status: 'held', acquiredAt: '2026-12-22T02:00:00.000Z', releasedAt: null, releaseReason: null, releaseCount: 0 }] })
+  const seatParticipations = [
+    {
+      issueKey: 'github.com/acme/service-alpha#18', spaceId: 'sp-a',
+      assignments: [
+        { assignmentId: 'pa-dup', kind: 'participant', sessionId: 'sess-shared', status: 'assigned' },
+        { assignmentId: 'pa-dev', kind: 'participant', sessionId: 'sess-dev-a', status: 'reported' },
+      ],
+    },
+    {
+      issueKey: 'github.com/acme/secret#99', spaceId: 'sp-hidden',
+      assignments: [
+        { assignmentId: 'pa-h-act', kind: 'participant', sessionId: 'sess-hidden-part', status: 'assigned' },
+        { assignmentId: 'pa-h-unk', kind: 'participant', sessionId: 'sess-hidden-unk', status: 'reported', resourceWakeReceipts: { 'hive-resource-x': { status: 'unknown' } } },
+        { assignmentId: 'pa-helper', kind: 'temporary_helper', sessionId: 'sess-helper', status: 'assigned' },
+      ],
+    },
+  ]
+  const resourceStore = {
+    listActive: () => [
+      { status: 'held', holdState: 'manual-hold', spaceId: 'sp-a', issueKey: 'github.com/acme/service-alpha#18', sessionId: 'sess-dev-a', ownerKind: 'participant', assignmentId: 'pa-dev', resourceIds: ['android:secret-dev'] },
+    ],
+  }
+  const fallback = buildBoardSnapshot({
+    spaces: [visibleSpace],
+    intakes: [intake({ spaceId: 'sp-a' })],
+    executions: [execVisible],
+    seatExecutions: [execVisible, execHidden],
+    seatParticipations,
+    exclusiveResourceStore: resourceStore,
+    capacitySnapshot: null,
+    nowMs: NOW,
+  })
+  // Unique sessions: sess-shared (dedup exec+part), sess-dev-a (manual-hold), sess-hidden-exec, sess-hidden-part, sess-hidden-unk => 5
+  assert.equal(fallback.metrics.occupancy.source, 'seats')
+  assert.equal(fallback.metrics.occupancy.occupied, 5)
+  assert.equal(fallback.metrics.occupancy.capacity, null)
+  assert.equal(fallback.rows.length, 1)
+  assert.doesNotMatch(JSON.stringify(fallback), /sp-hidden|sess-hidden|secret-dev|acme\/secret/)
+
+  // Unreadable resource store fails closed to unknown (never reports held seats as free).
+  const unreadable = buildBoardSnapshot({
+    spaces: [visibleSpace],
+    intakes: [intake({ spaceId: 'sp-a' })],
+    executions: [execVisible],
+    seatExecutions: [execVisible, execHidden],
+    seatParticipations,
+    exclusiveResourceStore: { listActive() { throw new Error('disk unreadable') } },
+    capacitySnapshot: null,
+    nowMs: NOW,
+  })
+  assert.equal(unreadable.metrics.occupancy.source, 'unknown')
+  assert.equal(unreadable.metrics.occupancy.occupied, null)
+
+  // Valid capacity snapshot always takes priority over seat fallback.
+  const preferred = buildBoardSnapshot({
+    spaces: [visibleSpace],
+    intakes: [intake({ spaceId: 'sp-a' })],
+    executions: [execVisible],
+    seatExecutions: [execVisible, execHidden],
+    seatParticipations,
+    exclusiveResourceStore: { listActive() { throw new Error('must not be called') } },
+    capacitySnapshot: { capacity: 8, occupied: 2, paused: true },
+    nowMs: NOW,
+  })
+  assert.deepEqual(preferred.metrics.occupancy, { occupied: 2, capacity: 8, paused: true, source: 'capacity' })
+})

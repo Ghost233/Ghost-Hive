@@ -11,10 +11,12 @@ import { execFileSync } from 'node:child_process'
 import { reconcileIssueExecution, recoverIssueExecution } from './recovery.js'
 import { dispatchIssueExecution, executionGate, syncExecution, readSessionEvents, summarizeTurns, summarizeDelivery } from './execution.js'
 import { prepareRepairReuse } from './reuse/executor-reuse.js'
-import { openCapacityBackfill } from './scheduler.js'
+import { openCapacityBackfill, recordHasUnknownDelivery, releasesSeat } from './scheduler.js'
 import { evaluateOwnerArrangement, arrangementHoldOfEntry } from './owner/arrangement.js'
+import { isSummaryIntake } from './owner/convert.js'
+import { isNoWorktreeMode, WorktreePreparationError } from './worktree.js'
 import { openCapacitySettings } from './capacity-settings.js'
-import { heldFromExecutions, planCapacity, DEFAULT_CAPACITY } from './capacity.js'
+import { heldFromExecutions, uniqueHeldLeases, planCapacity, DEFAULT_CAPACITY } from './capacity.js'
 import { spaceLifecycleOf } from './lifecycle.js'
 import { parseAcceptanceItems, withOwningPlan, planResume, resumeDispatchMetadata, planManualGate, summarizeUserTurns, boardContinueAutomaticIds, dependencyPlanStateOf, dependencyWaitStampOf, sameDependencyWaitPlan } from './resume-guidance.js'
 import { readGitHubIssue, readGitHubSubIssuesPage } from './github-issue.js'
@@ -24,6 +26,10 @@ import { createReviewAutoFix } from './review/auto-fix.js'
 import { createPostDeliveryRepairBackfill } from './integration/post-delivery-repair.js'
 import { createReviewAutoRereview } from './review/auto-rereview.js'
 import { planHandoffRecall, recallDelivered, recallBlocked, recallResolved, shouldResolveRecallState, HANDOFF_RECALL_KIND } from './supervision/handoff.js'
+import { evaluateIssuePlanContinuation, isPlanWaitConditionChanged, mergePlanContinuationReceipt, PLAN_WAIT_KIND } from './supervision/plan-continuation.js'
+import { ExclusiveResourceError, RESOURCE_WAIT_KIND, hasParticipantResourceHold, hasUnknownResourceWakeReceipt, normalizeResourceId, normalizeResourceIds } from './exclusive-resources.js'
+import { reconcileExclusiveResourceHolds } from './exclusive-resource-recovery.js'
+import { findRequestEvidence } from './routing/index.js'
 import { beginOfflineWork, reconcileReconnect, reconcileOutcome, readWorktreeFacts, receiptsFromExecution, isGithubUnavailable } from './offline.js'
 import { readyQueueSources } from './ready-queue.js'
 import { confirmationHoldOfRecord } from './coordinate.js'
@@ -31,6 +37,8 @@ import { verifyStartAuthorization, reissueBatchStartAuthorization } from './batc
 import { createInFlightAuthorizationStop, authorizationStopBlocks } from './start/in-flight-stop.js'
 import { createMessageChannel } from './messages/channel.js'
 import { resolveStandaloneBinding, assertStandaloneScene, assertStandaloneSceneSync } from './standalone/scene.js'
+import { assertTargetMatches, isNoWorktreeExecution, normalizeVerificationTarget, resolveNoWorktreeWorkspace } from './no-worktree.js'
+import { verifyCandidateStateForRecovery } from './candidate-artifact.js'
 
 export function nativeDispatchBlock(state) {
   if (!state || typeof state.running !== 'boolean' || !Array.isArray(state.queue)) return 'session-unrecoverable'
@@ -50,15 +58,21 @@ export function nativeDispatchBlock(state) {
  * dispatchIssueExecution releases exactly this round's held seat (never an
  * already-accepted session's) and the prompt is never written.
  */
-export function createCapacityGate({ settings, executionStore }) {
+export function createCapacityGate({ settings, executionStore, participationsOf = null, isSessionWaiting = null, isExcludedSession = null, isParticipantHeld = null }) {
   return async function capacityGate(record) {
     if (settings.paused()) {
       return { proceed: false, reason: 'paused-after-reserve', evidence: { paused: true, seatId: record?.seats?.at(-1)?.id ?? null } }
     }
     const limit = settings.effectiveCapacity()
-    const held = heldFromExecutions(executionStore.list()).length
-    if (held > limit) {
-      return { proceed: false, reason: 'capacity-reduced-after-reserve', evidence: { held, limit, seatId: record?.seats?.at(-1)?.id ?? null } }
+    const participations = typeof participationsOf === 'function' ? participationsOf() : []
+    const leases = heldFromExecutions(executionStore.list(), { participations, isSessionWaiting, isExcludedSession, isParticipantHeld })
+    const held = leases.length
+    const sessionId = typeof record?.sessionId === 'string' && record.sessionId.trim() !== '' ? record.sessionId.trim() : null
+    const issueKey = typeof record?.issueKey === 'string' && record.issueKey.trim() !== '' ? record.issueKey.trim() : null
+    const alreadyCounted = leases.some(lease => (sessionId && lease.sessionId === sessionId) || (!sessionId && issueKey && lease.issueKey === issueKey))
+    const projected = alreadyCounted ? held : held + 1
+    if (projected > limit) {
+      return { proceed: false, reason: 'capacity-reduced-after-reserve', evidence: { held, projected, limit, seatId: record?.seats?.at(-1)?.id ?? null } }
     }
     return { proceed: true }
   }
@@ -155,7 +169,7 @@ export function createCapacityService(ctx, deps, config = {}) {
   const sources = readyQueueSources(deps.store, intakeStore)
   const { isBusinessCandidate, handoffOf } = sources
 
-  const nativeServices = deps.nativeServices ?? (() => ({ sessionController: ctx.get('sessionController'), agents: ctx.get('agents'), subagents: ctx.get('subagents'), jobs: ctx.get('jobs') }))
+  const nativeServices = deps.nativeServices ?? (() => ({ sessionController: getSvc('sessionController'), agents: getSvc('agents'), subagents: getSvc('subagents'), jobs: getSvc('jobs') }))
   const executionStore = config.capacityExecutionStore ?? deps.executionStore
   // #144 built-in formal-dispatch message channel: present without any user
   // automation rule; uses the execution delivery ledger as the only receipt.
@@ -188,9 +202,103 @@ export function createCapacityService(ctx, deps, config = {}) {
         }
       : null
   const reviewStore = config.capacityReviewStore ?? deps.reviewStore ?? null
-  const capacityGate = settings ? createCapacityGate({ settings, executionStore }) : null
+  const adjudicationStore = config.capacityAdjudicationStore ?? config.adjudicateStore ?? deps.adjudicationStore ?? deps.adjudicateStore ?? null
+  const participationStore = config.capacityParticipationStore ?? deps.participationStore ?? null
+  const exclusiveResourceStore = config.exclusiveResourceStore ?? deps.exclusiveResourceStore ?? null
+  const sessionsService = config.sessions ?? deps.sessions ?? null
+  const participationsOf = () => (typeof participationStore?.listIssues === 'function' ? participationStore.listIssues() : [])
+  const isSessionWaiting = (sessionId, record, issueKey) => {
+    if (hasUnknownResourceWakeReceipt(record)) return false
+    let resources = []
+    try {
+      resources = exclusiveResourceStore?.listActive?.() ?? []
+    } catch {
+      return false
+    }
+    const ownResources = resources.filter(entry => entry.sessionId === sessionId)
+    if (ownResources.some(entry => entry.status === 'held')) return false
+    if (ownResources.some(entry => entry.status === 'waiting' && entry.issueKey === issueKey
+      && (record.assignmentId ? entry.assignmentId === record.assignmentId : entry.ownerKind !== 'participant'))) return true
+    const svc = sessionsService ?? getSvc('sessions')
+    const live = typeof svc?.get === 'function' ? svc.get(sessionId) : null
+    if (!live || typeof live !== 'object') return false
+    if (live.running === true) return false
+    return live.archived === true || live.closed === true || live.sleeping === true || live.dormant === true
+      || live.status === 'sleeping' || live.status === 'dormant' || live.status === 'waiting'
+  }
+  const isExcludedSession = (sessionId) =>
+    reviewStore?.hasSession?.(sessionId) === true || adjudicationStore?.hasSession?.(sessionId) === true
+  const isParticipantHeld = (assignment, issueRecord) =>
+    hasParticipantResourceHold(assignment, {
+      exclusiveResourceStore,
+      issueKey: issueRecord?.issueKey ?? null,
+      spaceId: issueRecord?.spaceId ?? null,
+    })
+  const currentHeldLeases = (reservations = []) => [
+    ...heldFromExecutions(executionStore.list(), { participations: participationsOf(), isSessionWaiting, isExcludedSession, isParticipantHeld }),
+    ...(Array.isArray(reservations) ? reservations : []),
+  ]
+  const capacityGate = settings ? createCapacityGate({ settings, executionStore, participationsOf, isSessionWaiting, isExcludedSession, isParticipantHeld }) : null
   const offlineStore = config.offlineStore ?? deps.offlineStore ?? null
   const arrangementStore = config.capacityArrangementStore ?? deps.arrangementStore ?? deps.ownerArrangementStore ?? null
+
+  function arrangedSharedDeliveryOf(intake, spaceId, execution = null) {
+    const noWorktree = isNoWorktreeMode(intake)
+      || (intake?.worktreeMode !== 'worktree' && execution?.worktreeMode === 'no-worktree')
+    if (!arrangementStore || typeof arrangementStore.findByTicket !== 'function') {
+      return { ticket: null, sharedDelivery: null, noWorktree }
+    }
+    const issueKey = `${intake.repoKey}#${intake.number}`
+    const arrangement = arrangementStore.findByTicket(issueKey)
+    if (!arrangement || arrangement.spaceId !== spaceId || arrangement.repoKey !== intake.repoKey) {
+      return { ticket: null, sharedDelivery: null, noWorktree }
+    }
+    const ticket = arrangement.tickets?.find(item => item.key === issueKey) ?? null
+    return {
+      ticket,
+      sharedDelivery: ticket?.sharedDelivery ?? null,
+      noWorktree: noWorktree || ticket?.noWorktree === true,
+    }
+  }
+
+  function sharedWriterHoldOf({ entry, record, arranged }) {
+    if (arranged.sharedDelivery && arranged.noWorktree) {
+      return {
+        reason: 'shared-worktree-noworktree-conflict',
+        code: 'SHARED_WORKTREE_NOWORKTREE_CONFLICT',
+        detail: 'noWorktree 模式与共享工作树互斥，暂不派发。',
+      }
+    }
+    const shared = arranged.sharedDelivery
+    if (!shared || shared.mode !== 'serial') return null
+    const worktreeStore = deps.worktreeStore
+    if (!worktreeStore || typeof worktreeStore.getWriter !== 'function') return null
+    const spaceId = record.spaceId
+    const target = shared.fromIssue !== undefined && shared.fromIssue !== null
+      ? worktreeStore.getByIssue?.(record.repoKey, shared.fromIssue) ?? null
+      : (shared.key && typeof worktreeStore.listByDelivery === 'function'
+        ? worktreeStore.listByDelivery(spaceId, shared.key).find(item => item.repoKey === record.repoKey) ?? null
+        : null)
+    if (!target) {
+      if (shared.fromIssue !== undefined && shared.fromIssue !== null && entry.number !== shared.fromIssue) {
+        return {
+          reason: 'waiting-shared-target',
+          code: 'SHARED_WORKTREE_TARGET_MISSING',
+          detail: `等待共享来源工单 ${record.repoKey}#${shared.fromIssue} 创建工作树后串行接续。`,
+        }
+      }
+      return null
+    }
+    const writer = worktreeStore.getWriter(target.id)
+    if (writer && writer.issueKey !== entry.key) {
+      return {
+        reason: 'shared-worktree-writer-busy',
+        code: 'SHARED_WORKTREE_WRITER_CONFLICT',
+        detail: `共享工作树当前由 ${writer.issueKey} 持有写入锁，等待释放后串行接续。`,
+      }
+    }
+    return null
+  }
   const reworkStore = config.capacityReworkStore ?? deps.reworkStore ?? null
   const readIssue = typeof config.capacityReadIssue === 'function' ? config.capacityReadIssue : readGitHubIssue
   const expansionReadIssue = config.capacityExpansionReadIssue ?? config.capacityReadIssue ?? readGitHubIssue
@@ -238,6 +346,7 @@ export function createCapacityService(ctx, deps, config = {}) {
     }
     if (!verifiedRepair && intake.issueState === 'CLOSED') return 'issue-closed'
     if (intake.scope?.state === 'cancelled') return 'scope-cancelled'
+    if (isSummaryIntake(intake)) return 'summary-only'
     if (intake.hold?.active === true || intake.queue?.hold) return 'start-held'
     return null
   }
@@ -299,6 +408,24 @@ export function createCapacityService(ctx, deps, config = {}) {
     if (!followUpEvidenceOf) return null
     try { return followUpEvidenceOf(intakeRecord, executionRecord, currentHead, ci) ?? null } catch { return null }
   }
+  // #253: read-only #250 unique issue plan snapshots keyed by execution ID.
+  // Durable hibernation (safeWait.kind='plan') and dispatch receipts
+  // (planContinuation / deliveries) live in executionStore across restarts.
+  const planSnapshots = new Map()
+  const explicitReadIssuePlan = typeof config.capacityReadIssuePlan === 'function'
+  const readIssuePlanOf = explicitReadIssuePlan ? config.capacityReadIssuePlan : (typeof deps.readIssuePlan === 'function' ? deps.readIssuePlan : null)
+  function activeParticipationOf(issueKey) {
+    if (typeof participationStore?.getIssue !== 'function' || !issueKey) return null
+    const entry = participationStore.getIssue(issueKey)
+    if (!entry || !Array.isArray(entry.assignments)) return null
+    return entry.assignments.some(item => item && item.status !== 'cancelled') ? entry : null
+  }
+  async function readIssuePlanFor(space, intakeRecord, executionRecord) {
+    if (!readIssuePlanOf) return null
+    const snapshot = await readIssuePlanOf(space, intakeRecord, executionRecord)
+    if (executionRecord?.id && snapshot) planSnapshots.set(executionRecord.id, snapshot)
+    return snapshot ?? null
+  }
   const reviewOfIssue = (repoKey, number) => reviewStore?.getLatestByIssue?.(repoKey, number) ?? null
   const sameWaitContext = (wait, record) => wait.sessionId === record.sessionId
     && wait.worktreePath === record.worktreePath
@@ -307,11 +434,79 @@ export function createCapacityService(ctx, deps, config = {}) {
     .find(delivery => delivery?.status === 'observed' || delivery?.status === 'accepted') ?? null
 
 
+  function trackPlanWait(record, intakeRecord, issuePlan, { readOnly = false } = {}) {
+    if (!record?.id || typeof executionStore.update !== 'function') return record
+    if (record.safeWait && record.safeWait.kind !== PLAN_WAIT_KIND && !record.safeWait.consumedAt) return record
+    const commit = mutate => readOnly
+      ? (() => { const draft = structuredClone(record); mutate(draft); return draft })()
+      : executionStore.update(record.id, mutate)
+    const effective = withOwningPlan(intakeRecord, intakeStore)
+    const gateActive = record.manualGate?.active === true
+    const revoked = effective?.scope?.state === 'cancelled' || effective?.issueState === 'CLOSED'
+      || isSummaryIntake(effective) || Boolean(record?.convertedToSummary)
+      || effective?.hold?.active === true || Boolean(effective?.queue?.hold)
+    const wait = record.safeWait?.kind === PLAN_WAIT_KIND ? record.safeWait : null
+    if ((gateActive || revoked) && wait && !wait.consumedAt) {
+      return commit(next => { next.safeWait = null })
+    }
+    if (gateActive || revoked || !issuePlan || issuePlan.status === 'none') return record
+    const round = latestDeliveredRound(record)
+    const settledRound = round?.endKind === 'completed' && record.seats?.at(-1)?.status === 'released'
+    if (!settledRound) return record
+    const participation = activeParticipationOf(record.issueKey)
+    const evaluation = evaluateIssuePlanContinuation({
+      issuePlan, record, intake: effective, evidence: { headCommit: headCommitOf(record.worktreePath), ...(participation ? { participation } : {}) },
+    })
+    if (!evaluation.handled) return record
+    const nowIso = new Date().toISOString()
+    if (evaluation.state === 'completed' && wait && !wait.consumedAt) {
+      return commit(next => {
+        next.safeWait = { ...next.safeWait, active: false, resolvedAt: next.safeWait.resolvedAt ?? nowIso, consumedAt: nowIso, resolvedReason: 'plan-completed' }
+      })
+    }
+    if (evaluation.action === 'wait' && evaluation.safeWaitProposal) {
+      const proposal = evaluation.safeWaitProposal
+      const sameWait = wait && !wait.consumedAt && wait.active === true && sameWaitContext(wait, record)
+      if (sameWait) {
+        const unchanged = wait.planDigest === proposal.planDigest
+          && JSON.stringify(wait.blockers ?? []) === JSON.stringify(proposal.blockers ?? [])
+        if (unchanged) return record
+        return commit(next => {
+          next.safeWait = {
+            ...next.safeWait,
+            planDigest: proposal.planDigest,
+            commentUrl: proposal.commentUrl,
+            blockers: proposal.blockers,
+            blockedStepIds: proposal.blockedStepIds,
+            waitingStepIds: proposal.waitingStepIds,
+            inProgressStepIds: proposal.inProgressStepIds,
+          }
+        })
+      }
+      if (!wait || Boolean(wait.consumedAt) || (wait.active === false && wait.resolvedAt && !wait.consumedAt)) {
+        return commit(next => { next.safeWait = proposal })
+      }
+      return record
+    }
+    if (wait && !wait.consumedAt && wait.active === true && isPlanWaitConditionChanged(wait, evaluation)) {
+      return commit(next => {
+        next.safeWait = {
+          ...next.safeWait,
+          active: false,
+          resolvedAt: nowIso,
+          resolvedPlanDigest: evaluation.planDigest,
+          resolvedStepIds: evaluation.runnableSteps.map(step => step.id),
+        }
+      })
+    }
+    return record
+  }
+
   function trackDependencyWait(record, intakeRecord, { readOnly = false } = {}) {
     if (!record?.id || typeof executionStore.update !== 'function') return record
-    // #226: an unconsumed diagnosis wait has its own lifecycle (recovery/pause/cancel
-    // in diagnosis.js); dependency tracking must never overwrite or clear it.
-    if (record.safeWait?.kind === 'diagnosis' && !record.safeWait.consumedAt) return record
+    // #226 / #253 / #267: an unconsumed diagnosis, plan or resource wait has its own lifecycle;
+    // dependency tracking must never overwrite or clear it.
+    if ((record.safeWait?.kind === 'diagnosis' || record.safeWait?.kind === PLAN_WAIT_KIND || record.safeWait?.kind === RESOURCE_WAIT_KIND) && !record.safeWait.consumedAt) return record
     // A read-only screen (preview / settings / paused / disabled) computes the
     // same next wait state on a private copy and never touches the store or disk.
     const commit = mutate => readOnly
@@ -320,7 +515,7 @@ export function createCapacityService(ctx, deps, config = {}) {
     const effective = withOwningPlan(intakeRecord, intakeStore)
     const gateActive = record.manualGate?.active === true
     const revoked = effective?.scope?.state === 'cancelled' || effective?.issueState === 'CLOSED'
-      || effective?.hold?.active === true || Boolean(effective?.queue?.hold)
+      || isSummaryIntake(effective) || effective?.hold?.active === true || Boolean(effective?.queue?.hold)
     const wait = record.safeWait?.kind === 'dependency' ? record.safeWait : null
     if ((gateActive || revoked) && wait && !wait.consumedAt) {
       // #199: manual stop / cancel / closed scope always wins; a wait that was
@@ -389,6 +584,9 @@ export function createCapacityService(ctx, deps, config = {}) {
   }
 
   function screenResume(entry, intakeRecord, executionRecord, { readOnly = false } = {}) {
+    if (isSummaryIntake(intakeRecord)) {
+      return { action: 'skip', state: 'summary-only', reason: '工单已转为纯汇总，不再唤醒原执行者' }
+    }
     if (intakeRecord?.standalone) {
       // Synchronous pre-screen: reserve nothing unless the business workspace,
       // bound remote and registered worktree still verify for this standalone issue.
@@ -408,7 +606,12 @@ export function createCapacityService(ctx, deps, config = {}) {
     if (ci) evidence.ci = ci
     const followup = followUpEvidenceFor(intakeRecord, executionRecord, head, ci)
     if (followup) evidence.followup = followup
-    const record = trackDependencyWait(executionRecord, effectiveIntake, { readOnly: readOnly === true })
+    const issuePlan = planSnapshots.get(executionRecord.id)
+    if (issuePlan) evidence.issuePlan = issuePlan
+    let record = trackDependencyWait(executionRecord, effectiveIntake, { readOnly: readOnly === true })
+    if (issuePlan && issuePlan.status !== 'none') {
+      record = trackPlanWait(record, effectiveIntake, issuePlan, { readOnly: readOnly === true })
+    }
     const review = reviewOfIssue(intakeRecord.repoKey, intakeRecord.number)
     const base = planProgress(record, effectiveIntake, evidence, review)
     // While an independent review or a requested fix owns the issue, the generic
@@ -429,6 +632,7 @@ export function createCapacityService(ctx, deps, config = {}) {
     if (recall.action === 'resume') return recall
     return { ...recall, action: 'skip' }
   }
+  const resumeOf = typeof config.capacityResumeOverride === 'function' ? config.capacityResumeOverride : screenResume
 
   // Default fresh-evidence reader for the resume final verify. It only returns
   // when the evidence is complete and unambiguous: the native session state is
@@ -567,7 +771,18 @@ export function createCapacityService(ctx, deps, config = {}) {
     const listed = await n.sessionController.list({}, AbortSignal.timeout(5000))
     const row = (listed?.items ?? []).find(item => item.sessionId === record.sessionId)
     if (!row) throw skipResume('session-unrecoverable', '原生列表找不到原执行会话')
-    if (row.cwd !== undefined && row.cwd !== record.worktreePath) throw skipResume('workspace-mismatch', '会话工作目录与登记工作树不一致')
+    if (isNoWorktreeExecution(record)) {
+      let expectedDir = null
+      try {
+        const space = resolveSpaceOption(intake)
+        expectedDir = resolveNoWorktreeWorkspace({ space, intake, workspaceRegistry: getSvc('workspaceRegistry') }).workspacePath
+      } catch (error) {
+        throw skipResume('workspace-mismatch', '无工作树会话绑定工作区不可核实：' + String(error?.message ?? error).slice(0, 200))
+      }
+      if (row.cwd !== undefined && row.cwd !== expectedDir) throw skipResume('workspace-mismatch', '无工作树会话工作目录与绑定工作区不一致')
+    } else if (row.cwd !== undefined && row.cwd !== record.worktreePath) {
+      throw skipResume('workspace-mismatch', '会话工作目录与登记工作树不一致')
+    }
   }
 
   async function dispatchDefault({ entry, space, intake, slot, deliveryId, resume, instruction }) {
@@ -628,7 +843,7 @@ export function createCapacityService(ctx, deps, config = {}) {
     let checkedHead, checkedEvent, checkedReview
     const recall = resume?.kind === HANDOFF_RECALL_KIND || entry?.resumePlan?.kind === HANDOFF_RECALL_KIND
     if (resume) {
-      const record = executionStore.getByIssue(intake.repoKey, intake.number)
+      let record = executionStore.getByIssue(intake.repoKey, intake.number)
       if (!record) throw skipResume('missing', '执行登记不存在')
       if (authorizationStopBlocks(record)) throw skipResume('authorization-stopped', '授权收紧已停止该在途动作，不自动续做')
       if (record.seats.at(-1)?.status !== 'released') throw skipResume('seat-reacquired', '席位已被重新占用，跳过本轮续做')
@@ -678,11 +893,31 @@ export function createCapacityService(ctx, deps, config = {}) {
         const followup = followUpEvidenceFor(intake, record, freshHead, ci)
         if (followup) evidence = { ...evidence, followup }
       }
+      const activeParticipation = activeParticipationOf(record.issueKey)
+      const needsFreshPlan = readIssuePlanOf && (
+        planSnapshots.has(record.id)
+        || record.safeWait?.kind === PLAN_WAIT_KIND
+        || Boolean(record.planContinuation)
+        || Boolean(entry?.resumePlan?.planContinuation)
+        || Boolean(activeParticipation)
+      )
+      if (needsFreshPlan) {
+        let freshPlan
+        try {
+          freshPlan = await readIssuePlanFor(space, intake, record)
+        } catch (error) {
+          throw skipResume('plan-unreadable', '复核唯一计划评论失败，保持等待：' + String(error?.message ?? error).slice(0, 200))
+        }
+        if (entry?.resumePlan?.planContinuation && freshPlan?.status !== 'unique') {
+          throw skipResume('plan-changed', '复核时未确认唯一计划评论，保持等待')
+        }
+        if (freshPlan) evidence = { ...evidence, issuePlan: freshPlan, ...(activeParticipation ? { participation: activeParticipation } : {}) }
+      }
       // The prompt, stable key and fingerprint all come from the FRESH decision.
       const currentIntake = intakeStore.listTakeovers().find(item => item.spaceId === intake.spaceId
         && item.repoKey === intake.repoKey && item.number === intake.number)
       if (!currentIntake || currentIntake.issueState === 'CLOSED'
-        || currentIntake.scope?.state === 'cancelled' || currentIntake.hold?.active === true || currentIntake.queue?.hold) {
+        || currentIntake.scope?.state === 'cancelled' || isSummaryIntake(currentIntake) || currentIntake.hold?.active === true || currentIntake.queue?.hold) {
         if (recall) resolveRecallMarker(record.id, 'revoked-or-held')
         throw skipResume('revoked-or-held', '复核期间工单已撤销、关闭、暂缓或失去开工授权')
       }
@@ -703,6 +938,10 @@ export function createCapacityService(ctx, deps, config = {}) {
         && (!matchesInterruption(record, evidence.events ?? freshEvents) || !evidence.headCommit || evidence.eventsReadable === false
           || evidence.issueState !== 'OPEN' || currentIntake.startIntent?.revoked)) {
         throw skipResume('unverified-interruption', '中断回合、授权或候选已变化，等待核实')
+      }
+      if (evidence?.issuePlan && evidence.issuePlan.status !== 'none') {
+        if (!gateOpen() || disposed || settings?.paused()) throw skipResume('hive-disabled', '复核期间管理已暂停，取消本轮续做')
+        record = trackPlanWait(record, resumeIntake, evidence.issuePlan, { readOnly: false })
       }
       const baseDecision = planProgress(record, resumeIntake, evidence, freshReview)
       if (recall) {
@@ -774,13 +1013,21 @@ export function createCapacityService(ctx, deps, config = {}) {
       const current = freshIntakeOf(intake)
       const review = reviewOfIssue(intake.repoKey, intake.number)
       if (!current || current.id !== intake.id || startStopReason(current) || current.startIntent?.revoked || current.queue?.ready === false
-        || authorizationStopBlocks(freshRecord) || freshRecord.registeredWait?.active
+        || authorizationStopBlocks(freshRecord) || freshRecord.registeredWait?.active || freshRecord.safeWait?.active === true
         || !gateOpen() || pausedSpaceReason(intake.spaceId)
         || events.at(-1)?.seq !== checkedEvent || summarizeTurns(events).open
         || (checkedHead && headCommitOf(freshRecord.worktreePath) !== checkedHead)
         || review?.id !== checkedReview?.id || review?.status !== checkedReview?.status
         || review?.currentCandidate?.commit !== checkedReview?.currentCandidate?.commit) {
         return { proceed: false, reason: '复核期间工单、会话或候选已变化，取消本轮续做' }
+      }
+      if (decision?.resourceWait) {
+        const request = exclusiveResourceStore?.getRequest(decision.resourceWait.requestId)
+        if (request?.status !== 'held' || request.sessionId !== freshRecord.sessionId
+          || request.issueKey !== freshRecord.issueKey || request.spaceId !== freshRecord.spaceId
+          || !checkResourceOwnerAndAuth(request, { requireCapacity: false }).allowed) {
+          return { proceed: false, reason: '资源分配或工单授权已变化，取消本轮续做' }
+        }
       }
       if (!recall && deps.pendingFirstReview && waitingForFirstReview(freshRecord, headCommitOf(freshRecord.worktreePath), decision)) {
         return { proceed: false, reason: '当前候选已进入独立首审，取消普通续做' }
@@ -860,6 +1107,11 @@ export function createCapacityService(ctx, deps, config = {}) {
     // delivery key remains the native request id and receipt. Authorization,
     // readiness, pause and lifecycle are re-checked immediately before sending.
     const issueKey = `${intake.repoKey}#${intake.number}`
+    const priorExecution = executionStore.getByIssue(intake.repoKey, intake.number) ?? null
+    const arranged = arrangedSharedDeliveryOf(intake, intake.spaceId ?? space.id, priorExecution)
+    if (arranged.sharedDelivery && arranged.noWorktree) {
+      throw new WorktreePreparationError('SHARED_WORKTREE_NOWORKTREE_CONFLICT', 'noWorktree 模式与共享工作树互斥，不能同时启用。')
+    }
     const priorRound = (executionStore.getByIssue(intake.repoKey, intake.number)?.deliveries?.length ?? 0) + 1
     const eventId = resume
       ? `formal-resume:${issueKey}:${deliveryId ?? decision?.deliveryId ?? ''}`
@@ -878,7 +1130,7 @@ export function createCapacityService(ctx, deps, config = {}) {
         const fresh = freshIntakeOf(intake)
         if (!fresh && startAuthorization) return { allowed: false, reason: resume ? 'not-ready' : 'unauthorized' }
         const current = fresh ?? intake
-        if (current?.queue?.ready === false || current?.queue?.hold || current?.hold?.active === true) return { allowed: false, reason: 'not-ready' }
+        if (isSummaryIntake(current) || current?.queue?.ready === false || current?.queue?.hold || current?.hold?.active === true) return { allowed: false, reason: 'not-ready' }
         if (!resume && startAuthorization) {
           const decision = startAuthorization.peek(current)
           if (!decision || decision.effect !== 'allow') return { allowed: false, reason: 'unauthorized' }
@@ -890,7 +1142,21 @@ export function createCapacityService(ctx, deps, config = {}) {
       requirement: entry?.iterationKey ? { iterationKey: entry.iterationKey, revision: Number.isSafeInteger(entry.requirementRevision) ? entry.requirementRevision : 1 } : null,
       sessionController: n.sessionController, userEvents: n.userEvents, workspaceRegistry: getSvc('workspaceRegistry'),
       agents: n.agents, subagents: n.subagents, jobs: n.jobs ?? null,
+      liveSessions: deps.liveSessions ?? getSvc('sessions') ?? null,
+      setPermission: typeof deps.setPermission === 'function'
+        ? deps.setPermission
+        : (typeof getSvc('permissionPresets')?.set === 'function' ? (live, preset) => getSvc('permissionPresets').set(live, preset) : null),
+      worktreeMode: intake.worktreeMode ?? null,
+      workKind: intake.workKind ?? null,
+      verificationTarget: intake.verificationTarget ?? null,
+      stateDir: deps.stateDir ?? null,
+      outputRoot: deps.candidateOutputRoot ?? null,
+      artifactRoots: deps.artifactRoots ?? null,
+      verifySignature: deps.verifyCandidateSignature ?? null,
+      verifiedArtifactReceipts: deps.verifiedArtifactReceipts ?? null,
       deliveryId, instruction: instruction ?? '', env: process.env,
+      sharedDelivery: arranged.sharedDelivery,
+      noWorktree: arranged.noWorktree ? true : null,
       // 自动续做只认原会话：#22 的每工单锁内会继续核对，丢失或变更不另开。
       originalSessionId: resume ? executionStore.getByIssue(intake.repoKey, intake.number)?.sessionId ?? null : null,
       // #224 on-the-fly reuse of a settled native session from the same space/repo.
@@ -903,7 +1169,8 @@ export function createCapacityService(ctx, deps, config = {}) {
       stillAllowed: resume && intake.standalone ? () => {
         const current = freshIntakeOf(intake)
         const execution = executionStore.getByIssue(intake.repoKey, intake.number)
-        if (!current?.standalone || !execution?.branch || !execution.worktreePath || !gateOpen() || disposed || settings?.paused()) return false
+        const noWt = isNoWorktreeExecution(execution)
+        if (!current?.standalone || (!noWt && (!execution?.branch || !execution.worktreePath)) || !gateOpen() || disposed || settings?.paused()) return false
         try {
           assertStandaloneSceneSync({ space: resolveSpaceOption(current), intake: current, execution, workspaceRegistry: getSvc('workspaceRegistry') })
           return true
@@ -937,23 +1204,47 @@ export function createCapacityService(ctx, deps, config = {}) {
             }
           })
         }
+      } else if (current && delivery && decision?.planContinuation && (delivery.status === 'rejected' || delivery.status === 'unknown')) {
+        const at = new Date().toISOString()
+        executionStore.update(current.id, next => {
+          const item = next.deliveries.find(entry => entry.id === deliveryId)
+          if (item) {
+            item.planDigest = decision.planContinuation.planDigest
+            item.planStepIds = [...decision.planContinuation.stepIds]
+          }
+          next.planContinuation = mergePlanContinuationReceipt(next.planContinuation, {
+            planContinuation: decision.planContinuation, status: 'blocked', at,
+          })
+        })
       } else if (current && delivery && (delivery.status === 'accepted' || delivery.status === 'observed')) {
+        const at = new Date().toISOString()
         executionStore.update(current.id, next => {
           next.resume = resumeDispatchMetadata({
             classification: decision,
             deliveryId,
             attempts: Number.isSafeInteger(current.resume?.attempts) ? current.resume.attempts : 0,
+            at,
           })
+          if (decision.planContinuation) {
+            const item = next.deliveries.find(entry => entry.id === deliveryId)
+            if (item) {
+              item.planDigest = decision.planContinuation.planDigest
+              item.planStepIds = [...decision.planContinuation.stepIds]
+            }
+            next.planContinuation = mergePlanContinuationReceipt(next.planContinuation, {
+              planContinuation: decision.planContinuation, status: 'delivered', at,
+            })
+          }
           // #199: one cleared safe wait is consumed by exactly this resume dispatch.
           // Consume even while the resumed round is still running, so a later normal
           // settle can never make the same cleared wait prompt again.
           if (next.safeWait?.resolvedAt && !next.safeWait.consumedAt) {
             next.safeWait.active = false
-            next.safeWait.consumedAt = new Date().toISOString()
+            next.safeWait.consumedAt = at
             next.safeWait.consumedDeliveryId = deliveryId
           }
           if (next.handoffRecall && ['requested', 'delivered'].includes(next.handoffRecall.status)) {
-            const resolved = recallResolved({ marker: next.handoffRecall, reason: 'progress-resumed', at: new Date().toISOString() })
+            const resolved = recallResolved({ marker: next.handoffRecall, reason: 'progress-resumed', at })
             // The regular resume was justified by NEW progress; pin that fingerprint on the
             // resolved marker so the following no-progress round is suppressed once, not recalled again.
             if (typeof decision?.fingerprint === 'string') resolved.fingerprint = decision.fingerprint
@@ -1014,6 +1305,28 @@ export function createCapacityService(ctx, deps, config = {}) {
   const capacityBackfill = (hasNative || typeof config.capacityDispatchOverride === 'function') ? openCapacityBackfill({
     intakeStore, isBusinessCandidate,
     executionStore, resourcesOf: sources.resourcesOf,
+    resourceConflict: exclusiveResourceStore
+      ? ({ entry, execution, resources }) => {
+          const unwrap = raw => {
+            if (typeof raw !== 'string' || !raw.startsWith('[')) return raw
+            try {
+              const parsed = JSON.parse(raw)
+              if (Array.isArray(parsed) && parsed.length === 2 && parsed[0] === entry.spaceId && typeof parsed[1] === 'string') return parsed[1]
+            } catch { /* keep literal */ }
+            return raw
+          }
+          const combined = [
+            ...(Array.isArray(resources) ? resources.map(unwrap) : []),
+            ...(execution?.safeWait?.kind === RESOURCE_WAIT_KIND && execution.safeWait.active === true ? (execution.safeWait.resourceIds ?? []) : []),
+          ]
+          return exclusiveResourceStore.conflictForCandidate({
+            spaceId: entry.spaceId,
+            issueKey: entry.key,
+            sessionId: execution?.sessionId ?? null,
+            resources: combined,
+          })
+        }
+      : null,
     capacity: Number.isSafeInteger(config.capacity) ? config.capacity : DEFAULT_CAPACITY,
     paused: settings ? settings.paused() : false,
     resolveSpace: resolveSpaceOption,
@@ -1021,12 +1334,16 @@ export function createCapacityService(ctx, deps, config = {}) {
     // paused/archived record holds its entries, and a removed (unbound) space is
     // explicitly marked as history and never scheduled again.
     spaceLifecycle: resolveSpaceLifecycle,
-    resumeOf: typeof config.capacityResumeOverride === 'function' ? config.capacityResumeOverride : screenResume,
+    resumeOf,
     answerOf: typeof config.capacityAnswerOverride === 'function' ? config.capacityAnswerOverride : (answerContinuation ? (entry, intake, execution) => answerContinuation.planFor({ entry, intake, execution }) : null),
     dispatch: typeof config.capacityDispatchOverride === 'function' ? config.capacityDispatchOverride : dispatchDefault,
     verifiedProviders: providerVerifier,
     confirmationOf,
     startAuthorizationOf,
+    participationsOf,
+    isSessionWaiting,
+    isExcludedSession,
+    isParticipantHeld,
     authorizationOf: startAuthorization ? (record => startAuthorization.peek(record)) : null,
     // #161: summary tickets never execute; owner-sequenced/fresh work may wait
     // behind real results or a repo rework backlog without touching resume seats.
@@ -1039,7 +1356,10 @@ export function createCapacityService(ctx, deps, config = {}) {
             if (!arrangement) return null
             if (arrangement.spaceId !== record.spaceId) return { reason: 'arrangement-unverified', code: 'ARRANGEMENT_ADMISSION_FAILED', detail: '负责人安排与工单所属空间不一致，暂不派发（失败关闭）。' }
             const evaluated = evaluateOwnerArrangement({ arrangement, intakeStore, executionStore, reworkStore, now: new Date().toISOString() })
-            return arrangementHoldOfEntry(evaluated, entry, execution)
+            const hold = arrangementHoldOfEntry(evaluated, entry, execution)
+            if (hold) return hold
+            const arranged = arrangedSharedDeliveryOf(record, record.spaceId, execution)
+            return sharedWriterHoldOf({ entry, record, arranged })
           } catch (error) {
             return { reason: 'arrangement-unverified', code: 'ARRANGEMENT_ADMISSION_FAILED', detail: `负责人安排门禁无法核实：${error?.message ?? error}；暂不派发（失败关闭）。` }
           }
@@ -1275,7 +1595,12 @@ export function createCapacityService(ctx, deps, config = {}) {
       // the refreshed plan already moved this leaf out of the ready queue.
       const latest = executionStore.getByIssue(repoKey, issueNumber)
       const intakeNow = intakeStore.listTakeovers().find(item => item.spaceId === latest?.spaceId && item.repoKey === latest?.repoKey && item.number === latest?.number)
-      if (latest && intakeNow) trackDependencyWait(latest, intakeNow)
+      if (latest && intakeNow) {
+        trackDependencyWait(latest, intakeNow)
+        if (readIssuePlanOf && gateOpen() && !disposed && !settings?.paused() && recordSpaceActive(latest.spaceId)) {
+          await refreshPlanFor(executionStore.getById(latest.id) ?? latest, intakeNow).catch(() => {})
+        }
+      }
     }
     // T22: a manual-gate lift (explicit user continue consumed) re-arms exactly
     // one resume attempt even when no seat transition happened this sync.
@@ -1295,7 +1620,9 @@ export function createCapacityService(ctx, deps, config = {}) {
     // sent at most once; only afterward does new-issue backfill see free seats.
     if (reviewAutoFix) await reviewAutoFix.processQueue().catch(() => {})
     if (postDeliveryRepairBackfill) await postDeliveryRepairBackfill.processQueue().catch(() => {})
+    const resBackfill = grantEligibleResourceWaiters()
     const after = runTick()
+    await wakePendingResourceParticipants(resBackfill.granted)
     const results = await Promise.all(after.pending)
     return { released, lifted, granted: after.granted ?? [], occupied: after.occupied ?? null, results }
   }
@@ -1306,6 +1633,40 @@ export function createCapacityService(ctx, deps, config = {}) {
     if (typeof deps.store?.getSpace !== 'function') return true
     const space = deps.store.getSpace(spaceId)
     return Boolean(space) && spaceLifecycleOf(space) === 'active'
+  }
+  async function refreshPlanFor(record, intake) {
+    if (!readIssuePlanOf || !record?.id || !intake) return null
+    if (isSummaryIntake(intake) || Boolean(record?.convertedToSummary)) return null
+    if (!gateOpen() || disposed || settings?.paused() || !recordSpaceActive(record.spaceId)) return null
+    const space = resolveSpaceOption(intake)
+    const snapshot = await readIssuePlanFor(space, intake, record)
+    if (!snapshot || !gateOpen() || disposed || settings?.paused() || !recordSpaceActive(record.spaceId)) return snapshot
+    const latest = executionStore.getById(record.id)
+    if (latest && snapshot.status !== 'none') {
+      trackPlanWait(latest, intake, snapshot, { readOnly: false })
+    }
+    return snapshot
+  }
+  async function refreshPlanSnapshots() {
+    if (!readIssuePlanOf || !gateOpen() || disposed || settings?.paused()) return
+    const allIntakes = intakeStore.listTakeovers()
+    for (const record of executionStore.list()) {
+      if (!gateOpen() || disposed || settings?.paused()) return
+      if (!record?.id || !recordSpaceActive(record.spaceId)) continue
+      if (record.seats?.at(-1)?.status !== 'released') continue
+      if (latestDeliveredRound(record)?.endKind !== 'completed') continue
+      if (record.autoResendBlocked === true) continue
+      const tracked = record.safeWait?.kind === PLAN_WAIT_KIND || Boolean(record.planContinuation) || planSnapshots.has(record.id) || Boolean(activeParticipationOf(record.issueKey))
+      if (!explicitReadIssuePlan && !tracked) continue
+      const intake = allIntakes.find(item => item.spaceId === record.spaceId && item.repoKey === record.repoKey && item.number === record.number)
+      if (!intake) continue
+      const wait = record.safeWait?.kind === PLAN_WAIT_KIND && !record.safeWait.consumedAt ? record.safeWait : null
+      if ((record.manualGate?.active === true || intake.issueState === 'CLOSED' || intake.scope?.state === 'cancelled' || isSummaryIntake(intake) || Boolean(record?.convertedToSummary) || intake.hold?.active === true || intake.queue?.hold)) {
+        if (wait) trackPlanWait(record, intake, null, { readOnly: false })
+        continue
+      }
+      await refreshPlanFor(record, intake).catch(() => {})
+    }
   }
   async function recoverHeldExecutions() {
     for (const record of executionStore.list()) {
@@ -1404,7 +1765,7 @@ export function createCapacityService(ctx, deps, config = {}) {
     if (snap.paused || settings?.paused()) return { allowed: false, reason: 'capacity-paused' }
     if (snap.free <= 0) return { allowed: false, reason: 'capacity' }
     const plan = planCapacity({
-      capacity: snap.capacity, held: [...heldFromExecutions(executionStore.list()), ...snap.reservations],
+      capacity: snap.capacity, held: currentHeldLeases(snap.reservations),
       candidates: [{ issueKey: review.issueKey, spaceId: review.spaceId, ready: true, dispatchable: true, resources: sources.resourcesOf(review) }],
     })
     if (plan.granted.length) return { allowed: true, slot: plan.granted[0].slot }
@@ -1455,7 +1816,7 @@ export function createCapacityService(ctx, deps, config = {}) {
   // #207 automatic re-review: same lifecycle gate and settle observation as the
   // automatic fix return; no seat is consumed for a reviewer briefing.
   const reviewAutoRereview = reviewStore && typeof reviewStore.list === 'function'
-    ? createReviewAutoRereview({ reviewPool, reviewStore, executionStore, intakeStore, nativeServices, canAct: reviewCanAct })
+    ? createReviewAutoRereview({ reviewPool, reviewStore, executionStore, adjudicationStore, intakeStore, nativeServices, canAct: reviewCanAct, checkStageReady: config.reviewStageGate ?? null })
     : null
   // #215 incremental post-delivery repair backfill: same real capacity snapshot/plan, lifecycle
   // gate and settle observation. Queued repairs resume automatically when capacity frees or start
@@ -1487,45 +1848,596 @@ export function createCapacityService(ctx, deps, config = {}) {
     if (reviewAutoRereview && !disposed && gateOpen() && !settings?.paused()) await reviewAutoRereview.processPending().catch(() => {})
   }
 
+  function verifyNoWorktreeContext(record, intake) {
+    try {
+      const space = resolveSpaceOption(intake)
+      if (!space || space.id !== record.spaceId || space.id !== intake.spaceId) return null
+      if (!isNoWorktreeExecution(record)) return null
+      if (intake.worktreeMode && intake.worktreeMode !== 'no-worktree') return null
+      if (record.worktreeId !== null || record.worktreePath !== null || record.branch !== null || record.baseCommit !== null) return null
+      const workspace = resolveNoWorktreeWorkspace({ space, intake, workspaceRegistry: getSvc('workspaceRegistry') })
+      const recordedWsId = record.sessions?.at(-1)?.workspaceId ?? null
+      if (recordedWsId && recordedWsId !== workspace.workspaceId) return null
+      const execTarget = record.verificationTarget == null ? null : normalizeVerificationTarget(record.verificationTarget)
+      const intakeTarget = intake.verificationTarget == null ? null : normalizeVerificationTarget(intake.verificationTarget)
+      if (execTarget && intakeTarget) {
+        assertTargetMatches(execTarget, intakeTarget)
+        if (execTarget.environment !== null && intakeTarget.environment !== null
+          && JSON.stringify(execTarget.environment) !== JSON.stringify(intakeTarget.environment)) return null
+      }
+      const candidateState = verifyCandidateStateForRecovery({
+        record,
+        intake,
+        space,
+        executionStore,
+        stateDir: deps.stateDir ?? null,
+        outputRoot: deps.candidateOutputRoot ?? null,
+        repoWorkspacePath: workspace.workspacePath,
+        artifactRoots: deps.artifactRoots ?? null,
+        verifySignature: deps.verifyCandidateSignature ?? null,
+        verifiedArtifactReceipts: deps.verifiedArtifactReceipts ?? null,
+        execTarget,
+        intakeTarget,
+      })
+      const auth = verifyStartAuthorization({ space, intake, intakeStore })
+      if (!auth.ok) return null
+      return {
+        spaceId: space.id,
+        workspaceId: workspace.workspaceId,
+        workspacePath: workspace.workspacePath,
+        workKind: record.workKind ?? null,
+        targetKey: JSON.stringify(execTarget),
+        intakeTargetKey: JSON.stringify(intakeTarget),
+        candidateKey: candidateState?.candidateKey ?? null,
+        candidateDigest: candidateState?.artifactDigest ?? null,
+        candidateSignatureStatus: candidateState?.signatureStatus ?? null,
+        candidateReuse: candidateState?.reuse ?? null,
+        authKind: auth.kind,
+        planId: auth.planId ?? null,
+      }
+    } catch {
+      return null
+    }
+  }
+
   async function recoverMissingSession(record) {
     const intake = freshIntakeOf(record)
     const delivery = record.deliveries.at(-1)
     if (!intake || !delivery || delivery.sessionId !== record.sessionId || !['observed', 'accepted'].includes(delivery.status)
       || delivery.endKind || delivery.id !== record.seats.at(-1).deliveryId) return
-    const head = headCommitOf(record.worktreePath)
+    if (record.worktreeMode === 'no-worktree' && !isNoWorktreeExecution(record)) return
+    const isNoWt = isNoWorktreeExecution(record)
+    const initialNoWt = isNoWt ? verifyNoWorktreeContext(record, intake) : null
+    if (isNoWt && !initialNoWt) return
+    const head = isNoWt ? null : headCommitOf(record.worktreePath)
     const allowed = () => {
       const current = executionStore.getById(record.id)
       const fresh = freshIntakeOf(record)
-      return current && fresh && fresh.id === intake.id && current.spaceId === fresh.spaceId
+      const baseAllowed = current && fresh && fresh.id === intake.id && current.spaceId === fresh.spaceId && current.spaceId === record.spaceId
         && gateOpen() && !disposed && !settings?.paused() && recordSpaceActive(record.spaceId)
         && !startStopReason(fresh) && !fresh.startIntent?.revoked && fresh.queue?.ready !== false
         && !executionGate(current).blocked && !current.registeredWait?.active && !authorizationStopBlocks(current)
-        && fresh.bodyExcerpt === intake.bodyExcerpt && head && headCommitOf(current.worktreePath) === head
+        && fresh.bodyExcerpt === intake.bodyExcerpt
         && !reviewOfIssue(record.repoKey, record.number) && !waitingForFirstReview(current, head)
+      if (!baseAllowed) return false
+      if (isNoWt) {
+        const liveNoWt = verifyNoWorktreeContext(current, fresh)
+        return Boolean(liveNoWt
+          && liveNoWt.spaceId === initialNoWt.spaceId
+          && liveNoWt.workspaceId === initialNoWt.workspaceId
+          && liveNoWt.workspacePath === initialNoWt.workspacePath
+          && liveNoWt.workKind === initialNoWt.workKind
+          && liveNoWt.targetKey === initialNoWt.targetKey
+          && liveNoWt.intakeTargetKey === initialNoWt.intakeTargetKey
+          && liveNoWt.candidateKey === initialNoWt.candidateKey
+          && liveNoWt.candidateDigest === initialNoWt.candidateDigest
+          && liveNoWt.candidateSignatureStatus === initialNoWt.candidateSignatureStatus
+          && liveNoWt.candidateReuse === initialNoWt.candidateReuse
+          && liveNoWt.authKind === initialNoWt.authKind
+          && liveNoWt.planId === initialNoWt.planId)
+      }
+      return Boolean(head && headCommitOf(current.worktreePath) === head)
     }
     if (!allowed()) return
     const issue = await readResumeIssue(resolveSpaceOption(intake), intake, record)
     if (issue.state !== 'OPEN' || issue.bodyExcerpt !== intake.bodyExcerpt || !allowed()) return
     const remaining = parseAcceptanceItems(issue.bodyExcerpt).filter(item => !item.done)
     if (!remaining.length) return
-    const dispatch = async options => {
-      const outcome = await messageChannel.sendFormalDispatch({
-        eventId: `formal-resume:${record.issueKey}:${options.deliveryId}`, messageId: options.deliveryId,
-        issueKey: record.issueKey, spaceId: record.spaceId, resume: true, admit: allowed,
-      }, () => dispatchIssueExecution({ ...options,
-        modelForRole: deps.modelForRole && (({ role }) => deps.modelForRole({ role, spaceId: record.spaceId, repoKey: record.repoKey })),
-      }))
-      if (outcome.skipped) throw skipResume('session-unrecoverable', outcome.reason)
-      return outcome.record
-    }
     await recoverIssueExecution({
       ...nativeServices(), repoKey: record.repoKey, number: record.number, action: 'reopen',
       executionStore, intakeStore, worktreeStore: deps.worktreeStore, iterationStore: deps.iterationStore,
+      stateDir: deps.stateDir ?? null,
+      outputRoot: deps.candidateOutputRoot ?? null,
+      artifactRoots: deps.artifactRoots ?? null,
+      verifySignature: deps.verifyCandidateSignature ?? null,
+      verifiedArtifactReceipts: deps.verifiedArtifactReceipts ?? null,
+      liveSessions: deps.liveSessions ?? getSvc('sessions') ?? null,
+      permissionPresets: getSvc('permissionPresets') ?? null,
+      setPermission: typeof deps.setPermission === 'function' ? deps.setPermission : null,
       workspaceRegistry: getSvc('workspaceRegistry'), resolveSpace: () => resolveSpaceOption(intake),
-      managed: { id: record.id, sessionId: record.sessionId, deliveryId: delivery.id, allowed, dispatch,
-        instruction: '原会话已丢失。保留工作树已有改动和验证成果，核对后只补齐剩余验收：\n' + remaining.map(item => item.text).join('\n') },
+      messageChannel,
+      modelForRole: deps.modelForRole && (({ role }) => deps.modelForRole({ role, spaceId: record.spaceId, repoKey: record.repoKey })),
+      managed: { id: record.id, sessionId: record.sessionId, deliveryId: delivery.id, allowed,
+        instruction: (isNoWt
+          ? '原无工作树只读会话已丢失。请在绑定工作区只读核对已有现场与受验对象，仅补齐剩余验收：\n'
+          : '原会话已丢失。保留工作树已有改动和验证成果，核对后只补齐剩余验收：\n') + remaining.map(item => item.text).join('\n') },
       onReconciled: id => managedSessions.add(id),
     })
+  }
+
+  // #267 host-wide cross-space exclusive resource coordination bound to real
+  // production capacity, lifecycle, pause, authorization and owner gates.
+  const resourceWakesInFlight = new Set()
+
+  function findExecutionForResource(entry) {
+    if (!entry?.issueKey || !entry?.sessionId || entry.ownerKind === 'participant') return null
+    return executionStore.list().find(item => item.spaceId === entry.spaceId && item.issueKey === entry.issueKey && item.sessionId === entry.sessionId) ?? null
+  }
+
+  function findParticipantForResource(entry) {
+    if (!entry?.issueKey || !entry?.sessionId || entry.ownerKind === 'execution') return null
+    if (typeof participationStore?.getIssue !== 'function') return null
+    const issue = participationStore.getIssue(entry.issueKey)
+    if (!issue || issue.spaceId !== entry.spaceId || !Array.isArray(issue.assignments)) return null
+    const matches = issue.assignments.filter(item =>
+      item?.kind === 'participant'
+      && item.sessionId === entry.sessionId
+      && (!entry.assignmentId || item.assignmentId === entry.assignmentId))
+    if (matches.length === 0) return null
+    const assignment = matches.find(item => item.status === 'assigned')
+      ?? matches.find(item => item.status !== 'cancelled')
+      ?? matches[0]
+    return { issue, assignment }
+  }
+
+  function checkResourceOwnerAndAuth(entry, { requireCapacity = true, batch = null } = {}) {
+    if (disposed || !gateOpen()) return { allowed: false, reason: 'hive-disabled', blocking: true }
+    if (settings?.paused() || capacityBackfill.paused) return { allowed: false, reason: 'paused', blocking: true }
+    const space = typeof deps.store?.getSpace === 'function' ? deps.store.getSpace(entry.spaceId) : undefined
+    if (space === null) return { allowed: false, reason: 'space-missing', blocking: false }
+    const lifecycle = typeof resolveSpaceLifecycle === 'function' ? resolveSpaceLifecycle(entry.spaceId) : null
+    if (lifecycle !== 'active') {
+      return { allowed: false, reason: lifecycle ? 'space-' + lifecycle : 'space-unavailable', blocking: false }
+    }
+    const allIntakes = intakeStore.listTakeovers()
+    const intake = allIntakes.find(item => item
+      && item.spaceId === entry.spaceId
+      && (item.repoKey + '#' + item.number) === entry.issueKey) ?? null
+    if (!intake) return { allowed: false, reason: 'intake-missing', blocking: false }
+    if (intake.takeover?.state && intake.takeover.state !== 'taken-over') {
+      return { allowed: false, reason: 'intake-not-active', blocking: false }
+    }
+    const stop = startStopReason(intake)
+    if (stop) return { allowed: false, reason: stop, blocking: false }
+    if (intake.startIntent?.revoked === true) return { allowed: false, reason: 'authorization-revoked', blocking: false }
+    if (typeof confirmationOf === 'function') {
+      let hold = null
+      try {
+        hold = confirmationOf({
+          entry: { key: entry.issueKey, spaceId: entry.spaceId, repoKey: intake.repoKey, number: intake.number },
+          record: intake,
+          records: allIntakes,
+          executionStore,
+          readOnly: true,
+        })
+      } catch {
+        return { allowed: false, reason: 'plan-confirmation', blocking: false }
+      }
+      if (hold?.applicable === true && (hold.authorized !== true || hold.allowed !== true)) {
+        return { allowed: false, reason: hold.reason ?? 'plan-confirmation', blocking: false }
+      }
+    }
+
+    const execForIssue = executionStore.getByIssue(intake.repoKey, intake.number) ?? null
+    if (execForIssue && execForIssue.spaceId !== entry.spaceId) {
+      return { allowed: false, reason: 'space-mismatch', blocking: false }
+    }
+
+    let ownerKind = entry.ownerKind ?? null
+    let partMatch = null
+    if (!ownerKind) {
+      if (findExecutionForResource(entry)) ownerKind = 'execution'
+      else {
+        partMatch = findParticipantForResource(entry)
+        if (partMatch) ownerKind = 'participant'
+        else if (execForIssue && execForIssue.sessionId !== entry.sessionId) return { allowed: false, reason: 'owner-changed', blocking: false }
+        else return { allowed: false, reason: 'owner-missing', blocking: false }
+      }
+    }
+    if (execForIssue?.boardStop?.status === 'requested') return { allowed: false, reason: 'board-stopped', blocking: false }
+    if (execForIssue && authorizationStopBlocks(execForIssue)) return { allowed: false, reason: 'authorization-stopped', blocking: false }
+    if (ownerKind === 'execution') {
+      if (!execForIssue) return { allowed: false, reason: 'owner-missing', blocking: false }
+      if (execForIssue.sessionId !== entry.sessionId) return { allowed: false, reason: 'owner-changed', blocking: false }
+      if (execForIssue.manualGate?.active === true) return { allowed: false, reason: 'manual-held', blocking: false }
+      if (execForIssue.autoResendBlocked === true) return { allowed: false, reason: 'blocked', blocking: false }
+    } else {
+      partMatch ??= findParticipantForResource(entry)
+      if (!partMatch) return { allowed: false, reason: 'participant-missing', blocking: false }
+      if (partMatch.assignment.status === 'cancelled') return { allowed: false, reason: 'participant-cancelled', blocking: false }
+      if (partMatch.assignment.status !== 'assigned') return { allowed: false, reason: 'participant-unavailable', blocking: false }
+      if (isExcludedSession(entry.sessionId)) return { allowed: false, reason: 'role-conflict', blocking: false }
+      const svc = sessionsService ?? getSvc('sessions')
+      const live = typeof svc?.get === 'function' ? svc.get(entry.sessionId) : null
+      if (live && (live.archived === true || live.closed === true)) {
+        return { allowed: false, reason: 'participant-session-unavailable', blocking: false }
+      }
+    }
+
+    if (startAuthorization) {
+      const alreadyStarted = Boolean(execForIssue?.deliveries?.some(d => d?.status === 'accepted' || d?.status === 'observed'))
+        || Boolean(partMatch?.assignment?.delivery?.status === 'delivered')
+      const decision = startAuthorization.peek(intake)
+      if (decision?.effect === 'deny' || decision?.effect === 'confirm') {
+        return { allowed: false, reason: decision.effect === 'deny' ? 'authorization-denied' : 'authorization-confirmation-required', blocking: false }
+      }
+      if (!alreadyStarted && decision?.effect !== 'allow') {
+        return { allowed: false, reason: 'authorization-pending', blocking: false }
+      }
+    }
+
+    if (!requireCapacity) return { allowed: true, ownerKind }
+
+    // A settled executor needs a viable continuation before backfill may hold
+    // any member of its request. Screen the same wait transition on a copy.
+    if (batch && ownerKind === 'execution' && execForIssue.seats.at(-1)?.status === 'released') {
+      const safeWait = resolvedExecutionResourceWait(execForIssue.safeWait, entry, new Date().toISOString())
+      if (!safeWait || !releasesSeat(execForIssue) || recordHasUnknownDelivery(execForIssue)) {
+        return { allowed: false, reason: 'resource-resume-unverified', blocking: false }
+      }
+      const candidate = { key: entry.issueKey, spaceId: entry.spaceId, repoKey: intake.repoKey, number: intake.number }
+      let plan
+      try {
+        plan = resumeOf(candidate, intake, { ...execForIssue, safeWait }, { readOnly: true })
+      } catch {
+        return { allowed: false, reason: 'resource-resume-unverified', blocking: false }
+      }
+      if (plan?.action !== 'resume') {
+        return { allowed: false, reason: plan?.state ?? 'resource-resume-unverified', blocking: false }
+      }
+    }
+
+    const reservedNewSessions = batch?.reservedNewSessions ?? null
+    const alreadyReservedInBatch = Boolean(reservedNewSessions?.has(entry.sessionId))
+    const plannedCount = alreadyReservedInBatch ? 0 : (reservedNewSessions?.size ?? 0)
+    const slotCheck = capacityService.checkSessionSlot({
+      sessionId: entry.sessionId,
+      issueKey: entry.issueKey,
+      kind: 'participant',
+      plannedCount,
+    })
+    if (!slotCheck.allowed) {
+      return { allowed: false, reason: slotCheck.reason ?? 'waiting-capacity', blocking: true }
+    }
+    return { allowed: true, shared: alreadyReservedInBatch || slotCheck.shared === true, ownerKind }
+  }
+
+  function canGrantResourceWaiter(entry, batch = null) {
+    return checkResourceOwnerAndAuth(entry, { requireCapacity: true, batch })
+  }
+
+  function markResourceWait(entry) {
+    if (!entry?.requestId) return
+    if (exclusiveResourceStore && !exclusiveResourceStore.isSessionWaitingOnly(entry.sessionId)) return
+    const record = findExecutionForResource(entry)
+    if (record && typeof executionStore.update === 'function') {
+      if (record.safeWait && record.safeWait.kind !== RESOURCE_WAIT_KIND && !record.safeWait.consumedAt) return
+      executionStore.update(record.id, next => {
+        next.safeWait = {
+          active: true,
+          kind: RESOURCE_WAIT_KIND,
+          requestId: entry.requestId,
+          resourceIds: [...entry.resourceIds],
+          condition: '等待独占资源 ' + entry.resourceIds.join(', '),
+          sessionId: entry.sessionId,
+          worktreePath: next.worktreePath ?? null,
+          branch: next.branch ?? null,
+          since: entry.enqueuedAt,
+          resolvedAt: null,
+          consumedAt: null,
+        }
+      })
+      return
+    }
+    const partMatch = findParticipantForResource(entry)
+    if (partMatch && typeof participationStore?.saveIssue === 'function') {
+      const { issue, assignment } = partMatch
+      assignment.waitState = 'waiting'
+      assignment.resourceWait = {
+        active: true,
+        kind: RESOURCE_WAIT_KIND,
+        requestId: entry.requestId,
+        resourceIds: [...entry.resourceIds],
+        condition: '等待独占资源 ' + entry.resourceIds.join(', '),
+        sessionId: entry.sessionId,
+        assignmentId: assignment.assignmentId,
+        since: entry.enqueuedAt,
+        resolvedAt: null,
+        consumedAt: null,
+      }
+      issue.updatedAt = new Date().toISOString()
+      participationStore.saveIssue(issue)
+    }
+  }
+
+  function resolvedExecutionResourceWait(wait, entry, at, cancelled = false) {
+    if (wait?.kind !== RESOURCE_WAIT_KIND) return null
+    if (wait.requestId !== entry.requestId && (cancelled || wait.active !== true)) return null
+    return {
+      ...wait,
+      ...(cancelled ? {} : { requestId: entry.requestId, resourceIds: [...entry.resourceIds], condition: '等待独占资源 ' + entry.resourceIds.join(', ') }),
+      active: false,
+      resolvedAt: cancelled ? null : at,
+      consumedAt: cancelled ? at : null,
+      ...(cancelled ? { cancelledAt: at } : {}),
+    }
+  }
+
+  function resolveResourceWait(entry, { cancelled = false } = {}) {
+    if (!entry?.requestId) return
+    const at = new Date().toISOString()
+    const record = findExecutionForResource(entry)
+    if (record && typeof executionStore.update === 'function') {
+      const safeWait = resolvedExecutionResourceWait(record.safeWait, entry, at, cancelled)
+      if (safeWait) executionStore.update(record.id, next => { next.safeWait = safeWait })
+      return
+    }
+    const partMatch = findParticipantForResource(entry)
+    if (partMatch && typeof participationStore?.saveIssue === 'function') {
+      const { issue, assignment } = partMatch
+      if (cancelled) {
+        if (!exclusiveResourceStore?.isSessionWaitingOnly?.(entry.sessionId)) delete assignment.waitState
+        if (assignment.resourceWait?.requestId === entry.requestId) {
+          assignment.resourceWait = { ...assignment.resourceWait, active: false, resolvedAt: null, consumedAt: at, cancelledAt: at }
+        }
+      } else {
+        delete assignment.waitState
+        assignment.resourceWait = {
+          ...(assignment.resourceWait?.requestId === entry.requestId ? assignment.resourceWait : {
+            kind: RESOURCE_WAIT_KIND,
+            requestId: entry.requestId,
+            resourceIds: [...entry.resourceIds],
+            condition: '等待独占资源 ' + entry.resourceIds.join(', '),
+            sessionId: entry.sessionId,
+            assignmentId: assignment.assignmentId,
+            since: entry.enqueuedAt,
+          }),
+          active: false,
+          resolvedAt: at,
+          consumedAt: null,
+        }
+      }
+      issue.updatedAt = at
+      participationStore.saveIssue(issue)
+    }
+  }
+
+  function probeResourceWakeReceipt(sessionId, requestId) {
+    return findRequestEvidence({
+      liveSession: (sessionsService ?? getSvc('sessions'))?.get?.(sessionId),
+      sessionController: nativeServices()?.sessionController,
+      sessionId, requestId, signal: AbortSignal.timeout(5000),
+    })
+  }
+
+  function saveParticipantWakeReceipt(entry, wakeRequestId, receipt, { consume = false } = {}) {
+    if (typeof participationStore?.saveIssue !== 'function') return
+    const partMatch = findParticipantForResource(entry)
+    if (!partMatch) return
+    const { issue, assignment } = partMatch
+    if (!assignment.resourceWakeReceipts || typeof assignment.resourceWakeReceipts !== 'object') {
+      assignment.resourceWakeReceipts = {}
+    }
+    assignment.resourceWakeReceipts[wakeRequestId] = receipt
+    if (consume && assignment.resourceWait?.requestId === entry.requestId) {
+      assignment.resourceWait = {
+        ...assignment.resourceWait,
+        active: false,
+        consumedAt: receipt.deliveredAt ?? new Date().toISOString(),
+        consumedDeliveryId: wakeRequestId,
+      }
+    }
+    issue.updatedAt = new Date().toISOString()
+    participationStore.saveIssue(issue)
+  }
+
+  async function wakeParticipantForResource(entry) {
+    const partMatch = findParticipantForResource(entry)
+    if (!partMatch) return { ok: false, skipped: true, reason: 'not-participant' }
+    const wakeRequestId = 'hive-resource-' + entry.requestId
+    if (resourceWakesInFlight.has(wakeRequestId)) {
+      return { ok: true, duplicate: true, status: 'in-flight', requestId: wakeRequestId, sessionId: entry.sessionId }
+    }
+    const existing = partMatch.assignment.resourceWakeReceipts?.[wakeRequestId] ?? null
+    if (existing?.status === 'delivered') {
+      if (partMatch.assignment.resourceWait?.requestId === entry.requestId && !partMatch.assignment.resourceWait.consumedAt) {
+        saveParticipantWakeReceipt(entry, wakeRequestId, existing, { consume: true })
+      }
+      return { ok: true, duplicate: true, status: 'delivered', requestId: wakeRequestId, sessionId: entry.sessionId }
+    }
+    if (existing?.status === 'requested' || existing?.status === 'unknown') {
+      const probed = await probeResourceWakeReceipt(entry.sessionId, wakeRequestId)
+      if (probed.found) {
+        const at = new Date().toISOString()
+        saveParticipantWakeReceipt(entry, wakeRequestId, {
+          ...existing,
+          status: 'delivered',
+          deliveredAt: at,
+          confirmedBy: probed.source,
+          userSeq: probed.userSeq,
+          error: null,
+        }, { consume: true })
+        return { ok: true, duplicate: true, status: 'delivered', confirmedBy: probed.source, requestId: wakeRequestId, sessionId: entry.sessionId }
+      }
+      return { ok: false, duplicate: true, status: existing.status, requestId: wakeRequestId, sessionId: entry.sessionId }
+    }
+    if (existing?.status === 'rejected') {
+      return { ok: false, duplicate: true, status: 'rejected', requestId: wakeRequestId, sessionId: entry.sessionId }
+    }
+    if (partMatch.assignment.resourceWait?.requestId === entry.requestId && partMatch.assignment.resourceWait?.consumedAt) {
+      return { ok: true, duplicate: true, status: 'delivered', requestId: wakeRequestId, sessionId: entry.sessionId }
+    }
+
+    const heldNow = exclusiveResourceStore?.getRequest?.(entry.requestId) ?? null
+    if (!heldNow || heldNow.status !== 'held' || heldNow.spaceId !== entry.spaceId || heldNow.issueKey !== entry.issueKey || heldNow.sessionId !== entry.sessionId) {
+      return { ok: false, skipped: true, reason: 'resource-no-longer-held', requestId: wakeRequestId, sessionId: entry.sessionId }
+    }
+    const gate = checkResourceOwnerAndAuth(heldNow, { requireCapacity: false })
+    if (!gate.allowed) {
+      return { ok: false, skipped: true, reason: gate.reason, requestId: wakeRequestId, sessionId: entry.sessionId }
+    }
+    const slot = capacityService.checkSessionSlot({ sessionId: entry.sessionId, issueKey: entry.issueKey })
+    if (!slot.allowed || slot.occupied > slot.limit) {
+      return { ok: false, skipped: true, reason: slot.reason ?? 'waiting-capacity', requestId: wakeRequestId, sessionId: entry.sessionId }
+    }
+    const n = nativeServices()
+    if (typeof n?.sessionController?.prompt !== 'function') {
+      return { ok: false, skipped: true, reason: 'prompt-unavailable', requestId: wakeRequestId, sessionId: entry.sessionId }
+    }
+
+    const requestedAt = new Date().toISOString()
+    const baseReceipt = {
+      requestId: wakeRequestId,
+      resourceRequestId: heldNow.requestId,
+      resourceIds: [...heldNow.resourceIds],
+      status: 'requested',
+      requestedAt,
+      deliveredAt: null,
+      confirmedBy: null,
+      userSeq: null,
+      error: null,
+    }
+    resourceWakesInFlight.add(wakeRequestId)
+    try {
+      saveParticipantWakeReceipt(heldNow, wakeRequestId, baseReceipt)
+      const release = JSON.stringify({ action: 'release', requestId: heldNow.requestId })
+      const text = '[ghost-hive-resource-wake] 独占资源已就绪：' + heldNow.resourceIds.join(', ')
+        + '（工单 ' + heldNow.issueKey + '，参与分配 ' + partMatch.assignment.assignmentId
+        + '）。请保留应用数据并完成本人负责的验证步骤，完成后调用 hive_exclusive_resource(' + release + ') 归还。'
+      let response
+      let error = null
+      try {
+        response = await n.sessionController.prompt(
+          { requestId: wakeRequestId, sessionId: heldNow.sessionId, mode: 'queue', content: [{ type: 'text', text }] },
+          AbortSignal.timeout(5000),
+        )
+      } catch (failure) {
+        error = String(failure?.message ?? failure).slice(0, 300)
+      }
+      const evidence = response?.accepted === undefined ? await probeResourceWakeReceipt(heldNow.sessionId, wakeRequestId) : null
+      const delivered = response?.accepted === true || evidence?.found === true
+      const status = delivered ? 'delivered' : response?.accepted === false ? 'rejected' : 'unknown'
+      const receipt = { ...baseReceipt, status,
+        deliveredAt: delivered ? new Date().toISOString() : null,
+        confirmedBy: response?.accepted === true ? 'prompt-accepted' : evidence?.source ?? null,
+        userSeq: response?.userSeq ?? evidence?.userSeq ?? null,
+        error: delivered ? null : error ?? '原生唤醒未确认：' + status,
+      }
+      saveParticipantWakeReceipt(heldNow, wakeRequestId, receipt, { consume: delivered })
+      return { ok: delivered, duplicate: false, status, requestId: wakeRequestId, sessionId: heldNow.sessionId }
+    } finally {
+      resourceWakesInFlight.delete(wakeRequestId)
+    }
+  }
+
+  async function wakePendingResourceParticipants(grantedEntries = []) {
+    if (!exclusiveResourceStore || !participationStore) return []
+    const byRequestId = new Map()
+    for (const entry of Array.isArray(grantedEntries) ? grantedEntries : []) {
+      if (!entry?.requestId) continue
+      if (entry.ownerKind === 'participant' || (entry.ownerKind !== 'execution' && !findExecutionForResource(entry) && findParticipantForResource(entry))) {
+        byRequestId.set(entry.requestId, entry)
+      }
+    }
+    for (const entry of exclusiveResourceStore.listActive()) {
+      if (entry.status !== 'held' || byRequestId.has(entry.requestId)) continue
+      const partMatch = findParticipantForResource(entry)
+      if (!partMatch) continue
+      const wait = partMatch.assignment.resourceWait
+      if (wait?.requestId === entry.requestId && wait.resolvedAt && !wait.consumedAt) {
+        byRequestId.set(entry.requestId, entry)
+      }
+    }
+    const outcomes = []
+    for (const entry of byRequestId.values()) {
+      if (disposed || !gateOpen() || settings?.paused() || capacityBackfill.paused) break
+      outcomes.push({ ...await wakeParticipantForResource(entry), spaceId: entry.spaceId })
+    }
+    return outcomes
+  }
+
+  function grantEligibleResourceWaiters() {
+    if (!exclusiveResourceStore) return { granted: [], skipped: [] }
+    if (disposed || !gateOpen() || settings?.paused() || capacityBackfill.paused) {
+      return { granted: [], skipped: [{ reason: disposed || !gateOpen() ? 'hive-disabled' : 'paused' }] }
+    }
+    const result = exclusiveResourceStore.backfill({ canGrant: canGrantResourceWaiter })
+    for (const granted of result.granted) resolveResourceWait(granted)
+    return result
+  }
+
+  async function runResourceBackfill() {
+    const result = grantEligibleResourceWaiters()
+    let participantWakes = []
+    let wake = null
+    if (gateOpen() && !disposed && !settings?.paused() && !capacityBackfill.paused) {
+      const tick = result.granted.length > 0 ? runTick() : null
+      participantWakes = await wakePendingResourceParticipants(result.granted)
+      if (tick) {
+        const { pending, ...summary } = tick
+        wake = { ...summary, results: await Promise.all(pending) }
+      }
+    }
+    return { ...result, participantWakes, wake }
+  }
+
+  async function reconcileHeldResources({ resourceId = null, resourceIds = null, requestId = null, spaceId = null, backfill = true, confirmManualEnded = false, confirmedBy = null } = {}) {
+    if (!exclusiveResourceStore) return { checked: 0, reclaimed: [], kept: [], blocked: [], backfilled: [], skipped: [] }
+    if (disposed || !gateOpen()) {
+      return { checked: 0, reclaimed: [], kept: [], blocked: [], backfilled: [], skipped: [{ reason: 'hive-disabled' }] }
+    }
+    const pausedBefore = Boolean(settings?.paused() || capacityBackfill.paused)
+    if (!backfill && pausedBefore) {
+      return { checked: 0, reclaimed: [], kept: [], blocked: [], backfilled: [], skipped: [{ reason: 'paused' }] }
+    }
+    const hasSingle = resourceId !== null && resourceId !== undefined && String(resourceId).trim() !== ''
+    const hasGroup = resourceIds !== undefined && resourceIds !== null
+    if (hasSingle && hasGroup) {
+      throw new ExclusiveResourceError('RESOURCE_ID_INVALID', '请勿同时提供 resourceId 和 resourceIds。')
+    }
+    const normId = hasSingle ? normalizeResourceId(resourceId) : null
+    const normIds = hasGroup ? normalizeResourceIds(resourceIds) : null
+    const hasHeld = exclusiveResourceStore.listActive().some(entry => entry.status === 'held')
+    const mustValidateConfirm = confirmManualEnded === true
+    if (!hasHeld && !backfill && !mustValidateConfirm) return { checked: 0, reclaimed: [], kept: [], blocked: [], backfilled: [], skipped: [] }
+    const canCommit = () => !disposed && gateOpen() && (backfill ? true : !settings?.paused() && !capacityBackfill.paused)
+    const report = (hasHeld || mustValidateConfirm) ? await reconcileExclusiveResourceHolds({
+      store: exclusiveResourceStore,
+      native: nativeServices(),
+      resourceId: normId,
+      resourceIds: normIds,
+      requestId: typeof requestId === 'string' && requestId.trim() !== '' ? requestId.trim() : null,
+      spaceId: typeof spaceId === 'string' && spaceId.trim() !== '' ? spaceId.trim() : null,
+      confirmManualEnded: confirmManualEnded === true,
+      confirmedBy: typeof confirmedBy === 'string' && confirmedBy.trim() !== '' ? confirmedBy.trim() : null,
+      canCommit,
+      onReclaimed: entry => resolveResourceWait(entry, { cancelled: true }),
+    }) : { checked: 0, reclaimed: [], kept: [], blocked: [] }
+    if (!backfill) {
+      return { ...report, backfilled: [], skipped: [] }
+    }
+    const pausedAfter = Boolean(settings?.paused() || capacityBackfill.paused)
+    if (pausedAfter || disposed || !gateOpen()) {
+      return { ...report, backfilled: [], skipped: [{ reason: pausedAfter ? 'paused' : 'hive-disabled' }] }
+    }
+    const bf = await runResourceBackfill()
+    return {
+      ...report,
+      backfilled: bf.granted,
+      skipped: bf.skipped,
+      ...(bf.participantWakes?.length ? { participantWakes: bf.participantWakes } : {}),
+      ...(bf.wake ? { wake: bf.wake } : {}),
+    }
   }
 
   const capacityService = {
@@ -1570,11 +2482,14 @@ export function createCapacityService(ctx, deps, config = {}) {
           if (!settings?.paused()) await recheckDependents()
           if (disposed || !gateOpen()) return { skipped: [{ reason: disposed ? 'disposed' : 'hive-disabled' }], results: [] }
           if (!settings?.paused()) await recoverHeldExecutions()
+          if (!settings?.paused() && exclusiveResourceStore) await reconcileHeldResources({ backfill: false })
           await drainReviewQueue()
           if (disposed) return { skipped: [{ reason: 'disposed' }], results: [] }
           if (!settings?.paused?.()) await continueExpansions()
           if (disposed) return { skipped: [{ reason: 'disposed' }], results: [] }
+          const resBackfill = grantEligibleResourceWaiters()
           const { pending, ...summary } = runTick()
+          await wakePendingResourceParticipants(resBackfill.granted)
           const results = await Promise.all(pending)
           return { ...summary, results }
         } catch (error) {
@@ -1609,7 +2524,7 @@ export function createCapacityService(ctx, deps, config = {}) {
             if (!active()) return
             managedSessions.add(record.sessionId)
             const result = await reconcileIssueExecution({ ...native, executionStore, repoKey: record.repoKey,
-              number: record.number, cancelOpenTurn: false })
+              number: record.number, cancelOpenTurn: false, workspaceRegistry: getSvc('workspaceRegistry'), intakeStore, resolveSpace: resolveSpaceOption })
             record = result.record
             if (result.classification.state === 'session-unrecoverable' && result.session.listReadable && !result.session.row && active()) {
               const intake = freshIntakeOf(record)
@@ -1653,13 +2568,17 @@ export function createCapacityService(ctx, deps, config = {}) {
         try { await stopController.requestStops() } catch { /* never claim a stop without receipts */ }
       }
       if (gateOpen() && !disposed && !settings?.paused()) await recoverHeldExecutions()
+      if (gateOpen() && !disposed && !settings?.paused() && exclusiveResourceStore) await reconcileHeldResources({ backfill: false })
       if (gateOpen() && !disposed && !settings?.paused?.()) await continueExpansions()
       // Explicit tick is also the post-restart recovery entry: persisted usable
       // completions re-check only their planned dependents before backfill.
       if (gateOpen() && !disposed && !settings?.paused()) await recheckDependents()
+      if (gateOpen() && !disposed && !settings?.paused() && readIssuePlanOf) await refreshPlanSnapshots()
       if (startAuthorization) await preflightStartAuthorization()
       await drainReviewQueue()
+      const resBackfill = grantEligibleResourceWaiters()
       const { pending, ...summary } = runTick()
+      await wakePendingResourceParticipants(resBackfill.granted)
       const results = await Promise.all(pending)
       // A fast-released round can schedule a revision refresh from noteStarted;
       // let it quiesce so a caller's following tick sees settled decisions.
@@ -1695,6 +2614,14 @@ export function createCapacityService(ctx, deps, config = {}) {
       }
       return outcome
     },
+    async refreshIssuePlan(repoKey, issueNumber) {
+      if (!readIssuePlanOf || !gateOpen() || disposed || settings?.paused()) return null
+      const record = executionStore.getByIssue(repoKey, issueNumber)
+      if (!record) return null
+      const intake = intakeStore.listTakeovers().find(item => item.spaceId === record.spaceId && item.repoKey === record.repoKey && item.number === record.number)
+      if (!intake) return null
+      return refreshPlanFor(record, intake)
+    },
     // Exposed for tests/observability: which native sessions this run is managing.
     managedSessions,
     authorizationStops() { return stopController ? stopController.status() : [] },
@@ -1720,7 +2647,9 @@ export function createCapacityService(ctx, deps, config = {}) {
       if (!settings.paused() && after > before) {
         await drainReviewQueue()
         if (startAuthorization) await preflightStartAuthorization()
+        const resBackfill = grantEligibleResourceWaiters()
         const { pending, ...summary } = runTick()
+        await wakePendingResourceParticipants(resBackfill.granted)
         const results = await Promise.all(pending)
         return settingsSnapshot({ granted: summary.granted, results })
       }
@@ -1735,7 +2664,9 @@ export function createCapacityService(ctx, deps, config = {}) {
       if (!settings.paused() && after > before) {
         await drainReviewQueue()
         if (startAuthorization) await preflightStartAuthorization()
+        const resBackfill = grantEligibleResourceWaiters()
         const { pending, ...summary } = runTick()
+        await wakePendingResourceParticipants(resBackfill.granted)
         const results = await Promise.all(pending)
         return settingsSnapshot({ granted: summary.granted, results })
       }
@@ -1773,13 +2704,17 @@ export function createCapacityService(ctx, deps, config = {}) {
       pushSettingsToBackfill()
       // Reconcile completions missed while restart recovery was paused.
       if (!disposed && gateOpen()) await recoverHeldExecutions()
+      if (!disposed && gateOpen() && !settings.paused() && exclusiveResourceStore) await reconcileHeldResources({ backfill: false })
       if (!disposed && gateOpen() && !settings.paused()) await recheckDependents()
+      if (!disposed && gateOpen() && !settings.paused() && readIssuePlanOf) await refreshPlanSnapshots()
       await drainReviewQueue()
       if (gateOpen() && !disposed && !settings?.paused?.()) await continueExpansions()
       // Resume backfills immediately, but only up to the configured limit:
       // planCapacity grants nothing while occupancy is at or above the cap.
       if (startAuthorization) await preflightStartAuthorization()
+      const resBackfill = grantEligibleResourceWaiters()
       const { pending, ...summary } = runTick()
+      await wakePendingResourceParticipants(resBackfill.granted)
       const results = await Promise.all(pending)
       if (reviewPool) {
         reviewPool.retryDeferred?.({ autoOnly: true })
@@ -1787,6 +2722,98 @@ export function createCapacityService(ctx, deps, config = {}) {
       }
       return settingsSnapshot({ granted: summary.granted, results })
     },
+    hasActiveExecutionSlot(record) {
+      if (!record || record.seats?.at(-1)?.status !== 'held') return false
+      return heldFromExecutions([record], { participations: [], isSessionWaiting, isExcludedSession }).length > 0
+    },
+    checkSessionSlot({ sessionId = null, kind = 'participant', leadSessionId = null, summaryOwnerSessionId = null, issueKey = null, slot = null, plannedCount = 0 } = {}) {
+      if (!gateOpen() || settings?.paused() || capacityBackfill.paused) {
+        return { allowed: false, reason: 'paused', message: 'Hive 调度已暂停，暂不派发参与会话。' }
+      }
+      const snap = capacityBackfill.snapshot()
+      const reservations = (slot?.status === 'granted' && issueKey && slot.issueKey === issueKey)
+        ? snap.reservations.filter(item => item?.issueKey !== issueKey)
+        : snap.reservations
+      const unique = uniqueHeldLeases(currentHeldLeases(reservations))
+      const occupied = unique.size
+      const limit = settings ? settings.effectiveCapacity() : capacityBackfill.capacity
+      if (kind === 'temporary_helper') {
+        const ownerId = summaryOwnerSessionId || leadSessionId || null
+        const ownerLease = ownerId ? unique.get('session:' + ownerId) : null
+        // Temporary helpers do not acquire their own seat or enter prompt delivery;
+        // they require a real active execution/participant seat held by their owner.
+        if (ownerLease && (ownerLease.kind === 'execution' || ownerLease.kind === 'participant')) {
+          return { allowed: true, shared: true, ownerSessionId: ownerId, occupied, limit }
+        }
+        return {
+          allowed: false,
+          reason: 'waiting-capacity',
+          message: '临时代理所属主责会话无真实活跃执行席位（当前 ' + occupied + '/' + limit + '），拒绝凭空位放行。',
+          occupied,
+          limit,
+        }
+      }
+      if (sessionId && isExcludedSession(sessionId)) {
+        return { allowed: true, shared: true, occupied, limit }
+      }
+      if (sessionId && unique.has('session:' + sessionId)) {
+        return { allowed: true, shared: true, occupied, limit }
+      }
+      const extra = Number.isSafeInteger(plannedCount) && plannedCount > 0 ? plannedCount : 0
+      if (occupied + extra >= limit) {
+        return {
+          allowed: false,
+          reason: 'waiting-capacity',
+          message: '活跃执行会话名额已满（' + (occupied + extra) + '/' + limit + '），暂不派发新参与会话。',
+          occupied,
+          limit,
+        }
+      }
+      return { allowed: true, shared: false, occupied, limit }
+    },
+    notifyParticipationMutation() {
+      if (disposed || !gateOpen() || settings?.paused() || capacityBackfill.paused) return null
+      const resBackfill = grantEligibleResourceWaiters()
+      if (resBackfill.granted.length > 0) wakePendingResourceParticipants(resBackfill.granted).catch(() => {})
+      return runTick()
+    },
+    resources: exclusiveResourceStore ? {
+      request(args = {}) {
+        const result = exclusiveResourceStore.request({
+          ...args,
+          canGrantNow: candidate => canGrantResourceWaiter(candidate),
+        })
+        if (result.status === 'waiting') markResourceWait(result.entry)
+        return result
+      },
+      query(args = {}) {
+        return exclusiveResourceStore.query(args)
+      },
+      hold(args = {}) {
+        return exclusiveResourceStore.hold(args)
+      },
+      unhold(args = {}) {
+        return exclusiveResourceStore.unhold(args)
+      },
+      reconcile(args = {}) {
+        return reconcileHeldResources(args)
+      },
+      async release(args = {}) {
+        const released = exclusiveResourceStore.release(args)
+        if (!released.released) return { ...released, backfilled: [], skipped: [] }
+        resolveResourceWait(released.entry, { cancelled: true })
+        if (released.cancelledWait) return { ...released, backfilled: [], skipped: [] }
+        const bf = await runResourceBackfill()
+        return {
+          ...released,
+          backfilled: bf.granted,
+          skipped: bf.skipped,
+          ...(bf.participantWakes?.length ? { participantWakes: bf.participantWakes } : {}),
+          ...(bf.wake ? { wake: bf.wake } : {}),
+        }
+      },
+      backfill: runResourceBackfill,
+    } : null,
   }
   // Install the settle listener eagerly so no session that starts settling in the
   // same tick is missed; it only ever acts on managedSessions (this run), so on
@@ -1812,6 +2839,7 @@ export function createCapacityService(ctx, deps, config = {}) {
   // T54a manual reconnect entry (internal, no model-visible tool): read-only
   // reconciliation against the saved requirement, authorization, commits and
   // receipts. It never resends a succeeded action and never advances on its own.
+  capacityService.isExcludedSession = isExcludedSession
   capacityService.offline = offlineStore ? {
     store: offlineStore,
     status(repoKey, number) { return offlineStore.getByIssue(repoKey, number) },

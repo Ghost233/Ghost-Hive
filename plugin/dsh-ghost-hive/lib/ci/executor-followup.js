@@ -10,6 +10,7 @@ import path from 'node:path'
 import { createHash } from 'node:crypto'
 import { parseIssueReference } from '../github-issue.js'
 import { spaceLifecycleOf } from '../store.js'
+import { isSummaryIntake } from '../owner/convert.js'
 
 export const MAX_FOLLOWUP_DELAY_SECONDS = 86400
 const BLOCKED_RETRY_MS = 5000
@@ -165,7 +166,7 @@ export function createExecutorFollowUpService(options = {}) {
     const intake = intakeOf(followup)
     if (!intake) return { ok: false, state: 'cancelled', reason: '工单接管登记已不存在' }
     if (intake.startIntent?.requested !== true || intake.startIntent.revoked === true) return { ok: false, state: 'cancelled', reason: '工单未处于已授权开工状态' }
-    if (intake.issueState === 'CLOSED' || intake.scope?.state === 'cancelled' || intake.hold?.active === true || intake.queue?.hold) {
+    if (intake.issueState === 'CLOSED' || intake.scope?.state === 'cancelled' || isSummaryIntake(intake) || intake.hold?.active === true || intake.queue?.hold) {
       return { ok: false, state: 'cancelled', reason: '工单已暂停、暂缓、取消或关闭' }
     }
     if (!record) return { ok: false, state: 'cancelled', reason: '执行登记已不存在' }
@@ -398,7 +399,7 @@ export function createExecutorFollowUpService(options = {}) {
     const space = hiveStore?.getSpace?.(intake.spaceId) ?? store?.getSpace?.(intake.spaceId) ?? null
     const lifecycle = lifecycleOf({ spaceId: intake.spaceId })
     if (!space || lifecycle !== 'active') throw new ExecutorFollowUpError('FOLLOWUP_SPACE_INACTIVE', '所属空间不存在或非活跃（' + lifecycle + '），不能安排一次性跟进。')
-    if (intake.startIntent?.requested !== true || intake.startIntent.revoked === true || intake.issueState === 'CLOSED' || intake.scope?.state === 'cancelled' || intake.hold?.active === true || intake.queue?.hold) {
+    if (intake.startIntent?.requested !== true || intake.startIntent.revoked === true || intake.issueState === 'CLOSED' || intake.scope?.state === 'cancelled' || isSummaryIntake(intake) || intake.hold?.active === true || intake.queue?.hold) {
       throw new ExecutorFollowUpError('FOLLOWUP_ISSUE_NOT_ACTIVE', '工单已暂停、暂缓、取消、关闭或未获开工授权，不能安排一次性跟进。')
     }
     const record = executionStore.getByIssue(ref.repoKey, ref.number) ?? null

@@ -1,13 +1,25 @@
 import fs from 'node:fs'
 import { workspaceDirectory, assertExecutionWorkspace } from './workspace.js'
-import { assertBusinessIssue, prepareIssueWorktree, WorktreePreparationError } from './worktree.js'
+import { assertBusinessIssue, checkSharedWriterHeld, isNoWorktreeMode, prepareIssueWorktree, WorktreePreparationError } from './worktree.js'
 import { verifyStartAuthorization } from './batch-authorization.js'
 import { planManualGate, summarizeUserTurns, boardContinueAutomaticIds } from './resume-guidance.js'
 import { redactSensitiveText } from './redact.js'
 import { structuredFailureOf } from './model-limits.js'
 import { executorWakeLines, executorContextBoundaryLines } from './skills/executor-protocol.js'
-import { inspectWorktree, prepareDispatchReuse, reusedSessionGuard, nativeWorkQueue } from './reuse/executor-reuse.js'
+import { inspectWorktree, prepareDispatchReuse, prepareSwitchBack, reusedSessionGuard, nativeWorkQueue } from './reuse/executor-reuse.js'
 import { assertStandaloneScene } from './standalone/scene.js'
+import {
+  resolveNoWorktreeMode,
+  normalizeWorkKind,
+  normalizeVerificationTarget,
+  resolveNoWorktreeWorkspace,
+  formatVerificationTargetLines,
+} from './no-worktree.js'
+import {
+  candidateNoticeLines,
+  evaluateCandidateArtifact,
+  hasCandidateArtifactSpec,
+} from './candidate-artifact.js'
 
 const dispatchChains = new Map()
 const syncChains = new Map()
@@ -259,12 +271,22 @@ function executorAutonomyLines() {
 }
 
 export function buildDispatchPrompt({ record, deliveryId, instruction, intake = null }) {
-  const lines = [
-    `[HIVE-DISPATCH issue=${record.issueKey} dispatch=${record.dispatchId} delivery=${deliveryId} worktree=${record.worktreePath} branch=${record.branch}]`,
-    '你正在该工单的隔离工作树中执行任务。请先核对当前目录与分支，再阅读工单与仓库上下文。',
-    '提交候选并确认工作树干净后，用前台 Bash 跑验收测试。命令第一行写 # [HIVE-TEST]，从第二行开始写测试命令，供独立审查引用。',
-    '若本单需要正式合入且已获准写工单评论，持席期间、回交前用 hive_read_work_records 核对本次候选。缺执行记录时用 hive_record_work 在本单留档，role=execution、kind=verification、node=execution，填写实际取舍 tradeoffs、分支与提交 version、实测命令和退出结果 verification、可核验的原单链接 evidence。不得编造链接或代签，受阻时原样回报。',
-  ]
+  const isNoWorktree = record.worktreeMode === 'no-worktree'
+  const lines = isNoWorktree
+    ? [
+        `[HIVE-DISPATCH issue=${record.issueKey} dispatch=${record.dispatchId} delivery=${deliveryId} mode=no-worktree workKind=${record.workKind ?? 'verification'}]`,
+        `你正在执行无工作树${record.workKind === 'investigation' ? '调查' : '验证'}任务：不创建临时 Git 分支、不修改源码。`,
+        ...formatVerificationTargetLines(record.verificationTarget),
+        ...candidateNoticeLines(record.candidateResolution),
+        '回传结果时请记录实际执行者、受验版本、环境与证据，区分开发自测（self-test）与独立验证（independent）；若版本不明，须限定结论范围。如需修改源码，请先回报申请分配工作树。',
+      ]
+    : [
+        `[HIVE-DISPATCH issue=${record.issueKey} dispatch=${record.dispatchId} delivery=${deliveryId} worktree=${record.worktreePath} branch=${record.branch}]`,
+        '你正在该工单的隔离工作树中执行任务。请先核对当前目录与分支，再阅读工单与仓库上下文。',
+        ...candidateNoticeLines(record.candidateResolution),
+        '提交候选并确认工作树干净后，用前台 Bash 跑验收测试。命令第一行写 # [HIVE-TEST]，从第二行开始写测试命令，供独立审查引用。',
+        '若本单需要正式合入且已获准写工单评论，持席期间、回交前用 hive_read_work_records 核对本次候选。缺执行记录时用 hive_record_work 在本单留档，role=execution、kind=verification、node=execution，填写实际取舍 tradeoffs、分支与提交 version、实测命令和退出结果 verification、可核验的原单链接 evidence。不得编造链接或代签，受阻时原样回报。',
+      ]
   const ticket = ticketContextLines(intake, record)
   if (ticket !== null) lines.push('', ...ticket)
   // #206: every dispatch carries the executor role Skill pointer plus pickup,
@@ -272,6 +294,21 @@ export function buildDispatchPrompt({ record, deliveryId, instruction, intake = 
   lines.push('', ...executorWakeLines({ record, intake }))
   if (record?.lastReuse?.fromIssueKey) {
     lines.push('', ...executorContextBoundaryLines({ fromIssueKey: record.lastReuse.fromIssueKey, toIssueKey: record.issueKey ?? '本单', originalUrl: intake?.url ?? intake?.baseline?.url ?? null }))
+  }
+  const restored = record?.lastReuse?.restoredCheckpoint
+  if (restored) {
+    const progress = restored.progress ?? {}
+    const uncommitted = restored.uncommitted ?? {}
+    const nextEntry = restored.nextEntry ?? {}
+    lines.push(
+      '',
+      '暂离前现场恢复（仅属本单，不继承前一单要求或成果）：',
+      `- 进展：状态 ${progress.status ?? '未知'}，分支 ${progress.branch ?? record.branch ?? '未知'}，HEAD ${progress.head ?? '未知'}${progress.registeredWait?.condition ? '，等待条件：' + progress.registeredWait.condition : ''}`,
+      uncommitted.clean === false
+        ? `- 未提交改动归属：${uncommitted.ownerIssueKey ?? record.issueKey}（${(uncommitted.files ?? []).join('、') || '见工作区状态'}）`
+        : '- 未提交改动归属：暂离时工作树干净',
+      `- 后续入口：${nextEntry.issueKey ?? record.issueKey}${nextEntry.originalUrl ?? intake?.url ? '（' + (nextEntry.originalUrl ?? intake?.url) + '）' : ''}，目录 ${nextEntry.worktreePath ?? record.worktreePath}，分支 ${nextEntry.branch ?? record.branch}`,
+    )
   }
   lines.push('', ...executorAutonomyLines())
   if (typeof instruction === 'string' && instruction.trim() !== '') lines.push('', instruction.trim())
@@ -564,6 +601,7 @@ export async function syncExecution({
       const seat = next.seats.at(-1)
       if (seat?.status === 'held') next.status = compaction.running || turns.open ? 'active' : 'dispatched'
       else next.status = 'settled'
+      next.pureWaitingInput = false
     })
 
     // T22 manual gate (Q25/Q34/Q113): fold genuine user turns from the freshly
@@ -597,7 +635,11 @@ export async function syncExecution({
           if (delivery === next.deliveries.at(-1) && next.lastError?.phase === 'prompt-unknown') next.lastError = null
         }
       }
-      next.status = gate.failures.some(reason => String(reason).startsWith('pending-input:')) ? 'waiting-input' : 'active'
+      const isWaitingInput = gate.failures.some(reason => String(reason).startsWith('pending-input:'))
+      const hasRunningOrUnverified = gate.failures.some(reason => !NON_ACTIVITY.has(reason) && !String(reason).startsWith('pending-input:'))
+      const deliveryUnknown = next.deliveries.some(item => item?.status === 'unknown')
+      next.status = isWaitingInput ? 'waiting-input' : 'active'
+      next.pureWaitingInput = Boolean(isWaitingInput && !hasRunningOrUnverified && !deliveryUnknown)
     })
     const round = roundForSeat(record)
     if (!round) return executionStore.getById(executionId)
@@ -611,7 +653,12 @@ export async function syncExecution({
       return executionStore.releaseSeat(executionId, options).record
     }
     if (delivery.status === 'unknown') {
-      executionStore.update(executionId, next => { if (next.seats.at(-1)?.status === 'held') next.status = 'waiting-verification' })
+      executionStore.update(executionId, next => {
+        if (next.seats.at(-1)?.status === 'held') {
+          next.status = 'waiting-verification'
+          next.pureWaitingInput = false
+        }
+      })
       return executionStore.getById(executionId)
     }
     if (!allowRelease) return executionStore.getById(executionId)
@@ -921,8 +968,25 @@ export async function dispatchIssueExecution({
   replaceMissing = null,
   workingDirectory = null,
   reviewStore = null,
+  noWorktree = null,
+  worktreeMode = null,
+  workKind = null,
+  verificationTarget = null,
+  developerSessionIds = null,
+  liveSessions = null,
+  setPermission = null,
+  permissionPresets = null,
+  sharedDelivery = null,
+  stateDir = null,
+  outputRoot = null,
+  artifactRoots = null,
+  verifySignature = null,
+  verifiedArtifactReceipts = null,
 }) {
   if (openNewSession !== null && openNewSession !== 'user-requested') throw new Error('openNewSession 只接受 user-requested。')
+  if (sharedDelivery !== null && sharedDelivery !== undefined && (noWorktree === true || intake?.noWorktree === true || (worktreeMode !== 'worktree' && isNoWorktreeMode(intake)))) {
+    throw new WorktreePreparationError('SHARED_WORKTREE_NOWORKTREE_CONFLICT', 'noWorktree 模式与共享工作树互斥，不能同时启用。')
+  }
   const abort = defaultSignal(signal)
   const issueKey = `${intake.repoKey}#${intake.number}`
 
@@ -965,6 +1029,17 @@ export async function dispatchIssueExecution({
     // before any seat/session/prompt side effect. Unless the user explicitly
     // requested a new session, never push onto an original execution that is
     // still live, queued, waiting for input, open or holding unsettled deliveries.
+    const useNoWorktree = resolveNoWorktreeMode({ noWorktree, worktreeMode, priorRecord, intake })
+    if (sharedDelivery !== null && sharedDelivery !== undefined && useNoWorktree) {
+      throw new WorktreePreparationError('SHARED_WORKTREE_NOWORKTREE_CONFLICT', 'noWorktree 模式与共享工作树互斥，不能同时启用。')
+    }
+    const escalatedFromNoWorktree = priorRecord?.worktreeMode === 'no-worktree' && !useNoWorktree
+    const normalizedWorkKind = useNoWorktree ? normalizeWorkKind(workKind, intake) : (workKind ? normalizeWorkKind(workKind, intake) : null)
+    const effectiveTargetInput = verificationTarget !== null ? verificationTarget : (intake?.verificationTarget ?? null)
+    const normalizedTarget = effectiveTargetInput !== null ? normalizeVerificationTarget(effectiveTargetInput) : null
+    const normalizedDeveloperIds = Array.isArray(developerSessionIds)
+      ? [...new Set(developerSessionIds.filter(id => typeof id === 'string' && id.trim() !== '').map(id => id.trim()))]
+      : null
     if (space?.multiRepoMode) assertBusinessIssue(space, intake)
     if (intake?.standalone) {
       await assertStandaloneScene({ space, intake, execution: priorRecord, workspaceRegistry, env })
@@ -1011,22 +1086,92 @@ export async function dispatchIssueExecution({
       throw new Error(`当前席位绑定投递 ${heldSeat.deliveryId}；新一轮投递必须等上一轮停稳并释放。`)
     }
 
+    let noWorktreeWorkspacePath = null
+    let effectiveNoWorktree = useNoWorktree
+    let candidateResolution = null
+    let candidateEscalated = false
     try {
-      const prepared = await prepareWorktree({
-        space, intake, slot, intakeStore, store: worktreeStore, env, postCreate, iterationStore,
-        assertRegistrationCurrent() {
-          if (!executionStore.getById(record.id)) throw new Error('工作树准备期间原执行登记已清除，请重新接管工单。')
-        },
-      })
-      record = executionStore.update(record.id, next => {
-        next.worktreeId = prepared.record.id
-        next.worktreePath = prepared.record.path
-        next.branch = prepared.record.branch
-        next.baseCommit = prepared.record.baseCommit
-        next.status = 'prepared'
-        next.attempts += 1
-        next.lastError = null
-      })
+      const resolvedRepoWorkspace = useNoWorktree ? resolveNoWorktreeWorkspace({ space, intake, workspaceRegistry }) : null
+      if (normalizedTarget && hasCandidateArtifactSpec(normalizedTarget)) {
+        let repoWorkspacePath = resolvedRepoWorkspace?.workspacePath ?? null
+        if (!repoWorkspacePath && space && intake?.repoKey) {
+          try { repoWorkspacePath = resolveNoWorktreeWorkspace({ space, intake, workspaceRegistry }).workspacePath } catch { repoWorkspacePath = null }
+        }
+        candidateResolution = evaluateCandidateArtifact({
+          target: normalizedTarget,
+          intake,
+          space,
+          executionStore,
+          recordId: record.id,
+          stateDir,
+          outputRoot,
+          repoWorkspacePath,
+          artifactRoots,
+          verifySignature,
+          verifiedArtifactReceipts,
+        })
+        if (!candidateResolution.stable && !candidateResolution.reuse && !candidateResolution.startPoint) {
+          throw new WorktreePreparationError('CANDIDATE_UNSTABLE', candidateResolution.stabilityReason ?? '受验候选不稳定且缺少固定 commit 或有效构建产物，拒绝在共享工作区执行。')
+        }
+        if (effectiveNoWorktree && candidateResolution.isolation?.fallbackToWorktree) {
+          effectiveNoWorktree = false
+        }
+      }
+      if (effectiveNoWorktree) {
+        const resolved = resolvedRepoWorkspace ?? resolveNoWorktreeWorkspace({ space, intake, workspaceRegistry })
+        noWorktreeWorkspacePath = resolved.workspacePath
+        record = executionStore.update(record.id, next => {
+          next.worktreeMode = 'no-worktree'
+          next.workKind = normalizedWorkKind
+          next.worktreeId = null
+          next.worktreePath = null
+          next.branch = null
+          next.baseCommit = null
+          next.issueBaseCommit = null
+          next.sharedDelivery = null
+          if (normalizedTarget !== null) next.verificationTarget = normalizedTarget
+          if (candidateResolution !== null) next.candidateResolution = candidateResolution
+          next.worktreeEscalationReason = null
+          if (normalizedDeveloperIds !== null) next.developerSessionIds = normalizedDeveloperIds
+          next.status = 'prepared'
+          next.attempts += 1
+          next.lastError = null
+        })
+      } else {
+        candidateEscalated = useNoWorktree && candidateResolution?.isolation?.fallbackToWorktree === true
+        if (candidateEscalated && !candidateResolution?.startPoint) {
+          throw new WorktreePreparationError('CANDIDATE_UNSTABLE', '无法隔离输出冲突且受验候选缺少固定 commit，拒绝按当前开发分支创建工作树。')
+        }
+        const prepared = await prepareWorktree({
+          space, intake, slot, intakeStore, store: worktreeStore, env, postCreate, iterationStore, sharedDelivery,
+          ...(candidateEscalated && candidateResolution?.startPoint ? { startPoint: candidateResolution.startPoint } : {}),
+          assertRegistrationCurrent() {
+            if (!executionStore.getById(record.id)) throw new Error('工作树准备期间原执行登记已清除，请重新接管工单。')
+          },
+        })
+        if ((escalatedFromNoWorktree || candidateEscalated) && space?.repo?.workspacePath && sameDirectory(prepared.record.path, space.repo.workspacePath)) {
+          throw new WorktreePreparationError('WORKTREE_ISOLATION_REQUIRED', '从无工作树切换修改源码时必须分配隔离工作树，不能直接使用绑定主检出目录。')
+        }
+        record = executionStore.update(record.id, next => {
+          next.worktreeMode = 'worktree'
+          if (normalizedWorkKind !== null) next.workKind = normalizedWorkKind
+          else if (escalatedFromNoWorktree) next.workKind = 'code'
+          if (escalatedFromNoWorktree) next.escalatedFromNoWorktreeAt = new Date().toISOString()
+          if (normalizedTarget !== null) next.verificationTarget = normalizedTarget
+          if (candidateResolution !== null) next.candidateResolution = candidateResolution
+          if (candidateEscalated) next.worktreeEscalationReason = candidateResolution.reason
+          if (normalizedDeveloperIds !== null) next.developerSessionIds = normalizedDeveloperIds
+          next.worktreeId = prepared.record.id
+          next.worktreePath = prepared.record.path
+          next.branch = prepared.record.branch
+          next.baseCommit = prepared.record.baseCommit
+          next.issueBaseCommit = prepared.record.issueBaseCommit ?? prepared.record.baseCommit
+          next.sharedDelivery = prepared.record.sharedDelivery ?? null
+          next.status = 'prepared'
+          next.attempts += 1
+          next.lastError = null
+        })
+      }
     } catch (error) {
       fail(executionStore, record.id, 'preparation', error)
       executionStore.releaseSeat(record.id, { reason: 'preparation-failed', evidence: { code: error?.code ?? null, message: String(error?.message ?? error).slice(0, 500) } })
@@ -1034,11 +1179,12 @@ export async function dispatchIssueExecution({
     }
 
     record = executionStore.getById(record.id)
+    const effectiveWorkspacePath = record.worktreePath ?? noWorktreeWorkspacePath
     // #224 on-demand reuse: only after B's worktree is really prepared, try a
     // settled execution session from another ticket in this same space/repo.
     let reusedSession = null
     let reuseFallback = null
-    if (record.sessionId === null && originalSessionId === null && openNewSession !== 'user-requested') {
+    if (!effectiveNoWorktree && record.sessionId === null && originalSessionId === null && openNewSession !== 'user-requested') {
       let decision
       try {
         decision = await prepareDispatchReuse({
@@ -1069,24 +1215,54 @@ export async function dispatchIssueExecution({
     if (replaceMissing && (exists || !stillAllowed() || executionStore.getById(record.id)?.sessionId !== record.sessionId)) {
       throw new Error('接续现场已变化，不另开。')
     }
-    const shared = exists && openNewSession !== 'user-requested' && record.sessions.at(-1)?.reason === 'reused'
-    if (exists && reusedSession === null) {
+    let shared = exists && openNewSession !== 'user-requested' && record.sessions.at(-1)?.reason === 'reused'
+    const escalateNewSession = exists && (escalatedFromNoWorktree || (candidateEscalated && priorRecord?.worktreeMode === 'no-worktree')) && originalSessionId === null
+    if (exists && reusedSession === null && !escalateNewSession) {
       const listed = await sessionController.list({}, abort)
       const row = (listed?.items ?? []).find(item => item.sessionId === record.sessionId) ?? null
-      if (row === null || (!shared && row.cwd !== undefined && !sameDirectory(row.cwd, record.worktreePath))) {
+      const cwdMismatch = row !== null && row.cwd !== undefined && !sameDirectory(row.cwd, effectiveWorkspacePath)
+      const needsSwitchBack = !effectiveNoWorktree && openNewSession !== 'user-requested' && workingDirectory && agents && row !== null && (cwdMismatch || record.switchCheckpoint?.active === true)
+      if (needsSwitchBack) {
+        const switched = await prepareSwitchBack({
+          executionId: record.id, executionStore, reviewStore, sessionController,
+          workspaceRegistry, agents, workingDirectory, signal: abort,
+        })
+        if (switched.action === 'switched' || switched.action === 'continue') {
+          reusedSession = switched
+          shared = true
+          record = switched.execution ?? executionStore.getById(record.id)
+        } else {
+          const hasActiveDelivery = record.deliveries.some(item => (item.status === 'accepted' || item.status === 'unknown') && item.endSeq === null)
+          if (!hasActiveDelivery) executionStore.releaseSeat(record.id, { reason: switched.reason === 'unregistered-session-cwd' ? 'session-ownership-unverified' : 'session-switch-unsafe', evidence: { recordedWorktree: effectiveWorkspacePath, actualCwd: row?.cwd ?? null, switchReason: switched.reason } })
+          if (switched.reason === 'unregistered-session-cwd') {
+            throw new Error(`执行会话 ${record.sessionId} 的工作树归属无法回读（记录 ${effectiveWorkspacePath}，实际 ${row?.cwd ?? '未知'}）；拒绝复用或另开。`)
+          }
+          const err = new Error(`无法安全切回执行会话 ${record.sessionId} 到 ${record.issueKey}（${switched.reason}）；保留原现场，不串单。`)
+          err.code = 'SESSION_SWITCH_UNSAFE'
+          err.reason = switched.reason
+          throw err
+        }
+      } else if (row === null || (!shared && cwdMismatch)) {
         const hasActiveDelivery = record.deliveries.some(item => (item.status === 'accepted' || item.status === 'unknown') && item.endSeq === null)
-        if (!hasActiveDelivery) executionStore.releaseSeat(record.id, { reason: 'session-ownership-unverified', evidence: { recordedWorktree: record.worktreePath, actualCwd: row?.cwd ?? null } })
-        throw new Error(`执行会话 ${record.sessionId} 的工作树归属无法回读（记录 ${record.worktreePath}，实际 ${row?.cwd ?? '未知'}）；拒绝复用或另开。`)
+        if (!hasActiveDelivery) executionStore.releaseSeat(record.id, { reason: 'session-ownership-unverified', evidence: { recordedWorktree: effectiveWorkspacePath, actualCwd: row?.cwd ?? null } })
+        throw new Error(`执行会话 ${record.sessionId} 的工作树归属无法回读（记录 ${effectiveWorkspacePath}，实际 ${row?.cwd ?? '未知'}）；拒绝复用或另开。`)
       }
-      const workspace = await ensureExecutionWorkspace({ workspaceRegistry, worktreePath: record.worktreePath, issueKey: record.issueKey, workspaceId: record.sessions.at(-1)?.workspaceId })
-      const membership = shared ? { workspaceId: workspace.id } : await assertWorkspaceMembership({ workspaceRegistry, workspace, sessionId: record.sessionId, worktreePath: record.worktreePath })
-      record = executionStore.update(record.id, next => {
-        next.sessions.at(-1).verifiedAt = new Date().toISOString()
-        next.sessions.at(-1).workspaceId = membership.workspaceId
-      })
+      if (reusedSession === null) {
+        const workspace = await ensureExecutionWorkspace({ workspaceRegistry, worktreePath: effectiveWorkspacePath, issueKey: record.issueKey, workspaceId: record.sessions.at(-1)?.workspaceId })
+        const membership = shared ? { workspaceId: workspace.id } : await assertWorkspaceMembership({ workspaceRegistry, workspace, sessionId: record.sessionId, worktreePath: effectiveWorkspacePath })
+        record = executionStore.update(record.id, next => {
+          next.sessions.at(-1).verifiedAt = new Date().toISOString()
+          next.sessions.at(-1).workspaceId = membership.workspaceId
+        })
+      } else {
+        record = executionStore.update(record.id, next => {
+          next.sessions.at(-1).verifiedAt = new Date().toISOString()
+          if (reusedSession.workspaceId) next.sessions.at(-1).workspaceId = reusedSession.workspaceId
+        })
+      }
     }
 
-    const needsNew = record.sessionId === null || openNewSession === 'user-requested' || !exists
+    const needsNew = record.sessionId === null || openNewSession === 'user-requested' || escalateNewSession || !exists
     if (needsNew && originalSessionId !== null) {
       // 自动续做：原会话丢失或不可恢复时不另开、不占该轮席位，保留原关联，
       // 等待用户显式恢复（#27）。
@@ -1097,11 +1273,11 @@ export async function dispatchIssueExecution({
       throw new Error(`原执行会话 ${record.sessionId} 已不可恢复；自动续做不另开新会话，保留原关联，等待用户恢复（#27）。`)
     }
     if (needsNew) {
-      const reason = record.sessionId === null ? (reuseFallback ? 'unsafe-switch-fallback' : 'initial') : (openNewSession === 'user-requested' ? 'user-requested' : 'unrecoverable')
+      const reason = record.sessionId === null ? (reuseFallback ? 'unsafe-switch-fallback' : 'initial') : ((openNewSession === 'user-requested' || escalateNewSession) ? 'user-requested' : 'unrecoverable')
       const replaces = record.sessionId
       let opened
       try {
-        opened = await createExecutionSession({ sessionController, workspaceRegistry, worktreePath: record.worktreePath, issueKey: record.issueKey })
+        opened = await createExecutionSession({ sessionController, workspaceRegistry, worktreePath: effectiveWorkspacePath, issueKey: record.issueKey })
       } catch (error) {
         fail(executionStore, record.id, 'session-creation', error)
         const gate = await gatherGate({ sessionController, agents, subagents, jobs, sessionId: record.sessionId, signal: abort }).catch(() => null)
@@ -1121,7 +1297,7 @@ export async function dispatchIssueExecution({
         next.lastError = null
       })
       try {
-        const membership = await assertWorkspaceMembership({ workspaceRegistry, workspace: opened.workspace, sessionId: opened.sessionId, worktreePath: record.worktreePath })
+        const membership = await assertWorkspaceMembership({ workspaceRegistry, workspace: opened.workspace, sessionId: opened.sessionId, worktreePath: effectiveWorkspacePath })
         record = executionStore.update(record.id, next => {
           next.sessions.at(-1).verifiedAt = new Date().toISOString()
           next.sessions.at(-1).workspaceId = membership.workspaceId
@@ -1130,6 +1306,40 @@ export async function dispatchIssueExecution({
         fail(executionStore, record.id, 'workspace-membership', error)
         throw error
       }
+    }
+    // #262: a no-worktree verification/investigation session runs at the bound
+    // repository workspace and MUST be locked read-only before receiving any prompt
+    // so it cannot directly edit main-checkout source code. Code edits must switch
+    // to an isolated worktree session.
+    if (effectiveNoWorktree) {
+      const effectiveSetPermission = typeof setPermission === 'function'
+        ? setPermission
+        : (typeof permissionPresets?.set === 'function' ? (live, preset) => permissionPresets.set(live, preset) : null)
+      const liveSession = liveSessions?.get?.(record.sessionId)
+      if (!effectiveSetPermission || liveSession === undefined || liveSession === null) {
+        const permError = new Error('无工作树执行必须将原生会话锁定为只读预设，但缺少权限设置入口或活跃会话；拒绝投递以防直接改动绑定主检出源码。')
+        permError.code = 'NO_WORKTREE_READONLY_REQUIRED'
+        fail(executionStore, record.id, 'permission-lock', permError)
+        const hasActiveDelivery = record.deliveries.some(item => (item.status === 'accepted' || item.status === 'unknown') && item.endSeq === null)
+        if (!hasActiveDelivery) executionStore.releaseSeat(record.id, { reason: 'readonly-lock-unavailable', evidence: { sessionId: record.sessionId } })
+        throw permError
+      }
+      try {
+        await effectiveSetPermission(liveSession, 'read-only')
+      } catch (error) {
+        const permError = new Error('无法将无工作树会话锁定为只读预设，拒绝投递：' + String(error?.message ?? error))
+        permError.code = 'NO_WORKTREE_READONLY_REQUIRED'
+        fail(executionStore, record.id, 'permission-lock', permError)
+        const hasActiveDelivery = record.deliveries.some(item => (item.status === 'accepted' || item.status === 'unknown') && item.endSeq === null)
+        if (!hasActiveDelivery) executionStore.releaseSeat(record.id, { reason: 'readonly-lock-failed', evidence: { sessionId: record.sessionId, message: String(error?.message ?? error).slice(0, 300) } })
+        throw permError
+      }
+      record = executionStore.update(record.id, next => {
+        next.permissionPreset = 'read-only'
+        if (next.sessions.at(-1)?.sessionId === next.sessionId) {
+          next.sessions.at(-1).permissionPreset = 'read-only'
+        }
+      })
     }
     // Re-validate the role model before any delivery: a Session created by an
     // earlier attempt whose model was never applied is retried here, and a
@@ -1164,11 +1374,11 @@ export async function dispatchIssueExecution({
     // mutable environment synchronously immediately before registering a delivery.
     const workspaceId = record.sessions.at(-1).workspaceId
     const checkEnvironment = workspaceRegistry.environments || workspaceRegistry.get(workspaceId)?.defaultEnvironmentId !== undefined
-    const verifyShared = shared ? await reusedSessionGuard({ workingDirectory, agents, sessionController, workspaceRegistry, sessionId: record.sessionId, workspaceId, expected: record.worktreePath, signal: abort }) : null
+    const verifyShared = shared ? await reusedSessionGuard({ workingDirectory, agents, sessionController, workspaceRegistry, sessionId: record.sessionId, workspaceId, expected: effectiveWorkspacePath, signal: abort }) : null
     if (checkEnvironment && !shared) {
       const rows = await sessionController.list({}, abort)
       const row = rows.items.find(item => item.sessionId === record.sessionId)
-      if (!sameDirectory(row?.cwd, record.worktreePath)) throw new Error('投递前无法核实执行会话工作目录。')
+      if (!sameDirectory(row?.cwd, effectiveWorkspacePath)) throw new Error('投递前无法核实执行会话工作目录。')
     }
 
     // T22 pre-prompt race window: every earlier check crossed awaits (fresh
@@ -1212,13 +1422,27 @@ export async function dispatchIssueExecution({
       throw new WorktreePreparationError('START_NOT_REQUESTED', finalAuthorization.message)
     }
     if (verifyShared && !verifyShared()) {
-      executionStore.releaseSeat(record.id, { reason: 'session-ownership-unverified', evidence: { recordedWorktree: record.worktreePath } })
+      executionStore.releaseSeat(record.id, { reason: 'session-ownership-unverified', evidence: { recordedWorktree: effectiveWorkspacePath } })
       throw new Error('投递前无法核实复用执行会话的有效工作目录或工作区归属。')
     }
     if (checkEnvironment) {
       const latest = workspaceRegistry.get(workspaceId)
-      assertExecutionWorkspace(workspaceRegistry, latest, fs.realpathSync(record.worktreePath))
+      assertExecutionWorkspace(workspaceRegistry, latest, fs.realpathSync(effectiveWorkspacePath))
       if (latest.id !== workspaceId || !latest.sessionIds.includes(record.sessionId)) throw new Error('投递前无法核实执行会话所在工作区。')
+    }
+    if (!effectiveNoWorktree) {
+      const writerCheck = checkSharedWriterHeld({ worktreeStore, worktreeId: record.worktreeId, issueKey: record.issueKey, action: '投递' })
+      if (!writerCheck.ok) {
+        const freshNow = executionStore.getById(record.id)
+        const heldNow = freshNow?.seats?.at(-1)
+        if (heldNow?.status === 'held' && heldNow.deliveryId === null) {
+          executionStore.releaseSeat(record.id, {
+            reason: 'shared-worktree-writer-conflict',
+            evidence: { holder: writerCheck.writer?.issueKey ?? null, worktreeId: writerCheck.record.id },
+          })
+        }
+        throw new WorktreePreparationError(writerCheck.code, writerCheck.message, { record: writerCheck.record })
+      }
     }
     const effectiveDelivery = requestedDelivery ?? record.dispatchId
     record = executionStore.update(record.id, next => {

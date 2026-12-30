@@ -35,7 +35,10 @@ export function openSupervisionSessionStore(filePath) {
     fs.renameSync(tmp, filePath)
     state = next
   }
-  return { filePath, load, save }
+  return {
+    filePath, load, save,
+    hasSession: sessionId => Object.values(state.relations).some(relation => relation.sessionId === sessionId),
+  }
 }
 
 const hashText = value => createHash('sha256').update(String(value)).digest('hex')

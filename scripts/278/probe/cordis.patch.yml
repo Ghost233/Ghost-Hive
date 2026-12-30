@@ -1,0 +1,5 @@
+# Ghost Hive #278 isolated Host probe bundle. Mounted only through a temporary --patch overlay.
+- insert:
+    - id: hive-278-probe
+      name: '@local/hive-278-probe'
+      config: {}

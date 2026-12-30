@@ -25,6 +25,7 @@ import { modelLimitEvidenceOf, planModelLimitWait } from './model-limits.js'
 import { executorReentryLines } from './skills/executor-protocol.js'
 import { buildCiInvestigationPrompt } from './ci/follow-up.js'
 import { buildExecutorFollowUpPrompt } from './ci/executor-followup.js'
+import { evaluateIssuePlanContinuation, PLAN_WAIT_KIND } from './supervision/plan-continuation.js'
 
 export const RESUME_STATES = new Set([
   'completed',
@@ -492,6 +493,70 @@ export function classifyResume({ record, intake, evidence = {} } = {}) {
     }
   }
 
+  // #253 唯一计划评论驱动接续与纯等待：有可靠计划时以 #250 就绪计算为准，
+  // 独立步骤继续、已有负责/已派发/阻塞项不重派，未勾选本身不触发唤醒。
+  const planWait = record?.safeWait?.kind === PLAN_WAIT_KIND ? record.safeWait : null
+  if (evidence.issuePlan && evidence.issuePlan.status !== 'none') {
+    const planEval = evaluateIssuePlanContinuation({ issuePlan: evidence.issuePlan, record, intake, evidence })
+    if (planEval.handled) {
+      if (planEval.action === 'resume') {
+        if (planWait && !planWait.consumedAt) {
+          const intact = planWait.sessionId === record?.sessionId
+            && planWait.worktreePath === record?.worktreePath
+            && planWait.branch === record?.branch
+            && record?.seats?.at(-1)?.status === 'released'
+          if (!intact) {
+            return { state: 'waiting-decision', reason: '计划阻塞条件变化，但原会话/工作树/分支或释放席位与等待时不一致，待人工核对现场', acceptance, fingerprint, evidenceSummary: { headCommit, safeWait: planWait, planDigest: planEval.planDigest } }
+          }
+        }
+        return {
+          state: 'resumable',
+          reason: planEval.reason,
+          acceptance,
+          fingerprint,
+          evidenceSummary: { headCommit, planDigest: planEval.planDigest },
+          planContinuation: planEval.planContinuation,
+          deliveryId: planEval.deliveryId,
+          instruction: planEval.instruction,
+        }
+      }
+      if (planEval.state === 'completed') {
+        return { state: 'completed', reason: planEval.reason, acceptance, fingerprint, evidenceSummary: { headCommit, planDigest: planEval.planDigest } }
+      }
+      return {
+        state: planEval.state,
+        reason: planEval.reason,
+        acceptance,
+        fingerprint,
+        evidenceSummary: { headCommit, planDigest: planEval.planDigest, ...(planWait ? { safeWait: planWait } : {}) },
+        ...(planEval.safeWaitProposal ? { safeWaitProposal: planEval.safeWaitProposal } : {}),
+      }
+    }
+  } else if (planWait && !planWait.consumedAt && planWait.active === true) {
+    return { state: 'waiting-external', reason: '仅余计划阻塞/等待步骤，释放名额休眠中：' + (Array.isArray(planWait.blockers) ? planWait.blockers.join('；') : ''), acceptance, fingerprint, evidenceSummary: { headCommit, safeWait: planWait } }
+  }
+
+  // 2b) 独占资源等待（#267）：等待期间不占用执行名额，条件变化并经名额/权限复核分配后
+  //     以稳定 deliveryId 唤醒原会话；默认保留应用数据。
+  const resourceWait = record?.safeWait?.kind === 'resource' ? record.safeWait : null
+  let resolvedResourceWait = null
+  if (resourceWait && !resourceWait.consumedAt) {
+    if (resourceWait.active === true) {
+      const label = Array.isArray(resourceWait.resourceIds) && resourceWait.resourceIds.length > 0 ? resourceWait.resourceIds.join(', ') : (resourceWait.condition ?? '独占资源')
+      return { state: 'waiting-external', reason: '等待独占资源分配：' + label + '；等待期间不占执行名额', acceptance, fingerprint, evidenceSummary: { headCommit, safeWait: resourceWait } }
+    }
+    if (resourceWait.resolvedAt) {
+      const intact = resourceWait.sessionId === record?.sessionId
+        && resourceWait.worktreePath === record?.worktreePath
+        && resourceWait.branch === record?.branch
+        && record?.seats?.at(-1)?.status === 'released'
+      if (!intact) {
+        return { state: 'waiting-decision', reason: '独占资源已分配，但原会话/工作树/分支与等待时不一致，待人工核对现场', acceptance, fingerprint, evidenceSummary: { headCommit, safeWait: resourceWait } }
+      }
+      resolvedResourceWait = resourceWait
+    }
+  }
+
   // 3) 待依赖：本工单计划项仍有未满足的前置产物（真实外部条件，持久化在
   //    已保存计划中）。等待期间不续做；只有名额已释放且登记过的同一现场等待
   //    在条件真正解除后才重新排队。计划缺失、条目缺失、计划条件变更或未知
@@ -598,9 +663,11 @@ export function classifyResume({ record, intake, evidence = {} } = {}) {
     return { state: 'waiting-decision', reason: '工作树提交谱系无法核实（回退/重写/证据未知），该轮保持待核实', acceptance, fingerprint, evidenceSummary: { headCommit, commitProgress } }
   }
   const progressed = commitProgress === 'advanced' || newChecks
-  const effectiveClearedWait = diagnosisClearedReason !== null && clearedWait !== null
-    ? clearedWait + '；' + diagnosisClearedReason
-    : (diagnosisClearedReason ?? clearedWait)
+  const resourceClearedReason = resolvedResourceWait
+    ? '独占资源 ' + (Array.isArray(resolvedResourceWait.resourceIds) ? resolvedResourceWait.resourceIds.join(', ') : '') + ' 已分配并核实名额与权限'
+    : null
+  const clearedParts = [clearedWait, diagnosisClearedReason, resourceClearedReason].filter(Boolean)
+  const effectiveClearedWait = clearedParts.length > 0 ? clearedParts.join('；') : null
   if (!progressed && effectiveClearedWait === null) {
     return { state: 'no-evidence', reason: '无新的可信成果证据（提交未前进、无验收勾选增长），不重复催促', acceptance, fingerprint, evidenceSummary: { headCommit, commitProgress } }
   }
@@ -609,7 +676,7 @@ export function classifyResume({ record, intake, evidence = {} } = {}) {
   if (items.length === 0) {
     return { state: 'waiting-decision', reason: '工单正文无验收清单，无法推导明确下一步，待用户/总管补充', acceptance, fingerprint, evidenceSummary: { headCommit } }
   }
-  return { state: 'resumable', reason: effectiveClearedWait ? effectiveClearedWait + '，剩余 ' + remaining.length + ' 项验收' : '存在新可信成果与 ' + remaining.length + ' 项剩余验收', ...(diagnosisGuidance ? { diagnosis: diagnosisGuidance } : {}), acceptance, fingerprint, evidenceSummary: { headCommit } }
+  return { state: 'resumable', reason: effectiveClearedWait ? effectiveClearedWait + '，剩余 ' + remaining.length + ' 项验收' : '存在新可信成果与 ' + remaining.length + ' 项剩余验收', ...(diagnosisGuidance ? { diagnosis: diagnosisGuidance } : {}), ...(resolvedResourceWait ? { resourceWait: resolvedResourceWait } : {}), acceptance, fingerprint, evidenceSummary: { headCommit } }
 }
 
 /**
@@ -627,14 +694,20 @@ export function planResume({ record, intake, evidence = {} } = {}) {
   if (classification.state !== 'resumable') {
     return { action: 'skip', ...classification }
   }
+  if (classification.planContinuation && classification.deliveryId && classification.instruction) {
+    return { action: 'resume', ...classification }
+  }
   const attempts = Number.isSafeInteger(record?.resume?.attempts) ? record.resume.attempts : 0
   const ciWake = classification.ci?.state === 'investigate' ? classification.ci : null
   const followUpWake = !ciWake && classification.followup?.state === 'ready' ? classification.followup : null
+  const resourceWake = !ciWake && !followUpWake && classification.resourceWait?.requestId ? classification.resourceWait : null
   const deliveryId = followUpWake
     ? followUpWake.deliveryId
     : ciWake
       ? (ciWake.deliveryId ?? 'hive-ci-' + intake.number + '-' + crypto.createHash('sha256').update(String(ciWake.wakeKey ?? ciWake.signature ?? '')).digest('hex').slice(0, 16))
-      : 'hive-resume-' + intake.number + '-' + (attempts + 1)
+      : resourceWake
+        ? 'hive-resource-' + intake.number + '-' + resourceWake.requestId
+        : 'hive-resume-' + intake.number + '-' + (attempts + 1)
   return {
     action: 'resume',
     ...classification,
@@ -643,7 +716,9 @@ export function planResume({ record, intake, evidence = {} } = {}) {
       ? buildExecutorFollowUpPrompt({ record, intake, classification, deliveryId })
       : ciWake
         ? buildCiInvestigationPrompt({ record, intake, classification, deliveryId })
-        : buildResumePrompt({ record, intake, classification, deliveryId }),
+        : resourceWake
+          ? buildResumePrompt({ record, intake, classification, deliveryId }) + '\n\n独占资源已就绪：' + (Array.isArray(resourceWake.resourceIds) ? resourceWake.resourceIds.join(', ') : '') + '（申请 ' + resourceWake.requestId + '）。请按默认保留应用数据的方式完成验证，完成后调用 hive_exclusive_resource(' + JSON.stringify({ action: 'release', requestId: resourceWake.requestId }) + ') 主动释放。'
+          : buildResumePrompt({ record, intake, classification, deliveryId }),
   }
 }
 

@@ -6,7 +6,7 @@
 import { createHash } from 'node:crypto'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
-import { cleanupDeliveryCurrent, planDeliveredCleanup, reclaimDeliveredResources, summarizeCleanupPlan } from './cleanup.js'
+import { cleanupDeliveryCurrent, planDeliveredCleanup, planIdleWorktreeCleanup, reclaimDeliveredResources, summarizeCleanupPlan } from './cleanup.js'
 import { resolveActionPolicy } from './authorization/start-policy.js'
 import { evaluateCleanupPolicy } from './authorization/cleanup-policy.js'
 import { planSessionArchives, archivePlannedSessions, DEFAULT_SESSION_IDLE_MS } from './cleanup-session-archive.js'
@@ -15,11 +15,13 @@ const execFileAsync = promisify(execFile)
 
 export function cleanupPlanDigest(plan, sessionPlan) {
   const payload = {
+    mode: plan.mode ?? 'delivered',
     spaceId: plan.spaceId, mainKey: plan.mainKey, mainNumber: plan.mainNumber, planFingerprint: plan.planFingerprint ?? null,
     deliverySummaryId: plan.delivery?.summaryId ?? null,
     resources: [...plan.resources].map(r => ({
       id: r.id, kind: r.kind, branch: r.branch ?? null, path: r.path ?? null, action: r.action,
       targetCommit: r.targetCommit ?? null, deliveredCommit: r.deliveredCommit ?? null,
+      sharedGroup: r.sharedGroup ? { key: r.sharedGroup.key ?? null, memberIds: [...(r.sharedGroup.memberIds ?? [])].sort() } : null,
       reasons: (r.reasons ?? []).map(reason => reason.code).sort(),
     })).sort((a, b) => String(a.id).localeCompare(String(b.id))),
     sessions: [...(sessionPlan?.candidates ?? []), ...(sessionPlan?.excluded ?? [])].map(c => ({ sessionId: c.sessionId, archivable: (sessionPlan?.candidates ?? []).includes(c), roles: c.roles }))
@@ -44,13 +46,18 @@ export function createCleanupService(options = {}) {
     executionStore: stores.executionStore ?? null,
     reviewStore: stores.reviewStore ?? null,
     adjudicationStore: stores.adjudicationStore ?? null,
+    participationStore: stores.participationStore ?? null,
+    exclusiveResourceStore: stores.exclusiveResourceStore ?? null,
     workspaceRegistry, getAgent: getAgent ?? (agents && typeof agents.get === 'function' ? sessionId => agents.get(sessionId) : null), readEvents, now, idleMs, keepSessionIds,
   })
 
-  async function previewMain({ space, intake }) {
-    const plan = await planDeliveredCleanup({ ...stores, space, intake, exec, sessionRecovery })
+  async function runPreview({ space, intake, scope = undefined, mode = 'delivered' }) {
+    const planner = mode === 'idle' ? planIdleWorktreeCleanup : planDeliveredCleanup
+    const plan = await planner({ ...stores, space, intake, ...(scope !== undefined ? { scope } : {}), exec, sessionRecovery })
     const scopeIssueKeys = (plan.scope ?? []).map(item => item.repoKey + '#' + item.number)
-    const sessionPlan = await planSessionArchives(sessionPlanOptions(space.id, scopeIssueKeys))
+    const sessionPlan = mode === 'idle'
+      ? { candidates: [], excluded: [] }
+      : await planSessionArchives(sessionPlanOptions(space.id, scopeIssueKeys))
     const planDigest = cleanupPlanDigest(plan, sessionPlan)
     const decision = await evaluateCleanupPolicy({
       store: authorizationStore, grantStore,
@@ -70,10 +77,9 @@ export function createCleanupService(options = {}) {
     return { plan, sessionPlan, planDigest, decision, authorizationSummary, sessionSummary, summary }
   }
 
-  async function executeMain({ space, intake, agent = null, trigger = 'manual' }) {
+  async function runExecute({ space, intake, scope = undefined, mode = 'delivered', agent = null, trigger = 'manual' }) {
     const spaceActive = canActInSpace(space.id)
-    const preview = await previewMain({ space, intake })
-    const issueKey = preview.plan.mainKey + '#' + preview.plan.mainNumber
+    const preview = await runPreview({ space, intake, scope, mode })
     const target = { repoKey: preview.plan.mainKey, issueKey: `${preview.plan.mainKey}#${preview.plan.mainNumber}`, spaceId: space.id }
     const policyStillValid = () => {
       try {
@@ -83,14 +89,17 @@ export function createCleanupService(options = {}) {
         return !resolveActionPolicy(authorizationStore.policy(), target, 'cleanup').forbidden
       } catch { return false }
     }
-    let decision = spaceActive && preview.plan.delivery.settled
+    const eligible = mode === 'idle'
+      ? (preview.plan.delivery.settled || preview.plan.reclaimable.length > 0)
+      : preview.plan.delivery.settled
+    let decision = spaceActive && eligible
       ? await evaluateCleanupPolicy({
           store: authorizationStore, grantStore,
           repoKey: target.repoKey, issueKey: target.issueKey, spaceId: space.id, planDigest: preview.planDigest,
           authorizeModel, now,
-          evidence: { trigger, sessionId: agent?.session?.id ?? null, mainRef: target.issueKey, deliverySettled: preview.plan.delivery.settled, reclaimableIds: preview.plan.reclaimable, archivableSessionIds: preview.sessionSummary.archivable },
+          evidence: { mode, trigger, sessionId: agent?.session?.id ?? null, mainRef: target.issueKey, deliverySettled: preview.plan.delivery.settled, reclaimableIds: preview.plan.reclaimable, archivableSessionIds: preview.sessionSummary.archivable },
         })
-      : { ...preview.decision, effect: 'deny', reason: spaceActive ? 'delivery-unverified' : 'space-inactive' }
+      : { ...preview.decision, effect: 'deny', reason: spaceActive ? (mode === 'idle' ? 'idle-reclaim-unverified' : 'delivery-unverified') : 'space-inactive' }
 
     if (decision.effect === 'allow' && (!policyStillValid() || (decision.grant && !grantStore?.consumeGrant?.(decision.grant.id)))) {
       decision = { ...decision, effect: 'deny', reason: 'cleanup-authorization-changed' }
@@ -117,7 +126,7 @@ export function createCleanupService(options = {}) {
       canReclaim: () => policyStillValid(),
     })
     let sessionResult = { archived: [], preserved: preview.sessionSummary.archivable.map(sessionId => ({ sessionId })) }
-    if (workspaceRegistry && typeof workspaceRegistry.archiveSession === 'function') {
+    if (mode !== 'idle' && workspaceRegistry && typeof workspaceRegistry.archiveSession === 'function') {
       try {
         sessionResult = await archivePlannedSessions({
           ...sessionPlanOptions(space.id, preview.plan.scope.map(item => item.repoKey + '#' + item.number)),
@@ -139,6 +148,22 @@ export function createCleanupService(options = {}) {
       reclaimed: result.reclaimed.map(r => r.id), preserved: result.preserved.map(r => r.id), absent: result.absent.map(r => r.id),
       resources: result.resources, sessions: { archived: archivedSessionIds, preserved: sessionResult.preserved.map(item => item.sessionId ?? item) },
     }
+  }
+
+  function previewMain({ space, intake }) {
+    return runPreview({ space, intake, mode: 'delivered' })
+  }
+
+  function executeMain({ space, intake, agent = null, trigger = 'manual' }) {
+    return runExecute({ space, intake, mode: 'delivered', agent, trigger })
+  }
+
+  function previewIdle({ space, intake, scope = undefined }) {
+    return runPreview({ space, intake, scope, mode: 'idle' })
+  }
+
+  function executeIdle({ space, intake, scope = undefined, agent = null, trigger = 'manual' }) {
+    return runExecute({ space, intake, scope, mode: 'idle', agent, trigger })
   }
 
   const inFlight = new Map()
@@ -165,5 +190,5 @@ export function createCleanupService(options = {}) {
     }
   }
 
-  return { previewMain, executeMain, afterSettlement }
+  return { previewMain, executeMain, previewIdle, executeIdle, afterSettlement }
 }

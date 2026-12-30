@@ -12,6 +12,7 @@ import path from 'node:path'
 import { parseIssueReference } from './github-issue.js'
 import { summarizeDelivery, summarizeTurns } from './execution.js'
 import { FOLLOWUP_TRIGGER_REASON } from './supervision/followup.js'
+import { isSummaryIntake } from './owner/convert.js'
 
 const MAX_CHECKS = 20
 const MAX_CHANGES = 24
@@ -886,8 +887,9 @@ export function supervisionTargetState({ record, intake = null, space = null } =
   if (lifecycle === 'archived') return { state: 'archived', checkable: false, reason: 'archived' }
   const status = record?.status ?? null
   const held = record?.seats?.at?.(-1)?.status === 'held'
-  if ((status === 'settled' || status === 'failed') && !held) return { state: 'completed', checkable: false, reason: 'completed' }
   if (intake?.issueState === 'CLOSED') return { state: 'completed', checkable: false, reason: 'completed' }
+  if (isSummaryIntake(intake) || Boolean(record?.convertedToSummary)) return { state: 'summary-only', checkable: false, reason: 'summary-only' }
+  if ((status === 'settled' || status === 'failed') && !held) return { state: 'completed', checkable: false, reason: 'completed' }
   // Seat reservation precedes the first native session. Its registration emits
   // another change, so start the stagger clock only once there is a target.
   if ((status === 'preparing' || status === 'prepared') && !record.sessionId && !record.originalSessionId) {

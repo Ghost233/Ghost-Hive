@@ -2,7 +2,7 @@
 // T59c (#84) isolated joint chain: upstream contract change -> downstream
 // rework (original issue reopened through a strict one-shot synthetic gh
 // fixture, same-origin session incremental repair, unaffected evidence kept)
-// -> third failed repair re-review stops the loop -> independent adjudication
+// -> third failed formal review stops the loop -> independent adjudication
 // without resetting rounds, without bypassing failed tests, product dispute
 // handed to the user. Real git worktrees/bare remote + real node --test
 // evidence + real persisted intake/rework/execution/review/adjudication
@@ -412,7 +412,7 @@ async function main() {
   const completedAxes = () => Object.fromEntries(REVIEW_AXES.map(key => [key, { checked: true, evidence: key + ': 对照原工单与候选提交逐项核对。' }]))
 
   let reviewResult
-  await check('C08', '替换候选进入独立审查：初审与三轮修复复审均附真实失败测试证据', async () => {
+  await check('C08', '替换候选进入独立审查：初审与两轮修复复审均附真实失败测试证据', async () => {
     const started = await startIndependentReview({
       space, intake: childIntake, executionStore, reviewStore, adjudicationStore, sessionController,
       executionId: acquired.record.id, reviewer, requirements,
@@ -429,7 +429,7 @@ async function main() {
       })
       if (round < MAX_REVIEW_ROUNDS) {
         await requestExecutorFix({ reviewStore, reviewId: started.record.id, deliveryId: 'fix-101-' + round, deliver })
-        // 修复轮仍roken：执行者三次尝试都没有让 onFailure 返回 null。
+        // 执行者两次修复都没有让 onFailure 返回 null。
         write(path.join(worktree, 'src/feature.mjs'), 'export function onFailure() { throw new Error("lost scene, attempt ' + round + '") }\n')
         await git(['add', '-A'], worktree)
         await git(['commit', '-q', '-m', 'fix: attempt ' + round + ' still loses the scene'], worktree)
@@ -439,25 +439,25 @@ async function main() {
     reviewResult = { reviewId: started.record.id, result }
     const record = result.record
     assert(record.status === 'adjudication-required' && result.loopStopped === true, 'loop not stopped: ' + record.status)
-    assert(record.rounds.length === 4, 'rounds ' + record.rounds.length)
+    assert(record.rounds.length === 3, 'rounds ' + record.rounds.length)
     assert(record.rounds.every(round => round.tests.length === 1 && round.tests[0].exitCode !== 0), 'a round lacks failing native evidence')
     assert(result.release === false && result.adjudication?.required === true, 'unexpected release/adjudication flag')
     return { status: record.status, rounds: record.rounds.length, roundExits: record.rounds.map(round => round.tests[0].exitCode), fixDeliveries: fixDeliveries.length }
   })
 
-  await check('C09', '不重置轮次、不跳过失败测试：第四轮后拒绝新轮，停止审查证据不可用，旧组合仍不放行', async () => {
+  await check('C09', '不重置轮次、不跳过失败测试：第三轮后拒绝新轮，停止审查证据不可用，旧组合仍不放行', async () => {
     const record = reviewStore.getById(reviewResult.reviewId)
     const extra = await submitReviewRound({
       reviewStore, reviewId: reviewResult.reviewId, reviewerSessionId: reviewer.sessionId, axes: completedAxes(),
       findings: [], tests: [], nativeTestRuns: [],
     }).then(() => 'accepted', error => error.code)
-    assert(extra === 'REVIEW_NOT_IN_REVIEW', 'fifth round accepted: ' + extra)
+    assert(extra === 'REVIEW_NOT_IN_REVIEW', 'fourth round accepted: ' + extra)
     const gate = reviewEvidenceGate(record, { candidate: record.currentCandidate.commit })
     assert(gate.usable === false && /adjudication-required/.test(gate.reason), 'stopped review evidence usable')
     assert(reviewMergeGate(record).allowed === false, 'merge gate allowed a stopped review')
     const oldAgain = downstreamDeliveryGate({ entries: [reworkStore.findByDownstream(CHILD_KEY)], finalEvidenceIds: ['merge-101-r1'] })
     assert(oldAgain.allowed === false, 'old combo leaked after repair')
-    return { fifthRound: extra, evidenceGate: gate.reason, mergeGate: reviewMergeGate(record).reason }
+    return { fourthRound: extra, evidenceGate: gate.reason, mergeGate: reviewMergeGate(record).reason }
   })
 
   const handoffs = []
@@ -479,7 +479,7 @@ async function main() {
       adjudicationId: opened.record.id, adjudicatorSessionId: adjudicator.sessionId,
       conclusion: 'ambiguous',
       items: [{ round: 1, findingId: null, summary: '「失败时必须保留现场」两种读法互相冲突', basis: '既可读作 onFailure 返回 null，也可读作抛出携带现场信息的错误；执行者与审查者按不同读法修复与拦截。' }],
-      evidence: '对照工单正文、四轮候选与真实测试输出：按哪种读法验收都会改变需求；交总管请用户澄清需求原文。',
+      evidence: '对照工单正文、三轮候选与真实测试输出：按哪种读法验收都会改变需求；交总管请用户澄清需求原文。',
       handoffDeliver,
     })
     const after = conclusion.record
@@ -489,7 +489,7 @@ async function main() {
     assert(/不放行结果、不授权合入、不修改需求、不重置审查轮次、不绕过失败测试/.test(handoffs[0].instruction), 'handoff guard text missing')
     assert(conclusion.releaseAuthorized === false && conclusion.mergeAuthorized === false, 'adjudication authorized release/merge')
     const review = conclusion.review
-    assert(review.status === 'adjudication-required' && review.rounds.length === 4, 'rounds reset or review reopened')
+    assert(review.status === 'adjudication-required' && review.rounds.length === 3, 'rounds reset or review reopened')
     assert(review.rounds.every(round => round.tests[0].exitCode !== 0), 'failing tests were skipped or rewritten')
     return { negatives, adjudication: after.status, handoff: after.handoff, rounds: review.rounds.length, release: conclusion.releaseAuthorized, merge: conclusion.mergeAuthorized }
   })
@@ -518,7 +518,7 @@ async function main() {
     const reworkRecord = reworkReloaded.findByDownstream(CHILD_KEY)
     assert(reworkRecord.status === 'repaired' && reworkRecord.replacementEvidence[0].supersedes === 'merge-101-r1', 'rework ledger lost')
     const review = reviewReloaded.getById(reviewResult.reviewId)
-    assert(review.status === 'adjudication-required' && review.rounds.length === 4 && review.rounds.every(round => round.tests[0].exitCode !== 0), 'review ledger changed')
+    assert(review.status === 'adjudication-required' && review.rounds.length === 3 && review.rounds.every(round => round.tests[0].exitCode !== 0), 'review ledger changed')
     const adjudications = adjudicationReloaded.list()
     assert(adjudications.length === 1 && adjudications[0].status === 'escalated' && adjudications[0].handoff.status === 'delivered', 'adjudication ledger mismatch')
     assert(fs.existsSync(path.join(rawDir, 'handoff-coordinator-' + adjudications[0].id.slice(0, 13) + '.md')), 'handoff evidence file missing')
@@ -548,8 +548,8 @@ async function main() {
       '旧组合不再放行：交付门禁阻止任一失效证据 id（C03）',
       '可信台账授权 + 白名单一次性合成 gh 重开原单 #101，回执可核对（C04）',
       '同源会话 session-exec-101 在同一工作树增量修正，替换证据 merge-101-r2 可追溯取代旧 id（C05–C07）',
-      '替换候选独立审查：初审 + 三轮修复复审全部附真实失败测试证据，第四轮后循环停止（C08）',
-      '不重置轮次、不跳过失败测试：第五轮拒绝、停止审查证据不可用、合入门禁拒绝（C09）',
+      '替换候选独立审查：初审 + 两轮修复复审全部附真实失败测试证据，第三轮后循环停止（C08）',
+      '不重置轮次、不跳过失败测试：第四轮拒绝、停止审查证据不可用、合入门禁拒绝（C09）',
       '独立裁定：裁定者血缘独立于双方；需求歧义正式交接总管主会话交用户；无放行、无合入、需求不被改写（C10）',
       '跨项交接证据从真实台账持久化记录写出，重载后完整（C11）',
     ],

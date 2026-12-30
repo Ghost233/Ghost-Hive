@@ -1,0 +1,4 @@
+# Temporary host-only probe for Ghost Hive #279/#280/#282 formal isolated review drills.
+- insert:
+    - id: hive-278-review-probe
+      name: "@local/hive-278-review-probe"

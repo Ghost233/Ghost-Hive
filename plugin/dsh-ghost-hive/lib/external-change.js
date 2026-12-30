@@ -513,8 +513,167 @@ export function deriveLedgerCloseReceipt({ record, integrationSettleStore = null
   }
 }
 
+const TRUSTED_SPLIT_SOURCES = new Set(['executor-authorized-split', 'owner-split-replacement', 'owner-authorized-split'])
+
+function parseCanonicalIssueKey(key) {
+  if (typeof key !== 'string') return null
+  const sep = key.lastIndexOf('#')
+  if (sep <= 0 || sep === key.length - 1) return null
+  const repoKey = key.slice(0, sep)
+  const numText = key.slice(sep + 1)
+  if (!/^\d+$/.test(numText)) return null
+  const number = Number(numText)
+  if (!Number.isSafeInteger(number) || number <= 0) return null
+  return { repoKey, number }
+}
+
+function ownerSplitGrantsOfPlan(plan) {
+  const out = []
+  if (Array.isArray(plan?.ownerSplitAuthorizations)) out.push(...plan.ownerSplitAuthorizations)
+  if (plan?.ownerSplitAuthorization) out.push(plan.ownerSplitAuthorization)
+  return out
+}
+
+function isVerifiedSplitEntry(entry, { parentKey, rootKey, spaceId, repoKey, rootRecord, byKey, grants }) {
+  if (!entry || typeof entry !== 'object') return null
+  if (entry.parentKey !== parentKey || entry.relation !== 'owner-split') return null
+  const parsedKey = parseCanonicalIssueKey(entry.key)
+  if (!parsedKey || parsedKey.repoKey !== repoKey || entry.key === parentKey) return null
+  if (typeof entry.at !== 'string' || !entry.at || typeof entry.sessionId !== 'string' || !entry.sessionId) return null
+  const auth = entry.authorization
+  if (!auth || typeof auth !== 'object' || auth.authorized !== true || auth.ownerSplit !== true) return null
+  if (!TRUSTED_SPLIT_SOURCES.has(auth.source)) return null
+  if (auth.scope?.parentKey !== parentKey || auth.scope?.rootKey !== rootKey || auth.scope?.repoKey !== repoKey) return null
+  if (entry.splitMeta !== undefined) {
+    if (!entry.splitMeta || typeof entry.splitMeta !== 'object') return null
+    if (entry.splitMeta.originTicketKey !== undefined && entry.splitMeta.originTicketKey !== parentKey) return null
+  }
+  const replacesKey = entry.replacesKey ?? null
+  const replacedBy = entry.replacementKey ?? null
+  if (auth.source === 'executor-authorized-split') {
+    if (auth.originSpaceId !== spaceId || typeof auth.originSessionId !== 'string' || !auth.originSessionId) return null
+  } else if (auth.source === 'owner-split-replacement') {
+    if (auth.originSpaceId !== spaceId || typeof replacesKey !== 'string' || !parseCanonicalIssueKey(replacesKey)) return null
+  } else if (auth.source === 'owner-authorized-split') {
+    if (typeof entry.grantId !== 'string' || !entry.grantId || auth.grantedBy?.grantId !== entry.grantId) return null
+    const grantValid = grants.some(grant => grant
+      && grant.id === entry.grantId
+      && grant.scope === 'owner-split'
+      && grant.source === 'direct-user-turn'
+      && grant.sourceTurn === 'current-real-user-message'
+      && grant.repoKey === repoKey
+      && grant.rootKey === rootKey
+      && (grant.grantedForKey === rootKey || grant.grantedForKey === parentKey))
+    if (!grantValid) return null
+  }
+
+  const planItem = rootRecord.plan.items.find(item => item?.key === entry.key)
+  if (!planItem || planItem.parentKey !== parentKey || planItem.iterationKey !== rootKey
+    || planItem.relation !== 'owner-split' || planItem.ownerSplit !== true) return null
+
+  const childRecord = byKey.get(entry.key)
+  if (!childRecord || childRecord.spaceId !== spaceId || childRecord.repoKey !== repoKey) return null
+  if (childRecord.parentKey !== rootKey || (childRecord.directParentKey ?? childRecord.parentKey) !== parentKey) return null
+
+  if (replacedBy !== null) {
+    const parsedReplacement = parseCanonicalIssueKey(replacedBy)
+    if (!parsedReplacement || parsedReplacement.repoKey !== repoKey || replacedBy === entry.key) return null
+    if (planItem.cancelled !== true || planItem.replacementKey !== replacedBy
+      || planItem.closeReason !== 'NOT_PLANNED' || planItem.countedAsCompleted !== false) return null
+    if (childRecord.scope?.state !== 'cancelled' || childRecord.scope?.replacementKey !== replacedBy
+      || childRecord.scope?.closeReason !== 'NOT_PLANNED' || childRecord.scope?.countedAsCompleted !== false) return null
+  } else {
+    if (planItem.included !== true || planItem.cancelled === true) return null
+  }
+
+  if (replacesKey !== null) {
+    const parsedOld = parseCanonicalIssueKey(replacesKey)
+    if (!parsedOld || parsedOld.repoKey !== repoKey || replacesKey === entry.key) return null
+    if (planItem.replacesKey !== replacesKey) return null
+  }
+
+  return {
+    key: entry.key,
+    replacesKey,
+    replacedBy,
+    linked: auth.source !== 'owner-authorized-split' || entry.created === true,
+  }
+}
+
+/**
+ * Derive registered native split-child keys for one parent issue strictly from
+ * persisted same-space Hive intake records (never from body text, titles,
+ * issue numbers, or unverified plan entries). Replaced old children remain
+ * registered while linked as NOT_PLANNED replacements of their active peer.
+ */
+export function deriveRegisteredSplitKeys({ record, intakeRecords = null }) {
+  const empty = { registered: new Set(), linked: new Set() }
+  if (!record || typeof record !== 'object' || !Array.isArray(intakeRecords)) return empty
+  const spaceId = record.spaceId
+  const repoKey = record.repoKey
+  if (typeof spaceId !== 'string' || !spaceId || typeof repoKey !== 'string' || !repoKey || !Number.isSafeInteger(record.number)) return empty
+  const parentKey = repoKey + '#' + record.number
+  const byKey = new Map()
+  for (const item of intakeRecords) {
+    if (!item || typeof item !== 'object' || item.spaceId !== spaceId) continue
+    if (typeof item.repoKey !== 'string' || !Number.isSafeInteger(item.number)) continue
+    byKey.set(item.repoKey + '#' + item.number, item)
+  }
+  const self = byKey.get(parentKey) ?? record
+  if (self.spaceId !== spaceId) return empty
+  const isPlanRoot = candidate => Boolean(candidate && candidate.spaceId === spaceId && candidate.plan?.version === 1 && Array.isArray(candidate.plan.items))
+  const rootRecord = isPlanRoot(self)
+    ? self
+    : (typeof self.parentKey === 'string' && self.parentKey ? (isPlanRoot(byKey.get(self.parentKey)) ? byKey.get(self.parentKey) : null) : null)
+  if (!rootRecord || !Array.isArray(rootRecord.plan.ownerSplits) || rootRecord.plan.ownerSplits.length === 0) return empty
+  const rootKey = rootRecord.repoKey + '#' + rootRecord.number
+  const grants = ownerSplitGrantsOfPlan(rootRecord.plan)
+
+  const candidates = new Map()
+  const tainted = new Set()
+  for (const entry of rootRecord.plan.ownerSplits) {
+    if (!entry || typeof entry !== 'object' || entry.parentKey !== parentKey) continue
+    const verified = isVerifiedSplitEntry(entry, { parentKey, rootKey, spaceId, repoKey, rootRecord, byKey, grants })
+    if (!verified) {
+      if (typeof entry.key === 'string') tainted.add(entry.key)
+      continue
+    }
+    const prior = candidates.get(verified.key)
+    if (prior && (prior.replacedBy !== verified.replacedBy || prior.replacesKey !== verified.replacesKey)) {
+      tainted.add(verified.key)
+      continue
+    }
+    candidates.set(verified.key, { ...verified, linked: Boolean(prior?.linked || verified.linked) })
+  }
+  for (const bad of tainted) candidates.delete(bad)
+
+  // Validate both directions of every replacement link until stable.
+  let changed = true
+  while (changed) {
+    changed = false
+    for (const [key, item] of candidates) {
+      if (item.replacedBy !== null) {
+        const next = candidates.get(item.replacedBy)
+        if (!next || next.replacesKey !== key) { candidates.delete(key); changed = true; continue }
+      }
+      if (item.replacesKey !== null) {
+        const prev = candidates.get(item.replacesKey)
+        if (!prev || prev.replacedBy !== key) { candidates.delete(key); changed = true }
+      }
+    }
+  }
+
+  const registered = new Set()
+  const linked = new Set()
+  for (const [key, item] of candidates) {
+    registered.add(key)
+    if (item.linked) linked.add(key)
+  }
+  return { registered, linked }
+}
+
 /** Compare one intake record with its current read-only GitHub state. */
-export function classifyTarget({ record, current, events = null, eventsError = null, accountLogin = null, closeReceipt = null }) {
+export function classifyTarget({ record, current, events = null, eventsError = null, accountLogin = null, closeReceipt = null, intakeRecords = null }) {
   const baseline = baselineOf(record)
   const items = []
   const key = record.repoKey + '#' + record.number
@@ -546,11 +705,27 @@ export function classifyTarget({ record, current, events = null, eventsError = n
 
   const beforeRelations = new Map((baseline.subIssues ?? []).map(item => [item.key, item.state ?? null]))
   const afterRelations = new Map(explicitRelations(current).map(item => [item.key, item.state ?? null]))
+  const nativeSubIssueKeys = new Set((current?.subIssues ?? []).map(item => item?.key).filter(Boolean))
+  const { registered: registeredSplits, linked: linkedSplits } = deriveRegisteredSplitKeys({ record, intakeRecords })
   for (const [relationKey, state] of afterRelations) {
-    if (!beforeRelations.has(relationKey)) items.push({ kind: 'sub-issue-added', severity: 'confirm', summary: `外部新增子单或关联：${relationKey}${state ? '（' + state + '）' : ''}` })
+    if (!beforeRelations.has(relationKey)) {
+      if (nativeSubIssueKeys.has(relationKey) && registeredSplits.has(relationKey)) continue
+      items.push({ kind: 'sub-issue-added', severity: 'confirm', summary: `外部新增子单或关联：${relationKey}${state ? '（' + state + '）' : ''}` })
+    }
   }
   for (const relationKey of beforeRelations.keys()) {
     if (!afterRelations.has(relationKey)) items.push({ kind: 'sub-issue-removed', severity: 'confirm', summary: `子单或关联被移除：${relationKey}` })
+  }
+  for (const splitKey of linkedSplits) {
+    if (!beforeRelations.has(splitKey) && !nativeSubIssueKeys.has(splitKey)) {
+      items.push({
+        kind: 'sub-issue-removed',
+        severity: 'confirm',
+        summary: current?.subIssuesTruncated
+          ? `已登记拆分子单的原生父子关系列表不完整或不可见：${splitKey}`
+          : `已登记拆分子单的原生父子关系被移除：${splitKey}`,
+      })
+    }
   }
 
   if (baseline.blockedBy) items.push(...dependencyChanges(baseline.blockedBy, dependencySnapshot(current)))

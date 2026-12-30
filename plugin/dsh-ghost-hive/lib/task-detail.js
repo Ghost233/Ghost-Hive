@@ -15,9 +15,43 @@ import { extractAcceptanceChecklist } from './acceptance-list.js'
 import { deriveIssueEvents } from './events.js'
 import { HISTORY_RETENTION_MS, filterHistoryEvents } from './retention.js'
 
-const ROLE_PRIORITY = { manager: 0, execution: 1, 'native-child': 2, parent: 3, child: 4 }
+const ROLE_PRIORITY = { manager: 0, execution: 1, participant: 2, 'native-child': 3, parent: 4, child: 5 }
 
 function fullKey(record) { return `${record.repoKey}#${record.number}` }
+
+function nonEmptyText(value) {
+  return typeof value === 'string' && value.trim() !== '' ? value : null
+}
+
+/** Only allow http(s) links in UI anchors; never pass javascript:/data:/custom schemes through. */
+export function safeHttpUrl(value) {
+  const text = nonEmptyText(value)
+  if (!text) return null
+  try {
+    const parsed = new URL(text)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null
+    return parsed.href
+  } catch {
+    return null
+  }
+}
+
+export const COUNT_BASIS = Object.freeze({
+  occupancy: '仅统计仍持有执行席位的受管工单，不代表已完成或已合入数量。',
+  activeMembers: '仅统计已登记且实时运行中的执行/正式参与会话（按会话 ID 去重），临时协助不计入独立会话。',
+  progress: '仅统计接管保存的执行计划就绪项 / 纳入项（绝对数量），不代表业务验收或交付完成度。',
+  checklist: '仅统计接管保存的正文验收清单勾选项（文档声明），不代表业务完成度。',
+  completedToday: '仅统计今日确有关闭时间证据且状态为 CLOSED 的工单，席位释放不计入。',
+  participation: '正式参与会话与临时协助分开统计；dispatch-unknown 不计为运行中。',
+  tests: '仅统计本轮审查登记的退出码为 0 的测试条目 / 本轮测试条目总数。',
+})
+
+export function executionForSpace(executions, spaceId, issueKey) {
+  const scopedSpaceId = nonEmptyText(spaceId)
+  const key = nonEmptyText(issueKey)
+  if (!Array.isArray(executions) || scopedSpaceId === null || key === null) return null
+  return executions.find(item => item?.issueKey === key && item?.spaceId === scopedSpaceId) ?? null
+}
 
 // 流水与收件箱（T45）共用同一条事件推导：从事件定位到本详情后，这里反查到的
 // 是同 id、同字段的同一事件（含执行席位/原生回执），不是第二套记录。
@@ -47,14 +81,183 @@ function checklistOf(requirement) {
   return { items, truncated: requirement.truncated }
 }
 
+// 验收清单：正文（或接管时保存的正文摘录）里明确声明的勾选项；勾选状态只是
+// 文档声明记录，截断时如实标明清单可能不完整，绝不代表业务完成度。
+export function checklistSummaryOf(requirement) {
+  if (!requirement) return null
+  const items = extractAcceptanceChecklist(requirement.excerpt)
+  if (items.length === 0) return null
+  const checkedCount = items.filter(item => item.checked === true).length
+  return {
+    items,
+    truncated: requirement.truncated === true,
+    checkedCount,
+    totalCount: items.length,
+    source: 'document-declaration',
+    representsCompletion: false,
+  }
+}
+
+export function workRecordsForIssue(workRecords, spaceId, issueKey) {
+  const scopedSpaceId = nonEmptyText(spaceId)
+  const key = nonEmptyText(issueKey)
+  if (!Array.isArray(workRecords) || scopedSpaceId === null || key === null) return []
+  return workRecords
+    .filter(item => item && item.spaceId === scopedSpaceId && item.issueKey === key)
+    .map(item => {
+      const kind = nonEmptyText(item.kind)
+      const node = nonEmptyText(item.node)
+      const status = nonEmptyText(item.status) ?? 'unknown'
+      const isPlan = kind === 'plan' || node === 'plan'
+      const baselineCommentUrl = isPlan ? safeHttpUrl(item.baseline?.comment?.url) : null
+      const receiptUrl = safeHttpUrl(item.receipt?.url)
+      const planCommentUrl = isPlan
+        ? (baselineCommentUrl ?? (status === 'verified' ? receiptUrl : null))
+        : null
+      return {
+        workKey: nonEmptyText(item.workKey),
+        kind,
+        node,
+        isPlan,
+        status,
+        title: nonEmptyText(item.title),
+        summary: nonEmptyText(item.summary),
+        reason: nonEmptyText(item.reason),
+        nextSteps: Array.isArray(item.nextSteps) ? item.nextSteps.filter(s => nonEmptyText(s)) : [],
+        blockers: Array.isArray(item.blockers) ? item.blockers.filter(s => nonEmptyText(s)) : [],
+        evidence: Array.isArray(item.evidence)
+          ? item.evidence.map(ev => ({ label: nonEmptyText(ev?.label) ?? '证据', url: safeHttpUrl(ev?.url) })).filter(ev => ev.url !== null)
+          : [],
+        baselineCommentUrl,
+        receiptUrl,
+        planCommentUrl,
+        updatedAt: nonEmptyText(item.updatedAt) ?? nonEmptyText(item.createdAt),
+      }
+    })
+    .sort((a, b) => String(b.updatedAt ?? '').localeCompare(String(a.updatedAt ?? '')))
+}
+
+export function summarizeParticipation(entry, { spaceId, issueKey, execution = null, sessionStates = null } = {}) {
+  if (!entry || typeof entry !== 'object') return null
+  if (entry.spaceId !== spaceId || entry.issueKey !== issueKey) return null
+  const live = sessionStates instanceof Map
+  const active = (Array.isArray(entry.assignments) ? entry.assignments : []).filter(a => a && a.status !== 'cancelled')
+  const missingSet = new Set()
+  const activeLiveIds = new Set()
+  let formalTotal = 0
+  let temporaryHelpers = 0
+  let reported = 0
+  let dispatchUnknown = 0
+  let dispatchFailed = 0
+  const assignments = active.map(a => {
+    const kind = a.kind === 'temporary_helper' ? 'temporary_helper' : 'participant'
+    const sessionId = kind === 'participant' ? nonEmptyText(a.sessionId) : null
+    const state = live && sessionId ? (sessionStates.get(sessionId) ?? null) : null
+    const stepIds = Array.isArray(a.stepIds) ? a.stepIds.filter(s => nonEmptyText(s)) : []
+    const reportedById = new Map((Array.isArray(a.lastReport?.steps) ? a.lastReport.steps : []).map(s => [s?.id, s?.status ?? null]))
+    const missingStepIds = stepIds.filter(stepId => !reportedById.has(stepId))
+    for (const stepId of missingStepIds) missingSet.add(stepId)
+    if (kind === 'participant') {
+      formalTotal += 1
+      if (a.status === 'reported') reported += 1
+      if (a.status === 'dispatch-unknown') dispatchUnknown += 1
+      if (a.status === 'dispatch-failed') dispatchFailed += 1
+      if (live && sessionId && state !== null && state.status !== 'idle') activeLiveIds.add(sessionId)
+    } else {
+      temporaryHelpers += 1
+    }
+    return {
+      assignmentId: nonEmptyText(a.assignmentId),
+      kind,
+      sessionId,
+      label: nonEmptyText(a.label) ?? (kind === 'temporary_helper' ? '临时协助' : '参与会话'),
+      stepIds,
+      apps: Array.isArray(a.apps) ? a.apps.filter(s => nonEmptyText(s)) : [],
+      contextMode: nonEmptyText(a.contextMode) ?? 'isolated',
+      continuityReason: nonEmptyText(a.continuityReason),
+      status: nonEmptyText(a.status) ?? 'unknown',
+      deliveryStatus: nonEmptyText(a.delivery?.status),
+      sessionStatus: state?.status ?? null,
+      model: state?.model ?? null,
+      summary: nonEmptyText(a.lastReport?.summary),
+      commentUrl: safeHttpUrl(a.lastReport?.commentUrl),
+      commentDigest: nonEmptyText(a.lastReport?.commentDigest),
+      reportedAt: nonEmptyText(a.lastReport?.reportedAt),
+      missingStepIds,
+    }
+  })
+  const liveExecId = nonEmptyText(execution?.sessionId)
+  const savedExecId = nonEmptyText(entry.primaryExecutorSessionId)
+  const missingStepIds = [...missingSet]
+  return {
+    primaryExecutor: {
+      sessionId: liveExecId ?? savedExecId,
+      transferred: false,
+      changedSinceAssignment: Boolean(savedExecId && liveExecId && savedExecId !== liveExecId),
+    },
+    formalTotal,
+    temporaryHelpers,
+    reported,
+    dispatchUnknown,
+    dispatchFailed,
+    activeLive: live ? activeLiveIds.size : null,
+    missingStepIds,
+    allAssignedStepsReported: active.length > 0 && missingStepIds.length === 0,
+    assignments,
+    // Alias for compact board views that read formal participant entries.
+    participants: assignments.filter(a => a.kind === 'participant'),
+  }
+}
+
+export function nextStepsOf({ workRecords = [], participation = null, blockers = null, review = null } = {}) {
+  const items = []
+  const seen = new Set()
+  const add = (text, source, detail = null) => {
+    const clean = nonEmptyText(text)
+    if (!clean) return
+    const key = `${source}:${clean}`
+    if (seen.has(key)) return
+    seen.add(key)
+    items.push({ text: clean, source, detail: nonEmptyText(detail) })
+  }
+  for (const wr of workRecords) {
+    for (const step of wr.nextSteps ?? []) add(step, 'work-record', wr.workKey)
+  }
+  if (participation && Array.isArray(participation.missingStepIds) && participation.missingStepIds.length > 0) {
+    add(`等待参与分工回报步骤：${participation.missingStepIds.join('、')}`, 'participation', null)
+  }
+  if (review && review.verdict && review.verdict !== 'pass' && review.verdict !== 'passed') {
+    add(`审查结论为 ${review.verdict}，需按发现项处理并提交复审`, 'review', review.id ?? null)
+  }
+  for (const blocker of blockers?.items ?? []) {
+    add(`解除阻塞：${blocker.text}`, 'blocker', blocker.kind ?? null)
+  }
+  return items
+}
+
+function originalPlanOf(record, participation, workRecords) {
+  const wrPlanUrl = workRecords.find(wr => wr.isPlan === true && wr.planCommentUrl)?.planCommentUrl ?? null
+  const partCommentUrl = participation?.assignments
+    ?.filter(a => a.kind === 'participant' && a.status === 'reported' && a.commentUrl && a.commentDigest)
+    .sort((a, b) => String(b.reportedAt ?? '').localeCompare(String(a.reportedAt ?? '')))[0]?.commentUrl ?? null
+  return {
+    issueUrl: safeHttpUrl(record?.url),
+    commentUrl: wrPlanUrl ?? partCommentUrl ?? null,
+    source: 'saved-plan-snapshot',
+    representsCompletion: false,
+  }
+}
+
 // 执行计划：父单展开保存的纳入范围与可开工状态，绝对口径，不推算百分比。
-function planOf(record) {
+function planOf(record, participation, workRecords) {
+  const originalPlan = originalPlanOf(record, participation, workRecords)
   const plan = record?.plan
   if (!plan || !Array.isArray(plan.items)) return null
   return {
     generatedAt: typeof plan.generatedAt === 'string' ? plan.generatedAt : null,
     scope: plan.scope ?? null,
     truncated: plan.truncated === true,
+    originalPlan,
     items: plan.items.map(item => ({
       key: item.key ?? null,
       repoKey: item.repoKey ?? null,
@@ -110,7 +313,7 @@ function workspaceOf(execution) {
   }
 }
 
-function collaboratorsOf({ record, intakes, execution, sessionStates, nativeChildren }) {
+function collaboratorsOf({ record, intakes, execution, sessionStates, nativeChildren, participation }) {
   const live = sessionStates instanceof Map
   const entries = []
   const seen = new Set()
@@ -123,6 +326,7 @@ function collaboratorsOf({ record, intakes, execution, sessionStates, nativeChil
       if (!existing.roles.includes(entry.role)) existing.roles.push(entry.role)
       existing.roles.sort((a, b) => (ROLE_PRIORITY[a] ?? 9) - (ROLE_PRIORITY[b] ?? 9))
       if (!existing.issueKey && entry.issueKey) { existing.issueKey = entry.issueKey; existing.issueTitle = entry.issueTitle ?? null }
+      if (!existing.label && entry.label) existing.label = entry.label
       return
     }
     seen.add(entry.sessionId)
@@ -145,6 +349,16 @@ function collaboratorsOf({ record, intakes, execution, sessionStates, nativeChil
     if (typeof execution.sessionId === 'string' && !lineage.some(entry => entry?.sessionId === execution.sessionId)) {
       push({ sessionId: execution.sessionId, role: 'execution', current: true })
     }
+  }
+  // 正式参与会话（#258）：仅纳入 kind === 'participant' 且有真实 sessionId 的成员；
+  // 临时协助不作为独立会话混入，由 participation 分区单列说明。
+  for (const part of participation?.participants ?? []) {
+    push({
+      sessionId: part.sessionId,
+      role: 'participant',
+      label: part.label,
+      stepIds: part.stepIds,
+    })
   }
   // 原生属下子会话：只展示明确挂在当前执行会话下的真实成员（sessionController.list
   // 的 parentSessionId 归属），不跨工单、不把共享总管当成子会话。
@@ -321,7 +535,7 @@ function deliveryProjectionOf({ record, key, executionPrs = [], reviews = [], in
     summary: deliveryStr,
     evidence: {
       executionPr: prRow ? { id: prRow.id, number: prNumber, url: prRow.verification?.url ?? prRow.pr?.url ?? null, status: prRow.status, branch: prRow.branch, baseBranch: prRow.baseBranch, candidateCommit: prRow.candidateCommit, verificationHeadSha: prRow.verification?.headSha ?? null, iterationId: prRow.iterationId, reviewId: prRow.reviewId } : null,
-      review: review ? { id: review.id, status: review.status, verdict, currentCandidate: review.currentCandidate?.commit ?? null, mergeAuthorized: review.mergeAuthorized ?? null, lastRound: lastRound ? { round: lastRound.round, verdict: lastRound.verdict, candidateCommit: lastRound.candidateCommit, tests } : null } : null,
+      review: review ? { id: review.id, status: review.status, verdict, currentCandidate: review.currentCandidate?.commit ?? null, mergeAuthorized: review.mergeAuthorized ?? null, roundsCount: Array.isArray(review.rounds) ? review.rounds.length : 0, findingsCount: Array.isArray(lastRound?.findings) ? lastRound.findings.length : 0, lastRound: lastRound ? { round: lastRound.round, verdict: lastRound.verdict, candidateCommit: lastRound.candidateCommit, tests, findingsCount: Array.isArray(lastRound.findings) ? lastRound.findings.length : 0 } : null } : null,
       integration: merge ? { id: merge.id, status: merge.status, branch: merge.branch ?? null, candidateCommit: merge.candidateCommit ?? null, mergeCommit, iterationId: merge.iterationId ?? null, reviewId: merge.reviewId ?? null, executionPrId: merge.executionPrId ?? null } : null,
       finalPr: candidate ? { id: candidate.id, status: candidate.status, complete: candidate.complete ?? null, number: candidate.pr?.number ?? null, url: candidate.pr?.url ?? null, headCommit: candidate.headCommit, headBranch: candidate.headBranch, targetBranch: candidate.targetBranch, iterationId: candidate.iterationId, integrationBranch: candidate.integrationBranch, sourceIssueKeys: Array.isArray(candidate.sources) ? candidate.sources.map(item => item.issueKey) : [], sourceCandidateCommits: Array.isArray(candidate.sources) ? candidate.sources.map(item => item.candidateCommit) : [] } : null,
       mainDelivery: mainDelivery ? { id: mainDelivery.id, status: mainDelivery.status, targetBranch: mainDelivery.approval?.targetBranch ?? mainDelivery.targetBranch ?? null, approvedCandidateCommit: mainDelivery.approval?.candidateCommit ?? mainDelivery.candidateCommit ?? null, headBefore: mainDelivery.delivery?.headBefore ?? null, headAfter: mainDelivery.delivery?.headAfter ?? null, mergeAuthorized: mainDelivery.mergeAuthorized ?? null } : null,
@@ -337,12 +551,38 @@ function deliveryProjectionOf({ record, key, executionPrs = [], reviews = [], in
   }
 }
 
-export function buildTaskDetail({ spaces = [], record = null, intakes = [], executions = [], sessionStates = null, nativeChildren = [], queueEntry = null, nowMs = Date.now(), retentionMs = HISTORY_RETENTION_MS, executionPrs = [], reviews = [], integrationMerges = [], finalCandidates = [], mainDeliveries = [] } = {}) {
+function runtimeStateOf(record, execution, sessionStates) {
+  const seat = execution?.seats?.at(-1) ?? null
+  const live = sessionStates instanceof Map
+  const execSessionId = nonEmptyText(execution?.sessionId)
+  const state = live && execSessionId ? (sessionStates.get(execSessionId) ?? null) : null
+  return {
+    issueState: record?.issueState ?? null,
+    executionStatus: nonEmptyText(execution?.status),
+    seat: nonEmptyText(seat?.status),
+    sessionId: execSessionId,
+    sessionStatus: state?.status ?? null,
+    model: state?.model ?? null,
+    branch: nonEmptyText(execution?.branch),
+    worktreePath: nonEmptyText(execution?.worktreePath),
+    manualGate: execution?.manualGate ?? null,
+    boardContinue: execution?.boardContinue ?? null,
+  }
+}
+
+export function buildTaskDetail({ spaces = [], record = null, intakes = [], executions = [], sessionStates = null, nativeChildren = [], queueEntry = null, nowMs = Date.now(), retentionMs = HISTORY_RETENTION_MS, executionPrs = [], reviews = [], integrationMerges = [], finalCandidates = [], mainDeliveries = [], participation = null, workRecords = [] } = {}) {
   if (!record) return null
   const key = fullKey(record)
-  const execution = executions.find(item => item.issueKey === key) ?? null
+  const execution = executionForSpace(executions, record.spaceId, key)
   const requirement = requirementOf(record)
-  const plan = planOf(record)
+  const checklist = checklistOf(requirement)
+  const checklistSummary = checklistSummaryOf(requirement)
+  const scopedWorkRecords = workRecordsForIssue(workRecords, record.spaceId, key)
+  const participationSummary = summarizeParticipation(participation, { spaceId: record.spaceId, issueKey: key, execution, sessionStates })
+  const plan = planOf(record, participationSummary, scopedWorkRecords)
+  const planIncluded = plan ? plan.items.filter(item => item.included === true && item.role !== 'evidence') : null
+  const planSummary = planIncluded ? { ready: planIncluded.filter(item => item.executableScope === 'ready').length, included: planIncluded.length, source: 'saved-plan-snapshot', representsCompletion: false } : null
+  const blockers = blockersOf(record, plan)
   const sameSpace = intakes.filter(item => item.spaceId === record.spaceId)
   const parent = sameSpace.find(item => fullKey(item) === record?.parentKey) ?? null
   const deliveryProjection = deliveryProjectionOf({ record, key, executionPrs, reviews, integrationMerges, finalCandidates, mainDeliveries })
@@ -361,17 +601,23 @@ export function buildTaskDetail({ spaces = [], record = null, intakes = [], exec
     issueState: record.issueState ?? null,
     labels: Array.isArray(record.labels) ? record.labels.map(label => (typeof label === 'string' ? label : label?.name)).filter(Boolean) : [],
     takenOverAt: record?.takeover?.takenOverAt ?? null,
+    runtimeState: runtimeStateOf(record, execution, sessionStates),
+    document: { checklist: checklistSummary, plan: planSummary },
     requirement,
-    checklist: checklistOf(requirement),
+    checklist,
     plan,
-    blockers: blockersOf(record, plan),
+    blockers,
     queue: queueOf(record, queueEntry),
     workspace: workspaceOf(execution),
     // 仅投影同一空间/主单/工单已登记的真实记录；未提供或查无记录时如实为 null。
     delivery: deliveryProjection.summary,
     deliveryEvidence: deliveryProjection.evidence,
+    participation: participationSummary,
+    workRecords: scopedWorkRecords,
+    nextSteps: nextStepsOf({ workRecords: scopedWorkRecords, participation: participationSummary, blockers, review: deliveryProjection.evidence.review }),
+    countBasis: COUNT_BASIS,
     flow: flowOf(record, execution, nowMs, retentionMs),
-    collaborators: collaboratorsOf({ record, intakes, execution, sessionStates, nativeChildren }),
+    collaborators: collaboratorsOf({ record, intakes, execution, sessionStates, nativeChildren, participation: participationSummary }),
     parent: parent ? relationOf(parent) : null,
     children: sameSpace.filter(item => item.parentKey === key).map(relationOf),
     consult: consultOf(spaces, record),

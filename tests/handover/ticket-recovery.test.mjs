@@ -402,6 +402,19 @@ function seedLedger(stateDir, gitF, space, options = {}) {
     extraRecords.push({ workKey: lostReceipt.workKey, kind: 'missing-receipt-comment' })
   }
 
+  if (options.extraPlanStatus) {
+    workStore.save({
+      workKey: options.extraPlanKey ?? 'wr-2510000000000001',
+      issueKey: REF.key,
+      spaceId: space.id,
+      ref: { key: REF.key, repoKey: REF.repoKey },
+      kind: 'plan',
+      node: 'plan',
+      status: options.extraPlanStatus,
+      markdown: '### 执行计划\n<!-- ghost-hive-issue-plan v1 issue=' + REF.key + ' -->\n',
+      gap: options.extraPlanStatus === 'verified' ? null : { code: 'github-unavailable', message: '执行计划暂存待同步。' },
+    })
+  }
   return { space: spaces.getSpace(space.id), execution: executions.getById(baseRecord.id), review, pr901, pr902, workStore, prepared, extraRecords }
 }
 
@@ -1000,4 +1013,36 @@ test('live CLOSED issue records issue-closed-on-github and rejects non-read-only
   assert.equal(wCancelled.sessionController.lastPromptText(SUCCESSOR), '')
   assert.equal(openExecutionStore(path.join(wCancelled.stateDir, 'executions.json')).getById(wCancelled.seeded.execution.id).sessionId, OLD)
   assert.deepEqual(wCancelled.readGhState().writeAttempts, [])
+})
+
+test('unsynced plan record blocks hive_handover_issue and non-read-only hive_recover_from_ticket without blocking read-only investigation', async t => {
+  const planKey = 'wr-2510000000000001'
+  const w = await createWorld(t, { extraPlanStatus: 'deferred', extraPlanKey: planKey })
+
+  // Read-only takeover investigation MUST still succeed.
+  const readOnly = await w.withFakeGh(() => w.tool('hive_recover_from_ticket').execute({ reference: REF.url, readOnly: true }, w.as(MANAGER)))
+  assert.equal(readOnly.mode, 'read-only')
+  assert.equal(readOnly.recovery.issue.title, '幂等重试封装与边界补齐')
+
+  // Formal non-read-only recovery MUST be blocked with zero handover/ownership change.
+  await assert.rejects(
+    w.withFakeGh(() => w.tool('hive_recover_from_ticket').execute({ reference: REF.url, toSessionId: SUCCESSOR }, w.as(MANAGER))),
+    error => error.code === 'HANDOVER_SYNC_REQUIRED',
+  )
+  assert.equal(openExecutionStore(path.join(w.stateDir, 'executions.json')).getById(w.seeded.execution.id).sessionId, OLD)
+  assert.equal(w.sessionController.lastPromptText(SUCCESSOR), '')
+
+  // Direct hive_handover_issue MUST also be blocked while plan sync is pending.
+  await assert.rejects(
+    w.withFakeGh(() => w.tool('hive_handover_issue').execute({ reference: REF.url, toSessionId: SUCCESSOR, kind: 'user-designated', reason: '直接交接测试' }, w.as(MANAGER))),
+    error => error.code === 'HANDOVER_SYNC_REQUIRED',
+  )
+  assert.equal(openExecutionStore(path.join(w.stateDir, 'executions.json')).getById(w.seeded.execution.id).sessionId, OLD)
+  assert.equal(w.sessionController.lastPromptText(SUCCESSOR), '')
+
+  // With a verified plan record loaded by apply(), formal recovery proceeds normally.
+  const wOk = await createWorld(t, { extraPlanStatus: 'verified', extraPlanKey: planKey })
+  const recovered = await wOk.withFakeGh(() => wOk.tool('hive_recover_from_ticket').execute({ reference: REF.url, toSessionId: SUCCESSOR, reason: '计划已同步后交接' }, wOk.as(MANAGER)))
+  assert.equal(recovered.handover.toSessionId, SUCCESSOR)
+  assert.equal(openExecutionStore(path.join(wOk.stateDir, 'executions.json')).getById(wOk.seeded.execution.id).sessionId, SUCCESSOR)
 })
