@@ -1,3 +1,4 @@
+import { sessionService } from './fixtures/owner-session.mjs'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -77,9 +78,15 @@ async function waitFor(predicate, { timeoutMs = 5000, intervalMs = 15 } = {}) {
 
 function seedLedger(stateDir, batches, tasks) {
   fs.mkdirSync(stateDir, { recursive: true })
+  const authorizations = {}
+  for (const task of Object.values(tasks)) {
+    if (task.status !== 'queued' || task.operation !== 'worktree-ignore') continue
+    task.authorizationId = 'auth-' + task.taskId
+    authorizations[task.authorizationId] = { id: task.authorizationId, operation: task.operation, status: 'active', targetRepoKeys: [task.repoKey] }
+  }
   fs.writeFileSync(
     path.join(stateDir, 'owner-tasks.json'),
-    JSON.stringify({ version: 1, batches, tasks, authorizations: {}, deliveries: {} }, null, 2),
+    JSON.stringify({ version: 1, batches, tasks, authorizations, deliveries: {} }, null, 2),
   )
 }
 
@@ -162,7 +169,7 @@ test('recovery blocks concurrent writes until reconcileOnRestart completes', asy
   const gate = makeDeferred()
   let scanEntered = false
   let initCalled = 0
-  const svc = createOwnerAsyncService({
+  const svc = sessionService({
     store,
     stateDir,
     exec: async (cmd, args, opts) => {
@@ -349,7 +356,7 @@ test('beforeHead is captured inside withRepoWriteLock via onBeforeWrite after ex
     repo: repo2,
     lifecycle: { state: 'active', since: new Date().toISOString(), reason: null },
   })
-  const svc = createOwnerAsyncService({ store, stateDir })
+  const svc = sessionService({ store, stateDir })
   t.after(() => svc.dispose())
 
   const releaseLock = makeDeferred()
@@ -417,7 +424,7 @@ test('startup recovery is read-only during pause and manual resume delivers to c
   let paused = true
   let initCalled = 0
   const delivered = []
-  const svc = createOwnerAsyncService({
+  const svc = sessionService({
     store,
     stateDir,
     notifyDebounceMs: 10,
@@ -529,7 +536,7 @@ test('unclear launched delegate write blocks same-repo writers and never blindly
   let promptCalls = 0
   let initCalledA = 0
   let initCalledB = 0
-  const svc = createOwnerAsyncService({
+  const svc = sessionService({
     store,
     stateDir,
     ctx: {
