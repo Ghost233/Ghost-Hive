@@ -1036,6 +1036,10 @@ export function openIntakeStore(filePath, { beforeWrite } = {}) {
         const current = findPlanItem(storedRoot, entry.ref.key)
         if (current && (current.cancelled || current.included === false)) continue
         const existing = findIn(next, entry.ref)
+        if (existing?.parentKey === rootRef.key && existing.spaceId === space.id && existing.scope?.source === 'board' && existing.scope.state === 'cancelled') {
+          if (current) cancelPlanItem(storedRoot, { ref: entry.ref, ...existing.scope, sessionId: 'ui:user', now })
+          continue
+        }
         const conflict = ownershipConflictFor(next, space, rootRef.key, existing)
         if (conflict) {
           const recorded = { ...conflict, requestedBy: rootRef.key, key: entry.ref.key, recordedAt: now }

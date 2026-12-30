@@ -78,6 +78,12 @@ test('planned child and root are cancelled independently, with an untouched sibl
   assert.equal((await f.cancel(request(1))).items[0].status, 'cancelled')
   assert.deepEqual(f.get(3), sibling)
   assert.deepEqual(f.board().rows.map(row => row.number), [3])
+  const child = f.board().rows[0]
+  assert.equal(child.currentWork.code, 'held')
+  assert.match(child.currentWork.reason, /主单已取消/)
+  assert.equal(child.controls.continue.allowed, false)
+  assert.equal(child.controls.cancel.allowed, true)
+  assert.equal(f.board().metrics.pending, 0)
 })
 
 test('only explicit remote close initiates GitHub writes and a lost receipt cannot replay', async t => {
@@ -134,4 +140,32 @@ test('stop cannot commit over new participants, a rebound session or a held seat
   }
   assert.deepEqual((await f.cancel(request(1, 2, 3))).items.map(i => i.status), ['blocked', 'blocked', 'blocked'])
   assert.equal(f.board().cancelledRows.length, 0)
+})
+
+test('a cancelled child missing from an earlier plan cannot abort sibling takeover', async t => {
+  const f = setup(t)
+  const items = [1, 2, 3].map(n => ({ ...ref(n), role: n === 1 ? 'root' : 'child', included: true }))
+  const issue = n => ({ title: `Issue ${n}`, url: `https://github.com/acme/app/issues/${n}`, state: 'OPEN' })
+  const takeover = (planItems, children) => f.service.intakeStore.takeOverPlan({
+    space: f.service.store.getSpace(spaceId), rootRef: ref(1), rootIssue: issue(1), sessionId: 'mgr',
+    plan: { version: 1, items: planItems }, included: children.map(item => ({ item, ref: ref(item.number), issue: issue(item.number) })),
+  })
+  takeover(items.slice(0, 1), [items[1]])
+  assert.equal((await f.cancel(request(2))).items[0].status, 'cancelled')
+  takeover(items, items.slice(1))
+  assert.equal(f.get(1).plan.items[1].cancelled, true)
+  assert.equal(f.get(2).scope.state, 'cancelled')
+  assert.equal(f.get(3).parentKey, ref(1).key)
+})
+
+test('remote precheck and lost durable receipt report distinct outcomes', async t => {
+  const f = setup(t)
+  f.take(1); f.take(2)
+  f.service.registry.list = () => []
+  const cancel = n => cancelBoardIssues(f.service, { ...request(n), closeGitHub: true }, undefined, async () => ({ github: 'closed' }))
+  assert.equal((await cancel(1)).items[0].github, 'failed')
+  f.service.registry.list = () => [{ id: 'ws', path: f.service.store.getSpace(spaceId).repo.workspacePath }]
+  f.service.intakeStore.recordCancellationClose = () => { throw new Error('disk') }
+  assert.equal((await cancel(2)).items[0].github, 'unknown')
+  assert.equal(f.get(2).scope.github, 'unknown')
 })

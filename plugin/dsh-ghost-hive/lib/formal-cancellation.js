@@ -77,15 +77,17 @@ async function syncClose(service, { target, item, repo, saved }, signal, close) 
         current.repo.workspaceId !== repo.workspaceId || current.repo.workspacePath !== repo.workspacePath || current.repo.account?.status !== repo.account?.status || current.repo.account?.login !== repo.account?.login || !matchesBinding(service.registry, ws, repo)) throw new Error('仓库或取消记录已变化，不再关闭远端。')
   }
   let result
-  try {
-    assertCurrent()
-    result = await close({ repo, record: saved, assertCurrent, signal })
-  } catch (error) { result = { github: 'unknown', reason: message(error) } }
+  try { assertCurrent() } catch (error) { result = { github: 'failed', reason: message(error) } }
+  if (!result) {
+    try { result = await close({ repo, record: saved, assertCurrent, signal }) }
+    catch (error) { result = { github: 'unknown', reason: message(error) } }
+  }
   item.github = ['closed', 'failed'].includes(result?.github) ? result.github : 'unknown'
   item.reason = item.github === 'closed' ? 'Hive 已取消，GitHub 已关闭。' : `Hive 已取消。${message(result?.reason || '请核对 GitHub 状态。')}`
   try {
     service.intakeStore.recordCancellationClose({ ...target, intakeId: saved.id, adjustmentId: saved.scope.adjustmentId, github: item.github, reason: item.reason })
   } catch {
+    item.github = 'unknown'
     item.reason = 'Hive 已取消，远端回执未保存，请核对 GitHub。'
   }
 }

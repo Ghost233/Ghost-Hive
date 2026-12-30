@@ -463,9 +463,11 @@ export function openCapacityBackfill({
           const latestOwner = latestIntake?.parentKey
             ? freshIntakes.find(item => item && (item.repoKey + '#' + item.number) === latestIntake.parentKey && (!item.spaceId || !latestIntake.spaceId || item.spaceId === latestIntake.spaceId))
             : null
-          if (latestIntake?.scope?.state === 'cancelled' || latestOwner?.scope?.state === 'cancelled'
-            || (entry.resumePlan?.kind === 'answer' && (latestIntake?.issueState === 'CLOSED' || latestIntake?.hold?.active === true || latestIntake?.queue?.hold))) {
+          if (latestIntake?.scope?.state === 'cancelled' || latestOwner?.scope?.state === 'cancelled') {
             return { issueKey: entry.issueKey, deliveryId, ok: false, error: '工单范围已取消，取消本轮派发', prepared: false, stopped: 'scope-cancelled' }
+          }
+          if (entry.resumePlan?.kind === 'answer' && (latestIntake?.issueState === 'CLOSED' || latestIntake?.hold?.active === true || latestIntake?.queue?.hold)) {
+            return { issueKey: entry.issueKey, deliveryId, ok: false, error: '工单已关闭或暂缓，本轮未派发', prepared: false, stopped: 'revoked-or-held' }
           }
           const result = await dispatch({ entry, space, intake: record, slot: entry.slot, deliveryId, resume: resumePlan, instruction: resumePlan?.instruction ?? null })
           const deliveries = Array.isArray(result?.deliveries) ? result.deliveries : []

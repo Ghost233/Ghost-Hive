@@ -370,6 +370,8 @@ export function buildBoardSnapshot({ spaces = [], intakes = [], executions = [],
   const seenTodoKeys = new Set()
   const suppressedItems = []
   const suppressed = { deferred: 0, deviceQueue: 0, internalRework: 0, queued: 0 }
+  const cancelledRoots = new Set(intakes.filter(r => r.scope?.state === 'cancelled')
+    .map(r => spaceIssueId(r.spaceId, `${r.repoKey}#${r.number}`)))
   let completedToday = 0
   for (const record of intakes) {
     const key = `${record.repoKey}#${record.number}`
@@ -399,11 +401,15 @@ export function buildBoardSnapshot({ spaces = [], intakes = [], executions = [],
       || (status !== 'waiting-input' && Array.isArray(participationEntry?.assignments) && participationEntry.assignments.some(a =>
         a?.status !== 'cancelled' && a?.waitState === 'waiting' && a.resourceWait?.kind === RESOURCE_WAIT_KIND && a.resourceWait.active === true))
     )
-    const suppression = suppressionOf(record, execution, queueEntry, status, resourceQueued)
+    const parentStopped = record.parentKey && cancelledRoots.has(spaceIssueId(record.spaceId, record.parentKey)) && status !== 'closed'
+    const suppression = parentStopped && seat?.status !== 'held'
+      ? { code: 'deferred', detail: '主单已取消，子单保留，暂停新派发与继续' }
+      : suppressionOf(record, execution, queueEntry, status, resourceQueued)
     const deferred = suppression?.code === 'deferred' || record?.hold?.active === true || nonEmptyText(record?.queue?.hold) !== null || record?.deferred === true || record?.deferred?.active === true
     const actionable = ACTIONABLE.has(status) && suppression === null
     const review = reviewSummaryOf(reviews, record, key)
     const controls = controlsOf({ record, execution, seat, deferred, canActSpace })
+    if (parentStopped) controls.continue = { allowed: false, reason: suppression?.detail ?? '主单已取消' }
     const manager = managerSessionOf(record)
     const checklist = checklistSummaryOf(typeof record?.bodyExcerpt === 'string' && record.bodyExcerpt.trim() !== '' ? { excerpt: record.bodyExcerpt, truncated: record.bodyTruncated === true } : null)
     const progress = progressOf(record)
@@ -428,7 +434,7 @@ export function buildBoardSnapshot({ spaces = [], intakes = [], executions = [],
       url: record.url,
       issueState: record.issueState ?? null,
       status,
-      currentWork: failure ? { code: 'preparation-failed', reason: failure.code } : currentWorkOf(status, execution, queueEntry),
+      currentWork: parentStopped && seat?.status !== 'held' ? { code: 'held', reason: suppression.detail } : failure ? { code: 'preparation-failed', reason: failure.code } : currentWorkOf(status, execution, queueEntry),
       progress,
       document: {
         checklist,

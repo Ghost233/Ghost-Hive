@@ -301,9 +301,11 @@ export async function continueManagedIssue({ executionStore, intakeStore = null,
       return { ok: true, continued: false, status: 'not-held', reason: '工单未处于人工停止状态，看板不投递。', issueKey: record.issueKey, sessionId: record.sessionId, manualGate: fresh.manualGate ?? null, seat: fresh.seats.at(-1)?.status ?? null }
     }
     try {
-      const intake = typeof intakeStore?.listTakeovers === 'function'
-        ? intakeStore.listTakeovers().find(item => item.repoKey === repoKey && item.number === number)
-        : null
+      const intakes = intakeStore?.listTakeovers?.() ?? []
+      const intake = intakes.find(item => item.repoKey === repoKey && item.number === number)
+      if (intake?.parentKey && intakes.some(r => r.spaceId === intake.spaceId && `${r.repoKey}#${r.number}` === intake.parentKey && r.scope?.state === 'cancelled')) {
+        throw new Error('主单已取消，子单不可从原计划继续。')
+      }
       assertWorkOrderOpen(intake)
       await assertSessionVerified({ sessionController, record: fresh, signal: abort })
     } catch (error) {

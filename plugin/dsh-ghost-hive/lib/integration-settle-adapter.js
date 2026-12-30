@@ -299,7 +299,7 @@ export function createGhIntegrationSettleAdapter({ exec = execFileAsync, env = p
 
     /**
      * The single allowed write: close one pinned issue through the official REST path
-     * (PATCH /repos/{owner}/{repo}/issues/{issue_number}, body exactly { state: 'closed' }).
+     * (PATCH /repos/{owner}/{repo}/issues/{issue_number}, state=closed plus an optional state_reason).
      * phase 'close' means the remote state is uncertain and the caller must keep the
      * version pending-verification; a retry NEVER writes again — recovery is read-only only.
      */
