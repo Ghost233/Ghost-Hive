@@ -172,7 +172,7 @@ export function openCapacityBackfill({
   // ready queue re-read from persisted intake, minus held/completed/blocked
   // rounds and this process's in-flight dispatches. No side effects except
   // the durable unknown-delivery anti-resend mark (skipped when readOnly).
-  function collectCandidates({ readOnly = false, answerOnlyDecisionId = null, answersOnly = false } = {}) {
+  function collectCandidates({ readOnly = false, answerOnlyDecisionId = null, answersOnly = false, preparationIssue = null } = {}) {
     // R3: paused ticks and previews are pure reads. Nothing in candidate
     // collection (anti-resend marks, wait reconciliation) may persist while the
     // scheduler is paused or when the caller asks for a read-only view.
@@ -184,7 +184,7 @@ export function openCapacityBackfill({
     const candidates = []
     const executionOf = (repoKey, number) => executionStore.getByIssue(repoKey, number)
     const skipped = [...answerSet.skipped]
-    const ordinaryEntries = answerOnlyDecisionId !== null || answersOnly ? [] : partitionReadyQueue(collectReadyQueue(records, { startAuthorizationOf, executionOf }), { spaceLifecycle }).dispatchable
+    const ordinaryEntries = answerOnlyDecisionId !== null || answersOnly ? [] : partitionReadyQueue(collectReadyQueue(records, { startAuthorizationOf, executionOf, preparationIssue }), { spaceLifecycle }).dispatchable
     for (const entry of ordinaryEntries) {
       if (plannedAnswerKeys.has(entry.key)) { skipped.push({ key: entry.key, issueKey: entry.key, reason: 'answer-pending' }); continue }
       const record = byKey.get(entry.key)

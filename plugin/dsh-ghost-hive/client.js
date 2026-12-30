@@ -5846,6 +5846,10 @@ window.__ModuleLoader__.load({
         } finally { setBusy(null) }
       }
       const failures = (inbox?.pending ?? []).filter(item => item.type === 'preparation-failed')
+      const promoted = new Set((priority?.userPending ?? []).map(row => row.id))
+      const otherPending = (inbox?.pending ?? []).filter(item =>
+        item.type !== 'preparation-failed' && !promoted.has(item.id) && (filter !== 'action' ||
+          ((!unreadOnly || !item.read) && matchesPagesQuery(inboxQuery, [item.issueKey, item.title, item.number, item.type]))))
       useEffect(() => { if (inbox) onBadge?.(inbox.unread?.timelines ?? 0) }, [inbox, onBadge])
       const retryPreparation = async item => {
         if (busy) return
@@ -5864,12 +5868,10 @@ window.__ModuleLoader__.load({
         // 未决任务状态投影的 pending 行（已过期历史的可行动事项不随之消失，
         // 也从不携带提醒、不参与重发），排在近期行动经过之前。
         if (filter === 'action') {
-          // 已提升到顶部「待你决定」的事项不在原待办列表重复出现；团队处理项仍在原处保留操作。
-          const promoted = new Set((priority?.userPending ?? []).map(item => item.id))
-          const action = list
+          // Current pending items stay above history, regardless of the history filter.
+          return list
             .map(timeline => ({ timeline, entries: timeline.entries.filter(event => event.lane === 'action') }))
             .filter(item => item.entries.length > 0)
-          return [...(inbox?.pending ?? []).filter(event => event.type !== 'preparation-failed' && !promoted.has(event.id)).map(event => ({ event })), ...action]
         }
         if (filter === 'all') return list.map(timeline => ({ timeline, entries: timeline.entries }))
         return list
@@ -5938,7 +5940,7 @@ window.__ModuleLoader__.load({
             h('button', { type: 'button', className: 'hive-btn', onClick: () => locateTask(item.issueKey) }, t('prioLocate')),
             h('details', null, h('summary', null, t('prepCheck')), h('code', null, item.code))))),
         h(UserPendingSection, { t, priority, priorityError, busy: pendingBusy, draftResets: pendingDraftResets, pendingNotice, onAnswer: answerPending, onOpenSession: openSession, onLocate: locateTask }),
-        (inbox?.pending ?? []).filter(item => filter !== 'action' && item.type !== 'preparation-failed' && !(priority?.userPending ?? []).some(row => row.id === item.id)).map(event =>
+        otherPending.map(event =>
           h('details', { key: event.id, className: 'hive-sec' },
             h('summary', null, t('fAction') + ' · ' + event.issueKey + ' · ' + (event.title || event.type)),
             h(InboxEventRow, { t, event, onLocate: locateTask, onDecide: decide, onRead: markItemRead, onDiscuss: discussEvent, onOpenSession: openSession, busy }))),
@@ -6024,7 +6026,7 @@ window.__ModuleLoader__.load({
               item.work?.error ? h('span', { className: 'hive-cell-sub' }, item.work.error) : null,
               item.mode !== 'wake' && item.notice?.error ? h('span', { className: 'hive-cell-sub' }, item.notice.error) : null))))) : null,
         !inbox && !error ? h('div', { className: 'hive-panel hive-empty', role: 'status' }, t('loadingInbox')) : null,
-        inbox && !(filter === 'action' && (failures.length || priority?.userPending?.length)) && visibleTimelines.length === 0 && notifications.length === 0 && inboxHasFilters ? h(PagesFilterEmpty, {
+        inbox && !(filter === 'action' && (otherPending.length || failures.length || priority?.userPending?.length)) && visibleTimelines.length === 0 && notifications.length === 0 && inboxHasFilters ? h(PagesFilterEmpty, {
           t, title: t('pagesInboxNoMatch'), hint: t('pagesInboxNoMatchHint'), onReset: resetInboxViewFilters,
         }) : null,
         inbox && visibleTimelines.length === 0 && notifications.length === 0 && !inboxHasFilters ? h('div', { className: 'hive-pages-empty' },

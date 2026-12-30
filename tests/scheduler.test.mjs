@@ -83,7 +83,22 @@ test('preparation retry is bound to the latest failure, original authorization a
   const board = buildBoardSnapshot({ intakes: records, executions: executionStore.list() })
   assert.equal(board.rows.find(row => row.key === key).status, 'blocked')
   assert.deepEqual(board.userTodos.map(item => item.key), [key])
+  const unsafe = executionStore.list().map(row => ({ ...row, lastError: { ...row.lastError, code: 'private/error' } }))
+  const safeBoard = buildBoardSnapshot({ intakes: records, executions: unsafe })
+  assert.equal(safeBoard.rows.find(row => row.key === key).currentWork.reason, 'PREPARATION_FAILED')
   const retry = () => service.inboxRetryPreparation(item.id)
+  const { collectReadyQueue, partitionReadyQueue } = await import('../plugin/dsh-ghost-hive/lib/ready-queue.js')
+  const options = { executionOf: () => executionStore.getByIssue(REPO, 24), startAuthorizationOf: () => true }
+  intake.startIntent.requested = false
+  assert.equal(service.inbox().pending[0]?.id, item.id)
+  assert.equal(partitionReadyQueue(collectReadyQueue([intake], options)).held.length, 1)
+  assert.equal((await retry()).status, 'held') // no real batch proof in this dispatcher
+  intake.startIntent.requested = true
+  assert.ok(!capacityService.backfill.preview().wouldGrant.includes(key))
+  assert.ok(capacityService.backfill.preview().wouldGrant.includes(REPO + '#25'))
+  intake.queue.hold = 'manual'
+  assert.equal((await retry()).status, 'held')
+  delete intake.queue.hold
   assert.equal((await service.inboxRetryPreparation('old')).status, 'stale')
   intake.startIntent.revoked = true
   assert.equal((await retry()).status, 'stale')

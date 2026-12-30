@@ -799,7 +799,7 @@ export class HiveRemoteService extends TypertRemoteService {
       signal?.throwIfAborted()
       const item = buildInboxView(this).pending.find(row => row.type === 'preparation-failed' && row.id === eventId)
       if (!item) return { status: 'stale' }
-      if (!this.canActSpace?.(item.spaceId)) return { status: 'paused' }
+      if (!this.canActSpace?.(item.spaceId) || typeof this.capacityService?.retryPreparation !== 'function') return { status: 'paused' }
       return { status: await this.capacityService.retryPreparation(item.issueKey) }
     } catch (error) { throw toRemoteError(error) }
   }

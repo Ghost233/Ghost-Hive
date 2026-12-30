@@ -255,7 +255,7 @@ function userPendingBySpaceIssue(pendingItems) {
   return byKey
 }
 
-function todoFromEvidence(record, execution, status, pendingMatches) {
+function todoFromEvidence(record, execution, status, pendingMatches, failure) {
   if (pendingMatches.length > 0) {
     const { item, classification } = pendingMatches[0]
     const decision = item.pendingDecision && typeof item.pendingDecision === 'object' ? item.pendingDecision : {}
@@ -269,7 +269,6 @@ function todoFromEvidence(record, execution, status, pendingMatches) {
       sessionId: nonEmptyText(item.sessionId) ?? execution?.sessionId ?? null,
     }
   }
-  const failure = preparationFailure(record, execution)
   if (failure) return {
     classification: 'user-question', source: 'preparation-failed', pendingId: failure.id,
     reason: '开工准备失败 · ' + failure.code, impact: '尚未派发执行',
@@ -410,6 +409,7 @@ export function buildBoardSnapshot({ spaces = [], intakes = [], executions = [],
     const participation = summarizeParticipation(participationEntry, { spaceId: record.spaceId, issueKey: key, execution, sessionStates })
     const nextSteps = nextStepsOf({ workRecords: scopedWorkRecords, participation, blockers: null, review })
     const delivery = boardDeliveryOf(executionPrs, review, record, key)
+    const failure = preparationFailure(record, execution)
     const row = {
       key,
       spaceId: record.spaceId,
@@ -426,7 +426,7 @@ export function buildBoardSnapshot({ spaces = [], intakes = [], executions = [],
       url: record.url,
       issueState: record.issueState ?? null,
       status,
-      currentWork: preparationFailure(record, execution) ? { code: 'preparation-failed', reason: execution.lastError.code } : currentWorkOf(status, execution, queueEntry),
+      currentWork: failure ? { code: 'preparation-failed', reason: failure.code } : currentWorkOf(status, execution, queueEntry),
       progress,
       document: {
         checklist,
@@ -464,7 +464,7 @@ export function buildBoardSnapshot({ spaces = [], intakes = [], executions = [],
     rows.push(row)
     const hardSuppressed = suppression?.code === 'deferred' || suppression?.code === 'device-queue'
     const pendingMatches = status === 'closed' ? [] : (pendingByKey.get(scopedId) ?? [])
-    const todoEvidence = (status === 'closed' || hardSuppressed) ? null : todoFromEvidence(record, execution, status, pendingMatches)
+    const todoEvidence = (status === 'closed' || hardSuppressed) ? null : todoFromEvidence(record, execution, status, pendingMatches, failure)
     if (hardSuppressed) {
       if (suppression.code === 'deferred') suppressed.deferred += 1
       else suppressed.deviceQueue += 1

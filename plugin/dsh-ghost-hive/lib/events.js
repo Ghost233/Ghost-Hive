@@ -108,7 +108,8 @@ function baseEvent(record, type, at, extra = {}) {
 // A released preparation seat has no executor to resume. Never retry uncertain deliveries.
 export function preparationFailure(record, execution) {
   const seat = execution?.seats?.at(-1)
-  if (!record || record.issueState !== 'OPEN' || record.startIntent?.requested !== true || record.startIntent.revoked ||
+  // A batch may authorize dispatch without setting the individual start flag.
+  if (!record || record.issueState !== 'OPEN' || record.startIntent?.revoked || record.scope?.state === 'cancelled' || record.cancelled ||
       execution?.spaceId !== record.spaceId || execution?.issueKey !== record.repoKey + '#' + record.number ||
       execution.status !== 'failed' || execution.lastError?.phase !== 'preparation' || execution.autoResendBlocked ||
       execution.sessionId || execution.originalSessionId || execution.sessions?.length || !Array.isArray(execution.deliveries) || execution.deliveries.length ||
