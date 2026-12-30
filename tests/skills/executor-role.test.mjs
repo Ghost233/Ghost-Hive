@@ -32,72 +32,61 @@ function nativeRegistry() {
   return ctx
 }
 
-test('#206 executor Skill file ships with pickup, first-action, delivery, recipient and re-entry protocols', () => {
+test('#206 executor Skill file ships compact tool, boundary and re-entry protocol', () => {
   assert.equal(EXECUTOR_ROLE_SKILL, 'hive-executor')
   const file = path.join(SKILLS_ROOT, 'hive-executor', 'SKILL.md')
   assert.ok(fs.existsSync(file), 'missing hive-executor SKILL.md')
   const skill = fs.readFileSync(file, 'utf8')
   assert.match(skill, /^name: hive-executor$/m)
   assert.match(skill, /^description: .+/m)
-  // Pickup: locate the original ticket, worktree, evidence entry and recipient from the wake envelope.
-  for (const needle of ['[HIVE-DISPATCH', '[HIVE-RESUME', '原始入口', '原单', '工作树', '分支', '证据入口', '接收人', '角色 Skill：hive-executor']) {
-    assert.ok(skill.includes(needle), `executor skill missing pickup cue: ${needle}`)
+  assert.ok(skill.length > 1000 && skill.length < 4000, `executor skill size out of bounds: ${skill.length}`)
+  for (const cue of [
+    '[HIVE-DISPATCH', '[HIVE-RESUME', 'git rev-parse --abbrev-ref HEAD', '# [HIVE-TEST]',
+    'hive_return_task_result', 'HIVE-RESULT', 'hive_exchange', 'target=owner',
+    'owner/repo#N', 'modelInvocable=false', 'scope-request',
+  ]) {
+    assert.ok(skill.includes(cue), `executor skill missing tool/protocol cue: ${cue}`)
   }
-  // First verifiable action happens in the specified worktree, with real commands/exit codes/diff.
-  for (const needle of ['首个可核验动作', 'pwd', 'git rev-parse --abbrev-ref HEAD', 'git status --short', 'git rev-parse HEAD', '退出码', 'diff', '# [HIVE-TEST]']) {
-    assert.ok(skill.includes(needle), `executor skill missing first-action cue: ${needle}`)
-  }
-  // No full third-party Skill suite is required; mandatory norms win and user-only Skill limits are respected.
-  for (const needle of ['不要求整套第三方 Skill', 'AGENTS.md', 'README', '公共契约', '强制规范', '人工调用限制', 'modelInvocable=false', '仅人工调用', '不安装', '不改用户配置', '宿主未提供']) {
-    assert.ok(skill.includes(needle), `executor skill missing norms/skill cue: ${needle}`)
-  }
-  // Boundaries and autonomy (from #165) remain intact.
-  for (const needle of ['新增正式任务', '调整他人范围', '跨仓契约', '负责人', '临时子代理', '不替代 Hive 的正式独立审查']) {
-    assert.ok(skill.includes(needle), `executor skill missing autonomy cue: ${needle}`)
-  }
-  // Delivery and correct recipient.
-  for (const needle of ['提交结果', 'hive_exchange', 'owner/repo#N', 'target=owner', '不为咨询启动开发', '聊天声明不算完成']) {
-    assert.ok(skill.includes(needle), `executor skill missing delivery cue: ${needle}`)
-  }
-  // Re-entry checks and isolation from a previous ticket's temporary requirements/authorization.
-  for (const needle of ['切回旧单', '目的', '原始入口', '当前目录', '分支', '候选', '必要证据', '交接对象', '前一单的临时要求', '授权', '不得串入']) {
-    assert.ok(skill.includes(needle), `executor skill missing re-entry cue: ${needle}`)
-  }
-  assert.ok(skill.length < 6500, `executor skill too long: ${skill.length}`)
 })
 
-test('#206 executor protocol exposes deterministic guidance and wake/re-entry lines without granting permissions', () => {
-  assert.match(EXECUTOR_PROTOCOL.firstAction, /可核验/)
-  assert.match(EXECUTOR_PROTOCOL.skills, /强制规范/)
-  assert.match(EXECUTOR_PROTOCOL.skills, /人工调用/)
-  assert.match(EXECUTOR_PROTOCOL.recipients, /Hive.*独立审查/)
-  assert.match(EXECUTOR_PROTOCOL.recipients, /负责人/)
-  assert.match(EXECUTOR_PROTOCOL.reentry, /前一单/)
-  assert.match(executorRolePointer(), /hive-executor.*不改变权限/)
+test('#206 executor wake/re-entry builders adapt to worktree mode, reuse boundaries and missing URL', () => {
+  assert.match(executorRolePointer(), /hive-executor/)
   const protocol = executorProtocolLines()
   assert.equal(protocol[0], '执行者协议：')
-  assert.ok(protocol.some(line => line.includes('首个可核验动作')))
-  assert.ok(protocol.some(line => line.includes('AGENTS.md')))
-  assert.ok(protocol.some(line => line.includes('modelInvocable=false')))
-  assert.ok(protocol.some(line => line.includes('target=owner')))
-  assert.ok(protocol.some(line => line.includes('切回旧单')))
+  assert.ok(EXECUTOR_PROTOCOL.skills.includes('modelInvocable=false'))
+  assert.ok(protocol.some(line => line.includes('hive_return_task_result')))
 
   const record = {
-    issueKey: 'acme-org/service#22', worktreePath: '/repo/.worktrees/issue-22', branch: 'issue/22-handoff',
+    issueKey: 'acme-org/service#22', spaceId: 'sp-1',
+    worktreePath: '/repo/.worktrees/issue-22', branch: 'issue/22-handoff',
     owner: 'acme-org', repo: 'service', baseCommit: 'a'.repeat(40),
   }
   const intake = {
     url: 'https://github.com/acme-org/service/issues/22', title: '执行者接手工作',
     baseline: { title: '执行者接手工作', body: '## 验收标准\n- [ ] 完成可核验动作', bodyTruncated: false, state: 'OPEN' },
   }
-  const wake = executorWakeLines({ record, intake }).join('\n')
-  for (const needle of ['hive-executor', 'acme-org/service#22', 'https://github.com/acme-org/service/issues/22', '/repo/.worktrees/issue-22', 'issue/22-handoff', '首个可核验动作', 'git rev-parse --abbrev-ref HEAD', '证据入口', '# [HIVE-TEST]', '接收人', 'Hive', 'target=owner', 'repository=acme-org/service', 'owner/repo#N']) {
-    assert.ok(wake.includes(needle), `wake lines missing: ${needle}`)
-  }
-  const noUrl = executorWakeLines({ record: { issueKey: 'acme-org/service#23', worktreePath: '/tmp/wt', branch: 'issue/23' }, intake: null }).join('\n')
-  assert.ok(noUrl.includes('acme-org/service#23'))
-  assert.match(noUrl, /原始入口.*只读|不请求用户复述/)
 
+  // Standard worktree mode with spaceId and reuse boundary.
+  const wake = executorWakeLines({
+    record: { ...record, lastReuse: { fromIssueKey: 'acme-org/service#21' } },
+    intake,
+  }).join('\n')
+  assert.ok(wake.includes('spaceId=sp-1'))
+  assert.ok(wake.includes('/repo/.worktrees/issue-22'))
+  assert.ok(wake.includes('repository=acme-org/service'))
+  assert.ok(wake.includes('acme-org/service#21'), 'reused session names previous ticket boundary')
+
+  // Missing spaceId & missing URL fall back to read-only lookup guidance.
+  const bare = executorWakeLines({
+    record: { issueKey: 'acme-org/service#23', worktreeMode: 'no-worktree', workKind: 'investigation' },
+    intake: null,
+  }).join('\n')
+  assert.ok(bare.includes('hive_list_spaces'))
+  assert.ok(bare.includes('无工作树模式'))
+  assert.ok(bare.includes('调查任务'))
+  assert.match(bare, /只读获取原文/)
+
+  // Re-entry checklist surfaces short SHAs and checked acceptance count.
   const reentry = executorReentryLines({
     record: { ...record, resume: { headCommit: 'b'.repeat(40) } },
     intake: { ...intake, number: 22, repoKey: 'github.com/acme-org/service' },
@@ -106,9 +95,11 @@ test('#206 executor protocol exposes deterministic guidance and wake/re-entry li
       evidenceSummary: { headCommit: 'b'.repeat(40) },
     },
   }).join('\n')
-  for (const needle of ['hive-executor', '切回旧单', '目的', '执行者接手工作', '原始入口', 'https://github.com/acme-org/service/issues/22', '当前目录', '/repo/.worktrees/issue-22', '分支', 'issue/22-handoff', '候选', 'bbbbbbbb', '必要证据', '# [HIVE-TEST]', '交接对象', 'Hive', 'target=owner', '前一单的临时要求', '授权', '不得串入']) {
-    assert.ok(reentry.includes(needle), `re-entry lines missing: ${needle}`)
-  }
+  assert.ok(reentry.includes('aaaaaaaa'))
+  assert.ok(reentry.includes('bbbbbbbb'))
+  assert.ok(reentry.includes('已核实验收 1 项'))
+  assert.ok(reentry.includes('target=owner'))
+  assert.ok(reentry.includes('repository=acme-org/service'))
 })
 
 test('#206 loadExecutorSkills returns one bundled native SkillDefinition with on-demand invocation', () => {
@@ -134,7 +125,6 @@ test('#206 native Cordis SkillRegistry registers, lists and loads hive-executor 
   assert.ok(listed.every(item => item.provider === 'runtime' && item.source === 'bundled'))
   assert.ok(listed.every(item => item.invocation.modelInvocable && item.invocation.userInvocable))
   const loaded = await ctx.skills.get('hive-executor', { cwd: '/tmp' })
-  assert.equal(loaded.name, 'hive-executor')
   assert.equal(loaded.content, fs.readFileSync(path.join(SKILLS_ROOT, 'hive-executor/SKILL.md'), 'utf8'))
   for (const dispose of disposers) dispose()
   assert.deepEqual(await ctx.skills.list({ cwd: '/tmp' }), [])

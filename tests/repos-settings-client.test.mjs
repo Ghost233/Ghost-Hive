@@ -357,7 +357,7 @@ test('OwnerAsyncPanel shows delegated session IDs with openSession jump and keep
   const data = {
     counts: { total: 3 },
     items: [
-      { taskId: 'ot-new', displayName: 'org/repo-1', operation: 'worktree-ignore', status: 'succeeded', source: 'delegated-session', delegate: { sessionId: 'exec-sess-1' } },
+      { taskId: 'ot-new', displayName: 'org/repo-1', operation: 'worktree-ignore', status: 'succeeded', readiness: 'blocked', verification: { ignoreActive: true, accountFixed: true, remoteVerified: false }, source: 'delegated-session', delegate: { sessionId: 'exec-sess-1' } },
       { taskId: 'ot-rcpt', displayName: 'org/repo-2', operation: 'check-status', status: 'running', source: 'delegated-session', sessionId: 'exec-sess-2' },
       { taskId: 'ot-old', displayName: 'org/repo-old', operation: 'account-pin', status: 'succeeded', source: 'host-maintenance', delegate: null },
     ],
@@ -373,6 +373,7 @@ test('OwnerAsyncPanel shows delegated session IDs with openSession jump and keep
   assert.ok(fullText.includes('单独创建 DSH 会话'))
   assert.ok(fullText.includes('exec-sess-1') && fullText.includes('exec-sess-2'))
   assert.ok(fullText.includes('历史宿主维护'))
+  assert.match(fullText, /受阻.*开发分支读取失败/)
   const jumpButtons = findAll(tree, n => n.type === 'button' && textOf(n).includes('打开会话'))
   assert.equal(jumpButtons.length, 2, 'only tasks with an execution sessionId show openSession jump')
   jumpButtons[0].props.onClick()
