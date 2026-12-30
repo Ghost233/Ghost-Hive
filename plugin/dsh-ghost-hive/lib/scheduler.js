@@ -147,9 +147,12 @@ export function openCapacityBackfill({
     const skipped = []
     const plannedKeys = new Set()
     if (typeof answerOf !== 'function') return { candidates, skipped, plannedKeys }
-    for (const record of intakeStore.listTakeovers()) {
+    const records = intakeStore.listTakeovers()
+    const byKey = new Map(records.filter(item => item?.repoKey && Number.isSafeInteger(item.number)).map(item => [item.repoKey + '#' + item.number, item]))
+    for (const record of records) {
       if (!record?.repoKey || !Number.isSafeInteger(record.number)) continue
       const key = record.repoKey + '#' + record.number
+      const ownerCancelled = Boolean(record.parentKey && byKey.get(record.parentKey)?.scope?.state === 'cancelled')
       const execution = executionStore.getByIssue(record.repoKey, record.number)
       const entry = { key, issueKey: key, spaceId: record.spaceId ?? null, spaceName: record.spaceName ?? null, repoKey: record.repoKey, number: record.number, title: record.title ?? null }
       let plan = null
@@ -160,7 +163,7 @@ export function openCapacityBackfill({
       if (plan.action === 'answer-waiting') { skipped.push({ key, issueKey: key, reason: plan.reason ?? 'answer-waiting' }); continue }
       if (inFlight.has(key)) { skipped.push({ key, issueKey: key, reason: 'dispatching' }); continue }
       if (record.startIntent?.requested !== true) { skipped.push({ key, issueKey: key, reason: 'unauthorized' }); continue }
-      if (record.issueState === 'CLOSED' || record.scope?.state === 'cancelled' || isSummaryIntake(record) || record.hold?.active === true || record.queue?.hold) { skipped.push({ key, issueKey: key, reason: 'revoked-or-held' }); continue }
+      if (record.issueState === 'CLOSED' || record.scope?.state === 'cancelled' || ownerCancelled || isSummaryIntake(record) || record.hold?.active === true || record.queue?.hold) { skipped.push({ key, issueKey: key, reason: 'revoked-or-held' }); continue }
       const lifecycle = typeof spaceLifecycle === 'function' ? (spaceLifecycle(record.spaceId) ?? 'active') : 'active'
       if (lifecycle !== 'active') { skipped.push({ key, issueKey: key, reason: 'space-lifecycle', detail: spaceLifecycleHold(lifecycle) }); continue }
       candidates.push({ ...entry, ...(execution?.sessionId ? { sessionId: execution.sessionId } : {}), manualPriority: 0, unlockCount: 0, resume: true, startRequested: true, authorized: true, ready: true, dispatchable: true, resources: resourcesOf(entry), resumePlan: plan, answerPlan: plan })
@@ -319,6 +322,10 @@ export function openCapacityBackfill({
               && item.repoKey === record.repoKey && item.number === record.number)
             if (!latest || latest.takeover?.state !== 'taken-over' || latest.issueState === 'CLOSED'
               || latest.scope?.state === 'cancelled' || isSummaryIntake(latest) || latest.hold?.active === true || latest.queue?.hold) return null
+            if (latest.parentKey) {
+              const owner = freshRecords.find(item => item && (item.repoKey + '#' + item.number) === latest.parentKey && (!item.spaceId || !latest.spaceId || item.spaceId === latest.spaceId))
+              if (owner?.scope?.state === 'cancelled') return null
+            }
             // Per-ticket handoff authority: a newer, disjoint batch in the same
             // space neither revokes nor replaces this ticket's handoff. A newer
             // batch that DOES include this ticket (same-ticket replacement) and a
@@ -334,7 +341,7 @@ export function openCapacityBackfill({
             // Actual item revocation/replacement on the ticket's own persisted plan.
             const ownItems = Array.isArray(latest.plan?.items) ? latest.plan.items.filter(item => item?.key === issueKey) : []
             const ownItem = [...ownItems].reverse().find(item => item?.included === true) ?? ownItems.at(-1)
-            if (ownItem && (ownItem.cancelled === true || ownItem.included === false)) return null
+            if ((ownItem && (ownItem.cancelled === true || ownItem.included === false)) || ownItems.at(-1)?.cancelled === true) return null
             if (startAuthorizationOf(latest) !== true) return null
             const freshHold = confirmationOf({ entry, record: latest, records: freshRecords, executionStore, readOnly: false })
             if (freshHold?.applicable !== true || freshHold.allowed !== true || freshHold.authorized !== true) return null
@@ -450,6 +457,15 @@ export function openCapacityBackfill({
           const lifecycleNow = typeof spaceLifecycle === 'function' ? (spaceLifecycle(entry.spaceId) ?? 'active') : 'active'
           if (lifecycleNow !== 'active') {
             return { issueKey: entry.issueKey, deliveryId, ok: false, error: spaceLifecycleHold(lifecycleNow) ?? '空间生命周期已变更', prepared: false, stopped: 'space-lifecycle' }
+          }
+          const freshIntakes = intakeStore.listTakeovers()
+          const latestIntake = freshIntakes.find(item => item && item.repoKey === entry.repoKey && item.number === entry.number && (!entry.spaceId || !item.spaceId || item.spaceId === entry.spaceId))
+          const latestOwner = latestIntake?.parentKey
+            ? freshIntakes.find(item => item && (item.repoKey + '#' + item.number) === latestIntake.parentKey && (!item.spaceId || !latestIntake.spaceId || item.spaceId === latestIntake.spaceId))
+            : null
+          if (latestIntake?.scope?.state === 'cancelled' || latestOwner?.scope?.state === 'cancelled'
+            || (entry.resumePlan?.kind === 'answer' && (latestIntake?.issueState === 'CLOSED' || latestIntake?.hold?.active === true || latestIntake?.queue?.hold))) {
+            return { issueKey: entry.issueKey, deliveryId, ok: false, error: '工单范围已取消，取消本轮派发', prepared: false, stopped: 'scope-cancelled' }
           }
           const result = await dispatch({ entry, space, intake: record, slot: entry.slot, deliveryId, resume: resumePlan, instruction: resumePlan?.instruction ?? null })
           const deliveries = Array.isArray(result?.deliveries) ? result.deliveries : []
