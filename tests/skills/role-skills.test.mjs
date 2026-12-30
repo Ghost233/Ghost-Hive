@@ -103,7 +103,7 @@ test('shared protocol exposes three deterministic routing boundaries without cha
     assert.ok(text.includes('hive_owner_task_execute'), 'protocol/hint names hive_owner_task_execute')
     assert.ok(text.includes('无会话绝不回退'), 'protocol/hint forbids fallback without session')
   }
-  for (const rel of ['hive-manager/SKILL.md', 'hive-repo-owner/SKILL.md', 'hive-init/SKILL.md', 'hive-configure-gh-account/SKILL.md']) {
+  for (const rel of ['hive-manager/SKILL.md', 'hive-repo-owner/SKILL.md', 'hive-init/SKILL.md']) {
     const content = fs.readFileSync(path.join(SKILLS_ROOT, rel), 'utf8')
     assert.ok(content.includes('delegated-session'), `${rel} names delegated-session`)
     assert.ok(content.includes('hive_owner_task_execute'), `${rel} names hive_owner_task_execute`)

@@ -18,9 +18,11 @@
 
 在「项目空间」关联工作区时，可勾选「固定 GitHub 账号」。选择已有的独立账号目录，核对本仓库提交姓名和邮箱后点击「绑定并固定账号」。已有仓库可展开后点击「核对 GitHub 账号」补配。普通绑定仍可单独使用。
 
-「检查全部仓库账号」逐仓只读检查，可中止。也可以在已绑定的主会话中手动调用 `/hive-configure-gh-account`，可附带一个 `owner/repo`。技能使用 `accounts` 组里的只读检查工具。只有用户明确要求配置的仓库才能写入。
+在已绑定的主会话中，工作树规则和 GitHub 账号统一使用 `/hive-init`。
 
-已绑定仓库可以手动运行 `/hive-init 检查` 查看工作树忽略规则。`/hive-init owner/repo` 初始化单仓，`/hive-init 空间名 全部业务仓` 逐仓初始化。缺少规则时在仓库当前分支单独提交根 `.gitignore` 的 `/.worktree/`，不推送。已有有效规则直接跳过。首次派发也会执行同一检查，无需预先运行技能。
+- `/hive-init 检查` 只读核对工作树忽略规则和账号是否已固定。也可用项目空间的「检查全部仓库账号」单独核对账号。
+- `/hive-init owner/repo` 或 `/hive-init 空间名 全部业务仓` 检查账号并补齐缺少的 `/.worktree/` 规则。只为该规则单独提交根 `.gitignore`，不推送。账号未固定时列出待配置仓库，保留现有身份。
+- `/hive-init acme/service 固定 GitHub 账号 alice，提交姓名 Alice A，邮箱 alice@example.com` 只为指定仓库配置账号。请替换示例身份。完成后分别核对本地固定状态和远端开发分支读取结果。
 
 固定前核对 GitHub.com HTTPS 远端、实际登录与仓库读取权限。Hive 复用 Station 随包的 `configure-gh-account` 脚本，写本地 Git 身份、HTTPS 助手、`.ghswitch` 及项目根 `.gitignore` 的 `/.ghswitch` 规则，不自动提交。缺少独立账号目录或声明冲突时，请先在对应仓库使用 `/configure-gh-account`。读取成功不表示具有推送权限。若写入后回读失败，先重新检查本地状态。
 
