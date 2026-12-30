@@ -1,7 +1,7 @@
 // Asynchronous owner/manager handoff service for Ghost Hive.
 // Keeps permanent manager and read-only owner sessions responsive while standard
 // maintenance (worktree-ignore, account-pin, check-status) and bounded lightweight
-// delegated tasks execute independently in persistent background queues.
+// delegated tasks run in separate native DSH sessions. The queue only dispatches.
 import fs from 'node:fs'
 import path from 'node:path'
 import { execFile } from 'node:child_process'
@@ -13,7 +13,7 @@ import { isBusinessRepo } from './standalone/model.js'
 import { assertExecutionWorkspace, matchesBinding, workspaceDirectory } from './workspace.js'
 import { inspectRepository } from './inspect.js'
 import { accountPlan, pinAccount } from './repository-account.js'
-import { assertBoundRemote, assertMainCheckoutUnchanged, initializeWorktreeIgnore, pendingRepoWrite, repoWriteLockStatus, snapshotMainCheckout, withRepoWriteLock } from './worktree.js'
+import { assertMainCheckoutUnchanged, initializeWorktreeIgnore, pendingRepoWrite, repoWriteLockStatus, snapshotMainCheckout, withRepoWriteLock } from './worktree.js'
 import { assertWorkspaceMembership, createExecutionSession, readSessionEvents, summarizeDelivery } from './execution.js'
 import { redactSensitiveText } from './redact.js'
 
@@ -50,7 +50,6 @@ const SECRET_KEYS = new Set([
   'apikey', 'api_key', 'ghtoken', 'gh_token', 'githubtoken', 'github_token',
   'authorizationheader', 'privatekey', 'private_key',
 ])
-const WORKTREE_IGNORE_COMMIT_MSG = 'chore: 忽略 Hive 工作树目录'
 const DEFAULT_MAX_MAINTENANCE_CONCURRENCY = 4
 const DEFAULT_MAX_DELEGATE_CONCURRENCY = 2
 const DEFAULT_STALL_THRESHOLD_MS = 10 * 60 * 1000
@@ -675,6 +674,7 @@ function sanitizeTaskView(task, auth) {
     displayName: task.displayName,
     operation: task.operation,
     source: task.source,
+    sessionId: task.delegate?.sessionId ?? null,
     status: task.status,
     queueReason: task.queueReason ?? null,
     errorCode: task.errorCode ?? null,
@@ -739,6 +739,8 @@ export function projectOwnerTaskExceptions(tasks = [], spaces = []) {
         evidence: Array.isArray(task.evidence) ? task.evidence : [],
       },
       ownerTask: {
+        source: task.source,
+        sessionId: task.delegate?.sessionId ?? null,
         taskId: task.taskId,
         batchId: task.batchId,
         requestId: task.requestId,
@@ -764,7 +766,6 @@ export function createOwnerAsyncService({
   managerHandoverStore = null,
   canActInSpace = null,
   exec = execFileAsync,
-  delegateRunner = null,
   inspectRepo = inspectRepository,
   planAccount = accountPlan,
   applyPinAccount = pinAccount,
@@ -961,6 +962,7 @@ export function createOwnerAsyncService({
           operation: t.operation,
           status: t.status,
           source: t.source,
+          sessionId: t.delegate?.sessionId ?? null,
           verification: t.verification ?? null,
           evidence: t.evidence ?? [],
           errorCode: t.errorCode ?? null,
@@ -1044,6 +1046,72 @@ export function createOwnerAsyncService({
       outcomes.push({ sessionId, status: 'waiting-idle', count: tasks.length })
     }
     return outcomes
+  }
+
+  // Only a tool call in the original, still-running native turn may consume this capability.
+  const actions = new Map()
+  async function executeMaintenance({ taskId }, { agent, signal } = {}) {
+    const sessionId = callerSessionIdOf(agent)
+    const action = actions.get(sessionId)
+    const task = ledger.tasks[taskId]
+    if (!action || action.task !== task || task.delegate?.sessionId !== sessionId || task.status !== 'running') {
+      throw new OwnerAsyncError('OWNER_ACTION_FORBIDDEN', '仅绑定的执行会话可办理当前任务。')
+    }
+    const { sessionController, liveSessions, workspaceRegistry, assertCurrent, controllerSignal } = action
+    const events = typeof agent?.session?.snapshotEvents === 'function'
+      ? normalizeDelegateEvents(agent.session.snapshotEvents(), sessionId)
+      : await readDelegateEvents(sessionController, sessionId, { signal, liveSessions })
+    const receipt = summarizeDelivery(events, task.delegate.deliveryId)
+    // DSH appends runtime, skill and clock context as user/message records in the same turn.
+    const current = events.findLast(e => e.type === 'turn/start' || e.type === 'turn/end' ||
+      (e.type === 'user/message' && e.data?.source?.kind === 'user'))
+    if (!receipt || receipt.endSeq !== null || current?.seq !== receipt.userSeq) {
+      throw new OwnerAsyncError('OWNER_ACTION_FORBIDDEN', '当前回合与交办投递不符。')
+    }
+    const check = () => {
+      signal?.throwIfAborted()
+      if (action !== actions.get(sessionId) || task.status !== 'running') throw new OwnerAsyncError('OWNER_ACTION_FORBIDDEN', '执行会话已失效。')
+      const { repo } = assertCurrent()
+      const ws = workspaceRegistry.get(task.workspaceId)
+      if (!ws?.sessionIds.includes(sessionId) || !matchesBinding(workspaceRegistry, ws, repo)) throw new OwnerAsyncError('DELEGATE_WORKSPACE_MISMATCH', '执行会话的工作区绑定已变化。')
+      assertExecutionWorkspace(workspaceRegistry, ws, task.workspacePath)
+      return repo
+    }
+    const repo = check()
+    const auth = ledger.authorizations[task.authorizationId]
+    if ((task.operation === 'account-pin' || (task.operation === 'worktree-ignore' && task.params?.check !== true)) &&
+        (auth?.operation !== task.operation || !auth.targetRepoKeys?.includes(task.repoKey))) {
+      throw new OwnerAsyncError('AUTHORIZATION_SOURCE_REQUIRED', '未找到本仓原始写入授权。')
+    }
+    if (action.claimed) throw new OwnerAsyncError('OWNER_ACTION_USED', '本次交办已调用，禁止重复执行。')
+    action.claimed = true
+    const combined = signal ? AbortSignal.any([controllerSignal, signal]) : controllerSignal
+    let result
+    try {
+      switch (task.operation) {
+        case 'worktree-ignore': result = await runWorktreeIgnoreTask(task, repo, check); break
+        case 'account-pin': result = await runAccountPinTask(task, repo, check, combined); break
+        case 'check-status': result = await runCheckStatusTask(task, repo, combined); break
+        default: throw new OwnerAsyncError('OWNER_TASK_INVALID_OPERATION', '不支持的维护操作。')
+      }
+    } catch (error) {
+      result = { status: 'blocked', errorCode: error?.code ?? 'TASK_FAILED', reason: safeText(error.message, 400), evidence: [] }
+    }
+    if (ledger.tasks[taskId] !== task || disposed) throw new OwnerAsyncError('SERVICE_DISPOSED', '任务已清除或插件已卸载。')
+    task.delegate.result = result
+    persist()
+    return structuredClone(result)
+  }
+
+  function maintenanceOutcome(task, turn) {
+    const { sessionId, deliveryId, result } = task.delegate
+    const evidence = [`session:${sessionId}`, `delivery:${deliveryId}`]
+    if (!result) {
+      if (turn.status !== 'succeeded') return turn
+      return { status: 'blocked', errorCode: 'OWNER_ACTION_MISSING', reason: '执行会话未调用指定维护工具，无法确认完成。', evidence }
+    }
+    if (turn.verification?.endKind !== 'completed') return { ...turn, status: 'unknown', evidence: [...evidence, ...result.evidence] }
+    return { ...result, evidence: [...result.evidence, ...evidence] }
   }
 
   async function runWorktreeIgnoreTask(task, repo, assertCurrent) {
@@ -1515,6 +1583,7 @@ export function createOwnerAsyncService({
       return { status: 'blocked', errorCode: 'DELEGATE_WORKSPACE_REGISTRY_REQUIRED', reason: '当前宿主缺少 workspaceRegistry，无法建立并核实隔离工作区。', evidence: [] }
     }
     const requiresWrite = task.operation === 'delegate-maintenance' && task.params?.requiresWrite === true
+    const standard = !DELEGATE_OPS.has(task.operation)
     const expectedPreset = requiresWrite ? 'workspace-write' : 'read-only'
     const repoPath = canonicalizePath(repo.workspacePath)
     let targetCwd = repoPath
@@ -1530,7 +1599,7 @@ export function createOwnerAsyncService({
       isolated = await prepareIsolatedDelegateWorktree(task, repo, assertCurrent)
       targetCwd = isolated.worktreePath
       mainBefore = isolated.mainBefore
-    } else {
+    } else if (!standard) {
       mainBefore = await snapshotMainCheckout(exec, repoPath)
     }
 
@@ -1566,6 +1635,8 @@ export function createOwnerAsyncService({
       if (!sessionId) {
         return { status: 'failed', errorCode: 'DELEGATE_SESSION_CREATE_FAILED', reason: '未能创建临时执行会话。', evidence: isolated ? [`worktree:${isolated.worktreePath}`, `branch:${isolated.branch}`] : [] }
       }
+      task.delegate = { sessionId, workspaceId: workspace.id }
+      persist()
       await assertWorkspaceMembership({ workspaceRegistry, workspace, sessionId, worktreePath: targetCwd })
     } catch (error) {
       return {
@@ -1653,8 +1724,7 @@ export function createOwnerAsyncService({
 
     const deliveryId = `otm-${randomUUID().slice(0, 12)}`
     task.delegate = {
-      sessionId,
-      workspaceId: workspace.id,
+      ...task.delegate,
       deliveryId,
       permissionPreset: expectedPreset,
       worktreePath: isolated?.worktreePath ?? null,
@@ -1665,7 +1735,12 @@ export function createOwnerAsyncService({
     persist()
     assertCurrent()
     const allowedPaths = Array.isArray(task.params?.allowedPaths) ? task.params.allowedPaths : []
-    const promptText = [
+    const promptText = standard ? [
+      `[HIVE-OWNER-TASK] requestId=${task.requestId} taskId=${task.taskId} repo=${task.displayName} op=${task.operation}`,
+      `在绑定仓库 ${task.displayName} 执行 ${task.operation}${task.operation === 'worktree-ignore' && task.params?.check === true ? '（仅检查）' : ''}。`,
+      '先调用 hive_tools({group:"handoff"})，再调用 hive_owner_task_execute({taskId:"' + task.taskId + '"}) 一次。仅执行已授权的固定操作，不得自行运行命令或修改文件。',
+      `按实际结果回复，最后一行用 ${OWNER_TASK_RESULT_PREFIX}{"status":"succeeded|blocked|failed","summary":"..."}，已满足也按 succeeded 报告。`,
+    ].join('\n') : [
       `[HIVE-OWNER-TASK] requestId=${task.requestId} taskId=${task.taskId} repo=${task.displayName} op=${task.operation}`,
       `工作目录：${targetCwd}${isolated ? `（独立隔离工作树，分支 ${isolated.branch}）` : '（只读绑定目录）'}`,
       `目标：${task.params?.goal ?? (requiresWrite ? '受限非业务维护' : '只读调查')}`,
@@ -1679,6 +1754,7 @@ export function createOwnerAsyncService({
     ].join('\n')
 
     // Deliver using the native queue prompt contract and verify accepted.
+    if (standard) actions.set(sessionId, { task, assertCurrent, controllerSignal: signal, sessionController, workspaceRegistry, liveSessions })
     let promptResult
     try {
       promptResult = await sessionController.prompt({
@@ -1724,7 +1800,9 @@ export function createOwnerAsyncService({
       timeoutMs,
     })
 
-    // Always verify main checkout remained untouched.
+    if (standard) return maintenanceOutcome(task, outcome)
+
+    // Verify the main checkout for lightweight delegates.
     try {
       const mainAfter = await snapshotMainCheckout(exec, repoPath)
       assertMainCheckoutUnchanged(mainBefore, mainAfter, '轻量委派执行')
@@ -1811,34 +1889,7 @@ export function createOwnerAsyncService({
         }
       }
     }
-    if (typeof delegateRunner === 'function') {
-      const runCore = async () => {
-        assertCurrent()
-        const result = await delegateRunner({ task: structuredClone(task), repo, assertCurrent, signal })
-        if (!result || typeof result !== 'object') {
-          return { status: 'unknown', errorCode: 'DELEGATE_RESULT_INVALID', reason: '临时执行未返回有效结果。', evidence: [] }
-        }
-        const st = ['succeeded', 'escalated', 'blocked', 'failed', 'unknown'].includes(result.status) ? result.status : 'unknown'
-        if (result.sessionId || result.deliveryId || result.permissionPreset || result.worktreePath) {
-          task.delegate = {
-            sessionId: result.sessionId ?? task.delegate?.sessionId ?? null,
-            deliveryId: result.deliveryId ?? task.delegate?.deliveryId ?? null,
-            permissionPreset: result.permissionPreset ?? (requiresWrite ? 'workspace-write' : 'read-only'),
-            worktreePath: result.worktreePath ?? null,
-            verifiedByOwner: false,
-          }
-        }
-        return {
-          status: st,
-          errorCode: result.errorCode ?? null,
-          reason: result.reason ? safeText(result.reason, 400) : null,
-          verification: result.verification ?? { verified: false, verifiedByOwner: false, summary: safeText(result.summary ?? '', 500) },
-          evidence: Array.isArray(result.evidence) ? result.evidence.map(e => safeText(e, 300)).filter(Boolean) : [],
-          escalation: st === 'escalated' ? (result.escalation ?? { reason: safeText(result.reason ?? '需转交正式工单流程', 300), targetFlow: 'formal-issue', recommendedTool: 'hive_takeover_issue' }) : null,
-        }
-      }
-      return requiresWrite ? withRepoWriteLock(repo.workspacePath, runCore) : runCore()
-    }
+
     return runDefaultHostDelegate(task, repo, assertCurrent, signal)
   }
 
@@ -1870,10 +1921,10 @@ export function createOwnerAsyncService({
     const assertCurrent = () => {
       if (jobEpoch !== epoch || disposed) throw new OwnerAsyncError('SERVICE_DISPOSED', 'Hive 已卸载或数据已清除。')
       controller.signal.throwIfAborted()
-      assertTaskRunnable(ledger.tasks[taskId], { checkLock: false })
+      return assertTaskRunnable(ledger.tasks[taskId], { checkLock: false })
     }
     try {
-      // Do not mark running until actually inside the lock for write operations.
+      // Reserve the repo while creating the native session and waiting for its turn.
       const runBody = async () => {
         assertCurrent()
         const currentTask = ledger.tasks[taskId]
@@ -1881,10 +1932,8 @@ export function createOwnerAsyncService({
         currentTask.queueReason = null
         currentTask.startedAt = currentTask.startedAt ?? nowIso()
         currentTask.updatedAt = nowIso()
+        currentTask.source = 'delegated-session'
         persist()
-        if (currentTask.operation === 'worktree-ignore') return runWorktreeIgnoreTask(currentTask, ctxCheck.repo, assertCurrent)
-        if (currentTask.operation === 'account-pin') return runAccountPinTask(currentTask, ctxCheck.repo, assertCurrent, controller.signal)
-        if (currentTask.operation === 'check-status') return runCheckStatusTask(currentTask, ctxCheck.repo, controller.signal)
         return runDelegateTask(currentTask, ctxCheck.repo, assertCurrent, controller.signal)
       }
       const outcome = await runBody()
@@ -1913,6 +1962,7 @@ export function createOwnerAsyncService({
       })
       if (updated && st !== 'paused') enqueueNotification(updated)
     } finally {
+      if (actions.get(task.delegate?.sessionId)?.task === task) actions.delete(task.delegate.sessionId)
       activeControllers.delete(taskId)
       inFlightTasks.delete(taskId)
       if (isDelegate) activeDelegate = Math.max(0, activeDelegate - 1)
@@ -1944,7 +1994,7 @@ export function createOwnerAsyncService({
       if (!isDelegate && activeMaintenance >= maxMaintenanceConcurrency) continue
       if (!spaceCanAct(task.spaceId)) continue
       // Never blindly redispatch a delegate task that already recorded a deliveryId.
-      if (isDelegate && task.delegate?.deliveryId) {
+      if (task.delegate?.deliveryId) {
         task.status = 'unknown'
         task.recovered = true
         task.errorCode = 'RECOVERY_NEEDS_CHECK'
@@ -1974,9 +2024,8 @@ export function createOwnerAsyncService({
         })
         const unresolvedDelegateSameRepo = Object.values(ledger.tasks).some(other =>
           sameRepo(other)
-          && other.operation === 'delegate-maintenance'
-          && other.params?.requiresWrite === true
-          && Boolean(other.delegate?.sessionId || other.delegate?.deliveryId)
+          && isWriter(other)
+          && Boolean(other.delegate?.deliveryId)
           && ['running', 'recovering', 'unknown', 'paused', 'queued', 'waiting-lock'].includes(other.status),
         )
         const pending = pendingRepoWrite(task.workspacePath)
@@ -2001,7 +2050,7 @@ export function createOwnerAsyncService({
           continue
         }
       }
-      executeSingleTask(task.taskId, jobEpoch).catch(error => ctx?.logger?.warn?.('Hive 后台任务未能保存结果：' + safeText(error.message)))
+      executeSingleTask(task.taskId, jobEpoch).catch(error => ctx?.logger?.warn?.('Hive 会话任务未能保存结果：' + safeText(error.message)))
     }
   }
 
@@ -2026,7 +2075,7 @@ export function createOwnerAsyncService({
       frozenTargets: [...batch.frozenTargets],
       counts,
       items: tasks.map(t => sanitizeTaskView(t, auth)),
-      summary: `${duplicate ? '重复请求已返回原进度' : '已受理并转入后台处理'}：${batch.operation}（共 ${counts.total} 仓，排队 ${counts.queued}，等锁 ${counts.waitingLock}，运行 ${counts.running}，阻塞 ${counts.blocked}，已完成 ${counts.succeeded + counts.alreadySatisfied}）。受理回执返回后请结束当前回合，勿循环等待。`,
+      summary: `${duplicate ? '重复请求已返回原进度' : '已受理，按仓排队创建 DSH 执行会话'}：${batch.operation}（共 ${counts.total} 仓，排队 ${counts.queued}，等锁 ${counts.waitingLock}，运行 ${counts.running}，阻塞 ${counts.blocked}，已完成 ${counts.succeeded + counts.alreadySatisfied}）。受理回执返回后请结束当前回合，勿循环等待。`,
     }
   }
 
@@ -2333,7 +2382,7 @@ export function createOwnerAsyncService({
         workspacePath: canonicalizePath(repo.workspacePath),
         displayName: displayRepository(repo),
         operation,
-        source: DELEGATE_OPS.has(operation) ? 'delegated-session' : 'host-maintenance',
+        source: 'delegated-session',
         submittedRole: caller.role,
         callerSessionId: sessionId,
         crossRepo: resolvedRepos.length > 1,
@@ -2482,177 +2531,22 @@ export function createOwnerAsyncService({
           task.delivery.lastError = '宿主重启前投递回执未知，仅需核对或补发通知，禁止重做写入。'
           changed = true
         }
-        const hasDelegateDelivery = DELEGATE_OPS.has(task.operation) && Boolean(task.delegate?.deliveryId)
+        const hasDelegateDelivery = Boolean(task.delegate?.deliveryId)
         const pendingDelegateReceipt = hasDelegateDelivery && ['paused', 'queued', 'waiting-lock'].includes(task.status)
         if (task.status !== 'running' && task.status !== 'recovering' && !pendingDelegateReceipt) continue
         changed = true
         task.status = 'recovering'
         task.updatedAt = nowIso()
-        const space = store.getSpace(task.spaceId)
-        const repo = space ? allSpaceRepos(space).find(r => r.workspaceId === task.workspaceId) : null
-        if (!repo || repositoryKey(repo) !== task.repoKey || canonicalizePath(repo.workspacePath) !== task.workspacePath) {
-          if (hasDelegateDelivery && task.delegate?.sessionId) {
-            const sessionController = typeof ctx?.get === 'function' ? (ctx.get('sessionController') ?? ctx.sessionController) : ctx?.sessionController
-            const recovered = await readDelegateResultFromSession(sessionController, task.delegate.sessionId, task.delegate.deliveryId)
-            if (stale()) return { recovered: false }
-            task.status = recovered.status
-            task.recovered = true
-            task.errorCode = recovered.errorCode ?? null
-            task.reason = recovered.reason ?? null
-            task.verification = recovered.verification ?? null
-            task.evidence = recovered.evidence ?? []
-            task.escalation = recovered.escalation ?? null
-            task.finishedAt = nowIso()
-            queueRecoveredNotification(task)
-            continue
-          }
-          task.status = 'unknown'
-          task.recovered = true
-          task.errorCode = 'REPO_NOT_BOUND'
-          task.reason = '重启后无法找到绑定仓库，保留记录待核实。'
-          task.finishedAt = nowIso()
-          queueRecoveredNotification(task)
-          continue
+        // Never infer success from repository state or run Git for interrupted legacy jobs.
+        let outcome = { status: 'unknown', errorCode: 'RECOVERY_NEEDS_CHECK', reason: '缺少原始会话或投递记录，不自动重派。' }
+        if (hasDelegateDelivery && task.delegate.sessionId) {
+          const controller = ctx?.get?.('sessionController') ?? ctx?.sessionController
+          const turn = await readDelegateResultFromSession(controller, task.delegate.sessionId, task.delegate.deliveryId)
+          if (stale()) return { recovered: false }
+          outcome = DELEGATE_OPS.has(task.operation) ? turn : maintenanceOutcome(task, turn)
         }
-        if (task.operation === 'worktree-ignore') {
-          try {
-            await assertBoundRemote({
-              exec,
-              repoPath: repo.workspacePath,
-              devBranch: { remote: repo.remote?.name || repo.devBranch?.remote || 'origin' },
-              repoBinding: repo,
-            })
-          } catch (error) {
-            if (stale()) return { recovered: false }
-            task.status = 'unknown'
-            task.recovered = true
-            task.errorCode = error?.code === 'REMOTE_UNREADABLE' || error?.code === 'DEV_BRANCH_REQUIRED' ? error.code : 'REMOTE_MISMATCH'
-            task.reason = safeText(error?.message ?? '恢复时仓库远端与原绑定不一致，已停止。', 300)
-            task.finishedAt = nowIso()
-            queueRecoveredNotification(task)
-            continue
-          }
-          if (stale()) return { recovered: false }
-          const checkRes = await gitExec(exec, repo.workspacePath, ['check-ignore', '-q', '--', '.worktree/'])
-          if (stale()) return { recovered: false }
-          if (task.params?.check === true) {
-            task.status = 'unknown'
-            task.recovered = true
-            task.errorCode = 'RECOVERY_NEEDS_CHECK'
-            task.reason = '重启前只读忽略检查未完成，未记为写成功，请按需重新检查。'
-            task.verification = {
-              verified: false,
-              checkOnly: true,
-              ignoreActive: checkRes.ok,
-              ignoreStatus: checkRes.ok ? '已覆盖' : '未确认',
-              commit: null,
-              changedFiles: [],
-              remoteMatches: true,
-            }
-            task.evidence = [`recovered-check-ignore:${checkRes.ok ? 'ok' : 'missing'}`]
-            task.finishedAt = nowIso()
-            queueRecoveredNotification(task)
-            continue
-          }
-          let commit = null
-          if (task.beforeHead) {
-            const logRes = await gitExec(exec, repo.workspacePath, ['log', `${task.beforeHead}..HEAD`, '--format=%H %s'])
-            if (stale()) return { recovered: false }
-            if (logRes.ok && logRes.stdout) {
-              const line = logRes.stdout.split('\n').find(l => l.includes(WORKTREE_IGNORE_COMMIT_MSG))
-              if (line) commit = line.split(' ')[0]
-            }
-          }
-          if (commit) {
-            const showRes = await gitExec(exec, repo.workspacePath, ['show', '--name-only', '--pretty=format:', commit])
-            if (stale()) return { recovered: false }
-            const files = showRes.ok ? showRes.stdout.split('\n').map(s => s.trim()).filter(Boolean) : []
-            if (files.length === 1 && files[0] === '.gitignore' && checkRes.ok) {
-              task.status = 'succeeded'
-              task.recovered = true
-              task.errorCode = null
-              task.reason = null
-              task.verification = { verified: true, commit, changedFiles: files, ignoreActive: true, remoteMatches: true }
-              task.evidence = [`recovered-commit:${commit}`, 'files:.gitignore', 'check-ignore:ok']
-              task.finishedAt = nowIso()
-              queueRecoveredNotification(task)
-              continue
-            }
-          } else if (checkRes.ok) {
-            task.status = 'already-satisfied'
-            task.recovered = true
-            task.verification = { verified: true, commit: null, changedFiles: [], ignoreActive: true, remoteMatches: true }
-            task.evidence = ['recovered-check-ignore:ok']
-            task.finishedAt = nowIso()
-            queueRecoveredNotification(task)
-            continue
-          }
-          task.status = 'unknown'
-          task.recovered = true
-          task.errorCode = 'RECOVERY_NEEDS_CHECK'
-          task.reason = '重启前初始化结果未确认，请人工核对（禁止盲目重试或回滚）。'
-          task.finishedAt = nowIso()
-          queueRecoveredNotification(task)
-        } else if (task.operation === 'account-pin') {
-          const acct = accountPinParamsForRepo(task.params, task.repoKey)
-          try {
-            const facts = await inspectRepo(repo.workspacePath)
-            if (stale()) return { recovered: false }
-            if (repositoryKey(facts) !== task.repoKey) {
-              task.status = 'unknown'
-              task.recovered = true
-              task.errorCode = 'REMOTE_MISMATCH'
-              task.reason = '恢复时仓库远端与原绑定不一致，已停止。'
-              task.finishedAt = nowIso()
-              queueRecoveredNotification(task)
-              continue
-            }
-            const plan = await planAccount(facts, { checkAccess: false })
-            if (stale()) return { recovered: false }
-            if (plan.fixed && acct?.login && plan.login === acct.login && (!acct.name || plan.name === acct.name.trim()) && (!acct.email || plan.email === acct.email.trim())) {
-              task.status = 'unknown'
-              task.errorCode = 'BRANCH_CHECK_REQUIRED'
-              task.reason = '本地账号已恢复，远端分支尚待核实，未重复写入。'
-              task.recovered = true
-              task.verification = { verified: false, localPinned: true, remoteVerified: false, login: plan.login }
-              task.evidence = [`recovered-account:${plan.login}`]
-              task.finishedAt = nowIso()
-              queueRecoveredNotification(task)
-              continue
-            }
-          } catch {
-            if (stale()) return { recovered: false }
-            /* fall through to unknown */
-          }
-          task.status = 'unknown'
-          task.recovered = true
-          task.errorCode = 'RECOVERY_NEEDS_CHECK'
-          task.reason = '重启前账号配置结果未确认，请核对后再决定是否重试。'
-          task.finishedAt = nowIso()
-          queueRecoveredNotification(task)
-        } else if (DELEGATE_OPS.has(task.operation) && task.delegate?.sessionId && task.delegate?.deliveryId) {
-          const sessionController = typeof ctx?.get === 'function' ? (ctx.get('sessionController') ?? ctx.sessionController) : ctx?.sessionController
-          const recovered = await readDelegateResultFromSession(sessionController, task.delegate.sessionId, task.delegate.deliveryId)
-          if (stale()) return { recovered: false }
-          task.status = recovered.status
-          task.recovered = true
-          task.errorCode = recovered.errorCode ?? null
-          task.reason = recovered.reason ?? null
-          task.verification = recovered.verification ?? null
-          task.evidence = recovered.evidence ?? []
-          task.escalation = recovered.escalation ?? null
-          task.finishedAt = nowIso()
-          queueRecoveredNotification(task)
-        } else {
-          task.status = 'unknown'
-          task.recovered = true
-          task.errorCode = 'RECOVERY_NEEDS_CHECK'
-          task.reason = hasDelegateDelivery
-            ? '任务已有委派投递记录但缺少会话标识，禁止自动重派。'
-            : '重启前任务状态不明，未自动重做。'
-          task.finishedAt = nowIso()
-          queueRecoveredNotification(task)
-        }
+        Object.assign(task, outcome, { recovered: true, finishedAt: nowIso() })
+        queueRecoveredNotification(task)
       }
       if (stale()) return { recovered: false }
       if (changed) {
@@ -2708,6 +2602,7 @@ export function createOwnerAsyncService({
     needsReconcile = false
     for (const controller of activeControllers.values()) controller.abort()
     activeControllers.clear()
+    actions.clear()
     for (const timer of notifyTimers.values()) clearTimeout(timer)
     notifyTimers.clear()
     waitingWrites.clear()
@@ -2725,6 +2620,7 @@ export function createOwnerAsyncService({
     reconcilePromiseEpoch = null
     for (const controller of activeControllers.values()) controller.abort()
     activeControllers.clear()
+    actions.clear()
     for (const timer of notifyTimers.values()) clearTimeout(timer)
     notifyTimers.clear()
     waitingWrites.clear()
@@ -2732,6 +2628,7 @@ export function createOwnerAsyncService({
 
   return {
     submit,
+    executeMaintenance,
     status,
     listExceptions,
     reconcileOnRestart,

@@ -76,7 +76,7 @@ test('role Skill files ship for manager, owner and reviewer with bounded, action
   assert.ok(owner.length < 5000, `owner skill too long: ${owner.length}`)
 })
 
-test('shared protocol exposes three deterministic routing boundaries without changing permissions', () => {
+test('shared protocol exposes three deterministic routing boundaries without changing permissions', async () => {
   assert.match(ROLE_PROTOCOL.intraRepo, /查.*资料.*源码.*测试/)
   assert.match(ROLE_PROTOCOL.intraRepo, /负责人/)
   assert.match(ROLE_PROTOCOL.crossRepo, /公共契约/)
@@ -97,6 +97,19 @@ test('shared protocol exposes three deterministic routing boundaries without cha
   assert.ok(ownerHandoffRoleLines().some(line => line.includes('不要要求用户重新叙述')))
   assert.ok(ownerProtocolLines().some(line => line.includes('只读，不直接正式开发')))
   assert.ok(OWNER_ROLE_GUIDANCE_VERSION >= 2)
+  const { OWNER_READ_ONLY_CONFIG_HINT } = await import('../../plugin/dsh-ghost-hive/lib/consult-capability.js')
+  for (const text of [managerProtocolLines().join('\n'), ownerProtocolLines().join('\n'), OWNER_READ_ONLY_CONFIG_HINT]) {
+    assert.ok(text.includes('delegated-session'), 'protocol/hint names delegated-session')
+    assert.ok(text.includes('hive_owner_task_execute'), 'protocol/hint names hive_owner_task_execute')
+    assert.ok(text.includes('无会话绝不回退'), 'protocol/hint forbids fallback without session')
+  }
+  for (const rel of ['hive-manager/SKILL.md', 'hive-repo-owner/SKILL.md', 'hive-init/SKILL.md', 'hive-configure-gh-account/SKILL.md']) {
+    const content = fs.readFileSync(path.join(SKILLS_ROOT, rel), 'utf8')
+    assert.ok(content.includes('delegated-session'), `${rel} names delegated-session`)
+    assert.ok(content.includes('hive_owner_task_execute'), `${rel} names hive_owner_task_execute`)
+    assert.ok(content.includes('无会话绝不回退'), `${rel} forbids fallback without session`)
+    assert.ok(!content.includes('提交后台维护') && !content.includes('结果由后台回传'), `${rel} removes stale host-maintenance wording`)
+  }
 })
 
 test('loadRoleSkills returns the native registrations for management and review', () => {

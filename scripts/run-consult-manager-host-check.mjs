@@ -232,7 +232,7 @@ function bridgeSource() {
     "        } else if (route === '/page' && req.method === 'GET') {",
     "          const id = url.searchParams.get('sessionId'); const live = ctx.get('sessions')?.get(id) ?? ctx.sessions?.get(id); json(res, 200, { value: { events: live?.snapshotEvents?.() ?? [] } })",
     "        } else if (route === '/inspect' && req.method === 'POST') {",
-    "          const body = await readBody(req); const e = await entry(); const space = e.store.getSpace(body.spaceId); const workspace = ctx.workspaceRegistry.get(space?.coordinationRepo?.workspaceId); json(res, 200, { status: e.consult.getStatus(body.spaceId), space, coordMembers: workspace?.sessionIds ?? [], executions: e.executionStore.list(), worktrees: e.worktreeStore.list(), intakes: e.intakeStore.listTakeovers() })",
+    "          const body = await readBody(req); const e = await entry(); const space = e.store.getSpace(body.spaceId); const workspace = ctx.workspaceRegistry.get(space?.coordinationRepo?.workspaceId); const businessMembers = Object.fromEntries((space?.businessRepos ?? []).map(repo => [repo.workspaceId, ctx.workspaceRegistry.get(repo.workspaceId)?.sessionIds ?? []])); json(res, 200, { status: e.consult.getStatus(body.spaceId), space, coordMembers: workspace?.sessionIds ?? [], businessMembers, executions: e.executionStore.list(), worktrees: e.worktreeStore.list(), intakes: e.intakeStore.listTakeovers() })",
     "        } else { res.writeHead(404); res.end() }",
     "      } catch (error) { json(res, 500, { error: String(error?.stack ?? error) }) }",
     "    },",
@@ -350,7 +350,7 @@ async function main() {
     await waitUntil('coord page result', async () => (await pageText(managerId)).includes('coordination-target-refused'), 30_000, 250)
     const afterCoord = await inspect()
     check('H08', '协调仓无负责人且即使由主管选择也明确拒绝，不创建会话、不写咨询台账或工作记录', mock.state.toolCalls.filter(call => call.name === 'hive_consult_owner').length === 3 && mock.state.toolResults.some(text => text.includes('TARGET_COORDINATION_REPOSITORY') || text.includes('协调仓')) && afterCoord.status.consults.length === 2 && afterCoord.status.replies.length === 2 && afterCoord.space.coordinationRepo.owner.sessionId === null && afterCoord.executions.length === 0 && afterCoord.worktrees.length === 0 && afterCoord.intakes.length === 0, { toolCalls: mock.state.toolCalls.map(call => call.args.consultId), lastResult: mock.state.toolResults.at(-1)?.slice(0, 260) })
-    if (args.handoff) await checkHandoff({ bridge, mock, spaceId, managerId, ownerId: apiConsult.ownerSessionId, dirs, env, waitUntil, check })
+    if (args.handoff) await checkHandoff({ bridge, mock, spaceId, managerId, ownerId: apiConsult.ownerSessionId, apiWsId, stateDir, dirs, env, waitUntil, check })
     const ghCalls = fs.existsSync(ghLog) ? fs.readFileSync(ghLog, 'utf8').trim().split('\n').filter(Boolean) : []
     check('H09', '没有调用真实 gh 或写外部仓库；仅隔离临时目录与本机回环模型', ghCalls.length === 0, { ghCalls })
     check('H10', '已安装 Host 与用户桌面 profile 指纹逐字节不变', JSON.stringify(before) === JSON.stringify(fingerprintHost()), {})

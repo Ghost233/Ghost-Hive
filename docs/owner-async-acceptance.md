@@ -1,10 +1,20 @@
 # Hive 异步交办开发验收
 
+> PR #289 的验收结果保留在历史章节。新版在隔离 DSH 0.4.0-rc.2 宿主使用本地模型替身和临时 Git 仓库验证，18 项通过。初始化 A、B、状态检查、只读调查和隔离维护分别使用 5 个原生会话。两次初始化只产生一笔提交。
+
+## 当前契约变更（去除 `host-maintenance`）
+
+- 所有异步交办（含 `worktree-ignore`、`account-pin`、`check-status`、`delegate-investigation`、`delegate-maintenance`）均由真实可见的独立原生 DSH 会话执行，`source=delegated-session`。
+- 每个通过校验的仓库任务新建独立原生会话；标准维护在绑定工作区执行，只读调查在只读绑定目录执行，轻量维护在独立隔离工作树执行。
+- 标准维护执行会话通过 `hive_tools({ group: "handoff" })` 加载后主动调用 `hive_owner_task_execute({ taskId })`；仅允许绑定会话执行冻结操作，禁止自行指定目标参数，无会话绝不回退。
+- 保留 `[HIVE-OWNER-TASK]`、`[HIVE-OWNER-TASK-RESULT]`、`[HIVE-OWNER-TASK-BATCH]` 原协议，`task.delegate.sessionId` 及回执 `item.sessionId`。
+- 界面如实展示历史 `host-maintenance` 旧记录；新任务展示执行会话 ID 并复用现有会话跳转。
+
+## 历史结果（PR #289 / dev `5b5a25a3`）
+
 基线 dev 5b5a25a3。实现位于 Ghost-Hive-init-acceptance 集成工作树，保留此前测试精简。未提交、推送、发布、升级或操作日用工单。
 
-## 结果
-
-负责人默认只读。交办通过 handoff 工具组提交并按请求查询，标准维护由后台办理，临时会话独立执行，正式工单保留原流程。支持逐项暂停、恢复、撤销和通知补发。工作树初始化不会重派工单。
+负责人默认只读。交办通过 handoff 工具组提交并按请求查询，当时标准维护由后台办理（`host-maintenance`，已由上述新契约取代），临时会话独立执行，正式工单保留原流程。支持逐项暂停、恢复、撤销和通知补发。工作树初始化不会重派工单。
 
 隔离宿主使用真实 DSH、临时 Git 仓和本地受控模型。主管提交后先结束回合，Git 钩子阻塞期间同仓负责人完成第二请求和查询，放行后仅产生一次目标提交，主管拿到提交号。另验证临时只读调查和独立工作树文档写入。
 

@@ -908,7 +908,6 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     managerHandoverStore,
     canActInSpace: id => canActInSpace(id),
     exec: execFileAsync,
-    delegateRunner: typeof config?.ownerAsyncDelegateRunner === 'function' ? config.ownerAsyncDelegateRunner : null,
   })
   if (typeof ctx.effect === 'function') ctx.effect(() => () => ownerAsync.dispose(), 'dsh-ghost-hive.owner-async')
   Promise.resolve().then(() => ownerAsync.reconcileOnRestart({ notify: false, pump: false })).catch(error => {
@@ -2872,8 +2871,20 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     },
   }))
   catalogTools.register(defineTool({
+    name: 'hive_owner_task_execute',
+    description: 'Perform the frozen operation once inside its assigned [HIVE-OWNER-TASK] DSH turn only. No caller-selected command, repository or identity.',
+    parameters: { taskId: { type: 'string', required: true } },
+    output: {
+      schema: { type: 'object', additionalProperties: true, properties: { status: { type: 'string', required: true } } },
+      render: (_, value) => [{ type: 'text', text: JSON.stringify(value) }],
+    },
+    async execute(args, exec) {
+      return ownerAsync.executeMaintenance(args, exec)
+    },
+  }))
+  catalogTools.register(defineTool({
     name: 'hive_owner_task_submit',
-    description: 'Submit an asynchronous maintenance or lightweight delegated task for bound repositories without waiting for completion. Persists and returns an immediate receipt; end the turn instead of polling. Write operations strictly verify authorization from the real current native user turn (authorization: { source: "user-turn" }); model claims, consults, and arbitrary scripts/paths/permissions are rejected. Supports pause/resume/revoke/retry-notification/escalate actions on existing tasks.',
+    description: 'Submit a separate native DSH execution session per eligible bound repository without waiting for completion. Persists and returns an immediate receipt; end the turn instead of polling. Write operations strictly verify authorization from the real current native user turn (authorization: { source: "user-turn" }); model claims, consults, and arbitrary scripts/paths/permissions are rejected. Supports pause/resume/revoke/retry-notification/escalate actions on existing tasks.',
     parameters: {
       spaceId: { type: 'string', required: true, description: 'Bound space ID' },
       action: { type: 'string', enum: [...OWNER_TASK_ACTIONS], description: 'Defaults to submit. Use pause/resume/revoke/retry-notification/escalate to control an existing task or batch.' },
@@ -2958,7 +2969,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         text: [
           value.summary ?? `共 ${value.items?.length ?? 0} 项`,
           `核对时间：${value.checkedAt}（零写入）`,
-          ...(Array.isArray(value.items) ? value.items.slice(0, 20).map(item => `- ${item.displayName ?? item.repoKey} [${item.operation}/${item.status}]${item.verification?.commit ? ' commit:' + item.verification.commit.slice(0, 12) : ''}${item.queueReason ? ' · ' + item.queueReason : ''}${item.reason ? ' · ' + item.reason : ''}`) : []),
+          ...(Array.isArray(value.items) ? value.items.slice(0, 20).map(item => `- ${item.displayName ?? item.repoKey} [${item.operation}/${item.status}]${item.sessionId ? ' 会话 ' + item.sessionId : ''}${item.verification?.commit ? ' commit:' + item.verification.commit.slice(0, 12) : ''}${item.queueReason ? ' · ' + item.queueReason : ''}${item.reason ? ' · ' + item.reason : ''}`) : []),
         ].join('\n'),
       }],
     },
