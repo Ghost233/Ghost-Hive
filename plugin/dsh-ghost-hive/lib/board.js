@@ -8,6 +8,7 @@
 // reports null/unknown and the UI shows 未知 — never a fabricated number or
 // percentage. A released seat proves a round settled, NOT issue completion, so it
 // never feeds 今日完成.
+import { preparationFailure } from './events.js'
 import { collectReadyQueue, partitionReadyQueue } from './ready-queue.js'
 import { recordHasObservedDelivery, recordHasUnknownDelivery, releasesSeat, hasRejectedDelivery } from './scheduler.js'
 import { heldFromExecutions } from './capacity.js'
@@ -63,6 +64,7 @@ function deriveStatus(record, execution, sources) {
     return 'running'
   }
   if (execution) {
+    if (preparationFailure(record, execution)) return 'blocked'
     if (recordHasObservedDelivery(execution)) return 'settled'
     if (execution.autoResendBlocked === true || hasRejectedDelivery(execution) || recordHasUnknownDelivery(execution)) return 'blocked'
     if (releasesSeat(execution)) return 'settled'
@@ -253,7 +255,7 @@ function userPendingBySpaceIssue(pendingItems) {
   return byKey
 }
 
-function todoFromEvidence(record, execution, status, pendingMatches) {
+function todoFromEvidence(record, execution, status, pendingMatches, failure) {
   if (pendingMatches.length > 0) {
     const { item, classification } = pendingMatches[0]
     const decision = item.pendingDecision && typeof item.pendingDecision === 'object' ? item.pendingDecision : {}
@@ -266,6 +268,11 @@ function todoFromEvidence(record, execution, status, pendingMatches) {
       recommendation: nonEmptyText(decision.recommendation) ?? nonEmptyText(item.recommendation) ?? null,
       sessionId: nonEmptyText(item.sessionId) ?? execution?.sessionId ?? null,
     }
+  }
+  if (failure) return {
+    classification: 'user-question', source: 'preparation-failed', pendingId: failure.id,
+    reason: '开工准备失败 · ' + failure.code, impact: '尚未派发执行',
+    recommendation: '排除阻塞后，前往收件箱重新检查并继续', sessionId: null,
   }
   if (status === 'waiting-input') {
     return {
@@ -402,6 +409,7 @@ export function buildBoardSnapshot({ spaces = [], intakes = [], executions = [],
     const participation = summarizeParticipation(participationEntry, { spaceId: record.spaceId, issueKey: key, execution, sessionStates })
     const nextSteps = nextStepsOf({ workRecords: scopedWorkRecords, participation, blockers: null, review })
     const delivery = boardDeliveryOf(executionPrs, review, record, key)
+    const failure = preparationFailure(record, execution)
     const row = {
       key,
       spaceId: record.spaceId,
@@ -418,7 +426,7 @@ export function buildBoardSnapshot({ spaces = [], intakes = [], executions = [],
       url: record.url,
       issueState: record.issueState ?? null,
       status,
-      currentWork: currentWorkOf(status, execution, queueEntry),
+      currentWork: failure ? { code: 'preparation-failed', reason: failure.code } : currentWorkOf(status, execution, queueEntry),
       progress,
       document: {
         checklist,
@@ -456,7 +464,7 @@ export function buildBoardSnapshot({ spaces = [], intakes = [], executions = [],
     rows.push(row)
     const hardSuppressed = suppression?.code === 'deferred' || suppression?.code === 'device-queue'
     const pendingMatches = status === 'closed' ? [] : (pendingByKey.get(scopedId) ?? [])
-    const todoEvidence = (status === 'closed' || hardSuppressed) ? null : todoFromEvidence(record, execution, status, pendingMatches)
+    const todoEvidence = (status === 'closed' || hardSuppressed) ? null : todoFromEvidence(record, execution, status, pendingMatches, failure)
     if (hardSuppressed) {
       if (suppression.code === 'deferred') suppressed.deferred += 1
       else suppressed.deviceQueue += 1

@@ -2,6 +2,7 @@
 // queue. Ordering is pure: the same entries always produce the same order and reasons,
 // and no model is consulted. A task whose dependencies are not satisfied is never queued.
 
+import { preparationFailure } from './events.js'
 import { allSpaceRepos, repositoryKey } from './multi-repo.js'
 import { isSummaryIntake } from './owner/convert.js'
 
@@ -285,7 +286,7 @@ export function countEffectiveUnlockables(items) {
  * Saved plan items are authoritative for items covered by a plan; a standalone intake
  * falls back to the queue snapshot saved at takeover time.
  */
-export function collectReadyQueue(intakes, { startAuthorizationOf = null, executionOf = null, isBusinessCandidate = null } = {}) {
+export function collectReadyQueue(intakes, { startAuthorizationOf = null, executionOf = null, isBusinessCandidate = null, preparationIssue = null } = {}) {
   const records = (Array.isArray(intakes) ? intakes : [])
     .filter(record => record?.repoKey && Number.isSafeInteger(record.number))
   const recordByKey = new Map()
@@ -385,7 +386,8 @@ export function collectReadyQueue(intakes, { startAuthorizationOf = null, execut
       // A scoped handoff can carry its own explicit start consent without rewriting
       // the record's shared authorization. Other records keep the persisted flag.
       startRequested: record.startIntent?.requested === true || handoffAuthorized,
-      holdReason: holdTextOf(saved.hold ?? item?.queue?.hold) ?? (item?.replanBlocked?.length ? item.replanBlocked.map(entry => entry.reason).join('；') : null),
+      holdReason: holdTextOf(saved.hold ?? item?.queue?.hold) ?? (item?.replanBlocked?.length ? item.replanBlocked.map(entry => entry.reason).join('；') : null)
+        ?? (preparationIssue !== key && preparationFailure(record, execution) ? '开工准备失败，等待在收件箱重新检查并继续' : null),
       readyAt: item?.queue?.readyAt ?? saved.readyAt ?? record.createdAt ?? null,
       ready: true,
     })
