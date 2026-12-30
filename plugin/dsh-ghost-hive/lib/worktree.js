@@ -528,7 +528,7 @@ function assertWorktreeRoot(repoPath, worktreeRoot) {
 }
 
 // Manual initialization uses the same Git checks and one-file commit as first dispatch.
-export async function initializeWorktreeIgnore(repo, { check, assertCurrent = () => {}, exec = execFileAsync } = {}) {
+export async function initializeWorktreeIgnore(repo, { check, assertCurrent = () => {}, exec = execFileAsync, onBeforeWrite = null } = {}) {
   const repoPath = canonical(repo.workspacePath)
   const top = await gitOrThrow(exec, repoPath, ['rev-parse', '--show-toplevel'], 'WORKSPACE_NOT_ROOT', '无法核对仓库根目录')
   if (canonical(top) !== repoPath) throw new WorktreePreparationError('WORKSPACE_NOT_ROOT', '绑定路径不是仓库根目录')
@@ -537,11 +537,11 @@ export async function initializeWorktreeIgnore(repo, { check, assertCurrent = ()
   assertWorktreeRoot(repoPath, root)
   const target = root + path.sep
   if (check) return await worktreeIgnored(exec, repoPath, target) ? '已覆盖' : '缺少规则'
-  const commit = await ensureWorktreeIgnored(exec, repoPath, target, assertCurrent)
+  const commit = await ensureWorktreeIgnored(exec, repoPath, target, assertCurrent, onBeforeWrite)
   return commit ? `已提交 ${commit}` : '已覆盖'
 }
 
-async function ensureWorktreeIgnored(exec, repoPath, targetPath, assertCurrent) {
+async function ensureWorktreeIgnored(exec, repoPath, targetPath, assertCurrent, onBeforeWrite = null) {
   return withRepoWriteLock(repoPath, async () => {
     if (await worktreeIgnored(exec, repoPath, targetPath)) return
     const file = path.join(repoPath, '.gitignore')
@@ -590,6 +590,7 @@ async function ensureWorktreeIgnored(exec, repoPath, targetPath, assertCurrent) 
       if (stat && (lstatOrNull(file)?.nlink !== 1 || !lstatOrNull(file)?.isFile() || !fs.readFileSync(file).equals(original))) {
         throw new WorktreePreparationError(code, '忽略文件已变化。')
       }
+      if (typeof onBeforeWrite === 'function') await onBeforeWrite({ beforeHead: head, branch })
       fs.writeFileSync(file, addition, { flag: stat ? 'a' : 'wx' })
       written = true
       const message = path.join(scratch, 'COMMIT_EDITMSG')
@@ -696,7 +697,7 @@ function assertStartState({ space, intake, repo, intakeStore = null }) {
   }
 }
 
-async function assertBoundRemote({ exec, repoPath, devBranch, repoBinding }) {
+export async function assertBoundRemote({ exec, repoPath, devBranch, repoBinding }) {
   const remote = devBranch?.remote
   if (!remote) throw new WorktreePreparationError('DEV_BRANCH_REQUIRED', '远端开发分支缺少远端名称。')
   const bound = repoBinding.remote

@@ -911,7 +911,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     delegateRunner: typeof config?.ownerAsyncDelegateRunner === 'function' ? config.ownerAsyncDelegateRunner : null,
   })
   if (typeof ctx.effect === 'function') ctx.effect(() => () => ownerAsync.dispose(), 'dsh-ghost-hive.owner-async')
-  Promise.resolve().then(() => ownerAsync.reconcileOnRestart()).catch(error => {
+  Promise.resolve().then(() => ownerAsync.reconcileOnRestart({ notify: false, pump: false })).catch(error => {
     svc('logger')?.warn?.('dsh-ghost-hive owner-async reconcile: ' + String(error?.message ?? error))
   })
   const exchange = createExchangeService({ coalesce, consult, assertSpaceActive: id => canActInSpace(id), ctx, store, stateDir, executionStore, intakeStore, ownerHandoverStore, managerHandoverStore })
@@ -1887,8 +1887,11 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       await ownerHandoverStartup
       if (current()) await consult.flushReplyBatches()
       if (current()) {
-        ownerAsync.pumpQueue()
-        await ownerAsync.flushNotifications()
+        await ownerAsync.reconcileOnRestart({ notify: false, pump: false })
+        if (current()) {
+          ownerAsync.pumpQueue()
+          await ownerAsync.flushNotifications()
+        }
       }
       if (current()) await resumePendingAdjudications()
       if (current()) await resumePendingReviews()
@@ -3397,6 +3400,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     },
     async execute(args, exec) {
       const space = await resumeSpace({ store, workspaceRegistry: svc('workspaceRegistry'), spaceId: args.spaceId.trim(), agent: exec.agent })
+      await ownerAsync.reconcileOnRestart({ notify: false, pump: false })
       ownerAsync.pumpQueue()
       await ownerAsync.flushNotifications()
       await resumePendingAdjudications(space.id)

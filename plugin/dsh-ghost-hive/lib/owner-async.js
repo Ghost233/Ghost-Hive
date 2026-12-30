@@ -13,7 +13,7 @@ import { isBusinessRepo } from './standalone/model.js'
 import { assertExecutionWorkspace, matchesBinding, workspaceDirectory } from './workspace.js'
 import { inspectRepository } from './inspect.js'
 import { accountPlan, pinAccount } from './repository-account.js'
-import { assertMainCheckoutUnchanged, initializeWorktreeIgnore, pendingRepoWrite, repoWriteLockStatus, snapshotMainCheckout, withRepoWriteLock } from './worktree.js'
+import { assertBoundRemote, assertMainCheckoutUnchanged, initializeWorktreeIgnore, pendingRepoWrite, repoWriteLockStatus, snapshotMainCheckout, withRepoWriteLock } from './worktree.js'
 import { assertWorkspaceMembership, createExecutionSession, readSessionEvents, summarizeDelivery } from './execution.js'
 import { redactSensitiveText } from './redact.js'
 
@@ -782,6 +782,12 @@ export function createOwnerAsyncService({
     : emptyLedger()
   let epoch = 0
   let disposed = false
+  let reconciling = false
+  let reconcilePromise = null
+  let reconcilePromiseEpoch = null
+  let needsReconcile = Object.values(ledger.tasks).some(
+    t => t.status === 'running' || t.status === 'recovering' || t.delivery?.status === 'sending',
+  )
   let activeMaintenance = 0
   let activeDelegate = 0
   const activeControllers = new Map()
@@ -1042,14 +1048,18 @@ export function createOwnerAsyncService({
 
   async function runWorktreeIgnoreTask(task, repo, assertCurrent) {
     const checkOnly = task.params?.check === true
-    if (!checkOnly) {
-      const headRes = await gitExec(exec, repo.workspacePath, ['rev-parse', 'HEAD'])
-      if (headRes.ok && !task.beforeHead) {
-        task.beforeHead = headRes.stdout
-        persist()
-      }
-    }
-    const output = await initWorktreeIgnore(repo, { check: checkOnly, assertCurrent, exec })
+    const output = await initWorktreeIgnore(repo, {
+      check: checkOnly,
+      assertCurrent,
+      exec,
+      onBeforeWrite: checkOnly ? null : ({ beforeHead }) => {
+        assertCurrent()
+        if (!task.beforeHead && beforeHead) {
+          task.beforeHead = beforeHead
+          persist()
+        }
+      },
+    })
     if (checkOnly) {
       const covered = output === '已覆盖'
       return {
@@ -1922,16 +1932,30 @@ export function createOwnerAsyncService({
   }
 
   function pumpQueue() {
-    if (disposed) return
+    if (disposed || reconciling || needsReconcile) return
     const jobEpoch = epoch
     const queued = Object.values(ledger.tasks)
       .filter(t => (t.status === 'queued' || t.status === 'waiting-lock') && !inFlightTasks.has(t.taskId))
       .sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)) || a.taskId.localeCompare(b.taskId))
     for (const task of queued) {
+      if (disposed || epoch !== jobEpoch || reconciling || needsReconcile) return
       const isDelegate = DELEGATE_OPS.has(task.operation)
       if (isDelegate && activeDelegate >= maxDelegateConcurrency) continue
       if (!isDelegate && activeMaintenance >= maxMaintenanceConcurrency) continue
       if (!spaceCanAct(task.spaceId)) continue
+      // Never blindly redispatch a delegate task that already recorded a deliveryId.
+      if (isDelegate && task.delegate?.deliveryId) {
+        task.status = 'unknown'
+        task.recovered = true
+        task.errorCode = 'RECOVERY_NEEDS_CHECK'
+        task.queueReason = null
+        task.reason = '任务已有委派投递记录（deliveryId），禁止自动重派；请先核对原会话。'
+        task.finishedAt = nowIso()
+        task.updatedAt = nowIso()
+        enqueueNotification(task)
+        updateBatchAggregate(task.batchId)
+        continue
+      }
       // Do not launch a second writer for the exact same repo while one is inFlight in our pool;
       // mark waiting-lock immediately so reads see the queue reason without blocking.
       const writesRepo = (task.operation === 'worktree-ignore' && task.params?.check !== true)
@@ -1939,12 +1963,24 @@ export function createOwnerAsyncService({
         || (task.operation === 'delegate-maintenance' && task.params?.requiresWrite === true)
       if (writesRepo) {
         const lockKey = canonicalizePath(task.workspacePath)
+        const sameRepo = other => other && other.taskId !== task.taskId
+          && (canonicalizePath(other.workspacePath) === lockKey || other.repoKey === task.repoKey)
+        const isWriter = other => (other.operation === 'worktree-ignore' && other.params?.check !== true)
+          || other.operation === 'account-pin'
+          || (other.operation === 'delegate-maintenance' && other.params?.requiresWrite === true)
         const busySameRepo = [...inFlightTasks].some(id => {
           const other = ledger.tasks[id]
-          return other && canonicalizePath(other.workspacePath) === lockKey && ((other.operation === 'worktree-ignore' && other.params?.check !== true) || other.operation === 'account-pin' || (other.operation === 'delegate-maintenance' && other.params?.requiresWrite === true))
+          return sameRepo(other) && isWriter(other)
         })
+        const unresolvedDelegateSameRepo = Object.values(ledger.tasks).some(other =>
+          sameRepo(other)
+          && other.operation === 'delegate-maintenance'
+          && other.params?.requiresWrite === true
+          && Boolean(other.delegate?.sessionId || other.delegate?.deliveryId)
+          && ['running', 'recovering', 'unknown', 'paused', 'queued', 'waiting-lock'].includes(other.status),
+        )
         const pending = pendingRepoWrite(task.workspacePath)
-        if (busySameRepo || pending) {
+        if (busySameRepo || unresolvedDelegateSameRepo || pending) {
           if (pending && waitingWrites.get(lockKey) !== pending) {
             waitingWrites.set(lockKey, pending)
             pending.then(() => {
@@ -1953,9 +1989,12 @@ export function createOwnerAsyncService({
               if (!disposed && epoch === jobEpoch) pumpQueue()
             })
           }
-          if (task.status !== 'waiting-lock') {
+          const nextReason = !busySameRepo && unresolvedDelegateSameRepo
+            ? '同仓存在已启动但回执未确认的轻量写会话，已阻止自动启动'
+            : '同仓写入互斥占用（等待当前写操作完成）'
+          if (task.status !== 'waiting-lock' || task.queueReason !== nextReason) {
             task.status = 'waiting-lock'
-            task.queueReason = '同仓写入互斥占用（等待当前写操作完成）'
+            task.queueReason = nextReason
             task.updatedAt = nowIso()
             persist()
           }
@@ -2399,127 +2438,245 @@ export function createOwnerAsyncService({
     }
   }
 
-  async function reconcileOnRestart() {
-    let changed = false
-    for (const task of Object.values(ledger.tasks)) {
-      if (task.delivery?.status === 'sending') {
-        task.delivery.status = 'delivery-unknown'
-        task.delivery.lastError = '宿主重启前投递回执未知，仅需核对或补发通知，禁止重做写入。'
+  async function reconcileOnRestart({ notify = true, pump = true } = {}) {
+    if (disposed) return { recovered: false }
+    if (reconcilePromise && reconcilePromiseEpoch === epoch) {
+      const waiterEpoch = epoch
+      await reconcilePromise
+      if (disposed || waiterEpoch !== epoch || reconcilePromiseEpoch !== null) return { recovered: false, awaited: true }
+      if (pump && !needsReconcile && !reconciling) pumpQueue()
+      return { recovered: false, awaited: true }
+    }
+    const runEpoch = epoch
+    const stale = () => disposed || runEpoch !== epoch
+    const queueRecoveredNotification = task => {
+      if (stale()) return
+      if (notify && spaceCanAct(task.spaceId)) {
+        enqueueNotification(task)
+        return
+      }
+      const recipient = resolveRecipientForTask(task)
+      task.resultDestination = recipient
+      task.delivery = {
+        status: 'pending',
+        toSessionId: recipient.sessionId,
+        ownerId: recipient.ownerId ?? null,
+        role: recipient.role,
+        attempts: task.delivery?.attempts ?? 0,
+        lastError: null,
+        deliveredAt: null,
+        envelopeId: task.delivery?.envelopeId ?? null,
+      }
+    }
+    reconciling = true
+    reconcilePromiseEpoch = runEpoch
+    const currentPromise = (async () => {
+      let changed = false
+      const taskIds = Object.keys(ledger.tasks)
+      for (const taskId of taskIds) {
+        if (stale()) return { recovered: false }
+        const task = ledger.tasks[taskId]
+        if (!task || inFlightTasks.has(taskId)) continue
+        if (task.delivery?.status === 'sending') {
+          task.delivery.status = 'delivery-unknown'
+          task.delivery.lastError = '宿主重启前投递回执未知，仅需核对或补发通知，禁止重做写入。'
+          changed = true
+        }
+        const hasDelegateDelivery = DELEGATE_OPS.has(task.operation) && Boolean(task.delegate?.deliveryId)
+        const pendingDelegateReceipt = hasDelegateDelivery && ['paused', 'queued', 'waiting-lock'].includes(task.status)
+        if (task.status !== 'running' && task.status !== 'recovering' && !pendingDelegateReceipt) continue
         changed = true
-      }
-      if (task.status !== 'running' && task.status !== 'recovering') continue
-      changed = true
-      task.status = 'recovering'
-      task.updatedAt = nowIso()
-      const space = store.getSpace(task.spaceId)
-      const repo = space ? allSpaceRepos(space).find(r => r.workspaceId === task.workspaceId) : null
-      if (!repo || repositoryKey(repo) !== task.repoKey || canonicalizePath(repo.workspacePath) !== task.workspacePath) {
-        task.status = 'unknown'
-        task.errorCode = 'REPO_NOT_BOUND'
-        task.reason = '重启后无法找到绑定仓库，保留记录待核实。'
-        task.finishedAt = nowIso()
-        enqueueNotification(task)
-        continue
-      }
-      if (task.operation === 'worktree-ignore') {
-        const origin = await gitExec(exec, repo.workspacePath, ['remote', 'get-url', 'origin'])
-        if (!origin.ok || origin.stdout !== repo.remote?.url) {
+        task.status = 'recovering'
+        task.updatedAt = nowIso()
+        const space = store.getSpace(task.spaceId)
+        const repo = space ? allSpaceRepos(space).find(r => r.workspaceId === task.workspaceId) : null
+        if (!repo || repositoryKey(repo) !== task.repoKey || canonicalizePath(repo.workspacePath) !== task.workspacePath) {
+          if (hasDelegateDelivery && task.delegate?.sessionId) {
+            const sessionController = typeof ctx?.get === 'function' ? (ctx.get('sessionController') ?? ctx.sessionController) : ctx?.sessionController
+            const recovered = await readDelegateResultFromSession(sessionController, task.delegate.sessionId, task.delegate.deliveryId)
+            if (stale()) return { recovered: false }
+            task.status = recovered.status
+            task.recovered = true
+            task.errorCode = recovered.errorCode ?? null
+            task.reason = recovered.reason ?? null
+            task.verification = recovered.verification ?? null
+            task.evidence = recovered.evidence ?? []
+            task.escalation = recovered.escalation ?? null
+            task.finishedAt = nowIso()
+            queueRecoveredNotification(task)
+            continue
+          }
           task.status = 'unknown'
-          task.errorCode = 'REMOTE_MISMATCH'
-          task.reason = '恢复时仓库远端与原绑定不一致，已停止。'
-          task.finishedAt = nowIso()
-          enqueueNotification(task)
-          continue
-        }
-        const checkRes = await gitExec(exec, repo.workspacePath, ['check-ignore', '-q', '--', '.worktree/'])
-        let commit = null
-        if (task.beforeHead) {
-          const logRes = await gitExec(exec, repo.workspacePath, ['log', `${task.beforeHead}..HEAD`, '--format=%H %s'])
-          if (logRes.ok && logRes.stdout) {
-            const line = logRes.stdout.split('\n').find(l => l.includes(WORKTREE_IGNORE_COMMIT_MSG))
-            if (line) commit = line.split(' ')[0]
-          }
-        }
-        if (commit) {
-          const showRes = await gitExec(exec, repo.workspacePath, ['show', '--name-only', '--pretty=format:', commit])
-          const files = showRes.ok ? showRes.stdout.split('\n').map(s => s.trim()).filter(Boolean) : []
-          if (files.length === 1 && files[0] === '.gitignore' && checkRes.ok) {
-            task.status = 'succeeded'
-            task.recovered = true
-            task.errorCode = null
-            task.reason = null
-            task.verification = { verified: true, commit, changedFiles: files, ignoreActive: true, remoteMatches: true }
-            task.evidence = [`recovered-commit:${commit}`, 'files:.gitignore', 'check-ignore:ok']
-            task.finishedAt = nowIso()
-            enqueueNotification(task)
-            continue
-          }
-        } else if (checkRes.ok) {
-          task.status = 'already-satisfied'
           task.recovered = true
-          task.verification = { verified: true, commit: null, changedFiles: [], ignoreActive: true, remoteMatches: true }
-          task.evidence = ['recovered-check-ignore:ok']
+          task.errorCode = 'REPO_NOT_BOUND'
+          task.reason = '重启后无法找到绑定仓库，保留记录待核实。'
           task.finishedAt = nowIso()
-          enqueueNotification(task)
+          queueRecoveredNotification(task)
           continue
         }
-        task.status = 'unknown'
-        task.recovered = true
-        task.errorCode = 'RECOVERY_NEEDS_CHECK'
-        task.reason = '重启前初始化结果未确认，请人工核对（禁止盲目重试或回滚）。'
-        task.finishedAt = nowIso()
-        enqueueNotification(task)
-      } else if (task.operation === 'account-pin') {
-        const acct = accountPinParamsForRepo(task.params, task.repoKey)
-        try {
-          const facts = await inspectRepo(repo.workspacePath)
-          const plan = await planAccount(facts, { checkAccess: false })
-          if (plan.fixed && acct?.login && plan.login === acct.login && (!acct.name || plan.name === acct.name.trim()) && (!acct.email || plan.email === acct.email.trim())) {
+        if (task.operation === 'worktree-ignore') {
+          try {
+            await assertBoundRemote({
+              exec,
+              repoPath: repo.workspacePath,
+              devBranch: { remote: repo.remote?.name || repo.devBranch?.remote || 'origin' },
+              repoBinding: repo,
+            })
+          } catch (error) {
+            if (stale()) return { recovered: false }
             task.status = 'unknown'
-            task.errorCode = 'BRANCH_CHECK_REQUIRED'
-            task.reason = '本地账号已恢复，远端分支尚待核实，未重复写入。'
             task.recovered = true
-            task.verification = { verified: false, localPinned: true, remoteVerified: false, login: plan.login }
-            task.evidence = [`recovered-account:${plan.login}`]
+            task.errorCode = error?.code === 'REMOTE_UNREADABLE' || error?.code === 'DEV_BRANCH_REQUIRED' ? error.code : 'REMOTE_MISMATCH'
+            task.reason = safeText(error?.message ?? '恢复时仓库远端与原绑定不一致，已停止。', 300)
             task.finishedAt = nowIso()
-            enqueueNotification(task)
+            queueRecoveredNotification(task)
             continue
           }
-        } catch { /* fall through to unknown */ }
-        task.status = 'unknown'
-        task.recovered = true
-        task.errorCode = 'RECOVERY_NEEDS_CHECK'
-        task.reason = '重启前账号配置结果未确认，请核对后再决定是否重试。'
-        task.finishedAt = nowIso()
-        enqueueNotification(task)
-      } else if (DELEGATE_OPS.has(task.operation) && task.delegate?.sessionId && task.delegate?.deliveryId) {
-        const sessionController = typeof ctx?.get === 'function' ? (ctx.get('sessionController') ?? ctx.sessionController) : ctx?.sessionController
-        const recovered = await readDelegateResultFromSession(sessionController, task.delegate.sessionId, task.delegate.deliveryId)
-        task.status = recovered.status
-        task.recovered = true
-        task.errorCode = recovered.errorCode ?? null
-        task.reason = recovered.reason ?? null
-        task.verification = recovered.verification ?? null
-        task.evidence = recovered.evidence ?? []
-        task.escalation = recovered.escalation ?? null
-        task.finishedAt = nowIso()
-        enqueueNotification(task)
-      } else {
-        task.status = 'unknown'
-        task.recovered = true
-        task.errorCode = 'RECOVERY_NEEDS_CHECK'
-        task.reason = '重启前任务状态不明，未自动重做。'
-        task.finishedAt = nowIso()
-        enqueueNotification(task)
+          if (stale()) return { recovered: false }
+          const checkRes = await gitExec(exec, repo.workspacePath, ['check-ignore', '-q', '--', '.worktree/'])
+          if (stale()) return { recovered: false }
+          if (task.params?.check === true) {
+            task.status = 'unknown'
+            task.recovered = true
+            task.errorCode = 'RECOVERY_NEEDS_CHECK'
+            task.reason = '重启前只读忽略检查未完成，未记为写成功，请按需重新检查。'
+            task.verification = {
+              verified: false,
+              checkOnly: true,
+              ignoreActive: checkRes.ok,
+              ignoreStatus: checkRes.ok ? '已覆盖' : '未确认',
+              commit: null,
+              changedFiles: [],
+              remoteMatches: true,
+            }
+            task.evidence = [`recovered-check-ignore:${checkRes.ok ? 'ok' : 'missing'}`]
+            task.finishedAt = nowIso()
+            queueRecoveredNotification(task)
+            continue
+          }
+          let commit = null
+          if (task.beforeHead) {
+            const logRes = await gitExec(exec, repo.workspacePath, ['log', `${task.beforeHead}..HEAD`, '--format=%H %s'])
+            if (stale()) return { recovered: false }
+            if (logRes.ok && logRes.stdout) {
+              const line = logRes.stdout.split('\n').find(l => l.includes(WORKTREE_IGNORE_COMMIT_MSG))
+              if (line) commit = line.split(' ')[0]
+            }
+          }
+          if (commit) {
+            const showRes = await gitExec(exec, repo.workspacePath, ['show', '--name-only', '--pretty=format:', commit])
+            if (stale()) return { recovered: false }
+            const files = showRes.ok ? showRes.stdout.split('\n').map(s => s.trim()).filter(Boolean) : []
+            if (files.length === 1 && files[0] === '.gitignore' && checkRes.ok) {
+              task.status = 'succeeded'
+              task.recovered = true
+              task.errorCode = null
+              task.reason = null
+              task.verification = { verified: true, commit, changedFiles: files, ignoreActive: true, remoteMatches: true }
+              task.evidence = [`recovered-commit:${commit}`, 'files:.gitignore', 'check-ignore:ok']
+              task.finishedAt = nowIso()
+              queueRecoveredNotification(task)
+              continue
+            }
+          } else if (checkRes.ok) {
+            task.status = 'already-satisfied'
+            task.recovered = true
+            task.verification = { verified: true, commit: null, changedFiles: [], ignoreActive: true, remoteMatches: true }
+            task.evidence = ['recovered-check-ignore:ok']
+            task.finishedAt = nowIso()
+            queueRecoveredNotification(task)
+            continue
+          }
+          task.status = 'unknown'
+          task.recovered = true
+          task.errorCode = 'RECOVERY_NEEDS_CHECK'
+          task.reason = '重启前初始化结果未确认，请人工核对（禁止盲目重试或回滚）。'
+          task.finishedAt = nowIso()
+          queueRecoveredNotification(task)
+        } else if (task.operation === 'account-pin') {
+          const acct = accountPinParamsForRepo(task.params, task.repoKey)
+          try {
+            const facts = await inspectRepo(repo.workspacePath)
+            if (stale()) return { recovered: false }
+            if (repositoryKey(facts) !== task.repoKey) {
+              task.status = 'unknown'
+              task.recovered = true
+              task.errorCode = 'REMOTE_MISMATCH'
+              task.reason = '恢复时仓库远端与原绑定不一致，已停止。'
+              task.finishedAt = nowIso()
+              queueRecoveredNotification(task)
+              continue
+            }
+            const plan = await planAccount(facts, { checkAccess: false })
+            if (stale()) return { recovered: false }
+            if (plan.fixed && acct?.login && plan.login === acct.login && (!acct.name || plan.name === acct.name.trim()) && (!acct.email || plan.email === acct.email.trim())) {
+              task.status = 'unknown'
+              task.errorCode = 'BRANCH_CHECK_REQUIRED'
+              task.reason = '本地账号已恢复，远端分支尚待核实，未重复写入。'
+              task.recovered = true
+              task.verification = { verified: false, localPinned: true, remoteVerified: false, login: plan.login }
+              task.evidence = [`recovered-account:${plan.login}`]
+              task.finishedAt = nowIso()
+              queueRecoveredNotification(task)
+              continue
+            }
+          } catch {
+            if (stale()) return { recovered: false }
+            /* fall through to unknown */
+          }
+          task.status = 'unknown'
+          task.recovered = true
+          task.errorCode = 'RECOVERY_NEEDS_CHECK'
+          task.reason = '重启前账号配置结果未确认，请核对后再决定是否重试。'
+          task.finishedAt = nowIso()
+          queueRecoveredNotification(task)
+        } else if (DELEGATE_OPS.has(task.operation) && task.delegate?.sessionId && task.delegate?.deliveryId) {
+          const sessionController = typeof ctx?.get === 'function' ? (ctx.get('sessionController') ?? ctx.sessionController) : ctx?.sessionController
+          const recovered = await readDelegateResultFromSession(sessionController, task.delegate.sessionId, task.delegate.deliveryId)
+          if (stale()) return { recovered: false }
+          task.status = recovered.status
+          task.recovered = true
+          task.errorCode = recovered.errorCode ?? null
+          task.reason = recovered.reason ?? null
+          task.verification = recovered.verification ?? null
+          task.evidence = recovered.evidence ?? []
+          task.escalation = recovered.escalation ?? null
+          task.finishedAt = nowIso()
+          queueRecoveredNotification(task)
+        } else {
+          task.status = 'unknown'
+          task.recovered = true
+          task.errorCode = 'RECOVERY_NEEDS_CHECK'
+          task.reason = hasDelegateDelivery
+            ? '任务已有委派投递记录但缺少会话标识，禁止自动重派。'
+            : '重启前任务状态不明，未自动重做。'
+          task.finishedAt = nowIso()
+          queueRecoveredNotification(task)
+        }
       }
-      updateBatchAggregate(task.batchId)
+      if (stale()) return { recovered: false }
+      if (changed) {
+        for (const batch of Object.values(ledger.batches)) {
+          batch.status = deriveBatchStatus(Object.values(ledger.tasks).filter(t => t.batchId === batch.batchId))
+        }
+        persist()
+      }
+      needsReconcile = false
+      return { recovered: changed }
+    })()
+    reconcilePromise = currentPromise
+    let result
+    try {
+      result = await currentPromise
+    } finally {
+      if (reconcilePromise === currentPromise) {
+        reconciling = false
+        reconcilePromise = null
+        reconcilePromiseEpoch = null
+      }
     }
-    if (changed) {
-      for (const batch of Object.values(ledger.batches)) batch.status = deriveBatchStatus(Object.values(ledger.tasks).filter(t => t.batchId === batch.batchId))
-      persist()
-    }
-    pumpQueue()
-    return { recovered: changed }
+    if (pump && !stale() && !needsReconcile && !reconciling) pumpQueue()
+    return result
   }
 
   function inspectStalledTasks(atMs = now()) {
@@ -2545,6 +2702,10 @@ export function createOwnerAsyncService({
 
   function clearAll() {
     epoch += 1
+    reconciling = false
+    reconcilePromise = null
+    reconcilePromiseEpoch = null
+    needsReconcile = false
     for (const controller of activeControllers.values()) controller.abort()
     activeControllers.clear()
     for (const timer of notifyTimers.values()) clearTimeout(timer)
@@ -2558,6 +2719,10 @@ export function createOwnerAsyncService({
   function dispose() {
     ctx?.off?.('session/event', onOwnerIdle)
     disposed = true
+    epoch += 1
+    reconciling = false
+    reconcilePromise = null
+    reconcilePromiseEpoch = null
     for (const controller of activeControllers.values()) controller.abort()
     activeControllers.clear()
     for (const timer of notifyTimers.values()) clearTimeout(timer)
