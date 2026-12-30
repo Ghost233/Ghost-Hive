@@ -65,10 +65,10 @@ function makeStore(space) {
   }
 }
 
-function makeUserAgent(sessionId, text, { sourceKind = 'user', seq = 2 } = {}) {
+function makeUserAgent(sessionId, text, { sourceKind = 'user', seq = 2, time = Date.now() - 500 } = {}) {
   const events = [
-    { seq: 1, type: 'turn/start', time: Date.now() - 1000, data: { turn: 1 } },
-    { seq, type: 'user/message', time: Date.now() - 500, data: { role: 'user', source: { kind: sourceKind }, content: [{ type: 'text', text }] } },
+    { seq: 1, type: 'turn/start', time: time - 500, data: { turn: 1 } },
+    { seq, type: 'user/message', time, data: { role: 'user', source: { kind: sourceKind }, content: [{ type: 'text', text }] } },
   ]
   return { id: sessionId, session: { id: sessionId, readEvents: async () => events } }
 }
@@ -419,4 +419,185 @@ test('resolveCallerAccess reuses managerHandoverStore.getSpace current manager a
     () => fxDead.svc.status({ spaceId: 'sp-conso' }, { agent: { id: 'mgr-ghost' } }),
     e => e.code === 'OWNER_TASK_UNAUTHORIZED',
   )
+})
+
+function initSubmit(svc, agent, overrides = {}) {
+  return svc.submit({ spaceId: 'sp-conso', operation: 'worktree-ignore', authorization: { source: 'user-turn' }, ...overrides }, { agent })
+}
+
+test('bare /hive-init freezes exactly the current manager or owner scope without granting other writes', async t => {
+  const { svc, repos, store } = await makeFixture(t)
+  const manager = makeUserAgent('mgr-1', '/hive-init')
+  const owner = makeUserAgent('owner-repo-a', '/hive-init')
+  const names = repos.map(r => r.displayName)
+  for (const [agent, expected] of [[manager, names], [owner, names.slice(0, 1)]]) {
+    const result = await initSubmit(svc, agent)
+    assert.deepEqual(result.items.map(i => i.displayName).sort(), expected)
+    const retry = await initSubmit(svc, agent, { repositories: expected })
+    assert.equal(retry.batchId, result.batchId)
+    assert.equal(retry.duplicate, true)
+  }
+  for (const [agent, input, code] of [
+    [manager, { repository: names[0] }, 'AUTHORIZATION_TARGET_MISMATCH'],
+    [manager, { repositories: names.slice(0, 2) }, 'AUTHORIZATION_TARGET_MISMATCH'],
+    [manager, { repository: 'acme-org/coord' }, 'COORDINATION_REPO_NOT_BUSINESS'],
+    [owner, { repository: names[1] }, 'OWNER_CROSS_REPO_FORBIDDEN'],
+    [manager, { operation: 'account-pin' }, 'AUTHORIZATION_INTENT_MISMATCH'],
+    [owner, { operation: 'delegate-maintenance', params: { goal: '写配置', requiresWrite: true, allowedPaths: ['README.md'] } }, 'AUTHORIZATION_INTENT_MISMATCH'],
+    [manager, { authorization: undefined }, 'AUTHORIZATION_REQUIRED'],
+    [makeUserAgent('mgr-1', '/hive-init', { sourceKind: 'hive-consult' }), {}, 'AUTHORIZATION_SOURCE_REQUIRED'],
+  ]) await assert.rejects(initSubmit(svc, agent, input), { code })
+  for (const scope of ['', ' acme-org/repo-a', ' Conso 全部业务仓']) {
+    await assert.rejects(initSubmit(svc, makeUserAgent('mgr-1', '/hive-init 检查' + scope)), { code: 'AUTHORIZATION_NOT_IMPERATIVE' })
+  }
+  const racing = makeUserAgent('mgr-1', '/hive-init')
+  const readEvents = racing.session.readEvents
+  racing.session.readEvents = () => {
+    store.mutate(space => { space.businessRepos.pop() })
+    return readEvents()
+  }
+  await assert.rejects(initSubmit(svc, racing), { code: 'AUTHORIZATION_TARGET_MISMATCH' })
+})
+
+test('bare /hive-init in a single repository resolves its own checkout', async t => {
+  const { svc, repos, store, workspaceRegistry } = await makeFixture(t)
+  store.mutate(s => { s.multiRepoMode = false; s.repo = repos[0] })
+  workspaceRegistry.list = () => [{ id: repos[0].workspaceId, path: repos[0].workspacePath, sessionIds: ['mgr-1'] }]
+  const result = await initSubmit(svc, makeUserAgent('mgr-1', '/hive-init'))
+  assert.deepEqual(result.items.map(i => i.displayName), [repos[0].displayName])
+})
+
+test('same native init message deduplicates concurrent and sequential submissions, fresh turns may rerun', async t => {
+  const { svc, repos } = await makeFixture(t)
+  const time = 1700000010000
+  const manager = makeUserAgent('mgr-1', '/hive-init', { time })
+  const [a, b] = await Promise.all([initSubmit(svc, manager), initSubmit(svc, manager)])
+  assert.equal(a.batchId, b.batchId)
+  assert.notEqual(a.duplicate, b.duplicate)
+  await assert.rejects(initSubmit(svc, manager, { params: { extra: true } }), { code: 'OWNER_TASK_CONFLICT' })
+  for (const event of [{ seq: 4, time }, { seq: 2, time: time + 1 }]) {
+    assert.notEqual((await initSubmit(svc, makeUserAgent('mgr-1', '/hive-init', event))).batchId, a.batchId)
+  }
+  for (const requestId of ['exp-1', 'exp-2']) assert.equal((await initSubmit(svc, manager, { requestId })).requestId, requestId)
+  const repository = repos[0].displayName
+  const params = { login: 'alice', name: 'Alice A', email: 'alice@example.com', origin: repos[0].remote.url }
+  for (const [text, input] of [
+    ['/hive-init', {}],
+    ['/hive-init 检查', { operation: 'check-status', authorization: undefined }],
+    ['/hive-init ' + repository, { repository }],
+    [`/hive-init ${repository} 固定 GitHub 账号 alice，提交姓名 Alice A，邮箱 alice@example.com`, { operation: 'account-pin', repository, params }],
+  ]) {
+    const agent = makeUserAgent('mgr-1', text)
+    const first = await initSubmit(svc, agent, input)
+    const retry = await initSubmit(svc, agent, input)
+    assert.equal(first.batchId, retry.batchId)
+    assert.equal(retry.duplicate, true)
+  }
+})
+
+test('/hive-init batch account-pin restricts to current space, preserves owner scope, and keeps per-repo syntax', async t => {
+  const { svc, repos } = await makeFixture(t)
+  const batchText = '/hive-init Conso 全部业务仓 固定 GitHub 账号 alice，提交姓名 Alice A，邮箱 alice@example.com'
+  const byRepoAlice = Object.fromEntries(repos.map(r => [
+    `github.com/${r.displayName}`,
+    { login: 'alice', name: 'Alice A', email: 'alice@example.com', origin: r.remote.url },
+  ]))
+
+  // Manager batch account-pin for current space Conso succeeds across all 3 business repos
+  const rBatch = await svc.submit({
+    spaceId: 'sp-conso', operation: 'account-pin',
+    authorization: { source: 'user-turn' },
+    params: { byRepo: byRepoAlice },
+  }, { agent: makeUserAgent('mgr-1', batchText) })
+  assert.equal(rBatch.accepted, true)
+  assert.equal(rBatch.items.length, 3)
+  assert.ok(rBatch.items.every(i => i.status !== 'blocked'))
+
+  // Mixed identity inside byRepo blocks only the mismatched repo
+  const byRepoMixed = {
+    ...byRepoAlice,
+    'github.com/acme-org/repo-b': { login: 'bob', name: 'Bob B', email: 'bob@example.com', origin: repos[1].remote.url },
+  }
+  const rMixed = await svc.submit({
+    spaceId: 'sp-conso', operation: 'account-pin',
+    authorization: { source: 'user-turn' },
+    params: { byRepo: byRepoMixed },
+  }, { agent: makeUserAgent('mgr-1', batchText) })
+  const mixedByRepo = Object.fromEntries(rMixed.items.map(i => [i.displayName, i]))
+  assert.notEqual(mixedByRepo['acme-org/repo-a'].status, 'blocked')
+  assert.notEqual(mixedByRepo['acme-org/repo-c'].status, 'blocked')
+  assert.equal(mixedByRepo['acme-org/repo-b'].status, 'blocked')
+  assert.equal(mixedByRepo['acme-org/repo-b'].errorCode, 'AUTHORIZATION_IDENTITY_MISMATCH')
+
+  // Batch account-pin confirmation never authorizes worktree-ignore
+  await assert.rejects(
+    svc.submit({
+      spaceId: 'sp-conso', operation: 'worktree-ignore',
+      authorization: { source: 'user-turn' },
+    }, { agent: makeUserAgent('mgr-1', batchText) }),
+    e => e.code === 'AUTHORIZATION_TARGET_MISMATCH',
+  )
+
+  // Wrong space or omitted space in /hive-init batch account-pin rejected
+  for (const badText of [
+    '/hive-init OtherSpace 全部业务仓 固定 GitHub 账号 alice，提交姓名 Alice A，邮箱 alice@example.com',
+    '/hive-init 全部业务仓 固定 GitHub 账号 alice，提交姓名 Alice A，邮箱 alice@example.com',
+    '请为 OtherSpace 下的全部业务仓固定 GitHub 账号 alice，提交姓名 Alice A，邮箱 alice@example.com',
+  ]) {
+    await assert.rejects(
+      svc.submit({
+        spaceId: 'sp-conso', operation: 'account-pin',
+        authorization: { source: 'user-turn' },
+        params: { byRepo: byRepoAlice },
+      }, { agent: makeUserAgent('mgr-1', badText) }),
+      e => e.code === 'AUTHORIZATION_TARGET_MISMATCH',
+      `expected AUTHORIZATION_TARGET_MISMATCH for: ${badText}`,
+    )
+  }
+
+  // Owner cannot elevate scope via batch account-pin text
+  const ownerBatch = await svc.submit({
+    spaceId: 'sp-conso', operation: 'account-pin',
+    authorization: { source: 'user-turn' },
+    params: { login: 'alice', name: 'Alice A', email: 'alice@example.com', origin: repos[0].remote.url },
+  }, { agent: makeUserAgent('owner-repo-a', batchText) })
+  assert.equal(ownerBatch.accepted, true)
+  assert.equal(ownerBatch.items.length, 1)
+  assert.equal(ownerBatch.items[0].displayName, 'acme-org/repo-a')
+  await assert.rejects(
+    svc.submit({
+      spaceId: 'sp-conso', operation: 'account-pin', repository: 'acme-org/repo-b',
+      authorization: { source: 'user-turn' },
+      params: { login: 'alice', name: 'Alice A', email: 'alice@example.com', origin: repos[1].remote.url },
+    }, { agent: makeUserAgent('owner-repo-a', batchText) }),
+    e => e.code === 'OWNER_CROSS_REPO_FORBIDDEN',
+  )
+
+  // Global negation mentioning 全部业务仓 is still rejected
+  const negatedBatchTail = '/hive-init acme-org/repo-a 固定 GitHub 账号 alice，提交姓名 Alice A，邮箱 alice@example.com，不要动全部业务仓'
+  await assert.rejects(
+    svc.submit({
+      spaceId: 'sp-conso', operation: 'account-pin', repository: 'acme-org/repo-a',
+      authorization: { source: 'user-turn' },
+      params: { login: 'alice', name: 'Alice A', email: 'alice@example.com', origin: repos[0].remote.url },
+    }, { agent: makeUserAgent('mgr-1', negatedBatchTail) }),
+    e => e.code === 'AUTHORIZATION_DENIED_BY_TEXT',
+  )
+
+  // Per-repo /hive-init multi-assignment syntax remains preserved
+  const multiPerRepo = '/hive-init acme-org/repo-a 固定 GitHub 账号 alice，提交姓名 Alice A，邮箱 alice@example.com，为 acme-org/repo-b 固定 GitHub 账号 bob，提交姓名 Bob B，邮箱 bob@example.com'
+  const rMultiPerRepo = await svc.submit({
+    spaceId: 'sp-conso', operation: 'account-pin',
+    repositories: ['acme-org/repo-a', 'acme-org/repo-b'],
+    authorization: { source: 'user-turn' },
+    params: {
+      byRepo: {
+        'github.com/acme-org/repo-a': { login: 'alice', name: 'Alice A', email: 'alice@example.com', origin: repos[0].remote.url },
+        'github.com/acme-org/repo-b': { login: 'bob', name: 'Bob B', email: 'bob@example.com', origin: repos[1].remote.url },
+      },
+    },
+  }, { agent: makeUserAgent('mgr-1', multiPerRepo) })
+  assert.equal(rMultiPerRepo.accepted, true)
+  assert.equal(rMultiPerRepo.items.length, 2)
+  assert.ok(rMultiPerRepo.items.every(i => i.status !== 'blocked'))
 })

@@ -290,19 +290,29 @@ test('account maintenance reports local pin and actual branch access separately'
   const store = makeStore({ id: spaceId, name: 'Pin', managerSessionId: 'mgr', repo })
   const account = { login: 'alice', name: 'Alice Example', email: 'alice@example.invalid', origin: repo.remote.url }
   const inherited = process.env.GH_TOKEN
+  const inheritedConfigDir = process.env.GH_CONFIG_DIR
   process.env.GH_TOKEN = 'isolated-test-only'
-  t.after(() => { if (inherited === undefined) delete process.env.GH_TOKEN; else process.env.GH_TOKEN = inherited })
+  process.env.GH_CONFIG_DIR = path.join(root, 'foreign-gh-config')
+  t.after(() => {
+    if (inherited === undefined) delete process.env.GH_TOKEN; else process.env.GH_TOKEN = inherited
+    if (inheritedConfigDir === undefined) delete process.env.GH_CONFIG_DIR; else process.env.GH_CONFIG_DIR = inheritedConfigDir
+  })
   let available = false
   let pins = 0
   const svc = sessionService({ store, stateDir: path.join(root, 'state'),
     inspectRepo: async () => repo, planAccount: async () => ({ ...account, fixed: pins > 0 }),
     applyPinAccount: async () => { pins++; return { login: account.login } },
     exec: async (file, args, opts) => {
-      assert.equal(file, 'git')
-      assert.deepEqual(args, ['-C', repo.workspacePath, 'ls-remote', '--exit-code', 'origin', 'refs/heads/main'])
-      assert.equal(opts.env.GIT_TERMINAL_PROMPT, '0')
-      assert.equal(opts.env.GH_TOKEN, undefined)
-      return { code: available ? 0 : 128, stdout: available ? 'a'.repeat(40) + '\trefs/heads/main' : '' }
+      if (file === 'git' && args.includes('ls-remote')) {
+        assert.deepEqual(args, ['-C', repo.workspacePath, 'ls-remote', '--exit-code', 'origin', 'refs/heads/main'])
+        assert.equal(opts.env.GIT_TERMINAL_PROMPT, '0')
+        assert.equal(opts.env.GH_PROMPT_DISABLED, '1')
+        assert.equal(opts.env.GCM_INTERACTIVE, 'never')
+        assert.equal(opts.env.GH_TOKEN, undefined)
+        assert.equal(opts.env.GH_CONFIG_DIR, undefined)
+        return { code: available ? 0 : 128, stdout: available ? 'a'.repeat(40) + '\trefs/heads/main' : '' }
+      }
+      return execFileAsync(file, args, opts)
     },
   })
   t.after(() => { svc.dispose(); fs.rmSync(root, { recursive: true, force: true }) })
@@ -314,12 +324,219 @@ test('account maintenance reports local pin and actual branch access separately'
   const failed = await run('pin-first')
   assert.equal(failed.status, 'blocked')
   assert.equal(failed.verification.localPinned, true)
+  assert.equal(failed.verification.accountFixed, true)
   assert.equal(failed.verification.remoteVerified, false)
+  assert.equal(failed.verification.ignoreActive, false)
+  assert.equal(failed.verification.ignoreStatus, '缺少规则')
+  assert.equal(failed.verification.accountHint, null)
   available = true
   const verified = await run('pin-recheck')
   assert.equal(verified.status, 'already-satisfied')
   assert.equal(verified.verification.remoteVerified, true)
+  assert.equal(verified.verification.ignoreActive, false)
+  assert.equal(verified.verification.verified, true)
+  fs.writeFileSync(path.join(repo.workspacePath, '.gitignore'), '/.worktree/\n')
+  await git(repo.workspacePath, 'add', '.gitignore')
+  await git(repo.workspacePath, 'commit', '-m', 'chore: ignore worktree')
+  const withIgnore = await run('pin-with-ignore')
+  assert.equal(withIgnore.status, 'already-satisfied')
+  assert.equal(withIgnore.verification.ignoreActive, true)
+  assert.equal(withIgnore.verification.ignoreStatus, '已覆盖')
+  assert.equal(withIgnore.verification.remoteVerified, true)
   assert.equal(pins, 1)
+})
+
+test('unified verification across worktree-ignore, check-status, and account-pin distinguishes false vs null and returns safe accountHint', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hive-unified-verify-'))
+  const repoDir = await makeTempGitRepo(root, 'uni')
+  const repo = makeRepoBinding(repoDir, 'uni')
+  const spaceId = 'sp-uni'
+  const store = makeStore({ id: spaceId, name: 'Uni', managerSessionId: 'mgr', repo })
+  const inheritedToken = process.env.GITHUB_TOKEN
+  const inheritedConfig = process.env.GH_CONFIG_DIR
+  process.env.GITHUB_TOKEN = 'ambient-token-should-be-stripped'
+  process.env.GH_CONFIG_DIR = path.join(root, 'ambient-gh-config')
+  t.after(() => {
+    if (inheritedToken === undefined) delete process.env.GITHUB_TOKEN; else process.env.GITHUB_TOKEN = inheritedToken
+    if (inheritedConfig === undefined) delete process.env.GH_CONFIG_DIR; else process.env.GH_CONFIG_DIR = inheritedConfig
+  })
+  let planMode = 'unpinned'
+  let remoteMode = 'fail'
+  const lsRemoteEnvs = []
+  const svc = sessionService({
+    store,
+    stateDir: path.join(root, 'state'),
+    notifyDebounceMs: 10,
+    inspectRepo: async () => {
+      if (planMode === 'throw') throw new Error('inspect unavailable')
+      if (planMode === 'remote-mismatch') return { ...repo, remote: { ...repo.remote, owner: 'other-org', url: 'https://github.com/other-org/uni.git' } }
+      return { ...repo, remote: { ...repo.remote, url: 'https://user:pass@github.com/acme-org/uni.git?foo=1' }, account: { configuredLogin: 'alice' } }
+    },
+    planAccount: async () => {
+      if (planMode === 'unpinned') {
+        return {
+          candidates: ['alice', 'bob'],
+          declared: '',
+          login: '',
+          name: 'Alice A',
+          email: '',
+          fixed: false,
+          problem: '尚未固定仓库账号',
+          origin: 'https://user:pass@github.com/acme-org/uni.git?token=leak',
+        }
+      }
+      if (planMode === 'verify-fail') {
+        return {
+          candidates: ['alice'],
+          declared: 'alice',
+          login: 'alice',
+          name: 'Wrong Name',
+          email: 'alice@example.invalid',
+          fixed: false,
+          problem: '',
+          origin: repo.remote.url,
+        }
+      }
+      return {
+        candidates: ['alice'],
+        declared: 'alice',
+        login: 'alice',
+        name: 'Alice A',
+        email: 'alice@example.invalid',
+        fixed: true,
+        problem: '',
+        origin: repo.remote.url,
+      }
+    },
+    applyPinAccount: async () => ({ login: 'alice' }),
+    exec: async (file, args, opts) => {
+      if (file === 'git' && args.includes('ls-remote')) {
+        lsRemoteEnvs.push(opts.env)
+        if (remoteMode === 'ok') return { code: 0, stdout: 'b'.repeat(40) + '\trefs/heads/main\n' }
+        if (remoteMode === 'malformed') return { code: 0, stdout: 'not-a-sha\trefs/heads/main\n' }
+        return { code: 128, stdout: '', stderr: 'auth failed' }
+      }
+      return execFileAsync(file, args, opts)
+    },
+  })
+  t.after(() => { svc.dispose(); fs.rmSync(root, { recursive: true, force: true }) })
+  const mgrCheck = makeUserAgent('mgr', '检查 acme-org/uni 状态')
+  const mgrInit = makeUserAgent('mgr', '请初始化 acme-org/uni 的工作树忽略规则')
+  const runTask = async (requestId, payload, agent = mgrCheck) => {
+    await svc.submit({ spaceId, requestId, repository: repo.displayName, ...payload }, { agent })
+    return waitFor(() => { const item = svc.status({ spaceId, requestId }, { agent }).items[0]; return item.finishedAt && item })
+  }
+
+  // 1. check-status on unpinned + missing ignore + failing ls-remote
+  const chk1 = await runTask('chk-unpinned', { operation: 'check-status' })
+  assert.equal(chk1.status, 'succeeded')
+  assert.equal(chk1.verification.verified, false)
+  assert.equal(chk1.verification.ignoreActive, false)
+  assert.equal(chk1.verification.accountFixed, false)
+  assert.equal(chk1.verification.localPinned, false)
+  assert.equal(chk1.verification.remoteVerified, false)
+  assert.equal(chk1.verification.accountProblem, '尚未固定仓库账号')
+  assert.deepEqual(chk1.verification.accountHint, {
+    candidates: ['alice', 'bob'],
+    declared: null,
+    configuredLogin: 'alice',
+    suggestedLogin: 'alice',
+    login: null,
+    name: 'Alice A',
+    email: null,
+    origin: 'https://github.com/acme-org/uni.git',
+    missing: ['email'],
+  })
+  assert.equal(lsRemoteEnvs.at(-1).GITHUB_TOKEN, undefined)
+  assert.equal(lsRemoteEnvs.at(-1).GH_CONFIG_DIR, undefined)
+  assert.equal(lsRemoteEnvs.at(-1).GIT_TERMINAL_PROMPT, '0')
+  assert.equal(lsRemoteEnvs.at(-1).GH_PROMPT_DISABLED, '1')
+  assert.equal(lsRemoteEnvs.at(-1).GCM_INTERACTIVE, 'never')
+
+  // 2. worktree-ignore check-only also reports account and remote checks
+  const wtCheck = await runTask('wt-check', { operation: 'worktree-ignore', params: { check: true } })
+  assert.equal(wtCheck.status, 'succeeded')
+  assert.equal(wtCheck.verification.verified, false)
+  assert.equal(wtCheck.verification.checkOnly, true)
+  assert.equal(wtCheck.verification.ignoreActive, false)
+  assert.equal(wtCheck.verification.accountFixed, false)
+  assert.equal(wtCheck.verification.remoteVerified, false)
+  assert.equal(wtCheck.verification.accountHint.suggestedLogin, 'alice')
+
+  // 3. malformed ls-remote output is treated as false (attempted, failed)
+  remoteMode = 'malformed'
+  const chkMalformed = await runTask('chk-malformed', { operation: 'check-status' })
+  assert.equal(chkMalformed.verification.remoteVerified, false)
+
+  // 4. inspect failure reports accountFixed=null (unverified), not false; unconfigured branch reports remoteVerified=null
+  planMode = 'throw'
+  store.mutate(s => { s.repo.devBranch = { name: '', remote: 'origin', source: 'remote' } })
+  const chkUnverified = await runTask('chk-null', { operation: 'check-status' })
+  assert.equal(chkUnverified.verification.verified, false)
+  assert.equal(chkUnverified.verification.accountFixed, null)
+  assert.equal(chkUnverified.verification.localPinned, null)
+  assert.equal(chkUnverified.verification.accountHint, null)
+  assert.equal(chkUnverified.verification.remoteVerified, null)
+
+  // 5. worktree-ignore normal commit keeps succeeded semantics while exposing accountFixed/remoteVerified
+  store.mutate(s => { s.repo.devBranch = { name: 'main', remote: 'origin', source: 'remote' } })
+  planMode = 'unpinned'
+  remoteMode = 'fail'
+  const wtWrite = await runTask('wt-write', { operation: 'worktree-ignore', authorization: { source: 'user-turn' } }, mgrInit)
+  assert.equal(wtWrite.status, 'succeeded')
+  assert.equal(wtWrite.verification.verified, true)
+  assert.equal(wtWrite.verification.ignoreActive, true)
+  assert.equal(wtWrite.verification.accountFixed, false)
+  assert.equal(wtWrite.verification.remoteVerified, false)
+  assert.equal(wtWrite.verification.accountHint.suggestedLogin, 'alice')
+
+  // 6. worktree-ignore already-satisfied also checks account and remote
+  planMode = 'fixed'
+  remoteMode = 'ok'
+  const wtAgain = await runTask('wt-again', { operation: 'worktree-ignore', authorization: { source: 'user-turn' } }, mgrInit)
+  assert.equal(wtAgain.status, 'already-satisfied')
+  assert.equal(wtAgain.verification.ignoreActive, true)
+  assert.equal(wtAgain.verification.accountFixed, true)
+  assert.equal(wtAgain.verification.accountHint, null)
+  assert.equal(wtAgain.verification.remoteVerified, true)
+
+  // 7. check-status returns verified=true only when all three checks pass
+  const chkAllOk = await runTask('chk-all-ok', { operation: 'check-status' })
+  assert.equal(chkAllOk.status, 'succeeded')
+  assert.equal(chkAllOk.verification.verified, true)
+  assert.equal(chkAllOk.verification.ignoreActive, true)
+  assert.equal(chkAllOk.verification.accountFixed, true)
+  assert.equal(chkAllOk.verification.accountHint, null)
+  assert.equal(chkAllOk.verification.remoteVerified, true)
+
+  // 8. account-pin early block leaves unchecked fields as null, and ACCOUNT_VERIFY_FAILED reads back ignore rules
+  const pinAgent = makeUserAgent('mgr', '请为 acme-org/uni 固定 GitHub 账号 alice，提交姓名 Alice A，邮箱 alice@example.invalid')
+  planMode = 'remote-mismatch'
+  const pinMismatch = await runTask('pin-mismatch', {
+    operation: 'account-pin',
+    authorization: { source: 'user-turn' },
+    params: { login: 'alice', name: 'Alice A', email: 'alice@example.invalid', origin: repo.remote.url },
+  }, pinAgent)
+  assert.equal(pinMismatch.status, 'blocked')
+  assert.equal(pinMismatch.errorCode, 'REMOTE_MISMATCH')
+  assert.equal(pinMismatch.verification.remoteMatches, false)
+  assert.equal(pinMismatch.verification.accountFixed, null)
+  assert.equal(pinMismatch.verification.localPinned, null)
+  assert.equal(pinMismatch.verification.remoteVerified, null)
+  assert.equal(pinMismatch.verification.ignoreActive, null)
+
+  planMode = 'verify-fail'
+  const pinVerifyFail = await runTask('pin-verify-fail', {
+    operation: 'account-pin',
+    authorization: { source: 'user-turn' },
+    params: { login: 'alice', name: 'Alice A', email: 'alice@example.invalid', origin: repo.remote.url },
+  }, pinAgent)
+  assert.equal(pinVerifyFail.status, 'unknown')
+  assert.equal(pinVerifyFail.errorCode, 'ACCOUNT_VERIFY_FAILED')
+  assert.equal(pinVerifyFail.verification.ignoreActive, true)
+  assert.equal(pinVerifyFail.verification.accountFixed, false)
+  assert.equal(pinVerifyFail.verification.remoteVerified, null)
+  assert.equal(pinVerifyFail.verification.accountHint.name, 'Wrong Name')
 })
 
 test('shared repo write mutex serializes same canonical root and runs distinct repos in parallel', async t => {

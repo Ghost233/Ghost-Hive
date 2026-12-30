@@ -11,9 +11,9 @@ import { allSpaceRepos, displayRepository, repositoryKey, resolveRepository } fr
 import { spaceLifecycleOf } from './store.js'
 import { isBusinessRepo } from './standalone/model.js'
 import { assertExecutionWorkspace, matchesBinding, workspaceDirectory } from './workspace.js'
-import { inspectRepository } from './inspect.js'
+import { inspectRepository, sanitizeRemoteUrl } from './inspect.js'
 import { accountPlan, pinAccount } from './repository-account.js'
-import { assertMainCheckoutUnchanged, initializeWorktreeIgnore, pendingRepoWrite, repoWriteLockStatus, snapshotMainCheckout, withRepoWriteLock } from './worktree.js'
+import { assertMainCheckoutUnchanged, initializeWorktreeIgnore, repositoryGitEnv, pendingRepoWrite, repoWriteLockStatus, snapshotMainCheckout, withRepoWriteLock } from './worktree.js'
 import { assertWorkspaceMembership, createExecutionSession, readSessionEvents, summarizeDelivery } from './execution.js'
 import { redactSensitiveText } from './redact.js'
 
@@ -419,7 +419,7 @@ function extractAccountIdentityFields(segment) {
 function checkWriteIntent(operation, text, params, repoKey, spaceName, repo = null, allRepos = []) {
   const initArgs = /^\s*\/hive-init(?:\s+|$)/u.exec(text)
   const target = initArgs ? text.slice(initArgs[0].length).trim() : null
-  if (target === '' || target?.startsWith('检查')) {
+  if (target?.startsWith('检查')) {
     return { ok: false, code: 'AUTHORIZATION_NOT_IMPERATIVE', reason: '当前 /hive-init 仅检查，不授权写入。' }
   }
   if (QUESTION_RE.test(text) || REPORTED_SPEECH_RE.test(text) || QUOTED_COMMAND_RE.test(text)) {
@@ -435,6 +435,12 @@ function checkWriteIntent(operation, text, params, repoKey, spaceName, repo = nu
   if (isRepoExcludedInText(text, targetRepo, knownRepos)) {
     return { ok: false, code: 'AUTHORIZATION_EXCLUDED', reason: '用户原文显式排除了该仓库。' }
   }
+  if (operation === 'worktree-ignore' || operation === 'account-pin') {
+    const scopedSpaceMatch = /(?:初始化|为|给|对|将|把)\s*([^\s，,。；;]{1,40})\s*(?:下的|中的|里的)\s*(?:全部|所有)(?:业务)?仓(?:库)?/u.exec(positiveText)
+    if (scopedSpaceMatch?.[1] && !/^(?:请|帮我|请帮我|替我|初始化)$/.test(scopedSpaceMatch[1]) && scopedSpaceMatch[1].trim() !== spaceName) {
+      return { ok: false, code: 'AUTHORIZATION_TARGET_MISMATCH', reason: '空间名称与用户指定的目标不一致。' }
+    }
+  }
   if (operation === 'worktree-ignore') {
     if (target !== null) {
       if (target.toLowerCase() === repoKey.split('/').slice(1).join('/').toLowerCase() || target === `${spaceName} 全部业务仓` || target === `${spaceName} 全部业务仓库`) return { ok: true }
@@ -442,16 +448,22 @@ function checkWriteIntent(operation, text, params, repoKey, spaceName, repo = nu
     }
     const batchInit = /^(?:请|帮我|请帮我)?初始化\s*(?:(.+?)\s*(?:下的|中的|的))?(?:全部|所有)(?:业务)?仓(?:库)?[。！!]?$/u.exec(positiveText)
     if (batchInit?.[1] && batchInit[1].trim() !== spaceName) return { ok: false, code: 'AUTHORIZATION_TARGET_MISMATCH', reason: '空间名称与用户指定的目标不一致。' }
-    const scopedSpaceMatch = /(?:初始化|为|给|对|将|把)\s*([^\s，,。；;]{1,40})\s*(?:下的|中的|里的)\s*(?:全部|所有)(?:业务)?仓(?:库)?/u.exec(positiveText)
-    if (scopedSpaceMatch?.[1] && !/^(?:请|帮我|请帮我|替我|初始化)$/.test(scopedSpaceMatch[1]) && scopedSpaceMatch[1].trim() !== spaceName) {
-      return { ok: false, code: 'AUTHORIZATION_TARGET_MISMATCH', reason: '空间名称与用户指定的目标不一致。' }
-    }
     if (!batchInit && !WORKTREE_INIT_INTENT_RE.test(positiveText)) {
       return { ok: false, code: 'AUTHORIZATION_INTENT_MISMATCH', reason: '当前用户消息未明确授权初始化工作树忽略规则。' }
     }
     return { ok: true }
   }
   if (operation === 'account-pin') {
+    if (target !== null) {
+      const firstClause = target.split(/[，,。；;\r\n]/)[0].trim()
+      const initBatchMatch = /^(?:(.+?)\s*(?:下的|中的|的)?\s*)?(?:全部|所有)(?:业务)?仓(?:库)?(?:$|\s|(?=固定|配置|设置|绑定|切换))/u.exec(firstClause)
+      if (initBatchMatch) {
+        const namedSpace = initBatchMatch[1]?.trim() ?? ''
+        if (!namedSpace || namedSpace !== spaceName) {
+          return { ok: false, code: 'AUTHORIZATION_TARGET_MISMATCH', reason: '空间名称与用户指定的目标不一致。' }
+        }
+      }
+    }
     if (!ACCOUNT_PIN_INTENT_RE.test(positiveText)) {
       return { ok: false, code: 'AUTHORIZATION_INTENT_MISMATCH', reason: '当前用户消息未明确授权固定或配置 GitHub 账号。' }
     }
@@ -621,6 +633,32 @@ function validateLedger(raw) {
   }
 }
 
+// Derive readiness from evidence. A successful check can still find an unconfigured repository.
+function initReadiness(task) {
+  if (!['worktree-ignore', 'account-pin', 'check-status'].includes(task.operation)) return null
+  if (['blocked', 'failed', 'escalated'].includes(task.status)) return 'blocked'
+  if (!['succeeded', 'already-satisfied'].includes(task.status)) return 'unknown'
+  return evidenceReadiness(task.verification ?? {})
+}
+
+function evidenceReadiness(v) {
+  if (v.accountProblem) return v.accountFixed == null ? 'unknown' : 'blocked'
+  if (v.accountFixed === false) return 'pending'
+  if (v.remoteVerified === false) return 'blocked'
+  if (v.ignoreActive === false) return 'pending'
+  return v.ignoreActive && v.accountFixed && v.remoteVerified ? 'ready' : 'unknown'
+}
+
+function attention(task) {
+  if (EXCEPTION_STATUSES.has(task.status) || ['delivery-failed', 'delivery-unknown'].includes(task.delivery?.status)) return 0
+  const readiness = initReadiness(task)
+  return readiness === 'blocked' ? 0 : readiness === 'pending' ? 1 : readiness === 'unknown' ? 2 : 3
+}
+
+function readinessSummary({ readiness: r }) {
+  return r ? ` 初始化核验：已就绪 ${r.ready}，待配置 ${r.pending}，受阻 ${r.blocked}，未核实 ${r.unknown}。` : ''
+}
+
 function summarizeCounts(tasks) {
   const counts = {
     total: tasks.length,
@@ -637,6 +675,11 @@ function summarizeCounts(tasks) {
     escalated: 0,
   }
   for (const task of tasks) {
+    const readiness = initReadiness(task)
+    if (readiness) {
+      counts.readiness ??= { ready: 0, pending: 0, blocked: 0, unknown: 0 }
+      counts.readiness[readiness] += 1
+    }
     if (task.status === 'queued') counts.queued += 1
     else if (task.status === 'waiting-lock') counts.waitingLock += 1
     else if (task.status === 'running' || task.status === 'recovering') counts.running += 1
@@ -691,6 +734,7 @@ function sanitizeTaskView(task, auth) {
     recovered: task.recovered === true,
     suspectStall: task.suspectStall === true,
     resultDestination: task.resultDestination ? structuredClone(task.resultDestination) : null,
+    readiness: initReadiness(task),
     verification: task.verification ? structuredClone(task.verification) : null,
     evidence: Array.isArray(task.evidence) ? [...task.evidence] : [],
     delegate: task.delegate ? {
@@ -967,6 +1011,7 @@ export function createOwnerAsyncService({
           status: t.status,
           source: t.source,
           sessionId: t.delegate?.sessionId ?? null,
+          readiness: initReadiness(t),
           verification: t.verification ?? null,
           evidence: t.evidence ?? [],
           errorCode: t.errorCode ?? null,
@@ -1093,9 +1138,9 @@ export function createOwnerAsyncService({
     let result
     try {
       switch (task.operation) {
-        case 'worktree-ignore': result = await runWorktreeIgnoreTask(task, repo, check); break
+        case 'check-status':
+        case 'worktree-ignore': result = await runWorktreeIgnoreTask(task, repo, check, combined); break
         case 'account-pin': result = await runAccountPinTask(task, repo, check, combined); break
-        case 'check-status': result = await runCheckStatusTask(task, repo, combined); break
         default: throw new OwnerAsyncError('OWNER_TASK_INVALID_OPERATION', '不支持的维护操作。')
       }
     } catch (error) {
@@ -1118,8 +1163,82 @@ export function createOwnerAsyncService({
     return { ...result, evidence: [...result.evidence, ...evidence] }
   }
 
-  async function runWorktreeIgnoreTask(task, repo, assertCurrent) {
-    const checkOnly = task.params?.check === true
+  async function probeRemoteBranch(repo, signal) {
+    const remote = repo?.devBranch?.remote || repo?.remote?.name || 'origin'
+    const raw = String(repo?.devBranch?.name ?? '').trim()
+    const branch = raw.startsWith(remote + '/') ? raw.slice(remote.length + 1) : raw.replace(/^refs\/heads\//, '')
+    const ref = branch ? 'refs/heads/' + branch : null
+    if (!ref || remote !== (repo?.remote?.name || 'origin') || remote.startsWith('-') || branch.startsWith('-')) {
+      return { remoteVerified: null, branch: branch || null }
+    }
+    const env = repositoryGitEnv()
+    try {
+      const result = await exec('git', ['-C', repo.workspacePath, 'ls-remote', '--exit-code', remote, ref], { signal, timeout: 15000, env })
+      const matched = (result?.code ?? 0) === 0 && String(result?.stdout ?? '').split('\n').some(line => {
+        const [sha, lineRef] = line.split('\t')
+        return lineRef?.trim() === ref && /^[0-9a-f]{40,64}$/i.test((sha ?? '').trim())
+      })
+      return { remoteVerified: matched, branch }
+    } catch { signal?.throwIfAborted(); return { remoteVerified: false, branch } }
+  }
+
+  function accountHintOf(facts, plan, fallbackOrigin = null) {
+    if (!plan || plan.fixed === true) return null
+    const candidates = Array.isArray(plan.candidates) ? plan.candidates.filter(nonEmpty).map(v => safeText(v, 80)).filter(Boolean) : []
+    const pick = (v, n = 200) => (nonEmpty(v) ? (safeText(v, n) || null) : null)
+    const declared = pick(plan.declared, 80)
+    const login = pick(plan.login, 80)
+    const configuredLogin = pick(facts?.account?.configuredLogin, 80)
+    const suggestedLogin = login || declared || configuredLogin || (candidates.length === 1 ? candidates[0] : null)
+    const name = pick(plan.name)
+    const email = pick(plan.email)
+    const rawOrigin = plan.origin || facts?.remote?.url || fallbackOrigin
+    const origin = nonEmpty(rawOrigin) ? (safeText(sanitizeRemoteUrl(rawOrigin), 300) || null) : null
+    const missing = [['login', suggestedLogin], ['name', name], ['email', email], ['origin', origin]].filter(([, v]) => !v).map(([k]) => k)
+    return { candidates, declared, configuredLogin, suggestedLogin, login, name, email, origin, missing }
+  }
+
+  function ignoreResult(status) {
+    return { ignoreStatus: status || '未核实', ignoreActive: status === '已覆盖' ? true : status === '缺少规则' ? false : null }
+  }
+
+  async function checkAccount(repo, signal) {
+    try {
+      const facts = await inspectRepo(repo.workspacePath)
+      const plan = await planAccount(facts, { checkAccess: false, signal })
+      return {
+        accountFixed: typeof plan.fixed === 'boolean' ? plan.fixed : null,
+        accountLogin: safeText(plan.login, 80) || null,
+        accountProblem: safeText(plan.problem, 200) || null,
+        accountHint: accountHintOf(facts, plan, repo.remote?.url),
+      }
+    } catch (error) {
+      signal?.throwIfAborted()
+      return { accountFixed: null, accountLogin: null, accountProblem: safeText(error.message, 200) || '账号状态读取失败', accountHint: null }
+    }
+  }
+
+  async function enrichMaintenance(result, repo, signal) {
+    const v = result.verification
+    if ('ignoreActive' in v) {
+      const [account, remote] = await Promise.all([checkAccount(repo, signal), probeRemoteBranch(repo, signal)])
+      Object.assign(v, account, remote)
+      result.evidence.push(`account:${v.accountFixed === true ? 'fixed' : v.accountFixed === false ? 'unpinned' : 'unverified'}`, `remote-verified:${v.remoteVerified}`)
+    } else {
+      // Account setup already verified the identity and branch. Only read the ignore rule.
+      let status
+      try { status = await initWorktreeIgnore(repo, { check: true, exec }) }
+      catch { signal?.throwIfAborted() }
+      Object.assign(v, ignoreResult(status))
+      result.evidence.push(`ignore:${v.ignoreStatus}`)
+    }
+    v.localPinned = v.accountFixed
+    if (v.checkOnly) v.verified = evidenceReadiness(v) === 'ready'
+    return result
+  }
+
+  async function runWorktreeIgnoreTask(task, repo, assertCurrent, signal) {
+    const checkOnly = task.operation === 'check-status' || task.params?.check === true
     const output = await initWorktreeIgnore(repo, {
       check: checkOnly,
       assertCurrent,
@@ -1133,84 +1252,73 @@ export function createOwnerAsyncService({
       },
     })
     if (checkOnly) {
-      const covered = output === '已覆盖'
-      return {
+      return enrichMaintenance({
         status: 'succeeded',
-        verification: { verified: true, checkOnly: true, ignoreActive: covered, ignoreStatus: output, commit: null, changedFiles: [], remoteMatches: true },
+        verification: { verified: false, checkOnly: true, ...ignoreResult(output), commit: null, changedFiles: [], remoteMatches: true },
         evidence: [`check-ignore: ${output}`],
         reason: null,
-      }
+      }, repo, signal)
     }
     const commit = parseCommitFromInitOutput(output)
     if (!commit) {
-      return {
+      return enrichMaintenance({
         status: 'already-satisfied',
         verification: { verified: true, checkOnly: false, ignoreActive: true, ignoreStatus: '已覆盖', commit: null, changedFiles: [], remoteMatches: true },
         evidence: ['check-ignore: 已覆盖（无新增提交）'],
         reason: null,
-      }
+      }, repo, signal)
     }
     const [showRes, checkRes] = await Promise.all([
       gitExec(exec, repo.workspacePath, ['show', '--name-only', '--pretty=format:', commit]),
       gitExec(exec, repo.workspacePath, ['check-ignore', '-q', '--', '.worktree/']),
     ])
     const changedFiles = showRes.ok ? showRes.stdout.split('\n').map(s => s.trim()).filter(Boolean) : []
-    const ignoreActive = checkRes.ok
-    const onlyGitignore = changedFiles.length === 1 && changedFiles[0] === '.gitignore'
-    const verified = onlyGitignore && ignoreActive
-    return {
+    const ignoreActive = checkRes.ok ? true : (checkRes.code === 1 ? false : null)
+    const ignoreStatus = ignoreActive === true ? '已覆盖' : (ignoreActive === false ? '未生效' : '未核实')
+    const onlyGitignore = showRes.ok && changedFiles.length === 1 && changedFiles[0] === '.gitignore'
+    const verified = onlyGitignore && ignoreActive === true
+    return enrichMaintenance({
       status: verified ? 'succeeded' : 'unknown',
       errorCode: verified ? null : 'VERIFY_MISMATCH',
       reason: verified ? null : '提交已产生，但回读核验未完全通过，请人工核对。',
-      verification: { verified, checkOnly: false, ignoreActive, ignoreStatus: ignoreActive ? '已覆盖' : '未生效', commit, changedFiles, remoteMatches: true },
-      evidence: [`commit:${commit}`, `files:${changedFiles.join(',') || '(none)'}`, `check-ignore:${ignoreActive ? 'ok' : 'missing'}`],
-    }
+      verification: { verified, checkOnly: false, ignoreActive, ignoreStatus, commit, changedFiles, remoteMatches: true },
+      evidence: [`commit:${commit}`, `files:${changedFiles.join(',') || '(none)'}`, `check-ignore:${ignoreActive === true ? 'ok' : ignoreActive === false ? 'missing' : 'unverified'}`],
+    }, repo, signal)
   }
 
   async function verifyPinnedBranch(repo, login, success, signal) {
-    const remote = repo.devBranch?.remote || 'origin'
-    const raw = repo.devBranch?.name ?? ''
-    const branch = raw.startsWith(remote + '/') ? raw.slice(remote.length + 1) : raw.replace(/^refs\/heads\//, '')
-    const ref = 'refs/heads/' + branch
-    let remoteVerified = false
-    if (branch && remote === (repo.remote?.name || 'origin') && !remote.startsWith('-')) {
-      const env = { ...process.env, GIT_TERMINAL_PROMPT: '0', GH_PROMPT_DISABLED: '1' }
-      for (const key of ['GH_TOKEN', 'GITHUB_TOKEN', 'GH_HOST', 'GH_DEBUG', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN']) delete env[key]
-      try {
-        const result = await exec('git', ['-C', repo.workspacePath, 'ls-remote', '--exit-code', remote, ref], {
-          signal, timeout: 15000, env,
-        })
-        remoteVerified = (result.code ?? 0) === 0 && String(result.stdout).split('\n').some(line => line.split('\t')[1] === ref)
-      } catch { signal?.throwIfAborted() }
-    }
-    return {
-      status: remoteVerified ? success : 'blocked',
-      errorCode: remoteVerified ? null : 'BRANCH_READ_FAILED',
-      reason: remoteVerified ? null : '本地账号已固定，开发分支读取未通过。请核对远端、分支和访问权限。',
-      verification: { verified: remoteVerified, localPinned: true, remoteVerified, login, branch },
+    const { remoteVerified, branch } = await probeRemoteBranch(repo, signal)
+    const remoteOk = remoteVerified === true
+    return enrichMaintenance({
+      status: remoteOk ? success : 'blocked',
+      errorCode: remoteOk ? null : 'BRANCH_READ_FAILED',
+      reason: remoteOk ? null : (remoteVerified === false ? '本地账号已固定，开发分支读取未通过。请核对远端、分支和访问权限。' : '本地账号已固定，开发分支读取未核实。请核对远端和分支配置。'),
+      verification: { verified: remoteOk, localPinned: true, accountFixed: true, accountLogin: login, accountProblem: null, accountHint: null, remoteMatches: true, remoteVerified, login, branch },
       evidence: [`account:${login}`, 'local-pinned:true', `remote-verified:${remoteVerified}`],
-    }
+    }, repo, signal)
   }
 
   async function runAccountPinTask(task, repo, assertCurrent, signal) {
     const acct = accountPinParamsForRepo(task.params, task.repoKey)
     if (!acct || !nonEmpty(acct.login)) {
-      return { status: 'blocked', errorCode: 'ACCOUNT_PARAMS_REQUIRED', reason: '缺少该仓库账号配置参数（login）。', verification: { verified: false, localPinned: false, remoteVerified: false }, evidence: [] }
+      return { status: 'blocked', errorCode: 'ACCOUNT_PARAMS_REQUIRED', reason: '缺少该仓库账号配置参数（login）。', verification: { verified: false, localPinned: null, accountFixed: null, remoteVerified: null, ignoreActive: null }, evidence: [] }
     }
     const facts = await inspectRepo(repo.workspacePath)
     if (repositoryKey(facts) !== task.repoKey) {
-      return { status: 'blocked', errorCode: 'REMOTE_MISMATCH', reason: '实际远端与空间绑定不一致。', verification: { verified: false, localPinned: false, remoteVerified: false }, evidence: [] }
+      return { status: 'blocked', errorCode: 'REMOTE_MISMATCH', reason: '实际远端与空间绑定不一致。', verification: { verified: false, localPinned: null, accountFixed: null, remoteVerified: null, remoteMatches: false, ignoreActive: null }, evidence: [] }
     }
     const beforePlan = await planAccount(facts, { checkAccess: true, signal })
     if (beforePlan.problem) {
-      return { status: 'blocked', errorCode: 'ACCOUNT_PLAN_BLOCKED', reason: safeText(beforePlan.problem, 300), verification: { verified: false, localPinned: false, remoteVerified: false }, evidence: [`plan:${safeText(beforePlan.problem, 120)}`] }
+      const accountFixed = typeof beforePlan.fixed === 'boolean' ? beforePlan.fixed : null
+      return { status: 'blocked', errorCode: 'ACCOUNT_PLAN_BLOCKED', reason: safeText(beforePlan.problem, 300), verification: { verified: false, localPinned: accountFixed, accountFixed, accountLogin: beforePlan.login || null, accountProblem: safeText(beforePlan.problem, 300), accountHint: accountHintOf(facts, beforePlan, repo.remote?.url), remoteVerified: null, ignoreActive: null }, evidence: [`plan:${safeText(beforePlan.problem, 120)}`] }
     }
     if (beforePlan.fixed && beforePlan.login?.toLowerCase() === acct.login.trim().toLowerCase() && beforePlan.name === acct.name?.trim() && beforePlan.email === acct.email?.trim()) {
       assertCurrent()
       return verifyPinnedBranch(repo, beforePlan.login, 'already-satisfied', signal)
     }
     if (!nonEmpty(acct.name) || !nonEmpty(acct.email) || !nonEmpty(acct.origin)) {
-      return { status: 'blocked', errorCode: 'ACCOUNT_PARAMS_INCOMPLETE', reason: '缺少提交姓名、邮箱或远端 origin 核对地址。', verification: { verified: false, localPinned: false, remoteVerified: false }, evidence: [] }
+      const accountFixed = typeof beforePlan.fixed === 'boolean' ? beforePlan.fixed : null
+      return { status: 'blocked', errorCode: 'ACCOUNT_PARAMS_INCOMPLETE', reason: '缺少提交姓名、邮箱或远端 origin 核对地址。', verification: { verified: false, localPinned: accountFixed, accountFixed, accountLogin: beforePlan.login || null, accountProblem: '缺少提交姓名、邮箱或远端 origin 核对地址。', accountHint: accountHintOf(facts, beforePlan, repo.remote?.url), remoteVerified: null, ignoreActive: null }, evidence: [] }
     }
     assertCurrent()
     // Server verified real user-turn authorization before calling pinAccount.
@@ -1225,38 +1333,19 @@ export function createOwnerAsyncService({
     const afterPlan = await planAccount(afterFacts, { checkAccess: true, signal })
     assertCurrent()
     if (!afterPlan.fixed || afterPlan.problem || afterPlan.login?.toLowerCase() !== acct.login.trim().toLowerCase() || afterPlan.name !== acct.name.trim() || afterPlan.email !== acct.email.trim()) {
-      return { status: 'unknown', errorCode: 'ACCOUNT_VERIFY_FAILED', reason: '本地账号或提交身份未通过回读核验。', verification: { verified: false, localPinned: afterPlan.fixed === true, remoteVerified: false }, evidence: [] }
+      const accountFixed = typeof afterPlan.fixed === 'boolean' ? afterPlan.fixed : null
+      return enrichMaintenance({
+        status: 'unknown',
+        errorCode: 'ACCOUNT_VERIFY_FAILED',
+        reason: '本地账号或提交身份未通过回读核验。',
+        verification: { verified: false, localPinned: accountFixed, accountFixed, accountLogin: afterPlan.login || null, accountProblem: nonEmpty(afterPlan.problem) ? safeText(afterPlan.problem, 300) : '本地账号或提交身份未通过回读核验。', accountHint: accountHintOf(afterFacts, afterPlan, repo.remote?.url), remoteVerified: null },
+        evidence: [],
+      }, repo, signal)
     }
     if (typeof store.updateRepository === 'function') {
       try { store.updateRepository({ spaceId: task.spaceId, workspaceId: task.workspaceId, account }) } catch { /* keep evidence */ }
     }
     return verifyPinnedBranch(repo, afterPlan.login, 'succeeded', signal)
-  }
-
-  async function runCheckStatusTask(task, repo, signal) {
-    const ignoreStatus = await initWorktreeIgnore(repo, { check: true, assertCurrent: () => {}, exec })
-    let accountInfo = { fixed: false, login: null, problem: null }
-    try {
-      const facts = await inspectRepo(repo.workspacePath)
-      const plan = await planAccount(facts, { checkAccess: false, signal })
-      accountInfo = { fixed: plan.fixed === true, login: plan.login || null, problem: plan.problem ? safeText(plan.problem, 200) : null }
-    } catch (error) {
-      accountInfo = { fixed: false, login: null, problem: safeText(error?.message ?? error, 200) }
-    }
-    return {
-      status: 'succeeded',
-      verification: {
-        verified: true,
-        checkOnly: true,
-        ignoreActive: ignoreStatus === '已覆盖',
-        ignoreStatus,
-        accountFixed: accountInfo.fixed,
-        accountLogin: accountInfo.login,
-        accountProblem: accountInfo.problem,
-      },
-      evidence: [`ignore:${ignoreStatus}`, `account:${accountInfo.fixed ? 'fixed:' + accountInfo.login : (accountInfo.problem || 'unpinned')}`],
-      reason: null,
-    }
   }
 
   function hasFormalExecutionConflict(repoKey) {
@@ -2061,7 +2150,7 @@ export function createOwnerAsyncService({
   function buildBatchReceipt(batch, { duplicate = false } = {}) {
     const tasks = Object.values(ledger.tasks)
       .filter(t => t.batchId === batch.batchId)
-      .sort((a, b) => String(a.repoKey).localeCompare(String(b.repoKey)))
+      .sort((a, b) => attention(a) - attention(b) || String(a.repoKey).localeCompare(String(b.repoKey)))
     const counts = summarizeCounts(tasks)
     const status = deriveBatchStatus(tasks)
     const auth = batch.authorizationId ? ledger.authorizations[batch.authorizationId] : null
@@ -2079,7 +2168,7 @@ export function createOwnerAsyncService({
       frozenTargets: [...batch.frozenTargets],
       counts,
       items: tasks.map(t => sanitizeTaskView(t, auth)),
-      summary: `${duplicate ? '重复请求已返回原进度' : '已受理，按仓排队创建 DSH 执行会话'}：${batch.operation}（共 ${counts.total} 仓，排队 ${counts.queued}，等锁 ${counts.waitingLock}，运行 ${counts.running}，阻塞 ${counts.blocked}，已完成 ${counts.succeeded + counts.alreadySatisfied}）。受理回执返回后请结束当前回合，勿循环等待。`,
+      summary: `${duplicate ? '重复请求已返回原进度' : '已受理，按仓排队创建 DSH 执行会话'}：${batch.operation}（共 ${counts.total} 仓，排队 ${counts.queued}，等锁 ${counts.waitingLock}，运行 ${counts.running}，阻塞 ${counts.blocked}，已完成 ${counts.succeeded + counts.alreadySatisfied}）。${readinessSummary(counts)}受理回执返回后请结束当前回合，勿循环等待。`,
     }
   }
 
@@ -2204,16 +2293,18 @@ export function createOwnerAsyncService({
       throw new OwnerAsyncError('SPACE_INACTIVE', '空间当前非活跃或 Hive 已暂停，拒绝受理写操作。')
     }
 
+    function defaultReposFor(targetSpace, access) {
+      if (targetSpace.multiRepoMode) {
+        return access.role === 'owner' && access.repo ? [access.repo] : (targetSpace.businessRepos ?? [])
+      }
+      return targetSpace.repo ? [targetSpace.repo] : []
+    }
     const selectors = Array.isArray(input.repositories)
       ? input.repositories
       : (nonEmpty(input.repository) ? [input.repository] : null)
     let resolvedRepos = []
     if (selectors === null) {
-      if (space.multiRepoMode) {
-        resolvedRepos = caller.role === 'owner' && caller.repo ? [caller.repo] : (space.businessRepos ?? [])
-      } else if (space.repo) {
-        resolvedRepos = [space.repo]
-      }
+      resolvedRepos = defaultReposFor(space, caller)
     } else {
       if (selectors.length === 0) throw new OwnerAsyncError('OWNER_TASK_INVALID_TARGETS', 'repositories 不能为空。')
       const seenKeys = new Set()
@@ -2260,8 +2351,13 @@ export function createOwnerAsyncService({
     if (operation === 'delegate-maintenance' && requiresWrite && (!Array.isArray(params.allowedPaths) || !params.allowedPaths.length || params.allowedPaths.some(p => !isSafeAllowedPath(p)))) {
       throw new OwnerAsyncError('OWNER_TASK_INVALID_PARAMS', '写入维护需要明确工作树内的相对路径范围。')
     }
-    const requestId = nonEmpty(input.requestId) ? input.requestId.trim() : `otr-${randomUUID().slice(0, 12)}`
+    const hasExplicitRequestId = nonEmpty(input.requestId)
+    let requestId = hasExplicitRequestId ? input.requestId.trim() : `otr-${randomUUID().slice(0, 12)}`
     const payloadDigest = sha256(stableStringify({ spaceId, operation, frozenTargets, params, ticket: input.ticket ?? null }))
+
+    function initRequestId({ sessionId, seq, at }) {
+      return `otr-init-${sha256(stableStringify({ spaceId, operation, sessionId, seq, at, frozenTargets })).slice(0, 24)}`
+    }
 
     function existingReceipt() {
       const previous = Object.values(ledger.batches).find(b => b.spaceId === spaceId && b.requestId === requestId)
@@ -2274,6 +2370,14 @@ export function createOwnerAsyncService({
     const duplicate = existingReceipt()
     if (duplicate) return duplicate
     const submissionEpoch = epoch
+    function accessAfterTurn() {
+      if (disposed || submissionEpoch !== epoch) throw new OwnerAsyncError('SERVICE_DISPOSED', '服务已退出或清空。')
+      const current = store.getSpace(spaceId)
+      if (!current || (requiresWrite && !spaceCanAct(spaceId))) throw new OwnerAsyncError('SPACE_INACTIVE', '空间已暂停或移除。')
+      const access = resolveCallerAccess({ space: current, sessionId, workspaceRegistry, managerHandoverStore })
+      if (access.role !== caller.role || access.allowedRepoKeys?.some(key => !frozenTargets.includes(key))) throw new OwnerAsyncError('OWNER_TASK_UNAUTHORIZED', '会话归属已改变。')
+      return { current, currentAccess: access }
+    }
 
     // Validate authorization envelope & verify real native user turn for writes.
     let authRecord = null
@@ -2294,37 +2398,31 @@ export function createOwnerAsyncService({
       } else {
         validateAuthorizationEnvelope(input.authorization, true)
         const userTurn = await readNativeUserTurn(agent, ctx)
-        // Reading a native turn yields to concurrent requests, including clear and handover.
-        if (disposed || submissionEpoch !== epoch) throw new OwnerAsyncError('SERVICE_DISPOSED', '服务已退出或清空。')
-        const current = store.getSpace(spaceId)
-        if (!current || !spaceCanAct(spaceId)) throw new OwnerAsyncError('SPACE_INACTIVE', '空间已暂停或移除。')
-        const currentAccess = resolveCallerAccess({ space: current, sessionId, workspaceRegistry, managerHandoverStore })
-        if (currentAccess.role !== caller.role || currentAccess.allowedRepoKeys?.some(key => !frozenTargets.includes(key))) throw new OwnerAsyncError('OWNER_TASK_UNAUTHORIZED', '会话归属已改变。')
-        const raced = existingReceipt()
-        if (raced) return raced
-        let anyAllowed = false
-        let firstError = null
+        const { current, currentAccess } = accessAfterTurn()
+        const bare = userTurn.text === '/hive-init'
+        if (bare) {
+          if (operation !== 'worktree-ignore') throw new OwnerAsyncError('AUTHORIZATION_INTENT_MISMATCH', '初始化不授权修改账号或其他维护操作。')
+          const targets = defaultReposFor(current, currentAccess).map(repositoryKey).sort()
+          if (targets.length !== frozenTargets.length || targets.some((key, i) => key !== frozenTargets[i])) {
+            throw new OwnerAsyncError('AUTHORIZATION_TARGET_MISMATCH', '无参数初始化按当前角色范围执行，请核对仓库绑定。')
+          }
+        }
         const spaceRepos = allSpaceRepos(current)
         for (const repo of resolvedRepos) {
           const key = repositoryKey(repo)
-          const intentCheck = checkWriteIntent(operation, userTurn.text, params, key, current.name, repo, spaceRepos)
-          if (!intentCheck.ok) {
-            perRepoAuth.set(key, intentCheck)
-            firstError = firstError ?? intentCheck
-            continue
-          }
-          const targetCheck = isRepoAuthorizedInText(userTurn.text, repo, spaceRepos)
-          if (!targetCheck.ok) {
-            perRepoAuth.set(key, targetCheck)
-            firstError = firstError ?? targetCheck
-            continue
-          }
-          anyAllowed = true
-          perRepoAuth.set(key, { ok: true })
+          if (bare) { perRepoAuth.set(key, { ok: true }); continue }
+          const intent = checkWriteIntent(operation, userTurn.text, params, key, current.name, repo, spaceRepos)
+          perRepoAuth.set(key, intent.ok ? isRepoAuthorizedInText(userTurn.text, repo, spaceRepos) : intent)
         }
-        if (!anyAllowed) {
-          throw new OwnerAsyncError(firstError?.code ?? 'AUTHORIZATION_DENIED', firstError?.reason ?? '当前用户消息未授权此写操作。')
+        if (![...perRepoAuth.values()].some(result => result.ok)) {
+          const error = perRepoAuth.values().next().value
+          throw new OwnerAsyncError(error.code, error.reason)
         }
+        if (!hasExplicitRequestId && /^\/hive-init(?:\s|$)/u.test(userTurn.text)) {
+          requestId = initRequestId(userTurn)
+        }
+        const raced = existingReceipt()
+        if (raced) return raced
         authRecord = {
           id: `auth-${randomUUID().slice(0, 12)}`,
           source: 'user-turn',
@@ -2339,6 +2437,15 @@ export function createOwnerAsyncService({
       }
     } else {
       if (input.authorization !== undefined) validateAuthorizationEnvelope(input.authorization, false)
+      if (!uiAuthorized && !hasExplicitRequestId && operation === 'check-status') {
+        const turn = await readNativeUserTurn(agent, ctx).catch(() => null)
+        accessAfterTurn()
+        if (turn && /^\/hive-init(?:\s|$)/u.test(turn.text)) {
+          requestId = initRequestId(turn)
+          const raced = existingReceipt()
+          if (raced) return raced
+        }
+      }
       for (const repo of resolvedRepos) perRepoAuth.set(repositoryKey(repo), { ok: true })
     }
 
@@ -2465,10 +2572,11 @@ export function createOwnerAsyncService({
         if (statusFilter !== 'all' && t.status !== statusFilter) return false
         return true
       })
-      .sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)) || a.taskId.localeCompare(b.taskId))
-      .slice(0, limit)
+      .sort((a, b) => attention(a) - attention(b) || String(b.updatedAt).localeCompare(String(a.updatedAt)) || a.taskId.localeCompare(b.taskId))
 
-    const batchIds = [...new Set(allTasks.map(t => t.batchId))]
+    const counts = summarizeCounts(allTasks)
+    const visible = allTasks.slice(0, limit)
+    const batchIds = [...new Set(visible.map(t => t.batchId))]
     const batches = batchIds.map(id => ledger.batches[id]).filter(Boolean).map(b => ({
       batchId: b.batchId,
       requestId: b.requestId,
@@ -2479,15 +2587,14 @@ export function createOwnerAsyncService({
       createdAt: b.createdAt,
       updatedAt: b.updatedAt,
     }))
-    const items = allTasks.map(t => sanitizeTaskView(t, t.authorizationId ? ledger.authorizations[t.authorizationId] : null))
-    const counts = summarizeCounts(items)
+    const items = visible.map(t => sanitizeTaskView(t, t.authorizationId ? ledger.authorizations[t.authorizationId] : null))
     return {
       checkedAt: nowIso(),
       zeroWrite: true,
       batches,
       items,
       counts,
-      summary: `共 ${counts.total} 项任务（排队 ${counts.queued}，等锁 ${counts.waitingLock}，运行 ${counts.running}，成功 ${counts.succeeded}，已满足 ${counts.alreadySatisfied}，阻塞 ${counts.blocked}，失败 ${counts.failed}，待核实 ${counts.unknown}，暂停 ${counts.paused}，撤销 ${counts.revoked}，升级 ${counts.escalated}）。`,
+      summary: `共 ${counts.total} 项任务（排队 ${counts.queued}，等锁 ${counts.waitingLock}，运行 ${counts.running}，成功 ${counts.succeeded}，已满足 ${counts.alreadySatisfied}，阻塞 ${counts.blocked}，失败 ${counts.failed}，待核实 ${counts.unknown}，暂停 ${counts.paused}，撤销 ${counts.revoked}，升级 ${counts.escalated}）。${readinessSummary(counts)}${items.length < counts.total ? ` 明细 ${items.length}/${counts.total}，异常优先。` : ''}`,
     }
   }
 
