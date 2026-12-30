@@ -64,7 +64,7 @@ test('real plugin entry apply registers manager/owner/executor skills on the nat
   assert.ok(names.includes('hive_plan_iteration'))
   assert.ok(names.includes('hive_consult_owner'))
   const listed = await nativeCtx.skills.list({ cwd: stateDir })
-  assert.deepEqual(listed.map(item => item.name), ['hive-configure-gh-account', 'hive-executor', 'hive-init', 'hive-manager', 'hive-repo-owner', 'issue-workflow'])
+  assert.deepEqual(listed.map(item => item.name), ['hive-configure-gh-account', 'hive-executor', 'hive-init', 'hive-manager', 'hive-repo-owner', 'hive-reviewer', 'issue-workflow'])
   const accountSkill = await nativeCtx.skills.get('hive-configure-gh-account', { cwd: stateDir })
   assert.equal(accountSkill.invocation.modelInvocable, false)
   assert.equal(accountSkill.invocation.userInvocable, true)

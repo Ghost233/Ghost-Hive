@@ -185,7 +185,7 @@ test('the registered reviewer reads prior rounds through the read-only tool', as
   const disposers = registerRoleSkills(ctx.skills)
   try {
     const { content } = await ctx.skills.get('hive-reviewer', { cwd: '/tmp' })
-    assert.match(content, /复审.*先用 `hive_read_work_records` 读回上轮评论与驳回依据/)
+    assert.match(content, /复审.*先用 `hive_tools\(group="records"\)` 加载记录组，再用 `hive_read_work_records` 读回上轮评论与驳回依据/)
     assert.match(content, /`hive_record_work`.*写入.*不用于读取/)
   } finally {
     for (const dispose of disposers) dispose()
