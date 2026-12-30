@@ -546,7 +546,7 @@ function hasBadDeferredWait(text) {
  * negations, conditional/deferred takeovers and scope conflicts return null.
  * Returns null or { references, ordered, startRequested }.
  */
-export function analyzeManagerInstruction(text, boundRepos = []) {
+export function analyzeManagerInstruction(text, boundRepos = [], defaultOrdered = false) {
   const raw = typeof text === 'string' ? text.trim() : ''
   if (!managerRequestAllowed(raw)) return null
 
@@ -579,7 +579,7 @@ export function analyzeManagerInstruction(text, boundRepos = []) {
   const wantsOrder = MANAGER_ORDER_RE.test(raw)
   const wantsParallel = MANAGER_PARALLEL_RE.test(raw)
   if (wantsOrder && wantsParallel) return null
-  const ordered = references.length > 1 && wantsOrder
+  const ordered = references.length > 1 && (wantsOrder || (defaultOrdered && !wantsParallel))
 
   // Reject conflicting "只/仅" limiters combined with multi-ref or expansion phrases.
   if (MANAGER_ONLY_SCOPE_RE.test(raw) && !MANAGER_ONLY_START_NEG_RE.test(raw.replace(/[。！!.]$/, ''))) {

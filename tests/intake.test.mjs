@@ -404,18 +404,20 @@ test('fresh takeover rebinds executable children without authorizing their summa
 })
 
 test('single repository uses the same semantic decision and keeps registration separate from start', async t => {
-  const { take } = retakeFixture(t)
+  const { take, get } = retakeFixture(t)
   const text = 'acme-org/service-alpha#18 这块弄一下吧'
   const events = [...turnEvents(text), { type: 'turn/end', seq: 4, data: { turn: 1, reason: { kind: 'completed' } } }]
-  const interpret = async () => ({ decision: 'allow', startRequested: true })
+  const interpret = async () => ({ decision: 'allow', ordered: false, startRequested: true })
   const { record } = await take(18, 0, { text, interpret })
   const check = () => verifyStartSource(record, { readEvents: async () => events })
   assert.equal((await check()).ok, true)
   events[1].data.content[0].text = '这是另一件事'
   assert.equal((await check()).ok, false)
-  const queued = await take(19, 1, { text: 'acme-org/service-alpha#19 先记下来', interpret: async () => ({ decision: 'allow', startRequested: false }) })
+  const queued = await take(19, 1, { text: 'acme-org/service-alpha#19 先记下来', interpret: async () => ({ decision: 'allow', ordered: false, startRequested: false }) })
   assert.equal(queued.record.startIntent.requested, false)
   await assert.rejects(take(20, 2, { text: 'acme-org/service-alpha#19 也弄一下', interpret }))
+  await take(100, 3, { text: 'acme-org/service-alpha#100 这块弄一下，只接管主单', interpret })
+  assert.ok(!get(101))
 })
 
 function retakeFixture(t) {

@@ -46,7 +46,7 @@ test('manager interprets ordinary wording once and replays the exact message eve
   user.seq++
   events.at(-1).seq++
   let calls = 0
-  const { record } = await executeTakeover({ ...args, interpret: async () => { calls++; return { decision: 'allow' } } })
+  const { record } = await executeTakeover({ ...args, interpret: async () => { calls++; return { decision: 'allow', startRequested: true, ordered: false } } })
   assert.equal((await h.authorization.evaluate(record)).effect, 'allow')
   assert.equal(calls, 1)
   events.splice(-1, 0, { ...user, seq: ++events.at(-1).seq - 1, data: { ...user.data, content: [{ type: 'text', text: '先别开工' }] } })
@@ -58,7 +58,7 @@ test('one word accepts only the previous proposal, never a target supplied by th
   const interpret = async ({ evidence }) => {
     assert.match(evidence.proposal, /acme\/repo#24/)
     assert.equal(evidence.text, '行')
-    return { decision: 'allow' }
+    return { decision: 'allow', startRequested: true, ordered: false }
   }
   await assert.rejects(executeTakeover({ ...args, interpret }), /未接管/)
   for (const event of events) event.seq += 5
@@ -252,7 +252,7 @@ test('manager plan confirmation uses the previous completed visible plan and ref
 test('model interpretation stays within native targets, survives replay and rejects revocation', async t => {
   const { args, events } = await fixture(t, '麻烦把 acme/repo#24 这件事落实一下')
   await assert.rejects(executeTakeover({ ...args, interpret: async () => ({ decision: 'uncertain' }) }))
-  const { record } = await executeTakeover({ ...args, interpret: async () => ({ decision: 'allow' }) })
+  const { record } = await executeTakeover({ ...args, interpret: async () => ({ decision: 'allow', startRequested: true, ordered: false }) })
   const check = () => verifyStartSource(record, { readEvents: async () => events })
   assert.equal((await check()).ok, true)
   events.at(-1).data.reason.kind = 'aborted'

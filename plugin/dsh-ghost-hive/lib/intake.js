@@ -2377,7 +2377,7 @@ async function takeOne({
       ...intakeView(existingOwned, { intakeStore, executionStore }),
     }
   }
-  const scope = instruction.scope ?? { mode: 'all', references: [], excluded: [] }
+  const scope = instruction.scope ?? { mode: instruction.interpreted && hasSubordinateReferences(issue) ? 'parent-only' : 'all', references: [], excluded: [] }
   if (batch && hasSubordinateReferences(issue)) throw new IssueIntakeError('SCOPE_REQUIRED', '该工单包含子单，请在计划中核对范围，未自动扩大授权。')
   const existingIntakes = intakeStore.listTakeovers()
   const previousQueue = new Map()
