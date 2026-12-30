@@ -417,7 +417,7 @@ function extractAccountIdentityFields(segment) {
 }
 
 function checkWriteIntent(operation, text, params, repoKey, spaceName, repo = null, allRepos = []) {
-  if (QUESTION_RE.test(text) || REPORTED_SPEECH_RE.test(text) || QUOTED_COMMAND_RE.test(text)) {
+  if (/^\s*\/hive-init\s+检查/u.test(text) || QUESTION_RE.test(text) || REPORTED_SPEECH_RE.test(text) || QUOTED_COMMAND_RE.test(text)) {
     return { ok: false, code: 'AUTHORIZATION_NOT_IMPERATIVE', reason: '当前用户消息是疑问句、转述或非指令文本，不构成写入授权。' }
   }
   const knownRepos = repo ? [repo, ...allRepos] : allRepos

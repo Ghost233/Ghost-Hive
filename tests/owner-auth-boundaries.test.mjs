@@ -112,6 +112,20 @@ async function makeFixture(t, { spaceName = 'Conso', repoNames = ['repo-a', 'rep
   return { root, coord, repos, space, store, workspaceRegistry, svc }
 }
 
+test('/hive-init checks never pin an account and explicit account setup stays scoped', async t => {
+  const { svc, repos } = await makeFixture(t)
+  const submit = (text, operation = 'account-pin') => svc.submit({
+    spaceId: 'sp-conso', operation, repository: 'acme-org/repo-a',
+    authorization: { source: 'user-turn' },
+    params: { login: 'alice', name: 'Alice A', email: 'alice@example.com', origin: repos[0].remote.url },
+  }, { agent: makeUserAgent('mgr-1', text) })
+  const target = 'acme-org/repo-a 固定 GitHub 账号 alice，提交姓名 Alice A，邮箱 alice@example.com'
+  await assert.rejects(submit('/hive-init acme-org/repo-a'), e => e.code === 'AUTHORIZATION_INTENT_MISMATCH')
+  await assert.rejects(submit('/hive-init 检查 ' + target), e => e.code === 'AUTHORIZATION_NOT_IMPERATIVE')
+  await assert.rejects(submit('/hive-init ' + target, 'worktree-ignore'), e => e.code === 'AUTHORIZATION_TARGET_MISMATCH')
+  assert.equal((await submit('/hive-init ' + target)).accepted, true)
+})
+
 test('account-pin blocks same-line comma-separated cross-repo identity mixing and accepts exact per-repo identities', async t => {
   const { svc, repos } = await makeFixture(t)
   const text = '请为 acme-org/repo-a 固定 GitHub 账号 alice，提交姓名 Alice A，邮箱 alice@example.com，为 acme-org/repo-b 固定 GitHub 账号 bob，提交姓名 Bob B，邮箱 bob@example.com'

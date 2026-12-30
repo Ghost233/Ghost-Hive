@@ -12,7 +12,7 @@ export const OWNER_WRITE_CONFIG_ENTRY = Object.freeze({
 })
 
 export const OWNER_READ_ONLY_CONFIG_HINT = [
-  'GitHub 账号请在项目空间核对并逐仓固定，或使用 /hive-configure-gh-account。',
+  'GitHub 账号请在项目空间核对并逐仓固定，或用 /hive-init 检查并按授权配置。',
   '已获当前用户授权的标准维护（初始化 /.worktree/、固定账号、状态检查）或轻量异步交办请使用 hive_owner_task_submit（经 hive_tools handoff 组加载），查询用 hive_owner_task_status。已去除 host-maintenance，每个通过校验的仓库任务均由独立可见 DSH 会话（source=delegated-session）执行；标准维护在绑定工作区运行，由绑定会话调用 hive_owner_task_execute({taskId}) 执行冻结操作，不能自定目标参数，无会话绝不回退。',
   `正式开发使用 ${OWNER_WRITE_CONFIG_ENTRY.formalTakeoverTool}。${OWNER_WRITE_CONFIG_ENTRY.ownerProfileTool} 只修改负责人资料，不改变权限预设（${OWNER_WRITE_CONFIG_ENTRY.permissionSetting}）。`,
   '若仅需方案、风险或审查意见，可直接发起只读咨询。',

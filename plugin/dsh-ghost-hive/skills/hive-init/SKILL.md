@@ -1,9 +1,17 @@
-# 初始化 Hive 工作树规则
+# 初始化 Hive 业务仓
 
-手动调用示例：`/hive-init 检查`、`/hive-init Conso 全部业务仓`、`/hive-init acme/service`。
+先用 `hive_list_spaces` 核对空间、业务仓绑定、当前会话角色与工作区。明确目标后按下列方式处理。
 
-1. 用 `hive_list_spaces` 确认空间、业务仓绑定、当前会话角色及工作区。归属不明时先澄清。
-2. 明确授权初始化时，主管或仓库负责人加载 `hive_tools({ group: "handoff" })`，调用 `hive_owner_task_submit`，传入 `spaceId`、`operation: "worktree-ignore"`、`authorization: { source: "user-turn" }` 和已核对的目标。主管批量传 `repositories`，负责人仅传本仓 `repository`。每个通过校验的仓库任务会新建独立可见的 DSH 执行会话（`source=delegated-session`），在绑定工作区加载 `handoff` 组后主动调用 `hive_owner_task_execute({ taskId })` 执行冻结操作；禁止自定目标参数，已去除 `host-maintenance`，无会话绝不回退。收到受理回执即结束回合，结果按 `[HIVE-OWNER-TASK]` / 原结果协议回传并附执行会话 ID（`item.sessionId` / `task.delegate.sessionId`）。禁止将受理当完成。
-3. 用户只要求检查时使用 `params: { check: true }`，不触发写入。命令没有明确目标时只检查。需要本地检查时用 `node <init.mjs 绝对路径> {{spacesFile}} <空间ID> <仓库或工作区ID> --check`，检查全部使用 `--all --check`。主管和只读负责人不得用脚本代写。
-4. 仅在目标业务仓绑定的可写会话，且用户明确授权初始化该仓时，才对该单仓省略 `--check`。只为缺失的 `/.worktree/` 规则单独提交根 `.gitignore`，保留已有改动。
-5. 逐仓回读并报告已覆盖、缺少规则、提交 SHA 或失败原因。不得改账号、推送或重派工单。远端认证失败交本仓核查 GitHub 账号，重复初始化无法修复认证。
+- `/hive-init` 或 `/hive-init 检查` 只检查。可在“检查”后指定 `owner/repo` 或空间及全部业务仓。用 `check-status` 同时检查工作树规则和账号，逐仓读取 `ignoreActive`、`accountFixed`、`accountProblem`。只查账号或需要核对冲突时，加载 `hive_tools({ group: "accounts" })` 后调用 `hive_check_accounts`。无明确写入目标、身份冲突或仅询问时不写入。
+- `/hive-init acme/service` 初始化单仓，`/hive-init Conso 全部业务仓` 初始化该空间业务仓。先用 `hive_check_accounts` 核对账号，再提交 `worktree-ignore`。已有规则跳过，缺失时只为根 `.gitignore` 的 `/.worktree/` 单独提交，不推送。账号未固定时列出待配置仓库，汇总询问缺少的身份和授权。不要把工作树规则已覆盖说成账号已就绪。
+- `/hive-init acme/service 固定 GitHub 账号 alice，提交姓名 Alice A，邮箱 alice@example.com` 只处理指定账号。先核对仓库和实际 HTTPS 远端。仅当本轮用户明确指定目标、账号、提交姓名和邮箱并要求固定时提交 `account-pin`。`params` 传 `login`、`name`、`email` 和核实的 `origin`，多仓按完整仓库键放入 `params.byRepo`。不得套用协调仓身份或补猜用户参数。缺独立账号目录或配置冲突时报告具体仓库与缺项。
+
+## 交办与验收
+
+主管和负责人用 `hive_tools({ group: "handoff" })` 加载 `hive_owner_task_submit`，传 `spaceId`、`operation` 和目标。单仓用 `repository`，主管批量用 `repositories`，负责人仅限本仓。写操作传 `authorization: { source: "user-turn" }`。主管和只读负责人不得直接改 Git 配置或代写文件。
+
+每仓用独立可见的 DSH 会话（`source=delegated-session`）执行，无会话绝不回退。执行会话在绑定工作区加载 handoff 组，调用 `hive_owner_task_execute({ taskId })` 执行冻结操作。受理后结束回合，按 `[HIVE-OWNER-TASK]` 回执或 `hive_owner_task_status` 核实结果，附执行会话 ID。
+
+分别报告工作树规则、账号固定和开发分支读取结果。固定后复查 `hive_check_accounts` 和 `remoteVerified`。未验证的项目标为未核实，读取成功不代表能推送。认证失败时核对本仓账号，不重复初始化工作树，不重派工单。
+
+仅需本地复查工作树规则时，用 `node <init.mjs 绝对路径> {{spacesFile}} <空间ID> <仓库或工作区ID> --check`，全部用 `--all --check`。脚本只检查工作树规则。
