@@ -29,7 +29,7 @@ export function installManagedTimelineIsolation(ctx, isManaged) {
       ? { reason: '托管会话使用工单执行计划。', info: { name: 'HiveIsolationError', code: 'TIMELINE_DISABLED_FOR_MANAGED' } }
       : undefined)
 
-    // DSH Timeline 0.4.0-rc.1 has no public scoped opt-out for timed reports.
+    // DSH Timeline 0.4.0-rc.1 and rc.2 have no public scoped opt-out for timed reports.
     // Claim only this agent's scope. Keep this internal contract in one place.
     const claim = agent.ctx.on('timeline/installation', installations => { installations.push({ scope }) })
     // Adding/removing the restriction refreshes Timeline's own todo_write mask.

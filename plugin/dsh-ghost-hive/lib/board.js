@@ -11,7 +11,7 @@
 import { collectReadyQueue, partitionReadyQueue } from './ready-queue.js'
 import { recordHasObservedDelivery, recordHasUnknownDelivery, releasesSeat, hasRejectedDelivery } from './scheduler.js'
 import { heldFromExecutions } from './capacity.js'
-import { hasParticipantResourceHold } from './exclusive-resources.js'
+import { hasParticipantResourceHold, RESOURCE_WAIT_KIND } from './exclusive-resources.js'
 import { classifyHivePendingRow } from './inbox/user-pending.js'
 import { COUNT_BASIS, checklistSummaryOf, summarizeParticipation, workRecordsForIssue, nextStepsOf, safeHttpUrl } from './task-detail.js'
 
@@ -133,12 +133,12 @@ function isInternalRework(record, execution, queueEntry) {
   return queueEntry?.lane === 'rework' || queueEntry?.lane === 'blocking-rework'
 }
 
-function suppressionOf(record, execution, queueEntry, status) {
+function suppressionOf(record, execution, queueEntry, status, resourceQueued) {
   if (status === 'closed') return null
   if (record?.hold?.active === true || record?.deferred === true || record?.deferred?.active === true || record?.queue?.deferred === true || execution?.deferred === true || execution?.deferred?.active === true) {
     return { code: 'deferred', detail: nonEmptyText(record?.hold?.reason) ?? nonEmptyText(record?.deferred?.reason) ?? nonEmptyText(record?.queue?.hold) ?? '已明确暂缓' }
   }
-  if (isDeviceQueued(record, execution, queueEntry)) {
+  if (resourceQueued || isDeviceQueued(record, execution, queueEntry)) {
     const dev = nonEmptyText(execution?.deviceQueue?.device) ?? nonEmptyText(record?.deviceQueue?.device)
     return { code: 'device-queue', detail: dev ? `设备排队中：${dev}` : '等待设备排队释放' }
   }
@@ -382,7 +382,15 @@ export function buildBoardSnapshot({ spaces = [], intakes = [], executions = [],
     const stateOf = id => (live ? sessionStates.get(id) ?? null : null)
     const currentState = execution?.sessionId ? stateOf(execution.sessionId) : null
     const active = live ? lineage.filter(entry => { const state = stateOf(entry.sessionId); return state !== null && state.status !== 'idle' }).length : null
-    const suppression = suppressionOf(record, execution, queueEntry, status)
+    const participationEntry = participationFor(participations, record.spaceId, key)
+    const waiting = execution?.safeWait
+    // A participant's automatic wait must not hide a separate question for the user.
+    const resourceQueued = !pendingByKey.get(scopedId)?.length && (
+      (waiting?.kind === RESOURCE_WAIT_KIND && waiting.active === true)
+      || (status !== 'waiting-input' && Array.isArray(participationEntry?.assignments) && participationEntry.assignments.some(a =>
+        a?.status !== 'cancelled' && a?.waitState === 'waiting' && a.resourceWait?.kind === RESOURCE_WAIT_KIND && a.resourceWait.active === true))
+    )
+    const suppression = suppressionOf(record, execution, queueEntry, status, resourceQueued)
     const deferred = suppression?.code === 'deferred' || record?.hold?.active === true || nonEmptyText(record?.queue?.hold) !== null || record?.deferred === true || record?.deferred?.active === true
     const actionable = ACTIONABLE.has(status) && suppression === null
     const review = reviewSummaryOf(reviews, record, key)
@@ -391,7 +399,7 @@ export function buildBoardSnapshot({ spaces = [], intakes = [], executions = [],
     const checklist = checklistSummaryOf(typeof record?.bodyExcerpt === 'string' && record.bodyExcerpt.trim() !== '' ? { excerpt: record.bodyExcerpt, truncated: record.bodyTruncated === true } : null)
     const progress = progressOf(record)
     const scopedWorkRecords = workRecordsForIssue(workRecords, record.spaceId, key)
-    const participation = summarizeParticipation(participationFor(participations, record.spaceId, key), { spaceId: record.spaceId, issueKey: key, execution, sessionStates })
+    const participation = summarizeParticipation(participationEntry, { spaceId: record.spaceId, issueKey: key, execution, sessionStates })
     const nextSteps = nextStepsOf({ workRecords: scopedWorkRecords, participation, blockers: null, review })
     const delivery = boardDeliveryOf(executionPrs, review, record, key)
     const row = {

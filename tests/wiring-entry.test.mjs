@@ -55,6 +55,14 @@ test('role changes refresh defaults and optional groups replace each other', asy
   for (const [next, name] of Object.entries({ manager: 'plan_iteration', owner: 'owner_arrange_tasks', execution: 'register_wait', review: 'submit_review_round', arbitration: 'submit_adjudication' })) {
     role = next
     const count = { manager: 6, owner: 6, execution: 6, review: 5, arbitration: 4 }[role]
+    if (role === 'review') {
+      const picker = source.get('hive_tools', agent)
+      assert.match(picker.description, /Read work records: records/)
+      await picker.execute({ group: 'records' }, { agent })
+      assert.ok(source.get('hive_read_work_records', agent))
+      assert.ok(source.get('hive_submit_review_round', agent))
+      await picker.execute({ group: 'default' }, { agent })
+    }
     assert.equal(source.getAll(agent).length, count)
     const picker = source.get('hive_tools', agent)
     for (const group of picker.parameters.properties.group.enum) {

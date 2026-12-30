@@ -306,6 +306,25 @@ test('userTodos includes only real user-decidable items, never fabricates impact
   assert.equal(row22.review.verdict, 'request-changes')
 })
 
+test('resource queues suppress automatic waits without hiding independent decisions', () => {
+  const wait = { active: true, kind: 'resource', requestId: 'rq', resourceIds: ['android:device'] }
+  const participant = { spaceId: 'space-a', issueKey: `${KEY}#18`, assignments: [
+    { assignmentId: 'a', status: 'active', waitState: 'waiting', resourceWait: wait },
+  ] }
+  const board = (execution, participations = [], pendingItems = []) => buildBoardSnapshot({
+    intakes: [intake()], executions: [heldExecution(execution)], participations, pendingItems, nowMs: NOW,
+  })
+  const queued = board({ status: 'waiting-input', safeWait: wait })
+  assert.equal(queued.todoSummary.suppressed.deviceQueue, 1)
+  assert.equal(queued.userTodos.length, 0)
+  assert.equal(board({}, [participant]).rows[0].suppressionReason, 'device-queue')
+  assert.equal(board({}, [{ ...participant, spaceId: 'other' }]).todoSummary.suppressed.deviceQueue, 0)
+  assert.equal(board({ status: 'waiting-input', safeWait: { ...wait, active: false } }).userTodos.length, 1)
+  assert.equal(board({ status: 'waiting-input' }, [participant]).userTodos.length, 1)
+  const decision = { id: 'ask', spaceId: 'space-a', issueKey: `${KEY}#18`, type: 'business-choice-awaiting-user', question: '发布范围？' }
+  assert.equal(board({}, [participant], [decision]).userTodos.length, 1)
+})
+
 test('userTodos denoises queued, device-queued, internal rework and explicitly deferred items', () => {
   const deviceExec = heldExecution({
     issueKey: `${KEY}#31`, number: 31, sessionId: 'sess-31', status: 'waiting-device',

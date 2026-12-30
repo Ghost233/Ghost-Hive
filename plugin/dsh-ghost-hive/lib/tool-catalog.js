@@ -59,7 +59,7 @@ export function createHiveCatalog(host, roleFor) {
     install() {
       register(defineTool({
         name: 'hive_tools',
-        description: 'Load one optional Hive group next step, replacing the previous group. default resets. Space IDs/progress: status. Takeover/plan: manager. Bind: space. Start reviews: review_admin. Resubmit: followup. PR/merge: pr. Recover records: recovery. Participants: participation. Exclusive resources: resources. No permission changes.',
+        description: 'Load one optional Hive group next step, replacing the previous group. default resets. Space IDs/progress: status. Takeover/plan: manager. Bind: space. Start reviews: review_admin. Resubmit: followup. PR/merge: pr. Read work records: records. Recovery: recovery. Participants: participation. Exclusive resources: resources. No permission changes.',
         parameters: { group: { type: 'string', required: true, enum: Object.keys(groups) } },
         output: {
           schema: { type: 'object', additionalProperties: false, properties: { tools: { type: 'array', required: true, items: { type: 'string' } } } },

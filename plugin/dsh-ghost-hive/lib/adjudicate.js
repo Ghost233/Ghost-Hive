@@ -271,7 +271,7 @@ function checkItemsAgainstLedger({ record, review, conclusion, items }) {
 
 /**
  * Open an independent adjudication for one stopped review. The review must be
- * in adjudication-required (the initial review plus three repair re-reviews all
+ * in adjudication-required (the initial review plus two repair re-reviews all
  * failed); the adjudicator is checked against the Host's session lineage for
  * independence from BOTH original parties.
  */

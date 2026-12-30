@@ -1080,7 +1080,7 @@ function rereviewEvidenceLines(evidence, record, { hasTakeover = false, withdraw
     staleTests.forEach(test => lines.push(`  · 第 ${test.round} 轮 ${test.command}（运行于 ${test.head ?? '未知候选'}）`))
   }
   lines.push(`- 最新测试证据入口：调用 hive_read_review（reviewId="${record.id}"）读取当前候选 ${evidence.to} 的 candidateTestRuns（nativeSeq、commandDigest、exitCode）；旧候选测试不得代替当前验证。`)
-  lines.push(`- 工单工作记录入口：提交前先调用 hive_read_work_records（reference="${record.issueKey}"）只读读回上轮评论（含驳回依据）、计划变更与执行记录；若读取失败或受阻，改以 hive_read_review 与本简报保留的历史为准，如实记录未读回部分（可列入 uncovered），不得伪报或猜测。`)
+  lines.push(`- 工单工作记录入口：若未显示读取工具，先调用 hive_tools(group="records") 加载记录组。提交前先调用 hive_read_work_records（reference="${record.issueKey}"）只读读回上轮评论（含驳回依据）、计划变更与执行记录；若读取失败或受阻，改以 hive_read_review 与本简报保留的历史为准，如实记录未读回部分（可列入 uncovered），不得伪报或猜测。`)
   const touched = scope?.touchedFindings ?? []
   const untouched = scope?.untouchedFindings ?? []
   const describeScoped = item => {
