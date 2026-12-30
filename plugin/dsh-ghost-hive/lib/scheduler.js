@@ -391,6 +391,10 @@ export function openCapacityBackfill({
     // snapshot and held seats keep running until their own lifecycle releases
     // them. planCapacity(0) therefore grants nothing while paused.
     const plan = planCapacity({ capacity: pausedFlag ? 0 : limit, held, candidates })
+    // Preserve global ordering and capacity, but reserve only the ticket the user selected.
+    if (options.preparationIssue !== undefined) {
+      plan.granted = plan.granted.filter(entry => entry.issueKey === options.preparationIssue && !entry.resumePlan)
+    }
     for (const entry of plan.granted) {
       reservations.set(entry.issueKey, {
         leaseId: 'reservation-' + entry.issueKey,

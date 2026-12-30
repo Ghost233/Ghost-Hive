@@ -9,7 +9,7 @@
 // 扰); major/action events carry 原预期/变化/行动/证据 and drive proactive DSH
 // reminders whose delivery state lives in the reminder ledger (never a second
 // task store).
-import { deriveIssueEvents, majorFactsOf, supervisionEvents, REMINDER_LANES } from './events.js'
+import { deriveIssueEvents, preparationFailure, majorFactsOf, supervisionEvents, REMINDER_LANES } from './events.js'
 import { trustedScopeOf, assertRepoSettledScope, assertCompletePlan, planFingerprintOf } from './main-settle.js'
 import { finalCandidateGate } from './final-candidate.js'
 import { allSpaceRepos, repositoryKey } from './multi-repo.js'
@@ -130,6 +130,8 @@ export function projectPendingActions({ intakes = [], executions = [] } = {}) {
     const record = recordByKey.get(String(execution?.issueKey))
     if (!record) continue
     const key = record.repoKey + '#' + record.number
+    const failure = preparationFailure(record, execution)
+    if (failure) items.push({ ...pendingAction(record, execution, { ...failure, type: 'preparation-failed' }), code: failure.code })
     for (const delivery of Array.isArray(execution.deliveries) ? execution.deliveries : []) {
       if (delivery?.status === 'unknown') {
         items.push(pendingAction(record, execution, { id: key + '/delivery/' + delivery.id, at: delivery.requestedAt ?? execution.updatedAt, type: 'delivery-unknown', major: deliveryFacts('delivery-unknown', delivery, execution) }))
@@ -607,6 +609,8 @@ export function buildInboxSnapshot({ intakes = [], executions = [], suggestions 
     pending,
     reminders,
     reminderSummary: summary,
+    dependencies: intakes.filter(row => row.issueState === 'OPEN' && row.startIntent?.requested && !row.startIntent.revoked && row.queue?.ready === false && typeof row.queue.after === 'string' && row.queue.after)
+      .map(row => ({ issueKey: row.repoKey + '#' + row.number, title: row.title, after: row.queue.after })),
     notifications,
     decisionSummary,
   }

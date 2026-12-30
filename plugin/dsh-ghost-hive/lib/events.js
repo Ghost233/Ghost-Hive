@@ -64,6 +64,8 @@ export function materialOf(event) {
   const deliveryThread = 'delivery'
   const seatThread = event.evidence?.slotId ? 'seat:' + event.evidence.slotId : 'seat:unregistered'
   switch (event.type) {
+    case 'preparation-failed':
+      return { thread: 'preparation', category: 'pending', severity: 5, pending: true, code: event.evidence.code, fingerprint: 'preparation:' + event.evidence.code }
     case 'start-requested':
       return { thread: 'authorization', category: 'authorization', severity: 2, pending: false, code: 'start-authorized', fingerprint: 'start-requested' }
     case 'seat-held': {
@@ -103,10 +105,28 @@ function baseEvent(record, type, at, extra = {}) {
   }
 }
 
+// A released preparation seat has no executor to resume. Never retry uncertain deliveries.
+export function preparationFailure(record, execution) {
+  const seat = execution?.seats?.at(-1)
+  if (!record || record.issueState !== 'OPEN' || record.startIntent?.requested !== true || record.startIntent.revoked ||
+      execution?.spaceId !== record.spaceId || execution?.issueKey !== record.repoKey + '#' + record.number ||
+      execution.status !== 'failed' || execution.lastError?.phase !== 'preparation' || execution.autoResendBlocked ||
+      execution.sessionId || execution.originalSessionId || execution.sessions?.length || !Array.isArray(execution.deliveries) || execution.deliveries.length ||
+      seat?.status !== 'released' || seat.releaseReason !== 'preparation-failed' || !seat.id || seat.deliveryId ||
+      execution.seats.some(item => item.status === 'held' || item.deliveryId)) return null
+  const code = execution.lastError.code
+  return { id: execution.issueKey + '/preparation/' + seat.id, at: seat.releasedAt,
+    code: /^[A-Z][A-Z0-9_]{1,63}$/.test(code) ? code : 'PREPARATION_FAILED' }
+}
+
 function executionEvents(record, execution) {
   const events = []
   if (!execution) return events
   const key = record.repoKey + '#' + record.number
+  const failure = preparationFailure(record, execution)
+  if (failure) events.push(baseEvent(record, 'preparation-failed', failure.at, {
+    id: failure.id, lane: 'major', evidence: { code: failure.code },
+  }))
   const hasReceipt = Array.isArray(execution.deliveries) && execution.deliveries.length > 0
   const deliveryById = new Map((execution.deliveries ?? []).map(delivery => [delivery.id, delivery]))
   for (const seat of execution.seats ?? []) {
@@ -237,6 +257,8 @@ export function majorFactsOf(event) {
   if (event.lane !== 'major' && event.lane !== 'action') return null
   const at = event.at ?? '未知时间'
   switch (event.type) {
+    case 'preparation-failed':
+      return { expectation: '准备执行工作树', change: '开工准备失败，未派发', action: '排除阻塞后在收件箱重新检查并继续', evidence: [event.evidence.code] }
     case 'start-requested':
       return {
         expectation: '工单已接管，等待正式开工授权',

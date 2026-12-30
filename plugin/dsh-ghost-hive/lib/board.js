@@ -8,6 +8,7 @@
 // reports null/unknown and the UI shows 未知 — never a fabricated number or
 // percentage. A released seat proves a round settled, NOT issue completion, so it
 // never feeds 今日完成.
+import { preparationFailure } from './events.js'
 import { collectReadyQueue, partitionReadyQueue } from './ready-queue.js'
 import { recordHasObservedDelivery, recordHasUnknownDelivery, releasesSeat, hasRejectedDelivery } from './scheduler.js'
 import { heldFromExecutions } from './capacity.js'
@@ -63,6 +64,7 @@ function deriveStatus(record, execution, sources) {
     return 'running'
   }
   if (execution) {
+    if (preparationFailure(record, execution)) return 'blocked'
     if (recordHasObservedDelivery(execution)) return 'settled'
     if (execution.autoResendBlocked === true || hasRejectedDelivery(execution) || recordHasUnknownDelivery(execution)) return 'blocked'
     if (releasesSeat(execution)) return 'settled'
@@ -267,6 +269,12 @@ function todoFromEvidence(record, execution, status, pendingMatches) {
       sessionId: nonEmptyText(item.sessionId) ?? execution?.sessionId ?? null,
     }
   }
+  const failure = preparationFailure(record, execution)
+  if (failure) return {
+    classification: 'user-question', source: 'preparation-failed', pendingId: failure.id,
+    reason: '开工准备失败 · ' + failure.code, impact: '尚未派发执行',
+    recommendation: '排除阻塞后，前往收件箱重新检查并继续', sessionId: null,
+  }
   if (status === 'waiting-input') {
     return {
       classification: 'user-question',
@@ -418,7 +426,7 @@ export function buildBoardSnapshot({ spaces = [], intakes = [], executions = [],
       url: record.url,
       issueState: record.issueState ?? null,
       status,
-      currentWork: currentWorkOf(status, execution, queueEntry),
+      currentWork: preparationFailure(record, execution) ? { code: 'preparation-failed', reason: execution.lastError.code } : currentWorkOf(status, execution, queueEntry),
       progress,
       document: {
         checklist,
