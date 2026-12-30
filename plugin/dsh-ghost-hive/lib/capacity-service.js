@@ -39,6 +39,7 @@ import { createMessageChannel } from './messages/channel.js'
 import { resolveStandaloneBinding, assertStandaloneScene, assertStandaloneSceneSync } from './standalone/scene.js'
 import { assertTargetMatches, isNoWorktreeExecution, normalizeVerificationTarget, resolveNoWorktreeWorkspace } from './no-worktree.js'
 import { verifyCandidateStateForRecovery } from './candidate-artifact.js'
+import { createManagerDispatchFollowup } from './manager-dispatch-followup.js'
 
 export function nativeDispatchBlock(state) {
   if (!state || typeof state.running !== 'boolean' || !Array.isArray(state.queue)) return 'session-unrecoverable'
@@ -316,6 +317,9 @@ export function createCapacityService(ctx, deps, config = {}) {
   // Absent in legacy fixtures => dispatch behavior is unchanged. It gates NEW
   // starts only; automatic resume rounds keep their original authorization.
   const startAuthorization = config.startAuthorization ?? null
+  const managerHandoverStore = deps.managerHandoverStore ?? config.managerHandoverStore ?? null
+  const recoverManagerOwnership = typeof config.recoverManagerOwnership === 'function' ? config.recoverManagerOwnership : null
+  const dispatchFailureMeta = new Map()
   // Resolve the CURRENT persisted space lifecycle on demand so start preparation
   // and the scheduler share the same fresh pause/archive/unbind view.
   const resolveSpaceLifecycle = typeof config.capacitySpaceLifecycle === 'function'
@@ -819,6 +823,7 @@ export function createCapacityService(ctx, deps, config = {}) {
       if (!gateOpen()) {
         const error = new Error('Hive 已停用，取消本轮新开工')
         error.code = 'START_AUTHORIZATION_BLOCKED'
+        error.reason = 'hive-disabled'
         throw error
       }
       const fresh = freshIntakeOf(intake)
@@ -826,12 +831,14 @@ export function createCapacityService(ctx, deps, config = {}) {
       if (stopped) {
         const error = new Error('工单已停止或撤销，不能开始：' + stopped)
         error.code = 'START_AUTHORIZATION_BLOCKED'
+        error.reason = stopped
         throw error
       }
       const pausedSpace = pausedSpaceReason(fresh.spaceId)
       if (pausedSpace) {
         const error = new Error(pausedSpace + '，取消本轮新开工')
         error.code = 'START_AUTHORIZATION_BLOCKED'
+        error.reason = 'space-paused'
         throw error
       }
       if (fresh.id !== intake.id) throw new Error('原工单接管登记已失效。')
@@ -844,6 +851,7 @@ export function createCapacityService(ctx, deps, config = {}) {
       if (!startVerdict || startVerdict.effect !== 'allow') {
         const error = new Error('开工授权未放行：' + String(startVerdict?.reason ?? 'not-evaluated'))
         error.code = 'START_AUTHORIZATION_BLOCKED'
+        error.reason = startVerdict?.reason ?? 'not-evaluated'
         error.authorization = startVerdict ?? null
         throw error
       }
@@ -1098,6 +1106,13 @@ export function createCapacityService(ctx, deps, config = {}) {
       if (!fresh) return { proceed: false, reason: '工单在准备期间已移除，取消本轮新开工', evidence: { stopReason: 'intake-missing' } }
       const latest = await startAuthorization.recheck(fresh)
       if (!latest || latest.effect !== 'allow') {
+        if (deliveryId) {
+          dispatchFailureMeta.set(deliveryId, {
+            ...(dispatchFailureMeta.get(deliveryId) ?? {}),
+            spaceId: fresh.spaceId ?? space?.id ?? null,
+            vetoAuthorization: latest ?? null,
+          })
+        }
         return { proceed: false, reason: '开工授权复核未通过：' + String(latest?.reason ?? 'not-evaluated'), evidence: { authorization: latest ?? null } }
       }
       const postStop = startStopReason(freshIntakeOf(fresh))
@@ -1295,6 +1310,7 @@ export function createCapacityService(ctx, deps, config = {}) {
         try { getSvc('logger')?.warn?.(`dsh-ghost-hive: confirmation skip consumption failed: ${String(error?.message ?? error)}`) } catch { /* logger optional */ }
       }
     }
+    if (deliveryId) dispatchFailureMeta.delete(deliveryId)
     return record
   }
 
@@ -1347,7 +1363,22 @@ export function createCapacityService(ctx, deps, config = {}) {
     spaceLifecycle: resolveSpaceLifecycle,
     resumeOf,
     answerOf: typeof config.capacityAnswerOverride === 'function' ? config.capacityAnswerOverride : (answerContinuation ? (entry, intake, execution) => answerContinuation.planFor({ entry, intake, execution }) : null),
-    dispatch: typeof config.capacityDispatchOverride === 'function' ? config.capacityDispatchOverride : dispatchDefault,
+    dispatch: typeof config.capacityDispatchOverride === 'function' ? config.capacityDispatchOverride : args => dispatchDefault(args).catch(error => {
+      if (args?.deliveryId) {
+        const prior = dispatchFailureMeta.get(args.deliveryId) ?? {}
+        const existingExec = executionStore?.getByIssue?.(args.intake.repoKey, args.intake.number) ?? null
+        dispatchFailureMeta.set(args.deliveryId, {
+          ...prior,
+          spaceId: args.intake?.spaceId ?? args.space?.id ?? prior.spaceId ?? null,
+          code: error?.code ?? prior.code ?? null,
+          reason: error?.reason ?? error?.authorization?.reason ?? prior.reason ?? null,
+          authorization: error?.authorization ?? prior.authorization ?? null,
+          attemptRound: Array.isArray(existingExec?.deliveries) ? existingExec.deliveries.length : 0,
+          error: String(error?.message ?? error),
+        })
+      }
+      throw error
+    }),
     verifiedProviders: providerVerifier,
     confirmationOf,
     startAuthorizationOf,
@@ -1423,6 +1454,19 @@ export function createCapacityService(ctx, deps, config = {}) {
   }
 
   const managedSessions = new Set()
+  const dispatchFollowup = createManagerDispatchFollowup({
+    store: deps.store ?? null,
+    intakeStore,
+    executionStore,
+    managerHandoverStore,
+    recoverManagerOwnership,
+    getSvc,
+    nativeServices,
+    gateOpen,
+    isPaused: () => Boolean(settings?.paused() || capacityBackfill.paused),
+    recordSpaceActive,
+    logger: getSvc('logger'),
+  })
   let listenerInstalled = false
   let syncing = false
   let disposed = false
@@ -1453,6 +1497,9 @@ export function createCapacityService(ctx, deps, config = {}) {
     }
     const { pending, ...summary } = capacityBackfill.start()
     noteStarted(pending)
+    if (!settings?.paused() && !capacityBackfill.paused && gateOpen() && !disposed) {
+      dispatchFollowup.processSkipped(summary.skipped)
+    }
     if (startAuthorization && summary.skipped?.some(item => item.reason === 'authorization-pending' && item.detail === 'not-evaluated')) {
       // Warm decisions for a new candidate/source/policy revision outside the
       // synchronous reservation path. Settings preview never reaches here.
@@ -1744,10 +1791,11 @@ export function createCapacityService(ctx, deps, config = {}) {
   function noteStarted(pending) {
     for (const promise of pending) {
       promise.then(async item => {
+        const meta = item?.deliveryId ? (dispatchFailureMeta.get(item.deliveryId) ?? null) : null
+        if (item?.deliveryId) dispatchFailureMeta.delete(item.deliveryId)
+        dispatchFollowup.processResult(item, meta)
         if (!item?.ok || typeof item.sessionId !== 'string') return
-        // An explicitly rejected/unknown delivery was never admitted: clearing
-        // its seat is not evidence of a completed round and must not trigger an
-        // immediate automatic retry loop while the session is unavailable.
+        // A refused or uncertain delivery must not trigger another immediate attempt.
         if (item.deliveryStatus === 'rejected' || item.deliveryStatus === 'unknown') return
         // A fast round may already have settled before dispatch returns its session ID.
         if (item.seat === 'released') {
@@ -2612,6 +2660,9 @@ export function createCapacityService(ctx, deps, config = {}) {
       if (!gateOpen()) { block('capacity-answer'); return { granted: [], results: [], skipped: [{ reason: 'hive-disabled' }], handled: true } }
       const { pending, ...summary } = capacityBackfill.start({ answerOnlyDecisionId: decisionId })
       noteStarted(pending)
+      if (!settings?.paused() && !capacityBackfill.paused && gateOpen() && !disposed) {
+        dispatchFollowup.processSkipped(summary.skipped)
+      }
       const results = await Promise.all(pending)
       return { ...summary, results, handled: true }
     },
@@ -2882,6 +2933,8 @@ export function createCapacityService(ctx, deps, config = {}) {
       authorizationNudgeTimer = null
       if (authorizationStopTimer !== null) clearTimeout(authorizationStopTimer)
       authorizationStopTimer = null
+      dispatchFollowup.dispose()
+      dispatchFailureMeta.clear()
       if (ownsMessageChannel) messageChannel.dispose?.()
     }, 'dsh-ghost-hive.capacity-settle-timer')
   }

@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { analyzeManagerInstruction, extractManagerReferences, extractReferences, parseIssueReference, IssueIntakeError } from './github-issue.js'
+import { analyzeManagerInstruction, extractManagerReferences, extractReferences, parseIssueReference, IssueIntakeError, MANAGER_FOLLOWUP } from './github-issue.js'
 
 // The caller supplies no authority. Only native user words or the last visible,
 // completed Hive proposal can supply the set and order of issue identities.
@@ -13,6 +13,7 @@ function previousProposal(events, evidence, space) {
   // The Host can inject the role briefing before the real user on the first turn.
   const user = last.findLastIndex(e => e.type === 'user/message' && e.data?.source?.kind === 'user')
   if (user < 0 || last.slice(user + 1).some(e => e.type === 'user/message' && !e.data?.content?.[0]?.text?.startsWith('<'))) return null
+  if (last[user].data.content?.some(block => MANAGER_FOLLOWUP.test(block.text))) return null
   const displayed = last.findLast(e => e.type === 'assistant/message')?.data?.message?.content ?? []
   const text = displayed.filter(b => b.type === 'text').map(b => b.text).join('\n')
   const shown = extractReferences(text)

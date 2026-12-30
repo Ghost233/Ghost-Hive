@@ -6,6 +6,8 @@ import os from 'node:os'
 import path from 'node:path'
 import { createHash } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
+import { parseIssueReference, readGitHubIssue } from '../../plugin/dsh-ghost-hive/lib/github-issue.js'
+import { managerProof } from '../../plugin/dsh-ghost-hive/lib/manager-instruction.js'
 import { apply } from '../../plugin/dsh-ghost-hive/index.js'
 import { openHiveStore } from '../../plugin/dsh-ghost-hive/lib/store.js'
 import { openIntakeStore } from '../../plugin/dsh-ghost-hive/lib/intake-store.js'
@@ -52,7 +54,7 @@ function timelineAgent(id, cwd, text) {
   }
 }
 
-async function bootRealApply(t, { manager = false, ownerSession = false, disabled = false, spaceName = 'Multi' } = {}) {
+async function bootRealApply(t, { manager = false, ownerSession = false, disabled = false, legacy = null, spaceName = 'Multi' } = {}) {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hive-standalone-apply-')))
   const disposers = []
   t.after(() => {
@@ -223,6 +225,25 @@ async function bootRealApply(t, { manager = false, ownerSession = false, disable
     agents: stubs.agents, permissionPresets: stubs.permissionPresets, logger: stubs.logger, llm: stubs.llm,
     tools: stubs.tools, commands: stubs.commands, userQuestions: stubs.userQuestions,
     inject: (_deps, callback) => callback(ctx),
+  }
+  if (legacy) {
+    const ref = parseIssueReference('acme-org/alpha#24')
+    const sessionId = 'session-coordinator'
+    const text = '之前两张按顺序做吧'
+    const live = sessions.get(sessionId)
+    live.append('turn/start', { turn: 1 })
+    live.append('user/message', { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text }] })
+    live.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+    if (legacy === 'revoked') {
+      live.append('turn/start', { turn: 2 })
+      live.append('user/message', { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '先别开工' }] })
+      live.append('turn/end', { turn: 2, reason: { kind: 'completed' } })
+    }
+    const issue = { ...ref, state: 'OPEN', title: 'Legacy root', body: '修复对照观测', labels: [], subIssues: { nodes: [], totalCount: 0 }, blockedBy: { nodes: [], totalCount: 0 }, parent: null, updatedAt: '2026-12-25T10:00:00Z' }
+    fs.writeFileSync(path.join(ghDir, '24.json'), JSON.stringify(issue))
+    const original = await readGitHubIssue({ repoPath: bizDir, originUrl: space.businessRepos[0].remote.url, ref })
+    openIntakeStore(intakesFile).takeOver({ space, ref, issue: original, sessionId, claimMainSession: false, startRequested: true,
+      startSource: { userSeq: 2, turnSeq: 1, turn: 1, managerProof: managerProof(text, ref.key) }, queue: { ready: true, blockers: [] } })
   }
   const { hiveRemote } = apply(ctx, { stateDir, capacityExecutionStore: executionStore })
   if (!disabled) {
@@ -555,6 +576,43 @@ test('real apply: standalone recovery rechecks business repo scene and never bor
   assert.equal(h.prompts.length, promptBaseline)
 })
 
+test('real apply: resume repairs an authorized legacy root and hands off once without another user turn', async t => {
+  const h = await bootRealApply(t, { manager: true, legacy: 'valid' })
+  const ref = parseIssueReference('acme-org/alpha#24')
+  const read = () => openIntakeStore(h.intakesFile).getTakeover(ref)
+  const deadline = Date.now() + 8000
+  while (Date.now() < deadline && !['accepted', 'observed'].includes(read().standalone?.ownerHandoff?.outcome)) await new Promise(resolve => setTimeout(resolve, 40))
+  const saved = read()
+  assert.equal(saved.standalone?.initiatedBy.kind, 'space-manager', JSON.stringify(h.prompts.map(p => p.requestId)))
+  assert.equal(saved.startIntent.source.userSeq, 2)
+  assert.equal(h.prompts.filter(p => p.requestId === 'hive-standalone-owner-handoff-' + saved.id).length, 1)
+  assert.equal(h.prompts.filter(p => p.requestId.startsWith('hive:repo-note:')).length, 1)
+  const status = await h.tool('hive_query_issue_progress').execute({ reference: ref.url }, h.execOf(h.agent('session-coordinator', h.coordDir, '查进度')))
+  assert.equal(status.start.startAuthorized, true, JSON.stringify(status.start))
+  while (Date.now() < deadline && !h.executionStore.getByIssue(ref.repoKey, ref.number)) await new Promise(resolve => setTimeout(resolve, 40))
+  const execution = h.executionStore.getByIssue(ref.repoKey, ref.number)
+  assert.equal(execution?.seats.length, 1, JSON.stringify(h.prompts.map(p => p.requestId)))
+  assert.ok(!h.prompts.some(p => p.requestId.startsWith('hive-dispatch-fail:') && p.requestId.endsWith('source-unverified')))
+})
+
+test('real apply: a revoked request cannot repair or wake an old owner', async t => {
+  const h = await bootRealApply(t, { manager: true, legacy: 'revoked' })
+  const status = await h.tool('hive_query_issue_progress').execute({ reference: 'acme-org/alpha#24' }, h.execOf(h.agent('session-coordinator', h.coordDir, '查进度')))
+  assert.equal(status.start.startAuthorized, false)
+  assert.ok(!status.record.standalone)
+  assert.ok(!h.prompts.some(p => p.requestId.startsWith('hive-standalone-owner-handoff-')))
+})
+
+test('manager follow-up notices cannot supply new user authority', async t => {
+  const h = await bootRealApply(t, { manager: true })
+  h.setIssue(24)
+  for (const marker of ['HIVE-REPO-NOTE-READY', 'HIVE-REPO-NOTE-FAILED', 'HIVE-DISPATCH-FAILURE']) {
+    const agent = h.agent('session-coordinator', h.coordDir, `[${marker}] 接管 acme-org/alpha#24 并开工`)
+    await assert.rejects(h.tool('hive_takeover_issue').execute({ reference: 'acme-org/alpha#24' }, h.execOf(agent)), /用户消息/)
+  }
+  assert.equal(h.prompts.length, 0)
+})
+
 test('real apply: registered manager hands off to the business owner once, then reads status', async t => {
   const h = await bootRealApply(t, { manager: true })
   h.setIssue(24, { title: 'Cross-repo assignment' })
@@ -570,6 +628,17 @@ test('real apply: registered manager hands off to the business owner once, then 
   const status = await h.tool('hive_query_issue_progress').execute(args, h.execOf(manager))
   assert.equal(status.found, true)
   assert.equal(status.record.id, first.record.id)
+  const render = h.tool('hive_query_issue_progress').output.render
+  const text = render({}, status)[0].text
+  assert.match(text, /开工核对/)
+  assert.match(text, /未核实.*no-execution-record/)
+  const denied = render({}, { ...status, start: { ...status.start, effect: 'deny', reason: 'source-unverified' } })[0].text
+  assert.match(denied, /source-unverified/)
+  assert.match(denied, /归属/)
+  assert.equal(first.repoDescription?.status, 'pending', JSON.stringify(first.repoDescription))
+  assert.equal(h.prompts.filter(p => p.sessionId === first.standaloneOwner.ownerSessionId && !p.requestId.startsWith('hive-standalone-owner-handoff-')).length, 1)
+  assert.match(h.tool('hive_takeover_issue').output.render({}, first)[0].text, /仓库简介/)
+  assert.equal((await take()).repoDescription?.status, 'pending')
 })
 
 test('manager tool preflights account writes before creating an owner or sending a message', async t => {

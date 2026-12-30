@@ -5,7 +5,7 @@
 // rediscovered after the bound turn was superseded or revoked.
 import { managerProof } from '../manager-instruction.js'
 import { createHash } from 'node:crypto'
-import { analyzeUserInstruction, extractReferences, hasImmediateStartIntent } from '../github-issue.js'
+import { analyzeUserInstruction, extractReferences, hasImmediateStartIntent, MANAGER_FOLLOWUP } from '../github-issue.js'
 import { summarizeUserTurns } from '../resume-guidance.js'
 import { repositoryKey } from '../multi-repo.js'
 
@@ -172,7 +172,7 @@ function turnAuthorizes(record, turn) {
 function boundTurnOf(record, turns) {
   const source = record?.startIntent?.source
   if (!source || typeof source !== 'object' || !Number.isSafeInteger(source.userSeq)) return { bound: null, reason: 'source-unbound' }
-  const bound = turns.find(turn => turn.kind === 'user' && turn.userSeq === source.userSeq
+  const bound = turns.find(turn => turn.kind === 'user' && !MANAGER_FOLLOWUP.test(turn.text) && turn.userSeq === source.userSeq
     && (source.turnSeq === null || source.turnSeq === undefined || turn.seq === source.turnSeq)
     && (source.turn === null || source.turn === undefined || turn.turn === source.turn))
   return bound ? { bound, reason: null } : { bound: null, reason: 'source-unverified' }
@@ -212,7 +212,7 @@ export async function verifyStartSource(record, { readEvents } = {}) {
   const boundIndex = turns.indexOf(bound)
   for (let index = boundIndex + 1; index < turns.length; index++) {
     const turn = turns[index]
-    if (turn.kind !== 'user' || turn.userSeq === null) continue
+    if (turn.kind !== 'user' || turn.userSeq === null || MANAGER_FOLLOWUP.test(turn.text)) continue
     const text = String(turn.text ?? '')
     const mentions = mentionsTarget(record, text)
     const refs = issueRefsIn(text)
@@ -275,7 +275,7 @@ export async function verifyBatchStartSource(record, { readEvents, getPlanHandof
   try { events = await readEvents(sessionId) } catch { return { ok: false, pending: true, reason: 'source-unreadable', fingerprint: null, evidence: null } }
   if (!Array.isArray(events)) return { ok: false, pending: true, reason: 'source-unreadable', fingerprint: null, evidence: null }
   const turns = summarizeUserTurns(events, [], { includeOpen: true })
-  const bound = turns.find(turn => turn.kind === 'user' && turn.userSeq === source.userSeq
+  const bound = turns.find(turn => turn.kind === 'user' && !MANAGER_FOLLOWUP.test(turn.text) && turn.userSeq === source.userSeq
     && (source.turnSeq === null || source.turnSeq === undefined || turn.seq === source.turnSeq)
     && (source.turn === null || source.turn === undefined || turn.turn === source.turn))
   if (!bound) return { ok: false, pending: false, reason: 'source-unverified', fingerprint: null, evidence: { sessionId, target, binding: source } }
@@ -296,7 +296,7 @@ export async function verifyBatchStartSource(record, { readEvents, getPlanHandof
   const boundIndex = turns.indexOf(bound)
   for (let index = boundIndex + 1; index < turns.length; index++) {
     const turn = turns[index]
-    if (turn.kind !== 'user' || turn.userSeq === null) continue
+    if (turn.kind !== 'user' || turn.userSeq === null || MANAGER_FOLLOWUP.test(turn.text)) continue
     const text = String(turn.text ?? '')
     const mentions = mentionsTarget(record, text)
     const refs = issueRefsIn(text)
