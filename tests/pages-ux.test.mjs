@@ -256,14 +256,19 @@ test('InboxPage search, unread-only, batch expand/collapse signal and TimelineCa
   assert.equal(states[3], 'all', 'clear resets lane back to all')
 
   const tlStates = []
-  const tl = inbox.timelines[1]
+  const tl = inbox.timelines[0]
   const tcProps = { t: tKey, timeline: tl, entries: tl.entries, onLocate: () => {}, onMarkRead: () => {}, onDecide: () => {}, onRead: () => {}, onDiscuss: () => {}, onOpenSession: () => {} }
-  const first = runWithStates(tlStates, () => TimelineCard({ ...tcProps, toggleSignal: { expand: true, seq: 1 } }))
-  assert.equal(first.tree && allBy(first.tree, n => n.type === 'details')[0].props.open, false, 'initial open false before effect runs')
-  first.effects[1].fn()
-  assert.equal(tlStates[0], true, 'expand signal effect opens card')
-  const opened = allBy(runWithStates(tlStates, () => TimelineCard({ ...tcProps, toggleSignal: { expand: true, seq: 1 } })).tree, n => n.type === 'details')[0]
-  assert.equal(opened.props.open, true)
+  const renderCard = toggleSignal => {
+    const view = runWithStates(tlStates, () => TimelineCard({ ...tcProps, toggleSignal }))
+    for (const effect of view.effects) effect.fn()
+    return allBy(view.tree, n => n.type === 'details')[0].props.open
+  }
+  assert.equal(renderCard(null), false, 'history starts collapsed')
+  assert.equal(renderCard(null), false, 'unread status does not expand history')
+  renderCard({ expand: true, seq: 1 })
+  assert.equal(renderCard(null), true, 'explicit expand opens history')
+  renderCard({ expand: false, seq: 2 })
+  assert.equal(renderCard(null), false, 'explicit collapse closes history')
 })
 
 test('InspectionHistoryPage target filters, history link, dirty hint and narrow scope classes', () => {
