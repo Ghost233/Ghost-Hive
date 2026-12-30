@@ -654,6 +654,8 @@ export function analyzeRecoveryInstruction(text, ref) {
   return { kind: 'recovery', reason: null, action, references, errorBasis }
 }
 /** Read the latest real user message belonging to the current turn only (never across an earlier turn boundary). */
+export const MANAGER_FOLLOWUP = /^\s*\[HIVE-(?:REPO-NOTE-(?:READY|FAILED)|DISPATCH-FAILURE)\]/
+
 export async function readCurrentTurnUserEvidence(agent, { requireOpen = false, includeTime = false } = {}) {
   const events = await agent?.session?.readEvents?.() ?? []
   for (let index = events.length - 1; index >= 0; index--) {
@@ -667,8 +669,10 @@ export async function readCurrentTurnUserEvidence(agent, { requireOpen = false, 
         for (let before = index - 1; before >= 0; before--) {
           if (events[before]?.type === 'turn/start') { turnStart = events[before]; break }
         }
+        const text = (message.content ?? []).filter(block => block?.type === 'text').map(block => block.text).join('\n')
+        if (MANAGER_FOLLOWUP.test(text)) break
         return {
-          text: (message.content ?? []).filter(block => block?.type === 'text').map(block => block.text).join('\n'),
+          text,
           ...(includeTime ? { time: event.time } : {}),
           userSeq: Number.isSafeInteger(event.seq) ? event.seq : null,
           turnSeq: Number.isSafeInteger(turnStart?.seq) ? turnStart.seq : null,

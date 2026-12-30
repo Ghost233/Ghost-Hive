@@ -4,6 +4,8 @@ import path from 'node:path'
 import { allSpaceRepos, displayRepository, repositoryKey, resolveRepository } from '../multi-repo.js'
 import { matchesBinding } from '../workspace.js'
 import { spaceLifecycleOf } from '../store.js'
+import { redactSensitiveText } from '../redact.js'
+import { attemptWakeDelivery, resolveSpaceManagerTarget } from '../reminders.js'
 import { openRepoDescriptionStore } from './store.js'
 import { validateRepositoryDescription, normalizeRepositoryDescription, RepoDescriptionError, REPO_DESCRIPTION_LIMITS } from './description.js'
 import { buildRepoNotePrompt, parseRepoNotes, REPO_NOTE_MARKER } from '../owner/repo-note.js'
@@ -55,7 +57,7 @@ function baseView(space, repo) {
  * queues one marked request, and persists the owner's reply as the authoritative note.
  */
 export function createRepoDescriptionService({
-  ctx, store, stateDir, consult,
+  ctx, store, stateDir, consult, managerHandoverStore = null, intakeStore = null,
   assertCoordinator = null, canAct = null, storePath = null, authorizeRead = null,
   now = () => Date.now(), readVersion = readRepoVersion, intervalMinutes = DEFAULT_REPO_CHECK_INTERVAL_MINUTES,
   checksPath = null,
@@ -101,6 +103,47 @@ export function createRepoDescriptionService({
   }
   const locks = new Map()
   let epoch = 0
+  let disposed = false
+
+  function mergeIssueKey(existingKeys, issueKey) {
+    const list = Array.isArray(existingKeys) ? existingKeys.filter(item => typeof item === 'string' && item !== '') : []
+    const key = typeof issueKey === 'string' ? issueKey.trim() : ''
+    if (!key || list.includes(key)) return { issueKeys: list, added: false }
+    return { issueKeys: [...list, key], added: true }
+  }
+
+  function resolveActiveManagerTarget(pending) {
+    if (disposed) return null
+    const space = store.getSpace(pending.spaceId)
+    if (!space || spaceLifecycleOf(space) !== 'active') return null
+    if (typeof canAct === 'function' && canAct(space.id) !== true) return null
+    if (!allSpaceRepos(space).some(repo => repositoryKey(repo) === pending.repositoryKey)) return null
+    const target = resolveSpaceManagerTarget({ spaceId: space.id, store, managerHandoverStore, workspaceRegistry: ctx.workspaceRegistry,
+      intakes: intakeStore?.listTakeovers?.().filter(record => !record.standalone) ?? [] })
+    if (!target.ok || target.sessionId === pending.ownerSessionId) return null
+    return target
+  }
+
+  function notifyManager(pending, { status, saved = null, reason = null } = {}) {
+    if (pending?.notifyManager !== true) return
+    const target = resolveActiveManagerTarget(pending)
+    if (!target) return
+    const opEpoch = epoch
+    const requestId = `hive:repo-note-notify:${pending.requestId}:${status}`
+    const repoLabel = pending.repoName ?? pending.repositoryKey ?? pending.workspaceId
+    const issueLabel = Array.isArray(pending.issueKeys) && pending.issueKeys.length > 0 ? pending.issueKeys.join('、') : '未指定'
+    const text = status === 'ready'
+      ? `[HIVE-REPO-NOTE-READY] 仓库「${repoLabel}」说明已就绪（r${saved?.revision ?? 1}），关联工单：${issueLabel}。简介：${saved?.description?.summary ?? ''}。请调用 hive_read_project_map 继续原交办。（系统通知，非用户新授权）`
+      : `[HIVE-REPO-NOTE-FAILED] 仓库「${repoLabel}」说明生成失败，关联工单：${issueLabel}。原因：${reason ?? '未知'}。已停止自动重试。（系统通知，非用户新授权）`
+    Promise.resolve().then(() => attemptWakeDelivery({
+      sessionId: target.sessionId,
+      requestId,
+      text: redactSensitiveText(text),
+      sessionController: ctx.sessionController,
+      canSend: () => opEpoch === epoch && resolveActiveManagerTarget(pending)?.sessionId === target.sessionId,
+      targetLabel: 'space manager session',
+    })).catch(() => {})
+  }
 
   function authorizeProjectRead(space, agent) {
     if (typeof authorizeRead !== 'function') {
@@ -241,7 +284,8 @@ export function createRepoDescriptionService({
     return run.finally(() => { if (locks.get(key) === settled) locks.delete(key) })
   }
 
-  function failPending(pending, reason) {
+  function failPending(pending, reason, { notify = true } = {}) {
+    reason = redactSensitiveText(reason)
     // Only the still-current pending request may settle. A late completion
     // from an older request must never clear or overwrite a newer attempt or
     // an already-saved valid version.
@@ -271,6 +315,7 @@ export function createRepoDescriptionService({
           toVersion: pending.toVersion ?? null,
         },
       })
+      if (notify) notifyManager(current, { status: 'failed', reason })
       return true
     }
     descriptions.markFailed({
@@ -281,12 +326,13 @@ export function createRepoDescriptionService({
       workspacePath: pending.workspacePath,
       devBranch: pending.devBranch,
       reason,
-      kind: 'manual',
+      kind: pending.kind ?? 'manual',
       requestId: pending.requestId,
       refresh: pending.refresh === true,
       ownerId: pending.ownerId,
       ownerSessionId: pending.ownerSessionId,
     })
+    if (notify) notifyManager(current, { status: 'failed', reason })
     return true
   }
 
@@ -335,7 +381,7 @@ export function createRepoDescriptionService({
     // still binding the captured request-time version, never the reply HEAD.
     const firstPollAfterInitial = pending.check !== true && pending.refresh !== true && (pending.baseRevision ?? 0) === 0
     descriptions.clearPending(pending.spaceId, pending.repositoryKey)
-    descriptions.saveRecord({
+    const saved = descriptions.saveRecord({
       spaceId: pending.spaceId,
       repositoryKey: pending.repositoryKey,
       workspaceId: pending.workspaceId,
@@ -356,6 +402,7 @@ export function createRepoDescriptionService({
         generatedAt: timestamp,
       },
     })
+    notifyManager(current, { status: 'ready', saved })
     return true
   }
 
@@ -399,7 +446,8 @@ export function createRepoDescriptionService({
     unregister = register()
   }
 
-  async function generateRepositoryDescription({ spaceId, repository, fromSessionId, fromLabel = null, refresh = false, check = false, fromVersion = null, toVersion = null, scheduled = false, bindingInit = false } = {}) {
+  async function generateRepositoryDescription({ spaceId, repository, fromSessionId, fromLabel = null, refresh = false, check = false, fromVersion = null, toVersion = null, scheduled = false, bindingInit = false }, issueKey = null) {
+    const shouldNotify = issueKey !== null
     const explicitRefresh = refresh === true
     const versionCheck = check === true
     const opEpoch = epoch
@@ -435,10 +483,15 @@ export function createRepoDescriptionService({
           ownerId: currentRepo.owner.id,
           ownerSessionId: currentRepo.owner.sessionId,
           createdSession: false,
+          ...(shouldNotify ? { summary: existing.description.summary, revision: existing.revision ?? 0 } : {}),
         }
       }
       const pending = descriptions.getPending(space.id, key)
       if (pending) {
+        const merged = shouldNotify ? mergeIssueKey(pending.issueKeys, issueKey) : { issueKeys: pending.issueKeys, added: false }
+        if (shouldNotify && (pending.notifyManager !== true || merged.added)) {
+          descriptions.setPending({ ...pending, notifyManager: true, issueKeys: merged.issueKeys })
+        }
         return {
           ...baseView(space, currentRepo),
           status: 'pending',
@@ -452,6 +505,24 @@ export function createRepoDescriptionService({
           requestId: pending.requestId,
           ownerId: currentRepo.owner.id,
           ownerSessionId: pending.ownerSessionId,
+          createdSession: false,
+        }
+      }
+      if (shouldNotify && existing?.failure) {
+        return {
+          ...baseView(space, currentRepo),
+          status: 'failed',
+          reused: false,
+          created: false,
+          duplicate: true,
+          delivered: false,
+          failed: true,
+          retrySuppressed: true,
+          failure: existing.failure,
+          reason: existing.failure.reason,
+          requestId: existing.failure.requestId ?? null,
+          ownerId: currentRepo.owner.id,
+          ownerSessionId: currentRepo.owner.sessionId ?? null,
           createdSession: false,
         }
       }
@@ -507,6 +578,7 @@ export function createRepoDescriptionService({
         ownerSessionId: owner.ownerSessionId,
         fromSessionId: fromSessionId ?? null,
         fromLabel: bindingInit ? 'binding' : (typeof fromLabel === 'string' && fromLabel.trim() ? fromLabel.trim() : null),
+        ...(shouldNotify ? { kind: 'issue-handoff' } : {}),
         refresh: explicitRefresh,
         check: versionCheck,
         fromVersion: versionCheck ? fromVersion : null,
@@ -516,6 +588,7 @@ export function createRepoDescriptionService({
         createdAt: iso(clock()),
         delivered: false,
         attempts: 0,
+        ...(shouldNotify ? { notifyManager: true, issueKeys: mergeIssueKey([], issueKey).issueKeys } : {}),
       }
       descriptions.setPending(record)
       let delivered = false
@@ -538,7 +611,7 @@ export function createRepoDescriptionService({
           descriptions.setPending({ ...latest, delivered: true, deliveredAt: iso(clock()), attempts: (latest.attempts ?? 0) + 1 })
         }
       } else {
-        failPending(record, failureReason)
+        failPending(record, failureReason, { notify: !shouldNotify })
         throw new RepoDescriptionError('OWNER_DELIVERY_FAILED', failureReason)
       }
       return {
@@ -745,6 +818,54 @@ export function createRepoDescriptionService({
     return generateRepositoryDescription(args)
   }
 
+  /** Ensure a repo description after manager handoff; notifies the space's current active manager once on async settlement. */
+  async function ensureForIssue({ spaceId, repository, fromSessionId, issueKey = null } = {}) {
+    const opEpoch = epoch
+    const space = requireSpace(spaceId)
+    const target = resolveRepository(space, repository)
+    const normalizedIssue = typeof issueKey === 'string' && issueKey.trim() !== '' ? issueKey.trim() : null
+    if (space.multiRepoMode && space.coordinationRepo && target.workspaceId === space.coordinationRepo.workspaceId) {
+      return { ...baseView(space, target), status: 'skipped', skipped: true, reused: false, created: false, duplicate: false, delivered: false, failed: false, issueKey: normalizedIssue, reason: '协调仓不生成仓库说明。' }
+    }
+    const repo = resolveBusinessRepo(space, repository)
+    const sessionId = typeof fromSessionId === 'string' ? fromSessionId.trim() : ''
+    if (!sessionId) throw new RepoDescriptionError('INVALID_SOURCE', '缺少主管会话身份，无法自动补建仓库说明。')
+    if (repo.owner.sessionId === sessionId) throw new RepoDescriptionError('OWNER_SELF_REQUEST', '仓库负责人不能向自己请求生成仓库说明。')
+    if (typeof assertCoordinator !== 'function' || assertCoordinator(space.id, sessionId) !== true) {
+      throw new RepoDescriptionError('COORDINATOR_SESSION_REQUIRED', '仅当前空间主管可触发交办后的仓库说明自动补建。')
+    }
+    const key = repositoryKey(repo)
+    const existing = descriptions.getRecord(space.id, key)
+    if (existing?.description) {
+      return { ...baseView(space, repo), status: 'ready', skipped: false, reused: true, created: false, duplicate: false, delivered: false, failed: false, summary: existing.description.summary, revision: existing.revision ?? 0, requestId: null, ownerId: repo.owner.id, ownerSessionId: repo.owner.sessionId ?? null, createdSession: false, issueKey: normalizedIssue }
+    }
+    const active = spaceLifecycleOf(space) === 'active' && (typeof canAct !== 'function' || canAct(space.id) === true)
+    if (!active) {
+      return { ...baseView(space, repo), status: 'skipped', skipped: true, reused: false, created: false, duplicate: false, delivered: false, failed: false, code: 'SPACE_NOT_ACTIVE', reason: `空间「${space.name}」当前不可执行操作，暂不自动生成仓库说明。`, issueKey: normalizedIssue }
+    }
+    try {
+      const outcome = await generateRepositoryDescription({
+        spaceId: space.id, repository: key, fromSessionId: sessionId,
+        fromLabel: normalizedIssue ? `交办 ${normalizedIssue}` : '主管交办',
+      }, normalizedIssue ?? '')
+      return { ...outcome, skipped: false, failed: outcome.status === 'failed', issueKey: normalizedIssue }
+    } catch (error) {
+      const reason = redactSensitiveText(error?.message ?? error)
+      if (error?.code !== 'CLEARED' && opEpoch === epoch && !descriptions.getRecord(space.id, key)?.failure && !descriptions.getPending(space.id, key)) {
+        try {
+          descriptions.markFailed({
+            spaceId: space.id, repositoryKey: key, workspaceId: repo.workspaceId,
+            repoName: repo.repoName, workspacePath: repo.workspacePath, devBranch: repo.devBranch?.name ?? null,
+            reason, kind: 'issue-handoff', requestId: null, refresh: false,
+            ownerId: repo.owner.id, ownerSessionId: repo.owner.sessionId ?? null,
+          })
+        } catch { /* ignore late write after clear */ }
+      }
+      const after = descriptions.getRecord(space.id, key)
+      return { ...baseView(space, repo), status: 'failed', skipped: false, reused: false, created: false, duplicate: false, delivered: false, failed: true, retrySuppressed: false, failure: after?.failure ?? null, requestId: after?.failure?.requestId ?? null, code: typeof error?.code === 'string' ? error.code : 'REQUEST_FAILED', reason, issueKey: normalizedIssue }
+    }
+  }
+
   /**
    * Binding initialization (#142). The switch lives on the space and defaults to
    * off. Only new business bindings call this from the real bind entrypoints;
@@ -922,6 +1043,7 @@ export function createRepoDescriptionService({
     listProjectMap,
     readRepositoryDescription,
     requestRepositoryDescription,
+    ensureForIssue,
     tickRepoChecks,
     requestRepositoryDescriptions,
     initializeRepositoryDescriptionOnBind,
@@ -935,6 +1057,7 @@ export function createRepoDescriptionService({
     describeRepository: readRepositoryDescription,
     memoryOverview: () => ({ adapterConfigured: false, descriptionStore: 'local', path: file }),
     dispose() {
+      disposed = true
       if (typeof unregister === 'function') unregister()
       unregister = null
     },

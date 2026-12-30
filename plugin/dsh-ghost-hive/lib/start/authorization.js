@@ -44,7 +44,7 @@ export function createStartAuthorization({ store, executionStore = null, readEve
   function inputKey(record, revision) {
     // Live eligibility invalidates cached grants without clearing a persisted refusal.
     const batch = handoffFor(record)
-    return JSON.stringify([bindingKeyOf(record, batch), revision, coordinationSourceMatches(record, batch, getTakeover)])
+    return JSON.stringify([bindingKeyOf(record, batch), revision, record.standalone?.initiatedBy, coordinationSourceMatches(record, batch, getTakeover)])
   }
   function readStoredDenial(issueKey) {
     try { return typeof store.readDenial === 'function' ? store.readDenial(issueKey) : null } catch { return null }

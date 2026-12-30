@@ -256,7 +256,13 @@ test('#146 production entry: a later skip-only user turn skips only confirmation
   const fC = makeFixture(t, { policyMode: 'full', presetStart: false })
   await fC.runIteration(`跳过 ${SHORT_A1} 的负责人确认`, [SHORT_A1])
   assert.ok(!(await fC.capacityService.tick()).granted.includes(A1), 'skip alone grants no start')
-  assert.equal(fC.sessionController.calls.prompted.length, 0)
+  // B3 was seeded with requested=true but no user start. Only its manager may be notified.
+  for (const prompt of fC.sessionController.calls.prompted) {
+    assert.equal(prompt.sessionId, MAIN)
+    assert.match(prompt.requestId, /^hive-dispatch-fail:.*:source-unverified$/)
+    assert.ok(prompt.content[0].text.startsWith(`[HIVE-DISPATCH-FAILURE] ${B3} `))
+  }
+  assert.ok(fC.sessionController.calls.prompted.length <= 1)
 })
 
 test('#146 production entry: four-tier start authorization is unchanged — manual confirm and task forbidden still block a skipped confirmation ticket until cleared', async t => {

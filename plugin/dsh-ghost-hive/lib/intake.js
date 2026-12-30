@@ -2568,8 +2568,22 @@ async function takeOne({
   const effectiveWorkKind = effectiveWorktreeMode === 'no-worktree'
     ? (requestedWorkKind ?? (inferredReportOnly ? 'investigation' : normalizeWorkKind(null, { baseline: { body: issue.body ?? '', title: issue.title ?? '' } })))
     : (requestedWorktreeMode === 'worktree' ? (requestedWorkKind ?? 'code') : requestedWorkKind)
-  const standalone = classifyStandaloneTakeover({ space, repo: rootRepo, sessionId, hasPlan: structuralPlan, hasParent: Boolean(parent), existing })
-  if (caller.managed && standalone) standalone.initiatedBy = { kind: 'space-manager', sessionId, workspaceId: space.coordinationRepo.workspaceId }
+  // A cancelled round is already checked for settled deliveries by retireCancelledExecution.
+  // Otherwise never change the ownership of an existing execution.
+  const hasActiveExecution = !retake && Boolean(executionStore?.getByIssue?.(ref.repoKey, ref.number))
+  const hasChildren = existing && !existing.standalone && intakeStore.listTakeovers().some(item =>
+    item.spaceId === space.id && (item.parentKey === ref.key || item.directParentKey === ref.key))
+  const standalone = classifyStandaloneTakeover({
+    space,
+    repo: rootRepo,
+    sessionId,
+    hasPlan: structuralPlan,
+    hasParent: Boolean(parent),
+    existing,
+    initiatedBy: caller.managed ? 'space-manager' : null,
+    hasChildren,
+    hasActiveExecution,
+  })
   const directStandalone = Boolean(standalone) && !structuralPlan
   if (!hasPlan || directStandalone) {
     const readiness = applyDependencyReadiness(evaluateStartConditions(rootRepo, issue), rootDependency)
@@ -2586,7 +2600,7 @@ async function takeOne({
     // and a dependency-only independent issue stays on this direct path.
     const result = intakeStore.takeOver({
       space, ref, issue, sessionId, model, startRequested: instruction.startRequested, claimMainSession,
-      standalone, retake,
+      standalone, retake, hasActiveExecution,
       startSource, // exact user turn, including any manager order
       ownerSplitAuthorization: ownerSplitAuthorization ? structuredClone(ownerSplitAuthorization) : null,
       worktreeMode: effectiveWorktreeMode,
