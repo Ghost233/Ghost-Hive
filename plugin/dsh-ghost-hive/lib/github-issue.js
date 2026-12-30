@@ -140,7 +140,7 @@ const ADJUST_PREFIX_RE = /^(?:调整|变更|更新)\s*[：:，,]?\s*/i
 const ADJUST_TO_RE = /^\s*(?:为|成|换成|替换为|改为|->|→)\s*/
 const ADJUST_CONDITIONAL_RE = /如果|假如|要是|若|等到|等待|等测试|等审核|等确认|等完成|以后|之后|稍后|晚点|暂缓|暂时不|先别|先不|不要|别\s*(?:追加|取消|修改|移除)|maybe|\bif\b|\bunless\b|\blater\b|\bafter\b|\bonce\b|\buntil\b/i
 const CONDITIONAL_START_RE = /等|待|以后|之后|稍后|晚点|才能|如果|若|暂缓|\b(?:later|after|once|until|if)\b/i
-const NEGATED_START_RE = /(?:不要|先不要|别|勿|先别|暂不|先不|不|未|尚未|无需|不用)\s*(?:(?:重新|再次|再)\s*)?(?:开工|开始执行|开始开发|启动执行|启动|执行)|只(?:重新)?接管不(?:重新)?开工|\b(?:do not|don't|not|never)\s+(?:re-?)?(?:start|execute)\b/i
+const NEGATED_START_RE = /(?:不要|先不要|别|勿|先别|暂不|先不|不能|不得|不|未|尚未|无需|不用)\s*(?:(?:重新|再次|再)\s*)?(?:开工|开始执行|开始开发|启动执行|启动|执行)|只(?:重新)?接管不(?:重新)?开工|\b(?:do not|don't|not|never)\s+(?:re-?)?(?:start|execute)\b/i
 const START_RE = /开工|开始执行|开始开发|启动执行|立即执行|\b(?:re-?start|start|execute)\b/i
 
 function refsInText(text, baseRef) {
@@ -437,7 +437,7 @@ const MANAGER_ACTOR_DELEGATE_RE = /^(?:(?:请|麻烦|帮我|请帮我|直接|现
 const MANAGER_DIRECT_ORDER_RE = /^(?:(?:请|麻烦|帮我|请帮我|直接|现在|立即|马上)\s*)*(?:(?:重新\s*|再次\s*)?(?:按(?:先后)?顺序|依序|依次|串行)\s*(?:重新\s*|再次\s*)?(?:接管|处理|做|执行|开工|启动|安排|完成)|先\s*(?:重新\s*|再次\s*)?(?:做|处理|接管|执行|启动|开工|安排|完成))/i
 const MANAGER_DIRECT_MULTI_TAKEOVER_RE = /^(?:(?:请|麻烦|帮我|请帮我|直接|现在|立即|马上)\s*)*(?:(?:(?:重新|再次)\s*(?:接管|开工|安排)|接管)(?:\s*(?:并|且)?\s*(?:重新\s*)?(?:开工|开始执行|开始开发|启动执行|立即执行))?|\b(?:re-?take\s*over|retake|take\s*over|takeover|re-?start|re-?arrange)\b)/i
 const MANAGER_START_RE = /开工|负责人(?:去|来)?开发|开始执行|开始开发|启动执行|立即执行|直接执行|马上执行|开始做|立即做|直接做|马上做|开始处理|先做|再做|接着做|按(?:先后)?顺序做|依次做|依序做|开始|\b(?:re-?start|start|execute)\b/i
-const MANAGER_NEGATED_START_RE = /(?:不要|先不要|(?<!分)别|勿|先别|暂不|先不|不|未|尚未|无需|不用)\s*(?:(?:重新|再次|再)\s*)?(?:开工|开始执行|开始开发|启动执行|启动|执行|开始)|只(?:重新)?接管不(?:重新)?开工|\b(?:do\s+not|don't|not|never)\s+(?:re-?start|start|execute)\b/i
+const MANAGER_NEGATED_START_RE = /(?:不要|先不要|(?<!分)别|勿|先别|暂不|先不|不能|不得|不|未|尚未|无需|不用)\s*(?:(?:重新|再次|再)\s*)?(?:开工|开始执行|开始开发|启动执行|启动|执行|开始)|只(?:重新)?接管不(?:重新)?开工|\b(?:do\s+not|don't|not|never)\s+(?:re-?start|start|execute)\b/i
 const MANAGER_DEFERRED_START_RE = /(?:等|待|以后|之后|稍后|晚点|明天|下周|暂缓|才能).{0,12}(?:开工|开始执行|开始开发|启动执行|立即执行)|(?:开工|开始执行|开始开发|启动执行).{0,6}(?:再说|待定)|\b(?:later|tomorrow)\b.{0,12}\b(?:start|execute)\b/i
 const MANAGER_UNSUPPORTED_URL_RE = /https?:\/\/(?!github\.com\/[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})\/[A-Za-z0-9_.-]+\/issues\/\d+(?!\d))[^\s]+\/issues\/\d+/i
 const MANAGER_MALFORMED_TRIPLE_REF_RE = /(?<![A-Za-z0-9_./-])(?!github\.com\/)[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+#\d+/i
@@ -546,7 +546,7 @@ function hasBadDeferredWait(text) {
  * negations, conditional/deferred takeovers and scope conflicts return null.
  * Returns null or { references, ordered, startRequested }.
  */
-export function analyzeManagerInstruction(text, boundRepos = []) {
+export function analyzeManagerInstruction(text, boundRepos = [], defaultOrdered = false) {
   const raw = typeof text === 'string' ? text.trim() : ''
   if (!managerRequestAllowed(raw)) return null
 
@@ -579,7 +579,7 @@ export function analyzeManagerInstruction(text, boundRepos = []) {
   const wantsOrder = MANAGER_ORDER_RE.test(raw)
   const wantsParallel = MANAGER_PARALLEL_RE.test(raw)
   if (wantsOrder && wantsParallel) return null
-  const ordered = references.length > 1 && wantsOrder
+  const ordered = references.length > 1 && (wantsOrder || (defaultOrdered && !wantsParallel))
 
   // Reject conflicting "只/仅" limiters combined with multi-ref or expansion phrases.
   if (MANAGER_ONLY_SCOPE_RE.test(raw) && !MANAGER_ONLY_START_NEG_RE.test(raw.replace(/[。！!.]$/, ''))) {

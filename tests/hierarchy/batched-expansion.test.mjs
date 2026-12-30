@@ -1,4 +1,5 @@
 import test from 'node:test'
+import { managerProof } from '../../plugin/dsh-ghost-hive/lib/manager-instruction.js'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -453,7 +454,8 @@ test('capacity recovery auto-resumes throttled expansion, dispatches confirmed l
       assert.equal(confirmedBeforeComplete, true, 'confirmed independent leaves must dispatch before the full scope completes')
       const done = openIntakeStore(fixture.state.file).getTakeover(root)
       const resumed = openIntakeStore(fixture.state.file).getTakeover(leaves[2])
-      assert.deepEqual(resumed.startIntent.source, { userSeq: 2, turnSeq: 1, turn: 1 })
+      assert.deepEqual(resumed.startIntent.source, { userSeq: 2, turnSeq: 1, turn: 1,
+        intentProof: managerProof(`接管 acme-org/service-alpha#${root.number} 并开工`, root.key) })
       assert.equal(resumed.startIntent.sessionId, 'session-main-1')
       assert.equal(done.startIntent.requested, false)
       assert.equal(done.plan.truncated, false)

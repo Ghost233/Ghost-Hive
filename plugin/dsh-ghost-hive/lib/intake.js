@@ -2119,7 +2119,14 @@ export async function executeTakeoverBatch(options, deliver) {
       : '未能核对本轮授权与目标，未接管。请主管先展示待办工单和顺序，再确认执行范围，无需用户重抄命令。'
     throw new IssueIntakeError('EXPLICIT_INTENT_REQUIRED', reason)
   }
-  if (!request) return deliver(await takeOne(options))
+  if (!request) {
+    const local = !manager && options.interpret && callers.find(({ repo }) => repoMatchesReference(repo, anchor))
+    if (local && !['takeover', 'scope-error', 'conflict'].includes(direct.kind)) {
+      const intent = await managerInstruction({ ...local, agent, evidence, interpret: options.interpret })
+      if (intent) return deliver(await takeOne({ ...options, direct: { ...intent, kind: 'takeover', interpreted: true }, evidence }))
+    }
+    return deliver(await takeOne({ ...options, direct, evidence }))
+  }
   if (request.references[0].key !== anchor.key) throw new IssueIntakeError('TARGET_MISMATCH', '本次调用必须从用户指定的首单开始，不能跳过前置工单或换单。')
   for (const ref of request.references) {
     const target = managerTarget(callers, ref, { workspaceRegistry, intakeStore, agent })
@@ -2163,7 +2170,7 @@ export async function executeTakeover(options) {
 }
 
 async function takeOne({
-  cancellations,
+  direct, evidence, cancellations,
   inspectTarget = null,
   listSpaces,
   workspaceRegistry,
@@ -2197,10 +2204,18 @@ async function takeOne({
   const normalizedTarget = verificationTarget !== undefined && verificationTarget !== null
     ? normalizeVerificationTarget(verificationTarget)
     : null
-  const turnEvidence = await readCurrentTurnUserEvidence(agent)
+  const turnEvidence = batch || direct.interpreted ? await readCurrentTurnUserEvidence(agent) : evidence
   const userText = turnEvidence.text
-  if (batch && (turnEvidence.userSeq !== batch.evidence.userSeq || userText !== batch.evidence.text)) throw new IssueIntakeError('SOURCE_CHANGED', '用户指令已变化，已停止交办。')
-  const instruction = batch ? { kind: 'takeover', references: [ref], startRequested: batch.request.startRequested } : analyzeUserInstruction(userText)
+  const original = batch?.evidence ?? evidence
+  if (turnEvidence.userSeq !== original.userSeq || userText !== original.text) throw new IssueIntakeError('SOURCE_CHANGED', '用户指令已变化，已停止交办。')
+  const instruction = batch ? { kind: 'takeover', references: [ref], startRequested: batch.request.startRequested } : direct
+  function sourceFor(after) {
+    const { userSeq, turnSeq, turn } = turnEvidence
+    const source = { userSeq, turnSeq, turn }
+    if (batch) source.managerProof = managerProof(userText, ref.key, after ?? '')
+    else if (instruction.startRequested) source.intentProof = managerProof(userText, ref.key)
+    return source
+  }
   const targetMatches = instruction.references.length === 1 && instruction.references[0].key === ref.key
   if (instruction.kind !== 'takeover' || !targetMatches) {
     throw new IssueIntakeError('EXPLICIT_INTENT_REQUIRED', clarifyIntent(instruction, ref))
@@ -2313,7 +2328,7 @@ async function takeOne({
     if (after) blockers.push(`等待 ${after} 成功交付并通过独立审查`)
     const ready = !summary && readiness.readyToStart && !item.replanBlocked
     const queue = { ready: ready && !after, blockers, manualPriority: item.queue?.manualPriority ?? 0, ...(after ? { after } : {}) }
-    const startSource = { ...turnEvidence, ...(batch ? { managerProof: managerProof(userText, ref.key, after ?? '') } : {}) }
+    const startSource = sourceFor(after)
     if (retake) retake.child = { readiness, queue, dependencies: deps.dependencies, dependencyDetails: deps.details,
       dependencyBlockers: deps.blockers, dependencyUnresolved: deps.unresolved ?? [], missing: readiness.blockers,
       executableScope: summary ? 'summary' : ready ? 'ready' : 'takeover-blocked' }
@@ -2362,7 +2377,7 @@ async function takeOne({
       ...intakeView(existingOwned, { intakeStore, executionStore }),
     }
   }
-  const scope = instruction.scope ?? { mode: 'all', references: [], excluded: [] }
+  const scope = instruction.scope ?? { mode: instruction.interpreted && hasSubordinateReferences(issue) ? 'parent-only' : 'all', references: [], excluded: [] }
   if (batch && hasSubordinateReferences(issue)) throw new IssueIntakeError('SCOPE_REQUIRED', '该工单包含子单，请在计划中核对范围，未自动扩大授权。')
   const existingIntakes = intakeStore.listTakeovers()
   const previousQueue = new Map()
@@ -2375,9 +2390,7 @@ async function takeOne({
   const rootDependency = await evaluateIssueDependencies({ space, issue, readIssue, env, ghPath, exec, cache: dependencyCache })
   const after = batch?.previous ? batch.previous.repoKey + '#' + batch.previous.number : null
   const priorOrder = retake ? null : existingOwned?.queue?.after
-  const startSource = { userSeq: turnEvidence.userSeq, turnSeq: turnEvidence.turnSeq, turn: turnEvidence.turn,
-    ...(batch ? { managerProof: managerProof(userText, ref.key, after ?? priorOrder ?? '') } : {}),
-  }
+  const startSource = sourceFor(after ?? priorOrder)
   function assertBinding(checkExpansion = true) {
     const current = findCallerRepos({ listSpaces, workspaceRegistry, agent })
     const target = caller.managed ? managerTarget(current, ref, context) : current.find(entry => entry.space.id === space.id && repoMatchesReference(entry.repo, ref))
@@ -3122,21 +3135,10 @@ async function runOfflineReconcile({ offline, agent, ref, intake, requireOpen = 
 }
 
 function clarifyIntent(instruction, ref) {
-  const format = '「接管 owner/repo#编号」或「接管 owner/repo#编号 并开工」（英文：take over owner/repo#N [and start]）'
-  const exact = ref?.owner && ref?.repo && Number.isSafeInteger(ref.number)
-    ? `「接管 ${ref.owner}/${ref.repo}#${ref.number} 并开工」`
-    : null
-  const example = exact ? `${exact}（格式：${format}）` : format
-  if (instruction.kind === 'discussion') {
-    return `当前消息是在讨论或询问是否接管，可先讨论；如需正式接管请发送明确指令 ${example}。`
-  }
-  if (instruction.kind === 'scope-error') {
-    return '限定短语无法完整解析：' + instruction.scopeError + '。请写明完整工单列表，例如「接管 owner/repo#编号，只处理 #12 #13」或「…，排除 #14」；未列出时不会默认纳入全部子单。'
-  }
-  if (instruction.kind === 'ambiguous') {
-    return `单张接管只接受一个完整工单引用，请发送明确指令 ${example}。`
-  }
-  return `当前消息未形成明确、单一的直接接管指令（转述、条件接管、含糊、前后冲突或仅新建工单回执均不自动授权）；请发送明确指令 ${example}。`
+  if (instruction.kind === 'discussion') return '当前在讨论工单，未接管。'
+  if (instruction.kind === 'scope-error') return '限定短语无法完整解析：' + instruction.scopeError
+  if (instruction.kind === 'ambiguous') return '当前涉及多张工单，未能确定要处理哪一张。'
+  return `未能确定是否要处理 ${ref.owner}/${ref.repo}#${ref.number}，未接管。`
 }
 
 function ownerRootStartRequested(rootRecord) {

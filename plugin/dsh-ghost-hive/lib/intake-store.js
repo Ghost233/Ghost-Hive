@@ -665,7 +665,7 @@ export function openIntakeStore(filePath, { beforeWrite } = {}) {
     const userSeq = Number.isSafeInteger(source.userSeq) ? source.userSeq : null
     const turnSeq = Number.isSafeInteger(source.turnSeq) ? source.turnSeq : null
     const turn = Number.isSafeInteger(source.turn) ? source.turn : null
-    return userSeq === null ? null : { userSeq, turnSeq, turn, ...(source.managerProof ? { managerProof: source.managerProof } : {}) }
+    return userSeq === null ? null : { userSeq, turnSeq, turn, ...(source.intentProof ? { intentProof: source.intentProof } : {}), ...(source.managerProof ? { managerProof: source.managerProof } : {}) }
   }
 
   /** Upsert one intake into a cloned document. Commit-time main-session invariant applies to every record. */

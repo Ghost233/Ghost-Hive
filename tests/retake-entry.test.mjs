@@ -227,6 +227,13 @@ test('managerInstruction confirms previous completed proposal with retake phrasi
     assert.equal(result.ordered, true, reply)
     assert.equal(result.startRequested, true, reply)
   }
+  for (const [reply, start] of [['行', true], ['好，接管', false]]) {
+    const events = makeEvents(`接管 ${REPO}#24 和 ${GO}#531 并开工`, reply)
+    const result = await managerInstruction({ space, agent: { session: { readEvents: async () => events } },
+      evidence: { text: reply, userSeq: 6, turnSeq: 5, turn: 2 } })
+    assert.equal(result?.ordered, true)
+    assert.equal(result.startRequested, start)
+  }
   for (const negProposal of [
     `按顺序重新接管 ${REPO}#24 和 ${GO}#531，暂不重新开工`,
     `按顺序重新接管 ${REPO}#24 和 ${GO}#531，先别重新开工`,
