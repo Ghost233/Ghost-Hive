@@ -28,6 +28,7 @@ const groups = {
   records: 'suggestion_evidence propose_suggestion read_work_records record_work read_issue_plan sync_issue_plan',
   participation: 'assign_plan_participants report_participant_result manage_plan_participant inspect_plan_participation',
   resources: 'exclusive_resource',
+  handoff: 'owner_task_submit owner_task_status',
 }
 const names = Object.fromEntries(Object.entries(groups).map(([key, group]) => [key, group.split(' ').map(name => 'hive_' + name)]))
 
@@ -59,7 +60,7 @@ export function createHiveCatalog(host, roleFor) {
     install() {
       register(defineTool({
         name: 'hive_tools',
-        description: 'Load one optional Hive group next step, replacing the previous group. default resets. Space IDs/progress: status. Takeover/plan: manager. Bind: space. Start reviews: review_admin. Resubmit: followup. PR/merge: pr. Read work records: records. Recovery: recovery. Participants: participation. Exclusive resources: resources. No permission changes.',
+        description: 'Load one optional Hive group next step, replacing the previous group. default resets. Space IDs/progress: status. Takeover/plan: manager. Bind: space. Start reviews: review_admin. Resubmit: followup. PR/merge: pr. Read work records: records. Recovery: recovery. Participants: participation. Exclusive resources: resources. Async owner handoff/maintenance: handoff. No permission changes.',
         parameters: { group: { type: 'string', required: true, enum: Object.keys(groups) } },
         output: {
           schema: { type: 'object', additionalProperties: false, properties: { tools: { type: 'array', required: true, items: { type: 'string' } } } },

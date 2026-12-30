@@ -13,9 +13,49 @@ const COMMIT_RE = /^[0-9a-f]{40,64}$/
 const ZERO_COMMIT_RE = /^0+$/
 const RECOVERY_IN_PROGRESS = ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'BISECT_LOG', 'index.lock', 'rebase-merge', 'rebase-apply', 'sequencer']
 const preparationChains = new Map()
+const repoWriteChains = new Map()
+const repoWritePending = new Map()
 const fetchChains = new Map()
 const iterationChains = new Map()
 const sharedChains = new Map()
+
+function repoWriteKey(dir) {
+  try { return canonical(dir) } catch { return path.resolve(String(dir ?? '')) }
+}
+
+/**
+ * Shared non-reentrant write mutex keyed by canonical repository root.
+ * Serializes .gitignore / account / worktree-ignore mutations across pages,
+ * background maintenance, and dispatch preparation while allowing unrelated
+ * repositories to run in parallel and reads to return immediately.
+ */
+export async function withRepoWriteLock(repoRoot, fn) {
+  const key = repoWriteKey(repoRoot)
+  repoWritePending.set(key, (repoWritePending.get(key) ?? 0) + 1)
+  const previous = repoWriteChains.get(key) ?? Promise.resolve()
+  const run = previous.catch(() => {}).then(fn)
+  const tail = run.catch(() => {})
+  repoWriteChains.set(key, tail)
+  const done = () => {
+    const next = (repoWritePending.get(key) ?? 1) - 1
+    if (next <= 0) repoWritePending.delete(key)
+    else repoWritePending.set(key, next)
+    if (repoWriteChains.get(key) === tail) repoWriteChains.delete(key)
+  }
+  tail.finally(done)
+  return run
+}
+
+/** Read-only non-blocking inspection of the shared repository write mutex. */
+export function pendingRepoWrite(repoRoot) {
+  return repoWriteChains.get(repoWriteKey(repoRoot))
+}
+
+export function repoWriteLockStatus(repoRoot) {
+  const key = repoWriteKey(repoRoot)
+  const depth = repoWritePending.get(key) ?? 0
+  return { key, locked: depth > 0, depth }
+}
 
 /** Serialize work on one registered issue inside this host process; a later caller reuses the finished scene. */
 async function withPreparationLock(id, fn) {
@@ -488,21 +528,21 @@ function assertWorktreeRoot(repoPath, worktreeRoot) {
 }
 
 // Manual initialization uses the same Git checks and one-file commit as first dispatch.
-export async function initializeWorktreeIgnore(repo, { check, assertCurrent }) {
+export async function initializeWorktreeIgnore(repo, { check, assertCurrent = () => {}, exec = execFileAsync } = {}) {
   const repoPath = canonical(repo.workspacePath)
-  const top = await gitOrThrow(execFileAsync, repoPath, ['rev-parse', '--show-toplevel'], 'WORKSPACE_NOT_ROOT', '无法核对仓库根目录')
+  const top = await gitOrThrow(exec, repoPath, ['rev-parse', '--show-toplevel'], 'WORKSPACE_NOT_ROOT', '无法核对仓库根目录')
   if (canonical(top) !== repoPath) throw new WorktreePreparationError('WORKSPACE_NOT_ROOT', '绑定路径不是仓库根目录')
-  await assertBoundRemote({ exec: execFileAsync, repoPath, devBranch: { remote: repo.remote?.name || 'origin' }, repoBinding: repo })
+  await assertBoundRemote({ exec, repoPath, devBranch: { remote: repo.remote?.name || 'origin' }, repoBinding: repo })
   const root = path.join(repoPath, '.worktree')
   assertWorktreeRoot(repoPath, root)
   const target = root + path.sep
-  if (check) return await worktreeIgnored(execFileAsync, repoPath, target) ? '已覆盖' : '缺少规则'
-  const commit = await ensureWorktreeIgnored(execFileAsync, repoPath, target, assertCurrent)
+  if (check) return await worktreeIgnored(exec, repoPath, target) ? '已覆盖' : '缺少规则'
+  const commit = await ensureWorktreeIgnored(exec, repoPath, target, assertCurrent)
   return commit ? `已提交 ${commit}` : '已覆盖'
 }
 
 async function ensureWorktreeIgnored(exec, repoPath, targetPath, assertCurrent) {
-  return withPreparationLock(repoPath, async () => {
+  return withRepoWriteLock(repoPath, async () => {
     if (await worktreeIgnored(exec, repoPath, targetPath)) return
     const file = path.join(repoPath, '.gitignore')
     const code = 'WORKTREE_IGNORE_COMMIT_FAILED'

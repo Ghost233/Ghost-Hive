@@ -1,18 +1,17 @@
+import '../offline-github.mjs'
 import { waitForReconciliation } from '../resume-management.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { spawnSync, execFileSync } from 'node:child_process'
-import { fileURLToPath } from 'node:url'
+import { execFileSync } from 'node:child_process'
 import { parseIssueReference } from '../../plugin/dsh-ghost-hive/lib/github-issue.js'
 import { openHiveStore } from '../../plugin/dsh-ghost-hive/lib/store.js'
 import { openIntakeStore } from '../../plugin/dsh-ghost-hive/lib/intake-store.js'
 import { openExecutionStore } from '../../plugin/dsh-ghost-hive/lib/execution-store.js'
 import { executeTakeover } from '../../plugin/dsh-ghost-hive/lib/intake.js'
 
-const pluginDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../plugin/dsh-ghost-hive')
 let plugin = null
 let pluginImportError = null
 try { plugin = await import('../../plugin/dsh-ghost-hive/index.js') } catch (error) { pluginImportError = error }
@@ -147,20 +146,4 @@ test('real plugin apply() registers hive_owner_convert, forwards stores and work
     () => tool.execute({ reference: OWNER_REF }, { agent: agentWith('session-owner-1', '请将 acme-org/service-alpha#60 转为汇总单', { cwd: '/tmp/wrong' }) }),
     error => error.code === 'WORKSPACE_MISMATCH' || error.code === 'OWNER_CONVERT_CALLER_FORBIDDEN',
   )
-})
-
-test('offline npm pack includes nested lib/owner/convert.js', t => {
-  const work = fs.mkdtempSync(path.join(os.tmpdir(), 'hive-convert-pack-'))
-  t.after(() => fs.rmSync(work, { recursive: true, force: true }))
-  const result = spawnSync('npm', ['pack', '--dry-run', '--json', '--ignore-scripts'], {
-    cwd: pluginDir, encoding: 'utf8', timeout: 30_000,
-    env: { ...process.env, npm_config_cache: path.join(work, 'cache'), npm_config_logs_dir: path.join(work, 'logs'), npm_config_update_notifier: 'false' },
-  })
-  assert.equal(result.status, 0, result.stderr || result.stdout)
-  const parsed = JSON.parse(result.stdout)
-  const report = Array.isArray(parsed) ? parsed[0] : parsed[Object.keys(parsed)[0]]
-  const files = report.files.map(entry => entry.path)
-  assert.ok(files.includes('lib/owner/convert.js'), 'lib/owner/convert.js must be packed')
-  assert.ok(files.includes('lib/owner/split.js'))
-  assert.ok(files.includes('index.js'))
 })

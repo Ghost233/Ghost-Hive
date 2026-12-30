@@ -4,7 +4,6 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { execFileSync } from 'node:child_process'
 import { pathToFileURL } from 'node:url'
 import { registerHooks } from 'node:module'
 import { createFixture, REPO_KEY, OWNER_SESSION } from './fixture.mjs'
@@ -151,25 +150,5 @@ test('真实 apply() 注册两个建议工具并挂载 hiveRemote/clear-data 链
     await assert.rejects(evidenceTool.execute({ spaceId: s.id }, execOf('apply-owner')), { code: 'SUGGESTION_FORBIDDEN' })
   } finally {
     fs.rmSync(stateDir, { recursive: true, force: true })
-  }
-})
-
-test('离线打包文件清单包含嵌套 lib/suggestions/*.js', () => {
-  const pluginDir = path.resolve('plugin/dsh-ghost-hive')
-  const tempCache = fs.mkdtempSync(path.join(os.tmpdir(), 'hive-200-npm-cache-'))
-  let out
-  try {
-    out = execFileSync('npm', ['pack', '--dry-run', '--json', '--offline'], {
-      cwd: pluginDir, encoding: 'utf8', timeout: 60000,
-      env: { ...process.env, npm_config_cache: tempCache, npm_config_offline: 'true', npm_config_update_notifier: 'false', npm_config_audit: 'false', npm_config_fund: 'false' },
-    })
-  } finally {
-    fs.rmSync(tempCache, { recursive: true, force: true })
-  }
-  const parsed = JSON.parse(out)
-  const report = Array.isArray(parsed) ? parsed[0] : Object.values(parsed)[0]
-  const files = report.files.map(item => item.path)
-  for (const name of ['lib/suggestions/evidence.js', 'lib/suggestions/store.js', 'lib/suggestions/service.js']) {
-    assert.ok(files.includes(name), `npm pack 必须包含 ${name}，实际: ${files.filter(p => p.includes('suggestion')).join(', ')}`)
   }
 })

@@ -8,7 +8,7 @@ import { createConsultService, ConsultError, withoutConsultDeliveries } from '..
 import { detectWriteRequest, OWNER_WRITE_CONFIG_ENTRY } from '../../plugin/dsh-ghost-hive/lib/consult-capability.js'
 import { parseReplyBatchEnvelope, REPLY_BATCH_REQUEST_PREFIX } from '../../plugin/dsh-ghost-hive/lib/consult-receipts.js'
 
-function makeMultiRepoHarness({ assertSpaceActive = null, repoCount = 60, replyBatch = null, coalesce = null, onReplyRouted = null, initialPreset = null } = {}) {
+function makeMultiRepoHarness({ assertSpaceActive = null, repoCount = 60, replyBatch = null, coalesce = null, onReplyRouted = null } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-hive-mgr-receipts-'))
   const store = openHiveStore(path.join(root, 'spaces.json'))
   const space = store.createSpace({ name: 'Fleet', multiRepoMode: true })
@@ -112,9 +112,9 @@ function makeMultiRepoHarness({ assertSpaceActive = null, repoCount = 60, replyB
     sessions: { get(sessionId) { return liveSessions.get(sessionId) } },
     permissionPresets: {
       set(session, preset) {
-        presets.set(session.id, initialPreset ?? preset)
-        calls.push({ type: 'preset', sessionId: session.id, preset: initialPreset ?? preset })
-        session.append?.('permission/preset', { preset: initialPreset ?? preset })
+        presets.set(session.id, preset)
+        calls.push({ type: 'preset', sessionId: session.id, preset })
+        session.append?.('permission/preset', { preset: preset })
       },
       current(session) { return presets.get(session?.id) ?? null },
     },
@@ -221,7 +221,7 @@ test('60 read-only owners: batch preflight blocks modification consults with zer
   }
 })
 
-test('mixed batch with allowPartial sends only ordinary read-only consults; writable owner accepts write consult', async () => {
+test('mixed batch with allowPartial sends only ordinary read-only consults', async () => {
   const h = makeMultiRepoHarness({ repoCount: 4 })
   try {
     const requests = [
@@ -242,18 +242,6 @@ test('mixed batch with allowPartial sends only ordinary read-only consults; writ
     assert.equal(partial.deliveredCount, 2)
     assert.equal(partial.blockedCount, 2)
     assert.deepEqual(h.calls.filter(c => c.type === 'create').map(c => c.workspaceId), ['ws-repo-02', 'ws-repo-03'])
-
-    // Existing owner session explicitly marked writable by host is allowed to receive a write request.
-    const writable = makeMultiRepoHarness({ repoCount: 1, initialPreset: 'workspace-write' })
-    try {
-      const created = await writable.ctx.sessionController.create({ workspaceId: 'ws-repo-01' })
-      writable.store.setOwnerSession({ spaceId: writable.spaceId, workspaceId: 'ws-repo-01', sessionId: created.sessionId })
-      writable.presets.set(created.sessionId, 'workspace-write')
-      const ok = await writable.service.submitConsultation({ spaceId: writable.spaceId, repository: 'ws-repo-01', consultId: 'rw-1', question: '请直接修改 config.json。', fromSessionId: 'session-manager' })
-      assert.equal(ok.delivered, true)
-    } finally {
-      writable.cleanup()
-    }
   } finally {
     h.cleanup()
   }

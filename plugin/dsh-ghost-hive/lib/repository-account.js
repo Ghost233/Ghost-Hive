@@ -6,9 +6,9 @@ import { promisify } from 'node:util'
 import { fileURLToPath } from 'node:url'
 import { inspectRepository, readDeclaredLogin, parseCredentialRoute } from './inspect.js'
 import { repositoryKey } from './multi-repo.js'
+import { withRepoWriteLock } from './worktree.js'
 
 const run = promisify(execFile)
-const active = new Set()
 const profileRoot = () => path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'), 'gh-profiles')
 function profiles() {
   try {
@@ -73,9 +73,8 @@ async function verifyAccess(login, remote, signal) {
 
 export async function pinAccount(facts, request, assertCurrent, signal) {
   const root = facts.gitRoot
-  if (active.has(root)) throw new Error('该仓库正在配置账号。')
-  active.add(root)
-  try {
+  return withRepoWriteLock(root, async () => {
+    signal?.throwIfAborted()
     const plan = await accountPlan(facts)
     const { login, name, email, origin, confirmed } = request ?? {}
     if (plan.problem) throw new Error(plan.problem)
@@ -103,5 +102,5 @@ export async function pinAccount(facts, request, assertCurrent, signal) {
     if (repositoryKey(fresh) !== repositoryKey(facts) || !result.fixed || result.login !== login || result.name !== name.trim() || result.email !== email.trim()) throw new Error('本地配置已写入，但回读核验失败。请重新核对。')
     assertCurrent()
     return fresh.account
-  } finally { active.delete(root) }
+  })
 }

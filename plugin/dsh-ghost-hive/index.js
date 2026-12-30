@@ -81,6 +81,7 @@ import { createManagerHandover } from './lib/manager/handover.js'
 import { openOwnerHandoverStore } from './lib/owner/handover-store.js'
 import { createOwnerHandover } from './lib/owner/handover.js'
 import { createConsultService, assertOwnerConfigSource } from './lib/consult.js'
+import { createOwnerAsyncService, OWNER_TASK_ACTIONS, OWNER_TASK_OPERATIONS } from './lib/owner-async.js'
 import { resolveSpaceManagerClaim, managerBelongsToWorkspace, isSchedulingManager } from './lib/manager/authority.js'
 import { createRepoDescriptionService, RepoDescriptionError, resolveBindInitSettingIntent } from './lib/repo/index.js'
 import { matchRepoCheckInstruction, readDirectUserText } from './lib/repo/check-policy.js'
@@ -898,6 +899,21 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     },
   })
   if (typeof ctx.effect === 'function') ctx.effect(() => () => consult.dispose(), 'dsh-ghost-hive.consult-reply-timers')
+  const ownerAsync = createOwnerAsyncService({
+    ctx,
+    store,
+    stateDir,
+    executionStore,
+    ownerHandoverStore,
+    managerHandoverStore,
+    canActInSpace: id => canActInSpace(id),
+    exec: execFileAsync,
+    delegateRunner: typeof config?.ownerAsyncDelegateRunner === 'function' ? config.ownerAsyncDelegateRunner : null,
+  })
+  if (typeof ctx.effect === 'function') ctx.effect(() => () => ownerAsync.dispose(), 'dsh-ghost-hive.owner-async')
+  Promise.resolve().then(() => ownerAsync.reconcileOnRestart()).catch(error => {
+    svc('logger')?.warn?.('dsh-ghost-hive owner-async reconcile: ' + String(error?.message ?? error))
+  })
   const exchange = createExchangeService({ coalesce, consult, assertSpaceActive: id => canActInSpace(id), ctx, store, stateDir, executionStore, intakeStore, ownerHandoverStore, managerHandoverStore })
   // #201 work comments are kept separate from the issue intake body and receipts.
   const workRecordStore = openWorkRecordStore(path.join(stateDir, 'work-records.json'))
@@ -1870,6 +1886,10 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       ownerHandoverStartup = recoverHandover('owner', ownerHandover, current)
       await ownerHandoverStartup
       if (current()) await consult.flushReplyBatches()
+      if (current()) {
+        ownerAsync.pumpQueue()
+        await ownerAsync.flushNotifications()
+      }
       if (current()) await resumePendingAdjudications()
       if (current()) await resumePendingReviews()
       if (current()) await capacity.capacityService?.resumeManaged(undefined, missingEvidence({
@@ -2588,7 +2608,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     },
   }))
 
-  registerClearDataCommand(ctx, { store, intakeStore, executionStore, worktreeStore, reminders, decisions, eventNotifications, consult, workRecordStore, pollStore, prFollowupStore, ciStore, followUpStore, automationStore: automation.store, pollService: managedPoll, exchange, managerHandoverStore, ownerHandoverStore, repoDescriptions, lifecycle, discovery, deliveryReuse, reviewPool, arrangementStore, reporting: keyReporting, taskReturn, coalesce, suggestions, stateDir })
+  registerClearDataCommand(ctx, { store, intakeStore, executionStore, worktreeStore, reminders, decisions, eventNotifications, consult, ownerAsync, workRecordStore, pollStore, prFollowupStore, ciStore, followUpStore, automationStore: automation.store, pollService: managedPoll, exchange, managerHandoverStore, ownerHandoverStore, repoDescriptions, lifecycle, discovery, deliveryReuse, reviewPool, arrangementStore, reporting: keyReporting, taskReturn, coalesce, suggestions, stateDir })
   const toMainIssueRef = value => {
     const match = String(value ?? '').match(/^[^/]+\/([^/]+)\/([^/]+)#([1-9][0-9]*)$/)
     return match ? `${match[1]}/${match[2]}#${match[3]}` : value
@@ -2626,7 +2646,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     supervisionEntries: () => supervision.entries(), supervision, diagnosis,
     candidateStore, mainSettleStore, executionPrStore, reviewStore, adjudicationStore, mergeStore, repoDescriptions, discovery, startAuthorizationStore,
     managerHandover, ownerHandover, managerHandoverStore, ownerHandoverStore, lifecycle, canActSpace: canActInSpace, queueAuthority: authorizeQueueAdjustment,
-    workRecordStore, participationStore, exclusiveResourceStore, exchange, coalesce, suggestions,
+    workRecordStore, participationStore, exclusiveResourceStore, exchange, coalesce, suggestions, ownerAsync,
   })
   // hiveRemote lets trusted Host fixtures exercise the same Remote facade the Web
   // panel uses, without going through the HTTP gateway.
@@ -2846,6 +2866,101 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       })
       exec?.signal?.throwIfAborted()
       return result
+    },
+  }))
+  catalogTools.register(defineTool({
+    name: 'hive_owner_task_submit',
+    description: 'Submit an asynchronous maintenance or lightweight delegated task for bound repositories without waiting for completion. Persists and returns an immediate receipt; end the turn instead of polling. Write operations strictly verify authorization from the real current native user turn (authorization: { source: "user-turn" }); model claims, consults, and arbitrary scripts/paths/permissions are rejected. Supports pause/resume/revoke/retry-notification/escalate actions on existing tasks.',
+    parameters: {
+      spaceId: { type: 'string', required: true, description: 'Bound space ID' },
+      action: { type: 'string', enum: [...OWNER_TASK_ACTIONS], description: 'Defaults to submit. Use pause/resume/revoke/retry-notification/escalate to control an existing task or batch.' },
+      operation: { type: 'string', enum: [...OWNER_TASK_OPERATIONS], description: 'Required when action=submit: worktree-ignore, account-pin, check-status, delegate-investigation, or delegate-maintenance.' },
+      requestId: { type: 'string', description: 'Optional stable idempotency ID. Same ID with identical payload returns original receipt (duplicate:true); different payload rejects with OWNER_TASK_CONFLICT.' },
+      batchId: { type: 'string', description: 'Target batch ID for control actions.' },
+      taskId: { type: 'string', description: 'Target task ID for control actions.' },
+      repository: { type: 'string', description: 'Single bound business repository (owner/repo or workspaceId). Mutually exclusive with repositories.' },
+      repositories: { type: 'array', items: { type: 'string' }, description: 'Frozen list of bound business repository selectors for batch submission.' },
+      authorization: {
+        type: 'object',
+        additionalProperties: false,
+        description: 'Required for write operations. Only { source: "user-turn" } is accepted; the server verifies the real current native user message directly.',
+        properties: {
+          source: { type: 'string', enum: ['user-turn'], required: true },
+        },
+      },
+      params: { type: 'object', additionalProperties: true, description: 'Operation parameters: worktree-ignore {check?}, account-pin {login,name,email,origin} or {byRepo:{[repoKey]:{login,name,email,origin}}}, delegate-* {goal,scope?,exclusions?,requiresWrite?,allowedPaths?,writeMode?}. Scripts, paths, env, permissions, and secrets are forbidden.' },
+      ticket: { type: 'string', description: 'Optional traceability reference; lightweight tasks do not require a GitHub Issue.' },
+      reason: { type: 'string', description: 'Optional short reason for pause/revoke/escalate actions.' },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: true,
+        properties: {
+          accepted: { type: 'boolean', required: true },
+          duplicate: { type: 'boolean' },
+          batchId: { type: 'string' },
+          requestId: { type: 'string' },
+          spaceId: { type: 'string' },
+          action: { type: 'string' },
+          operation: { type: 'string' },
+          status: { type: 'string', required: true },
+          backgroundStarted: { type: 'boolean' },
+          formalSlotUsed: { type: 'boolean', required: true },
+          frozenTargets: { type: 'array', items: { type: 'string' } },
+          items: { type: 'array', items: { type: 'object', additionalProperties: true } },
+          summary: { type: 'string' },
+        },
+      },
+      render: (_args, value) => [{
+        type: 'text',
+        text: [
+          value.summary ?? `已受理异步交办（${value.status}）`,
+          `批次：${value.batchId ?? '-'} · 请求：${value.requestId ?? '-'} · 正式名额：未占用`,
+          ...(Array.isArray(value.items) ? value.items.slice(0, 12).map(item => `- ${item.displayName ?? item.repoKey} [${item.status}]${item.queueReason ? ' · ' + item.queueReason : ''}${item.errorCode ? ' · ' + item.errorCode : ''}`) : []),
+        ].join('\n'),
+      }],
+    },
+    async execute(args, exec) {
+      return ownerAsync.submit(args, { agent: exec?.agent ?? null })
+    },
+  }))
+  catalogTools.register(defineTool({
+    name: 'hive_owner_task_status',
+    description: 'Read-only, non-blocking query of submitted async owner/maintenance batches, per-repo verification evidence, queue/lock reasons, delivery states, and exceptions. Zero writes and never acquires repo write locks.',
+    parameters: {
+      spaceId: { type: 'string', description: 'Optional space ID filter' },
+      batchId: { type: 'string', description: 'Optional batch ID filter' },
+      requestId: { type: 'string', description: 'Optional request ID filter' },
+      taskId: { type: 'string', description: 'Optional task ID filter' },
+      repository: { type: 'string', description: 'Optional repository filter (owner/repo or workspaceId)' },
+      status: { type: 'string', description: 'Optional status filter: active, queued, waiting-lock, running, succeeded, already-satisfied, blocked, failed, unknown, paused, revoked, escalated, or all' },
+      limit: { type: 'number', description: 'Max tasks to return (default 50, max 200)' },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: true,
+        properties: {
+          checkedAt: { type: 'string', required: true },
+          zeroWrite: { type: 'boolean', required: true },
+          batches: { type: 'array', items: { type: 'object', additionalProperties: true } },
+          items: { type: 'array', items: { type: 'object', additionalProperties: true } },
+          counts: { type: 'object', additionalProperties: true },
+          summary: { type: 'string' },
+        },
+      },
+      render: (_args, value) => [{
+        type: 'text',
+        text: [
+          value.summary ?? `共 ${value.items?.length ?? 0} 项`,
+          `核对时间：${value.checkedAt}（零写入）`,
+          ...(Array.isArray(value.items) ? value.items.slice(0, 20).map(item => `- ${item.displayName ?? item.repoKey} [${item.operation}/${item.status}]${item.verification?.commit ? ' commit:' + item.verification.commit.slice(0, 12) : ''}${item.queueReason ? ' · ' + item.queueReason : ''}${item.reason ? ' · ' + item.reason : ''}`) : []),
+        ].join('\n'),
+      }],
+    },
+    async execute(args, exec) {
+      return ownerAsync.status(args, { agent: exec?.agent ?? null })
     },
   }))
   catalogTools.register(defineTool({
@@ -3282,6 +3397,8 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     },
     async execute(args, exec) {
       const space = await resumeSpace({ store, workspaceRegistry: svc('workspaceRegistry'), spaceId: args.spaceId.trim(), agent: exec.agent })
+      ownerAsync.pumpQueue()
+      await ownerAsync.flushNotifications()
       await resumePendingAdjudications(space.id)
       // #135: a review fix queued by the paused space resumes with it. Tick only
       // after the authoritative resume succeeded; capacity failures are not allowed
