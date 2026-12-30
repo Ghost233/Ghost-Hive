@@ -317,14 +317,19 @@ export function boardContinueAutomaticIds(record) {
  * without a user message are skipped. The final open turn can be exposed for
  * preflight checks, but never changes the persistent stop gate.
  */
-export function summarizeUserTurns(events, deliveryIdList = [], { includeOpen = false, extraAutomaticIds = [], humanEvents = null } = {}) {
+export function summarizeUserTurns(events, deliveryIdList = [], { includeOpen = false, extraAutomaticIds = [], humanEvents = null, eachUserMessage = false } = {}) {
   const allowed = humanEvents ? new Set(humanEvents) : null
   const deliveryIds = new Set(deliveryIdList.filter(id => typeof id === 'string' && id !== ''))
   const extraIds = new Set(extraAutomaticIds.filter(id => typeof id === 'string' && id !== ''))
   const turns = []
+  const earlier = []
   let current = null
   const close = (allowOpen = false) => {
-    if (current !== null && current.userSeq !== null && (current.endKind !== null || allowOpen)) turns.push(current)
+    if (current !== null && current.userSeq !== null && (current.endKind !== null || allowOpen)) {
+      for (const message of earlier) turns.push({ ...message, endKind: current.endKind })
+      turns.push(current)
+    }
+    earlier.length = 0
     current = null
   }
   for (const event of Array.isArray(events) ? events : []) {
@@ -335,7 +340,8 @@ export function summarizeUserTurns(events, deliveryIdList = [], { includeOpen = 
       if (current !== null && (current.turn === null || event.data?.turn === current.turn)) current.endKind = event.data?.reason?.kind ?? (event.data?.reason ? String(event.data.reason) : null)
     } else if (event?.type === 'user/message' && event.data?.source?.kind === 'user') {
       if (current === null) current = { seq: event.seq, turn: null, userSeq: null, kind: null, hive: false, text: '', endKind: null, toolNames: [] }
-      if (current.userSeq === null) {
+      if (eachUserMessage && current.userSeq !== null) earlier.push({ ...current })
+      if (eachUserMessage || current.userSeq === null) {
         current.userSeq = event.seq
         current.registered = deliveryIds.has(event.data.source.rpcId)
         // #19/#43 source discipline: only an actual native user source counts as
@@ -345,7 +351,9 @@ export function summarizeUserTurns(events, deliveryIdList = [], { includeOpen = 
         current.hive = isHiveUserMessage(event.data, deliveryIds, extraIds) || (allowed !== null && !allowed.has(event))
         // FULL message text: continue classification must never see a truncated
         // head (a long "继续……先别恢复" message would otherwise false-match).
-        current.text = userTextOf(event.data)
+        current.text = eachUserMessage && Array.isArray(event.data.content)
+          ? event.data.content.filter(block => block?.type === 'text').map(block => block.text).join('\n')
+          : userTextOf(event.data)
       }
     } else if (event?.type === 'tool/call') {
       if (current !== null && typeof event.data?.name === 'string') current.toolNames.push(event.data.name)

@@ -155,8 +155,11 @@ function turnAuthorizes(record, turn) {
     const key = targetOf(record).issueKey
     return source.managerProof === managerProof(text, key, record.queue?.after ?? '')
   }
-  if (!hasImmediateStartIntent(text)) return false
   const issueKey = targetOf(record).issueKey
+  // Repository intent is not a manager approval. Preserve the local START policy.
+  if (source?.intentProof) return [issueKey, record.parentKey].some(key => key && source.intentProof === managerProof(text, key))
+  // Older records have no proof. Only those still need the original parser.
+  if (!hasImmediateStartIntent(text)) return false
   const analysis = analyzeUserInstruction(text)
   if (analysis?.startRequested !== true) return false
   if (analysis?.kind === 'takeover') {
@@ -190,7 +193,7 @@ export async function verifyStartSource(record, { readEvents } = {}) {
   let events
   try { events = await readEvents(sessionId) } catch { return { ok: false, pending: true, reason: 'source-unreadable', fingerprint: null, evidence: null } }
   if (!Array.isArray(events)) return { ok: false, pending: true, reason: 'source-unreadable', fingerprint: null, evidence: null }
-  const turns = summarizeUserTurns(events, [], { includeOpen: true })
+  const turns = summarizeUserTurns(events, [], { includeOpen: true, eachUserMessage: true })
   const { bound, reason: boundReason } = boundTurnOf(record, turns)
   if (!bound) return { ok: false, pending: false, reason: boundReason, fingerprint: null, evidence: { sessionId, target, binding: intent.source ?? null } }
   const boundOpen = bound.endKind === null || bound.endKind === undefined
@@ -220,12 +223,7 @@ export async function verifyStartSource(record, { readEvents } = {}) {
     if (!questioning && DEFER_START_RE.test(text) && (mentions || refs.length === 0)) {
       return { ok: false, pending: false, reason: 'source-superseded', fingerprint: null, evidence: { sessionId, userSeq: turn.userSeq, turnSeq: turn.seq, endKind: turn.endKind ?? null, target } }
     }
-    if (!mentions) continue
-    if (turn.endKind === null || turn.endKind === undefined) { openMatch = true; continue }
-    if (turnAuthorizes(record, turn)) continue
-    // Neutral progress questions/discussion after the bound turn do not silently
-    // cancel a still-valid authorization; only explicit revocation/deferral does.
-    continue
+    if (mentions && turn.endKind == null) openMatch = true
   }
   if (openMatch) return { ok: false, pending: true, reason: 'source-turn-open', fingerprint: null, evidence: { sessionId, userSeq: bound.userSeq, turnSeq: bound.seq, bindings: intent.source, target } }
   const fingerprint = digest(`${sessionId}:${bound.userSeq}:${bound.seq}:${bound.text}`)

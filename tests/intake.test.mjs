@@ -9,6 +9,13 @@ import { openIntakeStore } from '../plugin/dsh-ghost-hive/lib/intake-store.js'
 import { executeTakeover, executeProgressQuery, findCallerRepos } from '../plugin/dsh-ghost-hive/lib/intake.js'
 import { verifyStartSource } from '../plugin/dsh-ghost-hive/lib/start/source.js'
 
+import { managerProof } from '../plugin/dsh-ghost-hive/lib/manager-instruction.js'
+
+function expectedSource(turn, number) {
+  const key = `acme-org/service-alpha#${number}`
+  return { userSeq: turn * 3 - 1, turnSeq: turn * 3 - 2, turn, intentProof: managerProof(`接管 ${key} 并开工`, 'github.com/' + key) }
+}
+
 function tempDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-hive-intake-test-'))
 }
@@ -250,7 +257,7 @@ test('executeTakeover derives startIntent from current user instruction even whe
   // Model omits startRequested=false, but user explicitly said 接管并开工
   const started = await executeTakeover({ listSpaces, workspaceRegistry, intakeStore, readIssue: fakeReadIssue, agent: fakeAgent({ text: '接管 acme-org/service-alpha#18 并开工' }), reference: 'acme-org/service-alpha#18', startRequested: false })
   assert.equal(started.record.startIntent.requested, true)
-  assert.deepEqual(started.record.startIntent.source, { userSeq: 2, turnSeq: 1, turn: 1 }, 'startIntent is bound to the exact native user turn, never rediscovered later')
+  assert.deepEqual(started.record.startIntent.source, expectedSource(1, 18), 'startIntent is bound to the exact native user turn, never rediscovered later')
   assert.equal(started.readyToStart, true)
   assert.equal(started.requiresSecondApproval, false)
 
@@ -291,7 +298,7 @@ test('fresh explicit takeover rebinds legacy unbound start intent to the current
   assert.equal((await verifyStartSource(before, { readEvents: async () => events })).reason, 'source-unbound')
   const rebound = await executeTakeover({ listSpaces, workspaceRegistry, intakeStore, readIssue: fakeReadIssue, agent, reference: 'acme-org/service-alpha#18' })
   assert.equal(rebound.startRecorded, true)
-  assert.deepEqual(rebound.record.startIntent.source, { userSeq: 5, turnSeq: 4, turn: 2 }, 'uses the current turn, not an older matching turn in history')
+  assert.deepEqual(rebound.record.startIntent.source, expectedSource(2, 18), 'uses the current turn, not an older matching turn in history')
   assert.equal(rebound.record.startIntent.requested, true)
   const verified = await verifyStartSource(rebound.record, { readEvents: async () => events })
   assert.equal(verified.ok, true)
@@ -331,7 +338,7 @@ test('revoked or deferred old bound source can be rebound only by a fresh explic
     assert.equal((await verifyStartSource(stale, { readEvents: async () => events })).reason, expected)
     const rebound = await executeTakeover({ listSpaces, workspaceRegistry, intakeStore, readIssue: async () => issue, agent: fakeAgent({ events }), reference: 'acme-org/service-alpha#' + number })
     assert.equal(rebound.startRecorded, true)
-    assert.deepEqual(rebound.record.startIntent.source, { userSeq: 8, turnSeq: 7, turn: 3 })
+    assert.deepEqual(rebound.record.startIntent.source, expectedSource(3, number))
     const verified = await verifyStartSource(rebound.record, { readEvents: async () => events })
     assert.equal(verified.ok, true, expected + ' old source is replaced by the fresh explicit current turn')
     fs.rmSync(root, { recursive: true, force: true })
@@ -372,7 +379,7 @@ test('fresh takeover rebinds executable children without authorizing their summa
   assert.equal((await verifyStartSource(intakeStore.getTakeover(parentRef), { readEvents: async () => events })).reason, 'source-unbound')
   for (const number of [101]) {
     const record = intakeStore.listTakeovers().find(item => item.number === number)
-    assert.deepEqual(record.startIntent.source, { userSeq: 5, turnSeq: 4, turn: 2 }, 'legacy unbound parent/child #' + number)
+    assert.deepEqual(record.startIntent.source, expectedSource(2, 100), 'legacy unbound parent/child #' + number)
     assert.equal((await verifyStartSource(record, { readEvents: async () => events })).ok, true, 'parent/child #' + number)
   }
   // A second genuinely fresh explicit takeover replaces the still-valid old binding on both parent and planned child.
@@ -386,7 +393,7 @@ test('fresh takeover rebinds executable children without authorizing their summa
   assert.equal((await verifyStartSource(intakeStore.getTakeover(parentRef), { readEvents: async () => events })).reason, 'source-unbound')
   for (const number of [101]) {
     const record = intakeStore.listTakeovers().find(item => item.number === number)
-    assert.deepEqual(record.startIntent.source, { userSeq: 8, turnSeq: 7, turn: 3 }, 'fresh parent/child #' + number)
+    assert.deepEqual(record.startIntent.source, expectedSource(3, 100), 'fresh parent/child #' + number)
     assert.equal((await verifyStartSource(record, { readEvents: async () => events })).ok, true, 'rebound parent/child #' + number)
   }
   const before = intakeStore.listTakeovers().map(record => ({ number: record.number, startIntent: record.startIntent, activity: record.activity.length }))
@@ -394,6 +401,21 @@ test('fresh takeover rebinds executable children without authorizing their summa
   assert.equal(repeat.startRecorded, false)
   assert.deepEqual(intakeStore.listTakeovers().map(record => ({ number: record.number, startIntent: record.startIntent, activity: record.activity.length })), before)
   fs.rmSync(root, { recursive: true, force: true })
+})
+
+test('single repository uses the same semantic decision and keeps registration separate from start', async t => {
+  const { take } = retakeFixture(t)
+  const text = 'acme-org/service-alpha#18 这块弄一下吧'
+  const events = [...turnEvents(text), { type: 'turn/end', seq: 4, data: { turn: 1, reason: { kind: 'completed' } } }]
+  const interpret = async () => ({ decision: 'allow', startRequested: true })
+  const { record } = await take(18, 0, { text, interpret })
+  const check = () => verifyStartSource(record, { readEvents: async () => events })
+  assert.equal((await check()).ok, true)
+  events[1].data.content[0].text = '这是另一件事'
+  assert.equal((await check()).ok, false)
+  const queued = await take(19, 1, { text: 'acme-org/service-alpha#19 先记下来', interpret: async () => ({ decision: 'allow', startRequested: false }) })
+  assert.equal(queued.record.startIntent.requested, false)
+  await assert.rejects(take(20, 2, { text: 'acme-org/service-alpha#19 也弄一下', interpret }))
 })
 
 function retakeFixture(t) {
@@ -651,9 +673,8 @@ test('indirect, conditional-takeover, reported-speech and conflicting commands a
     await assert.rejects(
       executeTakeover({ listSpaces: () => [space], workspaceRegistry, intakeStore, readIssue: countingReadIssue, agent: fakeAgent({ text }), reference: 'acme-org/service-alpha#18' }),
       error => error.code === 'EXPLICIT_INTENT_REQUIRED'
-        && error.message.includes('接管 owner/repo#编号')
-        && error.message.includes('接管 acme-org/service-alpha#18 并开工')
-        && error.message.includes('新建工单回执均不自动授权'),
+        && error.message.includes('acme-org/service-alpha#18')
+        && !error.message.includes('请发送明确指令'),
     )
   }
   assert.equal(reads, 0)

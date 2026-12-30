@@ -39,6 +39,57 @@ async function fixture(t, text = ordered) {
   return { h, args, events, file }
 }
 
+test('manager interprets ordinary wording once and replays the exact message even after a briefing', async t => {
+  const { args, events, h } = await fixture(t, 'acme/repo#24 这块弄一下吧')
+  const user = events.find(e => e.type === 'user/message' && e.data.source.kind === 'user')
+  events.splice(events.indexOf(user), 0, { ...user, data: { ...user.data, content: [{ type: 'text', text: '前文' }] } })
+  user.seq++
+  events.at(-1).seq++
+  let calls = 0
+  const { record } = await executeTakeover({ ...args, interpret: async () => { calls++; return { decision: 'allow' } } })
+  assert.equal((await h.authorization.evaluate(record)).effect, 'allow')
+  assert.equal(calls, 1)
+  events.splice(-1, 0, { ...user, seq: ++events.at(-1).seq - 1, data: { ...user.data, content: [{ type: 'text', text: '先别开工' }] } })
+  assert.equal((await h.authorization.evaluate(record)).reason, 'source-revoked')
+})
+
+test('one word accepts only the previous proposal, never a target supplied by the tool', async t => {
+  const { args, events, h } = await fixture(t, '行')
+  const interpret = async ({ evidence }) => {
+    assert.match(evidence.proposal, /acme\/repo#24/)
+    assert.equal(evidence.text, '行')
+    return { decision: 'allow' }
+  }
+  await assert.rejects(executeTakeover({ ...args, interpret }), /未接管/)
+  for (const event of events) event.seq += 5
+  events.unshift({ type: 'turn/start', seq: 0 },
+    { type: 'user/message', seq: 1, data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '有什么安排' }] } },
+    { type: 'assistant/message', seq: 2, data: { message: { content: [{ type: 'text', text: '现在着手解决 acme/repo#24，可以吗？' }] } } },
+    { type: 'turn/end', seq: 3, data: { reason: { kind: 'completed' } } })
+  await assert.rejects(executeTakeover({ ...args, reference: 'acme/go#531', interpret }), /首单/)
+  const { record } = await executeTakeover({ ...args, interpret })
+  assert.equal((await h.authorization.evaluate(record)).effect, 'allow')
+})
+
+test('semantic reply distinguishes registration, parallel work, refusal and malformed output', async t => {
+  const { args } = await fixture(t, 'acme/repo#24 和 acme/go#531 这两件一起弄吧')
+  const { createDiscoverTakeoverModelAuthorizer } = await import('../../plugin/dsh-ghost-hive/lib/authorization/discover-takeover-policy.js')
+  let reply
+  const interpret = createDiscoverTakeoverModelAuthorizer({ interpretInstruction: true,
+    getSelection: () => ({ provider: 'mock', model: 'test' }),
+    llm: { async *stream() { yield { type: 'text-delta', text: JSON.stringify(reply) } } },
+  })
+  const take = () => executeTakeover({ ...args, interpret })
+  for (reply of [{ decision: 'deny' }, { decision: 'allow' }, { decision: 'uncertain' }]) {
+    await assert.rejects(take(), /未接管/)
+    assert.equal(args.intakeStore.listTakeovers().length, 0)
+  }
+  reply = { decision: 'allow', startRequested: true, ordered: false }
+  const result = await take()
+  assert.equal(result.batch[1].record.queue.after, undefined)
+  assert.ok(result.batch.every(item => item.record.startIntent.requested))
+})
+
 test('a direct manager start satisfies manual confirmation only for the bound user turn', async t => {
   const { h, args } = await fixture(t, '接管 acme/repo#24 并开工。')
   await executeTakeover(args)

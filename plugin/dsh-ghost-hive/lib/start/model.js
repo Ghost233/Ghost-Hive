@@ -22,7 +22,7 @@ export function buildStartModelPrompt({ record, policy, source }) {
   return JSON.stringify(data)
 }
 
-export function parseStartModelReply(text) {
+export function parseStartModelReply(text, { interpretInstruction = false } = {}) {
   if (typeof text !== 'string') return { decision: 'uncertain', reason: 'invalid-response' }
   let cleaned = text.trim()
   const fenced = /^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(cleaned)
@@ -32,6 +32,10 @@ export function parseStartModelReply(text) {
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return { decision: 'uncertain', reason: 'invalid-response' }
     if (!['allow', 'deny', 'uncertain'].includes(parsed.decision)) return { decision: 'uncertain', reason: 'invalid-decision' }
     const reason = typeof parsed.reason === 'string' && parsed.reason.trim() !== '' ? parsed.reason.trim().slice(0, 300) : parsed.decision
+    if (interpretInstruction && parsed.decision === 'allow') {
+      if (typeof parsed.startRequested !== 'boolean' || typeof parsed.ordered !== 'boolean') return { decision: 'uncertain', reason: 'invalid-response' }
+      return { decision: 'allow', reason, startRequested: parsed.startRequested, ordered: parsed.ordered }
+    }
     return { decision: parsed.decision, reason }
   } catch { return { decision: 'uncertain', reason: 'invalid-response' } }
 }
