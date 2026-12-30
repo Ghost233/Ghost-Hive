@@ -1742,7 +1742,7 @@ window.__ModuleLoader__.load({
         cancelGithubFailed: '关单失败',
         cancelGithubUnknown: '状态不明',
         cancelHistoryTitle: '取消历史',
-        cancelHistoryHint: '已取消工单保留在此供回溯，不提供继续操作。',
+        cancelHistoryHint: '已取消工单保留在此供回溯，不自动恢复且不提供直接继续或派发按钮；如需重新开工，请在原主管或所属主会话明确发送含 owner/repo#编号 的“重新接管并开工”。',
         cancelHistoryColAt: '取消时间',
         cancelHistoryColReason: '取消原因',
         cancelHistoryColGithub: 'GitHub 状态',
@@ -2899,7 +2899,7 @@ window.__ModuleLoader__.load({
         cancelGithubFailed: 'Close failed',
         cancelGithubUnknown: 'Unknown',
         cancelHistoryTitle: 'Cancellation history',
-        cancelHistoryHint: 'Cancelled issues remain here for audit and cannot be resumed.',
+        cancelHistoryHint: 'Cancelled issues remain here for audit, never auto-revive, and have no direct resume or dispatch button. To restart, explicitly send “重新接管并开工” with owner/repo#number in the original manager or owning main session.',
         cancelHistoryColAt: 'Cancelled at',
         cancelHistoryColReason: 'Reason',
         cancelHistoryColGithub: 'GitHub status',
@@ -5345,6 +5345,15 @@ window.__ModuleLoader__.load({
 
     function CancelledHistorySection({ t, rows, onOpenIssue, onLocateSession }) {
       const list = Array.isArray(rows) ? rows : []
+      const seenKeys = new Map()
+      const rowKeyOf = (row, index) => {
+        const base = typeof row?.historyKey === 'string' && row.historyKey.trim() !== ''
+          ? row.historyKey.trim()
+          : `${row?.spaceId ?? ''}:${row?.key ?? ''}:${row?.adjustmentId ?? `${row?.cancelledAt ?? ''}#${index}`}`
+        const count = (seenKeys.get(base) ?? 0) + 1
+        seenKeys.set(base, count)
+        return count === 1 ? base : `${base}#${count}`
+      }
       return h('details', { className: 'hive-card hive-pages-details hive-pages-cancel-history', 'data-hive-cancel-history': 'true' },
           h('summary', null,
           h('span', { className: 'hive-label' }, `${t('cancelHistoryTitle')} · ${list.length}`),
@@ -5358,11 +5367,17 @@ window.__ModuleLoader__.load({
                 h('th', { scope: 'col' }, t('cancelHistoryColReason')),
                 h('th', { scope: 'col' }, t('cancelHistoryColGithub')),
               h('th', { scope: 'col' }, t('colActions')))),
-              h('tbody', null, list.map(row => {
+              h('tbody', null, list.map((row, index) => {
                 const ghStatus = cancelGithubStatusOf(row.github)
                 const ghMeta = CANCEL_GITHUB_META[ghStatus]
                 const issueUrl = safeHttpHref(row.url)
-                return h('tr', { key: `${row.spaceId ?? ''}:${row.key}`, 'data-hive-cancelled-row': row.key },
+                const rowSessionId = typeof row.sessionId === 'string' && row.sessionId.trim() !== '' ? row.sessionId : null
+                return h('tr', {
+                  key: rowKeyOf(row, index),
+                  className: 'hive-issue-row',
+                  'data-hive-cancelled-row': row.key,
+                  'data-hive-cancelled-adjustment': row.adjustmentId ?? undefined,
+                },
                 h('td', { 'data-label': t('colIssue'), className: 'hive-cell-skip-label' },
                   h('div', { className: 'hive-cell-main' },
                       h('button', {
@@ -5378,8 +5393,8 @@ window.__ModuleLoader__.load({
                     row.githubReason && ['failed', 'unknown'].includes(ghStatus) ? h('div', { className: 'hive-cell-muted' }, row.githubReason) : null),
                 h('td', { 'data-label': t('colActions'), className: 'hive-cell-actions' },
                     issueUrl ? h('a', { className: 'hive-btn hive-btn-sm', href: issueUrl, target: '_blank', rel: 'noreferrer' }, t('openIssue')) : null,
-                    row.sessionId ? h('button', { type: 'button', className: 'hive-btn hive-btn-sm', onClick: () => onLocateSession?.(row.sessionId) }, t('todoLocateSession')) : null,
-                    !issueUrl && !row.sessionId ? h('span', { className: 'hive-cell-muted' }, '—') : null))
+                    rowSessionId ? h('button', { type: 'button', className: 'hive-btn hive-btn-sm', onClick: () => onLocateSession?.(rowSessionId) }, t('todoLocateSession')) : null,
+                    !issueUrl && !rowSessionId ? h('span', { className: 'hive-cell-muted' }, '—') : null))
               }))))))
     }
 

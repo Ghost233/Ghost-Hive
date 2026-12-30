@@ -9,8 +9,12 @@ const ISSUE_JSON_FIELDS = 'number,title,body,state,stateReason,labels,url,author
 const MAX_BODY_EXCERPT = 2000
 const REF_PATTERN = /https:\/\/github\.com\/([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))\/([A-Za-z0-9_.-]+)\/issues\/(\d+)(?!\d)|(?<![A-Za-z0-9_./-])([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))\/([A-Za-z0-9_.-]+)#(\d+)(?!\d)/g
 const REF_SRC = '(?:https://github\\.com/([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))\\/([A-Za-z0-9_.-]+)\\/issues\\/(\\d+)(?!\\d)|([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))\\/([A-Za-z0-9_.-]+)#(\\d+)(?!\\d))'
-const ZH_COMMAND_RE = new RegExp(`^(?:(?:请|麻烦|帮我|请帮我)\\s*)?(?:(?:再\\s*接管\\s*一次|再次接管)|(?:(?:立即|现在|直接|正式)\\s*)?接管)\\s*${REF_SRC}(?:\\s*(?:并|同时|然后|立即|直接|马上)\\s*(开工|开始执行|开始开发|启动执行))?$`)
-const EN_COMMAND_RE = new RegExp(`^(?:please\\s+)?(?:take\\s+over|takeover)\\s+${REF_SRC}(?:\\s+and\\s+(start|execute))?$`, 'i')
+const ZH_PREFIX_SRC = '(?:(?:请|麻烦|帮我|请帮我)\\s*)?(?:(?:立即|现在|直接|正式)\\s*)?'
+const ZH_TAKEOVER_VERB_SRC = '(?:再\\s*接管\\s*一次|再次\\s*(?:接管|开工|安排)|重新\\s*(?:接管|开工|安排)|接管)'
+const ZH_START_SUFFIX_SRC = '(?:并|同时|然后|立即|直接|马上)\\s*(?:重新\\s*)?(?:开工|开始执行|开始开发|启动执行)'
+const ZH_COMMAND_RE = new RegExp(`^${ZH_PREFIX_SRC}${ZH_TAKEOVER_VERB_SRC}\\s*${REF_SRC}(?:\\s*${ZH_START_SUFFIX_SRC})?$`)
+const ZH_COMBINED_COMMAND_RE = new RegExp(`^${ZH_PREFIX_SRC}${ZH_TAKEOVER_VERB_SRC}\\s*${ZH_START_SUFFIX_SRC}\\s*${REF_SRC}$`)
+const EN_COMMAND_RE = new RegExp(`^(?:please\\s+)?(?:re[-\\s]?take\\s*over|retake|take\\s+over|takeover|re-?start|re-?arrange)\\s+${REF_SRC}(?:\\s+and\\s+(?:re-?)?(start|execute))?$`, 'i')
 
 export class IssueIntakeError extends Error {
   constructor(code, message) {
@@ -130,13 +134,14 @@ const SCOPE_ONLY_RE = new RegExp('(?:^|[\\s。！？!?；;，,])(?:只|仅|限�
 const SCOPE_EXCLUDE_RE = /(?:不处理|不纳入|排除|跳过|除了|除外|exclude|skip|except)\s*[:：]?\s*/i
 const PARENT_ONLY_RE = /只接管主单|仅主单|只主单|不展开子单|不接管子单|parent\s+only|root\s+only/i
 const TAKEOVER_VERB_RE = /接管|\b(?:take\s*over|takeover)\b/i
+const ARRANGE_CONFLICT_RE = /(?:不要|先不要|别|勿|先别|暂不|先不|取消|撤回|撤销|拒绝|不)\s*(?:重新\s*)?安排/
 const ADJUST_ACTION_RE = /^(追加|增加|加入|纳入|增补|取消|移除|移出|撤下|撤销|修改|替换|换成|改为|add|append|cancel|remove|drop|replace|modify)(?![A-Za-z])/i
 const ADJUST_PREFIX_RE = /^(?:调整|变更|更新)\s*[：:，,]?\s*/i
 const ADJUST_TO_RE = /^\s*(?:为|成|换成|替换为|改为|->|→)\s*/
 const ADJUST_CONDITIONAL_RE = /如果|假如|要是|若|等到|等待|等测试|等审核|等确认|等完成|以后|之后|稍后|晚点|暂缓|暂时不|先别|先不|不要|别\s*(?:追加|取消|修改|移除)|maybe|\bif\b|\bunless\b|\blater\b|\bafter\b|\bonce\b|\buntil\b/i
 const CONDITIONAL_START_RE = /等|待|以后|之后|稍后|晚点|才能|如果|若|暂缓|\b(?:later|after|once|until|if)\b/i
-const NEGATED_START_RE = /(?:不要|别|勿|先别|暂不|先不|不|未|尚未|无需|不用)\s*(?:开工|开始执行|开始开发|启动执行|启动|执行)|只接管不开工|\b(?:do not|don't|not|never)\s+(?:start|execute)\b/i
-const START_RE = /开工|开始执行|开始开发|启动执行|立即执行|\b(?:start|execute)\b/i
+const NEGATED_START_RE = /(?:不要|先不要|别|勿|先别|暂不|先不|不|未|尚未|无需|不用)\s*(?:(?:重新|再次|再)\s*)?(?:开工|开始执行|开始开发|启动执行|启动|执行)|只(?:重新)?接管不(?:重新)?开工|\b(?:do not|don't|not|never)\s+(?:re-?)?(?:start|execute)\b/i
+const START_RE = /开工|开始执行|开始开发|启动执行|立即执行|\b(?:re-?start|start|execute)\b/i
 
 function refsInText(text, baseRef) {
   const refs = []
@@ -247,9 +252,12 @@ function refFromMatch(match) {
 
 function matchDirectCommand(clause) {
   const trimmed = clause.trim()
-  for (const re of [ZH_COMMAND_RE, EN_COMMAND_RE]) {
+  for (const re of [ZH_COMMAND_RE, ZH_COMBINED_COMMAND_RE, EN_COMMAND_RE]) {
     const match = re.exec(trimmed)
-    if (match) return { ref: refFromMatch(match) }
+    if (match) {
+      const ref = refFromMatch(match)
+      if (ref) return { ref }
+    }
   }
   return null
 }
@@ -278,7 +286,7 @@ function parseScope(text, rootRef) {
     if (candidates.length === 0) break
     candidates.sort((a, b) => a.index - b.index || b.length - a.length)
     const next = candidates[0]
-    if (TAKEOVER_VERB_RE.test(rest.slice(0, next.index))) return { conflict: true }
+    if (TAKEOVER_VERB_RE.test(rest.slice(0, next.index)) || ARRANGE_CONFLICT_RE.test(rest.slice(0, next.index))) return { conflict: true }
     rest = rest.slice(next.index + next.length)
     if (next.type === 'parent') {
       if (parentOnly) return { error: '重复的主单限定' }
@@ -301,7 +309,7 @@ function parseScope(text, rootRef) {
     }
     rest = parsed.rest
   }
-  if (TAKEOVER_VERB_RE.test(rest)) return { conflict: true }
+  if (TAKEOVER_VERB_RE.test(rest) || ARRANGE_CONFLICT_RE.test(rest)) return { conflict: true }
   if (parentOnly && (onlyRefs || excludedRefs)) return { error: '「只接管主单」不能与子单列表同时使用' }
   if (parentOnly) return { scope: { mode: 'parent-only', references: [], excluded: [] } }
   if (onlyRefs) return { scope: { mode: 'only', references: onlyRefs, excluded: excludedRefs ?? [] } }
@@ -420,16 +428,16 @@ const MANAGER_QUOTE_OR_BLOCK_RE = /[""“”「」『』]|^\s*>|```|\`[^\`]*#\d+
 const MANAGER_QUESTION_RE = /[？?]|(?:吗|呢|么)\s*[。.!！]?$|是否|要不要|能不能|可不可以|该不该|是不是|可否|能否|怎么样|如何|怎么看|你觉得|你认为|请问|\b(?:should|could|would|can|may|whether|what\s+about|how\s+about)\b/i
 const MANAGER_REPORTED_OR_DISCUSSION_RE = /(?:他|她|它|他们|她们|有人|大家|别人|刚才|之前|上面|主管|用户|客户|甲方|同事|群里|文档里?|工单里?|issue里?)\s*(?:说|表示|提到|提议|建议|声称|写道|写着|回复|评论)|听说|据说|转述|引用|原话|讨论|聊聊|分析一下|评估一下|总结一下|看看.{0,12}(?:风险|情况|怎么样|方案|可行性)|说说|说一下|例如|比如|举例|示例|模板|文案|这样说|这样发|意思是|我打算|打算|准备|考虑(?:一下)?|先聊聊|example|suppose|\b(?:said|says|told|asked|reported|quoted?)\b/i
 const MANAGER_CONDITIONAL_RE = /如果|假如|要是|若(?!干)|一旦|除非|只有|暂缓|暂时不|稍后|晚点|待会|回头|改天|明天|下周|下个月|以后|\b(?:if|unless|when|later|tomorrow|maybe|perhaps|once\s+(?:approved|confirmed|reviewed|merged|ready))\b/i
-const MANAGER_NEGATED_ACTION_RE = /(?:不要|(?<!分)别|勿|无需|不用|不必|不需要|并非|不是要|没让|未让|先别|先不|暂不|暂时不|拒绝|取消|撤销|撤回|禁止|停止|不(?=(?:让|叫|由|交给|派给|委派|安排|通知|接管|处理|去做|做|执行|负责|跟进|启动(?!执行)|推进|交接|协商|动|碰)))\s*(?:让|叫|由|交给|派给|委派|安排|通知|Hive|hive|项目主管|主管|对应|各个?|仓库|负责人|owner|\s)*(?:接管|处理|去做|做|执行|负责|跟进|启动(?!执行)|推进|交接|协商|派发|动|碰)|\b(?:do\s+not|don't|never)\s+(?:take\s*over|handle|assign|delegate|work|run|do|execute)\b/i
+const MANAGER_NEGATED_ACTION_RE = /(?:不要|先不要|(?<!分)别|勿|无需|不用|不必|不需要|并非|不是要|没让|未让|先别|先不|暂不|暂时不|拒绝|取消|撤销|撤回|禁止|停止|不(?=(?:让|叫|由|交给|派给|委派|安排|通知|重新|再次|接管|处理|去做|做|执行|负责|跟进|启动(?!执行)|推进|交接|协商|动|碰)))\s*(?:让|叫|由|交给|派给|委派|安排|通知|Hive|hive|项目主管|主管|对应|各个?|仓库|负责人|owner|重新|再次|再|\s)*(?:接管|处理|去做|做|执行|负责|跟进|启动(?!执行)|推进|交接|协商|派发|安排|动|碰)|\b(?:do\s+not|don't|never)\s+(?:re-?take\s*over|retake|take\s*over|handle|assign|delegate|work|run|do|re-?arrange|re-?start|execute)\b/i
 const MANAGER_SCOPE_CONFLICT_RE = /排除|除外|不纳入|不处理|不做|(?<!分)别做|不要做|跳过|取消|撤销|撤回|忽略|除了|顺便|仅限主单|只接管主单|不要碰|(?<!分)别碰|再说|待定|\b(?:exclude|except|skip|cancel|drop|remove|ignore|parent\s+only|root\s+only)\b/i
 const MANAGER_PARALLEL_RE = /并行|同时(?:接管|开工|做|处理|执行|启动|推进)|\bparallel(?:ly)?\b/i
 const MANAGER_ORDER_RE = /按(?:先后)?顺序|依序|依次|先后顺序|串行|先.{0,80}(?:完成后再|做完后再|结束后再|搞定后再|然后|再|接着)|完成后(?:再|接着|继续)?|做完后(?:再|接着|继续)?|结束后(?:再|接着|继续)?|搞定后(?:再|接着|继续)?|然后(?:再|接着|继续)?(?:做|处理|接管|启动|执行)|\bin\s+order\b|\bsequentially\b|\bfirst\b.{0,80}\bthen\b/i
 const MANAGER_COMPLETION_SEQ_RE = /(?:完成后|做完后|结束后|搞定后)/
-const MANAGER_ACTOR_DELEGATE_RE = /^(?:(?:请|麻烦|帮我|请帮我|直接|现在|立即|马上)\s*)*(?:让|叫|由|请|麻烦|安排|委派|派|派给|交给|交由|通知)\s*(?:(?:Hive|hive|项目主管|空间总管|总管|主管|对应|各个?|各|相应|目标|相关|本|该|这(?:些|个|批)?)\s*(?:的\s*)?){0,4}(?:仓库)?(?:负责人|owner|Hive|hive)(?:\s*(?:们|去|来))?(?:\s*(?:按(?:先后)?顺序|依序|依次|串行|分别|并行|直接|立即|马上|现在|正式|先|一起|统一|全部))*(?:\s*(?:接管|开发|处理|跟进|负责|执行|启动|开工|做|推进|完成))/i
-const MANAGER_DIRECT_ORDER_RE = /^(?:(?:请|麻烦|帮我|请帮我|直接|现在|立即|马上)\s*)*(?:(?:按(?:先后)?顺序|依序|依次|串行)\s*(?:接管|处理|做|执行|开工|启动|完成)|先\s*(?:做|处理|接管|执行|启动|开工|完成))/i
-const MANAGER_DIRECT_MULTI_TAKEOVER_RE = /^(?:(?:请|麻烦|帮我|请帮我|直接|现在|立即|马上)\s*)*(?:接管(?:\s*(?:并|且)?\s*(?:开工|开始执行|开始开发|启动执行|立即执行))?|\b(?:take\s*over|takeover)\b)/i
-const MANAGER_START_RE = /开工|负责人(?:去|来)?开发|开始执行|开始开发|启动执行|立即执行|直接执行|马上执行|开始做|立即做|直接做|马上做|开始处理|先做|再做|接着做|按(?:先后)?顺序做|依次做|依序做|开始|\b(?:start|execute)\b/i
-const MANAGER_NEGATED_START_RE = /(?:不要|(?<!分)别|勿|先别|暂不|先不|不|未|尚未|无需|不用)\s*(?:开工|开始执行|开始开发|启动执行|启动|执行|开始)|只接管不开工|\b(?:do\s+not|don't|not|never)\s+(?:start|execute)\b/i
+const MANAGER_ACTOR_DELEGATE_RE = /^(?:(?:请|麻烦|帮我|请帮我|直接|现在|立即|马上)\s*)*(?:让|叫|由|请|麻烦|(?:(?:重新|再次)\s*)?安排|委派|派|派给|交给|交由|通知)\s*(?:(?:Hive|hive|项目主管|空间总管|总管|主管|对应|各个?|各|相应|目标|相关|本|该|这(?:些|个|批)?)\s*(?:的\s*)?){0,4}(?:仓库)?(?:负责人|owner|Hive|hive)(?:\s*(?:们|去|来))?(?:\s*(?:按(?:先后)?顺序|依序|依次|串行|分别|并行|直接|立即|马上|现在|正式|重新|再次|先|一起|统一|全部))*(?:\s*(?:接管|开发|处理|跟进|负责|执行|启动|开工|安排|做|推进|完成))/i
+const MANAGER_DIRECT_ORDER_RE = /^(?:(?:请|麻烦|帮我|请帮我|直接|现在|立即|马上)\s*)*(?:(?:重新\s*|再次\s*)?(?:按(?:先后)?顺序|依序|依次|串行)\s*(?:重新\s*|再次\s*)?(?:接管|处理|做|执行|开工|启动|安排|完成)|先\s*(?:重新\s*|再次\s*)?(?:做|处理|接管|执行|启动|开工|安排|完成))/i
+const MANAGER_DIRECT_MULTI_TAKEOVER_RE = /^(?:(?:请|麻烦|帮我|请帮我|直接|现在|立即|马上)\s*)*(?:(?:(?:重新|再次)\s*(?:接管|开工|安排)|接管)(?:\s*(?:并|且)?\s*(?:重新\s*)?(?:开工|开始执行|开始开发|启动执行|立即执行))?|\b(?:re-?take\s*over|retake|take\s*over|takeover|re-?start|re-?arrange)\b)/i
+const MANAGER_START_RE = /开工|负责人(?:去|来)?开发|开始执行|开始开发|启动执行|立即执行|直接执行|马上执行|开始做|立即做|直接做|马上做|开始处理|先做|再做|接着做|按(?:先后)?顺序做|依次做|依序做|开始|\b(?:re-?start|start|execute)\b/i
+const MANAGER_NEGATED_START_RE = /(?:不要|先不要|(?<!分)别|勿|先别|暂不|先不|不|未|尚未|无需|不用)\s*(?:(?:重新|再次|再)\s*)?(?:开工|开始执行|开始开发|启动执行|启动|执行|开始)|只(?:重新)?接管不(?:重新)?开工|\b(?:do\s+not|don't|not|never)\s+(?:re-?start|start|execute)\b/i
 const MANAGER_DEFERRED_START_RE = /(?:等|待|以后|之后|稍后|晚点|明天|下周|暂缓|才能).{0,12}(?:开工|开始执行|开始开发|启动执行|立即执行)|(?:开工|开始执行|开始开发|启动执行).{0,6}(?:再说|待定)|\b(?:later|tomorrow)\b.{0,12}\b(?:start|execute)\b/i
 const MANAGER_UNSUPPORTED_URL_RE = /https?:\/\/(?!github\.com\/[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})\/[A-Za-z0-9_.-]+\/issues\/\d+(?!\d))[^\s]+\/issues\/\d+/i
 const MANAGER_MALFORMED_TRIPLE_REF_RE = /(?<![A-Za-z0-9_./-])(?!github\.com\/)[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+#\d+/i
@@ -442,10 +450,10 @@ const MANAGER_REF_RE = new RegExp(
 )
 const MANAGER_DEFERRED_WAIT_RE = /等(?:一下|一会|会儿?|待|测试|审核|评审|验收|确认|批准|我|你|他|她|他们|通知|消息|回复|排期|明天|下周|下个月|以后|有空|空闲|晚点|稍后|发布|上线|合并|合入|部署|稳定)/
 const MANAGER_DEFERRED_DELEGATE_RE = /(?:等|待).{0,20}(?:接管|处理|派|交|通知|负责|安排)/
-const MANAGER_ONLY_SCOPE_RE = /(?:只|仅)\s*(?:接管|处理|做|执行|安排|负责)/
+const MANAGER_ONLY_SCOPE_RE = /(?:只|仅)\s*(?:重新\s*)?(?:接管|处理|做|执行|安排|负责)/
 const MANAGER_EXPANSION_RE = /全部|所有|整批|另外|其他|其余|同时|再做|然后做|并(?:且)?\s*(?:接管|处理|做|执行|安排|负责)|\s+(?:和|及|与|以及)\s+|、/
 const MANAGER_BOUND_REPO_RE = /^([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))\/([A-Za-z0-9_.-]+)$/
-const MANAGER_ONLY_START_NEG_RE = /^只接管不开工$/
+const MANAGER_ONLY_START_NEG_RE = /^只(?:重新)?接管不(?:重新)?开工$/
 const MANAGER_CLAUSE_SPLIT_RE = /[。！？!?\n，；,;]+/
 
 function buildBoundRepoIndex(boundRepos) {
@@ -646,7 +654,7 @@ export function analyzeRecoveryInstruction(text, ref) {
   return { kind: 'recovery', reason: null, action, references, errorBasis }
 }
 /** Read the latest real user message belonging to the current turn only (never across an earlier turn boundary). */
-export async function readCurrentTurnUserEvidence(agent, { requireOpen = false } = {}) {
+export async function readCurrentTurnUserEvidence(agent, { requireOpen = false, includeTime = false } = {}) {
   const events = await agent?.session?.readEvents?.() ?? []
   for (let index = events.length - 1; index >= 0; index--) {
     const event = events[index]
@@ -661,6 +669,7 @@ export async function readCurrentTurnUserEvidence(agent, { requireOpen = false }
         }
         return {
           text: (message.content ?? []).filter(block => block?.type === 'text').map(block => block.text).join('\n'),
+          ...(includeTime ? { time: event.time } : {}),
           userSeq: Number.isSafeInteger(event.seq) ? event.seq : null,
           turnSeq: Number.isSafeInteger(turnStart?.seq) ? turnStart.seq : null,
           turn: Number.isSafeInteger(turnStart?.data?.turn) ? turnStart.data.turn : Number.isSafeInteger(message?.turn) ? message.turn : null,

@@ -2072,11 +2072,37 @@ function managerTarget(callers, ref, context) {
   return { space, repo, managed: true }
 }
 
-// A manager call accepts the first reference as an anchor. Other targets are
-// derived from the same native turn, never from extra model arguments.
+function boardCancelled(record) {
+  return record?.scope?.state === 'cancelled' && record.scope.source === 'board'
+}
+
+async function renewalFor({ agent, evidence, record, executionStore, ref, space, model }) {
+  if (!boardCancelled(record) || record.spaceId !== space.id) return null
+  const current = await readCurrentTurnUserEvidence(agent, { requireOpen: true, includeTime: true })
+  const cancelledAt = Date.parse(record.scope.cancelledAt)
+  if (!Number.isSafeInteger(current.userSeq) || current.userSeq !== evidence.userSeq || current.text !== evidence.text
+    || !Number.isFinite(current.time) || !Number.isFinite(cancelledAt) || current.time < cancelledAt) {
+    throw new IssueIntakeError('STALE_RETAKE', '取消后需要当前用户重新发出接管指令。')
+  }
+  const target = { spaceId: space.id, repoKey: ref.repoKey, number: ref.number, adjustmentId: record.scope.adjustmentId }
+  const execution = executionStore?.getByIssue?.(ref.repoKey, ref.number)
+  // A previous attempt may have archived the execution before an intake write failed.
+  const previous = execution ?? executionStore?.getRetiredExecution?.(target)
+  return { intakeId: record.id, adjustmentId: target.adjustmentId, sessionId: previous?.sessionId ?? null, model,
+    retire() {
+      const live = executionStore?.getByIssue?.(ref.repoKey, ref.number)
+      if (live?.id !== execution?.id || live?.sessionId !== execution?.sessionId) throw new IssueIntakeError('EXECUTION_CHANGED', '执行登记已变化，请重新核实。')
+      if (live) executionStore.retireCancelledExecution(target)
+    },
+  }
+}
+
 export async function executeTakeoverBatch(options, deliver) {
   const { listSpaces, workspaceRegistry, agent, intakeStore } = options
   const anchor = parseIssueReference(options.reference)
+  // A cancellation that arrives during a remote read must win.
+  const cancellations = new Map(intakeStore.listTakeovers().filter(boardCancelled).map(r => [`${r.repoKey}#${r.number}`, r.scope.adjustmentId]))
+  options = { ...options, cancellations }
   const evidence = await readCurrentTurnUserEvidence(agent)
   const callers = findCallerRepos(options)
   const manager = callers.find(({ space, repo }) => space.multiRepoMode && mainSessionClaim(space, repo)
@@ -2101,12 +2127,12 @@ export async function executeTakeoverBatch(options, deliver) {
   }
   if (request.ordered) {
     const existing = intakeStore.listTakeovers().filter(r => r.spaceId === manager.space.id)
-    const predecessors = new Map(existing.map(r => [r.repoKey + '#' + r.number, r.queue?.after]))
+    const predecessors = new Map(existing.filter(r => !boardCancelled(r)).map(r => [r.repoKey + '#' + r.number, r.queue?.after]))
     for (const [i, ref] of request.references.entries()) {
       if (!i) continue
       const after = request.references[i - 1].key
       const prior = existing.find(r => r.repoKey === ref.repoKey && r.number === ref.number)
-      if (prior?.parentKey || prior?.plan || (prior?.queue?.after !== after && options.executionStore?.getByIssue?.(ref.repoKey, ref.number))) {
+      if (prior?.parentKey || (!boardCancelled(prior) && (prior?.plan || (prior?.queue?.after !== after && options.executionStore?.getByIssue?.(ref.repoKey, ref.number))))) {
         throw new IssueIntakeError('ORDER_CONFLICT', '后置单已有归属或执行记录，未提交本批。')
       }
       if (predecessors.get(ref.key) && predecessors.get(ref.key) !== after) throw new IssueIntakeError('ORDER_CONFLICT', '已登记的前置工单不同，请核对顺序。')
@@ -2137,6 +2163,7 @@ export async function executeTakeover(options) {
 }
 
 async function takeOne({
+  cancellations,
   inspectTarget = null,
   listSpaces,
   workspaceRegistry,
@@ -2264,6 +2291,39 @@ async function takeOne({
   // returns the incumbent, progress and result. It never detaches, re-expands sub-issues,
   // grants a second main access, or rewrites a cancelled/replaced record.
   const existingOwned = intakeStore.getTakeover(ref)
+  if (boardCancelled(existingOwned) && existingOwned.scope.adjustmentId !== cancellations.get(ref.key)) {
+    throw new IssueIntakeError('STALE_RETAKE', '读取期间已取消，请重新发送接管指令。')
+  }
+  const retake = await renewalFor({ agent, evidence: turnEvidence, record: existingOwned, executionStore, ref, space, model })
+  const startRenewedChild = existingOwned?.scope?.state === 'active' && existingOwned.cancellationHistory?.length
+    && !existingOwned.startIntent.requested && instruction.startRequested
+  if (existingOwned?.parentKey && existingOwned.spaceId === space.id && (retake || startRenewedChild)) {
+    const owner = intakeStore.listTakeovers().find(r => r.spaceId === space.id && `${r.repoKey}#${r.number}` === existingOwned.parentKey)
+    if (!owner || owner.mainSessionId !== sessionId || owner.scope?.state === 'cancelled' || owner.issueState === 'CLOSED') {
+      throw new IssueIntakeError('OWNER_INACTIVE', '请在原主管会话重新接管所属主单后，再接管子单。')
+    }
+    const item = owner.plan?.items.find(i => i.key === ref.key)
+    if (!item || item.replacementKey || (!retake && item.cancelled)) throw new IssueIntakeError('OWNER_CHANGED', '请核实子单所在的原主单计划。')
+    if (batch?.previous) throw new IssueIntakeError('ORDER_CONFLICT', '已有主单的子单请在原计划内安排顺序。')
+    const deps = await evaluateIssueDependencies({ space, issue, readIssue, env, ghPath, exec, cache: new Map() })
+    const readiness = applyDependencyReadiness(evaluateStartConditions(rootRepo, issue), deps)
+    const summary = item.role === 'summary' || item.summary === true
+    const after = item.queue?.after ?? existingOwned.queue?.after
+    const blockers = [...readiness.blockers]
+    if (after) blockers.push(`等待 ${after} 成功交付并通过独立审查`)
+    const ready = !summary && readiness.readyToStart && !item.replanBlocked
+    const queue = { ready: ready && !after, blockers, manualPriority: item.queue?.manualPriority ?? 0, ...(after ? { after } : {}) }
+    const startSource = { ...turnEvidence, ...(batch ? { managerProof: managerProof(userText, ref.key, after ?? '') } : {}) }
+    if (retake) retake.child = { readiness, queue, dependencies: deps.dependencies, dependencyDetails: deps.details,
+      dependencyBlockers: deps.blockers, dependencyUnresolved: deps.unresolved ?? [], missing: readiness.blockers,
+      executableScope: summary ? 'summary' : ready ? 'ready' : 'takeover-blocked' }
+    assertBinding(false)
+    assertRootTakeoverStillAllowed()
+    const result = intakeStore.takeOver({ space, ref, issue, sessionId, model, queue, retake, claimMainSession,
+      startRequested: !summary && instruction.startRequested, startSource })
+    return { ...result, ...readiness, readyToStart: queue.ready, blockers, ref, dependencies: deps.dependencies, dependencyDetails: deps.details,
+      ...intakeView(result.record, { intakeStore, executionStore }) }
+  }
   if (existingOwned && (existingOwned.spaceId !== space.id || existingOwned.parentKey)) {
     if (existingOwned.spaceId !== space.id) {
       // Keep the established cross-space refusal code and zero-write atomicity.
@@ -2314,11 +2374,11 @@ async function takeOne({
   const dependencyCache = new Map()
   const rootDependency = await evaluateIssueDependencies({ space, issue, readIssue, env, ghPath, exec, cache: dependencyCache })
   const after = batch?.previous ? batch.previous.repoKey + '#' + batch.previous.number : null
-  const priorOrder = existingOwned?.queue?.after
+  const priorOrder = retake ? null : existingOwned?.queue?.after
   const startSource = { userSeq: turnEvidence.userSeq, turnSeq: turnEvidence.turnSeq, turn: turnEvidence.turn,
     ...(batch ? { managerProof: managerProof(userText, ref.key, after ?? priorOrder ?? '') } : {}),
   }
-  function assertBinding() {
+  function assertBinding(checkExpansion = true) {
     const current = findCallerRepos({ listSpaces, workspaceRegistry, agent })
     const target = caller.managed ? managerTarget(current, ref, context) : current.find(entry => entry.space.id === space.id && repoMatchesReference(entry.repo, ref))
     const stillBound = target?.space.id === space.id && target.repo.workspaceId === rootRepo.workspaceId
@@ -2332,7 +2392,7 @@ async function takeOne({
       const parentLabel = typeof parent === 'string' ? parent : (parent?.key ?? parent?.url ?? (parent?.owner && parent?.repo && parent?.number ? `${parent.owner}/${parent.repo}#${parent.number}` : '身份不完整'))
       throw new IssueIntakeError('STANDALONE_PARENT_REQUIRES_MANAGER', `业务仓工单 ${ref.key} 带父单（${parentLabel}）；子单须沿用主单归属，未接管父单或协调仓父单须由空间主管核实归属，不能按业务仓独立单接管或移交负责人。本次未接管、未写入任何记录。`)
     }
-    if (incremental && !canExpand(space.id)) throw new IssueIntakeError('EXPANSION_PAUSED', '当前暂停，保留已核实的批次。')
+    if (checkExpansion && incremental && !canExpand(space.id)) throw new IssueIntakeError('EXPANSION_PAUSED', '当前暂停，保留已核实的批次。')
     return existing
   }
   const nowIso = now instanceof Date ? now.toISOString() : new Date(now).toISOString()
@@ -2370,7 +2430,7 @@ async function takeOne({
   let checkpoint = null
   let committedTakeover = null
   if (incremental) {
-    checkpoint = sameScope && !saved.exhausted ? structuredClone(saved) : {
+    checkpoint = !retake && sameScope && !saved.exhausted ? structuredClone(saved) : {
       version: 1, rootKey: ref.key, spaceId: space.id, scopeKey,
       // undefined is a legacy test reader that never exposed createdAt; an
       // explicit missing/invalid value is an unconfirmed identity, not legacy.
@@ -2455,6 +2515,7 @@ async function takeOne({
       const committed = intakeStore.takeOverPlan({
         space, rootRef: ref, rootIssue: issue, plan: authorizedBatch.plan, included: authorizedBatch.included, sessionId: checkpoint.sessionId, model: checkpoint.model,
         startSource: checkpoint.startSource, startRequested: checkpoint.startRequested, claimMainSession,
+        retake: committedTakeover ? null : retake,
       })
       committedTakeover = committed
       expectedCheckpoint = committed.plan.expansionCheckpoint
@@ -2499,9 +2560,9 @@ async function takeOne({
   const directStandalone = Boolean(standalone) && !structuralPlan
   if (!hasPlan || directStandalone) {
     const readiness = applyDependencyReadiness(evaluateStartConditions(rootRepo, issue), rootDependency)
-    if (after && (existing?.plan || existing?.parentKey || (priorOrder !== after && executionStore?.getByIssue?.(ref.repoKey, ref.number)))) throw new IssueIntakeError('ORDER_CONFLICT', '后置工单已进入其他计划或已经执行，无法追溯添加顺序。')
-    if (after && existing?.queue?.after && existing.queue.after !== after) throw new IssueIntakeError('ORDER_CONFLICT', '工单已有不同前置，请核对原顺序。')
-    const prerequisite = after ?? existing?.queue?.after
+    if (!retake && after && (existing?.plan || existing?.parentKey || (priorOrder !== after && executionStore?.getByIssue?.(ref.repoKey, ref.number)))) throw new IssueIntakeError('ORDER_CONFLICT', '后置工单已进入其他计划或已经执行，无法追溯添加顺序。')
+    if (!retake && after && existing?.queue?.after && existing.queue.after !== after) throw new IssueIntakeError('ORDER_CONFLICT', '工单已有不同前置，请核对原顺序。')
+    const prerequisite = after ?? priorOrder
     if (prerequisite) {
       readiness.readyToStart = false
       readiness.blockers.push(`等待 ${prerequisite} 成功交付并通过独立审查`)
@@ -2512,7 +2573,7 @@ async function takeOne({
     // and a dependency-only independent issue stays on this direct path.
     const result = intakeStore.takeOver({
       space, ref, issue, sessionId, model, startRequested: instruction.startRequested, claimMainSession,
-      standalone,
+      standalone, retake,
       startSource, // exact user turn, including any manager order
       ownerSplitAuthorization: ownerSplitAuthorization ? structuredClone(ownerSplitAuthorization) : null,
       worktreeMode: effectiveWorktreeMode,
@@ -2554,7 +2615,7 @@ async function takeOne({
       assertRootTakeoverStillAllowed()
       return intakeStore.takeOverPlan({
         space, rootRef: ref, rootIssue: issue, plan: authorizedPlan.plan, included: authorizedPlan.included, sessionId, model,
-        startRequested: instruction.startRequested, claimMainSession, startSource,
+        startRequested: instruction.startRequested, claimMainSession, startSource, retake,
         worktreeMode: effectiveWorktreeMode,
         workKind: effectiveWorkKind,
         verificationTarget: normalizedTarget,

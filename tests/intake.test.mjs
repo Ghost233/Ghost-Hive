@@ -4,6 +4,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { parseIssueReference, analyzeUserInstruction, readGitHubIssue, extractRelatedIssueReferences, IssueIntakeError } from '../plugin/dsh-ghost-hive/lib/github-issue.js'
+import { openExecutionStore } from '../plugin/dsh-ghost-hive/lib/execution-store.js'
 import { openIntakeStore } from '../plugin/dsh-ghost-hive/lib/intake-store.js'
 import { executeTakeover, executeProgressQuery, findCallerRepos } from '../plugin/dsh-ghost-hive/lib/intake.js'
 import { verifyStartSource } from '../plugin/dsh-ghost-hive/lib/start/source.js'
@@ -393,6 +394,113 @@ test('fresh takeover rebinds executable children without authorizing their summa
   assert.equal(repeat.startRecorded, false)
   assert.deepEqual(intakeStore.listTakeovers().map(record => ({ number: record.number, startIntent: record.startIntent, activity: record.activity.length })), before)
   fs.rmSync(root, { recursive: true, force: true })
+})
+
+function retakeFixture(t) {
+  const root = tempDir()
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const file = path.join(root, 'intakes.json')
+  const intakeStore = openIntakeStore(file)
+  const space = boundSpace()
+  const reference = n => `acme-org/service-alpha#${n}`
+  const ref = n => parseIssueReference(reference(n))
+  const get = n => openIntakeStore(file).getTakeover(ref(n))
+  const cancel = n => intakeStore.cancelIssue({ ...ref(n), spaceId: space.id, intakeId: get(n).id, reason: '调整', closeGitHub: false })
+  const take = (n, turn, options = {}) => {
+    const events = turnEvents(options.text ?? `接管 ${reference(n)} 并开工`).map(e => ({ ...e, seq: e.seq + 3 * turn, time: Date.now() + 1 }))
+    return executeTakeover({ listSpaces: () => [space], workspaceRegistry: registryOf([space]), intakeStore,
+      reference: reference(n), agent: fakeAgent({ events }), readIssue: async ({ ref }) => issueFor(ref, ref.number === 100
+        ? { subIssues: [{ ...parseIssueReference(reference(101)), title: '子单', state: 'OPEN' }] } : {}), ...options })
+  }
+  return { take, cancel, get, intakeStore, ref, space, file }
+}
+
+test('fresh takeover renews a cancelled ticket once, preserves history, and never inherits the previous START', async t => {
+  const { take, cancel, get } = retakeFixture(t)
+  const old = await take(18, 0)
+  cancel(18)
+  await assert.rejects(take(18, 0), /取消|指令/)
+  await assert.rejects(take(18, 1, { text: '讨论是否接管 acme-org/service-alpha#18？' }))
+  assert.equal(get(18).scope.state, 'cancelled')
+  const fresh = await take(18, 2, { text: '重新接管 acme-org/service-alpha#18，暂不开工' })
+  assert.notEqual(fresh.record.id, old.record.id)
+  assert.equal(fresh.record.startIntent.requested, false)
+  assert.equal(get(18).cancellationHistory[0].reason, '调整')
+  cancel(18)
+  const again = await take(18, 3)
+  assert.equal(again.record.scope.state, 'active')
+  assert.equal(again.record.startIntent.source.userSeq, 11)
+  assert.equal(again.record.queue.ready, true)
+  assert.equal((await take(18, 3)).startRecorded, false)
+  assert.equal(get(18).cancellationHistory.length, 2)
+})
+
+test('fresh child takeover restores only the named plan item and parent takeover never revives a cancelled sibling', async t => {
+  const { take, cancel, get, ref } = retakeFixture(t)
+  await take(100, 0)
+  cancel(101)
+  cancel(100)
+  await take(100, 1)
+  assert.equal(get(100).plan.items[0].included, true)
+  assert.equal(get(101).scope.state, 'cancelled')
+  const child = await take(101, 2)
+  assert.equal(child.record.parentKey, ref(100).key)
+  assert.equal(child.startRecorded, true)
+  assert.equal(get(100).plan.items.find(i => i.key === ref(101).key).executableScope, 'ready')
+  assert.equal(get(101).startIntent.source.userSeq, 8)
+})
+
+test('cancellation wins an in-flight takeover and a stale remote response cannot restore a ticket', async t => {
+  const { take, cancel, get } = retakeFixture(t)
+  await take(18, 0)
+  await assert.rejects(take(18, 1, { readIssue: async () => { cancel(18); return openIssue() } }), /取消|变化/)
+  assert.equal(get(18).scope.state, 'cancelled')
+})
+
+test('retaking only the parent does not restore a retained child START or the previous batch authorization', async t => {
+  const { take, cancel, get, intakeStore, ref, space } = retakeFixture(t)
+  await take(100, 0)
+  const child = ref(101)
+  const plan = { version: 1, planId: 'old', items: [{ key: child.key, included: true }], handoff: { ownerEnvelopes: [] } }
+  intakeStore.registerPlanHandoff({ space, plan, entries: [{ ref: child }], sessionId: 'session-main-1' })
+  assert.equal(get(101).startIntent.requested, true)
+  cancel(100)
+  await take(100, 1, { text: '重新接管 acme-org/service-alpha#100' })
+  assert.equal(get(101).startIntent.requested, false)
+  assert.equal(intakeStore.getPlanHandoff({ spaceId: space.id, issueKey: child.key }), undefined)
+  await take(100, 2)
+  assert.equal(get(101).startIntent.source.userSeq, 8)
+})
+
+test('old and undated commands cannot revive a cancelled ticket', async t => {
+  const { take, cancel, get } = retakeFixture(t)
+  await take(18, 0)
+  cancel(18)
+  for (const time of [0, undefined]) {
+    const events = turnEvents('重新接管 acme-org/service-alpha#18 并开工').map(e => ({ ...e, seq: e.seq + 3, time }))
+    await assert.rejects(take(18, 1, { agent: fakeAgent({ events }) }), /取消|指令/)
+    assert.equal(get(18).scope.state, 'cancelled')
+  }
+})
+
+test('retry after an intake write failure keeps one archived execution and its original session', async t => {
+  const { take, cancel, get, ref, space, file } = retakeFixture(t)
+  const first = await take(18, 0)
+  const executionStore = openExecutionStore(path.join(path.dirname(file), 'executions.json'))
+  const slot = { status: 'granted', slotId: 'old', spaceId: space.id, issueKey: ref(18).key }
+  const { record } = executionStore.acquireSeat({ space, intake: first.record, slot })
+  executionStore.update(record.id, next => {
+    next.sessionId = next.originalSessionId = 'old-session'
+    next.sessions = [{ sessionId: 'old-session', openedAt: new Date().toISOString(), reason: 'initial', replaces: null }]
+  })
+  executionStore.releaseSeat(record.id, { reason: 'stopped:user-cancelled', evidence: {} })
+  cancel(18)
+  const broken = openIntakeStore(file, { beforeWrite: () => { throw new Error('disk unavailable') } })
+  await assert.rejects(take(18, 1, { intakeStore: broken, executionStore }), /disk unavailable/)
+  assert.equal(get(18).scope.state, 'cancelled')
+  const fresh = await take(18, 2, { executionStore })
+  assert.equal(fresh.record.cancellationHistory[0].sessionId, 'old-session')
+  assert.equal(executionStore.listArchived().length, 1)
 })
 
 test('a takeover awaiting GitHub data does not write an intake after the workspace binding is cleared', async t => {

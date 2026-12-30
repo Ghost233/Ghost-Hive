@@ -231,6 +231,86 @@ function spaceIssueId(spaceId, issueKey) {
   return JSON.stringify([spaceId ?? null, issueKey ?? null])
 }
 
+function historyEntryKey(spaceId, issueKey, scope, index, seen) {
+  const adjustmentId = nonEmptyText(scope?.adjustmentId)
+  const base = adjustmentId
+    ? `${spaceId ?? ''}:${issueKey}:${adjustmentId}`
+    : `${spaceId ?? ''}:${issueKey}:${nonEmptyText(scope?.cancelledAt) ?? ''}#${index}`
+  let candidate = base
+  let suffix = 1
+  while (seen.has(candidate)) {
+    suffix += 1
+    candidate = `${base}:${suffix}`
+  }
+  seen.add(candidate)
+  return candidate
+}
+
+function cancelledRowFromScope(row, scope, { historyKey, isHistorical }) {
+  const base = isHistorical
+    ? {
+        ...row,
+        model: null,
+        members: { total: 0, active: null, live: false },
+        participation: null,
+        nextSteps: [],
+        delivery: null,
+        runtime: null,
+        latestProgress: null,
+        queueRank: null,
+        queuePartition: null,
+        suppressionReason: null,
+        review: null,
+        // Never project the new/active execution session as an older cancellation's session.
+        sessionId: nonEmptyText(scope?.sessionId),
+        seat: null,
+        manualGate: null,
+        boardContinue: null,
+      }
+    : {
+        ...row,
+        sessionId: nonEmptyText(scope?.sessionId) ?? row.sessionId ?? null,
+      }
+  return {
+    ...base,
+    status: 'cancelled',
+    actionable: false,
+    controls: {},
+    currentWork: { code: 'cancelled' },
+    adjustmentId: nonEmptyText(scope?.adjustmentId),
+    historyKey,
+    cancelledAt: scope?.cancelledAt ?? null,
+    cancelReason: scope?.reason ?? null,
+    github: scope?.github ?? 'skipped',
+    githubReason: scope?.githubReason ?? null,
+  }
+}
+
+function appendCancelledRows(cancelledRows, row, record) {
+  const seenAdjustmentIds = new Set()
+  const seenHistoryKeys = new Set()
+  const isCurrentCancelled = record.scope?.state === 'cancelled'
+  if (isCurrentCancelled) {
+    const currentAdjustmentId = nonEmptyText(record.scope.adjustmentId)
+    if (currentAdjustmentId) seenAdjustmentIds.add(currentAdjustmentId)
+    const historyKey = historyEntryKey(record.spaceId, row.key, record.scope, 0, seenHistoryKeys)
+    cancelledRows.push(cancelledRowFromScope(row, record.scope, { historyKey, isHistorical: false }))
+  }
+  const history = Array.isArray(record.cancellationHistory) ? record.cancellationHistory : []
+  history.forEach((entry, index) => {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return
+    if (entry.state !== undefined && entry.state !== 'cancelled') return
+    const adjustmentId = nonEmptyText(entry.adjustmentId)
+    if (adjustmentId) {
+      if (seenAdjustmentIds.has(adjustmentId)) return
+      seenAdjustmentIds.add(adjustmentId)
+    }
+    const historyKey = historyEntryKey(record.spaceId, row.key, entry, index + (isCurrentCancelled ? 1 : 0), seenHistoryKeys)
+    cancelledRows.push(cancelledRowFromScope(row, entry, { historyKey, isHistorical: true }))
+  })
+  return isCurrentCancelled
+}
+
 function listOfParticipations(source) {
   if (source instanceof Map) return [...source.values()]
   return Array.isArray(source) ? source : []
@@ -469,12 +549,7 @@ export function buildBoardSnapshot({ spaces = [], intakes = [], executions = [],
       // still be in flight even when no seat is held (T43c race window).
       boardContinue: execution?.boardContinue ?? null,
     }
-    if (record.scope?.state === 'cancelled') {
-      cancelledRows.push({ ...row, status: 'cancelled', actionable: false, controls: {},
-        currentWork: { code: 'cancelled' }, cancelledAt: record.scope.cancelledAt, cancelReason: record.scope.reason,
-        github: record.scope.github ?? 'skipped', githubReason: record.scope.githubReason ?? null })
-      continue
-    }
+    if (appendCancelledRows(cancelledRows, row, record)) continue
     rows.push(row)
     const hardSuppressed = suppression?.code === 'deferred' || suppression?.code === 'device-queue'
     const pendingMatches = status === 'closed' ? [] : (pendingByKey.get(scopedId) ?? [])
@@ -585,7 +660,10 @@ export function buildBoardSnapshot({ spaces = [], intakes = [], executions = [],
     generatedAt: now.toISOString(),
     spaces: spaces.map(space => ({ id: space.id, name: space.name, color: space.color ?? null, icon: space.icon ?? null, multiRepoMode: space.multiRepoMode === true })),
     rows,
-    cancelledRows: cancelledRows.sort((a, b) => String(b.cancelledAt).localeCompare(String(a.cancelledAt))),
+    cancelledRows: cancelledRows.sort((a, b) =>
+      String(b.cancelledAt ?? '').localeCompare(String(a.cancelledAt ?? ''))
+      || String(b.adjustmentId ?? '').localeCompare(String(a.adjustmentId ?? ''))
+      || String(a.historyKey ?? '').localeCompare(String(b.historyKey ?? ''))),
     userTodos,
     todoSummary: {
       userTodoCount: userTodos.length,
